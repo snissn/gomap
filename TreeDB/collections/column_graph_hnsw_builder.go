@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/snissn/gomap/TreeDB/internal/vectorops"
@@ -544,15 +545,22 @@ func (idx *columnGraphHNSWBuilder) commitFrozenPrefixBatchLocked(plans []vectorI
 	for i := range plans {
 		plan := plans[i]
 		nodeID := len(idx.nodes)
-		idx.nodes = append(idx.nodes, idx.newVectorIndexNodePrepared(plan.documentID, plan.vector, plan.level, nil, 0))
+		idx.nodes = append(idx.nodes, idx.newVectorIndexNodePreparedWithNorm(plan.documentID, plan.vector, plan.level, nil, 0, plan.normSquared, plan.cachedInvNorm, true))
 		idx.markGraphChangedLocked()
 		idx.markVectorNodeDirtyLocked(nodeID)
 		idx.markVectorDocDirtyLocked(plan.documentID)
 		idx.currentNode[string(plan.documentID)] = nodeID
 		for layer := len(plan.neighbors) - 1; layer >= 0; layer-- {
-			for _, neighborID := range plan.neighbors[layer] {
-				idx.linkLayerLocked(nodeID, neighborID, layer, true)
-				links = append(links, vectorIndexFrozenPrefixReciprocalLink{fromNodeID: neighborID, toNodeID: nodeID, layer: layer})
+			for _, neighbor := range plan.neighbors[layer] {
+				neighborID := int(neighbor.nodeID)
+				idx.linkLayerWithDistanceLocked(nodeID, neighborID, layer, neighbor.distance, true, true)
+				links = append(links, vectorIndexFrozenPrefixReciprocalLink{
+					fromNodeID:  neighborID,
+					toNodeID:    nodeID,
+					layer:       layer,
+					distance:    neighbor.distance,
+					hasDistance: true,
+				})
 			}
 		}
 		if plan.level > idx.maxLevel {
@@ -861,6 +869,7 @@ func (idx *columnGraphHNSWBuilder) frozenPrefixIndexedDotRowsReadyLocked(candida
 		if candidate.normSquared*idx.nodes[existing.nodeID].normSquared < minNormProduct*minNormProduct {
 			return false
 		}
+		vectorops.PrefetchT0(unsafe.Pointer(&idx.vectorRows[existing.nodeID*idx.dimensions]))
 		scratch.rowIDs[i] = uint32(existing.nodeID)
 	}
 	status := vectorops.DotFloat32IndexedPrevalidated(scratch.dots, idx.vectorRows, candidate.vector, scratch.rowIDs, idx.dimensions)
@@ -898,41 +907,172 @@ func (idx *columnGraphHNSWBuilder) greedyNearestAtLayerCanonicalConstructionLock
 	return best.nodeID
 }
 
-func (idx *columnGraphHNSWBuilder) greedyNearestAtLayerLocked(query []float32, queryNormSquared float64, prepared *preparedFloat32CosineQuery, entryPoint int, layer int) int {
-	if entryPoint < 0 {
-		return entryPoint
+func (idx *columnGraphHNSWBuilder) canBatchScoreFloat32RowsLocked(query []float32, queryNormSquared float64, prepared *preparedFloat32CosineQuery, count int) bool {
+	if count < 2 || idx.encoding != VectorIndexEncodingFloat32 || idx.dimensions <= 0 || len(query) != idx.dimensions || len(idx.vectorRows) != len(idx.nodes)*idx.dimensions {
+		return false
 	}
-	best := entryPoint
-	bestDistance := idx.distanceToNodeWithPreparedQueryLocked(query, queryNormSquared, prepared, best)
-	changed := true
-	for changed {
-		changed = false
-		for _, neighbor := range idx.layerNeighborsLocked(best, layer) {
-			neighborID := int(neighbor.nodeID)
-			distance := idx.distanceToNodeWithPreparedQueryLocked(query, queryNormSquared, prepared, neighborID)
-			if distance < bestDistance {
-				best = neighborID
-				bestDistance = distance
-				changed = true
+	switch idx.metric {
+	case VectorMetricCosine:
+		return prepared != nil && idx.dimensions < 1<<21 && queryNormSquared > 0 && vectorops.DotFloat32IndexedOptimizedEligible(count, idx.dimensions)
+	case VectorMetricL2:
+		return vectorops.L2SquaredFloat32IndexedOptimizedEligible(count, idx.dimensions)
+	case VectorMetricInnerProduct:
+		return queryNormSquared > 0 && vectorops.DotFloat32IndexedOptimizedEligible(count, idx.dimensions)
+	default:
+		return false
+	}
+}
+
+func (idx *columnGraphHNSWBuilder) scoreIndexedNeighborBatchLocked(rowIDs []uint32, dstDistances []float32, dotsBuf []float32, f64Buf []float64, query []float32, queryNormSquared float64, prepared *preparedFloat32CosineQuery, boundaryDistance float32, hasBoundary bool, context *vectorIndexConstructionDecisionContextV1) bool {
+	count := len(rowIDs)
+	if count < 2 {
+		return false
+	}
+	switch idx.metric {
+	case VectorMetricCosine:
+		if prepared == nil || idx.dimensions >= 1<<21 || queryNormSquared <= 0 {
+			return false
+		}
+		minNormProduct := float64(idx.dimensions) * 0x1p-126 / 0x1p-24
+		minNormProductSq := minNormProduct * minNormProduct
+		for i := 0; i < count; i++ {
+			node := &idx.nodes[rowIDs[i]]
+			if node.cachedInvNorm == 0 || !safeFloat32DotProductForCosine(queryNormSquared, node.normSquared) || queryNormSquared*node.normSquared < minNormProductSq {
+				return false
 			}
 		}
+		status := vectorops.DotFloat32IndexedPrevalidated(dotsBuf[:count], idx.vectorRows, query, rowIDs, idx.dimensions)
+		if status.Invalid || !status.Optimized || status.Rows != count {
+			return false
+		}
+		if context != nil {
+			context.recordIndexedExactFP32Call()
+			for i := 0; i < count; i++ {
+				context.recordRow(int(rowIDs[i]), true)
+			}
+		}
+		margin := float64(idx.dimensions+2) * 0x1p-21
+		marginF32 := float32(margin)
+		queryInvNorm := prepared.invNorm
+		for i := 0; i < count; i++ {
+			node := &idx.nodes[rowIDs[i]]
+			dist := float32(1 - float64(dotsBuf[i])*queryInvNorm*node.cachedInvNorm)
+			if dist <= marginF32 || math.IsNaN(float64(dist)) || math.IsInf(float64(dist), 0) ||
+				(hasBoundary && math.Abs(float64(dist)-float64(boundaryDistance)) <= margin) {
+				if context != nil {
+					context.recordRow(int(rowIDs[i]), false)
+				}
+				dist = vectorDistanceToFloat32NodeCosineUnchecked(*prepared, node)
+			}
+			dstDistances[i] = dist
+		}
+		return true
+	case VectorMetricL2:
+		status := vectorops.L2SquaredFloat32IndexedPrevalidated(query, idx.vectorRows, idx.dimensions, rowIDs, f64Buf[:count])
+		if status.Invalid || !status.Optimized || status.Rows != count {
+			return false
+		}
+		if context != nil {
+			context.recordIndexedExactFP32Call()
+			for i := 0; i < count; i++ {
+				context.recordRow(int(rowIDs[i]), true)
+			}
+		}
+		for i := 0; i < count; i++ {
+			dstDistances[i] = float32(f64Buf[i])
+		}
+		return true
+	case VectorMetricInnerProduct:
+		if queryNormSquared <= 0 {
+			return false
+		}
+		for i := 0; i < count; i++ {
+			if !safeFloat32DotProductForCosine(queryNormSquared, idx.nodes[rowIDs[i]].normSquared) {
+				return false
+			}
+		}
+		status := vectorops.DotFloat32IndexedPrevalidated(dotsBuf[:count], idx.vectorRows, query, rowIDs, idx.dimensions)
+		if status.Invalid || !status.Optimized || status.Rows != count {
+			return false
+		}
+		if context != nil {
+			context.recordIndexedExactFP32Call()
+			for i := 0; i < count; i++ {
+				context.recordRow(int(rowIDs[i]), true)
+			}
+		}
+		for i := 0; i < count; i++ {
+			dist := -dotsBuf[i]
+			if math.IsNaN(float64(dist)) || math.IsInf(float64(dist), 0) {
+				if context != nil {
+					context.recordRow(int(rowIDs[i]), false)
+				}
+				dist = float32(-vectorops.DotFloat32AsFloat64(query, idx.nodes[rowIDs[i]].vector))
+			}
+			dstDistances[i] = dist
+		}
+		return true
+	default:
+		return false
 	}
-	return best
+}
+
+func (idx *columnGraphHNSWBuilder) greedyNearestAtLayerLocked(query []float32, queryNormSquared float64, prepared *preparedFloat32CosineQuery, entryPoint int, layer int) int {
+	return idx.greedyNearestAtLayerImplLocked(query, queryNormSquared, prepared, entryPoint, layer, nil)
 }
 
 func (idx *columnGraphHNSWBuilder) greedyNearestAtLayerObservedLocked(query []float32, queryNormSquared float64, prepared *preparedFloat32CosineQuery, entryPoint int, layer int, context *vectorIndexConstructionDecisionContextV1) int {
+	return idx.greedyNearestAtLayerImplLocked(query, queryNormSquared, prepared, entryPoint, layer, context)
+}
+
+func (idx *columnGraphHNSWBuilder) greedyNearestAtLayerImplLocked(query []float32, queryNormSquared float64, prepared *preparedFloat32CosineQuery, entryPoint int, layer int, context *vectorIndexConstructionDecisionContextV1) int {
 	if entryPoint < 0 {
 		return entryPoint
 	}
 	best := entryPoint
-	context.recordRow(best, false)
+	if context != nil {
+		context.recordRow(best, false)
+	}
 	bestDistance := idx.distanceToNodeWithPreparedQueryLocked(query, queryNormSquared, prepared, best)
+	batchEligible := idx.canBatchScoreFloat32RowsLocked(query, queryNormSquared, prepared, 2)
+	var rowIDStack [64]uint32
+	var distStack [64]float32
+	var dotStack [64]float32
+	var f64Stack [64]float64
 	changed := true
 	for changed {
 		changed = false
-		for _, neighbor := range idx.layerNeighborsLocked(best, layer) {
+		neighbors := idx.layerNeighborsLocked(best, layer)
+		if batchEligible && len(neighbors) >= 2 && len(neighbors) <= len(rowIDStack) {
+			rowIDs := rowIDStack[:0]
+			vectorRows := idx.vectorRows
+			dims := idx.dimensions
+			numNodes := len(idx.nodes)
+			for _, neighbor := range neighbors {
+				neighborID := int(neighbor.nodeID)
+				if neighborID < 0 || neighborID >= numNodes {
+					continue
+				}
+				vectorops.PrefetchT0(unsafe.Pointer(&vectorRows[neighborID*dims]))
+				rowIDs = append(rowIDs, uint32(neighborID))
+			}
+			count := len(rowIDs)
+			if count >= 2 && idx.scoreIndexedNeighborBatchLocked(rowIDs, distStack[:count], dotStack[:count], f64Stack[:count], query, queryNormSquared, prepared, bestDistance, true, context) {
+				for i := 0; i < count; i++ {
+					if distStack[i] < bestDistance {
+						best = int(rowIDs[i])
+						bestDistance = distStack[i]
+						changed = true
+					}
+				}
+				continue
+			}
+		}
+		for _, neighbor := range neighbors {
 			neighborID := int(neighbor.nodeID)
-			context.recordRow(neighborID, false)
+			if context != nil {
+				context.recordRow(neighborID, false)
+			}
 			distance := idx.distanceToNodeWithPreparedQueryLocked(query, queryNormSquared, prepared, neighborID)
 			if distance < bestDistance {
 				best = neighborID
@@ -1036,8 +1176,17 @@ func (idx *columnGraphHNSWBuilder) insertVectorFrozenPrefixBatchesWithPlanningSc
 			continue
 		}
 		entry, maxLevel := idx.entry, idx.maxLevel
-		plans := make([]vectorIndexFrozenPrefixInsert, end-start)
-		errs := make([]error, len(plans))
+		planCount := end - start
+		if cap(commitScratch.plans) < planCount {
+			commitScratch.plans = make([]vectorIndexFrozenPrefixInsert, planCount)
+		}
+		plans := commitScratch.plans[:planCount]
+		clear(plans)
+		if cap(commitScratch.errs) < planCount {
+			commitScratch.errs = make([]error, planCount)
+		}
+		errs := commitScratch.errs[:planCount]
+		clear(errs)
 		workers := idx.constructionWorkerCount(len(plans))
 		var decisionObservers []vectorIndexConstructionDecisionObserverV1
 		if idx.decisionObserver != nil {
@@ -1256,10 +1405,16 @@ func (idx *columnGraphHNSWBuilder) linkFrozenPrefixReciprocalGroupObservedLocked
 		if duplicate {
 			continue
 		}
-		if context != nil {
-			context.recordRowFrom(fromNodeID, link.toNodeID, false)
+		var rawDistance float32
+		if link.hasDistance {
+			rawDistance = link.distance
+		} else {
+			if context != nil {
+				context.recordRowFrom(fromNodeID, link.toNodeID, false)
+			}
+			rawDistance = idx.distanceBetweenNodesLocked(fromNodeID, link.toNodeID)
 		}
-		distance, ok := normalizeVectorIndexEdgeDistance(idx.distanceBetweenNodesLocked(fromNodeID, link.toNodeID))
+		distance, ok := normalizeVectorIndexEdgeDistance(rawDistance)
 		if ok {
 			candidates = append(candidates, vectorIndexNeighbor{nodeID: uint32(link.toNodeID), distance: distance})
 		}
@@ -1288,6 +1443,10 @@ func (idx *columnGraphHNSWBuilder) linkFrozenPrefixReciprocalGroupObservedLocked
 }
 
 func (idx *columnGraphHNSWBuilder) linkLayerLocked(fromNodeID, toNodeID, layer int, markDirty bool) {
+	idx.linkLayerWithDistanceLocked(fromNodeID, toNodeID, layer, 0, false, markDirty)
+}
+
+func (idx *columnGraphHNSWBuilder) linkLayerWithDistanceLocked(fromNodeID, toNodeID, layer int, precomputedDistance float32, hasDistance bool, markDirty bool) {
 	if fromNodeID < 0 || fromNodeID >= len(idx.nodes) {
 		return
 	}
@@ -1308,7 +1467,10 @@ func (idx *columnGraphHNSWBuilder) linkLayerLocked(fromNodeID, toNodeID, layer i
 			return
 		}
 	}
-	distance := idx.distanceBetweenNodesLocked(fromNodeID, toNodeID)
+	distance := precomputedDistance
+	if !hasDistance {
+		distance = idx.distanceBetweenNodesLocked(fromNodeID, toNodeID)
+	}
 	var ok bool
 	distance, ok = normalizeVectorIndexEdgeDistance(distance)
 	if !ok {
@@ -1426,6 +1588,10 @@ func (idx *columnGraphHNSWBuilder) maxNeighborsForLayer(layer int) int {
 }
 
 func (idx *columnGraphHNSWBuilder) newVectorIndexNodePrepared(documentID []byte, vector []float32, level int, quantized []int8, quantScale float32) vectorIndexNode {
+	return idx.newVectorIndexNodePreparedWithNorm(documentID, vector, level, quantized, quantScale, 0, 0, false)
+}
+
+func (idx *columnGraphHNSWBuilder) newVectorIndexNodePreparedWithNorm(documentID []byte, vector []float32, level int, quantized []int8, quantScale float32, normSquared, cachedInvNorm float64, hasNorm bool) vectorIndexNode {
 	node := vectorIndexNode{
 		documentID: bytes.Clone(documentID),
 		level:      level,
@@ -1446,7 +1612,12 @@ func (idx *columnGraphHNSWBuilder) newVectorIndexNodePrepared(documentID []byte,
 			node.vector = append([]float32(nil), vector...)
 		}
 	}
-	node.cacheVectorNorms()
+	if hasNorm {
+		node.normSquared = normSquared
+		node.cachedInvNorm = cachedInvNorm
+	} else {
+		node.cacheVectorNorms()
+	}
 	return node
 }
 
@@ -1458,8 +1629,18 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 			(&vectorIndexConstructionDecisionContextV1{observer: observer, phase: vectorIndexConstructionDecisionPlanning}).recordWall(time.Since(started))
 		}()
 	}
-	plan := vectorIndexFrozenPrefixInsert{documentID: documentID, vector: vector, level: idx.levelForDocumentID(documentID)}
 	norm := vectorNormSquared(vector)
+	var cachedInvNorm float64
+	if norm > 0 {
+		cachedInvNorm = 1 / math.Sqrt(norm)
+	}
+	plan := vectorIndexFrozenPrefixInsert{
+		documentID:    documentID,
+		vector:        vector,
+		normSquared:   norm,
+		cachedInvNorm: cachedInvNorm,
+		level:         idx.levelForDocumentID(documentID),
+	}
 	var prepared preparedFloat32CosineQuery
 	var preparedPtr *preparedFloat32CosineQuery
 	if idx.metric == VectorMetricCosine {
@@ -1468,6 +1649,7 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 		if err != nil {
 			return plan, err
 		}
+		plan.cachedInvNorm = prepared.invNorm
 		preparedPtr = &prepared
 	}
 	for layer := maxLevel; layer > plan.level; layer-- {
@@ -1487,7 +1669,7 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 	}
 	scratch.setContext(ctx)
 	defer scratch.clearContext()
-	plan.neighbors = make([][]int, minInt(plan.level, maxLevel)+1)
+	plan.neighbors = make([][]vectorIndexNeighbor, minInt(plan.level, maxLevel)+1)
 	for layer := len(plan.neighbors) - 1; layer >= 0; layer-- {
 		if observer == nil {
 			candidates := idx.searchLayerWithScratchLocked(vector, norm, preparedPtr, entry, idx.efConstruction, layer, scratch)
@@ -1500,7 +1682,7 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 					return plan, err
 				}
 			}
-			plan.neighbors[layer] = idx.selectLayerNeighborsLocked(vector, norm, preparedPtr, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID)
+			plan.neighbors[layer] = idx.selectLayerNeighborsWithScratchObservedLocked(vector, norm, preparedPtr, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID, &scratch.diversityScratch, nil)
 		} else {
 			context := &vectorIndexConstructionDecisionContextV1{observer: observer, phase: vectorIndexConstructionDecisionPlanning, source: sourceNodeID, layer: layer, dimensions: idx.dimensions}
 			candidates := idx.searchLayerWithScratchObservedLocked(vector, norm, preparedPtr, entry, idx.efConstruction, layer, scratch, context)
@@ -1513,17 +1695,17 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 					return plan, err
 				}
 			}
-			plan.neighbors[layer] = idx.selectLayerNeighborsObservedLocked(vector, norm, preparedPtr, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID, context)
+			plan.neighbors[layer] = idx.selectLayerNeighborsWithScratchObservedLocked(vector, norm, preparedPtr, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID, &scratch.diversityScratch, context)
 		}
 		if len(plan.neighbors[layer]) > 0 {
-			entry = plan.neighbors[layer][0]
+			entry = int(plan.neighbors[layer][0].nodeID)
 		}
 	}
 	return plan, nil
 }
 
 func (idx *columnGraphHNSWBuilder) prepareFrozenPrefixVectorRowsLocked(additional int) {
-	if idx.vectorRows != nil || idx.encoding != VectorIndexEncodingFloat32 || idx.metric != VectorMetricCosine || idx.dimensions <= 0 || additional <= 0 {
+	if idx.vectorRows != nil || idx.encoding != VectorIndexEncodingFloat32 || (idx.metric != VectorMetricCosine && idx.metric != VectorMetricL2 && idx.metric != VectorMetricInnerProduct) || idx.dimensions <= 0 || additional <= 0 {
 		return
 	}
 	rows := make([]float32, 0, (len(idx.nodes)+additional)*idx.dimensions)
@@ -1652,6 +1834,7 @@ func (idx *columnGraphHNSWBuilder) searchLayerWithCandidateSeedsScratchModeObser
 	if len(best) == 0 {
 		return nil
 	}
+	batchEligible := !currentOnly && candidateLess == nil && !scratch.scoreTracking && idx.canBatchScoreFloat32RowsLocked(query, queryNormSquared, prepared, 2)
 search:
 	for len(queue) > 0 {
 		var current vectorIndexCandidate
@@ -1666,7 +1849,103 @@ search:
 		if current.nodeID < 0 || current.nodeID >= len(idx.nodes) {
 			continue
 		}
-		for _, neighbor := range idx.layerNeighborsLocked(current.nodeID, layer) {
+		neighbors := idx.layerNeighborsLocked(current.nodeID, layer)
+		if batchEligible && len(neighbors) >= 2 {
+			batchRowIDs := scratch.batchRowIDs[:0]
+			vectorRows := idx.vectorRows
+			dims := idx.dimensions
+			numNodes := len(idx.nodes)
+			for _, neighbor := range neighbors {
+				neighborID := int(neighbor.nodeID)
+				if neighborID < 0 || neighborID >= numNodes || visited[neighborID] == mark {
+					continue
+				}
+				visited[neighborID] = mark
+				vectorops.PrefetchT0(unsafe.Pointer(&vectorRows[neighborID*dims]))
+				batchRowIDs = append(batchRowIDs, uint32(neighborID))
+			}
+			scratch.batchRowIDs = batchRowIDs
+			count := len(batchRowIDs)
+			if count == 0 {
+				continue
+			}
+			if count >= 2 {
+				if cap(scratch.batchDots) < count {
+					scratch.batchDots = make([]float32, count)
+				}
+				dotsBuf := scratch.batchDots[:count]
+				var f64Buf []float64
+				if idx.metric == VectorMetricL2 {
+					if cap(scratch.batchF64) < count {
+						scratch.batchF64 = make([]float64, count)
+					}
+					f64Buf = scratch.batchF64[:count]
+				}
+				var distStack [64]float32
+				var dists []float32
+				if count <= len(distStack) {
+					dists = distStack[:count]
+				} else {
+					dists = make([]float32, count)
+				}
+				var boundaryDist float32
+				hasBoundary := len(best) >= explorationLimit
+				if hasBoundary {
+					boundaryDist = best[0].distance
+				}
+				if idx.scoreIndexedNeighborBatchLocked(batchRowIDs, dists, dotsBuf, f64Buf, query, queryNormSquared, prepared, boundaryDist, hasBoundary, context) {
+					oldExplored := scratch.explored
+					scratch.explored += count
+					if scratch.context != nil && (oldExplored>>6) != (scratch.explored>>6) {
+						scratch.contextErr = scratch.context.Err()
+						if scratch.contextErr != nil {
+							break search
+						}
+					}
+					for i := 0; i < count; i++ {
+						distance := dists[i]
+						if math.IsInf(float64(distance), 1) {
+							continue
+						}
+						candidate := vectorIndexCandidate{nodeID: int(batchRowIDs[i]), distance: distance}
+						if len(best) >= explorationLimit && !vectorIndexCandidateLess(candidate, best[0]) {
+							continue
+						}
+						queue.push(candidate)
+						best.pushBounded(candidate, explorationLimit)
+					}
+					continue
+				}
+			}
+			for _, id := range batchRowIDs {
+				neighborID := int(id)
+				if context != nil {
+					context.recordRow(neighborID, false)
+				}
+				distance, ok := idx.scoreSearchNodeWithPreparedQueryLocked(query, queryNormSquared, prepared, neighborID, scratch)
+				if !ok {
+					break search
+				}
+				scratch.explored++
+				if scratch.explored&63 == 0 && scratch.context != nil {
+					scratch.contextErr = scratch.context.Err()
+					if scratch.contextErr != nil {
+						break search
+					}
+				}
+				if math.IsInf(float64(distance), 1) {
+					continue
+				}
+				candidate := vectorIndexCandidate{nodeID: neighborID, distance: distance}
+				if len(best) >= explorationLimit && !vectorIndexCandidateLess(candidate, best[0]) {
+					continue
+				}
+				queue.push(candidate)
+				best.pushBounded(candidate, explorationLimit)
+			}
+			continue
+		}
+		for _, neighbor := range neighbors {
 			neighborID := int(neighbor.nodeID)
 			if neighborID < 0 || neighborID >= len(idx.nodes) || visited[neighborID] == mark {
 				continue
@@ -1869,6 +2148,18 @@ func (idx *columnGraphHNSWBuilder) selectLayerNeighborsLocked(vector []float32, 
 }
 
 func (idx *columnGraphHNSWBuilder) selectLayerNeighborsObservedLocked(vector []float32, vectorNormSquared float64, prepared *preparedFloat32CosineQuery, candidates []vectorIndexCandidate, layer, limit, excludeNodeID int, context *vectorIndexConstructionDecisionContextV1) []int {
+	selected := idx.selectLayerNeighborsWithScratchObservedLocked(vector, vectorNormSquared, prepared, candidates, layer, limit, excludeNodeID, nil, context)
+	if len(selected) == 0 {
+		return nil
+	}
+	out := make([]int, len(selected))
+	for i := range selected {
+		out[i] = int(selected[i].nodeID)
+	}
+	return out
+}
+
+func (idx *columnGraphHNSWBuilder) selectLayerNeighborsWithScratchObservedLocked(vector []float32, vectorNormSquared float64, prepared *preparedFloat32CosineQuery, candidates []vectorIndexCandidate, layer, limit, excludeNodeID int, dotScratch *vectorIndexFrozenPrefixDiversityScratch, context *vectorIndexConstructionDecisionContextV1) []vectorIndexNeighbor {
 	if limit <= 0 {
 		return nil
 	}
@@ -1938,7 +2229,7 @@ func (idx *columnGraphHNSWBuilder) selectLayerNeighborsObservedLocked(vector []f
 		// this allocation.
 		constructionCandidates = append([]vectorIndexCandidate(nil), scored...)
 	}
-	scored, diversitySelected, _, diversity, _ = idx.selectConstructionDiverseCandidatesLocked(scored, limit, trace != nil, backfill, false, nil, context, excludeNodeID)
+	scored, diversitySelected, _, diversity, _ = idx.selectConstructionDiverseCandidatesLocked(scored, limit, trace != nil, backfill, false, dotScratch, context, excludeNodeID)
 	if capturePostfill {
 		idx.captureQualityPostfillCandidatesLocked(excludeNodeID, constructionCandidates)
 	}
@@ -1957,9 +2248,9 @@ func (idx *columnGraphHNSWBuilder) selectLayerNeighborsObservedLocked(vector []f
 			trace.selectEdge(excludeNodeID, candidate.nodeID, layer, origin)
 		}
 	}
-	out := make([]int, len(scored))
+	out := make([]vectorIndexNeighbor, len(scored))
 	for i := range scored {
-		out[i] = scored[i].nodeID
+		out[i] = vectorIndexNeighbor{nodeID: uint32(scored[i].nodeID), distance: scored[i].distance}
 	}
 	return out
 }
@@ -2051,6 +2342,7 @@ func (idx *columnGraphHNSWBuilder) validateVectorBatchWithContext(ctx context.Co
 }
 
 func (idx *columnGraphHNSWBuilder) vectorIndexCandidateIsDiverseWithFrozenPrefixScratchObservedLocked(candidate vectorIndexCandidate, selected []vectorIndexCandidate, dotScratch *vectorIndexFrozenPrefixDiversityScratch, context *vectorIndexConstructionDecisionContextV1) bool {
+	const diversityBatchChunk = 8
 	if idx.metric == VectorMetricCosine && candidate.nodeID >= 0 && candidate.nodeID < len(idx.nodes) {
 		candidateNode := &idx.nodes[candidate.nodeID]
 		if len(candidateNode.vector) > 0 && candidateNode.cachedInvNorm != 0 {
@@ -2061,31 +2353,48 @@ func (idx *columnGraphHNSWBuilder) vectorIndexCandidateIsDiverseWithFrozenPrefix
 				}
 				return true
 			}
-			if idx.frozenPrefixIndexedDotRowsReadyLocked(candidate.nodeID, candidateNode, selected, dotScratch, context) {
-				for i, existing := range selected {
-					distance := float32(1 - float64(dotScratch.dots[i])*candidateNode.cachedInvNorm*idx.nodes[existing.nodeID].cachedInvNorm)
-					// A separated comparison can keep the indexed FP32 dot. Close
-					// decisions require the same stable distance as scalar construction.
-					if math.Abs(float64(distance)-float64(candidate.distance)) <= float64(idx.dimensions+2)*0x1p-21 || math.IsNaN(float64(distance)) || math.IsInf(float64(distance), 0) {
-						if context != nil {
-							context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
-						}
-						distance = vectorDistanceBetweenFloat32NodesCosineUnchecked(candidateNode, &idx.nodes[existing.nodeID])
+			pos := 0
+			usedIndexed := false
+			if dotScratch != nil && len(selected) >= 2 && vectorops.DotFloat32IndexedOptimizedEligible(2, idx.dimensions) {
+				margin := float64(idx.dimensions+2) * 0x1p-21
+				for pos < len(selected) {
+					end := minInt(pos+diversityBatchChunk, len(selected))
+					chunk := selected[pos:end]
+					if !idx.frozenPrefixIndexedDotRowsReadyLocked(candidate.nodeID, candidateNode, chunk, dotScratch, context) {
+						break
 					}
-					if distance < candidate.distance {
-						if context != nil {
-							context.recordEarlyExit(i+1, len(selected), false)
+					usedIndexed = true
+					for i, existing := range chunk {
+						distance := float32(1 - float64(dotScratch.dots[i])*candidateNode.cachedInvNorm*idx.nodes[existing.nodeID].cachedInvNorm)
+						// A separated comparison can keep the indexed FP32 dot. Close
+						// decisions require the same stable distance as scalar construction.
+						if math.Abs(float64(distance)-float64(candidate.distance)) <= margin || math.IsNaN(float64(distance)) || math.IsInf(float64(distance), 0) {
+							if context != nil {
+								context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
+							}
+							distance = vectorDistanceBetweenFloat32NodesCosineUnchecked(candidateNode, &idx.nodes[existing.nodeID])
 						}
-						return false
+						if distance < candidate.distance {
+							if context != nil {
+								context.recordEarlyExit(pos+i+1, len(selected), false)
+							}
+							return false
+						}
 					}
+					pos = end
 				}
-				dotScratch.indexedBatches++
-				if context != nil {
-					context.recordEarlyExit(len(selected), len(selected), true)
+				if pos == len(selected) {
+					if usedIndexed {
+						dotScratch.indexedBatches++
+					}
+					if context != nil {
+						context.recordEarlyExit(len(selected), len(selected), true)
+					}
+					return true
 				}
-				return true
 			}
-			for position, existing := range selected {
+			for position := pos; position < len(selected); position++ {
+				existing := selected[position]
 				if context != nil {
 					context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
 				}
@@ -2100,10 +2409,197 @@ func (idx *columnGraphHNSWBuilder) vectorIndexCandidateIsDiverseWithFrozenPrefix
 					return false
 				}
 			}
+			if usedIndexed && dotScratch != nil {
+				dotScratch.indexedBatches++
+			}
 			if context != nil {
 				context.recordEarlyExit(len(selected), len(selected), true)
 			}
 			return true
+		}
+	}
+	if dotScratch != nil && len(selected) >= 2 && candidate.nodeID >= 0 && candidate.nodeID < len(idx.nodes) && idx.encoding == VectorIndexEncodingFloat32 && idx.dimensions > 0 && len(idx.vectorRows) == len(idx.nodes)*idx.dimensions {
+		candidateNode := &idx.nodes[candidate.nodeID]
+		if len(candidateNode.vector) == idx.dimensions {
+			if idx.metric == VectorMetricL2 && vectorops.L2SquaredFloat32IndexedOptimizedEligible(2, idx.dimensions) {
+				pos := 0
+				usedIndexed := false
+				for pos < len(selected) {
+					end := minInt(pos+diversityBatchChunk, len(selected))
+					chunk := selected[pos:end]
+					chunkLen := len(chunk)
+					if chunkLen < 2 {
+						break
+					}
+					if cap(dotScratch.rowIDs) < chunkLen {
+						dotScratch.rowIDs = make([]uint32, chunkLen)
+					} else {
+						dotScratch.rowIDs = dotScratch.rowIDs[:chunkLen]
+					}
+					if cap(dotScratch.f64) < chunkLen {
+						dotScratch.f64 = make([]float64, chunkLen)
+					} else {
+						dotScratch.f64 = dotScratch.f64[:chunkLen]
+					}
+					valid := true
+					for i, existing := range chunk {
+						if existing.nodeID < 0 || existing.nodeID >= len(idx.nodes) {
+							valid = false
+							break
+						}
+						vectorops.PrefetchT0(unsafe.Pointer(&idx.vectorRows[existing.nodeID*idx.dimensions]))
+						dotScratch.rowIDs[i] = uint32(existing.nodeID)
+					}
+					if !valid {
+						break
+					}
+					status := vectorops.L2SquaredFloat32IndexedPrevalidated(candidateNode.vector, idx.vectorRows, idx.dimensions, dotScratch.rowIDs, dotScratch.f64)
+					if status.Invalid || !status.Optimized || status.Rows != chunkLen {
+						break
+					}
+					usedIndexed = true
+					if context != nil {
+						context.recordIndexedExactFP32Call()
+						for i := 0; i < chunkLen; i++ {
+							context.recordRowFrom(candidate.nodeID, chunk[i].nodeID, true)
+						}
+					}
+					for i := 0; i < chunkLen; i++ {
+						if float32(dotScratch.f64[i]) < candidate.distance {
+							if context != nil {
+								context.recordEarlyExit(pos+i+1, len(selected), false)
+							}
+							return false
+						}
+					}
+					pos = end
+				}
+				if pos == len(selected) {
+					if usedIndexed {
+						dotScratch.indexedBatches++
+					}
+					if context != nil {
+						context.recordEarlyExit(len(selected), len(selected), true)
+					}
+					return true
+				}
+				for position := pos; position < len(selected); position++ {
+					existing := selected[position]
+					if context != nil {
+						context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
+					}
+					distance, ok := idx.distanceBetweenNodesFastLocked(candidate.nodeID, existing.nodeID)
+					if !ok {
+						distance = idx.distanceBetweenNodesLocked(candidate.nodeID, existing.nodeID)
+					}
+					if distance < candidate.distance {
+						if context != nil {
+							context.recordEarlyExit(position+1, len(selected), false)
+						}
+						return false
+					}
+				}
+				if usedIndexed {
+					dotScratch.indexedBatches++
+				}
+				if context != nil {
+					context.recordEarlyExit(len(selected), len(selected), true)
+				}
+				return true
+			}
+			if idx.metric == VectorMetricInnerProduct && candidateNode.normSquared > 0 && vectorops.DotFloat32IndexedOptimizedEligible(2, idx.dimensions) {
+				pos := 0
+				usedIndexed := false
+				for pos < len(selected) {
+					end := minInt(pos+diversityBatchChunk, len(selected))
+					chunk := selected[pos:end]
+					chunkLen := len(chunk)
+					if chunkLen < 2 {
+						break
+					}
+					if cap(dotScratch.rowIDs) < chunkLen {
+						dotScratch.rowIDs = make([]uint32, chunkLen)
+					} else {
+						dotScratch.rowIDs = dotScratch.rowIDs[:chunkLen]
+					}
+					if cap(dotScratch.dots) < chunkLen {
+						dotScratch.dots = make([]float32, chunkLen)
+					} else {
+						dotScratch.dots = dotScratch.dots[:chunkLen]
+					}
+					valid := true
+					for i, existing := range chunk {
+						if existing.nodeID < 0 || existing.nodeID >= len(idx.nodes) || !safeFloat32DotProductForCosine(candidateNode.normSquared, idx.nodes[existing.nodeID].normSquared) {
+							valid = false
+							break
+						}
+						vectorops.PrefetchT0(unsafe.Pointer(&idx.vectorRows[existing.nodeID*idx.dimensions]))
+						dotScratch.rowIDs[i] = uint32(existing.nodeID)
+					}
+					if !valid {
+						break
+					}
+					status := vectorops.DotFloat32IndexedPrevalidated(dotScratch.dots, idx.vectorRows, candidateNode.vector, dotScratch.rowIDs, idx.dimensions)
+					if status.Invalid || !status.Optimized || status.Rows != chunkLen {
+						break
+					}
+					usedIndexed = true
+					if context != nil {
+						context.recordIndexedExactFP32Call()
+						for i := 0; i < chunkLen; i++ {
+							context.recordRowFrom(candidate.nodeID, chunk[i].nodeID, true)
+						}
+					}
+					for i, existing := range chunk {
+						distance := -dotScratch.dots[i]
+						if math.IsNaN(float64(distance)) || math.IsInf(float64(distance), 0) {
+							if context != nil {
+								context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
+							}
+							distance = float32(-vectorops.DotFloat32AsFloat64(candidateNode.vector, idx.nodes[existing.nodeID].vector))
+						}
+						if distance < candidate.distance {
+							if context != nil {
+								context.recordEarlyExit(pos+i+1, len(selected), false)
+							}
+							return false
+						}
+					}
+					pos = end
+				}
+				if pos == len(selected) {
+					if usedIndexed {
+						dotScratch.indexedBatches++
+					}
+					if context != nil {
+						context.recordEarlyExit(len(selected), len(selected), true)
+					}
+					return true
+				}
+				for position := pos; position < len(selected); position++ {
+					existing := selected[position]
+					if context != nil {
+						context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
+					}
+					distance, ok := idx.distanceBetweenNodesFastLocked(candidate.nodeID, existing.nodeID)
+					if !ok {
+						distance = idx.distanceBetweenNodesLocked(candidate.nodeID, existing.nodeID)
+					}
+					if distance < candidate.distance {
+						if context != nil {
+							context.recordEarlyExit(position+1, len(selected), false)
+						}
+						return false
+					}
+				}
+				if usedIndexed {
+					dotScratch.indexedBatches++
+				}
+				if context != nil {
+					context.recordEarlyExit(len(selected), len(selected), true)
+				}
+				return true
+			}
 		}
 	}
 	for position, existing := range selected {

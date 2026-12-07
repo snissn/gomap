@@ -539,16 +539,20 @@ const (
 )
 
 type vectorIndexFrozenPrefixInsert struct {
-	documentID []byte
-	vector     []float32
-	level      int
-	neighbors  [][]int
+	documentID    []byte
+	vector        []float32
+	normSquared   float64
+	cachedInvNorm float64
+	level         int
+	neighbors     [][]vectorIndexNeighbor
 }
 
 type vectorIndexFrozenPrefixReciprocalLink struct {
-	fromNodeID int
-	toNodeID   int
-	layer      int
+	fromNodeID  int
+	toNodeID    int
+	layer       int
+	distance    float32
+	hasDistance bool
 }
 
 type vectorIndexFrozenPrefixReciprocalGroup struct {
@@ -557,6 +561,8 @@ type vectorIndexFrozenPrefixReciprocalGroup struct {
 }
 
 type vectorIndexFrozenPrefixCommitScratch struct {
+	plans             []vectorIndexFrozenPrefixInsert
+	errs              []error
 	links             []vectorIndexFrozenPrefixReciprocalLink
 	groups            []vectorIndexFrozenPrefixReciprocalGroup
 	pruned            []bool
@@ -568,6 +574,7 @@ type vectorIndexFrozenPrefixDiversityScratch struct {
 	neighbors      []vectorIndexNeighbor
 	rowIDs         []uint32
 	dots           []float32
+	f64            []float64
 	indexedBatches uint64
 }
 
@@ -988,6 +995,9 @@ func (node *vectorIndexNode) cacheVectorNorms() {
 }
 
 func (node *vectorIndexNode) storedNormSquared() float64 {
+	if len(node.vector) > 0 {
+		return vectorops.DotFloat32AsFloat64(node.vector, node.vector)
+	}
 	var norm float64
 	dims := node.vectorDimensions()
 	for i := 0; i < dims; i++ {
@@ -1030,6 +1040,10 @@ type vectorIndexSearchScratch struct {
 	scoreLimit          int
 	scoreCalls          int
 	scoreBudgetExceeded bool
+	batchRowIDs         []uint32
+	batchDots           []float32
+	batchF64            []float64
+	diversityScratch    vectorIndexFrozenPrefixDiversityScratch
 }
 
 func (scratch *vectorIndexSearchScratch) setContext(ctx context.Context) {
