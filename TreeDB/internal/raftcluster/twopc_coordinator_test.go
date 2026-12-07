@@ -2722,10 +2722,10 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 		Now: nowFn,
 	})
 
-	rec1, err := part.Prepare(ctx, "p-commit", []Shard2PCWrite{
+	rec1, err := part.Prepare(ctx, "p-commit", 0, []Shard2PCWrite{
 		{Collection: "db.c", DocumentID: []byte("k1"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k1"}`)},
 		{Collection: "db.c", DocumentID: []byte("k2"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k2"}`)},
-	}, 0)
+	})
 	if err != nil {
 		t.Fatalf("Prepare p-commit: %v", err)
 	}
@@ -2738,17 +2738,17 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 	if err := part.Commit(ctx, "p-commit", rec1.CommitToken); err != nil {
 		t.Fatalf("Commit p-commit: %v", err)
 	}
-	if _, err := part.Prepare(ctx, "p-abort", []Shard2PCWrite{
+	if _, err := part.Prepare(ctx, "p-abort", 0, []Shard2PCWrite{
 		{Collection: "db.c", DocumentID: []byte("k3"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k3"}`)},
-	}, 0); err != nil {
+	}); err != nil {
 		t.Fatalf("Prepare p-abort: %v", err)
 	}
 	if err := part.Abort(ctx, "p-abort"); err != nil {
 		t.Fatalf("Abort p-abort: %v", err)
 	}
-	if _, err := part.Prepare(ctx, "p-stale", []Shard2PCWrite{
+	if _, err := part.Prepare(ctx, "p-stale", 0, []Shard2PCWrite{
 		{Collection: "db.c", DocumentID: []byte("k4"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k4"}`)},
-	}, 0); err != nil {
+	}); err != nil {
 		t.Fatalf("Prepare p-stale: %v", err)
 	}
 	advanceNow(2 * time.Minute)
@@ -2784,9 +2784,9 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 	})
 
 	// Prepare one txn with a durable commit decision and one orphan txn without any decision.
-	cRec, err := reaperPart.Prepare(ctx, "reap-commit", []Shard2PCWrite{
+	cRec, err := reaperPart.Prepare(ctx, "reap-commit", 0, []Shard2PCWrite{
 		{Collection: "db.c", DocumentID: []byte("rk1"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"rk1"}`)},
-	}, 0)
+	})
 	if err != nil {
 		t.Fatalf("Prepare reap-commit: %v", err)
 	}
@@ -2795,9 +2795,9 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordDecision reap-commit: %v", err)
 	}
-	if _, err := reaperPart.Prepare(ctx, "reap-orphan", []Shard2PCWrite{
+	if _, err := reaperPart.Prepare(ctx, "reap-orphan", 0, []Shard2PCWrite{
 		{Collection: "db.c", DocumentID: []byte("rk2"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"rk2"}`)},
-	}, 0); err != nil {
+	}); err != nil {
 		t.Fatalf("Prepare reap-orphan: %v", err)
 	}
 

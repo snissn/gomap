@@ -89,14 +89,14 @@ func TestRaftMultiShard2PC_MetricsAndServerStatusLiveCommitAbortAndReaper(t *tes
 
 	// 2. Live cross-shard 2PC abort (duplicate key conflict on shard-a triggers Phase-1 abort).
 	// First verify direct participant + coordinator abort via RecordDecision/AbortShard or explicit orphan recovery.
-	if _, err := groupA.shardGroup.Participant.Prepare(ctx, "orphan-metrics-txn", []raftcluster.Shard2PCWrite{
+	if _, err := groupA.shardGroup.Participant.Prepare(ctx, "orphan-metrics-txn", 0, []raftcluster.Shard2PCWrite{
 		{
 			Collection: "bank.accounts",
 			DocumentID: encodeTestStringID(t, "acct-orphan"),
 			Document:   mustDocument(t, bson.D{{Key: "_id", Value: "acct-orphan"}, {Key: "bal", Value: int32(1)}}),
 			Op:         raftcluster.Shard2PCWriteInsert,
 		},
-	}, 0); err != nil {
+	}); err != nil {
 		t.Fatalf("Prepare orphan-metrics-txn: %v", err)
 	}
 
