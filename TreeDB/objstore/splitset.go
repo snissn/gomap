@@ -423,12 +423,14 @@ func (e *SplitEntry) Open(ctx context.Context) error {
 			if remoteHandle != nil {
 				if existing, ok := remoteHandle.ColumnAssetReader(cleanPath); ok {
 					assetReaders[cleanPath] = existing
+					assetReaders[asset.ObjectKey] = existing
 					continue
 				}
 			}
 			if backendHandle != nil {
 				if existing, ok := backendHandle.ColumnAssetReader(cleanPath); ok {
 					assetReaders[cleanPath] = existing
+					assetReaders[asset.ObjectKey] = existing
 					continue
 				}
 			}
