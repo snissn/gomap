@@ -1195,6 +1195,8 @@ func execCreateTableAsSelect(
 	if !createStmt.HasEngine && mixedTypes {
 		createStmt.Engine = "document"
 		createStmt.HasEngine = true
+	}
+	if createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") {
 		// Document collections manage _id implicitly and reject _id in declared columns.
 		filtered := make([]ColumnDef, 0, len(createStmt.Columns))
 		for _, c := range createStmt.Columns {
@@ -1527,6 +1529,10 @@ func inferCTASProjectionSchema(
 			addSource(alias, name, ctasSourceSchema{cols: decl, types: make([]string, len(decl))})
 			return nil
 		}
+		addSource(alias, name, ctasSourceSchema{
+			cols:  []string{"_id", "_doc"},
+			types: []string{"TEXT", "TEXT"},
+		})
 		return nil
 	}
 
@@ -1547,10 +1553,26 @@ func inferCTASProjectionSchema(
 		}
 	}
 
+	// Non-extended SELECT * against a real collection compiles via compileSelectWithDatabase,
+	// which always projects (_id, _doc) rather than expanding schema columns.
+	nativeStar := false
+	if !sel.HasExtended && sel.From.Subquery == nil && sel.From.Name != "" {
+		if _, isCTE := cteSchemas[sel.From.Name]; !isCTE {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && !isView {
+				nativeStar = true
+			}
+		}
+	}
+
 	var outCols []string
 	var outTypes []string
 	for i, item := range sel.Select {
 		if item.Star {
+			if nativeStar {
+				outCols = append(outCols, "_id", "_doc")
+				outTypes = append(outTypes, "TEXT", "TEXT")
+				continue
+			}
 			for _, sc := range sources {
 				for j, c := range sc.cols {
 					outCols = append(outCols, c)
@@ -1655,7 +1677,9 @@ func inferCTASExprType(
 		switch n.Op {
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
 			return "BOOL"
-		case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod:
+		case query.OpDiv:
+			return "DOUBLE"
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
 			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas)
 			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas)
 			if lt == "DOUBLE" || rt == "DOUBLE" {

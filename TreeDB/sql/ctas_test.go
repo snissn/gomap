@@ -294,4 +294,66 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("n = %d, want 123", n)
 		}
 	})
+
+	t.Run("star_with_no_data_matches_select_projection", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE doc_star_src ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE doc_star_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE doc_star_nodata AS SELECT * FROM doc_star_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS SELECT * FROM schemaless doc WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE doc_star_data AS SELECT * FROM doc_star_src`); err != nil {
+			t.Fatalf("CTAS SELECT * FROM schemaless doc: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE row_star_src (id BIGINT, label TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE row_star_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE row_star_nodata AS SELECT * FROM row_star_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS SELECT * FROM row table WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO row_star_nodata VALUES ('k1', '{"id":1,"label":"a"}')`); err != nil {
+			t.Fatalf("positional INSERT matching (_id, col2) star projection: %v", err)
+		}
+	})
+
+	t.Run("explicit_document_engine_filters_implicit_id", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE exp_doc_src ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE exp_doc_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO exp_doc_src (_id, n) VALUES ('k1', 10), ('k2', 20)`); err != nil {
+			t.Fatalf("INSERT exp_doc_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE exp_doc_dst ENGINE = document AS SELECT _id, n FROM exp_doc_src`); err != nil {
+			t.Fatalf("CTAS ENGINE = document with _id: %v", err)
+		}
+		var n int64
+		if err := db.QueryRow(`SELECT n FROM exp_doc_dst WHERE _id = 'k2'`).Scan(&n); err != nil {
+			t.Fatalf("SELECT exp_doc_dst: %v", err)
+		}
+		if n != 20 {
+			t.Fatalf("exp_doc_dst n = %d, want 20", n)
+		}
+	})
+
+	t.Run("division_inferred_as_double", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE div_src (id BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE div_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO div_src (id) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT div_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE div_dst AS SELECT id / 2 AS half FROM div_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS division WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO div_dst SELECT id / 2 FROM div_src`); err != nil {
+			t.Fatalf("INSERT division float result into div_dst: %v", err)
+		}
+		var half float64
+		if err := db.QueryRow(`SELECT half FROM div_dst`).Scan(&half); err != nil {
+			t.Fatalf("SELECT div_dst: %v", err)
+		}
+		if half != 0.5 {
+			t.Fatalf("half = %v, want 0.5", half)
+		}
+	})
 }
