@@ -706,11 +706,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 					if len(doc) > maxDocLen {
 						maxDocLen = len(doc)
 					}
-					capDoc, capErr := nativeJSONDocumentEncodedCapacity(doc, meta)
-					if capErr != nil || capDoc > int(^uint(0)>>1)-initialBufCap {
-						return nil, memtable.ErrCOWCapacity
-					}
-					initialBufCap += capDoc
+				}
+				initialBufCap = min(n*len(runtimes)*24, 256<<10)
+				if initialBufCap < 4096 {
+					initialBufCap = 4096
 				}
 				scratchCap = max(64, maxDocLen)
 				if simpleJSON && len(runtimes) > 8 {
@@ -777,12 +776,15 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				states:    make([][][]byte, 0, stateCount),
 				valueRefs: make([][]byte, 0, stateCount),
 			}
-			if simpleBSON {
+			if simpleBSON || simpleJSON || simpleTemplateV1 {
 				encoder.admitBuf = func(minNeed int) error {
 					if minNeed <= cap(encoder.buf)-len(encoder.buf) {
 						return nil
 					}
 					chunkCap := max(minNeed*16, 256<<10)
+					if minNeed > int(^uint(0)>>1)/16 {
+						chunkCap = minNeed
+					}
 					if err := admitTemp(memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
 						return err
 					}

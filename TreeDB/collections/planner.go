@@ -2713,6 +2713,27 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 			return nil, false, nil
 		}
 	}
+	if encoder.admitBuf != nil {
+		const maxInt = int(^uint(0) >> 1)
+		need := 0
+		for runtimeIdx := range runtimes {
+			v := values[runtimeIdx]
+			if v.valueType == jsonparser.NotExist || v.valueType == jsonparser.Null || v.valueType == jsonparser.Array {
+				continue
+			}
+			if len(v.raw) > (maxInt-16)/2 {
+				return nil, true, memtable.ErrCOWCapacity
+			}
+			add := max(2*len(v.raw)+16, 32)
+			if add > maxInt-need {
+				return nil, true, memtable.ErrCOWCapacity
+			}
+			need += add
+		}
+		if err := encoder.admitBuf(need); err != nil {
+			return nil, true, err
+		}
+	}
 	bufMark := len(encoder.buf)
 	refMark := len(encoder.valueRefs)
 	stateMark := len(encoder.states)

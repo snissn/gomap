@@ -3139,6 +3139,19 @@ func templateV1OrderedIndexStateForDocumentWithArena(document []byte, runtimes [
 	if state, ok, err := templateV1RootIndexStateForDocumentWithArena(root, runtimes, opts, encoder); ok || err != nil {
 		return state, err
 	}
+	if encoder.admitBuf != nil {
+		const maxInt = int(^uint(0) >> 1)
+		if len(document) > (maxInt-32)/2 {
+			return nil, memtable.ErrCOWCapacity
+		}
+		perIdx := 2*len(document) + 32
+		if len(runtimes) > maxInt/perIdx {
+			return nil, memtable.ErrCOWCapacity
+		}
+		if err := encoder.admitBuf(len(runtimes) * perIdx); err != nil {
+			return nil, err
+		}
+	}
 	state := encoder.appendState(len(runtimes))
 	for runtimeIdx, runtime := range runtimes {
 		if runtime.compiledPartial != nil {
@@ -3286,7 +3299,6 @@ func templateV1RootIndexStateForDocumentWithArena(root templateV1ObjectRef, runt
 	}
 	tpl := encoder.tplRootPlan.tpl
 	fieldPlans := encoder.tplRootPlan.fields
-	state := encoder.appendState(len(runtimes))
 	raw := root.values
 	if root.slotted {
 		table, fieldValues, splitErr := td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
@@ -3298,6 +3310,40 @@ func templateV1RootIndexStateForDocumentWithArena(root templateV1ObjectRef, runt
 		}
 		raw = fieldValues
 	}
+	if encoder.admitBuf != nil {
+		const maxInt = int(^uint(0) >> 1)
+		hasMultiRuntime := false
+		for i := range fieldPlans {
+			if fieldPlans[i].multiRuntime {
+				hasMultiRuntime = true
+				break
+			}
+		}
+		var need int
+		if !hasMultiRuntime {
+			if len(runtimes) > maxInt/32 {
+				return nil, true, memtable.ErrCOWCapacity
+			}
+			perDoc := len(runtimes) * 32
+			if len(raw) > (maxInt-perDoc)/2 {
+				return nil, true, memtable.ErrCOWCapacity
+			}
+			need = 2*len(raw) + perDoc
+		} else {
+			if len(raw) > (maxInt-32)/2 {
+				return nil, true, memtable.ErrCOWCapacity
+			}
+			perIdx := 2*len(raw) + 32
+			if len(runtimes) > maxInt/perIdx {
+				return nil, true, memtable.ErrCOWCapacity
+			}
+			need = len(runtimes) * perIdx
+		}
+		if err := encoder.admitBuf(need); err != nil {
+			return nil, true, err
+		}
+	}
+	state := encoder.appendState(len(runtimes))
 	nRaw := len(raw)
 	pos := 0
 	for i := range fieldPlans {
