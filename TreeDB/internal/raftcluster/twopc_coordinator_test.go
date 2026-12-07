@@ -561,7 +561,7 @@ func TestTwoPCShardParticipant_DurablePrepareLogReloadAndResolvedOp(t *testing.T
 			for _, w := range writes {
 				observedOps = append(observedOps, w.ResolvedOp)
 			}
-			return applyShard2PCWritesToManager(commitCtx, mgr, TwoPCTxnIDFromContext(commitCtx), writes)
+			return applyShard2PCWritesToManager(commitCtx, mgr, TwoPCTxnIDFromContext(commitCtx), writes, true)
 		},
 	})
 	if err != nil {
@@ -2342,5 +2342,115 @@ func TestTwoPCShardParticipant_NonUniqueTypedIndexTypeMismatchFailsAtPrepare(t *
 	}
 	if err := p.Commit(ctx, "txn-type-good-2", rcpt2.CommitToken); err != nil {
 		t.Fatalf("Commit txn-type-good-2: %v", err)
+	}
+}
+
+func TestTwoPCShardParticipant_DefaultManagerDurableSyncBeforePrepareLogCommit(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	prepLog := filepath.Join(dir, "part-durable-mgr.jsonl")
+
+	openRelaxedManager := func() (*backenddb.DB, *collections.CollectionManager) {
+		database, err := backenddb.Open(backenddb.Options{
+			Dir:                    dbDir,
+			Durability:             backenddb.DurabilityWALOffRelaxed,
+			DisableBackgroundPrune: true,
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open(DurabilityWALOffRelaxed): %v", err)
+		}
+		return database, collections.NewCollectionManager(database)
+	}
+
+	owner1, mgr1 := openRelaxedManager()
+	if _, err := mgr1.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.durable_mgr",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		_ = mgr1.Close()
+		_ = owner1.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p1, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr1,
+	})
+	if err != nil {
+		_ = mgr1.Close()
+		_ = owner1.Close()
+		t.Fatalf("OpenShard2PCParticipant p1: %v", err)
+	}
+
+	rcpt, err := p1.Prepare(ctx, "txn-durable-mgr-1", 1, []Shard2PCWrite{{
+		Collection: "app.durable_mgr",
+		DocumentID: []byte("d1"),
+		Document:   []byte(`{"_id":"d1","v":99}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		_ = p1.Close()
+		_ = mgr1.Close()
+		_ = owner1.Close()
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := p1.Commit(ctx, "txn-durable-mgr-1", rcpt.CommitToken); err != nil {
+		_ = p1.Close()
+		_ = mgr1.Close()
+		_ = owner1.Close()
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Close participant, manager, and relaxed-durability DB, then reopen all of them.
+	if err := p1.Close(); err != nil {
+		t.Fatalf("Close p1: %v", err)
+	}
+	if err := mgr1.Close(); err != nil {
+		t.Fatalf("Close mgr1: %v", err)
+	}
+	if err := owner1.Close(); err != nil {
+		t.Fatalf("Close owner1: %v", err)
+	}
+
+	owner2, mgr2 := openRelaxedManager()
+	defer func() {
+		_ = mgr2.Close()
+		_ = owner2.Close()
+	}()
+
+	p2, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr2,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	if p2.PreparedCount() != 0 || p2.LockedKeyCount() != 0 {
+		t.Fatalf("expected 0 prepared/locks after reopen, got %d/%d", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+	if err := p2.Commit(ctx, "txn-durable-mgr-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("idempotent Commit after reopen: %v", err)
+	}
+
+	col, err := mgr2.OpenCollection("app.durable_mgr")
+	if err != nil {
+		t.Fatalf("OpenCollection app.durable_mgr after reopen: %v", err)
+	}
+	doc, found, err := col.GetInto([]byte("d1"), nil)
+	if err != nil || !found || string(doc) != `{"_id":"d1","v":99}` {
+		t.Fatalf("committed doc did not survive reopen: found=%v doc=%q err=%v", found, doc, err)
+	}
+
+	markerCol, err := mgr2.OpenCollection(twoPCAppliedMarkerCollection)
+	if err != nil {
+		t.Fatalf("OpenCollection %s after reopen: %v", twoPCAppliedMarkerCollection, err)
+	}
+	if _, found, err := markerCol.GetInto([]byte("txn-durable-mgr-1"), nil); err != nil || !found {
+		t.Fatalf("applied marker did not survive reopen: found=%v err=%v", found, err)
 	}
 }

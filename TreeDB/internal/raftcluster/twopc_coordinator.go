@@ -1536,13 +1536,14 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 		}
 		commitFn := p.commitFn
 		mgr := p.liveManager()
+		durable := p.logFile != nil
 		p.mu.Unlock()
 
 		var applyErr error
 		if commitFn != nil {
 			applyErr = commitFn(WithTwoPCTxnID(ctx, txnID), writes)
 		} else if mgr != nil {
-			applyErr = applyShard2PCWritesToManager(ctx, mgr, txnID, writes)
+			applyErr = applyShard2PCWritesToManager(ctx, mgr, txnID, writes, durable)
 		}
 
 		p.mu.Lock()
@@ -1571,7 +1572,7 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 
 const twoPCAppliedMarkerCollection = "_treedb_twopc_applied"
 
-func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.CollectionManager, txnID string, writes []Shard2PCWrite) error {
+func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.CollectionManager, txnID string, writes []Shard2PCWrite, durable bool) error {
 	if len(writes) == 0 {
 		return nil
 	}
@@ -1622,6 +1623,11 @@ func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.Collecti
 		} else if found {
 			// Already committed atomically before a crash or prepare-log append failure.
 			_ = tx.Abort()
+			if durable {
+				if _, syncErr := mgr.SyncForStandaloneWriteConcern(); syncErr != nil {
+					return syncErr
+				}
+			}
 			return nil
 		}
 	}
@@ -1660,7 +1666,15 @@ func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.Collecti
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if durable {
+		if _, err := mgr.SyncForStandaloneWriteConcern(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Abort releases all prepare and unique locks held by txnID and discards its
