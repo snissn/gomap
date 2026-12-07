@@ -277,7 +277,18 @@ The fixed consequences are:
   (`RotateCommandWALActiveSegment(false)`), while any un-synced new empty target
   retains `dirSyncPending` so the next explicit `Sync`, `CaptureSync`, or
   non-empty rotation persists its directory entry before acknowledging any frame
-  on that segment. If any concurrent post-frontier write advances
+  on that segment. Under `command_wal_relaxed` specifically, when the caller
+  enters via `CheckpointForImmediateCommandWALCleanup()` (used by public
+  `treedb.DB.Checkpoint` and `db.CheckpointAndConvergeCommandWAL`, which
+  immediately converge the fallback root slot and unlink covered WAL segments
+  with a WAL directory sync before returning) and `durableAppliedLSN >= frontier`
+  (with `durabilitycut` and flush-failpoint hooks inactive), teardown also skips
+  fsyncing already-closed rotated WAL segments and their rotation namespaces in
+  `syncCommandWALDependenciesWithRotationMode` while still syncing all non-WAL
+  resource dependencies; direct `CheckpointWithoutCommandWALCleanup()` callers
+  that retain closed WAL segments on disk (such as `ExportPITRBackup`) and all
+  `command_wal_durable` checkpoints preserve full rotated-segment file barriers.
+  If any concurrent post-frontier write advances
   `frontier > durableAppliedLSN` (or under `durabilitycut`, active test hooks,
   automatic checkpoints, column compactions, or direct cache-level durable
   `Checkpoint`), teardown falls back to synchronous prefix sync and rotation
