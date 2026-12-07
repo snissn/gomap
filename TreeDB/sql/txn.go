@@ -1161,7 +1161,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 				return 0, nil, metaErr
 			}
 		} else {
-			col := openCollectionOptionalInTx(c.connector.mgr, sel.From.Name)
+			col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
 			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
 			if err != nil {
 				return 0, nil, err
@@ -1216,7 +1216,7 @@ func (c *sqlConn) execInsertReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, effectiveStmt.Table)
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, effectiveStmt.Table)
 	format := docFormatForTx(col, meta)
 	dbName := DatabaseNameFromContext(ctx)
 	if err := prevalidateReturningProjection(meta, effectiveStmt.Table, dbName, effectiveStmt.Returning, params); err != nil {
@@ -1372,7 +1372,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, stmt.Table)
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	qOpts := c.connector.cfg.queryOpts
 	budget := newMemBudget(qOpts)
@@ -1552,7 +1552,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, stmt.Table)
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	qOpts := c.connector.cfg.queryOpts
 	budget := newMemBudget(qOpts)
@@ -1691,7 +1691,7 @@ func execInsertInTx(
 	if err != nil {
 		return 0, err
 	}
-	col := openCollectionOptionalInTx(mgr, stmt.Table)
+	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 
 	effectiveStmt := stmt
@@ -1925,7 +1925,7 @@ func execUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
-	col := openCollectionOptionalInTx(mgr, stmt.Table)
+	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 
 	var (
@@ -2140,7 +2140,7 @@ func execDeleteInTx(
 	if err != nil {
 		return 0, err
 	}
-	col := openCollectionOptionalInTx(mgr, stmt.Table)
+	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 
 	var ids [][]byte
 	if stmt.Using != nil {
@@ -2370,7 +2370,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		return nil, metaErr
 	}
-	col := openCollectionOptionalInTx(c.connector.mgr, sel.From.Name)
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
 	if sel.Explain {
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
@@ -2440,6 +2440,9 @@ func loadCollectionToMemTableInTx(
 	meta, err := tx.Meta(name)
 	if err != nil {
 		return nil, err
+	}
+	if tx != nil && tx.IsStagedCreated(name) {
+		col = nil
 	}
 
 	docFmt := docFormatForTx(col, meta)

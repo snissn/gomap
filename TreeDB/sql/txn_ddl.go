@@ -40,8 +40,11 @@ func cloneStringBoolMap(src map[string]bool) map[string]bool {
 	return dst
 }
 
-func openCollectionOptionalInTx(mgr *collections.CollectionManager, name string) *collections.Collection {
+func openCollectionOptionalInTx(mgr *collections.CollectionManager, tx *collections.Transaction, name string) *collections.Collection {
 	if mgr == nil || name == "" {
+		return nil
+	}
+	if tx != nil && tx.IsStagedCreated(name) {
 		return nil
 	}
 	col, err := mgr.OpenCollection(name)
@@ -229,7 +232,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 			(stmt.AsSelect.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, stmt.AsSelect.Join.Table)) {
 			rowsDriver, err = c.execExtendedSelectInTx(ctx, stmt.AsSelect, params)
 		} else {
-			col := openCollectionOptionalInTx(c.connector.mgr, stmt.AsSelect.From.Name)
+			col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.AsSelect.From.Name)
 			cs, res, sErr := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.AsSelect, params, c.connector.cfg.queryOpts)
 			if sErr != nil {
 				return nil, sErr
@@ -367,7 +370,7 @@ func validateUniqueIndexInTx(
 	meta collections.CollectionMeta,
 	def collections.IndexDefinition,
 ) error {
-	col := openCollectionOptionalInTx(mgr, table)
+	col := openCollectionOptionalInTx(mgr, tx, table)
 	docFmt := docFormatForTx(col, meta)
 	var mat *collections.StoredDocumentJSONMaterializer
 	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
@@ -566,7 +569,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	// If non-empty and the new column has a computed value (_id or SERIAL),
 	// materialize the updated rows into the tx write-set so RYOW sees them immediately.
 	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement) {
-		col := openCollectionOptionalInTx(c.connector.mgr, stmt.Table)
+		col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 		format := docFormatForTx(col, meta)
 		ids, oldRows, err := extractRowSchemaValuesFromTx(ctx, col, c.activeTx, c.stagedTemplateJSON, stmt.Table, meta)
 		if err != nil {
@@ -743,7 +746,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		items = append(items, SelectItem{Expr: u})
 	}
 	sel := &SelectStmt{Select: items, From: TableRef{Name: stmt.Table}}
-	col := openCollectionOptionalInTx(c.connector.mgr, stmt.Table)
+	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	_, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, nil, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
 	if err != nil {
 		return nil, err
@@ -990,6 +993,53 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 	}
 
+	droppedSet := make(map[string]bool)
+	earlyPhaseSet := make(map[string]bool)
+	for _, st := range stagedList {
+		if st.StagedDropped {
+			droppedSet[st.Name] = true
+			continue
+		}
+		if st.StagedCreated || (st.SchemaAltered && st.ExistedInSnap) {
+			earlyPhaseSet[st.Name] = true
+		}
+	}
+
+	// 3. Re-validate pending UNIQUE B-tree indexes on existing non-dropped,
+	// non-early-phase tables against final RYOW state before Phase 1/4 so
+	// duplicates inserted after CREATE UNIQUE INDEX cannot commit partially.
+	validatedUnique := make(map[string]bool)
+	for _, op := range ddlOps {
+		if op.kind != txDDLOpCreateIndex || op.createIdx == nil || op.createIdx.Kind != IndexKindBTree || !op.createIdx.Unique {
+			continue
+		}
+		if droppedSet[op.table] || earlyPhaseSet[op.table] {
+			continue
+		}
+		meta, mErr := tx.Meta(op.table)
+		if mErr != nil {
+			cleanupRolledBackSerialSequences(mgr, tx)
+			_ = tx.Abort()
+			return mErr
+		}
+		for _, def := range meta.Indexes {
+			if def.Name != op.createIdx.Name || !def.Unique {
+				continue
+			}
+			key := op.table + "\x00" + def.Name
+			if validatedUnique[key] {
+				break
+			}
+			if vErr := validateUniqueIndexInTx(ctx, mgr, tx, stagedTemplateJSON, op.table, meta, def); vErr != nil {
+				cleanupRolledBackSerialSequences(mgr, tx)
+				_ = tx.Abort()
+				return vErr
+			}
+			validatedUnique[key] = true
+			break
+		}
+	}
+
 	var undoFns []func()
 	var cleanupBackups []string
 	var newTempOwners []struct {
@@ -1000,7 +1050,11 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		for i := len(undoFns) - 1; i >= 0; i-- {
 			undoFns[i]()
 		}
-		cleanupRolledBackSerialSequences(mgr, tx)
+		for _, st := range stagedList {
+			if st.StagedCreated && !st.ExistedInSnap {
+				resetTableSerialSequences(mgr, st.Name)
+			}
+		}
 		_ = tx.Abort()
 	}
 
@@ -1066,10 +1120,13 @@ func (c *sqlConn) commitActiveTxWithDDL(
 			continue
 		}
 		tblName := st.Name
-		origCol := openCollectionOptionalInTx(mgr, tblName)
+		var origCol *collections.Collection
 		var policy collections.RLSPolicy
-		if origCol != nil {
-			policy = origCol.RLSPolicy()
+		if !isRecreate {
+			origCol = openCollectionOptionalInTx(mgr, tx, tblName)
+			if origCol != nil {
+				policy = origCol.RLSPolicy()
+			}
 		}
 		backupName, swapErr := stageAndSwapTxTable(ctx, mgr, tx, stagedTemplateJSON, origCol, tblName, st.Meta, policy)
 		if swapErr != nil {
@@ -1091,15 +1148,20 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		return err
 	}
 
+	// Phase 4 succeeded: always clean up backup collections and register
+	// committed temp table ownership even if Phase 5 or Phase 6 fails.
+	defer func() {
+		for _, bName := range cleanupBackups {
+			_, _ = mgr.DropCollection(bName)
+		}
+		for _, nt := range newTempOwners {
+			c.trackTempTable(nt.name, nt.token)
+		}
+	}()
+
 	// Phase 5: Apply index-only DDL ops on existing non-altered, non-dropped tables.
 	// Because Phase 4 already committed all staged DML, CreateIndex backfills
 	// both pre-existing and newly inserted rows.
-	droppedSet := make(map[string]bool)
-	for _, st := range stagedList {
-		if st.StagedDropped {
-			droppedSet[st.Name] = true
-		}
-	}
 	for _, op := range ddlOps {
 		if droppedSet[op.table] || publishedInEarlyPhase[op.table] {
 			continue
@@ -1134,13 +1196,6 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		c.untrackTempTable(st.Name)
 	}
 
-	// Phase 7: Clean up backup collections and register committed temp tables.
-	for _, bName := range cleanupBackups {
-		_, _ = mgr.DropCollection(bName)
-	}
-	for _, nt := range newTempOwners {
-		c.trackTempTable(nt.name, nt.token)
-	}
 	return nil
 }
 

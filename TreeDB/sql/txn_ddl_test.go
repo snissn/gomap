@@ -560,3 +560,185 @@ func TestSQLTxnDDL_ConcurrentIsolation(t *testing.T) {
 		t.Fatalf("concurrent txn DDL error: %v", err)
 	}
 }
+
+func TestSQLTxnDDL_CreateTableInsertOnConflict(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE upsert_new (id BIGINT PRIMARY KEY, v TEXT) ENGINE = row`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO upsert_new (id, v) VALUES (1, 'first')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("initial INSERT: %v", err)
+	}
+	var retID int64
+	var retV string
+	if err := tx.QueryRow(`INSERT INTO upsert_new (id, v) VALUES (1, 'updated') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v`).Scan(&retID, &retV); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT ON CONFLICT DO UPDATE RETURNING: %v", err)
+	}
+	if retID != 1 || retV != "updated" {
+		_ = tx.Rollback()
+		t.Fatalf("RETURNING got (%d, %q), want (1, %q)", retID, retV, "updated")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	var gotV string
+	if err := db.QueryRow(`SELECT v FROM upsert_new WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("post-commit SELECT: %v", err)
+	}
+	if gotV != "updated" {
+		t.Fatalf("post-commit v=%q, want %q", gotV, "updated")
+	}
+}
+
+func TestSQLTxnDDL_DropRecreateDifferentSchemaAndSavepointRollback(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE recreate_tbl (id BIGINT PRIMARY KEY, v TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO recreate_tbl (id, v) VALUES (1, 'orig')`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	// Part 1: DROP + CREATE with different schema + INSERT + SELECT (direct & extended) + ROLLBACK.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin 1: %v", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE recreate_tbl`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE recreate_tbl (id BIGINT PRIMARY KEY, score BIGINT, tag TEXT) ENGINE = row`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE TABLE recreate: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO recreate_tbl (id, score, tag) VALUES (1, 99, 'fresh')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT recreated: %v", err)
+	}
+	var gotScore int64
+	var gotTag string
+	if err := tx.QueryRow(`SELECT score, tag FROM recreate_tbl WHERE id = 1`).Scan(&gotScore, &gotTag); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("direct SELECT recreated: %v", err)
+	}
+	if gotScore != 99 || gotTag != "fresh" {
+		_ = tx.Rollback()
+		t.Fatalf("direct SELECT got (%d, %q), want (99, %q)", gotScore, gotTag, "fresh")
+	}
+	if err := tx.QueryRow(`WITH c AS (SELECT id, score, tag FROM recreate_tbl) SELECT score, tag FROM c WHERE id = 1`).Scan(&gotScore, &gotTag); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("extended SELECT recreated: %v", err)
+	}
+	if gotScore != 99 || gotTag != "fresh" {
+		_ = tx.Rollback()
+		t.Fatalf("extended SELECT got (%d, %q), want (99, %q)", gotScore, gotTag, "fresh")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback 1: %v", err)
+	}
+
+	var origV string
+	if err := db.QueryRow(`SELECT v FROM recreate_tbl WHERE id = 1`).Scan(&origV); err != nil {
+		t.Fatalf("post-rollback SELECT: %v", err)
+	}
+	if origV != "orig" {
+		t.Fatalf("post-rollback v=%q, want %q", origV, "orig")
+	}
+
+	// Part 2: SAVEPOINT -> DROP -> CREATE -> INSERT(id=1) -> ROLLBACK TO SAVEPOINT -> UPDATE(id=1) -> COMMIT.
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin 2: %v", err)
+	}
+	if _, err := tx2.Exec(`SAVEPOINT sp`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("SAVEPOINT: %v", err)
+	}
+	if _, err := tx2.Exec(`DROP TABLE recreate_tbl`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("DROP TABLE 2: %v", err)
+	}
+	if _, err := tx2.Exec(`CREATE TABLE recreate_tbl (id BIGINT PRIMARY KEY, score BIGINT) ENGINE = row`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("CREATE TABLE 2: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO recreate_tbl (id, score) VALUES (1, 42)`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("INSERT 2: %v", err)
+	}
+	if _, err := tx2.Exec(`ROLLBACK TO SAVEPOINT sp`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("ROLLBACK TO SAVEPOINT: %v", err)
+	}
+	if _, err := tx2.Exec(`UPDATE recreate_tbl SET v = 'updated_after_sp' WHERE id = 1`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("UPDATE after savepoint rollback: %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("Commit 2: %v", err)
+	}
+
+	var updatedV string
+	if err := db.QueryRow(`SELECT v FROM recreate_tbl WHERE id = 1`).Scan(&updatedV); err != nil {
+		t.Fatalf("post-commit SELECT 2: %v", err)
+	}
+	if updatedV != "updated_after_sp" {
+		t.Fatalf("post-commit v=%q, want %q", updatedV, "updated_after_sp")
+	}
+}
+
+func TestSQLTxnDDL_CreateUniqueIndexThenInsertDuplicateFailsAtomically(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE uniq_late_tbl (id BIGINT PRIMARY KEY, v TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("seed create: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO uniq_late_tbl (id, v) VALUES (1, 'dup')`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX idx_uniq_late_v ON uniq_late_tbl (v)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO uniq_late_tbl (id, v) VALUES (2, 'dup')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT duplicate: %v", err)
+	}
+	if err := tx.Commit(); err == nil {
+		t.Fatalf("expected Commit to fail due to duplicate value violating pending unique index")
+	}
+
+	// Verify atomicity: duplicate row (id=2) must NOT have been committed.
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM uniq_late_tbl`).Scan(&cnt); err != nil {
+		t.Fatalf("post-failed-commit COUNT: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("post-failed-commit row count=%d, want 1", cnt)
+	}
+}

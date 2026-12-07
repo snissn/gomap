@@ -812,11 +812,8 @@ func execInsertOnConflictInTxWithTarget(
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}
-	col, err := mgr.OpenCollection(stmt.Table)
-	if err != nil {
-		return 0, target, nil, err
-	}
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
+	format := docFormatForTx(col, meta)
 
 	effectiveStmt := stmt
 	if len(stmt.Columns) == 0 {
@@ -1291,7 +1288,7 @@ func decodeDocToFieldMap(
 	case collections.DocumentFormatTemplateV1:
 		if hasStagedRaw && len(stagedRawJSON) > 0 {
 			rawJSON = stagedRawJSON
-		} else {
+		} else if col != nil {
 			mat, err := col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
 				return nil, err
@@ -1301,6 +1298,8 @@ func decodeDocToFieldMap(
 			if err != nil {
 				return nil, err
 			}
+		} else {
+			rawJSON = doc
 		}
 	default:
 		rawJSON = doc
@@ -1373,7 +1372,7 @@ func findUniqueIndexConflictInTx(
 	}
 
 	var mat *collections.StoredDocumentJSONMaterializer
-	if format == collections.DocumentFormatTemplateV1 {
+	if format == collections.DocumentFormatTemplateV1 && col != nil {
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
 			return nil, nil, false, err

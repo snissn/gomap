@@ -1232,6 +1232,10 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 			}
 			delete(tx.collections, colName)
 		} else {
+			if st.view == nil && st.nativeIncarnation == 0 && st.legacyDomain == nil {
+				delete(tx.collections, colName)
+				continue
+			}
 			st.writes = nil
 			st.hasWrites = false
 			st.stagedCreated = false
@@ -1643,6 +1647,9 @@ func (tx *Transaction) keyExistsLocked(st *txnCollectionState, id []byte) (bool,
 }
 
 func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id []byte) error {
+	if st.stagedCreated || st.stagedDropped {
+		return nil
+	}
 	key := string(id)
 	if st.snapExisted != nil {
 		if _, captured := st.snapExisted[key]; captured {
@@ -3102,6 +3109,21 @@ func (tx *Transaction) HasStagedDDL() bool {
 		}
 	}
 	return false
+}
+
+// IsStagedCreated reports whether name was created (or dropped and recreated)
+// within this transaction's uncommitted DDL overlay.
+func (tx *Transaction) IsStagedCreated(name string) bool {
+	if tx == nil || name == "" {
+		return false
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed || tx.collections == nil {
+		return false
+	}
+	st, ok := tx.collections[name]
+	return ok && st.stagedCreated
 }
 
 // StagedDDLCollections returns a deterministic sorted snapshot of all
