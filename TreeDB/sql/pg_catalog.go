@@ -734,7 +734,30 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	useExtendedSchemaless := sel.HasExtended || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || sel.From.Subquery != nil || len(sel.With) > 0
+	// Mirror extendedExecCtx.evalSelect's exact native fast-path eligibility:
+	// when a non-extended SELECT * queries schemaless collection(s) without
+	// CTEs/views/subqueries/ExtraJoins, evalNativeSelect returns (_id, _doc).
+	nativeSchemalessStar := false
+	if !sel.HasExtended && sel.From.Name != "" && sel.From.Subquery == nil && len(sel.ExtraJoins) == 0 && mgr != nil {
+		if _, isCTE := localCTEs[strings.ToLower(sel.From.Name)]; !isCTE {
+			if fromCol, err := mgr.OpenCollection(sel.From.Name); err == nil && len(collectionDeclaredColumnNames(fromCol.Meta())) == 0 {
+				joinEligible := true
+				if sel.Join != nil {
+					if sel.Join.Subquery != nil {
+						joinEligible = false
+					} else if _, isJCTE := localCTEs[strings.ToLower(sel.Join.Table)]; isJCTE {
+						joinEligible = false
+					} else if jcol, jErr := mgr.OpenCollection(sel.Join.Table); jErr != nil || len(collectionDeclaredColumnNames(jcol.Meta())) > 0 {
+						joinEligible = false
+					}
+				}
+				if joinEligible && (sel.Unnest == nil || !sel.Unnest.AfterJoin) {
+					nativeSchemalessStar = true
+				}
+			}
+		}
+	}
+	useExtendedSchemaless := !nativeSchemalessStar
 
 	type viewRelSource struct {
 		name           string
@@ -827,6 +850,13 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 	out := make([]catalogColumnInfo, 0, len(sel.Select))
 	for i, c := range sel.Select {
 		if c.Star {
+			if nativeSchemalessStar {
+				out = append(out,
+					catalogColumnInfo{name: "_id", oid: 25, typlen: -1, notNull: true, dataType: "text", udtName: "text"},
+					catalogColumnInfo{name: "_doc", oid: 3802, typlen: -1, notNull: false, dataType: "jsonb", udtName: "jsonb"},
+				)
+				continue
+			}
 			var qual string
 			if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 				qual = strings.ToLower(id.Parts[len(id.Parts)-1])
