@@ -275,7 +275,7 @@ func TestPreparedInsertLateRootPointProfilesColdAndWarm(t *testing.T) {
 	profile("b")
 }
 
-func TestPreparedInsertColumnStoreSucceedsWhenSystemRootAdvancesBeforeCommit(t *testing.T) {
+func TestPreparedInsertTypedColumnSucceedsWhenSystemRootAdvancesBeforeCommit(t *testing.T) {
 	dir := t.TempDir()
 	enableColumnRetainedPlacementCommandWAL(t, dir)
 	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
