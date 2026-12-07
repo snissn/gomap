@@ -4,7 +4,54 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
 )
+
+func startNativeTestServer(tb testing.TB, cfg Config) *testEnv {
+	tb.Helper()
+	dir := tb.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		tb.Fatalf("open native owner: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		tb.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	srv := New(mgr, cfg)
+	ln, err := srv.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		_ = mgr.Close()
+		_ = owner.Close()
+		tb.Fatalf("listen: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ln)
+	}()
+	tb.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+		_ = mgr.Close()
+		_ = owner.Close()
+	})
+	return &testEnv{
+		srv:     srv,
+		mgr:     mgr,
+		cleanup: owner.Close,
+		addr:    ln.Addr().String(),
+	}
+}
 
 func hermitageExec(c *pgClient, sql string) *PGError {
 	return c.simpleQuery(sql).err
@@ -60,11 +107,16 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 			ddl:       `CREATE TABLE hermitage (id TEXT PRIMARY KEY, v INT) ENGINE = row`,
 			seedSQL:   `INSERT INTO hermitage (id, v) VALUES ('1', 10), ('2', 20)`,
 			insert3:   `INSERT INTO hermitage (id, v) VALUES ('3', 10)`,
-			allow0A00: true,
+			allow0A00: false,
 		},
 	} {
 		t.Run(spec.name, func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			var env *testEnv
+			if spec.name == "row" {
+				env = startNativeTestServer(t, Config{})
+			} else {
+				env = startTestServer(t, Config{})
+			}
 			c1 := dialPG(t, "tcp", env.addr, false)
 			defer c1.close()
 			c2 := dialPG(t, "tcp", env.addr, false)
@@ -369,10 +421,8 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 				if err := hermitageExec(c1, `BEGIN READ ONLY`); err != nil {
 					t.Fatalf("BEGIN READ ONLY: %v", err)
 				}
-				// PostgreSQL returns 25006 (read_only_sql_transaction); TreeDB currently
-				// maps ErrTransactionsUnsupported -> 0A000 (see TestPGWire_BeginIsolationLevelAndReadOnlyWhitespace).
-				if err := hermitageExec(c1, `UPDATE hermitage SET v = 99 WHERE id = '1'`); err == nil || (err.Code != "25006" && err.Code != SQLStateFeatureNotSupported) {
-					t.Fatalf("UPDATE in READ ONLY txn: got %v, want SQLSTATE 25006 or 0A000", err)
+				if err := hermitageExec(c1, `UPDATE hermitage SET v = 99 WHERE id = '1'`); err == nil || err.Code != SQLStateReadOnlySQLTransaction {
+					t.Fatalf("UPDATE in READ ONLY txn: got %v, want SQLSTATE %s", err, SQLStateReadOnlySQLTransaction)
 				}
 				_ = hermitageExec(c1, `ROLLBACK`)
 

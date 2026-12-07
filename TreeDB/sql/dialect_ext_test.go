@@ -982,11 +982,17 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		}
 	}
 
+	// Pure literal SELECT (zero table reads) is safe and supported inside a transaction.
+	var litVal int64
+	if err := tx.QueryRow(`SELECT 1 + 2`).Scan(&litVal); err != nil || litVal != 3 {
+		t.Fatalf("literal SELECT inside tx: got (%d, %v), want (3, nil)", litVal, err)
+	}
+
 	rejectedQueries := []struct {
 		name string
 		sql  string
 	}{
-		{"literal_select", `SELECT 1`},
+		{"scalar_subquery_select", `SELECT (SELECT score FROM items LIMIT 1)`},
 		{"cte", `WITH c AS (SELECT _id, score FROM items) SELECT _id FROM c`},
 		{"window", `SELECT _id, ROW_NUMBER() OVER (ORDER BY score) FROM items`},
 		{"view", `SELECT _id, name FROM v_items`},
