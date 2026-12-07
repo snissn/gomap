@@ -717,4 +717,13 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("n = %d, want -1", n)
 		}
 	})
+
+	t.Run("cyclic_view_through_scalar_subquery_rejected_in_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE VIEW cyc_v AS SELECT (SELECT n FROM cyc_v) AS n`); err != nil {
+			t.Fatalf("CREATE VIEW cyc_v: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cyc_cp AS SELECT n FROM cyc_v WITH NO DATA`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for cyclic view through scalar subquery, got %v", err)
+		}
+	})
 }

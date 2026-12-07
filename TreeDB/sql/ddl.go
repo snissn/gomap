@@ -1757,8 +1757,13 @@ func inferCTASProjectionSchema(
 		if name == "" {
 			name = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
 		}
+		var exprErr error
+		t := inferCTASExprType(ctx, mgr, item.Expr, sourceTypes, params, cteSchemas, seenViews, &exprErr)
+		if exprErr != nil {
+			return nil, nil, exprErr
+		}
 		outCols = append(outCols, name)
-		outTypes = append(outTypes, inferCTASExprType(ctx, mgr, item.Expr, sourceTypes, params, cteSchemas))
+		outTypes = append(outTypes, t)
 	}
 	return outCols, outTypes, nil
 }
@@ -1770,8 +1775,10 @@ func inferCTASExprType(
 	sourceTypes map[string]string,
 	params []ParamValue,
 	cteSchemas map[string]ctasSourceSchema,
+	seenViews map[string]bool,
+	errOut *error,
 ) string {
-	if e == nil {
+	if e == nil || (errOut != nil && *errOut != nil) {
 		return ""
 	}
 	switch n := e.(type) {
@@ -1807,7 +1814,7 @@ func inferCTASExprType(
 		}
 	case *ParamExpr:
 		if n.Index >= 0 && n.Index < len(params) {
-			return inferCTASExprType(ctx, mgr, &LiteralExpr{Val: params[n.Index].Val}, sourceTypes, params, cteSchemas)
+			return inferCTASExprType(ctx, mgr, &LiteralExpr{Val: params[n.Index].Val}, sourceTypes, params, cteSchemas, seenViews, errOut)
 		}
 		return ""
 	case *CastExpr:
@@ -1833,13 +1840,13 @@ func inferCTASExprType(
 	case *ArrayExpr:
 		return "JSON"
 	case *SubscriptExpr:
-		return inferCTASSubscriptType(ctx, mgr, n, sourceTypes, params, cteSchemas)
+		return inferCTASSubscriptType(ctx, mgr, n, sourceTypes, params, cteSchemas, seenViews, errOut)
 	case *UnaryExpr:
 		switch n.Op {
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
 			return "BOOL"
 		case query.OpNeg:
-			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas)
+			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
 			if t == "UBIGINT" {
 				return ctasTypeMixed
 			}
@@ -1854,8 +1861,8 @@ func inferCTASExprType(
 		case query.OpDiv:
 			return "DOUBLE"
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
-			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas)
-			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas)
+			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
 			if lt == "DOUBLE" || rt == "DOUBLE" {
 				return "DOUBLE"
 			}
@@ -1883,7 +1890,7 @@ func inferCTASExprType(
 			return "BIGINT"
 		case "SIGN":
 			if len(n.Args) > 0 {
-				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas)
+				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 				if t == "DOUBLE" {
 					return "DOUBLE"
 				}
@@ -1894,8 +1901,8 @@ func inferCTASExprType(
 			return "DOUBLE"
 		case "MOD", "DIV":
 			if len(n.Args) == 2 {
-				lt := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas)
-				rt := inferCTASExprType(ctx, mgr, n.Args[1], sourceTypes, params, cteSchemas)
+				lt := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
+				rt := inferCTASExprType(ctx, mgr, n.Args[1], sourceTypes, params, cteSchemas, seenViews, errOut)
 				if lt == "DOUBLE" || rt == "DOUBLE" {
 					return "DOUBLE"
 				}
@@ -1914,7 +1921,7 @@ func inferCTASExprType(
 			return "DOUBLE"
 		case "CEIL", "CEILING", "FLOOR", "ROUND", "TRUNC":
 			if len(n.Args) > 0 {
-				if t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas); t != "" {
+				if t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
 					return t
 				}
 			}
@@ -1923,13 +1930,13 @@ func inferCTASExprType(
 			return "TEXT"
 		case "SUM", "MIN", "MAX", "ABS", "NULLIF":
 			if len(n.Args) > 0 {
-				return inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas)
+				return inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
 			return ""
 		case "COALESCE":
 			branchTypes := make([]string, 0, len(n.Args))
 			for _, a := range n.Args {
-				if t := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas); t != "" {
+				if t := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
 					branchTypes = append(branchTypes, t)
 				}
 			}
@@ -1948,40 +1955,46 @@ func inferCTASExprType(
 			return "DOUBLE"
 		case "SUM", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
 			if len(n.Func.Args) > 0 {
-				return inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas)
+				return inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
 			return ""
 		case "LAG", "LEAD":
 			var branchTypes []string
 			if len(n.Func.Args) > 0 {
-				if t := inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas); t != "" {
+				if t := inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
 					branchTypes = append(branchTypes, t)
 				}
 			}
 			if len(n.Func.Args) >= 3 {
-				if t := inferCTASExprType(ctx, mgr, n.Func.Args[2], sourceTypes, params, cteSchemas); t != "" {
+				if t := inferCTASExprType(ctx, mgr, n.Func.Args[2], sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
 					branchTypes = append(branchTypes, t)
 				}
 			}
 			return unifyCTASBranchTypes(branchTypes)
 		default:
-			return inferCTASExprType(ctx, mgr, n.Func, sourceTypes, params, cteSchemas)
+			return inferCTASExprType(ctx, mgr, n.Func, sourceTypes, params, cteSchemas, seenViews, errOut)
 		}
 	case *CaseExpr:
 		branchTypes := make([]string, 0, len(n.Whens)+1)
 		for _, w := range n.Whens {
-			if t := inferCTASExprType(ctx, mgr, w.Result, sourceTypes, params, cteSchemas); t != "" {
+			if t := inferCTASExprType(ctx, mgr, w.Result, sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
 				branchTypes = append(branchTypes, t)
 			}
 		}
-		if t := inferCTASExprType(ctx, mgr, n.Else, sourceTypes, params, cteSchemas); t != "" {
+		if t := inferCTASExprType(ctx, mgr, n.Else, sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
 			branchTypes = append(branchTypes, t)
 		}
 		return unifyCTASBranchTypes(branchTypes)
 	case *SubqueryExpr:
 		if n.Query != nil {
-			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas, nil)
-			if err == nil && len(sTypes) > 0 {
+			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas, seenViews)
+			if err != nil {
+				if errors.Is(err, ErrUnsupportedSQL) && errOut != nil && *errOut == nil {
+					*errOut = err
+				}
+				return ""
+			}
+			if len(sTypes) > 0 {
 				return sTypes[0]
 			}
 		}
@@ -2036,6 +2049,8 @@ func inferCTASSubscriptType(
 	sourceTypes map[string]string,
 	params []ParamValue,
 	cteSchemas map[string]ctasSourceSchema,
+	seenViews map[string]bool,
+	errOut *error,
 ) string {
 	depth := 0
 	var cur Expr = sub
@@ -2047,7 +2062,7 @@ func inferCTASSubscriptType(
 		depth++
 		cur = s.Target
 	}
-	return inferCTASArrayElemTypeAtDepth(ctx, mgr, cur, depth, sourceTypes, params, cteSchemas)
+	return inferCTASArrayElemTypeAtDepth(ctx, mgr, cur, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
 }
 
 func inferCTASArrayElemTypeAtDepth(
@@ -2058,8 +2073,10 @@ func inferCTASArrayElemTypeAtDepth(
 	sourceTypes map[string]string,
 	params []ParamValue,
 	cteSchemas map[string]ctasSourceSchema,
+	seenViews map[string]bool,
+	errOut *error,
 ) string {
-	if target == nil || depth <= 0 {
+	if target == nil || depth <= 0 || (errOut != nil && *errOut != nil) {
 		return ""
 	}
 	switch n := target.(type) {
@@ -2081,9 +2098,9 @@ func inferCTASArrayElemTypeAtDepth(
 		for _, elem := range n.Elements {
 			var t string
 			if depth == 1 {
-				t = inferCTASExprType(ctx, mgr, elem, sourceTypes, params, cteSchemas)
+				t = inferCTASExprType(ctx, mgr, elem, sourceTypes, params, cteSchemas, seenViews, errOut)
 			} else {
-				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, elem, depth-1, sourceTypes, params, cteSchemas)
+				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, elem, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
 			if t == "" {
 				continue
@@ -2108,9 +2125,9 @@ func inferCTASArrayElemTypeAtDepth(
 			}
 			var t string
 			if depth == 1 {
-				t = inferCTASExprType(ctx, mgr, &LiteralExpr{Val: elem}, sourceTypes, params, cteSchemas)
+				t = inferCTASExprType(ctx, mgr, &LiteralExpr{Val: elem}, sourceTypes, params, cteSchemas, seenViews, errOut)
 			} else {
-				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, &LiteralExpr{Val: elem}, depth-1, sourceTypes, params, cteSchemas)
+				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, &LiteralExpr{Val: elem}, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
 			if t == "" {
 				continue
