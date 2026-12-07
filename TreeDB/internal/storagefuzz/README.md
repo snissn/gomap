@@ -27,7 +27,7 @@
 - **F1-enc — Encryption at Rest (`encryption_test.go`, `encryption_unix_test.go`, `TreeDB/collections/storagefuzz_encryption_test.go`):**
   - `TestStorageEncryptionSmoke` / `TestStorageEncryptionStress`: encrypted KV fuzz across all 3 durability profiles + `cow_btree` and compress-then-encrypt codecs (`Off`, `Block/Snappy`, `Block/LZ4`, `Block/ZSTD`, `Dict`, `Auto`) with `HistoryOracle` parity across clean/read-only reopens; ciphertext non-plaintext witnesses on `wal` and `value_vlog` files; encrypted `ValueLogRewriteOnline`, `ValueLogGC`, and `CompactIndex` maintenance; fail-closed negative controls (missing key, wrong key, unknown key ID, and occupied-frame payload byte-flip in `value_vlog` and `wal`); and concurrent `-race` chaos with `goleak.VerifyNone`.
   - `TestStorageEncryptionProcessKillSmoke` / `TestStorageEncryptionProcessKillStress` (`//go:build linux || darwin`): real subprocess `SIGKILL` crash-reopen with `EncryptionKeyRing` enabled, `HistoryOracle` durable prefix parity, double-reopen idempotence, and post-recovery encrypted writes + `ValueLogGC`.
-  - `TestStorageCollectionsEncryptionSmoke` / `TestStorageCollectionsEncryptionStress`: encrypted `.tca` column-asset fuzz (`InsertBatch`, `Update`, `DeleteDocument`, `CompactStorage`, `PlanColumnAssetReachability`, `ColumnAssetGC` with full `.tca` file-set verification on Unix and dry-run on Windows), `.tca` non-plaintext witness, clean reopen parity, and fail-closed missing-key / wrong-key / `.tca` payload tamper checks.
+  - `TestStorageCollectionsEncryptionSmoke` / `TestStorageCollectionsEncryptionStress` / `TestStorageCollectionsEncryptionKeyRotationSmoke` / `TestStorageCollectionsEncryptionKeyRotationStress`: encrypted `.tca` column-asset fuzz (`InsertBatch`, `Update`, `DeleteDocument`, `CompactStorage`, `PlanColumnAssetReachability`, `ColumnAssetGC` with full `.tca` file-set verification on Unix and dry-run on Windows), `.tca` non-plaintext witness, live in-place `v1 -> {v1,v2}` key rotation + `ColumnAssetRewrite(ForceRewriteAll: true)` + `{v2}`-only retirement with physical deletion of all pre-rotation `v1` `.tca` files on Unix, clean reopen parity, and fail-closed missing-key / wrong-key / retired-key / `.tca` payload tamper checks.
 - **F2 — Stateful Collections & Index Fuzzer (`TreeDB/collections/storagefuzz_fuzz_test.go`, `FuzzStorageCollections`, `TestStorageCollectionsStress`):**
   - Coverage-guided fuzzing over `collections` document inserts/updates/deletes, secondary indexes, unique constraints, text queries, column-shredded assets, checkpoints, compaction, and reopen parity against an in-memory reference model, backed by a checked-in seed corpus under `TreeDB/collections/testdata/fuzz/FuzzStorageCollections/`.
 - **F3 — `ENOSPC` / `EIO` Durability-Cut Fault Injection (`fault_inject_test.go`):**
@@ -46,6 +46,14 @@
 - **W3-3 — Cross-Restart Torn / Partial-Write Tail Truncation (`truncation_test.go`, `TreeDB/collections/storagefuzz_tca_truncation_test.go`):**
   - `TestStorageTruncationSmoke` / `TestStorageTruncationStress` & `TestStorageTCATruncationSmoke` / `TestStorageTCATruncationStress`: systematic torn/partial-write mutations across WAL (`fixedWAL` + stream WAL), `value_vlog` grouped frames (uncompressed, compressed, and encrypted + CRC-repaired AEAD tamper), `index.db` dual meta slots, `format.json`, `leaf_vlog/manifest*.json`, and `.tca` column assets, asserting zero panics, strict checkpoint floors, positive WAL prefix-recovery witnesses, and typed fail-closed corruption errors.
 
+### Wave 4
+- **W4-1 — SQL Transactions & Concurrent MVCC (`TreeDB/sql/storagefuzz_sql_mvcc_test.go`, `#6670`):**
+  - `TestStorageSQLMVCCSmoke` / `TestStorageSQLMVCCStress` / `TestStorageSQLMVCCRaceStress`: stateful SQL transaction lifecycle (`BEGIN`/`COMMIT`/`ROLLBACK`), RYOW, duplicate-key `ErrDocumentExists` preservation, empty-table aggregate parity, fail-closed guards (`SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `RELEASE SAVEPOINT`, nested `BEGIN`, DDL-in-tx), concurrent `-race` MVCC transfers with synchronized snapshot-isolation + `ErrTxnConflict` barrier, and reopen parity across `ENGINE = row` and JSON tables.
+- **W4-2 — Cluster 2PC & Change-Stream v2 Resume-Token Chaos (`TreeDB/mongo_gateway/storagefuzz_cluster_2pc_changestream_test.go`, `#6671`):**
+  - `TestStorageCluster2PCChangeStreamSmoke` / `TestStorageCluster2PCChangeStreamStress` / `TestStorageCluster2PCChangeStreamRaceStress`: multi-shard 2PC Phase-1/Phase-2 fault chaos (including post-effect lost-ack faults), `pendingRecovery` convergence & TTL/capacity eviction, multi-group change-stream v2 composite resume-token chaos with independent canonical ordering oracle, provider-wide failover (`ErrClusterTxnSteppedDown` / `ErrChangeStreamClosed`), and concurrent `-race` atomicity & cursor cleanup verification.
+- **W4-3 — Encrypted Multi-Node Raft + PITR Fault Chaos (`TreeDB/nativewire/storagefuzz_raft_pitr_enc_test.go`, `#6672`):**
+  - `TestStorageRaftEncryptedPITRSmoke` / `TestStorageRaftEncryptedPITRStress` / `TestStorageRaftEncryptedPITRRaceStress`: 3-node encrypted HashiCorp Raft failover + lagging-follower snapshot replacement proof + historical/latest encrypted PITR export/restore parity, ciphertext non-plaintext scans across `wal/`, `value_vlog/`, `leaf_vlog/`, 12 fail-closed negative controls (missing/wrong keyring, tampered WAL AEAD tag with recomputed CRC32/SHA-256, truncated WAL, corrupt base), and concurrent `-race` chaos.
+
 ## Real Production Bugs Caught
 
 - **`#6356`** (Wave 1, PR `#6363`): `skiplist` empty-shard rotation desynchronizing `db.queueRangeSpans` and dropping queued `DeleteRange` spans (key resurrection).
@@ -55,6 +63,9 @@
 - **`#6587`** (Wave 3 W3-1, PR `#6588`): `RestorePITRBackup` failed unconditionally on `ProfileCommandWALRelaxed` archives (`validateResolvedDurabilityProfile` conflict) and lost `%w` crypto error causes in `scanAndValidatePITRWALEntries`.
 - **`#6591`** (Wave 3 W3-2, PR `#6593`): Single-threaded no-op `Update` after buffered `InsertBatch` on a CommandWAL typed-column collection failed with false `concurrent schema modification detected [diff=manifest_progress]`.
 - **`#6597`** (Wave 3 W3-2, PR `#6598`): Immediate `Update` on a buffered document in a `text-v2` indexed collection failed with false `ErrMalformedTextIndexStorage` (`missing live text-v2 ordinal for delete`).
+- **`#6684`** (Wave 4 W4-3, PR `#6687`): `filterCommandWALSegmentsForLegacyReplay` omitted `db.frameCipher`, breaking `Open(ReadOnly: true, CommandWAL: true, EncryptionKeyRing: ring)` and all encrypted Raft snapshots (`ExportRaftSnapshotV1`) with `crypto.ErrMissingKeyRing`.
+- **`#6693`** (Encrypted `.tca` rotation, PR `#6700`): `ColumnAssetRewrite` published a `Set`-only delta over `BaseRoot: state.baseRoot` without tombstones for dropped `seg/<oldFileID>` segment-ownership markers (and `normalizeColumnManifestSegmentOwnership` aliased `records[:0]`), corrupting `ActiveManifest.Checksum` on disk.
+- **`#6695`** (Wave 4 W4-2 audit, open): Overlapping `abortTransaction` during a failing multi-shard `commitTransaction` (`entry.committing == true`) can return false `ok: 1.0` while `pendingRecovery` still holds unresolved prepared shard locks.
 
 ## Running & Replaying Locally
 
@@ -85,11 +96,17 @@ Deeper matrices are gated behind `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorageCutM
 
 ```sh
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress|EncryptionPITRStress|EncryptionKeyRotationStress|EncryptionFaultInjectStress|TruncationStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./TreeDB/internal/storagefuzz
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageCollections(Stress|EncryptionStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$' ./TreeDB/collections
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageCollections(Stress|EncryptionStress|EncryptionKeyRotationStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$' ./TreeDB/collections
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageMVCCStress$' ./TreeDB/mvcc
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageSQLMVCCStress$' ./TreeDB/sql
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageCluster2PCChangeStreamStress$' ./TreeDB/mongo_gateway
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageRaftEncryptedPITRStress$' ./TreeDB/nativewire
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' ./TreeDB/internal/storagefuzz
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$' ./TreeDB/internal/storagefuzz
 TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageMVCCRaceStress$' ./TreeDB/mvcc
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageSQLMVCCRaceStress$' ./TreeDB/sql
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageCluster2PCChangeStreamRaceStress$' ./TreeDB/mongo_gateway
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaftEncryptedPITRRaceStress$' ./TreeDB/nativewire
 ```
 
 ### Checked-In Fuzz Corpora
@@ -105,7 +122,7 @@ All `storagefuzz` verification runs directly on GitHub Actions CI (no separate n
 | Workflow / Trigger | Platforms | What Runs |
 | --- | --- | --- |
 | **PR CI** (`.github/workflows/ci.yml`, Tier 1 surgical & `main_fast`) | Linux (`ubuntu-latest`); macOS/Windows when `TreeDB/internal/storagefuzz` itself is touched on OS-escalated paths | Automatically includes `./TreeDB/internal/storagefuzz` on Linux whenever core TreeDB storage or durability-testing paths change (all Wave 1 + Wave 2 smoke tests and checked-in `FuzzStorageKV` corpus). Touching `TreeDB/internal/storagefuzz` on PRs also runs Linux `-race`. |
-| **Full Matrix Sweep** (`.github/workflows/ci-full-sweep.yml`, `[ci full]`, `ci:full` label, 8h schedule, `workflow_dispatch`) | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) | Full `./TreeDB/internal/storagefuzz` package on Linux, macOS, Windows (shard 7), and Linux `-race` (`treedb-race`), plus `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress)`, `Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)`, `TestStorageCollections(Stress|EncryptionStress)`, `-fuzz '^FuzzStorageKV$' -fuzztime=60s`, and `-fuzz '^FuzzStorageCollections$' -fuzztime=30s` on `treedb-ubuntu` shard 1; `TestStorageRaceStress` + `TestCOWConcurrentRaceChaos` + `TestStorageEncryptionStress/concurrent_race_chaos_stress` on `treedb-race` shard 1). |
+| **Full Matrix Sweep** (`.github/workflows/ci-full-sweep.yml`, `[ci full]`, `ci:full` label, 8h schedule, `workflow_dispatch`) | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) | Full `./TreeDB/internal/storagefuzz` package on Linux, macOS, Windows (shard 7), and Linux `-race` (`treedb-race`), plus `TREEDB_STORAGEFUZZ_STRESS=1` across Wave 1–4 (`./internal/storagefuzz`, `./collections` including `EncryptionKeyRotationStress`, `./mvcc`, `./sql`, `./mongo_gateway`, `./nativewire`, `-fuzz '^FuzzStorageKV$' -fuzztime=60s`, and `-fuzz '^FuzzStorageCollections$' -fuzztime=30s` on `treedb-ubuntu` shard 1; `-race` stress suites across `./internal/storagefuzz`, `./mvcc`, `./sql`, `./mongo_gateway`, and `./nativewire` on `treedb-race` shard 1). |
 
 ## Platform Notes
 

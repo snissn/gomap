@@ -221,20 +221,26 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
             any(
                 line.startswith("go test ")
                 and "./collections" in line
-                and "-run '^TestStorageCollections(Stress|EncryptionStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$'" in line
+                and "-run '^TestStorageCollections(Stress|EncryptionStress|EncryptionKeyRotationStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$'" in line
                 for line in fuzz_lines
             ),
             f"missing collections stress command in treedb-ubuntu: {fuzz_lines}",
         )
-        self.assertTrue(
-            any(
-                line.startswith("go test ")
-                and "./mvcc" in line
-                and "-run '^TestStorageMVCCStress$'" in line
-                for line in fuzz_lines
-            ),
-            f"missing mvcc stress command in treedb-ubuntu: {fuzz_lines}",
-        )
+        for expected_pkg, expected_run in (
+            ("./mvcc", "-run '^TestStorageMVCCStress$'"),
+            ("./sql", "-run '^TestStorageSQLMVCCStress$'"),
+            ("./mongo_gateway", "-run '^TestStorageCluster2PCChangeStreamStress$'"),
+            ("./nativewire", "-run '^TestStorageRaftEncryptedPITRStress$'"),
+        ):
+            self.assertTrue(
+                any(
+                    line.startswith("go test ")
+                    and expected_pkg in line
+                    and expected_run in line
+                    for line in fuzz_lines
+                ),
+                f"missing stress command ({expected_pkg} {expected_run}) in treedb-ubuntu: {fuzz_lines}",
+            )
         self.assertTrue(
             any(
                 line.startswith("go test ")
@@ -269,6 +275,9 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
             ("./internal/storagefuzz", "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$'"),
             ("./internal/storagefuzz", "-run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$'"),
             ("./mvcc", "-run '^TestStorageMVCCRaceStress$'"),
+            ("./sql", "-run '^TestStorageSQLMVCCRaceStress$'"),
+            ("./mongo_gateway", "-run '^TestStorageCluster2PCChangeStreamRaceStress$'"),
+            ("./nativewire", "-run '^TestStorageRaftEncryptedPITRRaceStress$'"),
         ):
             self.assertTrue(
                 any(
