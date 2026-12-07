@@ -210,13 +210,13 @@ func TestCompactStorage_UnknownSegmentEvacuation_StreamsWithoutFullMaterializati
 			t.Fatalf("Get(%s) after reopen failed: len=%d err=%v", id, len(doc), err)
 		}
 	}
-	// Verify remapped typed-column assets via a column scan after reopen.
+	// Verify remapped typed-column assets across all retained parts after reopen.
 	reopenSummary, err := reopenedCol.inspectTypedStorageManifestSummary(ctx)
 	if err != nil {
 		t.Fatalf("inspectTypedStorageManifestSummary after reopen: %v", err)
 	}
-	if reopenSummary.liveRows != totalRows {
-		t.Fatalf("reopened manifest liveRows=%d, want %d", reopenSummary.liveRows, totalRows)
+	if reopenSummary.liveParts != 3 {
+		t.Fatalf("reopened manifest liveParts=%d, want 3", reopenSummary.liveParts)
 	}
 	reopenCount, err := reopenedCol.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
 	if err != nil {
@@ -224,6 +224,19 @@ func TestCompactStorage_UnknownSegmentEvacuation_StreamsWithoutFullMaterializati
 	}
 	if reopenCount.Count != int64(totalRows) {
 		t.Fatalf("reopened CountDocuments=%d, want %d", reopenCount.Count, totalRows)
+	}
+	reopenFiltered, err := reopenedCol.CountDocuments(ctx, DocumentFilter{
+		Predicates: []FieldPredicate{{
+			Field: "time_us",
+			Op:    FilterOpGte,
+			Value: FieldInt64(1700000000000000),
+		}},
+	}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(time_us>=1700000000000000) after reopen: %v", err)
+	}
+	if reopenFiltered.Count != int64(totalRows) {
+		t.Fatalf("reopened filtered CountDocuments=%d, want %d", reopenFiltered.Count, totalRows)
 	}
 }
 
