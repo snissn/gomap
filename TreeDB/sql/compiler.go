@@ -1589,7 +1589,7 @@ func trimTrailingSpacesExpr(e *query.Expr) *query.Expr {
 
 func isComparisonBinaryOp(op query.BinaryOp) bool {
 	switch op {
-	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom:
 		return true
 	default:
 		return false
@@ -1600,6 +1600,13 @@ func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.E
 	if isComparisonBinaryOp(op) && isFixedCharCastExpr(leftAST) && isFixedCharCastExpr(rightAST) {
 		l = trimTrailingSpacesExpr(l)
 		r = trimTrailingSpacesExpr(r)
+	} else if op == query.OpConcat {
+		if isFixedCharCastExpr(leftAST) {
+			l = trimTrailingSpacesExpr(l)
+		}
+		if isFixedCharCastExpr(rightAST) {
+			r = trimTrailingSpacesExpr(r)
+		}
 	}
 	return query.Bin(op, l, r)
 }

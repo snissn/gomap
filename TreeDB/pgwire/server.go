@@ -2456,8 +2456,10 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 	case *tdbsql.BinaryExpr:
 		switch x.Op {
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr:
 			return OIDBool
+		case query.OpConcat:
+			return OIDText
 		case query.OpDiv:
 			return OIDFloat8
 		case query.OpAdd, query.OpSub, query.OpMul:
@@ -2750,8 +2752,10 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				return OIDInt8
 			}
 			return 0
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr:
 			return OIDBool
+		case query.OpConcat:
+			return OIDText
 		default:
 			return 0
 		}
@@ -2780,6 +2784,17 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 	}
 	switch x := e.(type) {
 	case *tdbsql.BinaryExpr:
+		if x.Op == query.OpConcat {
+			if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = OIDText
+			}
+			if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = OIDText
+			}
+			collectExprParamOIDs(x.Left, scope, out)
+			collectExprParamOIDs(x.Right, scope, out)
+			return
+		}
 		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
 			if oid := inferParamExprOID(x.Left, scope); oid != 0 {
 				out[pe.Index] = oid

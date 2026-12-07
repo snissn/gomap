@@ -1341,7 +1341,7 @@ func (p *parser) parseExists(negated bool) (Expr, error) {
 }
 
 func (p *parser) parseComparison() (Expr, error) {
-	left, err := p.parseAdditive()
+	left, err := p.parseConcat()
 	if err != nil {
 		return nil, err
 	}
@@ -1364,7 +1364,7 @@ func (p *parser) parseComparison() (Expr, error) {
 			op = query.OpGte
 		}
 		p.advance()
-		right, err := p.parseAdditive()
+		right, err := p.parseConcat()
 		if err != nil {
 			return nil, err
 		}
@@ -1376,6 +1376,21 @@ func (p *parser) parseComparison() (Expr, error) {
 		if p.cur.Kind == TokNot {
 			negated = true
 			p.advance()
+		}
+		if p.cur.Kind == TokDistinct {
+			p.advance()
+			if _, err := p.expect(TokFrom); err != nil {
+				return nil, err
+			}
+			right, err := p.parseConcat()
+			if err != nil {
+				return nil, err
+			}
+			op := query.OpIsDistinctFrom
+			if negated {
+				op = query.OpIsNotDistinctFrom
+			}
+			return &BinaryExpr{Op: op, Left: left, Right: right}, nil
 		}
 		if _, err := p.expect(TokNull); err != nil {
 			return nil, err
@@ -1434,14 +1449,14 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 
 	case TokBetween:
 		p.advance()
-		low, err := p.parseAdditive()
+		low, err := p.parseConcat()
 		if err != nil {
 			return nil, err
 		}
 		if _, err := p.expect(TokAnd); err != nil {
 			return nil, err
 		}
-		high, err := p.parseAdditive()
+		high, err := p.parseConcat()
 		if err != nil {
 			return nil, err
 		}
@@ -1450,7 +1465,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	case TokLike, TokILike:
 		ci := p.cur.Kind == TokILike
 		p.advance()
-		pat, err := p.parseAdditive()
+		pat, err := p.parseConcat()
 		if err != nil {
 			return nil, err
 		}
@@ -1459,6 +1474,26 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	default:
 		return nil, fmt.Errorf("%w: expected IN, BETWEEN, LIKE, or ILIKE after NOT at offset %d", ErrSyntax, p.cur.Pos)
 	}
+}
+
+// parseConcat parses PostgreSQL `||` concatenation at lower precedence than
+// additive/multiplicative arithmetic (`'a' || 1 + 2` == `'a' || (1 + 2)`).
+// Uses native query.OpConcat so NULL propagates per PostgreSQL semantics and
+// chained `||` parsing/lowering stays O(N) with zero operand duplication.
+func (p *parser) parseConcat() (Expr, error) {
+	left, err := p.parseAdditive()
+	if err != nil {
+		return nil, err
+	}
+	for p.cur.Kind == TokConcat {
+		p.advance()
+		right, err := p.parseAdditive()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Op: query.OpConcat, Left: left, Right: right}
+	}
+	return left, nil
 }
 
 func (p *parser) parseAdditive() (Expr, error) {
