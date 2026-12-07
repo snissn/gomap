@@ -875,3 +875,34 @@ func TestPGScalarFuncs_CodexRound9OverflowScaleTruncRound(t *testing.T) {
 		}
 	}
 }
+
+func TestPGScalarFuncs_CodexRound10ZeroCopyStringInput(t *testing.T) {
+	// P2 4819983865: ASCII and STRPOS must inspect large inputs without copying the entire string.
+	large := "A" + strings.Repeat("b", 4<<20) + "needle"
+	arena := query.NewByteArena(1 << 20)
+	resolve := func(string) int { return -1 }
+
+	ceAscii, err := query.CompileExpr(query.Call("ascii", query.Lit(query.StringValue(large))), resolve, nil)
+	if err != nil {
+		t.Fatalf("compile ascii: %v", err)
+	}
+	gotA, err := ceAscii.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL)
+	if err != nil || gotA.Kind != query.KindInt64 || gotA.I64 != 65 {
+		t.Fatalf("ascii(large): got (%+v, %v), want 65", gotA, err)
+	}
+	if arena.AllocatedBytes() != 0 {
+		t.Fatalf("ascii(large) allocated %d arena bytes, want 0", arena.AllocatedBytes())
+	}
+
+	cePos, err := query.CompileExpr(query.Call("strpos", query.Lit(query.StringValue(large)), query.Lit(query.StringValue("needle"))), resolve, nil)
+	if err != nil {
+		t.Fatalf("compile strpos: %v", err)
+	}
+	gotP, err := cePos.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL)
+	if err != nil || gotP.Kind != query.KindInt64 || gotP.I64 != int64((4<<20)+2) {
+		t.Fatalf("strpos(large, needle): got (%+v, %v), want %d", gotP, err, (4<<20)+2)
+	}
+	if arena.AllocatedBytes() != 0 {
+		t.Fatalf("strpos(large, needle) allocated %d arena bytes, want 0", arena.AllocatedBytes())
+	}
+}

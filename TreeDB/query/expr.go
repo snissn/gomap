@@ -2311,18 +2311,21 @@ func scalarValueAsInt64(v Value) (int64, bool) {
 	}
 }
 
+// scalarValueAsString returns a read-only zero-copy string view of v for
+// transient scalar evaluation. Callers must copy any returned substring via
+// scalarStringResult or arena.Alloc rather than retaining the view past Eval.
 func scalarValueAsString(v Value, arena *ByteArena) (string, bool, error) {
 	if v.IsNullOrMissing() {
 		return "", false, nil
 	}
 	if v.Kind == KindString || v.Kind == KindBytes {
-		return string(v.Bytes), true, nil
+		return StringBytesValue(v.Bytes).AsStringUnsafe(), true, nil
 	}
 	b, err := FormatValueString(v, arena)
 	if err != nil {
 		return "", false, err
 	}
-	return string(b), true, nil
+	return StringBytesValue(b).AsStringUnsafe(), true, nil
 }
 
 func scalarStringResult(s string, arena *ByteArena) (Value, error) {
