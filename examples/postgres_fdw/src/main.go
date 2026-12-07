@@ -1139,7 +1139,17 @@ func main() {
 	fmt.Println(ln.Addr())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() { <-ctx.Done(); _ = ln.Close() }()
+	var connsMu sync.Mutex
+	activeConns := make(map[net.Conn]struct{})
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+		connsMu.Lock()
+		for c := range activeConns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 32)
 	for {
@@ -1149,8 +1159,26 @@ func main() {
 		}
 		select {
 		case slots <- struct{}{}:
+			connsMu.Lock()
+			if ctx.Err() != nil {
+				connsMu.Unlock()
+				_ = c.Close()
+				<-slots
+				continue
+			}
+			activeConns[c] = struct{}{}
+			connsMu.Unlock()
 			wg.Add(1)
-			go func() { defer wg.Done(); defer func() { <-slots }(); sessionWithOwner(c, owner, secret) }()
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() {
+					connsMu.Lock()
+					delete(activeConns, conn)
+					connsMu.Unlock()
+					<-slots
+				}()
+				sessionWithOwner(conn, owner, secret)
+			}(c)
 		default:
 			_ = c.Close()
 		}

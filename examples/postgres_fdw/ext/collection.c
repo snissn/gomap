@@ -601,6 +601,9 @@ static uint32_t col_ensure_open_ex(const ColTableMeta *m, bool write,
     }
   }
 
+  if (!coll_xact_active)
+    ipc_drop_if_peer_closed();
+
   bool explicit_txn = !explain_only && IsTransactionBlock();
   bool autocommit_read = !explain_only && !write && !explicit_txn;
   uint64_t gen = ipc_conn_generation();

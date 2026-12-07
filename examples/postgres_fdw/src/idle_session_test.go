@@ -16,16 +16,19 @@ func TestSessionIdleSurvivesBeyondRequestDeadline(t *testing.T) {
 	t.Cleanup(func() { rpcRequestDeadline = origDeadline })
 
 	db := openTestDB(t, t.TempDir())
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 
 	serverConn, clientConn := net.Pipe()
-	defer clientConn.Close()
 	secret := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		session(serverConn, db, secret)
 	}()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		<-done
+	})
 
 	writeFrame := func(typ nw.FrameType, reqID uint64, body []byte) {
 		t.Helper()
@@ -85,6 +88,4 @@ func TestSessionIdleSurvivesBeyondRequestDeadline(t *testing.T) {
 		t.Fatalf("ping2 after idle mismatch: %x", got2)
 	}
 
-	_ = clientConn.Close()
-	<-done
 }

@@ -485,7 +485,7 @@ static char *dial(void) {
   return NULL;
 }
 
-static void drop_if_peer_closed(void) {
+void ipc_drop_if_peer_closed(void) {
   if (fd < 0 || active || rxlen > rxpos)
     return;
   unsigned char probe;
@@ -498,7 +498,7 @@ char *ipc_open(const char *store, bool write, bool want_oneshot,
                bool defer_begin) {
   if (active)
     return strdup("duplicate OPEN");
-  drop_if_peer_closed();
+  ipc_drop_if_peer_closed();
   if (fd < 0) {
     char *e = dial();
     if (e)
@@ -1113,6 +1113,8 @@ bool ipc_is_connected(void) { return fd >= 0; }
 
 char *ipc_raw_call(const void *req, size_t req_len,
                    const unsigned char **out_body, size_t *out_len) {
+  if (!active && !col_xact_is_active())
+    ipc_drop_if_peer_closed();
   if (fd < 0) {
     char *e = dial();
     if (e)
