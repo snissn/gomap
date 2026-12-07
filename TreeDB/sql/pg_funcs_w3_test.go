@@ -986,3 +986,59 @@ func TestPGWave3_CodexRound7Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound8Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P1: Two-pass streaming format() uses O(1) scratch memory even for many empty placeholders (#4820952015).
+	arena := query.NewByteArena(1024)
+	manyPlaceholders := strings.Repeat("%1$s", 2000)
+	ce, err := query.CompileExpr(
+		query.Call("FORMAT", query.Lit(query.StringValue(manyPlaceholders)), query.Lit(query.StringValue(""))),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr format err: %v", err)
+	}
+	v, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL)
+	if err != nil || v.AsString() != "" {
+		t.Fatalf("format many empty placeholders = (%q, %v), want (\"\", nil)", v.AsString(), err)
+	}
+
+	// 2. P2: Deduplicate JSON object keys (last-key-wins) before jsonb_set/jsonb_insert (#4820952027).
+	var jsonOut string
+	if err := db.QueryRow(`SELECT jsonb_set('{"a":1,"a":2}', '{a}', '3')`).Scan(&jsonOut); err != nil {
+		t.Fatalf("jsonb_set duplicate keys err: %v", err)
+	}
+	if jsonOut != `{"a":3}` {
+		t.Fatalf("jsonb_set('{\"a\":1,\"a\":2}', '{a}', '3') = %q, want {\"a\":3}", jsonOut)
+	}
+
+	// 3. P2: Sentinel probe must not consume valid unanchored alternatives (#4820952040).
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr('xaa', 'a+|^b', 2, 1, 0, 'n')`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('xaa', 'a+|^b', 2, 1, 0, 'n') err: %v", err)
+	}
+	if pos != 2 {
+		t.Fatalf("regexp_instr('xaa', 'a+|^b', 2, 1, 0, 'n') = %d, want 2", pos)
+	}
+
+	// 4. P2: Preserve empty regex matches adjacent to nonempty matches (#4820952045).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('a', 'a*', 'g')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('a', 'a*', 'g') err: %v", err)
+	}
+	if mGot != `[["a"],[""]]` {
+		t.Fatalf("regexp_matches('a', 'a*', 'g') = %q, want [[\"a\"],[\"\"]]", mGot)
+	}
+	if err := db.QueryRow(`SELECT regexp_instr('a', 'a*', 1, 2)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('a', 'a*', 1, 2) err: %v", err)
+	}
+	if pos != 2 {
+		t.Fatalf("regexp_instr('a', 'a*', 1, 2) = %d, want 2", pos)
+	}
+}

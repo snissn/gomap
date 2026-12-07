@@ -511,17 +511,6 @@ func pgIsValidBytea(s string) bool {
 // 2. format(fmt_str, args...) -> string
 // ---------------------------------------------------------------------------
 
-type pgFormatSpec struct {
-	literal    string // non-empty for literal segments
-	isSpec     bool
-	specType   byte // 's', 'I', 'L'
-	argIdx     int  // 0-based into args[1:]
-	width      int  // positive = right-align, negative = left-align, 0 = none
-	formatted  string
-	isNullArg  bool
-	quoteIdent bool
-}
-
 func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
 	if len(ce.args) < 1 {
 		return Value{}, fmt.Errorf("format requires at least 1 argument")
@@ -560,222 +549,282 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 		argStrs[i] = s
 	}
 
-	// Pass 1: parse format string, validate all specifiers, and compute exact output byte length.
-	specs := make([]pgFormatSpec, 0, 8)
-	nextPos := 1 // 1-based next sequential argument
-	totalBytes := 0
-	litStart := 0
+	// Two-pass streaming formatter: Pass 1 (dst == nil) validates all specifiers
+	// and computes the exact output byte length with O(1) scratch memory; Pass 2
+	// writes directly into the arena-allocated buffer.
+	runPass := func(dst []byte) (int, error) {
+		nextPos := 1 // 1-based next sequential argument
+		totalBytes := 0
+		litStart := 0
 
-	addTotal := func(n int) error {
-		if n < 0 || n > maxScalarStringBytes-totalBytes {
-			return fmt.Errorf("format result exceeds maximum length of %d bytes", maxScalarStringBytes)
-		}
-		totalBytes += n
-		return nil
-	}
-
-	for i := 0; i < len(fmtStr); {
-		if fmtStr[i] != '%' {
-			i++
-			continue
-		}
-		if i > litStart {
-			seg := fmtStr[litStart:i]
-			if err := addTotal(len(seg)); err != nil {
-				return Value{}, err
+		addTotal := func(n int) error {
+			if n < 0 || n > maxScalarStringBytes-totalBytes {
+				return fmt.Errorf("format result exceeds maximum length of %d bytes", maxScalarStringBytes)
 			}
-			specs = append(specs, pgFormatSpec{literal: seg})
-		}
-		i++ // skip '%'
-		if i >= len(fmtStr) {
-			return Value{}, fmt.Errorf("format: unterminated format() type specifier")
-		}
-		if fmtStr[i] == '%' {
-			if err := addTotal(1); err != nil {
-				return Value{}, err
-			}
-			specs = append(specs, pgFormatSpec{literal: "%"})
-			i++
-			litStart = i
-			continue
+			totalBytes += n
+			return nil
 		}
 
-		// Parse optional position: digits followed by '$'
-		argPos := -1
-		if fmtStr[i] >= '0' && fmtStr[i] <= '9' {
-			numStart := i
-			for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+		for i := 0; i < len(fmtStr); {
+			if fmtStr[i] != '%' {
+				i++
+				continue
+			}
+			if i > litStart {
+				seg := fmtStr[litStart:i]
+				if dst != nil {
+					copy(dst[totalBytes:], seg)
+					totalBytes += len(seg)
+				} else if err := addTotal(len(seg)); err != nil {
+					return 0, err
+				}
+			}
+			i++ // skip '%'
+			if i >= len(fmtStr) {
+				return 0, fmt.Errorf("format: unterminated format() type specifier")
+			}
+			if fmtStr[i] == '%' {
+				if dst != nil {
+					dst[totalBytes] = '%'
+					totalBytes++
+				} else if err := addTotal(1); err != nil {
+					return 0, err
+				}
+				i++
+				litStart = i
+				continue
+			}
+
+			// Parse optional position: digits followed by '$'
+			argPos := -1
+			if fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+				numStart := i
+				for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+					i++
+				}
+				if i < len(fmtStr) && fmtStr[i] == '$' {
+					pos, pErr := strconv.Atoi(fmtStr[numStart:i])
+					if pErr != nil || pos < 1 {
+						return 0, fmt.Errorf("format: invalid format() position %q", fmtStr[numStart:i])
+					}
+					argPos = pos
+					i++ // skip '$'
+				} else {
+					i = numStart
+				}
+			}
+
+			// Parse optional '-' flag
+			leftAlign := false
+			if i < len(fmtStr) && fmtStr[i] == '-' {
+				leftAlign = true
 				i++
 			}
-			if i < len(fmtStr) && fmtStr[i] == '$' {
-				pos, pErr := strconv.Atoi(fmtStr[numStart:i])
-				if pErr != nil || pos < 1 {
-					return Value{}, fmt.Errorf("format: invalid format() position %q", fmtStr[numStart:i])
+
+			// Parse optional width (integer or '*' or '*n$')
+			width := 0
+			if i < len(fmtStr) && fmtStr[i] == '*' {
+				i++
+				wPos := nextPos
+				if i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+					wStart := i
+					for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+						i++
+					}
+					if i >= len(fmtStr) || fmtStr[i] != '$' {
+						return 0, fmt.Errorf("format: invalid width position specifier")
+					}
+					pos, pErr := strconv.Atoi(fmtStr[wStart:i])
+					if pErr != nil || pos < 1 {
+						return 0, fmt.Errorf("format: invalid width position %q", fmtStr[wStart:i])
+					}
+					wPos = pos
+					nextPos = wPos + 1
+					i++ // skip '$'
+				} else {
+					nextPos++
 				}
-				argPos = pos
-				i++ // skip '$'
-			} else {
-				// Not a position; rewind so width parser reads it.
-				i = numStart
-			}
-		}
-
-		// Parse optional '-' flag
-		leftAlign := false
-		if i < len(fmtStr) && fmtStr[i] == '-' {
-			leftAlign = true
-			i++
-		}
-
-		// Parse optional width (integer or '*' or '*n$')
-		width := 0
-		if i < len(fmtStr) && fmtStr[i] == '*' {
-			i++
-			wPos := nextPos
-			if i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+				if wPos < 1 || wPos > nArgs {
+					return 0, fmt.Errorf("format: too few arguments for format()")
+				}
+				if !argNull[wPos-1] {
+					wv, ok := scalarValueAsInt64(argVals[wPos-1])
+					if !ok {
+						return 0, fmt.Errorf("format: width argument must be an integer")
+					}
+					if wv < -int64(maxScalarStringBytes) || wv > int64(maxScalarStringBytes) {
+						return 0, fmt.Errorf("format: width %d exceeds maximum length of %d bytes", wv, maxScalarStringBytes)
+					}
+					width = int(wv)
+				}
+			} else if i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
 				wStart := i
 				for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
 					i++
 				}
-				if i >= len(fmtStr) || fmtStr[i] != '$' {
-					return Value{}, fmt.Errorf("format: invalid width position specifier")
+				wv, pErr := strconv.Atoi(fmtStr[wStart:i])
+				if pErr != nil || wv > maxScalarStringBytes {
+					return 0, fmt.Errorf("format: width exceeds maximum length of %d bytes", maxScalarStringBytes)
 				}
-				pos, pErr := strconv.Atoi(fmtStr[wStart:i])
-				if pErr != nil || pos < 1 {
-					return Value{}, fmt.Errorf("format: invalid width position %q", fmtStr[wStart:i])
-				}
-				wPos = pos
-				nextPos = wPos + 1
-				i++ // skip '$'
-			} else {
+				width = wv
+			}
+			if leftAlign && width > 0 {
+				width = -width
+			}
+
+			if i >= len(fmtStr) {
+				return 0, fmt.Errorf("format: unterminated format() type specifier")
+			}
+			specType := fmtStr[i]
+			i++
+			litStart = i
+
+			if specType != 's' && specType != 'I' && specType != 'L' {
+				return 0, fmt.Errorf("format: unrecognized format() type specifier %q", specType)
+			}
+
+			if argPos < 0 {
+				argPos = nextPos
 				nextPos++
+			} else {
+				nextPos = argPos + 1
 			}
-			if wPos < 1 || wPos > nArgs {
-				return Value{}, fmt.Errorf("format: too few arguments for format()")
+			if argPos < 1 || argPos > nArgs {
+				return 0, fmt.Errorf("format: too few arguments for format()")
 			}
-			if !argNull[wPos-1] {
-				wv, ok := scalarValueAsInt64(argVals[wPos-1])
-				if !ok {
-					return Value{}, fmt.Errorf("format: width argument must be an integer")
+			idx := argPos - 1
+			isNull := argNull[idx]
+			raw := argStrs[idx]
+
+			var contentBytes int
+			var contentRunes int
+			quoteIdent := false
+			switch specType {
+			case 's':
+				if !isNull {
+					contentBytes = len(raw)
+					contentRunes = utf8.RuneCountInString(raw)
 				}
-				if wv < -int64(maxScalarStringBytes) || wv > int64(maxScalarStringBytes) {
-					return Value{}, fmt.Errorf("format: width %d exceeds maximum length of %d bytes", wv, maxScalarStringBytes)
+			case 'I':
+				if isNull {
+					return 0, fmt.Errorf("null values cannot be formatted as an SQL identifier")
 				}
-				width = int(wv)
+				if pgNeedsIdentQuoting(raw) {
+					quoteIdent = true
+					quotes := strings.Count(raw, "\"")
+					contentBytes = len(raw) + quotes + 2
+					contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+				} else {
+					contentBytes = len(raw)
+					contentRunes = len(raw)
+				}
+			case 'L':
+				if isNull {
+					contentBytes = 4
+					contentRunes = 4
+				} else {
+					quotes := strings.Count(raw, "'")
+					contentBytes = len(raw) + quotes + 2
+					contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+				}
 			}
-		} else if i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
-			wStart := i
-			for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
-				i++
+
+			absWidth := width
+			leftPad := true
+			if absWidth < 0 {
+				absWidth = -absWidth
+				leftPad = false
 			}
-			wv, pErr := strconv.Atoi(fmtStr[wStart:i])
-			if pErr != nil || wv > maxScalarStringBytes {
-				return Value{}, fmt.Errorf("format: width exceeds maximum length of %d bytes", maxScalarStringBytes)
+			pad := 0
+			if absWidth > contentRunes {
+				pad = absWidth - contentRunes
 			}
-			width = wv
-		}
-		if leftAlign && width > 0 {
-			width = -width
+
+			if dst == nil {
+				if err := addTotal(contentBytes); err != nil {
+					return 0, err
+				}
+				if err := addTotal(pad); err != nil {
+					return 0, err
+				}
+				continue
+			}
+
+			if leftPad && pad > 0 {
+				for k := 0; k < pad; k++ {
+					dst[totalBytes] = ' '
+					totalBytes++
+				}
+			}
+			switch specType {
+			case 's':
+				if !isNull {
+					totalBytes += copy(dst[totalBytes:], raw)
+				}
+			case 'I':
+				if quoteIdent {
+					dst[totalBytes] = '"'
+					totalBytes++
+					for k := 0; k < len(raw); k++ {
+						c := raw[k]
+						if c == '"' {
+							dst[totalBytes] = '"'
+							totalBytes++
+						}
+						dst[totalBytes] = c
+						totalBytes++
+					}
+					dst[totalBytes] = '"'
+					totalBytes++
+				} else {
+					totalBytes += copy(dst[totalBytes:], raw)
+				}
+			case 'L':
+				if isNull {
+					totalBytes += copy(dst[totalBytes:], "NULL")
+				} else {
+					dst[totalBytes] = '\''
+					totalBytes++
+					for k := 0; k < len(raw); k++ {
+						c := raw[k]
+						if c == '\'' {
+							dst[totalBytes] = '\''
+							totalBytes++
+						}
+						dst[totalBytes] = c
+						totalBytes++
+					}
+					dst[totalBytes] = '\''
+					totalBytes++
+				}
+			}
+			if !leftPad && pad > 0 {
+				for k := 0; k < pad; k++ {
+					dst[totalBytes] = ' '
+					totalBytes++
+				}
+			}
 		}
 
-		if i >= len(fmtStr) {
-			return Value{}, fmt.Errorf("format: unterminated format() type specifier")
-		}
-		specType := fmtStr[i]
-		i++
-		litStart = i
-
-		if specType != 's' && specType != 'I' && specType != 'L' {
-			return Value{}, fmt.Errorf("format: unrecognized format() type specifier %q", specType)
-		}
-
-		if argPos < 0 {
-			argPos = nextPos
-			nextPos++
-		} else {
-			nextPos = argPos + 1
-		}
-		if argPos < 1 || argPos > nArgs {
-			return Value{}, fmt.Errorf("format: too few arguments for format()")
-		}
-		idx := argPos - 1
-		isNull := argNull[idx]
-		raw := argStrs[idx]
-
-		sp := pgFormatSpec{
-			isSpec:    true,
-			specType:  specType,
-			argIdx:    idx,
-			width:     width,
-			formatted: raw,
-			isNullArg: isNull,
-		}
-
-		var contentBytes int
-		var contentRunes int
-		switch specType {
-		case 's':
-			if isNull {
-				contentBytes = 0
-				contentRunes = 0
-			} else {
-				contentBytes = len(raw)
-				contentRunes = utf8.RuneCountInString(raw)
-			}
-		case 'I':
-			if isNull {
-				return Value{}, fmt.Errorf("null values cannot be formatted as an SQL identifier")
-			}
-			if pgNeedsIdentQuoting(raw) {
-				sp.quoteIdent = true
-				quotes := strings.Count(raw, "\"")
-				contentBytes = len(raw) + quotes + 2
-				contentRunes = utf8.RuneCountInString(raw) + quotes + 2
-			} else {
-				contentBytes = len(raw)
-				contentRunes = len(raw) // pure ASCII
-			}
-		case 'L':
-			if isNull {
-				contentBytes = 4 // "NULL"
-				contentRunes = 4
-			} else {
-				quotes := strings.Count(raw, "'")
-				contentBytes = len(raw) + quotes + 2
-				contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+		if litStart < len(fmtStr) {
+			seg := fmtStr[litStart:]
+			if dst != nil {
+				totalBytes += copy(dst[totalBytes:], seg)
+			} else if err := addTotal(len(seg)); err != nil {
+				return 0, err
 			}
 		}
-
-		absWidth := width
-		if absWidth < 0 {
-			absWidth = -absWidth
-		}
-		padBytes := 0
-		if absWidth > contentRunes {
-			padBytes = absWidth - contentRunes
-		}
-		if err := addTotal(contentBytes); err != nil {
-			return Value{}, err
-		}
-		if err := addTotal(padBytes); err != nil {
-			return Value{}, err
-		}
-		specs = append(specs, sp)
+		return totalBytes, nil
 	}
 
-	if litStart < len(fmtStr) {
-		seg := fmtStr[litStart:]
-		if err := addTotal(len(seg)); err != nil {
-			return Value{}, err
-		}
-		specs = append(specs, pgFormatSpec{literal: seg})
+	totalBytes, err := runPass(nil)
+	if err != nil {
+		return Value{}, err
 	}
-
 	if totalBytes == 0 {
 		return StringBytesValue(nil), nil
 	}
 
-	// Pass 2: allocate exact output buffer in arena and write directly.
 	var dst []byte
 	if arena != nil {
 		dst, err = arena.Alloc(totalBytes)
@@ -785,98 +834,11 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 	} else {
 		dst = make([]byte, totalBytes)
 	}
-
-	pos := 0
-	for _, sp := range specs {
-		if !sp.isSpec {
-			pos += copy(dst[pos:], sp.literal)
-			continue
-		}
-		absWidth := sp.width
-		leftPad := true
-		if absWidth < 0 {
-			absWidth = -absWidth
-			leftPad = false
-		}
-		var contentRunes int
-		switch sp.specType {
-		case 's':
-			if !sp.isNullArg {
-				contentRunes = utf8.RuneCountInString(sp.formatted)
-			}
-		case 'I':
-			if sp.quoteIdent {
-				contentRunes = utf8.RuneCountInString(sp.formatted) + strings.Count(sp.formatted, "\"") + 2
-			} else {
-				contentRunes = len(sp.formatted)
-			}
-		case 'L':
-			if sp.isNullArg {
-				contentRunes = 4
-			} else {
-				contentRunes = utf8.RuneCountInString(sp.formatted) + strings.Count(sp.formatted, "'") + 2
-			}
-		}
-		pad := 0
-		if absWidth > contentRunes {
-			pad = absWidth - contentRunes
-		}
-		if leftPad && pad > 0 {
-			for k := 0; k < pad; k++ {
-				dst[pos] = ' '
-				pos++
-			}
-		}
-		switch sp.specType {
-		case 's':
-			if !sp.isNullArg {
-				pos += copy(dst[pos:], sp.formatted)
-			}
-		case 'I':
-			if sp.quoteIdent {
-				dst[pos] = '"'
-				pos++
-				for k := 0; k < len(sp.formatted); k++ {
-					c := sp.formatted[k]
-					if c == '"' {
-						dst[pos] = '"'
-						pos++
-					}
-					dst[pos] = c
-					pos++
-				}
-				dst[pos] = '"'
-				pos++
-			} else {
-				pos += copy(dst[pos:], sp.formatted)
-			}
-		case 'L':
-			if sp.isNullArg {
-				pos += copy(dst[pos:], "NULL")
-			} else {
-				dst[pos] = '\''
-				pos++
-				for k := 0; k < len(sp.formatted); k++ {
-					c := sp.formatted[k]
-					if c == '\'' {
-						dst[pos] = '\''
-						pos++
-					}
-					dst[pos] = c
-					pos++
-				}
-				dst[pos] = '\''
-				pos++
-			}
-		}
-		if !leftPad && pad > 0 {
-			for k := 0; k < pad; k++ {
-				dst[pos] = ' '
-				pos++
-			}
-		}
+	written, err := runPass(dst)
+	if err != nil {
+		return Value{}, err
 	}
-	return StringBytesValue(dst[:pos]), nil
+	return StringBytesValue(dst[:written]), nil
 }
 
 func pgNeedsIdentQuoting(s string) bool {
@@ -2731,9 +2693,13 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		return buildMatchArray(loc, &totalOut)
 	}
 
-	// Global match: run on full string to preserve anchors/word-boundaries
-	// and request maxMatches+1 so overflow errors instead of truncating.
-	allLocs := re.FindAllStringSubmatchIndex(s, maxMatches+1)
+	// Global match: iterate using PostgreSQL's strict match stepper so adjacent
+	// empty matches after nonempty matches are preserved while keeping full-input
+	// anchor context and bounding allocations to maxMatches+1.
+	allLocs, err := pgFindAllRegexpMatches(s, fullPat, re, 0, maxMatches+1)
+	if err != nil {
+		return Value{}, err
+	}
 	if len(allLocs) == 0 {
 		return NullValue(), nil
 	}
@@ -2749,6 +2715,128 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		matches[i] = mVal
 	}
 	return ArrayValue(matches), nil
+}
+
+// pgFindAllRegexpMatches finds up to limit matches of fullPat in s starting at
+// or after startByte, following PostgreSQL's matching rules:
+//   - Preserves adjacent empty matches immediately after nonempty matches (e.g. 'a*' on 'a').
+//   - Preserves full-string anchor/word-boundary context (\A, ^, (?m)^, \b, \B) when pos > 0
+//     without letting matches before pos consume eligible matches at pos.
+func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, startByte, limit int) ([][]int, error) {
+	if limit <= 0 || startByte > len(s) {
+		return nil, nil
+	}
+	var reSuffix *regexp.Regexp
+	var reAtZero *regexp.Regexp
+	var hasLineOrWord bool
+	var suffixInit bool
+
+	initSuffix := func() error {
+		if suffixInit {
+			return nil
+		}
+		suffixInit = true
+		rewrittenPat, hlw, err := pgRewriteForNonZeroStart(fullPat)
+		if err != nil {
+			return fmt.Errorf("invalid regular expression: %w", err)
+		}
+		rs, _, err := compileCachedLongestRegexp(rewrittenPat)
+		if err != nil {
+			return fmt.Errorf("invalid regular expression: %w", err)
+		}
+		reSuffix = rs
+		hasLineOrWord = hlw
+		if hasLineOrWord {
+			// Anchor pattern immediately after a 1-byte sentinel so sentinel never consumes
+			// bytes from sub and exact prevRune context is visible to OpBeginLine / \b / \B.
+			azPat := "(?s:\\A.)(?:" + rewrittenPat + ")"
+			az, _, err := compileCachedLongestRegexp(azPat)
+			if err != nil {
+				return fmt.Errorf("invalid regular expression: %w", err)
+			}
+			reAtZero = az
+		}
+		return nil
+	}
+
+	var results [][]int
+	pos := startByte
+	for len(results) < limit && pos <= len(s) {
+		var m []int
+		if pos == 0 {
+			m = re.FindStringSubmatchIndex(s)
+			if m == nil {
+				break
+			}
+		} else {
+			if err := initSuffix(); err != nil {
+				return nil, err
+			}
+			sub := s[pos:]
+			cand := reSuffix.FindStringSubmatchIndex(sub)
+			if cand == nil {
+				break
+			}
+			if cand[0] == 0 && hasLineOrWord {
+				prevRune, _ := utf8.DecodeLastRuneInString(s[:pos])
+				sentinel := " "
+				if prevRune == '\n' {
+					sentinel = "\n"
+				} else if isASCIIWordRune(prevRune) {
+					sentinel = "a"
+				}
+				probe := sentinel + sub
+				az := reAtZero.FindStringSubmatchIndex(probe)
+				if az == nil {
+					if len(sub) == 0 {
+						break
+					}
+					_, firstSz := utf8.DecodeRuneInString(sub)
+					if firstSz <= 0 {
+						firstSz = 1
+					}
+					pos += firstSz
+					continue
+				}
+				// Shift indices back by -1 (removing the 1-byte sentinel) and map to full s.
+				m = make([]int, len(az))
+				m[0] = pos
+				m[1] = pos + az[1] - 1
+				for k := 2; k < len(az); k++ {
+					if az[k] >= 0 {
+						m[k] = pos + az[k] - 1
+					} else {
+						m[k] = -1
+					}
+				}
+			} else {
+				m = make([]int, len(cand))
+				for k := range cand {
+					if cand[k] >= 0 {
+						m[k] = pos + cand[k]
+					} else {
+						m[k] = -1
+					}
+				}
+			}
+		}
+		results = append(results, m)
+		if m[1] > m[0] {
+			// Non-empty match: advance to m[1] so an adjacent empty match at m[1] is preserved.
+			pos = m[1]
+		} else {
+			// Empty match: if at end of string, stop; otherwise advance by 1 UTF-8 rune.
+			if m[1] >= len(s) {
+				break
+			}
+			_, sz := utf8.DecodeRuneInString(s[m[1]:])
+			if sz <= 0 {
+				sz = 1
+			}
+			pos = m[1] + sz
+		}
+	}
+	return results, nil
 }
 
 func pgRegexpMatchLimit(numSub int, arena *ByteArena) (int, error) {
@@ -2933,113 +3021,17 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 		return Value{}, fmt.Errorf("%w: regexp_instr occurrence N=%d exceeds match/capture budget (%d)", ErrMemoryLimitExceeded, nOcc, maxMatches)
 	}
 
-	// Find N-th occurrence while preserving full-string anchor/word-boundary context
-	// and without letting earlier matches (< startByte) consume eligible matches at >= startByte.
-	var loc []int
-	baseOffset := 0
-	if start == 1 {
-		allLocs := re.FindAllStringSubmatchIndex(s, int(nOcc))
-		if int64(len(allLocs)) < nOcc {
-			return Int64Value(0), nil
-		}
-		loc = allLocs[nOcc-1]
-	} else if reMode == regexpModeStream {
-		// No start-of-text/line or word-boundary anchors: safe to search from startByte.
-		baseOffset = startByte
-		allLocs := re.FindAllStringSubmatchIndex(s[startByte:], int(nOcc))
-		if int64(len(allLocs)) < nOcc {
-			return Int64Value(0), nil
-		}
-		loc = allLocs[nOcc-1]
-	} else {
-		rewrittenPat, hasLineOrWord, rwErr := pgRewriteForNonZeroStart(fullPat)
-		if rwErr != nil {
-			return Value{}, fmt.Errorf("invalid regular expression: %w", rwErr)
-		}
-		reSuffix, _, cErr := compileCachedLongestRegexp(rewrittenPat)
-		if cErr != nil {
-			return Value{}, fmt.Errorf("invalid regular expression: %w", cErr)
-		}
-		if !hasLineOrWord {
-			baseOffset = startByte
-			allLocs := reSuffix.FindAllStringSubmatchIndex(s[startByte:], int(nOcc))
-			if int64(len(allLocs)) < nOcc {
-				return Int64Value(0), nil
-			}
-			loc = allLocs[nOcc-1]
-		} else {
-			// Preserve exact previous-rune context for OpBeginLine / \b / \B across
-			// all candidate positions >= startByte without letting earlier matches
-			// consume eligible matches or introducing artificial line/word beginnings.
-			curStart := startByte
-			var seen int64
-			for curStart <= len(s) {
-				sub := s[curStart:]
-				m := reSuffix.FindStringSubmatchIndex(sub)
-				if m == nil {
-					return Int64Value(0), nil
-				}
-				if m[0] == 0 {
-					prevRune, _ := utf8.DecodeLastRuneInString(s[:curStart])
-					sentinel := " "
-					if prevRune == '\n' {
-						sentinel = "\n"
-					} else if isASCIIWordRune(prevRune) {
-						sentinel = "a"
-					}
-					probeEnd := m[1]
-					if probeEnd < len(sub) {
-						_, nextSz := utf8.DecodeRuneInString(sub[probeEnd:])
-						if nextSz <= 0 {
-							nextSz = 1
-						}
-						probeEnd += nextSz
-					}
-					probe := sentinel + sub[:probeEnd]
-					probeLocs := reSuffix.FindAllStringSubmatchIndex(probe, 2)
-					validAtZero := false
-					for _, pm := range probeLocs {
-						if pm[0] == 1 {
-							validAtZero = true
-							break
-						}
-					}
-					if !validAtZero {
-						if len(sub) == 0 {
-							return Int64Value(0), nil
-						}
-						_, firstSz := utf8.DecodeRuneInString(sub)
-						if firstSz <= 0 {
-							firstSz = 1
-						}
-						curStart += firstSz
-						continue
-					}
-				}
-				seen++
-				if seen == nOcc {
-					baseOffset = curStart
-					loc = m
-					break
-				}
-				if m[1] > 0 {
-					curStart += m[1]
-				} else {
-					if len(sub) == 0 {
-						return Int64Value(0), nil
-					}
-					_, firstSz := utf8.DecodeRuneInString(sub)
-					if firstSz <= 0 {
-						firstSz = 1
-					}
-					curStart += firstSz
-				}
-			}
-			if loc == nil {
-				return Int64Value(0), nil
-			}
-		}
+	// Find N-th occurrence using PostgreSQL's strict match stepper so adjacent empty
+	// matches and full-string anchor/word-boundary context are preserved cleanly.
+	_ = reMode
+	allLocs, err := pgFindAllRegexpMatches(s, fullPat, re, startByte, int(nOcc))
+	if err != nil {
+		return Value{}, err
 	}
+	if int64(len(allLocs)) < nOcc {
+		return Int64Value(0), nil
+	}
+	loc := allLocs[nOcc-1]
 
 	if loc == nil || int(subexpr) > re.NumSubexp() {
 		return Int64Value(0), nil
@@ -3048,9 +3040,9 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if loc[pairIdx] < 0 || loc[pairIdx+1] < 0 {
 		return Int64Value(0), nil
 	}
-	targetByte := baseOffset + loc[pairIdx]
+	targetByte := loc[pairIdx]
 	if endOpt == 1 {
-		targetByte = baseOffset + loc[pairIdx+1]
+		targetByte = loc[pairIdx+1]
 	}
 	pos := start + int64(utf8.RuneCountInString(s[startByte:targetByte]))
 	return Int64Value(pos), nil
@@ -3247,6 +3239,7 @@ func decodeJSONBTokenBounded(tok json.Token, dec *json.Decoder, arena *ByteArena
 				return Value{}, fmt.Errorf("json nesting depth exceeds maximum %d", maxJSONBDepth)
 			}
 			var elems []Value
+			keyPos := make(map[string]int)
 			for dec.More() {
 				keyTok, err := dec.Token()
 				if err != nil {
@@ -3256,6 +3249,15 @@ func decodeJSONBTokenBounded(tok json.Token, dec *json.Decoder, arena *ByteArena
 				if !ok {
 					return Value{}, fmt.Errorf("invalid input syntax for type json: expected string key")
 				}
+				vv, err := decodeJSONBValueBounded(dec, arena, budget, depth+1)
+				if err != nil {
+					return Value{}, err
+				}
+				if idx, exists := keyPos[keyStr]; exists {
+					// PostgreSQL jsonb semantics: last duplicate key wins.
+					elems[idx+1] = vv
+					continue
+				}
 				if err := budget.charge(2*valueSize + int64(len(keyStr))); err != nil {
 					return Value{}, err
 				}
@@ -3263,10 +3265,7 @@ func decodeJSONBTokenBounded(tok json.Token, dec *json.Decoder, arena *ByteArena
 				if err != nil {
 					return Value{}, err
 				}
-				vv, err := decodeJSONBValueBounded(dec, arena, budget, depth+1)
-				if err != nil {
-					return Value{}, err
-				}
+				keyPos[keyStr] = len(elems)
 				elems = append(elems, kv, vv)
 			}
 			endTok, err := dec.Token()
