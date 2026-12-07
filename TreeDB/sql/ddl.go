@@ -1767,17 +1767,50 @@ func validateSelectExprsStatic(ctx context.Context, mgr *collections.CollectionM
 		}
 		return nil
 	}
+	checkTableFunc := func(tf *TableFunc, alias string, colAliases []string) error {
+		if tf == nil {
+			return nil
+		}
+		if tf.Name != "GENERATE_SERIES" {
+			return fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
+		}
+		if len(tf.Args) < 2 || len(tf.Args) > 3 {
+			return fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(tf.Args))
+		}
+		if len(colAliases) > 1 {
+			name := alias
+			if name == "" {
+				name = "generate_series"
+			}
+			return fmt.Errorf("%w: table %q has 1 columns available but %d columns specified", ErrSyntax, name, len(colAliases))
+		}
+		for _, arg := range tf.Args {
+			if err := validateExprStatic(ctx, mgr, arg, localCTEs, seenViews); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if err := checkRel(sel.From.Name, sel.From.Subquery); err != nil {
+		return err
+	}
+	if err := checkTableFunc(sel.From.TableFunc, sel.From.Alias, sel.From.ColumnAliases); err != nil {
 		return err
 	}
 	if sel.Join != nil {
 		if err := checkRel(sel.Join.Table, sel.Join.Subquery); err != nil {
 			return err
 		}
+		if err := checkTableFunc(sel.Join.TableFunc, sel.Join.Alias, sel.Join.ColumnAliases); err != nil {
+			return err
+		}
 	}
 	for _, j := range sel.ExtraJoins {
 		if j != nil {
 			if err := checkRel(j.Table, j.Subquery); err != nil {
+				return err
+			}
+			if err := checkTableFunc(j.TableFunc, j.Alias, j.ColumnAliases); err != nil {
 				return err
 			}
 		}
@@ -2033,11 +2066,48 @@ func inferCTASProjectionSchema(
 		}
 	}
 
-	resolveTableRef := func(name string, sub *SelectStmt, alias string) error {
+	resolveTableRef := func(name string, sub *SelectStmt, tf *TableFunc, alias string, colAliases []string) error {
+		if tf != nil {
+			if tf.Name != "GENERATE_SERIES" {
+				return fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
+			}
+			if len(tf.Args) < 2 || len(tf.Args) > 3 {
+				return fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(tf.Args))
+			}
+			if len(colAliases) > 1 {
+				tname := alias
+				if tname == "" {
+					tname = "generate_series"
+				}
+				return fmt.Errorf("%w: table %q has 1 columns available but %d columns specified", ErrSyntax, tname, len(colAliases))
+			}
+			colName := tableFuncOutputColName(tf, alias, colAliases)
+			tableName := ""
+			if alias == "" {
+				tableName = strings.ToLower(tf.Name)
+			}
+			addSource(alias, tableName, ctasSourceSchema{
+				cols:  []string{colName},
+				types: []string{"BIGINT"},
+			})
+			return nil
+		}
 		if sub != nil {
 			sCols, sTypes, err := inferCTASProjectionSchema(ctx, mgr, sub, params, cteSchemas, seenViews)
 			if err != nil {
 				return err
+			}
+			if len(colAliases) > 0 {
+				if len(colAliases) > len(sCols) {
+					tname := alias
+					if tname == "" {
+						tname = "subquery"
+					}
+					return fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, tname, len(sCols), len(colAliases))
+				}
+				renamed := append([]string(nil), sCols...)
+				copy(renamed, colAliases)
+				sCols = renamed
 			}
 			addSource(alias, "", ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
@@ -2188,11 +2258,11 @@ func inferCTASProjectionSchema(
 		return nil
 	}
 
-	if err := resolveTableRef(sel.From.Name, sel.From.Subquery, sel.From.Alias); err != nil {
+	if err := resolveTableRef(sel.From.Name, sel.From.Subquery, sel.From.TableFunc, sel.From.Alias, sel.From.ColumnAliases); err != nil {
 		return nil, nil, err
 	}
 	if sel.Join != nil {
-		if err := resolveTableRef(sel.Join.Table, sel.Join.Subquery, sel.Join.Alias); err != nil {
+		if err := resolveTableRef(sel.Join.Table, sel.Join.Subquery, sel.Join.TableFunc, sel.Join.Alias, sel.Join.ColumnAliases); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -2200,7 +2270,7 @@ func inferCTASProjectionSchema(
 		if j == nil {
 			continue
 		}
-		if err := resolveTableRef(j.Table, j.Subquery, j.Alias); err != nil {
+		if err := resolveTableRef(j.Table, j.Subquery, j.TableFunc, j.Alias, j.ColumnAliases); err != nil {
 			return nil, nil, err
 		}
 	}

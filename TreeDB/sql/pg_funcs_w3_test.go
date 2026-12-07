@@ -2981,4 +2981,48 @@ func TestPGWave3_CodexRound43Regressions(t *testing.T) {
 	if err := db.QueryRow(`SELECT to_char(to_timestamp('2024-03-18 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), 'YYYY-WW')`).Scan(&badWW); err == nil {
 		t.Fatalf("expected unsupported WW error for to_char(..., 'YYYY-WW'), got %v", badWW)
 	}
+
+	// Codex #4828602671: CTAS WITH NO DATA over generate_series (primary, joined, default/alias, subquery alias).
+	if _, err := db.Exec(`CREATE TABLE gs_empty AS SELECT * FROM generate_series(1, 3) g(x) WITH NO DATA`); err != nil {
+		t.Fatalf("CTAS WITH NO DATA generate_series err: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM gs_empty`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("gs_empty initial count = (%d, %v), want (0, nil)", cnt, err)
+	}
+	if _, err := db.Exec(`INSERT INTO gs_empty (x) SELECT x FROM generate_series(1, 3) g(x)`); err != nil {
+		t.Fatalf("INSERT into gs_empty err: %v", err)
+	}
+	var sumX int64
+	if err := db.QueryRow(`SELECT SUM(x) FROM gs_empty`).Scan(&sumX); err != nil || sumX != 6 {
+		t.Fatalf("gs_empty SUM(x) = (%d, %v), want (6, nil)", sumX, err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE gs_join_empty AS SELECT * FROM generate_series(1, 2) a(x) CROSS JOIN generate_series(10, 11) b(y) WITH NO DATA`); err != nil {
+		t.Fatalf("CTAS WITH NO DATA joined generate_series err: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO gs_join_empty (x, y) SELECT x, y FROM generate_series(1, 2) a(x) CROSS JOIN generate_series(10, 11) b(y)`); err != nil {
+		t.Fatalf("INSERT into gs_join_empty err: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM gs_join_empty`).Scan(&cnt); err != nil || cnt != 4 {
+		t.Fatalf("gs_join_empty count = (%d, %v), want (4, nil)", cnt, err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE gs_default_empty AS SELECT * FROM generate_series(1, 2) WITH NO DATA`); err != nil {
+		t.Fatalf("CTAS WITH NO DATA default name err: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO gs_default_empty (generate_series) VALUES (7)`); err != nil {
+		t.Fatalf("INSERT into gs_default_empty err: %v", err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE gs_sub_empty AS SELECT * FROM (SELECT * FROM generate_series(1, 2)) AS d(v) WITH NO DATA`); err != nil {
+		t.Fatalf("CTAS WITH NO DATA subquery column alias err: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO gs_sub_empty (v) VALUES (9)`); err != nil {
+		t.Fatalf("INSERT into gs_sub_empty err: %v", err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE gs_bad_empty AS SELECT * FROM generate_series(1) g(x) WITH NO DATA`); err == nil {
+		t.Fatalf("expected error for generate_series(1) in CTAS WITH NO DATA")
+	}
 }
