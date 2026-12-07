@@ -1944,3 +1944,110 @@ func TestPGWave3_CodexRound27Regressions(t *testing.T) {
 		t.Fatalf("partial column-alias star-schema correlation = %d, want 20", corrOut)
 	}
 }
+
+func TestPGWave3_CodexRound28Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Codex P2 #4825293492: enforce PostgreSQL's timestamp range [4714-11-24 BC, 294276-12-31 23:59:59.999999]
+	// across int64, uint64, and float64 epoch conversions.
+	const (
+		pgMinUnix = int64(-210866803200)
+		pgEndUnix = int64(9224318016000)
+	)
+
+	// SQL-level checks (int64 + float64).
+	validSQL := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_timestamp(9224318015999)`, "294276-12-31 23:59:59"},
+		{`SELECT to_timestamp(-210866803200)`, "-4713-11-24 00:00:00"},
+		{`SELECT to_timestamp(-0.5)`, "1969-12-31 23:59:59.5"},
+	}
+	for _, tc := range validSQL {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	invalidSQL := []string{
+		`SELECT to_timestamp(10000000000000)`,
+		`SELECT to_timestamp(9224318016000)`,
+		`SELECT to_timestamp(-210866803201)`,
+		`SELECT to_timestamp(10000000000000.0)`,
+		`SELECT to_timestamp(9224318016000.0)`,
+		`SELECT to_timestamp(-210866803200.5)`,
+		`SELECT to_timestamp(-210866803201.0)`,
+	}
+	for _, q := range invalidSQL {
+		var out any
+		if err := db.QueryRow(q).Scan(&out); err == nil {
+			t.Fatalf("%s: expected out-of-range error, got %v", q, out)
+		}
+	}
+
+	// Direct compiled-expression checks covering KindInt64, KindUint64, and KindFloat64.
+	arena := query.NewByteArena(0)
+	meta := query.RowMeta{}
+
+	validVals := []struct {
+		name string
+		val  query.Value
+		want string
+	}{
+		{"int64_max", query.Int64Value(pgEndUnix - 1), "294276-12-31 23:59:59"},
+		{"int64_min", query.Int64Value(pgMinUnix), "-4713-11-24 00:00:00"},
+		{"uint64_max", query.Uint64Value(uint64(pgEndUnix - 1)), "294276-12-31 23:59:59"},
+		{"float64_max", query.Float64Value(float64(pgEndUnix - 1)), "294276-12-31 23:59:59"},
+		{"float64_min", query.Float64Value(float64(pgMinUnix)), "-4713-11-24 00:00:00"},
+		{"float64_neg_frac", query.Float64Value(-0.5), "1969-12-31 23:59:59.5"},
+	}
+	for _, tc := range validVals {
+		ce, err := query.CompileExpr(query.Call("TO_TIMESTAMP", query.Lit(tc.val)), nil, nil)
+		if err != nil {
+			t.Fatalf("%s: CompileExpr: %v", tc.name, err)
+		}
+		arena.Reset()
+		got, err := ce.Eval(nil, meta, arena, query.NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if got.Kind != query.KindString || got.AsStringUnsafe() != tc.want {
+			t.Fatalf("%s = (%v, %q), want %q", tc.name, got.Kind, got.AsStringUnsafe(), tc.want)
+		}
+	}
+
+	invalidVals := []struct {
+		name string
+		val  query.Value
+	}{
+		{"int64_above_end", query.Int64Value(pgEndUnix)},
+		{"int64_1e13", query.Int64Value(10000000000000)},
+		{"int64_below_min", query.Int64Value(pgMinUnix - 1)},
+		{"uint64_end", query.Uint64Value(uint64(pgEndUnix))},
+		{"uint64_1e13", query.Uint64Value(10000000000000)},
+		{"uint64_max_u64", query.Uint64Value(math.MaxUint64)},
+		{"float64_end", query.Float64Value(float64(pgEndUnix))},
+		{"float64_1e13", query.Float64Value(1e13)},
+		{"float64_below_min_half", query.Float64Value(float64(pgMinUnix) - 0.5)},
+		{"float64_below_min", query.Float64Value(float64(pgMinUnix - 1))},
+		{"float64_neg_1e13", query.Float64Value(-1e13)},
+	}
+	for _, tc := range invalidVals {
+		ce, err := query.CompileExpr(query.Call("TO_TIMESTAMP", query.Lit(tc.val)), nil, nil)
+		if err != nil {
+			t.Fatalf("%s: CompileExpr: %v", tc.name, err)
+		}
+		arena.Reset()
+		if got, err := ce.Eval(nil, meta, arena, query.NullSemanticsSQL); err == nil {
+			t.Fatalf("%s: expected out-of-range error, got (%v, %q)", tc.name, got.Kind, got.AsStringUnsafe())
+		}
+	}
+}

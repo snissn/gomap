@@ -2104,6 +2104,17 @@ func (ce *CompiledExpr) evalToDate(tuple []Value, meta RowMeta, arena *ByteArena
 	return scalarStringResult(t.Format("2006-01-02"), arena)
 }
 
+// PostgreSQL timestamp bounds (src/include/datatype/timestamp.h):
+//   - MIN_TIMESTAMP = -211813488000000000 us from 2000-01-01 UTC
+//     = -210866803200 Unix seconds (4714-11-24 00:00:00 BC proleptic Gregorian, Julian Day 0).
+//   - END_TIMESTAMP = 9223371331200000000 us from 2000-01-01 UTC (exclusive)
+//     = 9224318016000 Unix seconds (294277-01-01 00:00:00 AD exclusive;
+//     max valid timestamp is 294276-12-31 23:59:59.999999 UTC).
+const (
+	pgTimestampMinUnixSec = int64(-210866803200)
+	pgTimestampEndUnixSec = int64(9224318016000)
+)
+
 func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
 	if len(ce.args) == 1 {
 		ev, err := ce.args[0].Eval(tuple, meta, arena, semantics)
@@ -2116,20 +2127,23 @@ func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *Byte
 		var t time.Time
 		switch ev.Kind {
 		case KindInt64:
+			if ev.I64 < pgTimestampMinUnixSec || ev.I64 >= pgTimestampEndUnixSec {
+				return Value{}, fmt.Errorf("to_timestamp: timestamp out of range")
+			}
 			t = time.Unix(ev.I64, 0).UTC()
 		case KindUint64:
-			if ev.U64 > math.MaxInt64 {
-				return Value{}, fmt.Errorf("to_timestamp: epoch %d out of range", ev.U64)
+			if ev.U64 >= uint64(pgTimestampEndUnixSec) {
+				return Value{}, fmt.Errorf("to_timestamp: timestamp out of range")
 			}
 			t = time.Unix(int64(ev.U64), 0).UTC()
 		case KindFloat64:
 			if math.IsNaN(ev.F64) || math.IsInf(ev.F64, 0) {
 				return Value{}, fmt.Errorf("to_timestamp: epoch must be finite")
 			}
-			secF, frac := math.Modf(ev.F64)
-			if secF < float64(math.MinInt64) || secF >= 9223372036854775808.0 {
-				return Value{}, fmt.Errorf("to_timestamp: epoch out of range")
+			if ev.F64 < float64(pgTimestampMinUnixSec)-2 || ev.F64 > float64(pgTimestampEndUnixSec)+2 {
+				return Value{}, fmt.Errorf("to_timestamp: timestamp out of range")
 			}
+			secF, frac := math.Modf(ev.F64)
 			sec := int64(secF)
 			usec := int64(math.Round(frac * 1e6))
 			if usec >= 1_000_000 {
@@ -2138,6 +2152,13 @@ func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *Byte
 			} else if usec <= -1_000_000 {
 				sec--
 				usec += 1_000_000
+			}
+			if usec < 0 {
+				sec--
+				usec += 1_000_000
+			}
+			if sec < pgTimestampMinUnixSec || sec >= pgTimestampEndUnixSec {
+				return Value{}, fmt.Errorf("to_timestamp: timestamp out of range")
 			}
 			t = time.Unix(sec, usec*1000).UTC()
 		default:
