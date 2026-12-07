@@ -853,4 +853,35 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("got (%v, %d), want (2.5, 1)", gm, lm)
 		}
 	})
+
+	t.Run("ubigint_add_mul_overflow_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE uovf_src (u UBIGINT, v UBIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE uovf_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO uovf_src (u, v) VALUES (18446744073709551615, 2), (10, 3)`); err != nil {
+			t.Fatalf("INSERT uovf_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE uovf_add_cp AS SELECT u + v AS n FROM uovf_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS u + v WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO uovf_add_cp SELECT u + v FROM uovf_src`); err != nil {
+			t.Fatalf("INSERT u + v into uovf_add_cp: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE uovf_mul_cp AS SELECT u * v AS n FROM uovf_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS u * v WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO uovf_mul_cp SELECT u * v FROM uovf_src`); err != nil {
+			t.Fatalf("INSERT u * v into uovf_mul_cp: %v", err)
+		}
+		var addCnt, mulCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM uovf_add_cp`).Scan(&addCnt); err != nil {
+			t.Fatalf("COUNT uovf_add_cp: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM uovf_mul_cp`).Scan(&mulCnt); err != nil {
+			t.Fatalf("COUNT uovf_mul_cp: %v", err)
+		}
+		if addCnt != 2 || mulCnt != 2 {
+			t.Fatalf("counts = (%d, %d), want (2, 2)", addCnt, mulCnt)
+		}
+	})
 }

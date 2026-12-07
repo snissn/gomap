@@ -2078,7 +2078,7 @@ func inferCTASExprType(
 			if (lt == "BIGINT" && rt == "UBIGINT") || (lt == "UBIGINT" && rt == "BIGINT") {
 				return ctasTypeMixed
 			}
-			if n.Op == query.OpSub && (lt == "UBIGINT" || rt == "UBIGINT") {
+			if (n.Op == query.OpAdd || n.Op == query.OpSub || n.Op == query.OpMul) && (lt == "UBIGINT" || rt == "UBIGINT") {
 				return ctasTypeMixed
 			}
 			if lt == "UBIGINT" || rt == "UBIGINT" {
