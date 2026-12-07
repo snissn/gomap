@@ -1245,8 +1245,8 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 				return nil, fmt.Errorf("%w: unique index %q locked by prepared txn %s", collections.ErrUniqueIndexConflict, idx.Name, owner)
 			}
 
-			// 3. Conflict against live committed secondary index (accounting ONLY for
-			//    deletes/updates that ALREADY executed in steps 0..i-1).
+			// 3. Conflict against live committed documents/secondary index (accounting
+			//    ONLY for deletes/updates that ALREADY executed in steps 0..i-1).
 			if len(fields) == 1 && present && vals[0] != nil {
 				existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, vals[0], 2)
 				if lookupErr != nil {
@@ -1269,6 +1269,50 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 						}
 					}
 					return nil, fmt.Errorf("%w: unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+				}
+			} else {
+				// Compound unique indexes (len(fields) > 1) and non-sparse null/missing
+				// unique values must also be validated against live committed documents.
+				var conflictErr error
+				_, scanErr := cm.col.ScanBorrowedDocumentsFunc(math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+					if bytes.Equal(rec.ID, w.DocumentID) {
+						return true, nil
+					}
+					if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, rec.ID)]; alreadyTouched {
+						if !prior.exists {
+							return true, nil
+						}
+						priorVals, priorPresent, pErr := extractDocumentIndexFields(cm.format, prior.doc, fields)
+						if pErr != nil {
+							return false, pErr
+						}
+						if !priorPresent && idx.Sparse {
+							return true, nil
+						}
+						if formatUniqueIndexLockKey(w.Collection, idx.Name, priorVals) == ukey {
+							conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+							return false, nil
+						}
+						return true, nil
+					}
+					recVals, recPresent, rErr := extractDocumentIndexFields(cm.format, rec.Document, fields)
+					if rErr != nil {
+						return false, rErr
+					}
+					if !recPresent && idx.Sparse {
+						return true, nil
+					}
+					if formatUniqueIndexLockKey(w.Collection, idx.Name, recVals) == ukey {
+						conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+						return false, nil
+					}
+					return true, nil
+				})
+				if scanErr != nil {
+					return nil, scanErr
+				}
+				if conflictErr != nil {
+					return nil, conflictErr
 				}
 			}
 

@@ -38,6 +38,7 @@ type RaftShardReplica struct {
 	Submitter               *raftcluster.SingleGroupSubmitter
 	CatalogVersion          func(ctx context.Context) (uint64, bool, error)
 	AppliedIdempotencyGuard func(ctx context.Context, key []byte) (uint64, raftentry.CommandDigestV1, bool, error)
+	ReadIndex               func(ctx context.Context, barrier raftcluster.ReadIndexBarrier) (raftcluster.ReadIndexProof, error)
 }
 
 // RaftShardGroup represents a single Raft shard group (one or more replicas)
@@ -540,6 +541,44 @@ func (s *RaftMultiShardClusterSubmitter) ResolveRouteGroup(ctx context.Context, 
 
 // GetShardDocument reads the current committed document from the owning Raft
 // group's current leader CollectionManager.
+func waitLeaderReadIndex(ctx context.Context, groupID string, leader *RaftShardReplica, expectedTerm uint64) error {
+	if leader == nil {
+		return ErrClusterTxnSteppedDown
+	}
+	readIndexFn := leader.ReadIndex
+	if readIndexFn == nil && leader.Provider != nil {
+		readIndexFn = leader.Provider.ReadIndex
+	}
+	if readIndexFn == nil {
+		return nil
+	}
+	proof, err := readIndexFn(ctx, raftcluster.ReadIndexBarrier{
+		NodeID:  leader.NodeID,
+		GroupID: raftcluster.GroupID(groupID),
+	})
+	if err != nil {
+		// On a brand-new Raft group with zero TreeDB commands committed yet,
+		// HashicorpRaftProvider.ReadIndex verifies quorum leadership and an
+		// empty command gap before returning "no applied TreeDB command index".
+		if errors.Is(err, raftcluster.ErrReadBarrierNotSatisfied) && strings.Contains(err.Error(), "no applied TreeDB command index") {
+			if expectedTerm != 0 && leader.Provider != nil {
+				if curTerm := leader.Provider.CurrentTerm(); curTerm != 0 && curTerm != expectedTerm {
+					return fmt.Errorf("%w: expected term %d, current term %d", ErrClusterTxnSteppedDown, expectedTerm, curTerm)
+				}
+			}
+			return nil
+		}
+		if errors.Is(err, raftcluster.ErrNotLeader) || errors.Is(err, raftcluster.ErrAdmissionUnavailable) || errors.Is(err, raftcluster.ErrReadBarrierNotSatisfied) {
+			return fmt.Errorf("%w: %v", ErrClusterTxnSteppedDown, err)
+		}
+		return err
+	}
+	if expectedTerm != 0 && proof.Term != 0 && proof.Term != expectedTerm {
+		return fmt.Errorf("%w: read-index term %d != expected term %d", ErrClusterTxnSteppedDown, proof.Term, expectedTerm)
+	}
+	return nil
+}
+
 func (s *RaftMultiShardClusterSubmitter) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
 	g, err := s.group(groupID)
 	if err != nil {
@@ -547,6 +586,9 @@ func (s *RaftMultiShardClusterSubmitter) GetShardDocument(ctx context.Context, g
 	}
 	leader, _, err := g.ResolveLeader(ctx)
 	if err != nil {
+		return nil, false, err
+	}
+	if err := waitLeaderReadIndex(ctx, groupID, leader, 0); err != nil {
 		return nil, false, err
 	}
 	if leader.Manager == nil {
@@ -576,8 +618,12 @@ func (s *RaftMultiShardClusterSubmitter) PrepareShardTransaction(ctx context.Con
 	if err != nil {
 		return ShardPrepareReceipt{}, err
 	}
-	if _, _, err := g.ResolveLeader(ctx); err != nil {
+	leader, _, err := g.ResolveLeader(ctx)
+	if err != nil {
 		return ShardPrepareReceipt{}, ErrClusterTxnSteppedDown
+	}
+	if err := waitLeaderReadIndex(ctx, groupID, leader, expectedTerm); err != nil {
+		return ShardPrepareReceipt{}, err
 	}
 
 	converted := make([]raftcluster.Shard2PCWrite, len(writes))
@@ -1139,11 +1185,20 @@ func (r *raftLeaderChangeStreamSource) materializeEvent(ev collections.ChangeEve
 		if err != nil {
 			return collections.ChangeEvent{}, false, err
 		}
-		// Materialize template document into standard BSON/JSON via collection lookup.
-		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
-			ev.FullDocument = doc
-			ev.DocumentFormat = col.MetaView().Options.DocumentFormat
+		mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return collections.ChangeEvent{}, false, err
 		}
+		defer func() { _ = mat.Close() }()
+		// Decode the event TemplateV1 payload bytes directly into JSON rather
+		// than re-reading col.Get, which returns raw TemplateV1 bytes and could
+		// observe a newer document version.
+		decoded, err := mat.MaterializeJSONInto(nil, ev.FullDocument)
+		if err != nil {
+			return collections.ChangeEvent{}, false, err
+		}
+		ev.FullDocument = decoded
+		ev.DocumentFormat = collections.DocumentFormatJSON
 	}
 	return ev, true, nil
 }

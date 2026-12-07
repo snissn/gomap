@@ -1117,3 +1117,75 @@ func TestTwoPCShardParticipant_UniqueIndexInPlaceSwapFailsClosedAtPrepare(t *tes
 		t.Fatalf("valid 3-step sequential swap Commit failed: %v", err)
 	}
 }
+
+func TestTwoPCShardParticipant_CompoundUniqueIndexConflictAtPrepare(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.tenants",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_tenant_email_unique",
+			Field:     "tenant",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Unique:    true,
+			Components: []collections.IndexComponent{
+				{Field: "tenant", Direction: 1},
+				{Field: "email", Direction: 1},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.tenants")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("u1"), []byte(`{"_id":"u1","tenant":"t1","email":"alice@example.com"}`)); err != nil {
+		t.Fatalf("seed u1: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	// 1. Different _id with same committed compound tuple (t1, alice@example.com)
+	//    MUST fail with ErrUniqueIndexConflict at Phase-1 Prepare.
+	if _, err := p.Prepare(ctx, "txn-cu-conflict", 1, []Shard2PCWrite{{
+		Collection: "app.tenants",
+		DocumentID: []byte("u2"),
+		Document:   []byte(`{"_id":"u2","tenant":"t1","email":"alice@example.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("compound unique conflict against committed doc: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Same email under a DIFFERENT tenant (t2, alice@example.com) succeeds.
+	rcpt, err := p.Prepare(ctx, "txn-cu-ok", 1, []Shard2PCWrite{{
+		Collection: "app.tenants",
+		DocumentID: []byte("u2"),
+		Document:   []byte(`{"_id":"u2","tenant":"t2","email":"alice@example.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("distinct compound tuple should succeed, got %v", err)
+	}
+	if err := p.Commit(ctx, "txn-cu-ok", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit distinct compound tuple: %v", err)
+	}
+
+	// 3. Updating u1 keeping its own compound tuple (t1, alice@example.com) succeeds.
+	if _, err := p.Prepare(ctx, "txn-cu-self", 1, []Shard2PCWrite{{
+		Collection: "app.tenants",
+		DocumentID: []byte("u1"),
+		Document:   []byte(`{"_id":"u1","tenant":"t1","email":"alice@example.com","role":"owner"}`),
+		Op:         Shard2PCWriteUpdate,
+	}}); err != nil {
+		t.Fatalf("self-update keeping compound tuple should succeed, got %v", err)
+	}
+	if err := p.Abort(ctx, "txn-cu-self"); err != nil {
+		t.Fatalf("cleanup Abort txn-cu-self: %v", err)
+	}
+}

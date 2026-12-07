@@ -1383,3 +1383,180 @@ func TestRaftMultiShard_OrdinaryMutationBlockedByPrepareLockUntilAbort(t *testin
 	})
 	assertOK(t, okUpd)
 }
+
+// (i) PrepareShardTransaction and GetShardDocument execute the leader ReadIndex
+// applied-prefix barrier before reading/validating state, and fail closed with
+// ErrClusterTxnSteppedDown when the barrier reports a stale/changed term.
+func TestRaftMultiShard2PC_PrepareWaitsForReadIndexBarrierAndRejectsStaleTerm(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	leaderA := groupA.waitForLeader(t, ctx, "")
+
+	var readIndexCalls atomic.Int32
+	for _, r := range groupA.shardGroup.Replicas {
+		rep := r
+		rep.ReadIndex = func(rc context.Context, barrier raftcluster.ReadIndexBarrier) (raftcluster.ReadIndexProof, error) {
+			readIndexCalls.Add(1)
+			return rep.Provider.ReadIndex(rc, barrier)
+		}
+	}
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{groupA.shardGroup},
+		Routes: map[string]string{
+			"app.barrier": "shard-a",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	_, termA, err := sub.ResolveRouteGroup(ctx, "app", "barrier")
+	if err != nil {
+		t.Fatalf("ResolveRouteGroup: %v", err)
+	}
+
+	// GetShardDocument invokes ReadIndex barrier.
+	_, _, err = sub.GetShardDocument(ctx, "shard-a", "app.barrier", encodeTestStringID(t, "b1"))
+	if err != nil {
+		t.Fatalf("GetShardDocument: %v", err)
+	}
+	if calls := readIndexCalls.Load(); calls < 1 {
+		t.Fatalf("expected GetShardDocument to invoke ReadIndex barrier, calls=%d", calls)
+	}
+
+	// PrepareShardTransaction with stale term MUST fail closed with ErrClusterTxnSteppedDown.
+	rawDoc, _ := bson.Marshal(bson.D{{Key: "_id", Value: "b1"}, {Key: "v", Value: int32(1)}})
+	docID, docBytes, err := prepareInsertDocument(rawDoc, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument: %v", err)
+	}
+	if _, err := sub.PrepareShardTransaction(ctx, "txn-stale-barrier", "shard-a", termA+99, []ClusterTxnWrite{{
+		Collection: "app.barrier",
+		DocumentID: docID,
+		Document:   docBytes,
+		Op:         ClusterTxnWriteInsert,
+	}}); !errors.Is(err, ErrClusterTxnSteppedDown) {
+		t.Fatalf("stale term PrepareShardTransaction: got %v, want ErrClusterTxnSteppedDown", err)
+	}
+
+	// PrepareShardTransaction with current term invokes ReadIndex barrier and succeeds.
+	beforePrep := readIndexCalls.Load()
+	_, err = sub.PrepareShardTransaction(ctx, "txn-ok-barrier", "shard-a", termA, []ClusterTxnWrite{{
+		Collection: "app.barrier",
+		DocumentID: docID,
+		Document:   docBytes,
+		Op:         ClusterTxnWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("PrepareShardTransaction with live term %d (leader=%s): %v", termA, leaderA.id, err)
+	}
+	if readIndexCalls.Load() <= beforePrep {
+		t.Fatalf("expected PrepareShardTransaction to invoke ReadIndex barrier")
+	}
+	if err := sub.AbortShardTransaction(ctx, "txn-ok-barrier", "shard-a"); err != nil {
+		t.Fatalf("cleanup AbortShardTransaction: %v", err)
+	}
+}
+
+// (j) OpenGroupChangeStream materializes TemplateV1 FullDocument bytes directly
+// into JSON (DocumentFormatJSON) reflecting the event's exact version even if
+// the document is subsequently updated before the event is consumed.
+func TestRaftMultiShardChangeStream_MaterializesTemplateV1EventVersion(t *testing.T) {
+
+	database, err := backenddb.Open(backenddb.Options{
+		Dir:                    t.TempDir(),
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	mgr := collections.NewCollectionManager(database)
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "tpldb.items",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection TemplateV1: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpldb.items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert v1, read its stored raw TemplateV1 bytes, then immediately overwrite with v2!
+	var enc collections.TemplateV1Encoder
+	tplV1, err := enc.EncodeDocumentJSON([]byte(`{"_id":"k1","version":1,"tag":"first"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON v1: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), tplV1); err != nil {
+		t.Fatalf("Insert v1: %v", err)
+	}
+	rawV1, found, err := col.GetInto([]byte("k1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetInto v1: found=%v err=%v", found, err)
+	}
+	enc.Reset()
+	tplV2, err := enc.EncodeDocumentJSON([]byte(`{"_id":"k1","version":2,"tag":"second"}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON v2: %v", err)
+	}
+	if _, err := col.Replace([]byte("k1"), tplV2); err != nil {
+		t.Fatalf("Replace v2: %v", err)
+	}
+
+	// Verify raftLeaderChangeStreamSource.materializeEvent decodes rawV1 directly
+	// into DocumentFormatJSON with version=1 (NOT v2 from live col.Get!).
+	src := &raftLeaderChangeStreamSource{
+		groupID: "shard-tpl",
+		leader: &RaftShardReplica{
+			Manager: mgr,
+		},
+	}
+	ev, ok, err := src.materializeEvent(collections.ChangeEvent{
+		OperationType:  collections.ChangeOpInsert,
+		Collection:     "tpldb.items",
+		DocumentID:     []byte("k1"),
+		FullDocument:   rawV1,
+		DocumentFormat: collections.DocumentFormatTemplateV1,
+	})
+	if err != nil || !ok {
+		t.Fatalf("materializeEvent: ok=%v err=%v", ok, err)
+	}
+	if ev.DocumentFormat != collections.DocumentFormatJSON {
+		t.Fatalf("expected materialized DocumentFormatJSON, got %v", ev.DocumentFormat)
+	}
+	gotJSON := string(ev.FullDocument)
+	if !containsAll(gotJSON, `"version":1`, `"tag":"first"`) {
+		t.Fatalf("expected materialized v1 JSON, got %q", gotJSON)
+	}
+	if containsAll(gotJSON, `"version":2`) {
+		t.Fatalf("materializeEvent leaked newer v2 document instead of event v1 payload: %q", gotJSON)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
