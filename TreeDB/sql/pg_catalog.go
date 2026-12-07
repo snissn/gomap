@@ -211,9 +211,15 @@ func buildCatalogOIDAllocator(cols []*collections.Collection, views []string) *c
 				}
 			}
 		}
-		idxNames := make([]string, len(meta.Indexes))
-		for i, idx := range meta.Indexes {
-			idxNames[i] = idx.Name
+		idxNames := make([]string, 0, len(meta.Indexes)+len(meta.TextIndexes)+len(meta.VectorIndexes))
+		for _, idx := range meta.Indexes {
+			idxNames = append(idxNames, idx.Name)
+		}
+		for _, idx := range meta.TextIndexes {
+			idxNames = append(idxNames, idx.Name)
+		}
+		for _, idx := range meta.VectorIndexes {
+			idxNames = append(idxNames, idx.Name)
 		}
 		sort.Strings(idxNames)
 		for _, iname := range idxNames {
@@ -1103,6 +1109,32 @@ func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 				query.Int64Value(0),
 			})
 		}
+		for _, idx := range meta.TextIndexes {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.StringValue(idx.Name),
+				query.Int64Value(nsOID),
+				query.StringValue("i"),
+				query.StringValue("p"),
+				query.BoolValue(false),
+				query.Int64Value(int64(max(1, len(idx.Fields)))),
+				query.Float64Value(0),
+				query.Int64Value(0),
+			})
+		}
+		for _, idx := range meta.VectorIndexes {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.StringValue(idx.Name),
+				query.Int64Value(nsOID),
+				query.StringValue("i"),
+				query.StringValue("p"),
+				query.BoolValue(false),
+				query.Int64Value(1),
+				query.Float64Value(0),
+				query.Int64Value(0),
+			})
+		}
 	}
 	for _, vn := range views {
 		schema, relName := splitCatalogRelationName(vn)
@@ -1206,6 +1238,26 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 				query.Int64Value(relOID),
 				query.Int64Value(int64(max(1, len(idx.Components)))),
 				query.BoolValue(idx.Unique),
+				query.BoolValue(false),
+				query.BoolValue(true),
+			})
+		}
+		for _, idx := range meta.TextIndexes {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(relOID),
+				query.Int64Value(int64(max(1, len(idx.Fields)))),
+				query.BoolValue(false),
+				query.BoolValue(false),
+				query.BoolValue(true),
+			})
+		}
+		for _, idx := range meta.VectorIndexes {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(relOID),
+				query.Int64Value(1),
+				query.BoolValue(false),
 				query.BoolValue(false),
 				query.BoolValue(true),
 			})
