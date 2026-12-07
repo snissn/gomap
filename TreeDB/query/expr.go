@@ -11,6 +11,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"net/netip"
 	"regexp"
 	"regexp/syntax"
 	"strconv"
