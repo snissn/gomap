@@ -224,4 +224,38 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	`).Scan(&viewAttrCount); err != nil || viewAttrCount != 2 {
 		t.Fatalf("active_users pg_attribute count = (%d, %v), want (2, nil)", viewAttrCount, err)
 	}
+
+	// (f) Joined SELECT * view expands columns from both FROM and JOIN sources.
+	if _, err := db.Exec(`CREATE TABLE orders (order_id BIGINT NOT NULL PRIMARY KEY, user_id BIGINT NOT NULL, total DOUBLE PRECISION) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE orders: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW user_orders AS SELECT * FROM users JOIN orders ON users.id = orders.user_id`); err != nil {
+		t.Fatalf("CREATE VIEW user_orders: %v", err)
+	}
+	var joinedViewNatts int64
+	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'user_orders' AND relkind = 'v'`).Scan(&joinedViewNatts); err != nil || joinedViewNatts != 8 {
+		t.Fatalf("user_orders relnatts = (%d, %v), want (8, nil)", joinedViewNatts, err)
+	}
+	var joinedOrderCol string
+	if err := db.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_name = 'user_orders' AND column_name = 'total'`).Scan(&joinedOrderCol); err != nil || joinedOrderCol != "double precision" {
+		t.Fatalf("user_orders.total data_type = (%q, %v), want ('double precision', nil)", joinedOrderCol, err)
+	}
+
+	// (g) Physical user table named pg_type retains transactional read-your-own-writes semantics.
+	if _, err := db.Exec(`CREATE TABLE pg_type (id BIGINT NOT NULL PRIMARY KEY, label TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE pg_type: %v", err)
+	}
+	txPhys, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin txPhys: %v", err)
+	}
+	defer func() { _ = txPhys.Rollback() }()
+	if _, err := txPhys.Exec(`INSERT INTO pg_type (id, label) VALUES (1, 'user-row')`); err != nil {
+		t.Fatalf("INSERT pg_type in tx: %v", err)
+	}
+	var physCount int64
+	if err := txPhys.QueryRow(`SELECT COUNT(*) FROM pg_type`).Scan(&physCount); err != nil || physCount != 1 {
+		t.Fatalf("in-tx COUNT(*) on physical pg_type = (%d, %v), want (1, nil)", physCount, err)
+	}
+	_ = txPhys.Rollback()
 }

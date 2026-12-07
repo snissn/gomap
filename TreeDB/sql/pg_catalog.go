@@ -86,6 +86,23 @@ func isVirtualCatalogTable(name string) bool {
 	return normalizeVirtualCatalogName(name) != ""
 }
 
+// resolvesToVirtualCatalog reports whether name resolves to a built-in virtual
+// catalog view rather than a physical collection or persisted user view.
+func resolvesToVirtualCatalog(ctx context.Context, mgr *collections.CollectionManager, name string) bool {
+	if !isVirtualCatalogTable(name) {
+		return false
+	}
+	if mgr != nil {
+		if _, err := mgr.OpenCollection(name); err == nil {
+			return false
+		}
+		if _, ok, err := lookupView(ctx, mgr, name); err == nil && ok {
+			return false
+		}
+	}
+	return true
+}
+
 func stableCatalogOID(kind, name string) int64 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(kind))
@@ -408,23 +425,70 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 	if err != nil || !ok || sel == nil {
 		return nil
 	}
-	baseByName := make(map[string]catalogColumnInfo)
-	var baseOrdered []catalogColumnInfo
-	if sel.From.Name != "" {
-		baseOrdered = catalogColumnsForRelation(ctx, mgr, sel.From.Name, depth+1)
-		for _, bc := range baseOrdered {
-			baseByName[strings.ToLower(bc.name)] = bc
+	type viewRelSource struct {
+		name  string
+		alias string
+		cols  []catalogColumnInfo
+	}
+	var sources []viewRelSource
+	addSource := func(name, alias string) {
+		if name == "" {
+			return
+		}
+		sources = append(sources, viewRelSource{
+			name:  name,
+			alias: alias,
+			cols:  catalogColumnsForRelation(ctx, mgr, name, depth+1),
+		})
+	}
+	addSource(sel.From.Name, sel.From.Alias)
+	if sel.Join != nil {
+		addSource(sel.Join.Table, sel.Join.Alias)
+	}
+	for _, ej := range sel.ExtraJoins {
+		if ej != nil {
+			addSource(ej.Table, ej.Alias)
 		}
 	}
+
+	baseByName := make(map[string]catalogColumnInfo)
+	baseByQualified := make(map[string]catalogColumnInfo)
+	for _, src := range sources {
+		for _, bc := range src.cols {
+			lc := strings.ToLower(bc.name)
+			if _, exists := baseByName[lc]; !exists {
+				baseByName[lc] = bc
+			}
+			if src.name != "" {
+				baseByQualified[strings.ToLower(src.name)+"."+lc] = bc
+			}
+			if src.alias != "" {
+				baseByQualified[strings.ToLower(src.alias)+"."+lc] = bc
+			}
+		}
+	}
+
 	out := make([]catalogColumnInfo, 0, len(sel.Select))
 	for i, c := range sel.Select {
 		if c.Star {
-			out = append(out, baseOrdered...)
+			var qual string
+			if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
+				qual = strings.ToLower(id.Parts[len(id.Parts)-1])
+			}
+			for _, src := range sources {
+				if qual != "" && strings.ToLower(src.alias) != qual && strings.ToLower(src.name) != qual {
+					continue
+				}
+				out = append(out, src.cols...)
+			}
 			continue
 		}
-		var srcField string
+		var srcField, srcQual string
 		if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 			srcField = id.Parts[len(id.Parts)-1]
+			if len(id.Parts) >= 2 {
+				srcQual = id.Parts[len(id.Parts)-2]
+			}
 		}
 		name := c.Alias
 		if name == "" {
@@ -441,7 +505,12 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 			dataType: "text",
 			udtName:  "text",
 		}
-		if srcField != "" {
+		if srcQual != "" && srcField != "" {
+			if bc, ok := baseByQualified[strings.ToLower(srcQual)+"."+strings.ToLower(srcField)]; ok {
+				info = bc
+				info.name = name
+			}
+		} else if srcField != "" {
 			if bc, ok := baseByName[strings.ToLower(srcField)]; ok {
 				info = bc
 				info.name = name
