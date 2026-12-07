@@ -5609,12 +5609,18 @@ following rules:
    normal unlink protection.
 4. **Backend vs. public command-WAL checkpoint convergence**: Direct
    `(*db.DB).Checkpoint()` preserves its no-`CommitSeq`-advance contract and
-   leaves fallback-slot convergence to explicit callers. Public uncached
-   `(*treedb.DB).Checkpoint()` and explicit `(*db.DB).CheckpointAndConvergeCommandWAL()`
-   callers establish the checkpoint boundary via
-   `CheckpointWithoutCommandWALCleanup()`, overlap closed-segment pre-scan with
+   leaves fallback-slot convergence to explicit callers. Direct
+   `(*db.DB).CheckpointWithoutCommandWALCleanup()` preserves full rotated-WAL
+   file sync barriers for callers that retain closed WAL segments on disk (such
+   as PITR backup export). Public uncached `(*treedb.DB).Checkpoint()`, cached
+   `(*treedb.DB).Checkpoint()`, and explicit
+   `(*db.DB).CheckpointAndConvergeCommandWAL()` callers establish the checkpoint
+   boundary via `CheckpointForImmediateCommandWALCleanup()` (which under
+   `command_wal_relaxed` skips fsyncing already-covered closed rotated WAL
+   segments immediately before unlinking them, while keeping non-WAL dependency
+   barriers intact), overlap closed-segment pre-scan with
    `RefreshCommandWALCheckpointFallback()`, and remove covered command-WAL
-   segments immediately (matching cached `(*treedb.DB).Checkpoint()`). No
+   segments immediately with a WAL directory sync before returning. No
    on-disk format or command frame encoding changes.
 
 ### `SystemRootPageID` dictionary and template garbage collection

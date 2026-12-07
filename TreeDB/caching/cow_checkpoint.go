@@ -519,7 +519,15 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 	})
 	deferCleanupToCaller := canDeferCleanup && deferCommandWALCleanup && !automatic && operation == nil && db.externalCommandWAL
 	cleanupAfterAccept := !deferCleanupToCaller && canDeferCleanup && !automatic && operation == nil && db.externalCommandWAL && cleanupNeeded && cleanupHook != nil
-	if deferCleanupToCaller || cleanupAfterAccept {
+	if deferCleanupToCaller {
+		if immediate, ok := db.backend.(interface {
+			CheckpointForImmediateCommandWALCleanup() error
+		}); ok {
+			err = immediate.CheckpointForImmediateCommandWALCleanup()
+		} else {
+			err = checkpoint.CheckpointWithoutCommandWALCleanup()
+		}
+	} else if cleanupAfterAccept {
 		err = checkpoint.CheckpointWithoutCommandWALCleanup()
 	} else {
 		err = db.backendCheckpointBoundary(automatic)

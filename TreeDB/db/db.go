@@ -5493,7 +5493,7 @@ func (db *DB) CheckpointAndConvergeCommandWAL() error {
 	if !db.commandWAL || db.privateCOWOwner != nil {
 		return db.Checkpoint()
 	}
-	if err := db.CheckpointWithoutCommandWALCleanup(); err != nil {
+	if err := db.CheckpointForImmediateCommandWALCleanup(); err != nil {
 		return err
 	}
 	preScan := db.StartCommandWALClosedSegmentPreScan()
@@ -5505,10 +5505,20 @@ func (db *DB) CheckpointAndConvergeCommandWAL() error {
 }
 
 // CheckpointWithoutCommandWALCleanup establishes the same durable boundary as
-// Checkpoint. The cache uses it when this invocation already owns a later
-// synchronous cleanup pass after accepted publication retirement.
+// Checkpoint while retaining covered command-WAL segments on disk (for example,
+// for PITR backup export). It preserves full rotated-segment sync barriers.
 func (db *DB) CheckpointWithoutCommandWALCleanup() error {
-	return db.checkpointWithCommandWALCleanup(false, false)
+	return db.checkpointWithCommandWALCleanupMode(false, false, false)
+}
+
+// CheckpointForImmediateCommandWALCleanup establishes the durable checkpoint
+// boundary for callers (such as CheckpointAndConvergeCommandWAL and public
+// treedb.DB.Checkpoint) that immediately converge the fallback root slot and
+// unlink covered command-WAL segments before returning. Under
+// DurabilityWALOnRelaxed, once the durable root covers frontier, it may skip
+// fsyncing already-closed rotated WAL segments that cleanup is about to remove.
+func (db *DB) CheckpointForImmediateCommandWALCleanup() error {
+	return db.checkpointWithCommandWALCleanupMode(false, false, true)
 }
 
 // MaintainCommandWALCoveredPrefix rotates the physical command-WAL prefix and
@@ -5585,7 +5595,7 @@ func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool,
 	hasRootPublication := db.rootPublication != nil && db.rootPublication.coordinator != nil
 	db.mu.RUnlock()
 	if !db.commandWAL || db.commandJournal == nil || !hasRootPublication {
-		return false, db.checkpointTeardownPinned(true, true)
+		return false, db.checkpointTeardownPinned(true, true, false)
 	}
 
 	var sealed commitlog.SealedRotationDebt
@@ -5628,6 +5638,10 @@ func (db *DB) checkpoint(maintenanceAlreadyHeld bool) error {
 }
 
 func (db *DB) checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, cleanupCommandWAL bool) error {
+	return db.checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanupCommandWAL, false)
+}
+
+func (db *DB) checkpointWithCommandWALCleanupMode(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
 	if db == nil {
 		return ErrClosed
 	}
@@ -5643,7 +5657,7 @@ func (db *DB) checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, cleanupCom
 			}
 		}
 		db.teardownMu.RLock()
-		err := db.checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL)
+		err := db.checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync)
 		db.teardownMu.RUnlock()
 		drain := commandWALPendingDrain(err)
 		if drain == nil {
@@ -5656,7 +5670,7 @@ func (db *DB) checkpointWithCommandWALCleanup(maintenanceAlreadyHeld, cleanupCom
 }
 
 // checkpointTeardownPinned runs while the caller holds teardownMu.RLock.
-func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL bool) error {
+func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL, deferCoveredRelaxedRotationSync bool) error {
 	if db == nil || db.closing.Load() {
 		return ErrClosed
 	}
@@ -5721,7 +5735,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 			return err
 		}
 		unlockCommandWALPublish = db.lockCommandWALRawPublish()
-		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, visibleAppliedLSN)
+		rotatedCommandWAL, commandWALPrefixAdvanced, err := db.closeCommandWALCheckpointPrefixWithDurableApplied(commitlog.SealedRotationDebt{}, visibleAppliedLSN, deferCoveredRelaxedRotationSync)
 		if err != nil {
 			return err
 		}
@@ -5826,10 +5840,10 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 // latest assigned LSN, dependency debt, active segment sync, and frontier
 // publication describe one append-serialization cut.
 func (db *DB) closeCommandWALCheckpointPrefix(sealed commitlog.SealedRotationDebt) (rotated, advanced bool, err error) {
-	return db.closeCommandWALCheckpointPrefixWithDurableApplied(sealed, 0)
+	return db.closeCommandWALCheckpointPrefixWithDurableApplied(sealed, 0, false)
 }
 
-func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64) (rotated, advanced bool, err error) {
+func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync bool) (rotated, advanced bool, err error) {
 	if db == nil || !db.commandWAL || db.commandJournal == nil {
 		return false, false, nil
 	}
@@ -5852,8 +5866,18 @@ func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&
 		durableAppliedLSN >= frontier
+	skipCoveredRotationFiles := deferCoveredRelaxedRotationSync &&
+		db.durability == DurabilityWALOnRelaxed &&
+		coveredByDurableRoot
 	if advanced {
-		if err := db.syncCommandWALDependenciesWithSealedDebt(frontier, nil, sealed); err != nil {
+		// On relaxed immediate-retirement checkpoints whose durable root already
+		// covers every command frame through frontier, skip fsyncing closed
+		// rotated WAL segments (and their rotation namespaces) that the
+		// immediately following cleanup pass is about to unlink, while still
+		// syncing any non-WAL resource dependencies. Direct callers that retain
+		// WAL segments (such as CheckpointWithoutCommandWALCleanup / PITR) keep
+		// full rotation file barriers.
+		if err := db.syncCommandWALDependenciesWithRotationMode(frontier, nil, sealed, skipCoveredRotationFiles, skipCoveredRotationFiles); err != nil {
 			return false, false, err
 		}
 	}
