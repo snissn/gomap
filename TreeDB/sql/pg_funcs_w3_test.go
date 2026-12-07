@@ -1344,3 +1344,43 @@ func TestPGWave3_CodexRound14Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound15Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Preserve native string values inside native KindObject/KindArray containers
+	// during jsonb_set and jsonb_insert (#4823025299).
+	cases := []struct {
+		sql  string
+		want string
+	}{
+		{
+			`SELECT jsonb_set(JSON_EXTRACT('{"label":"123"}', '$'), '{x}', '1')`,
+			`{"label":"123","x":1}`,
+		},
+		{
+			`SELECT jsonb_set(JSON_EXTRACT('{"label":"hello"}', '$'), '{x}', '1')`,
+			`{"label":"hello","x":1}`,
+		},
+		{
+			`SELECT jsonb_insert(JSON_EXTRACT('["123","hello"]', '$'), '{1}', '"mid"')`,
+			`["123","mid","hello"]`,
+		},
+		{
+			`SELECT jsonb_set('{"a":1}', '{nested}', JSON_EXTRACT('{"code":"007","name":"bond"}', '$'))`,
+			`{"a":1,"nested":{"code":"007","name":"bond"}}`,
+		},
+	}
+	for _, tc := range cases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+}

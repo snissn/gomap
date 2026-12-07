@@ -3709,6 +3709,14 @@ func parseJSONBArgNode(v Value, budget *jsonbMemBudget, depth int) (jsonbNode, e
 		if len(v.Bytes) > maxScalarStringBytes {
 			return jsonbNode{}, fmt.Errorf("jsonb value length %d exceeds maximum %d bytes", len(v.Bytes), maxScalarStringBytes)
 		}
+		if depth > 0 {
+			// Inside an already-native KindObject/KindArray container, string/bytes
+			// children are native string values, not serialized JSON text.
+			if err := budget.charge(int64(len(v.Bytes))); err != nil {
+				return jsonbNode{}, err
+			}
+			return jsonbNode{kind: jsonbString, str: v.AsString()}, nil
+		}
 		if budget != nil && int64(len(v.Bytes)) > budget.rem {
 			return jsonbNode{}, fmt.Errorf("%w: jsonb input length (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, len(v.Bytes), budget.rem)
 		}
