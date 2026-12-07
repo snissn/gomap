@@ -329,7 +329,43 @@ def run_suite(args):
                 """)
                 empty_agg = c.query("SELECT count(*), sum(amount) FROM col_empty")[2]
                 assert empty_agg == [(b"0", None)], empty_agg
-                print("  PASS: engine='column' RouteColumnSidecar + GROUP BY + EXPLAIN")
+                # Bare boolean Var (WHERE flag / WHERE flag = true) and NOT Var (WHERE NOT flag / WHERE flag = false)
+                # pushdown with SQL NULL semantics (#6602).
+                c.query("""
+                    CREATE FOREIGN TABLE col_bool (
+                        id bigint NOT NULL,
+                        region text,
+                        amount double precision,
+                        seq bigint,
+                        flag boolean
+                    ) SERVER tdb OPTIONS (store 'e4_col_bool', engine 'column', columns 'region,amount,seq,flag')
+                """)
+                c.query("""
+                    INSERT INTO col_bool VALUES
+                      (1, 'us', 10.5, 1, true),
+                      (2, 'us', 20.5, 2, false),
+                      (3, 'us', 30.5, 3, NULL),
+                      (4, 'eu', 40.0, 4, true),
+                      (5, 'eu', 50.0, 5, false),
+                      (6, 'eu', 60.0, 6, NULL)
+                """)
+                for q_sql, want_rows in [
+                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE flag GROUP BY region ORDER BY region",
+                     [(b"eu", b"1", b"40"), (b"us", b"1", b"10.5")]),
+                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE flag = true GROUP BY region ORDER BY region",
+                     [(b"eu", b"1", b"40"), (b"us", b"1", b"10.5")]),
+                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE NOT flag GROUP BY region ORDER BY region",
+                     [(b"eu", b"1", b"50"), (b"us", b"1", b"20.5")]),
+                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE flag = false GROUP BY region ORDER BY region",
+                     [(b"eu", b"1", b"50"), (b"us", b"1", b"20.5")]),
+                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE seq >= 2 AND flag = true GROUP BY region ORDER BY region",
+                     [(b"eu", b"1", b"40")]),
+                ]:
+                    exp_b = explain_text(c, q_sql)
+                    assert "TreeDB route: collection_column_agg" in exp_b, (q_sql, exp_b)
+                    got_b = c.query(q_sql)[2]
+                    assert got_b == want_rows, (q_sql, got_b, want_rows)
+                print("  PASS: engine='column' RouteColumnSidecar + GROUP BY + bare bool Var/NOT Var pushdown (#6602)")
 
                 # --- 6. EngineHybrid ---
                 print("[6/8] Checking engine='hybrid' (jsonb + sidecars + point get + GROUP BY)...")
