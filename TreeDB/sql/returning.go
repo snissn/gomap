@@ -140,6 +140,38 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 	return tbl
 }
 
+func marshalRowSchemaVirtualDoc(schema *collections.RowSchema, rvRow []collections.RowValue) ([]byte, error) {
+	doc := make(map[string]any, len(schema.Columns))
+	for ci, sc := range schema.Columns {
+		if ci >= len(rvRow) || rvRow[ci].IsNull {
+			doc[sc.Name] = nil
+			continue
+		}
+		rv := rvRow[ci]
+		switch sc.Type {
+		case collections.RowColInt64:
+			doc[sc.Name] = rv.Int64
+		case collections.RowColUint64:
+			doc[sc.Name] = rv.Uint64
+		case collections.RowColFloat64:
+			doc[sc.Name] = rv.Float64
+		case collections.RowColBool:
+			doc[sc.Name] = rv.Bool
+		case collections.RowColString:
+			doc[sc.Name] = rv.String
+		case collections.RowColBytes:
+			doc[sc.Name] = rv.Bytes
+		case collections.RowColJSON:
+			doc[sc.Name] = json.RawMessage(rv.Bytes)
+		case collections.RowColFloat32Vector:
+			doc[sc.Name] = rv.Float32Vector
+		default:
+			doc[sc.Name] = nil
+		}
+	}
+	return json.Marshal(doc)
+}
+
 func buildReturningMemTableFromRowSchema(
 	tableName string,
 	schema *collections.RowSchema,
@@ -149,14 +181,16 @@ func buildReturningMemTableFromRowSchema(
 	budget *memBudget,
 ) (*memTable, error) {
 	hasID := false
+	hasDoc := false
 	for _, sc := range schema.Columns {
 		if sc.Name == "_id" {
 			hasID = true
-			break
+		} else if sc.Name == "_doc" {
+			hasDoc = true
 		}
 	}
-	cols := make([]string, 0, len(schema.Columns)+1)
-	hidden := make([]bool, 0, len(schema.Columns)+1)
+	cols := make([]string, 0, len(schema.Columns)+2)
+	hidden := make([]bool, 0, len(schema.Columns)+2)
 	if !hasID {
 		cols = append(cols, "_id")
 		hidden = append(hidden, true)
@@ -164,6 +198,10 @@ func buildReturningMemTableFromRowSchema(
 	for _, sc := range schema.Columns {
 		cols = append(cols, sc.Name)
 		hidden = append(hidden, false)
+	}
+	if !hasDoc {
+		cols = append(cols, "_doc")
+		hidden = append(hidden, true)
 	}
 	tbl := newMemTable(cols)
 	tbl.hidden = hidden
@@ -186,6 +224,13 @@ func buildReturningMemTableFromRowSchema(
 			} else {
 				row = append(row, query.NullValue())
 			}
+		}
+		if !hasDoc {
+			rawDoc, err := marshalRowSchemaVirtualDoc(schema, rvRow)
+			if err != nil {
+				return nil, err
+			}
+			row = append(row, query.BytesValue(rawDoc))
 		}
 		if err := budget.addValues(row); err != nil {
 			return nil, err
@@ -461,6 +506,9 @@ func loadReturningMemTableByIDs(
 		}
 		row[0] = query.StringValue(idStr)
 		for k, v := range docFields[i] {
+			if k == "_id" || k == "_doc" {
+				continue
+			}
 			if idx, ok := colSet[k]; ok {
 				row[idx] = v
 			}

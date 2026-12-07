@@ -335,3 +335,43 @@ func TestDMLReturningCodexRound1Regressions(t *testing.T) {
 		t.Fatalf("INSERT SELECT literal RETURNING got %d, want 1", litV)
 	}
 }
+
+func TestDMLReturningCodexRound3Regressions(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Finding 4820584974 (P2): physical _id must not be overwritten by an embedded "_id" field in schemaless docs.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE doc_phys ENGINE = document"); err != nil {
+		t.Fatalf("CREATE TABLE doc_phys: %v", err)
+	}
+	var insID string
+	if err := db.QueryRowContext(ctx, `INSERT INTO doc_phys (_id, _doc) VALUES ('physical', '{"_id":"fake","v":1}') RETURNING _id`).Scan(&insID); err != nil {
+		t.Fatalf("INSERT doc_phys RETURNING _id: %v", err)
+	}
+	if insID != "physical" {
+		t.Fatalf("INSERT RETURNING _id = %q, want %q", insID, "physical")
+	}
+	var delID string
+	if err := db.QueryRowContext(ctx, `DELETE FROM doc_phys WHERE _id = 'physical' RETURNING _id`).Scan(&delID); err != nil {
+		t.Fatalf("DELETE doc_phys RETURNING _id: %v", err)
+	}
+	if delID != "physical" {
+		t.Fatalf("DELETE RETURNING _id = %q, want %q", delID, "physical")
+	}
+
+	// Finding 4820584981 (P2): RowSchema INSERT ... RETURNING _doc must materialize the virtual JSON document.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE probe_row (id INT PRIMARY KEY, v INT) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE probe_row: %v", err)
+	}
+	var rawDoc []byte
+	if err := db.QueryRowContext(ctx, "INSERT INTO probe_row (id, v) VALUES (2, 3) RETURNING _doc").Scan(&rawDoc); err != nil {
+		t.Fatalf("INSERT probe_row RETURNING _doc: %v", err)
+	}
+	if len(rawDoc) == 0 {
+		t.Fatalf("expected non-empty virtual _doc from RowSchema INSERT RETURNING _doc")
+	}
+	if !bytes.Contains(rawDoc, []byte(`"id":2`)) || !bytes.Contains(rawDoc, []byte(`"v":3`)) {
+		t.Fatalf("unexpected virtual _doc payload: %s", rawDoc)
+	}
+}
