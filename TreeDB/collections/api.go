@@ -2205,6 +2205,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 		return nil
 	}
 	m.closing.Store(true)
+	txnManagerRowLocks.Delete(m)
 	m.closeChangeStreams()
 	m.StopTTLSweeper()
 	defer func() {

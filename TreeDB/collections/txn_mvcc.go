@@ -114,6 +114,20 @@ func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLock
 	return true, nil
 }
 
+func (t *txnRowLockTable) restoreMode(tx *Transaction, key txnKeyID, prev RowLockMode) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := t.locks[key]
+	if entry == nil {
+		return
+	}
+	if cur, ok := entry.holders[tx]; ok && cur != prev {
+		entry.holders[tx] = prev
+		close(entry.waitCh)
+		entry.waitCh = make(chan struct{})
+	}
+}
+
 func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -682,7 +696,6 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 	}
 
 	key := txnKeyID{collection: collectionName, docID: string(id)}
-	waited := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -705,17 +718,17 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 		tbl := getRowLockTable(tx.manager)
 		acquired, waitCh := tbl.tryAcquire(key, tx, mode)
 		if acquired {
-			if waited {
-				tx.manager.txnCommitMu.Lock()
-				conflict := tx.checkKeyVersionConflictLocked(collectionName, key.docID)
-				tx.manager.txnCommitMu.Unlock()
-				if conflict {
-					if _, existed := tx.rowLocks[key]; !existed {
-						tbl.releaseOne(tx, key)
-					}
-					tx.mu.Unlock()
-					return false, ErrTxnConflict
+			tx.manager.txnCommitMu.Lock()
+			conflict := tx.checkKeyVersionConflictLocked(collectionName, key.docID)
+			tx.manager.txnCommitMu.Unlock()
+			if conflict {
+				if prev, existed := tx.rowLocks[key]; !existed {
+					tbl.releaseOne(tx, key)
+				} else {
+					tbl.restoreMode(tx, key, prev)
 				}
+				tx.mu.Unlock()
+				return false, ErrTxnConflict
 			}
 			if tx.rowLocks == nil {
 				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
@@ -737,7 +750,6 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 			return false, nil
 		}
 
-		waited = true
 		select {
 		case <-waitCh:
 		case <-ctx.Done():

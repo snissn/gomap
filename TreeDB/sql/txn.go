@@ -2475,6 +2475,9 @@ func executeSelectInTx(
 		res.Columns = cs.Columns
 		return cs, res, nil
 	}
+	if plan.Distinct && lockMode != collections.RowLockModeNone {
+		return nil, nil, fmt.Errorf("%w: FOR UPDATE/SHARE is not allowed with DISTINCT", ErrUnsupportedSQL)
+	}
 
 	// Non-grouped query path: compile PostProject and OrderBy against doc slots.
 	compiledProj := make([]*query.CompiledExpr, len(plan.PostProject))
