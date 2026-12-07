@@ -534,3 +534,75 @@ func TestPGWave3_JsonbSetAndInsert(t *testing.T) {
 		t.Fatalf("expected error for invalid JSON target")
 	}
 }
+
+func TestPGWave3_CodexRound1Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. format(): advance sequential cursor after explicit value and width positions (#4820322623).
+	fmtCases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT format('%2$s %s', 'a', 'b', 'c')`, "b c"},
+		{`SELECT format('%2$*1$s %s', 4, 'hi', 'next')`, "  hi next"},
+		{`SELECT format('%*2$s %s', 'x', 4, 'hi', 'tail')`, "  hi tail"},
+	}
+	for _, tc := range fmtCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// 2. regexp_matches & regexp_instr: preserve full input context for anchors & word boundaries (#4820322625).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('abc', '^.', 'g')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches ^. err: %v", err)
+	}
+	if mGot != `[["a"]]` {
+		t.Fatalf("regexp_matches('abc', '^.', 'g') = %q, want [[\"a\"]]", mGot)
+	}
+
+	instrAnchorCases := []struct {
+		sql  string
+		want int64
+	}{
+		{`SELECT regexp_instr('abc', '^.', 1, 2)`, 0},
+		{`SELECT regexp_instr('abc', '^.', 2, 1)`, 0},
+		{`SELECT regexp_instr('foobar', '\bbar', 4, 1)`, 0},
+		{`SELECT regexp_instr('foo bar', '\bbar', 4, 1)`, 5},
+	}
+	for _, tc := range instrAnchorCases {
+		var got int64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.sql, got, tc.want)
+		}
+	}
+
+	// 3. regexp_matches: report an error instead of silently truncating >100,000 global matches (#4820322626).
+	if err := db.QueryRow(`SELECT regexp_matches(repeat('a', 100001), 'a', 'g')`).Scan(&mGot); err == nil {
+		t.Fatalf("expected error when regexp_matches exceeds max match count, got %q", mGot)
+	}
+
+	// 4. jsonb_set & jsonb_insert: reject malformed trailing data after JSON value (#4820322632).
+	for _, bad := range []string{
+		`SELECT jsonb_set('{} garbage', '{a}', '1')`,
+		`SELECT jsonb_set('{"a":1}', '{a}', '1 garbage')`,
+		`SELECT jsonb_insert('{} garbage', '{a}', '1')`,
+		`SELECT jsonb_insert('{"a":1}', '{b}', '2 trailing')`,
+	} {
+		var out string
+		if err := db.QueryRow(bad).Scan(&out); err == nil {
+			t.Fatalf("%s: expected error for trailing malformed JSON suffix, got %q", bad, out)
+		}
+	}
+}

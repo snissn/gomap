@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"math/bits"
@@ -584,6 +585,7 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 					return Value{}, fmt.Errorf("format: invalid width position %q", fmtStr[wStart:i])
 				}
 				wPos = pos
+				nextPos = wPos + 1
 				i++ // skip '$'
 			} else {
 				nextPos++
@@ -630,6 +632,8 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 		if argPos < 0 {
 			argPos = nextPos
 			nextPos++
+		} else {
+			nextPos = argPos + 1
 		}
 		if argPos < 1 || argPos > nArgs {
 			return Value{}, fmt.Errorf("format: too few arguments for format()")
@@ -2295,42 +2299,22 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		return buildMatchArray(loc, &totalOut)
 	}
 
-	// Global match: iterate safely with zero-length advance guard.
-	var matches []Value
-	offset := 0
-	for len(matches) < maxRegexpMatchesCount {
-		if offset > len(s) {
-			break
-		}
-		loc := re.FindStringSubmatchIndex(s[offset:])
-		if loc == nil {
-			break
-		}
-		for k := range loc {
-			if loc[k] >= 0 {
-				loc[k] += offset
-			}
-		}
+	// Global match: run on full string to preserve anchors/word-boundaries
+	// and request maxRegexpMatchesCount+1 so overflow errors instead of truncating.
+	allLocs := re.FindAllStringSubmatchIndex(s, maxRegexpMatchesCount+1)
+	if len(allLocs) == 0 {
+		return NullValue(), nil
+	}
+	if len(allLocs) > maxRegexpMatchesCount {
+		return Value{}, fmt.Errorf("regexp_matches: match count exceeds maximum of %d", maxRegexpMatchesCount)
+	}
+	matches := make([]Value, len(allLocs))
+	for i, loc := range allLocs {
 		mVal, err := buildMatchArray(loc, &totalOut)
 		if err != nil {
 			return Value{}, err
 		}
-		matches = append(matches, mVal)
-		if loc[1] > offset {
-			offset = loc[1]
-		} else {
-			if offset >= len(s) {
-				break
-			}
-			_, sz := utf8.DecodeRuneInString(s[offset:])
-			if sz <= 0 {
-				sz = 1
-			}
-			offset += sz
-		}
-	}
-	if len(matches) == 0 {
-		return NullValue(), nil
+		matches[i] = mVal
 	}
 	return ArrayValue(matches), nil
 }
@@ -2456,7 +2440,7 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if err != nil {
 		return Value{}, err
 	}
-	re, _, err := compileCachedRegexp(fullPat)
+	re, reMode, err := compileCachedRegexp(fullPat)
 	if err != nil {
 		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
 	}
@@ -2476,38 +2460,49 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 		runeIdx++
 	}
 
-	// Find N-th occurrence in s[startByte:].
-	sub := s[startByte:]
-	searchOff := 0
+	// Even zero-width patterns can match at most len(s)+1 times.
+	if nOcc > int64(len(s)-startByte)+1 {
+		return Int64Value(0), nil
+	}
+	if nOcc > maxRegexpMatchesCount {
+		return Value{}, fmt.Errorf("regexp_instr: occurrence N=%d exceeds maximum of %d", nOcc, maxRegexpMatchesCount)
+	}
+
+	// Find N-th occurrence while preserving full-string anchor/word-boundary context.
 	var loc []int
-	for occ := int64(1); occ <= nOcc; occ++ {
-		if searchOff > len(sub) {
+	baseOffset := 0
+	if start == 1 {
+		allLocs := re.FindAllStringSubmatchIndex(s, int(nOcc))
+		if int64(len(allLocs)) < nOcc {
 			return Int64Value(0), nil
 		}
-		m := re.FindStringSubmatchIndex(sub[searchOff:])
-		if m == nil {
+		loc = allLocs[nOcc-1]
+	} else if reMode == regexpModeStream {
+		// No start-of-text/line or word-boundary anchors: safe to search from startByte.
+		baseOffset = startByte
+		allLocs := re.FindAllStringSubmatchIndex(s[startByte:], int(nOcc))
+		if int64(len(allLocs)) < nOcc {
 			return Int64Value(0), nil
 		}
-		for k := range m {
-			if m[k] >= 0 {
-				m[k] += searchOff
+		loc = allLocs[nOcc-1]
+	} else {
+		allLocs := re.FindAllStringSubmatchIndex(s, maxRegexpMatchesCount+1)
+		var seen int64
+		for _, m := range allLocs {
+			if m[0] < startByte {
+				continue
+			}
+			seen++
+			if seen == nOcc {
+				loc = m
+				break
 			}
 		}
-		if occ == nOcc {
-			loc = m
-			break
-		}
-		if m[1] > searchOff {
-			searchOff = m[1]
-		} else {
-			if searchOff >= len(sub) {
-				return Int64Value(0), nil
+		if loc == nil {
+			if len(allLocs) > maxRegexpMatchesCount {
+				return Value{}, fmt.Errorf("regexp_instr: match count exceeds maximum of %d", maxRegexpMatchesCount)
 			}
-			_, sz := utf8.DecodeRuneInString(sub[searchOff:])
-			if sz <= 0 {
-				sz = 1
-			}
-			searchOff += sz
+			return Int64Value(0), nil
 		}
 	}
 
@@ -2518,11 +2513,11 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if loc[pairIdx] < 0 || loc[pairIdx+1] < 0 {
 		return Int64Value(0), nil
 	}
-	targetByte := loc[pairIdx]
+	targetByte := baseOffset + loc[pairIdx]
 	if endOpt == 1 {
-		targetByte = loc[pairIdx+1]
+		targetByte = baseOffset + loc[pairIdx+1]
 	}
-	pos := start + int64(utf8.RuneCountInString(sub[:targetByte]))
+	pos := start + int64(utf8.RuneCountInString(s[startByte:targetByte]))
 	return Int64Value(pos), nil
 }
 
@@ -2606,10 +2601,13 @@ func parseJSONBArgValue(v Value, arena *ByteArena) (Value, error) {
 		if err := dec.Decode(&raw); err != nil {
 			return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
 		}
-		// Reject trailing non-whitespace tokens.
+		// Require EOF after the first JSON value (reject trailing values or malformed suffixes).
 		var extra any
-		if err := dec.Decode(&extra); err == nil {
-			return Value{}, fmt.Errorf("invalid input syntax for type json: trailing data")
+		if err := dec.Decode(&extra); err != io.EOF {
+			if err == nil {
+				return Value{}, fmt.Errorf("invalid input syntax for type json: trailing data")
+			}
+			return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
 		}
 		return jsonAnyToQueryValue(raw, arena, 0)
 	default:
