@@ -1198,6 +1198,40 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	return reply, nil
 }
 
+func (s *Server) abortCompletedOutcomeResponse(ctx context.Context, mgr *mongoTxnManager, key mongoTxnKey, out mongoTxnOutcome) (wire.Document, error) {
+	switch out.kind {
+	case mongoTxnOutcomeAborted:
+		if out.multiShardRetry != nil && out.multiShardRetry.canRetryAbort() {
+			provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider)
+			if !ok {
+				return mongoTransientTxnError(mongoTxnCodeInternalError, "InternalError", "cluster multi-shard abort recovery provider is unavailable")
+			}
+			if retryErr := redriveMultiShardAbortCleanup(ctx, provider, out.multiShardRetry); retryErr != nil {
+				return mongoTransientTxnError(mongoTxnCodeInternalError, "InternalError", retryErr.Error())
+			}
+			okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+			if okErr != nil {
+				return nil, okErr
+			}
+			mgr.mu.Lock()
+			mgr.recordCompletedWithRetryLocked(key, mongoTxnOutcomeAborted, okDoc, nil, time.Now().UnixNano())
+			mgr.mu.Unlock()
+			return okDoc, nil
+		}
+		if len(out.reply) > 0 {
+			return append(wire.Document(nil), out.reply...), nil
+		}
+		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+	case mongoTxnOutcomeAmbiguous:
+		if len(out.reply) > 0 {
+			return append(wire.Document(nil), out.reply...), nil
+		}
+		return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
+	default:
+		return commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "cannot abort already committed transaction")
+	}
+}
+
 func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
 	useMultiShard := s.clusterMultiShardTxnSupported()
 	if s.clusterSubmitterConfigured() && !useMultiShard {
@@ -1232,35 +1266,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		if done {
-			switch out.kind {
-			case mongoTxnOutcomeAborted:
-				if out.multiShardRetry != nil && out.multiShardRetry.canRetryAbort() {
-					if provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
-						if retryErr := redriveMultiShardAbortCleanup(ctx, provider, out.multiShardRetry); retryErr != nil {
-							return mongoTransientTxnError(mongoTxnCodeInternalError, "InternalError", retryErr.Error())
-						}
-						okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
-						if okErr != nil {
-							return nil, okErr
-						}
-						mgr.mu.Lock()
-						mgr.recordCompletedWithRetryLocked(hdr.key, mongoTxnOutcomeAborted, okDoc, nil, time.Now().UnixNano())
-						mgr.mu.Unlock()
-						return okDoc, nil
-					}
-				}
-				if len(out.reply) > 0 {
-					return append(wire.Document(nil), out.reply...), nil
-				}
-				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
-			case mongoTxnOutcomeAmbiguous:
-				if len(out.reply) > 0 {
-					return append(wire.Document(nil), out.reply...), nil
-				}
-				return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
-			default:
-				return commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "cannot abort already committed transaction")
-			}
+			return s.abortCompletedOutcomeResponse(ctx, mgr, hdr.key, out)
 		}
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to abort")
 	}
@@ -1272,6 +1278,12 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		case <-doneCh:
 		case <-ctx.Done():
 			return commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+		}
+		mgr.mu.Lock()
+		out, done := mgr.lookupOutcomeLocked(hdr.key)
+		mgr.mu.Unlock()
+		if done {
+			return s.abortCompletedOutcomeResponse(ctx, mgr, hdr.key, out)
 		}
 		switch entry.commitKind {
 		case mongoTxnOutcomeCommitted:
