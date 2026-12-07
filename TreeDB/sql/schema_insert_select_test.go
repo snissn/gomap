@@ -877,3 +877,110 @@ func TestExistsAggregateFastPathDerivedCrossJoin(t *testing.T) {
 		t.Fatalf("got ids %v, want [1 2]", ids)
 	}
 }
+
+func TestExistsCorrelatedSchemaQualifiedOuterRef(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE public.co_o (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE public.co_o: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE s.co_so (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE s.co_so: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE co_a (x INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE co_a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO public.co_o VALUES (1)`); err != nil {
+		t.Fatalf("INSERT public.co_o: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO s.co_so VALUES (1)`); err != nil {
+		t.Fatalf("INSERT s.co_so: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO co_a VALUES (1)`); err != nil {
+		t.Fatalf("INSERT co_a: %v", err)
+	}
+
+	var z int
+	if err := db.QueryRow(`SELECT co_o.z FROM public.co_o WHERE EXISTS (SELECT 1 FROM co_a WHERE co_a.x = public.co_o.z)`).Scan(&z); err != nil {
+		t.Fatalf("EXISTS with public.co_o.z outer ref: %v", err)
+	}
+	if z != 1 {
+		t.Fatalf("got %d, want 1", z)
+	}
+
+	if err := db.QueryRow(`SELECT co_so.z FROM s.co_so WHERE EXISTS (SELECT 1 FROM co_a WHERE co_a.x = s.co_so.z)`).Scan(&z); err != nil {
+		t.Fatalf("EXISTS with s.co_so.z outer ref: %v", err)
+	}
+	if z != 1 {
+		t.Fatalf("got %d, want 1", z)
+	}
+}
+
+func TestScalarSubqueryRejectsOuterRefInDerivedCrossJoin(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE dr_a (x INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE dr_a: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE dr_b (y INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE dr_b: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE dr_o (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE dr_o: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO dr_a VALUES (1)`); err != nil {
+		t.Fatalf("INSERT dr_a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO dr_b VALUES (2)`); err != nil {
+		t.Fatalf("INSERT dr_b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO dr_o VALUES (9)`); err != nil {
+		t.Fatalf("INSERT dr_o: %v", err)
+	}
+
+	_, err := db.Query(`SELECT (SELECT v FROM dr_a, (SELECT dr_o.z AS v) d) FROM dr_o`)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("derived cross-join in Join: got err %v, want ErrUnsupportedSQL", err)
+	}
+	_, err = db.Query(`SELECT (SELECT v FROM dr_a, dr_b, (SELECT dr_o.z AS v) d) FROM dr_o`)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("derived cross-join in ExtraJoins: got err %v, want ErrUnsupportedSQL", err)
+	}
+}
+
+func TestSelectStarDerivedExtraJoinsCorrelationScope(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE ss_a (x INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE ss_a: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ss_b (y INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE ss_b: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ss_c (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE ss_c: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ss_o (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE ss_o: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ss_a VALUES (1)`); err != nil {
+		t.Fatalf("INSERT ss_a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ss_b VALUES (2)`); err != nil {
+		t.Fatalf("INSERT ss_b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ss_c VALUES (42)`); err != nil {
+		t.Fatalf("INSERT ss_c: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ss_o VALUES (99)`); err != nil {
+		t.Fatalf("INSERT ss_o: %v", err)
+	}
+
+	var got int
+	if err := db.QueryRow(`SELECT (SELECT z FROM (SELECT * FROM ss_a, ss_b, ss_c) d) FROM ss_o`).Scan(&got); err != nil {
+		t.Fatalf("SELECT * over 3-way comma FROM in derived table: %v", err)
+	}
+	if got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+}

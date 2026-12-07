@@ -575,27 +575,15 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			curScope.columns[k] = v
 		}
 	}
-	if stmt.From.Alias != "" {
-		curScope.aliases[stmt.From.Alias] = true
-	} else if stmt.From.Name != "" {
-		curScope.aliases[stmt.From.Name] = true
-	}
+	registerScopeSourceAlias(curScope.aliases, stmt.From.Name, stmt.From.Alias)
 	if stmt.Unnest != nil && stmt.Unnest.Alias != "" {
 		curScope.aliases[stmt.Unnest.Alias] = true
 	}
 	if stmt.Join != nil {
-		if stmt.Join.Alias != "" {
-			curScope.aliases[stmt.Join.Alias] = true
-		} else if stmt.Join.Table != "" {
-			curScope.aliases[stmt.Join.Table] = true
-		}
+		registerScopeSourceAlias(curScope.aliases, stmt.Join.Table, stmt.Join.Alias)
 	}
 	for _, ej := range stmt.ExtraJoins {
-		if ej.Alias != "" {
-			curScope.aliases[ej.Alias] = true
-		} else if ej.Table != "" {
-			curScope.aliases[ej.Table] = true
-		}
+		registerScopeSourceAlias(curScope.aliases, ej.Table, ej.Alias)
 	}
 	for _, c := range src.columns {
 		curScope.columns[c] = true
@@ -1700,24 +1688,12 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 
 func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable, includeUnnest bool) (aliases map[string]bool, cols map[string]bool) {
 	aliases = make(map[string]bool)
-	if sub.From.Alias != "" {
-		aliases[sub.From.Alias] = true
-	} else if sub.From.Name != "" {
-		aliases[sub.From.Name] = true
-	}
+	registerScopeSourceAlias(aliases, sub.From.Name, sub.From.Alias)
 	if sub.Join != nil {
-		if sub.Join.Alias != "" {
-			aliases[sub.Join.Alias] = true
-		} else if sub.Join.Table != "" {
-			aliases[sub.Join.Table] = true
-		}
+		registerScopeSourceAlias(aliases, sub.Join.Table, sub.Join.Alias)
 	}
 	for _, ej := range sub.ExtraJoins {
-		if ej.Alias != "" {
-			aliases[ej.Alias] = true
-		} else if ej.Table != "" {
-			aliases[ej.Table] = true
-		}
+		registerScopeSourceAlias(aliases, ej.Table, ej.Alias)
 	}
 
 	// Incorporate locally declared sub.With CTE schemas before collecting inner columns.
@@ -1901,8 +1877,13 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 			for k := range fromCols {
 				cols[k] = true
 			}
+			var allJoins []*JoinClause
 			if sel.Join != nil {
-				joinRef := TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}
+				allJoins = append(allJoins, sel.Join)
+			}
+			allJoins = append(allJoins, sel.ExtraJoins...)
+			for _, j := range allJoins {
+				joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, Alias: j.Alias}
 				joinCols, ok := collectTableRefColumnsSeen(joinRef, mgr, scopeCTEs, seenViews)
 				if !ok {
 					return nil, false
@@ -1939,6 +1920,23 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
+		if len(n.Parts) >= 3 {
+			qual := n.Parts[0] + "." + n.Parts[1]
+			if innerAliases[qual] || localAliases[qual] {
+				return false
+			}
+			if outer.aliases[qual] {
+				return true
+			}
+			if strings.EqualFold(n.Parts[0], "public") && !innerAliases[n.Parts[0]] && !localAliases[n.Parts[0]] && !outer.aliases[n.Parts[0]] {
+				if innerAliases[n.Parts[1]] || localAliases[n.Parts[1]] {
+					return false
+				}
+				if outer.aliases[n.Parts[1]] {
+					return true
+				}
+			}
+		}
 		if len(n.Parts) >= 2 {
 			root := n.Parts[0]
 			if innerAliases[root] || localAliases[root] {
@@ -2090,9 +2088,26 @@ func collectNestedSubqueryScope(sub *SelectStmt, parentAliases, parentCols map[s
 	return mergedAliases, mergedCols
 }
 
+func registerScopeSourceAlias(aliases map[string]bool, tableName, alias string) {
+	if alias != "" {
+		aliases[alias] = true
+		if tableName != "" && strings.Contains(tableName, ".") && alias == bareTableQualifier(tableName) {
+			aliases[tableName] = true
+		}
+	} else if tableName != "" {
+		aliases[tableName] = true
+	}
+}
+
 func joinRefsOuter(j *JoinClause, outer *outerScope, innerAliases, innerCols map[string]bool, mgr *collections.CollectionManager, ctes map[string]*memTable) bool {
 	if j == nil || outer == nil {
 		return false
+	}
+	if j.Subquery != nil {
+		dAliases, dCols := collectInnerScope(j.Subquery, mgr, ctes)
+		if selectRefsOuter(j.Subquery, outer, dAliases, dCols, mgr, ctes) {
+			return true
+		}
 	}
 	for _, f := range []string{j.LeftField, j.RightField} {
 		if f == "" {
@@ -2127,6 +2142,11 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 	}
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, mgr, scopeCTEs) {
 		return true
+	}
+	for _, ej := range sub.ExtraJoins {
+		if joinRefsOuter(ej, outer, innerAliases, innerCols, mgr, scopeCTEs) {
+			return true
+		}
 	}
 	if sub.Unnest != nil && sub.Unnest.Path != "" {
 		// Check UNNEST input against sources available before UNNEST emits its output alias.
@@ -2795,6 +2815,11 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 	}
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
 		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
+	}
+	for _, ej := range sub.ExtraJoins {
+		if joinRefsOuter(ej, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
+		}
 	}
 	if sub.Unnest != nil && sub.Unnest.Path != "" {
 		unnestExpr := &IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}
