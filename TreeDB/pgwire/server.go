@@ -1756,6 +1756,12 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.txState = 'I'
 		return true, c.wc.writeCommandComplete("ROLLBACK")
 
+	case "SAVEPOINT", "RELEASE":
+		if c.txState == 'E' {
+			return true, ErrInFailedTxn
+		}
+		return true, fmt.Errorf("%w: savepoints are not supported", tdbsql.ErrTransactionsUnsupported)
+
 	default:
 		return false, nil
 	}
