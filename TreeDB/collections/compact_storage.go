@@ -402,8 +402,13 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 	stats.RemoteImmutableSkippedSegments = gcDry.RemoteImmutableSkippedSegments
 	stats.RemoteImmutableSkippedBytes = gcDry.RemoteImmutableSkippedBytes
 
-	if gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0 {
-		rwDry, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{DryRun: true})
+	allowEvacuateUnknown := summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
+	evacuateUnknown := allowEvacuateUnknown && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0
+	if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) || evacuateUnknown {
+		rwDry, err := c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
+			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{DryRun: true},
+			evacuateUnknownSegments:   allowEvacuateUnknown,
+		})
 		if err != nil {
 			return stats, err
 		}
@@ -412,39 +417,10 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		stats.RemainingRewriteSegments = rwDry.SegmentsEligible
 		stats.RemainingRewriteBytes = rwDry.BytesReclaimable
 	}
-	if !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0 && summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() {
-		evacuate, err := c.columnAssetHasLiveRefInUnknownSegment(ctx)
-		if err != nil {
-			return stats, err
-		}
-		if evacuate {
-			stats.PartCompactionNeeded = true
-			stats.RemainingPartCompactionDebt = true
-		}
-	}
 	if !stats.RemainingPartCompactionDebt && summary.staleEmptyCapturedBase {
 		stats.RemainingPartCompactionDebt = true
 	}
 	return stats, nil
-}
-
-func (c *Collection) columnAssetHasLiveRefInUnknownSegment(ctx context.Context) (bool, error) {
-	detailed, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
-		DryRun:         true,
-		SegmentDetails: true,
-	})
-	if err != nil {
-		return false, err
-	}
-	if detailed.Plan.Complete || detailed.Plan.Segments.Unknown == 0 {
-		return false, nil
-	}
-	for _, seg := range detailed.Plan.SegmentEntries {
-		if seg.Status == ColumnAssetReachabilitySegmentUnknown && seg.ProtectedBytes > 0 {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func (c *Collection) builtColumnGraphVectorIndexNames(ctx context.Context) ([]string, error) {
@@ -542,10 +518,8 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		if err != nil {
 			return stats, err
 		}
-		forceEvacuate := !summary.partCompactionNeeded && c.nativeJSON == nil
 		compactStats, err := c.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-			MergeInsertOnlyParts: !forceEvacuate,
-			Force:                forceEvacuate,
+			MergeInsertOnlyParts: true,
 		})
 		if err != nil {
 			return stats, err
@@ -558,9 +532,11 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 	// pin old segments during mixed-segment rewrite or GC.
 	c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 
-	// Evacuate live refs out of mixed segments before rebuilding vector indexes
-	// so BaseManifestChecksum and base-part FileID/Offset are final when
-	// TCMG/TVIS are generated.
+	// Evacuate live refs out of mixed or unknown-prefix segments before
+	// rebuilding vector indexes so BaseManifestChecksum and base-part
+	// FileID/Offset are final when TCMG/TVIS are generated. Using streaming
+	// ColumnAssetRewrite keeps memory O(max single asset) instead of
+	// materializing all live rows of the collection into RAM.
 	gcDry, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
 		DryRun:        true,
 		CandidateRefs: allSuperseded,
@@ -568,23 +544,31 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 	if err != nil {
 		return stats, err
 	}
-	if gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0 {
-		rwDry, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
-			DryRun:        true,
-			CandidateRefs: allSuperseded,
+	allowEvacuateUnknown := summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
+	evacuateUnknown := allowEvacuateUnknown && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0
+	if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) || evacuateUnknown {
+		rwDry, err := c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
+			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{
+				DryRun:        true,
+				CandidateRefs: allSuperseded,
+			},
+			evacuateUnknownSegments: allowEvacuateUnknown,
 		})
 		if err != nil {
 			return stats, err
 		}
-		if rwDry.Plan.Complete && rwDry.SegmentsEligible > 0 {
+		if rwDry.SegmentsEligible > 0 {
 			if !stats.PartCompactionNeeded {
 				loadedVectorIndexes, err = c.builtColumnGraphVectorIndexNames(ctx)
 				if err != nil {
 					return stats, err
 				}
 			}
-			rwStats, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
-				CandidateRefs: allSuperseded,
+			rwStats, err := c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
+				ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{
+					CandidateRefs: allSuperseded,
+				},
+				evacuateUnknownSegments: allowEvacuateUnknown,
 			})
 			if err != nil {
 				return stats, err
@@ -679,7 +663,7 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		}
 	}
 
-	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.SegmentsEligible > 0
+	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.SegmentsEligible > 0 || gcDry.Plan.Segments.Unknown > 0
 	if needsGC && (rootpublication.StableRelativeNamespaceSupported() || opts.Mode == backenddb.CompactStorageExhaustive) {
 		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			return stats, err
@@ -907,8 +891,14 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				tsStats.RewriteSegmentsRewritten > 0 ||
 				tsStats.GCSegmentsDeleted > 0
 			if err != nil {
-				if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint && !tsMutated {
-					return false, nil
+				if isBenignCollectionAutoMaintainError(err) {
+					if tsStats.Enabled && tsMutated {
+						didWork = true
+						if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+							typedStorageMutatedWithoutCheckpoint = true
+						}
+					}
+					continue
 				}
 				return false, err
 			}
@@ -1007,6 +997,13 @@ func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
 func isBenignCollectionAutoMaintainError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, ErrConcurrentMutation) ||
+		errors.Is(err, errColumnAssetRewritePublishPreflightFailed) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "replacement requires two recoverable durable slots") ||
