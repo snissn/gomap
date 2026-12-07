@@ -943,7 +943,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			cols = cs.Plan.OutputColumns()
 		}
 		if len(cols) > 0 {
-			sr := c.acquireStreamedRows(cols)
+			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
 			if _, err := cs.Plan.Stream(ctx, sr.appendFn); err != nil {
 				_ = sr.Close()
 				return nil, err
@@ -1283,17 +1283,18 @@ type streamCell struct {
 // []query.Row / QueryResult / ExplainPlan allocations and per-cell string and
 // []byte copies on Next().
 type streamedRows struct {
-	owner    *sqlConn
-	cols     []string
-	numCols  int
-	numRows  int
-	pos      int
-	closed   bool
-	cells    []streamCell
-	strBuf   []byte
-	strSlab  string
-	byteBuf  []byte
-	appendFn func([]query.Value) error
+	owner       *sqlConn
+	cols        []string
+	numCols     int
+	numRows     int
+	pos         int
+	closed      bool
+	maxMemBytes int64
+	cells       []streamCell
+	strBuf      []byte
+	strSlab     string
+	byteBuf     []byte
+	appendFn    func([]query.Value) error
 }
 
 func canStreamSelectRows(cs *CompiledSelect) bool {
@@ -1309,7 +1310,9 @@ func canStreamSelectRows(cs *CompiledSelect) bool {
 	return true
 }
 
-func (c *sqlConn) acquireStreamedRows(cols []string) *streamedRows {
+const streamCellBytes int64 = 24
+
+func (c *sqlConn) acquireStreamedRows(cols []string, maxMemBytes int64) *streamedRows {
 	var r *streamedRows
 	if !c.streamRowsInUse {
 		c.streamRowsInUse = true
@@ -1318,11 +1321,15 @@ func (c *sqlConn) acquireStreamedRows(cols []string) *streamedRows {
 	} else {
 		r = &streamedRows{}
 	}
+	if maxMemBytes <= 0 {
+		maxMemBytes = query.DefaultMaxMemoryBytes
+	}
 	r.cols = cols
 	r.numCols = len(cols)
 	r.numRows = 0
 	r.pos = 0
 	r.closed = false
+	r.maxMemBytes = maxMemBytes
 	r.cells = r.cells[:0]
 	r.strBuf = r.strBuf[:0]
 	r.strSlab = ""
@@ -1333,7 +1340,24 @@ func (c *sqlConn) acquireStreamedRows(cols []string) *streamedRows {
 	return r
 }
 
+func (r *streamedRows) checkMemoryBudget(extraBytes int64) error {
+	used := int64(len(r.cells))*streamCellBytes + int64(len(r.strBuf)) + int64(len(r.byteBuf)) + extraBytes
+	if used > r.maxMemBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	return nil
+}
+
 func (r *streamedRows) appendRow(vals []query.Value) error {
+	rowExtra := int64(r.numCols) * streamCellBytes
+	for i := 0; i < r.numCols && i < len(vals); i++ {
+		if vals[i].Kind == query.KindString || vals[i].Kind == query.KindBytes {
+			rowExtra += int64(len(vals[i].Bytes))
+		}
+	}
+	if err := r.checkMemoryBudget(rowExtra); err != nil {
+		return err
+	}
 	for i := 0; i < r.numCols; i++ {
 		if i >= len(vals) {
 			r.cells = append(r.cells, streamCell{kind: query.KindNull})
@@ -1394,7 +1418,7 @@ func (r *streamedRows) appendRow(vals []query.Value) error {
 		}
 	}
 	r.numRows++
-	return nil
+	return r.checkMemoryBudget(0)
 }
 
 func (r *streamedRows) finalize() {

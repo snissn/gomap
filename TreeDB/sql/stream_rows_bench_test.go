@@ -5,6 +5,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -13,6 +14,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
 )
 
 func openStreamTestDB(tb testing.TB) (*stdsql.DB, *Connector, func()) {
@@ -400,5 +402,60 @@ func BenchmarkNativeSQLPoint(b *testing.B) {
 		if gotID != id {
 			b.Fatalf("got id=%d want %d", gotID, id)
 		}
+	}
+}
+
+func TestStreamedRows_EnforcesMaxMemoryBytes(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileFast, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	defer cleanup()
+
+	mgr := collections.NewCollectionManager(backend)
+	conn := NewConnector(mgr, WithMaxMemoryBytes(4096))
+	db := stdsql.OpenDB(conn)
+	defer db.Close()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE kv_mem (id BIGINT PRIMARY KEY, val TEXT) ENGINE=row`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	payload := strings.Repeat("x", 1024)
+	for i := 1; i <= 100; i++ {
+		if _, err := db.ExecContext(ctx, `INSERT INTO kv_mem (id, val) VALUES ($1, $2)`, int64(i), payload); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT id, val FROM kv_mem WHERE id BETWEEN 1 AND 100`)
+	if err == nil {
+		_ = rows.Close()
+		t.Fatalf("expected query.ErrMemoryLimitExceeded for 100x1KiB range query under 4096-byte budget, got nil")
+	}
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected query.ErrMemoryLimitExceeded, got %v", err)
+	}
+
+	// A small 2-row query within the 4096-byte budget must still succeed.
+	rows, err = db.QueryContext(ctx, `SELECT id, val FROM kv_mem WHERE id BETWEEN 1 AND 2`)
+	if err != nil {
+		t.Fatalf("2-row query under 4096-byte budget failed: %v", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var id int64
+		var val string
+		if err := rows.Scan(&id, &val); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		n++
+	}
+	if n != 2 {
+		t.Fatalf("got %d rows, want 2", n)
 	}
 }
