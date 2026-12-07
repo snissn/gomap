@@ -1147,8 +1147,8 @@ func execCreateTableAsSelect(
 	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
 		return 0, err
 	}
-	if stmt.Name == reservedViewsCollection {
-		return 0, fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
+	if isReservedInternalCollection(stmt.Name) {
+		return 0, fmt.Errorf("treedb/sql: table name %q is reserved", stmt.Name)
 	}
 	if stmt.AsSelect.Explain {
 		return 0, fmt.Errorf("%w: EXPLAIN is not allowed in CREATE TABLE ... AS SELECT", ErrUnsupportedSQL)

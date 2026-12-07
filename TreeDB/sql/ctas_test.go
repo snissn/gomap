@@ -1491,4 +1491,29 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("arr_sub_fn_2d_cp a[1] = %T(%v), want []byte(deadbeef)", got2, got2)
 		}
 	})
+
+	t.Run("round30_codex_regressions", func(t *testing.T) {
+		// 4825111997: CTAS rejects all reserved internal collections including sequences.
+		if _, err := db.Exec(`CREATE TABLE _treedb_sql_sequences AS SELECT 1 AS n WITH NO DATA`); err == nil {
+			t.Fatalf("expected error for CTAS into reserved _treedb_sql_sequences")
+		}
+		if _, err := db.Exec(`CREATE TABLE _treedb_sql_views AS SELECT 1 AS n WITH NO DATA`); err == nil {
+			t.Fatalf("expected error for CTAS into reserved _treedb_sql_views")
+		}
+
+		// 4825112014: pure literal SELECT with ARRAY[...] and subscripting works inside an active tx.
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		var arrJSON string
+		var elem int64
+		if err := tx.QueryRow(`SELECT ARRAY[1, 2], (ARRAY[10, 20])[2]`).Scan(&arrJSON, &elem); err != nil {
+			t.Fatalf("tx SELECT ARRAY[...] + subscript: %v", err)
+		}
+		if arrJSON != "[1,2]" || elem != 20 {
+			t.Fatalf("got (%q, %d), want (\"[1,2]\", 20)", arrJSON, elem)
+		}
+	})
 }

@@ -1554,6 +1554,15 @@ func exprIsPureLiteralSafe(e Expr) bool {
 		return true
 	case *CastExpr:
 		return exprIsPureLiteralSafe(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if !exprIsPureLiteralSafe(elem) {
+				return false
+			}
+		}
+		return true
+	case *SubscriptExpr:
+		return exprIsPureLiteralSafe(n.Target) && exprIsPureLiteralSafe(n.Index)
 	case *CaseExpr:
 		if !exprIsPureLiteralSafe(n.Operand) || !exprIsPureLiteralSafe(n.Else) {
 			return false
