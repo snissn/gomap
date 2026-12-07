@@ -1317,3 +1317,203 @@ func TestTwoPCCoordinatorStore_SyncFailureAmbiguousAndFencesConflict(t *testing.
 		t.Fatalf("expected reopened DecisionCommit unresolved, got ok=%v rec=%+v", ok, rec)
 	}
 }
+
+func TestTwoPCRecoveryReaper_ReconcilesLatePrepareAfterResolvedAbort(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	coordLog := filepath.Join(dir, "coord-late-abort.jsonl")
+
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.lateabort",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	now := time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	pA := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+		Now:     nowFn,
+	})
+	pB := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-b",
+		Manager: mgr,
+		Now:     nowFn,
+	})
+
+	store, err := OpenTwoPCCoordinatorStore(coordLog)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Coordinator records & resolves a DecisionAbort covering only group-a (before group-b's
+	// delayed Prepare RPC arrives over the network).
+	if err := store.RecordDecision(ctx, "txn-late-prep", DecisionAbort, []TwoPCParticipant{
+		{GroupID: "group-a", Term: 1, PrepareLSN: 1, CommitToken: 1},
+	}); err != nil {
+		t.Fatalf("RecordDecision: %v", err)
+	}
+	if err := store.MarkResolved(ctx, "txn-late-prep"); err != nil {
+		t.Fatalf("MarkResolved: %v", err)
+	}
+
+	// Delayed Prepare arrives on group-b after the abort decision was already marked resolved.
+	if _, err := pB.Prepare(ctx, "txn-late-prep", 1, []Shard2PCWrite{{
+		Collection: "app.lateabort",
+		DocumentID: []byte("doc-b"),
+		Document:   []byte(`{"_id":"doc-b","v":1}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err != nil {
+		t.Fatalf("delayed Prepare on group-b: %v", err)
+	}
+	if pB.PreparedCount() != 1 || pB.LockedKeyCount() != 1 {
+		t.Fatalf("expected 1 prepared/lock on group-b before reaper, got %d/%d", pB.PreparedCount(), pB.LockedKeyCount())
+	}
+
+	// Use a very large OrphanAbortAge so recovery MUST come from the existing DecisionAbort
+	// rather than orphan timeout!
+	driver := &orphanTestDriver{participants: map[string]*Shard2PCParticipant{
+		"group-a": pA,
+		"group-b": pB,
+	}}
+	reaper, err := NewTwoPCRecoveryReaper(TwoPCRecoveryReaperOptions{
+		Store:          store,
+		Driver:         driver,
+		OrphanAbortAge: 24 * time.Hour,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewTwoPCRecoveryReaper: %v", err)
+	}
+
+	resolved := reaper.RunOnce(ctx)
+	if resolved != 1 {
+		t.Fatalf("RunOnce resolved=%d, want 1 (late prepare aborted)", resolved)
+	}
+	if pB.PreparedCount() != 0 || pB.LockedKeyCount() != 0 {
+		t.Fatalf("expected group-b late prepare aborted and unlocked, got %d/%d", pB.PreparedCount(), pB.LockedKeyCount())
+	}
+}
+
+func TestTwoPCShardParticipant_UniqueIndexMultikeyArrayExpansion(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.tags",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_tags_unique",
+			Field:     "tags",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Unique:    true,
+			MultiKey:  true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	doc1, err := bson.Marshal(bson.D{{Key: "_id", Value: "t1"}, {Key: "tags", Value: bson.A{"shared", "a"}}})
+	if err != nil {
+		t.Fatalf("marshal doc1: %v", err)
+	}
+	doc2, err := bson.Marshal(bson.D{{Key: "_id", Value: "t2"}, {Key: "tags", Value: bson.A{"shared", "b"}}})
+	if err != nil {
+		t.Fatalf("marshal doc2: %v", err)
+	}
+
+	// 1. Within-batch multikey collision on "shared".
+	if _, err := p.Prepare(ctx, "txn-mk-batch", 1, []Shard2PCWrite{
+		{Collection: "app.tags", DocumentID: []byte("t1"), Document: doc1, Op: Shard2PCWriteInsert},
+		{Collection: "app.tags", DocumentID: []byte("t2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("within-batch multikey collision: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Concurrent prepared multikey collision on "shared".
+	rcpt, err := p.Prepare(ctx, "txn-mk-1", 1, []Shard2PCWrite{
+		{Collection: "app.tags", DocumentID: []byte("t1"), Document: doc1, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare txn-mk-1: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-mk-2", 1, []Shard2PCWrite{
+		{Collection: "app.tags", DocumentID: []byte("t2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("concurrent prepared multikey collision: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 3. Committed multikey collision on "shared".
+	if err := p.Commit(ctx, "txn-mk-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit txn-mk-1: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-mk-3", 1, []Shard2PCWrite{
+		{Collection: "app.tags", DocumentID: []byte("t2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("committed multikey collision: got %v, want ErrUniqueIndexConflict", err)
+	}
+}
+
+func TestTwoPCShardParticipant_TypedUniqueIndexSkipsNullEvenWhenNonSparse(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.typednull",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_email_string_unique",
+			Field:     "email",
+			ValueType: collections.IndexValueString,
+			Unique:    true,
+			Sparse:    false,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	doc1, err := bson.Marshal(bson.D{{Key: "_id", Value: "u1"}, {Key: "email", Value: nil}})
+	if err != nil {
+		t.Fatalf("marshal doc1: %v", err)
+	}
+	doc2, err := bson.Marshal(bson.D{{Key: "_id", Value: "u2"}, {Key: "email", Value: nil}})
+	if err != nil {
+		t.Fatalf("marshal doc2: %v", err)
+	}
+
+	// Both docs have email: null on a non-sparse typed IndexValueString unique index.
+	// Typed indexes skip null/missing even when Sparse==false, so both Prepare & Commit must succeed!
+	rcpt1, err := p.Prepare(ctx, "txn-null-1", 1, []Shard2PCWrite{
+		{Collection: "app.typednull", DocumentID: []byte("u1"), Document: doc1, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare doc1 (null email): %v", err)
+	}
+	rcpt2, err := p.Prepare(ctx, "txn-null-2", 1, []Shard2PCWrite{
+		{Collection: "app.typednull", DocumentID: []byte("u2"), Document: doc2, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare doc2 (null email concurrently): %v", err)
+	}
+	if err := p.Commit(ctx, "txn-null-1", rcpt1.CommitToken); err != nil {
+		t.Fatalf("Commit txn-null-1: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-null-2", rcpt2.CommitToken); err != nil {
+		t.Fatalf("Commit txn-null-2: %v", err)
+	}
+}

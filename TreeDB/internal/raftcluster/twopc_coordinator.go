@@ -1246,101 +1246,98 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 			if len(fields) == 0 {
 				continue
 			}
-			vals, present, err := extractDocumentIndexFields(cm.format, w.Document, fields)
+			tuples, err := extractDocumentIndexTuples(cm.format, w.Document, idx, fields)
 			if err != nil {
 				return nil, err
 			}
-			if !present && idx.Sparse {
+			if len(tuples) == 0 {
 				continue
 			}
-			ukey := formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, vals)
 
-			// 1. Conflict against another docID currently holding ukey from steps 0..i-1.
-			if prevID, dup := activeClaims[ukey]; dup && !bytes.Equal(prevID, w.DocumentID) {
-				return nil, fmt.Errorf("%w: duplicate unique index %q in batch", collections.ErrUniqueIndexConflict, idx.Name)
-			}
+			for _, vals := range tuples {
+				ukey := formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, vals)
 
-			// 2. Conflict against a concurrent prepared transaction'''s unique-key reservation.
-			if owner, locked := p.uniqueLocks[ukey]; locked && owner != txnID {
-				return nil, fmt.Errorf("%w: unique index %q locked by prepared txn %s", collections.ErrUniqueIndexConflict, idx.Name, owner)
-			}
-
-			// 3. Conflict against live committed documents/secondary index (accounting
-			//    ONLY for deletes/updates that ALREADY executed in steps 0..i-1).
-			if len(fields) == 1 && present && vals[0] != nil {
-				lookupVal := canonicalIndexLookupValue(idx.ValueType, vals[0])
-				existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, lookupVal, 2)
-				if lookupErr != nil {
-					return nil, lookupErr
+				// 1. Conflict against another docID currently holding ukey from steps 0..i-1.
+				if prevID, dup := activeClaims[ukey]; dup && !bytes.Equal(prevID, w.DocumentID) {
+					return nil, fmt.Errorf("%w: duplicate unique index %q in batch", collections.ErrUniqueIndexConflict, idx.Name)
 				}
-				for _, eid := range existingIDs {
-					if bytes.Equal(eid, w.DocumentID) {
-						continue
-					}
-					if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, eid)]; alreadyTouched {
-						if !prior.exists {
-							continue
-						}
-						priorVals, priorPresent, _ := extractDocumentIndexFields(cm.format, prior.doc, fields)
-						if !priorPresent && idx.Sparse {
-							continue
-						}
-						if formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, priorVals) != ukey {
-							continue
-						}
-					}
-					return nil, fmt.Errorf("%w: unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+
+				// 2. Conflict against a concurrent prepared transaction's unique-key reservation.
+				if owner, locked := p.uniqueLocks[ukey]; locked && owner != txnID {
+					return nil, fmt.Errorf("%w: unique index %q locked by prepared txn %s", collections.ErrUniqueIndexConflict, idx.Name, owner)
 				}
-			} else {
-				// Compound unique indexes (len(fields) > 1) and non-sparse null/missing
-				// unique values must also be validated against live committed documents.
-				var conflictErr error
-				_, scanErr := cm.col.ScanBorrowedDocumentsFunc(math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-					if bytes.Equal(rec.ID, w.DocumentID) {
-						return true, nil
+
+				// 3. Conflict against live committed documents/secondary index (accounting
+				//    ONLY for deletes/updates that ALREADY executed in steps 0..i-1).
+				if len(fields) == 1 && vals[0] != nil {
+					lookupVal := canonicalIndexLookupValue(idx.ValueType, vals[0])
+					existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, lookupVal, 2)
+					if lookupErr != nil {
+						return nil, lookupErr
 					}
-					if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, rec.ID)]; alreadyTouched {
-						if !prior.exists {
+					for _, eid := range existingIDs {
+						if bytes.Equal(eid, w.DocumentID) {
+							continue
+						}
+						if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, eid)]; alreadyTouched {
+							if !prior.exists {
+								continue
+							}
+							priorTuples, pErr := extractDocumentIndexTuples(cm.format, prior.doc, idx, fields)
+							if pErr != nil {
+								return nil, pErr
+							}
+							if !tuplesContainUniqueKey(w.Collection, idx, priorTuples, ukey) {
+								continue
+							}
+						}
+						return nil, fmt.Errorf("%w: unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+					}
+				} else {
+					// Compound unique indexes (len(fields) > 1) and non-sparse BSONOrderedV2
+					// null/missing unique values must also be validated against live committed docs.
+					var conflictErr error
+					_, scanErr := cm.col.ScanBorrowedDocumentsFunc(math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+						if bytes.Equal(rec.ID, w.DocumentID) {
 							return true, nil
 						}
-						priorVals, priorPresent, pErr := extractDocumentIndexFields(cm.format, prior.doc, fields)
-						if pErr != nil {
-							return false, pErr
-						}
-						if !priorPresent && idx.Sparse {
+						if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, rec.ID)]; alreadyTouched {
+							if !prior.exists {
+								return true, nil
+							}
+							priorTuples, pErr := extractDocumentIndexTuples(cm.format, prior.doc, idx, fields)
+							if pErr != nil {
+								return false, pErr
+							}
+							if tuplesContainUniqueKey(w.Collection, idx, priorTuples, ukey) {
+								conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+								return false, nil
+							}
 							return true, nil
 						}
-						if formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, priorVals) == ukey {
+						recTuples, rErr := extractDocumentIndexTuples(cm.format, rec.Document, idx, fields)
+						if rErr != nil {
+							return false, rErr
+						}
+						if tuplesContainUniqueKey(w.Collection, idx, recTuples, ukey) {
 							conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
 							return false, nil
 						}
 						return true, nil
+					})
+					if scanErr != nil {
+						return nil, scanErr
 					}
-					recVals, recPresent, rErr := extractDocumentIndexFields(cm.format, rec.Document, fields)
-					if rErr != nil {
-						return false, rErr
+					if conflictErr != nil {
+						return nil, conflictErr
 					}
-					if !recPresent && idx.Sparse {
-						return true, nil
-					}
-					if formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, recVals) == ukey {
-						conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
-						return false, nil
-					}
-					return true, nil
-				})
-				if scanErr != nil {
-					return nil, scanErr
 				}
-				if conflictErr != nil {
-					return nil, conflictErr
-				}
-			}
 
-			newHeld = append(newHeld, ukey)
-			if _, seen := reservedSet[ukey]; !seen {
-				reservedSet[ukey] = struct{}{}
-				uniqueLockKeys = append(uniqueLockKeys, ukey)
+				newHeld = append(newHeld, ukey)
+				if _, seen := reservedSet[ukey]; !seen {
+					reservedSet[ukey] = struct{}{}
+					uniqueLockKeys = append(uniqueLockKeys, ukey)
+				}
 			}
 		}
 
@@ -1376,44 +1373,165 @@ func uniqueIndexFieldNames(idx collections.IndexDefinition) []string {
 	return nil
 }
 
-func extractDocumentIndexFields(format collections.DocumentFormat, doc []byte, fields []string) ([]any, bool, error) {
-	vals := make([]any, len(fields))
-	allPresent := true
+func indexSkipsNullOrMissing(idx collections.IndexDefinition) bool {
+	if idx.Sparse {
+		return true
+	}
+	// Typed indexes (string, int64, double, bool, etc.) skip null/missing values
+	// even when !idx.Sparse; only IndexValueBSONOrderedV2 (or empty default)
+	// indexes null/missing values when non-sparse.
+	return idx.ValueType != "" && idx.ValueType != collections.IndexValueBSONOrderedV2
+}
+
+func tuplesContainUniqueKey(colName string, idx collections.IndexDefinition, tuples [][]any, targetKey string) bool {
+	for _, vals := range tuples {
+		if formatUniqueIndexLockKey(colName, idx.Name, idx.ValueType, vals) == targetKey {
+			return true
+		}
+	}
+	return false
+}
+
+func extractDocumentIndexTuples(format collections.DocumentFormat, doc []byte, idx collections.IndexDefinition, fields []string) ([][]any, error) {
+	skipNull := indexSkipsNullOrMissing(idx)
+	fieldCandidates := make([][]any, len(fields))
+	arrayFields := 0
+
 	switch format {
 	case collections.DocumentFormatBSON:
 		raw := bson.Raw(doc)
 		for i, field := range fields {
 			rv := raw.Lookup(strings.Split(field, ".")...)
 			if rv.IsZero() || rv.Type == bson.TypeNull || rv.Type == bson.TypeUndefined {
-				allPresent = false
-				vals[i] = nil
+				if skipNull {
+					return nil, nil
+				}
+				fieldCandidates[i] = []any{nil}
+				continue
+			}
+			if rv.Type == bson.TypeArray {
+				arrayFields++
+				if arrayFields > 1 {
+					return nil, fmt.Errorf("raftcluster: cannot index parallel arrays in compound unique index %q", idx.Name)
+				}
+				arr, ok := rv.ArrayOK()
+				if !ok {
+					if skipNull {
+						return nil, nil
+					}
+					fieldCandidates[i] = []any{nil}
+					continue
+				}
+				elems, err := arr.Values()
+				if err != nil {
+					return nil, err
+				}
+				cands := make([]any, 0, len(elems))
+				for _, elem := range elems {
+					if elem.IsZero() || elem.Type == bson.TypeNull || elem.Type == bson.TypeUndefined {
+						if skipNull {
+							continue
+						}
+						cands = append(cands, nil)
+						continue
+					}
+					if v, ok := decodeBSONScalarIndexValue(elem); ok {
+						cands = append(cands, v)
+					}
+				}
+				if len(cands) == 0 {
+					if skipNull {
+						return nil, nil
+					}
+					fieldCandidates[i] = []any{nil}
+				} else {
+					fieldCandidates[i] = cands
+				}
 				continue
 			}
 			v, ok := decodeBSONScalarIndexValue(rv)
 			if !ok {
-				allPresent = false
-				vals[i] = nil
+				if skipNull {
+					return nil, nil
+				}
+				fieldCandidates[i] = []any{nil}
 				continue
 			}
-			vals[i] = v
+			fieldCandidates[i] = []any{v}
 		}
-		return vals, allPresent, nil
 	default:
 		var m map[string]any
 		if err := json.Unmarshal(doc, &m); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		for i, field := range fields {
 			v, ok := lookupJSONFieldPath(m, strings.Split(field, "."))
 			if !ok || v == nil {
-				allPresent = false
-				vals[i] = nil
+				if skipNull {
+					return nil, nil
+				}
+				fieldCandidates[i] = []any{nil}
 				continue
 			}
-			vals[i] = normalizeJSONScalarIndexValue(v)
+			if arr, isArr := v.([]any); isArr {
+				arrayFields++
+				if arrayFields > 1 {
+					return nil, fmt.Errorf("raftcluster: cannot index parallel arrays in compound unique index %q", idx.Name)
+				}
+				cands := make([]any, 0, len(arr))
+				for _, elem := range arr {
+					if elem == nil {
+						if skipNull {
+							continue
+						}
+						cands = append(cands, nil)
+						continue
+					}
+					cands = append(cands, normalizeJSONScalarIndexValue(elem))
+				}
+				if len(cands) == 0 {
+					if skipNull {
+						return nil, nil
+					}
+					fieldCandidates[i] = []any{nil}
+				} else {
+					fieldCandidates[i] = cands
+				}
+				continue
+			}
+			fieldCandidates[i] = []any{normalizeJSONScalarIndexValue(v)}
 		}
-		return vals, allPresent, nil
 	}
+
+	// Build deduplicated Cartesian product across fields.
+	tuples := [][]any{{}}
+	for _, cands := range fieldCandidates {
+		next := make([][]any, 0, len(tuples)*len(cands))
+		for _, prefix := range tuples {
+			for _, c := range cands {
+				row := make([]any, len(prefix)+1)
+				copy(row, prefix)
+				row[len(prefix)] = c
+				next = append(next, row)
+			}
+		}
+		tuples = next
+	}
+
+	if len(tuples) <= 1 {
+		return tuples, nil
+	}
+	seen := make(map[string]struct{}, len(tuples))
+	dedup := make([][]any, 0, len(tuples))
+	for _, row := range tuples {
+		k := formatUniqueIndexLockKey("", idx.Name, idx.ValueType, row)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		dedup = append(dedup, row)
+	}
+	return dedup, nil
 }
 
 func decodeBSONScalarIndexValue(rv bson.RawValue) (any, bool) {
@@ -2111,20 +2229,44 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 				break
 			}
 			og := byTxn[txnID]
-			if now.Sub(og.earliestAt) < r.orphanAbortAge {
-				continue
-			}
-			// Check coordinator store: if a durable decision already exists
-			// (especially DecisionCommit), NEVER abort as an orphan!
-			if _, exists := r.store.LookupDecision(txnID); exists {
-				continue
-			}
-
 			groupIDs := make([]string, 0, len(og.groups))
 			for gid := range og.groups {
 				groupIDs = append(groupIDs, gid)
 			}
 			sort.Strings(groupIDs)
+
+			// Check coordinator store FIRST:
+			// - If a durable DecisionAbort already exists (even if already
+			//   marked Resolved!), immediately drive AbortShard on any
+			//   late-prepared participant so it cannot remain locked forever.
+			// - If a durable DecisionCommit exists, NEVER abort it.
+			if rec, exists := r.store.LookupDecision(txnID); exists {
+				if rec.Decision == DecisionAbort {
+					stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
+					allOK := true
+					for _, gid := range groupIDs {
+						if err := r.driver.AbortShard(stepCtx, txnID, gid); err != nil && !errors.Is(err, ErrTwoPCNotPrepared) {
+							allOK = false
+							if r.onError != nil {
+								r.onError(txnID, gid, err)
+							}
+						}
+					}
+					if allOK {
+						if !rec.Resolved {
+							_ = r.store.MarkResolved(stepCtx, txnID)
+						}
+						resolved++
+					}
+					cancel()
+				}
+				continue
+			}
+
+			if now.Sub(og.earliestAt) < r.orphanAbortAge {
+				continue
+			}
+
 			parts := make([]TwoPCParticipant, len(groupIDs))
 			for i, gid := range groupIDs {
 				parts[i] = TwoPCParticipant{GroupID: gid}
