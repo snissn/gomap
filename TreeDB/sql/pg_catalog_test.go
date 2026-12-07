@@ -1,0 +1,155 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"testing"
+)
+
+func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
+	dir := t.TempDir()
+	db, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, email TEXT NOT NULL, score DOUBLE PRECISION, active BOOLEAN, raw_data BYTEA) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE users: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_users_email ON users (email)`); err != nil {
+		t.Fatalf("CREATE INDEX: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE events WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE events: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW active_users AS SELECT id, email FROM users WHERE active = true`); err != nil {
+		t.Fatalf("CREATE VIEW: %v", err)
+	}
+
+	// 1. pg_catalog.pg_namespace
+	var nspCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_namespace WHERE nspname IN ('pg_catalog', 'public', 'information_schema')`).Scan(&nspCount); err != nil || nspCount != 3 {
+		t.Fatalf("pg_namespace count = (%d, %v), want (3, nil)", nspCount, err)
+	}
+
+	// 2. pg_catalog.pg_type (pgx / psycopg type OID discovery)
+	var int8OID int64
+	var typCategory string
+	if err := db.QueryRow(`SELECT oid, typcategory FROM pg_catalog.pg_type WHERE typname = 'int8'`).Scan(&int8OID, &typCategory); err != nil || int8OID != 20 || typCategory != "N" {
+		t.Fatalf("pg_type int8 = (%d, %q, %v), want (20, 'N', nil)", int8OID, typCategory, err)
+	}
+	var textArrElem int64
+	if err := db.QueryRow(`SELECT typelem FROM pg_type WHERE oid = 1009`).Scan(&textArrElem); err != nil || textArrElem != 25 {
+		t.Fatalf("pg_type _text typelem = (%d, %v), want (25, nil)", textArrElem, err)
+	}
+
+	// 3. psql \dt style JOIN across pg_class + pg_namespace
+	rows, err := db.Query(`
+		SELECT c.relname, c.relkind
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+		WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v')
+		ORDER BY c.relname
+	`)
+	if err != nil {
+		t.Fatalf("pg_class JOIN pg_namespace: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type relEntry struct{ name, kind string }
+	var gotRels []relEntry
+	for rows.Next() {
+		var r relEntry
+		if err := rows.Scan(&r.name, &r.kind); err != nil {
+			t.Fatalf("scan rel: %v", err)
+		}
+		gotRels = append(gotRels, r)
+	}
+	wantRels := []relEntry{
+		{"active_users", "v"},
+		{"events", "r"},
+		{"users", "r"},
+	}
+	if len(gotRels) != len(wantRels) {
+		t.Fatalf("pg_class rels = %+v, want %+v", gotRels, wantRels)
+	}
+	for i := range wantRels {
+		if gotRels[i] != wantRels[i] {
+			t.Fatalf("pg_class rel[%d] = %+v, want %+v", i, gotRels[i], wantRels[i])
+		}
+	}
+
+	// 4. pg_catalog.pg_attribute JOIN pg_class (ORM column reflection)
+	attrRows, err := db.Query(`
+		SELECT a.attname, a.atttypid, a.attnotnull
+		FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+		WHERE c.relname = 'users' AND a.attnum > 0 AND a.attisdropped = false
+		ORDER BY a.attnum
+	`)
+	if err != nil {
+		t.Fatalf("pg_attribute join: %v", err)
+	}
+	defer func() { _ = attrRows.Close() }()
+	type attrEntry struct {
+		name    string
+		typOID  int64
+		notNull bool
+	}
+	var gotAttrs []attrEntry
+	for attrRows.Next() {
+		var a attrEntry
+		if err := attrRows.Scan(&a.name, &a.typOID, &a.notNull); err != nil {
+			t.Fatalf("scan attr: %v", err)
+		}
+		gotAttrs = append(gotAttrs, a)
+	}
+	wantAttrs := []attrEntry{
+		{"id", 20, true},
+		{"email", 25, true},
+		{"score", 701, false},
+		{"active", 16, false},
+		{"raw_data", 17, false},
+	}
+	if len(gotAttrs) != len(wantAttrs) {
+		t.Fatalf("pg_attribute users = %+v, want %+v", gotAttrs, wantAttrs)
+	}
+	for i := range wantAttrs {
+		if gotAttrs[i] != wantAttrs[i] {
+			t.Fatalf("pg_attribute[%d] = %+v, want %+v", i, gotAttrs[i], wantAttrs[i])
+		}
+	}
+
+	// 5. pg_catalog.pg_index (PK + secondary index)
+	var pkCount, idxCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_index WHERE indisprimary = true`).Scan(&pkCount); err != nil || pkCount != 1 {
+		t.Fatalf("pg_index pkCount = (%d, %v), want (1, nil)", pkCount, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pg_catalog.pg_index`).Scan(&idxCount); err != nil || idxCount != 2 {
+		t.Fatalf("pg_index total = (%d, %v), want (2, nil)", idxCount, err)
+	}
+
+	// 6. information_schema.tables, information_schema.columns, information_schema.schemata
+	var infoTables int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`).Scan(&infoTables); err != nil || infoTables != 2 {
+		t.Fatalf("information_schema.tables BASE TABLE count = (%d, %v), want (2, nil)", infoTables, err)
+	}
+	var colDataType, colNullable string
+	if err := db.QueryRow(`SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'raw_data'`).Scan(&colDataType, &colNullable); err != nil || colDataType != "bytea" || colNullable != "YES" {
+		t.Fatalf("information_schema.columns raw_data = (%q, %q, %v), want ('bytea', 'YES', nil)", colDataType, colNullable, err)
+	}
+	var schemataCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'public'`).Scan(&schemataCount); err != nil || schemataCount != 1 {
+		t.Fatalf("information_schema.schemata public = (%d, %v), want (1, nil)", schemataCount, err)
+	}
+
+	// 7. Works inside an explicit transaction too (ORM schema reflection inside BEGIN..COMMIT).
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var txType string
+	if err := tx.QueryRow(`SELECT typname FROM pg_catalog.pg_type WHERE oid = 25`).Scan(&txType); err != nil || txType != "text" {
+		t.Fatalf("in-tx pg_type(25) = (%q, %v), want ('text', nil)", txType, err)
+	}
+}

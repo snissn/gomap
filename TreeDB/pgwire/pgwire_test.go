@@ -3441,3 +3441,49 @@ func TestPGWire_DirectStreamSelectTextBinaryAndSchemaChange(t *testing.T) {
 	}
 	expectReady(t, c, 'I')
 }
+
+func TestPGWire_PGCatalogAndInformationSchemaIntrospection(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE accounts (id BIGINT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, balance BIGINT) ENGINE = row`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	// psql \dt / ORM table discovery over pgwire.
+	res := c.simpleQuery(`SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "accounts" || string(res.rows[0][1]) != "r" {
+		t.Fatalf("pg_class discovery over pgwire = %+v", res)
+	}
+
+	// pgx / psycopg type OID discovery over extended protocol.
+	c.writeParse("q_type", "SELECT oid, typname FROM pg_catalog.pg_type WHERE typname = $1", []uint32{OIDText})
+	c.writeBind("", "q_type", []int16{FormatText}, [][]byte{[]byte("int8")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow, got %q err=%v", typ, err)
+	}
+	tr := parseDataRow(payload)
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+	if string(tr[0]) != "20" || string(tr[1]) != "int8" {
+		t.Fatalf("pg_type int8 over pgwire = %q, want [20 int8]", tr)
+	}
+
+	// information_schema.columns over pgwire.
+	colsRes := c.simpleQuery(`SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'accounts' ORDER BY ordinal_position`)
+	if colsRes.err != nil || len(colsRes.rows) != 3 {
+		t.Fatalf("information_schema.columns over pgwire = %+v", colsRes)
+	}
+	if string(colsRes.rows[0][0]) != "id" || string(colsRes.rows[0][1]) != "bigint" || string(colsRes.rows[0][2]) != "NO" {
+		t.Fatalf("col[0] = %q, want [id bigint NO]", colsRes.rows[0])
+	}
+	if string(colsRes.rows[2][0]) != "balance" || string(colsRes.rows[2][2]) != "YES" {
+		t.Fatalf("col[2] = %q, want [balance bigint YES]", colsRes.rows[2])
+	}
+}

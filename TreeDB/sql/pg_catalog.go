@@ -1,0 +1,495 @@
+package sql
+
+import (
+	"context"
+	"hash/fnv"
+	"sort"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+const (
+	pgNamespaceCatalogOID int64 = 11
+	pgNamespacePublicOID  int64 = 2200
+	pgNamespaceInfoOID    int64 = 13405
+)
+
+type pgCatalogTypeDef struct {
+	oid      int64
+	name     string
+	typlen   int64
+	category string
+	typelem  int64
+	typarray int64
+}
+
+var pgCatalogBuiltinTypes = []pgCatalogTypeDef{
+	{oid: 16, name: "bool", typlen: 1, category: "B", typarray: 1000},
+	{oid: 17, name: "bytea", typlen: -1, category: "U", typarray: 1001},
+	{oid: 20, name: "int8", typlen: 8, category: "N", typarray: 1016},
+	{oid: 21, name: "int2", typlen: 2, category: "N", typarray: 1005},
+	{oid: 23, name: "int4", typlen: 4, category: "N", typarray: 1007},
+	{oid: 25, name: "text", typlen: -1, category: "S", typarray: 1009},
+	{oid: 26, name: "oid", typlen: 4, category: "N", typarray: 1028},
+	{oid: 114, name: "json", typlen: -1, category: "U", typarray: 199},
+	{oid: 700, name: "float4", typlen: 4, category: "N", typarray: 1021},
+	{oid: 701, name: "float8", typlen: 8, category: "N", typarray: 1022},
+	{oid: 1043, name: "varchar", typlen: -1, category: "S", typarray: 1015},
+	{oid: 1082, name: "date", typlen: 4, category: "D", typarray: 1182},
+	{oid: 1114, name: "timestamp", typlen: 8, category: "D", typarray: 1115},
+	{oid: 1184, name: "timestamptz", typlen: 8, category: "D", typarray: 1185},
+	{oid: 1700, name: "numeric", typlen: -1, category: "N", typarray: 1231},
+	{oid: 2950, name: "uuid", typlen: 16, category: "U", typarray: 2951},
+	{oid: 3802, name: "jsonb", typlen: -1, category: "U", typarray: 3807},
+	// Array types commonly queried by pgx/psycopg/ORMs.
+	{oid: 1000, name: "_bool", typlen: -1, category: "A", typelem: 16},
+	{oid: 1001, name: "_bytea", typlen: -1, category: "A", typelem: 17},
+	{oid: 1005, name: "_int2", typlen: -1, category: "A", typelem: 21},
+	{oid: 1007, name: "_int4", typlen: -1, category: "A", typelem: 23},
+	{oid: 1009, name: "_text", typlen: -1, category: "A", typelem: 25},
+	{oid: 1015, name: "_varchar", typlen: -1, category: "A", typelem: 1043},
+	{oid: 1016, name: "_int8", typlen: -1, category: "A", typelem: 20},
+	{oid: 1021, name: "_float4", typlen: -1, category: "A", typelem: 700},
+	{oid: 1022, name: "_float8", typlen: -1, category: "A", typelem: 701},
+}
+
+func normalizeVirtualCatalogName(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "pg_catalog.pg_namespace", "pg_namespace":
+		return "pg_catalog.pg_namespace"
+	case "pg_catalog.pg_type", "pg_type":
+		return "pg_catalog.pg_type"
+	case "pg_catalog.pg_class", "pg_class":
+		return "pg_catalog.pg_class"
+	case "pg_catalog.pg_attribute", "pg_attribute":
+		return "pg_catalog.pg_attribute"
+	case "pg_catalog.pg_index", "pg_index":
+		return "pg_catalog.pg_index"
+	case "information_schema.tables":
+		return "information_schema.tables"
+	case "information_schema.columns":
+		return "information_schema.columns"
+	case "information_schema.schemata":
+		return "information_schema.schemata"
+	default:
+		return ""
+	}
+}
+
+// isVirtualCatalogTable reports whether name refers to a built-in virtual
+// pg_catalog or information_schema metadata view.
+func isVirtualCatalogTable(name string) bool {
+	return normalizeVirtualCatalogName(name) != ""
+}
+
+func stableCatalogOID(kind, name string) int64 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(kind))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(name))
+	// Keep user relation OIDs in PostgreSQL's standard >= 16384 range.
+	return 16384 + int64(h.Sum32()&0x3fffffff)
+}
+
+func rowColTypeToCatalogMeta(t collections.RowColumnType) (oid int64, typlen int64, dataType, udtName string) {
+	switch t {
+	case collections.RowColInt64, collections.RowColUint64:
+		return 20, 8, "bigint", "int8"
+	case collections.RowColFloat64:
+		return 701, 8, "double precision", "float8"
+	case collections.RowColBool:
+		return 16, 1, "boolean", "bool"
+	case collections.RowColString:
+		return 25, -1, "text", "text"
+	case collections.RowColBytes:
+		return 17, -1, "bytea", "bytea"
+	case collections.RowColJSON:
+		return 3802, -1, "jsonb", "jsonb"
+	case collections.RowColFloat32Vector:
+		return 1021, -1, "ARRAY", "_float4"
+	default:
+		return 25, -1, "text", "text"
+	}
+}
+
+func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memTable, error) {
+	canon := normalizeVirtualCatalogName(name)
+	if canon == "" {
+		return nil, collections.ErrCollectionNotFound
+	}
+	dbName := DatabaseNameFromContext(ec.ctx)
+	if dbName == "" {
+		dbName = "treedb"
+	}
+
+	var tbl *memTable
+	var err error
+	switch canon {
+	case "pg_catalog.pg_namespace":
+		tbl = buildPGNamespaceTable()
+	case "pg_catalog.pg_type":
+		tbl = buildPGTypeTable()
+	case "pg_catalog.pg_class":
+		tbl, err = buildPGClassTable(ec.ctx, ec.mgr)
+	case "pg_catalog.pg_attribute":
+		tbl, err = buildPGAttributeTable(ec.ctx, ec.mgr)
+	case "pg_catalog.pg_index":
+		tbl, err = buildPGIndexTable(ec.ctx, ec.mgr)
+	case "information_schema.tables":
+		tbl, err = buildInfoSchemaTables(ec.ctx, ec.mgr, dbName)
+	case "information_schema.columns":
+		tbl, err = buildInfoSchemaColumns(ec.ctx, ec.mgr, dbName)
+	case "information_schema.schemata":
+		tbl = buildInfoSchemaSchemata(dbName)
+	default:
+		return nil, collections.ErrCollectionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	tbl.databaseName = dbName
+	return tbl.cloneWithAlias(alias, name), nil
+}
+
+func buildPGNamespaceTable() *memTable {
+	tbl := newMemTable([]string{"oid", "nspname", "nspowner"})
+	tbl.rows = [][]query.Value{
+		{query.Int64Value(pgNamespaceCatalogOID), query.StringValue("pg_catalog"), query.Int64Value(10)},
+		{query.Int64Value(pgNamespacePublicOID), query.StringValue("public"), query.Int64Value(10)},
+		{query.Int64Value(pgNamespaceInfoOID), query.StringValue("information_schema"), query.Int64Value(10)},
+	}
+	return tbl
+}
+
+func buildPGTypeTable() *memTable {
+	tbl := newMemTable([]string{
+		"oid", "typname", "typnamespace", "typlen", "typtype",
+		"typcategory", "typelem", "typarray", "typbasetype", "typnotnull",
+	})
+	tbl.rows = make([][]query.Value, 0, len(pgCatalogBuiltinTypes))
+	for _, td := range pgCatalogBuiltinTypes {
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.Int64Value(td.oid),
+			query.StringValue(td.name),
+			query.Int64Value(pgNamespaceCatalogOID),
+			query.Int64Value(td.typlen),
+			query.StringValue("b"),
+			query.StringValue(td.category),
+			query.Int64Value(td.typelem),
+			query.Int64Value(td.typarray),
+			query.Int64Value(0),
+			query.BoolValue(false),
+		})
+	}
+	return tbl
+}
+
+func listCatalogUserCollections(ctx context.Context, mgr *collections.CollectionManager) ([]*collections.Collection, []string, error) {
+	if mgr == nil {
+		return nil, nil, nil
+	}
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		return nil, nil, err
+	}
+	names := make([]string, 0, len(metas))
+	for _, m := range metas {
+		if strings.HasPrefix(m.Name, "_") {
+			continue
+		}
+		names = append(names, m.Name)
+	}
+	sort.Strings(names)
+	cols := make([]*collections.Collection, 0, len(names))
+	for _, n := range names {
+		col, err := mgr.OpenCollection(n)
+		if err != nil {
+			continue
+		}
+		cols = append(cols, col)
+	}
+	views, err := listCatalogViewNames(ctx, mgr)
+	if err != nil {
+		return cols, nil, nil
+	}
+	return cols, views, nil
+}
+
+func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManager) ([]string, error) {
+	if mgr == nil {
+		return nil, nil
+	}
+	vcol, err := mgr.OpenCollection(reservedViewsCollection)
+	if err != nil {
+		return nil, nil
+	}
+	var names []string
+	_, err = vcol.ScanBorrowedDocumentsRangeFuncContext(ctx, collections.PrimaryKeyRangeScanOptions{}, 10000, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		if len(rec.ID) > 0 {
+			names = append(names, string(rec.ID))
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
+	tbl := newMemTable([]string{
+		"oid", "relname", "relnamespace", "relkind", "relpersistence",
+		"relhasindex", "relnatts", "reltuples", "relpages",
+	})
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range cols {
+		meta := col.Meta()
+		natts := int64(2) // _id, _doc for schemaless document collections
+		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+			natts = int64(len(meta.Options.RowSchema.Columns))
+		}
+		hasIdx := len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0
+		if meta.Options.RowSchema != nil {
+			for _, c := range meta.Options.RowSchema.Columns {
+				if c.PrimaryKey {
+					hasIdx = true
+					break
+				}
+			}
+		}
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.Int64Value(stableCatalogOID("table", meta.Name)),
+			query.StringValue(meta.Name),
+			query.Int64Value(pgNamespacePublicOID),
+			query.StringValue("r"),
+			query.StringValue("p"),
+			query.BoolValue(hasIdx),
+			query.Int64Value(natts),
+			query.Float64Value(0),
+			query.Int64Value(0),
+		})
+		for _, idx := range meta.Indexes {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(stableCatalogOID("index", meta.Name+"."+idx.Name)),
+				query.StringValue(idx.Name),
+				query.Int64Value(pgNamespacePublicOID),
+				query.StringValue("i"),
+				query.StringValue("p"),
+				query.BoolValue(false),
+				query.Int64Value(int64(max(1, len(idx.Components)))),
+				query.Float64Value(0),
+				query.Int64Value(0),
+			})
+		}
+	}
+	for _, vn := range views {
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.Int64Value(stableCatalogOID("view", vn)),
+			query.StringValue(vn),
+			query.Int64Value(pgNamespacePublicOID),
+			query.StringValue("v"),
+			query.StringValue("p"),
+			query.BoolValue(false),
+			query.Int64Value(0),
+			query.Float64Value(0),
+			query.Int64Value(0),
+		})
+	}
+	return tbl, nil
+}
+
+func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
+	tbl := newMemTable([]string{
+		"attrelid", "attname", "atttypid", "attlen", "attnum",
+		"attnotnull", "atthasdef", "attisdropped",
+	})
+	cols, _, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range cols {
+		meta := col.Meta()
+		relOID := stableCatalogOID("table", meta.Name)
+		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+			for i, sc := range meta.Options.RowSchema.Columns {
+				oid, typlen, _, _ := rowColTypeToCatalogMeta(sc.Type)
+				tbl.rows = append(tbl.rows, []query.Value{
+					query.Int64Value(relOID),
+					query.StringValue(sc.Name),
+					query.Int64Value(oid),
+					query.Int64Value(typlen),
+					query.Int64Value(int64(i + 1)),
+					query.BoolValue(!sc.Nullable || sc.PrimaryKey),
+					query.BoolValue(false),
+					query.BoolValue(false),
+				})
+			}
+		} else {
+			tbl.rows = append(tbl.rows,
+				[]query.Value{
+					query.Int64Value(relOID),
+					query.StringValue("_id"),
+					query.Int64Value(25),
+					query.Int64Value(-1),
+					query.Int64Value(1),
+					query.BoolValue(true),
+					query.BoolValue(false),
+					query.BoolValue(false),
+				},
+				[]query.Value{
+					query.Int64Value(relOID),
+					query.StringValue("_doc"),
+					query.Int64Value(3802),
+					query.Int64Value(-1),
+					query.Int64Value(2),
+					query.BoolValue(false),
+					query.BoolValue(false),
+					query.BoolValue(false),
+				},
+			)
+		}
+	}
+	return tbl, nil
+}
+
+func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
+	tbl := newMemTable([]string{
+		"indexrelid", "indrelid", "indnatts", "indisunique", "indisprimary", "indisvalid",
+	})
+	cols, _, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range cols {
+		meta := col.Meta()
+		relOID := stableCatalogOID("table", meta.Name)
+		if meta.Options.RowSchema != nil {
+			for _, sc := range meta.Options.RowSchema.Columns {
+				if sc.PrimaryKey {
+					tbl.rows = append(tbl.rows, []query.Value{
+						query.Int64Value(stableCatalogOID("pkey", meta.Name)),
+						query.Int64Value(relOID),
+						query.Int64Value(1),
+						query.BoolValue(true),
+						query.BoolValue(true),
+						query.BoolValue(true),
+					})
+					break
+				}
+			}
+		}
+		for _, idx := range meta.Indexes {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(stableCatalogOID("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(relOID),
+				query.Int64Value(int64(max(1, len(idx.Components)))),
+				query.BoolValue(idx.Unique),
+				query.BoolValue(false),
+				query.BoolValue(true),
+			})
+		}
+	}
+	return tbl, nil
+}
+
+func buildInfoSchemaTables(ctx context.Context, mgr *collections.CollectionManager, dbName string) (*memTable, error) {
+	tbl := newMemTable([]string{"table_catalog", "table_schema", "table_name", "table_type"})
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range cols {
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.StringValue(dbName),
+			query.StringValue("public"),
+			query.StringValue(col.Name()),
+			query.StringValue("BASE TABLE"),
+		})
+	}
+	for _, vn := range views {
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.StringValue(dbName),
+			query.StringValue("public"),
+			query.StringValue(vn),
+			query.StringValue("VIEW"),
+		})
+	}
+	return tbl, nil
+}
+
+func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionManager, dbName string) (*memTable, error) {
+	tbl := newMemTable([]string{
+		"table_catalog", "table_schema", "table_name", "column_name",
+		"ordinal_position", "column_default", "is_nullable", "data_type", "udt_name",
+	})
+	cols, _, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, col := range cols {
+		meta := col.Meta()
+		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+			for i, sc := range meta.Options.RowSchema.Columns {
+				_, _, dataType, udtName := rowColTypeToCatalogMeta(sc.Type)
+				nullable := "YES"
+				if !sc.Nullable || sc.PrimaryKey {
+					nullable = "NO"
+				}
+				tbl.rows = append(tbl.rows, []query.Value{
+					query.StringValue(dbName),
+					query.StringValue("public"),
+					query.StringValue(meta.Name),
+					query.StringValue(sc.Name),
+					query.Int64Value(int64(i + 1)),
+					query.NullValue(),
+					query.StringValue(nullable),
+					query.StringValue(dataType),
+					query.StringValue(udtName),
+				})
+			}
+		} else {
+			tbl.rows = append(tbl.rows,
+				[]query.Value{
+					query.StringValue(dbName),
+					query.StringValue("public"),
+					query.StringValue(meta.Name),
+					query.StringValue("_id"),
+					query.Int64Value(1),
+					query.NullValue(),
+					query.StringValue("NO"),
+					query.StringValue("text"),
+					query.StringValue("text"),
+				},
+				[]query.Value{
+					query.StringValue(dbName),
+					query.StringValue("public"),
+					query.StringValue(meta.Name),
+					query.StringValue("_doc"),
+					query.Int64Value(2),
+					query.NullValue(),
+					query.StringValue("YES"),
+					query.StringValue("jsonb"),
+					query.StringValue("jsonb"),
+				},
+			)
+		}
+	}
+	return tbl, nil
+}
+
+func buildInfoSchemaSchemata(dbName string) *memTable {
+	tbl := newMemTable([]string{"catalog_name", "schema_name", "schema_owner"})
+	tbl.rows = [][]query.Value{
+		{query.StringValue(dbName), query.StringValue("pg_catalog"), query.StringValue("treedb")},
+		{query.StringValue(dbName), query.StringValue("public"), query.StringValue("treedb")},
+		{query.StringValue(dbName), query.StringValue("information_schema"), query.StringValue("treedb")},
+	}
+	return tbl
+}

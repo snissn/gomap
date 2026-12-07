@@ -786,7 +786,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if err != nil {
 		return nil, err
 	}
-	if sel.HasExtended {
+	if sel.HasExtended || isVirtualCatalogTable(sel.From.Name) || (sel.Join != nil && isVirtualCatalogTable(sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	}
 	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
