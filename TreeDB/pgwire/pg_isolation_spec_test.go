@@ -393,3 +393,83 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 		runIsolationSpec(t, sp)
 	}
 }
+
+func TestPGWire_SavepointQuotedKeywordAndPortalLifetime(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE sp_p WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO sp_p (_id, v) VALUES ('1', 10), ('2', 20)`); res.err != nil {
+		t.Fatalf("seed: %v", res.err)
+	}
+
+	// 1. Quoted savepoint name matching optional keyword "savepoint".
+	if res := c.simpleQuery(`BEGIN`); res.err != nil {
+		t.Fatalf("BEGIN: %v", res.err)
+	}
+	if res := c.simpleQuery(`SAVEPOINT "savepoint"`); res.err != nil || res.tag != "SAVEPOINT" {
+		t.Fatalf(`SAVEPOINT "savepoint": err=%v tag=%q`, res.err, res.tag)
+	}
+	if res := c.simpleQuery(`INSERT INTO sp_p (_id, v) VALUES ('3', 30)`); res.err != nil {
+		t.Fatalf("INSERT 3: %v", res.err)
+	}
+	if res := c.simpleQuery(`ROLLBACK TO "savepoint"`); res.err != nil || res.tag != "ROLLBACK" {
+		t.Fatalf(`ROLLBACK TO "savepoint": err=%v tag=%q`, res.err, res.tag)
+	}
+	if res := c.simpleQuery(`RELEASE "savepoint"`); res.err != nil || res.tag != "RELEASE" {
+		t.Fatalf(`RELEASE "savepoint": err=%v tag=%q`, res.err, res.tag)
+	}
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM sp_p`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "2" {
+		t.Fatalf("count after quoted savepoint rollback: rows=%q err=%v, want 2", res.rows, res.err)
+	}
+
+	// 2. Named portal created before SAVEPOINT survives ROLLBACK TO SAVEPOINT.
+	c.writeParse("q1", `SELECT v FROM sp_p ORDER BY v ASC`, nil)
+	c.writeBind("p1", "q1", nil, nil, nil)
+	c.writeExecute("p1", 1)
+	c.writeSync()
+	r1 := c.readUntilReady()
+	if r1.err != nil || !r1.suspended || len(r1.rows) != 1 || string(r1.rows[0][0]) != "10" {
+		t.Fatalf("first execute p1: err=%v suspended=%v rows=%q, want 1 row [10] suspended", r1.err, r1.suspended, r1.rows)
+	}
+
+	if res := c.simpleQuery(`SAVEPOINT sp_keep`); res.err != nil {
+		t.Fatalf("SAVEPOINT sp_keep: %v", res.err)
+	}
+	// Portal p2 created after sp_keep should be closed by ROLLBACK TO sp_keep.
+	c.writeParse("q2", `SELECT v FROM sp_p ORDER BY v DESC`, nil)
+	c.writeBind("p2", "q2", nil, nil, nil)
+	c.writeExecute("p2", 1)
+	c.writeSync()
+	r2 := c.readUntilReady()
+	if r2.err != nil || !r2.suspended || len(r2.rows) != 1 || string(r2.rows[0][0]) != "20" {
+		t.Fatalf("first execute p2: err=%v suspended=%v rows=%q", r2.err, r2.suspended, r2.rows)
+	}
+
+	if res := c.simpleQuery(`ROLLBACK TO SAVEPOINT sp_keep`); res.err != nil {
+		t.Fatalf("ROLLBACK TO sp_keep: %v", res.err)
+	}
+
+	// p1 (created before sp_keep) must still return its remaining row (20).
+	c.writeExecute("p1", 0)
+	c.writeSync()
+	r1Rest := c.readUntilReady()
+	if r1Rest.err != nil || len(r1Rest.rows) != 1 || string(r1Rest.rows[0][0]) != "20" {
+		t.Fatalf("second execute p1 after rollback: err=%v rows=%q, want [20]", r1Rest.err, r1Rest.rows)
+	}
+
+	// p2 (created after sp_keep) must have been closed.
+	c.writeExecute("p2", 0)
+	c.writeSync()
+	r2Gone := c.readUntilReady()
+	if r2Gone.err == nil {
+		t.Fatalf("expected p2 to be closed after ROLLBACK TO sp_keep, got rows=%q", r2Gone.rows)
+	}
+
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil {
+		t.Fatalf("final ROLLBACK: %v", res.err)
+	}
+}

@@ -385,7 +385,7 @@ func matchSQLSavepointControl(queryStr string) (sqlTxnControlKind, string, bool,
 
 	case "RELEASE":
 		idx := 1
-		if idx < len(toks) && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
+		if idx < len(toks) && toks[idx].Kind != TokQuotedIdent && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
 			idx++
 		}
 		if idx >= len(toks) || idx+1 != len(toks) {
@@ -399,14 +399,14 @@ func matchSQLSavepointControl(queryStr string) (sqlTxnControlKind, string, bool,
 
 	case "ROLLBACK":
 		idx := 1
-		if idx < len(toks) && (strings.EqualFold(toks[idx].Raw, "WORK") || strings.EqualFold(toks[idx].Raw, "TRANSACTION")) {
+		if idx < len(toks) && toks[idx].Kind != TokQuotedIdent && (strings.EqualFold(toks[idx].Raw, "WORK") || strings.EqualFold(toks[idx].Raw, "TRANSACTION")) {
 			idx++
 		}
-		if idx >= len(toks) || !strings.EqualFold(toks[idx].Raw, "TO") {
+		if idx >= len(toks) || toks[idx].Kind == TokQuotedIdent || !strings.EqualFold(toks[idx].Raw, "TO") {
 			return sqlTxnControlNone, "", false, nil
 		}
 		idx++
-		if idx < len(toks) && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
+		if idx < len(toks) && toks[idx].Kind != TokQuotedIdent && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
 			idx++
 		}
 		if idx >= len(toks) || idx+1 != len(toks) {
