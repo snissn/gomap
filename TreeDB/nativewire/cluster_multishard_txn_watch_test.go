@@ -1721,6 +1721,153 @@ func TestNativeWireMultiShard2PCAckBarrierFailureRetryConverges(t *testing.T) {
 	}
 }
 
+func TestNativeWireMultiShard2PCAbortRecoveryRetainedAfterDecisionAbortSuccess(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	var failAbortA atomic.Bool
+	failAbortA.Store(true)
+	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-b" {
+			return collections.ErrTxnConflict
+		}
+		return nil
+	}
+	// Note: RecordCoordinatorDecision(DecisionAbort) succeeds immediately, while
+	// AbortShardTransaction on group-a fails transiently.
+	provider.abortHook = func(_ context.Context, _, groupID string) error {
+		if groupID == "group-a" && failAbortA.Load() {
+			return errors.New("group-a transiently unreachable")
+		}
+		return nil
+	}
+
+	srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected Phase-1 conflict error")
+	}
+
+	// Even though DecisionAbort succeeded, abort recovery MUST remain retained until
+	// group-a confirms AbortShardTransaction.
+	if got := srv.multiShardRecoveryCount(); got != 1 {
+		t.Fatalf("expected 1 retained abort recovery entry while group-a abort fails, got %d", got)
+	}
+	shA := provider.shards["group-a"]
+	shA.mu.Lock()
+	prepBefore := len(shA.prepared)
+	shA.mu.Unlock()
+	if prepBefore == 0 {
+		t.Fatalf("expected group-a prepared entry to still be held before abort succeeds")
+	}
+
+	// Heal group-a and wait for background recovery to clean up group-a and drain.
+	failAbortA.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.multiShardRecoveryCount() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := srv.multiShardRecoveryCount(); got != 0 {
+		t.Fatalf("expected abort recovery to drain to 0 after group-a healed, got %d", got)
+	}
+	shA.mu.Lock()
+	prepAfter := len(shA.prepared)
+	shA.mu.Unlock()
+	if prepAfter != 0 {
+		t.Fatalf("expected group-a prepared entries to be cleared after abort recovery, got %d", prepAfter)
+	}
+}
+
+func TestNativeWireMultiShard2PCInitialAbortTimeoutHandsOffToRecovery(t *testing.T) {
+	origTimeout := multiShardInitialAbortTimeout
+	multiShardInitialAbortTimeout = 50 * time.Millisecond
+	defer func() { multiShardInitialAbortTimeout = origTimeout }()
+
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	unblockAbortA := make(chan struct{})
+	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-b" {
+			return collections.ErrTxnConflict
+		}
+		return nil
+	}
+	provider.abortHook = func(ctx context.Context, _, groupID string) error {
+		if groupID == "group-a" {
+			select {
+			case <-unblockAbortA:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+
+	srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+
+	start := time.Now()
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected Phase-1 conflict error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("CommitTxn blocked for %v on initial abort cleanup, want prompt bounded timeout", elapsed)
+	}
+
+	// Unfinished abort must be handed off to server-owned background recovery.
+	if got := srv.multiShardRecoveryCount(); got != 1 {
+		t.Fatalf("expected 1 retained abort recovery entry after bounded timeout, got %d", got)
+	}
+
+	// Unblock group-a abort and verify background recovery drains cleanly.
+	close(unblockAbortA)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.multiShardRecoveryCount() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := srv.multiShardRecoveryCount(); got != 0 {
+		t.Fatalf("expected background abort recovery to drain to 0 after unblock, got %d", got)
+	}
+}
+
 func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {
 	provider := newSimMultiShardClusterProvider(
 		map[string]string{

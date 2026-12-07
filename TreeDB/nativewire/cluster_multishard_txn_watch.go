@@ -29,6 +29,8 @@ const (
 	maxMultiShardTerminalOutcomes       = 4096
 )
 
+var multiShardInitialAbortTimeout = 2 * time.Second
+
 type multiShardTerminalOutcome struct {
 	committed    bool
 	participants []ShardParticipant
@@ -245,15 +247,16 @@ type multiShardTxnState struct {
 }
 
 type multiShard2PCState struct {
-	mu               sync.Mutex
-	txnID            string
-	decisionPending  bool
-	decisionRecorded bool
-	decidedAbort     bool
-	abortPending     bool
-	participants     []ShardParticipant
-	committedGroups  map[string]bool
-	abortedGroups    map[string]bool
+	mu                    sync.Mutex
+	txnID                 string
+	decisionPending       bool
+	decisionRecorded      bool
+	decidedAbort          bool
+	abortDecisionRecorded bool
+	abortPending          bool
+	participants          []ShardParticipant
+	committedGroups       map[string]bool
+	abortedGroups         map[string]bool
 }
 
 type multiShard2PCResult struct {
@@ -541,7 +544,7 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 	}
 
 	if firstPrepErr != nil {
-		abortCtx := context.WithoutCancel(ctx)
+		abortCtx, cancelAbort := context.WithTimeout(context.WithoutCancel(ctx), multiShardInitialAbortTimeout)
 		abortParticipants := make([]ShardParticipant, 0, n)
 		for i, gid := range groupIDs {
 			r := receipts[i]
@@ -557,6 +560,7 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 			})
 		}
 		abortState := abortMultiShardWithRecovery(abortCtx, provider, txnID, abortParticipants)
+		cancelAbort()
 		return multiShard2PCResult{err: firstPrepErr, state: abortState}
 	}
 
@@ -589,8 +593,9 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 				err:       decErr,
 			}
 		}
-		abortCtx := context.WithoutCancel(ctx)
+		abortCtx, cancelAbort := context.WithTimeout(context.WithoutCancel(ctx), multiShardInitialAbortTimeout)
 		abortState := abortMultiShardWithRecovery(abortCtx, provider, txnID, participants)
+		cancelAbort()
 		return multiShard2PCResult{err: decErr, state: abortState}
 	}
 	state.decisionPending = false
@@ -623,10 +628,10 @@ func abortMultiShardWithRecovery(ctx context.Context, provider ClusterMultiShard
 	return state
 }
 
-// redriveMultiShardAbortCleanup attempts to record a durable DecisionAbort and
-// abort every attempted participant not yet confirmed aborted. Recovery is
-// considered complete once either a durable DecisionAbort is recorded or every
-// participant confirms AbortShardTransaction.
+// redriveMultiShardAbortCleanup records DecisionAbort (once) and aborts every
+// attempted participant not yet confirmed aborted. Recovery is only retired
+// once every participant confirms AbortShardTransaction so prepared locks on
+// unreachable shards are never leaked.
 func redriveMultiShardAbortCleanup(ctx context.Context, provider ClusterMultiShardTxnProvider, state *multiShard2PCState) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -638,7 +643,11 @@ func redriveMultiShardAbortCleanup(ctx context.Context, provider ClusterMultiSha
 		return nil
 	}
 
-	decErr := provider.RecordCoordinatorDecision(ctx, state.txnID, DecisionAbort, state.participants)
+	if !state.abortDecisionRecorded {
+		if decErr := provider.RecordCoordinatorDecision(ctx, state.txnID, DecisionAbort, state.participants); decErr == nil {
+			state.abortDecisionRecorded = true
+		}
+	}
 
 	pending := make([]ShardParticipant, 0, len(state.participants))
 	for _, p := range state.participants {
@@ -674,7 +683,7 @@ func redriveMultiShardAbortCleanup(ctx context.Context, provider ClusterMultiSha
 		}
 	}
 
-	if decErr == nil || firstAbortErr == nil {
+	if firstAbortErr == nil {
 		state.abortPending = false
 		return nil
 	}
