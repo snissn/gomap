@@ -989,9 +989,11 @@ func pgNeedsIdentQuoting(s string) bool {
 			return true
 		}
 	}
-	// Quote common SQL reserved keywords per PG quote_ident semantics.
+	// Quote all PostgreSQL 17 non-unreserved keywords (RESERVED_KEYWORD,
+	// TYPE_FUNC_NAME_KEYWORD, and COL_NAME_KEYWORD) per PG quote_identifier.
 	switch s {
-	case "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
+	case // RESERVED_KEYWORD
+		"all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
 		"both", "case", "cast", "check", "collate", "column", "constraint", "create",
 		"current_catalog", "current_date", "current_role", "current_time", "current_timestamp",
 		"current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end",
@@ -1000,7 +1002,21 @@ func pgNeedsIdentQuoting(s string) bool {
 		"localtimestamp", "not", "null", "offset", "on", "only", "or", "order", "placing",
 		"primary", "references", "returning", "select", "session_user", "some", "symmetric",
 		"system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user",
-		"using", "variadic", "when", "where", "window", "with":
+		"using", "variadic", "when", "where", "window", "with",
+		// TYPE_FUNC_NAME_KEYWORD
+		"authorization", "binary", "collation", "concurrently", "cross", "current_schema",
+		"freeze", "full", "ilike", "inner", "is", "isnull", "join", "left", "like",
+		"natural", "notnull", "outer", "overlaps", "right", "similar", "tablesample", "verbose",
+		// COL_NAME_KEYWORD
+		"between", "bigint", "bit", "boolean", "char", "character", "coalesce", "dec",
+		"decimal", "exists", "extract", "float", "greatest", "grouping", "inout", "int",
+		"integer", "interval", "json", "json_array", "json_arrayagg", "json_exists",
+		"json_object", "json_objectagg", "json_query", "json_scalar", "json_serialize",
+		"json_table", "json_value", "least", "merge_action", "national", "nchar", "none",
+		"normalize", "nullif", "numeric", "out", "overlay", "position", "precision", "real",
+		"row", "setof", "smallint", "substring", "time", "timestamp", "treat", "trim",
+		"values", "varchar", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists",
+		"xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable":
 		return true
 	}
 	return false

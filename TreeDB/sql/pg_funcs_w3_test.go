@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
@@ -1592,5 +1593,58 @@ func TestPGWave3_CodexRound19Regressions(t *testing.T) {
 	}
 	if out != `{"NULL":3}` {
 		t.Fatalf("jsonb_set escaped NULL path = %q, want {\"NULL\":3}", out)
+	}
+}
+
+func TestPGWave3_CodexRound20Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P1: Reject transactional INSERT ... SELECT FROM generate_series(...) when
+	// table-function args contain a subquery instead of executing outside the txn (#4823697781).
+	for _, name := range []string{"r20_src", "r20_dest"} {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO r20_src (_id, v) VALUES ('s1', 1)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("stage insert r20_src: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO r20_dest (_id, id) SELECT 'd1', 7 FROM generate_series(1, (SELECT count(*) FROM r20_src))`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		_ = tx.Rollback()
+		t.Fatalf("expected ErrTransactionsUnsupported for transactional INSERT ... SELECT FROM generate_series with subquery arg, got %v", err)
+	}
+	_ = tx.Rollback()
+
+	// 2. P2: Quote PG17 non-unreserved keywords (TYPE_FUNC_NAME_KEYWORD & COL_NAME_KEYWORD) in format('%I', ...) (#4823697790).
+	for _, tc := range []struct {
+		ident string
+		want  string
+	}{
+		{"join", `"join"`},
+		{"left", `"left"`},
+		{"like", `"like"`},
+		{"between", `"between"`},
+		{"integer", `"integer"`},
+		{"values", `"values"`},
+		{"normal_col", `normal_col`},
+	} {
+		var got string
+		if err := db.QueryRow(`SELECT format('%I', $1)`, tc.ident).Scan(&got); err != nil {
+			t.Fatalf("format('%%I', %q) err: %v", tc.ident, err)
+		}
+		if got != tc.want {
+			t.Fatalf("format('%%I', %q) = %q, want %q", tc.ident, got, tc.want)
+		}
 	}
 }

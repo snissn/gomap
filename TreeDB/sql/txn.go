@@ -2540,6 +2540,13 @@ func selectIsTableIndependent(sel *SelectStmt) bool {
 		len(sel.With) > 0 || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
 		return false
 	}
+	if sel.From.TableFunc != nil {
+		for _, arg := range sel.From.TableFunc.Args {
+			if exprHasSubquery(arg) {
+				return false
+			}
+		}
+	}
 	if exprHasSubquery(sel.Where) || exprHasSubquery(sel.Having) ||
 		exprHasSubquery(sel.Limit) || exprHasSubquery(sel.Offset) {
 		return false
