@@ -1844,6 +1844,16 @@ func inferCTASProjectionSchema(
 				sourceTypes[tableName+"."+col] = t
 			}
 		}
+		if alias != "" {
+			if _, exists := sourceTypes[alias+"._id"]; !exists {
+				sourceTypes[alias+"._id"] = "TEXT"
+			}
+		}
+		if tableName != "" && tableName != alias {
+			if _, exists := sourceTypes[tableName+"._id"]; !exists {
+				sourceTypes[tableName+"._id"] = "TEXT"
+			}
+		}
 	}
 
 	resolveTableRef := func(name string, sub *SelectStmt, alias string) error {
@@ -2017,23 +2027,12 @@ func inferCTASExprType(
 			}
 			return t
 		}
-		if len(n.Parts) > 1 {
-			last := n.Parts[len(n.Parts)-1]
-			if t, ok := sourceTypes[last]; ok {
-				if t == "" {
-					return ctasTypeMixed
-				}
-				return t
-			}
-			if last == "_id" {
-				return "TEXT"
-			}
-		} else if p == "_id" {
+		if p == "_id" {
 			return "TEXT"
 		}
-		// Untyped document fields have dynamic runtime types; preserve lossless
-		// document fallback instead of defaulting to TEXT or letting sibling
-		// branches (e.g. COALESCE(n, 1.5)) narrow the column type.
+		// Untyped document fields and unresolved nested field paths (e.g. payload.n)
+		// have dynamic runtime types; preserve lossless document fallback instead of
+		// defaulting to TEXT or inheriting a top-level column with the same leaf name.
 		return ctasTypeMixed
 	case *LiteralExpr:
 		switch n.Val.Kind {
@@ -2489,7 +2488,8 @@ func inferCTASArrayElemTypeAtDepth(
 		}
 		return unifyCTASBranchTypes(branchTypes)
 	default:
-		return ""
+		_ = inferCTASExprType(ctx, mgr, target, sourceTypes, params, cteSchemas, seenViews, errOut)
+		return ctasTypeMixed
 	}
 }
 

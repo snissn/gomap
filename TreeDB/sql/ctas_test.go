@@ -1191,4 +1191,48 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("untyped_coalesce_cp n = %q, want 9007199254740993", gotCoalesce)
 		}
 	})
+
+	t.Run("round22_codex_regressions", func(t *testing.T) {
+		// 4823997714: subscripting a JSON array column preserves dynamic element types.
+		if _, err := db.Exec(`CREATE TABLE arr_col_src (arr JSON)`); err != nil {
+			t.Fatalf("CREATE TABLE arr_col_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO arr_col_src (arr) VALUES (ARRAY[1, 2])`); err != nil {
+			t.Fatalf("INSERT arr_col_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE arr_col_sub_cp AS SELECT arr[1] AS n FROM arr_col_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS arr[1] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO arr_col_sub_cp SELECT arr[1] FROM arr_col_src`); err != nil {
+			t.Fatalf("INSERT arr[1]: %v", err)
+		}
+		var elem int64
+		if err := db.QueryRow(`SELECT n FROM arr_col_sub_cp`).Scan(&elem); err != nil {
+			t.Fatalf("SELECT arr_col_sub_cp: %v", err)
+		}
+		if elem != 1 {
+			t.Fatalf("arr_col_sub_cp = %d, want 1", elem)
+		}
+
+		// 4823997730: nested JSON path payload.n does not inherit top-level column n's type.
+		if _, err := db.Exec(`CREATE TABLE nested_path_src (n DOUBLE, payload JSON)`); err != nil {
+			t.Fatalf("CREATE TABLE nested_path_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO nested_path_src (n, payload) VALUES (1.5, '{"n":"hello"}')`); err != nil {
+			t.Fatalf("INSERT nested_path_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE nested_path_cp AS SELECT payload.n AS v FROM nested_path_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS payload.n WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO nested_path_cp SELECT payload.n FROM nested_path_src`); err != nil {
+			t.Fatalf("INSERT payload.n: %v", err)
+		}
+		var v string
+		if err := db.QueryRow(`SELECT v FROM nested_path_cp`).Scan(&v); err != nil {
+			t.Fatalf("SELECT nested_path_cp: %v", err)
+		}
+		if v != "hello" {
+			t.Fatalf("nested_path_cp v = %q, want \"hello\"", v)
+		}
+	})
 }
