@@ -173,16 +173,35 @@ def copy_text(conn, sql, payload_bytes):
             pq.PQclear(res)
 
 
-def wal_excl_mib(root: Path) -> float:
-    total = 0
+def wal_excl_breakdown(root: Path) -> dict:
+    """Return exact WAL-excluded totals and per-subdir MiB breakdown under root."""
+    if not root.exists():
+        return {"total_bytes": 0, "total_mib": 0.0, "buckets_mib": {}}
+    total_bytes = 0
+    buckets = {}
     for p in root.rglob("*"):
         if not p.is_file():
             continue
-        rel = str(p.relative_to(root))
-        if rel.startswith("wal/") or "/wal/" in rel:
+        rel = p.relative_to(root)
+        parts = rel.parts
+        if any(part.lower() in ("wal", "journal", "commitlog") for part in parts) or p.suffix.lower() == ".wal":
             continue
-        total += p.stat().st_size
-    return total / (1024 * 1024)
+        sz = p.stat().st_size
+        total_bytes += sz
+        if len(parts) >= 2 and parts[0] == "collections":
+            key = f"collections/{parts[1]}" if len(parts) == 2 else f"collections/{parts[1]}/{parts[2]}"
+        else:
+            key = parts[0]
+        buckets[key] = buckets.get(key, 0) + sz
+    return {
+        "total_bytes": total_bytes,
+        "total_mib": round(total_bytes / (1024 * 1024), 2),
+        "buckets_mib": {k: round(v / (1024 * 1024), 2) for k, v in sorted(buckets.items(), key=lambda kv: -kv[1]) if v >= 65536},
+    }
+
+
+def wal_excl_mib(root: Path) -> float:
+    return wal_excl_breakdown(root)["total_bytes"] / (1024 * 1024)
 
 
 def run_queries_1c(conn, sql_list, truths, setup_sqls=()):
@@ -453,6 +472,252 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
         c.close()
 
 
+
+def assert_rows_equal(qname: str, pg_rows, tdb_rows, float_cols=(), rel_tol: float = 1e-6, abs_tol: float = 1e-6):
+    """Verify TreeDB and PostgreSQL return identical rows (within float tolerance for float_cols)."""
+    assert len(pg_rows) > 0, f"hybrid {qname} returned empty PostgreSQL result set"
+    assert len(pg_rows) == len(tdb_rows), f"hybrid {qname} row count mismatch: pg={len(pg_rows)} tdb={len(tdb_rows)}"
+    for r_idx, (pg_row, tdb_row) in enumerate(zip(pg_rows, tdb_rows)):
+        assert len(pg_row) == len(tdb_row), f"hybrid {qname} row {r_idx} col count mismatch: pg={len(pg_row)} tdb={len(tdb_row)}"
+        for c_idx, (pv, tv) in enumerate(zip(pg_row, tdb_row)):
+            if pv is None or tv is None:
+                assert pv is None and tv is None, f"hybrid {qname} row {r_idx} col {c_idx} NULL mismatch: pg={pv!r} tdb={tv!r}"
+                continue
+            ps = pv.decode() if isinstance(pv, (bytes, bytearray)) else str(pv)
+            ts = tv.decode() if isinstance(tv, (bytes, bytearray)) else str(tv)
+            if c_idx in float_cols:
+                pf, tf = float(ps), float(ts)
+                assert math.isfinite(pf) and math.isfinite(tf), f"hybrid {qname} row {r_idx} col {c_idx} non-finite: pg={pf} tdb={tf}"
+                assert math.isclose(pf, tf, rel_tol=rel_tol, abs_tol=abs_tol), (
+                    f"hybrid {qname} row {r_idx} col {c_idx} float mismatch: pg={pf} tdb={tf}"
+                )
+            else:
+                assert ps == ts, f"hybrid {qname} row {r_idx} col {c_idx} value mismatch: pg={ps!r} tdb={ts!r}"
+
+
+def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int,
+                         m: int, ef_c: int, ef_s: int, rerank: int,
+                         codecs: list, metric: str = "cosine", vector_rep: str = "",
+                         reset_tdb_cmd: str = ""):
+    """Run pgvector once and benchmark each TreeDB quantized codec in its own isolated backend."""
+    if len(codecs) > 1 and not reset_tdb_cmd:
+        raise ValueError(
+            "--codec-sweep with multiple codecs requires --reset-tdb-cmd to isolate "
+            "<tdb_dir>/collections per codec, or invoke --codec-sweep with a single codec "
+            "against a fresh backend directory"
+        )
+    pg_opclass, pg_op, tdb_metric = METRIC_SPEC[metric]
+    eff_rep = vector_rep if metric == "cosine" else ""
+    print(f"\n=== Matrix 3C Codec Pareto Sweep: {n_rows:,} x {dims}D metric={metric} codecs={','.join(codecs)} rep={eff_rep or 'legacy'} ===", flush=True)
+    vecs, cats, centers = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
+    queries = gen_queries(centers, dims, n_queries=n_queries, seed=999)
+    truth_unf = [exact_topk(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
+    truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric=metric) for q in queries]
+
+    c = Connection(dsn)
+    try:
+        c.query("CREATE EXTENSION IF NOT EXISTS vector")
+        c.query("CREATE EXTENSION IF NOT EXISTS treedb_ipc")
+        c.query("DO $$ BEGIN CREATE SERVER tdb FOREIGN DATA WRAPPER treedb_ipc; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
+
+        pg_tbl = f"pgv_cs_{n_rows}_{dims}"
+        c.query(f"DROP TABLE IF EXISTS {pg_tbl}")
+        c.query(f"CREATE TABLE {pg_tbl} (id bigint PRIMARY KEY, cat text NOT NULL, emb vector({dims}) NOT NULL)")
+        batch = 5000
+        t0 = time.perf_counter()
+        for s_off in range(0, n_rows, batch):
+            lines = [f"{i+1}\t{cats[i]}\t[{','.join(f'{x:.5f}' for x in vecs[i])}]\n" for i in range(s_off, min(s_off + batch, n_rows))]
+            copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
+        pg_load_s = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        c.query(f"CREATE INDEX {pg_tbl}_hnsw ON {pg_tbl} USING hnsw (emb {pg_opclass}) WITH (m = {m}, ef_construction = {ef_c})")
+        c.query(f"CREATE INDEX {pg_tbl}_cat ON {pg_tbl} (cat)")
+        c.query(f"VACUUM ANALYZE {pg_tbl}")
+        pg_build_s = time.perf_counter() - t1
+        _, _, sz_rows = c.query(f"SELECT pg_total_relation_size('{pg_tbl}'::regclass)")
+        pg_disk_mib = int(sz_rows[0][0]) / (1024 * 1024)
+
+        pg_sql_unf = [f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} ORDER BY d LIMIT 10" for q in queries]
+        pg_sql_flt = [f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
+        pg_unf = run_queries_1c(c, pg_sql_unf, truth_unf, (f"SET hnsw.ef_search = {ef_s}",))
+        pg_unf.update(run_queries_4c(dsn, pg_sql_unf, (f"SET hnsw.ef_search = {ef_s}",)))
+        pg_flt = run_queries_1c(c, pg_sql_flt, truth_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order"))
+        pg_flt.update(run_queries_4c(dsn, pg_sql_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order")))
+        print(
+            f"  pgvector HNSW           | build={pg_build_s:.2f}s disk={pg_disk_mib:.1f} MiB | "
+            f"UNF p50={pg_unf['p50_ms']}ms ({pg_unf['qps_4c']} 4c, rec={pg_unf['recall_avg']}) | "
+            f"FLT10% p50={pg_flt['p50_ms']}ms ({pg_flt['qps_4c']} 4c, rec={pg_flt['recall_avg']})",
+            flush=True,
+        )
+
+        codec_results = {}
+        for codec in codecs:
+            if reset_tdb_cmd:
+                c.close()
+                subprocess.run(reset_tdb_cmd, shell=True, check=True)
+                c = Connection(dsn)
+            if (tdb_dir / "collections").exists():
+                raise RuntimeError(
+                    f"refusing to measure codec {codec!r} into non-empty backend directory "
+                    f"{tdb_dir / 'collections'}; pass --reset-tdb-cmd or start from a clean --tdb-dir"
+                )
+            tdb_tbl = f"tdb_cs_{codec.replace('-', '_')}_{n_rows}_{dims}"
+            tdb_store = f"cs_{codec[:10]}_{n_rows}_{dims}_{secrets.token_hex(3)}"
+            c.query(f"DROP FOREIGN TABLE IF EXISTS {tdb_tbl}")
+            rep_opt = f", vector_representation '{eff_rep}'" if eff_rep else ""
+            c.query(
+                f"CREATE FOREIGN TABLE {tdb_tbl} (id bigint NOT NULL, cat text NOT NULL, emb float4[] NOT NULL) "
+                f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'vector', pk 'id', indexes 'cat', "
+                f"vector_col 'emb', vector_dim '{dims}', metric '{tdb_metric}', "
+                f"vector_m '{m}', vector_ef_construction '{ef_c}', "
+                f"vector_quant '{codec}', vector_rerank_candidates '{rerank}'{rep_opt})"
+            )
+            t0 = time.perf_counter()
+            for s_off in range(0, n_rows, batch):
+                lines = [f"{i+1}\t{cats[i]}\t{{{','.join(f'{x:.5f}' for x in vecs[i])}}}\n" for i in range(s_off, min(s_off + batch, n_rows))]
+                copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
+            tdb_load_s = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
+            tdb_build_s = time.perf_counter() - t1
+            disk_bd = wal_excl_breakdown(tdb_dir)
+            tdb_disk_mib = disk_bd["total_bytes"] / (1024 * 1024)
+
+            tdb_sql_unf = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} ORDER BY d LIMIT 10" for q in queries]
+            tdb_sql_flt = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
+
+            modes = {}
+            for mode_name, setup in [
+                ("rerank", ("SET treedb_ipc.vector_query_mode = 'quantized_rerank'", f"SET treedb_ipc.vector_quant_index = '{codec}'", f"SET treedb_ipc.vector_rerank_candidates = {rerank}")),
+                ("q_only", ("SET treedb_ipc.vector_query_mode = 'quantized_only'", f"SET treedb_ipc.vector_quant_index = '{codec}'")),
+            ]:
+                u = run_queries_1c(c, tdb_sql_unf, truth_unf, setup)
+                u.update(run_queries_4c(dsn, tdb_sql_unf, setup))
+                fl = run_queries_1c(c, tdb_sql_flt, truth_flt, setup)
+                fl.update(run_queries_4c(dsn, tdb_sql_flt, setup))
+                modes[mode_name] = {"unfiltered": u, "filtered_10pct": fl}
+                print(
+                    f"  TreeDB {codec:19s} ({mode_name:6s}) | build={tdb_build_s:.2f}s disk={tdb_disk_mib:.1f} MiB | "
+                    f"UNF p50={u['p50_ms']}ms ({u['qps_4c']} 4c, rec={u['recall_avg']}) | "
+                    f"FLT10% p50={fl['p50_ms']}ms ({fl['qps_4c']} 4c, rec={fl['recall_avg']})",
+                    flush=True,
+                )
+            codec_results[codec] = {
+                "load_s": round(tdb_load_s, 3),
+                "build_s": round(tdb_build_s, 3),
+                "disk_mib": round(tdb_disk_mib, 2),
+                "disk_breakdown": disk_bd,
+                "modes": modes,
+            }
+
+        return {
+            "kind": "codec_sweep",
+            "rows": n_rows,
+            "dims": dims,
+            "metric": metric,
+            "vector_representation": eff_rep,
+            "pgvector": {"load_s": round(pg_load_s, 3), "build_s": round(pg_build_s, 3), "disk_mib": round(pg_disk_mib, 2), "unfiltered": pg_unf, "filtered_10pct": pg_flt},
+            "treedb_codecs": codec_results,
+        }
+    finally:
+        c.close()
+
+
+def run_hybrid_bench(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int, ef_c: int, ef_s: int, rerank: int):
+    """Unified single-table engine='hybrid' showcase: OLTP + columnar GROUP BY + filtered vector ANN vs PG 17 + pgvector."""
+    print(f"\n=== Unified Hybrid Showcase: {n_rows:,} x {dims}D (OLTP + Columnar + Vector on ONE table) ===", flush=True)
+    vecs, cats, centers = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
+    queries = gen_queries(centers, dims, n_queries=n_queries, seed=999)
+    truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric="cosine") for q in queries]
+
+    def med_ms(conn, sql, reps=30, warmup=5):
+        for _ in range(warmup):
+            conn.query(sql)
+        lats = []
+        rows_out = None
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            _, _, rows_out = conn.query(sql)
+            lats.append((time.perf_counter() - t0) * 1000.0)
+        lats.sort()
+        return round(statistics.median(lats), 3), rows_out
+
+    c = Connection(dsn)
+    try:
+        c.query("CREATE EXTENSION IF NOT EXISTS vector")
+        c.query("CREATE EXTENSION IF NOT EXISTS treedb_ipc")
+        c.query("DO $$ BEGIN CREATE SERVER tdb FOREIGN DATA WRAPPER treedb_ipc; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
+
+        pg_tbl = f"pg_hyb_{n_rows}_{dims}"
+        tdb_tbl = f"tdb_hyb_{n_rows}_{dims}"
+        tdb_store = f"hyb_{n_rows}_{dims}_{secrets.token_hex(3)}"
+        c.query(f"DROP TABLE IF EXISTS {pg_tbl}")
+        c.query(f"DROP FOREIGN TABLE IF EXISTS {tdb_tbl}")
+
+        c.query(f"CREATE TABLE {pg_tbl} (id bigint PRIMARY KEY, cat text NOT NULL, f8 double precision, i8 bigint, flag boolean, emb vector({dims}) NOT NULL)")
+        c.query(
+            f"CREATE FOREIGN TABLE {tdb_tbl} (id bigint NOT NULL, cat text NOT NULL, f8 double precision, i8 bigint, flag boolean, emb float4[] NOT NULL) "
+            f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'hybrid', pk 'id', indexes 'cat', columns 'cat,f8,i8,flag', "
+            f"vector_col 'emb', vector_dim '{dims}', metric 'cosine', vector_m '{m}', vector_ef_construction '{ef_c}', "
+            f"vector_quant 'scalar_u8', vector_rerank_candidates '{rerank}')"
+        )
+
+        batch = 5000
+        for s_off in range(0, n_rows, batch):
+            pg_lines, tdb_lines = [], []
+            for i in range(s_off, min(s_off + batch, n_rows)):
+                f8 = round((i % 1000) * 0.25 + 1.5, 4)
+                fl = "t" if (i % 3) != 0 else "f"
+                vec_str = ",".join(f"{x:.5f}" for x in vecs[i])
+                pg_lines.append(f"{i+1}\t{cats[i]}\t{f8}\t{i}\t{fl}\t[{vec_str}]\n")
+                tdb_lines.append(f"{i+1}\t{cats[i]}\t{f8}\t{i}\t{fl}\t{{{vec_str}}}\n")
+            copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(pg_lines).encode())
+            copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(tdb_lines).encode())
+
+        c.query(f"CREATE INDEX {pg_tbl}_cat_id ON {pg_tbl} (cat, id)")
+        c.query(f"CREATE INDEX {pg_tbl}_hnsw ON {pg_tbl} USING hnsw (emb vector_cosine_ops) WITH (m = {m}, ef_construction = {ef_c})")
+        c.query(f"VACUUM ANALYZE {pg_tbl}")
+        c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
+
+        half = n_rows // 2
+        pk_target = min(12345, max(1, n_rows // 4))
+        sql_res = {}
+        for qname, tmpl, float_cols in [
+            ("pk_point", f"SELECT id, cat, f8 FROM {{tbl}} WHERE id = {pk_target}", (2,)),
+            ("sec_idx_limit100", "SELECT id, cat, f8 FROM {tbl} WHERE cat = 'c0' ORDER BY id ASC LIMIT 100", (2,)),
+            ("count_star", "SELECT COUNT(*) FROM {tbl}", ()),
+            ("grp_float8_sum_min_max", "SELECT cat, COUNT(*), SUM(f8), MIN(f8), MAX(f8) FROM {tbl} GROUP BY cat ORDER BY cat", (2, 3, 4)),
+            ("flt_grp_float8_sum_bool", f"SELECT cat, COUNT(*), SUM(f8) FROM {{tbl}} WHERE i8 >= {half} AND flag = true GROUP BY cat ORDER BY cat", (2,)),
+        ]:
+            pg_ms, pg_rows = med_ms(c, tmpl.replace("{tbl}", pg_tbl))
+            tdb_ms, tdb_rows = med_ms(c, tmpl.replace("{tbl}", tdb_tbl))
+            assert_rows_equal(qname, pg_rows, tdb_rows, float_cols=float_cols)
+            ratio = round(pg_ms / tdb_ms, 2) if tdb_ms > 0 else 0.0
+            sql_res[qname] = {"treedb_hybrid_ms": tdb_ms, "pg_ms": pg_ms, "speedup_vs_pg": ratio}
+            print(f"  HYBRID {qname:24s} | TreeDB={tdb_ms:6.3f} ms | PG={pg_ms:6.3f} ms | {ratio:.2f}x", flush=True)
+
+        pg_sql_flt = [f"SELECT id, emb <=> '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
+        tdb_sql_flt = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], 'cosine') AS d FROM {tdb_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
+        pg_vec = run_queries_1c(c, pg_sql_flt, truth_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order"))
+        pg_vec.update(run_queries_4c(dsn, pg_sql_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order")))
+        tdb_setup = ("SET treedb_ipc.vector_query_mode = 'quantized_rerank'", "SET treedb_ipc.vector_quant_index = 'scalar_u8'", f"SET treedb_ipc.vector_rerank_candidates = {rerank}")
+        tdb_vec = run_queries_1c(c, tdb_sql_flt, truth_flt, tdb_setup)
+        tdb_vec.update(run_queries_4c(dsn, tdb_sql_flt, tdb_setup))
+        print(
+            f"  HYBRID vec_flt10%               | TreeDB={tdb_vec['p50_ms']}ms ({tdb_vec['qps_4c']} 4c, rec={tdb_vec['recall_avg']}) | "
+            f"PG={pg_vec['p50_ms']}ms ({pg_vec['qps_4c']} 4c, rec={pg_vec['recall_avg']})",
+            flush=True,
+        )
+        return {
+            "kind": "hybrid_showcase",
+            "rows": n_rows,
+            "dims": dims,
+            "sql": sql_res,
+            "vector_filtered_10pct": {"treedb_hybrid": tdb_vec, "pgvector": pg_vec},
+        }
+    finally:
+        c.close()
+
 def main():
     ap = argparse.ArgumentParser(description="TreeDB engine='vector' vs pgvector 0.8.x HNSW Matrix 3C benchmark")
     ap.add_argument("--dsn", required=True, help="libpq DSN for PostgreSQL 17 with pgvector + treedb_ipc")
@@ -468,6 +733,9 @@ def main():
     ap.add_argument("--vector-quant", default="scalar_u8", help="TreeDB vector_quant option")
     ap.add_argument("--vector-representation", default="", help="TreeDB vector_representation option (e.g. cosine_normalized_f32_v1)")
     ap.add_argument("--live-writes", type=int, default=0, help="Insert N post-rebuild vectors without rebuilding and verify online delta recall")
+    ap.add_argument("--codec-sweep", default="", help="Comma-separated codecs for isolated Pareto sweep (e.g. scalar_u8,fp8_e4m3,sq4,rabitq_1bit_fastscan)")
+    ap.add_argument("--reset-tdb-cmd", default="", help="Shell command to stop treedb-ipc, wipe --tdb-dir, and start a fresh owner before each codec in --codec-sweep")
+    ap.add_argument("--hybrid-bench", default="", help="Run unified single-table engine='hybrid' showcase (e.g. 50000x128)")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
@@ -483,15 +751,32 @@ def main():
 
     metrics = [m.strip().lower() for m in args.metrics.split(",") if m.strip()]
     results = []
-    for metric in metrics:
-        for n_rows, dims in cases:
-            res = run_case(
-                args.dsn, Path(args.tdb_dir), n_rows, dims, n_q,
-                args.m, args.ef_construction, args.ef_search, args.rerank,
-                metric=metric, vector_quant=args.vector_quant,
-                vector_rep=args.vector_representation, live_writes=args.live_writes,
-            )
-            results.append(res)
+    if args.codec_sweep:
+        sweep_codecs = [c.strip() for c in args.codec_sweep.split(",") if c.strip()]
+        for metric in metrics:
+            for n_rows, dims in cases:
+                results.append(run_codec_sweep_case(
+                    args.dsn, Path(args.tdb_dir), n_rows, dims, n_q,
+                    args.m, args.ef_construction, args.ef_search, args.rerank,
+                    codecs=sweep_codecs, metric=metric, vector_rep=args.vector_representation,
+                    reset_tdb_cmd=args.reset_tdb_cmd,
+                ))
+    elif args.hybrid_bench:
+        hr, hd = args.hybrid_bench.strip().lower().split("x")
+        results.append(run_hybrid_bench(
+            args.dsn, Path(args.tdb_dir), int(hr), int(hd), n_q,
+            args.m, args.ef_construction, args.ef_search, args.rerank,
+        ))
+    else:
+        for metric in metrics:
+            for n_rows, dims in cases:
+                res = run_case(
+                    args.dsn, Path(args.tdb_dir), n_rows, dims, n_q,
+                    args.m, args.ef_construction, args.ef_search, args.rerank,
+                    metric=metric, vector_quant=args.vector_quant,
+                    vector_rep=args.vector_representation, live_writes=args.live_writes,
+                )
+                results.append(res)
 
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(results, indent=2) + "\n")
