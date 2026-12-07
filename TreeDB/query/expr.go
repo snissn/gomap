@@ -2346,19 +2346,37 @@ func scalarRoundOrTrunc(f float64, digits int64, fn func(float64) float64) float
 	if math.IsNaN(f) || math.IsInf(f, 0) || digits == 0 {
 		return fn(f)
 	}
-	if digits > 308 {
+	// Smallest positive float64 subnormal is ~4.94e-324; beyond 325 decimal places
+	// every representable float64 is already exact.
+	if digits > 325 {
 		return f
 	}
-	if digits < -308 {
+	if digits < -309 {
 		return 0
 	}
 	if digits > 0 {
-		pow := math.Pow(10, float64(digits))
-		scaled := f * pow
-		if math.IsInf(scaled, 0) {
+		if digits <= 308 {
+			pow := math.Pow(10, float64(digits))
+			scaled := f * pow
+			if math.IsInf(scaled, 0) {
+				return f
+			}
+			return fn(scaled) / pow
+		}
+		// Staged scaling for subnormal precision (309..325) so 10^digits never overflows.
+		d1 := digits / 2
+		d2 := digits - d1
+		p1 := math.Pow(10, float64(d1))
+		p2 := math.Pow(10, float64(d2))
+		s1 := f * p1
+		if math.IsInf(s1, 0) {
 			return f
 		}
-		return fn(scaled) / pow
+		s2 := s1 * p2
+		if math.IsInf(s2, 0) {
+			return f
+		}
+		return (fn(s2) / p2) / p1
 	}
 	pow := math.Pow(10, float64(-digits))
 	return fn(f/pow) * pow
@@ -3146,14 +3164,43 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		if len(from) == 0 {
 			return scalarStringResult(s, arena)
 		}
-		if len(to) > len(from) {
-			count := strings.Count(s, from)
-			delta := len(to) - len(from)
-			if count > 0 && count > (maxScalarStringBytes-len(s))/delta {
-				return Value{}, fmt.Errorf("replace result exceeds maximum length of %d bytes", maxScalarStringBytes)
-			}
+		count := strings.Count(s, from)
+		if count == 0 {
+			return scalarStringResult(s, arena)
 		}
-		return scalarStringResult(strings.ReplaceAll(s, from, to), arena)
+		delta := len(to) - len(from)
+		if delta > 0 && count > (maxScalarStringBytes-len(s))/delta {
+			return Value{}, fmt.Errorf("replace result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		outLen := len(s) + count*delta
+		if outLen > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("replace result length %d exceeds maximum %d bytes", outLen, maxScalarStringBytes)
+		}
+		if outLen == 0 {
+			return StringBytesValue(nil), nil
+		}
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(outLen)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, outLen)
+		}
+		off := 0
+		start := 0
+		for {
+			idx := strings.Index(s[start:], from)
+			if idx < 0 {
+				off += copy(dst[off:], s[start:])
+				break
+			}
+			off += copy(dst[off:], s[start:start+idx])
+			off += copy(dst[off:], to)
+			start += idx + len(from)
+		}
+		return StringBytesValue(dst[:off]), nil
 
 	case fnStrpos:
 		if len(ce.args) != 2 {
@@ -3272,23 +3319,62 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		if !ok {
 			return NullValue(), nil
 		}
-		var b strings.Builder
-		b.Grow(len(s))
+		if len(s) == 0 {
+			return StringBytesValue(nil), nil
+		}
+		// Pass 1: compute exact output byte length and enforce 10 MiB cap before allocating.
+		totalBytes := 0
 		inWord := false
 		for _, r := range s {
+			var tr rune
 			if unicode.IsLetter(r) || unicode.IsDigit(r) {
 				if !inWord {
-					b.WriteRune(unicode.ToUpper(r))
+					tr = unicode.ToUpper(r)
 					inWord = true
 				} else {
-					b.WriteRune(unicode.ToLower(r))
+					tr = unicode.ToLower(r)
 				}
 			} else {
-				b.WriteRune(r)
+				tr = r
 				inWord = false
 			}
+			n := utf8.RuneLen(tr)
+			if n < 0 {
+				n = utf8.RuneLen(utf8.RuneError)
+			}
+			if n > maxScalarStringBytes-totalBytes {
+				return Value{}, fmt.Errorf("initcap result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			totalBytes += n
 		}
-		return scalarStringResult(b.String(), arena)
+		// Pass 2: reserve exact output buffer in arena and encode directly.
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(totalBytes)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, totalBytes)
+		}
+		off := 0
+		inWord = false
+		for _, r := range s {
+			var tr rune
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				if !inWord {
+					tr = unicode.ToUpper(r)
+					inWord = true
+				} else {
+					tr = unicode.ToLower(r)
+				}
+			} else {
+				tr = r
+				inWord = false
+			}
+			off += utf8.EncodeRune(dst[off:], tr)
+		}
+		return StringBytesValue(dst[:off]), nil
 
 	case fnBTrim, fnLTrim, fnRTrim:
 		if len(ce.args) < 1 || len(ce.args) > 2 {

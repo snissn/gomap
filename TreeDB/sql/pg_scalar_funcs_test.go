@@ -805,3 +805,50 @@ func TestPGScalarFuncs_CodexRound7MathPrecisionAndOverflow(t *testing.T) {
 		t.Fatalf("degrees(1e306): got %v, want finite ~5.729577951308232e307", gotF)
 	}
 }
+
+func TestPGScalarFuncs_CodexRound8InitcapBoundAndSubnormalRounding(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P2 4819824585: Subnormal float64 round() and trunc() with digits > 308.
+	var gotF float64
+	if err := db.QueryRow(`SELECT round(1.234e-309, 310)`).Scan(&gotF); err != nil {
+		t.Fatalf("round(1.234e-309, 310): %v", err)
+	}
+	if math.Abs(gotF-1.2e-309) > 1e-320 {
+		t.Fatalf("round(1.234e-309, 310): got %g, want 1.2e-309", gotF)
+	}
+	if err := db.QueryRow(`SELECT trunc(1.234e-309, 310)`).Scan(&gotF); err != nil {
+		t.Fatalf("trunc(1.234e-309, 310): %v", err)
+	}
+	if math.Abs(gotF-1.2e-309) > 1e-320 {
+		t.Fatalf("trunc(1.234e-309, 310): got %g, want 1.2e-309", gotF)
+	}
+
+	// 2. P2 4819824580: INITCAP rejects oversized inputs before allocating and enforces arena budget.
+	oversized := strings.Repeat("a", (10<<20)+16)
+	arena := query.NewByteArena(1 << 20)
+	resolve := func(string) int { return -1 }
+	ce, err := query.CompileExpr(query.Call("initcap", query.Lit(query.StringValue(oversized))), resolve, nil)
+	if err != nil {
+		t.Fatalf("compile initcap: %v", err)
+	}
+	if _, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL); err == nil {
+		t.Fatalf("expected error for oversized initcap, got nil")
+	}
+	if arena.AllocatedBytes() != 0 {
+		t.Fatalf("oversized initcap allocated %d arena bytes, want 0", arena.AllocatedBytes())
+	}
+
+	// Arena cap enforcement for 2 MiB input inside 1 MiB arena.
+	medium := strings.Repeat("a", 2<<20)
+	ceMed, err := query.CompileExpr(query.Call("initcap", query.Lit(query.StringValue(medium))), resolve, nil)
+	if err != nil {
+		t.Fatalf("compile medium initcap: %v", err)
+	}
+	if _, err := ceMed.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL); err == nil {
+		t.Fatalf("expected arena budget error for 2 MiB initcap in 1 MiB arena, got nil")
+	}
+}
