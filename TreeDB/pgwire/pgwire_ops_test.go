@@ -329,4 +329,31 @@ func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
 		expectMsg(t, c, respCommandComplete)
 		expectMsg(t, c, respReadyForQuery)
 	})
+
+	t.Run("derived_table_cross_join_empty_schemaless_star", func(t *testing.T) {
+		if res := c.simpleQuery(`CREATE TABLE emptydocs_join_star ENGINE = document`); res.err != nil {
+			t.Fatalf("create schemaless table: %v", res.err)
+		}
+
+		c.writeParse("derived_join_empty_doc", `SELECT * FROM (SELECT 1 AS a) l CROSS JOIN emptydocs_join_star`, nil)
+		c.writeBind("", "derived_join_empty_doc", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 2 ||
+			cols[0].Name != "a" || cols[0].OID != OIDInt8 ||
+			cols[1].Name != "_id" || cols[1].OID != OIDText {
+			t.Fatalf("derived join empty schemaless star RowDescription got %+v, want [(a, OIDInt8), (_id, OIDText)]", cols)
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
 }

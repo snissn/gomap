@@ -2435,9 +2435,10 @@ func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uin
 		return jCols
 	}
 	if j.Table != "" {
+		// loadCollectionToMemTable hides _doc from extended star expansion for
+		// schemaless collections, exposing _id (plus any runtime document fields).
 		return []colDesc{
 			{Name: "_id", OID: OIDText},
-			{Name: "_doc", OID: OIDJSON},
 		}
 	}
 	return nil
