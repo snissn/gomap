@@ -1183,3 +1183,49 @@ func TestPGWave3_CodexRound11Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound12Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Shortest whole-match selection for mixed quantifiers (#4822578019).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('abbb', 'a+?b+')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('abbb', 'a+?b+') err: %v", err)
+	}
+	if mGot != `["ab"]` {
+		t.Fatalf("regexp_matches('abbb', 'a+?b+') = %q, want [\"ab\"]", mGot)
+	}
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr('abbb', 'a+?b+', 1, 1, 1)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('abbb', 'a+?b+', 1, 1, 1) err: %v", err)
+	}
+	if pos != 3 {
+		t.Fatalf("regexp_instr('abbb', 'a+?b+', 1, 1, 1) = %d, want 3", pos)
+	}
+
+	// 2. Exclude newlines from negated bracket classes in newline-sensitive modes ('n'/'m'/'p') (#4822578030).
+	if err := db.QueryRow(`SELECT regexp_instr($1, 'a[^x]b', 1, 1, 0, 'n')`, "a\nb").Scan(&pos); err != nil || pos != 0 {
+		t.Fatalf("regexp_instr('a\\nb', 'a[^x]b', 'n') = (%d, %v), want 0", pos, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_instr($1, 'a[^x]b', 1, 1, 0, 'p')`, "a\nb").Scan(&pos); err != nil || pos != 0 {
+		t.Fatalf("regexp_instr('a\\nb', 'a[^x]b', 'p') = (%d, %v), want 0", pos, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_instr($1, 'a[^x]b')`, "a\nb").Scan(&pos); err != nil || pos != 1 {
+		t.Fatalf("regexp_instr('a\\nb', 'a[^x]b') default = (%d, %v), want 1", pos, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_instr($1, 'a[^x]b', 1, 1, 0, 'n')`, "ayb").Scan(&pos); err != nil || pos != 1 {
+		t.Fatalf("regexp_instr('ayb', 'a[^x]b', 'n') = (%d, %v), want 1", pos, err)
+	}
+
+	// 3. Allow NaN in precision-constrained numeric types while still rejecting Infinity (#4822578041).
+	var valid bool
+	if err := db.QueryRow(`SELECT pg_input_is_valid('NaN', 'numeric(10,2)')`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("pg_input_is_valid('NaN', 'numeric(10,2)') = (%v, %v), want true", valid, err)
+	}
+	if err := db.QueryRow(`SELECT pg_input_is_valid('Infinity', 'numeric(10,2)')`).Scan(&valid); err != nil || valid {
+		t.Fatalf("pg_input_is_valid('Infinity', 'numeric(10,2)') = (%v, %v), want false", valid, err)
+	}
+}

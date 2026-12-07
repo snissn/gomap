@@ -244,8 +244,20 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 	if trimmed == "" {
 		return false
 	}
-	if strings.EqualFold(trimmed, "nan") ||
-		strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "+infinity") || strings.EqualFold(trimmed, "-infinity") ||
+	if strings.EqualFold(trimmed, "nan") {
+		if len(mods) > 0 {
+			prec := mods[0]
+			scale := 0
+			if len(mods) == 2 {
+				scale = mods[1]
+			}
+			if prec < 1 || prec > 1000 || scale < -1000 || scale > 1000 {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "+infinity") || strings.EqualFold(trimmed, "-infinity") ||
 		strings.EqualFold(trimmed, "inf") || strings.EqualFold(trimmed, "+inf") || strings.EqualFold(trimmed, "-inf") {
 		return len(mods) == 0
 	}
@@ -2527,10 +2539,32 @@ func pgASTIsGreedy(re *syntax.Regexp) (greedy bool, decided bool) {
 	}
 }
 
+func pgMakeAllQuantifiersNonGreedy(pat string) string {
+	ast, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil || ast == nil {
+		return pat
+	}
+	var walk func(n *syntax.Regexp)
+	walk = func(n *syntax.Regexp) {
+		if n == nil {
+			return
+		}
+		switch n.Op {
+		case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+			n.Flags |= syntax.NonGreedy
+		}
+		for _, sub := range n.Sub {
+			walk(sub)
+		}
+	}
+	walk(ast)
+	return ast.String()
+}
+
 // compileCachedLongestRegexp compiles pat with PostgreSQL match selection:
 // calling re.Longest() before caching when the pattern is whole-RE greedy
-// (including alternations) while preserving non-greedy selection for patterns
-// whose first quantified atom is non-greedy.
+// (including alternations) and enforcing shortest whole-match selection
+// across all quantifiers when the pattern is whole-RE non-greedy.
 func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, error) {
 	pgLongestRegexpCache.mu.RLock()
 	entry, ok := pgLongestRegexpCache.m[pat]
@@ -2539,11 +2573,16 @@ func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, er
 		return entry.re, entry.mode, nil
 	}
 	ownedPat := strings.Clone(pat)
-	re, err := regexp.Compile(ownedPat)
+	greedy := pgRegexpIsGreedy(ownedPat)
+	compilePat := ownedPat
+	if !greedy {
+		compilePat = pgMakeAllQuantifiersNonGreedy(ownedPat)
+	}
+	re, err := regexp.Compile(compilePat)
 	if err != nil {
 		return nil, regexpModeAnchored, err
 	}
-	if pgRegexpIsGreedy(ownedPat) {
+	if greedy {
 		re.Longest()
 	}
 	mode := classifyRegexpMode(ownedPat)
@@ -2556,6 +2595,72 @@ func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, er
 	pgLongestRegexpCache.m[ownedPat] = cachedRegexp{re: re, mode: mode}
 	pgLongestRegexpCache.mu.Unlock()
 	return re, mode, nil
+}
+
+// pgExcludeNewlineFromNegatedClasses inserts \n into every negated bracket
+// expression [^...] in pat for PostgreSQL newline-sensitive modes ('n'/'m'/'p').
+func pgExcludeNewlineFromNegatedClasses(pat string) string {
+	if !strings.Contains(pat, "[^") {
+		return pat
+	}
+	out := make([]byte, 0, len(pat)+8)
+	for i := 0; i < len(pat); {
+		if pat[i] == '\\' && i+1 < len(pat) {
+			out = append(out, pat[i], pat[i+1])
+			i += 2
+			continue
+		}
+		if pat[i] == '[' {
+			out = append(out, '[')
+			i++
+			negated := false
+			if i < len(pat) && pat[i] == '^' {
+				negated = true
+				out = append(out, '^')
+				i++
+			}
+			// A leading ']' right after '[' or '[^' is literal in bracket expressions.
+			if i < len(pat) && pat[i] == ']' {
+				out = append(out, ']')
+				i++
+			}
+			if negated {
+				out = append(out, '\\', 'n')
+			}
+			for i < len(pat) {
+				if pat[i] == '\\' && i+1 < len(pat) {
+					out = append(out, pat[i], pat[i+1])
+					i += 2
+					continue
+				}
+				// Preserve POSIX character classes like [:alpha:] inside bracket expressions.
+				if pat[i] == '[' && i+1 < len(pat) && pat[i+1] == ':' {
+					out = append(out, '[', ':')
+					i += 2
+					for i < len(pat) {
+						if pat[i] == ':' && i+1 < len(pat) && pat[i+1] == ']' {
+							out = append(out, ':', ']')
+							i += 2
+							break
+						}
+						out = append(out, pat[i])
+						i++
+					}
+					continue
+				}
+				c := pat[i]
+				out = append(out, c)
+				i++
+				if c == ']' {
+					break
+				}
+			}
+			continue
+		}
+		out = append(out, pat[i])
+		i++
+	}
+	return string(out)
 }
 
 func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPat string, global bool, err error) {
@@ -2597,6 +2702,9 @@ func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPa
 		default:
 			return "", false, fmt.Errorf("invalid regular expression option: %q", flags[i])
 		}
+	}
+	if !dotAll {
+		pattern = pgExcludeNewlineFromNegatedClasses(pattern)
 	}
 	if !caseInsensitive && !multiLine && !dotAll {
 		return pattern, global, nil
