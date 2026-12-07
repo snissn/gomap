@@ -1055,6 +1055,10 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 		return nil, vErr
 	}
 	if !found {
+		// 4. Check virtual pg_catalog / information_schema metadata views.
+		if isVirtualCatalogTable(name) {
+			return ec.loadVirtualCatalogMemTable(name, alias)
+		}
 		return nil, err
 	}
 	if ec.visitedViews[name] {

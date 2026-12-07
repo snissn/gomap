@@ -1413,6 +1413,10 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err != nil {
 		return nil, err
 	}
+	if resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) && !sel.HasExtended &&
+		(sel.Join == nil || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) && len(sel.ExtraJoins) == 0 {
+		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+	}
 	if sel.HasExtended || sel.From.Name == "" {
 		if isPureLiteralSelect(sel) {
 			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
