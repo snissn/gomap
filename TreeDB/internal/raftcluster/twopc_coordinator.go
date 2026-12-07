@@ -612,16 +612,18 @@ type Shard2PCParticipant struct {
 	logFile *os.File
 	closed  bool
 
-	nextLSN          uint64
-	nextToken        uint64
-	locks            map[string]string
-	preparedColCount map[string]int
-	uniqueLocks      map[string]string
-	ordinaryKeyLocks map[string]int
-	ordinaryColLocks map[string]int
-	prepared         map[string]*shardPreparedTxn
-	committed        map[string]uint64
-	aborted          map[string]struct{}
+	nextLSN                uint64
+	nextToken              uint64
+	locks                  map[string]string
+	preparedColCount       map[string]int
+	uniqueLocks            map[string]string
+	preparedUniqueColCount map[string]int
+	ordinaryKeyLocks       map[string]int
+	ordinaryColLocks       map[string]int
+	ordinaryColInFlight    map[string]int
+	prepared               map[string]*shardPreparedTxn
+	committed              map[string]uint64
+	aborted                map[string]struct{}
 }
 
 // NewShard2PCParticipant constructs a new in-memory per-shard 2PC participant.
@@ -633,22 +635,24 @@ func NewShard2PCParticipant(opts Shard2PCParticipantOptions) *Shard2PCParticipan
 		nowFn = time.Now
 	}
 	return &Shard2PCParticipant{
-		groupID:          opts.GroupID,
-		manager:          opts.Manager,
-		managerFn:        opts.ManagerFn,
-		commitFn:         opts.CommitFn,
-		termFn:           opts.TermFn,
-		isLeaderFn:       opts.IsLeaderFn,
-		now:              nowFn,
-		logPath:          opts.PrepareLogPath,
-		locks:            make(map[string]string),
-		preparedColCount: make(map[string]int),
-		uniqueLocks:      make(map[string]string),
-		ordinaryKeyLocks: make(map[string]int),
-		ordinaryColLocks: make(map[string]int),
-		prepared:         make(map[string]*shardPreparedTxn),
-		committed:        make(map[string]uint64),
-		aborted:          make(map[string]struct{}),
+		groupID:                opts.GroupID,
+		manager:                opts.Manager,
+		managerFn:              opts.ManagerFn,
+		commitFn:               opts.CommitFn,
+		termFn:                 opts.TermFn,
+		isLeaderFn:             opts.IsLeaderFn,
+		now:                    nowFn,
+		logPath:                opts.PrepareLogPath,
+		locks:                  make(map[string]string),
+		preparedColCount:       make(map[string]int),
+		uniqueLocks:            make(map[string]string),
+		preparedUniqueColCount: make(map[string]int),
+		ordinaryKeyLocks:       make(map[string]int),
+		ordinaryColLocks:       make(map[string]int),
+		ordinaryColInFlight:    make(map[string]int),
+		prepared:               make(map[string]*shardPreparedTxn),
+		committed:              make(map[string]uint64),
+		aborted:                make(map[string]struct{}),
 	}
 }
 
@@ -684,6 +688,12 @@ func (p *Shard2PCParticipant) releasePreparedLocksLocked(txnID string, prep *sha
 	for _, ukey := range prep.uniqueLockKeys {
 		if p.uniqueLocks[ukey] == txnID {
 			delete(p.uniqueLocks, ukey)
+			col := uniqueLockKeyCollection(ukey)
+			if p.preparedUniqueColCount[col] <= 1 {
+				delete(p.preparedUniqueColCount, col)
+			} else {
+				p.preparedUniqueColCount[col]--
+			}
 		}
 	}
 }
@@ -737,6 +747,7 @@ func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticip
 				uk := string(ukBytes)
 				uniqueLockKeys = append(uniqueLockKeys, uk)
 				p.uniqueLocks[uk] = rec.TxnID
+				p.preparedUniqueColCount[uniqueLockKeyCollection(uk)]++
 			}
 			p.prepared[rec.TxnID] = &shardPreparedTxn{
 				receipt:        rec.Receipt,
@@ -829,11 +840,20 @@ func (p *Shard2PCParticipant) AcquireOrdinaryMutationGuard(collection string, do
 		return nil, ErrTwoPCStoreClosed
 	}
 
+	// If any prepared transaction holds unique-key reservations on collection,
+	// conservatively reject ordinary mutations on collection until the prepared
+	// transaction commits or aborts so an ordinary write with a different _id
+	// cannot violate a prepared unique-index reservation.
+	if p.preparedUniqueColCount[collection] > 0 {
+		return nil, fmt.Errorf("%w: collection %q has active prepared unique-index reservations", collections.ErrTxnConflict, collection)
+	}
+
 	if len(docIDs) == 0 {
 		if p.preparedColCount[collection] > 0 {
 			return nil, fmt.Errorf("%w: collection %q has active prepared 2PC locks", collections.ErrTxnConflict, collection)
 		}
 		p.ordinaryColLocks[collection]++
+		p.ordinaryColInFlight[collection]++
 		var once sync.Once
 		return func() {
 			once.Do(func() {
@@ -842,6 +862,11 @@ func (p *Shard2PCParticipant) AcquireOrdinaryMutationGuard(collection string, do
 					delete(p.ordinaryColLocks, collection)
 				} else {
 					p.ordinaryColLocks[collection]--
+				}
+				if p.ordinaryColInFlight[collection] <= 1 {
+					delete(p.ordinaryColInFlight, collection)
+				} else {
+					p.ordinaryColInFlight[collection]--
 				}
 				p.mu.Unlock()
 			})
@@ -863,6 +888,7 @@ func (p *Shard2PCParticipant) AcquireOrdinaryMutationGuard(collection string, do
 	for _, k := range uniqueKeys {
 		p.ordinaryKeyLocks[k]++
 	}
+	p.ordinaryColInFlight[collection]++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -873,6 +899,11 @@ func (p *Shard2PCParticipant) AcquireOrdinaryMutationGuard(collection string, do
 				} else {
 					p.ordinaryKeyLocks[k]--
 				}
+			}
+			if p.ordinaryColInFlight[collection] <= 1 {
+				delete(p.ordinaryColInFlight, collection)
+			} else {
+				p.ordinaryColInFlight[collection]--
 			}
 			p.mu.Unlock()
 		})
@@ -1077,6 +1108,7 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 	}
 	for _, ukey := range uniqueLockKeys {
 		p.uniqueLocks[ukey] = txnID
+		p.preparedUniqueColCount[uniqueLockKeyCollection(ukey)]++
 	}
 	p.prepared[txnID] = &shardPreparedTxn{
 		receipt:        receipt,
@@ -1089,39 +1121,21 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 	return receipt, nil
 }
 
+func uniqueLockKeyCollection(ukey string) string {
+	if idx := strings.IndexByte(ukey, 0); idx >= 0 {
+		return ukey[:idx]
+	}
+	return ukey
+}
+
 func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, mgr *collections.CollectionManager, writes []Shard2PCWrite) ([]string, error) {
 	if mgr == nil || len(writes) == 0 {
 		return nil, nil
 	}
 
-	// Group final logical state per (collection, docID) in this batch so
-	// multiple writes to the same document in one transaction validate against
-	// the document's final state and deletions free their prior unique values.
-	type finalDocState struct {
-		colName string
-		docID   []byte
-		deleted bool
-		doc     []byte
-	}
-	order := make([]string, 0, len(writes))
-	byKey := make(map[string]*finalDocState, len(writes))
 	touchedCols := make(map[string]struct{}, 4)
 	for _, w := range writes {
 		touchedCols[w.Collection] = struct{}{}
-		k := shard2PCLockKey(w.Collection, w.DocumentID)
-		st, ok := byKey[k]
-		if !ok {
-			st = &finalDocState{colName: w.Collection, docID: w.DocumentID}
-			byKey[k] = st
-			order = append(order, k)
-		}
-		if w.Op == Shard2PCWriteDelete {
-			st.deleted = true
-			st.doc = nil
-		} else {
-			st.deleted = false
-			st.doc = w.Document
-		}
 	}
 
 	// Load unique index definitions for touched collections.
@@ -1147,6 +1161,12 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 			}
 		}
 		if len(uniqueIdxs) > 0 {
+			// Reject Prepare while any ordinary mutation is in-flight on a
+			// unique-indexed collection so unique-key validation cannot race
+			// with an uncommitted ordinary write.
+			if p.ordinaryColInFlight[colName] > 0 {
+				return nil, fmt.Errorf("%w: collection %q has in-flight ordinary mutation", collections.ErrTxnConflict, colName)
+			}
 			colMetas[colName] = &colUniqueMeta{
 				col:    col,
 				format: meta.Options.DocumentFormat,
@@ -1158,63 +1178,93 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 		return nil, nil
 	}
 
-	// Track which unique keys are claimed by which docID within this batch.
-	batchClaims := make(map[string][]byte)
-	uniqueLockKeys := make([]string, 0, len(order))
+	// Validate sequentially in EXACT Phase-2 execution order (step 0 .. len-1)
+	// so Phase-1 never accepts an operation sequence (such as an in-place
+	// unique value swap without an intermediate delete/rename) that sequential
+	// Phase-2 Raft apply would reject with ErrUniqueIndexConflict.
+	type seqDocState struct {
+		exists     bool
+		doc        []byte
+		heldUnique []string
+	}
+	docStates := make(map[string]*seqDocState, len(writes))
+	activeClaims := make(map[string][]byte) // ukey -> current docID holding it from steps 0..i-1
+	reservedSet := make(map[string]struct{}, len(writes))
+	uniqueLockKeys := make([]string, 0, len(writes))
 
-	for _, k := range order {
-		st := byKey[k]
-		if st.deleted {
-			continue
-		}
-		cm := colMetas[st.colName]
+	for _, w := range writes {
+		cm := colMetas[w.Collection]
 		if cm == nil {
 			continue
 		}
+		k := shard2PCLockKey(w.Collection, w.DocumentID)
+		st := docStates[k]
+
+		// Clear prior in-batch unique claims held by this docID before applying step i.
+		if st != nil {
+			for _, oldUK := range st.heldUnique {
+				if holder, ok := activeClaims[oldUK]; ok && bytes.Equal(holder, w.DocumentID) {
+					delete(activeClaims, oldUK)
+				}
+			}
+			st.heldUnique = nil
+		}
+
+		if w.Op == Shard2PCWriteDelete {
+			if st == nil {
+				st = &seqDocState{}
+				docStates[k] = st
+			}
+			st.exists = false
+			st.doc = nil
+			continue
+		}
+
+		newHeld := make([]string, 0, len(cm.unique))
 		for _, idx := range cm.unique {
 			fields := uniqueIndexFieldNames(idx)
 			if len(fields) == 0 {
 				continue
 			}
-			vals, present, err := extractDocumentIndexFields(cm.format, st.doc, fields)
+			vals, present, err := extractDocumentIndexFields(cm.format, w.Document, fields)
 			if err != nil {
 				return nil, err
 			}
 			if !present && idx.Sparse {
 				continue
 			}
-			ukey := formatUniqueIndexLockKey(st.colName, idx.Name, vals)
+			ukey := formatUniqueIndexLockKey(w.Collection, idx.Name, vals)
 
-			// 1. Within-batch duplicate across distinct docIDs.
-			if prevID, dup := batchClaims[ukey]; dup && !bytes.Equal(prevID, st.docID) {
+			// 1. Conflict against another docID currently holding ukey from steps 0..i-1.
+			if prevID, dup := activeClaims[ukey]; dup && !bytes.Equal(prevID, w.DocumentID) {
 				return nil, fmt.Errorf("%w: duplicate unique index %q in batch", collections.ErrUniqueIndexConflict, idx.Name)
 			}
 
-			// 2. Concurrent prepared transaction unique-key reservation.
+			// 2. Conflict against a concurrent prepared transaction'''s unique-key reservation.
 			if owner, locked := p.uniqueLocks[ukey]; locked && owner != txnID {
 				return nil, fmt.Errorf("%w: unique index %q locked by prepared txn %s", collections.ErrUniqueIndexConflict, idx.Name, owner)
 			}
 
-			// 3. Live committed secondary index lookup (single-field unique index).
+			// 3. Conflict against live committed secondary index (accounting ONLY for
+			//    deletes/updates that ALREADY executed in steps 0..i-1).
 			if len(fields) == 1 && present && vals[0] != nil {
 				existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, vals[0], 2)
 				if lookupErr != nil {
 					return nil, lookupErr
 				}
 				for _, eid := range existingIDs {
-					if bytes.Equal(eid, st.docID) {
+					if bytes.Equal(eid, w.DocumentID) {
 						continue
 					}
-					// If eid is deleted or updated to a different value in this same batch, no conflict.
-					if other, inBatch := byKey[shard2PCLockKey(st.colName, eid)]; inBatch {
-						if other.deleted {
+					if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, eid)]; alreadyTouched {
+						if !prior.exists {
 							continue
 						}
-						otherVals, otherPresent, _ := extractDocumentIndexFields(cm.format, other.doc, fields)
-						if !otherPresent && idx.Sparse {
+						priorVals, priorPresent, _ := extractDocumentIndexFields(cm.format, prior.doc, fields)
+						if !priorPresent && idx.Sparse {
 							continue
 						}
-						if formatUniqueIndexLockKey(st.colName, idx.Name, otherVals) != ukey {
+						if formatUniqueIndexLockKey(w.Collection, idx.Name, priorVals) != ukey {
 							continue
 						}
 					}
@@ -1222,11 +1272,23 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 				}
 			}
 
-			if _, seen := batchClaims[ukey]; !seen {
-				batchClaims[ukey] = st.docID
+			newHeld = append(newHeld, ukey)
+			if _, seen := reservedSet[ukey]; !seen {
+				reservedSet[ukey] = struct{}{}
 				uniqueLockKeys = append(uniqueLockKeys, ukey)
 			}
 		}
+
+		for _, ukey := range newHeld {
+			activeClaims[ukey] = w.DocumentID
+		}
+		if st == nil {
+			st = &seqDocState{}
+			docStates[k] = st
+		}
+		st.exists = true
+		st.doc = w.Document
+		st.heldUnique = newHeld
 	}
 	return uniqueLockKeys, nil
 }

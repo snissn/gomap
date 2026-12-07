@@ -960,3 +960,160 @@ func TestTwoPCShardParticipant_UniqueIndexConflictAtPrepare(t *testing.T) {
 		t.Fatalf("Commit txn-u-conc-2: %v", err)
 	}
 }
+
+func TestTwoPCShardParticipant_OrdinaryMutationBlockedByPreparedUniqueReservation(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.accounts_u",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_email_u",
+			Field:     "email",
+			ValueType: collections.IndexValueString,
+			Unique:    true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	// Prepare a 2PC insert of doc A with unique email "u@x.com".
+	if _, err := p.Prepare(ctx, "txn-u-res", 1, []Shard2PCWrite{{
+		Collection: "app.accounts_u",
+		DocumentID: []byte("docA"),
+		Document:   []byte(`{"_id":"docA","email":"u@x.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err != nil {
+		t.Fatalf("Prepare docA: %v", err)
+	}
+
+	// An ordinary mutation targeting a DIFFERENT _id ("docB") on the same
+	// unique-indexed collection MUST be rejected while docA's unique reservation is held.
+	if _, err := p.AcquireOrdinaryMutationGuard("app.accounts_u", [][]byte{[]byte("docB")}); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("ordinary mutation with different _id while unique reservation held: got %v, want ErrTxnConflict", err)
+	}
+
+	// Abort txn-u-res -> unique reservation is released and ordinary guard succeeds.
+	if err := p.Abort(ctx, "txn-u-res"); err != nil {
+		t.Fatalf("Abort txn-u-res: %v", err)
+	}
+	release, err := p.AcquireOrdinaryMutationGuard("app.accounts_u", [][]byte{[]byte("docB")})
+	if err != nil {
+		t.Fatalf("ordinary mutation guard after abort should succeed, got %v", err)
+	}
+
+	// While an ordinary mutation is in-flight on a unique-indexed collection,
+	// Prepare on that collection MUST fail with ErrTxnConflict so unique checks cannot race.
+	if _, err := p.Prepare(ctx, "txn-u-race", 1, []Shard2PCWrite{{
+		Collection: "app.accounts_u",
+		DocumentID: []byte("docC"),
+		Document:   []byte(`{"_id":"docC","email":"c@x.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrTxnConflict) {
+		release()
+		t.Fatalf("Prepare while ordinary mutation in-flight on unique-indexed col: got %v, want ErrTxnConflict", err)
+	}
+
+	// Releasing the ordinary guard allows Prepare to succeed cleanly.
+	release()
+	if _, err := p.Prepare(ctx, "txn-u-race", 1, []Shard2PCWrite{{
+		Collection: "app.accounts_u",
+		DocumentID: []byte("docC"),
+		Document:   []byte(`{"_id":"docC","email":"c@x.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err != nil {
+		t.Fatalf("Prepare after ordinary guard release should succeed, got %v", err)
+	}
+	if err := p.Abort(ctx, "txn-u-race"); err != nil {
+		t.Fatalf("cleanup Abort txn-u-race: %v", err)
+	}
+}
+
+func TestTwoPCShardParticipant_UniqueIndexInPlaceSwapFailsClosedAtPrepare(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.swap",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_email_swap",
+			Field:     "email",
+			ValueType: collections.IndexValueString,
+			Unique:    true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.swap")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("A"), []byte(`{"_id":"A","email":"a@x.com"}`)); err != nil {
+		t.Fatalf("seed A: %v", err)
+	}
+	if _, err := col.Insert([]byte("B"), []byte(`{"_id":"B","email":"b@x.com"}`)); err != nil {
+		t.Fatalf("seed B: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	// 1. Direct in-place unique swap [A->b, B->a] MUST fail closed at Phase-1 Prepare
+	//    because step 0 (A->b) collides with still-live B(b) under sequential Phase-2 apply.
+	if _, err := p.Prepare(ctx, "txn-swap-direct", 1, []Shard2PCWrite{
+		{
+			Collection: "app.swap",
+			DocumentID: []byte("A"),
+			Document:   []byte(`{"_id":"A","email":"b@x.com"}`),
+			Op:         Shard2PCWriteUpdate,
+		},
+		{
+			Collection: "app.swap",
+			DocumentID: []byte("B"),
+			Document:   []byte(`{"_id":"B","email":"a@x.com"}`),
+			Op:         Shard2PCWriteUpdate,
+		},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("direct in-place unique swap: got %v, want ErrUniqueIndexConflict", err)
+	}
+	if p.PreparedCount() != 0 || p.LockedKeyCount() != 0 {
+		t.Fatalf("expected 0 prepared/locks after rejected swap, got %d/%d", p.PreparedCount(), p.LockedKeyCount())
+	}
+
+	// 2. Valid sequential 3-step swap [A->tmp, B->a, A->b] succeeds in Phase-1 and commits cleanly!
+	rcpt, err := p.Prepare(ctx, "txn-swap-3step", 1, []Shard2PCWrite{
+		{
+			Collection: "app.swap",
+			DocumentID: []byte("A"),
+			Document:   []byte(`{"_id":"A","email":"tmp@x.com"}`),
+			Op:         Shard2PCWriteUpdate,
+		},
+		{
+			Collection: "app.swap",
+			DocumentID: []byte("B"),
+			Document:   []byte(`{"_id":"B","email":"a@x.com"}`),
+			Op:         Shard2PCWriteUpdate,
+		},
+		{
+			Collection: "app.swap",
+			DocumentID: []byte("A"),
+			Document:   []byte(`{"_id":"A","email":"b@x.com"}`),
+			Op:         Shard2PCWriteUpdate,
+		},
+	})
+	if err != nil {
+		t.Fatalf("valid 3-step sequential swap Prepare failed: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-swap-3step", rcpt.CommitToken); err != nil {
+		t.Fatalf("valid 3-step sequential swap Commit failed: %v", err)
+	}
+}

@@ -111,9 +111,9 @@ func openChaosRaftGroupCluster(t *testing.T, groupID string) *chaosRaftGroupClus
 		}
 		raftCfg := hraft.DefaultConfig()
 		raftCfg.LocalID = hraft.ServerID(id)
-		raftCfg.HeartbeatTimeout = 60 * time.Millisecond
-		raftCfg.ElectionTimeout = 60 * time.Millisecond
-		raftCfg.LeaderLeaseTimeout = 40 * time.Millisecond
+		raftCfg.HeartbeatTimeout = 150 * time.Millisecond
+		raftCfg.ElectionTimeout = 150 * time.Millisecond
+		raftCfg.LeaderLeaseTimeout = 100 * time.Millisecond
 		raftCfg.CommitTimeout = 10 * time.Millisecond
 		raftCfg.TrailingLogs = 32
 		raftCfg.LogOutput = io.Discard
