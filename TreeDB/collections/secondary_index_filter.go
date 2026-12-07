@@ -25,6 +25,7 @@ const (
 	IndexPartialOpLte    IndexPartialOp = "lte"
 	IndexPartialOpIn     IndexPartialOp = "in"
 	IndexPartialOpExists IndexPartialOp = "exists"
+	IndexPartialOpIsNull IndexPartialOp = "is_null"
 )
 
 // IndexPartialCondition is one scalar predicate on a dotted document field.
@@ -188,7 +189,7 @@ func normalizeIndexPartialFilter(filter *IndexPartialFilter) (*IndexPartialFilte
 				Op:     cond.Op,
 				Values: vals,
 			}
-		case IndexPartialOpExists:
+		case IndexPartialOpExists, IndexPartialOpIsNull:
 			if len(cond.Values) != 0 {
 				return nil, fmt.Errorf("partial_filter condition[%d] op %q does not accept values slice", i, cond.Op)
 			}
@@ -584,6 +585,10 @@ func (c compiledPartialCondition) matchesScalar(sv partialScalarValue, present b
 	if c.op == IndexPartialOpExists {
 		return present == c.value.b
 	}
+	if c.op == IndexPartialOpIsNull {
+		isNull := !present || sv.kind == partialScalarMissing || sv.kind == partialScalarNull
+		return isNull == c.value.b
+	}
 	if !present || sv.kind == partialScalarMissing || sv.kind == partialScalarNull {
 		if c.op == IndexPartialOpNe {
 			return true
@@ -643,7 +648,7 @@ func (f *compiledPartialFilter) matchesJSONObject(obj map[string]any) bool {
 		for _, elem := range vals {
 			sv, ok := toPartialScalar(elem)
 			if !ok {
-				if cond.op == IndexPartialOpNe {
+				if cond.op == IndexPartialOpNe || (cond.op == IndexPartialOpIsNull && !cond.value.b) {
 					matched = true
 					break
 				}
@@ -687,7 +692,7 @@ func (f *compiledPartialFilter) matchesBSON(raw bson.Raw) (bool, error) {
 			for _, elem := range vals {
 				sv, ok := bsonRawValueToPartialScalar(elem)
 				if !ok {
-					if cond.op == IndexPartialOpNe {
+					if cond.op == IndexPartialOpNe || (cond.op == IndexPartialOpIsNull && !cond.value.b) {
 						matched = true
 						break
 					}
@@ -795,7 +800,7 @@ func (f *compiledPartialFilter) matchesTemplateV1(root templateV1ObjectRef, reso
 		for _, elem := range vals {
 			sv, ok := toPartialScalar(elem)
 			if !ok {
-				if cond.op == IndexPartialOpNe {
+				if cond.op == IndexPartialOpNe || (cond.op == IndexPartialOpIsNull && !cond.value.b) {
 					matched = true
 					break
 				}
@@ -865,7 +870,7 @@ func (f *compiledPartialFilter) matchesProjectedSlots(slots []ProjectedScalar, f
 		}
 		sv, ok := projectedScalarToPartialScalar(ps)
 		if !ok {
-			if cond.op == IndexPartialOpNe {
+			if cond.op == IndexPartialOpNe || (cond.op == IndexPartialOpIsNull && !cond.value.b) {
 				continue
 			}
 			return false, false

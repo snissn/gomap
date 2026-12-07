@@ -1031,3 +1031,82 @@ func TestSQL_OnConflictPartialIndexAndOnConstraint_JSONAndRow(t *testing.T) {
 		})
 	}
 }
+
+func TestSQL_OnConflictPartialIndex_IsNullNeqAndTransitions(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		createSQL string
+		idCol     string
+	}{
+		{
+			name:      "json",
+			createSQL: `CREATE TABLE accounts WITH (document_format = 'json')`,
+			idCol:     "_id",
+		},
+		{
+			name:      "row",
+			createSQL: `CREATE TABLE accounts (id TEXT NOT NULL PRIMARY KEY, email TEXT NOT NULL, deleted_at TEXT, status TEXT, active BOOLEAN NOT NULL, v INT NOT NULL) ENGINE = row`,
+			idCol:     "id",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, cleanup := openNativeReturningTestDB(t)
+			defer cleanup()
+
+			if _, err := db.ExecContext(ctx, tc.createSQL); err != nil {
+				t.Fatalf("CREATE TABLE accounts: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_email_live ON accounts (email) WHERE deleted_at IS NULL`); err != nil {
+				t.Fatalf("CREATE UNIQUE INDEX idx_email_live: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_email_non_deleted ON accounts (email) WHERE status != 'deleted'`); err != nil {
+				t.Fatalf("CREATE UNIQUE INDEX idx_email_non_deleted: %v", err)
+			}
+
+			// 1. Soft-delete IS NULL partial unique index works on explicit NULL (both json and ENGINE=row).
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('a1', 'a@x.com', NULL, 'active', true, 10)`, tc.idCol)); err != nil {
+				t.Fatalf("seed a1: %v", err)
+			}
+			var retV int64
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('a2', 'a@x.com', NULL, 'active', true, 20) ON CONFLICT (email) WHERE deleted_at IS NULL DO UPDATE SET v = accounts.v + EXCLUDED.v RETURNING v`,
+				tc.idCol,
+			)).Scan(&retV); err != nil || retV != 30 {
+				t.Fatalf("IS NULL partial index ON CONFLICT DO UPDATE: v=%d err=%v, want 30", retV, err)
+			}
+			// Non-NULL deleted_at is excluded from idx_email_live; status='deleted' excluded from idx_email_non_deleted.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('a3', 'a@x.com', '2026-01-01', 'deleted', false, 1)`, tc.idCol)); err != nil {
+				t.Fatalf("insert soft-deleted duplicate email: %v", err)
+			}
+
+			// 2. SQL three-valued logic: status = NULL does NOT match `WHERE status != 'deleted'`.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('b1', 'b@x.com', '2026-01-01', NULL, false, 1)`, tc.idCol)); err != nil {
+				t.Fatalf("insert b1 (status=NULL): %v", err)
+			}
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('b2', 'b@x.com', '2026-01-02', NULL, false, 2)`, tc.idCol)); err != nil {
+				t.Fatalf("insert b2 (status=NULL duplicate email must succeed under SQL != semantics): %v", err)
+			}
+
+			// 3. Quoted ON CONSTRAINT identifier + DO UPDATE moving row out of partial index.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(
+				`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('a4', 'a@x.com', NULL, 'active', true, 99) ON CONFLICT ON CONSTRAINT "idx_email_live" DO UPDATE SET deleted_at = '2026-02-01', status = 'deleted'`,
+				tc.idCol,
+			)); err != nil {
+				t.Fatalf("quoted ON CONSTRAINT DO UPDATE moving out of partial index: %v", err)
+			}
+			// Now a@x.com has no live (deleted_at IS NULL) row, so a fresh live insert succeeds!
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('a5', 'a@x.com', NULL, 'active', true, 50)`, tc.idCol)); err != nil {
+				t.Fatalf("fresh live insert after transition out of partial index: %v", err)
+			}
+
+			// 4. Fail-closed checks: ON CONSTRAINT ... WHERE ... and OR in CREATE INDEX WHERE.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO accounts (%s, email, deleted_at, status, active, v) VALUES ('x1', 'x@x.com', NULL, 'active', true, 1) ON CONFLICT ON CONSTRAINT idx_email_live WHERE deleted_at IS NULL DO NOTHING`, tc.idCol)); err == nil {
+				t.Fatalf("expected syntax error for ON CONFLICT ON CONSTRAINT ... WHERE ...")
+			}
+			if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_bad_or ON accounts (email) WHERE active = true OR v > 0`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("CREATE INDEX WHERE with OR err = %v, want ErrUnsupportedSQL", err)
+			}
+		})
+	}
+}

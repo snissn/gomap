@@ -181,6 +181,13 @@ func collectPartialFilterConditions(expr Expr, table string, schema *collections
 			if !ok {
 				return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
 			}
+			if op == collections.IndexPartialOpNe {
+				*out = append(*out, collections.IndexPartialCondition{
+					Field: field,
+					Op:    collections.IndexPartialOpIsNull,
+					Value: false,
+				})
+			}
 			*out = append(*out, collections.IndexPartialCondition{
 				Field: field,
 				Op:    op,
@@ -197,9 +204,17 @@ func collectPartialFilterConditions(expr Expr, table string, schema *collections
 			if !ok {
 				return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
 			}
+			flipped := flipPartialOp(op)
+			if flipped == collections.IndexPartialOpNe {
+				*out = append(*out, collections.IndexPartialCondition{
+					Field: field,
+					Op:    collections.IndexPartialOpIsNull,
+					Value: false,
+				})
+			}
 			*out = append(*out, collections.IndexPartialCondition{
 				Field: field,
-				Op:    flipPartialOp(op),
+				Op:    flipped,
 				Value: val,
 			})
 			return nil
@@ -254,8 +269,8 @@ func collectPartialFilterConditions(expr Expr, table string, schema *collections
 			}
 			*out = append(*out, collections.IndexPartialCondition{
 				Field: field,
-				Op:    collections.IndexPartialOpExists,
-				Value: true,
+				Op:    collections.IndexPartialOpIsNull,
+				Value: false,
 			})
 			return nil
 		case query.OpIsNull:
@@ -269,8 +284,8 @@ func collectPartialFilterConditions(expr Expr, table string, schema *collections
 			}
 			*out = append(*out, collections.IndexPartialCondition{
 				Field: field,
-				Op:    collections.IndexPartialOpExists,
-				Value: false,
+				Op:    collections.IndexPartialOpIsNull,
+				Value: true,
 			})
 			return nil
 		default:
@@ -605,7 +620,7 @@ func partialScalarValuesEqual(a, b any) bool {
 		case int64:
 			return va == vb
 		case float64:
-			return !math.IsNaN(vb) && !math.IsInf(vb, 0) && math.Trunc(vb) == vb && float64(va) == vb
+			return !math.IsNaN(vb) && !math.IsInf(vb, 0) && math.Trunc(vb) == vb && vb >= -9223372036854775808.0 && vb < 9223372036854775808.0 && int64(vb) == va
 		default:
 			return false
 		}
@@ -614,7 +629,7 @@ func partialScalarValuesEqual(a, b any) bool {
 		case float64:
 			return !math.IsNaN(va) && !math.IsNaN(vb) && va == vb
 		case int64:
-			return !math.IsNaN(va) && !math.IsInf(va, 0) && math.Trunc(va) == va && va == float64(vb)
+			return !math.IsNaN(va) && !math.IsInf(va, 0) && math.Trunc(va) == va && va >= -9223372036854775808.0 && va < 9223372036854775808.0 && int64(va) == vb
 		default:
 			return false
 		}
