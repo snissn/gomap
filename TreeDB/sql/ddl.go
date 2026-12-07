@@ -1430,6 +1430,7 @@ const maxExactFloat64Int64 int64 = 1 << 53
 const maxExactFloat64Uint64 uint64 = 1 << 53
 const ctasTypeMixed = "__MIXED__"
 const ctasTypeByteaArray = "__BYTEA_ARRAY__"
+const ctasBSONSourceKey = "\x00bson_source"
 
 func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallbackType string) (string, bool) {
 	if colName == "_id" {
@@ -1913,6 +1914,10 @@ func inferCTASProjectionSchema(
 			return err
 		}
 		meta := col.Meta()
+		isBSONSource := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat) == collections.DocumentFormatBSON
+		if isBSONSource {
+			sourceTypes[ctasBSONSourceKey] = "1"
+		}
 		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 			sCols := make([]string, len(meta.Options.RowSchema.Columns))
 			sTypes := make([]string, len(meta.Options.RowSchema.Columns))
@@ -1939,7 +1944,11 @@ func inferCTASProjectionSchema(
 		if decl := DeclaredSchemaColumns(meta); len(decl) > 0 {
 			sTypes := make([]string, len(decl))
 			for i, d := range decl {
-				sTypes[i] = typedByName[d]
+				t := typedByName[d]
+				if t == "" && isBSONSource && d != "_id" {
+					t = ctasTypeByteaArray
+				}
+				sTypes[i] = t
 			}
 			addSource(alias, name, ctasSourceSchema{cols: decl, types: sTypes})
 			return nil
@@ -2033,6 +2042,9 @@ func inferCTASExprType(
 		p := n.Path()
 		if t, ok := sourceTypes[p]; ok {
 			if t == "" {
+				if sourceTypes[ctasBSONSourceKey] != "" && p != "_id" {
+					return ctasTypeByteaArray
+				}
 				return ctasTypeMixed
 			}
 			return t
@@ -2041,8 +2053,11 @@ func inferCTASExprType(
 			return "TEXT"
 		}
 		// Untyped document fields and unresolved nested field paths (e.g. payload.n)
-		// have dynamic runtime types; preserve lossless document fallback instead of
-		// defaulting to TEXT or inheriting a top-level column with the same leaf name.
+		// have dynamic runtime types; preserve BSON storage when sourced from a
+		// BSON collection, or lossless document fallback otherwise.
+		if sourceTypes[ctasBSONSourceKey] != "" {
+			return ctasTypeByteaArray
+		}
 		return ctasTypeMixed
 	case *LiteralExpr:
 		switch n.Val.Kind {
@@ -2464,6 +2479,12 @@ func inferCTASArrayElemTypeAtDepth(
 			base = strings.TrimSuffix(base, "[]")
 		}
 		scalarType := normCastScalarToCTASName(base)
+		arrayType := "JSON"
+		mixedType := ctasTypeMixed
+		if scalarType == "BYTEA" {
+			arrayType = ctasTypeByteaArray
+			mixedType = ctasTypeByteaArray
+		}
 		// Runtime array casts strip all [] suffixes and preserve the input array's
 		// dimensionality, so infer shape from the cast operand rather than suffix count.
 		switch inner := n.Expr.(type) {
@@ -2471,20 +2492,20 @@ func inferCTASArrayElemTypeAtDepth(
 			_ = inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
 			hasNested, hasScalar := ctasArrayShapeAtDepth(inner, depth)
 			if hasNested && hasScalar {
-				return ctasTypeMixed
+				return mixedType
 			}
 			if hasNested {
-				return "JSON"
+				return arrayType
 			}
 			return scalarType
 		case *LiteralExpr:
 			if inner.Val.Kind == query.KindArray {
 				hasNested, hasScalar := ctasArrayShapeAtDepth(inner, depth)
 				if hasNested && hasScalar {
-					return ctasTypeMixed
+					return mixedType
 				}
 				if hasNested {
-					return "JSON"
+					return arrayType
 				}
 				return scalarType
 			}
@@ -2503,16 +2524,16 @@ func inferCTASArrayElemTypeAtDepth(
 					break
 				}
 				if dims > depth {
-					return "JSON"
+					return arrayType
 				}
 				if dims > 0 {
 					return scalarType
 				}
 			}
-			return ctasTypeMixed
+			return mixedType
 		default:
 			_ = inferCTASExprType(ctx, mgr, n.Expr, sourceTypes, params, cteSchemas, seenViews, errOut)
-			return ctasTypeMixed
+			return mixedType
 		}
 	case *ArrayExpr:
 		branchTypes := make([]string, 0, len(n.Elements))

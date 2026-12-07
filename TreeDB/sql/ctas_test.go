@@ -1291,4 +1291,52 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("cond_coalesce_cp n = %q, want 9007199254740993", gotNum)
 		}
 	})
+
+	t.Run("round25_codex_regressions", func(t *testing.T) {
+		// 4824422954: subscripting a 2D BYTEA array cast preserves BSON storage.
+		if _, err := db.Exec(`CREATE TABLE bytea_2d_cast_cp AS SELECT (ARRAY[['\xdeadbeef'::bytea]]::bytea[])[1] AS a WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS (ARRAY[[bytea]]::bytea[])[1] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bytea_2d_cast_cp SELECT (ARRAY[['\xdeadbeef'::bytea]]::bytea[])[1]`); err != nil {
+			t.Fatalf("INSERT (ARRAY[[bytea]]::bytea[])[1]: %v", err)
+		}
+		var got any
+		if err := db.QueryRow(`SELECT a[1] FROM bytea_2d_cast_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT a[1] FROM bytea_2d_cast_cp: %v", err)
+		}
+		gotBytes, ok := got.([]byte)
+		if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("bytea_2d_cast_cp a[1] = %T(%v), want []byte(deadbeef)", got, got)
+		}
+
+		// 4824422937: WITH NO DATA projection from a BSON-backed source preserves BSON binary values.
+		if _, err := db.Exec(`CREATE TABLE bson_src_nodata ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_src_nodata: %v", err)
+		}
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"bin": []byte{0xde, 0xad, 0xbe, 0xef},
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_src_nodata (_id, _doc) VALUES ('b1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_src_nodata: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_dst_nodata AS SELECT payload FROM bson_src_nodata WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS payload FROM bson_src_nodata WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_dst_nodata SELECT payload FROM bson_src_nodata`); err != nil {
+			t.Fatalf("INSERT payload into bson_dst_nodata: %v", err)
+		}
+		var binVal any
+		if err := db.QueryRow(`SELECT payload.bin FROM bson_dst_nodata`).Scan(&binVal); err != nil {
+			t.Fatalf("SELECT payload.bin FROM bson_dst_nodata: %v", err)
+		}
+		binBytes, ok := binVal.([]byte)
+		if !ok || !bytes.Equal(binBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("bson_dst_nodata payload.bin = %T(%v), want []byte(deadbeef)", binVal, binVal)
+		}
+	})
 }
