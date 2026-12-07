@@ -393,6 +393,117 @@ func TestTextV3LexiconBlocksPrefixAndRangeGETCounts(t *testing.T) {
 	}
 }
 
+func TestTextV3CoalescedLexiconScanReadAtCounts(t *testing.T) {
+	// Build a multi-hundred-block uncached lexicon (16,000 terms = 250 blocks of 64)
+	// so total lexicon size > 64 KiB (not cached in tail) and <= 4 MiB.
+	const numTerms = 16000
+	const numCategories = 20
+	w := NewTextV3Writer(TextV3WriterOptions{StorePositions: false})
+	toks := make([]TextToken, 0, numTerms)
+	for i := 0; i < numTerms; i++ {
+		toks = append(toks, TextToken{
+			Term:     fmt.Sprintf("cat_%02d_term_%05d", i%numCategories, i),
+			Position: i,
+		})
+	}
+	if err := w.AddTokens(0, toks); err != nil {
+		t.Fatalf("AddTokens: %v", err)
+	}
+	data := buildTextV3Bytes(t, w)
+
+	cra := &countingReaderAt{data: data}
+	r, err := OpenTextV3Reader(cra, int64(len(data)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+	if r.cachedLexicon != nil {
+		t.Fatalf("expected uncached lexicon for coalesced ReadAt test (lexiconLen=%d)", r.lexiconLen)
+	}
+	if len(r.lexBlocks) < 200 {
+		t.Fatalf("expected >= 200 lexicon blocks, got %d", len(r.lexBlocks))
+	}
+
+	// 1. ScanLexiconAll across 250 blocks must issue exactly 1 coalesced ReadAt.
+	cra.reads.Store(0)
+	var allCount int
+	var prev string
+	if err := r.ScanLexiconAll(func(ti TextV3TermInfo) (bool, error) {
+		if allCount > 0 && ti.Term <= prev {
+			t.Fatalf("unsorted lexicon: %q after %q", ti.Term, prev)
+		}
+		prev = ti.Term
+		allCount++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanLexiconAll: %v", err)
+	}
+	if allCount != numTerms {
+		t.Fatalf("ScanLexiconAll count=%d want %d", allCount, numTerms)
+	}
+	if reads := cra.reads.Load(); reads != 1 {
+		t.Fatalf("ScanLexiconAll across %d blocks issued %d ReadAt calls, want 1", len(r.lexBlocks), reads)
+	}
+
+	// 2. ScanLexiconPrefix over a multi-block prefix span (800 terms = ~13 blocks)
+	// must issue exactly 1 coalesced ReadAt.
+	cra.reads.Store(0)
+	var prefixCount int
+	if err := r.ScanLexiconPrefix("cat_07_", func(ti TextV3TermInfo) (bool, error) {
+		prefixCount++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanLexiconPrefix: %v", err)
+	}
+	if prefixCount != numTerms/numCategories {
+		t.Fatalf("ScanLexiconPrefix count=%d want %d", prefixCount, numTerms/numCategories)
+	}
+	if reads := cra.reads.Load(); reads != 1 {
+		t.Fatalf("ScanLexiconPrefix across multi-block span issued %d ReadAt calls, want 1", reads)
+	}
+
+	// 3. ScanLexiconPrefix before the first term issues 0 ReadAt calls.
+	cra.reads.Store(0)
+	var beforeCount int
+	if err := r.ScanLexiconPrefix("aaa_", func(TextV3TermInfo) (bool, error) {
+		beforeCount++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanLexiconPrefix(aaa_): %v", err)
+	}
+	if beforeCount != 0 || cra.reads.Load() != 0 {
+		t.Fatalf("before-first prefix count=%d reads=%d want 0,0", beforeCount, cra.reads.Load())
+	}
+
+	// 4. Multi-chunk coalescing with a smaller chunk limit stops cleanly on early exit.
+	cra.reads.Store(0)
+	var blocksVisited int
+	if err := r.scanLexiconBlockRange(0, len(r.lexBlocks), 16<<10, func(b int, blockBytes []byte) (bool, error) {
+		blocksVisited++
+		return blocksVisited < 5, nil
+	}); err != nil {
+		t.Fatalf("scanLexiconBlockRange early stop: %v", err)
+	}
+	if blocksVisited != 5 || cra.reads.Load() != 1 {
+		t.Fatalf("early-stop blocksVisited=%d reads=%d want 5,1", blocksVisited, cra.reads.Load())
+	}
+
+	// 5. Full scan with 16 KiB chunk limit splits into multiple chunks (far fewer than 250 blocks).
+	cra.reads.Store(0)
+	blocksVisited = 0
+	if err := r.scanLexiconBlockRange(0, len(r.lexBlocks), 16<<10, func(b int, blockBytes []byte) (bool, error) {
+		blocksVisited++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("scanLexiconBlockRange multi-chunk: %v", err)
+	}
+	if blocksVisited != len(r.lexBlocks) {
+		t.Fatalf("blocksVisited=%d want %d", blocksVisited, len(r.lexBlocks))
+	}
+	if reads := cra.reads.Load(); reads <= 1 || reads >= int64(len(r.lexBlocks)/4) {
+		t.Fatalf("multi-chunk reads=%d want >1 and << %d", reads, len(r.lexBlocks))
+	}
+}
+
 func TestTextV3SmallAssetZeroRangeGETLookup(t *testing.T) {
 	w := NewTextV3Writer(TextV3WriterOptions{Analyzer: TextAnalyzerSplitByNonAlpha})
 	for i := uint32(0); i < 10; i++ {

@@ -13,14 +13,15 @@ import (
 )
 
 const (
-	textV3FormatVersion        uint32 = 1
-	textV3FlagHasPositions     uint32 = 1 << 0
-	textV3FlagMask             uint32 = textV3FlagHasPositions
-	textV3HeaderSize                  = 16
-	textV3TrailerSize                 = 24
-	textV3LexiconBlockSize            = 64
-	textV3PostingBlockMetaSize        = 9
-	textV3InitialTailReadBytes        = 64 << 10
+	textV3FormatVersion         uint32 = 1
+	textV3FlagHasPositions      uint32 = 1 << 0
+	textV3FlagMask              uint32 = textV3FlagHasPositions
+	textV3HeaderSize                   = 16
+	textV3TrailerSize                  = 24
+	textV3LexiconBlockSize             = 64
+	textV3PostingBlockMetaSize         = 9
+	textV3InitialTailReadBytes         = 64 << 10
+	textV3LexiconScanChunkBytes        = 4 << 20
 )
 
 var (
@@ -784,6 +785,8 @@ func (r *TextV3Reader) LookupTerm(term string) (TextV3TermInfo, bool, error) {
 }
 
 // ScanLexiconPrefix invokes fn in sorted order for every term starting with prefix.
+// Contiguous matching lexicon blocks are fetched in coalesced chunks (up to 4 MiB
+// per ReadAt) rather than one ReadAt per lexicon block.
 func (r *TextV3Reader) ScanLexiconPrefix(prefix string, fn func(TextV3TermInfo) (bool, error)) error {
 	if r == nil || fn == nil {
 		return nil
@@ -795,24 +798,28 @@ func (r *TextV3Reader) ScanLexiconPrefix(prefix string, fn func(TextV3TermInfo) 
 		return r.ScanLexiconAll(fn)
 	}
 
-	// Start at the last block whose firstTerm <= prefix (or block 0 if all firstTerms > prefix).
+	// Start at the last block whose firstTerm <= prefix (or block 0 if block 0
+	// already starts with prefix).
 	startBlock := sort.Search(len(r.lexBlocks), func(i int) bool {
 		return r.lexBlocks[i].firstTerm > prefix
 	}) - 1
 	if startBlock < 0 {
+		if !strings.HasPrefix(r.lexBlocks[0].firstTerm, prefix) && r.lexBlocks[0].firstTerm > prefix {
+			return nil
+		}
 		startBlock = 0
 	}
 
-	for b := startBlock; b < len(r.lexBlocks); b++ {
-		if b > startBlock && !strings.HasPrefix(r.lexBlocks[b].firstTerm, prefix) && r.lexBlocks[b].firstTerm > prefix {
-			break
-		}
-		blockBytes, err := r.readLexiconBlockBytes(b)
-		if err != nil {
-			return err
-		}
+	// End at the first block after startBlock whose firstTerm is strictly past
+	// the prefix range.
+	endBlock := startBlock + 1 + sort.Search(len(r.lexBlocks)-(startBlock+1), func(i int) bool {
+		ft := r.lexBlocks[startBlock+1+i].firstTerm
+		return ft > prefix && !strings.HasPrefix(ft, prefix)
+	})
+
+	return r.scanLexiconBlockRange(startBlock, endBlock, textV3LexiconScanChunkBytes, func(b int, blockBytes []byte) (bool, error) {
 		stop := false
-		err = r.decodeLexiconBlock(blockBytes, r.lexBlocks[b].termCount, func(info TextV3TermInfo) (bool, error) {
+		err := r.decodeLexiconBlock(blockBytes, r.lexBlocks[b].termCount, func(info TextV3TermInfo) (bool, error) {
 			if info.Term < prefix {
 				return true, nil
 			}
@@ -831,27 +838,22 @@ func (r *TextV3Reader) ScanLexiconPrefix(prefix string, fn func(TextV3TermInfo) 
 			return true, nil
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
-		if stop {
-			break
-		}
-	}
-	return nil
+		return !stop, nil
+	})
 }
 
 // ScanLexiconAll invokes fn in sorted order for every term in the lexicon.
+// Contiguous lexicon blocks are fetched in coalesced chunks (up to 4 MiB per
+// ReadAt) rather than one ReadAt per lexicon block.
 func (r *TextV3Reader) ScanLexiconAll(fn func(TextV3TermInfo) (bool, error)) error {
 	if r == nil || fn == nil || len(r.lexBlocks) == 0 {
 		return nil
 	}
-	for b := 0; b < len(r.lexBlocks); b++ {
-		blockBytes, err := r.readLexiconBlockBytes(b)
-		if err != nil {
-			return err
-		}
+	return r.scanLexiconBlockRange(0, len(r.lexBlocks), textV3LexiconScanChunkBytes, func(b int, blockBytes []byte) (bool, error) {
 		stop := false
-		err = r.decodeLexiconBlock(blockBytes, r.lexBlocks[b].termCount, func(info TextV3TermInfo) (bool, error) {
+		err := r.decodeLexiconBlock(blockBytes, r.lexBlocks[b].termCount, func(info TextV3TermInfo) (bool, error) {
 			cont, cbErr := fn(info)
 			if cbErr != nil {
 				return false, cbErr
@@ -863,11 +865,70 @@ func (r *TextV3Reader) ScanLexiconAll(fn func(TextV3TermInfo) (bool, error)) err
 			return true, nil
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
-		if stop {
-			break
+		return !stop, nil
+	})
+}
+
+func (r *TextV3Reader) scanLexiconBlockRange(startBlock, endBlock int, chunkLimit uint64, onBlock func(blockIdx int, blockBytes []byte) (bool, error)) error {
+	if startBlock < 0 || endBlock > len(r.lexBlocks) || startBlock >= endBlock {
+		return nil
+	}
+	if r.cachedLexicon != nil {
+		for b := startBlock; b < endBlock; b++ {
+			lm := r.lexBlocks[b]
+			cont, err := onBlock(b, r.cachedLexicon[lm.blockOff:lm.blockOff+uint64(lm.blockLen)])
+			if err != nil {
+				return err
+			}
+			if !cont {
+				return nil
+			}
 		}
+		return nil
+	}
+
+	var chunkBuf []byte
+	for b := startBlock; b < endBlock; {
+		batchStartOff := r.lexBlocks[b].blockOff
+		batchEndOff := batchStartOff + uint64(r.lexBlocks[b].blockLen)
+		batchEnd := b + 1
+		for batchEnd < endBlock {
+			next := r.lexBlocks[batchEnd]
+			if next.blockOff != batchEndOff {
+				break
+			}
+			nextEndOff := next.blockOff + uint64(next.blockLen)
+			if chunkLimit > 0 && nextEndOff-batchStartOff > chunkLimit {
+				break
+			}
+			batchEndOff = nextEndOff
+			batchEnd++
+		}
+
+		spanLen := int(batchEndOff - batchStartOff)
+		if cap(chunkBuf) < spanLen {
+			chunkBuf = make([]byte, spanLen)
+		} else {
+			chunkBuf = chunkBuf[:spanLen]
+		}
+		if err := readFullAt(r.ra, chunkBuf, int64(r.lexiconOff+batchStartOff)); err != nil {
+			return fmt.Errorf("%w: read lexicon blocks [%d,%d): %v", ErrTextV3Corrupt, b, batchEnd, err)
+		}
+
+		for k := b; k < batchEnd; k++ {
+			lm := r.lexBlocks[k]
+			rel := int(lm.blockOff - batchStartOff)
+			cont, err := onBlock(k, chunkBuf[rel:rel+int(lm.blockLen)])
+			if err != nil {
+				return err
+			}
+			if !cont {
+				return nil
+			}
+		}
+		b = batchEnd
 	}
 	return nil
 }
