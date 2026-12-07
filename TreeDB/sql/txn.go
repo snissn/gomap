@@ -20,6 +20,18 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+var (
+	// ErrNoActiveTransaction is returned when a savepoint control statement
+	// (SAVEPOINT, ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT) is executed outside
+	// an active transaction (PostgreSQL SQLSTATE 25P01).
+	ErrNoActiveTransaction = errors.New("treedb/sql: no active transaction")
+
+	// ErrSavepointNotFound is returned when ROLLBACK TO SAVEPOINT or RELEASE
+	// SAVEPOINT references a savepoint name that does not exist (PostgreSQL
+	// SQLSTATE 3B001).
+	ErrSavepointNotFound = collections.ErrSavepointNotFound
+)
+
 type sqlTxnControlKind uint8
 
 const (
@@ -27,6 +39,9 @@ const (
 	sqlTxnControlBegin
 	sqlTxnControlCommit
 	sqlTxnControlRollback
+	sqlTxnControlSavepoint
+	sqlTxnControlRollbackToSavepoint
+	sqlTxnControlReleaseSavepoint
 )
 
 // matchSQLTxnControl checks whether queryStr is a standalone SQL transaction
@@ -232,6 +247,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
 		c.stagedTemplateJSON = nil
+		c.savepoints = nil
 	}
 }
 
@@ -242,6 +258,7 @@ func (c *sqlConn) abortActiveTx() error {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
 		c.stagedTemplateJSON = nil
+		c.savepoints = nil
 		return nil
 	}
 	tx := c.activeTx
@@ -249,7 +266,220 @@ func (c *sqlConn) abortActiveTx() error {
 	c.inReadOnlyTx = false
 	c.txManagedByDriver = false
 	c.stagedTemplateJSON = nil
+	c.savepoints = nil
 	return tx.Abort()
+}
+
+func cloneStagedTemplateJSON(src map[string]map[string][]byte) map[string]map[string][]byte {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]map[string][]byte, len(src))
+	for tbl, docs := range src {
+		if len(docs) == 0 {
+			continue
+		}
+		clonedDocs := make(map[string][]byte, len(docs))
+		for k, v := range docs {
+			clonedDocs[k] = v
+		}
+		dst[tbl] = clonedDocs
+	}
+	if len(dst) == 0 {
+		return nil
+	}
+	return dst
+}
+
+// ParseSavepointName extracts and normalizes a SQL savepoint identifier token.
+// Unquoted identifiers are case-folded to lowercase per PostgreSQL semantics;
+// quoted identifiers preserve exact case with doubled quote escapes unescaped.
+func ParseSavepointName(tok Token) (string, error) {
+	switch tok.Kind {
+	case TokQuotedIdent:
+		name := tok.Raw
+		if tok.Quote == '"' {
+			name = strings.ReplaceAll(name, `""`, `"`)
+		} else if tok.Quote == '`' {
+			name = strings.ReplaceAll(name, "``", "`")
+		}
+		if name == "" {
+			return "", fmt.Errorf("%w: zero-length delimited savepoint identifier", ErrSyntax)
+		}
+		return name, nil
+	default:
+		if tok.Kind == TokIdent || (len(tok.Raw) > 0 && (isASCIILetter(tok.Raw[0]) || tok.Raw[0] == '_')) {
+			return strings.ToLower(tok.Raw), nil
+		}
+		return "", fmt.Errorf("%w: invalid savepoint name %q", ErrSyntax, tok.Raw)
+	}
+}
+
+// matchSQLSavepointControl checks whether queryStr is a standalone
+// SAVEPOINT <name>, ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] <name>, or
+// RELEASE [SAVEPOINT] <name> statement. It performs zero heap allocations on
+// non-matching inputs.
+func matchSQLSavepointControl(queryStr string) (sqlTxnControlKind, string, bool, error) {
+	n := len(queryStr)
+	i, ok := skipSQLSpaceAndComments(queryStr, 0)
+	if !ok || i >= n {
+		return sqlTxnControlNone, "", false, nil
+	}
+
+	// Fast reject on first byte.
+	switch queryStr[i] {
+	case 's', 'S', 'r', 'R':
+	default:
+		return sqlTxnControlNone, "", false, nil
+	}
+
+	w1Start := i
+	for i < n && isASCIILetter(queryStr[i]) {
+		i++
+	}
+	if i == w1Start {
+		return sqlTxnControlNone, "", false, nil
+	}
+	if i < n && (queryStr[i] == '_' || (queryStr[i] >= '0' && queryStr[i] <= '9')) {
+		return sqlTxnControlNone, "", false, nil
+	}
+	w1 := queryStr[w1Start:i]
+	if !strings.EqualFold(w1, "SAVEPOINT") && !strings.EqualFold(w1, "RELEASE") && !strings.EqualFold(w1, "ROLLBACK") {
+		return sqlTxnControlNone, "", false, nil
+	}
+
+	lex := NewLexer(queryStr)
+	var toks []Token
+	for {
+		tok := lex.Next()
+		if tok.Kind == TokError {
+			return sqlTxnControlNone, "", true, fmt.Errorf("%w: %s", ErrSyntax, tok.Raw)
+		}
+		if tok.Kind == TokEOF {
+			break
+		}
+		if tok.Kind == TokSemicolon {
+			next := lex.Next()
+			if next.Kind != TokEOF {
+				return sqlTxnControlNone, "", false, nil
+			}
+			break
+		}
+		toks = append(toks, tok)
+	}
+	if len(toks) == 0 {
+		return sqlTxnControlNone, "", false, nil
+	}
+
+	cmd := strings.ToUpper(toks[0].Raw)
+	switch cmd {
+	case "SAVEPOINT":
+		if len(toks) != 2 {
+			return sqlTxnControlSavepoint, "", true, fmt.Errorf("%w: expected SAVEPOINT <name>", ErrSyntax)
+		}
+		name, err := ParseSavepointName(toks[1])
+		if err != nil {
+			return sqlTxnControlSavepoint, "", true, err
+		}
+		return sqlTxnControlSavepoint, name, true, nil
+
+	case "RELEASE":
+		idx := 1
+		if idx < len(toks) && toks[idx].Kind != TokQuotedIdent && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
+			idx++
+		}
+		if idx >= len(toks) || idx+1 != len(toks) {
+			return sqlTxnControlReleaseSavepoint, "", true, fmt.Errorf("%w: expected RELEASE [SAVEPOINT] <name>", ErrSyntax)
+		}
+		name, err := ParseSavepointName(toks[idx])
+		if err != nil {
+			return sqlTxnControlReleaseSavepoint, "", true, err
+		}
+		return sqlTxnControlReleaseSavepoint, name, true, nil
+
+	case "ROLLBACK":
+		idx := 1
+		if idx < len(toks) && toks[idx].Kind != TokQuotedIdent && (strings.EqualFold(toks[idx].Raw, "WORK") || strings.EqualFold(toks[idx].Raw, "TRANSACTION")) {
+			idx++
+		}
+		if idx >= len(toks) || toks[idx].Kind == TokQuotedIdent || !strings.EqualFold(toks[idx].Raw, "TO") {
+			return sqlTxnControlNone, "", false, nil
+		}
+		idx++
+		if idx < len(toks) && toks[idx].Kind != TokQuotedIdent && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
+			idx++
+		}
+		if idx >= len(toks) || idx+1 != len(toks) {
+			return sqlTxnControlRollbackToSavepoint, "", true, fmt.Errorf("%w: expected ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] <name>", ErrSyntax)
+		}
+		name, err := ParseSavepointName(toks[idx])
+		if err != nil {
+			return sqlTxnControlRollbackToSavepoint, "", true, err
+		}
+		return sqlTxnControlRollbackToSavepoint, name, true, nil
+	}
+	return sqlTxnControlNone, "", false, nil
+}
+
+func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnControlKind, name string, args []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(args) != 0 {
+		return nil, fmt.Errorf("%w: savepoint control statement takes no arguments, got %d", ErrSyntax, len(args))
+	}
+	if c.activeTx == nil {
+		switch kind {
+		case sqlTxnControlSavepoint:
+			return nil, fmt.Errorf("%w: SAVEPOINT can only be used in transaction blocks", ErrNoActiveTransaction)
+		case sqlTxnControlRollbackToSavepoint:
+			return nil, fmt.Errorf("%w: ROLLBACK TO SAVEPOINT can only be used in transaction blocks", ErrNoActiveTransaction)
+		case sqlTxnControlReleaseSavepoint:
+			return nil, fmt.Errorf("%w: RELEASE SAVEPOINT can only be used in transaction blocks", ErrNoActiveTransaction)
+		default:
+			return nil, ErrNoActiveTransaction
+		}
+	}
+
+	switch kind {
+	case sqlTxnControlSavepoint:
+		if err := c.activeTx.Savepoint(name); err != nil {
+			return nil, err
+		}
+		c.savepoints = append(c.savepoints, sqlSavepoint{
+			name:               name,
+			stagedTemplateJSON: cloneStagedTemplateJSON(c.stagedTemplateJSON),
+		})
+		return driver.RowsAffected(0), nil
+
+	case sqlTxnControlRollbackToSavepoint:
+		if err := c.activeTx.RollbackToSavepoint(name); err != nil {
+			return nil, err
+		}
+		for i := len(c.savepoints) - 1; i >= 0; i-- {
+			if c.savepoints[i].name == name {
+				c.stagedTemplateJSON = cloneStagedTemplateJSON(c.savepoints[i].stagedTemplateJSON)
+				c.savepoints = c.savepoints[:i+1]
+				break
+			}
+		}
+		return driver.RowsAffected(0), nil
+
+	case sqlTxnControlReleaseSavepoint:
+		if err := c.activeTx.ReleaseSavepoint(name); err != nil {
+			return nil, err
+		}
+		for i := len(c.savepoints) - 1; i >= 0; i-- {
+			if c.savepoints[i].name == name {
+				c.savepoints = c.savepoints[:i]
+				break
+			}
+		}
+		return driver.RowsAffected(0), nil
+
+	default:
+		return nil, fmt.Errorf("%w: unknown savepoint control statement", ErrSyntax)
+	}
 }
 
 func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, rawJSON []byte) {

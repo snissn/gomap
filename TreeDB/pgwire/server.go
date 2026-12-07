@@ -454,14 +454,15 @@ type preparedStmt struct {
 }
 
 type portal struct {
-	name      string
-	ps        *preparedStmt
-	args      []any
-	cols      []colDesc
-	rows      *stdsql.Rows
-	rowsSent  int64
-	completed bool
-	rowCancel context.CancelFunc
+	name           string
+	ps             *preparedStmt
+	args           []any
+	cols           []colDesc
+	rows           *stdsql.Rows
+	rowsSent       int64
+	completed      bool
+	rowCancel      context.CancelFunc
+	savepointDepth int
 }
 
 func (p *portal) closeRows() {
@@ -492,9 +493,10 @@ type connHandler struct {
 	params  map[string]string
 	session map[string]string
 
-	stmts         map[string]*preparedStmt
-	portals       map[string]*portal
-	unnamedPortal portal
+	stmts          map[string]*preparedStmt
+	portals        map[string]*portal
+	unnamedPortal  portal
+	savepointNames []string
 
 	// Reusable per-connection row scanning buffers to avoid per-row allocs.
 	scanVals []any
@@ -544,6 +546,34 @@ func (c *connHandler) closeAllPortals() {
 	c.unnamedPortal.ps = nil
 	c.unnamedPortal.rowsSent = 0
 	c.unnamedPortal.completed = false
+	c.unnamedPortal.savepointDepth = 0
+}
+
+func (c *connHandler) closePortalsAfterSavepoint(targetDepth int) {
+	for name, p := range c.portals {
+		if p.savepointDepth > targetDepth {
+			p.closeRows()
+			delete(c.portals, name)
+		}
+	}
+	if c.unnamedPortal.ps != nil && c.unnamedPortal.savepointDepth > targetDepth {
+		c.unnamedPortal.closeRows()
+		c.unnamedPortal.ps = nil
+		c.unnamedPortal.rowsSent = 0
+		c.unnamedPortal.completed = false
+		c.unnamedPortal.savepointDepth = 0
+	}
+}
+
+func (c *connHandler) promotePortalsForRelease(targetDepth int) {
+	for _, p := range c.portals {
+		if p.savepointDepth > targetDepth {
+			p.savepointDepth = targetDepth
+		}
+	}
+	if c.unnamedPortal.ps != nil && c.unnamedPortal.savepointDepth > targetDepth {
+		c.unnamedPortal.savepointDepth = targetDepth
+	}
 }
 
 func (c *connHandler) cleanup() {
@@ -1036,11 +1066,12 @@ func (c *connHandler) handleBind(payload []byte) error {
 		p.ps = ps
 		p.rowsSent = 0
 		p.completed = false
+		p.savepointDepth = len(c.savepointNames)
 	} else {
 		if old, exists := c.portals[portalName]; exists {
 			old.closeRows()
 		}
-		p = &portal{name: portalName, ps: ps}
+		p = &portal{name: portalName, ps: ps, savepointDepth: len(c.savepointNames)}
 		c.portals[portalName] = p
 	}
 
@@ -1656,7 +1687,7 @@ func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args [
 func isTxnControlStatement(s string) bool {
 	kw := firstKeywordUpper(s)
 	switch kw {
-	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT":
+	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE":
 		return true
 	default:
 		return false
@@ -1788,6 +1819,28 @@ func parseEndTxOptions(toks []tdbsql.Token) error {
 	return fmt.Errorf("%w: unsupported transaction termination option %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
 }
 
+func parseRollbackToSavepoint(toks []tdbsql.Token) (name string, isRollbackTo bool, err error) {
+	i := 0
+	if i < len(toks) && toks[i].Kind != tdbsql.TokQuotedIdent && (strings.EqualFold(toks[i].Raw, "TRANSACTION") || strings.EqualFold(toks[i].Raw, "WORK")) {
+		i++
+	}
+	if i >= len(toks) || toks[i].Kind == tdbsql.TokQuotedIdent || !strings.EqualFold(toks[i].Raw, "TO") {
+		return "", false, nil
+	}
+	i++
+	if i < len(toks) && toks[i].Kind != tdbsql.TokQuotedIdent && strings.EqualFold(toks[i].Raw, "SAVEPOINT") {
+		i++
+	}
+	if i >= len(toks) || i+1 != len(toks) {
+		return "", true, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in ROLLBACK TO SAVEPOINT"}
+	}
+	name, err = tdbsql.ParseSavepointName(toks[i])
+	if err != nil {
+		return "", true, err
+	}
+	return name, true, nil
+}
+
 func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, error) {
 	if hasMultipleStatements(s) {
 		return true, errMultiStatement
@@ -1855,6 +1908,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			return true, err
 		}
 		c.closeAllPortals()
+		c.savepointNames = nil
 		if c.txState == 'E' {
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
@@ -1880,10 +1934,40 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		return true, c.wc.writeCommandComplete("COMMIT")
 
 	case "ROLLBACK", "ABORT":
+		if cmd == "ROLLBACK" {
+			if spName, isRollbackTo, spErr := parseRollbackToSavepoint(toks[1:]); isRollbackTo {
+				if spErr != nil {
+					return true, spErr
+				}
+				if c.tx == nil {
+					return true, &PGError{
+						Code:    SQLStateNoActiveSQLTransaction,
+						Message: "ROLLBACK TO SAVEPOINT can only be used in transaction blocks",
+					}
+				}
+				if _, err := c.tx.ExecContext(ctx, s); err != nil {
+					return true, err
+				}
+				// Close only portals created after the target savepoint; preserve
+				// portals created before it.
+				for i := len(c.savepointNames) - 1; i >= 0; i-- {
+					if c.savepointNames[i] == spName {
+						c.closePortalsAfterSavepoint(i)
+						c.savepointNames = c.savepointNames[:i+1]
+						break
+					}
+				}
+				// Per PostgreSQL semantics, a successful ROLLBACK TO SAVEPOINT
+				// recovers the transaction from the failed ('E') state back to 'T'.
+				c.txState = 'T'
+				return true, c.wc.writeCommandComplete("ROLLBACK")
+			}
+		}
 		if err := parseEndTxOptions(toks[1:]); err != nil {
 			return true, err
 		}
 		c.closeAllPortals()
+		c.savepointNames = nil
 		if c.tx != nil {
 			_ = c.tx.Rollback()
 			c.tx = nil
@@ -1892,11 +1976,61 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		c.txState = 'I'
 		return true, c.wc.writeCommandComplete("ROLLBACK")
 
-	case "SAVEPOINT", "RELEASE":
+	case "SAVEPOINT":
 		if c.txState == 'E' {
 			return true, ErrInFailedTxn
 		}
-		return true, fmt.Errorf("%w: savepoints are not supported", tdbsql.ErrTransactionsUnsupported)
+		if len(toks) != 2 {
+			return true, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in SAVEPOINT"}
+		}
+		spName, err := tdbsql.ParseSavepointName(toks[1])
+		if err != nil {
+			return true, err
+		}
+		if c.tx == nil {
+			return true, &PGError{
+				Code:    SQLStateNoActiveSQLTransaction,
+				Message: "SAVEPOINT can only be used in transaction blocks",
+			}
+		}
+		if _, err := c.tx.ExecContext(ctx, s); err != nil {
+			return true, err
+		}
+		c.savepointNames = append(c.savepointNames, spName)
+		return true, c.wc.writeCommandComplete("SAVEPOINT")
+
+	case "RELEASE":
+		if c.txState == 'E' {
+			return true, ErrInFailedTxn
+		}
+		idx := 1
+		if idx < len(toks) && toks[idx].Kind != tdbsql.TokQuotedIdent && strings.EqualFold(toks[idx].Raw, "SAVEPOINT") {
+			idx++
+		}
+		if idx >= len(toks) || idx+1 != len(toks) {
+			return true, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in RELEASE SAVEPOINT"}
+		}
+		spName, err := tdbsql.ParseSavepointName(toks[idx])
+		if err != nil {
+			return true, err
+		}
+		if c.tx == nil {
+			return true, &PGError{
+				Code:    SQLStateNoActiveSQLTransaction,
+				Message: "RELEASE SAVEPOINT can only be used in transaction blocks",
+			}
+		}
+		if _, err := c.tx.ExecContext(ctx, s); err != nil {
+			return true, err
+		}
+		for i := len(c.savepointNames) - 1; i >= 0; i-- {
+			if c.savepointNames[i] == spName {
+				c.promotePortalsForRelease(i)
+				c.savepointNames = c.savepointNames[:i]
+				break
+			}
+		}
+		return true, c.wc.writeCommandComplete("RELEASE")
 
 	default:
 		return false, nil

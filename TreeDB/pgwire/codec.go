@@ -60,7 +60,9 @@ const (
 	SQLStateSerializationFailure   = "40001"
 	SQLStateUniqueViolation        = "23505"
 	SQLStateReadOnlySQLTransaction = "25006"
+	SQLStateNoActiveSQLTransaction = "25P01"
 	SQLStateInFailedTxn            = "25P02"
+	SQLStateInvalidSavepointSpec   = "3B001"
 	SQLStateUndefinedTable         = "42P01"
 	SQLStateUndefinedObject        = "42704"
 	SQLStateNotNullViolation       = "23502"
@@ -153,6 +155,12 @@ func MapError(err error) *PGError {
 	}
 	if errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
 		return &PGError{Code: SQLStateReadOnlySQLTransaction, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrNoActiveTransaction) {
+		return &PGError{Code: SQLStateNoActiveSQLTransaction, Message: err.Error()}
+	}
+	if errors.Is(err, collections.ErrSavepointNotFound) || errors.Is(err, tdbsql.ErrSavepointNotFound) {
+		return &PGError{Code: SQLStateInvalidSavepointSpec, Message: err.Error()}
 	}
 	if errors.Is(err, tdbsql.ErrUnsupportedSQL) ||
 		errors.Is(err, tdbsql.ErrTransactionsUnsupported) ||
