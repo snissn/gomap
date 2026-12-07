@@ -301,6 +301,23 @@ func (wc *wireConn) shrinkReadBufIfHuge() {
 	}
 }
 
+// nextMsgIsSync reports whether the next already-buffered client message is a
+// PostgreSQL Sync ('S', length 4) without blocking on the underlying socket.
+// When true during an extended-protocol Execute outside an explicit or already-
+// open implicit transaction, the Execute is a single-statement autocommit DML
+// and can bypass implicit MVCC transaction wrapping to hit the collection's
+// native group-commit write path directly.
+func (wc *wireConn) nextMsgIsSync() bool {
+	if wc == nil || wc.r == nil || wc.r.Buffered() < 5 {
+		return false
+	}
+	peek, err := wc.r.Peek(5)
+	if err != nil || len(peek) < 5 {
+		return false
+	}
+	return peek[0] == 'S' && peek[1] == 0 && peek[2] == 0 && peek[3] == 0 && peek[4] == 4
+}
+
 type startupPacket struct {
 	code   uint32
 	params map[string]string

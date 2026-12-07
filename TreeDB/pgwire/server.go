@@ -1279,7 +1279,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		startedImplicit := false
-		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil {
+		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil && !c.wc.nextMsgIsSync() {
 			if err := c.ensureImplicitTx(); err != nil {
 				if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 					return c.failExtended(err)
