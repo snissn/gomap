@@ -112,11 +112,16 @@ func (ce *CompiledExpr) evalPgInputIsValid(tuple []Value, meta RowMeta, arena *B
 		return BoolValue(pgIsValidBool(trimmed)), nil
 	case "NUMERIC", "DECIMAL":
 		return BoolValue(pgIsValidNumeric(trimmed, mods)), nil
-	case "JSON", "JSONB":
+	case "JSON":
 		if sv.Kind == KindString || sv.Kind == KindBytes {
 			return BoolValue(json.Valid(sv.Bytes)), nil
 		}
 		return BoolValue(json.Valid([]byte(s))), nil
+	case "JSONB":
+		if sv.Kind == KindString || sv.Kind == KindBytes {
+			return BoolValue(pgIsValidJSONB(sv.Bytes)), nil
+		}
+		return BoolValue(pgIsValidJSONB([]byte(s))), nil
 	case "TEXT", "STRING", "NAME":
 		return BoolValue(utf8.ValidString(s)), nil
 	case "VARCHAR", "CHARACTER VARYING":
@@ -238,6 +243,109 @@ func pgIsValidBool(trimmed string) bool {
 	default:
 		return false
 	}
+}
+
+func pgParseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+// pgIsValidJSONB validates PostgreSQL jsonb input constraints on top of RFC 8259
+// JSON syntax: rejects invalid UTF-8, \u0000 escapes, unpaired UTF-16 surrogates,
+// and JSON numbers exceeding PostgreSQL's numeric range limits.
+func pgIsValidJSONB(b []byte) bool {
+	if !json.Valid(b) || !utf8.Valid(b) {
+		return false
+	}
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c == '"' {
+			i++
+			for i < len(b) {
+				ch := b[i]
+				if ch == '\\' {
+					if i+1 >= len(b) {
+						return false
+					}
+					esc := b[i+1]
+					if esc == 'u' {
+						u1, ok := pgParseHex4(b[i+2:])
+						if !ok {
+							return false
+						}
+						if u1 == 0 {
+							// PostgreSQL jsonb rejects \u0000.
+							return false
+						}
+						i += 6
+						if u1 >= 0xDC00 && u1 <= 0xDFFF {
+							// Unpaired low surrogate.
+							return false
+						}
+						if u1 >= 0xD800 && u1 <= 0xDBFF {
+							// High surrogate must be followed by a valid low surrogate \uDC00..\uDFFF.
+							if i+6 > len(b) || b[i] != '\\' || b[i+1] != 'u' {
+								return false
+							}
+							u2, ok := pgParseHex4(b[i+2:])
+							if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+								return false
+							}
+							i += 6
+						}
+						continue
+					}
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					i++
+					break
+				}
+				if ch == 0 {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		if c == '-' || (c >= '0' && c <= '9') {
+			start := i
+			i++
+			for i < len(b) {
+				nc := b[i]
+				if (nc >= '0' && nc <= '9') || nc == '.' || nc == 'e' || nc == 'E' || nc == '+' || nc == '-' {
+					i++
+					continue
+				}
+				break
+			}
+			if !pgIsValidNumeric(unsafe.String(&b[start], i-start), nil) {
+				return false
+			}
+			continue
+		}
+		i++
+	}
+	return true
 }
 
 func pgIsValidNumeric(trimmed string, mods []int) bool {
@@ -4253,15 +4361,38 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 				i++
 			}
 		} else {
-			start := i
-			for i < len(inner) && inner[i] != ',' {
+			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
 				i++
 			}
-			token := strings.TrimSpace(inner[start:i])
-			if strings.EqualFold(token, "NULL") {
+			if i < len(inner) && inner[i] == '"' {
+				continue
+			}
+			var elem []byte
+			hasEscape := false
+			lastNonSpace := 0
+			for i < len(inner) && inner[i] != ',' {
+				if inner[i] == '\\' {
+					if i+1 >= len(inner) {
+						return nil, fmt.Errorf("malformed array literal: trailing backslash")
+					}
+					hasEscape = true
+					elem = append(elem, inner[i+1])
+					lastNonSpace = len(elem)
+					i += 2
+					continue
+				}
+				c := inner[i]
+				elem = append(elem, c)
+				if c != ' ' && c != '\t' {
+					lastNonSpace = len(elem)
+				}
+				i++
+			}
+			elem = elem[:lastNonSpace]
+			if !hasEscape && strings.EqualFold(string(elem), "NULL") {
 				return nil, fmt.Errorf("path element cannot be null")
 			}
-			out = append(out, string(append([]byte(nil), token...)))
+			out = append(out, string(elem))
 			if i < len(inner) && inner[i] == ',' {
 				i++
 				if i == len(inner) {

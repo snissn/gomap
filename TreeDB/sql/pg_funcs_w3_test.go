@@ -1537,3 +1537,60 @@ func TestPGWave3_CodexRound18Regressions(t *testing.T) {
 		t.Fatalf("to_timestamp ordinary template text = %q, want 2000-06-01 08:09:10", dt)
 	}
 }
+
+func TestPGWave3_CodexRound19Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Validate JSONB-specific constraints separately from JSON syntax (#4823555526).
+	jsonbCases := []struct {
+		val  string
+		typ  string
+		want bool
+	}{
+		{`"\u0000"`, "json", true},
+		{`"\u0000"`, "jsonb", false},
+		{`"\ud800"`, "json", true},
+		{`"\ud800"`, "jsonb", false},
+		{`"\udc00"`, "jsonb", false},
+		{`"\ud83d\ude00"`, "jsonb", true}, // valid surrogate pair (😀)
+		{`1e131072`, "json", true},
+		{`1e131072`, "jsonb", false},
+		{`1e131071`, "jsonb", true},
+		{`1e-16384`, "jsonb", false},
+		{`{"n":1e131072}`, "jsonb", false},
+		{`{"ok":"hello"}`, "jsonb", true},
+	}
+	for _, tc := range jsonbCases {
+		var valid bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.val, tc.typ).Scan(&valid); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, %q) err: %v", tc.val, tc.typ, err)
+		}
+		if valid != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = %v, want %v", tc.val, tc.typ, valid, tc.want)
+		}
+	}
+
+	// 2. Decode backslash escapes in unquoted JSON path elements (#4823555539).
+	var out string
+	if err := db.QueryRow(`SELECT jsonb_set($1, $2, '2')`, `{"a,b":1}`, `{a\,b}`).Scan(&out); err != nil {
+		t.Fatalf("jsonb_set escaped comma path err: %v", err)
+	}
+	if out != `{"a,b":2}` {
+		t.Fatalf("jsonb_set escaped comma path = %q, want {\"a,b\":2}", out)
+	}
+	if err := db.QueryRow(`SELECT jsonb_insert($1, $2, '9')`, `{"a":1}`, `{x\,y}`).Scan(&out); err != nil {
+		t.Fatalf("jsonb_insert escaped comma path err: %v", err)
+	}
+	if out != `{"a":1,"x,y":9}` {
+		t.Fatalf("jsonb_insert escaped comma path = %q, want {\"a\":1,\"x,y\":9}", out)
+	}
+	if err := db.QueryRow(`SELECT jsonb_set($1, $2, '3')`, `{"NULL":1}`, `{\NULL}`).Scan(&out); err != nil {
+		t.Fatalf("jsonb_set escaped NULL path err: %v", err)
+	}
+	if out != `{"NULL":3}` {
+		t.Fatalf("jsonb_set escaped NULL path = %q, want {\"NULL\":3}", out)
+	}
+}
