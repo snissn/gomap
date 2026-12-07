@@ -3992,6 +3992,26 @@ func putColumnPhysicalAssetReadScratch(scratch []byte) {
 	columnPhysicalAssetReadScratchPool.Put(scratch[:0])
 }
 
+func (c *columnPhysicalAssetReadCache) isRemoteRef(ref ColumnAssetRef) bool {
+	if c == nil || c.servingSourceAccess != nil || ref.Namespace != c.namespace || ref.FileID == 0 {
+		return false
+	}
+	if columnAssetCipherForRoot(c.rootDir) != nil {
+		return false
+	}
+	if c.file != nil && c.fileID == ref.FileID {
+		return c.file.remoteLease != nil && len(c.file.mmap) == 0
+	}
+	if c.files != nil {
+		if reader := c.files[ref.FileID]; reader != nil {
+			return reader.remoteLease != nil && len(reader.mmap) == 0
+		}
+	}
+	segmentPath := filepath.Join(c.segmentDir, columnAssetSegmentFileName(ref.FileID))
+	_, _, isRemote := remotecolumn.Lookup(segmentPath)
+	return isRemote
+}
+
 func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPhysicalAssetSegmentReader, error) {
 	if err := validateColumnAssetRefForPlan(ref); err != nil {
 		return nil, err

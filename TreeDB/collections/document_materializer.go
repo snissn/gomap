@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -1348,6 +1349,11 @@ func (v *CollectionReadView) fetchDocumentPointRowUnresolved(view columnPhysical
 	if err != nil {
 		return columnPhysicalVisibleRow{}, err
 	}
+	if row, handled, err := v.fetchRemotePointRowUnresolved(view, assetRef, ref, scratch, stats); err != nil {
+		return columnPhysicalVisibleRow{}, err
+	} else if handled {
+		return row, nil
+	}
 	block, err := v.loadPointRowBlock(view, assetRef)
 	if err != nil {
 		return columnPhysicalVisibleRow{}, err
@@ -1367,6 +1373,199 @@ func (v *CollectionReadView) fetchDocumentPointRowUnresolved(view columnPhysical
 		return columnPhysicalVisibleRow{}, err
 	}
 	return columnPhysicalVisibleRowFromReaderRow(row), nil
+}
+
+const remotePointRowHeaderPrefixBytes = 4096
+
+func (v *CollectionReadView) fetchRemotePointRowUnresolved(
+	view columnPhysicalScanSnapshotView,
+	assetRef columnManifestAssetRefForScan,
+	ref DocumentRowRef,
+	scratch *columnPhysicalRowReaderScratch,
+	stats *DocumentMaterializationStats,
+) (columnPhysicalVisibleRow, bool, error) {
+	if v == nil || v.rowAssetReadCache == nil {
+		return columnPhysicalVisibleRow{}, false, nil
+	}
+	key := documentRowPartKey{Generation: assetRef.Ref.Generation, PartID: assetRef.Ref.PartID}
+	if v.pointRowBlocks[key] != nil {
+		return columnPhysicalVisibleRow{}, false, nil
+	}
+	if !v.rowAssetReadCache.isRemoteRef(assetRef.Ref) {
+		return columnPhysicalVisibleRow{}, false, nil
+	}
+	var dictCache *typedColumnPointDictCache
+	if v.collection != nil && !v.collection.nativeOperationLocalReads {
+		dictCache = v.collection.ensureTypedColumnPointDictCache()
+	}
+	cacheKey, hasCacheKey := typedColumnPointDictKeyForRef(assetRef.Ref)
+	var entry *remotePointRowHeaderEntry
+	if hasCacheKey && dictCache != nil {
+		entry = dictCache.lookupRemoteRowHeader(cacheKey)
+	}
+	var prefix []byte
+	if entry == nil {
+		prefixLen := int64(remotePointRowHeaderPrefixBytes)
+		if assetRef.Ref.Length < prefixLen {
+			prefixLen = assetRef.Ref.Length
+		}
+		if prefixLen <= 0 {
+			return columnPhysicalVisibleRow{}, false, nil
+		}
+		var err error
+		prefix, err = v.rowAssetReadCache.readRange(assetRef.Ref, 0, prefixLen)
+		if err != nil {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch read generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+		}
+		header, version, rowsOffset, err := parseColumnPhysicalAssetScanHeader(prefix, assetRef.Ref, view.CollectionName, &view.Config, assetRef.Reason)
+		if err != nil {
+			if prefixLen < assetRef.Ref.Length {
+				// Header may exceed prefixLen (e.g., many row-asset columns); fall
+				// back to full block load which will parse or fail closed.
+				return columnPhysicalVisibleRow{}, false, nil
+			}
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch header generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+		}
+		if version != columnPhysicalAssetVersionV7 && version != columnPhysicalAssetVersionV8 {
+			return columnPhysicalVisibleRow{}, false, nil
+		}
+		if header.ColumnCount != 0 {
+			return columnPhysicalVisibleRow{}, false, nil
+		}
+		if header.Operation != ColumnPublishOperationInsert && header.Operation != ColumnPublishOperationUpdate && header.Operation != ColumnPublishOperationDelete {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch unsupported operation %q", header.Operation)
+		}
+		cur := manifestCursor{raw: prefix, pos: rowsOffset}
+		rowEncoding := cur.string()
+		if cur.err != nil {
+			if prefixLen < assetRef.Ref.Length {
+				return columnPhysicalVisibleRow{}, false, nil
+			}
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, cur.err)
+		}
+		built := &remotePointRowHeaderEntry{
+			version:     version,
+			header:      cloneColumnPhysicalAssetScanHeader(header),
+			rowEncoding: rowEncoding,
+		}
+		switch rowEncoding {
+		case columnPhysicalAssetRowEncodingFixedID:
+			idWidth64 := cur.u64()
+			if cur.err != nil {
+				if prefixLen < assetRef.Ref.Length {
+					return columnPhysicalVisibleRow{}, false, nil
+				}
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, cur.err)
+			}
+			if idWidth64 == 0 || idWidth64 > uint64(maxCollectionInt) {
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch fixed id width=%d invalid", idWidth64)
+			}
+			fixedStart := cur.pos
+			if header.RowCount > 0 && idWidth64 > uint64(maxCollectionInt)/uint64(header.RowCount) {
+				return columnPhysicalVisibleRow{}, true, errors.New("collections: short column physical asset fixed row id block")
+			}
+			needBytes := int64(header.RowCount) * int64(idWidth64)
+			if int64(fixedStart)+needBytes != assetRef.Ref.Length {
+				return columnPhysicalVisibleRow{}, true, errors.New("collections: column physical asset fixed row id block length mismatch")
+			}
+			built.fixedIDStart = fixedStart
+			built.fixedIDWidth = int(idWidth64)
+		case columnPhysicalAssetRowEncodingDenseIDRange:
+			if version < columnPhysicalAssetVersionV8 {
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch row encoding %q requires version >= %d", rowEncoding, columnPhysicalAssetVersionV8)
+			}
+			baseID := cur.u64()
+			if cur.err != nil {
+				if prefixLen < assetRef.Ref.Length {
+					return columnPhysicalVisibleRow{}, false, nil
+				}
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, cur.err)
+			}
+			if header.RowCount > 0 && baseID > ^uint64(0)-uint64(header.RowCount-1) {
+				return columnPhysicalVisibleRow{}, true, errors.New("collections: column physical asset dense id range overflows uint64")
+			}
+			if int64(cur.pos) != assetRef.Ref.Length {
+				return columnPhysicalVisibleRow{}, true, errors.New("collections: trailing bytes in column physical asset")
+			}
+			built.fixedIDWidth = 8
+			built.denseIDBase = baseID
+		default:
+			return columnPhysicalVisibleRow{}, false, nil
+		}
+		entry = built
+		if hasCacheKey && dictCache != nil {
+			dictCache.storeRemoteRowHeader(cacheKey, built)
+		}
+	} else {
+		if err := validateColumnPhysicalAssetScanHeader(entry.header, assetRef.Ref, view.CollectionName, &view.Config); err != nil {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch header generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+		}
+		if assetRef.Reason != "" && entry.header.Operation != assetRef.Reason {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch operation=%q want %q", entry.header.Operation, assetRef.Reason)
+		}
+		if entry.header.ColumnCount != len(view.Config.Columns) {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch column_count=%d want %d", entry.header.ColumnCount, len(view.Config.Columns))
+		}
+	}
+
+	if ref.RowIndex < 0 || ref.RowIndex >= entry.header.RowCount {
+		return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row ref for id %q row_index=%d outside physical rows=%d", string(ref.DocumentID), ref.RowIndex, entry.header.RowCount)
+	}
+	scratch.Values = scratch.Values[:0]
+	scratch.Float32Values = scratch.Float32Values[:0]
+	scratch.Uint32Values = scratch.Uint32Values[:0]
+
+	var idBytes []byte
+	switch entry.rowEncoding {
+	case columnPhysicalAssetRowEncodingDenseIDRange:
+		if entry.denseIDBase > ^uint64(0)-uint64(ref.RowIndex) {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: column physical asset dense row[%d] outside row_count=%d", ref.RowIndex, entry.header.RowCount)
+		}
+		if cap(scratch.Bytes) < 8 {
+			scratch.Bytes = make([]byte, 8)
+		} else {
+			scratch.Bytes = scratch.Bytes[:8]
+		}
+		binary.BigEndian.PutUint64(scratch.Bytes, entry.denseIDBase+uint64(ref.RowIndex))
+		idBytes = scratch.Bytes
+	case columnPhysicalAssetRowEncodingFixedID:
+		idOff := int64(entry.fixedIDStart) + int64(ref.RowIndex)*int64(entry.fixedIDWidth)
+		idEnd := idOff + int64(entry.fixedIDWidth)
+		if idOff < int64(entry.fixedIDStart) || idEnd > assetRef.Ref.Length {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: column physical asset fixed row[%d] offset range [%d,%d) outside len=%d", ref.RowIndex, idOff, idEnd, assetRef.Ref.Length)
+		}
+		if len(prefix) > 0 && idEnd <= int64(len(prefix)) {
+			idBytes = prefix[idOff:idEnd]
+		} else {
+			var err error
+			idBytes, err = v.rowAssetReadCache.readRange(assetRef.Ref, idOff, int64(entry.fixedIDWidth))
+			if err != nil {
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch id read generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+			}
+		}
+		scratch.Bytes = scratch.Bytes[:0]
+	default:
+		return columnPhysicalVisibleRow{}, false, nil
+	}
+
+	row := columnPhysicalRowReaderRow{
+		Generation:        entry.header.Generation,
+		PartID:            entry.header.PartID,
+		AppliedCommandLSN: entry.header.AppliedCommandLSN,
+		Operation:         entry.header.Operation,
+		Ordinal:           ref.RowIndex,
+		RowIndex:          ref.RowIndex,
+		ID:                idBytes,
+		Values:            scratch.Values,
+		Deleted:           entry.header.Operation == ColumnPublishOperationDelete,
+	}
+	if stats != nil {
+		stats.PointRowDecodes++
+	}
+	if err := validateDocumentRowRefMatchesPointRow(ref, row); err != nil {
+		return columnPhysicalVisibleRow{}, true, err
+	}
+	return columnPhysicalVisibleRowFromReaderRow(row), true, nil
 }
 
 func (v *CollectionReadView) pointRowAssetRef(view columnPhysicalScanSnapshotView, ref DocumentRowRef) (columnManifestAssetRefForScan, error) {
