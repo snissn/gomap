@@ -18,6 +18,7 @@ type textV3CountingReaderAt struct {
 	totalReads     atomic.Int64
 	postingReads   atomic.Int64
 	lexiconReads   atomic.Int64
+	lexiconBytes   atomic.Int64
 	postingsEndOff uint64
 	lexiconStart   uint64
 }
@@ -30,6 +31,7 @@ func (c *textV3CountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if c.lexiconStart > 0 && uoff >= c.lexiconStart {
 		c.lexiconReads.Add(1)
+		c.lexiconBytes.Add(int64(len(p)))
 	}
 	return c.ra.ReadAt(p, off)
 }
@@ -470,28 +472,28 @@ func TestTextV3Exec_RegexpPrefixSeekAvoidsFullLexiconScan(t *testing.T) {
 	counter.lexiconStart = reader.lexiconOff
 
 	// Anchored prefix regexp should seek directly to tok042* blocks.
-	before := counter.lexiconReads.Load()
+	before := counter.lexiconBytes.Load()
 	cnt, err := reader.Count(TextV3Regexp("tok042[0-9]{2}payload.*"))
 	if err != nil {
 		t.Fatalf("Count prefix regexp: %v", err)
 	}
-	prefixLexReads := counter.lexiconReads.Load() - before
+	prefixLexBytes := counter.lexiconBytes.Load() - before
 	if cnt != 100 {
 		t.Fatalf("prefix regexp count: got %d want 100", cnt)
 	}
 
 	// Unanchored no-prefix regexp must scan all lexicon blocks.
-	before = counter.lexiconReads.Load()
+	before = counter.lexiconBytes.Load()
 	cntAll, err := reader.Count(TextV3Regexp(".*042[0-9]{2}payload.*"))
 	if err != nil {
 		t.Fatalf("Count full regexp: %v", err)
 	}
-	fullLexReads := counter.lexiconReads.Load() - before
+	fullLexBytes := counter.lexiconBytes.Load() - before
 	if cntAll != 100 {
 		t.Fatalf("full regexp count: got %d want 100", cntAll)
 	}
-	if prefixLexReads >= fullLexReads/4 {
-		t.Fatalf("expected prefix regexp to read far fewer lexicon blocks: prefix=%d full=%d", prefixLexReads, fullLexReads)
+	if prefixLexBytes >= fullLexBytes/4 {
+		t.Fatalf("expected prefix regexp to read far fewer lexicon bytes: prefix=%d full=%d", prefixLexBytes, fullLexBytes)
 	}
 }
 
