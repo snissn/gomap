@@ -1919,11 +1919,26 @@ func inferCTASProjectionSchema(
 			sourceTypes[ctasBSONSourceKey] = "1"
 		}
 		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
-			sCols := make([]string, len(meta.Options.RowSchema.Columns))
-			sTypes := make([]string, len(meta.Options.RowSchema.Columns))
-			for i, rc := range meta.Options.RowSchema.Columns {
-				sCols[i] = rc.Name
-				sTypes[i] = rowColTypeToCTASName(rc.Type)
+			hasID := false
+			for _, rc := range meta.Options.RowSchema.Columns {
+				if rc.Name == "_id" {
+					hasID = true
+					break
+				}
+			}
+			extra := 0
+			if !hasID {
+				extra = 1
+			}
+			sCols := make([]string, 0, len(meta.Options.RowSchema.Columns)+extra)
+			sTypes := make([]string, 0, len(meta.Options.RowSchema.Columns)+extra)
+			if !hasID {
+				sCols = append(sCols, "_id")
+				sTypes = append(sTypes, "TEXT")
+			}
+			for _, rc := range meta.Options.RowSchema.Columns {
+				sCols = append(sCols, rc.Name)
+				sTypes = append(sTypes, rowColTypeToCTASName(rc.Type))
 			}
 			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
@@ -1942,15 +1957,32 @@ func inferCTASProjectionSchema(
 			}
 		}
 		if decl := DeclaredSchemaColumns(meta); len(decl) > 0 {
-			sTypes := make([]string, len(decl))
-			for i, d := range decl {
+			hasID := false
+			for _, d := range decl {
+				if d == "_id" {
+					hasID = true
+					break
+				}
+			}
+			extra := 0
+			if !hasID {
+				extra = 1
+			}
+			sCols := make([]string, 0, len(decl)+extra)
+			sTypes := make([]string, 0, len(decl)+extra)
+			if !hasID {
+				sCols = append(sCols, "_id")
+				sTypes = append(sTypes, "TEXT")
+			}
+			for _, d := range decl {
 				t := typedByName[d]
 				if t == "" && isBSONSource && d != "_id" {
 					t = ctasTypeByteaArray
 				}
-				sTypes[i] = t
+				sCols = append(sCols, d)
+				sTypes = append(sTypes, t)
 			}
-			addSource(alias, name, ctasSourceSchema{cols: decl, types: sTypes})
+			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
 		}
 		addSource(alias, name, ctasSourceSchema{
@@ -2051,6 +2083,15 @@ func inferCTASExprType(
 		}
 		if p == "_id" {
 			return "TEXT"
+		}
+		// Check whether any containing prefix (e.g. "payload" or "x.payload"
+		// for "payload.bin" / "x.payload.bin") carries a BSON requirement from
+		// a derived table, CTE, or view.
+		for i := 1; i < len(n.Parts); i++ {
+			prefix := strings.Join(n.Parts[:i], ".")
+			if sourceTypes[prefix] == ctasTypeByteaArray {
+				return ctasTypeByteaArray
+			}
 		}
 		// Untyped document fields and unresolved nested field paths (e.g. payload.n)
 		// have dynamic runtime types; preserve BSON storage when sourced from a

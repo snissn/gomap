@@ -1532,4 +1532,57 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("ubit_cp = (%q, %q, %q), want (18446744073709551615, 0, 9223372036854775807)", a, b, c)
 		}
 	})
+
+	t.Run("round32_codex_regressions", func(t *testing.T) {
+		// 4825401975: CTE nested path payload.bin preserves BSON storage from BSON source.
+		if _, err := db.Exec(`CREATE TABLE bson_cte_src ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_cte_src: %v", err)
+		}
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"bin": []byte{0xde, 0xad, 0xbe, 0xef},
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_cte_src (_id, _doc) VALUES ('c1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_cte_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_cte_cp AS WITH x AS (SELECT payload FROM bson_cte_src) SELECT payload.bin AS n FROM x WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS CTE payload.bin WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_cte_cp WITH x AS (SELECT payload FROM bson_cte_src) SELECT payload.bin FROM x`); err != nil {
+			t.Fatalf("INSERT CTE payload.bin: %v", err)
+		}
+		var binVal any
+		if err := db.QueryRow(`SELECT n FROM bson_cte_cp`).Scan(&binVal); err != nil {
+			t.Fatalf("SELECT n FROM bson_cte_cp: %v", err)
+		}
+		binBytes, ok := binVal.([]byte)
+		if !ok || !bytes.Equal(binBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("bson_cte_cp n = %T(%v), want []byte(deadbeef)", binVal, binVal)
+		}
+
+		// 4825401988: extended SELECT *, ROW_NUMBER() OVER () WITH NO DATA includes implicit _id.
+		if _, err := db.Exec(`CREATE TABLE star_win_src (n BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE star_win_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO star_win_src (n) VALUES (42)`); err != nil {
+			t.Fatalf("INSERT star_win_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE star_win_cp AS SELECT *, ROW_NUMBER() OVER () AS rn FROM star_win_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS SELECT *, ROW_NUMBER() WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO star_win_cp SELECT *, ROW_NUMBER() OVER () AS rn FROM star_win_src`); err != nil {
+			t.Fatalf("INSERT SELECT *, ROW_NUMBER(): %v", err)
+		}
+		var n, rn int64
+		if err := db.QueryRow(`SELECT n, rn FROM star_win_cp`).Scan(&n, &rn); err != nil {
+			t.Fatalf("SELECT star_win_cp: %v", err)
+		}
+		if n != 42 || rn != 1 {
+			t.Fatalf("star_win_cp = (%d, %d), want (42, 1)", n, rn)
+		}
+	})
 }
