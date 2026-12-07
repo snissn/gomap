@@ -299,6 +299,13 @@ func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memT
 	if err != nil {
 		return nil, err
 	}
+	if ec.budget != nil {
+		for _, row := range tbl.rows {
+			if err := ec.budget.addValues(row); err != nil {
+				return nil, err
+			}
+		}
+	}
 	tbl.databaseName = dbName
 	return tbl.cloneWithAlias(alias, name), nil
 }
