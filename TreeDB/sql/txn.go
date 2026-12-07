@@ -1493,7 +1493,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 // window functions) and is therefore snapshot-safe inside an active transaction.
 func isPureLiteralSelect(sel *SelectStmt) bool {
 	if sel == nil || sel.Explain || len(sel.With) > 0 || sel.From.Name != "" || sel.From.Subquery != nil ||
-		sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 {
+		sel.From.TableFunc != nil || sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 {
 		return false
 	}
 	for _, item := range sel.Select {
