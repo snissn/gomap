@@ -64,6 +64,7 @@ type serverTxn struct {
 	clusterGroupID string
 	clusterTerm    uint64
 	writes         []ClusterTxnWrite
+	multiShard     *multiShardTxnState
 }
 
 func (stx *serverTxn) appendWrite(w ClusterTxnWrite) {
@@ -82,6 +83,7 @@ func (stx *serverTxn) snapshotWrites() []ClusterTxnWrite {
 type serverWatch struct {
 	mu              sync.Mutex
 	stream          *collections.ChangeStream
+	multiGroup      *multiGroupWatchStream
 	hasPendingEvent bool
 	pendingEvent    iwire.WatchEventPayload
 	clusterGroupID  string
@@ -108,10 +110,15 @@ func (w *serverWatch) setPending(ev iwire.WatchEventPayload) {
 }
 
 type connTxnWatchState struct {
-	mu          sync.Mutex
-	closed      bool
-	nextTxnID   uint64
-	txns        map[uint64]*serverTxn
+	mu        sync.Mutex
+	closed    bool
+	nextTxnID uint64
+	txns      map[uint64]*serverTxn
+	// recoveryIDs maps connection-local txnIDs to server-owned coordinator
+	// txnIDs for unresolved cross-shard 2PC commit/abort recovery entries.
+	// The authoritative recovery state lives on the Server and survives client
+	// disconnects.
+	recoveryIDs map[uint64]string
 	nextWatchID uint64
 	watches     map[uint64]*serverWatch
 }
@@ -150,8 +157,13 @@ func (state *connState) closeTxnAndWatchState() {
 		}
 	}
 	for _, w := range watches {
-		if w != nil && w.stream != nil {
-			_ = w.stream.Close()
+		if w != nil {
+			if w.stream != nil {
+				_ = w.stream.Close()
+			}
+			if w.multiGroup != nil {
+				_ = w.multiGroup.Close()
+			}
 		}
 	}
 }
@@ -339,8 +351,22 @@ func (s *Server) mapClusterTxnCommitError(ctx context.Context, provider ClusterT
 }
 
 func (s *Server) handleTxnOrWatchCommand(ctx context.Context, state *connState, id iwire.CommandID, sections []iwire.Section) ([]byte, error) {
-	if s.collections == nil {
-		return nil, protocolError(iwire.ErrUnsupportedFeature, "collections manager unavailable")
+	switch id {
+	case iwire.CommandBeginTxn,
+		iwire.CommandTxnGet,
+		iwire.CommandTxnPut,
+		iwire.CommandTxnDelete,
+		iwire.CommandTxnCommit,
+		iwire.CommandTxnAbort:
+		if _, multiShard := s.clusterMultiShardTxnProvider(); !multiShard && s.collections == nil {
+			return nil, protocolError(iwire.ErrUnsupportedFeature, "collections manager unavailable")
+		}
+	case iwire.CommandWatchOpen,
+		iwire.CommandWatchNext,
+		iwire.CommandWatchClose:
+		if _, multiGroup := s.clusterMultiGroupWatchProvider(); !multiGroup && s.collections == nil {
+			return nil, protocolError(iwire.ErrUnsupportedFeature, "collections manager unavailable")
+		}
 	}
 	switch id {
 	case iwire.CommandBeginTxn:
@@ -354,7 +380,7 @@ func (s *Server) handleTxnOrWatchCommand(ctx context.Context, state *connState, 
 	case iwire.CommandTxnCommit:
 		return s.handleTxnCommit(ctx, state, sections)
 	case iwire.CommandTxnAbort:
-		return s.handleTxnAbort(state, sections)
+		return s.handleTxnAbort(ctx, state, sections)
 	case iwire.CommandWatchOpen:
 		return s.handleWatchOpen(ctx, state, sections)
 	case iwire.CommandWatchNext:
@@ -377,6 +403,9 @@ func (s *Server) handleBeginTxn(ctx context.Context, state *connState, sections 
 	req, err := iwire.DecodeBeginTxnRequest(payload)
 	if err != nil {
 		return nil, err
+	}
+	if _, ok := s.clusterMultiShardTxnProvider(); ok {
+		return s.handleMultiShardBeginTxn(state, req)
 	}
 
 	var clusterGroupID string
@@ -444,7 +473,7 @@ func (tw *connTxnWatchState) lookupTxn(id uint64) (*serverTxn, error) {
 	tw.mu.Lock()
 	stx := tw.txns[id]
 	tw.mu.Unlock()
-	if stx == nil || stx.tx == nil {
+	if stx == nil || (stx.tx == nil && stx.multiShard == nil) {
 		return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", id)
 	}
 	return stx, nil
@@ -457,7 +486,7 @@ func (tw *connTxnWatchState) popTxn(id uint64) (*serverTxn, error) {
 		delete(tw.txns, id)
 	}
 	tw.mu.Unlock()
-	if stx == nil || stx.tx == nil {
+	if stx == nil || (stx.tx == nil && stx.multiShard == nil) {
 		return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", id)
 	}
 	return stx, nil
@@ -478,6 +507,9 @@ func (s *Server) handleTxnGet(ctx context.Context, state *connState, sections []
 	stx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
 	if err != nil {
 		return nil, err
+	}
+	if provider, ok := s.clusterMultiShardTxnProvider(); ok && stx.multiShard != nil {
+		return s.handleMultiShardTxnGet(ctx, state, provider, stx, req)
 	}
 	if s.clusterSubmitter != nil {
 		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_get")
@@ -523,6 +555,9 @@ func (s *Server) handleTxnPut(ctx context.Context, state *connState, sections []
 	stx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
 	if err != nil {
 		return nil, err
+	}
+	if provider, ok := s.clusterMultiShardTxnProvider(); ok && stx.multiShard != nil {
+		return s.handleMultiShardTxnPut(ctx, state, provider, stx, req)
 	}
 	if s.clusterSubmitter != nil {
 		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_put")
@@ -605,6 +640,9 @@ func (s *Server) handleTxnDelete(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
+	if provider, ok := s.clusterMultiShardTxnProvider(); ok && stx.multiShard != nil {
+		return s.handleMultiShardTxnDelete(ctx, state, provider, stx, req)
+	}
 	if s.clusterSubmitter != nil {
 		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_delete")
 		if err != nil {
@@ -675,6 +713,9 @@ func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
+	if provider, ok := s.clusterMultiShardTxnProvider(); ok {
+		return s.handleMultiShardTxnCommit(ctx, state, provider, req, sections)
+	}
 	if s.clusterSubmitter != nil {
 		ack, err := s.admitClusterTxnAckPolicy(sections)
 		if err != nil {
@@ -728,7 +769,7 @@ func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections
 	})
 }
 
-func (s *Server) handleTxnAbort(state *connState, sections []iwire.Section) ([]byte, error) {
+func (s *Server) handleTxnAbort(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	payload, ok, err := singletonSection(sections, iwire.SectionTxnPayload)
 	if err != nil {
 		return nil, err
@@ -739,6 +780,9 @@ func (s *Server) handleTxnAbort(state *connState, sections []iwire.Section) ([]b
 	req, err := iwire.DecodeTxnAbortRequest(payload)
 	if err != nil {
 		return nil, err
+	}
+	if provider, ok := s.clusterMultiShardTxnProvider(); ok {
+		return s.handleMultiShardTxnAbort(ctx, state, provider, req)
 	}
 	stx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
 	if err != nil {
@@ -763,6 +807,9 @@ func (s *Server) handleWatchOpen(ctx context.Context, state *connState, sections
 	req, err := iwire.DecodeWatchOpenRequest(payload, s.limits)
 	if err != nil {
 		return nil, err
+	}
+	if provider, ok := s.clusterMultiGroupWatchProvider(); ok {
+		return s.handleMultiGroupWatchOpen(ctx, state, provider, req)
 	}
 
 	var clusterGroupID string
@@ -867,7 +914,7 @@ func (tw *connTxnWatchState) lookupWatch(id uint64) (*serverWatch, error) {
 	tw.mu.Lock()
 	w := tw.watches[id]
 	tw.mu.Unlock()
-	if w == nil || w.stream == nil {
+	if w == nil || (w.stream == nil && w.multiGroup == nil) {
 		return nil, protocolError(iwire.ErrCursorNotFound, "watch %d not found", id)
 	}
 	return w, nil
@@ -959,6 +1006,9 @@ func (s *Server) handleWatchNext(ctx context.Context, state *connState, sections
 	w, err := state.ensureTxnWatchState().lookupWatch(req.WatchID)
 	if err != nil {
 		return nil, err
+	}
+	if w.multiGroup != nil {
+		return s.handleMultiGroupWatchNext(ctx, state, w, req)
 	}
 	if s.clusterSubmitter != nil {
 		if err := s.verifyClusterWatchLeadership(ctx, w); err != nil {
@@ -1106,6 +1156,9 @@ func (s *Server) handleWatchClose(state *connState, sections []iwire.Section) ([
 	if w != nil {
 		if w.stream != nil {
 			_ = w.stream.Close()
+		}
+		if w.multiGroup != nil {
+			_ = w.multiGroup.Close()
 		}
 		closed = true
 	}

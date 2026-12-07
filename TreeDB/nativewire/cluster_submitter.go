@@ -102,15 +102,30 @@ const (
 	// ClusterTxnWriteUpdate applies a modifier update to an existing document in
 	// the target collection, preserving update change-stream semantics.
 	ClusterTxnWriteUpdate
+	// ClusterTxnWriteInsert inserts a new document and fails if the target
+	// document ID already exists.
+	ClusterTxnWriteInsert
+	// ClusterTxnWriteVerifyRead validates an OCC read-set precondition during
+	// Phase-1 prepare without mutating the target document on commit.
+	ClusterTxnWriteVerifyRead
 )
 
 // ClusterTxnWrite describes a single document mutation staged inside a
-// single-owner cluster transaction for replicated commit.
+// cluster transaction for replicated or 2PC commit.
 type ClusterTxnWrite struct {
 	Collection string
 	DocumentID []byte
 	Document   []byte
 	Op         ClusterTxnWriteOp
+
+	// Optional OCC read precondition captured from the transaction's first
+	// observed committed state for (Collection, DocumentID). When
+	// HasExpectedPrev is true, PrepareShardTransaction validates that the
+	// shard's current committed state matches (ExpectedPrevFound,
+	// ExpectedPrevDocument) before accepting the prepare.
+	HasExpectedPrev      bool
+	ExpectedPrevFound    bool
+	ExpectedPrevDocument []byte
 }
 
 // ClusterSingleOwnerStatus describes whether the local node is the single
@@ -155,6 +170,75 @@ type ClusterTxnWatchProvider interface {
 	// CommandTxnCommit ALWAYS delegates commit execution to this method and
 	// never calls tx.Commit directly.
 	SubmitReplicatedTransaction(ctx context.Context, groupID string, expectedTerm uint64, tx *collections.Transaction, writes []ClusterTxnWrite) error
+}
+
+// CoordinatorTxnDecision identifies the durable coordinator decision for a
+// cross-shard 2PC transaction.
+type CoordinatorTxnDecision uint8
+
+const (
+	// DecisionAbort indicates the coordinator decided to abort the transaction.
+	DecisionAbort CoordinatorTxnDecision = 1
+	// DecisionCommit indicates the coordinator durably decided to commit the
+	// transaction; Phase-2 commits must be driven to convergence on retries.
+	DecisionCommit CoordinatorTxnDecision = 2
+)
+
+// ShardPrepareReceipt is returned by PrepareShardTransaction when a shard
+// successfully prepares its portion of a cross-shard transaction.
+type ShardPrepareReceipt struct {
+	GroupID     string
+	Term        uint64
+	PrepareLSN  uint64
+	CommitToken uint64
+}
+
+// ShardParticipant identifies one participating Raft group in a coordinator
+// decision record.
+type ShardParticipant struct {
+	GroupID     string
+	Term        uint64
+	PrepareLSN  uint64
+	CommitToken uint64
+}
+
+// ClusterMultiShardTxnProvider is an optional extension interface that a
+// ClusterSubmitter may implement to execute cross-shard 2PC multi-document
+// transactions spanning one or more Raft groups.
+type ClusterMultiShardTxnProvider interface {
+	ResolveRouteGroup(ctx context.Context, dbName, collection string) (groupID string, term uint64, err error)
+	GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) (doc []byte, found bool, err error)
+	PrepareShardTransaction(ctx context.Context, txnID, groupID string, expectedTerm uint64, writes []ClusterTxnWrite) (ShardPrepareReceipt, error)
+	RecordCoordinatorDecision(ctx context.Context, txnID string, decision CoordinatorTxnDecision, participants []ShardParticipant) error
+	CommitShardTransaction(ctx context.Context, txnID, groupID string, commitToken uint64) error
+	AbortShardTransaction(ctx context.Context, txnID, groupID string) error
+}
+
+// ClusterMultiShardAckBarrierProvider is an optional extension interface that
+// a ClusterMultiShardTxnProvider may implement to enforce per-shard AckFlushed
+// or AckSynced durability barriers across every participating shard after
+// Phase-2 commit. When not implemented, multi-shard txn_commit fails closed
+// with ErrUnsupportedFeature for AckFlushed and AckSynced requests.
+type ClusterMultiShardAckBarrierProvider interface {
+	SatisfyShardAckPolicy(ctx context.Context, groupID string, ack iwire.AckPolicy) error
+}
+
+// GroupWatchSource streams committed change events for a single Raft
+// group/shard. *collections.ChangeStream satisfies this interface directly.
+type GroupWatchSource interface {
+	TryNext() (collections.ChangeEvent, bool, error)
+	Next(ctx context.Context) (collections.ChangeEvent, error)
+	ResumeToken() collections.ChangeResumeToken
+	LatestScannedToken() collections.ChangeResumeToken
+	Close() error
+}
+
+// ClusterMultiGroupWatchProvider is an optional extension interface that a
+// ClusterSubmitter may implement to serve multi-group LSN-ordered $watch
+// streams across all Raft groups matching a database, collection, or prefix.
+type ClusterMultiGroupWatchProvider interface {
+	ListWatchGroups(ctx context.Context, collection, collectionPrefix string) ([]string, error)
+	OpenGroupWatch(ctx context.Context, groupID string, opts collections.WatchOptions, resumeAfter []byte) (GroupWatchSource, error)
 }
 
 // VectorPartitionMutationAdmissionProviderV1 is the M7 extension point for
