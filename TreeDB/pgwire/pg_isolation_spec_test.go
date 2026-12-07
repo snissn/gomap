@@ -22,6 +22,7 @@ type isolationStep struct {
 // named sessions, named steps, and explicit step permutations.
 type isolationSpec struct {
 	name         string
+	useNative    bool
 	setup        []string
 	teardown     []string
 	sessions     []string
@@ -35,7 +36,12 @@ func runIsolationSpec(t *testing.T, spec isolationSpec) {
 	t.Helper()
 	for pIdx, perm := range spec.permutations {
 		t.Run(fmt.Sprintf("%s/perm_%d", spec.name, pIdx), func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			var env *testEnv
+			if spec.useNative {
+				env = startNativeTestServer(t, Config{})
+			} else {
+				env = startTestServer(t, Config{})
+			}
 			admin := dialPG(t, "tcp", env.addr, false)
 			defer admin.close()
 
@@ -222,6 +228,63 @@ func TestPGWire_PostgresIsolationSpecs(t *testing.T) {
 	}
 
 	for _, sp := range specs {
+		runIsolationSpec(t, sp)
+	}
+
+	// Run ENGINE=row (template-v1) multi-session isolation specs as well (enabled by #6632).
+	rowSpecs := []isolationSpec{
+		{
+			name:      "row_update_conflict_both_orders",
+			useNative: true,
+			setup: []string{
+				`CREATE TABLE t (id TEXT PRIMARY KEY, v INT) ENGINE = row`,
+				`INSERT INTO t (id, v) VALUES ('1', 10)`,
+			},
+			sessions: []string{"s1", "s2"},
+			steps: map[string]isolationStep{
+				"s1_begin":  {name: "s1_begin", session: "s1", sql: `BEGIN`},
+				"s2_begin":  {name: "s2_begin", session: "s2", sql: `BEGIN`},
+				"s1_lit":    {name: "s1_lit", session: "s1", sql: `SELECT 1 + 1`, wantScalar: "2"},
+				"s1_upd":    {name: "s1_upd", session: "s1", sql: `UPDATE t SET v = 11 WHERE id = '1'`},
+				"s2_upd":    {name: "s2_upd", session: "s2", sql: `UPDATE t SET v = 22 WHERE id = '1'`},
+				"s1_commit": {name: "s1_commit", session: "s1", sql: `COMMIT`},
+				"s2_abort":  {name: "s2_abort", session: "s2", sql: `COMMIT`, wantConflict: true},
+				"s2_commit": {name: "s2_commit", session: "s2", sql: `COMMIT`},
+				"s1_abort":  {name: "s1_abort", session: "s1", sql: `COMMIT`, wantConflict: true},
+			},
+			permutations: [][]string{
+				{"s1_begin", "s2_begin", "s1_lit", "s1_upd", "s2_upd", "s1_commit", "s2_abort"},
+				{"s1_begin", "s2_begin", "s1_upd", "s2_upd", "s2_commit", "s1_abort"},
+			},
+		},
+		{
+			name:      "row_three_session_snapshot_visibility",
+			useNative: true,
+			setup: []string{
+				`CREATE TABLE t (id TEXT PRIMARY KEY, v INT) ENGINE = row`,
+				`INSERT INTO t (id, v) VALUES ('1', 10), ('2', 20)`,
+			},
+			sessions: []string{"s1", "s2", "s3"},
+			steps: map[string]isolationStep{
+				"s1_begin":    {name: "s1_begin", session: "s1", sql: `BEGIN READ ONLY`},
+				"s1_sum_init": {name: "s1_sum_init", session: "s1", sql: `SELECT SUM(v) FROM t`, wantScalar: "30"},
+				"s2_begin":    {name: "s2_begin", session: "s2", sql: `BEGIN`},
+				"s2_ins":      {name: "s2_ins", session: "s2", sql: `INSERT INTO t (id, v) VALUES ('3', 30)`},
+				"s2_commit":   {name: "s2_commit", session: "s2", sql: `COMMIT`},
+				"s3_begin":    {name: "s3_begin", session: "s3", sql: `BEGIN READ ONLY`},
+				"s3_sum_mid":  {name: "s3_sum_mid", session: "s3", sql: `SELECT SUM(v) FROM t`, wantScalar: "60"},
+				"s1_sum_late": {name: "s1_sum_late", session: "s1", sql: `SELECT SUM(v) FROM t`, wantScalar: "30"},
+				"s1_commit":   {name: "s1_commit", session: "s1", sql: `COMMIT`},
+				"s3_commit":   {name: "s3_commit", session: "s3", sql: `COMMIT`},
+			},
+			permutations: [][]string{
+				{"s1_begin", "s1_sum_init", "s2_begin", "s2_ins", "s2_commit", "s3_begin", "s3_sum_mid", "s1_sum_late", "s1_commit", "s3_commit"},
+			},
+			verifySQL:  `SELECT SUM(v) FROM t`,
+			wantVerify: "60",
+		},
+	}
+	for _, sp := range rowSpecs {
 		runIsolationSpec(t, sp)
 	}
 }

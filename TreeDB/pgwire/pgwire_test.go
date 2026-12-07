@@ -427,6 +427,7 @@ func TestPGWire_MapErrorSQLState(t *testing.T) {
 	}{
 		{tdbsql.ErrSyntax, SQLStateSyntaxError},
 		{tdbsql.ErrUnsupportedSQL, SQLStateFeatureNotSupported},
+		{tdbsql.ErrReadOnlyTransaction, SQLStateReadOnlySQLTransaction},
 		{tdbsql.ErrTransactionsUnsupported, SQLStateFeatureNotSupported},
 		{collections.ErrCollectionNotFound, SQLStateUndefinedTable},
 		{collections.ErrDocumentExists, SQLStateUniqueViolation},
@@ -2182,8 +2183,8 @@ func TestPGWire_BeginIsolationLevelAndReadOnlyWhitespace(t *testing.T) {
 		if res.err == nil {
 			t.Fatalf("%q: expected INSERT to fail in read-only transaction, got nil", stmt)
 		}
-		if res.err.Code != SQLStateFeatureNotSupported {
-			t.Fatalf("%q: expected SQLSTATE %s on write in read-only tx, got %v", stmt, SQLStateFeatureNotSupported, res.err)
+		if res.err.Code != SQLStateReadOnlySQLTransaction {
+			t.Fatalf("%q: expected SQLSTATE %s on write in read-only tx, got %v", stmt, SQLStateReadOnlySQLTransaction, res.err)
 		}
 		if c.state != 'E' {
 			t.Fatalf("%q: expected failed tx state 'E', got %q", stmt, c.state)

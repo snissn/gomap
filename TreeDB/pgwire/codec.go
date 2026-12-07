@@ -53,20 +53,21 @@ const (
 
 // PostgreSQL SQLSTATE error codes.
 const (
-	SQLStateSyntaxError          = "42601"
-	SQLStateFeatureNotSupported  = "0A000"
-	SQLStateSerializationFailure = "40001"
-	SQLStateUniqueViolation      = "23505"
-	SQLStateInFailedTxn          = "25P02"
-	SQLStateUndefinedTable       = "42P01"
-	SQLStateUndefinedObject      = "42704"
-	SQLStateNotNullViolation     = "23502"
-	SQLStateInvalidParameter     = "22023"
-	SQLStateInvalidTextRepr      = "22P02"
-	SQLStateProgramLimitExceeded = "54000"
-	SQLStateQueryCanceled        = "57014"
-	SQLStateProtocolViolation    = "08P01"
-	SQLStateInternalError        = "XX000"
+	SQLStateSyntaxError            = "42601"
+	SQLStateFeatureNotSupported    = "0A000"
+	SQLStateSerializationFailure   = "40001"
+	SQLStateUniqueViolation        = "23505"
+	SQLStateReadOnlySQLTransaction = "25006"
+	SQLStateInFailedTxn            = "25P02"
+	SQLStateUndefinedTable         = "42P01"
+	SQLStateUndefinedObject        = "42704"
+	SQLStateNotNullViolation       = "23502"
+	SQLStateInvalidParameter       = "22023"
+	SQLStateInvalidTextRepr        = "22P02"
+	SQLStateProgramLimitExceeded   = "54000"
+	SQLStateQueryCanceled          = "57014"
+	SQLStateProtocolViolation      = "08P01"
+	SQLStateInternalError          = "XX000"
 )
 
 // Frontend message type bytes.
@@ -147,6 +148,9 @@ func MapError(err error) *PGError {
 	}
 	if errors.Is(err, tdbsql.ErrSyntax) {
 		return &PGError{Code: SQLStateSyntaxError, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+		return &PGError{Code: SQLStateReadOnlySQLTransaction, Message: err.Error()}
 	}
 	if errors.Is(err, tdbsql.ErrUnsupportedSQL) ||
 		errors.Is(err, tdbsql.ErrTransactionsUnsupported) ||

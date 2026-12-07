@@ -2,6 +2,7 @@ package sql
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -19,6 +20,11 @@ var (
 	// ErrTransactionsUnsupported is returned fail-closed when BeginTx requests
 	// a read-write transaction.
 	ErrTransactionsUnsupported = errors.New("treedb/sql: read-write transactions are unsupported")
+
+	// ErrReadOnlyTransaction is returned when a write statement is attempted
+	// inside a read-only transaction (PostgreSQL SQLSTATE 25006). It wraps
+	// ErrTransactionsUnsupported for backward compatibility.
+	ErrReadOnlyTransaction = fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
 )
 
 // Stmt is the root AST node interface for a parsed SQL statement.

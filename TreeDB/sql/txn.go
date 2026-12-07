@@ -758,7 +758,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, err
 	}
 	if c.inReadOnlyTx {
-		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
 	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
@@ -1414,7 +1414,10 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		return nil, err
 	}
 	if sel.HasExtended || sel.From.Name == "" {
-		return nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins, literal SELECT) is not supported inside a transaction", ErrTransactionsUnsupported)
+		if isPureLiteralSelect(sel) {
+			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+		}
+		return nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins) is not supported inside a transaction", ErrTransactionsUnsupported)
 	}
 	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
 	if err != nil {
@@ -1453,6 +1456,88 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		return nil, err
 	}
 	return newQueryRows(cs, res), nil
+}
+
+// isPureLiteralSelect reports whether sel is a tableless SELECT that performs
+// zero table/view reads (no FROM, CTEs, JOINs, UNNEST, EXPLAIN, subqueries, or
+// window functions) and is therefore snapshot-safe inside an active transaction.
+func isPureLiteralSelect(sel *SelectStmt) bool {
+	if sel == nil || sel.Explain || len(sel.With) > 0 || sel.From.Name != "" || sel.From.Subquery != nil ||
+		sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 {
+		return false
+	}
+	for _, item := range sel.Select {
+		if item.Star || !exprIsPureLiteralSafe(item.Expr) {
+			return false
+		}
+	}
+	if !exprIsPureLiteralSafe(sel.Where) || !exprIsPureLiteralSafe(sel.Having) ||
+		!exprIsPureLiteralSafe(sel.Limit) || !exprIsPureLiteralSafe(sel.Offset) {
+		return false
+	}
+	for _, g := range sel.GroupBy {
+		if !exprIsPureLiteralSafe(g) {
+			return false
+		}
+	}
+	for _, ob := range sel.OrderBy {
+		if !exprIsPureLiteralSafe(ob.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func exprIsPureLiteralSafe(e Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return true
+	case *UnaryExpr:
+		return exprIsPureLiteralSafe(n.Child)
+	case *BinaryExpr:
+		return exprIsPureLiteralSafe(n.Left) && exprIsPureLiteralSafe(n.Right)
+	case *BetweenExpr:
+		return exprIsPureLiteralSafe(n.Child) && exprIsPureLiteralSafe(n.Low) && exprIsPureLiteralSafe(n.High)
+	case *InExpr:
+		if !exprIsPureLiteralSafe(n.Child) {
+			return false
+		}
+		for _, item := range n.List {
+			if !exprIsPureLiteralSafe(item) {
+				return false
+			}
+		}
+		return true
+	case *LikeExpr:
+		return exprIsPureLiteralSafe(n.Child) && exprIsPureLiteralSafe(n.Pattern)
+	case *JSONPathExpr:
+		return exprIsPureLiteralSafe(n.Target)
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if !exprIsPureLiteralSafe(arg) {
+				return false
+			}
+		}
+		return true
+	case *CastExpr:
+		return exprIsPureLiteralSafe(n.Expr)
+	case *CaseExpr:
+		if !exprIsPureLiteralSafe(n.Operand) || !exprIsPureLiteralSafe(n.Else) {
+			return false
+		}
+		for _, w := range n.Whens {
+			if !exprIsPureLiteralSafe(w.Cond) || !exprIsPureLiteralSafe(w.Result) {
+				return false
+			}
+		}
+		return true
+	default:
+		// Fail closed on SubqueryExpr, InSubqueryExpr, ExistsExpr, WindowExpr, or unknown nodes.
+		return false
+	}
 }
 
 func executeSelectInTx(

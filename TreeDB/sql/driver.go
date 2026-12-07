@@ -729,7 +729,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
 	if c.inReadOnlyTx {
-		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		return nil, ErrReadOnlyTransaction
 	}
 	if c.activeTx != nil {
 		return c.execDMLASTInTx(ctx, stmt, args)
