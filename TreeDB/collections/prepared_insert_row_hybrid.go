@@ -1638,10 +1638,7 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() (outIDs [][]byte
 			})
 			stats.Publish = time.Since(publishStart)
 			if err != nil {
-				if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
-					return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
-				}
-				return nil, err
+				return nil, wrapPreparedOrderedRootLimitError(intent, err)
 			}
 			if len(rootIDs) != len(publishRootNames) {
 				return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
@@ -1995,11 +1992,7 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, r
 			}
 			stats.Publish = time.Since(publishStart)
 			if err != nil {
-				if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) ||
-					errors.Is(err, backenddb.ErrPreparedRootPointProfileLimit) {
-					return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
-				}
-				return nil, err
+				return nil, wrapPreparedOrderedRootLimitError(intent, err)
 			}
 			if len(rootIDs) != len(rootNames) {
 				return nil, unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))

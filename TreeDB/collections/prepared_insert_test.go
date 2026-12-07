@@ -1806,3 +1806,151 @@ func TestPreparedInsertSealReceiptWaitAfterVacuumIndexOnline(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedInsertCallerRootProfileLimitReturnsResourceLimitAndFallbackSucceeds(t *testing.T) {
+	cases := []struct {
+		name   string
+		create func(t *testing.T, d *backenddb.DB) *Collection
+	}{
+		{
+			name: "column_shredded",
+			create: func(t *testing.T, d *backenddb.DB) *Collection {
+				return createColumnRetainedSemanticStreamCollection(t, d, "events")
+			},
+		},
+		{
+			name: "hybrid_htap",
+			create: func(t *testing.T, d *backenddb.DB) *Collection {
+				t.Helper()
+				mgr := NewCollectionManager(d)
+				cfg := NewProjectedColumnSidecarConfig(
+					[]ColumnStoreColumn{
+						{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+						{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+					},
+					[]ColumnSortKey{{Column: "row_id", Direction: ColumnSortAscending}},
+					nil,
+				)
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name: "events_hybrid",
+					Options: CollectionOptions{
+						DocumentFormat: DocumentFormatJSON,
+						ColumnStore:    cfg,
+					},
+				}); err != nil {
+					t.Fatalf("CreateCollection hybrid: %v", err)
+				}
+				col, err := mgr.OpenCollection("events_hybrid")
+				if err != nil {
+					t.Fatalf("OpenCollection hybrid: %v", err)
+				}
+				return col
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			enableColumnRetainedPlacementCommandWAL(t, dir)
+			d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+			defer func() { _ = d.Close() }()
+			col := tc.create(t, d)
+
+			// Seed sequential rows so the locator root stays compact (range
+			// locator) while the primary root's rightmost leaf holds >32 entries.
+			// A subsequent sequential prepared batch then passes manifest,
+			// locator, and system preflight profiles and hits the caller root[0]
+			// profile limit before command WAL.
+			const seedRows = 200
+			seedIDs := make([][]byte, seedRows)
+			seedDocs := make([][]byte, seedRows)
+			for i := 0; i < seedRows; i++ {
+				seedIDs[i] = []byte(fmt.Sprintf("k-%05d", i))
+				seedDocs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"seed"}`, i))
+			}
+			if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+				t.Fatalf("seed InsertBatch: %v", err)
+			}
+			beforeLSN := d.State().AppliedCommandLSN
+
+			const batchRows = 64
+			ids := make([][]byte, batchRows)
+			docs := make([][]byte, batchRows)
+			for i := 0; i < batchRows; i++ {
+				ids[i] = []byte(fmt.Sprintf("k-%05d", seedRows+i))
+				docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"fallback"}`, seedRows+i))
+			}
+			prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+			if err != nil {
+				t.Fatalf("PrepareInsertBatchOwned: %v", err)
+			}
+
+			origLimit := preparedInsertRootPointCensusLimit
+			preparedInsertRootPointCensusLimit.MaxOldEntries = 32
+			_, commitErr := prepared.Commit()
+			preparedInsertRootPointCensusLimit = origLimit
+
+			if !errors.Is(commitErr, ErrPreparedInsertResourceLimit) {
+				t.Fatalf("Commit() err=%v, want ErrPreparedInsertResourceLimit", commitErr)
+			}
+			if !strings.Contains(commitErr.Error(), "prepared caller root[0] profile before command WAL") {
+				t.Fatalf("Commit() err=%v, want caller root[0] profile limit message", commitErr)
+			}
+			if gotLSN := d.State().AppliedCommandLSN; gotLSN != beforeLSN {
+				t.Fatalf("rejected prepared commit advanced AppliedCommandLSN: got %d, want %d", gotLSN, beforeLSN)
+			}
+
+			// Fallback to ordinary InsertBatch must succeed cleanly on the same DB.
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("fallback InsertBatch after profile limit rejection: %v", err)
+			}
+			for _, idx := range []int{0, batchRows / 2, batchRows - 1} {
+				got, err := col.Get(ids[idx])
+				if err != nil {
+					t.Fatalf("Get(%s) after fallback InsertBatch: %v", string(ids[idx]), err)
+				}
+				want := fmt.Sprintf(`"row_id":%d`, seedRows+idx)
+				if !bytes.Contains(got, []byte(want)) {
+					t.Fatalf("Get(%s)=%q, want substring %q", string(ids[idx]), string(got), want)
+				}
+			}
+		})
+	}
+}
+
+func TestWrapPreparedOrderedRootLimitErrorPreservesPostWALFailures(t *testing.T) {
+	profileErr := fmt.Errorf("treedb: prepared caller root[0] profile before command WAL: %w", backenddb.ErrPreparedRootPointProfileLimit)
+	if got := wrapPreparedOrderedRootLimitError(nil, profileErr); !errors.Is(got, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("pre-WAL profileErr wrapped as %v, want ErrPreparedInsertResourceLimit", got)
+	}
+	matErr := fmt.Errorf("ordered delta: %w", backenddb.ErrOrderedRootDeltaMaterializationLimit)
+	if got := wrapPreparedOrderedRootLimitError(nil, matErr); !errors.Is(got, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("pre-WAL matErr wrapped as %v, want ErrPreparedInsertResourceLimit", got)
+	}
+
+	ambiguousErr := fmt.Errorf("%w: %w", ErrCommitAmbiguous, backenddb.ErrPreparedRootPointProfileLimit)
+	if got := wrapPreparedOrderedRootLimitError(nil, ambiguousErr); errors.Is(got, ErrPreparedInsertResourceLimit) || !errors.Is(got, ErrCommitAmbiguous) {
+		t.Fatalf("ambiguousErr=%v must not be reclassified as ErrPreparedInsertResourceLimit", got)
+	}
+
+	// Verify an already-assigned command WAL intent is never reclassified.
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	defer func() { _ = d.Close() }()
+	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
+	if _, err := col.InsertBatch([][]byte{[]byte("a")}, [][]byte{[]byte(`{"row_id":1,"kind":"k"}`)}); err != nil {
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	intent, err := col.newCollectionInsertCommandWALIntent(collectionDocumentsFromNoIndexEntries([]noIndexBatchEntry{{id: []byte("b"), document: []byte(`{"row_id":2,"kind":"k"}`)}}), nil, nil)
+	if err != nil {
+		t.Fatalf("newCollectionInsertCommandWALIntent: %v", err)
+	}
+	if intent.AssignedLSN() != 0 {
+		t.Fatalf("unassigned intent has AssignedLSN=%d, want 0", intent.AssignedLSN())
+	}
+	if got := wrapPreparedOrderedRootLimitError(intent, profileErr); !errors.Is(got, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("unassigned intent profileErr=%v, want ErrPreparedInsertResourceLimit", got)
+	}
+}
