@@ -350,6 +350,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 	default:
 		if p.isIdentWord("TABLE") {
 			stmt, err = p.parseTableShorthand()
+		} else if p.isIdentWord("REINDEX") {
+			stmt, err = p.parseReindex()
 		} else {
 			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
@@ -3023,6 +3025,45 @@ func (p *parser) parseTruncate() (Stmt, error) {
 		return nil, err
 	}
 	return &TruncateTableStmt{Table: tbl}, nil
+}
+
+func (p *parser) parseReindex() (Stmt, error) {
+	p.advance() // consume REINDEX
+	if p.isIdentWord("TABLE") {
+		p.advance()
+		tbl, err := p.parseTableName()
+		if err != nil {
+			return nil, err
+		}
+		return &ReindexStmt{
+			Kind:  "TABLE",
+			Table: tbl,
+		}, nil
+	}
+	if p.isIdentWord("INDEX") {
+		p.advance()
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		if p.cur.Kind != TokOn {
+			return nil, fmt.Errorf("%w: REINDEX INDEX requires ON table_name", ErrUnsupportedSQL)
+		}
+		p.advance() // consume ON
+		tbl, err := p.parseTableName()
+		if err != nil {
+			return nil, err
+		}
+		return &ReindexStmt{
+			Kind:  "INDEX",
+			Name:  name,
+			Table: tbl,
+		}, nil
+	}
+	if p.cur.Kind == TokEOF {
+		return nil, fmt.Errorf("%w: unexpected EOF after REINDEX", ErrSyntax)
+	}
+	return nil, fmt.Errorf("%w: DDL statement REINDEX %s is not supported (expected TABLE or INDEX)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 }
 
 func (p *parser) parseAlter() (Stmt, error) {
