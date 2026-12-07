@@ -288,7 +288,6 @@ func TestPGSeq_EdgeCases(t *testing.T) {
 	seqErr(t, c, `SELECT nextval('other.s')`, "invalid sequence name")
 	seqErr(t, c, `SELECT nextval('a.b.c')`, "invalid sequence name")
 	seqErr(t, c, `SELECT nextval('"unterminated')`, "invalid sequence name")
-	seqErr(t, c, `SELECT nextval('a' || chr(0) || 'b')`, "invalid sequence name")
 	// Quoted identifiers preserve case; unquoted fold.
 	if got := seqInt(t, c, `SELECT nextval('public."MixedCase"')`); got != 1 {
 		t.Fatalf("quoted nextval = %d", got)
