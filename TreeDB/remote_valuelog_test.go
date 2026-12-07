@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,9 +35,6 @@ func (c *countingRemoteReader) Close() error {
 }
 
 func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 	srcDir := t.TempDir()
 	opts := OptionsFor(ProfileDurable, srcDir)
 	opts.IndexOuterLeavesInValueLog = true
@@ -362,9 +358,6 @@ func makeCapturedRemoteSegs(captured []capturedRemoteSeg) ([]RemoteValueLogSegme
 }
 
 func TestHybridRemoteReadWrite_OpenWriteReopenWALReplayAndFileIDFloor(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 96)
 
 	// Record max remote seq per lane so we can assert every local segment starts strictly above it.
@@ -586,9 +579,6 @@ func TestHybridRemoteReadWrite_ErrSegmentIDRangeAtMaxSeq(t *testing.T) {
 }
 
 func TestHybridRemoteReadWrite_MaintenanceSkipsRemoteSegmentsAndZeroActionableDebt(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 64)
 
 	segs, readers := makeCapturedRemoteSegs(captured)
@@ -704,9 +694,6 @@ func TestHybridRemoteReadWrite_MaintenanceSkipsRemoteSegmentsAndZeroActionableDe
 }
 
 func TestHybridRemoteReadWrite_ExplicitRemoteOnlySourceFileIDsRewriteIsNoOp(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 	dstDir, captured, _ := buildRemoteIndexOnlyFixture(t, 32)
 	var remoteValFileID uint32
 	for _, c := range captured {
@@ -765,9 +752,6 @@ func TestHybridRemoteReadWrite_ExplicitRemoteOnlySourceFileIDsRewriteIsNoOp(t *t
 }
 
 func TestHybridRemoteReadWrite_PendingWALReplayAndStandaloneLeafLogRespectRemoteFloor(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 
 	// Scenario A: Pending command-WAL mutation with ZERO local leaf_vlog files on disk.
 	// Reopening must seed newReplayInlineAppender from mounted remote maxima before

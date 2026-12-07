@@ -98,7 +98,7 @@ func syncPrimarySnapshotNamespaceV5(dir string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(rootpublication.SyncStableNamespace(parent), parent.Close())
+	return errors.Join(syncSnapshotRebindNamespace(parent), parent.Close())
 }
 func copyPrimarySnapshotIndexV5(ctx context.Context, dir, path string) (name string, size int64, result error) {
 	source, err := os.Open(path)

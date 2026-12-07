@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,9 +96,6 @@ func (c *countingPutBackend) GetRangeVerified(ctx context.Context, key string, o
 }
 
 func TestFSBackend_PublishAndOpenRemoteSnapshot_KV(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 
 	ctx := context.Background()
 	srcDir := t.TempDir()
@@ -253,9 +249,6 @@ func TestFSBackend_PublishAndOpenRemoteSnapshot_KV(t *testing.T) {
 }
 
 func TestFSBackend_PublishAndOpenRemoteSnapshot_CollectionsTCA(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 
 	ctx := context.Background()
 	srcDir := t.TempDir()
@@ -775,9 +768,6 @@ func TestDiskRangeBlockCache_CorruptEntryFallsBackToRemote(t *testing.T) {
 }
 
 func TestOpenRemoteSnapshot_MetaSHA256AndPostOpenValidityMarker(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 
 	ctx := context.Background()
 	srcDir := t.TempDir()
@@ -980,9 +970,6 @@ func TestBlockCache_BlockSizeIsolationAcrossReaders(t *testing.T) {
 }
 
 func TestPublishIncrementalSnapshot_OOfDelta(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 
 	ctx := context.Background()
 	srcDir := t.TempDir()
@@ -1122,9 +1109,6 @@ func TestPublishIncrementalSnapshot_OOfDelta(t *testing.T) {
 }
 
 func TestPublishIncrementalSnapshot_DestinationAndIdentityGuards(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
 	ctx := context.Background()
 	fsBackend, err := objstore.NewFSBackend(t.TempDir())
 	if err != nil {

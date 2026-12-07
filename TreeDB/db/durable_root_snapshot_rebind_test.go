@@ -24,8 +24,8 @@ func TestRebindDurableRootSnapshotV1PreservesBothSlotsAndExactTargetIdentity(t *
 }
 
 func testRebindDurableRootSnapshotBothSlots(t *testing.T, directory bool) {
-	if !rootpublication.StableRelativeNamespaceSupported() {
-		t.Skip("snapshot rebind requires durable rename and removal namespaces")
+	if !rootpublication.StableNamespaceCreationSupported() {
+		t.Skip("snapshot rebind requires durable file persistence support")
 	}
 	source := filepath.Join(t.TempDir(), "source")
 	if directory {

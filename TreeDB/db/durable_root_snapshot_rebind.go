@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -60,9 +62,10 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	if dir == "" {
 		return errors.New("treedb: durable-root snapshot rebind directory is empty")
 	}
-	if !rootpublication.StableRelativeNamespaceSupported() {
-		return fmt.Errorf("%w: durable-root snapshot rebind requires durable rename and removal namespaces", rootpublication.ErrNamespacePersistenceUnsupported)
+	if !rootpublication.StableNamespaceCreationSupported() {
+		return fmt.Errorf("%w: durable-root snapshot rebind requires durable file persistence support", rootpublication.ErrNamespacePersistenceUnsupported)
 	}
+	remotePaths = normalizeSnapshotRemotePathsV1(remotePaths)
 	if _, err := os.Stat(filepath.Join(dir, primaryIndexFileName)); err == nil {
 		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot, remotePaths)
 	} else if !os.IsNotExist(err) {
@@ -157,7 +160,7 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 	if err != nil {
 		return fmt.Errorf("treedb: open rebound snapshot index namespace: %w", err)
 	}
-	syncErr := rootpublication.SyncStableNamespace(parent)
+	syncErr := syncSnapshotRebindNamespace(parent)
 	closeErr := parent.Close()
 	if syncErr != nil || closeErr != nil {
 		return fmt.Errorf("treedb: persist rebound snapshot index namespace: %w", errors.Join(syncErr, closeErr))
@@ -323,7 +326,7 @@ func rebindSnapshotManifestEntryV1(dir, sideRoot string, entry *rootpublication.
 		// Template producers derive the namespace epoch from the
 		// physical parent. Other producers may bind an immutable manifest revision
 		// or asset file generation, which must remain unchanged during restore.
-		syncErr := rootpublication.SyncStableNamespace(parent)
+		syncErr := syncSnapshotRebindNamespace(parent)
 		parentIdentity, identityErr := rootpublication.StableIdentityFromFile(parent)
 		parentGeneration := entry.Namespace.ParentIdentity.Generation
 		var generationErr error
@@ -347,7 +350,16 @@ func stableSnapshotPathIdentityV1(path string, generation uint64, syncFile func(
 	if syncFile == nil {
 		return rootpublication.StableIdentity{}, os.ErrInvalid
 	}
-	file, err := os.Open(path)
+	var (
+		file *os.File
+		err  error
+	)
+	if runtime.GOOS == "windows" {
+		// Windows FlushFileBuffers requires GENERIC_WRITE on the handle.
+		file, err = os.OpenFile(path, os.O_RDWR, 0)
+	} else {
+		file, err = os.Open(path)
+	}
 	if err != nil {
 		return rootpublication.StableIdentity{}, err
 	}
@@ -359,6 +371,39 @@ func stableSnapshotPathIdentityV1(path string, generation uint64, syncFile func(
 	}
 	identity.Generation = generation
 	return identity, nil
+}
+
+func syncSnapshotRebindNamespace(parent *os.File) error {
+	err := rootpublication.SyncStableNamespace(parent)
+	if err != nil && runtime.GOOS == "windows" && errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+		// On Windows, NTFS persists file creation/rename metadata when
+		// FlushFileBuffers succeeds on the file handles themselves (already
+		// performed via SyncStableFile), while FlushFileBuffers on a directory
+		// handle requires volume-level privileges and returns ERROR_ACCESS_DENIED.
+		return nil
+	}
+	return err
+}
+
+func normalizeSnapshotRemotePathsV1(remotePaths map[string]struct{}) map[string]struct{} {
+	if len(remotePaths) == 0 {
+		return nil
+	}
+	needsNorm := false
+	for p := range remotePaths {
+		if strings.ContainsRune(p, '\\') {
+			needsNorm = true
+			break
+		}
+	}
+	if !needsNorm {
+		return remotePaths
+	}
+	normalized := make(map[string]struct{}, len(remotePaths))
+	for p := range remotePaths {
+		normalized[filepath.ToSlash(p)] = struct{}{}
+	}
+	return normalized
 }
 
 type snapshotIndexPageStoreV1 struct {

@@ -1341,4 +1341,22 @@ strictly above each lane's remote `FileID` floor and each namespace's remote
   `RemainingDebt.*`) and reported separately under `RemoteImmutableSkipped*`
   counters so operators can distinguish immutable cold remote bytes from local
   reclaimable debt.
+- **Opt-in remote-to-local cold-tier rehydration (`ValueLogRewriteOnlineOptions.AllowRemoteRehydration`):**
+  When `AllowRemoteRehydration` is `false` (default), `ValueLogRewritePlan` and
+  `ValueLogRewriteOnline` preserve the immutable remote skip above. When
+  `AllowRemoteRehydration` is explicitly set to `true` on a hybrid read-write DB,
+  `ValueLogRewritePlan` and `ValueLogRewriteOnline` may select mounted remote
+  `value_vlog` segments (including dead-heavy or fully-dead remote segments
+  under sparse stale thresholds) and copy any surviving live records into fresh
+  **local** value-log segments, updating index pointers atomically on commit.
+  - **Non-destructive remote retirement invariant:** TreeDB NEVER calls
+    `os.Remove`, `MarkZombie`, or `Close` on mounted remote segments during
+    rehydration or `ValueLogGC`. Once a selected remote segment has zero
+    remaining live references after the rewrite commit, its segment ID and
+    canonical diagnostic path are reported in deterministic ascending-ID order
+    in `ValueLogRewriteStats.RetiredRemoteSegmentIDs` and
+    `ValueLogRewriteStats.RetiredRemoteSegmentPaths` so the caller or
+    object-store lifecycle layer can unmount or garbage-collect the cold object
+    externally.
+
 
