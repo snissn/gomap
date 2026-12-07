@@ -2402,3 +2402,56 @@ func TestPGWave3_CodexRound35Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound36Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4826491513: suppress insignificant integer zero when integer mask has no '0' slot
+	// and a decimal point is present, while keeping '0' for integer-only masks and mandatory '0' masks.
+	toCharCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_char(-0.1, 'FM9.99')`, "-.1"},
+		{`SELECT to_char(-0.1, '99.99')`, "  -.10"},
+		{`SELECT to_char(0.1, 'FM9.99')`, ".1"},
+		{`SELECT to_char(0.1, '99.99')`, "   .10"},
+		{`SELECT to_char(-0.1, 'FM0.99')`, "-0.1"},
+		{`SELECT to_char(0, '99')`, "  0"},
+		{`SELECT to_char(0, 'FM99')`, "0"},
+		{`SELECT to_char(0, 'FM9.00')`, ".00"},
+	}
+	for _, tc := range toCharCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// 2. Codex P2 #4826491520: reject year 0000 in pg_input_is_valid for date/timestamp/timestamptz.
+	for _, tc := range []struct {
+		input string
+		typ   string
+		want  bool
+	}{
+		{"0000-02-03", "date", false},
+		{"0000-02-03 12:00:00", "timestamp", false},
+		{"0000-02-03 12:00:00+00:00", "timestamptz", false},
+		{"0001-02-03", "date", true},
+		{"0001-02-03 12:00:00", "timestamp", true},
+	} {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.input, tc.typ).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, %q) err: %v", tc.input, tc.typ, err)
+		}
+		if got != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = %v, want %v", tc.input, tc.typ, got, tc.want)
+		}
+	}
+}

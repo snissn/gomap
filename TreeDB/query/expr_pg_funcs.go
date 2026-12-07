@@ -545,8 +545,8 @@ func pgIsValidDate(trimmed string) bool {
 		"2 Jan 2006",
 		"02-Jan-2006",
 	} {
-		if _, err := time.Parse(layout, trimmed); err == nil {
-			return true
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t.Year() != 0
 		}
 	}
 	return false
@@ -578,6 +578,9 @@ func pgIsValidTimestamp(trimmed string) bool {
 		"2006-01-02",
 	} {
 		if t, err := time.Parse(layout, trimmed); err == nil {
+			if t.Year() == 0 {
+				return false
+			}
 			_, offSec := t.Zone()
 			if offSec < -maxPGTZOffsetSec || offSec > maxPGTZOffsetSec {
 				return false
@@ -1945,8 +1948,11 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 		}
 	}
 
-	// Handle overflow: if integer digits exceed intSlots (unless intStr == "0" and intSlots == 0).
-	if intStr == "0" && intSlots == 0 {
+	// Suppress insignificant integer zero when either there are no integer slots,
+	// or there is a decimal point and no mandatory '0' slot in the integer mask
+	// (PostgreSQL formatting rules: e.g. to_char(-0.1, 'FM9.99') -> '-.1',
+	// to_char(-0.1, '99.99') -> '  -.10', while to_char(0, '99') -> '  0').
+	if intStr == "0" && (intSlots == 0 || (firstZeroInt < 0 && decimalIdx >= 0)) {
 		intStr = ""
 	}
 	overflow := len(intStr) > intSlots
