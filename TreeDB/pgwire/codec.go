@@ -621,13 +621,18 @@ type valueEncodeError struct {
 func (e valueEncodeError) Error() string { return e.err.Error() }
 func (e valueEncodeError) Unwrap() error { return e.err }
 
-// writeQueryValueDataRow writes a PG wire DataRow directly from typed
-// query.Value slices without boxing through database/sql driver.Value or any.
-func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) error {
-	b := wc.writeBuf[:0]
+const dataRowBatchFlushThreshold = 24 * 1024
+
+// appendQueryValueDataRowFramed appends a complete framed PG wire DataRow
+// message ('D' + int32 length + int16 ncols + column payloads) to b.
+// On encode error, b is truncated back to its original length so no partial
+// DataRow frame is left in the buffer.
+func appendQueryValueDataRowFramed(b []byte, vals []query.Value, cols []colDesc) ([]byte, error) {
+	frameStart := len(b)
+	b = append(b, respDataRow, 0, 0, 0, 0)
 	b = binary.BigEndian.AppendUint16(b, uint16(len(vals)))
 	for i := range vals {
-		v := vals[i]
+		v := &vals[i]
 		switch v.Kind {
 		case query.KindMissing, query.KindNull, query.KindObjectID:
 			b = binary.BigEndian.AppendUint32(b, 0xffffffff) // -1 = NULL
@@ -644,18 +649,59 @@ func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) e
 		startPos := len(b)
 		var err error
 		if format == FormatBinary {
-			b, err = appendEncodedQueryValueBinary(b, v, oid)
+			b, err = appendEncodedQueryValueBinary(b, *v, oid)
 		} else {
-			b, err = appendEncodedQueryValueText(b, v, oid)
+			b, err = appendEncodedQueryValueText(b, *v, oid)
 		}
 		if err != nil {
-			wc.writeBuf = b[:0]
-			return valueEncodeError{err: err}
+			return b[:frameStart], valueEncodeError{err: err}
 		}
 		binary.BigEndian.PutUint32(b[lenPos:lenPos+4], uint32(len(b)-startPos))
 	}
+	binary.BigEndian.PutUint32(b[frameStart+1:frameStart+5], uint32(len(b)-frameStart-1))
+	return b, nil
+}
+
+// writeQueryValueDataRow writes a PG wire DataRow directly from typed
+// query.Value slices without boxing through database/sql driver.Value or any.
+func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) error {
+	b, err := appendQueryValueDataRowFramed(wc.writeBuf[:0], vals, cols)
+	if err != nil {
+		wc.writeBuf = b[:0]
+		return err
+	}
 	wc.writeBuf = b
-	return wc.writeMsg(respDataRow, b)
+	_, err = wc.w.Write(b)
+	return err
+}
+
+func (wc *wireConn) beginDataRowBatch() {
+	wc.writeBuf = wc.writeBuf[:0]
+}
+
+func (wc *wireConn) appendBatchedQueryValueDataRow(vals []query.Value, cols []colDesc) error {
+	b, err := appendQueryValueDataRowFramed(wc.writeBuf, vals, cols)
+	wc.writeBuf = b
+	if err != nil {
+		return err
+	}
+	if len(wc.writeBuf) >= dataRowBatchFlushThreshold {
+		return wc.flushDataRowBatch()
+	}
+	return nil
+}
+
+func (wc *wireConn) flushDataRowBatch() error {
+	if len(wc.writeBuf) == 0 {
+		return nil
+	}
+	_, err := wc.w.Write(wc.writeBuf)
+	if cap(wc.writeBuf) > maxRetainedBufCap {
+		wc.writeBuf = make([]byte, 0, 4096)
+	} else {
+		wc.writeBuf = wc.writeBuf[:0]
+	}
+	return err
 }
 
 func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte, error) {

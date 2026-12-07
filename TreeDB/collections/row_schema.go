@@ -331,6 +331,52 @@ func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
 	}, nil
 }
 
+func rowSchemasEqual(a, b *RowSchema) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a == b {
+		return true
+	}
+	if len(a.Columns) != len(b.Columns) {
+		return false
+	}
+	for i := range a.Columns {
+		if a.Columns[i] != b.Columns[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Collection) storeRowTemplateID(id uint64) {
+	if c == nil || id == 0 {
+		return
+	}
+	c.rowTemplateID.Store(id)
+	if c.writeDomain != nil {
+		if cached := c.writeDomain.catalogCache.Load(); cached != nil && cached.catalog != nil {
+			if rowSchemasEqual(cached.catalog.meta.Options.RowSchema, c.currentMeta().Options.RowSchema) {
+				cached.catalog.rowTemplateID.Store(id)
+			}
+		}
+	}
+}
+
+func (c *Collection) storeCompiledRowSchema(compiled *compiledRowSchema) {
+	if c == nil || compiled == nil {
+		return
+	}
+	c.rowSchemaCompiled.Store(compiled)
+	if c.writeDomain != nil {
+		if cached := c.writeDomain.catalogCache.Load(); cached != nil && cached.catalog != nil {
+			if rowSchemasEqual(cached.catalog.meta.Options.RowSchema, c.currentMeta().Options.RowSchema) {
+				cached.catalog.rowSchemaCompiled.Store(compiled)
+			}
+		}
+	}
+}
+
 func (c *Collection) compiledRowSchema() (*compiledRowSchema, error) {
 	if c == nil {
 		return nil, errCollectionNil
@@ -346,7 +392,7 @@ func (c *Collection) compiledRowSchema() (*compiledRowSchema, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.rowSchemaCompiled.Store(compiled)
+	c.storeCompiledRowSchema(compiled)
 	return compiled, nil
 }
 
@@ -683,7 +729,7 @@ func (c *Collection) insertRowBatchUnchecked(ids [][]byte, rows [][]RowValue) (I
 		return InsertBatchStats{}, err
 	}
 	if learnedID := enc.ids[compiled.templateHash]; learnedID != 0 {
-		c.rowTemplateID.Store(learnedID)
+		c.storeRowTemplateID(learnedID)
 	}
 	return InsertBatchStats{
 		Rows:           len(rows),
@@ -750,7 +796,7 @@ func (c *Collection) GetRow(id []byte, dst []RowValue) ([]RowValue, bool, error)
 		return dst[:0], false, err
 	}
 	if tpl.hash == compiled.templateHash {
-		c.rowTemplateID.Store(root.templateID)
+		c.storeRowTemplateID(root.templateID)
 		if err := decodeCanonicalTD1DRow(compiled, root, resolver, dst); err != nil {
 			return dst[:0], false, err
 		}

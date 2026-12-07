@@ -1653,6 +1653,8 @@ type collectionCatalog struct {
 	indexRuntimesErr       error
 	secondaryIndexes       []collectionSecondaryIndexEntry
 	typedGraphBase         *typedGraphBaseAlias
+	rowTemplateID          atomic.Uint64
+	rowSchemaCompiled      atomic.Pointer[compiledRowSchema]
 }
 
 type collectionSecondaryIndexEntry struct {
@@ -4732,6 +4734,12 @@ func (m *CollectionManager) openCollectionFromWriteDomainCache(name string) (*Co
 	// defensive copy, so handles can point at the catalog meta directly.
 	collection.setMetaPtr(&catalog.meta)
 	collection.rememberCatalogAtSystemRoot(state.SystemRootPageID, catalog)
+	if tid := catalog.rowTemplateID.Load(); tid != 0 {
+		collection.rowTemplateID.Store(tid)
+	}
+	if compiled := catalog.rowSchemaCompiled.Load(); compiled != nil {
+		collection.rowSchemaCompiled.Store(compiled)
+	}
 	return collection, true
 }
 
@@ -24788,6 +24796,14 @@ func cloneCatalogWithRootUpdates(base *collectionCatalog, meta CollectionMeta, r
 	if base != nil {
 		catalog.pager = base.pager
 		catalog.typedGraphBase = base.typedGraphBase
+		if rowSchemasEqual(base.meta.Options.RowSchema, catalog.meta.Options.RowSchema) {
+			if tid := base.rowTemplateID.Load(); tid != 0 {
+				catalog.rowTemplateID.Store(tid)
+			}
+			if compiled := base.rowSchemaCompiled.Load(); compiled != nil {
+				catalog.rowSchemaCompiled.Store(compiled)
+			}
+		}
 	}
 	return catalog
 }
@@ -24824,6 +24840,14 @@ func cloneCatalogWithRootOverlays(base *collectionCatalog, meta CollectionMeta, 
 	if base != nil {
 		catalog.pager = base.pager
 		catalog.typedGraphBase = base.typedGraphBase
+		if rowSchemasEqual(base.meta.Options.RowSchema, catalog.meta.Options.RowSchema) {
+			if tid := base.rowTemplateID.Load(); tid != 0 {
+				catalog.rowTemplateID.Store(tid)
+			}
+			if compiled := base.rowSchemaCompiled.Load(); compiled != nil {
+				catalog.rowSchemaCompiled.Store(compiled)
+			}
+		}
 	}
 	return catalog
 }

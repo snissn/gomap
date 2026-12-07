@@ -685,7 +685,7 @@ func (c *connHandler) ensureStreamCallbacks() {
 		return c.validateStreamSelectCols(p.ps, cols, schema, p.cols)
 	}
 	c.streamEmitFn = func(vals []query.Value) error {
-		if werr := c.wc.writeQueryValueDataRow(vals, c.streamPortal.cols); werr != nil {
+		if werr := c.wc.appendBatchedQueryValueDataRow(vals, c.streamPortal.cols); werr != nil {
 			var encErr valueEncodeError
 			if !errors.As(werr, &encErr) {
 				c.streamWireErr = werr
@@ -1510,8 +1510,13 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			c.streamPortal = p
 			c.streamRows = 0
 			c.streamWireErr = nil
+			c.wc.beginDataRowBatch()
 			_, handled, err := c.srv.connector.StreamSelectParams(ctx, ps.streamSel, p.streamParams, c.streamValidateFn, c.streamEmitFn)
+			flushErr := c.wc.flushDataRowBatch()
 			wireErr := c.streamWireErr
+			if wireErr == nil && flushErr != nil {
+				wireErr = flushErr
+			}
 			streamRows := c.streamRows
 			c.streamPortal = nil
 			c.streamWireErr = nil

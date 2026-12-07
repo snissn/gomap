@@ -237,6 +237,45 @@ func ValueFromProjectedScalar(ps collections.ProjectedScalar) Value {
 	}
 }
 
+// valueFromProjectedScalarInto writes the converted ProjectedScalar into dst
+// in place without copying the full Value struct on hot scan loops.
+func valueFromProjectedScalarInto(dst *Value, ps *collections.ProjectedScalar) {
+	if dst.Elems != nil {
+		dst.Elems = nil
+	}
+	switch ps.Kind {
+	case collections.ProjectedScalarMissing:
+		dst.Kind = KindMissing
+	case collections.ProjectedScalarNull:
+		dst.Kind = KindNull
+	case collections.ProjectedScalarBool:
+		dst.Kind = KindBool
+		dst.Bool = ps.Bool
+	case collections.ProjectedScalarInt64:
+		dst.Kind = KindInt64
+		dst.I64 = ps.Int64
+	case collections.ProjectedScalarUint64:
+		dst.Kind = KindUint64
+		dst.U64 = ps.Uint64
+	case collections.ProjectedScalarFloat64:
+		dst.Kind = KindFloat64
+		dst.F64 = ps.Float64
+	case collections.ProjectedScalarString:
+		dst.Kind = KindString
+		dst.Bytes = ps.Bytes
+	case collections.ProjectedScalarBytes:
+		dst.Kind = KindBytes
+		dst.Bytes = ps.Bytes
+	default:
+		if len(ps.Bytes) > 0 {
+			dst.Kind = KindBytes
+			dst.Bytes = ps.Bytes
+		} else {
+			dst.Kind = KindNull
+		}
+	}
+}
+
 // ValueFromCoveringIndexValue converts a collections.CoveringIndexValue into a Value.
 func ValueFromCoveringIndexValue(cv collections.CoveringIndexValue) Value {
 	if cv.IsTime {

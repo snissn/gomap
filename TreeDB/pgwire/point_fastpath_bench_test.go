@@ -410,3 +410,40 @@ func BenchmarkPGWireRange8FastPath(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkPGWireRange128FastPath(b *testing.B) {
+	env := startTestServer(b, Config{})
+	c := dialPG(b, "tcp", env.addr, false)
+	defer c.close()
+
+	if r := c.simpleQuery(`CREATE TABLE bench_r128 (id BIGINT PRIMARY KEY, bucket BIGINT NOT NULL, payload BYTEA NOT NULL) ENGINE=row`); r.err != nil {
+		b.Fatalf("CREATE TABLE: %v", r.err)
+	}
+	payloadHex := strings.Repeat("ab", 56) // 112-byte payload (~128 B row)
+	const nRows = 2048
+	for i := 1; i <= nRows; i++ {
+		q := fmt.Sprintf(`INSERT INTO bench_r128 (id, bucket, payload) VALUES (%d, %d, '\x%s')`, i, i%64, payloadHex)
+		if r := c.simpleQuery(q); r.err != nil {
+			b.Fatalf("INSERT %d: %v", i, r.err)
+		}
+	}
+
+	c.parseStmt(b, "r128", `SELECT id, bucket, payload FROM bench_r128 WHERE id >= $1 AND id < $2 ORDER BY id`, []uint32{OIDInt8, OIDInt8})
+
+	var startBuf, endBuf [8]byte
+	paramFmts := []int16{FormatBinary, FormatBinary}
+	params := [][]byte{startBuf[:], endBuf[:]}
+	resFmts := []int16{FormatBinary, FormatBinary, FormatBinary}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := uint64(1 + (i*17)%(nRows-128))
+		binary.BigEndian.PutUint64(startBuf[:], start)
+		binary.BigEndian.PutUint64(endBuf[:], start+128)
+		res := c.execExtended(b, "r128", paramFmts, params, resFmts, 0)
+		if res.err != nil || len(res.rows) != 128 {
+			b.Fatalf("range128 query failed: err=%v rows=%d", res.err, len(res.rows))
+		}
+	}
+}

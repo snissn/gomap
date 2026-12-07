@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -120,6 +121,9 @@ type SelectStmt struct {
 	Locking     *SelectLockingClause
 	NumParam    int
 	HasExtended bool // true when CTEs, literal SELECT, subqueries, windows, or RIGHT/FULL joins are used
+
+	pkFastOnce sync.Once
+	pkFast     *pkSelectFastShape
 }
 
 func (*SelectStmt) stmtNode() {}
