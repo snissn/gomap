@@ -94,11 +94,15 @@ func TestPGTableFuncsW4_PgInputErrorInfo(t *testing.T) {
 		{"42", "int4", []string{"<NULL>", "<NULL>", "<NULL>", "<NULL>"}},
 		{"abc", "int4", []string{`invalid input syntax for type integer: "abc"`, "<NULL>", "<NULL>", "22P02"}},
 		{"99999999999", "int4", []string{`value "99999999999" is out of range for type integer`, "<NULL>", "<NULL>", "22003"}},
+		{"0x80000000", "int4", []string{`value "0x80000000" is out of range for type integer`, "<NULL>", "<NULL>", "22003"}},
+		{"1_000_000_000_000", "int4", []string{`value "1_000_000_000_000" is out of range for type integer`, "<NULL>", "<NULL>", "22003"}},
 		{"40000", "smallint", []string{`value "40000" is out of range for type smallint`, "<NULL>", "<NULL>", "22003"}},
 		{"1e999", "float8", []string{`"1e999" is out of range for type double precision`, "<NULL>", "<NULL>", "22003"}},
+		{"1e-999", "float8", []string{`"1e-999" is out of range for type double precision`, "<NULL>", "<NULL>", "22003"}},
 		{"x", "float8", []string{`invalid input syntax for type double precision: "x"`, "<NULL>", "<NULL>", "22P02"}},
 		{"maybe", "boolean", []string{`invalid input syntax for type boolean: "maybe"`, "<NULL>", "<NULL>", "22P02"}},
 		{"1234", "numeric(3,1)", []string{"numeric field overflow", "A field with precision 3, scale 1 must round to an absolute value less than 10^2.", "<NULL>", "22003"}},
+		{"1e131072", "numeric", []string{"value overflows numeric format", "<NULL>", "<NULL>", "22003"}},
 		{"abcdef", "varchar(3)", []string{"value too long for type character varying(3)", "<NULL>", "<NULL>", "22001"}},
 		{"nope", "date", []string{`invalid input syntax for type date: "nope"`, "<NULL>", "<NULL>", "22007"}},
 		{"zzz", "uuid", []string{`invalid input syntax for type uuid: "zzz"`, "<NULL>", "<NULL>", "22P02"}},
@@ -171,6 +175,26 @@ func TestPGTableFuncsW4_Lateral(t *testing.T) {
 	got = w4Strings(t, db, `SELECT u.x FROM w4t a, LATERAL pg_catalog.unnest(ARRAY[1]) AS u(x) ORDER BY a.id`)
 	if want := []string{"1", "1"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("lateral schema-qualified: got %v want %v", got, want)
+	}
+	got = w4Strings(t, db, `SELECT g.x FROM LATERAL "generate_series"(1, 2) AS g(x)`)
+	if want := []string{"1", "2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("lateral quoted func: got %v want %v", got, want)
+	}
+	got = w4Strings(t, db, `SELECT g.x FROM LATERAL pg_catalog.generate_series(1, 2) AS g(x)`)
+	if want := []string{"1", "2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("lateral schema-qualified generate_series: got %v want %v", got, want)
+	}
+
+	// Legacy UNNEST(<unreserved-keyword column>) still routes to the legacy unnest clause.
+	if _, err := db.Exec(`CREATE TABLE w4_legacy (id BIGINT PRIMARY KEY, rows JSONB)`); err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO w4_legacy VALUES (1, '[10, 20]')`); err != nil {
+		t.Fatalf("insert legacy table: %v", err)
+	}
+	got = w4Strings(t, db, `SELECT elem FROM w4_legacy CROSS JOIN UNNEST(rows) AS elem ORDER BY elem`)
+	if want := []string{"10", "20"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("legacy unnest unreserved keyword col: got %v want %v", got, want)
 	}
 
 	// Correlated references fail closed.

@@ -29,7 +29,7 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 	}
 	switch base {
 	case "INT2", "SMALLINT", "INT4", "INT", "INTEGER", "INT8", "BIGINT", "INT64":
-		if pgIsPlainDecimalInt(trimmed) {
+		if pgHasPGIntSyntax(trimmed) {
 			return false, fmt.Sprintf("value %q is out of range for type %s", s, shown), "", "22003", nil
 		}
 		return syntax("22P02")
@@ -38,8 +38,13 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 		if base == "FLOAT4" || base == "REAL" {
 			bits = 32
 		}
-		if _, perr := strconv.ParseFloat(trimmed, bits); errors.Is(perr, strconv.ErrRange) {
-			return false, fmt.Sprintf("%q is out of range for type %s", s, shown), "", "22003", nil
+		if !strings.ContainsAny(trimmed, "_xX") {
+			f, perr := strconv.ParseFloat(trimmed, bits)
+			underflow := perr == nil && floatStringHasNonZeroMantissa(trimmed) &&
+				((bits == 32 && float32(f) == 0) || (bits == 64 && f == 0))
+			if errors.Is(perr, strconv.ErrRange) || underflow {
+				return false, fmt.Sprintf("%q is out of range for type %s", s, shown), "", "22003", nil
+			}
 		}
 		return syntax("22P02")
 	case "NUMERIC", "DECIMAL":
@@ -50,6 +55,9 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 			}
 			return false, "numeric field overflow", fmt.Sprintf(
 				"A field with precision %d, scale %d must round to an absolute value less than 10^%d.", prec, scale, prec-scale), "22003", nil
+		}
+		if pgHasNumericSyntax(trimmed) {
+			return false, "value overflows numeric format", "", "22003", nil
 		}
 		return syntax("22P02")
 	case "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR", "TEXT", "STRING", "NAME":
@@ -70,19 +78,112 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 	}
 }
 
-func pgIsPlainDecimalInt(s string) bool {
-	if s != "" && (s[0] == '+' || s[0] == '-') {
-		s = s[1:]
+// pgHasPGIntSyntax reports whether s is a syntactically valid PostgreSQL
+// integer literal (decimal, 0x/0o/0b, with valid underscore separators),
+// regardless of integer bit-width range.
+func pgHasPGIntSyntax(s string) bool {
+	if len(s) == 0 {
+		return false
 	}
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	base := 10
+	allowLeadingUnderscore := false
+	if s[i] == '0' && i+1 < len(s) {
+		switch s[i+1] {
+		case 'x', 'X':
+			base = 16
+			i += 2
+			allowLeadingUnderscore = true
+		case 'o', 'O':
+			base = 8
+			i += 2
+			allowLeadingUnderscore = true
+		case 'b', 'B':
+			base = 2
+			i += 2
+			allowLeadingUnderscore = true
+		}
+	}
+	if i >= len(s) {
+		return false
+	}
+	digits := 0
+	prevUnderscore := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			if prevUnderscore || (digits == 0 && !allowLeadingUnderscore) {
+				return false
+			}
+			prevUnderscore = true
+			continue
+		}
+		var ok bool
+		switch base {
+		case 2:
+			ok = c == '0' || c == '1'
+		case 8:
+			ok = c >= '0' && c <= '7'
+		case 10:
+			ok = c >= '0' && c <= '9'
+		case 16:
+			ok = isASCIIHexDigit(c)
+		}
+		if !ok {
+			return false
+		}
+		prevUnderscore = false
+		digits++
+	}
+	return digits > 0 && !prevUnderscore
+}
+
+// pgHasNumericSyntax reports whether s is syntactically a decimal numeric
+// literal (ignoring PostgreSQL's exponent/precision range limits).
+func pgHasNumericSyntax(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	intDigits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		intDigits++
+		i++
+	}
+	fracDigits := 0
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			fracDigits++
+			i++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == expStart {
 			return false
 		}
 	}
-	return true
+	return i == len(s)
 }
 
 func pgInputTypeDisplay(base string) string {

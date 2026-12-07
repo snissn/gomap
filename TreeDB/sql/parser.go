@@ -826,20 +826,26 @@ func (p *parser) acceptLateral() bool {
 	}
 	saved := *p
 	p.advance()
+	afterLateral := *p
+	isName := func(k TokenKind) bool {
+		return k == TokIdent || k == TokQuotedIdent || k == TokUnnest
+	}
 	ok := p.cur.Kind == TokLParen
-	if !ok && (p.cur.Kind == TokIdent || p.cur.Kind == TokUnnest) {
+	if !ok && isName(p.cur.Kind) {
 		if p.peekToken().Kind == TokDot { // schema.func(
 			p.advance()
 			p.advance()
-			ok = (p.cur.Kind == TokIdent || p.cur.Kind == TokUnnest) && p.peekToken().Kind == TokLParen
+			ok = isName(p.cur.Kind) && p.peekToken().Kind == TokLParen
 		} else {
 			ok = p.peekToken().Kind == TokLParen
 		}
 	}
 	if !ok {
 		*p = saved
+		return false
 	}
-	return ok
+	*p = afterLateral
+	return true
 }
 
 // unnestIsTableFunc reports whether the UNNEST at the cursor is the
@@ -861,6 +867,13 @@ func (p *parser) unnestIsTableFunc() bool {
 		return p.peekToken().Kind == TokLParen
 	case TokQuotedIdent:
 		return false
+	default:
+		if isUnreservedKeyword(p.cur.Kind) {
+			if strings.EqualFold(p.cur.Raw, "ARRAY") && p.peekToken().Kind == TokLBracket {
+				return true
+			}
+			return p.peekToken().Kind == TokLParen
+		}
 	}
 	return true
 }

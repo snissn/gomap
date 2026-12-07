@@ -43,14 +43,10 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 		switch a := args[0]; {
 		case a.IsNullOrMissing():
 		case a.Kind == query.KindArray:
-			flat := flattenArrayElems(nil, a.Elems)
-			rows = make([][]query.Value, len(flat))
-			for i, e := range flat {
-				row := []query.Value{e}
-				if tf.WithOrdinality {
-					row = append(row, query.Int64Value(int64(i+1)))
-				}
-				rows[i] = row
+			var err error
+			rows, err = appendUnnestRows(rows, a.Elems, tf.WithOrdinality, ec.budget)
+			if err != nil {
+				return nil, err
 			}
 		default:
 			return nil, fmt.Errorf("%w: unnest requires an array argument, got %s", ErrSyntax, a.Kind)
@@ -81,14 +77,12 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 				row[3] = query.StringValue(code)
 			}
 		}
-		rows = [][]query.Value{row}
-	}
-	for _, r := range rows {
 		if ec.budget != nil {
-			if err := ec.budget.addValues(r); err != nil {
+			if err := ec.budget.addValues(row); err != nil {
 				return nil, err
 			}
 		}
+		rows = [][]query.Value{row}
 	}
 	tbl := newMemTable(cols)
 	tbl.databaseName = emptyTbl.databaseName
@@ -181,7 +175,7 @@ func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []st
 		cols := []string{tableFuncOutputColName(tf, alias, colAliases)}
 		if tf.WithOrdinality {
 			cols = append(cols, "ordinality")
-			if len(colAliases) > 1 {
+			if len(colAliases) > 1 && colAliases[1] != "" {
 				cols[1] = colAliases[1]
 			}
 		}
@@ -190,14 +184,31 @@ func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []st
 	return []string{tableFuncOutputColName(tf, alias, colAliases)}
 }
 
-// flattenArrayElems appends the leaves of nested arrays in row-major order.
-func flattenArrayElems(dst []query.Value, elems []query.Value) []query.Value {
+// appendUnnestRows flattens nested arrays in row-major order into output rows,
+// charging ec.budget incrementally before retaining each row so oversized
+// arrays fail fast without pre-allocating the full flattened slice.
+func appendUnnestRows(rows [][]query.Value, elems []query.Value, withOrd bool, budget *memBudget) ([][]query.Value, error) {
 	for _, e := range elems {
 		if e.Kind == query.KindArray {
-			dst = flattenArrayElems(dst, e.Elems)
-		} else {
-			dst = append(dst, e)
+			var err error
+			rows, err = appendUnnestRows(rows, e.Elems, withOrd, budget)
+			if err != nil {
+				return nil, err
+			}
+			continue
 		}
+		var row []query.Value
+		if withOrd {
+			row = []query.Value{e, query.Int64Value(int64(len(rows) + 1))}
+		} else {
+			row = []query.Value{e}
+		}
+		if budget != nil {
+			if err := budget.addValues(row); err != nil {
+				return nil, err
+			}
+		}
+		rows = append(rows, row)
 	}
-	return dst
+	return rows, nil
 }
