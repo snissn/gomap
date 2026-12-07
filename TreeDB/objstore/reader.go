@@ -15,20 +15,34 @@ const DefaultBlockSize int64 = 128 << 10
 
 // RangeReaderStats reports atomic counters for a CachedRangeReaderAt.
 type RangeReaderStats struct {
-	RangeCalls int64
-	RAMHits    int64
-	DiskHits   int64
-	BytesRead  int64
+	RangeCalls      int64
+	RAMHits         int64
+	DiskHits        int64
+	BytesRead       int64
+	OriginBytesRead int64
+}
+
+// Add accumulates other into s.
+func (s *RangeReaderStats) Add(other RangeReaderStats) {
+	if s == nil {
+		return
+	}
+	s.RangeCalls += other.RangeCalls
+	s.RAMHits += other.RAMHits
+	s.DiskHits += other.DiskHits
+	s.BytesRead += other.BytesRead
+	s.OriginBytesRead += other.OriginBytesRead
 }
 
 // RangeReaderOptions configures CachedRangeReaderAt.
 type RangeReaderOptions struct {
-	BlockSize      int64
-	PrefetchBlocks int
-	RAMCache       *SharedRangeBlockCache
-	DiskCache      *DiskRangeBlockCache
-	ETag           string
-	Context        context.Context
+	BlockSize        int64
+	PrefetchBlocks   int
+	RAMCache         *SharedRangeBlockCache
+	DiskCache        *DiskRangeBlockCache
+	DisableDataCache bool
+	ETag             string
+	Context          context.Context
 }
 
 type inflightBlock struct {
@@ -61,10 +75,11 @@ type CachedRangeReaderAt struct {
 
 	closed atomic.Bool
 
-	rangeCalls atomic.Int64
-	ramHits    atomic.Int64
-	diskHits   atomic.Int64
-	bytesRead  atomic.Int64
+	rangeCalls      atomic.Int64
+	ramHits         atomic.Int64
+	diskHits        atomic.Int64
+	bytesRead       atomic.Int64
+	originBytesRead atomic.Int64
 }
 
 // NewCachedRangeReaderAt creates a new block-cached io.ReaderAt for the remote
@@ -93,6 +108,13 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	if prefetch < 0 {
 		prefetch = 0
 	}
+	ramCache := opts.RAMCache
+	diskCache := opts.DiskCache
+	if opts.DisableDataCache {
+		ramCache = nil
+		diskCache = nil
+		prefetch = 0
+	}
 	ctx := opts.Context
 	if ctx == nil {
 		ctx = context.Background()
@@ -106,8 +128,8 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 		size:           size,
 		blockSize:      blockSize,
 		prefetchBlocks: prefetch,
-		ramCache:       opts.RAMCache,
-		diskCache:      opts.DiskCache,
+		ramCache:       ramCache,
+		diskCache:      diskCache,
 		ctx:            ctx,
 		etag:           opts.ETag,
 		inflight:       make(map[BlockKey]*inflightBlock),
@@ -124,14 +146,35 @@ func (r *CachedRangeReaderAt) SegmentSHA256() string {
 	return r.sha256
 }
 
+// Key returns the cleaned remote object key for this reader.
+func (r *CachedRangeReaderAt) Key() string {
+	return r.key
+}
+
 // Stats returns an atomic snapshot of reader counters.
 func (r *CachedRangeReaderAt) Stats() RangeReaderStats {
-	return RangeReaderStats{
-		RangeCalls: r.rangeCalls.Load(),
-		RAMHits:    r.ramHits.Load(),
-		DiskHits:   r.diskHits.Load(),
-		BytesRead:  r.bytesRead.Load(),
+	if r == nil {
+		return RangeReaderStats{}
 	}
+	return RangeReaderStats{
+		RangeCalls:      r.rangeCalls.Load(),
+		RAMHits:         r.ramHits.Load(),
+		DiskHits:        r.diskHits.Load(),
+		BytesRead:       r.bytesRead.Load(),
+		OriginBytesRead: r.originBytesRead.Load(),
+	}
+}
+
+// ResetStats resets all atomic telemetry counters on the reader to zero.
+func (r *CachedRangeReaderAt) ResetStats() {
+	if r == nil {
+		return
+	}
+	r.rangeCalls.Store(0)
+	r.ramHits.Store(0)
+	r.diskHits.Store(0)
+	r.bytesRead.Store(0)
+	r.originBytesRead.Store(0)
 }
 
 // Close marks the reader closed.
@@ -161,6 +204,21 @@ func (r *CachedRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if want > remaining {
 		want = remaining
 		hitEOF = true
+	}
+
+	// Direct contiguous Range pass-through when both data caches are disabled:
+	// bypass fixed block slicing and issue a single Range GET for [off, off+want).
+	if r.ramCache == nil && r.diskCache == nil {
+		raw, err := r.fetchOriginRange(off, want)
+		if err != nil {
+			return 0, err
+		}
+		copied := copy(p[:want], raw)
+		r.bytesRead.Add(int64(copied))
+		if hitEOF {
+			return copied, io.EOF
+		}
+		return copied, nil
 	}
 
 	var copied int
@@ -294,6 +352,34 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 		return nil, io.EOF
 	}
 
+	raw, err := r.fetchOriginRange(startOff, fetchLen)
+	if err != nil {
+		return nil, err
+	}
+
+	var firstBlock []byte
+	var pos int64
+	for idx := blockIdx; idx <= endBlock; idx++ {
+		bLen := r.expectedBlockLen(idx)
+		chunk := raw[pos : pos+bLen]
+		pos += bLen
+
+		bKey := BlockKey{SegmentSHA256: r.sha256, BlockSize: r.blockSize, BlockIdx: idx}
+		if r.ramCache != nil {
+			r.ramCache.Put(bKey, chunk)
+		}
+		if r.diskCache != nil {
+			// Best-effort disk cache write after all verifications have passed.
+			_ = r.diskCache.Put(bKey, chunk)
+		}
+		if idx == blockIdx {
+			firstBlock = chunk
+		}
+	}
+	return firstBlock, nil
+}
+
+func (r *CachedRangeReaderAt) fetchOriginRange(startOff, fetchLen int64) ([]byte, error) {
 	r.etagMu.Lock()
 	expectedETag := r.etag
 	r.etagMu.Unlock()
@@ -320,6 +406,10 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 		}
 	}
 
+	if len(raw) > 0 {
+		r.originBytesRead.Add(int64(len(raw)))
+	}
+
 	if int64(len(raw)) != fetchLen {
 		return nil, fmt.Errorf("%w: remote range length %d != expected %d for %q", ErrRemoteSnapshotStale, len(raw), fetchLen, r.key)
 	}
@@ -336,24 +426,5 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 		r.etagMu.Unlock()
 	}
 
-	var firstBlock []byte
-	var pos int64
-	for idx := blockIdx; idx <= endBlock; idx++ {
-		bLen := r.expectedBlockLen(idx)
-		chunk := raw[pos : pos+bLen]
-		pos += bLen
-
-		bKey := BlockKey{SegmentSHA256: r.sha256, BlockSize: r.blockSize, BlockIdx: idx}
-		if r.ramCache != nil {
-			r.ramCache.Put(bKey, chunk)
-		}
-		if r.diskCache != nil {
-			// Best-effort disk cache write after all verifications have passed.
-			_ = r.diskCache.Put(bKey, chunk)
-		}
-		if idx == blockIdx {
-			firstBlock = chunk
-		}
-	}
-	return firstBlock, nil
+	return raw, nil
 }

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -106,6 +107,11 @@ type OpenOptions struct {
 	RAMCacheBytes int64
 	// DiskCache is an optional persistent CRC32C disk block cache.
 	DiskCache *DiskRangeBlockCache
+	// DisableDataCache disables both RAMCache and DiskCache (and suppresses
+	// allocating a default SharedRangeBlockCache), enabling direct contiguous
+	// Range GET pass-through on remote segments and column assets while keeping
+	// local metadata (meta.tar.zst / split footers) hydrated.
+	DisableDataCache bool
 	// BlockSize overrides manifest.BlockSize when > 0.
 	BlockSize int64
 	// PrefetchBlocks configures sequential coalesced prefetching on misses.
@@ -125,6 +131,12 @@ type RemoteHandle struct {
 	DiskCache *DiskRangeBlockCache
 	Readers   []*CachedRangeReaderAt
 	LocalDir  string
+
+	readersMu          sync.RWMutex
+	columnAssetReaders map[string]*CachedRangeReaderAt
+	backend            Backend
+	prefix             string
+	readerOpts         RangeReaderOptions
 }
 
 // Close closes the underlying TreeDB instance and all remote readers.
@@ -137,7 +149,10 @@ func (h *RemoteHandle) Close() error {
 		err = h.DB.Close()
 		h.DB = nil
 	}
-	for _, r := range h.Readers {
+	h.readersMu.Lock()
+	readers := h.Readers
+	h.readersMu.Unlock()
+	for _, r := range readers {
 		if r != nil {
 			err = errors.Join(err, r.Close())
 		}
@@ -150,7 +165,60 @@ func (h *RemoteHandle) Stats() RangeReaderStats {
 	if h == nil {
 		return RangeReaderStats{}
 	}
+	h.readersMu.RLock()
+	defer h.readersMu.RUnlock()
 	return aggregateReaderStats(h.Readers)
+}
+
+// ResetStats resets RangeReaderStats counters on all attached remote readers.
+func (h *RemoteHandle) ResetStats() {
+	if h == nil {
+		return
+	}
+	h.readersMu.RLock()
+	defer h.readersMu.RUnlock()
+	resetReaderStats(h.Readers)
+}
+
+// ColumnAssetReader returns the mounted CachedRangeReaderAt for a remote column
+// asset relative path (for example "column_assets/orders/000001.tca").
+func (h *RemoteHandle) ColumnAssetReader(relPath string) (*CachedRangeReaderAt, bool) {
+	if h == nil {
+		return nil, false
+	}
+	cleanRel, err := validateSafeRelPath(strings.TrimPrefix(strings.TrimSpace(relPath), "/"))
+	if err != nil {
+		return nil, false
+	}
+	h.readersMu.RLock()
+	rd, ok := h.columnAssetReaders[cleanRel]
+	h.readersMu.RUnlock()
+	return rd, ok
+}
+
+// OpenRemoteAssetReader opens a CachedRangeReaderAt for ref using this handle's
+// backend, prefix, cache, and DisableDataCache configuration, registering it so
+// Stats, ResetStats, and Close include it.
+func (h *RemoteHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*CachedRangeReaderAt, error) {
+	if h == nil {
+		return nil, errors.New("objstore: RemoteHandle is nil")
+	}
+	rd, err := OpenRemoteAssetReader(h.backend, h.prefix, ref, h.readerOpts)
+	if err != nil {
+		return nil, err
+	}
+	h.readersMu.Lock()
+	h.Readers = append(h.Readers, rd)
+	if cleanRel, relErr := validateSafeRelPath(strings.TrimPrefix(strings.TrimSpace(ref.Path), "/")); relErr == nil {
+		if h.columnAssetReaders == nil {
+			h.columnAssetReaders = make(map[string]*CachedRangeReaderAt)
+		}
+		if _, exists := h.columnAssetReaders[cleanRel]; !exists {
+			h.columnAssetReaders[cleanRel] = rd
+		}
+	}
+	h.readersMu.Unlock()
+	return rd, nil
 }
 
 // RemoteBackendHandle owns an open read-only *db.DB backend (for direct
@@ -163,6 +231,12 @@ type RemoteBackendHandle struct {
 	Readers   []*CachedRangeReaderAt
 	LocalDir  string
 	closeFn   func() error
+
+	readersMu          sync.RWMutex
+	columnAssetReaders map[string]*CachedRangeReaderAt
+	storageBackend     Backend
+	prefix             string
+	readerOpts         RangeReaderOptions
 }
 
 // Close closes the underlying backend DB and all remote readers.
@@ -179,7 +253,10 @@ func (h *RemoteBackendHandle) Close() error {
 		err = h.Backend.Close()
 		h.Backend = nil
 	}
-	for _, r := range h.Readers {
+	h.readersMu.Lock()
+	readers := h.Readers
+	h.readersMu.Unlock()
+	for _, r := range readers {
 		if r != nil {
 			err = errors.Join(err, r.Close())
 		}
@@ -192,7 +269,76 @@ func (h *RemoteBackendHandle) Stats() RangeReaderStats {
 	if h == nil {
 		return RangeReaderStats{}
 	}
+	h.readersMu.RLock()
+	defer h.readersMu.RUnlock()
 	return aggregateReaderStats(h.Readers)
+}
+
+// ResetStats resets RangeReaderStats counters on all attached remote readers.
+func (h *RemoteBackendHandle) ResetStats() {
+	if h == nil {
+		return
+	}
+	h.readersMu.RLock()
+	defer h.readersMu.RUnlock()
+	resetReaderStats(h.Readers)
+}
+
+// ColumnAssetReader returns the mounted CachedRangeReaderAt for a remote column
+// asset relative path.
+func (h *RemoteBackendHandle) ColumnAssetReader(relPath string) (*CachedRangeReaderAt, bool) {
+	if h == nil {
+		return nil, false
+	}
+	cleanRel, err := validateSafeRelPath(strings.TrimPrefix(strings.TrimSpace(relPath), "/"))
+	if err != nil {
+		return nil, false
+	}
+	h.readersMu.RLock()
+	rd, ok := h.columnAssetReaders[cleanRel]
+	h.readersMu.RUnlock()
+	return rd, ok
+}
+
+// OpenRemoteAssetReader opens a CachedRangeReaderAt for ref using this handle's
+// backend, prefix, cache, and DisableDataCache configuration, registering it so
+// Stats, ResetStats, and Close include it.
+func (h *RemoteBackendHandle) OpenRemoteAssetReader(ref RemoteObjectRef) (*CachedRangeReaderAt, error) {
+	if h == nil {
+		return nil, errors.New("objstore: RemoteBackendHandle is nil")
+	}
+	rd, err := OpenRemoteAssetReader(h.storageBackend, h.prefix, ref, h.readerOpts)
+	if err != nil {
+		return nil, err
+	}
+	h.readersMu.Lock()
+	h.Readers = append(h.Readers, rd)
+	if cleanRel, relErr := validateSafeRelPath(strings.TrimPrefix(strings.TrimSpace(ref.Path), "/")); relErr == nil {
+		if h.columnAssetReaders == nil {
+			h.columnAssetReaders = make(map[string]*CachedRangeReaderAt)
+		}
+		if _, exists := h.columnAssetReaders[cleanRel]; !exists {
+			h.columnAssetReaders[cleanRel] = rd
+		}
+	}
+	h.readersMu.Unlock()
+	return rd, nil
+}
+
+// OpenRemoteAssetReader creates a CachedRangeReaderAt for ref under prefix
+// using backend and opts, sharing the same DisableDataCache, telemetry, and
+// ETag/Content-Range verification path as mounted snapshot segments.
+func OpenRemoteAssetReader(backend Backend, prefix string, ref RemoteObjectRef, opts RangeReaderOptions) (*CachedRangeReaderAt, error) {
+	if backend == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	if _, err := cleanObjectKey(ref.ObjectKey); err != nil {
+		return nil, fmt.Errorf("objstore: invalid remote asset object_key %q: %w", ref.ObjectKey, err)
+	}
+	if opts.ETag == "" {
+		opts.ETag = ref.ETag
+	}
+	return NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, ref.ObjectKey), ref.SHA256, ref.Bytes, opts)
 }
 
 func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
@@ -201,13 +347,17 @@ func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
 		if r == nil {
 			continue
 		}
-		st := r.Stats()
-		total.RangeCalls += st.RangeCalls
-		total.RAMHits += st.RAMHits
-		total.DiskHits += st.DiskHits
-		total.BytesRead += st.BytesRead
+		total.Add(r.Stats())
 	}
 	return total
+}
+
+func resetReaderStats(readers []*CachedRangeReaderAt) {
+	for _, r := range readers {
+		if r != nil {
+			r.ResetStats()
+		}
+	}
 }
 
 type localValidityMarker struct {
@@ -962,14 +1112,18 @@ func unpackMetaTarZst(metaArchive []byte, dstDir string) error {
 }
 
 type preparedRemoteOpen struct {
-	cleanDir    string
-	manifest    *SnapshotManifest
-	marker      localValidityMarker
-	needsMarker bool
-	ramCache    *SharedRangeBlockCache
-	diskCache   *DiskRangeBlockCache
-	readers     []*CachedRangeReaderAt
-	dbOpts      treedb.Options
+	cleanDir           string
+	manifest           *SnapshotManifest
+	marker             localValidityMarker
+	needsMarker        bool
+	ramCache           *SharedRangeBlockCache
+	diskCache          *DiskRangeBlockCache
+	readers            []*CachedRangeReaderAt
+	columnAssetReaders map[string]*CachedRangeReaderAt
+	backend            Backend
+	prefix             string
+	readerOpts         RangeReaderOptions
+	dbOpts             treedb.Options
 }
 
 func (p *preparedRemoteOpen) closeReaders() {
@@ -1137,9 +1291,16 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		cleanupStage = false
 	}
 
-	ramCache := opts.RAMCache
-	if ramCache == nil {
-		ramCache = NewSharedRangeBlockCache(opts.RAMCacheBytes)
+	var (
+		ramCache  *SharedRangeBlockCache
+		diskCache *DiskRangeBlockCache
+	)
+	if !opts.DisableDataCache {
+		ramCache = opts.RAMCache
+		if ramCache == nil {
+			ramCache = NewSharedRangeBlockCache(opts.RAMCacheBytes)
+		}
+		diskCache = opts.DiskCache
 	}
 	blockSize := opts.BlockSize
 	if blockSize <= 0 {
@@ -1149,7 +1310,16 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		blockSize = DefaultBlockSize
 	}
 
+	baseReaderOpts := RangeReaderOptions{
+		BlockSize:        blockSize,
+		PrefetchBlocks:   opts.PrefetchBlocks,
+		RAMCache:         ramCache,
+		DiskCache:        diskCache,
+		DisableDataCache: opts.DisableDataCache,
+	}
+
 	readers := make([]*CachedRangeReaderAt, 0, len(manifest.RemoteSegments)+len(manifest.RemoteColumnAssets))
+	columnAssetReaders := make(map[string]*CachedRangeReaderAt, len(manifest.RemoteColumnAssets))
 	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(manifest.RemoteSegments))
 	remoteColAssets := make([]treedb.RemoteColumnAsset, 0, len(manifest.RemoteColumnAssets))
 
@@ -1162,13 +1332,9 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 
 	for _, seg := range manifest.RemoteSegments {
-		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, RangeReaderOptions{
-			BlockSize:      blockSize,
-			PrefetchBlocks: opts.PrefetchBlocks,
-			RAMCache:       ramCache,
-			DiskCache:      opts.DiskCache,
-			ETag:           seg.ETag,
-		})
+		segOpts := baseReaderOpts
+		segOpts.ETag = seg.ETag
+		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, segOpts)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("objstore: create reader for segment %q: %w", seg.Path, err)
@@ -1183,18 +1349,17 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 
 	for _, asset := range manifest.RemoteColumnAssets {
-		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, RangeReaderOptions{
-			BlockSize:      blockSize,
-			PrefetchBlocks: opts.PrefetchBlocks,
-			RAMCache:       ramCache,
-			DiskCache:      opts.DiskCache,
-			ETag:           asset.ETag,
-		})
+		assetOpts := baseReaderOpts
+		assetOpts.ETag = asset.ETag
+		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, assetOpts)
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("objstore: create reader for column asset %q: %w", asset.Path, err)
 		}
 		readers = append(readers, rd)
+		if cleanRel, relErr := validateSafeRelPath(asset.Path); relErr == nil {
+			columnAssetReaders[cleanRel] = rd
+		}
 		remoteColAssets = append(remoteColAssets, treedb.RemoteColumnAsset{
 			Path:   asset.Path,
 			Size:   asset.Bytes,
@@ -1218,14 +1383,18 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	dbOpts.RemoteColumnAssets = remoteColAssets
 
 	return &preparedRemoteOpen{
-		cleanDir:    cleanLocalDir,
-		manifest:    &manifest,
-		marker:      wantMarker,
-		needsMarker: needsMarker,
-		ramCache:    ramCache,
-		diskCache:   opts.DiskCache,
-		readers:     readers,
-		dbOpts:      dbOpts,
+		cleanDir:           cleanLocalDir,
+		manifest:           &manifest,
+		marker:             wantMarker,
+		needsMarker:        needsMarker,
+		ramCache:           ramCache,
+		diskCache:          diskCache,
+		readers:            readers,
+		columnAssetReaders: columnAssetReaders,
+		backend:            backend,
+		prefix:             prefix,
+		readerOpts:         baseReaderOpts,
+		dbOpts:             dbOpts,
 	}, nil
 }
 
@@ -1256,12 +1425,16 @@ func OpenRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backe
 	}
 
 	return &RemoteHandle{
-		DB:        openedDB,
-		Manifest:  prep.manifest,
-		RAMCache:  prep.ramCache,
-		DiskCache: prep.diskCache,
-		Readers:   prep.readers,
-		LocalDir:  prep.cleanDir,
+		DB:                 openedDB,
+		Manifest:           prep.manifest,
+		RAMCache:           prep.ramCache,
+		DiskCache:          prep.diskCache,
+		Readers:            prep.readers,
+		LocalDir:           prep.cleanDir,
+		columnAssetReaders: prep.columnAssetReaders,
+		backend:            prep.backend,
+		prefix:             prep.prefix,
+		readerOpts:         prep.readerOpts,
 	}, nil
 }
 
@@ -1297,12 +1470,16 @@ func OpenHybridSnapshot(ctx context.Context, localDir string, backend Backend, p
 	}
 
 	return &RemoteHandle{
-		DB:        openedDB,
-		Manifest:  prep.manifest,
-		RAMCache:  prep.ramCache,
-		DiskCache: prep.diskCache,
-		Readers:   prep.readers,
-		LocalDir:  prep.cleanDir,
+		DB:                 openedDB,
+		Manifest:           prep.manifest,
+		RAMCache:           prep.ramCache,
+		DiskCache:          prep.diskCache,
+		Readers:            prep.readers,
+		LocalDir:           prep.cleanDir,
+		columnAssetReaders: prep.columnAssetReaders,
+		backend:            prep.backend,
+		prefix:             prep.prefix,
+		readerOpts:         prep.readerOpts,
 	}, nil
 }
 
@@ -1333,12 +1510,16 @@ func OpenRemoteBackend(ctx context.Context, localIndexDir string, backend Backen
 	}
 
 	return &RemoteBackendHandle{
-		Backend:   openedBackend,
-		Manifest:  prep.manifest,
-		RAMCache:  prep.ramCache,
-		DiskCache: prep.diskCache,
-		Readers:   prep.readers,
-		LocalDir:  prep.cleanDir,
-		closeFn:   closeFn,
+		Backend:            openedBackend,
+		Manifest:           prep.manifest,
+		RAMCache:           prep.ramCache,
+		DiskCache:          prep.diskCache,
+		Readers:            prep.readers,
+		LocalDir:           prep.cleanDir,
+		closeFn:            closeFn,
+		columnAssetReaders: prep.columnAssetReaders,
+		storageBackend:     prep.backend,
+		prefix:             prep.prefix,
+		readerOpts:         prep.readerOpts,
 	}, nil
 }
