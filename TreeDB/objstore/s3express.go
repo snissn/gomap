@@ -318,9 +318,11 @@ func (t *s3ExpressTransport) createSession(ctx context.Context) (s3ExpressSessio
 	}
 	now := t.nowUTC()
 	effectiveExp := exp.UTC()
-	if dateHdr := strings.TrimSpace(resp.Header.Get("Date")); dateHdr != "" {
-		if serverDate, dErr := http.ParseTime(dateHdr); dErr == nil {
-			effectiveExp = now.Add(exp.UTC().Sub(serverDate.UTC()))
+	if t.cfg.now == nil {
+		if dateHdr := strings.TrimSpace(resp.Header.Get("Date")); dateHdr != "" {
+			if serverDate, dErr := http.ParseTime(dateHdr); dErr == nil && effectiveExp.After(serverDate.UTC()) {
+				effectiveExp = now.Add(effectiveExp.Sub(serverDate.UTC()))
+			}
 		}
 	}
 	ttl := effectiveExp.Sub(now)
