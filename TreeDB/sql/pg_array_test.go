@@ -67,6 +67,41 @@ func TestPGArrayLiteralsAndSubscripting(t *testing.T) {
 		if s != `{a,"b c",NULL,"NULL",""}` {
 			t.Fatalf("got %q, want %q", s, `{a,"b c",NULL,"NULL",""}`)
 		}
+
+		// BYTEA elements in arrays must be hex-encoded and quoted/escaped so they round-trip cleanly.
+		if err := db.QueryRow(`SELECT ARRAY['\x2c'::bytea, ''::bytea, 'NULL'::bytea, NULL]::text`).Scan(&s); err != nil {
+			t.Fatalf("BYTEA array::text: %v", err)
+		}
+		wantByteaArr := `{"\\x2c","\\x","\\x4e554c4c",NULL}`
+		if s != wantByteaArr {
+			t.Fatalf("BYTEA array::text = %q, want %q", s, wantByteaArr)
+		}
+		var b0, b1, b2 []byte
+		var b3 []byte
+		if err := db.QueryRow(`SELECT (ARRAY['\x2c'::bytea, ''::bytea, 'NULL'::bytea, NULL]::text::bytea[])[1]`).Scan(&b0); err != nil {
+			t.Fatalf("BYTEA array roundtrip [1]: %v", err)
+		}
+		if !bytes.Equal(b0, []byte{0x2c}) {
+			t.Fatalf("roundtrip [1] = %x, want 2c", b0)
+		}
+		if err := db.QueryRow(`SELECT (ARRAY['\x2c'::bytea, ''::bytea, 'NULL'::bytea, NULL]::text::bytea[])[2]`).Scan(&b1); err != nil {
+			t.Fatalf("BYTEA array roundtrip [2]: %v", err)
+		}
+		if len(b1) != 0 {
+			t.Fatalf("roundtrip [2] = %x, want empty", b1)
+		}
+		if err := db.QueryRow(`SELECT (ARRAY['\x2c'::bytea, ''::bytea, 'NULL'::bytea, NULL]::text::bytea[])[3]`).Scan(&b2); err != nil {
+			t.Fatalf("BYTEA array roundtrip [3]: %v", err)
+		}
+		if string(b2) != "NULL" {
+			t.Fatalf("roundtrip [3] = %q, want NULL", string(b2))
+		}
+		if err := db.QueryRow(`SELECT (ARRAY['\x2c'::bytea, ''::bytea, 'NULL'::bytea, NULL]::text::bytea[])[4]`).Scan(&b3); err != nil {
+			t.Fatalf("BYTEA array roundtrip [4]: %v", err)
+		}
+		if b3 != nil {
+			t.Fatalf("roundtrip [4] = %v, want nil", b3)
+		}
 	})
 
 	t.Run("one_based_subscripting", func(t *testing.T) {

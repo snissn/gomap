@@ -1161,11 +1161,29 @@ func execCreateTableAsSelect(
 		}
 	}
 
-	cols, rows, err := materializeSelectWithCols(ctx, mgr, stmt.AsSelect, params, qOpts)
-	if err != nil {
-		return 0, err
+	var (
+		cols      []string
+		projTypes []string
+		rows      [][]query.Value
+	)
+	if stmt.WithNoData {
+		var err error
+		cols, projTypes, err = inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		projCols, pTypes, projErr := inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil)
+		var err error
+		cols, rows, err = materializeSelectWithCols(ctx, mgr, stmt.AsSelect, params, qOpts)
+		if err != nil {
+			return 0, err
+		}
+		if projErr == nil && len(projCols) == len(cols) {
+			projTypes = pTypes
+		}
 	}
-	colDefs, colNames, mixedTypes, err := inferCTASColumns(cols, rows, stmt.Name)
+	colDefs, colNames, mixedTypes, err := inferCTASColumns(cols, projTypes, rows, stmt.Name)
 	if err != nil {
 		return 0, err
 	}
@@ -1177,6 +1195,14 @@ func execCreateTableAsSelect(
 	if !createStmt.HasEngine && mixedTypes {
 		createStmt.Engine = "document"
 		createStmt.HasEngine = true
+		// Document collections manage _id implicitly and reject _id in declared columns.
+		filtered := make([]ColumnDef, 0, len(createStmt.Columns))
+		for _, c := range createStmt.Columns {
+			if c.Name != "_id" {
+				filtered = append(filtered, c)
+			}
+		}
+		createStmt.Columns = filtered
 	}
 
 	var created bool
@@ -1212,7 +1238,7 @@ func execCreateTableAsSelect(
 	return n, nil
 }
 
-func inferCTASColumns(cols []string, rows [][]query.Value, tableName string) ([]ColumnDef, []string, bool, error) {
+func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, tableName string) ([]ColumnDef, []string, bool, error) {
 	if len(cols) == 0 {
 		return nil, nil, false, fmt.Errorf("treedb/sql: CREATE TABLE %q AS SELECT produced zero columns", tableName)
 	}
@@ -1241,7 +1267,11 @@ func inferCTASColumns(cols []string, rows [][]query.Value, tableName string) ([]
 		seen[name] = struct{}{}
 		names[i] = name
 
-		typeName, colMixed := inferCTASColumnType(rows, i, name)
+		fallbackType := ""
+		if i < len(projTypes) {
+			fallbackType = projTypes[i]
+		}
+		typeName, colMixed := inferCTASColumnType(rows, i, name, fallbackType)
 		if colMixed {
 			mixedTypes = true
 		}
@@ -1254,11 +1284,23 @@ func inferCTASColumns(cols []string, rows [][]query.Value, tableName string) ([]
 	return defs, names, mixedTypes, nil
 }
 
-func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string) (string, bool) {
+const maxExactFloat64Int64 int64 = 1 << 53
+const maxExactFloat64Uint64 uint64 = 1 << 53
+
+func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallbackType string) (string, bool) {
 	if colName == "_id" {
 		return "TEXT", false
 	}
-	inferred := ""
+	var (
+		hasInt64        bool
+		hasNegInt64     bool
+		hasUint64       bool
+		hasLargeUint64  bool
+		hasFloat64      bool
+		hasImpreciseInt bool
+		otherType       string
+		hasNonNull      bool
+	)
 	for _, row := range rows {
 		if colIdx >= len(row) {
 			continue
@@ -1267,44 +1309,403 @@ func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string) (stri
 		if v.IsNullOrMissing() {
 			continue
 		}
-		var t string
+		hasNonNull = true
 		switch v.Kind {
 		case query.KindInt64:
-			t = "BIGINT"
+			hasInt64 = true
+			if v.I64 < 0 {
+				hasNegInt64 = true
+			}
+			if v.I64 > maxExactFloat64Int64 || v.I64 < -maxExactFloat64Int64 {
+				hasImpreciseInt = true
+			}
 		case query.KindUint64:
-			t = "UBIGINT"
+			hasUint64 = true
+			if v.U64 > math.MaxInt64 {
+				hasLargeUint64 = true
+			}
+			if v.U64 > maxExactFloat64Uint64 {
+				hasImpreciseInt = true
+			}
 		case query.KindFloat64:
-			t = "DOUBLE"
+			hasFloat64 = true
 		case query.KindBool:
-			t = "BOOL"
+			if otherType != "" && otherType != "BOOL" {
+				return "TEXT", true
+			}
+			otherType = "BOOL"
 		case query.KindString, query.KindDateTime, query.KindObjectID:
-			t = "TEXT"
+			if otherType != "" && otherType != "TEXT" {
+				return "TEXT", true
+			}
+			otherType = "TEXT"
 		case query.KindBytes:
-			t = "BYTEA"
+			if otherType != "" && otherType != "BYTEA" {
+				return "TEXT", true
+			}
+			otherType = "BYTEA"
 		case query.KindArray, query.KindObject:
-			t = "JSON"
+			if otherType != "" && otherType != "JSON" {
+				return "TEXT", true
+			}
+			otherType = "JSON"
 		default:
-			t = "TEXT"
+			if otherType != "" && otherType != "TEXT" {
+				return "TEXT", true
+			}
+			otherType = "TEXT"
 		}
-		if inferred == "" {
-			inferred = t
-			continue
+	}
+	if !hasNonNull {
+		if fallbackType != "" {
+			return fallbackType, false
 		}
-		if inferred == t {
-			continue
+		return "TEXT", false
+	}
+	hasNumeric := hasInt64 || hasUint64 || hasFloat64
+	if hasNumeric && otherType != "" {
+		return "TEXT", true
+	}
+	if otherType != "" {
+		return otherType, false
+	}
+	if hasFloat64 {
+		if (hasInt64 || hasUint64) && hasImpreciseInt {
+			return "TEXT", true
 		}
-		// Numeric widening: BIGINT/UBIGINT/DOUBLE promote cleanly to DOUBLE.
-		if (inferred == "BIGINT" || inferred == "UBIGINT" || inferred == "DOUBLE") &&
-			(t == "BIGINT" || t == "UBIGINT" || t == "DOUBLE") {
-			inferred = "DOUBLE"
-			continue
+		return "DOUBLE", false
+	}
+	if hasInt64 && hasUint64 {
+		if !hasLargeUint64 {
+			return "BIGINT", false
+		}
+		if !hasNegInt64 {
+			return "UBIGINT", false
 		}
 		return "TEXT", true
 	}
-	if inferred == "" {
-		return "TEXT", false
+	if hasUint64 {
+		return "UBIGINT", false
 	}
-	return inferred, false
+	return "BIGINT", false
+}
+
+type ctasSourceSchema struct {
+	cols  []string
+	types []string
+}
+
+func rowColTypeToCTASName(t collections.RowColumnType) string {
+	switch t {
+	case collections.RowColInt64:
+		return "BIGINT"
+	case collections.RowColUint64:
+		return "UBIGINT"
+	case collections.RowColFloat64:
+		return "DOUBLE"
+	case collections.RowColBool:
+		return "BOOL"
+	case collections.RowColString:
+		return "TEXT"
+	case collections.RowColBytes:
+		return "BYTEA"
+	case collections.RowColJSON, collections.RowColFloat32Vector:
+		return "JSON"
+	default:
+		return ""
+	}
+}
+
+func inferCTASProjectionSchema(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	outerCTEs map[string]ctasSourceSchema,
+) ([]string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if sel == nil {
+		return nil, nil, fmt.Errorf("%w: nil SELECT statement", ErrSyntax)
+	}
+	cteSchemas := make(map[string]ctasSourceSchema, len(outerCTEs)+len(sel.With))
+	for k, v := range outerCTEs {
+		cteSchemas[k] = v
+	}
+	for _, cte := range sel.With {
+		if cte == nil || cte.Query == nil {
+			continue
+		}
+		cCols, cTypes, err := inferCTASProjectionSchema(ctx, mgr, cte.Query, params, cteSchemas)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(cte.Columns) > 0 {
+			if len(cte.Columns) != len(cCols) {
+				return nil, nil, fmt.Errorf("%w: CTE %q column count mismatch", ErrSyntax, cte.Name)
+			}
+			cCols = append([]string(nil), cte.Columns...)
+		}
+		cteSchemas[cte.Name] = ctasSourceSchema{cols: cCols, types: cTypes}
+	}
+
+	var sources []ctasSourceSchema
+	sourceTypes := make(map[string]string)
+	addSource := func(alias, tableName string, sc ctasSourceSchema) {
+		sources = append(sources, sc)
+		for i, col := range sc.cols {
+			t := ""
+			if i < len(sc.types) {
+				t = sc.types[i]
+			}
+			if t == "" {
+				continue
+			}
+			if _, exists := sourceTypes[col]; !exists {
+				sourceTypes[col] = t
+			}
+			if alias != "" {
+				sourceTypes[alias+"."+col] = t
+			}
+			if tableName != "" && tableName != alias {
+				sourceTypes[tableName+"."+col] = t
+			}
+		}
+	}
+
+	resolveTableRef := func(name string, sub *SelectStmt, alias string) error {
+		if sub != nil {
+			sCols, sTypes, err := inferCTASProjectionSchema(ctx, mgr, sub, params, cteSchemas)
+			if err != nil {
+				return err
+			}
+			addSource(alias, "", ctasSourceSchema{cols: sCols, types: sTypes})
+			return nil
+		}
+		if name == "" {
+			return nil
+		}
+		if sc, ok := cteSchemas[name]; ok {
+			addSource(alias, name, sc)
+			return nil
+		}
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				if viewSQL, isView, vErr := lookupView(ctx, mgr, name); vErr == nil && isView {
+					vStmt, pErr := Parse(viewSQL)
+					if pErr != nil {
+						return pErr
+					}
+					vSel, ok := vStmt.(*SelectStmt)
+					if !ok {
+						return fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
+					}
+					vCols, vTypes, vInferErr := inferCTASProjectionSchema(ctx, mgr, vSel, nil, nil)
+					if vInferErr != nil {
+						return vInferErr
+					}
+					addSource(alias, name, ctasSourceSchema{cols: vCols, types: vTypes})
+					return nil
+				}
+			}
+			return err
+		}
+		meta := col.Meta()
+		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+			sCols := make([]string, len(meta.Options.RowSchema.Columns))
+			sTypes := make([]string, len(meta.Options.RowSchema.Columns))
+			for i, rc := range meta.Options.RowSchema.Columns {
+				sCols[i] = rc.Name
+				sTypes[i] = rowColTypeToCTASName(rc.Type)
+			}
+			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
+			return nil
+		}
+		if decl := DeclaredSchemaColumns(meta); len(decl) > 0 {
+			addSource(alias, name, ctasSourceSchema{cols: decl, types: make([]string, len(decl))})
+			return nil
+		}
+		return nil
+	}
+
+	if err := resolveTableRef(sel.From.Name, sel.From.Subquery, sel.From.Alias); err != nil {
+		return nil, nil, err
+	}
+	if sel.Join != nil {
+		if err := resolveTableRef(sel.Join.Table, sel.Join.Subquery, sel.Join.Alias); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, j := range sel.ExtraJoins {
+		if j == nil {
+			continue
+		}
+		if err := resolveTableRef(j.Table, j.Subquery, j.Alias); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var outCols []string
+	var outTypes []string
+	for i, item := range sel.Select {
+		if item.Star {
+			for _, sc := range sources {
+				for j, c := range sc.cols {
+					outCols = append(outCols, c)
+					if j < len(sc.types) {
+						outTypes = append(outTypes, sc.types[j])
+					} else {
+						outTypes = append(outTypes, "")
+					}
+				}
+			}
+			continue
+		}
+		name := item.Alias
+		if name == "" {
+			name = defaultExprName(item.Expr, fmt.Sprintf("col%d", i+1))
+		}
+		outCols = append(outCols, name)
+		outTypes = append(outTypes, inferCTASExprType(ctx, mgr, item.Expr, sourceTypes, params, cteSchemas))
+	}
+	return outCols, outTypes, nil
+}
+
+func inferCTASExprType(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	e Expr,
+	sourceTypes map[string]string,
+	params []ParamValue,
+	cteSchemas map[string]ctasSourceSchema,
+) string {
+	if e == nil {
+		return ""
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		p := n.Path()
+		if t, ok := sourceTypes[p]; ok {
+			return t
+		}
+		if len(n.Parts) > 1 {
+			if t, ok := sourceTypes[n.Parts[len(n.Parts)-1]]; ok {
+				return t
+			}
+		}
+		return ""
+	case *LiteralExpr:
+		switch n.Val.Kind {
+		case query.KindInt64:
+			return "BIGINT"
+		case query.KindUint64:
+			return "UBIGINT"
+		case query.KindFloat64:
+			return "DOUBLE"
+		case query.KindBool:
+			return "BOOL"
+		case query.KindString, query.KindDateTime, query.KindObjectID:
+			return "TEXT"
+		case query.KindBytes:
+			return "BYTEA"
+		case query.KindArray, query.KindObject:
+			return "JSON"
+		default:
+			return ""
+		}
+	case *ParamExpr:
+		if n.Index >= 0 && n.Index < len(params) {
+			return inferCTASExprType(ctx, mgr, &LiteralExpr{Val: params[n.Index].Val}, sourceTypes, params, cteSchemas)
+		}
+		return ""
+	case *CastExpr:
+		norm, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return ""
+		}
+		if strings.HasSuffix(norm, "[]") {
+			return "JSON"
+		}
+		switch {
+		case norm == "INT2" || norm == "INT4" || norm == "INT64" || norm == "OID":
+			return "BIGINT"
+		case norm == "FLOAT4" || norm == "FLOAT64" || strings.HasPrefix(norm, "NUMERIC("):
+			return "DOUBLE"
+		case norm == "BOOL":
+			return "BOOL"
+		case norm == "BYTEA":
+			return "BYTEA"
+		default:
+			return "TEXT"
+		}
+	case *ArrayExpr:
+		return "JSON"
+	case *UnaryExpr:
+		switch n.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
+			return "BOOL"
+		case query.OpNeg:
+			return inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas)
+		default:
+			return ""
+		}
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+			return "BOOL"
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod:
+			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas)
+			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas)
+			if lt == "DOUBLE" || rt == "DOUBLE" {
+				return "DOUBLE"
+			}
+			if lt == "BIGINT" || rt == "BIGINT" {
+				return "BIGINT"
+			}
+			return ""
+		default:
+			return ""
+		}
+	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr:
+		return "BOOL"
+	case *FuncExpr:
+		switch n.Name {
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII", "SIGN":
+			return "BIGINT"
+		case "AVG", "SQRT", "LN", "LOG", "EXP", "PI", "SIN", "COS", "TAN", "POWER", "POW", "DEGREES", "RADIANS", "CEIL", "CEILING", "FLOOR", "ROUND", "TRUNC":
+			return "DOUBLE"
+		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "BTRIM", "LTRIM", "RTRIM", "SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT", "REPEAT", "REVERSE", "LPAD", "RPAD", "MD5", "CURRENT_DATABASE", "VERSION", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA", "PG_TYPEOF":
+			return "TEXT"
+		case "SUM", "MIN", "MAX", "ABS", "COALESCE", "NULLIF":
+			for _, a := range n.Args {
+				if t := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas); t != "" {
+					return t
+				}
+			}
+			return ""
+		default:
+			return ""
+		}
+	case *CaseExpr:
+		for _, w := range n.Whens {
+			if t := inferCTASExprType(ctx, mgr, w.Result, sourceTypes, params, cteSchemas); t != "" {
+				return t
+			}
+		}
+		return inferCTASExprType(ctx, mgr, n.Else, sourceTypes, params, cteSchemas)
+	case *SubqueryExpr:
+		if n.Query != nil {
+			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas)
+			if err == nil && len(sTypes) > 0 {
+				return sTypes[0]
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
 }
 
 // ExecDropTable executes a parsed DROP TABLE [IF EXISTS] statement against mgr.

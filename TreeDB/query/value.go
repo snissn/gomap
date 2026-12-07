@@ -1046,6 +1046,18 @@ func appendPGArrayBytes(buf *[]byte, v Value, depth int) error {
 			if err := appendPGArrayBytes(buf, elem, depth+1); err != nil {
 				return err
 			}
+		case elem.Kind == KindBytes:
+			// Format as quoted PostgreSQL hex bytea literal: "\\x<hex>"
+			need := 5 + 2*len(elem.Bytes)
+			if len(*buf)+need > maxScalarStringBytes {
+				return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+			const hexDigits = "0123456789abcdef"
+			*buf = append(*buf, '"', '\\', '\\', 'x')
+			for _, b := range elem.Bytes {
+				*buf = append(*buf, hexDigits[b>>4], hexDigits[b&0x0f])
+			}
+			*buf = append(*buf, '"')
 		default:
 			eb, err := FormatValueString(elem, nil)
 			if err != nil {

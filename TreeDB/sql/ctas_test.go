@@ -196,4 +196,102 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		_ = roTx.Rollback()
 	})
+
+	t.Run("preserve_integer_precision_in_mixed_numeric_ctas", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE doc_nums ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE doc_nums: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO doc_nums (_id, n) VALUES ('1', 1), ('2', 18446744073709551615)`); err != nil {
+			t.Fatalf("INSERT doc_nums: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cp_nums AS SELECT _id, n FROM doc_nums`); err != nil {
+			t.Fatalf("CTAS cp_nums: %v", err)
+		}
+		var maxU64 string
+		if err := db.QueryRow(`SELECT n FROM cp_nums WHERE _id = '2'`).Scan(&maxU64); err != nil {
+			t.Fatalf("SELECT cp_nums max uint64: %v", err)
+		}
+		if maxU64 != "18446744073709551615" {
+			t.Fatalf("cp_nums max uint64 = %q, want 18446744073709551615", maxU64)
+		}
+
+		// Also test negative int64 + max uint64 (falls back to document engine losslessly).
+		if _, err := db.Exec(`CREATE TABLE doc_nums_signed ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE doc_nums_signed: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO doc_nums_signed (_id, n) VALUES ('1', -5), ('2', 18446744073709551615)`); err != nil {
+			t.Fatalf("INSERT doc_nums_signed: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cp_nums_signed AS SELECT _id, n FROM doc_nums_signed`); err != nil {
+			t.Fatalf("CTAS cp_nums_signed: %v", err)
+		}
+		var negVal int64
+		if err := db.QueryRow(`SELECT n FROM cp_nums_signed WHERE _id = '1'`).Scan(&negVal); err != nil {
+			t.Fatalf("SELECT cp_nums_signed neg: %v", err)
+		}
+		if negVal != -5 {
+			t.Fatalf("negVal = %d, want -5", negVal)
+		}
+		var maxU64Signed string
+		if err := db.QueryRow(`SELECT n FROM cp_nums_signed WHERE _id = '2'`).Scan(&maxU64Signed); err != nil {
+			t.Fatalf("SELECT cp_nums_signed max uint64: %v", err)
+		}
+		if maxU64Signed != "18446744073709551615" {
+			t.Fatalf("cp_nums_signed max uint64 = %q, want 18446744073709551615", maxU64Signed)
+		}
+	})
+
+	t.Run("infer_empty_and_all_null_ctas_column_types_from_projection", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE empty_src (id BIGINT, score DOUBLE, active BOOL)`); err != nil {
+			t.Fatalf("CREATE TABLE empty_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE empty_dst AS SELECT id, score, active FROM empty_src`); err != nil {
+			t.Fatalf("CTAS empty_dst: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO empty_dst VALUES (42, 3.5, true)`); err != nil {
+			t.Fatalf("positional INSERT into empty_dst: %v", err)
+		}
+		var id int64
+		var score float64
+		var active bool
+		if err := db.QueryRow(`SELECT id, score, active FROM empty_dst`).Scan(&id, &score, &active); err != nil {
+			t.Fatalf("SELECT empty_dst: %v", err)
+		}
+		if id != 42 || score != 3.5 || !active {
+			t.Fatalf("got (%d, %v, %v), want (42, 3.5, true)", id, score, active)
+		}
+
+		// Filtered-out rows and all-NULL typed column preserve BIGINT.
+		if _, err := db.Exec(`INSERT INTO empty_src (id, score, active) VALUES (NULL, NULL, NULL)`); err != nil {
+			t.Fatalf("INSERT NULL row into empty_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE null_dst AS SELECT id FROM empty_src`); err != nil {
+			t.Fatalf("CTAS null_dst: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO null_dst VALUES (7)`); err != nil {
+			t.Fatalf("positional INSERT into null_dst: %v", err)
+		}
+	})
+
+	t.Run("with_no_data_skips_select_execution", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bad_cast_src (name TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE bad_cast_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bad_cast_src (name) VALUES ('bad')`); err != nil {
+			t.Fatalf("INSERT bad_cast_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE nodata_cast_dst AS SELECT name::int AS n FROM bad_cast_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS WITH NO DATA should skip SELECT execution: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO nodata_cast_dst VALUES (123)`); err != nil {
+			t.Fatalf("positional INSERT int into nodata_cast_dst: %v", err)
+		}
+		var n int64
+		if err := db.QueryRow(`SELECT n FROM nodata_cast_dst`).Scan(&n); err != nil {
+			t.Fatalf("SELECT nodata_cast_dst: %v", err)
+		}
+		if n != 123 {
+			t.Fatalf("n = %d, want 123", n)
+		}
+	})
 }
