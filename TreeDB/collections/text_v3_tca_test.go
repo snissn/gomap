@@ -76,23 +76,38 @@ func TestTextV3EmptyAndNoTokenDocs(t *testing.T) {
 
 func TestTextV3DocIDValidationAndAddTokens(t *testing.T) {
 	w := NewTextV3Writer(TextV3WriterOptions{StorePositions: true})
-	if err := w.AddTokens(5, []TextToken{
+	if err := w.AddTokens(5, nil); err == nil {
+		t.Fatal("expected error for non-zero initial sparse docID")
+	}
+	if err := w.AddDocument(1, "sparse"); err == nil {
+		t.Fatal("expected error for non-zero initial sparse docID in AddDocument")
+	}
+	if err := w.AddTokens(0, []TextToken{
 		{Term: "beta", Position: 4},
 		{Term: "", Position: 1},
 		{Term: "beta", Position: 2}, // unsorted positions must be sorted
 		{Term: "beta", Position: 2}, // duplicate position allowed
 		{Term: "alpha", Position: 0},
 	}); err != nil {
-		t.Fatalf("AddTokens(5): %v", err)
+		t.Fatalf("AddTokens(0): %v", err)
 	}
-	if err := w.AddTokens(5, nil); err == nil {
+	if err := w.AddTokens(0, nil); err == nil {
 		t.Fatal("expected error for duplicate docID")
 	}
-	if err := w.AddTokens(3, nil); err == nil {
-		t.Fatal("expected error for decreasing docID")
+	if err := w.AddTokens(2, nil); err == nil {
+		t.Fatal("expected error for sparse gap docID")
 	}
-	if err := w.AddTokens(6, []TextToken{{Term: "neg", Position: -1}}); err == nil {
+	if err := w.AddDocument(3, "gap"); err == nil {
+		t.Fatal("expected error for sparse gap docID in AddDocument")
+	}
+	if err := w.AddTokens(1, []TextToken{{Term: "neg", Position: -1}}); err == nil {
 		t.Fatal("expected error for negative position")
+	}
+	if err := w.AddDocument(1, "gamma"); err != nil {
+		t.Fatalf("AddDocument(1): %v", err)
+	}
+	if err := w.AddTokens(0, nil); err == nil {
+		t.Fatal("expected error for decreasing docID")
 	}
 
 	data := buildTextV3Bytes(t, w)
@@ -143,33 +158,23 @@ func TestTextV3BitpackAndUvarintBlocks(t *testing.T) {
 				return out
 			}(),
 		},
-		{
-			name: "outlier_uvarint_fallback",
-			docIDs: func() []uint32 {
-				out := make([]uint32, 130)
-				for i := 0; i < 64; i++ {
-					out[i] = uint32(i)
-				}
-				// Huge gap in the middle triggers uvarint mode over 30-bit bitpack.
-				out[64] = 1 << 29
-				for i := 65; i < 130; i++ {
-					out[i] = out[i-1] + 1
-				}
-				return out
-			}(),
-		},
-		{
-			name:   "high_uint32",
-			docIDs: []uint32{math.MaxUint32 - 5, math.MaxUint32 - 2, math.MaxUint32},
-		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := NewTextV3Writer(TextV3WriterOptions{StorePositions: false})
-			for _, id := range tc.docIDs {
-				if err := w.AddTokens(id, []TextToken{{Term: "t", Position: 0}}); err != nil {
-					t.Fatalf("AddTokens(%d): %v", id, err)
+			maxID := tc.docIDs[len(tc.docIDs)-1]
+			idx := 0
+			for d := uint32(0); d <= maxID; d++ {
+				if idx < len(tc.docIDs) && tc.docIDs[idx] == d {
+					if err := w.AddTokens(d, []TextToken{{Term: "t", Position: 0}}); err != nil {
+						t.Fatalf("AddTokens(%d): %v", d, err)
+					}
+					idx++
+				} else {
+					if err := w.AddTokens(d, nil); err != nil {
+						t.Fatalf("AddTokens(%d): %v", d, err)
+					}
 				}
 			}
 			data := buildTextV3Bytes(t, w)
@@ -234,6 +239,43 @@ func TestTextV3BitpackAndUvarintBlocks(t *testing.T) {
 				if _, ok := it.Advance(tc.docIDs[len(tc.docIDs)-1] + 1); ok {
 					t.Fatal("expected Advance past maxDoc to return false")
 				}
+			}
+		})
+	}
+
+	// Directly test huge-gap uvarint fallback and high uint32 boundary in the block codec.
+	codecCases := []struct {
+		name   string
+		docIDs []uint32
+	}{
+		{
+			name: "outlier_uvarint_fallback",
+			docIDs: func() []uint32 {
+				out := make([]uint32, textV3BlockSize)
+				for i := 0; i < 64; i++ {
+					out[i] = uint32(i)
+				}
+				out[64] = 1 << 29
+				for i := 65; i < textV3BlockSize; i++ {
+					out[i] = out[i-1] + 1
+				}
+				return out
+			}(),
+		},
+		{
+			name:   "high_uint32",
+			docIDs: []uint32{math.MaxUint32 - 5, math.MaxUint32 - 2, math.MaxUint32},
+		},
+	}
+	for _, tc := range codecCases {
+		t.Run("codec_"+tc.name, func(t *testing.T) {
+			enc := encodeTextV3DocBlock(nil, tc.docIDs, 0, true)
+			var dec [textV3BlockSize]uint32
+			if err := decodeTextV3DocBlock(enc, len(tc.docIDs), 0, true, &dec); err != nil {
+				t.Fatalf("decodeTextV3DocBlock: %v", err)
+			}
+			if !slices.Equal(dec[:len(tc.docIDs)], tc.docIDs) {
+				t.Fatalf("decoded mismatch for %s", tc.name)
 			}
 		})
 	}
