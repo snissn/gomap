@@ -942,8 +942,8 @@ func TestTwoPCShardParticipant_UniqueIndexConflictAtPrepare(t *testing.T) {
 		DocumentID: []byte("u6"),
 		Document:   []byte(`{"_id":"u6","email":"carol@example.com"}`),
 		Op:         Shard2PCWriteInsert,
-	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-		t.Fatalf("concurrent prepared unique conflict: got %v, want ErrUniqueIndexConflict", err)
+	}}); !errors.Is(err, collections.ErrTxnConflict) && !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("concurrent prepared unique conflict: got %v, want ErrTxnConflict or ErrUniqueIndexConflict", err)
 	}
 	if err := p.Abort(ctx, "txn-u-conc-1"); err != nil {
 		t.Fatalf("Abort txn-u-conc-1: %v", err)
@@ -1257,8 +1257,8 @@ func TestTwoPCShardParticipant_UniqueIndexNumericCanonicalEncoding(t *testing.T)
 		DocumentID: []byte("s2"),
 		Document:   docFloat64,
 		Op:         Shard2PCWriteInsert,
-	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-		t.Fatalf("concurrent prepared int64(1) vs float64(1.0): got %v, want ErrUniqueIndexConflict", err)
+	}}); !errors.Is(err, collections.ErrTxnConflict) && !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("concurrent prepared int64(1) vs float64(1.0): got %v, want ErrTxnConflict or ErrUniqueIndexConflict", err)
 	}
 
 	// 3. Committed int64(1) vs new float64(1.0).
@@ -1449,8 +1449,8 @@ func TestTwoPCShardParticipant_UniqueIndexMultikeyArrayExpansion(t *testing.T) {
 	}
 	if _, err := p.Prepare(ctx, "txn-mk-2", 1, []Shard2PCWrite{
 		{Collection: "app.tags", DocumentID: []byte("t2"), Document: doc2, Op: Shard2PCWriteInsert},
-	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
-		t.Fatalf("concurrent prepared multikey collision: got %v, want ErrUniqueIndexConflict", err)
+	}); !errors.Is(err, collections.ErrTxnConflict) && !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("concurrent prepared multikey collision: got %v, want ErrTxnConflict or ErrUniqueIndexConflict", err)
 	}
 
 	// 3. Committed multikey collision on "shared".
@@ -1498,22 +1498,238 @@ func TestTwoPCShardParticipant_TypedUniqueIndexSkipsNullEvenWhenNonSparse(t *tes
 
 	// Both docs have email: null on a non-sparse typed IndexValueString unique index.
 	// Typed indexes skip null/missing even when Sparse==false, so both Prepare & Commit must succeed!
+	// Both within-batch and across sequential commits must allow multiple null emails.
 	rcpt1, err := p.Prepare(ctx, "txn-null-1", 1, []Shard2PCWrite{
 		{Collection: "app.typednull", DocumentID: []byte("u1"), Document: doc1, Op: Shard2PCWriteInsert},
 	})
 	if err != nil {
 		t.Fatalf("Prepare doc1 (null email): %v", err)
 	}
-	rcpt2, err := p.Prepare(ctx, "txn-null-2", 1, []Shard2PCWrite{
-		{Collection: "app.typednull", DocumentID: []byte("u2"), Document: doc2, Op: Shard2PCWriteInsert},
-	})
-	if err != nil {
-		t.Fatalf("Prepare doc2 (null email concurrently): %v", err)
-	}
 	if err := p.Commit(ctx, "txn-null-1", rcpt1.CommitToken); err != nil {
 		t.Fatalf("Commit txn-null-1: %v", err)
 	}
+	doc3, err := bson.Marshal(bson.D{{Key: "_id", Value: "u3"}, {Key: "email", Value: nil}})
+	if err != nil {
+		t.Fatalf("marshal doc3: %v", err)
+	}
+	rcpt2, err := p.Prepare(ctx, "txn-null-2", 1, []Shard2PCWrite{
+		{Collection: "app.typednull", DocumentID: []byte("u2"), Document: doc2, Op: Shard2PCWriteInsert},
+		{Collection: "app.typednull", DocumentID: []byte("u3"), Document: doc3, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare doc2+doc3 (null email batch + against committed null): %v", err)
+	}
 	if err := p.Commit(ctx, "txn-null-2", rcpt2.CommitToken); err != nil {
 		t.Fatalf("Commit txn-null-2: %v", err)
+	}
+}
+
+func TestTwoPCShardParticipant_UniqueIndexObjectIDValues(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.oids",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_ref_id_unique",
+			Field:     "ref_id",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Unique:    true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	oidShared := bson.NewObjectID()
+	oidOther := bson.NewObjectID()
+	doc1, err := bson.Marshal(bson.D{{Key: "_id", Value: "o1"}, {Key: "ref_id", Value: oidShared}})
+	if err != nil {
+		t.Fatalf("marshal doc1: %v", err)
+	}
+	doc2, err := bson.Marshal(bson.D{{Key: "_id", Value: "o2"}, {Key: "ref_id", Value: oidShared}})
+	if err != nil {
+		t.Fatalf("marshal doc2: %v", err)
+	}
+	doc3, err := bson.Marshal(bson.D{{Key: "_id", Value: "o3"}, {Key: "ref_id", Value: oidOther}})
+	if err != nil {
+		t.Fatalf("marshal doc3: %v", err)
+	}
+
+	// 1. Within-batch duplicate ObjectID must fail at Prepare with ErrUniqueIndexConflict.
+	if _, err := p.Prepare(ctx, "txn-oid-batch", 1, []Shard2PCWrite{
+		{Collection: "app.oids", DocumentID: []byte("o1"), Document: doc1, Op: Shard2PCWriteInsert},
+		{Collection: "app.oids", DocumentID: []byte("o2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("within-batch duplicate ObjectID: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Commit doc1, then verify duplicate ObjectID against committed doc fails at Prepare.
+	rcpt, err := p.Prepare(ctx, "txn-oid-1", 1, []Shard2PCWrite{
+		{Collection: "app.oids", DocumentID: []byte("o1"), Document: doc1, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare txn-oid-1: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-oid-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit txn-oid-1: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-oid-2", 1, []Shard2PCWrite{
+		{Collection: "app.oids", DocumentID: []byte("o2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("committed duplicate ObjectID: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 3. Distinct ObjectID succeeds at Prepare & Commit.
+	rcpt3, err := p.Prepare(ctx, "txn-oid-3", 1, []Shard2PCWrite{
+		{Collection: "app.oids", DocumentID: []byte("o3"), Document: doc3, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare distinct ObjectID: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-oid-3", rcpt3.CommitToken); err != nil {
+		t.Fatalf("Commit distinct ObjectID: %v", err)
+	}
+}
+
+func TestTwoPCShardParticipant_UniqueIndexIntermediateArrayDottedPath(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_items_v_unique",
+			Field:     "items.v",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Unique:    true,
+			Sparse:    true,
+			MultiKey:  true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	doc1, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "i1"},
+		{Key: "items", Value: bson.A{bson.D{{Key: "v", Value: "shared"}}, bson.D{{Key: "v", Value: "a"}}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal doc1: %v", err)
+	}
+	doc2, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "i2"},
+		{Key: "items", Value: bson.A{bson.D{{Key: "v", Value: "shared"}}, bson.D{{Key: "v", Value: "b"}}}},
+	})
+	if err != nil {
+		t.Fatalf("marshal doc2: %v", err)
+	}
+
+	// 1. Within-batch intermediate-array dotted path collision fails at Prepare.
+	if _, err := p.Prepare(ctx, "txn-arr-batch", 1, []Shard2PCWrite{
+		{Collection: "app.items", DocumentID: []byte("i1"), Document: doc1, Op: Shard2PCWriteInsert},
+		{Collection: "app.items", DocumentID: []byte("i2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("within-batch items.v collision: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Committed intermediate-array dotted path collision fails at Prepare.
+	rcpt, err := p.Prepare(ctx, "txn-arr-1", 1, []Shard2PCWrite{
+		{Collection: "app.items", DocumentID: []byte("i1"), Document: doc1, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare txn-arr-1: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-arr-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit txn-arr-1: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-arr-2", 1, []Shard2PCWrite{
+		{Collection: "app.items", DocumentID: []byte("i2"), Document: doc2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("committed items.v collision: got %v, want ErrUniqueIndexConflict", err)
+	}
+}
+
+func TestTwoPCShardParticipant_PartialUniqueIndexAllowsNonMatchingDuplicates(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.partial",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_email_active_unique",
+			Field:     "email",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Unique:    true,
+			PartialFilter: &collections.IndexPartialFilter{
+				Conditions: []collections.IndexPartialCondition{
+					{Field: "active", Op: collections.IndexPartialOpEq, Value: true},
+				},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	inactive1, err := bson.Marshal(bson.D{{Key: "_id", Value: "p1"}, {Key: "email", Value: "dup@example.com"}, {Key: "active", Value: false}})
+	if err != nil {
+		t.Fatalf("marshal inactive1: %v", err)
+	}
+	inactive2, err := bson.Marshal(bson.D{{Key: "_id", Value: "p2"}, {Key: "email", Value: "dup@example.com"}, {Key: "active", Value: false}})
+	if err != nil {
+		t.Fatalf("marshal inactive2: %v", err)
+	}
+	active1, err := bson.Marshal(bson.D{{Key: "_id", Value: "p3"}, {Key: "email", Value: "dup@example.com"}, {Key: "active", Value: true}})
+	if err != nil {
+		t.Fatalf("marshal active1: %v", err)
+	}
+	active2, err := bson.Marshal(bson.D{{Key: "_id", Value: "p4"}, {Key: "email", Value: "dup@example.com"}, {Key: "active", Value: true}})
+	if err != nil {
+		t.Fatalf("marshal active2: %v", err)
+	}
+
+	// 1. Two inactive docs with the same email MUST succeed at Prepare AND Commit!
+	rcptInactive, err := p.Prepare(ctx, "txn-part-inactive", 1, []Shard2PCWrite{
+		{Collection: "app.partial", DocumentID: []byte("p1"), Document: inactive1, Op: Shard2PCWriteInsert},
+		{Collection: "app.partial", DocumentID: []byte("p2"), Document: inactive2, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare two inactive docs with same email: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-part-inactive", rcptInactive.CommitToken); err != nil {
+		t.Fatalf("Commit two inactive docs: %v", err)
+	}
+
+	// 2. First active doc with the same email succeeds; second active doc with same email fails at Prepare!
+	rcptActive1, err := p.Prepare(ctx, "txn-part-active-1", 1, []Shard2PCWrite{
+		{Collection: "app.partial", DocumentID: []byte("p3"), Document: active1, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare first active doc: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-part-active-1", rcptActive1.CommitToken); err != nil {
+		t.Fatalf("Commit first active doc: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-part-active-2", 1, []Shard2PCWrite{
+		{Collection: "app.partial", DocumentID: []byte("p4"), Document: active2, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("second active doc with same email: got %v, want ErrUniqueIndexConflict", err)
 	}
 }

@@ -567,6 +567,60 @@ func (tx *Transaction) Commit(ctx context.Context) error {
 	return tx.commitWithCommandWALIntent(ctx, nil)
 }
 
+// Validate performs a side-effect-free dry-run of the transaction's conflict
+// checks and secondary unique-index validations against live database state
+// without publishing any mutations, writing to the WAL, or closing tx.
+func (tx *Transaction) Validate(ctx context.Context) error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+
+	hasAnyWrites := false
+	for _, st := range tx.collections {
+		if st.hasWrites && len(st.writes) > 0 {
+			hasAnyWrites = true
+			break
+		}
+	}
+	if !hasAnyWrites {
+		if tx.opts.TrackReadSet && tx.hasAnyReadsLocked() {
+			m := tx.manager
+			m.txnCommitMu.Lock()
+			err := tx.validateReadOnlyConflictsLocked()
+			m.txnCommitMu.Unlock()
+			return err
+		}
+		return nil
+	}
+
+	m := tx.manager
+	if m.isClosing() {
+		return backenddb.ErrClosed
+	}
+
+	m.txnCommitMu.Lock()
+	defer m.txnCommitMu.Unlock()
+	if m.isClosing() {
+		return backenddb.ErrClosed
+	}
+
+	if m.nativeJSON != nil {
+		return tx.commitNativeLocked(ctx, true)
+	}
+	return tx.commitLegacyLocked(ctx, nil, true)
+}
+
 func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
 	if tx == nil {
 		return ErrTxnClosed
@@ -644,10 +698,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		if replayIntent != nil {
 			err = backenddb.ErrNativeSemanticUnsupported
 		} else {
-			err = tx.commitNativeLocked(ctx)
+			err = tx.commitNativeLocked(ctx, false)
 		}
 	} else {
-		err = tx.commitLegacyLocked(ctx, replayIntent)
+		err = tx.commitLegacyLocked(ctx, replayIntent, false)
 	}
 
 	if err != nil {
@@ -1116,7 +1170,7 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	return nil
 }
 
-func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
+func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool) error {
 	writeColNames := make([]string, 0, len(tx.collections))
 	boundColNames := make([]string, 0, len(tx.collections))
 	boundCols := make(map[string]struct{}, len(tx.collections))
@@ -1301,7 +1355,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 			return err
 		}
 	}
-	if !stagedMutations {
+	if validateOnly || !stagedMutations {
 		return nil
 	}
 	if tx.beforeNativeCommit != nil {
@@ -1332,7 +1386,7 @@ type txnLegacyCollectionCommit struct {
 	endIndex      int
 }
 
-func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
+func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent, validateOnly bool) error {
 	m := tx.manager
 	// Collect touched collections in deterministic sorted order.
 	allNames := make([]string, 0, len(tx.collections))
@@ -1605,7 +1659,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 		if len(changed) == 0 {
 			continue
 		}
-		if m.db.CommandWALEnabled() && replayIntent == nil {
+		if !validateOnly && m.db.CommandWALEnabled() && replayIntent == nil {
 			var (
 				puts    []commitlog.CollectionDocument
 				deletes [][]byte
@@ -1634,6 +1688,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 		}
 		if err := validateTxnUniqueIndexes(liveSnap, cat, colName, runtimes, changed, replacedIDs); err != nil {
 			return err
+		}
+		if validateOnly {
+			continue
 		}
 
 		plan, err := buildNativeCRUDFinalPlan(colName, planner.options, runtimes, changed, len(changed), 2+len(runtimes))
@@ -1699,6 +1756,10 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			startIndex:    startIdx,
 			endIndex:      len(allOrdered),
 		})
+	}
+
+	if validateOnly {
+		return nil
 	}
 
 	if len(allOrdered) == 0 {

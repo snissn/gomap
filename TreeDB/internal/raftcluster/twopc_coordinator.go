@@ -9,17 +9,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var (
@@ -540,7 +536,7 @@ type shard2PCPrepareLogRecord struct {
 	TxnID          string                 `json:"txn_id"`
 	Receipt        Shard2PCPrepareReceipt `json:"receipt"`
 	Writes         []Shard2PCWrite        `json:"writes"`
-	UniqueLockKeys [][]byte               `json:"unique_lock_keys,omitempty"`
+	UniqueLockCols []string               `json:"unique_lock_cols,omitempty"`
 	PreparedAt     time.Time              `json:"prepared_at"`
 }
 
@@ -608,7 +604,7 @@ type shardPreparedTxn struct {
 	writes         []Shard2PCWrite
 	lockKeys       []string
 	lockCols       []string // parallel to lockKeys for O(1) preparedColCount updates
-	uniqueLockKeys []string
+	uniqueLockCols []string
 	preparedAt     time.Time
 	committingCh   chan struct{}
 }
@@ -632,18 +628,17 @@ type Shard2PCParticipant struct {
 	logFile *os.File
 	closed  bool
 
-	nextLSN                uint64
-	nextToken              uint64
-	locks                  map[string]string
-	preparedColCount       map[string]int
-	uniqueLocks            map[string]string
-	preparedUniqueColCount map[string]int
-	ordinaryKeyLocks       map[string]int
-	ordinaryColLocks       map[string]int
-	ordinaryColInFlight    map[string]int
-	prepared               map[string]*shardPreparedTxn
-	committed              map[string]uint64
-	aborted                map[string]struct{}
+	nextLSN             uint64
+	nextToken           uint64
+	locks               map[string]string
+	preparedColCount    map[string]int
+	uniqueColLocks      map[string]string
+	ordinaryKeyLocks    map[string]int
+	ordinaryColLocks    map[string]int
+	ordinaryColInFlight map[string]int
+	prepared            map[string]*shardPreparedTxn
+	committed           map[string]uint64
+	aborted             map[string]struct{}
 }
 
 // NewShard2PCParticipant constructs a new in-memory per-shard 2PC participant.
@@ -655,24 +650,23 @@ func NewShard2PCParticipant(opts Shard2PCParticipantOptions) *Shard2PCParticipan
 		nowFn = time.Now
 	}
 	return &Shard2PCParticipant{
-		groupID:                opts.GroupID,
-		manager:                opts.Manager,
-		managerFn:              opts.ManagerFn,
-		commitFn:               opts.CommitFn,
-		termFn:                 opts.TermFn,
-		isLeaderFn:             opts.IsLeaderFn,
-		now:                    nowFn,
-		logPath:                opts.PrepareLogPath,
-		locks:                  make(map[string]string),
-		preparedColCount:       make(map[string]int),
-		uniqueLocks:            make(map[string]string),
-		preparedUniqueColCount: make(map[string]int),
-		ordinaryKeyLocks:       make(map[string]int),
-		ordinaryColLocks:       make(map[string]int),
-		ordinaryColInFlight:    make(map[string]int),
-		prepared:               make(map[string]*shardPreparedTxn),
-		committed:              make(map[string]uint64),
-		aborted:                make(map[string]struct{}),
+		groupID:             opts.GroupID,
+		manager:             opts.Manager,
+		managerFn:           opts.ManagerFn,
+		commitFn:            opts.CommitFn,
+		termFn:              opts.TermFn,
+		isLeaderFn:          opts.IsLeaderFn,
+		now:                 nowFn,
+		logPath:             opts.PrepareLogPath,
+		locks:               make(map[string]string),
+		preparedColCount:    make(map[string]int),
+		uniqueColLocks:      make(map[string]string),
+		ordinaryKeyLocks:    make(map[string]int),
+		ordinaryColLocks:    make(map[string]int),
+		ordinaryColInFlight: make(map[string]int),
+		prepared:            make(map[string]*shardPreparedTxn),
+		committed:           make(map[string]uint64),
+		aborted:             make(map[string]struct{}),
 	}
 }
 
@@ -705,15 +699,9 @@ func (p *Shard2PCParticipant) releasePreparedLocksLocked(txnID string, prep *sha
 			}
 		}
 	}
-	for _, ukey := range prep.uniqueLockKeys {
-		if p.uniqueLocks[ukey] == txnID {
-			delete(p.uniqueLocks, ukey)
-			col := uniqueLockKeyCollection(ukey)
-			if p.preparedUniqueColCount[col] <= 1 {
-				delete(p.preparedUniqueColCount, col)
-			} else {
-				p.preparedUniqueColCount[col]--
-			}
+	for _, col := range prep.uniqueLockCols {
+		if p.uniqueColLocks[col] == txnID {
+			delete(p.uniqueColLocks, col)
 		}
 	}
 }
@@ -762,19 +750,20 @@ func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticip
 				p.locks[k] = rec.TxnID
 				p.preparedColCount[lockCols[i]]++
 			}
-			uniqueLockKeys := make([]string, 0, len(rec.UniqueLockKeys))
-			for _, ukBytes := range rec.UniqueLockKeys {
-				uk := string(ukBytes)
-				uniqueLockKeys = append(uniqueLockKeys, uk)
-				p.uniqueLocks[uk] = rec.TxnID
-				p.preparedUniqueColCount[uniqueLockKeyCollection(uk)]++
+			uniqueLockCols := make([]string, 0, len(rec.UniqueLockCols))
+			for _, col := range rec.UniqueLockCols {
+				if col == "" {
+					continue
+				}
+				uniqueLockCols = append(uniqueLockCols, col)
+				p.uniqueColLocks[col] = rec.TxnID
 			}
 			p.prepared[rec.TxnID] = &shardPreparedTxn{
 				receipt:        rec.Receipt,
 				writes:         writes,
 				lockKeys:       lockKeys,
 				lockCols:       lockCols,
-				uniqueLockKeys: uniqueLockKeys,
+				uniqueLockCols: uniqueLockCols,
 				preparedAt:     rec.PreparedAt,
 			}
 		case twoPCPrepareLogOpCommit:
@@ -864,7 +853,7 @@ func (p *Shard2PCParticipant) AcquireOrdinaryMutationGuard(collection string, do
 	// conservatively reject ordinary mutations on collection until the prepared
 	// transaction commits or aborts so an ordinary write with a different _id
 	// cannot violate a prepared unique-index reservation.
-	if p.preparedUniqueColCount[collection] > 0 {
+	if p.uniqueColLocks[collection] != "" {
 		return nil, fmt.Errorf("%w: collection %q has active prepared unique-index reservations", collections.ErrTxnConflict, collection)
 	}
 
@@ -1086,9 +1075,10 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 		}
 	}
 
-	// Validate all declared unique secondary indexes against live committed
-	// documents, within-batch writes, and concurrent prepared transactions.
-	uniqueLockKeys, err := p.validateAndCollectUniqueLocksLocked(txnID, mgr, clonedWrites)
+	// Validate all declared unique secondary indexes using a side-effect-free
+	// collections.Transaction dry-run (step-by-step in exact Phase-2 order) and
+	// acquire per-collection unique-prepare reservations.
+	uniqueLockCols, err := p.validateAndCollectUniqueColLocksLocked(ctx, txnID, mgr, clonedWrites)
 	if err != nil {
 		return Shard2PCPrepareReceipt{}, err
 	}
@@ -1105,15 +1095,11 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 
 	// Persist prepare record durably BEFORE acknowledging Phase 1.
 	if p.logFile != nil {
-		ukBytes := make([][]byte, len(uniqueLockKeys))
-		for i, uk := range uniqueLockKeys {
-			ukBytes[i] = []byte(uk)
-		}
 		if err := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpPrepare, shard2PCPrepareLogRecord{
 			TxnID:          txnID,
 			Receipt:        receipt,
 			Writes:         clonedWrites,
-			UniqueLockKeys: ukBytes,
+			UniqueLockCols: uniqueLockCols,
 			PreparedAt:     preparedAt,
 		}); err != nil {
 			return Shard2PCPrepareReceipt{}, err
@@ -1126,579 +1112,102 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 		p.locks[key] = txnID
 		p.preparedColCount[lockCols[i]]++
 	}
-	for _, ukey := range uniqueLockKeys {
-		p.uniqueLocks[ukey] = txnID
-		p.preparedUniqueColCount[uniqueLockKeyCollection(ukey)]++
+	for _, col := range uniqueLockCols {
+		p.uniqueColLocks[col] = txnID
 	}
 	p.prepared[txnID] = &shardPreparedTxn{
 		receipt:        receipt,
 		writes:         clonedWrites,
 		lockKeys:       lockKeys,
 		lockCols:       lockCols,
-		uniqueLockKeys: uniqueLockKeys,
+		uniqueLockCols: uniqueLockCols,
 		preparedAt:     preparedAt,
 	}
 	return receipt, nil
 }
 
-func uniqueLockKeyCollection(ukey string) string {
-	if idx := strings.IndexByte(ukey, 0); idx >= 0 {
-		return ukey[:idx]
-	}
-	return ukey
-}
-
-func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, mgr *collections.CollectionManager, writes []Shard2PCWrite) ([]string, error) {
+func (p *Shard2PCParticipant) validateAndCollectUniqueColLocksLocked(ctx context.Context, txnID string, mgr *collections.CollectionManager, writes []Shard2PCWrite) ([]string, error) {
 	if mgr == nil || len(writes) == 0 {
 		return nil, nil
 	}
 
-	touchedCols := make(map[string]struct{}, 4)
+	seenCols := make(map[string]struct{}, 4)
+	uniqueColSet := make(map[string]struct{}, 4)
 	for _, w := range writes {
-		touchedCols[w.Collection] = struct{}{}
-	}
-
-	// Load unique index definitions for touched collections.
-	type colUniqueMeta struct {
-		col    *collections.Collection
-		format collections.DocumentFormat
-		unique []collections.IndexDefinition
-	}
-	colMetas := make(map[string]*colUniqueMeta, len(touchedCols))
-	for colName := range touchedCols {
-		col, err := mgr.OpenCollection(colName)
+		if _, seen := seenCols[w.Collection]; seen {
+			continue
+		}
+		seenCols[w.Collection] = struct{}{}
+		col, err := mgr.OpenCollection(w.Collection)
 		if err != nil {
 			if errors.Is(err, collections.ErrCollectionNotFound) {
 				continue
 			}
 			return nil, err
 		}
-		meta := col.MetaView()
-		var uniqueIdxs []collections.IndexDefinition
+		meta := col.Meta()
 		for _, idx := range meta.Indexes {
 			if idx.Unique {
-				uniqueIdxs = append(uniqueIdxs, idx)
-			}
-		}
-		if len(uniqueIdxs) > 0 {
-			// Reject Prepare while any ordinary mutation is in-flight on a
-			// unique-indexed collection so unique-key validation cannot race
-			// with an uncommitted ordinary write.
-			if p.ordinaryColInFlight[colName] > 0 {
-				return nil, fmt.Errorf("%w: collection %q has in-flight ordinary mutation", collections.ErrTxnConflict, colName)
-			}
-			colMetas[colName] = &colUniqueMeta{
-				col:    col,
-				format: meta.Options.DocumentFormat,
-				unique: uniqueIdxs,
+				uniqueColSet[w.Collection] = struct{}{}
+				break
 			}
 		}
 	}
-	if len(colMetas) == 0 {
+	if len(uniqueColSet) == 0 {
 		return nil, nil
 	}
 
-	// Validate sequentially in EXACT Phase-2 execution order (step 0 .. len-1)
-	// so Phase-1 never accepts an operation sequence (such as an in-place
-	// unique value swap without an intermediate delete/rename) that sequential
-	// Phase-2 Raft apply would reject with ErrUniqueIndexConflict.
-	type seqDocState struct {
-		exists     bool
-		doc        []byte
-		heldUnique []string
+	uniqueCols := make([]string, 0, len(uniqueColSet))
+	for colName := range uniqueColSet {
+		if p.ordinaryColInFlight[colName] > 0 {
+			return nil, fmt.Errorf("%w: collection %q has an in-flight ordinary mutation", collections.ErrTxnConflict, colName)
+		}
+		if owner, locked := p.uniqueColLocks[colName]; locked && owner != txnID {
+			return nil, fmt.Errorf("%w: collection %q has an active prepared unique-index transaction %q", collections.ErrTxnConflict, colName, owner)
+		}
+		uniqueCols = append(uniqueCols, colName)
 	}
-	docStates := make(map[string]*seqDocState, len(writes))
-	activeClaims := make(map[string][]byte) // ukey -> current docID holding it from steps 0..i-1
-	reservedSet := make(map[string]struct{}, len(writes))
-	uniqueLockKeys := make([]string, 0, len(writes))
+	sort.Strings(uniqueCols)
+
+	// Dry-run every write touching a unique-indexed collection through a real
+	// collections.Transaction in exact Phase-2 sequential order, calling
+	// tx.Validate(ctx) after each step so live committed documents, within-batch
+	// duplicates, in-place swaps, BSON types (ObjectID/numeric/DateTime),
+	// multikey intermediate arrays (e.g. items.v), partial-index filters, and
+	// sparse/null rules are validated with 100% fidelity to TreeDB/collections.
+	tx, err := mgr.BeginTransaction(collections.TransactionOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Abort() }()
 
 	for _, w := range writes {
-		cm := colMetas[w.Collection]
-		if cm == nil {
+		if _, hasUnique := uniqueColSet[w.Collection]; !hasUnique {
 			continue
 		}
-		k := shard2PCLockKey(w.Collection, w.DocumentID)
-		st := docStates[k]
-
-		// Clear prior in-batch unique claims held by this docID before applying step i.
-		if st != nil {
-			for _, oldUK := range st.heldUnique {
-				if holder, ok := activeClaims[oldUK]; ok && bytes.Equal(holder, w.DocumentID) {
-					delete(activeClaims, oldUK)
-				}
-			}
-			st.heldUnique = nil
+		op := w.ResolvedOp
+		if op == 0 {
+			op = w.Op
 		}
-
-		if w.Op == Shard2PCWriteDelete {
-			if st == nil {
-				st = &seqDocState{}
-				docStates[k] = st
-			}
-			st.exists = false
-			st.doc = nil
-			continue
-		}
-
-		newHeld := make([]string, 0, len(cm.unique))
-		for _, idx := range cm.unique {
-			fields := uniqueIndexFieldNames(idx)
-			if len(fields) == 0 {
-				continue
-			}
-			tuples, err := extractDocumentIndexTuples(cm.format, w.Document, idx, fields)
-			if err != nil {
+		switch op {
+		case Shard2PCWriteInsert:
+			if _, err := tx.Insert(w.Collection, w.DocumentID, w.Document); err != nil {
 				return nil, err
 			}
-			if len(tuples) == 0 {
-				continue
+		case Shard2PCWritePut, Shard2PCWriteUpdate:
+			if _, err := tx.Replace(w.Collection, w.DocumentID, w.Document); err != nil {
+				return nil, err
 			}
-
-			for _, vals := range tuples {
-				ukey := formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, vals)
-
-				// 1. Conflict against another docID currently holding ukey from steps 0..i-1.
-				if prevID, dup := activeClaims[ukey]; dup && !bytes.Equal(prevID, w.DocumentID) {
-					return nil, fmt.Errorf("%w: duplicate unique index %q in batch", collections.ErrUniqueIndexConflict, idx.Name)
-				}
-
-				// 2. Conflict against a concurrent prepared transaction's unique-key reservation.
-				if owner, locked := p.uniqueLocks[ukey]; locked && owner != txnID {
-					return nil, fmt.Errorf("%w: unique index %q locked by prepared txn %s", collections.ErrUniqueIndexConflict, idx.Name, owner)
-				}
-
-				// 3. Conflict against live committed documents/secondary index (accounting
-				//    ONLY for deletes/updates that ALREADY executed in steps 0..i-1).
-				if len(fields) == 1 && vals[0] != nil {
-					lookupVal := canonicalIndexLookupValue(idx.ValueType, vals[0])
-					existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, lookupVal, 2)
-					if lookupErr != nil {
-						return nil, lookupErr
-					}
-					for _, eid := range existingIDs {
-						if bytes.Equal(eid, w.DocumentID) {
-							continue
-						}
-						if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, eid)]; alreadyTouched {
-							if !prior.exists {
-								continue
-							}
-							priorTuples, pErr := extractDocumentIndexTuples(cm.format, prior.doc, idx, fields)
-							if pErr != nil {
-								return nil, pErr
-							}
-							if !tuplesContainUniqueKey(w.Collection, idx, priorTuples, ukey) {
-								continue
-							}
-						}
-						return nil, fmt.Errorf("%w: unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
-					}
-				} else {
-					// Compound unique indexes (len(fields) > 1) and non-sparse BSONOrderedV2
-					// null/missing unique values must also be validated against live committed docs.
-					var conflictErr error
-					_, scanErr := cm.col.ScanBorrowedDocumentsFunc(math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-						if bytes.Equal(rec.ID, w.DocumentID) {
-							return true, nil
-						}
-						if prior, alreadyTouched := docStates[shard2PCLockKey(w.Collection, rec.ID)]; alreadyTouched {
-							if !prior.exists {
-								return true, nil
-							}
-							priorTuples, pErr := extractDocumentIndexTuples(cm.format, prior.doc, idx, fields)
-							if pErr != nil {
-								return false, pErr
-							}
-							if tuplesContainUniqueKey(w.Collection, idx, priorTuples, ukey) {
-								conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
-								return false, nil
-							}
-							return true, nil
-						}
-						recTuples, rErr := extractDocumentIndexTuples(cm.format, rec.Document, idx, fields)
-						if rErr != nil {
-							return false, rErr
-						}
-						if tuplesContainUniqueKey(w.Collection, idx, recTuples, ukey) {
-							conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
-							return false, nil
-						}
-						return true, nil
-					})
-					if scanErr != nil {
-						return nil, scanErr
-					}
-					if conflictErr != nil {
-						return nil, conflictErr
-					}
-				}
-
-				newHeld = append(newHeld, ukey)
-				if _, seen := reservedSet[ukey]; !seen {
-					reservedSet[ukey] = struct{}{}
-					uniqueLockKeys = append(uniqueLockKeys, ukey)
-				}
+		case Shard2PCWriteDelete:
+			if _, err := tx.Delete(w.Collection, w.DocumentID); err != nil {
+				return nil, err
 			}
 		}
-
-		for _, ukey := range newHeld {
-			activeClaims[ukey] = w.DocumentID
-		}
-		if st == nil {
-			st = &seqDocState{}
-			docStates[k] = st
-		}
-		st.exists = true
-		st.doc = w.Document
-		st.heldUnique = newHeld
-	}
-	return uniqueLockKeys, nil
-}
-
-func uniqueIndexFieldNames(idx collections.IndexDefinition) []string {
-	if len(idx.Components) > 0 {
-		out := make([]string, 0, len(idx.Components))
-		for _, c := range idx.Components {
-			if c.Field != "" {
-				out = append(out, c.Field)
-			}
-		}
-		if len(out) > 0 {
-			return out
-		}
-	}
-	if idx.Field != "" {
-		return []string{idx.Field}
-	}
-	return nil
-}
-
-func indexSkipsNullOrMissing(idx collections.IndexDefinition) bool {
-	if idx.Sparse {
-		return true
-	}
-	// Typed indexes (string, int64, double, bool, etc.) skip null/missing values
-	// even when !idx.Sparse; only IndexValueBSONOrderedV2 (or empty default)
-	// indexes null/missing values when non-sparse.
-	return idx.ValueType != "" && idx.ValueType != collections.IndexValueBSONOrderedV2
-}
-
-func tuplesContainUniqueKey(colName string, idx collections.IndexDefinition, tuples [][]any, targetKey string) bool {
-	for _, vals := range tuples {
-		if formatUniqueIndexLockKey(colName, idx.Name, idx.ValueType, vals) == targetKey {
-			return true
-		}
-	}
-	return false
-}
-
-func extractDocumentIndexTuples(format collections.DocumentFormat, doc []byte, idx collections.IndexDefinition, fields []string) ([][]any, error) {
-	skipNull := indexSkipsNullOrMissing(idx)
-	fieldCandidates := make([][]any, len(fields))
-	arrayFields := 0
-
-	switch format {
-	case collections.DocumentFormatBSON:
-		raw := bson.Raw(doc)
-		for i, field := range fields {
-			rv := raw.Lookup(strings.Split(field, ".")...)
-			if rv.IsZero() || rv.Type == bson.TypeNull || rv.Type == bson.TypeUndefined {
-				if skipNull {
-					return nil, nil
-				}
-				fieldCandidates[i] = []any{nil}
-				continue
-			}
-			if rv.Type == bson.TypeArray {
-				arrayFields++
-				if arrayFields > 1 {
-					return nil, fmt.Errorf("raftcluster: cannot index parallel arrays in compound unique index %q", idx.Name)
-				}
-				arr, ok := rv.ArrayOK()
-				if !ok {
-					if skipNull {
-						return nil, nil
-					}
-					fieldCandidates[i] = []any{nil}
-					continue
-				}
-				elems, err := arr.Values()
-				if err != nil {
-					return nil, err
-				}
-				cands := make([]any, 0, len(elems))
-				for _, elem := range elems {
-					if elem.IsZero() || elem.Type == bson.TypeNull || elem.Type == bson.TypeUndefined {
-						if skipNull {
-							continue
-						}
-						cands = append(cands, nil)
-						continue
-					}
-					if v, ok := decodeBSONScalarIndexValue(elem); ok {
-						cands = append(cands, v)
-					}
-				}
-				if len(cands) == 0 {
-					if skipNull {
-						return nil, nil
-					}
-					fieldCandidates[i] = []any{nil}
-				} else {
-					fieldCandidates[i] = cands
-				}
-				continue
-			}
-			v, ok := decodeBSONScalarIndexValue(rv)
-			if !ok {
-				if skipNull {
-					return nil, nil
-				}
-				fieldCandidates[i] = []any{nil}
-				continue
-			}
-			fieldCandidates[i] = []any{v}
-		}
-	default:
-		var m map[string]any
-		if err := json.Unmarshal(doc, &m); err != nil {
+		if err := tx.Validate(ctx); err != nil {
 			return nil, err
 		}
-		for i, field := range fields {
-			v, ok := lookupJSONFieldPath(m, strings.Split(field, "."))
-			if !ok || v == nil {
-				if skipNull {
-					return nil, nil
-				}
-				fieldCandidates[i] = []any{nil}
-				continue
-			}
-			if arr, isArr := v.([]any); isArr {
-				arrayFields++
-				if arrayFields > 1 {
-					return nil, fmt.Errorf("raftcluster: cannot index parallel arrays in compound unique index %q", idx.Name)
-				}
-				cands := make([]any, 0, len(arr))
-				for _, elem := range arr {
-					if elem == nil {
-						if skipNull {
-							continue
-						}
-						cands = append(cands, nil)
-						continue
-					}
-					cands = append(cands, normalizeJSONScalarIndexValue(elem))
-				}
-				if len(cands) == 0 {
-					if skipNull {
-						return nil, nil
-					}
-					fieldCandidates[i] = []any{nil}
-				} else {
-					fieldCandidates[i] = cands
-				}
-				continue
-			}
-			fieldCandidates[i] = []any{normalizeJSONScalarIndexValue(v)}
-		}
 	}
-
-	// Build deduplicated Cartesian product across fields.
-	tuples := [][]any{{}}
-	for _, cands := range fieldCandidates {
-		next := make([][]any, 0, len(tuples)*len(cands))
-		for _, prefix := range tuples {
-			for _, c := range cands {
-				row := make([]any, len(prefix)+1)
-				copy(row, prefix)
-				row[len(prefix)] = c
-				next = append(next, row)
-			}
-		}
-		tuples = next
-	}
-
-	if len(tuples) <= 1 {
-		return tuples, nil
-	}
-	seen := make(map[string]struct{}, len(tuples))
-	dedup := make([][]any, 0, len(tuples))
-	for _, row := range tuples {
-		k := formatUniqueIndexLockKey("", idx.Name, idx.ValueType, row)
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		dedup = append(dedup, row)
-	}
-	return dedup, nil
-}
-
-func decodeBSONScalarIndexValue(rv bson.RawValue) (any, bool) {
-	switch rv.Type {
-	case bson.TypeString:
-		return rv.StringValue(), true
-	case bson.TypeInt32:
-		return int64(rv.Int32()), true
-	case bson.TypeInt64:
-		return rv.Int64(), true
-	case bson.TypeDouble:
-		return rv.Double(), true
-	case bson.TypeBoolean:
-		return rv.Boolean(), true
-	case bson.TypeObjectID:
-		return rv.ObjectID().Hex(), true
-	default:
-		return rv.String(), true
-	}
-}
-
-func lookupJSONFieldPath(m map[string]any, parts []string) (any, bool) {
-	var cur any = m
-	for _, p := range parts {
-		obj, ok := cur.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		next, exists := obj[p]
-		if !exists {
-			return nil, false
-		}
-		cur = next
-	}
-	return cur, true
-}
-
-func normalizeJSONScalarIndexValue(v any) any {
-	switch n := v.(type) {
-	case float64:
-		if math.Trunc(n) == n && n >= math.MinInt64 && n <= math.MaxInt64 {
-			return int64(n)
-		}
-		return n
-	default:
-		return v
-	}
-}
-
-func canonicalNumericAsFloat64(v any) (float64, bool) {
-	switch x := v.(type) {
-	case float64:
-		if x == 0 {
-			x = 0 // normalize -0.0 to +0.0
-		}
-		return x, true
-	case float32:
-		f := float64(x)
-		if f == 0 {
-			f = 0
-		}
-		return f, true
-	case int:
-		return float64(x), true
-	case int32:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case uint64:
-		return float64(x), true
-	default:
-		return 0, false
-	}
-}
-
-func canonicalNumericAsInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int64:
-		return x, true
-	case int32:
-		return int64(x), true
-	case int:
-		return int64(x), true
-	case float64:
-		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= math.MinInt64 && x <= math.MaxInt64 {
-			return int64(x), true
-		}
-		return 0, false
-	default:
-		return 0, false
-	}
-}
-
-func canonicalIndexLookupValue(valueType collections.IndexValueType, v any) any {
-	switch valueType {
-	case collections.IndexValueDouble:
-		if f, ok := canonicalNumericAsFloat64(v); ok {
-			return f
-		}
-	case collections.IndexValueInt64:
-		if i, ok := canonicalNumericAsInt64(v); ok {
-			return i
-		}
-	}
-	return v
-}
-
-func formatUniqueIndexLockKey(colName, indexName string, valueType collections.IndexValueType, vals []any) string {
-	var b strings.Builder
-	b.WriteString(colName)
-	b.WriteByte(0)
-	b.WriteString(indexName)
-	for _, v := range vals {
-		b.WriteByte(0)
-		if v == nil {
-			b.WriteString("N:")
-			continue
-		}
-		switch valueType {
-		case collections.IndexValueDouble:
-			if f, ok := canonicalNumericAsFloat64(v); ok {
-				b.WriteString("D:")
-				b.WriteString(strconv.FormatUint(math.Float64bits(f), 16))
-				continue
-			}
-		case collections.IndexValueInt64:
-			if i, ok := canonicalNumericAsInt64(v); ok {
-				b.WriteString("I:")
-				b.WriteString(strconv.FormatInt(i, 10))
-				continue
-			}
-		case collections.IndexValueBSONOrderedV2, "":
-			// BSON numeric types (int32, int64, double) compare numerically equal;
-			// canonicalize exact integers to I:<int64> and non-integral floats to D:<bits>.
-			if i, ok := canonicalNumericAsInt64(v); ok {
-				b.WriteString("I:")
-				b.WriteString(strconv.FormatInt(i, 10))
-				continue
-			}
-			if f, ok := canonicalNumericAsFloat64(v); ok {
-				b.WriteString("D:")
-				b.WriteString(strconv.FormatUint(math.Float64bits(f), 16))
-				continue
-			}
-		}
-		switch x := v.(type) {
-		case string:
-			b.WriteString("S:")
-			b.WriteString(x)
-		case int64:
-			b.WriteString("I:")
-			b.WriteString(strconv.FormatInt(x, 10))
-		case float64:
-			if x == 0 {
-				x = 0
-			}
-			b.WriteString("D:")
-			b.WriteString(strconv.FormatUint(math.Float64bits(x), 16))
-		case bool:
-			b.WriteString("B:")
-			b.WriteString(strconv.FormatBool(x))
-		default:
-			b.WriteString("V:")
-			b.WriteString(fmt.Sprint(x))
-		}
-	}
-	return b.String()
+	return uniqueCols, nil
 }
 
 func readLiveCollectionDoc(mgr *collections.CollectionManager, colName string, docID []byte) ([]byte, bool, error) {
