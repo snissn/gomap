@@ -5221,6 +5221,9 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			}
 			args[i] = qa
 		}
+		if qe, ok, err := lowerPGCatalogFunc(n.Name, args); ok {
+			return qe, err
+		}
 		return query.Call(n.Name, args...), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported expression %T", ErrUnsupportedSQL, e)

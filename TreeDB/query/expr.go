@@ -145,6 +145,9 @@ const (
 	OpBitNot
 )
 
+// CustomScalarFunc evaluates a caller-supplied scalar function on pre-evaluated arguments.
+type CustomScalarFunc func(args []Value) (Value, error)
+
 // Expr is a logical expression AST node.
 type Expr struct {
 	Kind             ExprKind
@@ -164,6 +167,7 @@ type Expr struct {
 	CaseInsensitive  bool    // ExprLike (ILike), ExprRegex
 	FuncName         string  // ExprFunc
 	Args             []*Expr // ExprFunc
+	CustomFunc       CustomScalarFunc
 }
 
 // Fluent AST constructors.
@@ -197,6 +201,9 @@ func Regex(c *Expr, pattern string, ci bool) *Expr {
 	return &Expr{Kind: ExprRegex, Child: c, Pattern: pattern, CaseInsensitive: ci}
 }
 func Call(name string, args ...*Expr) *Expr { return &Expr{Kind: ExprFunc, FuncName: name, Args: args} }
+func CallCustom(name string, fn CustomScalarFunc, args ...*Expr) *Expr {
+	return &Expr{Kind: ExprFunc, FuncName: name, CustomFunc: fn, Args: args}
+}
 
 // RowMeta carries per-row metadata accessible via META(...) or special field names.
 type RowMeta struct {
@@ -573,6 +580,7 @@ type CompiledExpr struct {
 	regexPattern        string
 	reMode              regexpMatchMode
 	fn                  funcID
+	customFunc          CustomScalarFunc
 	args                []*CompiledExpr
 	jsonPath            []string          // pre-split path for JSON_EXTRACT when constant
 	dateUnit            dateTruncUnit     // pre-parsed unit for DATE_TRUNC when constant
@@ -764,6 +772,20 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		}, nil
 
 	case ExprFunc:
+		if e.CustomFunc != nil {
+			args := make([]*CompiledExpr, len(e.Args))
+			for i, a := range e.Args {
+				if a == nil {
+					return nil, fmt.Errorf("%w: function %q argument %d is nil", ErrUnsupportedPlan, e.FuncName, i)
+				}
+				ca, err := CompileExpr(a, resolveSlot, params)
+				if err != nil {
+					return nil, err
+				}
+				args[i] = ca
+			}
+			return &CompiledExpr{kind: ExprFunc, customFunc: e.CustomFunc, args: args}, nil
+		}
 		fid, ok := lookupFuncID(e.FuncName)
 		if !ok {
 			return nil, fmt.Errorf("%w: unsupported function %q", ErrUnsupportedPlan, e.FuncName)
@@ -1991,6 +2013,23 @@ func (ce *CompiledExpr) evalRegex(tuple []Value, meta RowMeta, arena *ByteArena,
 }
 
 func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if ce.customFunc != nil {
+		var stackArgs [4]Value
+		var args []Value
+		if len(ce.args) <= len(stackArgs) {
+			args = stackArgs[:len(ce.args)]
+		} else {
+			args = make([]Value, len(ce.args))
+		}
+		for i, a := range ce.args {
+			v, err := a.Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			args[i] = v
+		}
+		return ce.customFunc(args)
+	}
 	switch ce.fn {
 	case fnLower, fnUpper:
 		if len(ce.args) != 1 {

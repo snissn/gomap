@@ -1320,6 +1320,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			}
 			args[i] = qa
 		}
+		if qe, ok, err := lowerPGCatalogFunc(fn.Name, args); ok {
+			return qe, err
+		}
 		return query.Call(fn.Name, args...), nil
 	}
 }
