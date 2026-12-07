@@ -1821,5 +1821,11 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if ci != 42 {
 			t.Fatalf("const_idx_row n = %d, want 42", ci)
 		}
+
+		// 4826640732: IF NOT EXISTS on an existing destination must short-circuit
+		// before executing the SELECT (under the destination table lock).
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS src AS SELECT SQRT(-1) AS n`); err != nil {
+			t.Fatalf("CTAS IF NOT EXISTS on existing table should skip SELECT: %v", err)
+		}
 	})
 }

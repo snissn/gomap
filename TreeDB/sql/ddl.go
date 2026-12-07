@@ -1159,6 +1159,20 @@ func execCreateTableAsSelect(
 	} else if isView {
 		return 0, fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
 	}
+	if stmt.IfNotExists {
+		unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
+		if err != nil {
+			return 0, err
+		}
+		exists, err := tableExists(mgr, stmt.Name)
+		unlock()
+		if err != nil {
+			return 0, err
+		}
+		if exists {
+			return 0, nil
+		}
+	}
 
 	var (
 		cols      []string
