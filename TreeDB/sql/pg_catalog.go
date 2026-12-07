@@ -304,14 +304,25 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 		return nil, nil
 	}
 	var names []string
-	_, err = vcol.ScanBorrowedDocumentsRangeFuncContext(ctx, collections.PrimaryKeyRangeScanOptions{}, 10000, func(rec collections.BorrowedDocumentRecord) (bool, error) {
-		if len(rec.ID) > 0 {
-			names = append(names, string(rec.ID))
+	opts := collections.PrimaryKeyRangeScanOptions{}
+	for {
+		var lastID []byte
+		res, err := vcol.ScanBorrowedDocumentsRangeFuncContext(ctx, opts, 10000, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			if len(rec.ID) > 0 {
+				names = append(names, string(rec.ID))
+				lastID = append(lastID[:0], rec.ID...)
+			}
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, err
+		if !res.Truncated || len(lastID) == 0 {
+			break
+		}
+		opts.Start = append([]byte(nil), lastID...)
+		opts.StartInclusive = false
+		opts.HasStart = true
 	}
 	sort.Strings(names)
 	return names, nil
