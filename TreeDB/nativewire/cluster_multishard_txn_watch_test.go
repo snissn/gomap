@@ -1730,6 +1730,18 @@ func TestNativeWireMultiShard2PCAbortRecoveryRetainedAfterDecisionAbortSuccess(t
 	failAbortA.Store(true)
 	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
 		if groupID == "group-b" {
+			// Ensure group-a has durably prepared before group-b triggers Phase-1 abort.
+			shA := provider.shards["group-a"]
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				shA.mu.Lock()
+				n := len(shA.prepared)
+				shA.mu.Unlock()
+				if n > 0 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
 			return collections.ErrTxnConflict
 		}
 		return nil
@@ -2035,6 +2047,57 @@ func TestNativeWireMultiShardRecoveryRegistryCleanedOnServerClose(t *testing.T) 
 			t.Fatalf("expected drained idle recovery registry to be deleted on Server.Close()")
 		}
 	})
+}
+
+func TestNativeWireMultiShard2PCCommitDuringServerCloseNoPanic(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	inDecision := make(chan struct{})
+	provider.decisionErr = func(ctx context.Context, _ string, decision CoordinatorTxnDecision, _ []ShardParticipant) error {
+		if decision == DecisionCommit {
+			close(inDecision)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+
+	commitErrCh := make(chan error, 1)
+	go func() {
+		commitErrCh <- cli.CommitTxn(ctx, txnID)
+	}()
+
+	<-inDecision
+	// Close the server while RecordCoordinatorDecision is in-flight and no recovery
+	// registry has been created yet; retainMultiShardRecovery MUST NOT panic!
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	if err := <-commitErrCh; err == nil {
+		t.Fatalf("expected commit error on server shutdown, got nil")
+	}
+	if _, exists := serverMultiShardRecoveryMap.Load(srv); exists {
+		t.Fatalf("expected no leaked recovery registry after Server.Close()")
+	}
 }
 
 func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {

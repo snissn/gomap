@@ -102,6 +102,9 @@ func (s *Server) retainMultiShardRecovery(provider ClusterMultiShardTxnProvider,
 		return
 	}
 	reg := s.multiShardRecoveryRegistry(true)
+	if reg == nil {
+		return
+	}
 	reg.mu.Lock()
 	reg.entries[state.txnID] = state
 	startLoop := !reg.running && provider != nil && !s.closed.Load()
