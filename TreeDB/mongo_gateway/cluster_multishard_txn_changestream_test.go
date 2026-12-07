@@ -2300,3 +2300,151 @@ func TestClusterMultiShard2PC_AbortCleanupFailureRetainsRecoveryUntilConverged(t
 		t.Fatalf("expected group-a AbortShardTransaction to be retried until confirmed, calls=%d", abortedA)
 	}
 }
+
+func TestClusterMultiShard2PC_OverlappingAbortDuringFailingCommitRedrivesRecovery(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 1)
+	sub.prepareErrByGroup["group-b"] = collections.ErrTxnConflict
+	sub.decisionErr = errors.New("coordinator unavailable during abort")
+	sub.abortErrByGroup["group-a"] = errors.New("group-a abort timeout")
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+
+	lsid := testSessionDoc(0x9c)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u-overlap-abort"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "startTransaction", Value: true},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "o-overlap-abort"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	// Hold commitTransaction after entry.committing is set so concurrent
+	// abortTransaction calls enter the entry.committing wait path.
+	commitEntered := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	mgr := server.txnManagerForServer()
+	mgr.mu.Lock()
+	mgr.onBeforeCommit = func(mongoTxnKey) {
+		close(commitEntered)
+		<-releaseCommit
+	}
+	mgr.mu.Unlock()
+
+	commitDone := make(chan []byte, 1)
+	go func() {
+		commitDone <- serveCommand(t, server, 3, bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "$db", Value: "admin"},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "autocommit", Value: false},
+		})
+	}()
+	<-commitEntered
+
+	// Launch two concurrent overlapping abortTransaction calls while
+	// entry.committing == true to verify both fail closed while outage persists
+	// and remain race-free under -race.
+	abortDone1 := make(chan []byte, 1)
+	abortDone2 := make(chan []byte, 1)
+	go func() {
+		abortDone1 <- serveCommand(t, server, 4, bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "$db", Value: "admin"},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "autocommit", Value: false},
+		})
+	}()
+	go func() {
+		abortDone2 <- serveCommand(t, server, 5, bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "$db", Value: "admin"},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "autocommit", Value: false},
+		})
+	}()
+
+	// Allow the overlapping abort goroutines to enter the entry.committing wait.
+	time.Sleep(15 * time.Millisecond)
+	close(releaseCommit)
+
+	commitResp := <-commitDone
+	if okVal, _ := bson.Raw(commitResp).Lookup("ok").DoubleOK(); okVal != 0 {
+		t.Fatalf("expected commitTransaction failure on Phase-1 conflict, got ok=%v", okVal)
+	}
+
+	for idx, resp := range [][]byte{<-abortDone1, <-abortDone2} {
+		raw := bson.Raw(resp)
+		if okVal, _ := raw.Lookup("ok").DoubleOK(); okVal != 0 {
+			t.Fatalf("overlapping abortTransaction #%d returned ok=%v while pendingRecovery was unresolved", idx+1, okVal)
+		}
+		labelsArr, ok := raw.Lookup("errorLabels").ArrayOK()
+		if !ok {
+			t.Fatalf("overlapping abortTransaction #%d missing errorLabels: %v", idx+1, raw)
+		}
+		vals, valsErr := labelsArr.Values()
+		if valsErr != nil {
+			t.Fatalf("overlapping abortTransaction #%d errorLabels.Values: %v", idx+1, valsErr)
+		}
+		hasTransient := false
+		for _, v := range vals {
+			if s, ok := v.StringValueOK(); ok && s == "TransientTransactionError" {
+				hasTransient = true
+				break
+			}
+		}
+		if !hasTransient {
+			t.Fatalf("overlapping abortTransaction #%d missing TransientTransactionError label: %v", idx+1, raw)
+		}
+	}
+
+	mgr.mu.Lock()
+	pendingCount := len(mgr.pendingRecovery)
+	mgr.mu.Unlock()
+	if pendingCount != 1 {
+		t.Fatalf("expected pendingRecovery to remain retained while outage persists, got %d", pendingCount)
+	}
+
+	sub.mu.Lock()
+	abortsDuringOutage := sub.abortCalls["group-a"]
+	sub.mu.Unlock()
+	if abortsDuringOutage < 3 {
+		t.Fatalf("expected commit cleanup + both overlapping aborts to redrive AbortShardTransaction(group-a), calls=%d", abortsDuringOutage)
+	}
+
+	// Once group-a abort connectivity recovers, a subsequent abortTransaction
+	// clears pendingRecovery and returns ok: 1.
+	sub.mu.Lock()
+	delete(sub.abortErrByGroup, "group-a")
+	sub.mu.Unlock()
+
+	finalAbort := serveCommand(t, server, 6, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, finalAbort)
+
+	mgr.mu.Lock()
+	finalPending := len(mgr.pendingRecovery)
+	mgr.mu.Unlock()
+	if finalPending != 0 {
+		t.Fatalf("expected pendingRecovery cleared after abort cleanup converged, got %d", finalPending)
+	}
+}
