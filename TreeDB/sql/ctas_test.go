@@ -1678,4 +1678,46 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("bson_unnest_cp elem = %T(%v), want []byte(deadbeef)", got, got)
 		}
 	})
+
+	t.Run("round36_schemaless_star_ctas_with_no_data", func(t *testing.T) {
+		// Non-empty schemaless document collection: SELECT *, ROW_NUMBER() OVER () expands (_id, a, b, rn).
+		if _, err := db.Exec(`CREATE TABLE sl_docs ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE sl_docs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sl_docs (_id, a, b) VALUES ('d1', 10, 'hi')`); err != nil {
+			t.Fatalf("INSERT sl_docs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE sl_docs_cp AS SELECT *, ROW_NUMBER() OVER () AS rn FROM sl_docs WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS schemaless star WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sl_docs_cp SELECT *, ROW_NUMBER() OVER () AS rn FROM sl_docs`); err != nil {
+			t.Fatalf("INSERT schemaless star: %v", err)
+		}
+		var a, rn int64
+		var b string
+		if err := db.QueryRow(`SELECT a, b, rn FROM sl_docs_cp`).Scan(&a, &b, &rn); err != nil {
+			t.Fatalf("SELECT sl_docs_cp: %v", err)
+		}
+		if a != 10 || b != "hi" || rn != 1 {
+			t.Fatalf("sl_docs_cp = (%d, %q, %d), want (10, \"hi\", 1)", a, b, rn)
+		}
+
+		// Empty schemaless document collection: SELECT *, ROW_NUMBER() OVER () expands (_id, rn).
+		if _, err := db.Exec(`CREATE TABLE sl_empty ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE sl_empty: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE sl_empty_cp AS SELECT *, ROW_NUMBER() OVER () AS rn FROM sl_empty WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS empty schemaless star WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sl_empty_cp SELECT *, ROW_NUMBER() OVER () AS rn FROM sl_empty`); err != nil {
+			t.Fatalf("INSERT empty schemaless star: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sl_empty_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT sl_empty_cp: %v", err)
+		}
+		if cnt != 0 {
+			t.Fatalf("sl_empty_cp count = %d, want 0", cnt)
+		}
+	})
 }

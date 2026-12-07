@@ -15,6 +15,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
@@ -1535,6 +1536,79 @@ type ctasSourceSchema struct {
 	types []string
 }
 
+func discoverSchemalessCollectionFields(ctx context.Context, col *collections.Collection) ([]string, error) {
+	docFmt := col.StorageLayoutSummary().DocumentFormat
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 {
+		var err error
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var matBuf []byte
+	colSet := map[string]struct{}{"_id": {}}
+	cols := []string{"_id"}
+	_, err := col.ScanBorrowedDocumentsRangeFuncContext(ctx, collections.PrimaryKeyRangeScanOptions{}, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		raw := rec.Document
+		if len(raw) == 0 {
+			return true, nil
+		}
+		switch docFmt {
+		case collections.DocumentFormatTemplateV1:
+			if raw[0] != '{' && mat != nil {
+				var mErr error
+				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
+				if mErr != nil {
+					return false, mErr
+				}
+				raw = matBuf
+			}
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(raw, &obj) == nil {
+				for k := range obj {
+					if _, exists := colSet[k]; !exists {
+						colSet[k] = struct{}{}
+						cols = append(cols, k)
+					}
+				}
+			}
+		case collections.DocumentFormatBSON:
+			var doc bson.D
+			if bson.Unmarshal(raw, &doc) == nil {
+				for _, elem := range doc {
+					if _, exists := colSet[elem.Key]; !exists {
+						colSet[elem.Key] = struct{}{}
+						cols = append(cols, elem.Key)
+					}
+				}
+			}
+		default:
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(raw, &obj) == nil {
+				for k := range obj {
+					if _, exists := colSet[k]; !exists {
+						colSet[k] = struct{}{}
+						cols = append(cols, k)
+					}
+				}
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(cols) > 1 {
+		slices.Sort(cols[1:])
+	}
+	return cols, nil
+}
+
 func pgOIDToCTASName(oid uint32) string {
 	switch oid {
 	case 16: // bool
@@ -1913,6 +1987,24 @@ func inferCTASProjectionSchema(
 		}
 	}
 
+	hasStar := false
+	for _, item := range sel.Select {
+		if item.Star {
+			hasStar = true
+			break
+		}
+	}
+	// Non-extended SELECT * against a real collection compiles via compileSelectWithDatabase,
+	// which always projects (_id, _doc) rather than expanding schema columns.
+	nativeStar := false
+	if hasStar && !sel.HasExtended && sel.From.Subquery == nil && sel.From.Name != "" && !isVirtualCatalogTable(sel.From.Name) {
+		if _, isCTE := cteSchemas[sel.From.Name]; !isCTE {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && !isView {
+				nativeStar = true
+			}
+		}
+	}
+
 	resolveTableRef := func(name string, sub *SelectStmt, alias string) error {
 		if sub != nil {
 			sCols, sTypes, err := inferCTASProjectionSchema(ctx, mgr, sub, params, cteSchemas, seenViews)
@@ -2041,6 +2133,26 @@ func inferCTASProjectionSchema(
 			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
 		}
+		if hasStar && !nativeStar {
+			sCols, err := discoverSchemalessCollectionFields(ctx, col)
+			if err != nil {
+				return err
+			}
+			sTypes := make([]string, len(sCols))
+			fieldType := ctasTypeMixed
+			if isBSONSource {
+				fieldType = ctasTypeByteaArray
+			}
+			for i, c := range sCols {
+				if c == "_id" {
+					sTypes[i] = "TEXT"
+				} else {
+					sTypes[i] = fieldType
+				}
+			}
+			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
+			return nil
+		}
 		addSource(alias, name, ctasSourceSchema{
 			cols:  []string{"_id", "_doc"},
 			types: []string{"TEXT", "TEXT"},
@@ -2083,17 +2195,6 @@ func inferCTASProjectionSchema(
 		}
 		if uCol != "" {
 			addSource("", "", ctasSourceSchema{cols: []string{uCol}, types: []string{uType}})
-		}
-	}
-
-	// Non-extended SELECT * against a real collection compiles via compileSelectWithDatabase,
-	// which always projects (_id, _doc) rather than expanding schema columns.
-	nativeStar := false
-	if !sel.HasExtended && sel.From.Subquery == nil && sel.From.Name != "" && !isVirtualCatalogTable(sel.From.Name) {
-		if _, isCTE := cteSchemas[sel.From.Name]; !isCTE {
-			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && !isView {
-				nativeStar = true
-			}
 		}
 	}
 
