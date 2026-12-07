@@ -1100,6 +1100,9 @@ func execInsertReturning(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if stmt.OnConflict != nil {
+		return nil, fmt.Errorf("%w: INSERT ... ON CONFLICT ... RETURNING is not supported", ErrUnsupportedSQL)
+	}
 	if err := validateReturningItems(stmt.Returning); err != nil {
 		return nil, err
 	}

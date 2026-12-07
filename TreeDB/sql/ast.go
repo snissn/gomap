@@ -25,6 +25,16 @@ var (
 	// inside a read-only transaction (PostgreSQL SQLSTATE 25006). It wraps
 	// ErrTransactionsUnsupported for backward compatibility.
 	ErrReadOnlyTransaction = fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+
+	// ErrInvalidOnConflictTarget is returned when INSERT ... ON CONFLICT (...)
+	// specifies target columns that do not match the table's primary key or a
+	// unique index (PostgreSQL SQLSTATE 42P10).
+	ErrInvalidOnConflictTarget = errors.New("treedb/sql: there is no unique or exclusion constraint matching the ON CONFLICT specification")
+
+	// ErrOnConflictSecondUpdate is returned when a single INSERT ... ON CONFLICT
+	// DO UPDATE statement attempts to update the same conflicting row more than
+	// once (PostgreSQL SQLSTATE 21000).
+	ErrOnConflictSecondUpdate = errors.New("treedb/sql: ON CONFLICT DO UPDATE command cannot affect row a second time")
 )
 
 // Stmt is the root AST node interface for a parsed SQL statement.
@@ -139,14 +149,32 @@ type OrderByItem struct {
 	HasNullsOrder bool
 }
 
-// InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [RETURNING ...].
+// OnConflictAction specifies the conflict resolution action for INSERT ... ON CONFLICT.
+type OnConflictAction uint8
+
+const (
+	OnConflictActionNone OnConflictAction = iota
+	OnConflictDoNothing
+	OnConflictDoUpdate
+)
+
+// OnConflictClause represents ON CONFLICT [(target_col, ...)] DO NOTHING | DO UPDATE SET ... [WHERE ...].
+type OnConflictClause struct {
+	TargetColumns []string
+	Action        OnConflictAction
+	Assignments   []Assignment
+	Where         Expr
+}
+
+// InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [ON CONFLICT ...] [RETURNING ...].
 type InsertStmt struct {
-	Table     string
-	Columns   []string
-	Rows      [][]Expr
-	Select    *SelectStmt
-	Returning []SelectItem
-	NumParam  int
+	Table      string
+	Columns    []string
+	Rows       [][]Expr
+	Select     *SelectStmt
+	OnConflict *OnConflictClause
+	Returning  []SelectItem
+	NumParam   int
 }
 
 func (*InsertStmt) stmtNode() {}

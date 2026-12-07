@@ -67,6 +67,8 @@ const (
 	SQLStateInvalidSavepointSpec   = "3B001"
 	SQLStateUndefinedTable         = "42P01"
 	SQLStateUndefinedObject        = "42704"
+	SQLStateInvalidColumnReference = "42P10"
+	SQLStateCardinalityViolation   = "21000"
 	SQLStateNotNullViolation       = "23502"
 	SQLStateInvalidParameter       = "22023"
 	SQLStateInvalidTextRepr        = "22P02"
@@ -163,6 +165,12 @@ func MapError(err error) *PGError {
 	}
 	if errors.Is(err, collections.ErrSavepointNotFound) || errors.Is(err, tdbsql.ErrSavepointNotFound) {
 		return &PGError{Code: SQLStateInvalidSavepointSpec, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrInvalidOnConflictTarget) {
+		return &PGError{Code: SQLStateInvalidColumnReference, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrOnConflictSecondUpdate) {
+		return &PGError{Code: SQLStateCardinalityViolation, Message: err.Error()}
 	}
 	if errors.Is(err, tdbsql.ErrUnsupportedSQL) ||
 		errors.Is(err, tdbsql.ErrTransactionsUnsupported) ||

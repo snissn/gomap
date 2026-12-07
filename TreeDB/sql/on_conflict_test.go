@@ -1,0 +1,219 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func openOnConflictTestDB(t *testing.T) *stdsql.DB {
+	t.Helper()
+	db, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestSQL_OnConflictDoNothingAndDoUpdate_JSON(t *testing.T) {
+	ctx := context.Background()
+	db := openOnConflictTestDB(t)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE items WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_items_code ON items (code)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+
+	// Initial insert + DO NOTHING skips duplicate and inserts new row.
+	res, err := db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('1', 'a', 10) ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("initial insert: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("initial RowsAffected=%d, want 1", n)
+	}
+
+	res, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('1', 'a', 99), ('2', 'b', 20), ('2', 'b2', 30) ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("mixed DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("mixed DO NOTHING RowsAffected=%d, want 1", n)
+	}
+
+	// ON CONFLICT (_id) DO UPDATE with EXCLUDED and existing column arithmetic.
+	res, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('1', 'a', 5) ON CONFLICT (_id) DO UPDATE SET v = items.v + EXCLUDED.v`)
+	if err != nil {
+		t.Fatalf("DO UPDATE: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("DO UPDATE RowsAffected=%d, want 1", n)
+	}
+	var gotV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM items WHERE _id = '1'`).Scan(&gotV); err != nil || gotV != 15 {
+		t.Fatalf("after DO UPDATE: v=%d err=%v, want 15", gotV, err)
+	}
+
+	// DO UPDATE with WHERE filter: false skips update (0 rows affected).
+	res, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('1', 'a', 10) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v WHERE items.v < EXCLUDED.v`)
+	if err != nil {
+		t.Fatalf("DO UPDATE WHERE false: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("DO UPDATE WHERE false RowsAffected=%d, want 0", n)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM items WHERE _id = '1'`).Scan(&gotV); err != nil || gotV != 15 {
+		t.Fatalf("after WHERE false: v=%d err=%v, want 15", gotV, err)
+	}
+
+	// DO UPDATE with WHERE filter: true updates row.
+	res, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('1', 'a', 50) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v WHERE items.v < EXCLUDED.v`)
+	if err != nil {
+		t.Fatalf("DO UPDATE WHERE true: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("DO UPDATE WHERE true RowsAffected=%d, want 1", n)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM items WHERE _id = '1'`).Scan(&gotV); err != nil || gotV != 50 {
+		t.Fatalf("after WHERE true: v=%d err=%v, want 50", gotV, err)
+	}
+
+	// Secondary unique index conflict target (code).
+	res, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('99', 'b', 200) ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v`)
+	if err != nil {
+		t.Fatalf("unique index DO UPDATE: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("unique index DO UPDATE RowsAffected=%d, want 1", n)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM items WHERE _id = '2'`).Scan(&gotV); err != nil || gotV != 200 {
+		t.Fatalf("after unique index DO UPDATE: v=%d err=%v, want 200", gotV, err)
+	}
+
+	// Duplicate key in the same DO UPDATE statement fails with ErrOnConflictSecondUpdate atomically.
+	_, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('3', 'c', 1), ('1', 'a', 7), ('1', 'a', 8) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v`)
+	if !errors.Is(err, tdbsql.ErrOnConflictSecondUpdate) {
+		t.Fatalf("duplicate DO UPDATE expected ErrOnConflictSecondUpdate, got %v", err)
+	}
+	var count3 int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE _id = '3'`).Scan(&count3); err != nil || count3 != 0 {
+		t.Fatalf("expected atomic rollback of row 3, count=%d err=%v", count3, err)
+	}
+
+	// Invalid conflict target fails with ErrInvalidOnConflictTarget (42P10).
+	_, err = db.ExecContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('4', 'd', 40) ON CONFLICT (v) DO NOTHING`)
+	if !errors.Is(err, tdbsql.ErrInvalidOnConflictTarget) {
+		t.Fatalf("invalid target expected ErrInvalidOnConflictTarget, got %v", err)
+	}
+
+	// ON CONFLICT ... RETURNING fails closed with ErrUnsupportedSQL.
+	_, err = db.QueryContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('4', 'd', 40) ON CONFLICT DO NOTHING RETURNING _id`)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ON CONFLICT RETURNING expected ErrUnsupportedSQL, got %v", err)
+	}
+}
+
+func TestSQL_OnConflictDoNothingAndDoUpdate_EngineRow(t *testing.T) {
+	ctx := context.Background()
+	db := openOnConflictTestDB(t)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE kv (id TEXT NOT NULL PRIMARY KEY, v BIGINT NOT NULL, tag TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE row: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO kv (id, v, tag) VALUES ('k1', 10, 'init')`); err != nil {
+		t.Fatalf("seed k1: %v", err)
+	}
+
+	// Autocommit DO NOTHING & DO UPDATE on ENGINE=row.
+	res, err := db.ExecContext(ctx, `INSERT INTO kv (id, v, tag) VALUES ('k1', 99, 'skip'), ('k2', 20, 'new') ON CONFLICT (id) DO NOTHING`)
+	if err != nil {
+		t.Fatalf("row DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("row DO NOTHING RowsAffected=%d, want 1", n)
+	}
+
+	res, err = db.ExecContext(ctx, `INSERT INTO kv (id, v, tag) VALUES ('k1', 5, 'upd') ON CONFLICT (id) DO UPDATE SET v = kv.v + EXCLUDED.v, tag = EXCLUDED.tag`)
+	if err != nil {
+		t.Fatalf("row DO UPDATE: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("row DO UPDATE RowsAffected=%d, want 1", n)
+	}
+
+	var gotV int64
+	var gotTag string
+	if err := db.QueryRowContext(ctx, `SELECT v, tag FROM kv WHERE id = 'k1'`).Scan(&gotV, &gotTag); err != nil || gotV != 15 || gotTag != "upd" {
+		t.Fatalf("after row DO UPDATE: v=%d tag=%q err=%v, want 15 'upd'", gotV, gotTag, err)
+	}
+
+	// Explicit transaction RYOW with ON CONFLICT DO UPDATE.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO kv (id, v, tag) VALUES ('k1', 100, 'tx') ON CONFLICT (id) DO UPDATE SET v = kv.v + EXCLUDED.v, tag = EXCLUDED.tag`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx row DO UPDATE: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT v, tag FROM kv WHERE id = 'k1'`).Scan(&gotV, &gotTag); err != nil || gotV != 115 || gotTag != "tx" {
+		_ = tx.Rollback()
+		t.Fatalf("tx RYOW: v=%d tag=%q err=%v, want 115 'tx'", gotV, gotTag, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx Commit: %v", err)
+	}
+
+	if err := db.QueryRowContext(ctx, `SELECT v, tag FROM kv WHERE id = 'k1'`).Scan(&gotV, &gotTag); err != nil || gotV != 115 || gotTag != "tx" {
+		t.Fatalf("post-commit: v=%d tag=%q err=%v, want 115 'tx'", gotV, gotTag, err)
+	}
+}
+
+func TestSQL_OnConflictConcurrentAutocommit(t *testing.T) {
+	ctx := context.Background()
+	db := openOnConflictTestDB(t)
+	db.SetMaxOpenConns(8)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE counters (id TEXT NOT NULL PRIMARY KEY, v BIGINT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE counters: %v", err)
+	}
+
+	const workers = 6
+	const iters = 15
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if _, err := db.ExecContext(ctx, `INSERT INTO counters (id, v) VALUES ('shared', 1) ON CONFLICT (id) DO UPDATE SET v = counters.v + EXCLUDED.v`); err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d: %w", id, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	var total int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM counters WHERE id = 'shared'`).Scan(&total); err != nil {
+		t.Fatalf("SELECT v: %v", err)
+	}
+	if total != workers*iters {
+		t.Fatalf("concurrent upsert total=%d, want %d (lost update!)", total, workers*iters)
+	}
+}

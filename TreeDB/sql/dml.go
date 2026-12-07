@@ -99,6 +99,9 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 	if err != nil {
 		return 0, err
 	}
+	if stmt.OnConflict != nil {
+		return execInsertOnConflictAutocommit(ctx, mgr, stmt, params, selectColCount)
+	}
 	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
