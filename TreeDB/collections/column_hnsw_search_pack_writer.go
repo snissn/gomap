@@ -527,6 +527,9 @@ func validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path st
 	if version == columnHNSWSearchPackVersionV3 {
 		expectedSectionCount += 2
 	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		expectedSectionCount++
+	}
 	directoryLength := hnswPackU64(prefix, columnHNSWSearchPackHeaderDirectoryLengthOffset)
 	if sectionCount != expectedSectionCount || directoryLength != uint64(sectionCount)*columnHNSWSearchPackSectionEntrySize {
 		return fmt.Errorf("collections: hnsw search pack directory count=%d length=%d is invalid", sectionCount, directoryLength)
@@ -649,7 +652,55 @@ func validateColumnHNSWSearchPackDirectFileSections(file *os.File, baseOffset in
 	if docBytes.Count != docBytes.Length || docBytes.Length > opts.MaxDocumentIDBytes || docBytes.Length > uint64(math.MaxInt) {
 		return errors.New("collections: hnsw_search_pack_v1 document_id_bytes length/count mismatch")
 	}
-	return validateColumnHNSWSearchPackDirectDocumentOffsets(file, baseOffset+int64(docOffsets.Offset), docOffsets.Length, rows, docBytes.Length)
+	if err := validateColumnHNSWSearchPackDirectDocumentOffsets(file, baseOffset+int64(docOffsets.Offset), docOffsets.Length, rows, docBytes.Length); err != nil {
+		return err
+	}
+	if columnHNSWSearchPackHasDocIDHash(pack.Header.Version) {
+		wantCap := columnHNSWSearchPackDocIDHashTableCap(pack.Header.Rows)
+		docHash, err := columnHNSWSearchPackRequireSection(pack.Sections, columnHNSWSearchPackSectionDocumentIDHash, 0, wantCap, 8)
+		if err != nil {
+			return err
+		}
+		if err := validateColumnHNSWSearchPackDirectDocIDHash(file, baseOffset+int64(docHash.Offset), docHash.Length, rows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateColumnHNSWSearchPackDirectDocIDHash(file *os.File, offset int64, length uint64, rows uint64) error {
+	if rows == 0 {
+		if length != 0 {
+			return fmt.Errorf("collections: hnsw_search_pack_v1 empty pack document_id_hash length=%d want 0", length)
+		}
+		return nil
+	}
+	buffer := make([]byte, 64<<10)
+	hasEmpty := false
+	for index := uint64(0); length > 0; {
+		chunk := min(uint64(len(buffer)), length)
+		if err := readColumnHNSWSearchPackFileAt(file, offset, buffer[:chunk]); err != nil {
+			return err
+		}
+		for i := uint64(0); i < chunk; i += 8 {
+			entry := binary.LittleEndian.Uint64(buffer[i:])
+			if entry == 0 {
+				hasEmpty = true
+				continue
+			}
+			ord := uint64(uint32(entry) - 1)
+			if uint32(entry) == 0 || ord >= rows {
+				return fmt.Errorf("collections: hnsw_search_pack_v1 document_id_hash[%d] ordinal=%d outside rows=%d", index+i/8, ord, rows)
+			}
+		}
+		offset += int64(chunk)
+		length -= chunk
+		index += chunk / 8
+	}
+	if !hasEmpty {
+		return errors.New("collections: hnsw_search_pack_v1 document_id_hash has no empty slot")
+	}
+	return nil
 }
 
 func validateColumnHNSWSearchPackDirectFiniteFloat32(file *os.File, offset int64, length uint64) error {

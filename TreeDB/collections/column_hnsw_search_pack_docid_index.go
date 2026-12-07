@@ -2,33 +2,16 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"unsafe"
 )
 
-// columnHNSWSearchPackDocIDIndex is an immutable, pointer-free open-addressed
-// hash index mapping document IDs to base-pack ordinals. It is lazily built
-// once per columnHNSWSearchPackPreparedView on the first filtered search and
-// shared lock-free across all concurrent readers for the lifetime of the view.
-type columnHNSWSearchPackDocIDIndex struct {
-	// table has power-of-2 length. Each non-empty slot encodes:
-	//   (uint64(tag32) << 32) | uint64(ord+1)
-	// where tag32 = uint32(hash >> 32) and ord is the 0-based pack ordinal.
-	// Zero indicates an empty slot. Contains zero Go pointers (noscan for GC).
-	table []uint64
-	mask  uint64
-
-	// Direct single-chunk slices borrowed from columnHNSWSearchPackPreparedView
-	// to avoid chunk-search overhead in the hot probe loop.
-	offsets     []uint64
-	idBytes     []byte
-	singleChunk bool
-
-	// hasDuplicates is set only if the pack contained duplicate document IDs.
-	// When false (the normal case), lookup terminates immediately on the first match.
-	hasDuplicates bool
-}
-
+// hashDocIDBytes computes a 64-bit hash with full avalanche across both low
+// table-index bits and high 32-bit tag bits for the persisted mmap'd
+// document_id_hash section in hnsw_search_pack_v1/v4.
 func hashDocIDBytes(b []byte) uint64 {
 	const (
 		offset64 = 14695981039346656037
@@ -61,89 +44,118 @@ func hashDocIDString(s string) uint64 {
 	return hashDocIDBytes(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
-func (idx *columnHNSWSearchPackDocIDIndex) docIDAt(v *columnHNSWSearchPackPreparedView, ord int) ([]byte, bool) {
-	if idx.singleChunk {
-		if ord < 0 || ord+1 >= len(idx.offsets) {
-			return nil, false
-		}
-		start := idx.offsets[ord]
-		end := idx.offsets[ord+1]
-		if end < start || end > uint64(len(idx.idBytes)) {
-			return nil, false
-		}
-		return idx.idBytes[start:end], true
+// columnHNSWSearchPackDocIDHashTableCap returns the power-of-2 slot count for
+// the persisted document_id_hash section (0 for empty packs). Targets load
+// factor <= 60% for fast open-addressed probing (~1.3 probes/hit).
+func columnHNSWSearchPackDocIDHashTableCap(rows int) uint64 {
+	if rows <= 0 {
+		return 0
 	}
-	return v.documentIDForOrdinal(ord)
-}
-
-func (v *columnHNSWSearchPackPreparedView) getDocIDIndex() *columnHNSWSearchPackDocIDIndex {
-	if v == nil || v.Header.Rows <= 0 {
-		return nil
-	}
-	v.docIDIndexOnce.Do(func() {
-		v.docIDIndex = v.buildDocIDIndex()
-	})
-	return v.docIDIndex
-}
-
-func (v *columnHNSWSearchPackPreparedView) buildDocIDIndex() *columnHNSWSearchPackDocIDIndex {
-	rowCount := v.Header.Rows
-	if rowCount <= 0 {
-		return nil
-	}
-	idx := &columnHNSWSearchPackDocIDIndex{}
-	if len(v.documentIDOffsetChunks.values) == 1 && len(v.documentIDByteChunks.values) == 1 && len(v.documentIDOffsetChunks.values[0]) == rowCount+1 {
-		idx.offsets = v.documentIDOffsetChunks.values[0]
-		idx.idBytes = v.documentIDByteChunks.values[0]
-		idx.singleChunk = true
-	} else if len(v.DocumentIDOffsets) == rowCount+1 && len(v.DocumentIDBytes) > 0 {
-		idx.offsets = v.DocumentIDOffsets
-		idx.idBytes = v.DocumentIDBytes
-		idx.singleChunk = true
-	}
-
-	// Target load factor <= 60% for fast open-addressed probing (~1.3 probes/hit).
-	minCap := uint64(rowCount) + uint64(rowCount)/2 + uint64(rowCount)/6 + 1
+	minCap := uint64(rows) + uint64(rows)/2 + uint64(rows)/6 + 1
 	tableCap := uint64(16)
 	for tableCap < minCap {
 		tableCap <<= 1
 	}
+	return tableCap
+}
+
+// buildColumnHNSWSearchPackDocIDHashTable constructs the open-addressed
+// document_id_hash table during pack build/encoding so it can be persisted
+// directly in the .tca search pack and mmap'd with zero Go-heap overhead at
+// query time.
+//
+// Each non-empty slot encodes:
+//
+//	(uint64(tag32) << 32) | uint64(ord+1)
+//
+// where tag32 = uint32(hash >> 32) and ord is the 0-based pack ordinal.
+// Zero indicates an empty slot.
+func buildColumnHNSWSearchPackDocIDHashTable(rows int, offsets []uint64, idBytes []byte) []uint64 {
+	if rows <= 0 {
+		return nil
+	}
+	tableCap := columnHNSWSearchPackDocIDHashTableCap(rows)
 	table := make([]uint64, tableCap)
 	mask := tableCap - 1
-
-	for ord := 0; ord < rowCount; ord++ {
-		id, ok := idx.docIDAt(v, ord)
-		if !ok {
+	for ord := 0; ord < rows; ord++ {
+		if ord+1 >= len(offsets) {
 			continue
 		}
+		start := offsets[ord]
+		end := offsets[ord+1]
+		if end < start || end > uint64(len(idBytes)) {
+			continue
+		}
+		id := idBytes[start:end]
 		h := hashDocIDBytes(id)
 		tag := h >> 32
 		slotVal := (tag << 32) | uint64(ord+1)
 		pos := h & mask
-		for {
-			existing := table[pos]
-			if existing == 0 {
-				table[pos] = slotVal
-				break
-			}
-			if !idx.hasDuplicates && (existing>>32) == tag {
-				existingOrd := int(uint32(existing) - 1)
-				if existingID, eok := idx.docIDAt(v, existingOrd); eok && bytes.Equal(existingID, id) {
-					idx.hasDuplicates = true
-				}
-			}
+		for table[pos] != 0 {
 			pos = (pos + 1) & mask
 		}
+		table[pos] = slotVal
 	}
-	idx.table = table
-	idx.mask = mask
-	return idx
+	return table
 }
 
-// resolveDocIDsInto resolves allowIDs to ascending eligible base-pack ordinals
-// and sets their corresponding bits in bitmapBuf, skipping tombstoned ordinals
-// and excludedDocIDs. Duplicate or unsorted entries in allowIDs are handled in
+func validateColumnHNSWSearchPackDocIDHash(rows uint64, table []uint64) error {
+	return validateColumnHNSWSearchPackDocIDHashWithContext(context.Background(), rows, table)
+}
+
+func validateColumnHNSWSearchPackDocIDHashWithContext(ctx context.Context, rows uint64, table []uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wantCap := columnHNSWSearchPackDocIDHashTableCap(int(rows))
+	if uint64(len(table)) != wantCap {
+		return fmt.Errorf("collections: hnsw_search_pack_v1 document_id_hash len=%d want %d", len(table), wantCap)
+	}
+	if rows == 0 {
+		return nil
+	}
+	hasEmpty := false
+	for i, entry := range table {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if entry == 0 {
+			hasEmpty = true
+			continue
+		}
+		rawOrd := uint32(entry)
+		if rawOrd == 0 || uint64(rawOrd-1) >= rows {
+			return fmt.Errorf("collections: hnsw_search_pack_v1 document_id_hash[%d] ordinal=%d outside rows=%d", i, uint64(rawOrd)-1, rows)
+		}
+	}
+	if !hasEmpty {
+		return errors.New("collections: hnsw_search_pack_v1 document_id_hash has no empty slot")
+	}
+	return ctx.Err()
+}
+
+func (v *columnHNSWSearchPackPreparedView) docIDSingleChunk() (bool, []uint64, []byte) {
+	rowCount := v.Header.Rows
+	if len(v.documentIDOffsetChunks.values) == 1 && len(v.documentIDByteChunks.values) == 1 && len(v.documentIDOffsetChunks.values[0]) == rowCount+1 {
+		return true, v.documentIDOffsetChunks.values[0], v.documentIDByteChunks.values[0]
+	}
+	if len(v.DocumentIDOffsets) == rowCount+1 && len(v.DocumentIDBytes) > 0 {
+		return true, v.DocumentIDOffsets, v.DocumentIDBytes
+	}
+	return false, nil, nil
+}
+
+// resolveDocIDsInto resolves allowIDs to eligible base-pack ordinals and sets
+// their corresponding bits in bitmapBuf, skipping tombstoned ordinals and
+// excludedDocIDs. Duplicate or unsorted entries in allowIDs are handled in
 // O(1) via bitmapBuf deduplication.
+//
+// When the pack carries the persisted mmap'd document_id_hash section (all
+// v1/v4 packs), lookup runs in O(|allowIDs|) with zero Go-heap sidecar
+// allocation. Older or synthetic packs without the hash section fall back
+// gracefully to scanning document IDs.
 //
 // Callers passing a non-nil bitmapBuf must ensure it is zeroed and has length
 // >= (v.Header.Rows+63)>>6.
@@ -171,72 +183,147 @@ func (v *columnHNSWSearchPackPreparedView) resolveDocIDsInto(
 		ordinalsBuf = ordinalsBuf[:0]
 	}
 
-	idx := v.getDocIDIndex()
-	if idx == nil || len(idx.table) == 0 {
+	hasTombstones := len(tombstones) > 0
+	hasExcluded := len(excludedDocIDs) > 0
+	singleChunk, offsets, idBytes := v.docIDSingleChunk()
+
+	// Fast path: probe the persisted mmap'd document_id_hash slice directly
+	// (0 bytes of Go heap allocated).
+	if len(v.DocumentIDHash) > 0 && (len(v.DocumentIDHash)&(len(v.DocumentIDHash)-1)) == 0 {
+		table := v.DocumentIDHash
+		mask := uint64(len(table) - 1)
+		for _, id := range allowIDs {
+			if hasExcluded {
+				if _, excluded := excludedDocIDs[string(id)]; excluded {
+					continue
+				}
+			}
+			h := hashDocIDBytes(id)
+			tag := h >> 32
+			pos := h & mask
+			for {
+				entry := table[pos]
+				if entry == 0 {
+					break
+				}
+				if (entry >> 32) == tag {
+					ord := uint32(entry) - 1
+					var docID []byte
+					var ok bool
+					if singleChunk && int(ord) < rowCount {
+						start := offsets[ord]
+						end := offsets[ord+1]
+						if end >= start && end <= uint64(len(idBytes)) {
+							docID = idBytes[start:end]
+							ok = true
+						}
+					} else {
+						docID, ok = v.documentIDForOrdinal(int(ord))
+					}
+					if ok && bytes.Equal(docID, id) {
+						if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
+							wordIdx := ord >> 6
+							bit := uint64(1) << (ord & 63)
+							if bitmapBuf[wordIdx]&bit == 0 {
+								bitmapBuf[wordIdx] |= bit
+								ordinalsBuf = append(ordinalsBuf, ord)
+							}
+						}
+					}
+				}
+				pos = (pos + 1) & mask
+			}
+		}
 		return ordinalsBuf, bitmapBuf
 	}
 
-	table := idx.table
-	mask := idx.mask
-	hasTombstones := len(tombstones) > 0
-	hasExcluded := len(excludedDocIDs) > 0
-	hasDuplicates := idx.hasDuplicates
-	singleChunk := idx.singleChunk
-	offsets := idx.offsets
-	idBytes := idx.idBytes
+	// Chunked mmap path: probe documentIDHashChunks directly.
+	if v.documentIDHashChunks.length > 0 && (v.documentIDHashChunks.length&(v.documentIDHashChunks.length-1)) == 0 {
+		mask := v.documentIDHashChunks.length - 1
+		for _, id := range allowIDs {
+			if hasExcluded {
+				if _, excluded := excludedDocIDs[string(id)]; excluded {
+					continue
+				}
+			}
+			h := hashDocIDBytes(id)
+			tag := h >> 32
+			pos := h & mask
+			for {
+				entry, ok := v.documentIDHashChunks.at(pos)
+				if !ok || entry == 0 {
+					break
+				}
+				if (entry >> 32) == tag {
+					ord := uint32(entry) - 1
+					docID, dok := v.documentIDForOrdinal(int(ord))
+					if dok && bytes.Equal(docID, id) {
+						if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
+							wordIdx := ord >> 6
+							bit := uint64(1) << (ord & 63)
+							if bitmapBuf[wordIdx]&bit == 0 {
+								bitmapBuf[wordIdx] |= bit
+								ordinalsBuf = append(ordinalsBuf, ord)
+							}
+						}
+					}
+				}
+				pos = (pos + 1) & mask
+			}
+		}
+		return ordinalsBuf, bitmapBuf
+	}
 
+	// Graceful fallback for synthetic or legacy packs without document_id_hash:
+	// scan pack document IDs against a per-query allow-set (no persistent heap).
+	allowed := make(map[string]struct{}, len(allowIDs))
 	for _, id := range allowIDs {
 		if hasExcluded {
 			if _, excluded := excludedDocIDs[string(id)]; excluded {
 				continue
 			}
 		}
-		h := hashDocIDBytes(id)
-		tag := h >> 32
-		pos := h & mask
-		for {
-			entry := table[pos]
-			if entry == 0 {
-				break
+		allowed[string(id)] = struct{}{}
+	}
+	if len(allowed) == 0 {
+		return ordinalsBuf, bitmapBuf
+	}
+	for ord := 0; ord < rowCount; ord++ {
+		if hasTombstones && onlineBitsetContains(tombstones, ord) {
+			continue
+		}
+		var docID []byte
+		var ok bool
+		if singleChunk {
+			start := offsets[ord]
+			end := offsets[ord+1]
+			if end >= start && end <= uint64(len(idBytes)) {
+				docID = idBytes[start:end]
+				ok = true
 			}
-			if (entry >> 32) == tag {
-				ord := uint32(entry) - 1
-				var docID []byte
-				var ok bool
-				if singleChunk {
-					start := offsets[ord]
-					end := offsets[ord+1]
-					if end >= start && end <= uint64(len(idBytes)) {
-						docID = idBytes[start:end]
-						ok = true
-					}
-				} else {
-					docID, ok = v.documentIDForOrdinal(int(ord))
-				}
-				if ok && bytes.Equal(docID, id) {
-					if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
-						wordIdx := ord >> 6
-						bit := uint64(1) << (ord & 63)
-						if bitmapBuf[wordIdx]&bit == 0 {
-							bitmapBuf[wordIdx] |= bit
-							ordinalsBuf = append(ordinalsBuf, ord)
-						}
-					}
-					if !hasDuplicates {
-						break
-					}
-				}
-			}
-			pos = (pos + 1) & mask
+		} else {
+			docID, ok = v.documentIDForOrdinal(ord)
+		}
+		if !ok {
+			continue
+		}
+		if _, match := allowed[string(docID)]; !match {
+			continue
+		}
+		uord := uint32(ord)
+		wordIdx := uord >> 6
+		bit := uint64(1) << (uord & 63)
+		if bitmapBuf[wordIdx]&bit == 0 {
+			bitmapBuf[wordIdx] |= bit
+			ordinalsBuf = append(ordinalsBuf, uord)
 		}
 	}
-
 	return ordinalsBuf, bitmapBuf
 }
 
-// resolveHybridScalarIDs resolves a hybridScalarIDs set to ascending eligible
-// base-pack ordinals and bitmap in O(|allowSet|) time using the cached docID
-// hash index.
+// resolveHybridScalarIDs resolves a hybridScalarIDs set to eligible base-pack
+// ordinals and bitmap in O(|allowSet|) time using the persisted mmap'd
+// document_id_hash section (zero Go-heap sidecar allocation).
 func (v *columnHNSWSearchPackPreparedView) resolveHybridScalarIDs(allowSet hybridScalarIDs, tombstones []uint64) ([]uint32, []uint64) {
 	if v == nil || !allowSet.present() || allowSet.len() == 0 || v.Header.Rows <= 0 {
 		return nil, nil
@@ -244,61 +331,112 @@ func (v *columnHNSWSearchPackPreparedView) resolveHybridScalarIDs(allowSet hybri
 	rowCount := v.Header.Rows
 	ordinals := make([]uint32, 0, min(rowCount, allowSet.len()))
 	bits := make([]uint64, (rowCount+63)>>6)
+	hasTombstones := len(tombstones) > 0
+	singleChunk, offsets, idBytes := v.docIDSingleChunk()
 
-	idx := v.getDocIDIndex()
-	if idx == nil || len(idx.table) == 0 {
+	if len(v.DocumentIDHash) > 0 && (len(v.DocumentIDHash)&(len(v.DocumentIDHash)-1)) == 0 {
+		table := v.DocumentIDHash
+		mask := uint64(len(table) - 1)
+		allowSet.all(func(key string) bool {
+			h := hashDocIDString(key)
+			tag := h >> 32
+			pos := h & mask
+			for {
+				entry := table[pos]
+				if entry == 0 {
+					break
+				}
+				if (entry >> 32) == tag {
+					ord := uint32(entry) - 1
+					var docID []byte
+					var ok bool
+					if singleChunk && int(ord) < rowCount {
+						start := offsets[ord]
+						end := offsets[ord+1]
+						if end >= start && end <= uint64(len(idBytes)) {
+							docID = idBytes[start:end]
+							ok = true
+						}
+					} else {
+						docID, ok = v.documentIDForOrdinal(int(ord))
+					}
+					if ok && len(docID) == len(key) && string(docID) == key {
+						if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
+							wordIdx := ord >> 6
+							bit := uint64(1) << (ord & 63)
+							if bits[wordIdx]&bit == 0 {
+								bits[wordIdx] |= bit
+								ordinals = append(ordinals, ord)
+							}
+						}
+					}
+				}
+				pos = (pos + 1) & mask
+			}
+			return true
+		})
 		return ordinals, bits
 	}
 
-	table := idx.table
-	mask := idx.mask
-	hasTombstones := len(tombstones) > 0
-	hasDuplicates := idx.hasDuplicates
-	singleChunk := idx.singleChunk
-	offsets := idx.offsets
-	idBytes := idx.idBytes
-
-	allowSet.all(func(key string) bool {
-		h := hashDocIDString(key)
-		tag := h >> 32
-		pos := h & mask
-		for {
-			entry := table[pos]
-			if entry == 0 {
-				break
-			}
-			if (entry >> 32) == tag {
-				ord := uint32(entry) - 1
-				var docID []byte
-				var ok bool
-				if singleChunk {
-					start := offsets[ord]
-					end := offsets[ord+1]
-					if end >= start && end <= uint64(len(idBytes)) {
-						docID = idBytes[start:end]
-						ok = true
-					}
-				} else {
-					docID, ok = v.documentIDForOrdinal(int(ord))
+	if v.documentIDHashChunks.length > 0 && (v.documentIDHashChunks.length&(v.documentIDHashChunks.length-1)) == 0 {
+		mask := v.documentIDHashChunks.length - 1
+		allowSet.all(func(key string) bool {
+			h := hashDocIDString(key)
+			tag := h >> 32
+			pos := h & mask
+			for {
+				entry, ok := v.documentIDHashChunks.at(pos)
+				if !ok || entry == 0 {
+					break
 				}
-				if ok && len(docID) == len(key) && string(docID) == key {
-					if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
-						wordIdx := ord >> 6
-						bit := uint64(1) << (ord & 63)
-						if bits[wordIdx]&bit == 0 {
-							bits[wordIdx] |= bit
-							ordinals = append(ordinals, ord)
+				if (entry >> 32) == tag {
+					ord := uint32(entry) - 1
+					docID, dok := v.documentIDForOrdinal(int(ord))
+					if dok && len(docID) == len(key) && string(docID) == key {
+						if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
+							wordIdx := ord >> 6
+							bit := uint64(1) << (ord & 63)
+							if bits[wordIdx]&bit == 0 {
+								bits[wordIdx] |= bit
+								ordinals = append(ordinals, ord)
+							}
 						}
 					}
-					if !hasDuplicates {
-						break
-					}
 				}
+				pos = (pos + 1) & mask
 			}
-			pos = (pos + 1) & mask
-		}
-		return true
-	})
+			return true
+		})
+		return ordinals, bits
+	}
 
+	// Graceful fallback for synthetic or legacy packs without document_id_hash.
+	for ord := 0; ord < rowCount; ord++ {
+		if hasTombstones && onlineBitsetContains(tombstones, ord) {
+			continue
+		}
+		var docID []byte
+		var ok bool
+		if singleChunk {
+			start := offsets[ord]
+			end := offsets[ord+1]
+			if end >= start && end <= uint64(len(idBytes)) {
+				docID = idBytes[start:end]
+				ok = true
+			}
+		} else {
+			docID, ok = v.documentIDForOrdinal(ord)
+		}
+		if !ok || !allowSet.contains(string(docID)) {
+			continue
+		}
+		uord := uint32(ord)
+		wordIdx := uord >> 6
+		bit := uint64(1) << (uord & 63)
+		if bits[wordIdx]&bit == 0 {
+			bits[wordIdx] |= bit
+			ordinals = append(ordinals, uord)
+		}
+	}
 	return ordinals, bits
 }

@@ -2,12 +2,15 @@ package collections
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/rand"
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 )
 
 func TestColumnHNSWSearchPackDocIDIndexEdgeCases(t *testing.T) {
@@ -22,24 +25,43 @@ func TestColumnHNSWSearchPackDocIDIndexEdgeCases(t *testing.T) {
 	}
 	offsets[len(rawIDs)] = uint64(len(idBytes))
 
+	docIDHash := buildColumnHNSWSearchPackDocIDHashTable(len(rawIDs), offsets, idBytes)
+
 	makeSingleChunkPack := func() *columnHNSWSearchPackPreparedView {
 		return &columnHNSWSearchPackPreparedView{
 			Header:                 columnHNSWSearchPackHeader{Rows: len(rawIDs)},
 			DocumentIDOffsets:      offsets,
 			DocumentIDBytes:        idBytes,
+			DocumentIDHash:         docIDHash,
 			documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{offsets}),
 			documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
+			documentIDHashChunks:   newColumnHNSWSearchPackPreparedChunks([][]uint64{docIDHash}),
 		}
 	}
 
 	makeMultiChunkPack := func() *columnHNSWSearchPackPreparedView {
-		// Split offsets into two chunks to force the non-single-chunk path.
+		// Split offsets and hash table into two chunks to force the non-single-chunk path.
 		split := 3
 		off1 := append([]uint64(nil), offsets[:split]...)
 		off2 := append([]uint64(nil), offsets[split:]...)
+		hSplit := len(docIDHash) / 2
+		h1 := append([]uint64(nil), docIDHash[:hSplit]...)
+		h2 := append([]uint64(nil), docIDHash[hSplit:]...)
 		return &columnHNSWSearchPackPreparedView{
 			Header:                 columnHNSWSearchPackHeader{Rows: len(rawIDs)},
 			documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{off1, off2}),
+			documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
+			documentIDHashChunks:   newColumnHNSWSearchPackPreparedChunks([][]uint64{h1, h2}),
+		}
+	}
+
+	makeFallbackPack := func() *columnHNSWSearchPackPreparedView {
+		// Synthetic pack without DocumentIDHash exercises the graceful fallback scan.
+		return &columnHNSWSearchPackPreparedView{
+			Header:                 columnHNSWSearchPackHeader{Rows: len(rawIDs)},
+			DocumentIDOffsets:      offsets,
+			DocumentIDBytes:        idBytes,
+			documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{offsets}),
 			documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
 		}
 	}
@@ -50,13 +72,9 @@ func TestColumnHNSWSearchPackDocIDIndexEdgeCases(t *testing.T) {
 	}{
 		{"single_chunk", makeSingleChunkPack()},
 		{"multi_chunk", makeMultiChunkPack()},
+		{"fallback_no_hash", makeFallbackPack()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			idx := tc.pack.getDocIDIndex()
-			if idx == nil || !idx.hasDuplicates {
-				t.Fatalf("expected hasDuplicates=true, got idx=%+v", idx)
-			}
-
 			// Unsorted allowIDs with duplicates and missing IDs.
 			allow := [][]byte{
 				[]byte("doc-004"),
@@ -231,5 +249,44 @@ func TestSearchVectorIndexFilteredConcurrentPooledScratchIsolation(t *testing.T)
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestColumnHNSWSearchPackDocIDHashPersistedAndCorruptFailClosed(t *testing.T) {
+	raw := testColumnHNSWSearchPackRaw2312(t)
+	base := testColumnHNSWSearchPackInput2312().BaseIdentity
+
+	view, _ := testColumnHNSWSearchPackPreparedViewFromBytes2314(t, raw, mappedresource.SourceHeapCopy, base)
+	defer func() { _ = view.Close() }()
+
+	wantCap := int(columnHNSWSearchPackDocIDHashTableCap(view.Header.Rows))
+	if len(view.DocumentIDHash) != wantCap {
+		t.Fatalf("DocumentIDHash len=%d want %d", len(view.DocumentIDHash), wantCap)
+	}
+	ords, bits := view.resolveDocIDsInto([][]byte{[]byte("doc-c"), []byte("missing"), []byte("doc-a")}, nil, nil, nil, nil)
+	slices.Sort(ords)
+	if !slices.Equal(ords, []uint32{0, 2}) {
+		t.Fatalf("ordinals=%v want [0 2]", ords)
+	}
+	if !onlineBitsetContains(bits, 0) || onlineBitsetContains(bits, 1) || !onlineBitsetContains(bits, 2) {
+		t.Fatalf("unexpected bitmap=%#x", bits)
+	}
+
+	// Corrupt hash section with an out-of-range ordinal -> must fail closed.
+	badOrd := testColumnHNSWSearchPackMutateSectionPayload2312(raw, columnHNSWSearchPackSectionDocumentIDHash, 0, func(payload []byte) {
+		binary.LittleEndian.PutUint64(payload[0:8], (uint64(1)<<32)|uint64(view.Header.Rows+5))
+	})
+	if _, err := decodeColumnHNSWSearchPack(badOrd, columnHNSWSearchPackDecodeOptions{ExpectedBaseIdentity: base}); err == nil {
+		t.Fatal("expected out-of-range ordinal in document_id_hash to fail closed")
+	}
+
+	// Corrupt hash section with no empty slots -> must fail closed (prevents probe infinite loop).
+	noEmpty := testColumnHNSWSearchPackMutateSectionPayload2312(raw, columnHNSWSearchPackSectionDocumentIDHash, 0, func(payload []byte) {
+		for off := 0; off+8 <= len(payload); off += 8 {
+			binary.LittleEndian.PutUint64(payload[off:off+8], (uint64(1)<<32)|1)
+		}
+	})
+	if _, err := decodeColumnHNSWSearchPack(noEmpty, columnHNSWSearchPackDecodeOptions{ExpectedBaseIdentity: base}); err == nil {
+		t.Fatal("expected full document_id_hash table with no empty slot to fail closed")
 	}
 }

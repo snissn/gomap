@@ -358,7 +358,7 @@ func nativeOrdinaryColumnGraphPhaseCapacity(meta CollectionMeta, def VectorIndex
 	serial.add(p.NamespaceScanBytes)
 	serial.allocation(uint64(typedColumnPartDirectViewAssetAlignment), 1)
 	p.SerialAssetBytes = serial.bytes
-	sections := 8 + 2*layers
+	sections := 9 + 2*layers
 	var pack nativeColumnGraphCapacitySum
 	pack.add(p.NamespaceScanBytes)
 	pack.allocation(uint64(typedColumnPartDirectViewAssetAlignment), 1)
@@ -367,6 +367,11 @@ func nativeOrdinaryColumnGraphPhaseCapacity(meta CollectionMeta, def VectorIndex
 	pack.copies(4, c.Rows, 8)
 	pack.allocation(c.Rows+1, 8)
 	pack.allocation(c.IDBytes, 1)
+	if c.Rows <= uint64(int(^uint(0)>>1)) {
+		pack.allocation(columnHNSWSearchPackDocIDHashTableCap(int(c.Rows)), 8)
+	} else {
+		pack.err = memtable.ErrCOWCapacity
+	}
 	pack.allocation(layers, uint64(unsafe.Sizeof(columnHNSWSearchPackLayerInput{})))
 	pack.copies(2, sections, uint64(unsafe.Sizeof(columnHNSWSearchPackSection{})))
 	pack.allocation(1, 1<<20)
@@ -377,7 +382,7 @@ func nativeOrdinaryColumnGraphPhaseCapacity(meta CollectionMeta, def VectorIndex
 	// Every maintained direct-file check owns a fresh buffer. Charge all checks,
 	// not one reused scratch: section checksums, vector, levels, L adjacency, four
 	// rowrefs and ID offsets. No auxiliary-navigation or sourceV2 branch is used.
-	validation.copies(sections+layers+8, 64<<10, 1)
+	validation.copies(sections+layers+9, 64<<10, 1)
 	validation.allocation(uint64(columnHNSWSearchPackHeaderSizeV2)+sections*uint64(columnHNSWSearchPackSectionEntrySize), 1)
 	validation.copies(8, sections, nativeOrdinaryColumnGraphControlBytes)
 	validation.allocation(sections, uint64(unsafe.Sizeof(columnHNSWSearchPackSectionRange{})))

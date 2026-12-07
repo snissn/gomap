@@ -2331,7 +2331,7 @@ func assertColumnHNSWSearchPackMatchesRebuild2313(tb testing.TB, pack columnHNSW
 	if pack.Header.BaseManifestGeneration != graph.BaseManifestGeneration || pack.Header.BaseManifestChecksum != graph.BaseManifestChecksum || pack.Header.BaseSchemaHash != graph.BaseSchemaHash {
 		tb.Fatalf("pack base identity header=%+v graph=%+v", pack.Header, graph)
 	}
-	wantSections := 8 + 2*pack.Header.AdjacencyLayerCount
+	wantSections := 9 + 2*pack.Header.AdjacencyLayerCount
 	if len(pack.Sections) != wantSections {
 		tb.Fatalf("pack sections=%d want %d", len(pack.Sections), wantSections)
 	}
@@ -2645,6 +2645,8 @@ func reportColumnHNSWSearchPackStorageMetrics2313(b *testing.B, d *backenddb.DB,
 			documentIDOffsetsBytes += section.Length
 		case columnHNSWSearchPackSectionDocumentIDBytes:
 			documentIDBytes += section.Length
+		case columnHNSWSearchPackSectionDocumentIDHash:
+			documentIDOffsetsBytes += section.Length
 		}
 	}
 	metadataBytes := int64(columnHNSWSearchPackHeaderSize + len(pack.Sections)*columnHNSWSearchPackSectionEntrySize)
