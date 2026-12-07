@@ -815,7 +815,7 @@ func (s *Server) handleFrame(ctx context.Context, w io.Writer, state *connState,
 		}
 		return s.writeHelloOK(w, header, state)
 	case iwire.FramePing:
-		return s.writeSimpleFrame(w, iwire.Header{Type: iwire.FramePong, StreamID: header.StreamID, RequestID: header.RequestID}, nil)
+		return s.writeSimpleFrameBuffered(w, state, iwire.Header{Type: iwire.FramePong, StreamID: header.StreamID, RequestID: header.RequestID}, nil)
 	case iwire.FrameGoaway:
 		body, err := appendGoawayBody(nil, header.RequestID)
 		if err != nil {

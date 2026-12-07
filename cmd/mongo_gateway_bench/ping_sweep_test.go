@@ -83,3 +83,49 @@ func TestRunBenchmarkPingSweepAndIdx0PreCreate(t *testing.T) {
 		t.Fatalf("expected concurrent_ping_* phases to be classified as read-only")
 	}
 }
+
+func TestRunBenchmarkNativeWireTCPPingSweep(t *testing.T) {
+	cfg, err := parseConfig([]string{
+		"-target", "treedb",
+		"-client-mode", "native-wire-tcp",
+		"-documents", "10",
+		"-batch-size", "10",
+		"-secondary-indexes", "0",
+		"-reads", "0",
+		"-range-reads", "0",
+		"-updates", "0",
+		"-deletes", "0",
+		"-ping-sweep", "1,4,8",
+		"-ping-ops", "40",
+	})
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	target, err := openTarget(ctx, cfg)
+	if err != nil {
+		t.Fatalf("openTarget: %v", err)
+	}
+	defer func() { _ = closeBenchTarget(context.Background(), target) }()
+
+	res, err := runBenchmark(ctx, cfg, target, nil)
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+	want := map[string]bool{
+		"concurrent_ping_c1": false,
+		"concurrent_ping_c4": false,
+		"concurrent_ping_c8": false,
+	}
+	for _, p := range res.Phases {
+		if _, ok := want[p.Name]; ok && p.Operations == 40 && p.OpsPerSecond > 0 {
+			want[p.Name] = true
+		}
+	}
+	for name, found := range want {
+		if !found {
+			t.Fatalf("missing or invalid phase %s in %+v", name, res.Phases)
+		}
+	}
+}
