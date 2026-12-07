@@ -388,4 +388,41 @@ func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
 		expectMsg(t, c, respCommandComplete)
 		expectMsg(t, c, respReadyForQuery)
 	})
+
+	t.Run("deeply_nested_derived_table_star_describe_and_execute", func(t *testing.T) {
+		q := `SELECT 1 AS a, 2 AS b`
+		for i := 0; i < 20; i++ {
+			q = `SELECT * FROM (` + q + `) s`
+		}
+		q = `SELECT *, 3 AS c FROM (` + q + `) s`
+		c.writeParse("deep_star", q, nil)
+		c.writeBind("", "deep_star", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 3 ||
+			cols[0].Name != "a" || cols[0].OID != OIDInt8 ||
+			cols[1].Name != "b" || cols[1].OID != OIDInt8 ||
+			cols[2].Name != "c" || cols[2].OID != OIDInt8 {
+			t.Fatalf("deep star RowDescription got %+v, want [(a, OIDInt8), (b, OIDInt8), (c, OIDInt8)]", cols)
+		}
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q %v (payload=%q)", typ, err, string(payload))
+		}
+		row := parseDataRow(payload)
+		if len(row) != 3 || string(row[0]) != "1" || string(row[1]) != "2" || string(row[2]) != "3" {
+			t.Fatalf("got %q, want [1 2 3]", row)
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
 }

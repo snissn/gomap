@@ -1633,10 +1633,13 @@ func compileBoundedRegex(pat string, caseInsensitive bool) (*regexp.Regexp, erro
 	if len(pat) > maxRegexPatternBytes {
 		return nil, fmt.Errorf("regex pattern length %d exceeds maximum %d bytes", len(pat), maxRegexPatternBytes)
 	}
-	if caseInsensitive && !strings.HasPrefix(pat, "(?i)") {
-		pat = "(?i)" + pat
+	// PostgreSQL POSIX regex operators default to non-newline-sensitive matching
+	// where '.' matches '\n' (RE2 '(?s)') unless overridden by inline flags.
+	prefix := "(?s)"
+	if caseInsensitive {
+		prefix = "(?is)"
 	}
-	re, err := regexp.Compile(pat)
+	re, err := regexp.Compile(prefix + pat)
 	if err != nil {
 		return nil, fmt.Errorf("invalid regex pattern: %w", err)
 	}

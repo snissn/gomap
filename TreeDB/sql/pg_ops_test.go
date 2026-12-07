@@ -300,6 +300,11 @@ func TestPGOps_POSIXRegex(t *testing.T) {
 		{`SELECT 'foobar' !~* '^FOO'`, false},
 		{`SELECT 'foobar' !~* '^BAZ'`, true},
 		{`SELECT 'abc123' ~ '[0-9]+' AND 'ABC' ~* 'abc'`, true},
+		// PG default non-newline-sensitive mode: '.' matches '\n'.
+		{"SELECT 'a\nb' ~ 'a.b'", true},
+		{"SELECT 'A\nB' ~* 'a.b'", true},
+		{"SELECT 'a\nb' !~ 'a.b'", false},
+		{"SELECT 'A\nB' !~* 'a.b'", false},
 	}
 	for _, tc := range boolCases {
 		var got bool
