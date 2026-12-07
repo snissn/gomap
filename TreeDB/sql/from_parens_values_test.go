@@ -87,7 +87,7 @@ func TestFromParensAndValues(t *testing.T) {
 			[]string{"column1", "column2"}, []string{"1|x"}},
 		{"values partial alias", `SELECT * FROM (VALUES (1, 2)) AS v(p)`,
 			[]string{"p", "column2"}, []string{"1|2"}},
-		{"values nulls", `SELECT c1, c2 FROM (VALUES (1, NULL), (NULL, 'z')) AS v(c1, c2) ORDER BY c2`,
+		{"values nulls", `SELECT c1, c2 FROM (VALUES (1, NULL), (NULL, 'z')) AS v(c1, c2) ORDER BY c1 NULLS LAST`,
 			nil, []string{"1|NULL", "NULL|z"}},
 		{"values where", `SELECT c1 FROM (VALUES (1), (2), (3)) AS v(c1) WHERE c1 > 1 ORDER BY c1`,
 			nil, []string{"2", "3"}},
