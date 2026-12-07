@@ -35,8 +35,10 @@ go run ./examples/streaming_lakehouse \
   --open-remote
 ```
 
-Or publish to an HTTP endpoint that accepts unauthenticated `PUT`/`GET` (for
-example a local object-store gateway or signing proxy):
+Or publish to an HTTP endpoint that accepts unauthenticated `PUT`, `HEAD`
+(returning `404` for missing objects), and `GET` including byte-range requests
+(`206 Partial Content` with `Content-Range`), such as a local object-store
+gateway or signing proxy:
 
 ```sh
 go run ./examples/streaming_lakehouse \

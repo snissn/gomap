@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -140,6 +141,7 @@ func PatternsColumnStoreConfig(dims int) *collections.ColumnStoreConfig {
 type Lakehouse struct {
 	baseDir        string
 	streamDir      string
+	ledgerMu       sync.Mutex
 	ledgerDB       *treedb.DB
 	ingestDB       *treedb.DB
 	analyticsDB    *db.DB
@@ -317,11 +319,21 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 		}
 		alreadyArchived := len(existingRaw) > 0
 
-		tickBytes, err := json.Marshal(t)
-		if err != nil {
-			return nil, err
-		}
-		if !alreadyArchived {
+		var tickBytes []byte
+		if alreadyArchived {
+			// Reconcile retries from the authoritative archived tick bytes so a
+			// conflicting retry payload cannot diverge from the raw stream.
+			var archived Tick
+			if err := json.Unmarshal(existingRaw, &archived); err != nil {
+				return nil, fmt.Errorf("decode archived tick %s: %w", rkStr, err)
+			}
+			t = archived
+			tickBytes = existingRaw
+		} else {
+			tickBytes, err = json.Marshal(t)
+			if err != nil {
+				return nil, err
+			}
 			if err := streamBatch.Set(rk, tickBytes); err != nil {
 				return nil, err
 			}
@@ -409,8 +421,18 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 	defer func() { _ = hotBatch.Close() }()
 	hotUpdates := 0
 	for product, t := range latestByProduct {
-		if existing, err := l.GetLatestTick(product); err == nil && existing.TimeNS > t.TimeNS {
-			continue
+		existingRaw, err := l.ledgerDB.Get(hotKey(product))
+		if err != nil {
+			return nil, fmt.Errorf("read hot tick %s: %w", product, err)
+		}
+		if len(existingRaw) > 0 {
+			var existing Tick
+			if err := json.Unmarshal(existingRaw, &existing); err != nil {
+				return nil, fmt.Errorf("decode hot tick %s: %w", product, err)
+			}
+			if existing.TimeNS > t.TimeNS {
+				continue
+			}
 		}
 		b, err := json.Marshal(t)
 		if err != nil {
@@ -478,6 +500,9 @@ func (l *Lakehouse) PublishToObjstore(ctx context.Context, backend objstore.Back
 // ApplyLedgerDelta applies a balance delta exactly once using a deterministic
 // idempotency key on ledgerDB (ProfileCommandWALDurable + WriteSync).
 func (l *Lakehouse) ApplyLedgerDelta(idempotencyKey, reason string, deltaUSD float64) (float64, bool, error) {
+	l.ledgerMu.Lock()
+	defer l.ledgerMu.Unlock()
+
 	eKey := ledgerEntryKey(idempotencyKey)
 	existing, err := l.ledgerDB.Get(eKey)
 	if err != nil {
@@ -612,23 +637,36 @@ func (l *Lakehouse) BuildPatternVectorsBatch(product string, window int) (int, e
 	return count, nil
 }
 
+func isNonZeroVector(v []float32) bool {
+	for _, x := range v {
+		if x != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // FindSimilarPatterns queries the "patterns" collection using
 // TreeDB/collections SearchVectorsExact with cosine distance and a pre-TopK
-// product filter.
+// product + non-zero-magnitude filter.
 func (l *Lakehouse) FindSimilarPatterns(product string, query []float32, topK int) ([]PatternMatch, error) {
 	opts := collections.VectorSearchOptions{
 		Field:  "returns",
 		Metric: collections.VectorMetricCosine,
 		TopK:   topK,
-	}
-	if product != "" {
-		opts.Filter = func(rec collections.DocumentRecord) (bool, error) {
+		Filter: func(rec collections.DocumentRecord) (bool, error) {
 			var doc PatternDoc
 			if err := json.Unmarshal(rec.Document, &doc); err != nil {
 				return false, err
 			}
-			return doc.ProductID == product, nil
-		}
+			if !isNonZeroVector(doc.Returns) {
+				return false, nil
+			}
+			if product != "" && doc.ProductID != product {
+				return false, nil
+			}
+			return true, nil
+		},
 	}
 	res, err := l.patternsCol.SearchVectorsExact(query, opts)
 	if err != nil {

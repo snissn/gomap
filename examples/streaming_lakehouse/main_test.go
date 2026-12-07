@@ -396,4 +396,24 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 	if sc.Open != 145.0 || sc.Close != 155.0 || sc.High != 160.0 || sc.Low != 145.0 || sc.Ticks != 3 || sc.Volume != 6.0 {
 		t.Fatalf("out-of-order candle OHLCV mismatch: got %+v, want Open=145 Close=155 High=160 Low=145 Ticks=3 Volume=6", sc)
 	}
+
+	// (e) Flat (zero-magnitude) return windows must not cause FindSimilarPatterns to error.
+	flatTicks := make([]Tick, 6)
+	for i := 0; i < 6; i++ {
+		flatTicks[i] = Tick{
+			ProductID: "FLAT-USD",
+			Price:     100.0,
+			Size:      1.0,
+			TimeNS:    t0.Add(time.Duration(30+i) * time.Minute).UnixNano(),
+		}
+	}
+	if _, err := lh2.IngestTickBatch(flatTicks); err != nil {
+		t.Fatalf("IngestTickBatch flatTicks: %v", err)
+	}
+	if _, err := lh2.BuildPatternVectorsBatch("FLAT-USD", 4); err != nil {
+		t.Fatalf("BuildPatternVectorsBatch FLAT-USD: %v", err)
+	}
+	if _, err := lh2.FindSimilarPatterns("FLAT-USD", query, 3); err != nil {
+		t.Fatalf("FindSimilarPatterns FLAT-USD with zero-magnitude vectors must not fail: %v", err)
+	}
 }

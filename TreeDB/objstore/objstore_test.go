@@ -1122,6 +1122,9 @@ func TestPublishIncrementalSnapshot_OOfDelta(t *testing.T) {
 }
 
 func TestPublishIncrementalSnapshot_DestinationAndIdentityGuards(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
 	ctx := context.Background()
 	fsBackend, err := objstore.NewFSBackend(t.TempDir())
 	if err != nil {

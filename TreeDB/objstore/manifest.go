@@ -88,6 +88,11 @@ type PublishOptions struct {
 	// BlockSize records the recommended Range block size in the manifest.
 	// Defaults to DefaultBlockSize (128 KiB).
 	BlockSize int64
+	// VerifyPriorObjects forces PublishIncrementalSnapshot to Stat each reused
+	// object key on the destination backend before skipping upload. Leave false
+	// for zero-call O(delta) reuse when the destination guarantees retention of
+	// objects referenced by prev's versioned manifest.
+	VerifyPriorObjects bool
 }
 
 // OpenOptions configures OpenRemoteSnapshot and OpenRemoteBackend.
@@ -368,10 +373,14 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 
 // PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
 // strictly outside Checkpoint()'s critical section, diffs localDir against prev
-// so unchanged immutable .log/.tca files (matching path and exact byte size)
-// reuse prev's recorded SHA-256 and ObjectKey in O(1) without re-hashing or
-// network I/O. Only newly sealed or grown segments/assets are hashed and
-// uploaded (O(delta)), followed by the new metadata archive and manifests.
+// so unchanged immutable .log/.tca files (matching path, byte size, mtime, and
+// in-process file identity) reuse prev's recorded SHA-256 and ObjectKey without
+// re-hashing or re-uploading. Unchecked reuse assumes the destination retains
+// all objects referenced by prev's versioned manifest; callers targeting
+// destinations that may prune referenced objects independently should pass
+// prev == nil (or PublishSnapshot) or set opts.VerifyPriorObjects = true.
+// Only newly sealed or grown segments/assets are hashed and uploaded (O(delta)),
+// followed by the new metadata archive and manifests.
 func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -422,14 +431,18 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 					if dstRef, ok := dstSegs[ref.Path]; ok &&
 						isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" &&
 						dstRef.ObjectKey == ref.ObjectKey && dstRef.SHA256 == ref.SHA256 && dstRef.Bytes == ref.Bytes {
-						prevSegByPath[ref.Path] = ref
+						reused := ref
+						reused.ETag = dstRef.ETag
+						prevSegByPath[ref.Path] = reused
 					}
 				}
 				for _, ref := range prev.RemoteColumnAssets {
 					if dstRef, ok := dstAssets[ref.Path]; ok &&
 						isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" &&
 						dstRef.ObjectKey == ref.ObjectKey && dstRef.SHA256 == ref.SHA256 && dstRef.Bytes == ref.Bytes {
-						prevAssetByPath[ref.Path] = ref
+						reused := ref
+						reused.ETag = dstRef.ETag
+						prevAssetByPath[ref.Path] = reused
 					}
 				}
 			}
@@ -591,19 +604,54 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 			}
 			// O(delta) fast path: unchanged immutable segment/asset matches prev
 			// path + exact byte length + file identity -> reuse prev ref with 0
-			// file reads, 0 hashing, and 0 object-key network calls.
+			// file reads, 0 hashing, and (unless VerifyPriorObjects is set) 0
+			// object-key network calls.
 			if prevRef, ok := prevByPath[wf.relSlash]; ok && remoteObjectRefMatchesLocal(prevRef, info) {
-				refs = append(refs, prevRef)
-				continue
+				canReuse := true
+				if opts.VerifyPriorObjects {
+					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
+					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					if statErr == nil && meta.Size == prevRef.Bytes {
+						prevRef.ETag = meta.ETag
+					} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+						return nil, fmt.Errorf("objstore: verify prior object %q: %w", fullPrevKey, statErr)
+					} else {
+						canReuse = false
+					}
+				}
+				if canReuse {
+					refs = append(refs, prevRef)
+					continue
+				}
 			}
 
-			raw, err := os.ReadFile(wf.absPath)
-			if err != nil {
-				return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
-			}
-			postInfo, statPostErr := os.Stat(wf.absPath)
-			if statPostErr == nil {
-				info = postInfo
+			// Read the file and verify pre/post stat consistency so we only
+			// record ModTimeUnixNano/localInfo when the stat matches the exact
+			// bytes hashed.
+			var (
+				raw       []byte
+				stableRef bool
+			)
+			for readAttempt := 0; readAttempt < 2; readAttempt++ {
+				if readAttempt > 0 {
+					info, err = os.Stat(wf.absPath)
+					if err != nil {
+						return nil, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
+					}
+				}
+				raw, err = os.ReadFile(wf.absPath)
+				if err != nil {
+					return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
+				}
+				postInfo, statPostErr := os.Stat(wf.absPath)
+				if statPostErr == nil &&
+					int64(len(raw)) == info.Size() &&
+					postInfo.Size() == info.Size() &&
+					postInfo.ModTime().Equal(info.ModTime()) &&
+					os.SameFile(info, postInfo) {
+					stableRef = true
+					break
+				}
 			}
 			sha := sha256HexBytes(raw)
 			base := path.Base(wf.relSlash)
@@ -626,15 +674,18 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 				}
 			}
 
-			refs = append(refs, RemoteObjectRef{
-				Path:            wf.relSlash,
-				ObjectKey:       objRelKey,
-				Bytes:           int64(len(raw)),
-				SHA256:          sha,
-				ETag:            etag,
-				ModTimeUnixNano: info.ModTime().UnixNano(),
-				localInfo:       info,
-			})
+			ref := RemoteObjectRef{
+				Path:      wf.relSlash,
+				ObjectKey: objRelKey,
+				Bytes:     int64(len(raw)),
+				SHA256:    sha,
+				ETag:      etag,
+			}
+			if stableRef {
+				ref.ModTimeUnixNano = info.ModTime().UnixNano()
+				ref.localInfo = info
+			}
+			refs = append(refs, ref)
 		}
 		return refs, nil
 	}
