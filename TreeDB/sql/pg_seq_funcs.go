@@ -271,3 +271,84 @@ func seqCall(lookup func(string) (string, bool), op, name, arg string) (query.Va
 	}
 	return query.Int64Value(n), nil
 }
+
+// exprCallsSeqFunc reports whether e calls a stateful sequence function. Such
+// queries need the connection's sequence session and must not be streamed
+// through Connector.StreamSelectParams.
+func exprCallsSeqFunc(e Expr) bool {
+	switch n := e.(type) {
+	case nil:
+		return false
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
+			return true
+		}
+		for _, a := range n.Args {
+			if exprCallsSeqFunc(a) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return exprCallsSeqFunc(n.Left) || exprCallsSeqFunc(n.Right)
+	case *UnaryExpr:
+		return exprCallsSeqFunc(n.Child)
+	case *BetweenExpr:
+		return exprCallsSeqFunc(n.Child) || exprCallsSeqFunc(n.Low) || exprCallsSeqFunc(n.High)
+	case *InExpr:
+		if exprCallsSeqFunc(n.Child) {
+			return true
+		}
+		for _, a := range n.List {
+			if exprCallsSeqFunc(a) {
+				return true
+			}
+		}
+	case *LikeExpr:
+		return exprCallsSeqFunc(n.Child) || exprCallsSeqFunc(n.Pattern)
+	case *JSONPathExpr:
+		return exprCallsSeqFunc(n.Target)
+	case *CastExpr:
+		return exprCallsSeqFunc(n.Expr)
+	case *ArrayExpr:
+		for _, a := range n.Elements {
+			if exprCallsSeqFunc(a) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return exprCallsSeqFunc(n.Target) || exprCallsSeqFunc(n.Index)
+	case *CaseExpr:
+		if exprCallsSeqFunc(n.Operand) || exprCallsSeqFunc(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprCallsSeqFunc(w.Cond) || exprCallsSeqFunc(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectCallsSeqFunc(sel *SelectStmt) bool {
+	for _, it := range sel.Select {
+		if exprCallsSeqFunc(it.Expr) {
+			return true
+		}
+	}
+	if exprCallsSeqFunc(sel.Where) || exprCallsSeqFunc(sel.Having) {
+		return true
+	}
+	for _, g := range sel.GroupBy {
+		if exprCallsSeqFunc(g) {
+			return true
+		}
+	}
+	for _, o := range sel.OrderBy {
+		if exprCallsSeqFunc(o.Expr) {
+			return true
+		}
+	}
+	return false
+}

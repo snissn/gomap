@@ -132,6 +132,14 @@ func TestPGSeq_NextvalCurrvalLastvalSetval(t *testing.T) {
 	if got := seqInt(t, c1, `SELECT setval('s1', 20, false)`); got != 20 {
 		t.Fatalf("setval false = %d", got)
 	}
+	if got := seqInt(t, c1, `SELECT currval('s1')`); got != 11 {
+		t.Fatalf("currval changed by setval(false): %d, want 11", got)
+	}
+	if got := seqInt(t, c1, `SELECT lastval()`); got != 11 {
+		t.Fatalf("lastval changed by setval(false): %d, want 11", got)
+	}
+	seqInt(t, c1, `SELECT setval('fresh', 5, false)`)
+	seqErr(t, c1, `SELECT currval('fresh')`, "not yet defined")
 	if got := seqInt(t, c1, `SELECT nextval('s1')`); got != 20 {
 		t.Fatalf("nextval after setval(false) = %d", got)
 	}
@@ -288,6 +296,10 @@ func TestPGSeq_EdgeCases(t *testing.T) {
 	seqErr(t, c, `SELECT nextval('other.s')`, "invalid sequence name")
 	seqErr(t, c, `SELECT nextval('a.b.c')`, "invalid sequence name")
 	seqErr(t, c, `SELECT nextval('"unterminated')`, "invalid sequence name")
+	var nn int64
+	if err := c.QueryRowContext(context.Background(), `SELECT nextval($1)`, "s1\x00x").Scan(&nn); err == nil || !strings.Contains(err.Error(), "invalid sequence name") {
+		t.Fatalf("NUL name: err = %v", err)
+	}
 	// Quoted identifiers preserve case; unquoted fold.
 	if got := seqInt(t, c, `SELECT nextval('public."MixedCase"')`); got != 1 {
 		t.Fatalf("quoted nextval = %d", got)
