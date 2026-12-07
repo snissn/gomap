@@ -126,7 +126,7 @@ func TestPGWire_SQLLogicCompat(t *testing.T) {
 		if res.err != nil {
 			t.Fatalf("SELECT IS NOT DISTINCT FROM: %v", res.err)
 		}
-		if len(res.cols) != 1 || res.cols[0].oid != OIDBool {
+		if len(res.cols) != 1 || res.cols[0].OID != OIDBool {
 			t.Fatalf("advertised cols=%+v, want OIDBool (%d)", res.cols, OIDBool)
 		}
 	})
