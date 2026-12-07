@@ -1712,7 +1712,7 @@ func validateSelectForWithNoData(
 				}
 			}
 			if !useExtended {
-				_, cErr := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
+				_, cErr := compileSelectWithContext(ctx, col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 				return cErr
 			}
 		}
@@ -1967,6 +1967,9 @@ func validateExprStatic(ctx context.Context, mgr *collections.CollectionManager,
 		dummyArgs := make([]*query.Expr, len(n.Args))
 		for i := range dummyArgs {
 			dummyArgs[i] = query.Field("_dummy")
+		}
+		if _, ok, err := lowerPGCatalogFunc(n.Name, dummyArgs, nil); ok {
+			return err
 		}
 		_, err := query.CompileExpr(query.Call(n.Name, dummyArgs...), func(string) int { return 0 }, nil)
 		return err

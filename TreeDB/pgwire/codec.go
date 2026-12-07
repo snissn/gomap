@@ -34,17 +34,19 @@ const (
 
 // PostgreSQL type OID constants.
 const (
-	OIDBool    uint32 = 16
-	OIDBytea   uint32 = 17
-	OIDInt8    uint32 = 20
-	OIDInt2    uint32 = 21
-	OIDInt4    uint32 = 23
-	OIDText    uint32 = 25
-	OIDJSON    uint32 = 114
-	OIDFloat4  uint32 = 700
-	OIDFloat8  uint32 = 701
-	OIDVarchar uint32 = 1043
-	OIDJSONB   uint32 = 3802
+	OIDBool      uint32 = 16
+	OIDBytea     uint32 = 17
+	OIDName      uint32 = 19
+	OIDInt8      uint32 = 20
+	OIDInt2      uint32 = 21
+	OIDInt4      uint32 = 23
+	OIDText      uint32 = 25
+	OIDJSON      uint32 = 114
+	OIDFloat4    uint32 = 700
+	OIDFloat8    uint32 = 701
+	OIDNameArray uint32 = 1003
+	OIDVarchar   uint32 = 1043
+	OIDJSONB     uint32 = 3802
 )
 
 // PostgreSQL wire format codes.
@@ -675,7 +677,20 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 			return dst, nil
 		}
 		return append(dst, v.Bytes...), nil
-	case query.KindArray, query.KindObject:
+	case query.KindArray:
+		if oid == OIDNameArray {
+			elems := make([]string, len(v.Elems))
+			for i, e := range v.Elems {
+				elems[i] = e.AsString()
+			}
+			return appendPGArrayText(dst, elems), nil
+		}
+		raw, err := json.Marshal(queryValueToAnyForJSON(v))
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, raw...), nil
+	case query.KindObject:
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
 			return dst, err
@@ -710,7 +725,20 @@ func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byt
 		return append(dst, v.Bytes...), nil
 	case query.KindString:
 		return append(dst, v.Bytes...), nil
-	case query.KindArray, query.KindObject:
+	case query.KindArray:
+		if oid == OIDNameArray {
+			elems := make([]string, len(v.Elems))
+			for i, e := range v.Elems {
+				elems[i] = e.AsString()
+			}
+			return appendPGNameArrayBinary(dst, elems), nil
+		}
+		raw, err := json.Marshal(queryValueToAnyForJSON(v))
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, raw...), nil
+	case query.KindObject:
 		raw, err := json.Marshal(queryValueToAnyForJSON(v))
 		if err != nil {
 			return dst, err
@@ -783,6 +811,10 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	case OIDJSONB:
 		dst = append(dst, 1) // jsonb binary format version 1
 		return appendEncodedText(dst, v, oid)
+	case OIDNameArray:
+		if elems, ok := decodeStringArrayValue(v); ok {
+			return appendPGNameArrayBinary(dst, elems), nil
+		}
 	}
 	switch x := v.(type) {
 	case int64:
@@ -827,6 +859,11 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 }
 
 func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
+	if oid == OIDNameArray {
+		if elems, ok := decodeStringArrayValue(v); ok {
+			return appendPGArrayText(dst, elems), nil
+		}
+	}
 	switch x := v.(type) {
 	case int64:
 		return strconv.AppendInt(dst, x, 10), nil
@@ -864,6 +901,79 @@ func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
 	default:
 		return append(dst, fmt.Sprint(x)...), nil
 	}
+}
+
+func decodeStringArrayValue(v any) ([]string, bool) {
+	switch x := v.(type) {
+	case []string:
+		return x, true
+	case []byte:
+		var elems []string
+		if err := json.Unmarshal(x, &elems); err == nil {
+			return elems, true
+		}
+	case string:
+		var elems []string
+		if err := json.Unmarshal([]byte(x), &elems); err == nil {
+			return elems, true
+		}
+	}
+	return nil, false
+}
+
+func pgArrayElemNeedsQuotes(s string) bool {
+	if s == "" || strings.EqualFold(s, "NULL") {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{', '}', ',', '"', '\\', ' ', '\t', '\n', '\r':
+			return true
+		}
+	}
+	return false
+}
+
+func appendPGArrayText(dst []byte, elems []string) []byte {
+	dst = append(dst, '{')
+	for i, e := range elems {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if pgArrayElemNeedsQuotes(e) {
+			dst = append(dst, '"')
+			for j := 0; j < len(e); j++ {
+				if e[j] == '"' || e[j] == '\\' {
+					dst = append(dst, '\\')
+				}
+				dst = append(dst, e[j])
+			}
+			dst = append(dst, '"')
+		} else {
+			dst = append(dst, e...)
+		}
+	}
+	dst = append(dst, '}')
+	return dst
+}
+
+func appendPGNameArrayBinary(dst []byte, elems []string) []byte {
+	if len(elems) == 0 {
+		dst = binary.BigEndian.AppendUint32(dst, 0)       // ndim = 0
+		dst = binary.BigEndian.AppendUint32(dst, 0)       // has_null = 0
+		dst = binary.BigEndian.AppendUint32(dst, OIDName) // element OID = name (19)
+		return dst
+	}
+	dst = binary.BigEndian.AppendUint32(dst, 1)                  // ndim = 1
+	dst = binary.BigEndian.AppendUint32(dst, 0)                  // has_null = 0
+	dst = binary.BigEndian.AppendUint32(dst, OIDName)            // element OID = name (19)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(elems))) // dim length
+	dst = binary.BigEndian.AppendUint32(dst, 1)                  // lower bound = 1
+	for _, e := range elems {
+		dst = binary.BigEndian.AppendUint32(dst, uint32(len(e)))
+		dst = append(dst, e...)
+	}
+	return dst
 }
 
 // decodeParam decodes a PG Bind parameter value according to its OID and format code.

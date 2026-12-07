@@ -98,12 +98,13 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
-	columns      []string
-	hidden       []bool          // optional per-column flag; hidden columns are omitted from SELECT *
-	colIndex     map[string]int  // maps column names and alias.col names -> slot index
-	rootAliases  map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
-	databaseName string
-	rows         [][]query.Value
+	columns       []string
+	hidden        []bool          // optional per-column flag; hidden columns are omitted from SELECT *
+	colIndex      map[string]int  // maps column names and alias.col names -> slot index
+	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
+	databaseName  string
+	sessionLookup func(string) (string, bool)
+	rows          [][]query.Value
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -151,12 +152,13 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		}
 	}
 	return &memTable{
-		columns:      t.columns,
-		hidden:       t.hidden,
-		colIndex:     idx,
-		rootAliases:  roots,
-		databaseName: t.databaseName,
-		rows:         t.rows,
+		columns:       t.columns,
+		hidden:        t.hidden,
+		colIndex:      idx,
+		rootAliases:   roots,
+		databaseName:  t.databaseName,
+		sessionLookup: t.sessionLookup,
+		rows:          t.rows,
 	}
 }
 
@@ -630,6 +632,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	src.databaseName = DatabaseNameFromContext(ec.ctx)
+	src.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	// 4. Resolve subqueries in WHERE and filter rows.
 	if stmt.Where != nil {
@@ -1019,7 +1022,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 }
 
 func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt) (*memTable, error) {
-	cs, err := compileSelectWithDatabase(col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
+	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -1171,6 +1174,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	out := newMemTable(newCols)
 	out.hidden = tbl.hidden
 	out.databaseName = tbl.databaseName
+	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
 	return out, nil
 }
@@ -1201,12 +1205,14 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	makeResult := func(rows [][]query.Value) *memTable {
 		tbl := newMemTable([]string{colName})
 		tbl.databaseName = DatabaseNameFromContext(ec.ctx)
+		tbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 		tbl.rows = rows
 		return tbl.cloneWithAlias(tableAlias, "")
 	}
 
 	emptyTbl := newMemTable(nil)
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
+	emptyTbl.sessionLookup = SessionParamLookupFromContext(ec.ctx)
 
 	argVals := make([]int64, len(tf.Args))
 	hasNull := false
@@ -4247,6 +4253,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	}
 	grpTbl := newMemTable(outCols)
 	grpTbl.databaseName = src.databaseName
+	grpTbl.sessionLookup = src.sessionLookup
 	grpTbl.rows = make([][]query.Value, 0, len(groups))
 	for _, gs := range groups {
 		row := make([]query.Value, len(outCols))
@@ -4889,6 +4896,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
 	var extRoots map[string]bool
 	var extDBName string
+	var extSessionLookup func(string) (string, bool)
 	if tbl != nil {
 		copy(extCols, tbl.columns)
 		for k, v := range tbl.colIndex {
@@ -4896,6 +4904,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		}
 		extRoots = tbl.rootAliases
 		extDBName = tbl.databaseName
+		extSessionLookup = tbl.sessionLookup
 	}
 	for i, name := range liftedNames {
 		slot := baseCols + i
@@ -4903,10 +4912,11 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		extIdx[name] = slot
 	}
 	extTbl := &memTable{
-		columns:      extCols,
-		colIndex:     extIdx,
-		rootAliases:  extRoots,
-		databaseName: extDBName,
+		columns:       extCols,
+		colIndex:      extIdx,
+		rootAliases:   extRoots,
+		databaseName:  extDBName,
+		sessionLookup: extSessionLookup,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {
@@ -5220,6 +5230,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, err
 			}
 			args[i] = qa
+		}
+		var sessionLookup func(string) (string, bool)
+		if tbl != nil {
+			sessionLookup = tbl.sessionLookup
+		}
+		if qe, ok, err := lowerPGCatalogFunc(n.Name, args, sessionLookup); ok {
+			return qe, err
 		}
 		return query.Call(n.Name, args...), nil
 	default:

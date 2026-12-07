@@ -1380,7 +1380,7 @@ func resolveMatchingIDs(
 		From:   TableRef{Name: table, Alias: dmlImplicitAlias(table)},
 		Where:  where,
 	}
-	cs, err := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
+	cs, err := compileSelectWithContext(ctx, col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -2791,7 +2791,7 @@ func materializeSelectWithCols(
 			return drainDriverRowsWithCols(rows)
 		}
 	}
-	cs, err := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
+	cs, err := compileSelectWithContext(ctx, col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, nil, err
 	}

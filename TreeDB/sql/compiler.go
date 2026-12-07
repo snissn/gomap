@@ -90,6 +90,18 @@ func compileSelectWithDatabase(
 	opts query.QueryOptions,
 	databaseName string,
 ) (*CompiledSelect, error) {
+	return compileSelectWithContext(context.Background(), col, resolver, stmt, params, opts, databaseName)
+}
+
+func compileSelectWithContext(
+	ctx context.Context,
+	col *collections.Collection,
+	resolver query.CollectionResolver,
+	stmt *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	databaseName string,
+) (*CompiledSelect, error) {
 	if col == nil {
 		return nil, fmt.Errorf("%w: nil collection", ErrSyntax)
 	}
@@ -112,15 +124,16 @@ func compileSelectWithDatabase(
 	opts.Params = qParams
 
 	c := &selectCompiler{
-		col:          col,
-		databaseName: databaseName,
-		meta:         col.Meta(),
-		stmt:         stmt,
-		params:       params,
-		primaryTable: stmt.From.Name,
-		primaryAlias: stmt.From.Alias,
-		aggIndex:     make(map[string]string),
-		docColIdx:    -1,
+		col:           col,
+		databaseName:  databaseName,
+		sessionLookup: SessionParamLookupFromContext(ctx),
+		meta:          col.Meta(),
+		stmt:          stmt,
+		params:        params,
+		primaryTable:  stmt.From.Name,
+		primaryAlias:  stmt.From.Alias,
+		aggIndex:      make(map[string]string),
+		docColIdx:     -1,
 	}
 	if stmt.Unnest != nil {
 		c.unnestAlias = stmt.Unnest.Alias
@@ -172,16 +185,17 @@ func compileSelectWithDatabase(
 }
 
 type selectCompiler struct {
-	col          *collections.Collection
-	databaseName string
-	meta         collections.CollectionMeta
-	stmt         *SelectStmt
-	params       []ParamValue
-	primaryTable string
-	primaryAlias string
-	unnestAlias  string
-	joinTable    string
-	joinAlias    string
+	col           *collections.Collection
+	databaseName  string
+	sessionLookup func(string) (string, bool)
+	meta          collections.CollectionMeta
+	stmt          *SelectStmt
+	params        []ParamValue
+	primaryTable  string
+	primaryAlias  string
+	unnestAlias   string
+	joinTable     string
+	joinAlias     string
 
 	textSearch            *query.TextSearchSpec
 	vectorSearch          *query.VectorSearchSpec
@@ -1319,6 +1333,9 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				return nil, err
 			}
 			args[i] = qa
+		}
+		if qe, ok, err := lowerPGCatalogFunc(fn.Name, args, c.sessionLookup); ok {
+			return qe, err
 		}
 		return query.Call(fn.Name, args...), nil
 	}
