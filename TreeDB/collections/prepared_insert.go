@@ -521,6 +521,12 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, fmt.Errorf("%w: typed preparation exceeds request credit", ErrPreparedInsertResourceLimit)
 	}
 	var typedBatch *typedColumnAdapterPreparedBatch
+	typedBatchOwned := false
+	defer func() {
+		if !typedBatchOwned {
+			typedBatch.release()
+		}
+	}()
 	if columnStoreHasTypedColumnPartOwners(*cfg) {
 		typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
 		if err != nil {
@@ -606,6 +612,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		}
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
+	typedBatchOwned = true
 	return &PreparedInsertBatch{collection: c, meta: preparedInsertSchemaMeta(meta), ids: ids, documents: documents,
 		entries: entries, retained: retained, typedBatch: typedBatch, preparedTypedImage: preparedTypedImage, walPayload: walPayload, walDurability: walDurability,
 		prepareElapsed: time.Since(start), ownedBytes: ownedBytes, commitReserve: commitBudget.total,
@@ -687,6 +694,7 @@ func (p *PreparedInsertBatch) release() {
 	if len(p.retained.declaredValueSlabs) > 0 {
 		releaseColumnDeclaredValueSlabs(p.retained.declaredValueSlabs)
 	}
+	p.typedBatch.release()
 	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.preparedTypedImage, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil, nil
 	p.meta = CollectionMeta{}
 	p.collection = nil
