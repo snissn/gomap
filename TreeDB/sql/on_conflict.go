@@ -1,0 +1,939 @@
+package sql
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+type uniqueIndexTarget struct {
+	name    string
+	fields  []string
+	partial bool
+}
+
+type onConflictTarget struct {
+	matchPK          bool
+	uniqueIndexNames []string
+}
+
+func indexDefinitionFields(idx collections.IndexDefinition) []string {
+	if len(idx.Components) > 0 {
+		out := make([]string, 0, len(idx.Components))
+		for _, c := range idx.Components {
+			if c.Field != "" {
+				out = append(out, c.Field)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if idx.Field != "" {
+		return []string{idx.Field}
+	}
+	return nil
+}
+
+func sameColumnSetFold(a, b []string) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, s := range a {
+		seen[strings.ToLower(s)]++
+	}
+	for _, s := range b {
+		k := strings.ToLower(s)
+		if seen[k] == 0 {
+			return false
+		}
+		seen[k]--
+	}
+	return true
+}
+
+func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictClause) (onConflictTarget, error) {
+	if oc == nil {
+		return onConflictTarget{}, nil
+	}
+	var allUnique []uniqueIndexTarget
+	for _, idx := range meta.Indexes {
+		if !idx.Unique || idx.Name == "" {
+			continue
+		}
+		if fields := indexDefinitionFields(idx); len(fields) > 0 {
+			allUnique = append(allUnique, uniqueIndexTarget{
+				name:    idx.Name,
+				fields:  fields,
+				partial: idx.PartialFilter != nil,
+			})
+		}
+	}
+	if len(oc.TargetColumns) == 0 {
+		// ON CONFLICT DO NOTHING without target catches PK/_id and all unique indexes.
+		names := make([]string, len(allUnique))
+		for i, ui := range allUnique {
+			names[i] = ui.name
+		}
+		return onConflictTarget{
+			matchPK:          true,
+			uniqueIndexNames: names,
+		}, nil
+	}
+	if len(oc.TargetColumns) == 1 {
+		col := oc.TargetColumns[0]
+		if strings.EqualFold(col, "_id") {
+			return onConflictTarget{matchPK: true}, nil
+		}
+		if meta.Options.RowSchema != nil {
+			for _, c := range meta.Options.RowSchema.Columns {
+				if c.PrimaryKey && strings.EqualFold(c.Name, col) {
+					return onConflictTarget{matchPK: true}, nil
+				}
+			}
+		}
+	}
+	var matchedNames []string
+	for _, ui := range allUnique {
+		if ui.partial {
+			continue
+		}
+		if sameColumnSetFold(oc.TargetColumns, ui.fields) {
+			matchedNames = append(matchedNames, ui.name)
+		}
+	}
+	if len(matchedNames) > 0 {
+		return onConflictTarget{uniqueIndexNames: matchedNames}, nil
+	}
+	return onConflictTarget{}, fmt.Errorf("%w: (%s)", ErrInvalidOnConflictTarget, strings.Join(oc.TargetColumns, ", "))
+}
+
+func execInsertOnConflictAutocommit(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+) (int64, error) {
+	const maxConflictRetries = 64
+	// Track consecutive ErrUniqueIndexConflict retries where no targeted
+	// conflict was found so an untargeted secondary unique index violation
+	// fails promptly instead of burning all retries.
+	consecutiveUntargetedUnique := 0
+	for attempt := 0; attempt < maxConflictRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		tx, err := mgr.BeginTransaction()
+		if err != nil {
+			return 0, err
+		}
+		var stagedTemplateJSON map[string]map[string][]byte
+		n, target, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount)
+		if err != nil {
+			_ = tx.Abort()
+			return 0, err
+		}
+		err = tx.Commit(ctx)
+		if err == nil {
+			return n, nil
+		}
+		_ = tx.Abort()
+		retryable := errors.Is(err, collections.ErrTxnConflict)
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueIndexNames) > 0 {
+			// Concurrent autocommit inserts with different IDs racing on the
+			// same previously-absent targeted unique secondary index key surface
+			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
+			// snapshot so the loser observes the winner's committed row.
+			consecutiveUntargetedUnique++
+			if consecutiveUntargetedUnique <= 2 {
+				retryable = true
+			}
+		} else {
+			consecutiveUntargetedUnique = 0
+		}
+		if retryable {
+			if attempt+1 < maxConflictRetries {
+				backoff := time.Duration(1+attempt%8) * 500 * time.Microsecond
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return 0, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			continue
+		}
+		return 0, err
+	}
+	return 0, collections.ErrTxnConflict
+}
+
+func execInsertOnConflictInTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+) (int64, error) {
+	n, _, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
+	return n, err
+}
+
+func execInsertOnConflictInTxWithTarget(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+) (int64, onConflictTarget, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, onConflictTarget{}, err
+	}
+	meta, err := tx.Meta(stmt.Table)
+	if err != nil {
+		return 0, onConflictTarget{}, err
+	}
+	target, err := validateOnConflictTarget(meta, stmt.OnConflict)
+	if err != nil {
+		return 0, onConflictTarget{}, err
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return 0, target, err
+	}
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+
+	effectiveStmt := stmt
+	if len(stmt.Columns) == 0 {
+		schemaCols := DeclaredSchemaColumns(meta)
+		if len(schemaCols) == 0 {
+			return 0, target, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+		}
+		if selectColCount >= 0 && selectColCount > len(schemaCols) {
+			return 0, target, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
+		}
+		for _, row := range stmt.Rows {
+			if len(row) > len(schemaCols) {
+				return 0, target, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
+			}
+		}
+		copied := *stmt
+		copied.Columns = schemaCols
+		effectiveStmt = &copied
+	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
+		return 0, target, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
+	}
+	stmt = effectiveStmt
+
+	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
+	if err != nil {
+		return 0, target, err
+	}
+	if len(stmt.Rows) == 0 {
+		return 0, target, nil
+	}
+
+	var (
+		ids       [][]byte
+		docs      [][]byte
+		rawJSONs  [][]byte
+		rowValues [][]collections.RowValue
+	)
+	if meta.Options.RowSchema != nil {
+		if docColIdx >= 0 {
+			return 0, target, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+		}
+		ids, rowValues, err = prepareInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
+		if err != nil {
+			return 0, target, err
+		}
+		docs, rawJSONs, err = encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
+		if err != nil {
+			return 0, target, err
+		}
+	} else {
+		ids, docs, err = prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+		if err != nil {
+			return 0, target, err
+		}
+		if format == collections.DocumentFormatTemplateV1 {
+			rawJSONs = make([][]byte, len(docs))
+			for i, rawJSON := range docs {
+				rawJSONs[i] = rawJSON
+				var enc collections.TemplateV1Encoder
+				b, err := enc.EncodeDocumentJSON(rawJSON)
+				if err != nil {
+					return 0, target, err
+				}
+				docs[i] = b
+			}
+		}
+		for i := range ids {
+			if len(ids[i]) == 0 {
+				ids[i] = []byte(bson.NewObjectID().Hex())
+			}
+		}
+	}
+
+	// Undo log for atomic rollback of this statement if a mid-statement error occurs.
+	type undoEntry struct {
+		id          []byte
+		existed     bool
+		prevDoc     []byte
+		hadPrevRaw  bool
+		prevRawJSON []byte
+	}
+	var undoLog []undoEntry
+	rollbackStmt := func() {
+		for i := len(undoLog) - 1; i >= 0; i-- {
+			u := undoLog[i]
+			if u.existed {
+				_, _ = tx.Replace(stmt.Table, u.id, u.prevDoc)
+			} else {
+				_, _ = tx.Delete(stmt.Table, u.id)
+			}
+			if format == collections.DocumentFormatTemplateV1 {
+				if u.hadPrevRaw {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, u.id, u.prevRawJSON)
+				} else {
+					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, u.id)
+				}
+			}
+		}
+	}
+
+	// Track rows inserted or updated by this statement so ON CONFLICT DO UPDATE
+	// enforces PostgreSQL's SQLSTATE 21000 ("cannot affect row a second time").
+	affectedIDs := make(map[string]struct{}, len(ids))
+	var affected int64
+
+	for i := range ids {
+		if err := ctx.Err(); err != nil {
+			rollbackStmt()
+			return 0, target, err
+		}
+		proposedID := ids[i]
+		proposedDoc := docs[i]
+		var proposedRawJSON []byte
+		if len(rawJSONs) > i {
+			proposedRawJSON = rawJSONs[i]
+		}
+
+		// Extract proposed fields (needed for unique index probing and EXCLUDED.*).
+		var proposedFields map[string]query.Value
+		if meta.Options.RowSchema != nil {
+			proposedFields = rowSchemaValuesToFieldMap(meta.Options.RowSchema, rowValues[i], proposedID)
+		} else {
+			var fErr error
+			proposedFields, fErr = decodeDocToFieldMap(col, format, meta.Options.RowSchema, proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0, proposedID)
+			if fErr != nil {
+				rollbackStmt()
+				return 0, target, fErr
+			}
+		}
+
+		// 1. Detect conflict matching target.
+		var (
+			conflictID  []byte
+			existingDoc []byte
+			hasConflict bool
+		)
+		if target.matchPK {
+			cur, found, gErr := tx.GetInto(stmt.Table, proposedID, nil)
+			if gErr != nil {
+				rollbackStmt()
+				return 0, target, gErr
+			}
+			if found {
+				conflictID = proposedID
+				existingDoc = cur
+				hasConflict = true
+			}
+		}
+		if !hasConflict && len(target.uniqueIndexNames) > 0 {
+			cID, cDoc, cFound, uErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, proposedDoc, proposedRawJSON)
+			if uErr != nil {
+				rollbackStmt()
+				return 0, target, uErr
+			}
+			if cFound {
+				conflictID = cID
+				existingDoc = cDoc
+				hasConflict = true
+			}
+		}
+
+		if !hasConflict {
+			// No targeted conflict: perform normal insert (untargeted conflicts still fail with 23505).
+			if _, iErr := tx.Insert(stmt.Table, proposedID, proposedDoc); iErr != nil {
+				rollbackStmt()
+				return 0, target, iErr
+			}
+			undoLog = append(undoLog, undoEntry{
+				id:      append([]byte(nil), proposedID...),
+				existed: false,
+			})
+			if format == collections.DocumentFormatTemplateV1 && len(proposedRawJSON) > 0 {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, proposedID, proposedRawJSON)
+			}
+			affectedIDs[string(proposedID)] = struct{}{}
+			affected++
+			continue
+		}
+
+		// Conflict found.
+		if stmt.OnConflict.Action == OnConflictDoNothing {
+			continue
+		}
+
+		// ON CONFLICT DO UPDATE: reject affecting the same row twice in one statement.
+		if _, dup := affectedIDs[string(conflictID)]; dup {
+			rollbackStmt()
+			return 0, target, ErrOnConflictSecondUpdate
+		}
+
+		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
+		existingFields, dErr := decodeDocToFieldMap(col, format, meta.Options.RowSchema, existingDoc, stagedRaw, hasStagedRaw, conflictID)
+		if dErr != nil {
+			rollbackStmt()
+			return 0, target, dErr
+		}
+
+		evalTbl, evalRow := buildOnConflictEvalTable(stmt.Table, existingFields, proposedFields)
+		if stmt.OnConflict.Where != nil {
+			normWhere := normalizeOnConflictExpr(stmt.OnConflict.Where, stmt.Table)
+			ce, cErr := compileMemExpr(normWhere, evalTbl, params)
+			if cErr != nil {
+				rollbackStmt()
+				return 0, target, cErr
+			}
+			ok, bErr := ce.evalBool(evalRow)
+			if bErr != nil {
+				rollbackStmt()
+				return 0, target, bErr
+			}
+			if !ok {
+				// WHERE predicate did not match: skip update (0 rows affected).
+				continue
+			}
+		}
+
+		// Evaluate all SET assignments.
+		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
+		for aIdx, assign := range stmt.OnConflict.Assignments {
+			normVal := normalizeOnConflictExpr(assign.Value, stmt.Table)
+			ce, cErr := compileMemExpr(normVal, evalTbl, params)
+			if cErr != nil {
+				rollbackStmt()
+				return 0, target, cErr
+			}
+			v, eErr := ce.eval(evalRow)
+			if eErr != nil {
+				rollbackStmt()
+				return 0, target, eErr
+			}
+			if v.Kind == query.KindMissing {
+				v = query.NullValue()
+			}
+			evaluatedVals[aIdx] = v
+		}
+
+		var (
+			replDoc     []byte
+			replRawJSON []byte
+		)
+		if meta.Options.RowSchema != nil {
+			schema := meta.Options.RowSchema
+			updatedRow := make([]collections.RowValue, len(schema.Columns))
+			for cIdx, colDef := range schema.Columns {
+				curVal, ok := existingFields[colDef.Name]
+				if !ok {
+					curVal, ok = existingFields[strings.ToLower(colDef.Name)]
+				}
+				if !ok || curVal.Kind == query.KindMissing {
+					curVal = query.NullValue()
+				}
+				rv, rErr := queryValueToRowValue(curVal, colDef.Type)
+				if rErr != nil {
+					rollbackStmt()
+					return 0, target, rErr
+				}
+				updatedRow[cIdx] = rv
+			}
+			initialExistingRow := append([]collections.RowValue(nil), updatedRow...)
+			for aIdx, assign := range stmt.OnConflict.Assignments {
+				colIdx := -1
+				for cIdx, colDef := range schema.Columns {
+					if strings.EqualFold(colDef.Name, assign.Column) {
+						colIdx = cIdx
+						break
+					}
+				}
+				if colIdx < 0 {
+					rollbackStmt()
+					return 0, target, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
+				}
+				colDef := schema.Columns[colIdx]
+				var (
+					rv   collections.RowValue
+					rErr error
+				)
+				if colDef.Type == collections.RowColJSON {
+					if copied, ok := copyDirectJSONRowValue(assign.Value, stmt.Table, schema, initialExistingRow, rowValues[i]); ok {
+						if copied.IsNull && !colDef.Nullable {
+							rErr = fmt.Errorf("treedb/sql: column %q is NOT NULL", colDef.Name)
+						} else {
+							rv = copied
+						}
+					} else {
+						rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
+					}
+				} else {
+					rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
+				}
+				if rErr != nil {
+					rollbackStmt()
+					return 0, target, rErr
+				}
+				if colDef.PrimaryKey {
+					newID, idErr := rowValueToIDBytes(colDef, rv)
+					if idErr != nil {
+						rollbackStmt()
+						return 0, target, idErr
+					}
+					if !bytes.Equal(newID, conflictID) {
+						rollbackStmt()
+						return 0, target, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, colDef.Name)
+					}
+				}
+				updatedRow[colIdx] = rv
+			}
+			encDocs, encRawJSONs, encErr := encodeRowSchemaValuesForTx(schema, [][]collections.RowValue{updatedRow}, format)
+			if encErr != nil {
+				rollbackStmt()
+				return 0, target, encErr
+			}
+			replDoc = encDocs[0]
+			if len(encRawJSONs) > 0 {
+				replRawJSON = encRawJSONs[0]
+			}
+		} else {
+			ops := make([]compiledUpdateOp, 0, len(stmt.OnConflict.Assignments))
+			for aIdx, assign := range stmt.OnConflict.Assignments {
+				if strings.EqualFold(assign.Column, "_id") {
+					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
+						rollbackStmt()
+						return 0, target, fmt.Errorf("%w: updating _id in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL)
+					}
+					continue
+				}
+				ops = append(ops, compiledUpdateOp{
+					Path: assign.Column,
+					Kind: updateOpSet,
+					Val:  evaluatedVals[aIdx],
+				})
+			}
+			var patchedJSON []byte
+			var pErr error
+			replDoc, patchedJSON, _, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
+			if pErr != nil {
+				rollbackStmt()
+				return 0, target, pErr
+			}
+			if replDoc == nil {
+				replDoc = existingDoc
+			}
+			replRawJSON = patchedJSON
+		}
+
+		prevDocCopy := append([]byte(nil), existingDoc...)
+		if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
+			rollbackStmt()
+			return 0, target, rErr
+		}
+		undoLog = append(undoLog, undoEntry{
+			id:          append([]byte(nil), conflictID...),
+			existed:     true,
+			prevDoc:     prevDocCopy,
+			hadPrevRaw:  hasStagedRaw,
+			prevRawJSON: stagedRaw,
+		})
+		if format == collections.DocumentFormatTemplateV1 {
+			if len(replRawJSON) > 0 {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
+			} else {
+				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
+			}
+		}
+		affectedIDs[string(conflictID)] = struct{}{}
+		affected++
+	}
+
+	return affected, target, nil
+}
+
+func rowSchemaValuesToFieldMap(schema *collections.RowSchema, vals []collections.RowValue, id []byte) map[string]query.Value {
+	fields := make(map[string]query.Value, len(schema.Columns)+1)
+	fields["_id"] = query.StringValue(string(id))
+	for i, colDef := range schema.Columns {
+		if i < len(vals) {
+			fields[colDef.Name] = rowValueToQueryValue(colDef, vals[i])
+		} else {
+			fields[colDef.Name] = query.NullValue()
+		}
+	}
+	return fields
+}
+
+func decodeDocToFieldMap(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	schema *collections.RowSchema,
+	doc []byte,
+	stagedRawJSON []byte,
+	hasStagedRaw bool,
+	id []byte,
+) (map[string]query.Value, error) {
+	fields := map[string]query.Value{
+		"_id": query.StringValue(string(id)),
+	}
+	var rawJSON []byte
+	switch format {
+	case collections.DocumentFormatBSON:
+		var docD bson.D
+		if err := bson.Unmarshal(doc, &docD); err != nil {
+			return nil, err
+		}
+		for _, elem := range docD {
+			v, err := bsonAnyToQueryValue(elem.Value)
+			if err != nil {
+				return nil, err
+			}
+			fields[elem.Key] = v
+		}
+		return fields, nil
+	case collections.DocumentFormatTemplateV1:
+		if hasStagedRaw && len(stagedRawJSON) > 0 {
+			rawJSON = stagedRawJSON
+		} else {
+			mat, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = mat.Close() }()
+			rawJSON, err = mat.MaterializeJSONInto(nil, doc)
+			if err != nil {
+				return nil, err
+			}
+		}
+	default:
+		rawJSON = doc
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(rawJSON))
+	dec.UseNumber()
+	root, err := decodeOrderedJSONValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	if root.Kind == query.KindObject {
+		for i := 0; i+1 < len(root.Elems); i += 2 {
+			fields[string(root.Elems[i].Bytes)] = root.Elems[i+1]
+		}
+	}
+	// Restore base64-encoded BYTEA columns from materialized JSON back into raw
+	// query.KindBytes so RowSchema rebuilds and expressions preserve exact bytes.
+	if schema != nil {
+		for _, colDef := range schema.Columns {
+			if colDef.Type != collections.RowColBytes {
+				continue
+			}
+			v, ok := fields[colDef.Name]
+			if !ok {
+				continue
+			}
+			if v.Kind == query.KindString {
+				decoded, decErr := base64.StdEncoding.DecodeString(string(v.Bytes))
+				if decErr != nil {
+					return nil, fmt.Errorf("treedb/sql: decode base64 BYTEA column %q: %w", colDef.Name, decErr)
+				}
+				fields[colDef.Name] = query.BytesValue(decoded)
+			}
+		}
+	}
+	return fields, nil
+}
+
+func findUniqueIndexConflictInTx(
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	format collections.DocumentFormat,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	table string,
+	uniqueIndexNames []string,
+	proposedDoc []byte,
+	proposedRawJSON []byte,
+) ([]byte, []byte, bool, error) {
+	proposedKeys, err := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, proposedDoc, proposedRawJSON)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	keySets := make([]map[string]struct{}, len(proposedKeys))
+	hasAnyKey := false
+	for i, vals := range proposedKeys {
+		if len(vals) == 0 {
+			continue
+		}
+		hasAnyKey = true
+		set := make(map[string]struct{}, len(vals))
+		for _, v := range vals {
+			set[string(v)] = struct{}{}
+		}
+		keySets[i] = set
+	}
+	if !hasAnyKey {
+		return nil, nil, false, nil
+	}
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	var (
+		conflictID  []byte
+		conflictDoc []byte
+		found       bool
+		matBuf      []byte
+	)
+	_, err = tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		var existingRawJSON []byte
+		if format == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID); hasStaged && len(stagedRaw) > 0 {
+				existingRawJSON = stagedRaw
+			} else if mat != nil {
+				var mErr error
+				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], rec.Document)
+				if mErr != nil {
+					return false, mErr
+				}
+				existingRawJSON = matBuf
+			}
+		}
+		existingKeys, kErr := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, rec.Document, existingRawJSON)
+		if kErr != nil {
+			return false, kErr
+		}
+		for i, vals := range existingKeys {
+			set := keySets[i]
+			if len(set) == 0 || len(vals) == 0 {
+				continue
+			}
+			for _, v := range vals {
+				if _, hit := set[string(v)]; hit {
+					conflictID = append([]byte(nil), rec.ID...)
+					conflictDoc = append([]byte(nil), rec.Document...)
+					found = true
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return conflictID, conflictDoc, found, nil
+}
+
+func buildOnConflictEvalTable(table string, existing, excluded map[string]query.Value) (*memTable, []query.Value) {
+	lowerTable := strings.ToLower(table)
+	tbl := &memTable{
+		colIndex: make(map[string]int, (len(existing)+len(excluded))*3),
+		rootAliases: map[string]bool{
+			lowerTable: true,
+			"excluded": true,
+		},
+	}
+	var row []query.Value
+
+	addCol := func(name string, v query.Value, qualifiedOnly bool, prefix string) {
+		slot := len(tbl.columns)
+		tbl.columns = append(tbl.columns, name)
+		row = append(row, v)
+		lowName := strings.ToLower(name)
+		if !qualifiedOnly {
+			tbl.colIndex[name] = slot
+			tbl.colIndex[lowName] = slot
+		}
+		if prefix != "" {
+			tbl.colIndex[prefix+"."+name] = slot
+			tbl.colIndex[prefix+"."+lowName] = slot
+		}
+	}
+
+	for k, v := range existing {
+		addCol(k, v, false, lowerTable)
+	}
+	for k, v := range excluded {
+		addCol(k, v, true, "excluded")
+	}
+	return tbl, row
+}
+
+// normalizeOnConflictExpr rewrites case variations of EXCLUDED.<col> and
+// <TABLE>.<col> prefixes to lowercase ("excluded.<col>", "<table>.<col>") so
+// memTable.resolvePath matches them regardless of SQL identifier casing.
+func normalizeOnConflictExpr(e Expr, table string) Expr {
+	if e == nil {
+		return nil
+	}
+	lowerTable := strings.ToLower(table)
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) >= 2 {
+			if strings.EqualFold(n.Parts[0], "excluded") {
+				parts := make([]string, len(n.Parts))
+				parts[0] = "excluded"
+				parts[1] = strings.ToLower(n.Parts[1])
+				copy(parts[2:], n.Parts[2:])
+				return &IdentExpr{Parts: parts}
+			}
+			if strings.EqualFold(n.Parts[0], table) {
+				parts := make([]string, len(n.Parts))
+				parts[0] = lowerTable
+				parts[1] = strings.ToLower(n.Parts[1])
+				copy(parts[2:], n.Parts[2:])
+				return &IdentExpr{Parts: parts}
+			}
+		} else if len(n.Parts) == 1 {
+			return &IdentExpr{Parts: []string{strings.ToLower(n.Parts[0])}}
+		}
+		return n
+	case *BinaryExpr:
+		return &BinaryExpr{
+			Op:    n.Op,
+			Left:  normalizeOnConflictExpr(n.Left, table),
+			Right: normalizeOnConflictExpr(n.Right, table),
+		}
+	case *UnaryExpr:
+		return &UnaryExpr{
+			Op:    n.Op,
+			Child: normalizeOnConflictExpr(n.Child, table),
+		}
+	case *FuncExpr:
+		args := make([]Expr, len(n.Args))
+		for i, a := range n.Args {
+			args[i] = normalizeOnConflictExpr(a, table)
+		}
+		copied := *n
+		copied.Args = args
+		return &copied
+	case *CastExpr:
+		copied := *n
+		copied.Expr = normalizeOnConflictExpr(n.Expr, table)
+		return &copied
+	case *CaseExpr:
+		copied := *n
+		copied.Operand = normalizeOnConflictExpr(n.Operand, table)
+		copied.Else = normalizeOnConflictExpr(n.Else, table)
+		copied.Whens = make([]CaseWhen, len(n.Whens))
+		for i, w := range n.Whens {
+			copied.Whens[i] = CaseWhen{
+				Cond:   normalizeOnConflictExpr(w.Cond, table),
+				Result: normalizeOnConflictExpr(w.Result, table),
+			}
+		}
+		return &copied
+	case *InExpr:
+		copied := *n
+		copied.Child = normalizeOnConflictExpr(n.Child, table)
+		copied.List = make([]Expr, len(n.List))
+		for i, item := range n.List {
+			copied.List[i] = normalizeOnConflictExpr(item, table)
+		}
+		return &copied
+	case *BetweenExpr:
+		copied := *n
+		copied.Child = normalizeOnConflictExpr(n.Child, table)
+		copied.Low = normalizeOnConflictExpr(n.Low, table)
+		copied.High = normalizeOnConflictExpr(n.High, table)
+		return &copied
+	case *LikeExpr:
+		copied := *n
+		copied.Child = normalizeOnConflictExpr(n.Child, table)
+		copied.Pattern = normalizeOnConflictExpr(n.Pattern, table)
+		return &copied
+	case *JSONPathExpr:
+		copied := *n
+		copied.Target = normalizeOnConflictExpr(n.Target, table)
+		return &copied
+	case *ArrayExpr:
+		copied := *n
+		copied.Elements = make([]Expr, len(n.Elements))
+		for i, elem := range n.Elements {
+			copied.Elements[i] = normalizeOnConflictExpr(elem, table)
+		}
+		return &copied
+	case *SubscriptExpr:
+		copied := *n
+		copied.Target = normalizeOnConflictExpr(n.Target, table)
+		copied.Index = normalizeOnConflictExpr(n.Index, table)
+		return &copied
+	default:
+		return e
+	}
+}
+
+func copyDirectJSONRowValue(expr Expr, table string, schema *collections.RowSchema, existingRow, excludedRow []collections.RowValue) (collections.RowValue, bool) {
+	id, ok := expr.(*IdentExpr)
+	if !ok || len(id.Parts) == 0 || len(id.Parts) > 2 {
+		return collections.RowValue{}, false
+	}
+	var (
+		srcRow  []collections.RowValue
+		colName string
+	)
+	if len(id.Parts) == 2 {
+		if strings.EqualFold(id.Parts[0], "excluded") {
+			srcRow = excludedRow
+			colName = id.Parts[1]
+		} else if strings.EqualFold(id.Parts[0], table) {
+			srcRow = existingRow
+			colName = id.Parts[1]
+		} else {
+			return collections.RowValue{}, false
+		}
+	} else {
+		srcRow = existingRow
+		colName = id.Parts[0]
+	}
+	for i, c := range schema.Columns {
+		if c.Type == collections.RowColJSON && strings.EqualFold(c.Name, colName) && i < len(srcRow) {
+			return srcRow[i], true
+		}
+	}
+	return collections.RowValue{}, false
+}

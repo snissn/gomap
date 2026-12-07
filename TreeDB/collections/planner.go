@@ -2555,6 +2555,65 @@ func orderedIndexStateForDocument(document []byte, runtimes []indexRuntime, opts
 	return orderedIndexStateForDocumentWithArena(document, runtimes, opts, &encoder)
 }
 
+// ExtractIndexKeysForDocument computes the canonical encoded secondary index
+// values emitted by the selected indexes for doc using the exact same encoding
+// rules as insert/update unique-index enforcement (including value types,
+// compound components, multikey expansion, sparse/NULL rules, and partial
+// filters). For persisted template-v1 documents that reference collection
+// templates, callers may pass materialized JSON via rawJSON.
+func ExtractIndexKeysForDocument(meta CollectionMeta, indexNames []string, doc []byte, rawJSON []byte) ([][][]byte, error) {
+	if len(indexNames) == 0 {
+		return nil, nil
+	}
+	selected := make([]IndexDefinition, 0, len(indexNames))
+	for _, name := range indexNames {
+		for _, idx := range meta.Indexes {
+			if idx.Name == name {
+				selected = append(selected, idx)
+				break
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	opts, err := collectionPlannerOptions(meta)
+	if err != nil {
+		return nil, err
+	}
+	payload := doc
+	if len(rawJSON) > 0 && normalizedDocumentFormat(opts.documentFormat) == DocumentFormatTemplateV1 {
+		opts.documentFormat = DocumentFormatJSON
+		payload = rawJSON
+	}
+	planner := insertBatchPlanner{
+		collection: meta.Name,
+		indexes:    plannerIndexes(selected),
+		options:    opts,
+	}
+	runtimes, err := planner.indexRuntimes()
+	if err != nil {
+		return nil, err
+	}
+	state, err := orderedIndexStateForDocument(payload, runtimes, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][][]byte, len(runtimes))
+	for i := range runtimes {
+		vals := state.valuesAt(i)
+		if len(vals) == 0 {
+			continue
+		}
+		cloned := make([][]byte, len(vals))
+		for j, v := range vals {
+			cloned[j] = append([]byte(nil), v...)
+		}
+		out[i] = cloned
+	}
+	return out, nil
+}
+
 func orderedIndexStateForDocumentWithArena(document []byte, runtimes []indexRuntime, opts collectionOptions, encoder *indexEncodeArena) (orderedDocumentIndexState, error) {
 	if len(runtimes) == 0 {
 		return nil, nil

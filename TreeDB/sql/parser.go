@@ -1441,6 +1441,11 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			return nil, err
 		}
 		stmt.Select = sel
+		oc, err := p.parseOnConflictClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.OnConflict = oc
 		ret, err := p.parseReturningClause()
 		if err != nil {
 			return nil, err
@@ -1459,6 +1464,11 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			return nil, err
 		}
 		stmt.Select = sel
+		oc, err := p.parseOnConflictClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.OnConflict = oc
 		ret, err := p.parseReturningClause()
 		if err != nil {
 			return nil, err
@@ -1498,6 +1508,11 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		}
 		p.advance()
 	}
+	oc, err := p.parseOnConflictClause()
+	if err != nil {
+		return nil, err
+	}
+	stmt.OnConflict = oc
 	ret, err := p.parseReturningClause()
 	if err != nil {
 		return nil, err
@@ -1505,6 +1520,88 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	stmt.Returning = ret
 	stmt.NumParam = p.maxParamIdx
 	return stmt, nil
+}
+
+func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
+	if p.cur.Kind != TokOn {
+		return nil, nil
+	}
+	p.advance()
+	if !p.isIdentWord("CONFLICT") {
+		return nil, fmt.Errorf("%w: expected CONFLICT after ON at offset %d", ErrSyntax, p.cur.Pos)
+	}
+	p.advance()
+
+	clause := &OnConflictClause{}
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		for {
+			colIdent, err := p.parseIdentPath()
+			if err != nil {
+				return nil, err
+			}
+			clause.TargetColumns = append(clause.TargetColumns, colIdent.Path())
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+	}
+
+	if !p.isIdentWord("DO") {
+		return nil, fmt.Errorf("%w: expected DO in ON CONFLICT clause at offset %d", ErrSyntax, p.cur.Pos)
+	}
+	p.advance()
+
+	if p.isIdentWord("NOTHING") {
+		p.advance()
+		clause.Action = OnConflictDoNothing
+		return clause, nil
+	}
+	if p.cur.Kind == TokUpdate {
+		p.advance()
+		if len(clause.TargetColumns) == 0 {
+			return nil, fmt.Errorf("%w: ON CONFLICT DO UPDATE requires conflict target columns", ErrSyntax)
+		}
+		if _, err := p.expect(TokSet); err != nil {
+			return nil, err
+		}
+		clause.Action = OnConflictDoUpdate
+		for {
+			colIdent, err := p.parseIdentPath()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(TokEq); err != nil {
+				return nil, err
+			}
+			val, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			clause.Assignments = append(clause.Assignments, Assignment{
+				Column: colIdent.Path(),
+				Value:  val,
+			})
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+		if p.cur.Kind == TokWhere {
+			p.advance()
+			whereExpr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			clause.Where = whereExpr
+		}
+		return clause, nil
+	}
+	return nil, fmt.Errorf("%w: expected NOTHING or UPDATE after ON CONFLICT DO at offset %d", ErrSyntax, p.cur.Pos)
 }
 
 func (p *parser) parseUpdate() (*UpdateStmt, error) {

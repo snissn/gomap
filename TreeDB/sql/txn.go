@@ -1099,6 +1099,9 @@ func execInsertInTx(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if stmt.OnConflict != nil {
+		return execInsertOnConflictInTx(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
+	}
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
 		return 0, err
