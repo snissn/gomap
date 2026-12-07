@@ -1,0 +1,2 @@
+{"engine":"hybrid","groupby_p50_ms":0.6,"groupby_p95_ms":0.6,"groupby_route":"column_sidecar","load_rows_s":82218,"op":"multi_engine_hybrid","point_p50_us":32,"point_p95_us":62,"rows":64000}
+{"ann_p50_ms":0.1,"ann_p95_ms":0.1,"ann_route":"vector_filtered_ann","dim":128,"engine":"vector","load_rows_s":9697,"op":"multi_engine_vector","rows":4000}
