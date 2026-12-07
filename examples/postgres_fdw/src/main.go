@@ -56,10 +56,10 @@ var (
 	errSecondaryMismatch   = errors.New("secondary mismatch")
 	errBadIndexedKey       = errors.New("bad indexed key")
 
-	echoPayload    = bytes.Repeat([]byte{'a'}, 128)
-	secondaryValue = []byte{1}
-	helloBanner    = []byte("FDWTXN01")
-	faultFile      string
+	echoPayload        = bytes.Repeat([]byte{'a'}, 128)
+	secondaryValue     = []byte{1}
+	helloBanner        = []byte("FDWTXN01")
+	faultFile          string
 	counts             [256]atomic.Uint64
 	rpcRequestDeadline = 45 * time.Second
 )
@@ -918,7 +918,6 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 	le.PutUint32(out[at:], flags)
 	return out, terminal, nil
 }
-
 
 func (s *conn) isIdle() bool {
 	if s.active || s.cursorCount > 0 {
