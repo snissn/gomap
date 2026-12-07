@@ -598,6 +598,8 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	var err error
 	if p.cur.Kind == TokLParen {
 		sel, err = p.parseParenthesizedSelect(0)
+	} else if p.isIdentWord("TABLE") {
+		sel, err = p.parseTableShorthand()
 	} else {
 		sel, err = p.parseSelect()
 	}

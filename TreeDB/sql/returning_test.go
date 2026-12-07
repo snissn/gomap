@@ -521,3 +521,49 @@ func TestDMLDocumentInsertReturningConcurrentAtomicity(t *testing.T) {
 	close(stop)
 	updWG.Wait()
 }
+
+func TestDMLReturningMemoryLimitPreventsMutation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mgr, closeMgr := openNonWALBackendTestManager(t, dir)
+	defer closeMgr()
+
+	adminDB := tdbsql.OpenDB(mgr)
+	defer adminDB.Close()
+	limitedDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(128))
+	defer limitedDB.Close()
+
+	// 1. UPDATE ... RETURNING exceeding MaxMemoryBytes must NOT commit the update.
+	if _, err := adminDB.ExecContext(ctx, "CREATE TABLE upd_mem (id INT PRIMARY KEY, v TEXT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE upd_mem: %v", err)
+	}
+	if _, err := adminDB.ExecContext(ctx, "INSERT INTO upd_mem (id, v) VALUES (1, 'orig')"); err != nil {
+		t.Fatalf("INSERT seed: %v", err)
+	}
+	big := strings.Repeat("z", 256)
+	if _, err := limitedDB.QueryContext(ctx, "UPDATE upd_mem SET v = $1 WHERE id = 1 RETURNING *", big); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected query.ErrMemoryLimitExceeded on UPDATE RETURNING, got %v", err)
+	}
+	var gotV string
+	if err := adminDB.QueryRowContext(ctx, "SELECT v FROM upd_mem WHERE id = 1").Scan(&gotV); err != nil {
+		t.Fatalf("SELECT upd_mem: %v", err)
+	}
+	if gotV != "orig" {
+		t.Fatalf("UPDATE committed despite RETURNING memory limit error: got %q, want %q", gotV, "orig")
+	}
+
+	// 2. Document INSERT ... RETURNING exceeding MaxMemoryBytes must NOT commit the insert.
+	if _, err := adminDB.ExecContext(ctx, "CREATE TABLE doc_mem ENGINE = document"); err != nil {
+		t.Fatalf("CREATE TABLE doc_mem: %v", err)
+	}
+	if _, err := limitedDB.QueryContext(ctx, "INSERT INTO doc_mem (_id, body) VALUES ('d1', $1) RETURNING *", big); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected query.ErrMemoryLimitExceeded on document INSERT RETURNING, got %v", err)
+	}
+	var cnt int64
+	if err := adminDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM doc_mem").Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*) doc_mem: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("document INSERT committed despite RETURNING memory limit error: count=%d, want 0", cnt)
+	}
+}

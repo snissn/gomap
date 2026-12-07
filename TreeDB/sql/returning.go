@@ -589,6 +589,205 @@ func projectReturningMemTable(
 	return &memTableRows{cols: outCols, rows: projRows}, nil
 }
 
+func buildReturningMemTableFromRawDocs(
+	meta collections.CollectionMeta,
+	tableName string,
+	ids [][]byte,
+	docs [][]byte,
+	docFmt collections.DocumentFormat,
+	dbName string,
+	budget *memBudget,
+) (*memTable, error) {
+	decodeJSONFields := func(raw []byte) map[string]query.Value {
+		if len(raw) == 0 {
+			return nil
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		root, dErr := decodeOrderedJSONValue(dec)
+		if dErr != nil || root.Kind != query.KindObject {
+			return nil
+		}
+		fields := make(map[string]query.Value, len(root.Elems)/2)
+		for i := 0; i+1 < len(root.Elems); i += 2 {
+			fields[root.Elems[i].AsString()] = root.Elems[i+1]
+		}
+		return fields
+	}
+
+	schemaColNames := collectionDeclaredColumnNames(meta)
+	colSet := make(map[string]int)
+	cols := []string{"_id"}
+	colSet["_id"] = 0
+	for _, cn := range schemaColNames {
+		if _, ok := colSet[cn]; !ok {
+			colSet[cn] = len(cols)
+			cols = append(cols, cn)
+		}
+	}
+	if meta.Options.DeclaredColumns != nil {
+		for _, cn := range *meta.Options.DeclaredColumns {
+			if _, ok := colSet[cn]; !ok {
+				colSet[cn] = len(cols)
+				cols = append(cols, cn)
+			}
+		}
+	}
+
+	docFields := make([]map[string]query.Value, 0, len(ids))
+	docIDs := make([]string, 0, len(ids))
+	docPayloads := make([]query.Value, 0, len(ids))
+
+	for i, id := range ids {
+		var raw []byte
+		if i < len(docs) {
+			raw = docs[i]
+		}
+		var fields map[string]query.Value
+		var docVal query.Value
+		switch docFmt {
+		case collections.DocumentFormatBSON:
+			var doc bson.D
+			if len(raw) > 0 && bson.Unmarshal(raw, &doc) == nil && len(doc) > 0 {
+				fields = make(map[string]query.Value, len(doc))
+				for _, elem := range doc {
+					if qv, qErr := bsonAnyToQueryValue(elem.Value); qErr == nil {
+						fields[elem.Key] = qv
+					} else {
+						fields[elem.Key] = query.ValueFromAny(elem.Value)
+					}
+				}
+			}
+			if len(raw) > 0 {
+				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
+					docVal = query.BytesValue(extJSON)
+				} else {
+					docVal = query.NullValue()
+				}
+			} else {
+				docVal = query.NullValue()
+			}
+		default:
+			fields = decodeJSONFields(raw)
+			if len(raw) > 0 {
+				docVal = query.BytesValue(append([]byte(nil), raw...))
+			} else {
+				docVal = query.NullValue()
+			}
+		}
+		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
+		for k, v := range fields {
+			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
+			if _, ok := colSet[k]; !ok {
+				colSet[k] = len(cols)
+				cols = append(cols, k)
+			}
+		}
+		if err := budget.addBytes(docBytes); err != nil {
+			return nil, err
+		}
+		docIDs = append(docIDs, string(id))
+		docFields = append(docFields, fields)
+		docPayloads = append(docPayloads, docVal)
+	}
+
+	docColIdx, hasDoc := colSet["_doc"]
+	if !hasDoc {
+		docColIdx = len(cols)
+		cols = append(cols, "_doc")
+		colSet["_doc"] = docColIdx
+	}
+
+	tbl := newMemTable(cols)
+	tbl.databaseName = dbName
+	tbl.hidden = make([]bool, len(cols))
+	if len(schemaColNames) > 0 {
+		declared := make(map[string]bool, len(schemaColNames))
+		for _, cn := range schemaColNames {
+			declared[cn] = true
+		}
+		for i, c := range cols {
+			if !declared[c] {
+				tbl.hidden[i] = true
+			}
+		}
+	} else {
+		for i, c := range cols {
+			if c != "_id" && c != "_doc" {
+				tbl.hidden[i] = true
+			}
+		}
+	}
+	registerReturningTableAliases(tbl, tableName)
+
+	tbl.rows = make([][]query.Value, 0, len(docIDs))
+	for i, idStr := range docIDs {
+		row := make([]query.Value, len(cols))
+		for j := range row {
+			row[j] = query.NullValue()
+		}
+		row[0] = query.StringValue(idStr)
+		for k, v := range docFields[i] {
+			if k == "_id" || k == "_doc" {
+				continue
+			}
+			if idx, ok := colSet[k]; ok {
+				row[idx] = v
+			}
+		}
+		if docColIdx >= 0 && docColIdx < len(row) && i < len(docPayloads) {
+			row[docColIdx] = docPayloads[i]
+		}
+		if err := budget.addValues(row); err != nil {
+			return nil, err
+		}
+		tbl.rows = append(tbl.rows, row)
+	}
+	return tbl, nil
+}
+
+func preflightUpdateReturningBudget(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tableName string,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+	items []SelectItem,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	preflightBudget := newMemBudget(qOpts)
+	for _, id := range ids {
+		if err := preflightBudget.addBytes(int64(len(id)) + 24); err != nil {
+			return err
+		}
+	}
+	pre, err := loadReturningMemTableByIDs(ctx, col, mgr, tableName, ids, qOpts, preflightBudget)
+	if err != nil {
+		return err
+	}
+	// Apply SET/UNSET value updates to staged rows so enlarged post-update values
+	// are accounted for in the memory budget and runtime projection before committing.
+	for _, row := range pre.rows {
+		for _, op := range ops {
+			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
+				switch op.Kind {
+				case updateOpSet:
+					row[slot] = op.Val
+				case updateOpUnset:
+					row[slot] = query.NullValue()
+				}
+			}
+		}
+	}
+	_, err = projectReturningMemTable(pre, items, params, preflightBudget)
+	return err
+}
+
 func execInsertReturning(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -698,6 +897,22 @@ func execInsertReturning(
 	if err != nil {
 		return nil, err
 	}
+	// Stage and budget RETURNING projection from the prepared documents BEFORE
+	// committing writes so memory-limit or runtime projection failures never
+	// leave partial or committed inserts behind.
+	rawFmt := format
+	if rawFmt == collections.DocumentFormatTemplateV1 {
+		rawFmt = collections.DocumentFormatJSON
+	}
+	src, err := buildReturningMemTableFromRawDocs(meta, stmt.Table, ids, docs, rawFmt, DatabaseNameFromContext(ctx), budget)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
+	if err != nil {
+		return nil, err
+	}
+
 	if format == collections.DocumentFormatTemplateV1 {
 		var enc collections.TemplateV1Encoder
 		encoded := make([][]byte, len(docs))
@@ -716,12 +931,7 @@ func execInsertReturning(
 			return nil, err
 		}
 	}
-
-	src, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, ids, qOpts, budget)
-	if err != nil {
-		return nil, err
-	}
-	return projectReturningMemTable(src, stmt.Returning, params, budget)
+	return rows, nil
 }
 
 func applyUpdateChunkReturningIDs(
@@ -918,6 +1128,9 @@ func execUpdateReturning(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return nil, stats, err
 	} else if ok {
+		if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, [][]byte{pointID}, ops, stmt.Returning, params, qOpts); err != nil {
+			return nil, stats, err
+		}
 		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
 		stats.add(st)
 		if err != nil {
@@ -937,6 +1150,9 @@ func execUpdateReturning(
 
 	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
 	if err != nil {
+		return nil, stats, err
+	}
+	if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, ids, ops, stmt.Returning, params, qOpts); err != nil {
 		return nil, stats, err
 	}
 	var allMatched [][]byte

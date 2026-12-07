@@ -617,4 +617,13 @@ func TestTableShorthandInSubqueries(t *testing.T) {
 	if rows2.Next() {
 		t.Fatalf("expected only 1 row from LIMIT 1")
 	}
+
+	// WITH cte AS (...) TABLE cte
+	var cteID int64
+	if err := db.QueryRowContext(ctx, "WITH x AS (SELECT 1 AS id) TABLE x").Scan(&cteID); err != nil {
+		t.Fatalf("WITH x AS (SELECT 1 AS id) TABLE x: %v", err)
+	}
+	if cteID != 1 {
+		t.Fatalf("WITH ... TABLE x got %d, want 1", cteID)
+	}
 }
