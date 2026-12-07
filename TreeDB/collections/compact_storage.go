@@ -402,11 +402,12 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 	stats.RemoteImmutableSkippedSegments = gcDry.RemoteImmutableSkippedSegments
 	stats.RemoteImmutableSkippedBytes = gcDry.RemoteImmutableSkippedBytes
 
-	evacuateUnknown := !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0 && summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
+	allowEvacuateUnknown := summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
+	evacuateUnknown := allowEvacuateUnknown && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0
 	if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) || evacuateUnknown {
 		rwDry, err := c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
 			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{DryRun: true},
-			evacuateUnknownSegments:   evacuateUnknown,
+			evacuateUnknownSegments:   allowEvacuateUnknown,
 		})
 		if err != nil {
 			return stats, err
@@ -543,14 +544,15 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 	if err != nil {
 		return stats, err
 	}
-	evacuateUnknown := !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0 && summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
+	allowEvacuateUnknown := summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled()
+	evacuateUnknown := allowEvacuateUnknown && !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0
 	if (gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0) || evacuateUnknown {
 		rwDry, err := c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
 			ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{
 				DryRun:        true,
 				CandidateRefs: allSuperseded,
 			},
-			evacuateUnknownSegments: evacuateUnknown,
+			evacuateUnknownSegments: allowEvacuateUnknown,
 		})
 		if err != nil {
 			return stats, err
@@ -566,7 +568,7 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 				ColumnAssetRewriteOptions: ColumnAssetRewriteOptions{
 					CandidateRefs: allSuperseded,
 				},
-				evacuateUnknownSegments: evacuateUnknown,
+				evacuateUnknownSegments: allowEvacuateUnknown,
 			})
 			if err != nil {
 				return stats, err
