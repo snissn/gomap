@@ -2188,3 +2188,86 @@ func TestTwoPCShardParticipant_FencesAfterPartialWriteRollbackFailure(t *testing
 		t.Fatal("expected fenced participant to reject subsequent Abort")
 	}
 }
+
+func TestTwoPCShardParticipant_SyncFailureRetainsPrepareAndReopenCleansLocks(t *testing.T) {
+	ctx := context.Background()
+	prepLog := filepath.Join(t.TempDir(), "part-sync-ambig.jsonl")
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.syncprep",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p1, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p1: %v", err)
+	}
+
+	var syncFail atomic.Bool
+	syncFail.Store(true)
+	p1.syncFn = func(f *os.File) error {
+		if syncFail.Load() {
+			return syscall.EIO
+		}
+		return f.Sync()
+	}
+
+	write := []Shard2PCWrite{{
+		Collection: "app.syncprep",
+		DocumentID: []byte("k1"),
+		Document:   []byte(`{"_id":"k1","v":1}`),
+		Op:         Shard2PCWriteInsert,
+	}}
+	// 1. Initial Prepare writes full line, then Sync fails -> ErrCommitAmbiguous,
+	//    state & locks retained with syncPending=true.
+	if _, err := p1.Prepare(ctx, "txn-sync-prep", 1, write); !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("Prepare with failing sync: got %v, want ErrCommitAmbiguous", err)
+	}
+	if p1.PreparedCount() != 1 || p1.LockedKeyCount() != 1 {
+		t.Fatalf("expected 1 prepared/lock retained after sync failure, got %d/%d", p1.PreparedCount(), p1.LockedKeyCount())
+	}
+
+	// 2. Retry while Sync still fails -> re-syncs without appending a duplicate line and still fails!
+	if _, err := p1.Prepare(ctx, "txn-sync-prep", 1, write); !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("Prepare retry while sync still failing: got %v, want ErrCommitAmbiguous", err)
+	}
+
+	// 3. Heal sync -> retry succeeds and returns the receipt cleanly.
+	syncFail.Store(false)
+	rcpt, err := p1.Prepare(ctx, "txn-sync-prep", 1, write)
+	if err != nil {
+		t.Fatalf("Prepare retry after sync healed: %v", err)
+	}
+	if err := p1.Close(); err != nil {
+		t.Fatalf("Close p1: %v", err)
+	}
+
+	// 4. Reopen from disk, commit, and verify zero locks & ordinary mutations unblocked.
+	p2, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	if err := p2.Commit(ctx, "txn-sync-prep", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit on reopened participant: %v", err)
+	}
+	if p2.PreparedCount() != 0 || p2.LockedKeyCount() != 0 {
+		t.Fatalf("expected 0 prepared/locks after commit, got %d/%d", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+	release, err := p2.AcquireOrdinaryMutationGuard("app.syncprep", nil)
+	if err != nil {
+		t.Fatalf("AcquireOrdinaryMutationGuard should not be blocked after commit: %v", err)
+	}
+	release()
+}

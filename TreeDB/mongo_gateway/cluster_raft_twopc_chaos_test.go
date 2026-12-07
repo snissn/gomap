@@ -1682,3 +1682,140 @@ func TestRaftMultiShard_OrdinaryMutationGuardHeldAfterCallerCancelUntilRaftSettl
 		t.Fatalf("Abort txn-after-settle (token=%d): %v", rcpt.CommitToken, err)
 	}
 }
+
+func TestRaftMultiShard2PC_RestartAfterPartialPhase2AndCatalogAdvanceConverges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	dir := t.TempDir()
+	coordLog := filepath.Join(dir, "coord-restart-catver.jsonl")
+	prepLog := filepath.Join(dir, "part-a-catver.jsonl")
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupA.waitForLeader(t, ctx, "")
+
+	// Part A: Verify constructor rejects a replica with Submitter != nil and AppliedIdempotencyGuard == nil.
+	badReplica := *groupA.shardGroup.Replicas[0]
+	badReplica.AppliedIdempotencyGuard = nil
+	if _, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{{
+			GroupID:  "shard-bad",
+			Replicas: []*RaftShardReplica{&badReplica},
+		}},
+	}); err == nil {
+		t.Fatal("expected NewRaftMultiShardClusterSubmitter to reject replica missing AppliedIdempotencyGuard")
+	}
+
+	// Part B: Partial Phase-2 commit (op 0 succeeds, op 1 fails), intervening DDL
+	// advances catalog version, restart adapter & participant from disk, and verify
+	// reaper converges Phase-2 commit cleanly with identical command digest!
+	groupA.shardGroup.PrepareLogPath = prepLog
+	store1, err := raftcluster.OpenTwoPCCoordinatorStore(coordLog)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore store1: %v", err)
+	}
+	sub1, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups:           []*RaftShardGroup{groupA.shardGroup},
+		Routes:           map[string]string{"app.catver": "shard-a"},
+		CoordinatorStore: store1,
+	})
+	if err != nil {
+		_ = store1.Close()
+		t.Fatalf("NewRaftMultiShardClusterSubmitter sub1: %v", err)
+	}
+
+	leaderA, termA, err := groupA.shardGroup.ResolveLeader(ctx)
+	if err != nil {
+		t.Fatalf("ResolveLeader: %v", err)
+	}
+	if err := submitRaftCreateCollection(ctx, leaderA, "app.catver", []byte("idem-create-catver")); err != nil {
+		t.Fatalf("submitRaftCreateCollection: %v", err)
+	}
+
+	raw1, _ := bson.Marshal(bson.D{{Key: "_id", Value: "cv-1"}, {Key: "v", Value: int32(1)}})
+	id1, doc1, err := prepareInsertDocument(raw1, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument 1: %v", err)
+	}
+	raw2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "cv-2"}, {Key: "v", Value: int32(2)}})
+	id2, doc2, err := prepareInsertDocument(raw2, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument 2: %v", err)
+	}
+
+	rcpt, err := sub1.PrepareShardTransaction(ctx, "txn-catver-restart", "shard-a", termA, []ClusterTxnWrite{
+		{Collection: "app.catver", DocumentID: id1, Document: doc1, Op: ClusterTxnWriteInsert},
+		{Collection: "app.catver", DocumentID: id2, Document: doc2, Op: ClusterTxnWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("PrepareShardTransaction: %v", err)
+	}
+	if err := sub1.RecordCoordinatorDecision(ctx, "txn-catver-restart", DecisionCommit, []ShardParticipant{{
+		GroupID:     "shard-a",
+		Term:        rcpt.Term,
+		PrepareLSN:  rcpt.PrepareLSN,
+		CommitToken: rcpt.CommitToken,
+	}}); err != nil {
+		t.Fatalf("RecordCoordinatorDecision: %v", err)
+	}
+
+	// Inject failure on write index 1 so op 0 commits at V0 while op 1 fails.
+	sub1.beforeShardWriteHook = func(groupID, txnID string, writeIdx int) error {
+		if writeIdx == 1 {
+			return errors.New("injected partial phase-2 failure before op 1")
+		}
+		return nil
+	}
+	if err := sub1.CommitShardTransaction(ctx, "txn-catver-restart", "shard-a", rcpt.CommitToken); err == nil {
+		t.Fatal("expected partial Phase-2 commit to fail on op 1")
+	}
+
+	// Advance the shard's catalog version via an intervening DDL before restart!
+	if err := submitRaftCreateCollection(ctx, leaderA, "app.intervening_ddl", []byte("idem-intervening-ddl")); err != nil {
+		t.Fatalf("intervening DDL: %v", err)
+	}
+
+	// Simulate coordinator + adapter + participant restart from disk (fresh empty idemCatVerCache).
+	if err := sub1.Close(); err != nil {
+		t.Fatalf("Close sub1: %v", err)
+	}
+	if err := store1.Close(); err != nil {
+		t.Fatalf("Close store1: %v", err)
+	}
+	groupA.shardGroup.Participant = nil
+
+	store2, err := raftcluster.OpenTwoPCCoordinatorStore(coordLog)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore store2: %v", err)
+	}
+	defer func() { _ = store2.Close() }()
+
+	sub2, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups:           []*RaftShardGroup{groupA.shardGroup},
+		Routes:           map[string]string{"app.catver": "shard-a"},
+		CoordinatorStore: store2,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter sub2: %v", err)
+	}
+	defer func() { _ = sub2.Close() }()
+
+	reaper, err := raftcluster.NewTwoPCRecoveryReaper(raftcluster.TwoPCRecoveryReaperOptions{
+		Store:  store2,
+		Driver: sub2,
+	})
+	if err != nil {
+		t.Fatalf("NewTwoPCRecoveryReaper: %v", err)
+	}
+	if resolved := reaper.RunOnce(ctx); resolved != 1 {
+		t.Fatalf("reaper RunOnce resolved=%d, want 1", resolved)
+	}
+
+	// Both documents MUST now be durably committed and readable!
+	if _, found, err := sub2.GetShardDocument(ctx, "shard-a", "app.catver", id1); err != nil || !found {
+		t.Fatalf("expected cv-1 committed after restart convergence, found=%v err=%v", found, err)
+	}
+	if _, found, err := sub2.GetShardDocument(ctx, "shard-a", "app.catver", id2); err != nil || !found {
+		t.Fatalf("expected cv-2 committed after restart convergence, found=%v err=%v", found, err)
+	}
+}

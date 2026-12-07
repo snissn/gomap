@@ -182,6 +182,12 @@ func NewRaftMultiShardClusterSubmitter(opts RaftMultiShardClusterSubmitterOption
 			cleanupOwned()
 			return nil, fmt.Errorf("mongogateway: duplicate RaftShardGroup %q", g.GroupID)
 		}
+		for _, replica := range g.Replicas {
+			if replica != nil && replica.Submitter != nil && replica.AppliedIdempotencyGuard == nil {
+				cleanupOwned()
+				return nil, fmt.Errorf("mongogateway: RaftShardGroup %q replica %q requires AppliedIdempotencyGuard for durable Phase-2 recovery", g.GroupID, replica.NodeID)
+			}
+		}
 		if g.Participant == nil {
 			groupRef := g
 			partOpts := raftcluster.Shard2PCParticipantOptions{
@@ -686,16 +692,22 @@ func (s *RaftMultiShardClusterSubmitter) PrepareShardTransaction(ctx context.Con
 		return ShardPrepareReceipt{}, err
 	}
 
+	prepCatVer, err := leaderCatalogVersion(ctx, leader)
+	if err != nil {
+		return ShardPrepareReceipt{}, err
+	}
 	converted := make([]raftcluster.Shard2PCWrite, len(writes))
 	for i, w := range writes {
 		converted[i] = raftcluster.Shard2PCWrite{
-			Collection:           w.Collection,
-			DocumentID:           w.DocumentID,
-			Document:             w.Document,
-			Op:                   toRaftShard2PCWriteOp(w.Op),
-			HasExpectedPrev:      w.HasExpectedPrev,
-			ExpectedPrevFound:    w.ExpectedPrevFound,
-			ExpectedPrevDocument: w.ExpectedPrevDocument,
+			Collection:                w.Collection,
+			DocumentID:                w.DocumentID,
+			Document:                  w.Document,
+			Op:                        toRaftShard2PCWriteOp(w.Op),
+			HasExpectedPrev:           w.HasExpectedPrev,
+			ExpectedPrevFound:         w.ExpectedPrevFound,
+			ExpectedPrevDocument:      w.ExpectedPrevDocument,
+			ExpectedCatalogVersion:    prepCatVer,
+			HasExpectedCatalogVersion: true,
 		}
 	}
 
@@ -961,18 +973,26 @@ func submitRaftCreateCollection(ctx context.Context, leader *RaftShardReplica, c
 	return raftcluster.ErrCatalogVersionMismatch
 }
 
-func (s *RaftMultiShardClusterSubmitter) resolveIdempotentCatalogVersion(ctx context.Context, leader *RaftShardReplica, idemKey []byte) (uint64, raftentry.CommandDigestV1, bool, error) {
+func (s *RaftMultiShardClusterSubmitter) resolveIdempotentCatalogVersion(ctx context.Context, leader *RaftShardReplica, idemKey []byte, w raftcluster.Shard2PCWrite, attempt int) (uint64, raftentry.CommandDigestV1, bool, error) {
 	if leader.AppliedIdempotencyGuard != nil {
 		origVer, origDigest, applied, err := leader.AppliedIdempotencyGuard(ctx, idemKey)
-		if err == nil && applied {
+		if err != nil {
+			return 0, raftentry.CommandDigestV1{}, false, err
+		}
+		if applied {
 			return origVer, origDigest, true, nil
 		}
 	}
-	s.convMu.Lock()
-	cachedVer, cached := s.idemCatVerCache[string(idemKey)]
-	s.convMu.Unlock()
-	if cached {
-		return cachedVer, raftentry.CommandDigestV1{}, false, nil
+	if attempt == 0 {
+		s.convMu.Lock()
+		cachedVer, cached := s.idemCatVerCache[string(idemKey)]
+		s.convMu.Unlock()
+		if cached {
+			return cachedVer, raftentry.CommandDigestV1{}, false, nil
+		}
+		if w.HasExpectedCatalogVersion {
+			return w.ExpectedCatalogVersion, raftentry.CommandDigestV1{}, false, nil
+		}
 	}
 	v, err := leaderCatalogVersion(ctx, leader)
 	return v, raftentry.CommandDigestV1{}, false, err
@@ -994,7 +1014,7 @@ func (s *RaftMultiShardClusterSubmitter) submitRaftShard2PCWrite(ctx context.Con
 	}
 
 	for attempt := 0; attempt < 4; attempt++ {
-		catVer, origDigest, alreadyApplied, err := s.resolveIdempotentCatalogVersion(ctx, leader, idemKey)
+		catVer, origDigest, alreadyApplied, err := s.resolveIdempotentCatalogVersion(ctx, leader, idemKey, w, attempt)
 		if err != nil {
 			return err
 		}
