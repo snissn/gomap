@@ -19,11 +19,18 @@ import (
 
 var errColumnAssetRewritePublishPreflightFailed = errors.New("collections: column asset rewrite publish preflight failed")
 
-// ColumnAssetRewriteOptions controls M15C mixed-segment rewrite/remap.
+// ColumnAssetRewriteOptions controls M15C segment rewrite/remap.
 type ColumnAssetRewriteOptions struct {
 	DryRun bool
 	// Detailed keeps detailed ref and segment entries in the returned plan.
-	Detailed           bool
+	Detailed bool
+	// ForceRewriteAll selects all complete protected and mixed local manifest
+	// segments for rewrite into a fresh segment even when they contain no
+	// reclaimable bytes. Segments protected by non-manifest pins or
+	// whole-segment quarantine remain excluded and are reported in
+	// SegmentsSkipped / RefsSkipped; callers retiring an encryption key should
+	// verify RefsSkipped == 0 before retiring the old key.
+	ForceRewriteAll    bool
 	CandidateRefs      []ColumnAssetRef
 	PendingRefs        []ColumnAssetRef
 	PreparedRefs       []ColumnAssetRef
@@ -57,9 +64,11 @@ type ColumnAssetRewriteStats struct {
 
 	SegmentsEligible  int
 	SegmentsRewritten int
+	SegmentsSkipped   int
 	SegmentsRetained  int
 	RefsEligible      int
 	RefsRemapped      int
+	RefsSkipped       int
 	RefsRetained      int
 	BytesEligible     int64
 	// BytesCopied is committed copied bytes for destructive rewrites. Dry-run
@@ -79,9 +88,11 @@ type ColumnAssetRewriteStats struct {
 }
 
 // ColumnAssetRewrite copies protected manifest refs out of complete mixed
-// segments and remaps the column manifest to the copied refs. It never rewrites
-// logical rows and never deletes the old mixed segment; M15B GC can reclaim the
-// old segment once callers present the superseded refs as reclaimable candidates.
+// segments (or all complete protected and mixed local segments when
+// ForceRewriteAll is set) and remaps the column manifest to the copied refs. It
+// never rewrites logical rows and never deletes the old segments; M15B GC can
+// reclaim the old segments once callers present SupersededRefs as reclaimable
+// candidates.
 func (c *Collection) ColumnAssetRewrite(ctx context.Context, opts ColumnAssetRewriteOptions) (ColumnAssetRewriteStats, error) {
 	return c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
 		ColumnAssetRewriteOptions: opts,
@@ -175,8 +186,25 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
 	}
-	segments := columnAssetRewriteEligibleSegmentsWithOptions(namespace.SegmentDir, plan, sourceMasks, opts.evacuateUnknownSegments)
+	segments := columnAssetRewriteEligibleSegmentsWithMode(namespace.SegmentDir, plan, sourceMasks, opts.evacuateUnknownSegments, opts.ForceRewriteAll, planOpts.QuarantineSegments)
 	refs := columnAssetRewriteEligibleRefs(plan, sourceMasks, segments)
+	if opts.ForceRewriteAll {
+		skippedSegments := make(map[uint32]struct{})
+		for ref, sourceMask := range sourceMasks {
+			if !columnAssetRewriteSourceMaskIncludesManifest(sourceMask) {
+				continue
+			}
+			if !columnAssetReachabilityRefCanContributeRange(ref, plan.Namespace) {
+				continue
+			}
+			if _, ok := segments[ref.FileID]; ok {
+				continue
+			}
+			stats.RefsSkipped++
+			skippedSegments[ref.FileID] = struct{}{}
+		}
+		stats.SegmentsSkipped = len(skippedSegments)
+	}
 	for _, entry := range segments {
 		stats.SegmentsEligible++
 		stats.BytesEligible += entry.ProtectedBytes
@@ -187,9 +215,13 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.BytesReclaimable += reclaimable
 	}
 	stats.RefsEligible = len(refs)
+	encryptedRoot := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
 	var bytesToCopy int64
 	for _, ref := range refs {
 		bytesToCopy += ref.Length
+		if encryptedRoot && !columnAssetIsEncryptedOnDisk(c.db.ColumnAssetRootDir(), ref) {
+			bytesToCopy += columnAssetEncryptedOverhead
+		}
 	}
 	if opts.DryRun {
 		stats.BytesCopied = bytesToCopy
@@ -326,7 +358,11 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		return stats, unexpectedOrderedRootCountError(state.meta.Name, 1, len(rootIDs))
 	}
 
-	stats.SegmentsRewritten = stats.SegmentsEligible
+	rewrittenSegments := make(map[uint32]struct{}, len(segments))
+	for _, oldRef := range remap.oldRefs {
+		rewrittenSegments[oldRef.FileID] = struct{}{}
+	}
+	stats.SegmentsRewritten = len(rewrittenSegments)
 	stats.RefsRemapped = len(remap.oldRefs)
 	for _, ref := range remap.newRefs {
 		stats.BytesCopied += ref.Length
@@ -1019,19 +1055,35 @@ func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta,
 }
 
 func columnAssetRewriteEligibleSegments(segmentDir string, plan ColumnAssetReachabilityPlan, sourceMasks map[ColumnAssetRef]columnAssetReachabilitySourceMask) map[uint32]ColumnAssetReachabilitySegmentEntry {
-	return columnAssetRewriteEligibleSegmentsWithOptions(segmentDir, plan, sourceMasks, false)
+	return columnAssetRewriteEligibleSegmentsWithMode(segmentDir, plan, sourceMasks, false, false, nil)
 }
 
 func columnAssetRewriteEligibleSegmentsWithOptions(segmentDir string, plan ColumnAssetReachabilityPlan, sourceMasks map[ColumnAssetRef]columnAssetReachabilitySourceMask, evacuateUnknown bool) map[uint32]ColumnAssetReachabilitySegmentEntry {
+	return columnAssetRewriteEligibleSegmentsWithMode(segmentDir, plan, sourceMasks, evacuateUnknown, false, nil)
+}
+
+func columnAssetRewriteEligibleSegmentsWithMode(segmentDir string, plan ColumnAssetReachabilityPlan, sourceMasks map[ColumnAssetRef]columnAssetReachabilitySourceMask, evacuateUnknown, forceRewriteAll bool, quarantineSegments []ColumnAssetQuarantineSegment) map[uint32]ColumnAssetReachabilitySegmentEntry {
 	capHint := plan.Segments.Mixed
 	if evacuateUnknown {
 		capHint += plan.Segments.Unknown
 	}
+	if forceRewriteAll {
+		capHint += plan.Segments.Protected
+	}
 	eligible := make(map[uint32]ColumnAssetReachabilitySegmentEntry, capHint)
 	for _, entry := range plan.SegmentEntries {
-		if columnAssetRewriteSegmentEligibleWithOptions(segmentDir, entry, evacuateUnknown) {
+		if columnAssetRewriteSegmentEligibleWithMode(segmentDir, entry, evacuateUnknown, forceRewriteAll) {
 			eligible[entry.FileID] = entry
 		}
+	}
+	for _, seg := range quarantineSegments {
+		if seg.FileID == 0 {
+			continue
+		}
+		if seg.Namespace != "" && seg.Namespace != plan.Namespace {
+			continue
+		}
+		delete(eligible, seg.FileID)
 	}
 	for ref, sourceMask := range sourceMasks {
 		if !columnAssetRewriteSourceMaskIsProtectedNonManifest(sourceMask) {
@@ -1079,10 +1131,14 @@ func columnAssetRewriteEligibleRefs(plan ColumnAssetReachabilityPlan, sourceMask
 }
 
 func columnAssetRewriteSegmentEligible(segmentDir string, entry ColumnAssetReachabilitySegmentEntry) bool {
-	return columnAssetRewriteSegmentEligibleWithOptions(segmentDir, entry, false)
+	return columnAssetRewriteSegmentEligibleWithMode(segmentDir, entry, false, false)
 }
 
 func columnAssetRewriteSegmentEligibleWithOptions(segmentDir string, entry ColumnAssetReachabilitySegmentEntry, evacuateUnknown bool) bool {
+	return columnAssetRewriteSegmentEligibleWithMode(segmentDir, entry, evacuateUnknown, false)
+}
+
+func columnAssetRewriteSegmentEligibleWithMode(segmentDir string, entry ColumnAssetReachabilitySegmentEntry, evacuateUnknown, forceRewriteAll bool) bool {
 	if entry.FileID == 0 ||
 		entry.Path == "" ||
 		entry.Bytes <= 0 ||
@@ -1093,6 +1149,10 @@ func columnAssetRewriteSegmentEligibleWithOptions(segmentDir string, entry Colum
 	switch entry.Status {
 	case ColumnAssetReachabilitySegmentMixed:
 		if entry.ReclaimableBytes <= 0 || entry.UnknownBytes != 0 {
+			return false
+		}
+	case ColumnAssetReachabilitySegmentProtected:
+		if !forceRewriteAll || entry.UnknownBytes != 0 {
 			return false
 		}
 	case ColumnAssetReachabilitySegmentUnknown:
