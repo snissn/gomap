@@ -1499,3 +1499,41 @@ func TestPGWave3_CodexRound17Regressions(t *testing.T) {
 		t.Fatalf("width_bucket(NaN, 0, 10, 5): expected error, got (%s, %v)", got.Kind, got.I64)
 	}
 }
+
+func TestPGWave3_CodexRound18Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Bound POSIX refinement scratch memory against the query ByteArena (#4823412985).
+	ceRefine, err := query.CompileExpr(
+		query.Call("REGEXP_INSTR",
+			query.Lit(query.StringValue("b")),
+			query.Lit(query.StringValue("(a{400}|b)()()()()()()()")),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr regexp_instr POSIX scratch err: %v", err)
+	}
+	if _, err := ceRefine.Eval(nil, query.RowMeta{}, query.NewByteArena(4096), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for oversized POSIX refinement scratch under 4KB ByteArena, got %v", err)
+	}
+
+	// 2. Skip unquoted ordinary template text regardless of input character equality (#4823412992).
+	var dt string
+	if err := db.QueryRow(`SELECT to_date('2000y6m1d', 'yyyytMMtDDt')`).Scan(&dt); err != nil {
+		t.Fatalf("to_date('2000y6m1d', 'yyyytMMtDDt') err: %v", err)
+	}
+	if dt != "2000-06-01" {
+		t.Fatalf("to_date('2000y6m1d', 'yyyytMMtDDt') = %q, want 2000-06-01", dt)
+	}
+	if err := db.QueryRow(`SELECT to_char(to_timestamp('2000y6m1d 08h09m10s', 'yyyytMMtDDt HH24tMItSSt'), 'YYYY-MM-DD HH24:MI:SS')`).Scan(&dt); err != nil {
+		t.Fatalf("to_timestamp ordinary template text err: %v", err)
+	}
+	if dt != "2000-06-01 08:09:10" {
+		t.Fatalf("to_timestamp ordinary template text = %q, want 2000-06-01 08:09:10", dt)
+	}
+}

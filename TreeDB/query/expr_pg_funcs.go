@@ -2300,10 +2300,20 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 					}
 					si += ssz
 				}
-			} else if si < len(s) && s[si] == c {
-				si++
+			} else if si < len(s) {
+				// Ordinary template text skips one input character regardless of equality
+				// (PostgreSQL to_date/to_timestamp formatting rules, e.g. 'yyyytMMtDDt').
+				_, ssz := utf8.DecodeRuneInString(s[si:])
+				if ssz <= 0 {
+					ssz = 1
+				}
+				si += ssz
 			}
-			fi++
+			_, fsz := utf8.DecodeRuneInString(fmtStr[fi:])
+			if fsz <= 0 {
+				fsz = 1
+			}
+			fi += fsz
 		}
 	}
 
@@ -2775,6 +2785,69 @@ func pgCapsBetter(cand, cur []int, capGreedy []bool, pos int) bool {
 	return false
 }
 
+type pgPOSIXSubmatchScratch struct {
+	currHas    []bool
+	nextHas    []bool
+	currCaps   []int
+	nextCaps   []int
+	tmpCaps    []int
+	initCaps   []int
+	best       []int
+	currList   []uint32
+	nextList   []uint32
+	queue      []uint32
+	inQueue    []bool
+	relaxCount []uint8
+}
+
+func pgPOSIXSubmatchScratchBytes(plan *pgPOSIXSubmatchPlan) int64 {
+	if plan == nil || plan.prog == nil {
+		return 0
+	}
+	numInst := int64(len(plan.prog.Inst))
+	numSub := int64(len(plan.capGreedy) - 1)
+	if numSub < 0 {
+		numSub = 0
+	}
+	numSlots := 2 * numSub
+	// currHas + nextHas + inQueue + relaxCount = 4 * numInst
+	// currCaps + nextCaps + tmpCaps + initCaps + best = (2*numInst + 3) * numSlots * sizeof(int)
+	// currList + nextList + queue (initial 16 * 4 bytes each) = 192
+	return 4*numInst + (2*numInst+3)*numSlots*int64(unsafe.Sizeof(int(0))) + 192
+}
+
+func newPGPOSIXSubmatchScratch(plan *pgPOSIXSubmatchPlan) *pgPOSIXSubmatchScratch {
+	if plan == nil || plan.prog == nil {
+		return nil
+	}
+	numInst := len(plan.prog.Inst)
+	numSub := len(plan.capGreedy) - 1
+	if numSub < 0 {
+		numSub = 0
+	}
+	numSlots := 2 * numSub
+	sc := &pgPOSIXSubmatchScratch{
+		currHas:    make([]bool, numInst),
+		nextHas:    make([]bool, numInst),
+		currList:   make([]uint32, 0, 16),
+		nextList:   make([]uint32, 0, 16),
+		queue:      make([]uint32, 0, 16),
+		inQueue:    make([]bool, numInst),
+		relaxCount: make([]uint8, numInst),
+	}
+	if numSlots > 0 {
+		sc.currCaps = make([]int, numInst*numSlots)
+		sc.nextCaps = make([]int, numInst*numSlots)
+		sc.tmpCaps = make([]int, numSlots)
+		sc.initCaps = make([]int, numSlots)
+		sc.best = make([]int, numSlots)
+		for i := range sc.initCaps {
+			sc.initCaps[i] = -1
+		}
+	}
+	return sc
+}
+
 // pgRefinePOSIXSubmatches resolves PostgreSQL's POSIX match selection starting
 // at m[0] up to m[1] using a bounded Tagged-NFA simulation over syntax.Prog:
 //   - When !plan.wholeGreedy, stops at the earliest pos >= m[0] reaching InstMatch
@@ -2782,7 +2855,7 @@ func pgCapsBetter(cand, cur []int, capGreedy []bool, pos int) bool {
 //     (e.g. 'a+?(bb|b)' on 'abb' -> whole match 'ab', cap1 'b').
 //   - When numSub > 0, resolves captured subexpression boundaries using PostgreSQL's
 //     left-to-right per-subexpression greediness priority (e.g. '(a|ab)(b?)' on 'ab' -> ["ab",""]).
-func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int {
+func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan, scratch *pgPOSIXSubmatchScratch) []int {
 	if plan == nil || len(m) < 2 || m[0] < 0 || m[1] < m[0] || m[1] > len(s) {
 		return m
 	}
@@ -2797,24 +2870,40 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int
 	if int64(numInst)*int64(m[1]-m[0]+1) > 2_000_000 {
 		return m
 	}
-
-	currHas := make([]bool, numInst)
-	nextHas := make([]bool, numInst)
-	var currCaps, nextCaps, tmpCaps, initCaps []int
-	if numSlots > 0 {
-		currCaps = make([]int, numInst*numSlots)
-		nextCaps = make([]int, numInst*numSlots)
-		tmpCaps = make([]int, numSlots)
-		initCaps = make([]int, numSlots)
-		for i := range initCaps {
-			initCaps[i] = -1
-		}
+	if scratch == nil {
+		scratch = newPGPOSIXSubmatchScratch(plan)
 	}
-	currList := make([]uint32, 0, 16)
-	nextList := make([]uint32, 0, 16)
-	queue := make([]uint32, 0, 16)
-	inQueue := make([]bool, numInst)
-	relaxCount := make([]uint8, numInst)
+
+	currHas := scratch.currHas
+	nextHas := scratch.nextHas
+	currCaps := scratch.currCaps
+	nextCaps := scratch.nextCaps
+	tmpCaps := scratch.tmpCaps
+	initCaps := scratch.initCaps
+	best := scratch.best
+	currList := scratch.currList[:0]
+	nextList := scratch.nextList[:0]
+	queue := scratch.queue[:0]
+	inQueue := scratch.inQueue
+	relaxCount := scratch.relaxCount
+
+	defer func() {
+		for _, pc := range currList {
+			currHas[pc] = false
+			relaxCount[pc] = 0
+			inQueue[pc] = false
+		}
+		for _, pc := range nextList {
+			nextHas[pc] = false
+		}
+		scratch.currHas = currHas
+		scratch.nextHas = nextHas
+		scratch.currCaps = currCaps
+		scratch.nextCaps = nextCaps
+		scratch.currList = currList[:0]
+		scratch.nextList = nextList[:0]
+		scratch.queue = queue[:0]
+	}()
 
 	tryAddCurr := func(pc uint32, cand []int, pos int) {
 		if !currHas[pc] {
@@ -2862,10 +2951,6 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int
 
 	extractMatch := func(pos int) ([]int, bool) {
 		found := false
-		var best []int
-		if numSlots > 0 {
-			best = make([]int, numSlots)
-		}
 		for _, pc := range currList {
 			if prog.Inst[pc].Op == syntax.InstMatch {
 				if numSlots == 0 {
@@ -3238,10 +3323,10 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		return ArrayValue(elems), nil
 	}
 
-	// Bound capture-slot and match-index allocations before running FindAll* so
-	// patterns with many capture groups (e.g. 1,000 empty groups) cannot exhaust
-	// memory or bypass the arena's memory budget.
-	maxMatches, err := pgRegexpMatchLimit(numSub, arena)
+	// Bound capture-slot, POSIX refinement scratch, and match-index allocations
+	// before running FindAll* so patterns with many capture groups or large NFA
+	// programs cannot exhaust memory or bypass the arena's memory budget.
+	maxMatches, err := pgRegexpMatchLimit(numSub, plan, arena)
 	if err != nil {
 		return Value{}, fmt.Errorf("regexp_matches: %w", err)
 	}
@@ -3253,7 +3338,7 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 			return NullValue(), nil
 		}
 		if plan != nil {
-			loc = pgRefinePOSIXSubmatches(s, loc, plan)
+			loc = pgRefinePOSIXSubmatches(s, loc, plan, nil)
 		}
 		return buildMatchArray(loc, &totalOut)
 	}
@@ -3335,6 +3420,7 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 	}
 
 	var results [][]int
+	var refineScratch *pgPOSIXSubmatchScratch
 	pos := startByte
 	for len(results) < limit && pos <= len(s) {
 		var m []int
@@ -3395,7 +3481,10 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 			}
 		}
 		if plan != nil {
-			m = pgRefinePOSIXSubmatches(s, m, plan)
+			if refineScratch == nil {
+				refineScratch = newPGPOSIXSubmatchScratch(plan)
+			}
+			m = pgRefinePOSIXSubmatches(s, m, plan, refineScratch)
 		}
 		results = append(results, m)
 		if m[1] > m[0] {
@@ -3416,7 +3505,7 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 	return results, nil
 }
 
-func pgRegexpMatchLimit(numSub int, arena *ByteArena) (int, error) {
+func pgRegexpMatchLimit(numSub int, plan *pgPOSIXSubmatchPlan, arena *ByteArena) (int, error) {
 	slotsPerMatch := numSub
 	if slotsPerMatch < 1 {
 		slotsPerMatch = 1
@@ -3424,6 +3513,7 @@ func pgRegexpMatchLimit(numSub int, arena *ByteArena) (int, error) {
 	indexBytes := int64(numSub+1) * 2 * int64(unsafe.Sizeof(int(0)))
 	valueBytes := int64(slotsPerMatch)*int64(unsafe.Sizeof(Value{})) + 24
 	perMatchBytes := indexBytes + valueBytes
+	scratchBytes := pgPOSIXSubmatchScratchBytes(plan)
 
 	budgetBytes := int64(maxScalarStringBytes)
 	if arena != nil && arena.maxBytes > 0 {
@@ -3432,10 +3522,10 @@ func pgRegexpMatchLimit(numSub int, arena *ByteArena) (int, error) {
 			budgetBytes = rem
 		}
 	}
-	if budgetBytes < perMatchBytes {
-		return 0, fmt.Errorf("%w: regex capture allocation (%d bytes/match) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, perMatchBytes, budgetBytes)
+	if budgetBytes < scratchBytes+perMatchBytes {
+		return 0, fmt.Errorf("%w: regex capture/refinement allocation (%d bytes scratch + %d bytes/match) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, scratchBytes, perMatchBytes, budgetBytes)
 	}
-	maxMatches := budgetBytes / perMatchBytes
+	maxMatches := (budgetBytes - scratchBytes) / perMatchBytes
 	if maxMatches > maxRegexpMatchesCount {
 		maxMatches = maxRegexpMatchesCount
 	}
@@ -3590,7 +3680,7 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if nOcc > int64(len(s)-startByte)+1 {
 		return Int64Value(0), nil
 	}
-	maxMatches, err := pgRegexpMatchLimit(re.NumSubexp(), arena)
+	maxMatches, err := pgRegexpMatchLimit(re.NumSubexp(), plan, arena)
 	if err != nil {
 		return Value{}, fmt.Errorf("regexp_instr: %w", err)
 	}
