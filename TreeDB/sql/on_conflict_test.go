@@ -820,3 +820,214 @@ func TestSQL_OnConflictReturning_EngineRowAndDeclaredIDOrder(t *testing.T) {
 		t.Fatalf("id_mid row=(%d, %q, %q), want (7, 'm1', 'hi')", gotA, gotMidID, gotB)
 	}
 }
+
+func TestSQL_OnConflictPartialIndexAndOnConstraint_JSONAndRow(t *testing.T) {
+	ctx := context.Background()
+
+	type engineCase struct {
+		name      string
+		createSQL string
+		idCol     string
+	}
+	cases := []engineCase{
+		{
+			name:      "json",
+			createSQL: `CREATE TABLE users WITH (document_format = 'json')`,
+			idCol:     `_id`,
+		},
+		{
+			name:      "engine_row",
+			createSQL: `CREATE TABLE users (id TEXT NOT NULL PRIMARY KEY, email TEXT NOT NULL, active BOOLEAN NOT NULL, v INT NOT NULL, code TEXT) ENGINE = row`,
+			idCol:     `id`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openOnConflictTestDB(t)
+			if _, err := db.ExecContext(ctx, tc.createSQL); err != nil {
+				t.Fatalf("CREATE TABLE: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_active_email ON users (email) WHERE active = true`); err != nil {
+				t.Fatalf("CREATE UNIQUE INDEX partial: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_full_code ON users (code)`); err != nil {
+				t.Fatalf("CREATE UNIQUE INDEX full: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `CREATE INDEX idx_non_unique_v ON users (v)`); err != nil {
+				t.Fatalf("CREATE INDEX non-unique: %v", err)
+			}
+
+			// Seed initial active row.
+			if _, err := db.ExecContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u1', 'a@example.com', true, 10, 'c1')`,
+				tc.idCol,
+			)); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+
+			// 1. Partial unique index: ON CONFLICT (email) WHERE active = true DO NOTHING skips duplicate active row.
+			res, err := db.ExecContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u2', 'a@example.com', true, 99, 'c2') ON CONFLICT (email) WHERE active = true DO NOTHING`,
+				tc.idCol,
+			))
+			if err != nil {
+				t.Fatalf("partial DO NOTHING: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 0 {
+				t.Fatalf("partial DO NOTHING RowsAffected=%d, want 0", n)
+			}
+
+			// 2. Inactive row (active = false) with duplicate email inserts cleanly without conflict.
+			res, err = db.ExecContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u2', 'a@example.com', false, 20, 'c2') ON CONFLICT (email) WHERE active = true DO UPDATE SET v = EXCLUDED.v`,
+				tc.idCol,
+			))
+			if err != nil {
+				t.Fatalf("inactive duplicate email insert: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				t.Fatalf("inactive duplicate email RowsAffected=%d, want 1", n)
+			}
+			var inactiveCount int64
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE email = 'a@example.com'`).Scan(&inactiveCount); err != nil || inactiveCount != 2 {
+				t.Fatalf("expected 2 rows with email a@example.com (1 active, 1 inactive), got %d err=%v", inactiveCount, err)
+			}
+
+			// 3. Partial unique index: ON CONFLICT (email) WHERE active = true DO UPDATE ... WHERE ... RETURNING.
+			var retID string
+			var retV int64
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u3', 'a@example.com', true, 35, 'c3') ON CONFLICT (email) WHERE active = true DO UPDATE SET v = EXCLUDED.v WHERE users.v < EXCLUDED.v RETURNING %s, v`,
+				tc.idCol, tc.idCol,
+			)).Scan(&retID, &retV); err != nil {
+				t.Fatalf("partial DO UPDATE RETURNING: %v", err)
+			}
+			if retID != "u1" || retV != 35 {
+				t.Fatalf("partial DO UPDATE RETURNING=(%q, %d), want ('u1', 35)", retID, retV)
+			}
+
+			// 4. Predicate normalization: (ACTIVE = TRUE), true = active, bare active, and stricter predicate (active = true AND v > 0).
+			for _, pred := range []string{`(ACTIVE = TRUE)`, `true = active`, `active`, `active = true AND v > 0`} {
+				if err := db.QueryRowContext(ctx, fmt.Sprintf(
+					`INSERT INTO users (%s, email, active, v, code) VALUES ('u4', 'a@example.com', true, 1, 'c4') ON CONFLICT (email) WHERE %s DO UPDATE SET v = users.v + EXCLUDED.v RETURNING v`,
+					tc.idCol, pred,
+				)).Scan(&retV); err != nil {
+					t.Fatalf("normalized predicate %q failed: %v", pred, err)
+				}
+			}
+			if retV != 39 {
+				t.Fatalf("after 4 normalized predicate increments: v=%d, want 39", retV)
+			}
+
+			// 5. Non-matching predicates fail with ErrInvalidOnConflictTarget (SQLSTATE 42P10).
+			for _, badSQL := range []string{
+				fmt.Sprintf(`INSERT INTO users (%s, email, active, v, code) VALUES ('u5', 'a@example.com', true, 1, 'c5') ON CONFLICT (email) WHERE active = false DO NOTHING`, tc.idCol),
+				fmt.Sprintf(`INSERT INTO users (%s, email, active, v, code) VALUES ('u5', 'a@example.com', true, 1, 'c5') ON CONFLICT (email) DO NOTHING`, tc.idCol),
+				fmt.Sprintf(`INSERT INTO users (%s, email, active, v, code) VALUES ('u5', 'a@example.com', true, 1, 'c5') ON CONFLICT (email) DO UPDATE SET v = EXCLUDED.v`, tc.idCol),
+			} {
+				if _, err := db.ExecContext(ctx, badSQL); !errors.Is(err, tdbsql.ErrInvalidOnConflictTarget) {
+					t.Fatalf("bad predicate %q expected ErrInvalidOnConflictTarget, got %v", badSQL, err)
+				}
+			}
+
+			// 6. Full (non-partial) unique index still matches when ON CONFLICT includes a WHERE predicate.
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u6', 'other@example.com', false, 50, 'c1') ON CONFLICT (code) WHERE active = true DO UPDATE SET v = EXCLUDED.v RETURNING %s, v`,
+				tc.idCol, tc.idCol,
+			)).Scan(&retID, &retV); err != nil {
+				t.Fatalf("full unique index with WHERE predicate: %v", err)
+			}
+			if retID != "u1" || retV != 50 {
+				t.Fatalf("full unique index RETURNING=(%q, %d), want ('u1', 50)", retID, retV)
+			}
+
+			// 7. ON CONFLICT ON CONSTRAINT <partial_unique_index> DO UPDATE ... RETURNING.
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u7', 'a@example.com', true, 77, 'c7') ON CONFLICT ON CONSTRAINT idx_active_email DO UPDATE SET v = EXCLUDED.v RETURNING %s, v`,
+				tc.idCol, tc.idCol,
+			)).Scan(&retID, &retV); err != nil {
+				t.Fatalf("ON CONSTRAINT idx_active_email DO UPDATE RETURNING: %v", err)
+			}
+			if retID != "u1" || retV != 77 {
+				t.Fatalf("ON CONSTRAINT idx_active_email RETURNING=(%q, %d), want ('u1', 77)", retID, retV)
+			}
+
+			// Inactive row under ON CONFLICT ON CONSTRAINT idx_active_email inserts cleanly.
+			res, err = db.ExecContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u8', 'a@example.com', false, 88, 'c8') ON CONFLICT ON CONSTRAINT idx_active_email DO NOTHING`,
+				tc.idCol,
+			))
+			if err != nil {
+				t.Fatalf("ON CONSTRAINT idx_active_email inactive insert: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				t.Fatalf("ON CONSTRAINT idx_active_email inactive RowsAffected=%d, want 1", n)
+			}
+
+			// 8. ON CONFLICT ON CONSTRAINT users_pkey DO NOTHING and DO UPDATE.
+			res, err = db.ExecContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u1', 'b@example.com', false, 1, 'c9') ON CONFLICT ON CONSTRAINT users_pkey DO NOTHING`,
+				tc.idCol,
+			))
+			if err != nil {
+				t.Fatalf("ON CONSTRAINT users_pkey DO NOTHING: %v", err)
+			}
+			if n, _ := res.RowsAffected(); n != 0 {
+				t.Fatalf("ON CONSTRAINT users_pkey DO NOTHING RowsAffected=%d, want 0", n)
+			}
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u1', 'a@example.com', true, 3, 'c1') ON CONFLICT ON CONSTRAINT users_pkey DO UPDATE SET v = users.v + EXCLUDED.v RETURNING v`,
+				tc.idCol,
+			)).Scan(&retV); err != nil || retV != 80 {
+				t.Fatalf("ON CONSTRAINT users_pkey DO UPDATE RETURNING: v=%d err=%v, want 80", retV, err)
+			}
+
+			// 9. Unknown or non-unique constraint name fails with ErrInvalidOnConflictTarget (42P10).
+			for _, badName := range []string{`no_such_constraint`, `idx_non_unique_v`} {
+				_, err := db.ExecContext(ctx, fmt.Sprintf(
+					`INSERT INTO users (%s, email, active, v, code) VALUES ('u9', 'z@example.com', true, 1, 'c9') ON CONFLICT ON CONSTRAINT %s DO NOTHING`,
+					tc.idCol, badName,
+				))
+				if !errors.Is(err, tdbsql.ErrInvalidOnConflictTarget) {
+					t.Fatalf("ON CONSTRAINT %q expected ErrInvalidOnConflictTarget, got %v", badName, err)
+				}
+			}
+
+			// 10. Explicit MVCC transaction + SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT.
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatalf("BeginTx: %v", err)
+			}
+			if err := tx.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u10', 'a@example.com', true, 100, 'c10') ON CONFLICT (email) WHERE active = true DO UPDATE SET v = EXCLUDED.v RETURNING v`,
+				tc.idCol,
+			)).Scan(&retV); err != nil || retV != 100 {
+				_ = tx.Rollback()
+				t.Fatalf("tx partial DO UPDATE RETURNING: v=%d err=%v, want 100", retV, err)
+			}
+			if _, err := tx.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("SAVEPOINT sp1: %v", err)
+			}
+			if err := tx.QueryRowContext(ctx, fmt.Sprintf(
+				`INSERT INTO users (%s, email, active, v, code) VALUES ('u11', 'a@example.com', true, 999, 'c11') ON CONFLICT ON CONSTRAINT idx_active_email DO UPDATE SET v = EXCLUDED.v RETURNING v`,
+				tc.idCol,
+			)).Scan(&retV); err != nil || retV != 999 {
+				_ = tx.Rollback()
+				t.Fatalf("tx savepoint ON CONSTRAINT DO UPDATE RETURNING: v=%d err=%v, want 999", retV, err)
+			}
+			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("ROLLBACK TO SAVEPOINT sp1: %v", err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("tx Commit: %v", err)
+			}
+			var finalV int64
+			if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT v FROM users WHERE %s = 'u1'`, tc.idCol)).Scan(&finalV); err != nil || finalV != 100 {
+				t.Fatalf("after tx+savepoint commit: v=%d err=%v, want 100", finalV, err)
+			}
+		})
+	}
+}
