@@ -2859,3 +2859,58 @@ func TestPGWave3_CodexRound41Regressions(t *testing.T) {
 		t.Fatalf("explicit _id table alias correlation = (%d, %v), want (20, nil)", gotA, err)
 	}
 }
+
+func TestPGWave3_CodexRound42Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Codex #4827997772: ordinal suffixes TH / th in to_char and to_date/to_timestamp.
+	ordinalCases := []struct {
+		ts   string
+		fmt  string
+		want string
+	}{
+		{"2024-01-01 00:00:00", "DDTH", "01ST"},
+		{"2024-01-02 00:00:00", "DDTH", "02ND"},
+		{"2024-01-03 00:00:00", "DDTH", "03RD"},
+		{"2024-01-04 00:00:00", "DDTH", "04TH"},
+		{"2024-01-11 00:00:00", "DDTH", "11TH"},
+		{"2024-01-12 00:00:00", "DDTH", "12TH"},
+		{"2024-01-13 00:00:00", "DDTH", "13TH"},
+		{"2024-01-21 00:00:00", "DDTH", "21ST"},
+		{"2024-01-22 00:00:00", "DDTH", "22ND"},
+		{"2024-01-23 00:00:00", "DDTH", "23RD"},
+		{"2024-01-01 00:00:00", "FMDDth Mon YYYY", "1st Jan 2024"},
+		{"2024-01-02 00:00:00", "FMDDth Mon YYYY", "2nd Jan 2024"},
+		{"2024-01-03 00:00:00", "FMDDth Mon YYYY", "3rd Jan 2024"},
+		{"2024-01-11 00:00:00", "FMDDth Mon YYYY", "11th Jan 2024"},
+		{"2024-01-02 00:00:00", `DD"TH"`, "02TH"},
+		{"2024-01-02 00:00:00", `DD"th"`, "02th"},
+		{"2024-01-02 00:00:00", "THE DDth", "THE 02nd"},
+		{"2024-01-02 00:00:00", "DD TH", "02 TH"},
+	}
+	for _, tc := range ordinalCases {
+		var got string
+		if err := db.QueryRow(`SELECT to_char(to_timestamp($1, 'YYYY-MM-DD HH24:MI:SS'), $2)`, tc.ts, tc.fmt).Scan(&got); err != nil || got != tc.want {
+			t.Fatalf("to_char(%q, %q) = (%q, %v), want (%q, nil)", tc.ts, tc.fmt, got, err, tc.want)
+		}
+	}
+
+	// to_date / to_timestamp with TH / th ordinal suffixes.
+	var parsed string
+	if err := db.QueryRow(`SELECT to_date('2nd Jan 2024', 'DDth Mon YYYY')`).Scan(&parsed); err != nil || parsed != "2024-01-02" {
+		t.Fatalf("to_date('2nd Jan 2024', 'DDth Mon YYYY') = (%q, %v), want ('2024-01-02', nil)", parsed, err)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2024-01-02ND 12:30:00', 'YYYY-MM-DDTH HH24:MI:SS')`).Scan(&parsed); err != nil || parsed != "2024-01-02 12:30:00" {
+		t.Fatalf("to_timestamp with DDTH = (%q, %v), want ('2024-01-02 12:30:00', nil)", parsed, err)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2024-01-02 12:30:00', 'YYYY-MM-DDTH HH24:MI:SS')`).Scan(&parsed); err != nil || parsed != "2024-01-02 12:30:00" {
+		t.Fatalf("to_timestamp with optional DDTH = (%q, %v), want ('2024-01-02 12:30:00', nil)", parsed, err)
+	}
+	var badAny any
+	if err := db.QueryRow(`SELECT to_date('2024-01-02', 'FXYYYY-MM-DDTH')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for missing ordinal suffix under FX, got %v", badAny)
+	}
+}

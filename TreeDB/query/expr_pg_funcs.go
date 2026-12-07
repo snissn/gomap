@@ -1638,7 +1638,11 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 		outLen += len(b)
 		return nil
 	}
+	lastNumVal := 0
+	hasNumVal := false
 	appendIntPad := func(val int, width int, fm bool) error {
+		lastNumVal = val
+		hasNumVal = true
 		var tmp [32]byte
 		s := strconv.AppendInt(tmp[:0], int64(val), 10)
 		if !fm && len(s) < width {
@@ -1704,6 +1708,7 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 		}
 
 		rest := fmtStr[i:]
+		hasNumVal = false
 		var err error
 		switch {
 		case hasPrefixFold(rest, "IYYY"):
@@ -1917,8 +1922,49 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 		if err != nil {
 			return 0, err
 		}
+		if hasNumVal && i+2 <= len(fmtStr) && (fmtStr[i:i+2] == "TH" || fmtStr[i:i+2] == "th") {
+			if err := appendBounded(pgOrdinalSuffix(lastNumVal, fmtStr[i] == 'T')); err != nil {
+				return 0, err
+			}
+			i += 2
+		}
 	}
 	return outLen, nil
+}
+
+func pgOrdinalSuffix(n int, upper bool) string {
+	if n < 0 {
+		n = -n
+	}
+	mod100 := n % 100
+	if mod100 >= 11 && mod100 <= 13 {
+		if upper {
+			return "TH"
+		}
+		return "th"
+	}
+	switch n % 10 {
+	case 1:
+		if upper {
+			return "ST"
+		}
+		return "st"
+	case 2:
+		if upper {
+			return "ND"
+		}
+		return "nd"
+	case 3:
+		if upper {
+			return "RD"
+		}
+		return "rd"
+	default:
+		if upper {
+			return "TH"
+		}
+		return "th"
+	}
 }
 
 func hasPrefixFold(s, prefix string) bool {
@@ -2491,6 +2537,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 		}
 
 		rest := fmtStr[fi:]
+		parsedNumeric := false
 		switch {
 		case hasPrefixFold(rest, "IYYY"):
 			after := rest[4:]
@@ -2504,6 +2551,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			isoYear = v
 			hasISO = true
+			parsedNumeric = true
 			fi += 4
 		case hasPrefixFold(rest, "IYY") || hasPrefixFold(rest, "IY") || hasPrefixFold(rest, "IDDD"):
 			return time.Time{}, fmt.Errorf("unsupported ISO date/time format pattern in %q", fmtStr)
@@ -2517,6 +2565,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			isoWeek = v
 			hasISO = true
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "ID"):
 			v, err := readDigits(1, false)
@@ -2528,6 +2577,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			isoDay = v
 			hasISO = true
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "YYYY"):
 			after := rest[4:]
@@ -2541,6 +2591,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			year = v
 			hasGreg = true
+			parsedNumeric = true
 			fi += 4
 		case hasPrefixFold(rest, "YYY"):
 			v, err := readDigits(3, false)
@@ -2559,6 +2610,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				year = 1000 + v
 			}
 			hasGreg = true
+			parsedNumeric = true
 			fi += 3
 		case hasPrefixFold(rest, "YY"):
 			v, err := readDigits(2, false)
@@ -2571,6 +2623,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				year = 2000 + v
 			}
 			hasGreg = true
+			parsedNumeric = true
 			fi += 2
 		case rest[0] == 'Y' || rest[0] == 'y':
 			v, err := readDigits(1, false)
@@ -2579,6 +2632,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			year = 2000 + v
 			hasGreg = true
+			parsedNumeric = true
 			fi++
 		case hasPrefixFold(rest, "MONTH"):
 			skipSpaces()
@@ -2622,6 +2676,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			month = v
 			hasGreg = true
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "DDD"):
 			v, err := readDigits(3, false)
@@ -2633,6 +2688,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			ddd = v
 			hasDDD = true
+			parsedNumeric = true
 			fi += 3
 		case hasPrefixFold(rest, "DD"):
 			v, err := readDigits(2, false)
@@ -2644,6 +2700,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			day = v
 			hasGreg = true
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "HH24"):
 			v, err := readDigits(2, false)
@@ -2654,6 +2711,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, fmt.Errorf("date/time field value out of range: hour %d", v)
 			}
 			hour = v
+			parsedNumeric = true
 			fi += 4
 		case hasPrefixFold(rest, "HH12"):
 			v, err := readDigits(2, false)
@@ -2665,6 +2723,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			hour = v
 			hasHH12 = true
+			parsedNumeric = true
 			fi += 4
 		case hasPrefixFold(rest, "HH"):
 			v, err := readDigits(2, false)
@@ -2676,6 +2735,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			hour = v
 			hasHH12 = true
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "MI"):
 			v, err := readDigits(2, false)
@@ -2686,6 +2746,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, fmt.Errorf("date/time field value out of range: minute %d", v)
 			}
 			minute = v
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "SSSS"):
 			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
@@ -2698,6 +2759,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, fmt.Errorf("date/time field value out of range: second %d", v)
 			}
 			second = v
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "MS"):
 			skipSpaces()
@@ -2713,6 +2775,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				v *= 10
 			}
 			nsec += v * 1_000_000
+			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "US"):
 			skipSpaces()
@@ -2728,6 +2791,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				v *= 10
 			}
 			nsec += v * 1_000
+			parsedNumeric = true
 			fi += 2
 		case len(rest) >= 3 && hasPrefixFold(rest, "FF") && rest[2] >= '1' && rest[2] <= '6':
 			digits := int(rest[2] - '0')
@@ -2744,6 +2808,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				v *= 10
 			}
 			nsec += v
+			parsedNumeric = true
 			fi += 3
 		case hasPrefixFold(rest, "A.M.") || hasPrefixFold(rest, "P.M."):
 			skipSpaces()
@@ -2858,6 +2923,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			day = (v-1)*7 + 1
 			hasGreg = true
+			parsedNumeric = true
 			fi++
 		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
 			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
@@ -2915,6 +2981,15 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				fsz = 1
 			}
 			fi += fsz
+		}
+		if parsedNumeric && fi+2 <= len(fmtStr) && (fmtStr[fi:fi+2] == "TH" || fmtStr[fi:fi+2] == "th") {
+			fi += 2
+			if si+2 <= len(s) && (hasPrefixFold(s[si:], "st") || hasPrefixFold(s[si:], "nd") ||
+				hasPrefixFold(s[si:], "rd") || hasPrefixFold(s[si:], "th")) {
+				si += 2
+			} else if fx {
+				return time.Time{}, fmt.Errorf("invalid value %q for format %q: expected ordinal suffix", s, fmtStr)
+			}
 		}
 	}
 
