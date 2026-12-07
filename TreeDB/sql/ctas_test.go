@@ -1069,4 +1069,36 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("cast_2d_sub_cp = %q, want [1,2]", subRow)
 		}
 	})
+
+	t.Run("round19_codex_regressions", func(t *testing.T) {
+		// 4823526428: EXTRACT infers BIGINT in WITH NO DATA CTAS.
+		if _, err := db.Exec(`CREATE TABLE extract_yr_cp AS SELECT EXTRACT(YEAR FROM '2026-01-01') AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS EXTRACT WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO extract_yr_cp SELECT EXTRACT(YEAR FROM '2026-01-01')`); err != nil {
+			t.Fatalf("INSERT EXTRACT: %v", err)
+		}
+		var yr int64
+		if err := db.QueryRow(`SELECT n FROM extract_yr_cp`).Scan(&yr); err != nil {
+			t.Fatalf("SELECT extract_yr_cp: %v", err)
+		}
+		if yr != 2026 {
+			t.Fatalf("EXTRACT(YEAR) = %d, want 2026", yr)
+		}
+
+		// 4823526440: whitespace between opening braces in PG array literal preserves 2D shape.
+		if _, err := db.Exec(`CREATE TABLE ws_arr_sub_cp AS SELECT ('{ {1,2}, {3,4} }'::int[])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS whitespace 2D array literal WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ws_arr_sub_cp SELECT ('{ {1,2}, {3,4} }'::int[])[1]`); err != nil {
+			t.Fatalf("INSERT whitespace 2D array literal: %v", err)
+		}
+		var row string
+		if err := db.QueryRow(`SELECT n FROM ws_arr_sub_cp`).Scan(&row); err != nil {
+			t.Fatalf("SELECT ws_arr_sub_cp: %v", err)
+		}
+		if row != "[1,2]" {
+			t.Fatalf("ws_arr_sub_cp = %q, want [1,2]", row)
+		}
+	})
 }

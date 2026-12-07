@@ -2109,8 +2109,12 @@ func inferCTASExprType(
 		return "BOOL"
 	case *FuncExpr:
 		switch n.Name {
-		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII":
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "STRLEN", "OCTET_LENGTH", "BIT_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII", "EXTRACT":
 			return "BIGINT"
+		case "JSON_EXTRACT":
+			return ctasTypeMixed
+		case "MAKE_ARRAY", "MAKE_OBJECT":
+			return "JSON"
 		case "SIGN":
 			if len(n.Args) > 0 {
 				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
@@ -2380,10 +2384,18 @@ func inferCTASArrayElemTypeAtDepth(
 				return scalarType
 			}
 			if inner.Val.Kind == query.KindString {
-				trimmed := strings.TrimSpace(inner.Val.AsString())
+				s := inner.Val.AsString()
 				dims := 0
-				for dims < len(trimmed) && trimmed[dims] == '{' {
-					dims++
+				for pos := 0; pos < len(s); {
+					for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\f' || s[pos] == '\v') {
+						pos++
+					}
+					if pos < len(s) && s[pos] == '{' {
+						dims++
+						pos++
+						continue
+					}
+					break
 				}
 				if dims > depth {
 					return "JSON"
