@@ -26,17 +26,20 @@ func TestStandaloneBSONSystemLeafPolicyThroughLeafGenerationPack(t *testing.T) {
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 	t.Setenv("TREEDB_VLOG_GENERATION_LEAF_SEGMENT_TARGET_BYTES", "8192")
 	for _, tc := range []struct {
-		name   string
-		format collections.DocumentFormat
-		pager  bool
+		name    string
+		profile treedb.Profile
+		format  collections.DocumentFormat
+		pager   bool
 	}{
-		{"fresh_pager_catalog", collections.DocumentFormatBSON, true},
-		{"legacy_external_catalog", collections.DocumentFormatJSON, false},
+		{"fresh_pager_catalog_bson", treedb.ProfileCommandWALRelaxed, collections.DocumentFormatBSON, true},
+		{"fresh_pager_catalog_json", treedb.ProfileCommandWALRelaxed, collections.DocumentFormatJSON, true},
+		{"fresh_pager_catalog_template_v1", treedb.ProfileCommandWALRelaxed, collections.DocumentFormatTemplateV1, true},
+		{"legacy_external_catalog", treedb.ProfileCommandWALDurable, collections.DocumentFormatJSON, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const name = "db.leafpack"
 			ctx := context.Background()
-			opts := StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALRelaxed,
+			opts := StandaloneOptions{Dir: t.TempDir(), Profile: tc.profile,
 				DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: tc.format}}
 			var owner *StandaloneServer
 			openOwner := func() {

@@ -49,15 +49,20 @@ func checkStandaloneWALStream(t *testing.T, owner *StandaloneServer, want bool) 
 func TestStandaloneRelaxedExt4StreamRoleAndLegacy(t *testing.T) {
 	base := t.TempDir()
 	requireStandaloneExt4(t, base)
-	for _, name := range []string{"relaxed_bson", "durable_bson", "relaxed_json", "clustered_bson", "legacy_bson"} {
+	for _, name := range []string{"relaxed_bson", "relaxed_json", "relaxed_template_v1", "durable_bson", "durable_json", "clustered_bson", "legacy_bson"} {
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join(base, name)
 			opts := StandaloneOptions{Dir: dir, Profile: treedb.ProfileCommandWALRelaxed}
 			switch name {
 			case "durable_bson":
 				opts.Profile = treedb.ProfileCommandWALDurable
+			case "durable_json":
+				opts.Profile = treedb.ProfileCommandWALDurable
+				opts.DefaultCollectionOptions.DocumentFormat = collections.DocumentFormatJSON
 			case "relaxed_json":
 				opts.DefaultCollectionOptions.DocumentFormat = collections.DocumentFormatJSON
+			case "relaxed_template_v1":
+				opts.DefaultCollectionOptions.DocumentFormat = collections.DocumentFormatTemplateV1
 			case "clustered_bson":
 				opts.ClusterSubmitter = &mongoClusterFakeSubmitter{}
 				opts.ClusterCatalogVersion = mongoClusterStaticCatalogVersion(1)
@@ -82,7 +87,7 @@ func TestStandaloneRelaxedExt4StreamRoleAndLegacy(t *testing.T) {
 				}
 			}
 
-			wantStream := name == "relaxed_bson"
+			wantStream := name == "relaxed_bson" || name == "relaxed_json" || name == "relaxed_template_v1"
 			for range 2 {
 				owner, err := OpenStandaloneServer(opts)
 				if err != nil {

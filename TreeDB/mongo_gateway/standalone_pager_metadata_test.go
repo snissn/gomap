@@ -126,14 +126,16 @@ func TestStandaloneBSONPagerMetadataAcrossReopen(t *testing.T) {
 
 func TestStandaloneOutsideRelaxedBSONKeepsOriginalStorageDefaults(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		profile treedb.Profile
-		format  collections.DocumentFormat
-		cluster bool
-		column  bool
+		name                  string
+		profile               treedb.Profile
+		format                collections.DocumentFormat
+		cluster               bool
+		column                bool
+		wantSystemPagerLeaves bool
 	}{
 		{name: "durable", profile: treedb.ProfileCommandWALDurable},
-		{name: "json", profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatJSON},
+		{name: "json", profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatJSON, wantSystemPagerLeaves: true},
+		{name: "template_v1", profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatTemplateV1, wantSystemPagerLeaves: true},
 		{name: "cluster", profile: treedb.ProfileCommandWALRelaxed, cluster: true},
 		{name: "column", profile: treedb.ProfileCommandWALRelaxed, column: true},
 	} {
@@ -170,10 +172,17 @@ func TestStandaloneOutsideRelaxedBSONKeepsOriginalStorageDefaults(t *testing.T) 
 			if err != nil || !found {
 				t.Fatalf("read format config: found=%t err=%v", found, err)
 			}
+			hasSystemPagerLeaves := false
 			for _, feature := range cfg.RequiredFeatures {
 				if feature == backenddb.RequiredFeatureSystemPagerLeaves {
-					t.Error("system pager leaves enabled outside the relaxed standalone BSON role")
+					hasSystemPagerLeaves = true
 				}
+			}
+			if hasSystemPagerLeaves != tc.wantSystemPagerLeaves {
+				t.Errorf("system pager leaves=%t, want %t", hasSystemPagerLeaves, tc.wantSystemPagerLeaves)
+			}
+			if tc.column && cfg.RelaxedStandaloneWALStream {
+				t.Error("relaxed standalone WAL stream enabled for typed-storage column collection")
 			}
 			if tc.cluster {
 				assertOK(t, serveCommand(t, owner.Server, 5, bson.D{{Key: "create", Value: "default"}, {Key: "$db", Value: "app"}}))

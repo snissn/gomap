@@ -95,7 +95,12 @@ func TestStandaloneBackendOptionsWiring(t *testing.T) {
 		{profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatBSON, wantSystemPagerLeaf: true, wantRelaxedWAL: true},
 		{profile: treedb.ProfileNoWALFast, format: collections.DocumentFormatBSON, wantSystemPagerLeaf: true, wantRelaxedWAL: false},
 		{profile: treedb.ProfileCommandWALDurable, format: collections.DocumentFormatBSON, wantSystemPagerLeaf: false, wantRelaxedWAL: false},
-		{profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatJSON, wantSystemPagerLeaf: false, wantRelaxedWAL: false},
+		{profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatJSON, wantSystemPagerLeaf: true, wantRelaxedWAL: true},
+		{profile: treedb.ProfileNoWALFast, format: collections.DocumentFormatJSON, wantSystemPagerLeaf: true, wantRelaxedWAL: false},
+		{profile: treedb.ProfileCommandWALDurable, format: collections.DocumentFormatJSON, wantSystemPagerLeaf: false, wantRelaxedWAL: false},
+		{profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatTemplateV1, wantSystemPagerLeaf: true, wantRelaxedWAL: true},
+		{profile: treedb.ProfileNoWALFast, format: collections.DocumentFormatTemplateV1, wantSystemPagerLeaf: true, wantRelaxedWAL: false},
+		{profile: treedb.ProfileCommandWALDurable, format: collections.DocumentFormatTemplateV1, wantSystemPagerLeaf: false, wantRelaxedWAL: false},
 	}
 	for _, tc := range cases {
 		cfg := config{

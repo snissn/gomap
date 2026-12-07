@@ -2399,8 +2399,10 @@ Validation rules:
   `sharedLen > len(prevKey)`, or out-of-range `fileIdx` fails closed with
   `ErrCorruptedNode`.
 
-The `system_pager_leaves` required feature is a fresh-store choice. New relaxed,
-unclustered MongoDB gateway stores with the ordinary BSON default select it.
+The `system_pager_leaves` required feature is a fresh-store choice. New
+`command_wal_relaxed` or `no_wal_fast`, unclustered MongoDB gateway stores with
+ordinary document formats (`bson`, `json`, or `template-v1`, without typed
+storage) select it.
 `Options.FreshSystemPagerLeaves` also selects it when creating a TreeDB store
 with `IndexOuterLeavesInValueLog`. In this layout the system
 tree's leaves are ordinary pager pages in `index.db`. User and collection
@@ -2417,8 +2419,9 @@ flushes and registers those appends before resource capture. Older binaries
 reject the required feature before modifying an opted-in store.
 
 The optional `relaxed_standalone_ext4_wal_stream` format field records a
-creation policy for fresh native standalone BSON gateway stores opened with
-`command_wal_relaxed` on Linux ext4. The same gateway role uses stream WAL
+creation policy for fresh native standalone gateway stores with ordinary
+document formats (`bson`, `json`, or `template-v1`, without typed storage)
+opened with `command_wal_relaxed` on Linux ext4. The same gateway role uses stream WAL
 segments when the opened segment is on an identified ext4 mount. Existing
 occupied segments are opened according to their physical container, and data
 and namespace synchronization follow the selected segment's existing rules.
