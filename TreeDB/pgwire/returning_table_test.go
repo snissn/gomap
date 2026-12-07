@@ -301,3 +301,50 @@ doneParam:
 		t.Fatalf("tag = %q, want INSERT 0 1", gotTag)
 	}
 }
+
+func TestPGWireReturningInferredParamOID(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	r := c.simpleQuery(`CREATE TABLE rinf (id INT PRIMARY KEY, v BOOL)`)
+	if r.err != nil {
+		t.Fatalf("CREATE TABLE rinf error: %v", r.err)
+	}
+
+	// Extended query protocol: Parse omits parameter OIDs; RETURNING v = $1 must infer OIDBool for $1.
+	c.writeParse("ins_infer_bool", "INSERT INTO rinf (id, v) VALUES (1, true) RETURNING v = $1", nil)
+	c.writeBind("p_inf", "ins_infer_bool", nil, [][]byte{[]byte("true")}, nil)
+	c.writeDescribe('P', "p_inf")
+	c.writeExecute("p_inf", 0)
+	c.writeSync()
+
+	var cell string
+	var gotTag string
+	for {
+		mt, body, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg extended RETURNING v = $1: %v", err)
+		}
+		switch mt {
+		case 'D':
+			if len(body) >= 6 {
+				cellLen := int(int32(uint32(body[2])<<24 | uint32(body[3])<<16 | uint32(body[4])<<8 | uint32(body[5])))
+				if cellLen >= 0 && 6+cellLen <= len(body) {
+					cell = string(body[6 : 6+cellLen])
+				}
+			}
+		case 'C':
+			gotTag = string(body[:len(body)-1])
+		case 'E':
+			t.Fatalf("extended RETURNING v = $1 error: %v", parseErrorPayload(body))
+		case 'Z':
+			goto doneInf
+		}
+	}
+doneInf:
+	if cell != "t" || gotTag != "INSERT 0 1" {
+		t.Fatalf("extended RETURNING v = $1 got cell=%q tag=%q, want 't'/'INSERT 0 1'", cell, gotTag)
+	}
+}

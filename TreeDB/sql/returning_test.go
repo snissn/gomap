@@ -375,3 +375,20 @@ func TestDMLReturningCodexRound3Regressions(t *testing.T) {
 		t.Fatalf("unexpected virtual _doc payload: %s", rawDoc)
 	}
 }
+
+func TestDMLReturningRowSchemaNestedJSON(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE rjson (id INT PRIMARY KEY, j JSON) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE rjson: %v", err)
+	}
+	var nested int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO rjson (id, j) VALUES (1, '{"nested":7}') RETURNING j.nested`).Scan(&nested); err != nil {
+		t.Fatalf("INSERT RETURNING j.nested: %v", err)
+	}
+	if nested != 7 {
+		t.Fatalf("INSERT RETURNING j.nested = %d, want 7", nested)
+	}
+}

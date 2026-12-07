@@ -69,6 +69,13 @@ func rowValueToQueryValue(col collections.RowColumnDef, rv collections.RowValue)
 	case collections.RowColBytes:
 		return query.BytesValue(append([]byte(nil), rv.Bytes...))
 	case collections.RowColJSON:
+		if len(rv.Bytes) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(rv.Bytes))
+			dec.UseNumber()
+			if v, err := decodeOrderedJSONValue(dec); err == nil {
+				return v
+			}
+		}
 		return query.BytesValue(append([]byte(nil), rv.Bytes...))
 	case collections.RowColFloat32Vector:
 		elems := make([]query.Value, len(rv.Float32Vector))
