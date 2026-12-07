@@ -650,6 +650,63 @@ func (s *TwoPCCoordinatorStore) PendingRecoveries() []TwoPCRecord {
 	return out
 }
 
+// TwoPCCoordinatorStats is a point-in-time telemetry snapshot of a
+// TwoPCCoordinatorStore.
+type TwoPCCoordinatorStats struct {
+	// DecisionsRecorded is the total number of durable 2PC transaction decision
+	// records tracked in the store (including replayed records).
+	DecisionsRecorded uint64 `json:"decisions_recorded"`
+	CommitDecisions   int    `json:"commit_decisions"`
+	AbortDecisions    int    `json:"abort_decisions"`
+	ResolvedDecisions int    `json:"resolved_decisions"`
+	PendingRecoveries int    `json:"pending_recoveries"`
+	PendingCommits    int    `json:"pending_commits"`
+	PendingAborts     int    `json:"pending_aborts"`
+	SyncPendingCount  int    `json:"sync_pending_count"`
+	Fenced            bool   `json:"fenced"`
+	FencedError       string `json:"fenced_error,omitempty"`
+}
+
+// Stats returns a thread-safe point-in-time telemetry snapshot of s.
+// Safe to call on a nil receiver.
+func (s *TwoPCCoordinatorStore) Stats() TwoPCCoordinatorStats {
+	if s == nil {
+		return TwoPCCoordinatorStats{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stats := TwoPCCoordinatorStats{
+		DecisionsRecorded: uint64(len(s.records)),
+	}
+	for _, rec := range s.records {
+		switch rec.Decision {
+		case DecisionCommit:
+			stats.CommitDecisions++
+		case DecisionAbort:
+			stats.AbortDecisions++
+		}
+		if rec.Resolved {
+			stats.ResolvedDecisions++
+		} else {
+			stats.PendingRecoveries++
+			switch rec.Decision {
+			case DecisionCommit:
+				stats.PendingCommits++
+			case DecisionAbort:
+				stats.PendingAborts++
+			}
+		}
+		if rec.SyncPending {
+			stats.SyncPendingCount++
+		}
+	}
+	if s.fencedErr != nil {
+		stats.Fenced = true
+		stats.FencedError = s.fencedErr.Error()
+	}
+	return stats
+}
+
 // Close flushes and closes the underlying log file. Idempotent.
 func (s *TwoPCCoordinatorStore) Close() error {
 	s.mu.Lock()
@@ -838,6 +895,7 @@ type Shard2PCParticipant struct {
 	prepared            map[string]*shardPreparedTxn
 	committed           map[string]uint64
 	aborted             map[string]struct{}
+	staleAbortedTotal   uint64
 }
 
 // NewShard2PCParticipant constructs a new in-memory per-shard 2PC participant.
@@ -1797,6 +1855,7 @@ func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string 
 			p.releasePreparedLocksLocked(txnID, prep)
 			delete(p.prepared, txnID)
 			p.aborted[txnID] = struct{}{}
+			p.staleAbortedTotal++
 			aborted = append(aborted, txnID)
 		}
 	}
@@ -1816,6 +1875,42 @@ func (p *Shard2PCParticipant) LockedKeyCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.locks)
+}
+
+// Shard2PCParticipantStats is a point-in-time telemetry snapshot of a
+// Shard2PCParticipant.
+type Shard2PCParticipantStats struct {
+	GroupID           string `json:"group_id"`
+	PreparedCount     int    `json:"prepared_count"`
+	LockedKeyCount    int    `json:"locked_key_count"`
+	CommittedCount    int    `json:"committed_count"`
+	AbortedCount      int    `json:"aborted_count"`
+	StaleAbortedTotal uint64 `json:"stale_aborted_total"`
+	Fenced            bool   `json:"fenced"`
+	FencedError       string `json:"fenced_error,omitempty"`
+}
+
+// Stats returns a thread-safe point-in-time telemetry snapshot of p.
+// Safe to call on a nil receiver.
+func (p *Shard2PCParticipant) Stats() Shard2PCParticipantStats {
+	if p == nil {
+		return Shard2PCParticipantStats{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	stats := Shard2PCParticipantStats{
+		GroupID:           p.groupID,
+		PreparedCount:     len(p.prepared),
+		LockedKeyCount:    len(p.locks),
+		CommittedCount:    len(p.committed),
+		AbortedCount:      len(p.aborted),
+		StaleAbortedTotal: p.staleAbortedTotal,
+	}
+	if p.fencedErr != nil {
+		stats.Fenced = true
+		stats.FencedError = p.fencedErr.Error()
+	}
+	return stats
 }
 
 // --- Background Recovery Reaper ---
@@ -1878,9 +1973,51 @@ type TwoPCRecoveryReaper struct {
 
 	mu      sync.Mutex
 	started bool
+	running bool
 	closed  bool
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+
+	sweepsTotal            uint64
+	resolvedTotal          uint64
+	orphanAbortedTotal     uint64
+	errorsTotal            uint64
+	lastSweepUnixNano      int64
+	lastSweepDurationNanos int64
+	lastError              string
+}
+
+// TwoPCRecoveryReaperStats is a point-in-time telemetry snapshot of a
+// TwoPCRecoveryReaper.
+type TwoPCRecoveryReaperStats struct {
+	Running                bool   `json:"running"`
+	SweepsTotal            uint64 `json:"sweeps_total"`
+	ResolvedTotal          uint64 `json:"resolved_total"`
+	OrphanAbortedTotal     uint64 `json:"orphan_aborted_total"`
+	ErrorsTotal            uint64 `json:"errors_total"`
+	LastSweepUnixNano      int64  `json:"last_sweep_unix_nano"`
+	LastSweepDurationNanos int64  `json:"last_sweep_duration_nanos"`
+	LastError              string `json:"last_error,omitempty"`
+}
+
+// Stats returns a thread-safe point-in-time telemetry snapshot of r.
+// Safe to call on a nil receiver.
+func (r *TwoPCRecoveryReaper) Stats() TwoPCRecoveryReaperStats {
+	if r == nil {
+		return TwoPCRecoveryReaperStats{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return TwoPCRecoveryReaperStats{
+		Running:                r.running,
+		SweepsTotal:            r.sweepsTotal,
+		ResolvedTotal:          r.resolvedTotal,
+		OrphanAbortedTotal:     r.orphanAbortedTotal,
+		ErrorsTotal:            r.errorsTotal,
+		LastSweepUnixNano:      r.lastSweepUnixNano,
+		LastSweepDurationNanos: r.lastSweepDurationNanos,
+		LastError:              r.lastError,
+	}
 }
 
 // NewTwoPCRecoveryReaper creates a new background recovery reaper.
@@ -1942,6 +2079,7 @@ func (r *TwoPCRecoveryReaper) Start(ctx context.Context) {
 	runCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
 	r.started = true
+	r.running = true
 	r.wg.Add(1)
 	r.mu.Unlock()
 
@@ -1949,7 +2087,12 @@ func (r *TwoPCRecoveryReaper) Start(ctx context.Context) {
 }
 
 func (r *TwoPCRecoveryReaper) loop(ctx context.Context) {
-	defer r.wg.Done()
+	defer func() {
+		r.mu.Lock()
+		r.running = false
+		r.mu.Unlock()
+		r.wg.Done()
+	}()
 	// Run an immediate sweep on startup so reloaded pending decisions converge promptly.
 	r.RunOnce(ctx)
 
@@ -1975,7 +2118,21 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	sweepStart := time.Now()
 	resolved := 0
+	var orphanAborted uint64
+	var sweepErrors uint64
+	var lastErr string
+	recordErr := func(txnID, groupID string, err error) {
+		if err == nil {
+			return
+		}
+		sweepErrors++
+		lastErr = err.Error()
+		if r.onError != nil {
+			r.onError(txnID, groupID, err)
+		}
+	}
 
 	// 1. Drive all durably recorded pending decisions to convergence.
 	pending := r.store.PendingRecoveries()
@@ -1986,9 +2143,7 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 		stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
 		if rec.SyncPending {
 			if err := r.store.EnsureSynced(stepCtx, rec.TxnID); err != nil {
-				if r.onError != nil {
-					r.onError(rec.TxnID, "", err)
-				}
+				recordErr(rec.TxnID, "", err)
 				cancel()
 				continue
 			}
@@ -2009,16 +2164,14 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			}
 			if err != nil {
 				allOK = false
-				if r.onError != nil {
-					r.onError(rec.TxnID, p.GroupID, err)
-				}
+				recordErr(rec.TxnID, p.GroupID, err)
 			}
 		}
 		if allOK {
 			if err := r.store.MarkResolved(stepCtx, rec.TxnID); err == nil {
 				resolved++
-			} else if r.onError != nil {
-				r.onError(rec.TxnID, "", err)
+			} else {
+				recordErr(rec.TxnID, "", err)
 			}
 		}
 		cancel()
@@ -2080,9 +2233,7 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 					stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
 					if rec.SyncPending {
 						if err := r.store.EnsureSynced(stepCtx, txnID); err != nil {
-							if r.onError != nil {
-								r.onError(txnID, "", err)
-							}
+							recordErr(txnID, "", err)
 							cancel()
 							continue
 						}
@@ -2091,14 +2242,14 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 					for _, gid := range groupIDs {
 						if err := r.driver.AbortShard(stepCtx, txnID, gid); err != nil && !errors.Is(err, ErrTwoPCNotPrepared) {
 							allOK = false
-							if r.onError != nil {
-								r.onError(txnID, gid, err)
-							}
+							recordErr(txnID, gid, err)
 						}
 					}
 					if allOK {
 						if !rec.Resolved {
-							_ = r.store.MarkResolved(stepCtx, txnID)
+							if err := r.store.MarkResolved(stepCtx, txnID); err != nil {
+								recordErr(txnID, "", err)
+							}
 						}
 						resolved++
 					}
@@ -2119,8 +2270,8 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
 			// Fence any late DecisionCommit by persisting DecisionAbort FIRST.
 			if err := r.store.RecordDecision(stepCtx, txnID, DecisionAbort, parts); err != nil {
-				if !errors.Is(err, ErrTwoPCConflictingDecision) && r.onError != nil {
-					r.onError(txnID, "", err)
+				if !errors.Is(err, ErrTwoPCConflictingDecision) {
+					recordErr(txnID, "", err)
 				}
 				cancel()
 				continue
@@ -2129,21 +2280,36 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			for _, gid := range groupIDs {
 				if err := r.driver.AbortShard(stepCtx, txnID, gid); err != nil && !errors.Is(err, ErrTwoPCNotPrepared) {
 					allOK = false
-					if r.onError != nil {
-						r.onError(txnID, gid, err)
-					}
+					recordErr(txnID, gid, err)
 				}
 			}
 			if allOK {
 				if err := r.store.MarkResolved(stepCtx, txnID); err == nil {
 					resolved++
-				} else if r.onError != nil {
-					r.onError(txnID, "", err)
+					orphanAborted++
+				} else {
+					recordErr(txnID, "", err)
 				}
 			}
 			cancel()
 		}
 	}
+
+	dur := time.Since(sweepStart).Nanoseconds()
+	if dur < 0 {
+		dur = 0
+	}
+	r.mu.Lock()
+	r.sweepsTotal++
+	r.resolvedTotal += uint64(resolved)
+	r.orphanAbortedTotal += orphanAborted
+	r.errorsTotal += sweepErrors
+	r.lastSweepUnixNano = r.now().UnixNano()
+	r.lastSweepDurationNanos = dur
+	if lastErr != "" {
+		r.lastError = lastErr
+	}
+	r.mu.Unlock()
 
 	return resolved
 }

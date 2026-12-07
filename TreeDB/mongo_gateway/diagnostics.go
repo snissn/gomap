@@ -396,8 +396,14 @@ func (s *Server) serverStatusResponse(command wire.Document) (wire.Document, err
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
-	if doc, err, rejected := s.rejectClusterRoutedLocalMetadataRead("serverStatus"); rejected {
-		return doc, err
+	var twoPCProvider ClusterTwoPCMetricsProvider
+	if s != nil && s.ClusterSubmitter != nil {
+		twoPCProvider, _ = s.ClusterSubmitter.(ClusterTwoPCMetricsProvider)
+	}
+	if twoPCProvider == nil {
+		if doc, err, rejected := s.rejectClusterRoutedLocalMetadataRead("serverStatus"); rejected {
+			return doc, err
+		}
 	}
 	uptime, commands, _, droppedCommands, droppedNamespaces := s.diagnosticsSnapshot()
 	var currentConns int64
@@ -436,13 +442,79 @@ func (s *Server) serverStatusResponse(command wire.Document) (wire.Document, err
 		{Key: "connections", Value: bson.D{{Key: "current", Value: currentConns}}},
 		{Key: "cursors", Value: bson.D{{Key: "open", Value: s.cursorCount.Load()}}},
 		{Key: "opcounters", Value: opcounters},
-		{Key: "metrics", Value: bson.D{{Key: "treedb", Value: bson.D{{Key: "commands", Value: commandDoc}, {Key: "droppedCommandMetrics", Value: droppedCommands}, {Key: "droppedNamespaceMetrics", Value: droppedNamespaces}}}}},
+		{Key: "metrics", Value: bson.D{{Key: "treedb", Value: serverStatusTreeDBMetrics(commandDoc, droppedCommands, droppedNamespaces, twoPCProvider)}}},
 	}
 	if s.diagnosticCommandWALEnabled != nil {
 		response = append(response, bson.E{Key: "storage", Value: bson.D{{Key: "treedb", Value: bson.D{{Key: "commandWAL", Value: s.diagnosticCommandWALEnabled()}}}}})
 	}
 	response = append(response, bson.E{Key: "ok", Value: 1.0})
 	return marshalDocument(response)
+}
+
+func serverStatusTreeDBMetrics(commandDoc bson.D, droppedCommands, droppedNamespaces int64, twoPCProvider ClusterTwoPCMetricsProvider) bson.D {
+	treedbMetrics := bson.D{
+		{Key: "commands", Value: commandDoc},
+		{Key: "droppedCommandMetrics", Value: droppedCommands},
+		{Key: "droppedNamespaceMetrics", Value: droppedNamespaces},
+	}
+	if twoPCProvider != nil {
+		treedbMetrics = append(treedbMetrics, bson.E{Key: "twoPC", Value: twoPCClusterMetricsToBSON(twoPCProvider.TwoPCMetricsSnapshot())})
+	}
+	return treedbMetrics
+}
+
+func twoPCClusterMetricsToBSON(snap TwoPCClusterMetrics) bson.D {
+	coord := bson.D{
+		{Key: "decisionsRecorded", Value: int64(snap.Coordinator.DecisionsRecorded)},
+		{Key: "commitDecisions", Value: int64(snap.Coordinator.CommitDecisions)},
+		{Key: "abortDecisions", Value: int64(snap.Coordinator.AbortDecisions)},
+		{Key: "resolvedDecisions", Value: int64(snap.Coordinator.ResolvedDecisions)},
+		{Key: "pendingRecoveries", Value: int64(snap.Coordinator.PendingRecoveries)},
+		{Key: "pendingCommits", Value: int64(snap.Coordinator.PendingCommits)},
+		{Key: "pendingAborts", Value: int64(snap.Coordinator.PendingAborts)},
+		{Key: "syncPendingCount", Value: int64(snap.Coordinator.SyncPendingCount)},
+		{Key: "fenced", Value: snap.Coordinator.Fenced},
+	}
+	if snap.Coordinator.FencedError != "" {
+		coord = append(coord, bson.E{Key: "fencedError", Value: snap.Coordinator.FencedError})
+	}
+
+	reaper := bson.D{
+		{Key: "running", Value: snap.Reaper.Running},
+		{Key: "sweepsTotal", Value: int64(snap.Reaper.SweepsTotal)},
+		{Key: "resolvedTotal", Value: int64(snap.Reaper.ResolvedTotal)},
+		{Key: "orphanAbortedTotal", Value: int64(snap.Reaper.OrphanAbortedTotal)},
+		{Key: "errorsTotal", Value: int64(snap.Reaper.ErrorsTotal)},
+		{Key: "lastSweepUnixNano", Value: snap.Reaper.LastSweepUnixNano},
+		{Key: "lastSweepDurationNanos", Value: snap.Reaper.LastSweepDurationNanos},
+	}
+	if snap.Reaper.LastError != "" {
+		reaper = append(reaper, bson.E{Key: "lastError", Value: snap.Reaper.LastError})
+	}
+
+	participants := make(bson.A, 0, len(snap.Participants))
+	for _, p := range snap.Participants {
+		doc := bson.D{
+			{Key: "groupId", Value: p.GroupID},
+			{Key: "preparedCount", Value: int64(p.PreparedCount)},
+			{Key: "lockedKeyCount", Value: int64(p.LockedKeyCount)},
+			{Key: "committedCount", Value: int64(p.CommittedCount)},
+			{Key: "abortedCount", Value: int64(p.AbortedCount)},
+			{Key: "staleAbortedTotal", Value: int64(p.StaleAbortedTotal)},
+			{Key: "fenced", Value: p.Fenced},
+		}
+		if p.FencedError != "" {
+			doc = append(doc, bson.E{Key: "fencedError", Value: p.FencedError})
+		}
+		participants = append(participants, doc)
+	}
+
+	return bson.D{
+		{Key: "reaperEnabled", Value: snap.ReaperEnabled},
+		{Key: "coordinator", Value: coord},
+		{Key: "reaper", Value: reaper},
+		{Key: "participants", Value: participants},
+	}
 }
 
 // diagnosticOpCounter is intentionally conservative: only operations whose

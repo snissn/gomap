@@ -2629,3 +2629,283 @@ func TestTwoPCLogs_RetryRelativePathCurrentDirSyncAfterFailedInitialOpen(t *test
 	}
 
 }
+
+func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
+	// 1. Nil receiver safety.
+	var nilStore *TwoPCCoordinatorStore
+	if got := nilStore.Stats(); got != (TwoPCCoordinatorStats{}) {
+		t.Fatalf("nil store Stats()=%+v, want zero", got)
+	}
+	var nilPart *Shard2PCParticipant
+	if got := nilPart.Stats(); got != (Shard2PCParticipantStats{}) {
+		t.Fatalf("nil participant Stats()=%+v, want zero", got)
+	}
+	var nilReaper *TwoPCRecoveryReaper
+	if got := nilReaper.Stats(); got != (TwoPCRecoveryReaperStats{}) {
+		t.Fatalf("nil reaper Stats()=%+v, want zero", got)
+	}
+
+	ctx := context.Background()
+
+	// 2. TwoPCCoordinatorStore.Stats() across commit, abort, resolved, syncPending, and fenced.
+	storePath := filepath.Join(t.TempDir(), "stats-coord.jsonl")
+	store, err := OpenTwoPCCoordinatorStore(storePath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if err := store.RecordDecision(ctx, "txn-commit-1", DecisionCommit, []TwoPCParticipant{{GroupID: "g1", CommitToken: 1}}); err != nil {
+		t.Fatalf("RecordDecision commit-1: %v", err)
+	}
+	if err := store.RecordDecision(ctx, "txn-abort-1", DecisionAbort, []TwoPCParticipant{{GroupID: "g1"}}); err != nil {
+		t.Fatalf("RecordDecision abort-1: %v", err)
+	}
+	if err := store.MarkResolved(ctx, "txn-commit-1"); err != nil {
+		t.Fatalf("MarkResolved commit-1: %v", err)
+	}
+
+	// Inject a sync failure to exercise SyncPendingCount.
+	store.mu.Lock()
+	store.syncFn = func(*os.File) error { return errors.New("injected sync failure") }
+	store.mu.Unlock()
+	if err := store.RecordDecision(ctx, "txn-commit-sync-pending", DecisionCommit, []TwoPCParticipant{{GroupID: "g1", CommitToken: 2}}); err == nil {
+		t.Fatal("expected sync failure on txn-commit-sync-pending")
+	}
+
+	st := store.Stats()
+	if st.DecisionsRecorded != 3 || st.CommitDecisions != 2 || st.AbortDecisions != 1 ||
+		st.ResolvedDecisions != 1 || st.PendingRecoveries != 2 ||
+		st.PendingCommits != 1 || st.PendingAborts != 1 ||
+		st.SyncPendingCount != 1 || st.Fenced || st.FencedError != "" {
+		t.Fatalf("unexpected coordinator stats before fencing: %+v", st)
+	}
+
+	// Clear sync failure and ensure EnsureSynced clears SyncPendingCount.
+	store.mu.Lock()
+	store.syncFn = nil
+	store.mu.Unlock()
+	if err := store.EnsureSynced(ctx, "txn-commit-sync-pending"); err != nil {
+		t.Fatalf("EnsureSynced: %v", err)
+	}
+	if st := store.Stats(); st.SyncPendingCount != 0 {
+		t.Fatalf("expected SyncPendingCount=0 after EnsureSynced, got %+v", st)
+	}
+
+	// Exercise fenced state.
+	store.mu.Lock()
+	store.fencedErr = errors.New("coordinator fenced test")
+	store.mu.Unlock()
+	if st := store.Stats(); !st.Fenced || st.FencedError != "coordinator fenced test" {
+		t.Fatalf("expected fenced coordinator stats, got %+v", st)
+	}
+
+	// 3. Shard2PCParticipant.Stats() across prepare, commit, abort, stale abort, and fenced.
+	nowVal := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return nowVal
+	}
+	advanceNow := func(d time.Duration) {
+		nowMu.Lock()
+		nowVal = nowVal.Add(d)
+		nowMu.Unlock()
+	}
+
+	part := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "shard-stats",
+		CommitFn: func(context.Context, []Shard2PCWrite) error {
+			return nil
+		},
+		Now: nowFn,
+	})
+
+	rec1, err := part.Prepare(ctx, "p-commit", []Shard2PCWrite{
+		{Collection: "db.c", DocumentID: []byte("k1"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k1"}`)},
+		{Collection: "db.c", DocumentID: []byte("k2"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k2"}`)},
+	}, 0)
+	if err != nil {
+		t.Fatalf("Prepare p-commit: %v", err)
+	}
+	pst := part.Stats()
+	if pst.GroupID != "shard-stats" || pst.PreparedCount != 1 || pst.LockedKeyCount != 2 ||
+		pst.CommittedCount != 0 || pst.AbortedCount != 0 || pst.StaleAbortedTotal != 0 || pst.Fenced {
+		t.Fatalf("unexpected participant stats after prepare: %+v", pst)
+	}
+
+	if err := part.Commit(ctx, "p-commit", rec1.CommitToken); err != nil {
+		t.Fatalf("Commit p-commit: %v", err)
+	}
+	if _, err := part.Prepare(ctx, "p-abort", []Shard2PCWrite{
+		{Collection: "db.c", DocumentID: []byte("k3"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k3"}`)},
+	}, 0); err != nil {
+		t.Fatalf("Prepare p-abort: %v", err)
+	}
+	if err := part.Abort(ctx, "p-abort"); err != nil {
+		t.Fatalf("Abort p-abort: %v", err)
+	}
+	if _, err := part.Prepare(ctx, "p-stale", []Shard2PCWrite{
+		{Collection: "db.c", DocumentID: []byte("k4"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"k4"}`)},
+	}, 0); err != nil {
+		t.Fatalf("Prepare p-stale: %v", err)
+	}
+	advanceNow(2 * time.Minute)
+	if aborted := part.AbortStalePrepared(time.Minute); len(aborted) != 1 || aborted[0] != "p-stale" {
+		t.Fatalf("AbortStalePrepared=%v, want [p-stale]", aborted)
+	}
+
+	pst = part.Stats()
+	if pst.PreparedCount != 0 || pst.LockedKeyCount != 0 ||
+		pst.CommittedCount != 1 || pst.AbortedCount != 2 ||
+		pst.StaleAbortedTotal != 1 || pst.Fenced {
+		t.Fatalf("unexpected participant stats after commit/abort/stale: %+v", pst)
+	}
+
+	part.mu.Lock()
+	part.fencedErr = errors.New("participant fenced test")
+	part.mu.Unlock()
+	if pst := part.Stats(); !pst.Fenced || pst.FencedError != "participant fenced test" {
+		t.Fatalf("expected fenced participant stats, got %+v", pst)
+	}
+
+	// 4. TwoPCRecoveryReaper.Stats() across error, pending resolve, orphan abort, Start/Close, and -race polling.
+	reaperStore, err := OpenTwoPCCoordinatorStore(filepath.Join(t.TempDir(), "reaper-stats.jsonl"))
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore reaper: %v", err)
+	}
+	defer func() { _ = reaperStore.Close() }()
+
+	reaperPart := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:  "g1",
+		CommitFn: func(context.Context, []Shard2PCWrite) error { return nil },
+		Now:      nowFn,
+	})
+
+	// Prepare one txn with a durable commit decision and one orphan txn without any decision.
+	cRec, err := reaperPart.Prepare(ctx, "reap-commit", []Shard2PCWrite{
+		{Collection: "db.c", DocumentID: []byte("rk1"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"rk1"}`)},
+	}, 0)
+	if err != nil {
+		t.Fatalf("Prepare reap-commit: %v", err)
+	}
+	if err := reaperStore.RecordDecision(ctx, "reap-commit", DecisionCommit, []TwoPCParticipant{
+		{GroupID: "g1", CommitToken: cRec.CommitToken},
+	}); err != nil {
+		t.Fatalf("RecordDecision reap-commit: %v", err)
+	}
+	if _, err := reaperPart.Prepare(ctx, "reap-orphan", []Shard2PCWrite{
+		{Collection: "db.c", DocumentID: []byte("rk2"), Op: Shard2PCWritePut, Document: []byte(`{"_id":"rk2"}`)},
+	}, 0); err != nil {
+		t.Fatalf("Prepare reap-orphan: %v", err)
+	}
+
+	var failCommit atomic.Bool
+	failCommit.Store(true)
+	driver := &testTwoPCStatsDriver{
+		part:       reaperPart,
+		failCommit: &failCommit,
+	}
+
+	reaper, err := NewTwoPCRecoveryReaper(TwoPCRecoveryReaperOptions{
+		Store:          reaperStore,
+		Driver:         driver,
+		PreparedLister: driver,
+		Interval:       10 * time.Millisecond,
+		OrphanAbortAge: 30 * time.Second,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewTwoPCRecoveryReaper: %v", err)
+	}
+
+	// Sweep 1: commit fails transiently, orphan not old enough yet.
+	if n := reaper.RunOnce(ctx); n != 0 {
+		t.Fatalf("RunOnce sweep 1 resolved=%d, want 0", n)
+	}
+	rst := reaper.Stats()
+	if rst.Running || rst.SweepsTotal != 1 || rst.ResolvedTotal != 0 ||
+		rst.OrphanAbortedTotal != 0 || rst.ErrorsTotal != 1 ||
+		rst.LastSweepUnixNano == 0 || rst.LastError == "" {
+		t.Fatalf("unexpected reaper stats after failing sweep: %+v", rst)
+	}
+
+	// Sweep 2: heal commit failure and advance clock past OrphanAbortAge.
+	failCommit.Store(false)
+	advanceNow(time.Minute)
+	if n := reaper.RunOnce(ctx); n != 2 {
+		t.Fatalf("RunOnce sweep 2 resolved=%d, want 2", n)
+	}
+	rst = reaper.Stats()
+	if rst.SweepsTotal != 2 || rst.ResolvedTotal != 2 ||
+		rst.OrphanAbortedTotal != 1 || rst.ErrorsTotal != 1 ||
+		rst.LastSweepDurationNanos < 0 {
+		t.Fatalf("unexpected reaper stats after recovery sweep: %+v", rst)
+	}
+
+	// Start background reaper and poll Stats() concurrently under -race, then Close().
+	reaper.Start(ctx)
+	var wg sync.WaitGroup
+	stopPoll := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				_ = reaper.Stats()
+				_ = reaperStore.Stats()
+				_ = reaperPart.Stats()
+			}
+		}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := reaper.Stats(); st.Running && st.SweepsTotal >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st := reaper.Stats(); !st.Running || st.SweepsTotal < 3 {
+		close(stopPoll)
+		wg.Wait()
+		_ = reaper.Close()
+		t.Fatalf("expected running reaper with SweepsTotal>=3, got %+v", st)
+	}
+
+	if err := reaper.Close(); err != nil {
+		close(stopPoll)
+		wg.Wait()
+		t.Fatalf("reaper.Close: %v", err)
+	}
+	close(stopPoll)
+	wg.Wait()
+
+	if st := reaper.Stats(); st.Running {
+		t.Fatalf("expected Running=false after Close, got %+v", st)
+	}
+}
+
+type testTwoPCStatsDriver struct {
+	part       *Shard2PCParticipant
+	failCommit *atomic.Bool
+}
+
+func (d *testTwoPCStatsDriver) CommitShard(ctx context.Context, txnID, _ string, commitToken uint64) error {
+	if d.failCommit != nil && d.failCommit.Load() {
+		return errors.New("injected commit error")
+	}
+	return d.part.Commit(ctx, txnID, commitToken)
+}
+
+func (d *testTwoPCStatsDriver) AbortShard(ctx context.Context, txnID, _ string) error {
+	return d.part.Abort(ctx, txnID)
+}
+
+func (d *testTwoPCStatsDriver) ListPreparedShards() []TwoPCPreparedMeta {
+	return d.part.ListPrepared()
+}
