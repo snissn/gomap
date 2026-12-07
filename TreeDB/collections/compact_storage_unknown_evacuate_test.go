@@ -22,10 +22,19 @@ func TestCompactStorage_UnknownSegmentEvacuation_StreamsWithoutFullMaterializati
 
 	dir := t.TempDir()
 	backend, cleanup := openVectorCompactionSoakDB(t, treedb.ProfileCommandWALDurable, dir)
-	t.Cleanup(func() { _ = cleanup() })
+	closedInitial := false
+	t.Cleanup(func() {
+		if !closedInitial {
+			_ = cleanup()
+		}
+	})
 
 	mgr := NewCollectionManager(backend)
-	t.Cleanup(func() { _ = mgr.Close() })
+	t.Cleanup(func() {
+		if !closedInitial {
+			_ = mgr.Close()
+		}
+	})
 
 	meta := &CollectionMeta{
 		Name: "bluesky_like",
@@ -165,6 +174,56 @@ func TestCompactStorage_UnknownSegmentEvacuation_StreamsWithoutFullMaterializati
 		if err != nil || len(doc) == 0 {
 			t.Fatalf("Get(%s) after evacuation failed: len=%d err=%v", id, len(doc), err)
 		}
+	}
+
+	// Close and reopen the database to verify that the remapped manifest and
+	// copied column assets are durable and recoverable after reopening.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close manager before reopen: %v", err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatalf("Close DB before reopen: %v", err)
+	}
+	closedInitial = true
+
+	reopenedBackend, reopenedCleanup := openVectorCompactionSoakDB(t, treedb.ProfileCommandWALDurable, dir)
+	t.Cleanup(func() { _ = reopenedCleanup() })
+	reopenedMgr := NewCollectionManager(reopenedBackend)
+	t.Cleanup(func() { _ = reopenedMgr.Close() })
+	reopenedCol, err := reopenedMgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+
+	dryReopen, err := reopenedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC(DryRun) after reopen: %v", err)
+	}
+	if !dryReopen.Plan.Complete || dryReopen.Plan.Segments.Unknown != 0 || dryReopen.SegmentsEligible != 0 {
+		t.Fatalf("expected clean reachability after reopen, got complete=%t unknown=%d eligible=%d",
+			dryReopen.Plan.Complete, dryReopen.Plan.Segments.Unknown, dryReopen.SegmentsEligible)
+	}
+	for _, idx := range []int{0, 12345, 49999, 50000, totalRows - 1} {
+		id := []byte(fmt.Sprintf("bsky-%08d", idx))
+		doc, err := reopenedCol.Get(id)
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen failed: len=%d err=%v", id, len(doc), err)
+		}
+	}
+	// Verify remapped typed-column assets via a column scan after reopen.
+	reopenSummary, err := reopenedCol.inspectTypedStorageManifestSummary(ctx)
+	if err != nil {
+		t.Fatalf("inspectTypedStorageManifestSummary after reopen: %v", err)
+	}
+	if reopenSummary.liveRows != totalRows {
+		t.Fatalf("reopened manifest liveRows=%d, want %d", reopenSummary.liveRows, totalRows)
+	}
+	reopenCount, err := reopenedCol.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments after reopen: %v", err)
+	}
+	if reopenCount.Count != int64(totalRows) {
+		t.Fatalf("reopened CountDocuments=%d, want %d", reopenCount.Count, totalRows)
 	}
 }
 

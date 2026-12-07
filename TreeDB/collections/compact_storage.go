@@ -891,8 +891,14 @@ func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context)
 				tsStats.RewriteSegmentsRewritten > 0 ||
 				tsStats.GCSegmentsDeleted > 0
 			if err != nil {
-				if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint && !tsMutated {
-					return false, nil
+				if isBenignCollectionAutoMaintainError(err) {
+					if tsStats.Enabled && tsMutated {
+						didWork = true
+						if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+							typedStorageMutatedWithoutCheckpoint = true
+						}
+					}
+					continue
 				}
 				return false, err
 			}
@@ -991,6 +997,13 @@ func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
 func isBenignCollectionAutoMaintainError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) ||
+		errors.Is(err, ErrColumnAssetGCPlanStale) ||
+		errors.Is(err, ErrConcurrentMutation) ||
+		errors.Is(err, errColumnAssetRewritePublishPreflightFailed) ||
+		errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "replacement requires two recoverable durable slots") ||
