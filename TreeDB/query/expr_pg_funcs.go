@@ -1889,6 +1889,18 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 			i += 2
 			continue
 		}
+		if hasPrefixFold(rest, "PL") {
+			hasSign = true
+			tokens = append(tokens, numMaskToken{kind: '+'})
+			i += 2
+			continue
+		}
+		if hasPrefixFold(rest, "SG") {
+			hasSign = true
+			tokens = append(tokens, numMaskToken{kind: 'G'})
+			i += 2
+			continue
+		}
 		if hasPrefixFold(rest, "PR") {
 			hasSign = true
 			isPR = true
@@ -2127,6 +2139,18 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 				out = append(out, '-')
 			} else if !fm {
 				out = append(out, ' ')
+			}
+		case '+':
+			if !neg {
+				out = append(out, '+')
+			} else if !fm {
+				out = append(out, ' ')
+			}
+		case 'G':
+			if neg {
+				out = append(out, '-')
+			} else {
+				out = append(out, '+')
 			}
 		case 'P':
 			if neg {
@@ -2725,7 +2749,15 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				}
 				si += ssz
 			} else if c == ' ' || c == '\t' {
+				before := si
 				skipSpaces()
+				if si == before && si < len(s) && !isASCIIAlphaNum(s[si]) {
+					_, ssz := utf8.DecodeRuneInString(s[si:])
+					if ssz <= 0 {
+						ssz = 1
+					}
+					si += ssz
+				}
 			} else if !isASCIIAlphaNum(c) {
 				skipSpaces()
 				if si < len(s) && !isASCIIAlphaNum(s[si]) {

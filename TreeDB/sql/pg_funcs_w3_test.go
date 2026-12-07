@@ -2567,3 +2567,52 @@ func TestPGWave3_CodexRound38Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound39Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4827003365: recognize PL and SG before single-character tokens in to_char.
+	numCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_char(12, 'FM999PL')`, "12+"},
+		{`SELECT to_char(-12, 'FM999PL')`, "12"},
+		{`SELECT to_char(-12, '999PL')`, " 12 "},
+		{`SELECT to_char(-12, 'FM999SG')`, "12-"},
+		{`SELECT to_char(12, 'FM999SG')`, "12+"},
+		{`SELECT to_char(12, 'SG999')`, "+ 12"},
+	}
+	for _, tc := range numCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// 2. Codex P2 #4827003380: template spaces match non-whitespace separators outside FX mode.
+	dtCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_timestamp('2000/JUN', 'YYYY MON')`, "2000-06-01 00:00:00"},
+		{`SELECT to_date('2000/JUN', 'YYYY MON')`, "2000-06-01"},
+		{`SELECT to_timestamp('2000   JUN', 'YYYY MON')`, "2000-06-01 00:00:00"},
+		{`SELECT to_date('2024-03-05', 'YYYY MM DD')`, "2024-03-05"},
+	}
+	for _, tc := range dtCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+}
