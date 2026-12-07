@@ -1294,3 +1294,53 @@ func TestPGWave3_CodexRound13Regressions(t *testing.T) {
 		t.Fatalf("regexp_matches('aaab', '(a+?)(a+)b') = %q, want [\"a\",\"aa\"]", mGot)
 	}
 }
+
+func TestPGWave3_CodexRound14Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Bound timestamp-format scratch allocations against the arena (#4822917593).
+	emptyQuotedFmt := strings.Repeat(`""`, 100_000)
+	ceEmpty, err := query.CompileExpr(
+		query.Call("TO_CHAR", query.Lit(query.StringValue("2025-01-02 03:04:05")), query.Lit(query.StringValue(emptyQuotedFmt))),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr to_char empty quoted err: %v", err)
+	}
+	v, err := ceEmpty.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("to_char empty quoted literals err: %v", err)
+	}
+	if v.AsString() != "" {
+		t.Fatalf("to_char empty quoted literals = %q, want empty", v.AsString())
+	}
+	// Oversized timestamp output must fail with ErrMemoryLimitExceeded under a small ByteArena.
+	bigTsFmt := strings.Repeat("YYYY", 500)
+	ceBig, err := query.CompileExpr(
+		query.Call("TO_CHAR", query.Lit(query.StringValue("2025-01-02 03:04:05")), query.Lit(query.StringValue(bigTsFmt))),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr to_char big timestamp fmt err: %v", err)
+	}
+	if _, err := ceBig.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for oversized to_char timestamp output under 1KB ByteArena, got %v", err)
+	}
+
+	// 2. Reject to_number input when template consumes no digits (#4822917597).
+	for _, badSQL := range []string{
+		`SELECT to_number('abc', '999')`,
+		`SELECT to_number('', '999')`,
+		`SELECT to_number('   ', '999.99')`,
+	} {
+		var f float64
+		if err := db.QueryRow(badSQL).Scan(&f); err == nil {
+			t.Fatalf("%s: expected error when no digits consumed, got %v", badSQL, f)
+		}
+	}
+}

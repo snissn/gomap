@@ -1171,14 +1171,14 @@ func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena
 		return scalarStringResult(out, arena)
 	case KindDateTime:
 		t := time.UnixMilli(vv.I64).UTC()
-		out, err := pgFormatTimestamp(t, fmtStr)
+		out, err := pgFormatTimestamp(t, fmtStr, arena)
 		if err != nil {
 			return Value{}, err
 		}
 		return scalarStringResult(out, arena)
 	case KindString, KindBytes:
 		if t, ok := parseTimestampValue(vv); ok {
-			out, err := pgFormatTimestamp(t, fmtStr)
+			out, err := pgFormatTimestamp(t, fmtStr, arena)
 			if err != nil {
 				return Value{}, err
 			}
@@ -1199,11 +1199,42 @@ func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena
 	}
 }
 
-func pgFormatTimestamp(t time.Time, fmtStr string) (string, error) {
-	out := make([]byte, 0, len(fmtStr)+32)
-	appendBounded := func(b string) error {
-		if len(b) > maxScalarStringBytes-len(out) {
+func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, error) {
+	maxOut := maxScalarStringBytes
+	arenaBounded := false
+	if arena != nil && arena.maxBytes > 0 {
+		rem := arena.maxBytes - arena.UsedBytes()
+		if rem < 0 {
+			rem = 0
+		}
+		if rem < int64(maxOut) {
+			maxOut = int(rem)
+			arenaBounded = true
+		}
+	}
+	initCap := 64
+	if len(fmtStr) < initCap {
+		initCap = len(fmtStr)
+	}
+	if initCap > maxOut {
+		initCap = maxOut
+	}
+	var out []byte
+	if initCap > 0 {
+		out = make([]byte, 0, initCap)
+	}
+	checkGrow := func(n int) error {
+		if n > maxOut-len(out) {
+			if arenaBounded {
+				return fmt.Errorf("%w: to_char timestamp output (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, len(out)+n, maxOut)
+			}
 			return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		return nil
+	}
+	appendBounded := func(b string) error {
+		if err := checkGrow(len(b)); err != nil {
+			return err
 		}
 		out = append(out, b...)
 		return nil
@@ -1213,8 +1244,8 @@ func pgFormatTimestamp(t time.Time, fmtStr string) (string, error) {
 		s := strconv.AppendInt(tmp[:0], int64(val), 10)
 		if !fm && len(s) < width {
 			pad := width - len(s)
-			if pad+len(s) > maxScalarStringBytes-len(out) {
-				return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			if err := checkGrow(pad + len(s)); err != nil {
+				return err
 			}
 			for k := 0; k < pad; k++ {
 				out = append(out, '0')
@@ -1230,8 +1261,8 @@ func pgFormatTimestamp(t time.Time, fmtStr string) (string, error) {
 		}
 		if !fm && len(name) < 9 {
 			pad := 9 - len(name)
-			if pad > maxScalarStringBytes-len(out) {
-				return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			if err := checkGrow(pad); err != nil {
+				return err
 			}
 			for k := 0; k < pad; k++ {
 				out = append(out, ' ')
@@ -1247,8 +1278,8 @@ func pgFormatTimestamp(t time.Time, fmtStr string) (string, error) {
 				if fmtStr[i] == '\\' && i+1 < len(fmtStr) {
 					i++
 				}
-				if 1 > maxScalarStringBytes-len(out) {
-					return "", fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+				if err := checkGrow(1); err != nil {
+					return "", err
 				}
 				out = append(out, fmtStr[i])
 				i++
@@ -1433,8 +1464,8 @@ func pgFormatTimestamp(t time.Time, fmtStr string) (string, error) {
 			err = appendIntPad(t.Year()%10, 1, fm)
 			i++
 		default:
-			if 1 > maxScalarStringBytes-len(out) {
-				return "", fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			if err := checkGrow(1); err != nil {
+				return "", err
 			}
 			out = append(out, fmtStr[i])
 			i++
@@ -2451,7 +2482,7 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 		}
 	}
 	if !hasDigits {
-		return Float64Value(0), nil
+		return Value{}, fmt.Errorf("to_number: invalid input syntax for type numeric: %q", s)
 	}
 	numStr := string(numBuf[:nLen])
 	f, err := strconv.ParseFloat(numStr, 64)
