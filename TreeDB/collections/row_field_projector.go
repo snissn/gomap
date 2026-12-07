@@ -2026,7 +2026,9 @@ func (c *Collection) BuildRowSchemaFastProjectionWithPK(colNames []string, slotB
 		if !ok {
 			return RowSchemaFastProjection{}, RowColumnDef{}, false
 		}
-		if schema.Columns[colIdx].Type == RowColJSON {
+		switch schema.Columns[colIdx].Type {
+		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
+		default:
 			return RowSchemaFastProjection{}, RowColumnDef{}, false
 		}
 		slots[i] = compiled.colToSorted[colIdx]

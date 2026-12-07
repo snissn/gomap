@@ -331,35 +331,13 @@ func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
 	}, nil
 }
 
-func rowSchemasEqual(a, b *RowSchema) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a == b {
-		return true
-	}
-	if len(a.Columns) != len(b.Columns) {
-		return false
-	}
-	for i := range a.Columns {
-		if a.Columns[i] != b.Columns[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *Collection) storeRowTemplateID(id uint64) {
 	if c == nil || id == 0 {
 		return
 	}
 	c.rowTemplateID.Store(id)
-	if c.writeDomain != nil {
-		if cached := c.writeDomain.catalogCache.Load(); cached != nil && cached.catalog != nil {
-			if rowSchemasEqual(cached.catalog.meta.Options.RowSchema, c.currentMeta().Options.RowSchema) {
-				cached.catalog.rowTemplateID.Store(id)
-			}
-		}
+	if rtc := c.rowTemplateCache; rtc != nil {
+		rtc.rowTemplateID.Store(id)
 	}
 }
 
@@ -368,12 +346,8 @@ func (c *Collection) storeCompiledRowSchema(compiled *compiledRowSchema) {
 		return
 	}
 	c.rowSchemaCompiled.Store(compiled)
-	if c.writeDomain != nil {
-		if cached := c.writeDomain.catalogCache.Load(); cached != nil && cached.catalog != nil {
-			if rowSchemasEqual(cached.catalog.meta.Options.RowSchema, c.currentMeta().Options.RowSchema) {
-				cached.catalog.rowSchemaCompiled.Store(compiled)
-			}
-		}
+	if rtc := c.rowTemplateCache; rtc != nil {
+		rtc.rowSchemaCompiled.Store(compiled)
 	}
 }
 

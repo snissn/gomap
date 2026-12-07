@@ -163,3 +163,57 @@ func TestPKFastPath_RespectsMaxScanDocs(t *testing.T) {
 		t.Fatalf("got err=%v, want query.ErrScanLimitExceeded", err)
 	}
 }
+
+func TestPKFastPath_VectorColumnEmptyTextPKAndFloatMaxInt(t *testing.T) {
+	db, _, cleanup := openStreamTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. VECTOR column projection on ENGINE=row PK range must not silently return NULL.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_vec_row (id BIGINT PRIMARY KEY, emb VECTOR NOT NULL) ENGINE=row`); err != nil {
+		t.Fatalf("create t_vec_row: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_vec_row (id, emb) VALUES ($1, $2)`, int64(1), []float32{1.0, 2.0, 3.0}); err != nil {
+		t.Fatalf("insert t_vec_row: %v", err)
+	}
+	var gotID int64
+	var gotEmb any
+	if err := db.QueryRowContext(ctx, `SELECT id, emb FROM t_vec_row WHERE id >= $1 AND id <= $2 ORDER BY id`, int64(1), int64(1)).Scan(&gotID, &gotEmb); err != nil {
+		t.Fatalf("select t_vec_row: %v", err)
+	}
+	if gotID != 1 || gotEmb == nil {
+		t.Fatalf("t_vec_row returned id=%d emb=%v, want non-nil vector", gotID, gotEmb)
+	}
+
+	// 2. WHERE pk = '' on TEXT PK table must return 0 rows (not "document id cannot be empty").
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t_txt_pk (id TEXT PRIMARY KEY, v BIGINT) ENGINE=row`); err != nil {
+		t.Fatalf("create t_txt_pk: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO t_txt_pk (id, v) VALUES ('alpha', 1)`); err != nil {
+		t.Fatalf("insert t_txt_pk: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT id, v FROM t_txt_pk WHERE id = $1`, "")
+	if err != nil {
+		t.Fatalf("select WHERE id = '' failed: %v", err)
+	}
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("close rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("WHERE id = '' returned %d rows, want 0", n)
+	}
+
+	// 3. RowColFloat64 PK bound with MaxInt64 must not spuriously round-trip on ARM64.
+	var buf [16]byte
+	floatPK := collections.RowColumnDef{Name: "id", Type: collections.RowColFloat64, PrimaryKey: true}
+	if _, ok := encodePKQueryValueForSeekInto(floatPK, query.Int64Value(1<<63-1), &buf); ok {
+		t.Fatalf("encodePKQueryValueForSeekInto(MaxInt64, RowColFloat64) = ok, want false")
+	}
+	if _, ok := encodePKQueryValueForSeekInto(floatPK, query.Uint64Value(^uint64(0)), &buf); ok {
+		t.Fatalf("encodePKQueryValueForSeekInto(MaxUint64, RowColFloat64) = ok, want false")
+	}
+}

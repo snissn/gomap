@@ -40,10 +40,10 @@ func (sel *SelectStmt) getPKFastShape() *pkSelectFastShape {
 	if sel == nil {
 		return nil
 	}
-	sel.pkFastOnce.Do(func() {
-		sel.pkFast = analyzePKFastShape(sel)
-	})
-	return sel.pkFast
+	if sel.pkFast != nil {
+		return sel.pkFast
+	}
+	return analyzePKFastShape(sel)
 }
 
 func extractSimpleColRef(e Expr, tableName, tableAlias string) (string, bool) {
@@ -332,12 +332,12 @@ func encodePKQueryValueForSeekInto(col collections.RowColumnDef, v query.Value, 
 			f = v.F64
 		case query.KindInt64:
 			f = float64(v.I64)
-			if int64(f) != v.I64 {
+			if f >= 0x1p63 || int64(f) != v.I64 {
 				return nil, false
 			}
 		case query.KindUint64:
 			f = float64(v.U64)
-			if uint64(f) != v.U64 {
+			if f >= 0x1p64 || uint64(f) != v.U64 {
 				return nil, false
 			}
 		default:
@@ -354,12 +354,12 @@ func encodePKQueryValueForSeekInto(col collections.RowColumnDef, v query.Value, 
 		}
 		return encodeOrderedUint64HexInto(buf, bits), true
 	case collections.RowColString:
-		if v.Kind == query.KindString {
+		if v.Kind == query.KindString && len(v.Bytes) > 0 {
 			return v.Bytes, true
 		}
 		return nil, false
 	case collections.RowColBytes:
-		if v.Kind == query.KindBytes {
+		if v.Kind == query.KindBytes && len(v.Bytes) > 0 {
 			return v.Bytes, true
 		}
 		return nil, false
