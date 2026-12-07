@@ -158,7 +158,7 @@ doneDoc:
 	}
 }
 
-func TestPGWireColumnStoreReturningStarExtendedProtocol(t *testing.T) {
+func TestPGWireTypedColumnReturningStarExtendedProtocol(t *testing.T) {
 	dir := t.TempDir()
 	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
 		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},

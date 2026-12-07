@@ -2545,15 +2545,15 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 	}
 }
 
-func typedColumnValueTypeToOID(t collections.ColumnStoreValueType) uint32 {
-	switch t {
-	case collections.ColumnStoreValueInt64, collections.ColumnStoreValueUint64:
+func typedFieldValueTypeToOID(v string) uint32 {
+	switch v {
+	case "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 		return OIDInt8
-	case collections.ColumnStoreValueDouble:
+	case "float32", "double":
 		return OIDFloat8
-	case collections.ColumnStoreValueBool:
+	case "bool":
 		return OIDBool
-	case collections.ColumnStoreValueBytes:
+	case "bytes":
 		return OIDBytea
 	default:
 		return OIDText
@@ -2589,7 +2589,7 @@ func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectIt
 			hasTypedLayout = true
 			primaryOIDs = make(map[string]uint32, len(layout.Fields))
 			for _, f := range layout.Fields {
-				primaryOIDs[f.Name] = typedColumnValueTypeToOID(f.ValueType)
+				primaryOIDs[f.Name] = typedFieldValueTypeToOID(string(f.ValueType))
 			}
 		}
 	}
