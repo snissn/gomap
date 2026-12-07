@@ -971,11 +971,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		var tempOwner uint64
 		if s.AsSelect != nil {
 			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts, &tempOwner)
-			if err != nil {
-				return nil, err
-			}
 			if tempOwner != 0 {
 				c.trackTempTable(s.Name, tempOwner)
+			}
+			if err != nil {
+				return nil, err
 			}
 			return driver.RowsAffected(n), nil
 		}

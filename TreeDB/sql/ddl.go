@@ -1159,15 +1159,6 @@ func execCreateTableAsSelect(
 	} else if isView {
 		return 0, fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
 	}
-	if stmt.IfNotExists {
-		exists, err := tableExists(mgr, stmt.Name)
-		if err != nil {
-			return 0, err
-		}
-		if exists {
-			return 0, nil
-		}
-	}
 
 	var (
 		cols      []string
@@ -1379,24 +1370,34 @@ func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, t
 	seen := make(map[string]struct{}, len(cols))
 	mixedTypes := false
 
+	resolved := make([]string, len(cols))
 	for i, raw := range cols {
 		name := strings.TrimSpace(raw)
 		if dot := strings.LastIndexByte(name, '.'); dot >= 0 && dot+1 < len(name) {
 			name = strings.TrimSpace(name[dot+1:])
 		}
 		if name == "" || name == "_doc" || name == "_score" || strings.ContainsAny(name, ".\\\x00") {
-			for k := i + 1; ; k++ {
-				cand := fmt.Sprintf("col%d", k)
-				if _, dup := seen[cand]; !dup {
-					name = cand
-					break
-				}
-			}
+			continue
 		}
 		if _, dup := seen[name]; dup {
 			return nil, nil, false, fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", name, tableName)
 		}
 		seen[name] = struct{}{}
+		resolved[i] = name
+	}
+
+	for i := range cols {
+		name := resolved[i]
+		if name == "" {
+			for k := i + 1; ; k++ {
+				cand := fmt.Sprintf("col%d", k)
+				if _, dup := seen[cand]; !dup {
+					name = cand
+					seen[cand] = struct{}{}
+					break
+				}
+			}
+		}
 		names[i] = name
 
 		fallbackType := ""
@@ -1640,7 +1641,9 @@ func rowColTypeToCTASName(t collections.RowColumnType) string {
 		return "TEXT"
 	case collections.RowColBytes:
 		return "BYTEA"
-	case collections.RowColJSON, collections.RowColFloat32Vector:
+	case collections.RowColJSON:
+		return ctasTypeMixed
+	case collections.RowColFloat32Vector:
 		return "JSON"
 	default:
 		return ""
@@ -1847,6 +1850,9 @@ func validateExprStatic(ctx context.Context, mgr *collections.CollectionManager,
 	case *SubscriptExpr:
 		if err := validateExprStatic(ctx, mgr, n.Target, ctes, seenViews); err != nil {
 			return err
+		}
+		if lit, ok := n.Index.(*LiteralExpr); ok && !lit.Val.IsNullOrMissing() && lit.Val.Kind != query.KindInt64 && lit.Val.Kind != query.KindUint64 {
+			return fmt.Errorf("treedb/sql: array subscript must be an integer, got %v", lit.Val.Kind)
 		}
 		return validateExprStatic(ctx, mgr, n.Index, ctes, seenViews)
 	case *CaseExpr:
@@ -2495,6 +2501,9 @@ func inferCTASExprType(
 			if len(n.Args) == 2 {
 				lt := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 				rt := inferCTASExprType(ctx, mgr, n.Args[1], sourceTypes, params, cteSchemas, seenViews, errOut)
+				if lt == ctasTypeByteaArray || rt == ctasTypeByteaArray {
+					return ctasTypeByteaArray
+				}
 				if lt == ctasTypeMixed || rt == ctasTypeMixed {
 					return ctasTypeMixed
 				}
@@ -2732,17 +2741,41 @@ func inferCTASSubscriptType(
 	seenViews map[string]bool,
 	errOut *error,
 ) string {
-	depth := 0
+	var indices []Expr
 	var cur Expr = sub
 	for {
 		s, ok := cur.(*SubscriptExpr)
 		if !ok {
 			break
 		}
-		depth++
+		indices = append(indices, s.Index)
 		cur = s.Target
 	}
-	return inferCTASArrayElemTypeAtDepth(ctx, mgr, cur, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
+	for i := len(indices) - 1; i >= 0; i-- {
+		idx, ok := evalCTASConstInt(indices[i], params)
+		if !ok || idx < 1 {
+			return inferCTASArrayElemTypeAtDepth(ctx, mgr, cur, i+1, sourceTypes, params, cteSchemas, seenViews, errOut)
+		}
+		switch arr := cur.(type) {
+		case *ArrayExpr:
+			if idx <= int64(len(arr.Elements)) {
+				cur = arr.Elements[idx-1]
+				continue
+			}
+		case *FuncExpr:
+			if arr.Name == "MAKE_ARRAY" && idx <= int64(len(arr.Args)) {
+				cur = arr.Args[idx-1]
+				continue
+			}
+		case *LiteralExpr:
+			if arr.Val.Kind == query.KindArray && idx <= int64(len(arr.Val.Elems)) {
+				cur = &LiteralExpr{Val: arr.Val.Elems[idx-1]}
+				continue
+			}
+		}
+		return inferCTASArrayElemTypeAtDepth(ctx, mgr, cur, i+1, sourceTypes, params, cteSchemas, seenViews, errOut)
+	}
+	return inferCTASExprType(ctx, mgr, cur, sourceTypes, params, cteSchemas, seenViews, errOut)
 }
 
 func inferCTASArrayElemTypeAtDepth(

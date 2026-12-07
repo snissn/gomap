@@ -93,10 +93,16 @@ func TestCreateTableAsSelect(t *testing.T) {
 	})
 
 	t.Run("ctas_if_not_exists_and_duplicate", func(t *testing.T) {
-		if _, err := db.Exec(`CREATE TABLE dst AS SELECT 99 AS id`); err == nil {
+		if _, err := db.Exec(`CREATE TABLE dst_dup AS SELECT 1 AS id`); err != nil {
+			t.Fatalf("seed dst_dup: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO dst_dup VALUES (2), (3)`); err != nil {
+			t.Fatalf("insert dst_dup: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE dst_dup AS SELECT 99 AS id`); err == nil {
 			t.Fatalf("expected error creating duplicate table without IF NOT EXISTS")
 		}
-		res, err := db.Exec(`CREATE TABLE IF NOT EXISTS dst AS SELECT 99 AS id`)
+		res, err := db.Exec(`CREATE TABLE IF NOT EXISTS dst_dup AS SELECT 99 AS id`)
 		if err != nil {
 			t.Fatalf("CTAS IF NOT EXISTS on existing table: %v", err)
 		}
@@ -105,11 +111,11 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		// Existing row count must remain untouched (3).
 		var cnt int64
-		if err := db.QueryRow(`SELECT COUNT(*) FROM dst`).Scan(&cnt); err != nil {
-			t.Fatalf("COUNT dst: %v", err)
+		if err := db.QueryRow(`SELECT COUNT(*) FROM dst_dup`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT dst_dup: %v", err)
 		}
 		if cnt != 3 {
-			t.Fatalf("COUNT dst = %d, want 3", cnt)
+			t.Fatalf("COUNT dst_dup = %d, want 3", cnt)
 		}
 	})
 
@@ -134,12 +140,20 @@ func TestCreateTableAsSelect(t *testing.T) {
 	})
 
 	t.Run("temp_ctas_auto_drops_on_conn_close", func(t *testing.T) {
-		ctx := context.Background()
-		conn, err := db.Conn(ctx)
-		if err != nil {
-			t.Fatalf("db.Conn: %v", err)
+		tempDB := openCTASTestDB(t)
+		tempDB.SetMaxIdleConns(0)
+		if _, err := tempDB.Exec(`CREATE TABLE tmp_src (id INT, name TEXT)`); err != nil {
+			t.Fatalf("CREATE TABLE tmp_src: %v", err)
 		}
-		if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE tmp_ctas AS SELECT id, name FROM src`); err != nil {
+		if _, err := tempDB.Exec(`INSERT INTO tmp_src VALUES (1, 'a'), (2, 'b')`); err != nil {
+			t.Fatalf("INSERT tmp_src: %v", err)
+		}
+		ctx := context.Background()
+		conn, err := tempDB.Conn(ctx)
+		if err != nil {
+			t.Fatalf("tempDB.Conn: %v", err)
+		}
+		if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE tmp_ctas AS SELECT id, name FROM tmp_src`); err != nil {
 			_ = conn.Close()
 			t.Fatalf("CREATE TEMP TABLE AS SELECT: %v", err)
 		}
@@ -155,8 +169,9 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if err := conn.Close(); err != nil {
 			t.Fatalf("conn.Close: %v", err)
 		}
-		if err := db.QueryRow(`SELECT COUNT(*) FROM tmp_ctas`).Scan(&cnt); err == nil {
-			t.Fatalf("expected temp CTAS table to be dropped after conn close")
+		err = tempDB.QueryRow(`SELECT COUNT(*) FROM tmp_ctas`).Scan(&cnt)
+		if !errors.Is(err, collections.ErrCollectionNotFound) {
+			t.Fatalf("expected ErrCollectionNotFound after conn close, got %v", err)
 		}
 	})
 
@@ -1036,22 +1051,40 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("ROUND(MaxInt64, -1) = %q, want 9223372036854775810", rounded)
 		}
 
-		// 4823350863: mixed-element array subscript uses lossless fallback instead of TEXT.
-		if _, err := db.Exec(`CREATE TABLE mix_arr_sub_cp AS SELECT (ARRAY[1, 2.5])[1] AS n WITH NO DATA`); err != nil {
+		// 4823350863 & 4826293407: dynamic mixed-element array subscript uses lossless fallback and preserves numeric kinds.
+		if _, err := db.Exec(`CREATE TABLE mix_arr_idx (i INT)`); err != nil {
+			t.Fatalf("CREATE TABLE mix_arr_idx: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO mix_arr_idx VALUES (1), (2)`); err != nil {
+			t.Fatalf("INSERT mix_arr_idx: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE mix_arr_sub_cp AS SELECT (ARRAY[1, 2.5])[i] AS n FROM mix_arr_idx WITH NO DATA`); err != nil {
 			t.Fatalf("CTAS mixed array subscript WITH NO DATA: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO mix_arr_sub_cp SELECT (ARRAY[1, 2.5])[1]`); err != nil {
-			t.Fatalf("INSERT mixed array subscript [1]: %v", err)
+		if _, err := db.Exec(`INSERT INTO mix_arr_sub_cp SELECT (ARRAY[1, 2.5])[i] FROM mix_arr_idx`); err != nil {
+			t.Fatalf("INSERT mixed array subscript: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO mix_arr_sub_cp SELECT (ARRAY[1, 2.5])[2]`); err != nil {
-			t.Fatalf("INSERT mixed array subscript [2]: %v", err)
+		rows, err := db.Query(`SELECT n FROM mix_arr_sub_cp ORDER BY n ASC`)
+		if err != nil {
+			t.Fatalf("SELECT mix_arr_sub_cp: %v", err)
 		}
-		var mixCnt int64
-		if err := db.QueryRow(`SELECT COUNT(*) FROM mix_arr_sub_cp`).Scan(&mixCnt); err != nil {
-			t.Fatalf("COUNT mix_arr_sub_cp: %v", err)
+		defer func() { _ = rows.Close() }()
+		var gotVals []any
+		for rows.Next() {
+			var v any
+			if err := rows.Scan(&v); err != nil {
+				t.Fatalf("Scan mix_arr_sub_cp: %v", err)
+			}
+			gotVals = append(gotVals, v)
 		}
-		if mixCnt != 2 {
-			t.Fatalf("mix_arr_sub_cp count = %d, want 2", mixCnt)
+		if len(gotVals) != 2 {
+			t.Fatalf("mix_arr_sub_cp len = %d, want 2", len(gotVals))
+		}
+		if v0, ok := gotVals[0].(int64); !ok || v0 != 1 {
+			t.Fatalf("mix_arr_sub_cp[0] = %T(%v), want int64(1)", gotVals[0], gotVals[0])
+		}
+		if v1, ok := gotVals[1].(float64); !ok || v1 != 2.5 {
+			t.Fatalf("mix_arr_sub_cp[1] = %T(%v), want float64(2.5)", gotVals[1], gotVals[1])
 		}
 
 		// 4823350871: subscripting a 2D array cast with single [] suffix preserves 2D shape.
@@ -1718,6 +1751,75 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		if cnt != 0 {
 			t.Fatalf("sl_empty_cp count = %d, want 0", cnt)
+		}
+	})
+
+	t.Run("round37_codex_and_coderabbit_regressions", func(t *testing.T) {
+		// 4826428265: scalar JSON string "123" survives schema-only CTAS + INSERT without turning into int 123.
+		if _, err := db.Exec(`CREATE TABLE json_scalar_src (j JSON)`); err != nil {
+			t.Fatalf("CREATE TABLE json_scalar_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO json_scalar_src (j) VALUES ('"123"')`); err != nil {
+			t.Fatalf("INSERT json_scalar_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE json_scalar_cp AS SELECT j FROM json_scalar_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS json_scalar_src WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO json_scalar_cp SELECT j FROM json_scalar_src`); err != nil {
+			t.Fatalf("INSERT json_scalar_cp: %v", err)
+		}
+		var jv any
+		if err := db.QueryRow(`SELECT j FROM json_scalar_cp`).Scan(&jv); err != nil {
+			t.Fatalf("SELECT json_scalar_cp: %v", err)
+		}
+		if s, ok := jv.(string); !ok || s != "123" {
+			t.Fatalf("json_scalar_cp j = %T(%v), want string(\"123\")", jv, jv)
+		}
+
+		// 4826428280: COALESCE(DIV(n, d), 1.5) over BSON source preserves exact integer.
+		if _, err := db.Exec(`CREATE TABLE bson_div_src ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_div_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_div_src (_id, n, d) VALUES ('1', 9007199254740993, 1)`); err != nil {
+			t.Fatalf("INSERT bson_div_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_div_cp AS SELECT COALESCE(DIV(n, d), 1.5) AS v FROM bson_div_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS COALESCE(DIV) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_div_cp SELECT COALESCE(DIV(n, d), 1.5) FROM bson_div_src`); err != nil {
+			t.Fatalf("INSERT COALESCE(DIV): %v", err)
+		}
+		var divStr string
+		if err := db.QueryRow(`SELECT v FROM bson_div_cp`).Scan(&divStr); err != nil {
+			t.Fatalf("SELECT bson_div_cp: %v", err)
+		}
+		if divStr != "9007199254740993" {
+			t.Fatalf("bson_div_cp v = %q, want 9007199254740993", divStr)
+		}
+
+		// 4826293420: fallback colN generation avoids colliding with explicit later column col2.
+		if _, err := db.Exec(`CREATE TABLE col_collision_cp AS SELECT _doc, 1 AS col2 FROM src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS fallback colN collision avoidance: %v", err)
+		}
+
+		// 4826293429: invalid non-integer subscript literal rejected in WITH NO DATA.
+		if _, err := db.Exec(`CREATE TABLE bad_sub_idx_cp AS SELECT (ARRAY[1])['bad'] AS x WITH NO DATA`); err == nil {
+			t.Fatalf("expected error for non-integer subscript index in WITH NO DATA")
+		}
+
+		// 4826293437: constant in-range index on ARRAY[...] infers that element's type on ENGINE = row.
+		if _, err := db.Exec(`CREATE TABLE const_idx_row ENGINE = row AS SELECT (ARRAY[42, 'other'])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row (ARRAY[42,'other'])[1] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO const_idx_row SELECT (ARRAY[42, 'other'])[1]`); err != nil {
+			t.Fatalf("INSERT (ARRAY[42,'other'])[1]: %v", err)
+		}
+		var ci int64
+		if err := db.QueryRow(`SELECT n FROM const_idx_row`).Scan(&ci); err != nil {
+			t.Fatalf("SELECT const_idx_row: %v", err)
+		}
+		if ci != 42 {
+			t.Fatalf("const_idx_row n = %d, want 42", ci)
 		}
 	})
 }

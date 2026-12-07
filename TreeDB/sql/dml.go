@@ -585,7 +585,8 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 			}
 			return collections.PatchSetRawJSON(op.Path, append([]byte(nil), trimmed...)), nil
 		default:
-			raw, err := json.Marshal(queryValueToGo(op.Val))
+			sanitized, _ := sanitizeForJSON(queryValueToGo(op.Val))
+			raw, err := json.Marshal(sanitized)
 			if err != nil {
 				return collections.TemplateV1FieldPatch{}, err
 			}
@@ -2696,7 +2697,8 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 			}
 			return collections.RowJSON(append([]byte(nil), v.Bytes...)), nil
 		default:
-			b, err := json.Marshal(queryValueToGo(v))
+			sanitized, _ := sanitizeForJSON(queryValueToGo(v))
+			b, err := json.Marshal(sanitized)
 			if err != nil {
 				return collections.RowValue{}, err
 			}

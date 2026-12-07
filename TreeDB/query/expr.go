@@ -4303,7 +4303,8 @@ func evalArrayCastValue(v Value, target string, arena *ByteArena) (Value, error)
 	switch v.Kind {
 	case KindArray:
 		var budget int
-		return evalNativeArrayCast(v, scalarTarget, minElemBytes, arena, &budget, 1)
+		var elemCount int
+		return evalNativeArrayCast(v, scalarTarget, minElemBytes, arena, &budget, &elemCount, 1)
 	case KindString:
 		return parsePGArrayLiteral(v.Bytes, scalarTarget, minElemBytes, arena)
 	default:
@@ -4322,11 +4323,12 @@ func fixedCharCastMinBytes(scalarTarget string) int {
 	return 0
 }
 
-func evalNativeArrayCast(v Value, scalarTarget string, minElemBytes int, arena *ByteArena, budget *int, depth int) (Value, error) {
+func evalNativeArrayCast(v Value, scalarTarget string, minElemBytes int, arena *ByteArena, budget *int, elemCount *int, depth int) (Value, error) {
 	if depth > maxArrayLiteralDepth {
 		return Value{}, fmt.Errorf("array cast nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
 	}
-	if len(v.Elems) > maxArrayLiteralElems {
+	*elemCount += len(v.Elems)
+	if *elemCount > maxArrayLiteralElems {
 		return Value{}, fmt.Errorf("array cast exceeds maximum element count (%d)", maxArrayLiteralElems)
 	}
 	out := make([]Value, len(v.Elems))
@@ -4336,7 +4338,7 @@ func evalNativeArrayCast(v Value, scalarTarget string, minElemBytes int, arena *
 			continue
 		}
 		if elem.Kind == KindArray {
-			nested, err := evalNativeArrayCast(elem, scalarTarget, minElemBytes, arena, budget, depth+1)
+			nested, err := evalNativeArrayCast(elem, scalarTarget, minElemBytes, arena, budget, elemCount, depth+1)
 			if err != nil {
 				return Value{}, err
 			}

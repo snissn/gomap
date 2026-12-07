@@ -2158,6 +2158,9 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 		return sqlStr
 	}
 	t2 := lex.Next()
+	if t2.Kind != tdbsql.TokError && (strings.EqualFold(t2.Raw, "TEMP") || strings.EqualFold(t2.Raw, "TEMPORARY")) {
+		t2 = lex.Next()
+	}
 	if t2.Kind == tdbsql.TokError || !strings.EqualFold(t2.Raw, "TABLE") {
 		return sqlStr
 	}
@@ -2184,6 +2187,13 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 			if depth == 0 && tok.Pos < insertPos {
 				insertPos = tok.Pos
 			}
+		case tdbsql.TokAs:
+			if depth == 0 && tok.Pos < insertPos {
+				insertPos = tok.Pos
+			}
+			if depth == 0 {
+				goto done
+			}
 		default:
 			if depth == 0 && strings.EqualFold(tok.Raw, "ENGINE") {
 				// Explicit ENGINE clause already present.
@@ -2191,6 +2201,7 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 			}
 		}
 	}
+done:
 	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
 	// preceding insertPos is terminated instead of swallowing the injected clause.
 	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
@@ -2251,6 +2262,8 @@ func astNumParams(ast tdbsql.Stmt) int {
 	case *tdbsql.UpdateStmt:
 		return s.NumParam
 	case *tdbsql.DeleteStmt:
+		return s.NumParam
+	case *tdbsql.CreateTableStmt:
 		return s.NumParam
 	default:
 		return 0
