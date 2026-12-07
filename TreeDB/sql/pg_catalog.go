@@ -160,6 +160,89 @@ func collectCatalogUserSchemas(cols []*collections.Collection, views []string) [
 	return extra
 }
 
+type catalogOIDKey struct {
+	kind string
+	name string
+}
+
+type catalogOIDAllocator struct {
+	oids map[catalogOIDKey]int64
+	used map[int64]struct{}
+}
+
+func buildCatalogOIDAllocator(cols []*collections.Collection, views []string) *catalogOIDAllocator {
+	a := &catalogOIDAllocator{
+		oids: make(map[catalogOIDKey]int64),
+		used: map[int64]struct{}{
+			pgNamespaceCatalogOID: {},
+			pgNamespacePublicOID:  {},
+			pgNamespaceInfoOID:    {},
+		},
+	}
+	assign := func(kind, name string) {
+		k := catalogOIDKey{kind: kind, name: name}
+		if _, ok := a.oids[k]; ok {
+			return
+		}
+		oid := stableCatalogOID(kind, name)
+		for {
+			if _, taken := a.used[oid]; !taken {
+				break
+			}
+			oid++
+			if oid < 16384 || oid > 0x7fffffff {
+				oid = 16384
+			}
+		}
+		a.oids[k] = oid
+		a.used[oid] = struct{}{}
+	}
+	for _, schema := range collectCatalogUserSchemas(cols, views) {
+		assign("namespace", schema)
+	}
+	for _, col := range cols {
+		meta := col.Meta()
+		assign("table", meta.Name)
+		if meta.Options.RowSchema != nil {
+			for _, sc := range meta.Options.RowSchema.Columns {
+				if sc.PrimaryKey {
+					assign("pkey", meta.Name)
+					break
+				}
+			}
+		}
+		idxNames := make([]string, len(meta.Indexes))
+		for i, idx := range meta.Indexes {
+			idxNames[i] = idx.Name
+		}
+		sort.Strings(idxNames)
+		for _, iname := range idxNames {
+			assign("index", meta.Name+"."+iname)
+		}
+	}
+	for _, vn := range views {
+		assign("view", vn)
+	}
+	return a
+}
+
+func (a *catalogOIDAllocator) get(kind, name string) int64 {
+	if kind == "namespace" {
+		switch name {
+		case "pg_catalog":
+			return pgNamespaceCatalogOID
+		case "public":
+			return pgNamespacePublicOID
+		case "information_schema":
+			return pgNamespaceInfoOID
+		}
+	}
+	if oid, ok := a.oids[catalogOIDKey{kind: kind, name: name}]; ok {
+		return oid
+	}
+	return stableCatalogOID(kind, name)
+}
+
 func rowColTypeToCatalogMeta(t collections.RowColumnType) (oid int64, typlen int64, dataType, udtName string) {
 	switch t {
 	case collections.RowColInt64, collections.RowColUint64:
@@ -199,15 +282,15 @@ func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memT
 	case "pg_catalog.pg_type":
 		tbl = buildPGTypeTable()
 	case "pg_catalog.pg_class":
-		tbl, err = buildPGClassTable(ec.ctx, ec.mgr)
+		tbl, err = buildPGClassTable(ec)
 	case "pg_catalog.pg_attribute":
-		tbl, err = buildPGAttributeTable(ec.ctx, ec.mgr)
+		tbl, err = buildPGAttributeTable(ec)
 	case "pg_catalog.pg_index":
 		tbl, err = buildPGIndexTable(ec.ctx, ec.mgr)
 	case "information_schema.tables":
 		tbl, err = buildInfoSchemaTables(ec.ctx, ec.mgr, dbName)
 	case "information_schema.columns":
-		tbl, err = buildInfoSchemaColumns(ec.ctx, ec.mgr, dbName)
+		tbl, err = buildInfoSchemaColumns(ec, dbName)
 	case "information_schema.schemata":
 		tbl, err = buildInfoSchemaSchemata(ec.ctx, ec.mgr, dbName)
 	default:
@@ -231,9 +314,10 @@ func buildPGNamespaceTable(ctx context.Context, mgr *collections.CollectionManag
 	if err != nil {
 		return nil, err
 	}
+	oids := buildCatalogOIDAllocator(cols, views)
 	for _, schema := range collectCatalogUserSchemas(cols, views) {
 		tbl.rows = append(tbl.rows, []query.Value{
-			query.Int64Value(catalogNamespaceOID(schema)),
+			query.Int64Value(oids.get("namespace", schema)),
 			query.StringValue(schema),
 			query.Int64Value(10),
 		})
@@ -480,18 +564,21 @@ func virtualCatalogColumnDefs(canon string) []catalogColumnInfo {
 	}
 }
 
-func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, useExtendedSchemaless bool, visitedViews map[string]struct{}) []catalogColumnInfo {
+func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedSchemaless bool, visitedViews map[string]struct{}) ([]catalogColumnInfo, error) {
 	if relName == "" {
-		return nil
+		return nil, nil
 	}
-	if mgr != nil {
-		if col, err := mgr.OpenCollection(relName); err == nil {
+	if ec != nil && ec.mgr != nil {
+		if col, err := ec.mgr.OpenCollection(relName); err == nil {
 			meta := col.Meta()
 			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
 				(meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0)
 			if !hasExplicitSchema && useExtendedSchemaless {
-				ec := &extendedExecCtx{ctx: ctx, mgr: mgr}
-				if tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), ""); lErr == nil && tbl != nil {
+				tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), "")
+				if lErr != nil {
+					return nil, lErr
+				}
+				if tbl != nil {
 					out := make([]catalogColumnInfo, 0, len(tbl.columns))
 					for i, colName := range tbl.columns {
 						if tbl.isHidden(i) {
@@ -506,7 +593,7 @@ func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionM
 							udtName:  "text",
 						})
 					}
-					return out
+					return out, nil
 				}
 			}
 			cols := catalogColumnsForMeta(meta)
@@ -521,18 +608,22 @@ func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionM
 				out := make([]catalogColumnInfo, 0, len(cols)+1)
 				out = append(out, catalogColumnInfo{name: "_id", oid: 25, typlen: -1, notNull: true, dataType: "text", udtName: "text"})
 				out = append(out, cols...)
-				return out
+				return out, nil
 			}
-			return cols
+			return cols, nil
 		}
-		if cols := catalogColumnsForView(ctx, mgr, relName, visitedViews); len(cols) > 0 {
-			return cols
+		cols, vErr := catalogColumnsForView(ec, relName, visitedViews)
+		if vErr != nil {
+			return nil, vErr
+		}
+		if len(cols) > 0 {
+			return cols, nil
 		}
 	}
 	if canon := normalizeVirtualCatalogName(relName); canon != "" {
-		return virtualCatalogColumnDefs(canon)
+		return virtualCatalogColumnDefs(canon), nil
 	}
-	return nil
+	return nil, nil
 }
 
 func catalogMetaForPGTypeName(typeName string) catalogColumnInfo {
@@ -688,28 +779,32 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 	}
 }
 
-func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManager, viewName string, visitedViews map[string]struct{}) []catalogColumnInfo {
-	if mgr == nil || viewName == "" {
-		return nil
+func catalogColumnsForView(ec *extendedExecCtx, viewName string, visitedViews map[string]struct{}) ([]catalogColumnInfo, error) {
+	if ec == nil || ec.mgr == nil || viewName == "" {
+		return nil, nil
 	}
 	if visitedViews == nil {
 		visitedViews = make(map[string]struct{})
 	}
 	if _, seen := visitedViews[viewName]; seen {
-		return nil
+		return nil, nil
 	}
-	sel, ok, err := LookupViewSelect(ctx, mgr, viewName)
+	sel, ok, err := LookupViewSelect(ec.ctx, ec.mgr, viewName)
 	if err != nil || !ok || sel == nil {
-		return nil
+		return nil, nil
 	}
 	visitedViews[viewName] = struct{}{}
 	defer delete(visitedViews, viewName)
-	return catalogColumnsForSelect(ctx, mgr, sel, nil, visitedViews)
+	return catalogColumnsForSelect(ec, sel, nil, visitedViews)
 }
 
-func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionManager, sel *SelectStmt, outerCTEs map[string][]catalogColumnInfo, visitedViews map[string]struct{}) []catalogColumnInfo {
+func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map[string][]catalogColumnInfo, visitedViews map[string]struct{}) ([]catalogColumnInfo, error) {
 	if sel == nil {
-		return nil
+		return nil, nil
+	}
+	var mgr *collections.CollectionManager
+	if ec != nil {
+		mgr = ec.mgr
 	}
 	localCTEs := outerCTEs
 	if len(sel.With) > 0 {
@@ -721,7 +816,10 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			if cte == nil || cte.Name == "" || cte.Query == nil {
 				continue
 			}
-			cols := catalogColumnsForSelect(ctx, mgr, cte.Query, localCTEs, visitedViews)
+			cols, err := catalogColumnsForSelect(ec, cte.Query, localCTEs, visitedViews)
+			if err != nil {
+				return nil, err
+			}
 			if len(cte.Columns) > 0 {
 				renamed := make([]catalogColumnInfo, len(cols))
 				copy(renamed, cols)
@@ -766,19 +864,23 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 		nullableByJoin bool
 	}
 	var sources []viewRelSource
-	addSource := func(name, alias string, subq *SelectStmt, nullable bool) {
+	addSource := func(name, alias string, subq *SelectStmt, nullable bool) error {
 		var cols []catalogColumnInfo
+		var err error
 		switch {
 		case subq != nil:
-			cols = catalogColumnsForSelect(ctx, mgr, subq, localCTEs, visitedViews)
+			cols, err = catalogColumnsForSelect(ec, subq, localCTEs, visitedViews)
 		case name != "":
 			if cteCols, ok := localCTEs[strings.ToLower(name)]; ok {
 				cols = cteCols
 			} else {
-				cols = catalogColumnsForRelation(ctx, mgr, name, useExtendedSchemaless, visitedViews)
+				cols, err = catalogColumnsForRelation(ec, name, useExtendedSchemaless, visitedViews)
 			}
 		default:
-			return
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 		sources = append(sources, viewRelSource{
 			name:           name,
@@ -786,6 +888,7 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			cols:           cols,
 			nullableByJoin: nullable,
 		})
+		return nil
 	}
 	addUnnest := func() {
 		if sel.Unnest == nil || sel.Unnest.Alias == "" {
@@ -803,9 +906,9 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			}},
 		})
 	}
-	addJoin := func(j *JoinClause) {
+	addJoin := func(j *JoinClause) error {
 		if j == nil {
-			return
+			return nil
 		}
 		if j.IsRight || j.IsFull {
 			for i := range sources {
@@ -813,15 +916,21 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			}
 		}
 		rightNullable := j.Kind == query.JoinLeft || j.IsFull
-		addSource(j.Table, j.Alias, j.Subquery, rightNullable)
+		return addSource(j.Table, j.Alias, j.Subquery, rightNullable)
 	}
-	addSource(sel.From.Name, sel.From.Alias, sel.From.Subquery, false)
+	if err := addSource(sel.From.Name, sel.From.Alias, sel.From.Subquery, false); err != nil {
+		return nil, err
+	}
 	if sel.Unnest != nil && !sel.Unnest.AfterJoin {
 		addUnnest()
 	}
-	addJoin(sel.Join)
+	if err := addJoin(sel.Join); err != nil {
+		return nil, err
+	}
 	for _, ej := range sel.ExtraJoins {
-		addJoin(ej)
+		if err := addJoin(ej); err != nil {
+			return nil, err
+		}
 	}
 	if sel.Unnest != nil && sel.Unnest.AfterJoin {
 		addUnnest()
@@ -886,22 +995,23 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 		info.name = name
 		out = append(out, info)
 	}
-	return out
+	return out, nil
 }
 
-func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
+func buildPGClassTable(ec *extendedExecCtx) (*memTable, error) {
 	tbl := newMemTable([]string{
 		"oid", "relname", "relnamespace", "relkind", "relpersistence",
 		"relhasindex", "relnatts", "reltuples", "relpages",
 	})
-	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	cols, views, err := listCatalogUserCollections(ec.ctx, ec.mgr)
 	if err != nil {
 		return nil, err
 	}
+	oids := buildCatalogOIDAllocator(cols, views)
 	for _, col := range cols {
 		meta := col.Meta()
 		schema, relName := splitCatalogRelationName(meta.Name)
-		nsOID := catalogNamespaceOID(schema)
+		nsOID := oids.get("namespace", schema)
 		catCols := catalogColumnsForMeta(meta)
 		hasPK := false
 		if meta.Options.RowSchema != nil {
@@ -914,7 +1024,7 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 		hasIdx := hasPK || len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0
 		tbl.rows = append(tbl.rows, []query.Value{
-			query.Int64Value(stableCatalogOID("table", meta.Name)),
+			query.Int64Value(oids.get("table", meta.Name)),
 			query.StringValue(relName),
 			query.Int64Value(nsOID),
 			query.StringValue("r"),
@@ -926,7 +1036,7 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 		})
 		if hasPK {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(stableCatalogOID("pkey", meta.Name)),
+				query.Int64Value(oids.get("pkey", meta.Name)),
 				query.StringValue(relName + "_pkey"),
 				query.Int64Value(nsOID),
 				query.StringValue("i"),
@@ -939,7 +1049,7 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 		for _, idx := range meta.Indexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(stableCatalogOID("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
 				query.StringValue(idx.Name),
 				query.Int64Value(nsOID),
 				query.StringValue("i"),
@@ -953,11 +1063,14 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 	}
 	for _, vn := range views {
 		schema, relName := splitCatalogRelationName(vn)
-		vCols := catalogColumnsForView(ctx, mgr, vn, nil)
+		vCols, err := catalogColumnsForView(ec, vn, nil)
+		if err != nil {
+			return nil, err
+		}
 		tbl.rows = append(tbl.rows, []query.Value{
-			query.Int64Value(stableCatalogOID("view", vn)),
+			query.Int64Value(oids.get("view", vn)),
 			query.StringValue(relName),
-			query.Int64Value(catalogNamespaceOID(schema)),
+			query.Int64Value(oids.get("namespace", schema)),
 			query.StringValue("v"),
 			query.StringValue("p"),
 			query.BoolValue(false),
@@ -969,18 +1082,19 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 	return tbl, nil
 }
 
-func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
+func buildPGAttributeTable(ec *extendedExecCtx) (*memTable, error) {
 	tbl := newMemTable([]string{
 		"attrelid", "attname", "atttypid", "attlen", "attnum",
 		"attnotnull", "atthasdef", "attisdropped",
 	})
-	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	cols, views, err := listCatalogUserCollections(ec.ctx, ec.mgr)
 	if err != nil {
 		return nil, err
 	}
+	oids := buildCatalogOIDAllocator(cols, views)
 	for _, col := range cols {
 		meta := col.Meta()
-		relOID := stableCatalogOID("table", meta.Name)
+		relOID := oids.get("table", meta.Name)
 		for i, cc := range catalogColumnsForMeta(meta) {
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(relOID),
@@ -995,8 +1109,12 @@ func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManag
 		}
 	}
 	for _, vn := range views {
-		relOID := stableCatalogOID("view", vn)
-		for i, cc := range catalogColumnsForView(ctx, mgr, vn, nil) {
+		relOID := oids.get("view", vn)
+		vCols, err := catalogColumnsForView(ec, vn, nil)
+		if err != nil {
+			return nil, err
+		}
+		for i, cc := range vCols {
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(relOID),
 				query.StringValue(cc.name),
@@ -1016,18 +1134,19 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 	tbl := newMemTable([]string{
 		"indexrelid", "indrelid", "indnatts", "indisunique", "indisprimary", "indisvalid",
 	})
-	cols, _, err := listCatalogUserCollections(ctx, mgr)
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
 	if err != nil {
 		return nil, err
 	}
+	oids := buildCatalogOIDAllocator(cols, views)
 	for _, col := range cols {
 		meta := col.Meta()
-		relOID := stableCatalogOID("table", meta.Name)
+		relOID := oids.get("table", meta.Name)
 		if meta.Options.RowSchema != nil {
 			for _, sc := range meta.Options.RowSchema.Columns {
 				if sc.PrimaryKey {
 					tbl.rows = append(tbl.rows, []query.Value{
-						query.Int64Value(stableCatalogOID("pkey", meta.Name)),
+						query.Int64Value(oids.get("pkey", meta.Name)),
 						query.Int64Value(relOID),
 						query.Int64Value(1),
 						query.BoolValue(true),
@@ -1040,7 +1159,7 @@ func buildPGIndexTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 		for _, idx := range meta.Indexes {
 			tbl.rows = append(tbl.rows, []query.Value{
-				query.Int64Value(stableCatalogOID("index", meta.Name+"."+idx.Name)),
+				query.Int64Value(oids.get("index", meta.Name+"."+idx.Name)),
 				query.Int64Value(relOID),
 				query.Int64Value(int64(max(1, len(idx.Components)))),
 				query.BoolValue(idx.Unique),
@@ -1079,12 +1198,12 @@ func buildInfoSchemaTables(ctx context.Context, mgr *collections.CollectionManag
 	return tbl, nil
 }
 
-func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionManager, dbName string) (*memTable, error) {
+func buildInfoSchemaColumns(ec *extendedExecCtx, dbName string) (*memTable, error) {
 	tbl := newMemTable([]string{
 		"table_catalog", "table_schema", "table_name", "column_name",
 		"ordinal_position", "column_default", "is_nullable", "data_type", "udt_name",
 	})
-	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	cols, views, err := listCatalogUserCollections(ec.ctx, ec.mgr)
 	if err != nil {
 		return nil, err
 	}
@@ -1111,7 +1230,11 @@ func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionMana
 	}
 	for _, vn := range views {
 		schema, relName := splitCatalogRelationName(vn)
-		for i, cc := range catalogColumnsForView(ctx, mgr, vn, nil) {
+		vCols, err := catalogColumnsForView(ec, vn, nil)
+		if err != nil {
+			return nil, err
+		}
+		for i, cc := range vCols {
 			nullable := "YES"
 			if cc.notNull {
 				nullable = "NO"
