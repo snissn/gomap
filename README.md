@@ -148,7 +148,7 @@ each workload as scoped evidence from its linked benchmark, not as one combined
 benchmark suite.
 
 Latest persistent 3-tier deep benchmark HTML reports (updated in place on each
-deep-bench refresh, currently Sprint 31 `--tier large` `1MM` commit `2ac34f512`
+deep-bench refresh, currently Sprint 32 `--tier large` `1MM` commit `8da93fe3a`
 on bare-metal `host111` AMD Ryzen 7 9700X NVMe ext4, MongoDB `v9.0.8`):
 
 - [Relaxed WAL Deep Report (`command_wal_relaxed`)](docs/benchmarks/deep_report_relaxed.html)
@@ -243,44 +243,39 @@ retains its original commands, repeats and limitations.
 
 ### Indexed Collection Insert Workload
 
-Two secondary indexes, December 6 Sprint 31 `--tier large` deep benchmark
-refresh (`host111` AMD Ryzen 7 9700X NVMe ext4, commit `2ac34f512`, `1,000,000`
+Two secondary indexes, December 7 Sprint 32 `--tier large` deep benchmark
+refresh (`host111` AMD Ryzen 7 9700X NVMe ext4, commit `8da93fe3a`, `1,000,000`
 documents, batch size `16000`, `-count 1`, and `command_wal_relaxed` for
 TreeDB). `docs/sec` is the timed insert measurement for the value-log outer-leaf
 layout with default-on value-log compression (`#6419`); post-insert B/doc
-measures settled storage immediately after insert/checkpoint (`24.9`–`35.7`
+measures settled storage immediately after insert/checkpoint (`24.6`–`35.7`
 B/doc vs. SQLite `175.6`–`262.2` B/doc). Compacted B/doc uses
-`exhaustive_compact` for TreeDB template-v1 (`22.0` B/doc
-`online_one_pass_maintenance`; `16.1` B/doc offline compact),
-`online_one_pass_maintenance` for TreeDB BSON and JSON, and SQLite after
-`VACUUM`.
+`treedb_vlog_rewrite` for TreeDB (`21.5`–`28.4` B/doc; `22.0`–`29.2` B/doc
+after `leafgen_pack_gc`) and SQLite after `VACUUM`.
 
 | engine / format | layout | docs/sec | post-insert B/doc | compacted B/doc |
 | --- | --- | ---: | ---: | ---: |
-| TreeDB template-v1 | data and index outer leaves in value log | 1,801,153 | 29.1 | 12.5 |
-| TreeDB BSON | data and index outer leaves in value log | 1,762,425 | 24.9 | 22.8 |
-| TreeDB JSON | data and index outer leaves in value log | 1,646,904 | 35.7 | 29.2 |
-| SQLite native columns | WAL normal | 668,003 | 175.6 | 156.4 |
-| SQLite JSON | WAL normal | 580,046 | 262.2 | 231.4 |
+| TreeDB template-v1 | data and index outer leaves in value log | 1,607,976 | 24.6 | 21.5 |
+| TreeDB BSON | data and index outer leaves in value log | 1,798,561 | 25.2 | 22.0 |
+| TreeDB JSON | data and index outer leaves in value log | 1,603,335 | 35.7 | 28.4 |
+| SQLite native columns | WAL normal | 667,111 | 175.6 | 156.4 |
+| SQLite JSON | WAL normal | 587,199 | 262.2 | 231.4 |
 
 In the same `1,000,000`-doc refresh across `0`, `1`, and `2` secondary indexes,
-TreeDB `template-v1` reaches `3,387,534` docs/s (`3.03x` SQLite native /
-`2.38x` SQLite JSON) at `0` indexes in `relaxed`, **`7,102,273`** docs/s
-(`6.20x` SQLite native / `4.97x` SQLite JSON; TreeDB `JSON` reaches
-**`7,704,160`** docs/s and `BSON` reaches **`7,107,321`** docs/s) at `0`
-indexes in `no_wal_fast`, and `1,903,674` docs/s (`2.60x` SQLite native /
-`2.38x` SQLite JSON) at `0` indexes in `durable`. At `2` indexes, `no_wal_fast`
-reaches `1,991,239` for `template-v1` (`3.00x` SQLite native / `3.48x` SQLite
-JSON; `BSON` `2,002,002`) and `command_wal_durable` reaches `909,918` for
-`template-v1` (`3.32x` SQLite `WAL FULL` native / `4.58x` SQLite JSON).
-Exhaustive compacted `template-v1` storage at `2` indexes is **`12.3`–`12.5`
-B/doc** across all three tiers — **18.5x–18.8x smaller** than SQLite JSON
-`VACUUM` (`231.4` B/doc) and **12.5x–12.7x smaller** than SQLite native
-`VACUUM` (`156.4` B/doc).
+TreeDB reaches **`3,727,171`** docs/s (`JSON`), **`3,312,355`** (`template-v1`),
+and **`2,932,551`** (`BSON`) at `0` indexes in `relaxed` (`2.54x–3.23x` SQLite
+native), **`8,417,508`** docs/s (`JSON`), **`7,032,349`** (`template-v1`), and
+**`6,743,088`** (`BSON`) at `0` indexes in `no_wal_fast` (`5.82x–7.26x` SQLite
+native), and **`1,964,251`–`2,158,895`** docs/s at `0` indexes in `durable`
+(`2.67x–2.94x` SQLite `WAL FULL` native). At `2` indexes, `no_wal_fast` reaches
+`2,073,828` (`BSON`) and `2,011,263` (`template-v1`, `2.98x` SQLite native /
+`3.40x` SQLite JSON), and `command_wal_durable` reaches **`997,009`**
+(`template-v1`), **`985,222`** (`JSON`), and **`957,854`** (`BSON`, `2.13x–2.22x`
+SQLite `WAL FULL` native).
 
 Source:
-[December 6 Sprint 31 deep benchmark refresh](docs/benchmarks/s31_deep_bench_refresh_2026-12-06.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)
-(prior [Sprint 30 refresh](docs/benchmarks/s30_deep_bench_refresh_2026-12-05.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)).
+[December 7 Sprint 32 deep benchmark refresh](docs/benchmarks/s32_deep_bench_refresh_2026-12-07.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)
+(prior [Sprint 31 refresh](docs/benchmarks/s31_deep_bench_refresh_2026-12-06.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)).
 
 ### Collection Read And Lookup Workload
 
@@ -403,60 +398,60 @@ Source:
 
 ### Mongo API Full-Sweep & `0..32` Secondary-Index Workload
 
-December 6 Sprint 31 `--tier large` deep benchmark refresh (`host111` AMD Ryzen
-7 9700X NVMe ext4, commit `2ac34f512`), Docker `mongo:latest` (`v9.0.8`)
+December 7 Sprint 32 `--tier large` deep benchmark refresh (`host111` AMD Ryzen
+7 9700X NVMe ext4, commit `8da93fe3a`), Docker `mongo:latest` (`v9.0.8`)
 baseline, `1,000,000` documents, TreeDB Mongo gateway `driver-command-raw` plus
-native-wire TCP (`bson`, `json`, `template-v1` across all three tiers including
-`command_wal_durable`), batch size `2500`, `8` producers, standalone COW open
-mode. All tested secondary-index points share an identical 32-field (`~1.0 KB`
-per doc) payload shape plus the `age_1` range index.
+native-wire TCP (`bson`, `json`, `template-v1` across all three tiers), batch
+size `2500`, `8` producers, standalone COW open mode (`103/105` matrix cells
+passed with `0` `code 16: resource exhausted` errors; `2` `template-v1` cells
+tracked in `#6780`). All tested secondary-index points share an identical
+32-field (`~1.0 KB` per doc) payload shape plus the `age_1` range index.
 
-| secondary indexes | Relaxed Fg TreeDB `raw` / MongoDB (Ratio) | Fast Fg TreeDB `raw` / MongoDB (Ratio) | Fast Fg Native `template-v1` / `JSON` | Durable Fg TreeDB `raw` / MongoDB (Ratio) |
+| secondary indexes | Relaxed Settled TreeDB `raw` / MongoDB (Ratio) | Fast Fg TreeDB `raw` / MongoDB (Ratio) | Fast Fg Native `template-v1` / `JSON` | Durable Fg TreeDB `raw` / MongoDB (Ratio) |
 | ---: | ---: | ---: | ---: | ---: |
-| 0 | **1,456,474** / 711,482 (**2.05x**) | **1,802,165** / 880,905 (**2.05x**) | **1,344,817** / **1,434,465** | 152,135 / 276,859 (native BSON **830,320**, **3.00x**) |
-| 1 | **1,305,834** / 499,543 (**2.61x**) | **1,623,438** / 528,274 (**3.07x**) | **1,037,401** / **1,260,735** | **794,348** / 345,083 (**2.30x**) |
-| 2 | **1,211,093** / 420,926 (**2.88x**) | **1,488,889** / 360,573 (**4.13x**) | **946,579** / **1,013,912** | **758,910** / 366,322 (**2.07x**) |
-| 4 | **985,791** / 269,381 (**3.66x**) | **1,182,039** / 293,159 (**4.03x**) | — | 139,953 / 274,903 (native BSON **674,706**, **2.45x**) |
-| 8 | **739,983** / 180,350 (**4.10x**) | **841,037** / 184,827 (**4.55x**) | — | **604,037** / 121,675 (**4.96x**) |
-| 16 | **282,675** / 102,252 (**2.76x**) | **373,913** / 102,964 (**3.63x**) | — | **120,986** / 98,156 (**1.23x**) |
-| 32 | **93,910** / 33,590 (**2.80x**) | **100,617** / 38,465 (**2.62x**) | — | **70,370** / 44,444 (**1.58x**) |
+| 0 | **671,479** / 529,932 (**1.27x**; native BSON **726,201**) | **1,786,125** / 954,516 (**1.87x**) | **1,390,012** / **1,574,248** | 224,653 / 437,912 (JSON **757,394**, **1.73x**) |
+| 1 | **841,180** / 359,225 (**2.34x**; native BSON **930,822**) | **1,624,733** / 525,546 (**3.09x**) | **1,249,180** / **1,418,823** | **796,625** / 423,567 (**1.88x**) |
+| 2 | **839,958** / 292,867 (**2.87x**; native BSON **891,266**) | **1,461,348** / 425,002 (**3.44x**) | **1,177,792** / **1,263,391** | **815,536** / 350,517 (**2.33x**) |
+| 4 | **700,745** / 240,571 (**2.91x**) | **1,161,003** / 302,832 (**3.83x**) | **694,748** / **1,064,268** | **680,809** / 279,822 (**2.43x**; settled **3.11x**) |
+| 8 | **575,292** / 147,563 (**3.90x**) | **781,288** / 186,251 (**4.19x**) | **570,844** / **780,055** | **588,980** / 171,275 (**3.44x**) |
+| 16 | **238,593** / 91,608 (**2.60x**) | **375,593** / 102,125 (**3.68x**) | **232,047** / **258,141** | **224,967** / 98,972 (**2.27x**) |
+| 32 | **97,701** / 41,280 (**2.37x**) | **123,377** / 48,215 (**2.56x**) | *skip (`#6780`)* / **101,344** | **115,688** / 51,934 (**2.23x**) |
 
-In `fast`, TreeDB beats MongoDB `v9.0.8` at **all seven tested secondary-index
-counts (`0..32`)** (`2.05x–4.55x`, hitting **`2,013,283 docs/s`** on native-wire
-BSON and **`1,802,165 docs/s`** on `driver-command-raw` at `idx=0`). In
-`relaxed`, TreeDB `driver-command-raw` wins all seven points (`2.05x–4.10x`,
-**`1,456,474 docs/s`** at `idx=0`; native-wire BSON **`1,573,860 docs/s`**).
-After full-sweep maintenance on `1MM` docs (`idx=0..2`), TreeDB `template-v1`
-occupies **`97.9–152.0 MiB`** physical `du` vs. MongoDB `568.5–659.3 MiB`
-(**3.9x–6.1x smaller**).
+In `relaxed`, all **28/28** settled insert cells (`idx=0..32` × all 4 formats)
+beat MongoDB `v9.0.8` (**1.01x–3.90x**, after `#6715` eliminated the `9.5–11s`
+superseded-WAL `Checkpoint()` fsync stall). In `fast`, TreeDB beats MongoDB at
+**all seven tested secondary-index counts (`0..32`)** (`1.87x–4.19x` fg,
+`1.69x–3.76x` settled; hitting **`2,041,084 docs/s`** on native-wire BSON at
+`idx=0`). After full-sweep maintenance on `1MM` docs (`idx=0..2`), TreeDB
+`template-v1`/`JSON` occupies **`97.9–166.6 MiB`** physical `du` vs. MongoDB
+`561.9–641.2 MiB` (**3.7x–6.0x smaller**).
 
 Across the `1MM` `idx=0, 1, 2` full sweep on ~1.0 KB docs, TreeDB leads MongoDB
-`v9.0.8` on concurrent `_id` `r32` reads (`215.7k–248.2k` `raw`, `2.94x–3.42x`;
-native-wire `template-v1` up to **`673.5k`**, **9.24x**; `durable` `r16` up to
-**`643.6k`**, **9.36x**), indexed `email` `r32` reads (`178.8k–188.5k` `raw`,
-`2.90x–3.08x`; native-wire BSON up to **`332.5k`**, **5.39x**), indexed `age`
-range limit-10 `r32` reads (`237.3k–298.6k` `raw`, `5.48x–7.16x`; native-wire up
-to **`431.2k`**, **10.36x**), and concurrent `_id` `updateOne` (`131.0k–151.6k`
-`w32` in `relaxed`, `2.25x–2.64x`; `144.1k–176.4k` `raw` and **`198.6k`**
-`template-v1` in `fast`, **3.31x**; `6,010–6,981` `w16` in `durable`,
-`2.57x–2.90x` vs. MongoDB `w:1,j:true`). On the no-op `ping` control (`idx=0`,
-`64` clients), TreeDB `driver-command-raw` reaches **`912.6k–955.9k ops/s`**
-(**3.84x–4.44x** MongoDB). On the `250k` `0..2`-index Reader/Writer Scaling
-fixture, TreeDB scales across all 4 specs to **`78.2k–102.3k`**
-`updateOne`/sec in `relaxed` (`w32`), **`90.5k–113.3k`** in `fast` (`w32`), and
-**`5,207–6,254`** in `durable` (`w16`, **3.58x–4.22x** MongoDB `w1_j`). On the
-`250k` `no_wal_fast` `InsertMany` producer scaling sweep (`p=1..16`), TreeDB
-reaches **`3.76M docs/s`** (`json`), **`3.21M docs/s`** (`bson`), and
-**`1.89M docs/s`** (`template-v1`) at `idx=0` (`1.68M` / `2.62M` / `1.51M` at
-`idx=1` vs. MongoDB `718k`).
+`v9.0.8` on concurrent `_id` `r32` reads (`238.5k–248.6k` `raw`, `3.3x–3.4x`;
+native-wire `template-v1` up to **`697.2k`**, **9.5x**), indexed `email` `r32`
+reads (`180.3k–187.0k` `raw`, `2.9x–3.1x`; native-wire BSON up to **`339.3k`**,
+**5.5x**), indexed `age` range limit-10 `r32` reads (`234.3k–296.4k` `raw`,
+`5.6x–7.0x`; native-wire up to **`441.2k`**, **10.5x**), and concurrent `_id`
+`updateOne` (`131.7k–170.4k` `w32` in `relaxed`, `2.3x–2.9x`; `143.4k–148.1k`
+`raw` and **`202.6k`** `template-v1` in `fast`, **3.4x**; `7.0k–7.2k` `w16` in
+`durable`, `2.6x–2.9x` vs. MongoDB `w:1,j:true`). On the no-op `ping` control
+(`idx=0..2`, `64` clients), `#6714` pushed TreeDB `native-wire-tcp` to
+**`1,958.7k–2,364.8k ops/s`** (**8.3x–11.7x** MongoDB `199.4k–255.1k`), while
+`driver-command-raw` sustains **`743.5k–918.8k ops/s`** (**2.9x–4.0x**
+MongoDB). On the `250k` `InsertMany` producer scaling sweep, `#6716` made
+`relaxed` `json` and `template-v1` scale smoothly across all `idx=0..32`
+(**`2.69M`** `json` / **`1.50M`** `template-v1` at `idx=0`), while `no_wal_fast`
+reaches **`3.90M docs/s`** (`json`), **`3.29M docs/s`** (`bson`), and
+**`1.88M docs/s`** (`template-v1`) at `idx=0` (`1.79M` / `2.68M` / `1.51M` at
+`idx=1` vs. MongoDB `728k`).
 
 Source:
-[December 6 Sprint 31 deep benchmark refresh](docs/benchmarks/s31_deep_bench_refresh_2026-12-06.md#2-mongo-api-full-sweep--secondary-index-scaling-1000000-docs-standalone-cow)
+[December 7 Sprint 32 deep benchmark refresh](docs/benchmarks/s32_deep_bench_refresh_2026-12-07.md#2-mongo-api-full-sweep--secondary-index-scaling-1000000-docs-standalone-cow)
 and persistent HTML reports
 ([relaxed](docs/benchmarks/deep_report_relaxed.html),
 [fast](docs/benchmarks/deep_report_fast.html),
 [durable](docs/benchmarks/deep_report_durable.html))
-(prior [Sprint 30 refresh](docs/benchmarks/s30_deep_bench_refresh_2026-12-05.md#2-mongo-api-full-sweep--secondary-index-scaling-1000000-docs-standalone-cow)).
+(prior [Sprint 31 refresh](docs/benchmarks/s31_deep_bench_refresh_2026-12-06.md#2-mongo-api-full-sweep--secondary-index-scaling-1000000-docs-standalone-cow)).
 
 ### Vector Search Server Matched-Recall Matrix
 
