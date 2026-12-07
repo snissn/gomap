@@ -30,7 +30,7 @@ func nativeSourceRequirementLeafSlotCapacityV2() uint64 {
 	const maxPayload = uint64(2 << 20)
 	blockSizes, _ := valuelog.COWBlockDecoderRetentionSizes(valuelog.BlockCodecLZ4, maxRaw, maxPayload)
 	blockCharge, _ := nativeCOWDecoderCharge(blockSizes, maxPayload, maxRaw, 0)
-	zstdSizes, _ := valuelog.COWBoundedDecoderRetentionSizes(maxRaw, maxPayload, max(maxRaw, 2048))
+	zstdSizes, _ := valuelog.COWBoundedDecoderRetentionSizes(maxRaw, maxPayload, valuelog.COWZSTDWindowCap(maxRaw))
 	zstdCharge, _ := nativeCOWDecoderCharge(zstdSizes, maxPayload, maxRaw, 0)
 	// Reserve 640 KiB for COWBoundedDecoder internal bounded + fast zstd tables.
 	zstdCharge += 640 << 10

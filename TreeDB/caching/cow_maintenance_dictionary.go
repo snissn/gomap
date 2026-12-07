@@ -122,7 +122,7 @@ func (s *cowMaintenanceLeafScope) ReadNativeMaintenanceDictionaryLeaf(snapshot *
 	if err != nil {
 		return nil, err
 	}
-	window := max(shape.RawBytes, uint64(2048))
+	window := valuelog.COWZSTDWindowCap(shape.RawBytes)
 	sizes, err := valuelog.COWBoundedDecoderRetentionSizes(shape.RawBytes, shape.PayloadBytes(), window)
 	if err != nil {
 		return nil, err

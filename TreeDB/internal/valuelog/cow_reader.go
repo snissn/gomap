@@ -1230,6 +1230,31 @@ type COWDecoderAllocationSizes struct {
 	FixedAllocationCount                                                    int
 }
 
+// COWZSTDWindowCap returns the tight Zstd decoder max-window allowance for a
+// bounded COW frame with decoded capacity rawCap.
+//
+// Single-segment Zstd frames advertise window = max(rawLen, 1024). Non-single-
+// segment frames emitted by valuelog's streaming and <=1024B encoders (whose
+// encoder window ceiling is 1 MiB) advertise
+// window = min(1 MiB, max(1<<bits.Len64(rawLen), 1024)), reaching 2*rawLen at
+// powers of two (e.g. 2048 at 1024B, 32 KiB at 16 KiB, 256 KiB at 128 KiB).
+// This bound is monotone in rawCap so cached decoders sized for cap(raw) cover
+// every frame with RawBytes <= cap(raw).
+func COWZSTDWindowCap(rawCap uint64) uint64 {
+	const (
+		minWindow     = 2048
+		encoderMaxWin = 1 << 20
+	)
+	if rawCap >= encoderMaxWin {
+		return rawCap
+	}
+	win := uint64(1) << bits.Len64(rawCap)
+	if win > encoderMaxWin {
+		win = encoderMaxWin
+	}
+	return max(rawCap, win, minWindow)
+}
+
 func COWDecoderRetentionSizes(definitionBytes, rawCap, inputCap, windowCap uint64) (COWDecoderAllocationSizes, error) {
 	if unsafe.Sizeof(uintptr(0)) != 8 || definitionBytes > math.MaxInt32 || rawCap == 0 || rawCap > math.MaxUint32 || inputCap == 0 || inputCap > math.MaxUint32 || windowCap < 1024 || windowCap > math.MaxUint32 {
 		return COWDecoderAllocationSizes{}, ErrCOWReadCapacity

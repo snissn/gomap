@@ -2367,7 +2367,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		} else {
 			w.encLimiter.buf = encDst
 			w.encLimiter.limit = rawPayloadBytes - 1
-			enc.Reset(&w.encLimiter)
+			enc.ResetContentSize(&w.encLimiter, int64(rawPayloadBytes))
 			for i := 0; i < k; i++ {
 				if _, encodeErr = enc.Write(records[i].Value); encodeErr != nil {
 					break
