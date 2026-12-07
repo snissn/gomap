@@ -409,6 +409,70 @@ func discardDroppedCollectionWriteDomainMutationLocked(domain *collectionWriteDo
 	domain.publishCatalogCacheLocked()
 }
 
+// nativeJSONDropPlan rebases a collection drop onto the exact current
+// nativeEngineVersion under cow.appendMu so intervening background flushes or
+// writes on unrelated collections never trigger ErrRootPublicationBasisMismatch.
+type nativeJSONDropPlan struct {
+	name            string
+	incarnation     uint64
+	schema          *nativeSchemaState
+	nextIncarnation uint64
+	effects         []memtable.COWMutation
+	bootstrap       *nativeEngineVersion
+	opening         backenddb.NativeSemanticCapture
+	reimported      *nativeEngineVersion
+}
+
+func (p *nativeJSONDropPlan) PrepareNativePublication(latest backenddb.NativeSemanticState, exact *backenddb.Snapshot) (backenddb.NativeFinalizedPublication, error) {
+	if exact == nil {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	base, ok := latest.(*nativeEngineVersion)
+	if latest != nil && !ok {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	if base == nil {
+		base = p.bootstrap
+		if base == nil || p.opening == nil || p.reimported != nil {
+			return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+		}
+		before := p.opening.Snapshot()
+		beforeToken, beforeOK := before.StateToken()
+		afterToken, afterOK := exact.StateToken()
+		beforePager, afterPager := before.Pager(), exact.Pager()
+		if !beforeOK || !afterOK || beforePager == nil || afterPager == nil {
+			return backenddb.NativeFinalizedPublication{}, backenddb.ErrRootPublicationBasisMismatch
+		}
+		if beforePager != afterPager || beforeToken.SystemRootPageID != afterToken.SystemRootPageID {
+			var err error
+			p.reimported, err = importNativeJSONCatalogAt(p.opening, exact)
+			if err != nil {
+				return backenddb.NativeFinalizedPublication{}, err
+			}
+			base = p.reimported
+		}
+	}
+	if base == nil || base.inventory != nil {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	existing, found := base.names.Get(p.name)
+	if !found || existing == nil || existing.incarnation != p.incarnation || existing.schema != p.schema || base.nextIncarnation != p.nextIncarnation {
+		return backenddb.NativeFinalizedPublication{}, backenddb.ErrRootPublicationBasisMismatch
+	}
+	next, err := prepareNativeCatalogReplacement(base, existing, nil, p.effects)
+	return backenddb.NativeFinalizedPublication{State: next}, err
+}
+
+func (p *nativeJSONDropPlan) close() error {
+	reimported := p.reimported
+	clear(p.effects)
+	*p = nativeJSONDropPlan{}
+	if reimported != nil {
+		return finishPrivateNative(reimported.Release())
+	}
+	return nil
+}
+
 // DropCollection removes a collection from the native COW catalog state and
 // persists the tombstones through the native publication pipeline.
 func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr error) {
@@ -418,9 +482,27 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 	if err := m.db.PrepareNativeProducer(); err != nil {
 		return false, err
 	}
+	if collectionDBSchemaCoordinatorForDB(m.db) == nil {
+		return false, backenddb.ErrClosed
+	}
+
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		dropped, retry, err := m.dropCollectionOnce(name)
+		if err == nil {
+			return dropped, nil
+		}
+		if !retry {
+			return dropped, err
+		}
+	}
+	return false, ErrConcurrentMutation
+}
+
+func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry bool, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
-		return false, backenddb.ErrClosed
+		return false, false, backenddb.ErrClosed
 	}
 	coord.nativeCreateMu.Lock()
 	defer coord.nativeCreateMu.Unlock()
@@ -429,13 +511,13 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
-		return false, backenddb.ErrNativeSemanticUnsupported
+		return false, false, backenddb.ErrNativeSemanticUnsupported
 	}
 	if base == nil {
 		base, err = importNativeJSONCatalog(capture)
@@ -447,17 +529,17 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 			}()
 		}
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	existing, found := base.names.Get(name)
 	if !found || existing == nil {
-		return false, nil
+		return false, false, nil
 	}
 
 	counter, err := nativeCatalogIdentityRecord(base.nextIncarnation, true)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	rootNames := collectionRootNames(*existing.schema.meta)
 	effects := make([]memtable.COWMutation, 0, 4+2*len(rootNames))
@@ -495,17 +577,21 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 		return bytes.Compare(effects[i].Key, effects[j].Key) < 0
 	})
 
-	next, err := prepareNativeCatalogReplacement(base, existing, nil, effects)
-	if err != nil {
-		if next != nil {
-			err = errors.Join(err, finishPrivateNative(next.Release()))
-		}
-		return false, err
+	plan := &nativeJSONDropPlan{
+		name:            name,
+		incarnation:     existing.incarnation,
+		schema:          existing.schema,
+		nextIncarnation: base.nextIncarnation,
+		effects:         effects,
+		bootstrap:       base,
+		opening:         capture,
 	}
+	defer func() { resultErr = errors.Join(resultErr, plan.close()) }()
+
 	native := &backenddb.NativePreparedPublication{
-		State:         next,
 		Basis:         basis,
 		StartSequence: capture.LogicalSequence(),
+		Reprepare:     plan,
 	}
 	intent, err := m.db.NewTrustedCommandWALIntent(
 		commitlog.CommandKindCatalogDropCollection,
@@ -514,7 +600,7 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 		[]byte(name),
 	)
 	if err != nil {
-		return false, errors.Join(err, cancelPrivateNativePublication(native))
+		return false, false, errors.Join(err, cancelPrivateNativePublication(native))
 	}
 	result, err := m.db.WriteNativePublication(native, intent, false)
 	if !result.Consumed {
@@ -526,10 +612,16 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 		}
 	}
 	if err != nil {
-		return false, err
+		if result.Assigned || result.LogicalInstalled {
+			return result.LogicalInstalled, false, commitAmbiguousError("native collection drop completion", err)
+		}
+		if !result.Uncertain && !result.WALCompleted && !result.WALStable && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
+			return false, true, err
+		}
+		return false, false, err
 	}
 	m.openCache.Delete(name)
-	return true, nil
+	return true, false, nil
 }
 
 func replayCatalogDropCollectionCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
