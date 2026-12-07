@@ -336,17 +336,18 @@ def run_suite(args):
                         id bigint NOT NULL,
                         region text,
                         amount double precision,
+                        seq bigint,
                         flag boolean
-                    ) SERVER tdb OPTIONS (store 'e4_col_bool', engine 'column', columns 'region,amount,flag')
+                    ) SERVER tdb OPTIONS (store 'e4_col_bool', engine 'column', columns 'region,amount,seq,flag')
                 """)
                 c.query("""
                     INSERT INTO col_bool VALUES
-                      (1, 'us', 10.5, true),
-                      (2, 'us', 20.5, false),
-                      (3, 'us', 30.5, NULL),
-                      (4, 'eu', 40.0, true),
-                      (5, 'eu', 50.0, false),
-                      (6, 'eu', 60.0, NULL)
+                      (1, 'us', 10.5, 1, true),
+                      (2, 'us', 20.5, 2, false),
+                      (3, 'us', 30.5, 3, NULL),
+                      (4, 'eu', 40.0, 4, true),
+                      (5, 'eu', 50.0, 5, false),
+                      (6, 'eu', 60.0, 6, NULL)
                 """)
                 for q_sql, want_rows in [
                     ("SELECT region, count(*), sum(amount) FROM col_bool WHERE flag GROUP BY region ORDER BY region",
@@ -357,7 +358,7 @@ def run_suite(args):
                      [(b"eu", b"1", b"50"), (b"us", b"1", b"20.5")]),
                     ("SELECT region, count(*), sum(amount) FROM col_bool WHERE flag = false GROUP BY region ORDER BY region",
                      [(b"eu", b"1", b"50"), (b"us", b"1", b"20.5")]),
-                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE id >= 2 AND flag = true GROUP BY region ORDER BY region",
+                    ("SELECT region, count(*), sum(amount) FROM col_bool WHERE seq >= 2 AND flag = true GROUP BY region ORDER BY region",
                      [(b"eu", b"1", b"40")]),
                 ]:
                     exp_b = explain_text(c, q_sql)
