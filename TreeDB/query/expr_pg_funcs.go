@@ -307,8 +307,14 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 	}
 
 	// Find most-significant non-zero digit power to enforce both PostgreSQL's
-	// unconstrained numeric limit (131,072 integer digits) and numeric(p,s) bounds.
+	// unconstrained numeric limits (131,072 integer digits, 16,383 fractional digits)
+	// and numeric(p,s) bounds.
 	const pgMaxNumericIntDigits int64 = 131072
+	const pgMaxNumericFracDigits int64 = 16383
+	// Overflow-safe check for fracDigits - expVal > pgMaxNumericFracDigits.
+	if expVal < int64(fracDigits)-pgMaxNumericFracDigits {
+		return false
+	}
 	fracStart := intStart + intDigits
 	if fracStart < len(trimmed) && trimmed[fracStart] == '.' {
 		fracStart++
@@ -2500,8 +2506,9 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 // ---------------------------------------------------------------------------
 
 type pgPOSIXSubmatchPlan struct {
-	prog      *syntax.Prog
-	capGreedy []bool // 1-indexed: capGreedy[1..numSub]
+	prog        *syntax.Prog
+	capGreedy   []bool // 1-indexed: capGreedy[1..numSub]
+	wholeGreedy bool
 }
 
 type pgCachedRegexp struct {
@@ -2619,45 +2626,51 @@ func pgASTNeedsSubmatchRefine(re *syntax.Regexp) bool {
 	return false
 }
 
-func buildPGPOSIXSubmatchPlan(pat string, numSub int) *pgPOSIXSubmatchPlan {
-	if numSub <= 0 {
+func buildPGPOSIXSubmatchPlan(pat string, numSub int, wholeGreedy bool) *pgPOSIXSubmatchPlan {
+	if wholeGreedy && numSub <= 0 {
 		return nil
 	}
 	ast, err := syntax.Parse(pat, syntax.Perl)
-	if err != nil || ast == nil || !pgASTNeedsSubmatchRefine(ast) {
+	if err != nil || ast == nil {
+		return nil
+	}
+	if wholeGreedy && !pgASTNeedsSubmatchRefine(ast) {
 		return nil
 	}
 	capGreedy := make([]bool, numSub+1)
 	for i := range capGreedy {
 		capGreedy[i] = true
 	}
-	var walk func(n *syntax.Regexp)
-	walk = func(n *syntax.Regexp) {
-		if n == nil {
-			return
-		}
-		if n.Op == syntax.OpCapture && n.Cap >= 1 && n.Cap <= numSub {
-			g, decided := pgASTIsGreedy(n)
-			if decided {
-				capGreedy[n.Cap] = g
+	if numSub > 0 {
+		var walk func(n *syntax.Regexp)
+		walk = func(n *syntax.Regexp) {
+			if n == nil {
+				return
+			}
+			if n.Op == syntax.OpCapture && n.Cap >= 1 && n.Cap <= numSub {
+				g, decided := pgASTIsGreedy(n)
+				if decided {
+					capGreedy[n.Cap] = g
+				}
+			}
+			for _, sub := range n.Sub {
+				walk(sub)
 			}
 		}
-		for _, sub := range n.Sub {
-			walk(sub)
-		}
+		walk(ast)
 	}
-	walk(ast)
 	prog, err := syntax.Compile(ast.Simplify())
 	if err != nil || prog == nil {
 		return nil
 	}
 	// Bound compiled program state size so submatch refinement remains O(bounded).
-	if len(prog.Inst) > 512 || len(prog.Inst)*2*numSub > 8192 {
+	if len(prog.Inst) > 512 || (numSub > 0 && len(prog.Inst)*2*numSub > 8192) {
 		return nil
 	}
 	return &pgPOSIXSubmatchPlan{
-		prog:      prog,
-		capGreedy: capGreedy,
+		prog:        prog,
+		capGreedy:   capGreedy,
+		wholeGreedy: wholeGreedy,
 	}
 }
 
@@ -2713,19 +2726,22 @@ func pgCapsBetter(cand, cur []int, capGreedy []bool, pos int) bool {
 	return false
 }
 
-// pgRefinePOSIXSubmatches resolves captured subexpression boundaries within the
-// already-fixed whole-match span m[0]:m[1] using a bounded POSIX Tagged-NFA
-// simulation over syntax.Prog, enforcing PostgreSQL's left-to-right subexpression
-// greediness priority (e.g. '(a|ab)(b?)' on 'ab' -> ["ab",""]).
+// pgRefinePOSIXSubmatches resolves PostgreSQL's POSIX match selection starting
+// at m[0] up to m[1] using a bounded Tagged-NFA simulation over syntax.Prog:
+//   - When !plan.wholeGreedy, stops at the earliest pos >= m[0] reaching InstMatch
+//     to enforce shortest whole-match selection across all alternatives and quantifiers
+//     (e.g. 'a+?(bb|b)' on 'abb' -> whole match 'ab', cap1 'b').
+//   - When numSub > 0, resolves captured subexpression boundaries using PostgreSQL's
+//     left-to-right per-subexpression greediness priority (e.g. '(a|ab)(b?)' on 'ab' -> ["ab",""]).
 func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int {
-	if plan == nil || len(m) < 4 || m[0] < 0 || m[1] < m[0] || m[1] > len(s) {
+	if plan == nil || len(m) < 2 || m[0] < 0 || m[1] < m[0] || m[1] > len(s) {
 		return m
 	}
 	prog := plan.prog
 	numInst := len(prog.Inst)
 	numSub := len(plan.capGreedy) - 1
 	numSlots := 2 * numSub
-	if numSub <= 0 || len(m) != 2*(numSub+1) {
+	if len(m) != 2*(numSub+1) {
 		return m
 	}
 	// Bound total simulation work to prevent CPU spikes on huge matches.
@@ -2735,51 +2751,93 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int
 
 	currHas := make([]bool, numInst)
 	nextHas := make([]bool, numInst)
-	currCaps := make([]int, numInst*numSlots)
-	nextCaps := make([]int, numInst*numSlots)
+	var currCaps, nextCaps, tmpCaps, initCaps []int
+	if numSlots > 0 {
+		currCaps = make([]int, numInst*numSlots)
+		nextCaps = make([]int, numInst*numSlots)
+		tmpCaps = make([]int, numSlots)
+		initCaps = make([]int, numSlots)
+		for i := range initCaps {
+			initCaps[i] = -1
+		}
+	}
 	currList := make([]uint32, 0, 16)
 	nextList := make([]uint32, 0, 16)
 	queue := make([]uint32, 0, 16)
 	inQueue := make([]bool, numInst)
 	relaxCount := make([]uint8, numInst)
-	tmpCaps := make([]int, numSlots)
-	initCaps := make([]int, numSlots)
-	for i := range initCaps {
-		initCaps[i] = -1
-	}
 
 	tryAddCurr := func(pc uint32, cand []int, pos int) {
-		base := int(pc) * numSlots
 		if !currHas[pc] {
 			currHas[pc] = true
-			copy(currCaps[base:base+numSlots], cand)
+			if numSlots > 0 {
+				base := int(pc) * numSlots
+				copy(currCaps[base:base+numSlots], cand)
+			}
 			currList = append(currList, pc)
 			relaxCount[pc] = 1
 			inQueue[pc] = true
 			queue = append(queue, pc)
 			return
 		}
-		if relaxCount[pc] < 4 && pgCapsBetter(cand, currCaps[base:base+numSlots], plan.capGreedy, pos) {
-			copy(currCaps[base:base+numSlots], cand)
-			relaxCount[pc]++
-			if !inQueue[pc] {
-				inQueue[pc] = true
-				queue = append(queue, pc)
+		if numSlots > 0 && relaxCount[pc] < 4 {
+			base := int(pc) * numSlots
+			if pgCapsBetter(cand, currCaps[base:base+numSlots], plan.capGreedy, pos) {
+				copy(currCaps[base:base+numSlots], cand)
+				relaxCount[pc]++
+				if !inQueue[pc] {
+					inQueue[pc] = true
+					queue = append(queue, pc)
+				}
 			}
 		}
 	}
 
 	tryAddNext := func(pc uint32, cand []int, nextPos int) {
-		base := int(pc) * numSlots
 		if !nextHas[pc] {
 			nextHas[pc] = true
-			copy(nextCaps[base:base+numSlots], cand)
+			if numSlots > 0 {
+				base := int(pc) * numSlots
+				copy(nextCaps[base:base+numSlots], cand)
+			}
 			nextList = append(nextList, pc)
 			return
 		}
-		if pgCapsBetter(cand, nextCaps[base:base+numSlots], plan.capGreedy, nextPos) {
-			copy(nextCaps[base:base+numSlots], cand)
+		if numSlots > 0 {
+			base := int(pc) * numSlots
+			if pgCapsBetter(cand, nextCaps[base:base+numSlots], plan.capGreedy, nextPos) {
+				copy(nextCaps[base:base+numSlots], cand)
+			}
 		}
+	}
+
+	extractMatch := func(pos int) ([]int, bool) {
+		found := false
+		var best []int
+		if numSlots > 0 {
+			best = make([]int, numSlots)
+		}
+		for _, pc := range currList {
+			if prog.Inst[pc].Op == syntax.InstMatch {
+				if numSlots == 0 {
+					return []int{m[0], pos}, true
+				}
+				base := int(pc) * numSlots
+				cand := currCaps[base : base+numSlots]
+				if !found || pgCapsBetter(cand, best, plan.capGreedy, pos) {
+					copy(best, cand)
+					found = true
+				}
+			}
+		}
+		if !found {
+			return nil, false
+		}
+		out := make([]int, len(m))
+		out[0] = m[0]
+		out[1] = pos
+		copy(out[2:], best)
+		return out, true
 	}
 
 	pos := m[0]
@@ -2791,30 +2849,46 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int
 			pc := queue[qi]
 			inQueue[pc] = false
 			inst := &prog.Inst[pc]
-			base := int(pc) * numSlots
+			var curSlice []int
+			if numSlots > 0 {
+				base := int(pc) * numSlots
+				curSlice = currCaps[base : base+numSlots]
+			}
 			switch inst.Op {
 			case syntax.InstAlt, syntax.InstAltMatch:
-				tryAddCurr(inst.Out, currCaps[base:base+numSlots], pos)
-				tryAddCurr(inst.Arg, currCaps[base:base+numSlots], pos)
+				tryAddCurr(inst.Out, curSlice, pos)
+				tryAddCurr(inst.Arg, curSlice, pos)
 			case syntax.InstNop:
-				tryAddCurr(inst.Out, currCaps[base:base+numSlots], pos)
+				tryAddCurr(inst.Out, curSlice, pos)
 			case syntax.InstEmptyWidth:
 				if syntax.EmptyOp(inst.Arg)&^emptyFlags == 0 {
-					tryAddCurr(inst.Out, currCaps[base:base+numSlots], pos)
+					tryAddCurr(inst.Out, curSlice, pos)
 				}
 			case syntax.InstCapture:
-				copy(tmpCaps, currCaps[base:base+numSlots])
-				slot := int(inst.Arg) - 2
-				if slot >= 0 && slot < numSlots {
-					tmpCaps[slot] = pos
-					if slot%2 == 0 {
-						tmpCaps[slot+1] = -1
+				if numSlots > 0 {
+					copy(tmpCaps, curSlice)
+					slot := int(inst.Arg) - 2
+					if slot >= 0 && slot < numSlots {
+						tmpCaps[slot] = pos
+						if slot%2 == 0 {
+							tmpCaps[slot+1] = -1
+						}
 					}
+					tryAddCurr(inst.Out, tmpCaps, pos)
+				} else {
+					tryAddCurr(inst.Out, nil, pos)
 				}
-				tryAddCurr(inst.Out, tmpCaps, pos)
 			}
 		}
 		queue = queue[:0]
+
+		// For whole-RE non-greedy patterns, the earliest pos reaching InstMatch
+		// is the exact shortest whole match across all alternatives and quantifiers.
+		if !plan.wholeGreedy {
+			if out, ok := extractMatch(pos); ok {
+				return out
+			}
+		}
 
 		if pos >= m[1] {
 			break
@@ -2829,8 +2903,12 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int
 			switch inst.Op {
 			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
 				if inst.MatchRune(r) {
-					base := int(pc) * numSlots
-					tryAddNext(inst.Out, currCaps[base:base+numSlots], nextPos)
+					var curSlice []int
+					if numSlots > 0 {
+						base := int(pc) * numSlots
+						curSlice = currCaps[base : base+numSlots]
+					}
+					tryAddNext(inst.Out, curSlice, nextPos)
 				}
 			}
 			currHas[pc] = false
@@ -2851,26 +2929,10 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan) []int
 		pos = nextPos
 	}
 
-	found := false
-	best := make([]int, numSlots)
-	for _, pc := range currList {
-		if prog.Inst[pc].Op == syntax.InstMatch {
-			base := int(pc) * numSlots
-			cand := currCaps[base : base+numSlots]
-			if !found || pgCapsBetter(cand, best, plan.capGreedy, pos) {
-				copy(best, cand)
-				found = true
-			}
-		}
+	if out, ok := extractMatch(pos); ok {
+		return out
 	}
-	if !found {
-		return m
-	}
-	out := make([]int, len(m))
-	out[0] = m[0]
-	out[1] = m[1]
-	copy(out[2:], best)
-	return out
+	return m
 }
 
 // compileCachedLongestRegexp compiles pat with PostgreSQL match selection:
@@ -2898,7 +2960,7 @@ func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, *p
 		re.Longest()
 	}
 	mode := classifyRegexpMode(ownedPat)
-	plan := buildPGPOSIXSubmatchPlan(ownedPat, re.NumSubexp())
+	plan := buildPGPOSIXSubmatchPlan(ownedPat, re.NumSubexp(), greedy)
 	pgLongestRegexpCache.mu.Lock()
 	if pgLongestRegexpCache.m == nil {
 		pgLongestRegexpCache.m = make(map[string]pgCachedRegexp, 32)

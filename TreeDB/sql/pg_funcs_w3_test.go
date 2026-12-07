@@ -1384,3 +1384,54 @@ func TestPGWave3_CodexRound15Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound16Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Shortest whole-match selection across alternatives for non-greedy patterns (#4823156269).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('abb', 'a+?(bb|b)')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('abb', 'a+?(bb|b)') err: %v", err)
+	}
+	if mGot != `["b"]` {
+		t.Fatalf("regexp_matches('abb', 'a+?(bb|b)') = %q, want [\"b\"]", mGot)
+	}
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr('abb', 'a+?(bb|b)', 1, 1, 1)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('abb', 'a+?(bb|b)', 1, 1, 1) err: %v", err)
+	}
+	if pos != 3 {
+		t.Fatalf("regexp_instr('abb', 'a+?(bb|b)', 1, 1, 1) = %d, want 3", pos)
+	}
+	if err := db.QueryRow(`SELECT regexp_instr('abb', 'a+?(?:bb|b)', 1, 1, 1)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('abb', 'a+?(?:bb|b)', 1, 1, 1) err: %v", err)
+	}
+	if pos != 3 {
+		t.Fatalf("regexp_instr('abb', 'a+?(?:bb|b)', 1, 1, 1) = %d, want 3", pos)
+	}
+
+	// 2. Validate PostgreSQL's 16,383 fractional-digit limit for unconstrained numeric (#4823156275).
+	numCases := []struct {
+		val  string
+		want bool
+	}{
+		{"1e-16383", true},
+		{"1e-16384", false},
+		{"1.0e-16383", false},
+		{"0.1e-16382", true},
+		{"0e-16384", false},
+		{"1e-9223372036854775808", false},
+	}
+	for _, tc := range numCases {
+		var valid bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, 'numeric')`, tc.val).Scan(&valid); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, 'numeric') err: %v", tc.val, err)
+		}
+		if valid != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, 'numeric') = %v, want %v", tc.val, valid, tc.want)
+		}
+	}
+}
