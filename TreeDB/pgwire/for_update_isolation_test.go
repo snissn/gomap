@@ -49,7 +49,7 @@ func forUpdateTableVariants() []forUpdateTableVariant {
 func TestPGWire_ForUpdate_NowaitAndRelease(t *testing.T) {
 	for _, v := range forUpdateTableVariants() {
 		t.Run(v.name, func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			env := startNativeTestServer(t, Config{})
 			s1 := dialPG(t, "tcp", env.addr, false)
 			defer s1.close()
 			s2 := dialPG(t, "tcp", env.addr, false)
@@ -131,7 +131,7 @@ func TestPGWire_ForUpdate_NowaitAndRelease(t *testing.T) {
 func TestPGWire_ForUpdate_SkipLockedJobQueue(t *testing.T) {
 	for _, v := range forUpdateTableVariants() {
 		t.Run(v.name, func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			env := startNativeTestServer(t, Config{})
 			s1 := dialPG(t, "tcp", env.addr, false)
 			defer s1.close()
 			s2 := dialPG(t, "tcp", env.addr, false)
@@ -208,7 +208,7 @@ func TestPGWire_ForUpdate_SkipLockedJobQueue(t *testing.T) {
 func TestPGWire_ForShare_CompatibilityAndConflict(t *testing.T) {
 	for _, v := range forUpdateTableVariants() {
 		t.Run(v.name, func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			env := startNativeTestServer(t, Config{})
 			s1 := dialPG(t, "tcp", env.addr, false)
 			defer s1.close()
 			s2 := dialPG(t, "tcp", env.addr, false)
@@ -286,7 +286,7 @@ func TestPGWire_ForShare_CompatibilityAndConflict(t *testing.T) {
 func TestPGWire_ForUpdate_ReadOnlyTransactionRejected(t *testing.T) {
 	for _, v := range forUpdateTableVariants() {
 		t.Run(v.name, func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			env := startNativeTestServer(t, Config{})
 			c := dialPG(t, "tcp", env.addr, false)
 			defer c.close()
 
@@ -318,7 +318,7 @@ func TestPGWire_ForUpdate_ReadOnlyTransactionRejected(t *testing.T) {
 func TestPGWire_ForUpdate_BlockingWaitAndConflict(t *testing.T) {
 	for _, v := range forUpdateTableVariants() {
 		t.Run(v.name+"/unblocks_on_rollback", func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			env := startNativeTestServer(t, Config{})
 			s1 := dialPG(t, "tcp", env.addr, false)
 			defer s1.close()
 			s2 := dialPG(t, "tcp", env.addr, false)
@@ -376,7 +376,7 @@ func TestPGWire_ForUpdate_BlockingWaitAndConflict(t *testing.T) {
 		})
 
 		t.Run(v.name+"/conflict_on_commit_update", func(t *testing.T) {
-			env := startTestServer(t, Config{})
+			env := startNativeTestServer(t, Config{})
 			s1 := dialPG(t, "tcp", env.addr, false)
 			defer s1.close()
 			s2 := dialPG(t, "tcp", env.addr, false)
