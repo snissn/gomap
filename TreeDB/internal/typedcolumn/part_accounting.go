@@ -218,7 +218,11 @@ func (p *ColumnPart) byteAccounting(image bool) ColumnPartByteAccounting {
 		out.PruningMetadataBytes = columnPruningStoredBytes(p.PruningMetadata)
 	}
 	out.DescriptorBytes = estimateColumnPartDescriptorBytes(p.Descriptor)
-	out.LocatorBytes = len(p.Locators) * rowLocatorBytes
+	if p.Locators == nil && p.contiguousLocators.valid {
+		out.LocatorBytes = p.Descriptor.RowCount * rowLocatorBytes
+	} else {
+		out.LocatorBytes = len(p.Locators) * rowLocatorBytes
+	}
 	for _, compression := range compressionByKey {
 		if compression.EncodedRawBytes > 0 {
 			compression.StoredToEncodedRawRate = float64(compression.StoredBytes) / float64(compression.EncodedRawBytes)

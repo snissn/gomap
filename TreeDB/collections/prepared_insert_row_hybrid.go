@@ -878,6 +878,7 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 	start := time.Now()
 	type prepHybridWALResult struct {
 		payload    []byte
+		lease      *commandWALPayloadBufLease
 		durability backenddb.DurabilityMode
 		err        error
 	}
@@ -894,14 +895,21 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		ch := make(chan prepHybridWALResult, 1)
 		go func() {
 			docs := collectionDocumentsFromNoIndexEntries(entries)
+			lease := acquireCommandWALPayloadBuf()
 			var payload []byte
 			var encodeErr error
 			if walDurability == backenddb.DurabilityDurable {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
+				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
 			} else {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
+				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 			}
-			ch <- prepHybridWALResult{payload: payload, durability: walDurability, err: encodeErr}
+			if encodeErr != nil {
+				releaseCommandWALPayloadBuf(lease)
+				lease = nil
+			} else {
+				lease.buf = payload
+			}
+			ch <- prepHybridWALResult{payload: payload, lease: lease, durability: walDurability, err: encodeErr}
 		}()
 		return ch
 	}
@@ -924,7 +932,10 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		walDone = nil
 		return res
 	}
-	defer func() { _ = waitWAL() }()
+	defer func() {
+		res := waitWAL()
+		releaseCommandWALPayloadBuf(res.lease)
+	}()
 
 	baseOwned := saturatingAddNonNegativeInt64(inputBytes,
 		saturatingAddNonNegativeInt64(
@@ -933,7 +944,8 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		),
 	)
 	if baseOwned > extractMaxOwned {
-		waitWAL()
+		res := waitWAL()
+		releaseCommandWALPayloadBuf(res.lease)
 		return nil, fmt.Errorf("%w: base owned bytes %d exceed extract limit %d", ErrPreparedInsertResourceLimit, baseOwned, extractMaxOwned)
 	}
 	var declaredRows []columnDeclaredRow
@@ -958,7 +970,8 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		if len(declaredValueSlab) > 0 {
 			releaseColumnDeclaredValueSlabs([][]columnDeclaredValue{declaredValueSlab})
 		}
-		waitWAL()
+		res := waitWAL()
+		releaseCommandWALPayloadBuf(res.lease)
 		return nil, err
 	}
 	retained := columnRetainedPayloadStorageDocuments{
@@ -1040,14 +1053,20 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		return nil, walRes.err
 	}
 	var walPayload []byte
+	var walPayloadLease *commandWALPayloadBufLease
 	var walDurability backenddb.DurabilityMode
 	if walPayloadBytes := int64(cap(walRes.payload)); walPayloadBytes > 0 {
 		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, walPayloadBytes)
 		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
 			ownedBytes = candidateOwned
 			walPayload = walRes.payload
+			walPayloadLease = walRes.lease
 			walDurability = walRes.durability
+		} else {
+			releaseCommandWALPayloadBuf(walRes.lease)
 		}
+	} else {
+		releaseCommandWALPayloadBuf(walRes.lease)
 	}
 	if imgBytes := preparedTypedImage.estimatedBytes(); imgBytes > 0 {
 		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, imgBytes)
@@ -1058,6 +1077,7 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		}
 	}
 	if ownedBytes > maxOwnedBytes || commitBudget.total > maxOwnedBytes-ownedBytes {
+		releaseCommandWALPayloadBuf(walPayloadLease)
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
 	return &PreparedInsertBatch{
@@ -1071,6 +1091,7 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		typedBatch:         typedBatch,
 		preparedTypedImage: preparedTypedImage,
 		walPayload:         walPayload,
+		walPayloadLease:    walPayloadLease,
 		walDurability:      walDurability,
 		prepareElapsed:     time.Since(start),
 		ownedBytes:         ownedBytes,
@@ -1108,6 +1129,7 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 
 	type prepRowWALResult struct {
 		payload    []byte
+		lease      *commandWALPayloadBufLease
 		durability backenddb.DurabilityMode
 		err        error
 	}
@@ -1124,14 +1146,21 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 		ch := make(chan prepRowWALResult, 1)
 		go func() {
 			docs := collectionDocumentsFromNoIndexEntries(entries)
+			lease := acquireCommandWALPayloadBuf()
 			var payload []byte
 			var encodeErr error
 			if walDurability == backenddb.DurabilityDurable {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
+				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
 			} else {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
+				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 			}
-			ch <- prepRowWALResult{payload: payload, durability: walDurability, err: encodeErr}
+			if encodeErr != nil {
+				releaseCommandWALPayloadBuf(lease)
+				lease = nil
+			} else {
+				lease.buf = payload
+			}
+			ch <- prepRowWALResult{payload: payload, lease: lease, durability: walDurability, err: encodeErr}
 		}()
 		return ch
 	}
@@ -1149,7 +1178,10 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 		walDone = nil
 		return res
 	}
-	defer func() { _ = waitWAL() }()
+	defer func() {
+		res := waitWAL()
+		releaseCommandWALPayloadBuf(res.lease)
+	}()
 
 	var encodedDocBytes atomic.Int64
 	workers := prepRowWorkerCount(len(entries))
@@ -1247,16 +1279,23 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 		return nil, walRes.err
 	}
 	var walPayload []byte
+	var walPayloadLease *commandWALPayloadBufLease
 	var walDurability backenddb.DurabilityMode
 	if walPayloadBytes := int64(cap(walRes.payload)); walPayloadBytes > 0 {
 		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, walPayloadBytes)
 		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
 			ownedBytes = candidateOwned
 			walPayload = walRes.payload
+			walPayloadLease = walRes.lease
 			walDurability = walRes.durability
+		} else {
+			releaseCommandWALPayloadBuf(walRes.lease)
 		}
+	} else {
+		releaseCommandWALPayloadBuf(walRes.lease)
 	}
 	if ownedBytes > maxOwnedBytes || commitBudget.total > maxOwnedBytes-ownedBytes {
+		releaseCommandWALPayloadBuf(walPayloadLease)
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
 
@@ -1268,6 +1307,7 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 		documents:          documents,
 		entries:            entries,
 		walPayload:         walPayload,
+		walPayloadLease:    walPayloadLease,
 		walDurability:      walDurability,
 		prepareElapsed:     time.Since(start),
 		ownedBytes:         ownedBytes,
