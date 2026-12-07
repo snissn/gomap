@@ -2072,6 +2072,14 @@ func inferCTASProjectionSchema(
 		uType := ctasTypeMixed
 		if sourceTypes[ctasBSONSourceKey] != "" || sourceTypes[sel.Unnest.Path] == ctasTypeByteaArray {
 			uType = ctasTypeByteaArray
+		} else if sel.Unnest.Path != "" {
+			parts := strings.Split(sel.Unnest.Path, ".")
+			for i := 1; i < len(parts); i++ {
+				if sourceTypes[strings.Join(parts[:i], ".")] == ctasTypeByteaArray {
+					uType = ctasTypeByteaArray
+					break
+				}
+			}
 		}
 		if uCol != "" {
 			addSource("", "", ctasSourceSchema{cols: []string{uCol}, types: []string{uType}})

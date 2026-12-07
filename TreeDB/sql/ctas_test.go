@@ -1647,4 +1647,35 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("info_tables_cp count = %d, want 1", cnt)
 		}
 	})
+
+	t.Run("round35_cte_unnest_nested_bson_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bson_unnest_src ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_unnest_src: %v", err)
+		}
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"arr": []any{[]byte{0xde, 0xad, 0xbe, 0xef}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_unnest_src (_id, _doc) VALUES ('u1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_unnest_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_unnest_cp AS WITH x AS (SELECT payload FROM bson_unnest_src) SELECT elem FROM x CROSS JOIN UNNEST(payload.arr) AS elem WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS CTE UNNEST(payload.arr) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_unnest_cp WITH x AS (SELECT payload FROM bson_unnest_src) SELECT elem FROM x CROSS JOIN UNNEST(payload.arr) AS elem`); err != nil {
+			t.Fatalf("INSERT CTE UNNEST(payload.arr): %v", err)
+		}
+		var got any
+		if err := db.QueryRow(`SELECT elem FROM bson_unnest_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT elem FROM bson_unnest_cp: %v", err)
+		}
+		gotBytes, ok := got.([]byte)
+		if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("bson_unnest_cp elem = %T(%v), want []byte(deadbeef)", got, got)
+		}
+	})
 }
