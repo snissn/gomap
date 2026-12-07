@@ -313,6 +313,10 @@ func (*resolvedExistsExpr) exprNode() {}
 
 // --- Extended SELECT Executor ---
 
+// extendedTableLoader loads a collection into a memTable using an alternative
+// execution context (e.g. an active MVCC transaction's RYOW snapshot).
+type extendedTableLoader func(ctx context.Context, col *collections.Collection, name, alias string, budget *memBudget) (*memTable, error)
+
 type extendedExecCtx struct {
 	ctx          context.Context
 	mgr          *collections.CollectionManager
@@ -322,6 +326,7 @@ type extendedExecCtx struct {
 	budget       *memBudget
 	ctes         map[string]*memTable
 	visitedViews map[string]bool
+	loadTable    extendedTableLoader
 }
 
 type outerScope struct {
@@ -335,6 +340,17 @@ func execExtendedSelect(
 	stmt *SelectStmt,
 	params []ParamValue,
 	opts query.QueryOptions,
+) (driver.Rows, error) {
+	return execExtendedSelectWithLoader(ctx, mgr, stmt, params, opts, nil)
+}
+
+func execExtendedSelectWithLoader(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	loadTable extendedTableLoader,
 ) (driver.Rows, error) {
 	if stmt.Explain && (stmt.ExplainOpts == nil || !stmt.ExplainOpts.Analyze) {
 		plan := query.ExplainPlan{
@@ -362,6 +378,7 @@ func execExtendedSelect(
 		budget:       newMemBudget(opts),
 		ctes:         make(map[string]*memTable),
 		visitedViews: make(map[string]bool),
+		loadTable:    loadTable,
 	}
 	tbl, err := ec.evalSelect(stmt, nil)
 	if err != nil {
@@ -454,7 +471,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// Skip the native fast path for SELECT * over a RowSchema collection so
 	// derived/subquery tables materialize every declared schema column rather
 	// than collapsing to (_id, _doc).
-	if !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil {
+	if ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil {
 		if _, isCTE := ec.ctes[stmt.From.Name]; !isCTE {
 			hasStar := false
 			for _, item := range stmt.Select {
@@ -1320,6 +1337,9 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	// 2. Check real collections.
 	col, err := ec.mgr.OpenCollection(name)
 	if err == nil {
+		if ec.loadTable != nil {
+			return ec.loadTable(ec.ctx, col, name, alias, ec.budget)
+		}
 		return ec.loadCollectionToMemTable(col, name, alias)
 	}
 	if !errors.Is(err, collections.ErrCollectionNotFound) {

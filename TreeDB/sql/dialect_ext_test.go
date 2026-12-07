@@ -988,7 +988,9 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		t.Fatalf("literal SELECT inside tx: got (%d, %v), want (3, nil)", litVal, err)
 	}
 
-	rejectedQueries := []struct {
+	// Extended SELECTs (scalar subqueries, CTEs, window functions, views) execute
+	// cleanly against the active transaction's RYOW snapshot view.
+	extendedQueries := []struct {
 		name string
 		sql  string
 	}{
@@ -997,12 +999,20 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		{"window", `SELECT _id, ROW_NUMBER() OVER (ORDER BY score) FROM items`},
 		{"view", `SELECT _id, name FROM v_items`},
 	}
-	for _, tc := range rejectedQueries {
-		if rows, err := tx.Query(tc.sql); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-			if rows != nil {
-				_ = rows.Close()
-			}
-			t.Fatalf("%s inside tx: got err=%v, want ErrTransactionsUnsupported", tc.name, err)
+	for _, tc := range extendedQueries {
+		rows, err := tx.Query(tc.sql)
+		if err != nil {
+			t.Fatalf("%s inside tx: unexpected err=%v", tc.name, err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("%s inside tx close: %v", tc.name, err)
+		}
+		if n != 1 {
+			t.Fatalf("%s inside tx: got %d rows, want 1", tc.name, n)
 		}
 	}
 

@@ -1258,3 +1258,254 @@ func TestSQLTxn_EngineRowTemplateV1_CommitRollbackRYOWAndConflict(t *testing.T) 
 		t.Fatalf("id=1 after conflict: got (%q, %v), want ('fromA', nil)", gotNote, err)
 	}
 }
+
+func TestSQLTxnJoinCTESubqueryAndInsertSelect(t *testing.T) {
+	modes := []struct {
+		name      string
+		createSrc string
+		createOrd string
+		createDst string
+	}{
+		{
+			name:      "json",
+			createSrc: `CREATE TABLE tx_users WITH (document_format = 'json')`,
+			createOrd: `CREATE TABLE tx_orders WITH (document_format = 'json')`,
+			createDst: `CREATE TABLE tx_summary WITH (document_format = 'json')`,
+		},
+		{
+			name:      "template-v1",
+			createSrc: `CREATE TABLE tx_users WITH (document_format = 'template-v1')`,
+			createOrd: `CREATE TABLE tx_orders WITH (document_format = 'template-v1')`,
+			createDst: `CREATE TABLE tx_summary WITH (document_format = 'template-v1')`,
+		},
+		{
+			name:      "row",
+			createSrc: `CREATE TABLE tx_users (id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL, active INT NOT NULL) ENGINE = row`,
+			createOrd: `CREATE TABLE tx_orders (id INT NOT NULL PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL) ENGINE = row`,
+			createDst: `CREATE TABLE tx_summary (id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL, total INT NOT NULL) ENGINE = row`,
+		},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "db")
+			db, err := stdsql.Open("treedb", dir)
+			if err != nil {
+				t.Fatalf("sql.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+
+			for _, ddl := range []string{tc.createSrc, tc.createOrd, tc.createDst} {
+				if _, err := db.Exec(ddl); err != nil {
+					t.Fatalf("DDL %q: %v", ddl, err)
+				}
+			}
+
+			// Committed baseline rows.
+			if _, err := db.Exec(`INSERT INTO tx_users (id, name, active) VALUES (1, 'alice', 1), (2, 'bob', 1)`); err != nil {
+				t.Fatalf("seed tx_users: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO tx_orders (id, user_id, amount) VALUES (10, 1, 100), (11, 2, 50)`); err != nil {
+				t.Fatalf("seed tx_orders: %v", err)
+			}
+
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+				t.Fatalf("BEGIN: %v", err)
+			}
+			defer func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }()
+
+			// Concurrent committed writes AFTER BEGIN must NOT be visible to conn's snapshot.
+			if _, err := db.Exec(`INSERT INTO tx_users (id, name, active) VALUES (99, 'concurrent', 1)`); err != nil {
+				t.Fatalf("concurrent INSERT tx_users: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO tx_orders (id, user_id, amount) VALUES (99, 99, 999)`); err != nil {
+				t.Fatalf("concurrent INSERT tx_orders: %v", err)
+			}
+
+			// Stage uncommitted RYOW writes inside the transaction.
+			if _, err := conn.ExecContext(ctx, `INSERT INTO tx_users (id, name, active) VALUES (3, 'carol', 1)`); err != nil {
+				t.Fatalf("tx INSERT tx_users: %v", err)
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO tx_orders (id, user_id, amount) VALUES (12, 3, 250)`); err != nil {
+				t.Fatalf("tx INSERT tx_orders: %v", err)
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE tx_orders SET amount = 120 WHERE id = 10`); err != nil {
+				t.Fatalf("tx UPDATE tx_orders: %v", err)
+			}
+
+			// 1. JOIN inside tx: must see updated alice=120, bob=50, staged carol=250, and NOT concurrent(99).
+			joinRows, err := conn.QueryContext(ctx, `
+				SELECT u.id, u.name, o.amount
+				FROM tx_users u
+				JOIN tx_orders o ON u.id = o.user_id
+				ORDER BY u.id
+			`)
+			if err != nil {
+				t.Fatalf("tx JOIN: %v", err)
+			}
+			type joinRec struct {
+				id     int64
+				name   string
+				amount int64
+			}
+			var gotJoin []joinRec
+			for joinRows.Next() {
+				var r joinRec
+				if err := joinRows.Scan(&r.id, &r.name, &r.amount); err != nil {
+					_ = joinRows.Close()
+					t.Fatalf("scan JOIN: %v", err)
+				}
+				gotJoin = append(gotJoin, r)
+			}
+			if err := joinRows.Close(); err != nil {
+				t.Fatalf("close JOIN: %v", err)
+			}
+			wantJoin := []joinRec{
+				{1, "alice", 120},
+				{2, "bob", 50},
+				{3, "carol", 250},
+			}
+			if len(gotJoin) != len(wantJoin) {
+				t.Fatalf("tx JOIN rows = %+v, want %+v", gotJoin, wantJoin)
+			}
+			for i := range wantJoin {
+				if gotJoin[i] != wantJoin[i] {
+					t.Fatalf("tx JOIN row[%d] = %+v, want %+v", i, gotJoin[i], wantJoin[i])
+				}
+			}
+
+			// 2. WITH CTE inside tx.
+			var cteCount, cteSum int64
+			if err := conn.QueryRowContext(ctx, `
+				WITH big_orders AS (
+					SELECT user_id, amount FROM tx_orders WHERE amount >= 100
+				)
+				SELECT COUNT(*), SUM(b.amount)
+				FROM big_orders b
+				JOIN tx_users u ON u.id = b.user_id
+			`).Scan(&cteCount, &cteSum); err != nil {
+				t.Fatalf("tx CTE: %v", err)
+			}
+			if cteCount != 2 || cteSum != 370 {
+				t.Fatalf("tx CTE = (count=%d, sum=%d), want (2, 370)", cteCount, cteSum)
+			}
+
+			// 3. WHERE id IN (SELECT ...) + EXISTS inside tx.
+			inRows, err := conn.QueryContext(ctx, `
+				SELECT id, name
+				FROM tx_users
+				WHERE id IN (SELECT user_id FROM tx_orders WHERE amount >= 100)
+				ORDER BY id
+			`)
+			if err != nil {
+				t.Fatalf("tx IN subquery: %v", err)
+			}
+			var gotInIDs []int64
+			for inRows.Next() {
+				var id int64
+				var name string
+				if err := inRows.Scan(&id, &name); err != nil {
+					_ = inRows.Close()
+					t.Fatalf("scan IN: %v", err)
+				}
+				gotInIDs = append(gotInIDs, id)
+			}
+			_ = inRows.Close()
+			if len(gotInIDs) != 2 || gotInIDs[0] != 1 || gotInIDs[1] != 3 {
+				t.Fatalf("tx IN subquery ids = %v, want [1 3]", gotInIDs)
+			}
+
+			// 4. SAVEPOINT + staged write + ROLLBACK TO SAVEPOINT visibility across JOIN/CTE/subquery/INSERT SELECT.
+			if _, err := conn.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+				t.Fatalf("SAVEPOINT sp1: %v", err)
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO tx_users (id, name, active) VALUES (4, 'dave', 1)`); err != nil {
+				t.Fatalf("tx INSERT dave: %v", err)
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO tx_orders (id, user_id, amount) VALUES (13, 4, 500)`); err != nil {
+				t.Fatalf("tx INSERT order dave: %v", err)
+			}
+			var spSum int64
+			if err := conn.QueryRowContext(ctx, `
+				WITH totals AS (
+					SELECT u.id, o.amount FROM tx_users u JOIN tx_orders o ON u.id = o.user_id
+				)
+				SELECT SUM(amount) FROM totals
+			`).Scan(&spSum); err != nil {
+				t.Fatalf("tx CTE before rollback to sp1: %v", err)
+			}
+			if spSum != 920 {
+				t.Fatalf("tx CTE sum before rollback to sp1 = %d, want 920", spSum)
+			}
+
+			if _, err := conn.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+				t.Fatalf("ROLLBACK TO SAVEPOINT sp1: %v", err)
+			}
+			if err := conn.QueryRowContext(ctx, `
+				WITH totals AS (
+					SELECT u.id, o.amount FROM tx_users u JOIN tx_orders o ON u.id = o.user_id
+				)
+				SELECT SUM(amount) FROM totals
+			`).Scan(&spSum); err != nil {
+				t.Fatalf("tx CTE after rollback to sp1: %v", err)
+			}
+			if spSum != 420 {
+				t.Fatalf("tx CTE sum after rollback to sp1 = %d, want 420 (120+50+250)", spSum)
+			}
+
+			// 5. INSERT INTO dst SELECT ... FROM src JOIN ... inside tx (RYOW + snapshot isolated).
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO tx_summary (id, name, total)
+				SELECT u.id, u.name, o.amount
+				FROM tx_users u
+				JOIN tx_orders o ON u.id = o.user_id
+			`); err != nil {
+				t.Fatalf("tx INSERT INTO ... SELECT JOIN: %v", err)
+			}
+
+			// Outside connection must see 0 rows in tx_summary before COMMIT.
+			var outsideSummary int64
+			if err := db.QueryRow(`SELECT COUNT(*) FROM tx_summary`).Scan(&outsideSummary); err != nil {
+				t.Fatalf("outside COUNT tx_summary: %v", err)
+			}
+			if outsideSummary != 0 {
+				t.Fatalf("outside tx_summary before commit = %d, want 0", outsideSummary)
+			}
+
+			if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+				t.Fatalf("COMMIT: %v", err)
+			}
+
+			// After COMMIT, tx_summary must contain exact snapshot+RYOW rows (1, 2, 3) and NOT 4 (rolled back) or 99 (concurrent).
+			sumRows, err := db.Query(`SELECT id, name, total FROM tx_summary ORDER BY id`)
+			if err != nil {
+				t.Fatalf("post-commit SELECT tx_summary: %v", err)
+			}
+			var gotSummary []joinRec
+			for sumRows.Next() {
+				var r joinRec
+				if err := sumRows.Scan(&r.id, &r.name, &r.amount); err != nil {
+					_ = sumRows.Close()
+					t.Fatalf("scan tx_summary: %v", err)
+				}
+				gotSummary = append(gotSummary, r)
+			}
+			_ = sumRows.Close()
+			if len(gotSummary) != len(wantJoin) {
+				t.Fatalf("post-commit tx_summary = %+v, want %+v", gotSummary, wantJoin)
+			}
+			for i := range wantJoin {
+				if gotSummary[i] != wantJoin[i] {
+					t.Fatalf("post-commit tx_summary[%d] = %+v, want %+v", i, gotSummary[i], wantJoin[i])
+				}
+			}
+		})
+	}
+}
