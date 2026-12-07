@@ -150,6 +150,15 @@ func cloneSQLMVCCModel(src map[int64]sqlMVCCRow) map[int64]sqlMVCCRow {
 	return dst
 }
 
+func restoreSQLMVCCModel(dst, src map[int64]sqlMVCCRow) {
+	for k := range dst {
+		delete(dst, k)
+	}
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
 func createSQLMVCCTable(t *testing.T, db *stdsql.DB, table string, mode sqlMVCCTableMode) {
 	t.Helper()
 	switch mode {
@@ -211,6 +220,20 @@ func execSQLMVCCInsertTwo(ctx context.Context, q sqlQueryExecutor, table string,
 		id1, val1, tag1,
 		id2, val2, tag2,
 	)
+}
+
+func execSQLMVCCInsertOnConflictDoNothing(ctx context.Context, q sqlQueryExecutor, table string, mode sqlMVCCTableMode, id, val int64, tag string) (stdsql.Result, error) {
+	if mode == sqlMVCCTableJSON {
+		return q.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (_id, id, val, tag) VALUES (?, ?, ?, ?) ON CONFLICT (_id) DO NOTHING`, table), formatJSONDocID(id), id, val, tag)
+	}
+	return q.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, val, tag) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING`, table), id, val, tag)
+}
+
+func execSQLMVCCInsertOnConflictDoUpdate(ctx context.Context, q sqlQueryExecutor, table string, mode sqlMVCCTableMode, id, val int64, tag string) (stdsql.Result, error) {
+	if mode == sqlMVCCTableJSON {
+		return q.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (_id, id, val, tag) VALUES (?, ?, ?, ?) ON CONFLICT (_id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag`, table), formatJSONDocID(id), id, val, tag)
+	}
+	return q.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, val, tag) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag`, table), id, val, tag)
 }
 
 func verifySQLMVCCFullParity(t *testing.T, ctx context.Context, q sqlQueryExecutor, table string, want map[int64]sqlMVCCRow, label string) {
@@ -416,9 +439,10 @@ func verifySQLMVCCFailClosedGuards(
 	}
 }
 
-// applyRandomSQLMVCCOp executes one randomized DML / RYOW / fail-closed guard
-// operation inside an active transaction (either *sql.Tx or *sql.Conn with SQL BEGIN)
-// and updates stagedModel to match exact SQL semantics.
+// applyRandomSQLMVCCOp executes one randomized DML / ON CONFLICT / SAVEPOINT /
+// RYOW / fail-closed guard operation inside an active transaction (either
+// *sql.Tx or *sql.Conn with SQL BEGIN) and updates staged to match exact SQL
+// semantics.
 func applyRandomSQLMVCCOp(
 	t *testing.T,
 	ctx context.Context,
@@ -433,10 +457,28 @@ func applyRandomSQLMVCCOp(
 	label string,
 ) {
 	t.Helper()
+	applyRandomSQLMVCCOpDepth(t, ctx, rng, q, table, mode, keySpace, staged, tagPrefix, opSeq, label, 0)
+}
+
+func applyRandomSQLMVCCOpDepth(
+	t *testing.T,
+	ctx context.Context,
+	rng *rand.Rand,
+	q sqlQueryExecutor,
+	table string,
+	mode sqlMVCCTableMode,
+	keySpace int64,
+	staged map[int64]sqlMVCCRow,
+	tagPrefix string,
+	opSeq int,
+	label string,
+	depth int,
+) {
+	t.Helper()
 
 	pick := rng.Intn(100)
 	switch {
-	case pick < 22:
+	case pick < 16:
 		// Single-row INSERT (both new key and duplicate key).
 		id := int64(rng.Intn(int(keySpace))) + 1
 		val := int64(rng.Intn(401)) - 200
@@ -455,7 +497,7 @@ func applyRandomSQLMVCCOp(
 		assertSQLRowsAffected(t, res, 1, fmt.Sprintf("%s/insert_id=%d", label, id))
 		staged[id] = sqlMVCCRow{Val: val, Tag: tag}
 
-	case pick < 32:
+	case pick < 24:
 		// Multi-row atomic INSERT (2 rows; may contain duplicate with existing or intra-batch duplicate).
 		id1 := int64(rng.Intn(int(keySpace))) + 1
 		id2 := int64(rng.Intn(int(keySpace))) + 1
@@ -485,7 +527,37 @@ func applyRandomSQLMVCCOp(
 		staged[id1] = sqlMVCCRow{Val: val1, Tag: tag1}
 		staged[id2] = sqlMVCCRow{Val: val2, Tag: tag2}
 
-	case pick < 52:
+	case pick < 34:
+		// INSERT ... ON CONFLICT (id/_id) DO NOTHING.
+		id := int64(rng.Intn(int(keySpace))) + 1
+		val := int64(rng.Intn(401)) - 200
+		tag := fmt.Sprintf("%s_ocn%d", tagPrefix, opSeq)
+		res, err := execSQLMVCCInsertOnConflictDoNothing(ctx, q, table, mode, id, val, tag)
+		if err != nil {
+			t.Fatalf("%s: ON CONFLICT DO NOTHING id=%d failed: %v", label, id, err)
+		}
+		wantAffected := int64(0)
+		if _, exists := staged[id]; !exists {
+			wantAffected = 1
+			staged[id] = sqlMVCCRow{Val: val, Tag: tag}
+		}
+		assertSQLRowsAffected(t, res, wantAffected, fmt.Sprintf("%s/oc_do_nothing_id=%d", label, id))
+		verifySQLMVCCPoint(t, ctx, q, table, id, staged, label+"/oc_do_nothing_ryow")
+
+	case pick < 44:
+		// INSERT ... ON CONFLICT (id/_id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag.
+		id := int64(rng.Intn(int(keySpace))) + 1
+		val := int64(rng.Intn(401)) - 200
+		tag := fmt.Sprintf("%s_ocu%d", tagPrefix, opSeq)
+		res, err := execSQLMVCCInsertOnConflictDoUpdate(ctx, q, table, mode, id, val, tag)
+		if err != nil {
+			t.Fatalf("%s: ON CONFLICT DO UPDATE id=%d failed: %v", label, id, err)
+		}
+		assertSQLRowsAffected(t, res, 1, fmt.Sprintf("%s/oc_do_update_id=%d", label, id))
+		staged[id] = sqlMVCCRow{Val: val, Tag: tag}
+		verifySQLMVCCPoint(t, ctx, q, table, id, staged, label+"/oc_do_update_ryow")
+
+	case pick < 56:
 		// Point UPDATE by id.
 		id := int64(rng.Intn(int(keySpace))) + 1
 		newVal := int64(rng.Intn(401)) - 200
@@ -521,7 +593,7 @@ func applyRandomSQLMVCCOp(
 		}
 		assertSQLRowsAffected(t, res, wantAffected, fmt.Sprintf("%s/range_update[%d..%d]", label, lo, hi))
 
-	case pick < 78:
+	case pick < 74:
 		// Point DELETE by id.
 		id := int64(rng.Intn(int(keySpace))) + 1
 		res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = ?`, table), id)
@@ -535,7 +607,7 @@ func applyRandomSQLMVCCOp(
 		}
 		assertSQLRowsAffected(t, res, wantAffected, fmt.Sprintf("%s/delete_id=%d", label, id))
 
-	case pick < 84:
+	case pick < 79:
 		// Predicate DELETE: WHERE val < cutoff.
 		cutoff := int64(rng.Intn(201)) - 150
 		res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE val < ?`, table), cutoff)
@@ -551,12 +623,60 @@ func applyRandomSQLMVCCOp(
 		}
 		assertSQLRowsAffected(t, res, wantAffected, fmt.Sprintf("%s/pred_delete_lt=%d", label, cutoff))
 
-	case pick < 92:
+	case pick < 89 && depth == 0:
+		// Randomized SAVEPOINT -> speculative DML (+ optional nested savepoint) ->
+		// ROLLBACK TO SAVEPOINT or RELEASE SAVEPOINT, verifying full staged parity.
+		spOuter := fmt.Sprintf("sp_o_%d", opSeq)
+		outerSnap := cloneSQLMVCCModel(staged)
+		if _, err := q.ExecContext(ctx, fmt.Sprintf(`SAVEPOINT %s`, spOuter)); err != nil {
+			t.Fatalf("%s: SAVEPOINT %s failed: %v", label, spOuter, err)
+		}
+
+		subOps := 1 + rng.Intn(2)
+		for s := 0; s < subOps; s++ {
+			applyRandomSQLMVCCOpDepth(t, ctx, rng, q, table, mode, keySpace, staged, fmt.Sprintf("%s_sp%d", tagPrefix, opSeq), s, fmt.Sprintf("%s/sp_sub%d", label, s), depth+1)
+		}
+
+		// Optionally nest an inner savepoint that rolls back and releases.
+		if rng.Intn(2) == 0 {
+			spInner := fmt.Sprintf("sp_i_%d", opSeq)
+			innerSnap := cloneSQLMVCCModel(staged)
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`SAVEPOINT %s`, spInner)); err != nil {
+				t.Fatalf("%s: SAVEPOINT %s failed: %v", label, spInner, err)
+			}
+			applyRandomSQLMVCCOpDepth(t, ctx, rng, q, table, mode, keySpace, staged, fmt.Sprintf("%s_spi%d", tagPrefix, opSeq), 0, label+"/sp_inner", depth+1)
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`ROLLBACK TO SAVEPOINT %s`, spInner)); err != nil {
+				t.Fatalf("%s: ROLLBACK TO SAVEPOINT %s failed: %v", label, spInner, err)
+			}
+			restoreSQLMVCCModel(staged, innerSnap)
+			verifySQLMVCCFullParity(t, ctx, q, table, staged, label+"/after_inner_sp_rollback")
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`RELEASE SAVEPOINT %s`, spInner)); err != nil {
+				t.Fatalf("%s: RELEASE SAVEPOINT %s failed: %v", label, spInner, err)
+			}
+		}
+
+		if rng.Intn(100) < 60 {
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`ROLLBACK TO SAVEPOINT %s`, spOuter)); err != nil {
+				t.Fatalf("%s: ROLLBACK TO SAVEPOINT %s failed: %v", label, spOuter, err)
+			}
+			restoreSQLMVCCModel(staged, outerSnap)
+			verifySQLMVCCFullParity(t, ctx, q, table, staged, label+"/after_outer_sp_rollback")
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`RELEASE SAVEPOINT %s`, spOuter)); err != nil {
+				t.Fatalf("%s: RELEASE SAVEPOINT %s failed: %v", label, spOuter, err)
+			}
+		} else {
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`RELEASE SAVEPOINT %s`, spOuter)); err != nil {
+				t.Fatalf("%s: RELEASE SAVEPOINT %s failed: %v", label, spOuter, err)
+			}
+			verifySQLMVCCFullParity(t, ctx, q, table, staged, label+"/after_outer_sp_release")
+		}
+
+	case pick < 94:
 		// RYOW point SELECT.
 		id := int64(rng.Intn(int(keySpace))) + 1
 		verifySQLMVCCPoint(t, ctx, q, table, id, staged, label+"/ryow_point")
 
-	case pick < 96:
+	case pick < 97:
 		// RYOW full ORDER BY id + COUNT/SUM parity.
 		verifySQLMVCCFullParity(t, ctx, q, table, staged, label+"/ryow_full")
 
