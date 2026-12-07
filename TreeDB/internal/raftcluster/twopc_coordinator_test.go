@@ -2454,3 +2454,56 @@ func TestTwoPCShardParticipant_DefaultManagerDurableSyncBeforePrepareLogCommit(t
 		t.Fatalf("applied marker did not survive reopen: found=%v err=%v", found, err)
 	}
 }
+
+func TestTwoPCLogs_SyncReplayedLogOnReopenAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	logPath := filepath.Join(t.TempDir(), "coord-reopen-sync.jsonl")
+
+	store, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+	// Simulate a decision written to OS page cache whose Sync() failed.
+	store.syncFn = func(*os.File) error { return syscall.EIO }
+	parts := []TwoPCParticipant{{GroupID: "group-a", Term: 1, PrepareLSN: 1, CommitToken: 1}}
+	if err := store.RecordDecision(ctx, "txn-reopen-sync", DecisionCommit, parts); !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("RecordDecision with failing sync: got %v, want ErrCommitAmbiguous", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+
+	// Reopening MUST invoke file Sync() and fail closed if Sync() fails!
+	origSyncFile := twoPCSyncFileFn
+	t.Cleanup(func() { twoPCSyncFileFn = origSyncFile })
+
+	var syncCalls atomic.Int32
+	var failReopenSync atomic.Bool
+	failReopenSync.Store(true)
+	twoPCSyncFileFn = func(f *os.File) error {
+		syncCalls.Add(1)
+		if failReopenSync.Load() {
+			return syscall.EIO
+		}
+		return origSyncFile(f)
+	}
+
+	if _, err := OpenTwoPCCoordinatorStore(logPath); err == nil {
+		t.Fatal("expected OpenTwoPCCoordinatorStore to fail closed when reopen Sync() fails")
+	}
+	if syncCalls.Load() < 1 {
+		t.Fatalf("expected reopen to invoke file Sync(), got %d calls", syncCalls.Load())
+	}
+
+	// Once Sync() succeeds, reopening succeeds and exposes the now-durable decision.
+	failReopenSync.Store(false)
+	reopened, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore after sync healed: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	if rec, ok := reopened.LookupDecision("txn-reopen-sync"); !ok || rec.Decision != DecisionCommit || rec.SyncPending {
+		t.Fatalf("expected durable DecisionCommit after reopen sync, got ok=%v rec=%+v", ok, rec)
+	}
+}

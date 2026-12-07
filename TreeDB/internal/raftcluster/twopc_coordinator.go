@@ -270,8 +270,17 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 		_ = f.Close()
 		return nil, fmt.Errorf("raftcluster: seek 2pc log end: %w", err)
 	}
+	// Unconditionally fsync the replayed log file (including any torn-tail
+	// truncation or OS page-cache-buffered records from a prior failed-sync
+	// write) before exposing replayed state to recovery.
+	if err := twoPCSyncFileFn(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("raftcluster: sync replayed 2pc log: %w", err)
+	}
 	return f, nil
 }
+
+var twoPCSyncFileFn = func(f *os.File) error { return f.Sync() }
 
 var twoPCSyncDirFn = syncDirDefault
 
