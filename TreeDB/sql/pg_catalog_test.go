@@ -258,4 +258,17 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 		t.Fatalf("in-tx COUNT(*) on physical pg_type = (%d, %v), want (1, nil)", physCount, err)
 	}
 	_ = txPhys.Rollback()
+
+	// (h) Aggregate/expression view columns infer numeric/boolean types, and LEFT JOIN clears NOT NULL.
+	if _, err := db.Exec(`CREATE VIEW user_order_stats AS SELECT COUNT(*) AS n, users.id AS uid, orders.user_id AS ouid FROM users LEFT JOIN orders ON users.id = orders.user_id`); err != nil {
+		t.Fatalf("CREATE VIEW user_order_stats: %v", err)
+	}
+	var countType string
+	if err := db.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_name = 'user_order_stats' AND column_name = 'n'`).Scan(&countType); err != nil || countType != "bigint" {
+		t.Fatalf("user_order_stats.n data_type = (%q, %v), want ('bigint', nil)", countType, err)
+	}
+	var ouidNullable string
+	if err := db.QueryRow(`SELECT is_nullable FROM information_schema.columns WHERE table_name = 'user_order_stats' AND column_name = 'ouid'`).Scan(&ouidNullable); err != nil || ouidNullable != "YES" {
+		t.Fatalf("user_order_stats.ouid is_nullable = (%q, %v), want ('YES', nil)", ouidNullable, err)
+	}
 }

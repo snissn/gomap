@@ -417,6 +417,159 @@ func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionM
 	return catalogColumnsForView(ctx, mgr, relName, depth+1)
 }
 
+func catalogMetaForPGTypeName(typeName string) catalogColumnInfo {
+	t := strings.ToUpper(strings.TrimSpace(typeName))
+	if idx := strings.IndexByte(t, '('); idx >= 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	switch t {
+	case "SMALLINT", "INT2":
+		return catalogColumnInfo{oid: 21, typlen: 2, dataType: "smallint", udtName: "int2"}
+	case "INT", "INTEGER", "INT4":
+		return catalogColumnInfo{oid: 23, typlen: 4, dataType: "integer", udtName: "int4"}
+	case "BIGINT", "INT8":
+		return catalogColumnInfo{oid: 20, typlen: 8, dataType: "bigint", udtName: "int8"}
+	case "REAL", "FLOAT4":
+		return catalogColumnInfo{oid: 700, typlen: 4, dataType: "real", udtName: "float4"}
+	case "DOUBLE", "DOUBLE PRECISION", "FLOAT", "FLOAT8", "NUMERIC", "DECIMAL":
+		return catalogColumnInfo{oid: 701, typlen: 8, dataType: "double precision", udtName: "float8"}
+	case "BOOL", "BOOLEAN":
+		return catalogColumnInfo{oid: 16, typlen: 1, dataType: "boolean", udtName: "bool"}
+	case "BYTEA", "BLOB":
+		return catalogColumnInfo{oid: 17, typlen: -1, dataType: "bytea", udtName: "bytea"}
+	case "JSON", "JSONB":
+		return catalogColumnInfo{oid: 3802, typlen: -1, dataType: "jsonb", udtName: "jsonb"}
+	default:
+		return catalogColumnInfo{oid: 25, typlen: -1, dataType: "text", udtName: "text"}
+	}
+}
+
+func isCatalogIntOID(oid int64) bool {
+	return oid == 20 || oid == 21 || oid == 23
+}
+
+func isCatalogFloatOID(oid int64) bool {
+	return oid == 700 || oid == 701
+}
+
+func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]catalogColumnInfo) catalogColumnInfo {
+	textMeta := catalogColumnInfo{oid: 25, typlen: -1, dataType: "text", udtName: "text"}
+	int8Meta := catalogColumnInfo{oid: 20, typlen: 8, dataType: "bigint", udtName: "int8"}
+	float8Meta := catalogColumnInfo{oid: 701, typlen: 8, dataType: "double precision", udtName: "float8"}
+	boolMeta := catalogColumnInfo{oid: 16, typlen: 1, dataType: "boolean", udtName: "bool"}
+	byteaMeta := catalogColumnInfo{oid: 17, typlen: -1, dataType: "bytea", udtName: "bytea"}
+
+	switch x := e.(type) {
+	case *IdentExpr:
+		if len(x.Parts) == 0 {
+			return textMeta
+		}
+		field := strings.ToLower(x.Parts[len(x.Parts)-1])
+		if len(x.Parts) >= 2 {
+			qual := strings.ToLower(x.Parts[len(x.Parts)-2])
+			if bc, ok := baseByQualified[qual+"."+field]; ok {
+				return bc
+			}
+		}
+		if bc, ok := baseByName[field]; ok {
+			return bc
+		}
+		return textMeta
+	case *LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64, query.KindUint64:
+			return int8Meta
+		case query.KindFloat64:
+			return float8Meta
+		case query.KindBool:
+			return boolMeta
+		case query.KindBytes:
+			return byteaMeta
+		default:
+			return textMeta
+		}
+	case *CastExpr:
+		return catalogMetaForPGTypeName(x.TargetType)
+	case *FuncExpr:
+		switch strings.ToUpper(x.Name) {
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH",
+			"STRPOS", "POSITION", "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE":
+			return int8Meta
+		case "AVG", "STDDEV", "VARIANCE", "BM25_SCORE", "VECTOR_DISTANCE",
+			"ROUND", "SQRT", "LN", "LOG", "EXP", "POWER", "POW",
+			"SIN", "COS", "TAN", "PERCENT_RANK", "CUME_DIST":
+			return float8Meta
+		case "BOOL_AND", "BOOL_OR":
+			return boolMeta
+		case "SUM", "MIN", "MAX", "ABS", "COALESCE", "NULLIF", "FIRST_VALUE", "LAST_VALUE", "LAG", "LEAD":
+			for _, arg := range x.Args {
+				if lit, ok := arg.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+					continue
+				}
+				m := inferViewExprCatalogMeta(arg, baseByName, baseByQualified)
+				m.notNull = false
+				if strings.ToUpper(x.Name) == "SUM" && isCatalogIntOID(m.oid) {
+					return int8Meta
+				}
+				return m
+			}
+			return textMeta
+		default:
+			return textMeta
+		}
+	case *BinaryExpr:
+		switch x.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpAnd, query.OpOr, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom:
+			return boolMeta
+		case query.OpConcat:
+			return textMeta
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpDiv, query.OpMod:
+			lm := inferViewExprCatalogMeta(x.Left, baseByName, baseByQualified)
+			rm := inferViewExprCatalogMeta(x.Right, baseByName, baseByQualified)
+			if isCatalogFloatOID(lm.oid) || isCatalogFloatOID(rm.oid) || x.Op == query.OpDiv {
+				return float8Meta
+			}
+			if isCatalogIntOID(lm.oid) && isCatalogIntOID(rm.oid) {
+				return int8Meta
+			}
+			return textMeta
+		default:
+			return textMeta
+		}
+	case *UnaryExpr:
+		switch x.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
+			return boolMeta
+		case query.OpNeg:
+			m := inferViewExprCatalogMeta(x.Child, baseByName, baseByQualified)
+			m.notNull = false
+			return m
+		default:
+			return textMeta
+		}
+	case *InExpr, *BetweenExpr, *LikeExpr:
+		return boolMeta
+	case *CaseExpr:
+		for _, w := range x.Whens {
+			if lit, ok := w.Result.(*LiteralExpr); ok && lit.Val.Kind == query.KindNull {
+				continue
+			}
+			m := inferViewExprCatalogMeta(w.Result, baseByName, baseByQualified)
+			m.notNull = false
+			return m
+		}
+		if x.Else != nil {
+			m := inferViewExprCatalogMeta(x.Else, baseByName, baseByQualified)
+			m.notNull = false
+			return m
+		}
+		return textMeta
+	default:
+		return textMeta
+	}
+}
+
 func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManager, viewName string, depth int) []catalogColumnInfo {
 	if mgr == nil || viewName == "" || depth > 8 {
 		return nil
@@ -426,35 +579,49 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 		return nil
 	}
 	type viewRelSource struct {
-		name  string
-		alias string
-		cols  []catalogColumnInfo
+		name           string
+		alias          string
+		cols           []catalogColumnInfo
+		nullableByJoin bool
 	}
 	var sources []viewRelSource
-	addSource := func(name, alias string) {
+	addSource := func(name, alias string, nullable bool) {
 		if name == "" {
 			return
 		}
+		cols := catalogColumnsForRelation(ctx, mgr, name, depth+1)
 		sources = append(sources, viewRelSource{
-			name:  name,
-			alias: alias,
-			cols:  catalogColumnsForRelation(ctx, mgr, name, depth+1),
+			name:           name,
+			alias:          alias,
+			cols:           cols,
+			nullableByJoin: nullable,
 		})
 	}
-	addSource(sel.From.Name, sel.From.Alias)
-	if sel.Join != nil {
-		addSource(sel.Join.Table, sel.Join.Alias)
-	}
-	for _, ej := range sel.ExtraJoins {
-		if ej != nil {
-			addSource(ej.Table, ej.Alias)
+	addJoin := func(j *JoinClause) {
+		if j == nil {
+			return
 		}
+		if j.IsRight || j.IsFull {
+			for i := range sources {
+				sources[i].nullableByJoin = true
+			}
+		}
+		rightNullable := j.Kind == query.JoinLeft || j.IsFull
+		addSource(j.Table, j.Alias, rightNullable)
+	}
+	addSource(sel.From.Name, sel.From.Alias, false)
+	addJoin(sel.Join)
+	for _, ej := range sel.ExtraJoins {
+		addJoin(ej)
 	}
 
 	baseByName := make(map[string]catalogColumnInfo)
 	baseByQualified := make(map[string]catalogColumnInfo)
 	for _, src := range sources {
 		for _, bc := range src.cols {
+			if src.nullableByJoin {
+				bc.notNull = false
+			}
 			lc := strings.ToLower(bc.name)
 			if _, exists := baseByName[lc]; !exists {
 				baseByName[lc] = bc
@@ -479,43 +646,32 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 				if qual != "" && strings.ToLower(src.alias) != qual && strings.ToLower(src.name) != qual {
 					continue
 				}
-				out = append(out, src.cols...)
+				for _, bc := range src.cols {
+					if src.nullableByJoin {
+						bc.notNull = false
+					}
+					out = append(out, bc)
+				}
 			}
 			continue
 		}
-		var srcField, srcQual string
+		var srcField string
 		if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 			srcField = id.Parts[len(id.Parts)-1]
-			if len(id.Parts) >= 2 {
-				srcQual = id.Parts[len(id.Parts)-2]
-			}
 		}
 		name := c.Alias
 		if name == "" {
 			name = srcField
 		}
 		if name == "" {
-			name = fmt.Sprintf("col_%d", i+1)
-		}
-		info := catalogColumnInfo{
-			name:     name,
-			oid:      25,
-			typlen:   -1,
-			notNull:  false,
-			dataType: "text",
-			udtName:  "text",
-		}
-		if srcQual != "" && srcField != "" {
-			if bc, ok := baseByQualified[strings.ToLower(srcQual)+"."+strings.ToLower(srcField)]; ok {
-				info = bc
-				info.name = name
-			}
-		} else if srcField != "" {
-			if bc, ok := baseByName[strings.ToLower(srcField)]; ok {
-				info = bc
-				info.name = name
+			if fn, ok := c.Expr.(*FuncExpr); ok && fn.Name != "" {
+				name = strings.ToLower(fn.Name)
+			} else {
+				name = fmt.Sprintf("col_%d", i+1)
 			}
 		}
+		info := inferViewExprCatalogMeta(c.Expr, baseByName, baseByQualified)
+		info.name = name
 		out = append(out, info)
 	}
 	return out
