@@ -431,10 +431,17 @@ func TestPGWire_SavepointQuotedKeywordAndPortalLifetime(t *testing.T) {
 	c.writeBind("p1", "q1", nil, nil, nil)
 	c.writeExecute("p1", 1)
 	c.writeSync()
-	r1 := c.readUntilReady()
-	if r1.err != nil || !r1.suspended || len(r1.rows) != 1 || string(r1.rows[0][0]) != "10" {
-		t.Fatalf("first execute p1: err=%v suspended=%v rows=%q, want 1 row [10] suspended", r1.err, r1.suspended, r1.rows)
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("first execute p1 row: typ=%q err=%v", typ, err)
 	}
+	if row := parseDataRow(payload); len(row) != 1 || string(row[0]) != "10" {
+		t.Fatalf("first execute p1 row=%q, want [10]", row)
+	}
+	expectMsg(t, c, respPortalSuspended)
+	expectReady(t, c, 'T')
 
 	if res := c.simpleQuery(`SAVEPOINT sp_keep`); res.err != nil {
 		t.Fatalf("SAVEPOINT sp_keep: %v", res.err)
@@ -444,10 +451,17 @@ func TestPGWire_SavepointQuotedKeywordAndPortalLifetime(t *testing.T) {
 	c.writeBind("p2", "q2", nil, nil, nil)
 	c.writeExecute("p2", 1)
 	c.writeSync()
-	r2 := c.readUntilReady()
-	if r2.err != nil || !r2.suspended || len(r2.rows) != 1 || string(r2.rows[0][0]) != "20" {
-		t.Fatalf("first execute p2: err=%v suspended=%v rows=%q", r2.err, r2.suspended, r2.rows)
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("first execute p2 row: typ=%q err=%v", typ, err)
 	}
+	if row := parseDataRow(payload); len(row) != 1 || string(row[0]) != "20" {
+		t.Fatalf("first execute p2 row=%q, want [20]", row)
+	}
+	expectMsg(t, c, respPortalSuspended)
+	expectReady(t, c, 'T')
 
 	if res := c.simpleQuery(`ROLLBACK TO SAVEPOINT sp_keep`); res.err != nil {
 		t.Fatalf("ROLLBACK TO sp_keep: %v", res.err)
@@ -456,18 +470,24 @@ func TestPGWire_SavepointQuotedKeywordAndPortalLifetime(t *testing.T) {
 	// p1 (created before sp_keep) must still return its remaining row (20).
 	c.writeExecute("p1", 0)
 	c.writeSync()
-	r1Rest := c.readUntilReady()
-	if r1Rest.err != nil || len(r1Rest.rows) != 1 || string(r1Rest.rows[0][0]) != "20" {
-		t.Fatalf("second execute p1 after rollback: err=%v rows=%q, want [20]", r1Rest.err, r1Rest.rows)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("second execute p1 after rollback: typ=%q err=%v", typ, err)
 	}
+	if row := parseDataRow(payload); len(row) != 1 || string(row[0]) != "20" {
+		t.Fatalf("second execute p1 row=%q, want [20]", row)
+	}
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'T')
 
 	// p2 (created after sp_keep) must have been closed.
 	c.writeExecute("p2", 0)
 	c.writeSync()
-	r2Gone := c.readUntilReady()
-	if r2Gone.err == nil {
-		t.Fatalf("expected p2 to be closed after ROLLBACK TO sp_keep, got rows=%q", r2Gone.rows)
+	typ, _, err = c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected p2 error after ROLLBACK TO sp_keep, got typ=%q err=%v", typ, err)
 	}
+	expectReady(t, c, 'E')
 
 	if res := c.simpleQuery(`ROLLBACK`); res.err != nil {
 		t.Fatalf("final ROLLBACK: %v", res.err)
