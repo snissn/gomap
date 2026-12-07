@@ -19,6 +19,9 @@ func (c *Collection) CreateTextIndex(def TextIndexDefinition) (*CollectionMeta, 
 	if c == nil {
 		return nil, emptyStats, errCollectionNil
 	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return nil, emptyStats, fmt.Errorf("%w: text indexes are unsupported when omit_primary_key_index is enabled", ErrPrimaryKeyIndexOmitted)
+	}
 	if c.nativeJSON != nil {
 		request := nativeTextIndexDDL{create: &def}
 		meta, err := c.nativeMutateTextIndex(&request)

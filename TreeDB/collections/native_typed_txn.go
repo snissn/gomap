@@ -41,6 +41,9 @@ func (t *NativeJSONTxn) stageNativeTypedInsert(g *nativeJSONTxnBinding, ids, doc
 // Both document producers use the same original parser, retained policy and
 // independent delta receipt. Update callers have already read/matched each ID.
 func (t *NativeJSONTxn) stageNativeTypedDocuments(g *nativeJSONTxnBinding, ids, documents [][]byte, kind commitlog.CommandKind) (resultErr error) {
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) && kind != commitlog.CommandKindCollectionInsertBatchByID {
+		return ErrPrimaryKeyIndexOmitted
+	}
 	if len(g.probe.meta.VectorIndexes) != 0 {
 		return backenddb.ErrNativeSemanticUnsupported
 	}
@@ -88,7 +91,7 @@ func (t *NativeJSONTxn) stageNativeTypedDocuments(g *nativeJSONTxnBinding, ids, 
 		if len(id) == 0 {
 			return backenddb.ErrNativeSemanticUnsupported
 		}
-		if kind == commitlog.CommandKindCollectionInsertBatchByID {
+		if kind == commitlog.CommandKindCollectionInsertBatchByID && !columnStoreOmitPrimaryKeyIndex(g.probe.meta) {
 			if err = t.trackRead(g, id); err != nil {
 				return err
 			}
@@ -203,6 +206,9 @@ func (t *NativeJSONTxn) adoptNativeTyped(g *nativeJSONTxnBinding, rows []columnD
 // unique-index eligibility. Only original keys are borrowed into this header run.
 func (t *NativeJSONTxn) nativeTypedFinalMutations(g *nativeJSONTxnBinding) ([]memtable.COWMutation, error) {
 	d := g.typed
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) {
+		return nil, nil
+	}
 	var count uint64
 	for member := d; member != nil; member = member.previous {
 		if err := nativeTypedCheckedAdd(&count, uint64(len(member.rows))+uint64(len(member.deleted))); err != nil {
@@ -534,6 +540,9 @@ func nativeTypedBatchStageCapacity(meta CollectionMeta, ids, retained [][]byte, 
 }
 
 func (t *NativeJSONTxn) stageNativeTypedBatch(g *nativeJSONTxnBinding, ids, retained [][]byte, columns []TypedColumnBatch, deleteIDs [][]byte, kind commitlog.CommandKind, upsert bool) (results []UpdateBatchResult, matched int, resultErr error) {
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) && (kind != commitlog.CommandKindCollectionInsertBatchByID || len(deleteIDs) != 0 || upsert) {
+		return nil, 0, ErrPrimaryKeyIndexOmitted
+	}
 	if len(g.probe.meta.VectorIndexes) != 0 && !g.allowSourceImport {
 		return nil, 0, backenddb.ErrNativeSemanticUnsupported
 	}

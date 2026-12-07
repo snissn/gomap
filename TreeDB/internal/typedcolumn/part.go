@@ -1045,9 +1045,6 @@ func normalizeOptions(opts Options) (Options, error) {
 		if c.Direction != SortKeyAsc && c.Direction != SortKeyDesc {
 			return Options{}, fmt.Errorf("typedcolumn: unsupported sort direction %s", c.Direction)
 		}
-		if c.Direction == SortKeyDesc {
-			return Options{}, errors.New("typedcolumn: descending sort keys are not supported by transplant marks yet")
-		}
 		if c.Nulls != SortKeyNullsDefault && c.Nulls != SortKeyNullsFirst && c.Nulls != SortKeyNullsLast {
 			return Options{}, fmt.Errorf("typedcolumn: unsupported null order %s", c.Nulls)
 		}
@@ -1947,7 +1944,7 @@ func (b *ColumnPartBuilder) buildGranulesAndLocators(part *ColumnPart, batch Bat
 					values[row-start] = sourceValues[b.order[row]]
 				}
 			}
-			markColumns[i] = SortKeyColumnValues{Name: sortColumn.Column, Values: values}
+			markColumns[i] = SortKeyColumnValues{Name: sortColumn.Column, Direction: sortColumn.Direction, Values: values}
 		}
 		mark, err := buildOwnedSortKeyMark(markColumns)
 		if err != nil {

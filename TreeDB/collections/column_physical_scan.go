@@ -2059,7 +2059,9 @@ func validateColumnManifestPartSortKeyForScan(kind ColumnAssetKind, sortKey []Co
 			return fmt.Errorf("collections: column manifest duplicate sort key column %q", sortKeyColumn.Column)
 		}
 		seen[sortKeyColumn.Column] = struct{}{}
-		if sortKeyColumn.Direction != ColumnSortAscending {
+		switch sortKeyColumn.effectiveDirection() {
+		case ColumnSortAscending, ColumnSortDescending:
+		default:
 			return fmt.Errorf("collections: unsupported column manifest sort direction %q", sortKeyColumn.Direction)
 		}
 	}

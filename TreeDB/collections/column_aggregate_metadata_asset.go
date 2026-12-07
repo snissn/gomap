@@ -1123,6 +1123,9 @@ func columnAggregateMetadataRowsForTypedColumnGranules(cfg ColumnStoreConfig, ag
 		for keyIdx, key := range sortKey {
 			cmp := columnAggregateMetadataCompareSortValues(columnByName[key.Column], sortRows[i].values[keyIdx], sortRows[j].values[keyIdx])
 			if cmp != 0 {
+				if key.effectiveDirection() == ColumnSortDescending {
+					return cmp > 0
+				}
 				return cmp < 0
 			}
 		}

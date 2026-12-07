@@ -33,6 +33,9 @@ func (c *Collection) ScanBorrowedDocumentsAfterFunc(afterID []byte, maxDocuments
 }
 
 func (c *Collection) scanBorrowedDocumentsFunc(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanBorrowedDocuments(afterID, maxDocuments, fn)
 	}

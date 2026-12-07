@@ -1733,6 +1733,9 @@ func (t *NativeJSONTxn) updateBatchInto(name string, items []UpdateBatchItem, pr
 	if g == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) {
+		return nil, ErrPrimaryKeyIndexOmitted
+	}
 	if g.probe.meta.Options.ColumnStore != nil && !nativeOrdinaryColumnGraphMeta(g.probe.meta) {
 		g.primaryOnlyBSONSet = false
 		return t.stageNativeTypedUpdate(g, items)

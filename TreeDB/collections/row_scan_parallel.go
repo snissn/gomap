@@ -52,6 +52,9 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 	if c == nil {
 		return errCollectionNil
 	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return ErrPrimaryKeyIndexOmitted
+	}
 	if workerFn == nil {
 		return errors.New("collections: parallel scan worker callback is nil")
 	}

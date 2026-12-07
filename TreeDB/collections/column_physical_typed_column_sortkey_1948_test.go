@@ -254,11 +254,14 @@ func TestTypedColumnPartSortKeyAllowsMixedOwnerTypedDescendingFallback1948(t *te
 	}
 }
 
-func TestTypedColumnPartSortKeyRejectsDescending1948(t *testing.T) {
+func TestTypedColumnPartSortKeyAllowsDescending1948(t *testing.T) {
 	cfg := typedColumnSortKeyConfig1948([]ColumnSortKey{{Column: "time_us", Direction: ColumnSortDescending}})
-	_, err := normalizeColumnStoreConfig("events", cfg)
-	if err == nil || !strings.Contains(err.Error(), "descending typed_column_part sort key") {
-		t.Fatalf("normalize descending sort key err=%v want descending typed_column_part rejection", err)
+	normalized, err := normalizeColumnStoreConfig("events", cfg)
+	if err != nil {
+		t.Fatalf("normalize descending sort key err=%v want accepted", err)
+	}
+	if len(normalized.SortKey) != 1 || normalized.SortKey[0].Direction != ColumnSortDescending || !normalized.SortKey[0].Desc {
+		t.Fatalf("normalized descending sort key=%+v want Direction=desc Desc=true", normalized.SortKey)
 	}
 }
 

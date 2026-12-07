@@ -265,6 +265,24 @@ func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentForma
 			return fmt.Errorf("collections: primary_layout \"row\" conflicts with column_store retained_payload %q", cfg.RetainedPayload)
 		}
 	}
+	if cfg := meta.Options.ColumnStore; cfg != nil && cfg.OmitPrimaryKeyIndex {
+		if !cfg.Enabled {
+			return errors.New("collections: column_store omit_primary_key_index requires enabled column_store")
+		}
+		if meta.Options.PrimaryLayout != PrimaryLayoutColumnShredded {
+			return fmt.Errorf("collections: column_store omit_primary_key_index requires primary_layout %q", PrimaryLayoutColumnShredded)
+		}
+		if cfg.RetainedPayload == ColumnRetainedPayloadFull {
+			return errors.New("collections: column_store omit_primary_key_index cannot be combined with full retained_payload")
+		}
+		if cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+			columnRetainedPayloadEffectiveEncoding(cfg) != ColumnRetainedPayloadEncodingSemanticStreamV1 {
+			return fmt.Errorf("collections: column_store omit_primary_key_index with non-column retained_payload requires encoding %q, got %q", ColumnRetainedPayloadEncodingSemanticStreamV1, columnRetainedPayloadEffectiveEncoding(cfg))
+		}
+		if len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0 {
+			return errors.New("collections: column_store omit_primary_key_index cannot be combined with secondary, text, or vector indexes")
+		}
+	}
 	if meta.Options.RowSchema != nil {
 		if err := ValidateRowSchema(meta.Options.RowSchema); err != nil {
 			return err

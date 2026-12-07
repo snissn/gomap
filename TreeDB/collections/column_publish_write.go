@@ -237,14 +237,17 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 	if appendErr != nil {
 		return 0, nil, CollectionMeta{}, nil, appendErr
 	}
+	omitPK := columnStoreOmitPrimaryKeyIndex(input.meta)
 	locatorRootName := collectionColumnRowLocatorRootName(input.meta.Name)
 	locatorBaseRoot := uint64(0)
-	if input.catalog != nil {
-		locatorBaseRoot = input.catalog.rootID(locatorRootName)
-	}
-	rootNames, baseRootIDs, appendErr = appendColumnManifestRootPublishBase(rootNames, baseRootIDs, locatorRootName, locatorBaseRoot)
-	if appendErr != nil {
-		return 0, nil, CollectionMeta{}, nil, appendErr
+	if !omitPK {
+		if input.catalog != nil {
+			locatorBaseRoot = input.catalog.rootID(locatorRootName)
+		}
+		rootNames, baseRootIDs, appendErr = appendColumnManifestRootPublishBase(rootNames, baseRootIDs, locatorRootName, locatorBaseRoot)
+		if appendErr != nil {
+			return 0, nil, CollectionMeta{}, nil, appendErr
+		}
 	}
 	for _, spec := range replaySpecs {
 		rootNames, baseRootIDs, appendErr = appendColumnManifestRootPublishBase(rootNames, baseRootIDs, spec.rootName, spec.baseRoot)
@@ -338,29 +341,32 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 			_ = columnDelta.Iter.Close()
 			return nil, err
 		}
-		locatorPolicy, err := collectionRootStoragePolicyForDB(c.db, input.meta, locatorRootName)
-		if err != nil {
-			_ = columnDelta.Iter.Close()
-			return nil, err
-		}
-		locatorOpts := columnPrimaryRowLocatorBuildOptions{allowRange: columnMetaAllowsRangeLocators(input.meta)}
-		if input.catalog != nil {
-			locatorOpts.roots = input.catalog.rootStack(locatorRootName)
-		} else if locatorBaseRoot != 0 {
-			locatorOpts.roots = []uint64{locatorBaseRoot}
-		}
-		var locatorSnap *backenddb.Snapshot
-		if len(locatorOpts.roots) > 0 && c.db != nil {
-			locatorSnap = c.db.AcquireSnapshot()
-			locatorOpts.snap = locatorSnap
-		}
-		locatorDelta, err := buildColumnPrimaryRowLocatorDeltaWithOptions(plan, input.documents, locatorBaseRoot, locatorPolicy, locatorOpts)
-		if locatorSnap != nil {
-			_ = locatorSnap.Close()
-		}
-		if err != nil {
-			_ = columnDelta.Iter.Close()
-			return nil, err
+		var locatorDelta backenddb.OrderedRootDeltaPublishInput
+		if !omitPK {
+			locatorPolicy, err := collectionRootStoragePolicyForDB(c.db, input.meta, locatorRootName)
+			if err != nil {
+				_ = columnDelta.Iter.Close()
+				return nil, err
+			}
+			locatorOpts := columnPrimaryRowLocatorBuildOptions{allowRange: columnMetaAllowsRangeLocators(input.meta)}
+			if input.catalog != nil {
+				locatorOpts.roots = input.catalog.rootStack(locatorRootName)
+			} else if locatorBaseRoot != 0 {
+				locatorOpts.roots = []uint64{locatorBaseRoot}
+			}
+			var locatorSnap *backenddb.Snapshot
+			if len(locatorOpts.roots) > 0 && c.db != nil {
+				locatorSnap = c.db.AcquireSnapshot()
+				locatorOpts.snap = locatorSnap
+			}
+			locatorDelta, err = buildColumnPrimaryRowLocatorDeltaWithOptions(plan, input.documents, locatorBaseRoot, locatorPolicy, locatorOpts)
+			if locatorSnap != nil {
+				_ = locatorSnap.Close()
+			}
+			if err != nil {
+				_ = columnDelta.Iter.Close()
+				return nil, err
+			}
 		}
 		if replayAttempt != nil {
 			replayAttempt.discard()
@@ -368,18 +374,25 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 		replayAttempt, err = c.buildVectorPartitionLiveReplayAttemptV1(input, replaySpecs)
 		if err != nil {
 			_ = columnDelta.Iter.Close()
-			_ = locatorDelta.Iter.Close()
+			if locatorDelta.Iter != nil {
+				_ = locatorDelta.Iter.Close()
+			}
 			return nil, err
 		}
 		deltas := make([]backenddb.OrderedRootDeltaPublishInput, 0, 2+len(replaySpecs))
-		deltas = append(deltas, columnDelta, locatorDelta)
+		deltas = append(deltas, columnDelta)
+		if !omitPK {
+			deltas = append(deltas, locatorDelta)
+		}
 		if replayAttempt != nil {
 			for i := range replayAttempt.entries {
 				entry := &replayAttempt.entries[i]
 				policy, policyErr := collectionRootStoragePolicyForDB(c.db, input.meta, entry.spec.rootName)
 				if policyErr != nil {
 					_ = columnDelta.Iter.Close()
-					_ = locatorDelta.Iter.Close()
+					if locatorDelta.Iter != nil {
+						_ = locatorDelta.Iter.Close()
+					}
 					replayAttempt.discard()
 					return nil, policyErr
 				}
@@ -545,14 +558,17 @@ func (c *Collection) publishRootDeltaBatchGroupMaybeColumn(ordered []backenddb.O
 	if appendErr != nil {
 		return 0, nil, CollectionMeta{}, nil, appendErr
 	}
+	omitPK := columnStoreOmitPrimaryKeyIndex(input.meta)
 	locatorRootName := collectionColumnRowLocatorRootName(input.meta.Name)
 	locatorBaseRoot := uint64(0)
-	if input.catalog != nil {
-		locatorBaseRoot = input.catalog.rootID(locatorRootName)
-	}
-	rootNames, baseRootIDs, appendErr = appendColumnManifestRootPublishBase(rootNames, baseRootIDs, locatorRootName, locatorBaseRoot)
-	if appendErr != nil {
-		return 0, nil, CollectionMeta{}, nil, appendErr
+	if !omitPK {
+		if input.catalog != nil {
+			locatorBaseRoot = input.catalog.rootID(locatorRootName)
+		}
+		rootNames, baseRootIDs, appendErr = appendColumnManifestRootPublishBase(rootNames, baseRootIDs, locatorRootName, locatorBaseRoot)
+		if appendErr != nil {
+			return 0, nil, CollectionMeta{}, nil, appendErr
+		}
 	}
 	for _, spec := range replaySpecs {
 		rootNames, baseRootIDs, appendErr = appendColumnManifestRootPublishBase(rootNames, baseRootIDs, spec.rootName, spec.baseRoot)
@@ -619,46 +635,48 @@ func (c *Collection) publishRootDeltaBatchGroupMaybeColumn(ordered []backenddb.O
 			}
 			return nil, err
 		}
-		locatorPolicy, err := collectionRootStoragePolicyForDB(c.db, input.meta, locatorRootName)
-		if err != nil {
-			if cleanupColumnDelta != nil {
-				cleanupColumnDelta()
-				cleanupColumnDelta = nil
-			}
-			return nil, err
-		}
 		var locatorDelta backenddb.OrderedRootDeltaBatchPublishInput
-		var locatorCleanup func()
-		if len(input.sourceDeleteDocuments) != 0 {
-			locatorDelta, locatorCleanup, err = buildColumnSourceReplacementRowLocatorDeltaBatch(plan, input.sourceDeleteDocuments, input.documents, locatorBaseRoot, locatorPolicy)
-		} else {
-			locatorOpts := columnPrimaryRowLocatorBuildOptions{allowRange: columnMetaAllowsRangeLocators(input.meta)}
-			if input.catalog != nil {
-				locatorOpts.roots = input.catalog.rootStack(locatorRootName)
-			} else if locatorBaseRoot != 0 {
-				locatorOpts.roots = []uint64{locatorBaseRoot}
+		if !omitPK {
+			locatorPolicy, err := collectionRootStoragePolicyForDB(c.db, input.meta, locatorRootName)
+			if err != nil {
+				if cleanupColumnDelta != nil {
+					cleanupColumnDelta()
+					cleanupColumnDelta = nil
+				}
+				return nil, err
 			}
-			var locatorSnap *backenddb.Snapshot
-			if len(locatorOpts.roots) > 0 && c.db != nil {
-				locatorSnap = c.db.AcquireSnapshot()
-				locatorOpts.snap = locatorSnap
+			var locatorCleanup func()
+			if len(input.sourceDeleteDocuments) != 0 {
+				locatorDelta, locatorCleanup, err = buildColumnSourceReplacementRowLocatorDeltaBatch(plan, input.sourceDeleteDocuments, input.documents, locatorBaseRoot, locatorPolicy)
+			} else {
+				locatorOpts := columnPrimaryRowLocatorBuildOptions{allowRange: columnMetaAllowsRangeLocators(input.meta)}
+				if input.catalog != nil {
+					locatorOpts.roots = input.catalog.rootStack(locatorRootName)
+				} else if locatorBaseRoot != 0 {
+					locatorOpts.roots = []uint64{locatorBaseRoot}
+				}
+				var locatorSnap *backenddb.Snapshot
+				if len(locatorOpts.roots) > 0 && c.db != nil {
+					locatorSnap = c.db.AcquireSnapshot()
+					locatorOpts.snap = locatorSnap
+				}
+				locatorDelta, locatorCleanup, err = buildColumnPrimaryRowLocatorDeltaBatchWithOptions(plan, input.documents, locatorBaseRoot, locatorPolicy, locatorOpts)
+				if locatorSnap != nil {
+					_ = locatorSnap.Close()
+				}
 			}
-			locatorDelta, locatorCleanup, err = buildColumnPrimaryRowLocatorDeltaBatchWithOptions(plan, input.documents, locatorBaseRoot, locatorPolicy, locatorOpts)
-			if locatorSnap != nil {
-				_ = locatorSnap.Close()
+			if err != nil {
+				if cleanupColumnDelta != nil {
+					cleanupColumnDelta()
+					cleanupColumnDelta = nil
+				}
+				return nil, err
 			}
-		}
-		if err != nil {
-			if cleanupColumnDelta != nil {
-				cleanupColumnDelta()
-				cleanupColumnDelta = nil
+			columnCleanup := cleanupColumnDelta
+			cleanupColumnDelta = func() {
+				columnCleanup()
+				locatorCleanup()
 			}
-			return nil, err
-		}
-		columnCleanup := cleanupColumnDelta
-		cleanupColumnDelta = func() {
-			columnCleanup()
-			locatorCleanup()
 		}
 		if replayAttempt != nil {
 			replayAttempt.discard()
@@ -670,7 +688,10 @@ func (c *Collection) publishRootDeltaBatchGroupMaybeColumn(ordered []backenddb.O
 			return nil, err
 		}
 		deltas := make([]backenddb.OrderedRootDeltaBatchPublishInput, 0, 2+len(replaySpecs))
-		deltas = append(deltas, columnDelta, locatorDelta)
+		deltas = append(deltas, columnDelta)
+		if !omitPK {
+			deltas = append(deltas, locatorDelta)
+		}
 		if replayAttempt != nil {
 			for i := range replayAttempt.entries {
 				entry := &replayAttempt.entries[i]

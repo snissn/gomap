@@ -5054,6 +5054,9 @@ func (c *Collection) CreateIndex(def IndexDefinition) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return nil, fmt.Errorf("%w: secondary indexes are unsupported when omit_primary_key_index is enabled", ErrPrimaryKeyIndexOmitted)
+	}
 	if c.nativeJSON != nil {
 		if c.manager.isClosing() {
 			return nil, backenddb.ErrClosed
@@ -5231,6 +5234,9 @@ func columnRetainedPayloadPathOverlaps(indexPath, columnPath string) bool {
 func (c *Collection) CreateVectorIndex(def VectorIndexDefinition) (*CollectionMeta, error) {
 	if c == nil {
 		return nil, errCollectionNil
+	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return nil, fmt.Errorf("%w: vector indexes are unsupported when omit_primary_key_index is enabled", ErrPrimaryKeyIndexOmitted)
 	}
 	if c.nativeJSON != nil {
 		return c.nativeCreateVectorIndex(def)
@@ -15539,13 +15545,16 @@ func (c *Collection) insertBatchNoIndex(
 		}
 	}
 
+	omitPK := columnStoreOmitPrimaryKeyIndex(c.currentMeta())
 	rootName := collectionPrimaryRootName(c.currentMeta().Name)
-	if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, entries, presortedIDs); err != nil {
-		_ = snap.Close()
-		if commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0 {
-			return nil, mutationNotAcceptedError(err)
+	if !omitPK {
+		if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, entries, presortedIDs); err != nil {
+			_ = snap.Close()
+			if commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0 {
+				return nil, mutationNotAcceptedError(err)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	stats.DuplicateDocumentPreflight = time.Since(phaseStart)
 	var columnDocuments []columnWriteDocument
@@ -15773,55 +15782,66 @@ func (c *Collection) insertBatchNoIndex(
 		}
 	}
 	phaseStart = time.Now()
-	table := newCollectionRunTable(len(entries))
+	var table memtable.Table
+	var iter iterator.UnsafeIterator
 	var rowRemainderBytes int64
-	if err := applyCollectionRunEntries(table, len(entries), func(i int) (key, value []byte, err error) {
-		storedDocument := entries[i].document
-		if retainedDocuments != nil {
-			storedDocument = retainedDocuments[i]
+	if !omitPK {
+		table = newCollectionRunTable(len(entries))
+		if err := applyCollectionRunEntries(table, len(entries), func(i int) (key, value []byte, err error) {
+			storedDocument := entries[i].document
+			if retainedDocuments != nil {
+				storedDocument = retainedDocuments[i]
+			}
+			rowRemainderBytes = saturatingAddNonNegativeInt64(rowRemainderBytes, int64(len(entries[i].id)+len(storedDocument)))
+			return entries[i].id, storedDocument, nil
+		}); err != nil {
+			resetCollectionRunTable(table)
+			return nil, err
 		}
-		rowRemainderBytes = saturatingAddNonNegativeInt64(rowRemainderBytes, int64(len(entries[i].id)+len(storedDocument)))
-		return entries[i].id, storedDocument, nil
-	}); err != nil {
-		resetCollectionRunTable(table)
-		return nil, err
+		table.Freeze()
+		stats.PrimaryRunBuild = time.Since(phaseStart)
+		phaseStart = time.Now()
+		publishTable, pointerized, pointerizeStats, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, c.currentMeta(), rootName, table)
+		if err != nil {
+			return nil, err
+		}
+		if columnStoreNeedsRetainedPayloadTransform(c.currentMeta()) {
+			stats.RetainedPayloadValueLogPointerize = time.Since(phaseStart)
+			stats.RetainedPayloadValueLogValues = pointerizeStats.Values
+			stats.RetainedPayloadValueLogBytes = pointerizeStats.Bytes
+		}
+		if pointerized {
+			defer resetCollectionRunTable(publishTable)
+		}
+		iter = publishTable.NewIterator(nil, nil)
+		defer func() {
+			_ = iter.Close()
+			resetCollectionRunTable(table)
+		}()
 	}
-	table.Freeze()
-	stats.PrimaryRunBuild = time.Since(phaseStart)
-	phaseStart = time.Now()
-	publishTable, pointerized, pointerizeStats, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, c.currentMeta(), rootName, table)
-	if err != nil {
-		return nil, err
-	}
-	if columnStoreNeedsRetainedPayloadTransform(c.currentMeta()) {
-		stats.RetainedPayloadValueLogPointerize = time.Since(phaseStart)
-		stats.RetainedPayloadValueLogValues = pointerizeStats.Values
-		stats.RetainedPayloadValueLogBytes = pointerizeStats.Bytes
-	}
-	if pointerized {
-		defer resetCollectionRunTable(publishTable)
-	}
-	iter := publishTable.NewIterator(nil, nil)
-	defer func() {
-		_ = iter.Close()
-		resetCollectionRunTable(table)
-	}()
 
 	publishStart := time.Now()
 	var rootNamesBuf [4]string
-	rootNames := append(rootNamesBuf[:0], rootName)
-	baseRootIDs := map[string]uint64{rootName: baseRoot}
+	rootNames := rootNamesBuf[:0]
+	baseRootIDs := make(map[string]uint64, 4)
 	var orderedBuf [4]backenddb.OrderedRootDeltaPublishInput
-	ordered := append(orderedBuf[:0], backenddb.OrderedRootDeltaPublishInput{
-		BaseRoot:      baseRoot,
-		Iter:          iter,
-		StoragePolicy: plannerOptions.dataStoragePolicy,
-	})
+	ordered := orderedBuf[:0]
 	var materializeBudget *backenddb.OrderedRootDeltaMaterializationBudget
 	if execOpts.prepared != nil {
 		materializeBudget = &backenddb.OrderedRootDeltaMaterializationBudget{RemainingBytes: execOpts.prepared.materializeReserve}
-		ordered[0].MaterializeMaxEntries = len(entries)
-		ordered[0].MaterializeBudget = materializeBudget
+	}
+	if !omitPK {
+		rootNames = append(rootNames, rootName)
+		baseRootIDs[rootName] = baseRoot
+		ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
+			BaseRoot:      baseRoot,
+			Iter:          iter,
+			StoragePolicy: plannerOptions.dataStoragePolicy,
+		})
+		if execOpts.prepared != nil {
+			ordered[0].MaterializeMaxEntries = len(entries)
+			ordered[0].MaterializeBudget = materializeBudget
+		}
 	}
 	var templateTables []memtable.Table
 	var templateIters []iterator.UnsafeIterator
@@ -15971,9 +15991,11 @@ func (c *Collection) insertBatchNoIndex(
 				_ = current.Close()
 				return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
 			}
-			if err := rejectNoIndexBatchDocumentConflicts(current, currentCatalog, rootName, entries, presortedIDs); err != nil {
-				_ = current.Close()
-				return nil, err
+			if !omitPK {
+				if err := rejectNoIndexBatchDocumentConflicts(current, currentCatalog, rootName, entries, presortedIDs); err != nil {
+					_ = current.Close()
+					return nil, err
+				}
 			}
 			c.setMeta(currentCatalog.meta)
 		}
@@ -16080,7 +16102,9 @@ func (c *Collection) insertBatchNoIndex(
 		c.setMeta(publishMeta)
 		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
-		c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, publishMeta, entries)
+		if !omitPK {
+			c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, publishMeta, entries)
+		}
 		c.recordInsertBatchStats(stats, execOpts)
 		return maybeInsertBatchResultIDs(resultIDs, execOpts), nil
 	}
@@ -16231,6 +16255,9 @@ func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current 
 }
 
 func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeDeleteDocumentIf(documentID, predicate)
 	}
@@ -16312,6 +16339,9 @@ func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
 }
 
 func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, predicate func(current []byte) (bool, error)) (int, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return 0, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		if predicate != nil {
 			return c.nativeDeleteBatchIf(documentIDs, predicate)
@@ -17335,6 +17365,9 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 }
 
 func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateDocument(documentID, update, changeOp, replaceDoc)
 	}
@@ -17582,6 +17615,9 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 }
 
 func (c *Collection) updateBatchUnchecked(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return nil, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatch(items)
 	}
@@ -26376,6 +26412,9 @@ func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, D
 	if c.RLSEnabled() {
 		return dst[:0], "", false, ErrRLSMissingPrincipal
 	}
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeGetIntoWithFormat(documentID, dst)
 	}
@@ -26394,6 +26433,9 @@ func (c *Collection) GetInto(documentID []byte, dst []byte) ([]byte, bool, error
 }
 
 func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return dst[:0], false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeGetInto(documentID, dst)
 	}
@@ -29343,6 +29385,9 @@ func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool
 }
 
 func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		if fn == nil {
 			return false, errors.New("collections: scan callback is nil")
@@ -29422,6 +29467,9 @@ func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]by
 func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte) (bool, error)) (inspected int, truncated bool, err error) {
 	if c != nil && c.RLSEnabled() {
 		return 0, false, ErrRLSMissingPrincipal
+	}
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return 0, false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanDocumentIDsPhysical(maxEntries, fn)
@@ -29518,6 +29566,9 @@ func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func
 }
 
 func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked bool) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanDocuments(afterID, maxDocuments, true, fn)
 	}

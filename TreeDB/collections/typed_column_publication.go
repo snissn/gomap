@@ -421,8 +421,10 @@ func typedColumnPartPublicationSortKey(cfg ColumnStoreConfig, fields []TypedStor
 	}
 	for _, sortKey := range cfg.SortKey {
 		field := fieldByName[sortKey.Column]
-		if sortKey.Direction != ColumnSortAscending {
-			return nil, fmt.Errorf("collections: typed-column part publication sort key column %q direction %q is unsupported; only ascending is supported", sortKey.Column, sortKey.Direction)
+		switch sortKey.effectiveDirection() {
+		case ColumnSortAscending, ColumnSortDescending:
+		default:
+			return nil, fmt.Errorf("collections: typed-column part publication sort key column %q direction %q is unsupported", sortKey.Column, sortKey.Direction)
 		}
 		if field.Nullable {
 			return nil, fmt.Errorf("collections: typed-column part publication sort key column %q is nullable; null/default ordering is not defined", sortKey.Column)

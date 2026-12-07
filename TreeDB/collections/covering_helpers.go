@@ -18,6 +18,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/gomap/TreeDB/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -59,6 +60,108 @@ func (c *Collection) EstimatedDocumentCount() (int64, error) {
 	return c.estimatedDocumentCount(nil)
 }
 
+func countColumnManifestRootRows(snap *backenddb.Snapshot, baseRoot uint64) (int64, error) {
+	if snap == nil || baseRoot == 0 {
+		return 0, nil
+	}
+	records, err := loadColumnManifestRecordsFromRoot(snap, baseRoot)
+	if err != nil {
+		return 0, err
+	}
+	genRows := make(map[uint64]int64)
+	for _, rec := range records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return 0, err
+		}
+		if part.PartRole == ColumnManifestPartRoleTombstone {
+			continue
+		}
+		if part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.Kind != ColumnAssetKindTCS1PartImage {
+			continue
+		}
+		rows := int64(part.Rows)
+		if rows > genRows[part.AssetRef.Generation] {
+			genRows[part.AssetRef.Generation] = rows
+		}
+	}
+	var total int64
+	for _, rows := range genRows {
+		total += rows
+	}
+	return total, nil
+}
+
+func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultErr error) {
+	if c.nativeJSON == nil || c.nativeJSON.db == nil {
+		return 0, backenddb.ErrClosed
+	}
+	capture, err := c.nativeJSON.db.CaptureNativeSemanticState()
+	if err != nil {
+		return 0, err
+	}
+	_, state, privateEngine, err := resolveNativeCatalog(capture, c.currentMeta().Name)
+	defer func() { resultErr = errors.Join(resultErr, closeNativeCatalog(capture, privateEngine)) }()
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return 0, errors.Join(ErrCollectionNotFound, err)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if manifest, ok := state.domains.Get("column/manifest"); ok && manifest != nil && manifest.baseRoot != 0 {
+		persisted, err := countColumnManifestRootRows(capture.Snapshot(), manifest.baseRoot)
+		if err != nil {
+			return 0, err
+		}
+		total += persisted
+	}
+	if primary, ok := state.domains.Get("primary"); ok && primary != nil {
+		for d := primary.typed; d != nil; d = d.previous {
+			total += int64(len(d.rows))
+		}
+	}
+	return total, nil
+}
+
+func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if c.nativeJSON != nil {
+		return c.countNativeOmitPrimaryKeyIndexRows()
+	}
+	if c.db == nil {
+		return 0, errCollectionDBNil
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return 0, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return 0, err
+	}
+	if catalog == nil {
+		return 0, errCollectionNotFound
+	}
+	cfg := catalog.meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled || cfg.ActiveManifest == nil {
+		return 0, nil
+	}
+	rootName := collectionColumnManifestRootName(catalog.meta.Name)
+	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+		rootName = cfg.ManifestRoot.Name
+	}
+	return countColumnManifestRootRows(snap, catalog.rootID(rootName))
+}
+
 func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) {
 	if c == nil {
 		return 0, errCollectionNil
@@ -85,6 +188,9 @@ func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) 
 		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
 			return 0, backenddb.ErrClosed
 		}
+	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return c.countOmitPrimaryKeyIndexRows(ctx)
 	}
 	scanCount := func() (int64, error) {
 		var lastErr error
@@ -163,6 +269,19 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	// primary ID scan (0 value-log reads). Bypassed when RLS is enforced so
 	// cross-tenant documents are never counted.
 	if filter.IsEmpty() && !rlsEnforce {
+		if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+			count, err := c.countOmitPrimaryKeyIndexRows(ctx)
+			if err != nil {
+				return CountResult{}, err
+			}
+			if maxScan > 0 && count > int64(maxScan) {
+				return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+			}
+			if opts.Limit > 0 && count > opts.Limit {
+				count = opts.Limit
+			}
+			return CountResult{Count: count, Covering: true}, nil
+		}
 		if opts.Limit <= 0 && maxScan <= 0 {
 			count, err := c.estimatedDocumentCount(ctx)
 			if err != nil {
@@ -197,6 +316,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	// Covering index fast path (disabled when RLS is enforced because covering
 	// index entries do not evaluate document-level RLS policies).
 	meta := c.currentMeta()
+	if columnStoreOmitPrimaryKeyIndex(meta) {
+		return CountResult{}, ErrPrimaryKeyIndexOmitted
+	}
 	if !rlsEnforce {
 		if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
 			if empty {
@@ -335,6 +457,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentFilter, maxResults int, maxScan int) ([]DocumentRecord, bool, error) {
 	if c == nil {
 		return nil, false, errCollectionNil
+	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return nil, false, ErrPrimaryKeyIndexOmitted
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1327,12 +1452,18 @@ func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOpti
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 }
 
 // ScanBorrowedDocumentsRangeFuncContext is the context-aware form of
 // ScanBorrowedDocumentsRangeFunc that enforces RLS when enabled.
 func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if !c.RLSEnabled() {
 		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 	}
