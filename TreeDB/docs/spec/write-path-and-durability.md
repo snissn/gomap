@@ -890,6 +890,19 @@ typed command frames. `Checkpoint` is the database-wide durability/cleanup
 boundary. `Close` is a final admission-cut and safe-reopen boundary, not a
 promise that every safe-to-delete WAL file was physically removed.
 
+### 5.5 pgwire COPY acknowledgement
+
+The standalone `treedb-pgwire -durability durable` configuration uses a classic
+backend with `DurabilityDurable` and command WAL disabled. For a nonempty
+`COPY FROM STDIN`, both simple and extended query protocols drain collection
+writes and wait for a sealed root covering the inserted rows before sending
+`CommandComplete`. If the rows were accepted and that barrier fails, the server
+sends an `ErrorResponse` reporting an ambiguous commit outcome. Clients should
+reconcile the rows before retrying.
+
+Command-WAL and relaxed owners use their ordinary acknowledgement contract.
+Empty COPY input returns a zero count without forcing a seal.
+
 ## 6. Checkpoint Semantics
 
 `DB.Checkpoint()` in cached mode is a forced durability/cleanup boundary.
