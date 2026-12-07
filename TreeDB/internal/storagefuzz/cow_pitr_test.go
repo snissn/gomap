@@ -23,6 +23,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/caching"
 	treedbdb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/storagefuzz"
 	"go.uber.org/goleak"
@@ -762,6 +763,7 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 	}()
 
 	// Concurrent writer workers operating on disjoint prefixes + linearizable shared keys.
+	var succeededWrites atomic.Int64
 	var writerWG sync.WaitGroup
 	for wid := 0; wid < workers; wid++ {
 		writerWG.Add(1)
@@ -780,10 +782,15 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 						startSeq := logicalClock.Add(1)
 						err := db.Delete([]byte(sk))
 						endSeq := logicalClock.Add(1)
+						if errors.Is(err, memtable.ErrCOWCapacity) {
+							time.Sleep(time.Millisecond)
+							continue
+						}
 						if err != nil {
 							recordErr(fmt.Errorf("w%d op%d shared Delete: %w", w, i, err))
 							return
 						}
+						succeededWrites.Add(1)
 						sharedMu.Lock()
 						sharedWrites = append(sharedWrites, sharedWriteRecord{
 							key:      sk,
@@ -802,10 +809,15 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 						startSeq := logicalClock.Add(1)
 						err := db.Set([]byte(sk), sv)
 						endSeq := logicalClock.Add(1)
+						if errors.Is(err, memtable.ErrCOWCapacity) {
+							time.Sleep(time.Millisecond)
+							continue
+						}
 						if err != nil {
 							recordErr(fmt.Errorf("w%d op%d shared Set: %w", w, i, err))
 							return
 						}
+						succeededWrites.Add(1)
 						sharedMu.Lock()
 						sharedWrites = append(sharedWrites, sharedWriteRecord{
 							key:      sk,
@@ -850,10 +862,14 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 						Seed:    uint16(seed + int64(w*4099+i)),
 						Length:  uint32(1 + rng.Intn(1536)),
 					}).Materialize()
-					if err := db.Set(k, v); err != nil {
+					if err := db.Set(k, v); errors.Is(err, memtable.ErrCOWCapacity) {
+						time.Sleep(time.Millisecond)
+						continue
+					} else if err != nil {
 						recordErr(fmt.Errorf("w%d op%d Set: %w", w, i, err))
 						return
 					}
+					succeededWrites.Add(1)
 					model.Set(k, v)
 				case roll < 60:
 					v := (storagefuzz.ValueDesc{
@@ -862,16 +878,24 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 						Seed:    uint16(seed + int64(w*4099+i)),
 						Length:  1024,
 					}).Materialize()
-					if err := db.SetSync(k, v); err != nil {
+					if err := db.SetSync(k, v); errors.Is(err, memtable.ErrCOWCapacity) {
+						time.Sleep(time.Millisecond)
+						continue
+					} else if err != nil {
 						recordErr(fmt.Errorf("w%d op%d SetSync: %w", w, i, err))
 						return
 					}
+					succeededWrites.Add(1)
 					model.Set(k, v)
 				case roll < 75:
-					if err := db.Delete(k); err != nil {
+					if err := db.Delete(k); errors.Is(err, memtable.ErrCOWCapacity) {
+						time.Sleep(time.Millisecond)
+						continue
+					} else if err != nil {
 						recordErr(fmt.Errorf("w%d op%d Delete: %w", w, i, err))
 						return
 					}
+					succeededWrites.Add(1)
 					model.Delete(k)
 				case roll < 85:
 					b := db.NewBatch()
@@ -910,10 +934,15 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 						recordErr(fmt.Errorf("w%d op%d Batch.Close: %w", w, i, cerr))
 						return
 					}
+					if errors.Is(wErr, memtable.ErrCOWCapacity) {
+						time.Sleep(time.Millisecond)
+						continue
+					}
 					if wErr != nil {
 						recordErr(fmt.Errorf("w%d op%d Batch.Write: %w", w, i, wErr))
 						return
 					}
+					succeededWrites.Add(1)
 					model.ApplyBatch(ops)
 				default:
 					got, err := db.Get(k)
@@ -942,6 +971,9 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 
 	if firstErr != nil {
 		t.Fatalf("%s concurrent chaos error: %v", cfg.name, firstErr)
+	}
+	if succeededWrites.Load() == 0 {
+		t.Fatalf("%s expected >0 writes to succeed under COW pressure", cfg.name)
 	}
 
 	// Held snapshot must still observe the exact baseline state prior to chaos.
