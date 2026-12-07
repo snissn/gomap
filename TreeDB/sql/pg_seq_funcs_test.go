@@ -3,6 +3,7 @@ package sql_test
 import (
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -313,6 +314,42 @@ func TestPGSeq_EdgeCases(t *testing.T) {
 	for _, q := range []string{`SELECT currval(NULL)`, `SELECT setval(NULL, 1)`, `SELECT setval('x', 1, NULL)`} {
 		if err := c.QueryRowContext(context.Background(), q).Scan(&ns); err != nil || ns.Valid {
 			t.Fatalf("%s = %v, %v", q, ns, err)
+		}
+	}
+}
+
+func TestPGSeq_UpdateReturningRejectedAndCatalogHidden(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	if _, err := db.Exec(`CREATE TABLE ur (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO ur VALUES (1, 1), (2, 2)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(`UPDATE ur SET v = v + 1 RETURNING nextval('ur_seq')`)
+	if err == nil {
+		_ = rows.Close()
+		t.Fatalf("expected UPDATE ... RETURNING nextval to fail closed")
+	}
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("err = %v, want ErrUnsupportedSQL", err)
+	}
+	seqInt2 := db.QueryRow(`SELECT nextval('ur_seq')`)
+	var n int64
+	if err := seqInt2.Scan(&n); err != nil || n != 1 {
+		t.Fatalf("sequence advanced by rejected statement: %d, %v", n, err)
+	}
+	crows, err := db.Query(`SELECT relname FROM pg_catalog.pg_class`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = crows.Close() }()
+	for crows.Next() {
+		var name string
+		_ = crows.Scan(&name)
+		if name == "_treedb_sql_sequences" {
+			t.Fatalf("reserved sequences collection leaked into pg_class")
 		}
 	}
 }
