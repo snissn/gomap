@@ -493,4 +493,17 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("id=2 got raw=%x v=%q, want deadbeef and x", raw2, v2)
 		}
 	})
+
+	t.Run("preserve_bytea_elements_in_array_ctas", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bin_arr_dst AS SELECT ARRAY['\xdeadbeef'::bytea, '\x0102'::bytea] AS raw`); err != nil {
+			t.Fatalf("CTAS bin_arr_dst: %v", err)
+		}
+		var b1, b2 []byte
+		if err := db.QueryRow(`SELECT raw[1], raw[2] FROM bin_arr_dst`).Scan(&b1, &b2); err != nil {
+			t.Fatalf("SELECT bin_arr_dst: %v", err)
+		}
+		if !bytes.Equal(b1, []byte{0xde, 0xad, 0xbe, 0xef}) || !bytes.Equal(b2, []byte{0x01, 0x02}) {
+			t.Fatalf("got b1=%x b2=%x, want deadbeef and 0102", b1, b2)
+		}
+	})
 }
