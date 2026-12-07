@@ -2,6 +2,9 @@ package pgwire
 
 import (
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
 func TestPGWireDDLTypesReturningAndTableShorthand(t *testing.T) {
@@ -152,5 +155,81 @@ func TestPGWireDocumentReturningStarExtendedProtocol(t *testing.T) {
 doneDoc:
 	if descCols != 2 || rowCols != 2 || gotTag != "INSERT 0 1" {
 		t.Fatalf("extended doc RETURNING * descCols=%d rowCols=%d tag=%q, want 2/2/'INSERT 0 1'", descCols, rowCols, gotTag)
+	}
+}
+
+func TestPGWireColumnStoreReturningStarExtendedProtocol(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open command-wal backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	srv := New(mgr, Config{DefaultEngine: "column"})
+	ln, err := srv.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("srv.Listen: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+	go func() { _ = srv.Serve(ln) }()
+
+	c := dialPG(t, "tcp", ln.Addr().String(), false)
+	defer c.close()
+
+	r := c.simpleQuery(`CREATE TABLE typed_col (v BIGINT, w TEXT, z BIGINT) ENGINE = column`)
+	if r.err != nil {
+		t.Fatalf("CREATE TABLE typed_col error: %v", r.err)
+	}
+
+	// Extended query protocol Parse -> Bind -> Describe -> Execute on ENGINE = column INSERT ... RETURNING *
+	c.writeParse("col_ins_star", "INSERT INTO typed_col (_id, v, w, z) VALUES ($1, $2, $3, $4) RETURNING *", []uint32{OIDText, OIDInt8, OIDText, OIDInt8})
+	c.writeBind("p_col", "col_ins_star", nil, [][]byte{[]byte("one"), []byte("3"), []byte("four"), []byte("5")}, nil)
+	c.writeDescribe('P', "p_col")
+	c.writeExecute("p_col", 0)
+	c.writeSync()
+
+	var descCols int
+	var rowCols int
+	var gotTag string
+	for {
+		mt, body, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg extended column RETURNING *: %v", err)
+		}
+		switch mt {
+		case 'T':
+			if len(body) >= 2 {
+				descCols = int(body[0])<<8 | int(body[1])
+			}
+		case 'D':
+			if len(body) >= 2 {
+				rowCols = int(body[0])<<8 | int(body[1])
+			}
+		case 'C':
+			gotTag = string(body[:len(body)-1])
+		case 'E':
+			t.Fatalf("extended column RETURNING * error: %v", parseErrorPayload(body))
+		case 'Z':
+			goto doneCol
+		}
+	}
+doneCol:
+	if descCols != 3 || rowCols != 3 || gotTag != "INSERT 0 1" {
+		t.Fatalf("extended column RETURNING * descCols=%d rowCols=%d tag=%q, want 3/3/'INSERT 0 1'", descCols, rowCols, gotTag)
 	}
 }

@@ -2433,7 +2433,17 @@ func prepareInsertRowSchema(
 			cells[si] = rv
 			assigned[si] = true
 			if sc.AutoIncrement && !rv.IsNull {
-				if err := observeSerialValue(ctx, mgr, col, stmt.Table, sc.Name, rv.Int64); err != nil {
+				var obsVal int64
+				if sc.Type == collections.RowColUint64 {
+					if rv.Uint64 > math.MaxInt64 {
+						obsVal = math.MaxInt64
+					} else {
+						obsVal = int64(rv.Uint64)
+					}
+				} else {
+					obsVal = rv.Int64
+				}
+				if err := observeSerialValue(ctx, mgr, col, stmt.Table, sc.Name, obsVal); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -2444,7 +2454,11 @@ func prepareInsertRowSchema(
 				if err != nil {
 					return nil, nil, err
 				}
-				cells[si] = collections.RowInt64(nextVal)
+				if sc.Type == collections.RowColUint64 {
+					cells[si] = collections.RowUint64(uint64(nextVal))
+				} else {
+					cells[si] = collections.RowInt64(nextVal)
+				}
 				assigned[si] = true
 			}
 		}

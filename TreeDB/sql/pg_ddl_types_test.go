@@ -475,3 +475,41 @@ func TestPGSerialAddSecondSerialPreservesExistingCounter(t *testing.T) {
 		}
 	}
 }
+
+func TestPGSerialUnsignedRowColUint64AutoIncrement(t *testing.T) {
+	db, mgr, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	meta := collections.CollectionMeta{
+		Name: "u64_seq_tbl",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineRow,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			RowSchema: &collections.RowSchema{
+				Columns: []collections.RowColumnDef{
+					{Name: "id", Type: collections.RowColUint64, Nullable: false, PrimaryKey: true, AutoIncrement: true},
+					{Name: "name", Type: collections.RowColString, Nullable: true},
+				},
+				OrderedPrimaryKeyIDs: true,
+			},
+		},
+	}
+	if _, _, err := mgr.CreateCollectionWithStatus(meta); err != nil {
+		t.Fatalf("CreateCollectionWithStatus: %v", err)
+	}
+
+	var id1, id2, id3 int64
+	if err := db.QueryRowContext(ctx, "INSERT INTO u64_seq_tbl (name) VALUES ('a') RETURNING id").Scan(&id1); err != nil {
+		t.Fatalf("INSERT omitted 1: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, "INSERT INTO u64_seq_tbl (id, name) VALUES (10, 'b') RETURNING id").Scan(&id2); err != nil {
+		t.Fatalf("INSERT explicit 10: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, "INSERT INTO u64_seq_tbl (name) VALUES ('c') RETURNING id").Scan(&id3); err != nil {
+		t.Fatalf("INSERT omitted 3: %v", err)
+	}
+	if id1 != 1 || id2 != 10 || id3 != 11 {
+		t.Fatalf("u64 auto-increment ids = (%d, %d, %d), want (1, 10, 11)", id1, id2, id3)
+	}
+}

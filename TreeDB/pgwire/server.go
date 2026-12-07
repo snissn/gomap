@@ -2545,14 +2545,57 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 	}
 }
 
+func typedColumnValueTypeToOID(t collections.ColumnStoreValueType) uint32 {
+	switch t {
+	case collections.ColumnStoreValueInt64, collections.ColumnStoreValueUint64:
+		return OIDInt8
+	case collections.ColumnStoreValueDouble:
+		return OIDFloat8
+	case collections.ColumnStoreValueBool:
+		return OIDBool
+	case collections.ColumnStoreValueBytes:
+		return OIDBytea
+	default:
+		return OIDText
+	}
+}
+
+func (c *connHandler) lookupTypedStorageLayout(table string) (collections.TypedStorageLayout, bool) {
+	if c.srv == nil || c.srv.mgr == nil || table == "" {
+		return collections.TypedStorageLayout{}, false
+	}
+	col, err := c.srv.mgr.OpenCollection(table)
+	if err != nil {
+		return collections.TypedStorageLayout{}, false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+		return collections.TypedStorageLayout{}, false
+	}
+	return layout, true
+}
+
 func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem) []colDesc {
 	if len(items) == 0 {
 		return nil
 	}
 	schema := c.lookupRowSchema(table)
+	primaryOIDs := schemaOIDMap(schema)
+	var typedLayout collections.TypedStorageLayout
+	hasTypedLayout := false
+	if schema == nil || len(schema.Columns) == 0 {
+		if layout, ok := c.lookupTypedStorageLayout(table); ok {
+			typedLayout = layout
+			hasTypedLayout = true
+			primaryOIDs = make(map[string]uint32, len(layout.Fields))
+			for _, f := range layout.Fields {
+				primaryOIDs[f.Name] = typedColumnValueTypeToOID(f.ValueType)
+			}
+		}
+	}
 	scope := &selectSchemaScope{
 		primaryTable: table,
-		primaryOIDs:  schemaOIDMap(schema),
+		primaryOIDs:  primaryOIDs,
 	}
 	cols := make([]colDesc, 0, len(items))
 	for i, item := range items {
@@ -2564,6 +2607,14 @@ func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectIt
 						oid = OIDText
 					}
 					cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+				}
+			} else if hasTypedLayout {
+				for _, f := range typedLayout.Fields {
+					oid := scope.primaryOIDs[f.Name]
+					if oid == 0 {
+						oid = OIDText
+					}
+					cols = append(cols, colDesc{Name: f.Name, OID: oid})
 				}
 			} else {
 				cols = append(cols,
