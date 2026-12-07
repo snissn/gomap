@@ -307,7 +307,7 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 	opts := collections.PrimaryKeyRangeScanOptions{}
 	for {
 		var lastID []byte
-		res, err := vcol.ScanBorrowedDocumentsRangeFuncContext(ctx, opts, 10000, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		truncated, err := vcol.ScanBorrowedDocumentsRangeFuncContext(ctx, opts, 10000, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 			if len(rec.ID) > 0 {
 				names = append(names, string(rec.ID))
 				lastID = append(lastID[:0], rec.ID...)
@@ -317,7 +317,7 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 		if err != nil {
 			return nil, err
 		}
-		if !res.Truncated || len(lastID) == 0 {
+		if !truncated || len(lastID) == 0 {
 			break
 		}
 		opts.Start = append([]byte(nil), lastID...)
