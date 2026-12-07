@@ -158,6 +158,35 @@ func (b *HTTPBackend) Put(ctx context.Context, key string, data []byte, contentT
 	return nil
 }
 
+// Delete removes key from the HTTP backend using HTTP DELETE. HTTP 200, 204,
+// and 404 are treated as success for idempotent garbage-collection cleanup.
+func (b *HTTPBackend) Delete(ctx context.Context, key string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	u, err := b.resolveURL(key)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+	if err != nil {
+		return err
+	}
+	b.applyHeaders(req)
+	resp, err := b.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	return fmt.Errorf("objstore: DELETE %q failed with status %d", key, resp.StatusCode)
+}
+
 // Get downloads the full object at key.
 func (b *HTTPBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	if ctx == nil {
@@ -482,6 +511,24 @@ func (b *FSBackend) GetRange(ctx context.Context, key string, offset, length int
 		return nil, err
 	}
 	return res.Data, nil
+}
+
+// Delete removes key from the local filesystem backend. Missing objects are
+// ignored for idempotent garbage-collection cleanup.
+func (b *FSBackend) Delete(ctx context.Context, key string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	full, err := b.resolvePath(key)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // GetRangeVerified reads [offset, offset+length) from key and verifies size

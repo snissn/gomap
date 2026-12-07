@@ -600,3 +600,73 @@ func TestHybridRemoteRehydration_DefersRetirementWhileHistoricalSnapshotOpen(t *
 			retiredStats.RetiredRemoteSegmentIDs, retiredStats.RetiredRemoteSegmentPaths)
 	}
 }
+
+func TestHybridRemoteRehydration_SingleRemotePlusSingleLocalNotBlockedByRecentProtection(t *testing.T) {
+	// Regression: when a lane has only 1 mounted immutable remote segment and
+	// 1 active local segment (total <= valueLogKeepRecentSegmentsPerLane),
+	// recentValueLogIDsForProtectedPaths must not shield the immutable remote
+	// segment from AllowRemoteRehydration.
+	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 40)
+	segs, readers := makeCapturedRemoteSegs(captured)
+	defer func() {
+		for _, r := range readers {
+			_ = r.Close()
+		}
+	}()
+
+	opts := OptionsFor(ProfileDurable, dstDir)
+	opts.ReadOnly = false
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.RemoteSegments = segs
+	opts.ValueLog.AllowHybridRemoteReadWrite = true
+
+	rw, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open hybrid RW: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	keys := make([]string, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	// Delete 75% of cold keys and write 1 hot local value so the lane has 1
+	// remote segment + 1 local active segment.
+	b := rw.NewBatch()
+	for i, k := range keys {
+		if i%4 == 0 {
+			continue
+		}
+		if err := b.Delete([]byte(k)); err != nil {
+			t.Fatalf("Delete %s: %v", k, err)
+		}
+	}
+	if err := b.Set([]byte("hot-local-1"), bytes.Repeat([]byte("h"), 4096)); err != nil {
+		t.Fatalf("Set hot-local-1: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("batch Close: %v", err)
+	}
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	ctx := context.Background()
+	stats1, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
+		AllowRemoteRehydration: true,
+		MinSegmentStaleRatio:   0.5,
+		MinSegmentStaleBytes:   1,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline pass 1: %v", err)
+	}
+	if stats1.RecordsCopied == 0 {
+		t.Fatalf("expected rehydration to copy surviving cold records despite <=2 segments in lane, got %+v", stats1)
+	}
+}
