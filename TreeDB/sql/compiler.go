@@ -1641,7 +1641,7 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TEXT", nil
-	case "TEXT", "STRING", "DATE", "INTERVAL", "JSON", "JSONB", "UUID":
+	case "TEXT", "STRING", "DATE", "JSON", "JSONB", "UUID":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
@@ -1651,6 +1651,16 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return "NAME", nil
+	case "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return base, nil
+	case "INTERVAL":
+		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
+			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
+		}
+		return "INTERVAL", nil
 	case "BYTEA":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
