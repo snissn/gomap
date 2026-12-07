@@ -1596,3 +1596,96 @@ func TestOpenHybridSnapshot_ColdReadsHotWritesReopenAndDeltaPublish(t *testing.T
 		}
 	}
 }
+
+func TestOpenHybridSnapshot_RejectsSubstitutedPrevManifest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	backend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	const prefix = "subst-test"
+
+	publishDB := func(snapID, valPrefix string) *objstore.SnapshotManifest {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+		opts.IndexOuterLeavesInValueLog = true
+		opts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("Open %s: %v", snapID, err)
+		}
+		b := d.NewBatch()
+		for i := 0; i < 32; i++ {
+			k := fmt.Sprintf("k-%04d", i)
+			v := []byte(fmt.Sprintf("%s-%04d-%s", valPrefix, i, strings.Repeat("payload-", 16)))
+			if err := b.Set([]byte(k), v); err != nil {
+				_ = d.Close()
+				t.Fatalf("Set %s/%s: %v", snapID, k, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = d.Close()
+			t.Fatalf("WriteSync %s: %v", snapID, err)
+		}
+		_ = b.Close()
+		m, err := objstore.PublishSnapshot(ctx, d, dir, backend, prefix, objstore.PublishOptions{
+			SnapshotID: snapID,
+			BlockSize:  16 << 10,
+		})
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("PublishSnapshot %s: %v", snapID, err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close %s: %v", snapID, err)
+		}
+		return m
+	}
+
+	// Publish two independent DBs to the same backend+prefix with identical
+	// segment filenames (value_vlog/value-l0-000001.log, leaf_vlog/...).
+	mA := publishDB("db-a-v1", "database-A-secret")
+	mB := publishDB("db-b-v1", "database-B-attacker")
+	if len(mA.RemoteSegments) == 0 || len(mB.RemoteSegments) == 0 {
+		t.Fatal("expected remote segments in both db-a and db-b")
+	}
+
+	// Open db-a in hybrid mode via its versioned manifest.
+	hybridDir := t.TempDir()
+	dbOpts := treedb.OptionsFor(treedb.ProfileDurable, hybridDir)
+	dbOpts.IndexOuterLeavesInValueLog = true
+	dbOpts.ValueLog.PointerThreshold = 64
+	hA, err := objstore.OpenHybridSnapshot(ctx, hybridDir, backend, prefix, objstore.OpenOptions{
+		ManifestKey: "snapshots/db-a-v1/manifest.json",
+		DBOptions:   &dbOpts,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot db-a: %v", err)
+	}
+	defer func() { _ = hA.Close() }()
+
+	if err := hA.DB.SetSync([]byte("hot-a"), bytes.Repeat([]byte("hot-a-val-"), 16)); err != nil {
+		t.Fatalf("SetSync hot-a: %v", err)
+	}
+
+	// Attempting to publish db-a's hybrid state using db-b's manifest (even with
+	// VerifyPriorObjects=true) MUST fail closed because db-b's segment objects do
+	// not match the mounted remote identities recorded for db-a.
+	if _, err := objstore.PublishIncrementalSnapshot(ctx, hA.DB, hybridDir, backend, prefix, mB, objstore.PublishOptions{
+		SnapshotID:         "bad-subst-delta",
+		VerifyPriorObjects: true,
+	}); err == nil {
+		t.Fatal("expected PublishIncrementalSnapshot with substituted prev manifest mB to fail closed")
+	}
+
+	// Publishing with db-a's matching manifest mA succeeds cleanly.
+	if _, err := objstore.PublishIncrementalSnapshot(ctx, hA.DB, hybridDir, backend, prefix, mA, objstore.PublishOptions{
+		SnapshotID: "valid-a-delta",
+	}); err != nil {
+		t.Fatalf("PublishIncrementalSnapshot with matching mA failed: %v", err)
+	}
+}

@@ -176,14 +176,94 @@ func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
 	return lh, nil
 }
 
+const hybridBasePinFileName = ".hybrid_base_manifest.json"
+
+type hybridBasePin struct {
+	Prefix      string `json:"prefix"`
+	SnapshotID  string `json:"snapshot_id"`
+	ManifestKey string `json:"manifest_key"`
+}
+
+func readHybridBasePin(baseDir string) (hybridBasePin, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(baseDir, hybridBasePinFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return hybridBasePin{}, false, nil
+		}
+		return hybridBasePin{}, false, err
+	}
+	var pin hybridBasePin
+	if err := json.Unmarshal(raw, &pin); err != nil {
+		return hybridBasePin{}, false, fmt.Errorf("decode hybrid base pin: %w", err)
+	}
+	return pin, true, nil
+}
+
+func writeHybridBasePin(baseDir string, pin hybridBasePin) error {
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(pin, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(baseDir, ".hybrid-base-pin-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(baseDir, hybridBasePinFileName)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // OpenHybridLakehouse mounts a cold remote lakehouse snapshot read-only via
 // objstore.OpenHybridSnapshot into baseDir/stream while directing live hot tick
 // micro-batches, local ledger updates, and analytics collections to local
-// storage under baseDir.
+// storage under baseDir. On first open, the immutable versioned base manifest
+// key (snapshots/<snapshot_id>/manifest.json) is pinned under baseDir so
+// subsequent --open-hybrid runs against the same baseDir and prefix resume
+// cleanly even after incremental delta publishes advance the moving
+// manifest.json pointer; explicit openOpts.ManifestKey overrides or mismatched
+// prefixes still fail closed.
 func OpenHybridLakehouse(ctx context.Context, baseDir string, fastIngest bool, backend objstore.Backend, prefix string, openOpts objstore.OpenOptions) (*Lakehouse, error) {
 	if backend == nil {
 		return nil, errors.New("open hybrid lakehouse: backend is nil")
 	}
+	cleanPrefix := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
+	pin, hasPin, err := readHybridBasePin(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	if hasPin {
+		if pin.Prefix != cleanPrefix {
+			return nil, fmt.Errorf("open hybrid lakehouse: baseDir %q is pinned to prefix %q (cannot reopen with prefix %q)", baseDir, pin.Prefix, cleanPrefix)
+		}
+		if strings.TrimSpace(openOpts.ManifestKey) == "" && strings.TrimSpace(pin.ManifestKey) != "" {
+			openOpts.ManifestKey = pin.ManifestKey
+		}
+	}
+
 	streamDir := filepath.Join(baseDir, "stream")
 	profile := treedb.ProfileCommandWALRelaxed
 	if fastIngest {
@@ -199,6 +279,17 @@ func OpenHybridLakehouse(ctx context.Context, baseDir string, fastIngest bool, b
 	handle, err := objstore.OpenHybridSnapshot(ctx, streamDir, backend, prefix, openOpts)
 	if err != nil {
 		return nil, fmt.Errorf("open hybrid stream snapshot: %w", err)
+	}
+	if !hasPin && handle.Manifest != nil && strings.TrimSpace(handle.Manifest.SnapshotID) != "" {
+		pinnedKey := fmt.Sprintf("snapshots/%s/%s", handle.Manifest.SnapshotID, objstore.DefaultManifestFileName)
+		if err := writeHybridBasePin(baseDir, hybridBasePin{
+			Prefix:      cleanPrefix,
+			SnapshotID:  handle.Manifest.SnapshotID,
+			ManifestKey: pinnedKey,
+		}); err != nil {
+			_ = handle.Close()
+			return nil, fmt.Errorf("persist hybrid base manifest pin: %w", err)
+		}
 	}
 	lh, err := initLakehouseStores(baseDir, handle.LocalDir, handle.DB, handle)
 	if err != nil {
@@ -819,6 +910,7 @@ func main() {
 	publishDir := flag.String("publish-dir", "", "Local FSBackend directory to publish objstore snapshot")
 	publishURL := flag.String("publish-url", "", "Remote HTTPBackend base URL to publish objstore snapshot")
 	publishPrefix := flag.String("publish-prefix", "lakehouse", "Object-store key prefix")
+	manifestKey := flag.String("manifest-key", "", "Optional manifest key relative to --publish-prefix (e.g. snapshots/<id>/manifest.json)")
 	openRemote := flag.Bool("open-remote", false, "Open published snapshot via objstore.OpenRemoteSnapshot (zero local .log/.tca) and replay ticks")
 	openHybrid := flag.Bool("open-hybrid", false, "Mount cold remote snapshot via objstore.OpenHybridSnapshot, ingest hot ticks locally, query cold+hot candles/patterns, and publish incremental delta")
 	flag.Parse()
@@ -854,6 +946,7 @@ func main() {
 			log.Fatal("--open-hybrid requires --publish-dir or --publish-url")
 		}
 		lh, err = OpenHybridLakehouse(ctx, *dbDir, *fastIngest, backend, *publishPrefix, objstore.OpenOptions{
+			ManifestKey:    *manifestKey,
 			PrefetchBlocks: 1,
 		})
 	} else {
@@ -965,23 +1058,22 @@ func main() {
 
 	if backend != nil {
 		var prevManifest *objstore.SnapshotManifest
-		if lh.hybridHandle != nil {
+		pointerKey := objstore.DefaultManifestFileName
+		if cleanPrefix := strings.Trim(*publishPrefix, "/"); cleanPrefix != "" {
+			pointerKey = cleanPrefix + "/" + objstore.DefaultManifestFileName
+		}
+		rawPrev, err := backend.Get(ctx, pointerKey)
+		if err == nil {
+			var pm objstore.SnapshotManifest
+			if unmarshalErr := json.Unmarshal(rawPrev, &pm); unmarshalErr != nil {
+				log.Fatalf("decode prior manifest %q: %v", pointerKey, unmarshalErr)
+			}
+			prevManifest = &pm
+		} else if !errors.Is(err, objstore.ErrNotFound) {
+			log.Fatalf("load prior manifest %q: %v", pointerKey, err)
+		}
+		if prevManifest == nil && lh.hybridHandle != nil {
 			prevManifest = lh.hybridHandle.Manifest
-		} else {
-			manifestKey := objstore.DefaultManifestFileName
-			if cleanPrefix := strings.Trim(*publishPrefix, "/"); cleanPrefix != "" {
-				manifestKey = cleanPrefix + "/" + objstore.DefaultManifestFileName
-			}
-			rawPrev, err := backend.Get(ctx, manifestKey)
-			if err == nil {
-				var pm objstore.SnapshotManifest
-				if unmarshalErr := json.Unmarshal(rawPrev, &pm); unmarshalErr != nil {
-					log.Fatalf("decode prior manifest %q: %v", manifestKey, unmarshalErr)
-				}
-				prevManifest = &pm
-			} else if !errors.Is(err, objstore.ErrNotFound) {
-				log.Fatalf("load prior manifest %q: %v", manifestKey, err)
-			}
 		}
 
 		manifest, err := lh.PublishToObjstore(ctx, backend, *publishPrefix, prevManifest, objstore.PublishOptions{})

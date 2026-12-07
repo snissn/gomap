@@ -556,4 +556,77 @@ func TestLakehouse_OpenHybridIngestQueryAndDeltaPublish(t *testing.T) {
 		t.Fatalf("replayed tick boundaries mismatch: got [%d..%d], want [%d..%d]",
 			replayed[0].TimeNS, replayed[len(replayed)-1].TimeNS, coldTicks[0].TimeNS, hotTicks[len(hotTicks)-1].TimeNS)
 	}
+
+	// 6. Second consecutive --open-hybrid run against the SAME hybridBase dir and
+	// prefix (with empty ManifestKey, after Run 1 advanced manifest.json to
+	// hybrid-delta-2) MUST resume cleanly via the pinned base manifest!
+	hybridLH2, err := OpenHybridLakehouse(ctx, hybridBase, true, backend, prefix, objstore.OpenOptions{
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridLakehouse resume #2: %v", err)
+	}
+	defer func() {
+		if hybridLH2 != nil {
+			_ = hybridLH2.Close()
+		}
+	}()
+
+	// Ingest wave 3 (6 more minutes = 360 ticks) locally on top of cold + wave 2.
+	wave3Ticks := generateSimulatedTicks("BTC-USD", 360, t0.Add(12*time.Minute), allCandles[len(allCandles)-1].Close, 303)
+	if _, err := hybridLH2.IngestTickBatch(wave3Ticks); err != nil {
+		t.Fatalf("hybrid #2 IngestTickBatch wave3: %v", err)
+	}
+	allCandles3, err := hybridLH2.ListCandles("BTC-USD")
+	if err != nil {
+		t.Fatalf("hybrid #2 ListCandles: %v", err)
+	}
+	if len(allCandles3) != 18 {
+		t.Fatalf("expected 18 combined candles across cold+wave2+wave3, got %d", len(allCandles3))
+	}
+	// Publish second incremental delta using deltaManifest (descendant of cold-wave-1)
+	// as prevManifest to verify both carried cold identity validation and O(delta) reuse.
+	deltaManifest3, err := hybridLH2.PublishToObjstore(ctx, backend, prefix, deltaManifest, objstore.PublishOptions{
+		SnapshotID: "hybrid-delta-3",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("hybrid #2 PublishToObjstore delta-3: %v", err)
+	}
+	if deltaManifest3.SnapshotID != "hybrid-delta-3" {
+		t.Fatalf("unexpected delta-3 snapshot_id %q", deltaManifest3.SnapshotID)
+	}
+	if err := hybridLH2.Close(); err != nil {
+		t.Fatalf("Close hybridLH2: %v", err)
+	}
+	hybridLH2 = nil
+
+	// Explicit mismatched ManifestKey or mismatched prefix MUST still fail closed.
+	if _, err := OpenHybridLakehouse(ctx, hybridBase, true, backend, prefix, objstore.OpenOptions{
+		ManifestKey: "snapshots/hybrid-delta-3/manifest.json",
+	}); err == nil {
+		t.Fatal("expected OpenHybridLakehouse with mismatched explicit ManifestKey to fail closed")
+	}
+	if _, err := OpenHybridLakehouse(ctx, hybridBase, true, backend, "other-prefix", objstore.OpenOptions{}); err == nil {
+		t.Fatal("expected OpenHybridLakehouse with mismatched prefix to fail closed")
+	}
+
+	// Verify downstream OpenRemoteSnapshot on hybrid-delta-3 replays ALL 1080 ticks.
+	remoteIdxDir3 := t.TempDir()
+	roHandle3, err := objstore.OpenRemoteSnapshot(ctx, remoteIdxDir3, backend, prefix, objstore.OpenOptions{
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot hybrid-delta-3: %v", err)
+	}
+	defer func() { _ = roHandle3.Close() }()
+	assertNoLocalRemoteFiles(t, remoteIdxDir3)
+
+	n3, err := ReplayRawTicksFromDB(roHandle3.DB, "BTC-USD", 0, nil)
+	if err != nil {
+		t.Fatalf("ReplayRawTicksFromDB delta-3: %v", err)
+	}
+	if n3 != len(coldTicks)+len(hotTicks)+len(wave3Ticks) {
+		t.Fatalf("replayed %d ticks from hybrid-delta-3, want %d", n3, len(coldTicks)+len(hotTicks)+len(wave3Ticks))
+	}
 }

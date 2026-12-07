@@ -211,12 +211,12 @@ func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
 }
 
 type localValidityMarker struct {
-	SnapshotID             string   `json:"snapshot_id"`
-	MetaSHA256             string   `json:"meta_sha256"`
-	ManifestSHA256         string   `json:"manifest_sha256"`
-	Hybrid                 bool     `json:"hybrid,omitempty"`
-	RemoteSegmentPaths     []string `json:"remote_segment_paths,omitempty"`
-	RemoteColumnAssetPaths []string `json:"remote_column_asset_paths,omitempty"`
+	SnapshotID         string            `json:"snapshot_id"`
+	MetaSHA256         string            `json:"meta_sha256"`
+	ManifestSHA256     string            `json:"manifest_sha256"`
+	Hybrid             bool              `json:"hybrid,omitempty"`
+	RemoteSegments     []RemoteObjectRef `json:"remote_segments,omitempty"`
+	RemoteColumnAssets []RemoteObjectRef `json:"remote_column_assets,omitempty"`
 }
 
 func joinPrefixKey(prefix string, parts ...string) string {
@@ -705,25 +705,34 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 
 	// If localDir was hydrated via OpenHybridSnapshot, carry forward its mounted
 	// immutable remote segments and column assets from the proven prev manifest
-	// (they do not exist as local files on disk in localDir). Fail closed if prev
-	// does not prove a mounted remote object so we never publish a manifest
-	// missing cold backing segments.
+	// (they do not exist as local files on disk in localDir). Every carried
+	// reference MUST match the mounted base snapshot's exact object identity
+	// (ObjectKey, Bytes, and SHA256) so an unrelated prev manifest with matching
+	// segment filenames can never substitute different object contents.
 	if marker, ok := readValidityMarker(localDir); ok && marker.Hybrid {
-		carryForward := func(mountedPaths []string, localRefs []RemoteObjectRef, prevByPath map[string]RemoteObjectRef, kind string) ([]RemoteObjectRef, error) {
-			if len(mountedPaths) == 0 {
+		carryForward := func(mountedRefs []RemoteObjectRef, localRefs []RemoteObjectRef, prevByPath map[string]RemoteObjectRef, kind string) ([]RemoteObjectRef, error) {
+			if len(mountedRefs) == 0 {
 				return localRefs, nil
 			}
 			present := make(map[string]struct{}, len(localRefs))
 			for _, ref := range localRefs {
 				present[ref.Path] = struct{}{}
 			}
-			for _, relPath := range mountedPaths {
-				if _, ok := present[relPath]; ok {
+			for _, mountedRef := range mountedRefs {
+				if _, ok := present[mountedRef.Path]; ok {
 					continue
 				}
-				prevRef, ok := prevByPath[relPath]
+				prevRef, ok := prevByPath[mountedRef.Path]
 				if !ok {
-					return nil, fmt.Errorf("objstore: hybrid publish requires prev manifest containing mounted remote %s %q", kind, relPath)
+					return nil, fmt.Errorf("objstore: hybrid publish requires prev manifest containing mounted remote %s %q", kind, mountedRef.Path)
+				}
+				if !strings.EqualFold(prevRef.SHA256, mountedRef.SHA256) ||
+					prevRef.Bytes != mountedRef.Bytes ||
+					prevRef.ObjectKey != mountedRef.ObjectKey {
+					return nil, fmt.Errorf("objstore: hybrid publish prev manifest %s %q does not match mounted remote identity (prev sha256=%s bytes=%d key=%q; mounted sha256=%s bytes=%d key=%q)",
+						kind, mountedRef.Path,
+						prevRef.SHA256, prevRef.Bytes, prevRef.ObjectKey,
+						mountedRef.SHA256, mountedRef.Bytes, mountedRef.ObjectKey)
 				}
 				if opts.VerifyPriorObjects {
 					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
@@ -741,11 +750,11 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 			sort.Slice(localRefs, func(i, j int) bool { return localRefs[i].Path < localRefs[j].Path })
 			return localRefs, nil
 		}
-		remoteSegments, err = carryForward(marker.RemoteSegmentPaths, remoteSegments, prevSegByPath, "segment")
+		remoteSegments, err = carryForward(marker.RemoteSegments, remoteSegments, prevSegByPath, "segment")
 		if err != nil {
 			return nil, err
 		}
-		remoteColAssets, err = carryForward(marker.RemoteColumnAssetPaths, remoteColAssets, prevAssetByPath, "column asset")
+		remoteColAssets, err = carryForward(marker.RemoteColumnAssets, remoteColAssets, prevAssetByPath, "column asset")
 		if err != nil {
 			return nil, err
 		}
@@ -1013,18 +1022,32 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 	if hybrid {
 		if len(manifest.RemoteSegments) > 0 {
-			wantMarker.RemoteSegmentPaths = make([]string, 0, len(manifest.RemoteSegments))
+			wantMarker.RemoteSegments = make([]RemoteObjectRef, 0, len(manifest.RemoteSegments))
 			for _, seg := range manifest.RemoteSegments {
-				wantMarker.RemoteSegmentPaths = append(wantMarker.RemoteSegmentPaths, seg.Path)
+				wantMarker.RemoteSegments = append(wantMarker.RemoteSegments, RemoteObjectRef{
+					Path:      seg.Path,
+					ObjectKey: seg.ObjectKey,
+					Bytes:     seg.Bytes,
+					SHA256:    strings.ToLower(strings.TrimSpace(seg.SHA256)),
+				})
 			}
-			sort.Strings(wantMarker.RemoteSegmentPaths)
+			sort.Slice(wantMarker.RemoteSegments, func(i, j int) bool {
+				return wantMarker.RemoteSegments[i].Path < wantMarker.RemoteSegments[j].Path
+			})
 		}
 		if len(manifest.RemoteColumnAssets) > 0 {
-			wantMarker.RemoteColumnAssetPaths = make([]string, 0, len(manifest.RemoteColumnAssets))
+			wantMarker.RemoteColumnAssets = make([]RemoteObjectRef, 0, len(manifest.RemoteColumnAssets))
 			for _, asset := range manifest.RemoteColumnAssets {
-				wantMarker.RemoteColumnAssetPaths = append(wantMarker.RemoteColumnAssetPaths, asset.Path)
+				wantMarker.RemoteColumnAssets = append(wantMarker.RemoteColumnAssets, RemoteObjectRef{
+					Path:      asset.Path,
+					ObjectKey: asset.ObjectKey,
+					Bytes:     asset.Bytes,
+					SHA256:    strings.ToLower(strings.TrimSpace(asset.SHA256)),
+				})
 			}
-			sort.Strings(wantMarker.RemoteColumnAssetPaths)
+			sort.Slice(wantMarker.RemoteColumnAssets, func(i, j int) bool {
+				return wantMarker.RemoteColumnAssets[i].Path < wantMarker.RemoteColumnAssets[j].Path
+			})
 		}
 	}
 

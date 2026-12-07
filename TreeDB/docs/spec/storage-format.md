@@ -5923,7 +5923,8 @@ or `Options.RemoteColumnAssets` is rejected fail-closed unless
   `.tca` assets read-only through shared RAM and optional CRC-32C disk block
   caches, and opens TreeDB with `ReadOnly: false` and
   `ValueLog.AllowHybridRemoteReadWrite: true`. A hybrid validity marker
-  (`.objstore_valid.json` with `"hybrid": true` and the mounted remote paths) is
+  (`.objstore_valid.json` with `"hybrid": true` and each mounted remote
+  segment/asset's exact `path`, `object_key`, `bytes`, and `sha256` identity) is
   written only after `treedb.Open` succeeds:
   - Reopening the same `localDir` against the same snapshot preserves all local
     hot writes, WAL state, and local segments in place.
@@ -5931,7 +5932,8 @@ or `Options.RemoteColumnAssets` is rejected fail-closed unless
     `localDir` (or opening a hybrid `localDir` read-only in place via
     `OpenRemoteSnapshot`) fails closed without overwriting local data.
   - Calling `objstore.PublishIncrementalSnapshot` on a hybrid `localDir` with
-    the base `prev` manifest carries forward all mounted immutable remote
-    segments/assets from `prev` (without re-uploading them) alongside newly
-    created local hot `.log`/`.tca` segments, failing closed if `prev` does not
-    prove a mounted remote object.
+    the base (or descendant) `prev` manifest carries forward all mounted
+    immutable remote segments/assets from `prev` (without re-uploading them)
+    alongside newly created local hot `.log`/`.tca` segments, failing closed if
+    `prev` omits any mounted remote object or does not match its recorded
+    `object_key`/`bytes`/`sha256` identity.
