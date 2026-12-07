@@ -2390,6 +2390,25 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	return nil, false
 }
 
+func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uint32) []colDesc {
+	if j == nil {
+		return nil
+	}
+	if j.Subquery != nil {
+		return c.describeSelectASTWithContext(j.Subquery, paramOIDs, true)
+	}
+	if jCols, ok := c.describeExtendedStarCols(j.Table); ok {
+		return jCols
+	}
+	if j.Table != "" {
+		return []colDesc{
+			{Name: "_id", OID: OIDText},
+			{Name: "_doc", OID: OIDJSON},
+		}
+	}
+	return nil
+}
+
 func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ShowTablesStmt:
@@ -2419,15 +2438,18 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			if item.Star {
 				if s.From.Subquery != nil {
 					cols = append(cols, c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true)...)
+					cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs)...)
+					for _, ej := range s.ExtraJoins {
+						cols = append(cols, c.describeJoinStarCols(ej, paramOIDs)...)
+					}
 					continue
 				}
 				if extended {
 					if starCols, ok := c.describeExtendedStarCols(s.From.Name); ok {
 						cols = append(cols, starCols...)
-						if s.Join != nil {
-							if jCols, ok := c.describeExtendedStarCols(s.Join.Table); ok {
-								cols = append(cols, jCols...)
-							}
+						cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs)...)
+						for _, ej := range s.ExtraJoins {
+							cols = append(cols, c.describeJoinStarCols(ej, paramOIDs)...)
 						}
 						continue
 					}
