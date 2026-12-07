@@ -220,7 +220,7 @@ func TestNewS3ExpressBackend_CreateSessionAndSigning(t *testing.T) {
 	if createCalls != 1 {
 		t.Fatalf("CreateSession calls=%d want 1", createCalls)
 	}
-	if !strings.Contains(createAuth, "Credential=AKIA_IAM_ROOT/20261207/us-west-2/s3/aws4_request") {
+	if !strings.Contains(createAuth, "Credential=AKIA_IAM_ROOT/20261207/us-west-2/s3express/aws4_request") {
 		t.Fatalf("CreateSession Authorization=%q want service=s3 with IAM key", createAuth)
 	}
 	if !strings.Contains(createAuth, "x-amz-create-session-mode") {

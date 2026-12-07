@@ -266,7 +266,7 @@ func (t *s3ExpressTransport) createSession(ctx context.Context) (s3ExpressSessio
 		SecretAccessKey: t.cfg.secretAccessKey,
 		SessionToken:    t.cfg.sessionToken,
 		Region:          t.cfg.region,
-		Service:         "s3",
+		Service:         "s3express",
 		Now:             t.cfg.now,
 	}); err != nil {
 		return s3ExpressSession{}, fmt.Errorf("objstore: sign S3Express CreateSession request: %w", err)
