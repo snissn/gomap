@@ -135,9 +135,19 @@ type RaftMultiShardClusterSubmitter struct {
 	confirmed       map[string]map[string]bool
 	idemCatVerCache map[string]uint64
 
+	// Track in-flight ordinary Raft submissions whose mutation guards must
+	// remain held until the underlying Raft proposal settles (even if the
+	// caller's context expires early). Drained cleanly in Close().
+	inFlightMu sync.Mutex
+	closed     bool
+	inFlightWG sync.WaitGroup
+
 	// Optional package-internal test hook invoked before each Phase-2 write
 	// submission on a shard (used for deterministic partial-failure retry tests).
 	beforeShardWriteHook func(groupID, txnID string, writeIdx int) error
+	// Optional package-internal test hook overriding ordinary Raft submission
+	// (used to deterministically test caller-cancel guard retention).
+	submitEntryFn func(ctx context.Context, submitter *raftcluster.SingleGroupSubmitter, entry []byte, metadata treenativewire.ClusterRequestMetadata) (raftcluster.SubmitResultV1, error)
 }
 
 // NewRaftMultiShardClusterSubmitter constructs a concrete multi-group Raft 2PC
@@ -275,6 +285,11 @@ func (s *RaftMultiShardClusterSubmitter) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.inFlightMu.Lock()
+	s.closed = true
+	s.inFlightMu.Unlock()
+	s.inFlightWG.Wait()
+
 	var errs []error
 	if s.reaper != nil {
 		if err := s.reaper.Close(); err != nil {
@@ -357,17 +372,62 @@ func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Contex
 		return treenativewire.ClusterSubmitResult{}, ErrClusterTxnSteppedDown
 	}
 
+	var release func()
 	if g.Participant != nil && colName != "" {
-		release, guardErr := g.Participant.AcquireOrdinaryMutationGuard(colName, docIDs)
+		var guardErr error
+		release, guardErr = g.Participant.AcquireOrdinaryMutationGuard(colName, docIDs)
 		if guardErr != nil {
 			return treenativewire.ClusterSubmitResult{}, guardErr
 		}
-		defer release()
 	}
 
-	res, err := leader.Submitter.SubmitCommandEntryV1(ctx, entry, metadata)
-	if err != nil {
-		return treenativewire.ClusterSubmitResult{}, err
+	s.inFlightMu.Lock()
+	if s.closed {
+		s.inFlightMu.Unlock()
+		if release != nil {
+			release()
+		}
+		return treenativewire.ClusterSubmitResult{}, ErrClusterTxnSteppedDown
+	}
+	s.inFlightWG.Add(1)
+	s.inFlightMu.Unlock()
+
+	type submitOutcome struct {
+		res raftcluster.SubmitResultV1
+		err error
+	}
+	done := make(chan submitOutcome, 1)
+	submitCtx := context.WithoutCancel(ctx)
+	submitFn := s.submitEntryFn
+	go func() {
+		defer s.inFlightWG.Done()
+		if release != nil {
+			defer release()
+		}
+		var (
+			r raftcluster.SubmitResultV1
+			e error
+		)
+		if submitFn != nil {
+			r, e = submitFn(submitCtx, leader.Submitter, entry, metadata)
+		} else {
+			r, e = leader.Submitter.SubmitCommandEntryV1(submitCtx, entry, metadata)
+		}
+		done <- submitOutcome{res: r, err: e}
+	}()
+
+	var res raftcluster.SubmitResultV1
+	select {
+	case out := <-done:
+		if out.err != nil {
+			return treenativewire.ClusterSubmitResult{}, out.err
+		}
+		res = out.res
+	case <-ctx.Done():
+		// Return ctx.Err() immediately to the caller while the background
+		// goroutine retains the ordinary mutation guard until the Raft
+		// proposal settles.
+		return treenativewire.ClusterSubmitResult{}, ctx.Err()
 	}
 
 	respSections, err := buildRaftSubmitResponseSections(res.DecodedEntry, metadata, res)

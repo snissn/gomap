@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -141,14 +142,60 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 		return nil, errors.New("raftcluster: 2pc log path is required")
 	}
 	dir := filepath.Dir(path)
+	var createdDirs []string
 	if dir != "" && dir != "." {
+		// Record non-existent ancestor directories so we can fsync each newly
+		// created directory and its parent after MkdirAll.
+		for cur := filepath.Clean(dir); cur != "" && cur != "." && cur != string(filepath.Separator); {
+			if _, statErr := os.Stat(cur); statErr == nil {
+				break
+			}
+			createdDirs = append(createdDirs, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("raftcluster: mkdir 2pc log dir: %w", err)
 		}
 	}
+	_, statErr := os.Stat(path)
+	existed := statErr == nil
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("raftcluster: open 2pc log %q: %w", path, err)
+	}
+	if !existed || len(createdDirs) > 0 {
+		synced := make(map[string]struct{}, len(createdDirs)+2)
+		syncOnce := func(d string) error {
+			if d == "" {
+				d = "."
+			}
+			d = filepath.Clean(d)
+			if _, done := synced[d]; done {
+				return nil
+			}
+			synced[d] = struct{}{}
+			return twoPCSyncDirFn(d)
+		}
+		if err := syncOnce(dir); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("raftcluster: sync 2pc log parent dir %q: %w", dir, err)
+		}
+		for _, cd := range createdDirs {
+			if err := syncOnce(cd); err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("raftcluster: sync 2pc log dir %q: %w", cd, err)
+			}
+			if parent := filepath.Dir(cd); parent != cd {
+				if err := syncOnce(parent); err != nil {
+					_ = f.Close()
+					return nil, fmt.Errorf("raftcluster: sync 2pc log ancestor dir %q: %w", parent, err)
+				}
+			}
+		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		_ = f.Close()
@@ -226,15 +273,44 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 	return f, nil
 }
 
+var twoPCSyncDirFn = syncDirDefault
+
+func syncDirDefault(dir string) error {
+	if dir == "" {
+		dir = "."
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		// Some platforms/filesystems (e.g. Windows or virtual filesystems) do
+		// not support fsync on directory descriptors and return EINVAL/ENOSYS/ENOTSUP/EBADF.
+		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.ENOSYS) || errors.Is(syncErr, syscall.ENOTSUP) || errors.Is(syncErr, syscall.EBADF) {
+			return closeErr
+		}
+		return syncErr
+	}
+	return closeErr
+}
+
 func appendChecksummedJSONL(f *os.File, op string, payload any) error {
-	_, err := appendChecksummedJSONLWithSync(f, nil, op, payload)
+	_, _, err := appendChecksummedJSONLWithSync(f, nil, nil, op, payload)
 	return err
 }
 
-func appendChecksummedJSONLWithSync(f *os.File, syncFn func(*os.File) error, op string, payload any) (bool, error) {
+func appendChecksummedJSONLWithSync(
+	f *os.File,
+	writeFn func(*os.File, []byte) (int, error),
+	syncFn func(*os.File) error,
+	op string,
+	payload any,
+) (fullWritten bool, fenceErr error, err error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return false, fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
+		return false, nil, fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
 	}
 	env := twoPCLogEnvelope{
 		Op:      op,
@@ -243,37 +319,56 @@ func appendChecksummedJSONLWithSync(f *os.File, syncFn func(*os.File) error, op 
 	}
 	line, err := json.Marshal(env)
 	if err != nil {
-		return false, fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
+		return false, nil, fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
 	}
 	line = append(line, '\n')
-	n, err := f.Write(line)
-	written := n > 0
-	if err != nil {
-		if written {
-			return true, fmt.Errorf("%w: write 2pc log: %v", collections.ErrCommitAmbiguous, err)
-		}
-		return false, fmt.Errorf("raftcluster: write 2pc log: %w", err)
+
+	startOffset, seekErr := f.Seek(0, io.SeekEnd)
+	if seekErr != nil {
+		return false, nil, fmt.Errorf("raftcluster: seek 2pc log end before write: %w", seekErr)
+	}
+	if writeFn == nil {
+		writeFn = func(file *os.File, b []byte) (int, error) { return file.Write(b) }
 	}
 	if syncFn == nil {
 		syncFn = func(file *os.File) error { return file.Sync() }
 	}
-	if err := syncFn(f); err != nil {
-		return true, fmt.Errorf("%w: sync coordinator decision log: %v", collections.ErrCommitAmbiguous, err)
+
+	n, writeErr := writeFn(f, line)
+	if writeErr != nil || n != len(line) {
+		if writeErr == nil {
+			writeErr = io.ErrShortWrite
+		}
+		// Partial or failed write: roll back the uncommitted tail so future
+		// appends never follow a torn line and SyncPending is NOT set.
+		truncErr := f.Truncate(startOffset)
+		_, resetErr := f.Seek(startOffset, io.SeekStart)
+		rollbackSyncErr := syncFn(f)
+		if truncErr != nil || resetErr != nil || rollbackSyncErr != nil {
+			fErr := fmt.Errorf("raftcluster: 2pc log fenced after partial-write rollback failure: %w", errors.Join(truncErr, resetErr, rollbackSyncErr))
+			return false, fErr, fmt.Errorf("%w: partial write rollback failed (write=%v): %v", collections.ErrCommitAmbiguous, writeErr, fErr)
+		}
+		return false, nil, fmt.Errorf("raftcluster: write 2pc log (rolled back): %w", writeErr)
 	}
-	return true, nil
+	if syncErr := syncFn(f); syncErr != nil {
+		return true, nil, fmt.Errorf("%w: sync coordinator decision log: %v", collections.ErrCommitAmbiguous, syncErr)
+	}
+	return true, nil, nil
 }
 
 // TwoPCCoordinatorStore is a durable, append-only checksummed JSONL decision
 // log for cross-shard 2PC transactions. Each RecordDecision and MarkResolved
 // fsyncs to disk so unresolved decisions survive coordinator restarts.
 type TwoPCCoordinatorStore struct {
-	mu      sync.Mutex
-	path    string
-	file    *os.File
-	closed  bool
-	records map[string]TwoPCRecord
-	now     func() time.Time
-	syncFn  func(*os.File) error
+	mu        sync.Mutex
+	path      string
+	file      *os.File
+	closed    bool
+	fencedErr error
+	records   map[string]TwoPCRecord
+	now       func() time.Time
+	writeFn   func(*os.File, []byte) (int, error)
+	syncFn    func(*os.File) error
 }
 
 // OpenTwoPCCoordinatorStore opens or creates a durable 2PC decision log at path
@@ -354,6 +449,9 @@ func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string
 	if s.closed || s.file == nil {
 		return ErrTwoPCStoreClosed
 	}
+	if s.fencedErr != nil {
+		return s.fencedErr
+	}
 	if existing, ok := s.records[txnID]; ok {
 		if existing.Decision != decision {
 			return fmt.Errorf("%w: txn %q already recorded %s, cannot record %s",
@@ -379,7 +477,10 @@ func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	written, err := appendChecksummedJSONLWithSync(s.file, s.syncFn, twoPCLogOpDecision, rec)
+	written, fenceErr, err := appendChecksummedJSONLWithSync(s.file, s.writeFn, s.syncFn, twoPCLogOpDecision, rec)
+	if fenceErr != nil {
+		s.fencedErr = fenceErr
+	}
 	if written {
 		// Retain the decision in memory whenever bytes were written to the log
 		// file (even if Sync failed) so conflicting decisions are fenced and
@@ -440,6 +541,9 @@ func (s *TwoPCCoordinatorStore) EnsureSynced(ctx context.Context, txnID string) 
 	if s.closed || s.file == nil {
 		return ErrTwoPCStoreClosed
 	}
+	if s.fencedErr != nil {
+		return s.fencedErr
+	}
 	rec, ok := s.records[txnID]
 	if !ok || !rec.SyncPending {
 		return nil
@@ -469,15 +573,21 @@ func (s *TwoPCCoordinatorStore) MarkResolved(ctx context.Context, txnID string) 
 	if s.closed || s.file == nil {
 		return ErrTwoPCStoreClosed
 	}
+	if s.fencedErr != nil {
+		return s.fencedErr
+	}
 	rec, ok := s.records[txnID]
 	if !ok || rec.Resolved {
 		return nil
 	}
 	now := s.now().UTC()
-	if _, err := appendChecksummedJSONLWithSync(s.file, s.syncFn, twoPCLogOpResolve, twoPCResolvePayload{
+	if _, fenceErr, err := appendChecksummedJSONLWithSync(s.file, s.writeFn, s.syncFn, twoPCLogOpResolve, twoPCResolvePayload{
 		TxnID:     txnID,
 		UpdatedAt: now,
 	}); err != nil {
+		if fenceErr != nil {
+			s.fencedErr = fenceErr
+		}
 		return err
 	}
 	rec.Resolved = true

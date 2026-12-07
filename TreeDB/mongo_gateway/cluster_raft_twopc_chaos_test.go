@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,9 +15,11 @@ import (
 	hraft "github.com/hashicorp/raft"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/internal/raftapply"
 	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
 	"github.com/snissn/gomap/TreeDB/internal/raftfsm"
+	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -1559,4 +1562,123 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestRaftMultiShard_OrdinaryMutationGuardHeldAfterCallerCancelUntilRaftSettles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupA.waitForLeader(t, ctx, "")
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{groupA.shardGroup},
+		Routes: map[string]string{
+			"app.guard_cancel": "shard-a",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	startedCh := make(chan struct{})
+	settleCh := make(chan struct{})
+	sub.submitEntryFn = func(submitCtx context.Context, submitter *raftcluster.SingleGroupSubmitter, entry []byte, metadata treenativewire.ClusterRequestMetadata) (raftcluster.SubmitResultV1, error) {
+		close(startedCh)
+		<-settleCh
+		return submitter.SubmitCommandEntryV1(submitCtx, entry, metadata)
+	}
+
+	rawDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "g-cancel-1"}, {Key: "v", Value: int32(1)}})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	docID, encodedDoc, err := prepareInsertDocument(rawDoc, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument: %v", err)
+	}
+	leaderA, _, err := groupA.shardGroup.ResolveLeader(ctx)
+	if err != nil {
+		t.Fatalf("ResolveLeader: %v", err)
+	}
+	if err := submitRaftCreateCollection(ctx, leaderA, "app.guard_cancel", []byte("idem-create-guard-cancel")); err != nil {
+		t.Fatalf("submitRaftCreateCollection: %v", err)
+	}
+	catVer, err := leaderCatalogVersion(ctx, leaderA)
+	if err != nil {
+		t.Fatalf("leaderCatalogVersion: %v", err)
+	}
+	sections := []iwire.Section{
+		{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandInsertBatch, Version: 1})},
+		{ID: iwire.SectionIdempotencyKey, Bytes: []byte("idem-guard-cancel-1")},
+		{ID: iwire.SectionExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, catVer)},
+		clusterCollectionNameRefSection("app.guard_cancel"),
+		clusterDocumentFormatSection(collections.DocumentFormatBSON),
+		{ID: iwire.SectionDocumentIDs, Bytes: iwire.AppendByteVector(nil, docID)},
+		{ID: iwire.SectionDocuments, Bytes: iwire.AppendByteVector(nil, encodedDoc)},
+	}
+	validated, err := iwire.MustV1Registry().ValidateRequestSections(sections)
+	if err != nil {
+		t.Fatalf("ValidateRequestSections: %v", err)
+	}
+	entry, err := iwire.AppendDeterministicEntry(nil, validated)
+	if err != nil {
+		t.Fatalf("AppendDeterministicEntry: %v", err)
+	}
+
+	callerCtx, callerCancel := context.WithCancel(ctx)
+	resErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := sub.SubmitCommandEntryV1(callerCtx, entry, treenativewire.ClusterRequestMetadata{
+			ClusterRouteDatabase:   "app",
+			ClusterRouteCollection: "guard_cancel",
+			ClusterRouteGroupID:    "shard-a",
+		})
+		resErrCh <- sErr
+	}()
+
+	<-startedCh
+	// Cancel caller context while Raft proposal is still in flight.
+	callerCancel()
+
+	if gotErr := <-resErrCh; !errors.Is(gotErr, context.Canceled) {
+		close(settleCh)
+		t.Fatalf("SubmitCommandEntryV1 after caller cancel: got %v, want context.Canceled", gotErr)
+	}
+
+	// While the Raft proposal has NOT yet settled, the ordinary mutation guard
+	// MUST remain held and reject a concurrent Prepare on the same key!
+	_, term, err := groupA.shardGroup.ResolveLeader(ctx)
+	if err != nil {
+		close(settleCh)
+		t.Fatalf("ResolveLeader: %v", err)
+	}
+	if _, err := groupA.shardGroup.Participant.Prepare(ctx, "txn-while-inflight", term, []raftcluster.Shard2PCWrite{{
+		Collection: "app.guard_cancel",
+		DocumentID: docID,
+		Document:   encodedDoc,
+		Op:         raftcluster.Shard2PCWriteUpdate,
+	}}); !errors.Is(err, collections.ErrTxnConflict) {
+		close(settleCh)
+		t.Fatalf("Prepare while canceled ordinary Raft proposal still in flight: got %v, want ErrTxnConflict", err)
+	}
+
+	// Allow the Raft proposal to settle and wait for background goroutine completion.
+	close(settleCh)
+	sub.inFlightWG.Wait()
+
+	// Once settled, Prepare on the same key MUST succeed cleanly!
+	rcpt, err := groupA.shardGroup.Participant.Prepare(ctx, "txn-after-settle", term, []raftcluster.Shard2PCWrite{{
+		Collection: "app.guard_cancel",
+		DocumentID: docID,
+		Document:   encodedDoc,
+		Op:         raftcluster.Shard2PCWriteUpdate,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare after Raft proposal settled: %v", err)
+	}
+	if err := groupA.shardGroup.Participant.Abort(ctx, "txn-after-settle"); err != nil {
+		t.Fatalf("Abort txn-after-settle (token=%d): %v", rcpt.CommitToken, err)
+	}
 }

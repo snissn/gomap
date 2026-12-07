@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1914,5 +1915,143 @@ func TestTwoPCShardParticipant_NativeCOWUniqueIndexValidateAtPrepare(t *testing.
 	}
 	if _, found, err := col.GetInto([]byte("n2"), nil); err != nil || found {
 		t.Fatalf("doc2Dup must not exist after rejected Validate/Prepare: found=%v err=%v", found, err)
+	}
+}
+
+func TestTwoPCLogs_SyncParentDirectoryOnCreation(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		syncedDirs []string
+	)
+	origSyncDir := twoPCSyncDirFn
+	twoPCSyncDirFn = func(dir string) error {
+		mu.Lock()
+		syncedDirs = append(syncedDirs, filepath.Clean(dir))
+		mu.Unlock()
+		return origSyncDir(dir)
+	}
+	t.Cleanup(func() { twoPCSyncDirFn = origSyncDir })
+
+	base := t.TempDir()
+	coordDir := filepath.Join(base, "nested", "coord")
+	coordPath := filepath.Join(coordDir, "decisions.jsonl")
+	store, err := OpenTwoPCCoordinatorStore(coordPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+
+	partDir := filepath.Join(base, "nested", "part")
+	partPath := filepath.Join(partDir, "prepare.jsonl")
+	part, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: partPath,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant: %v", err)
+	}
+	if err := part.Close(); err != nil {
+		t.Fatalf("Close participant: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), syncedDirs...)
+	mu.Unlock()
+
+	contains := func(target string) bool {
+		target = filepath.Clean(target)
+		for _, d := range got {
+			if d == target {
+				return true
+			}
+		}
+		return false
+	}
+	if !contains(coordDir) {
+		t.Fatalf("expected coordinator parent dir %q to be synced, got %v", coordDir, got)
+	}
+	if !contains(filepath.Join(base, "nested")) {
+		t.Fatalf("expected newly created ancestor dir %q to be synced, got %v", filepath.Join(base, "nested"), got)
+	}
+	if !contains(partDir) {
+		t.Fatalf("expected participant parent dir %q to be synced, got %v", partDir, got)
+	}
+}
+
+func TestTwoPCCoordinatorStore_PartialWriteRollsBackWithoutSyncPendingAndReopensCleanly(t *testing.T) {
+	ctx := context.Background()
+	logPath := filepath.Join(t.TempDir(), "coord-partial-write.jsonl")
+
+	store, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+
+	// 1. Inject a partial write (half a line + ENOSPC) on the first write.
+	var injectPartial atomic.Bool
+	injectPartial.Store(true)
+	store.writeFn = func(f *os.File, b []byte) (int, error) {
+		if injectPartial.CompareAndSwap(true, false) {
+			half := len(b) / 2
+			if half == 0 {
+				half = 1
+			}
+			n, _ := f.Write(b[:half])
+			return n, syscall.ENOSPC
+		}
+		return f.Write(b)
+	}
+
+	parts := []TwoPCParticipant{{GroupID: "group-a", Term: 1, PrepareLSN: 1, CommitToken: 1}}
+	if err := store.RecordDecision(ctx, "txn-partial", DecisionCommit, parts); err == nil {
+		t.Fatal("expected partial write RecordDecision to fail")
+	} else if errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("rolled-back partial write should not be ErrCommitAmbiguous: %v", err)
+	}
+
+	// Partial write must NOT be retained in memory or marked SyncPending.
+	if rec, ok := store.LookupDecision("txn-partial"); ok {
+		t.Fatalf("rolled-back partial write must not appear in LookupDecision, got %+v", rec)
+	}
+
+	// 2. Subsequent clean append MUST succeed without mid-file corruption.
+	if err := store.RecordDecision(ctx, "txn-clean", DecisionCommit, parts); err != nil {
+		t.Fatalf("clean RecordDecision after rolled-back partial write: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+
+	// 3. Reopening the log MUST succeed cleanly with txn-clean present and txn-partial absent.
+	reopened, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("reopen store after rolled-back partial write: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	if _, ok := reopened.LookupDecision("txn-partial"); ok {
+		t.Fatal("txn-partial must not exist after reopen")
+	}
+	if rec, ok := reopened.LookupDecision("txn-clean"); !ok || rec.Decision != DecisionCommit {
+		t.Fatalf("expected txn-clean DecisionCommit after reopen, got ok=%v rec=%+v", ok, rec)
+	}
+
+	// 4. If rollback itself fails (partial write + failing syncFn), store MUST fence itself.
+	reopened.writeFn = func(f *os.File, b []byte) (int, error) {
+		n, _ := f.Write(b[:len(b)/2])
+		return n, syscall.ENOSPC
+	}
+	reopened.syncFn = func(*os.File) error {
+		return syscall.EIO
+	}
+	if err := reopened.RecordDecision(ctx, "txn-fence", DecisionCommit, parts); !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("partial write with failed rollback: got %v, want ErrCommitAmbiguous", err)
+	}
+	reopened.writeFn = nil
+	reopened.syncFn = nil
+	if err := reopened.RecordDecision(ctx, "txn-after-fence", DecisionCommit, parts); err == nil {
+		t.Fatal("expected fenced store to reject subsequent RecordDecision")
 	}
 }

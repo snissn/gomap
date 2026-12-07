@@ -6009,7 +6009,7 @@ Every line is a newline-terminated JSON object:
 
 ### Participant prepare log (`Shard2PCParticipant`)
 
-- `op: "prepare"` — payload `{"txn_id","receipt","writes","unique_lock_keys","prepared_at"}` (primary per-key locks are reconstructed losslessly on replay from base64-encoded binary `writes[].document_id` bytes; `unique_lock_keys` are base64 byte arrays).
+- `op: "prepare"` — payload `{"txn_id","receipt","writes","unique_lock_cols","prepared_at"}` (primary per-key locks are reconstructed losslessly on replay from base64-encoded binary `writes[].document_id` bytes; `unique_lock_cols` lists collection names with active unique-index prepare reservations).
   `Prepare` resolves each write's deterministic Phase-2 Raft command kind
   (`resolved_op`: insert vs. replace vs. delete) once against live shard state,
   appends the prepare record, and calls `file.Sync()` **before** returning the
@@ -6026,6 +6026,10 @@ Every line is a newline-terminated JSON object:
 
 ### Durability boundary and background recovery
 
+- On log creation, `OpenTwoPCCoordinatorStore` and `OpenShard2PCParticipant`
+  `fsync` the log's parent directory (and any newly created ancestor
+  directories) on POSIX filesystems before returning so newly created directory
+  entries survive power loss.
 - Phase-1 prepare is not acknowledged until the participant's `"prepare"` line
   is `fsync`ed to disk.
 - Phase-2 commit begins only after the coordinator's `"decision"` (`commit`)
