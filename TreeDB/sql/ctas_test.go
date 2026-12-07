@@ -1516,4 +1516,20 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("got (%q, %d), want (\"[1,2]\", 20)", arrJSON, elem)
 		}
 	})
+
+	t.Run("round31_unsigned_bitwise_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ubit_cp AS SELECT 18446744073709551615 & 18446744073709551615 AS a, ~18446744073709551615 AS b, 18446744073709551615 >> 1 AS c WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS unsigned bitwise WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ubit_cp SELECT 18446744073709551615 & 18446744073709551615, ~18446744073709551615, 18446744073709551615 >> 1`); err != nil {
+			t.Fatalf("INSERT unsigned bitwise: %v", err)
+		}
+		var a, b, c string
+		if err := db.QueryRow(`SELECT a, b, c FROM ubit_cp`).Scan(&a, &b, &c); err != nil {
+			t.Fatalf("SELECT ubit_cp: %v", err)
+		}
+		if a != "18446744073709551615" || b != "0" || c != "9223372036854775807" {
+			t.Fatalf("ubit_cp = (%q, %q, %q), want (18446744073709551615, 0, 9223372036854775807)", a, b, c)
+		}
+	})
 }

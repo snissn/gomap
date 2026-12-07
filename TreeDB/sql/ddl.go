@@ -2128,8 +2128,11 @@ func inferCTASExprType(
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
 			return "BOOL"
 		case query.OpBitNot:
-			_ = inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
-			return "BIGINT"
+			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if t == "BIGINT" || t == "UBIGINT" {
+				return t
+			}
+			return ctasTypeMixed
 		case query.OpNeg:
 			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
 			if t == "BIGINT" || t == "UBIGINT" {
@@ -2151,10 +2154,23 @@ func inferCTASExprType(
 			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
 			_ = inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
 			return "DOUBLE"
-		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
-			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+		case query.OpBitShiftLeft, query.OpBitShiftRight:
+			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
 			_ = inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
-			return "BIGINT"
+			if lt == "BIGINT" || lt == "UBIGINT" {
+				return lt
+			}
+			return ctasTypeMixed
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor:
+			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if lt == "BIGINT" && rt == "BIGINT" {
+				return "BIGINT"
+			}
+			if lt == "UBIGINT" && rt == "UBIGINT" {
+				return "UBIGINT"
+			}
+			return ctasTypeMixed
 		case query.OpConcat:
 			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
 			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
