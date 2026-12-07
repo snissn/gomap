@@ -1868,6 +1868,175 @@ func TestNativeWireMultiShard2PCInitialAbortTimeoutHandsOffToRecovery(t *testing
 	}
 }
 
+func TestNativeWireMultiGroupWatchLargeCompositeTokenBudget(t *testing.T) {
+	const numGroups = 300
+	groups := make([]string, numGroups)
+	for i := 0; i < numGroups; i++ {
+		groups[i] = fmt.Sprintf("group-%04d", i)
+	}
+	provider := newSimMultiShardClusterProvider(nil, groups)
+	// Emit 4 events on group-0000; each event carries the full 300-group v2 composite
+	// token (~7,503 bytes > 4096 bytes!) plus the post-batch resume token (~7,503 bytes).
+	provider.watchEvents["group-0000"] = []collections.ChangeEvent{
+		makeTestChangeEvent(1, 0, "orders", "d-1"),
+		makeTestChangeEvent(2, 0, "orders", "d-2"),
+		makeTestChangeEvent(3, 0, "orders", "d-3"),
+		makeTestChangeEvent(4, 0, "orders", "d-4"),
+	}
+
+	// Choose a tight MaxSectionLen (24 KiB) where 2 events + post-batch token fit (~22.6 KiB)
+	// but 3 events + post-batch token (~30.2 KiB) would overflow if only a fixed 4 KiB
+	// reserve were used.
+	limits := iwire.DefaultLimits()
+	limits.MaxSectionLen = 24 * 1024
+	limits.MaxFrameSize = 64 * 1024
+
+	_, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+		Limits:           limits,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	openRes, err := cli.WatchOpen(ctx, WatchOpenOptions{})
+	if err != nil {
+		t.Fatalf("WatchOpen: %v", err)
+	}
+	if len(openRes.ResumeToken) <= 4096 {
+		t.Fatalf("expected large >4096B composite token for 300 groups, got %d bytes", len(openRes.ResumeToken))
+	}
+
+	var received []string
+	for len(received) < 4 {
+		res, err := cli.WatchNext(ctx, openRes.WatchID, 10, 100)
+		if err != nil {
+			t.Fatalf("WatchNext failed with tight MaxSectionLen: %v", err)
+		}
+		if len(res.Events) == 0 {
+			t.Fatalf("expected events, got empty batch after %d received", len(received))
+		}
+		if _, err := ParseCompositeResumeTokenBytes(res.PostBatchResumeToken); err != nil {
+			t.Fatalf("invalid PostBatchResumeToken: %v", err)
+		}
+		for _, ev := range res.Events {
+			if _, err := ParseCompositeResumeTokenBytes(ev.Token); err != nil {
+				t.Fatalf("invalid event v2 token: %v", err)
+			}
+			received = append(received, string(ev.DocumentID))
+		}
+	}
+	if len(received) != 4 || received[0] != "d-1" || received[3] != "d-4" {
+		t.Fatalf("unexpected received sequence: %v", received)
+	}
+}
+
+func TestNativeWireMultiShardRecoveryRegistryCleanedOnServerClose(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("terminal_only_registry_deleted_on_server_close", func(t *testing.T) {
+		base := newSimMultiShardClusterProvider(
+			map[string]string{"accounts": "group-a", "ledger": "group-b"},
+			[]string{"group-a", "group-b"},
+		)
+		provider := &simMultiShardAckBarrierProvider{
+			simMultiShardClusterProvider: base,
+			ackHook: func(_ context.Context, groupID string, _ iwire.AckPolicy) error {
+				if groupID == "group-b" {
+					return protocolError(iwire.ErrDurabilityUnavailable, "barrier unavailable")
+				}
+				return nil
+			},
+		}
+		srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+			ClusterSubmitter: provider,
+			DefaultAckPolicy: iwire.AckSynced,
+		})
+
+		txnID, err := cli.BeginTxn(ctx)
+		if err != nil {
+			cleanup()
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+			cleanup()
+			t.Fatalf("TxnInsert accounts: %v", err)
+		}
+		if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+			cleanup()
+			t.Fatalf("TxnInsert ledger: %v", err)
+		}
+		// Barrier failure creates a terminal-only registry (no active recovery loop).
+		if err := cli.CommitTxn(ctx, txnID); err == nil {
+			cleanup()
+			t.Fatalf("expected ack barrier error")
+		}
+		if _, exists := serverMultiShardRecoveryMap.Load(srv); !exists {
+			cleanup()
+			t.Fatalf("expected recovery registry to exist before Server.Close()")
+		}
+
+		cleanup()
+		if _, exists := serverMultiShardRecoveryMap.Load(srv); exists {
+			t.Fatalf("expected terminal-only recovery registry to be deleted on Server.Close()")
+		}
+	})
+
+	t.Run("drained_idle_registry_deleted_on_server_close", func(t *testing.T) {
+		provider := newSimMultiShardClusterProvider(
+			map[string]string{"accounts": "group-a", "ledger": "group-b"},
+			[]string{"group-a", "group-b"},
+		)
+		var failGroupBCommit atomic.Bool
+		failGroupBCommit.Store(true)
+		provider.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
+			if groupID == "group-b" && failGroupBCommit.Load() {
+				return raftcluster.ErrCommitAmbiguous
+			}
+			return nil
+		}
+		srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+			ClusterSubmitter: provider,
+		})
+
+		txnID, err := cli.BeginTxn(ctx)
+		if err != nil {
+			cleanup()
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+			cleanup()
+			t.Fatalf("TxnInsert accounts: %v", err)
+		}
+		if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+			cleanup()
+			t.Fatalf("TxnInsert ledger: %v", err)
+		}
+		if err := cli.CommitTxn(ctx, txnID); err == nil {
+			cleanup()
+			t.Fatalf("expected ambiguous Phase-2 commit error")
+		}
+		failGroupBCommit.Store(false)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if srv.multiShardRecoveryCount() == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if got := srv.multiShardRecoveryCount(); got != 0 {
+			cleanup()
+			t.Fatalf("expected recovery to drain before Server.Close(), got %d", got)
+		}
+		// Give the drained recovery loop a moment to exit while registry remains idle.
+		time.Sleep(40 * time.Millisecond)
+
+		cleanup()
+		if _, exists := serverMultiShardRecoveryMap.Load(srv); exists {
+			t.Fatalf("expected drained idle recovery registry to be deleted on Server.Close()")
+		}
+	})
+}
+
 func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {
 	provider := newSimMultiShardClusterProvider(
 		map[string]string{

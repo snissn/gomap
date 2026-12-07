@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,14 +72,28 @@ func (s *Server) multiShardRecoveryRegistry(create bool) *serverMultiShardRecove
 	if existing, ok := serverMultiShardRecoveryMap.Load(s); ok {
 		return existing.(*serverMultiShardRecovery)
 	}
-	if !create {
+	if !create || s.closed.Load() {
 		return nil
 	}
 	reg := &serverMultiShardRecovery{
 		entries:  make(map[string]*multiShard2PCState),
 		terminal: make(map[string]multiShardTerminalOutcome),
 	}
-	actual, _ := serverMultiShardRecoveryMap.LoadOrStore(s, reg)
+	actual, loaded := serverMultiShardRecoveryMap.LoadOrStore(s, reg)
+	if !loaded {
+		if s.closed.Load() {
+			serverMultiShardRecoveryMap.Delete(s)
+			return nil
+		}
+		if done := s.cursorReaperDone; done != nil {
+			s.connWG.Add(1)
+			go func() {
+				defer s.connWG.Done()
+				<-done
+				serverMultiShardRecoveryMap.Delete(s)
+			}()
+		}
+	}
 	return actual.(*serverMultiShardRecovery)
 }
 
@@ -1804,7 +1819,29 @@ func (s *Server) handleMultiGroupWatchNext(ctx context.Context, state *connState
 		maxBatch = maxWatchBatchCap
 	}
 
-	budget := s.watchNextPayloadBudget()
+	// Reserve exact space for the v2 composite post-batch resume token and
+	// WatchNextResponse framing so large shard counts never exceed MaxSectionLen.
+	rawLimit := s.limits.MaxSectionLen
+	if rawLimit == 0 {
+		rawLimit = iwire.DefaultLimits().MaxSectionLen
+	}
+	if s.limits.MaxFrameSize > uint64(iwire.FrameHeaderLenV1)+64 {
+		frameBudget := s.limits.MaxFrameSize - uint64(iwire.FrameHeaderLenV1) - 64
+		if frameBudget < rawLimit {
+			rawLimit = frameBudget
+		}
+	}
+	var maxSection int
+	if rawLimit > uint64(math.MaxInt) {
+		maxSection = math.MaxInt
+	} else {
+		maxSection = int(rawLimit)
+	}
+	tokenReserve := lenPrefixedEncodedLen(len(w.multiGroup.ResumeToken().EncodeBytes())) + 64
+	budget := maxSection - tokenReserve
+	if budget < 0 {
+		budget = 0
+	}
 	var events []iwire.WatchEventPayload
 	usedBytes := 0
 	deferred := false
