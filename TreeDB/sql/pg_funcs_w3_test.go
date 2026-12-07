@@ -2051,3 +2051,48 @@ func TestPGWave3_CodexRound28Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound30Regressions(t *testing.T) {
+	// Codex P2 #4825565190: clamp floating-point width_bucket ratio before int64 conversion
+	// so large count (e.g. math.MaxInt64) does not overflow int64 to MinInt64 and clamp to 1.
+	arena := query.NewByteArena(0)
+	meta := query.RowMeta{}
+
+	cases := []struct {
+		name     string
+		op, b1   float64
+		b2       float64
+		count    int64
+		wantBuck int64
+	}{
+		{"asc_max_int64_near_upper", 1.0, -1e20, 2.0, math.MaxInt64, math.MaxInt64},
+		{"desc_max_int64_near_lower", -1.0, 1e20, -2.0, math.MaxInt64, math.MaxInt64},
+		{"asc_max_int64_midpoint", 0.0, -1e20, 1e20, math.MaxInt64, (math.MaxInt64 / 2) + 2},
+		{"desc_max_int64_midpoint", 0.0, 1e20, -1e20, math.MaxInt64, (math.MaxInt64 / 2) + 2},
+		{"asc_max_int64_near_lower", -1e20 + 1.0, -1e20, 2.0, math.MaxInt64, 1},
+		{"desc_max_int64_near_upper", 1e20 - 1.0, 1e20, -2.0, math.MaxInt64, 1},
+	}
+	for _, tc := range cases {
+		ce, err := query.CompileExpr(
+			query.Call("WIDTH_BUCKET",
+				query.Lit(query.Float64Value(tc.op)),
+				query.Lit(query.Float64Value(tc.b1)),
+				query.Lit(query.Float64Value(tc.b2)),
+				query.Lit(query.Int64Value(tc.count)),
+			),
+			nil,
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("%s: CompileExpr: %v", tc.name, err)
+		}
+		arena.Reset()
+		got, err := ce.Eval(nil, meta, arena, query.NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if got.Kind != query.KindInt64 || got.I64 != tc.wantBuck {
+			t.Fatalf("%s = (%v, %d), want %d", tc.name, got.Kind, got.I64, tc.wantBuck)
+		}
+	}
+}

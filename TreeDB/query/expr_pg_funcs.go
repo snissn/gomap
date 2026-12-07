@@ -1343,7 +1343,6 @@ func evalWidthBucketUint64(op, b1, b2 uint64, count int64) (Value, error) {
 func widthBucketFloatRatio(op, b1, b2 float64, count int64) int64 {
 	num := op - b1
 	den := b2 - b1
-	var ratio float64
 	if math.IsInf(den, 0) || math.IsInf(num, 0) {
 		// Exact fallback via big.Float when b2 - b1 overflows float64 (e.g. -1e308..1e308).
 		bfOp := new(big.Float).SetPrec(128).SetFloat64(op)
@@ -1362,15 +1361,7 @@ func widthBucketFloatRatio(op, b1, b2 float64, count int64) int64 {
 		}
 		return b + 1
 	}
-	ratio = (num / den) * float64(count)
-	b := int64(math.Floor(ratio)) + 1
-	if b < 1 {
-		return 1
-	}
-	if b > count {
-		return count
-	}
-	return b
+	return widthBucketFloatScaled(num, den, count)
 }
 
 func widthBucketFloatRatioDesc(op, b1, b2 float64, count int64) int64 {
@@ -1393,15 +1384,31 @@ func widthBucketFloatRatioDesc(op, b1, b2 float64, count int64) int64 {
 		}
 		return b + 1
 	}
-	ratio := (num / den) * float64(count)
-	b := int64(math.Floor(ratio)) + 1
-	if b < 1 {
+	return widthBucketFloatScaled(num, den, count)
+}
+
+func widthBucketFloatScaled(num, den float64, count int64) int64 {
+	frac := num / den
+	if frac <= 0 || math.IsNaN(frac) {
 		return 1
 	}
-	if b > count {
+	if frac >= 1 {
 		return count
 	}
-	return b
+	prod := math.Floor(frac * float64(count))
+	// Guard before converting float64 to int64: float64(math.MaxInt64) rounds up
+	// to 2^63 (9223372036854775808.0), which would overflow int64(prod) to MinInt64.
+	if prod >= float64(count) || prod >= 9223372036854775808.0 {
+		return count
+	}
+	if prod < 0 {
+		return 1
+	}
+	b := int64(prod)
+	if b >= count {
+		return count
+	}
+	return b + 1
 }
 
 // ---------------------------------------------------------------------------
