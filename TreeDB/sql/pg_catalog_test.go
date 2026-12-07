@@ -299,4 +299,13 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	if len(unaliasedCols) != 2 || unaliasedCols[0] != "col0" || unaliasedCols[1] != "count(*)" {
 		t.Fatalf("unaliased_v columns = %v, want [col0 count(*)]", unaliasedCols)
 	}
+
+	// (j) View over a built-in virtual catalog exposes all catalog columns without recursion.
+	if _, err := db.Exec(`CREATE VIEW cat_v AS SELECT * FROM pg_catalog.pg_type`); err != nil {
+		t.Fatalf("CREATE VIEW cat_v: %v", err)
+	}
+	var catVNatts int64
+	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'cat_v' AND relkind = 'v'`).Scan(&catVNatts); err != nil || catVNatts != 10 {
+		t.Fatalf("cat_v relnatts = (%d, %v), want (10, nil)", catVNatts, err)
+	}
 }

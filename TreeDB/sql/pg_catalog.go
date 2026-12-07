@@ -332,7 +332,7 @@ func typedColumnTypeToCatalogMeta(t collections.ColumnStoreValueType) (oid int64
 		return 21, 2, "smallint", "int2"
 	case collections.ColumnStoreValueInt32:
 		return 23, 4, "integer", "int4"
-	case collections.ColumnStoreValueInt64, collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16:
+	case collections.ColumnStoreValueInt64, collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16, collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64:
 		return 20, 8, "bigint", "int8"
 	case collections.ColumnStoreValueFloat32:
 		return 700, 4, "real", "float4"
@@ -340,6 +340,10 @@ func typedColumnTypeToCatalogMeta(t collections.ColumnStoreValueType) (oid int64
 		return 701, 8, "double precision", "float8"
 	case collections.ColumnStoreValueBool:
 		return 16, 1, "boolean", "bool"
+	case collections.ColumnStoreValueBytes:
+		return 17, -1, "bytea", "bytea"
+	case collections.ColumnStoreValueFloat32Vector:
+		return 1021, -1, "ARRAY", "_float4"
 	case collections.ColumnStoreValueString:
 		return 25, -1, "text", "text"
 	default:
@@ -407,14 +411,80 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 	}
 }
 
-func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, depth int) []catalogColumnInfo {
-	if mgr == nil || relName == "" || depth > 8 {
+func virtualCatalogColumnDefs(canon string) []catalogColumnInfo {
+	int8Col := func(name string) catalogColumnInfo {
+		return catalogColumnInfo{name: name, oid: 20, typlen: 8, notNull: true, dataType: "bigint", udtName: "int8"}
+	}
+	float8Col := func(name string) catalogColumnInfo {
+		return catalogColumnInfo{name: name, oid: 701, typlen: 8, notNull: true, dataType: "double precision", udtName: "float8"}
+	}
+	boolCol := func(name string) catalogColumnInfo {
+		return catalogColumnInfo{name: name, oid: 16, typlen: 1, notNull: true, dataType: "boolean", udtName: "bool"}
+	}
+	textCol := func(name string, notNull bool) catalogColumnInfo {
+		return catalogColumnInfo{name: name, oid: 25, typlen: -1, notNull: notNull, dataType: "text", udtName: "text"}
+	}
+	switch canon {
+	case "pg_catalog.pg_namespace":
+		return []catalogColumnInfo{int8Col("oid"), textCol("nspname", true), int8Col("nspowner")}
+	case "pg_catalog.pg_type":
+		return []catalogColumnInfo{
+			int8Col("oid"), textCol("typname", true), int8Col("typnamespace"), int8Col("typlen"),
+			textCol("typtype", true), textCol("typcategory", true), int8Col("typelem"),
+			int8Col("typarray"), int8Col("typbasetype"), boolCol("typnotnull"),
+		}
+	case "pg_catalog.pg_class":
+		return []catalogColumnInfo{
+			int8Col("oid"), textCol("relname", true), int8Col("relnamespace"), textCol("relkind", true),
+			textCol("relpersistence", true), boolCol("relhasindex"), int8Col("relnatts"),
+			float8Col("reltuples"), int8Col("relpages"),
+		}
+	case "pg_catalog.pg_attribute":
+		return []catalogColumnInfo{
+			int8Col("attrelid"), textCol("attname", true), int8Col("atttypid"), int8Col("attlen"),
+			int8Col("attnum"), boolCol("attnotnull"), boolCol("atthasdef"), boolCol("attisdropped"),
+		}
+	case "pg_catalog.pg_index":
+		return []catalogColumnInfo{
+			int8Col("indexrelid"), int8Col("indrelid"), int8Col("indnatts"),
+			boolCol("indisunique"), boolCol("indisprimary"), boolCol("indisvalid"),
+		}
+	case "information_schema.tables":
+		return []catalogColumnInfo{
+			textCol("table_catalog", true), textCol("table_schema", true),
+			textCol("table_name", true), textCol("table_type", true),
+		}
+	case "information_schema.columns":
+		return []catalogColumnInfo{
+			textCol("table_catalog", true), textCol("table_schema", true), textCol("table_name", true),
+			textCol("column_name", true), int8Col("ordinal_position"), textCol("column_default", false),
+			textCol("is_nullable", true), textCol("data_type", true), textCol("udt_name", true),
+		}
+	case "information_schema.schemata":
+		return []catalogColumnInfo{
+			textCol("catalog_name", true), textCol("schema_name", true), textCol("schema_owner", true),
+		}
+	default:
 		return nil
 	}
-	if col, err := mgr.OpenCollection(relName); err == nil {
-		return catalogColumnsForMeta(col.Meta())
+}
+
+func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, depth int) []catalogColumnInfo {
+	if relName == "" || depth > 8 {
+		return nil
 	}
-	return catalogColumnsForView(ctx, mgr, relName, depth+1)
+	if mgr != nil {
+		if col, err := mgr.OpenCollection(relName); err == nil {
+			return catalogColumnsForMeta(col.Meta())
+		}
+		if cols := catalogColumnsForView(ctx, mgr, relName, depth+1); len(cols) > 0 {
+			return cols
+		}
+	}
+	if canon := normalizeVirtualCatalogName(relName); canon != "" {
+		return virtualCatalogColumnDefs(canon)
+	}
+	return nil
 }
 
 func catalogMetaForPGTypeName(typeName string) catalogColumnInfo {
