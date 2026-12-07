@@ -561,10 +561,10 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	defer unlock()
-	return execCreateTableWithCreatedLocked(ctx, mgr, stmt, tempOwnerOut, createdOut)
+	return execCreateTableWithCreatedLocked(ctx, mgr, stmt, tempOwnerOut, createdOut, false)
 }
 
-func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool) error {
+func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
 		return err
 	} else if isView {
@@ -1034,7 +1034,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
-	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil {
+	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil && !allowDocDeclaredID {
 		return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 	}
 	if cfg.RowSchema == nil && engine != collections.EngineDocument && len(stmt.Columns) > 0 {
@@ -1238,17 +1238,6 @@ func execCreateTableAsSelect(
 	} else if needsBSON {
 		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
 	}
-	if createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") {
-		// Document collections manage _id implicitly and reject _id in declared columns.
-		filtered := make([]ColumnDef, 0, len(createStmt.Columns))
-		for _, c := range createStmt.Columns {
-			if c.Name != "_id" {
-				filtered = append(filtered, c)
-			}
-		}
-		createStmt.Columns = filtered
-	}
-
 	// Serialize destination creation, population, and failure rollback under a
 	// single exclusive table lock so concurrent DDL cannot drop/replace the
 	// table between creation and rollback.
@@ -1259,7 +1248,7 @@ func execCreateTableAsSelect(
 	defer unlock()
 
 	var created bool
-	if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, tempOwnerOut, &created); err != nil {
+	if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, tempOwnerOut, &created, true); err != nil {
 		return 0, err
 	}
 	if !created {
@@ -1617,163 +1606,203 @@ func validateSelectForWithNoData(
 			}
 		}
 	}
-	return validateSelectExprsStatic(sel)
+	return validateSelectExprsStatic(ctx, mgr, sel, nil, nil)
 }
 
-func validateSelectExprsStatic(sel *SelectStmt) error {
+func validateSelectExprsStatic(ctx context.Context, mgr *collections.CollectionManager, sel *SelectStmt, outerCTEs map[string]bool, seenViews map[string]bool) error {
 	if sel == nil {
 		return nil
 	}
+	localCTEs := make(map[string]bool, len(outerCTEs)+len(sel.With))
+	for k, v := range outerCTEs {
+		localCTEs[k] = v
+	}
 	for _, cte := range sel.With {
 		if cte != nil {
-			if err := validateSelectExprsStatic(cte.Query); err != nil {
+			if err := validateSelectExprsStatic(ctx, mgr, cte.Query, localCTEs, seenViews); err != nil {
 				return err
+			}
+			if cte.Name != "" {
+				localCTEs[cte.Name] = true
 			}
 		}
 	}
-	if sel.From.Subquery != nil {
-		if err := validateSelectExprsStatic(sel.From.Subquery); err != nil {
+	checkRel := func(name string, sub *SelectStmt) error {
+		if sub != nil {
+			return validateSelectExprsStatic(ctx, mgr, sub, localCTEs, seenViews)
+		}
+		if name == "" || localCTEs[name] || isVirtualCatalogTable(name) {
+			return nil
+		}
+		if _, err := mgr.OpenCollection(name); err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				if viewSQL, isView, vErr := lookupView(ctx, mgr, name); vErr == nil && isView {
+					if seenViews[name] {
+						return fmt.Errorf("%w: cyclic view reference %q", ErrUnsupportedSQL, name)
+					}
+					nextSeen := make(map[string]bool, len(seenViews)+1)
+					for k, v := range seenViews {
+						nextSeen[k] = v
+					}
+					nextSeen[name] = true
+					vStmt, pErr := Parse(viewSQL)
+					if pErr != nil {
+						return pErr
+					}
+					if vSel, ok := vStmt.(*SelectStmt); ok {
+						return validateSelectExprsStatic(ctx, mgr, vSel, nil, nextSeen)
+					}
+					return nil
+				}
+			}
 			return err
 		}
+		return nil
 	}
-	if sel.Join != nil && sel.Join.Subquery != nil {
-		if err := validateSelectExprsStatic(sel.Join.Subquery); err != nil {
+	if err := checkRel(sel.From.Name, sel.From.Subquery); err != nil {
+		return err
+	}
+	if sel.Join != nil {
+		if err := checkRel(sel.Join.Table, sel.Join.Subquery); err != nil {
 			return err
 		}
 	}
 	for _, j := range sel.ExtraJoins {
-		if j != nil && j.Subquery != nil {
-			if err := validateSelectExprsStatic(j.Subquery); err != nil {
+		if j != nil {
+			if err := checkRel(j.Table, j.Subquery); err != nil {
 				return err
 			}
 		}
 	}
 	for _, item := range sel.Select {
 		if !item.Star {
-			if err := validateExprStatic(item.Expr); err != nil {
+			if err := validateExprStatic(ctx, mgr, item.Expr, localCTEs, seenViews); err != nil {
 				return err
 			}
 		}
 	}
-	if err := validateExprStatic(sel.Where); err != nil {
+	if err := validateExprStatic(ctx, mgr, sel.Where, localCTEs, seenViews); err != nil {
 		return err
 	}
 	for _, g := range sel.GroupBy {
-		if err := validateExprStatic(g); err != nil {
+		if err := validateExprStatic(ctx, mgr, g, localCTEs, seenViews); err != nil {
 			return err
 		}
 	}
-	if err := validateExprStatic(sel.Having); err != nil {
+	if err := validateExprStatic(ctx, mgr, sel.Having, localCTEs, seenViews); err != nil {
 		return err
 	}
 	for _, ob := range sel.OrderBy {
-		if err := validateExprStatic(ob.Expr); err != nil {
+		if err := validateExprStatic(ctx, mgr, ob.Expr, localCTEs, seenViews); err != nil {
 			return err
 		}
 	}
-	if err := validateExprStatic(sel.Limit); err != nil {
+	if err := validateExprStatic(ctx, mgr, sel.Limit, localCTEs, seenViews); err != nil {
 		return err
 	}
-	return validateExprStatic(sel.Offset)
+	if err := validateExprStatic(ctx, mgr, sel.Offset, localCTEs, seenViews); err != nil {
+		return err
+	}
+	return nil
 }
 
-func validateExprStatic(e Expr) error {
+func validateExprStatic(ctx context.Context, mgr *collections.CollectionManager, e Expr, ctes map[string]bool, seenViews map[string]bool) error {
 	if e == nil {
 		return nil
 	}
 	switch n := e.(type) {
 	case *BinaryExpr:
-		if err := validateExprStatic(n.Left); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Left, ctes, seenViews); err != nil {
 			return err
 		}
-		return validateExprStatic(n.Right)
+		return validateExprStatic(ctx, mgr, n.Right, ctes, seenViews)
 	case *UnaryExpr:
-		return validateExprStatic(n.Child)
+		return validateExprStatic(ctx, mgr, n.Child, ctes, seenViews)
 	case *InExpr:
-		if err := validateExprStatic(n.Child); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Child, ctes, seenViews); err != nil {
 			return err
 		}
 		for _, item := range n.List {
-			if err := validateExprStatic(item); err != nil {
+			if err := validateExprStatic(ctx, mgr, item, ctes, seenViews); err != nil {
 				return err
 			}
 		}
 	case *BetweenExpr:
-		if err := validateExprStatic(n.Child); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Child, ctes, seenViews); err != nil {
 			return err
 		}
-		if err := validateExprStatic(n.Low); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Low, ctes, seenViews); err != nil {
 			return err
 		}
-		return validateExprStatic(n.High)
+		return validateExprStatic(ctx, mgr, n.High, ctes, seenViews)
 	case *LikeExpr:
-		if err := validateExprStatic(n.Child); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Child, ctes, seenViews); err != nil {
 			return err
 		}
-		return validateExprStatic(n.Pattern)
+		return validateExprStatic(ctx, mgr, n.Pattern, ctes, seenViews)
 	case *JSONPathExpr:
-		return validateExprStatic(n.Target)
+		return validateExprStatic(ctx, mgr, n.Target, ctes, seenViews)
 	case *CastExpr:
 		if _, err := normalizeCastTargetType(n.TargetType); err != nil {
 			return err
 		}
-		return validateExprStatic(n.Expr)
+		return validateExprStatic(ctx, mgr, n.Expr, ctes, seenViews)
 	case *ArrayExpr:
 		for _, elem := range n.Elements {
-			if err := validateExprStatic(elem); err != nil {
+			if err := validateExprStatic(ctx, mgr, elem, ctes, seenViews); err != nil {
 				return err
 			}
 		}
 	case *SubscriptExpr:
-		if err := validateExprStatic(n.Target); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Target, ctes, seenViews); err != nil {
 			return err
 		}
-		return validateExprStatic(n.Index)
+		return validateExprStatic(ctx, mgr, n.Index, ctes, seenViews)
 	case *CaseExpr:
-		if err := validateExprStatic(n.Operand); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Operand, ctes, seenViews); err != nil {
 			return err
 		}
 		for _, w := range n.Whens {
-			if err := validateExprStatic(w.Cond); err != nil {
+			if err := validateExprStatic(ctx, mgr, w.Cond, ctes, seenViews); err != nil {
 				return err
 			}
-			if err := validateExprStatic(w.Result); err != nil {
+			if err := validateExprStatic(ctx, mgr, w.Result, ctes, seenViews); err != nil {
 				return err
 			}
 		}
-		return validateExprStatic(n.Else)
+		return validateExprStatic(ctx, mgr, n.Else, ctes, seenViews)
 	case *SubqueryExpr:
-		return validateSelectExprsStatic(n.Query)
+		return validateSelectExprsStatic(ctx, mgr, n.Query, ctes, seenViews)
 	case *InSubqueryExpr:
-		if err := validateExprStatic(n.Child); err != nil {
+		if err := validateExprStatic(ctx, mgr, n.Child, ctes, seenViews); err != nil {
 			return err
 		}
-		return validateSelectExprsStatic(n.Query)
+		return validateSelectExprsStatic(ctx, mgr, n.Query, ctes, seenViews)
 	case *ExistsExpr:
-		return validateSelectExprsStatic(n.Query)
+		return validateSelectExprsStatic(ctx, mgr, n.Query, ctes, seenViews)
 	case *WindowExpr:
 		if n.Func != nil {
 			for _, a := range n.Func.Args {
-				if err := validateExprStatic(a); err != nil {
+				if err := validateExprStatic(ctx, mgr, a, ctes, seenViews); err != nil {
 					return err
 				}
 			}
 		}
 		if n.Over != nil {
 			for _, p := range n.Over.PartitionBy {
-				if err := validateExprStatic(p); err != nil {
+				if err := validateExprStatic(ctx, mgr, p, ctes, seenViews); err != nil {
 					return err
 				}
 			}
 			for _, o := range n.Over.OrderBy {
-				if err := validateExprStatic(o.Expr); err != nil {
+				if err := validateExprStatic(ctx, mgr, o.Expr, ctes, seenViews); err != nil {
 					return err
 				}
 			}
 		}
 	case *FuncExpr:
 		for _, a := range n.Args {
-			if err := validateExprStatic(a); err != nil {
+			if err := validateExprStatic(ctx, mgr, a, ctes, seenViews); err != nil {
 				return err
 			}
 		}
@@ -2006,6 +2035,19 @@ func inferCTASProjectionSchema(
 		}
 		if err := resolveTableRef(j.Table, j.Subquery, j.Alias); err != nil {
 			return nil, nil, err
+		}
+	}
+	if sel.Unnest != nil {
+		uCol := sel.Unnest.Alias
+		if uCol == "" {
+			uCol = sel.Unnest.Path
+		}
+		uType := ctasTypeMixed
+		if sourceTypes[ctasBSONSourceKey] != "" || sourceTypes[sel.Unnest.Path] == ctasTypeByteaArray {
+			uType = ctasTypeByteaArray
+		}
+		if uCol != "" {
+			addSource("", "", ctasSourceSchema{cols: []string{uCol}, types: []string{uType}})
 		}
 	}
 

@@ -1585,4 +1585,37 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("star_win_cp = (%d, %d), want (42, 1)", n, rn)
 		}
 	})
+
+	t.Run("round33_codex_regressions", func(t *testing.T) {
+		// 4825516525: UNNEST output column included in CTAS star expansion WITH NO DATA.
+		if _, err := db.Exec(`CREATE TABLE unnest_star_src (arr JSON)`); err != nil {
+			t.Fatalf("CREATE TABLE unnest_star_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO unnest_star_src (arr) VALUES (ARRAY[10]), (ARRAY[20])`); err != nil {
+			t.Fatalf("INSERT unnest_star_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE unnest_star_cp AS SELECT *, ROW_NUMBER() OVER () AS rn FROM unnest_star_src CROSS JOIN UNNEST(arr) AS elem WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS UNNEST star WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO unnest_star_cp SELECT *, ROW_NUMBER() OVER () AS rn FROM unnest_star_src CROSS JOIN UNNEST(arr) AS elem`); err != nil {
+			t.Fatalf("INSERT UNNEST star: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM unnest_star_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT unnest_star_cp: %v", err)
+		}
+		if cnt != 2 {
+			t.Fatalf("unnest_star_cp count = %d, want 2", cnt)
+		}
+
+		// 4825516539: nested EXISTS / IN referencing a missing relation rejected in WITH NO DATA.
+		for _, q := range []string{
+			`CREATE TABLE miss_exists_cp AS SELECT EXISTS(SELECT 1 FROM no_such_rel_xyz) AS x WITH NO DATA`,
+			`CREATE TABLE miss_in_cp AS SELECT 1 IN (SELECT 1 FROM no_such_rel_xyz) AS x WITH NO DATA`,
+		} {
+			if _, err := db.Exec(q); err == nil {
+				t.Fatalf("expected error for missing nested relation in WITH NO DATA: %s", q)
+			}
+		}
+	})
 }
