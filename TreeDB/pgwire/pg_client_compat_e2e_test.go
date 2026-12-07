@@ -339,6 +339,33 @@ func TestPGWire_ClientAndORMCompatE2E(t *testing.T) {
 		cli.writeClose('S', "pgx_vis")
 		cli.writeSync()
 		_ = cli.readUntilReady(t)
+
+		// Uncast current_schemas(true) must advertise OIDNameArray (1003) and encode
+		// PG text array "{pg_catalog,public}" and PG binary name[] wire format.
+		schemasText := cli.simpleQuery(`SELECT current_schemas(true)`)
+		if schemasText.err != nil || len(schemasText.cols) != 1 || schemasText.cols[0].OID != OIDNameArray {
+			t.Fatalf("current_schemas(true) RowDescription = (%+v, err=%v), want OIDNameArray (%d)", schemasText.cols, schemasText.err, OIDNameArray)
+		}
+		if len(schemasText.rows) != 1 || string(schemasText.rows[0][0]) != "{pg_catalog,public}" {
+			t.Fatalf("current_schemas(true) text = %q, want {pg_catalog,public}", schemasText.rows)
+		}
+		cli.writeParse("pgx_schemas", `SELECT current_schemas(true)`, nil)
+		cli.writeDescribe('S', "pgx_schemas")
+		cli.writeBind("", "pgx_schemas", nil, nil, []int16{FormatBinary})
+		cli.writeExecute("", 0)
+		cli.writeSync()
+		schemasBin := cli.readUntilReady(t)
+		if schemasBin.err != nil || len(schemasBin.cols) != 1 || schemasBin.cols[0].OID != OIDNameArray || len(schemasBin.rows) != 1 {
+			t.Fatalf("binary current_schemas(true) = (cols=%+v, rows=%x, err=%v)", schemasBin.cols, schemasBin.rows, schemasBin.err)
+		}
+		rawBin := schemasBin.rows[0][0]
+		wantBin := appendPGNameArrayBinary(nil, []string{"pg_catalog", "public"})
+		if string(rawBin) != string(wantBin) {
+			t.Fatalf("binary current_schemas(true) = %x, want %x", rawBin, wantBin)
+		}
+		cli.writeClose('S', "pgx_schemas")
+		cli.writeSync()
+		_ = cli.readUntilReady(t)
 	})
 
 	t.Run("orm_transactional_workflow", func(t *testing.T) {
