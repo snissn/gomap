@@ -17,8 +17,9 @@ import (
 )
 
 type uniqueIndexTarget struct {
-	name   string
-	fields []string
+	name    string
+	fields  []string
+	partial bool
 }
 
 type onConflictTarget struct {
@@ -73,8 +74,9 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 		}
 		if fields := indexDefinitionFields(idx); len(fields) > 0 {
 			allUnique = append(allUnique, uniqueIndexTarget{
-				name:   idx.Name,
-				fields: fields,
+				name:    idx.Name,
+				fields:  fields,
+				partial: idx.PartialFilter != nil,
 			})
 		}
 	}
@@ -102,10 +104,17 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 			}
 		}
 	}
+	var matchedNames []string
 	for _, ui := range allUnique {
-		if sameColumnSetFold(oc.TargetColumns, ui.fields) {
-			return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
+		if ui.partial {
+			continue
 		}
+		if sameColumnSetFold(oc.TargetColumns, ui.fields) {
+			matchedNames = append(matchedNames, ui.name)
+		}
+	}
+	if len(matchedNames) > 0 {
+		return onConflictTarget{uniqueIndexNames: matchedNames}, nil
 	}
 	return onConflictTarget{}, fmt.Errorf("%w: (%s)", ErrInvalidOnConflictTarget, strings.Join(oc.TargetColumns, ", "))
 }
@@ -468,6 +477,7 @@ func execInsertOnConflictInTxWithTarget(
 				}
 				updatedRow[cIdx] = rv
 			}
+			initialExistingRow := append([]collections.RowValue(nil), updatedRow...)
 			for aIdx, assign := range stmt.OnConflict.Assignments {
 				colIdx := -1
 				for cIdx, colDef := range schema.Columns {
@@ -481,8 +491,19 @@ func execInsertOnConflictInTxWithTarget(
 					return 0, target, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
 				}
 				colDef := schema.Columns[colIdx]
-				val := evaluatedVals[aIdx]
-				rv, rErr := evalExprToRowValue(&LiteralExpr{Val: val}, nil, colDef)
+				var (
+					rv   collections.RowValue
+					rErr error
+				)
+				if colDef.Type == collections.RowColJSON {
+					if copied, ok := copyDirectJSONRowValue(assign.Value, stmt.Table, schema, initialExistingRow, rowValues[i]); ok {
+						rv = copied
+					} else {
+						rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
+					}
+				} else {
+					rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
+				}
 				if rErr != nil {
 					rollbackStmt()
 					return 0, target, rErr
@@ -510,13 +531,20 @@ func execInsertOnConflictInTxWithTarget(
 				replRawJSON = encRawJSONs[0]
 			}
 		} else {
-			ops := make([]compiledUpdateOp, len(stmt.OnConflict.Assignments))
+			ops := make([]compiledUpdateOp, 0, len(stmt.OnConflict.Assignments))
 			for aIdx, assign := range stmt.OnConflict.Assignments {
-				ops[aIdx] = compiledUpdateOp{
+				if strings.EqualFold(assign.Column, "_id") {
+					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
+						rollbackStmt()
+						return 0, target, fmt.Errorf("%w: updating _id in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL)
+					}
+					continue
+				}
+				ops = append(ops, compiledUpdateOp{
 					Path: assign.Column,
 					Kind: updateOpSet,
 					Val:  evaluatedVals[aIdx],
-				}
+				})
 			}
 			var patchedJSON []byte
 			var pErr error
@@ -543,8 +571,12 @@ func execInsertOnConflictInTxWithTarget(
 			hadPrevRaw:  hasStagedRaw,
 			prevRawJSON: stagedRaw,
 		})
-		if format == collections.DocumentFormatTemplateV1 && len(replRawJSON) > 0 {
-			setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
+		if format == collections.DocumentFormatTemplateV1 {
+			if len(replRawJSON) > 0 {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, conflictID, replRawJSON)
+			} else {
+				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
+			}
 		}
 		affectedIDs[string(conflictID)] = struct{}{}
 		affected++
@@ -781,17 +813,15 @@ func normalizeOnConflictExpr(e Expr, table string) Expr {
 			if strings.EqualFold(n.Parts[0], "excluded") {
 				parts := make([]string, len(n.Parts))
 				parts[0] = "excluded"
-				for i := 1; i < len(n.Parts); i++ {
-					parts[i] = strings.ToLower(n.Parts[i])
-				}
+				parts[1] = strings.ToLower(n.Parts[1])
+				copy(parts[2:], n.Parts[2:])
 				return &IdentExpr{Parts: parts}
 			}
 			if strings.EqualFold(n.Parts[0], table) {
 				parts := make([]string, len(n.Parts))
 				parts[0] = lowerTable
-				for i := 1; i < len(n.Parts); i++ {
-					parts[i] = strings.ToLower(n.Parts[i])
-				}
+				parts[1] = strings.ToLower(n.Parts[1])
+				copy(parts[2:], n.Parts[2:])
 				return &IdentExpr{Parts: parts}
 			}
 		} else if len(n.Parts) == 1 {
@@ -856,7 +886,50 @@ func normalizeOnConflictExpr(e Expr, table string) Expr {
 		copied := *n
 		copied.Target = normalizeOnConflictExpr(n.Target, table)
 		return &copied
+	case *ArrayExpr:
+		copied := *n
+		copied.Elements = make([]Expr, len(n.Elements))
+		for i, elem := range n.Elements {
+			copied.Elements[i] = normalizeOnConflictExpr(elem, table)
+		}
+		return &copied
+	case *SubscriptExpr:
+		copied := *n
+		copied.Target = normalizeOnConflictExpr(n.Target, table)
+		copied.Index = normalizeOnConflictExpr(n.Index, table)
+		return &copied
 	default:
 		return e
 	}
+}
+
+func copyDirectJSONRowValue(expr Expr, table string, schema *collections.RowSchema, existingRow, excludedRow []collections.RowValue) (collections.RowValue, bool) {
+	id, ok := expr.(*IdentExpr)
+	if !ok || len(id.Parts) == 0 || len(id.Parts) > 2 {
+		return collections.RowValue{}, false
+	}
+	var (
+		srcRow  []collections.RowValue
+		colName string
+	)
+	if len(id.Parts) == 2 {
+		if strings.EqualFold(id.Parts[0], "excluded") {
+			srcRow = excludedRow
+			colName = id.Parts[1]
+		} else if strings.EqualFold(id.Parts[0], table) {
+			srcRow = existingRow
+			colName = id.Parts[1]
+		} else {
+			return collections.RowValue{}, false
+		}
+	} else {
+		srcRow = existingRow
+		colName = id.Parts[0]
+	}
+	for i, c := range schema.Columns {
+		if c.Type == collections.RowColJSON && strings.EqualFold(c.Name, colName) && i < len(srcRow) {
+			return srcRow[i], true
+		}
+	}
+	return collections.RowValue{}, false
 }

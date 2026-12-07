@@ -426,4 +426,46 @@ func TestSQL_OnConflictPreservesByteaRowAndDottedUniqueAndConcurrentUnique(t *te
 	if n, _ := res.RowsAffected(); n != 1 {
 		t.Fatalf("row typed NULL RowsAffected=%d, want 1", n)
 	}
+
+	// 11. RowColJSON preserves JSON string scalars via EXCLUDED.obj without re-parsing.
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, v, obj) VALUES ('t1', 20, '"hello"') ON CONFLICT (id) DO UPDATE SET obj = EXCLUDED.obj`); err != nil {
+		t.Fatalf("DO UPDATE JSON string EXCLUDED.obj: %v", err)
+	}
+	var gotJSONStr string
+	if err := db.QueryRowContext(ctx, `SELECT obj FROM typed_u WHERE id = 't1'`).Scan(&gotJSONStr); err != nil || gotJSONStr != "hello" {
+		t.Fatalf("after JSON string EXCLUDED.obj: got=%q err=%v, want hello", gotJSONStr, err)
+	}
+
+	// 12. Schemaless DO UPDATE rejects changing _id with ErrUnsupportedSQL.
+	if _, err := db.ExecContext(ctx, `INSERT INTO comp_u (_id, a, b, v) VALUES ('c1', 'x', 'y', 1) ON CONFLICT (_id) DO UPDATE SET _id = 'other'`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("schemaless SET _id expected ErrUnsupportedSQL, got %v", err)
+	}
+
+	// 13. Schemaless template-v1 sequential DO UPDATEs in one tx do not read stale stagedTemplateJSON.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tv1_u WITH (document_format = 'template-v1')`); err != nil {
+		t.Fatalf("CREATE TABLE tv1_u: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx tv1_u: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_u (_id, v) VALUES ('1', 1)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tv1_u insert 1: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_u (_id, v) VALUES ('1', 2) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tv1_u upsert 1: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tv1_u (_id, v) VALUES ('1', 3) ON CONFLICT (_id) DO UPDATE SET v = tv1_u.v + EXCLUDED.v`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tv1_u upsert 2: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tv1_u commit: %v", err)
+	}
+	var tv1V int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM tv1_u WHERE _id = '1'`).Scan(&tv1V); err != nil || tv1V != 5 {
+		t.Fatalf("tv1_u after 2 sequential tx upserts: v=%d err=%v, want 5", tv1V, err)
+	}
 }
