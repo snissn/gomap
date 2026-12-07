@@ -1431,6 +1431,7 @@ func executeSelectInTx(
 
 	sc := &selectCompiler{
 		col:          col,
+		databaseName: DatabaseNameFromContext(ctx),
 		meta:         col.Meta(),
 		stmt:         sel,
 		params:       params,

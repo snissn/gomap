@@ -151,11 +151,12 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		}
 	}
 	return &memTable{
-		columns:     t.columns,
-		hidden:      t.hidden,
-		colIndex:    idx,
-		rootAliases: roots,
-		rows:        t.rows,
+		columns:      t.columns,
+		hidden:       t.hidden,
+		colIndex:     idx,
+		rootAliases:  roots,
+		databaseName: t.databaseName,
+		rows:         t.rows,
 	}
 }
 
@@ -4104,12 +4105,14 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	extCols := make([]string, baseCols+len(liftedNames))
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
 	var extRoots map[string]bool
+	var extDBName string
 	if tbl != nil {
 		copy(extCols, tbl.columns)
 		for k, v := range tbl.colIndex {
 			extIdx[k] = v
 		}
 		extRoots = tbl.rootAliases
+		extDBName = tbl.databaseName
 	}
 	for i, name := range liftedNames {
 		slot := baseCols + i
@@ -4117,9 +4120,10 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		extIdx[name] = slot
 	}
 	extTbl := &memTable{
-		columns:     extCols,
-		colIndex:    extIdx,
-		rootAliases: extRoots,
+		columns:      extCols,
+		colIndex:     extIdx,
+		rootAliases:  extRoots,
+		databaseName: extDBName,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {

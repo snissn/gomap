@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
@@ -672,5 +673,67 @@ func TestPGScalarFuncs_CodexRound4Regressions(t *testing.T) {
 	}
 	if cs1 != "public" || cs2 != "public" || cu != "postgres" || su != "postgres" {
 		t.Fatalf("bare current_schema: got (%q, %q, %q, %q), want (public, public, postgres, postgres)", cs1, cs2, cu, su)
+	}
+}
+
+func TestPGScalarFuncs_CodexRound5SessionDBPropagation(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r5_db_t",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create r5_db_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r5_db_t (_id, id, s) VALUES ('k1', 1, 'one')`); err != nil {
+		t.Fatalf("insert r5_db_t: %v", err)
+	}
+
+	ctx := tdbsql.WithDatabaseName(context.Background(), "customdb")
+
+	// 1. P2 4819612211: Lifted custom expression with IN subquery preserves session database.
+	var joined string
+	if err := db.QueryRowContext(ctx, `SELECT concat(current_database(), 1 IN (SELECT id FROM r5_db_t))`).Scan(&joined); err != nil {
+		t.Fatalf("lifted concat(current_database(), IN subquery): %v", err)
+	}
+	if joined != "customdbtrue" {
+		t.Fatalf("lifted concat(current_database(), IN subquery): got %q, want customdbtrue", joined)
+	}
+
+	// 2. P2 4819612207: Transactional SELECT and DML preserve session database.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var txDB string
+	if err := tx.QueryRowContext(ctx, `SELECT current_database() FROM r5_db_t WHERE id = 1`).Scan(&txDB); err != nil {
+		t.Fatalf("tx SELECT current_database(): %v", err)
+	}
+	if txDB != "customdb" {
+		t.Fatalf("tx SELECT current_database(): got %q, want customdb", txDB)
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM r5_db_t WHERE current_database() = 'postgres'`)
+	if err != nil {
+		t.Fatalf("tx DELETE mismatching current_database(): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("tx DELETE mismatching current_database() affected %d rows, want 0", n)
+	}
+
+	res, err = tx.ExecContext(ctx, `UPDATE r5_db_t SET s = 'two' WHERE current_database() = 'customdb'`)
+	if err != nil {
+		t.Fatalf("tx UPDATE matching current_database(): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("tx UPDATE matching current_database() affected %d rows, want 1", n)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx Commit: %v", err)
 	}
 }
