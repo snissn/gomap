@@ -3,6 +3,7 @@ package mongogateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -171,6 +172,66 @@ func TestClusterBootstrap_ConfigValidation(t *testing.T) {
 				cfg.DatabaseGroups = map[string][]string{
 					"bank": {"shard-a", "shard-missing"},
 				}
+			},
+		},
+		{
+			name: "negative ReaperInterval",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.ReaperInterval = -time.Millisecond
+			},
+		},
+		{
+			name: "negative OrphanAbortAge",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.OrphanAbortAge = -time.Second
+			},
+		},
+		{
+			name: "negative LeaderElectionTimeout",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.LeaderElectionTimeout = -time.Second
+			},
+		},
+		{
+			name: "windows reserved char colon in GroupID",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].GroupID = "shard:1"
+				cfg.Routes = nil
+				cfg.DatabaseGroups = nil
+			},
+		},
+		{
+			name: "windows reserved char pipe in NodeID",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas[0].NodeID = "node|1"
+			},
+		},
+		{
+			name: "control char in GroupID",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].GroupID = "shard\x07a"
+				cfg.Routes = nil
+				cfg.DatabaseGroups = nil
+			},
+		},
+		{
+			name: "trailing dot in NodeID",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas[0].NodeID = "node-1."
+			},
+		},
+		{
+			name: "windows reserved device name CON in GroupID",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].GroupID = "con"
+				cfg.Routes = nil
+				cfg.DatabaseGroups = nil
+			},
+		},
+		{
+			name: "windows reserved device name LPT1.txt in NodeID",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas[0].NodeID = "LPT1.txt"
 			},
 		},
 	}
@@ -577,5 +638,72 @@ func TestClusterBootstrap_RestartDurabilityAndReaperReplay(t *testing.T) {
 		if p.CommittedCount < 1 {
 			t.Fatalf("expected replayed participant %s WAL committed count >= 1, got %+v", p.GroupID, p)
 		}
+	}
+}
+
+func TestClusterBootstrap_CloseForceClosesMetricsServerOnShutdownTimeout(t *testing.T) {
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(inHandler)
+			select {
+			case <-r.Context().Done():
+			case <-releaseHandler:
+			}
+			w.WriteHeader(http.StatusOK)
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/slow")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		reqDone <- reqErr
+	}()
+
+	select {
+	case <-inHandler:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for in-flight HTTP metrics request")
+	}
+
+	cluster := &ClusterBootstrapServer{
+		metricsListener:     ln,
+		metricsServer:       srv,
+		metricsShutdownWait: 25 * time.Millisecond,
+	}
+	closeErr := cluster.Close()
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Close() err = %v, want context.DeadlineExceeded", closeErr)
+	}
+
+	// Verify Close() force-closed the stuck connection rather than leaving the client hung.
+	select {
+	case reqErr := <-reqDone:
+		if reqErr == nil {
+			t.Fatal("expected in-flight HTTP request to fail after force-close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight HTTP request did not unblock after metricsServer force-close")
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("metricsServer.Serve did not exit after Close()")
 	}
 }
