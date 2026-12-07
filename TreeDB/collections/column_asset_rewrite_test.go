@@ -1618,18 +1618,18 @@ func TestColumnAssetRewriteDeletesFirstOfTwoSegmentOwnershipRecords(t *testing.T
 	// producer-owned segments (file 2 and file 3) both have seg/<fileID>
 	// ownership markers in baseRecords; file 2's ref is remapped to file 4
 	// while file 3 retains its live ref.
-	refFile2 := ColumnAssetRef{Namespace: "owned", Generation: 1, PartID: 1, FileID: 2, Offset: 0, Length: 32, Checksum: 1}
-	refFile3 := ColumnAssetRef{Namespace: "owned", Generation: 1, PartID: 2, FileID: 3, Offset: 0, Length: 64, Checksum: 2}
-	refFile4 := ColumnAssetRef{Namespace: "owned", Generation: 1, PartID: 1, FileID: 4, Offset: 0, Length: 32, Checksum: 1}
+	refFile2 := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "owned", Generation: 1, PartID: 1, FileID: 2, Offset: 0, Length: 32, Checksum: 1}
+	refFile3 := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "owned", Generation: 1, PartID: 2, FileID: 3, Offset: 0, Length: 64, Checksum: 2}
+	refFile4 := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "owned", Generation: 1, PartID: 1, FileID: 4, Offset: 0, Length: 32, Checksum: 1}
 
 	makePartRecord := func(ref ColumnAssetRef) columnManifestRecord {
-		raw, err := encodeColumnManifestPartRecord(ColumnManifestPart{
-			Generation: ref.Generation,
-			PartID:     ref.PartID,
-			RowCount:   1,
-			MinID:      []byte("a"),
-			MaxID:      []byte("a"),
-			AssetRef:   ref,
+		raw, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+			Ref:          ref,
+			Rows:         1,
+			Bytes:        ref.Length,
+			PublishID:    1,
+			GenerationID: ref.Generation,
+			Reason:       string(ColumnPublishOperationInsert),
 		})
 		if err != nil {
 			t.Fatalf("encodeColumnManifestPartRecord: %v", err)
