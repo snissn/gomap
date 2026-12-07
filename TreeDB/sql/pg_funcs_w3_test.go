@@ -2287,3 +2287,59 @@ func TestPGWave3_CodexRound33Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound34Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4826168195: accept PostgreSQL's alternative UUID hyphen placements
+	// (after any group of 4 hex digits) while rejecting malformed hyphens.
+	uuidCases := []struct {
+		input string
+		want  bool
+	}{
+		{"a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11", true},
+		{"{a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11}", true},
+		{"a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11", true},
+		{"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", true},
+		{"a0eebc999c0b4ef8bb6d6bb9bd380a11", true},
+		{"a0ee--bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11", false},
+		{"a0e-ebc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11", false},
+		{"-a0eebc999c0b4ef8bb6d6bb9bd380a11", false},
+		{"a0eebc999c0b4ef8bb6d6bb9bd380a11-", false},
+	}
+	for _, tc := range uuidCases {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, 'uuid')`, tc.input).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, 'uuid') err: %v", tc.input, err)
+		}
+		if got != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, 'uuid') = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+
+	// 2. Codex P2 #4826168215: skip whitespace before/after quoted JSONB path elements.
+	jsonCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT jsonb_set('{"a":1}', '{"a" }', '2')`, `{"a":2}`},
+		{`SELECT jsonb_set('{"a":{"b":1}}', '{ "a" , "b" }', '3')`, `{"a":{"b":3}}`},
+		{`SELECT jsonb_insert('{"a":[1,2]}', '{ "a" , "1" }', '9')`, `{"a":[1,9,2]}`},
+	}
+	for _, tc := range jsonCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+	var badOut any
+	if err := db.QueryRow(`SELECT jsonb_set('{"a":1}', '{"a", }', '2')`).Scan(&badOut); err == nil {
+		t.Fatalf("expected error for trailing comma in quoted path array, got %v", badOut)
+	}
+}

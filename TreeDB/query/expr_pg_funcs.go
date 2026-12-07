@@ -592,27 +592,27 @@ func pgIsValidUUID(trimmed string) bool {
 	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
 		trimmed = trimmed[1 : len(trimmed)-1]
 	}
-	if len(trimmed) == 32 {
-		for i := 0; i < 32; i++ {
-			if !isASCIIHexDigit(trimmed[i]) {
+	hexCount := 0
+	lastWasHyphen := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == '-' {
+			if lastWasHyphen || hexCount == 0 || hexCount >= 32 || hexCount%4 != 0 {
 				return false
 			}
+			lastWasHyphen = true
+			continue
 		}
-		return true
-	}
-	if len(trimmed) == 36 {
-		for i := 0; i < 36; i++ {
-			if i == 8 || i == 13 || i == 18 || i == 23 {
-				if trimmed[i] != '-' {
-					return false
-				}
-			} else if !isASCIIHexDigit(trimmed[i]) {
-				return false
-			}
+		if !isASCIIHexDigit(c) {
+			return false
 		}
-		return true
+		hexCount++
+		if hexCount > 32 {
+			return false
+		}
+		lastWasHyphen = false
 	}
-	return false
+	return hexCount == 32 && !lastWasHyphen
 }
 
 func isASCIIHexDigit(c byte) bool {
@@ -4844,14 +4844,23 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 				return nil, fmt.Errorf("malformed array literal: unterminated quote")
 			}
 			out = append(out, string(elem))
+			for i < len(inner) && isPGArrayWhitespace(inner[i]) {
+				i++
+			}
 			if i < len(inner) {
 				if inner[i] != ',' {
 					return nil, fmt.Errorf("malformed array literal: expected ','")
 				}
 				i++
+				for i < len(inner) && isPGArrayWhitespace(inner[i]) {
+					i++
+				}
+				if i == len(inner) {
+					return nil, fmt.Errorf("malformed array literal: trailing comma")
+				}
 			}
 		} else {
-			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
+			for i < len(inner) && isPGArrayWhitespace(inner[i]) {
 				i++
 			}
 			if i < len(inner) && inner[i] == '"' {
@@ -4892,6 +4901,10 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 		}
 	}
 	return out, nil
+}
+
+func isPGArrayWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 }
 
 func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInsert, flagBool bool, depth int, budget *jsonbMemBudget) (jsonbNode, error) {
