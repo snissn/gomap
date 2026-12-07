@@ -1334,10 +1334,6 @@ func BenchmarkCachedRangeReaderAt_DiskHit(b *testing.B) {
 }
 
 func TestOpenHybridSnapshot_ColdReadsHotWritesReopenAndDeltaPublish(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
-
 	ctx := context.Background()
 	srcDir := t.TempDir()
 	srcOpts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
@@ -1582,10 +1578,6 @@ func TestOpenHybridSnapshot_ColdReadsHotWritesReopenAndDeltaPublish(t *testing.T
 }
 
 func TestOpenHybridSnapshot_RejectsSubstitutedPrevManifest(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
-
 	ctx := context.Background()
 	backend, err := objstore.NewFSBackend(t.TempDir())
 	if err != nil {
