@@ -4197,15 +4197,15 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	case "OID":
 		return evalOIDCastValue(v)
 	case "REGCLASS", "REGTYPE", "REGPROC":
-		return evalRegCastValue(v, base)
+		return evalRegCastValue(v, base, arena)
 	case "INET", "CIDR":
-		return evalInetCastValue(v, base)
-	case "TIMETZ":
-		return evalTimeTZCastValue(v)
+		return evalInetCastValue(v, base, arena)
+	case "TIMETZ", "TIME WITH TIME ZONE":
+		return evalTimeTZCastValue(v, arena)
 	case "MONEY":
-		return evalMoneyCastValue(v)
+		return evalMoneyCastValue(v, arena)
 	case "INTERVAL":
-		return evalIntervalCastValue(v)
+		return evalIntervalCastValue(v, arena)
 	case "BOOL", "BOOLEAN":
 		switch v.Kind {
 		case KindBool:
@@ -6380,64 +6380,134 @@ func pgCastStringArg(v Value, target string) (string, error) {
 	if v.Kind != KindString {
 		return "", fmt.Errorf("cannot cast type %s to %s", v.Kind, strings.ToLower(target))
 	}
-	return strings.TrimSpace(v.AsString()), nil
+	return strings.TrimSpace(v.AsStringUnsafe()), nil
 }
 
-// evalRegCastValue casts to REGCLASS/REGTYPE/REGPROC: numeric input and
-// all-digit strings are OIDs; other strings must be non-empty identifiers
-// (optionally schema-qualified, quoted, or with a proc argument list).
-func evalRegCastValue(v Value, target string) (Value, error) {
+func pgBadInput(typ string, v Value) error {
+	return fmt.Errorf("invalid input syntax for type %s: %q", typ, v.AsString())
+}
+
+// evalRegCastValue casts to REGCLASS/REGTYPE/REGPROC. Numeric input and
+// unsigned all-digit strings are validated OIDs (returned as their decimal
+// string); other strings must be well-formed, optionally schema-qualified or
+// quoted identifiers (REGPROC may carry a balanced argument list).
+func evalRegCastValue(v Value, target string, arena *ByteArena) (Value, error) {
+	name := strings.ToLower(target)
 	if v.Kind != KindString {
-		return evalOIDCastValue(v)
+		oid, err := evalOIDCastValue(v)
+		if err != nil {
+			return Value{}, err
+		}
+		return scalarStringResult(strconv.FormatInt(oid.I64, 10), arena)
 	}
-	s := strings.TrimSpace(v.AsString())
-	if s == "" || strings.ContainsAny(s, "\x00\n\r\t") {
-		return Value{}, fmt.Errorf("invalid name syntax for type %s: %q", strings.ToLower(target), v.AsString())
+	s := strings.TrimSpace(v.AsStringUnsafe())
+	if s == "" || s[0] == '-' || s[0] == '+' {
+		return Value{}, pgBadInput(name, v)
 	}
 	if s[0] >= '0' && s[0] <= '9' {
-		return evalOIDCastValue(StringValue(s))
+		oid, err := evalOIDCastValue(StringValue(s))
+		if err != nil {
+			return Value{}, err
+		}
+		return scalarStringResult(strconv.FormatInt(oid.I64, 10), arena)
 	}
-	if strings.Count(s, `"`)%2 != 0 {
-		return Value{}, fmt.Errorf("invalid name syntax for type %s: %q", strings.ToLower(target), v.AsString())
+	if !validRegIdent(s, target == "REGPROC") {
+		return Value{}, pgBadInput(name, v)
 	}
-	return StringValue(s), nil
+	return scalarStringResult(s, arena)
 }
 
-func evalInetCastValue(v Value, target string) (Value, error) {
+func validRegIdent(s string, allowArgs bool) bool {
+	segLen, inQuote, quotedLen := 0, false, 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c < 0x20 || c == 0x7f:
+			return false
+		case inQuote:
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					quotedLen++
+					continue
+				}
+				if quotedLen == 0 {
+					return false
+				}
+				inQuote = false
+				continue
+			}
+			quotedLen++
+		case c == '"':
+			inQuote, quotedLen = true, 0
+			segLen++
+		case c == '.':
+			if segLen == 0 {
+				return false
+			}
+			segLen = 0
+		case c == '(':
+			if !allowArgs || segLen == 0 || s[len(s)-1] != ')' {
+				return false
+			}
+			args := s[i+1 : len(s)-1]
+			return !strings.ContainsAny(args, "()\"")
+		case c == ' ' || c == ')':
+			return false
+		default:
+			segLen++
+		}
+	}
+	return !inQuote && segLen > 0
+}
+
+func evalInetCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	s, err := pgCastStringArg(v, target)
 	if err != nil {
 		return Value{}, err
 	}
-	bad := fmt.Errorf("invalid input syntax for type %s: %q", strings.ToLower(target), v.AsString())
+	bad := pgBadInput(strings.ToLower(target), v)
 	if strings.Contains(s, "/") {
 		pfx, perr := netip.ParsePrefix(s)
-		if perr != nil {
+		if perr != nil || pfx.Addr().Zone() != "" {
 			return Value{}, bad
 		}
 		if target == "CIDR" && pfx.Masked() != pfx {
 			return Value{}, fmt.Errorf("invalid cidr value: %q: value has bits set to right of mask", v.AsString())
 		}
 		if target == "INET" && pfx.Bits() == pfx.Addr().BitLen() {
-			return StringValue(pfx.Addr().String()), nil
+			return scalarStringResult(pfx.Addr().String(), arena)
 		}
-		return StringValue(pfx.String()), nil
+		return scalarStringResult(pfx.String(), arena)
 	}
 	addr, aerr := netip.ParseAddr(s)
 	if aerr != nil || addr.Zone() != "" {
 		return Value{}, bad
 	}
 	if target == "CIDR" {
-		return StringValue(netip.PrefixFrom(addr, addr.BitLen()).String()), nil
+		return scalarStringResult(netip.PrefixFrom(addr, addr.BitLen()).String(), arena)
 	}
-	return StringValue(addr.String()), nil
+	return scalarStringResult(addr.String(), arena)
 }
 
-func evalTimeTZCastValue(v Value) (Value, error) {
+func pgAllDigits(s string, maxLen int) bool {
+	if s == "" || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func evalTimeTZCastValue(v Value, arena *ByteArena) (Value, error) {
 	s, err := pgCastStringArg(v, "TIMETZ")
 	if err != nil {
 		return Value{}, err
 	}
-	bad := fmt.Errorf("invalid input syntax for type time with time zone: %q", v.AsString())
+	bad := pgBadInput("time with time zone", v)
 	clock, off := s, ""
 	if i := strings.IndexAny(s, "+-Zz"); i >= 0 {
 		clock, off = strings.TrimSpace(s[:i]), s[i:]
@@ -6447,137 +6517,222 @@ func evalTimeTZCastValue(v Value) (Value, error) {
 		return Value{}, bad
 	}
 	var nums [3]int
+	fracNonZero := false
 	for i, part := range parts {
 		if i == 2 {
-			if dot := strings.IndexByte(part, '.'); dot >= 0 {
-				frac := part[dot+1:]
-				if frac == "" || len(frac) > 6 {
+			if sec, frac, ok := strings.Cut(part, "."); ok {
+				if !pgAllDigits(frac, 6) {
 					return Value{}, bad
 				}
-				for _, c := range frac {
-					if c < '0' || c > '9' {
-						return Value{}, bad
-					}
-				}
-				part = part[:dot]
+				fracNonZero = strings.Trim(frac, "0") != ""
+				part = sec
 			}
 		}
-		n, perr := strconv.Atoi(part)
-		if perr != nil || n < 0 || part == "" || part[0] == '+' || len(part) > 2 {
+		if !pgAllDigits(part, 2) {
 			return Value{}, bad
 		}
-		nums[i] = n
+		nums[i], _ = strconv.Atoi(part)
 	}
-	if nums[0] > 24 || nums[1] > 59 || nums[2] > 60 || (nums[0] == 24 && (nums[1] != 0 || nums[2] != 0)) {
+	if nums[0] > 24 || nums[1] > 59 || nums[2] > 59 || (nums[0] == 24 && (nums[1] != 0 || nums[2] != 0 || fracNonZero)) {
 		return Value{}, fmt.Errorf("date/time field value out of range: %q", v.AsString())
 	}
-	switch {
-	case off == "":
-		return StringValue(clock + "+00"), nil
-	case off == "Z" || off == "z":
-		return StringValue(clock + "+00"), nil
+	if off == "" || off == "Z" || off == "z" {
+		return scalarStringResult(clock+"+00", arena)
 	}
-	sign := off[0]
-	if sign != '+' && sign != '-' {
+	if off[0] != '+' && off[0] != '-' {
 		return Value{}, bad
 	}
 	oparts := strings.Split(off[1:], ":")
-	if len(oparts) > 3 || oparts[0] == "" {
+	if len(oparts) > 3 {
 		return Value{}, bad
 	}
 	var onum [3]int
 	for i, part := range oparts {
-		n, perr := strconv.Atoi(part)
-		if perr != nil || n < 0 || part[0] == '+' || part[0] == '-' || len(part) > 2 {
+		if !pgAllDigits(part, 2) {
 			return Value{}, bad
 		}
-		onum[i] = n
+		onum[i], _ = strconv.Atoi(part)
 	}
-	if onum[1] > 59 || onum[2] > 59 || onum[0] > 15 || (onum[0] == 15 && (onum[1] > 59 || onum[2] > 59)) {
+	if onum[0] > 15 || onum[1] > 59 || onum[2] > 59 {
 		return Value{}, fmt.Errorf("time zone displacement out of range: %q", v.AsString())
 	}
-	return StringValue(clock + off), nil
+	return scalarStringResult(clock+off, arena)
 }
 
-func evalMoneyCastValue(v Value) (Value, error) {
-	var f float64
+// parseMoneyCents parses a PG money literal into exact int64 cents using
+// integer arithmetic. At most one sign form is accepted.
+func parseMoneyCents(s string) (neg bool, mag uint64, ok bool) {
+	signs := 0
+	if len(s) > 1 && s[0] == '(' && s[len(s)-1] == ')' {
+		neg, signs, s = true, 1, strings.TrimSpace(s[1:len(s)-1])
+	}
+	if s != "" && (s[0] == '-' || s[0] == '+') {
+		neg, signs, s = s[0] == '-', signs+1, s[1:]
+	}
+	s = strings.TrimPrefix(s, "$")
+	if s != "" && (s[0] == '-' || s[0] == '+') {
+		neg, signs, s = s[0] == '-', signs+1, s[1:]
+	}
+	if signs > 1 || s == "" {
+		return false, 0, false
+	}
+	whole, frac, _ := strings.Cut(s, ".")
+	if strings.Contains(frac, ",") || (whole == "" && frac == "") {
+		return false, 0, false
+	}
+	if strings.Contains(whole, ",") {
+		groups := strings.Split(whole, ",")
+		for i, g := range groups {
+			if (i == 0 && (len(g) < 1 || len(g) > 3)) || (i > 0 && len(g) != 3) {
+				return false, 0, false
+			}
+		}
+		whole = strings.Join(groups, "")
+	}
+	if (whole != "" && !pgAllDigits(whole, 40)) || (frac != "" && !pgAllDigits(frac, 1<<10)) {
+		return false, 0, false
+	}
+	for _, c := range whole {
+		d := uint64(c - '0')
+		if mag > (math.MaxUint64-d)/10 {
+			return false, 0, false
+		}
+		mag = mag*10 + d
+	}
+	if mag > math.MaxUint64/100 {
+		return false, 0, false
+	}
+	mag *= 100
+	frac += "000"
+	mag += uint64(frac[0]-'0')*10 + uint64(frac[1]-'0')
+	if frac[2] >= '5' {
+		mag++
+	}
+	return neg, mag, true
+}
+
+func evalMoneyCastValue(v Value, arena *ByteArena) (Value, error) {
+	var neg bool
+	var mag uint64
+	outOfRange := fmt.Errorf("value out of range for type money")
 	switch v.Kind {
 	case KindInt64:
-		f = float64(v.I64)
-	case KindUint64:
-		f = float64(v.U64)
-	case KindFloat64:
-		f = v.F64
-	case KindString:
-		s := strings.TrimSpace(v.AsString())
-		neg := false
-		if len(s) > 1 && s[0] == '(' && s[len(s)-1] == ')' {
-			neg, s = true, strings.TrimSpace(s[1:len(s)-1])
-		}
-		if s != "" && (s[0] == '-' || s[0] == '+') {
-			neg = neg || s[0] == '-'
-			s = strings.TrimSpace(s[1:])
-		}
-		s = strings.TrimPrefix(s, "$")
-		if s != "" && s[0] == '-' {
-			neg, s = true, s[1:]
-		}
-		s = strings.ReplaceAll(s, ",", "")
-		parsed, perr := strconv.ParseFloat(s, 64)
-		if perr != nil || s == "" || strings.ContainsAny(s, "+-eExXnNiI_") {
-			return Value{}, fmt.Errorf("invalid input syntax for type money: %q", v.AsString())
-		}
+		neg = v.I64 < 0
+		mag = uint64(v.I64)
 		if neg {
-			parsed = -parsed
+			mag = -mag
 		}
-		f = parsed
+		if mag > math.MaxUint64/100 {
+			return Value{}, outOfRange
+		}
+		mag *= 100
+	case KindUint64:
+		if v.U64 > math.MaxUint64/100 {
+			return Value{}, outOfRange
+		}
+		mag = v.U64 * 100
+	case KindFloat64:
+		r := math.Round(math.Abs(v.F64) * 100)
+		if math.IsNaN(r) || math.IsInf(r, 0) || r >= 1<<63 {
+			return Value{}, outOfRange
+		}
+		neg, mag = v.F64 < 0, uint64(r)
+	case KindString:
+		var ok bool
+		neg, mag, ok = parseMoneyCents(strings.TrimSpace(v.AsStringUnsafe()))
+		if !ok {
+			return Value{}, pgBadInput("money", v)
+		}
 	default:
 		return Value{}, fmt.Errorf("cannot cast type %s to money", v.Kind)
 	}
-	if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) >= 92233720368547758.0 {
-		return Value{}, fmt.Errorf("value %v is out of range for type money", f)
+	if mag == 0 {
+		neg = false
 	}
-	txt := strconv.FormatFloat(math.Abs(f), 'f', 2, 64)
-	intPart, frac, _ := strings.Cut(txt, ".")
+	if (!neg && mag > math.MaxInt64) || (neg && mag > 1<<63) {
+		return Value{}, outOfRange
+	}
+	intPart := strconv.FormatUint(mag/100, 10)
 	var sb strings.Builder
-	for i, c := range intPart {
+	if neg {
+		sb.WriteByte('-')
+	}
+	sb.WriteByte('$')
+	for i := 0; i < len(intPart); i++ {
 		if i > 0 && (len(intPart)-i)%3 == 0 {
 			sb.WriteByte(',')
 		}
-		sb.WriteRune(c)
+		sb.WriteByte(intPart[i])
 	}
-	out := "$" + sb.String() + "." + frac
-	if f < 0 && txt != "0.00" {
-		out = "-" + out
-	}
-	return StringValue(out), nil
+	fmt.Fprintf(&sb, ".%02d", mag%100)
+	return scalarStringResult(sb.String(), arena)
 }
 
-func evalIntervalCastValue(v Value) (Value, error) {
+var (
+	pgIntervalISORe   = regexp.MustCompile(`^[+-]?p(?:[+-]?\d+(?:\.\d+)?[ymwd])*(?:t(?:[+-]?\d+(?:\.\d+)?[hms])*)?$`)
+	pgIntervalClockRe = regexp.MustCompile(`^[+-]?\d+:\d{1,2}(?::\d{1,2}(?:\.\d+)?)?$`)
+	pgIntervalNumRe   = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$`)
+	pgIntervalNumUnit = regexp.MustCompile(`^([+-]?(?:\d+(?:\.\d*)?|\.\d+))([a-z]+)$`)
+)
+
+var pgIntervalUnits = map[string]bool{
+	"us": true, "usec": true, "usecs": true, "microsecond": true, "microseconds": true,
+	"ms": true, "msec": true, "msecs": true, "millisecond": true, "milliseconds": true,
+	"s": true, "sec": true, "secs": true, "second": true, "seconds": true,
+	"m": true, "min": true, "mins": true, "minute": true, "minutes": true,
+	"h": true, "hr": true, "hrs": true, "hour": true, "hours": true,
+	"d": true, "day": true, "days": true, "w": true, "week": true, "weeks": true,
+	"mon": true, "mons": true, "month": true, "months": true,
+	"y": true, "yr": true, "yrs": true, "year": true, "years": true,
+	"dec": true, "decs": true, "decade": true, "decades": true,
+	"c": true, "cent": true, "century": true, "centuries": true,
+	"mil": true, "mils": true, "millennium": true, "millennia": true,
+}
+
+func validPGInterval(lower string) bool {
+	if lower == "infinity" || lower == "-infinity" || lower == "+infinity" {
+		return true
+	}
+	if strings.HasPrefix(lower, "p") || strings.HasPrefix(lower, "-p") || strings.HasPrefix(lower, "+p") {
+		return pgIntervalISORe.MatchString(lower) && strings.ContainsAny(lower, "0123456789")
+	}
+	toks := strings.Fields(strings.ReplaceAll(lower, ",", " "))
+	if len(toks) > 0 && toks[0] == "@" {
+		toks = toks[1:]
+	}
+	if len(toks) > 0 && toks[len(toks)-1] == "ago" {
+		toks = toks[:len(toks)-1]
+	}
+	if len(toks) == 0 {
+		return false
+	}
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		switch {
+		case pgIntervalClockRe.MatchString(t):
+		case pgIntervalNumRe.MatchString(t):
+			if i+1 < len(toks) && pgIntervalUnits[toks[i+1]] {
+				i++
+			} else if i+1 < len(toks) {
+				return false
+			}
+		default:
+			m := pgIntervalNumUnit.FindStringSubmatch(t)
+			if m == nil || !pgIntervalUnits[m[2]] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func evalIntervalCastValue(v Value, arena *ByteArena) (Value, error) {
 	s, err := pgCastStringArg(v, "INTERVAL")
 	if err != nil {
 		return Value{}, err
 	}
-	bad := fmt.Errorf("invalid input syntax for type interval: %q", v.AsString())
-	if s == "" {
-		return Value{}, bad
+	if s == "" || !validPGInterval(strings.ToLower(s)) {
+		return Value{}, pgBadInput("interval", v)
 	}
-	lower := strings.ToLower(s)
-	if lower == "infinity" || lower == "-infinity" || lower == "+infinity" {
-		return StringValue(lower), nil
-	}
-	hasDigit := false
-	for _, c := range lower {
-		switch {
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		case c >= 'a' && c <= 'z', c == ' ', c == ':', c == '.', c == '+', c == '-', c == ',', c == '@':
-		default:
-			return Value{}, bad
-		}
-	}
-	if !hasDigit {
-		return Value{}, bad
-	}
-	return StringValue(s), nil
+	return scalarStringResult(s, arena)
 }
