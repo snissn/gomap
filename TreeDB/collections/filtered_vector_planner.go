@@ -89,16 +89,20 @@ func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch i
 		if topK > base {
 			base = topK
 		}
-		scaled := int(math.Ceil(float64(base) / denom))
-		ef := max(baseEfSearch, scaled)
-		if ef > filteredVectorMaxBoundedEfSearch {
-			ef = filteredVectorMaxBoundedEfSearch
+		// In BitmapGatedHNSW, scratch.top retains ONLY allowed ordinals while
+		// disallowed neighbors remain on the frontier for graph connectivity.
+		// Consequently, holding ef = base allowed candidates in scratch.top
+		// already expands ~base/s total graph nodes; scaling ef by 1/s again
+		// would inflate total graph work by 1/s^2 (100x at 10% selectivity).
+		estimatedExpanded := int(math.Ceil(float64(base) / denom))
+		if estimatedExpanded > filteredVectorMaxBoundedEfSearch {
+			estimatedExpanded = filteredVectorMaxBoundedEfSearch
 		}
-		if ef > totalLiveCount {
-			ef = totalLiveCount
+		if estimatedExpanded > totalLiveCount {
+			estimatedExpanded = totalLiveCount
 		}
 		if filteredVectorExactBitmapThresholdForTest == 0 {
-			exactCostLimit := ef * filteredVectorBitmapGatedHNSWCostRatio
+			exactCostLimit := estimatedExpanded * filteredVectorBitmapGatedHNSWCostRatio
 			if exactCostLimit > filteredVectorExactBitmapCostMaxDocs {
 				exactCostLimit = filteredVectorExactBitmapCostMaxDocs
 			}
@@ -108,6 +112,13 @@ func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch i
 					selectivity: s,
 				}
 			}
+		}
+		ef := base
+		if ef > filteredVectorMaxBoundedEfSearch {
+			ef = filteredVectorMaxBoundedEfSearch
+		}
+		if ef > totalLiveCount {
+			ef = totalLiveCount
 		}
 		return filteredVectorPlan{
 			route:             FilteredVectorRouteBitmapGatedHNSW,
@@ -367,12 +378,9 @@ func (v *columnHNSWSearchPackPreparedView) searchFiltered3Route(
 		if len(surviving) >= target {
 			return surviving, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 0, nil
 		}
-		// Seamless top-up via Route 2 (BitmapGatedHNSW)
-		denom := plan.selectivity
-		if denom < filteredVectorBitmapGatedMinSelect {
-			denom = filteredVectorBitmapGatedMinSelect
-		}
-		gatedEf := max(plan.effectiveEfSearch, int(math.Ceil(float64(max(baseEf, opts.TopK))/denom)))
+		// Seamless top-up via Route 2 (BitmapGatedHNSW). Because scratch.top
+		// retains only allowed ordinals, baseEf already expands ~baseEf/s nodes.
+		gatedEf := max(plan.effectiveEfSearch, max(baseEf, opts.TopK))
 		if gatedEf > filteredVectorMaxBoundedEfSearch {
 			gatedEf = filteredVectorMaxBoundedEfSearch
 		}
@@ -1023,11 +1031,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		}
 		if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) {
 			topUp = 1
-			denom := plan.selectivity
-			if denom < filteredVectorBitmapGatedMinSelect {
-				denom = filteredVectorBitmapGatedMinSelect
-			}
-			gatedEf := max(plan.effectiveEfSearch, int(math.Ceil(float64(max(baseEf, opts.TopK))/denom)))
+			gatedEf := max(plan.effectiveEfSearch, max(baseEf, opts.TopK))
 			if gatedEf > filteredVectorMaxBoundedEfSearch {
 				gatedEf = filteredVectorMaxBoundedEfSearch
 			}
@@ -1926,11 +1930,7 @@ func executeFilteredVectorSearchWithReader(
 		}
 		if len(rawBase) < min(opts.TopK, M) {
 			topUp = 1
-			denom := plan.selectivity
-			if denom < filteredVectorBitmapGatedMinSelect {
-				denom = filteredVectorBitmapGatedMinSelect
-			}
-			gatedEf := max(plan.effectiveEfSearch, int(math.Ceil(float64(max(baseEf, opts.TopK))/denom)))
+			gatedEf := max(plan.effectiveEfSearch, max(baseEf, opts.TopK))
 			if gatedEf > filteredVectorMaxBoundedEfSearch {
 				gatedEf = filteredVectorMaxBoundedEfSearch
 			}

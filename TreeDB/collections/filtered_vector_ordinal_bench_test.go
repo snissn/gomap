@@ -559,3 +559,60 @@ func BenchmarkSearchVectorIndexFilteredMultiCodec(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkResolveDocIDsInto(b *testing.B) {
+	totalRows := envIntOrDefault("TREEDB_FILTERED_BENCH_ROWS", 500000)
+	var idBytes []byte
+	offsets := make([]uint64, totalRows+1)
+	allIDs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		id := []byte(fmt.Sprintf("doc-%07d", i))
+		allIDs[i] = id
+		offsets[i] = uint64(len(idBytes))
+		idBytes = append(idBytes, id...)
+	}
+	offsets[totalRows] = uint64(len(idBytes))
+	docIDHash := buildColumnHNSWSearchPackDocIDHashTable(totalRows, offsets, idBytes)
+	pack := &columnHNSWSearchPackPreparedView{
+		Header:                 columnHNSWSearchPackHeader{Rows: totalRows},
+		DocumentIDOffsets:      offsets,
+		DocumentIDBytes:        idBytes,
+		DocumentIDHash:         docIDHash,
+		documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{offsets}),
+		documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
+		documentIDHashChunks:   newColumnHNSWSearchPackPreparedChunks([][]uint64{docIDHash}),
+	}
+
+	makeAllow := func(stride int) [][]byte {
+		out := make([][]byte, 0, totalRows/stride+1)
+		for i := 0; i < totalRows; i += stride {
+			out = append(out, allIDs[i])
+		}
+		return out
+	}
+
+	cases := []struct {
+		name  string
+		allow [][]byte
+	}{
+		{"10pct", makeAllow(10)},
+		{"1pct", makeAllow(100)},
+	}
+
+	words := (totalRows + 63) >> 6
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			ordBuf := make([]uint32, 0, len(tc.allow))
+			bitBuf := make([]uint64, words)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				clear(bitBuf)
+				ordBuf, bitBuf = pack.resolveDocIDsInto(tc.allow, nil, nil, ordBuf[:0], bitBuf)
+				if len(ordBuf) != len(tc.allow) {
+					b.Fatalf("resolved %d ordinals, want %d", len(ordBuf), len(tc.allow))
+				}
+			}
+		})
+	}
+}

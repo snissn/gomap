@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
+	"slices"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -30,43 +32,67 @@ func TestFilteredVectorPlannerRouteSelection(t *testing.T) {
 	if p := planFilteredVectorRoute(4096, 4096, 10, 64); p.route != FilteredVectorRouteExactBitmap {
 		t.Fatalf("N=4096: got route %q, want %q", p.route, FilteredVectorRouteExactBitmap)
 	}
-	// M > 4096 and s <= 0.35 -> BitmapGatedHNSW
+	// M > 4096 and s <= 0.35 -> BitmapGatedHNSW.
+	// Because BitmapGatedHNSW retains only allowed ordinals in scratch.top,
+	// effectiveEfSearch stays at baseEfSearch (no double 1/s inflation).
 	p2 := planFilteredVectorRoute(10000, 100000, 10, 64)
 	if p2.route != FilteredVectorRouteBitmapGatedHNSW {
 		t.Fatalf("s=0.10: got route %q, want %q", p2.route, FilteredVectorRouteBitmapGatedHNSW)
 	}
-	if p2.effectiveEfSearch != 640 {
-		t.Fatalf("s=0.10: got effectiveEfSearch=%d, want 640", p2.effectiveEfSearch)
+	if p2.effectiveEfSearch != 64 {
+		t.Fatalf("s=0.10: got effectiveEfSearch=%d, want 64", p2.effectiveEfSearch)
 	}
 	// s == 0.35 boundary -> BitmapGatedHNSW
 	if p := planFilteredVectorRoute(35000, 100000, 10, 64); p.route != FilteredVectorRouteBitmapGatedHNSW {
 		t.Fatalf("s=0.35: got route %q, want %q", p.route, FilteredVectorRouteBitmapGatedHNSW)
 	}
+	// 500k rows across 1%, 5%, 10%, 20% with ef=128:
+	// 1% (M=5k) -> ExactBitmap; 5% (M=25k), 10% (M=50k), 20% (M=100k) -> BitmapGatedHNSW with ef=128.
+	if p := planFilteredVectorRoute(5000, 500000, 10, 128); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("500k 1%% (M=5000, ef=128): got route %q, want %q", p.route, FilteredVectorRouteExactBitmap)
+	}
+	for _, m := range []int{25000, 50000, 100000} {
+		pMid := planFilteredVectorRoute(m, 500000, 10, 128)
+		if pMid.route != FilteredVectorRouteBitmapGatedHNSW {
+			t.Fatalf("500k M=%d ef=128: got route %q, want %q", m, pMid.route, FilteredVectorRouteBitmapGatedHNSW)
+		}
+		if pMid.effectiveEfSearch != 128 {
+			t.Fatalf("500k M=%d ef=128: got effectiveEfSearch=%d, want 128", m, pMid.effectiveEfSearch)
+		}
+	}
 	// Very low selectivity at 1M rows (1% = 10k docs, ef=128) selects ExactBitmap
 	// because scanning 10k vectors in SIMD batches costs far less than expanding
-	// ef=4096 HNSW nodes (~65k+ random neighbor distance evals).
+	// ~6400 HNSW nodes (~65k+ random neighbor distance evals).
 	if p := planFilteredVectorRoute(10000, 1000000, 10, 128); p.route != FilteredVectorRouteExactBitmap {
 		t.Fatalf("1M 1%% (M=10000, ef=128): got route %q, want %q", p.route, FilteredVectorRouteExactBitmap)
 	}
 	if p := planFilteredVectorRoute(20000, 1000000, 10, 128); p.route != FilteredVectorRouteExactBitmap {
 		t.Fatalf("1M 2%% (M=20000, ef=128): got route %q, want %q", p.route, FilteredVectorRouteExactBitmap)
 	}
-	// 10% at 1M rows (M=100k, ef=128) selects BitmapGatedHNSW with ef=1280.
+	// 10% at 1M rows (M=100k, ef=128) selects BitmapGatedHNSW with ef=128.
 	p10 := planFilteredVectorRoute(100000, 1000000, 10, 128)
 	if p10.route != FilteredVectorRouteBitmapGatedHNSW {
 		t.Fatalf("1M 10%% (M=100000, ef=128): got route %q, want %q", p10.route, FilteredVectorRouteBitmapGatedHNSW)
 	}
-	if p10.effectiveEfSearch != 1280 {
-		t.Fatalf("1M 10%% (M=100000, ef=128): got effectiveEfSearch=%d, want 1280", p10.effectiveEfSearch)
+	if p10.effectiveEfSearch != 128 {
+		t.Fatalf("1M 10%% (M=100000, ef=128): got effectiveEfSearch=%d, want 128", p10.effectiveEfSearch)
 	}
 	// Very low selectivity above the exact-bitmap cost cap (M=50k out of 10M, s=0.005)
-	// clamps denominator at 0.02 and caps at maxBoundedEfSearch (4096).
+	// selects BitmapGatedHNSW without inflating effectiveEfSearch beyond baseEfSearch.
 	pLow := planFilteredVectorRoute(50000, 10000000, 10, 100)
 	if pLow.route != FilteredVectorRouteBitmapGatedHNSW {
 		t.Fatalf("s=0.005: got route %q, want %q", pLow.route, FilteredVectorRouteBitmapGatedHNSW)
 	}
-	if pLow.effectiveEfSearch != filteredVectorMaxBoundedEfSearch {
-		t.Fatalf("s=0.005: got effectiveEfSearch=%d, want %d", pLow.effectiveEfSearch, filteredVectorMaxBoundedEfSearch)
+	if pLow.effectiveEfSearch != 100 {
+		t.Fatalf("s=0.005: got effectiveEfSearch=%d, want 100", pLow.effectiveEfSearch)
+	}
+	// Excessive caller baseEfSearch is still bounded by filteredVectorMaxBoundedEfSearch.
+	pCap := planFilteredVectorRoute(50000, 500000, 10, filteredVectorMaxBoundedEfSearch*2)
+	if pCap.route != FilteredVectorRouteBitmapGatedHNSW {
+		t.Fatalf("capped ef: got route %q, want %q", pCap.route, FilteredVectorRouteBitmapGatedHNSW)
+	}
+	if pCap.effectiveEfSearch != filteredVectorMaxBoundedEfSearch {
+		t.Fatalf("capped ef: got effectiveEfSearch=%d, want %d", pCap.effectiveEfSearch, filteredVectorMaxBoundedEfSearch)
 	}
 	// M > 4096 and s > 0.35 -> OversampledPostFilter
 	p3 := planFilteredVectorRoute(50000, 100000, 20, 32)
@@ -1310,5 +1336,312 @@ func TestFilteredVectorExactPreparedCacheAndMultiCodec(t *testing.T) {
 	emptyResp, err := col.SearchVectorIndexFiltered(ctx, modes[0].opts, SortedDocIDSet{})
 	if err != nil || len(emptyResp.Results) != 0 {
 		t.Fatalf("empty allowSet on fp32 exact: len=%d err=%v", len(emptyResp.Results), err)
+	}
+}
+
+func TestFilteredVectorMidSelectivityRecall(t *testing.T) {
+	const (
+		totalRows   = 2000
+		dims        = 32
+		topK        = 10
+		efSearch    = 64
+		rerankCands = 40
+		numQueries  = 16
+	)
+
+	rng := rand.New(rand.NewSource(20261207))
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := make([]float32, dims)
+		var norm2 float64
+		for d := 0; d < dims; d++ {
+			val := float32(rng.NormFloat64())
+			v[d] = val
+			norm2 += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for d := 0; d < dims; d++ {
+			v[d] *= inv
+		}
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("doc-%06d", i))
+	}
+
+	def := VectorIndexDefinition{
+		Name:           "emb_idx",
+		Field:          "embedding",
+		Dimensions:     dims,
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 64,
+		EfSearch:       efSearch,
+		Encoding:       VectorIndexEncodingFloat32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []QuantizedVectorIndexDefinition{
+			{Name: "float16", Codec: QuantizedVectorCodecFloat16, Version: 1},
+			{Name: "scalar_u8", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+		},
+	}
+
+	_, d, col, def := openColumnGraphRebuildTestCollectionWithDefV2A(t, t.TempDir(), def, nil)
+	defer func() {
+		_ = col.manager.Close()
+		_ = d.Close()
+	}()
+
+	batchDocs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		raw, err := json.Marshal(struct {
+			ID        string    `json:"id"`
+			DID       string    `json:"did"`
+			Kind      string    `json:"kind"`
+			TimeUS    int64     `json:"time_us"`
+			Embedding []float32 `json:"embedding"`
+		}{
+			ID:        string(ids[i]),
+			DID:       string(ids[i]),
+			Kind:      "b0",
+			TimeUS:    int64(i + 1),
+			Embedding: vecs[i],
+		})
+		if err != nil {
+			t.Fatalf("marshal doc %d: %v", i, err)
+		}
+		batchDocs[i] = raw
+	}
+	if _, err := col.InsertBatch(ids, batchDocs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	// Lower exact-bitmap threshold to 64 so 1% (20 docs) uses ExactBitmap while
+	// 5% (100 docs), 10% (200 docs), and 20% (400 docs) exercise BitmapGatedHNSW
+	// with effectiveEfSearch == efSearch.
+	prevThresh := filteredVectorExactBitmapThresholdForTest
+	filteredVectorExactBitmapThresholdForTest = 64
+	t.Cleanup(func() { filteredVectorExactBitmapThresholdForTest = prevThresh })
+
+	buildAllow := func(stride int) (SortedDocIDSet, map[string]struct{}) {
+		allowIDs := make([][]byte, 0, totalRows/stride+1)
+		allowMap := make(map[string]struct{}, totalRows/stride+1)
+		for i := 0; i < totalRows; i += stride {
+			allowIDs = append(allowIDs, ids[i])
+			allowMap[string(ids[i])] = struct{}{}
+		}
+		return NewSortedDocIDSet(allowIDs), allowMap
+	}
+
+	exactTopK := func(q []float32, stride int) map[string]struct{} {
+		type scored struct {
+			id    string
+			score float64
+		}
+		top := make([]scored, 0, topK+1)
+		for i := 0; i < totalRows; i += stride {
+			var dot float64
+			v := vecs[i]
+			for j := 0; j < dims; j++ {
+				dot += float64(q[j]) * float64(v[j])
+			}
+			cand := scored{id: string(ids[i]), score: dot}
+			pos := len(top)
+			for pos > 0 && top[pos-1].score < cand.score {
+				pos--
+			}
+			if pos < topK {
+				if len(top) < topK {
+					top = append(top, scored{})
+				}
+				copy(top[pos+1:], top[pos:])
+				top[pos] = cand
+			}
+		}
+		out := make(map[string]struct{}, len(top))
+		for _, s := range top {
+			out[s.id] = struct{}{}
+		}
+		return out
+	}
+
+	queries := make([][]float32, numQueries)
+	for q := 0; q < numQueries; q++ {
+		queries[q] = vecs[(q*97)%totalRows]
+	}
+
+	type selCase struct {
+		name      string
+		stride    int
+		wantRoute FilteredVectorRoute
+		minRecall float64
+	}
+	selCases := []selCase{
+		{name: "1pct", stride: 100, wantRoute: FilteredVectorRouteExactBitmap, minRecall: 1.0},
+		{name: "5pct", stride: 20, wantRoute: FilteredVectorRouteBitmapGatedHNSW, minRecall: 0.98},
+		{name: "10pct", stride: 10, wantRoute: FilteredVectorRouteBitmapGatedHNSW, minRecall: 0.98},
+		{name: "20pct", stride: 5, wantRoute: FilteredVectorRouteBitmapGatedHNSW, minRecall: 0.98},
+	}
+
+	codecs := []struct {
+		name string
+		opts VectorIndexSearchOptions
+	}{
+		{
+			name: "fp32",
+			opts: VectorIndexSearchOptions{
+				IndexName: def.Name,
+				TopK:      topK,
+				EfSearch:  efSearch,
+				QueryMode: VectorIndexQueryModeExact,
+				StatsMode: VectorIndexSearchStatsModeProduction,
+			},
+		},
+		{
+			name: "float16",
+			opts: VectorIndexSearchOptions{
+				IndexName:                 def.Name,
+				TopK:                      topK,
+				EfSearch:                  efSearch,
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        "float16",
+				QuantizedRerankCandidates: rerankCands,
+				StatsMode:                 VectorIndexSearchStatsModeProduction,
+			},
+		},
+		{
+			name: "scalar_u8",
+			opts: VectorIndexSearchOptions{
+				IndexName:                 def.Name,
+				TopK:                      topK,
+				EfSearch:                  efSearch,
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        "scalar_u8",
+				QuantizedRerankCandidates: rerankCands,
+				StatsMode:                 VectorIndexSearchStatsModeProduction,
+			},
+		},
+	}
+
+	ctx := context.Background()
+	for _, sc := range selCases {
+		allowSet, allowMap := buildAllow(sc.stride)
+		gts := make([]map[string]struct{}, numQueries)
+		for q := 0; q < numQueries; q++ {
+			gts[q] = exactTopK(queries[q], sc.stride)
+		}
+		for _, codec := range codecs {
+			t.Run(fmt.Sprintf("%s_%s", codec.name, sc.name), func(t *testing.T) {
+				var hits, total int
+				for q := 0; q < numQueries; q++ {
+					opts := codec.opts
+					opts.Query = queries[q]
+					resp, err := col.SearchVectorIndexFiltered(ctx, opts, allowSet)
+					if err != nil {
+						t.Fatalf("query %d: %v", q, err)
+					}
+					if resp.Stats.FilteredRoute != sc.wantRoute {
+						t.Fatalf("query %d: route=%q want %q", q, resp.Stats.FilteredRoute, sc.wantRoute)
+					}
+					if sc.wantRoute == FilteredVectorRouteBitmapGatedHNSW && resp.Stats.FilteredEffectiveEfSearch != uint64(efSearch) {
+						t.Fatalf("query %d: effectiveEfSearch=%d want %d", q, resp.Stats.FilteredEffectiveEfSearch, efSearch)
+					}
+					if len(resp.Results) != topK {
+						t.Fatalf("query %d: len(results)=%d want %d", q, len(resp.Results), topK)
+					}
+					for _, r := range resp.Results {
+						idStr := string(r.ID)
+						if _, ok := allowMap[idStr]; !ok {
+							t.Fatalf("query %d: returned disallowed doc %q", q, idStr)
+						}
+						if _, ok := gts[q][idStr]; ok {
+							hits++
+						}
+					}
+					total += topK
+				}
+				recall := float64(hits) / float64(total)
+				if recall < sc.minRecall {
+					t.Fatalf("Recall@10=%.4f < %.4f (%d/%d)", recall, sc.minRecall, hits, total)
+				}
+			})
+		}
+	}
+}
+
+func TestResolveDocIDsIntoBatchedPrefetchBoundariesAndZeroAllocs(t *testing.T) {
+	const rows = 256
+	var idBytes []byte
+	offsets := make([]uint64, rows+1)
+	allIDs := make([][]byte, rows)
+	for i := 0; i < rows; i++ {
+		var s string
+		if i == 0 {
+			s = "" // empty docID edge case
+		} else {
+			s = fmt.Sprintf("doc-%06d", i)
+		}
+		allIDs[i] = []byte(s)
+		offsets[i] = uint64(len(idBytes))
+		idBytes = append(idBytes, s...)
+	}
+	offsets[rows] = uint64(len(idBytes))
+	docIDHash := buildColumnHNSWSearchPackDocIDHashTable(rows, offsets, idBytes)
+
+	pack := &columnHNSWSearchPackPreparedView{
+		Header:                 columnHNSWSearchPackHeader{Rows: rows},
+		DocumentIDOffsets:      offsets,
+		DocumentIDBytes:        idBytes,
+		DocumentIDHash:         docIDHash,
+		documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{offsets}),
+		documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
+		documentIDHashChunks:   newColumnHNSWSearchPackPreparedChunks([][]uint64{docIDHash}),
+	}
+
+	tombstones := make([]uint64, (rows+63)>>6)
+	tombstones[0] |= uint64(1) << 5 // tombstone ordinal 5
+	excluded := map[string]struct{}{"doc-000007": {}}
+
+	// Exercise batch sizes around resolveDocIDPrefetchBatchSize (16).
+	for _, count := range []int{0, 1, 15, 16, 17, 31, 32, 33, 100} {
+		allow := make([][]byte, 0, count+4)
+		want := make([]uint32, 0, count)
+		for i := 0; i < count; i++ {
+			allow = append(allow, allIDs[i])
+			if i != 5 && i != 7 {
+				want = append(want, uint32(i))
+			}
+		}
+		if count > 0 {
+			// Inject missing ID and duplicate ID to test deduplication across batches.
+			allow = append(allow, []byte("missing-doc"), allIDs[0])
+		}
+		ords, bits := pack.resolveDocIDsInto(allow, tombstones, excluded, nil, nil)
+		slices.Sort(ords)
+		if !slices.Equal(ords, want) {
+			t.Fatalf("count=%d: got %v, want %v", count, ords, want)
+		}
+		if count > 0 {
+			for ord := 0; ord < rows; ord++ {
+				gotBit := onlineBitsetContains(bits, ord)
+				wantBit := ord < count && ord != 5 && ord != 7
+				if gotBit != wantBit {
+					t.Fatalf("count=%d ord=%d: bitmap=%v want %v", count, ord, gotBit, wantBit)
+				}
+			}
+		}
+	}
+
+	// Steady-state pooled buffer reuse must allocate 0 bytes/op.
+	allow64 := allIDs[:64]
+	ordBuf := make([]uint32, 0, len(allow64))
+	bitBuf := make([]uint64, (rows+63)>>6)
+	allocs := testing.AllocsPerRun(50, func() {
+		clear(bitBuf)
+		ordBuf, bitBuf = pack.resolveDocIDsInto(allow64, nil, nil, ordBuf[:0], bitBuf)
+	})
+	if allocs != 0 {
+		t.Fatalf("resolveDocIDsInto steady-state allocs=%.2f, want 0", allocs)
 	}
 }

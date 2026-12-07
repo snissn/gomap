@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"unsafe"
+
+	"github.com/snissn/gomap/TreeDB/internal/vectorops"
 )
+
+const resolveDocIDPrefetchBatchSize = 16
 
 // hashDocIDBytes computes a 64-bit hash with full avalanche across both low
 // table-index bits and high 32-bit tag bits for the persisted mmap'd
@@ -188,50 +192,168 @@ func (v *columnHNSWSearchPackPreparedView) resolveDocIDsInto(
 	singleChunk, offsets, idBytes := v.docIDSingleChunk()
 
 	// Fast path: probe the persisted mmap'd document_id_hash slice directly
-	// (0 bytes of Go heap allocated).
+	// (0 bytes of Go heap allocated). Process allowIDs in fixed-size stack
+	// batches with 3-stage software prefetching (hash table slot -> docID
+	// offset -> docID bytes) so large mid-selectivity allow-sets (e.g. 50k–100k
+	// IDs) overlap L3/DRAM misses across the CPU's line fill buffers.
+	var table []uint64
 	if len(v.DocumentIDHash) > 0 && (len(v.DocumentIDHash)&(len(v.DocumentIDHash)-1)) == 0 {
-		table := v.DocumentIDHash
+		table = v.DocumentIDHash
+	} else if len(v.documentIDHashChunks.values) == 1 {
+		c0 := v.documentIDHashChunks.values[0]
+		if len(c0) > 0 && (len(c0)&(len(c0)-1)) == 0 {
+			table = c0
+		}
+	}
+	if len(table) > 0 {
 		mask := uint64(len(table) - 1)
-		for _, id := range allowIDs {
-			if hasExcluded {
-				if _, excluded := excludedDocIDs[string(id)]; excluded {
+		rowCountU64 := uint64(rowCount)
+		idBytesLen := uint64(len(idBytes))
+		var (
+			hashes    [resolveDocIDPrefetchBatchSize]uint64
+			candOrd   [resolveDocIDPrefetchBatchSize]uint32
+			nextPos   [resolveDocIDPrefetchBatchSize]uint64
+			candStart [resolveDocIDPrefetchBatchSize]uint64
+			candEnd   [resolveDocIDPrefetchBatchSize]uint64
+		)
+		for base := 0; base < len(allowIDs); base += resolveDocIDPrefetchBatchSize {
+			batch := allowIDs[base:min(base+resolveDocIDPrefetchBatchSize, len(allowIDs))]
+			n := len(batch)
+
+			// Stage 1: hash each ID and prefetch its initial hash-table slot.
+			var activeMask uint32
+			for k := 0; k < n; k++ {
+				id := batch[k]
+				if hasExcluded {
+					if _, excluded := excludedDocIDs[string(id)]; excluded {
+						continue
+					}
+				}
+				h := hashDocIDBytes(id)
+				hashes[k] = h
+				activeMask |= uint32(1) << uint(k)
+				vectorops.PrefetchT0(unsafe.Pointer(&table[h&mask]))
+			}
+			if activeMask == 0 {
+				continue
+			}
+
+			// Stage 2: probe hash table for the first tag match and prefetch
+			// offsets[ord] for single-chunk packs.
+			var candMask uint32
+			for k := 0; k < n; k++ {
+				if activeMask&(uint32(1)<<uint(k)) == 0 {
 					continue
 				}
-			}
-			h := hashDocIDBytes(id)
-			tag := h >> 32
-			pos := h & mask
-			for {
-				entry := table[pos]
-				if entry == 0 {
-					break
+				h := hashes[k]
+				tag := h >> 32
+				pos := h & mask
+				for {
+					entry := table[pos]
+					if entry == 0 {
+						break
+					}
+					if (entry >> 32) == tag {
+						ord := uint32(entry) - 1
+						candOrd[k] = ord
+						nextPos[k] = (pos + 1) & mask
+						candMask |= uint32(1) << uint(k)
+						if singleChunk && uint64(ord) < rowCountU64 {
+							vectorops.PrefetchT0(unsafe.Pointer(&offsets[ord]))
+						}
+						break
+					}
+					pos = (pos + 1) & mask
 				}
-				if (entry >> 32) == tag {
-					ord := uint32(entry) - 1
-					var docID []byte
-					var ok bool
-					if singleChunk && int(ord) < rowCount {
+			}
+			if candMask == 0 {
+				continue
+			}
+
+			// Stage 3: load docID byte offsets and prefetch idBytes[start].
+			if singleChunk {
+				for k := 0; k < n; k++ {
+					if candMask&(uint32(1)<<uint(k)) == 0 {
+						continue
+					}
+					ord := candOrd[k]
+					if uint64(ord) < rowCountU64 {
 						start := offsets[ord]
 						end := offsets[ord+1]
-						if end >= start && end <= uint64(len(idBytes)) {
-							docID = idBytes[start:end]
-							ok = true
+						candStart[k] = start
+						candEnd[k] = end
+						if end > start && end <= idBytesLen {
+							vectorops.PrefetchT0(unsafe.Pointer(&idBytes[start]))
 						}
-					} else {
-						docID, ok = v.documentIDForOrdinal(int(ord))
 					}
-					if ok && bytes.Equal(docID, id) {
-						if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
-							wordIdx := ord >> 6
-							bit := uint64(1) << (ord & 63)
-							if bitmapBuf[wordIdx]&bit == 0 {
-								bitmapBuf[wordIdx] |= bit
-								ordinalsBuf = append(ordinalsBuf, ord)
+				}
+			}
+
+			// Stage 4: verify docID bytes, record eligible ordinals, and finish
+			// any remaining probe-chain slots (handles tag collisions and
+			// duplicate docIDs in synthetic packs).
+			for k := 0; k < n; k++ {
+				if candMask&(uint32(1)<<uint(k)) == 0 {
+					continue
+				}
+				id := batch[k]
+				ord := candOrd[k]
+				var docID []byte
+				var ok bool
+				if singleChunk && uint64(ord) < rowCountU64 {
+					start := candStart[k]
+					end := candEnd[k]
+					if end >= start && end <= idBytesLen {
+						docID = idBytes[start:end]
+						ok = true
+					}
+				} else {
+					docID, ok = v.documentIDForOrdinal(int(ord))
+				}
+				if ok && bytes.Equal(docID, id) {
+					if !hasTombstones || !onlineBitsetContains(tombstones, int(ord)) {
+						wordIdx := ord >> 6
+						bit := uint64(1) << (ord & 63)
+						if bitmapBuf[wordIdx]&bit == 0 {
+							bitmapBuf[wordIdx] |= bit
+							ordinalsBuf = append(ordinalsBuf, ord)
+						}
+					}
+				}
+				tag := hashes[k] >> 32
+				pos := nextPos[k]
+				for {
+					entry := table[pos]
+					if entry == 0 {
+						break
+					}
+					if (entry >> 32) == tag {
+						ord2 := uint32(entry) - 1
+						var docID2 []byte
+						var ok2 bool
+						if singleChunk && uint64(ord2) < rowCountU64 {
+							start := offsets[ord2]
+							end := offsets[ord2+1]
+							if end >= start && end <= idBytesLen {
+								docID2 = idBytes[start:end]
+								ok2 = true
+							}
+						} else {
+							docID2, ok2 = v.documentIDForOrdinal(int(ord2))
+						}
+						if ok2 && bytes.Equal(docID2, id) {
+							if !hasTombstones || !onlineBitsetContains(tombstones, int(ord2)) {
+								wordIdx := ord2 >> 6
+								bit := uint64(1) << (ord2 & 63)
+								if bitmapBuf[wordIdx]&bit == 0 {
+									bitmapBuf[wordIdx] |= bit
+									ordinalsBuf = append(ordinalsBuf, ord2)
+								}
 							}
 						}
 					}
+					pos = (pos + 1) & mask
 				}
-				pos = (pos + 1) & mask
 			}
 		}
 		return ordinalsBuf, bitmapBuf
