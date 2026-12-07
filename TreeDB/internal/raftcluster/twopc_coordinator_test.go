@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -1285,27 +1286,92 @@ func TestTwoPCCoordinatorStore_SyncFailureAmbiguousAndFencesConflict(t *testing.
 	}
 
 	// Inject a Sync() failure after the decision bytes have been written to the file.
-	store.syncFn = func(*os.File) error {
-		return errors.New("injected fsync EIO")
+	var syncShouldFail atomic.Bool
+	syncShouldFail.Store(true)
+	store.syncFn = func(f *os.File) error {
+		if syncShouldFail.Load() {
+			return errors.New("injected fsync EIO")
+		}
+		return f.Sync()
 	}
 
 	parts := []TwoPCParticipant{{GroupID: "group-a", Term: 1, PrepareLSN: 1, CommitToken: 1}}
-	err = store.RecordDecision(ctx, "txn-sync-fail", DecisionCommit, parts)
-	if !errors.Is(err, collections.ErrCommitAmbiguous) {
+	if err := store.RecordDecision(ctx, "txn-sync-fail", DecisionCommit, parts); !errors.Is(err, collections.ErrCommitAmbiguous) {
 		t.Fatalf("RecordDecision on Sync failure: got %v, want ErrCommitAmbiguous", err)
 	}
+	if rec, ok := store.LookupDecision("txn-sync-fail"); !ok || !rec.SyncPending {
+		t.Fatalf("expected SyncPending=true after sync failure, got ok=%v rec=%+v", ok, rec)
+	}
 
-	// Restore normal sync and verify a subsequent conflicting DecisionAbort is fenced!
-	store.syncFn = nil
+	// (a) Same-decision retry while Sync() still fails MUST keep returning ErrCommitAmbiguous!
+	if err := store.RecordDecision(ctx, "txn-sync-fail", DecisionCommit, parts); !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("same-decision retry while Sync still failing: got %v, want ErrCommitAmbiguous", err)
+	}
+
+	// Conflicting DecisionAbort is fenced even while SyncPending=true.
 	if err := store.RecordDecision(ctx, "txn-sync-fail", DecisionAbort, parts); !errors.Is(err, ErrTwoPCConflictingDecision) {
-		t.Fatalf("conflicting DecisionAbort after post-write Sync failure: got %v, want ErrTwoPCConflictingDecision", err)
+		t.Fatalf("conflicting DecisionAbort while SyncPending: got %v, want ErrTwoPCConflictingDecision", err)
+	}
+
+	// (b) Reaper MUST NOT drive Phase-2 CommitShard while Sync() is still failing!
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.syncguard",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	pA := NewShard2PCParticipant(Shard2PCParticipantOptions{GroupID: "group-a", Manager: mgr})
+	rcpt, err := pA.Prepare(ctx, "txn-sync-fail", 1, []Shard2PCWrite{{
+		Collection: "app.syncguard",
+		DocumentID: []byte("d1"),
+		Document:   []byte(`{"_id":"d1","v":1}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare on group-a: %v", err)
+	}
+	if rcpt.CommitToken != 1 {
+		t.Fatalf("unexpected commit token %d", rcpt.CommitToken)
+	}
+
+	driver := &orphanTestDriver{participants: map[string]*Shard2PCParticipant{"group-a": pA}}
+	reaper, err := NewTwoPCRecoveryReaper(TwoPCRecoveryReaperOptions{
+		Store:  store,
+		Driver: driver,
+	})
+	if err != nil {
+		t.Fatalf("NewTwoPCRecoveryReaper: %v", err)
+	}
+
+	if resolved := reaper.RunOnce(ctx); resolved != 0 {
+		t.Fatalf("RunOnce while Sync failing resolved=%d, want 0", resolved)
+	}
+	if pA.PreparedCount() != 1 {
+		t.Fatalf("participant should remain prepared (Phase 2 NOT driven) while Sync failing, got PreparedCount=%d", pA.PreparedCount())
+	}
+
+	// (c) Once Sync() heals, reaper calls EnsureSynced, clears SyncPending, and drives Phase-2 commit cleanly!
+	syncShouldFail.Store(false)
+	if resolved := reaper.RunOnce(ctx); resolved != 1 {
+		t.Fatalf("RunOnce after Sync healed resolved=%d, want 1", resolved)
+	}
+	if pA.PreparedCount() != 0 {
+		t.Fatalf("participant should be committed and unlocked after Sync healed, got PreparedCount=%d", pA.PreparedCount())
+	}
+	if rec, ok := store.LookupDecision("txn-sync-fail"); !ok || rec.SyncPending || !rec.Resolved {
+		t.Fatalf("expected SyncPending=false and Resolved=true after recovery, got ok=%v rec=%+v", ok, rec)
+	}
+	// Same-decision retry after sync healed returns nil.
+	if err := store.RecordDecision(ctx, "txn-sync-fail", DecisionCommit, parts); err != nil {
+		t.Fatalf("same-decision retry after Sync healed: %v", err)
 	}
 
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close store: %v", err)
 	}
 
-	// Reopening the store recovers the written DecisionCommit cleanly.
+	// Reopening the store recovers the resolved DecisionCommit cleanly.
 	reopened, err := OpenTwoPCCoordinatorStore(logPath)
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
@@ -1313,8 +1379,8 @@ func TestTwoPCCoordinatorStore_SyncFailureAmbiguousAndFencesConflict(t *testing.
 	defer func() { _ = reopened.Close() }()
 
 	rec, ok := reopened.LookupDecision("txn-sync-fail")
-	if !ok || rec.Decision != DecisionCommit || rec.Resolved {
-		t.Fatalf("expected reopened DecisionCommit unresolved, got ok=%v rec=%+v", ok, rec)
+	if !ok || rec.Decision != DecisionCommit || !rec.Resolved || rec.SyncPending {
+		t.Fatalf("expected reopened resolved DecisionCommit with SyncPending=false, got ok=%v rec=%+v", ok, rec)
 	}
 }
 
@@ -1731,5 +1797,122 @@ func TestTwoPCShardParticipant_PartialUniqueIndexAllowsNonMatchingDuplicates(t *
 		{Collection: "app.partial", DocumentID: []byte("p4"), Document: active2, Op: Shard2PCWriteInsert},
 	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
 		t.Fatalf("second active doc with same email: got %v, want ErrUniqueIndexConflict", err)
+	}
+}
+
+func TestTwoPCShardParticipant_NativeCOWUniqueIndexValidateAtPrepare(t *testing.T) {
+	ctx := context.Background()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.MaxWALBytes = -1
+	opts.ValueLog.Generational.Policy = treedb.ValueLogGenerationOff
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open(cow_btree): %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	})
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.native_uniq",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_email_unique",
+			Field:     "email",
+			ValueType: collections.IndexValueBSONOrderedV2,
+			Unique:    true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	doc1, err := bson.Marshal(bson.D{{Key: "_id", Value: "n1"}, {Key: "email", Value: "alice@example.com"}})
+	if err != nil {
+		t.Fatalf("marshal doc1: %v", err)
+	}
+	doc2Dup, err := bson.Marshal(bson.D{{Key: "_id", Value: "n2"}, {Key: "email", Value: "alice@example.com"}})
+	if err != nil {
+		t.Fatalf("marshal doc2Dup: %v", err)
+	}
+	doc3OK, err := bson.Marshal(bson.D{{Key: "_id", Value: "n3"}, {Key: "email", Value: "bob@example.com"}})
+	if err != nil {
+		t.Fatalf("marshal doc3OK: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-native",
+		Manager: mgr,
+	})
+
+	// 1. Within-batch duplicate in native/COW mode must fail at Prepare.
+	if _, err := p.Prepare(ctx, "txn-native-batch", 1, []Shard2PCWrite{
+		{Collection: "app.native_uniq", DocumentID: []byte("n1"), Document: doc1, Op: Shard2PCWriteInsert},
+		{Collection: "app.native_uniq", DocumentID: []byte("n2"), Document: doc2Dup, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("native/COW within-batch unique conflict: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Commit doc1, then verify both direct tx.Validate(ctx) and Shard2PCParticipant.Prepare
+	//    reject doc2Dup with ErrUniqueIndexConflict and zero side effects.
+	rcpt1, err := p.Prepare(ctx, "txn-native-1", 1, []Shard2PCWrite{
+		{Collection: "app.native_uniq", DocumentID: []byte("n1"), Document: doc1, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare doc1: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-native-1", rcpt1.CommitToken); err != nil {
+		t.Fatalf("Commit doc1: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(collections.TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Insert("app.native_uniq", []byte("n2"), doc2Dup); err != nil {
+		_ = tx.Abort()
+		t.Fatalf("tx.Insert doc2Dup: %v", err)
+	}
+	if err := tx.Validate(ctx); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		_ = tx.Abort()
+		t.Fatalf("native/COW tx.Validate(ctx) duplicate unique value: got %v, want ErrUniqueIndexConflict", err)
+	}
+	if err := tx.Abort(); err != nil {
+		t.Fatalf("tx.Abort: %v", err)
+	}
+
+	if _, err := p.Prepare(ctx, "txn-native-dup", 1, []Shard2PCWrite{
+		{Collection: "app.native_uniq", DocumentID: []byte("n2"), Document: doc2Dup, Op: Shard2PCWriteInsert},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("native/COW committed unique conflict at Prepare: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 3. Distinct email succeeds at Prepare & Commit, and doc2Dup was never persisted.
+	rcpt3, err := p.Prepare(ctx, "txn-native-3", 1, []Shard2PCWrite{
+		{Collection: "app.native_uniq", DocumentID: []byte("n3"), Document: doc3OK, Op: Shard2PCWriteInsert},
+	})
+	if err != nil {
+		t.Fatalf("Prepare doc3OK: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-native-3", rcpt3.CommitToken); err != nil {
+		t.Fatalf("Commit doc3OK: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.native_uniq")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, found, err := col.GetInto([]byte("n2"), nil); err != nil || found {
+		t.Fatalf("doc2Dup must not exist after rejected Validate/Prepare: found=%v err=%v", found, err)
 	}
 }

@@ -101,6 +101,7 @@ type TwoPCRecord struct {
 	Decision     TwoPCDecision      `json:"decision"`
 	Participants []TwoPCParticipant `json:"participants"`
 	Resolved     bool               `json:"resolved"`
+	SyncPending  bool               `json:"-"`
 	CreatedAt    time.Time          `json:"created_at"`
 	UpdatedAt    time.Time          `json:"updated_at"`
 }
@@ -358,6 +359,12 @@ func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string
 			return fmt.Errorf("%w: txn %q already recorded %s, cannot record %s",
 				ErrTwoPCConflictingDecision, txnID, existing.Decision, decision)
 		}
+		if existing.SyncPending {
+			if err := s.syncLogLocked(); err != nil {
+				return err
+			}
+			s.clearSyncPendingLocked()
+		}
 		return nil
 	}
 
@@ -376,12 +383,71 @@ func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string
 	if written {
 		// Retain the decision in memory whenever bytes were written to the log
 		// file (even if Sync failed) so conflicting decisions are fenced and
-		// match what disk replay will recover.
+		// match what disk replay will recover. Mark SyncPending until a
+		// subsequent Sync() succeeds so Phase 2 is never driven before durability.
+		if err != nil {
+			rec.SyncPending = true
+		} else {
+			s.clearSyncPendingLocked()
+		}
 		s.records[txnID] = rec
 	}
 	if err != nil {
 		return err
 	}
+	return nil
+}
+
+func (s *TwoPCCoordinatorStore) syncLogLocked() error {
+	if s.closed || s.file == nil {
+		return ErrTwoPCStoreClosed
+	}
+	syncFn := s.syncFn
+	if syncFn == nil {
+		syncFn = func(f *os.File) error { return f.Sync() }
+	}
+	if err := syncFn(s.file); err != nil {
+		return fmt.Errorf("%w: sync 2pc log: %v", collections.ErrCommitAmbiguous, err)
+	}
+	return nil
+}
+
+func (s *TwoPCCoordinatorStore) clearSyncPendingLocked() {
+	for id, r := range s.records {
+		if r.SyncPending {
+			r.SyncPending = false
+			s.records[id] = r
+		}
+	}
+}
+
+// EnsureSynced verifies that txnID's written decision record has been durably
+// fsynced to disk. If the record is currently SyncPending (because an earlier
+// Sync failed after writing bytes), EnsureSynced re-runs fsync and clears
+// SyncPending on success.
+func (s *TwoPCCoordinatorStore) EnsureSynced(ctx context.Context, txnID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if txnID == "" {
+		return ErrTwoPCInvalidTxnID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.file == nil {
+		return ErrTwoPCStoreClosed
+	}
+	rec, ok := s.records[txnID]
+	if !ok || !rec.SyncPending {
+		return nil
+	}
+	if err := s.syncLogLocked(); err != nil {
+		return err
+	}
+	s.clearSyncPendingLocked()
 	return nil
 }
 
@@ -1667,6 +1733,15 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			break
 		}
 		stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
+		if rec.SyncPending {
+			if err := r.store.EnsureSynced(stepCtx, rec.TxnID); err != nil {
+				if r.onError != nil {
+					r.onError(rec.TxnID, "", err)
+				}
+				cancel()
+				continue
+			}
+		}
 		allOK := true
 		for _, p := range rec.Participants {
 			var err error
@@ -1752,6 +1827,15 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			if rec, exists := r.store.LookupDecision(txnID); exists {
 				if rec.Decision == DecisionAbort {
 					stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
+					if rec.SyncPending {
+						if err := r.store.EnsureSynced(stepCtx, txnID); err != nil {
+							if r.onError != nil {
+								r.onError(txnID, "", err)
+							}
+							cancel()
+							continue
+						}
+					}
 					allOK := true
 					for _, gid := range groupIDs {
 						if err := r.driver.AbortShard(stepCtx, txnID, gid); err != nil && !errors.Is(err, ErrTwoPCNotPrepared) {

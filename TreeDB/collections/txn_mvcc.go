@@ -1355,7 +1355,16 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 			return err
 		}
 	}
-	if validateOnly || !stagedMutations {
+	if !stagedMutations {
+		return nil
+	}
+	if validateOnly {
+		if err := ntx.finalizeNativeRows(false); err != nil {
+			if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
+				return ErrTxnConflict
+			}
+			return err
+		}
 		return nil
 	}
 	if tx.beforeNativeCommit != nil {
