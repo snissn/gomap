@@ -364,6 +364,16 @@ func (r *CachedRangeReaderAt) PrefetchRange(ctx context.Context, offset, length 
 	}
 	startBlock := offset / r.blockSize
 	endBlock := (end - 1) / r.blockSize
+	if r.diskCache == nil && r.ramCache != nil {
+		// Avoid eager prefetching when no disk cache is configured and the
+		// requested block range cannot fit in the RAM cache: fetching the whole
+		// range upfront would evict earlier blocks before ReadAt consumes them,
+		// causing double origin traffic instead of letting ReadAt's windowed
+		// parallel prefetch stream the range once.
+		if rangeBytes := (endBlock - startBlock + 1) * r.blockSize; rangeBytes > r.ramCache.MaxBytes() {
+			return nil
+		}
+	}
 	return r.prefetchBlockRange(ctx, startBlock, endBlock)
 }
 

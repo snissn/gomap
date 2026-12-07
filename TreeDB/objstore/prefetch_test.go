@@ -405,3 +405,44 @@ func TestCachedRangeReaderAt_ReadAt_SmallRAMCacheWindowing(t *testing.T) {
 		t.Fatalf("ReadAt payload mismatch with small RAMCache windowing")
 	}
 }
+
+func TestCachedRangeReaderAt_PrefetchRange_SkipsWhenExceedsRAMCache(t *testing.T) {
+	const (
+		payloadSize = 4 << 20 // 4 MiB
+		etag        = `"etag-skip-small-ram"`
+		key         = "objects/tca/skip-small-ram.tca"
+	)
+	payload := deterministicPayload(payloadSize)
+	sha := sha256HexForPrefetchTest(payload)
+
+	srv, totalCalls, _ := startSimulatedRTTRangeServer(t, payload, etag, 0, 0)
+	backend := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+
+	// RAMCache (1 MiB) is smaller than payloadSize (4 MiB) and DiskCache is nil.
+	reader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize:           objstore.DefaultBlockSize,
+		PrefetchConcurrency: 4,
+		RAMCache:            objstore.NewSharedRangeBlockCache(1 << 20),
+		ETag:                etag,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	if err := reader.PrefetchRange(context.Background(), 0, payloadSize); err != nil {
+		t.Fatalf("PrefetchRange: %v", err)
+	}
+	if got := totalCalls.Load(); got != 0 {
+		t.Fatalf("PrefetchRange issued %d origin calls despite range exceeding RAMCache capacity with no disk cache", got)
+	}
+
+	got := make([]byte, payloadSize)
+	n, err := reader.ReadAt(got, 0)
+	if err != nil || n != payloadSize {
+		t.Fatalf("ReadAt after skipped PrefetchRange: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("ReadAt payload mismatch")
+	}
+}
