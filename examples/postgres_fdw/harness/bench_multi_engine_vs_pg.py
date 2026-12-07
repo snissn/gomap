@@ -345,7 +345,7 @@ def main() -> int:
     records: list[dict] = []
     with tempfile.TemporaryDirectory(prefix="treedb-wave4c-") as tmp_str:
         tmp_dir = Path(tmp_str)
-        native_bin = Path(args.native_bin) if args.native_bin else build_native_sql_bench(tmp_dir)
+        native_bin = Path(args.native_bin).resolve() if args.native_bin else build_native_sql_bench(tmp_dir)
         tdb_res = run_treedb_multi_engine(native_bin, args.rows, args.vec_rows)
         tdb_htap = tdb_res["multi_engine_hybrid"]
         tdb_vec = tdb_res["multi_engine_vector"]
