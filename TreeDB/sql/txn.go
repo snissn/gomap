@@ -213,12 +213,9 @@ func (t *sqlTx) Commit() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
-	var unlock func()
 	if t.conn != nil {
-		unlock = t.conn.detachTxDDLUnlock()
-		t.conn.clearActiveTx(tx)
+		return t.conn.commitActiveTx(context.Background(), tx)
 	}
-	defer releaseTxDDLUnlock(unlock)
 	if err := tx.Commit(context.Background()); err != nil {
 		_ = tx.Abort()
 		return err
@@ -235,6 +232,9 @@ func (t *sqlTx) Rollback() error {
 	t.tx = nil
 	var unlock func()
 	if t.conn != nil {
+		if t.conn.connector != nil {
+			cleanupRolledBackSerialSequences(t.conn.connector.mgr, tx)
+		}
 		unlock = t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
 	}
@@ -249,6 +249,8 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txManagedByDriver = false
 		c.stagedTemplateJSON = nil
 		c.savepoints = nil
+		c.txDDLOps = nil
+		c.txTempTables = nil
 	}
 }
 
@@ -260,14 +262,21 @@ func (c *sqlConn) abortActiveTx() error {
 		c.txManagedByDriver = false
 		c.stagedTemplateJSON = nil
 		c.savepoints = nil
+		c.txDDLOps = nil
+		c.txTempTables = nil
 		return nil
 	}
 	tx := c.activeTx
+	if c.connector != nil {
+		cleanupRolledBackSerialSequences(c.connector.mgr, tx)
+	}
 	c.activeTx = nil
 	c.inReadOnlyTx = false
 	c.txManagedByDriver = false
 	c.stagedTemplateJSON = nil
 	c.savepoints = nil
+	c.txDDLOps = nil
+	c.txTempTables = nil
 	return tx.Abort()
 }
 
@@ -450,6 +459,8 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 		c.savepoints = append(c.savepoints, sqlSavepoint{
 			name:               name,
 			stagedTemplateJSON: cloneStagedTemplateJSON(c.stagedTemplateJSON),
+			txDDLOpsLen:        len(c.txDDLOps),
+			txTempTables:       cloneStringBoolMap(c.txTempTables),
 		})
 		return driver.RowsAffected(0), nil
 
@@ -460,6 +471,10 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 		for i := len(c.savepoints) - 1; i >= 0; i-- {
 			if c.savepoints[i].name == name {
 				c.stagedTemplateJSON = cloneStagedTemplateJSON(c.savepoints[i].stagedTemplateJSON)
+				if c.savepoints[i].txDDLOpsLen <= len(c.txDDLOps) {
+					c.txDDLOps = c.txDDLOps[:c.savepoints[i].txDDLOpsLen]
+				}
+				c.txTempTables = cloneStringBoolMap(c.savepoints[i].txTempTables)
 				c.savepoints = c.savepoints[:i+1]
 				break
 			}
@@ -951,16 +966,7 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		if c.activeTx == nil {
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
-		tx := c.activeTx
-		unlock := c.detachTxDDLUnlock()
-		defer releaseTxDDLUnlock(unlock)
-		c.clearActiveTx(tx)
-		if err := ctx.Err(); err != nil {
-			_ = tx.Abort()
-			return nil, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			_ = tx.Abort()
+		if err := c.commitActiveTx(ctx, c.activeTx); err != nil {
 			return nil, err
 		}
 		return driver.RowsAffected(0), nil
@@ -970,6 +976,9 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
+		if c.connector != nil {
+			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
+		}
 		unlock := c.detachTxDDLUnlock()
 		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
@@ -1003,9 +1012,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
-	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
-		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt,
-		*CreateViewStmt, *DropViewStmt:
+	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -1105,6 +1112,24 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		}
 		return driver.RowsAffected(n), nil
 
+	case *CreateTableStmt:
+		return c.execCreateTableInTx(ctx, s, params)
+
+	case *DropTableStmt:
+		return c.execDropTableInTx(ctx, s)
+
+	case *CreateIndexStmt:
+		return c.execCreateIndexInTx(ctx, s)
+
+	case *DropIndexStmt:
+		return c.execDropIndexInTx(ctx, s)
+
+	case *AlterTableAddColumnStmt:
+		return c.execAlterTableAddColumnInTx(ctx, s)
+
+	case *AlterTableStmt:
+		return c.execAlterTableInTx(ctx, s)
+
 	default:
 		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, or DROP", ErrSyntax)
 	}
@@ -1125,18 +1150,18 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
-		col, err := c.connector.mgr.OpenCollection(sel.From.Name)
-		if err != nil {
-			if errors.Is(err, collections.ErrCollectionNotFound) {
+		if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
+			if errors.Is(metaErr, collections.ErrCollectionNotFound) {
 				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 					rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 				} else {
-					return 0, nil, err
+					return 0, nil, metaErr
 				}
 			} else {
-				return 0, nil, err
+				return 0, nil, metaErr
 			}
 		} else {
+			col := openCollectionOptionalInTx(c.connector.mgr, sel.From.Name)
 			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
 			if err != nil {
 				return 0, nil, err
@@ -1191,11 +1216,8 @@ func (c *sqlConn) execInsertReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col, err := c.connector.mgr.OpenCollection(effectiveStmt.Table)
-	if err != nil {
-		return nil, err
-	}
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	col := openCollectionOptionalInTx(c.connector.mgr, effectiveStmt.Table)
+	format := docFormatForTx(col, meta)
 	dbName := DatabaseNameFromContext(ctx)
 	if err := prevalidateReturningProjection(meta, effectiveStmt.Table, dbName, effectiveStmt.Returning, params); err != nil {
 		return nil, err
@@ -1350,11 +1372,8 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col, err := c.connector.mgr.OpenCollection(stmt.Table)
-	if err != nil {
-		return nil, err
-	}
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	col := openCollectionOptionalInTx(c.connector.mgr, stmt.Table)
+	format := docFormatForTx(col, meta)
 	qOpts := c.connector.cfg.queryOpts
 	budget := newMemBudget(qOpts)
 
@@ -1533,11 +1552,8 @@ func (c *sqlConn) execDeleteReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	col, err := c.connector.mgr.OpenCollection(stmt.Table)
-	if err != nil {
-		return nil, err
-	}
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	col := openCollectionOptionalInTx(c.connector.mgr, stmt.Table)
+	format := docFormatForTx(col, meta)
 	qOpts := c.connector.cfg.queryOpts
 	budget := newMemBudget(qOpts)
 
@@ -1675,11 +1691,8 @@ func execInsertInTx(
 	if err != nil {
 		return 0, err
 	}
-	col, err := mgr.OpenCollection(stmt.Table)
-	if err != nil {
-		return 0, err
-	}
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	col := openCollectionOptionalInTx(mgr, stmt.Table)
+	format := docFormatForTx(col, meta)
 
 	effectiveStmt := stmt
 	if len(stmt.Columns) == 0 {
@@ -1912,11 +1925,8 @@ func execUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
-	col, err := mgr.OpenCollection(stmt.Table)
-	if err != nil {
-		return 0, err
-	}
-	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	col := openCollectionOptionalInTx(mgr, stmt.Table)
+	format := docFormatForTx(col, meta)
 
 	var (
 		ids       [][]byte
@@ -2071,6 +2081,18 @@ func patchDocBytesForTx(
 		b, chg, err := patchBSONDocument(current, ops)
 		return b, nil, chg, err
 	case collections.DocumentFormatTemplateV1:
+		if col == nil && hasStagedRawJSON {
+			patchedJSON, chg, err := patchJSONDocument(stagedRawJSON, ops)
+			if err != nil || !chg {
+				return nil, nil, false, err
+			}
+			var enc collections.TemplateV1Encoder
+			reencoded, err := enc.EncodeDocumentJSON(patchedJSON)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			return reencoded, patchedJSON, true, nil
+		}
 		activeOps := ops
 		if hasIncOp(ops) {
 			filtered, err := filterTemplateV1IncOpsForRawDoc(col, current, ops)
@@ -2114,13 +2136,11 @@ func execDeleteInTx(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Meta(stmt.Table); err != nil {
-		return 0, err
-	}
-	col, err := mgr.OpenCollection(stmt.Table)
+	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
 		return 0, err
 	}
+	col := openCollectionOptionalInTx(mgr, stmt.Table)
 
 	var ids [][]byte
 	if stmt.Using != nil {
@@ -2135,7 +2155,7 @@ func execDeleteInTx(
 		ids = joinRes.matchedIDs
 	} else {
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 			return 0, err
 		} else if ok {
 			deleted, err := tx.Delete(stmt.Table, pointID)
@@ -2258,7 +2278,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))
 		}
-		tables, err := ListTables(ctx, c.connector.mgr)
+		tables, err := listTablesInTx(ctx, c.connector.mgr, c.activeTx)
 		if err != nil {
 			return nil, err
 		}
@@ -2342,15 +2362,15 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
 	}
-	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
-	if err != nil {
-		if errors.Is(err, collections.ErrCollectionNotFound) {
+	if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
+		if errors.Is(metaErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
 				return c.execExtendedSelectInTx(ctx, sel, params)
 			}
 		}
-		return nil, err
+		return nil, metaErr
 	}
+	col := openCollectionOptionalInTx(c.connector.mgr, sel.From.Name)
 	if sel.Explain {
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
@@ -2417,15 +2437,15 @@ func loadCollectionToMemTableInTx(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Meta(name); err != nil {
+	meta, err := tx.Meta(name)
+	if err != nil {
 		return nil, err
 	}
 
-	meta := col.Meta()
-	docFmt := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	docFmt := docFormatForTx(col, meta)
 
 	var mat *collections.StoredDocumentJSONMaterializer
-	if docFmt == collections.DocumentFormatTemplateV1 {
+	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
 		var err error
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -2508,7 +2528,7 @@ func loadCollectionToMemTableInTx(
 		}
 
 		var proj *collections.RowFieldProjector
-		if len(projPaths) > 0 {
+		if len(projPaths) > 0 && col != nil {
 			var err error
 			proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
 			if err != nil {
@@ -2547,6 +2567,10 @@ func loadCollectionToMemTableInTx(
 						return false, err
 					}
 					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
+						return false, err
+					}
+				} else {
+					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, meta.Options.RowSchema, tuple); err != nil {
 						return false, err
 					}
 				}
@@ -2706,7 +2730,8 @@ func executeSelectInTx(
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if _, err := tx.Meta(sel.From.Name); err != nil {
+	txMeta, err := tx.Meta(sel.From.Name)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -2723,7 +2748,7 @@ func executeSelectInTx(
 		col:           col,
 		databaseName:  DatabaseNameFromContext(ctx),
 		sessionLookup: SessionParamLookupFromContext(ctx),
-		meta:          col.Meta(),
+		meta:          txMeta,
 		stmt:          sel,
 		params:        params,
 		primaryTable:  sel.From.Name,
@@ -2767,7 +2792,7 @@ func executeSelectInTx(
 		lockSkipLocked = sel.Locking.Wait == RowLockSkipLocked
 	}
 
-	docFmt := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	docFmt := docFormatForTx(col, txMeta)
 	cs := &CompiledSelect{
 		Explain:      sel.Explain,
 		LimitZero:    sc.limitZero,
@@ -2824,7 +2849,7 @@ func executeSelectInTx(
 		if lockMode != collections.RowLockModeNone {
 			return nil, nil, fmt.Errorf("%w: FOR UPDATE/SHARE is not allowed with GROUP BY or aggregate functions", ErrUnsupportedSQL)
 		}
-		res, err := executeGroupedSelectInTx(ctx, col, tx, stagedTemplateJSON, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
+		res, err := executeGroupedSelectInTx(ctx, col, tx, txMeta, stagedTemplateJSON, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2856,7 +2881,7 @@ func executeSelectInTx(
 	}
 
 	var proj *collections.RowFieldProjector
-	if len(paths) > 0 {
+	if len(paths) > 0 && col != nil {
 		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
 			return nil, nil, err
@@ -2870,7 +2895,7 @@ func executeSelectInTx(
 			_ = mat.Close()
 		}
 	}()
-	if docFmt == collections.DocumentFormatTemplateV1 && needsDoc {
+	if docFmt == collections.DocumentFormatTemplateV1 && needsDoc && col != nil {
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
 			return nil, nil, err
@@ -2887,11 +2912,37 @@ func executeSelectInTx(
 		rowDoc := doc
 		rowFmt := docFmt
 		rowMat := mat
-		if proj != nil {
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, id); ok {
+				rowDoc = stagedRaw
+				rowFmt = collections.DocumentFormatJSON
+				rowMat = nil
+				if len(paths) > 0 {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, txMeta.Options.RowSchema, tuple); err != nil {
+						return query.Row{}, nil, false, err
+					}
+				}
+			} else if proj != nil {
+				if _, err := proj.Extract(doc, scalars); err != nil {
+					return query.Row{}, nil, false, err
+				}
+				if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
+					return query.Row{}, nil, false, err
+				}
+			} else if len(paths) > 0 {
+				if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, txMeta.Options.RowSchema, tuple); err != nil {
+					return query.Row{}, nil, false, err
+				}
+			}
+		} else if proj != nil {
 			if _, err := proj.Extract(doc, scalars); err != nil {
 				return query.Row{}, nil, false, err
 			}
 			if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
+				return query.Row{}, nil, false, err
+			}
+		} else if len(paths) > 0 {
+			if err := extractDocFieldsWithoutColForTx(docFmt, doc, paths, txMeta.Options.RowSchema, tuple); err != nil {
 				return query.Row{}, nil, false, err
 			}
 		}
@@ -3361,6 +3412,7 @@ func executeGroupedSelectInTx(
 	ctx context.Context,
 	col *collections.Collection,
 	tx *collections.Transaction,
+	txMeta collections.CollectionMeta,
 	stagedTemplateJSON map[string]map[string][]byte,
 	tableName string,
 	plan query.QueryPlan,
@@ -3439,7 +3491,7 @@ func executeGroupedSelectInTx(
 
 	paths := *pathsPtr
 	var proj *collections.RowFieldProjector
-	if len(paths) > 0 {
+	if len(paths) > 0 && col != nil {
 		var err error
 		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
 		if err != nil {
@@ -3454,7 +3506,7 @@ func executeGroupedSelectInTx(
 			_ = mat.Close()
 		}
 	}()
-	if docFmt == collections.DocumentFormatTemplateV1 && needsDocPtr != nil && *needsDocPtr {
+	if docFmt == collections.DocumentFormatTemplateV1 && needsDocPtr != nil && *needsDocPtr && col != nil {
 		var matErr error
 		mat, matErr = col.NewStoredDocumentJSONMaterializer()
 		if matErr != nil {
@@ -3506,11 +3558,37 @@ func executeGroupedSelectInTx(
 		rowDoc := rec.Document
 		rowFmt := docFmt
 		rowMat := mat
-		if proj != nil {
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, tableName, rec.ID); ok {
+				rowDoc = stagedRaw
+				rowFmt = collections.DocumentFormatJSON
+				rowMat = nil
+				if len(paths) > 0 {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, txMeta.Options.RowSchema, tuple); err != nil {
+						return false, err
+					}
+				}
+			} else if proj != nil {
+				if _, err := proj.Extract(rec.Document, scalars); err != nil {
+					return false, err
+				}
+				if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
+					return false, err
+				}
+			} else if len(paths) > 0 {
+				if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, paths, txMeta.Options.RowSchema, tuple); err != nil {
+					return false, err
+				}
+			}
+		} else if proj != nil {
 			if _, err := proj.Extract(rec.Document, scalars); err != nil {
 				return false, err
 			}
 			if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
+				return false, err
+			}
+		} else if len(paths) > 0 {
+			if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, paths, txMeta.Options.RowSchema, tuple); err != nil {
 				return false, err
 			}
 		}

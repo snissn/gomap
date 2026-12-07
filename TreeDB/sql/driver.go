@@ -619,6 +619,8 @@ func isASCIIAlpha(b byte) bool {
 type sqlSavepoint struct {
 	name               string
 	stagedTemplateJSON map[string]map[string][]byte
+	txDDLOpsLen        int
+	txTempTables       map[string]bool
 }
 
 type sqlConn struct {
@@ -629,6 +631,8 @@ type sqlConn struct {
 	txManagedByDriver         bool
 	stagedTemplateJSON        map[string]map[string][]byte
 	savepoints                []sqlSavepoint
+	txDDLOps                  []txDDLOp
+	txTempTables              map[string]bool
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64

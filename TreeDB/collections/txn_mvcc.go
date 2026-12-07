@@ -238,6 +238,7 @@ type txnCollectionState struct {
 	col               *Collection
 	view              *CollectionReadView
 	meta              CollectionMeta
+	origMeta          CollectionMeta
 	nativeIncarnation uint64
 	nativeDocGen      uint64
 	legacyDomain      *collectionWriteDomain
@@ -248,11 +249,38 @@ type txnCollectionState struct {
 	snapDocCache      map[string][]byte // cached snapshot doc bytes for written/read keys
 	snapBaseSeq       map[string]uint64 // per-key txn sequence when baseline was captured
 	hasWrites         bool
+
+	// Transactional DDL overlay state (staged in-memory until commit).
+	stagedCreated bool
+	stagedDropped bool
+	schemaAltered bool
+	indexAltered  bool
+	existedInSnap bool
 }
 
 type txnSavepointCollection struct {
-	writes    map[string]txnStagedWrite
-	hasWrites bool
+	writes        map[string]txnStagedWrite
+	hasWrites     bool
+	meta          CollectionMeta
+	stagedCreated bool
+	stagedDropped bool
+	schemaAltered bool
+	indexAltered  bool
+	existedInSnap bool
+}
+
+// TxnStagedDDLState summarizes the staged DDL overlay state of a collection
+// inside an active Transaction.
+type TxnStagedDDLState struct {
+	Name          string
+	Meta          CollectionMeta
+	OrigMeta      CollectionMeta
+	StagedCreated bool
+	StagedDropped bool
+	SchemaAltered bool
+	IndexAltered  bool
+	ExistedInSnap bool
+	HasWrites     bool
 }
 
 type txnSavepoint struct {
@@ -1067,6 +1095,9 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 
 	hasAnyWrites := false
 	for _, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
 		if st.hasWrites && len(st.writes) > 0 {
 			hasAnyWrites = true
 			break
@@ -1131,15 +1162,21 @@ func (tx *Transaction) Savepoint(name string) error {
 
 	var spCols map[string]txnSavepointCollection
 	for colName, st := range tx.collections {
-		if !st.hasWrites && len(st.writes) == 0 {
+		if !st.hasWrites && len(st.writes) == 0 && !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
 			continue
 		}
 		if spCols == nil {
 			spCols = make(map[string]txnSavepointCollection, len(tx.collections))
 		}
 		spCols[colName] = txnSavepointCollection{
-			writes:    cloneTxnWritesMap(st.writes),
-			hasWrites: st.hasWrites,
+			writes:        cloneTxnWritesMap(st.writes),
+			hasWrites:     st.hasWrites,
+			meta:          *st.meta.copy(),
+			stagedCreated: st.stagedCreated,
+			stagedDropped: st.stagedDropped,
+			schemaAltered: st.schemaAltered,
+			indexAltered:  st.indexAltered,
+			existedInSnap: st.existedInSnap,
 		}
 	}
 	tx.savepoints = append(tx.savepoints, txnSavepoint{
@@ -1182,9 +1219,26 @@ func (tx *Transaction) RollbackToSavepoint(name string) error {
 		if saved, ok := sp.collections[colName]; ok {
 			st.writes = cloneTxnWritesMap(saved.writes)
 			st.hasWrites = saved.hasWrites
+			st.meta = *saved.meta.copy()
+			st.stagedCreated = saved.stagedCreated
+			st.stagedDropped = saved.stagedDropped
+			st.schemaAltered = saved.schemaAltered
+			st.indexAltered = saved.indexAltered
+			st.existedInSnap = saved.existedInSnap
+		} else if !st.existedInSnap {
+			if st.view != nil {
+				_ = st.view.Close()
+				st.view = nil
+			}
+			delete(tx.collections, colName)
 		} else {
 			st.writes = nil
 			st.hasWrites = false
+			st.stagedCreated = false
+			st.stagedDropped = false
+			st.schemaAltered = false
+			st.indexAltered = false
+			st.meta = *st.origMeta.copy()
 		}
 	}
 	// Discard nested savepoints created after the target, keeping target active.
@@ -1250,6 +1304,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	hasAnyWrites := false
 	for _, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
 		if st.hasWrites && len(st.writes) > 0 {
 			hasAnyWrites = true
 			break
@@ -1397,6 +1454,9 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	}
 	if tx.collections != nil {
 		if st, ok := tx.collections[name]; ok {
+			if st.stagedDropped {
+				return nil, ErrCollectionNotFound
+			}
 			return st, nil
 		}
 	}
@@ -1497,9 +1557,11 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		col:               col,
 		view:              view,
 		meta:              meta,
+		origMeta:          *meta.copy(),
 		nativeIncarnation: nativeIncarnation,
 		nativeDocGen:      nativeDocGen,
 		legacyDomain:      legacyDomain,
+		existedInSnap:     true,
 	}
 	if tx.collections == nil {
 		tx.collections = make(map[string]*txnCollectionState, 4)
@@ -1509,7 +1571,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 }
 
 func (tx *Transaction) readFromViewLocked(st *txnCollectionState, id, dst []byte) ([]byte, bool, error) {
-	if st.view == nil {
+	if st.stagedCreated || st.stagedDropped || st.view == nil {
 		return dst[:0], false, nil
 	}
 	if st.view.nativeRead != nil {
@@ -1540,7 +1602,7 @@ func (tx *Transaction) readFromViewLocked(st *txnCollectionState, id, dst []byte
 }
 
 func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(DocumentRecord) (bool, error)) error {
-	if st.view == nil {
+	if st.stagedCreated || st.stagedDropped || st.view == nil {
 		return nil
 	}
 	if st.view.nativeRead != nil {
@@ -1689,6 +1751,10 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 		m.txnCollectionVer = make(map[string]uint64, 16)
 	}
 	for colName, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			m.txnCollectionVer[colName] = newSeq
+			continue
+		}
 		if st.hasWrites && len(st.writes) > 0 {
 			m.txnCollectionVer[colName] = newSeq
 		}
@@ -1838,6 +1904,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	boundColNames := make([]string, 0, len(tx.collections))
 	boundCols := make(map[string]struct{}, len(tx.collections))
 	for name, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
 		hasWrites := st.hasWrites && len(st.writes) > 0
 		if hasWrites {
 			writeColNames = append(writeColNames, name)
@@ -1852,6 +1921,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 
 	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts).
 	for colName, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
 		for docKey := range st.writes {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
 				return ErrTxnConflict
@@ -1901,6 +1973,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	// are bound in ntx and read via ntx.GetFrom so their read keys and catalog incarnations
 	// become dependencies validated atomically by ntx.Commit().
 	for colName, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
 		_, bound := boundCols[colName]
 		var roLiveRead *NativeJSONRead
 		if !bound {
@@ -2073,7 +2148,10 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 	m := tx.manager
 	// Collect touched collections in deterministic sorted order.
 	allNames := make([]string, 0, len(tx.collections))
-	for name := range tx.collections {
+	for name, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered {
+			continue
+		}
 		allNames = append(allNames, name)
 	}
 	sort.Strings(allNames)
@@ -2781,4 +2859,389 @@ func (tx *Transaction) emitChangeStreamEventsLocked() {
 	if len(drafts) > 0 {
 		tx.manager.emitChangeEvents(drafts)
 	}
+}
+
+// CollectionExistsInTx reports whether collectionName currently exists within
+// this transaction's view (accounting for staged CREATE/DROP TABLE DDL).
+func (tx *Transaction) CollectionExistsInTx(collectionName string) (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	if tx.collections != nil {
+		if st, ok := tx.collections[collectionName]; ok {
+			return !st.stagedDropped, nil
+		}
+	}
+	if _, err := tx.manager.OpenCollection(collectionName); err == nil {
+		return true, nil
+	} else if errors.Is(err, ErrCollectionNotFound) {
+		return false, nil
+	} else {
+		return false, err
+	}
+}
+
+// StageCreateCollection stages a new collection in the transaction's overlay
+// catalog without mutating CollectionManager until commit.
+func (tx *Transaction) StageCreateCollection(meta CollectionMeta) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	if err := ValidateCollectionName(meta.Name); err != nil {
+		return err
+	}
+	if tx.manager.nativeJSON == nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		return fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, meta.Name)
+	}
+	if tx.manager.nativeJSON == nil && (columnStoreWriteEnabled(meta) || meta.Options.ColumnSidecars != nil) {
+		return fmt.Errorf("%w: collection %q uses typed storage not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, meta.Name)
+	}
+	if columnStoreCanReconstructDocument(meta) || nativeColumnNeedsReconstruct(&meta) {
+		return fmt.Errorf("%w: collection %q uses retained columnar storage not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, meta.Name)
+	}
+	if collectionMetaUsesIndexedOverlayRoots(meta) {
+		return fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, meta.Name)
+	}
+
+	if tx.collections != nil {
+		if st, ok := tx.collections[meta.Name]; ok {
+			if !st.stagedDropped {
+				return fmt.Errorf("collections: collection %q already exists", meta.Name)
+			}
+			st.stagedDropped = false
+			st.stagedCreated = true
+			st.schemaAltered = false
+			st.indexAltered = false
+			st.meta = *meta.copy()
+			st.writes = nil
+			st.hasWrites = false
+			return nil
+		}
+	}
+	if _, err := tx.manager.OpenCollection(meta.Name); err == nil {
+		return fmt.Errorf("collections: collection %q already exists", meta.Name)
+	} else if !errors.Is(err, ErrCollectionNotFound) {
+		return err
+	}
+	if tx.collections == nil {
+		tx.collections = make(map[string]*txnCollectionState, 4)
+	}
+	tx.collections[meta.Name] = &txnCollectionState{
+		name:          meta.Name,
+		meta:          *meta.copy(),
+		origMeta:      *meta.copy(),
+		stagedCreated: true,
+		existedInSnap: false,
+	}
+	return nil
+}
+
+// StageDropCollection stages a collection drop in the transaction's overlay
+// catalog without mutating CollectionManager until commit.
+func (tx *Transaction) StageDropCollection(name string) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	if tx.collections != nil {
+		if st, ok := tx.collections[name]; ok {
+			if st.stagedDropped {
+				return ErrCollectionNotFound
+			}
+			st.stagedDropped = true
+			st.stagedCreated = false
+			st.schemaAltered = false
+			st.indexAltered = false
+			st.writes = nil
+			st.hasWrites = false
+			return nil
+		}
+	}
+	st, err := tx.ensureCollectionLocked(name)
+	if err != nil {
+		if errors.Is(err, ErrTxnUnsupportedSchema) {
+			col, oErr := tx.manager.OpenCollection(name)
+			if oErr != nil {
+				return oErr
+			}
+			meta := col.Meta()
+			if tx.collections == nil {
+				tx.collections = make(map[string]*txnCollectionState, 4)
+			}
+			tx.collections[name] = &txnCollectionState{
+				name:          name,
+				col:           col,
+				meta:          meta,
+				origMeta:      *meta.copy(),
+				existedInSnap: true,
+				stagedDropped: true,
+			}
+			return nil
+		}
+		return err
+	}
+	st.stagedDropped = true
+	st.stagedCreated = false
+	st.schemaAltered = false
+	st.indexAltered = false
+	st.writes = nil
+	st.hasWrites = false
+	return nil
+}
+
+// StageIndexMeta updates the staged index definitions on CollectionMeta for
+// collectionName without marking the table's row schema as rewritten.
+func (tx *Transaction) StageIndexMeta(collectionName string, newMeta CollectionMeta) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	st.meta = *newMeta.copy()
+	st.indexAltered = true
+	return nil
+}
+
+// StageAlterMeta updates the staged CollectionMeta for collectionName within
+// this transaction without mutating CollectionManager until commit.
+func (tx *Transaction) StageAlterMeta(collectionName string, newMeta CollectionMeta) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	st.meta = *newMeta.copy()
+	st.schemaAltered = true
+	return nil
+}
+
+// StageReplaceAllDocuments replaces the transaction's visible document set for
+// collectionName with docs (used when ALTER TABLE rewrites existing rows).
+func (tx *Transaction) StageReplaceAllDocuments(collectionName string, docs []DocumentRecord) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return ErrTxnReadOnly
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	var snapIDs [][]byte
+	if err := tx.scanViewLocked(st, func(rec DocumentRecord) (bool, error) {
+		snapIDs = append(snapIDs, append([]byte(nil), rec.ID...))
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	st.writes = make(map[string]txnStagedWrite, len(docs)+len(snapIDs))
+	st.hasWrites = false
+	for _, id := range snapIDs {
+		if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+			return err
+		}
+		tx.stageWriteLocked(st, txnStagedWrite{
+			op:       txnOpDelete,
+			changeOp: ChangeOpDelete,
+			docID:    id,
+		})
+	}
+	for _, rec := range docs {
+		if err := tx.captureSnapshotBaselineLocked(st, rec.ID); err != nil {
+			return err
+		}
+		tx.stageWriteLocked(st, txnStagedWrite{
+			op:       txnOpPut,
+			changeOp: ChangeOpReplace,
+			docID:    append([]byte(nil), rec.ID...),
+			document: cloneTxnDocumentBytes(rec.Document),
+		})
+	}
+	return nil
+}
+
+// HasStagedDDL reports whether this transaction has any staged DDL changes
+// (created, dropped, or schema-altered collections).
+func (tx *Transaction) HasStagedDDL() bool {
+	if tx == nil {
+		return false
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	for _, st := range tx.collections {
+		if st.stagedCreated || st.stagedDropped || st.schemaAltered || st.indexAltered {
+			return true
+		}
+	}
+	return false
+}
+
+// StagedDDLCollections returns a deterministic sorted snapshot of all
+// collections with staged DDL state in this transaction.
+func (tx *Transaction) StagedDDLCollections() []TxnStagedDDLState {
+	if tx == nil {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	var out []TxnStagedDDLState
+	for _, st := range tx.collections {
+		if !st.stagedCreated && !st.stagedDropped && !st.schemaAltered && !st.indexAltered {
+			continue
+		}
+		out = append(out, TxnStagedDDLState{
+			Name:          st.name,
+			Meta:          *st.meta.copy(),
+			OrigMeta:      *st.origMeta.copy(),
+			StagedCreated: st.stagedCreated,
+			StagedDropped: st.stagedDropped,
+			SchemaAltered: st.schemaAltered,
+			IndexAltered:  st.indexAltered,
+			ExistedInSnap: st.existedInSnap,
+			HasWrites:     st.hasWrites && len(st.writes) > 0,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// BindCreatedCollection binds a newly created live collection in CollectionManager
+// to its staged txnCollectionState during transactional DDL commit so subsequent
+// Transaction.Commit can atomically publish all staged writes into it.
+func (tx *Transaction) BindCreatedCollection(name string) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	st, ok := tx.collections[name]
+	if !ok {
+		return ErrCollectionNotFound
+	}
+	col, err := tx.manager.OpenCollection(name)
+	if err != nil {
+		return err
+	}
+	if tx.manager.nativeJSON != nil {
+		liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
+		if liveErr != nil {
+			return liveErr
+		}
+		if liveRead != nil {
+			if liveRead.collection != nil {
+				st.nativeIncarnation = liveRead.collection.incarnation
+			}
+			_ = liveRead.Close()
+		}
+		if st.nativeIncarnation == 0 {
+			return ErrTxnConflict
+		}
+	} else {
+		domain := col.writeDomain
+		if domain == nil || domain.dropped.Load() {
+			return ErrTxnConflict
+		}
+		st.legacyDomain = domain
+	}
+	st.col = col
+	if st.view != nil {
+		_ = st.view.Close()
+		st.view = nil
+	}
+	st.stagedCreated = false
+	st.schemaAltered = false
+	st.existedInSnap = false
+	if len(st.writes) > 0 {
+		st.snapExisted = make(map[string]bool, len(st.writes))
+		st.snapDocCache = make(map[string][]byte, len(st.writes))
+		for k := range st.writes {
+			st.snapExisted[k] = false
+			st.snapDocCache[k] = nil
+		}
+	}
+	return nil
+}
+
+// ClearCollectionForCommit removes collectionName from the transaction's commit
+// set after its staged DDL/DML publication has already been applied atomically.
+func (tx *Transaction) ClearCollectionForCommit(name string) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if st, ok := tx.collections[name]; ok {
+		if st.view != nil {
+			_ = st.view.Close()
+			st.view = nil
+		}
+		delete(tx.collections, name)
+	}
+}
+
+// CheckCollectionUnchanged verifies that an existing collection touched by
+// staged DDL still has the same live identity/incarnation it had when captured.
+func (tx *Transaction) CheckCollectionUnchanged(name string) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	st, ok := tx.collections[name]
+	if !ok || !st.existedInSnap {
+		return nil
+	}
+	if tx.manager.nativeJSON != nil {
+		liveRead, err := tx.manager.nativeJSON.Capture(name)
+		if err != nil {
+			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
+				return ErrTxnConflict
+			}
+			return err
+		}
+		var liveInc uint64
+		if liveRead != nil {
+			if liveRead.collection != nil {
+				liveInc = liveRead.collection.incarnation
+			}
+			_ = liveRead.Close()
+		}
+		if st.nativeIncarnation != 0 && liveInc != st.nativeIncarnation {
+			return ErrTxnConflict
+		}
+		return nil
+	}
+	if st.legacyDomain != nil {
+		if st.legacyDomain.dropped.Load() || tx.manager.existingWriteDomainForCollection(name) != st.legacyDomain {
+			return ErrTxnConflict
+		}
+	}
+	return nil
 }

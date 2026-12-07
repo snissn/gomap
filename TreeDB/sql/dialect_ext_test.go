@@ -970,9 +970,7 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		sql  string
 	}{
 		{"multi_stmt", `INSERT INTO items (_id, name, score) VALUES ('i2', 'b', 20); INSERT INTO items (_id, name, score) VALUES ('i3', 'c', 30)`},
-		{"drop_index", `DROP INDEX idx_score ON items`},
 		{"truncate", `TRUNCATE TABLE items`},
-		{"alter_add_column", `ALTER TABLE items ADD COLUMN extra TEXT NULL`},
 		{"create_view", `CREATE VIEW v2 AS SELECT _id FROM items`},
 		{"drop_view", `DROP VIEW v_items`},
 	}
@@ -980,6 +978,24 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		if _, err := tx.Exec(tc.sql); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 			t.Fatalf("%s inside tx: got err=%v, want ErrTransactionsUnsupported", tc.name, err)
 		}
+	}
+
+	// Transactional DDL (DROP INDEX, ALTER TABLE ADD COLUMN) is supported inside
+	// transactions and reverts cleanly via SAVEPOINT / ROLLBACK TO SAVEPOINT.
+	if _, err := tx.Exec(`SAVEPOINT sp_ddl_check`); err != nil {
+		t.Fatalf("savepoint: %v", err)
+	}
+	if _, err := tx.Exec(`DROP INDEX idx_score ON items`); err != nil {
+		t.Fatalf("drop_index inside tx: %v", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE items ADD COLUMN extra TEXT NULL`); err != nil {
+		t.Fatalf("alter_add_column inside tx: %v", err)
+	}
+	if _, err := tx.Exec(`ROLLBACK TO SAVEPOINT sp_ddl_check`); err != nil {
+		t.Fatalf("rollback to savepoint: %v", err)
+	}
+	if _, err := tx.Exec(`RELEASE SAVEPOINT sp_ddl_check`); err != nil {
+		t.Fatalf("release savepoint: %v", err)
 	}
 
 	// Pure literal SELECT (zero table reads) is safe and supported inside a transaction.

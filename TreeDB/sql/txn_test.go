@@ -515,11 +515,11 @@ func TestSQLTxn_FailClosedGuardsAndNonPoisoningErrors(t *testing.T) {
 		t.Fatalf("UPDATE _id in txn: expected ErrUnsupportedSQL, got %v", err)
 	}
 
-	// 2. DDL inside transaction fails closed with ErrTransactionsUnsupported.
+	// 2. Non-transactional DDL/utility statements fail closed with ErrTransactionsUnsupported.
 	for _, ddl := range []string{
-		`CREATE TABLE t_in_tx`,
-		`DROP TABLE accounts`,
-		`CREATE INDEX idx_bal ON accounts (balance)`,
+		`TRUNCATE TABLE accounts`,
+		`CREATE VIEW v_in_tx AS SELECT _id FROM accounts`,
+		`DROP VIEW IF EXISTS v_in_tx`,
 	} {
 		if _, err := tx.Exec(ddl); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 			t.Fatalf("DDL %q in txn: expected ErrTransactionsUnsupported, got %v", ddl, err)
