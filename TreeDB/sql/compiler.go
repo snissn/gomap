@@ -1540,7 +1540,7 @@ func trimTrailingSpacesExpr(e *query.Expr) *query.Expr {
 
 func isComparisonBinaryOp(op query.BinaryOp) bool {
 	switch op {
-	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom:
 		return true
 	default:
 		return false

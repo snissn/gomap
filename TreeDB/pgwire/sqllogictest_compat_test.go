@@ -48,6 +48,7 @@ func TestPGWire_SQLLogicCompat(t *testing.T) {
 		{"val_is_distinct_from_null", `SELECT 1 IS DISTINCT FROM NULL`, "t"},
 		{"val_is_not_distinct_from_same", `SELECT 42 IS NOT DISTINCT FROM 42`, "t"},
 		{"val_is_distinct_from_diff", `SELECT 42 IS DISTINCT FROM 43`, "t"},
+		{"char_cast_is_not_distinct_from", `SELECT CAST('a' AS CHAR(2)) IS NOT DISTINCT FROM CAST('a' AS CHAR(3))`, "t"},
 		{"nested_is_distinct_from_linear", `SELECT ((((((((((1 IS DISTINCT FROM 2) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM FALSE) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM NULL) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM FALSE) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM NULL) IS NOT DISTINCT FROM TRUE)`, "t"},
 		{"coalesce_null", `SELECT COALESCE(NULL, NULL, 42)`, "42"},
 		{"nullif_eq", `SELECT NULLIF(5, 5)`, "<NULL>"},
@@ -117,6 +118,16 @@ func TestPGWire_SQLLogicCompat(t *testing.T) {
 		gotLast, err := pgCompatScalar(t, c, `SELECT sal FROM slt_emp ORDER BY sal DESC NULLS LAST LIMIT 1`)
 		if err != nil || gotLast != "200" {
 			t.Fatalf("ORDER BY DESC NULLS LAST got (%q, %v), want (\"200\", nil)", gotLast, err)
+		}
+	})
+
+	t.Run("distinct_oid_is_bool", func(t *testing.T) {
+		res := c.simpleQuery(`SELECT 1 IS NOT DISTINCT FROM 1`)
+		if res.err != nil {
+			t.Fatalf("SELECT IS NOT DISTINCT FROM: %v", res.err)
+		}
+		if len(res.cols) != 1 || res.cols[0].oid != OIDBool {
+			t.Fatalf("advertised cols=%+v, want OIDBool (%d)", res.cols, OIDBool)
 		}
 	})
 

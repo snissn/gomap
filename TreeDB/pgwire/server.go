@@ -2357,8 +2357,10 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 	case *tdbsql.BinaryExpr:
 		switch x.Op {
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr:
 			return OIDBool
+		case query.OpConcat:
+			return OIDText
 		case query.OpDiv:
 			return OIDFloat8
 		case query.OpAdd, query.OpSub, query.OpMul:
