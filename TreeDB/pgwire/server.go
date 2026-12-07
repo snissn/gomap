@@ -1233,7 +1233,10 @@ func (c *connHandler) handleExecute(payload []byte) error {
 					return c.validateStreamSelectCols(sel, cols, schema, p.cols)
 				}, func(vals []query.Value) error {
 					if werr := c.wc.writeQueryValueDataRow(vals, p.cols); werr != nil {
-						wireErr = werr
+						var encErr valueEncodeError
+						if !errors.As(werr, &encErr) {
+							wireErr = werr
+						}
 						return werr
 					}
 					streamRows++

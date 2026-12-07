@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -36,25 +36,20 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		defer func() { _ = os.RemoveAll(dir) }()
 	}
 
-	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
-	opts.ValueLog.PointerThreshold = 1536
-	opts.ValueLog.Compression = treedb.ValueLogCompressionOff
-	opts.MemtableMode = "cow_btree"
-	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
-	opts.IndexOuterLeavesInValueLog = false
-	opts.LeafPageReadCacheEntries = -1
-	opts.MemtableShards = 1
-
-	owner, err := treedb.Open(opts)
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		return fmt.Errorf("save format config: %w", err)
+	}
+	owner, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
 	if err != nil {
 		return fmt.Errorf("open treedb: %w", err)
 	}
 	defer func() { _ = owner.Close() }()
-	backend, err := owner.NativeSemanticBackend()
-	if err != nil {
-		return fmt.Errorf("native semantic backend: %w", err)
-	}
-	mgr := collections.NewCollectionManager(backend)
+	mgr := collections.NewCollectionManager(owner)
 	defer func() { _ = mgr.Close() }()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
@@ -104,13 +99,17 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 	htapLoadSec := time.Since(t0).Seconds()
 
 	var hybEngine, hybRoute, hybIdxs, hybPreds, hybNotes string
-	if err := db.QueryRowContext(ctx, `EXPLAIN SELECT dept, COUNT(*), SUM(amount) FROM htap_events GROUP BY dept`).Scan(&hybEngine, &hybRoute, &hybIdxs, &hybPreds, &hybNotes); err != nil {
+	if err := db.QueryRowContext(ctx, `EXPLAIN SELECT dept, SUM(amount) FROM htap_events GROUP BY dept`).Scan(&hybEngine, &hybRoute, &hybIdxs, &hybPreds, &hybNotes); err != nil {
 		return fmt.Errorf("explain htap group by: %w", err)
+	}
+	if hybRoute != "column_sidecar" {
+		return fmt.Errorf("htap group by route = %q, want %q", hybRoute, "column_sidecar")
 	}
 
 	// Warmup + timed GROUP BY analytics over ENGINE = hybrid.
+	wantGroups := min(htapRows, numDepts)
 	for i := 0; i < 3; i++ {
-		if err := drainGroupBy(ctx, db, numDepts); err != nil {
+		if err := drainGroupBy(ctx, db, wantGroups); err != nil {
 			return err
 		}
 	}
@@ -118,7 +117,7 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 	groupLats := make([]float64, 0, groupIters)
 	for i := 0; i < groupIters; i++ {
 		st := time.Now()
-		if err := drainGroupBy(ctx, db, numDepts); err != nil {
+		if err := drainGroupBy(ctx, db, wantGroups); err != nil {
 			return err
 		}
 		groupLats = append(groupLats, float64(time.Since(st).Microseconds())/1000.0)
@@ -146,7 +145,7 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 	}
 	sort.Float64s(ptLats)
 
-	_ = emit.emit(map[string]any{
+	if err := emit.emit(map[string]any{
 		"op":             "multi_engine_hybrid",
 		"engine":         hybEngine,
 		"groupby_route":  hybRoute,
@@ -156,12 +155,14 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		"groupby_p95_ms": round1(groupLats[(len(groupLats)*95)/100]),
 		"point_p50_us":   round1(ptLats[len(ptLats)/2]),
 		"point_p95_us":   round1(ptLats[(len(ptLats)*95)/100]),
-	})
+	}); err != nil {
+		return err
+	}
 
-	// --- 2. ENGINE = vector (10,000 x 128d cosine ANN via SQL VECTOR_DISTANCE) ---
-	const vecRows = 10000
+	// --- 2. ENGINE = vector (4,000 x 128d cosine ANN via pure SQL VECTOR_DISTANCE) ---
+	const vecRows = 4000
 	const vecDim = 128
-	if _, err := db.ExecContext(ctx, `CREATE TABLE vec_items ENGINE = vector WITH (vector_field = 'emb', vector_dim = 128, metric = 'cosine')`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE vec_items (cat BIGINT NOT NULL, emb VECTOR(128) NOT NULL) ENGINE = vector WITH (vector_field = 'emb', vector_dim = 128, metric = 'cosine')`); err != nil {
 		return fmt.Errorf("create vec_items: %w", err)
 	}
 	makeUnitVec := func(seed int64) []float32 {
@@ -231,7 +232,11 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 			}
 			cnt++
 		}
+		rowErr := rows.Err()
 		_ = rows.Close()
+		if rowErr != nil {
+			return fmt.Errorf("vec ann iter %d rows: %w", i, rowErr)
+		}
 		if cnt != 10 {
 			return fmt.Errorf("vec ann returned %d rows, want 10", cnt)
 		}
@@ -239,7 +244,7 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 	}
 	sort.Float64s(vecLats)
 
-	_ = emit.emit(map[string]any{
+	if err := emit.emit(map[string]any{
 		"op":          "multi_engine_vector",
 		"engine":      vecEngine,
 		"ann_route":   vecRoute,
@@ -248,12 +253,14 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		"load_rows_s": int64(float64(vecRows) / vecLoadSec),
 		"ann_p50_ms":  round1(vecLats[len(vecLats)/2]),
 		"ann_p95_ms":  round1(vecLats[(len(vecLats)*95)/100]),
-	})
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
 func drainGroupBy(ctx context.Context, db *stdsql.DB, wantGroups int) error {
-	rows, err := db.QueryContext(ctx, `SELECT dept, COUNT(*), SUM(amount) FROM htap_events GROUP BY dept ORDER BY dept`)
+	rows, err := db.QueryContext(ctx, `SELECT dept, SUM(amount) FROM htap_events GROUP BY dept ORDER BY dept`)
 	if err != nil {
 		return err
 	}
@@ -261,8 +268,8 @@ func drainGroupBy(ctx context.Context, db *stdsql.DB, wantGroups int) error {
 	n := 0
 	for rows.Next() {
 		var dept string
-		var cnt, sum int64
-		if err := rows.Scan(&dept, &cnt, &sum); err != nil {
+		var sum int64
+		if err := rows.Scan(&dept, &sum); err != nil {
 			return err
 		}
 		n++

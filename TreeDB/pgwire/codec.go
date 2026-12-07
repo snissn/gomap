@@ -588,6 +588,13 @@ func (wc *wireConn) writeDataRow(vals []any, cols []colDesc) error {
 	return wc.writeMsg(respDataRow, b)
 }
 
+type valueEncodeError struct {
+	err error
+}
+
+func (e valueEncodeError) Error() string { return e.err.Error() }
+func (e valueEncodeError) Unwrap() error { return e.err }
+
 // writeQueryValueDataRow writes a PG wire DataRow directly from typed
 // query.Value slices without boxing through database/sql driver.Value or any.
 func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) error {
@@ -595,7 +602,8 @@ func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) e
 	b = binary.BigEndian.AppendUint16(b, uint16(len(vals)))
 	for i := range vals {
 		v := vals[i]
-		if v.Kind == query.KindMissing || v.Kind == query.KindNull {
+		switch v.Kind {
+		case query.KindMissing, query.KindNull, query.KindObjectID:
 			b = binary.BigEndian.AppendUint32(b, 0xffffffff) // -1 = NULL
 			continue
 		}
@@ -616,7 +624,7 @@ func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) e
 		}
 		if err != nil {
 			wc.writeBuf = b[:0]
-			return err
+			return valueEncodeError{err: err}
 		}
 		binary.BigEndian.PutUint32(b[lenPos:lenPos+4], uint32(len(b)-startPos))
 	}

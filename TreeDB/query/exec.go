@@ -2183,9 +2183,14 @@ func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *Execu
 		}
 
 		// Direct slab-backed []Row materialization (zero stagedRow, zero double-clone, zero sort).
+		// Cap initial slab chunk to 256 rows so large result sets respect MaxMemoryBytes
+		// incrementally instead of pre-allocating an unbounded value slab up front.
 		initCap := len(res.Rows)
 		if limitTarget > 0 && limitTarget < initCap {
 			initCap = limitTarget
+		}
+		if initCap > 256 {
+			initCap = 256
 		}
 		var valSlab []Value
 		if numOutCols > 0 && initCap > 0 {
@@ -3418,8 +3423,12 @@ func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged 
 			return nil, ErrMemoryLimitExceeded
 		}
 
+		var rowID []byte
+		if !cp.opts.OmitRowID {
+			rowID = r.id
+		}
 		rows = append(rows, Row{
-			ID:       r.id,
+			ID:       rowID,
 			Columns:  cp.outputCols,
 			Values:   vals,
 			Document: r.doc,
