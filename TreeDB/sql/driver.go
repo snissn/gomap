@@ -724,7 +724,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	}
 	switch s := stmt.(type) {
 	case *InsertStmt:
-		n, err := ExecInsert(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat)
+		n, err := execInsertWithQueryOpts(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
 		}

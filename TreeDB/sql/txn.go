@@ -782,7 +782,33 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
-		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
+		selectColCount := -1
+		insStmt := s
+		if s.Select != nil {
+			if s.Select.Explain {
+				return nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+			}
+			var rows driver.Rows
+			var qErr error
+			if selectIsTableIndependent(s.Select) {
+				rows, qErr = execExtendedSelect(ctx, c.connector.mgr, s.Select, params, c.connector.cfg.queryOpts)
+			} else {
+				rows, qErr = c.execQueryASTInTx(ctx, s.Select, args)
+			}
+			if qErr != nil {
+				return nil, qErr
+			}
+			colCount, selRows, dErr := drainDriverRowsToQueryValues(rows)
+			if dErr != nil {
+				return nil, dErr
+			}
+			selectColCount = colCount
+			copied := *s
+			copied.Select = nil
+			copied.Rows = valuesToLiteralExprRows(selRows)
+			insStmt = &copied
+		}
+		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, params, selectColCount)
 		if err != nil {
 			return nil, err
 		}
@@ -826,6 +852,7 @@ func execInsertInTx(
 	stagedTemplateJSON *map[string]map[string][]byte,
 	stmt *InsertStmt,
 	params []ParamValue,
+	selectColCount int,
 ) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -840,9 +867,34 @@ func execInsertInTx(
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
+	effectiveStmt := stmt
+	if len(stmt.Columns) == 0 {
+		schemaCols := DeclaredSchemaColumns(meta)
+		if len(schemaCols) == 0 {
+			return 0, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+		}
+		if selectColCount >= 0 && selectColCount > len(schemaCols) {
+			return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
+		}
+		for _, row := range stmt.Rows {
+			if len(row) > len(schemaCols) {
+				return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
+			}
+		}
+		copied := *stmt
+		copied.Columns = schemaCols
+		effectiveStmt = &copied
+	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
+		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
+	}
+	stmt = effectiveStmt
+
 	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
 	if err != nil {
 		return 0, err
+	}
+	if len(stmt.Rows) == 0 {
+		return 0, nil
 	}
 
 	if meta.Options.RowSchema != nil {
@@ -1058,7 +1110,7 @@ func execUpdateInTx(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, ""); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return 0, err
 	} else if ok {
 		var newRawJSON []byte
@@ -1223,7 +1275,7 @@ func execDeleteInTx(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, ""); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := tx.Delete(stmt.Table, pointID)
@@ -1312,7 +1364,7 @@ func resolveMatchingIDsInTx(
 ) ([][]byte, error) {
 	sel := &SelectStmt{
 		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
-		From:   TableRef{Name: table},
+		From:   TableRef{Name: table, Alias: dmlImplicitAlias(table)},
 		Where:  where,
 	}
 	_, res, err := executeSelectInTx(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, qOpts)
@@ -2353,4 +2405,105 @@ func valueTuplesEqual(a, b []query.Value) bool {
 		}
 	}
 	return true
+}
+
+func selectIsTableIndependent(sel *SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	if sel.From.Name != "" || sel.From.Subquery != nil ||
+		len(sel.With) > 0 || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
+		return false
+	}
+	if exprHasSubquery(sel.Where) || exprHasSubquery(sel.Having) ||
+		exprHasSubquery(sel.Limit) || exprHasSubquery(sel.Offset) {
+		return false
+	}
+	for _, item := range sel.Select {
+		if item.Star || exprHasSubquery(item.Expr) {
+			return false
+		}
+	}
+	for _, g := range sel.GroupBy {
+		if exprHasSubquery(g) {
+			return false
+		}
+	}
+	for _, o := range sel.OrderBy {
+		if exprHasSubquery(o.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func exprHasSubquery(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *SubqueryExpr, *InSubqueryExpr, *ExistsExpr:
+		return true
+	case *BinaryExpr:
+		return exprHasSubquery(n.Left) || exprHasSubquery(n.Right)
+	case *UnaryExpr:
+		return exprHasSubquery(n.Child)
+	case *InExpr:
+		if exprHasSubquery(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprHasSubquery(item) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return exprHasSubquery(n.Child) || exprHasSubquery(n.Low) || exprHasSubquery(n.High)
+	case *LikeExpr:
+		return exprHasSubquery(n.Child) || exprHasSubquery(n.Pattern)
+	case *JSONPathExpr:
+		return exprHasSubquery(n.Target)
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if exprHasSubquery(arg) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprHasSubquery(n.Expr)
+	case *CaseExpr:
+		if exprHasSubquery(n.Operand) || exprHasSubquery(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasSubquery(w.Cond) || exprHasSubquery(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *WindowExpr:
+		if n.Func != nil && exprHasSubquery(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, pe := range n.Over.PartitionBy {
+				if exprHasSubquery(pe) {
+					return true
+				}
+			}
+			for _, oe := range n.Over.OrderBy {
+				if exprHasSubquery(oe.Expr) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		// Fail closed for any unrecognized expression type.
+		return true
+	}
 }

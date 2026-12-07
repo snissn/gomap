@@ -620,13 +620,27 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 		if strings.HasPrefix(path, c.primaryTable+".") {
 			return path[len(c.primaryTable)+1:]
 		}
-	}
-	if c.joinTable != "" && c.joinAlias != "" && c.joinTable != c.joinAlias && c.isForeignPrefix(c.joinTable) {
-		if path == c.joinTable {
-			return c.joinAlias
+		if !strings.Contains(c.primaryTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+			rest := path[7:]
+			if strings.HasPrefix(rest, c.primaryTable+".") {
+				return rest[len(c.primaryTable)+1:]
+			}
 		}
-		if strings.HasPrefix(path, c.joinTable+".") {
-			return c.joinAlias + path[len(c.joinTable):]
+	}
+	if c.joinTable != "" && c.joinAlias != "" {
+		if c.joinTable != c.joinAlias && c.isForeignPrefix(c.joinTable) {
+			if path == c.joinTable {
+				return c.joinAlias
+			}
+			if strings.HasPrefix(path, c.joinTable+".") {
+				return c.joinAlias + path[len(c.joinTable):]
+			}
+		}
+		if !strings.Contains(c.joinTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+			rest := path[7:]
+			if strings.HasPrefix(rest, c.joinTable+".") {
+				return c.joinAlias + rest[len(c.joinTable):]
+			}
 		}
 	}
 	return path
@@ -671,8 +685,16 @@ func (c *selectCompiler) resolveJoinOn(left, right string) (localField, foreignF
 		if c.primaryAlias != "" && strings.HasPrefix(path, c.primaryAlias+".") {
 			return "", false
 		}
-		if c.joinTable != "" && strings.HasPrefix(path, c.joinTable+".") {
-			return path[len(c.joinTable)+1:], true
+		if c.joinTable != "" {
+			if strings.HasPrefix(path, c.joinTable+".") {
+				return path[len(c.joinTable)+1:], true
+			}
+			if !strings.Contains(c.joinTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+				rest := path[7:]
+				if strings.HasPrefix(rest, c.joinTable+".") {
+					return rest[len(c.joinTable)+1:], true
+				}
+			}
 		}
 		return "", false
 	}
@@ -1804,7 +1826,14 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		if len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0]) {
+		norm := c.stripPrimaryPrefix(n.Path())
+		if c.joinAlias != "" && (norm == c.joinAlias || strings.HasPrefix(norm, c.joinAlias+".")) {
+			if norm == c.joinAlias {
+				c.joinNeedsFullObj = true
+			} else {
+				c.recordJoinField(norm[len(c.joinAlias)+1:])
+			}
+		} else if len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0]) {
 			if len(n.Parts) == 1 {
 				c.joinNeedsFullObj = true
 			} else {
@@ -1812,18 +1841,36 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 			}
 		}
 	case *JSONPathExpr:
-		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) > 0 && c.isForeignPrefix(id.Parts[0]) {
-			if len(id.Parts) > 1 {
-				c.recordJoinField(strings.Join(id.Parts[1:], "."))
+		if id, ok := n.Target.(*IdentExpr); ok {
+			norm := c.stripPrimaryPrefix(id.Path())
+			if c.joinAlias != "" && (norm == c.joinAlias || strings.HasPrefix(norm, c.joinAlias+".")) {
+				var baseParts []string
+				if norm != c.joinAlias {
+					sub := norm[len(c.joinAlias)+1:]
+					c.recordJoinField(sub)
+					baseParts = strings.Split(sub, ".")
+				}
+				parts := append(baseParts, n.Path...)
+				if len(parts) == 0 {
+					c.joinNeedsFullObj = true
+				} else {
+					c.recordJoinField(strings.Join(parts, "."))
+				}
+				return
 			}
-			parts := append([]string(nil), id.Parts[1:]...)
-			parts = append(parts, n.Path...)
-			if len(parts) == 0 {
-				c.joinNeedsFullObj = true
-			} else {
-				c.recordJoinField(strings.Join(parts, "."))
+			if len(id.Parts) > 0 && c.isForeignPrefix(id.Parts[0]) {
+				if len(id.Parts) > 1 {
+					c.recordJoinField(strings.Join(id.Parts[1:], "."))
+				}
+				parts := append([]string(nil), id.Parts[1:]...)
+				parts = append(parts, n.Path...)
+				if len(parts) == 0 {
+					c.joinNeedsFullObj = true
+				} else {
+					c.recordJoinField(strings.Join(parts, "."))
+				}
+				return
 			}
-			return
 		}
 		c.collectForeignFields(n.Target)
 	case *BinaryExpr:
