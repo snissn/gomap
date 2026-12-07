@@ -363,4 +363,67 @@ func TestSQL_OnConflictPreservesByteaRowAndDottedUniqueAndConcurrentUnique(t *te
 	if n, _ := res.RowsAffected(); n != 0 {
 		t.Fatalf("non-sparse NULL ON CONFLICT DO NOTHING RowsAffected=%d, want 0", n)
 	}
+
+	// 7. Missing field vs explicit NULL are distinct keys in BSON-ordered-v2 unique index.
+	res, err = db.ExecContext(ctx, `INSERT INTO null_u (_id, _doc) VALUES ('u3', '{}') ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("missing field ON CONFLICT DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("missing field ON CONFLICT DO NOTHING RowsAffected=%d, want 1", n)
+	}
+
+	// 8. Large int64 (9007199254740993) vs float64 (9007199254740992.0) are distinct keys.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE big_u WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE big_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_big_v ON big_u (v)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX big_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO big_u (_id, _doc) VALUES ('b1', '{"v":9007199254740993}')`); err != nil {
+		t.Fatalf("seed big_u: %v", err)
+	}
+	res, err = db.ExecContext(ctx, `INSERT INTO big_u (_id, _doc) VALUES ('b2', '{"v":9007199254740992.0}') ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("big int vs float ON CONFLICT DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("big int vs float RowsAffected=%d, want 1", n)
+	}
+
+	// 9. Multikey unique index ([1,2] vs [2,3]) detects element overlap.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE mk_u WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE mk_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_mk_v ON mk_u (v) WITH (multi_key = true)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX mk_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO mk_u (_id, _doc) VALUES ('m1', '{"v":[1,2]}')`); err != nil {
+		t.Fatalf("seed mk_u: %v", err)
+	}
+	res, err = db.ExecContext(ctx, `INSERT INTO mk_u (_id, _doc) VALUES ('m2', '{"v":[2,3]}') ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("multikey ON CONFLICT DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("multikey ON CONFLICT DO NOTHING RowsAffected=%d, want 0", n)
+	}
+
+	// 10. ENGINE=row typed unique index (IndexValueInt64) skips NULL values.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE row_null_u (id TEXT NOT NULL PRIMARY KEY, v BIGINT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE row_null_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_row_null_v ON row_null_u (v)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX row_null_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO row_null_u (id, v) VALUES ('r1', NULL), ('r2', NULL)`); err != nil {
+		t.Fatalf("seed row_null_u: %v", err)
+	}
+	res, err = db.ExecContext(ctx, `INSERT INTO row_null_u (id, v) VALUES ('r3', NULL) ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("row typed NULL ON CONFLICT DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("row typed NULL RowsAffected=%d, want 1", n)
+	}
 }

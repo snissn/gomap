@@ -17,13 +17,13 @@ import (
 )
 
 type uniqueIndexTarget struct {
+	name   string
 	fields []string
-	sparse bool
 }
 
 type onConflictTarget struct {
-	matchPK       bool
-	uniqueIndexes []uniqueIndexTarget
+	matchPK          bool
+	uniqueIndexNames []string
 }
 
 func indexDefinitionFields(idx collections.IndexDefinition) []string {
@@ -68,21 +68,25 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 	}
 	var allUnique []uniqueIndexTarget
 	for _, idx := range meta.Indexes {
-		if !idx.Unique {
+		if !idx.Unique || idx.Name == "" {
 			continue
 		}
 		if fields := indexDefinitionFields(idx); len(fields) > 0 {
 			allUnique = append(allUnique, uniqueIndexTarget{
+				name:   idx.Name,
 				fields: fields,
-				sparse: idx.Sparse,
 			})
 		}
 	}
 	if len(oc.TargetColumns) == 0 {
 		// ON CONFLICT DO NOTHING without target catches PK/_id and all unique indexes.
+		names := make([]string, len(allUnique))
+		for i, ui := range allUnique {
+			names[i] = ui.name
+		}
 		return onConflictTarget{
-			matchPK:       true,
-			uniqueIndexes: allUnique,
+			matchPK:          true,
+			uniqueIndexNames: names,
 		}, nil
 	}
 	if len(oc.TargetColumns) == 1 {
@@ -100,7 +104,7 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 	}
 	for _, ui := range allUnique {
 		if sameColumnSetFold(oc.TargetColumns, ui.fields) {
-			return onConflictTarget{uniqueIndexes: []uniqueIndexTarget{ui}}, nil
+			return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
 		}
 	}
 	return onConflictTarget{}, fmt.Errorf("%w: (%s)", ErrInvalidOnConflictTarget, strings.Join(oc.TargetColumns, ", "))
@@ -138,7 +142,7 @@ func execInsertOnConflictAutocommit(
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
-		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueIndexes) > 0 {
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueIndexNames) > 0 {
 			// Concurrent autocommit inserts with different IDs racing on the
 			// same previously-absent targeted unique secondary index key surface
 			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
@@ -354,8 +358,8 @@ func execInsertOnConflictInTxWithTarget(
 				hasConflict = true
 			}
 		}
-		if !hasConflict && len(target.uniqueIndexes) > 0 {
-			cID, cDoc, cFound, uErr := findUniqueFieldConflictInTx(col, format, meta.Options.RowSchema, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexes, proposedFields)
+		if !hasConflict && len(target.uniqueIndexNames) > 0 {
+			cID, cDoc, cFound, uErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, proposedDoc, proposedRawJSON)
 			if uErr != nil {
 				rollbackStmt()
 				return 0, target, uErr
@@ -641,120 +645,83 @@ func decodeDocToFieldMap(
 	return fields, nil
 }
 
-// lookupFieldPath resolves top-level or dotted document paths (e.g.
-// "author.country") inside a decoded field map.
-func lookupFieldPath(fields map[string]query.Value, path string) (query.Value, bool) {
-	if v, ok := fields[path]; ok {
-		return v, true
-	}
-	parts := strings.Split(path, ".")
-	cur, ok := fields[parts[0]]
-	if !ok {
-		for k, kv := range fields {
-			if strings.EqualFold(k, parts[0]) {
-				cur = kv
-				ok = true
-				break
-			}
-		}
-	}
-	if !ok {
-		return query.Value{}, false
-	}
-	for _, seg := range parts[1:] {
-		if cur.Kind != query.KindObject {
-			return query.Value{}, false
-		}
-		matched := false
-		for i := 0; i+1 < len(cur.Elems); i += 2 {
-			k := string(cur.Elems[i].Bytes)
-			if k == seg || strings.EqualFold(k, seg) {
-				cur = cur.Elems[i+1]
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return query.Value{}, false
-		}
-	}
-	return cur, true
-}
-
-func findUniqueFieldConflictInTx(
+func findUniqueIndexConflictInTx(
 	col *collections.Collection,
+	meta collections.CollectionMeta,
 	format collections.DocumentFormat,
-	schema *collections.RowSchema,
 	tx *collections.Transaction,
 	stagedTemplateJSON map[string]map[string][]byte,
 	table string,
-	uniqueIndexes []uniqueIndexTarget,
-	proposedFields map[string]query.Value,
+	uniqueIndexNames []string,
+	proposedDoc []byte,
+	proposedRawJSON []byte,
 ) ([]byte, []byte, bool, error) {
-	type indexCheck struct {
-		fields []string
-		sparse bool
-		vals   []query.Value
+	proposedKeys, err := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, proposedDoc, proposedRawJSON)
+	if err != nil {
+		return nil, nil, false, err
 	}
-	var checks []indexCheck
-	for _, ui := range uniqueIndexes {
-		vals := make([]query.Value, len(ui.fields))
-		skip := false
-		for i, f := range ui.fields {
-			v, ok := lookupFieldPath(proposedFields, f)
-			if !ok {
-				v = query.MissingValue()
-			}
-			if ui.sparse && v.IsNullOrMissing() {
-				skip = true
-				break
-			}
-			vals[i] = v
+	keySets := make([]map[string]struct{}, len(proposedKeys))
+	hasAnyKey := false
+	for i, vals := range proposedKeys {
+		if len(vals) == 0 {
+			continue
 		}
-		if !skip {
-			checks = append(checks, indexCheck{
-				fields: ui.fields,
-				sparse: ui.sparse,
-				vals:   vals,
-			})
+		hasAnyKey = true
+		set := make(map[string]struct{}, len(vals))
+		for _, v := range vals {
+			set[string(v)] = struct{}{}
 		}
+		keySets[i] = set
 	}
-	if len(checks) == 0 {
+	if !hasAnyKey {
 		return nil, nil, false, nil
+	}
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
 	}
 
 	var (
 		conflictID  []byte
 		conflictDoc []byte
 		found       bool
+		matBuf      []byte
 	)
-	_, err := tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
-		stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID)
-		fm, err := decodeDocToFieldMap(col, format, schema, rec.Document, stagedRaw, hasStaged, rec.ID)
-		if err != nil {
-			return false, err
-		}
-		for _, chk := range checks {
-			allMatch := true
-			for i, f := range chk.fields {
-				ev, ok := lookupFieldPath(fm, f)
-				if !ok {
-					ev = query.MissingValue()
+	_, err = tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		var existingRawJSON []byte
+		if format == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID); hasStaged && len(stagedRaw) > 0 {
+				existingRawJSON = stagedRaw
+			} else if mat != nil {
+				var mErr error
+				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], rec.Document)
+				if mErr != nil {
+					return false, mErr
 				}
-				if chk.sparse && ev.IsNullOrMissing() {
-					allMatch = false
-					break
-				}
-				if !queryValuesEqualForConflict(ev, chk.vals[i], !chk.sparse) {
-					allMatch = false
-					break
-				}
+				existingRawJSON = matBuf
 			}
-			if allMatch {
-				conflictID = append([]byte(nil), rec.ID...)
-				conflictDoc = append([]byte(nil), rec.Document...)
-				found = true
-				return false, nil
+		}
+		existingKeys, kErr := collections.ExtractIndexKeysForDocument(meta, uniqueIndexNames, rec.Document, existingRawJSON)
+		if kErr != nil {
+			return false, kErr
+		}
+		for i, vals := range existingKeys {
+			set := keySets[i]
+			if len(set) == 0 || len(vals) == 0 {
+				continue
+			}
+			for _, v := range vals {
+				if _, hit := set[string(v)]; hit {
+					conflictID = append([]byte(nil), rec.ID...)
+					conflictDoc = append([]byte(nil), rec.Document...)
+					found = true
+					return false, nil
+				}
 			}
 		}
 		return true, nil
@@ -763,46 +730,6 @@ func findUniqueFieldConflictInTx(
 		return nil, nil, false, err
 	}
 	return conflictID, conflictDoc, found, nil
-}
-
-func queryValuesEqualForConflict(a, b query.Value, matchNulls bool) bool {
-	if a.IsNullOrMissing() || b.IsNullOrMissing() {
-		return matchNulls && a.IsNullOrMissing() && b.IsNullOrMissing()
-	}
-	if a.Kind == b.Kind {
-		switch a.Kind {
-		case query.KindInt64:
-			return a.I64 == b.I64
-		case query.KindUint64:
-			return a.U64 == b.U64
-		case query.KindFloat64:
-			return a.F64 == b.F64
-		case query.KindString, query.KindBytes:
-			return bytes.Equal(a.Bytes, b.Bytes)
-		case query.KindBool:
-			return a.Bool == b.Bool
-		}
-	}
-	// Cross-numeric comparison (e.g., Int64 vs Float64 from JSON decoding).
-	af, aOK := queryValueAsFloat64(a)
-	bf, bOK := queryValueAsFloat64(b)
-	if aOK && bOK {
-		return af == bf
-	}
-	return false
-}
-
-func queryValueAsFloat64(v query.Value) (float64, bool) {
-	switch v.Kind {
-	case query.KindInt64:
-		return float64(v.I64), true
-	case query.KindUint64:
-		return float64(v.U64), true
-	case query.KindFloat64:
-		return v.F64, true
-	default:
-		return 0, false
-	}
 }
 
 func buildOnConflictEvalTable(table string, existing, excluded map[string]query.Value) (*memTable, []query.Value) {
