@@ -1213,7 +1213,19 @@ func execCreateTableAsSelect(
 		}
 		createStmt.Engine = "document"
 		createStmt.HasEngine = true
-	} else if needsBSON && !(createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") && explicitDocFmt == "bson") {
+	} else if createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") {
+		if hasBytes || needsBSON {
+			if hasLargeUint64 || (explicitDocFmt != "" && explicitDocFmt != "bson") {
+				return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT with ENGINE = document cannot preserve BYTEA or native BSON values without document_format = 'bson'", ErrUnsupportedSQL, stmt.Name)
+			}
+			if explicitDocFmt == "" {
+				optsCopy := make([]DDLOption, len(createStmt.Options), len(createStmt.Options)+1)
+				copy(optsCopy, createStmt.Options)
+				optsCopy = append(optsCopy, DDLOption{Key: "document_format", Value: "bson"})
+				createStmt.Options = optsCopy
+			}
+		}
+	} else if needsBSON {
 		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
 	}
 	if createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") {
@@ -1733,7 +1745,11 @@ func inferCTASExprType(
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
 			return "BOOL"
 		case query.OpNeg:
-			return inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas)
+			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas)
+			if t == "UBIGINT" {
+				return ctasTypeMixed
+			}
+			return t
 		default:
 			return ""
 		}

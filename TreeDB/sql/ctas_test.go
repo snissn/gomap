@@ -555,4 +555,59 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("got (%d, %d, %d, %v, %d, %d), want (9007199254740993, 9007199254740993, 9007199254740993, 1, 1, 3)", c1, c2, f1, sf, m, d)
 		}
 	})
+
+	t.Run("explicit_document_engine_preserves_bytea", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE doc_bytea_dst ENGINE = document AS SELECT '\xdeadbeef'::bytea AS raw`); err != nil {
+			t.Fatalf("CTAS explicit ENGINE = document with BYTEA: %v", err)
+		}
+		var raw []byte
+		if err := db.QueryRow(`SELECT raw FROM doc_bytea_dst`).Scan(&raw); err != nil {
+			t.Fatalf("SELECT doc_bytea_dst: %v", err)
+		}
+		if !bytes.Equal(raw, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("raw = %x, want deadbeef", raw)
+		}
+	})
+
+	t.Run("negated_ubigint_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ubig_src (n UBIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE ubig_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ubig_src (n) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT ubig_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ubig_neg_dst AS SELECT -n AS n FROM ubig_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS -n WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ubig_neg_dst SELECT -n FROM ubig_src`); err != nil {
+			t.Fatalf("INSERT -n into ubig_neg_dst: %v", err)
+		}
+		var n int64
+		if err := db.QueryRow(`SELECT n FROM ubig_neg_dst`).Scan(&n); err != nil {
+			t.Fatalf("SELECT ubig_neg_dst: %v", err)
+		}
+		if n != -1 {
+			t.Fatalf("n = %d, want -1", n)
+		}
+	})
+
+	t.Run("preserve_empty_bytea_in_bson_array_ctas", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE empty_bin_arr_dst AS SELECT ARRAY['\x'::bytea] AS raw`); err != nil {
+			t.Fatalf("CTAS empty_bin_arr_dst: %v", err)
+		}
+		var isNull bool
+		if err := db.QueryRow(`SELECT raw[1] IS NULL FROM empty_bin_arr_dst`).Scan(&isNull); err != nil {
+			t.Fatalf("SELECT empty_bin_arr_dst IS NULL: %v", err)
+		}
+		if isNull {
+			t.Fatalf("expected non-null empty bytea element in empty_bin_arr_dst")
+		}
+		var b []byte
+		if err := db.QueryRow(`SELECT raw[1] FROM empty_bin_arr_dst`).Scan(&b); err != nil {
+			t.Fatalf("SELECT empty_bin_arr_dst raw[1]: %v", err)
+		}
+		if len(b) != 0 {
+			t.Fatalf("raw[1] = %x, want empty bytes", b)
+		}
+	})
 }

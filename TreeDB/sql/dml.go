@@ -1490,6 +1490,9 @@ func queryValueToGo(v query.Value) any {
 	case query.KindString:
 		return v.AsString()
 	case query.KindBytes:
+		if len(v.Bytes) == 0 {
+			return []byte{}
+		}
 		return append([]byte(nil), v.Bytes...)
 	case query.KindDateTime:
 		return time.UnixMilli(v.I64).UTC()
