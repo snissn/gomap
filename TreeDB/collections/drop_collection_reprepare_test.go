@@ -98,6 +98,7 @@ func TestNativeDropCollection_ConcurrentBackgroundFlushAndWrites_NoBasisMismatch
 						errCh <- cpErr
 						return
 					}
+					time.Sleep(2 * time.Millisecond)
 				}
 			}()
 
