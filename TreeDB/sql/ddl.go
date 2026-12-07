@@ -4738,7 +4738,14 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 		}
 	}
+	origTypes := make(map[string]collections.RowColumnType, len(oldCols))
+	for _, c := range oldCols {
+		origTypes[c.Name] = c.Type
+	}
 	for _, u := range usings {
+		if err := alterValidateUsing(u, stmt.Table, origTypes); err != nil {
+			return err
+		}
 		if exprNeedsExtended(u) || containsAggregate(u) {
 			return fmt.Errorf("%w: ALTER COLUMN TYPE USING supports only scalar expressions over the table's columns", ErrUnsupportedSQL)
 		}
@@ -4811,10 +4818,15 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	return nil
 }
 
+// alterFieldMatches reports whether an index field is the column or a dotted subpath of it.
+func alterFieldMatches(field, name string) bool {
+	return field == name || strings.HasPrefix(field, name+".")
+}
+
 func alterTextIndexOnColumn(meta collections.CollectionMeta, name string) string {
 	for _, tix := range meta.TextIndexes {
 		for _, f := range tix.Fields {
-			if f.Field == name {
+			if alterFieldMatches(f.Field, name) {
 				return tix.Name
 			}
 		}
@@ -4825,9 +4837,9 @@ func alterTextIndexOnColumn(meta collections.CollectionMeta, name string) string
 func alterIndexesOnColumn(meta collections.CollectionMeta, name string) []string {
 	var out []string
 	for _, ix := range meta.Indexes {
-		hit := ix.Field == name
+		hit := alterFieldMatches(ix.Field, name)
 		for _, comp := range ix.Components {
-			hit = hit || comp.Field == name
+			hit = hit || alterFieldMatches(comp.Field, name)
 		}
 		if hit {
 			out = append(out, ix.Name)
@@ -5070,4 +5082,77 @@ func alterSwapRowTable(ctx context.Context, mgr *collections.CollectionManager, 
 		}
 	}
 	return nil
+}
+
+// alterValidateUsing rejects USING expressions referencing unknown columns
+// (the SELECT lowering would otherwise silently evaluate them to NULL).
+func alterValidateUsing(e Expr, table string, cols map[string]collections.RowColumnType) error {
+	var walk func(Expr) error
+	walkAll := func(es ...Expr) error {
+		for _, x := range es {
+			if err := walk(x); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	walk = func(e Expr) error {
+		switch n := e.(type) {
+		case nil, *LiteralExpr, *ParamExpr:
+			return nil
+		case *IdentExpr:
+			parts := n.Parts
+			if len(parts) >= 3 && strings.EqualFold(parts[0], "public") && parts[1] == table {
+				parts = parts[2:]
+			} else if len(parts) >= 2 && parts[0] == table {
+				parts = parts[1:]
+			}
+			if len(parts) == 0 {
+				return fmt.Errorf("treedb/sql: invalid column reference in USING expression")
+			}
+			if parts[0] == "_id" && len(parts) == 1 {
+				return nil
+			}
+			typ, ok := cols[parts[0]]
+			if !ok {
+				return fmt.Errorf("treedb/sql: column %q referenced in USING expression does not exist", strings.Join(n.Parts, "."))
+			}
+			if len(parts) > 1 && typ != collections.RowColJSON {
+				return fmt.Errorf("treedb/sql: cannot access subpath of non-JSON column %q in USING expression", parts[0])
+			}
+			return nil
+		case *BinaryExpr:
+			return walkAll(n.Left, n.Right)
+		case *UnaryExpr:
+			return walk(n.Child)
+		case *InExpr:
+			return walkAll(append([]Expr{n.Child}, n.List...)...)
+		case *BetweenExpr:
+			return walkAll(n.Child, n.Low, n.High)
+		case *LikeExpr:
+			return walkAll(n.Child, n.Pattern)
+		case *JSONPathExpr:
+			return walk(n.Target)
+		case *FuncExpr:
+			return walkAll(n.Args...)
+		case *CastExpr:
+			return walk(n.Expr)
+		case *ArrayExpr:
+			return walkAll(n.Elements...)
+		case *SubscriptExpr:
+			return walkAll(n.Target, n.Index)
+		case *CaseExpr:
+			if err := walkAll(n.Operand, n.Else); err != nil {
+				return err
+			}
+			for _, w := range n.Whens {
+				if err := walkAll(w.Cond, w.Result); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: ALTER COLUMN TYPE USING supports only scalar expressions over the table's columns", ErrUnsupportedSQL)
+	}
+	return walk(e)
 }

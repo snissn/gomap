@@ -269,6 +269,12 @@ func TestAlterTablePG_UsingStrictAndGuards(t *testing.T) {
 	alterMustExec(t, db, `UPDATE t SET s = '[1]' WHERE id = 2`)
 	alterMustExec(t, db, `ALTER TABLE t ALTER COLUMN s TYPE JSON USING s`)
 
+	// Unknown columns in USING must error instead of silently producing NULL.
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING bogus`, "does not exist")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING t.bogus + 1`, "does not exist")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE TEXT USING f.k::text`, "non-JSON")
+	alterMustExec(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING t.f::bigint`)
+
 	// Guards.
 	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN n TYPE TEXT`, "SERIAL")
 	alterMustExec(t, db, `CREATE TABLE empty_t (id BIGINT PRIMARY KEY, j JSON, s TEXT, b BYTEA, n INT) ENGINE = row`)
@@ -295,4 +301,16 @@ func TestAlterTablePG_UsingStrictAndGuards(t *testing.T) {
 		t.Fatalf("ALTER in tx err=%v, want ErrTransactionsUnsupported", err)
 	}
 	_ = tx.Rollback()
+}
+
+func TestAlterTablePG_DottedIndexDependency(t *testing.T) {
+	db, cleanup := openAlterNonWALDB(t, t.TempDir())
+	defer cleanup()
+	alterMustExec(t, db, `CREATE TABLE ix (id BIGINT PRIMARY KEY, j JSON, x INT) ENGINE = row`)
+	if _, err := db.Exec(`CREATE INDEX idx_jk ON ix (j.k)`); err != nil {
+		t.Skipf("dotted JSON index unsupported on row tables: %v", err)
+	}
+	alterExecErr(t, db, `ALTER TABLE ix DROP COLUMN j`, "index")
+	alterExecErr(t, db, `ALTER TABLE ix ALTER COLUMN j TYPE TEXT USING j::text`, "indexed")
+	alterMustExec(t, db, `ALTER TABLE ix DROP COLUMN j CASCADE`)
 }
