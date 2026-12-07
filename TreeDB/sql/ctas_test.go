@@ -1458,4 +1458,37 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("dyn_arr_cp n = %q, want [1,2]", arrStr)
 		}
 	})
+
+	t.Run("round29_array_subscript_func_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE arr_sub_fn_bytea_cp AS SELECT ARRAY_SUBSCRIPT(ARRAY['\xdeadbeef'::bytea], 1) AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ARRAY_SUBSCRIPT(bytea) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO arr_sub_fn_bytea_cp SELECT ARRAY_SUBSCRIPT(ARRAY['\xdeadbeef'::bytea], 1)`); err != nil {
+			t.Fatalf("INSERT ARRAY_SUBSCRIPT(bytea): %v", err)
+		}
+		var got any
+		if err := db.QueryRow(`SELECT n FROM arr_sub_fn_bytea_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT n FROM arr_sub_fn_bytea_cp: %v", err)
+		}
+		gotBytes, ok := got.([]byte)
+		if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("arr_sub_fn_bytea_cp n = %T(%v), want []byte(deadbeef)", got, got)
+		}
+
+		// Nested 2D ARRAY_SUBSCRIPT returning a bytea array preserves BSON storage.
+		if _, err := db.Exec(`CREATE TABLE arr_sub_fn_2d_cp AS SELECT ARRAY_SUBSCRIPT(ARRAY[ARRAY['\xdeadbeef'::bytea]], 1) AS a WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS nested ARRAY_SUBSCRIPT(bytea) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO arr_sub_fn_2d_cp SELECT ARRAY_SUBSCRIPT(ARRAY[ARRAY['\xdeadbeef'::bytea]], 1)`); err != nil {
+			t.Fatalf("INSERT nested ARRAY_SUBSCRIPT(bytea): %v", err)
+		}
+		var got2 any
+		if err := db.QueryRow(`SELECT a[1] FROM arr_sub_fn_2d_cp`).Scan(&got2); err != nil {
+			t.Fatalf("SELECT a[1] FROM arr_sub_fn_2d_cp: %v", err)
+		}
+		got2Bytes, ok := got2.([]byte)
+		if !ok || !bytes.Equal(got2Bytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("arr_sub_fn_2d_cp a[1] = %T(%v), want []byte(deadbeef)", got2, got2)
+		}
+	})
 }

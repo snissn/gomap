@@ -2329,6 +2329,14 @@ func inferCTASExprType(
 				return inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
 			return ""
+		case "ARRAY_SUBSCRIPT":
+			if len(n.Args) >= 1 {
+				for _, a := range n.Args[1:] {
+					_ = inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut)
+				}
+				return inferCTASArrayElemTypeAtDepth(ctx, mgr, n.Args[0], 1, sourceTypes, params, cteSchemas, seenViews, errOut)
+			}
+			return ctasTypeMixed
 		case "COALESCE", "GREATEST", "LEAST":
 			branchTypes := make([]string, 0, len(n.Args))
 			for _, a := range n.Args {
@@ -2338,8 +2346,14 @@ func inferCTASExprType(
 			}
 			return unifyCTASBranchTypes(branchTypes)
 		default:
+			hasBSON := false
 			for _, a := range n.Args {
-				_ = inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut)
+				if inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut) == ctasTypeByteaArray {
+					hasBSON = true
+				}
+			}
+			if hasBSON {
+				return ctasTypeByteaArray
 			}
 			return ctasTypeMixed
 		}
@@ -2614,6 +2628,36 @@ func inferCTASArrayElemTypeAtDepth(
 			}
 		}
 		return unifyCTASBranchTypes(branchTypes)
+	case *FuncExpr:
+		switch n.Name {
+		case "ARRAY_SUBSCRIPT":
+			if len(n.Args) >= 1 {
+				for _, a := range n.Args[1:] {
+					_ = inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut)
+				}
+				return inferCTASArrayElemTypeAtDepth(ctx, mgr, n.Args[0], depth+1, sourceTypes, params, cteSchemas, seenViews, errOut)
+			}
+			return ctasTypeMixed
+		case "MAKE_ARRAY":
+			branchTypes := make([]string, 0, len(n.Args))
+			for _, elem := range n.Args {
+				var t string
+				if depth == 1 {
+					t = inferCTASExprType(ctx, mgr, elem, sourceTypes, params, cteSchemas, seenViews, errOut)
+				} else {
+					t = inferCTASArrayElemTypeAtDepth(ctx, mgr, elem, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
+				}
+				if t != "" {
+					branchTypes = append(branchTypes, t)
+				}
+			}
+			return unifyCTASBranchTypes(branchTypes)
+		default:
+			if targetType := inferCTASExprType(ctx, mgr, target, sourceTypes, params, cteSchemas, seenViews, errOut); targetType == ctasTypeByteaArray {
+				return ctasTypeByteaArray
+			}
+			return ctasTypeMixed
+		}
 	default:
 		if targetType := inferCTASExprType(ctx, mgr, target, sourceTypes, params, cteSchemas, seenViews, errOut); targetType == ctasTypeByteaArray {
 			return ctasTypeByteaArray
