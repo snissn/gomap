@@ -1253,7 +1253,15 @@ installer rebinds each side-store index first, then re-encodes the main slots'
 manifests with those final side-store identities. Rebind mutates a synced
 sibling copy of each index and installs it with an atomic rename plus exact
 parent-directory sync only after both rebound metas are stable; a failure
-before that install leaves the original index unchanged. Root-record lineage
+before that install leaves the original index unchanged. On Windows,
+`RebindDurableRootSnapshotLayoutWithRemotePathsV1` gates on
+`StableNamespaceCreationSupported()`, opens local snapshot dependency files
+with `O_RDWR` so `FlushFileBuffers` succeeds on each rebound file, and tolerates
+`ErrNamespacePersistenceUnsupported` on directory-handle `SyncStableNamespace`
+(where `FlushFileBuffers` on a directory handle returns `ERROR_ACCESS_DENIED`
+without volume-level privileges, relying on NTFS file-handle flush metadata
+persistence for unpublished staging directories); POSIX platforms continue to
+require exact parent-directory sync and fail closed on any error. Root-record lineage
 and meta digests are updated, but both distinct generations are preserved. The
 scratch copy is then opened through normal bounded recovery, and any later file
 replacement still fails exact identity validation. An ordinary filesystem copy

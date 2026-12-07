@@ -111,6 +111,15 @@ type ValueLogRewriteStats struct {
 	// SourceFileIDsUnreferenced records which selected source segments became
 	// fully unreferenced after cleanup.
 	SourceFileIDsUnreferenced []uint32
+	// RetiredRemoteSegmentIDs records mounted remote value-log segment IDs
+	// selected via ValueLogRewriteOnlineOptions.AllowRemoteRehydration that have
+	// zero remaining live references after rewrite commits. Remote segments are
+	// never unlinked locally; callers may unmount or garbage-collect them
+	// externally. Sorted ascending.
+	RetiredRemoteSegmentIDs []uint32
+	// RetiredRemoteSegmentPaths records the canonical diagnostic paths matching
+	// RetiredRemoteSegmentIDs in the same sorted-by-ID order.
+	RetiredRemoteSegmentPaths []string
 	// SourceSegmentsReclaimed is the number of unreferenced source segments
 	// deleted by a caller-managed reclaim path after rewrite. Backend rewrite
 	// itself leaves this zero when active/protected segment safety prevents
@@ -261,6 +270,14 @@ type ValueLogRewriteOnlineOptions struct {
 	// Cached-mode callers should provide the live runtime allocator here so
 	// online rewrite and foreground writes share one RID namespace.
 	ReserveRIDs func(count int) (start uint64, err error)
+	// AllowRemoteRehydration permits online rewrite on hybrid read-write DBs
+	// (Options.ValueLog.AllowHybridRemoteReadWrite == true) to select mounted
+	// remote value-log segments, copy their live records into fresh local
+	// segments, and report newly unreferenced remote segments in
+	// ValueLogRewriteStats.RetiredRemoteSegmentIDs and
+	// RetiredRemoteSegmentPaths without ever removing remote files.
+	// Default false preserves the immutable remote-segment skip guarantee.
+	AllowRemoteRehydration bool
 }
 
 type rewriteSwap struct {
@@ -1018,10 +1035,12 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		defer func() { _ = db.valueLogManager.Release(set) }()
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
-	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
-	plan.RemoteImmutableSkippedSegments = remoteSegs
-	plan.RemoteImmutableSkippedBytes = remoteBytes
-	files = localFiles
+	if !opts.AllowRemoteRehydration {
+		localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+		plan.RemoteImmutableSkippedSegments = remoteSegs
+		plan.RemoteImmutableSkippedBytes = remoteBytes
+		files = localFiles
+	}
 	if len(files) == 0 {
 		return plan, nil
 	}
@@ -1453,7 +1472,7 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 		if size <= 0 {
 			continue
 		}
-		if minSegmentAge > 0 && f.Path != "" {
+		if minSegmentAge > 0 && !f.IsRemote() && f.Path != "" {
 			if info, err := os.Stat(f.Path); err == nil {
 				if age := now.Sub(info.ModTime()); age < minSegmentAge {
 					liveBytes := liveByID[id]
@@ -1503,9 +1522,12 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 		if liveBytes > size {
 			liveBytes = size
 		}
-		// Fully dead segments should be reclaimed by GC, not repeatedly selected
-		// for rewrite work that has nothing left to copy.
-		if liveBytes == 0 {
+		// Fully dead local segments should be reclaimed by GC, not repeatedly
+		// selected for rewrite work that has nothing left to copy. Mounted
+		// remote segments are never deleted by ValueLogGC, so when
+		// AllowRemoteRehydration is enabled allow 0-live remote segments to be
+		// selected and reported in RetiredRemoteSegmentIDs/Paths.
+		if liveBytes == 0 && !(opts.AllowRemoteRehydration && f.IsRemote()) {
 			continue
 		}
 		staleBytes := size - liveBytes
@@ -1694,10 +1716,27 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
-	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
-	stats.RemoteImmutableSkippedSegments = remoteSegs
-	stats.RemoteImmutableSkippedBytes = remoteBytes
-	files = localFiles
+	var (
+		remoteSegs  int
+		remoteBytes int64
+		remoteFiles map[uint32]*valuelog.File
+	)
+	if opts.AllowRemoteRehydration {
+		for id, f := range files {
+			if f != nil && f.IsRemote() {
+				if remoteFiles == nil {
+					remoteFiles = make(map[uint32]*valuelog.File)
+				}
+				remoteFiles[id] = f
+			}
+		}
+	} else {
+		var localFiles map[uint32]*valuelog.File
+		localFiles, remoteSegs, remoteBytes = splitLocalAndRemoteValueLogFiles(files)
+		stats.RemoteImmutableSkippedSegments = remoteSegs
+		stats.RemoteImmutableSkippedBytes = remoteBytes
+		files = localFiles
+	}
 	if len(files) == 0 {
 		releaseSet()
 		return stats, nil
@@ -2245,6 +2284,92 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			})
 		}
 	}
+	if len(remoteFiles) > 0 {
+		// Only advertise a mounted remote segment as retired when it is
+		// unreferenced across BOTH the visible root AND every independently
+		// recoverable durable-root slot / pending publication (matching the
+		// recoverable-root authority required before local segment retirement),
+		// AND no historical snapshot or in-flight snapshot acquisition pins a
+		// commit older than the verified commit sequence.
+		recoverableRoots, recErr := db.captureRecoverableRootSetWithMaintenanceLockHeld(context.Background())
+		if recErr != nil && !errors.Is(recErr, ErrRecoverableRootSetStale) {
+			return stats, recErr
+		}
+		if recoverableRoots != nil {
+			releasedRecoverable := false
+			releaseRecoverable := func() {
+				if !releasedRecoverable {
+					releasedRecoverable = true
+					recoverableRoots.Release()
+				}
+			}
+			defer releaseRecoverable()
+			recoverableReferenced, refErr := db.referencedValueLogSegmentsForRecoverableRootSet(context.Background(), recoverableRoots)
+			if refErr != nil && !errors.Is(refErr, ErrRecoverableRootSetStale) {
+				return stats, refErr
+			}
+			if refErr == nil {
+				pendingAppendIDs := db.pendingValueLogAppendFileIDs()
+				db.publishPrepareMu.Lock()
+				revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+				verifiedCommitSeq := db.currentCommitSeq()
+				db.publishPrepareMu.Unlock()
+				// Release our own recoverable-root capture pin before sampling
+				// active snapshot/reader pins so we do not count ourselves.
+				releaseRecoverable()
+				if revalErr != nil && !errors.Is(revalErr, ErrRecoverableRootSetStale) {
+					return stats, revalErr
+				}
+				minPinnedSeq := db.MinPinnedSnapshotCommitSeq()
+				hasHistoricalReaderPin := minPinnedSeq == 0 || minPinnedSeq < verifiedCommitSeq
+				if revalErr == nil && !hasHistoricalReaderPin {
+					recordIfRetiredRemote := func(id uint32) {
+						if _, isRemote := remoteFiles[id]; !isRemote {
+							return
+						}
+						if _, stillRef := referencedAfter[id]; stillRef {
+							return
+						}
+						if _, stillRec := recoverableReferenced[id]; stillRec {
+							return
+						}
+						if _, pending := pendingAppendIDs[id]; pending {
+							return
+						}
+						stats.RetiredRemoteSegmentIDs = append(stats.RetiredRemoteSegmentIDs, id)
+					}
+					if restrictSource {
+						if restrictSingleID {
+							recordIfRetiredRemote(singleSourceID)
+						} else {
+							for id := range sourceIDs {
+								recordIfRetiredRemote(id)
+							}
+						}
+					} else {
+						for id := range remoteFiles {
+							recordIfRetiredRemote(id)
+						}
+					}
+					if len(stats.RetiredRemoteSegmentIDs) > 0 {
+						sort.Slice(stats.RetiredRemoteSegmentIDs, func(i, j int) bool {
+							return stats.RetiredRemoteSegmentIDs[i] < stats.RetiredRemoteSegmentIDs[j]
+						})
+						stats.RetiredRemoteSegmentPaths = make([]string, len(stats.RetiredRemoteSegmentIDs))
+						for i, id := range stats.RetiredRemoteSegmentIDs {
+							if f := remoteFiles[id]; f != nil {
+								if rel, relErr := durableDiagnosticPathV1(db.dir, f.Path); relErr == nil {
+									stats.RetiredRemoteSegmentPaths[i] = rel
+								} else {
+									stats.RetiredRemoteSegmentPaths[i] = filepath.ToSlash(f.Path)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	var protectedPaths map[string]struct{}
 	if len(opts.ProtectedPaths) > 0 {
 		protectedPaths = make(map[string]struct{}, len(opts.ProtectedPaths))
@@ -2290,6 +2415,11 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	retirementCandidates := make([]uint32, 0, len(oldValueIDs)+len(newValueIDs))
 	addRetirementCandidate := func(id uint32, existedBefore bool) {
+		// Remote segments are immutable external storage and must NEVER be
+		// marked zombie or passed to local deletion/os.Remove.
+		if _, isRemote := remoteFiles[id]; isRemote {
+			return
+		}
 		if _, ok := referencedAfter[id]; ok {
 			return
 		}

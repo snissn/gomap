@@ -761,15 +761,21 @@ func currentValueLogIDs(set *valuelog.Set) map[uint32]struct{} {
 		return active
 	}
 	maxByLane := make(map[uint32]uint32)
-	for id := range set.Files {
+	for id, f := range set.Files {
+		if f == nil || f.IsRemote() {
+			continue
+		}
 		lane, seq := valuelog.DecodeFileID(id)
 		if cur, ok := maxByLane[lane]; !ok || seq > cur {
 			maxByLane[lane] = seq
 		}
 	}
-	for id := range set.Files {
+	for id, f := range set.Files {
+		if f == nil || f.IsRemote() {
+			continue
+		}
 		lane, seq := valuelog.DecodeFileID(id)
-		if maxByLane[lane] == seq || set.Files[id].IsCurrentWritable() {
+		if maxByLane[lane] == seq || f.IsCurrentWritable() {
 			active[id] = struct{}{}
 		}
 	}

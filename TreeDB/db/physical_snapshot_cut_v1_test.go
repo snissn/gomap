@@ -159,7 +159,7 @@ func TestPhysicalSnapshotCutV1PreservesBothSlotsAcrossReuseAndClose(t *testing.T
 				t.Fatal(err)
 			}
 			rebindErr := RebindDurableRootSnapshotV1(destination)
-			if !rootpublication.StableRelativeNamespaceSupported() {
+			if !rootpublication.StableNamespaceCreationSupported() {
 				if !errors.Is(rebindErr, ErrNamespacePersistenceUnsupported) {
 					t.Fatalf("unsupported rebind error=%v", rebindErr)
 				}
@@ -181,7 +181,7 @@ func TestPhysicalSnapshotCutV1PreservesBothSlotsAcrossReuseAndClose(t *testing.T
 			if afterRebind.Size() != beforeRebind.Size() {
 				t.Fatalf("rebind changed captured extent: %d -> %d", beforeRebind.Size(), afterRebind.Size())
 			}
-			if rootpublication.StableRelativeNamespaceSupported() {
+			if rootpublication.StableNamespaceCreationSupported() {
 				for _, fallback := range []bool{false, true} {
 					if fallback {
 						corruptIndexPageByte(t, destination, active)
@@ -342,7 +342,7 @@ func TestPhysicalSnapshotCutV1ReadOnlyOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	rebindErr := RebindDurableRootSnapshotV1(destination)
-	if !rootpublication.StableRelativeNamespaceSupported() {
+	if !rootpublication.StableNamespaceCreationSupported() {
 		if !errors.Is(rebindErr, ErrNamespacePersistenceUnsupported) {
 			t.Fatalf("unsupported rebind error=%v", rebindErr)
 		}
@@ -357,7 +357,7 @@ func TestPhysicalSnapshotCutV1ReadOnlyOwnership(t *testing.T) {
 	} else if rebindErr != nil {
 		t.Fatal(rebindErr)
 	}
-	if rootpublication.StableRelativeNamespaceSupported() {
+	if rootpublication.StableNamespaceCreationSupported() {
 		for _, fallback := range []bool{false, true} {
 			if fallback {
 				corruptIndexPageByte(t, destination, active)
@@ -412,7 +412,7 @@ func TestPhysicalSnapshotCutV1RebindCancellationPreservesOriginal(t *testing.T) 
 	defer cancel()
 	probe := &physicalCutCancelContextV1{Context: ctx, cancel: cancel}
 	var wantErr error = context.Canceled
-	if !rootpublication.StableRelativeNamespaceSupported() {
+	if !rootpublication.StableNamespaceCreationSupported() {
 		wantErr = ErrNamespacePersistenceUnsupported
 	}
 	if err := RebindDurableRootSnapshotLayoutWithContextV1(probe, dir, ""); !errors.Is(err, wantErr) {
