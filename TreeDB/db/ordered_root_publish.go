@@ -4360,6 +4360,9 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 			}
 			outputPages += profiles[i].OutputPages
 		}
+		if limits.SystemPointProfile.OutputPages == 0 || limits.SystemPointProfile.BaseRoot != baseSystemRoot {
+			return 0, nil, fmt.Errorf("treedb: prepared system root profile before command WAL: %w", ErrPreparedRootPointProfileLimit)
+		}
 		if limits.SystemPointProfile.OutputPages > ^uint64(0)-outputPages {
 			return 0, nil, ErrPreparedRootPointProfileLimit
 		}

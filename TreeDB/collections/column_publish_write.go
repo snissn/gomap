@@ -274,7 +274,7 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 			preparedLimits.MaxSystemDeltaBytes = maxBytes
 			return nil
 		}
-		preflight = combineOrderedRootGroupPreflight(preparedPreflight, preflight)
+		preflight = combineOrderedRootGroupPreflight(preflight, preparedPreflight)
 	}
 	var preparedSystemMetaRaw []byte
 	if input.preparedInsert {
