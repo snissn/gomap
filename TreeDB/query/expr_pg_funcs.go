@@ -2913,6 +2913,14 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				hasTZ = true
 			}
 			fi += 2
+		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
+			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
+			hasPrefixFold(rest, "SSSS") || hasPrefixFold(rest, "DAY") ||
+			hasPrefixFold(rest, "DY") || hasPrefixFold(rest, "WW") ||
+			hasPrefixFold(rest, "CC") || hasPrefixFold(rest, "RM") ||
+			hasPrefixFold(rest, "TZ") || rest[0] == 'Q' || rest[0] == 'q' ||
+			rest[0] == 'J' || rest[0] == 'j':
+			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
 		case rest[0] == 'W' || rest[0] == 'w':
 			v, err := readDigits(1, false)
 			if err != nil {
@@ -2925,14 +2933,6 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			hasGreg = true
 			parsedNumeric = true
 			fi++
-		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
-			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
-			hasPrefixFold(rest, "SSSS") || hasPrefixFold(rest, "DAY") ||
-			hasPrefixFold(rest, "DY") || hasPrefixFold(rest, "WW") ||
-			hasPrefixFold(rest, "CC") || hasPrefixFold(rest, "RM") ||
-			hasPrefixFold(rest, "TZ") || rest[0] == 'Q' || rest[0] == 'q' ||
-			rest[0] == 'J' || rest[0] == 'j':
-			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
 		default:
 			// Match literal separator / whitespace. In FX mode, each template separator
 			// consumes exactly one input rune without requiring character equality;

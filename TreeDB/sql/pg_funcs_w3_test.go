@@ -2972,4 +2972,13 @@ func TestPGWave3_CodexRound43Regressions(t *testing.T) {
 			t.Fatalf("expected error for %s, got %v", q, badAny)
 		}
 	}
+
+	// Codex #4828359755: WW must be matched before single-char W in both to_date and to_char.
+	var badWW any
+	if err := db.QueryRow(`SELECT to_date('2024-12', 'YYYY-WW')`).Scan(&badWW); err == nil {
+		t.Fatalf("expected unsupported WW error for to_date('2024-12', 'YYYY-WW'), got %v", badWW)
+	}
+	if err := db.QueryRow(`SELECT to_char(to_timestamp('2024-03-18 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), 'YYYY-WW')`).Scan(&badWW); err == nil {
+		t.Fatalf("expected unsupported WW error for to_char(..., 'YYYY-WW'), got %v", badWW)
+	}
 }
