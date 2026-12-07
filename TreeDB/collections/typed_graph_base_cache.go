@@ -378,8 +378,8 @@ func typedGraphCapturedBaseBackingBoundWithLegacyScalarU8Assets(rows, records, l
 			preparedRoles := 1
 			switch {
 			case q.Codec == QuantizedVectorCodecSQ4:
-				// SQ4 prepared image retains 2 roles (codes + per-row scales).
-				preparedRoles = 2
+				// SQ4 prepared image retains 3 roles (codes + per-row scales + per-row mins).
+				preparedRoles = 3
 			case (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && !scalarU8CalibrationIsLegacy(q):
 				// Calibrated scalar_u8 retains 1 code role plus 3 alpha sidecar roles.
 				preparedRoles = 4

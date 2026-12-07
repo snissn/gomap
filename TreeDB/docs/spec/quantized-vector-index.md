@@ -315,19 +315,21 @@ with role `quantized_codes`, asset id `quantized/<name>/sq4/codes`, logical type
 typed-column part stores:
 
 - `packed_codes`: `quantizedasset.RolePackedCodes` backed by
-  `packed_uint4_vector` / `raw_packed_uint4_vector` (0.5 bytes/dim symmetric
-  4-bit codes `q in [-7..+7]` stored as `uint4(q + 7)` in `[0..14]`, low nibble
-  = even dim, high nibble = odd dim, unused high nibble zero-padded, 8× smaller
-  than FP32);
+  `packed_uint4_vector` / `raw_packed_uint4_vector` (0.5 bytes/dim asymmetric
+  4-bit codes `q in [0..15]`, low nibble = even dim, high nibble = odd dim,
+  unused high nibble zero-padded, ~8× smaller than FP32);
+- `sq4_min`: `quantizedasset.RoleLower` backed by `float32` / `raw_float32`
+  per-vector minimum value `min`;
 - `sq4_scale`: `quantizedasset.RoleStep` backed by `float32` / `raw_float32`
-  per-vector scale (`maxAbs / 7.0`, or `0` for all-zero vectors).
+  per-vector step `(max - min) / 15.0` (or `0` for constant vectors).
 
-For `Cosine`, `sq4` encodes unit-normalized vectors with per-vector scaling and
-scores via `scale * DotSQ4Float32(code, dims, qUnit, qSum)`. For `InnerProduct`
-and `L2`, `sq4` encodes raw (unnormalized) vectors with per-vector scaling and
-scores directly via `scale * DotSQ4Float32(code, dims, q, qSum)` /
-`-L2SquaredSQ4Float32(code, dims, scale, q)` using FP64-accumulated kernels
-with zero norm reads. Its sections are 64-byte aligned and it supports prepared
+Each coordinate reconstructs as `min + scale * q`. For `Cosine`, `sq4` encodes
+unit-normalized vectors with per-vector `(min, scale)` and scores via int8-query
+dot products `(scale * DotSQ4Int8Query(code, qInt8, dims) + min * qSum) * qScale`.
+For `InnerProduct` and `L2`, `sq4` encodes raw (unnormalized) vectors with
+per-vector `(min, scale)` and scores via `(scale * DotSQ4Int8Query(...) + min * qSum) * qScale`
+/ `-L2SquaredSQ4AsymmetricFloat32Fast(code, dims, min, scale, q)` (with FP64
+fallback for extreme scales/results) and zero norm reads. Its sections are 64-byte aligned and it supports prepared
 `hnsw_search_pack_v1` traversal, filtered ANN (`exact_bitmap`,
 `bitmap_gated_hnsw`, `oversampled_post_filter`), online delta overlays, and
 Hybrid `BM25F + HNSW RRF` rerank. `vectorops` also provides 32-vector

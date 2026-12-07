@@ -426,3 +426,145 @@ func BenchmarkDotSQ4Float32(b *testing.B) {
 		})
 	}
 }
+
+func TestFloat32ToSQ4AsymmetricConstantAndOddDims(t *testing.T) {
+	t.Parallel()
+
+	for _, dims := range []int{0, 1, 2, 7, 15, 16, 33, 64} {
+		// All-zero vector.
+		zeros := make([]float32, dims)
+		dst := make([]byte, SQ4PackedBytes(dims))
+		minV, scale := Float32ToSQ4Asymmetric(dst, zeros)
+		if minV != 0 || scale != 0 {
+			t.Fatalf("dims=%d zero vector got (min=%v, scale=%v) want (0, 0)", dims, minV, scale)
+		}
+		for i, b := range dst {
+			if b != 0 {
+				t.Fatalf("dims=%d zero vector byte %d = 0x%02x want 0", dims, i, b)
+			}
+		}
+
+		// Non-zero constant vector -> exact reconstruction min + 0*0 == c.
+		if dims > 0 {
+			constVec := make([]float32, dims)
+			for i := range constVec {
+				constVec[i] = 3.25
+			}
+			minV, scale = Float32ToSQ4Asymmetric(dst, constVec)
+			if minV != 3.25 || scale != 0 {
+				t.Fatalf("dims=%d const vector got (min=%v, scale=%v) want (3.25, 0)", dims, minV, scale)
+			}
+			for i, b := range dst {
+				if b != 0 {
+					t.Fatalf("dims=%d const vector byte %d = 0x%02x want 0", dims, i, b)
+				}
+			}
+			q := make([]float32, dims)
+			var qSum float64
+			for i := range q {
+				q[i] = float32(i + 1)
+				qSum += float64(q[i])
+			}
+			gotDot := DotSQ4AsymmetricFloat32(dst, dims, float64(minV), float64(scale), q, qSum)
+			wantDot := 3.25 * qSum
+			if math.Abs(gotDot-wantDot) > 1e-9 {
+				t.Fatalf("dims=%d const dot=%v want %v", dims, gotDot, wantDot)
+			}
+			gotL2 := L2SquaredSQ4AsymmetricFloat32(dst, dims, float64(minV), float64(scale), constVec)
+			if gotL2 != 0 {
+				t.Fatalf("dims=%d const self L2=%v want 0", dims, gotL2)
+			}
+		}
+	}
+
+	// Odd dims high-nibble zero padding + skewed positive range [10, 11].
+	src := []float32{10.0, 10.5, 11.0, 10.25, 10.75}
+	dst := make([]byte, SQ4PackedBytes(len(src)))
+	minV, scale := Float32ToSQ4Asymmetric(dst, src)
+	if minV != 10.0 || math.Abs(float64(scale)-1.0/15.0) > 1e-6 {
+		t.Fatalf("skewed got (min=%v, scale=%v) want (10, 1/15)", minV, scale)
+	}
+	if dst[len(dst)-1]>>4 != 0 {
+		t.Fatalf("odd dims unused high nibble = %d want 0", dst[len(dst)-1]>>4)
+	}
+	// Verify much lower reconstruction error than symmetric SQ4 on skewed positive vector.
+	var asymMSE, symMSE float64
+	symDst := make([]byte, SQ4PackedBytes(len(src)))
+	symScale := Float32ToSQ4(symDst, src)
+	for i, v := range src {
+		var aNib, sNib byte
+		if i&1 == 0 {
+			aNib = dst[i/2] & 0x0f
+			sNib = symDst[i/2] & 0x0f
+		} else {
+			aNib = dst[i/2] >> 4
+			sNib = symDst[i/2] >> 4
+		}
+		aRec := float64(minV) + float64(scale)*float64(aNib)
+		sRec := float64(symScale) * (float64(sNib) - 7.0)
+		asymMSE += (aRec - float64(v)) * (aRec - float64(v))
+		symMSE += (sRec - float64(v)) * (sRec - float64(v))
+	}
+	if asymMSE >= symMSE*0.05 {
+		t.Fatalf("expected asymmetric MSE (%g) << symmetric MSE (%g)", asymMSE, symMSE)
+	}
+}
+
+func TestSQ4AsymmetricDotAndL2Parity(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewSource(6541))
+	for _, dims := range []int{1, 7, 8, 15, 16, 31, 32, 33, 64, 127, 128, 768} {
+		query := make([]float32, dims)
+		var qSum float64
+		for i := range query {
+			query[i] = float32(rng.NormFloat64()*2.0 + 1.5)
+			qSum += float64(query[i])
+		}
+		var codes [4][]byte
+		var mins, scales [4]float64
+		var wantDots, wantL2s [4]float64
+		for r := 0; r < 4; r++ {
+			vec := make([]float32, dims)
+			shift := float64(r) * 3.0
+			for i := range vec {
+				vec[i] = float32(rng.NormFloat64() + shift)
+			}
+			codes[r] = make([]byte, SQ4PackedBytes(dims))
+			m, s := Float32ToSQ4Asymmetric(codes[r], vec)
+			mins[r], scales[r] = float64(m), float64(s)
+			// Reference directly from nibbles.
+			var dot, l2 float64
+			for i := 0; i < dims; i++ {
+				var nib byte
+				if i&1 == 0 {
+					nib = codes[r][i/2] & 0x0f
+				} else {
+					nib = codes[r][i/2] >> 4
+				}
+				rec := mins[r] + scales[r]*float64(nib)
+				q := float64(query[i])
+				dot += rec * q
+				d := rec - q
+				l2 += d * d
+			}
+			wantDots[r] = dot
+			wantL2s[r] = l2
+
+			gotDot := DotSQ4AsymmetricFloat32(codes[r], dims, mins[r], scales[r], query, qSum)
+			if math.Abs(gotDot-dot) > 1e-9*(math.Abs(dot)+1.0) {
+				t.Fatalf("dims=%d row=%d DotSQ4AsymmetricFloat32=%v want %v", dims, r, gotDot, dot)
+			}
+			gotL2 := L2SquaredSQ4AsymmetricFloat32(codes[r], dims, mins[r], scales[r], query)
+			if math.Abs(gotL2-l2) > 1e-11*(l2+1.0) {
+				t.Fatalf("dims=%d row=%d L2SquaredSQ4AsymmetricFloat32=%v want %v", dims, r, gotL2, l2)
+			}
+		}
+		gotB4 := L2SquaredSQ4AsymmetricFloat32Batch4(codes[0], codes[1], codes[2], codes[3], dims, mins[0], mins[1], mins[2], mins[3], scales[0], scales[1], scales[2], scales[3], query)
+		for r := 0; r < 4; r++ {
+			if math.Abs(gotB4[r]-wantL2s[r]) > 1e-11*(wantL2s[r]+1.0) {
+				t.Fatalf("dims=%d row=%d Batch4=%v want %v", dims, r, gotB4[r], wantL2s[r])
+			}
+		}
+	}
+}

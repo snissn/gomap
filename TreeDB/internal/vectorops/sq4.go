@@ -9,6 +9,11 @@ const SQ4ZeroCode byte = 7
 // SQ4MaxQuant is the maximum symmetric integer magnitude representable in SQ4.
 const SQ4MaxQuant = 7
 
+// SQ4AsymmetricMaxCode is the maximum 4-bit unsigned code in asymmetric SQ4
+// quantization: values in [min, max] map to uint4 codes in [0..15] with
+// x_i ≈ min + scale * code_i where scale = (max - min) / 15.
+const SQ4AsymmetricMaxCode = 15
+
 // SQ4PackedBytes returns the packed byte length for an SQ4 vector of dims
 // elements (2 nibbles per byte: low nibble = even dim 2*j, high nibble = odd
 // dim 2*j+1, unused high nibble zero-padded).
@@ -97,6 +102,108 @@ func Float32ToSQ4(dst []byte, src []float32) float32 {
 		dst[pairs] = quantize(src[dims-1])
 	}
 	return scale
+}
+
+// Float32ToSQ4Asymmetric encodes src into asymmetric per-vector 4-bit
+// quantized codes in dst (low nibble = even dim 2*j, high nibble = odd dim
+// 2*j+1) using all 16 levels [0..15] across [minVal, maxVal]:
+//
+//	x_i ≈ minVal + scale * code_i,   scale = (maxVal - minVal) / 15.0
+//
+// For constant vectors (maxVal == minVal, including all-zero vectors), scale is
+// 0 and all codes are 0 so minVal + 0*0 == minVal is exact. Unused high nibble
+// for odd dims is zero-padded. Panics if len(dst) < SQ4PackedBytes(len(src)).
+func Float32ToSQ4Asymmetric(dst []byte, src []float32) (minVal, scale float32) {
+	dims := len(src)
+	packed := SQ4PackedBytes(dims)
+	if len(dst) < packed {
+		panic("vectorops: Float32ToSQ4Asymmetric dst shorter than packed length")
+	}
+	if dims == 0 {
+		return 0, 0
+	}
+	dst = dst[:packed]
+
+	foundFinite := false
+	var minV, maxV float32
+	for _, v := range src {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		if !foundFinite {
+			minV, maxV = v, v
+			foundFinite = true
+			continue
+		}
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	if !foundFinite {
+		clear(dst)
+		return 0, 0
+	}
+	if maxV <= minV {
+		clear(dst)
+		return minV, 0
+	}
+
+	span := float64(maxV) - float64(minV)
+	scale = float32(span / float64(SQ4AsymmetricMaxCode))
+	if scale == 0 {
+		scale = float32(span)
+	}
+	if scale == 0 || math.IsInf(float64(scale), 0) || math.IsNaN(float64(scale)) {
+		clear(dst)
+		return minV, 0
+	}
+	invScale := 1.0 / float64(scale)
+	min64 := float64(minV)
+
+	quantize := func(v float32) byte {
+		f := float64(v)
+		if math.IsNaN(f) {
+			return 0
+		}
+		q := int(math.Round((f - min64) * invScale))
+		if q < 0 {
+			q = 0
+		} else if q > SQ4AsymmetricMaxCode {
+			q = SQ4AsymmetricMaxCode
+		}
+		return byte(q)
+	}
+
+	pairs := dims / 2
+	for j := 0; j < pairs; j++ {
+		lo := quantize(src[2*j])
+		hi := quantize(src[2*j+1])
+		dst[j] = lo | (hi << 4)
+	}
+	if dims&1 != 0 {
+		dst[pairs] = quantize(src[dims-1])
+	}
+	return minV, scale
+}
+
+// DotSQ4AsymmetricFloat32 computes the exact FP64 dot product
+// sum_{i=0}^{dims-1} ((minVal + scale*float64(nibble[i])) * float64(query[i])).
+// querySum must equal sum_{i=0}^{dims-1} float64(query[i]).
+func DotSQ4AsymmetricFloat32(code []byte, dims int, minVal, scale float64, query []float32, querySum float64) float64 {
+	if dims <= 0 {
+		return 0
+	}
+	packed := SQ4PackedBytes(dims)
+	if len(code) < packed || len(query) < dims {
+		panic("vectorops: DotSQ4AsymmetricFloat32 input length mismatch")
+	}
+	// dotSQ4Float32 returns sum((nib - 7) * q) = sum(nib * q) - 7*querySum, so
+	// sum((minVal + scale*nib) * q) = (minVal + 7*scale)*querySum + scale*dotSQ4Float32.
+	return (minVal+7.0*scale)*querySum + scale*dotSQ4Float32(code[:packed], dims, query[:dims], querySum)
 }
 
 // DotSQ4Float32 computes the unscaled FP64 dot product
@@ -260,6 +367,108 @@ func l2SquaredSQ4Float32Batch4Scalar(c0, c1, c2, c3 []byte, dims int, s0, s1, s2
 		d1 := s1*(float64(c1[pairs]&0x0f)-7.0) - q
 		d2 := s2*(float64(c2[pairs]&0x0f)-7.0) - q
 		d3 := s3*(float64(c3[pairs]&0x0f)-7.0) - q
+		acc0 += d0 * d0
+		acc1 += d1 * d1
+		acc2 += d2 * d2
+		acc3 += d3 * d3
+	}
+	return [4]float64{acc0, acc1, acc2, acc3}
+}
+
+// L2SquaredSQ4AsymmetricFloat32 computes the exact FP64 squared L2 distance
+// between the reconstructed asymmetric SQ4 vector (minVal + scale*code[i]) and
+// query[i].
+func L2SquaredSQ4AsymmetricFloat32(code []byte, dims int, minVal, scale float64, query []float32) float64 {
+	if dims <= 0 {
+		return 0
+	}
+	packed := SQ4PackedBytes(dims)
+	if len(code) < packed || len(query) < dims {
+		panic("vectorops: L2SquaredSQ4AsymmetricFloat32 input length mismatch")
+	}
+	return l2SquaredSQ4AsymmetricFloat32Scalar(code[:packed], dims, minVal, scale, query[:dims])
+}
+
+func l2SquaredSQ4AsymmetricFloat32Scalar(code []byte, dims int, minVal, scale float64, query []float32) float64 {
+	if dims <= 0 {
+		return 0
+	}
+	packed := SQ4PackedBytes(dims)
+	code = code[:packed]
+	query = query[:dims]
+
+	var sum0, sum1 float64
+	pairs := dims / 2
+	for j := 0; j < pairs; j++ {
+		b := code[j]
+		i := j * 2
+		d0 := (minVal + scale*float64(b&0x0f)) - float64(query[i])
+		d1 := (minVal + scale*float64(b>>4)) - float64(query[i+1])
+		sum0 += d0 * d0
+		sum1 += d1 * d1
+	}
+	sum := sum0 + sum1
+	if dims&1 != 0 {
+		d := (minVal + scale*float64(code[pairs]&0x0f)) - float64(query[dims-1])
+		sum += d * d
+	}
+	return sum
+}
+
+// L2SquaredSQ4AsymmetricFloat32Batch4 computes the exact FP64 squared L2
+// distances for 4 asymmetric SQ4 rows against a shared float32 query.
+func L2SquaredSQ4AsymmetricFloat32Batch4(c0, c1, c2, c3 []byte, dims int, m0, m1, m2, m3, s0, s1, s2, s3 float64, query []float32) [4]float64 {
+	if dims <= 0 {
+		return [4]float64{}
+	}
+	packed := SQ4PackedBytes(dims)
+	if len(c0) < packed || len(c1) < packed || len(c2) < packed || len(c3) < packed || len(query) < dims {
+		panic("vectorops: L2SquaredSQ4AsymmetricFloat32Batch4 input length mismatch")
+	}
+	return l2SquaredSQ4AsymmetricFloat32Batch4Scalar(c0[:packed], c1[:packed], c2[:packed], c3[:packed], dims, m0, m1, m2, m3, s0, s1, s2, s3, query[:dims])
+}
+
+func l2SquaredSQ4AsymmetricFloat32Batch4Scalar(c0, c1, c2, c3 []byte, dims int, m0, m1, m2, m3, s0, s1, s2, s3 float64, query []float32) [4]float64 {
+	if dims <= 0 {
+		return [4]float64{}
+	}
+	packed := SQ4PackedBytes(dims)
+	c0, c1, c2, c3 = c0[:packed], c1[:packed], c2[:packed], c3[:packed]
+	query = query[:dims]
+
+	var acc0, acc1, acc2, acc3 float64
+	pairs := dims / 2
+	for j := 0; j < pairs; j++ {
+		i := j * 2
+		q0 := float64(query[i])
+		q1 := float64(query[i+1])
+
+		b0 := c0[j]
+		d00 := (m0 + s0*float64(b0&0x0f)) - q0
+		d01 := (m0 + s0*float64(b0>>4)) - q1
+		acc0 += d00*d00 + d01*d01
+
+		b1 := c1[j]
+		d10 := (m1 + s1*float64(b1&0x0f)) - q0
+		d11 := (m1 + s1*float64(b1>>4)) - q1
+		acc1 += d10*d10 + d11*d11
+
+		b2 := c2[j]
+		d20 := (m2 + s2*float64(b2&0x0f)) - q0
+		d21 := (m2 + s2*float64(b2>>4)) - q1
+		acc2 += d20*d20 + d21*d21
+
+		b3 := c3[j]
+		d30 := (m3 + s3*float64(b3&0x0f)) - q0
+		d31 := (m3 + s3*float64(b3>>4)) - q1
+		acc3 += d30*d30 + d31*d31
+	}
+	if dims&1 != 0 {
+		q := float64(query[dims-1])
+		d0 := (m0 + s0*float64(c0[pairs]&0x0f)) - q
+		d1 := (m1 + s1*float64(c1[pairs]&0x0f)) - q
+		d2 := (m2 + s2*float64(c2[pairs]&0x0f)) - q
+		d3 := (m3 + s3*float64(c3[pairs]&0x0f)) - q
 		acc0 += d0 * d0
 		acc1 += d1 * d1
 		acc2 += d2 * d2
