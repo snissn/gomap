@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -604,51 +605,112 @@ func extractColumnDeclaredRowsFromJSONDocuments(cfg ColumnStoreConfig, docs []co
 	return rows, nil
 }
 
+func columnStoreHasFloat32VectorColumn(cfg ColumnStoreConfig) bool {
+	for _, col := range cfg.Columns {
+		if col.ValueType == ColumnStoreValueFloat32Vector {
+			return true
+		}
+	}
+	return false
+}
+
 func extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg ColumnStoreConfig, docs []columnWriteDocument) ([]columnDeclaredRow, bool, error) {
+	hasFloat32Vec := false
 	for _, col := range cfg.Columns {
 		if col.Path == "" || strings.Contains(col.Path, ".") || !columnDeclaredJSONParserValueSupported(col.ValueType) {
 			return nil, false, nil
 		}
+		if col.ValueType == ColumnStoreValueFloat32Vector {
+			hasFloat32Vec = true
+		}
 	}
-	rows := make([]columnDeclaredRow, 0, len(docs))
-	for docIdx, doc := range docs {
-		workstats.IndexedJSON.ColumnRows.Add(1)
-		if !gjson.ValidBytes(doc.Document) {
-			return nil, true, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
-		if !jsonDocumentLooksObject(doc.Document) {
-			return nil, true, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
-		}
+	n := len(docs)
+	rows := make([]columnDeclaredRow, n)
+	if n == 0 {
+		return rows, true, nil
+	}
+	numCols := len(cfg.Columns)
+	valueSlab := make([]columnDeclaredValue, n*numCols)
+	extractRange := func(lo, hi int) error {
 		var stackValues [8]jsonParserIndexValue
 		valuesRaw := stackValues[:]
-		if len(cfg.Columns) > len(stackValues) {
-			valuesRaw = make([]jsonParserIndexValue, len(cfg.Columns))
+		if numCols > len(stackValues) {
+			valuesRaw = make([]jsonParserIndexValue, numCols)
 		} else {
-			valuesRaw = valuesRaw[:len(cfg.Columns)]
+			valuesRaw = valuesRaw[:numCols]
 		}
-		if err := jsonparser.ObjectEach(doc.Document, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
-			for colIdx, col := range cfg.Columns {
-				if string(key) == col.Path {
-					valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
-				}
-			}
-			return nil
-		}); err != nil {
-			return nil, true, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
-		}
-		values := make([]columnDeclaredValue, len(cfg.Columns))
 		var scratch []byte
-		for colIdx, col := range cfg.Columns {
-			value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
-			if err != nil {
-				return nil, true, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+		for docIdx := lo; docIdx < hi; docIdx++ {
+			doc := docs[docIdx]
+			workstats.IndexedJSON.ColumnRows.Add(1)
+			if !gjson.ValidBytes(doc.Document) {
+				return fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 			}
-			values[colIdx] = value
+			if !jsonDocumentLooksObject(doc.Document) {
+				return fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
+			}
+			clear(valuesRaw)
+			if err := jsonparser.ObjectEach(doc.Document, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+				for colIdx, col := range cfg.Columns {
+					if string(key) == col.Path {
+						valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+			}
+			off := docIdx * numCols
+			values := valueSlab[off : off+numCols : off+numCols]
+			for colIdx, col := range cfg.Columns {
+				value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
+				if err != nil {
+					return fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+				}
+				values[colIdx] = value
+			}
+			rows[docIdx] = columnDeclaredRow{
+				ID:     bytes.Clone(doc.ID),
+				Values: values,
+			}
 		}
-		rows = append(rows, columnDeclaredRow{
-			ID:     bytes.Clone(doc.ID),
-			Values: values,
-		})
+		return nil
+	}
+
+	workers := 1
+	if hasFloat32Vec && n >= 16 {
+		if p := runtime.GOMAXPROCS(0); p > 1 {
+			workers = min(p, (n+15)/16)
+		}
+	}
+	if workers <= 1 {
+		if err := extractRange(0, n); err != nil {
+			return nil, true, err
+		}
+		return rows, true, nil
+	}
+
+	chunkSize := (n + workers - 1) / workers
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := 1; w < workers; w++ {
+		lo := w * chunkSize
+		if lo >= n {
+			break
+		}
+		hi := min(lo+chunkSize, n)
+		wg.Add(1)
+		go func(workerIdx, start, end int) {
+			defer wg.Done()
+			errs[workerIdx] = extractRange(start, end)
+		}(w, lo, hi)
+	}
+	errs[0] = extractRange(0, min(chunkSize, n))
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, true, err
+		}
 	}
 	return rows, true, nil
 }
@@ -911,6 +973,23 @@ func parseColumnJSONParserInt64(raw jsonParserIndexValue) (int64, error) {
 	return strconv.ParseInt(string(b), 10, 64)
 }
 
+// Exact powers of 10 in IEEE-754 float64 (5^22 < 2^53).
+var columnJSONPow10Float64 = [23]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+	1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+	1e21, 1e22,
+}
+
+const (
+	columnJSONMaxExactFloat64Mantissa = (uint64(1) << 53) - 1
+	columnJSONMinNormalFloat32AsF64   = 0x1p-126
+	columnJSONMaxFiniteFloat32AsF64   = float64(math.MaxFloat32)
+)
+
+func isJSONWhitespaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
 func convertColumnJSONParserFloat32Vector(raw jsonParserIndexValue, dims int) ([]float32, error) {
 	if raw.valueType != jsonparser.Array {
 		return nil, fmt.Errorf("expected float32_vector array got %s", raw.valueType)
@@ -918,37 +997,210 @@ func convertColumnJSONParserFloat32Vector(raw jsonParserIndexValue, dims int) ([
 	if dims <= 0 {
 		return nil, fmt.Errorf("invalid float32_vector dims %d", dims)
 	}
-	out := make([]float32, 0, dims)
-	var parseErr error
-	_, err := jsonparser.ArrayEach(raw.raw, func(elem []byte, dataType jsonparser.ValueType, idx int, elemErr error) {
-		if parseErr != nil {
-			return
-		}
-		if elemErr != nil {
-			parseErr = fmt.Errorf("float32_vector[%d]: %w", idx, elemErr)
-			return
-		}
-		if dataType != jsonparser.Number {
-			parseErr = fmt.Errorf("float32_vector[%d] expected number got %s", idx, dataType)
-			return
-		}
-		v, err := strconv.ParseFloat(string(elem), 32)
-		if err != nil {
-			parseErr = fmt.Errorf("float32_vector[%d]: %w", idx, err)
-			return
-		}
-		out = append(out, float32(v))
-	})
-	if err != nil {
-		return nil, err
+	return parseJSONFloat32VectorFast(raw.raw, dims)
+}
+
+// parseJSONFloat32VectorFast scans a JSON array of numbers directly into a
+// pre-allocated []float32 without per-element allocations or callback overhead.
+// All standard decimal numbers with mantissa <= (1<<24)-1 and exponent in
+// [-10, 10] are converted with a single exact-operand IEEE-754 float32
+// multiply/divide (bit-exact with strconv.ParseFloat(..., 32)); all other valid
+// JSON numbers fall back to zero-alloc strconv.ParseFloat via unsafe.String.
+func parseJSONFloat32VectorFast(b []byte, dims int) ([]float32, error) {
+	n := len(b)
+	i := 0
+	for i < n && isJSONWhitespaceByte(b[i]) {
+		i++
 	}
-	if parseErr != nil {
-		return nil, parseErr
+	if i >= n || b[i] != '[' {
+		return nil, fmt.Errorf("expected float32_vector array")
 	}
-	if len(out) != dims {
-		return nil, fmt.Errorf("float32_vector length=%d want dims=%d", len(out), dims)
+	i++
+	for i < n && isJSONWhitespaceByte(b[i]) {
+		i++
 	}
-	return out, nil
+	if i < n && b[i] == ']' {
+		i++
+		for i < n && isJSONWhitespaceByte(b[i]) {
+			i++
+		}
+		if i != n {
+			return nil, fmt.Errorf("float32_vector: trailing data after array")
+		}
+		return nil, fmt.Errorf("float32_vector length=0 want dims=%d", dims)
+	}
+
+	out := make([]float32, dims)
+	for idx := 0; ; idx++ {
+		for i < n && isJSONWhitespaceByte(b[i]) {
+			i++
+		}
+		if i >= n {
+			return nil, fmt.Errorf("float32_vector[%d]: unexpected end of array", idx)
+		}
+		numStart := i
+		neg := false
+		if b[i] == '-' {
+			neg = true
+			i++
+		}
+		if i >= n {
+			return nil, fmt.Errorf("float32_vector[%d] expected number", idx)
+		}
+
+		var mant uint64
+		fastOK := true
+		exp10 := 0
+
+		c := b[i]
+		if c == '0' {
+			i++
+			if i < n && b[i] >= '0' && b[i] <= '9' {
+				return nil, fmt.Errorf("float32_vector[%d]: invalid leading zero", idx)
+			}
+		} else if c >= '1' && c <= '9' {
+			for i < n {
+				d := b[i] - '0'
+				if d > 9 {
+					break
+				}
+				if fastOK {
+					mant = mant*10 + uint64(d)
+					if mant > columnJSONMaxExactFloat64Mantissa {
+						fastOK = false
+					}
+				}
+				i++
+			}
+		} else {
+			return nil, fmt.Errorf("float32_vector[%d] expected number", idx)
+		}
+
+		if i < n && b[i] == '.' {
+			i++
+			if i >= n || b[i] < '0' || b[i] > '9' {
+				return nil, fmt.Errorf("float32_vector[%d]: invalid decimal fraction", idx)
+			}
+			for i < n {
+				d := b[i] - '0'
+				if d > 9 {
+					break
+				}
+				if fastOK {
+					if mant != 0 || d != 0 {
+						mant = mant*10 + uint64(d)
+						if mant > columnJSONMaxExactFloat64Mantissa {
+							fastOK = false
+						}
+					}
+					exp10--
+				}
+				i++
+			}
+		}
+
+		if i < n && (b[i] == 'e' || b[i] == 'E') {
+			i++
+			expNeg := false
+			if i < n && (b[i] == '+' || b[i] == '-') {
+				expNeg = b[i] == '-'
+				i++
+			}
+			if i >= n || b[i] < '0' || b[i] > '9' {
+				return nil, fmt.Errorf("float32_vector[%d]: invalid exponent", idx)
+			}
+			eVal := 0
+			for i < n {
+				d := b[i] - '0'
+				if d > 9 {
+					break
+				}
+				if eVal < 10000 {
+					eVal = eVal*10 + int(d)
+				}
+				i++
+			}
+			if expNeg {
+				exp10 -= eVal
+			} else {
+				exp10 += eVal
+			}
+		}
+
+		numEnd := i
+		if i < n && !isJSONWhitespaceByte(b[i]) && b[i] != ',' && b[i] != ']' {
+			return nil, fmt.Errorf("float32_vector[%d]: invalid number syntax", idx)
+		}
+
+		var v float32
+		resolved := false
+		if fastOK && exp10 >= -22 && exp10 <= 22 {
+			if mant == 0 {
+				if neg {
+					v = math.Float32frombits(0x80000000)
+				}
+				resolved = true
+			} else {
+				d64 := float64(mant)
+				if exp10 > 0 {
+					d64 *= columnJSONPow10Float64[exp10]
+				} else if exp10 < 0 {
+					d64 /= columnJSONPow10Float64[-exp10]
+				}
+				if d64 >= columnJSONMinNormalFloat32AsF64 && d64 <= columnJSONMaxFiniteFloat32AsF64 {
+					// Avoid double-rounding if d64 is within 2 ULPs of a float32 midpoint.
+					low := math.Float64bits(d64) & 0x1fffffff
+					if low < 0x0ffffffe || low > 0x10000002 {
+						v = float32(d64)
+						if neg {
+							v = -v
+						}
+						resolved = true
+					}
+				}
+			}
+		}
+		if !resolved {
+			v64, err := strconv.ParseFloat(unsafe.String(&b[numStart], numEnd-numStart), 32)
+			if err != nil {
+				return nil, fmt.Errorf("float32_vector[%d]: %w", idx, err)
+			}
+			v = float32(v64)
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nil, fmt.Errorf("float32_vector[%d]: value is not finite", idx)
+			}
+		}
+
+		if idx < dims {
+			out[idx] = v
+		}
+
+		for i < n && isJSONWhitespaceByte(b[i]) {
+			i++
+		}
+		if i >= n {
+			return nil, fmt.Errorf("float32_vector[%d]: unexpected end of array", idx)
+		}
+		if b[i] == ',' {
+			i++
+			continue
+		}
+		if b[i] == ']' {
+			i++
+			for i < n && isJSONWhitespaceByte(b[i]) {
+				i++
+			}
+			if i != n {
+				return nil, fmt.Errorf("float32_vector: trailing data after array")
+			}
+			count := idx + 1
+			if count != dims {
+				return nil, fmt.Errorf("float32_vector length=%d want dims=%d", count, dims)
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("float32_vector[%d]: unexpected byte %q", idx, b[i])
+	}
 }
 
 func lookupColumnJSONPath(obj map[string]any, path string) (any, bool) {
@@ -1140,7 +1392,11 @@ func parseJSONFloat32(n json.Number) (float32, error) {
 	if err != nil {
 		return 0, err
 	}
-	return float32(v), nil
+	f := float32(v)
+	if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+		return 0, errors.New("float32 value is not finite")
+	}
+	return f, nil
 }
 
 func convertJSONFloat32Vector(raw any, dims int) ([]float32, error) {

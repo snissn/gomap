@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 )
@@ -41,16 +42,26 @@ func stageColumnVectorGraphConstructionMatrix(root string, rows []columnVectorGr
 	}()
 
 	writer := bufio.NewWriterSize(file, 1<<20)
-	scratch := make([]byte, dimensions*4)
+	nativeLE := mappedresource.NativeLittleEndian()
+	var scratch []byte
+	if !nativeLE {
+		scratch = make([]byte, dimensions*4)
+	}
 	for i := range rows {
 		if len(rows[i].Vector) != dimensions {
 			return nil, fmt.Errorf("%w: row=%d dimensions=%d want=%d", errColumnVectorGraphConstructionMatrixShape, i, len(rows[i].Vector), dimensions)
 		}
-		for j, value := range rows[i].Vector {
-			binary.LittleEndian.PutUint32(scratch[j*4:], math.Float32bits(value))
+		var rowBytes []byte
+		if nativeLE {
+			rowBytes = unsafe.Slice((*byte)(unsafe.Pointer(&rows[i].Vector[0])), dimensions*4)
+		} else {
+			for j, value := range rows[i].Vector {
+				binary.LittleEndian.PutUint32(scratch[j*4:], math.Float32bits(value))
+			}
+			rowBytes = scratch
 		}
-		for written := 0; written < len(scratch); {
-			n, writeErr := writer.Write(scratch[written:])
+		for written := 0; written < len(rowBytes); {
+			n, writeErr := writer.Write(rowBytes[written:])
 			if writeErr != nil {
 				return nil, writeErr
 			}
