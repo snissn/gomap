@@ -1,0 +1,536 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func TestPGWave3_GenerateSeries(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	queryInt64Slice := func(q string, args ...any) ([]string, []int64) {
+		t.Helper()
+		rows, err := db.Query(q, args...)
+		if err != nil {
+			t.Fatalf("%s: query err: %v", q, err)
+		}
+		defer func() { _ = rows.Close() }()
+		cols, err := rows.Columns()
+		if err != nil {
+			t.Fatalf("%s: columns err: %v", q, err)
+		}
+		var out []int64
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				t.Fatalf("%s: scan err: %v", q, err)
+			}
+			out = append(out, v)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s: rows err: %v", q, err)
+		}
+		return cols, out
+	}
+
+	// Basic alias + column alias
+	cols, got := queryInt64Slice(`SELECT * FROM generate_series(1, 5) AS g(x)`)
+	if !reflect.DeepEqual(cols, []string{"x"}) {
+		t.Fatalf("cols = %v, want [x]", cols)
+	}
+	if !reflect.DeepEqual(got, []int64{1, 2, 3, 4, 5}) {
+		t.Fatalf("got = %v, want [1 2 3 4 5]", got)
+	}
+
+	// Qualified column reference
+	_, got = queryInt64Slice(`SELECT g.x FROM generate_series(1, 5) AS g(x) WHERE g.x > 2`)
+	if !reflect.DeepEqual(got, []int64{3, 4, 5}) {
+		t.Fatalf("qualified got = %v, want [3 4 5]", got)
+	}
+
+	// Default column name without alias
+	cols, got = queryInt64Slice(`SELECT * FROM generate_series(1, 3)`)
+	if !reflect.DeepEqual(cols, []string{"generate_series"}) {
+		t.Fatalf("default cols = %v, want [generate_series]", cols)
+	}
+	if !reflect.DeepEqual(got, []int64{1, 2, 3}) {
+		t.Fatalf("default got = %v, want [1 2 3]", got)
+	}
+
+	// Table alias without explicit column alias list
+	cols, got = queryInt64Slice(`SELECT x FROM generate_series(2, 6, 2) AS x`)
+	if !reflect.DeepEqual(cols, []string{"x"}) || !reflect.DeepEqual(got, []int64{2, 4, 6}) {
+		t.Fatalf("table-alias-only cols=%v got=%v", cols, got)
+	}
+
+	// Negative step
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(5, 1, -2) AS g(x)`)
+	if !reflect.DeepEqual(got, []int64{5, 3, 1}) {
+		t.Fatalf("neg step got = %v, want [5 3 1]", got)
+	}
+
+	// Direction mismatch -> empty
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(5, 1) AS g(x)`)
+	if len(got) != 0 {
+		t.Fatalf("start>stop default step got = %v, want empty", got)
+	}
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(1, 5, -1) AS g(x)`)
+	if len(got) != 0 {
+		t.Fatalf("start<stop neg step got = %v, want empty", got)
+	}
+
+	// NULL argument -> empty
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(1, NULL) AS g(x)`)
+	if len(got) != 0 {
+		t.Fatalf("NULL arg got = %v, want empty", got)
+	}
+
+	// Parameterized arguments
+	_, got = queryInt64Slice(`SELECT * FROM generate_series($1, $2, $3) AS g(x)`, 10, 20, 5)
+	if !reflect.DeepEqual(got, []int64{10, 15, 20}) {
+		t.Fatalf("param got = %v, want [10 15 20]", got)
+	}
+
+	// int64 boundary values without overflow
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(9223372036854775806, 9223372036854775807, 1) AS g(x)`)
+	if !reflect.DeepEqual(got, []int64{math.MaxInt64 - 1, math.MaxInt64}) {
+		t.Fatalf("MaxInt64 boundary got = %v", got)
+	}
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(-9223372036854775808, -9223372036854775807, 1) AS g(x)`)
+	if !reflect.DeepEqual(got, []int64{math.MinInt64, math.MinInt64 + 1}) {
+		t.Fatalf("MinInt64 boundary got = %v", got)
+	}
+	_, got = queryInt64Slice(`SELECT * FROM generate_series(9223372036854775807, 9223372036854775807, 5) AS g(x)`)
+	if !reflect.DeepEqual(got, []int64{math.MaxInt64}) {
+		t.Fatalf("MaxInt64 step overflow guard got = %v", got)
+	}
+
+	// step == 0 rejected
+	if _, err := db.Query(`SELECT * FROM generate_series(1, 5, 0) AS g(x)`); err == nil {
+		t.Fatalf("expected error for step == 0")
+	}
+
+	// Strict memory budget enforcement BEFORE allocating (no OOM)
+	_, err := db.Query(`SELECT * FROM generate_series(1, 1000000000000) AS g(x)`)
+	if err == nil || !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for huge series, got %v", err)
+	}
+	_, err = db.Query(`SELECT * FROM generate_series(-9223372036854775808, 9223372036854775807, 1) AS g(x)`)
+	if err == nil || !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for full int64 span, got %v", err)
+	}
+
+	// CROSS JOIN generate_series
+	rows, err := db.Query(`SELECT a.x, b.y FROM generate_series(1, 2) AS a(x) CROSS JOIN generate_series(10, 20, 10) AS b(y) ORDER BY a.x, b.y`)
+	if err != nil {
+		t.Fatalf("CROSS JOIN err: %v", err)
+	}
+	var pairs [][2]int64
+	for rows.Next() {
+		var x, y int64
+		if err := rows.Scan(&x, &y); err != nil {
+			t.Fatalf("CROSS JOIN scan err: %v", err)
+		}
+		pairs = append(pairs, [2]int64{x, y})
+	}
+	_ = rows.Close()
+	wantPairs := [][2]int64{{1, 10}, {1, 20}, {2, 10}, {2, 20}}
+	if !reflect.DeepEqual(pairs, wantPairs) {
+		t.Fatalf("CROSS JOIN pairs = %v, want %v", pairs, wantPairs)
+	}
+
+	// INSERT INTO t SELECT * FROM generate_series(1, 10)
+	if _, err := db.Exec(`CREATE TABLE gs_nums (n BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE err: %v", err)
+	}
+	res, err := db.Exec(`INSERT INTO gs_nums SELECT * FROM generate_series(1, 10)`)
+	if err != nil {
+		t.Fatalf("INSERT INTO SELECT generate_series err: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 10 {
+		t.Fatalf("RowsAffected = %d, want 10", aff)
+	}
+	var sum int64
+	if err := db.QueryRow(`SELECT SUM(n) FROM gs_nums`).Scan(&sum); err != nil {
+		t.Fatalf("SUM(n) err: %v", err)
+	}
+	if sum != 55 {
+		t.Fatalf("SUM(n) = %d, want 55", sum)
+	}
+}
+
+func TestPGWave3_PgInputIsValid(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	cases := []struct {
+		val  string
+		typ  string
+		want bool
+	}{
+		{"42", "int2", true},
+		{"32768", "int2", false},
+		{"-32768", "smallint", true},
+		{"2147483647", "int4", true},
+		{"2147483648", "int4", false},
+		{"notanint", "int4", false},
+		{"9223372036854775807", "int8", true},
+		{"9223372036854775808", "int8", false},
+		{"3.14", "float4", true},
+		{"1e50", "float4", false},
+		{"NaN", "float8", true},
+		{"Infinity", "float8", true},
+		{"1_000", "float8", false},
+		{"true", "bool", true},
+		{"yes", "boolean", true},
+		{"off", "bool", true},
+		{"maybe", "bool", false},
+		{"123.45", "numeric", true},
+		{"123.45", "numeric(5,2)", true},
+		{"1234.5", "numeric(5,2)", false},
+		{"abc", "numeric", false},
+		{`{"a":1,"b":[true,null]}`, "json", true},
+		{`{"a":1`, "jsonb", false},
+		{"hello", "text", true},
+		{"abc", "varchar(3)", true},
+		{"abcd", "varchar(3)", false},
+		{"2024-02-29", "date", true},
+		{"2023-02-29", "date", false},
+		{"2024-06-15 12:30:45", "timestamp", true},
+		{"2024-06-15T12:30:45Z", "timestamptz", true},
+		{"not-a-ts", "timestamp", false},
+		{"550e8400-e29b-41d4-a716-446655440000", "uuid", true},
+		{"{550e8400-e29b-41d4-a716-446655440000}", "uuid", true},
+		{"550e8400e29b41d4a716446655440000", "uuid", true},
+		{"550e8400-e29b-41d4-a716-44665544000g", "uuid", false},
+	}
+	for _, tc := range cases {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.val, tc.typ).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, %q): unexpected err: %v", tc.val, tc.typ, err)
+		}
+		if got != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = %v, want %v", tc.val, tc.typ, got, tc.want)
+		}
+	}
+
+	// NULL propagation
+	var ns stdsql.NullBool
+	if err := db.QueryRow(`SELECT pg_input_is_valid(NULL, 'int4')`).Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("NULL input: got (%v, %v), want NULL", ns, err)
+	}
+
+	// Unknown type errors
+	var dummy bool
+	if err := db.QueryRow(`SELECT pg_input_is_valid('1', 'nonexistent_type')`).Scan(&dummy); err == nil {
+		t.Fatalf("expected error for unknown type name")
+	}
+}
+
+func TestPGWave3_Format(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	cases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT format('Hello %s!', 'World')`, "Hello World!"},
+		{`SELECT format('100%% %s', 'ok')`, "100% ok"},
+		{`SELECT format('SELECT %I FROM %I WHERE x = %L', 'my_col', 'My Table', 'O''Reilly')`, `SELECT my_col FROM "My Table" WHERE x = 'O''Reilly'`},
+		{`SELECT format('%I %I', 'select', 'a"b')`, `"select" "a""b"`},
+		{`SELECT format('%s|%L', NULL, NULL)`, "|NULL"},
+		{`SELECT format('%2$s-%1$s-%1$L', 'a', 'b')`, "b-a-'a'"},
+		{`SELECT format('|%5s|%-5s|', 'hi', 'hi')`, "|   hi|hi   |"},
+	}
+	for _, tc := range cases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// NULL format string -> NULL
+	var ns stdsql.NullString
+	if err := db.QueryRow(`SELECT format(NULL, 'a')`).Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("format(NULL): got (%v, %v), want NULL", ns, err)
+	}
+
+	// NULL for %I -> error
+	var s string
+	if err := db.QueryRow(`SELECT format('%I', NULL)`).Scan(&s); err == nil {
+		t.Fatalf("expected error for format('%%I', NULL)")
+	}
+
+	// Width exceeding maxScalarStringBytes -> error
+	if err := db.QueryRow(`SELECT format('%20000000s', 'a')`).Scan(&s); err == nil {
+		t.Fatalf("expected error for oversized format width")
+	}
+}
+
+func TestPGWave3_WidthBucket(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	cases := []struct {
+		sql  string
+		want int64
+	}{
+		{`SELECT width_bucket(5.35, 0.024, 10.06, 5)`, 3},
+		{`SELECT width_bucket(-1, 0, 10, 5)`, 0},
+		{`SELECT width_bucket(0, 0, 10, 5)`, 1},
+		{`SELECT width_bucket(10, 0, 10, 5)`, 6},
+		{`SELECT width_bucket(15, 0, 10, 5)`, 6},
+		// Descending bounds
+		{`SELECT width_bucket(11, 10, 0, 5)`, 0},
+		{`SELECT width_bucket(9, 10, 0, 5)`, 1},
+		{`SELECT width_bucket(0, 10, 0, 5)`, 6},
+		// Exact int64 above 2^53 (no float64 rounding loss)
+		{`SELECT width_bucket(36028797018963969, 36028797018963968, 36028797018963972, 4)`, 2},
+		{`SELECT width_bucket(36028797018963971, 36028797018963968, 36028797018963972, 4)`, 4},
+		// Huge float64 span where b2 - b1 overflows float64
+		{`SELECT width_bucket(0.0, -1e308, 1e308, 4)`, 3},
+	}
+	for _, tc := range cases {
+		var got int64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.sql, got, tc.want)
+		}
+	}
+
+	// Errors
+	for _, bad := range []string{
+		`SELECT width_bucket(5, 0, 10, 0)`,
+		`SELECT width_bucket(5, 0, 10, -2)`,
+		`SELECT width_bucket(5, 10, 10, 5)`,
+	} {
+		var dummy int64
+		if err := db.QueryRow(bad).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected error", bad)
+		}
+	}
+
+	// NULL propagation
+	var ni stdsql.NullInt64
+	if err := db.QueryRow(`SELECT width_bucket(NULL, 0, 10, 5)`).Scan(&ni); err != nil || ni.Valid {
+		t.Fatalf("NULL width_bucket: got (%v, %v), want NULL", ni, err)
+	}
+}
+
+func TestPGWave3_ToCharToDateToTimestampToNumber(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	strCases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT to_char('2024-03-05 14:07:09', 'YYYY-MM-DD HH24:MI:SS')`, "2024-03-05 14:07:09"},
+		{`SELECT to_char('2024-03-05 14:07:09', 'FMMonth FMDD, YYYY HH12:MI PM')`, "March 5, 2024 02:07 PM"},
+		{`SELECT to_char('2024-03-05 14:07:09', 'YYYY "year" MM')`, "2024 year 03"},
+		{`SELECT to_char(12345.67, 'FM99,999.99')`, "12,345.67"},
+		{`SELECT to_char(42, 'FM00009')`, "00042"},
+		{`SELECT to_char(-1234.5, 'FM9,999.00')`, "-1,234.50"},
+		{`SELECT to_char(9007199254740993, 'FM99999999999999999')`, "9007199254740993"},
+		{`SELECT to_date('05 Dec 2024', 'DD Mon YYYY')`, "2024-12-05"},
+		{`SELECT to_date('2024/02/29', 'YYYY/MM/DD')`, "2024-02-29"},
+		{`SELECT to_timestamp(0)`, "1970-01-01 00:00:00"},
+		{`SELECT to_timestamp(1700000000)`, "2023-11-14 22:13:20"},
+		{`SELECT to_timestamp(1700000000.25)`, "2023-11-14 22:13:20.25"},
+		{`SELECT to_timestamp('2024-07-04 08:30:15', 'YYYY-MM-DD HH24:MI:SS')`, "2024-07-04 08:30:15"},
+		{`SELECT to_timestamp('2024-07-04 02:30:15 PM', 'YYYY-MM-DD HH12:MI:SS PM')`, "2024-07-04 14:30:15"},
+	}
+	for _, tc := range strCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// Invalid calendar date in to_date -> error
+	var s string
+	if err := db.QueryRow(`SELECT to_date('2024-02-30', 'YYYY-MM-DD')`).Scan(&s); err == nil {
+		t.Fatalf("expected error for invalid date 2024-02-30")
+	}
+
+	// to_number
+	numCases := []struct {
+		sql  string
+		want float64
+	}{
+		{`SELECT to_number('12,345.67', '99,999.99')`, 12345.67},
+		{`SELECT to_number('$1,234.50', '$9,999.99')`, 1234.50},
+		{`SELECT to_number('-42.5', '99.9')`, -42.5},
+	}
+	for _, tc := range numCases {
+		var got float64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("%s: got %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+}
+
+func TestPGWave3_RegexpMatchesAndInstr(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// regexp_matches
+	var got string
+	if err := db.QueryRow(`SELECT regexp_matches('foobarbequebaz', '(bar)(beque)')`).Scan(&got); err != nil {
+		t.Fatalf("regexp_matches groups err: %v", err)
+	}
+	if got != `["bar","beque"]` {
+		t.Fatalf("regexp_matches groups = %q, want [\"bar\",\"beque\"]", got)
+	}
+
+	if err := db.QueryRow(`SELECT regexp_matches('Hello 123', 'hello', 'i')`).Scan(&got); err != nil {
+		t.Fatalf("regexp_matches flag i err: %v", err)
+	}
+	if got != `["Hello"]` {
+		t.Fatalf("regexp_matches flag i = %q, want [\"Hello\"]", got)
+	}
+
+	if err := db.QueryRow(`SELECT regexp_matches('a1 b2 c3', '([a-z])(\d)', 'g')`).Scan(&got); err != nil {
+		t.Fatalf("regexp_matches global err: %v", err)
+	}
+	if got != `[["a","1"],["b","2"],["c","3"]]` {
+		t.Fatalf("regexp_matches global = %q", got)
+	}
+
+	// No match -> NULL
+	var ns stdsql.NullString
+	if err := db.QueryRow(`SELECT regexp_matches('abcdef', 'xyz')`).Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("regexp_matches no match: got (%v, %v), want NULL", ns, err)
+	}
+
+	// regexp_instr
+	validInstr := []struct {
+		sql  string
+		want int64
+	}{
+		{`SELECT regexp_instr('ABCDEF', 'c(.)(..)', 1, 1, 0, 'i')`, 3},
+		{`SELECT regexp_instr('ABCDEF', 'c(.)(..)', 1, 1, 1, 'i')`, 7},
+		{`SELECT regexp_instr('ab12cd34ef56', '\d+', 1, 2)`, 7},
+		{`SELECT regexp_instr('ab12cd34ef56', '\d+', 1, 2, 1)`, 9},
+		{`SELECT regexp_instr('ab12cd34ef56', '\d+', 5, 1)`, 7},
+		{`SELECT regexp_instr('ab12cd34ef56', 'xyz')`, 0},
+		// Multi-byte UTF-8 rune indexing (é is 2 bytes, 1 rune)
+		{`SELECT regexp_instr('café123', '\d+')`, 5},
+		{`SELECT regexp_instr('café123', '\d+', 1, 1, 1)`, 8},
+	}
+	for _, tc := range validInstr {
+		var pos int64
+		if err := db.QueryRow(tc.sql).Scan(&pos); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if pos != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.sql, pos, tc.want)
+		}
+	}
+
+	// Invalid regexp_instr options
+	for _, bad := range []string{
+		`SELECT regexp_instr('abc', 'a', 0)`,
+		`SELECT regexp_instr('abc', 'a', 1, 0)`,
+		`SELECT regexp_instr('abc', 'a', 1, 1, 2)`,
+		`SELECT regexp_instr('abc', 'a', 1, 1, 0, 'g')`,
+	} {
+		var dummy int64
+		if err := db.QueryRow(bad).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected error", bad)
+		}
+	}
+}
+
+func TestPGWave3_JsonbSetAndInsert(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	assertJSONEq := func(sqlStr, wantJSON string) {
+		t.Helper()
+		var gotStr string
+		if err := db.QueryRow(sqlStr).Scan(&gotStr); err != nil {
+			t.Fatalf("%s: err: %v", sqlStr, err)
+		}
+		var gotAny, wantAny any
+		if err := json.Unmarshal([]byte(gotStr), &gotAny); err != nil {
+			t.Fatalf("%s: invalid got JSON %q: %v", sqlStr, gotStr, err)
+		}
+		if err := json.Unmarshal([]byte(wantJSON), &wantAny); err != nil {
+			t.Fatalf("%s: invalid want JSON %q: %v", sqlStr, wantJSON, err)
+		}
+		if !reflect.DeepEqual(gotAny, wantAny) {
+			t.Fatalf("%s:\n got: %s\nwant: %s", sqlStr, gotStr, wantJSON)
+		}
+	}
+
+	// jsonb_set
+	assertJSONEq(`SELECT jsonb_set('{"a":1,"b":2}', '{a}', '99')`, `{"a":99,"b":2}`)
+	assertJSONEq(`SELECT jsonb_set('{"a":1}', '{b}', '"hi"')`, `{"a":1,"b":"hi"}`)
+	assertJSONEq(`SELECT jsonb_set('{"a":1}', '{b}', '"hi"', false)`, `{"a":1}`)
+	assertJSONEq(`SELECT jsonb_set('{"a":{"x":1}}', '{a,x}', '42')`, `{"a":{"x":42}}`)
+	assertJSONEq(`SELECT jsonb_set('{"a":1}', '{missing,x}', '42')`, `{"a":1}`)
+	assertJSONEq(`SELECT jsonb_set('[1,2,3]', '{1}', '20')`, `[1,20,3]`)
+	assertJSONEq(`SELECT jsonb_set('[1,2,3]', '{-1}', '30')`, `[1,2,30]`)
+	assertJSONEq(`SELECT jsonb_set('[1,2,3]', '{10}', '99')`, `[1,2,3,99]`)
+	assertJSONEq(`SELECT jsonb_set('[1,2,3]', '{-10}', '0')`, `[0,1,2,3]`)
+	assertJSONEq(`SELECT jsonb_set('[1,2,3]', '{10}', '99', false)`, `[1,2,3]`)
+
+	// jsonb_insert
+	assertJSONEq(`SELECT jsonb_insert('{"a":1}', '{b}', '2')`, `{"a":1,"b":2}`)
+	// Never overwrites existing object key
+	assertJSONEq(`SELECT jsonb_insert('{"a":1}', '{a}', '2')`, `{"a":1}`)
+	// Array insert before/after
+	assertJSONEq(`SELECT jsonb_insert('[1,2,3]', '{1}', '9')`, `[1,9,2,3]`)
+	assertJSONEq(`SELECT jsonb_insert('[1,2,3]', '{1}', '9', true)`, `[1,2,9,3]`)
+	assertJSONEq(`SELECT jsonb_insert('[1,2,3]', '{-1}', '9')`, `[1,2,9,3]`)
+	assertJSONEq(`SELECT jsonb_insert('[1,2,3]', '{-1}', '9', true)`, `[1,2,3,9]`)
+
+	// NULL propagation
+	var ns stdsql.NullString
+	if err := db.QueryRow(`SELECT jsonb_set('{"a":1}', '{a}', NULL)`).Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("jsonb_set NULL: got (%v, %v), want NULL", ns, err)
+	}
+	// JSON 'null' literal sets key to null
+	assertJSONEq(`SELECT jsonb_set('{"a":1}', '{a}', 'null')`, `{"a":null}`)
+
+	// Invalid JSON input -> error
+	var s string
+	if err := db.QueryRow(`SELECT jsonb_set('{bad', '{a}', '1')`).Scan(&s); err == nil {
+		t.Fatalf("expected error for invalid JSON target")
+	}
+}

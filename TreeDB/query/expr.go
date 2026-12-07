@@ -286,6 +286,17 @@ const (
 	fnCurrentUser
 	fnSessionUser
 	fnPgTypeof
+	fnPgInputIsValid
+	fnFormat
+	fnWidthBucket
+	fnToChar
+	fnToDate
+	fnToTimestamp
+	fnToNumber
+	fnRegexpMatches
+	fnRegexpInstr
+	fnJsonbSet
+	fnJsonbInsert
 )
 
 type dateTruncUnit uint8
@@ -511,6 +522,28 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnSessionUser, true
 	case "PG_TYPEOF":
 		return fnPgTypeof, true
+	case "PG_INPUT_IS_VALID":
+		return fnPgInputIsValid, true
+	case "FORMAT":
+		return fnFormat, true
+	case "WIDTH_BUCKET":
+		return fnWidthBucket, true
+	case "TO_CHAR":
+		return fnToChar, true
+	case "TO_DATE":
+		return fnToDate, true
+	case "TO_TIMESTAMP":
+		return fnToTimestamp, true
+	case "TO_NUMBER":
+		return fnToNumber, true
+	case "REGEXP_MATCHES":
+		return fnRegexpMatches, true
+	case "REGEXP_INSTR":
+		return fnRegexpInstr, true
+	case "JSONB_SET":
+		return fnJsonbSet, true
+	case "JSONB_INSERT":
+		return fnJsonbInsert, true
 	default:
 		return 0, false
 	}
@@ -2545,6 +2578,10 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnVersion, fnCurrentDatabase, fnCurrentSchema, fnCurrentUser, fnSessionUser, fnPgTypeof:
 		return ce.evalPGSessionFunc(tuple, meta, arena, semantics)
+
+	case fnPgInputIsValid, fnFormat, fnWidthBucket, fnToChar, fnToDate, fnToTimestamp,
+		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert:
+		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 	}
 	return NullValue(), nil
 }

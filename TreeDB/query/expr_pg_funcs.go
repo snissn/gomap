@@ -1,0 +1,2884 @@
+package query
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/big"
+	"math/bits"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxRegexpPatternBytes = 64 << 10 // 64 KiB
+	maxJSONBDepth         = 128
+	maxJSONBPathDepth     = 128
+	maxRegexpMatchesCount = 100000
+)
+
+func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	switch ce.fn {
+	case fnPgInputIsValid:
+		return ce.evalPgInputIsValid(tuple, meta, arena, semantics)
+	case fnFormat:
+		return ce.evalFormat(tuple, meta, arena, semantics)
+	case fnWidthBucket:
+		return ce.evalWidthBucket(tuple, meta, arena, semantics)
+	case fnToChar:
+		return ce.evalToChar(tuple, meta, arena, semantics)
+	case fnToDate:
+		return ce.evalToDate(tuple, meta, arena, semantics)
+	case fnToTimestamp:
+		return ce.evalToTimestamp(tuple, meta, arena, semantics)
+	case fnToNumber:
+		return ce.evalToNumber(tuple, meta, arena, semantics)
+	case fnRegexpMatches:
+		return ce.evalRegexpMatches(tuple, meta, arena, semantics)
+	case fnRegexpInstr:
+		return ce.evalRegexpInstr(tuple, meta, arena, semantics)
+	case fnJsonbSet:
+		return ce.evalJsonbModify(tuple, meta, arena, semantics, false)
+	case fnJsonbInsert:
+		return ce.evalJsonbModify(tuple, meta, arena, semantics, true)
+	default:
+		return NullValue(), nil
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 1. pg_input_is_valid(str, type_name) -> bool
+// ---------------------------------------------------------------------------
+
+func (ce *CompiledExpr) evalPgInputIsValid(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("pg_input_is_valid requires 2 arguments")
+	}
+	sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	tv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if sv.IsNullOrMissing() || tv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	s, ok, err := scalarValueAsString(sv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	tname, ok, err := scalarValueAsString(tv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+
+	normType := strings.TrimSpace(tname)
+	if len(normType) >= 11 && strings.EqualFold(normType[:11], "pg_catalog.") {
+		normType = normType[11:]
+	}
+	base, mods, err := parseQueryCastTarget(normType)
+	if err != nil {
+		return Value{}, fmt.Errorf("type %q does not exist", tname)
+	}
+	// Collapse internal whitespace in multi-word type names like "double   precision".
+	base = collapseASCIIWhitespace(base)
+
+	trimmed := strings.TrimSpace(s)
+	switch base {
+	case "INT2", "SMALLINT":
+		_, pErr := strconv.ParseInt(trimmed, 10, 16)
+		return BoolValue(pErr == nil), nil
+	case "INT4", "INT", "INTEGER":
+		_, pErr := strconv.ParseInt(trimmed, 10, 32)
+		return BoolValue(pErr == nil), nil
+	case "INT8", "BIGINT", "INT64":
+		_, pErr := strconv.ParseInt(trimmed, 10, 64)
+		return BoolValue(pErr == nil), nil
+	case "FLOAT4", "REAL":
+		return BoolValue(pgIsValidFloat(trimmed, 32)), nil
+	case "FLOAT8", "FLOAT", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
+		return BoolValue(pgIsValidFloat(trimmed, 64)), nil
+	case "BOOL", "BOOLEAN":
+		return BoolValue(pgIsValidBool(trimmed)), nil
+	case "NUMERIC", "DECIMAL":
+		return BoolValue(pgIsValidNumeric(trimmed, mods)), nil
+	case "JSON", "JSONB":
+		if sv.Kind == KindString || sv.Kind == KindBytes {
+			return BoolValue(json.Valid(sv.Bytes)), nil
+		}
+		return BoolValue(json.Valid([]byte(s))), nil
+	case "TEXT", "STRING", "NAME":
+		return BoolValue(utf8.ValidString(s)), nil
+	case "VARCHAR", "CHARACTER VARYING":
+		if !utf8.ValidString(s) {
+			return BoolValue(false), nil
+		}
+		if len(mods) == 1 {
+			if mods[0] < 1 || mods[0] > maxCharTypmod {
+				return Value{}, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxCharTypmod)
+			}
+			// PG rejects strings longer than N unless the excess characters are all spaces.
+			if !pgFitsCharLimit(s, mods[0]) {
+				return BoolValue(false), nil
+			}
+		}
+		return BoolValue(true), nil
+	case "CHAR", "CHARACTER", "BPCHAR":
+		if !utf8.ValidString(s) {
+			return BoolValue(false), nil
+		}
+		limit := 1
+		if len(mods) == 1 {
+			if mods[0] < 1 || mods[0] > maxCharTypmod {
+				return Value{}, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxCharTypmod)
+			}
+			limit = mods[0]
+		} else if base == "BPCHAR" {
+			return BoolValue(true), nil
+		}
+		return BoolValue(pgFitsCharLimit(s, limit)), nil
+	case "DATE":
+		return BoolValue(pgIsValidDate(trimmed)), nil
+	case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		return BoolValue(pgIsValidTimestamp(trimmed)), nil
+	case "UUID":
+		return BoolValue(pgIsValidUUID(trimmed)), nil
+	case "BYTEA":
+		return BoolValue(pgIsValidBytea(s)), nil
+	default:
+		return Value{}, fmt.Errorf("type %q does not exist", tname)
+	}
+}
+
+func collapseASCIIWhitespace(s string) string {
+	var buf [64]byte
+	if len(s) <= len(buf) {
+		n := 0
+		prevSpace := false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				if !prevSpace && n > 0 {
+					buf[n] = ' '
+					n++
+					prevSpace = true
+				}
+				continue
+			}
+			buf[n] = c
+			n++
+			prevSpace = false
+		}
+		if n > 0 && buf[n-1] == ' ' {
+			n--
+		}
+		return string(buf[:n])
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func pgIsValidFloat(trimmed string, bitSize int) bool {
+	if trimmed == "" {
+		return false
+	}
+	// Reject Go's underscore digit separators (1_000) and hex floats (0x1p2) which PG does not accept.
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '_' || trimmed[i] == 'x' || trimmed[i] == 'X' {
+			return false
+		}
+	}
+	if strings.EqualFold(trimmed, "nan") || strings.EqualFold(trimmed, "+nan") || strings.EqualFold(trimmed, "-nan") ||
+		strings.EqualFold(trimmed, "inf") || strings.EqualFold(trimmed, "+inf") || strings.EqualFold(trimmed, "-inf") ||
+		strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "+infinity") || strings.EqualFold(trimmed, "-infinity") {
+		return true
+	}
+	f, err := strconv.ParseFloat(trimmed, bitSize)
+	if err != nil {
+		return false
+	}
+	if bitSize == 32 {
+		f32 := float32(f)
+		if f32 == 0 && floatStringHasNonZeroMantissa(trimmed) {
+			return false
+		}
+	} else {
+		if f == 0 && floatStringHasNonZeroMantissa(trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
+func pgIsValidBool(trimmed string) bool {
+	if trimmed == "" || len(trimmed) > 5 {
+		return false
+	}
+	var buf [5]byte
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	switch string(buf[:len(trimmed)]) {
+	case "t", "tr", "tru", "true", "y", "ye", "yes", "on", "1",
+		"f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+func pgIsValidNumeric(trimmed string, mods []int) bool {
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "nan") ||
+		strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "+infinity") || strings.EqualFold(trimmed, "-infinity") ||
+		strings.EqualFold(trimmed, "inf") || strings.EqualFold(trimmed, "+inf") || strings.EqualFold(trimmed, "-inf") {
+		return len(mods) == 0
+	}
+	i := 0
+	if trimmed[i] == '+' || trimmed[i] == '-' {
+		i++
+	}
+	intStart := i
+	intDigits := 0
+	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		intDigits++
+		i++
+	}
+	fracDigits := 0
+	if i < len(trimmed) && trimmed[i] == '.' {
+		i++
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			fracDigits++
+			i++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return false
+	}
+	expVal := int64(0)
+	if i < len(trimmed) && (trimmed[i] == 'e' || trimmed[i] == 'E') {
+		i++
+		expSignStart := i
+		if i < len(trimmed) && (trimmed[i] == '+' || trimmed[i] == '-') {
+			i++
+		}
+		expDigitStart := i
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+		if i == expDigitStart {
+			return false
+		}
+		var err error
+		expVal, err = strconv.ParseInt(trimmed[expSignStart:i], 10, 64)
+		if err != nil {
+			return false
+		}
+	}
+	if i != len(trimmed) {
+		return false
+	}
+	if len(mods) == 0 {
+		return true
+	}
+	prec := mods[0]
+	scale := 0
+	if len(mods) == 2 {
+		scale = mods[1]
+	}
+	if prec < 1 || scale < 0 || scale > prec {
+		return false
+	}
+	// Count significant integer digits (ignoring leading zeros).
+	sigInt := 0
+	nzStart := intStart
+	for nzStart < intStart+intDigits && trimmed[nzStart] == '0' {
+		nzStart++
+	}
+	sigInt = (intStart + intDigits) - nzStart
+	effInt := int64(sigInt) + expVal
+	if effInt > int64(prec-scale) {
+		return false
+	}
+	return true
+}
+
+func pgFitsCharLimit(s string, maxRunes int) bool {
+	count := 0
+	for i := 0; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if count >= maxRunes && r != ' ' {
+			return false
+		}
+		count++
+		i += sz
+	}
+	return true
+}
+
+func pgIsValidDate(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "-infinity") {
+		return true
+	}
+	for _, layout := range [...]string{
+		"2006-01-02",
+		"2006/01/02",
+		"20060102",
+		"Jan 2, 2006",
+		"January 2, 2006",
+		"2 Jan 2006",
+		"02-Jan-2006",
+	} {
+		if _, err := time.Parse(layout, trimmed); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func pgIsValidTimestamp(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "-infinity") {
+		return true
+	}
+	for _, layout := range [...]string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05-07",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	} {
+		if _, err := time.Parse(layout, trimmed); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func pgIsValidUUID(trimmed string) bool {
+	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+		trimmed = trimmed[1 : len(trimmed)-1]
+	}
+	if len(trimmed) == 32 {
+		for i := 0; i < 32; i++ {
+			if !isASCIIHexDigit(trimmed[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(trimmed) == 36 {
+		for i := 0; i < 36; i++ {
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				if trimmed[i] != '-' {
+					return false
+				}
+			} else if !isASCIIHexDigit(trimmed[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isASCIIHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func pgIsValidBytea(s string) bool {
+	if strings.HasPrefix(s, "\\x") || strings.HasPrefix(s, "\\X") {
+		hexPart := s[2:]
+		hexCount := 0
+		for i := 0; i < len(hexPart); i++ {
+			c := hexPart[i]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
+			}
+			if !isASCIIHexDigit(c) {
+				return false
+			}
+			hexCount++
+		}
+		return hexCount%2 == 0
+	}
+	// Escape format: validate backslash sequences.
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			if i+1 >= len(s) {
+				return false
+			}
+			if s[i+1] == '\\' {
+				i++
+				continue
+			}
+			if i+3 >= len(s) {
+				return false
+			}
+			d1, d2, d3 := s[i+1], s[i+2], s[i+3]
+			if d1 < '0' || d1 > '3' || d2 < '0' || d2 > '7' || d3 < '0' || d3 > '7' {
+				return false
+			}
+			i += 3
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// 2. format(fmt_str, args...) -> string
+// ---------------------------------------------------------------------------
+
+type pgFormatSpec struct {
+	literal    string // non-empty for literal segments
+	isSpec     bool
+	specType   byte // 's', 'I', 'L'
+	argIdx     int  // 0-based into args[1:]
+	width      int  // positive = right-align, negative = left-align, 0 = none
+	formatted  string
+	isNullArg  bool
+	quoteIdent bool
+}
+
+func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) < 1 {
+		return Value{}, fmt.Errorf("format requires at least 1 argument")
+	}
+	fv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if fv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	fmtStr, ok, err := scalarValueAsString(fv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+
+	// Evaluate all format arguments once.
+	nArgs := len(ce.args) - 1
+	argVals := make([]Value, nArgs)
+	argStrs := make([]string, nArgs)
+	argNull := make([]bool, nArgs)
+	for i := 0; i < nArgs; i++ {
+		v, err := ce.args[i+1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		argVals[i] = v
+		if v.IsNullOrMissing() {
+			argNull[i] = true
+			continue
+		}
+		s, _, err := scalarValueAsString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		argStrs[i] = s
+	}
+
+	// Pass 1: parse format string, validate all specifiers, and compute exact output byte length.
+	specs := make([]pgFormatSpec, 0, 8)
+	nextPos := 1 // 1-based next sequential argument
+	totalBytes := 0
+	litStart := 0
+
+	addTotal := func(n int) error {
+		if n < 0 || n > maxScalarStringBytes-totalBytes {
+			return fmt.Errorf("format result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		totalBytes += n
+		return nil
+	}
+
+	for i := 0; i < len(fmtStr); {
+		if fmtStr[i] != '%' {
+			i++
+			continue
+		}
+		if i > litStart {
+			seg := fmtStr[litStart:i]
+			if err := addTotal(len(seg)); err != nil {
+				return Value{}, err
+			}
+			specs = append(specs, pgFormatSpec{literal: seg})
+		}
+		i++ // skip '%'
+		if i >= len(fmtStr) {
+			return Value{}, fmt.Errorf("format: unterminated format() type specifier")
+		}
+		if fmtStr[i] == '%' {
+			if err := addTotal(1); err != nil {
+				return Value{}, err
+			}
+			specs = append(specs, pgFormatSpec{literal: "%"})
+			i++
+			litStart = i
+			continue
+		}
+
+		// Parse optional position: digits followed by '$'
+		argPos := -1
+		if fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+			numStart := i
+			for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+				i++
+			}
+			if i < len(fmtStr) && fmtStr[i] == '$' {
+				pos, pErr := strconv.Atoi(fmtStr[numStart:i])
+				if pErr != nil || pos < 1 {
+					return Value{}, fmt.Errorf("format: invalid format() position %q", fmtStr[numStart:i])
+				}
+				argPos = pos
+				i++ // skip '$'
+			} else {
+				// Not a position; rewind so width parser reads it.
+				i = numStart
+			}
+		}
+
+		// Parse optional '-' flag
+		leftAlign := false
+		if i < len(fmtStr) && fmtStr[i] == '-' {
+			leftAlign = true
+			i++
+		}
+
+		// Parse optional width (integer or '*' or '*n$')
+		width := 0
+		if i < len(fmtStr) && fmtStr[i] == '*' {
+			i++
+			wPos := nextPos
+			if i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+				wStart := i
+				for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+					i++
+				}
+				if i >= len(fmtStr) || fmtStr[i] != '$' {
+					return Value{}, fmt.Errorf("format: invalid width position specifier")
+				}
+				pos, pErr := strconv.Atoi(fmtStr[wStart:i])
+				if pErr != nil || pos < 1 {
+					return Value{}, fmt.Errorf("format: invalid width position %q", fmtStr[wStart:i])
+				}
+				wPos = pos
+				i++ // skip '$'
+			} else {
+				nextPos++
+			}
+			if wPos < 1 || wPos > nArgs {
+				return Value{}, fmt.Errorf("format: too few arguments for format()")
+			}
+			if !argNull[wPos-1] {
+				wv, ok := scalarValueAsInt64(argVals[wPos-1])
+				if !ok {
+					return Value{}, fmt.Errorf("format: width argument must be an integer")
+				}
+				if wv < -int64(maxScalarStringBytes) || wv > int64(maxScalarStringBytes) {
+					return Value{}, fmt.Errorf("format: width %d exceeds maximum length of %d bytes", wv, maxScalarStringBytes)
+				}
+				width = int(wv)
+			}
+		} else if i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+			wStart := i
+			for i < len(fmtStr) && fmtStr[i] >= '0' && fmtStr[i] <= '9' {
+				i++
+			}
+			wv, pErr := strconv.Atoi(fmtStr[wStart:i])
+			if pErr != nil || wv > maxScalarStringBytes {
+				return Value{}, fmt.Errorf("format: width exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			width = wv
+		}
+		if leftAlign && width > 0 {
+			width = -width
+		}
+
+		if i >= len(fmtStr) {
+			return Value{}, fmt.Errorf("format: unterminated format() type specifier")
+		}
+		specType := fmtStr[i]
+		i++
+		litStart = i
+
+		if specType != 's' && specType != 'I' && specType != 'L' {
+			return Value{}, fmt.Errorf("format: unrecognized format() type specifier %q", specType)
+		}
+
+		if argPos < 0 {
+			argPos = nextPos
+			nextPos++
+		}
+		if argPos < 1 || argPos > nArgs {
+			return Value{}, fmt.Errorf("format: too few arguments for format()")
+		}
+		idx := argPos - 1
+		isNull := argNull[idx]
+		raw := argStrs[idx]
+
+		sp := pgFormatSpec{
+			isSpec:    true,
+			specType:  specType,
+			argIdx:    idx,
+			width:     width,
+			formatted: raw,
+			isNullArg: isNull,
+		}
+
+		var contentBytes int
+		var contentRunes int
+		switch specType {
+		case 's':
+			if isNull {
+				contentBytes = 0
+				contentRunes = 0
+			} else {
+				contentBytes = len(raw)
+				contentRunes = utf8.RuneCountInString(raw)
+			}
+		case 'I':
+			if isNull {
+				return Value{}, fmt.Errorf("null values cannot be formatted as an SQL identifier")
+			}
+			if pgNeedsIdentQuoting(raw) {
+				sp.quoteIdent = true
+				quotes := strings.Count(raw, "\"")
+				contentBytes = len(raw) + quotes + 2
+				contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+			} else {
+				contentBytes = len(raw)
+				contentRunes = len(raw) // pure ASCII
+			}
+		case 'L':
+			if isNull {
+				contentBytes = 4 // "NULL"
+				contentRunes = 4
+			} else {
+				quotes := strings.Count(raw, "'")
+				contentBytes = len(raw) + quotes + 2
+				contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+			}
+		}
+
+		absWidth := width
+		if absWidth < 0 {
+			absWidth = -absWidth
+		}
+		padBytes := 0
+		if absWidth > contentRunes {
+			padBytes = absWidth - contentRunes
+		}
+		if err := addTotal(contentBytes); err != nil {
+			return Value{}, err
+		}
+		if err := addTotal(padBytes); err != nil {
+			return Value{}, err
+		}
+		specs = append(specs, sp)
+	}
+
+	if litStart < len(fmtStr) {
+		seg := fmtStr[litStart:]
+		if err := addTotal(len(seg)); err != nil {
+			return Value{}, err
+		}
+		specs = append(specs, pgFormatSpec{literal: seg})
+	}
+
+	if totalBytes == 0 {
+		return StringBytesValue(nil), nil
+	}
+
+	// Pass 2: allocate exact output buffer in arena and write directly.
+	var dst []byte
+	if arena != nil {
+		dst, err = arena.Alloc(totalBytes)
+		if err != nil {
+			return Value{}, err
+		}
+	} else {
+		dst = make([]byte, totalBytes)
+	}
+
+	pos := 0
+	for _, sp := range specs {
+		if !sp.isSpec {
+			pos += copy(dst[pos:], sp.literal)
+			continue
+		}
+		absWidth := sp.width
+		leftPad := true
+		if absWidth < 0 {
+			absWidth = -absWidth
+			leftPad = false
+		}
+		var contentRunes int
+		switch sp.specType {
+		case 's':
+			if !sp.isNullArg {
+				contentRunes = utf8.RuneCountInString(sp.formatted)
+			}
+		case 'I':
+			if sp.quoteIdent {
+				contentRunes = utf8.RuneCountInString(sp.formatted) + strings.Count(sp.formatted, "\"") + 2
+			} else {
+				contentRunes = len(sp.formatted)
+			}
+		case 'L':
+			if sp.isNullArg {
+				contentRunes = 4
+			} else {
+				contentRunes = utf8.RuneCountInString(sp.formatted) + strings.Count(sp.formatted, "'") + 2
+			}
+		}
+		pad := 0
+		if absWidth > contentRunes {
+			pad = absWidth - contentRunes
+		}
+		if leftPad && pad > 0 {
+			for k := 0; k < pad; k++ {
+				dst[pos] = ' '
+				pos++
+			}
+		}
+		switch sp.specType {
+		case 's':
+			if !sp.isNullArg {
+				pos += copy(dst[pos:], sp.formatted)
+			}
+		case 'I':
+			if sp.quoteIdent {
+				dst[pos] = '"'
+				pos++
+				for k := 0; k < len(sp.formatted); k++ {
+					c := sp.formatted[k]
+					if c == '"' {
+						dst[pos] = '"'
+						pos++
+					}
+					dst[pos] = c
+					pos++
+				}
+				dst[pos] = '"'
+				pos++
+			} else {
+				pos += copy(dst[pos:], sp.formatted)
+			}
+		case 'L':
+			if sp.isNullArg {
+				pos += copy(dst[pos:], "NULL")
+			} else {
+				dst[pos] = '\''
+				pos++
+				for k := 0; k < len(sp.formatted); k++ {
+					c := sp.formatted[k]
+					if c == '\'' {
+						dst[pos] = '\''
+						pos++
+					}
+					dst[pos] = c
+					pos++
+				}
+				dst[pos] = '\''
+				pos++
+			}
+		}
+		if !leftPad && pad > 0 {
+			for k := 0; k < pad; k++ {
+				dst[pos] = ' '
+				pos++
+			}
+		}
+	}
+	return StringBytesValue(dst[:pos]), nil
+}
+
+func pgNeedsIdentQuoting(s string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return true
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
+			return true
+		}
+	}
+	// Quote common SQL reserved keywords per PG quote_ident semantics.
+	switch s {
+	case "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
+		"both", "case", "cast", "check", "collate", "column", "constraint", "create",
+		"current_catalog", "current_date", "current_role", "current_time", "current_timestamp",
+		"current_user", "default", "deferrable", "desc", "distinct", "do", "else", "end",
+		"except", "false", "fetch", "for", "foreign", "from", "grant", "group", "having",
+		"in", "initially", "intersect", "into", "lateral", "leading", "limit", "localtime",
+		"localtimestamp", "not", "null", "offset", "on", "only", "or", "order", "placing",
+		"primary", "references", "returning", "select", "session_user", "some", "symmetric",
+		"system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user",
+		"using", "variadic", "when", "where", "window", "with":
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// 3. width_bucket(operand, b1, b2, count) -> int64
+// ---------------------------------------------------------------------------
+
+func (ce *CompiledExpr) evalWidthBucket(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 4 {
+		return Value{}, fmt.Errorf("width_bucket requires 4 arguments")
+	}
+	ov, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	b1v, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	b2v, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	cv, err := ce.args[3].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if ov.IsNullOrMissing() || b1v.IsNullOrMissing() || b2v.IsNullOrMissing() || cv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	count, ok := scalarValueAsInt64(cv)
+	if !ok {
+		return Value{}, fmt.Errorf("width_bucket: count must be an integer")
+	}
+	if count <= 0 {
+		return Value{}, fmt.Errorf("count must be greater than zero")
+	}
+
+	// Exact integer fast path (preserves full 64-bit precision above 2^53).
+	if ov.Kind == KindInt64 && b1v.Kind == KindInt64 && b2v.Kind == KindInt64 {
+		return evalWidthBucketInt64(ov.I64, b1v.I64, b2v.I64, count)
+	}
+	if ov.Kind == KindUint64 && b1v.Kind == KindUint64 && b2v.Kind == KindUint64 {
+		return evalWidthBucketUint64(ov.U64, b1v.U64, b2v.U64, count)
+	}
+
+	op, ok1 := ov.AsFloat64()
+	b1, ok2 := b1v.AsFloat64()
+	b2, ok3 := b2v.AsFloat64()
+	if !ok1 || !ok2 || !ok3 {
+		return Value{}, fmt.Errorf("width_bucket: operand and bounds must be numeric")
+	}
+	if math.IsNaN(b1) || math.IsNaN(b2) {
+		return Value{}, fmt.Errorf("lower and upper bounds cannot be NaN")
+	}
+	if math.IsInf(b1, 0) || math.IsInf(b2, 0) {
+		return Value{}, fmt.Errorf("lower and upper bounds cannot be infinite")
+	}
+	if b1 == b2 {
+		return Value{}, fmt.Errorf("lower bound cannot equal upper bound")
+	}
+	if math.IsNaN(op) {
+		if count == math.MaxInt64 {
+			return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+		}
+		return Int64Value(count + 1), nil
+	}
+
+	var result int64
+	if b1 < b2 {
+		if op < b1 {
+			return Int64Value(0), nil
+		}
+		if op >= b2 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		result = widthBucketFloatRatio(op, b1, b2, count)
+	} else {
+		if op > b1 {
+			return Int64Value(0), nil
+		}
+		if op <= b2 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		result = widthBucketFloatRatioDesc(op, b1, b2, count)
+	}
+	return Int64Value(result), nil
+}
+
+func evalWidthBucketInt64(op, b1, b2, count int64) (Value, error) {
+	if b1 == b2 {
+		return Value{}, fmt.Errorf("lower bound cannot equal upper bound")
+	}
+	var num, den uint64
+	if b1 < b2 {
+		if op < b1 {
+			return Int64Value(0), nil
+		}
+		if op >= b2 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		num = uint64(op) - uint64(b1)
+		den = uint64(b2) - uint64(b1)
+	} else {
+		if op > b1 {
+			return Int64Value(0), nil
+		}
+		if op <= b2 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		num = uint64(b1) - uint64(op)
+		den = uint64(b1) - uint64(b2)
+	}
+	// Exact 128-bit floor((num * count) / den) + 1. Since num < den, quotient < count.
+	hi, lo := bits.Mul64(num, uint64(count))
+	q, _ := bits.Div64(hi, lo, den)
+	return Int64Value(int64(q) + 1), nil
+}
+
+func evalWidthBucketUint64(op, b1, b2 uint64, count int64) (Value, error) {
+	if b1 == b2 {
+		return Value{}, fmt.Errorf("lower bound cannot equal upper bound")
+	}
+	var num, den uint64
+	if b1 < b2 {
+		if op < b1 {
+			return Int64Value(0), nil
+		}
+		if op >= b2 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		num = op - b1
+		den = b2 - b1
+	} else {
+		if op > b1 {
+			return Int64Value(0), nil
+		}
+		if op <= b2 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		num = b1 - op
+		den = b1 - b2
+	}
+	hi, lo := bits.Mul64(num, uint64(count))
+	q, _ := bits.Div64(hi, lo, den)
+	return Int64Value(int64(q) + 1), nil
+}
+
+func widthBucketFloatRatio(op, b1, b2 float64, count int64) int64 {
+	num := op - b1
+	den := b2 - b1
+	var ratio float64
+	if math.IsInf(den, 0) || math.IsInf(num, 0) {
+		// Exact fallback via big.Float when b2 - b1 overflows float64 (e.g. -1e308..1e308).
+		bfOp := new(big.Float).SetPrec(128).SetFloat64(op)
+		bfB1 := new(big.Float).SetPrec(128).SetFloat64(b1)
+		bfB2 := new(big.Float).SetPrec(128).SetFloat64(b2)
+		bfNum := new(big.Float).SetPrec(128).Sub(bfOp, bfB1)
+		bfDen := new(big.Float).SetPrec(128).Sub(bfB2, bfB1)
+		bfRatio := new(big.Float).SetPrec(128).Quo(bfNum, bfDen)
+		bfRatio.Mul(bfRatio, new(big.Float).SetPrec(128).SetInt64(count))
+		b, _ := bfRatio.Int64()
+		if b < 0 {
+			b = 0
+		}
+		if b >= count {
+			return count
+		}
+		return b + 1
+	}
+	ratio = (num / den) * float64(count)
+	b := int64(math.Floor(ratio)) + 1
+	if b < 1 {
+		return 1
+	}
+	if b > count {
+		return count
+	}
+	return b
+}
+
+func widthBucketFloatRatioDesc(op, b1, b2 float64, count int64) int64 {
+	num := b1 - op
+	den := b1 - b2
+	if math.IsInf(den, 0) || math.IsInf(num, 0) {
+		bfOp := new(big.Float).SetPrec(128).SetFloat64(op)
+		bfB1 := new(big.Float).SetPrec(128).SetFloat64(b1)
+		bfB2 := new(big.Float).SetPrec(128).SetFloat64(b2)
+		bfNum := new(big.Float).SetPrec(128).Sub(bfB1, bfOp)
+		bfDen := new(big.Float).SetPrec(128).Sub(bfB1, bfB2)
+		bfRatio := new(big.Float).SetPrec(128).Quo(bfNum, bfDen)
+		bfRatio.Mul(bfRatio, new(big.Float).SetPrec(128).SetInt64(count))
+		b, _ := bfRatio.Int64()
+		if b < 0 {
+			b = 0
+		}
+		if b >= count {
+			return count
+		}
+		return b + 1
+	}
+	ratio := (num / den) * float64(count)
+	b := int64(math.Floor(ratio)) + 1
+	if b < 1 {
+		return 1
+	}
+	if b > count {
+		return count
+	}
+	return b
+}
+
+// ---------------------------------------------------------------------------
+// 4. to_char(val, fmt), to_date(str, fmt), to_timestamp(epoch | str, fmt), to_number(str, fmt)
+// ---------------------------------------------------------------------------
+
+var (
+	pgMonthFullUpper = [...]string{"", "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"}
+	pgMonthFullTitle = [...]string{"", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
+	pgMonthFullLower = [...]string{"", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"}
+	pgMonthAbbrUpper = [...]string{"", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"}
+	pgMonthAbbrTitle = [...]string{"", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+	pgMonthAbbrLower = [...]string{"", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+
+	pgDayFullUpper = [...]string{"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"}
+	pgDayFullTitle = [...]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+	pgDayFullLower = [...]string{"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"}
+	pgDayAbbrUpper = [...]string{"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"}
+	pgDayAbbrTitle = [...]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+	pgDayAbbrLower = [...]string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
+)
+
+func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("to_char requires 2 arguments")
+	}
+	vv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	fv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if vv.IsNullOrMissing() || fv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	fmtStr, ok, err := scalarValueAsString(fv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	if len(fmtStr) > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("to_char format length %d exceeds maximum %d bytes", len(fmtStr), maxScalarStringBytes)
+	}
+
+	switch vv.Kind {
+	case KindInt64, KindUint64, KindFloat64:
+		out, err := pgFormatNumber(vv, fmtStr)
+		if err != nil {
+			return Value{}, err
+		}
+		return scalarStringResult(out, arena)
+	case KindDateTime:
+		t := time.UnixMilli(vv.I64).UTC()
+		out, err := pgFormatTimestamp(t, fmtStr)
+		if err != nil {
+			return Value{}, err
+		}
+		return scalarStringResult(out, arena)
+	case KindString, KindBytes:
+		if t, ok := parseTimestampValue(vv); ok {
+			out, err := pgFormatTimestamp(t, fmtStr)
+			if err != nil {
+				return Value{}, err
+			}
+			return scalarStringResult(out, arena)
+		}
+		// Fallback: numeric string formatted with numeric template.
+		s := strings.TrimSpace(vv.AsStringUnsafe())
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			out, err := pgFormatNumber(Float64Value(f), fmtStr)
+			if err != nil {
+				return Value{}, err
+			}
+			return scalarStringResult(out, arena)
+		}
+		return Value{}, fmt.Errorf("to_char: cannot parse value %q as timestamp or number", vv.AsString())
+	default:
+		return Value{}, fmt.Errorf("to_char: unsupported value type %s", vv.Kind)
+	}
+}
+
+func pgFormatTimestamp(t time.Time, fmtStr string) (string, error) {
+	out := make([]byte, 0, len(fmtStr)+32)
+	appendBounded := func(b string) error {
+		if len(b) > maxScalarStringBytes-len(out) {
+			return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		out = append(out, b...)
+		return nil
+	}
+	appendIntPad := func(val int, width int, fm bool) error {
+		var tmp [32]byte
+		s := strconv.AppendInt(tmp[:0], int64(val), 10)
+		if !fm && len(s) < width {
+			pad := width - len(s)
+			if pad+len(s) > maxScalarStringBytes-len(out) {
+				return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			for k := 0; k < pad; k++ {
+				out = append(out, '0')
+			}
+			out = append(out, s...)
+			return nil
+		}
+		return appendBounded(string(s))
+	}
+	appendNamePad := func(name string, fm bool) error {
+		if err := appendBounded(name); err != nil {
+			return err
+		}
+		if !fm && len(name) < 9 {
+			pad := 9 - len(name)
+			if pad > maxScalarStringBytes-len(out) {
+				return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			for k := 0; k < pad; k++ {
+				out = append(out, ' ')
+			}
+		}
+		return nil
+	}
+
+	for i := 0; i < len(fmtStr); {
+		if fmtStr[i] == '"' {
+			i++
+			for i < len(fmtStr) && fmtStr[i] != '"' {
+				if fmtStr[i] == '\\' && i+1 < len(fmtStr) {
+					i++
+				}
+				if 1 > maxScalarStringBytes-len(out) {
+					return "", fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+				}
+				out = append(out, fmtStr[i])
+				i++
+			}
+			if i < len(fmtStr) && fmtStr[i] == '"' {
+				i++
+			}
+			continue
+		}
+
+		fm := false
+		if i+2 <= len(fmtStr) && (fmtStr[i:i+2] == "FM" || fmtStr[i:i+2] == "fm") {
+			fm = true
+			i += 2
+			if i >= len(fmtStr) {
+				break
+			}
+		}
+
+		rest := fmtStr[i:]
+		var err error
+		switch {
+		case hasPrefixFold(rest, "YYYY"):
+			err = appendIntPad(t.Year(), 4, fm)
+			i += 4
+		case hasPrefixFold(rest, "YYY"):
+			err = appendIntPad(t.Year()%1000, 3, fm)
+			i += 3
+		case hasPrefixFold(rest, "YY"):
+			err = appendIntPad(t.Year()%100, 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "MONTH"):
+			m := int(t.Month())
+			switch {
+			case strings.HasPrefix(rest, "MONTH"):
+				err = appendNamePad(pgMonthFullUpper[m], fm)
+			case strings.HasPrefix(rest, "Month"):
+				err = appendNamePad(pgMonthFullTitle[m], fm)
+			default:
+				err = appendNamePad(pgMonthFullLower[m], fm)
+			}
+			i += 5
+		case hasPrefixFold(rest, "MON"):
+			m := int(t.Month())
+			switch {
+			case strings.HasPrefix(rest, "MON"):
+				err = appendBounded(pgMonthAbbrUpper[m])
+			case strings.HasPrefix(rest, "Mon"):
+				err = appendBounded(pgMonthAbbrTitle[m])
+			default:
+				err = appendBounded(pgMonthAbbrLower[m])
+			}
+			i += 3
+		case hasPrefixFold(rest, "MM"):
+			err = appendIntPad(int(t.Month()), 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "DDD"):
+			err = appendIntPad(t.YearDay(), 3, fm)
+			i += 3
+		case hasPrefixFold(rest, "DD"):
+			err = appendIntPad(t.Day(), 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "DAY"):
+			wd := int(t.Weekday())
+			switch {
+			case strings.HasPrefix(rest, "DAY"):
+				err = appendNamePad(pgDayFullUpper[wd], fm)
+			case strings.HasPrefix(rest, "Day"):
+				err = appendNamePad(pgDayFullTitle[wd], fm)
+			default:
+				err = appendNamePad(pgDayFullLower[wd], fm)
+			}
+			i += 3
+		case hasPrefixFold(rest, "DY"):
+			wd := int(t.Weekday())
+			switch {
+			case strings.HasPrefix(rest, "DY"):
+				err = appendBounded(pgDayAbbrUpper[wd])
+			case strings.HasPrefix(rest, "Dy"):
+				err = appendBounded(pgDayAbbrTitle[wd])
+			default:
+				err = appendBounded(pgDayAbbrLower[wd])
+			}
+			i += 2
+		case hasPrefixFold(rest, "ID"):
+			id := int(t.Weekday())
+			if id == 0 {
+				id = 7
+			}
+			err = appendIntPad(id, 1, fm)
+			i += 2
+		case hasPrefixFold(rest, "HH24"):
+			err = appendIntPad(t.Hour(), 2, fm)
+			i += 4
+		case hasPrefixFold(rest, "HH12"):
+			h := t.Hour() % 12
+			if h == 0 {
+				h = 12
+			}
+			err = appendIntPad(h, 2, fm)
+			i += 4
+		case hasPrefixFold(rest, "HH"):
+			h := t.Hour() % 12
+			if h == 0 {
+				h = 12
+			}
+			err = appendIntPad(h, 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "MI"):
+			err = appendIntPad(t.Minute(), 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "SS"):
+			err = appendIntPad(t.Second(), 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "MS"):
+			err = appendIntPad(t.Nanosecond()/1_000_000, 3, fm)
+			i += 2
+		case hasPrefixFold(rest, "US"):
+			err = appendIntPad(t.Nanosecond()/1_000, 6, fm)
+			i += 2
+		case hasPrefixFold(rest, "A.M.") || hasPrefixFold(rest, "P.M."):
+			isUpper := rest[0] == 'A' || rest[0] == 'P'
+			if t.Hour() < 12 {
+				if isUpper {
+					err = appendBounded("A.M.")
+				} else {
+					err = appendBounded("a.m.")
+				}
+			} else {
+				if isUpper {
+					err = appendBounded("P.M.")
+				} else {
+					err = appendBounded("p.m.")
+				}
+			}
+			i += 4
+		case hasPrefixFold(rest, "AM") || hasPrefixFold(rest, "PM"):
+			isUpper := rest[0] == 'A' || rest[0] == 'P'
+			if t.Hour() < 12 {
+				if isUpper {
+					err = appendBounded("AM")
+				} else {
+					err = appendBounded("am")
+				}
+			} else {
+				if isUpper {
+					err = appendBounded("PM")
+				} else {
+					err = appendBounded("pm")
+				}
+			}
+			i += 2
+		case hasPrefixFold(rest, "TZ"):
+			zone, _ := t.Zone()
+			if zone == "" {
+				zone = "UTC"
+			}
+			if rest[0] == 't' {
+				zone = strings.ToLower(zone)
+			}
+			err = appendBounded(zone)
+			i += 2
+		case hasPrefixFold(rest, "OF"):
+			_, off := t.Zone()
+			sign := "+"
+			if off < 0 {
+				sign = "-"
+				off = -off
+			}
+			h := off / 3600
+			m := (off % 3600) / 60
+			if m == 0 {
+				err = appendBounded(fmt.Sprintf("%s%02d", sign, h))
+			} else {
+				err = appendBounded(fmt.Sprintf("%s%02d:%02d", sign, h, m))
+			}
+			i += 2
+		case rest[0] == 'D' || rest[0] == 'd':
+			err = appendIntPad(int(t.Weekday())+1, 1, fm)
+			i++
+		case rest[0] == 'Y' || rest[0] == 'y':
+			err = appendIntPad(t.Year()%10, 1, fm)
+			i++
+		default:
+			if 1 > maxScalarStringBytes-len(out) {
+				return "", fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			out = append(out, fmtStr[i])
+			i++
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return string(out), nil
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func pgFormatNumber(v Value, fmtStr string) (string, error) {
+	// Parse PG numeric format mask.
+	fm := false
+	hasSign := false
+	signPos := -1 // -1=none, 0=leading S, 1=trailing S/MI
+	isMI := false
+	isPR := false
+	hasDollar := false
+	decimalIdx := -1
+	intSlots := 0
+	fracSlots := 0
+	firstZeroInt := -1 // 0-based index among intSlots where '0' first appears
+
+	type numMaskToken struct {
+		kind byte // '9', '0', '.', ',', '$', 'S', 'M', 'P', 'L' (literal)
+		ch   byte
+	}
+	tokens := make([]numMaskToken, 0, len(fmtStr))
+
+	for i := 0; i < len(fmtStr); {
+		rest := fmtStr[i:]
+		if hasPrefixFold(rest, "FM") {
+			fm = true
+			i += 2
+			continue
+		}
+		if hasPrefixFold(rest, "MI") {
+			hasSign = true
+			isMI = true
+			signPos = 1
+			tokens = append(tokens, numMaskToken{kind: 'M'})
+			i += 2
+			continue
+		}
+		if hasPrefixFold(rest, "PR") {
+			hasSign = true
+			isPR = true
+			tokens = append(tokens, numMaskToken{kind: 'P'})
+			i += 2
+			continue
+		}
+		c := fmtStr[i]
+		switch c {
+		case '9':
+			if decimalIdx < 0 {
+				intSlots++
+			} else {
+				fracSlots++
+			}
+			tokens = append(tokens, numMaskToken{kind: '9'})
+		case '0':
+			if decimalIdx < 0 {
+				if firstZeroInt < 0 {
+					firstZeroInt = intSlots
+				}
+				intSlots++
+			} else {
+				fracSlots++
+			}
+			tokens = append(tokens, numMaskToken{kind: '0'})
+		case '.', 'D', 'd':
+			if decimalIdx < 0 {
+				decimalIdx = len(tokens)
+			}
+			tokens = append(tokens, numMaskToken{kind: '.', ch: '.'})
+		case ',', 'G', 'g':
+			tokens = append(tokens, numMaskToken{kind: ',', ch: ','})
+		case '$', 'L', 'l':
+			hasDollar = true
+			tokens = append(tokens, numMaskToken{kind: '$', ch: '$'})
+		case 'S', 's':
+			hasSign = true
+			if intSlots == 0 && decimalIdx < 0 {
+				signPos = 0
+			} else {
+				signPos = 1
+			}
+			tokens = append(tokens, numMaskToken{kind: 'S'})
+		default:
+			tokens = append(tokens, numMaskToken{kind: 'L', ch: c})
+		}
+		i++
+	}
+	_ = hasDollar
+
+	// Convert value to exact sign + integer digits + fractional digits.
+	var neg bool
+	var intStr, fracStr string
+	var tmp [128]byte
+	switch v.Kind {
+	case KindInt64:
+		if v.I64 < 0 {
+			neg = true
+			mag := uint64(-(v.I64 + 1)) + 1
+			intStr = string(strconv.AppendUint(tmp[:0], mag, 10))
+		} else {
+			intStr = string(strconv.AppendUint(tmp[:0], uint64(v.I64), 10))
+		}
+	case KindUint64:
+		intStr = string(strconv.AppendUint(tmp[:0], v.U64, 10))
+	case KindFloat64:
+		if math.IsNaN(v.F64) {
+			return "NaN", nil
+		}
+		if math.IsInf(v.F64, 1) {
+			return "Infinity", nil
+		}
+		if math.IsInf(v.F64, -1) {
+			return "-Infinity", nil
+		}
+		f := v.F64
+		if math.Signbit(f) {
+			neg = true
+			f = -f
+		}
+		b := strconv.AppendFloat(tmp[:0], f, 'f', fracSlots, 64)
+		s := string(b)
+		if dot := strings.IndexByte(s, '.'); dot >= 0 {
+			intStr = s[:dot]
+			fracStr = s[dot+1:]
+		} else {
+			intStr = s
+		}
+	}
+
+	// Handle overflow: if integer digits exceed intSlots (unless intStr == "0" and intSlots == 0).
+	if intStr == "0" && intSlots == 0 {
+		intStr = ""
+	}
+	overflow := len(intStr) > intSlots
+
+	// Trim excess fractional digits to fracSlots (missing digits are emitted as '0' below).
+	if len(fracStr) > fracSlots {
+		fracStr = fracStr[:fracSlots]
+	}
+
+	// Build output.
+	out := make([]byte, 0, len(tokens)+8)
+	// Leading sign space or '-' when no explicit S/MI/PR sign specifier.
+	if !hasSign {
+		if neg {
+			out = append(out, '-')
+		} else if !fm {
+			out = append(out, ' ')
+		}
+	}
+	if isPR && neg {
+		out = append(out, '<')
+	}
+
+	intIdx := 0
+	fracIdx := 0
+	emittedDigit := false
+	// Left-pad intStr with virtual spaces/zeros to length intSlots.
+	intOffset := intSlots - len(intStr)
+	inFrac := false
+
+	for _, tok := range tokens {
+		switch tok.kind {
+		case '9', '0':
+			if !inFrac {
+				if overflow {
+					out = append(out, '#')
+					emittedDigit = true
+				} else if intIdx < intOffset {
+					if firstZeroInt >= 0 && intIdx >= firstZeroInt {
+						out = append(out, '0')
+						emittedDigit = true
+					} else if !fm {
+						out = append(out, ' ')
+					}
+				} else {
+					d := intStr[intIdx-intOffset]
+					// Suppress lone leading zero when masked with '9' and fracSlots > 0? PG emits '0' if value == 0 and no frac, or '0' at last int slot if value == 0.
+					out = append(out, d)
+					emittedDigit = true
+				}
+				intIdx++
+			} else {
+				if overflow {
+					out = append(out, '#')
+				} else if fracIdx < len(fracStr) {
+					out = append(out, fracStr[fracIdx])
+				} else {
+					out = append(out, '0')
+				}
+				fracIdx++
+			}
+		case '.':
+			inFrac = true
+			if overflow {
+				out = append(out, '.')
+			} else {
+				out = append(out, '.')
+			}
+		case ',':
+			if overflow {
+				out = append(out, ',')
+			} else if emittedDigit {
+				out = append(out, ',')
+			} else if !fm {
+				out = append(out, ' ')
+			}
+		case '$':
+			out = append(out, '$')
+		case 'S':
+			if neg {
+				out = append(out, '-')
+			} else {
+				out = append(out, '+')
+			}
+		case 'M':
+			if neg {
+				out = append(out, '-')
+			} else if !fm {
+				out = append(out, ' ')
+			}
+		case 'P':
+			if neg {
+				out = append(out, '>')
+			}
+		case 'L':
+			out = append(out, tok.ch)
+		}
+	}
+	_ = signPos
+	_ = isMI
+
+	// In FM mode, trim trailing zeros after decimal point if masked with '9' (keep '0' slots).
+	if fm && fracSlots > 0 && !overflow {
+		// Trim trailing '0's corresponding to trailing '9' tokens in fractional part.
+		trimLimit := 0
+		for k := len(tokens) - 1; k >= 0; k-- {
+			if tokens[k].kind == '9' {
+				trimLimit++
+			} else if tokens[k].kind == '0' || tokens[k].kind == '.' {
+				break
+			}
+		}
+		trimmed := 0
+		for trimmed < trimLimit && len(out) > 0 && out[len(out)-1] == '0' {
+			out = out[:len(out)-1]
+			trimmed++
+		}
+	}
+	return string(out), nil
+}
+
+func (ce *CompiledExpr) evalToDate(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("to_date requires 2 arguments")
+	}
+	sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	fv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if sv.IsNullOrMissing() || fv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	s, ok, err := scalarValueAsString(sv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	fmtStr, ok, err := scalarValueAsString(fv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	t, err := pgParseDateTime(s, fmtStr)
+	if err != nil {
+		return Value{}, err
+	}
+	return scalarStringResult(t.Format("2006-01-02"), arena)
+}
+
+func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) == 1 {
+		ev, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if ev.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var t time.Time
+		switch ev.Kind {
+		case KindInt64:
+			t = time.Unix(ev.I64, 0).UTC()
+		case KindUint64:
+			if ev.U64 > math.MaxInt64 {
+				return Value{}, fmt.Errorf("to_timestamp: epoch %d out of range", ev.U64)
+			}
+			t = time.Unix(int64(ev.U64), 0).UTC()
+		case KindFloat64:
+			if math.IsNaN(ev.F64) || math.IsInf(ev.F64, 0) {
+				return Value{}, fmt.Errorf("to_timestamp: epoch must be finite")
+			}
+			secF, frac := math.Modf(ev.F64)
+			if secF < float64(math.MinInt64) || secF >= 9223372036854775808.0 {
+				return Value{}, fmt.Errorf("to_timestamp: epoch out of range")
+			}
+			sec := int64(secF)
+			nsec := int64(math.Round(frac * 1e9))
+			if nsec >= 1_000_000_000 {
+				sec++
+				nsec -= 1_000_000_000
+			} else if nsec <= -1_000_000_000 {
+				sec--
+				nsec += 1_000_000_000
+			}
+			t = time.Unix(sec, nsec).UTC()
+		default:
+			return Value{}, fmt.Errorf("to_timestamp(epoch) requires a numeric argument, got %s", ev.Kind)
+		}
+		return formatPGTimestampValue(t, arena)
+	}
+	if len(ce.args) == 2 {
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		fv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if sv.IsNullOrMissing() || fv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+		fmtStr, ok, err := scalarValueAsString(fv, arena)
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+		t, err := pgParseDateTime(s, fmtStr)
+		if err != nil {
+			return Value{}, err
+		}
+		return formatPGTimestampValue(t, arena)
+	}
+	return Value{}, fmt.Errorf("to_timestamp requires 1 or 2 arguments")
+}
+
+func formatPGTimestampValue(t time.Time, arena *ByteArena) (Value, error) {
+	if t.Nanosecond() == 0 {
+		return scalarStringResult(t.Format("2006-01-02 15:04:05"), arena)
+	}
+	return scalarStringResult(t.Format("2006-01-02 15:04:05.999999"), arena)
+}
+
+func pgParseDateTime(s, fmtStr string) (time.Time, error) {
+	year := 1
+	month := 1
+	day := 1
+	hour := 0
+	minute := 0
+	second := 0
+	nsec := 0
+	isPM := false
+	hasAMPM := false
+	hasHH12 := false
+	hasDDD := false
+	ddd := 0
+	loc := time.UTC
+
+	si := 0
+	skipSpaces := func() {
+		for si < len(s) && (s[si] == ' ' || s[si] == '\t') {
+			si++
+		}
+	}
+	readDigits := func(maxDigits int, exact bool) (int, error) {
+		skipSpaces()
+		start := si
+		for si < len(s) && si-start < maxDigits && s[si] >= '0' && s[si] <= '9' {
+			si++
+		}
+		if si == start || (exact && si-start < maxDigits) {
+			return 0, fmt.Errorf("invalid value %q for format %q", s, fmtStr)
+		}
+		val, err := strconv.Atoi(s[start:si])
+		if err != nil {
+			return 0, err
+		}
+		return val, nil
+	}
+
+	for fi := 0; fi < len(fmtStr); {
+		if fmtStr[fi] == '"' {
+			fi++
+			for fi < len(fmtStr) && fmtStr[fi] != '"' {
+				if fmtStr[fi] == '\\' && fi+1 < len(fmtStr) {
+					fi++
+				}
+				if si < len(s) && s[si] == fmtStr[fi] {
+					si++
+				}
+				fi++
+			}
+			if fi < len(fmtStr) && fmtStr[fi] == '"' {
+				fi++
+			}
+			continue
+		}
+
+		if fi+2 <= len(fmtStr) && (fmtStr[fi:fi+2] == "FM" || fmtStr[fi:fi+2] == "fm") {
+			fi += 2
+			continue
+		}
+
+		rest := fmtStr[fi:]
+		switch {
+		case hasPrefixFold(rest, "YYYY"):
+			v, err := readDigits(4, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			year = v
+			fi += 4
+		case hasPrefixFold(rest, "YY"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v >= 70 {
+				year = 1900 + v
+			} else {
+				year = 2000 + v
+			}
+			fi += 2
+		case hasPrefixFold(rest, "MONTH"):
+			skipSpaces()
+			matched := false
+			for m := 1; m <= 12; m++ {
+				if hasPrefixFold(s[si:], pgMonthFullUpper[m]) {
+					month = m
+					si += len(pgMonthFullUpper[m])
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return time.Time{}, fmt.Errorf("invalid month name in %q", s)
+			}
+			fi += 5
+		case hasPrefixFold(rest, "MON"):
+			skipSpaces()
+			matched := false
+			for m := 1; m <= 12; m++ {
+				if hasPrefixFold(s[si:], pgMonthAbbrUpper[m]) {
+					month = m
+					si += len(pgMonthAbbrUpper[m])
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return time.Time{}, fmt.Errorf("invalid month abbreviation in %q", s)
+			}
+			fi += 3
+		case hasPrefixFold(rest, "MM"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 12 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: month %d", v)
+			}
+			month = v
+			fi += 2
+		case hasPrefixFold(rest, "DDD"):
+			v, err := readDigits(3, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 366 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: day of year %d", v)
+			}
+			ddd = v
+			hasDDD = true
+			fi += 3
+		case hasPrefixFold(rest, "DD"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 31 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: day %d", v)
+			}
+			day = v
+			fi += 2
+		case hasPrefixFold(rest, "HH24"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 0 || v > 23 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: hour %d", v)
+			}
+			hour = v
+			fi += 4
+		case hasPrefixFold(rest, "HH12"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 12 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: hour %d", v)
+			}
+			hour = v
+			hasHH12 = true
+			fi += 4
+		case hasPrefixFold(rest, "HH"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 12 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: hour %d", v)
+			}
+			hour = v
+			hasHH12 = true
+			fi += 2
+		case hasPrefixFold(rest, "MI"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 0 || v > 59 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: minute %d", v)
+			}
+			minute = v
+			fi += 2
+		case hasPrefixFold(rest, "SS"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 0 || v > 59 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: second %d", v)
+			}
+			second = v
+			fi += 2
+		case hasPrefixFold(rest, "MS"):
+			skipSpaces()
+			start := si
+			for si < len(s) && si-start < 3 && s[si] >= '0' && s[si] <= '9' {
+				si++
+			}
+			if si == start {
+				return time.Time{}, fmt.Errorf("invalid milliseconds in %q", s)
+			}
+			v, _ := strconv.Atoi(s[start:si])
+			for k := si - start; k < 3; k++ {
+				v *= 10
+			}
+			nsec = v * 1_000_000
+			fi += 2
+		case hasPrefixFold(rest, "US"):
+			skipSpaces()
+			start := si
+			for si < len(s) && si-start < 6 && s[si] >= '0' && s[si] <= '9' {
+				si++
+			}
+			if si == start {
+				return time.Time{}, fmt.Errorf("invalid microseconds in %q", s)
+			}
+			v, _ := strconv.Atoi(s[start:si])
+			for k := si - start; k < 6; k++ {
+				v *= 10
+			}
+			nsec = v * 1_000
+			fi += 2
+		case hasPrefixFold(rest, "A.M.") || hasPrefixFold(rest, "P.M."):
+			skipSpaces()
+			if hasPrefixFold(s[si:], "A.M.") {
+				isPM = false
+				hasAMPM = true
+				si += 4
+			} else if hasPrefixFold(s[si:], "P.M.") {
+				isPM = true
+				hasAMPM = true
+				si += 4
+			} else {
+				return time.Time{}, fmt.Errorf("invalid AM/PM indicator in %q", s)
+			}
+			fi += 4
+		case hasPrefixFold(rest, "AM") || hasPrefixFold(rest, "PM"):
+			skipSpaces()
+			if hasPrefixFold(s[si:], "AM") {
+				isPM = false
+				hasAMPM = true
+				si += 2
+			} else if hasPrefixFold(s[si:], "PM") {
+				isPM = true
+				hasAMPM = true
+				si += 2
+			} else {
+				return time.Time{}, fmt.Errorf("invalid AM/PM indicator in %q", s)
+			}
+			fi += 2
+		default:
+			// Match literal separator / whitespace.
+			if fmtStr[fi] == ' ' || fmtStr[fi] == '\t' {
+				skipSpaces()
+			} else if si < len(s) && s[si] == fmtStr[fi] {
+				si++
+			}
+			fi++
+		}
+	}
+
+	if hasHH12 || hasAMPM {
+		if isPM {
+			if hour < 12 {
+				hour += 12
+			}
+		} else {
+			if hour == 12 {
+				hour = 0
+			}
+		}
+	}
+
+	if hasDDD {
+		base := time.Date(year, time.January, 1, hour, minute, second, nsec, loc)
+		res := base.AddDate(0, 0, ddd-1)
+		if res.Year() != year {
+			return time.Time{}, fmt.Errorf("day of year %d out of range for year %d", ddd, year)
+		}
+		return res, nil
+	}
+
+	res := time.Date(year, time.Month(month), day, hour, minute, second, nsec, loc)
+	if res.Year() != year || int(res.Month()) != month || res.Day() != day {
+		return time.Time{}, fmt.Errorf("date/time field value out of range: %04d-%02d-%02d", year, month, day)
+	}
+	return res, nil
+}
+
+func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("to_number requires 2 arguments")
+	}
+	sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	fv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if sv.IsNullOrMissing() || fv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	s, ok, err := scalarValueAsString(sv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	fmtStr, ok, err := scalarValueAsString(fv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+
+	// Parse numeric value guided by fmtStr into a small stack buffer.
+	var numBuf [128]byte
+	nLen := 0
+	appendNum := func(c byte) error {
+		if nLen >= len(numBuf) {
+			return fmt.Errorf("to_number: numeric value too long")
+		}
+		numBuf[nLen] = c
+		nLen++
+		return nil
+	}
+
+	neg := false
+	hasDot := false
+	hasDigits := false
+	si := 0
+	for si < len(s) && (s[si] == ' ' || s[si] == '\t') {
+		si++
+	}
+	// Leading sign or PR '<'
+	if si < len(s) {
+		switch s[si] {
+		case '-':
+			neg = true
+			si++
+		case '+':
+			si++
+		case '<':
+			neg = true
+			si++
+		}
+	}
+
+	// Walk format string and input simultaneously, extracting digits and decimal point.
+	fmtHasDot := strings.ContainsAny(fmtStr, ".Dd")
+	for si < len(s) {
+		c := s[si]
+		switch {
+		case c >= '0' && c <= '9':
+			if err := appendNum(c); err != nil {
+				return Value{}, err
+			}
+			hasDigits = true
+		case c == '.' && fmtHasDot && !hasDot:
+			if err := appendNum('.'); err != nil {
+				return Value{}, err
+			}
+			hasDot = true
+		case c == ',' || c == '$' || c == ' ' || c == '\t' || c == '>':
+			// Skip formatting separators/currency/whitespace.
+		case c == '-':
+			neg = true
+		case c == '+':
+			// positive sign
+		default:
+			// Allow stopping at trailing non-digit if we already parsed digits.
+			if hasDigits {
+				goto doneScan
+			}
+		}
+		si++
+	}
+doneScan:
+	if !hasDigits {
+		return Float64Value(0), nil
+	}
+	numStr := string(numBuf[:nLen])
+	f, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return Value{}, fmt.Errorf("to_number: invalid numeric input %q: %w", s, err)
+	}
+	if neg && f != 0 {
+		f = -f
+	}
+	return Float64Value(f), nil
+}
+
+// ---------------------------------------------------------------------------
+// 5. regexp_matches(str, pattern [, flags]) & regexp_instr(...)
+// ---------------------------------------------------------------------------
+
+func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPat string, global bool, err error) {
+	if len(pattern) > maxRegexpPatternBytes {
+		return "", false, fmt.Errorf("regular expression pattern length %d exceeds maximum %d bytes", len(pattern), maxRegexpPatternBytes)
+	}
+	var caseInsensitive, multiLine, dotAll bool
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case 'i':
+			caseInsensitive = true
+		case 'c':
+			caseInsensitive = false
+		case 'm', 'n':
+			multiLine = true
+		case 's', 'p':
+			dotAll = true
+		case 'g':
+			if !allowGlobal {
+				return "", false, fmt.Errorf("regexp_instr does not support the global option")
+			}
+			global = true
+		default:
+			return "", false, fmt.Errorf("invalid regular expression option: %q", flags[i])
+		}
+	}
+	if !caseInsensitive && !multiLine && !dotAll {
+		return pattern, global, nil
+	}
+	var prefix [8]byte
+	n := copy(prefix[:], "(?")
+	if caseInsensitive {
+		prefix[n] = 'i'
+		n++
+	}
+	if multiLine {
+		prefix[n] = 'm'
+		n++
+	}
+	if dotAll {
+		prefix[n] = 's'
+		n++
+	}
+	prefix[n] = ')'
+	n++
+	return string(prefix[:n]) + pattern, global, nil
+}
+
+func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) < 2 || len(ce.args) > 3 {
+		return Value{}, fmt.Errorf("regexp_matches requires 2 or 3 arguments")
+	}
+	sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	var flags string
+	if len(ce.args) == 3 {
+		fv, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if fv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var ok bool
+		flags, ok, err = scalarValueAsString(fv, arena)
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+	}
+	if sv.IsNullOrMissing() || pv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	s, ok, err := scalarValueAsString(sv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	if len(s) > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("regexp_matches input length %d exceeds maximum %d bytes", len(s), maxScalarStringBytes)
+	}
+	pat, ok, err := scalarValueAsString(pv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+
+	fullPat, global, err := translatePGRegexpFlags(pat, flags, true)
+	if err != nil {
+		return Value{}, err
+	}
+	re, _, err := compileCachedRegexp(fullPat)
+	if err != nil {
+		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
+	}
+
+	numSub := re.NumSubexp()
+	buildMatchArray := func(loc []int, totalOut *int) (Value, error) {
+		if numSub == 0 {
+			sub := s[loc[0]:loc[1]]
+			if len(sub) > maxScalarStringBytes-*totalOut {
+				return Value{}, fmt.Errorf("regexp_matches result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			*totalOut += len(sub)
+			v, err := scalarStringResult(sub, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			return ArrayValue([]Value{v}), nil
+		}
+		elems := make([]Value, numSub)
+		for g := 1; g <= numSub; g++ {
+			lo, hi := loc[2*g], loc[2*g+1]
+			if lo < 0 || hi < 0 {
+				elems[g-1] = NullValue()
+				continue
+			}
+			sub := s[lo:hi]
+			if len(sub) > maxScalarStringBytes-*totalOut {
+				return Value{}, fmt.Errorf("regexp_matches result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			*totalOut += len(sub)
+			v, err := scalarStringResult(sub, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			elems[g-1] = v
+		}
+		return ArrayValue(elems), nil
+	}
+
+	totalOut := 0
+	if !global {
+		loc := re.FindStringSubmatchIndex(s)
+		if loc == nil {
+			return NullValue(), nil
+		}
+		return buildMatchArray(loc, &totalOut)
+	}
+
+	// Global match: iterate safely with zero-length advance guard.
+	var matches []Value
+	offset := 0
+	for len(matches) < maxRegexpMatchesCount {
+		if offset > len(s) {
+			break
+		}
+		loc := re.FindStringSubmatchIndex(s[offset:])
+		if loc == nil {
+			break
+		}
+		for k := range loc {
+			if loc[k] >= 0 {
+				loc[k] += offset
+			}
+		}
+		mVal, err := buildMatchArray(loc, &totalOut)
+		if err != nil {
+			return Value{}, err
+		}
+		matches = append(matches, mVal)
+		if loc[1] > offset {
+			offset = loc[1]
+		} else {
+			if offset >= len(s) {
+				break
+			}
+			_, sz := utf8.DecodeRuneInString(s[offset:])
+			if sz <= 0 {
+				sz = 1
+			}
+			offset += sz
+		}
+	}
+	if len(matches) == 0 {
+		return NullValue(), nil
+	}
+	return ArrayValue(matches), nil
+}
+
+func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) < 2 || len(ce.args) > 7 {
+		return Value{}, fmt.Errorf("regexp_instr requires 2 to 7 arguments")
+	}
+	sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	start := int64(1)
+	nOcc := int64(1)
+	endOpt := int64(0)
+	flags := ""
+	subexpr := int64(0)
+
+	if len(ce.args) >= 3 {
+		v, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var ok bool
+		start, ok = scalarValueAsInt64(v)
+		if !ok {
+			return Value{}, fmt.Errorf("regexp_instr: start must be an integer")
+		}
+	}
+	if len(ce.args) >= 4 {
+		v, err := ce.args[3].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var ok bool
+		nOcc, ok = scalarValueAsInt64(v)
+		if !ok {
+			return Value{}, fmt.Errorf("regexp_instr: N must be an integer")
+		}
+	}
+	if len(ce.args) >= 5 {
+		v, err := ce.args[4].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var ok bool
+		endOpt, ok = scalarValueAsInt64(v)
+		if !ok {
+			return Value{}, fmt.Errorf("regexp_instr: endoption must be an integer")
+		}
+	}
+	if len(ce.args) >= 6 {
+		v, err := ce.args[5].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var ok bool
+		flags, ok, err = scalarValueAsString(v, arena)
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+	}
+	if len(ce.args) >= 7 {
+		v, err := ce.args[6].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var ok bool
+		subexpr, ok = scalarValueAsInt64(v)
+		if !ok {
+			return Value{}, fmt.Errorf("regexp_instr: subexpr must be an integer")
+		}
+	}
+
+	if sv.IsNullOrMissing() || pv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if start < 1 {
+		return Value{}, fmt.Errorf("invalid value for parameter \"start\": %d", start)
+	}
+	if nOcc < 1 {
+		return Value{}, fmt.Errorf("invalid value for parameter \"N\": %d", nOcc)
+	}
+	if endOpt != 0 && endOpt != 1 {
+		return Value{}, fmt.Errorf("invalid value for parameter \"endoption\": %d", endOpt)
+	}
+	if subexpr < 0 {
+		return Value{}, fmt.Errorf("invalid value for parameter \"subexpr\": %d", subexpr)
+	}
+
+	s, ok, err := scalarValueAsString(sv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+	if len(s) > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("regexp_instr input length %d exceeds maximum %d bytes", len(s), maxScalarStringBytes)
+	}
+	pat, ok, err := scalarValueAsString(pv, arena)
+	if err != nil || !ok {
+		return NullValue(), err
+	}
+
+	fullPat, _, err := translatePGRegexpFlags(pat, flags, false)
+	if err != nil {
+		return Value{}, err
+	}
+	re, _, err := compileCachedRegexp(fullPat)
+	if err != nil {
+		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
+	}
+
+	// Advance to 1-based rune index `start` without allocating []rune.
+	startByte := 0
+	var runeIdx int64 = 1
+	for runeIdx < start {
+		if startByte >= len(s) {
+			return Int64Value(0), nil
+		}
+		_, sz := utf8.DecodeRuneInString(s[startByte:])
+		if sz <= 0 {
+			sz = 1
+		}
+		startByte += sz
+		runeIdx++
+	}
+
+	// Find N-th occurrence in s[startByte:].
+	sub := s[startByte:]
+	searchOff := 0
+	var loc []int
+	for occ := int64(1); occ <= nOcc; occ++ {
+		if searchOff > len(sub) {
+			return Int64Value(0), nil
+		}
+		m := re.FindStringSubmatchIndex(sub[searchOff:])
+		if m == nil {
+			return Int64Value(0), nil
+		}
+		for k := range m {
+			if m[k] >= 0 {
+				m[k] += searchOff
+			}
+		}
+		if occ == nOcc {
+			loc = m
+			break
+		}
+		if m[1] > searchOff {
+			searchOff = m[1]
+		} else {
+			if searchOff >= len(sub) {
+				return Int64Value(0), nil
+			}
+			_, sz := utf8.DecodeRuneInString(sub[searchOff:])
+			if sz <= 0 {
+				sz = 1
+			}
+			searchOff += sz
+		}
+	}
+
+	if loc == nil || int(subexpr) > re.NumSubexp() {
+		return Int64Value(0), nil
+	}
+	pairIdx := int(subexpr) * 2
+	if loc[pairIdx] < 0 || loc[pairIdx+1] < 0 {
+		return Int64Value(0), nil
+	}
+	targetByte := loc[pairIdx]
+	if endOpt == 1 {
+		targetByte = loc[pairIdx+1]
+	}
+	pos := start + int64(utf8.RuneCountInString(sub[:targetByte]))
+	return Int64Value(pos), nil
+}
+
+// ---------------------------------------------------------------------------
+// 6. jsonb_set(target, path, new_val [, create_missing]) &
+//    jsonb_insert(target, path, new_val [, insert_after])
+// ---------------------------------------------------------------------------
+
+func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics, isInsert bool) (Value, error) {
+	fnName := "jsonb_set"
+	if isInsert {
+		fnName = "jsonb_insert"
+	}
+	if len(ce.args) < 3 || len(ce.args) > 4 {
+		return Value{}, fmt.Errorf("%s requires 3 or 4 arguments", fnName)
+	}
+	targetVal, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	pathVal, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	newValRaw, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	flagBool := !isInsert // create_missing defaults true; insert_after defaults false
+	if len(ce.args) == 4 {
+		fv, err := ce.args[3].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if fv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if fv.Kind != KindBool {
+			return Value{}, fmt.Errorf("%s: 4th argument must be boolean", fnName)
+		}
+		flagBool = fv.Bool
+	}
+	if targetVal.IsNullOrMissing() || pathVal.IsNullOrMissing() || newValRaw.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+
+	target, err := parseJSONBArgValue(targetVal, arena)
+	if err != nil {
+		return Value{}, fmt.Errorf("%s: %w", fnName, err)
+	}
+	path, err := parsePGTextArrayPath(pathVal, arena)
+	if err != nil {
+		return Value{}, fmt.Errorf("%s: %w", fnName, err)
+	}
+	newVal, err := parseJSONBArgValue(newValRaw, arena)
+	if err != nil {
+		return Value{}, fmt.Errorf("%s: %w", fnName, err)
+	}
+	if len(path) == 0 {
+		return target, nil
+	}
+	if len(path) > maxJSONBPathDepth {
+		return Value{}, fmt.Errorf("%s: path depth %d exceeds maximum %d", fnName, len(path), maxJSONBPathDepth)
+	}
+
+	out := applyJSONBPathModify(target, path, newVal, isInsert, flagBool, 0)
+	return out, nil
+}
+
+func parseJSONBArgValue(v Value, arena *ByteArena) (Value, error) {
+	switch v.Kind {
+	case KindObject, KindArray, KindBool, KindInt64, KindUint64, KindFloat64, KindNull:
+		return v, nil
+	case KindString, KindBytes:
+		if len(v.Bytes) > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("jsonb value length %d exceeds maximum %d bytes", len(v.Bytes), maxScalarStringBytes)
+		}
+		dec := json.NewDecoder(bytes.NewReader(v.Bytes))
+		dec.UseNumber()
+		var raw any
+		if err := dec.Decode(&raw); err != nil {
+			return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
+		}
+		// Reject trailing non-whitespace tokens.
+		var extra any
+		if err := dec.Decode(&extra); err == nil {
+			return Value{}, fmt.Errorf("invalid input syntax for type json: trailing data")
+		}
+		return jsonAnyToQueryValue(raw, arena, 0)
+	default:
+		return Value{}, fmt.Errorf("unsupported jsonb value kind %s", v.Kind)
+	}
+}
+
+func jsonAnyToQueryValue(raw any, arena *ByteArena, depth int) (Value, error) {
+	if depth > maxJSONBDepth {
+		return Value{}, fmt.Errorf("json nesting depth exceeds maximum %d", maxJSONBDepth)
+	}
+	switch x := raw.(type) {
+	case nil:
+		return NullValue(), nil
+	case bool:
+		return BoolValue(x), nil
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i64, err := strconv.ParseInt(s, 10, 64); err == nil {
+				return Int64Value(i64), nil
+			}
+			if u64, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return Uint64Value(u64), nil
+			}
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return Value{}, err
+		}
+		return Float64Value(f), nil
+	case string:
+		return scalarStringResult(x, arena)
+	case []any:
+		elems := make([]Value, len(x))
+		for i, e := range x {
+			ev, err := jsonAnyToQueryValue(e, arena, depth+1)
+			if err != nil {
+				return Value{}, err
+			}
+			elems[i] = ev
+		}
+		return ArrayValue(elems), nil
+	case map[string]any:
+		elems := make([]Value, 0, len(x)*2)
+		for k, val := range x {
+			kv, err := scalarStringResult(k, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			vv, err := jsonAnyToQueryValue(val, arena, depth+1)
+			if err != nil {
+				return Value{}, err
+			}
+			elems = append(elems, kv, vv)
+		}
+		return ObjectValue(elems), nil
+	default:
+		return Value{}, fmt.Errorf("unsupported json value %T", raw)
+	}
+}
+
+func parsePGTextArrayPath(v Value, arena *ByteArena) ([]string, error) {
+	if v.Kind == KindArray {
+		if len(v.Elems) > maxJSONBPathDepth {
+			return nil, fmt.Errorf("path length %d exceeds maximum %d", len(v.Elems), maxJSONBPathDepth)
+		}
+		out := make([]string, len(v.Elems))
+		for i, e := range v.Elems {
+			if e.IsNullOrMissing() {
+				return nil, fmt.Errorf("path element at position %d cannot be null", i+1)
+			}
+			s, _, err := scalarValueAsString(e, arena)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = string(append([]byte(nil), s...))
+		}
+		return out, nil
+	}
+	s, ok, err := scalarValueAsString(v, arena)
+	if err != nil || !ok {
+		return nil, fmt.Errorf("path must be a text array")
+	}
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return nil, fmt.Errorf("malformed array literal: %q", s)
+	}
+	inner := s[1 : len(s)-1]
+	if inner == "" {
+		return nil, nil
+	}
+	var out []string
+	i := 0
+	for i < len(inner) {
+		if len(out) >= maxJSONBPathDepth {
+			return nil, fmt.Errorf("path length exceeds maximum %d", maxJSONBPathDepth)
+		}
+		if inner[i] == '"' {
+			i++
+			var elem []byte
+			closed := false
+			for i < len(inner) {
+				if inner[i] == '\\' && i+1 < len(inner) {
+					elem = append(elem, inner[i+1])
+					i += 2
+					continue
+				}
+				if inner[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				elem = append(elem, inner[i])
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("malformed array literal: unterminated quote")
+			}
+			out = append(out, string(elem))
+			if i < len(inner) {
+				if inner[i] != ',' {
+					return nil, fmt.Errorf("malformed array literal: expected ','")
+				}
+				i++
+			}
+		} else {
+			start := i
+			for i < len(inner) && inner[i] != ',' {
+				i++
+			}
+			token := strings.TrimSpace(inner[start:i])
+			if strings.EqualFold(token, "NULL") {
+				return nil, fmt.Errorf("path element cannot be null")
+			}
+			out = append(out, string(append([]byte(nil), token...)))
+			if i < len(inner) && inner[i] == ',' {
+				i++
+				if i == len(inner) {
+					return nil, fmt.Errorf("malformed array literal: trailing comma")
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func applyJSONBPathModify(cur Value, path []string, newVal Value, isInsert, flagBool bool, depth int) Value {
+	if len(path) == 0 || depth > maxJSONBDepth {
+		return cur
+	}
+	seg := path[0]
+	isLast := len(path) == 1
+
+	switch cur.Kind {
+	case KindObject:
+		foundIdx := -1
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsStringUnsafe() == seg {
+				foundIdx = i
+				break
+			}
+		}
+		if isLast {
+			if foundIdx >= 0 {
+				if isInsert {
+					// jsonb_insert never overwrites an existing object key.
+					return cur
+				}
+				cp := make([]Value, len(cur.Elems))
+				copy(cp, cur.Elems)
+				cp[foundIdx+1] = newVal
+				return ObjectValue(cp)
+			}
+			// Key not found.
+			if !isInsert && !flagBool {
+				// jsonb_set with create_missing=false does not add new keys.
+				return cur
+			}
+			cp := make([]Value, len(cur.Elems)+2)
+			copy(cp, cur.Elems)
+			cp[len(cur.Elems)] = StringValue(seg)
+			cp[len(cur.Elems)+1] = newVal
+			return ObjectValue(cp)
+		}
+		if foundIdx < 0 {
+			return cur
+		}
+		updated := applyJSONBPathModify(cur.Elems[foundIdx+1], path[1:], newVal, isInsert, flagBool, depth+1)
+		cp := make([]Value, len(cur.Elems))
+		copy(cp, cur.Elems)
+		cp[foundIdx+1] = updated
+		return ObjectValue(cp)
+
+	case KindArray:
+		idx, err := strconv.Atoi(seg)
+		if err != nil {
+			return cur
+		}
+		n := len(cur.Elems)
+		if isLast {
+			if isInsert {
+				// jsonb_insert: compute insertion index.
+				var pos int
+				if idx < 0 {
+					pos = n + idx
+					if flagBool { // insert_after
+						pos++
+					}
+				} else {
+					pos = idx
+					if flagBool { // insert_after
+						pos++
+					}
+				}
+				if pos < 0 {
+					pos = 0
+				}
+				if pos > n {
+					pos = n
+				}
+				cp := make([]Value, n+1)
+				copy(cp[:pos], cur.Elems[:pos])
+				cp[pos] = newVal
+				copy(cp[pos+1:], cur.Elems[pos:])
+				return ArrayValue(cp)
+			}
+			// jsonb_set on array.
+			origNeg := idx < 0
+			resolved := idx
+			if resolved < 0 {
+				resolved = n + resolved
+			}
+			if resolved >= 0 && resolved < n {
+				cp := make([]Value, n)
+				copy(cp, cur.Elems)
+				cp[resolved] = newVal
+				return ArrayValue(cp)
+			}
+			if !flagBool { // create_missing == false
+				return cur
+			}
+			if origNeg && resolved < 0 {
+				// Negative index past start -> prepend.
+				cp := make([]Value, n+1)
+				cp[0] = newVal
+				copy(cp[1:], cur.Elems)
+				return ArrayValue(cp)
+			}
+			// Positive index >= n -> append.
+			cp := make([]Value, n+1)
+			copy(cp, cur.Elems)
+			cp[n] = newVal
+			return ArrayValue(cp)
+		}
+		resolved := idx
+		if resolved < 0 {
+			resolved = n + resolved
+		}
+		if resolved < 0 || resolved >= n {
+			return cur
+		}
+		updated := applyJSONBPathModify(cur.Elems[resolved], path[1:], newVal, isInsert, flagBool, depth+1)
+		cp := make([]Value, n)
+		copy(cp, cur.Elems)
+		cp[resolved] = updated
+		return ArrayValue(cp)
+
+	default:
+		return cur
+	}
+}
