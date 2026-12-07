@@ -998,3 +998,269 @@ func TestHybridRemoteReadWrite_PendingWALReplayAndStandaloneLeafLogRespectRemote
 		}
 	})
 }
+
+func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	// 1. Direct assessment check: bloatRatio MUST be computed over local mutable
+	// bytes only (excluding mounted immutable remote bytes).
+	t.Run("assessBgStorageDebt-local-only-bloat-ratio", func(t *testing.T) {
+		const remoteBytes = int64(512 << 20) // 512 MiB remote cold store
+		// Case A: 0 local reclaimable bytes despite 512 MiB remote skipped -> Band 0.
+		convergedPlan := CompactStorageStats{
+			Before: []CompactStorageUsage{
+				{Name: "index", Bytes: 256 << 10},
+				{Name: "value_vlog", Bytes: 128 << 10},
+			},
+			RemainingDebt: CompactStorageDebt{
+				RemoteImmutableSkippedSegments: 16,
+				RemoteImmutableSkippedBytes:    remoteBytes,
+			},
+		}
+		a0 := assessBgStorageDebt(convergedPlan, db.CollectionMaintenancePlan{})
+		if a0.band != bgStorageBandConverged || a0.bloatRatio != 1.0 || a0.reclaimableBytes != 0 {
+			t.Fatalf("expected Band 0 (bloatRatio=1.0) with only remote skipped bytes, got %+v", a0)
+		}
+
+		// Case B: 100 KiB local reclaimable out of 384 KiB local mutable -> bloatRatio = 384/284 ~= 1.35 >= 1.25 (Band 2),
+		// NOT diluted by the 512 MiB remote cold store.
+		bloatedPlan := CompactStorageStats{
+			Before: []CompactStorageUsage{
+				{Name: "index", Bytes: 256 << 10},
+				{Name: "value_vlog", Bytes: 128 << 10},
+			},
+			RemainingDebt: CompactStorageDebt{
+				ValueLogGCSegments:             1,
+				ValueLogGCBytes:                100 << 10,
+				RemoteImmutableSkippedSegments: 16,
+				RemoteImmutableSkippedBytes:    remoteBytes,
+			},
+		}
+		a2 := assessBgStorageDebt(bloatedPlan, db.CollectionMaintenancePlan{})
+		if a2.band != bgStorageBandBloated {
+			t.Fatalf("expected Band 2 when local mutable bloatRatio>=1.25 despite large remote cold store, got %+v", a2)
+		}
+		if a2.totalBytes != 384<<10 {
+			t.Fatalf("expected totalBytes=%d (local mutable only), got %d", 384<<10, a2.totalBytes)
+		}
+		if a2.bloatRatio < defaultBgCompactBand2Ratio {
+			t.Fatalf("expected bloatRatio >= %.2f, got %.4f", defaultBgCompactBand2Ratio, a2.bloatRatio)
+		}
+	})
+
+	// 2. End-to-end hybrid RW integration test with autonomous bgStorageMaintainWorker.
+	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 256)
+	var totalRemoteBytes int64
+	for _, c := range captured {
+		totalRemoteBytes += int64(len(c.raw))
+	}
+	if totalRemoteBytes == 0 {
+		t.Fatal("expected non-zero remote cold store bytes")
+	}
+
+	segs, readers := makeCapturedRemoteSegs(captured)
+	opts := OptionsFor(ProfileCommandWALDurable, dstDir)
+	opts.ReadOnly = false
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.Compression = ValueLogCompressionOff
+	opts.ValueLog.RemoteSegments = segs
+	opts.ValueLog.AllowHybridRemoteReadWrite = true
+	opts.BackgroundStorageCompactionInterval = -1 // drive autonomous passes deterministically
+
+	rw, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Hybrid RW Open: %v", err)
+	}
+	defer func() {
+		if rw != nil {
+			_ = rw.Close()
+		}
+	}()
+
+	ctx := context.Background()
+	w := &rw.bgStorageMaintain
+	var planCalls atomic.Int64
+	w.stateMu.Lock()
+	w.planCoreFn = func(ctx context.Context, d *DB, popts CompactStorageOptions) (CompactStorageStats, error) {
+		planCalls.Add(1)
+		return d.CompactStoragePlan(ctx, popts)
+	}
+	w.stateMu.Unlock()
+
+	// Delete ALL cold keys so every mounted remote segment is 100% unreferenced.
+	b := rw.NewBatch()
+	for k := range want {
+		if err := b.Delete([]byte(k)); err != nil {
+			t.Fatalf("Delete cold %s: %v", k, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync cold deletes: %v", err)
+	}
+	_ = b.Close()
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after cold deletes: %v", err)
+	}
+
+	// Run autonomous maintenance: at most 1 pass may vacuum local index.db;
+	// remote immutable segments must NEVER cause Band-2 spinning.
+	for i := 0; i < 3; i++ {
+		if _, err := w.runOnceMode(ctx, rw, true); err != nil {
+			t.Fatalf("autonomous pass %d after cold deletes: %v", i, err)
+		}
+		if bgStorageBand(w.lastBand.Load()) == bgStorageBandConverged {
+			break
+		}
+	}
+	if gotBand := bgStorageBand(w.lastBand.Load()); gotBand != bgStorageBandConverged {
+		t.Fatalf("expected converged Band 0 after deleting all remote cold keys, got band=%d ratioMilli=%d reclaimable=%d",
+			gotBand, w.lastBloatRatioMilli.Load(), w.lastReclaimableBytes.Load())
+	}
+	w.stateMu.Lock()
+	latched := w.hasCleanLatch
+	w.stateMu.Unlock()
+	if !latched {
+		t.Fatal("expected 0-I/O clean latch to be armed when only immutable remote segments remain")
+	}
+
+	// Next autonomous pass MUST short-circuit via the 0-I/O clean latch (0 plans, 0 compactions).
+	plansBeforeIdle := planCalls.Load()
+	compactionsBeforeIdle := w.compactions.Load()
+	didWork, err := w.runOnceMode(ctx, rw, true)
+	if err != nil {
+		t.Fatalf("idle autonomous pass: %v", err)
+	}
+	if didWork {
+		t.Fatal("expected idle autonomous pass to do no work")
+	}
+	if planCalls.Load() != plansBeforeIdle || w.compactions.Load() != compactionsBeforeIdle {
+		t.Fatalf("expected 0-I/O clean latch on idle hybrid DB: plans %d->%d, compactions %d->%d",
+			plansBeforeIdle, planCalls.Load(), compactionsBeforeIdle, w.compactions.Load())
+	}
+
+	// Now create local hot churn: write 4000 inline keys (< PointerThreshold=64)
+	// into a local leaf_vlog generation (~256+ KiB), close+reopen to seal that
+	// local generation, then delete 3984 of them + Checkpoint so local LeafGCBytes
+	// crosses Band 2 (bloatRatio >= 1.25) while remote segments remain immutable.
+	inlineVal := bytes.Repeat([]byte("h"), 48)
+	hb := rw.NewBatch()
+	for i := 0; i < 4000; i++ {
+		k := fmt.Sprintf("hot-churn-%05d", i)
+		if err := hb.Set([]byte(k), inlineVal); err != nil {
+			t.Fatalf("Set hot key %d: %v", i, err)
+		}
+	}
+	if err := hb.WriteSync(); err != nil {
+		t.Fatalf("WriteSync hot keys: %v", err)
+	}
+	_ = hb.Close()
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint hot keys: %v", err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close to seal local leaf_vlog generation: %v", err)
+	}
+	rw = nil
+
+	// Reopen in hybrid RW mode so the ~256+ KiB local leaf_vlog generation is sealed.
+	segs2, readers2 := makeCapturedRemoteSegs(captured)
+	opts2 := OptionsFor(ProfileCommandWALDurable, dstDir)
+	opts2.ReadOnly = false
+	opts2.IndexOuterLeavesInValueLog = true
+	opts2.ValueLog.PointerThreshold = 64
+	opts2.ValueLog.Compression = ValueLogCompressionOff
+	opts2.ValueLog.RemoteSegments = segs2
+	opts2.ValueLog.AllowHybridRemoteReadWrite = true
+	opts2.BackgroundStorageCompactionInterval = -1
+
+	rw, err = Open(opts2)
+	if err != nil {
+		t.Fatalf("Hybrid RW Reopen for local churn: %v", err)
+	}
+	readers = readers2
+	w = &rw.bgStorageMaintain
+
+	// Arm clean latch on the freshly opened session, then delete 3984 hot keys
+	// to verify both clean-latch invalidation and Band-2 local reclamation.
+	if _, err := w.runOnceMode(ctx, rw, true); err != nil {
+		t.Fatalf("pre-delete autonomous pass: %v", err)
+	}
+
+	delBatch := rw.NewBatch()
+	for i := 16; i < 4000; i++ {
+		k := fmt.Sprintf("hot-churn-%05d", i)
+		if err := delBatch.Delete([]byte(k)); err != nil {
+			t.Fatalf("Delete hot key %d: %v", i, err)
+		}
+	}
+	if err := delBatch.WriteSync(); err != nil {
+		t.Fatalf("WriteSync hot deletes: %v", err)
+	}
+	_ = delBatch.Close()
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after hot deletes: %v", err)
+	}
+
+	// Verify local plan sees actionable local debt and non-zero remote skipped bytes.
+	prePlan, err := rw.CompactStoragePlan(ctx, db.CompactStorageOptions{})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan before local reclaim: %v", err)
+	}
+	if prePlan.RemainingDebt.RemoteImmutableSkippedSegments == 0 || prePlan.RemainingDebt.RemoteImmutableSkippedBytes == 0 {
+		t.Fatalf("expected remote immutable skipped stats, got %+v", prePlan.RemainingDebt)
+	}
+	preAssess := assessBgStorageDebt(prePlan, db.CollectionMaintenancePlan{})
+	if preAssess.band != bgStorageBandBloated {
+		t.Fatalf("expected Band 2 on local hot churn, got assessment=%+v debt=%+v before=%+v", preAssess, prePlan.RemainingDebt, prePlan.Before)
+	}
+
+	// Autonomous pass MUST invalidate clean latch and reclaim local mutable debt.
+	compactionsBeforeChurn := w.compactions.Load()
+	didWork, err = w.runOnceMode(ctx, rw, true)
+	if err != nil {
+		t.Fatalf("autonomous pass after local hot churn: %v", err)
+	}
+	if !didWork || w.compactions.Load() <= compactionsBeforeChurn {
+		t.Fatalf("expected autonomous compaction to reclaim local hot debt, didWork=%v compactions=%d->%d",
+			didWork, compactionsBeforeChurn, w.compactions.Load())
+	}
+
+	// Verify surviving local hot keys remain intact and remote readers were NOT closed.
+	for i := 0; i < 16; i++ {
+		k := fmt.Sprintf("hot-churn-%05d", i)
+		got, err := rw.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s) after local compaction: %v", k, err)
+		}
+		if !bytes.Equal(got, inlineVal) {
+			t.Fatalf("Get(%s) payload mismatch after local compaction", k)
+		}
+	}
+	for i, cr := range readers {
+		if cr.closed.Load() {
+			t.Fatalf("mounted remote reader %d was closed during local compaction", i)
+		}
+	}
+
+	// Subsequent autonomous pass must converge back to Band 0 and re-arm clean latch.
+	for i := 0; i < 2; i++ {
+		if _, err := w.runOnceMode(ctx, rw, true); err != nil {
+			t.Fatalf("post-reclaim autonomous pass %d: %v", i, err)
+		}
+		if bgStorageBand(w.lastBand.Load()) == bgStorageBandConverged {
+			break
+		}
+	}
+	if gotBand := bgStorageBand(w.lastBand.Load()); gotBand != bgStorageBandConverged {
+		t.Fatalf("expected Band 0 after reclaiming local hot churn, got band=%d ratioMilli=%d reclaimable=%d",
+			gotBand, w.lastBloatRatioMilli.Load(), w.lastReclaimableBytes.Load())
+	}
+
+	if err := rw.Close(); err != nil {
+		t.Fatalf("Close hybrid RW: %v", err)
+	}
+	rw = nil
+}

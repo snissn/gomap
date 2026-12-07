@@ -500,7 +500,7 @@ func (db *DB) settleCompactStorageCommandWAL(ctx context.Context, opts CompactSt
 			stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, stats.RemainingDebt)
 			return nil
 		}
-		after, err := compactStorageUsage(db.dir)
+		after, err := db.compactStorageUsage()
 		if err != nil {
 			return err
 		}
@@ -792,7 +792,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		defer restoreLeafPageReadCache()
 	}
 
-	before, err := compactStorageUsage(db.dir)
+	before, err := db.compactStorageUsage()
 	if err != nil {
 		return stats, err
 	}
@@ -1310,7 +1310,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			return stats, vacuumErr
 		}
 	}
-	after, err := compactStorageUsage(db.dir)
+	after, err := db.compactStorageUsage()
 	if err != nil {
 		return stats, err
 	}
@@ -2260,7 +2260,7 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	debt.RemoteImmutableSkippedSegments = valueGC.RemoteImmutableSkippedSegments + leafGC.RemoteImmutableSkippedGenerations
 	debt.RemoteImmutableSkippedBytes = valueGC.RemoteImmutableSkippedBytes + leafGC.RemoteImmutableSkippedBytes
 
-	usage, err := compactStorageUsage(db.dir)
+	usage, err := db.compactStorageUsage()
 	if err != nil {
 		return debt, err
 	}
@@ -2554,7 +2554,30 @@ func (db *DB) runCompactStoragePhase(stats *CompactStorageStats, name string, fn
 	return nil
 }
 
+func (db *DB) compactStorageUsage() ([]CompactStorageUsage, error) {
+	if db == nil {
+		return nil, nil
+	}
+	var excludePaths map[string]struct{}
+	if db.valueLogManager != nil {
+		remotePaths, _ := db.valueLogManager.RemoteSegmentPathsAndFileIDs()
+		if len(remotePaths) > 0 {
+			excludePaths = make(map[string]struct{}, len(remotePaths))
+			for _, p := range remotePaths {
+				if p != "" {
+					excludePaths[filepath.Clean(p)] = struct{}{}
+				}
+			}
+		}
+	}
+	return compactStorageUsageExcluding(db.dir, excludePaths)
+}
+
 func compactStorageUsage(dir string) ([]CompactStorageUsage, error) {
+	return compactStorageUsageExcluding(dir, nil)
+}
+
+func compactStorageUsageExcluding(dir string, excludePaths map[string]struct{}) ([]CompactStorageUsage, error) {
 	layout := resolveStorageLayout(dir)
 	domains := []struct {
 		name string
@@ -2570,7 +2593,7 @@ func compactStorageUsage(dir string) ([]CompactStorageUsage, error) {
 	total.Name = "total"
 	total.Path = dir
 	for _, domain := range domains {
-		usage, err := compactStoragePathUsage(domain.name, domain.path)
+		usage, err := compactStoragePathUsage(domain.name, domain.path, excludePaths)
 		if err != nil {
 			return nil, err
 		}
@@ -2583,7 +2606,7 @@ func compactStorageUsage(dir string) ([]CompactStorageUsage, error) {
 	return out, nil
 }
 
-func compactStoragePathUsage(name, path string) (CompactStorageUsage, error) {
+func compactStoragePathUsage(name, path string, excludePaths map[string]struct{}) (CompactStorageUsage, error) {
 	usage := CompactStorageUsage{Name: name, Path: path}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -2593,6 +2616,9 @@ func compactStoragePathUsage(name, path string) (CompactStorageUsage, error) {
 		return usage, err
 	}
 	if !info.IsDir() {
+		if _, excluded := excludePaths[filepath.Clean(path)]; excluded {
+			return usage, nil
+		}
 		usage.Files = 1
 		usage.Bytes = info.Size()
 		if info.Size() == 0 {
@@ -2612,6 +2638,9 @@ func compactStoragePathUsage(name, path string) (CompactStorageUsage, error) {
 			return walkErr
 		}
 		if entry.IsDir() {
+			return nil
+		}
+		if _, excluded := excludePaths[filepath.Clean(path)]; excluded {
 			return nil
 		}
 		info, err := entry.Info()
@@ -3087,6 +3116,13 @@ func (h *compactStorageLeafPageLogHandoff) cleanup() error {
 		return errors.Join(cleanupErr, compactStorageLeafPageLogHandoffError("scan compact leaf segments", err))
 	}
 	leafSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
+	if h.db.valueLogManager != nil {
+		if remoteMax := h.db.valueLogManager.RemoteMaxSeqByLane(); len(remoteMax) > 0 {
+			if rLeafSeq := remoteMax[rewriteLeafLogLaneID]; rLeafSeq > leafSeq {
+				leafSeq = rLeafSeq
+			}
+		}
+	}
 	if err := compactStorageAdvanceLeafPageLogSeqAtLeast(h.previousLeafPageLog, leafSeq); err != nil {
 		h.db.setLeafPageLogRaw(nil)
 		return errors.Join(cleanupErr, compactStorageLeafPageLogHandoffError("restore previous owner", err))
@@ -3118,6 +3154,13 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		return nil, nil, err
 	}
 	leafStartSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
+	if db.valueLogManager != nil {
+		if remoteMax := db.valueLogManager.RemoteMaxSeqByLane(); len(remoteMax) > 0 {
+			if rLeafSeq := remoteMax[rewriteLeafLogLaneID]; rLeafSeq > leafStartSeq {
+				leafStartSeq = rLeafSeq
+			}
+		}
+	}
 	nextRID := uint64(0)
 	if opts.ReserveRIDs == nil {
 		nextRID, err = rewriteRIDStartScanner(segments)
@@ -3458,5 +3501,12 @@ func (db *DB) refreshCompactStorageLeafPageLog(writer *rewriteWriter) error {
 		return err
 	}
 	leafSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
+	if db.valueLogManager != nil {
+		if remoteMax := db.valueLogManager.RemoteMaxSeqByLane(); len(remoteMax) > 0 {
+			if rLeafSeq := remoteMax[rewriteLeafLogLaneID]; rLeafSeq > leafSeq {
+				leafSeq = rLeafSeq
+			}
+		}
+	}
 	return writer.resetLeafLogSeqAtLeast(leafSeq)
 }
