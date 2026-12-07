@@ -63,7 +63,7 @@ func buildRows() []Row {
 	}
 
 	columnConfigFields := []string{
-		"Enabled", "Columns", "SortKey", "AggregateMetadata", "RetainedPayload", "RetainedPayloadEncoding", "Reconstruction",
+		"Enabled", "OmitPrimaryKeyIndex", "Columns", "SortKey", "AggregateMetadata", "RetainedPayload", "RetainedPayloadEncoding", "Reconstruction",
 		"AssetManager", "ManifestRoot", "ActiveManifest", "RecoveryAuthoritativeManifest", "RecoveryAuthoritativeAppliedCommandLSN",
 		"PhysicalMutationParts", "ProfileSupport", "TypedColumnCompression", "TypedColumnSectionCompression", "Locator",
 		"ControlRootStoragePolicy", "SchemaHash",

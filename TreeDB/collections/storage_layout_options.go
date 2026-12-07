@@ -275,6 +275,10 @@ func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentForma
 		if cfg.RetainedPayload == ColumnRetainedPayloadFull {
 			return errors.New("collections: column_store omit_primary_key_index cannot be combined with full retained_payload")
 		}
+		if cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+			columnRetainedPayloadEffectiveEncoding(cfg) != ColumnRetainedPayloadEncodingSemanticStreamV1 {
+			return fmt.Errorf("collections: column_store omit_primary_key_index with non-column retained_payload requires encoding %q, got %q", ColumnRetainedPayloadEncodingSemanticStreamV1, columnRetainedPayloadEffectiveEncoding(cfg))
+		}
 		if len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0 {
 			return errors.New("collections: column_store omit_primary_key_index cannot be combined with secondary, text, or vector indexes")
 		}

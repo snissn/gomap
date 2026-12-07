@@ -926,6 +926,10 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	if cfg.OmitPrimaryKeyIndex && cfg.RetainedPayload == ColumnRetainedPayloadFull {
 		return errors.New("collections: column_store omit_primary_key_index cannot be combined with full retained_payload")
 	}
+	if cfg.OmitPrimaryKeyIndex && cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+		columnRetainedPayloadEffectiveEncoding(&cfg) != ColumnRetainedPayloadEncodingSemanticStreamV1 {
+		return fmt.Errorf("collections: column_store omit_primary_key_index with non-column retained_payload requires encoding %q, got %q", ColumnRetainedPayloadEncodingSemanticStreamV1, columnRetainedPayloadEffectiveEncoding(&cfg))
+	}
 	if err := validateColumnRetainedPayloadEncoding(cfg.RetainedPayload, cfg.RetainedPayloadEncoding); err != nil {
 		return err
 	}

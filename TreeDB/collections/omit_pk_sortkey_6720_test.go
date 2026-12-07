@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
@@ -138,6 +139,40 @@ func TestOmitPrimaryKeyIndexValidation(t *testing.T) {
 				},
 			},
 			wantErr: "non-full retained_payload",
+		},
+		{
+			name: "non_column_json_encoding_rejected",
+			meta: &CollectionMeta{
+				Name: "bad_noncol_json",
+				Options: CollectionOptions{
+					PrimaryLayout: PrimaryLayoutColumnShredded,
+					ColumnStore: &ColumnStoreConfig{
+						Enabled:                 true,
+						OmitPrimaryKeyIndex:     true,
+						Columns:                 baseCols,
+						RetainedPayload:         ColumnRetainedPayloadNonColumn,
+						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+					},
+				},
+			},
+			wantErr: "requires encoding",
+		},
+		{
+			name: "non_column_template_v1_encoding_rejected",
+			meta: &CollectionMeta{
+				Name: "bad_noncol_tpl",
+				Options: CollectionOptions{
+					PrimaryLayout: PrimaryLayoutColumnShredded,
+					ColumnStore: &ColumnStoreConfig{
+						Enabled:                 true,
+						OmitPrimaryKeyIndex:     true,
+						Columns:                 baseCols,
+						RetainedPayload:         ColumnRetainedPayloadNonColumn,
+						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingTemplateV1,
+					},
+				},
+			},
+			wantErr: "requires encoding",
 		},
 		{
 			name: "secondary_index_rejected",
@@ -801,5 +836,109 @@ func TestOmitPrimaryKeyIndexPrimaryScansFailClosed(t *testing.T) {
 	}
 	if _, _, err := col.ScanDocumentsByFilter(ctx, filter, 10, 10); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
 		t.Fatalf("ScanDocumentsByFilter err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+}
+
+func TestOmitPrimaryKeyIndexNativeCOWCountBeforeCheckpoint(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	database, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	backend, err := database.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if mgr.nativeJSON == nil {
+		t.Fatal("expected native CommandWAL/COW manager")
+	}
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "native_logs",
+		Options: CollectionOptions{
+			PrimaryLayout: PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{Name: "ServiceName", Path: "ServiceName", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "Timestamp", Path: "Timestamp", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_logs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ctx := context.Background()
+	res0, err := col.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(0, pre-checkpoint): %v", err)
+	}
+	if res0.Count != 0 {
+		t.Fatalf("count(0)=%d want 0", res0.Count)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("n1"), []byte("n2")},
+		[][]byte{
+			[]byte(`{"ServiceName":"auth","Timestamp":100,"Body":"a"}`),
+			[]byte(`{"ServiceName":"api","Timestamp":200,"Body":"b"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(1): %v", err)
+	}
+
+	res1, err := col.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(1, pre-checkpoint): %v", err)
+	}
+	if res1.Count != 2 {
+		t.Fatalf("count(1, pre-checkpoint)=%d want 2", res1.Count)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("n3"), []byte("n4"), []byte("n5")},
+		[][]byte{
+			[]byte(`{"ServiceName":"auth","Timestamp":300,"Body":"c"}`),
+			[]byte(`{"ServiceName":"billing","Timestamp":400,"Body":"d"}`),
+			[]byte(`{"ServiceName":"api","Timestamp":500,"Body":"e"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+
+	res2, err := col.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(2, pre-checkpoint): %v", err)
+	}
+	if res2.Count != 5 {
+		t.Fatalf("count(2, pre-checkpoint)=%d want 5", res2.Count)
+	}
+
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	res3, err := col.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(post-checkpoint): %v", err)
+	}
+	if res3.Count != 5 {
+		t.Fatalf("count(post-checkpoint)=%d want 5", res3.Count)
 	}
 }

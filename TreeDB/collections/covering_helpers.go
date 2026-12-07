@@ -18,6 +18,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/gomap/TreeDB/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -59,42 +60,8 @@ func (c *Collection) EstimatedDocumentCount() (int64, error) {
 	return c.estimatedDocumentCount(nil)
 }
 
-func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
-	db := c.db
-	if db == nil && c.nativeJSON != nil {
-		db = c.nativeJSON.db
-	}
-	if db == nil {
-		return 0, errCollectionDBNil
-	}
-	snap := db.AcquireSnapshot()
-	if snap == nil {
-		return 0, backenddb.ErrClosed
-	}
-	defer func() { _ = snap.Close() }()
-
-	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
-	if err != nil {
-		return 0, err
-	}
-	if catalog == nil {
-		return 0, errCollectionNotFound
-	}
-	cfg := catalog.meta.Options.ColumnStore
-	if cfg == nil || !cfg.Enabled || cfg.ActiveManifest == nil {
-		return 0, nil
-	}
-	rootName := collectionColumnManifestRootName(catalog.meta.Name)
-	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
-		rootName = cfg.ManifestRoot.Name
-	}
-	baseRoot := catalog.rootID(rootName)
-	if baseRoot == 0 {
+func countColumnManifestRootRows(snap *backenddb.Snapshot, baseRoot uint64) (int64, error) {
+	if snap == nil || baseRoot == 0 {
 		return 0, nil
 	}
 	records, err := loadColumnManifestRecordsFromRoot(snap, baseRoot)
@@ -126,6 +93,73 @@ func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, e
 		total += rows
 	}
 	return total, nil
+}
+
+func (c *Collection) countNativeOmitPrimaryKeyIndexRows() (total int64, resultErr error) {
+	if c.nativeJSON == nil || c.nativeJSON.db == nil {
+		return 0, backenddb.ErrClosed
+	}
+	capture, err := c.nativeJSON.db.CaptureNativeSemanticState()
+	if err != nil {
+		return 0, err
+	}
+	_, state, privateEngine, err := resolveNativeCatalog(capture, c.currentMeta().Name)
+	defer func() { resultErr = errors.Join(resultErr, closeNativeCatalog(capture, privateEngine)) }()
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return 0, errors.Join(ErrCollectionNotFound, err)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if manifest, ok := state.domains.Get("column/manifest"); ok && manifest != nil && manifest.baseRoot != 0 {
+		persisted, err := countColumnManifestRootRows(capture.Snapshot(), manifest.baseRoot)
+		if err != nil {
+			return 0, err
+		}
+		total += persisted
+	}
+	if primary, ok := state.domains.Get("primary"); ok && primary != nil {
+		for d := primary.typed; d != nil; d = d.previous {
+			total += int64(len(d.rows))
+		}
+	}
+	return total, nil
+}
+
+func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if c.nativeJSON != nil {
+		return c.countNativeOmitPrimaryKeyIndexRows()
+	}
+	if c.db == nil {
+		return 0, errCollectionDBNil
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return 0, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return 0, err
+	}
+	if catalog == nil {
+		return 0, errCollectionNotFound
+	}
+	cfg := catalog.meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled || cfg.ActiveManifest == nil {
+		return 0, nil
+	}
+	rootName := collectionColumnManifestRootName(catalog.meta.Name)
+	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+		rootName = cfg.ManifestRoot.Name
+	}
+	return countColumnManifestRootRows(snap, catalog.rootID(rootName))
 }
 
 func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) {
