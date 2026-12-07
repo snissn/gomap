@@ -714,10 +714,24 @@ func (p *parser) parseTableShorthand() (*SelectStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SelectStmt{
-		Select: []SelectItem{{Star: true}},
-		From:   TableRef{Name: table},
-	}, nil
+	orderBy, err := p.parseOrderByClause()
+	if err != nil {
+		return nil, err
+	}
+	limit, offset, err := p.parseLimitOffsetClauses()
+	if err != nil {
+		return nil, err
+	}
+	stmt := &SelectStmt{
+		Select:   []SelectItem{{Star: true}},
+		From:     TableRef{Name: table},
+		OrderBy:  orderBy,
+		Limit:    limit,
+		Offset:   offset,
+		NumParam: p.maxParamIdx,
+	}
+	stmt.HasExtended = selectExprsNeedExtended(stmt)
+	return stmt, nil
 }
 
 // parseTableName parses an optional schema-qualified table or view name

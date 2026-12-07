@@ -593,4 +593,28 @@ func TestTableShorthandInSubqueries(t *testing.T) {
 	if !rows.Next() {
 		t.Fatalf("expected 1 row from (TABLE t_sub) ORDER BY id DESC LIMIT 1")
 	}
+
+	// Direct TABLE t_sub ORDER BY ... LIMIT ... OFFSET ... (unparenthesized)
+	rows2, err := db.QueryContext(ctx, "TABLE t_sub ORDER BY id DESC LIMIT $1 OFFSET $2", 1, 1)
+	if err != nil {
+		t.Fatalf("TABLE t_sub ORDER BY id DESC LIMIT $1 OFFSET $2: %v", err)
+	}
+	defer rows2.Close()
+	if !rows2.Next() {
+		t.Fatalf("expected 1 row from TABLE t_sub ORDER BY id DESC LIMIT $1 OFFSET $2")
+	}
+	var idStr, docStr string
+	if err := rows2.Scan(&idStr, &docStr); err != nil {
+		t.Fatalf("Scan TABLE ORDER BY LIMIT OFFSET: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(docStr), &doc); err != nil {
+		t.Fatalf("Unmarshal %q: %v", docStr, err)
+	}
+	if doc["name"] != "a" {
+		t.Fatalf("TABLE ORDER BY id DESC LIMIT 1 OFFSET 1 got name=%v, want 'a'", doc["name"])
+	}
+	if rows2.Next() {
+		t.Fatalf("expected only 1 row from LIMIT 1")
+	}
 }
