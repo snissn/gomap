@@ -837,6 +837,14 @@ func TestOmitPrimaryKeyIndexPrimaryScansFailClosed(t *testing.T) {
 	if _, _, err := col.ScanDocumentsByFilter(ctx, filter, 10, 10); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
 		t.Fatalf("ScanDocumentsByFilter err=%v want ErrPrimaryKeyIndexOmitted", err)
 	}
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView: %v", err)
+	}
+	defer func() { _ = view.Close() }()
+	if _, _, _, err := view.GetIntoWithFormat([]byte("r1"), nil); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("CollectionReadView.GetIntoWithFormat err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
 }
 
 func TestOmitPrimaryKeyIndexNativeCOWCountBeforeCheckpoint(t *testing.T) {
@@ -940,5 +948,23 @@ func TestOmitPrimaryKeyIndexNativeCOWCountBeforeCheckpoint(t *testing.T) {
 	}
 	if res3.Count != 5 {
 		t.Fatalf("count(post-checkpoint)=%d want 5", res3.Count)
+	}
+
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView (native): %v", err)
+	}
+	defer func() { _ = view.Close() }()
+	if _, _, _, err := view.GetIntoWithFormat([]byte("n1"), nil); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("native CollectionReadView.GetIntoWithFormat err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+
+	tx, err := mgr.nativeJSON.Begin("native_logs")
+	if err != nil {
+		t.Fatalf("nativeJSON.Begin: %v", err)
+	}
+	defer func() { _ = tx.Close() }()
+	if _, err := tx.DeleteBatch([][]byte{[]byte("n1")}); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("NativeJSONTxn.DeleteBatch err=%v want ErrPrimaryKeyIndexOmitted", err)
 	}
 }

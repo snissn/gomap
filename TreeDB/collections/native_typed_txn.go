@@ -41,6 +41,9 @@ func (t *NativeJSONTxn) stageNativeTypedInsert(g *nativeJSONTxnBinding, ids, doc
 // Both document producers use the same original parser, retained policy and
 // independent delta receipt. Update callers have already read/matched each ID.
 func (t *NativeJSONTxn) stageNativeTypedDocuments(g *nativeJSONTxnBinding, ids, documents [][]byte, kind commitlog.CommandKind) (resultErr error) {
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) && kind != commitlog.CommandKindCollectionInsertBatchByID {
+		return ErrPrimaryKeyIndexOmitted
+	}
 	if len(g.probe.meta.VectorIndexes) != 0 {
 		return backenddb.ErrNativeSemanticUnsupported
 	}
@@ -537,6 +540,9 @@ func nativeTypedBatchStageCapacity(meta CollectionMeta, ids, retained [][]byte, 
 }
 
 func (t *NativeJSONTxn) stageNativeTypedBatch(g *nativeJSONTxnBinding, ids, retained [][]byte, columns []TypedColumnBatch, deleteIDs [][]byte, kind commitlog.CommandKind, upsert bool) (results []UpdateBatchResult, matched int, resultErr error) {
+	if columnStoreOmitPrimaryKeyIndex(g.probe.meta) && (kind != commitlog.CommandKindCollectionInsertBatchByID || len(deleteIDs) != 0 || upsert) {
+		return nil, 0, ErrPrimaryKeyIndexOmitted
+	}
 	if len(g.probe.meta.VectorIndexes) != 0 && !g.allowSourceImport {
 		return nil, 0, backenddb.ErrNativeSemanticUnsupported
 	}

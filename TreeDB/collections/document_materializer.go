@@ -265,10 +265,16 @@ func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst [
 		if v.closed {
 			return dst[:0], "", false, backenddb.ErrClosed
 		}
+		if columnStoreOmitPrimaryKeyIndex(v.nativeRead.meta) {
+			return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
+		}
 		return v.nativeRead.getIntoWithFormat(documentID, dst)
 	}
 	if err := v.validateOpen(); err != nil {
 		return dst[:0], "", false, err
+	}
+	if columnStoreOmitPrimaryKeyIndex(v.catalog.meta) {
+		return dst[:0], "", false, ErrPrimaryKeyIndexOmitted
 	}
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
