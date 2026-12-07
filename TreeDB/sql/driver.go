@@ -620,6 +620,7 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 }
 
 func (c *sqlConn) Close() error {
+	c.seqSess = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
@@ -633,6 +634,7 @@ func (c *sqlConn) Close() error {
 }
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
+	c.seqSess = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn

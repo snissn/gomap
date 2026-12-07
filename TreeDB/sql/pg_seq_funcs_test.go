@@ -135,6 +135,10 @@ func TestPGSeq_NextvalCurrvalLastvalSetval(t *testing.T) {
 	if got := seqInt(t, c1, `SELECT nextval('s1')`); got != 20 {
 		t.Fatalf("nextval after setval(false) = %d", got)
 	}
+	// setval(..., false) does not touch session currval.
+	if got := seqInt(t, c1, `SELECT currval('s1')`); got != 20 {
+		t.Fatalf("currval after setval(false) = %d, want 20 (last nextval)", got)
+	}
 	if got := seqInt(t, c1, `SELECT setval('s1', 30, true)`); got != 30 {
 		t.Fatalf("setval true = %d", got)
 	}
@@ -233,6 +237,71 @@ func TestPGSeq_HiddenFromTablesAndPerRow(t *testing.T) {
 		_ = trows.Scan(&name)
 		if strings.Contains(name, "pgseq") || name == "_treedb_sql_sequences" {
 			t.Fatalf("reserved table leaked: %q", name)
+		}
+	}
+}
+
+func TestPGSeq_PooledConnReuseResetsSession(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	db.SetMaxOpenConns(1)
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqInt(t, c1, `SELECT nextval('pool')`)
+	_ = c1.Close() // returns the driver conn to the pool
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c2.Close() }()
+	seqErr(t, c2, `SELECT currval('pool')`, "not yet defined")
+	seqErr(t, c2, `SELECT lastval()`, "not yet defined")
+}
+
+func TestPGSeq_EdgeCases(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	c, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	// MaxInt64 overflow.
+	seqInt(t, c, `SELECT setval('big', 9223372036854775807)`)
+	seqErr(t, c, `SELECT nextval('big')`, "maximum value")
+	// MinInt64 with is_called=false is rejected rather than wrapping.
+	seqErr(t, c, `SELECT setval('mn', -9223372036854775807 - 1, false)`, "out of bounds")
+	// Negative values with is_called=false behave normally.
+	seqInt(t, c, `SELECT setval('neg', -5, false)`)
+	if got := seqInt(t, c, `SELECT nextval('neg')`); got != -5 {
+		t.Fatalf("nextval = %d", got)
+	}
+	// Name validation.
+	seqErr(t, c, `SELECT nextval(42)`, "must be text")
+	seqErr(t, c, `SELECT nextval('')`, "invalid sequence name")
+	seqErr(t, c, `SELECT nextval('   ')`, "invalid sequence name")
+	seqErr(t, c, `SELECT nextval('public.')`, "invalid sequence name")
+	seqErr(t, c, `SELECT nextval('other.s')`, "invalid sequence name")
+	seqErr(t, c, `SELECT nextval('a.b.c')`, "invalid sequence name")
+	seqErr(t, c, `SELECT nextval('"unterminated')`, "invalid sequence name")
+	seqErr(t, c, `SELECT nextval('a' || chr(0) || 'b')`, "invalid sequence name")
+	// Quoted identifiers preserve case; unquoted fold.
+	if got := seqInt(t, c, `SELECT nextval('public."MixedCase"')`); got != 1 {
+		t.Fatalf("quoted nextval = %d", got)
+	}
+	if got := seqInt(t, c, `SELECT currval('"MixedCase"')`); got != 1 {
+		t.Fatalf("quoted currval = %d", got)
+	}
+	seqErr(t, c, `SELECT currval('mixedcase')`, "not yet defined")
+	// NULL propagation.
+	var ns stdsql.NullInt64
+	for _, q := range []string{`SELECT currval(NULL)`, `SELECT setval(NULL, 1)`, `SELECT setval('x', 1, NULL)`} {
+		if err := c.QueryRowContext(context.Background(), q).Scan(&ns); err != nil || ns.Valid {
+			t.Fatalf("%s = %v, %v", q, ns, err)
 		}
 	}
 }

@@ -77,13 +77,45 @@ func (s *seqSession) wrap(prev func(string) (string, bool)) func(string) (string
 	}
 }
 
-func normalizeSeqName(name string) string {
-	name = strings.TrimSpace(name)
-	name = strings.TrimPrefix(strings.ToLower(name), "public.")
-	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
-		name = name[1 : len(name)-1]
+// parseSeqName parses a (possibly schema-qualified, possibly quoted) sequence
+// name. Unquoted parts fold to lower case; only the public schema is accepted.
+func parseSeqName(v query.Value) (string, error) {
+	if v.Kind != query.KindString {
+		return "", fmt.Errorf("sequence name must be text, got %s", v.Kind)
 	}
-	return name
+	raw := strings.TrimSpace(v.AsString())
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("invalid sequence name %q", raw)
+	}
+	var parts []string
+	for raw != "" {
+		var part string
+		if raw[0] == '"' {
+			end := strings.IndexByte(raw[1:], '"')
+			if end < 0 {
+				return "", fmt.Errorf("invalid sequence name %q", v.AsString())
+			}
+			part, raw = raw[1:1+end], raw[2+end:]
+		} else {
+			end := strings.IndexByte(raw, '.')
+			if end < 0 {
+				end = len(raw)
+			}
+			part, raw = strings.ToLower(strings.TrimSpace(raw[:end])), raw[end:]
+		}
+		parts = append(parts, part)
+		if raw == "" {
+			break
+		}
+		if raw[0] != '.' || len(raw) == 1 {
+			return "", fmt.Errorf("invalid sequence name %q", v.AsString())
+		}
+		raw = raw[1:]
+	}
+	if len(parts) > 2 || (len(parts) == 2 && parts[0] != "public") || parts[len(parts)-1] == "" {
+		return "", fmt.Errorf("invalid sequence name %q", v.AsString())
+	}
+	return parts[len(parts)-1], nil
 }
 
 // op executes one sequence operation. arg carries "val" or "val\x00is_called"
@@ -119,16 +151,25 @@ func (s *seqSession) op(op, name, arg string) (int64, error) {
 		return next, nil
 	case "setval":
 		valStr, calledStr, _ := strings.Cut(arg, "\x00")
-		val, _ := strconv.ParseInt(valStr, 10, 64)
+		val, err := strconv.ParseInt(valStr, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		called := calledStr != "f"
 		stored := val
-		if calledStr == "f" {
+		if !called {
+			if val == math.MinInt64 {
+				return 0, fmt.Errorf("setval: value %d is out of bounds when is_called is false", val)
+			}
 			// Next nextval must return val itself; the record holds the last issued value.
 			stored = val - 1
 		}
 		if err := savePersistedSerialValue(s.mgr, seqPseudoTable, name, stored); err != nil {
 			return 0, err
 		}
-		s.last[name] = val
+		if called {
+			s.last[name] = val
+		}
 		return val, nil
 	}
 	return 0, fmt.Errorf("unknown sequence operation %q", op)
@@ -173,7 +214,11 @@ func lowerPGSeqFunc(upper string, args []*query.Expr, lookup func(string) (strin
 			if a[0].IsNullOrMissing() {
 				return query.NullValue(), nil
 			}
-			return seqCall(lookup, op, normalizeSeqName(a[0].AsString()), "")
+			name, err := parseSeqName(a[0])
+			if err != nil {
+				return query.Value{}, err
+			}
+			return seqCall(lookup, op, name, "")
 		}, args...), true, nil
 	case "SETVAL":
 		if err := need(2, 3); err != nil {
@@ -184,6 +229,10 @@ func lowerPGSeqFunc(upper string, args []*query.Expr, lookup func(string) (strin
 				if v.IsNullOrMissing() {
 					return query.NullValue(), nil
 				}
+			}
+			name, err := parseSeqName(a[0])
+			if err != nil {
+				return query.Value{}, err
 			}
 			val, err := pgCatalogArgAsInt64(a[1], "bigint")
 			if err != nil {
@@ -199,7 +248,7 @@ func lowerPGSeqFunc(upper string, args []*query.Expr, lookup func(string) (strin
 			if !called {
 				flag = "f"
 			}
-			return seqCall(lookup, "setval", normalizeSeqName(a[0].AsString()), strconv.FormatInt(val, 10)+"\x00"+flag)
+			return seqCall(lookup, "setval", name, strconv.FormatInt(val, 10)+"\x00"+flag)
 		}, args...), true, nil
 	}
 	return nil, false, nil
