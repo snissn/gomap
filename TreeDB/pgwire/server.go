@@ -391,6 +391,8 @@ func (s *Server) serveConn(nc net.Conn) {
 	if app, ok := startup.params["application_name"]; ok && app != "" {
 		h.session["application_name"] = app
 	}
+	h.dbName = h.databaseName()
+	h.dbCtx = tdbsql.WithDatabaseName(s.baseCtx, h.dbName)
 
 	s.mu.Lock()
 	if s.closed {
@@ -451,18 +453,115 @@ type preparedStmt struct {
 	kind         stmtKind
 	tag          string // fixed tag like "CREATE TABLE" or prefix like "SELECT "
 	tagHasCount  bool
+
+	// Precomputed StreamSelect eligibility and column projection metadata
+	// populated once at Parse time; live RowSchema OIDs are still validated on
+	// every Execute via validateStreamSelectCols.
+	streamSel            *tdbsql.SelectStmt
+	isSimpleStreamSelect bool
+	isSimpleStreamStar   bool
+	simpleStreamColNames []string
+}
+
+func initStreamSelectMeta(ps *preparedStmt) {
+	if ps == nil || !ps.returnsRows || len(ps.cols) == 0 {
+		return
+	}
+	sel, ok := ps.ast.(*tdbsql.SelectStmt)
+	if !ok || sel == nil {
+		return
+	}
+	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
+		sel.From.Name == "" || sel.From.Subquery != nil ||
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
+		return
+	}
+	ps.streamSel = sel
+	if len(sel.Select) == 1 && sel.Select[0].Star {
+		ps.isSimpleStreamStar = true
+		return
+	}
+	if len(sel.Select) != len(ps.cols) {
+		return
+	}
+	colNames := make([]string, len(sel.Select))
+	for i, item := range sel.Select {
+		if item.Star {
+			return
+		}
+		id, ok := item.Expr.(*tdbsql.IdentExpr)
+		if !ok || len(id.Parts) == 0 {
+			return
+		}
+		if len(id.Parts) == 1 {
+			colNames[i] = id.Parts[0]
+		} else if len(id.Parts) == 2 && (id.Parts[0] == sel.From.Name || (sel.From.Alias != "" && id.Parts[0] == sel.From.Alias)) {
+			colNames[i] = id.Parts[1]
+		} else {
+			return
+		}
+	}
+	ps.simpleStreamColNames = colNames
+	ps.isSimpleStreamSelect = true
 }
 
 type portal struct {
-	name           string
-	ps             *preparedStmt
-	args           []any
-	cols           []colDesc
-	rows           *stdsql.Rows
-	rowsSent       int64
-	completed      bool
-	rowCancel      context.CancelFunc
-	savepointDepth int
+	name             string
+	ps               *preparedStmt
+	args             []any
+	streamParams     []tdbsql.ParamValue
+	paramArena       []byte
+	hasStreamParams  bool
+	argsMaterialized bool
+	cols             []colDesc
+	rows             *stdsql.Rows
+	rowsSent         int64
+	completed        bool
+	rowCancel        context.CancelFunc
+	savepointDepth   int
+}
+
+func (p *portal) materializeArgs() {
+	if !p.hasStreamParams || p.argsMaterialized {
+		return
+	}
+	n := len(p.streamParams)
+	if cap(p.args) < n {
+		p.args = make([]any, n)
+	} else {
+		if n < len(p.args) {
+			clear(p.args[n:])
+		}
+		p.args = p.args[:n]
+	}
+	for i, pv := range p.streamParams {
+		v := pv.Val
+		switch v.Kind {
+		case query.KindMissing, query.KindNull:
+			p.args[i] = nil
+		case query.KindBool:
+			p.args[i] = v.Bool
+		case query.KindInt64:
+			p.args[i] = v.I64
+		case query.KindUint64:
+			p.args[i] = int64(v.U64)
+		case query.KindFloat64:
+			p.args[i] = v.F64
+		case query.KindString:
+			if len(v.Bytes) == 0 {
+				p.args[i] = ""
+			} else {
+				p.args[i] = string(v.Bytes)
+			}
+		case query.KindBytes:
+			cp := make([]byte, len(v.Bytes))
+			copy(cp, v.Bytes)
+			p.args[i] = cp
+		default:
+			p.args[i] = nil
+		}
+	}
+	p.argsMaterialized = true
 }
 
 func (p *portal) closeRows() {
@@ -492,6 +591,8 @@ type connHandler struct {
 
 	params  map[string]string
 	session map[string]string
+	dbName  string
+	dbCtx   context.Context
 
 	stmts          map[string]*preparedStmt
 	portals        map[string]*portal
@@ -502,12 +603,22 @@ type connHandler struct {
 	scanVals []any
 	scanPtrs []any
 
+	// Reusable StreamSelect callback state to avoid per-Execute closure allocs.
+	streamPortal     *portal
+	streamRows       int64
+	streamWireErr    error
+	streamValidateFn func(cols []string, schema *collections.RowSchema) bool
+	streamEmitFn     func(vals []query.Value) error
+
 	activeMu     sync.Mutex
 	activeCancel context.CancelFunc
 }
 
 func (c *connHandler) databaseName() string {
 	if c != nil {
+		if c.dbName != "" {
+			return c.dbName
+		}
 		if dbName := c.params["database"]; dbName != "" {
 			return dbName
 		}
@@ -515,16 +626,52 @@ func (c *connHandler) databaseName() string {
 	return "treedb"
 }
 
+func (c *connHandler) baseDatabaseCtx() context.Context {
+	if c != nil && c.dbCtx != nil {
+		return c.dbCtx
+	}
+	var base context.Context
+	if c != nil && c.srv != nil && c.srv.baseCtx != nil {
+		base = c.srv.baseCtx
+	} else {
+		base = context.Background()
+	}
+	return tdbsql.WithDatabaseName(base, c.databaseName())
+}
+
 func (c *connHandler) beginActiveCtx() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(tdbsql.WithDatabaseName(c.srv.baseCtx, c.databaseName()))
+	ctx, cancel := context.WithCancel(c.baseDatabaseCtx())
 	c.activeMu.Lock()
 	c.activeCancel = cancel
 	c.activeMu.Unlock()
-	return ctx, func() {
-		c.activeMu.Lock()
-		c.activeCancel = nil
-		c.activeMu.Unlock()
-		cancel()
+	return ctx, cancel
+}
+
+func (c *connHandler) endActiveCtx(cancel context.CancelFunc) {
+	c.activeMu.Lock()
+	c.activeCancel = nil
+	c.activeMu.Unlock()
+	cancel()
+}
+
+func (c *connHandler) ensureStreamCallbacks() {
+	if c.streamValidateFn != nil {
+		return
+	}
+	c.streamValidateFn = func(cols []string, schema *collections.RowSchema) bool {
+		p := c.streamPortal
+		return c.validateStreamSelectCols(p.ps, cols, schema, p.cols)
+	}
+	c.streamEmitFn = func(vals []query.Value) error {
+		if werr := c.wc.writeQueryValueDataRow(vals, c.streamPortal.cols); werr != nil {
+			var encErr valueEncodeError
+			if !errors.As(werr, &encErr) {
+				c.streamWireErr = werr
+			}
+			return werr
+		}
+		c.streamRows++
+		return nil
 	}
 }
 
@@ -547,6 +694,21 @@ func (c *connHandler) closeAllPortals() {
 	c.unnamedPortal.rowsSent = 0
 	c.unnamedPortal.completed = false
 	c.unnamedPortal.savepointDepth = 0
+	c.unnamedPortal.hasStreamParams = false
+	c.unnamedPortal.argsMaterialized = false
+	if len(c.unnamedPortal.args) > 0 {
+		clear(c.unnamedPortal.args)
+		c.unnamedPortal.args = c.unnamedPortal.args[:0]
+	}
+	if len(c.unnamedPortal.streamParams) > 0 {
+		clear(c.unnamedPortal.streamParams)
+		c.unnamedPortal.streamParams = c.unnamedPortal.streamParams[:0]
+	}
+	if cap(c.unnamedPortal.paramArena) > maxRetainedBufCap {
+		c.unnamedPortal.paramArena = nil
+	} else {
+		c.unnamedPortal.paramArena = c.unnamedPortal.paramArena[:0]
+	}
 }
 
 func (c *connHandler) closePortalsAfterSavepoint(targetDepth int) {
@@ -562,6 +724,16 @@ func (c *connHandler) closePortalsAfterSavepoint(targetDepth int) {
 		c.unnamedPortal.rowsSent = 0
 		c.unnamedPortal.completed = false
 		c.unnamedPortal.savepointDepth = 0
+		c.unnamedPortal.hasStreamParams = false
+		c.unnamedPortal.argsMaterialized = false
+		if len(c.unnamedPortal.args) > 0 {
+			clear(c.unnamedPortal.args)
+			c.unnamedPortal.args = c.unnamedPortal.args[:0]
+		}
+		if len(c.unnamedPortal.streamParams) > 0 {
+			clear(c.unnamedPortal.streamParams)
+			c.unnamedPortal.streamParams = c.unnamedPortal.streamParams[:0]
+		}
 	}
 }
 
@@ -790,8 +962,8 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 	}
 
-	ctx, done := c.beginActiveCtx()
-	defer done()
+	ctx, cancel := c.beginActiveCtx()
+	defer c.endActiveCtx(cancel)
 
 	if sqlErr, wireErr := c.execSimpleStatement(ctx, first); wireErr != nil {
 		return wireErr
@@ -1000,13 +1172,14 @@ func (c *connHandler) handleParse(payload []byte) error {
 
 		if ps.returnsRows {
 			ps.cols = c.describeSelectASTWithParams(parsed, ps.paramOIDs)
+			initStreamSelectMeta(ps)
 		}
 
 		// Pre-prepare against sqlConn for fast repeated Bind+Execute.
 		if c.sqlConn != nil {
-			ctx, done := c.beginActiveCtx()
+			ctx, cancel := c.beginActiveCtx()
 			st, err := c.sqlConn.PrepareContext(ctx, execSQL)
-			done()
+			c.endActiveCtx(cancel)
 			if err != nil {
 				return c.failExtended(err)
 			}
@@ -1022,17 +1195,17 @@ func (c *connHandler) handleParse(payload []byte) error {
 }
 
 func (c *connHandler) handleBind(payload []byte) error {
-	portalName, off, err := readCString(payload, 0)
+	portalNameBytes, off, err := readCStringBytes(payload, 0)
 	if err != nil {
 		return c.failExtended(err)
 	}
-	stmtName, off, err := readCString(payload, off)
+	stmtNameBytes, off, err := readCStringBytes(payload, off)
 	if err != nil {
 		return c.failExtended(err)
 	}
-	ps, ok := c.stmts[stmtName]
+	ps, ok := c.stmts[string(stmtNameBytes)]
 	if !ok {
-		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("prepared statement %q does not exist", stmtName)})
+		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("prepared statement %q does not exist", string(stmtNameBytes))})
 	}
 	if c.txState == 'E' && !isTxnEndStatement(ps.rawSQL) {
 		return c.failExtended(ErrInFailedTxn)
@@ -1059,7 +1232,7 @@ func (c *connHandler) handleBind(payload []byte) error {
 
 	// Reuse unnamedPortal struct & slices for the common unnamed portal case.
 	var p *portal
-	if portalName == "" {
+	if len(portalNameBytes) == 0 {
 		c.unnamedPortal.closeRows()
 		p = &c.unnamedPortal
 		p.name = ""
@@ -1068,6 +1241,7 @@ func (c *connHandler) handleBind(payload []byte) error {
 		p.completed = false
 		p.savepointDepth = len(c.savepointNames)
 	} else {
+		portalName := string(portalNameBytes)
 		if old, exists := c.portals[portalName]; exists {
 			old.closeRows()
 		}
@@ -1075,10 +1249,42 @@ func (c *connHandler) handleBind(payload []byte) error {
 		c.portals[portalName] = p
 	}
 
-	if cap(p.args) < numParams {
-		p.args = make([]any, numParams)
+	useStreamParams := ps.streamSel != nil
+	if useStreamParams {
+		p.hasStreamParams = true
+		p.argsMaterialized = false
+		if len(p.args) > 0 {
+			clear(p.args)
+			p.args = p.args[:0]
+		}
+		if cap(p.paramArena) > maxRetainedBufCap {
+			p.paramArena = nil
+		} else {
+			p.paramArena = p.paramArena[:0]
+		}
+		if cap(p.streamParams) < numParams {
+			p.streamParams = make([]tdbsql.ParamValue, numParams)
+		} else {
+			if numParams < len(p.streamParams) {
+				clear(p.streamParams[numParams:])
+			}
+			p.streamParams = p.streamParams[:numParams]
+		}
 	} else {
-		p.args = p.args[:numParams]
+		p.hasStreamParams = false
+		p.argsMaterialized = true
+		if len(p.streamParams) > 0 {
+			clear(p.streamParams)
+			p.streamParams = p.streamParams[:0]
+		}
+		if cap(p.args) < numParams {
+			p.args = make([]any, numParams)
+		} else {
+			if numParams < len(p.args) {
+				clear(p.args[numParams:])
+			}
+			p.args = p.args[:numParams]
+		}
 	}
 
 	for i := 0; i < numParams; i++ {
@@ -1098,17 +1304,30 @@ func (c *connHandler) handleBind(payload []byte) error {
 			oid = ps.paramOIDs[i]
 		}
 		if pLen == -1 {
-			p.args[i] = nil
+			if useStreamParams {
+				p.streamParams[i] = tdbsql.ParamValue{Val: query.NullValue()}
+			} else {
+				p.args[i] = nil
+			}
 			continue
 		}
 		if pLen < 0 || off+pLen > len(payload) {
 			return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param value"})
 		}
-		val, err := decodeParam(payload[off:off+pLen], false, oid, fmtCode)
-		if err != nil {
-			return c.failExtended(err)
+		if useStreamParams {
+			pv, arena, err := decodeParamValue(payload[off:off+pLen], false, oid, fmtCode, p.paramArena)
+			if err != nil {
+				return c.failExtended(err)
+			}
+			p.paramArena = arena
+			p.streamParams[i] = pv
+		} else {
+			val, err := decodeParam(payload[off:off+pLen], false, oid, fmtCode)
+			if err != nil {
+				return c.failExtended(err)
+			}
+			p.args[i] = val
 		}
-		p.args[i] = val
 		off += pLen
 	}
 
@@ -1151,16 +1370,16 @@ func (c *connHandler) handleDescribe(payload []byte) error {
 		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Describe message"})
 	}
 	targetType := payload[0]
-	name, _, err := readCString(payload, 1)
+	nameBytes, _, err := readCStringBytes(payload, 1)
 	if err != nil {
 		return c.failExtended(err)
 	}
 
 	switch targetType {
 	case 'S':
-		ps, ok := c.stmts[name]
+		ps, ok := c.stmts[string(nameBytes)]
 		if !ok {
-			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("prepared statement %q does not exist", name)})
+			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("prepared statement %q does not exist", string(nameBytes))})
 		}
 		if err := c.wc.writeParameterDescription(ps.paramOIDs); err != nil {
 			return err
@@ -1171,9 +1390,9 @@ func (c *connHandler) handleDescribe(payload []byte) error {
 		return c.wc.writeNoData()
 
 	case 'P':
-		p := c.getPortal(name)
+		p := c.getPortalBytes(nameBytes)
 		if p == nil {
-			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", name)})
+			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", string(nameBytes))})
 		}
 		if p.ps.returnsRows && len(p.cols) > 0 {
 			return c.wc.writeRowDescription(p.cols)
@@ -1186,7 +1405,7 @@ func (c *connHandler) handleDescribe(payload []byte) error {
 }
 
 func (c *connHandler) handleExecute(payload []byte) error {
-	portalName, off, err := readCString(payload, 0)
+	portalNameBytes, off, err := readCStringBytes(payload, 0)
 	if err != nil {
 		return c.failExtended(err)
 	}
@@ -1195,14 +1414,14 @@ func (c *connHandler) handleExecute(payload []byte) error {
 	}
 	maxRows := int(int32(binary.BigEndian.Uint32(payload[off : off+4])))
 
-	p := c.getPortal(portalName)
+	p := c.getPortalBytes(portalNameBytes)
 	if p == nil {
-		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", portalName)})
+		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", string(portalNameBytes))})
 	}
 	ps := p.ps
 
-	ctx, done := c.beginActiveCtx()
-	defer done()
+	ctx, cancel := c.beginActiveCtx()
+	defer c.endActiveCtx(cancel)
 
 	switch ps.kind {
 	case stmtKindEmpty:
@@ -1255,44 +1474,36 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
 		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
 		// goroutine registration, and driver.Value/Rows.Scan boxing.
-		if p.rows == nil && c.tx == nil && c.implicitTx == nil && maxRows == 0 && c.srv.connector != nil && len(p.cols) > 0 {
-			if sel, ok := ps.ast.(*tdbsql.SelectStmt); ok {
-				streamCtx := tdbsql.WithDatabaseName(ctx, c.databaseName())
-				var streamRows int64
-				var wireErr error
-				_, handled, err := c.srv.connector.StreamSelect(streamCtx, sel, p.args, func(cols []string, schema *collections.RowSchema) bool {
-					return c.validateStreamSelectCols(sel, cols, schema, p.cols)
-				}, func(vals []query.Value) error {
-					if werr := c.wc.writeQueryValueDataRow(vals, p.cols); werr != nil {
-						var encErr valueEncodeError
-						if !errors.As(werr, &encErr) {
-							wireErr = werr
-						}
-						return werr
-					}
-					streamRows++
-					return nil
-				})
-				if handled {
-					p.rowsSent += streamRows
-					p.completed = true
-					if wireErr != nil {
-						return wireErr
-					}
-					if err != nil {
-						return c.failExtended(err)
-					}
-					if ps.tagHasCount {
-						return c.wc.writeCommandCompleteCount(ps.tag, p.rowsSent)
-					}
-					return c.wc.writeCommandComplete(ps.tag)
+		if p.rows == nil && c.tx == nil && c.implicitTx == nil && maxRows == 0 && c.srv.connector != nil && ps.streamSel != nil && len(p.cols) > 0 {
+			c.ensureStreamCallbacks()
+			c.streamPortal = p
+			c.streamRows = 0
+			c.streamWireErr = nil
+			_, handled, err := c.srv.connector.StreamSelectParams(ctx, ps.streamSel, p.streamParams, c.streamValidateFn, c.streamEmitFn)
+			wireErr := c.streamWireErr
+			streamRows := c.streamRows
+			c.streamPortal = nil
+			c.streamWireErr = nil
+			if handled {
+				p.rowsSent += streamRows
+				p.completed = true
+				if wireErr != nil {
+					return wireErr
 				}
+				if err != nil {
+					return c.failExtended(err)
+				}
+				if ps.tagHasCount {
+					return c.wc.writeCommandCompleteCount(ps.tag, p.rowsSent)
+				}
+				return c.wc.writeCommandComplete(ps.tag)
 			}
 		}
 		if p.rows == nil {
+			p.materializeArgs()
 			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
 			// open across PortalSuspended -> Execute resume cycles.
-			rowCtx, rowCancel := context.WithCancel(c.srv.baseCtx)
+			rowCtx, rowCancel := context.WithCancel(c.baseDatabaseCtx())
 			c.activeMu.Lock()
 			c.activeCancel = rowCancel
 			c.activeMu.Unlock()
@@ -1396,26 +1607,26 @@ func (c *connHandler) handleClose(payload []byte) error {
 		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Close message"})
 	}
 	targetType := payload[0]
-	name, _, err := readCString(payload, 1)
+	nameBytes, _, err := readCStringBytes(payload, 1)
 	if err != nil {
 		return c.failExtended(err)
 	}
 	switch targetType {
 	case 'S':
-		if ps, ok := c.stmts[name]; ok {
+		if ps, ok := c.stmts[string(nameBytes)]; ok {
 			if ps.stmt != nil {
 				_ = ps.stmt.Close()
 			}
-			delete(c.stmts, name)
+			delete(c.stmts, string(nameBytes))
 		}
 		return c.wc.writeCloseComplete()
 	case 'P':
-		if name == "" {
+		if len(nameBytes) == 0 {
 			c.unnamedPortal.closeRows()
 			c.unnamedPortal.ps = nil
-		} else if p, ok := c.portals[name]; ok {
+		} else if p, ok := c.portals[string(nameBytes)]; ok {
 			p.closeRows()
-			delete(c.portals, name)
+			delete(c.portals, string(nameBytes))
 		}
 		return c.wc.writeCloseComplete()
 	default:
@@ -1431,6 +1642,16 @@ func (c *connHandler) getPortal(name string) *portal {
 		return &c.unnamedPortal
 	}
 	return c.portals[name]
+}
+
+func (c *connHandler) getPortalBytes(name []byte) *portal {
+	if len(name) == 0 {
+		if c.unnamedPortal.ps == nil {
+			return nil
+		}
+		return &c.unnamedPortal
+	}
+	return c.portals[string(name)]
 }
 
 func (c *connHandler) prepareScanBuffers(n int) {
@@ -3059,7 +3280,7 @@ func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, format
 // before emitting any rows on the direct streaming fast path. On any mismatch,
 // returning false falls back to the standard path, which surfaces
 // "cached plan must not change result type".
-func (c *connHandler) validateStreamSelectCols(sel *tdbsql.SelectStmt, cols []string, schema *collections.RowSchema, cached []colDesc) bool {
+func (c *connHandler) validateStreamSelectCols(ps *preparedStmt, cols []string, schema *collections.RowSchema, cached []colDesc) bool {
 	if len(cols) != len(cached) {
 		return false
 	}
@@ -3068,47 +3289,49 @@ func (c *connHandler) validateStreamSelectCols(sel *tdbsql.SelectStmt, cols []st
 			return false
 		}
 	}
-	// Fast zero-alloc check for simple single-table column projections (with or
-	// without output aliases, e.g. SELECT bucket AS b FROM t).
-	if schema != nil && sel.Join == nil && sel.Unnest == nil && len(sel.Select) == len(cached) {
-		allSimple := true
-		for i, item := range sel.Select {
-			if item.Star {
-				allSimple = false
-				break
-			}
-			id, ok := item.Expr.(*tdbsql.IdentExpr)
-			if !ok || len(id.Parts) == 0 {
-				allSimple = false
-				break
-			}
-			var colName string
-			if len(id.Parts) == 1 {
-				colName = id.Parts[0]
-			} else if len(id.Parts) == 2 && (id.Parts[0] == sel.From.Name || (sel.From.Alias != "" && id.Parts[0] == sel.From.Alias)) {
-				colName = id.Parts[1]
-			} else {
-				allSimple = false
-				break
-			}
-			found := false
-			for _, sc := range schema.Columns {
-				if sc.Name == colName {
-					if rowColTypeToOID(sc.Type) != cached[i].OID {
-						return false
+	// Fast zero-alloc check using precomputed Parse-time projection metadata
+	// validated against live RowSchema column OIDs.
+	if schema != nil && ps != nil {
+		if ps.isSimpleStreamSelect && len(ps.simpleStreamColNames) == len(cached) {
+			allFound := true
+			for i, colName := range ps.simpleStreamColNames {
+				found := false
+				for _, sc := range schema.Columns {
+					if sc.Name == colName {
+						if rowColTypeToOID(sc.Type) != cached[i].OID {
+							return false
+						}
+						found = true
+						break
 					}
-					found = true
+				}
+				if !found {
+					allFound = false
 					break
 				}
 			}
-			if !found {
-				allSimple = false
-				break
+			if allFound {
+				return true
+			}
+		} else if ps.isSimpleStreamStar && len(schema.Columns) == len(cached) {
+			matched := true
+			for i, sc := range schema.Columns {
+				if sc.Name != cols[i] || rowColTypeToOID(sc.Type) != cached[i].OID {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
 			}
 		}
-		if allSimple {
-			return true
-		}
+	}
+	var sel *tdbsql.SelectStmt
+	if ps != nil {
+		sel = ps.streamSel
+	}
+	if sel == nil {
+		return false
 	}
 	liveAST := c.describeSelectAST(sel)
 	if len(liveAST) != len(cols) {
