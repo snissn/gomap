@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -1047,14 +1048,37 @@ func runEncryptedKeyRotationScenario(t *testing.T, cfg keyRotationConfig, seed i
 		t.Fatalf("%s reopen({v1,v2}) parity mismatch: %v", cfg.name, err)
 	}
 
+	// Record all pre-rewrite value_vlog segments (containing v1 ciphertext)
+	// before Phase 3 so we can verify physical crypto-shredding after rewrite+GC.
+	var preRewriteVLogPaths []string
+	if walkErr := filepath.Walk(dir, func(p string, info os.FileInfo, wErr error) error {
+		if wErr != nil || info == nil || info.IsDir() {
+			return wErr
+		}
+		if filepath.Base(filepath.Dir(p)) == "value_vlog" &&
+			len(info.Name()) > 10 &&
+			info.Name()[:6] == "value-" &&
+			filepath.Ext(info.Name()) == ".log" {
+			preRewriteVLogPaths = append(preRewriteVLogPaths, p)
+		}
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("%s walk pre-rewrite value_vlog: %v", cfg.name, walkErr)
+	}
+	if len(preRewriteVLogPaths) == 0 {
+		t.Fatalf("%s expected >=1 pre-rewrite value_vlog segment before key rotation rewrite", cfg.name)
+	}
+
 	// Phase 3: Re-encrypt surviving v1 values under active key v2 via
-	// ValueLogRewriteOnline + Checkpoint + ValueLogGC (+ optional CompactIndex).
+	// ValueLogRewriteOnline(RotateActiveSegments: true) + Checkpoint + ValueLogGC
+	// (+ optional CompactIndex).
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	rewriteStats, err := db.ValueLogRewriteOnline(ctx, treedb.ValueLogRewriteOnlineOptions{
-		BatchSize:     32,
-		SyncEachBatch: true,
+		BatchSize:            32,
+		SyncEachBatch:        true,
+		RotateActiveSegments: true,
 	})
 	if err != nil {
 		t.Fatalf("%s ValueLogRewriteOnline: %v", cfg.name, err)
@@ -1062,29 +1086,32 @@ func runEncryptedKeyRotationScenario(t *testing.T, cfg keyRotationConfig, seed i
 	if rewriteStats.RecordsCopied == 0 || rewriteStats.BytesAfter == 0 {
 		t.Fatalf("%s ValueLogRewriteOnline did not rewrite records: stats=%+v", cfg.name, rewriteStats)
 	}
+	if cfg.compactIndex {
+		if err := db.CompactIndex(); err != nil {
+			t.Fatalf("%s CompactIndex: %v", cfg.name, err)
+		}
+	}
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("%s post-rewrite Checkpoint #1: %v", cfg.name, err)
 	}
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("%s post-rewrite Checkpoint #2: %v", cfg.name, err)
 	}
-	// Run strict ValueLogGC; note that cross-lane ValueLogRewriteOnline writes
-	// re-encrypted v2 records into its rewrite lane while lane 0's newest
-	// segment remains open as an active lane writer (SegmentsActive), so GC
-	// reclaims all sealed unreachable segments without deleting active lane
-	// writers. Live-pointer evacuation from v1 -> v2 is proved below by
-	// reopening with {v2}-only (100% parity) and failing closed under {v1}-only
-	// and nil-keyring.
+	// Run strict ValueLogGC; because RotateActiveSegments sealed and rotated
+	// active value-log lanes before rewrite, every pre-rewrite v1 segment must
+	// be physically deleted from disk (crypto-shredding).
 	gcStats, err := db.ValueLogGC(ctx, treedb.ValueLogGCOptions{Mode: treedb.ValueLogGCModeStrict})
 	if err != nil {
 		t.Fatalf("%s ValueLogGC: %v", cfg.name, err)
 	}
-	if gcStats.FailClosedToDryRun || gcStats.SegmentsEligible != 0 {
-		t.Fatalf("%s ValueLogGC left eligible segments or fell back to dry-run: %+v", cfg.name, gcStats)
+	if gcStats.FailClosedToDryRun || gcStats.SegmentsDeleted != gcStats.SegmentsEligible {
+		t.Fatalf("%s ValueLogGC did not delete all eligible segments or fell back to dry-run: %+v", cfg.name, gcStats)
 	}
-	if cfg.compactIndex {
-		if err := db.CompactIndex(); err != nil {
-			t.Fatalf("%s CompactIndex: %v", cfg.name, err)
+	if runtime.GOOS != "windows" {
+		for _, oldSeg := range preRewriteVLogPaths {
+			if _, statErr := os.Stat(oldSeg); !os.IsNotExist(statErr) {
+				t.Fatalf("%s crypto-shredding failed: pre-rotation v1 segment %s still exists after RotateActiveSegments+ValueLogGC (statErr=%v, gcStats=%+v)", cfg.name, filepath.Base(oldSeg), statErr, gcStats)
+			}
 		}
 	}
 	if err := model.EqualMap(dumpDBMap(t, db)); err != nil {

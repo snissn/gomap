@@ -102,6 +102,18 @@ func (db *DB) ValueLogRewriteOnline(ctx context.Context, opts ValueLogRewriteOnl
 		if err := db.Checkpoint(); err != nil {
 			return ValueLogRewriteStats{}, err
 		}
+		if backendOpts.RotateActiveSegments {
+			if err := db.cached.RotateActiveValueLogSegments(); err != nil {
+				return ValueLogRewriteStats{}, err
+			}
+			if len(backendOpts.ProtectedPaths) == 0 {
+				// After Checkpoint + RotateActiveValueLogSegments, only the
+				// newly rotated active writer segments are in-use; exclude
+				// retained pre-rotation segments so online rewrite evacuates
+				// and reclaims them (crypto-shredding).
+				backendOpts.ProtectedPaths = db.cached.ValueLogInUsePaths()
+			}
+		}
 		if len(backendOpts.ProtectedPaths) == 0 {
 			backendOpts.ProtectedPaths = db.cached.ValueLogProtectedPaths()
 			if len(backendOpts.ProtectedPaths) == 0 {
