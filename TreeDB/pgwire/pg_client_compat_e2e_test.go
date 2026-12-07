@@ -420,16 +420,35 @@ func TestPGWire_ClientAndORMCompatE2E(t *testing.T) {
 			t.Fatalf("conn2 visibility = (%q, err=%v), want [commit@example.com 75.5]", vis.rows, vis.err)
 		}
 
-		// 3. Verify SAVEPOINT fails closed cleanly with SQLSTATE 0A000 and ROLLBACK recovers.
+		// 3. Verify ORM nested SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT workflow.
 		if r := cli.simpleQuery(`BEGIN`); r.err != nil || r.state != 'T' {
 			t.Fatalf("BEGIN #3 = (state=%q, err=%v)", r.state, r.err)
 		}
-		sp := cli.simpleQuery(`SAVEPOINT sp1`)
-		if sp.err == nil || sp.err.Code != SQLStateFeatureNotSupported {
-			t.Fatalf("SAVEPOINT sp1 = %+v, want SQLSTATE %s", sp.err, SQLStateFeatureNotSupported)
+		if r := cli.simpleQuery(`INSERT INTO orm_tx_users (id, email, balance, active) VALUES (12, 'outer@example.com', 100.0, true)`); r.err != nil {
+			t.Fatalf("tx3 outer INSERT: %v", r.err)
 		}
-		if r := cli.simpleQuery(`ROLLBACK`); r.err != nil || r.state != 'I' {
-			t.Fatalf("ROLLBACK after SAVEPOINT = (state=%q, err=%v)", r.state, r.err)
+		if r := cli.simpleQuery(`SAVEPOINT sp1`); r.err != nil || r.state != 'T' {
+			t.Fatalf("SAVEPOINT sp1 = (state=%q, err=%v)", r.state, r.err)
+		}
+		if r := cli.simpleQuery(`INSERT INTO orm_tx_users (id, email, balance, active) VALUES (13, 'inner@example.com', 200.0, true)`); r.err != nil {
+			t.Fatalf("tx3 inner INSERT: %v", r.err)
+		}
+		if r := cli.simpleQuery(`ROLLBACK TO SAVEPOINT sp1`); r.err != nil || r.state != 'T' {
+			t.Fatalf("ROLLBACK TO SAVEPOINT sp1 = (state=%q, err=%v)", r.state, r.err)
+		}
+		if r := cli.simpleQuery(`RELEASE SAVEPOINT sp1`); r.err != nil || r.state != 'T' {
+			t.Fatalf("RELEASE SAVEPOINT sp1 = (state=%q, err=%v)", r.state, r.err)
+		}
+		if r := cli.simpleQuery(`COMMIT`); r.err != nil || r.state != 'I' {
+			t.Fatalf("COMMIT #3 = (state=%q, err=%v)", r.state, r.err)
+		}
+		outerRow := cli2.simpleQuery(`SELECT email FROM orm_tx_users WHERE id = 12`)
+		if outerRow.err != nil || len(outerRow.rows) != 1 || string(outerRow.rows[0][0]) != "outer@example.com" {
+			t.Fatalf("outer row after SAVEPOINT commit = (%q, err=%v), want outer@example.com", outerRow.rows, outerRow.err)
+		}
+		innerRow := cli2.simpleQuery(`SELECT COUNT(*) FROM orm_tx_users WHERE id = 13`)
+		if innerRow.err != nil || len(innerRow.rows) != 1 || string(innerRow.rows[0][0]) != "0" {
+			t.Fatalf("rolled-back inner row count = (%q, err=%v), want 0", innerRow.rows, innerRow.err)
 		}
 	})
 }
