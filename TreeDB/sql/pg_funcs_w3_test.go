@@ -689,3 +689,69 @@ func TestPGWave3_CodexRound2Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound3Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Preserve unrenamed columns in partial column-alias derived-table scope (#4820508187).
+	rows, err := db.Query(`SELECT b, (SELECT b FROM (SELECT 1 AS a, 2 AS b) AS t(c)) AS inner_b FROM generate_series(4, 5) AS g(b) ORDER BY b`)
+	if err != nil {
+		t.Fatalf("partial alias derived table subquery err: %v", err)
+	}
+	var pairs [][2]int64
+	for rows.Next() {
+		var b, ib int64
+		if err := rows.Scan(&b, &ib); err != nil {
+			t.Fatalf("scan err: %v", err)
+		}
+		pairs = append(pairs, [2]int64{b, ib})
+	}
+	_ = rows.Close()
+	wantPairs := [][2]int64{{4, 2}, {5, 2}}
+	if !reflect.DeepEqual(pairs, wantPairs) {
+		t.Fatalf("partial alias derived table pairs = %v, want %v", pairs, wantPairs)
+	}
+
+	// 2. PostgreSQL longest-match selection for regex alternatives (#4820508195).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('ab', 'a|ab')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('ab', 'a|ab') err: %v", err)
+	}
+	if mGot != `["ab"]` {
+		t.Fatalf("regexp_matches('ab', 'a|ab') = %q, want [\"ab\"]", mGot)
+	}
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr('ab', 'a|ab', 1, 1, 1)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('ab', 'a|ab', 1, 1, 1) err: %v", err)
+	}
+	if pos != 3 {
+		t.Fatalf("regexp_instr('ab', 'a|ab', 1, 1, 1) = %d, want 3", pos)
+	}
+
+	// 3. Quoted literal text in numeric to_char masks (#4820508202).
+	var fmtOut string
+	if err := db.QueryRow(`SELECT to_char(123, 'FM999"USD"')`).Scan(&fmtOut); err != nil {
+		t.Fatalf("to_char quoted numeric literal err: %v", err)
+	}
+	if fmtOut != "123USD" {
+		t.Fatalf("to_char(123, 'FM999\"USD\"') = %q, want \"123USD\"", fmtOut)
+	}
+
+	// 4. Quoted literals in to_date / to_timestamp skip input chars without equality check (#4820508209).
+	var dtOut string
+	if err := db.QueryRow(`SELECT to_date('2024x02x03', 'YYYY"-"MM"-"DD')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_date quoted literal skip err: %v", err)
+	}
+	if dtOut != "2024-02-03" {
+		t.Fatalf("to_date('2024x02x03', 'YYYY\"-\"MM\"-\"DD') = %q, want \"2024-02-03\"", dtOut)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2024x02x03 10:20:30', 'YYYY"-"MM"-"DD HH24:MI:SS')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_timestamp quoted literal skip err: %v", err)
+	}
+	if dtOut != "2024-02-03 10:20:30" {
+		t.Fatalf("to_timestamp quoted literal skip = %q, want \"2024-02-03 10:20:30\"", dtOut)
+	}
+}

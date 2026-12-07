@@ -1989,11 +1989,7 @@ func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager
 	}
 	if ref.Subquery != nil {
 		if len(ref.ColumnAliases) > 0 {
-			cols := make(map[string]bool, len(ref.ColumnAliases))
-			for _, c := range ref.ColumnAliases {
-				cols[c] = true
-			}
-			return cols, true
+			return collectAliasedSelectOutputColumnsSeen(ref.Subquery, ref.ColumnAliases, mgr, ctes, seenViews)
 		}
 		return collectSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)
 	}
@@ -2050,6 +2046,52 @@ func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager
 		}
 	}
 	return nil, false
+}
+
+func collectAliasedSelectOutputColumnsSeen(sel *SelectStmt, colAliases []string, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
+	if sel == nil {
+		return nil, false
+	}
+	hasStar := false
+	for _, item := range sel.Select {
+		if item.Star {
+			hasStar = true
+			break
+		}
+	}
+	if !hasStar {
+		cols := make(map[string]bool, len(sel.Select))
+		for i, item := range sel.Select {
+			if i < len(colAliases) {
+				cols[colAliases[i]] = true
+				continue
+			}
+			if item.Alias != "" {
+				cols[item.Alias] = true
+				continue
+			}
+			if ident, ok := item.Expr.(*IdentExpr); ok && len(ident.Parts) > 0 {
+				cols[ident.Parts[len(ident.Parts)-1]] = true
+				continue
+			}
+			cols[defaultExprName(item.Expr, fmt.Sprintf("col%d", i))] = true
+		}
+		return cols, true
+	}
+	baseCols, ok := collectSelectOutputColumnsSeen(sel, mgr, ctes, seenViews)
+	if !ok {
+		return nil, false
+	}
+	cols := make(map[string]bool, len(baseCols)+len(colAliases))
+	for _, c := range colAliases {
+		cols[c] = true
+	}
+	if len(colAliases) < len(baseCols) {
+		for c := range baseCols {
+			cols[c] = true
+		}
+	}
+	return cols, true
 }
 
 func collectSelectOutputColumns(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable) (map[string]bool, bool) {

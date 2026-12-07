@@ -8,8 +8,10 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -1484,6 +1486,20 @@ func pgFormatNumber(v Value, fmtStr string) (string, error) {
 	tokens := make([]numMaskToken, 0, len(fmtStr))
 
 	for i := 0; i < len(fmtStr); {
+		if fmtStr[i] == '"' {
+			i++
+			for i < len(fmtStr) && fmtStr[i] != '"' {
+				if fmtStr[i] == '\\' && i+1 < len(fmtStr) {
+					i++
+				}
+				tokens = append(tokens, numMaskToken{kind: 'L', ch: fmtStr[i]})
+				i++
+			}
+			if i < len(fmtStr) && fmtStr[i] == '"' {
+				i++
+			}
+			continue
+		}
 		rest := fmtStr[i:]
 		if hasPrefixFold(rest, "FM") {
 			fm = true
@@ -1863,10 +1879,18 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				if fmtStr[fi] == '\\' && fi+1 < len(fmtStr) {
 					fi++
 				}
-				if si < len(s) && s[si] == fmtStr[fi] {
-					si++
+				_, fsz := utf8.DecodeRuneInString(fmtStr[fi:])
+				if fsz <= 0 {
+					fsz = 1
 				}
-				fi++
+				fi += fsz
+				if si < len(s) {
+					_, ssz := utf8.DecodeRuneInString(s[si:])
+					if ssz <= 0 {
+						ssz = 1
+					}
+					si += ssz
+				}
 			}
 			if fi < len(fmtStr) && fmtStr[fi] == '"' {
 				fi++
@@ -2313,6 +2337,39 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 // 5. regexp_matches(str, pattern [, flags]) & regexp_instr(...)
 // ---------------------------------------------------------------------------
 
+var pgLongestRegexpCache struct {
+	mu sync.RWMutex
+	m  map[string]cachedRegexp
+}
+
+// compileCachedLongestRegexp compiles pat with POSIX/PostgreSQL leftmost-longest
+// match semantics (re.Longest()) before caching so shared regex objects remain
+// immutable and goroutine-safe.
+func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, error) {
+	pgLongestRegexpCache.mu.RLock()
+	entry, ok := pgLongestRegexpCache.m[pat]
+	pgLongestRegexpCache.mu.RUnlock()
+	if ok {
+		return entry.re, entry.mode, nil
+	}
+	ownedPat := strings.Clone(pat)
+	re, err := regexp.Compile(ownedPat)
+	if err != nil {
+		return nil, regexpModeAnchored, err
+	}
+	re.Longest()
+	mode := classifyRegexpMode(ownedPat)
+	pgLongestRegexpCache.mu.Lock()
+	if pgLongestRegexpCache.m == nil {
+		pgLongestRegexpCache.m = make(map[string]cachedRegexp, 32)
+	} else if len(pgLongestRegexpCache.m) >= regexpCacheMaxEntries {
+		clear(pgLongestRegexpCache.m)
+	}
+	pgLongestRegexpCache.m[ownedPat] = cachedRegexp{re: re, mode: mode}
+	pgLongestRegexpCache.mu.Unlock()
+	return re, mode, nil
+}
+
 func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPat string, global bool, err error) {
 	if len(pattern) > maxRegexpPatternBytes {
 		return "", false, fmt.Errorf("regular expression pattern length %d exceeds maximum %d bytes", len(pattern), maxRegexpPatternBytes)
@@ -2421,7 +2478,7 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 	if err != nil {
 		return Value{}, err
 	}
-	re, _, err := compileCachedRegexp(fullPat)
+	re, _, err := compileCachedLongestRegexp(fullPat)
 	if err != nil {
 		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
 	}
@@ -2611,7 +2668,7 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if err != nil {
 		return Value{}, err
 	}
-	re, reMode, err := compileCachedRegexp(fullPat)
+	re, reMode, err := compileCachedLongestRegexp(fullPat)
 	if err != nil {
 		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
 	}
