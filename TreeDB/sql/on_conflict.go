@@ -497,7 +497,11 @@ func execInsertOnConflictInTxWithTarget(
 				)
 				if colDef.Type == collections.RowColJSON {
 					if copied, ok := copyDirectJSONRowValue(assign.Value, stmt.Table, schema, initialExistingRow, rowValues[i]); ok {
-						rv = copied
+						if copied.IsNull && !colDef.Nullable {
+							rErr = fmt.Errorf("treedb/sql: column %q is NOT NULL", colDef.Name)
+						} else {
+							rv = copied
+						}
 					} else {
 						rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
 					}
