@@ -270,6 +270,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		return stats, err
 	}
 
+	baseRecords := slices.Clone(state.records)
 	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
 	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsWithMode(state.records, remap.byOldRef, state.cfg.AssetManager.Namespace, true, encrypted)
 	if err != nil {
@@ -306,6 +307,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 	}
 	durableResources := remap.stableResources
 	remap.stableResources = nil
+	state.records = baseRecords
 	newSystemRoot, rootIDs, err := c.publishColumnAssetRewriteManifestStateWithDurableClosure(state, updatedMeta, updatedIdentity, patchedRecords, durableResources, durableRequirements)
 	if err != nil {
 		if columnAssetRewritePublishFailedBeforeApply(err) {
