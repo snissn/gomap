@@ -16043,8 +16043,8 @@ func (c *Collection) insertBatchNoIndex(
 			}
 		}()
 		if err != nil {
-			if execOpts.prepared != nil && errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
-				return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
+			if execOpts.prepared != nil {
+				return nil, wrapPreparedOrderedRootLimitError(commandWALIntent, err)
 			}
 			return nil, err
 		}

@@ -26,6 +26,27 @@ var ErrPreparedInsertIneligible = errors.New("collections: prepared insert ineli
 // prepare again rather than shrinking the batch.
 var ErrPreparedInsertResourceLimit = errors.New("collections: prepared insert resource limit")
 
+// wrapPreparedOrderedRootLimitError classifies pre-WAL ordered-root
+// materialization and point-profile limit rejections as
+// ErrPreparedInsertResourceLimit. Post-WAL failures (assigned LSN, accepted
+// publication, or ambiguous commit) are never reclassified.
+func wrapPreparedOrderedRootLimitError(intent *backenddb.CommandWALIntent, err error) error {
+	if err == nil || errors.Is(err, ErrPreparedInsertResourceLimit) {
+		return err
+	}
+	if intent != nil && intent.AssignedLSN() != 0 {
+		return err
+	}
+	if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+		return err
+	}
+	if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) ||
+		errors.Is(err, backenddb.ErrPreparedRootPointProfileLimit) {
+		return fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
+	}
+	return err
+}
+
 const preparedInsertMaxRows = 16 << 10
 const preparedInsertMaxDocumentBytes = 128 << 10
 
