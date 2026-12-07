@@ -326,3 +326,92 @@ func TestTableShorthand(t *testing.T) {
 		t.Fatalf("CTE TABLE count = %d, want 2", copied)
 	}
 }
+
+func TestPGSerialPersistedHighWaterMarkAcrossDeleteAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Session 1: generate IDs 1 and 2, then delete all rows.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 1: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+
+		if _, err := db.ExecContext(ctx, "CREATE TABLE seq_del (id SERIAL PRIMARY KEY, name TEXT)"); err != nil {
+			t.Fatalf("CREATE TABLE seq_del: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "INSERT INTO seq_del (name) VALUES ('a'), ('b')"); err != nil {
+			t.Fatalf("INSERT seq_del: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM seq_del"); err != nil {
+			t.Fatalf("DELETE seq_del: %v", err)
+		}
+
+		// SHOW TABLES must hide internal sequence collection.
+		tables, err := tdbsql.ListTables(ctx, mgr)
+		if err != nil {
+			t.Fatalf("ListTables: %v", err)
+		}
+		for _, tbl := range tables {
+			if tbl.Name == "_treedb_sql_sequences" {
+				t.Fatalf("internal sequence collection leaked into ListTables")
+			}
+		}
+
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	// Session 2: reopen and verify next generated SERIAL ID is 3 (not 1).
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 2: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+
+		var nextID int64
+		if err := db.QueryRowContext(ctx, "INSERT INTO seq_del (name) VALUES ('after_delete_reopen') RETURNING id").Scan(&nextID); err != nil {
+			t.Fatalf("INSERT after delete+reopen: %v", err)
+		}
+		if nextID != 3 {
+			t.Fatalf("next SERIAL id after delete+reopen = %d, want 3", nextID)
+		}
+
+		// TRUNCATE resets persisted high-water mark as well.
+		if _, err := db.ExecContext(ctx, "TRUNCATE TABLE seq_del"); err != nil {
+			t.Fatalf("TRUNCATE seq_del: %v", err)
+		}
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	// Session 3: reopen after TRUNCATE and verify next ID starts at 1.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 3: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = db.Close()
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		var nextID int64
+		if err := db.QueryRowContext(ctx, "INSERT INTO seq_del (name) VALUES ('after_truncate_reopen') RETURNING id").Scan(&nextID); err != nil {
+			t.Fatalf("INSERT after truncate+reopen: %v", err)
+		}
+		if nextID != 1 {
+			t.Fatalf("next SERIAL id after truncate+reopen = %d, want 1", nextID)
+		}
+	}
+}

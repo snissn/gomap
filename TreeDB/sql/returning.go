@@ -30,6 +30,27 @@ func validateReturningItems(items []SelectItem) error {
 	return nil
 }
 
+func prevalidateReturningProjection(
+	meta collections.CollectionMeta,
+	tableName, dbName string,
+	items []SelectItem,
+	params []ParamValue,
+) error {
+	if err := validateReturningItems(items); err != nil {
+		return err
+	}
+	emptyTbl := buildEmptyReturningMemTable(meta, tableName, dbName)
+	for _, item := range items {
+		if item.Star {
+			continue
+		}
+		if _, err := compileMemExpr(item.Expr, emptyTbl, params); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func rowValueToQueryValue(col collections.RowColumnDef, rv collections.RowValue) query.Value {
 	if rv.IsNull {
 		return query.NullValue()
@@ -538,8 +559,11 @@ func execInsertReturning(
 		copied.Rows = valuesToLiteralExprRows(selRows)
 		stmt = &copied
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
+	}
+	if err := prevalidateReturningProjection(collections.CollectionMeta{}, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+		return nil, err
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {
@@ -557,6 +581,9 @@ func execInsertReturning(
 	}
 	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+		return nil, err
+	}
 
 	effectiveStmt := stmt
 	if len(stmt.Columns) == 0 {
@@ -596,14 +623,18 @@ func execInsertReturning(
 		if err != nil {
 			return nil, err
 		}
-		if _, err := col.InsertRowBatch(ids, rowValues); err != nil {
-			return nil, err
-		}
 		src, err := buildReturningMemTableFromRowSchema(stmt.Table, meta.Options.RowSchema, ids, rowValues, DatabaseNameFromContext(ctx), budget)
 		if err != nil {
 			return nil, err
 		}
-		return projectReturningMemTable(src, stmt.Returning, params, budget)
+		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := col.InsertRowBatch(ids, rowValues); err != nil {
+			return nil, err
+		}
+		return rows, nil
 	}
 
 	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
@@ -802,7 +833,7 @@ func execUpdateReturning(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return nil, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
@@ -818,6 +849,9 @@ func execUpdateReturning(
 	schema := meta.Options.RowSchema
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
+	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+		return nil, stats, err
+	}
 
 	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
 	if err != nil {
@@ -896,7 +930,7 @@ func execDeleteReturning(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
@@ -908,12 +942,20 @@ func execDeleteReturning(
 	if err != nil {
 		return nil, err
 	}
+	meta := col.Meta()
 	budget := newMemBudget(qOpts)
+	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+		return nil, err
+	}
 
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return nil, err
 	} else if ok {
 		pre, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, [][]byte{pointID}, qOpts, budget)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := projectReturningMemTable(pre, stmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -923,8 +965,9 @@ func execDeleteReturning(
 		}
 		if !deleted {
 			pre.rows = nil
+			return projectReturningMemTable(pre, stmt.Returning, params, budget)
 		}
-		return projectReturningMemTable(pre, stmt.Returning, params, budget)
+		return rows, nil
 	}
 
 	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
@@ -932,11 +975,15 @@ func execDeleteReturning(
 		return nil, err
 	}
 	if len(ids) == 0 {
-		emptyTbl := buildEmptyReturningMemTable(col.Meta(), stmt.Table, DatabaseNameFromContext(ctx))
+		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 
 	pre, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, ids, qOpts, budget)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := projectReturningMemTable(pre, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -954,5 +1001,5 @@ func execDeleteReturning(
 		}
 	}
 
-	return projectReturningMemTable(pre, stmt.Returning, params, budget)
+	return rows, nil
 }

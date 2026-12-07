@@ -257,3 +257,81 @@ func TestDMLReturningFailClosedTxBudgetAndCtx(t *testing.T) {
 		}
 	}
 }
+
+func TestDMLReturningCodexRound1Regressions(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE ret_guard (id SERIAL PRIMARY KEY, v INT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE ret_guard: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO ret_guard (v) VALUES (10), (20)"); err != nil {
+		t.Fatalf("INSERT seed: %v", err)
+	}
+
+	// Finding 4820326863 (P1): invalid RETURNING projection must fail BEFORE committing any mutation.
+	if _, err := db.QueryContext(ctx, "INSERT INTO ret_guard (v) VALUES (30) RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error for unsupported function in INSERT RETURNING")
+	}
+	if _, err := db.QueryContext(ctx, "UPDATE ret_guard SET v = 999 WHERE id = 1 RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error for unsupported function in UPDATE RETURNING (point)")
+	}
+	if _, err := db.QueryContext(ctx, "UPDATE ret_guard SET v = 999 WHERE v >= 10 RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error for unsupported function in UPDATE RETURNING (query)")
+	}
+	if _, err := db.QueryContext(ctx, "DELETE FROM ret_guard WHERE id = 1 RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error for unsupported function in DELETE RETURNING (point)")
+	}
+	if _, err := db.QueryContext(ctx, "DELETE FROM ret_guard WHERE v >= 10 RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error for unsupported function in DELETE RETURNING (query)")
+	}
+
+	// Verify table contents are completely untouched (rows (1,10) and (2,20)).
+	rows, err := db.QueryContext(ctx, "SELECT id, v FROM ret_guard ORDER BY id ASC")
+	if err != nil {
+		t.Fatalf("SELECT ret_guard: %v", err)
+	}
+	defer rows.Close()
+	type pair struct{ id, v int64 }
+	var got []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.id, &p.v); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		got = append(got, p)
+	}
+	if len(got) != 2 || got[0] != (pair{1, 10}) || got[1] != (pair{2, 20}) {
+		t.Fatalf("ret_guard was mutated despite invalid RETURNING: got %+v, want [{1 10} {2 20}]", got)
+	}
+
+	// Finding 4820326871 (P2): INSERT ... SELECT ... RETURNING without source alias & literal SELECT.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE dst_ret (v INT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE dst_ret: %v", err)
+	}
+	r1, err := db.QueryContext(ctx, "INSERT INTO dst_ret (v) SELECT v FROM ret_guard RETURNING v")
+	if err != nil {
+		t.Fatalf("INSERT SELECT FROM RETURNING without alias: %v", err)
+	}
+	var vals []int64
+	for r1.Next() {
+		var v int64
+		if err := r1.Scan(&v); err != nil {
+			t.Fatalf("Scan r1: %v", err)
+		}
+		vals = append(vals, v)
+	}
+	r1.Close()
+	if len(vals) != 2 || vals[0] != 10 || vals[1] != 20 {
+		t.Fatalf("INSERT SELECT FROM RETURNING got %v, want [10 20]", vals)
+	}
+
+	var litV int64
+	if err := db.QueryRowContext(ctx, "INSERT INTO dst_ret (v) SELECT 1 RETURNING v").Scan(&litV); err != nil {
+		t.Fatalf("INSERT SELECT literal RETURNING: %v", err)
+	}
+	if litV != 1 {
+		t.Fatalf("INSERT SELECT literal RETURNING got %d, want 1", litV)
+	}
+}

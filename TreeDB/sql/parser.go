@@ -304,6 +304,10 @@ func isBareAliasToken(k TokenKind) bool {
 	return isUnreservedKeyword(k)
 }
 
+func (p *parser) isBareAlias() bool {
+	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING")
+}
+
 func (p *parser) parseStatement() (Stmt, error) {
 	if p.cur.Kind == TokError {
 		return nil, fmt.Errorf("%w: %s at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
@@ -809,7 +813,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 					return nil, err
 				}
 				item.Alias = alias
-			} else if isBareAliasToken(p.cur.Kind) {
+			} else if p.isBareAlias() {
 				alias, err := p.expectIdent()
 				if err != nil {
 					return nil, err
@@ -855,7 +859,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
-		} else if isBareAliasToken(p.cur.Kind) {
+		} else if p.isBareAlias() {
 			alias, err := p.expectIdent()
 			if err != nil {
 				return nil, err
@@ -1135,7 +1139,7 @@ func (p *parser) parseUnnest() (*UnnestClause, error) {
 			return nil, err
 		}
 		alias = a
-	} else if isBareAliasToken(p.cur.Kind) {
+	} else if p.isBareAlias() {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -1206,7 +1210,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
-	} else if isBareAliasToken(p.cur.Kind) {
+	} else if p.isBareAlias() {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -1448,7 +1452,7 @@ func (p *parser) parseReturningClause() ([]SelectItem, error) {
 					return nil, err
 				}
 				item.Alias = alias
-			} else if isBareAliasToken(p.cur.Kind) {
+			} else if p.isBareAlias() {
 				alias, err := p.expectIdent()
 				if err != nil {
 					return nil, err

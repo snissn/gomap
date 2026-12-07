@@ -776,7 +776,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 
 	switch s := stmt.(type) {
 	case *InsertStmt:
-		if s.Table == reservedViewsCollection {
+		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 		}
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
@@ -815,7 +815,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
-		if s.Table == reservedViewsCollection {
+		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
 		}
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
@@ -828,7 +828,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
-		if s.Table == reservedViewsCollection {
+		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
 		}
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {

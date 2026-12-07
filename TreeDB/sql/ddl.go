@@ -17,7 +17,14 @@ import (
 	"github.com/snissn/gomap/TreeDB/query"
 )
 
-const reservedViewsCollection = "_treedb_sql_views"
+const (
+	reservedViewsCollection     = "_treedb_sql_views"
+	reservedSequencesCollection = "_treedb_sql_sequences"
+)
+
+func isReservedInternalCollection(name string) bool {
+	return name == reservedViewsCollection || name == reservedSequencesCollection
+}
 
 var alterTempSeq atomic.Uint64
 
@@ -535,7 +542,7 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
 		return err
 	}
-	if stmt.Name == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Name) {
 		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
@@ -1112,7 +1119,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP TABLE statement", ErrSyntax)
 	}
-	if stmt.Name == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Name) {
 		return fmt.Errorf("treedb/sql: cannot drop reserved collection %q", stmt.Name)
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
@@ -1185,7 +1192,7 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt == nil {
 		return fmt.Errorf("%w: nil CREATE INDEX statement", ErrSyntax)
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot create index on reserved collection %q", stmt.Table)
 	}
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
@@ -1513,7 +1520,7 @@ func ListTables(ctx context.Context, mgr *collections.CollectionManager) ([]Tabl
 
 	out := make([]TableInfo, 0, len(metas))
 	for _, meta := range metas {
-		if meta.Name == reservedViewsCollection || strings.HasPrefix(meta.Name, "__treedb_sql_alter_") {
+		if isReservedInternalCollection(meta.Name) || strings.HasPrefix(meta.Name, "__treedb_sql_alter_") {
 			continue
 		}
 		var summary collections.StorageLayoutSummary
@@ -1582,7 +1589,7 @@ func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP INDEX statement", ErrSyntax)
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot drop index on reserved collection %q", stmt.Table)
 	}
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
@@ -1640,7 +1647,7 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 	if stmt == nil {
 		return fmt.Errorf("%w: nil TRUNCATE TABLE statement", ErrSyntax)
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot truncate reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
@@ -1725,7 +1732,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if stmt == nil {
 		return fmt.Errorf("%w: nil ALTER TABLE statement", ErrSyntax)
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
 	colDef := stmt.Column
@@ -2249,7 +2256,7 @@ func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stm
 	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
 		return err
 	}
-	if stmt.Name == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Name) {
 		return fmt.Errorf("treedb/sql: view name %q is reserved", stmt.Name)
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
