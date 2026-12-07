@@ -539,6 +539,13 @@ func TestSplitSet_PublishOpenPruneFanOutAndTelemetry(t *testing.T) {
 		if !ok {
 			return fmt.Errorf("missing asset reader in %s", entry.Descriptor.SplitID)
 		}
+		if len(entry.Descriptor.Assets) == 0 {
+			return fmt.Errorf("missing asset descriptor in %s", entry.Descriptor.SplitID)
+		}
+		byKeyRd, ok := entry.AssetReader(entry.Descriptor.Assets[0].ObjectKey)
+		if !ok || byKeyRd != rd {
+			return fmt.Errorf("expected AssetReader(%q) to alias reused snapshot reader in %s", entry.Descriptor.Assets[0].ObjectKey, entry.Descriptor.SplitID)
+		}
 		buf := make([]byte, 256<<10)
 		n, err := rd.ReadAt(buf, 0)
 		if err != nil || n != len(buf) {
@@ -569,6 +576,37 @@ func TestSplitSet_PublishOpenPruneFanOutAndTelemetry(t *testing.T) {
 	ss.ResetStats()
 	if st := ss.Stats(); st != (objstore.RangeReaderStats{}) {
 		t.Fatalf("expected zero splitset stats after ResetStats, got %+v", st)
+	}
+
+	// Verify OpenBackend=true also aliases reused snapshot asset readers by ObjectKey.
+	backendCacheDir := filepath.Join(t.TempDir(), "splitset-backend-cache")
+	ssBackend, err := objstore.OpenSplitSet(ctx, backendCacheDir, fsBackend, setPrefix, objstore.SplitSetOpenOptions{
+		Concurrency: 2,
+		OpenSplits:  false,
+		OpenBackend: true,
+		OpenOptions: objstore.OpenOptions{
+			DisableDataCache: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenSplitSet(OpenBackend=true): %v", err)
+	}
+	defer func() { _ = ssBackend.Close() }()
+
+	split0, ok := ssBackend.SplitByID("split-000")
+	if !ok {
+		t.Fatalf("SplitByID(split-000) not found")
+	}
+	if err := split0.Open(ctx); err != nil {
+		t.Fatalf("split0.Open(OpenBackend=true): %v", err)
+	}
+	byPath, ok := split0.AssetReader("column_assets/logs/data.tca")
+	if !ok || byPath == nil {
+		t.Fatalf("OpenBackend: AssetReader by path failed")
+	}
+	byKey, ok := split0.AssetReader(split0.Descriptor.Assets[0].ObjectKey)
+	if !ok || byKey != byPath {
+		t.Fatalf("OpenBackend: expected AssetReader(%q) to alias reused snapshot asset reader", split0.Descriptor.Assets[0].ObjectKey)
 	}
 }
 

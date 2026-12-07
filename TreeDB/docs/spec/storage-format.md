@@ -5937,6 +5937,32 @@ alignments cannot alias or poison cached bytes:
   - Bytes `4..7`: little-endian `uint32` CRC-32C (Castagnoli) checksum over bytes `8..end`, computed via `TreeDB/internal/crc.ChecksumCastagnoli`.
   - Bytes `8..end`: raw immutable block payload bytes.
 - **Durability and corruption handling:** Writes use an atomic temporary-file rename in the block's parent directory. On read, any file that is missing, shorter than 8 bytes, has a mismatched magic header, or fails CRC-32C verification is removed best-effort and treated as a cache miss so the caller falls back cleanly to a verified remote Range fetch.
+- **Direct contiguous Range pass-through (`DisableDataCache`):** When `OpenOptions.DisableDataCache` or `RangeReaderOptions.DisableDataCache` is `true`, both `RAMCache` and `DiskCache` are disabled (suppressing default `SharedRangeBlockCache` allocation while keeping `meta.tar.zst` / split metadata cached locally) and `CachedRangeReaderAt.ReadAt` bypasses fixed `BlockSize` slicing to issue a single contiguous verified HTTP 206 `Range` GET for `[off, off+want)`. `RangeReaderStats.OriginBytesRead` records exact origin bytes fetched separately from logical `BytesRead`, and `ResetStats()` clears per-query counters across readers, handles, and split sets.
+
+### Multi-Split Coordinator Manifest (`splitset.json`)
+
+`TreeDB/objstore` coordinates `N` immutable remote splits under a shared object-storage prefix via an atomic, versioned UTF-8 JSON manifest published to `<prefix>/splitset.json` by `PublishSplitSetManifest`:
+
+- `schema_version` (`int`, required): currently `1` (`SplitSetManifestSchemaVersion`).
+- `set_id` (`string`, required): safe single-component identifier (defaults to `<YYYYMMDDTHHMMSSZ>-<sha256(splits)[:12]>`).
+- `created_at_utc` (`string`, required): RFC3339 UTC publication timestamp.
+- `total_rows` (`uint64`): total row count across all splits (auto-summed from `splits[*].row_count` when omitted).
+- `total_bytes` (`int64`): total byte size across all splits (auto-summed from `splits[*].total_bytes` when omitted; must be `>= 0`).
+- `splits` (`[]SplitDescriptor`): ordered list of immutable split descriptors, each containing:
+  - `split_id` (`string`, required): unique, safe single-component identifier (no `/` or `..`).
+  - `prefix` (`string`, optional): split sub-prefix relative to the split-set `<prefix>`.
+  - `manifest_key` (`string`, optional): safe relative path to the split's `SnapshotManifest` (for example `"manifest.json"`).
+  - `row_count` (`uint64`), `min_timestamp` (`int64`), `max_timestamp` (`int64`): split cardinality and inclusive timestamp bounds (`min_timestamp <= max_timestamp` whenever either is non-zero) used by `SplitSetHandle.PruneSplits`.
+  - `services` (`[]string`, optional) and `custom_meta` (`map[string]string`, optional): split-level pruning metadata.
+  - `total_bytes` (`int64`, `>= 0`) and `meta_bytes` (`int64`, optional, `>= 0`).
+  - `assets` (`[]RemoteObjectRef`, optional): split-scoped immutable remote assets (validated for safe relative `path`, unique `path`, valid `object_key`, `bytes >= 0`, and 64-hex `sha256`).
+
+Prefix/key resolution and split opening (`OpenSplitSet` / `SplitEntry.Open`):
+
+- **Prefix and object-key resolution:** Each split's effective object prefix is `joinPrefixKey(setPrefix, split.prefix)` (or `setPrefix` when `split.prefix` is empty). `split.manifest_key` and every `split.assets[*].object_key` resolve relative to that split prefix. When a non-empty `localCacheDir` is supplied, split metadata hydrates under `<localCacheDir>/<split_id>`.
+- **Snapshot vs. asset-only interpretation:**
+  - **Snapshot split (`manifest_key != ""` or `len(assets) == 0`):** `SplitEntry.Open` requires a non-empty `localCacheDir` and opens the split via `OpenRemoteSnapshot` (or `OpenRemoteBackend` when `SplitSetOpenOptions.OpenBackend` is `true`), defaulting `manifest_key` to `"manifest.json"` when empty. Any `split.assets` entry already mounted by the snapshot's `RemoteColumnAssets` reuses the existing `*CachedRangeReaderAt` (indexed under both its normalized `path` and `object_key`); any additional `split.assets` entries are opened via `OpenRemoteAssetReader` with the same cache / `DisableDataCache` settings.
+  - **Asset-only split (`manifest_key == ""` and `len(assets) > 0`):** `SplitEntry.Open` skips snapshot metadata hydration (no `manifest.json` fetch and no `localCacheDir` required) and opens a `*CachedRangeReaderAt` for each `split.assets` entry directly under the split prefix.
 
 ## Hybrid Cold-Remote / Hot-Local Read-Write Mode (`AllowHybridRemoteReadWrite`)
 
