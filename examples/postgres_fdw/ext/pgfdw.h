@@ -119,6 +119,7 @@ char *ipc_raw_call(const void *req, size_t req_len,
                    const unsigned char **out_body, size_t *out_len);
 uint64_t ipc_conn_generation(void);
 bool ipc_is_connected(void);
+void ipc_drop_if_peer_closed(void);
 char *ipc_point(int64_t id, bool omit_payload, int *present, int64_t *bucket,
                 void *dst, size_t cap, size_t *n);
 char *ipc_scan_open(int kind, int64_t lo, int64_t hi, uint8_t flags,

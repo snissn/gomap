@@ -485,10 +485,20 @@ static char *dial(void) {
   return NULL;
 }
 
+void ipc_drop_if_peer_closed(void) {
+  if (fd < 0 || active || rxlen > rxpos)
+    return;
+  unsigned char probe;
+  ssize_t z = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (z == 0 || (z < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+    drop();
+}
+
 char *ipc_open(const char *store, bool write, bool want_oneshot,
                bool defer_begin) {
   if (active)
     return strdup("duplicate OPEN");
+  ipc_drop_if_peer_closed();
   if (fd < 0) {
     char *e = dial();
     if (e)
@@ -1103,6 +1113,8 @@ bool ipc_is_connected(void) { return fd >= 0; }
 
 char *ipc_raw_call(const void *req, size_t req_len,
                    const unsigned char **out_body, size_t *out_len) {
+  if (!active && !col_xact_is_active())
+    ipc_drop_if_peer_closed();
   if (fd < 0) {
     char *e = dial();
     if (e)
