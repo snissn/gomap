@@ -2318,6 +2318,87 @@ func (i ColumnPartImage) DictionaryValuesAtCodes(codes map[string]int64) (map[st
 	}
 }
 
+// LowCardinalityColumnCardinalities derives the low-cardinality column
+// cardinality map from already-decoded column descriptors so range-based
+// readers can validate dictionary sections without re-reading the full image.
+func LowCardinalityColumnCardinalities(columns map[string]ColumnPartColumn) (map[string]uint32, error) {
+	lowCardinality := make(map[string]uint32)
+	for name, column := range columns {
+		if column.Definition.Type != ColumnTypeLowCardinalityCode {
+			continue
+		}
+		cardinality, err := imageColumnCardinalityForDescriptor(ColumnPartColumnDescriptor{
+			Name: name,
+			Type: column.Definition.Type,
+		}, column)
+		if err != nil {
+			return nil, err
+		}
+		if cardinality == 0 && column.Definition.Encoding == EncodingNullableInt64 {
+			continue
+		}
+		lowCardinality[name] = cardinality
+	}
+	return lowCardinality, nil
+}
+
+// DecodeDictionarySectionForModes decodes a standalone dictionary section
+// payload (supporting compressed and dense/raw encodings) without requiring a
+// full in-memory ColumnPartImage.
+func DecodeDictionarySectionForModes(section ColumnPartImageSection, payload []byte, modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
+	switch section.Encoding {
+	case 0, EncodingDictionaryDense:
+	default:
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", section.Encoding)
+	}
+	rawBytes := section.RawBytes
+	if rawBytes == 0 && section.Compression == CompressionNone {
+		rawBytes = section.Length
+	}
+	dictionaryBytes, err := sectionPayloadBytesWithKnownRawLength(section, payload, rawBytes, maxCompressedDictionarySectionRawBytes, "dictionaries")
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	switch section.Encoding {
+	case 0:
+		return decodeRawDictionarySectionForModes(dictionaryBytes, modes, lowCardinality)
+	case EncodingDictionaryDense:
+		return decodeDenseDictionarySectionForModes(dictionaryBytes, modes, lowCardinality)
+	default:
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", section.Encoding)
+	}
+}
+
+// LookupDictionarySectionValuesAtCodes resolves single dictionary codes from a
+// standalone dictionary section payload without materializing full dictionary
+// slices or reading the full ColumnPartImage.
+func LookupDictionarySectionValuesAtCodes(section ColumnPartImageSection, payload []byte, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
+	if len(codes) == 0 {
+		return nil, nil
+	}
+	switch section.Encoding {
+	case 0, EncodingDictionaryDense:
+	default:
+		return nil, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", section.Encoding)
+	}
+	rawBytes := section.RawBytes
+	if rawBytes == 0 && section.Compression == CompressionNone {
+		rawBytes = section.Length
+	}
+	dictionaryBytes, err := sectionPayloadBytesWithKnownRawLength(section, payload, rawBytes, maxCompressedDictionarySectionRawBytes, "dictionaries")
+	if err != nil {
+		return nil, err
+	}
+	switch section.Encoding {
+	case 0:
+		return lookupRawDictionarySectionValuesAtCodes(dictionaryBytes, codes, lowCardinality)
+	case EncodingDictionaryDense:
+		return lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes, codes, lowCardinality)
+	default:
+		return nil, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", section.Encoding)
+	}
+}
+
 func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
 	dec := columnPartImageDecoder{data: dictionaryBytes}
 	count, err := dec.u32()

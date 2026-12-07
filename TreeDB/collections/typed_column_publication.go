@@ -878,6 +878,37 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 			readCache = &localReadCache
 			closeReadCache = true
 		}
+		if (cache == nil || cache.PointOnly) && readCache.isRemoteRef(ref.Ref) {
+			var dictCache *typedColumnPointDictCache
+			if !c.nativeOperationLocalReads {
+				dictCache = c.ensureTypedColumnPointDictCache()
+			}
+			pointValues, handled, pointErr := typedColumnPartPointValuesFromRangeReaderWithDictCache(typedColumnAdapterOptions{
+				Fields:          fields,
+				SchemaVersion:   uint32(cfg.SchemaHash),
+				DictionaryModes: typedColumnValuesByCodeDictionaryModes(fields),
+			}, ref.Ref, readCache, physicalRow.RowIndex, selected, dst, dictCache)
+			if pointErr != nil {
+				if closeReadCache {
+					if closeErr := readCache.close(); closeErr != nil {
+						pointErr = errors.Join(pointErr, closeErr)
+					}
+				}
+				return typedColumnPartVisibleValues{}, fmt.Errorf("collections: typed-column reconstruction point decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, pointErr)
+			}
+			if handled {
+				if closeReadCache {
+					if closeErr := readCache.close(); closeErr != nil {
+						return typedColumnPartVisibleValues{}, closeErr
+					}
+				}
+				if cache != nil {
+					cache.PartLoads++
+					cache.TypedPartDecodes++
+				}
+				return typedColumnPartVisibleValues{Values: pointValues}, nil
+			}
+		}
 		raw, readErr := readCache.read(ref.Ref, nil)
 		if readErr != nil {
 			if closeReadCache {
