@@ -104,11 +104,25 @@ func Float32ToSQ4(dst []byte, src []float32) float32 {
 	return scale
 }
 
+// sq4AsymmetricMinDimsForClip is the minimum finite dimension count required to
+// run MSE-optimal clipped range selection in Float32ToSQ4Asymmetric. Shorter
+// vectors keep exact [min, max] so small unit vectors and synthetic edge cases
+// retain exact endpoint mapping.
+const sq4AsymmetricMinDimsForClip = 64
+
+var sq4AsymmetricClipSigmas = [...]float64{1.5, 2.0, 2.5, 3.2, 4.5, 6.5}
+
 // Float32ToSQ4Asymmetric encodes src into asymmetric per-vector 4-bit
 // quantized codes in dst (low nibble = even dim 2*j, high nibble = odd dim
-// 2*j+1) using all 16 levels [0..15] across [minVal, maxVal]:
+// 2*j+1) using all 16 levels [0..15] across an affine range [minVal, minVal+15*scale]:
 //
-//	x_i ≈ minVal + scale * code_i,   scale = (maxVal - minVal) / 15.0
+//	x_i ≈ minVal + scale * code_i
+//
+// For len(src) >= 64 (at least 64 finite values), Float32ToSQ4Asymmetric selects
+// an MSE-optimal clipped range via deterministic coordinate search + closed-form
+// least-squares refit (always comparing against raw [min, max] so MSE is
+// guaranteed never worse than unclipped min-max). This prevents a few heavy-tailed
+// outlier dimensions in transformer embeddings from wasting bulk precision.
 //
 // For constant vectors (maxVal == minVal, including all-zero vectors), scale is
 // 0 and all codes are 0 so minVal + 0*0 == minVal is exact. Unused high nibble
@@ -125,22 +139,34 @@ func Float32ToSQ4Asymmetric(dst []byte, src []float32) (minVal, scale float32) {
 	dst = dst[:packed]
 
 	foundFinite := false
+	hasNonFinite := false
 	var minV, maxV float32
+	var finiteCount int
+	var mean, m2 float64
+	trackStats := dims >= sq4AsymmetricMinDimsForClip
+
 	for _, v := range src {
 		f := float64(v)
 		if math.IsNaN(f) || math.IsInf(f, 0) {
+			hasNonFinite = true
 			continue
 		}
 		if !foundFinite {
 			minV, maxV = v, v
 			foundFinite = true
-			continue
+		} else {
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
 		}
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
+		if trackStats {
+			finiteCount++
+			delta := f - mean
+			mean += delta / float64(finiteCount)
+			m2 += delta * (f - mean)
 		}
 	}
 	if !foundFinite {
@@ -161,6 +187,12 @@ func Float32ToSQ4Asymmetric(dst []byte, src []float32) (minVal, scale float32) {
 		clear(dst)
 		return minV, 0
 	}
+
+	if trackStats && finiteCount >= sq4AsymmetricMinDimsForClip {
+		std := math.Sqrt(m2 / float64(finiteCount))
+		minV, scale = sq4AsymmetricSelectRange(src, minV, maxV, scale, mean, std, finiteCount, hasNonFinite)
+	}
+
 	invScale := 1.0 / float64(scale)
 	min64 := float64(minV)
 
@@ -169,13 +201,14 @@ func Float32ToSQ4Asymmetric(dst []byte, src []float32) (minVal, scale float32) {
 		if math.IsNaN(f) {
 			return 0
 		}
-		q := int(math.Round((f - min64) * invScale))
-		if q < 0 {
-			q = 0
-		} else if q > SQ4AsymmetricMaxCode {
-			q = SQ4AsymmetricMaxCode
+		u := (f - min64) * invScale
+		if u <= 0 {
+			return 0
 		}
-		return byte(q)
+		if u >= float64(SQ4AsymmetricMaxCode) {
+			return SQ4AsymmetricMaxCode
+		}
+		return byte(int(u + 0.5))
 	}
 
 	pairs := dims / 2
@@ -188,6 +221,210 @@ func Float32ToSQ4Asymmetric(dst []byte, src []float32) (minVal, scale float32) {
 		dst[pairs] = quantize(src[dims-1])
 	}
 	return minV, scale
+}
+
+func sq4AsymmetricCandidateParams(lo, hi float64) (float32, float32, bool) {
+	if hi <= lo {
+		return 0, 0, false
+	}
+	minVal := float32(lo)
+	scale := float32((hi - lo) / float64(SQ4AsymmetricMaxCode))
+	if scale <= 0 || math.IsInf(float64(scale), 0) || math.IsNaN(float64(scale)) ||
+		math.IsInf(float64(minVal), 0) || math.IsNaN(float64(minVal)) {
+		return 0, 0, false
+	}
+	return minVal, scale, true
+}
+
+func sq4AsymmetricMSE(src []float32, minVal, scale float32, hasNonFinite bool) float64 {
+	min64 := float64(minVal)
+	scale64 := float64(scale)
+	invScale := 1.0 / scale64
+	var mse float64
+	if !hasNonFinite {
+		for _, v := range src {
+			f := float64(v)
+			u := (f - min64) * invScale
+			var q float64
+			if u <= 0 {
+				q = 0
+			} else if u >= float64(SQ4AsymmetricMaxCode) {
+				q = float64(SQ4AsymmetricMaxCode)
+			} else {
+				q = float64(int(u + 0.5))
+			}
+			d := f - (min64 + scale64*q)
+			mse += d * d
+		}
+		return mse
+	}
+	for _, v := range src {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		u := (f - min64) * invScale
+		var q float64
+		if u <= 0 {
+			q = 0
+		} else if u >= float64(SQ4AsymmetricMaxCode) {
+			q = float64(SQ4AsymmetricMaxCode)
+		} else {
+			q = float64(int(u + 0.5))
+		}
+		d := f - (min64 + scale64*q)
+		mse += d * d
+	}
+	return mse
+}
+
+func sq4AsymmetricALSRefit(src []float32, curMin, curScale float32, finiteCount int, hasNonFinite bool) (float32, float32, bool) {
+	if curScale <= 0 || finiteCount < 2 {
+		return 0, 0, false
+	}
+	min64 := float64(curMin)
+	invScale := 1.0 / float64(curScale)
+	var sy, sq, sqq, syq float64
+	if !hasNonFinite {
+		for _, v := range src {
+			y := float64(v) - min64
+			u := y * invScale
+			var q float64
+			if u <= 0 {
+				q = 0
+			} else if u >= float64(SQ4AsymmetricMaxCode) {
+				q = float64(SQ4AsymmetricMaxCode)
+			} else {
+				q = float64(int(u + 0.5))
+			}
+			sy += y
+			sq += q
+			sqq += q * q
+			syq += y * q
+		}
+	} else {
+		for _, v := range src {
+			f := float64(v)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				continue
+			}
+			y := f - min64
+			u := y * invScale
+			var q float64
+			if u <= 0 {
+				q = 0
+			} else if u >= float64(SQ4AsymmetricMaxCode) {
+				q = float64(SQ4AsymmetricMaxCode)
+			} else {
+				q = float64(int(u + 0.5))
+			}
+			sy += y
+			sq += q
+			sqq += q * q
+			syq += y * q
+		}
+	}
+	n := float64(finiteCount)
+	denom := n*sqq - sq*sq
+	if denom <= 0 || math.IsNaN(denom) || math.IsInf(denom, 0) {
+		return 0, 0, false
+	}
+	s64 := (n*syq - sy*sq) / denom
+	if s64 <= 0 || math.IsNaN(s64) || math.IsInf(s64, 0) {
+		return 0, 0, false
+	}
+	m64 := min64 + (sy-s64*sq)/n
+	if math.IsNaN(m64) || math.IsInf(m64, 0) {
+		return 0, 0, false
+	}
+	newMin := float32(m64)
+	newScale := float32(s64)
+	if newScale <= 0 || math.IsInf(float64(newScale), 0) || math.IsNaN(float64(newScale)) ||
+		math.IsInf(float64(newMin), 0) || math.IsNaN(float64(newMin)) {
+		return 0, 0, false
+	}
+	return newMin, newScale, true
+}
+
+func sq4AsymmetricSelectRange(src []float32, minV, maxV, rawScale float32, mean, std float64, finiteCount int, hasNonFinite bool) (float32, float32) {
+	bestMin, bestScale := minV, rawScale
+	bestMSE := sq4AsymmetricMSE(src, bestMin, bestScale, hasNonFinite)
+	if bestMSE == 0 || math.IsNaN(bestMSE) || math.IsInf(bestMSE, 0) || std <= 0 || math.IsNaN(std) || math.IsInf(std, 0) {
+		return bestMin, bestScale
+	}
+
+	min64, max64 := float64(minV), float64(maxV)
+	bestLo, bestHi := min64, max64
+
+	tryRange := func(lo, hi float64) {
+		candMin, candScale, ok := sq4AsymmetricCandidateParams(lo, hi)
+		if !ok || (candMin == bestMin && candScale == bestScale) {
+			return
+		}
+		mse := sq4AsymmetricMSE(src, candMin, candScale, hasNonFinite)
+		if mse < bestMSE {
+			bestMSE = mse
+			bestMin = candMin
+			bestScale = candScale
+			bestLo = lo
+			bestHi = hi
+		}
+	}
+
+	// Pass 1: uniform midpoint-optimal shrink + symmetric mean +/- k*std candidates.
+	span := max64 - min64
+	tryRange(min64+span/32.0, max64-span/32.0)
+	for _, k := range sq4AsymmetricClipSigmas {
+		lo := mean - k*std
+		if lo < min64 {
+			lo = min64
+		}
+		hi := mean + k*std
+		if hi > max64 {
+			hi = max64
+		}
+		tryRange(lo, hi)
+	}
+
+	// Pass 2: 1-sided coordinate search on upper bound (holding lo fixed), then
+	// on lower bound (holding hi fixed) to handle asymmetric / one-sided outliers.
+	fixedLo := bestLo
+	for _, k := range sq4AsymmetricClipSigmas {
+		hi := mean + k*std
+		if hi > max64 {
+			hi = max64
+		}
+		tryRange(fixedLo, hi)
+	}
+	tryRange(fixedLo, max64)
+
+	fixedHi := bestHi
+	for _, k := range sq4AsymmetricClipSigmas {
+		lo := mean - k*std
+		if lo < min64 {
+			lo = min64
+		}
+		tryRange(lo, fixedHi)
+	}
+	tryRange(min64, fixedHi)
+
+	// Pass 3: 2 iterations of closed-form alternating least-squares refit.
+	for iter := 0; iter < 2; iter++ {
+		candMin, candScale, ok := sq4AsymmetricALSRefit(src, bestMin, bestScale, finiteCount, hasNonFinite)
+		if !ok || (candMin == bestMin && candScale == bestScale) {
+			break
+		}
+		mse := sq4AsymmetricMSE(src, candMin, candScale, hasNonFinite)
+		if mse < bestMSE {
+			bestMSE = mse
+			bestMin = candMin
+			bestScale = candScale
+		} else {
+			break
+		}
+	}
+
+	return bestMin, bestScale
 }
 
 // DotSQ4AsymmetricFloat32 computes the exact FP64 dot product

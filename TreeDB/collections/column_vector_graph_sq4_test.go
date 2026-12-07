@@ -651,3 +651,102 @@ func TestSQ4AsymmetricSkewedPositiveVectorsRecall(t *testing.T) {
 		})
 	}
 }
+
+func TestSQ4AsymmetricHeavyTailed768DRecall(t *testing.T) {
+	const (
+		dims = 768
+		rows = 240
+		topK = 10
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{Name: "q_sq4", Codec: QuantizedVectorCodecSQ4, Version: 1},
+	}
+
+	// Simulate real transformer embeddings (Cohere/OpenAI 768D): unit-normalized
+	// clustered vectors with 4 heavy-tailed "rogue" outlier dimensions at +-0.35
+	// while ~99% of dimensions lie in [-0.10, +0.10].
+	docs, queries := makeMetricParityDataset(dims, rows, false)
+	outlierDims := [4]int{0, 17, 142, 511}
+	outlierVals := [4]float32{0.38, -0.35, 0.25, -0.22}
+	injectOutliers := func(src []float32, seed int) []float32 {
+		v := append([]float32(nil), src...)
+		// Normalize bulk first so outlier magnitude relative to bulk matches real 768D embeddings.
+		var sum float64
+		for _, x := range v {
+			sum += float64(x) * float64(x)
+		}
+		if sum > 0 {
+			inv := float32(1.0 / math.Sqrt(sum))
+			for j := range v {
+				v[j] *= inv
+			}
+		}
+		for k, dim := range outlierDims {
+			jitter := float32(0.95 + 0.10*float64((seed*31+k*17)%100)/100.0)
+			v[dim] = outlierVals[k] * jitter
+		}
+		sum = 0
+		for _, x := range v {
+			sum += float64(x) * float64(x)
+		}
+		if sum > 0 {
+			inv := float32(1.0 / math.Sqrt(sum))
+			for j := range v {
+				v[j] *= inv
+			}
+		}
+		return v
+	}
+	for i := range docs {
+		docs[i].vector = injectOutliers(docs[i].vector, i+1)
+	}
+	for i := range queries {
+		queries[i] = injectOutliers(queries[i], rows+i+1)
+	}
+
+	dir := t.TempDir()
+	db, col, def := openHalfPrecisionTestCollection6501(t, dir, VectorMetricCosine, dims, qDefs, docs, false)
+	defer func() { _ = db.Close() }()
+
+	var recallOnly, recallRerank float64
+	var buf VectorIndexSearchBuffer
+	for qi, q := range queries {
+		gt := groundTruthTopK(VectorMetricCosine, docs, q, topK, "")
+		respOnly, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:          def.Name,
+			Query:              q,
+			TopK:               topK,
+			EfSearch:           128,
+			QueryMode:          VectorIndexQueryModeQuantizedOnly,
+			QuantizedIndexName: "q_sq4",
+		}, &buf)
+		if err != nil {
+			t.Fatalf("heavy-tailed 768D quantized_only q=%d: %v", qi, err)
+		}
+		recallOnly += recallAtK(respOnly.Results, gt)
+
+		respRerank, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:                 def.Name,
+			Query:                     q,
+			TopK:                      topK,
+			EfSearch:                  128,
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        "q_sq4",
+			QuantizedRerankCandidates: 40,
+		}, &buf)
+		if err != nil {
+			t.Fatalf("heavy-tailed 768D quantized_rerank q=%d: %v", qi, err)
+		}
+		recallRerank += recallAtK(respRerank.Results, gt)
+	}
+
+	avgOnly := recallOnly / float64(len(queries))
+	avgRerank := recallRerank / float64(len(queries))
+	t.Logf("heavy-tailed 768D cosine sq4 Recall@%d: q_only=%.4f rerank40=%.4f", topK, avgOnly, avgRerank)
+	if avgOnly < 0.75 {
+		t.Fatalf("heavy-tailed 768D q_only Recall@%d = %.4f < 0.75", topK, avgOnly)
+	}
+	if avgRerank < 0.92 {
+		t.Fatalf("heavy-tailed 768D rerank40 Recall@%d = %.4f < 0.92", topK, avgRerank)
+	}
+}
