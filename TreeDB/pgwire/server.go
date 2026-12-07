@@ -1486,39 +1486,41 @@ func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
 	case *tdbsql.InsertStmt:
 		return s.Select == nil && len(s.Rows) == 1
 	case *tdbsql.UpdateStmt:
-		return c.whereMatchesSinglePK(s.Table, s.Where)
+		pkCol := c.uniquePKCol(s.Table)
+		for _, a := range s.Assignments {
+			if a.Column == "_id" || (pkCol != "" && a.Column == pkCol) {
+				return false
+			}
+		}
+		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
 	case *tdbsql.DeleteStmt:
-		return c.whereMatchesSinglePK(s.Table, s.Where)
+		return c.whereMatchesBarePK(s.Table, c.uniquePKCol(s.Table), s.Where)
 	default:
 		return false
 	}
 }
 
-func (c *connHandler) whereMatchesSinglePK(table string, where tdbsql.Expr) bool {
-	if where == nil || table == "" {
-		return false
-	}
+func (c *connHandler) uniquePKCol(table string) string {
 	pkCol := "_id"
 	if schema := c.lookupRowSchema(table); schema != nil && schema.OrderedPrimaryKeyIDs {
 		for _, col := range schema.Columns {
 			if col.PrimaryKey {
-				pkCol = col.Name
-				break
+				return col.Name
 			}
 		}
 	}
-	return exprGuaranteesPKPointEq(where, pkCol, table)
+	return pkCol
 }
 
-func exprGuaranteesPKPointEq(expr tdbsql.Expr, pkCol, table string) bool {
-	bin, ok := expr.(*tdbsql.BinaryExpr)
-	if !ok {
+// whereMatchesBarePK reports whether where is a bare primary-key equality
+// predicate (pk = literal/param) with no conjunctive AND/OR clauses, matching
+// TreeDB/sql's atomic single-row point-update/delete fast path.
+func (c *connHandler) whereMatchesBarePK(table, pkCol string, where tdbsql.Expr) bool {
+	if where == nil || table == "" {
 		return false
 	}
-	if bin.Op == query.OpAnd {
-		return exprGuaranteesPKPointEq(bin.Left, pkCol, table) || exprGuaranteesPKPointEq(bin.Right, pkCol, table)
-	}
-	if bin.Op != query.OpEq {
+	bin, ok := where.(*tdbsql.BinaryExpr)
+	if !ok || bin.Op != query.OpEq {
 		return false
 	}
 	isPKCol := func(e tdbsql.Expr) bool {

@@ -3320,4 +3320,20 @@ func TestPGWire_NextMsgIsSyncAndAutocommitFastPath(t *testing.T) {
 	if h.isSingleRowAtomicDML(astUnordered) {
 		t.Fatalf("expected isSingleRowAtomicDML == false when OrderedPrimaryKeyIDs == false")
 	}
+	// Conjunctive conditional point updates (WHERE id = $1 AND val = $2) and
+	// PK-mutating updates must retain implicit MVCC transaction wrapping.
+	astConj, err := tdbsql.Parse(`UPDATE ac_u SET val = $1 WHERE id = $2 AND val = $3`)
+	if err != nil {
+		t.Fatalf("parse conjunctive UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astConj) {
+		t.Fatalf("expected isSingleRowAtomicDML == false for conjunctive WHERE predicate")
+	}
+	astMutPK, err := tdbsql.Parse(`UPDATE ac_u SET id = $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatalf("parse PK-mutating UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astMutPK) {
+		t.Fatalf("expected isSingleRowAtomicDML == false for PK-mutating UPDATE")
+	}
 }
