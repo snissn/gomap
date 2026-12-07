@@ -83,8 +83,9 @@ type Connector struct {
 	statsMu     sync.Mutex
 	updateStats UpdateStats
 
-	colCacheMu sync.Mutex
-	colCache   map[string]*cachedCollectionHandle
+	colCacheMu     sync.Mutex
+	colCache       map[string]*cachedCollectionHandle
+	colCacheClosed bool
 }
 
 type cachedCollectionHandle struct {
@@ -99,7 +100,10 @@ func (c *Connector) acquireCollection(name string) (*collections.Collection, *ca
 		return nil, nil, errors.New("treedb/sql: nil CollectionManager")
 	}
 	c.colCacheMu.Lock()
-	entry := c.colCache[name]
+	var entry *cachedCollectionHandle
+	if !c.colCacheClosed {
+		entry = c.colCache[name]
+	}
 	if entry != nil && !entry.retired {
 		entry.refs++
 		c.colCacheMu.Unlock()
@@ -137,6 +141,14 @@ func (c *Connector) acquireCollection(name string) (*collections.Collection, *ca
 	}
 	var closeOld *collections.Collection
 	c.colCacheMu.Lock()
+	if c.colCacheClosed {
+		// Connector.Close() already drained the cache; do not re-populate it.
+		// Mark newEntry retired so releaseCollectionHandle closes its prepared
+		// search cache as soon as this in-flight call finishes.
+		newEntry.retired = true
+		c.colCacheMu.Unlock()
+		return col, newEntry, nil
+	}
 	if c.colCache == nil {
 		c.colCache = make(map[string]*cachedCollectionHandle)
 	}
@@ -195,6 +207,7 @@ func (c *Connector) closeCollectionCache() {
 	}
 	var toClose []*collections.Collection
 	c.colCacheMu.Lock()
+	c.colCacheClosed = true
 	for name, entry := range c.colCache {
 		delete(c.colCache, name)
 		if entry != nil {
@@ -699,6 +712,7 @@ func (c *sqlConn) dropTempTables(ctx context.Context) error {
 	for _, item := range tracked {
 		err := execDropOwnedTempTable(ctx, c.connector.mgr, item.name, item.token)
 		if err == nil || errors.Is(err, collections.ErrCollectionNotFound) {
+			c.connector.invalidateCollection(item.name)
 			c.tempMu.Lock()
 			if c.tempTables[item.name] == item.token {
 				delete(c.tempTables, item.name)
