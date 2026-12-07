@@ -186,4 +186,97 @@ func TestQueryStreamAndIndexedOrderByPKLimitEarlyStop(t *testing.T) {
 	if pkStreamed != 128 {
 		t.Fatalf("pkStreamed = %d, want 128", pkStreamed)
 	}
+
+	// 4. Shadowed PostProject alias (-id AS _id) and PreProject alias (-id AS id)
+	// must NOT treat ORDER BY as satisfied by physical _id ascending order.
+	negID := query.Neg(query.Field("id"))
+	shadowPostPlan := query.QueryPlan{
+		PostProject: []query.NamedExpr{
+			{Name: "_id", Expr: negID},
+			{Name: "id", Expr: query.Field("id")},
+		},
+		Filter:  query.Eq(query.Field("bucket"), query.Lit(query.Int64Value(0))),
+		OrderBy: []query.OrderBySpec{{Field: "_id", Desc: false}},
+		Limit:   3,
+	}
+	cpShadowPost, err := query.Compile(col, mgr, shadowPostPlan, query.QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile shadowed PostProject: %v", err)
+	}
+	resShadowPost, err := cpShadowPost.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute shadowed PostProject: %v", err)
+	}
+	if len(resShadowPost.Rows) != 3 || resShadowPost.Rows[0].Values[0].I64 != -398 || resShadowPost.Rows[1].Values[0].I64 != -396 || resShadowPost.Rows[2].Values[0].I64 != -394 {
+		t.Fatalf("shadowed PostProject rows = %+v, want [-398, -396, -394]", resShadowPost.Rows)
+	}
+
+	shadowPrePlan := query.QueryPlan{
+		PreProject: []query.NamedExpr{
+			{Name: "id", Expr: negID},
+		},
+		PostProject: []query.NamedExpr{
+			{Name: "id", Expr: query.Field("id")},
+		},
+		Filter:  query.Eq(query.Field("bucket"), query.Lit(query.Int64Value(0))),
+		OrderBy: []query.OrderBySpec{{Expr: query.Field("id"), Desc: false}},
+		Limit:   3,
+	}
+	cpShadowPre, err := query.Compile(col, mgr, shadowPrePlan, query.QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile shadowed PreProject: %v", err)
+	}
+	resShadowPre, err := cpShadowPre.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute shadowed PreProject: %v", err)
+	}
+	if len(resShadowPre.Rows) != 3 || resShadowPre.Rows[0].Values[0].I64 != -398 || resShadowPre.Rows[1].Values[0].I64 != -396 || resShadowPre.Rows[2].Values[0].I64 != -394 {
+		t.Fatalf("shadowed PreProject rows = %+v, want [-398, -396, -394]", resShadowPre.Rows)
+	}
+
+	// 5. Under NullSemanticsMongo, document field _id may differ from physical ID
+	// order and must NOT trigger physical _id early-stop.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "mongo_items",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineDocument,
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection mongo_items: %v", err)
+	}
+	mongoCol, err := mgr.OpenCollection("mongo_items")
+	if err != nil {
+		t.Fatalf("OpenCollection mongo_items: %v", err)
+	}
+	if _, err := mongoCol.CreateIndex(collections.IndexDefinition{
+		Name:      "idx_bucket",
+		Field:     "bucket",
+		ValueType: collections.IndexValueBSONOrderedV2,
+	}); err != nil {
+		t.Fatalf("CreateIndex mongo_items: %v", err)
+	}
+	if _, err := mongoCol.InsertBatch(
+		[][]byte{[]byte("a"), []byte("b")},
+		[][]byte{[]byte(`{"_id":2,"bucket":0}`), []byte(`{"_id":1,"bucket":0}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch mongo_items: %v", err)
+	}
+	mongoPlan := query.QueryPlan{
+		PostProject: []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		Filter:      query.Eq(query.Field("bucket"), query.Lit(query.Int64Value(0))),
+		OrderBy:     []query.OrderBySpec{{Field: "_id", Desc: false}},
+		Limit:       1,
+	}
+	cpMongo, err := query.Compile(mongoCol, mgr, mongoPlan, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+	if err != nil {
+		t.Fatalf("Compile mongo_items: %v", err)
+	}
+	resMongo, err := cpMongo.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute mongo_items: %v", err)
+	}
+	if len(resMongo.Rows) != 1 || resMongo.Rows[0].Values[0].I64 != 1 {
+		t.Fatalf("mongo_items ORDER BY _id ASC LIMIT 1 = %+v, want [_id=1]", resMongo.Rows)
+	}
 }

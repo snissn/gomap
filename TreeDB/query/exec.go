@@ -1898,31 +1898,36 @@ func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *Exec
 
 // --- Route 5: Indexed Row Scan ---
 
-// orderByMatchesPrimaryKeyAsc reports whether cp.plan.OrderBy is either empty
-// or a single ascending sort on _id / the collection's declared RowSchema
-// PrimaryKey column (when OrderedPrimaryKeyIDs is true). Because
-// QueryRowsWithIndexes returns rows ordered by ascending _id bytes, this order
-// is already satisfied with zero in-memory sorting.
+// orderByMatchesPrimaryKeyAsc reports whether cp.orderBy is either empty
+// or a single ascending sort on the resolved physical _id (outside
+// NullSemanticsMongo) or the collection's declared RowSchema PrimaryKey column
+// (when OrderedPrimaryKeyIDs is true and unshadowed by PreProject/PostProject
+// aliases). Because QueryRowsWithIndexes returns rows ordered by ascending _id
+// bytes, this order is already satisfied with zero in-memory sorting.
 func (cp *CompiledPlan) orderByMatchesPrimaryKeyAsc() bool {
-	if len(cp.plan.OrderBy) == 0 {
+	if len(cp.orderBy) == 0 {
 		return true
 	}
-	if len(cp.plan.OrderBy) != 1 {
+	if len(cp.orderBy) != 1 || cp.hasGroupBy {
 		return false
 	}
-	ob := cp.plan.OrderBy[0]
-	if ob.Desc {
+	ob := cp.orderBy[0]
+	if ob.desc || ob.expr == nil || ob.expr.kind != ExprFieldRef || len(ob.expr.subPath) != 0 {
 		return false
 	}
-	field := ob.Field
-	if field == "" && ob.Expr != nil && ob.Expr.Kind == ExprFieldRef {
-		field = ob.Expr.Path
+	if ob.expr.slotIdx == specialSlotID {
+		return cp.opts.NullSemantics != NullSemanticsMongo
 	}
-	if field == "" {
+	if ob.expr.slotIdx < 0 || ob.expr.slotIdx >= len(cp.projectedFields) {
 		return false
 	}
-	if field == "_id" {
-		return true
+	for _, pp := range cp.preProject {
+		if pp.slotIdx == ob.expr.slotIdx {
+			return false
+		}
+	}
+	if ob.expr.slotIdx == cp.unnestAliasIdx || ob.expr.slotIdx == cp.unnestIndexIdx || ob.expr.slotIdx == cp.lookupAsIdx {
+		return false
 	}
 	if cp.col == nil {
 		return false
@@ -1931,6 +1936,7 @@ func (cp *CompiledPlan) orderByMatchesPrimaryKeyAsc() bool {
 	if schema == nil || !schema.OrderedPrimaryKeyIDs {
 		return false
 	}
+	field := cp.projectedFields[ob.expr.slotIdx]
 	for _, col := range schema.Columns {
 		if col.PrimaryKey && col.Name == field {
 			return true
