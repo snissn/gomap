@@ -2685,6 +2685,17 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 	}
 	switch x := e.(type) {
 	case *tdbsql.BinaryExpr:
+		if x.Op == query.OpConcat {
+			if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = OIDText
+			}
+			if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = OIDText
+			}
+			collectExprParamOIDs(x.Left, scope, out)
+			collectExprParamOIDs(x.Right, scope, out)
+			return
+		}
 		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
 			if oid := inferParamExprOID(x.Left, scope); oid != 0 {
 				out[pe.Index] = oid

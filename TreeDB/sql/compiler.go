@@ -1551,6 +1551,13 @@ func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.E
 	if isComparisonBinaryOp(op) && isFixedCharCastExpr(leftAST) && isFixedCharCastExpr(rightAST) {
 		l = trimTrailingSpacesExpr(l)
 		r = trimTrailingSpacesExpr(r)
+	} else if op == query.OpConcat {
+		if isFixedCharCastExpr(leftAST) {
+			l = trimTrailingSpacesExpr(l)
+		}
+		if isFixedCharCastExpr(rightAST) {
+			r = trimTrailingSpacesExpr(r)
+		}
 	}
 	return query.Bin(op, l, r)
 }
