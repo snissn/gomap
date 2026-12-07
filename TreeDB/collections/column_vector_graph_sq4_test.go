@@ -568,3 +568,86 @@ func BenchmarkSQ4L2HNSWSearch(b *testing.B) {
 		}
 	}
 }
+
+func TestSQ4AsymmetricSkewedPositiveVectorsRecall(t *testing.T) {
+	const (
+		dims = 128
+		rows = 240
+		topK = 10
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{Name: "q_sq4", Codec: QuantizedVectorCodecSQ4, Version: 1},
+	}
+
+	// Build positive-shifted / asymmetric vectors where values lie mostly on
+	// the positive half-axis (mean +1.5, std ~1) so symmetric SQ4 wastes half
+	// its quantization levels while asymmetric [min, max] uses all 16 levels.
+	makeSkewed := func() ([]metricParityDoc, [][]float32) {
+		docs, queries := makeMetricParityDataset(dims, rows, false)
+		for i := range docs {
+			v := append([]float32(nil), docs[i].vector...)
+			for j := range v {
+				v[j] += 1.5
+			}
+			docs[i].vector = v
+		}
+		for i := range queries {
+			q := append([]float32(nil), queries[i]...)
+			for j := range q {
+				q[j] += 1.5
+			}
+			queries[i] = q
+		}
+		return docs, queries
+	}
+
+	for _, metric := range []VectorMetric{VectorMetricCosine, VectorMetricInnerProduct, VectorMetricL2} {
+		t.Run(metric.String(), func(t *testing.T) {
+			docs, queries := makeSkewed()
+			dir := t.TempDir()
+			db, col, def := openHalfPrecisionTestCollection6501(t, dir, metric, dims, qDefs, docs, false)
+			defer func() { _ = db.Close() }()
+
+			var recallOnly, recallRerank float64
+			var buf VectorIndexSearchBuffer
+			for qi, q := range queries {
+				gt := groundTruthTopK(metric, docs, q, topK, "")
+				respOnly, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+					IndexName:          def.Name,
+					Query:              q,
+					TopK:               topK,
+					EfSearch:           128,
+					QueryMode:          VectorIndexQueryModeQuantizedOnly,
+					QuantizedIndexName: "q_sq4",
+				}, &buf)
+				if err != nil {
+					t.Fatalf("skewed %s quantized_only q=%d: %v", metric, qi, err)
+				}
+				recallOnly += recallAtK(respOnly.Results, gt)
+
+				respRerank, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+					IndexName:                 def.Name,
+					Query:                     q,
+					TopK:                      topK,
+					EfSearch:                  128,
+					QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+					QuantizedIndexName:        "q_sq4",
+					QuantizedRerankCandidates: 48,
+				}, &buf)
+				if err != nil {
+					t.Fatalf("skewed %s quantized_rerank q=%d: %v", metric, qi, err)
+				}
+				recallRerank += recallAtK(respRerank.Results, gt)
+			}
+			avgOnly := recallOnly / float64(len(queries))
+			avgRerank := recallRerank / float64(len(queries))
+			t.Logf("skewed metric=%-13s asymmetric sq4 Recall@%d: q_only=%.4f rerank=%.4f", metric, topK, avgOnly, avgRerank)
+			if avgOnly < 0.85 {
+				t.Fatalf("skewed %s q_only Recall@%d = %.4f < 0.85", metric, topK, avgOnly)
+			}
+			if avgRerank < 0.96 {
+				t.Fatalf("skewed %s rerank Recall@%d = %.4f < 0.96", metric, topK, avgRerank)
+			}
+		})
+	}
+}

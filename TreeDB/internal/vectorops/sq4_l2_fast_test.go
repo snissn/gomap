@@ -292,3 +292,145 @@ func BenchmarkL2SquaredSQ4Float32Fast(b *testing.B) {
 		})
 	}
 }
+
+func TestL2SquaredSQ4AsymmetricFloat32FastParityAcrossLengths(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewSource(7001))
+	lengths := []int{1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 63, 64, 65, 127, 128, 384, 768, 1536}
+	for _, dims := range lengths {
+		query := make([]float32, dims)
+		for i := range query {
+			query[i] = float32(rng.NormFloat64()*2.0 + 3.0)
+		}
+		var codes [4][]byte
+		var mins, scales [4]float64
+		for r := 0; r < 4; r++ {
+			vec := make([]float32, dims)
+			shift := float64(r-1) * 4.5
+			for i := range vec {
+				vec[i] = float32(rng.NormFloat64() + shift)
+			}
+			codes[r] = make([]byte, SQ4PackedBytes(dims))
+			m, s := Float32ToSQ4Asymmetric(codes[r], vec)
+			mins[r], scales[r] = float64(m), float64(s)
+		}
+
+		for r := 0; r < 4; r++ {
+			want := L2SquaredSQ4AsymmetricFloat32(codes[r], dims, mins[r], scales[r], query)
+			got := L2SquaredSQ4AsymmetricFloat32Fast(codes[r], dims, mins[r], scales[r], query)
+			tol := math.Max(1e-5*math.Abs(want), 1e-6)
+			if math.Abs(got-want) > tol {
+				t.Fatalf("dims=%d row=%d Fast=%g want=%g diff=%g tol=%g", dims, r, got, want, math.Abs(got-want), tol)
+			}
+		}
+
+		wantB4 := L2SquaredSQ4AsymmetricFloat32Batch4(codes[0], codes[1], codes[2], codes[3], dims, mins[0], mins[1], mins[2], mins[3], scales[0], scales[1], scales[2], scales[3], query)
+		gotB4 := L2SquaredSQ4AsymmetricFloat32Batch4Fast(codes[0], codes[1], codes[2], codes[3], dims, mins[0], mins[1], mins[2], mins[3], scales[0], scales[1], scales[2], scales[3], query)
+		for r := 0; r < 4; r++ {
+			tol := math.Max(1e-5*math.Abs(wantB4[r]), 1e-6)
+			if math.Abs(gotB4[r]-wantB4[r]) > tol {
+				t.Fatalf("dims=%d row=%d Batch4Fast=%g want=%g diff=%g tol=%g", dims, r, gotB4[r], wantB4[r], math.Abs(gotB4[r]-wantB4[r]), tol)
+			}
+		}
+	}
+}
+
+func TestL2SquaredSQ4AsymmetricFloat32FastExtremeFallbackAndZeroAllocs(t *testing.T) {
+	const dims = 768
+	rng := rand.New(rand.NewSource(7002))
+	query := make([]float32, dims)
+	for i := range query {
+		query[i] = float32(rng.NormFloat64())
+	}
+	var codes [4][]byte
+	var mins, scales [4]float64
+	for r := 0; r < 4; r++ {
+		vec := make([]float32, dims)
+		for i := range vec {
+			vec[i] = float32(rng.NormFloat64() + 5.0)
+		}
+		codes[r] = make([]byte, SQ4PackedBytes(dims))
+		m, s := Float32ToSQ4Asymmetric(codes[r], vec)
+		mins[r], scales[r] = float64(m), float64(s)
+	}
+
+	// Extreme min/scale values must fall back cleanly to exact FP64.
+	for _, tc := range []struct {
+		name      string
+		min, scal float64
+	}{
+		{"huge_scale", 0, 1e25},
+		{"huge_min", 1e25, 1.0},
+		{"tiny_scale", 0, 1e-25},
+		{"zero_exact", 0, 0},
+	} {
+		want := L2SquaredSQ4AsymmetricFloat32(codes[0], dims, tc.min, tc.scal, query)
+		got := L2SquaredSQ4AsymmetricFloat32Fast(codes[0], dims, tc.min, tc.scal, query)
+		if math.IsNaN(got) || math.IsInf(got, 0) != math.IsInf(want, 0) {
+			t.Fatalf("%s: got=%g want=%g", tc.name, got, want)
+		}
+		if !math.IsInf(want, 0) && math.Abs(got-want) > math.Max(1e-5*math.Abs(want), 1e-12) {
+			t.Fatalf("%s: got=%g want=%g", tc.name, got, want)
+		}
+	}
+
+	var sink float64
+	if allocs := testing.AllocsPerRun(200, func() {
+		sink += L2SquaredSQ4AsymmetricFloat32Fast(codes[0], dims, mins[0], scales[0], query)
+	}); allocs != 0 {
+		t.Fatalf("L2SquaredSQ4AsymmetricFloat32Fast allocs/op=%v want 0", allocs)
+	}
+	var sink4 [4]float64
+	if allocs := testing.AllocsPerRun(200, func() {
+		sink4 = L2SquaredSQ4AsymmetricFloat32Batch4Fast(codes[0], codes[1], codes[2], codes[3], dims, mins[0], mins[1], mins[2], mins[3], scales[0], scales[1], scales[2], scales[3], query)
+	}); allocs != 0 {
+		t.Fatalf("L2SquaredSQ4AsymmetricFloat32Batch4Fast allocs/op=%v want 0", allocs)
+	}
+	_ = sink
+	_ = sink4
+}
+
+func BenchmarkL2SquaredSQ4AsymmetricFloat32Fast(b *testing.B) {
+	rng := rand.New(rand.NewSource(7003))
+	for _, dims := range []int{128, 768, 1536} {
+		query := make([]float32, dims)
+		for i := range query {
+			query[i] = float32(rng.NormFloat64() + 2.0)
+		}
+		var codes [4][]byte
+		var mins, scales [4]float64
+		for r := 0; r < 4; r++ {
+			vec := make([]float32, dims)
+			for i := range vec {
+				vec[i] = float32(rng.NormFloat64() + 2.0)
+			}
+			codes[r] = make([]byte, SQ4PackedBytes(dims))
+			m, s := Float32ToSQ4Asymmetric(codes[r], vec)
+			mins[r], scales[r] = float64(m), float64(s)
+		}
+		b.Run(fmt.Sprintf("dims=%d/SingleFast", dims), func(b *testing.B) {
+			var sink float64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				sink += L2SquaredSQ4AsymmetricFloat32Fast(codes[0], dims, mins[0], scales[0], query)
+			}
+			if sink == math.MaxFloat64 {
+				b.Fatal(sink)
+			}
+		})
+		b.Run(fmt.Sprintf("dims=%d/Batch4Fast", dims), func(b *testing.B) {
+			var sink float64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res := L2SquaredSQ4AsymmetricFloat32Batch4Fast(codes[0], codes[1], codes[2], codes[3], dims, mins[0], mins[1], mins[2], mins[3], scales[0], scales[1], scales[2], scales[3], query)
+				sink += res[0] + res[1] + res[2] + res[3]
+			}
+			if sink == math.MaxFloat64 {
+				b.Fatal(sink)
+			}
+		})
+	}
+}

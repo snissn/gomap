@@ -29,6 +29,7 @@ const (
 	columnVectorGraphQuantizedGranuleRowCountColumnName          = "granule_row_count"
 	columnVectorGraphQuantizedFP8ScaleColumnName                 = "fp8_scale"
 	columnVectorGraphQuantizedSQ4ScaleColumnName                 = "sq4_scale"
+	columnVectorGraphQuantizedSQ4MinColumnName                   = "sq4_min"
 	columnVectorGraphQuantizedRabitQPathConfigHashFormat         = "%s_quantized_rabitq_1bit_%016x_%s"
 	columnVectorGraphQuantizedRabitQFastScanPathConfigHashFormat = "%s_quantized_rabitq_1bit_fastscan_%016x_%s"
 	columnVectorGraphQuantizedBRQPathConfigHashFormat            = "%s_quantized_brq_1bit_%016x_%s"
@@ -1160,12 +1161,13 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 	if err != nil {
 		return nil, ColumnStoreConfig{}, err
 	}
-	if _, err := checkedColumnVectorGraphQuantizedRowBytes(rowCount, 4, "sq4 scale"); err != nil {
+	if _, err := checkedColumnVectorGraphQuantizedRowBytes(rowCount, 8, "sq4 scale+min"); err != nil {
 		return nil, ColumnStoreConfig{}, err
 	}
 	primaryIDs := make([]int64, rowCount)
 	codes := make([]byte, totalCodeBytes)
 	scales := make([]float32, rowCount)
+	mins := make([]float32, rowCount)
 	f32Row := make([]float32, def.Dimensions)
 	canonicalCosine := vectorIndexUsesCosineNormalizedF32V1(def)
 	for rowIdx, row := range rows {
@@ -1197,7 +1199,7 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 			srcVec = row.Vector
 		}
 		dst := codes[rowIdx*packedBytes : (rowIdx+1)*packedBytes]
-		scales[rowIdx] = vectorops.Float32ToSQ4(dst, srcVec)
+		mins[rowIdx], scales[rowIdx] = vectorops.Float32ToSQ4Asymmetric(dst, srcVec)
 	}
 	packedRows, err := typedcolumn.NewPackedUintRows(rowCount, def.Dimensions, 4, codes)
 	if err != nil {
@@ -1226,6 +1228,14 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 				CompressionSet: true,
 				StatsDisabled:  true,
 			},
+			{
+				Name:           columnVectorGraphQuantizedSQ4MinColumnName,
+				Type:           typedcolumn.ColumnTypeFloat32,
+				Encoding:       typedcolumn.EncodingRawFloat32,
+				Compression:    typedcolumn.CompressionNone,
+				CompressionSet: true,
+				StatsDisabled:  true,
+			},
 		},
 		LogicalPrimaryKey: typedcolumn.LogicalPrimaryKey{Columns: []string{typedColumnAdapterPrimaryIDColumn}},
 		SortKey:           typedcolumn.SortKey{Columns: []typedcolumn.SortKeyColumn{{Column: typedColumnAdapterPrimaryIDColumn}}},
@@ -1241,6 +1251,7 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 		},
 		Float32Columns: map[string][]float32{
 			columnVectorGraphQuantizedSQ4ScaleColumnName: scales,
+			columnVectorGraphQuantizedSQ4MinColumnName:   mins,
 		},
 	})
 	if err != nil {
@@ -1250,6 +1261,7 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 		LayoutLogicalTypes: map[string]string{
 			columnVectorGraphQuantizedPackedCodesColumnName: string(columnsemantics.LogicalPackedUint4Vector),
 			columnVectorGraphQuantizedSQ4ScaleColumnName:    string(columnsemantics.LogicalFloat32),
+			columnVectorGraphQuantizedSQ4MinColumnName:      string(columnsemantics.LogicalFloat32),
 		},
 		SectionAlignment: columnVectorGraphScalarU8CodesAlignment,
 	})
@@ -1349,6 +1361,7 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 		if q.Version != 1 {
 			return ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q sq4 version=%d is unsupported", q.Name, q.Version)
 		}
+		f32ValType := ColumnStoreValueFloat32
 		columns = []ColumnStoreColumn{
 			{
 				Name:           columnVectorGraphQuantizedPackedCodesColumnName,
@@ -1362,7 +1375,14 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 				Name:               columnVectorGraphQuantizedSQ4ScaleColumnName,
 				Path:               def.Field + "_quantized_sq4_scale",
 				Owner:              TypedStorageOwnerColumnPart,
-				ValueType:          ColumnStoreValueFloat32,
+				ValueType:          f32ValType,
+				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
+			},
+			{
+				Name:               columnVectorGraphQuantizedSQ4MinColumnName,
+				Path:               def.Field + "_quantized_sq4_min",
+				Owner:              TypedStorageOwnerColumnPart,
+				ValueType:          f32ValType,
 				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
 			},
 		}
@@ -2567,7 +2587,7 @@ func columnVectorGraphQuantizedRequiredRolesForRows(q QuantizedVectorIndexDefini
 	case brq.CodecName, rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		return []quantizedasset.Role{quantizedasset.RolePackedCodes, quantizedasset.RoleCodeCount, quantizedasset.RoleQuantizedDotProductInv}
 	case QuantizedVectorCodecSQ4:
-		return []quantizedasset.Role{quantizedasset.RolePackedCodes, quantizedasset.RoleStep}
+		return []quantizedasset.Role{quantizedasset.RolePackedCodes, quantizedasset.RoleStep, quantizedasset.RoleLower}
 	case QuantizedVectorCodecScalarU8:
 		if !scalarU8CalibrationIsLegacy(q) && rowCount > 0 {
 			return []quantizedasset.Role{quantizedasset.RoleCodes, quantizedasset.RoleScalarU8Alpha, quantizedasset.RoleGranuleRowCount}
@@ -2627,10 +2647,18 @@ func validateColumnVectorGraphSQ4PreparedAsset(def VectorIndexDefinition, q Quan
 	if !ok || len(scalePayload) != prepared.Rows()*4 {
 		return fmt.Errorf("%s scale payload unavailable bytes=%d want %d", q.Codec, len(scalePayload), prepared.Rows()*4)
 	}
+	minPayload, ok := prepared.Float32Payload(quantizedasset.RoleLower)
+	if !ok || len(minPayload) != prepared.Rows()*4 {
+		return fmt.Errorf("%s min payload unavailable bytes=%d want %d", q.Codec, len(minPayload), prepared.Rows()*4)
+	}
 	for row := 0; row < prepared.Rows(); row++ {
 		scale := math.Float32frombits(binary.LittleEndian.Uint32(scalePayload[row*4 : row*4+4]))
 		if scale < 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
 			return fmt.Errorf("%s row %d scale=%v is invalid", q.Codec, row, scale)
+		}
+		minVal := math.Float32frombits(binary.LittleEndian.Uint32(minPayload[row*4 : row*4+4]))
+		if math.IsNaN(float64(minVal)) || math.IsInf(float64(minVal), 0) {
+			return fmt.Errorf("%s row %d min=%v is invalid", q.Codec, row, minVal)
 		}
 	}
 	return nil
@@ -3020,6 +3048,18 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 			{
 				Role:             quantizedasset.RoleStep,
 				Column:           columnVectorGraphQuantizedSQ4ScaleColumnName,
+				AssetID:          asset.AssetID,
+				Required:         true,
+				LogicalType:      string(columnsemantics.LogicalFloat32),
+				Type:             typedcolumn.ColumnTypeFloat32,
+				Encoding:         typedcolumn.EncodingRawFloat32,
+				SourceSchemaHash: asset.SourceSchemaHash,
+				AssetBytes:       asset.AssetBytes,
+				Ref:              ref,
+			},
+			{
+				Role:             quantizedasset.RoleLower,
+				Column:           columnVectorGraphQuantizedSQ4MinColumnName,
 				AssetID:          asset.AssetID,
 				Required:         true,
 				LogicalType:      string(columnsemantics.LogicalFloat32),
