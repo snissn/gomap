@@ -1072,6 +1072,59 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	return tbl, nil
 }
 
+func exprHasIdent(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return true
+	case *LiteralExpr, *ParamExpr:
+		return false
+	case *UnaryExpr:
+		return exprHasIdent(n.Child)
+	case *BinaryExpr:
+		return exprHasIdent(n.Left) || exprHasIdent(n.Right)
+	case *BetweenExpr:
+		return exprHasIdent(n.Child) || exprHasIdent(n.Low) || exprHasIdent(n.High)
+	case *InExpr:
+		if exprHasIdent(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprHasIdent(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprHasIdent(n.Child) || exprHasIdent(n.Pattern)
+	case *JSONPathExpr:
+		return exprHasIdent(n.Target)
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if exprHasIdent(arg) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprHasIdent(n.Expr)
+	case *CaseExpr:
+		if exprHasIdent(n.Operand) || exprHasIdent(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasIdent(w.Cond) || exprHasIdent(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func tableFuncOutputColName(tf *TableFunc, alias string, colAliases []string) string {
 	if len(colAliases) > 0 {
 		return colAliases[0]
@@ -1151,6 +1204,9 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 		resolvedArg, err := ec.resolveSubqueriesInExpr(argExpr, outer, emptyTbl)
 		if err != nil {
 			return nil, err
+		}
+		if exprHasIdent(resolvedArg) {
+			return nil, fmt.Errorf("%w: generate_series arguments cannot reference columns (lateral table functions are not supported)", ErrUnsupportedSQL)
 		}
 		ce, err := compileMemExpr(resolvedArg, emptyTbl, ec.params)
 		if err != nil {

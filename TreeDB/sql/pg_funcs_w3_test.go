@@ -1752,3 +1752,23 @@ func TestPGWave3_CodexRound23Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound24Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Reject same-query / lateral column references in table-function arguments (#4824367026).
+	for _, badSQL := range []string{
+		`SELECT a.x, b.y FROM generate_series(1, 3) AS a(x) CROSS JOIN generate_series(1, a.x) AS b(y)`,
+		`SELECT a.x, b.y FROM generate_series(1, 3) AS a(x) JOIN generate_series(1, a.x + 1) AS b(y) ON true`,
+		`SELECT * FROM generate_series(1, nonexistent_col)`,
+	} {
+		rows, err := db.Query(badSQL)
+		if err == nil {
+			_ = rows.Close()
+			t.Fatalf("%s: expected error for column reference in generate_series args, got nil", badSQL)
+		}
+	}
+}
