@@ -185,28 +185,36 @@ func prepareRequestPayloadHash(req *http.Request) (string, error) {
 	if req.Body == nil || req.Body == http.NoBody {
 		return emptyPayloadSHA256, nil
 	}
-	var bodyBytes []byte
-	var err error
 	if req.GetBody != nil {
-		rc, getErr := req.GetBody()
-		if getErr != nil {
-			return "", getErr
-		}
-		bodyBytes, err = io.ReadAll(rc)
-		_ = rc.Close()
+		rc, err := req.GetBody()
 		if err != nil {
 			return "", err
 		}
-	} else {
-		bodyBytes, err = io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		if err != nil {
-			return "", err
+		h := sha256.New()
+		n, copyErr := io.Copy(h, rc)
+		closeErr := rc.Close()
+		if copyErr != nil {
+			return "", copyErr
 		}
-		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		if closeErr != nil {
+			return "", closeErr
 		}
+		if req.ContentLength <= 0 {
+			req.ContentLength = n
+		}
+		if n == 0 {
+			return emptyPayloadSHA256, nil
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	bodyBytes, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return "", err
+	}
+	req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
 	}
 	if req.ContentLength <= 0 {
 		req.ContentLength = int64(len(bodyBytes))
