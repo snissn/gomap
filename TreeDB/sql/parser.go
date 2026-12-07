@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -2118,7 +2120,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return &LiteralExpr{Val: query.Float64Value(f)}, nil
 
 	case TokString:
-		s := decodeSQLStringToken(p.cur)
+		s, err := decodeSQLStringToken(p.cur)
+		if err != nil {
+			return nil, err
+		}
 		p.advance()
 		return &LiteralExpr{Val: query.StringValue(s)}, nil
 
@@ -2190,7 +2195,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 		}
 		// Check for PostgreSQL typed string literals: <type_name> 'literal'
 		if p.cur.Kind == TokIdent {
-			if typedLit, ok := p.tryParseTypedStringLiteral(); ok {
+			typedLit, ok, err := p.tryParseTypedStringLiteral()
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				return typedLit, nil
 			}
 		}
@@ -2488,31 +2497,48 @@ func isTypedLiteralTypeStart(upper string) bool {
 // literal of the form `<type_name> 'literal'`. If the tokens do not form a
 // type name immediately followed by a string literal, the parser state is
 // restored untouched and (nil, false) is returned.
-func (p *parser) tryParseTypedStringLiteral() (Expr, bool) {
+func (p *parser) tryParseTypedStringLiteral() (Expr, bool, error) {
 	if p.cur.Kind != TokIdent || !isTypedLiteralTypeStart(strings.ToUpper(p.cur.Raw)) {
-		return nil, false
+		return nil, false, nil
 	}
 	savedLex, savedCur, savedPeek, savedHasPeek := p.lex, p.cur, p.peek, p.hasPeek
 	typeName, err := p.parseCastTypeName()
 	if err != nil || p.cur.Kind != TokString {
 		p.lex, p.cur, p.peek, p.hasPeek = savedLex, savedCur, savedPeek, savedHasPeek
-		return nil, false
+		return nil, false, nil
 	}
-	s := decodeSQLStringToken(p.cur)
+	s, err := decodeSQLStringToken(p.cur)
+	if err != nil {
+		return nil, false, err
+	}
 	p.advance()
 	return &CastExpr{
 		Expr:       &LiteralExpr{Val: query.StringValue(s)},
 		TargetType: typeName,
-	}, true
+	}, true, nil
 }
 
-func decodeSQLStringToken(tok Token) string {
+func sqlHexVal(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeSQLStringToken(tok Token) (string, error) {
 	if tok.Quote != 'E' {
-		return unescapeSQLQuote(tok.Raw, '\'')
+		return unescapeSQLQuote(tok.Raw, '\''), nil
 	}
 	raw := tok.Raw
 	var b strings.Builder
 	b.Grow(len(raw))
+	hasRawHighByte := false
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\'' && i+1 < len(raw) && raw[i+1] == '\'' {
 			b.WriteByte('\'')
@@ -2532,6 +2558,96 @@ func decodeSQLStringToken(tok Token) string {
 				b.WriteByte('\b')
 			case 'f':
 				b.WriteByte('\f')
+			case 'x':
+				if i+1 >= len(raw) {
+					return "", fmt.Errorf("%w: invalid hexadecimal escape sequence in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				d1, ok := sqlHexVal(raw[i+1])
+				if !ok {
+					return "", fmt.Errorf("%w: invalid hexadecimal escape sequence in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				i++
+				val := int(d1)
+				if i+1 < len(raw) {
+					if d2, ok := sqlHexVal(raw[i+1]); ok {
+						i++
+						val = val*16 + int(d2)
+					}
+				}
+				if val == 0 {
+					return "", fmt.Errorf("%w: invalid byte sequence for encoding \"UTF8\": 0x00 in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				if val >= 0x80 {
+					hasRawHighByte = true
+				}
+				b.WriteByte(byte(val))
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				val := int(raw[i] - '0')
+				for k := 0; k < 2 && i+1 < len(raw) && raw[i+1] >= '0' && raw[i+1] <= '7'; k++ {
+					i++
+					val = val*8 + int(raw[i]-'0')
+				}
+				if val == 0 || val > 255 {
+					return "", fmt.Errorf("%w: invalid octal escape sequence in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				if val >= 0x80 {
+					hasRawHighByte = true
+				}
+				b.WriteByte(byte(val))
+			case 'u':
+				if i+4 >= len(raw) {
+					return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				var cp rune
+				for k := 1; k <= 4; k++ {
+					d, ok := sqlHexVal(raw[i+k])
+					if !ok {
+						return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					cp = (cp << 4) | rune(d)
+				}
+				i += 4
+				if cp == 0 {
+					return "", fmt.Errorf("%w: invalid Unicode escape value 0x0000 in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				if cp >= 0xD800 && cp <= 0xDBFF {
+					if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+						return "", fmt.Errorf("%w: invalid Unicode surrogate pair in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					var low rune
+					for k := 3; k <= 6; k++ {
+						d, ok := sqlHexVal(raw[i+k])
+						if !ok {
+							return "", fmt.Errorf("%w: invalid Unicode surrogate pair in string literal at offset %d", ErrSyntax, tok.Pos)
+						}
+						low = (low << 4) | rune(d)
+					}
+					if low < 0xDC00 || low > 0xDFFF {
+						return "", fmt.Errorf("%w: invalid Unicode surrogate pair in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					i += 6
+					cp = utf16.DecodeRune(cp, low)
+				} else if cp >= 0xDC00 && cp <= 0xDFFF {
+					return "", fmt.Errorf("%w: invalid Unicode surrogate in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				b.WriteRune(cp)
+			case 'U':
+				if i+8 >= len(raw) {
+					return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				var cp uint32
+				for k := 1; k <= 8; k++ {
+					d, ok := sqlHexVal(raw[i+k])
+					if !ok {
+						return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					cp = (cp << 4) | uint32(d)
+				}
+				i += 8
+				if cp == 0 || cp > utf8.MaxRune || (cp >= 0xD800 && cp <= 0xDFFF) {
+					return "", fmt.Errorf("%w: invalid Unicode escape value in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				b.WriteRune(rune(cp))
 			default:
 				b.WriteByte(raw[i])
 			}
@@ -2539,7 +2655,11 @@ func decodeSQLStringToken(tok Token) string {
 		}
 		b.WriteByte(raw[i])
 	}
-	return b.String()
+	res := b.String()
+	if hasRawHighByte && !utf8.ValidString(res) {
+		return "", fmt.Errorf("%w: invalid byte sequence for encoding \"UTF8\" in string literal at offset %d", ErrSyntax, tok.Pos)
+	}
+	return res, nil
 }
 
 // parseCastTypeName parses a PostgreSQL cast target type name including

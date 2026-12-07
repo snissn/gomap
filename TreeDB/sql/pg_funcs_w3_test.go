@@ -2914,3 +2914,62 @@ func TestPGWave3_CodexRound42Regressions(t *testing.T) {
 		t.Fatalf("expected error for missing ordinal suffix under FX, got %v", badAny)
 	}
 }
+
+func TestPGWave3_CodexRound43Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Codex #4828172374: numeric and standard escapes in E'...' string literals.
+	validCases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT E'\x41'`, "A"},
+		{`SELECT E'\x41B'`, "AB"},
+		{`SELECT E'\x9'`, "\t"},
+		{`SELECT E'\xC3\xA9'`, "é"},
+		{`SELECT E'\101'`, "A"},
+		{`SELECT E'\101B'`, "AB"},
+		{`SELECT E'\11'`, "\t"},
+		{`SELECT E'\u0041'`, "A"},
+		{`SELECT E'\u00e9'`, "é"},
+		{`SELECT E'\uD83D\uDE00'`, "😀"},
+		{`SELECT E'\U00000041'`, "A"},
+		{`SELECT E'\U0001F600'`, "😀"},
+		{`SELECT E'\b\f\n\r\t\\'''`, "\b\f\n\r\t\\'"},
+		{`SELECT text E'\x41'`, "A"},
+	}
+	for _, tc := range validCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil || got != tc.want {
+			t.Fatalf("%s = (%q, %v), want (%q, nil)", tc.sql, got, err, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		`SELECT E'\x'`,
+		`SELECT E'\xZ'`,
+		`SELECT E'\x00'`,
+		`SELECT E'\x0'`,
+		`SELECT E'\xFF'`,
+		`SELECT E'\0'`,
+		`SELECT E'\000'`,
+		`SELECT E'\400'`,
+		`SELECT E'\u12'`,
+		`SELECT E'\u0000'`,
+		`SELECT E'\uD83D'`,
+		`SELECT E'\uDE00'`,
+		`SELECT E'\U00110000'`,
+		`SELECT E'\U00000000'`,
+		`SELECT E'\U0000D800'`,
+		`SELECT text E'\x00'`,
+	}
+	for _, q := range invalidCases {
+		var badAny any
+		if err := db.QueryRow(q).Scan(&badAny); err == nil {
+			t.Fatalf("expected error for %s, got %v", q, badAny)
+		}
+	}
+}
