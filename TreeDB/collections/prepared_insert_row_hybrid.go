@@ -32,6 +32,20 @@ const (
 
 const prepRowParallelMinDocs = 256
 
+func prepRowWorkerCountForConfig(cfg ColumnStoreConfig, n int) int {
+	if n >= 16 && columnStoreHasFloat32VectorColumn(cfg) {
+		workers := runtime.GOMAXPROCS(0)
+		if maxWorkers := (n + 15) / 16; workers > maxWorkers {
+			workers = maxWorkers
+		}
+		if workers < 1 {
+			return 1
+		}
+		return workers
+	}
+	return prepRowWorkerCount(n)
+}
+
 func prepRowWorkerCount(n int) int {
 	if n < prepRowParallelMinDocs {
 		return 1
@@ -449,7 +463,7 @@ func prepHybridExtractDeclaredRowsParallel(
 		}
 	}
 
-	workers := prepRowWorkerCount(n)
+	workers := prepRowWorkerCountForConfig(cfg, n)
 	if workers <= 1 {
 		strBytes, err := prepHybridExtractDeclaredRowsChunk(cfg, orderedIDs, orderedDocs, 0, n, fastRoot, rows, valueSlab, &usedStrBytes, strBudget)
 		if err != nil {
@@ -570,7 +584,7 @@ func prepHybridExtractDeclaredRowsBSONParallel(
 	valueSlab := make([]columnDeclaredValue, n*numCols)
 	pathSegments := splitColumnPathSegments(cfg.Columns)
 
-	workers := prepRowWorkerCount(n)
+	workers := prepRowWorkerCountForConfig(cfg, n)
 	if workers <= 1 {
 		strBytes, err := prepHybridExtractDeclaredRowsBSONChunk(cfg, pathSegments, orderedIDs, orderedDocs, 0, n, rows, valueSlab, &usedStrBytes, strBudget)
 		if err != nil {
@@ -796,7 +810,7 @@ func prepHybridExtractAndEncodeTemplateV1Parallel(
 		pathTrie = prepHybridBuildPathTrie(cfg.Columns)
 	}
 
-	workers := prepRowWorkerCount(n)
+	workers := prepRowWorkerCountForConfig(cfg, n)
 	if workers <= 1 {
 		strBytes, err := prepHybridExtractAndEncodeTemplateV1Chunk(cfg, entries, 0, n, fastRoot, pathTrie, rows, valueSlab, &usedBudget, budget, &encodedDocBytes)
 		if err != nil {
