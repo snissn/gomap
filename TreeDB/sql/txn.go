@@ -1343,24 +1343,46 @@ func (c *sqlConn) execUpdateReturningInTx(
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	qOpts := c.connector.cfg.queryOpts
 	budget := newMemBudget(qOpts)
-	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
-		return nil, err
-	}
 
-	ops, err := compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
-	if err != nil {
-		return nil, err
-	}
-
-	var ids [][]byte
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
-		return nil, err
-	} else if ok {
-		ids = [][]byte{pointID}
-	} else {
-		ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
+	var (
+		ids        [][]byte
+		singleOps  []compiledUpdateOp
+		perRowOps  [][]compiledUpdateOp
+		joinRes    *multiDMLJoinResult
+		rowIndices []int
+	)
+	if stmt.From != nil {
+		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+			return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
+		}
+		var err error
+		joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
 		if err != nil {
 			return nil, err
+		}
+		perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+		if err != nil {
+			return nil, err
+		}
+		ids = joinRes.matchedIDs
+	} else {
+		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+			return nil, err
+		}
+		var err error
+		singleOps, err = compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+		if err != nil {
+			return nil, err
+		}
+		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			return nil, err
+		} else if ok {
+			ids = [][]byte{pointID}
+		} else {
+			ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1376,7 +1398,10 @@ func (c *sqlConn) execUpdateReturningInTx(
 	pending := make([]pendingTxUpdate, 0, len(ids))
 	matchedIDs := make([][]byte, 0, len(ids))
 	postDocs := make([][]byte, 0, len(ids))
-	for _, id := range ids {
+	if joinRes != nil {
+		rowIndices = make([]int, 0, len(ids))
+	}
+	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1387,8 +1412,12 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if !found {
 			continue
 		}
+		rowOps := singleOps
+		if joinRes != nil {
+			rowOps = perRowOps[i]
+		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesForTx(col, format, cur, stagedRaw, hasStagedRaw, ops)
+		repl, patchedJSON, changed, err := patchDocBytesForTx(col, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
 			return nil, err
 		}
@@ -1410,6 +1439,9 @@ func (c *sqlConn) execUpdateReturningInTx(
 		})
 		matchedIDs = append(matchedIDs, id)
 		postDocs = append(postDocs, postDoc)
+		if joinRes != nil {
+			rowIndices = append(rowIndices, i)
+		}
 	}
 
 	// Build and project RETURNING rows BEFORE staging any tx mutations so
@@ -1417,6 +1449,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
 	if err != nil {
 		return nil, err
+	}
+	if joinRes != nil {
+		src = attachFromColsForReturning(src, stmt.Table, stmt.Alias, joinRes, rowIndices)
+	} else {
+		registerReturningTableAlias(src, stmt.Alias)
 	}
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
@@ -1489,19 +1526,35 @@ func (c *sqlConn) execDeleteReturningInTx(
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	qOpts := c.connector.cfg.queryOpts
 	budget := newMemBudget(qOpts)
-	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
-		return nil, err
-	}
 
-	var ids [][]byte
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
-		return nil, err
-	} else if ok {
-		ids = [][]byte{pointID}
-	} else {
-		ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
+	var (
+		ids        [][]byte
+		joinRes    *multiDMLJoinResult
+		rowIndices []int
+	)
+	if stmt.Using != nil {
+		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+			return loadCollectionToMemTableInTx(loadCtx, loadCol, c.activeTx, c.stagedTemplateJSON, name, alias, qOpts, b)
+		}
+		var err error
+		joinRes, err = evalMultiDMLJoin(ctx, c.connector.mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, txLoader)
 		if err != nil {
 			return nil, err
+		}
+		ids = joinRes.matchedIDs
+	} else {
+		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+			return nil, err
+		}
+		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			return nil, err
+		} else if ok {
+			ids = [][]byte{pointID}
+		} else {
+			ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1515,7 +1568,10 @@ func (c *sqlConn) execDeleteReturningInTx(
 	pending := make([]pendingTxDelete, 0, len(ids))
 	matchedIDs := make([][]byte, 0, len(ids))
 	origDocs := make([][]byte, 0, len(ids))
-	for _, id := range ids {
+	if joinRes != nil {
+		rowIndices = make([]int, 0, len(ids))
+	}
+	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1538,6 +1594,9 @@ func (c *sqlConn) execDeleteReturningInTx(
 		})
 		matchedIDs = append(matchedIDs, id)
 		origDocs = append(origDocs, cur)
+		if joinRes != nil {
+			rowIndices = append(rowIndices, i)
+		}
 	}
 
 	// Build and project RETURNING rows BEFORE staging any deletes so
@@ -1545,6 +1604,11 @@ func (c *sqlConn) execDeleteReturningInTx(
 	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, origDocs, format, budget)
 	if err != nil {
 		return nil, err
+	}
+	if joinRes != nil {
+		src = attachFromColsForReturning(src, stmt.Table, stmt.Alias, joinRes, rowIndices)
+	} else {
+		registerReturningTableAlias(src, stmt.Alias)
 	}
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
@@ -1840,40 +1904,62 @@ func execUpdateInTx(
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
-	ops, err := compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
-	if err != nil {
-		return 0, err
-	}
-
-	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
-		return 0, err
-	} else if ok {
-		var newRawJSON []byte
-		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-		matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
-			repl, patchedJSON, chg, pErr := patchDocBytesForTx(col, format, current, stagedRaw, hasStagedRaw, ops)
-			if pErr == nil && chg {
-				newRawJSON = patchedJSON
-			}
-			return repl, chg, pErr
-		})
+	var (
+		ids       [][]byte
+		singleOps []compiledUpdateOp
+		perRowOps [][]compiledUpdateOp
+	)
+	if stmt.From != nil {
+		budget := newMemBudget(qOpts)
+		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)
+		}
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, txLoader)
 		if err != nil {
 			return 0, err
 		}
-		if matched && changed && format == collections.DocumentFormatTemplateV1 && len(newRawJSON) > 0 {
-			setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+		perRowOps, err = evalMultiUpdateOps(joinRes, stmt.Assignments, params, meta.Options.RowSchema)
+		if err != nil {
+			return 0, err
 		}
-		if matched {
-			return 1, nil
+		ids = joinRes.matchedIDs
+	} else {
+		var err error
+		singleOps, err = compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+		if err != nil {
+			return 0, err
 		}
-		return 0, nil
-	}
 
-	// General WHERE: resolve matching _ids from the transaction's RYOW view.
-	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
-	if err != nil {
-		return 0, err
+		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
+		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			return 0, err
+		} else if ok {
+			var newRawJSON []byte
+			stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+			matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+				repl, patchedJSON, chg, pErr := patchDocBytesForTx(col, format, current, stagedRaw, hasStagedRaw, singleOps)
+				if pErr == nil && chg {
+					newRawJSON = patchedJSON
+				}
+				return repl, chg, pErr
+			})
+			if err != nil {
+				return 0, err
+			}
+			if matched && changed && format == collections.DocumentFormatTemplateV1 && len(newRawJSON) > 0 {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+			}
+			if matched {
+				return 1, nil
+			}
+			return 0, nil
+		}
+
+		// General WHERE: resolve matching _ids from the transaction's RYOW view.
+		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+		if err != nil {
+			return 0, err
+		}
 	}
 	// Precompute all patched documents before staging any mutation so a
 	// mid-statement error never leaves earlier rows partially updated.
@@ -1887,7 +1973,7 @@ func execUpdateInTx(
 		changed     bool
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
-	for _, id := range ids {
+	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
@@ -1898,8 +1984,12 @@ func execUpdateInTx(
 		if !found {
 			continue
 		}
+		rowOps := singleOps
+		if perRowOps != nil {
+			rowOps = perRowOps[i]
+		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesForTx(col, format, cur, stagedRaw, hasStagedRaw, ops)
+		repl, patchedJSON, changed, err := patchDocBytesForTx(col, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
 			return 0, err
 		}
@@ -2010,24 +2100,37 @@ func execDeleteInTx(
 		return 0, err
 	}
 
-	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
-		return 0, err
-	} else if ok {
-		deleted, err := tx.Delete(stmt.Table, pointID)
+	var ids [][]byte
+	if stmt.Using != nil {
+		budget := newMemBudget(qOpts)
+		txLoader := func(loadCtx context.Context, loadCol *collections.Collection, name, alias string, b *memBudget) (*memTable, error) {
+			return loadCollectionToMemTableInTx(loadCtx, loadCol, tx, *stagedTemplateJSON, name, alias, qOpts, b)
+		}
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, txLoader)
 		if err != nil {
 			return 0, err
 		}
-		if deleted {
-			deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-			return 1, nil
+		ids = joinRes.matchedIDs
+	} else {
+		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
+		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
+			return 0, err
+		} else if ok {
+			deleted, err := tx.Delete(stmt.Table, pointID)
+			if err != nil {
+				return 0, err
+			}
+			if deleted {
+				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+				return 1, nil
+			}
+			return 0, nil
 		}
-		return 0, nil
-	}
 
-	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
-	if err != nil {
-		return 0, err
+		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
+		if err != nil {
+			return 0, err
+		}
 	}
 	// Snapshot pre-statement docs before deleting so mid-statement cancellation
 	// or error restores every already-deleted row atomically.
@@ -2094,13 +2197,14 @@ func resolveMatchingIDsInTx(
 	tx *collections.Transaction,
 	stagedTemplateJSON map[string]map[string][]byte,
 	table string,
+	alias string,
 	where Expr,
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) ([][]byte, error) {
 	sel := &SelectStmt{
 		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
-		From:   TableRef{Name: table, Alias: dmlImplicitAlias(table)},
+		From:   TableRef{Name: table, Alias: dmlTargetAlias(table, alias)},
 		Where:  where,
 	}
 	_, res, err := executeSelectInTx(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, qOpts)

@@ -184,10 +184,13 @@ type InsertStmt struct {
 
 func (*InsertStmt) stmtNode() {}
 
-// UpdateStmt represents UPDATE table SET col1 = expr1, ... [WHERE expr] [RETURNING ...].
+// UpdateStmt represents UPDATE table [[AS] alias] SET col1 = expr1, ... [FROM ...] [WHERE expr] [RETURNING ...].
 type UpdateStmt struct {
 	Table       string
+	Alias       string
 	Assignments []Assignment
+	From        *TableRef
+	FromJoins   []*JoinClause
 	Where       Expr
 	Returning   []SelectItem
 	NumParam    int
@@ -201,12 +204,15 @@ type Assignment struct {
 	Value  Expr
 }
 
-// DeleteStmt represents DELETE FROM table [WHERE expr] [RETURNING ...].
+// DeleteStmt represents DELETE FROM table [[AS] alias] [USING ...] [WHERE expr] [RETURNING ...].
 type DeleteStmt struct {
-	Table     string
-	Where     Expr
-	Returning []SelectItem
-	NumParam  int
+	Table      string
+	Alias      string
+	Using      *TableRef
+	UsingJoins []*JoinClause
+	Where      Expr
+	Returning  []SelectItem
+	NumParam   int
 }
 
 func (*DeleteStmt) stmtNode() {}

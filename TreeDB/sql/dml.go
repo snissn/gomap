@@ -204,6 +204,35 @@ func ExecUpdate(
 	schema := meta.Options.RowSchema
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
+	// Multi-table UPDATE ... FROM execution.
+	if stmt.From != nil {
+		budget := newMemBudget(qOpts)
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
+		if err != nil {
+			return 0, stats, err
+		}
+		allOps, err := evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+		if err != nil {
+			return 0, stats, err
+		}
+		if len(joinRes.matchedIDs) == 0 {
+			return 0, stats, nil
+		}
+		var totalAffected int64
+		for i, id := range joinRes.matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return totalAffected, stats, err
+			}
+			affected, st, err := applyUpdateSingle(col, format, id, allOps[i])
+			stats.add(st)
+			totalAffected += affected
+			if err != nil {
+				return totalAffected, stats, err
+			}
+		}
+		return totalAffected, stats, nil
+	}
+
 	// Compile assignments into structured patch ops.
 	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
 	if err != nil {
@@ -211,7 +240,7 @@ func ExecUpdate(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ? (point update, no scan).
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return 0, stats, err
 	} else if ok {
 		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
@@ -220,7 +249,7 @@ func ExecUpdate(
 	}
 
 	// Query-wide update: resolve matching _ids via TreeDB/query, then mutate in chunks.
-	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -278,8 +307,37 @@ func ExecDelete(
 		return 0, err
 	}
 
+	// Multi-table DELETE ... USING execution.
+	if stmt.Using != nil {
+		budget := newMemBudget(qOpts)
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
+		if err != nil {
+			return 0, err
+		}
+		ids := joinRes.matchedIDs
+		if len(ids) == 0 {
+			return 0, nil
+		}
+		var totalDeleted int64
+		for start := 0; start < len(ids); start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return totalDeleted, err
+			}
+			end := start + chunkSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			n, err := col.DeleteBatch(ids[start:end])
+			totalDeleted += int64(n)
+			if err != nil {
+				return totalDeleted, err
+			}
+		}
+		return totalDeleted, nil
+	}
+
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := col.DeleteDocument(pointID)
@@ -292,7 +350,7 @@ func ExecDelete(
 		return 0, nil
 	}
 
-	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
 	if err != nil {
 		return 0, err
 	}
@@ -1374,13 +1432,14 @@ func resolveMatchingIDs(
 	col *collections.Collection,
 	mgr *collections.CollectionManager,
 	table string,
+	alias string,
 	where Expr,
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) ([][]byte, error) {
 	sel := &SelectStmt{
 		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
-		From:   TableRef{Name: table, Alias: dmlImplicitAlias(table)},
+		From:   TableRef{Name: table, Alias: dmlTargetAlias(table, alias)},
 		Where:  where,
 	}
 	cs, err := compileSelectWithContext(ctx, col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
@@ -2996,4 +3055,439 @@ func dmlImplicitAlias(table string) string {
 		return bareTableQualifier(table)
 	}
 	return ""
+}
+
+func dmlTargetAlias(table, alias string) string {
+	if alias != "" {
+		return alias
+	}
+	return dmlImplicitAlias(table)
+}
+
+type multiDMLJoinResult struct {
+	ec         *extendedExecCtx
+	curScope   *outerScope
+	joinedTbl  *memTable
+	fromTbl    *memTable
+	nTarget    int
+	matchedIDs [][]byte
+}
+
+// evalMultiDMLJoin evaluates the target table cross-joined with the FROM/USING
+// table list and filtered by WHERE, deduplicating matched rows by target _id
+// (keeping the first matched source row per target row, matching PostgreSQL
+// UPDATE ... FROM and DELETE ... USING semantics).
+//
+// When loadTable is non-nil (explicit MVCC transactions), all collections are
+// loaded through the transaction's RYOW snapshot.
+func evalMultiDMLJoin(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	targetTable string,
+	targetAlias string,
+	fromRef *TableRef,
+	fromJoins []*JoinClause,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	budget *memBudget,
+	loadTable extendedTableLoader,
+) (*multiDMLJoinResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if budget == nil {
+		budget = newMemBudget(qOpts)
+	}
+	qParams := make([]query.Value, len(params))
+	for i, p := range params {
+		if p.IsVec {
+			qParams[i] = query.NullValue()
+		} else {
+			qParams[i] = p.Val
+		}
+	}
+	ec := &extendedExecCtx{
+		ctx:          ctx,
+		mgr:          mgr,
+		params:       params,
+		qParams:      qParams,
+		opts:         qOpts,
+		budget:       budget,
+		ctes:         make(map[string]*memTable),
+		visitedViews: make(map[string]bool),
+		loadTable:    loadTable,
+	}
+
+	effTargetAlias := targetAlias
+	if effTargetAlias == "" {
+		effTargetAlias = bareTableQualifier(targetTable)
+	}
+	targetTbl, err := ec.loadTableSource(targetTable, effTargetAlias)
+	if err != nil {
+		return nil, err
+	}
+	targetIDSlot := -1
+	for i, c := range targetTbl.columns {
+		if c == "_id" {
+			targetIDSlot = i
+			break
+		}
+	}
+	if targetIDSlot < 0 {
+		return nil, fmt.Errorf("treedb/sql: target table %q is missing internal _id column", targetTable)
+	}
+
+	// Evaluate the FROM / USING table source list into fromTbl.
+	fromAlias := fromRef.Alias
+	if fromAlias == "" {
+		if fromRef.TableFunc != nil {
+			fromAlias = strings.ToLower(fromRef.TableFunc.Name)
+		} else {
+			fromAlias = bareTableQualifier(fromRef.Name)
+		}
+	}
+	var fromTbl *memTable
+	if fromRef.TableFunc != nil {
+		fromTbl, err = ec.evalTableFunc(fromRef.TableFunc, fromRef.Alias, fromRef.ColumnAliases, nil)
+		if err != nil {
+			return nil, err
+		}
+	} else if fromRef.Subquery != nil {
+		subTbl, sErr := ec.evalSelect(fromRef.Subquery, nil)
+		if sErr != nil {
+			return nil, sErr
+		}
+		subTbl = normalizeDerivedMemTable(subTbl, fromRef.Subquery)
+		if len(fromRef.ColumnAliases) > 0 {
+			subTbl, sErr = renameMemTableColumns(subTbl, fromRef.Alias, fromRef.ColumnAliases)
+			if sErr != nil {
+				return nil, sErr
+			}
+		}
+		fromTbl = subTbl.cloneWithAlias(fromRef.Alias, "")
+	} else {
+		fromTbl, err = ec.loadTableSource(fromRef.Name, fromAlias)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for idx, j := range fromJoins {
+		rightAlias := j.Alias
+		if rightAlias == "" {
+			if j.TableFunc != nil {
+				rightAlias = strings.ToLower(j.TableFunc.Name)
+			} else {
+				rightAlias = bareTableQualifier(j.Table)
+			}
+		}
+		var rightTbl *memTable
+		var jErr error
+		if j.TableFunc != nil {
+			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, nil)
+			if jErr != nil {
+				return nil, jErr
+			}
+		} else if j.Subquery != nil {
+			subTbl, sErr := ec.evalSelect(j.Subquery, nil)
+			if sErr != nil {
+				return nil, sErr
+			}
+			subTbl = normalizeDerivedMemTable(subTbl, j.Subquery)
+			if len(j.ColumnAliases) > 0 {
+				subTbl, sErr = renameMemTableColumns(subTbl, rightAlias, j.ColumnAliases)
+				if sErr != nil {
+					return nil, sErr
+				}
+			}
+			rightTbl = subTbl.cloneWithAlias(rightAlias, "")
+		} else {
+			rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
+			if jErr != nil {
+				return nil, jErr
+			}
+		}
+		lAlias, lTable := "", ""
+		if idx == 0 {
+			lAlias = fromAlias
+			lTable = fromRef.Name
+		}
+		fromTbl, jErr = ec.execMemJoin(fromTbl, lAlias, lTable, rightTbl, rightAlias, j)
+		if jErr != nil {
+			return nil, jErr
+		}
+	}
+
+	// Build combined schema for targetTbl CROSS JOIN fromTbl.
+	nTarget := len(targetTbl.columns)
+	nFrom := len(fromTbl.columns)
+	outCols := make([]string, 0, nTarget+nFrom)
+	outCols = append(outCols, targetTbl.columns...)
+	outCols = append(outCols, fromTbl.columns...)
+
+	var outHidden []bool
+	if len(targetTbl.hidden) > 0 || len(fromTbl.hidden) > 0 {
+		outHidden = make([]bool, nTarget+nFrom)
+		copy(outHidden[:nTarget], targetTbl.hidden)
+		copy(outHidden[nTarget:], fromTbl.hidden)
+	}
+
+	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
+	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
+
+	// Register target qualified names first.
+	// When an explicit alias is given on the target (e.g. UPDATE emp AS e FROM emp),
+	// PostgreSQL exposes only the alias "e" for target so "emp" can bind to FROM.
+	if targetAlias != "" {
+		for i, c := range targetTbl.columns {
+			colIdx[targetAlias+"."+c] = i
+		}
+		outRoots[targetAlias] = true
+	} else {
+		bareTarget := bareTableQualifier(targetTable)
+		for i, c := range targetTbl.columns {
+			colIdx[targetTable+"."+c] = i
+			if bareTarget != "" && bareTarget != targetTable {
+				colIdx[bareTarget+"."+c] = i
+			}
+		}
+		outRoots[targetTable] = true
+		if bareTarget != "" {
+			outRoots[bareTarget] = true
+		}
+	}
+
+	// Register qualified names from fromTbl (preserving all joined aliases).
+	for k, idx := range fromTbl.colIndex {
+		if strings.Contains(k, ".") {
+			if _, exists := colIdx[k]; !exists {
+				colIdx[k] = nTarget + idx
+			}
+		}
+	}
+	for k, v := range fromTbl.rootAliases {
+		outRoots[k] = v
+	}
+
+	// Register unqualified names (target first, then fromTbl if not colliding).
+	for i, c := range targetTbl.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = i
+		}
+	}
+	for i, c := range fromTbl.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = nTarget + i
+		}
+	}
+
+	joinedTbl := &memTable{
+		columns:       outCols,
+		hidden:        outHidden,
+		colIndex:      colIdx,
+		rootAliases:   outRoots,
+		databaseName:  DatabaseNameFromContext(ctx),
+		sessionLookup: SessionParamLookupFromContext(ctx),
+	}
+
+	curScope := &outerScope{
+		aliases: make(map[string]bool, len(outRoots)+2),
+		columns: make(map[string]bool, len(outCols)),
+	}
+	for k, v := range outRoots {
+		curScope.aliases[k] = v
+	}
+	for _, c := range outCols {
+		curScope.columns[c] = true
+	}
+
+	var whereCE *compiledMemExpr
+	if where != nil {
+		resolvedWhere, err := ec.resolveSubqueriesInExpr(where, curScope, joinedTbl)
+		if err != nil {
+			return nil, err
+		}
+		whereCE, err = compileMemExpr(resolvedWhere, joinedTbl, params)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	matchedIDs := make([][]byte, 0, len(targetTbl.rows))
+	if len(targetTbl.rows) > 0 && len(fromTbl.rows) > 0 {
+		seenIDs := make(map[string]struct{}, len(targetTbl.rows))
+		scratch := make([]query.Value, nTarget+nFrom)
+		var evalCount int
+		for _, tRow := range targetTbl.rows {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var idBytes []byte
+			v := tRow[targetIDSlot]
+			switch v.Kind {
+			case query.KindBytes:
+				idBytes = append([]byte(nil), v.Bytes...)
+			default:
+				idBytes = []byte(v.AsString())
+			}
+			if _, dup := seenIDs[string(idBytes)]; dup {
+				continue
+			}
+			copy(scratch[:nTarget], tRow)
+			for _, fRow := range fromTbl.rows {
+				evalCount++
+				if evalCount&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				copy(scratch[nTarget:], fRow)
+				matched := true
+				if whereCE != nil {
+					var bErr error
+					matched, bErr = whereCE.evalBool(scratch)
+					if bErr != nil {
+						return nil, bErr
+					}
+				}
+				if matched {
+					seenIDs[string(idBytes)] = struct{}{}
+					rowCopy := make([]query.Value, nTarget+nFrom)
+					copy(rowCopy, scratch)
+					if err := budget.addValues(rowCopy); err != nil {
+						return nil, err
+					}
+					if err := budget.addBytes(int64(len(idBytes)) + 24); err != nil {
+						return nil, err
+					}
+					joinedTbl.rows = append(joinedTbl.rows, rowCopy)
+					matchedIDs = append(matchedIDs, idBytes)
+					// PostgreSQL semantics: each target row is updated/deleted at most once
+					// using the first matching joined row.
+					break
+				}
+			}
+		}
+	}
+
+	return &multiDMLJoinResult{
+		ec:         ec,
+		curScope:   curScope,
+		joinedTbl:  joinedTbl,
+		fromTbl:    fromTbl,
+		nTarget:    nTarget,
+		matchedIDs: matchedIDs,
+	}, nil
+}
+
+// evalMultiUpdateOps validates all SET assignment targets against schema,
+// compiles RHS expressions against the joined memTable, and evaluates per-row
+// compiledUpdateOps before any mutations are applied.
+func evalMultiUpdateOps(
+	res *multiDMLJoinResult,
+	assignments []Assignment,
+	params []ParamValue,
+	schema *collections.RowSchema,
+) ([][]compiledUpdateOp, error) {
+	rowCols := make([]*collections.RowColumnDef, len(assignments))
+	compiledExprs := make([]*compiledMemExpr, len(assignments))
+	vecParamIdx := make([]int, len(assignments))
+
+	for i, a := range assignments {
+		vecParamIdx[i] = -1
+		if a.Column == "_id" {
+			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
+		}
+		if schema != nil {
+			if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+				top := a.Column[:dot]
+				sc, ok := rowSchemaColumnByName(schema, top)
+				if !ok {
+					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
+				}
+				if sc.PrimaryKey {
+					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
+				}
+				if sc.Type != collections.RowColJSON {
+					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+				}
+			} else {
+				sc, ok := rowSchemaColumnByName(schema, a.Column)
+				if !ok {
+					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+				}
+				if sc.PrimaryKey {
+					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+				}
+				scCopy := sc
+				rowCols[i] = &scCopy
+			}
+		}
+
+		if pe, ok := a.Value.(*ParamExpr); ok {
+			if pe.Index < 0 || pe.Index >= len(params) {
+				return nil, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
+			}
+			if params[pe.Index].IsVec {
+				if rowCols[i] != nil && rowCols[i].Type != collections.RowColFloat32Vector {
+					return nil, fmt.Errorf("treedb/sql: vector parameter cannot be assigned to %s column %q", rowCols[i].Type, rowCols[i].Name)
+				}
+				vecParamIdx[i] = pe.Index
+				continue
+			}
+		}
+
+		resolvedVal, err := res.ec.resolveSubqueriesInExpr(a.Value, res.curScope, res.joinedTbl)
+		if err != nil {
+			return nil, err
+		}
+		ce, err := compileMemExpr(resolvedVal, res.joinedTbl, params)
+		if err != nil {
+			return nil, err
+		}
+		compiledExprs[i] = ce
+	}
+
+	allOps := make([][]compiledUpdateOp, 0, len(res.joinedTbl.rows))
+	for _, row := range res.joinedTbl.rows {
+		if err := res.ec.ctx.Err(); err != nil {
+			return nil, err
+		}
+		rowOps := make([]compiledUpdateOp, len(assignments))
+		for i, a := range assignments {
+			op := compiledUpdateOp{
+				Path:   a.Column,
+				Kind:   updateOpSet,
+				RowCol: rowCols[i],
+			}
+			if pIdx := vecParamIdx[i]; pIdx >= 0 {
+				if params[pIdx].Vec == nil {
+					op.Val = query.NullValue()
+				} else {
+					op.IsVec = true
+					op.Vec = params[pIdx].Vec
+					v, err := evalDMLExpr(a.Value, params)
+					if err != nil {
+						return nil, err
+					}
+					op.Val = v
+				}
+			} else {
+				v, err := compiledExprs[i].eval(row)
+				if err != nil {
+					return nil, err
+				}
+				op.Val = v
+			}
+			if rowCols[i] != nil {
+				if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+					return nil, err
+				}
+			}
+			rowOps[i] = op
+		}
+		allOps = append(allOps, rowOps)
+	}
+	return allOps, nil
 }
