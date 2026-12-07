@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -803,5 +804,75 @@ func TestPGWave3_CodexRound4Regressions(t *testing.T) {
 	}
 	if dtOut != "2024-02-03 15:12:02.02123" {
 		t.Fatalf("to_timestamp MS+US = %q, want \"2024-02-03 15:12:02.02123\"", dtOut)
+	}
+}
+
+func TestPGWave3_CodexRound5Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P1: Bound capture-slot allocations before collecting global regex matches (#4820665645).
+	manyGroups := strings.Repeat("()", 200) + "a"
+	longInput := strings.Repeat("a", 5000)
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches($1, $2, 'g')`, longInput, manyGroups).Scan(&mGot); err == nil {
+		t.Fatalf("expected memory budget error for many-group global regexp_matches")
+	}
+	// Also verify ByteArena cap enforcement directly.
+	arena := query.NewByteArena(1024)
+	ce, err := query.CompileExpr(
+		query.Call("REGEXP_MATCHES", query.Lit(query.StringValue(strings.Repeat("a", 100))), query.Lit(query.StringValue(strings.Repeat("()", 100)+"a")), query.Lit(query.StringValue("g"))),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr err: %v", err)
+	}
+	if _, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded under 1KB ByteArena, got %v", err)
+	}
+
+	// 2. Apply TZH/TZM timestamp-template offsets instead of discarding them (#4820665648).
+	var dtOut string
+	if err := db.QueryRow(`SELECT to_timestamp('2024-01-01 12:00 +05:30', 'YYYY-MM-DD HH24:MI TZH:TZM')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_timestamp TZH:TZM err: %v", err)
+	}
+	if dtOut != "2024-01-01 06:30:00" {
+		t.Fatalf("to_timestamp TZH:TZM = %q, want \"2024-01-01 06:30:00\"", dtOut)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2024-01-01 12:00 -04:00', 'YYYY-MM-DD HH24:MI TZH:TZM')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_timestamp negative TZH:TZM err: %v", err)
+	}
+	if dtOut != "2024-01-01 16:00:00" {
+		t.Fatalf("to_timestamp negative TZH:TZM = %q, want \"2024-01-01 16:00:00\"", dtOut)
+	}
+
+	// 3. Resolve uncorrelated scalar subqueries in table-function arguments (#4820665653).
+	rows, err := db.Query(`SELECT * FROM generate_series(1, (SELECT 3))`)
+	if err != nil {
+		t.Fatalf("generate_series with scalar subquery arg err: %v", err)
+	}
+	var vals []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("scan err: %v", err)
+		}
+		vals = append(vals, v)
+	}
+	_ = rows.Close()
+	if !reflect.DeepEqual(vals, []int64{1, 2, 3}) {
+		t.Fatalf("generate_series(1, (SELECT 3)) = %v, want [1 2 3]", vals)
+	}
+
+	// 4. Register implicit table-function aliases in inner scopes (#4820665657).
+	var innerVal int64
+	if err := db.QueryRow(`SELECT (SELECT generate_series.generate_series FROM generate_series(1, 1)) FROM generate_series(2, 2)`).Scan(&innerVal); err != nil {
+		t.Fatalf("implicit generate_series alias in inner scope err: %v", err)
+	}
+	if innerVal != 1 {
+		t.Fatalf("implicit generate_series alias innerVal = %d, want 1", innerVal)
 	}
 }

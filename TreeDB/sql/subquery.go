@@ -504,7 +504,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		src = newMemTable(nil)
 		src.rows = [][]query.Value{{}}
 	} else if stmt.From.TableFunc != nil {
-		src, err = ec.evalTableFunc(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases)
+		src, err = ec.evalTableFunc(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases, outer)
 		if err != nil {
 			return nil, err
 		}
@@ -549,7 +549,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		var rightTbl *memTable
 		var jErr error
 		if j.TableFunc != nil {
-			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases)
+			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, outer)
 			if jErr != nil {
 				return jErr
 			}
@@ -1113,7 +1113,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	return out, nil
 }
 
-func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases []string) (*memTable, error) {
+func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases []string, outer *outerScope) (*memTable, error) {
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
 	}
@@ -1148,7 +1148,11 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 
 	argVals := make([]int64, len(tf.Args))
 	for i, argExpr := range tf.Args {
-		ce, err := compileMemExpr(argExpr, emptyTbl, ec.params)
+		resolvedArg, err := ec.resolveSubqueriesInExpr(argExpr, outer, emptyTbl)
+		if err != nil {
+			return nil, err
+		}
+		ce, err := compileMemExpr(resolvedArg, emptyTbl, ec.params)
 		if err != nil {
 			return nil, err
 		}
@@ -1890,12 +1894,24 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 
 func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable, includeUnnest bool) (aliases map[string]bool, cols map[string]bool) {
 	aliases = make(map[string]bool)
-	registerScopeSourceAlias(aliases, sub.From.Name, sub.From.Alias)
+	fromAlias := sub.From.Alias
+	if fromAlias == "" && sub.From.TableFunc != nil {
+		fromAlias = strings.ToLower(sub.From.TableFunc.Name)
+	}
+	registerScopeSourceAlias(aliases, sub.From.Name, fromAlias)
 	if sub.Join != nil {
-		registerScopeSourceAlias(aliases, sub.Join.Table, sub.Join.Alias)
+		jAlias := sub.Join.Alias
+		if jAlias == "" && sub.Join.TableFunc != nil {
+			jAlias = strings.ToLower(sub.Join.TableFunc.Name)
+		}
+		registerScopeSourceAlias(aliases, sub.Join.Table, jAlias)
 	}
 	for _, ej := range sub.ExtraJoins {
-		registerScopeSourceAlias(aliases, ej.Table, ej.Alias)
+		ejAlias := ej.Alias
+		if ejAlias == "" && ej.TableFunc != nil {
+			ejAlias = strings.ToLower(ej.TableFunc.Name)
+		}
+		registerScopeSourceAlias(aliases, ej.Table, ejAlias)
 	}
 
 	// Incorporate locally declared sub.With CTE schemas before collecting inner columns.

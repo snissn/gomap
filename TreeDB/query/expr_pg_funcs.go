@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -1849,6 +1850,10 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 	hasHH12 := false
 	hasDDD := false
 	ddd := 0
+	hasTZ := false
+	tzSign := 1
+	tzHour := 0
+	tzMin := 0
 	loc := time.UTC
 
 	si := 0
@@ -2095,6 +2100,81 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, fmt.Errorf("invalid AM/PM indicator in %q", s)
 			}
 			fi += 2
+		case hasPrefixFold(rest, "TZH"):
+			skipSpaces()
+			if si < len(s) {
+				if s[si] == '-' {
+					tzSign = -1
+					si++
+				} else if s[si] == '+' {
+					tzSign = 1
+					si++
+				}
+			}
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 0 || v > 15 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: timezone hour %d", v)
+			}
+			tzHour = v
+			hasTZ = true
+			fi += 3
+		case hasPrefixFold(rest, "TZM"):
+			skipSpaces()
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 0 || v > 59 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: timezone minute %d", v)
+			}
+			tzMin = v
+			hasTZ = true
+			fi += 3
+		case hasPrefixFold(rest, "OF"):
+			skipSpaces()
+			if si < len(s) && (s[si] == 'Z' || s[si] == 'z') {
+				tzSign = 1
+				tzHour = 0
+				tzMin = 0
+				hasTZ = true
+				si++
+			} else {
+				if si < len(s) {
+					if s[si] == '-' {
+						tzSign = -1
+						si++
+					} else if s[si] == '+' {
+						tzSign = 1
+						si++
+					} else {
+						return time.Time{}, fmt.Errorf("invalid timezone offset in %q", s)
+					}
+				}
+				h, err := readDigits(2, false)
+				if err != nil || h < 0 || h > 15 {
+					return time.Time{}, fmt.Errorf("invalid timezone offset hour in %q", s)
+				}
+				tzHour = h
+				if si < len(s) && s[si] == ':' {
+					si++
+					m, err := readDigits(2, false)
+					if err != nil || m < 0 || m > 59 {
+						return time.Time{}, fmt.Errorf("invalid timezone offset minute in %q", s)
+					}
+					tzMin = m
+				} else if si+2 <= len(s) && s[si] >= '0' && s[si] <= '9' && s[si+1] >= '0' && s[si+1] <= '9' {
+					m, err := readDigits(2, true)
+					if err != nil || m < 0 || m > 59 {
+						return time.Time{}, fmt.Errorf("invalid timezone offset minute in %q", s)
+					}
+					tzMin = m
+				}
+				hasTZ = true
+			}
+			fi += 2
 		default:
 			// Match literal separator / whitespace. Outside FX mode, a non-alphanumeric
 			// template separator matches any single non-alphanumeric input separator.
@@ -2129,11 +2209,19 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 		}
 	}
 
+	if hasTZ {
+		offSec := tzSign * (tzHour*3600 + tzMin*60)
+		loc = time.FixedZone("", offSec)
+	}
+
 	if hasDDD {
 		base := time.Date(year, time.January, 1, hour, minute, second, nsec, loc)
 		res := base.AddDate(0, 0, ddd-1)
 		if res.Year() != year {
 			return time.Time{}, fmt.Errorf("day of year %d out of range for year %d", ddd, year)
+		}
+		if hasTZ {
+			return res.UTC(), nil
 		}
 		return res, nil
 	}
@@ -2141,6 +2229,9 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 	res := time.Date(year, time.Month(month), day, hour, minute, second, nsec, loc)
 	if res.Year() != year || int(res.Month()) != month || res.Day() != day {
 		return time.Time{}, fmt.Errorf("date/time field value out of range: %04d-%02d-%02d", year, month, day)
+	}
+	if hasTZ {
+		return res.UTC(), nil
 	}
 	return res, nil
 }
@@ -2573,6 +2664,14 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		return ArrayValue(elems), nil
 	}
 
+	// Bound capture-slot and match-index allocations before running FindAll* so
+	// patterns with many capture groups (e.g. 1,000 empty groups) cannot exhaust
+	// memory or bypass the arena's memory budget.
+	maxMatches, err := pgRegexpMatchLimit(numSub, arena)
+	if err != nil {
+		return Value{}, fmt.Errorf("regexp_matches: %w", err)
+	}
+
 	totalOut := 0
 	if !global {
 		loc := re.FindStringSubmatchIndex(s)
@@ -2583,13 +2682,13 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 	}
 
 	// Global match: run on full string to preserve anchors/word-boundaries
-	// and request maxRegexpMatchesCount+1 so overflow errors instead of truncating.
-	allLocs := re.FindAllStringSubmatchIndex(s, maxRegexpMatchesCount+1)
+	// and request maxMatches+1 so overflow errors instead of truncating.
+	allLocs := re.FindAllStringSubmatchIndex(s, maxMatches+1)
 	if len(allLocs) == 0 {
 		return NullValue(), nil
 	}
-	if len(allLocs) > maxRegexpMatchesCount {
-		return Value{}, fmt.Errorf("regexp_matches: match count exceeds maximum of %d", maxRegexpMatchesCount)
+	if len(allLocs) > maxMatches {
+		return Value{}, fmt.Errorf("%w: regexp_matches match/capture allocation exceeds memory budget (limit %d matches for %d capture groups)", ErrMemoryLimitExceeded, maxMatches, numSub)
 	}
 	matches := make([]Value, len(allLocs))
 	for i, loc := range allLocs {
@@ -2600,6 +2699,35 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		matches[i] = mVal
 	}
 	return ArrayValue(matches), nil
+}
+
+func pgRegexpMatchLimit(numSub int, arena *ByteArena) (int, error) {
+	slotsPerMatch := numSub
+	if slotsPerMatch < 1 {
+		slotsPerMatch = 1
+	}
+	indexBytes := int64(numSub+1) * 2 * int64(unsafe.Sizeof(int(0)))
+	valueBytes := int64(slotsPerMatch)*int64(unsafe.Sizeof(Value{})) + 24
+	perMatchBytes := indexBytes + valueBytes
+
+	budgetBytes := int64(maxScalarStringBytes)
+	if arena != nil && arena.maxBytes > 0 {
+		rem := arena.maxBytes - arena.UsedBytes()
+		if rem < budgetBytes {
+			budgetBytes = rem
+		}
+	}
+	if budgetBytes < perMatchBytes {
+		return 0, fmt.Errorf("%w: regex capture allocation (%d bytes/match) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, perMatchBytes, budgetBytes)
+	}
+	maxMatches := budgetBytes / perMatchBytes
+	if maxMatches > maxRegexpMatchesCount {
+		maxMatches = maxRegexpMatchesCount
+	}
+	if maxMatches < 1 {
+		return 0, fmt.Errorf("%w: regex capture allocation exceeds memory budget", ErrMemoryLimitExceeded)
+	}
+	return int(maxMatches), nil
 }
 
 func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
@@ -2747,8 +2875,12 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if nOcc > int64(len(s)-startByte)+1 {
 		return Int64Value(0), nil
 	}
-	if nOcc > maxRegexpMatchesCount {
-		return Value{}, fmt.Errorf("regexp_instr: occurrence N=%d exceeds maximum of %d", nOcc, maxRegexpMatchesCount)
+	maxMatches, err := pgRegexpMatchLimit(re.NumSubexp(), arena)
+	if err != nil {
+		return Value{}, fmt.Errorf("regexp_instr: %w", err)
+	}
+	if nOcc > int64(maxMatches) {
+		return Value{}, fmt.Errorf("%w: regexp_instr occurrence N=%d exceeds match/capture budget (%d)", ErrMemoryLimitExceeded, nOcc, maxMatches)
 	}
 
 	// Find N-th occurrence while preserving full-string anchor/word-boundary context.
@@ -2769,7 +2901,7 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 		}
 		loc = allLocs[nOcc-1]
 	} else {
-		allLocs := re.FindAllStringSubmatchIndex(s, maxRegexpMatchesCount+1)
+		allLocs := re.FindAllStringSubmatchIndex(s, maxMatches+1)
 		var seen int64
 		for _, m := range allLocs {
 			if m[0] < startByte {
@@ -2782,8 +2914,8 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 			}
 		}
 		if loc == nil {
-			if len(allLocs) > maxRegexpMatchesCount {
-				return Value{}, fmt.Errorf("regexp_instr: match count exceeds maximum of %d", maxRegexpMatchesCount)
+			if len(allLocs) > maxMatches {
+				return Value{}, fmt.Errorf("%w: regexp_instr match count exceeds budget (%d)", ErrMemoryLimitExceeded, maxMatches)
 			}
 			return Int64Value(0), nil
 		}
