@@ -370,7 +370,8 @@ func (r *CachedRangeReaderAt) PrefetchRange(ctx context.Context, offset, length 
 		// range upfront would evict earlier blocks before ReadAt consumes them,
 		// causing double origin traffic instead of letting ReadAt's windowed
 		// parallel prefetch stream the range once.
-		if rangeBytes := (endBlock - startBlock + 1) * r.blockSize; rangeBytes > r.ramCache.MaxBytes() {
+		maxBlocks := r.ramCache.MaxBytes() / r.blockSize
+		if maxBlocks <= 0 || (endBlock-startBlock+1) > maxBlocks {
 			return nil
 		}
 	}
@@ -501,9 +502,13 @@ func (r *CachedRangeReaderAt) fetchBlockChunk(ctx context.Context, startBlock, e
 		done bool
 	}
 
+	type waitBlock struct {
+		idx  int64
+		call *inflightBlock
+	}
 	var (
 		owned     []ownedBlock
-		waitCalls []*inflightBlock
+		waitCalls []waitBlock
 	)
 
 	r.sfMu.Lock()
@@ -513,7 +518,7 @@ func (r *CachedRangeReaderAt) fetchBlockChunk(ctx context.Context, startBlock, e
 			continue
 		}
 		if call, ok := r.inflight[key]; ok {
-			waitCalls = append(waitCalls, call)
+			waitCalls = append(waitCalls, waitBlock{idx: idx, call: call})
 			continue
 		}
 		call := &inflightBlock{done: make(chan struct{})}
@@ -623,12 +628,19 @@ func (r *CachedRangeReaderAt) fetchBlockChunk(ctx context.Context, startBlock, e
 		runPos = runEndPos + 1
 	}
 
-	for _, call := range waitCalls {
+	for _, wb := range waitCalls {
 		select {
-		case <-call.done:
-			if call.err != nil {
-				retErr = call.err
-				return call.err
+		case <-wb.call.done:
+			if wb.call.err != nil {
+				if (errors.Is(wb.call.err, context.Canceled) || errors.Is(wb.call.err, context.DeadlineExceeded)) && ctx.Err() == nil && !r.closed.Load() {
+					if err := r.fetchBlockChunk(ctx, wb.idx, wb.idx); err != nil {
+						retErr = err
+						return err
+					}
+					continue
+				}
+				retErr = wb.call.err
+				return wb.call.err
 			}
 		case <-ctx.Done():
 			retErr = ctx.Err()
@@ -644,35 +656,40 @@ func (r *CachedRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 		BlockSize:     r.blockSize,
 		BlockIdx:      blockIdx,
 	}
-	// Fast path: zero-allocation RAM cache hit.
-	if r.ramCache != nil {
-		if blk, ok := r.ramCache.Get(key); ok {
-			r.ramHits.Add(1)
-			return blk, nil
+	for {
+		// Fast path: zero-allocation RAM cache hit.
+		if r.ramCache != nil {
+			if blk, ok := r.ramCache.Get(key); ok {
+				r.ramHits.Add(1)
+				return blk, nil
+			}
 		}
-	}
 
-	// Singleflight deduplication for concurrent misses on the same (sha256, blockSize, blockIdx).
-	r.sfMu.Lock()
-	if call, ok := r.inflight[key]; ok {
+		// Singleflight deduplication for concurrent misses on the same (sha256, blockSize, blockIdx).
+		r.sfMu.Lock()
+		if call, ok := r.inflight[key]; ok {
+			r.sfMu.Unlock()
+			<-call.done
+			if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && r.ctx.Err() == nil && !r.closed.Load() {
+				continue
+			}
+			return call.data, call.err
+		}
+		call := &inflightBlock{done: make(chan struct{})}
+		r.inflight[key] = call
 		r.sfMu.Unlock()
-		<-call.done
-		return call.data, call.err
+
+		data, err := r.loadBlockMiss(blockIdx, key)
+		call.data = data
+		call.err = err
+		close(call.done)
+
+		r.sfMu.Lock()
+		delete(r.inflight, key)
+		r.sfMu.Unlock()
+
+		return data, err
 	}
-	call := &inflightBlock{done: make(chan struct{})}
-	r.inflight[key] = call
-	r.sfMu.Unlock()
-
-	data, err := r.loadBlockMiss(blockIdx, key)
-	call.data = data
-	call.err = err
-	close(call.done)
-
-	r.sfMu.Lock()
-	delete(r.inflight, key)
-	r.sfMu.Unlock()
-
-	return data, err
 }
 
 func (r *CachedRangeReaderAt) loadBlockMiss(blockIdx int64, key BlockKey) ([]byte, error) {

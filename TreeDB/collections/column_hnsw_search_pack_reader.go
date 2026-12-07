@@ -220,20 +220,18 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 		ResourceRoot:   c.db.ColumnAssetRootDir(),
 	}
 	var handle *mappedresource.Handle
-	if path, pathErr := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref); pathErr == nil {
+	if access != nil {
+		handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
+	} else {
+		path, pathErr := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref)
+		if pathErr != nil {
+			return nil, columnHNSWSearchPackPreparedStatusInvalid, pathErr
+		}
 		if prefErr := prefetchRemoteColumnAssetRange(context.Background(), path, asset.Ref.Offset, asset.Ref.Length); prefErr != nil {
 			return nil, columnHNSWSearchPackPreparedStatusInvalid, prefErr
 		}
-		if access != nil {
-			handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
-		} else {
-			opts.ResourcePath = path
-			handle, err = manager.AcquireFileRange(key, scope, path, opts)
-		}
-	} else if access != nil {
-		handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
-	} else {
-		return nil, columnHNSWSearchPackPreparedStatusInvalid, pathErr
+		opts.ResourcePath = path
+		handle, err = manager.AcquireFileRange(key, scope, path, opts)
 	}
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
