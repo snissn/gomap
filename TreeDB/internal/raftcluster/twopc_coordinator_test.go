@@ -561,7 +561,7 @@ func TestTwoPCShardParticipant_DurablePrepareLogReloadAndResolvedOp(t *testing.T
 			for _, w := range writes {
 				observedOps = append(observedOps, w.ResolvedOp)
 			}
-			return applyShard2PCWritesToManager(commitCtx, mgr, writes)
+			return applyShard2PCWritesToManager(commitCtx, mgr, TwoPCTxnIDFromContext(commitCtx), writes)
 		},
 	})
 	if err != nil {
@@ -2053,5 +2053,138 @@ func TestTwoPCCoordinatorStore_PartialWriteRollsBackWithoutSyncPendingAndReopens
 	reopened.syncFn = nil
 	if err := reopened.RecordDecision(ctx, "txn-after-fence", DecisionCommit, parts); err == nil {
 		t.Fatal("expected fenced store to reject subsequent RecordDecision")
+	}
+}
+
+func TestTwoPCShardParticipant_DefaultManagerCommitReplaySafeAfterLogFailureAndReopen(t *testing.T) {
+	ctx := context.Background()
+	prepLog := filepath.Join(t.TempDir(), "part-replay-safe.jsonl")
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.replay",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p1, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p1: %v", err)
+	}
+
+	rcpt, err := p1.Prepare(ctx, "txn-replay-1", 1, []Shard2PCWrite{{
+		Collection: "app.replay",
+		DocumentID: []byte("k1"),
+		Document:   []byte(`{"_id":"k1","v":42}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	// Inject a prepare-log write failure on Commit AFTER applyShard2PCWritesToManager
+	// has already committed the Insert + applied marker atomically to mgr!
+	p1.writeFn = func(f *os.File, b []byte) (int, error) {
+		return 0, syscall.ENOSPC
+	}
+	if err := p1.Commit(ctx, "txn-replay-1", rcpt.CommitToken); err == nil {
+		t.Fatal("expected Commit to fail when prepare-log append fails")
+	}
+	if err := p1.Close(); err != nil {
+		t.Fatalf("Close p1: %v", err)
+	}
+
+	// Reopen a fresh participant from disk: txn-replay-1 is still in-doubt in the
+	// prepare log, while the Insert was already applied to mgr.
+	p2, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	if p2.PreparedCount() != 1 || p2.LockedKeyCount() != 1 {
+		t.Fatalf("expected 1 prepared/lock on reopen, got %d/%d", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+
+	// Retrying Commit MUST succeed idempotently (NO ErrDocumentExists!) and release all locks!
+	if err := p2.Commit(ctx, "txn-replay-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit retry after reopen: %v", err)
+	}
+	if p2.PreparedCount() != 0 || p2.LockedKeyCount() != 0 {
+		t.Fatalf("expected 0 prepared/locks after replay-safe commit, got %d/%d", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+
+	col, err := mgr.OpenCollection("app.replay")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc, found, err := col.GetInto([]byte("k1"), nil)
+	if err != nil || !found || string(doc) != `{"_id":"k1","v":42}` {
+		t.Fatalf("unexpected doc after replay-safe commit: found=%v doc=%q err=%v", found, doc, err)
+	}
+}
+
+func TestTwoPCShardParticipant_FencesAfterPartialWriteRollbackFailure(t *testing.T) {
+	ctx := context.Background()
+	prepLog := filepath.Join(t.TempDir(), "part-fence.jsonl")
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.fence",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Inject both a partial write AND a failing sync so rollback fails and fences p.
+	p.writeFn = func(f *os.File, b []byte) (int, error) {
+		n, _ := f.Write(b[:len(b)/2])
+		return n, syscall.ENOSPC
+	}
+	p.syncFn = func(*os.File) error {
+		return syscall.EIO
+	}
+	if _, err := p.Prepare(ctx, "txn-fence-1", 1, []Shard2PCWrite{{
+		Collection: "app.fence",
+		DocumentID: []byte("k1"),
+		Document:   []byte(`{"_id":"k1","v":1}`),
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("Prepare with partial write + failed rollback: got %v, want ErrCommitAmbiguous", err)
+	}
+
+	// Restore healthy write/sync hooks and verify participant stays fenced on subsequent Prepare/Commit/Abort!
+	p.writeFn = nil
+	p.syncFn = nil
+	if _, err := p.Prepare(ctx, "txn-after-fence", 1, []Shard2PCWrite{{
+		Collection: "app.fence",
+		DocumentID: []byte("k2"),
+		Document:   []byte(`{"_id":"k2","v":2}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err == nil {
+		t.Fatal("expected fenced participant to reject subsequent Prepare")
+	}
+	if err := p.Commit(ctx, "txn-after-fence", 1); err == nil {
+		t.Fatal("expected fenced participant to reject subsequent Commit")
+	}
+	if err := p.Abort(ctx, "txn-after-fence"); err == nil {
+		t.Fatal("expected fenced participant to reject subsequent Abort")
 	}
 }

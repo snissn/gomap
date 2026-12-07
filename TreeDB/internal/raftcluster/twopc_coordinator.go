@@ -296,11 +296,6 @@ func syncDirDefault(dir string) error {
 	return closeErr
 }
 
-func appendChecksummedJSONL(f *os.File, op string, payload any) error {
-	_, _, err := appendChecksummedJSONLWithSync(f, nil, nil, op, payload)
-	return err
-}
-
 func appendChecksummedJSONLWithSync(
 	f *os.File,
 	writeFn func(*os.File, []byte) (int, error),
@@ -800,9 +795,12 @@ type Shard2PCParticipant struct {
 	isLeaderFn func() bool
 	now        func() time.Time
 
-	logPath string
-	logFile *os.File
-	closed  bool
+	logPath   string
+	logFile   *os.File
+	closed    bool
+	fencedErr error
+	writeFn   func(*os.File, []byte) (int, error)
+	syncFn    func(*os.File) error
 
 	nextLSN             uint64
 	nextToken           uint64
@@ -880,6 +878,20 @@ func (p *Shard2PCParticipant) releasePreparedLocksLocked(txnID string, prep *sha
 			delete(p.uniqueColLocks, col)
 		}
 	}
+}
+
+func (p *Shard2PCParticipant) appendLogLocked(op string, payload any) error {
+	if p.logFile == nil {
+		return nil
+	}
+	if p.fencedErr != nil {
+		return p.fencedErr
+	}
+	_, fenceErr, err := appendChecksummedJSONLWithSync(p.logFile, p.writeFn, p.syncFn, op, payload)
+	if fenceErr != nil {
+		p.fencedErr = fenceErr
+	}
+	return err
 }
 
 // OpenShard2PCParticipant constructs a per-shard 2PC participant and, when
@@ -1146,6 +1158,9 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 	if p.closed {
 		return Shard2PCPrepareReceipt{}, ErrTwoPCStoreClosed
 	}
+	if p.fencedErr != nil {
+		return Shard2PCPrepareReceipt{}, p.fencedErr
+	}
 
 	if p.isLeaderFn != nil && !p.isLeaderFn() {
 		return Shard2PCPrepareReceipt{}, ErrNotLeader
@@ -1270,16 +1285,14 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 	preparedAt := p.now().UTC()
 
 	// Persist prepare record durably BEFORE acknowledging Phase 1.
-	if p.logFile != nil {
-		if err := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpPrepare, shard2PCPrepareLogRecord{
-			TxnID:          txnID,
-			Receipt:        receipt,
-			Writes:         clonedWrites,
-			UniqueLockCols: uniqueLockCols,
-			PreparedAt:     preparedAt,
-		}); err != nil {
-			return Shard2PCPrepareReceipt{}, err
-		}
+	if err := p.appendLogLocked(twoPCPrepareLogOpPrepare, shard2PCPrepareLogRecord{
+		TxnID:          txnID,
+		Receipt:        receipt,
+		Writes:         clonedWrites,
+		UniqueLockCols: uniqueLockCols,
+		PreparedAt:     preparedAt,
+	}); err != nil {
+		return Shard2PCPrepareReceipt{}, err
 	}
 
 	p.nextLSN = nextLSN
@@ -1425,6 +1438,11 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 			p.mu.Unlock()
 			return ErrTwoPCStoreClosed
 		}
+		if p.fencedErr != nil {
+			err := p.fencedErr
+			p.mu.Unlock()
+			return err
+		}
 		if tok, ok := p.committed[txnID]; ok {
 			p.mu.Unlock()
 			if commitToken != 0 && tok != 0 && commitToken != tok {
@@ -1474,7 +1492,7 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 		if commitFn != nil {
 			applyErr = commitFn(WithTwoPCTxnID(ctx, txnID), writes)
 		} else if mgr != nil {
-			applyErr = applyShard2PCWritesToManager(ctx, mgr, writes)
+			applyErr = applyShard2PCWritesToManager(ctx, mgr, txnID, writes)
 		}
 
 		p.mu.Lock()
@@ -1485,15 +1503,13 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 			p.mu.Unlock()
 			return applyErr
 		}
-		if p.logFile != nil {
-			if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpCommit, shard2PCCommitLogRecord{
-				TxnID:       txnID,
-				CommitToken: prep.receipt.CommitToken,
-				UpdatedAt:   p.now().UTC(),
-			}); logErr != nil {
-				p.mu.Unlock()
-				return logErr
-			}
+		if logErr := p.appendLogLocked(twoPCPrepareLogOpCommit, shard2PCCommitLogRecord{
+			TxnID:       txnID,
+			CommitToken: prep.receipt.CommitToken,
+			UpdatedAt:   p.now().UTC(),
+		}); logErr != nil {
+			p.mu.Unlock()
+			return logErr
 		}
 		p.releasePreparedLocksLocked(txnID, prep)
 		delete(p.prepared, txnID)
@@ -1503,11 +1519,30 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 	}
 }
 
-func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.CollectionManager, writes []Shard2PCWrite) error {
+const twoPCAppliedMarkerCollection = "_treedb_twopc_applied"
+
+func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.CollectionManager, txnID string, writes []Shard2PCWrite) error {
 	if len(writes) == 0 {
 		return nil
 	}
-	// Ensure collections exist before starting the transaction.
+	// Lazily ensure the internal applied-txn marker collection exists so
+	// replay-safe deduplication commits atomically in the same Transaction.
+	if txnID != "" {
+		if _, err := mgr.OpenCollection(twoPCAppliedMarkerCollection); errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, createErr := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: twoPCAppliedMarkerCollection,
+				Options: collections.CollectionOptions{
+					DocumentFormat: collections.DocumentFormatJSON,
+				},
+			}); createErr != nil && !errors.Is(createErr, collections.ErrCollectionExists) {
+				return createErr
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+
+	// Ensure target collections exist before starting the transaction.
 	ensured := make(map[string]struct{}, len(writes))
 	for _, w := range writes {
 		if _, ok := ensured[w.Collection]; ok {
@@ -1529,6 +1564,16 @@ func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.Collecti
 	tx, err := mgr.BeginTransaction()
 	if err != nil {
 		return err
+	}
+	if txnID != "" {
+		if _, found, err := tx.GetInto(twoPCAppliedMarkerCollection, []byte(txnID), nil); err != nil {
+			_ = tx.Abort()
+			return err
+		} else if found {
+			// Already committed atomically before a crash or prepare-log append failure.
+			_ = tx.Abort()
+			return nil
+		}
 	}
 	for _, w := range writes {
 		switch w.Op {
@@ -1559,6 +1604,12 @@ func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.Collecti
 			return fmt.Errorf("raftcluster: unsupported 2pc write op %d", w.Op)
 		}
 	}
+	if txnID != "" {
+		if _, err := tx.Insert(twoPCAppliedMarkerCollection, []byte(txnID), []byte(`{"applied":true}`)); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+	}
 	return tx.Commit(ctx)
 }
 
@@ -1582,6 +1633,11 @@ func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 			p.mu.Unlock()
 			return ErrTwoPCStoreClosed
 		}
+		if p.fencedErr != nil {
+			err := p.fencedErr
+			p.mu.Unlock()
+			return err
+		}
 		if _, ok := p.aborted[txnID]; ok {
 			p.mu.Unlock()
 			return nil
@@ -1601,19 +1657,17 @@ func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 					return ctx.Err()
 				}
 			}
-			if p.logFile != nil {
-				if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
-					TxnID:     txnID,
-					UpdatedAt: p.now().UTC(),
-				}); logErr != nil {
-					p.mu.Unlock()
-					return logErr
-				}
+			if logErr := p.appendLogLocked(twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
+				TxnID:     txnID,
+				UpdatedAt: p.now().UTC(),
+			}); logErr != nil {
+				p.mu.Unlock()
+				return logErr
 			}
 			p.releasePreparedLocksLocked(txnID, prep)
 			delete(p.prepared, txnID)
-		} else if p.logFile != nil {
-			if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
+		} else {
+			if logErr := p.appendLogLocked(twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
 				TxnID:     txnID,
 				UpdatedAt: p.now().UTC(),
 			}); logErr != nil {
@@ -1635,7 +1689,7 @@ func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed || p.fencedErr != nil {
 		return nil
 	}
 	now := p.now()
@@ -1645,13 +1699,14 @@ func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string 
 			continue
 		}
 		if now.Sub(prep.preparedAt) >= maxAge {
-			if p.logFile != nil {
-				if err := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
-					TxnID:     txnID,
-					UpdatedAt: now.UTC(),
-				}); err != nil {
-					continue
+			if err := p.appendLogLocked(twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
+				TxnID:     txnID,
+				UpdatedAt: now.UTC(),
+			}); err != nil {
+				if p.fencedErr != nil {
+					break
 				}
+				continue
 			}
 			p.releasePreparedLocksLocked(txnID, prep)
 			delete(p.prepared, txnID)
