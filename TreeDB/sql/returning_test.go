@@ -740,3 +740,90 @@ func TestDMLUpdateReturningPreflightStagesNewDocumentFields(t *testing.T) {
 		t.Fatalf("nested.a was persisted as %v despite preflight RETURNING error (want nil)", nestedA)
 	}
 }
+
+func TestDMLReturningExecPathValidation(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE ret_exec (id INT PRIMARY KEY, v TEXT NOT NULL) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE ret_exec: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO ret_exec (id, v) VALUES (1, 'orig')"); err != nil {
+		t.Fatalf("INSERT ret_exec: %v", err)
+	}
+
+	// ExecContext with invalid RETURNING on DELETE must fail without deleting.
+	if _, err := db.ExecContext(ctx, "DELETE FROM ret_exec WHERE id = 1 RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error from DELETE ... RETURNING no_such_function(v) via ExecContext")
+	}
+	// Prepared Stmt.ExecContext with invalid RETURNING on DELETE must also fail without deleting.
+	stmt, err := db.PrepareContext(ctx, "DELETE FROM ret_exec WHERE id = $1 RETURNING no_such_function(v)")
+	if err != nil {
+		t.Fatalf("PrepareContext DELETE RETURNING: %v", err)
+	}
+	defer stmt.Close()
+	if _, err := stmt.ExecContext(ctx, 1); err == nil {
+		t.Fatalf("expected error from prepared DELETE ... RETURNING no_such_function(v) via Stmt.ExecContext")
+	}
+
+	// ExecContext with invalid RETURNING on UPDATE must fail without mutating.
+	if _, err := db.ExecContext(ctx, "UPDATE ret_exec SET v = 'mutated' WHERE id = 1 RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error from UPDATE ... RETURNING no_such_function(v) via ExecContext")
+	}
+
+	// ExecContext with invalid RETURNING on INSERT must fail without inserting.
+	if _, err := db.ExecContext(ctx, "INSERT INTO ret_exec (id, v) VALUES (2, 'bad') RETURNING no_such_function(v)"); err == nil {
+		t.Fatalf("expected error from INSERT ... RETURNING no_such_function(v) via ExecContext")
+	}
+
+	// Verify table state is completely untouched.
+	var cnt int64
+	var gotV string
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM ret_exec").Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*): %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("row count = %d, want 1 after failed RETURNING Exec calls", cnt)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT v FROM ret_exec WHERE id = 1").Scan(&gotV); err != nil {
+		t.Fatalf("SELECT v: %v", err)
+	}
+	if gotV != "orig" {
+		t.Fatalf("v = %q, want %q", gotV, "orig")
+	}
+
+	// Valid ExecContext with RETURNING must succeed and report RowsAffected.
+	res, err := db.ExecContext(ctx, "INSERT INTO ret_exec (id, v) VALUES (2, 'two'), (3, 'three') RETURNING id")
+	if err != nil {
+		t.Fatalf("valid INSERT RETURNING via ExecContext: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 2 {
+		t.Fatalf("INSERT RETURNING RowsAffected = (%d, %v), want (2, nil)", n, err)
+	}
+	res, err = db.ExecContext(ctx, "UPDATE ret_exec SET v = 'updated' WHERE id >= 2 RETURNING id")
+	if err != nil {
+		t.Fatalf("valid UPDATE RETURNING via ExecContext: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 2 {
+		t.Fatalf("UPDATE RETURNING RowsAffected = (%d, %v), want (2, nil)", n, err)
+	}
+	res, err = db.ExecContext(ctx, "DELETE FROM ret_exec WHERE id >= 2 RETURNING id")
+	if err != nil {
+		t.Fatalf("valid DELETE RETURNING via ExecContext: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 2 {
+		t.Fatalf("DELETE RETURNING RowsAffected = (%d, %v), want (2, nil)", n, err)
+	}
+
+	// ExecContext with RETURNING inside an explicit transaction must fail closed.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM ret_exec WHERE id = 1 RETURNING id"); err == nil || !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext DELETE RETURNING err = %v, want ErrTransactionsUnsupported", err)
+	}
+	_ = tx.Rollback()
+}

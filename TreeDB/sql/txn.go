@@ -760,11 +760,23 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
-	switch stmt.(type) {
+	switch s := stmt.(type) {
 	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
 		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt,
 		*CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
+	case *InsertStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	case *UpdateStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	case *DeleteStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
 		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
