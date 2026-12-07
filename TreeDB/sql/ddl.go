@@ -1535,6 +1535,23 @@ type ctasSourceSchema struct {
 	types []string
 }
 
+func pgOIDToCTASName(oid uint32) string {
+	switch oid {
+	case 16: // bool
+		return "BOOL"
+	case 17: // bytea
+		return "BYTEA"
+	case 20, 21, 23, 26: // int8, int2, int4, oid
+		return "BIGINT"
+	case 700, 701, 1700: // float4, float8, numeric
+		return "DOUBLE"
+	case 114, 3802, 1000, 1005, 1007, 1009, 1015, 1016, 1021, 1022, 1028: // json, jsonb, array OIDs
+		return "JSON"
+	default:
+		return "TEXT"
+	}
+}
+
 func rowColTypeToCTASName(t collections.RowColumnType) string {
 	switch t {
 	case collections.RowColInt64:
@@ -1592,7 +1609,7 @@ func validateSelectForWithNoData(
 			useExtended := false
 			if sel.Join != nil {
 				if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
-					if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); vErr == nil && isView {
+					if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); (vErr == nil && isView) || isVirtualCatalogTable(sel.Join.Table) {
 						useExtended = true
 					}
 				}
@@ -1939,6 +1956,16 @@ func inferCTASProjectionSchema(
 					addSource(alias, name, ctasSourceSchema{cols: vCols, types: vTypes})
 					return nil
 				}
+				if catCols, ok := VirtualCatalogColumns(ctx, mgr, name); ok {
+					sCols := make([]string, len(catCols))
+					sTypes := make([]string, len(catCols))
+					for i, cc := range catCols {
+						sCols[i] = cc.Name
+						sTypes[i] = pgOIDToCTASName(cc.OID)
+					}
+					addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
+					return nil
+				}
 			}
 			return err
 		}
@@ -2054,7 +2081,7 @@ func inferCTASProjectionSchema(
 	// Non-extended SELECT * against a real collection compiles via compileSelectWithDatabase,
 	// which always projects (_id, _doc) rather than expanding schema columns.
 	nativeStar := false
-	if !sel.HasExtended && sel.From.Subquery == nil && sel.From.Name != "" {
+	if !sel.HasExtended && sel.From.Subquery == nil && sel.From.Name != "" && !isVirtualCatalogTable(sel.From.Name) {
 		if _, isCTE := cteSchemas[sel.From.Name]; !isCTE {
 			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && !isView {
 				nativeStar = true

@@ -1618,4 +1618,33 @@ func TestCreateTableAsSelect(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("round34_virtual_catalog_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cat_relname_cp AS SELECT relname FROM pg_catalog.pg_class WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS pg_catalog.pg_class WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cat_relname_cp SELECT relname FROM pg_catalog.pg_class LIMIT 1`); err != nil {
+			t.Fatalf("INSERT pg_catalog.pg_class: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM cat_relname_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT cat_relname_cp: %v", err)
+		}
+		if cnt != 1 {
+			t.Fatalf("cat_relname_cp count = %d, want 1", cnt)
+		}
+
+		if _, err := db.Exec(`CREATE TABLE info_tables_cp AS SELECT * FROM information_schema.tables WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS information_schema.tables WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO info_tables_cp SELECT * FROM information_schema.tables LIMIT 1`); err != nil {
+			t.Fatalf("INSERT information_schema.tables: %v", err)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM info_tables_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT info_tables_cp: %v", err)
+		}
+		if cnt != 1 {
+			t.Fatalf("info_tables_cp count = %d, want 1", cnt)
+		}
+	})
 }

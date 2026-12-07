@@ -2761,7 +2761,7 @@ func materializeSelectWithCols(
 	col, err := mgr.OpenCollection(sel.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && isView {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); (vErr == nil && isView) || isVirtualCatalogTable(sel.From.Name) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
 					return nil, nil, err
@@ -2773,7 +2773,7 @@ func materializeSelectWithCols(
 	}
 	if sel.Join != nil {
 		if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
-			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); vErr == nil && isView {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); (vErr == nil && isView) || isVirtualCatalogTable(sel.Join.Table) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
 					return nil, nil, err
