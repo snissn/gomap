@@ -852,3 +852,26 @@ func TestPGScalarFuncs_CodexRound8InitcapBoundAndSubnormalRounding(t *testing.T)
 		t.Fatalf("expected arena budget error for 2 MiB initcap in 1 MiB arena, got nil")
 	}
 }
+
+func TestPGScalarFuncs_CodexRound9OverflowScaleTruncRound(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// P2 4819898956: digits == -309 must return 0 rather than NaN from 0 * +Inf.
+	for _, q := range []string{
+		`SELECT trunc(1.0, -309)`,
+		`SELECT round(1.0, -309)`,
+		`SELECT trunc(1e308, -309)`,
+		`SELECT round(1e308, -309)`,
+	} {
+		var got float64
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if math.IsNaN(got) || got != 0 {
+			t.Fatalf("%s: got %v, want 0", q, got)
+		}
+	}
+}

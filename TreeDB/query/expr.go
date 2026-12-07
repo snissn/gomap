@@ -2351,7 +2351,9 @@ func scalarRoundOrTrunc(f float64, digits int64, fn func(float64) float64) float
 	if digits > 325 {
 		return f
 	}
-	if digits < -309 {
+	// MaxFloat64 (~1.798e308) < 0.5 * 10^309, so every finite float64
+	// rounds and truncates to 0 for digits <= -309 (and 10^309 overflows).
+	if digits <= -309 {
 		return 0
 	}
 	if digits > 0 {
