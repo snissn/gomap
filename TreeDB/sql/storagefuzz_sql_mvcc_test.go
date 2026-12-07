@@ -370,8 +370,8 @@ func verifySQLMVCCFailClosedGuards(
 				wantMsg: "ErrTransactionsUnsupported",
 			},
 			{
-				name:    "ddl_in_tx",
-				sql:     fmt.Sprintf(`CREATE TABLE %s (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`, badTable),
+				name:    "unsupported_ddl_in_tx",
+				sql:     fmt.Sprintf(`CREATE VIEW %s AS SELECT 1 AS x`, badTable),
 				checkFn: func(e error) bool { return errors.Is(e, tdbsql.ErrTransactionsUnsupported) },
 				wantMsg: "ErrTransactionsUnsupported",
 			},

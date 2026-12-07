@@ -195,25 +195,30 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 	})
 
-	t.Run("fail_closed_in_transactions", func(t *testing.T) {
+	t.Run("transactional_ctas_and_readonly_guard", func(t *testing.T) {
 		ctx := context.Background()
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatalf("BeginTx RW: %v", err)
 		}
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE tx_ctas AS SELECT 1 AS x`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE tx_ctas AS SELECT 1 AS x`); err != nil {
 			_ = tx.Rollback()
-			t.Fatalf("RW tx CTAS err = %v, want ErrTransactionsUnsupported", err)
+			t.Fatalf("RW tx CTAS err = %v, want nil", err)
 		}
-		_ = tx.Rollback()
+		if err := tx.Rollback(); err != nil {
+			t.Fatalf("RW tx CTAS Rollback: %v", err)
+		}
+		if _, err := db.QueryContext(ctx, `SELECT x FROM tx_ctas`); err == nil {
+			t.Fatalf("tx_ctas should not exist after ROLLBACK")
+		}
 
 		roTx, err := db.BeginTx(ctx, &stdsql.TxOptions{ReadOnly: true})
 		if err != nil {
 			t.Fatalf("BeginTx RO: %v", err)
 		}
-		if _, err := roTx.ExecContext(ctx, `CREATE TABLE ro_tx_ctas AS SELECT 1 AS x`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		if _, err := roTx.ExecContext(ctx, `CREATE TABLE ro_tx_ctas AS SELECT 1 AS x`); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
 			_ = roTx.Rollback()
-			t.Fatalf("RO tx CTAS err = %v, want ErrTransactionsUnsupported", err)
+			t.Fatalf("RO tx CTAS err = %v, want ErrReadOnlyTransaction", err)
 		}
 		_ = roTx.Rollback()
 	})

@@ -293,14 +293,14 @@ func TestAlterTablePG_UsingStrictAndGuards(t *testing.T) {
 		t.Fatalf("USING with parameter err=%v, want ErrUnsupportedSQL", err)
 	}
 
-	tx, err := db.BeginTx(context.Background(), nil)
+	roTx, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(`ALTER TABLE t DROP COLUMN f`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-		t.Fatalf("ALTER in tx err=%v, want ErrTransactionsUnsupported", err)
+	if _, err := roTx.Exec(`ALTER TABLE t DROP COLUMN f`); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+		t.Fatalf("ALTER in read-only tx err=%v, want ErrReadOnlyTransaction", err)
 	}
-	_ = tx.Rollback()
+	_ = roTx.Rollback()
 }
 
 func TestAlterTablePG_DottedIndexDependency(t *testing.T) {
