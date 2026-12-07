@@ -96,14 +96,11 @@ func (ce *CompiledExpr) evalPgInputIsValid(tuple []Value, meta RowMeta, arena *B
 	trimmed := strings.TrimSpace(s)
 	switch base {
 	case "INT2", "SMALLINT":
-		_, pErr := strconv.ParseInt(trimmed, 10, 16)
-		return BoolValue(pErr == nil), nil
+		return BoolValue(pgIsValidPGInt(trimmed, 16)), nil
 	case "INT4", "INT", "INTEGER":
-		_, pErr := strconv.ParseInt(trimmed, 10, 32)
-		return BoolValue(pErr == nil), nil
+		return BoolValue(pgIsValidPGInt(trimmed, 32)), nil
 	case "INT8", "BIGINT", "INT64":
-		_, pErr := strconv.ParseInt(trimmed, 10, 64)
-		return BoolValue(pErr == nil), nil
+		return BoolValue(pgIsValidPGInt(trimmed, 64)), nil
 	case "FLOAT4", "REAL":
 		return BoolValue(pgIsValidFloat(trimmed, 32)), nil
 	case "FLOAT8", "FLOAT", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
@@ -602,6 +599,101 @@ func isASCIIHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
+// pgIsValidPGInt validates PostgreSQL 17 integer input syntax (decimal, 0x hex,
+// 0o octal, 0b binary, and '_' digit separators) within the signed bitSize range.
+func pgIsValidPGInt(s string, bitSize int) bool {
+	if len(s) == 0 {
+		return false
+	}
+	var buf [128]byte
+	n := 0
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
+		if s[i] == '-' {
+			buf[n] = '-'
+			n++
+		}
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	base := 10
+	allowLeadingUnderscore := false
+	if s[i] == '0' && i+1 < len(s) {
+		switch s[i+1] {
+		case 'x', 'X':
+			base = 16
+			i += 2
+			allowLeadingUnderscore = true
+		case 'o', 'O':
+			base = 8
+			i += 2
+			allowLeadingUnderscore = true
+		case 'b', 'B':
+			base = 2
+			i += 2
+			allowLeadingUnderscore = true
+		}
+	}
+	if i >= len(s) {
+		return false
+	}
+	isBaseDigit := func(c byte) bool {
+		switch base {
+		case 2:
+			return c == '0' || c == '1'
+		case 8:
+			return c >= '0' && c <= '7'
+		case 10:
+			return c >= '0' && c <= '9'
+		case 16:
+			return isASCIIHexDigit(c)
+		}
+		return false
+	}
+	digits := 0
+	prevUnderscore := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c == '_' {
+			if prevUnderscore || (digits == 0 && !allowLeadingUnderscore) {
+				return false
+			}
+			prevUnderscore = true
+			continue
+		}
+		if !isBaseDigit(c) {
+			return false
+		}
+		prevUnderscore = false
+		// Skip insignificant leading zeros so very long zero-padded literals fit in buf.
+		if digits == 0 && c == '0' {
+			digits = 1
+			if n < len(buf) {
+				buf[n] = '0'
+				n++
+			}
+			continue
+		}
+		if digits == 1 && n > 0 && buf[n-1] == '0' && (n == 1 || buf[n-2] == '-') {
+			buf[n-1] = c
+			continue
+		}
+		if n >= len(buf) {
+			return false
+		}
+		buf[n] = c
+		n++
+		digits++
+	}
+	if digits == 0 || prevUnderscore {
+		return false
+	}
+	_, err := strconv.ParseInt(unsafe.String(&buf[0], n), base, bitSize)
+	return err == nil
+}
+
 func pgIsValidBytea(s string) bool {
 	if strings.HasPrefix(s, "\\x") || strings.HasPrefix(s, "\\X") {
 		hexPart := s[2:]
@@ -609,6 +701,10 @@ func pgIsValidBytea(s string) bool {
 		for i := 0; i < len(hexPart); i++ {
 			c := hexPart[i]
 			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				// Whitespace is only permitted between complete hex byte pairs.
+				if hexCount%2 != 0 {
+					return false
+				}
 				continue
 			}
 			if !isASCIIHexDigit(c) {
@@ -858,8 +954,13 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 					contentRunes = 4
 				} else {
 					quotes := strings.Count(raw, "'")
-					contentBytes = len(raw) + quotes + 2
-					contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+					backslashes := strings.Count(raw, "\\")
+					ePrefix := 0
+					if backslashes > 0 {
+						ePrefix = 1
+					}
+					contentBytes = len(raw) + quotes + backslashes + 2 + ePrefix
+					contentRunes = utf8.RuneCountInString(raw) + quotes + backslashes + 2 + ePrefix
 				}
 			}
 
@@ -917,12 +1018,17 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 				if isNull {
 					totalBytes += copy(dst[totalBytes:], "NULL")
 				} else {
+					hasBackslash := strings.IndexByte(raw, '\\') >= 0
+					if hasBackslash {
+						dst[totalBytes] = 'E'
+						totalBytes++
+					}
 					dst[totalBytes] = '\''
 					totalBytes++
 					for k := 0; k < len(raw); k++ {
 						c := raw[k]
-						if c == '\'' {
-							dst[totalBytes] = '\''
+						if c == '\'' || (hasBackslash && c == '\\') {
+							dst[totalBytes] = c
 							totalBytes++
 						}
 						dst[totalBytes] = c
@@ -2717,6 +2823,22 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 		return Value{}, fmt.Errorf("to_number: invalid input syntax for type numeric: %q", s)
 	}
 	numStr := string(numBuf[:nLen])
+	if !strings.ContainsRune(numStr, '.') {
+		// Preserve exact integer values without silent float64 rounding.
+		if neg {
+			if i64, err := strconv.ParseInt("-"+numStr, 10, 64); err == nil {
+				return Int64Value(i64), nil
+			}
+			return Value{}, fmt.Errorf("to_number: integer value %q out of 64-bit range", s)
+		}
+		if i64, err := strconv.ParseInt(numStr, 10, 64); err == nil {
+			return Int64Value(i64), nil
+		}
+		if u64, err := strconv.ParseUint(numStr, 10, 64); err == nil {
+			return Uint64Value(u64), nil
+		}
+		return Value{}, fmt.Errorf("to_number: integer value %q out of 64-bit range", s)
+	}
 	f, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
 		return Value{}, fmt.Errorf("to_number: invalid numeric input %q: %w", s, err)
@@ -3339,6 +3461,70 @@ func pgExcludeNewlineFromNegatedClasses(pat string) string {
 	return string(out)
 }
 
+// pgTranslateRegexpEscapes translates PostgreSQL 17 regex escapes into Go RE2
+// equivalents: \y -> \b (word boundary), \Y -> \B (non-word boundary), and
+// \b -> \x08 (backspace), while preserving escaped backslashes and bracket syntax.
+func pgTranslateRegexpEscapes(pat string) string {
+	if !strings.Contains(pat, "\\") {
+		return pat
+	}
+	out := make([]byte, 0, len(pat)+8)
+	inBracket := false
+	for i := 0; i < len(pat); {
+		if pat[i] == '\\' && i+1 < len(pat) {
+			next := pat[i+1]
+			switch {
+			case !inBracket && next == 'y':
+				out = append(out, '\\', 'b')
+			case !inBracket && next == 'Y':
+				out = append(out, '\\', 'B')
+			case next == 'b':
+				out = append(out, '\\', 'x', '0', '8')
+			default:
+				out = append(out, '\\', next)
+			}
+			i += 2
+			continue
+		}
+		if !inBracket && pat[i] == '[' {
+			inBracket = true
+			out = append(out, '[')
+			i++
+			if i < len(pat) && pat[i] == '^' {
+				out = append(out, '^')
+				i++
+			}
+			if i < len(pat) && pat[i] == ']' {
+				out = append(out, ']')
+				i++
+			}
+			continue
+		}
+		if inBracket {
+			if pat[i] == '[' && i+1 < len(pat) && pat[i+1] == ':' {
+				out = append(out, '[', ':')
+				i += 2
+				for i < len(pat) {
+					if pat[i] == ':' && i+1 < len(pat) && pat[i+1] == ']' {
+						out = append(out, ':', ']')
+						i += 2
+						break
+					}
+					out = append(out, pat[i])
+					i++
+				}
+				continue
+			}
+			if pat[i] == ']' {
+				inBracket = false
+			}
+		}
+		out = append(out, pat[i])
+		i++
+	}
+	return string(out)
+}
+
 func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPat string, global bool, err error) {
 	if len(pattern) > maxRegexpPatternBytes {
 		return "", false, fmt.Errorf("regular expression pattern length %d exceeds maximum %d bytes", len(pattern), maxRegexpPatternBytes)
@@ -3379,6 +3565,7 @@ func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPa
 			return "", false, fmt.Errorf("invalid regular expression option: %q", flags[i])
 		}
 	}
+	pattern = pgTranslateRegexpEscapes(pattern)
 	if !dotAll {
 		pattern = pgExcludeNewlineFromNegatedClasses(pattern)
 	}
@@ -3586,10 +3773,16 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 		return nil
 	}
 
+	const maxRegexpScanBytes int64 = 64 << 20 // 64 MiB cumulative scan work cap
+	var scannedBytes int64
 	var results [][]int
 	var refineScratch *pgPOSIXSubmatchScratch
 	pos := startByte
 	for len(results) < limit && pos <= len(s) {
+		scannedBytes += int64(len(s)-pos) + 1
+		if scannedBytes > maxRegexpScanBytes {
+			return nil, fmt.Errorf("%w: regular expression scan work (%d bytes) exceeds budget (%d bytes)", ErrMemoryLimitExceeded, scannedBytes, maxRegexpScanBytes)
+		}
 		var m []int
 		if pos == 0 {
 			m = re.FindStringSubmatchIndex(s)
@@ -3678,7 +3871,8 @@ func pgRegexpMatchLimit(numSub int, plan *pgPOSIXSubmatchPlan, arena *ByteArena)
 		slotsPerMatch = 1
 	}
 	indexBytes := int64(numSub+1) * 2 * int64(unsafe.Sizeof(int(0)))
-	valueBytes := int64(slotsPerMatch)*int64(unsafe.Sizeof(Value{})) + 24
+	// Account for both the inner capture-group Value slice and the outer matches slice slot.
+	valueBytes := int64(slotsPerMatch+1)*int64(unsafe.Sizeof(Value{})) + 24
 	perMatchBytes := indexBytes + valueBytes
 	scratchBytes := pgPOSIXSubmatchScratchBytes(plan)
 
@@ -3930,6 +4124,9 @@ func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *Byte
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
 	}
+	if target.kind != jsonbObject && target.kind != jsonbArray {
+		return Value{}, fmt.Errorf("%s: cannot set path in scalar", fnName)
+	}
 	path, err := parsePGTextArrayPath(pathVal, arena, budget)
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
@@ -3947,6 +4144,9 @@ func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *Byte
 		if err != nil {
 			return Value{}, fmt.Errorf("%s: %w", fnName, err)
 		}
+	}
+	if jsonbNodeHeight(out) > maxJSONBDepth {
+		return Value{}, fmt.Errorf("%s: json nesting depth exceeds maximum %d", fnName, maxJSONBDepth)
 	}
 	res, err := serializeJSONBNode(out, arena, budget)
 	if err != nil {
@@ -4331,19 +4531,124 @@ func appendJSONBNodeBounded(dst []byte, n jsonbNode, budget *jsonbMemBudget) ([]
 	}
 }
 
+func jsonbNodeHeight(n jsonbNode) int {
+	switch n.kind {
+	case jsonbArray:
+		maxChild := 0
+		for _, e := range n.elems {
+			if h := jsonbNodeHeight(e); h > maxChild {
+				maxChild = h
+			}
+		}
+		return 1 + maxChild
+	case jsonbObject:
+		maxChild := 0
+		for _, v := range n.vals {
+			if h := jsonbNodeHeight(v); h > maxChild {
+				maxChild = h
+			}
+		}
+		return 1 + maxChild
+	default:
+		return 0
+	}
+}
+
+func jsonStringEncodedLen(s string) int {
+	extra := 2
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t' {
+			extra++
+		} else if c < 0x20 {
+			extra += 5
+		}
+	}
+	return len(s) + extra
+}
+
+func measureJSONBNodeBounded(n jsonbNode, total *int, budget *jsonbMemBudget) error {
+	add := func(k int) error {
+		if k > maxScalarStringBytes-*total {
+			return fmt.Errorf("jsonb result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		if err := budget.charge(int64(k)); err != nil {
+			return err
+		}
+		*total += k
+		return nil
+	}
+	switch n.kind {
+	case jsonbNull:
+		return add(4)
+	case jsonbBool:
+		if n.bval {
+			return add(4)
+		}
+		return add(5)
+	case jsonbNumber:
+		return add(len(n.str))
+	case jsonbString:
+		return add(jsonStringEncodedLen(n.str))
+	case jsonbArray:
+		if err := add(2); err != nil {
+			return err
+		}
+		for i, e := range n.elems {
+			if i > 0 {
+				if err := add(1); err != nil {
+					return err
+				}
+			}
+			if err := measureJSONBNodeBounded(e, total, budget); err != nil {
+				return err
+			}
+		}
+		return nil
+	case jsonbObject:
+		if err := add(2); err != nil {
+			return err
+		}
+		for i := range n.keys {
+			if i > 0 {
+				if err := add(1); err != nil {
+					return err
+				}
+			}
+			if err := add(jsonStringEncodedLen(n.keys[i]) + 1); err != nil {
+				return err
+			}
+			if err := measureJSONBNodeBounded(n.vals[i], total, budget); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return add(4)
+	}
+}
+
 func serializeJSONBNode(n jsonbNode, arena *ByteArena, budget *jsonbMemBudget) (Value, error) {
-	buf, err := appendJSONBNodeBounded(nil, n, budget)
+	totalBytes := 0
+	if err := measureJSONBNodeBounded(n, &totalBytes, budget); err != nil {
+		return Value{}, err
+	}
+	var dst []byte
+	if arena != nil {
+		raw, err := arena.Alloc(totalBytes)
+		if err != nil {
+			return Value{}, err
+		}
+		dst = raw[:0]
+	} else {
+		dst = make([]byte, 0, totalBytes)
+	}
+	// Budget was already charged by measureJSONBNodeBounded; pass nil budget during write.
+	buf, err := appendJSONBNodeBounded(dst, n, nil)
 	if err != nil {
 		return Value{}, err
 	}
-	if arena == nil {
-		return StringBytesValue(buf), nil
-	}
-	cp, err := arena.CopyBytes(buf)
-	if err != nil {
-		return Value{}, err
-	}
-	return StringBytesValue(cp), nil
+	return StringBytesValue(buf), nil
 }
 
 func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]string, error) {
@@ -4529,10 +4834,11 @@ func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInse
 		return jsonbNode{kind: jsonbObject, keys: cur.keys, vals: cpVals}, nil
 
 	case jsonbArray:
-		idx, err := strconv.Atoi(seg)
+		idx64, err := strconv.ParseInt(seg, 10, 32)
 		if err != nil {
 			return jsonbNode{}, fmt.Errorf("path element %q is not an integer", seg)
 		}
+		idx := int(idx64)
 		n := len(cur.elems)
 		if isLast {
 			if isInsert {

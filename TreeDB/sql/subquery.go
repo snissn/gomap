@@ -1200,6 +1200,7 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 
 	argVals := make([]int64, len(tf.Args))
+	hasNull := false
 	for i, argExpr := range tf.Args {
 		resolvedArg, err := ec.resolveSubqueriesInExpr(argExpr, outer, emptyTbl)
 		if err != nil {
@@ -1217,7 +1218,8 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 			return nil, err
 		}
 		if v.IsNullOrMissing() {
-			return makeResult(nil), nil
+			hasNull = true
+			continue
 		}
 		switch v.Kind {
 		case query.KindInt64:
@@ -1230,6 +1232,9 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 		default:
 			return nil, fmt.Errorf("generate_series: argument %d must be an integer, got %s", i+1, v.Kind)
 		}
+	}
+	if hasNull {
+		return makeResult(nil), nil
 	}
 
 	start := argVals[0]
@@ -2150,20 +2155,150 @@ func collectAliasedSelectOutputColumnsSeen(sel *SelectStmt, colAliases []string,
 		}
 		return cols, true
 	}
-	baseCols, ok := collectSelectOutputColumnsSeen(sel, mgr, ctes, seenViews)
+	ordered, ok := collectOrderedSelectOutputColumnsSeen(sel, mgr, ctes, seenViews)
 	if !ok {
 		return nil, false
 	}
-	cols := make(map[string]bool, len(baseCols)+len(colAliases))
-	for _, c := range colAliases {
-		cols[c] = true
-	}
-	if len(colAliases) < len(baseCols) {
-		for c := range baseCols {
+	cols := make(map[string]bool, len(ordered)+len(colAliases))
+	for i, c := range ordered {
+		if i < len(colAliases) {
+			cols[colAliases[i]] = true
+		} else {
 			cols[c] = true
 		}
 	}
+	for i := len(ordered); i < len(colAliases); i++ {
+		cols[colAliases[i]] = true
+	}
 	return cols, true
+}
+
+func collectOrderedTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
+	if ref.TableFunc != nil {
+		return []string{tableFuncOutputColName(ref.TableFunc, ref.Alias, ref.ColumnAliases)}, true
+	}
+	if ref.Subquery != nil {
+		ordered, ok := collectOrderedSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)
+		if !ok {
+			return nil, false
+		}
+		if len(ref.ColumnAliases) > 0 {
+			renamed := append([]string(nil), ordered...)
+			for i := 0; i < len(renamed) && i < len(ref.ColumnAliases); i++ {
+				renamed[i] = ref.ColumnAliases[i]
+			}
+			return renamed, true
+		}
+		return ordered, true
+	}
+	if ref.Name == "" {
+		return nil, true
+	}
+	if cteTbl, ok := ctes[ref.Name]; ok {
+		cols := make([]string, 0, len(cteTbl.columns))
+		for i, c := range cteTbl.columns {
+			if i < len(cteTbl.hidden) && cteTbl.hidden[i] {
+				continue
+			}
+			cols = append(cols, c)
+		}
+		return cols, true
+	}
+	if mgr != nil {
+		if col, err := mgr.OpenCollection(ref.Name); err == nil {
+			meta := col.Meta()
+			if rs := meta.Options.RowSchema; rs != nil {
+				cols := make([]string, 0, len(rs.Columns)+1)
+				cols = append(cols, "_id")
+				for _, c := range rs.Columns {
+					cols = append(cols, c.Name)
+				}
+				return cols, true
+			}
+			if layout, lErr := collections.ResolveTypedStorageLayout(meta); lErr == nil && layout.Enabled && len(layout.Fields) > 0 {
+				cols := make([]string, 0, len(layout.Fields)+1)
+				cols = append(cols, "_id")
+				for _, f := range layout.Fields {
+					if f.Name != "" {
+						cols = append(cols, f.Name)
+					} else if f.Path != "" {
+						cols = append(cols, f.Path)
+					}
+				}
+				return cols, true
+			}
+		} else if !seenViews[ref.Name] {
+			if viewSQL, isView, vErr := lookupView(context.Background(), mgr, ref.Name); vErr == nil && isView && viewSQL != "" {
+				if parsed, pErr := Parse(viewSQL); pErr == nil {
+					if viewSel, ok := parsed.(*SelectStmt); ok {
+						nextSeen := make(map[string]bool, len(seenViews)+1)
+						for k := range seenViews {
+							nextSeen[k] = true
+						}
+						nextSeen[ref.Name] = true
+						return collectOrderedSelectOutputColumnsSeen(viewSel, mgr, nil, nextSeen)
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func collectOrderedSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
+	if sel == nil {
+		return nil, false
+	}
+	scopeCTEs := ctes
+	if len(sel.With) > 0 {
+		scopeCTEs = make(map[string]*memTable, len(ctes)+len(sel.With))
+		for k, v := range ctes {
+			scopeCTEs[k] = v
+		}
+		for _, cte := range sel.With {
+			if len(cte.Columns) > 0 {
+				scopeCTEs[cte.Name] = &memTable{columns: cte.Columns}
+			} else if cteCols, ok := collectOrderedSelectOutputColumnsSeen(cte.Query, mgr, scopeCTEs, seenViews); ok {
+				scopeCTEs[cte.Name] = &memTable{columns: cteCols}
+			} else {
+				delete(scopeCTEs, cte.Name)
+			}
+		}
+	}
+	var out []string
+	for i, item := range sel.Select {
+		if item.Star {
+			fromCols, ok := collectOrderedTableRefColumnsSeen(sel.From, mgr, scopeCTEs, seenViews)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, fromCols...)
+			allJoins := make([]*JoinClause, 0, 1+len(sel.ExtraJoins))
+			if sel.Join != nil {
+				allJoins = append(allJoins, sel.Join)
+			}
+			allJoins = append(allJoins, sel.ExtraJoins...)
+			for _, j := range allJoins {
+				jRef := TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias, ColumnAliases: j.ColumnAliases}
+				jCols, ok := collectOrderedTableRefColumnsSeen(jRef, mgr, scopeCTEs, seenViews)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, jCols...)
+			}
+			continue
+		}
+		if item.Alias != "" {
+			out = append(out, item.Alias)
+			continue
+		}
+		if ident, ok := item.Expr.(*IdentExpr); ok && len(ident.Parts) > 0 {
+			out = append(out, ident.Parts[len(ident.Parts)-1])
+			continue
+		}
+		out = append(out, defaultExprName(item.Expr, fmt.Sprintf("col%d", i)))
+	}
+	return out, true
 }
 
 func collectSelectOutputColumns(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable) (map[string]bool, bool) {

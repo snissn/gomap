@@ -235,9 +235,9 @@ func TestPGWave3_PgInputIsValid(t *testing.T) {
 	}
 
 	// Unknown type errors
-	var dummy bool
+	var dummy any
 	if err := db.QueryRow(`SELECT pg_input_is_valid('1', 'nonexistent_type')`).Scan(&dummy); err == nil {
-		t.Fatalf("expected error for unknown type name")
+		t.Fatalf("expected error for unknown type name, got %v", dummy)
 	}
 }
 
@@ -276,14 +276,14 @@ func TestPGWave3_Format(t *testing.T) {
 	}
 
 	// NULL for %I -> error
-	var s string
+	var s any
 	if err := db.QueryRow(`SELECT format('%I', NULL)`).Scan(&s); err == nil {
-		t.Fatalf("expected error for format('%%I', NULL)")
+		t.Fatalf("expected error for format('%%I', NULL), got %v", s)
 	}
 
 	// Width exceeding maxScalarStringBytes -> error
 	if err := db.QueryRow(`SELECT format('%20000000s', 'a')`).Scan(&s); err == nil {
-		t.Fatalf("expected error for oversized format width")
+		t.Fatalf("expected error for oversized format width, got %v", s)
 	}
 }
 
@@ -396,7 +396,7 @@ func TestPGWave3_ToCharToDateToTimestampToNumber(t *testing.T) {
 		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
 			t.Fatalf("%s: err: %v", tc.sql, err)
 		}
-		if math.Abs(got-tc.want) > 1e-9 {
+		if !(math.Abs(got-tc.want) <= 1e-9) {
 			t.Fatalf("%s: got %v, want %v", tc.sql, got, tc.want)
 		}
 	}
@@ -583,8 +583,9 @@ func TestPGWave3_CodexRound1Regressions(t *testing.T) {
 	}{
 		{`SELECT regexp_instr('abc', '^.', 1, 2)`, 0},
 		{`SELECT regexp_instr('abc', '^.', 2, 1)`, 0},
-		{`SELECT regexp_instr('foobar', '\bbar', 4, 1)`, 0},
-		{`SELECT regexp_instr('foo bar', '\bbar', 4, 1)`, 5},
+		{`SELECT regexp_instr('foobar', '\ybar', 4, 1)`, 0},
+		{`SELECT regexp_instr('foo bar', '\ybar', 4, 1)`, 5},
+		{`SELECT regexp_instr('foo bar', '\bbar', 4, 1)`, 0},
 	}
 	for _, tc := range instrAnchorCases {
 		var got int64
@@ -666,7 +667,7 @@ func TestPGWave3_CodexRound2Regressions(t *testing.T) {
 		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
 			t.Fatalf("%s: err: %v", tc.sql, err)
 		}
-		if math.Abs(got-tc.want) > 1e-9 {
+		if !(math.Abs(got-tc.want) <= 1e-9) {
 			t.Fatalf("%s: got %v, want %v", tc.sql, got, tc.want)
 		}
 	}
@@ -898,8 +899,8 @@ func TestPGWave3_CodexRound6Regressions(t *testing.T) {
 		{`SELECT regexp_instr('abc', '^abc|bc', 2)`, 2},
 		{`SELECT regexp_instr('abc', '^abc|bc', 1)`, 1},
 		{`SELECT regexp_instr('abc', '^.', 2)`, 0},
-		{`SELECT regexp_instr('foobar', '\bbar', 4, 1)`, 0},
-		{`SELECT regexp_instr('foo bar', '\bbar', 4, 1)`, 5},
+		{`SELECT regexp_instr('foobar', '\ybar', 4, 1)`, 0},
+		{`SELECT regexp_instr('foo bar', '\ybar', 4, 1)`, 5},
 	}
 	for _, tc := range instrCases {
 		var got int64
@@ -1012,8 +1013,8 @@ func TestPGWave3_CodexRound8Regressions(t *testing.T) {
 		t.Fatalf("CompileExpr format err: %v", err)
 	}
 	v, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL)
-	if err != nil || v.AsString() != "" {
-		t.Fatalf("format many empty placeholders = (%q, %v), want (\"\", nil)", v.AsString(), err)
+	if err != nil || v.Kind != query.KindString || v.AsString() != "" {
+		t.Fatalf("format many empty placeholders = (%s, %q, %v), want (string, \"\", nil)", v.Kind, v.AsString(), err)
 	}
 
 	// 2. P2: Deduplicate JSON object keys (last-key-wins) before jsonb_set/jsonb_insert (#4820952027).
@@ -1057,14 +1058,14 @@ func TestPGWave3_CodexRound9Regressions(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	// P1: Zero-copy boundary probe in pgFindAllRegexpMatches avoids O(N^2) allocations (#4821034829).
-	// Verify both correctness and linear behavior on 10,000 'a' chars with '\b|a'.
+	// Verify both correctness and linear behavior on 10,000 'a' chars with '\y|a'.
 	var pos int64
-	if err := db.QueryRow(`SELECT regexp_instr($1, '\b|a', 1, 5000)`, strings.Repeat("a", 10000)).Scan(&pos); err != nil {
-		t.Fatalf("regexp_instr 10k '\\b|a' err: %v", err)
+	if err := db.QueryRow(`SELECT regexp_instr($1, '\y|a', 1, 5000)`, strings.Repeat("a", 10000)).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr 10k '\\y|a' err: %v", err)
 	}
-	// Under PostgreSQL longest-match semantics on '\b|a', 'a' (len 1) beats '\b' (len 0) at pos 1..10000.
+	// Under PostgreSQL longest-match semantics on '\y|a', 'a' (len 1) beats '\y' (len 0) at pos 1..10000.
 	if pos != 5000 {
-		t.Fatalf("regexp_instr 10k '\\b|a' occ 5000 = %d, want 5000", pos)
+		t.Fatalf("regexp_instr 10k '\\y|a' occ 5000 = %d, want 5000", pos)
 	}
 	// Verify multi-byte UTF-8 preceding rune works with in-place s[pos-prevSz:] slice.
 	if err := db.QueryRow(`SELECT regexp_instr('éaa', 'a+|^b', 2, 1, 0, 'n')`).Scan(&pos); err != nil {
@@ -1322,10 +1323,10 @@ func TestPGWave3_CodexRound14Regressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("to_char empty quoted literals err: %v", err)
 	}
-	if v.AsString() != "" {
-		t.Fatalf("to_char empty quoted literals = %q, want empty", v.AsString())
+	if v.Kind != query.KindString || v.AsString() != "" {
+		t.Fatalf("to_char empty quoted literals = (%s, %q), want (string, \"\")", v.Kind, v.AsString())
 	}
-	// Oversized timestamp output must fail with ErrMemoryLimitExceeded under a small ByteArena.
+	// Oversized timestamp output must fail with ErrMemoryLimitExceeded before arena copy under a small ByteArena.
 	bigTsFmt := strings.Repeat("YYYY", 500)
 	ceBig, err := query.CompileExpr(
 		query.Call("TO_CHAR", query.Lit(query.StringValue("2025-01-02 03:04:05")), query.Lit(query.StringValue(bigTsFmt))),
@@ -1335,8 +1336,12 @@ func TestPGWave3_CodexRound14Regressions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileExpr to_char big timestamp fmt err: %v", err)
 	}
-	if _, err := ceBig.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+	bigArena := query.NewByteArena(1024)
+	if _, err := ceBig.Eval(nil, query.RowMeta{}, bigArena, query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 		t.Fatalf("expected ErrMemoryLimitExceeded for oversized to_char timestamp output under 1KB ByteArena, got %v", err)
+	}
+	if bigArena.UsedBytes() != 0 {
+		t.Fatalf("expected scratch preflight to reject before allocating into arena, used=%d", bigArena.UsedBytes())
 	}
 
 	// 2. Reject to_number input when template consumes no digits (#4822917597).
@@ -1661,16 +1666,16 @@ func TestPGWave3_CodexRound21Regressions(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	// Clamp positive/negative jsonb_insert array indexes before applying insert_after
-	// so MaxInt does not overflow to MinInt and prepend (#4823934954).
+	// Clamp in-range int32 jsonb_insert array indexes before applying insert_after,
+	// and reject out-of-int32-range indexes per PostgreSQL setPathArray (#4823934954, #4825100016).
 	for _, tc := range []struct {
 		sql  string
 		want string
 	}{
-		{`SELECT jsonb_insert('[1,2,3]', '{9223372036854775807}', '9', true)`, `[1,2,3,9]`},
-		{`SELECT jsonb_insert('[1,2,3]', '{9223372036854775807}', '9', false)`, `[1,2,3,9]`},
-		{`SELECT jsonb_insert('[1,2,3]', '{-9223372036854775808}', '9', true)`, `[9,1,2,3]`},
-		{`SELECT jsonb_insert('[1,2,3]', '{-9223372036854775808}', '9', false)`, `[9,1,2,3]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{2147483647}', '9', true)`, `[1,2,3,9]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{2147483647}', '9', false)`, `[1,2,3,9]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{-2147483647}', '9', true)`, `[9,1,2,3]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{-2147483648}', '9', false)`, `[9,1,2,3]`},
 	} {
 		var got string
 		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
@@ -1678,6 +1683,15 @@ func TestPGWave3_CodexRound21Regressions(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+	for _, badSQL := range []string{
+		`SELECT jsonb_insert('[1,2,3]', '{9223372036854775807}', '9', true)`,
+		`SELECT jsonb_insert('[1,2,3]', '{-9223372036854775808}', '9', false)`,
+	} {
+		var got any
+		if err := db.QueryRow(badSQL).Scan(&got); err == nil {
+			t.Fatalf("%s: expected ERANGE error for out-of-int32 index, got %v", badSQL, got)
 		}
 	}
 }
@@ -1823,5 +1837,110 @@ func TestPGWave3_CodexRound26Regressions(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
 		}
+	}
+}
+
+func TestPGWave3_CodexRound27Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4825104043: view catalog metadata includes TableFunc output columns.
+	if _, err := db.Exec(`CREATE VIEW v_gs AS SELECT * FROM generate_series(1, 3) AS g(x)`); err != nil {
+		t.Fatalf("create view v_gs: %v", err)
+	}
+	var colName, dataType string
+	if err := db.QueryRow(`SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'v_gs'`).Scan(&colName, &dataType); err != nil {
+		t.Fatalf("information_schema.columns for v_gs: %v", err)
+	}
+	if colName != "x" || dataType != "bigint" {
+		t.Fatalf("v_gs catalog column = (%q, %q), want (\"x\", \"bigint\")", colName, dataType)
+	}
+
+	// 2. Codex P2 #4825104062: reject whitespace inside bytea hex digit pairs.
+	var valid bool
+	if err := db.QueryRow(`SELECT pg_input_is_valid('\xA B', 'bytea')`).Scan(&valid); err != nil || valid {
+		t.Fatalf("pg_input_is_valid('\\xA B', 'bytea') = (%v, %v), want (false, nil)", valid, err)
+	}
+	if err := db.QueryRow(`SELECT pg_input_is_valid('\xAB CD', 'bytea')`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("pg_input_is_valid('\\xAB CD', 'bytea') = (%v, %v), want (true, nil)", valid, err)
+	}
+
+	// 3. CodeRabbit #4825099824: PG17 integer input syntax (0x/0o/0b and '_' separators).
+	for _, tc := range []struct {
+		val  string
+		typ  string
+		want bool
+	}{
+		{"0x1_ff", "int4", true},
+		{"0o7_7", "int2", true},
+		{"0b1010_0101", "int4", true},
+		{"1_000_000", "int8", true},
+		{"0x8000", "int2", false},
+		{"-0x8000", "int2", true},
+		{"1__0", "int4", false},
+		{"_10", "int4", false},
+		{"10_", "int4", false},
+	} {
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.val, tc.typ).Scan(&valid); err != nil || valid != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = (%v, %v), want (%v, nil)", tc.val, tc.typ, valid, err, tc.want)
+		}
+	}
+
+	// 4. CodeRabbit #4825099837: preserve backslashes in format('%L', ...) using E'...' escaping.
+	var lit string
+	if err := db.QueryRow(`SELECT format('%L', $1)`, `a\b'c`).Scan(&lit); err != nil {
+		t.Fatalf("format('%%L', backslash) err: %v", err)
+	}
+	if lit != `E'a\\b''c'` {
+		t.Fatalf("format('%%L', backslash) = %q, want %q", lit, `E'a\\b''c'`)
+	}
+
+	// 5. CodeRabbit #4825099849: preserve exact integers > 2^53 in to_number.
+	var i64 int64
+	if err := db.QueryRow(`SELECT to_number('9007199254740993', '9999999999999999')`).Scan(&i64); err != nil {
+		t.Fatalf("to_number exact int64 err: %v", err)
+	}
+	if i64 != 9007199254740993 {
+		t.Fatalf("to_number('9007199254740993') = %d, want 9007199254740993", i64)
+	}
+
+	// 6. CodeRabbit #4825099908 & #4825099925: reject scalar JSONB roots and combined depth > 128.
+	for _, badSQL := range []string{
+		`SELECT jsonb_set('1', '{a}', '2')`,
+		`SELECT jsonb_set('1', '{}', '2')`,
+		`SELECT jsonb_insert('"hi"', '{a}', '2')`,
+	} {
+		var out any
+		if err := db.QueryRow(badSQL).Scan(&out); err == nil {
+			t.Fatalf("%s: expected error for scalar root target, got %v", badSQL, out)
+		}
+	}
+	deep70 := strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70)
+	var deepOut any
+	if err := db.QueryRow(`SELECT jsonb_set($1, $2, $3)`, deep70, "{"+strings.Repeat("a,", 69)+"a}", deep70).Scan(&deepOut); err == nil {
+		t.Fatalf("expected depth-exceeded error for combined jsonb depth > 128, got %v", deepOut)
+	}
+
+	// 7. CodeRabbit #4825099990: PG17 \b (backspace) and \y (word boundary).
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr($1, '\bbar')`, "foo\bbar").Scan(&pos); err != nil || pos != 4 {
+		t.Fatalf("regexp_instr backspace = (%d, %v), want (4, nil)", pos, err)
+	}
+
+	// 8. CodeRabbit #4825100027: validate all generate_series args before NULL shortcut.
+	if rows, err := db.Query(`SELECT * FROM generate_series(NULL, nonexistent_col)`); err == nil {
+		_ = rows.Close()
+		t.Fatalf("expected error for generate_series(NULL, nonexistent_col)")
+	}
+
+	// 9. CodeRabbit #4825100038: remove replaced column names from star-schema discovery for partial column aliases.
+	var corrOut int64
+	if err := db.QueryRow(`SELECT x FROM generate_series(20, 20) o(x) WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT 10 AS x, 20 AS z) s) d(a) WHERE x = z)`).Scan(&corrOut); err != nil {
+		t.Fatalf("partial column-alias star-schema correlation err: %v", err)
+	}
+	if corrOut != 20 {
+		t.Fatalf("partial column-alias star-schema correlation = %d, want 20", corrOut)
 	}
 }

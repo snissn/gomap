@@ -913,12 +913,33 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 		nullableByJoin bool
 	}
 	var sources []viewRelSource
-	addSource := func(name, alias string, subq *SelectStmt, nullable bool) error {
+	addSource := func(name, alias string, subq *SelectStmt, tf *TableFunc, colAliases []string, nullable bool) error {
 		var cols []catalogColumnInfo
 		var err error
 		switch {
+		case tf != nil:
+			colName := tableFuncOutputColName(tf, alias, colAliases)
+			if alias == "" {
+				alias = strings.ToLower(tf.Name)
+			}
+			cols = []catalogColumnInfo{{
+				name:     colName,
+				oid:      20,
+				typlen:   8,
+				notNull:  false,
+				dataType: "bigint",
+				udtName:  "int8",
+			}}
 		case subq != nil:
 			cols, err = catalogColumnsForSelect(ec, subq, localCTEs, visitedViews)
+			if err == nil && len(colAliases) > 0 {
+				renamed := make([]catalogColumnInfo, len(cols))
+				copy(renamed, cols)
+				for i := 0; i < len(renamed) && i < len(colAliases); i++ {
+					renamed[i].name = colAliases[i]
+				}
+				cols = renamed
+			}
 		case name != "":
 			if cteCols, ok := localCTEs[strings.ToLower(name)]; ok {
 				cols = cteCols
@@ -965,9 +986,9 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 			}
 		}
 		rightNullable := j.Kind == query.JoinLeft || j.IsFull
-		return addSource(j.Table, j.Alias, j.Subquery, rightNullable)
+		return addSource(j.Table, j.Alias, j.Subquery, j.TableFunc, j.ColumnAliases, rightNullable)
 	}
-	if err := addSource(sel.From.Name, sel.From.Alias, sel.From.Subquery, false); err != nil {
+	if err := addSource(sel.From.Name, sel.From.Alias, sel.From.Subquery, sel.From.TableFunc, sel.From.ColumnAliases, false); err != nil {
 		return nil, err
 	}
 	if sel.Unnest != nil && !sel.Unnest.AfterJoin {

@@ -2981,7 +2981,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
-		case "COUNT", "LENGTH":
+		case "PG_INPUT_IS_VALID":
+			return OIDBool
+		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND":
 			return OIDFloat8
