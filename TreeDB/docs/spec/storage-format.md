@@ -352,6 +352,32 @@ borrowed slice. Empty bases use a fixed empty-owner digest and have no
 normalized-vector row asset. Versions 1 through 3 retain the legacy
 embedded-vector layouts.
 
+`hnsw_search_pack_v1` wire versions `1` and `4` include a required persisted
+`document_id_hash` section (section kind `13`, `alignment = 8`), increasing the
+accepted section count for versions `1` and `4` by one (partition-local wire
+versions `2`, `3`, `5`, `6`, and `7` do not carry this section). The section
+stores an 8-byte-aligned little-endian `uint64` open-addressed linear-probing
+hash table mapping document IDs to 0-based pack ordinals so filtered ANN can
+resolve `SortedDocIDSet` allow-lists directly against mmap'd OS-page-cache
+memory with zero Go-heap sidecar allocation:
+
+- **Capacity:** `0` slots when `rows == 0`; otherwise the smallest power of 2
+  `>= max(16, rows + rows/2 + rows/6 + 1)` (load factor `<= 60%`).
+- **Hash function:** 64-bit FNV-1a (seeded with `offset64 ^ uint64(len(id))`,
+  mixing 8-byte little-endian words then trailing bytes) followed by the
+  Murmur3 `fmix64` finalizer (`h ^= h >> 33; h *= 0xff51afd7ed558ccd; h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53; h ^= h >> 33`).
+- **Slot encoding:** `0` denotes an empty slot. Each occupied slot stores
+  `(uint64(uint32(h >> 32)) << 32) | uint64(ord + 1)` where `ord` is the
+  0-based pack ordinal; probing starts at `h & (cap - 1)` and advances linearly
+  modulo `cap`, verifying exact doc ID bytes against `document_id_offsets` and
+  `document_id_bytes` whenever the 32-bit tag matches.
+- **Validation (fail-closed on open/decode):** section alignment (`8`), byte
+  length (`cap * 8`), element count (`cap`), and section CRC32 must match; when
+  `rows > 0`, every non-zero slot must have `1 <= uint32(slot) <= rows` and at
+  least one empty (`0`) slot must be present so probing is guaranteed to
+  terminate. Existing v1/v4 packs without section kind `13` are rejected on
+  decode and require rebuild (pre-alpha format).
+
 `hnsw_search_pack_v1` header metric codes at offset 48 support three float32
 vector metrics: `1` (`cosine_normalized_dot`, persisting unit-normalized FP32
 vectors), `2` (`l2`, persisting raw unnormalized FP32 vectors scored by

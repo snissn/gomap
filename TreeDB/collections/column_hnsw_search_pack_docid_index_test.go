@@ -290,3 +290,159 @@ func TestColumnHNSWSearchPackDocIDHashPersistedAndCorruptFailClosed(t *testing.T
 		t.Fatal("expected full document_id_hash table with no empty slot to fail closed")
 	}
 }
+
+func TestColumnHNSWSearchPackDocIDHashPersistedReopen(t *testing.T) {
+	ctx := context.Background()
+	const (
+		totalRows = 160
+		dims      = 32
+		topK      = 8
+	)
+	rng := rand.New(rand.NewSource(4242))
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := make([]float32, dims)
+		var norm2 float64
+		for d := 0; d < dims; d++ {
+			val := float32(rng.NormFloat64())
+			v[d] = val
+			norm2 += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for d := 0; d < dims; d++ {
+			v[d] *= inv
+		}
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("reopen-doc-%05d", i))
+		docs[i] = encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(ids[i]), fmt.Sprintf("b%d", i%4), i, "body", v)
+	}
+
+	def := VectorIndexDefinition{
+		Name:           "emb_reopen_idx",
+		Field:          "embedding",
+		Dimensions:     dims,
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 64,
+		EfSearch:       64,
+		Encoding:       VectorIndexEncodingFloat32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []QuantizedVectorIndexDefinition{
+			{Name: "scalar_u8", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+		},
+	}
+
+	dir := t.TempDir()
+	_, d1, col1, def := openColumnGraphRebuildTestCollectionWithDefV2A(t, dir, def, nil)
+	if _, err := col1.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col1.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	prevThresh := filteredVectorExactBitmapThresholdForTest
+	filteredVectorExactBitmapThresholdForTest = 24
+	t.Cleanup(func() { filteredVectorExactBitmapThresholdForTest = prevThresh })
+
+	// Build both a small allow-set (ExactBitmap) and larger allow-set (BitmapGatedHNSW).
+	var smallIDs, largeIDs [][]byte
+	for i := 0; i < totalRows; i++ {
+		if i%4 == 1 {
+			largeIDs = append(largeIDs, ids[i])
+			if len(smallIDs) < 16 {
+				smallIDs = append(smallIDs, ids[i])
+			}
+		}
+	}
+	smallSet := NewSortedDocIDSet(smallIDs)
+	largeSet := NewSortedDocIDSet(largeIDs)
+	query := vecs[1]
+
+	runSearch := func(c *Collection, mode VectorIndexQueryMode, qName string, allow SortedDocIDSet) []string {
+		t.Helper()
+		opts := VectorIndexSearchOptions{
+			IndexName:          def.Name,
+			Query:              query,
+			TopK:               topK,
+			EfSearch:           64,
+			QueryMode:          mode,
+			QuantizedIndexName: qName,
+		}
+		if mode == VectorIndexQueryModeQuantizedRerank {
+			opts.QuantizedRerankCandidates = 32
+		}
+		resp, err := c.SearchVectorIndexFiltered(ctx, opts, allow)
+		if err != nil {
+			t.Fatalf("SearchVectorIndexFiltered(mode=%v, allow=%d): %v", mode, len(allow.IDs), err)
+		}
+		if len(resp.Results) != topK {
+			t.Fatalf("SearchVectorIndexFiltered(mode=%v, allow=%d) len=%d want %d", mode, len(allow.IDs), len(resp.Results), topK)
+		}
+		out := make([]string, len(resp.Results))
+		for i, r := range resp.Results {
+			out[i] = string(r.ID)
+		}
+		return out
+	}
+
+	wantExactSmall := runSearch(col1, VectorIndexQueryModeExact, "", smallSet)
+	wantExactLarge := runSearch(col1, VectorIndexQueryModeExact, "", largeSet)
+	wantQuantLarge := runSearch(col1, VectorIndexQueryModeQuantizedRerank, "scalar_u8", largeSet)
+
+	if err := col1.manager.Close(); err != nil {
+		t.Fatalf("close manager before reopen: %v", err)
+	}
+	if err := d1.Close(); err != nil {
+		t.Fatalf("close db before reopen: %v", err)
+	}
+
+	// Reopen from disk without rebuilding and verify the persisted document_id_hash
+	// section loads cleanly and produces identical filtered ANN results.
+	d2 := openCollectionCommandWALDB(t, dir)
+	col2, err := NewCollectionManager(d2).OpenCollection("docs")
+	if err != nil {
+		_ = d2.Close()
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	defer func() {
+		_ = col2.manager.Close()
+		_ = d2.Close()
+	}()
+
+	gotExactSmall := runSearch(col2, VectorIndexQueryModeExact, "", smallSet)
+	gotExactLarge := runSearch(col2, VectorIndexQueryModeExact, "", largeSet)
+	gotQuantLarge := runSearch(col2, VectorIndexQueryModeQuantizedRerank, "scalar_u8", largeSet)
+
+	if !slices.Equal(gotExactSmall, wantExactSmall) {
+		t.Fatalf("reopen exact small mismatch: got=%v want=%v", gotExactSmall, wantExactSmall)
+	}
+	if !slices.Equal(gotExactLarge, wantExactLarge) {
+		t.Fatalf("reopen exact large mismatch: got=%v want=%v", gotExactLarge, wantExactLarge)
+	}
+	if !slices.Equal(gotQuantLarge, wantQuantLarge) {
+		t.Fatalf("reopen quantized large mismatch: got=%v want=%v", gotQuantLarge, wantQuantLarge)
+	}
+
+	// Verify the reopened cached search pack actually loaded the persisted
+	// document_id_hash section with the expected capacity.
+	searcher, err := col2.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: def.Name})
+	if err != nil {
+		t.Fatalf("OpenVectorIndexSearcher after reopen: %v", err)
+	}
+	defer func() { _ = searcher.Close() }()
+	pack, _, ok := searcher.hnswSearchPackSearchWithBufferRoute(columnVectorGraphNativeSearchQueryModeExact, columnVectorGraphNativeSearchStatsModeMinimal)
+	if !ok || pack == nil {
+		t.Fatal("expected prepared HNSW search pack after reopen")
+	}
+	wantCap := columnHNSWSearchPackDocIDHashTableCap(totalRows)
+	gotCap := uint64(len(pack.DocumentIDHash))
+	if gotCap == 0 {
+		gotCap = uint64(pack.documentIDHashChunks.length)
+	}
+	if gotCap != wantCap {
+		t.Fatalf("reopened pack document_id_hash cap=%d want %d", gotCap, wantCap)
+	}
+}
