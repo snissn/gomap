@@ -1864,6 +1864,9 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 			i += 2
 			continue
 		}
+		if hasPrefixFold(rest, "EEEE") || hasPrefixFold(rest, "RN") || hasPrefixFold(rest, "TH") || rest[0] == 'V' || rest[0] == 'v' {
+			return "", fmt.Errorf("to_char: unsupported numeric format pattern in %q", fmtStr)
+		}
 		c := fmtStr[i]
 		switch c {
 		case '9':
@@ -2255,6 +2258,11 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 	hasHH12 := false
 	hasDDD := false
 	ddd := 0
+	hasISO := false
+	isoYear := 1
+	isoWeek := 1
+	isoDay := 1
+	hasGreg := false
 	hasTZ := false
 	tzSign := 1
 	tzHour := 0
@@ -2325,6 +2333,43 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 
 		rest := fmtStr[fi:]
 		switch {
+		case hasPrefixFold(rest, "IYYY"):
+			after := rest[4:]
+			maxYearDigits := 4
+			if len(after) == 0 || (!isASCIIAlphaNum(after[0]) && !(after[0] == '"' && len(after) > 1 && after[1] >= '0' && after[1] <= '9')) {
+				maxYearDigits = 0
+			}
+			v, err := readDigits(maxYearDigits, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			isoYear = v
+			hasISO = true
+			fi += 4
+		case hasPrefixFold(rest, "IYY") || hasPrefixFold(rest, "IY") || hasPrefixFold(rest, "IDDD"):
+			return time.Time{}, fmt.Errorf("unsupported ISO date/time format pattern in %q", fmtStr)
+		case hasPrefixFold(rest, "IW"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 53 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: ISO week %d", v)
+			}
+			isoWeek = v
+			hasISO = true
+			fi += 2
+		case hasPrefixFold(rest, "ID"):
+			v, err := readDigits(1, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 7 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: ISO day %d", v)
+			}
+			isoDay = v
+			hasISO = true
+			fi += 2
 		case hasPrefixFold(rest, "YYYY"):
 			after := rest[4:]
 			maxYearDigits := 4
@@ -2336,6 +2381,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, err
 			}
 			year = v
+			hasGreg = true
 			fi += 4
 		case hasPrefixFold(rest, "YYY"):
 			v, err := readDigits(3, false)
@@ -2353,6 +2399,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			default:
 				year = 1000 + v
 			}
+			hasGreg = true
 			fi += 3
 		case hasPrefixFold(rest, "YY"):
 			v, err := readDigits(2, false)
@@ -2364,6 +2411,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			} else {
 				year = 2000 + v
 			}
+			hasGreg = true
 			fi += 2
 		case rest[0] == 'Y' || rest[0] == 'y':
 			v, err := readDigits(1, false)
@@ -2371,6 +2419,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, err
 			}
 			year = 2000 + v
+			hasGreg = true
 			fi++
 		case hasPrefixFold(rest, "MONTH"):
 			skipSpaces()
@@ -2618,6 +2667,14 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				hasTZ = true
 			}
 			fi += 2
+		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
+			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
+			hasPrefixFold(rest, "SSSS") || hasPrefixFold(rest, "DAY") ||
+			hasPrefixFold(rest, "DY") || hasPrefixFold(rest, "WW") ||
+			hasPrefixFold(rest, "CC") || hasPrefixFold(rest, "RM") ||
+			hasPrefixFold(rest, "TZ") || rest[0] == 'Q' || rest[0] == 'q' ||
+			rest[0] == 'J' || rest[0] == 'j':
+			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
 		default:
 			// Match literal separator / whitespace. In FX mode, each template separator
 			// consumes exactly one input rune without requiring character equality;
@@ -2676,6 +2733,27 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 	if hasTZ {
 		offSec := tzSign * (tzHour*3600 + tzMin*60)
 		loc = time.FixedZone("", offSec)
+	}
+
+	if hasISO {
+		if hasGreg || hasDDD {
+			return time.Time{}, fmt.Errorf("invalid combination of ISO and Gregorian date/time format patterns in %q", fmtStr)
+		}
+		jan4 := time.Date(isoYear, time.January, 4, hour, minute, second, nsec, loc)
+		isoWD := int(jan4.Weekday())
+		if isoWD == 0 {
+			isoWD = 7
+		}
+		week1Mon := jan4.AddDate(0, 0, -(isoWD - 1))
+		res := week1Mon.AddDate(0, 0, (isoWeek-1)*7+(isoDay-1))
+		gotYear, gotWeek := res.ISOWeek()
+		if gotYear != isoYear || gotWeek != isoWeek {
+			return time.Time{}, fmt.Errorf("ISO week %d out of range for ISO year %d", isoWeek, isoYear)
+		}
+		if hasTZ {
+			return res.UTC(), nil
+		}
+		return res, nil
 	}
 
 	if hasDDD {
@@ -2767,6 +2845,8 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 	}
 
 	inFrac := false
+	hasV := false
+	vScale := 0
 	for fi := 0; fi < len(fmtStr); {
 		if fmtStr[fi] == '"' {
 			fi++
@@ -2836,7 +2916,21 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 				}
 			}
 			fi++
+		case hasPrefixFold(rest, "EEEE") || hasPrefixFold(rest, "RN") || hasPrefixFold(rest, "TH"):
+			return Value{}, fmt.Errorf("to_number: unsupported numeric format pattern in %q", fmtStr)
+		case fmtStr[fi] == 'V' || fmtStr[fi] == 'v':
+			if hasV {
+				return Value{}, fmt.Errorf("to_number: multiple \"V\" in format %q", fmtStr)
+			}
+			if inFrac {
+				return Value{}, fmt.Errorf("to_number: cannot use \"V\" with decimal point in %q", fmtStr)
+			}
+			hasV = true
+			fi++
 		case fmtStr[fi] == '9' || fmtStr[fi] == '0':
+			if hasV {
+				vScale++
+			}
 			if !hasDigits && !inFrac {
 				consumeLeadingSign()
 			}
@@ -2849,6 +2943,9 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 			}
 			fi++
 		case fmtStr[fi] == '.' || fmtStr[fi] == 'D' || fmtStr[fi] == 'd':
+			if hasV {
+				return Value{}, fmt.Errorf("to_number: cannot use \"V\" with decimal point in %q", fmtStr)
+			}
 			inFrac = true
 			if !hasDot && si < len(s) && s[si] == '.' {
 				if err := appendNum('.'); err != nil {
@@ -2894,6 +2991,14 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 		return Value{}, fmt.Errorf("to_number: invalid input syntax for type numeric: %q", s)
 	}
 	numStr := string(numBuf[:nLen])
+	if hasV && vScale > 0 {
+		if len(numStr) <= vScale {
+			numStr = "0." + strings.Repeat("0", vScale-len(numStr)) + numStr
+		} else {
+			split := len(numStr) - vScale
+			numStr = numStr[:split] + "." + numStr[split:]
+		}
+	}
 	if !strings.ContainsRune(numStr, '.') {
 		// Preserve exact integer values without silent float64 rounding.
 		if neg {

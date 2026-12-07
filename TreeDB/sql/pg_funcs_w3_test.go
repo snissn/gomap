@@ -2455,3 +2455,75 @@ func TestPGWave3_CodexRound36Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound37Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4826666567: ISO week-date tokens (IYYY, IW, ID) in to_date and 2-arg to_timestamp,
+	// plus explicit rejection of unsupported date/time template patterns.
+	isoCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_date('2006-42-4', 'IYYY-IW-ID')`, "2006-10-19"},
+		{`SELECT to_date('2020-01-1', 'IYYY-IW-ID')`, "2019-12-30"},
+		{`SELECT to_date('2020-53-7', 'IYYY-IW-ID')`, "2021-01-03"},
+		{`SELECT to_timestamp('2006-42-4 09:30:00', 'IYYY-IW-ID HH24:MI:SS')`, "2006-10-19 09:30:00"},
+	}
+	for _, tc := range isoCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		`SELECT to_date('2006-53-1', 'IYYY-IW-ID')`,
+		`SELECT to_date('2006-42-8', 'IYYY-IW-ID')`,
+		`SELECT to_date('06-42-4', 'IY-IW-ID')`,
+		`SELECT to_date('2006-42-4', 'YYYY-IW-ID')`,
+		`SELECT to_date('2006-01', 'YYYY-Q')`,
+	} {
+		var out any
+		if err := db.QueryRow(bad).Scan(&out); err == nil {
+			t.Fatalf("%s: expected error, got %v", bad, out)
+		}
+	}
+
+	// 2. Codex P2 #4826666596: V scaling in to_number + explicit errors on unsupported numeric tokens.
+	numCases := []struct {
+		query string
+		want  float64
+	}{
+		{`SELECT to_number('1234', '99V99')`, 12.34},
+		{`SELECT to_number('-1234', 'S99V99')`, -12.34},
+		{`SELECT to_number('5', '99V99')`, 0.05},
+		{`SELECT to_number('12', '99V99')`, 0.12},
+	}
+	for _, tc := range numCases {
+		var got float64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if !(math.Abs(got-tc.want) <= 1e-9) {
+			t.Fatalf("%s = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		`SELECT to_number('12.34', '99V9.9')`,
+		`SELECT to_number('1234', '9V9V9')`,
+		`SELECT to_number('1.2E3', '9.9EEEE')`,
+		`SELECT to_number('XIV', 'RN')`,
+		`SELECT to_char(12.34, '99V99')`,
+	} {
+		var out any
+		if err := db.QueryRow(bad).Scan(&out); err == nil {
+			t.Fatalf("%s: expected error, got %v", bad, out)
+		}
+	}
+}
