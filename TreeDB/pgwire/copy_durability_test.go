@@ -3,6 +3,7 @@ package pgwire
 import (
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,6 +11,8 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
+	"github.com/snissn/gomap/TreeDB/internal/powerlossoracle"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
 func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
@@ -70,10 +73,28 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 			if err := db.Checkpoint(); err != nil {
 				t.Fatal(err)
 			}
+			var model *powerlossoracle.Model
+			if tc.mode == backenddb.DurabilityDurable && tc.name != "durable_seal_error" {
+				model, err = powerlossoracle.Capture(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var observeMu sync.Mutex
+			var stableAtSeal atomic.Pointer[powerlossoracle.Model]
 			var attempted, sealed atomic.Bool
 			allowSeal := make(chan struct{})
 			sealErr := errors.New("injected COPY root publication failure")
-			restore := durabilitycut.Install(func(e durabilitycut.Event) error {
+			restore := sync.OnceFunc(durabilitycut.Install(func(e durabilitycut.Event) error {
+				if model != nil {
+					// Consume borrowed file handles in the callback. Serialize the
+					// observation and clone so later I/O cannot enter this cut.
+					observeMu.Lock()
+					defer observeMu.Unlock()
+					if err := model.Observe(dir, e); err != nil {
+						return err
+					}
+				}
 				if e.Root != dir || e.Resource != durabilitycut.ResourceMeta {
 					return nil
 				}
@@ -87,10 +108,13 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 						<-allowSeal
 					}
 				case durabilitycut.AfterMetaSync:
+					if model != nil {
+						stableAtSeal.Store(model.Clone())
+					}
 					sealed.Store(true)
 				}
 				return nil
-			})
+			}))
 			defer restore()
 			defer close(allowSeal)
 			if extended {
@@ -134,6 +158,7 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 				return
 			}
 			expectCommandComplete(t, c, "COPY 1")
+			image := stableAtSeal.Load()
 			if got, want := sealed.Load(), tc.mode == backenddb.DurabilityDurable; got != want {
 				t.Fatalf("at CommandComplete: physical root sealed = %v, want %v", got, want)
 			}
@@ -141,12 +166,45 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 				c.writeSync()
 			}
 			expectReady(t, c, 'I')
-			if tc.mode == backenddb.DurabilityDurable {
-				res := c.simpleQuery("SELECT name FROM copy_durable")
-				if res.err != nil || len(res.rows) != 1 || len(res.rows[0]) != 1 || string(res.rows[0][0]) != "alice" {
-					t.Fatalf("SELECT after successful COPY: %+v", res)
-				}
+			if model != nil {
+				restore()
+				requireRecoveredCopy(t, image, extended)
 			}
 		})
+	}
+}
+
+func requireRecoveredCopy(t *testing.T, image *powerlossoracle.Model, rowTable bool) {
+	t.Helper()
+	if image == nil {
+		t.Fatal("COPY acknowledged without a stable root image")
+	}
+	dir := t.TempDir()
+	if err := image.MaterializeStable(dir); err != nil {
+		t.Fatal(err)
+	}
+	// Materialization created fresh inodes. Reopen with the physical
+	// identities recorded by the stable image, as a real restart would.
+	restoreIDs, err := image.InstallStableIdentityOverrides(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoreIDs()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("reopen acknowledged COPY image: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := collections.NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+	sqlDB := tdbsql.OpenDB(mgr)
+	defer func() { _ = sqlDB.Close() }()
+	query := "SELECT name FROM copy_durable WHERE _id = 'k1'"
+	if rowTable {
+		query = "SELECT name FROM copy_durable WHERE id = 1"
+	}
+	var name string
+	if err := sqlDB.QueryRow(query).Scan(&name); err != nil || name != "alice" {
+		t.Fatalf("recovered COPY row: name=%q err=%v", name, err)
 	}
 }
