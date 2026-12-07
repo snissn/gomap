@@ -3820,17 +3820,33 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 
 	const maxRegexpScanBytes int64 = 64 << 20 // 64 MiB cumulative scan work cap
 	var scannedBytes int64
+	findBounded := func(rx *regexp.Regexp, text string) ([]int, error) {
+		rr := pgCountingRuneReader{
+			s:       text,
+			scanned: &scannedBytes,
+			limit:   maxRegexpScanBytes,
+		}
+		loc := rx.FindReaderSubmatchIndex(&rr)
+		if rr.exceeded {
+			return nil, fmt.Errorf("%w: regular expression scan work (%d bytes) exceeds budget (%d bytes)", ErrMemoryLimitExceeded, scannedBytes, maxRegexpScanBytes)
+		}
+		return loc, nil
+	}
 	var results [][]int
 	var refineScratch *pgPOSIXSubmatchScratch
 	pos := startByte
 	for len(results) < limit && pos <= len(s) {
-		scannedBytes += int64(len(s)-pos) + 1
+		scannedBytes++
 		if scannedBytes > maxRegexpScanBytes {
 			return nil, fmt.Errorf("%w: regular expression scan work (%d bytes) exceeds budget (%d bytes)", ErrMemoryLimitExceeded, scannedBytes, maxRegexpScanBytes)
 		}
 		var m []int
 		if pos == 0 {
-			m = re.FindStringSubmatchIndex(s)
+			var err error
+			m, err = findBounded(re, s)
+			if err != nil {
+				return nil, err
+			}
 			if m == nil {
 				break
 			}
@@ -3840,7 +3856,10 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 			}
 			if !hasLineOrWord {
 				sub := s[pos:]
-				cand := reSuffix.FindStringSubmatchIndex(sub)
+				cand, err := findBounded(reSuffix, sub)
+				if err != nil {
+					return nil, err
+				}
 				if cand == nil {
 					break
 				}
@@ -3860,7 +3879,10 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 					prevSz = 1
 				}
 				probe := s[pos-prevSz:]
-				ap := reAfterPrev.FindStringSubmatchIndex(probe)
+				ap, err := findBounded(reAfterPrev, probe)
+				if err != nil {
+					return nil, err
+				}
 				if ap == nil {
 					break
 				}
@@ -3869,7 +3891,10 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 				if mPrevSz <= 0 {
 					mPrevSz = 1
 				}
-				az := reAtZero.FindStringSubmatchIndex(s[matchPos-mPrevSz:])
+				az, err := findBounded(reAtZero, s[matchPos-mPrevSz:])
+				if err != nil {
+					return nil, err
+				}
 				if az == nil {
 					break
 				}
@@ -3908,6 +3933,39 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 		}
 	}
 	return results, nil
+}
+
+type pgCountingRuneReader struct {
+	s        string
+	pos      int
+	scanned  *int64
+	limit    int64
+	exceeded bool
+}
+
+func (r *pgCountingRuneReader) ReadRune() (rune, int, error) {
+	if r.pos >= len(r.s) {
+		return 0, 0, io.EOF
+	}
+	b := r.s[r.pos]
+	var rv rune
+	var sz int
+	if b < utf8.RuneSelf {
+		rv = rune(b)
+		sz = 1
+	} else {
+		rv, sz = utf8.DecodeRuneInString(r.s[r.pos:])
+		if sz <= 0 {
+			sz = 1
+		}
+	}
+	r.pos += sz
+	*r.scanned += int64(sz)
+	if *r.scanned > r.limit {
+		r.exceeded = true
+		return 0, 0, io.EOF
+	}
+	return rv, sz, nil
 }
 
 func pgRegexpMatchLimit(numSub int, plan *pgPOSIXSubmatchPlan, arena *ByteArena) (int, error) {

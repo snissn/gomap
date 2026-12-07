@@ -2162,3 +2162,70 @@ func TestPGWave3_CodexRound31Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound32Regressions(t *testing.T) {
+	// Codex P2 #4825881210: charge actual bytes scanned by RE2 instead of untouched suffixes.
+	arena := query.NewByteArena(32 << 20)
+	meta := query.RowMeta{}
+
+	// 1. Linear global match: repeat('a', 12000) with 'a', 'g' must succeed with 12,000 matches.
+	ceLin, err := query.CompileExpr(
+		query.Call("REGEXP_MATCHES",
+			query.Lit(query.StringValue(strings.Repeat("a", 12000))),
+			query.Lit(query.StringValue("a")),
+			query.Lit(query.StringValue("g")),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr linear regexp_matches: %v", err)
+	}
+	gotLin, err := ceLin.Eval(nil, meta, arena, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("linear regexp_matches(repeat('a', 12000), 'a', 'g') unexpected error: %v", err)
+	}
+	if gotLin.Kind != query.KindArray || len(gotLin.Elems) != 12000 {
+		t.Fatalf("linear regexp_matches = (%v, len=%d), want KindArray len=12000", gotLin.Kind, len(gotLin.Elems))
+	}
+
+	// 2. Pathological suffix-scanning global match: 'a.*z|a' over 20,000 'a's scans O(N^2) bytes
+	// and must still trip the 64 MiB scan work budget.
+	arena.Reset()
+	cePath, err := query.CompileExpr(
+		query.Call("REGEXP_MATCHES",
+			query.Lit(query.StringValue(strings.Repeat("a", 20000))),
+			query.Lit(query.StringValue("a.*z|a")),
+			query.Lit(query.StringValue("g")),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr pathological regexp_matches: %v", err)
+	}
+	if _, err := cePath.Eval(nil, meta, arena, query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("pathological regexp_matches: expected ErrMemoryLimitExceeded, got %v", err)
+	}
+
+	// 3. Anchor preservation (^ and \y) across global matches with FindReaderSubmatchIndex.
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	var anchorOut string
+	if err := db.QueryRow(`SELECT regexp_matches('foo bar foo', '\yfoo\y', 'g')`).Scan(&anchorOut); err != nil {
+		t.Fatalf("word-boundary global regexp_matches err: %v", err)
+	}
+	if anchorOut != `[["foo"],["foo"]]` {
+		t.Fatalf("word-boundary global regexp_matches = %q, want %q", anchorOut, `[["foo"],["foo"]]`)
+	}
+	var startAnchorOut string
+	if err := db.QueryRow(`SELECT regexp_matches('aaa', '^a', 'g')`).Scan(&startAnchorOut); err != nil {
+		t.Fatalf("start-anchor global regexp_matches err: %v", err)
+	}
+	if startAnchorOut != `[["a"]]` {
+		t.Fatalf("start-anchor global regexp_matches = %q, want %q", startAnchorOut, `[["a"]]`)
+	}
+}
