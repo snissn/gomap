@@ -6,8 +6,10 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openCTASTestDB(t *testing.T) *stdsql.DB {
@@ -504,6 +506,36 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		if !bytes.Equal(b1, []byte{0xde, 0xad, 0xbe, 0xef}) || !bytes.Equal(b2, []byte{0x01, 0x02}) {
 			t.Fatalf("got b1=%x b2=%x, want deadbeef and 0102", b1, b2)
+		}
+	})
+
+	t.Run("preserve_bson_objectid_and_datetime_in_ctas_objects", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bson_docs ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_docs: %v", err)
+		}
+		oid := bson.NewObjectID()
+		ts := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"oid": oid,
+				"ts":  ts,
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_docs (_id, _doc) VALUES ('d1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_docs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_cp AS SELECT payload FROM bson_docs`); err != nil {
+			t.Fatalf("CTAS bson_cp: %v", err)
+		}
+		var oidIsNull, tsIsNull bool
+		if err := db.QueryRow(`SELECT payload.oid IS NULL, payload.ts IS NULL FROM bson_cp`).Scan(&oidIsNull, &tsIsNull); err != nil {
+			t.Fatalf("SELECT bson_cp null check: %v", err)
+		}
+		if oidIsNull || tsIsNull {
+			t.Fatalf("expected non-null oid and ts in bson_cp, got oidIsNull=%v tsIsNull=%v", oidIsNull, tsIsNull)
 		}
 	})
 }

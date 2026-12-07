@@ -1192,17 +1192,17 @@ func execCreateTableAsSelect(
 	createStmt.AsSelect = nil
 	createStmt.WithNoData = false
 	createStmt.Columns = colDefs
-	hasBytes, hasNestedBytes, hasLargeUint64 := ctasInspectBinaryAndUint64(colDefs, rows)
+	hasBytes, needsBSON, hasLargeUint64 := ctasInspectBSONRequirements(colDefs, rows)
 	explicitDocFmt := ""
 	for _, opt := range createStmt.Options {
 		if opt.Key == "document_format" && !opt.IsList {
 			explicitDocFmt = strings.ToLower(strings.TrimSpace(opt.Value))
 		}
 	}
-	if !createStmt.HasEngine && (mixedTypes || hasNestedBytes) {
-		if hasBytes || hasNestedBytes {
+	if !createStmt.HasEngine && (mixedTypes || needsBSON) {
+		if hasBytes || needsBSON {
 			if hasLargeUint64 || (explicitDocFmt != "" && explicitDocFmt != "bson") {
-				return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve BYTEA values alongside mixed-type or nested binary columns without BSON document storage", ErrUnsupportedSQL, stmt.Name)
+				return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve native BSON/BYTEA values without BSON document storage", ErrUnsupportedSQL, stmt.Name)
 			}
 			if explicitDocFmt == "" {
 				optsCopy := make([]DDLOption, len(createStmt.Options), len(createStmt.Options)+1)
@@ -1213,8 +1213,8 @@ func execCreateTableAsSelect(
 		}
 		createStmt.Engine = "document"
 		createStmt.HasEngine = true
-	} else if hasNestedBytes && !(createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") && explicitDocFmt == "bson") {
-		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA elements in JSON columns; use ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
+	} else if needsBSON && !(createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") && explicitDocFmt == "bson") {
+		return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve nested BYTEA or native BSON ObjectID/DateTime values without ENGINE = document WITH (document_format = 'bson')", ErrUnsupportedSQL, stmt.Name)
 	}
 	if createStmt.HasEngine && strings.EqualFold(strings.TrimSpace(createStmt.Engine), "document") {
 		// Document collections manage _id implicitly and reject _id in declared columns.
@@ -1260,7 +1260,7 @@ func execCreateTableAsSelect(
 	return n, nil
 }
 
-func ctasInspectBinaryAndUint64(colDefs []ColumnDef, rows [][]query.Value) (hasBytes bool, hasNestedBytes bool, hasLargeUint64 bool) {
+func ctasInspectBSONRequirements(colDefs []ColumnDef, rows [][]query.Value) (hasBytes bool, needsBSON bool, hasLargeUint64 bool) {
 	for _, c := range colDefs {
 		if strings.EqualFold(c.TypeName, "BYTEA") {
 			hasBytes = true
@@ -1272,8 +1272,10 @@ func ctasInspectBinaryAndUint64(colDefs []ColumnDef, rows [][]query.Value) (hasB
 		case query.KindBytes:
 			hasBytes = true
 			if nested {
-				hasNestedBytes = true
+				needsBSON = true
 			}
+		case query.KindObjectID, query.KindDateTime:
+			needsBSON = true
 		case query.KindUint64:
 			if v.U64 > math.MaxInt64 {
 				hasLargeUint64 = true
@@ -1293,7 +1295,7 @@ func ctasInspectBinaryAndUint64(colDefs []ColumnDef, rows [][]query.Value) (hasB
 			walk(v, false)
 		}
 	}
-	return hasBytes, hasNestedBytes, hasLargeUint64
+	return hasBytes, needsBSON, hasLargeUint64
 }
 
 func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, tableName string) ([]ColumnDef, []string, bool, error) {

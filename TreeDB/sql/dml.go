@@ -1491,6 +1491,15 @@ func queryValueToGo(v query.Value) any {
 		return v.AsString()
 	case query.KindBytes:
 		return append([]byte(nil), v.Bytes...)
+	case query.KindDateTime:
+		return time.UnixMilli(v.I64).UTC()
+	case query.KindObjectID:
+		if len(v.Bytes) == 12 {
+			var oid bson.ObjectID
+			copy(oid[:], v.Bytes)
+			return oid
+		}
+		return append([]byte(nil), v.Bytes...)
 	case query.KindArray:
 		out := make([]any, len(v.Elems))
 		for i, e := range v.Elems {
