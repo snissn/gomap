@@ -5853,7 +5853,11 @@ func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog
 		!db.testFailCommandWALFlush.Load() &&
 		durableAppliedLSN >= frontier
 	if advanced {
-		if err := db.syncCommandWALDependenciesWithSealedDebt(frontier, nil, sealed); err != nil {
+		// When the durable root that just crossed WaitThrough already covers
+		// every command frame through frontier, skip fsyncing already-closed
+		// rotated WAL segments (and their rotation namespaces) that cleanup is
+		// about to unlink, while still syncing any non-WAL resource dependencies.
+		if err := db.syncCommandWALDependenciesWithRotationMode(frontier, nil, sealed, coveredByDurableRoot, coveredByDurableRoot); err != nil {
 			return false, false, err
 		}
 	}

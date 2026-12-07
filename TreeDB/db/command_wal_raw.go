@@ -1461,6 +1461,10 @@ func (db *DB) syncCommandWALDependenciesWithSealedDebt(lsn uint64, extra *rootpu
 }
 
 func (db *DB) syncCommandWALDependenciesWithOptions(lsn uint64, extra *rootpublication.StableResourceSet, sealed commitlog.SealedRotationDebt, deferRotationNamespaces bool) error {
+	return db.syncCommandWALDependenciesWithRotationMode(lsn, extra, sealed, deferRotationNamespaces, false)
+}
+
+func (db *DB) syncCommandWALDependenciesWithRotationMode(lsn uint64, extra *rootpublication.StableResourceSet, sealed commitlog.SealedRotationDebt, deferRotationNamespaces, skipCoveredRotationFiles bool) error {
 	if db == nil || lsn == 0 {
 		return nil
 	}
@@ -1484,15 +1488,17 @@ func (db *DB) syncCommandWALDependenciesWithOptions(lsn uint64, extra *rootpubli
 	}); err != nil {
 		return err
 	}
-	if err := db.commandWALDebt.syncRotationFilesThrough(db.dir, db.commandWALDir, lsn, sealed); err != nil {
-		db.commandWALDebt.noteRetryThrough(lsn)
-		return err
+	if !skipCoveredRotationFiles {
+		if err := db.commandWALDebt.syncRotationFilesThrough(db.dir, db.commandWALDir, lsn, sealed); err != nil {
+			db.commandWALDebt.noteRetryThrough(lsn)
+			return err
+		}
 	}
 	if err := stabilizeCommandWALResourceNamespaces(view); err != nil {
 		db.commandWALDebt.noteRetryThrough(lsn)
 		return err
 	}
-	if !deferRotationNamespaces {
+	if !deferRotationNamespaces && !skipCoveredRotationFiles {
 		if err := db.commandWALDebt.stabilizeRotationNamespacesThrough(db.dir, db.commandWALDir, lsn); err != nil {
 			db.commandWALDebt.noteRetryThrough(lsn)
 			return err
