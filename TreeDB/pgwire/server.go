@@ -2165,11 +2165,11 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 	case *tdbsql.ShowTablesStmt:
 		return true, "SHOW", false
 	case *tdbsql.InsertStmt:
-		return false, "INSERT 0 ", true
+		return len(s.Returning) > 0, "INSERT 0 ", true
 	case *tdbsql.UpdateStmt:
-		return false, "UPDATE ", true
+		return len(s.Returning) > 0, "UPDATE ", true
 	case *tdbsql.DeleteStmt:
-		return false, "DELETE ", true
+		return len(s.Returning) > 0, "DELETE ", true
 	case *tdbsql.CreateTableStmt:
 		return false, "CREATE TABLE", false
 	case *tdbsql.DropTableStmt:
@@ -2178,7 +2178,7 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE INDEX", false
 	}
 	switch firstKeywordUpper(rawSQL) {
-	case "SELECT":
+	case "SELECT", "TABLE":
 		return true, "SELECT ", true
 	case "EXPLAIN":
 		return true, "EXPLAIN", false
@@ -2534,9 +2534,56 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			cols = append(cols, colDesc{Name: name, OID: oid})
 		}
 		return cols
+	case *tdbsql.InsertStmt:
+		return c.describeReturningAST(s.Table, s.Returning)
+	case *tdbsql.UpdateStmt:
+		return c.describeReturningAST(s.Table, s.Returning)
+	case *tdbsql.DeleteStmt:
+		return c.describeReturningAST(s.Table, s.Returning)
 	default:
 		return nil
 	}
+}
+
+func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem) []colDesc {
+	if len(items) == 0 {
+		return nil
+	}
+	schema := c.lookupRowSchema(table)
+	scope := &selectSchemaScope{
+		primaryTable: table,
+		primaryOIDs:  schemaOIDMap(schema),
+	}
+	cols := make([]colDesc, 0, len(items))
+	for i, item := range items {
+		if item.Star {
+			if schema != nil && len(schema.Columns) > 0 {
+				for _, sc := range schema.Columns {
+					oid := scope.primaryOIDs[sc.Name]
+					if oid == 0 {
+						oid = OIDText
+					}
+					cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+				}
+			} else {
+				cols = append(cols,
+					colDesc{Name: "_id", OID: OIDText},
+					colDesc{Name: "_doc", OID: OIDJSON},
+				)
+			}
+			continue
+		}
+		name := item.Alias
+		oid := inferExprOID(item.Expr, scope)
+		if name == "" {
+			name = inferExprName(item.Expr, i)
+		}
+		if oid == 0 {
+			oid = OIDText
+		}
+		cols = append(cols, colDesc{Name: name, OID: oid})
+	}
+	return cols
 }
 
 func colsMatchSignature(cached, live []colDesc) bool {

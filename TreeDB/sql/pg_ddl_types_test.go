@@ -1,0 +1,328 @@
+package sql_test
+
+import (
+	"bytes"
+	"context"
+	stdsql "database/sql"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func openPGDDLTestDB(t *testing.T, opts ...tdbsql.Option) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	dir := t.TempDir()
+	mgr, closeMgr := openNonWALBackendTestManager(t, dir)
+	db := tdbsql.OpenDB(mgr, opts...)
+	return db, mgr, func() {
+		_ = db.Close()
+		closeMgr()
+	}
+}
+
+func TestPGDDLColumnTypesCreateAndAlter(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	_, err := db.ExecContext(ctx, `
+		CREATE TABLE pg_types_tbl (
+			id SERIAL PRIMARY KEY,
+			sm SMALLSERIAL,
+			bg BIGSERIAL,
+			price NUMERIC(10, 2),
+			qty NUMERIC(5),
+			ratio DECIMAL(8, 3),
+			raw_num NUMERIC,
+			d DATE,
+			ts TIMESTAMP,
+			ts_p TIMESTAMP(6),
+			ts_wtz TIMESTAMP WITH TIME ZONE,
+			ts_p_wtz TIMESTAMP(3) WITH TIME ZONE,
+			ts_wotz TIMESTAMP WITHOUT TIME ZONE,
+			tstz TIMESTAMPTZ,
+			tstz_p TIMESTAMPTZ(6),
+			nm NAME,
+			o OID,
+			bin BYTEA
+		)
+	`)
+	if err != nil {
+		t.Fatalf("CREATE TABLE pg_types_tbl: %v", err)
+	}
+
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO pg_types_tbl (price, qty, ratio, raw_num, d, ts, ts_p, ts_wtz, ts_p_wtz, ts_wotz, tstz, tstz_p, nm, o, bin)
+		VALUES (19.95, 42, 0.125, 3.5, '2026-12-07', '2026-12-07 01:02:03', '2026-12-07 01:02:03.123456',
+		        '2026-12-07 01:02:03+00', '2026-12-07 01:02:03.123+00', '2026-12-07 01:02:03',
+		        '2026-12-07T01:02:03Z', '2026-12-07T01:02:03.654321Z', 'pg_catalog', 16384, '\xdeadbeef')
+	`)
+	if err != nil {
+		t.Fatalf("INSERT pg_types_tbl: %v", err)
+	}
+
+	var (
+		id, sm, bg, o                     int64
+		price, qty, ratio, rawNum         float64
+		d, ts, tsP, tsWTZ, tsPWTZ, tsWOTZ string
+		tstz, tstzP, nm                   string
+		bin                               []byte
+	)
+	err = db.QueryRowContext(ctx, `
+		SELECT id, sm, bg, price, qty, ratio, raw_num, d, ts, ts_p, ts_wtz, ts_p_wtz, ts_wotz, tstz, tstz_p, nm, o, bin
+		FROM pg_types_tbl
+	`).Scan(&id, &sm, &bg, &price, &qty, &ratio, &rawNum, &d, &ts, &tsP, &tsWTZ, &tsPWTZ, &tsWOTZ, &tstz, &tstzP, &nm, &o, &bin)
+	if err != nil {
+		t.Fatalf("SELECT pg_types_tbl: %v", err)
+	}
+	if id != 1 || sm != 1 || bg != 1 {
+		t.Fatalf("serial columns = (%d, %d, %d), want (1, 1, 1)", id, sm, bg)
+	}
+	if price != 19.95 || qty != 42 || ratio != 0.125 || rawNum != 3.5 {
+		t.Fatalf("numeric columns = (%v, %v, %v, %v)", price, qty, ratio, rawNum)
+	}
+	if d != "2026-12-07" || nm != "pg_catalog" || o != 16384 {
+		t.Fatalf("date/name/oid = (%q, %q, %d)", d, nm, o)
+	}
+	if !bytes.Equal(bin, []byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatalf("bytea = %x, want deadbeef", bin)
+	}
+
+	// ALTER TABLE ADD COLUMN with PG column types including SERIAL backfill.
+	for _, ddl := range []string{
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_num NUMERIC(12, 4)",
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_date DATE",
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_tz TIMESTAMP WITH TIME ZONE",
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_name NAME",
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_oid OID",
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_bin BYTEA",
+		"ALTER TABLE pg_types_tbl ADD COLUMN extra_seq SERIAL",
+	} {
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
+	var extraSeq int64
+	if err := db.QueryRowContext(ctx, "SELECT extra_seq FROM pg_types_tbl WHERE id = 1").Scan(&extraSeq); err != nil {
+		t.Fatalf("SELECT extra_seq: %v", err)
+	}
+	if extraSeq != 1 {
+		t.Fatalf("backfilled extra_seq = %d, want 1", extraSeq)
+	}
+}
+
+func TestPGSerialAutoIncrementExplicitAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Session 1: create, insert omitted, explicit, DEFAULT, multi-row.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 1: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+
+		if _, err := db.ExecContext(ctx, "CREATE TABLE items (id SERIAL PRIMARY KEY, label TEXT NOT NULL)"); err != nil {
+			t.Fatalf("CREATE TABLE items: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "INSERT INTO items (label) VALUES ('a'), ('b')"); err != nil {
+			t.Fatalf("INSERT omitted: %v", err)
+		}
+		// Explicit value higher than sequence must be preserved and advance sequence.
+		if _, err := db.ExecContext(ctx, "INSERT INTO items (id, label) VALUES (10, 'explicit')"); err != nil {
+			t.Fatalf("INSERT explicit: %v", err)
+		}
+		// Next omitted insert must advance to 11.
+		if _, err := db.ExecContext(ctx, "INSERT INTO items (label) VALUES ('after_explicit')"); err != nil {
+			t.Fatalf("INSERT after explicit: %v", err)
+		}
+		// Positional DEFAULT must advance to 12.
+		if _, err := db.ExecContext(ctx, "INSERT INTO items VALUES (DEFAULT, 'via_default')"); err != nil {
+			t.Fatalf("INSERT DEFAULT: %v", err)
+		}
+		// Explicit NULL must fail closed.
+		if _, err := db.ExecContext(ctx, "INSERT INTO items (id, label) VALUES (NULL, 'bad')"); err == nil {
+			t.Fatalf("expected NOT NULL failure for explicit NULL in SERIAL column")
+		}
+
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	// Session 2: reopen and verify sequence continues at 13.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 2: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = db.Close()
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		if _, err := db.ExecContext(ctx, "INSERT INTO items (label) VALUES ('after_reopen')"); err != nil {
+			t.Fatalf("INSERT after reopen: %v", err)
+		}
+
+		rows, err := db.QueryContext(ctx, "SELECT id, label FROM items ORDER BY id ASC")
+		if err != nil {
+			t.Fatalf("SELECT items: %v", err)
+		}
+		defer rows.Close()
+
+		type rec struct {
+			id    int64
+			label string
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.id, &r.label); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		want := []rec{
+			{1, "a"},
+			{2, "b"},
+			{10, "explicit"},
+			{11, "after_explicit"},
+			{12, "via_default"},
+			{13, "after_reopen"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("row[%d] = %v, want %v", i, got[i], want[i])
+			}
+		}
+
+		// TRUNCATE resets sequence back to 1.
+		if _, err := db.ExecContext(ctx, "TRUNCATE TABLE items"); err != nil {
+			t.Fatalf("TRUNCATE: %v", err)
+		}
+		var nextID int64
+		if err := db.QueryRowContext(ctx, "INSERT INTO items (label) VALUES ('fresh') RETURNING id").Scan(&nextID); err != nil {
+			t.Fatalf("INSERT after TRUNCATE: %v", err)
+		}
+		if nextID != 1 {
+			t.Fatalf("id after TRUNCATE = %d, want 1", nextID)
+		}
+	}
+}
+
+func TestPGSerialFailClosedConstraints(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	badDDLs := []string{
+		"CREATE TABLE bad_doc (id SERIAL, name TEXT) ENGINE = document",
+		"CREATE TABLE bad_col (id SERIAL, name TEXT) ENGINE = column",
+		"CREATE TABLE bad_hyb (id SERIAL, name TEXT) ENGINE = hybrid WITH (document_format = 'json')",
+		"CREATE TABLE bad_null (id SERIAL NULL, name TEXT)",
+		"CREATE TABLE bad_num (x NUMERIC(0, 2))",
+		"CREATE TABLE bad_num2 (x NUMERIC(10, -1))",
+		"CREATE TABLE bad_int_param (x INT(10))",
+	}
+	for _, ddl := range badDDLs {
+		if _, err := db.ExecContext(ctx, ddl); err == nil {
+			t.Fatalf("expected error for %q, got nil", ddl)
+		}
+	}
+
+	// Document table ALTER TABLE ADD COLUMN SERIAL must fail closed.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE doc_t (name TEXT) ENGINE = document"); err != nil {
+		t.Fatalf("CREATE TABLE doc_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE doc_t ADD COLUMN id SERIAL"); err == nil {
+		t.Fatalf("expected error adding SERIAL column to ENGINE = document table")
+	} else if !strings.Contains(err.Error(), "ENGINE = document") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestTableShorthand(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE t_short (id SERIAL PRIMARY KEY, name TEXT)"); err != nil {
+		t.Fatalf("CREATE TABLE t_short: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO t_short (name) VALUES ('alice'), ('bob')"); err != nil {
+		t.Fatalf("INSERT t_short: %v", err)
+	}
+
+	checkTableQuery := func(q string) {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var id, docStr string
+			if err := rows.Scan(&id, &docStr); err != nil {
+				t.Fatalf("%s scan: %v", q, err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(docStr), &doc); err != nil {
+				t.Fatalf("%s unmarshal %q: %v", q, docStr, err)
+			}
+			names = append(names, doc["name"].(string))
+		}
+		if len(names) != 2 || names[0] != "alice" || names[1] != "bob" {
+			t.Fatalf("%s got %v, want [alice bob]", q, names)
+		}
+	}
+
+	checkTableQuery("TABLE t_short")
+	checkTableQuery("TABLE public.t_short")
+
+	// Schema-qualified TABLE s.t
+	if _, err := db.ExecContext(ctx, "CREATE TABLE myschema.items (id INT PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatalf("CREATE TABLE myschema.items: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO myschema.items (id, v) VALUES (1, 'ok')"); err != nil {
+		t.Fatalf("INSERT myschema.items: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, "TABLE myschema.items")
+	if err != nil {
+		t.Fatalf("TABLE myschema.items: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var id, docStr string
+		if err := rows.Scan(&id, &docStr); err != nil {
+			t.Fatalf("scan myschema.items: %v", err)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("TABLE myschema.items count = %d, want 1", count)
+	}
+
+	// CTE + TABLE shorthand
+	var copied int64
+	if err := db.QueryRowContext(ctx, "WITH c AS (TABLE t_short) SELECT COUNT(*) FROM c").Scan(&copied); err != nil {
+		t.Fatalf("WITH c AS (TABLE t_short): %v", err)
+	}
+	if copied != 2 {
+		t.Fatalf("CTE TABLE count = %d, want 2", copied)
+	}
+}

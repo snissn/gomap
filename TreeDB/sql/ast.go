@@ -127,22 +127,24 @@ type OrderByItem struct {
 	HasNullsOrder bool
 }
 
-// InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ...
+// InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [RETURNING ...].
 type InsertStmt struct {
-	Table    string
-	Columns  []string
-	Rows     [][]Expr
-	Select   *SelectStmt
-	NumParam int
+	Table     string
+	Columns   []string
+	Rows      [][]Expr
+	Select    *SelectStmt
+	Returning []SelectItem
+	NumParam  int
 }
 
 func (*InsertStmt) stmtNode() {}
 
-// UpdateStmt represents UPDATE table SET col1 = expr1, ... [WHERE expr].
+// UpdateStmt represents UPDATE table SET col1 = expr1, ... [WHERE expr] [RETURNING ...].
 type UpdateStmt struct {
 	Table       string
 	Assignments []Assignment
 	Where       Expr
+	Returning   []SelectItem
 	NumParam    int
 }
 
@@ -154,22 +156,24 @@ type Assignment struct {
 	Value  Expr
 }
 
-// DeleteStmt represents DELETE FROM table [WHERE expr].
+// DeleteStmt represents DELETE FROM table [WHERE expr] [RETURNING ...].
 type DeleteStmt struct {
-	Table    string
-	Where    Expr
-	NumParam int
+	Table     string
+	Where     Expr
+	Returning []SelectItem
+	NumParam  int
 }
 
 func (*DeleteStmt) stmtNode() {}
 
 // ColumnDef declares one typed column in a CREATE TABLE statement.
 type ColumnDef struct {
-	Name       string
-	TypeName   string // normalized uppercase SQL type name
-	VectorDims int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
-	Nullable   bool   // true unless NOT NULL or PRIMARY KEY is specified
-	PrimaryKey bool
+	Name          string
+	TypeName      string // normalized uppercase SQL type name
+	VectorDims    int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
+	Nullable      bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
+	PrimaryKey    bool
+	AutoIncrement bool // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
 }
 
 // DDLListDirection records the optional sort direction attached to an item in a

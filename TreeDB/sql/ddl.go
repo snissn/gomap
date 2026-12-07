@@ -246,7 +246,8 @@ type mappedSQLColumnType struct {
 
 func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 	switch strings.ToUpper(strings.TrimSpace(col.TypeName)) {
-	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2":
+	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2",
+		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "OID":
 		return mappedSQLColumnType{
 			rowType: collections.RowColInt64,
 			colType: collections.ColumnStoreValueInt64,
@@ -256,7 +257,8 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			rowType: collections.RowColUint64,
 			colType: collections.ColumnStoreValueUint64,
 		}, nil
-	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4":
+	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4",
+		"NUMERIC", "DECIMAL":
 		return mappedSQLColumnType{
 			rowType: collections.RowColFloat64,
 			colType: collections.ColumnStoreValueDouble,
@@ -266,7 +268,7 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			rowType: collections.RowColBool,
 			colType: collections.ColumnStoreValueBool,
 		}, nil
-	case "TEXT", "STRING", "VARCHAR", "CHAR":
+	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ":
 		return mappedSQLColumnType{
 			rowType: collections.RowColString,
 			colType: collections.ColumnStoreValueString,
@@ -723,10 +725,11 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		cols := make([]collections.RowColumnDef, len(stmt.Columns))
 		for i, col := range stmt.Columns {
 			cols[i] = collections.RowColumnDef{
-				Name:       col.Name,
-				Type:       mappedCols[i].rowType,
-				Nullable:   col.Nullable,
-				PrimaryKey: col.PrimaryKey,
+				Name:          col.Name,
+				Type:          mappedCols[i].rowType,
+				Nullable:      col.Nullable,
+				PrimaryKey:    col.PrimaryKey,
+				AutoIncrement: col.AutoIncrement,
 			}
 		}
 		return &collections.RowSchema{
@@ -781,6 +784,9 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = document", pkColName)
 		}
 		for _, col := range stmt.Columns {
+			if col.AutoIncrement {
+				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
 			if !col.Nullable {
 				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
 			}
@@ -805,6 +811,11 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	case collections.EngineColumn:
 		if hasPrimaryKey {
 			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = column", pkColName)
+		}
+		for _, col := range stmt.Columns {
+			if col.AutoIncrement {
+				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = column (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
 		}
 		if len(stmt.Columns) > 0 {
 			var indices []int
@@ -847,8 +858,15 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if len(stmt.Columns) > 0 {
 			if cfg.DocumentFormat == "" || cfg.DocumentFormat == collections.DocumentFormatTemplateV1 {
 				cfg.RowSchema = buildRowSchema()
-			} else if hasPrimaryKey {
-				return fmt.Errorf("treedb/sql: PRIMARY KEY column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", pkColName, cfg.DocumentFormat)
+			} else {
+				if hasPrimaryKey {
+					return fmt.Errorf("treedb/sql: PRIMARY KEY column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", pkColName, cfg.DocumentFormat)
+				}
+				for _, col := range stmt.Columns {
+					if col.AutoIncrement {
+						return fmt.Errorf("treedb/sql: SERIAL/auto-increment column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", col.Name, cfg.DocumentFormat)
+					}
+				}
 			}
 			var indices []int
 			if hasColumnFilter {
@@ -890,6 +908,11 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	case collections.EngineVector:
 		if hasPrimaryKey {
 			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = vector", pkColName)
+		}
+		for _, col := range stmt.Columns {
+			if col.AutoIncrement {
+				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = vector (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
 		}
 		if len(stmt.Columns) > 0 {
 			var indices []int
@@ -1102,6 +1125,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 		return err
 	}
 	if dropped {
+		resetTableSerialSequences(mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
@@ -1686,6 +1710,7 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 			}
 		}
 	}
+	resetTableSerialSequences(mgr, stmt.Table)
 	return nil
 }
 
@@ -1750,6 +1775,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if colDef.Name == "_id" {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 		}
+		if colDef.AutoIncrement {
+			return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+		}
 		if !colDef.Nullable {
 			return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 		}
@@ -1801,7 +1829,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			return err
 		}
 	}
-	if !colDef.Nullable && nonEmpty {
+	if !colDef.Nullable && !colDef.AutoIncrement && nonEmpty {
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
@@ -1810,9 +1838,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
-		Name:     colDef.Name,
-		Type:     mc.rowType,
-		Nullable: colDef.Nullable,
+		Name:          colDef.Name,
+		Type:          mc.rowType,
+		Nullable:      colDef.Nullable,
+		AutoIncrement: colDef.AutoIncrement,
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -1857,6 +1886,8 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			}
 			if colDef.Name == "_id" {
 				rowVals[len(oldCols)] = collections.RowString(idStr)
+			} else if colDef.AutoIncrement {
+				rowVals[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
 			} else {
 				rowVals[len(oldCols)] = collections.RowNull()
 			}
@@ -1927,6 +1958,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 	published = true
+	if colDef.AutoIncrement {
+		resetTableSerialSequences(mgr, stmt.Table)
+	}
 	if policy.Enabled {
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
 			newCol.SetRLSPolicy(policy)

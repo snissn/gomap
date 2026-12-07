@@ -1,0 +1,259 @@
+package sql_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func TestDMLReturningRowSchema(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+
+	ctx := tdbsql.WithDatabaseName(context.Background(), "analytics_db")
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE products (
+			id SERIAL PRIMARY KEY,
+			name TEXT NOT NULL,
+			price NUMERIC(10, 2) NOT NULL,
+			active BOOL NOT NULL,
+			payload BYTEA
+		)
+	`); err != nil {
+		t.Fatalf("CREATE TABLE products: %v", err)
+	}
+
+	// 1. INSERT ... VALUES ... RETURNING * (multi-row + native types)
+	rows, err := db.QueryContext(ctx, `
+		INSERT INTO products (name, price, active, payload)
+		VALUES ('widget', 12.5, true, '\x0102'), ('gadget', 25.0, false, '\x0a0b')
+		RETURNING *
+	`)
+	if err != nil {
+		t.Fatalf("INSERT RETURNING *: %v", err)
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	wantCols := []string{"id", "name", "price", "active", "payload"}
+	if len(cols) != len(wantCols) {
+		t.Fatalf("cols = %v, want %v", cols, wantCols)
+	}
+	for i := range wantCols {
+		if cols[i] != wantCols[i] {
+			t.Fatalf("col[%d] = %q, want %q", i, cols[i], wantCols[i])
+		}
+	}
+	type prodRow struct {
+		id      int64
+		name    string
+		price   float64
+		active  bool
+		payload []byte
+	}
+	var got []prodRow
+	for rows.Next() {
+		var r prodRow
+		if err := rows.Scan(&r.id, &r.name, &r.price, &r.active, &r.payload); err != nil {
+			t.Fatalf("Scan INSERT RETURNING *: %v", err)
+		}
+		got = append(got, r)
+	}
+	rows.Close()
+	if len(got) != 2 || got[0].id != 1 || got[0].name != "widget" || got[0].price != 12.5 || !got[0].active || !bytes.Equal(got[0].payload, []byte{1, 2}) {
+		t.Fatalf("unexpected row 0: %+v", got)
+	}
+	if got[1].id != 2 || got[1].name != "gadget" || got[1].price != 25.0 || got[1].active || !bytes.Equal(got[1].payload, []byte{10, 11}) {
+		t.Fatalf("unexpected row 1: %+v", got)
+	}
+
+	// 2. INSERT ... RETURNING expr_list with CURRENT_DATABASE() & parameter
+	var retID int64
+	var doubled float64
+	var dbName string
+	if err := db.QueryRowContext(ctx,
+		"INSERT INTO products (name, price, active) VALUES ($1, $2, true) RETURNING id, price * 2 AS doubled, CURRENT_DATABASE() AS db",
+		"sprocket", 7.25,
+	).Scan(&retID, &doubled, &dbName); err != nil {
+		t.Fatalf("INSERT RETURNING expr_list: %v", err)
+	}
+	if retID != 3 || doubled != 14.5 || dbName != "analytics_db" {
+		t.Fatalf("got (%d, %v, %q), want (3, 14.5, analytics_db)", retID, doubled, dbName)
+	}
+
+	// 3. UPDATE point-PK fast path RETURNING expr_list
+	var updID int64
+	var updPrice float64
+	if err := db.QueryRowContext(ctx,
+		"UPDATE products SET price = 99.5 WHERE id = 2 RETURNING id, price",
+	).Scan(&updID, &updPrice); err != nil {
+		t.Fatalf("UPDATE point RETURNING: %v", err)
+	}
+	if updID != 2 || updPrice != 99.5 {
+		t.Fatalf("UPDATE point got (%d, %v), want (2, 99.5)", updID, updPrice)
+	}
+
+	// 4. UPDATE query-wide WHERE RETURNING *
+	uRows, err := db.QueryContext(ctx, "UPDATE products SET active = true WHERE price < 20 RETURNING id, name, active")
+	if err != nil {
+		t.Fatalf("UPDATE query-wide RETURNING: %v", err)
+	}
+	var updCount int
+	for uRows.Next() {
+		var id int64
+		var name string
+		var active bool
+		if err := uRows.Scan(&id, &name, &active); err != nil {
+			t.Fatalf("Scan UPDATE RETURNING: %v", err)
+		}
+		if !active {
+			t.Fatalf("expected active=true after UPDATE for id=%d", id)
+		}
+		updCount++
+	}
+	uRows.Close()
+	if updCount != 2 {
+		t.Fatalf("UPDATE query-wide returned %d rows, want 2", updCount)
+	}
+
+	// 5. UPDATE matching 0 rows returns empty result with valid columns
+	emptyRows, err := db.QueryContext(ctx, "UPDATE products SET price = 0 WHERE id = 9999 RETURNING id, name")
+	if err != nil {
+		t.Fatalf("UPDATE 0 rows RETURNING: %v", err)
+	}
+	eCols, _ := emptyRows.Columns()
+	if len(eCols) != 2 || eCols[0] != "id" || eCols[1] != "name" {
+		t.Fatalf("empty UPDATE cols = %v, want [id name]", eCols)
+	}
+	if emptyRows.Next() {
+		t.Fatalf("expected 0 rows from non-matching UPDATE")
+	}
+	emptyRows.Close()
+
+	// 6. DELETE point-PK fast path RETURNING *
+	var delID int64
+	var delName string
+	if err := db.QueryRowContext(ctx, "DELETE FROM products WHERE id = 1 RETURNING id, name").Scan(&delID, &delName); err != nil {
+		t.Fatalf("DELETE point RETURNING: %v", err)
+	}
+	if delID != 1 || delName != "widget" {
+		t.Fatalf("DELETE point got (%d, %q), want (1, widget)", delID, delName)
+	}
+
+	// 7. DELETE query-wide WHERE RETURNING id, price
+	dRows, err := db.QueryContext(ctx, "DELETE FROM products WHERE price >= 7 RETURNING id, price")
+	if err != nil {
+		t.Fatalf("DELETE query-wide RETURNING: %v", err)
+	}
+	var delCount int
+	for dRows.Next() {
+		var id int64
+		var price float64
+		if err := dRows.Scan(&id, &price); err != nil {
+			t.Fatalf("Scan DELETE RETURNING: %v", err)
+		}
+		delCount++
+	}
+	dRows.Close()
+	if delCount != 2 {
+		t.Fatalf("DELETE query-wide returned %d rows, want 2", delCount)
+	}
+}
+
+func TestDMLReturningBSONNativeTypes(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t, tdbsql.WithDefaultFormat(collections.DocumentFormatBSON))
+	defer cleanup()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, "CREATE TABLE bson_docs ENGINE = document WITH (document_format = 'bson')"); err != nil {
+		t.Fatalf("CREATE TABLE bson_docs: %v", err)
+	}
+
+	var gotID string
+	var gotCount int64
+	var gotFlag bool
+	if err := db.QueryRowContext(ctx,
+		"INSERT INTO bson_docs (_id, count, flag) VALUES ('doc1', 42, true) RETURNING _id, count, flag",
+	).Scan(&gotID, &gotCount, &gotFlag); err != nil {
+		t.Fatalf("BSON INSERT RETURNING: %v", err)
+	}
+	if gotID != "doc1" || gotCount != 42 || !gotFlag {
+		t.Fatalf("BSON INSERT RETURNING got (%q, %d, %v)", gotID, gotCount, gotFlag)
+	}
+
+	if err := db.QueryRowContext(ctx,
+		"UPDATE bson_docs SET count = 100 WHERE _id = 'doc1' RETURNING _id, count",
+	).Scan(&gotID, &gotCount); err != nil {
+		t.Fatalf("BSON UPDATE RETURNING: %v", err)
+	}
+	if gotID != "doc1" || gotCount != 100 {
+		t.Fatalf("BSON UPDATE RETURNING got (%q, %d)", gotID, gotCount)
+	}
+
+	if err := db.QueryRowContext(ctx,
+		"DELETE FROM bson_docs WHERE _id = 'doc1' RETURNING _id, count",
+	).Scan(&gotID, &gotCount); err != nil {
+		t.Fatalf("BSON DELETE RETURNING: %v", err)
+	}
+	if gotID != "doc1" || gotCount != 100 {
+		t.Fatalf("BSON DELETE RETURNING got (%q, %d)", gotID, gotCount)
+	}
+}
+
+func TestDMLReturningFailClosedTxBudgetAndCtx(t *testing.T) {
+	// 1. Fail-closed inside activeTx and read-only tx
+	{
+		db, _, cleanup := openPGDDLTestDB(t)
+		defer cleanup()
+		ctx := context.Background()
+		if _, err := db.ExecContext(ctx, "CREATE TABLE tx_t (id SERIAL PRIMARY KEY, v INT)"); err != nil {
+			t.Fatalf("CREATE TABLE tx_t: %v", err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.QueryContext(ctx, "INSERT INTO tx_t (v) VALUES (1) RETURNING id"); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("expected ErrTransactionsUnsupported in activeTx for INSERT RETURNING, got %v", err)
+		}
+		if _, err := tx.QueryContext(ctx, "UPDATE tx_t SET v = 2 WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("expected ErrTransactionsUnsupported in activeTx for UPDATE RETURNING, got %v", err)
+		}
+		if _, err := tx.QueryContext(ctx, "DELETE FROM tx_t WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("expected ErrTransactionsUnsupported in activeTx for DELETE RETURNING, got %v", err)
+		}
+
+		// Aggregate in RETURNING must fail closed.
+		if _, err := db.QueryContext(ctx, "INSERT INTO tx_t (v) VALUES (1) RETURNING COUNT(*)"); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for aggregate in RETURNING, got %v", err)
+		}
+
+		// Canceled context must propagate.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := db.QueryContext(canceledCtx, "INSERT INTO tx_t (v) VALUES (1) RETURNING id"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	}
+
+	// 2. Tight query memory budget bounds intermediate RETURNING buffers fail-closed.
+	{
+		db, _, cleanup := openPGDDLTestDB(t, tdbsql.WithMaxMemoryBytes(128))
+		defer cleanup()
+		ctx := context.Background()
+		if _, err := db.ExecContext(ctx, "CREATE TABLE mem_t (id SERIAL PRIMARY KEY, body TEXT)"); err != nil {
+			t.Fatalf("CREATE TABLE mem_t: %v", err)
+		}
+		big := string(bytes.Repeat([]byte("x"), 512))
+		if _, err := db.QueryContext(ctx, "INSERT INTO mem_t (body) VALUES ($1) RETURNING *", big); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected query.ErrMemoryLimitExceeded, got %v", err)
+		}
+	}
+}

@@ -657,9 +657,58 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		return &showTablesRows{tables: tables}, nil
 	}
+	switch s := stmt.(type) {
+	case *InsertStmt:
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
+		}
+		if c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+	case *UpdateStmt:
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
+		}
+		if c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		c.connector.recordUpdateStats(st)
+		return rows, err
+	case *DeleteStmt:
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
+		}
+		if c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
-		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, or SHOW TABLES statement", ErrSyntax)
+		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 	}
 	if len(args) != sel.NumParam {
 		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
