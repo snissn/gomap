@@ -2390,6 +2390,13 @@ func joinRefsOuter(j *JoinClause, outer *outerScope, innerAliases, innerCols map
 			return true
 		}
 	}
+	if j.TableFunc != nil {
+		for _, arg := range j.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, mgr, ctes) {
+				return true
+			}
+		}
+	}
 	for _, f := range []string{j.LeftField, j.RightField} {
 		if f == "" {
 			continue
@@ -2459,6 +2466,13 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 		dAliases, dCols := collectInnerScope(sub.From.Subquery, mgr, scopeCTEs)
 		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, mgr, scopeCTEs) {
 			return true
+		}
+	}
+	if sub.From.TableFunc != nil {
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, mgr, scopeCTEs) {
+				return true
+			}
 		}
 	}
 	for _, item := range sub.Select {
@@ -3134,6 +3148,13 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		dAliases, dCols := collectInnerScope(sub.From.Subquery, ec.mgr, scopeCTEs)
 		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in derived FROM", ErrUnsupportedSQL)
+		}
+	}
+	if sub.From.TableFunc != nil {
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, ec.mgr, scopeCTEs) {
+				return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in table function arguments", ErrUnsupportedSQL)
+			}
 		}
 	}
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {

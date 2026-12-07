@@ -4069,6 +4069,9 @@ func parseJSONBArgNode(v Value, budget *jsonbMemBudget, depth int) (jsonbNode, e
 		if budget != nil && int64(len(v.Bytes)) > budget.rem {
 			return jsonbNode{}, fmt.Errorf("%w: jsonb input length (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, len(v.Bytes), budget.rem)
 		}
+		if !pgIsValidJSONB(v.Bytes) {
+			return jsonbNode{}, fmt.Errorf("invalid input syntax for type jsonb")
+		}
 		dec := json.NewDecoder(bytes.NewReader(v.Bytes))
 		dec.UseNumber()
 		node, err := decodeJSONBNodeBounded(dec, budget, depth)

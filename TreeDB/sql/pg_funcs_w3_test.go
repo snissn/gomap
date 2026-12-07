@@ -1718,3 +1718,37 @@ func TestPGWave3_CodexRound22Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound23Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Reject correlated scalar/EXISTS subqueries referencing outer columns inside TableFunc.Args (#4824248244).
+	for _, badSQL := range []string{
+		`SELECT a.x, (SELECT count(*) FROM generate_series(1, a.x)) FROM generate_series(1, 3) AS a(x)`,
+		`SELECT a.x FROM generate_series(1, 3) AS a(x) WHERE EXISTS (SELECT 1 FROM generate_series(1, a.x))`,
+		`SELECT a.x FROM generate_series(1, 3) AS a(x) WHERE a.x IN (SELECT g FROM generate_series(1, a.x) AS g)`,
+	} {
+		rows, err := db.Query(badSQL)
+		if err == nil {
+			_ = rows.Close()
+			t.Fatalf("%s: expected error for correlated table-function subquery, got nil", badSQL)
+		}
+	}
+
+	// 2. Validate JSONB Unicode/numeric constraints before decoding jsonb_set/jsonb_insert arguments (#4824248256).
+	for _, badSQL := range []string{
+		`SELECT jsonb_set('{"s":"\ud800"}', '{x}', '1')`,
+		`SELECT jsonb_set('{"s":"ok"}', '{x}', '"\ud800"')`,
+		`SELECT jsonb_insert('{"s":"\u0000"}', '{x}', '1')`,
+		`SELECT jsonb_insert('{"s":"ok"}', '{x}', '"\udc00"')`,
+		`SELECT jsonb_set('{"n":1e131072}', '{x}', '1')`,
+	} {
+		var s string
+		if err := db.QueryRow(badSQL).Scan(&s); err == nil {
+			t.Fatalf("%s: expected error for invalid jsonb input, got %q", badSQL, s)
+		}
+	}
+}
