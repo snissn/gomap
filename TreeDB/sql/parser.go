@@ -1386,7 +1386,11 @@ func (p *parser) parseComparison() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			return lowerIsDistinctFromExpr(left, right, negated), nil
+			op := query.OpIsDistinctFrom
+			if negated {
+				op = query.OpIsNotDistinctFrom
+			}
+			return &BinaryExpr{Op: op, Left: left, Right: right}, nil
 		}
 		if _, err := p.expect(TokNull); err != nil {
 			return nil, err
@@ -1469,45 +1473,6 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 
 	default:
 		return nil, fmt.Errorf("%w: expected IN, BETWEEN, LIKE, or ILIKE after NOT at offset %d", ErrSyntax, p.cur.Pos)
-	}
-}
-
-func lowerIsDistinctFromExpr(left, right Expr, negated bool) Expr {
-	if negated {
-		// left IS NOT DISTINCT FROM right:
-		// CASE WHEN left IS NULL THEN (right IS NULL)
-		//      WHEN right IS NULL THEN FALSE
-		//      ELSE (left = right) END
-		return &CaseExpr{
-			Whens: []CaseWhen{
-				{
-					Cond:   &UnaryExpr{Op: query.OpIsNull, Child: left},
-					Result: &UnaryExpr{Op: query.OpIsNull, Child: right},
-				},
-				{
-					Cond:   &UnaryExpr{Op: query.OpIsNull, Child: right},
-					Result: &LiteralExpr{Val: query.BoolValue(false)},
-				},
-			},
-			Else: &BinaryExpr{Op: query.OpEq, Left: left, Right: right},
-		}
-	}
-	// left IS DISTINCT FROM right:
-	// CASE WHEN left IS NULL THEN (right IS NOT NULL)
-	//      WHEN right IS NULL THEN TRUE
-	//      ELSE (left <> right) END
-	return &CaseExpr{
-		Whens: []CaseWhen{
-			{
-				Cond:   &UnaryExpr{Op: query.OpIsNull, Child: left},
-				Result: &UnaryExpr{Op: query.OpIsNotNull, Child: right},
-			},
-			{
-				Cond:   &UnaryExpr{Op: query.OpIsNull, Child: right},
-				Result: &LiteralExpr{Val: query.BoolValue(true)},
-			},
-		},
-		Else: &BinaryExpr{Op: query.OpNeq, Left: left, Right: right},
 	}
 }
 

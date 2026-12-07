@@ -48,6 +48,7 @@ func TestPGWire_SQLLogicCompat(t *testing.T) {
 		{"val_is_distinct_from_null", `SELECT 1 IS DISTINCT FROM NULL`, "t"},
 		{"val_is_not_distinct_from_same", `SELECT 42 IS NOT DISTINCT FROM 42`, "t"},
 		{"val_is_distinct_from_diff", `SELECT 42 IS DISTINCT FROM 43`, "t"},
+		{"nested_is_distinct_from_linear", `SELECT ((((((((((1 IS DISTINCT FROM 2) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM FALSE) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM NULL) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM FALSE) IS NOT DISTINCT FROM TRUE) IS DISTINCT FROM NULL) IS NOT DISTINCT FROM TRUE)`, "t"},
 		{"coalesce_null", `SELECT COALESCE(NULL, NULL, 42)`, "42"},
 		{"nullif_eq", `SELECT NULLIF(5, 5)`, "<NULL>"},
 		{"nullif_ne", `SELECT NULLIF(5, 6)`, "5"},

@@ -55,6 +55,8 @@ const (
 	OpLte
 	OpGt
 	OpGte
+	OpIsDistinctFrom
+	OpIsNotDistinctFrom
 	OpAnd
 	OpOr
 )
@@ -84,6 +86,10 @@ func (op BinaryOp) String() string {
 		return ">"
 	case OpGte:
 		return ">="
+	case OpIsDistinctFrom:
+		return "IS DISTINCT FROM"
+	case OpIsNotDistinctFrom:
+		return "IS NOT DISTINCT FROM"
 	case OpAnd:
 		return "AND"
 	case OpOr:
@@ -1158,6 +1164,24 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		case OpGte:
 			return BoolValue(cmp >= 0), nil
 		}
+
+	case OpIsDistinctFrom, OpIsNotDistinctFrom:
+		lNull := lv.IsNullOrMissing()
+		rNull := rv.IsNullOrMissing()
+		var eq bool
+		switch {
+		case lNull && rNull:
+			eq = true
+		case lNull != rNull:
+			eq = false
+		default:
+			cmp, ok := CompareValues(lv, rv, semantics)
+			eq = ok && cmp == 0
+		}
+		if ce.binOp == OpIsNotDistinctFrom {
+			return BoolValue(eq), nil
+		}
+		return BoolValue(!eq), nil
 
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod:
 		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {

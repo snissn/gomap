@@ -128,7 +128,7 @@ func substituteHavingKeyRefs(e *Expr, keyExprs map[string]*Expr, aggNames map[st
 			return ke, true
 		case ExprBinary:
 			switch n.BinOp {
-			case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpAnd, OpOr:
+			case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIsDistinctFrom, OpIsNotDistinctFrom, OpAnd, OpOr:
 			default:
 				// Keep potentially failing arithmetic (+, -, *, /, %) in HAVING
 				// so short-circuiting on aggregate conjuncts is preserved.
