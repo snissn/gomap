@@ -518,11 +518,22 @@ func pgFitsCharLimit(s string, maxRunes int) bool {
 	return true
 }
 
+func pgIsValidSpecialDateTime(trimmed string) bool {
+	return strings.EqualFold(trimmed, "epoch") ||
+		strings.EqualFold(trimmed, "infinity") ||
+		strings.EqualFold(trimmed, "-infinity") ||
+		strings.EqualFold(trimmed, "+infinity") ||
+		strings.EqualFold(trimmed, "now") ||
+		strings.EqualFold(trimmed, "today") ||
+		strings.EqualFold(trimmed, "tomorrow") ||
+		strings.EqualFold(trimmed, "yesterday")
+}
+
 func pgIsValidDate(trimmed string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "-infinity") {
+	if pgIsValidSpecialDateTime(trimmed) {
 		return true
 	}
 	for _, layout := range [...]string{
@@ -545,14 +556,19 @@ func pgIsValidTimestamp(trimmed string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if strings.EqualFold(trimmed, "infinity") || strings.EqualFold(trimmed, "-infinity") {
+	if pgIsValidSpecialDateTime(trimmed) {
 		return true
 	}
+	// PostgreSQL MAX_TZDISP_HOUR = 15 (src/include/datatype/timestamp.h): ±15:59:59.
+	const maxPGTZOffsetSec = 15*3600 + 59*60 + 59
 	for _, layout := range [...]string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05.999999999Z07:00:00",
+		"2006-01-02 15:04:05.999999999Z07:00:00",
 		"2006-01-02 15:04:05.999999999Z07:00",
 		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05Z07:00:00",
 		"2006-01-02 15:04:05Z07:00",
 		"2006-01-02 15:04:05-07",
 		"2006-01-02 15:04:05.999999999",
@@ -561,7 +577,11 @@ func pgIsValidTimestamp(trimmed string) bool {
 		"2006-01-02T15:04:05",
 		"2006-01-02",
 	} {
-		if _, err := time.Parse(layout, trimmed); err == nil {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			_, offSec := t.Zone()
+			if offSec < -maxPGTZOffsetSec || offSec > maxPGTZOffsetSec {
+				return false
+			}
 			return true
 		}
 	}

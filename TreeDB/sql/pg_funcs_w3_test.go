@@ -2229,3 +2229,61 @@ func TestPGWave3_CodexRound32Regressions(t *testing.T) {
 		t.Fatalf("start-anchor global regexp_matches = %q, want %q", startAnchorOut, `[["a"]]`)
 	}
 }
+
+func TestPGWave3_CodexRound33Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4826017906: enforce PostgreSQL's ±15:59:59 numeric timezone offset limits.
+	tzCases := []struct {
+		input string
+		typ   string
+		want  bool
+	}{
+		{"2024-01-01 00:00:00+15:59:59", "timestamptz", true},
+		{"2024-01-01 00:00:00-15:59:59", "timestamptz", true},
+		{"2024-01-01 00:00:00+15:59", "timestamptz", true},
+		{"2024-01-01 00:00:00-15:59", "timestamp", true},
+		{"2024-01-01 00:00:00+16:00:00", "timestamptz", false},
+		{"2024-01-01 00:00:00-16:00:00", "timestamptz", false},
+		{"2024-01-01 00:00:00+16:00", "timestamptz", false},
+		{"2024-01-01 00:00:00+24:00", "timestamptz", false},
+		{"2024-01-01 00:00:00-24:00", "timestamp", false},
+		{"2024-01-01 00:00:00+16", "timestamptz", false},
+	}
+	for _, tc := range tzCases {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.input, tc.typ).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, %q) err: %v", tc.input, tc.typ, err)
+		}
+		if got != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = %v, want %v", tc.input, tc.typ, got, tc.want)
+		}
+	}
+
+	// 2. Codex P2 #4826017920: accept PostgreSQL's special date/timestamp keywords
+	// (and reject 'allballs', which is time-only).
+	specials := []string{"epoch", "EPOCH", "infinity", "-infinity", "+infinity", "now", "today", "tomorrow", "yesterday", "  Today  "}
+	for _, s := range specials {
+		for _, typ := range []string{"date", "timestamp", "timestamptz"} {
+			var got bool
+			if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, s, typ).Scan(&got); err != nil {
+				t.Fatalf("pg_input_is_valid(%q, %q) err: %v", s, typ, err)
+			}
+			if !got {
+				t.Fatalf("pg_input_is_valid(%q, %q) = false, want true", s, typ)
+			}
+		}
+	}
+	for _, typ := range []string{"date", "timestamp", "timestamptz"} {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid('allballs', $1)`, typ).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid('allballs', %q) err: %v", typ, err)
+		}
+		if got {
+			t.Fatalf("pg_input_is_valid('allballs', %q) = true, want false", typ)
+		}
+	}
+}
