@@ -748,4 +748,42 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("got %q, want 9223372036854775808", got)
 		}
 	})
+
+	t.Run("negated_min_int64_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE neg_big_src (n BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE neg_big_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO neg_big_src (n) VALUES (-9223372036854775808), (5)`); err != nil {
+			t.Fatalf("INSERT neg_big_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE neg_big_cp AS SELECT -n AS n FROM neg_big_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS -n WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO neg_big_cp SELECT -n FROM neg_big_src`); err != nil {
+			t.Fatalf("INSERT -n into neg_big_cp: %v", err)
+		}
+		var maxStr string
+		if err := db.QueryRow(`SELECT n FROM neg_big_cp ORDER BY n DESC LIMIT 1`).Scan(&maxStr); err != nil {
+			t.Fatalf("SELECT neg_big_cp max: %v", err)
+		}
+		if maxStr != "9223372036854775808" {
+			t.Fatalf("got %q, want 9223372036854775808", maxStr)
+		}
+	})
+
+	t.Run("with_no_data_validates_select_without_evaluating_rows", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE val_src (n BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE val_src: %v", err)
+		}
+		for _, q := range []string{
+			`CREATE TABLE bogus_sel AS SELECT UNDEFINED_FUNC(n) AS n FROM val_src WITH NO DATA`,
+			`CREATE TABLE bogus_where AS SELECT n FROM val_src WHERE UNDEFINED_FUNC(n) > 0 WITH NO DATA`,
+			`CREATE TABLE bogus_order AS SELECT n FROM val_src ORDER BY UNDEFINED_FUNC(n) WITH NO DATA`,
+			`CREATE TABLE bogus_fromless AS SELECT UNDEFINED_FUNC(1) AS n WITH NO DATA`,
+		} {
+			if _, err := db.Exec(q); err == nil {
+				t.Fatalf("expected error for invalid WITH NO DATA query: %s", q)
+			}
+		}
+	})
 }

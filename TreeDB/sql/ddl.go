@@ -1175,6 +1175,9 @@ func execCreateTableAsSelect(
 		if err != nil {
 			return 0, err
 		}
+		if err := validateSelectForWithNoData(ctx, mgr, stmt.AsSelect, params, qOpts); err != nil {
+			return 0, err
+		}
 	} else {
 		projCols, pTypes, projErr := inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil, nil)
 		var err error
@@ -1560,6 +1563,212 @@ func typedFieldTypeToCTASName(valType string) string {
 	}
 }
 
+func validateSelectForWithNoData(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) error {
+	if sel == nil {
+		return nil
+	}
+	if !sel.HasExtended && sel.From.Name != "" && sel.From.Subquery == nil {
+		if col, err := mgr.OpenCollection(sel.From.Name); err == nil {
+			useExtended := false
+			if sel.Join != nil {
+				if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
+					if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); vErr == nil && isView {
+						useExtended = true
+					}
+				}
+				if !useExtended && postJoinUnnestResolvesToJoin(mgr, sel, nil) {
+					useExtended = true
+				}
+			}
+			if !useExtended {
+				_, cErr := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
+				return cErr
+			}
+		}
+	}
+	return validateSelectExprsStatic(sel)
+}
+
+func validateSelectExprsStatic(sel *SelectStmt) error {
+	if sel == nil {
+		return nil
+	}
+	for _, cte := range sel.With {
+		if cte != nil {
+			if err := validateSelectExprsStatic(cte.Query); err != nil {
+				return err
+			}
+		}
+	}
+	if sel.From.Subquery != nil {
+		if err := validateSelectExprsStatic(sel.From.Subquery); err != nil {
+			return err
+		}
+	}
+	if sel.Join != nil && sel.Join.Subquery != nil {
+		if err := validateSelectExprsStatic(sel.Join.Subquery); err != nil {
+			return err
+		}
+	}
+	for _, j := range sel.ExtraJoins {
+		if j != nil && j.Subquery != nil {
+			if err := validateSelectExprsStatic(j.Subquery); err != nil {
+				return err
+			}
+		}
+	}
+	for _, item := range sel.Select {
+		if !item.Star {
+			if err := validateExprStatic(item.Expr); err != nil {
+				return err
+			}
+		}
+	}
+	if err := validateExprStatic(sel.Where); err != nil {
+		return err
+	}
+	for _, g := range sel.GroupBy {
+		if err := validateExprStatic(g); err != nil {
+			return err
+		}
+	}
+	if err := validateExprStatic(sel.Having); err != nil {
+		return err
+	}
+	for _, ob := range sel.OrderBy {
+		if err := validateExprStatic(ob.Expr); err != nil {
+			return err
+		}
+	}
+	if err := validateExprStatic(sel.Limit); err != nil {
+		return err
+	}
+	return validateExprStatic(sel.Offset)
+}
+
+func validateExprStatic(e Expr) error {
+	if e == nil {
+		return nil
+	}
+	switch n := e.(type) {
+	case *BinaryExpr:
+		if err := validateExprStatic(n.Left); err != nil {
+			return err
+		}
+		return validateExprStatic(n.Right)
+	case *UnaryExpr:
+		return validateExprStatic(n.Child)
+	case *InExpr:
+		if err := validateExprStatic(n.Child); err != nil {
+			return err
+		}
+		for _, item := range n.List {
+			if err := validateExprStatic(item); err != nil {
+				return err
+			}
+		}
+	case *BetweenExpr:
+		if err := validateExprStatic(n.Child); err != nil {
+			return err
+		}
+		if err := validateExprStatic(n.Low); err != nil {
+			return err
+		}
+		return validateExprStatic(n.High)
+	case *LikeExpr:
+		if err := validateExprStatic(n.Child); err != nil {
+			return err
+		}
+		return validateExprStatic(n.Pattern)
+	case *JSONPathExpr:
+		return validateExprStatic(n.Target)
+	case *CastExpr:
+		if _, err := normalizeCastTargetType(n.TargetType); err != nil {
+			return err
+		}
+		return validateExprStatic(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if err := validateExprStatic(elem); err != nil {
+				return err
+			}
+		}
+	case *SubscriptExpr:
+		if err := validateExprStatic(n.Target); err != nil {
+			return err
+		}
+		return validateExprStatic(n.Index)
+	case *CaseExpr:
+		if err := validateExprStatic(n.Operand); err != nil {
+			return err
+		}
+		for _, w := range n.Whens {
+			if err := validateExprStatic(w.Cond); err != nil {
+				return err
+			}
+			if err := validateExprStatic(w.Result); err != nil {
+				return err
+			}
+		}
+		return validateExprStatic(n.Else)
+	case *SubqueryExpr:
+		return validateSelectExprsStatic(n.Query)
+	case *InSubqueryExpr:
+		if err := validateExprStatic(n.Child); err != nil {
+			return err
+		}
+		return validateSelectExprsStatic(n.Query)
+	case *ExistsExpr:
+		return validateSelectExprsStatic(n.Query)
+	case *WindowExpr:
+		if n.Func != nil {
+			for _, a := range n.Func.Args {
+				if err := validateExprStatic(a); err != nil {
+					return err
+				}
+			}
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if err := validateExprStatic(p); err != nil {
+					return err
+				}
+			}
+			for _, o := range n.Over.OrderBy {
+				if err := validateExprStatic(o.Expr); err != nil {
+					return err
+				}
+			}
+		}
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if err := validateExprStatic(a); err != nil {
+				return err
+			}
+		}
+		switch n.Name {
+		case "COUNT", "SUM", "AVG", "MIN", "MAX",
+			"VERSION", "CURRENT_DATABASE", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA",
+			"MATCH", "BM25_SCORE", "VECTOR_DISTANCE",
+			"ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
+			return nil
+		}
+		dummyArgs := make([]*query.Expr, len(n.Args))
+		for i := range dummyArgs {
+			dummyArgs[i] = query.Field("_dummy")
+		}
+		_, err := query.CompileExpr(query.Call(n.Name, dummyArgs...), func(string) int { return 0 }, nil)
+		return err
+	}
+	return nil
+}
+
 func inferCTASProjectionSchema(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1847,7 +2056,7 @@ func inferCTASExprType(
 			return "BOOL"
 		case query.OpNeg:
 			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
-			if t == "UBIGINT" {
+			if t == "BIGINT" || t == "UBIGINT" {
 				return ctasTypeMixed
 			}
 			return t
