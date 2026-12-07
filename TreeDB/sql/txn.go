@@ -1554,6 +1554,15 @@ func exprIsPureLiteralSafe(e Expr) bool {
 		return true
 	case *CastExpr:
 		return exprIsPureLiteralSafe(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if !exprIsPureLiteralSafe(elem) {
+				return false
+			}
+		}
+		return true
+	case *SubscriptExpr:
+		return exprIsPureLiteralSafe(n.Target) && exprIsPureLiteralSafe(n.Index)
 	case *CaseExpr:
 		if !exprIsPureLiteralSafe(n.Operand) || !exprIsPureLiteralSafe(n.Else) {
 			return false
@@ -2591,6 +2600,15 @@ func exprHasSubquery(e Expr) bool {
 		return false
 	case *CastExpr:
 		return exprHasSubquery(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprHasSubquery(elem) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasSubquery(n.Target) || exprHasSubquery(n.Index)
 	case *CaseExpr:
 		if exprHasSubquery(n.Operand) || exprHasSubquery(n.Else) {
 			return true

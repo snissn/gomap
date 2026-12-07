@@ -208,6 +208,9 @@ type CreateTableStmt struct {
 	Engine      string
 	HasEngine   bool
 	Options     []DDLOption
+	AsSelect    *SelectStmt
+	WithNoData  bool
+	NumParam    int
 }
 
 func (*CreateTableStmt) stmtNode() {}
@@ -407,6 +410,21 @@ type CastExpr struct {
 }
 
 func (*CastExpr) exprNode() {}
+
+// ArrayExpr represents a PostgreSQL ARRAY[e1, e2, ...] constructor literal.
+type ArrayExpr struct {
+	Elements []Expr
+}
+
+func (*ArrayExpr) exprNode() {}
+
+// SubscriptExpr represents 1-based PostgreSQL array subscripting: target[index].
+type SubscriptExpr struct {
+	Target Expr
+	Index  Expr
+}
+
+func (*SubscriptExpr) exprNode() {}
 
 // CaseWhen is one WHEN cond THEN result branch in a CASE expression.
 type CaseWhen struct {

@@ -90,6 +90,13 @@ func (p *windowEvalPlan) reserveExprIdents(e Expr) {
 		}
 	case *CastExpr:
 		p.reserveExprIdents(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			p.reserveExprIdents(elem)
+		}
+	case *SubscriptExpr:
+		p.reserveExprIdents(n.Target)
+		p.reserveExprIdents(n.Index)
 	case *CaseExpr:
 		p.reserveExprIdents(n.Operand)
 		p.reserveExprIdents(n.Else)
@@ -199,6 +206,26 @@ func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
 			return n
 		}
 		return &CastExpr{Expr: ch, TargetType: n.TargetType}
+	case *ArrayExpr:
+		changed := false
+		elems := make([]Expr, len(n.Elements))
+		for i, elem := range n.Elements {
+			elems[i] = p.rewriteExpr(elem)
+			if elems[i] != elem {
+				changed = true
+			}
+		}
+		if !changed {
+			return n
+		}
+		return &ArrayExpr{Elements: elems}
+	case *SubscriptExpr:
+		t := p.rewriteExpr(n.Target)
+		idx := p.rewriteExpr(n.Index)
+		if t == n.Target && idx == n.Index {
+			return n
+		}
+		return &SubscriptExpr{Target: t, Index: idx}
 	case *CaseExpr:
 		changed := false
 		op := p.rewriteExpr(n.Operand)

@@ -222,6 +222,7 @@ const (
 	fnCast
 	fnRTrimSpaces
 	fnArrayLength
+	fnArraySubscript
 	fnCond
 	fnCase
 	fnJSONExtract
@@ -382,6 +383,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnRTrimSpaces, true
 	case "ARRAY_LENGTH":
 		return fnArrayLength, true
+	case "ARRAY_SUBSCRIPT":
+		return fnArraySubscript, true
 	case "COND":
 		return fnCond, true
 	case "CASE":
@@ -2240,6 +2243,20 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return Int64Value(int64(len(v.Elems))), nil
 
+	case fnArraySubscript:
+		if len(ce.args) != 2 {
+			return NullValue(), nil
+		}
+		arr, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		idx, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		return EvalArraySubscript(arr, idx)
+
 	case fnMongoSize:
 		if len(ce.args) != 1 {
 			return Value{}, errors.New("$size requires exactly 1 argument")
@@ -3852,6 +3869,37 @@ func (ce *CompiledExpr) evalPGSessionFunc(tuple []Value, meta RowMeta, arena *By
 	return NullValue(), nil
 }
 
+// EvalArraySubscript evaluates PostgreSQL 1-based array subscripting: arr[idx].
+// Returns NULL when arr or idx is NULL/missing or when idx is out of bounds.
+func EvalArraySubscript(arr, idx Value) (Value, error) {
+	if arr.IsNullOrMissing() || idx.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if arr.Kind != KindArray {
+		return Value{}, fmt.Errorf("cannot subscript value of type %s", arr.Kind)
+	}
+	var pos int64
+	switch idx.Kind {
+	case KindInt64:
+		pos = idx.I64
+	case KindUint64:
+		if idx.U64 > math.MaxInt64 {
+			return NullValue(), nil
+		}
+		pos = int64(idx.U64)
+	default:
+		return Value{}, fmt.Errorf("array subscript must have integer type, got %s", idx.Kind)
+	}
+	if pos < 1 || pos > int64(len(arr.Elems)) {
+		return NullValue(), nil
+	}
+	elem := arr.Elems[pos-1]
+	if elem.Kind == KindMissing {
+		return NullValue(), nil
+	}
+	return elem, nil
+}
+
 // EvalCastValue evaluates a SQL CAST / PostgreSQL :: typecast on v for a
 // normalized uppercase target type (including optional modifiers such as
 // VARCHAR(N), CHAR(N), and NUMERIC(P,S)).
@@ -3859,7 +3907,11 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	if v.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	base, mods, err := parseQueryCastTarget(target)
+	upperTarget := strings.ToUpper(strings.TrimSpace(target))
+	if strings.HasSuffix(upperTarget, "[]") {
+		return evalArrayCastValue(v, upperTarget, arena)
+	}
+	base, mods, err := parseQueryCastTarget(upperTarget)
 	if err != nil {
 		return Value{}, err
 	}
@@ -4017,12 +4069,23 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			}
 		}
 		return StringBytesValue(b), nil
-	case "STRING", "TEXT", "NAME":
+	case "STRING", "TEXT":
 		b, err := FormatValueString(v, arena)
 		if err != nil {
 			return Value{}, err
 		}
 		return StringBytesValue(b), nil
+	case "NAME":
+		b, err := FormatValueString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		b = truncateUTF8ByteLimit(b, 63)
+		return StringBytesValue(b), nil
+	case "BYTEA":
+		return evalByteaCastValue(v, arena)
+	case "OID":
+		return evalOIDCastValue(v)
 	case "BOOL", "BOOLEAN":
 		switch v.Kind {
 		case KindBool:
@@ -4048,6 +4111,533 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	default:
 		return NullValue(), nil
 	}
+}
+
+const (
+	maxArrayLiteralDepth = 32
+	maxArrayLiteralElems = 1 << 20
+)
+
+func truncateUTF8ByteLimit(b []byte, maxBytes int) []byte {
+	if len(b) <= maxBytes {
+		return b
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(b[n]) {
+		n--
+	}
+	return b[:n]
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func evalByteaCastValue(v Value, arena *ByteArena) (Value, error) {
+	switch v.Kind {
+	case KindBytes:
+		return v, nil
+	case KindString:
+		s := v.AsStringUnsafe()
+		if len(s) >= 2 && s[0] == '\\' && (s[1] == 'x' || s[1] == 'X') {
+			hexPart := s[2:]
+			if len(hexPart)%2 != 0 {
+				return Value{}, fmt.Errorf("invalid hexadecimal data: odd number of digits")
+			}
+			outLen := len(hexPart) / 2
+			if outLen > maxScalarStringBytes {
+				return Value{}, fmt.Errorf("bytea value exceeds maximum size (%d > %d bytes)", outLen, maxScalarStringBytes)
+			}
+			var out []byte
+			if outLen > 0 {
+				var err error
+				if arena != nil {
+					out, err = arena.Alloc(outLen)
+					if err != nil {
+						return Value{}, err
+					}
+				} else {
+					out = make([]byte, outLen)
+				}
+				for i := 0; i < outLen; i++ {
+					hi, ok1 := hexNibble(hexPart[2*i])
+					lo, ok2 := hexNibble(hexPart[2*i+1])
+					if !ok1 || !ok2 {
+						return Value{}, fmt.Errorf("invalid hexadecimal digit in bytea input")
+					}
+					out[i] = (hi << 4) | lo
+				}
+			}
+			return BytesValue(out), nil
+		}
+		// Escape format: validate and measure exact output length before allocating.
+		outLen := 0
+		hasEscape := false
+		for i := 0; i < len(s); {
+			if s[i] == '\\' {
+				hasEscape = true
+				if i+1 >= len(s) {
+					return Value{}, fmt.Errorf("invalid input syntax for type bytea")
+				}
+				if s[i+1] == '\\' {
+					outLen++
+					i += 2
+					continue
+				}
+				if i+3 < len(s) &&
+					s[i+1] >= '0' && s[i+1] <= '3' &&
+					s[i+2] >= '0' && s[i+2] <= '7' &&
+					s[i+3] >= '0' && s[i+3] <= '7' {
+					outLen++
+					i += 4
+					continue
+				}
+				return Value{}, fmt.Errorf("invalid input syntax for type bytea")
+			}
+			outLen++
+			i++
+		}
+		if outLen > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("bytea value exceeds maximum size (%d > %d bytes)", outLen, maxScalarStringBytes)
+		}
+		if !hasEscape {
+			if arena != nil {
+				cp, err := arena.CopyBytes(v.Bytes)
+				if err != nil {
+					return Value{}, err
+				}
+				return BytesValue(cp), nil
+			}
+			return BytesValue(v.Bytes), nil
+		}
+		var out []byte
+		var err error
+		if arena != nil {
+			out, err = arena.Alloc(outLen)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			out = make([]byte, outLen)
+		}
+		w := 0
+		for i := 0; i < len(s); {
+			if s[i] == '\\' {
+				if s[i+1] == '\\' {
+					out[w] = '\\'
+					w++
+					i += 2
+					continue
+				}
+				out[w] = ((s[i+1] - '0') << 6) | ((s[i+2] - '0') << 3) | (s[i+3] - '0')
+				w++
+				i += 4
+				continue
+			}
+			out[w] = s[i]
+			w++
+			i++
+		}
+		return BytesValue(out), nil
+	default:
+		return Value{}, fmt.Errorf("cannot cast type %s to bytea", v.Kind)
+	}
+}
+
+func evalOIDCastValue(v Value) (Value, error) {
+	switch v.Kind {
+	case KindInt64:
+		if v.I64 < 0 || v.I64 > math.MaxUint32 {
+			return Value{}, fmt.Errorf("value %d is out of range for type oid", v.I64)
+		}
+		return Int64Value(v.I64), nil
+	case KindUint64:
+		if v.U64 > math.MaxUint32 {
+			return Value{}, fmt.Errorf("value %d is out of range for type oid", v.U64)
+		}
+		return Int64Value(int64(v.U64)), nil
+	case KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) || v.F64 < 0 || v.F64 > float64(math.MaxUint32) {
+			return Value{}, fmt.Errorf("value %v is out of range for type oid", v.F64)
+		}
+		return Int64Value(int64(v.F64)), nil
+	case KindString:
+		s := strings.TrimSpace(v.AsStringUnsafe())
+		if s == "" {
+			return Value{}, fmt.Errorf("invalid input syntax for type oid: %q", v.AsString())
+		}
+		if s[0] == '-' {
+			if _, err := strconv.ParseInt(s, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+				return Value{}, fmt.Errorf("value %q is out of range for type oid", v.AsString())
+			}
+			return Value{}, fmt.Errorf("invalid input syntax for type oid: %q", v.AsString())
+		}
+		u, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return Value{}, fmt.Errorf("value %q is out of range for type oid", v.AsString())
+			}
+			return Value{}, fmt.Errorf("invalid input syntax for type oid: %q", v.AsString())
+		}
+		return Int64Value(int64(u)), nil
+	default:
+		return Value{}, fmt.Errorf("cannot cast type %s to oid", v.Kind)
+	}
+}
+
+func evalArrayCastValue(v Value, target string, arena *ByteArena) (Value, error) {
+	scalarTarget := strings.TrimSuffix(target, "[]")
+	for strings.HasSuffix(scalarTarget, "[]") {
+		scalarTarget = strings.TrimSuffix(scalarTarget, "[]")
+	}
+	minElemBytes := fixedCharCastMinBytes(scalarTarget)
+	switch v.Kind {
+	case KindArray:
+		var budget int
+		var elemCount int
+		return evalNativeArrayCast(v, scalarTarget, minElemBytes, arena, &budget, &elemCount, 1)
+	case KindString:
+		return parsePGArrayLiteral(v.Bytes, scalarTarget, minElemBytes, arena)
+	default:
+		return Value{}, fmt.Errorf("cannot cast type %s to %s", v.Kind, target)
+	}
+}
+
+func fixedCharCastMinBytes(scalarTarget string) int {
+	base, mods, err := parseQueryCastTarget(scalarTarget)
+	if err != nil {
+		return 0
+	}
+	if (base == "CHAR" || base == "CHARACTER" || base == "BPCHAR") && len(mods) == 1 && mods[0] > 0 {
+		return mods[0]
+	}
+	return 0
+}
+
+func evalNativeArrayCast(v Value, scalarTarget string, minElemBytes int, arena *ByteArena, budget *int, elemCount *int, depth int) (Value, error) {
+	if depth > maxArrayLiteralDepth {
+		return Value{}, fmt.Errorf("array cast nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
+	}
+	*elemCount += len(v.Elems)
+	if *elemCount > maxArrayLiteralElems {
+		return Value{}, fmt.Errorf("array cast exceeds maximum element count (%d)", maxArrayLiteralElems)
+	}
+	out := make([]Value, len(v.Elems))
+	for i, elem := range v.Elems {
+		if elem.IsNullOrMissing() {
+			out[i] = NullValue()
+			continue
+		}
+		if elem.Kind == KindArray {
+			nested, err := evalNativeArrayCast(elem, scalarTarget, minElemBytes, arena, budget, elemCount, depth+1)
+			if err != nil {
+				return Value{}, err
+			}
+			out[i] = nested
+			continue
+		}
+		if minElemBytes > 0 && *budget+minElemBytes > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("array cast exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+		}
+		casted, err := EvalCastValue(elem, scalarTarget, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if casted.Kind == KindString || casted.Kind == KindBytes {
+			*budget += len(casted.Bytes)
+			if *budget > maxScalarStringBytes {
+				return Value{}, fmt.Errorf("array cast exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+			}
+		}
+		out[i] = casted
+	}
+	return ArrayValue(out), nil
+}
+
+type pgArrayParser struct {
+	raw          []byte
+	s            string
+	pos          int
+	scalarTarget string
+	minElemBytes int
+	arena        *ByteArena
+	budgetBytes  int
+	resultBytes  int
+	elemCount    int
+}
+
+func (p *pgArrayParser) castElem(rawBytes []byte) (Value, error) {
+	if p.minElemBytes > 0 && p.resultBytes+p.minElemBytes > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("array literal cast exceeds maximum output size (%d bytes)", maxScalarStringBytes)
+	}
+	val, err := EvalCastValue(StringBytesValue(rawBytes), p.scalarTarget, p.arena)
+	if err != nil {
+		return Value{}, err
+	}
+	if val.Kind == KindString || val.Kind == KindBytes {
+		p.resultBytes += len(val.Bytes)
+		if p.resultBytes > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("array literal cast exceeds maximum output size (%d bytes)", maxScalarStringBytes)
+		}
+	}
+	return val, nil
+}
+
+func isPGArraySpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+func (p *pgArrayParser) skipWS() {
+	for p.pos < len(p.s) && isPGArraySpace(p.s[p.pos]) {
+		p.pos++
+	}
+}
+
+func (p *pgArrayParser) allocBytes(n int) ([]byte, error) {
+	if p.budgetBytes+n > maxScalarStringBytes {
+		return nil, fmt.Errorf("array literal exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+	}
+	p.budgetBytes += n
+	if n == 0 {
+		return nil, nil
+	}
+	if p.arena != nil {
+		return p.arena.Alloc(n)
+	}
+	return make([]byte, n), nil
+}
+
+func (p *pgArrayParser) parseArray(depth int) (Value, error) {
+	if depth > maxArrayLiteralDepth {
+		return Value{}, fmt.Errorf("malformed array literal: nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
+	}
+	p.skipWS()
+	if p.pos >= len(p.s) || p.s[p.pos] != '{' {
+		return Value{}, fmt.Errorf("malformed array literal: expected '{'")
+	}
+	p.pos++
+	p.skipWS()
+	if p.pos < len(p.s) && p.s[p.pos] == '}' {
+		p.pos++
+		return ArrayValue([]Value{}), nil
+	}
+	var elems []Value
+	for {
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return Value{}, fmt.Errorf("malformed array literal: unexpected end of input")
+		}
+		p.elemCount++
+		if p.elemCount > maxArrayLiteralElems {
+			return Value{}, fmt.Errorf("array literal exceeds maximum element count (%d)", maxArrayLiteralElems)
+		}
+		var elem Value
+		var err error
+		switch p.s[p.pos] {
+		case '{':
+			elem, err = p.parseArray(depth + 1)
+		case '"':
+			elem, err = p.parseQuotedElem()
+		case ',', '}':
+			return Value{}, fmt.Errorf("malformed array literal: empty element")
+		default:
+			elem, err = p.parseUnquotedElem()
+		}
+		if err != nil {
+			return Value{}, err
+		}
+		elems = append(elems, elem)
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return Value{}, fmt.Errorf("malformed array literal: unexpected end of input")
+		}
+		if p.s[p.pos] == ',' {
+			p.pos++
+			p.skipWS()
+			if p.pos >= len(p.s) || p.s[p.pos] == '}' {
+				return Value{}, fmt.Errorf("malformed array literal: trailing comma")
+			}
+			continue
+		}
+		if p.s[p.pos] == '}' {
+			p.pos++
+			return ArrayValue(elems), nil
+		}
+		return Value{}, fmt.Errorf("malformed array literal: expected ',' or '}'")
+	}
+}
+
+func (p *pgArrayParser) parseQuotedElem() (Value, error) {
+	p.pos++ // skip opening '"'
+	start := p.pos
+	decodedLen := 0
+	hasEscape := false
+	end := -1
+	for i := start; i < len(p.s); {
+		c := p.s[i]
+		if c == '\\' {
+			hasEscape = true
+			if i+1 >= len(p.s) {
+				return Value{}, fmt.Errorf("malformed array literal: unterminated escape in quoted element")
+			}
+			decodedLen++
+			i += 2
+			continue
+		}
+		if c == '"' {
+			end = i
+			p.pos = i + 1
+			break
+		}
+		decodedLen++
+		i++
+	}
+	if end < 0 {
+		return Value{}, fmt.Errorf("malformed array literal: unterminated quoted element")
+	}
+	var rawBytes []byte
+	if !hasEscape {
+		if p.budgetBytes+decodedLen > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("array literal exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+		}
+		p.budgetBytes += decodedLen
+		if p.arena != nil {
+			var err error
+			rawBytes, err = p.arena.CopyBytes(p.raw[start:end])
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			rawBytes = p.raw[start:end]
+		}
+	} else {
+		var err error
+		rawBytes, err = p.allocBytes(decodedLen)
+		if err != nil {
+			return Value{}, err
+		}
+		w := 0
+		for i := start; i < end; {
+			if p.s[i] == '\\' {
+				rawBytes[w] = p.s[i+1]
+				w++
+				i += 2
+				continue
+			}
+			rawBytes[w] = p.s[i]
+			w++
+			i++
+		}
+	}
+	return p.castElem(rawBytes)
+}
+
+func (p *pgArrayParser) parseUnquotedElem() (Value, error) {
+	start := p.pos
+	hasEscape := false
+	decodedLen := 0
+	lastNonWSDecoded := 0
+	lastNonWSRawEnd := start
+	i := start
+	for i < len(p.s) {
+		c := p.s[i]
+		if c == ',' || c == '}' {
+			break
+		}
+		if c == '{' || c == '"' {
+			return Value{}, fmt.Errorf("malformed array literal: unexpected %q in unquoted element", c)
+		}
+		if c == '\\' {
+			hasEscape = true
+			if i+1 >= len(p.s) {
+				return Value{}, fmt.Errorf("malformed array literal: trailing backslash")
+			}
+			decodedLen++
+			lastNonWSDecoded = decodedLen
+			i += 2
+			lastNonWSRawEnd = i
+			continue
+		}
+		decodedLen++
+		i++
+		if !isPGArraySpace(c) {
+			lastNonWSDecoded = decodedLen
+			lastNonWSRawEnd = i
+		}
+	}
+	p.pos = i
+	if lastNonWSDecoded == 0 {
+		return Value{}, fmt.Errorf("malformed array literal: empty element")
+	}
+	if !hasEscape {
+		tok := p.s[start:lastNonWSRawEnd]
+		if strings.EqualFold(tok, "NULL") {
+			return NullValue(), nil
+		}
+		if p.budgetBytes+lastNonWSDecoded > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("array literal exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+		}
+		p.budgetBytes += lastNonWSDecoded
+		var rawBytes []byte
+		if p.arena != nil {
+			var err error
+			rawBytes, err = p.arena.CopyBytes(p.raw[start:lastNonWSRawEnd])
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			rawBytes = p.raw[start:lastNonWSRawEnd]
+		}
+		return p.castElem(rawBytes)
+	}
+	rawBytes, err := p.allocBytes(lastNonWSDecoded)
+	if err != nil {
+		return Value{}, err
+	}
+	w := 0
+	for j := start; j < lastNonWSRawEnd && w < lastNonWSDecoded; {
+		if p.s[j] == '\\' {
+			rawBytes[w] = p.s[j+1]
+			w++
+			j += 2
+			continue
+		}
+		rawBytes[w] = p.s[j]
+		w++
+		j++
+	}
+	return p.castElem(rawBytes)
+}
+
+func parsePGArrayLiteral(raw []byte, scalarTarget string, minElemBytes int, arena *ByteArena) (Value, error) {
+	if len(raw) > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("array literal exceeds maximum input size (%d > %d bytes)", len(raw), maxScalarStringBytes)
+	}
+	p := pgArrayParser{
+		raw:          raw,
+		s:            StringBytesValue(raw).AsStringUnsafe(),
+		scalarTarget: scalarTarget,
+		minElemBytes: minElemBytes,
+		arena:        arena,
+	}
+	val, err := p.parseArray(1)
+	if err != nil {
+		return Value{}, err
+	}
+	p.skipWS()
+	if p.pos != len(p.s) {
+		return Value{}, fmt.Errorf("malformed array literal: trailing characters after '}'")
+	}
+	return val, nil
 }
 
 func parseQueryCastTarget(target string) (string, []int, error) {

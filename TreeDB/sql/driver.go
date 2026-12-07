@@ -969,6 +969,16 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 
 	case *CreateTableStmt:
 		var tempOwner uint64
+		if s.AsSelect != nil {
+			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts, &tempOwner)
+			if tempOwner != 0 {
+				c.trackTempTable(s.Name, tempOwner)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		if err := execCreateTable(ctx, c.connector.mgr, s, &tempOwner); err != nil {
 			return nil, err
 		}
@@ -1052,7 +1062,9 @@ func stmtNumParams(ast Stmt) int {
 		return n.NumParam
 	case *DeleteStmt:
 		return n.NumParam
-	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt, *DropIndexStmt,
+	case *CreateTableStmt:
+		return n.NumParam
+	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt,
 		*TruncateTableStmt, *AlterTableAddColumnStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt:
 		return 0
 	default:

@@ -86,6 +86,10 @@ func execInsertWithQueryOpts(
 		return 0, err
 	}
 	defer unlock()
+	return execInsertLocked(ctx, mgr, stmt, selectColCount, params, defaultFormat, qOpts)
+}
+
+func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
 		return 0, err
 	} else if isView {
@@ -581,7 +585,8 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 			}
 			return collections.PatchSetRawJSON(op.Path, append([]byte(nil), trimmed...)), nil
 		default:
-			raw, err := json.Marshal(queryValueToGo(op.Val))
+			sanitized, _ := sanitizeForJSON(queryValueToGo(op.Val))
+			raw, err := json.Marshal(sanitized)
 			if err != nil {
 				return collections.TemplateV1FieldPatch{}, err
 			}
@@ -1434,6 +1439,29 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+	case *ArrayExpr:
+		vals := make([]query.Value, len(n.Elements))
+		for i, elem := range n.Elements {
+			v, err := evalDMLExpr(elem, params)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.Kind == query.KindMissing {
+				v = query.NullValue()
+			}
+			vals[i] = v
+		}
+		return query.ArrayValue(vals), nil
+	case *SubscriptExpr:
+		arr, err := evalDMLExpr(n.Target, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		idx, err := evalDMLExpr(n.Index, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.EvalArraySubscript(arr, idx)
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 	}
@@ -1467,11 +1495,33 @@ func queryValueToGo(v query.Value) any {
 	case query.KindString:
 		return v.AsString()
 	case query.KindBytes:
+		data := []byte{}
+		if len(v.Bytes) > 0 {
+			data = append([]byte(nil), v.Bytes...)
+		}
+		if v.I64 != 0 {
+			return bson.Binary{Subtype: byte(v.I64), Data: data}
+		}
+		return data
+	case query.KindDateTime:
+		return time.UnixMilli(v.I64).UTC()
+	case query.KindObjectID:
+		if len(v.Bytes) == 12 {
+			var oid bson.ObjectID
+			copy(oid[:], v.Bytes)
+			return oid
+		}
 		return append([]byte(nil), v.Bytes...)
 	case query.KindArray:
 		out := make([]any, len(v.Elems))
 		for i, e := range v.Elems {
 			out[i] = queryValueToGo(e)
+		}
+		return out
+	case query.KindObject:
+		out := make(map[string]any, len(v.Elems)/2)
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			out[v.Elems[i].AsString()] = queryValueToGo(v.Elems[i+1])
 		}
 		return out
 	default:
@@ -1554,11 +1604,55 @@ func sanitizeForBSON(v any) any {
 	}
 }
 
+func sanitizeForJSON(v any) (any, bool) {
+	switch x := v.(type) {
+	case bson.Binary:
+		return x.Data, true
+	case map[string]any:
+		var out map[string]any
+		for k, val := range x {
+			sv, changed := sanitizeForJSON(val)
+			if out != nil {
+				out[k] = sv
+			} else if changed {
+				out = make(map[string]any, len(x))
+				for k2, v2 := range x {
+					out[k2] = v2
+				}
+				out[k] = sv
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	case []any:
+		var out []any
+		for i, elem := range x {
+			se, changed := sanitizeForJSON(elem)
+			if out != nil {
+				out[i] = se
+			} else if changed {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+				out[i] = se
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	default:
+		return v, false
+	}
+}
+
 func encodeMapForFormat(m map[string]any, format collections.DocumentFormat) ([]byte, error) {
 	if format == collections.DocumentFormatBSON {
 		return bson.Marshal(sanitizeForBSON(m))
 	}
-	return json.Marshal(m)
+	sanitized, _ := sanitizeForJSON(m)
+	return json.Marshal(sanitized)
 }
 
 func openOrAutoCreateCollection(mgr *collections.CollectionManager, name string, defaultFormat collections.DocumentFormat) (*collections.Collection, error) {
@@ -2603,7 +2697,8 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 			}
 			return collections.RowJSON(append([]byte(nil), v.Bytes...)), nil
 		default:
-			b, err := json.Marshal(queryValueToGo(v))
+			sanitized, _ := sanitizeForJSON(queryValueToGo(v))
+			b, err := json.Marshal(sanitized)
 			if err != nil {
 				return collections.RowValue{}, err
 			}
@@ -2638,62 +2733,86 @@ func materializeSelectForInsert(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int, [][]query.Value, error) {
-	if err := ctx.Err(); err != nil {
+	cols, rows, err := materializeSelectWithCols(ctx, mgr, sel, params, qOpts)
+	if err != nil {
 		return 0, nil, err
 	}
+	return len(cols), rows, nil
+}
+
+func materializeSelectWithCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) ([]string, [][]query.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if sel.Explain {
-		return 0, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+		return nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
 	}
 	if sel.HasExtended {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
-			return 0, nil, err
+			return nil, nil, err
 		}
-		return drainDriverRowsToQueryValues(rows)
+		return drainDriverRowsWithCols(rows)
 	}
 	col, err := mgr.OpenCollection(sel.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && isView {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); (vErr == nil && isView) || isVirtualCatalogTable(sel.From.Name) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return 0, nil, err
+					return nil, nil, err
 				}
-				return drainDriverRowsToQueryValues(rows)
+				return drainDriverRowsWithCols(rows)
 			}
 		}
-		return 0, nil, err
+		return nil, nil, err
 	}
 	if sel.Join != nil {
 		if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
-			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); vErr == nil && isView {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); (vErr == nil && isView) || isVirtualCatalogTable(sel.Join.Table) {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return 0, nil, err
+					return nil, nil, err
 				}
-				return drainDriverRowsToQueryValues(rows)
+				return drainDriverRowsWithCols(rows)
 			}
 		}
 		if postJoinUnnestResolvesToJoin(mgr, sel, nil) {
 			rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 			if err != nil {
-				return 0, nil, err
+				return nil, nil, err
 			}
-			return drainDriverRowsToQueryValues(rows)
+			return drainDriverRowsWithCols(rows)
 		}
 	}
-	cs, err := CompileSelect(col, mgr, sel, params, qOpts)
+	cs, err := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
 	if cs.LimitZero {
-		return len(cs.Columns), nil, nil
+		cols := append([]string(nil), cs.Columns...)
+		return cols, nil, nil
 	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
-	return drainDriverRowsToQueryValues(newQueryRows(cs, res))
+	return drainDriverRowsWithCols(newQueryRows(cs, res))
+}
+
+func drainDriverRowsWithCols(rows driver.Rows) ([]string, [][]query.Value, error) {
+	cols := append([]string(nil), rows.Columns()...)
+	_, vals, err := drainDriverRowsToQueryValues(rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cols, vals, nil
 }
 
 func drainDriverRowsToQueryValues(rows driver.Rows) (int, [][]query.Value, error) {

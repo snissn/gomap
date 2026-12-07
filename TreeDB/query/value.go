@@ -980,6 +980,8 @@ func FormatValueString(v Value, arena *ByteArena) ([]byte, error) {
 			return arena.CopyBytes(b)
 		}
 		return bytes.Clone(b), nil
+	case KindArray:
+		return formatPGArrayString(v, arena)
 	default:
 		s := fmt.Sprintf("<%s>", v.Kind)
 		if arena != nil {
@@ -987,4 +989,118 @@ func FormatValueString(v Value, arena *ByteArena) ([]byte, error) {
 		}
 		return []byte(s), nil
 	}
+}
+
+func formatPGArrayString(v Value, arena *ByteArena) ([]byte, error) {
+	var buf []byte
+	if err := appendPGArrayBytes(&buf, v, 1); err != nil {
+		return nil, err
+	}
+	if arena != nil {
+		return arena.CopyBytes(buf)
+	}
+	return buf, nil
+}
+
+func pgArrayElemNeedsQuoting(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	if len(b) == 4 &&
+		(b[0] == 'N' || b[0] == 'n') &&
+		(b[1] == 'U' || b[1] == 'u') &&
+		(b[2] == 'L' || b[2] == 'l') &&
+		(b[3] == 'L' || b[3] == 'l') {
+		return true
+	}
+	for _, c := range b {
+		if c == ',' || c == '{' || c == '}' || c == '"' || c == '\\' || isPGArraySpace(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendPGArrayBytes(buf *[]byte, v Value, depth int) error {
+	if depth > maxArrayLiteralDepth {
+		return fmt.Errorf("array formatting nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
+	}
+	if len(*buf)+2 > maxScalarStringBytes {
+		return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+	}
+	*buf = append(*buf, '{')
+	for i, elem := range v.Elems {
+		if i > 0 {
+			if len(*buf)+1 > maxScalarStringBytes {
+				return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+			*buf = append(*buf, ',')
+		}
+		switch {
+		case elem.IsNullOrMissing():
+			if len(*buf)+4 > maxScalarStringBytes {
+				return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+			*buf = append(*buf, "NULL"...)
+		case elem.Kind == KindArray:
+			if err := appendPGArrayBytes(buf, elem, depth+1); err != nil {
+				return err
+			}
+		case elem.Kind == KindBytes:
+			// Format as quoted PostgreSQL hex bytea literal: "\\x<hex>"
+			need := 5 + 2*len(elem.Bytes)
+			if len(*buf)+need > maxScalarStringBytes {
+				return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+			const hexDigits = "0123456789abcdef"
+			*buf = append(*buf, '"', '\\', '\\', 'x')
+			for _, b := range elem.Bytes {
+				*buf = append(*buf, hexDigits[b>>4], hexDigits[b&0x0f])
+			}
+			*buf = append(*buf, '"')
+		case elem.Kind == KindObjectID:
+			need := 2 * len(elem.Bytes)
+			if len(*buf)+need > maxScalarStringBytes {
+				return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+			const hexDigits = "0123456789abcdef"
+			for _, b := range elem.Bytes {
+				*buf = append(*buf, hexDigits[b>>4], hexDigits[b&0x0f])
+			}
+		default:
+			eb, err := FormatValueString(elem, nil)
+			if err != nil {
+				return err
+			}
+			if elem.Kind == KindString && pgArrayElemNeedsQuoting(eb) {
+				extra := 2
+				for _, c := range eb {
+					if c == '"' || c == '\\' {
+						extra++
+					}
+				}
+				if len(*buf)+len(eb)+extra > maxScalarStringBytes {
+					return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+				}
+				*buf = append(*buf, '"')
+				for _, c := range eb {
+					if c == '"' || c == '\\' {
+						*buf = append(*buf, '\\')
+					}
+					*buf = append(*buf, c)
+				}
+				*buf = append(*buf, '"')
+			} else {
+				if len(*buf)+len(eb) > maxScalarStringBytes {
+					return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+				}
+				*buf = append(*buf, eb...)
+			}
+		}
+	}
+	if len(*buf)+1 > maxScalarStringBytes {
+		return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+	}
+	*buf = append(*buf, '}')
+	return nil
 }
