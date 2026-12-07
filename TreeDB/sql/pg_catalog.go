@@ -578,6 +578,36 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 	if err != nil || !ok || sel == nil {
 		return nil
 	}
+	return catalogColumnsForSelect(ctx, mgr, sel, nil, depth)
+}
+
+func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionManager, sel *SelectStmt, outerCTEs map[string][]catalogColumnInfo, depth int) []catalogColumnInfo {
+	if sel == nil || depth > 8 {
+		return nil
+	}
+	localCTEs := outerCTEs
+	if len(sel.With) > 0 {
+		localCTEs = make(map[string][]catalogColumnInfo, len(outerCTEs)+len(sel.With))
+		for k, v := range outerCTEs {
+			localCTEs[k] = v
+		}
+		for _, cte := range sel.With {
+			if cte == nil || cte.Name == "" || cte.Query == nil {
+				continue
+			}
+			cols := catalogColumnsForSelect(ctx, mgr, cte.Query, localCTEs, depth+1)
+			if len(cte.Columns) > 0 {
+				renamed := make([]catalogColumnInfo, len(cols))
+				copy(renamed, cols)
+				for i := 0; i < len(renamed) && i < len(cte.Columns); i++ {
+					renamed[i].name = cte.Columns[i]
+				}
+				cols = renamed
+			}
+			localCTEs[strings.ToLower(cte.Name)] = cols
+		}
+	}
+
 	type viewRelSource struct {
 		name           string
 		alias          string
@@ -585,11 +615,20 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 		nullableByJoin bool
 	}
 	var sources []viewRelSource
-	addSource := func(name, alias string, nullable bool) {
-		if name == "" {
+	addSource := func(name, alias string, subq *SelectStmt, nullable bool) {
+		var cols []catalogColumnInfo
+		switch {
+		case subq != nil:
+			cols = catalogColumnsForSelect(ctx, mgr, subq, localCTEs, depth+1)
+		case name != "":
+			if cteCols, ok := localCTEs[strings.ToLower(name)]; ok {
+				cols = cteCols
+			} else {
+				cols = catalogColumnsForRelation(ctx, mgr, name, depth+1)
+			}
+		default:
 			return
 		}
-		cols := catalogColumnsForRelation(ctx, mgr, name, depth+1)
 		sources = append(sources, viewRelSource{
 			name:           name,
 			alias:          alias,
@@ -607,9 +646,9 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 			}
 		}
 		rightNullable := j.Kind == query.JoinLeft || j.IsFull
-		addSource(j.Table, j.Alias, rightNullable)
+		addSource(j.Table, j.Alias, j.Subquery, rightNullable)
 	}
-	addSource(sel.From.Name, sel.From.Alias, false)
+	addSource(sel.From.Name, sel.From.Alias, sel.From.Subquery, false)
 	addJoin(sel.Join)
 	for _, ej := range sel.ExtraJoins {
 		addJoin(ej)
@@ -655,19 +694,12 @@ func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManag
 			}
 			continue
 		}
-		var srcField string
-		if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
-			srcField = id.Parts[len(id.Parts)-1]
-		}
 		name := c.Alias
 		if name == "" {
-			name = srcField
-		}
-		if name == "" {
-			if fn, ok := c.Expr.(*FuncExpr); ok && fn.Name != "" {
-				name = strings.ToLower(fn.Name)
+			if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
+				name = id.Parts[len(id.Parts)-1]
 			} else {
-				name = fmt.Sprintf("col_%d", i+1)
+				name = defaultExprName(c.Expr, fmt.Sprintf("col%d", i))
 			}
 		}
 		info := inferViewExprCatalogMeta(c.Expr, baseByName, baseByQualified)

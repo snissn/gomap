@@ -271,4 +271,32 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	if err := db.QueryRow(`SELECT is_nullable FROM information_schema.columns WHERE table_name = 'user_order_stats' AND column_name = 'ouid'`).Scan(&ouidNullable); err != nil || ouidNullable != "YES" {
 		t.Fatalf("user_order_stats.ouid is_nullable = (%q, %v), want ('YES', nil)", ouidNullable, err)
 	}
+
+	// (i) Derived-table / CTE views and unaliased expression names match execution output names.
+	if _, err := db.Exec(`CREATE VIEW derived_v AS SELECT * FROM (SELECT id FROM users) AS s`); err != nil {
+		t.Fatalf("CREATE VIEW derived_v: %v", err)
+	}
+	var derivedCol string
+	if err := db.QueryRow(`SELECT column_name FROM information_schema.columns WHERE table_name = 'derived_v'`).Scan(&derivedCol); err != nil || derivedCol != "id" {
+		t.Fatalf("derived_v column = (%q, %v), want ('id', nil)", derivedCol, err)
+	}
+	if _, err := db.Exec(`CREATE VIEW unaliased_v AS SELECT id + 1, COUNT(*) FROM users GROUP BY id`); err != nil {
+		t.Fatalf("CREATE VIEW unaliased_v: %v", err)
+	}
+	var unaliasedCols []string
+	uRows, err := db.Query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'unaliased_v' ORDER BY ordinal_position`)
+	if err != nil {
+		t.Fatalf("information_schema.columns unaliased_v: %v", err)
+	}
+	defer func() { _ = uRows.Close() }()
+	for uRows.Next() {
+		var cn string
+		if err := uRows.Scan(&cn); err != nil {
+			t.Fatalf("scan unaliased_v col: %v", err)
+		}
+		unaliasedCols = append(unaliasedCols, cn)
+	}
+	if len(unaliasedCols) != 2 || unaliasedCols[0] != "col0" || unaliasedCols[1] != "count(*)" {
+		t.Fatalf("unaliased_v columns = %v, want [col0 count(*)]", unaliasedCols)
+	}
 }
