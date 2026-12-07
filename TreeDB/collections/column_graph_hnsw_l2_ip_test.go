@@ -197,3 +197,51 @@ func TestColumnGraphHNSWInnerProductClusteredRecall(t *testing.T) {
 		t.Fatalf("clustered IP unfiltered recall@10 = %.4f, want >= 0.90", avgRecall)
 	}
 }
+
+func TestColumnGraphHNSWInnerProductFP64Accumulation(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b []float32
+		want float32
+	}{
+		{
+			name: "large_cancellation",
+			a:    []float32{1e20, 1e20},
+			b:    []float32{1e20, -1e20},
+			want: 0,
+		},
+		{
+			name: "precision_cancellation",
+			a:    []float32{10000, 1, 10000},
+			b:    []float32{10000, 1, -10000},
+			want: -1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			left := &vectorIndexNode{vector: tc.a}
+			right := &vectorIndexNode{vector: tc.b}
+			gotQuery, err := vectorDistanceToStoredNodeWithQueryNorm(tc.a, 0, right, VectorMetricInnerProduct)
+			if err != nil {
+				t.Fatalf("vectorDistanceToStoredNodeWithQueryNorm: %v", err)
+			}
+			if gotQuery != tc.want {
+				t.Fatalf("query distance got %v want %v", gotQuery, tc.want)
+			}
+			gotNodes, err := vectorDistanceBetweenStoredNodes(left, right, VectorMetricInnerProduct)
+			if err != nil {
+				t.Fatalf("vectorDistanceBetweenStoredNodes: %v", err)
+			}
+			if gotNodes != tc.want {
+				t.Fatalf("node distance got %v want %v", gotNodes, tc.want)
+			}
+			exact, err := exactVectorDistance(tc.a, tc.b, VectorMetricInnerProduct)
+			if err != nil {
+				t.Fatalf("exactVectorDistance: %v", err)
+			}
+			if gotQuery != exact || gotNodes != exact {
+				t.Fatalf("mismatch with exactVectorDistance: query=%v nodes=%v exact=%v", gotQuery, gotNodes, exact)
+			}
+		})
+	}
+}

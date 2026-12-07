@@ -819,7 +819,7 @@ func vectorDistanceToStoredNodeWithQueryNorm(query []float32, queryNormSquared f
 		return float32(sum), nil
 	case VectorMetricInnerProduct:
 		if len(node.vector) > 0 {
-			return float32(-vectorops.DotFloat32(query, node.vector)), nil
+			return float32(-vectorops.DotFloat32AsFloat64(query, node.vector)), nil
 		}
 		var dot float64
 		for i, left := range query {
@@ -870,7 +870,7 @@ func vectorDistanceBetweenStoredNodes(left, right *vectorIndexNode, metric Vecto
 		return float32(sum), nil
 	case VectorMetricInnerProduct:
 		if len(left.vector) > 0 && len(right.vector) > 0 {
-			return float32(-vectorops.DotFloat32(left.vector, right.vector)), nil
+			return float32(-vectorops.DotFloat32AsFloat64(left.vector, right.vector)), nil
 		}
 		if len(left.vector) == 0 && len(right.vector) == 0 && len(left.quantized) == dims && len(right.quantized) == dims {
 			dot := float64(vectorops.DotInt8(left.quantized, right.quantized)) * float64(left.quantScale) * float64(right.quantScale)
