@@ -450,5 +450,27 @@ func TestPGWire_ClientAndORMCompatE2E(t *testing.T) {
 		if innerRow.err != nil || len(innerRow.rows) != 1 || string(innerRow.rows[0][0]) != "0" {
 			t.Fatalf("rolled-back inner row count = (%q, err=%v), want 0", innerRow.rows, innerRow.err)
 		}
+
+		// 4. Verify live SET session lookup works inside BEGIN ... COMMIT and via CREATE VIEW.
+		if r := cli.simpleQuery(`SET application_name = 'tx_probe'`); r.err != nil {
+			t.Fatalf("SET application_name: %v", r.err)
+		}
+		if r := cli.simpleQuery(`BEGIN`); r.err != nil || r.state != 'T' {
+			t.Fatalf("BEGIN #4 = (state=%q, err=%v)", r.state, r.err)
+		}
+		txSetting := cli.simpleQuery(`SELECT current_setting('application_name') FROM orm_tx_users LIMIT 1`)
+		if txSetting.err != nil || len(txSetting.rows) != 1 || string(txSetting.rows[0][0]) != "tx_probe" {
+			t.Fatalf("in-tx current_setting = (%q, err=%v), want tx_probe", txSetting.rows, txSetting.err)
+		}
+		if r := cli.simpleQuery(`COMMIT`); r.err != nil || r.state != 'I' {
+			t.Fatalf("COMMIT #4 = (state=%q, err=%v)", r.state, r.err)
+		}
+		if r := cli.simpleQuery(`CREATE VIEW v_pg_compat AS SELECT c.relname, pg_table_is_visible(c.oid) AS vis, format_type(23, -1) AS tname, current_setting('application_name') AS app FROM pg_catalog.pg_class c`); r.err != nil {
+			t.Fatalf("CREATE VIEW v_pg_compat: %v", r.err)
+		}
+		vRes := cli.simpleQuery(`SELECT relname, vis, tname, app FROM v_pg_compat WHERE relname = 'orm_tx_users'`)
+		if vRes.err != nil || len(vRes.rows) != 1 || string(vRes.rows[0][1]) != "t" || string(vRes.rows[0][2]) != "integer" || string(vRes.rows[0][3]) != "tx_probe" {
+			t.Fatalf("SELECT from v_pg_compat = (%q, err=%v), want [orm_tx_users t integer tx_probe]", vRes.rows, vRes.err)
+		}
 	})
 }

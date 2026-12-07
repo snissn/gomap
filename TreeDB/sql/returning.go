@@ -304,6 +304,7 @@ func loadReturningMemTableByIDs(
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
 		tbl.databaseName = dbName
+		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
 		registerReturningTableAliases(tbl, tableName)
 
 		opts := qOpts
@@ -1165,6 +1166,7 @@ func execInsertReturning(
 	}
 	if len(effectiveStmt.Rows) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
+		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 
@@ -1180,6 +1182,7 @@ func execInsertReturning(
 		if err != nil {
 			return nil, err
 		}
+		src.sessionLookup = SessionParamLookupFromContext(ctx)
 		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
@@ -1205,6 +1208,7 @@ func execInsertReturning(
 	if err != nil {
 		return nil, err
 	}
+	src.sessionLookup = SessionParamLookupFromContext(ctx)
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
@@ -1546,6 +1550,7 @@ func execDeleteReturning(
 	}
 	if len(ids) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
+		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
 

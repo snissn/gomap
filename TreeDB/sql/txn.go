@@ -1692,7 +1692,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
 		}
-		cs, err := compileSelectWithDatabase(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx))
+		cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1836,15 +1836,16 @@ func executeSelectInTx(
 	}
 
 	sc := &selectCompiler{
-		col:          col,
-		databaseName: DatabaseNameFromContext(ctx),
-		meta:         col.Meta(),
-		stmt:         sel,
-		params:       params,
-		primaryTable: sel.From.Name,
-		primaryAlias: sel.From.Alias,
-		aggIndex:     make(map[string]string),
-		docColIdx:    -1,
+		col:           col,
+		databaseName:  DatabaseNameFromContext(ctx),
+		sessionLookup: SessionParamLookupFromContext(ctx),
+		meta:          col.Meta(),
+		stmt:          sel,
+		params:        params,
+		primaryTable:  sel.From.Name,
+		primaryAlias:  sel.From.Alias,
+		aggIndex:      make(map[string]string),
+		docColIdx:     -1,
 	}
 	if sel.Unnest != nil {
 		sc.unnestAlias = sel.Unnest.Alias

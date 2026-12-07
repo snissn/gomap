@@ -1022,7 +1022,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 }
 
 func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt) (*memTable, error) {
-	cs, err := compileSelectWithDatabase(col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
+	cs, err := compileSelectWithContext(ec.ctx, col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -4896,6 +4896,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 	extIdx := make(map[string]int, baseCols+len(liftedNames))
 	var extRoots map[string]bool
 	var extDBName string
+	var extSessionLookup func(string) (string, bool)
 	if tbl != nil {
 		copy(extCols, tbl.columns)
 		for k, v := range tbl.colIndex {
@@ -4903,6 +4904,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		}
 		extRoots = tbl.rootAliases
 		extDBName = tbl.databaseName
+		extSessionLookup = tbl.sessionLookup
 	}
 	for i, name := range liftedNames {
 		slot := baseCols + i
@@ -4910,10 +4912,11 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 		extIdx[name] = slot
 	}
 	extTbl := &memTable{
-		columns:      extCols,
-		colIndex:     extIdx,
-		rootAliases:  extRoots,
-		databaseName: extDBName,
+		columns:       extCols,
+		colIndex:      extIdx,
+		rootAliases:   extRoots,
+		databaseName:  extDBName,
+		sessionLookup: extSessionLookup,
 	}
 	ce, err := compileMemExpr(rewritten, extTbl, params)
 	if err != nil {
