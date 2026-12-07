@@ -1664,6 +1664,8 @@ func inferCTASExprType(
 		}
 	case *ArrayExpr:
 		return "JSON"
+	case *SubscriptExpr:
+		return inferCTASSubscriptType(ctx, mgr, n, sourceTypes, params, cteSchemas)
 	case *UnaryExpr:
 		switch n.Op {
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
@@ -1698,7 +1700,14 @@ func inferCTASExprType(
 		switch n.Name {
 		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII", "SIGN":
 			return "BIGINT"
-		case "AVG", "SQRT", "LN", "LOG", "EXP", "PI", "SIN", "COS", "TAN", "POWER", "POW", "DEGREES", "RADIANS", "CEIL", "CEILING", "FLOOR", "ROUND", "TRUNC":
+		case "AVG", "SQRT", "LN", "LOG", "EXP", "PI", "SIN", "COS", "TAN", "POWER", "POW", "DEGREES", "RADIANS", "CEIL", "CEILING", "FLOOR":
+			return "DOUBLE"
+		case "ROUND", "TRUNC":
+			if len(n.Args) > 0 {
+				if t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas); t != "" {
+					return t
+				}
+			}
 			return "DOUBLE"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "BTRIM", "LTRIM", "RTRIM", "SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT", "REPEAT", "REVERSE", "LPAD", "RPAD", "MD5", "CURRENT_DATABASE", "VERSION", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA", "PG_TYPEOF":
 			return "TEXT"
@@ -1727,6 +1736,124 @@ func inferCTASExprType(
 			}
 		}
 		return ""
+	default:
+		return ""
+	}
+}
+
+func normCastScalarToCTASName(norm string) string {
+	if strings.HasSuffix(norm, "[]") {
+		return "JSON"
+	}
+	switch {
+	case norm == "INT2" || norm == "INT4" || norm == "INT64" || norm == "OID":
+		return "BIGINT"
+	case norm == "FLOAT4" || norm == "FLOAT64" || strings.HasPrefix(norm, "NUMERIC("):
+		return "DOUBLE"
+	case norm == "BOOL":
+		return "BOOL"
+	case norm == "BYTEA":
+		return "BYTEA"
+	default:
+		return "TEXT"
+	}
+}
+
+func inferCTASSubscriptType(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sub *SubscriptExpr,
+	sourceTypes map[string]string,
+	params []ParamValue,
+	cteSchemas map[string]ctasSourceSchema,
+) string {
+	depth := 0
+	var cur Expr = sub
+	for {
+		s, ok := cur.(*SubscriptExpr)
+		if !ok {
+			break
+		}
+		depth++
+		cur = s.Target
+	}
+	return inferCTASArrayElemTypeAtDepth(ctx, mgr, cur, depth, sourceTypes, params, cteSchemas)
+}
+
+func inferCTASArrayElemTypeAtDepth(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	target Expr,
+	depth int,
+	sourceTypes map[string]string,
+	params []ParamValue,
+	cteSchemas map[string]ctasSourceSchema,
+) string {
+	if target == nil || depth <= 0 {
+		return ""
+	}
+	switch n := target.(type) {
+	case *CastExpr:
+		norm, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return ""
+		}
+		if !strings.HasSuffix(norm, "[]") {
+			return ""
+		}
+		rem := norm
+		for i := 0; i < depth && strings.HasSuffix(rem, "[]"); i++ {
+			rem = strings.TrimSuffix(rem, "[]")
+		}
+		return normCastScalarToCTASName(rem)
+	case *ArrayExpr:
+		inferred := ""
+		for _, elem := range n.Elements {
+			var t string
+			if depth == 1 {
+				t = inferCTASExprType(ctx, mgr, elem, sourceTypes, params, cteSchemas)
+			} else {
+				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, elem, depth-1, sourceTypes, params, cteSchemas)
+			}
+			if t == "" {
+				continue
+			}
+			if inferred == "" {
+				inferred = t
+				continue
+			}
+			if inferred != t {
+				return ""
+			}
+		}
+		return inferred
+	case *LiteralExpr:
+		if n.Val.Kind != query.KindArray {
+			return ""
+		}
+		inferred := ""
+		for _, elem := range n.Val.Elems {
+			if elem.IsNullOrMissing() {
+				continue
+			}
+			var t string
+			if depth == 1 {
+				t = inferCTASExprType(ctx, mgr, &LiteralExpr{Val: elem}, sourceTypes, params, cteSchemas)
+			} else {
+				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, &LiteralExpr{Val: elem}, depth-1, sourceTypes, params, cteSchemas)
+			}
+			if t == "" {
+				continue
+			}
+			if inferred == "" {
+				inferred = t
+				continue
+			}
+			if inferred != t {
+				return ""
+			}
+		}
+		return inferred
 	default:
 		return ""
 	}

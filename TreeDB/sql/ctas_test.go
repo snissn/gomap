@@ -356,4 +356,42 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("half = %v, want 0.5", half)
 		}
 	})
+
+	t.Run("round_trunc_preserve_integer_type_in_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE rt_dst AS SELECT ROUND(9007199254740993) AS r, TRUNC(9007199254740993) AS tr WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ROUND/TRUNC WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO rt_dst SELECT ROUND(9007199254740993), TRUNC(9007199254740993)`); err != nil {
+			t.Fatalf("INSERT ROUND/TRUNC into rt_dst: %v", err)
+		}
+		var r, tr int64
+		if err := db.QueryRow(`SELECT r, tr FROM rt_dst`).Scan(&r, &tr); err != nil {
+			t.Fatalf("SELECT rt_dst: %v", err)
+		}
+		if r != 9007199254740993 || tr != 9007199254740993 {
+			t.Fatalf("got (%d, %d), want (9007199254740993, 9007199254740993)", r, tr)
+		}
+	})
+
+	t.Run("array_subscript_infers_element_type_in_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE sub_src (id BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE sub_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sub_src (id) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT sub_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE sub_dst AS SELECT (ARRAY[id, 2])[1] AS a, ('{10,20}'::int[])[2] AS b, ARRAY[ARRAY[1, 2], ARRAY[3, 4]][2][1] AS c FROM sub_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS subscript WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sub_dst SELECT (ARRAY[id, 2])[1], ('{10,20}'::int[])[2], ARRAY[ARRAY[1, 2], ARRAY[3, 4]][2][1] FROM sub_src`); err != nil {
+			t.Fatalf("INSERT subscript results into sub_dst: %v", err)
+		}
+		var a, b, c int64
+		if err := db.QueryRow(`SELECT a, b, c FROM sub_dst`).Scan(&a, &b, &c); err != nil {
+			t.Fatalf("SELECT sub_dst: %v", err)
+		}
+		if a != 1 || b != 20 || c != 3 {
+			t.Fatalf("got (%d, %d, %d), want (1, 20, 3)", a, b, c)
+		}
+	})
 }
