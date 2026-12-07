@@ -4582,3 +4582,400 @@ func ExecReindex(ctx context.Context, mgr *collections.CollectionManager, stmt *
 	}
 	return fmt.Errorf("treedb/sql: index %q does not exist on table %q", stmt.Name, stmt.Table)
 }
+
+// alterColPlan tracks, per output column, where its value comes from while
+// ALTER TABLE actions are applied in order.
+type alterColPlan struct {
+	def      collections.RowColumnDef
+	src      int  // index into the original columns
+	retyped  bool // value must be converted from the original type
+	usingIdx int  // index into USING expressions, or -1
+}
+
+func alterFindColumn(plan []alterColPlan, name string) int {
+	for i, c := range plan {
+		if c.def.Name == name {
+			return i
+		}
+	}
+	for i, c := range plan {
+		if strings.EqualFold(c.def.Name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ExecAlterTable executes comma-separated ALTER TABLE ... DROP COLUMN and
+// ALTER COLUMN actions atomically by rebuilding the table via a staging collection.
+func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stmt *AlterTableStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil || len(stmt.Actions) == 0 {
+		return fmt.Errorf("%w: empty ALTER TABLE statement", ErrSyntax)
+	}
+	if isReservedInternalCollection(stmt.Table) {
+		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return err
+	}
+	defer unlockBarrier()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return err
+	}
+	meta := col.Meta()
+	engine := collections.InferCollectionEngine(meta)
+	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 || engine == collections.EngineColumn || engine == collections.EngineVector {
+		return fmt.Errorf("%w: ALTER TABLE is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
+	}
+	if meta.Options.RowSchema == nil {
+		return fmt.Errorf("%w: ALTER TABLE DROP/ALTER COLUMN requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+	}
+	policy := col.RLSPolicy()
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+	}
+
+	oldCols := meta.Options.RowSchema.Columns
+	plan := make([]alterColPlan, len(oldCols))
+	for i, c := range oldCols {
+		plan[i] = alterColPlan{def: c, src: i, usingIdx: -1}
+	}
+	var usings []Expr
+	dropIdx := map[string]bool{}
+	var droppedSerial []string
+	for _, act := range stmt.Actions {
+		i := alterFindColumn(plan, act.Column)
+		if i < 0 {
+			if act.Kind == AlterActionDropColumn && act.IfExists {
+				continue
+			}
+			return fmt.Errorf("treedb/sql: column %q of table %q does not exist", act.Column, stmt.Table)
+		}
+		c := &plan[i]
+		switch act.Kind {
+		case AlterActionDropColumn:
+			if c.def.PrimaryKey || c.def.Name == "_id" {
+				return fmt.Errorf("%w: cannot drop primary key column %q", ErrUnsupportedSQL, c.def.Name)
+			}
+			for _, tix := range meta.TextIndexes {
+				for _, f := range tix.Fields {
+					if f.Field == c.def.Name {
+						return fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix.Name)
+					}
+				}
+			}
+			for _, ix := range alterIndexesOnColumn(meta, c.def.Name) {
+				if !act.Cascade {
+					return fmt.Errorf("treedb/sql: cannot drop column %q because index %q depends on it (use CASCADE)", c.def.Name, ix)
+				}
+				dropIdx[ix] = true
+			}
+			if c.def.AutoIncrement {
+				droppedSerial = append(droppedSerial, c.def.Name)
+			}
+			plan = append(plan[:i], plan[i+1:]...)
+		case AlterActionSetDefault:
+			return fmt.Errorf("%w: ALTER COLUMN SET DEFAULT is not supported (column defaults are not persisted)", ErrUnsupportedSQL)
+		case AlterActionDropDefault:
+			// Columns never carry a persisted default, so this is a valid no-op.
+		case AlterActionSetNotNull:
+			c.def.Nullable = false
+		case AlterActionDropNotNull:
+			if c.def.PrimaryKey {
+				return fmt.Errorf("treedb/sql: cannot drop NOT NULL on primary key column %q", c.def.Name)
+			}
+			c.def.Nullable = true
+		case AlterActionSetType:
+			if c.def.PrimaryKey {
+				return fmt.Errorf("%w: cannot change the type of primary key column %q", ErrUnsupportedSQL, c.def.Name)
+			}
+			if c.retyped {
+				return fmt.Errorf("%w: column %q type changed more than once in one ALTER TABLE", ErrUnsupportedSQL, c.def.Name)
+			}
+			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
+				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
+			}
+			mc, mErr := mapSQLColumnType(ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
+			if mErr != nil {
+				return mErr
+			}
+			if mc.isVector || c.def.Type == collections.RowColFloat32Vector {
+				return fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
+			}
+			if mc.rowType != c.def.Type || act.Using != nil {
+				c.retyped = true
+				c.def.Type = mc.rowType
+				if act.Using != nil {
+					c.usingIdx = len(usings)
+					usings = append(usings, act.Using)
+				}
+			}
+		}
+	}
+	if len(plan) == 0 {
+		return fmt.Errorf("treedb/sql: cannot drop all columns of table %q", stmt.Table)
+	}
+
+	newCols := make([]collections.RowColumnDef, len(plan))
+	for i, c := range plan {
+		newCols[i] = c.def
+	}
+	newSchema := &collections.RowSchema{Columns: newCols, OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs}
+	if err := collections.ValidateRowSchema(newSchema); err != nil {
+		return err
+	}
+
+	ids, rows, err := alterReadRows(ctx, mgr, col, stmt.Table, oldCols, usings)
+	if err != nil {
+		return err
+	}
+	newRows := make([][]collections.RowValue, len(rows))
+	for r, vals := range rows {
+		out := make([]collections.RowValue, len(plan))
+		for j, c := range plan {
+			v := vals[1+c.src]
+			typ := oldCols[c.src].Type
+			var rv collections.RowValue
+			var cErr error
+			switch {
+			case c.usingIdx >= 0:
+				rv, cErr = alterStrictRowValue(vals[1+len(oldCols)+c.usingIdx], c.def.Type)
+			case c.retyped:
+				rv, cErr = alterImplicitCast(v, typ, c.def.Type)
+			default:
+				rv, cErr = queryValueToRowValue(v, typ)
+			}
+			if cErr != nil {
+				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)
+			}
+			if rv.IsNull && !c.def.Nullable && !c.def.AutoIncrement {
+				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
+			}
+			out[j] = rv
+		}
+		newRows[r] = out
+	}
+
+	tempMeta := meta
+	tempMeta.Options.RowSchema = newSchema
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		declared := make([]string, 0, len(newCols))
+		for _, c := range newCols {
+			declared = append(declared, c.Name)
+		}
+		tempMeta.Options.DeclaredColumns = &declared
+	}
+	tempMeta.Indexes = nil
+	for _, ix := range meta.Indexes {
+		if !dropIdx[ix.Name] {
+			tempMeta.Indexes = append(tempMeta.Indexes, ix)
+		}
+	}
+	if err := alterSwapRowTable(ctx, mgr, stmt.Table, tempMeta, policy, ids, newRows); err != nil {
+		return err
+	}
+	for _, name := range droppedSerial {
+		initColumnSerialSequence(mgr, stmt.Table, name, 0)
+	}
+	return nil
+}
+
+func alterIndexesOnColumn(meta collections.CollectionMeta, name string) []string {
+	var out []string
+	for _, ix := range meta.Indexes {
+		hit := ix.Field == name
+		for _, comp := range ix.Components {
+			hit = hit || comp.Field == name
+		}
+		if hit {
+			out = append(out, ix.Name)
+		}
+	}
+	return out
+}
+
+// alterReadRows returns each row as [_id, original columns..., USING results...].
+func alterReadRows(ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection, table string, oldCols []collections.RowColumnDef, usings []Expr) ([][]byte, [][]query.Value, error) {
+	var rows [][]query.Value
+	if len(usings) == 0 {
+		proj := []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}}
+		for _, c := range oldCols {
+			proj = append(proj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		}
+		cp, err := query.Compile(col, mgr, query.QueryPlan{CollectionName: table, PostProject: proj}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			return nil, nil, err
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, r := range res.Rows {
+			rows = append(rows, r.Values)
+		}
+	} else {
+		items := []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}}
+		for _, c := range oldCols {
+			items = append(items, SelectItem{Expr: &IdentExpr{Parts: []string{c.Name}}})
+		}
+		for _, u := range usings {
+			items = append(items, SelectItem{Expr: u})
+		}
+		sel := &SelectStmt{Select: items, From: TableRef{Name: table}}
+		_, got, err := materializeSelectWithCols(ctx, mgr, sel, nil, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			return nil, nil, err
+		}
+		rows = got
+	}
+	ids := make([][]byte, len(rows))
+	for i, r := range rows {
+		ids[i] = []byte(r[0].AsString())
+	}
+	return ids, rows, nil
+}
+
+func alterStrictRowValue(v query.Value, typ collections.RowColumnType) (collections.RowValue, error) {
+	rv, err := queryValueToRowValue(v, typ)
+	if err == nil && rv.IsNull && !v.IsNullOrMissing() {
+		return rv, fmt.Errorf("USING expression result cannot be converted to %s", typ)
+	}
+	return rv, err
+}
+
+// alterImplicitCast converts v between compatible scalar types without USING.
+func alterImplicitCast(v query.Value, from, to collections.RowColumnType) (collections.RowValue, error) {
+	if v.IsNullOrMissing() {
+		return collections.RowNull(), nil
+	}
+	if to == collections.RowColString {
+		switch v.Kind {
+		case query.KindInt64:
+			return collections.RowString(strconv.FormatInt(v.I64, 10)), nil
+		case query.KindUint64:
+			return collections.RowString(strconv.FormatUint(v.U64, 10)), nil
+		case query.KindFloat64:
+			return collections.RowString(strconv.FormatFloat(v.F64, 'g', -1, 64)), nil
+		case query.KindBool:
+			return collections.RowString(strconv.FormatBool(v.Bool)), nil
+		}
+		return collections.RowString(v.AsString()), nil
+	}
+	var f float64
+	var isInt bool
+	var i int64
+	switch from {
+	case collections.RowColInt64:
+		i, isInt, f = v.I64, true, float64(v.I64)
+	case collections.RowColUint64:
+		if v.U64 > math.MaxInt64 && to == collections.RowColInt64 {
+			return collections.RowNull(), fmt.Errorf("value %d out of range for bigint", v.U64)
+		}
+		i, isInt, f = int64(v.U64), v.U64 <= math.MaxInt64, float64(v.U64)
+	case collections.RowColFloat64:
+		f = v.F64
+	default:
+		return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
+	}
+	switch to {
+	case collections.RowColFloat64:
+		return collections.RowFloat64(f), nil
+	case collections.RowColInt64:
+		if !isInt {
+			if math.IsNaN(f) || f < -9.2e18 || f > 9.2e18 {
+				return collections.RowNull(), fmt.Errorf("value %v out of range for bigint", f)
+			}
+			i = int64(math.Round(f))
+		}
+		return collections.RowInt64(i), nil
+	case collections.RowColUint64:
+		if (isInt && i < 0) || (!isInt && (math.IsNaN(f) || f < 0 || f > 1.8e19)) {
+			return collections.RowNull(), fmt.Errorf("negative or out-of-range value for unsigned type")
+		}
+		if from == collections.RowColUint64 {
+			return collections.RowUint64(v.U64), nil
+		}
+		if isInt {
+			return collections.RowUint64(uint64(i)), nil
+		}
+		return collections.RowUint64(uint64(math.Round(f))), nil
+	}
+	return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
+}
+
+// alterSwapRowTable stages rows into a temporary collection with tempMeta and
+// atomically renames it over table.
+func alterSwapRowTable(ctx context.Context, mgr *collections.CollectionManager, table string, tempMeta collections.CollectionMeta, policy collections.RLSPolicy, ids [][]byte, rows [][]collections.RowValue) error {
+	var tempName string
+	for attempt := 0; attempt < 32; attempt++ {
+		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
+		tempMeta.Name = cand
+		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		if cErr != nil {
+			return cErr
+		}
+		if !existed {
+			tempName = cand
+			break
+		}
+	}
+	if tempName == "" {
+		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", table)
+	}
+	published := false
+	defer func() {
+		if !published {
+			_, _ = mgr.DropCollection(tempName)
+		}
+	}()
+	tempCol, err := mgr.OpenCollection(tempName)
+	if err != nil {
+		return err
+	}
+	if policy.Enabled {
+		tempCol.SetRLSPolicy(policy)
+	}
+	const chunkSize = 1024
+	for start := 0; start < len(ids); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(start+chunkSize, len(ids))
+		if _, err := tempCol.InsertRowBatchContext(ctx, ids[start:end], rows[start:end]); err != nil {
+			return err
+		}
+	}
+	if err := mgr.RenameCollection(tempName, table, true); err != nil {
+		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+		}
+		return err
+	}
+	published = true
+	if policy.Enabled {
+		if newCol, oErr := mgr.OpenCollection(table); oErr == nil {
+			newCol.SetRLSPolicy(policy)
+		}
+	}
+	return nil
+}

@@ -334,6 +334,39 @@ type AlterTableAddColumnStmt struct {
 
 func (*AlterTableAddColumnStmt) stmtNode() {}
 
+// AlterTableActionKind identifies one comma-separated ALTER TABLE action.
+type AlterTableActionKind uint8
+
+const (
+	AlterActionDropColumn AlterTableActionKind = iota + 1
+	AlterActionSetDefault
+	AlterActionDropDefault
+	AlterActionSetNotNull
+	AlterActionDropNotNull
+	AlterActionSetType
+)
+
+// AlterTableAction is one action of an AlterTableStmt.
+type AlterTableAction struct {
+	Kind       AlterTableActionKind
+	Column     string
+	IfExists   bool   // DROP COLUMN IF EXISTS
+	Cascade    bool   // DROP COLUMN ... CASCADE (RESTRICT is the default)
+	Default    Expr   // SET DEFAULT expression
+	TypeName   string // SET DATA TYPE target (normalized uppercase)
+	VectorDims int
+	Using      Expr // optional TYPE ... USING expression
+}
+
+// AlterTableStmt represents ALTER TABLE t action [, action ...] where every
+// action is DROP COLUMN or ALTER COLUMN (ADD COLUMN uses AlterTableAddColumnStmt).
+type AlterTableStmt struct {
+	Table   string
+	Actions []AlterTableAction
+}
+
+func (*AlterTableStmt) stmtNode() {}
+
 // CreateViewStmt represents CREATE [OR REPLACE] VIEW name AS SELECT ...
 type CreateViewStmt struct {
 	Name      string

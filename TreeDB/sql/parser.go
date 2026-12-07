@@ -3176,11 +3176,14 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.cur.Kind == TokDrop || p.cur.Kind == TokAlter {
+		return p.parseAlterTableActions(tbl)
+	}
 	if p.cur.Kind != TokAdd {
 		if p.cur.Kind == TokEOF {
 			return nil, fmt.Errorf("%w: unexpected EOF after ALTER TABLE %s", ErrSyntax, tbl)
 		}
-		return nil, fmt.Errorf("%w: ALTER TABLE %s is not supported (only ADD [COLUMN] is supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		return nil, fmt.Errorf("%w: ALTER TABLE %s is not supported (only ADD/DROP/ALTER COLUMN are supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	p.advance() // consume ADD
 	if p.cur.Kind == TokColumn {
@@ -3193,7 +3196,137 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if col.PrimaryKey {
 		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN does not support PRIMARY KEY", ErrUnsupportedSQL)
 	}
+	if p.cur.Kind == TokComma {
+		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN cannot be combined with other actions", ErrUnsupportedSQL)
+	}
 	return &AlterTableAddColumnStmt{Table: tbl, Column: col}, nil
+}
+
+// parseAlterTableActions parses comma-separated DROP [COLUMN] and ALTER [COLUMN] actions.
+func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
+	stmt := &AlterTableStmt{Table: tbl}
+	for {
+		var act AlterTableAction
+		var err error
+		if p.cur.Kind == TokDrop {
+			act, err = p.parseAlterDropColumn()
+		} else if p.cur.Kind == TokAlter {
+			act, err = p.parseAlterColumn()
+		} else if p.cur.Kind == TokAdd {
+			return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN cannot be combined with other actions", ErrUnsupportedSQL)
+		} else {
+			return nil, fmt.Errorf("%w: expected DROP or ALTER action, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		if err != nil {
+			return nil, err
+		}
+		stmt.Actions = append(stmt.Actions, act)
+		if p.cur.Kind != TokComma {
+			return stmt, nil
+		}
+		p.advance()
+	}
+}
+
+func (p *parser) parseAlterDropColumn() (AlterTableAction, error) {
+	p.advance() // DROP
+	act := AlterTableAction{Kind: AlterActionDropColumn}
+	if p.cur.Kind == TokColumn {
+		p.advance()
+	}
+	if p.isIdentWord("IF") {
+		p.advance()
+		if p.cur.Kind != TokExists {
+			return act, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		act.IfExists = true
+	}
+	name, err := p.expectIdent()
+	if err != nil {
+		return act, err
+	}
+	act.Column = name
+	if p.isIdentWord("CASCADE") {
+		p.advance()
+		act.Cascade = true
+	} else if p.isIdentWord("RESTRICT") {
+		p.advance()
+	}
+	return act, nil
+}
+
+func (p *parser) parseAlterColumn() (AlterTableAction, error) {
+	p.advance() // ALTER
+	var act AlterTableAction
+	if p.cur.Kind == TokColumn {
+		p.advance()
+	}
+	name, err := p.expectIdent()
+	if err != nil {
+		return act, err
+	}
+	act.Column = name
+	switch {
+	case p.cur.Kind == TokSet:
+		p.advance()
+		switch {
+		case p.isIdentWord("DEFAULT"):
+			p.advance()
+			act.Kind = AlterActionSetDefault
+			act.Default, err = p.parseExpr()
+			return act, err
+		case p.cur.Kind == TokNot:
+			p.advance()
+			if _, err := p.expect(TokNull); err != nil {
+				return act, err
+			}
+			act.Kind = AlterActionSetNotNull
+			return act, nil
+		case p.isIdentWord("DATA"):
+			p.advance()
+			if !p.isIdentWord("TYPE") {
+				return act, fmt.Errorf("%w: expected TYPE after SET DATA, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+		case !p.isIdentWord("TYPE"):
+			return act, fmt.Errorf("%w: ALTER COLUMN SET %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		}
+		return p.parseAlterColumnType(act)
+	case p.cur.Kind == TokDrop:
+		p.advance()
+		if p.isIdentWord("DEFAULT") {
+			p.advance()
+			act.Kind = AlterActionDropDefault
+			return act, nil
+		}
+		if p.cur.Kind != TokNot {
+			return act, fmt.Errorf("%w: ALTER COLUMN DROP %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		}
+		p.advance()
+		if _, err := p.expect(TokNull); err != nil {
+			return act, err
+		}
+		act.Kind = AlterActionDropNotNull
+		return act, nil
+	case p.isIdentWord("TYPE"):
+		return p.parseAlterColumnType(act)
+	}
+	return act, fmt.Errorf("%w: ALTER COLUMN %q: unsupported action %q at offset %d", ErrUnsupportedSQL, name, p.cur.Raw, p.cur.Pos)
+}
+
+// parseAlterColumnType parses "TYPE <type> [USING <expr>]" (cursor on TYPE).
+func (p *parser) parseAlterColumnType(act AlterTableAction) (AlterTableAction, error) {
+	p.advance() // TYPE
+	typeName, dims, err := p.parseSQLColumnType()
+	if err != nil {
+		return act, err
+	}
+	act.Kind, act.TypeName, act.VectorDims = AlterActionSetType, typeName, dims
+	if p.isIdentWord("USING") {
+		p.advance()
+		act.Using, err = p.parseExpr()
+	}
+	return act, err
 }
 
 func (p *parser) parseShow() (Stmt, error) {

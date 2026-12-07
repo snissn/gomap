@@ -992,7 +992,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	}
 	switch s := stmt.(type) {
 	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
-		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt,
+		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt,
 		*CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	case *InsertStmt:

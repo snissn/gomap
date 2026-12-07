@@ -583,9 +583,9 @@ func TestSQLDDL_Extended(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE items ADD COLUMN score INT NULL`); err != nil {
 		t.Fatalf("ALTER TABLE ADD COLUMN nullable: %v", err)
 	}
-	// DROP COLUMN fails closed with ErrUnsupportedSQL.
-	if _, err := db.Exec(`ALTER TABLE items DROP COLUMN score`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("ALTER TABLE DROP COLUMN err=%v, want ErrUnsupportedSQL", err)
+	// RENAME fails closed with ErrUnsupportedSQL.
+	if _, err := db.Exec(`ALTER TABLE items RENAME TO items2`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ALTER TABLE RENAME err=%v, want ErrUnsupportedSQL", err)
 	}
 	// Schemaless EngineDocument ALTER TABLE ADD COLUMN succeeds as no-op validation.
 	if _, err := db.Exec(`CREATE TABLE doc_tbl ENGINE = document`); err != nil {
