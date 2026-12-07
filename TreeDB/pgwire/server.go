@@ -2653,8 +2653,10 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				return OIDInt8
 			}
 			return 0
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr:
 			return OIDBool
+		case query.OpConcat:
+			return OIDText
 		default:
 			return 0
 		}
