@@ -764,3 +764,44 @@ func TestPGScalarFuncs_CodexRound6PadAndReverseNoRuneSlice(t *testing.T) {
 		t.Fatalf("reverse(héΩ!): got (%q, %v), want !Ωéh", got, err)
 	}
 }
+
+func TestPGScalarFuncs_CodexRound7MathPrecisionAndOverflow(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P2 4819738832: Preserve exact integer precision in trunc() and round().
+	var gotI int64
+	if err := db.QueryRow(`SELECT trunc(9007199254740993)`).Scan(&gotI); err != nil || gotI != 9007199254740993 {
+		t.Fatalf("trunc(9007199254740993): got (%d, %v), want 9007199254740993", gotI, err)
+	}
+	if err := db.QueryRow(`SELECT trunc(9007199254740993, -1)`).Scan(&gotI); err != nil || gotI != 9007199254740990 {
+		t.Fatalf("trunc(9007199254740993, -1): got (%d, %v), want 9007199254740990", gotI, err)
+	}
+	if err := db.QueryRow(`SELECT round(9007199254740993)`).Scan(&gotI); err != nil || gotI != 9007199254740993 {
+		t.Fatalf("round(9007199254740993): got (%d, %v), want 9007199254740993", gotI, err)
+	}
+	if err := db.QueryRow(`SELECT round(9007199254740995, -1)`).Scan(&gotI); err != nil || gotI != 9007199254741000 {
+		t.Fatalf("round(9007199254740995, -1): got (%d, %v), want 9007199254741000", gotI, err)
+	}
+	var gotU uint64
+	if err := db.QueryRow(`SELECT trunc(18446744073709551615)`).Scan(&gotU); err != nil || gotU != 18446744073709551615 {
+		t.Fatalf("trunc(uint64_max): got (%d, %v), want 18446744073709551615", gotU, err)
+	}
+
+	// 2. P2 4819738836: Avoid intermediate overflow in radians() and degrees().
+	var gotF float64
+	if err := db.QueryRow(`SELECT radians(1e308)`).Scan(&gotF); err != nil {
+		t.Fatalf("radians(1e308): %v", err)
+	}
+	if math.IsInf(gotF, 0) || math.IsNaN(gotF) || math.Abs(gotF-1e308*(math.Pi/180.0)) > 1e295 {
+		t.Fatalf("radians(1e308): got %v, want finite ~1.7453292519943295e306", gotF)
+	}
+	if err := db.QueryRow(`SELECT degrees(1e306)`).Scan(&gotF); err != nil {
+		t.Fatalf("degrees(1e306): %v", err)
+	}
+	if math.IsInf(gotF, 0) || math.IsNaN(gotF) || math.Abs(gotF-1e306*(180.0/math.Pi)) > 1e296 {
+		t.Fatalf("degrees(1e306): got %v, want finite ~5.729577951308232e307", gotF)
+	}
+}

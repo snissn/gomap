@@ -1927,10 +1927,6 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if v.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		f, ok := v.AsFloat64()
-		if !ok {
-			return NullValue(), nil
-		}
 		digits := int64(0)
 		if len(ce.args) == 2 {
 			dv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
@@ -1945,6 +1941,13 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				return NullValue(), nil
 			}
 			digits = d
+		}
+		if v.Kind == KindInt64 || v.Kind == KindUint64 {
+			return scalarIntRoundOrTrunc(v, digits, true), nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
 		}
 		return Float64Value(scalarRoundOrTrunc(f, digits, math.Round)), nil
 
@@ -2361,6 +2364,46 @@ func scalarRoundOrTrunc(f float64, digits int64, fn func(float64) float64) float
 	return fn(f/pow) * pow
 }
 
+const (
+	degPerRad = 180.0 / math.Pi
+	radPerDeg = math.Pi / 180.0
+)
+
+func scalarIntRoundOrTrunc(v Value, digits int64, roundHalfAway bool) Value {
+	if digits >= 0 {
+		return v
+	}
+	neg, mag := intOrUintSignMag(v)
+	// 10^20 > math.MaxUint64, and even MaxUint64 < 5*10^19, so any |digits| >= 20 yields 0.
+	if digits <= -20 {
+		return Int64Value(0)
+	}
+	var pow10 uint64 = 1
+	for i := int64(0); i < -digits; i++ {
+		pow10 *= 10
+	}
+	rem := mag % pow10
+	q := mag - rem
+	if roundHalfAway && rem >= pow10/2 {
+		if q > math.MaxUint64-pow10 {
+			f, _ := v.AsFloat64()
+			return Float64Value(scalarRoundOrTrunc(f, digits, math.Round))
+		}
+		q += pow10
+	}
+	if q == 0 {
+		return Int64Value(0)
+	}
+	if neg {
+		f, _ := v.AsFloat64()
+		if roundHalfAway {
+			return signedNegMagnitudeValue(q, scalarRoundOrTrunc(f, digits, math.Round))
+		}
+		return signedNegMagnitudeValue(q, scalarRoundOrTrunc(f, digits, math.Trunc))
+	}
+	return nonNegMagnitudeValue(q)
+}
+
 func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
 	switch ce.fn {
 	case fnPi:
@@ -2403,10 +2446,6 @@ func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteA
 		if v.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		f, ok := v.AsFloat64()
-		if !ok {
-			return NullValue(), nil
-		}
 		digits := int64(0)
 		if len(ce.args) == 2 {
 			dv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
@@ -2421,6 +2460,13 @@ func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteA
 				return NullValue(), nil
 			}
 			digits = d
+		}
+		if v.Kind == KindInt64 || v.Kind == KindUint64 {
+			return scalarIntRoundOrTrunc(v, digits, false), nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
 		}
 		return Float64Value(scalarRoundOrTrunc(f, digits, math.Trunc)), nil
 
@@ -2707,9 +2753,9 @@ func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteA
 		case fnExp:
 			return Float64Value(math.Exp(f)), nil
 		case fnDegrees:
-			return Float64Value(f * 180.0 / math.Pi), nil
+			return Float64Value(f * degPerRad), nil
 		case fnRadians:
-			return Float64Value(f * math.Pi / 180.0), nil
+			return Float64Value(f * radPerDeg), nil
 		case fnSin:
 			return Float64Value(math.Sin(f)), nil
 		case fnCos:
