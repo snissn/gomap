@@ -82,6 +82,145 @@ type Connector struct {
 
 	statsMu     sync.Mutex
 	updateStats UpdateStats
+
+	colCacheMu     sync.Mutex
+	colCache       map[string]*cachedCollectionHandle
+	colCacheClosed bool
+}
+
+type cachedCollectionHandle struct {
+	col     *collections.Collection
+	token   collections.CollectionStateToken
+	refs    int
+	retired bool
+}
+
+func (c *Connector) acquireCollection(name string) (*collections.Collection, *cachedCollectionHandle, error) {
+	if c == nil || c.mgr == nil {
+		return nil, nil, errors.New("treedb/sql: nil CollectionManager")
+	}
+	c.colCacheMu.Lock()
+	var entry *cachedCollectionHandle
+	if !c.colCacheClosed {
+		entry = c.colCache[name]
+	}
+	if entry != nil && !entry.retired {
+		entry.refs++
+		c.colCacheMu.Unlock()
+		curTok, err := entry.col.CaptureStateToken()
+		if err == nil && entry.token.Available() && curTok == entry.token {
+			return entry.col, entry, nil
+		}
+		c.colCacheMu.Lock()
+		if c.colCache[name] == entry {
+			delete(c.colCache, name)
+		}
+		entry.retired = true
+		entry.refs--
+		shouldClose := entry.refs == 0
+		c.colCacheMu.Unlock()
+		if shouldClose {
+			_ = entry.col.CloseVectorIndexPreparedSearchCache()
+		}
+	} else {
+		c.colCacheMu.Unlock()
+	}
+
+	col, err := c.mgr.OpenCollection(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	tok, tokErr := col.CaptureStateToken()
+	if tokErr != nil || !tok.Available() {
+		return col, nil, nil
+	}
+	newEntry := &cachedCollectionHandle{
+		col:   col,
+		token: tok,
+		refs:  1,
+	}
+	var closeOld *collections.Collection
+	c.colCacheMu.Lock()
+	if c.colCacheClosed {
+		// Connector.Close() already drained the cache; do not re-populate it.
+		// Mark newEntry retired so releaseCollectionHandle closes its prepared
+		// search cache as soon as this in-flight call finishes.
+		newEntry.retired = true
+		c.colCacheMu.Unlock()
+		return col, newEntry, nil
+	}
+	if c.colCache == nil {
+		c.colCache = make(map[string]*cachedCollectionHandle)
+	}
+	if prev := c.colCache[name]; prev != nil {
+		prev.retired = true
+		if prev.refs == 0 {
+			closeOld = prev.col
+		}
+	}
+	c.colCache[name] = newEntry
+	c.colCacheMu.Unlock()
+	if closeOld != nil {
+		_ = closeOld.CloseVectorIndexPreparedSearchCache()
+	}
+	return col, newEntry, nil
+}
+
+func (c *Connector) releaseCollectionHandle(entry *cachedCollectionHandle) {
+	if c == nil || entry == nil {
+		return
+	}
+	var closeCol *collections.Collection
+	c.colCacheMu.Lock()
+	entry.refs--
+	if entry.retired && entry.refs == 0 {
+		closeCol = entry.col
+	}
+	c.colCacheMu.Unlock()
+	if closeCol != nil {
+		_ = closeCol.CloseVectorIndexPreparedSearchCache()
+	}
+}
+
+func (c *Connector) invalidateCollection(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	var closeCol *collections.Collection
+	c.colCacheMu.Lock()
+	if entry := c.colCache[name]; entry != nil {
+		delete(c.colCache, name)
+		entry.retired = true
+		if entry.refs == 0 {
+			closeCol = entry.col
+		}
+	}
+	c.colCacheMu.Unlock()
+	if closeCol != nil {
+		_ = closeCol.CloseVectorIndexPreparedSearchCache()
+	}
+}
+
+func (c *Connector) closeCollectionCache() {
+	if c == nil {
+		return
+	}
+	var toClose []*collections.Collection
+	c.colCacheMu.Lock()
+	c.colCacheClosed = true
+	for name, entry := range c.colCache {
+		delete(c.colCache, name)
+		if entry != nil {
+			entry.retired = true
+			if entry.refs == 0 {
+				toClose = append(toClose, entry.col)
+			}
+		}
+	}
+	c.colCacheMu.Unlock()
+	for _, col := range toClose {
+		_ = col.CloseVectorIndexPreparedSearchCache()
+	}
 }
 
 // NewConnector creates a driver.Connector backed by a caller-owned
@@ -129,6 +268,7 @@ func (c *Connector) Driver() driver.Driver {
 // if this Connector owns them (opened via sql.Open("treedb", dsn)).
 // Borrowed CollectionManagers created via NewConnector/OpenDB are never closed.
 func (c *Connector) Close() error {
+	c.closeCollectionCache()
 	if !c.owned {
 		return nil
 	}
@@ -216,10 +356,11 @@ func (c *Connector) StreamSelectParams(
 	if sel.NumParam >= 0 && len(params) != sel.NumParam {
 		return nil, false, nil
 	}
-	col, err := c.mgr.OpenCollection(sel.From.Name)
+	col, colHandle, err := c.acquireCollection(sel.From.Name)
 	if err != nil {
 		return nil, false, nil
 	}
+	defer c.releaseCollectionHandle(colHandle)
 	qopts := c.cfg.queryOpts
 	qopts.OmitRowID = true
 	cs, err := compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
@@ -571,6 +712,7 @@ func (c *sqlConn) dropTempTables(ctx context.Context) error {
 	for _, item := range tracked {
 		err := execDropOwnedTempTable(ctx, c.connector.mgr, item.name, item.token)
 		if err == nil || errors.Is(err, collections.ErrCollectionNotFound) {
+			c.connector.invalidateCollection(item.name)
 			c.tempMu.Lock()
 			if c.tempTables[item.name] == item.token {
 				delete(c.tempTables, item.name)
@@ -890,7 +1032,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if sel.HasExtended || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	}
-	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
+	col, colHandle, err := c.connector.acquireCollection(sel.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
@@ -899,6 +1041,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		return nil, err
 	}
+	defer c.connector.releaseCollectionHandle(colHandle)
 	if sel.Join != nil {
 		if _, jErr := c.connector.mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.Join.Table); vErr == nil && isView {
@@ -1060,6 +1203,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		if err := ExecDropTable(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Name)
 		c.untrackTempTable(s.Name)
 		return driver.RowsAffected(0), nil
 
@@ -1067,36 +1211,42 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		if err := ExecCreateIndex(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Table)
 		return driver.RowsAffected(0), nil
 
 	case *DropIndexStmt:
 		if err := ExecDropIndex(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Table)
 		return driver.RowsAffected(0), nil
 
 	case *ReindexStmt:
 		if err := ExecReindex(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Table)
 		return driver.RowsAffected(0), nil
 
 	case *TruncateTableStmt:
 		if err := ExecTruncateTable(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Table)
 		return driver.RowsAffected(0), nil
 
 	case *AlterTableAddColumnStmt:
 		if err := ExecAlterTableAddColumn(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Table)
 		return driver.RowsAffected(0), nil
 
 	case *AlterTableStmt:
 		if err := ExecAlterTable(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.connector.invalidateCollection(s.Table)
 		return driver.RowsAffected(0), nil
 
 	case *CreateViewStmt:
