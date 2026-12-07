@@ -1497,6 +1497,12 @@ func queryValueToGo(v query.Value) any {
 			out[i] = queryValueToGo(e)
 		}
 		return out
+	case query.KindObject:
+		out := make(map[string]any, len(v.Elems)/2)
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			out[v.Elems[i].AsString()] = queryValueToGo(v.Elems[i+1])
+		}
+		return out
 	default:
 		return nil
 	}

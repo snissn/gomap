@@ -446,4 +446,51 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("got (%d, %v, %d), want (1, 15.5, 0)", rn, avgV, prevID)
 		}
 	})
+
+	t.Run("preserve_object_values_in_ctas", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE obj_docs ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE obj_docs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO obj_docs (_id, _doc) VALUES ('d1', '{"payload":{"x":1},"nested":[{"x":2}]}')`); err != nil {
+			t.Fatalf("INSERT obj_docs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE obj_cp AS SELECT payload, nested FROM obj_docs`); err != nil {
+			t.Fatalf("CTAS obj_cp: %v", err)
+		}
+		var payload, nested string
+		if err := db.QueryRow(`SELECT payload, nested FROM obj_cp`).Scan(&payload, &nested); err != nil {
+			t.Fatalf("SELECT obj_cp: %v", err)
+		}
+		if payload != `{"x":1}` || nested != `[{"x":2}]` {
+			t.Fatalf("got payload=%q nested=%q, want {\"x\":1} and [{\"x\":2}]", payload, nested)
+		}
+	})
+
+	t.Run("preserve_bytea_in_mixed_type_document_fallback", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bin_mix_src (id BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE bin_mix_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bin_mix_src (id) VALUES (1), (2)`); err != nil {
+			t.Fatalf("INSERT bin_mix_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bin_mix_dst AS SELECT id, '\xdeadbeef'::bytea AS raw, CASE WHEN id = 1 THEN 1 ELSE 'x' END AS v FROM bin_mix_src`); err != nil {
+			t.Fatalf("CTAS bin_mix_dst: %v", err)
+		}
+		var raw []byte
+		var v1 int64
+		if err := db.QueryRow(`SELECT raw, v FROM bin_mix_dst WHERE id = 1`).Scan(&raw, &v1); err != nil {
+			t.Fatalf("SELECT bin_mix_dst id=1: %v", err)
+		}
+		if !bytes.Equal(raw, []byte{0xde, 0xad, 0xbe, 0xef}) || v1 != 1 {
+			t.Fatalf("id=1 got raw=%x v=%d, want deadbeef and 1", raw, v1)
+		}
+		var raw2 []byte
+		var v2 string
+		if err := db.QueryRow(`SELECT raw, v FROM bin_mix_dst WHERE id = 2`).Scan(&raw2, &v2); err != nil {
+			t.Fatalf("SELECT bin_mix_dst id=2: %v", err)
+		}
+		if !bytes.Equal(raw2, []byte{0xde, 0xad, 0xbe, 0xef}) || v2 != "x" {
+			t.Fatalf("id=2 got raw=%x v=%q, want deadbeef and x", raw2, v2)
+		}
+	})
 }

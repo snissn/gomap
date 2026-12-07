@@ -1193,6 +1193,24 @@ func execCreateTableAsSelect(
 	createStmt.WithNoData = false
 	createStmt.Columns = colDefs
 	if !createStmt.HasEngine && mixedTypes {
+		hasBytes, hasLargeUint64 := ctasHasBytesOrLargeUint64(colDefs, rows)
+		if hasBytes {
+			explicitDocFmt := ""
+			for _, opt := range createStmt.Options {
+				if opt.Key == "document_format" && !opt.IsList {
+					explicitDocFmt = strings.ToLower(strings.TrimSpace(opt.Value))
+				}
+			}
+			if hasLargeUint64 || (explicitDocFmt != "" && explicitDocFmt != "bson") {
+				return 0, fmt.Errorf("%w: CREATE TABLE %q AS SELECT cannot preserve BYTEA columns alongside mixed-type columns without BSON document storage", ErrUnsupportedSQL, stmt.Name)
+			}
+			if explicitDocFmt == "" {
+				optsCopy := make([]DDLOption, len(createStmt.Options), len(createStmt.Options)+1)
+				copy(optsCopy, createStmt.Options)
+				optsCopy = append(optsCopy, DDLOption{Key: "document_format", Value: "bson"})
+				createStmt.Options = optsCopy
+			}
+		}
 		createStmt.Engine = "document"
 		createStmt.HasEngine = true
 	}
@@ -1238,6 +1256,27 @@ func execCreateTableAsSelect(
 		return 0, err
 	}
 	return n, nil
+}
+
+func ctasHasBytesOrLargeUint64(colDefs []ColumnDef, rows [][]query.Value) (hasBytes bool, hasLargeUint64 bool) {
+	for _, c := range colDefs {
+		if strings.EqualFold(c.TypeName, "BYTEA") {
+			hasBytes = true
+		}
+	}
+	for _, row := range rows {
+		for _, v := range row {
+			switch v.Kind {
+			case query.KindBytes:
+				hasBytes = true
+			case query.KindUint64:
+				if v.U64 > math.MaxInt64 {
+					hasLargeUint64 = true
+				}
+			}
+		}
+	}
+	return hasBytes, hasLargeUint64
 }
 
 func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, tableName string) ([]ColumnDef, []string, bool, error) {
