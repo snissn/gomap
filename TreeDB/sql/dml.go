@@ -1612,9 +1612,6 @@ func sanitizeForJSON(v any) (any, bool) {
 			} else if changed {
 				out = make(map[string]any, len(x))
 				for k2, v2 := range x {
-					if k2 == k {
-						break
-					}
 					out[k2] = v2
 				}
 				out[k] = sv

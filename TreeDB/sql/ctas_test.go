@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -693,6 +695,49 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		if parsed.Payload.Bin.Subtype != 128 || !bytes.Equal(parsed.Payload.Bin.Data, []byte{0xca, 0xfe}) {
 			t.Fatalf("got subtype=%d data=%x, want subtype=128 data=cafe", parsed.Payload.Bin.Subtype, parsed.Payload.Bin.Data)
+		}
+
+		// Verify BSON->JSON INSERT ... SELECT sanitizes nonzero-subtype bson.Binary
+		// to base64 without dropping sibling map fields across randomized map order.
+		if _, err := bDB.Exec(`CREATE TABLE bson_five_src ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_five_src: %v", err)
+		}
+		fiveDoc, err := bson.Marshal(bson.M{
+			"a":   int64(1),
+			"b":   "two",
+			"c":   true,
+			"d":   int64(4),
+			"bin": bson.Binary{Subtype: 128, Data: []byte{0xca, 0xfe}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal fiveDoc: %v", err)
+		}
+		if _, err := bDB.Exec(`INSERT INTO bson_five_src (_id, _doc) VALUES ('f1', $1)`, fiveDoc); err != nil {
+			t.Fatalf("INSERT bson_five_src: %v", err)
+		}
+		if _, err := bDB.Exec(`CREATE TABLE json_five_dst ENGINE = document WITH (document_format = 'json')`); err != nil {
+			t.Fatalf("CREATE TABLE json_five_dst: %v", err)
+		}
+		jsonCol, err := mgr.OpenCollection("json_five_dst")
+		if err != nil {
+			t.Fatalf("OpenCollection json_five_dst: %v", err)
+		}
+		for i := 0; i < 10; i++ {
+			id := fmt.Sprintf("j%d", i)
+			if _, err := bDB.Exec(`INSERT INTO json_five_dst (_id, a, b, c, d, bin) SELECT $1, a, b, c, d, bin FROM bson_five_src`, id); err != nil {
+				t.Fatalf("INSERT json_five_dst iter %d: %v", i, err)
+			}
+			rawJSON, err := jsonCol.Get([]byte(id))
+			if err != nil {
+				t.Fatalf("jsonCol.Get %s: %v", id, err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(rawJSON, &m); err != nil {
+				t.Fatalf("json.Unmarshal %s: %v", id, err)
+			}
+			if m["a"] != float64(1) || m["b"] != "two" || m["c"] != true || m["d"] != float64(4) || m["bin"] != "yv4=" {
+				t.Fatalf("iter %d: got JSON %s, want all 5 fields with bin=\"yv4=\"", i, string(rawJSON))
+			}
 		}
 	})
 
