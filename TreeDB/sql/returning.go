@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -747,17 +748,113 @@ func buildReturningMemTableFromRawDocs(
 	return tbl, nil
 }
 
+func normalizeUpdateSetValueForRowCol(op compiledUpdateOp) query.Value {
+	if op.IsVec {
+		if op.Vec == nil {
+			return query.NullValue()
+		}
+		elems := make([]query.Value, len(op.Vec))
+		for i, f := range op.Vec {
+			elems[i] = query.Float64Value(float64(f))
+		}
+		return query.ArrayValue(elems)
+	}
+	v := op.Val
+	if op.RowCol == nil || v.IsNullOrMissing() {
+		return v
+	}
+	switch op.RowCol.Type {
+	case collections.RowColInt64:
+		if v.Kind == query.KindInt64 {
+			return query.Int64Value(v.I64)
+		}
+	case collections.RowColUint64:
+		switch v.Kind {
+		case query.KindUint64:
+			return query.Uint64Value(v.U64)
+		case query.KindInt64:
+			if v.I64 >= 0 {
+				return query.Uint64Value(uint64(v.I64))
+			}
+		}
+	case collections.RowColFloat64:
+		switch v.Kind {
+		case query.KindFloat64:
+			return query.Float64Value(v.F64)
+		case query.KindInt64:
+			return query.Float64Value(float64(v.I64))
+		case query.KindUint64:
+			return query.Float64Value(float64(v.U64))
+		}
+	case collections.RowColBool:
+		if v.Kind == query.KindBool {
+			return query.BoolValue(v.Bool)
+		}
+	case collections.RowColString:
+		if v.Kind == query.KindString {
+			return query.StringValue(v.AsString())
+		}
+	case collections.RowColBytes:
+		switch v.Kind {
+		case query.KindBytes:
+			return query.BytesValue(append([]byte(nil), v.Bytes...))
+		case query.KindString:
+			if decoded, err := base64.StdEncoding.DecodeString(v.AsString()); err == nil {
+				return query.BytesValue(decoded)
+			}
+		}
+	case collections.RowColJSON:
+		switch v.Kind {
+		case query.KindString, query.KindBytes:
+			trimmed := bytes.TrimSpace(v.Bytes)
+			if len(trimmed) > 0 {
+				if bytes.Equal(trimmed, []byte("null")) {
+					return query.NullValue()
+				}
+				dec := json.NewDecoder(bytes.NewReader(trimmed))
+				dec.UseNumber()
+				if decoded, err := decodeOrderedJSONValue(dec); err == nil {
+					return decoded
+				}
+			}
+		default:
+			if raw, err := json.Marshal(returningQueryValueToJSONAny(v)); err == nil {
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.UseNumber()
+				if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil {
+					return decoded
+				}
+			}
+		}
+	case collections.RowColFloat32Vector:
+		switch v.Kind {
+		case query.KindArray:
+			elems := make([]query.Value, len(v.Elems))
+			for i, e := range v.Elems {
+				if f, ok := e.AsFloat64(); ok {
+					elems[i] = query.Float64Value(float64(float32(f)))
+				} else {
+					elems[i] = e
+				}
+			}
+			return query.ArrayValue(elems)
+		case query.KindString, query.KindBytes:
+			if vec, err := parseFloat32VectorJSON(string(v.Bytes)); err == nil {
+				elems := make([]query.Value, len(vec))
+				for i, f := range vec {
+					elems[i] = query.Float64Value(float64(f))
+				}
+				return query.ArrayValue(elems)
+			}
+		}
+	}
+	return v
+}
+
 func applyUpdateOpToQueryValue(cur query.Value, op compiledUpdateOp) query.Value {
 	switch op.Kind {
 	case updateOpSet:
-		if op.IsVec {
-			elems := make([]query.Value, len(op.Vec))
-			for i, f := range op.Vec {
-				elems[i] = query.Float64Value(float64(f))
-			}
-			return query.ArrayValue(elems)
-		}
-		return op.Val
+		return normalizeUpdateSetValueForRowCol(op)
 	case updateOpInc:
 		return applyUpdateIncToQueryValue(cur, op)
 	case updateOpUnset:

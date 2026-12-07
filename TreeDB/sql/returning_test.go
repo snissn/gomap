@@ -643,3 +643,58 @@ func TestDMLUpdateReturningPreflightRebuildsVirtualDoc(t *testing.T) {
 		t.Fatalf("v was mutated to %q despite preflight RETURNING error on _doc (want %q)", gotV, "old")
 	}
 }
+
+func TestDMLUpdateReturningPreflightNormalizesTypedSetValues(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE typed_upd (id INT PRIMARY KEY, j JSON, b BYTEA) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE typed_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_upd (id, j, b) VALUES (1, '{"nested":0}', 'aGVsbG8=')`); err != nil {
+		t.Fatalf("INSERT typed_upd: %v", err)
+	}
+
+	// Whole-column JSON replacement must decode the JSON string before rebuilding
+	// _doc and evaluating RETURNING expressions, so invalid regex aborts before commit.
+	if _, err := db.QueryContext(ctx,
+		`UPDATE typed_upd SET j = '{"nested":1}' WHERE id = 1 RETURNING REGEXP_REPLACE('abc', CASE WHEN CAST(_doc AS TEXT) LIKE '%"nested":1%' THEN '[' ELSE 'a' END, 'x')`,
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING on whole-column JSON assignment via _doc")
+	}
+	var nested int64
+	if err := db.QueryRowContext(ctx, "SELECT j.nested FROM typed_upd WHERE id = 1").Scan(&nested); err != nil {
+		t.Fatalf("SELECT j.nested: %v", err)
+	}
+	if nested != 0 {
+		t.Fatalf("j.nested was mutated to %d despite preflight RETURNING error on _doc (want 0)", nested)
+	}
+
+	// Direct nested field access on whole-column JSON replacement must also see decoded object.
+	if _, err := db.QueryContext(ctx,
+		`UPDATE typed_upd SET j = '{"nested":2}' WHERE id = 1 RETURNING REGEXP_REPLACE('abc', CASE WHEN j.nested = 2 THEN '[' ELSE 'a' END, 'x')`,
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING on whole-column JSON assignment via j.nested")
+	}
+	if err := db.QueryRowContext(ctx, "SELECT j.nested FROM typed_upd WHERE id = 1").Scan(&nested); err != nil {
+		t.Fatalf("SELECT j.nested (2): %v", err)
+	}
+	if nested != 0 {
+		t.Fatalf("j.nested was mutated to %d despite preflight RETURNING error on j.nested (want 0)", nested)
+	}
+
+	// BYTEA base64 string assignment must decode to bytes before preflighting RETURNING.
+	if _, err := db.QueryContext(ctx,
+		`UPDATE typed_upd SET b = 'd29ybGQ=' WHERE id = 1 RETURNING REGEXP_REPLACE('abc', CASE WHEN OCTET_LENGTH(b) = 5 THEN '[' ELSE 'a' END, 'x')`,
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING on BYTEA base64 assignment")
+	}
+	var gotB []byte
+	if err := db.QueryRowContext(ctx, "SELECT b FROM typed_upd WHERE id = 1").Scan(&gotB); err != nil {
+		t.Fatalf("SELECT b: %v", err)
+	}
+	if string(gotB) != "hello" {
+		t.Fatalf("b was mutated to %q despite preflight RETURNING error (want %q)", string(gotB), "hello")
+	}
+}
