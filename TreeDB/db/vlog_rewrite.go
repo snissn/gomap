@@ -199,6 +199,13 @@ type ValueLogRewriteOnlineOptions struct {
 	BatchSize int
 	// SyncEachBatch forces fsync durability boundaries for each rewritten batch.
 	SyncEachBatch bool
+	// RotateActiveSegments seals and rotates active value-log writer segments
+	// onto fresh sequence numbers before running online rewrite. This ensures
+	// pre-existing active segments (for example, segments written under a
+	// retired encryption key before live KeyRing rotation) become sealed,
+	// non-active, and eligible for physical deletion once their live pointers
+	// are rewritten.
+	RotateActiveSegments bool
 	// MaxSegmentBytes bounds new value-log segment size during rewrite.
 	// <=0 uses a default.
 	MaxSegmentBytes int64
@@ -1397,9 +1404,11 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 				protectedIDs[id] = struct{}{}
 			}
 		}
-		if recent := recentValueLogIDsForProtectedPaths(&valuelog.Set{Files: files}, valueLogKeepRecentSegmentsPerLane, opts.ProtectedPaths); len(recent) > 0 {
-			for id := range recent {
-				protectedIDs[id] = struct{}{}
+		if !opts.RotateActiveSegments {
+			if recent := recentValueLogIDsForProtectedPaths(&valuelog.Set{Files: files}, valueLogKeepRecentSegmentsPerLane, opts.ProtectedPaths); len(recent) > 0 {
+				for id := range recent {
+					protectedIDs[id] = struct{}{}
+				}
 			}
 		}
 	}
@@ -1500,7 +1509,7 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 			continue
 		}
 		staleBytes := size - liveBytes
-		if staleBytes <= 0 {
+		if !opts.RotateActiveSegments && staleBytes <= 0 {
 			continue
 		}
 		staleRatio := float64(staleBytes) / float64(size)

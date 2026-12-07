@@ -30175,6 +30175,35 @@ func (db *DB) rotateValueLogLocked(l *lane) error {
 	return db.rotateValueLogMuHeld(l)
 }
 
+// RotateActiveValueLogSegments seals and rotates every non-leaf value-log lane
+// writer that has an existing segment onto a fresh sequence number so
+// previously active segments (e.g., segments containing retired-key ciphertext)
+// are no longer active and can be physically reclaimed once unreferenced.
+func (db *DB) RotateActiveValueLogSegments() error {
+	if db == nil {
+		return nil
+	}
+	if db.closing.Load() {
+		return backenddb.ErrClosed
+	}
+	for _, l := range db.allValueLogWriterLanesSnapshot() {
+		if l == nil || db.isLeafLogAppendLane(l) {
+			continue
+		}
+		l.vlogMu.Lock()
+		if l.vlog == nil && l.vlogSeq == 0 {
+			l.vlogMu.Unlock()
+			continue
+		}
+		err := db.rotateValueLogMuHeld(l)
+		l.vlogMu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (db *DB) rotateValueLogMuHeld(l *lane) error {
 	return db.rotateValueLogMuHeldCapture(l, nil)
 }
