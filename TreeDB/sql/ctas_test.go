@@ -1101,4 +1101,58 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("ws_arr_sub_cp = %q, want [1,2]", row)
 		}
 	})
+
+	t.Run("round20_codex_and_coderabbit_regressions", func(t *testing.T) {
+		// 4823684929: JSONPathExpr -> uses native mixed fallback; ->> uses TEXT.
+		if _, err := db.Exec(`CREATE TABLE jpath_src (payload JSON)`); err != nil {
+			t.Fatalf("CREATE TABLE jpath_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO jpath_src (payload) VALUES ('{"n":123,"s":"hi"}')`); err != nil {
+			t.Fatalf("INSERT jpath_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE jpath_cp AS SELECT payload->'n' AS n, payload->>'s' AS s FROM jpath_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS JSONPath WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO jpath_cp SELECT payload->'n', payload->>'s' FROM jpath_src`); err != nil {
+			t.Fatalf("INSERT JSONPath: %v", err)
+		}
+		var n int64
+		var s string
+		if err := db.QueryRow(`SELECT n, s FROM jpath_cp`).Scan(&n, &s); err != nil {
+			t.Fatalf("SELECT jpath_cp: %v", err)
+		}
+		if n != 123 || s != "hi" {
+			t.Fatalf("jpath_cp = (%d, %q), want (123, \"hi\")", n, s)
+		}
+
+		// 4823727144: nonnegative ROUND precision preserves BIGINT on ENGINE = row.
+		if _, err := db.Exec(`CREATE TABLE round_nonneg_row ENGINE = row AS SELECT ROUND(7, 0) AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row ROUND(7, 0) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO round_nonneg_row SELECT ROUND(7, 0)`); err != nil {
+			t.Fatalf("INSERT ROUND(7, 0): %v", err)
+		}
+		var r int64
+		if err := db.QueryRow(`SELECT n FROM round_nonneg_row`).Scan(&r); err != nil {
+			t.Fatalf("SELECT round_nonneg_row: %v", err)
+		}
+		if r != 7 {
+			t.Fatalf("ROUND(7, 0) = %d, want 7", r)
+		}
+
+		// 4823727150: heterogeneous scalar elements cast to int[] infer BIGINT on ENGINE = row.
+		if _, err := db.Exec(`CREATE TABLE cast_het_row ENGINE = row AS SELECT (ARRAY[1, '2']::int[])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row (ARRAY[1,'2']::int[])[1] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cast_het_row SELECT (ARRAY[1, '2']::int[])[1]`); err != nil {
+			t.Fatalf("INSERT (ARRAY[1,'2']::int[])[1]: %v", err)
+		}
+		var h int64
+		if err := db.QueryRow(`SELECT n FROM cast_het_row`).Scan(&h); err != nil {
+			t.Fatalf("SELECT cast_het_row: %v", err)
+		}
+		if h != 1 {
+			t.Fatalf("(ARRAY[1,'2']::int[])[1] = %d, want 1", h)
+		}
+	})
 }

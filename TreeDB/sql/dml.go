@@ -86,6 +86,10 @@ func execInsertWithQueryOpts(
 		return 0, err
 	}
 	defer unlock()
+	return execInsertLocked(ctx, mgr, stmt, selectColCount, params, defaultFormat, qOpts)
+}
+
+func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
 		return 0, err
 	} else if isView {

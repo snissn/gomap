@@ -561,6 +561,10 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	defer unlock()
+	return execCreateTableWithCreatedLocked(ctx, mgr, stmt, tempOwnerOut, createdOut)
+}
+
+func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool) error {
 	if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
 		return err
 	} else if isView {
@@ -1245,8 +1249,17 @@ func execCreateTableAsSelect(
 		createStmt.Columns = filtered
 	}
 
+	// Serialize destination creation, population, and failure rollback under a
+	// single exclusive table lock so concurrent DDL cannot drop/replace the
+	// table between creation and rollback.
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+
 	var created bool
-	if err := execCreateTableWithCreated(ctx, mgr, &createStmt, tempOwnerOut, &created); err != nil {
+	if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, tempOwnerOut, &created); err != nil {
 		return 0, err
 	}
 	if !created {
@@ -1261,7 +1274,7 @@ func execCreateTableAsSelect(
 		Columns: colNames,
 		Rows:    valuesToLiteralExprRows(rows),
 	}
-	n, err := execInsertWithQueryOpts(ctx, mgr, insStmt, nil, defaultFormat, qOpts)
+	n, err := execInsertLocked(ctx, mgr, insStmt, -1, nil, defaultFormat, qOpts)
 	if err != nil {
 		if _, dropErr := mgr.DropCollection(stmt.Name); dropErr == nil {
 			if tempOwnerOut != nil && *tempOwnerOut != 0 {
@@ -2166,7 +2179,11 @@ func inferCTASExprType(
 			if len(n.Args) > 0 {
 				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 				if len(n.Args) >= 2 && (t == "BIGINT" || t == "UBIGINT") {
-					// Negative-precision ROUND can widen BIGINT->UBIGINT or UBIGINT->DOUBLE.
+					if prec, ok := evalCTASConstInt(n.Args[1], params); ok && prec >= 0 {
+						// Nonnegative precision preserves the original integer unchanged.
+						return t
+					}
+					// Negative or dynamic precision ROUND can widen BIGINT->UBIGINT or UBIGINT->DOUBLE.
 					return ctasTypeMixed
 				}
 				if t != "" {
@@ -2258,6 +2275,12 @@ func inferCTASExprType(
 			branchTypes = append(branchTypes, t)
 		}
 		return unifyCTASBranchTypes(branchTypes)
+	case *JSONPathExpr:
+		_ = inferCTASExprType(ctx, mgr, n.Target, sourceTypes, params, cteSchemas, seenViews, errOut)
+		if n.AsText {
+			return "TEXT"
+		}
+		return ctasTypeMixed
 	case *SubqueryExpr:
 		if n.Query != nil {
 			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas, seenViews)
@@ -2370,16 +2393,23 @@ func inferCTASArrayElemTypeAtDepth(
 		// dimensionality, so infer shape from the cast operand rather than suffix count.
 		switch inner := n.Expr.(type) {
 		case *ArrayExpr:
-			elemType := inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
-			if elemType == "JSON" || elemType == ctasTypeMixed {
-				return elemType
+			_ = inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
+			hasNested, hasScalar := ctasArrayShapeAtDepth(inner, depth)
+			if hasNested && hasScalar {
+				return ctasTypeMixed
+			}
+			if hasNested {
+				return "JSON"
 			}
 			return scalarType
 		case *LiteralExpr:
 			if inner.Val.Kind == query.KindArray {
-				elemType := inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
-				if elemType == "JSON" || elemType == ctasTypeMixed {
-					return elemType
+				hasNested, hasScalar := ctasArrayShapeAtDepth(inner, depth)
+				if hasNested && hasScalar {
+					return ctasTypeMixed
+				}
+				if hasNested {
+					return "JSON"
 				}
 				return scalarType
 			}
@@ -2446,6 +2476,87 @@ func inferCTASArrayElemTypeAtDepth(
 	default:
 		return ""
 	}
+}
+
+func evalCTASConstInt(expr Expr, params []ParamValue) (int64, bool) {
+	switch n := expr.(type) {
+	case *LiteralExpr:
+		switch n.Val.Kind {
+		case query.KindInt64:
+			return n.Val.I64, true
+		case query.KindUint64:
+			if n.Val.U64 <= math.MaxInt64 {
+				return int64(n.Val.U64), true
+			}
+		}
+	case *ParamExpr:
+		if n.Index >= 0 && n.Index < len(params) {
+			return evalCTASConstInt(&LiteralExpr{Val: params[n.Index].Val}, params)
+		}
+	case *UnaryExpr:
+		if n.Op == query.OpNeg {
+			if v, ok := evalCTASConstInt(n.Child, params); ok && v != math.MinInt64 {
+				return -v, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func ctasArrayShapeAtDepth(expr Expr, depth int) (hasNestedArray bool, hasScalar bool) {
+	if expr == nil || depth <= 0 {
+		return false, false
+	}
+	switch n := expr.(type) {
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if depth == 1 {
+				switch e := elem.(type) {
+				case *ArrayExpr:
+					hasNestedArray = true
+				case *LiteralExpr:
+					if e.Val.Kind == query.KindArray {
+						hasNestedArray = true
+					} else if !e.Val.IsNullOrMissing() {
+						hasScalar = true
+					}
+				case *CastExpr:
+					if norm, err := normalizeCastTargetType(e.TargetType); err == nil && strings.HasSuffix(norm, "[]") {
+						hasNestedArray = true
+					} else {
+						hasScalar = true
+					}
+				default:
+					hasScalar = true
+				}
+			} else {
+				hn, hs := ctasArrayShapeAtDepth(elem, depth-1)
+				hasNestedArray = hasNestedArray || hn
+				hasScalar = hasScalar || hs
+			}
+		}
+	case *LiteralExpr:
+		if n.Val.Kind != query.KindArray {
+			return false, false
+		}
+		for _, elem := range n.Val.Elems {
+			if elem.IsNullOrMissing() {
+				continue
+			}
+			if depth == 1 {
+				if elem.Kind == query.KindArray {
+					hasNestedArray = true
+				} else {
+					hasScalar = true
+				}
+			} else {
+				hn, hs := ctasArrayShapeAtDepth(&LiteralExpr{Val: elem}, depth-1)
+				hasNestedArray = hasNestedArray || hn
+				hasScalar = hasScalar || hs
+			}
+		}
+	}
+	return hasNestedArray, hasScalar
 }
 
 // ExecDropTable executes a parsed DROP TABLE [IF EXISTS] statement against mgr.
