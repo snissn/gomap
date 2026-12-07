@@ -473,62 +473,80 @@ func (c *Client) prepareWireContextLocked(ctx context.Context) error {
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
-	fired := c.cancelWatchFired.Load()
-	c.cancelWatchMu.Lock()
-	needRebind := c.cancelWatchDoneCh != ctxDone || fired
-	var oldStop func() bool
-	var oldDone chan struct{}
-	if needRebind {
-		oldStop = c.cancelWatchStop
-		oldDone = c.cancelWatchCallback
-		c.cancelWatchDoneCh = nil
-		c.cancelWatchStop = nil
-		c.cancelWatchCallback = nil
+	deadline, ok := ctxDeadline(ctx)
+	if !ok {
+		deadline = noDeadline
 	}
+
+	c.cancelWatchMu.Lock()
+	fired := c.cancelWatchFired.Load()
+	needRebind := c.cancelWatchDoneCh != ctxDone || fired
+	if !needRebind {
+		// Fast path: watcher is already bound to this ctx and has not fired.
+		if !c.hasLastConnDeadline || !deadline.Equal(c.lastConnDeadline) {
+			if ctx != nil && ctx.Err() != nil {
+				c.cancelWatchMu.Unlock()
+				return ctx.Err()
+			}
+			_ = c.conn.SetDeadline(deadline)
+			c.lastConnDeadline = deadline
+			c.hasLastConnDeadline = true
+		}
+		c.cancelWatchMu.Unlock()
+		return nil
+	}
+
+	oldStop := c.cancelWatchStop
+	oldDone := c.cancelWatchCallback
+	c.cancelWatchDoneCh = nil
+	c.cancelWatchStop = nil
+	c.cancelWatchCallback = nil
 	c.cancelWatchMu.Unlock()
 
 	if oldStop != nil {
 		if !oldStop() {
 			<-oldDone
 		}
-		c.cancelWatchFired.Store(false)
-		c.hasLastConnDeadline = false
-		fired = false
-	} else if fired {
-		c.cancelWatchFired.Store(false)
-		c.hasLastConnDeadline = false
-		fired = false
 	}
+
+	if ctx != nil && ctx.Err() != nil {
+		c.cancelWatchMu.Lock()
+		c.cancelWatchFired.Store(false)
+		c.hasLastConnDeadline = false
+		c.cancelWatchMu.Unlock()
+		return ctx.Err()
+	}
+
+	c.cancelWatchMu.Lock()
+	defer c.cancelWatchMu.Unlock()
+
+	c.cancelWatchFired.Store(false)
+	c.hasLastConnDeadline = false
 
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 
-	if needRebind && ctxDone != nil {
-		c.cancelWatchMu.Lock()
-		if !c.closed.Load() {
-			cbDone := make(chan struct{})
-			conn := c.conn
-			stop := context.AfterFunc(ctx, func() {
-				defer close(cbDone)
-				c.cancelWatchFired.Store(true)
-				_ = conn.SetDeadline(time.Now())
-			})
-			c.cancelWatchDoneCh = ctxDone
-			c.cancelWatchStop = stop
-			c.cancelWatchCallback = cbDone
-		}
-		c.cancelWatchMu.Unlock()
-	}
+	// Apply the normal deadline under cancelWatchMu BEFORE enabling the new
+	// cancellation callback so a concurrent cancellation can never have its
+	// immediate deadline overwritten.
+	_ = c.conn.SetDeadline(deadline)
+	c.lastConnDeadline = deadline
+	c.hasLastConnDeadline = true
 
-	deadline, ok := ctxDeadline(ctx)
-	if !ok {
-		deadline = noDeadline
-	}
-	if !c.hasLastConnDeadline || !deadline.Equal(c.lastConnDeadline) || c.cancelWatchFired.Load() {
-		_ = c.conn.SetDeadline(deadline)
-		c.lastConnDeadline = deadline
-		c.hasLastConnDeadline = true
+	if ctxDone != nil && !c.closed.Load() {
+		cbDone := make(chan struct{})
+		conn := c.conn
+		stop := context.AfterFunc(ctx, func() {
+			defer close(cbDone)
+			c.cancelWatchMu.Lock()
+			c.cancelWatchFired.Store(true)
+			_ = conn.SetDeadline(time.Now())
+			c.cancelWatchMu.Unlock()
+		})
+		c.cancelWatchDoneCh = ctxDone
+		c.cancelWatchStop = stop
+		c.cancelWatchCallback = cbDone
 	}
 	return nil
 }

@@ -126,3 +126,84 @@ func TestClientCachedCancelWatchConcurrentCloseRace(t *testing.T) {
 	}
 	closeWG.Wait()
 }
+
+type recordingDeadlineConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *recordingDeadlineConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *recordingDeadlineConn) lastDeadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.deadlines) == 0 {
+		return time.Time{}, false
+	}
+	return c.deadlines[len(c.deadlines)-1], true
+}
+
+func TestClientPrepareWireContextDoesNotOverwriteCancellationDeadline(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+
+	conn := &recordingDeadlineConn{Conn: left}
+	client := NewClient(conn)
+	defer func() { _ = client.Close() }()
+
+	// Bind a cancelable context without a deadline (normal deadline is noDeadline).
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := client.prepareWireContextLocked(ctx); err != nil {
+		t.Fatalf("prepareWireContextLocked(initial): %v", err)
+	}
+
+	// Cancel ctx and wait for the AfterFunc callback to set an immediate deadline.
+	cancel()
+	waitUntil := time.Now().Add(time.Second)
+	for !client.cancelWatchFired.Load() && time.Now().Before(waitUntil) {
+		time.Sleep(time.Millisecond)
+	}
+	if !client.cancelWatchFired.Load() {
+		t.Fatal("cancel callback did not fire")
+	}
+	last, ok := conn.lastDeadline()
+	if !ok || last.IsZero() {
+		t.Fatalf("expected non-zero cancellation deadline, got ok=%v deadline=%v", ok, last)
+	}
+
+	// A subsequent prepareWireContextLocked with the canceled ctx must return
+	// context.Canceled and MUST NOT overwrite the immediate deadline with noDeadline.
+	if err := client.prepareWireContextLocked(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("prepareWireContextLocked(canceled) err=%v want context.Canceled", err)
+	}
+	after, _ := conn.lastDeadline()
+	if after.IsZero() {
+		t.Fatalf("cancellation deadline was overwritten with zero deadline")
+	}
+
+	// Verify that an unresponsive peer still gets interrupted immediately when
+	// a context without a deadline is canceled concurrently with an in-flight RPC.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.Ping(ctx2)
+	}()
+	// Wait briefly for the Ping write to block on net.Pipe() (right side never reads).
+	time.Sleep(10 * time.Millisecond)
+	cancel2()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Ping(canceled on unresponsive peer) err=%v want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ping blocked indefinitely after context cancellation")
+	}
+}
