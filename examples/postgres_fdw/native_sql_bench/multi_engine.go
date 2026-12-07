@@ -147,15 +147,15 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 	sort.Float64s(ptLats)
 
 	_ = emit.emit(map[string]any{
-		"op":               "multi_engine_hybrid",
-		"engine":           hybEngine,
-		"groupby_route":    hybRoute,
-		"rows":             htapRows,
-		"load_rows_s":      int64(float64(htapRows) / htapLoadSec),
-		"groupby_p50_ms":   round1(groupLats[len(groupLats)/2]),
-		"groupby_p95_ms":   round1(groupLats[(len(groupLats)*95)/100]),
-		"point_p50_us":     round1(ptLats[len(ptLats)/2]),
-		"point_p95_us":     round1(ptLats[(len(ptLats)*95)/100]),
+		"op":             "multi_engine_hybrid",
+		"engine":         hybEngine,
+		"groupby_route":  hybRoute,
+		"rows":           htapRows,
+		"load_rows_s":    int64(float64(htapRows) / htapLoadSec),
+		"groupby_p50_ms": round1(groupLats[len(groupLats)/2]),
+		"groupby_p95_ms": round1(groupLats[(len(groupLats)*95)/100]),
+		"point_p50_us":   round1(ptLats[len(ptLats)/2]),
+		"point_p95_us":   round1(ptLats[(len(ptLats)*95)/100]),
 	})
 
 	// --- 2. ENGINE = vector (10,000 x 128d cosine ANN via SQL VECTOR_DISTANCE) ---
