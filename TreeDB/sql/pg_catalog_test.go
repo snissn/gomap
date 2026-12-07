@@ -183,4 +183,45 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	if err := db.QueryRow(`SELECT relname FROM pg_catalog.pg_class WHERE relname = '_users'`).Scan(&underscoreRel); err != nil || underscoreRel != "_users" {
 		t.Fatalf("_users in pg_class = (%q, %v), want ('_users', nil)", underscoreRel, err)
 	}
+
+	// (d) Non-public schema tables preserve schema_name / relnamespace across all catalogs.
+	if _, err := db.Exec(`CREATE TABLE myschema.items (id BIGINT NOT NULL PRIMARY KEY, name TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE myschema.items: %v", err)
+	}
+	var mySchemaTable string
+	if err := db.QueryRow(`SELECT table_name FROM information_schema.tables WHERE table_schema = 'myschema'`).Scan(&mySchemaTable); err != nil || mySchemaTable != "items" {
+		t.Fatalf("information_schema.tables myschema = (%q, %v), want ('items', nil)", mySchemaTable, err)
+	}
+	var mySchemaRel string
+	if err := db.QueryRow(`
+		SELECT c.relname
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+		WHERE n.nspname = 'myschema' AND c.relkind = 'r'
+	`).Scan(&mySchemaRel); err != nil || mySchemaRel != "items" {
+		t.Fatalf("pg_class JOIN pg_namespace myschema = (%q, %v), want ('items', nil)", mySchemaRel, err)
+	}
+	var mySchemaCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'myschema'`).Scan(&mySchemaCount); err != nil || mySchemaCount != 1 {
+		t.Fatalf("information_schema.schemata myschema = (%d, %v), want (1, nil)", mySchemaCount, err)
+	}
+
+	// (e) Views expose projected columns in pg_class.relnatts, pg_attribute, and information_schema.columns.
+	var viewNatts int64
+	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'active_users' AND relkind = 'v'`).Scan(&viewNatts); err != nil || viewNatts != 2 {
+		t.Fatalf("active_users relnatts = (%d, %v), want (2, nil)", viewNatts, err)
+	}
+	var viewColType string
+	if err := db.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_name = 'active_users' AND column_name = 'id'`).Scan(&viewColType); err != nil || viewColType != "bigint" {
+		t.Fatalf("active_users.id data_type = (%q, %v), want ('bigint', nil)", viewColType, err)
+	}
+	var viewAttrCount int64
+	if err := db.QueryRow(`
+		SELECT COUNT(*)
+		FROM pg_catalog.pg_attribute a
+		JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+		WHERE c.relname = 'active_users' AND c.relkind = 'v'
+	`).Scan(&viewAttrCount); err != nil || viewAttrCount != 2 {
+		t.Fatalf("active_users pg_attribute count = (%d, %v), want (2, nil)", viewAttrCount, err)
+	}
 }

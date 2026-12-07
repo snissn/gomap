@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
 	"sort"
 	"strings"
@@ -94,6 +95,54 @@ func stableCatalogOID(kind, name string) int64 {
 	return 16384 + int64(h.Sum32()&0x3fffffff)
 }
 
+func splitCatalogRelationName(full string) (schema, rel string) {
+	if idx := strings.IndexByte(full, '.'); idx > 0 && idx < len(full)-1 {
+		return full[:idx], full[idx+1:]
+	}
+	return "public", full
+}
+
+func catalogNamespaceOID(schema string) int64 {
+	switch schema {
+	case "pg_catalog":
+		return pgNamespaceCatalogOID
+	case "public":
+		return pgNamespacePublicOID
+	case "information_schema":
+		return pgNamespaceInfoOID
+	default:
+		return stableCatalogOID("namespace", schema)
+	}
+}
+
+func collectCatalogUserSchemas(cols []*collections.Collection, views []string) []string {
+	seen := map[string]struct{}{
+		"pg_catalog":         {},
+		"public":             {},
+		"information_schema": {},
+	}
+	var extra []string
+	add := func(full string) {
+		schema, _ := splitCatalogRelationName(full)
+		if schema == "" {
+			return
+		}
+		if _, ok := seen[schema]; ok {
+			return
+		}
+		seen[schema] = struct{}{}
+		extra = append(extra, schema)
+	}
+	for _, col := range cols {
+		add(col.Name())
+	}
+	for _, vn := range views {
+		add(vn)
+	}
+	sort.Strings(extra)
+	return extra
+}
+
 func rowColTypeToCatalogMeta(t collections.RowColumnType) (oid int64, typlen int64, dataType, udtName string) {
 	switch t {
 	case collections.RowColInt64, collections.RowColUint64:
@@ -129,7 +178,7 @@ func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memT
 	var err error
 	switch canon {
 	case "pg_catalog.pg_namespace":
-		tbl = buildPGNamespaceTable()
+		tbl, err = buildPGNamespaceTable(ec.ctx, ec.mgr)
 	case "pg_catalog.pg_type":
 		tbl = buildPGTypeTable()
 	case "pg_catalog.pg_class":
@@ -143,7 +192,7 @@ func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memT
 	case "information_schema.columns":
 		tbl, err = buildInfoSchemaColumns(ec.ctx, ec.mgr, dbName)
 	case "information_schema.schemata":
-		tbl = buildInfoSchemaSchemata(dbName)
+		tbl, err = buildInfoSchemaSchemata(ec.ctx, ec.mgr, dbName)
 	default:
 		return nil, collections.ErrCollectionNotFound
 	}
@@ -154,14 +203,25 @@ func (ec *extendedExecCtx) loadVirtualCatalogMemTable(name, alias string) (*memT
 	return tbl.cloneWithAlias(alias, name), nil
 }
 
-func buildPGNamespaceTable() *memTable {
+func buildPGNamespaceTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
 	tbl := newMemTable([]string{"oid", "nspname", "nspowner"})
 	tbl.rows = [][]query.Value{
 		{query.Int64Value(pgNamespaceCatalogOID), query.StringValue("pg_catalog"), query.Int64Value(10)},
 		{query.Int64Value(pgNamespacePublicOID), query.StringValue("public"), query.Int64Value(10)},
 		{query.Int64Value(pgNamespaceInfoOID), query.StringValue("information_schema"), query.Int64Value(10)},
 	}
-	return tbl
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, schema := range collectCatalogUserSchemas(cols, views) {
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.Int64Value(catalogNamespaceOID(schema)),
+			query.StringValue(schema),
+			query.Int64Value(10),
+		})
+	}
+	return tbl, nil
 }
 
 func buildPGTypeTable() *memTable {
@@ -330,6 +390,68 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 	}
 }
 
+func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, depth int) []catalogColumnInfo {
+	if mgr == nil || relName == "" || depth > 8 {
+		return nil
+	}
+	if col, err := mgr.OpenCollection(relName); err == nil {
+		return catalogColumnsForMeta(col.Meta())
+	}
+	return catalogColumnsForView(ctx, mgr, relName, depth+1)
+}
+
+func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManager, viewName string, depth int) []catalogColumnInfo {
+	if mgr == nil || viewName == "" || depth > 8 {
+		return nil
+	}
+	sel, ok, err := LookupViewSelect(ctx, mgr, viewName)
+	if err != nil || !ok || sel == nil {
+		return nil
+	}
+	baseByName := make(map[string]catalogColumnInfo)
+	var baseOrdered []catalogColumnInfo
+	if sel.From.Name != "" {
+		baseOrdered = catalogColumnsForRelation(ctx, mgr, sel.From.Name, depth+1)
+		for _, bc := range baseOrdered {
+			baseByName[strings.ToLower(bc.name)] = bc
+		}
+	}
+	out := make([]catalogColumnInfo, 0, len(sel.Select))
+	for i, c := range sel.Select {
+		if c.Star {
+			out = append(out, baseOrdered...)
+			continue
+		}
+		var srcField string
+		if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
+			srcField = id.Parts[len(id.Parts)-1]
+		}
+		name := c.Alias
+		if name == "" {
+			name = srcField
+		}
+		if name == "" {
+			name = fmt.Sprintf("col_%d", i+1)
+		}
+		info := catalogColumnInfo{
+			name:     name,
+			oid:      25,
+			typlen:   -1,
+			notNull:  false,
+			dataType: "text",
+			udtName:  "text",
+		}
+		if srcField != "" {
+			if bc, ok := baseByName[strings.ToLower(srcField)]; ok {
+				info = bc
+				info.name = name
+			}
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
 func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
 	tbl := newMemTable([]string{
 		"oid", "relname", "relnamespace", "relkind", "relpersistence",
@@ -341,6 +463,8 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 	}
 	for _, col := range cols {
 		meta := col.Meta()
+		schema, relName := splitCatalogRelationName(meta.Name)
+		nsOID := catalogNamespaceOID(schema)
 		catCols := catalogColumnsForMeta(meta)
 		hasPK := false
 		if meta.Options.RowSchema != nil {
@@ -354,8 +478,8 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 		hasIdx := hasPK || len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.Int64Value(stableCatalogOID("table", meta.Name)),
-			query.StringValue(meta.Name),
-			query.Int64Value(pgNamespacePublicOID),
+			query.StringValue(relName),
+			query.Int64Value(nsOID),
 			query.StringValue("r"),
 			query.StringValue("p"),
 			query.BoolValue(hasIdx),
@@ -366,8 +490,8 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 		if hasPK {
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(stableCatalogOID("pkey", meta.Name)),
-				query.StringValue(meta.Name + "_pkey"),
-				query.Int64Value(pgNamespacePublicOID),
+				query.StringValue(relName + "_pkey"),
+				query.Int64Value(nsOID),
 				query.StringValue("i"),
 				query.StringValue("p"),
 				query.BoolValue(false),
@@ -380,7 +504,7 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(stableCatalogOID("index", meta.Name+"."+idx.Name)),
 				query.StringValue(idx.Name),
-				query.Int64Value(pgNamespacePublicOID),
+				query.Int64Value(nsOID),
 				query.StringValue("i"),
 				query.StringValue("p"),
 				query.BoolValue(false),
@@ -391,14 +515,16 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 		}
 	}
 	for _, vn := range views {
+		schema, relName := splitCatalogRelationName(vn)
+		vCols := catalogColumnsForView(ctx, mgr, vn, 0)
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.Int64Value(stableCatalogOID("view", vn)),
-			query.StringValue(vn),
-			query.Int64Value(pgNamespacePublicOID),
+			query.StringValue(relName),
+			query.Int64Value(catalogNamespaceOID(schema)),
 			query.StringValue("v"),
 			query.StringValue("p"),
 			query.BoolValue(false),
-			query.Int64Value(0),
+			query.Int64Value(int64(len(vCols))),
 			query.Float64Value(0),
 			query.Int64Value(0),
 		})
@@ -411,7 +537,7 @@ func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManag
 		"attrelid", "attname", "atttypid", "attlen", "attnum",
 		"attnotnull", "atthasdef", "attisdropped",
 	})
-	cols, _, err := listCatalogUserCollections(ctx, mgr)
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
 	if err != nil {
 		return nil, err
 	}
@@ -419,6 +545,21 @@ func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManag
 		meta := col.Meta()
 		relOID := stableCatalogOID("table", meta.Name)
 		for i, cc := range catalogColumnsForMeta(meta) {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(relOID),
+				query.StringValue(cc.name),
+				query.Int64Value(cc.oid),
+				query.Int64Value(cc.typlen),
+				query.Int64Value(int64(i + 1)),
+				query.BoolValue(cc.notNull),
+				query.BoolValue(false),
+				query.BoolValue(false),
+			})
+		}
+	}
+	for _, vn := range views {
+		relOID := stableCatalogOID("view", vn)
+		for i, cc := range catalogColumnsForView(ctx, mgr, vn, 0) {
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(relOID),
 				query.StringValue(cc.name),
@@ -481,18 +622,20 @@ func buildInfoSchemaTables(ctx context.Context, mgr *collections.CollectionManag
 		return nil, err
 	}
 	for _, col := range cols {
+		schema, relName := splitCatalogRelationName(col.Name())
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.StringValue(dbName),
-			query.StringValue("public"),
-			query.StringValue(col.Name()),
+			query.StringValue(schema),
+			query.StringValue(relName),
 			query.StringValue("BASE TABLE"),
 		})
 	}
 	for _, vn := range views {
+		schema, relName := splitCatalogRelationName(vn)
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.StringValue(dbName),
-			query.StringValue("public"),
-			query.StringValue(vn),
+			query.StringValue(schema),
+			query.StringValue(relName),
 			query.StringValue("VIEW"),
 		})
 	}
@@ -504,12 +647,13 @@ func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionMana
 		"table_catalog", "table_schema", "table_name", "column_name",
 		"ordinal_position", "column_default", "is_nullable", "data_type", "udt_name",
 	})
-	cols, _, err := listCatalogUserCollections(ctx, mgr)
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
 	if err != nil {
 		return nil, err
 	}
 	for _, col := range cols {
 		meta := col.Meta()
+		schema, relName := splitCatalogRelationName(meta.Name)
 		for i, cc := range catalogColumnsForMeta(meta) {
 			nullable := "YES"
 			if cc.notNull {
@@ -517,8 +661,28 @@ func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionMana
 			}
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.StringValue(dbName),
-				query.StringValue("public"),
-				query.StringValue(meta.Name),
+				query.StringValue(schema),
+				query.StringValue(relName),
+				query.StringValue(cc.name),
+				query.Int64Value(int64(i + 1)),
+				query.NullValue(),
+				query.StringValue(nullable),
+				query.StringValue(cc.dataType),
+				query.StringValue(cc.udtName),
+			})
+		}
+	}
+	for _, vn := range views {
+		schema, relName := splitCatalogRelationName(vn)
+		for i, cc := range catalogColumnsForView(ctx, mgr, vn, 0) {
+			nullable := "YES"
+			if cc.notNull {
+				nullable = "NO"
+			}
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.StringValue(dbName),
+				query.StringValue(schema),
+				query.StringValue(relName),
 				query.StringValue(cc.name),
 				query.Int64Value(int64(i + 1)),
 				query.NullValue(),
@@ -531,12 +695,23 @@ func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionMana
 	return tbl, nil
 }
 
-func buildInfoSchemaSchemata(dbName string) *memTable {
+func buildInfoSchemaSchemata(ctx context.Context, mgr *collections.CollectionManager, dbName string) (*memTable, error) {
 	tbl := newMemTable([]string{"catalog_name", "schema_name", "schema_owner"})
 	tbl.rows = [][]query.Value{
 		{query.StringValue(dbName), query.StringValue("pg_catalog"), query.StringValue("treedb")},
 		{query.StringValue(dbName), query.StringValue("public"), query.StringValue("treedb")},
 		{query.StringValue(dbName), query.StringValue("information_schema"), query.StringValue("treedb")},
 	}
-	return tbl
+	cols, views, err := listCatalogUserCollections(ctx, mgr)
+	if err != nil {
+		return nil, err
+	}
+	for _, schema := range collectCatalogUserSchemas(cols, views) {
+		tbl.rows = append(tbl.rows, []query.Value{
+			query.StringValue(dbName),
+			query.StringValue(schema),
+			query.StringValue("treedb"),
+		})
+	}
+	return tbl, nil
 }
