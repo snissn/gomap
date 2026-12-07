@@ -16,48 +16,94 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+type uniqueIndexTarget struct {
+	fields []string
+	sparse bool
+}
+
 type onConflictTarget struct {
-	matchPK      bool
-	uniqueFields []string // secondary unique index field paths to check
+	matchPK       bool
+	uniqueIndexes []uniqueIndexTarget
+}
+
+func indexDefinitionFields(idx collections.IndexDefinition) []string {
+	if len(idx.Components) > 0 {
+		out := make([]string, 0, len(idx.Components))
+		for _, c := range idx.Components {
+			if c.Field != "" {
+				out = append(out, c.Field)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if idx.Field != "" {
+		return []string{idx.Field}
+	}
+	return nil
+}
+
+func sameColumnSetFold(a, b []string) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, s := range a {
+		seen[strings.ToLower(s)]++
+	}
+	for _, s := range b {
+		k := strings.ToLower(s)
+		if seen[k] == 0 {
+			return false
+		}
+		seen[k]--
+	}
+	return true
 }
 
 func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictClause) (onConflictTarget, error) {
 	if oc == nil {
 		return onConflictTarget{}, nil
 	}
-	var allUnique []string
+	var allUnique []uniqueIndexTarget
 	for _, idx := range meta.Indexes {
-		if idx.Unique && idx.Field != "" {
-			allUnique = append(allUnique, idx.Field)
+		if !idx.Unique {
+			continue
+		}
+		if fields := indexDefinitionFields(idx); len(fields) > 0 {
+			allUnique = append(allUnique, uniqueIndexTarget{
+				fields: fields,
+				sparse: idx.Sparse,
+			})
 		}
 	}
 	if len(oc.TargetColumns) == 0 {
 		// ON CONFLICT DO NOTHING without target catches PK/_id and all unique indexes.
 		return onConflictTarget{
-			matchPK:      true,
-			uniqueFields: allUnique,
+			matchPK:       true,
+			uniqueIndexes: allUnique,
 		}, nil
 	}
-	if len(oc.TargetColumns) != 1 {
-		return onConflictTarget{}, fmt.Errorf("%w: composite conflict target (%s) is not matched by any unique constraint", ErrInvalidOnConflictTarget, strings.Join(oc.TargetColumns, ", "))
-	}
-	col := oc.TargetColumns[0]
-	if strings.EqualFold(col, "_id") {
-		return onConflictTarget{matchPK: true}, nil
-	}
-	if meta.Options.RowSchema != nil {
-		for _, c := range meta.Options.RowSchema.Columns {
-			if c.PrimaryKey && strings.EqualFold(c.Name, col) {
-				return onConflictTarget{matchPK: true}, nil
+	if len(oc.TargetColumns) == 1 {
+		col := oc.TargetColumns[0]
+		if strings.EqualFold(col, "_id") {
+			return onConflictTarget{matchPK: true}, nil
+		}
+		if meta.Options.RowSchema != nil {
+			for _, c := range meta.Options.RowSchema.Columns {
+				if c.PrimaryKey && strings.EqualFold(c.Name, col) {
+					return onConflictTarget{matchPK: true}, nil
+				}
 			}
 		}
 	}
-	for _, uf := range allUnique {
-		if strings.EqualFold(uf, col) {
-			return onConflictTarget{uniqueFields: []string{uf}}, nil
+	for _, ui := range allUnique {
+		if sameColumnSetFold(oc.TargetColumns, ui.fields) {
+			return onConflictTarget{uniqueIndexes: []uniqueIndexTarget{ui}}, nil
 		}
 	}
-	return onConflictTarget{}, fmt.Errorf("%w: column %q", ErrInvalidOnConflictTarget, col)
+	return onConflictTarget{}, fmt.Errorf("%w: (%s)", ErrInvalidOnConflictTarget, strings.Join(oc.TargetColumns, ", "))
 }
 
 func execInsertOnConflictAutocommit(
@@ -92,7 +138,7 @@ func execInsertOnConflictAutocommit(
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
-		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueFields) > 0 {
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueIndexes) > 0 {
 			// Concurrent autocommit inserts with different IDs racing on the
 			// same previously-absent targeted unique secondary index key surface
 			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
@@ -308,8 +354,8 @@ func execInsertOnConflictInTxWithTarget(
 				hasConflict = true
 			}
 		}
-		if !hasConflict && len(target.uniqueFields) > 0 {
-			cID, cDoc, cFound, uErr := findUniqueFieldConflictInTx(col, format, meta.Options.RowSchema, tx, *stagedTemplateJSON, stmt.Table, target.uniqueFields, proposedFields)
+		if !hasConflict && len(target.uniqueIndexes) > 0 {
+			cID, cDoc, cFound, uErr := findUniqueFieldConflictInTx(col, format, meta.Options.RowSchema, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexes, proposedFields)
 			if uErr != nil {
 				rollbackStmt()
 				return 0, target, uErr
@@ -432,11 +478,7 @@ func execInsertOnConflictInTxWithTarget(
 				}
 				colDef := schema.Columns[colIdx]
 				val := evaluatedVals[aIdx]
-				if val.IsNullOrMissing() && !colDef.Nullable {
-					rollbackStmt()
-					return 0, target, fmt.Errorf("treedb/sql: null value in column %q violates not-null constraint", colDef.Name)
-				}
-				rv, rErr := queryValueToRowValue(val, colDef.Type)
+				rv, rErr := evalExprToRowValue(&LiteralExpr{Val: val}, nil, colDef)
 				if rErr != nil {
 					rollbackStmt()
 					return 0, target, rErr
@@ -646,19 +688,35 @@ func findUniqueFieldConflictInTx(
 	tx *collections.Transaction,
 	stagedTemplateJSON map[string]map[string][]byte,
 	table string,
-	uniqueFields []string,
+	uniqueIndexes []uniqueIndexTarget,
 	proposedFields map[string]query.Value,
 ) ([]byte, []byte, bool, error) {
-	// Collect non-null proposed unique values (NULL never conflicts in SQL).
-	type targetVal struct {
-		field string
-		val   query.Value
+	type indexCheck struct {
+		fields []string
+		sparse bool
+		vals   []query.Value
 	}
-	var checks []targetVal
-	for _, uf := range uniqueFields {
-		v, ok := lookupFieldPath(proposedFields, uf)
-		if ok && !v.IsNullOrMissing() {
-			checks = append(checks, targetVal{field: uf, val: v})
+	var checks []indexCheck
+	for _, ui := range uniqueIndexes {
+		vals := make([]query.Value, len(ui.fields))
+		skip := false
+		for i, f := range ui.fields {
+			v, ok := lookupFieldPath(proposedFields, f)
+			if !ok {
+				v = query.MissingValue()
+			}
+			if ui.sparse && v.IsNullOrMissing() {
+				skip = true
+				break
+			}
+			vals[i] = v
+		}
+		if !skip {
+			checks = append(checks, indexCheck{
+				fields: ui.fields,
+				sparse: ui.sparse,
+				vals:   vals,
+			})
 		}
 	}
 	if len(checks) == 0 {
@@ -677,8 +735,22 @@ func findUniqueFieldConflictInTx(
 			return false, err
 		}
 		for _, chk := range checks {
-			ev, ok := lookupFieldPath(fm, chk.field)
-			if ok && !ev.IsNullOrMissing() && queryValuesEqualForConflict(ev, chk.val) {
+			allMatch := true
+			for i, f := range chk.fields {
+				ev, ok := lookupFieldPath(fm, f)
+				if !ok {
+					ev = query.MissingValue()
+				}
+				if chk.sparse && ev.IsNullOrMissing() {
+					allMatch = false
+					break
+				}
+				if !queryValuesEqualForConflict(ev, chk.vals[i], !chk.sparse) {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch {
 				conflictID = append([]byte(nil), rec.ID...)
 				conflictDoc = append([]byte(nil), rec.Document...)
 				found = true
@@ -693,7 +765,10 @@ func findUniqueFieldConflictInTx(
 	return conflictID, conflictDoc, found, nil
 }
 
-func queryValuesEqualForConflict(a, b query.Value) bool {
+func queryValuesEqualForConflict(a, b query.Value, matchNulls bool) bool {
+	if a.IsNullOrMissing() || b.IsNullOrMissing() {
+		return matchNulls && a.IsNullOrMissing() && b.IsNullOrMissing()
+	}
 	if a.Kind == b.Kind {
 		switch a.Kind {
 		case query.KindInt64:

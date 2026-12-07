@@ -293,4 +293,74 @@ func TestSQL_OnConflictPreservesByteaRowAndDottedUniqueAndConcurrentUnique(t *te
 	if sumV != workers {
 		t.Fatalf("concurrent unique secondary index upsert v=%d, want %d", sumV, workers)
 	}
+
+	// 4. Compound unique index (a, b): prefix-only (a) rejected with 42P10;
+	// distinct second component inserts cleanly; full (a, b) updates cleanly.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE comp_u WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE comp_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_comp_ab ON comp_u (a, b)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX comp_ab: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO comp_u (_id, a, b, v) VALUES ('c1', 'x', 'y', 10)`); err != nil {
+		t.Fatalf("seed comp_u: %v", err)
+	}
+	res, err = db.ExecContext(ctx, `INSERT INTO comp_u (_id, a, b, v) VALUES ('c2', 'x', 'z', 20) ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("compound distinct b DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("compound distinct b RowsAffected=%d, want 1", n)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO comp_u (_id, a, b, v) VALUES ('c3', 'x', 'w', 30) ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v`); !errors.Is(err, tdbsql.ErrInvalidOnConflictTarget) {
+		t.Fatalf("prefix-only ON CONFLICT (a) expected ErrInvalidOnConflictTarget, got %v", err)
+	}
+	res, err = db.ExecContext(ctx, `INSERT INTO comp_u (_id, a, b, v) VALUES ('c4', 'x', 'y', 99) ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v`)
+	if err != nil {
+		t.Fatalf("compound full (a, b) DO UPDATE: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("compound full (a, b) RowsAffected=%d, want 1", n)
+	}
+	var compV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM comp_u WHERE _id = 'c1'`).Scan(&compV); err != nil || compV != 99 {
+		t.Fatalf("after compound DO UPDATE: v=%d err=%v, want 99", compV, err)
+	}
+
+	// 5. RowSchema DO UPDATE validates assignment types strictly (no silent NULL)
+	// and coerces JSON string literals on JSON columns.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE typed_u (id TEXT NOT NULL PRIMARY KEY, v BIGINT, obj JSON) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE typed_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, v, obj) VALUES ('t1', 10, '{"a":1}')`); err != nil {
+		t.Fatalf("seed typed_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, v, obj) VALUES ('t1', 20, '{"a":2}') ON CONFLICT (id) DO UPDATE SET v = 'bad'`); err == nil {
+		t.Fatalf("expected error assigning 'bad' to BIGINT in DO UPDATE")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO typed_u (id, v, obj) VALUES ('t1', 20, '{"a":2}') ON CONFLICT (id) DO UPDATE SET obj = '{"a":2}'`); err != nil {
+		t.Fatalf("DO UPDATE JSON column: %v", err)
+	}
+	var gotA int64
+	if err := db.QueryRowContext(ctx, `SELECT obj->'a' FROM typed_u WHERE id = 't1'`).Scan(&gotA); err != nil || gotA != 2 {
+		t.Fatalf("after JSON DO UPDATE: obj->'a'=%d err=%v, want 2", gotA, err)
+	}
+
+	// 6. Non-sparse unique index NULL conflict skipped cleanly by ON CONFLICT DO NOTHING.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE null_u WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE null_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_null_val ON null_u (val)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX null_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO null_u (_id, val) VALUES ('u1', NULL)`); err != nil {
+		t.Fatalf("seed null_u: %v", err)
+	}
+	res, err = db.ExecContext(ctx, `INSERT INTO null_u (_id, val) VALUES ('u2', NULL) ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("non-sparse NULL ON CONFLICT DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("non-sparse NULL ON CONFLICT DO NOTHING RowsAffected=%d, want 0", n)
+	}
 }
