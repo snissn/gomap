@@ -4,11 +4,13 @@ import (
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -182,16 +184,36 @@ func (c *Connector) StreamSelect(
 	if c == nil || c.mgr == nil || sel == nil || emit == nil {
 		return nil, false, nil
 	}
+	if sel.NumParam >= 0 && len(args) != sel.NumParam {
+		return nil, false, nil
+	}
+	var paramStack [8]ParamValue
+	params, err := convertAnyValuesInto(paramStack[:0], args)
+	if err != nil {
+		return nil, false, nil
+	}
+	return c.StreamSelectParams(ctx, sel, params, validateCols, emit)
+}
+
+// StreamSelectParams executes a simple single-table SELECT directly against the
+// Connector's CollectionManager using pre-typed ParamValue arguments, avoiding
+// []any boxing and convertAnyValues allocation on hot pgwire Bind+Execute paths.
+func (c *Connector) StreamSelectParams(
+	ctx context.Context,
+	sel *SelectStmt,
+	params []ParamValue,
+	validateCols func(cols []string, schema *collections.RowSchema) bool,
+	emit func(row []query.Value) error,
+) ([]string, bool, error) {
+	if c == nil || c.mgr == nil || sel == nil || emit == nil {
+		return nil, false, nil
+	}
 	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil ||
 		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
 		return nil, false, nil
 	}
-	if sel.NumParam >= 0 && len(args) != sel.NumParam {
-		return nil, false, nil
-	}
-	params, err := convertAnyValues(args)
-	if err != nil {
+	if sel.NumParam >= 0 && len(params) != sel.NumParam {
 		return nil, false, nil
 	}
 	col, err := c.mgr.OpenCollection(sel.From.Name)
@@ -226,10 +248,19 @@ func (c *Connector) StreamSelect(
 }
 
 func convertAnyValues(args []any) ([]ParamValue, error) {
+	return convertAnyValuesInto(nil, args)
+}
+
+func convertAnyValuesInto(dst []ParamValue, args []any) ([]ParamValue, error) {
 	if len(args) == 0 {
 		return nil, nil
 	}
-	params := make([]ParamValue, len(args))
+	var params []ParamValue
+	if cap(dst) >= len(args) {
+		params = dst[:len(args)]
+	} else {
+		params = make([]ParamValue, len(args))
+	}
 	for i, raw := range args {
 		switch v := raw.(type) {
 		case nil:
@@ -453,6 +484,10 @@ type sqlConn struct {
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
+
+	paramBuf        []ParamValue
+	streamRows      streamedRows
+	streamRowsInUse bool
 }
 
 var (
@@ -843,10 +878,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if len(args) != sel.NumParam {
 		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
 	}
-	params, err := convertNamedValues(args)
+	params, err := c.convertNamedValuesReuse(args)
 	if err != nil {
 		return nil, err
 	}
+	defer c.releaseParamBuf()
 	if sel.HasExtended || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	}
@@ -901,6 +937,21 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if cs.LimitZero {
 		return newQueryRows(cs, nil), nil
 	}
+	if canStreamSelectRows(cs) {
+		cols := cs.Columns
+		if len(cols) == 0 {
+			cols = cs.Plan.OutputColumns()
+		}
+		if len(cols) > 0 {
+			sr := c.acquireStreamedRows(cols, qopts.MaxMemoryBytes)
+			if _, err := cs.Plan.Stream(ctx, sr.appendFn); err != nil {
+				_ = sr.Close()
+				return nil, err
+			}
+			sr.finalize()
+			return sr, nil
+		}
+	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
 		return nil, err
@@ -918,10 +969,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
 		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
 	}
-	params, err := convertNamedValues(args)
+	params, err := c.convertNamedValuesReuse(args)
 	if err != nil {
 		return nil, err
 	}
+	defer c.releaseParamBuf()
 	switch s := stmt.(type) {
 	case *InsertStmt:
 		if len(s.Returning) > 0 {
@@ -1123,10 +1175,43 @@ func valuesToNamed(args []driver.Value) []driver.NamedValue {
 }
 
 func convertNamedValues(args []driver.NamedValue) ([]ParamValue, error) {
+	return convertNamedValuesInto(nil, args)
+}
+
+func (c *sqlConn) convertNamedValuesReuse(args []driver.NamedValue) ([]ParamValue, error) {
 	if len(args) == 0 {
 		return nil, nil
 	}
-	params := make([]ParamValue, len(args))
+	params, err := convertNamedValuesInto(c.paramBuf, args)
+	if err != nil {
+		return nil, err
+	}
+	c.paramBuf = params
+	return params, nil
+}
+
+func (c *sqlConn) releaseParamBuf() {
+	if len(c.paramBuf) == 0 {
+		return
+	}
+	clear(c.paramBuf)
+	if cap(c.paramBuf) > maxRetainedParamBuf {
+		c.paramBuf = nil
+	} else {
+		c.paramBuf = c.paramBuf[:0]
+	}
+}
+
+func convertNamedValuesInto(dst []ParamValue, args []driver.NamedValue) ([]ParamValue, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	var params []ParamValue
+	if cap(dst) >= len(args) {
+		params = dst[:len(args)]
+	} else {
+		params = make([]ParamValue, len(args))
+	}
 	for i, a := range args {
 		switch v := a.Value.(type) {
 		case nil:
@@ -1176,6 +1261,246 @@ func convertNamedValues(args []driver.NamedValue) ([]ParamValue, error) {
 		}
 	}
 	return params, nil
+}
+
+const (
+	maxRetainedStreamCells = 16384
+	maxRetainedStreamBytes = 1 << 20
+	maxRetainedParamBuf    = 64
+)
+
+// streamCell is a pointer-free compact representation of a single result cell
+// captured via CompiledPlan.Stream. Because it contains no Go pointers, the GC
+// does not scan the cell slab.
+type streamCell struct {
+	kind query.ValueKind
+	i64  int64
+	size int
+}
+
+// streamedRows buffers rows directly from CompiledPlan.Stream into flat,
+// reusable pointer-free slabs (cells + strBuf + byteBuf), eliminating
+// []query.Row / QueryResult / ExplainPlan allocations and per-cell string and
+// []byte copies on Next().
+type streamedRows struct {
+	owner       *sqlConn
+	cols        []string
+	numCols     int
+	numRows     int
+	pos         int
+	closed      bool
+	maxMemBytes int64
+	cells       []streamCell
+	strBuf      []byte
+	strSlab     string
+	byteBuf     []byte
+	appendFn    func([]query.Value) error
+}
+
+func canStreamSelectRows(cs *CompiledSelect) bool {
+	if cs == nil || cs.Explain || cs.LimitZero || cs.PostDistinct ||
+		cs.PostLimit > 0 || cs.PostOffset > 0 || len(cs.JoinExtracts) > 0 || cs.DocColIdx >= 0 {
+		return false
+	}
+	for _, asText := range cs.AsTextCols {
+		if asText {
+			return false
+		}
+	}
+	return true
+}
+
+const streamCellBytes int64 = 24
+
+func (c *sqlConn) acquireStreamedRows(cols []string, maxMemBytes int64) *streamedRows {
+	var r *streamedRows
+	if !c.streamRowsInUse {
+		c.streamRowsInUse = true
+		r = &c.streamRows
+		r.owner = c
+	} else {
+		r = &streamedRows{}
+	}
+	if maxMemBytes <= 0 {
+		maxMemBytes = query.DefaultMaxMemoryBytes
+	}
+	r.cols = cols
+	r.numCols = len(cols)
+	r.numRows = 0
+	r.pos = 0
+	r.closed = false
+	r.maxMemBytes = maxMemBytes
+	r.cells = r.cells[:0]
+	r.strBuf = r.strBuf[:0]
+	r.strSlab = ""
+	r.byteBuf = r.byteBuf[:0]
+	if r.appendFn == nil {
+		r.appendFn = r.appendRow
+	}
+	return r
+}
+
+func (r *streamedRows) checkMemoryBudget(extraBytes int64) error {
+	used := int64(len(r.cells))*streamCellBytes + int64(len(r.strBuf)) + int64(len(r.byteBuf)) + extraBytes
+	if used > r.maxMemBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	return nil
+}
+
+func (r *streamedRows) appendRow(vals []query.Value) error {
+	rowExtra := int64(r.numCols) * streamCellBytes
+	for i := 0; i < r.numCols && i < len(vals); i++ {
+		if vals[i].Kind == query.KindString || vals[i].Kind == query.KindBytes {
+			rowExtra += int64(len(vals[i].Bytes))
+		}
+	}
+	if err := r.checkMemoryBudget(rowExtra); err != nil {
+		return err
+	}
+	for i := 0; i < r.numCols; i++ {
+		if i >= len(vals) {
+			r.cells = append(r.cells, streamCell{kind: query.KindNull})
+			continue
+		}
+		v := vals[i]
+		switch v.Kind {
+		case query.KindMissing, query.KindNull:
+			r.cells = append(r.cells, streamCell{kind: query.KindNull})
+		case query.KindBool:
+			var b int64
+			if v.Bool {
+				b = 1
+			}
+			r.cells = append(r.cells, streamCell{kind: query.KindBool, i64: b})
+		case query.KindInt64:
+			r.cells = append(r.cells, streamCell{kind: query.KindInt64, i64: v.I64})
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				r.cells = append(r.cells, streamCell{kind: query.KindInt64, i64: int64(v.U64)})
+			} else {
+				off := len(r.strBuf)
+				r.strBuf = strconv.AppendUint(r.strBuf, v.U64, 10)
+				r.cells = append(r.cells, streamCell{kind: query.KindString, i64: int64(off), size: len(r.strBuf) - off})
+			}
+		case query.KindFloat64:
+			r.cells = append(r.cells, streamCell{kind: query.KindFloat64, i64: int64(math.Float64bits(v.F64))})
+		case query.KindString:
+			if len(v.Bytes) == 0 {
+				r.cells = append(r.cells, streamCell{kind: query.KindString})
+			} else {
+				off := len(r.strBuf)
+				r.strBuf = append(r.strBuf, v.Bytes...)
+				r.cells = append(r.cells, streamCell{kind: query.KindString, i64: int64(off), size: len(v.Bytes)})
+			}
+		case query.KindBytes:
+			if len(v.Bytes) == 0 {
+				r.cells = append(r.cells, streamCell{kind: query.KindBytes})
+			} else {
+				off := len(r.byteBuf)
+				r.byteBuf = append(r.byteBuf, v.Bytes...)
+				r.cells = append(r.cells, streamCell{kind: query.KindBytes, i64: int64(off), size: len(v.Bytes)})
+			}
+		case query.KindArray, query.KindObject:
+			b, err := json.Marshal(queryValueToJSONAny(v))
+			if err != nil {
+				return err
+			}
+			if len(b) == 0 {
+				r.cells = append(r.cells, streamCell{kind: query.KindString})
+			} else {
+				off := len(r.strBuf)
+				r.strBuf = append(r.strBuf, b...)
+				r.cells = append(r.cells, streamCell{kind: query.KindString, i64: int64(off), size: len(b)})
+			}
+		default:
+			r.cells = append(r.cells, streamCell{kind: query.KindNull})
+		}
+	}
+	r.numRows++
+	return r.checkMemoryBudget(0)
+}
+
+func (r *streamedRows) finalize() {
+	if len(r.strBuf) > 0 {
+		r.strSlab = string(r.strBuf)
+	}
+}
+
+func (r *streamedRows) Columns() []string {
+	return r.cols
+}
+
+func (r *streamedRows) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.cols = nil
+	r.strSlab = ""
+	r.numRows = 0
+	r.pos = 0
+	if cap(r.cells) > maxRetainedStreamCells {
+		r.cells = nil
+	} else {
+		r.cells = r.cells[:0]
+	}
+	if cap(r.strBuf) > maxRetainedStreamBytes {
+		r.strBuf = nil
+	} else {
+		r.strBuf = r.strBuf[:0]
+	}
+	if cap(r.byteBuf) > maxRetainedStreamBytes {
+		r.byteBuf = nil
+	} else {
+		r.byteBuf = r.byteBuf[:0]
+	}
+	if r.owner != nil {
+		r.owner.streamRowsInUse = false
+		r.owner = nil
+	}
+	return nil
+}
+
+func (r *streamedRows) Next(dest []driver.Value) error {
+	if r.pos >= r.numRows {
+		return io.EOF
+	}
+	base := r.pos * r.numCols
+	r.pos++
+	for i := range dest {
+		if i >= r.numCols {
+			dest[i] = nil
+			continue
+		}
+		cell := r.cells[base+i]
+		switch cell.kind {
+		case query.KindBool:
+			dest[i] = cell.i64 != 0
+		case query.KindInt64:
+			dest[i] = cell.i64
+		case query.KindFloat64:
+			dest[i] = math.Float64frombits(uint64(cell.i64))
+		case query.KindString:
+			if cell.size == 0 {
+				dest[i] = ""
+			} else {
+				off := int(cell.i64)
+				dest[i] = r.strSlab[off : off+cell.size]
+			}
+		case query.KindBytes:
+			if cell.size == 0 {
+				dest[i] = []byte(nil)
+			} else {
+				off := int(cell.i64)
+				end := off + cell.size
+				dest[i] = r.byteBuf[off:end:end]
+			}
+		default:
+			dest[i] = nil
+		}
+	}
+	return nil
 }
 
 func countAndCloseReturningRows(rows driver.Rows) (int64, error) {

@@ -929,34 +929,202 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 	}
 }
 
-func decodeParamText(data []byte, oid uint32) (any, error) {
-	s := string(data)
+var emptyNonNilBytes = []byte{}
+
+// decodeParamValue decodes a PG Bind parameter directly into a typed
+// tdbsql.ParamValue without boxing into any. Any string or bytea payload bytes
+// are copied into arena (away from the reusable wire read buffer) and the
+// updated arena slice is returned.
+func decodeParamValue(data []byte, isNull bool, oid uint32, format int16, arena []byte) (tdbsql.ParamValue, []byte, error) {
+	if isNull {
+		return tdbsql.ParamValue{Val: query.NullValue()}, arena, nil
+	}
+	if format == FormatBinary {
+		return decodeParamValueBinary(data, oid, arena)
+	}
+	return decodeParamValueText(data, oid, arena)
+}
+
+func appendArenaCopy(arena, src []byte) ([]byte, []byte) {
+	if len(src) == 0 {
+		return arena, nil
+	}
+	start := len(arena)
+	arena = append(arena, src...)
+	return arena, arena[start:len(arena):len(arena)]
+}
+
+func decodeParamValueBinary(data []byte, oid uint32, arena []byte) (tdbsql.ParamValue, []byte, error) {
+	switch oid {
+	case OIDInt8:
+		if len(data) != 8 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int8 length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(int64(binary.BigEndian.Uint64(data)))}, arena, nil
+	case OIDInt4:
+		if len(data) != 4 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(int64(int32(binary.BigEndian.Uint32(data))))}, arena, nil
+	case OIDInt2:
+		if len(data) != 2 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(int64(int16(binary.BigEndian.Uint16(data))))}, arena, nil
+	case OIDFloat8:
+		if len(data) != 8 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary float8 length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Float64Value(math.Float64frombits(binary.BigEndian.Uint64(data)))}, arena, nil
+	case OIDFloat4:
+		if len(data) != 4 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary float4 length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.Float64Value(float64(math.Float32frombits(binary.BigEndian.Uint32(data))))}, arena, nil
+	case OIDBool:
+		if len(data) != 1 {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary bool length %d", len(data))}
+		}
+		return tdbsql.ParamValue{Val: query.BoolValue(data[0] != 0)}, arena, nil
+	case OIDBytea:
+		if len(data) == 0 {
+			return tdbsql.ParamValue{Val: query.BytesValue(emptyNonNilBytes)}, arena, nil
+		}
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, data)
+		return tdbsql.ParamValue{Val: query.BytesValue(cp)}, arena, nil
+	case OIDJSONB:
+		if len(data) > 0 && data[0] == 1 {
+			data = data[1:]
+		}
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, data)
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
+	case OIDText, OIDVarchar, OIDJSON:
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, data)
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
+	default:
+		if len(data) == 0 {
+			return tdbsql.ParamValue{Val: query.BytesValue(emptyNonNilBytes)}, arena, nil
+		}
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, data)
+		return tdbsql.ParamValue{Val: query.BytesValue(cp)}, arena, nil
+	}
+}
+
+func decodeParamValueText(data []byte, oid uint32, arena []byte) (tdbsql.ParamValue, []byte, error) {
 	switch oid {
 	case OIDInt2:
+		if v, ok := parseIntBytes(data, 16); ok {
+			return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+		}
+		s := string(data)
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 16)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type smallint: %q", s)}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+	case OIDInt4:
+		if v, ok := parseIntBytes(data, 32); ok {
+			return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+		}
+		s := string(data)
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+	case OIDInt8:
+		if v, ok := parseIntBytes(data, 64); ok {
+			return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+		}
+		s := string(data)
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
+		}
+		return tdbsql.ParamValue{Val: query.Int64Value(v)}, arena, nil
+	case OIDFloat8, OIDFloat4:
+		s := string(data)
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
+		}
+		return tdbsql.ParamValue{Val: query.Float64Value(v)}, arena, nil
+	case OIDBool:
+		if b, ok := parsePGBoolBytes(data); ok {
+			return tdbsql.ParamValue{Val: query.BoolValue(b)}, arena, nil
+		}
+		s := string(data)
+		b, ok := parsePGBool(s)
+		if !ok {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
+		}
+		return tdbsql.ParamValue{Val: query.BoolValue(b)}, arena, nil
+	case OIDBytea:
+		var out []byte
+		var err error
+		arena, out, err = decodePGByteaTextInto(arena, data)
+		if err != nil {
+			return tdbsql.ParamValue{}, arena, &PGError{Code: SQLStateInvalidTextRepr, Message: err.Error()}
+		}
+		if len(out) == 0 {
+			out = emptyNonNilBytes
+		}
+		return tdbsql.ParamValue{Val: query.BytesValue(out)}, arena, nil
+	default:
+		var cp []byte
+		arena, cp = appendArenaCopy(arena, data)
+		return tdbsql.ParamValue{Val: query.StringBytesValue(cp)}, arena, nil
+	}
+}
+
+func decodeParamText(data []byte, oid uint32) (any, error) {
+	switch oid {
+	case OIDInt2:
+		if v, ok := parseIntBytes(data, 16); ok {
+			return v, nil
+		}
+		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 16)
 		if err != nil {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type smallint: %q", s)}
 		}
 		return v, nil
 	case OIDInt4:
+		if v, ok := parseIntBytes(data, 32); ok {
+			return v, nil
+		}
+		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
 		if err != nil {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
 		}
 		return v, nil
 	case OIDInt8:
+		if v, ok := parseIntBytes(data, 64); ok {
+			return v, nil
+		}
+		s := string(data)
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		if err != nil {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
 		}
 		return v, nil
 	case OIDFloat8, OIDFloat4:
+		s := string(data)
 		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 		if err != nil {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
 		}
 		return v, nil
 	case OIDBool:
+		if b, ok := parsePGBoolBytes(data); ok {
+			return b, nil
+		}
+		s := string(data)
 		b, ok := parsePGBool(s)
 		if !ok {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
@@ -969,8 +1137,134 @@ func decodeParamText(data []byte, oid uint32) (any, error) {
 		}
 		return b, nil
 	default:
-		return s, nil
+		return string(data), nil
 	}
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func trimASCIISpaceBytes(data []byte) []byte {
+	start := 0
+	for start < len(data) && isASCIISpace(data[start]) {
+		start++
+	}
+	end := len(data)
+	for end > start && isASCIISpace(data[end-1]) {
+		end--
+	}
+	return data[start:end]
+}
+
+// parseIntBytes parses a base-10 signed integer from ASCII bytes with zero
+// allocations. Returns ok=false on invalid syntax, overflow, or non-ASCII
+// whitespace so callers can fall back to strconv.ParseInt for exact error
+// formatting.
+func parseIntBytes(data []byte, bitSize int) (int64, bool) {
+	b := trimASCIISpaceBytes(data)
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	switch b[0] {
+	case '-':
+		neg = true
+		b = b[1:]
+	case '+':
+		b = b[1:]
+	}
+	if len(b) == 0 {
+		return 0, false
+	}
+	var maxMag uint64
+	switch bitSize {
+	case 16:
+		if neg {
+			maxMag = 1 << 15
+		} else {
+			maxMag = math.MaxInt16
+		}
+	case 32:
+		if neg {
+			maxMag = 1 << 31
+		} else {
+			maxMag = math.MaxInt32
+		}
+	case 64:
+		if neg {
+			maxMag = 1 << 63
+		} else {
+			maxMag = math.MaxInt64
+		}
+	default:
+		return 0, false
+	}
+	cutoff := maxMag / 10
+	var acc uint64
+	for _, ch := range b {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := uint64(ch - '0')
+		if acc > cutoff {
+			return 0, false
+		}
+		acc *= 10
+		if acc > maxMag-d {
+			return 0, false
+		}
+		acc += d
+	}
+	if neg {
+		if acc == 1<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(acc), true
+	}
+	return int64(acc), true
+}
+
+func parsePGBoolBytes(data []byte) (bool, bool) {
+	b := trimASCIISpaceBytes(data)
+	switch len(b) {
+	case 1:
+		switch b[0] | 0x20 {
+		case 't', 'y':
+			return true, true
+		case 'f', 'n':
+			return false, true
+		}
+		if b[0] == '1' {
+			return true, true
+		}
+		if b[0] == '0' {
+			return false, true
+		}
+	case 2:
+		if (b[0]|0x20) == 'o' && (b[1]|0x20) == 'n' {
+			return true, true
+		}
+		if (b[0]|0x20) == 'n' && (b[1]|0x20) == 'o' {
+			return false, true
+		}
+	case 3:
+		if (b[0]|0x20) == 'y' && (b[1]|0x20) == 'e' && (b[2]|0x20) == 's' {
+			return true, true
+		}
+		if (b[0]|0x20) == 'o' && (b[1]|0x20) == 'f' && (b[2]|0x20) == 'f' {
+			return false, true
+		}
+	case 4:
+		if (b[0]|0x20) == 't' && (b[1]|0x20) == 'r' && (b[2]|0x20) == 'u' && (b[3]|0x20) == 'e' {
+			return true, true
+		}
+	case 5:
+		if (b[0]|0x20) == 'f' && (b[1]|0x20) == 'a' && (b[2]|0x20) == 'l' && (b[3]|0x20) == 's' && (b[4]|0x20) == 'e' {
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func parsePGBool(s string) (bool, bool) {
@@ -982,6 +1276,51 @@ func parsePGBool(s string) (bool, bool) {
 	default:
 		return false, false
 	}
+}
+
+// decodePGByteaTextInto decodes PostgreSQL bytea text input directly into dst.
+func decodePGByteaTextInto(dst, data []byte) ([]byte, []byte, error) {
+	start := len(dst)
+	if len(data) >= 2 && data[0] == '\\' && (data[1] == 'x' || data[1] == 'X') {
+		hexPart := data[2:]
+		if len(hexPart)%2 != 0 {
+			return dst, nil, fmt.Errorf("invalid hexadecimal data: odd number of digits")
+		}
+		decLen := hex.DecodedLen(len(hexPart))
+		if cap(dst)-start < decLen {
+			grown := make([]byte, start+decLen)
+			copy(grown, dst)
+			dst = grown
+		} else {
+			dst = dst[:start+decLen]
+		}
+		if _, err := hex.Decode(dst[start:], hexPart); err != nil {
+			return dst[:start], nil, fmt.Errorf("invalid hexadecimal data: %w", err)
+		}
+		return dst, dst[start:len(dst):len(dst)], nil
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			dst = append(dst, data[i])
+			continue
+		}
+		if i+1 >= len(data) {
+			return dst[:start], nil, fmt.Errorf("invalid bytea escape sequence at end of input")
+		}
+		if data[i+1] == '\\' {
+			dst = append(dst, '\\')
+			i++
+			continue
+		}
+		if i+3 < len(data) && isOctal(data[i+1]) && isOctal(data[i+2]) && isOctal(data[i+3]) {
+			v := (data[i+1]-'0')*64 + (data[i+2]-'0')*8 + (data[i+3] - '0')
+			dst = append(dst, v)
+			i += 3
+			continue
+		}
+		dst = append(dst, data[i])
+	}
+	return dst, dst[start:len(dst):len(dst)], nil
 }
 
 // decodePGByteaText decodes PostgreSQL bytea text input (hex `\x...` or escape/plain format).
@@ -1036,14 +1375,27 @@ func indexByte(b []byte, c byte) int {
 	return -1
 }
 
-// readCString extracts a NUL-terminated string from payload starting at off.
-func readCString(payload []byte, off int) (string, int, error) {
+// readCStringBytes extracts a NUL-terminated byte slice from payload starting
+// at off without allocating a string copy. The returned slice aliases payload.
+func readCStringBytes(payload []byte, off int) ([]byte, int, error) {
 	if off > len(payload) {
-		return "", off, &PGError{Code: SQLStateProtocolViolation, Message: "unexpected end of message"}
+		return nil, off, &PGError{Code: SQLStateProtocolViolation, Message: "unexpected end of message"}
 	}
 	idx := indexByte(payload[off:], 0)
 	if idx < 0 {
-		return "", off, &PGError{Code: SQLStateProtocolViolation, Message: "unterminated string in message"}
+		return nil, off, &PGError{Code: SQLStateProtocolViolation, Message: "unterminated string in message"}
 	}
-	return string(payload[off : off+idx]), off + idx + 1, nil
+	return payload[off : off+idx], off + idx + 1, nil
+}
+
+// readCString extracts a NUL-terminated string from payload starting at off.
+func readCString(payload []byte, off int) (string, int, error) {
+	b, next, err := readCStringBytes(payload, off)
+	if err != nil {
+		return "", off, err
+	}
+	if len(b) == 0 {
+		return "", next, nil
+	}
+	return string(b), next, nil
 }
