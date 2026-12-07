@@ -166,6 +166,7 @@ type s3ExpressSession struct {
 	secretAccessKey string
 	sessionToken    string
 	expiration      time.Time
+	refreshAt       time.Time
 	generation      uint64
 }
 
@@ -202,43 +203,51 @@ func (t *s3ExpressTransport) invalidateSession(gen uint64) {
 }
 
 func (t *s3ExpressTransport) getSession(ctx context.Context, failedGen uint64) (s3ExpressSession, error) {
-	t.mu.Lock()
-	now := t.nowUTC()
-	if t.hasSess && t.sess.generation > failedGen && now.Add(t.cfg.refreshBefore).Before(t.sess.expiration) {
-		sess := t.sess
-		t.mu.Unlock()
-		return sess, nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if call := t.inflight; call != nil {
-		t.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.sess, call.err
-		case <-ctx.Done():
-			return s3ExpressSession{}, ctx.Err()
+	for {
+		t.mu.Lock()
+		now := t.nowUTC()
+		if t.hasSess && t.sess.generation > failedGen && now.Before(t.sess.refreshAt) {
+			sess := t.sess
+			t.mu.Unlock()
+			return sess, nil
 		}
+		if call := t.inflight; call != nil {
+			t.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return call.sess, call.err
+			case <-ctx.Done():
+				return s3ExpressSession{}, ctx.Err()
+			}
+		}
+		call := &s3ExpressRefreshCall{done: make(chan struct{})}
+		t.inflight = call
+		t.mu.Unlock()
+
+		sess, err := t.createSession(ctx)
+
+		t.mu.Lock()
+		if err == nil {
+			t.generation++
+			sess.generation = t.generation
+			t.sess = sess
+			t.hasSess = true
+			call.sess = sess
+		} else {
+			call.err = err
+		}
+		t.inflight = nil
+		close(call.done)
+		t.mu.Unlock()
+
+		return call.sess, call.err
 	}
-	call := &s3ExpressRefreshCall{done: make(chan struct{})}
-	t.inflight = call
-	t.mu.Unlock()
-
-	sess, err := t.createSession(ctx)
-
-	t.mu.Lock()
-	if err == nil {
-		t.generation++
-		sess.generation = t.generation
-		t.sess = sess
-		t.hasSess = true
-		call.sess = sess
-	} else {
-		call.err = err
-	}
-	t.inflight = nil
-	close(call.done)
-	t.mu.Unlock()
-
-	return call.sess, call.err
 }
 
 type createSessionResultXML struct {
@@ -307,11 +316,24 @@ func (t *s3ExpressTransport) createSession(ctx context.Context) (s3ExpressSessio
 	if err != nil {
 		return s3ExpressSession{}, fmt.Errorf("objstore: parse S3Express CreateSession Expiration %q: %w", expStr, err)
 	}
+	now := t.nowUTC()
+	effectiveExp := exp.UTC()
+	if dateHdr := strings.TrimSpace(resp.Header.Get("Date")); dateHdr != "" {
+		if serverDate, dErr := http.ParseTime(dateHdr); dErr == nil {
+			effectiveExp = now.Add(exp.UTC().Sub(serverDate.UTC()))
+		}
+	}
+	ttl := effectiveExp.Sub(now)
+	refreshBefore := t.cfg.refreshBefore
+	if ttl > 0 && refreshBefore >= ttl {
+		refreshBefore = ttl / 2
+	}
 	return s3ExpressSession{
 		accessKeyID:     ak,
 		secretAccessKey: sk,
 		sessionToken:    st,
-		expiration:      exp.UTC(),
+		expiration:      effectiveExp,
+		refreshAt:       effectiveExp.Add(-refreshBefore),
 	}, nil
 }
 
