@@ -2337,8 +2337,10 @@ func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 }
 
 func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []uint32) []colDesc {
-	return c.describeSelectASTWithContext(ast, paramOIDs, false)
+	return c.describeSelectASTWithContext(ast, paramOIDs, false, nil, 0)
 }
+
+const maxDescribeStarDepth = 16
 
 func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	if c.srv.mgr == nil || table == "" {
@@ -2390,14 +2392,46 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 	return nil, false
 }
 
-func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uint32) []colDesc {
+func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, ctes map[string]*tdbsql.CTEDef, depth int) ([]colDesc, bool) {
+	if name == "" {
+		return nil, false
+	}
+	if depth < maxDescribeStarDepth {
+		if cte, ok := ctes[name]; ok && cte != nil && cte.Query != nil {
+			cols := c.describeSelectASTWithContext(cte.Query, paramOIDs, true, ctes, depth+1)
+			if len(cte.Columns) > 0 {
+				renamed := make([]colDesc, len(cols))
+				copy(renamed, cols)
+				for i := 0; i < len(cte.Columns) && i < len(renamed); i++ {
+					renamed[i].Name = cte.Columns[i]
+				}
+				cols = renamed
+			}
+			return cols, true
+		}
+	}
+	if starCols, ok := c.describeExtendedStarCols(name); ok {
+		return starCols, true
+	}
+	if depth < maxDescribeStarDepth && c.srv.mgr != nil {
+		if viewSel, ok, err := tdbsql.LookupViewSelect(context.Background(), c.srv.mgr, name); err == nil && ok && viewSel != nil {
+			return c.describeSelectASTWithContext(viewSel, nil, true, nil, depth+1), true
+		}
+	}
+	return nil, false
+}
+
+func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uint32, ctes map[string]*tdbsql.CTEDef, depth int) []colDesc {
 	if j == nil {
 		return nil
 	}
 	if j.Subquery != nil {
-		return c.describeSelectASTWithContext(j.Subquery, paramOIDs, true)
+		if depth >= maxDescribeStarDepth {
+			return nil
+		}
+		return c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, depth+1)
 	}
-	if jCols, ok := c.describeExtendedStarCols(j.Table); ok {
+	if jCols, ok := c.describeNamedStarCols(j.Table, paramOIDs, ctes, depth); ok {
 		return jCols
 	}
 	if j.Table != "" {
@@ -2417,13 +2451,13 @@ func describeUnnestStarCol(u *tdbsql.UnnestClause) colDesc {
 	return colDesc{Name: name, OID: OIDText}
 }
 
-func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdbsql.SelectStmt, paramOIDs []uint32) []colDesc {
+func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdbsql.SelectStmt, paramOIDs []uint32, ctes map[string]*tdbsql.CTEDef, depth int) []colDesc {
 	if s.Unnest != nil && !s.Unnest.AfterJoin {
 		cols = append(cols, describeUnnestStarCol(s.Unnest))
 	}
-	cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs)...)
+	cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs, ctes, depth)...)
 	for _, ej := range s.ExtraJoins {
-		cols = append(cols, c.describeJoinStarCols(ej, paramOIDs)...)
+		cols = append(cols, c.describeJoinStarCols(ej, paramOIDs, ctes, depth)...)
 	}
 	if s.Unnest != nil && s.Unnest.AfterJoin {
 		cols = append(cols, describeUnnestStarCol(s.Unnest))
@@ -2431,7 +2465,7 @@ func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdb
 	return cols
 }
 
-func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool) []colDesc {
+func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool, ctes map[string]*tdbsql.CTEDef, depth int) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ShowTablesStmt:
 		return []colDesc{
@@ -2452,6 +2486,18 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				{Name: "notes", OID: OIDText},
 			}
 		}
+		if len(s.With) > 0 {
+			nextCTEs := make(map[string]*tdbsql.CTEDef, len(ctes)+len(s.With))
+			for k, v := range ctes {
+				nextCTEs[k] = v
+			}
+			for _, cte := range s.With {
+				if cte != nil {
+					nextCTEs[cte.Name] = cte
+				}
+			}
+			ctes = nextCTEs
+		}
 		scope := c.buildSelectSchemaScope(s)
 		scope.paramOIDs = paramOIDs
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil
@@ -2459,14 +2505,16 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		for i, item := range s.Select {
 			if item.Star {
 				if s.From.Subquery != nil {
-					cols = append(cols, c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true)...)
-					cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs)
+					if depth < maxDescribeStarDepth {
+						cols = append(cols, c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, depth+1)...)
+					}
+					cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, depth)
 					continue
 				}
 				if extended {
-					if starCols, ok := c.describeExtendedStarCols(s.From.Name); ok {
+					if starCols, ok := c.describeNamedStarCols(s.From.Name, paramOIDs, ctes, depth); ok {
 						cols = append(cols, starCols...)
-						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs)
+						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, depth)
 						continue
 					}
 				}

@@ -265,4 +265,68 @@ func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
 		expectMsg(t, c, respCommandComplete)
 		expectMsg(t, c, respReadyForQuery)
 	})
+
+	t.Run("derived_table_cross_join_view_and_cte_star", func(t *testing.T) {
+		if res := c.simpleQuery(`CREATE VIEW v_join_star AS SELECT 2 AS b`); res.err != nil {
+			t.Fatalf("create view: %v", res.err)
+		}
+
+		c.writeParse("derived_join_view", `SELECT * FROM (SELECT 1 AS a) l CROSS JOIN v_join_star`, nil)
+		c.writeBind("", "derived_join_view", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 2 ||
+			cols[0].Name != "a" || cols[0].OID != OIDInt8 ||
+			cols[1].Name != "b" || cols[1].OID != OIDInt8 {
+			t.Fatalf("derived join view star RowDescription got %+v, want [(a, OIDInt8), (b, OIDInt8)]", cols)
+		}
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q %v (payload=%q)", typ, err, string(payload))
+		}
+		row := parseDataRow(payload)
+		if len(row) != 2 || string(row[0]) != "1" || string(row[1]) != "2" {
+			t.Fatalf("got %q, want [1 2]", row)
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+
+		c.writeParse("derived_join_cte", `WITH c(b) AS (SELECT 2) SELECT * FROM (SELECT 1 AS a) l CROSS JOIN c`, nil)
+		c.writeBind("", "derived_join_cte", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols = parseRowDescription(payload)
+		if len(cols) != 2 ||
+			cols[0].Name != "a" || cols[0].OID != OIDInt8 ||
+			cols[1].Name != "b" || cols[1].OID != OIDInt8 {
+			t.Fatalf("derived join cte star RowDescription got %+v, want [(a, OIDInt8), (b, OIDInt8)]", cols)
+		}
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q %v (payload=%q)", typ, err, string(payload))
+		}
+		row = parseDataRow(payload)
+		if len(row) != 2 || string(row[0]) != "1" || string(row[1]) != "2" {
+			t.Fatalf("got %q, want [1 2]", row)
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
 }
