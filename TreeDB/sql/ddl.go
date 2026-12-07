@@ -590,17 +590,23 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 
 	// Parse and validate WITH (...) options fail-closed.
 	var (
-		cfg             collections.EnginePresetConfig
-		columnFilter    []string
-		hasColumnFilter bool
-		vectorField     string
-		hasVectorField  bool
-		vectorDim       int
-		hasVectorDim    bool
-		vectorMetric    collections.VectorMetric
-		hasVectorMetric bool
-		vectorQuantized []collections.QuantizedVectorIndexDefinition
-		hasVectorQuant  bool
+		cfg                     collections.EnginePresetConfig
+		columnFilter            []string
+		hasColumnFilter         bool
+		vectorField             string
+		hasVectorField          bool
+		vectorDim               int
+		hasVectorDim            bool
+		vectorMetric            collections.VectorMetric
+		hasVectorMetric         bool
+		vectorQuantized         []collections.QuantizedVectorIndexDefinition
+		hasVectorQuant          bool
+		vectorM                 int
+		hasVectorM              bool
+		vectorEfConstruction    int
+		hasVectorEfConstruction bool
+		vectorEfSearch          int
+		hasVectorEfSearch       bool
 	)
 	for _, opt := range stmt.Options {
 		switch opt.Key {
@@ -693,6 +699,45 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 			}
 			vectorQuantized = qDefs
 			hasVectorQuant = true
+		case "m":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			mVal, err := parseDDLPositiveInt(opt.Key, opt.Value)
+			if err != nil {
+				return err
+			}
+			vectorM = mVal
+			hasVectorM = true
+		case "ef_construction":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			efVal, err := parseDDLPositiveInt(opt.Key, opt.Value)
+			if err != nil {
+				return err
+			}
+			vectorEfConstruction = efVal
+			hasVectorEfConstruction = true
+		case "ef_search":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			efVal, err := parseDDLPositiveInt(opt.Key, opt.Value)
+			if err != nil {
+				return err
+			}
+			vectorEfSearch = efVal
+			hasVectorEfSearch = true
 		default:
 			return fmt.Errorf("treedb/sql: unsupported CREATE TABLE option %q", opt.Key)
 		}
@@ -979,7 +1024,7 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		} else if hasColumnFilter {
 			return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
 		}
-		if hasVectorMetric || hasVectorField || hasVectorQuant {
+		if hasVectorMetric || hasVectorField || hasVectorQuant || hasVectorM || hasVectorEfConstruction || hasVectorEfSearch {
 			if hasVectorDim {
 				usedVectorDim = true
 			}
@@ -1028,6 +1073,9 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 				Field:            fieldName,
 				Dimensions:       dim,
 				Metric:           metric,
+				M:                vectorM,
+				EfConstruction:   vectorEfConstruction,
+				EfSearch:         vectorEfSearch,
 				QuantizedIndexes: vectorQuantized,
 			}
 			if len(vecDef.QuantizedIndexes) > 0 {

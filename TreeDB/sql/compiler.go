@@ -884,9 +884,18 @@ func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error)
 			return nil, fmt.Errorf("%w: conflicting VECTOR_DISTANCE calls are not supported in a single query", ErrUnsupportedSQL)
 		}
 	} else {
+		var efSearch int
+		if c.sessionLookup != nil {
+			if raw, ok := c.sessionLookup("hnsw.ef_search"); ok {
+				if v, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && v > 0 {
+					efSearch = v
+				}
+			}
+		}
 		c.vectorSearch = &query.VectorSearchSpec{
 			IndexName: idxDef.Name,
 			Query:     vec,
+			EfSearch:  efSearch,
 		}
 		c.vectorMetric = metric
 	}
