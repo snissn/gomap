@@ -6599,7 +6599,7 @@ func parseMoneyCents(s string) (neg bool, mag uint64, ok bool) {
 		}
 		mag = mag*10 + d
 	}
-	if mag > math.MaxUint64/100 {
+	if mag > (1<<63)/100 {
 		return false, 0, false
 	}
 	mag *= 100

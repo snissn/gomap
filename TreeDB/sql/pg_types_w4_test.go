@@ -49,6 +49,11 @@ func TestPGW4CastTargets(t *testing.T) {
 		{`'3d'::interval`, "3d"},
 		{`'5'::interval`, "5"},
 		{`inet '192.168.1.5'`, "192.168.1.5"},
+		{`money '$5'`, "$5.00"},
+		{`cidr '10.0.0.0/8'`, "10.0.0.0/8"},
+		{`regclass 'my_tbl'`, "my_tbl"},
+		{`'12:34:56+02'::time with time zone`, "12:34:56+02"},
+		{`'12:34:56'::time(3) with time zone`, "12:34:56+00"},
 		{`'16384'::regclass`, "16384"},
 		{`23::regtype`, "23"},
 	}
@@ -75,7 +80,7 @@ func TestPGW4CastTargets(t *testing.T) {
 		`'10.1.2.3/16'::cidr`, `'1.2.3.4/99'::cidr`,
 		`'25:00:00'::timetz`, `'24:00:00.5'::timetz`, `'12:34:60'::timetz`, `'12:61:00'::timetz`, `'12:00:00+16:00'::timetz`,
 		`'noon'::timetz`, `'12'::timetz`,
-		`'abc'::money`, `''::money`, `'1.2.3'::money`, `'(-5)'::money`, `'(+5)'::money`, `'-$-5'::money`, `'+$-5'::money`, `'12.3,4'::money`, `',,,1,,,'::money`, `'92233720368547758.08'::money`,
+		`'abc'::money`, `''::money`, `'1.2.3'::money`, `'(-5)'::money`, `'(+5)'::money`, `'-$-5'::money`, `'+$-5'::money`, `'12.3,4'::money`, `',,,1,,,'::money`, `'92233720368547758.08'::money`, `'184467440737095516.99'::money`, `'-184467440737095516.99'::money`, `'184467440737095516.155'::money`, `'12:00'::timetz(7)`,
 		`''::interval`, `'   '::interval`, `'ago'::interval`, `'1 day;'::interval`, `'1 banana'::interval`, `'123abc'::interval`, `'1:2:3:4'::interval`, `'1.2.3'::interval`,
 		`''::regclass`, `'   '::regtype`, `'"unterminated'::regproc`, `'99999999999'::regclass`, `'-1'::regclass`, `'+1'::regtype`, `'""'::regclass`, `'foo bar'::regclass`, `'func(a'::regproc`, `'public.'::regclass`,
 	}
@@ -135,6 +140,10 @@ func TestPGW4DDLColumnTypes(t *testing.T) {
 	var n any = "x"
 	if err := db.QueryRowContext(ctx, `SELECT ip FROM pg_w4_types WHERE id = 2`).Scan(&n); err != nil || n != nil {
 		t.Errorf("null readback = %v, %v", n, err)
+	}
+	var cm, cz, ci string
+	if err := db.QueryRowContext(ctx, `SELECT CAST(cash AS TEXT), CAST(tz AS TIMETZ), CAST(ip AS INET) FROM pg_w4_types WHERE id = 1`).Scan(&cm, &cz, &ci); err != nil || cm != "$9.99" || cz != "12:00:00+01" || ci != "10.0.0.1" {
+		t.Errorf("table scan casts = %q %q %q, %v", cm, cz, ci, err)
 	}
 	var cast string
 	if err := db.QueryRowContext(ctx, `SELECT CAST(ip AS TEXT) FROM pg_w4_types WHERE id = 1`).Scan(&cast); err != nil || !strings.Contains(cast, "10.0.0.1") {
