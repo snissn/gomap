@@ -110,9 +110,14 @@ def resolve_pg_paths(pg_prefix: str | None, pg_bindir: str | None) -> tuple[str 
     sharedir = None
     if pg_prefix:
         prefix = Path(pg_prefix).resolve()
-        if bindir is None and (prefix / "bin").is_dir():
-            bindir = str(prefix / "bin")
-        if (prefix / "share" / "postgresql").is_dir():
+        if bindir is None:
+            if (prefix / "usr" / "lib" / "postgresql" / "17" / "bin").is_dir():
+                bindir = str(prefix / "usr" / "lib" / "postgresql" / "17" / "bin")
+            elif (prefix / "bin").is_dir():
+                bindir = str(prefix / "bin")
+        if (prefix / "usr" / "share" / "postgresql" / "17").is_dir():
+            sharedir = str(prefix / "usr" / "share" / "postgresql" / "17")
+        elif (prefix / "share" / "postgresql").is_dir():
             sharedir = str(prefix / "share" / "postgresql")
         elif (prefix / "share").is_dir():
             sharedir = str(prefix / "share")
@@ -136,16 +141,18 @@ def run_pg_benchmarks(
     rows: int,
     vec_rows: int,
 ) -> tuple[dict, dict]:
+    log_tmp = tempfile.TemporaryDirectory(prefix="treedb-pg17-logs-", dir=work_dir)
     cluster_args = SimpleNamespace(
         pg_bindir=pg_bindir,
         pg_sharedir=pg_sharedir,
         work_dir=work_dir,
+        output=Path(log_tmp.name),
     )
     num_depts = 50
     depts = [f"dept_{i:02d}" for i in range(num_depts)]
     want_groups = min(rows, num_depts)
 
-    with Cluster(cluster_args, "multi-engine-pg17") as cluster:
+    with log_tmp, Cluster(cluster_args, "multi-engine-pg17") as cluster:
         with cluster.connection() as conn:
             conn.query("SET statement_timeout = 0")
             pg_version = conn.scalar("SHOW server_version").decode(errors="replace")
