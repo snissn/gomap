@@ -442,7 +442,7 @@ to **`431.2k`**, **10.36x**), and concurrent `_id` `updateOne` (`131.0k–151.6k
 `2.57x–2.90x` vs. MongoDB `w:1,j:true`). On the no-op `ping` control (`idx=0`,
 `64` clients), TreeDB `driver-command-raw` reaches **`912.6k–955.9k ops/s`**
 (**3.84x–4.44x** MongoDB). On the `250k` `0..2`-index Reader/Writer Scaling
-fixture, TreeDB scales monotonically across all 4 specs to **`78.2k–102.3k`**
+fixture, TreeDB scales across all 4 specs to **`78.2k–102.3k`**
 `updateOne`/sec in `relaxed` (`w32`), **`90.5k–113.3k`** in `fast` (`w32`), and
 **`5,207–6,254`** in `durable` (`w16`, **3.58x–4.22x** MongoDB `w1_j`). On the
 `250k` `no_wal_fast` `InsertMany` producer scaling sweep (`p=1..16`), TreeDB

@@ -7,7 +7,7 @@ This refresh validates the complete Sprint 31 Deep-Bench Sweep (`#6391` / `#6396
 - **`#6385` / `#6406`**: Unblocked `TreeDB Native (Template V1)` across `command_wal_durable` (present and green across all `durable` full-workload `idx=0, 1, 2`, `idx=4, 8` load-only, `load_scaling`, and `reader_writer_scaling` charts).
 - **`#6392` / `#6398`**: Fixed `driver-command-raw` `Ping` `c=32/64` scaling (sustaining **912k–956k ops/s** at `c=64`, **4.0x–4.4x** MongoDB).
 - **`#6393` / `#6442`**: Fixed `no_wal_fast` `template-v1` and `JSON` bulk insert scaling (`json` scaling to **3.76M docs/s** at `idx=0` / **1.68M docs/s** at `idx=1`; `template-v1` scaling to **1.89M docs/s** at `idx=0` / **1.51M docs/s** at `idx=1`).
-- **`#6394` / `#6443`**: Fixed `ID Update One` (`w=1..32`) scaling across all 3 durabilities (`relaxed` **102k**, `fast` **113k**, `durable` `w=16` **6.25k** on the `250k` RW scaling fixture; up to **198.6k** `w32` on the `1MM` full sweep).
+- **`#6394` / `#6443`**: Fixed `ID Update One` (`w=1..32`) scaling across all 3 durabilities (`relaxed` up to **102.3k**, `fast` up to **113.3k**, `durable` `w=16` up to **6.25k** on the `250k` RW scaling fixture; up to **198.6k** `w32` on the `1MM` full sweep).
 - **`#6395`**: Resolved duplicate Reader/Writer Scaling chart labels.
 - **`#6489`**: Fixed `template-v1` `TD1T` deduplication & admission accounting on multi-producer `native-wire-tcp` bulk loads.
 - **`#6665` (`2ac34f512`)**: Fixed P0 `zstd.ErrWindowSizeExceeded` (`COWZSTDWindowCap` + `ResetContentSize`) on streaming Zstd value-log/leaf-log frames after `#6419` default-on compression.
@@ -127,9 +127,9 @@ Measured via `scripts/mongo_gateway_compare.sh` with `1,000,000` documents, batc
 - **Concurrent indexed `age` range `limit=10` (`r32`)**: TreeDB `driver-command-raw` hits **237.3k–298.6k ops/s** (**5.48x–7.16x** MongoDB `41.5k–43.3k`); native-wire hits **410.6k–431.2k ops/s** (**9.49x–10.36x** MongoDB).
 - **Concurrent `_id` `updateOne` (`1MM` full sweep)**: `relaxed` `w32` hits **131.0k–151.6k ops/s** (**2.25x–2.64x** MongoDB `57.4k–59.1k`); `fast` `w32` hits **144.1k–176.4k ops/s** (`raw`) and **198.6k ops/s** (`template-v1`, **3.31x** MongoDB); `durable` `w16` hits **6,010–6,981 ops/s** (**2.57x–2.90x** MongoDB `w1_j` `2,336–2,773`).
 - **Reader/Writer Scaling (`250k` docs, `idx=0, 1, 2`)**:
-  - `relaxed` `w=1..32`: smooth monotonic scaling across all 4 TreeDB specs from **25.7k–37.4k** (`w=1`) to **78.2k–102.3k ops/s** (`w=32`, **1.42x–1.90x** MongoDB `53.7k–55.0k`).
-  - `fast` `w=1..32`: smooth monotonic scaling from **29.9k–41.5k** (`w=1`) to **90.5k–113.3k ops/s** (`w=32`, **1.64x–2.11x** MongoDB `53.6k–55.3k`), strictly faster than `relaxed` at every point.
-  - `durable` `w=1..16`: smooth monotonic scaling across all 4 TreeDB specs (including `template-v1`) from **401–559** (`w=1`) to **5,207–6,254 ops/s** (`w=16`, **3.58x–4.22x** MongoDB `w1_j` `1,454–1,593`).
+  - `relaxed` `w=1..32`: strong overall scaling across all 4 TreeDB specs from **25.7k–37.4k** (`w=1`) to **78.2k–102.3k ops/s** (`w=32`, **1.42x–1.90x** MongoDB `53.7k–55.0k`; `driver-command-raw` shows a minor plateau at `w=4 → w=8` before climbing to peak at `w=32`).
+  - `fast` `w=1..32`: scales from **29.9k–41.5k** (`w=1`) to **90.5k–113.3k ops/s** (`w=32`, **1.64x–2.11x** MongoDB `53.6k–55.3k`; `driver-command-raw` has a mild `w=4 → w=8` dip from `73.4k–75.3k` to `70.6k–71.4k` before climbing to `113.3k` at `w=32`), strictly faster than `relaxed` at every point.
+  - `durable` `w=1..16`: monotonic scaling across all 4 TreeDB specs (including `template-v1`) from **401–559** (`w=1`) to **5,207–6,254 ops/s** (`w=16`, **3.58x–4.22x** MongoDB `w1_j` `1,454–1,593`).
 - **Load Scaling (`250k` docs, `p=1..16`, `no_wal_fast`)**: `json` scales **1.60M -> 3.76M** (`idx=0`) and **527k -> 1.68M** (`idx=1`); `bson` scales **895k -> 3.21M** (`idx=0`) and **710k -> 2.62M** (`idx=1`); `template-v1` scales **759k -> 1.89M** (`idx=0`) and **578k -> 1.51M** (`idx=1`) vs. MongoDB `1.60M` (`idx=0`) and `718k` (`idx=1`).
 - **No-op `ping` Control (`idx=0`, `c=64`)**: `driver-command-raw` sustains **912.6k–955.9k ops/s** (**3.84x–4.44x** MongoDB `215.5k–239.8k`); `native-wire-tcp` peaks at **1.28M–1.33M ops/s** at `c=16`.
 
