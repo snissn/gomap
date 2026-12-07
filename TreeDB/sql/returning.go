@@ -857,6 +857,25 @@ func applyUpdateIncToQueryValue(cur query.Value, op compiledUpdateOp) query.Valu
 	}
 }
 
+func returningQueryValueToJSONAny(v query.Value) any {
+	switch v.Kind {
+	case query.KindObject:
+		m := make(map[string]any, len(v.Elems)/2)
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			m[v.Elems[i].AsString()] = returningQueryValueToJSONAny(v.Elems[i+1])
+		}
+		return m
+	case query.KindArray:
+		out := make([]any, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = returningQueryValueToJSONAny(e)
+		}
+		return out
+	default:
+		return queryValueToGo(v)
+	}
+}
+
 func preflightUpdateReturningBudget(
 	ctx context.Context,
 	col *collections.Collection,
@@ -884,6 +903,7 @@ func preflightUpdateReturningBudget(
 	// Apply SET/INC/UNSET updates (both top-level and nested JSON/object paths)
 	// to staged rows so post-update values, sizes, and branch choices are
 	// reflected in preflight projection and budget before committing.
+	docSlot, hasDoc := pre.colIndex["_doc"]
 	for _, row := range pre.rows {
 		for _, op := range ops {
 			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
@@ -894,6 +914,40 @@ func preflightUpdateReturningBudget(
 				rootCol := op.Path[:dot]
 				if slot, ok := pre.colIndex[rootCol]; ok && slot >= 0 && slot < len(row) {
 					row[slot] = applyNestedUpdateOpToQueryValue(row[slot], strings.Split(op.Path[dot+1:], "."), op)
+				}
+			}
+		}
+		if hasDoc && docSlot >= 0 && docSlot < len(row) && len(ops) > 0 {
+			origKind := row[docSlot].Kind
+			var updatedDoc query.Value
+			if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
+				dec := json.NewDecoder(bytes.NewReader(row[docSlot].Bytes))
+				dec.UseNumber()
+				if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil && decoded.Kind == query.KindObject {
+					updatedDoc = decoded
+				}
+			}
+			if updatedDoc.Kind != query.KindObject {
+				elems := make([]query.Value, 0, len(pre.columns)*2)
+				for ci, cn := range pre.columns {
+					if ci == docSlot || (cn == "_id" && pre.isHidden(ci)) {
+						continue
+					}
+					elems = append(elems, query.StringValue(cn), row[ci])
+				}
+				updatedDoc = query.ObjectValue(elems)
+			} else {
+				for _, op := range ops {
+					updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
+				}
+			}
+			if origKind == query.KindObject {
+				row[docSlot] = updatedDoc
+			} else if rawDoc, mErr := json.Marshal(returningQueryValueToJSONAny(updatedDoc)); mErr == nil {
+				if origKind == query.KindString {
+					row[docSlot] = query.StringValue(string(rawDoc))
+				} else {
+					row[docSlot] = query.BytesValue(rawDoc)
 				}
 			}
 		}

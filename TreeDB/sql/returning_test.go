@@ -616,3 +616,30 @@ func TestDMLUpdateReturningPreflightAppliesNestedJSON(t *testing.T) {
 		t.Fatalf("j.nested was mutated to %d despite preflight RETURNING error (want 0)", nested)
 	}
 }
+
+func TestDMLUpdateReturningPreflightRebuildsVirtualDoc(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE vdoc_upd (id INT PRIMARY KEY, v TEXT NOT NULL) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE vdoc_upd: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO vdoc_upd (id, v) VALUES (1, 'old')"); err != nil {
+		t.Fatalf("INSERT vdoc_upd: %v", err)
+	}
+	// Updating v = 'changed' causes CAST(_doc AS TEXT) LIKE '%changed%' to trigger
+	// the invalid regex branch '['; preflight must rebuild _doc and abort before mutating v.
+	if _, err := db.QueryContext(ctx,
+		"UPDATE vdoc_upd SET v = 'changed' WHERE id = 1 RETURNING REGEXP_REPLACE('abc', CASE WHEN CAST(_doc AS TEXT) LIKE '%changed%' THEN '[' ELSE 'a' END, 'x')",
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING referencing updated _doc")
+	}
+	var gotV string
+	if err := db.QueryRowContext(ctx, "SELECT v FROM vdoc_upd WHERE id = 1").Scan(&gotV); err != nil {
+		t.Fatalf("SELECT v: %v", err)
+	}
+	if gotV != "old" {
+		t.Fatalf("v was mutated to %q despite preflight RETURNING error on _doc (want %q)", gotV, "old")
+	}
+}
