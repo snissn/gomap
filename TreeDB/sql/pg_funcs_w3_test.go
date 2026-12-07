@@ -377,9 +377,9 @@ func TestPGWave3_ToCharToDateToTimestampToNumber(t *testing.T) {
 	}
 
 	// Invalid calendar date in to_date -> error
-	var s string
+	var s any
 	if err := db.QueryRow(`SELECT to_date('2024-02-30', 'YYYY-MM-DD')`).Scan(&s); err == nil {
-		t.Fatalf("expected error for invalid date 2024-02-30")
+		t.Fatalf("expected error for invalid date 2024-02-30, got %v", s)
 	}
 
 	// to_number
@@ -598,8 +598,9 @@ func TestPGWave3_CodexRound1Regressions(t *testing.T) {
 	}
 
 	// 3. regexp_matches: report an error instead of silently truncating >100,000 global matches (#4820322626).
-	if err := db.QueryRow(`SELECT regexp_matches(repeat('a', 100001), 'a', 'g')`).Scan(&mGot); err == nil {
-		t.Fatalf("expected error when regexp_matches exceeds max match count, got %q", mGot)
+	var mOver any
+	if err := db.QueryRow(`SELECT regexp_matches(repeat('a', 100001), 'a', 'g')`).Scan(&mOver); err == nil {
+		t.Fatalf("expected error when regexp_matches exceeds max match count, got %v", mOver)
 	}
 
 	// 4. jsonb_set & jsonb_insert: reject malformed trailing data after JSON value (#4820322632).
@@ -609,9 +610,9 @@ func TestPGWave3_CodexRound1Regressions(t *testing.T) {
 		`SELECT jsonb_insert('{} garbage', '{a}', '1')`,
 		`SELECT jsonb_insert('{"a":1}', '{b}', '2 trailing')`,
 	} {
-		var out string
+		var out any
 		if err := db.QueryRow(bad).Scan(&out); err == nil {
-			t.Fatalf("%s: expected error for trailing malformed JSON suffix, got %q", bad, out)
+			t.Fatalf("%s: expected error for trailing malformed JSON suffix, got %v", bad, out)
 		}
 	}
 }
@@ -913,13 +914,14 @@ func TestPGWave3_CodexRound6Regressions(t *testing.T) {
 	}
 
 	// 2. FX mode enforces exact separator/whitespace matching in to_timestamp and to_date (#4820747213).
+	var dtAny any
+	if err := db.QueryRow(`SELECT to_timestamp('2000    JUN', 'FXYYYY MON')`).Scan(&dtAny); err == nil {
+		t.Fatalf("expected error for extra whitespace under FX mode, got %v", dtAny)
+	}
+	if err := db.QueryRow(`SELECT to_date('2024//02/03', 'FXYYYY-MM-DD')`).Scan(&dtAny); err == nil {
+		t.Fatalf("expected error for extra separator under FX mode, got %v", dtAny)
+	}
 	var dtOut string
-	if err := db.QueryRow(`SELECT to_timestamp('2000    JUN', 'FXYYYY MON')`).Scan(&dtOut); err == nil {
-		t.Fatalf("expected error for extra whitespace under FX mode, got %q", dtOut)
-	}
-	if err := db.QueryRow(`SELECT to_date('2024//02/03', 'FXYYYY-MM-DD')`).Scan(&dtOut); err == nil {
-		t.Fatalf("expected error for extra separator under FX mode, got %q", dtOut)
-	}
 	if err := db.QueryRow(`SELECT to_timestamp('2000 JUN', 'FXYYYY MON')`).Scan(&dtOut); err != nil || dtOut != "2000-06-01 00:00:00" {
 		t.Fatalf("to_timestamp('2000 JUN', 'FXYYYY MON') = (%q, %v), want 2000-06-01 00:00:00", dtOut, err)
 	}
@@ -1350,7 +1352,7 @@ func TestPGWave3_CodexRound14Regressions(t *testing.T) {
 		`SELECT to_number('', '999')`,
 		`SELECT to_number('   ', '999.99')`,
 	} {
-		var f float64
+		var f any
 		if err := db.QueryRow(badSQL).Scan(&f); err == nil {
 			t.Fatalf("%s: expected error when no digits consumed, got %v", badSQL, f)
 		}
@@ -1896,6 +1898,14 @@ func TestPGWave3_CodexRound27Regressions(t *testing.T) {
 	if lit != `E'a\\b''c'` {
 		t.Fatalf("format('%%L', backslash) = %q, want %q", lit, `E'a\\b''c'`)
 	}
+	// CodeRabbit #4827211668: verify TreeDB SQL parser round-trips E'...' escape literals.
+	var roundTrip string
+	if err := db.QueryRow("SELECT " + lit).Scan(&roundTrip); err != nil {
+		t.Fatalf("SELECT %s round-trip err: %v", lit, err)
+	}
+	if roundTrip != `a\b'c` {
+		t.Fatalf("SELECT %s = %q, want %q", lit, roundTrip, `a\b'c`)
+	}
 
 	// 5. CodeRabbit #4825099849: preserve exact integers > 2^53 in to_number.
 	var i64 int64
@@ -1918,6 +1928,11 @@ func TestPGWave3_CodexRound27Regressions(t *testing.T) {
 		}
 	}
 	deep70 := strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70)
+	// CodeRabbit #4827211690: shallower-path control confirms operands parse cleanly on their own.
+	var shallowOut string
+	if err := db.QueryRow(`SELECT jsonb_set($1, '{a}', $2)`, deep70, deep70).Scan(&shallowOut); err != nil {
+		t.Fatalf("expected shallower-path jsonb_set to succeed (combined depth 71 <= 128), got err: %v", err)
+	}
 	var deepOut any
 	if err := db.QueryRow(`SELECT jsonb_set($1, $2, $3)`, deep70, "{"+strings.Repeat("a,", 69)+"a}", deep70).Scan(&deepOut); err == nil {
 		t.Fatalf("expected depth-exceeded error for combined jsonb depth > 128, got %v", deepOut)
@@ -2067,8 +2082,8 @@ func TestPGWave3_CodexRound30Regressions(t *testing.T) {
 	}{
 		{"asc_max_int64_near_upper", 1.0, -1e20, 2.0, math.MaxInt64, math.MaxInt64},
 		{"desc_max_int64_near_lower", -1.0, 1e20, -2.0, math.MaxInt64, math.MaxInt64},
-		{"asc_max_int64_midpoint", 0.0, -1e20, 1e20, math.MaxInt64, (math.MaxInt64 / 2) + 2},
-		{"desc_max_int64_midpoint", 0.0, 1e20, -1e20, math.MaxInt64, (math.MaxInt64 / 2) + 2},
+		{"asc_max_int64_midpoint", 0.0, -1e20, 1e20, math.MaxInt64, (math.MaxInt64 / 2) + 1},
+		{"desc_max_int64_midpoint", 0.0, 1e20, -1e20, math.MaxInt64, (math.MaxInt64 / 2) + 1},
 		{"asc_max_int64_near_lower", -1e20 + 1.0, -1e20, 2.0, math.MaxInt64, 1},
 		{"desc_max_int64_near_upper", 1e20 - 1.0, 1e20, -2.0, math.MaxInt64, 1},
 	}
@@ -2580,8 +2595,9 @@ func TestPGWave3_CodexRound39Regressions(t *testing.T) {
 		want  string
 	}{
 		{`SELECT to_char(12, 'FM999PL')`, "12+"},
-		{`SELECT to_char(-12, 'FM999PL')`, "12"},
-		{`SELECT to_char(-12, '999PL')`, " 12 "},
+		{`SELECT to_char(-12, 'FM999PL')`, "-12"},
+		{`SELECT to_char(-12, '999PL')`, " -12 "},
+		{`SELECT to_char(12, '999PL')`, " 12+"},
 		{`SELECT to_char(-12, 'FM999SG')`, "12-"},
 		{`SELECT to_char(12, 'FM999SG')`, "12+"},
 		{`SELECT to_char(12, 'SG999')`, "+ 12"},
@@ -2613,6 +2629,86 @@ func TestPGWave3_CodexRound39Regressions(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+}
+
+func TestPGWave3_CodexRound40Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4827308858: FF1-FF6 fractional seconds in to_char and to_timestamp.
+	ffCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_char('2024-01-02 03:04:05.123456', 'HH24:MI:SS.FF3')`, "03:04:05.123"},
+		{`SELECT to_char('2024-01-02 03:04:05.123456', 'HH24:MI:SS.FF6')`, "03:04:05.123456"},
+		{`SELECT to_char('2024-01-02 03:04:05.123456', 'HH24:MI:SS."FF3"')`, "03:04:05.FF3"},
+		{`SELECT to_timestamp('2024-01-02 03:04:05.123', 'YYYY-MM-DD HH24:MI:SS.FF3')`, "2024-01-02 03:04:05.123"},
+	}
+	for _, tc := range ffCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// 2. CodeRabbit #4827211510: reject timezone offset seconds >= 60.
+	var valid bool
+	if err := db.QueryRow(`SELECT pg_input_is_valid('2024-01-01T00:00:00+01:00:60', 'timestamptz')`).Scan(&valid); err != nil || valid {
+		t.Fatalf("pg_input_is_valid(+01:00:60) = (%v, %v), want (false, nil)", valid, err)
+	}
+	if err := db.QueryRow(`SELECT pg_input_is_valid('2024-01-01T00:00:00+01:00:59', 'timestamptz')`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("pg_input_is_valid(+01:00:59) = (%v, %v), want (true, nil)", valid, err)
+	}
+
+	// 3. CodeRabbit #4827211527: exact width_bucket precision for count > 2^53.
+	var wb int64
+	if err := db.QueryRow(`SELECT width_bucket(0.5, 0.0, 1.0, 9007199254740995)`).Scan(&wb); err != nil || wb != 4503599627370498 {
+		t.Fatalf("width_bucket(0.5, 0, 1, 9007199254740995) = (%d, %v), want (4503599627370498, nil)", wb, err)
+	}
+
+	// 4. CodeRabbit #4827211552: to_char(0, 'FM9.99') -> '0.' while to_char(-0.1, 'FM9.99') -> '-.1'.
+	var zeroFmt string
+	if err := db.QueryRow(`SELECT to_char(0, 'FM9.99')`).Scan(&zeroFmt); err != nil || zeroFmt != "0." {
+		t.Fatalf("to_char(0, 'FM9.99') = (%q, %v), want ('0.', nil)", zeroFmt, err)
+	}
+
+	// 5. CodeRabbit #4827211569: reject mixed ISO/Gregorian MM/DD with IYYY.
+	var badAny any
+	if err := db.QueryRow(`SELECT to_date('2024-12-31', 'IYYY-MM-DD')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for mixed IYYY-MM-DD, got %v", badAny)
+	}
+
+	// 6. CodeRabbit #4827211596 & #4827211615: exact integer preservation after V scaling + no int64 wrap on +1.
+	var exactV int64
+	if err := db.QueryRow(`SELECT to_number('900719925474099300', '9999999999999999V99')`).Scan(&exactV); err != nil || exactV != 9007199254740993 {
+		t.Fatalf("to_number V-scaled exact int64 = (%d, %v), want (9007199254740993, nil)", exactV, err)
+	}
+	var overSum uint64
+	if err := db.QueryRow(`SELECT to_number('9223372036854775807', '9999999999999999999') + 1`).Scan(&overSum); err != nil || overSum != 9223372036854775808 {
+		t.Fatalf("MaxInt64 + 1 = (%d, %v), want (9223372036854775808, nil)", overSum, err)
+	}
+	if err := db.QueryRow(`SELECT -9223372036854775807 - 2`).Scan(&badAny); err == nil {
+		t.Fatalf("expected overflow error for MinInt64 - 1, got %v", badAny)
+	}
+
+	// 7. CodeRabbit #4827211635: reject empty unquoted path element after comma.
+	if err := db.QueryRow(`SELECT jsonb_set('{"a":{"":1}}', '{a, }', '2')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for '{a, }', got %v", badAny)
+	}
+
+	// 8. CodeRabbit #4827211703: deterministic ordered CTE column discovery for positional alias d(a).
+	for iter := 0; iter < 10; iter++ {
+		var x int64
+		if err := db.QueryRow(`SELECT x FROM generate_series(20, 20) o(x) WHERE EXISTS (WITH c AS (SELECT 10 AS x, 20 AS z) SELECT 1 FROM (SELECT * FROM c) d(a) WHERE x = z)`).Scan(&x); err != nil || x != 20 {
+			t.Fatalf("iter %d: ordered CTE alias correlation = (%d, %v), want (20, nil)", iter, x, err)
 		}
 	}
 }

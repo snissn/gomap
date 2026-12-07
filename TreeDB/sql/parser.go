@@ -2118,7 +2118,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return &LiteralExpr{Val: query.Float64Value(f)}, nil
 
 	case TokString:
-		s := unescapeSQLQuote(p.cur.Raw, '\'')
+		s := decodeSQLStringToken(p.cur)
 		p.advance()
 		return &LiteralExpr{Val: query.StringValue(s)}, nil
 
@@ -2498,12 +2498,48 @@ func (p *parser) tryParseTypedStringLiteral() (Expr, bool) {
 		p.lex, p.cur, p.peek, p.hasPeek = savedLex, savedCur, savedPeek, savedHasPeek
 		return nil, false
 	}
-	s := unescapeSQLQuote(p.cur.Raw, '\'')
+	s := decodeSQLStringToken(p.cur)
 	p.advance()
 	return &CastExpr{
 		Expr:       &LiteralExpr{Val: query.StringValue(s)},
 		TargetType: typeName,
 	}, true
+}
+
+func decodeSQLStringToken(tok Token) string {
+	if tok.Quote != 'E' {
+		return unescapeSQLQuote(tok.Raw, '\'')
+	}
+	raw := tok.Raw
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\'' && i+1 < len(raw) && raw[i+1] == '\'' {
+			b.WriteByte('\'')
+			i++
+			continue
+		}
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i++
+			switch raw[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			default:
+				b.WriteByte(raw[i])
+			}
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
 }
 
 // parseCastTypeName parses a PostgreSQL cast target type name including

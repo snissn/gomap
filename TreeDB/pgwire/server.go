@@ -2366,15 +2366,20 @@ func applyColumnAliases(cols []colDesc, colAliases []string) []colDesc {
 }
 
 func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaOIDMap)
+	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil)
 }
 
 func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap)
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil)
 }
 
-func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32) *selectSchemaScope {
+func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool) *selectSchemaScope {
 	lookupOIDs := func(name string) map[string]uint32 {
+		if ctes != nil {
+			if cols, ok := ctes[name]; ok {
+				return colDescOIDMap(cols)
+			}
+		}
 		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
 			return m
 		}
@@ -2397,6 +2402,9 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			scope.primaryTable = strings.ToLower(s.From.TableFunc.Name)
 		}
 		scope.primaryOIDs = colDescOIDMap(describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
+	} else if s.From.Subquery != nil {
+		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)
+		scope.primaryOIDs = colDescOIDMap(subCols)
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -2409,6 +2417,9 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 				scope.joinTable = strings.ToLower(s.Join.TableFunc.Name)
 			}
 			scope.joinOIDs = colDescOIDMap(describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
+		} else if s.Join.Subquery != nil {
+			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews), s.Join.ColumnAliases)
+			scope.joinOIDs = colDescOIDMap(subCols)
 		} else {
 			scope.joinOIDs = lookupOIDs(s.Join.Table)
 		}
@@ -2426,6 +2437,9 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 				entry.table = strings.ToLower(ej.TableFunc.Name)
 			}
 			entry.oids = colDescOIDMap(describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
+		} else if ej.Subquery != nil {
+			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews), ej.ColumnAliases)
+			entry.oids = colDescOIDMap(subCols)
 		} else {
 			entry.oids = lookupOIDs(ej.Table)
 		}
@@ -2684,7 +2698,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			}
 			ctes = nextCTEs
 		}
-		scope := c.buildSelectSchemaScope(s)
+		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews)
 		scope.paramOIDs = paramOIDs
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil
 		if !extended {
@@ -3292,7 +3306,11 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 		}
 		for _, arg := range tf.Args {
 			if strings.EqualFold(tf.Name, "GENERATE_SERIES") {
-				if pe, ok := arg.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+				target := arg
+				if ue, ok := target.(*tdbsql.UnaryExpr); ok && ue.Op == query.OpNeg {
+					target = ue.Child
+				}
+				if pe, ok := target.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 					oids[pe.Index] = OIDInt8
 					continue
 				}

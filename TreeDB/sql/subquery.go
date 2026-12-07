@@ -1938,11 +1938,14 @@ func (ec *extendedExecCtx) execMemJoin(
 func advanceLocalCTESchema(scopeCTEs map[string]*memTable, cte *CTEDef, mgr *collections.CollectionManager) {
 	if len(cte.Columns) > 0 {
 		scopeCTEs[cte.Name] = &memTable{columns: cte.Columns}
+	} else if orderedCols, ok := collectOrderedSelectOutputColumnsSeen(cte.Query, mgr, scopeCTEs, nil); ok {
+		scopeCTEs[cte.Name] = &memTable{columns: orderedCols}
 	} else if cteCols, ok := collectSelectOutputColumns(cte.Query, mgr, scopeCTEs); ok {
 		colList := make([]string, 0, len(cteCols))
 		for cn := range cteCols {
 			colList = append(colList, cn)
 		}
+		sort.Strings(colList)
 		scopeCTEs[cte.Name] = &memTable{columns: colList}
 	} else {
 		delete(scopeCTEs, cte.Name)
@@ -2273,6 +2276,15 @@ func collectOrderedSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Col
 				return nil, false
 			}
 			out = append(out, fromCols...)
+			if sel.Unnest != nil && !sel.Unnest.AfterJoin {
+				uCol := sel.Unnest.Alias
+				if uCol == "" {
+					uCol = sel.Unnest.Path
+				}
+				if uCol != "" {
+					out = append(out, uCol)
+				}
+			}
 			allJoins := make([]*JoinClause, 0, 1+len(sel.ExtraJoins))
 			if sel.Join != nil {
 				allJoins = append(allJoins, sel.Join)
@@ -2285,6 +2297,15 @@ func collectOrderedSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Col
 					return nil, false
 				}
 				out = append(out, jCols...)
+			}
+			if sel.Unnest != nil && sel.Unnest.AfterJoin {
+				uCol := sel.Unnest.Alias
+				if uCol == "" {
+					uCol = sel.Unnest.Path
+				}
+				if uCol != "" {
+					out = append(out, uCol)
+				}
 			}
 			continue
 		}

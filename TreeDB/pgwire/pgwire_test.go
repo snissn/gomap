@@ -3622,29 +3622,62 @@ func TestPGWire_TableFuncExtendedProtocolDescribe(t *testing.T) {
 		t.Fatalf("gs_params rows = %v, want [5 6]", pGot)
 	}
 
-	// 4. Derived-table column alias over generate_series.
-	c.writeParse("gs_sub", "SELECT * FROM (SELECT * FROM generate_series(1, 2) AS g(x)) AS sub(y)", nil)
-	c.writeDescribe('S', "gs_sub")
-	c.writeBind("", "gs_sub", nil, nil, nil)
+	// 4. Derived-table column alias over generate_series (both SELECT * and explicit SELECT y).
+	for _, tc := range []struct {
+		stmtName string
+		query    string
+	}{
+		{"gs_sub", "SELECT * FROM (SELECT * FROM generate_series(1, 2) AS g(x)) AS sub(y)"},
+		{"gs_sub_proj", "SELECT y FROM (SELECT * FROM generate_series(1, 2) AS g(x)) AS sub(y)"},
+	} {
+		c.writeParse(tc.stmtName, tc.query, nil)
+		c.writeDescribe('S', tc.stmtName)
+		c.writeBind("", tc.stmtName, nil, nil, nil)
+		c.writeExecute("", 0)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respParamDescription)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q err=%v", tc.stmtName, typ, err)
+		}
+		cols = parseRowDescription(payload)
+		if len(cols) != 1 || cols[0].Name != "y" || cols[0].OID != OIDInt8 {
+			t.Fatalf("%s RowDescription = %+v, want [y:int8]", tc.stmtName, cols)
+		}
+		expectMsg(t, c, respBindComplete)
+		for i := 0; i < 2; i++ {
+			typ, _, err = c.readMsg()
+			if err != nil || typ != respDataRow {
+				t.Fatalf("%s row %d: expected DataRow, got %q err=%v", tc.stmtName, i, typ, err)
+			}
+		}
+		expectCommandComplete(t, c, "SELECT 2")
+		expectReady(t, c, 'I')
+	}
+
+	// 5. Unary-negated parameter inside generate_series(3, 1, -$1).
+	c.writeParse("gs_neg_param", "SELECT * FROM generate_series(3, 1, -$1) AS g(x)", nil)
+	c.writeDescribe('S', "gs_neg_param")
+	c.writeBind("", "gs_neg_param", []int16{FormatText}, [][]byte{[]byte("1")}, nil)
 	c.writeExecute("", 0)
 	c.writeSync()
 	expectMsg(t, c, respParseComplete)
-	expectMsg(t, c, respParamDescription)
 	typ, payload, err = c.readMsg()
-	if err != nil || typ != respRowDescription {
-		t.Fatalf("gs_sub: expected RowDescription, got %q err=%v", typ, err)
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("gs_neg_param: expected ParameterDescription, got %q err=%v", typ, err)
 	}
-	cols = parseRowDescription(payload)
-	if len(cols) != 1 || cols[0].Name != "y" || cols[0].OID != OIDInt8 {
-		t.Fatalf("gs_sub RowDescription = %+v, want [y:int8]", cols)
+	if len(payload) != 2+4 || binary.BigEndian.Uint16(payload[:2]) != 1 || binary.BigEndian.Uint32(payload[2:6]) != OIDInt8 {
+		t.Fatalf("gs_neg_param ParameterDescription unexpected: %x", payload)
 	}
+	expectMsg(t, c, respRowDescription)
 	expectMsg(t, c, respBindComplete)
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		typ, _, err = c.readMsg()
 		if err != nil || typ != respDataRow {
-			t.Fatalf("gs_sub row %d: expected DataRow, got %q err=%v", i, typ, err)
+			t.Fatalf("gs_neg_param row %d: expected DataRow, got %q err=%v", i, typ, err)
 		}
 	}
-	expectCommandComplete(t, c, "SELECT 2")
+	expectCommandComplete(t, c, "SELECT 3")
 	expectReady(t, c, 'I')
 }

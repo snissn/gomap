@@ -1542,19 +1542,52 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			a, b := lv.I64, rv.I64
 			switch ce.binOp {
 			case OpAdd:
-				if semantics == NullSemanticsMongo && ((b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b)) {
-					return Float64Value(float64(a) + float64(b)), nil
+				if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+					if semantics == NullSemanticsMongo {
+						return Float64Value(float64(a) + float64(b)), nil
+					}
+					if b > 0 {
+						return Uint64Value(uint64(a) + uint64(b)), nil
+					}
+					return Value{}, errors.New("bigint out of range")
 				}
 				return Int64Value(a + b), nil
 			case OpSub:
-				if semantics == NullSemanticsMongo && ((b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b)) {
-					return Float64Value(float64(a) - float64(b)), nil
+				if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+					if semantics == NullSemanticsMongo {
+						return Float64Value(float64(a) - float64(b)), nil
+					}
+					if b < 0 {
+						return Uint64Value(uint64(a) - uint64(b)), nil
+					}
+					return Value{}, errors.New("bigint out of range")
 				}
 				return Int64Value(a - b), nil
 			case OpMul:
-				if semantics == NullSemanticsMongo && a != 0 && b != 0 {
+				if a != 0 && b != 0 {
 					if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) || (a*b)/b != a {
-						return Float64Value(float64(a) * float64(b)), nil
+						if semantics == NullSemanticsMongo {
+							return Float64Value(float64(a) * float64(b)), nil
+						}
+						negA, magA := intOrUintSignMag(lv)
+						negB, magB := intOrUintSignMag(rv)
+						hi, lo := bits.Mul64(magA, magB)
+						if hi != 0 {
+							return Value{}, errors.New("bigint out of range")
+						}
+						if negA != negB {
+							if lo == 1<<63 {
+								return Int64Value(math.MinInt64), nil
+							}
+							if lo > 1<<63 {
+								return Value{}, errors.New("bigint out of range")
+							}
+							return Int64Value(-int64(lo)), nil
+						}
+						if lo <= math.MaxInt64 {
+							return Int64Value(int64(lo)), nil
+						}
+						return Uint64Value(lo), nil
 					}
 				}
 				return Int64Value(a * b), nil

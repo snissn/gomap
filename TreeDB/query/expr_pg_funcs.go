@@ -581,6 +581,9 @@ func pgIsValidTimestamp(trimmed string) bool {
 			if t.Year() == 0 {
 				return false
 			}
+			if !pgHasValidTZOffsetSyntax(trimmed) {
+				return false
+			}
 			_, offSec := t.Zone()
 			if offSec < -maxPGTZOffsetSec || offSec > maxPGTZOffsetSec {
 				return false
@@ -589,6 +592,25 @@ func pgIsValidTimestamp(trimmed string) bool {
 		}
 	}
 	return false
+}
+
+// pgHasValidTZOffsetSyntax rejects timezone offset components >= 60 (e.g. +01:00:60)
+// that Go's time.Parse Z07:00:00 layout accepts without range-checking seconds.
+func pgHasValidTZOffsetSyntax(s string) bool {
+	if len(s) >= 9 {
+		tail := s[len(s)-9:]
+		if (tail[0] == '+' || tail[0] == '-') && tail[3] == ':' && tail[6] == ':' &&
+			tail[1] >= '0' && tail[1] <= '9' && tail[2] >= '0' && tail[2] <= '9' &&
+			tail[4] >= '0' && tail[4] <= '9' && tail[5] >= '0' && tail[5] <= '9' &&
+			tail[7] >= '0' && tail[7] <= '9' && tail[8] >= '0' && tail[8] <= '9' {
+			mm := int(tail[4]-'0')*10 + int(tail[5]-'0')
+			ss := int(tail[7]-'0')*10 + int(tail[8]-'0')
+			if mm >= 60 || ss >= 60 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func pgIsValidUUID(trimmed string) bool {
@@ -1366,8 +1388,8 @@ func evalWidthBucketUint64(op, b1, b2 uint64, count int64) (Value, error) {
 func widthBucketFloatRatio(op, b1, b2 float64, count int64) int64 {
 	num := op - b1
 	den := b2 - b1
-	if math.IsInf(den, 0) || math.IsInf(num, 0) {
-		// Exact fallback via big.Float when b2 - b1 overflows float64 (e.g. -1e308..1e308).
+	if math.IsInf(den, 0) || math.IsInf(num, 0) || count > (1<<53) {
+		// Exact fallback via big.Float when b2 - b1 overflows float64 or count exceeds float64 exact integer precision (2^53).
 		bfOp := new(big.Float).SetPrec(128).SetFloat64(op)
 		bfB1 := new(big.Float).SetPrec(128).SetFloat64(b1)
 		bfB2 := new(big.Float).SetPrec(128).SetFloat64(b2)
@@ -1390,7 +1412,7 @@ func widthBucketFloatRatio(op, b1, b2 float64, count int64) int64 {
 func widthBucketFloatRatioDesc(op, b1, b2 float64, count int64) int64 {
 	num := b1 - op
 	den := b1 - b2
-	if math.IsInf(den, 0) || math.IsInf(num, 0) {
+	if math.IsInf(den, 0) || math.IsInf(num, 0) || count > (1<<53) {
 		bfOp := new(big.Float).SetPrec(128).SetFloat64(op)
 		bfB1 := new(big.Float).SetPrec(128).SetFloat64(b1)
 		bfB2 := new(big.Float).SetPrec(128).SetFloat64(b2)
@@ -1735,6 +1757,14 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 		case hasPrefixFold(rest, "US"):
 			err = appendIntPad(t.Nanosecond()/1_000, 6, fm)
 			i += 2
+		case len(rest) >= 3 && hasPrefixFold(rest, "FF") && rest[2] >= '1' && rest[2] <= '6':
+			digits := int(rest[2] - '0')
+			div := 1_000_000_000
+			for k := 0; k < digits; k++ {
+				div /= 10
+			}
+			err = appendIntPad(t.Nanosecond()/div, digits, fm)
+			i += 3
 		case hasPrefixFold(rest, "A.M.") || hasPrefixFold(rest, "P.M."):
 			isUpper := rest[0] == 'A' || rest[0] == 'P'
 			if t.Hour() < 12 {
@@ -1832,6 +1862,7 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 	// Parse PG numeric format mask.
 	fm := false
 	hasSign := false
+	hasPL := false
 	signPos := -1 // -1=none, 0=leading S, 1=trailing S/MI
 	isMI := false
 	isPR := false
@@ -1890,7 +1921,7 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 			continue
 		}
 		if hasPrefixFold(rest, "PL") {
-			hasSign = true
+			hasPL = true
 			tokens = append(tokens, numMaskToken{kind: '+'})
 			i += 2
 			continue
@@ -1995,11 +2026,8 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 		}
 	}
 
-	// Suppress insignificant integer zero when either there are no integer slots,
-	// or there is a decimal point and no mandatory '0' slot in the integer mask
-	// (PostgreSQL formatting rules: e.g. to_char(-0.1, 'FM9.99') -> '-.1',
-	// to_char(-0.1, '99.99') -> '  -.10', while to_char(0, '99') -> '  0').
-	if intStr == "0" && (intSlots == 0 || (firstZeroInt < 0 && decimalIdx >= 0)) {
+	// Handle overflow: if integer digits exceed intSlots (unless intStr == "0" and intSlots == 0).
+	if intStr == "0" && intSlots == 0 {
 		intStr = ""
 	}
 	overflow := len(intStr) > intSlots
@@ -2039,6 +2067,14 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 		}
 	}
 
+	// Suppress insignificant integer zero when there is a decimal point, no mandatory
+	// '0' slot in the integer mask, AND at least one fractional digit is emitted
+	// (PostgreSQL rules: to_char(-0.1, 'FM9.99') -> '-.1', to_char(-0.1, '99.99') -> '  -.10',
+	// while to_char(0, 'FM9.99') -> '0.' and to_char(0, '99') -> '  0').
+	if intStr == "0" && firstZeroInt < 0 && decimalIdx >= 0 && effFracSlots > 0 {
+		intStr = ""
+	}
+
 	// Build output.
 	out := make([]byte, 0, len(tokens)+8)
 	// Anchor implicit sign and leading 'S' right beside the first emitted digit
@@ -2047,7 +2083,7 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 	if !hasSign {
 		if neg {
 			pendingSign = '-'
-		} else if !fm {
+		} else if !fm && !hasPL {
 			pendingSign = ' '
 		}
 	}
@@ -2491,6 +2527,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			if !matched {
 				return time.Time{}, fmt.Errorf("invalid month name in %q", s)
 			}
+			hasGreg = true
 			fi += 5
 		case hasPrefixFold(rest, "MON"):
 			skipSpaces()
@@ -2506,6 +2543,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			if !matched {
 				return time.Time{}, fmt.Errorf("invalid month abbreviation in %q", s)
 			}
+			hasGreg = true
 			fi += 3
 		case hasPrefixFold(rest, "MM"):
 			v, err := readDigits(2, false)
@@ -2516,6 +2554,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, fmt.Errorf("date/time field value out of range: month %d", v)
 			}
 			month = v
+			hasGreg = true
 			fi += 2
 		case hasPrefixFold(rest, "DDD"):
 			v, err := readDigits(3, false)
@@ -2537,6 +2576,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				return time.Time{}, fmt.Errorf("date/time field value out of range: day %d", v)
 			}
 			day = v
+			hasGreg = true
 			fi += 2
 		case hasPrefixFold(rest, "HH24"):
 			v, err := readDigits(2, false)
@@ -2622,6 +2662,22 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			nsec += v * 1_000
 			fi += 2
+		case len(rest) >= 3 && hasPrefixFold(rest, "FF") && rest[2] >= '1' && rest[2] <= '6':
+			digits := int(rest[2] - '0')
+			skipSpaces()
+			start := si
+			for si < len(s) && si-start < digits && s[si] >= '0' && s[si] <= '9' {
+				si++
+			}
+			if si == start {
+				return time.Time{}, fmt.Errorf("invalid fractional seconds in %q", s)
+			}
+			v, _ := strconv.Atoi(s[start:si])
+			for k := si - start; k < 9; k++ {
+				v *= 10
+			}
+			nsec += v
+			fi += 3
 		case hasPrefixFold(rest, "A.M.") || hasPrefixFold(rest, "P.M."):
 			skipSpaces()
 			if hasPrefixFold(s[si:], "A.M.") {
@@ -3058,11 +3114,37 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 	}
 	numStr := string(numBuf[:nLen])
 	if hasV && vScale > 0 {
-		if len(numStr) <= vScale {
-			numStr = "0." + strings.Repeat("0", vScale-len(numStr)) + numStr
-		} else {
+		allZero := true
+		for k := 0; k < len(numStr); k++ {
+			if numStr[k] != '0' {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			return Int64Value(0), nil
+		}
+		if len(numStr) > vScale {
 			split := len(numStr) - vScale
-			numStr = numStr[:split] + "." + numStr[split:]
+			fracAllZero := true
+			for k := split; k < len(numStr); k++ {
+				if numStr[k] != '0' {
+					fracAllZero = false
+					break
+				}
+			}
+			if fracAllZero {
+				numStr = numStr[:split]
+			} else {
+				numStr = numStr[:split] + "." + numStr[split:]
+			}
+		} else {
+			padZeros := vScale - len(numStr)
+			if padZeros > 350 {
+				// Smaller than float64 min subnormal (~5e-324); avoids unbounded padding allocation.
+				return Float64Value(0), nil
+			}
+			numStr = "0." + strings.Repeat("0", padZeros) + numStr
 		}
 	}
 	if !strings.ContainsRune(numStr, '.') {
@@ -5072,6 +5154,9 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 				i++
 			}
 			elem = elem[:lastNonSpace]
+			if !hasEscape && len(elem) == 0 {
+				return nil, fmt.Errorf("malformed array literal: empty unquoted element")
+			}
 			if !hasEscape && strings.EqualFold(string(elem), "NULL") {
 				return nil, fmt.Errorf("path element cannot be null")
 			}
