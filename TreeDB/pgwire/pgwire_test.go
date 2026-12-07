@@ -2610,10 +2610,17 @@ func TestPGWire_ChainedTxnTerminationRejectedFailClosed(t *testing.T) {
 	}
 
 	// Unknown trailing tokens on COMMIT/ROLLBACK outside a transaction also fail with 0A000 cleanly.
-	for _, stmt := range []string{`COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`, `COMMIT PREPARED 'x'`, `ROLLBACK TRANSACTION TO SAVEPOINT sp1`} {
+	for _, stmt := range []string{`COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`, `COMMIT PREPARED 'x'`} {
 		r := c.simpleQuery(stmt)
 		if r.err == nil || r.err.Code != SQLStateFeatureNotSupported || r.state != 'I' {
 			t.Fatalf("%s outside txn: err=%v state=%q, want 0A000 and 'I'", stmt, r.err, r.state)
+		}
+	}
+	// Savepoint statements outside an active transaction return SQLSTATE 25P01 cleanly.
+	for _, stmt := range []string{`SAVEPOINT sp1`, `ROLLBACK TRANSACTION TO SAVEPOINT sp1`, `RELEASE SAVEPOINT sp1`} {
+		r := c.simpleQuery(stmt)
+		if r.err == nil || r.err.Code != SQLStateNoActiveSQLTransaction || r.state != 'I' {
+			t.Fatalf("%s outside txn: err=%v state=%q, want 25P01 and 'I'", stmt, r.err, r.state)
 		}
 	}
 }

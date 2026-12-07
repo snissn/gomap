@@ -437,6 +437,11 @@ func isASCIIAlpha(b byte) bool {
 
 // --- Connection ---
 
+type sqlSavepoint struct {
+	name               string
+	stagedTemplateJSON map[string]map[string][]byte
+}
+
 type sqlConn struct {
 	connector                 *Connector
 	closeConnectorOnConnClose bool
@@ -444,6 +449,7 @@ type sqlConn struct {
 	inReadOnlyTx              bool
 	txManagedByDriver         bool
 	stagedTemplateJSON        map[string]map[string][]byte
+	savepoints                []sqlSavepoint
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
@@ -750,6 +756,12 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 	}
 	if kind, ok := matchSQLTxnControl(queryStr); ok {
 		return c.execSQLTxnControl(ctx, kind, args)
+	}
+	if kind, spName, matched, err := matchSQLSavepointControl(queryStr); matched {
+		if err != nil {
+			return nil, err
+		}
+		return c.execSQLSavepointControl(ctx, kind, spName, args)
 	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {

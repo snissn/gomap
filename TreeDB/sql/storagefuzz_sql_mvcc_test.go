@@ -297,12 +297,12 @@ func verifySQLMVCCPoint(t *testing.T, ctx context.Context, q sqlQueryExecutor, t
 	}
 }
 
-// verifySQLMVCCFailClosedGuards deterministically verifies that all five
-// fail-closed transaction guards (SAVEPOINT, ROLLBACK TO SAVEPOINT,
-// RELEASE SAVEPOINT, nested BEGIN, and DDL inside an active transaction)
-// reject cleanly, preserve staged RYOW state, allow commit, and leave no
-// rejected catalog entries behind — for both driver-managed (*sql.Tx) and
-// SQL-control (BEGIN/COMMIT on *sql.Conn) transactions.
+// verifySQLMVCCFailClosedGuards deterministically verifies that fail-closed
+// transaction guards (missing-savepoint ROLLBACK TO SAVEPOINT / RELEASE
+// SAVEPOINT, nested BEGIN, and DDL inside an active transaction) reject
+// cleanly, preserve staged RYOW state, allow commit, and leave no rejected
+// catalog entries behind — for both driver-managed (*sql.Tx) and SQL-control
+// (BEGIN/COMMIT on *sql.Conn) transactions.
 func verifySQLMVCCFailClosedGuards(
 	t *testing.T,
 	ctx context.Context,
@@ -329,22 +329,16 @@ func verifySQLMVCCFailClosedGuards(
 			wantMsg string
 		}{
 			{
-				name:    "savepoint",
-				sql:     `SAVEPOINT sp1`,
-				checkFn: func(e error) bool { return errors.Is(e, tdbsql.ErrSyntax) || errors.Is(e, tdbsql.ErrUnsupportedSQL) },
-				wantMsg: "ErrSyntax or ErrUnsupportedSQL",
+				name:    "rollback_to_missing_savepoint",
+				sql:     `ROLLBACK TO SAVEPOINT missing_sp_guard`,
+				checkFn: func(e error) bool { return errors.Is(e, tdbsql.ErrSavepointNotFound) },
+				wantMsg: "ErrSavepointNotFound",
 			},
 			{
-				name:    "rollback_to_savepoint",
-				sql:     `ROLLBACK TO SAVEPOINT sp1`,
-				checkFn: func(e error) bool { return errors.Is(e, tdbsql.ErrUnsupportedSQL) },
-				wantMsg: "ErrUnsupportedSQL",
-			},
-			{
-				name:    "release_savepoint",
-				sql:     `RELEASE SAVEPOINT sp1`,
-				checkFn: func(e error) bool { return errors.Is(e, tdbsql.ErrSyntax) || errors.Is(e, tdbsql.ErrUnsupportedSQL) },
-				wantMsg: "ErrSyntax or ErrUnsupportedSQL",
+				name:    "release_missing_savepoint",
+				sql:     `RELEASE SAVEPOINT missing_sp_guard`,
+				checkFn: func(e error) bool { return errors.Is(e, tdbsql.ErrSavepointNotFound) },
+				wantMsg: "ErrSavepointNotFound",
 			},
 			{
 				name:    "nested_begin",
@@ -568,26 +562,22 @@ func applyRandomSQLMVCCOp(
 
 	default:
 		// Fail-closed non-poisoning guards inside an active transaction:
-		// SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT, nested BEGIN,
-		// and DDL must fail closed without poisoning staged state.
-		switch rng.Intn(5) {
+		// missing savepoints, nested BEGIN, and DDL must fail closed without
+		// poisoning staged state.
+		switch rng.Intn(4) {
 		case 0:
-			if _, err := q.ExecContext(ctx, `SAVEPOINT sp1`); !errors.Is(err, tdbsql.ErrSyntax) && !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-				t.Fatalf("%s: SAVEPOINT expected fail-closed error, got %v", label, err)
+			if _, err := q.ExecContext(ctx, `ROLLBACK TO SAVEPOINT missing_sp_guard`); !errors.Is(err, tdbsql.ErrSavepointNotFound) {
+				t.Fatalf("%s: ROLLBACK TO missing savepoint expected ErrSavepointNotFound, got %v", label, err)
 			}
 		case 1:
-			if _, err := q.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-				t.Fatalf("%s: ROLLBACK TO SAVEPOINT expected ErrUnsupportedSQL, got %v", label, err)
+			if _, err := q.ExecContext(ctx, `RELEASE SAVEPOINT missing_sp_guard`); !errors.Is(err, tdbsql.ErrSavepointNotFound) {
+				t.Fatalf("%s: RELEASE missing savepoint expected ErrSavepointNotFound, got %v", label, err)
 			}
 		case 2:
-			if _, err := q.ExecContext(ctx, `RELEASE SAVEPOINT sp1`); !errors.Is(err, tdbsql.ErrSyntax) && !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-				t.Fatalf("%s: RELEASE SAVEPOINT expected fail-closed error, got %v", label, err)
-			}
-		case 3:
 			if _, err := q.ExecContext(ctx, `BEGIN`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 				t.Fatalf("%s: nested BEGIN expected ErrTransactionsUnsupported, got %v", label, err)
 			}
-		case 4:
+		case 3:
 			if _, err := q.ExecContext(ctx, `CREATE TABLE bad_tx_ddl (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 				t.Fatalf("%s: DDL inside tx expected ErrTransactionsUnsupported, got %v", label, err)
 			}

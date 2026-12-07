@@ -31,6 +31,11 @@ var (
 	// transaction.
 	ErrTxnReadOnly          = errors.New("collections: transaction is read-only")
 	ErrTxnUnsupportedSchema = errors.New("collections: transaction unsupported on collection schema")
+
+	// ErrSavepointNotFound is returned when ROLLBACK TO SAVEPOINT or RELEASE
+	// SAVEPOINT references a savepoint name that does not exist on the
+	// transaction's active savepoint stack.
+	ErrSavepointNotFound = errors.New("collections: savepoint does not exist")
 )
 
 const txnKeyVerMaxEntries = 65536
@@ -89,6 +94,16 @@ type txnCollectionState struct {
 	hasWrites         bool
 }
 
+type txnSavepointCollection struct {
+	writes    map[string]txnStagedWrite
+	hasWrites bool
+}
+
+type txnSavepoint struct {
+	name        string
+	collections map[string]txnSavepointCollection
+}
+
 // Transaction is a single-node COW MVCC multi-document, multi-collection ACID
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
@@ -100,6 +115,7 @@ type Transaction struct {
 	snap               *backenddb.Snapshot             // shared DB snapshot for legacy mode
 	nativeCapture      backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
 	collections        map[string]*txnCollectionState
+	savepoints         []txnSavepoint
 	closed             bool
 	beforeNativeCommit func()
 }
@@ -621,6 +637,129 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 	return tx.commitLegacyLocked(ctx, nil, true)
 }
 
+func cloneTxnWritesMap(src map[string]txnStagedWrite) map[string]txnStagedWrite {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]txnStagedWrite, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// Savepoint pushes a named savepoint onto the transaction's savepoint stack,
+// capturing the current staged write-set across all touched collections.
+// Duplicate savepoint names are permitted per SQL/PostgreSQL semantics; later
+// RollbackToSavepoint or ReleaseSavepoint calls target the most recently
+// defined savepoint with that name.
+func (tx *Transaction) Savepoint(name string) error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	if name == "" {
+		return fmt.Errorf("%w: empty savepoint name", ErrSavepointNotFound)
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+
+	var spCols map[string]txnSavepointCollection
+	for colName, st := range tx.collections {
+		if !st.hasWrites && len(st.writes) == 0 {
+			continue
+		}
+		if spCols == nil {
+			spCols = make(map[string]txnSavepointCollection, len(tx.collections))
+		}
+		spCols[colName] = txnSavepointCollection{
+			writes:    cloneTxnWritesMap(st.writes),
+			hasWrites: st.hasWrites,
+		}
+	}
+	tx.savepoints = append(tx.savepoints, txnSavepoint{
+		name:        name,
+		collections: spCols,
+	})
+	return nil
+}
+
+// RollbackToSavepoint reverts all staged writes performed after the most
+// recently defined savepoint with the given name and discards any nested
+// savepoints created after it, while keeping the target savepoint itself active
+// on the stack (per SQL/PostgreSQL semantics).
+func (tx *Transaction) RollbackToSavepoint(name string) error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	if name == "" {
+		return fmt.Errorf("%w: empty savepoint name", ErrSavepointNotFound)
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+
+	idx := -1
+	for i := len(tx.savepoints) - 1; i >= 0; i-- {
+		if tx.savepoints[i].name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+	}
+
+	sp := tx.savepoints[idx]
+	for colName, st := range tx.collections {
+		if saved, ok := sp.collections[colName]; ok {
+			st.writes = cloneTxnWritesMap(saved.writes)
+			st.hasWrites = saved.hasWrites
+		} else {
+			st.writes = nil
+			st.hasWrites = false
+		}
+	}
+	// Discard nested savepoints created after the target, keeping target active.
+	tx.savepoints = tx.savepoints[:idx+1]
+	return nil
+}
+
+// ReleaseSavepoint destroys the most recently defined savepoint with the given
+// name and any nested savepoints created after it, while preserving all staged
+// writes.
+func (tx *Transaction) ReleaseSavepoint(name string) error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	if name == "" {
+		return fmt.Errorf("%w: empty savepoint name", ErrSavepointNotFound)
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+
+	idx := -1
+	for i := len(tx.savepoints) - 1; i >= 0; i-- {
+		if tx.savepoints[i].name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+	}
+
+	tx.savepoints = tx.savepoints[:idx]
+	return nil
+}
+
 func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
 	if tx == nil {
 		return ErrTxnClosed
@@ -750,6 +889,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		st.snapDocCache = nil
 	}
 	tx.collections = nil
+	tx.savepoints = nil
 	if tx.nativeCapture != nil {
 		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
 		tx.nativeCapture = nil
