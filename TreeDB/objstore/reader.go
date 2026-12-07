@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 )
@@ -15,11 +16,16 @@ const DefaultBlockSize int64 = 128 << 10
 
 // DefaultPrefetchConcurrency is the default bounded parallelism for
 // PrefetchRange and multi-block ReadAt calls when PrefetchConcurrency <= 0.
-const DefaultPrefetchConcurrency = 8
+const DefaultPrefetchConcurrency = 24
 
 const (
-	defaultPrefetchChunkBytes int64 = 512 << 10
-	defaultMaxChunkBlocks     int64 = 8
+	maxPrefetchConcurrency               = 64
+	defaultPrefetchChunkBytes      int64 = 2 << 20
+	defaultMaxChunkBlocks          int64 = 16
+	defaultReadRangesMergeGapBytes int64 = 4 << 10
+	defaultReadRangesMaxSpanBytes  int64 = 64 << 10
+	defaultReadRangesMinWorkers          = 24
+	defaultReadRangesMaxWorkers          = 32
 )
 
 // RangeReaderStats reports atomic counters for a CachedRangeReaderAt.
@@ -123,6 +129,8 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	prefetchConcurrency := opts.PrefetchConcurrency
 	if prefetchConcurrency <= 0 {
 		prefetchConcurrency = DefaultPrefetchConcurrency
+	} else if prefetchConcurrency > maxPrefetchConcurrency {
+		prefetchConcurrency = maxPrefetchConcurrency
 	}
 	ramCache := opts.RAMCache
 	diskCache := opts.DiskCache
@@ -307,6 +315,246 @@ func (r *CachedRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return copied, io.EOF
 	}
 	return copied, nil
+}
+
+type readRangeItem struct {
+	origIdx int
+	offset  int64
+	length  int64
+}
+
+type readRangeSpan struct {
+	start int64
+	end   int64 // exclusive
+	items []readRangeItem
+}
+
+// ReadRanges reads len(offsets) arbitrary byte ranges [offsets[i], offsets[i]+lengths[i])
+// into dst[i][:lengths[i]]. Ranges whose covering blocks are already resident in
+// the RAM cache are satisfied directly without hitting origin. Remaining misses
+// are sorted by offset, coalesced across small gaps (<= 4 KiB, up to 64 KiB per
+// span unless a single range is larger), and fetched concurrently using direct
+// verified HTTP 206 Range GETs without 128 KiB block amplification.
+func (r *CachedRangeReaderAt) ReadRanges(ctx context.Context, offsets, lengths []int64, dst [][]byte) error {
+	if r == nil {
+		return errors.New("objstore: reader is nil")
+	}
+	if r.closed.Load() {
+		return os.ErrClosed
+	}
+	if len(offsets) != len(lengths) || len(offsets) != len(dst) {
+		return os.ErrInvalid
+	}
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(offsets) == 0 {
+		return nil
+	}
+
+	for i := range offsets {
+		off := offsets[i]
+		length := lengths[i]
+		if off < 0 || length < 0 {
+			return os.ErrInvalid
+		}
+		if off > r.size || length > r.size-off {
+			return fmt.Errorf("%w: range [%d, +%d) exceeds object size %d", io.ErrUnexpectedEOF, off, length, r.size)
+		}
+		if int64(len(dst[i])) < length {
+			return os.ErrInvalid
+		}
+	}
+
+	var misses []readRangeItem
+	for i := range offsets {
+		off := offsets[i]
+		length := lengths[i]
+		if length == 0 {
+			continue
+		}
+		if r.ramCache != nil {
+			startBlock := off / r.blockSize
+			endBlock := (off + length - 1) / r.blockSize
+			if startBlock == endBlock {
+				if blk, ok := r.ramCache.Get(r.blockKey(startBlock)); ok && int64(len(blk)) == r.expectedBlockLen(startBlock) {
+					inBlock := int(off - startBlock*r.blockSize)
+					copy(dst[i][:length], blk[inBlock:inBlock+int(length)])
+					r.ramHits.Add(1)
+					r.bytesRead.Add(length)
+					continue
+				}
+			} else {
+				allHit := true
+				blks := make([][]byte, 0, int(endBlock-startBlock+1))
+				for b := startBlock; b <= endBlock; b++ {
+					blk, ok := r.ramCache.Get(r.blockKey(b))
+					if !ok || int64(len(blk)) != r.expectedBlockLen(b) {
+						allHit = false
+						break
+					}
+					blks = append(blks, blk)
+				}
+				if allHit {
+					var copied int64
+					pos := off
+					for idx, blk := range blks {
+						b := startBlock + int64(idx)
+						inBlock := int(pos - b*r.blockSize)
+						n := copy(dst[i][copied:length], blk[inBlock:])
+						copied += int64(n)
+						pos += int64(n)
+					}
+					r.ramHits.Add(int64(len(blks)))
+					r.bytesRead.Add(copied)
+					continue
+				}
+			}
+		}
+		misses = append(misses, readRangeItem{
+			origIdx: i,
+			offset:  off,
+			length:  length,
+		})
+	}
+	if len(misses) == 0 {
+		return nil
+	}
+
+	sort.Slice(misses, func(i, j int) bool {
+		if misses[i].offset != misses[j].offset {
+			return misses[i].offset < misses[j].offset
+		}
+		return misses[i].origIdx < misses[j].origIdx
+	})
+
+	spans := make([]readRangeSpan, 0, len(misses))
+	spanStartIdx := 0
+	curStart := misses[0].offset
+	curEnd := misses[0].offset + misses[0].length
+	for k := 1; k < len(misses); k++ {
+		itemStart := misses[k].offset
+		itemEnd := itemStart + misses[k].length
+		mergedEnd := curEnd
+		if itemEnd > mergedEnd {
+			mergedEnd = itemEnd
+		}
+		gap := itemStart - curEnd
+		if itemEnd <= curEnd || (gap <= defaultReadRangesMergeGapBytes && (mergedEnd-curStart) <= defaultReadRangesMaxSpanBytes) {
+			curEnd = mergedEnd
+			continue
+		}
+		spans = append(spans, readRangeSpan{
+			start: curStart,
+			end:   curEnd,
+			items: misses[spanStartIdx:k],
+		})
+		spanStartIdx = k
+		curStart = itemStart
+		curEnd = itemEnd
+	}
+	spans = append(spans, readRangeSpan{
+		start: curStart,
+		end:   curEnd,
+		items: misses[spanStartIdx:],
+	})
+
+	workers := r.prefetchConcurrency
+	if workers != 1 {
+		if workers < defaultReadRangesMinWorkers {
+			workers = defaultReadRangesMinWorkers
+		}
+		if workers > defaultReadRangesMaxWorkers {
+			workers = defaultReadRangesMaxWorkers
+		}
+	}
+	if workers > len(spans) {
+		workers = len(spans)
+	}
+
+	fetchSpan := func(fetchCtx context.Context, sp readRangeSpan) error {
+		if r.closed.Load() {
+			return os.ErrClosed
+		}
+		if err := fetchCtx.Err(); err != nil {
+			return err
+		}
+		raw, err := r.fetchOriginRangeWithContext(fetchCtx, sp.start, sp.end-sp.start)
+		if err != nil {
+			return err
+		}
+		var spanCopied int64
+		for _, item := range sp.items {
+			rel := item.offset - sp.start
+			copy(dst[item.origIdx][:item.length], raw[rel:rel+item.length])
+			spanCopied += item.length
+		}
+		r.bytesRead.Add(spanCopied)
+		return nil
+	}
+
+	if workers == 1 {
+		for _, sp := range spans {
+			if err := fetchSpan(ctx, sp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		nextIdx  atomic.Int64
+	)
+	isCancelErr := func(err error) bool {
+		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	}
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		} else if isCancelErr(firstErr) && !isCancelErr(err) {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				if fetchCtx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(spans) {
+					return
+				}
+				if err := fetchSpan(fetchCtx, spans[i]); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (r *CachedRangeReaderAt) blockKey(blockIdx int64) BlockKey {
@@ -784,7 +1032,11 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 }
 
 func (r *CachedRangeReaderAt) fetchOriginRange(startOff, fetchLen int64) ([]byte, error) {
-	return r.fetchOriginRangeCtx(r.ctx, startOff, fetchLen)
+	return r.fetchOriginRangeWithContext(r.ctx, startOff, fetchLen)
+}
+
+func (r *CachedRangeReaderAt) fetchOriginRangeWithContext(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
+	return r.fetchOriginRangeCtx(ctx, startOff, fetchLen)
 }
 
 func (r *CachedRangeReaderAt) fetchOriginRangeCtx(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
