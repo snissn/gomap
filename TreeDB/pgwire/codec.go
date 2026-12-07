@@ -73,6 +73,7 @@ const (
 	SQLStateInvalidParameter       = "22023"
 	SQLStateInvalidTextRepr        = "22P02"
 	SQLStateProgramLimitExceeded   = "54000"
+	SQLStateLockNotAvailable       = "55P03"
 	SQLStateQueryCanceled          = "57014"
 	SQLStateProtocolViolation      = "08P01"
 	SQLStateInternalError          = "XX000"
@@ -179,6 +180,9 @@ func MapError(err error) *PGError {
 	}
 	if errors.Is(err, collections.ErrCommitAmbiguous) {
 		return &PGError{Code: SQLStateInternalError, Message: fmt.Sprintf("commit outcome ambiguous: %v", err)}
+	}
+	if errors.Is(err, collections.ErrLockNotAvailable) {
+		return &PGError{Code: SQLStateLockNotAvailable, Message: err.Error()}
 	}
 	if errors.Is(err, collections.ErrTxnConflict) {
 		return &PGError{Code: SQLStateSerializationFailure, Message: err.Error()}

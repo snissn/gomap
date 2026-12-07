@@ -36,7 +36,124 @@ var (
 	// SAVEPOINT references a savepoint name that does not exist on the
 	// transaction's active savepoint stack.
 	ErrSavepointNotFound = errors.New("collections: savepoint does not exist")
+
+	// ErrLockNotAvailable is returned when a row lock cannot be acquired
+	// immediately under NOWAIT semantics (PostgreSQL SQLSTATE 55P03).
+	ErrLockNotAvailable = errors.New("collections: could not obtain lock on row in relation")
 )
+
+// RowLockMode specifies the strength of a transaction row-level lock.
+type RowLockMode uint8
+
+const (
+	RowLockModeNone RowLockMode = iota
+	RowLockModeUpdate
+	RowLockModeNoKeyUpdate
+	RowLockModeShare
+	RowLockModeKeyShare
+)
+
+func (m RowLockMode) isExclusive() bool {
+	return m == RowLockModeUpdate || m == RowLockModeNoKeyUpdate
+}
+
+func rowLockModesConflict(held, requested RowLockMode) bool {
+	if held == RowLockModeNone || requested == RowLockModeNone {
+		return false
+	}
+	return held.isExclusive() || requested.isExclusive()
+}
+
+var txnManagerRowLocks sync.Map // *CollectionManager -> *txnRowLockTable
+
+type txnRowLockEntry struct {
+	holders map[*Transaction]RowLockMode
+	waitCh  chan struct{}
+}
+
+type txnRowLockTable struct {
+	mu    sync.Mutex
+	locks map[txnKeyID]*txnRowLockEntry
+}
+
+func getRowLockTable(m *CollectionManager) *txnRowLockTable {
+	if v, ok := txnManagerRowLocks.Load(m); ok {
+		return v.(*txnRowLockTable)
+	}
+	tbl := &txnRowLockTable{
+		locks: make(map[txnKeyID]*txnRowLockEntry),
+	}
+	actual, _ := txnManagerRowLocks.LoadOrStore(m, tbl)
+	return actual.(*txnRowLockTable)
+}
+
+func (t *txnRowLockTable) tryAcquire(key txnKeyID, tx *Transaction, mode RowLockMode) (acquired bool, waitCh <-chan struct{}) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry := t.locks[key]
+	if entry == nil {
+		entry = &txnRowLockEntry{
+			holders: map[*Transaction]RowLockMode{tx: mode},
+			waitCh:  make(chan struct{}),
+		}
+		t.locks[key] = entry
+		return true, nil
+	}
+	for other, otherMode := range entry.holders {
+		if other == tx {
+			continue
+		}
+		if rowLockModesConflict(otherMode, mode) {
+			return false, entry.waitCh
+		}
+	}
+	if prev, ok := entry.holders[tx]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+		entry.holders[tx] = mode
+	}
+	return true, nil
+}
+
+func (t *txnRowLockTable) releaseOne(tx *Transaction, key txnKeyID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := t.locks[key]
+	if entry == nil {
+		return
+	}
+	if _, ok := entry.holders[tx]; ok {
+		delete(entry.holders, tx)
+		close(entry.waitCh)
+		if len(entry.holders) == 0 {
+			delete(t.locks, key)
+		} else {
+			entry.waitCh = make(chan struct{})
+		}
+	}
+}
+
+func (t *txnRowLockTable) releaseAll(tx *Transaction, keys map[txnKeyID]RowLockMode) {
+	if len(keys) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key := range keys {
+		entry := t.locks[key]
+		if entry == nil {
+			continue
+		}
+		if _, ok := entry.holders[tx]; ok {
+			delete(entry.holders, tx)
+			close(entry.waitCh)
+			if len(entry.holders) == 0 {
+				delete(t.locks, key)
+			} else {
+				entry.waitCh = make(chan struct{})
+			}
+		}
+	}
+}
 
 const txnKeyVerMaxEntries = 65536
 
@@ -116,6 +233,8 @@ type Transaction struct {
 	nativeCapture      backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
 	collections        map[string]*txnCollectionState
 	savepoints         []txnSavepoint
+	rowLocks           map[txnKeyID]RowLockMode
+	hasRowLocks        bool
 	closed             bool
 	beforeNativeCommit func()
 }
@@ -538,6 +657,99 @@ func (tx *Transaction) Delete(collectionName string, id []byte) (bool, error) {
 	return true, nil
 }
 
+// LockKey acquires a row-level lock on (collectionName, id) for the duration of
+// the transaction (released on Commit or Abort) and registers the key in the
+// transaction's read set so concurrent modifications are detected.
+//
+// If noWait is true and another active transaction holds a conflicting lock,
+// LockKey returns (false, ErrLockNotAvailable).
+// If skipLocked is true and another active transaction holds a conflicting lock,
+// LockKey returns (false, nil) so the caller can skip the row.
+// Otherwise, LockKey waits until the conflicting holder commits or aborts (or
+// ctx is canceled), then verifies the key was not modified since tx began.
+func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []byte, mode RowLockMode, noWait bool, skipLocked bool) (bool, error) {
+	if tx == nil {
+		return false, ErrTxnClosed
+	}
+	if mode == RowLockModeNone {
+		return true, nil
+	}
+	if len(id) == 0 {
+		return false, errors.New("collections: document id cannot be empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	key := txnKeyID{collection: collectionName, docID: string(id)}
+	waited := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		tx.mu.Lock()
+		if tx.closed {
+			tx.mu.Unlock()
+			return false, ErrTxnClosed
+		}
+		if tx.opts.ReadOnly {
+			tx.mu.Unlock()
+			return false, ErrTxnReadOnly
+		}
+		st, err := tx.ensureCollectionLocked(collectionName)
+		if err != nil {
+			tx.mu.Unlock()
+			return false, err
+		}
+		tbl := getRowLockTable(tx.manager)
+		acquired, waitCh := tbl.tryAcquire(key, tx, mode)
+		if acquired {
+			if waited {
+				tx.manager.txnCommitMu.Lock()
+				conflict := tx.checkKeyVersionConflictLocked(collectionName, key.docID)
+				tx.manager.txnCommitMu.Unlock()
+				if conflict {
+					if _, existed := tx.rowLocks[key]; !existed {
+						tbl.releaseOne(tx, key)
+					}
+					tx.mu.Unlock()
+					return false, ErrTxnConflict
+				}
+			}
+			if tx.rowLocks == nil {
+				tx.rowLocks = make(map[txnKeyID]RowLockMode, 4)
+			}
+			if prev, ok := tx.rowLocks[key]; !ok || (mode.isExclusive() && !prev.isExclusive()) {
+				tx.rowLocks[key] = mode
+			}
+			tx.hasRowLocks = true
+			tx.recordReadLocked(st, id)
+			tx.mu.Unlock()
+			return true, nil
+		}
+		tx.mu.Unlock()
+
+		if noWait {
+			return false, ErrLockNotAvailable
+		}
+		if skipLocked {
+			return false, nil
+		}
+
+		waited = true
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
+
+func (tx *Transaction) shouldValidateReadsLocked() bool {
+	return tx.opts.TrackReadSet || tx.hasRowLocks
+}
+
 // Abort releases all pinned read views and staged buffers with zero side
 // effects. Abort is idempotent.
 func (tx *Transaction) putForReplay(collectionName string, id, document []byte) error {
@@ -610,7 +822,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 		}
 	}
 	if !hasAnyWrites {
-		if tx.opts.TrackReadSet && tx.hasAnyReadsLocked() {
+		if tx.shouldValidateReadsLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
 			err := tx.validateReadOnlyConflictsLocked()
@@ -804,7 +1016,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			}
 			return tx.closeLocked(false)
 		}
-		if tx.opts.TrackReadSet && tx.hasAnyReadsLocked() {
+		if tx.shouldValidateReadsLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
 			err := tx.validateReadOnlyConflictsLocked()
@@ -899,15 +1111,24 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		tx.snap = nil
 	}
 	if tx.manager != nil {
+		if len(tx.rowLocks) > 0 {
+			if v, ok := txnManagerRowLocks.Load(tx.manager); ok {
+				v.(*txnRowLockTable).releaseAll(tx, tx.rowLocks)
+			}
+			tx.rowLocks = nil
+		}
+		tx.hasRowLocks = false
 		remaining := tx.manager.activeTxnCount.Add(-1)
 		if remaining == 0 {
 			if commitMuHeld {
 				clear(tx.manager.txnKeyVer)
 				tx.manager.txnEvictedSeq = 0
+				txnManagerRowLocks.Delete(tx.manager)
 			} else if tx.manager.txnCommitMu.TryLock() {
 				if tx.manager.activeTxnCount.Load() == 0 {
 					clear(tx.manager.txnKeyVer)
 					tx.manager.txnEvictedSeq = 0
+					txnManagerRowLocks.Delete(tx.manager)
 				}
 				tx.manager.txnCommitMu.Unlock()
 			}
@@ -1319,7 +1540,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if hasWrites {
 			writeColNames = append(writeColNames, name)
 		}
-		if hasWrites || (tx.opts.TrackReadSet && len(st.reads) > 0) {
+		if hasWrites || (tx.shouldValidateReadsLocked() && len(st.reads) > 0) {
 			boundColNames = append(boundColNames, name)
 			boundCols[name] = struct{}{}
 		}
@@ -1334,7 +1555,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				return ErrTxnConflict
 			}
 		}
-		if tx.opts.TrackReadSet {
+		if tx.shouldValidateReadsLocked() {
 			for docKey := range st.reads {
 				if tx.checkKeyVersionConflictLocked(colName, docKey) {
 					return ErrTxnConflict
@@ -1413,7 +1634,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 				break
 			}
 		}
-		if checkErr == nil && tx.opts.TrackReadSet {
+		if checkErr == nil && tx.shouldValidateReadsLocked() {
 			for docKey := range st.reads {
 				if _, alsoWritten := st.writes[docKey]; alsoWritten {
 					continue
@@ -1695,7 +1916,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 				return err
 			}
 		}
-		if tx.opts.TrackReadSet {
+		if tx.shouldValidateReadsLocked() {
 			for docKey := range st.reads {
 				if _, alsoWritten := st.writes[docKey]; alsoWritten {
 					continue

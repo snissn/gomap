@@ -2187,6 +2187,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if !ok {
 		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 	}
+	if sel.Locking != nil && sel.Locking.Mode != RowLockNone && c.inReadOnlyTx {
+		return nil, ErrReadOnlyTransaction
+	}
 	if len(args) != sel.NumParam {
 		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
 	}
@@ -2392,6 +2395,22 @@ func executeSelectInTx(
 		return nil, nil, fmt.Errorf("%w: JOIN and UNNEST are not supported inside a transaction", ErrUnsupportedSQL)
 	}
 
+	lockMode := collections.RowLockModeNone
+	lockNoWait := false
+	lockSkipLocked := false
+	if sel.Locking != nil && sel.Locking.Mode != RowLockNone {
+		if len(sel.Locking.Tables) > 0 {
+			for _, tbl := range sel.Locking.Tables {
+				if !strings.EqualFold(tbl, sel.From.Name) && (sel.From.Alias == "" || !strings.EqualFold(tbl, sel.From.Alias)) {
+					return nil, nil, fmt.Errorf("%w: relation %q in FOR UPDATE/SHARE clause not found in FROM clause", ErrSyntax, tbl)
+				}
+			}
+		}
+		lockMode = sqlToCollectionsRowLockMode(sel.Locking.Mode)
+		lockNoWait = sel.Locking.Wait == RowLockNoWait
+		lockSkipLocked = sel.Locking.Wait == RowLockSkipLocked
+	}
+
 	docFmt := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	cs := &CompiledSelect{
 		Explain:      sel.Explain,
@@ -2446,6 +2465,9 @@ func executeSelectInTx(
 
 	// Grouped / Aggregate query path.
 	if plan.GroupBy != nil {
+		if lockMode != collections.RowLockModeNone {
+			return nil, nil, fmt.Errorf("%w: FOR UPDATE/SHARE is not allowed with GROUP BY or aggregate functions", ErrUnsupportedSQL)
+		}
 		res, err := executeGroupedSelectInTx(ctx, col, tx, stagedTemplateJSON, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
 		if err != nil {
 			return nil, nil, err
@@ -2577,6 +2599,15 @@ func executeSelectInTx(
 		if !matched {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
+		if lockMode != collections.RowLockModeNone {
+			acquired, err := tx.LockKey(ctx, sel.From.Name, row.ID, lockMode, lockNoWait, lockSkipLocked)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !acquired {
+				return cs, &query.QueryResult{Columns: cs.Columns}, nil
+			}
+		}
 		rowBytes := int64(len(row.ID)) + 64
 		for _, v := range row.Values {
 			rowBytes += query.ValueApproxBytes(v)
@@ -2604,7 +2635,7 @@ func executeSelectInTx(
 	var memUsed int64
 	var scanned int64
 	stopAfter := 0
-	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 {
+	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 && !lockSkipLocked {
 		off := plan.Offset
 		if off < 0 {
 			off = 0
@@ -2686,22 +2717,44 @@ func executeSelectInTx(
 		})
 	}
 
-	// OFFSET & LIMIT
+	// OFFSET, LIMIT & Row Locking
 	start := plan.Offset
 	if start < 0 {
 		start = 0
 	}
-	if start > len(staged) {
-		start = len(staged)
-	}
-	staged = staged[start:]
-	if plan.Limit > 0 && len(staged) > plan.Limit {
-		staged = staged[:plan.Limit]
-	}
-
-	outRows := make([]query.Row, len(staged))
-	for i, sr := range staged {
-		outRows[i] = sr.row
+	var outRows []query.Row
+	if lockMode != collections.RowLockModeNone {
+		outRows = make([]query.Row, 0, len(staged))
+		skippedOffset := 0
+		for _, sr := range staged {
+			acquired, err := tx.LockKey(ctx, sel.From.Name, sr.row.ID, lockMode, lockNoWait, lockSkipLocked)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !acquired {
+				continue
+			}
+			if skippedOffset < start {
+				skippedOffset++
+				continue
+			}
+			outRows = append(outRows, sr.row)
+			if plan.Limit > 0 && len(outRows) >= plan.Limit {
+				break
+			}
+		}
+	} else {
+		if start > len(staged) {
+			start = len(staged)
+		}
+		staged = staged[start:]
+		if plan.Limit > 0 && len(staged) > plan.Limit {
+			staged = staged[:plan.Limit]
+		}
+		outRows = make([]query.Row, len(staged))
+		for i, sr := range staged {
+			outRows[i] = sr.row
+		}
 	}
 	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
 		return nil, nil, err
@@ -2711,6 +2764,21 @@ func executeSelectInTx(
 		Columns: cs.Columns,
 		Rows:    outRows,
 	}, nil
+}
+
+func sqlToCollectionsRowLockMode(m RowLockMode) collections.RowLockMode {
+	switch m {
+	case RowLockUpdate:
+		return collections.RowLockModeUpdate
+	case RowLockNoKeyUpdate:
+		return collections.RowLockModeNoKeyUpdate
+	case RowLockShare:
+		return collections.RowLockModeShare
+	case RowLockKeyShare:
+		return collections.RowLockModeKeyShare
+	default:
+		return collections.RowLockModeNone
+	}
 }
 
 func checkTxResultSize(rows []query.Row, maxResultBytes int64) error {

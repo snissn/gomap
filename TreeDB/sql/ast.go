@@ -71,8 +71,35 @@ type ExplainOptions struct {
 	Format   string // normalized uppercase: "", "TEXT", "JSON", "XML", "YAML"
 }
 
+// RowLockMode specifies the row-level locking strength for SELECT ... FOR ...
+type RowLockMode uint8
+
+const (
+	RowLockNone RowLockMode = iota
+	RowLockUpdate
+	RowLockNoKeyUpdate
+	RowLockShare
+	RowLockKeyShare
+)
+
+// RowLockWait specifies the wait behavior when a row lock cannot be acquired immediately.
+type RowLockWait uint8
+
+const (
+	RowLockWaitDefault RowLockWait = iota
+	RowLockNoWait
+	RowLockSkipLocked
+)
+
+// SelectLockingClause represents FOR [NO KEY] UPDATE | FOR [KEY] SHARE [OF table, ...] [NOWAIT | SKIP LOCKED].
+type SelectLockingClause struct {
+	Mode   RowLockMode
+	Wait   RowLockWait
+	Tables []string
+}
+
 // SelectStmt represents [WITH ...] SELECT [DISTINCT] ... [FROM ...] [UNNEST ...] [JOIN ...]
-// [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...].
+// [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...] [FOR ...].
 type SelectStmt struct {
 	Explain     bool
 	ExplainOpts *ExplainOptions
@@ -90,6 +117,7 @@ type SelectStmt struct {
 	OrderBy     []OrderByItem
 	Limit       Expr
 	Offset      Expr
+	Locking     *SelectLockingClause
 	NumParam    int
 	HasExtended bool // true when CTEs, literal SELECT, subqueries, windows, or RIGHT/FULL joins are used
 }
