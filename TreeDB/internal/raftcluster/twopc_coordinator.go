@@ -230,9 +230,14 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 }
 
 func appendChecksummedJSONL(f *os.File, op string, payload any) error {
+	_, err := appendChecksummedJSONLWithSync(f, nil, op, payload)
+	return err
+}
+
+func appendChecksummedJSONLWithSync(f *os.File, syncFn func(*os.File) error, op string, payload any) (bool, error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
+		return false, fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
 	}
 	env := twoPCLogEnvelope{
 		Op:      op,
@@ -241,16 +246,24 @@ func appendChecksummedJSONL(f *os.File, op string, payload any) error {
 	}
 	line, err := json.Marshal(env)
 	if err != nil {
-		return fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
+		return false, fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
 	}
 	line = append(line, '\n')
-	if _, err := f.Write(line); err != nil {
-		return fmt.Errorf("raftcluster: write 2pc log: %w", err)
+	n, err := f.Write(line)
+	written := n > 0
+	if err != nil {
+		if written {
+			return true, fmt.Errorf("%w: write 2pc log: %v", collections.ErrCommitAmbiguous, err)
+		}
+		return false, fmt.Errorf("raftcluster: write 2pc log: %w", err)
 	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("raftcluster: fsync 2pc log: %w", err)
+	if syncFn == nil {
+		syncFn = func(file *os.File) error { return file.Sync() }
 	}
-	return nil
+	if err := syncFn(f); err != nil {
+		return true, fmt.Errorf("%w: sync coordinator decision log: %v", collections.ErrCommitAmbiguous, err)
+	}
+	return true, nil
 }
 
 // TwoPCCoordinatorStore is a durable, append-only checksummed JSONL decision
@@ -263,6 +276,7 @@ type TwoPCCoordinatorStore struct {
 	closed  bool
 	records map[string]TwoPCRecord
 	now     func() time.Time
+	syncFn  func(*os.File) error
 }
 
 // OpenTwoPCCoordinatorStore opens or creates a durable 2PC decision log at path
@@ -362,10 +376,16 @@ func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	if err := appendChecksummedJSONL(s.file, twoPCLogOpDecision, rec); err != nil {
+	written, err := appendChecksummedJSONLWithSync(s.file, s.syncFn, twoPCLogOpDecision, rec)
+	if written {
+		// Retain the decision in memory whenever bytes were written to the log
+		// file (even if Sync failed) so conflicting decisions are fenced and
+		// match what disk replay will recover.
+		s.records[txnID] = rec
+	}
+	if err != nil {
 		return err
 	}
-	s.records[txnID] = rec
 	return nil
 }
 
@@ -392,7 +412,7 @@ func (s *TwoPCCoordinatorStore) MarkResolved(ctx context.Context, txnID string) 
 		return nil
 	}
 	now := s.now().UTC()
-	if err := appendChecksummedJSONL(s.file, twoPCLogOpResolve, twoPCResolvePayload{
+	if _, err := appendChecksummedJSONLWithSync(s.file, s.syncFn, twoPCLogOpResolve, twoPCResolvePayload{
 		TxnID:     txnID,
 		UpdatedAt: now,
 	}); err != nil {
@@ -1233,7 +1253,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 			if !present && idx.Sparse {
 				continue
 			}
-			ukey := formatUniqueIndexLockKey(w.Collection, idx.Name, vals)
+			ukey := formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, vals)
 
 			// 1. Conflict against another docID currently holding ukey from steps 0..i-1.
 			if prevID, dup := activeClaims[ukey]; dup && !bytes.Equal(prevID, w.DocumentID) {
@@ -1248,7 +1268,8 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 			// 3. Conflict against live committed documents/secondary index (accounting
 			//    ONLY for deletes/updates that ALREADY executed in steps 0..i-1).
 			if len(fields) == 1 && present && vals[0] != nil {
-				existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, vals[0], 2)
+				lookupVal := canonicalIndexLookupValue(idx.ValueType, vals[0])
+				existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, lookupVal, 2)
 				if lookupErr != nil {
 					return nil, lookupErr
 				}
@@ -1264,7 +1285,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 						if !priorPresent && idx.Sparse {
 							continue
 						}
-						if formatUniqueIndexLockKey(w.Collection, idx.Name, priorVals) != ukey {
+						if formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, priorVals) != ukey {
 							continue
 						}
 					}
@@ -1289,7 +1310,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 						if !priorPresent && idx.Sparse {
 							return true, nil
 						}
-						if formatUniqueIndexLockKey(w.Collection, idx.Name, priorVals) == ukey {
+						if formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, priorVals) == ukey {
 							conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
 							return false, nil
 						}
@@ -1302,7 +1323,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, 
 					if !recPresent && idx.Sparse {
 						return true, nil
 					}
-					if formatUniqueIndexLockKey(w.Collection, idx.Name, recVals) == ukey {
+					if formatUniqueIndexLockKey(w.Collection, idx.Name, idx.ValueType, recVals) == ukey {
 						conflictErr = fmt.Errorf("%w: compound unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
 						return false, nil
 					}
@@ -1442,16 +1463,103 @@ func normalizeJSONScalarIndexValue(v any) any {
 	}
 }
 
-func formatUniqueIndexLockKey(colName, indexName string, vals []any) string {
+func canonicalNumericAsFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x == 0 {
+			x = 0 // normalize -0.0 to +0.0
+		}
+		return x, true
+	case float32:
+		f := float64(x)
+		if f == 0 {
+			f = 0
+		}
+		return f, true
+	case int:
+		return float64(x), true
+	case int32:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	default:
+		return 0, false
+	}
+}
+
+func canonicalNumericAsInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int32:
+		return int64(x), true
+	case int:
+		return int64(x), true
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= math.MinInt64 && x <= math.MaxInt64 {
+			return int64(x), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func canonicalIndexLookupValue(valueType collections.IndexValueType, v any) any {
+	switch valueType {
+	case collections.IndexValueDouble:
+		if f, ok := canonicalNumericAsFloat64(v); ok {
+			return f
+		}
+	case collections.IndexValueInt64:
+		if i, ok := canonicalNumericAsInt64(v); ok {
+			return i
+		}
+	}
+	return v
+}
+
+func formatUniqueIndexLockKey(colName, indexName string, valueType collections.IndexValueType, vals []any) string {
 	var b strings.Builder
 	b.WriteString(colName)
 	b.WriteByte(0)
 	b.WriteString(indexName)
 	for _, v := range vals {
 		b.WriteByte(0)
-		switch x := v.(type) {
-		case nil:
+		if v == nil {
 			b.WriteString("N:")
+			continue
+		}
+		switch valueType {
+		case collections.IndexValueDouble:
+			if f, ok := canonicalNumericAsFloat64(v); ok {
+				b.WriteString("D:")
+				b.WriteString(strconv.FormatUint(math.Float64bits(f), 16))
+				continue
+			}
+		case collections.IndexValueInt64:
+			if i, ok := canonicalNumericAsInt64(v); ok {
+				b.WriteString("I:")
+				b.WriteString(strconv.FormatInt(i, 10))
+				continue
+			}
+		case collections.IndexValueBSONOrderedV2, "":
+			// BSON numeric types (int32, int64, double) compare numerically equal;
+			// canonicalize exact integers to I:<int64> and non-integral floats to D:<bits>.
+			if i, ok := canonicalNumericAsInt64(v); ok {
+				b.WriteString("I:")
+				b.WriteString(strconv.FormatInt(i, 10))
+				continue
+			}
+			if f, ok := canonicalNumericAsFloat64(v); ok {
+				b.WriteString("D:")
+				b.WriteString(strconv.FormatUint(math.Float64bits(f), 16))
+				continue
+			}
+		}
+		switch x := v.(type) {
 		case string:
 			b.WriteString("S:")
 			b.WriteString(x)
@@ -1459,8 +1567,11 @@ func formatUniqueIndexLockKey(colName, indexName string, vals []any) string {
 			b.WriteString("I:")
 			b.WriteString(strconv.FormatInt(x, 10))
 		case float64:
-			b.WriteString("F:")
-			b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+			if x == 0 {
+				x = 0
+			}
+			b.WriteString("D:")
+			b.WriteString(strconv.FormatUint(math.Float64bits(x), 16))
 		case bool:
 			b.WriteString("B:")
 			b.WriteString(strconv.FormatBool(x))

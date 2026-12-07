@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openTestCollectionManagerForTwoPC(t *testing.T) *collections.CollectionManager {
@@ -1187,5 +1188,132 @@ func TestTwoPCShardParticipant_CompoundUniqueIndexConflictAtPrepare(t *testing.T
 	}
 	if err := p.Abort(ctx, "txn-cu-self"); err != nil {
 		t.Fatalf("cleanup Abort txn-cu-self: %v", err)
+	}
+}
+
+func TestTwoPCShardParticipant_UniqueIndexNumericCanonicalEncoding(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.scores",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_score_double_unique",
+			Field:     "score",
+			ValueType: collections.IndexValueDouble,
+			Unique:    true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	// Build two BSON docs with distinct _id: one with int64(1), one with float64(1.0).
+	// Under IndexValueDouble, both encode to canonical float64(1.0) and MUST conflict!
+	docInt64, err := bson.Marshal(bson.D{{Key: "_id", Value: "s1"}, {Key: "score", Value: int64(1)}})
+	if err != nil {
+		t.Fatalf("marshal docInt64: %v", err)
+	}
+	docFloat64, err := bson.Marshal(bson.D{{Key: "_id", Value: "s2"}, {Key: "score", Value: float64(1.0)}})
+	if err != nil {
+		t.Fatalf("marshal docFloat64: %v", err)
+	}
+
+	// 1. Within-batch conflict between int64(1) and float64(1.0).
+	if _, err := p.Prepare(ctx, "txn-num-batch", 1, []Shard2PCWrite{
+		{
+			Collection: "app.scores",
+			DocumentID: []byte("s1"),
+			Document:   docInt64,
+			Op:         Shard2PCWriteInsert,
+		},
+		{
+			Collection: "app.scores",
+			DocumentID: []byte("s2"),
+			Document:   docFloat64,
+			Op:         Shard2PCWriteInsert,
+		},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("int64(1) vs float64(1.0) within batch: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Concurrent prepared conflict between int64(1) and float64(1.0).
+	rcpt, err := p.Prepare(ctx, "txn-num-1", 1, []Shard2PCWrite{{
+		Collection: "app.scores",
+		DocumentID: []byte("s1"),
+		Document:   docInt64,
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare int64(1): %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-num-2", 1, []Shard2PCWrite{{
+		Collection: "app.scores",
+		DocumentID: []byte("s2"),
+		Document:   docFloat64,
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("concurrent prepared int64(1) vs float64(1.0): got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 3. Committed int64(1) vs new float64(1.0).
+	if err := p.Commit(ctx, "txn-num-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit txn-num-1: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-num-3", 1, []Shard2PCWrite{{
+		Collection: "app.scores",
+		DocumentID: []byte("s2"),
+		Document:   docFloat64,
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("committed int64(1) vs new float64(1.0): got %v, want ErrUniqueIndexConflict", err)
+	}
+}
+
+func TestTwoPCCoordinatorStore_SyncFailureAmbiguousAndFencesConflict(t *testing.T) {
+	ctx := context.Background()
+	logPath := filepath.Join(t.TempDir(), "coord-sync-fail.jsonl")
+
+	store, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+
+	// Inject a Sync() failure after the decision bytes have been written to the file.
+	store.syncFn = func(*os.File) error {
+		return errors.New("injected fsync EIO")
+	}
+
+	parts := []TwoPCParticipant{{GroupID: "group-a", Term: 1, PrepareLSN: 1, CommitToken: 1}}
+	err = store.RecordDecision(ctx, "txn-sync-fail", DecisionCommit, parts)
+	if !errors.Is(err, collections.ErrCommitAmbiguous) {
+		t.Fatalf("RecordDecision on Sync failure: got %v, want ErrCommitAmbiguous", err)
+	}
+
+	// Restore normal sync and verify a subsequent conflicting DecisionAbort is fenced!
+	store.syncFn = nil
+	if err := store.RecordDecision(ctx, "txn-sync-fail", DecisionAbort, parts); !errors.Is(err, ErrTwoPCConflictingDecision) {
+		t.Fatalf("conflicting DecisionAbort after post-write Sync failure: got %v, want ErrTwoPCConflictingDecision", err)
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+
+	// Reopening the store recovers the written DecisionCommit cleanly.
+	reopened, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	rec, ok := reopened.LookupDecision("txn-sync-fail")
+	if !ok || rec.Decision != DecisionCommit || rec.Resolved {
+		t.Fatalf("expected reopened DecisionCommit unresolved, got ok=%v rec=%+v", ok, rec)
 	}
 }
