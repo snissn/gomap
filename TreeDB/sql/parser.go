@@ -833,14 +833,8 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 	}
 	if p.cur.Kind == TokLParen {
 		p.advance()
-		if !p.isQueryStart() && p.cur.Kind != TokLParen {
-			return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
-		}
-		sub, err := p.parseSubquerySelect()
+		sub, err := p.parseParenDerivedSource()
 		if err != nil {
-			return nil, err
-		}
-		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
 		j.Subquery = sub
@@ -939,16 +933,17 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 	// Optional FROM clause (omitted for literal SELECT).
 	if p.cur.Kind == TokFrom {
 		p.advance()
-		if p.cur.Kind == TokLParen {
-			p.advance()
-			if !p.isQueryStart() && p.cur.Kind != TokLParen {
-				return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
-			}
-			sub, err := p.parseSubquerySelect()
-			if err != nil {
+		joinGroup := false
+		if p.cur.Kind == TokLParen && p.parenFromIsJoinGroup() {
+			// FROM (a JOIN b ON ...) [JOIN c ON ...]: flatten left-associatively.
+			if err := p.parseFromJoinGroup(stmt, 0); err != nil {
 				return nil, err
 			}
-			if _, err := p.expect(TokRParen); err != nil {
+			joinGroup = true
+		} else if p.cur.Kind == TokLParen {
+			p.advance()
+			sub, err := p.parseParenDerivedSource()
+			if err != nil {
 				return nil, err
 			}
 			stmt.From.Subquery = sub
@@ -969,7 +964,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				stmt.From.Name = tableName
 			}
 		}
-		if p.cur.Kind == TokAs {
+		if joinGroup {
+			// A parenthesized join group cannot take an alias.
+		} else if p.cur.Kind == TokAs {
 			p.advance()
 			alias, err := p.expectIdent()
 			if err != nil {
@@ -1082,13 +1079,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				if err != nil {
 					return nil, err
 				}
-				if stmt.Join != nil {
-					return nil, fmt.Errorf("%w: multiple JOIN clauses are not supported", ErrUnsupportedSQL)
-				}
-				if j.IsRight || j.IsFull || j.TableFunc != nil {
-					stmt.HasExtended = true
-				}
-				stmt.Join = j
+				appendOnJoin(stmt, j)
 
 			default:
 				goto afterFrom
@@ -3859,4 +3850,190 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 		}
 	}
 	return false
+}
+
+// appendOnJoin attaches an ON-based join; later joins chain left-associatively
+// through ExtraJoins, which execMemJoin applies to the accumulated source.
+func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
+	if j.IsRight || j.IsFull || j.TableFunc != nil || stmt.Join != nil {
+		stmt.HasExtended = true
+	}
+	if stmt.Join == nil {
+		stmt.Join = j
+	} else {
+		stmt.ExtraJoins = append(stmt.ExtraJoins, j)
+	}
+}
+
+// parenFromIsJoinGroup reports whether the "(" at the cursor opens a
+// parenthesized join group rather than a subquery or VALUES source.
+func (p *parser) parenFromIsJoinGroup() bool {
+	saved := *p
+	defer func() { *p = saved }()
+	p.advance()
+	if p.cur.Kind == TokValues {
+		return false
+	}
+	for p.cur.Kind == TokLParen {
+		p.advance()
+	}
+	return !p.isQueryStart()
+}
+
+// parseFromJoinGroup parses "( source [join ...] )" (nested parens allowed)
+// into stmt, flattening to From/Join/ExtraJoins in left-associative order.
+func (p *parser) parseFromJoinGroup(stmt *SelectStmt, depth int) error {
+	if depth >= maxParenthesizedSelectDepth {
+		return fmt.Errorf("%w: parenthesized FROM nesting depth exceeds %d", ErrSyntax, maxParenthesizedSelectDepth)
+	}
+	if _, err := p.expect(TokLParen); err != nil {
+		return err
+	}
+	if p.cur.Kind == TokLParen {
+		if err := p.parseFromJoinGroup(stmt, depth+1); err != nil {
+			return err
+		}
+	} else if err := p.parseGroupPrimary(&stmt.From); err != nil {
+		return err
+	}
+	stmt.HasExtended = true
+	for {
+		switch p.cur.Kind {
+		case TokInner, TokLeft, TokRight, TokFull, TokJoin:
+			j, err := p.parseJoin()
+			if err != nil {
+				return err
+			}
+			appendOnJoin(stmt, j)
+		case TokCross:
+			p.advance()
+			if _, err := p.expect(TokJoin); err != nil {
+				return err
+			}
+			j, err := p.parseCrossJoinTarget()
+			if err != nil {
+				return err
+			}
+			appendOnJoin(stmt, j)
+		default:
+			_, err := p.expect(TokRParen)
+			return err
+		}
+	}
+}
+
+// parseGroupPrimary parses the first table (or table function) of a join group.
+func (p *parser) parseGroupPrimary(ref *TableRef) error {
+	name, err := p.parseTableName()
+	if err != nil {
+		return err
+	}
+	isFunc := p.cur.Kind == TokLParen
+	if isFunc {
+		if ref.TableFunc, err = p.parseTableFuncArgs(name); err != nil {
+			return err
+		}
+	} else {
+		ref.Name = name
+		ref.Alias = bareTableQualifier(name)
+	}
+	if p.cur.Kind == TokAs || p.isBareAlias() {
+		if p.cur.Kind == TokAs {
+			p.advance()
+		}
+		if ref.Alias, err = p.expectIdent(); err != nil {
+			return err
+		}
+		if isFunc {
+			if ref.ColumnAliases, err = p.parseOptionalColumnAliases(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// parseParenDerivedSource parses the body of a derived source after "(" up to
+// and including ")": a subquery or a VALUES list.
+func (p *parser) parseParenDerivedSource() (*SelectStmt, error) {
+	var sub *SelectStmt
+	var err error
+	switch {
+	case p.cur.Kind == TokValues:
+		sub, err = p.parseValuesSource()
+	case p.isQueryStart() || p.cur.Kind == TokLParen:
+		sub, err = p.parseSubquerySelect()
+	default:
+		return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return sub, nil
+}
+
+// parseValuesSource parses VALUES (..), (..) [ORDER BY/LIMIT/OFFSET] into a
+// SelectStmt whose Values hold the rows and whose Select items name the
+// default columns column1, column2, ... (used for static schema inference).
+func (p *parser) parseValuesSource() (*SelectStmt, error) {
+	if _, err := p.expect(TokValues); err != nil {
+		return nil, err
+	}
+	var rows [][]Expr
+	for {
+		if _, err := p.expect(TokLParen); err != nil {
+			return nil, err
+		}
+		var row []Expr
+		for {
+			e, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			row = append(row, e)
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		if len(rows) > 0 && len(row) != len(rows[0]) {
+			return nil, fmt.Errorf("%w: VALUES lists must all be the same length (expected %d, got %d)", ErrSyntax, len(rows[0]), len(row))
+		}
+		rows = append(rows, row)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	items := make([]SelectItem, len(rows[0]))
+	for i, e := range rows[0] {
+		items[i] = SelectItem{Expr: e, Alias: fmt.Sprintf("column%d", i+1)}
+	}
+	vals := &SelectStmt{Select: items, Values: rows, HasExtended: true, NumParam: p.maxParamIdx}
+	orderBy, err := p.parseOrderByClause()
+	if err != nil {
+		return nil, err
+	}
+	limit, offset, err := p.parseLimitOffsetClauses()
+	if err != nil {
+		return nil, err
+	}
+	if len(orderBy) == 0 && limit == nil && offset == nil {
+		return vals, nil
+	}
+	return &SelectStmt{
+		Select:      []SelectItem{{Star: true}},
+		From:        TableRef{Subquery: vals, Alias: "__values"},
+		OrderBy:     orderBy,
+		Limit:       limit,
+		Offset:      offset,
+		HasExtended: true,
+		NumParam:    p.maxParamIdx,
+	}, nil
 }

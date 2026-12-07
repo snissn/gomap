@@ -69,6 +69,7 @@ type SelectStmt struct {
 	Distinct    bool
 	With        []*CTEDef
 	Select      []SelectItem
+	Values      [][]Expr // non-nil for a VALUES (...) list; Select carries columnN aliases
 	From        TableRef
 	Unnest      *UnnestClause
 	Join        *JoinClause

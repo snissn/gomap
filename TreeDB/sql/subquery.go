@@ -415,6 +415,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
 	}
+	if stmt.Values != nil {
+		return ec.evalValuesList(stmt, outer)
+	}
 
 	// 1. Materialize CTEs sequentially in definition order.
 	var prevCTEs map[string]*memTable
@@ -5281,3 +5284,46 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 }
 
 var _ = math.MaxInt64
+
+// evalValuesList materializes a VALUES (...), (...) list as a memTable with
+// default column names column1, column2, ...
+func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	emptyTbl := newMemTable(nil)
+	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
+	cols := make([]string, len(stmt.Values[0]))
+	for i := range cols {
+		cols[i] = fmt.Sprintf("column%d", i+1)
+	}
+	tbl := newMemTable(cols)
+	tbl.databaseName = emptyTbl.databaseName
+	tbl.rows = make([][]query.Value, 0, len(stmt.Values))
+	for _, row := range stmt.Values {
+		if len(row) != len(cols) {
+			return nil, fmt.Errorf("%w: VALUES lists must all be the same length", ErrSyntax)
+		}
+		out := make([]query.Value, len(row))
+		for i, e := range row {
+			re, err := ec.resolveSubqueriesInExpr(e, outer, emptyTbl)
+			if err != nil {
+				return nil, err
+			}
+			if exprHasIdent(re) {
+				return nil, fmt.Errorf("%w: VALUES expressions cannot reference columns", ErrUnsupportedSQL)
+			}
+			ce, err := compileMemExpr(re, emptyTbl, ec.params)
+			if err != nil {
+				return nil, err
+			}
+			if out[i], err = ce.eval(nil); err != nil {
+				return nil, err
+			}
+		}
+		if ec.budget != nil {
+			if err := ec.budget.addBytes(estimateRowBytes(out)); err != nil {
+				return nil, err
+			}
+		}
+		tbl.rows = append(tbl.rows, out)
+	}
+	return tbl, nil
+}
