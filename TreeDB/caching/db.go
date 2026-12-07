@@ -30186,9 +30186,8 @@ func (db *DB) RotateActiveValueLogSegments() error {
 	if db.closing.Load() {
 		return backenddb.ErrClosed
 	}
-	for i := range db.lanes {
-		l := &db.lanes[i]
-		if db.isLeafLogAppendLane(l) {
+	for _, l := range db.allValueLogWriterLanesSnapshot() {
+		if l == nil || db.isLeafLogAppendLane(l) {
 			continue
 		}
 		l.vlogMu.Lock()
