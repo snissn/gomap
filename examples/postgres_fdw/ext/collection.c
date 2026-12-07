@@ -1387,6 +1387,47 @@ static bool extract_pushable_preds_ex(List *clauses, Index relid,
       continue;
     }
 
+    /* Bare boolean column Var (e.g. WHERE flag or WHERE flag = true,
+     * which PostgreSQL simplifies to a bare Var) and NOT Var (WHERE NOT flag /
+     * WHERE flag = false). In SQL both match only TRUE / FALSE respectively
+     * (NULL evaluates to false), identical to flag = true / flag = false. */
+    {
+      Expr *bexpr = cl;
+      bool want_val = true;
+      bool is_bool_clause = false;
+      if (IsA(bexpr, BoolExpr)) {
+        BoolExpr *be = (BoolExpr *)bexpr;
+        if (be->boolop == NOT_EXPR && list_length(be->args) == 1) {
+          bexpr = (Expr *)linitial(be->args);
+          want_val = false;
+          is_bool_clause = true;
+        }
+      } else {
+        is_bool_clause = true;
+      }
+      if (is_bool_clause) {
+        if (IsA(bexpr, RelabelType))
+          bexpr = ((RelabelType *)bexpr)->arg;
+        if (IsA(bexpr, Var) && exprType((Node *)bexpr) == BOOLOID) {
+          int ci = -1;
+          char jpath[128];
+          Oid col_oid = InvalidOid;
+          if (match_col_or_jsonb_field(bexpr, relid, m, false, &ci, jpath,
+                                       sizeof(jpath), &col_oid) &&
+              jpath[0] == '\0' && m->col_types[ci] == COL_TYPE_BOOL) {
+            Expr *bconst = (Expr *)makeBoolConst(want_val, false);
+            *out_cols = lappend_int(*out_cols, ci);
+            *out_jpaths = lappend(*out_jpaths, makeString(pstrdup("")));
+            *out_ops = lappend_int(*out_ops, (int)COLL_PRED_EQ);
+            *out_rhs_types = lappend_int(*out_rhs_types, (int)BOOLOID);
+            *out_exprs = lappend(*out_exprs, bconst);
+            pushed++;
+            continue;
+          }
+        }
+      }
+    }
+
     if (IsA(cl, OpExpr)) {
       OpExpr *op = (OpExpr *)cl;
       if (list_length(op->args) == 2) {
