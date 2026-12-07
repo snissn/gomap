@@ -698,8 +698,8 @@ func applyRandomSQLMVCCOpDepth(
 				t.Fatalf("%s: nested BEGIN expected ErrTransactionsUnsupported, got %v", label, err)
 			}
 		case 3:
-			if _, err := q.ExecContext(ctx, `CREATE TABLE bad_tx_ddl (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-				t.Fatalf("%s: DDL inside tx expected ErrTransactionsUnsupported, got %v", label, err)
+			if _, err := q.ExecContext(ctx, `CREATE VIEW bad_tx_ddl AS SELECT 1 AS x`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+				t.Fatalf("%s: unsupported DDL inside tx expected ErrTransactionsUnsupported, got %v", label, err)
 			}
 		}
 		// Immediately verify staged state is intact after rejected statement.
