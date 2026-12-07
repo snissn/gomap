@@ -183,6 +183,11 @@ const (
 	// writes, savepoints, row locks, and write-conflict detection on modified
 	// keys.
 	IsolationReadCommitted
+	// IsolationSerializable provides Serializable Snapshot Isolation (SSI)
+	// with point-read and collection-level range/predicate conflict detection
+	// so concurrent write skew (G2-item) and phantom (G2) cycles are rejected
+	// with ErrTxnConflict.
+	IsolationSerializable
 )
 
 // TransactionOptions configures a single-node COW MVCC multi-document
@@ -234,9 +239,11 @@ type txnCollectionState struct {
 	view              *CollectionReadView
 	meta              CollectionMeta
 	nativeIncarnation uint64
+	nativeDocGen      uint64
 	legacyDomain      *collectionWriteDomain
 	writes            map[string]txnStagedWrite
 	reads             map[string]struct{}
+	scanned           bool
 	snapExisted       map[string]bool   // cached snapshot existence for written/read keys
 	snapDocCache      map[string][]byte // cached snapshot doc bytes for written/read keys
 	snapBaseSeq       map[string]uint64 // per-key txn sequence when baseline was captured
@@ -411,6 +418,7 @@ func (tx *Transaction) RefreshSnapshot() error {
 		view        *CollectionReadView
 		meta        CollectionMeta
 		incarnation uint64
+		docGen      uint64
 	}
 	rebuilt := make(map[string]refreshedView, len(tx.collections))
 	cleanupRebuilt := func() {
@@ -432,6 +440,7 @@ func (tx *Transaction) RefreshSnapshot() error {
 			view        *CollectionReadView
 			meta        CollectionMeta
 			incarnation = st.nativeIncarnation
+			docGen      = st.nativeDocGen
 			err         error
 		)
 		if m.nativeJSON != nil {
@@ -445,6 +454,7 @@ func (tx *Transaction) RefreshSnapshot() error {
 			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
 				if !st.hasWrites && !tx.hasRowLockOnCollectionLocked(name) {
 					incarnation = view.nativeRead.collection.incarnation
+					docGen = view.nativeRead.collection.documentGeneration
 				}
 			}
 		} else {
@@ -471,6 +481,7 @@ func (tx *Transaction) RefreshSnapshot() error {
 			view:        view,
 			meta:        meta,
 			incarnation: incarnation,
+			docGen:      docGen,
 		}
 	}
 
@@ -483,6 +494,7 @@ func (tx *Transaction) RefreshSnapshot() error {
 		st.view = rv.view
 		st.meta = rv.meta
 		st.nativeIncarnation = rv.incarnation
+		st.nativeDocGen = rv.docGen
 
 		// Prune cached baselines for keys that are neither currently staged for
 		// write nor protected by a row lock held by this transaction, so future
@@ -572,7 +584,7 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 	if err != nil {
 		return dst[:0], false, err
 	}
-	if tx.opts.TrackReadSet {
+	if tx.shouldTrackReadsLocked() {
 		tx.recordReadLocked(st, documentID)
 	}
 	if st.writes != nil {
@@ -611,6 +623,7 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 	if err != nil {
 		return false, err
 	}
+	st.scanned = true
 
 	// Collect sorted staged writes for this collection (if any).
 	var staged []txnStagedWrite
@@ -635,7 +648,7 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 			stopped = true
 			return false, nil
 		}
-		if tx.opts.TrackReadSet {
+		if tx.shouldTrackReadsLocked() {
 			tx.recordReadLocked(st, id)
 		}
 		emitted++
@@ -718,6 +731,9 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	if err != nil {
 		return nil, err
 	}
+	if tx.shouldTrackReadsLocked() {
+		tx.recordReadLocked(st, id)
+	}
 	exists, err := tx.keyExistsLocked(st, id)
 	if err != nil {
 		return nil, err
@@ -756,6 +772,9 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return false, err
+	}
+	if tx.shouldTrackReadsLocked() {
+		tx.recordReadLocked(st, id)
 	}
 	exists, err := tx.keyExistsLocked(st, id)
 	if err != nil {
@@ -801,7 +820,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 	if err != nil {
 		return false, false, err
 	}
-	if tx.opts.TrackReadSet {
+	if tx.shouldTrackReadsLocked() {
 		tx.recordReadLocked(st, ownedID)
 	}
 	var current []byte
@@ -862,6 +881,9 @@ func (tx *Transaction) Delete(collectionName string, id []byte) (bool, error) {
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return false, err
+	}
+	if tx.shouldTrackReadsLocked() {
+		tx.recordReadLocked(st, id)
 	}
 	exists, err := tx.keyExistsLocked(st, id)
 	if err != nil {
@@ -967,7 +989,15 @@ func (tx *Transaction) LockKey(ctx context.Context, collectionName string, id []
 	}
 }
 
+func (tx *Transaction) shouldTrackReadsLocked() bool {
+	return tx.opts.TrackReadSet || tx.opts.Isolation == IsolationSerializable
+}
+
 func (tx *Transaction) shouldValidateReadsLocked() bool {
+	return tx.opts.TrackReadSet || tx.opts.Isolation == IsolationSerializable || tx.hasRowLocks
+}
+
+func (tx *Transaction) shouldValidateReadOnlyCommitLocked() bool {
 	return tx.opts.TrackReadSet || tx.hasRowLocks
 }
 
@@ -1043,7 +1073,7 @@ func (tx *Transaction) Validate(ctx context.Context) error {
 		}
 	}
 	if !hasAnyWrites {
-		if tx.shouldValidateReadsLocked() && tx.hasAnyReadsLocked() {
+		if tx.shouldValidateReadOnlyCommitLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
 			err := tx.validateReadOnlyConflictsLocked()
@@ -1237,7 +1267,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 			}
 			return tx.closeLocked(false)
 		}
-		if tx.shouldValidateReadsLocked() && tx.hasAnyReadsLocked() {
+		if tx.shouldValidateReadOnlyCommitLocked() && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
 			err := tx.validateReadOnlyConflictsLocked()
@@ -1344,11 +1374,13 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		if remaining == 0 {
 			if commitMuHeld {
 				clear(tx.manager.txnKeyVer)
+				clear(tx.manager.txnCollectionVer)
 				tx.manager.txnEvictedSeq = 0
 				txnManagerRowLocks.Delete(tx.manager)
 			} else if tx.manager.txnCommitMu.TryLock() {
 				if tx.manager.activeTxnCount.Load() == 0 {
 					clear(tx.manager.txnKeyVer)
+					clear(tx.manager.txnCollectionVer)
 					tx.manager.txnEvictedSeq = 0
 					txnManagerRowLocks.Delete(tx.manager)
 				}
@@ -1375,6 +1407,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	var (
 		view              *CollectionReadView
 		nativeIncarnation uint64
+		nativeDocGen      uint64
 		legacyDomain      *collectionWriteDomain
 	)
 	if tx.manager.nativeJSON != nil {
@@ -1386,6 +1419,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 			view = nil
 		} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
 			nativeIncarnation = view.nativeRead.collection.incarnation
+			nativeDocGen = view.nativeRead.collection.documentGeneration
 		}
 		if nativeIncarnation == 0 {
 			liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
@@ -1464,6 +1498,7 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		view:              view,
 		meta:              meta,
 		nativeIncarnation: nativeIncarnation,
+		nativeDocGen:      nativeDocGen,
 		legacyDomain:      legacyDomain,
 	}
 	if tx.collections == nil {
@@ -1601,7 +1636,20 @@ func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite
 
 func (tx *Transaction) hasAnyReadsLocked() bool {
 	for _, st := range tx.collections {
-		if len(st.reads) > 0 {
+		if len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tx *Transaction) checkCollectionVersionConflictLocked(colName string) bool {
+	m := tx.manager
+	if m.txnEvictedSeq > tx.startSeq {
+		return true
+	}
+	if m.txnCollectionVer != nil {
+		if ver, ok := m.txnCollectionVer[colName]; ok && ver > tx.startSeq {
 			return true
 		}
 	}
@@ -1637,7 +1685,13 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 	if m.txnKeyVer == nil {
 		m.txnKeyVer = make(map[txnKeyID]uint64, 64)
 	}
+	if m.txnCollectionVer == nil {
+		m.txnCollectionVer = make(map[string]uint64, 16)
+	}
 	for colName, st := range tx.collections {
+		if st.hasWrites && len(st.writes) > 0 {
+			m.txnCollectionVer[colName] = newSeq
+		}
 		for docKey := range st.writes {
 			if len(m.txnKeyVer) >= txnKeyVerMaxEntries {
 				clear(m.txnKeyVer)
@@ -1655,10 +1709,14 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	}
 	colNames := make([]string, 0, len(tx.collections))
 	for colName, st := range tx.collections {
-		if len(st.reads) == 0 {
+		checkScan := tx.opts.Isolation == IsolationSerializable && st.scanned
+		if len(st.reads) == 0 && !checkScan {
 			continue
 		}
 		colNames = append(colNames, colName)
+		if checkScan && tx.checkCollectionVersionConflictLocked(colName) {
+			return ErrTxnConflict
+		}
 		for docKey := range st.reads {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
 				return ErrTxnConflict
@@ -1685,6 +1743,11 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 			st := tx.collections[b.name]
 			if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
 				return ErrTxnConflict
+			}
+			if tx.opts.Isolation == IsolationSerializable && st.scanned {
+				if b.probe.collection == nil || b.probe.collection.documentGeneration != st.nativeDocGen {
+					return ErrTxnConflict
+				}
 			}
 		}
 		for _, colName := range colNames {
@@ -1740,6 +1803,15 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 		if cat == nil {
 			return ErrTxnConflict
 		}
+		if tx.opts.Isolation == IsolationSerializable && st.scanned {
+			var snapPrimaryRoot uint64
+			if st.view != nil && st.view.catalog != nil {
+				snapPrimaryRoot = st.view.catalog.rootID(st.view.catalog.primaryRootName)
+			}
+			if cat.rootID(cat.primaryRootName) != snapPrimaryRoot {
+				return ErrTxnConflict
+			}
+		}
 		for docKey := range st.reads {
 			var (
 				liveDoc   []byte
@@ -1770,7 +1842,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		if hasWrites {
 			writeColNames = append(writeColNames, name)
 		}
-		if hasWrites || (tx.shouldValidateReadsLocked() && len(st.reads) > 0) {
+		if hasWrites || (tx.shouldValidateReadsLocked() && (len(st.reads) > 0 || (tx.opts.Isolation == IsolationSerializable && st.scanned))) {
 			boundColNames = append(boundColNames, name)
 			boundCols[name] = struct{}{}
 		}
@@ -1778,10 +1850,15 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	sort.Strings(writeColNames)
 	sort.Strings(boundColNames)
 
-	// 1. Version-based conflict check (catches ABA and read-set conflicts).
+	// 1. Version-based conflict check (catches ABA, point-read, and serializable scan conflicts).
 	for colName, st := range tx.collections {
 		for docKey := range st.writes {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
+				return ErrTxnConflict
+			}
+		}
+		if tx.opts.Isolation == IsolationSerializable && st.scanned {
+			if tx.checkCollectionVersionConflictLocked(colName) {
 				return ErrTxnConflict
 			}
 		}
@@ -1795,7 +1872,8 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 	}
 
 	// 2. Open atomic NativeJSONTxn across all written and read-tracked collections
-	// and verify every bound collection still has the exact same incarnation.
+	// and verify every bound collection still has the exact same incarnation
+	// (and documentGeneration for serializable scanned collections).
 	ntx, err := tx.manager.nativeJSON.Begin(boundColNames[0], boundColNames[1:]...)
 	if err != nil {
 		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
@@ -1810,6 +1888,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context, validateOnly bool
 		st := tx.collections[b.name]
 		if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
 			return ErrTxnConflict
+		}
+		if tx.opts.Isolation == IsolationSerializable && st.scanned {
+			if b.probe.collection == nil || b.probe.collection.documentGeneration != st.nativeDocGen {
+				return ErrTxnConflict
+			}
 		}
 	}
 
@@ -2124,6 +2207,19 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			return fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
 		}
 		liveCatalogs[colName] = cat
+
+		if tx.opts.Isolation == IsolationSerializable && st.scanned {
+			if tx.checkCollectionVersionConflictLocked(colName) {
+				return ErrTxnConflict
+			}
+			var snapPrimaryRoot uint64
+			if st.view != nil && st.view.catalog != nil {
+				snapPrimaryRoot = st.view.catalog.rootID(st.view.catalog.primaryRootName)
+			}
+			if cat.rootID(cat.primaryRootName) != snapPrimaryRoot {
+				return ErrTxnConflict
+			}
+		}
 
 		checkKey := func(docKey string) error {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {

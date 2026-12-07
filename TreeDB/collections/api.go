@@ -461,11 +461,12 @@ type CollectionManager struct {
 	ttlDone                                 chan struct{}
 	ttlRunning                              bool
 
-	txnCommitMu    sync.Mutex
-	txnSeq         atomic.Uint64
-	activeTxnCount atomic.Int64
-	txnKeyVer      map[txnKeyID]uint64
-	txnEvictedSeq  uint64
+	txnCommitMu      sync.Mutex
+	txnSeq           atomic.Uint64
+	activeTxnCount   atomic.Int64
+	txnKeyVer        map[txnKeyID]uint64
+	txnCollectionVer map[string]uint64
+	txnEvictedSeq    uint64
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex

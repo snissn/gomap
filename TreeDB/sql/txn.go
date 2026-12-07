@@ -901,9 +901,10 @@ func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.
 		txOpts.Isolation = collections.IsolationRepeatableRead
 	case stdsql.LevelReadCommitted:
 		txOpts.Isolation = collections.IsolationReadCommitted
+	case stdsql.LevelSerializable:
+		txOpts.Isolation = collections.IsolationSerializable
 	default:
-		// Reject LevelSerializable (no range/phantom predicate locking) and
-		// other unsupported isolation levels fail-closed.
+		// Reject unsupported isolation levels fail-closed.
 		return nil, fmt.Errorf("%w: isolation level %s is not supported", ErrTransactionsUnsupported, stdsql.IsolationLevel(opts.Isolation))
 	}
 

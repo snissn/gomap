@@ -422,10 +422,18 @@ func TestSQLTxn_ReadOnlySnapshotAndIsolationLevels(t *testing.T) {
 		t.Fatalf("read-only Commit: %v", err)
 	}
 
-	// LevelSerializable is rejected fail-closed because scan phantom/range
-	// locking is not implemented; only snapshot isolation is honored.
-	if _, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-		t.Fatalf("BeginTx Serializable: expected ErrTransactionsUnsupported, got %v", err)
+	// LevelSerializable is supported via SSI read-set + scan conflict detection.
+	serTx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
+	if err != nil {
+		t.Fatalf("BeginTx Serializable: unexpected error: %v", err)
+	}
+	if err := serTx.Rollback(); err != nil {
+		t.Fatalf("Rollback Serializable: %v", err)
+	}
+
+	// LevelReadUncommitted is rejected fail-closed.
+	if _, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadUncommitted}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("BeginTx ReadUncommitted: expected ErrTransactionsUnsupported, got %v", err)
 	}
 }
 

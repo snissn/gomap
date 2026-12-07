@@ -1112,3 +1112,398 @@ func TestPGWire_ElleSavepointAndOnConflict(t *testing.T) {
 		})
 	}
 }
+
+// TestPGWire_ElleSerializableHistory executes concurrent SERIALIZABLE workloads
+// over live pgwire sessions for both JSON and native row tables and verifies:
+//   - Zero G2-item (write skew) anomalies: on-call doctor invariant SUM(v) >= 1
+//     never drops to 0 under concurrent point-read + write transactions.
+//   - Zero G2 (phantom) anomalies: mutual-exclusion predicate invariant never
+//     permits both v=1 and v=2 rows to coexist.
+//   - Zero cycles in the full Adya ww + wr + rw dependency graph over a
+//     concurrent list-append history under BEGIN ISOLATION LEVEL SERIALIZABLE.
+//
+// References: snissn/gomap#6798.
+func TestPGWire_ElleSerializableHistory(t *testing.T) {
+	for _, spec := range []struct {
+		name           string
+		pkCol          string
+		ddlSkew        string
+		seedSkew       string
+		ddlPhantom     string
+		insertPhantomF string
+		ddlList        string
+		seedListF      string
+	}{
+		{
+			name:           "json",
+			pkCol:          "_id",
+			ddlSkew:        `CREATE TABLE elle_ssi_skew WITH (document_format = 'json')`,
+			seedSkew:       `INSERT INTO elle_ssi_skew (_id, id, v) VALUES ('d1', 'd1', 1), ('d2', 'd2', 1)`,
+			ddlPhantom:     `CREATE TABLE elle_ssi_phantom WITH (document_format = 'json')`,
+			insertPhantomF: `INSERT INTO elle_ssi_phantom (_id, id, v) VALUES ('%s', '%s', %d)`,
+			ddlList:        `CREATE TABLE elle_ssi_list WITH (document_format = 'json')`,
+			seedListF:      `INSERT INTO elle_ssi_list (_id, id, log) VALUES ('k%d', 'k%d', '')`,
+		},
+		{
+			name:           "row",
+			pkCol:          "id",
+			ddlSkew:        `CREATE TABLE elle_ssi_skew (id TEXT PRIMARY KEY, v INT) ENGINE = row`,
+			seedSkew:       `INSERT INTO elle_ssi_skew (id, v) VALUES ('d1', 1), ('d2', 1)`,
+			ddlPhantom:     `CREATE TABLE elle_ssi_phantom (id TEXT PRIMARY KEY, v INT) ENGINE = row`,
+			insertPhantomF: `INSERT INTO elle_ssi_phantom (id, v) VALUES ('%s', %d)`,
+			ddlList:        `CREATE TABLE elle_ssi_list (id TEXT PRIMARY KEY, log TEXT) ENGINE = row`,
+			seedListF:      `INSERT INTO elle_ssi_list (id, log) VALUES ('k%d', '')`,
+		},
+	} {
+		t.Run(spec.name, func(t *testing.T) {
+			var env *testEnv
+			if spec.name == "row" {
+				env = startNativeTestServer(t, Config{})
+			} else {
+				env = startTestServer(t, Config{})
+			}
+			setup := dialPG(t, "tcp", env.addr, false)
+			defer setup.close()
+
+			t.Run("G2Item_OnCallWriteSkewInvariant", func(t *testing.T) {
+				if err := hermitageExec(setup, spec.ddlSkew); err != nil {
+					t.Fatalf("CREATE TABLE elle_ssi_skew: %v", err)
+				}
+				if err := hermitageExec(setup, spec.seedSkew); err != nil {
+					t.Fatalf("seed elle_ssi_skew: %v", err)
+				}
+				const rounds = 20
+				for round := 0; round < rounds; round++ {
+					if err := hermitageExec(setup, `UPDATE elle_ssi_skew SET v = 1`); err != nil {
+						t.Fatalf("round %d reset: %v", round, err)
+					}
+					var (
+						wg        sync.WaitGroup
+						committed atomic.Int64
+						conflicts atomic.Int64
+						otherErrs atomic.Int64
+					)
+					startCh := make(chan struct{})
+					for idx, pair := range [][2]string{{"d1", "d2"}, {"d2", "d1"}} {
+						wg.Add(1)
+						go func(worker int, mine, other string) {
+							defer wg.Done()
+							c := dialPG(t, "tcp", env.addr, false)
+							defer c.close()
+							<-startCh
+							if err := hermitageExec(c, `BEGIN ISOLATION LEVEL SERIALIZABLE`); err != nil {
+								otherErrs.Add(1)
+								return
+							}
+							ov, err := hermitageScalar(t, c, fmt.Sprintf(`SELECT v FROM elle_ssi_skew WHERE %s = '%s'`, spec.pkCol, other))
+							if err != nil {
+								_ = hermitageExec(c, `ROLLBACK`)
+								otherErrs.Add(1)
+								return
+							}
+							if ov == "1" {
+								if err := hermitageExec(c, fmt.Sprintf(`UPDATE elle_ssi_skew SET v = 0 WHERE %s = '%s'`, spec.pkCol, mine)); err != nil {
+									_ = hermitageExec(c, `ROLLBACK`)
+									if isSerializationConflict(err) {
+										conflicts.Add(1)
+									} else {
+										otherErrs.Add(1)
+									}
+									return
+								}
+							}
+							if err := hermitageExec(c, `COMMIT`); err != nil {
+								_ = hermitageExec(c, `ROLLBACK`)
+								if isSerializationConflict(err) {
+									conflicts.Add(1)
+								} else {
+									otherErrs.Add(1)
+								}
+								return
+							}
+							committed.Add(1)
+						}(idx, pair[0], pair[1])
+					}
+					close(startCh)
+					wg.Wait()
+					if otherErrs.Load() != 0 {
+						t.Fatalf("round %d unexpected errors: %d", round, otherErrs.Load())
+					}
+					sumStr, err := hermitageScalar(t, setup, `SELECT SUM(v) FROM elle_ssi_skew`)
+					if err != nil {
+						t.Fatalf("round %d SUM(v): %v", round, err)
+					}
+					if sumVal, _ := strconv.Atoi(sumStr); sumVal < 1 {
+						t.Fatalf("round %d G2-item write skew violation: SUM(v)=%d (committed=%d conflicts=%d)",
+							round, sumVal, committed.Load(), conflicts.Load())
+					}
+				}
+			})
+
+			t.Run("G2_PhantomMutualExclusionInvariant", func(t *testing.T) {
+				if err := hermitageExec(setup, spec.ddlPhantom); err != nil {
+					t.Fatalf("CREATE TABLE elle_ssi_phantom: %v", err)
+				}
+				const rounds = 15
+				for round := 0; round < rounds; round++ {
+					if err := hermitageExec(setup, `DELETE FROM elle_ssi_phantom`); err != nil {
+						t.Fatalf("round %d DELETE: %v", round, err)
+					}
+					var (
+						wg        sync.WaitGroup
+						otherErrs atomic.Int64
+					)
+					startCh := make(chan struct{})
+					for idx, pair := range [][2]int{{1, 2}, {2, 1}} {
+						wg.Add(1)
+						go func(worker, mine, other int) {
+							defer wg.Done()
+							c := dialPG(t, "tcp", env.addr, false)
+							defer c.close()
+							<-startCh
+							if err := hermitageExec(c, `BEGIN ISOLATION LEVEL SERIALIZABLE`); err != nil {
+								otherErrs.Add(1)
+								return
+							}
+							cntStr, err := hermitageScalar(t, c, fmt.Sprintf(`SELECT COUNT(*) FROM elle_ssi_phantom WHERE v = %d`, other))
+							if err != nil {
+								_ = hermitageExec(c, `ROLLBACK`)
+								otherErrs.Add(1)
+								return
+							}
+							if cntStr == "0" {
+								rowID := fmt.Sprintf("r%d_w%d", round, worker)
+								var ins string
+								if spec.name == "json" {
+									ins = fmt.Sprintf(spec.insertPhantomF, rowID, rowID, mine)
+								} else {
+									ins = fmt.Sprintf(spec.insertPhantomF, rowID, mine)
+								}
+								if err := hermitageExec(c, ins); err != nil {
+									_ = hermitageExec(c, `ROLLBACK`)
+									if !isSerializationConflict(err) {
+										otherErrs.Add(1)
+									}
+									return
+								}
+							}
+							if err := hermitageExec(c, `COMMIT`); err != nil {
+								_ = hermitageExec(c, `ROLLBACK`)
+								if !isSerializationConflict(err) {
+									otherErrs.Add(1)
+								}
+							}
+						}(idx, pair[0], pair[1])
+					}
+					close(startCh)
+					wg.Wait()
+					if otherErrs.Load() != 0 {
+						t.Fatalf("round %d unexpected errors: %d", round, otherErrs.Load())
+					}
+					c1Str, err := hermitageScalar(t, setup, `SELECT COUNT(*) FROM elle_ssi_phantom WHERE v = 1`)
+					if err != nil {
+						t.Fatalf("round %d COUNT v=1: %v", round, err)
+					}
+					c2Str, err := hermitageScalar(t, setup, `SELECT COUNT(*) FROM elle_ssi_phantom WHERE v = 2`)
+					if err != nil {
+						t.Fatalf("round %d COUNT v=2: %v", round, err)
+					}
+					if c1Str != "0" && c2Str != "0" {
+						t.Fatalf("round %d G2 phantom violation: both v=1 (count=%s) and v=2 (count=%s) exist", round, c1Str, c2Str)
+					}
+				}
+			})
+
+			t.Run("FullAdyaWW_WR_RW_CycleFree", func(t *testing.T) {
+				const (
+					numKeys    = 4
+					numWorkers = 4
+					txnsPerWkr = 20
+				)
+				if err := hermitageExec(setup, spec.ddlList); err != nil {
+					t.Fatalf("CREATE TABLE elle_ssi_list: %v", err)
+				}
+				for i := 0; i < numKeys; i++ {
+					var q string
+					if spec.name == "json" {
+						q = fmt.Sprintf(spec.seedListF, i, i)
+					} else {
+						q = fmt.Sprintf(spec.seedListF, i)
+					}
+					if err := hermitageExec(setup, q); err != nil {
+						t.Fatalf("seed k%d: %v", i, err)
+					}
+				}
+
+				var (
+					nextTxnID atomic.Int64
+					recMu     sync.Mutex
+					records   []elleListTxnRecord
+					otherErrs atomic.Int64
+					wg        sync.WaitGroup
+				)
+				for w := 0; w < numWorkers; w++ {
+					wg.Add(1)
+					go func(worker int) {
+						defer wg.Done()
+						rng := rand.New(rand.NewSource(int64(679800 + worker)))
+						c := dialPG(t, "tcp", env.addr, false)
+						defer c.close()
+
+						for step := 0; step < txnsPerWkr; step++ {
+							tid := int(nextTxnID.Add(1))
+							rec := elleListTxnRecord{
+								txnID:  tid,
+								reads:  make(map[string][]int),
+								writes: make(map[string]int),
+							}
+							if err := hermitageExec(c, `BEGIN ISOLATION LEVEL SERIALIZABLE`); err != nil {
+								t.Errorf("worker %d step %d BEGIN err: %v", worker, step, err)
+								otherErrs.Add(1)
+								continue
+							}
+							kRead := fmt.Sprintf("k%d", rng.Intn(numKeys))
+							kWrite := fmt.Sprintf("k%d", rng.Intn(numKeys))
+							sRead, e1 := hermitageScalar(t, c, fmt.Sprintf(`SELECT log FROM elle_ssi_list WHERE %s = '%s'`, spec.pkCol, kRead))
+							if e1 != nil {
+								t.Errorf("worker %d step %d SELECT kRead err: %v", worker, step, e1)
+								_ = hermitageExec(c, `ROLLBACK`)
+								otherErrs.Add(1)
+								continue
+							}
+							rec.reads[kRead] = parseElleList(sRead)
+
+							sWrite := sRead
+							if kWrite != kRead {
+								s2, e2 := hermitageScalar(t, c, fmt.Sprintf(`SELECT log FROM elle_ssi_list WHERE %s = '%s'`, spec.pkCol, kWrite))
+								if e2 != nil {
+									t.Errorf("worker %d step %d SELECT kWrite err: %v", worker, step, e2)
+									_ = hermitageExec(c, `ROLLBACK`)
+									otherErrs.Add(1)
+									continue
+								}
+								sWrite = s2
+								rec.reads[kWrite] = parseElleList(sWrite)
+							}
+							nextLog := strconv.Itoa(tid)
+							if sWrite != "" {
+								nextLog = sWrite + "," + nextLog
+							}
+							if err := hermitageExec(c, fmt.Sprintf(`UPDATE elle_ssi_list SET log = '%s' WHERE %s = '%s'`, nextLog, spec.pkCol, kWrite)); err != nil {
+								_ = hermitageExec(c, `ROLLBACK`)
+								if !isSerializationConflict(err) {
+									t.Errorf("worker %d step %d UPDATE err: %v", worker, step, err)
+									otherErrs.Add(1)
+								}
+								rec.aborted = true
+								recMu.Lock()
+								records = append(records, rec)
+								recMu.Unlock()
+								continue
+							}
+							rec.writes[kWrite] = tid
+							if err := hermitageExec(c, `COMMIT`); err != nil {
+								_ = hermitageExec(c, `ROLLBACK`)
+								if !isSerializationConflict(err) {
+									t.Errorf("worker %d step %d COMMIT err: %v", worker, step, err)
+									otherErrs.Add(1)
+								}
+								rec.aborted = true
+							} else {
+								rec.committed = true
+							}
+							recMu.Lock()
+							records = append(records, rec)
+							recMu.Unlock()
+						}
+					}(w)
+				}
+				wg.Wait()
+
+				if otherErrs.Load() != 0 {
+					t.Fatalf("Elle-SSI (%s) unexpected errors: %d", spec.name, otherErrs.Load())
+				}
+
+				// Read final lists per key.
+				finalLists := make(map[string][]int, numKeys)
+				posInKey := make(map[string]map[int]int, numKeys)
+				for i := 0; i < numKeys; i++ {
+					k := fmt.Sprintf("k%d", i)
+					s, err := hermitageScalar(t, setup, fmt.Sprintf(`SELECT log FROM elle_ssi_list WHERE %s = '%s'`, spec.pkCol, k))
+					if err != nil {
+						t.Fatalf("final SELECT %s: %v", k, err)
+					}
+					list := parseElleList(s)
+					finalLists[k] = list
+					pos := make(map[int]int, len(list))
+					for idx, id := range list {
+						pos[id] = idx
+					}
+					posInKey[k] = pos
+				}
+
+				// Build full Adya DSG with ww, wr, AND rw (anti-dependency) edges.
+				adj := make(map[int]map[int]struct{})
+				addEdge := func(u, v int) {
+					if u == v {
+						return
+					}
+					if adj[u] == nil {
+						adj[u] = make(map[int]struct{})
+					}
+					adj[u][v] = struct{}{}
+				}
+
+				committedCount := 0
+				for _, r := range records {
+					if !r.committed {
+						continue
+					}
+					committedCount++
+					// Verify every committed write survived in final list (no lost updates).
+					for k, tid := range r.writes {
+						if _, ok := posInKey[k][tid]; !ok {
+							t.Fatalf("Elle-SSI (%s) lost committed write txn=%d on %s (final=%v)", spec.name, tid, k, finalLists[k])
+						}
+					}
+				}
+				if committedCount == 0 {
+					t.Fatalf("Elle-SSI (%s) committed 0 transactions", spec.name)
+				}
+
+				// ww edges from final version order per key.
+				for _, list := range finalLists {
+					for i := 0; i+1 < len(list); i++ {
+						addEdge(list[i], list[i+1])
+					}
+				}
+				// wr and rw edges from observed reads per committed txn.
+				for _, r := range records {
+					if !r.committed {
+						continue
+					}
+					for k, obs := range r.reads {
+						list := finalLists[k]
+						if len(obs) > 0 {
+							lastSeen := obs[len(obs)-1]
+							// wr: lastSeen -> r.txnID
+							addEdge(lastSeen, r.txnID)
+							// rw: r.txnID -> next version after lastSeen in finalLists[k]
+							if idx, ok := posInKey[k][lastSeen]; ok && idx+1 < len(list) {
+								addEdge(r.txnID, list[idx+1])
+							}
+						} else if len(list) > 0 {
+							// Observed empty list: rw edge to the very first writer of k.
+							addEdge(r.txnID, list[0])
+						}
+					}
+				}
+
+				if cyc, path := hasDirectedCycle(adj); cyc {
+					t.Fatalf("Elle-SSI (%s) serializability violation! Cycle in ww+wr+rw DSG: %v", spec.name, path)
+				}
+				t.Logf("Elle-SSI (%s) passed: committed=%d/%d zero ww+wr+rw cycles", spec.name, committedCount, len(records))
+			})
+		})
+	}
+}
