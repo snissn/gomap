@@ -115,6 +115,10 @@ func TestFromParensAndValues(t *testing.T) {
 			nil, []string{"a2"}},
 		{"paren single table", `SELECT id FROM (a) ORDER BY id LIMIT 1`,
 			nil, []string{"1"}},
+		{"double-paren values", `SELECT * FROM ((VALUES (1, 'x'))) AS v(c1, c2)`,
+			[]string{"c1", "c2"}, []string{"1|x"}},
+		{"later values rows correlate", `SELECT a.id, (SELECT max(n) FROM (VALUES (0), (a.id * 10)) AS v(n)) FROM a ORDER BY a.id`,
+			nil, []string{"1|10", "2|20", "3|30"}},
 		{"paren cross join inside", `SELECT count(*) FROM (a CROSS JOIN b)`,
 			nil, []string{"9"}},
 	}
@@ -139,6 +143,7 @@ func TestFromParensAndValuesErrors(t *testing.T) {
 		{"ragged values", `SELECT * FROM (VALUES (1, 2), (3)) AS v`, "same length"},
 		{"too many aliases", `SELECT * FROM (VALUES (1, 2)) AS v(a, b, c)`, "columns"},
 		{"values column ref", `SELECT * FROM (VALUES (id)) AS v`, ""},
+		{"comma then ON join", `SELECT * FROM a, b RIGHT JOIN c ON b.id = c.b_id`, "comma"},
 		{"unclosed group", `SELECT * FROM (a JOIN b ON a.id = b.a_id`, ""},
 		{"join group alias unsupported", `SELECT * FROM (a JOIN b ON a.id = b.a_id) AS g`, ""},
 	}

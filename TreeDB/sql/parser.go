@@ -999,9 +999,11 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		}
 
 		// Optional UNNEST and/or JOIN clauses.
+		hasCommaJoin := false
 		for {
 			switch p.cur.Kind {
 			case TokComma:
+				hasCommaJoin = true
 				p.advance()
 				if p.cur.Kind == TokUnnest {
 					u, err := p.parseUnnest()
@@ -1075,6 +1077,11 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				stmt.Unnest = u
 
 			case TokInner, TokLeft, TokRight, TokFull, TokJoin:
+				if hasCommaJoin {
+					// JOIN binds tighter than ",", so "a, b JOIN c ON ..." is a, (b JOIN c);
+					// that shape is not representable as a left-deep chain.
+					return nil, fmt.Errorf("%w: JOIN ... ON after a comma-separated FROM item is not supported", ErrUnsupportedSQL)
+				}
 				j, err := p.parseJoin()
 				if err != nil {
 					return nil, err
@@ -3870,14 +3877,10 @@ func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
 func (p *parser) parenFromIsJoinGroup() bool {
 	saved := *p
 	defer func() { *p = saved }()
-	p.advance()
-	if p.cur.Kind == TokValues {
-		return false
-	}
 	for p.cur.Kind == TokLParen {
 		p.advance()
 	}
-	return !p.isQueryStart()
+	return p.cur.Kind != TokValues && !p.isQueryStart()
 }
 
 // parseFromJoinGroup parses "( source [join ...] )" (nested parens allowed)
@@ -3961,6 +3964,21 @@ func (p *parser) parseParenDerivedSource() (*SelectStmt, error) {
 	switch {
 	case p.cur.Kind == TokValues:
 		sub, err = p.parseValuesSource()
+	case p.cur.Kind == TokLParen && p.parenWrapsValues():
+		// ((VALUES ...)): unwrap the extra parentheses.
+		n := 0
+		for p.cur.Kind == TokLParen && n < maxParenthesizedSelectDepth {
+			p.advance()
+			n++
+		}
+		if sub, err = p.parseValuesSource(); err != nil {
+			return nil, err
+		}
+		for ; n > 0; n-- {
+			if _, err = p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+		}
 	case p.isQueryStart() || p.cur.Kind == TokLParen:
 		sub, err = p.parseSubquerySelect()
 	default:
@@ -4036,4 +4054,15 @@ func (p *parser) parseValuesSource() (*SelectStmt, error) {
 		HasExtended: true,
 		NumParam:    p.maxParamIdx,
 	}, nil
+}
+
+// parenWrapsValues reports whether the "(" at the cursor (possibly nested)
+// directly wraps a VALUES list.
+func (p *parser) parenWrapsValues() bool {
+	saved := *p
+	defer func() { *p = saved }()
+	for p.cur.Kind == TokLParen {
+		p.advance()
+	}
+	return p.cur.Kind == TokValues
 }

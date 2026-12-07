@@ -2713,6 +2713,14 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 			return true
 		}
 	}
+	// Select carries only VALUES row 0; walk every row.
+	for _, row := range sub.Values {
+		for _, e := range row {
+			if exprRefsOuter(e, outer, innerAliases, innerCols, mgr, scopeCTEs) {
+				return true
+			}
+		}
+	}
 	if exprRefsOuter(sub.Where, outer, innerAliases, innerCols, mgr, scopeCTEs) {
 		return true
 	}
@@ -5288,6 +5296,9 @@ var _ = math.MaxInt64
 // evalValuesList materializes a VALUES (...), (...) list as a memTable with
 // default column names column1, column2, ...
 func (ec *extendedExecCtx) evalValuesList(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	if len(stmt.Values) == 0 {
+		return nil, fmt.Errorf("%w: VALUES requires at least one row", ErrSyntax)
+	}
 	emptyTbl := newMemTable(nil)
 	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
 	cols := make([]string, len(stmt.Values[0]))
