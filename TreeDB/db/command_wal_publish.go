@@ -894,6 +894,10 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 }
 
 func filterCommandWALSegmentsForLegacyReplay(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64) ([]logSegment, error) {
+	return filterCommandWALSegmentsForLegacyReplayWithCipher(segments, appliedLSN, maxSegmentBytes, nil)
+}
+
+func filterCommandWALSegmentsForLegacyReplayWithCipher(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) ([]logSegment, error) {
 	var filtered []logSegment
 	skipped := false
 	activeByLane := commandWALActiveSeqByLane(segments)
@@ -912,7 +916,11 @@ func filterCommandWALSegmentsForLegacyReplay(segments []logSegment, appliedLSN u
 			continue
 		}
 		active := seg.seq == activeByLane[seg.lane]
-		scan, err := scanCommandWALSegmentWithSeen(seg.path, maxSegmentBytes, active, seenLSNs, appliedLSN)
+		scan, err := scanCommandWALSegmentWithOptions(seg.path, maxSegmentBytes, active, commandWALSegmentScanOptions{
+			seenLSNs:          seenLSNs,
+			seenLSNAppliedLSN: appliedLSN,
+			cipher:            fc,
+		})
 		if err != nil {
 			return nil, err
 		}

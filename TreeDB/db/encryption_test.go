@@ -482,3 +482,139 @@ func TestEncryption_ValueLogRewriteOffline_IncompressibleSingleton(t *testing.T)
 		})
 	}
 }
+
+func TestEncryption_CommandWALReadOnlyReopenWithSegments(t *testing.T) {
+	dir := t.TempDir()
+	ring := newTestEncryptionKeyRing(t, 1, 0x73)
+
+	opts := Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+		EncryptionKeyRing:      ring,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(rw, CommandWAL): %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		k := []byte(fmt.Sprintf("cmdwal-ro-key-%02d", i))
+		v := []byte(fmt.Sprintf("cmdwal-ro-val-%02d", i))
+		if err := d.SetSync(k, v); err != nil {
+			t.Fatalf("SetSync(%d): %v", i, err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	// Copy the live DB directory (excluding LOCK) into a snapshot directory,
+	// mirroring Raft snapshot capture (materializeCapturedRaftSnapshotV1) while
+	// non-empty encrypted Command WAL segments remain in wal/.
+	snapDir := t.TempDir()
+	if err := copyDirExcludingLock(dir, snapDir); err != nil {
+		t.Fatalf("copyDirExcludingLock: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close(rw): %v", err)
+	}
+
+	walDir := WALDirPath(snapDir)
+	entries, err := os.ReadDir(walDir)
+	if err != nil {
+		t.Fatalf("ReadDir(walDir): %v", err)
+	}
+	nonEmptyCommitSegs := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr == nil && info.Size() > 0 {
+			nonEmptyCommitSegs++
+		}
+	}
+	if nonEmptyCommitSegs == 0 {
+		t.Fatalf("expected non-empty encrypted Command WAL segment in %s", walDir)
+	}
+
+	// Open snapshot copy read-only with matching keyring: must succeed even with
+	// non-empty encrypted Command WAL segments present in wal/.
+	roOpts := Options{
+		Dir:               snapDir,
+		ReadOnly:          true,
+		CommandWAL:        true,
+		EncryptionKeyRing: ring,
+	}
+	ro, err := Open(roOpts)
+	if err != nil {
+		t.Fatalf("Open(ro, CommandWAL, snapshot copy): %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		k := []byte(fmt.Sprintf("cmdwal-ro-key-%02d", i))
+		want := []byte(fmt.Sprintf("cmdwal-ro-val-%02d", i))
+		got, err := ro.Get(k)
+		if err != nil {
+			t.Fatalf("ro.Get(%d): %v", i, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("ro.Get(%d) = %q, want %q", i, got, want)
+		}
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatalf("Close(ro, snapshot copy): %v", err)
+	}
+
+	// Verify read-only open without keyring fails closed with ErrMissingKeyRing.
+	roNoKey := roOpts
+	roNoKey.EncryptionKeyRing = nil
+	if bad, err := Open(roNoKey); err == nil {
+		_ = bad.Close()
+		t.Fatalf("expected Open(ro, CommandWAL, nil keyring) to fail closed")
+	} else if !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("Open(ro, CommandWAL, nil keyring) err = %v, want %v", err, crypto.ErrMissingKeyRing)
+	}
+
+	// Reopen the closed original DB read-only as well.
+	roClosedOpts := roOpts
+	roClosedOpts.Dir = dir
+	roAfterClose, err := Open(roClosedOpts)
+	if err != nil {
+		t.Fatalf("Open(ro, CommandWAL, after close): %v", err)
+	}
+	defer func() { _ = roAfterClose.Close() }()
+	got, err := roAfterClose.Get([]byte("cmdwal-ro-key-07"))
+	if err != nil {
+		t.Fatalf("roAfterClose.Get: %v", err)
+	}
+	if !bytes.Equal(got, []byte("cmdwal-ro-val-07")) {
+		t.Fatalf("roAfterClose.Get = %q, want %q", got, "cmdwal-ro-val-07")
+	}
+}
+
+func copyDirExcludingLock(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		base := filepath.Base(path)
+		if base == "LOCK" || filepath.Ext(base) == ".lock" {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o600)
+	})
+}

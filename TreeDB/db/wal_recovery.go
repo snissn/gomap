@@ -235,7 +235,7 @@ func isTruncatedLogError(err error) bool {
 
 func replayWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes int64, dictLookup valuelog.DictLookup) error {
 	if db != nil {
-		filtered, err := filterCommandWALSegmentsForLegacyReplay(segments, db.meta.AppliedCommandLSN, maxSegmentBytes)
+		filtered, err := filterCommandWALSegmentsForLegacyReplayWithCipher(segments, db.meta.AppliedCommandLSN, maxSegmentBytes, db.frameCipher)
 		if err != nil {
 			return err
 		}
@@ -260,7 +260,7 @@ func replayWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes int64, 
 
 func legacyCachedRedoJournalReplaySegments(db *DB, segments []logSegment, maxSegmentBytes int64) ([]logSegment, bool, error) {
 	if db != nil {
-		filtered, err := filterCommandWALSegmentsForLegacyReplay(segments, db.meta.AppliedCommandLSN, maxSegmentBytes)
+		filtered, err := filterCommandWALSegmentsForLegacyReplayWithCipher(segments, db.meta.AppliedCommandLSN, maxSegmentBytes, db.frameCipher)
 		if err != nil {
 			return nil, false, err
 		}
