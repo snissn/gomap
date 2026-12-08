@@ -160,8 +160,8 @@ func TestSQLJSONW6_JSONValue(t *testing.T) {
 	if got := w6SQLJSONQueryString(t, db, `SELECT JSON_VALUE($1, '$.name' RETURNING jsonb)`, doc); !got.Valid || got.String != `"alice"` {
 		t.Fatalf("JSON_VALUE returning jsonb = %+v, want \"alice\"", got)
 	}
-	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE($1, '$.arr[$idx]' PASSING 1 AS idx RETURNING int)`, doc); !got.Valid || got.Int64 != 2 {
-		t.Fatalf("JSON_VALUE PASSING idx = %+v, want 2", got)
+	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE($1, '$.arr[*] ? (@ > $min)' PASSING 1 AS min RETURNING int)`, doc); !got.Valid || got.Int64 != 2 {
+		t.Fatalf("JSON_VALUE PASSING min = %+v, want 2", got)
 	}
 
 	// ON EMPTY & ON ERROR (both orders) + lazy DEFAULT
