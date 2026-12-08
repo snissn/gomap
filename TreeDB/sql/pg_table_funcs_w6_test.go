@@ -242,6 +242,10 @@ func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
 			[]string{"[[1,2],[3,4]]"},
 		},
 		{
+			`SELECT * FROM json_to_record('{"d":"2024-05-01","u":"550e8400-e29b-41d4-a716-446655440000","t":"12:34:56"}') AS x(d date, u uuid, t time)`,
+			[]string{"2024-05-01", "550e8400-e29b-41d4-a716-446655440000", "12:34:56"},
+		},
+		{
 			`SELECT * FROM json_to_record(NULL) AS x(a int, b text)`,
 			[]string{"<NULL>", "<NULL>"},
 		},
@@ -282,12 +286,17 @@ func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{bad') AS x(a int)`, "22P02", "invalid input syntax for type json")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM jsonb_to_record('{bad') AS x(a int)`, "22P02", "invalid input syntax for type jsonb")
 
-	// Field conversion errors -> 22P02 / 22003 / 22001.
+	// Field conversion errors -> 22P02 / 22003 / 22001 / 22007.
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":"not_an_int"}') AS x(a int)`, "22P02", "invalid input syntax")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":true}') AS x(a int)`, "22P02", "invalid input syntax")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":99999999999}') AS x(a int)`, "22003", "out of range")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"s":"abcdef"}') AS x(s varchar(3))`, "22001", "value too long for type character varying(3)")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"s":"abcd"}') AS x(s char(3))`, "22001", "value too long for type character(3)")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":"not-a-date"}') AS x(a date)`, "22007", "invalid input syntax for type date")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"b":"not-a-uuid"}') AS x(b uuid)`, "22P02", "invalid input syntax for type uuid")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"t":"not-a-time"}') AS x(t time)`, "22007", "invalid input syntax for type time")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":[[1],[2,3]]}') AS x(a int[])`, "22P02", "matching dimensions")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":[1,[2,3]]}') AS x(a int[])`, "22P02", "matching dimensions")
 
 	// Unsupported column type -> fail closed ErrUnsupportedSQL.
 	pgTableFuncsW6AssertUnsupported(t, db, `SELECT * FROM json_to_record('{"a":1}') AS x(a custom_unknown_type)`)
@@ -321,8 +330,8 @@ func TestPGTableFuncsW6_JSONToRecordSet(t *testing.T) {
 			[]string{"10", "<NULL>", "20", "z"},
 		},
 		{
-			`SELECT * FROM jsonb_to_recordset('[{"a":1},null,{"a":3}]') WITH ORDINALITY AS x(a int) ORDER BY ordinality`,
-			[]string{"1", "1", "<NULL>", "2", "3", "3"},
+			`SELECT * FROM jsonb_to_recordset('[{"a":1},{"a":3}]') WITH ORDINALITY AS x(a int) ORDER BY ordinality`,
+			[]string{"1", "1", "3", "2"},
 		},
 		{
 			`SELECT * FROM jsonb_to_recordset('[]') AS x(a int, b text)`,
@@ -357,6 +366,8 @@ func TestPGTableFuncsW6_JSONToRecordSet(t *testing.T) {
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM jsonb_to_recordset('{"a":1}') AS x(a int)`, "22023", "cannot call jsonb_to_recordset on a non-array")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_recordset('123') AS x(a int)`, "22023", "cannot call json_to_recordset on a non-array")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM jsonb_to_recordset('[1]') AS x(a int)`, "22023", "cannot call jsonb_to_recordset on a non-object")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM jsonb_to_recordset('[null]') AS x(a int)`, "22023", "cannot call jsonb_to_recordset on a non-object")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_recordset('[{"a":1},null]') AS x(a int)`, "22023", "cannot call json_to_recordset on a non-object")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM jsonb_to_recordset('[{"a":1}') AS x(a int)`, "22P02", "invalid input syntax for type jsonb")
 }
 

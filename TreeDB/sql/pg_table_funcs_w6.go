@@ -9,6 +9,7 @@ import (
 	"regexp/syntax"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -672,18 +673,13 @@ func evalJSONToRecordSet(fn string, arg query.Value, colDefs []TableFuncColDef, 
 		if err := dec.Decode(&elem); err != nil {
 			return nil, pgTableFuncErr(sqlStateInvalidTextRepr, "invalid input syntax for type %s", jsonTypeNameForFunc(fn))
 		}
-		ord := int64(len(rows) + 1)
-		var row []query.Value
-		if elem == nil {
-			row = makeNullRecordRow(len(colDefs), withOrd, ord)
-		} else {
-			obj, ok := elem.(map[string]any)
-			if !ok {
-				return nil, pgTableFuncErr(sqlStateInvalidParameter, "cannot call %s on a non-object", fn)
-			}
-			if row, err = buildJSONRecordRow(obj, colDefs, withOrd, ord); err != nil {
-				return nil, err
-			}
+		obj, ok := elem.(map[string]any)
+		if !ok {
+			return nil, pgTableFuncErr(sqlStateInvalidParameter, "cannot call %s on a non-object", fn)
+		}
+		row, err := buildJSONRecordRow(obj, colDefs, withOrd, int64(len(rows)+1))
+		if err != nil {
+			return nil, err
 		}
 		if budget != nil {
 			if err := budget.addValues(row); err != nil {
@@ -752,7 +748,8 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 				elemNorm = strings.TrimSuffix(elemNorm, "[]")
 			}
 			scalarCD := TableFuncColDef{Name: cd.Name, Type: elemBase, NormType: elemNorm}
-			return convertJSONArrayElems(arr, scalarCD)
+			v, _, err := convertJSONArrayElems(arr, scalarCD)
+			return v, err
 		}
 		if s, ok := raw.(string); ok {
 			v, err := evalSQLCastValue(query.StringValue(s), cd.NormType)
@@ -788,6 +785,9 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 	if err := checkJSONCharLength(s, cd.NormType); err != nil {
 		return query.Value{}, err
 	}
+	if err := validateDeclaredScalarType(s, baseType); err != nil {
+		return query.Value{}, err
+	}
 	val, err := evalSQLCastValue(query.StringValue(s), cd.NormType)
 	if err != nil {
 		return query.Value{}, wrapJSONCastError(err)
@@ -795,27 +795,84 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 	return val, nil
 }
 
-func convertJSONArrayElems(arr []any, scalarCD TableFuncColDef) (query.Value, error) {
+func validateDeclaredScalarType(s, rawType string) error {
+	base := rawType
+	if lp := strings.IndexByte(base, '('); lp >= 0 {
+		if rp := strings.IndexByte(base[lp+1:], ')'); rp >= 0 {
+			base = strings.TrimSpace(base[:lp] + base[lp+1+rp+1:])
+		}
+	}
+	switch base {
+	case "DATE", "UUID", "TIMESTAMP", "TIMESTAMPTZ",
+		"TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
+		valid, msg, _, code, err := query.PgInputErrorInfo(s, base)
+		if err != nil {
+			return fmt.Errorf("%w: unsupported record column type %q", ErrUnsupportedSQL, rawType)
+		}
+		if !valid {
+			return &SQLStateError{Code: code, Message: msg}
+		}
+	case "TIME", "TIME WITHOUT TIME ZONE":
+		trimmed := strings.TrimSpace(s)
+		for _, layout := range []string{"15:04:05.999999", "15:04:05", "15:04"} {
+			if _, err := time.Parse(layout, trimmed); err == nil {
+				return nil
+			}
+		}
+		return pgTableFuncErr("22007", "invalid input syntax for type time: %q", s)
+	}
+	return nil
+}
+
+func convertJSONArrayElems(arr []any, scalarCD TableFuncColDef) (query.Value, []int, error) {
 	isJSONElem := scalarCD.Type == "JSON" || scalarCD.Type == "JSONB"
 	elems := make([]query.Value, len(arr))
-	for i, item := range arr {
-		if !isJSONElem {
-			if sub, ok := item.([]any); ok {
-				v, err := convertJSONArrayElems(sub, scalarCD)
-				if err != nil {
-					return query.Value{}, err
-				}
-				elems[i] = v
-				continue
+	if isJSONElem || len(arr) == 0 {
+		for i, item := range arr {
+			v, err := convertJSONFieldValue(item, scalarCD)
+			if err != nil {
+				return query.Value{}, nil, err
 			}
+			elems[i] = v
+		}
+		return query.ArrayValue(elems), []int{len(arr)}, nil
+	}
+	_, expectSubArr := arr[0].([]any)
+	var wantSubDims []int
+	for i, item := range arr {
+		sub, isSubArr := item.([]any)
+		if isSubArr != expectSubArr {
+			return query.Value{}, nil, pgTableFuncErr(sqlStateInvalidTextRepr, "multidimensional arrays must have sub-arrays with matching dimensions")
+		}
+		if expectSubArr {
+			v, subDims, err := convertJSONArrayElems(sub, scalarCD)
+			if err != nil {
+				return query.Value{}, nil, err
+			}
+			if i == 0 {
+				wantSubDims = subDims
+			} else if len(subDims) != len(wantSubDims) {
+				return query.Value{}, nil, pgTableFuncErr(sqlStateInvalidTextRepr, "multidimensional arrays must have sub-arrays with matching dimensions")
+			} else {
+				for j := range subDims {
+					if subDims[j] != wantSubDims[j] {
+						return query.Value{}, nil, pgTableFuncErr(sqlStateInvalidTextRepr, "multidimensional arrays must have sub-arrays with matching dimensions")
+					}
+				}
+			}
+			elems[i] = v
+			continue
 		}
 		v, err := convertJSONFieldValue(item, scalarCD)
 		if err != nil {
-			return query.Value{}, err
+			return query.Value{}, nil, err
 		}
 		elems[i] = v
 	}
-	return query.ArrayValue(elems), nil
+	dims := make([]int, 0, 1+len(wantSubDims))
+	dims = append(dims, len(arr))
+	dims = append(dims, wantSubDims...)
+	return query.ArrayValue(elems), dims, nil
 }
 
 func checkJSONCharLength(s, normType string) error {
