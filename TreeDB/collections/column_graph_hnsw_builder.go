@@ -660,6 +660,7 @@ func (idx *columnGraphHNSWBuilder) captureQualityPostfillCandidatesLocked(from i
 }
 
 func (idx *columnGraphHNSWBuilder) commitFrozenPrefixBatchLocked(plans []vectorIndexFrozenPrefixInsert, scratch *vectorIndexFrozenPrefixCommitScratch, pool *hnswBatchWorkerPool) {
+	batchStart := len(idx.nodes)
 	links := scratch.links[:0]
 	for i := range plans {
 		plan := plans[i]
@@ -772,15 +773,189 @@ func (idx *columnGraphHNSWBuilder) commitFrozenPrefixBatchLocked(plans []vectorI
 	for worker := range scratch.dots {
 		idx.frozenPrefixIndexedDotBatches += scratch.dots[worker].indexedBatches
 	}
+	batchEnd := batchStart + len(plans)
+	var hasInboundStack [256]bool
+	var hasInbound []bool
+	checkReachability := len(plans) > idx.m
+	if checkReachability {
+		if len(plans) <= len(hasInboundStack) {
+			hasInbound = hasInboundStack[:len(plans)]
+		} else {
+			hasInbound = make([]bool, len(plans))
+		}
+		if idx.entry >= batchStart && idx.entry < batchEnd {
+			hasInbound[idx.entry-batchStart] = true
+		}
+	}
 	for group := range groups {
-		idx.markVectorNodeDirtyLocked(links[groups[group].start].fromNodeID)
+		first := links[groups[group].start]
+		idx.markVectorNodeDirtyLocked(first.fromNodeID)
 		if pruned[group] {
 			idx.frozenPrefixReciprocalPrunes++
 			idx.frozenPrefixReciprocalPruneEdges += uint64(groups[group].end - groups[group].start)
+			if checkReachability && first.layer == 0 && first.fromNodeID >= 0 && first.fromNodeID < len(idx.nodes) {
+				for _, nbr := range idx.nodes[first.fromNodeID].neighbors[0] {
+					if id := int(nbr.nodeID); id >= batchStart && id < batchEnd {
+						hasInbound[id-batchStart] = true
+					}
+				}
+			}
+		} else if checkReachability && first.layer == 0 {
+			for k := groups[group].start; k < groups[group].end; k++ {
+				if id := links[k].toNodeID; id >= batchStart && id < batchEnd {
+					hasInbound[id-batchStart] = true
+				}
+			}
 		}
+	}
+	if checkReachability {
+		idx.repairFrozenPrefixBatchReachabilityLocked(batchStart, hasInbound)
 	}
 	scratch.links = links
 	scratch.groups = groups
+}
+
+// repairFrozenPrefixBatchReachabilityLocked ensures every newly inserted node
+// in a widened frozen-prefix batch remains reachable from the layer-0 entry
+// even under duplicate-heavy cohorts where prefix reciprocal pruning evicts
+// all inbound links to some batch nodes. It only runs when an orphan exists
+// and preserves all layer-0 degree bounds (<= maxNeighborsForLayer(0)) and
+// determinism across worker budgets.
+func (idx *columnGraphHNSWBuilder) repairFrozenPrefixBatchReachabilityLocked(batchStart int, hasInbound []bool) {
+	orphanCount := 0
+	for _, ok := range hasInbound {
+		if !ok {
+			orphanCount++
+		}
+	}
+	if orphanCount == 0 {
+		return
+	}
+	maxM0 := idx.maxNeighborsForLayer(0)
+	if maxM0 <= 0 {
+		return
+	}
+	addLayer0Edge := func(fromID, toID int) bool {
+		if fromID == toID || fromID < 0 || fromID >= len(idx.nodes) || toID < 0 || toID >= len(idx.nodes) {
+			return false
+		}
+		nbrs := idx.nodes[fromID].neighbors[0]
+		for _, nbr := range nbrs {
+			if int(nbr.nodeID) == toID {
+				return true
+			}
+		}
+		if len(nbrs) >= maxM0 {
+			return false
+		}
+		rawDist, ok := idx.distanceBetweenNodesFastLocked(fromID, toID)
+		if !ok {
+			rawDist = idx.distanceBetweenNodesLocked(fromID, toID)
+		}
+		dist, valid := normalizeVectorIndexEdgeDistance(rawDist)
+		if !valid {
+			return false
+		}
+		idx.capturePartitionLiveDomainNodeV2Locked(fromID)
+		idx.nodes[fromID].neighbors[0] = append(nbrs, vectorIndexNeighbor{nodeID: uint32(toID), distance: dist})
+		idx.markVectorNodeDirtyLocked(fromID)
+		return true
+	}
+
+	anchors := make([]int, 0, len(hasInbound))
+	orphans := make([]int, 0, orphanCount)
+	for i, ok := range hasInbound {
+		nodeID := batchStart + i
+		if ok {
+			anchors = append(anchors, nodeID)
+		} else {
+			orphans = append(orphans, nodeID)
+		}
+	}
+
+	// If no node in the batch survived in any prefix node's layer-0 adjacency,
+	// anchor the first orphan to the prefix so the entire orphan chain becomes
+	// reachable from entry without exceeding maxM0.
+	if len(anchors) == 0 && len(orphans) > 0 {
+		firstOrphan := orphans[0]
+		anchored := false
+		for _, nbr := range idx.nodes[firstOrphan].neighbors[0] {
+			if addLayer0Edge(int(nbr.nodeID), firstOrphan) {
+				anchored = true
+				break
+			}
+		}
+		if !anchored {
+			for u := batchStart - 1; u >= 0; u-- {
+				if len(idx.nodes[u].neighbors[0]) < maxM0 && addLayer0Edge(u, firstOrphan) {
+					anchored = true
+					break
+				}
+			}
+		}
+		if !anchored && len(idx.nodes[firstOrphan].neighbors[0]) > 0 {
+			// All prefix nodes are at maxM0: replace one redundant slot in the
+			// first outgoing neighbor's layer-0 list (preferring a neighbor that
+			// already has another inbound link) so no existing node is orphaned.
+			u := int(idx.nodes[firstOrphan].neighbors[0][0].nodeID)
+			uNbrs := idx.nodes[u].neighbors[0]
+			replaceIdx := len(uNbrs) - 1
+			for k := len(uNbrs) - 1; k >= 0; k-- {
+				v := int(uNbrs[k].nodeID)
+				hasOtherInbound := false
+				for _, vNbr := range idx.nodes[v].neighbors[0] {
+					w := int(vNbr.nodeID)
+					if w == u {
+						continue
+					}
+					for _, wNbr := range idx.nodes[w].neighbors[0] {
+						if int(wNbr.nodeID) == v {
+							hasOtherInbound = true
+							break
+						}
+					}
+					if hasOtherInbound {
+						break
+					}
+				}
+				if hasOtherInbound {
+					replaceIdx = k
+					break
+				}
+			}
+			rawDist, ok := idx.distanceBetweenNodesFastLocked(u, firstOrphan)
+			if !ok {
+				rawDist = idx.distanceBetweenNodesLocked(u, firstOrphan)
+			}
+			if dist, valid := normalizeVectorIndexEdgeDistance(rawDist); valid {
+				idx.capturePartitionLiveDomainNodeV2Locked(u)
+				uNbrs[replaceIdx] = vectorIndexNeighbor{nodeID: uint32(firstOrphan), distance: dist}
+				idx.markVectorNodeDirtyLocked(u)
+				anchored = true
+			}
+		}
+		if anchored {
+			anchors = append(anchors, firstOrphan)
+			orphans = orphans[1:]
+		}
+	}
+
+	anchorCursor := 0
+	for _, orphanID := range orphans {
+		for anchorCursor < len(anchors) && len(idx.nodes[anchors[anchorCursor]].neighbors[0]) >= maxM0 {
+			anchorCursor++
+		}
+		if anchorCursor >= len(anchors) {
+			break
+		}
+		anchorID := anchors[anchorCursor]
+		if addLayer0Edge(anchorID, orphanID) {
+			if len(idx.nodes[orphanID].neighbors[0]) < maxM0 {
+				addLayer0Edge(orphanID, anchorID)
+			}
+			anchors = append(anchors, orphanID)
+		}
+	}
 }
 
 func (idx *columnGraphHNSWBuilder) compareConstructionCandidatesLocked(left, right vectorIndexCandidate, sourceNodeID int) int {

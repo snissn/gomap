@@ -384,3 +384,98 @@ func TestColumnGraphParallelHNSWRebuildCloseReopen(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnGraphParallelHNSWBuildDuplicateReachability1200(t *testing.T) {
+	const (
+		rowsCount      = 1200
+		m              = 16
+		efConstruction = 100
+	)
+	def := VectorIndexDefinition{
+		Name:           "embedding_graph",
+		Field:          "embedding",
+		Strategy:       VectorIndexStrategyColumnGraph,
+		Metric:         VectorMetricCosine,
+		Encoding:       VectorIndexEncodingFloat32,
+		Dimensions:     2,
+		M:              m,
+		EfConstruction: efConstruction,
+		EfSearch:       100,
+	}
+	ids := make([][]byte, rowsCount)
+	vecs := make([][]float32, rowsCount)
+	for i := 0; i < rowsCount; i++ {
+		ids[i] = []byte(fmt.Sprintf("dup-%06d", i))
+		vecs[i] = []float32{1, 1}
+	}
+
+	build := func(workers int) *columnGraphHNSWBuilder {
+		t.Helper()
+		idx, err := newColumnGraphHNSWBuilder(columnGraphHNSWBuildOptionsFromDefinition(def))
+		if err != nil {
+			t.Fatalf("newColumnGraphHNSWBuilder: %v", err)
+		}
+		idx.parallelReciprocalLinks = true
+		idx.constructionWorkers = workers
+		idx.nodes = make([]vectorIndexNode, 0, rowsCount)
+		idx.nodeInvNorms = make([]float64, 0, rowsCount)
+		if err := idx.insertVectorBatchLocked(ids, vecs); err != nil {
+			t.Fatalf("insertVectorBatchLocked(workers=%d): %v", workers, err)
+		}
+		return idx
+	}
+
+	idx := build(0)
+	defer idx.close()
+
+	// Verify determinism across worker counts even when reachability repair runs.
+	wantTopology := snapshotVectorIndexTopology4257(idx)
+	for _, w := range []int{1, 4} {
+		got := build(w)
+		if !reflect.DeepEqual(snapshotVectorIndexTopology4257(got), wantTopology) {
+			got.close()
+			t.Fatalf("workers=%d changed duplicate-cohort topology", w)
+		}
+		got.close()
+	}
+
+	// Verify degree bounds, no self-loops/duplicates, and 1200/1200 layer-0 reachability from entry.
+	for nodeID := range idx.nodes {
+		node := &idx.nodes[nodeID]
+		for layer, nbrs := range node.neighbors {
+			limit := idx.maxNeighborsForLayer(layer)
+			if len(nbrs) > limit {
+				t.Fatalf("node %d layer %d degree=%d exceeds limit=%d", nodeID, layer, len(nbrs), limit)
+			}
+			seen := make(map[uint32]struct{}, len(nbrs))
+			for _, nbr := range nbrs {
+				if int(nbr.nodeID) >= len(idx.nodes) || int(nbr.nodeID) == nodeID {
+					t.Fatalf("node %d layer %d invalid neighbor %d", nodeID, layer, nbr.nodeID)
+				}
+				if _, dup := seen[nbr.nodeID]; dup {
+					t.Fatalf("node %d layer %d duplicate neighbor %d", nodeID, layer, nbr.nodeID)
+				}
+				seen[nbr.nodeID] = struct{}{}
+			}
+		}
+	}
+
+	reachable := make([]bool, len(idx.nodes))
+	queue := []int{idx.entry}
+	reachable[idx.entry] = true
+	reached := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		reached++
+		for _, nbr := range idx.nodes[cur].neighbors[0] {
+			if !reachable[nbr.nodeID] {
+				reachable[nbr.nodeID] = true
+				queue = append(queue, int(nbr.nodeID))
+			}
+		}
+	}
+	if reached != rowsCount {
+		t.Fatalf("layer-0 reachability=%d/%d from entry %d", reached, rowsCount, idx.entry)
+	}
+}
