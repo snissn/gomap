@@ -1361,9 +1361,6 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 	if catalog == nil {
 		return nil, VectorIndexStatus{}, errCollectionNotFound
 	}
-	if columnStoreTypedScalarIndexesSupported(catalog.meta) {
-		return nil, VectorIndexStatus{}, nil
-	}
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, indexName)
 	if !ok {
 		return nil, VectorIndexStatus{}, ErrIndexNotFound
@@ -1412,6 +1409,9 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 		}
 	}
 	st.cleanBase.Store(nil)
+	if columnStoreTypedScalarIndexesSupported(catalog.meta) {
+		return nil, VectorIndexStatus{}, nil
+	}
 	storeVerifiedOnline := func(out *onlineVectorIndexSnapshot) {
 		if out == nil || !out.hydrated {
 			st.verifiedOnline.Store(nil)
