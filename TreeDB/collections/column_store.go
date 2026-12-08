@@ -1393,7 +1393,8 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 		opts.RowSchema = copyRowSchema(opts.RowSchema)
 	}
 	if opts.DeclaredColumns != nil {
-		cloned := append([]string(nil), (*opts.DeclaredColumns)...)
+		cloned := make([]string, len(*opts.DeclaredColumns))
+		copy(cloned, *opts.DeclaredColumns)
 		opts.DeclaredColumns = &cloned
 	}
 	if opts.ColumnSidecars != nil {
@@ -1430,13 +1431,13 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 	return rowSchemaEqual(a.RowSchema, b.RowSchema) && projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
 }
 func declaredColumnsEqual(a, b *[]string) bool {
-	var sa, sb []string
-	if a != nil {
-		sa = *a
+	if (a == nil) != (b == nil) {
+		return false
 	}
-	if b != nil {
-		sb = *b
+	if a == nil {
+		return true
 	}
+	sa, sb := *a, *b
 	if len(sa) != len(sb) {
 		return false
 	}

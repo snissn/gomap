@@ -3866,6 +3866,7 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	hasColList := false
 	if p.cur.Kind == TokLParen {
 		hasColList = true
+		stmt.HasColumnList = true
 		p.advance()
 		if p.cur.Kind == TokRParen {
 			p.advance()

@@ -157,7 +157,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		return c.execCreateTableAsSelectInTx(ctx, stmt, params)
 	}
 
-	meta, engine, err := buildCreateTableMetaWithTx(ctx, c.connector.mgr, c.activeTx, stmt, false)
+	meta, engine, err := buildCreateTableMetaWithTxAndCatalog(ctx, c.connector.mgr, c.activeTx, stmt, false, c.txIndexCatalogMetas)
 	if err != nil {
 		return nil, err
 	}

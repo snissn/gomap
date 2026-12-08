@@ -52,19 +52,33 @@ func TestCreateTableEmptyColumnListW6(t *testing.T) {
 	createTableLikeExec(t, db, `CREATE TABLE empty_row () ENGINE = row`)
 	createTableLikeExec(t, db, `CREATE TABLE empty_doc () ENGINE = document`)
 
-	// Zero-column table should exist and be queryable.
+	// Zero-column table should exist, expose 0 columns on SELECT *, and reject unknown columns on INSERT.
 	rows, err := db.Query(`SELECT * FROM empty_t`)
 	if err != nil {
 		t.Fatalf("SELECT * FROM empty_t: %v", err)
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("empty_t Columns(): %v", err)
+	}
+	if len(cols) != 0 {
+		t.Fatalf("empty_t SELECT * columns = %v, want 0 columns", cols)
 	}
 	if rows.Next() {
 		t.Fatalf("expected 0 rows from empty_t")
 	}
 	_ = rows.Close()
 
-	// LIKE an empty-column table should also produce a zero-column table, or
+	if _, err := db.Exec(`INSERT INTO empty_t (foo) VALUES (123)`); err == nil || !strings.Contains(err.Error(), `does not exist`) {
+		t.Fatalf("INSERT INTO empty_t (foo): want unknown column error, got %v", err)
+	}
+
+	// LIKE an empty-column table should also produce an explicit zero-column table, or
 	// accept additional columns cleanly.
 	createTableLikeExec(t, db, `CREATE TABLE like_empty (LIKE empty_t)`)
+	if _, err := db.Exec(`INSERT INTO like_empty (foo) VALUES (1)`); err == nil || !strings.Contains(err.Error(), `does not exist`) {
+		t.Fatalf("INSERT INTO like_empty (foo): want unknown column error, got %v", err)
+	}
 	createTableLikeExec(t, db, `CREATE TABLE like_empty_plus (LIKE empty_t, a INT NOT NULL)`)
 	createTableLikeExec(t, db, `INSERT INTO like_empty_plus (a) VALUES (7)`)
 	var got int
@@ -293,23 +307,66 @@ func TestCreateTableLikeCompositionAndTxW6(t *testing.T) {
 	createTableLikeExec(t, db, `DROP TABLE like_cached`)
 	createTableLikeExec(t, db, cachedSQL)
 
-	// Transactional CREATE TABLE ... (LIKE ...) referencing a table created in the same tx.
+	// Qualified CHECK references on source (src.v) must be rebound for dst without
+	// altering string literals containing the same text.
+	createTableLikeExec(t, db, `CREATE TABLE chk_qual_src (
+		v INT CHECK (chk_qual_src.v > 0),
+		note TEXT CHECK (chk_qual_src.note <> 'chk_qual_src.v')
+	) ENGINE = row`)
+	createTableLikeExec(t, db, `CREATE TABLE chk_qual_dst (LIKE chk_qual_src INCLUDING ALL) ENGINE = row`)
+	if _, err := db.Exec(`INSERT INTO chk_qual_dst (v, note) VALUES (0, 'ok')`); err == nil {
+		t.Fatalf("expected rebound CHECK (v > 0) failure on chk_qual_dst")
+	}
+	if _, err := db.Exec(`INSERT INTO chk_qual_dst (v, note) VALUES (1, 'chk_qual_src.v')`); err == nil {
+		t.Fatalf("expected rebound CHECK preserving string literal 'chk_qual_src.v' to reject match")
+	}
+	createTableLikeExec(t, db, `INSERT INTO chk_qual_dst (v, note) VALUES (1, 'ok')`)
+
+	// Transactional CREATE TABLE ... (LIKE ... INCLUDING INDEXES) must avoid colliding
+	// with index names staged earlier in the same transaction on another table.
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatalf("db.Begin: %v", err)
 	}
-	createTableLikeExecTx(t, tx, `CREATE TABLE tx_src (id INT PRIMARY KEY, v INT CHECK (v >= 0)) ENGINE = row`)
-	createTableLikeExecTx(t, tx, `CREATE TABLE tx_dst (LIKE tx_src INCLUDING ALL) ENGINE = row`)
-	createTableLikeExecTx(t, tx, `INSERT INTO tx_dst (id, v) VALUES (1, 42)`)
+	createTableLikeExecTx(t, tx, `CREATE TABLE tx_other (a INT) ENGINE = row`)
+	createTableLikeExecTx(t, tx, `CREATE INDEX tx_idx_dst_a_idx ON tx_other (a)`)
+	createTableLikeExecTx(t, tx, `CREATE TABLE tx_src (id INT PRIMARY KEY, a INT, v INT CHECK (v >= 0)) ENGINE = row`)
+	createTableLikeExecTx(t, tx, `CREATE INDEX idx_tx_src_a ON tx_src (a)`)
+	createTableLikeExecTx(t, tx, `CREATE TABLE tx_idx_dst (LIKE tx_src INCLUDING ALL) ENGINE = row`)
+	createTableLikeExecTx(t, tx, `INSERT INTO tx_idx_dst (id, a, v) VALUES (1, 10, 42)`)
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("tx.Commit: %v", err)
 	}
 	var gotV int
-	if err := db.QueryRow(`SELECT v FROM tx_dst WHERE id = 1`).Scan(&gotV); err != nil {
-		t.Fatalf("SELECT tx_dst: %v", err)
+	if err := db.QueryRow(`SELECT v FROM tx_idx_dst WHERE id = 1`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT tx_idx_dst: %v", err)
 	}
 	if gotV != 42 {
-		t.Fatalf("tx_dst.v = %d, want 42", gotV)
+		t.Fatalf("tx_idx_dst.v = %d, want 42", gotV)
+	}
+	txDstMeta := createTableLikeMeta(t, mgr, "tx_idx_dst")
+	if len(txDstMeta.Indexes) != 1 || txDstMeta.Indexes[0].Name == "tx_idx_dst_a_idx" {
+		t.Fatalf("tx_idx_dst copied index collided with staged index name: %#v", txDstMeta.Indexes)
+	}
+	createTableLikeExec(t, db, `DROP INDEX tx_idx_dst_a_idx`)
+}
+
+func TestCreateTableLikeColumnEngineDeclaredOrderW6(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	createTableLikeExec(t, db, `CREATE TABLE col_ord_src (a INT, b INT) ENGINE = column WITH (columns = (b, a))`)
+	createTableLikeExec(t, db, `CREATE TABLE col_ord_dst (LIKE col_ord_src)`)
+	createTableLikeExec(t, db, `INSERT INTO col_ord_dst VALUES (10, 20)`)
+
+	var a, b int
+	if err := db.QueryRow(`SELECT a, b FROM col_ord_dst`).Scan(&a, &b); err != nil {
+		t.Fatalf("SELECT a, b FROM col_ord_dst: %v", err)
+	}
+	if a != 10 || b != 20 {
+		t.Fatalf("col_ord_dst got (a=%d, b=%d), want (10, 20)", a, b)
 	}
 }
 
@@ -320,6 +377,7 @@ func TestCreateTableLikeFailClosedW6(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	createTableLikeExec(t, db, `CREATE TABLE fc_src (id INT PRIMARY KEY, v TEXT)`)
+	createTableLikeExec(t, db, `CREATE TABLE fc_doc_src (s TEXT) ENGINE = document`)
 	createTableLikeExec(t, db, `CREATE VIEW fc_view AS SELECT id, v FROM fc_src`)
 
 	// Missing source relation -> ErrCollectionNotFound + PG message.
@@ -332,6 +390,7 @@ func TestCreateTableLikeFailClosedW6(t *testing.T) {
 	// Unsupported variants must fail closed with ErrUnsupportedSQL.
 	unsupported := []string{
 		`CREATE TABLE fc_v (LIKE fc_view)`,
+		`CREATE TABLE fc_doc_like (LIKE fc_doc_src)`,
 		`CREATE TABLE fc_gen (LIKE fc_src INCLUDING GENERATED)`,
 		`CREATE TABLE fc_ident (LIKE fc_src INCLUDING IDENTITY)`,
 		`CREATE GLOBAL TEMP TABLE fc_global (id INT)`,

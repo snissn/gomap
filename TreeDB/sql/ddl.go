@@ -645,6 +645,17 @@ func buildCreateTableMeta(ctx context.Context, mgr *collections.CollectionManage
 }
 
 func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, stmt *CreateTableStmt, allowDocDeclaredID bool) (collections.CollectionMeta, collections.CollectionEngine, error) {
+	return buildCreateTableMetaWithTxAndCatalog(ctx, mgr, tx, stmt, allowDocDeclaredID, nil)
+}
+
+func buildCreateTableMetaWithTxAndCatalog(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *CreateTableStmt,
+	allowDocDeclaredID bool,
+	listCatalogMetas func() ([]collections.CollectionMeta, error),
+) (collections.CollectionMeta, collections.CollectionEngine, error) {
 	var (
 		outMeta collections.CollectionMeta
 		outEng  collections.CollectionEngine
@@ -663,7 +674,7 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 		)
 		if len(stmt.Likes) > 0 {
 			var err error
-			stmt, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, err = expandCreateTableLikes(ctx, mgr, tx, stmt)
+			stmt, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, err = expandCreateTableLikes(ctx, mgr, tx, stmt, listCatalogMetas)
 			if err != nil {
 				return err
 			}
@@ -1215,6 +1226,9 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 				declared[i] = col.Name
 			}
 			opts.DeclaredColumns = &declared
+		} else if stmt.HasColumnList {
+			declared := make([]string, 0)
+			opts.DeclaredColumns = &declared
 		}
 
 		outMeta = collections.CollectionMeta{
@@ -1235,6 +1249,7 @@ func expandCreateTableLikes(
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stmt *CreateTableStmt,
+	listCatalogMetas func() ([]collections.CollectionMeta, error),
 ) (*CreateTableStmt, []collections.IndexDefinition, []collections.TextIndexDefinition, []collections.VectorIndexDefinition, error) {
 	if len(stmt.Likes) == 0 {
 		return stmt, nil, nil, nil, nil
@@ -1247,7 +1262,15 @@ func expandCreateTableLikes(
 		}
 		takenNames = make(map[string]struct{}, 16)
 		takenNames[bareTableQualifier(stmt.Name)] = struct{}{}
-		metas, err := mgr.ListCollections()
+		var (
+			metas []collections.CollectionMeta
+			err   error
+		)
+		if listCatalogMetas != nil {
+			metas, err = listCatalogMetas()
+		} else {
+			metas, err = mgr.ListCollections()
+		}
 		if err != nil {
 			return err
 		}
@@ -1292,7 +1315,7 @@ func expandCreateTableLikes(
 				for _, cc := range srcMeta.Options.RowSchema.CheckConstraints {
 					expanded.Checks = append(expanded.Checks, CheckConstraintDef{
 						Name:    cc.Name,
-						ExprSQL: cc.Expr,
+						ExprSQL: rebindCheckExprSQL(cc.Expr, lc.SourceTable),
 					})
 				}
 			}
@@ -1443,7 +1466,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 		return cols, nil
 	}
 	if layoutErr == nil && layout.Enabled && len(layout.Fields) > 0 {
-		cols := make([]ColumnDef, 0, len(layout.Fields))
+		byName := make(map[string]ColumnDef, len(layout.Fields))
+		order := make([]string, 0, len(layout.Fields))
 		for _, f := range layout.Fields {
 			name := f.Name
 			if name == "" {
@@ -1453,43 +1477,120 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
-			cols = append(cols, ColumnDef{
+			if _, exists := byName[name]; !exists {
+				order = append(order, name)
+			}
+			byName[name] = ColumnDef{
 				Name:       name,
 				TypeName:   typeName,
 				VectorDims: f.VectorDims,
 				Nullable:   f.Nullable,
-			})
+			}
 		}
-		return cols, nil
+		return orderLikeTypedColumns(meta, byName, order)
 	}
 	if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
-		cols := make([]ColumnDef, 0, len(meta.Options.ColumnSidecars.Columns))
+		byName := make(map[string]ColumnDef, len(meta.Options.ColumnSidecars.Columns))
+		order := make([]string, 0, len(meta.Options.ColumnSidecars.Columns))
 		for _, c := range meta.Options.ColumnSidecars.Columns {
 			typeName, err := typedFieldValueTypeToSQLType(string(c.ValueType))
 			if err != nil {
 				return nil, err
 			}
-			cols = append(cols, ColumnDef{
+			if _, exists := byName[c.Name]; !exists {
+				order = append(order, c.Name)
+			}
+			byName[c.Name] = ColumnDef{
 				Name:       c.Name,
 				TypeName:   typeName,
 				VectorDims: c.VectorDims,
 				Nullable:   c.Nullable,
-			})
+			}
 		}
-		return cols, nil
+		return orderLikeTypedColumns(meta, byName, order)
 	}
 	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
-		cols := make([]ColumnDef, 0, len(*meta.Options.DeclaredColumns))
-		for _, name := range *meta.Options.DeclaredColumns {
-			cols = append(cols, ColumnDef{
-				Name:     name,
-				TypeName: "JSONB",
-				Nullable: true,
-			})
+		return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared columns is not supported (column types are not persisted on ENGINE = document)", ErrUnsupportedSQL, meta.Name)
+	}
+	return nil, nil
+}
+
+func orderLikeTypedColumns(meta collections.CollectionMeta, byName map[string]ColumnDef, fallbackOrder []string) ([]ColumnDef, error) {
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		declared := *meta.Options.DeclaredColumns
+		cols := make([]ColumnDef, 0, len(declared))
+		seen := make(map[string]struct{}, len(declared))
+		for _, name := range declared {
+			col, ok := byName[name]
+			if !ok {
+				return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE table %q cannot recover column type for unprojected column %q", ErrUnsupportedSQL, meta.Name, name)
+			}
+			cols = append(cols, col)
+			seen[name] = struct{}{}
+		}
+		for _, name := range fallbackOrder {
+			if _, ok := seen[name]; !ok {
+				cols = append(cols, byName[name])
+			}
 		}
 		return cols, nil
 	}
-	return nil, nil
+	cols := make([]ColumnDef, 0, len(fallbackOrder))
+	for _, name := range fallbackOrder {
+		cols = append(cols, byName[name])
+	}
+	return cols, nil
+}
+
+// rebindCheckExprSQL rewrites source-table-qualified column references
+// (e.g. src.v or "src".v) in a copied CHECK expression to unqualified
+// column references (v), leaving string literals and unrelated tokens intact.
+func rebindCheckExprSQL(exprSQL, srcTable string) string {
+	bareSrc := bareTableQualifier(srcTable)
+	lex := NewLexer(exprSQL)
+	var toks []Token
+	for {
+		t := lex.Next()
+		if t.Kind == TokEOF {
+			break
+		}
+		if t.Kind == TokError {
+			return exprSQL
+		}
+		toks = append(toks, t)
+	}
+	if len(toks) < 3 {
+		return exprSQL
+	}
+	matchesSrc := func(tok Token) bool {
+		if tok.Kind == TokIdent {
+			return strings.EqualFold(tok.Raw, srcTable) || strings.EqualFold(tok.Raw, bareSrc)
+		}
+		if tok.Kind == TokQuotedIdent {
+			unq := unescapeSQLQuote(tok.Raw, '"')
+			return unq == srcTable || unq == bareSrc
+		}
+		return false
+	}
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(toks); i++ {
+		if i+2 < len(toks) && toks[i+1].Kind == TokDot &&
+			(toks[i+2].Kind == TokIdent || toks[i+2].Kind == TokQuotedIdent || isSoftIdentKeyword(toks[i+2].Kind)) &&
+			matchesSrc(toks[i]) {
+			if i > 0 && toks[i-1].Kind == TokDot {
+				continue
+			}
+			sb.WriteString(exprSQL[last:toks[i].Pos])
+			last = toks[i+2].Pos
+			i++
+		}
+	}
+	if last == 0 {
+		return exprSQL
+	}
+	sb.WriteString(exprSQL[last:])
+	return sb.String()
 }
 
 func rowColumnTypeToSQLType(t collections.RowColumnType) (string, error) {

@@ -340,6 +340,7 @@ type CreateTableStmt struct {
 	Unlogged        bool
 	IfNotExists     bool
 	Columns         []ColumnDef
+	HasColumnList   bool // true when (...) was explicitly written, including empty ()
 	Likes           []CreateTableLikeClause
 	TablePrimaryKey string // deferred table-level PRIMARY KEY column resolved after LIKE expansion
 	Checks          []CheckConstraintDef
