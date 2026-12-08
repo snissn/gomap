@@ -1306,7 +1306,7 @@ func (c *sqlConn) replaceRowTupleInTx(
 ) error {
 	rvRow := make([]collections.RowValue, len(schema.Columns))
 	for i, sc := range schema.Columns {
-		rv, err := queryValueToRowValue(tuple[i], sc.Type)
+		rv, err := queryValueToRowValueForCol(tuple[i], sc)
 		if err != nil {
 			return err
 		}

@@ -353,6 +353,20 @@ func TestArrayColsAlterTableAddColumnAndTx(t *testing.T) {
 		if got := arrayColsQueryString(t, db, `SELECT c FROM alter_arr WHERE id = 1`); got != "{true,false}" {
 			t.Fatalf("c = %q, want {true,false}", got)
 		}
+
+		// ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE ... USING on an unrelated column
+		// must re-encode BYTEA[] columns cleanly (not base64-corrupt them).
+		arrayColsExec(t, db, `CREATE TABLE alter_bytea_arr (id INT PRIMARY KEY, label TEXT, bin BYTEA[]) ENGINE = row`)
+		arrayColsExec(t, db, `INSERT INTO alter_bytea_arr (id, label, bin) VALUES (1, '42', ARRAY['\xdeadbeef'::bytea, ''::bytea, NULL])`)
+		arrayColsExec(t, db, `ALTER TABLE alter_bytea_arr ALTER COLUMN label SET DATA TYPE INT USING CAST(label AS INT)`)
+		var gotLabel, gotBinLen int64
+		var gotBin string
+		if err := db.QueryRowContext(context.Background(), `SELECT label, bin, octet_length(bin[1]) FROM alter_bytea_arr WHERE id = 1`).Scan(&gotLabel, &gotBin, &gotBinLen); err != nil {
+			t.Fatalf("post-ALTER USING SELECT: %v", err)
+		}
+		if gotLabel != 42 || gotBin != `{"\\xdeadbeef","\\x",NULL}` || gotBinLen != 4 {
+			t.Fatalf("post-ALTER USING = (%d, %q, %d), want (42, {\"\\\\xdeadbeef\",\"\\\\x\",NULL}, 4)", gotLabel, gotBin, gotBinLen)
+		}
 	})
 
 	t.Run("explicit_tx_commit_and_rollback", func(t *testing.T) {

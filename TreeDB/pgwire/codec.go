@@ -34,19 +34,31 @@ const (
 
 // PostgreSQL type OID constants.
 const (
-	OIDBool      uint32 = 16
-	OIDBytea     uint32 = 17
-	OIDName      uint32 = 19
-	OIDInt8      uint32 = 20
-	OIDInt2      uint32 = 21
-	OIDInt4      uint32 = 23
-	OIDText      uint32 = 25
-	OIDJSON      uint32 = 114
-	OIDFloat4    uint32 = 700
-	OIDFloat8    uint32 = 701
-	OIDNameArray uint32 = 1003
-	OIDVarchar   uint32 = 1043
-	OIDJSONB     uint32 = 3802
+	OIDBool         uint32 = 16
+	OIDBytea        uint32 = 17
+	OIDName         uint32 = 19
+	OIDInt8         uint32 = 20
+	OIDInt2         uint32 = 21
+	OIDInt4         uint32 = 23
+	OIDText         uint32 = 25
+	OIDJSON         uint32 = 114
+	OIDJSONArray    uint32 = 199
+	OIDFloat4       uint32 = 700
+	OIDFloat8       uint32 = 701
+	OIDBoolArray    uint32 = 1000
+	OIDByteaArray   uint32 = 1001
+	OIDNameArray    uint32 = 1003
+	OIDInt2Array    uint32 = 1005
+	OIDInt4Array    uint32 = 1007
+	OIDTextArray    uint32 = 1009
+	OIDInt8Array    uint32 = 1016
+	OIDFloat4Array  uint32 = 1021
+	OIDFloat8Array  uint32 = 1022
+	OIDArrayOID     uint32 = 1028
+	OIDVarchar      uint32 = 1043
+	OIDNumericArray uint32 = 1231
+	OIDJSONB        uint32 = 3802
+	OIDJSONBArray   uint32 = 3807
 )
 
 // PostgreSQL wire format codes.
@@ -274,6 +286,51 @@ func rowColTypeToOID(t collections.RowColumnType) uint32 {
 	default:
 		return OIDText
 	}
+}
+
+func arrayElementTypeToOID(elemType string) uint32 {
+	switch strings.ToUpper(strings.TrimSpace(elemType)) {
+	case "INT2":
+		return OIDInt2Array
+	case "INT4":
+		return OIDInt4Array
+	case "INT8":
+		return OIDInt8Array
+	case "OID":
+		return OIDArrayOID
+	case "FLOAT4":
+		return OIDFloat4Array
+	case "FLOAT8":
+		return OIDFloat8Array
+	case "NUMERIC":
+		return OIDNumericArray
+	case "BOOL":
+		return OIDBoolArray
+	case "BYTEA":
+		return OIDByteaArray
+	case "NAME":
+		return OIDNameArray
+	case "JSON":
+		return OIDJSONArray
+	case "JSONB":
+		return OIDJSONBArray
+	default:
+		return OIDTextArray
+	}
+}
+
+func rowColDefToOID(sc collections.RowColumnDef) uint32 {
+	if sc.ArrayElementType != "" {
+		return arrayElementTypeToOID(sc.ArrayElementType)
+	}
+	return rowColTypeToOID(sc.Type)
+}
+
+func rowColDefToParamOID(sc collections.RowColumnDef) uint32 {
+	if sc.ArrayElementType != "" {
+		return OIDText
+	}
+	return rowColTypeToParamOID(sc.Type)
 }
 
 func rowColTypeToParamOID(t collections.RowColumnType) uint32 {

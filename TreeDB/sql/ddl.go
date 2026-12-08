@@ -4273,7 +4273,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			savedIDs[rIdx] = []byte(idStr)
 			rowVals := make([]collections.RowValue, len(newCols))
 			for cIdx, c := range oldCols {
-				rv, convErr := queryValueToRowValue(r.Values[cIdx+1], c.Type)
+				rv, convErr := queryValueToRowValueForCol(r.Values[cIdx+1], c)
 				if convErr != nil {
 					return convErr
 				}
@@ -5140,7 +5140,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			case c.retyped:
 				rv, cErr = alterImplicitCast(v, c.def.Type)
 			default:
-				rv, cErr = queryValueToRowValue(v, typ)
+				rv, cErr = queryValueToRowValueForCol(v, c.def)
 			}
 			if cErr != nil {
 				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)

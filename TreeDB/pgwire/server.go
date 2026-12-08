@@ -2998,20 +2998,20 @@ func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
 }
 
 func schemaOIDMap(schema *collections.RowSchema) map[string]uint32 {
-	return schemaOIDMapWith(schema, rowColTypeToOID)
+	return schemaOIDMapWith(schema, rowColDefToOID)
 }
 
 func schemaParamOIDMap(schema *collections.RowSchema) map[string]uint32 {
-	return schemaOIDMapWith(schema, rowColTypeToParamOID)
+	return schemaOIDMapWith(schema, rowColDefToParamOID)
 }
 
-func schemaOIDMapWith(schema *collections.RowSchema, mapType func(collections.RowColumnType) uint32) map[string]uint32 {
+func schemaOIDMapWith(schema *collections.RowSchema, mapCol func(collections.RowColumnDef) uint32) map[string]uint32 {
 	if schema == nil || len(schema.Columns) == 0 {
 		return nil
 	}
 	m := make(map[string]uint32, len(schema.Columns))
 	for _, sc := range schema.Columns {
-		m[sc.Name] = mapType(sc.Type)
+		m[sc.Name] = mapCol(sc)
 	}
 	return m
 }
@@ -3286,7 +3286,7 @@ func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
 			out = append(out, colDesc{Name: "_id", OID: OIDText})
 		}
 		for _, sc := range rs.Columns {
-			oid := rowColTypeToOID(sc.Type)
+			oid := rowColDefToOID(sc)
 			if oid == 0 {
 				oid = OIDText
 			}
@@ -3685,7 +3685,7 @@ func (c *connHandler) validateStreamSelectCols(ps *preparedStmt, cols []string, 
 				found := false
 				for _, sc := range schema.Columns {
 					if sc.Name == colName {
-						if rowColTypeToOID(sc.Type) != cached[i].OID {
+						if rowColDefToOID(sc) != cached[i].OID {
 							return false
 						}
 						found = true
@@ -3703,7 +3703,7 @@ func (c *connHandler) validateStreamSelectCols(ps *preparedStmt, cols []string, 
 		} else if ps.isSimpleStreamStar && len(schema.Columns) == len(cached) {
 			matched := true
 			for i, sc := range schema.Columns {
-				if sc.Name != cols[i] || rowColTypeToOID(sc.Type) != cached[i].OID {
+				if sc.Name != cols[i] || rowColDefToOID(sc) != cached[i].OID {
 					matched = false
 					break
 				}

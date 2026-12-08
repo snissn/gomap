@@ -902,7 +902,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			case p.retyped:
 				rv, cErr = alterImplicitCast(v, p.def.Type)
 			default:
-				rv, cErr = queryValueToRowValue(v, typ)
+				rv, cErr = queryValueToRowValueForCol(v, p.def)
 			}
 			if cErr != nil {
 				return nil, fmt.Errorf("treedb/sql: column %q: %w", p.def.Name, cErr)
@@ -1088,7 +1088,7 @@ func extractRowSchemaValuesFromTx(
 				rvRow[ci] = collections.RowString(string(rec.ID))
 				continue
 			}
-			rv, cErr := queryValueToRowValue(tuple[ci], sc.Type)
+			rv, cErr := queryValueToRowValueForCol(tuple[ci], sc)
 			if cErr != nil {
 				return false, cErr
 			}

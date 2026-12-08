@@ -1141,7 +1141,7 @@ func execInsertOnConflictInTxWithTargetInner(
 				if !ok || curVal.Kind == query.KindMissing {
 					curVal = query.NullValue()
 				}
-				rv, rErr := queryValueToRowValue(curVal, colDef.Type)
+				rv, rErr := queryValueToRowValueForCol(curVal, colDef)
 				if rErr != nil {
 					rollbackStmt()
 					return 0, target, nil, rErr
