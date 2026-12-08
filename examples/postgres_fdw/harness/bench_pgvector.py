@@ -83,26 +83,66 @@ class Connection:
             self.pq.PQclear(res)
 
 
-def gen_clustered_vectors(n, dims, n_cats=10, seed=42):
-    """Generate deterministic clustered unit-normalized vectors across n_cats categories."""
+def gen_cluster_centers(dims, n_cats=10, seed=42):
     rng = random.Random(seed)
     centers = []
     for _ in range(n_cats):
         c = [rng.gauss(0.0, 1.0) for _ in range(dims)]
         inv = 1.0 / math.sqrt(sum(x * x for x in c))
         centers.append([x * inv for x in c])
+    return centers
 
+
+def iter_vector_chunks(centers, n, dims, chunk_size=5000, n_cats=10, seed=42):
+    """Yield deterministic (start_idx, vecs_chunk, cats_chunk) with bounded memory."""
+    rng = random.Random(seed + 10007)
+    noise_scale = 0.14 / math.sqrt(dims / 128.0)
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        vecs = []
+        cats = []
+        for i in range(start, end):
+            cat = i % n_cats
+            base = centers[cat]
+            raw = [base[d] + rng.gauss(0.0, noise_scale) for d in range(dims)]
+            inv = 1.0 / math.sqrt(sum(x * x for x in raw))
+            vecs.append([round(x * inv, 5) for x in raw])
+            cats.append(f"c{cat}")
+        yield start, vecs, cats
+
+
+def gen_clustered_vectors(n, dims, n_cats=10, seed=42):
+    """Generate deterministic clustered unit-normalized vectors across n_cats categories."""
+    centers = gen_cluster_centers(dims, n_cats=n_cats, seed=seed)
     vecs = []
     cats = []
-    noise_scale = 0.14 / math.sqrt(dims / 128.0)
-    for i in range(n):
-        cat = i % n_cats
-        base = centers[cat]
-        raw = [base[d] + rng.gauss(0.0, noise_scale) for d in range(dims)]
-        inv = 1.0 / math.sqrt(sum(x * x for x in raw))
-        vecs.append([round(x * inv, 5) for x in raw])
-        cats.append(f"c{cat}")
+    for _, vc, cc in iter_vector_chunks(centers, n, dims, chunk_size=max(n, 1), n_cats=n_cats, seed=seed):
+        vecs.extend(vc)
+        cats.extend(cc)
     return vecs, cats, centers
+
+
+def pg_exact_topk_scored(conn, pg_tbl, pg_op, qvec, k=10, filter_cat=None):
+    """Compute exact brute-force top-K via PostgreSQL sequential scan (before HNSW index build)."""
+    qstr = "[" + ",".join(f"{x:.5f}" for x in qvec) + "]"
+    where = f" WHERE cat = '{filter_cat}'" if filter_cat is not None else ""
+    sql = f"SELECT id, (emb {pg_op} '{qstr}'::vector)::float8 AS d FROM {pg_tbl}{where} ORDER BY d ASC, id ASC LIMIT {k}"
+    _, _, rows = conn.query(sql)
+    return [(float(r[1].decode()), int(r[0].decode())) for r in rows]
+
+
+def effective_rerank_candidates(rerank: int, q_codec: str, dims: int, top_k: int = 10) -> int:
+    """Mirror collections_store.go resolveVectorQueryModeOptions adaptive defaults."""
+    if rerank > 0:
+        return rerank
+    qc = (q_codec or "").strip().lower()
+    if qc in ("rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit", "rabitq", "fastscan", "rabitq_fastscan"):
+        if dims >= 512:
+            return max(top_k * 16, 160)
+        return max(top_k * 12, 128)
+    if dims >= 512:
+        return max(top_k * 8, 96)
+    return max(top_k * 4, 64)
 
 
 def gen_queries(centers, dims, n_queries=50, seed=999):
@@ -285,20 +325,26 @@ def run_queries_4c(dsn, sql_list, setup_sqls=(), workers=4, rounds=2):
 
 
 def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int, ef_c: int, ef_s: int, rerank: int,
-             metric: str = "cosine", vector_quant: str = "scalar_u8", vector_rep: str = "", live_writes: int = 0):
+             metric: str = "cosine", vector_quant: str = "scalar_u8", vector_rep: str = "", live_writes: int = 0,
+             skip_pg_hnsw: bool = False):
     pg_opclass, pg_op, tdb_metric = METRIC_SPEC[metric]
     eff_rep = vector_rep if metric == "cosine" else ""
     rep_tag = f", rep={eff_rep}" if eff_rep else ""
     q_first = vector_quant.split(",")[0].strip().lower() if vector_quant else ""
-    eff_rerank = max(rerank, 128) if q_first in ("rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit") else rerank
-    print(f"\n=== Matrix 3C: {n_rows:,} x {dims}D metric={metric} quant={vector_quant}{rep_tag} (M={m}, ef_c={ef_c}, ef_s={ef_s}, rerank={eff_rerank}, Q={n_queries}) ===", flush=True)
+    eff_rerank = effective_rerank_candidates(rerank, q_first, dims, top_k=10)
+    use_streaming = (n_rows * dims) > 15_000_000
+    print(f"\n=== Matrix 3C: {n_rows:,} x {dims}D metric={metric} quant={vector_quant}{rep_tag} (M={m}, ef_c={ef_c}, ef_s={ef_s}, rerank={eff_rerank}, Q={n_queries}, stream={use_streaming}) ===", flush=True)
     t_gen = time.perf_counter()
-    vecs, cats, centers = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
+    centers = gen_cluster_centers(dims, n_cats=10, seed=42)
     queries = gen_queries(centers, dims, n_queries=n_queries, seed=999)
-    truth_unf_scored = [exact_topk_scored(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
-    truth_unf = [{row_id for _, row_id in s} for s in truth_unf_scored]
-    truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric=metric) for q in queries]
-    print(f"  Generated {n_rows:,}x{dims}D + exact ground truth in {time.perf_counter()-t_gen:.2f}s", flush=True)
+    vecs = cats = None
+    truth_unf_scored = truth_unf = truth_flt = None
+    if not use_streaming:
+        vecs, cats, _ = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
+        truth_unf_scored = [exact_topk_scored(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
+        truth_unf = [{row_id for _, row_id in s} for s in truth_unf_scored]
+        truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric=metric) for q in queries]
+        print(f"  Generated {n_rows:,}x{dims}D + exact ground truth in {time.perf_counter()-t_gen:.2f}s", flush=True)
 
     c = Connection(dsn)
     try:
@@ -315,62 +361,95 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
         c.query(f"CREATE TABLE {pg_tbl} (id bigint PRIMARY KEY, cat text NOT NULL, emb vector({dims}) NOT NULL)")
         t0 = time.perf_counter()
         batch = 5000
-        for s in range(0, n_rows, batch):
-            lines = []
-            for i in range(s, min(s + batch, n_rows)):
-                vstr = "[" + ",".join(f"{x:.5f}" for x in vecs[i]) + "]"
-                lines.append(f"{i+1}\t{cats[i]}\t{vstr}\n")
-            copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
+        if use_streaming:
+            for s, vc, cc in iter_vector_chunks(centers, n_rows, dims, chunk_size=batch, n_cats=10, seed=42):
+                lines = [
+                    f"{s+j+1}\t{cc[j]}\t[" + ",".join(f"{x:.5f}" for x in vc[j]) + "]\n"
+                    for j in range(len(vc))
+                ]
+                copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
+        else:
+            for s in range(0, n_rows, batch):
+                lines = []
+                for i in range(s, min(s + batch, n_rows)):
+                    vstr = "[" + ",".join(f"{x:.5f}" for x in vecs[i]) + "]"
+                    lines.append(f"{i+1}\t{cats[i]}\t{vstr}\n")
+                copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
         pg_load_s = time.perf_counter() - t0
 
-        t1 = time.perf_counter()
-        c.query(f"CREATE INDEX {pg_tbl}_cat_idx ON {pg_tbl} (cat)")
-        c.query(f"CREATE INDEX {pg_tbl}_hnsw ON {pg_tbl} USING hnsw (emb {pg_opclass}) WITH (m = {m}, ef_construction = {ef_c})")
-        c.query(f"VACUUM ANALYZE {pg_tbl}")
-        pg_build_s = time.perf_counter() - t1
-        pg_disk_mib = int(c.query(f"SELECT pg_total_relation_size('{pg_tbl}')")[2][0][0].decode()) / (1024 * 1024)
+        if use_streaming:
+            t_gt = time.perf_counter()
+            c.query("SET enable_indexscan = off")
+            c.query("SET enable_bitmapscan = off")
+            truth_unf_scored = [pg_exact_topk_scored(c, pg_tbl, pg_op, q, k=10, filter_cat=None) for q in queries]
+            truth_unf = [{row_id for _, row_id in s} for s in truth_unf_scored]
+            truth_flt = [{row_id for _, row_id in pg_exact_topk_scored(c, pg_tbl, pg_op, q, k=10, filter_cat="c0")} for q in queries]
+            c.query("RESET enable_indexscan")
+            c.query("RESET enable_bitmapscan")
+            print(f"  Streamed {n_rows:,}x{dims}D + PG exact brute-force truth in {time.perf_counter()-t_gt:.2f}s (load={pg_load_s:.2f}s)", flush=True)
 
-        pg_sql_unf = [
-            f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} ORDER BY d LIMIT 10"
-            for q in queries
-        ]
-        pg_sql_flt = [
-            f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10"
-            for q in queries
-        ]
-        pg_setup_unf = (f"SET hnsw.ef_search = {ef_s}",)
-        pg_setup_flt = (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order")
-        pg_unf = run_queries_1c(c, pg_sql_unf, truth_unf, pg_setup_unf)
-        pg_unf.update(run_queries_4c(dsn, pg_sql_unf, pg_setup_unf))
-        pg_flt = run_queries_1c(c, pg_sql_flt, truth_flt, pg_setup_flt)
-        pg_flt.update(run_queries_4c(dsn, pg_sql_flt, pg_setup_flt))
+        pg_build_s = 0.0
+        pg_disk_mib = 0.0
+        pg_unf = None
+        pg_flt = None
+        if not skip_pg_hnsw:
+            t1 = time.perf_counter()
+            c.query(f"CREATE INDEX {pg_tbl}_cat_idx ON {pg_tbl} (cat)")
+            c.query(f"CREATE INDEX {pg_tbl}_hnsw ON {pg_tbl} USING hnsw (emb {pg_opclass}) WITH (m = {m}, ef_construction = {ef_c})")
+            c.query(f"VACUUM ANALYZE {pg_tbl}")
+            pg_build_s = time.perf_counter() - t1
+            pg_disk_mib = int(c.query(f"SELECT pg_total_relation_size('{pg_tbl}')")[2][0][0].decode()) / (1024 * 1024)
 
-        print(
-            f"  pgvector HNSW   | load={pg_load_s:.2f}s build={pg_build_s:.2f}s disk={pg_disk_mib:.1f} MiB | "
-            f"UNF p50={pg_unf['p50_ms']}ms ({pg_unf['qps_1c']}/{pg_unf['qps_4c']} QPS, rec={pg_unf['recall_avg']}) | "
-            f"FLT10% p50={pg_flt['p50_ms']}ms ({pg_flt['qps_1c']}/{pg_flt['qps_4c']} QPS, rec={pg_flt['recall_avg']})",
-            flush=True,
-        )
+            pg_sql_unf = [
+                f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} ORDER BY d LIMIT 10"
+                for q in queries
+            ]
+            pg_sql_flt = [
+                f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10"
+                for q in queries
+            ]
+            pg_setup_unf = (f"SET hnsw.ef_search = {ef_s}",)
+            pg_setup_flt = (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order")
+            pg_unf = run_queries_1c(c, pg_sql_unf, truth_unf, pg_setup_unf)
+            pg_unf.update(run_queries_4c(dsn, pg_sql_unf, pg_setup_unf))
+            pg_flt = run_queries_1c(c, pg_sql_flt, truth_flt, pg_setup_flt)
+            pg_flt.update(run_queries_4c(dsn, pg_sql_flt, pg_setup_flt))
+
+            print(
+                f"  pgvector HNSW   | load={pg_load_s:.2f}s build={pg_build_s:.2f}s disk={pg_disk_mib:.1f} MiB | "
+                f"UNF p50={pg_unf['p50_ms']}ms ({pg_unf['qps_1c']}/{pg_unf['qps_4c']} QPS, rec={pg_unf['recall_avg']}) | "
+                f"FLT10% p50={pg_flt['p50_ms']}ms ({pg_flt['qps_1c']}/{pg_flt['qps_4c']} QPS, rec={pg_flt['recall_avg']})",
+                flush=True,
+            )
 
         # --- 2) TreeDB engine='vector' ---
         tdb_disk_before_mib = wal_excl_mib(tdb_dir)
         tdb_store = f"m3c_{n_rows}_{dims}_{secrets.token_hex(4)}"
+        rerank_opt = f", vector_rerank_candidates '{rerank}'" if rerank > 0 else ""
         c.query(
             f"CREATE FOREIGN TABLE {tdb_tbl} (id bigint NOT NULL, cat text NOT NULL, emb float4[] NOT NULL) "
             f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'vector', pk 'id', indexes 'cat', "
             f"vector_col 'emb', vector_dim '{dims}', metric '{tdb_metric}', "
             f"vector_m '{m}', vector_ef_construction '{ef_c}', "
-            f"vector_quant '{vector_quant}', vector_rerank_candidates '{eff_rerank}'"
+            f"vector_quant '{vector_quant}'{rerank_opt}"
             + (f", vector_representation '{eff_rep}'" if eff_rep else "")
             + ")"
         )
         t0 = time.perf_counter()
-        for s in range(0, n_rows, batch):
-            lines = []
-            for i in range(s, min(s + batch, n_rows)):
-                arr = "{" + ",".join(f"{x:.5f}" for x in vecs[i]) + "}"
-                lines.append(f"{i+1}\t{cats[i]}\t{arr}\n")
-            copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
+        if use_streaming:
+            for s, vc, cc in iter_vector_chunks(centers, n_rows, dims, chunk_size=batch, n_cats=10, seed=42):
+                lines = [
+                    f"{s+j+1}\t{cc[j]}\t{{" + ",".join(f"{x:.5f}" for x in vc[j]) + "}\n"
+                    for j in range(len(vc))
+                ]
+                copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
+        else:
+            for s in range(0, n_rows, batch):
+                lines = []
+                for i in range(s, min(s + batch, n_rows)):
+                    arr = "{" + ",".join(f"{x:.5f}" for x in vecs[i]) + "}"
+                    lines.append(f"{i+1}\t{cats[i]}\t{arr}\n")
+                copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
         tdb_load_s = time.perf_counter() - t0
 
         t1 = time.perf_counter()
@@ -394,7 +473,7 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             modes[f"{q_primary}+rerank"] = (
                 "SET treedb_ipc.vector_query_mode = 'quantized_rerank'",
                 f"SET treedb_ipc.vector_quant_index = '{q_primary}'",
-                f"SET treedb_ipc.vector_rerank_candidates = {eff_rerank}",
+                f"SET treedb_ipc.vector_rerank_candidates = {rerank if rerank > 0 else 0}",
             )
             modes[f"{q_primary}_only"] = (
                 "SET treedb_ipc.vector_query_mode = 'quantized_only'",
@@ -741,7 +820,8 @@ def main():
     ap.add_argument("--m", type=int, default=16)
     ap.add_argument("--ef-construction", type=int, default=64)
     ap.add_argument("--ef-search", type=int, default=64)
-    ap.add_argument("--rerank", type=int, default=64)
+    ap.add_argument("--rerank", type=int, default=0, help="Explicit rerank candidates (0 = server adaptive default)")
+    ap.add_argument("--skip-pg-hnsw", action="store_true", help="Load pgvector table for exact ground truth but skip pgvector HNSW index build/queries")
     ap.add_argument("--metrics", default="cosine", help="Comma-separated metrics: cosine,l2,ip")
     ap.add_argument("--vector-quant", default="scalar_u8", help="TreeDB vector_quant option")
     ap.add_argument("--vector-representation", default="", help="TreeDB vector_representation option (e.g. cosine_normalized_f32_v1)")
@@ -788,6 +868,7 @@ def main():
                     args.m, args.ef_construction, args.ef_search, args.rerank,
                     metric=metric, vector_quant=args.vector_quant,
                     vector_rep=args.vector_representation, live_writes=args.live_writes,
+                    skip_pg_hnsw=args.skip_pg_hnsw,
                 )
                 results.append(res)
 
