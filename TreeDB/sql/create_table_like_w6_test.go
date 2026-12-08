@@ -69,6 +69,20 @@ func TestCreateTableEmptyColumnListW6(t *testing.T) {
 	}
 	_ = rows.Close()
 
+	// Qualified star on a zero-column table must also return 0 columns (not _id, _doc).
+	qrows, err := db.Query(`SELECT empty_t.* FROM empty_t`)
+	if err != nil {
+		t.Fatalf("SELECT empty_t.* FROM empty_t: %v", err)
+	}
+	qcols, err := qrows.Columns()
+	if err != nil {
+		t.Fatalf("empty_t.* Columns(): %v", err)
+	}
+	if len(qcols) != 0 {
+		t.Fatalf("SELECT empty_t.* columns = %v, want 0 columns", qcols)
+	}
+	_ = qrows.Close()
+
 	if _, err := db.Exec(`INSERT INTO empty_t (foo) VALUES (123)`); err == nil || !strings.Contains(err.Error(), `does not exist`) {
 		t.Fatalf("INSERT INTO empty_t (foo): want unknown column error, got %v", err)
 	}

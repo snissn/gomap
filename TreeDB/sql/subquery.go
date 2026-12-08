@@ -1516,6 +1516,29 @@ func navigateNestedValue(v query.Value, subPath string) query.Value {
 
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
 	meta := col.Meta()
+	if isExplicitZeroColumnTable(meta) {
+		opts := ec.opts
+		opts.NullSemantics = query.NullSemanticsSQL
+		cp, err := query.Compile(col, ec.mgr, query.QueryPlan{
+			CollectionName: name,
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+			},
+		}, opts)
+		if err != nil {
+			return nil, err
+		}
+		res, err := cp.Execute(ec.ctx)
+		if err != nil {
+			return nil, err
+		}
+		tbl := newMemTable(nil)
+		tbl.rows = make([][]query.Value, len(res.Rows))
+		for i := range res.Rows {
+			tbl.rows[i] = []query.Value{}
+		}
+		return tbl.cloneWithAlias(alias, name), nil
+	}
 	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
 		hasID := false
 		hasDoc := false
