@@ -230,3 +230,53 @@ func matchTextV3SlopPhrase(posLists [][]uint32, maxSlop int, idx []int) bool {
 	}
 	return false
 }
+
+// matchTextV3PosPair checks whether there exist positions a in posLo and b in
+// posHi such that delta <= b - a <= delta + maxSlop (exact b == a + delta when
+// maxSlop == 0). Both posLo and posHi must be sorted ascending.
+func matchTextV3PosPair(posLo, posHi []uint32, delta uint32, maxSlop int) bool {
+	if len(posLo) == 0 || len(posHi) == 0 {
+		return false
+	}
+	nHi := len(posHi)
+	j := 0
+	if maxSlop == 0 {
+		delta64 := uint64(delta)
+		for _, a := range posLo {
+			want := uint64(a) + delta64
+			if want > uint64(^uint32(0)) {
+				return false
+			}
+			want32 := uint32(want)
+			for j < nHi && posHi[j] < want32 {
+				j++
+			}
+			if j >= nHi {
+				return false
+			}
+			if posHi[j] == want32 {
+				return true
+			}
+		}
+		return false
+	}
+	delta64 := uint64(delta)
+	maxDelta64 := delta64 + uint64(maxSlop)
+	for _, a := range posLo {
+		minB := uint64(a) + delta64
+		if minB > uint64(^uint32(0)) {
+			return false
+		}
+		maxB := uint64(a) + maxDelta64
+		for j < nHi && uint64(posHi[j]) < minB {
+			j++
+		}
+		if j >= nHi {
+			return false
+		}
+		if uint64(posHi[j]) <= maxB {
+			return true
+		}
+	}
+	return false
+}
