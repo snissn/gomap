@@ -888,17 +888,49 @@ func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error)
 		}
 	} else {
 		var efSearch int
+		var queryMode collections.VectorIndexQueryMode
+		var quantIdxName string
+		var rerankCand int
 		if c.sessionLookup != nil {
 			if raw, ok := c.sessionLookup("hnsw.ef_search"); ok {
 				if v, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && v > 0 {
 					efSearch = v
 				}
 			}
+			if raw, ok := c.sessionLookup("hnsw.query_mode"); ok {
+				switch strings.ToLower(strings.TrimSpace(raw)) {
+				case "exact":
+					queryMode = collections.VectorIndexQueryModeExact
+				case "quantized_only":
+					queryMode = collections.VectorIndexQueryModeQuantizedOnly
+				case "quantized_rerank":
+					queryMode = collections.VectorIndexQueryModeQuantizedRerank
+				}
+			}
+			if raw, ok := c.sessionLookup("hnsw.quantized_index"); ok {
+				quantIdxName = strings.TrimSpace(raw)
+			}
+			if raw, ok := c.sessionLookup("hnsw.rerank_candidates"); ok {
+				if v, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && v > 0 {
+					rerankCand = v
+				}
+			}
+		}
+		if queryMode != collections.VectorIndexQueryModeQuantizedRerank {
+			rerankCand = 0
+		}
+		if queryMode != collections.VectorIndexQueryModeQuantizedOnly && queryMode != collections.VectorIndexQueryModeQuantizedRerank {
+			quantIdxName = ""
+		} else if quantIdxName == "" && len(idxDef.QuantizedIndexes) > 0 {
+			quantIdxName = idxDef.QuantizedIndexes[0].Name
 		}
 		c.vectorSearch = &query.VectorSearchSpec{
-			IndexName: idxDef.Name,
-			Query:     vec,
-			EfSearch:  efSearch,
+			IndexName:                 idxDef.Name,
+			Query:                     vec,
+			EfSearch:                  efSearch,
+			QueryMode:                 queryMode,
+			QuantizedIndexName:        quantIdxName,
+			QuantizedRerankCandidates: rerankCand,
 		}
 		c.vectorMetric = metric
 	}
