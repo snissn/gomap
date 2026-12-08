@@ -1361,7 +1361,7 @@ func (c *Collection) AdvanceColumnAssetDurableFallback(ctx context.Context) erro
 	if err != nil {
 		return err
 	}
-	emptySystemDelta, err := memtable.NewWithCapacityMode(1, memtable.ModeHashSorted)
+	emptySystemDelta, err := memtable.NewWithCapacityMode(1, memtable.ModeBTree)
 	if err != nil {
 		return err
 	}
