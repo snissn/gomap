@@ -831,6 +831,8 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		wantMin, wantMax = 1, 1
 	case "PG_INPUT_ERROR_INFO":
 		wantMin, wantMax = 2, 2
+	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
+		wantMin, wantMax = 2, 4
 	case "STRING_TO_TABLE", "REGEXP_SPLIT_TO_TABLE":
 		wantMin, wantMax = 2, 3
 	case "JSON_TO_RECORD", "JSONB_TO_RECORD", "JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
@@ -2826,8 +2828,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
-			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+		if len(id.Parts) == 2 && p.cur.Kind == TokLParen {
+			if strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public") {
+				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+			}
+			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[0] + "." + id.Parts[1]))
 		}
 		return id, nil
 
@@ -2846,8 +2851,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
-				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+			if len(id.Parts) == 2 && p.cur.Kind == TokLParen {
+				if strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public") {
+					return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+				}
+				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[0] + "." + id.Parts[1]))
 			}
 			return id, nil
 		}
@@ -3116,7 +3124,7 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "NUMERIC", "DECIMAL",
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
-		"JSON", "JSONB", "UUID", "BYTEA", "OID",
+		"JSON", "JSONB", "JSONPATH", "UUID", "BYTEA", "OID",
 		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
 		return true
 	default:
@@ -3163,6 +3171,9 @@ func sqlHexVal(c byte) (byte, bool) {
 }
 
 func decodeSQLStringToken(tok Token) (string, error) {
+	if tok.Quote == '$' {
+		return tok.Raw, nil
+	}
 	if tok.Quote != 'E' {
 		return unescapeSQLQuote(tok.Raw, '\''), nil
 	}
@@ -3482,13 +3493,19 @@ func (p *parser) parseCreate() (Stmt, error) {
 		if _, err := p.expect(TokReplace); err != nil {
 			return nil, err
 		}
-		if p.cur.Kind != TokView {
-			return nil, fmt.Errorf("%w: expected VIEW after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		if p.cur.Kind == TokView {
+			return p.parseCreateView(true)
 		}
-		return p.parseCreateView(true)
+		if p.isIdentWord("FUNCTION") {
+			return p.parseCreateFunction(true)
+		}
+		return nil, fmt.Errorf("%w: expected VIEW or FUNCTION after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	if p.cur.Kind == TokView {
 		return p.parseCreateView(false)
+	}
+	if p.isIdentWord("FUNCTION") {
+		return p.parseCreateFunction(false)
 	}
 	if p.isIdentWord("TABLE") {
 		return p.parseCreateTable(false)
@@ -3641,6 +3658,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	}
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleDrop)
+	}
+	if p.isIdentWord("FUNCTION") {
+		return p.parseDropFunction()
 	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
@@ -5152,6 +5172,17 @@ func splitSQLStatements(src string) ([]string, error) {
 				}
 				i++
 			}
+		case '$':
+			if tagEnd, ok := scanDollarQuoteTag(src, i); ok {
+				tag := src[i:tagEnd]
+				closeIdx := strings.Index(src[tagEnd:], tag)
+				if closeIdx < 0 {
+					return nil, fmt.Errorf("%w: unterminated dollar-quoted string at offset %d", ErrSyntax, i)
+				}
+				i = tagEnd + closeIdx + len(tag)
+				continue
+			}
+			i++
 		case '-':
 			if i+1 < n && src[i+1] == '-' {
 				i += 2

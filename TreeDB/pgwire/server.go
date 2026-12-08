@@ -2930,6 +2930,10 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, s.Kind.CommandTag(), false
 	case *tdbsql.CommentStmt:
 		return false, "COMMENT", false
+	case *tdbsql.CreateFunctionStmt:
+		return false, "CREATE FUNCTION", false
+	case *tdbsql.DropFunctionStmt:
+		return false, "DROP FUNCTION", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
@@ -3885,9 +3889,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
 		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ", "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ",
 			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
-		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT":
+		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT",
+			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
+			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
+			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
 			return OIDText
 		case "CURRENT_SCHEMAS":
 			return OIDNameArray
@@ -3932,7 +3940,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBool
 		case "BYTEA", "BYTES":
 			return OIDBytea
-		case "TEXT", "STRING", "VARCHAR":
+		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
 		}
 		return 0
