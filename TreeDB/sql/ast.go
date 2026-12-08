@@ -182,6 +182,10 @@ type JoinClause struct {
 	Lateral       bool // LATERAL keyword preceded this source
 	LeftField     string
 	RightField    string
+	// OnExpr holds a general JOIN ... ON condition (AND/OR/NOT, non-equality
+	// comparisons, literals). It is nil when the condition is a single
+	// column = column equality, which is carried in LeftField/RightField.
+	OnExpr Expr
 }
 
 // OrderByItem represents one ORDER BY expression and direction.

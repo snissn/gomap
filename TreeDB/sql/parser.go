@@ -1552,14 +1552,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	if _, err := p.expect(TokOn); err != nil {
 		return nil, err
 	}
-	left, err := p.parseIdentPath()
-	if err != nil {
-		return nil, err
-	}
-	if _, err := p.expect(TokEq); err != nil {
-		return nil, fmt.Errorf("%w: JOIN ON only supports equality predicates (a.fk = b.pk)", ErrUnsupportedSQL)
-	}
-	right, err := p.parseIdentPath()
+	leftField, rightField, onExpr, err := p.parseJoinOnCondition()
 	if err != nil {
 		return nil, err
 	}
@@ -1572,9 +1565,38 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		Alias:         alias,
 		ColumnAliases: colAliases,
 		Lateral:       lateral,
-		LeftField:     left.Path(),
-		RightField:    right.Path(),
+		LeftField:     leftField,
+		RightField:    rightField,
+		OnExpr:        onExpr,
 	}, nil
+}
+
+// parseJoinOnCondition parses the boolean expression after JOIN ... ON. A
+// (possibly parenthesized) single column = column equality is returned as
+// left/right field paths so the native lookup and hash-join fast paths still
+// apply; any other condition is returned as a general ON expression.
+func (p *parser) parseJoinOnCondition() (leftField, rightField string, onExpr Expr, err error) {
+	cond, err := p.parseExpr()
+	if err != nil {
+		return "", "", nil, err
+	}
+	if exprContainsWindow(cond) {
+		return "", "", nil, fmt.Errorf("%w: window functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
+	}
+	if containsAggregate(cond) {
+		return "", "", nil, fmt.Errorf("%w: aggregate functions are not allowed in JOIN conditions", ErrUnsupportedSQL)
+	}
+	if exprNeedsExtended(cond) {
+		return "", "", nil, fmt.Errorf("%w: subqueries in JOIN ON are not supported", ErrUnsupportedSQL)
+	}
+	if be, ok := cond.(*BinaryExpr); ok && be.Op == query.OpEq {
+		l, lok := be.Left.(*IdentExpr)
+		r, rok := be.Right.(*IdentExpr)
+		if lok && rok {
+			return l.Path(), r.Path(), nil, nil
+		}
+	}
+	return "", "", cond, nil
 }
 
 func (p *parser) parseInsert() (*InsertStmt, error) {
@@ -4956,7 +4978,7 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 // appendOnJoin attaches an ON-based join; later joins chain left-associatively
 // through ExtraJoins, which execMemJoin applies to the accumulated source.
 func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
-	if j.IsRight || j.IsFull || j.TableFunc != nil || stmt.Join != nil {
+	if j.IsRight || j.IsFull || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil {
 		stmt.HasExtended = true
 	}
 	if stmt.Join == nil {
