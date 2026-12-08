@@ -1547,25 +1547,37 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	}
 
 	lateral := p.acceptLateral()
-	if p.cur.Kind == TokLParen {
-		return nil, fmt.Errorf("%w: subqueries in JOIN are not supported", ErrUnsupportedSQL)
-	}
-	table, err := p.parseTableName()
-	if err != nil {
-		return nil, err
-	}
+	var table string
+	var subquery *SelectStmt
 	var tableFunc *TableFunc
 	var alias string
 	var colAliases []string
 	if p.cur.Kind == TokLParen {
-		tf, err := p.parseTableFuncArgs(table)
+		if p.parenFromIsJoinGroup() {
+			return nil, fmt.Errorf("%w: parenthesized join groups on the right-hand side of JOIN are not supported", ErrUnsupportedSQL)
+		}
+		p.advance()
+		sub, err := p.parseParenDerivedSource()
 		if err != nil {
 			return nil, err
 		}
-		tableFunc = tf
-		table = ""
+		subquery = sub
 	} else {
-		alias = bareTableQualifier(table)
+		var err error
+		table, err = p.parseTableName()
+		if err != nil {
+			return nil, err
+		}
+		if p.cur.Kind == TokLParen {
+			tf, err := p.parseTableFuncArgs(table)
+			if err != nil {
+				return nil, err
+			}
+			tableFunc = tf
+			table = ""
+		} else {
+			alias = bareTableQualifier(table)
+		}
 	}
 	if p.cur.Kind == TokAs {
 		p.advance()
@@ -1574,7 +1586,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
-		if tableFunc != nil {
+		if tableFunc != nil || subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, err
@@ -1587,13 +1599,16 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
-		if tableFunc != nil {
+		if tableFunc != nil || subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, err
 			}
 			colAliases = cols
 		}
+	}
+	if subquery != nil && alias == "" {
+		return nil, fmt.Errorf("%w: subquery in FROM must have an alias", ErrSyntax)
 	}
 
 	if _, err := p.expect(TokOn); err != nil {
@@ -1608,6 +1623,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		IsRight:       isRight,
 		IsFull:        isFull,
 		Table:         table,
+		Subquery:      subquery,
 		TableFunc:     tableFunc,
 		Alias:         alias,
 		ColumnAliases: colAliases,
@@ -5033,7 +5049,7 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 // appendOnJoin attaches an ON-based join; later joins chain left-associatively
 // through ExtraJoins, which execMemJoin applies to the accumulated source.
 func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
-	if j.IsRight || j.IsFull || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil {
+	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil {
 		stmt.HasExtended = true
 	}
 	if stmt.Join == nil {
