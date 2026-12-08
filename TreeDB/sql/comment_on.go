@@ -62,7 +62,7 @@ func (p *parser) parseCommentOn() (Stmt, error) {
 	stmt := &CommentStmt{Kind: kind}
 	var err error
 	switch kind {
-	case "TABLE", "VIEW", "INDEX", "SEQUENCE":
+	case "TABLE", "VIEW", "SEQUENCE":
 		p.advance()
 		var name string
 		if name, err = p.parseTableName(); err != nil {
@@ -72,6 +72,20 @@ func (p *parser) parseCommentOn() (Stmt, error) {
 			stmt.Table = name
 		} else {
 			stmt.Name = name
+		}
+	case "INDEX":
+		p.advance()
+		parts, err := p.parseCommentQualifiedName()
+		if err != nil {
+			return nil, err
+		}
+		switch len(parts) {
+		case 1:
+			stmt.Name = parts[0]
+		case 2:
+			stmt.Name = parts[0] + "." + parts[1]
+		default:
+			return nil, fmt.Errorf("%w: improper qualified name for INDEX", ErrSyntax)
 		}
 	case "COLUMN":
 		p.advance()
@@ -256,6 +270,9 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			return &pgUndefinedRelationError{name: name}
 		}
 		table = owner
+		if dot := strings.LastIndex(name, "."); dot > 0 && dot+1 < len(name) {
+			name = name[dot+1:]
+		}
 	case "CONSTRAINT":
 		tbl, err := isTable(table)
 		if err != nil {
@@ -276,9 +293,6 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 		return nil
 	default:
 		return fmt.Errorf("%w: COMMENT ON %s is not supported", ErrUnsupportedSQL, stmt.Kind)
-	}
-	if stmt.Kind == "INDEX" {
-		return storeComment(ctx, mgr, commentTarget{Kind: stmt.Kind, Table: table, Name: name}, commentDocID(stmt.Kind, "", name), stmt.Comment)
 	}
 	return storeComment(ctx, mgr, commentTarget{Kind: stmt.Kind, Table: table, Name: name}, commentDocID(stmt.Kind, table, name), stmt.Comment)
 }
@@ -404,7 +418,16 @@ func lookupComment(mgr *collections.CollectionManager, kind, table, name string)
 		return "", false, err
 	}
 	if kind == "INDEX" {
-		table = ""
+		if table == "" {
+			owner, ok, err := findIndexOwner(mgr, name)
+			if err != nil || !ok {
+				return "", false, err
+			}
+			table = owner
+		}
+		if dot := strings.LastIndex(name, "."); dot > 0 && dot+1 < len(name) {
+			name = name[dot+1:]
+		}
 	}
 	raw, err := col.Get(commentDocID(kind, table, name))
 	if err != nil || len(raw) == 0 {
