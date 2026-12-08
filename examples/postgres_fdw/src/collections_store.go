@@ -694,6 +694,15 @@ func parseVectorQuantOpt(raw string) ([]collections.QuantizedVectorIndexDefiniti
 	return defs, strings.Join(names, ","), nil
 }
 
+func isOneBitQuantCodec(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit":
+		return true
+	default:
+		return false
+	}
+}
+
 func resolveVectorQueryModeOptions(
 	spec fdwTableSpec,
 	runtimeMode string,
@@ -758,9 +767,16 @@ func resolveVectorQueryModeOptions(
 		rerank = int(spec.VectorRerankCandidates)
 	}
 	if rerank <= 0 {
-		rerank = topK * 4
-		if rerank < 64 {
-			rerank = 64
+		if isOneBitQuantCodec(qIdx) {
+			rerank = topK * 12
+			if rerank < 128 {
+				rerank = 128
+			}
+		} else {
+			rerank = topK * 4
+			if rerank < 64 {
+				rerank = 64
+			}
 		}
 	}
 	if rerank < topK {
