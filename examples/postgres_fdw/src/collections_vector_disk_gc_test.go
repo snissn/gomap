@@ -82,7 +82,7 @@ func TestRebuildVectorIndexReclaimsSupersededColumnAssets(t *testing.T) {
 			pk, _ := encodePKBytes(colTypeInt8, collCell{i64: id})
 			ids[i] = pk
 			vec := makeUnitVecP6(rng, dims)
-			cat := "c" + string(rune(0+(off+i)%10))
+			cat := "c" + string(rune('0'+(off+i)%10))
 			ops[i] = stagedMutOp{cells: []collCell{{i64: id}, {str: cat}, {vec: vec}}}
 		}
 		if err := insertCellsBatch(entry, ids, ops); err != nil {
@@ -92,8 +92,11 @@ func TestRebuildVectorIndexReclaimsSupersededColumnAssets(t *testing.T) {
 
 	beforeBytes, _ := walExcludedDirBytes(t, dir)
 	ctx := context.Background()
-	if err := rebuildEntryVectorIndexLocked(ctx, entry); err != nil {
-		t.Fatalf("rebuildEntryVectorIndexLocked: %v", err)
+	entry.mu.Lock()
+	rberr := rebuildEntryVectorIndexLocked(ctx, entry)
+	entry.mu.Unlock()
+	if rberr != nil {
+		t.Fatalf("rebuildEntryVectorIndexLocked: %v", rberr)
 	}
 	afterBytes, afterFiles := walExcludedDirBytes(t, dir)
 	gcDry, err := entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{DryRun: true})
@@ -107,7 +110,13 @@ func TestRebuildVectorIndexReclaimsSupersededColumnAssets(t *testing.T) {
 			t.Logf("  file %-72s %.2f MiB", rel, float64(sz)/(1024*1024))
 		}
 	}
+	if !gcDry.Plan.Complete {
+		t.Fatalf("expected complete GC reachability plan after rebuild")
+	}
 	if gcDry.SegmentsEligible != 0 {
 		t.Fatalf("expected 0 eligible uncollected segments after rebuild, got %d", gcDry.SegmentsEligible)
+	}
+	if gcDry.Plan.Segments.Mixed != 0 || gcDry.Plan.RewriteDebtBytes != 0 {
+		t.Fatalf("expected 0 mixed segments / rewrite debt after rebuild+GC: mixed=%d debt=%d", gcDry.Plan.Segments.Mixed, gcDry.Plan.RewriteDebtBytes)
 	}
 }

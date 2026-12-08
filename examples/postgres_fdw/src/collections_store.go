@@ -5573,8 +5573,15 @@ func rebuildEntryVectorIndexLocked(ctx context.Context, entry *collEntry) error 
 	}
 	// Advance durable fallback root and reclaim superseded pre-rebuild column asset
 	// (.tca) segments after RebuildVectorIndex so stale COPY parts do not linger on disk.
+	// Retry on ErrColumnAssetGCPlanStale when a concurrent cached-DB flush advances
+	// commit_seq during GC reachability planning.
 	_ = entry.col.AdvanceColumnAssetDurableFallback(ctx)
-	_, _ = entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+	for attempt := 0; attempt < 4; attempt++ {
+		_, gcErr := entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		if gcErr == nil || !errors.Is(gcErr, collections.ErrColumnAssetGCPlanStale) {
+			break
+		}
+	}
 	entry.prewarmVectorSearchersLocked()
 	return nil
 }
