@@ -1641,6 +1641,9 @@ func execUpdateReturning(
 	}
 	meta := col.Meta()
 	schema := meta.Options.RowSchema
+	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+		return nil, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
 

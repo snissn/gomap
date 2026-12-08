@@ -10,6 +10,7 @@ PSQL_IMAGE="${PSQL_IMAGE:-postgres:17}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-60}"
 SCORECARD_JSON_OUT="${SCORECARD_JSON_OUT:-scorecard.json}"
 PREVIOUS_SCORECARD_JSON="${PREVIOUS_SCORECARD_JSON:-}"
+PG_DURABILITY="${PG_DURABILITY:-command-wal-durable}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 write_scorecard_json() { # args: out_path error_counts_file
@@ -279,7 +280,7 @@ PORT=""
 start_server() {
   : >"$SERVER_OUT"
   "$WORK/treedb-pgwire" -dir "$WORK/data" -network tcp -addr "127.0.0.1:${PORT:-0}" \
-    -durability relaxed -default-engine row >"$SERVER_OUT" 2>>"$SERVER_LOG" &
+    -durability "$PG_DURABILITY" -default-engine row >"$SERVER_OUT" 2>>"$SERVER_LOG" &
   SERVER_PID=$!
   local i
   for i in $(seq 1 100); do

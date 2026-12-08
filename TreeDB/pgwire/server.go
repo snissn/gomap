@@ -2476,6 +2476,16 @@ func isSessionStatement(s string) bool {
 	return false
 }
 
+func normalizeShowParam(fields []string) string {
+	if len(fields) == 4 && strings.EqualFold(fields[1], "TRANSACTION") && strings.EqualFold(fields[2], "ISOLATION") && strings.EqualFold(fields[3], "LEVEL") {
+		return "transaction_isolation"
+	}
+	if len(fields) == 3 && strings.EqualFold(fields[1], "TIME") && strings.EqualFold(fields[2], "ZONE") {
+		return "timezone"
+	}
+	return strings.ToLower(unquoteToken(fields[1]))
+}
+
 func describeSessionStatement(s string) ([]colDesc, bool) {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
@@ -2484,7 +2494,7 @@ func describeSessionStatement(s string) ([]colDesc, bool) {
 	switch strings.ToUpper(fields[0]) {
 	case "SHOW":
 		if len(fields) >= 2 && !strings.EqualFold(fields[1], "TABLES") {
-			return []colDesc{{Name: strings.ToLower(fields[1]), OID: OIDText}}, true
+			return []colDesc{{Name: normalizeShowParam(fields), OID: OIDText}}, true
 		}
 	case "SELECT":
 		switch normalizeNoSpaceLower(s) {
@@ -2579,7 +2589,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		if len(fields) < 2 {
 			return true, &PGError{Code: SQLStateSyntaxError, Message: "SHOW requires a parameter name"}
 		}
-		param := strings.ToLower(unquoteToken(fields[1]))
+		param := normalizeShowParam(fields)
 		val, ok := c.lookupSessionParam(param)
 		if !ok {
 			return true, &PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("unrecognized configuration parameter %q", param)}

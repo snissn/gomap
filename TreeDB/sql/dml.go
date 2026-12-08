@@ -202,6 +202,9 @@ func ExecUpdate(
 	}
 	meta := col.Meta()
 	schema := meta.Options.RowSchema
+	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+		return 0, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	// Multi-table UPDATE ... FROM execution.
@@ -425,9 +428,6 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 				sc, ok := rowSchemaColumnByName(schema, a.Column)
 				if !ok {
 					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
-				}
-				if sc.PrimaryKey {
-					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
 				}
 				scCopy := sc
 				rowCol = &scCopy
@@ -2782,6 +2782,21 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 	default:
 		return collections.RowValue{}, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
 	}
+}
+
+func updateAssignmentsTouchPrimaryKey(schema *collections.RowSchema, assignments []Assignment) bool {
+	if schema == nil {
+		return false
+	}
+	for _, a := range assignments {
+		if a.Column == "_id" || strings.Contains(a.Column, ".") {
+			continue
+		}
+		if sc, ok := rowSchemaColumnByName(schema, a.Column); ok && sc.PrimaryKey {
+			return true
+		}
+	}
+	return false
 }
 
 func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]byte, error) {
