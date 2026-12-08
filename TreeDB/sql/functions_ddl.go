@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
@@ -99,7 +100,7 @@ func loadFuncCatalog(mgr *collections.CollectionManager) (*funcCatalogSnapshot, 
 		return cached.(*funcCatalogSnapshot), nil
 	}
 	snap := &funcCatalogSnapshot{byKey: make(map[string][]*cachedFuncEntry)}
-	_, err = col.ScanDocumentsFunc(0, func(rec collections.DocumentRecord) (bool, error) {
+	_, err = col.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if len(rec.Document) == 0 {
 			return true, nil
 		}
@@ -642,7 +643,7 @@ func ExecDropFunction(ctx context.Context, mgr *collections.CollectionManager, s
 		}
 		var matches [][]byte
 		wantKey := funcLookupKey(target.Schema, target.Name)
-		_, err := col.ScanDocumentsFunc(0, func(rec collections.DocumentRecord) (bool, error) {
+		_, err := col.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 			if len(rec.Document) == 0 {
 				return true, nil
 			}
