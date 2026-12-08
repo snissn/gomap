@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
@@ -37,6 +38,7 @@ const (
 	blockCodecLZ4            = uint8(2)
 	blockCodecZSTD           = uint8(3)
 	blockCodecZSTDByteSplit4 = uint8(4)
+	blockCodecMinLZ          = uint8(5)
 
 	byteSplit4FlagRot1     = byte(1 << 4)
 	byteSplit4ReservedMask = byte(0xE0)
@@ -625,6 +627,20 @@ func (s *vlogStore) decompressFrame(codecID uint8, dictID uint64, payload []byte
 		return out, nil
 	case blockCodecZSTDByteSplit4:
 		return s.decompressByteSplit4Frame(payload, rawLen)
+	case blockCodecMinLZ:
+		need := int(rawLen)
+		isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
+		if err != nil || !isMLZ || decodedLen != need {
+			return nil, ErrCorrupt
+		}
+		out, err := minlz.Decode(make([]byte, need), payload)
+		if err != nil {
+			return nil, ErrCorrupt
+		}
+		if uint32(len(out)) != rawLen {
+			return nil, ErrCorrupt
+		}
+		return out, nil
 	default:
 		return nil, fmt.Errorf("readonly: unsupported value-log block codec id %d", codecID)
 	}

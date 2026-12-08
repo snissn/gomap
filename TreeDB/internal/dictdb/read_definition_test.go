@@ -9,6 +9,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 func TestCOWDictionaryReadDefinitionOwnsBytesAndPhysicalPin(t *testing.T) {
@@ -204,5 +205,84 @@ func TestCOWDictionaryPrepareTransfersTemporaryCleanup(t *testing.T) {
 	owner.Close()
 	if live != 0 {
 		t.Fatal("prepared owner leaked")
+	}
+}
+
+func TestCOWDictionaryReadDefinition_MinLZSystemLeaf(t *testing.T) {
+	dir := t.TempDir()
+	leafLog, err := db.NewStandaloneLeafPageLog(dir, db.StandaloneLeafPageLogOptions{
+		Compression: db.ValueLogCompressionBlock,
+		BlockCodec:  db.ValueLogBlockMinLZ,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leafLog.Close()
+
+	s, err := Open(dir, db.Options{
+		ChunkSize:                  65536,
+		Durability:                 db.DurabilityWALOffRelaxed,
+		IndexOuterLeavesInValueLog: true,
+		ValueLog: db.ValueLogOptions{
+			Compression: db.ValueLogCompressionBlock,
+			BlockCodec:  db.ValueLogBlockMinLZ,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.backend.SetLeafPageLog(leafLog)
+
+	want := bytes.Repeat([]byte("minlz-compressed-system-leaf-dictionary-payload|"), 64)
+	id, err := s.PutDictBytes(context.Background(), want)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the system leaf for this dictionary is stored in the leaf log with
+	// BlockCodecMinLZ so AcquireDictionaryReadDefinition exercises readSystemLeaf's MinLZ path.
+	limits := valuelog.COWReadLimits{MaxRecordBytes: 1 << 20, MaxRawBytes: 1 << 20, MaxValueBytes: 1 << 20}
+	snap := s.backend.AcquireSnapshot()
+	var (
+		keyScratch  [4096]byte
+		leafScratch [4096]byte
+		sawMinLZ    bool
+	)
+	_, err = snap.GetSystemEntryExactWithFixedScratchAndLeafReader(db.SystemDictBytesKey(id), keyScratch[:], leafScratch[:], func(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+		vptr := ptr.ValuePtr()
+		f, _, pinErr := snap.PinnedValueLogSegment(vptr.FileID)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		shape, inspErr := f.InspectCOWLeafRecord(vptr, limits)
+		if inspErr != nil {
+			return nil, inspErr
+		}
+		if shape.Compressed && shape.Codec == valuelog.BlockCodecMinLZ {
+			sawMinLZ = true
+		}
+		return nil, errors.New("probe-done")
+	})
+	snap.Close()
+	if !sawMinLZ {
+		t.Fatalf("expected compressed BlockCodecMinLZ system leaf (probe err=%v)", err)
+	}
+
+	var live int
+	owner, err := s.AcquireDictionaryReadDefinition(id, limits, 256, func(DictionaryReadAllocationSizes) (func(), error) {
+		live++
+		return func() { live-- }, nil
+	})
+	if err != nil {
+		t.Fatalf("AcquireDictionaryReadDefinition(MinLZ system leaf): %v", err)
+	}
+	if !bytes.Equal(owner.Bytes, want) {
+		owner.Close()
+		t.Fatalf("definition mismatch: got %d bytes, want %d bytes", len(owner.Bytes), len(want))
+	}
+	owner.Close()
+	if live != 0 {
+		t.Fatalf("admitted charges leaked: live=%d", live)
 	}
 }
