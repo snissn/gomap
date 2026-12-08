@@ -472,21 +472,27 @@ const (
 	AlterActionAddCheck
 	AlterActionAddForeignKey
 	AlterActionDropConstraint
+	AlterActionAttachPartition
+	AlterActionDetachPartition
 )
 
 // AlterTableAction is one action of an AlterTableStmt.
 type AlterTableAction struct {
-	Kind           AlterTableActionKind
-	Column         string
-	IfExists       bool   // DROP COLUMN / DROP CONSTRAINT IF EXISTS
-	Cascade        bool   // DROP COLUMN / DROP CONSTRAINT ... CASCADE (RESTRICT is the default)
-	Default        Expr   // SET DEFAULT expression
-	TypeName       string // SET DATA TYPE target (normalized uppercase)
-	VectorDims     int
-	Using          Expr // optional TYPE ... USING expression
-	ConstraintName string
-	Check          *CheckConstraintDef
-	ForeignKey     *ForeignKeyConstraintDef
+	Kind               AlterTableActionKind
+	Column             string
+	IfExists           bool   // DROP COLUMN / DROP CONSTRAINT IF EXISTS
+	Cascade            bool   // DROP COLUMN / DROP CONSTRAINT ... CASCADE (RESTRICT is the default)
+	Default            Expr   // SET DEFAULT expression
+	TypeName           string // SET DATA TYPE target (normalized uppercase)
+	VectorDims         int
+	Using              Expr // optional TYPE ... USING expression
+	ConstraintName     string
+	Check              *CheckConstraintDef
+	ForeignKey         *ForeignKeyConstraintDef
+	PartitionName      string
+	PartitionBound     *PartitionBoundSpec
+	DetachConcurrently bool
+	DetachFinalize     bool
 }
 
 // SetConstraintsStmt represents SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
@@ -501,8 +507,9 @@ func (*SetConstraintsStmt) stmtNode() {}
 // AlterTableStmt represents ALTER TABLE t action [, action ...] where every
 // action is DROP COLUMN or ALTER COLUMN (ADD COLUMN uses AlterTableAddColumnStmt).
 type AlterTableStmt struct {
-	Table   string
-	Actions []AlterTableAction
+	Table    string
+	IfExists bool
+	Actions  []AlterTableAction
 }
 
 func (*AlterTableStmt) stmtNode() {}

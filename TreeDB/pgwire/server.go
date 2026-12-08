@@ -2915,6 +2915,8 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE TABLE", false
 	case *tdbsql.DropTableStmt:
 		return false, "DROP TABLE", false
+	case *tdbsql.AlterTableStmt, *tdbsql.AlterTableAddColumnStmt:
+		return false, "ALTER TABLE", false
 	case *tdbsql.CreateIndexStmt:
 		return false, "CREATE INDEX", false
 	case *tdbsql.RoleStmt:

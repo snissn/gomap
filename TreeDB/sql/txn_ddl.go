@@ -659,6 +659,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if isPartitionAlterStmt(stmt) {
+		return nil, fmt.Errorf("%w: partitioned table DDL is not supported inside a transaction", ErrTransactionsUnsupported)
+	}
 	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
 		return nil, err
 	}

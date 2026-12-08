@@ -5331,6 +5331,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if isPartitionAlterStmt(stmt) {
+		return execAlterTablePartition(ctx, mgr, stmt)
+	}
 	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
 		return err
 	}
