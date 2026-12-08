@@ -196,6 +196,12 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 	if got := arrayColsQueryString(t, db, `SELECT COALESCE(NULL, i4) FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
 		t.Fatalf("SELECT COALESCE(NULL, i4) = %q, want {10,20,30}", got)
 	}
+	if got := arrayColsQueryString(t, db, `SELECT FIRST_VALUE(i4) OVER () FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
+		t.Fatalf("SELECT FIRST_VALUE(i4) OVER () = %q, want {10,20,30}", got)
+	}
+	if got := arrayColsQueryString(t, db, `SELECT MIN(i4) OVER () FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
+		t.Fatalf("SELECT MIN(i4) OVER () = %q, want {10,20,30}", got)
+	}
 
 	// CTE with CROSS JOIN UNNEST preserves PG array text formatting on the source array column.
 	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT i4 FROM arr_types WHERE id = 1) SELECT i4 FROM c CROSS JOIN UNNEST(i4) AS e LIMIT 1`); got != "{10,20,30}" {
@@ -231,6 +237,29 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 	}
 	if dataType != "ARRAY" || udtName != "_text" {
 		t.Fatalf("txt catalog = (%q, %q), want (ARRAY, _text)", dataType, udtName)
+	}
+
+	// Verify pg_attribute JOIN pg_type resolves newly exposed array types (_numeric, _json).
+	for _, tc := range []struct {
+		col     string
+		typname string
+	}{
+		{"num", "_numeric"},
+		{"j", "_json"},
+	} {
+		var gotTyp string
+		if err := db.QueryRowContext(context.Background(), `
+			SELECT t.typname
+			FROM pg_catalog.pg_attribute a
+			JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
+			JOIN pg_catalog.pg_type t ON a.atttypid = t.oid
+			WHERE c.relname = 'arr_types' AND a.attname = $1
+		`, tc.col).Scan(&gotTyp); err != nil {
+			t.Fatalf("pg_attribute JOIN pg_type for %s: %v", tc.col, err)
+		}
+		if gotTyp != tc.typname {
+			t.Fatalf("pg_type.typname for %s = %q, want %q", tc.col, gotTyp, tc.typname)
+		}
 	}
 }
 
