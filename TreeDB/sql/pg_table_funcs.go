@@ -83,6 +83,24 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 			}
 		}
 		rows = [][]query.Value{row}
+	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
+		cols = tableFuncColumnNames(tf, alias, colAliases)
+		if len(colAliases) > len(cols) {
+			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, len(cols), len(colAliases))
+		}
+		vals, err := query.EvalJSONPathQueryRows(args, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range vals {
+			row := []query.Value{v}
+			if ec.budget != nil {
+				if err := ec.budget.addValues(row); err != nil {
+					return nil, err
+				}
+			}
+			rows = append(rows, row)
+		}
 	default:
 		var err error
 		cols, rows, err = ec.evalPGTableFuncW6(tf, alias, colAliases, args)
@@ -169,6 +187,8 @@ func (ec *extendedExecCtx) lateralCheckJoin(stmt *SelectStmt, j *JoinClause, out
 // tableFuncColumnNames returns the output column names of a table function.
 func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []string {
 	switch tf.Name {
+	case "JSON_TABLE":
+		return jsonTableColumnNames(tf, colAliases)
 	case "PG_INPUT_ERROR_INFO":
 		cols := []string{"message", "detail", "hint", "sql_error_code"}
 		for i, a := range colAliases {

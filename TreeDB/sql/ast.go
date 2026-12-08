@@ -164,6 +164,8 @@ type TableFunc struct {
 	// ColumnDefs holds typed columns from AS alias(col type, ...) for
 	// record-returning table functions such as json[b]_to_record[set].
 	ColumnDefs []TableFuncColDef
+	// JSONTable holds the parsed specification for FROM JSON_TABLE(...).
+	JSONTable *JSONTableSpec
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
@@ -330,24 +332,41 @@ type DDLOption struct {
 	IsList bool
 }
 
+// CreateTableLikeClause represents a LIKE source_table [INCLUDING|EXCLUDING ...]
+// item inside a CREATE TABLE (...) column/constraint list.
+type CreateTableLikeClause struct {
+	SourceTable        string
+	InsertAt           int  // index in CreateTableStmt.Columns where this LIKE clause appeared
+	IncludeDefaults    bool // INCLUDING DEFAULTS / ALL
+	IncludeConstraints bool // INCLUDING CONSTRAINTS / ALL
+	IncludeIndexes     bool // INCLUDING INDEXES / ALL
+}
+
 // CreateTableStmt represents:
-// CREATE [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)]
+// CREATE [UNLOGGED | [LOCAL] TEMP | TEMPORARY] TABLE [IF NOT EXISTS] name
 //
+//	[(col type [NOT NULL | NULL] [PRIMARY KEY] | LIKE src [INCLUDING|EXCLUDING ...], ...)]
 //	[ENGINE = document|row|column|hybrid|vector]
 //	[WITH (key = val, ...)]
 type CreateTableStmt struct {
-	Name        string
-	Temporary   bool
-	IfNotExists bool
-	Columns     []ColumnDef
-	Checks      []CheckConstraintDef
-	ForeignKeys []ForeignKeyConstraintDef
-	Engine      string
-	HasEngine   bool
-	Options     []DDLOption
-	AsSelect    *SelectStmt
-	WithNoData  bool
-	NumParam    int
+	Name            string
+	Temporary       bool
+	Unlogged        bool
+	IfNotExists     bool
+	Columns         []ColumnDef
+	HasColumnList   bool // true when (...) was explicitly written, including empty ()
+	Likes           []CreateTableLikeClause
+	TablePrimaryKey string // deferred table-level PRIMARY KEY column resolved after LIKE expansion
+	Checks          []CheckConstraintDef
+	ForeignKeys     []ForeignKeyConstraintDef
+	Engine          string
+	HasEngine       bool
+	Options         []DDLOption
+	AsSelect        *SelectStmt
+	WithNoData      bool
+	PartitionBy     *PartitionSpec
+	PartitionOf     *PartitionOfSpec
+	NumParam        int
 }
 
 func (*CreateTableStmt) stmtNode() {}
@@ -671,10 +690,11 @@ type ExistsExpr struct {
 
 func (*ExistsExpr) exprNode() {}
 
-// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...]).
+// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...] [frame_clause]).
 type WindowSpec struct {
 	PartitionBy []Expr
 	OrderBy     []OrderByItem
+	Frame       *WindowFrame
 }
 
 // WindowExpr represents a window function call: func(...) OVER (...).

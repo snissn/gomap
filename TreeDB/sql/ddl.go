@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -290,7 +290,7 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			colType: collections.ColumnStoreValueBool,
 		}, nil
 	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
-		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
+		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH":
 		return mappedSQLColumnType{
 			rowType: collections.RowColString,
 			colType: collections.ColumnStoreValueString,
@@ -600,6 +600,19 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 }
 
 func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
+	// For CREATE TABLE IF NOT EXISTS ... (LIKE ...), short-circuit before
+	// expanding LIKE sources if the destination table already exists (e.g.
+	// when the original LIKE source has since been dropped).
+	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+		exists, err := tableExists(mgr, stmt.Name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+	}
+
 	meta, engine, err := buildCreateTableMeta(ctx, mgr, stmt, allowDocDeclaredID)
 	if err != nil {
 		return err
@@ -647,6 +660,16 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
+	if err := recordCreateTableUserTypes(ctx, mgr, stmt); err != nil {
+		return err
+	}
+	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
+		if err := persistCreateTablePartitionMeta(ctx, mgr, stmt); err != nil {
+			_, _ = mgr.DropCollection(stmt.Name)
+			return err
+		}
+	}
+
 	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
 	if stmt.Temporary && tempOwnerOut != nil {
@@ -668,6 +691,17 @@ func buildCreateTableMeta(ctx context.Context, mgr *collections.CollectionManage
 }
 
 func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, stmt *CreateTableStmt, allowDocDeclaredID bool) (collections.CollectionMeta, collections.CollectionEngine, error) {
+	return buildCreateTableMetaWithTxAndCatalog(ctx, mgr, tx, stmt, allowDocDeclaredID, nil)
+}
+
+func buildCreateTableMetaWithTxAndCatalog(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *CreateTableStmt,
+	allowDocDeclaredID bool,
+	listCatalogMetas func() ([]collections.CollectionMeta, error),
+) (collections.CollectionMeta, collections.CollectionEngine, error) {
 	var (
 		outMeta collections.CollectionMeta
 		outEng  collections.CollectionEngine
@@ -677,6 +711,29 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 			return err
 		} else if isView {
 			return fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
+		}
+		if tx != nil && (stmt.PartitionBy != nil || stmt.PartitionOf != nil) {
+			return fmt.Errorf("%w: partitioned table DDL is not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+		if stmt.PartitionOf != nil {
+			effStmt, err := preparePartitionOfStmt(mgr, stmt)
+			if err != nil {
+				return err
+			}
+			stmt = effStmt
+		}
+
+		var (
+			copiedIndexes       []collections.IndexDefinition
+			copiedTextIndexes   []collections.TextIndexDefinition
+			copiedVectorIndexes []collections.VectorIndexDefinition
+		)
+		if len(stmt.Likes) > 0 {
+			var err error
+			stmt, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, err = expandCreateTableLikes(ctx, mgr, tx, stmt, listCatalogMetas)
+			if err != nil {
+				return err
+			}
 		}
 
 		// Resolve collection engine preset.
@@ -884,7 +941,7 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 				return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
 			}
 			colIdxByName[col.Name] = i
-			mc, err := mapSQLColumnType(col)
+			mc, err := mapSQLColumnTypeWithMgr(mgr, col)
 			if err != nil {
 				return err
 			}
@@ -906,6 +963,9 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", pkColName)
+		}
+		if err := validatePartitionBySpec(stmt.PartitionBy, stmt.Columns, mappedCols, colIdxByName, hasPrimaryKey, pkColName); err != nil {
+			return err
 		}
 
 		buildRowSchema := func() *collections.RowSchema {
@@ -1253,6 +1313,9 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 			}
 		}
 
+		if (stmt.PartitionBy != nil || stmt.PartitionOf != nil) && cfg.RowSchema == nil {
+			return fmt.Errorf("%w: partitioned table DDL requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
 		}
@@ -1289,17 +1352,429 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 				declared[i] = col.Name
 			}
 			opts.DeclaredColumns = &declared
+		} else if stmt.HasColumnList {
+			declared := make([]string, 0)
+			opts.DeclaredColumns = &declared
 		}
 
 		outMeta = collections.CollectionMeta{
 			Name:          stmt.Name,
 			Options:       opts,
-			VectorIndexes: initialVectorIndexes,
+			Indexes:       copiedIndexes,
+			TextIndexes:   copiedTextIndexes,
+			VectorIndexes: append(initialVectorIndexes, copiedVectorIndexes...),
 		}
 		outEng = engine
 		return nil
 	}()
 	return outMeta, outEng, err
+}
+
+func expandCreateTableLikes(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *CreateTableStmt,
+	listCatalogMetas func() ([]collections.CollectionMeta, error),
+) (*CreateTableStmt, []collections.IndexDefinition, []collections.TextIndexDefinition, []collections.VectorIndexDefinition, error) {
+	if len(stmt.Likes) == 0 {
+		return stmt, nil, nil, nil, nil
+	}
+
+	var takenNames map[string]struct{}
+	ensureTakenNames := func() error {
+		if takenNames != nil {
+			return nil
+		}
+		takenNames = make(map[string]struct{}, 16)
+		takenNames[bareTableQualifier(stmt.Name)] = struct{}{}
+		var (
+			metas []collections.CollectionMeta
+			err   error
+		)
+		if listCatalogMetas != nil {
+			metas, err = listCatalogMetas()
+		} else {
+			metas, err = mgr.ListCollections()
+		}
+		if err != nil {
+			return err
+		}
+		for _, m := range metas {
+			if isReservedInternalCollection(m.Name) {
+				continue
+			}
+			addMetaRelationNames(takenNames, m)
+		}
+		return nil
+	}
+
+	expanded := *stmt
+	expanded.Columns = make([]ColumnDef, 0, len(stmt.Columns))
+	expanded.Checks = append([]CheckConstraintDef(nil), stmt.Checks...)
+	expanded.Likes = nil
+
+	var (
+		copiedIndexes       []collections.IndexDefinition
+		copiedTextIndexes   []collections.TextIndexDefinition
+		copiedVectorIndexes []collections.VectorIndexDefinition
+	)
+
+	likeIdx := 0
+	emitLikesAt := func(pos int) error {
+		for likeIdx < len(stmt.Likes) && stmt.Likes[likeIdx].InsertAt == pos {
+			lc := stmt.Likes[likeIdx]
+			likeIdx++
+
+			srcMeta, err := lookupLikeSourceMeta(ctx, mgr, tx, lc.SourceTable)
+			if err != nil {
+				return err
+			}
+
+			srcCols, err := likeColumnsFromMeta(srcMeta, lc)
+			if err != nil {
+				return err
+			}
+			expanded.Columns = append(expanded.Columns, srcCols...)
+
+			if lc.IncludeConstraints && srcMeta.Options.RowSchema != nil {
+				for _, cc := range srcMeta.Options.RowSchema.CheckConstraints {
+					expanded.Checks = append(expanded.Checks, CheckConstraintDef{
+						Name:    cc.Name,
+						ExprSQL: rebindCheckExprSQL(cc.Expr, lc.SourceTable),
+					})
+				}
+			}
+
+			if lc.IncludeIndexes && (len(srcMeta.Indexes) > 0 || len(srcMeta.TextIndexes) > 0 || len(srcMeta.VectorIndexes) > 0) {
+				if err := ensureTakenNames(); err != nil {
+					return err
+				}
+				addMetaRelationNames(takenNames, srcMeta)
+				for _, idx := range srcMeta.Indexes {
+					cp := idx
+					newName := pgDefaultIndexName(stmt.Name, indexColumnSpecsFromDef(idx), func(n string) bool {
+						_, ok := takenNames[n]
+						return ok
+					})
+					takenNames[newName] = struct{}{}
+					cp.Name = newName
+					copiedIndexes = append(copiedIndexes, cp)
+				}
+				for _, tidx := range srcMeta.TextIndexes {
+					cp := tidx
+					cols := make([]IndexColumnSpec, 0, len(tidx.Fields))
+					for _, f := range tidx.Fields {
+						cols = append(cols, IndexColumnSpec{Column: f.Field})
+					}
+					newName := pgDefaultIndexName(stmt.Name, cols, func(n string) bool {
+						_, ok := takenNames[n]
+						return ok
+					})
+					takenNames[newName] = struct{}{}
+					cp.Name = newName
+					copiedTextIndexes = append(copiedTextIndexes, cp)
+				}
+				for _, vidx := range srcMeta.VectorIndexes {
+					cp := vidx
+					newName := pgDefaultIndexName(stmt.Name, []IndexColumnSpec{{Column: vidx.Field}}, func(n string) bool {
+						_, ok := takenNames[n]
+						return ok
+					})
+					takenNames[newName] = struct{}{}
+					cp.Name = newName
+					copiedVectorIndexes = append(copiedVectorIndexes, cp)
+				}
+			}
+		}
+		return nil
+	}
+
+	for i, col := range stmt.Columns {
+		if err := emitLikesAt(i); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		expanded.Columns = append(expanded.Columns, col)
+	}
+	if err := emitLikesAt(len(stmt.Columns)); err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	if expanded.TablePrimaryKey != "" {
+		found := false
+		for i := range expanded.Columns {
+			if expanded.Columns[i].Name == expanded.TablePrimaryKey {
+				if expanded.Columns[i].PrimaryKey {
+					return nil, nil, nil, nil, fmt.Errorf("treedb/sql: multiple PRIMARY KEY columns (%q and %q) are not supported", expanded.TablePrimaryKey, expanded.TablePrimaryKey)
+				}
+				expanded.Columns[i].PrimaryKey = true
+				expanded.Columns[i].Nullable = false
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, nil, nil, nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, expanded.TablePrimaryKey, expanded.Name)
+		}
+		expanded.TablePrimaryKey = ""
+	}
+
+	return &expanded, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, nil
+}
+
+func lookupLikeSourceMeta(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	srcName string,
+) (collections.CollectionMeta, error) {
+	if isReservedInternalCollection(srcName) {
+		return collections.CollectionMeta{}, fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, srcName)
+	}
+	var (
+		meta collections.CollectionMeta
+		err  error
+	)
+	if tx != nil {
+		meta, err = tx.Meta(srcName)
+	} else {
+		var col *collections.Collection
+		col, err = mgr.OpenCollection(srcName)
+		if err == nil {
+			meta = col.Meta()
+		}
+	}
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, viewErr := lookupView(ctx, mgr, srcName); viewErr == nil && isView {
+				return collections.CollectionMeta{}, fmt.Errorf("%w: CREATE TABLE ... LIKE view %q is not supported", ErrUnsupportedSQL, srcName)
+			}
+			return collections.CollectionMeta{}, fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, srcName)
+		}
+		return collections.CollectionMeta{}, err
+	}
+	return meta, nil
+}
+
+func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
+	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
+	if meta.Options.RowSchema != nil {
+		vecDims := make(map[string]int)
+		if meta.Options.ColumnSidecars != nil {
+			for _, c := range meta.Options.ColumnSidecars.Columns {
+				if c.VectorDims > 0 {
+					vecDims[c.Name] = c.VectorDims
+				}
+			}
+		}
+		if layoutErr == nil && layout.Enabled {
+			for _, f := range layout.Fields {
+				if f.VectorDims > 0 && f.Name != "" {
+					vecDims[f.Name] = f.VectorDims
+				}
+			}
+		}
+		cols := make([]ColumnDef, 0, len(meta.Options.RowSchema.Columns))
+		for _, rc := range meta.Options.RowSchema.Columns {
+			typeName, err := rowColumnTypeToSQLType(rc.Type)
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, ColumnDef{
+				Name:          rc.Name,
+				TypeName:      typeName,
+				VectorDims:    vecDims[rc.Name],
+				Nullable:      rc.Nullable,
+				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
+				AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
+			})
+		}
+		return cols, nil
+	}
+	if layoutErr == nil && layout.Enabled && len(layout.Fields) > 0 {
+		byName := make(map[string]ColumnDef, len(layout.Fields))
+		order := make([]string, 0, len(layout.Fields))
+		for _, f := range layout.Fields {
+			name := f.Name
+			if name == "" {
+				name = f.Path
+			}
+			typeName, err := typedFieldValueTypeToSQLType(string(f.ValueType))
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := byName[name]; !exists {
+				order = append(order, name)
+			}
+			byName[name] = ColumnDef{
+				Name:       name,
+				TypeName:   typeName,
+				VectorDims: f.VectorDims,
+				Nullable:   f.Nullable,
+			}
+		}
+		return orderLikeTypedColumns(meta, byName, order)
+	}
+	if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
+		byName := make(map[string]ColumnDef, len(meta.Options.ColumnSidecars.Columns))
+		order := make([]string, 0, len(meta.Options.ColumnSidecars.Columns))
+		for _, c := range meta.Options.ColumnSidecars.Columns {
+			typeName, err := typedFieldValueTypeToSQLType(string(c.ValueType))
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := byName[c.Name]; !exists {
+				order = append(order, c.Name)
+			}
+			byName[c.Name] = ColumnDef{
+				Name:       c.Name,
+				TypeName:   typeName,
+				VectorDims: c.VectorDims,
+				Nullable:   c.Nullable,
+			}
+		}
+		return orderLikeTypedColumns(meta, byName, order)
+	}
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE document table %q with declared columns is not supported (column types are not persisted on ENGINE = document)", ErrUnsupportedSQL, meta.Name)
+	}
+	return nil, nil
+}
+
+func orderLikeTypedColumns(meta collections.CollectionMeta, byName map[string]ColumnDef, fallbackOrder []string) ([]ColumnDef, error) {
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		declared := *meta.Options.DeclaredColumns
+		cols := make([]ColumnDef, 0, len(declared))
+		seen := make(map[string]struct{}, len(declared))
+		for _, name := range declared {
+			col, ok := byName[name]
+			if !ok {
+				return nil, fmt.Errorf("%w: CREATE TABLE ... LIKE table %q cannot recover column type for unprojected column %q", ErrUnsupportedSQL, meta.Name, name)
+			}
+			cols = append(cols, col)
+			seen[name] = struct{}{}
+		}
+		for _, name := range fallbackOrder {
+			if _, ok := seen[name]; !ok {
+				cols = append(cols, byName[name])
+			}
+		}
+		return cols, nil
+	}
+	cols := make([]ColumnDef, 0, len(fallbackOrder))
+	for _, name := range fallbackOrder {
+		cols = append(cols, byName[name])
+	}
+	return cols, nil
+}
+
+// rebindCheckExprSQL rewrites source-table-qualified column references
+// (e.g. src.v or "src".v) in a copied CHECK expression to unqualified
+// column references (v), leaving string literals and unrelated tokens intact.
+func rebindCheckExprSQL(exprSQL, srcTable string) string {
+	bareSrc := bareTableQualifier(srcTable)
+	lex := NewLexer(exprSQL)
+	var toks []Token
+	for {
+		t := lex.Next()
+		if t.Kind == TokEOF {
+			break
+		}
+		if t.Kind == TokError {
+			return exprSQL
+		}
+		toks = append(toks, t)
+	}
+	if len(toks) < 3 {
+		return exprSQL
+	}
+	matchesSrc := func(tok Token) bool {
+		if tok.Kind == TokIdent {
+			return strings.EqualFold(tok.Raw, srcTable) || strings.EqualFold(tok.Raw, bareSrc)
+		}
+		if tok.Kind == TokQuotedIdent {
+			unq := unescapeSQLQuote(tok.Raw, '"')
+			return unq == srcTable || unq == bareSrc
+		}
+		return false
+	}
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(toks); i++ {
+		if i+2 < len(toks) && toks[i+1].Kind == TokDot &&
+			(toks[i+2].Kind == TokIdent || toks[i+2].Kind == TokQuotedIdent || isSoftIdentKeyword(toks[i+2].Kind)) &&
+			matchesSrc(toks[i]) {
+			if i > 0 && toks[i-1].Kind == TokDot {
+				continue
+			}
+			sb.WriteString(exprSQL[last:toks[i].Pos])
+			last = toks[i+2].Pos
+			i++
+		}
+	}
+	if last == 0 {
+		return exprSQL
+	}
+	sb.WriteString(exprSQL[last:])
+	return sb.String()
+}
+
+func rowColumnTypeToSQLType(t collections.RowColumnType) (string, error) {
+	switch t {
+	case collections.RowColInt64:
+		return "BIGINT", nil
+	case collections.RowColUint64:
+		return "UBIGINT", nil
+	case collections.RowColFloat64:
+		return "DOUBLE PRECISION", nil
+	case collections.RowColBool:
+		return "BOOLEAN", nil
+	case collections.RowColString:
+		return "TEXT", nil
+	case collections.RowColBytes:
+		return "BYTEA", nil
+	case collections.RowColJSON:
+		return "JSONB", nil
+	case collections.RowColFloat32Vector:
+		return "VECTOR", nil
+	default:
+		return "", fmt.Errorf("%w: CREATE TABLE ... LIKE unsupported source column type %q", ErrUnsupportedSQL, t)
+	}
+}
+
+func typedFieldValueTypeToSQLType(t string) (string, error) {
+	switch t {
+	case "bool":
+		return "BOOLEAN", nil
+	case "int8", "int16", "int32", "int64":
+		return "BIGINT", nil
+	case "uint8", "uint16", "uint32", "uint64":
+		return "UBIGINT", nil
+	case "float16", "bfloat16", "float32", "double":
+		return "DOUBLE PRECISION", nil
+	case "string":
+		return "TEXT", nil
+	case "bytes":
+		return "BYTEA", nil
+	case "float32_vector":
+		return "VECTOR", nil
+	default:
+		return "", fmt.Errorf("%w: CREATE TABLE ... LIKE unsupported source typed-storage column type %q", ErrUnsupportedSQL, t)
+	}
+}
+
+func indexColumnSpecsFromDef(idx collections.IndexDefinition) []IndexColumnSpec {
+	if len(idx.Components) > 0 {
+		cols := make([]IndexColumnSpec, 0, len(idx.Components))
+		for _, c := range idx.Components {
+			cols = append(cols, IndexColumnSpec{Column: c.Field})
+		}
+		return cols
+	}
+	if idx.Field != "" {
+		return []IndexColumnSpec{{Column: idx.Field}}
+	}
+	return nil
 }
 
 func execCreateTableAsSelect(
@@ -3481,6 +3956,8 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, stmt.Name)
+		_ = deleteTableColumnUserTypes(ctx, mgr, stmt.Name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
@@ -3523,6 +4000,8 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, name)
+		_ = deleteTableColumnUserTypes(ctx, mgr, name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, name)
 	}
 	tempTableOwnerMu.Lock()
 	if tempTableOwners[key] == ownerToken {
@@ -4120,6 +4599,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
+	}
 	colDef := stmt.Column
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
@@ -4127,7 +4609,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnType(colDef)
+	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
 	if err != nil {
 		return err
 	}
@@ -4163,23 +4645,30 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 
 	// Document collections without a strict RowSchema still persist declared
 	// column order in Options.DeclaredColumns so positional INSERT stays in sync.
-	if meta.Options.RowSchema == nil {
-		if colDef.Name == "_id" {
-			return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
+	// Explicitly empty ENGINE = row tables (CREATE TABLE t () ENGINE = row)
+	// promote to a strict RowSchema when their first column is added.
+	rowSchema := meta.Options.RowSchema
+	if rowSchema == nil {
+		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
+			rowSchema = &collections.RowSchema{}
+		} else {
+			if colDef.Name == "_id" {
+				return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
+			}
+			if colDef.AutoIncrement {
+				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
+			if !colDef.Nullable {
+				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
+			return execAlterDocumentTableAddColumn(ctx, mgr, col, meta, stmt.Table, colDef.Name)
 		}
-		if colDef.AutoIncrement {
-			return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-		}
-		if !colDef.Nullable {
-			return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-		}
-		return execAlterDocumentTableAddColumn(ctx, mgr, col, meta, stmt.Table, colDef.Name)
 	}
 
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
 		return fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
 	}
-	for _, existing := range meta.Options.RowSchema.Columns {
+	for _, existing := range rowSchema.Columns {
 		if existing.Name == colDef.Name {
 			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 		}
@@ -4226,7 +4715,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 
 	// Build updated CollectionMeta with extended RowSchema.
-	oldCols := meta.Options.RowSchema.Columns
+	oldCols := rowSchema.Columns
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
@@ -4238,9 +4727,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
-		OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs,
-		CheckConstraints:     slices.Clone(meta.Options.RowSchema.CheckConstraints),
-		ForeignKeys:          slices.Clone(meta.Options.RowSchema.ForeignKeys),
+		OrderedPrimaryKeyIDs: rowSchema.OrderedPrimaryKeyIDs,
+		CheckConstraints:     slices.Clone(rowSchema.CheckConstraints),
+		ForeignKeys:          slices.Clone(rowSchema.ForeignKeys),
 	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
 		return err
@@ -4299,7 +4788,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		tempMeta := meta
 		tempMeta.Name = cand
 		tempMeta.Options.RowSchema = newSchema
-		if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		if meta.Options.DeclaredColumns != nil {
 			extended := append(append([]string(nil), (*meta.Options.DeclaredColumns)...), colDef.Name)
 			tempMeta.Options.DeclaredColumns = &extended
 		}
@@ -4360,6 +4849,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
+	}
+	if err := addTableColumnUserType(ctx, mgr, stmt.Table, colDef); err != nil {
+		return err
 	}
 	return nil
 }
@@ -4861,6 +5353,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
+	}
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
@@ -4907,6 +5402,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	var usings []Expr
 	dropIdx := map[string]bool{}
 	var droppedSerial []string
+	var droppedUserTypeCols []string
+	retypedUserTypes := map[string]string{}
+	targetEnumByCol := map[string]*persistedUserType{}
 	for _, act := range stmt.Actions {
 		switch act.Kind {
 		case AlterActionAddCheck:
@@ -5026,6 +5524,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.AutoIncrement {
 				droppedSerial = append(droppedSerial, c.def.Name)
 			}
+			droppedUserTypeCols = append(droppedUserTypeCols, c.def.Name)
+			delete(retypedUserTypes, c.def.Name)
+			delete(targetEnumByCol, c.def.Name)
 			plan = append(plan[:i], plan[i+1:]...)
 		case AlterActionSetDefault:
 			return fmt.Errorf("%w: ALTER COLUMN SET DEFAULT is not supported (column defaults are not persisted)", ErrUnsupportedSQL)
@@ -5051,9 +5552,25 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
 				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
 			}
-			mc, mErr := mapSQLColumnType(ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
+			colDef := ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims}
+			mc, mErr := mapSQLColumnTypeWithMgr(mgr, colDef)
 			if mErr != nil {
 				return mErr
+			}
+			targetUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+			if uErr != nil {
+				return uErr
+			}
+			if isUserType {
+				retypedUserTypes[c.def.Name] = targetUT.Name
+				if targetUT.Kind == UserTypeEnum {
+					targetEnumByCol[c.def.Name] = targetUT
+				} else {
+					delete(targetEnumByCol, c.def.Name)
+				}
+			} else {
+				retypedUserTypes[c.def.Name] = ""
+				delete(targetEnumByCol, c.def.Name)
 			}
 			if mc.isVector || c.def.Type == collections.RowColFloat32Vector {
 				return fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
@@ -5146,6 +5663,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
+			}
+			if ut, ok := targetEnumByCol[c.def.Name]; ok {
+				if err := validateRowValueForEnum(ut, rv); err != nil {
+					return err
+				}
 			}
 			out[j] = rv
 		}
@@ -5243,6 +5765,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	for _, name := range droppedSerial {
 		initColumnSerialSequence(mgr, stmt.Table, name, 0)
+	}
+	if err := updateTableColumnUserTypesAfterAlter(ctx, mgr, stmt.Table, droppedUserTypeCols, retypedUserTypes); err != nil {
+		return err
 	}
 	return nil
 }

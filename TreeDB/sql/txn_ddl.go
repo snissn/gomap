@@ -156,8 +156,17 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 	if stmt.AsSelect != nil {
 		return c.execCreateTableAsSelectInTx(ctx, stmt, params)
 	}
+	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+		exists, err := c.activeTx.CollectionExistsInTx(stmt.Name)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			return driver.RowsAffected(0), nil
+		}
+	}
 
-	meta, engine, err := buildCreateTableMetaWithTx(ctx, c.connector.mgr, c.activeTx, stmt, false)
+	meta, engine, err := buildCreateTableMetaWithTxAndCatalog(ctx, c.connector.mgr, c.activeTx, stmt, false, c.txIndexCatalogMetas)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +193,14 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		return nil, err
 	}
+	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
+	if err != nil {
+		return nil, err
+	}
+	if c.txTypeBindings == nil {
+		c.txTypeBindings = make(map[string]map[string]string)
+	}
+	c.txTypeBindings[stmt.Name] = colBindings
 	if stmt.Temporary {
 		if c.txTempTables == nil {
 			c.txTempTables = make(map[string]bool)
@@ -267,6 +284,14 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		return nil, err
 	}
+	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
+	if err != nil {
+		return nil, err
+	}
+	if c.txTypeBindings == nil {
+		c.txTypeBindings = make(map[string]map[string]string)
+	}
+	c.txTypeBindings[stmt.Name] = colBindings
 	if stmt.Temporary {
 		if c.txTempTables == nil {
 			c.txTempTables = make(map[string]bool)
@@ -313,6 +338,11 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	if err := checkNoIncomingForeignKeysInTx(c.connector.mgr, c.activeTx, stmt.Name, "drop"); err != nil {
 		return nil, err
 	}
+	if partMeta, ok, err := LookupTablePartitionMeta(c.connector.mgr, stmt.Name); err != nil {
+		return nil, err
+	} else if ok && partMeta != nil {
+		return nil, fmt.Errorf("%w: dropping a partitioned table or partition is not supported inside a transaction", ErrTransactionsUnsupported)
+	}
 	if err := c.activeTx.StageDropCollection(stmt.Name); err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
 			return driver.RowsAffected(0), nil
@@ -321,6 +351,10 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
+	if c.txTypeBindings == nil {
+		c.txTypeBindings = make(map[string]map[string]string)
+	}
+	c.txTypeBindings[stmt.Name] = nil
 	return driver.RowsAffected(0), nil
 }
 
@@ -476,6 +510,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
+		return nil, err
+	}
 	colDef := stmt.Column
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return nil, fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
@@ -501,40 +538,46 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}
 
 	// Document collection without strict RowSchema: update DeclaredColumns.
-	if meta.Options.RowSchema == nil {
-		if colDef.Name == "_id" {
-			return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
-		}
-		if colDef.AutoIncrement {
-			return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-		}
-		if !colDef.Nullable {
-			return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-		}
-		var existingDeclared []string
-		if meta.Options.DeclaredColumns != nil {
-			existingDeclared = *meta.Options.DeclaredColumns
-		}
-		for _, existing := range existingDeclared {
-			if existing == colDef.Name {
-				return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
+	// Explicitly empty ENGINE = row tables promote to a strict RowSchema on first ADD COLUMN.
+	rowSchema := meta.Options.RowSchema
+	if rowSchema == nil {
+		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
+			rowSchema = &collections.RowSchema{}
+		} else {
+			if colDef.Name == "_id" {
+				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if colDef.AutoIncrement {
+				return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
+			if !colDef.Nullable {
+				return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
+			var existingDeclared []string
+			if meta.Options.DeclaredColumns != nil {
+				existingDeclared = *meta.Options.DeclaredColumns
+			}
+			for _, existing := range existingDeclared {
+				if existing == colDef.Name {
+					return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
+				}
+			}
+			extended := make([]string, len(existingDeclared)+1)
+			copy(extended, existingDeclared)
+			extended[len(existingDeclared)] = colDef.Name
+			newMeta := meta
+			newMeta.Options.DeclaredColumns = &extended
+			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(0), nil
 		}
-		extended := make([]string, len(existingDeclared)+1)
-		copy(extended, existingDeclared)
-		extended[len(existingDeclared)] = colDef.Name
-		newMeta := meta
-		newMeta.Options.DeclaredColumns = &extended
-		if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
-			return nil, err
-		}
-		return driver.RowsAffected(0), nil
 	}
 
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
 		return nil, fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
 	}
-	for _, existing := range meta.Options.RowSchema.Columns {
+	for _, existing := range rowSchema.Columns {
 		if existing.Name == colDef.Name {
 			return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 		}
@@ -554,7 +597,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
-	oldCols := meta.Options.RowSchema.Columns
+	oldCols := rowSchema.Columns
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
@@ -566,9 +609,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
-		OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs,
-		CheckConstraints:     slices.Clone(meta.Options.RowSchema.CheckConstraints),
-		ForeignKeys:          slices.Clone(meta.Options.RowSchema.ForeignKeys),
+		OrderedPrimaryKeyIDs: rowSchema.OrderedPrimaryKeyIDs,
+		CheckConstraints:     slices.Clone(rowSchema.CheckConstraints),
+		ForeignKeys:          slices.Clone(rowSchema.ForeignKeys),
 	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
 		return nil, err
@@ -576,7 +619,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 
 	newMeta := meta
 	newMeta.Options.RowSchema = newSchema
-	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+	if meta.Options.DeclaredColumns != nil {
 		extended := append(append([]string(nil), (*meta.Options.DeclaredColumns)...), colDef.Name)
 		newMeta.Options.DeclaredColumns = &extended
 	}
@@ -636,6 +679,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
+		return nil, err
 	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -1121,6 +1167,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	}
 	ddlOps := c.txDDLOps
 	tempTables := c.txTempTables
+	typeBindings := c.txTypeBindings
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	c.clearActiveTx(tx)
@@ -1141,7 +1188,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedTemplateJSON)
+	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, typeBindings, stagedTemplateJSON)
 }
 
 func (c *sqlConn) commitActiveTxWithDDL(
@@ -1149,6 +1196,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	tx *collections.Transaction,
 	ddlOps []txDDLOp,
 	tempTables map[string]bool,
+	typeBindings map[string]map[string]string,
 	stagedTemplateJSON map[string]map[string][]byte,
 ) error {
 	mgr := c.connector.mgr
@@ -1208,6 +1256,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if st.StagedCreated || (st.SchemaAltered && st.ExistedInSnap) {
 			earlyPhaseSet[st.Name] = true
 		}
+	}
+
+	if err := validateReferencedUserTypesExist(mgr, typeBindings, droppedSet); err != nil {
+		cleanupRolledBackSerialSequences(mgr, tx)
+		_ = tx.Abort()
+		return err
 	}
 
 	// 3. Re-validate pending UNIQUE B-tree indexes on existing non-dropped,
@@ -1394,11 +1448,22 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		if dropped {
 			resetTableSerialSequences(mgr, st.Name)
+			_ = deleteTableColumnUserTypes(ctx, mgr, st.Name)
 			tempTableOwnerMu.Lock()
 			delete(tempTableOwners, makeTableLockKey(mgr, st.Name))
 			tempTableOwnerMu.Unlock()
 		}
 		c.untrackTempTable(st.Name)
+	}
+
+	for tbl, cols := range typeBindings {
+		if droppedSet[tbl] || len(cols) == 0 {
+			_ = deleteTableColumnUserTypes(ctx, mgr, tbl)
+			continue
+		}
+		if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
+			return err
+		}
 	}
 
 	return nil

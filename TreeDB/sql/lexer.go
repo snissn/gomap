@@ -261,8 +261,20 @@ func (l *Lexer) Next() Token {
 		return Token{Kind: TokParamQ, Raw: s[start:l.pos], Pos: start}
 	}
 
-	// Numbered parameter: $1, $2, ...
+	// Dollar-quoted string literal ($$...$$ or $tag$...$tag$) or numbered parameter ($1, $2, ...).
 	if c == '$' {
+		if tagEnd, ok := scanDollarQuoteTag(s, start); ok {
+			tag := s[start:tagEnd]
+			bodyStart := tagEnd
+			closeIdx := strings.Index(s[bodyStart:], tag)
+			if closeIdx < 0 {
+				l.pos = n
+				return Token{Kind: TokError, Raw: "unterminated dollar-quoted string", Pos: start}
+			}
+			bodyEnd := bodyStart + closeIdx
+			l.pos = bodyEnd + len(tag)
+			return Token{Kind: TokString, Quote: '$', Raw: s[bodyStart:bodyEnd], Pos: start}
+		}
 		l.pos++
 		dStart := l.pos
 		for l.pos < n && s[l.pos] >= '0' && s[l.pos] <= '9' {
@@ -428,6 +440,27 @@ func (l *Lexer) Next() Token {
 
 func isIdentStart(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func scanDollarQuoteTag(s string, pos int) (int, bool) {
+	if pos >= len(s) || s[pos] != '$' {
+		return 0, false
+	}
+	i := pos + 1
+	if i < len(s) && s[i] == '$' {
+		return i + 1, true
+	}
+	if i >= len(s) || (!isIdentStart(s[i]) && s[i] < 0x80) {
+		return 0, false
+	}
+	i++
+	for i < len(s) && (isIdentStart(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] >= 0x80) {
+		i++
+	}
+	if i < len(s) && s[i] == '$' {
+		return i + 1, true
+	}
+	return 0, false
 }
 
 func isIdentPart(c byte) bool {

@@ -1442,7 +1442,7 @@ func execInsertReturning(
 		return rows, nil
 	}
 
-	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1710,6 +1710,11 @@ func execUpdateReturning(
 		if err != nil {
 			return nil, stats, err
 		}
+		for _, rowOps := range allOps {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
+				return nil, stats, err
+			}
+		}
 		matchedIDs := make([][]byte, 0, len(joinRes.matchedIDs))
 		postDocs := make([][]byte, 0, len(joinRes.matchedIDs))
 		rowIndices := make([]int, 0, len(joinRes.matchedIDs))
@@ -1766,7 +1771,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
-	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
+	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}

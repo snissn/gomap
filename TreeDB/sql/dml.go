@@ -144,7 +144,7 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		return execInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
 
-	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -229,6 +229,11 @@ func ExecUpdate(
 		if err != nil {
 			return 0, stats, err
 		}
+		for _, rowOps := range allOps {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
+				return 0, stats, err
+			}
+		}
 		if len(joinRes.matchedIDs) == 0 {
 			return 0, stats, nil
 		}
@@ -248,7 +253,7 @@ func ExecUpdate(
 	}
 
 	// Compile assignments into structured patch ops.
-	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
+	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -416,6 +421,10 @@ type compiledUpdateOp struct {
 }
 
 func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
+	return compileUpdateOpsWithMgr(context.Background(), assignments, params, schema, nil, "")
+}
+
+func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	ops := make([]compiledUpdateOp, 0, len(assignments))
 	for _, a := range assignments {
 		if a.Column == "_id" {
@@ -542,7 +551,7 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 				op.Val = params[pe.Index].Val
 			}
 		} else {
-			v, err := evalDMLExpr(a.Value, params)
+			v, err := evalDMLExprWithMgr(a.Value, params, mgr)
 			if err != nil {
 				return nil, err
 			}
@@ -554,6 +563,9 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 			}
 		}
 		ops = append(ops, op)
+	}
+	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, ops); err != nil {
+		return nil, err
 	}
 	return ops, nil
 }
@@ -1507,6 +1519,10 @@ func resolveMatchingIDs(
 }
 
 func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
+	return evalDMLExprWithMgr(e, params, nil)
+}
+
+func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
 	switch n := e.(type) {
 	case *LiteralExpr:
 		return n.Val, nil
@@ -1527,21 +1543,21 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return params[n.Index].Val, nil
 	case *UnaryExpr:
-		v, err := evalDMLExpr(n.Child, params)
+		v, err := evalDMLExprWithMgr(n.Child, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return evalStaticUnaryValue(n.Op, v)
 	case *CastExpr:
-		v, err := evalDMLExpr(n.Expr, params)
+		v, err := evalDMLExprWithMgr(n.Expr, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
-		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+		return evalSQLCastExprValueWithMgr(n.Expr, v, n.TargetType, mgr)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
-			v, err := evalDMLExpr(elem, params)
+			v, err := evalDMLExprWithMgr(elem, params, mgr)
 			if err != nil {
 				return query.Value{}, err
 			}
@@ -1552,15 +1568,24 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return query.ArrayValue(vals), nil
 	case *SubscriptExpr:
-		arr, err := evalDMLExpr(n.Target, params)
+		arr, err := evalDMLExprWithMgr(n.Target, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
-		idx, err := evalDMLExpr(n.Index, params)
+		idx, err := evalDMLExprWithMgr(n.Index, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return query.EvalArraySubscript(arr, idx)
+	case *BinaryExpr, *CaseExpr, *FuncExpr, *InExpr, *BetweenExpr, *LikeExpr:
+		if exprHasIdentOrSubquery(e) {
+			return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
+		}
+		ce, err := compileMemExpr(e, &memTable{}, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return ce.eval(nil)
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 	}
@@ -2033,6 +2058,12 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 	return false
 }
 
+func isExplicitZeroColumnTable(meta collections.CollectionMeta) bool {
+	return meta.Options.RowSchema == nil &&
+		meta.Options.DeclaredColumns != nil &&
+		len(*meta.Options.DeclaredColumns) == 0
+}
+
 func hasCosineNormalizedF32V1(meta collections.CollectionMeta) bool {
 	for _, vi := range meta.VectorIndexes {
 		if vi.Representation == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
@@ -2175,6 +2206,9 @@ func prepareCosineNormalizedF32V1Batch(
 }
 
 func resolveInsertColumnLayout(meta collections.CollectionMeta, stmt *InsertStmt) (idColIdx int, docColIdx int, err error) {
+	if isExplicitZeroColumnTable(meta) && len(stmt.Columns) > 0 {
+		return -1, -1, fmt.Errorf("treedb/sql: column %q of relation %q does not exist", stmt.Columns[0], meta.Name)
+	}
 	seenCols := make(map[string]struct{}, len(stmt.Columns))
 	for _, c := range stmt.Columns {
 		if _, dup := seenCols[c]; dup {
@@ -2250,6 +2284,22 @@ func prepareInsertDocs(
 	idColIdx int,
 	docColIdx int,
 ) ([][]byte, [][]byte, error) {
+	return prepareInsertDocsWithMgr(context.Background(), nil, stmt, params, format, idColIdx, docColIdx)
+}
+
+func prepareInsertDocsWithMgr(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	format collections.DocumentFormat,
+	idColIdx int,
+	docColIdx int,
+) ([][]byte, [][]byte, error) {
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+	if err != nil {
+		return nil, nil, err
+	}
 	ids := make([][]byte, len(stmt.Rows))
 	docs := make([][]byte, len(stmt.Rows))
 
@@ -2258,7 +2308,7 @@ func prepareInsertDocs(
 			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
 		}
 		if idColIdx >= 0 && idColIdx < len(row) {
-			iv, err := evalDMLExpr(row[idColIdx], params)
+			iv, err := evalDMLExprWithMgr(row[idColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2272,7 +2322,7 @@ func prepareInsertDocs(
 		}
 
 		if docColIdx >= 0 && docColIdx < len(row) {
-			dv, err := evalDMLExpr(row[docColIdx], params)
+			dv, err := evalDMLExprWithMgr(row[docColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2282,6 +2332,19 @@ func prepareInsertDocs(
 				raw = dv.Bytes
 			default:
 				return nil, nil, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
+			}
+			if len(enumCols) > 0 {
+				var parsed map[string]any
+				if json.Unmarshal(raw, &parsed) == nil {
+					for colName, ut := range enumCols {
+						if val, present := parsed[colName]; present && val != nil {
+							s, ok := val.(string)
+							if !ok || !enumHasLabel(ut, s) {
+								return nil, nil, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, fmt.Sprintf("%v", val))
+							}
+						}
+					}
+				}
 			}
 			encoded, err := encodeRawDocForFormat(raw, format, ids[ri])
 			if err != nil {
@@ -2298,9 +2361,14 @@ func prepareInsertDocs(
 					setNestedMap(docMap, colName, nil)
 					continue
 				}
-				v, err := evalDMLExpr(row[ci], params)
+				v, err := evalDMLExprWithMgr(row[ci], params, mgr)
 				if err != nil {
 					return nil, nil, err
+				}
+				if ut, isEnum := enumCols[colName]; isEnum {
+					if v, err = evalUserTypeCastValue(v, ut); err != nil {
+						return nil, nil, err
+					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
 			}
@@ -2721,6 +2789,11 @@ func prepareInsertRowSchema(
 		}
 	}
 
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	ids := make([][]byte, len(stmt.Rows))
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
@@ -2760,9 +2833,14 @@ func prepareInsertRowSchema(
 			if sc.AutoIncrement && isDefaultKeywordExpr(expr) {
 				continue
 			}
-			rv, err := evalExprToRowValue(expr, params, sc)
+			rv, err := evalExprToRowValueWithMgr(expr, params, sc, mgr)
 			if err != nil {
 				return nil, nil, err
+			}
+			if ut, isEnum := enumCols[sc.Name]; isEnum {
+				if err := validateRowValueForEnum(ut, rv); err != nil {
+					return nil, nil, err
+				}
 			}
 			cells[si] = rv
 			assigned[si] = true
@@ -2835,6 +2913,10 @@ func prepareInsertRowSchema(
 }
 
 func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColumnDef) (collections.RowValue, error) {
+	return evalExprToRowValueWithMgr(expr, params, col, nil)
+}
+
+func evalExprToRowValueWithMgr(expr Expr, params []ParamValue, col collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	if pe, ok := expr.(*ParamExpr); ok {
 		if pe.Index < 0 || pe.Index >= len(params) {
 			return collections.RowValue{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
@@ -2852,7 +2934,7 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 			return collections.RowFloat32Vector(params[pe.Index].Vec), nil
 		}
 	}
-	v, err := evalDMLExpr(expr, params)
+	v, err := evalDMLExprWithMgr(expr, params, mgr)
 	if err != nil {
 		return collections.RowValue{}, err
 	}
