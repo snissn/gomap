@@ -3460,6 +3460,7 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, name)
 	}
 	tempTableOwnerMu.Lock()
 	if tempTableOwners[key] == ownerToken {
@@ -4056,6 +4057,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
 	}
 	colDef := stmt.Column
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
@@ -4796,6 +4800,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
 	}
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {

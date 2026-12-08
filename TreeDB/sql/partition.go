@@ -460,6 +460,22 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 		}
 		eff.Checks = checks
 	}
+	if len(parentMeta.Options.RowSchema.ForeignKeys) > 0 {
+		fks := make([]ForeignKeyConstraintDef, len(parentMeta.Options.RowSchema.ForeignKeys))
+		for i, rf := range parentMeta.Options.RowSchema.ForeignKeys {
+			fks[i] = ForeignKeyConstraintDef{
+				Name:              rf.Name,
+				Columns:           append([]string(nil), rf.Columns...),
+				RefTable:          rf.RefTable,
+				RefColumns:        append([]string(nil), rf.RefColumns...),
+				OnDelete:          rf.OnDelete,
+				OnUpdate:          rf.OnUpdate,
+				Deferrable:        rf.Deferrable,
+				InitiallyDeferred: rf.InitiallyDeferred,
+			}
+		}
+		eff.ForeignKeys = fks
+	}
 	return &eff, nil
 }
 
@@ -801,6 +817,15 @@ func persistCreateTablePartitionMeta(ctx context.Context, mgr *collections.Colle
 		}
 	}
 	return writePartitionMetaToCol(col, rec)
+}
+
+func rejectAlterOnPartitionedTable(mgr *collections.CollectionManager, table string) error {
+	if partMeta, ok, err := LookupTablePartitionMeta(mgr, table); err != nil {
+		return err
+	} else if ok && partMeta != nil {
+		return fmt.Errorf("%w: ALTER TABLE is not supported on partitioned tables or partitions", ErrUnsupportedSQL)
+	}
+	return nil
 }
 
 func cleanupDroppedTablePartitionMeta(ctx context.Context, mgr *collections.CollectionManager, table string) {

@@ -207,6 +207,24 @@ func TestPartitionDDLW6_DropCleanup(t *testing.T) {
 	if _, ok, err := tdbsql.LookupTablePartitionMeta(mgr, "dp"); err != nil || ok {
 		t.Fatalf("expected dp metadata removed, got ok=%v err=%v", ok, err)
 	}
+
+	// TEMP partitioned table metadata must be cleaned up when session closes.
+	db.SetMaxIdleConns(0)
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	if _, err := conn.ExecContext(t.Context(), `CREATE TEMP TABLE tmp_part (k INT) PARTITION BY RANGE (k)`); err != nil {
+		_ = conn.Close()
+		t.Fatalf("CREATE TEMP TABLE tmp_part: %v", err)
+	}
+	partDDLWantMeta(t, mgr, "tmp_part")
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close: %v", err)
+	}
+	if _, ok, err := tdbsql.LookupTablePartitionMeta(mgr, "tmp_part"); err != nil || ok {
+		t.Fatalf("expected tmp_part metadata removed on session close, got ok=%v err=%v", ok, err)
+	}
 }
 
 func TestPartitionDDLW6_ValidationAndFailClosed(t *testing.T) {
@@ -266,12 +284,29 @@ func TestPartitionDDLW6_ValidationAndFailClosed(t *testing.T) {
 	_, err = db.Exec(`CREATE TABLE c_remhi PARTITION OF phash FOR VALUES WITH (MODULUS 4, REMAINDER 4)`)
 	partDDLWantSQLState(t, err, "42P17", "remainder for hash partition must be less than modulus")
 
-	// Inherited CHECK constraints must be enforced on direct child writes.
-	partDDLMustExec(t, db, `CREATE TABLE checked_parent (k INT, amount INT CHECK (amount > 0)) PARTITION BY RANGE (k)`)
+	// Inherited CHECK and FOREIGN KEY constraints must be enforced on direct child writes.
+	partDDLMustExec(t, db, `CREATE TABLE fk_ref (id BIGINT PRIMARY KEY)`)
+	partDDLMustExec(t, db, `INSERT INTO fk_ref (id) VALUES (1)`)
+	partDDLMustExec(t, db, `CREATE TABLE checked_parent (k INT, amount INT CHECK (amount > 0), ref_id BIGINT REFERENCES fk_ref(id)) PARTITION BY RANGE (k)`)
 	partDDLMustExec(t, db, `CREATE TABLE checked_child PARTITION OF checked_parent FOR VALUES FROM (0) TO (100)`)
-	partDDLMustExec(t, db, `INSERT INTO checked_child (k, amount) VALUES (10, 5)`)
-	if _, err := db.Exec(`INSERT INTO checked_child (k, amount) VALUES (10, -1)`); !errors.Is(err, tdbsql.ErrCheckViolation) {
+	partDDLMustExec(t, db, `INSERT INTO checked_child (k, amount, ref_id) VALUES (10, 5, 1)`)
+	if _, err := db.Exec(`INSERT INTO checked_child (k, amount, ref_id) VALUES (10, -1, 1)`); !errors.Is(err, tdbsql.ErrCheckViolation) {
 		t.Fatalf("expected ErrCheckViolation on inherited CHECK constraint, got %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO checked_child (k, amount, ref_id) VALUES (10, 5, 999)`); !errors.Is(err, tdbsql.ErrForeignKeyViolation) {
+		t.Fatalf("expected ErrForeignKeyViolation on inherited FOREIGN KEY constraint, got %v", err)
+	}
+
+	// ALTER TABLE on partitioned parent or child must fail closed.
+	for _, q := range []string{
+		`ALTER TABLE prange ADD COLUMN extra INT`,
+		`ALTER TABLE prange DROP COLUMN a`,
+		`ALTER TABLE prange ALTER COLUMN a TYPE TEXT`,
+		`ALTER TABLE checked_child DROP COLUMN k`,
+	} {
+		if _, err := db.Exec(q); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("%s: expected ErrUnsupportedSQL, got %v", q, err)
+		}
 	}
 
 	// Fail closed (ErrUnsupportedSQL) on unsupported sub-clauses.
