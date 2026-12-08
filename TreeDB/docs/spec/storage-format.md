@@ -6336,3 +6336,35 @@ or `minlzLexicon` is enabled via `CompressLexicon` / `CompressLexiconMinLZ`):
   for zero-`ReadAt` `LookupTerm` calls; otherwise `LookupTerm` performs at most
   one `ReadAt` for the target lexicon block.
 
+## Typed-Column Tiered Compression, Opt-In L0 Write Buffer, and QueryReady L1 Metadata
+
+- **Tiered Compression (`TypedColumnTieredCompression` / `TieredMinLZToZSTD`):**
+  When enabled on typed-storage configuration, hot L0 `.tca` parts seal with
+  `TypedColumnCompressionMinLZ` for fast SIMD ingest while L0-to-L1 compaction
+  recompresses merged L1 parts with `TypedColumnCompressionZSTD`.
+- **Opt-In L0 Columnar Write Buffer (`TypedColumnL0BufferConfig`):**
+  - `InsertBatchColumnarBuffered` accumulates multiple small insert batches in
+    process memory up to `WriteBufferRows` (default `1<<20`) or
+    `WriteBufferBytes` (default `64<<20`) before sealing a single L0 `.tca`
+    part via `InsertBatch`.
+  - **Durability boundary:** buffered rows remain in process memory (and are
+    not crash-durable across sudden process termination) until sealed by a
+    threshold flush, explicit `FlushColumnarBuffer()`,
+    `WithColumnarReadSnapshot()`, `DB.Checkpoint()` (via the command-WAL raw
+    publish barrier `PendingDrain`, including in-flight flushes), or
+    `CollectionManager.Close()`. Once flushed, rows are committed through the
+    standard `CommandWAL` + `value_vlog` + `.tca` durability path.
+  - Writes attempted after collection/manager close fail closed with
+    `ErrClosed`. Permanently rejected batches are never retained in the buffer;
+    valid prior coalesced batches are committed individually in FIFO order.
+- **Background L0-to-L1 Compaction + Eager `ColumnAssetGC`:**
+  `StartBackgroundColumnCompaction` merges uncompacted L0 generations (including
+  oversized MinLZ parts requiring ZSTD recompression) and immediately invokes
+  `ColumnAssetRewrite` + `ColumnAssetGC` once superseded `.tca` segments are
+  unpinned by active snapshots.
+- **Unified QueryReady L1 Metadata (`AutoAggregateMetadata`):**
+  Compacted L1 `typed_column_part` assets persist `HasMinMax` zone maps
+  (`ColumnStats`) and `auto_aggregate_metadata` (`auto_count_by_<dict_col>`)
+  directly on compaction so reopened DBs answer metadata-direct and grouped
+  aggregates without a rebuild pass.
+

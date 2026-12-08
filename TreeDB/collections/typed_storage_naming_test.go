@@ -963,6 +963,9 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/docs/guides/document-chunking.md", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
 	{path: "TreeDB/docs/guides/document-embedding.md", classification: typedStorageLegacyCompatibility, matchingLines: 5, occurrences: 6},
 	{path: "TreeDB/docs/guides/document-ingestion.md", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
+	// Tiered MinLZ->ZSTD compaction and L0 columnar write buffer reference retained public schema/compaction compatibility types.
+	{path: "TreeDB/collections/column_store_tiered_compact.go", classification: typedStorageLegacyCompatibility, matchingLines: 18, occurrences: 24},
+	{path: "TreeDB/collections/column_store_tiered_compact_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 24, occurrences: 25},
 	// Validated float32 projection scalar/text index tests configure typed-column vector ownership via the retained public schema types.
 	{path: "TreeDB/collections/validated_float32_projection_scalar_index_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 7},
 	// JSONL migration API and CLI tests sanitize/preserve typed-storage metadata via the compatibility-retained CollectionOptions field and schema types.

@@ -18,7 +18,7 @@ import (
 
 const (
 	// DefaultL0CompactThresholdParts is the default number of uncompacted L0
-	// column generations that triggers an asynchronous L0->L1 compaction cycle.
+	// typed-column generations that triggers an asynchronous L0->L1 compaction cycle.
 	DefaultL0CompactThresholdParts = 4
 	// DefaultBackgroundColumnCompactionPollInterval is the default poll interval
 	// for the background L0->L1 compaction worker when idle.
@@ -27,12 +27,12 @@ const (
 	autoAggregateMetadataGroupPrefix = "auto_count_by_"
 )
 
-// appendColumnStoreAutoAggregateMetadata idempotently appends deterministic
+// appendTypedColumnAutoAggregateMetadata idempotently appends deterministic
 // auto_aggregate_metadata summaries (dictionary-column grouped counts) onto
 // cfg.AggregateMetadata without colliding with user-declared names. Unfiltered
 // global COUNT/SUM/MIN/MAX aggregates are served directly from persisted
 // typed_column_part ColumnStats (HasMinMax + Sum + ValueCount).
-func appendColumnStoreAutoAggregateMetadata(cfg *ColumnStoreConfig) {
+func appendTypedColumnAutoAggregateMetadata(cfg *ColumnStoreConfig) {
 	if cfg == nil {
 		return
 	}
@@ -60,17 +60,17 @@ func appendColumnStoreAutoAggregateMetadata(cfg *ColumnStoreConfig) {
 	}
 }
 
-// ColumnStoreAutoAggregateMetadataSpecs returns the auto_aggregate_metadata
-// definitions derived for a collection's column store configuration.
-func ColumnStoreAutoAggregateMetadataSpecs(cfg ColumnStoreConfig) []ColumnAggregateMetadata {
+// TypedColumnAutoAggregateMetadataSpecs returns the auto_aggregate_metadata
+// definitions derived for a collection's typed-storage configuration.
+func TypedColumnAutoAggregateMetadataSpecs(cfg ColumnStoreConfig) []ColumnAggregateMetadata {
 	cloned := cfg.copy()
 	cloned.AggregateMetadata = nil
-	appendColumnStoreAutoAggregateMetadata(&cloned)
+	appendTypedColumnAutoAggregateMetadata(&cloned)
 	return cloned.AggregateMetadata
 }
 
 // CompactedPartMetadataSummary describes the on-disk codec, zone-map stats,
-// and persisted aggregate metadata for one active column-store generation.
+// and persisted aggregate metadata for one active typed-column generation.
 type CompactedPartMetadataSummary struct {
 	Generation             uint64
 	Rows                   int
@@ -82,10 +82,10 @@ type CompactedPartMetadataSummary struct {
 	AggregateMetadataNames []string
 }
 
-// InspectColumnStorePartMetadata inspects all active column-store generations
+// InspectTypedColumnPartMetadata inspects all active typed-column generations
 // on disk and reports each part's per-column compression codec, HasMinMax zone
 // map coverage, and persisted aggregate metadata summaries.
-func (c *Collection) InspectColumnStorePartMetadata(ctx context.Context) ([]CompactedPartMetadataSummary, error) {
+func (c *Collection) InspectTypedColumnPartMetadata(ctx context.Context) ([]CompactedPartMetadataSummary, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -224,9 +224,9 @@ func (c *Collection) InspectColumnStorePartMetadata(ctx context.Context) ([]Comp
 	return summaries, nil
 }
 
-// ColumnStoreL0BufferStats reports current and cumulative statistics for a
+// TypedColumnL0BufferStats reports current and cumulative statistics for a
 // collection's opt-in multi-batch L0 columnar write buffer.
-type ColumnStoreL0BufferStats struct {
+type TypedColumnL0BufferStats struct {
 	Enabled           bool
 	WriteBufferRows   int
 	WriteBufferBytes  int64
@@ -237,9 +237,9 @@ type ColumnStoreL0BufferStats struct {
 	TotalBytesFlushed uint64
 }
 
-// ColumnStoreL0BufferFlushStats reports the outcome of a single L0 columnar
+// TypedColumnL0BufferFlushStats reports the outcome of a single L0 columnar
 // write buffer insert or flush operation.
-type ColumnStoreL0BufferFlushStats struct {
+type TypedColumnL0BufferFlushStats struct {
 	Flushed       bool
 	FlushedRows   int
 	FlushedBytes  int64
@@ -248,15 +248,22 @@ type ColumnStoreL0BufferFlushStats struct {
 	InsertedIDs   [][]byte
 }
 
-type columnStoreL0BufferState struct {
+type bufferedColumnarBatch struct {
+	ids   [][]byte
+	docs  [][]byte
+	bytes int64
+}
+
+type typedColumnL0BufferState struct {
 	collection *Collection
 
-	mu            sync.Mutex
-	flushMu       sync.Mutex
-	ids           [][]byte
-	docs          [][]byte
-	bufferedBytes int64
-	pendingRows   atomic.Int64
+	mu              sync.Mutex
+	flushMu         sync.Mutex
+	batches         []bufferedColumnarBatch
+	bufferedRows    int
+	bufferedBytes   int64
+	pendingRows     atomic.Int64
+	inFlightFlushes atomic.Int64
 
 	totalFlushes      atomic.Uint64
 	totalRowsFlushed  atomic.Uint64
@@ -269,35 +276,41 @@ type columnStoreL0BufferState struct {
 }
 
 var (
-	columnStoreL0Buffers sync.Map // map[*Collection]*columnStoreL0BufferState
-	columnStoreBgWorkers sync.Map // map[*Collection]*BackgroundColumnCompactionController
+	typedColumnL0Buffers sync.Map // map[*Collection]*typedColumnL0BufferState
+	typedColumnBgWorkers sync.Map // map[*Collection]*BackgroundColumnCompactionController
 )
 
-func getColumnStoreL0BufferState(c *Collection, create bool) *columnStoreL0BufferState {
+func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0BufferState {
 	if c == nil {
 		return nil
 	}
-	if existing, ok := columnStoreL0Buffers.Load(c); ok {
-		return existing.(*columnStoreL0BufferState)
+	if existing, ok := typedColumnL0Buffers.Load(c); ok {
+		return existing.(*typedColumnL0BufferState)
 	}
 	if !create {
 		return nil
 	}
-	created := &columnStoreL0BufferState{collection: c}
-	actual, _ := columnStoreL0Buffers.LoadOrStore(c, created)
-	state := actual.(*columnStoreL0BufferState)
+	created := &typedColumnL0BufferState{collection: c}
+	actual, _ := typedColumnL0Buffers.LoadOrStore(c, created)
+	state := actual.(*typedColumnL0BufferState)
 	state.ensureHooks()
 	return state
 }
 
-func (s *columnStoreL0BufferState) ensureHooks() {
+func (s *typedColumnL0BufferState) ensureHooks() {
 	if s == nil || s.collection == nil || s.collection.db == nil {
 		return
 	}
 	s.hooksOnce.Do(func() {
 		db := s.collection.db
 		s.unregisterBarrier = db.RegisterCommandWALRawPublishBarrier(func() error {
-			if s.closed.Load() || s.pendingRows.Load() <= 0 {
+			if s.closed.Load() {
+				return nil
+			}
+			// Keep both queued and in-flight buffered flushes visible to
+			// checkpoint barriers so DB.Checkpoint() never seals before an
+			// in-flight InsertBatch finishes publishing to WAL and roots.
+			if s.pendingRows.Load() <= 0 && s.inFlightFlushes.Load() <= 0 {
 				return nil
 			}
 			return &commandwalbarrier.PendingDrain{
@@ -313,24 +326,34 @@ func (s *columnStoreL0BufferState) ensureHooks() {
 	})
 }
 
-func (s *columnStoreL0BufferState) closeAndFlush() error {
+func (s *typedColumnL0BufferState) closeAndFlush() error {
 	if s == nil {
 		return nil
 	}
-	if !s.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	if rawCtrl, ok := columnStoreBgWorkers.Load(s.collection); ok {
+	// Stop background compaction before taking flushMu so it cannot contend
+	// with close-time flushing.
+	if rawCtrl, ok := typedColumnBgWorkers.Load(s.collection); ok {
 		rawCtrl.(*BackgroundColumnCompactionController).Stop()
 	}
-	_, flushErr := s.collection.FlushColumnarBuffer()
+
+	s.flushMu.Lock()
+	s.mu.Lock()
+	alreadyClosed := s.closed.Swap(true)
+	s.mu.Unlock()
+	if alreadyClosed {
+		s.flushMu.Unlock()
+		return nil
+	}
+	_, flushErr := s.collection.flushColumnarBufferLocked(s)
+	s.flushMu.Unlock()
+
 	if s.unregisterBarrier != nil {
 		s.unregisterBarrier()
 	}
 	if s.unregisterClose != nil {
 		s.unregisterClose()
 	}
-	columnStoreL0Buffers.Delete(s.collection)
+	typedColumnL0Buffers.Delete(s.collection)
 	return flushErr
 }
 
@@ -339,7 +362,7 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 		return nil
 	}
 	var workers []*BackgroundColumnCompactionController
-	columnStoreBgWorkers.Range(func(key, value any) bool {
+	typedColumnBgWorkers.Range(func(key, value any) bool {
 		col, _ := key.(*Collection)
 		ctrl, _ := value.(*BackgroundColumnCompactionController)
 		if col != nil && ctrl != nil && (col.manager == m || (m.db != nil && col.db == m.db)) {
@@ -351,10 +374,10 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 		ctrl.Stop()
 	}
 
-	var states []*columnStoreL0BufferState
-	columnStoreL0Buffers.Range(func(key, value any) bool {
+	var states []*typedColumnL0BufferState
+	typedColumnL0Buffers.Range(func(key, value any) bool {
 		col, _ := key.(*Collection)
-		st, _ := value.(*columnStoreL0BufferState)
+		st, _ := value.(*typedColumnL0BufferState)
 		if col != nil && st != nil && (col.manager == m || (m.db != nil && col.db == m.db)) {
 			states = append(states, st)
 		}
@@ -370,44 +393,66 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 	return errors.Join(errs...)
 }
 
-func columnStoreL0BufferConfigFor(c *Collection) (ColumnStoreL0BufferConfig, bool) {
+func typedColumnL0BufferConfigFor(c *Collection) (TypedColumnL0BufferConfig, bool) {
 	if c == nil {
-		return ColumnStoreL0BufferConfig{}, false
+		return TypedColumnL0BufferConfig{}, false
 	}
 	meta := c.currentMeta()
 	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled || meta.Options.ColumnStore.L0Buffer == nil || !meta.Options.ColumnStore.L0Buffer.Enabled {
-		return ColumnStoreL0BufferConfig{}, false
+		return TypedColumnL0BufferConfig{}, false
 	}
 	return *meta.Options.ColumnStore.L0Buffer, true
 }
 
-// InsertBatchColumnarBuffered appends a batch of documents into the
-// collection's opt-in multi-batch L0 columnar write buffer. When the buffer
-// reaches WriteBufferRows or WriteBufferBytes, it seals all accumulated rows
-// into a single L0 .tca part via InsertBatch (preserving full CommandWAL +
-// value_vlog durability). When L0Buffer is not enabled on the collection, this
-// delegates directly to InsertBatch.
-func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (ColumnStoreL0BufferFlushStats, error) {
+func (c *Collection) checkColumnarBufferWriteOpen() error {
 	if c == nil {
-		return ColumnStoreL0BufferFlushStats{}, errCollectionNil
+		return errCollectionNil
+	}
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return err
+	}
+	if c.manager != nil && c.manager.isClosing() {
+		return backenddb.ErrClosed
+	}
+	return nil
+}
+
+// InsertBatchColumnarBuffered appends a batch of documents into the
+// collection's opt-in multi-batch L0 columnar write buffer.
+//
+// Durability boundary: while buffered rows remain below WriteBufferRows and
+// WriteBufferBytes, they reside in process memory and are not durable across a
+// sudden process crash until sealed by threshold flush, explicit
+// FlushColumnarBuffer(), WithColumnarReadSnapshot(), DB.Checkpoint(), or
+// CollectionManager.Close(). Once flushed, all rows are committed via
+// InsertBatch with full CommandWAL + value_vlog durability.
+//
+// When L0Buffer is not enabled on the collection, this delegates directly to
+// InsertBatch.
+func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (TypedColumnL0BufferFlushStats, error) {
+	if c == nil {
+		return TypedColumnL0BufferFlushStats{}, errCollectionNil
+	}
+	if err := c.checkColumnarBufferWriteOpen(); err != nil {
+		return TypedColumnL0BufferFlushStats{}, err
 	}
 	if len(ids) != len(documents) {
-		return ColumnStoreL0BufferFlushStats{}, fmt.Errorf("collections: ids length=%d does not match documents length=%d", len(ids), len(documents))
+		return TypedColumnL0BufferFlushStats{}, fmt.Errorf("collections: ids length=%d does not match documents length=%d", len(ids), len(documents))
 	}
 	if len(documents) == 0 {
-		return ColumnStoreL0BufferFlushStats{}, nil
+		return TypedColumnL0BufferFlushStats{}, nil
 	}
-	cfg, enabled := columnStoreL0BufferConfigFor(c)
+	cfg, enabled := typedColumnL0BufferConfigFor(c)
 	if !enabled {
 		insertedIDs, err := c.InsertBatch(ids, documents)
 		if err != nil {
-			return ColumnStoreL0BufferFlushStats{}, err
+			return TypedColumnL0BufferFlushStats{}, err
 		}
 		var totalBytes int64
 		for i := range documents {
 			totalBytes += int64(len(ids[i]) + len(documents[i]))
 		}
-		return ColumnStoreL0BufferFlushStats{
+		return TypedColumnL0BufferFlushStats{
 			Flushed:      true,
 			FlushedRows:  len(documents),
 			FlushedBytes: totalBytes,
@@ -415,7 +460,7 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Colum
 		}, nil
 	}
 
-	state := getColumnStoreL0BufferState(c, true)
+	state := getTypedColumnL0BufferState(c, true)
 	var batchBytes int64
 	clonedIDs := make([][]byte, len(ids))
 	clonedDocs := make([][]byte, len(documents))
@@ -426,10 +471,18 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Colum
 	}
 
 	state.mu.Lock()
-	state.ids = append(state.ids, clonedIDs...)
-	state.docs = append(state.docs, clonedDocs...)
+	if state.closed.Load() || c.checkColumnarBufferWriteOpen() != nil {
+		state.mu.Unlock()
+		return TypedColumnL0BufferFlushStats{}, backenddb.ErrClosed
+	}
+	state.batches = append(state.batches, bufferedColumnarBatch{
+		ids:   clonedIDs,
+		docs:  clonedDocs,
+		bytes: batchBytes,
+	})
+	state.bufferedRows += len(clonedDocs)
 	state.bufferedBytes += batchBytes
-	curRows := len(state.docs)
+	curRows := state.bufferedRows
 	curBytes := state.bufferedBytes
 	state.pendingRows.Store(int64(curRows))
 	shouldFlush := (cfg.WriteBufferRows > 0 && curRows >= cfg.WriteBufferRows) ||
@@ -439,7 +492,7 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Colum
 	if shouldFlush {
 		return c.FlushColumnarBuffer()
 	}
-	return ColumnStoreL0BufferFlushStats{
+	return TypedColumnL0BufferFlushStats{
 		Flushed:       false,
 		BufferedRows:  curRows,
 		BufferedBytes: curBytes,
@@ -449,56 +502,98 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Colum
 // FlushColumnarBuffer seals all rows currently buffered in the collection's
 // multi-batch L0 columnar write buffer into a single durable L0 .tca part via
 // InsertBatch (full CommandWAL + value_vlog durability).
-func (c *Collection) FlushColumnarBuffer() (ColumnStoreL0BufferFlushStats, error) {
+func (c *Collection) FlushColumnarBuffer() (TypedColumnL0BufferFlushStats, error) {
 	if c == nil {
-		return ColumnStoreL0BufferFlushStats{}, errCollectionNil
+		return TypedColumnL0BufferFlushStats{}, errCollectionNil
 	}
-	state := getColumnStoreL0BufferState(c, false)
+	state := getTypedColumnL0BufferState(c, false)
 	if state == nil {
-		return ColumnStoreL0BufferFlushStats{}, nil
+		return TypedColumnL0BufferFlushStats{}, nil
 	}
 	state.flushMu.Lock()
 	defer state.flushMu.Unlock()
+	return c.flushColumnarBufferLocked(state)
+}
 
+func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, error) {
 	state.mu.Lock()
-	if len(state.docs) == 0 {
+	if len(state.batches) == 0 {
 		state.mu.Unlock()
-		return ColumnStoreL0BufferFlushStats{}, nil
+		return TypedColumnL0BufferFlushStats{}, nil
 	}
-	batchIDs := state.ids
-	batchDocs := state.docs
-	batchBytes := state.bufferedBytes
-	state.ids = nil
-	state.docs = nil
+	batches := state.batches
+	totalRows := state.bufferedRows
+	totalBytes := state.bufferedBytes
+	state.batches = nil
+	state.bufferedRows = 0
 	state.bufferedBytes = 0
+	// Increment inFlightFlushes BEFORE clearing pendingRows so a concurrent
+	// checkpoint barrier never observes a zero-pending gap while InsertBatch
+	// is still executing.
+	state.inFlightFlushes.Add(1)
 	state.pendingRows.Store(0)
 	state.mu.Unlock()
+	defer state.inFlightFlushes.Add(-1)
 
-	insertedIDs, err := c.InsertBatch(batchIDs, batchDocs)
-	if err != nil {
-		state.mu.Lock()
-		state.ids = append(batchIDs, state.ids...)
-		state.docs = append(batchDocs, state.docs...)
-		state.bufferedBytes += batchBytes
-		state.pendingRows.Store(int64(len(state.docs)))
-		state.mu.Unlock()
-		return ColumnStoreL0BufferFlushStats{}, err
+	allIDs := make([][]byte, 0, totalRows)
+	allDocs := make([][]byte, 0, totalRows)
+	for _, b := range batches {
+		allIDs = append(allIDs, b.ids...)
+		allDocs = append(allDocs, b.docs...)
 	}
 
-	state.totalFlushes.Add(1)
-	state.totalRowsFlushed.Add(uint64(len(batchDocs)))
-	state.totalBytesFlushed.Add(uint64(batchBytes))
-
-	if rawCtrl, ok := columnStoreBgWorkers.Load(c); ok {
-		rawCtrl.(*BackgroundColumnCompactionController).Trigger()
+	insertedIDs, err := c.InsertBatch(allIDs, allDocs)
+	if err == nil {
+		state.totalFlushes.Add(1)
+		state.totalRowsFlushed.Add(uint64(totalRows))
+		state.totalBytesFlushed.Add(uint64(totalBytes))
+		if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok {
+			rawCtrl.(*BackgroundColumnCompactionController).Trigger()
+		}
+		return TypedColumnL0BufferFlushStats{
+			Flushed:      true,
+			FlushedRows:  totalRows,
+			FlushedBytes: totalBytes,
+			InsertedIDs:  insertedIDs,
+		}, nil
 	}
 
-	return ColumnStoreL0BufferFlushStats{
-		Flushed:      true,
-		FlushedRows:  len(batchDocs),
-		FlushedBytes: batchBytes,
-		InsertedIDs:  insertedIDs,
-	}, nil
+	// Do not re-enqueue permanently rejected batches into the buffer (which
+	// would poison future Flush/Checkpoint/Close calls). If multiple batches
+	// were coalesced, commit each batch individually in FIFO order so earlier
+	// valid batches are preserved durably while only invalid batches fail.
+	if len(batches) == 1 {
+		return TypedColumnL0BufferFlushStats{}, err
+	}
+
+	var committedIDs [][]byte
+	var committedRows int
+	var committedBytes int64
+	var batchErrs []error
+	for _, b := range batches {
+		idsOut, bErr := c.InsertBatch(b.ids, b.docs)
+		if bErr != nil {
+			batchErrs = append(batchErrs, bErr)
+			continue
+		}
+		committedIDs = append(committedIDs, idsOut...)
+		committedRows += len(b.docs)
+		committedBytes += b.bytes
+	}
+	if committedRows > 0 {
+		state.totalFlushes.Add(1)
+		state.totalRowsFlushed.Add(uint64(committedRows))
+		state.totalBytesFlushed.Add(uint64(committedBytes))
+		if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok {
+			rawCtrl.(*BackgroundColumnCompactionController).Trigger()
+		}
+	}
+	return TypedColumnL0BufferFlushStats{
+		Flushed:      committedRows > 0,
+		FlushedRows:  committedRows,
+		FlushedBytes: committedBytes,
+		InsertedIDs:  committedIDs,
+	}, errors.Join(batchErrs...)
 }
 
 // WithColumnarReadSnapshot flushes any buffered L0 columnar rows before
@@ -523,19 +618,19 @@ func (c *Collection) WithColumnarReadSnapshot(ctx context.Context, fn func() err
 
 // ColumnarBufferStats returns a point-in-time snapshot of the collection's L0
 // columnar write buffer configuration and counters.
-func (c *Collection) ColumnarBufferStats() ColumnStoreL0BufferStats {
-	cfg, enabled := columnStoreL0BufferConfigFor(c)
-	out := ColumnStoreL0BufferStats{
+func (c *Collection) ColumnarBufferStats() TypedColumnL0BufferStats {
+	cfg, enabled := typedColumnL0BufferConfigFor(c)
+	out := TypedColumnL0BufferStats{
 		Enabled:          enabled,
 		WriteBufferRows:  cfg.WriteBufferRows,
 		WriteBufferBytes: cfg.WriteBufferBytes,
 	}
-	state := getColumnStoreL0BufferState(c, false)
+	state := getTypedColumnL0BufferState(c, false)
 	if state == nil {
 		return out
 	}
 	state.mu.Lock()
-	out.BufferedRows = len(state.docs)
+	out.BufferedRows = state.bufferedRows
 	out.BufferedBytes = state.bufferedBytes
 	state.mu.Unlock()
 	out.TotalFlushes = state.totalFlushes.Load()
@@ -552,7 +647,7 @@ type BackgroundColumnCompactionConfig struct {
 	// DefaultL0CompactThresholdParts (4).
 	L0CompactThresholdParts int
 	// TargetMergedPartRows bounds the target row count per merged L1 part. Zero
-	// defaults to DefaultTargetMergedPartRows.
+	// defaults to max(DefaultTargetMergedPartRows, L0Buffer.WriteBufferRows).
 	TargetMergedPartRows int
 	// MaxWindowsPerCommit bounds how many merge windows are committed per wave.
 	// Zero defaults to DefaultMaxInsertOnlyMergeWindowsPerCommit.
@@ -563,8 +658,8 @@ type BackgroundColumnCompactionConfig struct {
 	// ReadIntegrity controls asset read validation during compaction.
 	ReadIntegrity ColumnAssetReadIntegrity
 	// TypedColumnCompression optionally overrides the L1 target compression.
-	// When empty and the collection uses ColumnStoreTieredCompression, defaults
-	// to ColumnStoreTypedColumnCompressionZSTD.
+	// When empty and the collection uses TypedColumnTieredCompression, defaults
+	// to TypedColumnCompressionZSTD.
 	TypedColumnCompression ColumnStoreTypedColumnCompression
 	// DisableEagerGC disables automatic eager ColumnAssetGC after each
 	// compaction cycle. Default false (eager GC enabled).
@@ -624,8 +719,8 @@ type BackgroundColumnCompactionController struct {
 }
 
 // StartBackgroundColumnCompaction launches a clean, cancellable background
-// worker that monitors uncompacted L0 column parts, merges them into L1 parts
-// (recompressing MinLZ -> ZSTD under TieredMinLZToZSTD) once count >=
+// worker that monitors uncompacted L0 typed-column parts, merges them into L1
+// parts (recompressing MinLZ -> ZSTD under TieredMinLZToZSTD) once count >=
 // L0CompactThresholdParts, and immediately runs eager ColumnAssetGC to reclaim
 // superseded .tca segments once unpinned by active snapshots.
 func (c *Collection) StartBackgroundColumnCompaction(
@@ -640,13 +735,17 @@ func (c *Collection) StartBackgroundColumnCompaction(
 	}
 	meta := c.currentMeta()
 	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
-		return nil, errors.New("collections: background column compaction requires enabled column_store")
+		return nil, errors.New("collections: background column compaction requires enabled typed storage")
 	}
 	if cfg.L0CompactThresholdParts <= 0 {
 		cfg.L0CompactThresholdParts = DefaultL0CompactThresholdParts
 	}
 	if cfg.TargetMergedPartRows <= 0 {
 		cfg.TargetMergedPartRows = DefaultTargetMergedPartRows
+		if meta.Options.ColumnStore.L0Buffer != nil && meta.Options.ColumnStore.L0Buffer.Enabled &&
+			meta.Options.ColumnStore.L0Buffer.WriteBufferRows > cfg.TargetMergedPartRows {
+			cfg.TargetMergedPartRows = meta.Options.ColumnStore.L0Buffer.WriteBufferRows
+		}
 	}
 	if cfg.MaxWindowsPerCommit <= 0 {
 		cfg.MaxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit
@@ -654,8 +753,8 @@ func (c *Collection) StartBackgroundColumnCompaction(
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultBackgroundColumnCompactionPollInterval
 	}
-	if cfg.TypedColumnCompression == "" && meta.Options.ColumnStore.CompressionPolicy == ColumnStoreTieredCompression {
-		cfg.TypedColumnCompression = ColumnStoreTypedColumnCompressionZSTD
+	if cfg.TypedColumnCompression == "" && meta.Options.ColumnStore.CompressionPolicy == TypedColumnTieredCompression {
+		cfg.TypedColumnCompression = TypedColumnCompressionZSTD
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -671,7 +770,7 @@ func (c *Collection) StartBackgroundColumnCompaction(
 		doneCh:     make(chan struct{}),
 		running:    true,
 	}
-	if prev, loaded := columnStoreBgWorkers.Swap(c, ctrl); loaded && prev != nil {
+	if prev, loaded := typedColumnBgWorkers.Swap(c, ctrl); loaded && prev != nil {
 		prev.(*BackgroundColumnCompactionController).Stop()
 	}
 	ctrl.unregisterClose = c.db.RegisterCloseHookBefore(func() error {
@@ -706,7 +805,7 @@ func (ctrl *BackgroundColumnCompactionController) Stop() {
 		if ctrl.unregisterClose != nil {
 			ctrl.unregisterClose()
 		}
-		columnStoreBgWorkers.CompareAndDelete(ctrl.collection, ctrl)
+		typedColumnBgWorkers.CompareAndDelete(ctrl.collection, ctrl)
 	})
 }
 
@@ -761,7 +860,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 		return
 	}
 
-	uncompacted, hasMutations, err := c.countUncompactedL0Generations(ctrl.ctx, ctrl.cfg.TargetMergedPartRows, ctrl.cfg.TypedColumnCompression)
+	uncompacted, maxUncompactedRows, hasMutations, err := c.countUncompactedL0Generations(ctrl.ctx, ctrl.cfg.TargetMergedPartRows, ctrl.cfg.TypedColumnCompression)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
 			return
@@ -784,10 +883,14 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 	}
 
 	if shouldCompact {
+		effectiveTargetRows := ctrl.cfg.TargetMergedPartRows
+		if maxUncompactedRows > effectiveTargetRows {
+			effectiveTargetRows = maxUncompactedRows
+		}
 		compactStats, err := c.ColumnStoreCompact(ctrl.ctx, ColumnStoreCompactOptions{
 			ReadIntegrity:          ctrl.cfg.ReadIntegrity,
 			MergeInsertOnlyParts:   true,
-			TargetMergedPartRows:   ctrl.cfg.TargetMergedPartRows,
+			TargetMergedPartRows:   effectiveTargetRows,
 			MaxWindowsPerCommit:    ctrl.cfg.MaxWindowsPerCommit,
 			TypedColumnCompression: ctrl.cfg.TypedColumnCompression,
 		})
@@ -796,7 +899,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 				return
 			}
 			cycle.Err = err
-			ctrl.recordCycle(cycle, nil)
+			ctrl.recordCycle(cycle)
 			return
 		}
 		cycle.CompactStats = compactStats
@@ -817,7 +920,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 		}
 	}
 
-	ctrl.recordCycle(cycle, nil)
+	ctrl.recordCycle(cycle)
 	if ctrl.cfg.OnCycleComplete != nil {
 		ctrl.cfg.OnCycleComplete(cycle)
 	}
@@ -883,7 +986,7 @@ func (ctrl *BackgroundColumnCompactionController) replacePendingSupersededRefs(a
 	ctrl.pendingSupersededRefs = next
 }
 
-func (ctrl *BackgroundColumnCompactionController) recordCycle(cycle BackgroundColumnCompactionCycleStats, _ []ColumnAssetRef) {
+func (ctrl *BackgroundColumnCompactionController) recordCycle(cycle BackgroundColumnCompactionCycleStats) {
 	ctrl.mu.Lock()
 	ctrl.cycles++
 	if cycle.CompactStats.Compacted {
@@ -901,16 +1004,16 @@ func (ctrl *BackgroundColumnCompactionController) recordCycle(cycle BackgroundCo
 	ctrl.mu.Unlock()
 }
 
-func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRows int, targetCodec ColumnStoreTypedColumnCompression) (int, bool, error) {
+func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRows int, targetCodec ColumnStoreTypedColumnCompression) (int, int, bool, error) {
 	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
 	if closeState != nil {
 		defer closeState()
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	if state.cfg.PhysicalMutationParts > 0 {
-		return 0, true, nil
+		return 0, 0, true, nil
 	}
 	if targetRows <= 0 {
 		targetRows = DefaultTargetMergedPartRows
@@ -918,7 +1021,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 	var wantComp typedcolumn.Compression
 	checkCodec := false
 	if targetCodec != "" && columnStoreHasTypedColumnPartOwners(state.cfg) {
-		if targetCodec == ColumnStoreTypedColumnCompressionZSTD {
+		if targetCodec == TypedColumnCompressionZSTD {
 			wantComp = typedcolumn.CompressionZSTD
 			checkCodec = true
 		} else if parsed, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {
@@ -935,10 +1038,10 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 		}
 		part, err := decodeColumnManifestPartRecord(rec.value)
 		if err != nil {
-			return 0, false, err
+			return 0, 0, false, err
 		}
 		if part.PartRole == ColumnManifestPartRoleTombstone || part.PartRole == ColumnManifestPartRoleDelta {
-			return 0, true, nil
+			return 0, 0, true, nil
 		}
 		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage {
 			genRows[part.AssetRef.Generation] += part.Rows
@@ -956,12 +1059,16 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 	}()
 
 	uncompacted := 0
+	maxUncompactedRows := 0
 	for gen, rows := range genRows {
 		if rows <= 0 {
 			continue
 		}
 		if rows < targetRows {
 			uncompacted++
+			if rows > maxUncompactedRows {
+				maxUncompactedRows = rows
+			}
 			continue
 		}
 		if checkCodec {
@@ -972,21 +1079,24 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 			if !readCacheOpen {
 				readCache, err = newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
 				if err != nil {
-					return 0, false, err
+					return 0, 0, false, err
 				}
 				readCache.operationLocal = c.nativeOperationLocalReads
 				readCacheOpen = true
 			}
 			needsRecomp, err := typedColumnPartNeedsCodecRecompress(&readCache, ref, wantComp)
 			if err != nil {
-				return 0, false, err
+				return 0, 0, false, err
 			}
 			if needsRecomp {
 				uncompacted++
+				if rows > maxUncompactedRows {
+					maxUncompactedRows = rows
+				}
 			}
 		}
 	}
-	return uncompacted, false, nil
+	return uncompacted, maxUncompactedRows, false, nil
 }
 
 func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, want typedcolumn.Compression) (bool, error) {

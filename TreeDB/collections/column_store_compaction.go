@@ -232,8 +232,8 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
 
-	if opts.TypedColumnCompression == "" && state.cfg.CompressionPolicy == ColumnStoreTieredCompression {
-		opts.TypedColumnCompression = ColumnStoreTypedColumnCompressionZSTD
+	if opts.TypedColumnCompression == "" && state.cfg.CompressionPolicy == TypedColumnTieredCompression {
+		opts.TypedColumnCompression = TypedColumnCompressionZSTD
 	}
 
 	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {

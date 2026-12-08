@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -45,7 +46,7 @@ func tieredCompactCreateCollection(t *testing.T, mgr *CollectionManager, name st
 	return col
 }
 
-func tieredCompactColumnStoreConfig(l0Buf *ColumnStoreL0BufferConfig) *ColumnStoreConfig {
+func tieredCompactTypedStorageConfig(l0Buf *TypedColumnL0BufferConfig) *ColumnStoreConfig {
 	return &ColumnStoreConfig{
 		Enabled:               true,
 		CompressionPolicy:     TieredMinLZToZSTD,
@@ -116,13 +117,13 @@ func tieredCompactMakeBatch(startIdx, count int) ([][]byte, [][]byte) {
 }
 
 func TestTieredCompactConfigNormalizationAndValidation(t *testing.T) {
-	cfg := tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{Enabled: true})
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{Enabled: true})
 	norm, err := normalizeColumnStoreConfig("events", cfg)
 	if err != nil {
 		t.Fatalf("normalizeColumnStoreConfig: %v", err)
 	}
-	if norm.CompressionPolicy != ColumnStoreTieredCompression {
-		t.Fatalf("CompressionPolicy=%q want %q", norm.CompressionPolicy, ColumnStoreTieredCompression)
+	if norm.CompressionPolicy != TypedColumnTieredCompression {
+		t.Fatalf("CompressionPolicy=%q want %q", norm.CompressionPolicy, TypedColumnTieredCompression)
 	}
 	if norm.TypedColumnCompression != TypedColumnCompressionMinLZ {
 		t.Fatalf("TypedColumnCompression=%q want %q", norm.TypedColumnCompression, TypedColumnCompressionMinLZ)
@@ -130,7 +131,7 @@ func TestTieredCompactConfigNormalizationAndValidation(t *testing.T) {
 	if norm.L0Buffer == nil || !norm.L0Buffer.Enabled {
 		t.Fatalf("expected enabled L0Buffer, got %+v", norm.L0Buffer)
 	}
-	if norm.L0Buffer.WriteBufferRows != DefaultColumnStoreWriteBufferRows || norm.L0Buffer.WriteBufferBytes != DefaultColumnStoreWriteBufferBytes {
+	if norm.L0Buffer.WriteBufferRows != DefaultTypedColumnWriteBufferRows || norm.L0Buffer.WriteBufferBytes != DefaultTypedColumnWriteBufferBytes {
 		t.Fatalf("unexpected L0Buffer defaults: %+v", norm.L0Buffer)
 	}
 	wantAggs := []string{"auto_count_by_kind", "auto_count_by_service"}
@@ -153,18 +154,18 @@ func TestTieredCompactConfigNormalizationAndValidation(t *testing.T) {
 	}
 
 	// Invalid CompressionPolicy must fail closed.
-	badPolicy := tieredCompactColumnStoreConfig(nil)
+	badPolicy := tieredCompactTypedStorageConfig(nil)
 	badPolicy.CompressionPolicy = "invalid_policy"
 	if _, err := normalizeColumnStoreConfig("events", badPolicy); err == nil {
 		t.Fatal("expected invalid CompressionPolicy to fail normalization")
 	}
 
 	// Negative L0Buffer thresholds must fail closed.
-	badRows := tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{WriteBufferRows: -1})
+	badRows := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{WriteBufferRows: -1})
 	if _, err := normalizeColumnStoreConfig("events", badRows); err == nil {
 		t.Fatal("expected negative WriteBufferRows to fail normalization")
 	}
-	badBytes := tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{WriteBufferBytes: -1})
+	badBytes := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{WriteBufferBytes: -1})
 	if _, err := normalizeColumnStoreConfig("events", badBytes); err == nil {
 		t.Fatal("expected negative WriteBufferBytes to fail normalization")
 	}
@@ -181,7 +182,7 @@ func TestTieredCompactMinLZL0ToZSTDL1CodecAndSizeReduction(t *testing.T) {
 		}
 	}()
 
-	col := tieredCompactCreateCollection(t, mgr, "tiered_events", tieredCompactColumnStoreConfig(nil))
+	col := tieredCompactCreateCollection(t, mgr, "tiered_events", tieredCompactTypedStorageConfig(nil))
 
 	// Insert 6 L0 batches (200 rows each = 1200 rows total).
 	const batchCount = 6
@@ -209,7 +210,7 @@ func TestTieredCompactMinLZL0ToZSTDL1CodecAndSizeReduction(t *testing.T) {
 	}
 
 	// Verify hot L0 parts are sealed on disk with MinLZ.
-	l0Parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	l0Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
 	if err != nil {
 		t.Fatalf("InspectColumnStorePartMetadata(L0): %v", err)
 	}
@@ -247,7 +248,7 @@ func TestTieredCompactMinLZL0ToZSTDL1CodecAndSizeReduction(t *testing.T) {
 
 	// Verify compacted L1 part on disk: ZSTD codec, measurable size reduction,
 	// full HasMinMax zone maps, and persisted auto_aggregate_metadata summaries.
-	l1Parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	l1Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
 	if err != nil {
 		t.Fatalf("InspectColumnStorePartMetadata(L1): %v", err)
 	}
@@ -295,7 +296,7 @@ func TestTieredCompactMinLZL0ToZSTDL1CodecAndSizeReduction(t *testing.T) {
 		t.Fatalf("OpenCollection after reopen: %v", err)
 	}
 
-	reopenedParts, err := reopenedCol.InspectColumnStorePartMetadata(context.Background())
+	reopenedParts, err := reopenedCol.InspectTypedColumnPartMetadata(context.Background())
 	if err != nil {
 		t.Fatalf("InspectColumnStorePartMetadata after reopen: %v", err)
 	}
@@ -366,7 +367,7 @@ func TestL0BufferMultiBatchFlushCheckpointCloseAndReopenDurability(t *testing.T)
 		}
 	}()
 
-	col := tieredCompactCreateCollection(t, mgr, "buffered_events", tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{
+	col := tieredCompactCreateCollection(t, mgr, "buffered_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
 		Enabled:          true,
 		WriteBufferRows:  20,
 		WriteBufferBytes: 1 << 20,
@@ -402,7 +403,7 @@ func TestL0BufferMultiBatchFlushCheckpointCloseAndReopenDurability(t *testing.T)
 	}
 
 	// Verify 5 small batches coalesced into 1 single L0 part on disk!
-	parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
 	if err != nil {
 		t.Fatalf("InspectColumnStorePartMetadata after threshold flush: %v", err)
 	}
@@ -489,7 +490,7 @@ func TestTieredCompactBackgroundL0ToL1AndEagerGCConcurrentReads(t *testing.T) {
 		}
 	}()
 
-	col := tieredCompactCreateCollection(t, mgr, "bg_tiered_events", tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{
+	col := tieredCompactCreateCollection(t, mgr, "bg_tiered_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
 		Enabled:          true,
 		WriteBufferRows:  10,
 		WriteBufferBytes: 1 << 20,
@@ -630,7 +631,7 @@ func TestTieredCompactBackgroundL0ToL1AndEagerGCConcurrentReads(t *testing.T) {
 	}
 
 	// Verify compacted L1 parts use ZSTD and have full HasMinMax metadata.
-	parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
 	if err != nil {
 		t.Fatalf("InspectColumnStorePartMetadata: %v", err)
 	}
@@ -677,6 +678,139 @@ func TestTieredCompactBackgroundL0ToL1AndEagerGCConcurrentReads(t *testing.T) {
 		doc, err := reopenedCol.Get(id)
 		if err != nil || len(doc) == 0 {
 			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), err)
+		}
+	}
+}
+
+func TestL0BufferRejectsWritesAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() { _ = d.Close() }()
+
+	col := tieredCompactCreateCollection(t, mgr, "closed_buf_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	ids1, docs1 := tieredCompactMakeBatch(1, 3)
+	if res, err := col.InsertBatchColumnarBuffered(ids1, docs1); err != nil || res.Flushed {
+		t.Fatalf("initial InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+
+	// Writes after Close must fail closed with ErrClosed and never strand rows.
+	ids2, docs2 := tieredCompactMakeBatch(10, 2)
+	if _, err := col.InsertBatchColumnarBuffered(ids2, docs2); !errors.Is(err, backenddb.ErrClosed) {
+		t.Fatalf("InsertBatchColumnarBuffered after Close err=%v want ErrClosed", err)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows after rejected post-Close write=%d want 0", got)
+	}
+}
+
+func TestL0BufferRejectedBatchDoesNotPoisonValidBufferedRows(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "poison_buf_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  6,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	// Buffer valid batch A (4 rows < threshold 6).
+	idsA, docsA := tieredCompactMakeBatch(1, 4)
+	if res, err := col.InsertBatchColumnarBuffered(idsA, docsA); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered(A): res=%+v err=%v", res, err)
+	}
+
+	// Buffer invalid batch B (malformed JSON, 2 rows -> triggers threshold 6).
+	badIDs := [][]byte{[]byte("bad-1"), []byte("bad-2")}
+	badDocs := [][]byte{[]byte("{not-json"), []byte("{also-bad")}
+	flushRes, err := col.InsertBatchColumnarBuffered(badIDs, badDocs)
+	if err == nil {
+		t.Fatal("expected invalid batch B to return error on flush")
+	}
+	if !flushRes.Flushed || flushRes.FlushedRows != 4 {
+		t.Fatalf("expected valid batch A (4 rows) to commit despite invalid batch B, got %+v", flushRes)
+	}
+	// Buffer must be empty (invalid batch B must not poison subsequent operations).
+	if got := col.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows=%d want 0 after rejected batch", got)
+	}
+	for _, id := range idsA {
+		doc, getErr := col.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("valid row %s missing after partial flush: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after rejected batch failed: %v", err)
+	}
+}
+
+func TestTieredCompactBackgroundRecompressesPartLargerThanTargetRows(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "oversized_l0_events", tieredCompactTypedStorageConfig(nil))
+
+	// Seal 1 MinLZ L0 part with 60 rows, exceeding TargetMergedPartRows=20.
+	ids, docs := tieredCompactMakeBatch(1, 60)
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	l0Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil || len(l0Parts) != 1 {
+		t.Fatalf("InspectTypedColumnPartMetadata(L0): parts=%+v err=%v", l0Parts, err)
+	}
+	for colName, codec := range l0Parts[0].ColumnCodecs {
+		if codec != typedcolumn.CompressionMinLZ {
+			t.Fatalf("L0 column %q codec=%v want MinLZ", colName, codec)
+		}
+	}
+
+	ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts: 1,
+		TargetMergedPartRows:    20, // smaller than the 60-row L0 part
+		PollInterval:            15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+	}
+	defer ctrl.Stop()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		ctrl.Trigger()
+		if ctrl.Stats().CompactionsPerformed >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ctrl.Stop()
+
+	if st := ctrl.Stats(); st.CompactionsPerformed == 0 {
+		t.Fatalf("expected background compaction to recompress oversized MinLZ L0 part, got %+v", st)
+	}
+	l1Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil || len(l1Parts) != 1 {
+		t.Fatalf("InspectTypedColumnPartMetadata(L1): parts=%+v err=%v", l1Parts, err)
+	}
+	for colName, codec := range l1Parts[0].ColumnCodecs {
+		if codec != typedcolumn.CompressionZSTD {
+			t.Fatalf("L1 column %q codec=%v want ZSTD after background recompression", colName, codec)
 		}
 	}
 }

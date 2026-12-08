@@ -5517,3 +5517,21 @@ Chromium CRUD and range ordering, an exclusive mount, checkpoint and clean
 reopen, and acknowledged command-WAL writes surviving forced Worker termination.
 The browser scope does not change the native verification matrix or establish
 power-loss guarantees for OPFS.
+
+### Typed-Column Tiered Compression, Opt-In L0 Write Buffer, and Background L0-to-L1 Compaction (#6958)
+
+- `TreeDB/collections/column_store_tiered_compact_test.go`
+  (`TestTieredCompactConfigNormalizationAndValidation`,
+  `TestTieredCompactMinLZL0ToZSTDL1CodecAndSizeReduction`,
+  `TestL0BufferMultiBatchFlushCheckpointCloseAndReopenDurability`,
+  `TestTieredCompactBackgroundL0ToL1AndEagerGCConcurrentReads`,
+  `TestL0BufferRejectsWritesAfterClose`,
+  `TestL0BufferRejectedBatchDoesNotPoisonValidBufferedRows`,
+  `TestTieredCompactBackgroundRecompressesPartLargerThanTargetRows`):
+  verifies `TieredMinLZToZSTD` hot L0 MinLZ to compacted L1 ZSTD codec and size
+  reduction, `HasMinMax` zone-map and `auto_aggregate_metadata` persistence
+  across reopen without rebuild, opt-in L0 write buffer threshold/snapshot/
+  checkpoint/close/reopen durability, post-close write rejection, non-poisoning
+  batch failure isolation, oversized MinLZ part background recompression, and
+  concurrent reads + snapshot pins during background L0-to-L1 compaction and
+  eager `ColumnAssetGC`.
