@@ -5078,6 +5078,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
+		if quant, arrArg, ok := isQuantifiedArrayFunc(n.Right); ok {
+			arrExpr, err := lowerExprForMem(arrArg, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
+		}
 		r, err := lowerExprForMem(n.Right, tbl, params)
 		if err != nil {
 			return nil, err

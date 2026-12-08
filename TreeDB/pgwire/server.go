@@ -2580,6 +2580,11 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, &PGError{Code: SQLStateSyntaxError, Message: "SHOW requires a parameter name"}
 		}
 		param := strings.ToLower(unquoteToken(fields[1]))
+		if len(fields) == 4 && strings.EqualFold(fields[1], "TRANSACTION") && strings.EqualFold(fields[2], "ISOLATION") && strings.EqualFold(fields[3], "LEVEL") {
+			param = "transaction_isolation"
+		} else if len(fields) == 3 && strings.EqualFold(fields[1], "TIME") && strings.EqualFold(fields[2], "ZONE") {
+			param = "timezone"
+		}
 		val, ok := c.lookupSessionParam(param)
 		if !ok {
 			return true, &PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("unrecognized configuration parameter %q", param)}

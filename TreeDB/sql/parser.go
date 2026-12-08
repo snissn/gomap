@@ -1382,7 +1382,7 @@ func (p *parser) parseLimitOffsetClauses() (limit Expr, offset Expr, err error) 
 				return nil, nil, fmt.Errorf("%w: duplicate LIMIT clause at offset %d", ErrSyntax, p.cur.Pos)
 			}
 			p.advance()
-			e, err := p.parsePrimary()
+			e, err := p.parsePostfixCast()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1392,7 +1392,7 @@ func (p *parser) parseLimitOffsetClauses() (limit Expr, offset Expr, err error) 
 				return nil, nil, fmt.Errorf("%w: duplicate OFFSET clause at offset %d", ErrSyntax, p.cur.Pos)
 			}
 			p.advance()
-			e, err := p.parsePrimary()
+			e, err := p.parsePostfixCast()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2693,7 +2693,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if p.peekToken().Kind == TokLParen {
 			return p.parseExists(false)
 		}
-		return p.parseIdentPath()
+		id, err := p.parseIdentPath()
+		if err != nil {
+			return nil, err
+		}
+		if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
+			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+		}
+		return id, nil
 
 	case TokLParen:
 		p.advance()
@@ -2749,7 +2756,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 				return &FuncExpr{Name: name}, nil
 			}
 		}
-		return p.parseIdentPath()
+		id, err := p.parseIdentPath()
+		if err != nil {
+			return nil, err
+		}
+		if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
+			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+		}
+		return id, nil
 
 	case TokLeft, TokRight:
 		if p.peekToken().Kind == TokLParen {
@@ -2762,7 +2776,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 			if p.peekToken().Kind == TokLParen {
 				return p.parseFuncCall()
 			}
-			return p.parseIdentPath()
+			id, err := p.parseIdentPath()
+			if err != nil {
+				return nil, err
+			}
+			if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
+				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+			}
+			return id, nil
 		}
 		return nil, fmt.Errorf("%w: unexpected token %q in expression at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
@@ -2829,6 +2850,10 @@ func (p *parser) parseIdentPath() (*IdentExpr, error) {
 func (p *parser) parseFuncCall() (Expr, error) {
 	name := strings.ToUpper(p.cur.Raw)
 	p.advance()
+	return p.parseFuncCallWithName(name)
+}
+
+func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
 	}
