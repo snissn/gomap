@@ -366,6 +366,12 @@ func (p *parser) parseStatement() (Stmt, error) {
 			stmt, err = p.parseTableShorthand()
 		} else if p.isIdentWord("REINDEX") {
 			stmt, err = p.parseReindex()
+		} else if p.isIdentWord("PREPARE") {
+			stmt, err = p.parsePrepare()
+		} else if p.isIdentWord("EXECUTE") {
+			stmt, err = p.parseExecute()
+		} else if p.isIdentWord("DEALLOCATE") {
+			stmt, err = p.parseDeallocate()
 		} else {
 			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
