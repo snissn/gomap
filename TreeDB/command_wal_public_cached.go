@@ -1702,7 +1702,7 @@ func (b *commandWALPublicBatch) submitCOWWrite(commandSync bool) error {
 	b.cowState.commandSync = commandSync
 	if commandSync {
 		b.db.commandWALGroupCommit.durableIntents.Add(1)
-		defer b.db.commandWALGroupCommit.durableIntents.Add(-1)
+		defer b.db.commandWALGroupCommit.releaseDurableIntent()
 	}
 	returned := false
 	defer func() {
@@ -1831,7 +1831,7 @@ func (tdb *DB) PrepareNativeCommandWAL(bytes int, durable bool) (db.NativeComman
 func (c *nativePublicCommandWALCompletion) withdrawIntent() {
 	if c.announced {
 		c.announced = false
-		c.db.commandWALGroupCommit.durableIntents.Add(-1)
+		c.db.commandWALGroupCommit.releaseDurableIntent()
 	}
 }
 func (c *nativePublicCommandWALCompletion) ReleaseNativeCommandWAL() {
