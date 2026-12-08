@@ -381,6 +381,8 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	}
 	retireDomainsForName(from, fromCoord, fromDomains)
 	retireDomainsForName(to, toCoord, toDomains)
+	detachedFromBuf := m.detachColumnarBufferForDrop(from)
+	detachedToBuf := m.detachColumnarBufferForDrop(to)
 
 	// Unlock schemaMu before stopping update combiners so any worker waiting on
 	// lockCollectionSchemaRead unblocks cleanly without deadlocking.
@@ -391,6 +393,8 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	for _, domain := range toDomains {
 		domain.stopUpdateCombiner()
 	}
+	m.finishRetireColumnarBufferForDrop(from, detachedFromBuf)
+	m.finishRetireColumnarBufferForDrop(to, detachedToBuf)
 	return nil
 }
 

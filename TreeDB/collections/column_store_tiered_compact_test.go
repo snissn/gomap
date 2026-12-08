@@ -1205,6 +1205,132 @@ func TestL0BufferTransientCloseFlushFailureRemainsDrainable(t *testing.T) {
 	}
 }
 
+func TestL0BufferTransientCloseFlushDrainsDirectlyOnCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() { _ = d.Close() }()
+
+	col := tieredCompactCreateCollection(t, mgr, "transient_close_ckpt_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	ids, docs := tieredCompactMakeBatch(1, 4)
+	if res, err := col.InsertBatchColumnarBuffered(ids, docs); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	// Inject a one-shot transient flush error during mgr.Close().
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	restore := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		if failOnce.CompareAndSwap(true, false) {
+			return errors.New("injected transient close flush failure")
+		}
+		return nil
+	})
+	defer restore()
+
+	if err := mgr.Close(); err == nil {
+		t.Fatal("expected mgr.Close() to return injected transient flush error")
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 4 {
+		t.Fatalf("BufferedRows after transient Close failure=%d want 4", got)
+	}
+
+	// Call DB.Checkpoint() directly WITHOUT opening any sibling handle or calling
+	// FlushColumnarBuffer explicitly: PendingDrain must open a live unrestricted
+	// handle on state.db and drain all 4 retained rows durably!
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("d.Checkpoint() direct drain after transient Close failure: %v", err)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows after direct Checkpoint drain=%d want 0", got)
+	}
+	_ = d.Close()
+
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("transient_close_ckpt_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for _, id := range ids {
+		doc, getErr := reopenedCol.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after direct Checkpoint drain + reopen: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+}
+
+func TestL0BufferRenameDropTargetRetiresBufferedDestination(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	// Source is an ordinary collection (typed-column sources reject RenameCollection),
+	// while destination is a buffered typed-column collection overwritten via dropTarget=true.
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rename_src_events"}); err != nil {
+		t.Fatalf("CreateCollection(rename_src_events): %v", err)
+	}
+	srcCol, err := mgr.OpenCollection("rename_src_events")
+	if err != nil {
+		t.Fatalf("OpenCollection(rename_src_events): %v", err)
+	}
+	dstCol := tieredCompactCreateCollection(t, mgr, "rename_dst_events", cfg)
+
+	// Commit rows in srcCol and buffer unsealed rows in dstCol.
+	srcIDs, srcDocs := tieredCompactMakeBatch(1, 3)
+	if _, err := srcCol.InsertBatch(srcIDs, srcDocs); err != nil {
+		t.Fatalf("srcCol InsertBatch: %v", err)
+	}
+	dstIDs, dstDocs := tieredCompactMakeBatch(100, 4)
+	if res, err := dstCol.InsertBatchColumnarBuffered(dstIDs, dstDocs); err != nil || res.Flushed {
+		t.Fatalf("dstCol InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+	if got := dstCol.ColumnarBufferStats().BufferedRows; got != 4 {
+		t.Fatalf("dstCol BufferedRows before rename=%d want 4", got)
+	}
+
+	// Rename src -> dst with dropTarget=true: must detach & retire dst's stale
+	// L0 buffer so Checkpoint() succeeds and old dst rows are not resurrected.
+	if err := mgr.RenameCollection("rename_src_events", "rename_dst_events", true); err != nil {
+		t.Fatalf("RenameCollection(dropTarget=true): %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("d.Checkpoint() after RenameCollection(dropTarget=true): %v", err)
+	}
+
+	renamedCol, err := mgr.OpenCollection("rename_dst_events")
+	if err != nil {
+		t.Fatalf("OpenCollection(rename_dst_events): %v", err)
+	}
+	if got := renamedCol.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("renamedCol BufferedRows=%d want 0", got)
+	}
+	for _, id := range srcIDs {
+		doc, getErr := renamedCol.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("renamedCol Get(%s) missing: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+	if doc, getErr := renamedCol.Get(dstIDs[0]); getErr == nil && len(doc) > 0 {
+		t.Fatalf("overwritten destination buffered row %s was resurrected", dstIDs[0])
+	}
+}
+
 func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)

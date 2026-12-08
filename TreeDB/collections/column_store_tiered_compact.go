@@ -256,6 +256,8 @@ type bufferedColumnarBatch struct {
 }
 
 type typedColumnL0BufferState struct {
+	db         *backenddb.DB
+	name       string
 	collection *Collection
 
 	mu              sync.Mutex
@@ -332,12 +334,25 @@ func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0Buffe
 		// existing buffer so concurrent first inserts cannot return success
 		// before checkpoint/close barriers are registered.
 		state.ensureHooks()
+		// Keep state.collection pointing at a live unrestricted handle if the
+		// previously recorded handle belongs to a closing manager.
+		if c != nil && !c.RLSEnabled() && (c.manager == nil || !c.manager.isClosing()) {
+			state.mu.Lock()
+			if state.collection == nil || (state.collection.manager != nil && state.collection.manager.isClosing()) {
+				state.collection = c
+			}
+			state.mu.Unlock()
+		}
 		return state
 	}
 	if !create {
 		return nil
 	}
-	created := &typedColumnL0BufferState{collection: c}
+	created := &typedColumnL0BufferState{
+		db:         key.db,
+		name:       key.name,
+		collection: c,
+	}
 	actual, _ := typedColumnL0Buffers.LoadOrStore(key, created)
 	state := actual.(*typedColumnL0BufferState)
 	state.ensureHooks()
@@ -360,7 +375,13 @@ func (s *typedColumnL0BufferState) ensureHooks() {
 			}
 			return &commandwalbarrier.PendingDrain{
 				Drain: func() error {
-					_, err := s.collection.FlushColumnarBuffer()
+					s.mu.Lock()
+					col := s.collection
+					s.mu.Unlock()
+					if col == nil {
+						return nil
+					}
+					_, err := col.FlushColumnarBuffer()
 					return err
 				},
 			}
@@ -385,12 +406,13 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	s.mu.Lock()
 	alreadyClosed := s.closed.Swap(true)
 	hasPending := s.bufferedRows > 0
+	col := s.collection
 	s.mu.Unlock()
 	if alreadyClosed && !hasPending {
 		s.flushMu.Unlock()
 		return nil
 	}
-	_, flushErr := s.collection.flushColumnarBufferLocked(s)
+	_, cleanup, flushErr := col.flushColumnarBufferLocked(s)
 	remaining := s.pendingRows.Load()
 	if remaining > 0 {
 		// Reopen buffer state for a live sibling handle on the same DB while
@@ -400,6 +422,9 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 		s.mu.Unlock()
 	}
 	s.flushMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 
 	// If a transient flush error left acknowledged rows requeued, keep the
 	// buffer registered and its checkpoint/close hooks active so a subsequent
@@ -644,19 +669,24 @@ func (c *Collection) FlushColumnarBuffer() (TypedColumnL0BufferFlushStats, error
 		return TypedColumnL0BufferFlushStats{}, nil
 	}
 	state.flushMu.Lock()
-	defer state.flushMu.Unlock()
-	return c.flushColumnarBufferLocked(state)
+	res, cleanup, err := c.flushColumnarBufferLocked(state)
+	state.flushMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
+	return res, err
 }
 
-func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, error) {
+func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) (TypedColumnL0BufferFlushStats, func(), error) {
 	state.mu.Lock()
 	if len(state.batches) == 0 {
 		state.mu.Unlock()
-		return TypedColumnL0BufferFlushStats{}, nil
+		return TypedColumnL0BufferFlushStats{}, nil, nil
 	}
 	batches := state.batches
 	totalRows := state.bufferedRows
 	totalBytes := state.bufferedBytes
+	flusher := state.collection
 	state.batches = nil
 	state.bufferedRows = 0
 	state.bufferedBytes = 0
@@ -675,8 +705,27 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		allDocs = append(allDocs, b.docs...)
 	}
 
-	flusher := state.collection
-	if flusher == nil || (flusher.manager != nil && flusher.manager.isClosing() && c != nil && !c.RLSEnabled() && (c.manager == nil || !c.manager.isClosing())) {
+	var closeTempMgr func()
+	if flusher == nil || (flusher.manager != nil && flusher.manager.isClosing()) {
+		if c != nil && !c.RLSEnabled() && (c.manager == nil || !c.manager.isClosing()) {
+			flusher = c
+		} else if state.db != nil && !state.db.IsClosing() && state.name != "" {
+			// Open a hook-free temporary unrestricted manager on state.db so
+			// DB.Checkpoint() can always drain retained rows even after the
+			// submitting manager closed following a transient flush failure.
+			tempMgr := newCollectionManager(state.db, collectionManagerOptions{
+				registerBackendHooks:    false,
+				skipChangeStreamRestore: true,
+			})
+			if tempCol, openErr := tempMgr.OpenCollection(state.name); openErr == nil {
+				flusher = tempCol
+				closeTempMgr = func() { _ = tempMgr.Close() }
+			} else {
+				_ = tempMgr.Close()
+			}
+		}
+	}
+	if flusher == nil {
 		flusher = c
 	}
 	var insertedIDs [][]byte
@@ -696,7 +745,7 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 			FlushedRows:  totalRows,
 			FlushedBytes: totalBytes,
 			InsertedIDs:  insertedIDs,
-		}, nil
+		}, closeTempMgr, nil
 	}
 
 	// Distinguish permanent batch validation/conflict rejections from transient
@@ -707,7 +756,7 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		if !isPermanentColumnarBatchError(err) {
 			requeueColumnarBatches(state, batches)
 		}
-		return TypedColumnL0BufferFlushStats{}, err
+		return TypedColumnL0BufferFlushStats{}, closeTempMgr, err
 	}
 
 	var committedIDs [][]byte
@@ -744,7 +793,7 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		FlushedRows:  committedRows,
 		FlushedBytes: committedBytes,
 		InsertedIDs:  committedIDs,
-	}, errors.Join(batchErrs...)
+	}, closeTempMgr, errors.Join(batchErrs...)
 }
 
 func requeueColumnarBatches(state *typedColumnL0BufferState, retry []bufferedColumnarBatch) {
