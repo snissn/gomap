@@ -453,8 +453,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	if stmt.recursive != nil {
 		return ec.evalRecursiveCTE(stmt, outer)
 	}
+	if stmt.setOp != nil {
+		return ec.evalValuesSetOp(stmt, outer)
+	}
 	if stmt.Values != nil {
-		return ec.evalValuesList(stmt, outer)
+		return ec.evalValuesSource(stmt, outer)
 	}
 
 	// 1. Materialize CTEs sequentially in definition order.
@@ -2873,6 +2876,14 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 		tAliases, tCols := collectInnerScope(sub.recursive.term, mgr, termCTEs)
 		if selectRefsOuter(sub.recursive.term, outer, tAliases, tCols, mgr, termCTEs) {
 			return true
+		}
+	}
+	if sub.setOp != nil {
+		for _, br := range sub.setOp.branches {
+			bAliases, bCols := collectInnerScope(br.rhs, mgr, scopeCTEs)
+			if selectRefsOuter(br.rhs, outer, bAliases, bCols, mgr, scopeCTEs) {
+				return true
+			}
 		}
 	}
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, mgr, scopeCTEs) {
