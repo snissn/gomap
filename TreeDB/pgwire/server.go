@@ -3775,7 +3775,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	case *tdbsql.BinaryExpr:
 		switch x.Op {
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
-			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch, query.OpTextSearchMatch:
 			return OIDBool
 		case query.OpDiv, query.OpPow:
 			return OIDFloat8
@@ -4168,7 +4168,7 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			}
 			return 0
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
-			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch, query.OpTextSearchMatch:
 			return OIDBool
 		default:
 			return 0
@@ -4201,7 +4201,7 @@ func fixedBinaryOperandOID(op query.BinaryOp) uint32 {
 	switch op {
 	case query.OpPow:
 		return OIDFloat8
-	case query.OpConcat, query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
+	case query.OpConcat, query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch, query.OpTextSearchMatch:
 		return OIDText
 	default:
 		return 0
