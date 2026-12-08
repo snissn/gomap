@@ -25,8 +25,9 @@ type remoteHNSWSQ4CacheKey struct {
 }
 
 type remoteHNSWSQ4Asset struct {
-	qdef     QuantizedVectorIndexDefinition
-	prepared *quantizedasset.Prepared
+	qdef         QuantizedVectorIndexDefinition
+	prepared     *quantizedasset.Prepared
+	rotationPlan *vectorops.FWHTRotationPlan
 }
 
 type remoteHNSWSQ4CacheEntry struct {
@@ -183,10 +184,15 @@ func loadRemoteSQ4Asset(
 	if prepared.Rows() != expectedRows {
 		return nil, true, fmt.Errorf("collections: remote sq4 asset %q rows=%d want %d", qdef.Name, prepared.Rows(), expectedRows)
 	}
+	rotPlan, err := vectorops.NewFWHTRotationPlan(def.Dimensions, vectorops.DefaultFWHTRotationSeed)
+	if err != nil {
+		return nil, true, fmt.Errorf("collections: remote sq4 asset %q rotation plan: %w", qdef.Name, err)
+	}
 
 	return &remoteHNSWSQ4Asset{
-		qdef:     qdef,
-		prepared: prepared,
+		qdef:         qdef,
+		prepared:     prepared,
+		rotationPlan: rotPlan,
 	}, true, nil
 }
 
@@ -218,6 +224,17 @@ func prepareRemoteSQ4Scorer(
 		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: remote sq4 %q min payload len=%d want %d", ErrVectorIndexSearchUnavailable, asset.qdef.Name, len(minPayload), prepared.Rows()*4)
 	}
 
+	if asset.rotationPlan == nil {
+		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: remote sq4 %q rotation plan unavailable", ErrVectorIndexSearchUnavailable, asset.qdef.Name)
+	}
+	if len(normalizedQuery) != dims {
+		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: remote sq4 %q query dims=%d want %d", ErrVectorIndexSearchUnavailable, asset.qdef.Name, len(normalizedQuery), dims)
+	}
+	rotatedQuery := make([]float32, dims)
+	if err := asset.rotationPlan.Rotate(rotatedQuery, normalizedQuery); err != nil {
+		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: remote sq4 %q rotate query: %v", ErrVectorIndexSearchUnavailable, asset.qdef.Name, err)
+	}
+
 	var (
 		queryInt8 []int8
 		qScale    float64
@@ -226,7 +243,7 @@ func prepareRemoteSQ4Scorer(
 	if metric != VectorMetricL2 {
 		queryInt8 = make([]int8, dims)
 		var qSumInt int64
-		qScale, qSumInt = vectorops.QuantizeSQ4Int8Query(queryInt8, normalizedQuery)
+		qScale, qSumInt = vectorops.QuantizeSQ4Int8Query(queryInt8, rotatedQuery)
 		qSum = float64(qSumInt)
 	}
 
@@ -250,7 +267,7 @@ func prepareRemoteSQ4Scorer(
 		scales:       scales,
 		minPayload:   minPayload,
 		mins:         mins,
-		query:        normalizedQuery,
+		query:        rotatedQuery,
 		queryInt8:    queryInt8,
 		qScale:       qScale,
 		qSum:         qSum,
