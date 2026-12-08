@@ -1335,14 +1335,15 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if pErr != nil {
 		return nil, pErr
 	}
+	qopts := c.effectiveQueryOpts()
 	if sel.HasExtended || selIsPart || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
-		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+		return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 	}
 	col, colHandle, err := c.connector.acquireCollection(sel.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
-				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+				return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 			}
 		}
 		return nil, err
@@ -1351,14 +1352,13 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if sel.Join != nil {
 		if _, jErr := c.connector.mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.Join.Table); vErr == nil && isView {
-				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+				return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 			}
 		}
 		if postJoinUnnestResolvesToJoin(c.connector.mgr, sel, nil) {
-			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+			return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 		}
 	}
-	qopts := c.effectiveQueryOpts()
 	qopts.OmitRowID = true
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle

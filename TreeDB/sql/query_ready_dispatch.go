@@ -397,9 +397,11 @@ func matchSQLSessionSet(queryStr string) (sqlSessionSettingCmd, bool, error) {
 	// Strip leading "SET" and optional "SESSION" / "LOCAL".
 	afterSet := strings.TrimSpace(rest[len(fields[0]):])
 	upperAfter := strings.ToUpper(afterSet)
+	isLocal := false
 	if strings.HasPrefix(upperAfter, "SESSION ") || strings.HasPrefix(upperAfter, "SESSION\t") {
 		afterSet = strings.TrimSpace(afterSet[len("SESSION"):])
 	} else if strings.HasPrefix(upperAfter, "LOCAL ") || strings.HasPrefix(upperAfter, "LOCAL\t") {
+		isLocal = true
 		afterSet = strings.TrimSpace(afterSet[len("LOCAL"):])
 	}
 
@@ -420,12 +422,18 @@ func matchSQLSessionSet(queryStr string) (sqlSessionSettingCmd, bool, error) {
 	normName := strings.ToLower(strings.Trim(namePart, `"`))
 	switch normName {
 	case "treedb.aggregate_metadata":
+		if isLocal {
+			return sqlSessionSettingCmd{}, true, fmt.Errorf("%w: SET LOCAL %s is not supported", ErrUnsupportedSQL, normName)
+		}
 		mode, err := parseAggMetaMode(valPart)
 		if err != nil {
 			return sqlSessionSettingCmd{}, true, err
 		}
 		return sqlSessionSettingCmd{kind: sqlSessionSettingSetAggMeta, aggMode: mode}, true, nil
 	case "max_memory_bytes", "treedb.max_memory_bytes":
+		if isLocal {
+			return sqlSessionSettingCmd{}, true, fmt.Errorf("%w: SET LOCAL %s is not supported", ErrUnsupportedSQL, normName)
+		}
 		val, err := parseMemoryBytesValue(valPart)
 		if err != nil {
 			return sqlSessionSettingCmd{}, true, err

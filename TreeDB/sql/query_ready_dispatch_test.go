@@ -902,4 +902,48 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("expected context.Canceled on cached QueryReady path, got %v", err)
 		}
 	})
+
+	// 7. SET max_memory_bytes applies uniformly to extended SELECTs (CTEs/subqueries/views).
+	t.Run("ExtendedSelectMaxMemoryEnforced", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		qrdExec(t, conn, `SET max_memory_bytes = 1`)
+		_, err = conn.QueryContext(ctx, `WITH x AS (SELECT COALESCE(data.commit.collection, '') AS event FROM bluesky AS data) SELECT * FROM x`)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on CTE with SET max_memory_bytes=1, got %v", err)
+		}
+	})
+
+	// 8. SET LOCAL is rejected fail-closed with ErrUnsupportedSQL without mutating session settings.
+	t.Run("SetLocalRejectedFailClosed", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, err := conn.ExecContext(ctx, `SET LOCAL treedb.aggregate_metadata = 'off'`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for SET LOCAL treedb.aggregate_metadata, got %v", err)
+		}
+		if _, err := conn.ExecContext(ctx, `SET LOCAL max_memory_bytes = 67108864`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for SET LOCAL max_memory_bytes, got %v", err)
+		}
+		var mode string
+		if err := conn.QueryRowContext(ctx, `SHOW treedb.aggregate_metadata`).Scan(&mode); err != nil {
+			t.Fatalf("SHOW treedb.aggregate_metadata: %v", err)
+		}
+		if mode != "auto" {
+			t.Fatalf("SET LOCAL mutated session treedb.aggregate_metadata to %q, want auto", mode)
+		}
+	})
 }
