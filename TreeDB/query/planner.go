@@ -1823,8 +1823,12 @@ func matchColumnSidecarHourExpr(e *Expr) (path string, ok bool) {
 	if e.Kind == ExprFunc {
 		switch strings.ToUpper(e.FuncName) {
 		case "TOHOUR", "TO_HOUR":
-			if len(e.Args) == 1 {
-				return unwrapColumnSidecarInt64Field(e.Args[0])
+			if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Kind == ExprFunc {
+				fn := strings.ToUpper(e.Args[0].FuncName)
+				if (fn == "FROMUNIXTIMESTAMP64MICRO" || fn == "FROM_UNIX_TIMESTAMP64_MICRO") &&
+					len(e.Args[0].Args) == 1 && e.Args[0].Args[0] != nil && e.Args[0].Args[0].Kind == ExprFieldRef {
+					return e.Args[0].Args[0].Path, true
+				}
 			}
 		case "EXTRACT":
 			if len(e.Args) == 2 && e.Args[0] != nil && e.Args[0].Kind == ExprLiteral &&

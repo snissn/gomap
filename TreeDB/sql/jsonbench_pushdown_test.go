@@ -721,4 +721,21 @@ func TestSQLJSONBenchPushdownReviewGuards(t *testing.T) {
 			t.Fatalf("toUnixTimestamp(MIN(fromUnixTimestamp64Micro(time_us))) = %d, want Unix seconds (~1.725e9), not microseconds", minSec)
 		}
 	})
+
+	// 6. Bare toHour(time_us) without fromUnixTimestamp64Micro uses Unix-second
+	// semantics in scalar evaluation and must NOT lower to the microsecond sidecar reducer.
+	t.Run("BareToHourDeclined", func(t *testing.T) {
+		const q = `SELECT "commit.collection" AS event, toHour(time_us) AS hr, COUNT(*) AS cnt FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hr`
+		stmt, err := tdbsql.ParseUncached(q)
+		if err != nil {
+			t.Fatalf("ParseUncached: %v", err)
+		}
+		cs, err := tdbsql.CompileSelect(col, mgr, stmt.(*tdbsql.SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("CompileSelect: %v", err)
+		}
+		if cs.Plan.Explain().Route == query.RouteColumnSidecar {
+			t.Fatalf("bare toHour(time_us) without fromUnixTimestamp64Micro must NOT route to %s", query.RouteColumnSidecar)
+		}
+	})
 }
