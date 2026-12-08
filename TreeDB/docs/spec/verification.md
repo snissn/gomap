@@ -1647,6 +1647,13 @@ For both durable successes, the test materializes the stable image captured at
 metadata sync, reopens it read-only before closing the original store, and reads
 the copied row by key.
 
+`TreeDB/pgwire/copy_json_test.go` verifies streaming `COPY ... FROM STDIN (FORMAT json | ndjson | jsonl)`
+into `template-v1` and raw JSON document collections, including q1–q5 style
+aggregation queries over COPY-loaded Bluesky fixtures, `ON_ERROR ignore`/`stop`
+across JSON and template-v1 encoder errors, duplicate/escaped `_id` handling,
+mid-stream collection drop/recreate incarnation checks, `CopyDone` enforcement
+for unterminated final lines, and committed-prefix reporting on stop-mode errors.
+
 Authoritative production `no_wal_fast` boundaries (#4980) are covered by
 `TestNoWALFastBoundaryDrainsAcknowledgedCollectionBuffers` (separate managers,
 indexed/unindexed buffers, checkpoint/maintenance, point/batch/conditional/no-op

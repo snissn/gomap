@@ -354,6 +354,17 @@ func parseDDLVectorMetric(raw string) (collections.VectorMetric, error) {
 	}
 }
 
+func parseDDLVectorRepresentation(raw string) (collections.VectorIndexRepresentation, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "legacy":
+		return "", nil
+	case string(collections.VectorIndexRepresentationCosineNormalizedF32V1):
+		return collections.VectorIndexRepresentationCosineNormalizedF32V1, nil
+	default:
+		return "", fmt.Errorf("treedb/sql: unsupported vector_representation %q (expected legacy or cosine_normalized_f32_v1)", raw)
+	}
+}
+
 func parseDDLVectorQuantizationOption(opt DDLOption) ([]collections.QuantizedVectorIndexDefinition, error) {
 	var rawTokens []string
 	if opt.IsList {
@@ -713,6 +724,8 @@ func buildCreateTableMetaWithTxAndCatalog(
 			hasVectorEfConstruction bool
 			vectorEfSearch          int
 			hasVectorEfSearch       bool
+			vectorRepresentation    collections.VectorIndexRepresentation
+			hasVectorRepresentation bool
 		)
 		for _, opt := range stmt.Options {
 			switch opt.Key {
@@ -844,6 +857,19 @@ func buildCreateTableMetaWithTxAndCatalog(
 				}
 				vectorEfSearch = efVal
 				hasVectorEfSearch = true
+			case "vector_representation":
+				if opt.IsList {
+					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+				}
+				if engine != collections.EngineVector {
+					return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+				}
+				rep, err := parseDDLVectorRepresentation(opt.Value)
+				if err != nil {
+					return err
+				}
+				vectorRepresentation = rep
+				hasVectorRepresentation = true
 			default:
 				return fmt.Errorf("treedb/sql: unsupported CREATE TABLE option %q", opt.Key)
 			}
@@ -1093,6 +1119,17 @@ func buildCreateTableMetaWithTxAndCatalog(
 					return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = vector (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
 				}
 			}
+			isNormalizedCosine := vectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1
+			if isNormalizedCosine {
+				if cfg.DocumentFormat != "" && cfg.DocumentFormat != collections.DocumentFormatJSON {
+					return fmt.Errorf("treedb/sql: vector_representation %q requires document_format = 'json' (got %q)", vectorRepresentation, cfg.DocumentFormat)
+				}
+				cfg.DocumentFormat = collections.DocumentFormatJSON
+				if cfg.RetainedPayload != "" && cfg.RetainedPayload != collections.ColumnRetainedPayloadNonColumn {
+					return fmt.Errorf("treedb/sql: vector_representation %q requires retained_payload = 'non_column' (got %q)", vectorRepresentation, cfg.RetainedPayload)
+				}
+				cfg.RetainedPayload = collections.ColumnRetainedPayloadNonColumn
+			}
 			if len(stmt.Columns) > 0 {
 				var indices []int
 				if hasColumnFilter {
@@ -1101,6 +1138,15 @@ func buildCreateTableMetaWithTxAndCatalog(
 						idx, ok := colIdxByName[name]
 						if !ok {
 							return fmt.Errorf("treedb/sql: WITH columns references undeclared column %q", name)
+						}
+						if isNormalizedCosine {
+							if name == "id" || name == "_id" {
+								return fmt.Errorf("treedb/sql: vector_representation %q cannot project %q into typed columns (it stays in retained JSON)", vectorRepresentation, name)
+							}
+							mc := mappedCols[idx]
+							if stmt.Columns[idx].Nullable || (mc.colType != collections.ColumnStoreValueString && mc.colType != collections.ColumnStoreValueFloat32Vector) {
+								return fmt.Errorf("treedb/sql: vector_representation %q WITH columns only supports non-null TEXT and VECTOR columns (got %q)", vectorRepresentation, name)
+							}
 						}
 						indices = append(indices, idx)
 						projected[name] = struct{}{}
@@ -1114,9 +1160,21 @@ func buildCreateTableMetaWithTxAndCatalog(
 					}
 				} else {
 					for i := range stmt.Columns {
-						if !mappedCols[i].isJSON {
-							indices = append(indices, i)
+						if mappedCols[i].isJSON {
+							continue
 						}
+						if isNormalizedCosine {
+							col := stmt.Columns[i]
+							mc := mappedCols[i]
+							if col.Name == "id" || col.Name == "_id" {
+								continue
+							}
+							if !col.Nullable && (mc.colType == collections.ColumnStoreValueString || mc.colType == collections.ColumnStoreValueFloat32Vector) {
+								indices = append(indices, i)
+							}
+							continue
+						}
+						indices = append(indices, i)
 					}
 				}
 				cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
@@ -1125,12 +1183,15 @@ func buildCreateTableMetaWithTxAndCatalog(
 					if err != nil {
 						return err
 					}
+					if isNormalizedCosine && c.ValueType == collections.ColumnStoreValueString {
+						c.Owner = collections.TypedStorageOwnerRowAsset
+					}
 					cfg.Columns = append(cfg.Columns, c)
 				}
 			} else if hasColumnFilter {
 				return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
 			}
-			if hasVectorMetric || hasVectorField || hasVectorQuant || hasVectorM || hasVectorEfConstruction || hasVectorEfSearch {
+			if hasVectorMetric || hasVectorField || hasVectorQuant || hasVectorM || hasVectorEfConstruction || hasVectorEfSearch || hasVectorRepresentation {
 				if hasVectorDim {
 					usedVectorDim = true
 				}
@@ -1174,6 +1235,14 @@ func buildCreateTableMetaWithTxAndCatalog(
 				if hasVectorMetric {
 					metric = vectorMetric
 				}
+				if isNormalizedCosine {
+					if metric != collections.VectorMetricCosine {
+						return fmt.Errorf("treedb/sql: vector_representation %q requires metric = 'cosine'", vectorRepresentation)
+					}
+					if idx, ok := colIdxByName[fieldName]; ok && stmt.Columns[idx].Nullable {
+						return fmt.Errorf("treedb/sql: vector_representation %q requires vector column %q to be NOT NULL", vectorRepresentation, fieldName)
+					}
+				}
 				vecDef := collections.VectorIndexDefinition{
 					Name:             "vec_" + fieldName,
 					Field:            fieldName,
@@ -1182,9 +1251,10 @@ func buildCreateTableMetaWithTxAndCatalog(
 					M:                vectorM,
 					EfConstruction:   vectorEfConstruction,
 					EfSearch:         vectorEfSearch,
+					Representation:   vectorRepresentation,
 					QuantizedIndexes: vectorQuantized,
 				}
-				if len(vecDef.QuantizedIndexes) > 0 {
+				if len(vecDef.QuantizedIndexes) > 0 || isNormalizedCosine {
 					vecDef.Strategy = collections.VectorIndexStrategyColumnGraph
 				}
 				initialVectorIndexes = []collections.VectorIndexDefinition{vecDef}
@@ -1201,7 +1271,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil && !allowDocDeclaredID {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 		}
-		if cfg.RowSchema == nil && engine != collections.EngineDocument && len(stmt.Columns) > 0 {
+		if cfg.RowSchema == nil && engine != collections.EngineDocument && len(stmt.Columns) > 0 && vectorRepresentation != collections.VectorIndexRepresentationCosineNormalizedF32V1 {
 			projected := make(map[string]struct{}, len(cfg.Columns))
 			for _, c := range cfg.Columns {
 				projected[c.Name] = struct{}{}
@@ -1219,6 +1289,10 @@ func buildCreateTableMetaWithTxAndCatalog(
 		opts, err := collections.CollectionOptionsForEngine(engine, cfg)
 		if err != nil {
 			return err
+		}
+		if vectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1 && opts.ColumnStore != nil {
+			opts.ColumnStore.RetainedPayload = collections.ColumnRetainedPayloadNonColumn
+			opts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingJSON
 		}
 		if len(stmt.Columns) > 0 {
 			declared := make([]string, len(stmt.Columns))

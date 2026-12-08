@@ -474,7 +474,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// Skip the native fast path for SELECT * over a RowSchema collection so
 	// derived/subquery tables materialize every declared schema column rather
 	// than collapsing to (_id, _doc).
-	if ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil {
+	if ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil && (stmt.Join == nil || stmt.Join.Subquery == nil) {
 		if _, isCTE := ec.ctes[stmt.From.Name]; !isCTE {
 			hasStar := false
 			for _, item := range stmt.Select {
@@ -612,7 +612,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		rightStart := len(src.columns)
 		src, jErr = ec.execMemJoin(src, leftAlias, leftTable, rightTbl, rightAlias, j)
 		if qualStar && jErr == nil {
-			jAlias, jTable := starRefNames(TableRef{Name: j.Table, TableFunc: j.TableFunc, Alias: j.Alias})
+			jAlias, jTable := starRefNames(TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias})
 			starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + len(rightTbl.columns)})
 		}
 		return jErr
@@ -5077,6 +5077,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		l, err := lowerExprForMem(n.Left, tbl, params)
 		if err != nil {
 			return nil, err
+		}
+		if quant, arrArg, ok := isQuantifiedArrayFunc(n.Right); ok {
+			arrExpr, err := lowerExprForMem(arrArg, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
 		}
 		r, err := lowerExprForMem(n.Right, tbl, params)
 		if err != nil {

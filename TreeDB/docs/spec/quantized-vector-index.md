@@ -323,12 +323,26 @@ typed-column part stores:
 - `sq4_scale`: `quantizedasset.RoleStep` backed by `float32` / `raw_float32`
   per-vector step `(max - min) / 15.0` (or `0` for constant vectors).
 
-Each coordinate reconstructs as `min + scale * q`. For `Cosine`, `sq4` encodes
-unit-normalized vectors with per-vector `(min, scale)` and scores via int8-query
-dot products `(scale * DotSQ4Int8Query(code, qInt8, dims) + min * qSum) * qScale`.
-For `InnerProduct` and `L2`, `sq4` encodes raw (unnormalized) vectors with
+Each coordinate reconstructs as `min + scale * q` in the rotated basis. Before
+asymmetric `[min, max]` 4-bit quantization (and identically on each query vector
+at search time), `sq4` applies a deterministic, exact-dimension, 2-round
+DC-preserving orthogonal Fast Walsh-Hadamard Transform
+(`dc_preserving_perm_fwht2_exact_v1`, `Q = H · P · S · H`, default seed
+`0x7371346677687401`) over a power-of-2 block partition of `[0, D)` (`3×256` for
+`768D`, `6×256` for `1536D`, `3×128` for `384D`, greedy largest power-of-2 blocks
+for arbitrary `D`). Because every factor is strictly orthogonal (`Q^T Q = I_D`),
+and `S` / `P` fix each block's DC bin (`Q · 1 = 1`), the rotation requires zero
+padding bytes (preserving exact 8× code compression), preserves exact inner
+products, exact L2 distances, and constant mean shifts (which asymmetric
+`[min, max]` absorbs for free), while spreading sparse high-magnitude transformer
+outlier dimensions uniformly across all coordinates before 4-bit quantization. The typed-column schema identity and
+`CodecDescriptor` include the canonical `SQ4FWHTConfig` hash and bytes so any
+unrotated or mismatched `sq4` asset fails closed on open. For `Cosine`, `sq4`
+encodes unit-normalized rotated vectors with per-vector `(min, scale)` and scores
+via int8-query dot products `(scale * DotSQ4Int8Query(code, qInt8, dims) + min * qSum) * qScale`.
+For `InnerProduct` and `L2`, `sq4` encodes raw (unnormalized) rotated vectors with
 per-vector `(min, scale)` and scores via `(scale * DotSQ4Int8Query(...) + min * qSum) * qScale`
-/ `-L2SquaredSQ4AsymmetricFloat32Fast(code, dims, min, scale, q)` (with FP64
+/ `-L2SquaredSQ4AsymmetricFloat32Fast(code, dims, min, scale, qRot)` (with FP64
 fallback for extreme scales/results) and zero norm reads. Its sections are 64-byte aligned and it supports prepared
 `hnsw_search_pack_v1` traversal, filtered ANN (`exact_bitmap`,
 `bitmap_gated_hnsw`, `oversampled_post_filter`), online delta overlays, and

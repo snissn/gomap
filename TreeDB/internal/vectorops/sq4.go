@@ -190,6 +190,66 @@ func Float32ToSQ4Asymmetric(dst []byte, src []float32) (minVal, scale float32) {
 	return minV, scale
 }
 
+// SQ4AsymmetricToFloat32 reconstructs dst[:dims] from asymmetric SQ4 packed
+// codes using dst[i] = minVal + scale * float32(nibble[i]). Panics if len(code)
+// < SQ4PackedBytes(len(dst)).
+func SQ4AsymmetricToFloat32(dst []float32, code []byte, minVal, scale float32) {
+	dims := len(dst)
+	if dims == 0 {
+		return
+	}
+	packed := SQ4PackedBytes(dims)
+	if len(code) < packed {
+		panic("vectorops: SQ4AsymmetricToFloat32 code shorter than packed length")
+	}
+	code = code[:packed]
+	pairs := dims / 2
+	for j := 0; j < pairs; j++ {
+		b := code[j]
+		dst[2*j] = minVal + scale*float32(b&0x0f)
+		dst[2*j+1] = minVal + scale*float32(b>>4)
+	}
+	if dims&1 != 0 {
+		dst[dims-1] = minVal + scale*float32(code[pairs]&0x0f)
+	}
+}
+
+// Float32ToSQ4AsymmetricRotated applies the orthogonal FWHT rotation plan to
+// src and encodes the rotated vector into asymmetric SQ4 packed codes in dst.
+// rotScratch and tmpScratch are optional scratch buffers of length >= len(src)
+// to avoid allocations in hot loops.
+func Float32ToSQ4AsymmetricRotated(dst []byte, src []float32, plan *FWHTRotationPlan, rotScratch, tmpScratch []float32) (minVal, scale float32) {
+	if plan == nil {
+		return Float32ToSQ4Asymmetric(dst, src)
+	}
+	dims := len(src)
+	if dims != plan.Dimensions() {
+		panic("vectorops: Float32ToSQ4AsymmetricRotated dimension mismatch")
+	}
+	if len(rotScratch) < dims {
+		var stackBuf [fwhtStackScratchLimit]float32
+		if dims <= fwhtStackScratchLimit {
+			rotScratch = stackBuf[:dims]
+		} else {
+			rotScratch = make([]float32, dims)
+		}
+	} else {
+		rotScratch = rotScratch[:dims]
+	}
+	plan.Rotate(rotScratch, src, tmpScratch)
+	return Float32ToSQ4Asymmetric(dst, rotScratch)
+}
+
+// SQ4AsymmetricToFloat32Rotated reconstructs dst[:dims] from FWHT-rotated
+// asymmetric SQ4 packed codes by dequantizing and applying the exact inverse
+// orthogonal transform Q^T. tmpScratch is optional scratch of length >= dims.
+func SQ4AsymmetricToFloat32Rotated(dst []float32, code []byte, minVal, scale float32, plan *FWHTRotationPlan, tmpScratch []float32) {
+	SQ4AsymmetricToFloat32(dst, code, minVal, scale)
+	if plan != nil {
+		plan.InverseRotate(dst, dst, tmpScratch)
+	}
+}
+
 // DotSQ4AsymmetricFloat32 computes the exact FP64 dot product
 // sum_{i=0}^{dims-1} ((minVal + scale*float64(nibble[i])) * float64(query[i])).
 // querySum must equal sum_{i=0}^{dims-1} float64(query[i]).

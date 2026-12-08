@@ -496,6 +496,7 @@ type Collection struct {
 	// nativeOperationLocalReads keeps admitted temporary read backing out of global pools.
 	nativeOperationLocalReads            bool
 	nativeJSON                           *NativeJSONManager
+	nativeIncarnation                    uint64
 	typedGraphReconcile                  *typedGraphReconcileToken
 	db                                   *backenddb.DB
 	manager                              *CollectionManager
@@ -4575,6 +4576,28 @@ func createCollectionSystemUpdates(collection string, encodedMeta []byte, rootNa
 		updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
 	}
 	return updates
+}
+
+// ValidateCollectionIncarnation confirms that col still refers to the active
+// incarnation of its collection name (neither dropped nor dropped-and-recreated).
+func (m *CollectionManager) ValidateCollectionIncarnation(col *Collection) error {
+	if m == nil || col == nil {
+		return errCollectionManagerNil
+	}
+	current, err := m.OpenCollection(col.name)
+	if err != nil {
+		return err
+	}
+	if col.nativeJSON != nil {
+		if col.nativeIncarnation == 0 || current.nativeIncarnation != col.nativeIncarnation {
+			return fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, col.name)
+		}
+		return nil
+	}
+	if col.writeDomain == nil || current.writeDomain != col.writeDomain {
+		return fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, col.name)
+	}
+	return nil
 }
 
 func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {

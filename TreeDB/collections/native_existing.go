@@ -2,6 +2,7 @@ package collections
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -14,9 +15,10 @@ import (
 )
 
 type nativeOpenCacheEntry struct {
-	schema weak.Pointer[nativeSchemaState]
-	meta   CollectionMeta
-	coord  *collectionSchemaCoordinator
+	incarnation uint64
+	schema      weak.Pointer[nativeSchemaState]
+	meta        CollectionMeta
+	coord       *collectionSchemaCoordinator
 }
 
 var nativeBulkCapacityDrainHook atomic.Pointer[func()]
@@ -75,10 +77,11 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	}
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
-		if entry.schema.Value() == state.schema && entry.coord != nil {
+		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil {
 			col := &Collection{
 				manager:                 m,
 				nativeJSON:              m.nativeJSON,
+				nativeIncarnation:       state.incarnation,
 				nativeSchemaCoordinator: entry.coord,
 				name:                    name,
 			}
@@ -96,12 +99,19 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	}
 	coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))
 	entry := &nativeOpenCacheEntry{
-		schema: weak.Make(state.schema),
-		meta:   *meta,
-		coord:  coord,
+		incarnation: state.incarnation,
+		schema:      weak.Make(state.schema),
+		meta:        *meta,
+		coord:       coord,
 	}
 	m.nativeJSON.openCache.Store(name, entry)
-	col := &Collection{manager: m, nativeJSON: m.nativeJSON, nativeSchemaCoordinator: coord, name: name}
+	col := &Collection{
+		manager:                 m,
+		nativeJSON:              m.nativeJSON,
+		nativeIncarnation:       state.incarnation,
+		nativeSchemaCoordinator: coord,
+		name:                    name,
+	}
 	col.setMetaPtr(&entry.meta)
 	return col, nil
 }
@@ -341,7 +351,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 		}
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
-		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
+		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
 		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -356,7 +366,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 	defer unlockVector()
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	defer c.manager.exitChangeStreamCommit(csExclusive)
-	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, c.nativeIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 	installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if installed && csCaptured && len(documents) > 0 {
 		c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -548,6 +558,9 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	}
 	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
 	g := tx.binding(c.name)
+	if c.nativeIncarnation != 0 && g.incarnation != c.nativeIncarnation {
+		return nil, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
+	}
 	if normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
 		return nil, errors.New("collections: InsertBatchWithTemplateV1Encoder requires a template-v1 collection")
 	}

@@ -2723,6 +2723,10 @@ func (r *columnVectorGraphPhysicalRowReader) prepareSQ4QuantizedScorer(mode colu
 	if scratch == nil {
 		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
 	}
+	rotPlan := status.SQ4RotationPlan
+	if rotPlan == nil || rotPlan.Dimensions() != r.def.Dimensions {
+		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q sq4 rotation plan unavailable", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName)
+	}
 	prepared := status.Prepared
 	if prepared.Rows() != r.RowCount() {
 		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q prepared rows=%d want graph rows=%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName, prepared.Rows(), r.RowCount())
@@ -2769,6 +2773,10 @@ func (r *columnVectorGraphPhysicalRowReader) prepareSQ4QuantizedScorer(mode colu
 		}
 		copy(preparedQuery, query)
 	}
+	// Apply the identical 2-round exact-dimension orthogonal FWHT rotation Q to
+	// preparedQuery (zero heap allocs for D <= 2048) so inner products and L2
+	// distances match the rotated SQ4 codes exactly.
+	rotPlan.RotateInPlace(preparedQuery)
 	var queryInt8 []int8
 	var qScale float64
 	var qSum float64
