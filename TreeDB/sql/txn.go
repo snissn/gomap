@@ -1050,7 +1050,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
-	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt:
+	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -1073,97 +1073,145 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if err != nil {
 			return nil, err
 		}
-		if len(s.Returning) > 0 {
-			rows, err := c.execInsertReturningInTx(ctx, s, params)
-			if err != nil {
-				return nil, err
+		var res driver.Result
+		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			prevIns, prevUpd := c.lastOnConflictInserted, c.lastOnConflictUpdated
+			defer func() {
+				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
+			}()
+			if len(s.Returning) > 0 {
+				insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
+				if mErr != nil {
+					return mErr
+				}
+				if err := c.fireInsertBeforeTriggersInTx(ctx, insStmt, int64(len(insStmt.Rows))); err != nil {
+					return err
+				}
+				rows, err := c.execInsertReturningInTx(ctx, insStmt, params)
+				if err != nil {
+					return err
+				}
+				n, err := countAndCloseReturningRows(rows)
+				if err != nil {
+					return err
+				}
+				if err := c.fireInsertAfterTriggersInTx(ctx, insStmt, n, c.lastOnConflictInserted, c.lastOnConflictUpdated); err != nil {
+					return err
+				}
+				res = driver.RowsAffected(n)
+				return nil
 			}
-			n, err := countAndCloseReturningRows(rows)
-			if err != nil {
-				return nil, err
+			if isReservedInternalCollection(s.Table) {
+				return fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 			}
-			return driver.RowsAffected(n), nil
-		}
-		if isReservedInternalCollection(s.Table) {
-			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
-		}
-		if err := c.acquireTxDDLReadLock(ctx); err != nil {
-			return nil, err
-		}
-		selectColCount := -1
-		insStmt := s
-		if s.Select != nil {
-			colCount, selRows, sErr := c.materializeSelectForInsertInTx(ctx, s.Select, params)
+			if err := c.acquireTxDDLReadLock(ctx); err != nil {
+				return err
+			}
+			insStmt, selectColCount, sErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
 			if sErr != nil {
-				return nil, sErr
+				return sErr
 			}
-			selectColCount = colCount
-			copied := *s
-			copied.Select = nil
-			copied.Rows = valuesToLiteralExprRows(selRows)
-			insStmt = &copied
-		}
-		n, err := execInsertInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, params, selectColCount)
-		if err != nil {
-			return nil, err
-		}
-		return driver.RowsAffected(n), nil
+			if err := c.fireInsertBeforeTriggersInTx(ctx, insStmt, int64(len(insStmt.Rows))); err != nil {
+				return err
+			}
+			n, err := execInsertInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, params, selectColCount)
+			if err != nil {
+				return err
+			}
+			if err := c.fireInsertAfterTriggersInTx(ctx, insStmt, n, c.lastOnConflictInserted, c.lastOnConflictUpdated); err != nil {
+				return err
+			}
+			res = driver.RowsAffected(n)
+			return nil
+		})
+		return res, err
 
 	case *UpdateStmt:
 		s, err = rewriteUpdateForView(ctx, c.connector.mgr, s)
 		if err != nil {
 			return nil, err
 		}
-		if len(s.Returning) > 0 {
-			rows, err := c.execUpdateReturningInTx(ctx, s, params)
-			if err != nil {
-				return nil, err
+		updCols := updateAssignmentColumns(s.Assignments)
+		var res driver.Result
+		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+				return err
 			}
-			n, err := countAndCloseReturningRows(rows)
-			if err != nil {
-				return nil, err
+			if len(s.Returning) > 0 {
+				rows, err := c.execUpdateReturningInTx(ctx, s, params)
+				if err != nil {
+					return err
+				}
+				n, err := countAndCloseReturningRows(rows)
+				if err != nil {
+					return err
+				}
+				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
+					return err
+				}
+				res = driver.RowsAffected(n)
+				return nil
 			}
-			return driver.RowsAffected(n), nil
-		}
-		if isReservedInternalCollection(s.Table) {
-			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
-		}
-		if err := c.acquireTxDDLReadLock(ctx); err != nil {
-			return nil, err
-		}
-		n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
-		if err != nil {
-			return nil, err
-		}
-		return driver.RowsAffected(n), nil
+			if isReservedInternalCollection(s.Table) {
+				return fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
+			}
+			if err := c.acquireTxDDLReadLock(ctx); err != nil {
+				return err
+			}
+			n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
+			if err != nil {
+				return err
+			}
+			if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, n); err != nil {
+				return err
+			}
+			res = driver.RowsAffected(n)
+			return nil
+		})
+		return res, err
 
 	case *DeleteStmt:
 		s, err = rewriteDeleteForView(ctx, c.connector.mgr, s)
 		if err != nil {
 			return nil, err
 		}
-		if len(s.Returning) > 0 {
-			rows, err := c.execDeleteReturningInTx(ctx, s, params)
-			if err != nil {
-				return nil, err
+		var res driver.Result
+		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, args, 0); err != nil {
+				return err
 			}
-			n, err := countAndCloseReturningRows(rows)
-			if err != nil {
-				return nil, err
+			if len(s.Returning) > 0 {
+				rows, err := c.execDeleteReturningInTx(ctx, s, params)
+				if err != nil {
+					return err
+				}
+				n, err := countAndCloseReturningRows(rows)
+				if err != nil {
+					return err
+				}
+				if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventDelete, nil, n); err != nil {
+					return err
+				}
+				res = driver.RowsAffected(n)
+				return nil
 			}
-			return driver.RowsAffected(n), nil
-		}
-		if isReservedInternalCollection(s.Table) {
-			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
-		}
-		if err := c.acquireTxDDLReadLock(ctx); err != nil {
-			return nil, err
-		}
-		n, err := execDeleteInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
-		if err != nil {
-			return nil, err
-		}
-		return driver.RowsAffected(n), nil
+			if isReservedInternalCollection(s.Table) {
+				return fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
+			}
+			if err := c.acquireTxDDLReadLock(ctx); err != nil {
+				return err
+			}
+			n, err := execDeleteInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
+			if err != nil {
+				return err
+			}
+			if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventDelete, nil, n); err != nil {
+				return err
+			}
+			res = driver.RowsAffected(n)
+			return nil
+		})
+		return res, err
 
 	case *CreateTableStmt:
 		return c.execCreateTableInTx(ctx, s, params)
@@ -2751,7 +2799,32 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
-		return c.execInsertReturningInTx(ctx, s, params)
+		var rows driver.Rows
+		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			prevIns, prevUpd := c.lastOnConflictInserted, c.lastOnConflictUpdated
+			defer func() {
+				c.lastOnConflictInserted, c.lastOnConflictUpdated = prevIns, prevUpd
+			}()
+			insStmt, _, mErr := c.materializeInsertSelectForTriggersInTx(ctx, s, params)
+			if mErr != nil {
+				return mErr
+			}
+			if err := c.fireInsertBeforeTriggersInTx(ctx, insStmt, int64(len(insStmt.Rows))); err != nil {
+				return err
+			}
+			var rErr error
+			rows, rErr = c.execInsertReturningInTx(ctx, insStmt, params)
+			if rErr != nil {
+				return rErr
+			}
+			if err := c.fireInsertAfterTriggersInTx(ctx, insStmt, returningRowCount(rows), c.lastOnConflictInserted, c.lastOnConflictUpdated); err != nil {
+				_ = rows.Close()
+				rows = nil
+				return err
+			}
+			return nil
+		})
+		return rows, err
 	case *UpdateStmt:
 		if len(s.Returning) == 0 {
 			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
@@ -2773,7 +2846,25 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
-		return c.execUpdateReturningInTx(ctx, s, params)
+		updCols := updateAssignmentColumns(s.Assignments)
+		var rows driver.Rows
+		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventUpdate, updCols, s.From, s.FromJoins, s.Where, params, args, 0); err != nil {
+				return err
+			}
+			var rErr error
+			rows, rErr = c.execUpdateReturningInTx(ctx, s, params)
+			if rErr != nil {
+				return rErr
+			}
+			if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventUpdate, updCols, returningRowCount(rows)); err != nil {
+				_ = rows.Close()
+				rows = nil
+				return err
+			}
+			return nil
+		})
+		return rows, err
 	case *DeleteStmt:
 		if len(s.Returning) == 0 {
 			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
@@ -2795,7 +2886,24 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
-		return c.execDeleteReturningInTx(ctx, s, params)
+		var rows driver.Rows
+		err = c.withTriggerStmtSavepoint(s.Table, func() error {
+			if err := c.fireBeforeMutationTriggersInTx(ctx, s.Table, s.Alias, triggerEventDelete, nil, s.Using, s.UsingJoins, s.Where, params, args, 0); err != nil {
+				return err
+			}
+			var rErr error
+			rows, rErr = c.execDeleteReturningInTx(ctx, s, params)
+			if rErr != nil {
+				return rErr
+			}
+			if err := c.fireTriggersInTx(ctx, s.Table, triggerTimingAfter, triggerEventDelete, nil, returningRowCount(rows)); err != nil {
+				_ = rows.Close()
+				rows = nil
+				return err
+			}
+			return nil
+		})
+		return rows, err
 	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {

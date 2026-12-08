@@ -73,10 +73,11 @@ type persistedFunctionDef struct {
 }
 
 type cachedFuncEntry struct {
-	def      persistedFunctionDef
-	bodyExpr Expr
-	argTypes []string
-	byName   map[string]int
+	def          persistedFunctionDef
+	bodyExpr     Expr
+	triggerStmts []Stmt
+	argTypes     []string
+	byName       map[string]int
 }
 
 type funcCatalogSnapshot struct {
@@ -108,9 +109,20 @@ func loadFuncCatalog(mgr *collections.CollectionManager) (*funcCatalogSnapshot, 
 		if uerr := json.Unmarshal(rec.Document, &def); uerr != nil {
 			return false, fmt.Errorf("treedb/sql: corrupt function metadata: %w", uerr)
 		}
-		bodyExpr, perr := parseSQLFunctionBodyExpr(def.Body, def.Name, def.Args)
-		if perr != nil {
-			return false, fmt.Errorf("treedb/sql: invalid persisted function %q: %w", def.Name, perr)
+		var bodyExpr Expr
+		var triggerStmts []Stmt
+		if def.ReturnType == "TRIGGER" {
+			var perr error
+			triggerStmts, perr = parseTriggerFunctionBody(def.Body)
+			if perr != nil {
+				return false, fmt.Errorf("treedb/sql: invalid persisted trigger function %q: %w", def.Name, perr)
+			}
+		} else {
+			var perr error
+			bodyExpr, perr = parseSQLFunctionBodyExpr(def.Body, def.Name, def.Args)
+			if perr != nil {
+				return false, fmt.Errorf("treedb/sql: invalid persisted function %q: %w", def.Name, perr)
+			}
 		}
 		argTypes := make([]string, len(def.Args))
 		var byName map[string]int
@@ -125,7 +137,7 @@ func loadFuncCatalog(mgr *collections.CollectionManager) (*funcCatalogSnapshot, 
 		}
 		k := funcLookupKey(def.Schema, def.Name)
 		snap.byKey[k] = append(snap.byKey[k], &cachedFuncEntry{
-			def: def, bodyExpr: bodyExpr, argTypes: argTypes, byName: byName,
+			def: def, bodyExpr: bodyExpr, triggerStmts: triggerStmts, argTypes: argTypes, byName: byName,
 		})
 		return true, nil
 	})
@@ -295,13 +307,22 @@ func (p *parser) parseCreateFunction(orReplace bool) (Stmt, error) {
 	if p.isIdentWord("TABLE") || p.isIdentWord("SETOF") {
 		return nil, fmt.Errorf("%w: CREATE FUNCTION ... RETURNS %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
-	rawRet, err := p.parseCastTypeName()
-	if err != nil {
-		return nil, err
-	}
-	normRet, err := normalizeFuncType(rawRet)
-	if err != nil {
-		return nil, err
+	var normRet string
+	if p.isIdentWord("TRIGGER") {
+		p.advance()
+		if len(args) > 0 {
+			return nil, fmt.Errorf("%w: trigger functions cannot take declared arguments", ErrSyntax)
+		}
+		normRet = "TRIGGER"
+	} else {
+		rawRet, err := p.parseCastTypeName()
+		if err != nil {
+			return nil, err
+		}
+		normRet, err = normalizeFuncType(rawRet)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	stmt := &CreateFunctionStmt{
@@ -399,7 +420,11 @@ func (p *parser) parseCreateFunction(orReplace bool) (Stmt, error) {
 	if !hasAS {
 		return nil, fmt.Errorf("%w: CREATE FUNCTION requires an AS body", ErrSyntax)
 	}
-	if _, err := parseSQLFunctionBodyExpr(stmt.Body, stmt.Name, stmt.Args); err != nil {
+	if stmt.ReturnType == "TRIGGER" {
+		if _, err := parseTriggerFunctionBody(stmt.Body); err != nil {
+			return nil, err
+		}
+	} else if _, err := parseSQLFunctionBodyExpr(stmt.Body, stmt.Name, stmt.Args); err != nil {
 		return nil, err
 	}
 	return stmt, nil
@@ -548,7 +573,11 @@ func ExecCreateFunction(ctx context.Context, mgr *collections.CollectionManager,
 	if stmt == nil {
 		return fmt.Errorf("%w: nil CREATE FUNCTION statement", ErrSyntax)
 	}
-	if _, err := parseSQLFunctionBodyExpr(stmt.Body, stmt.Name, stmt.Args); err != nil {
+	if stmt.ReturnType == "TRIGGER" {
+		if _, err := parseTriggerFunctionBody(stmt.Body); err != nil {
+			return err
+		}
+	} else if _, err := parseSQLFunctionBodyExpr(stmt.Body, stmt.Name, stmt.Args); err != nil {
 		return err
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, reservedFunctionsCollection)
@@ -1120,6 +1149,9 @@ func expandExprFuncs(snap *funcCatalogSnapshot, e Expr, depth int) (Expr, bool, 
 					entry, err := selectFuncCandidate(candidates, args)
 					if err != nil {
 						return nil, false, false, err
+					}
+					if entry.def.ReturnType == "TRIGGER" {
+						return nil, false, false, funcErr(sqlStateFeatureNotSupported, "trigger functions can only be called as triggers")
 					}
 					refCounts := countFuncBodyParamRefs(entry.bodyExpr, entry.def.Name, entry.byName, len(args))
 					for i, a := range args {

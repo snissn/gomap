@@ -958,7 +958,11 @@ func execInsertOnConflictInTxWithTargetInner(
 	// Track rows inserted or updated by this statement so ON CONFLICT DO UPDATE
 	// enforces PostgreSQL's SQLSTATE 21000 ("cannot affect row a second time").
 	affectedIDs := make(map[string]struct{}, len(ids))
-	var affected int64
+	var affected, insertedCount, updatedCount int64
+	if conn != nil {
+		conn.lastOnConflictInserted = 0
+		conn.lastOnConflictUpdated = 0
+	}
 	var (
 		budget  *memBudget
 		retIDs  [][]byte
@@ -1066,6 +1070,7 @@ func execInsertOnConflictInTxWithTargetInner(
 			}
 			affectedIDs[string(proposedID)] = struct{}{}
 			affected++
+			insertedCount++
 			continue
 		}
 
@@ -1103,6 +1108,12 @@ func execInsertOnConflictInTxWithTargetInner(
 			if !ok {
 				// WHERE predicate did not match: skip update (0 rows affected).
 				continue
+			}
+		}
+		if conn != nil {
+			if err := conn.fireRowOnlyTriggersInTx(ctx, stmt.Table, triggerTimingBefore, triggerEventUpdate, updateAssignmentColumns(stmt.OnConflict.Assignments), 1); err != nil {
+				rollbackStmt()
+				return 0, target, nil, err
 			}
 		}
 
@@ -1294,6 +1305,7 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 		affectedIDs[string(conflictID)] = struct{}{}
 		affected++
+		updatedCount++
 	}
 
 	if conn != nil && meta.Options.RowSchema != nil {
@@ -1311,6 +1323,10 @@ func execInsertOnConflictInTxWithTargetInner(
 		}
 	}
 
+	if conn != nil {
+		conn.lastOnConflictInserted = insertedCount
+		conn.lastOnConflictUpdated = updatedCount
+	}
 	if wantReturning {
 		src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, retIDs, retDocs, format, budget)
 		if err != nil {

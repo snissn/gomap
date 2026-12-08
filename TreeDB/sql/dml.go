@@ -86,17 +86,34 @@ func execInsertWithQueryOpts(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
-	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+	hasTrigs := tableHasTriggers(mgr, stmt.Table)
+	if hasTrigs {
+		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingBefore, triggerEventInsert, nil, int64(len(stmt.Rows)), defaultFormat, qOpts, defaultDMLChunkSize); err != nil {
+			return 0, err
+		}
+	}
+	n, err := func() (int64, error) {
+		unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+		if err != nil {
+			return 0, err
+		}
+		defer unlock()
+		if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+			return 0, pErr
+		} else if isPart {
+			return execPartitionedInsert(ctx, mgr, partMeta, stmt, selectColCount, params)
+		}
+		return execInsertLocked(ctx, mgr, stmt, selectColCount, params, defaultFormat, qOpts)
+	}()
 	if err != nil {
 		return 0, err
 	}
-	defer unlock()
-	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
-		return 0, pErr
-	} else if isPart {
-		return execPartitionedInsert(ctx, mgr, partMeta, stmt, selectColCount, params)
+	if hasTrigs {
+		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingAfter, triggerEventInsert, nil, n, defaultFormat, qOpts, defaultDMLChunkSize); err != nil {
+			return n, err
+		}
 	}
-	return execInsertLocked(ctx, mgr, stmt, selectColCount, params, defaultFormat, qOpts)
+	return n, nil
 }
 
 func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *InsertStmt, selectColCount int, params []ParamValue, defaultFormat collections.DocumentFormat, qOpts query.QueryOptions) (int64, error) {
@@ -221,6 +238,35 @@ func ExecUpdate(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
+	hasTrigs := tableHasTriggers(mgr, stmt.Table)
+	var updCols []string
+	if hasTrigs {
+		updCols = updateAssignmentColumns(stmt.Assignments)
+		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingBefore, triggerEventUpdate, updCols, 1, collections.DocumentFormatJSON, qOpts, chunkSize); err != nil {
+			return 0, stats, err
+		}
+	}
+	n, stats, err := execUpdateCore(ctx, mgr, stmt, params, qOpts, chunkSize)
+	if err != nil {
+		return n, stats, err
+	}
+	if hasTrigs {
+		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingAfter, triggerEventUpdate, updCols, n, collections.DocumentFormatJSON, qOpts, chunkSize); err != nil {
+			return n, stats, err
+		}
+	}
+	return n, stats, nil
+}
+
+func execUpdateCore(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *UpdateStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	chunkSize int,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
@@ -345,6 +391,32 @@ func ExecDelete(
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
 	}
+	hasTrigs := tableHasTriggers(mgr, stmt.Table)
+	if hasTrigs {
+		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingBefore, triggerEventDelete, nil, 1, collections.DocumentFormatJSON, qOpts, chunkSize); err != nil {
+			return 0, err
+		}
+	}
+	n, err := execDeleteCore(ctx, mgr, stmt, params, qOpts, chunkSize)
+	if err != nil {
+		return n, err
+	}
+	if hasTrigs {
+		if err := fireTriggersDirect(ctx, mgr, stmt.Table, triggerTimingAfter, triggerEventDelete, nil, n, collections.DocumentFormatJSON, qOpts, chunkSize); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+func execDeleteCore(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *DeleteStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	chunkSize int,
+) (int64, error) {
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return 0, err

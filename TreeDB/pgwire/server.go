@@ -2967,6 +2967,10 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "SET", false
 	case *tdbsql.ShowSearchPathStmt:
 		return true, "SHOW", false
+	case *tdbsql.CreateTriggerStmt:
+		return false, "CREATE TRIGGER", false
+	case *tdbsql.DropTriggerStmt:
+		return false, "DROP TRIGGER", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
