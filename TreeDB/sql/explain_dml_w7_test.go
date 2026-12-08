@@ -374,6 +374,18 @@ func TestW7ExplainDMLValidationAndTransactions(t *testing.T) {
 		t.Fatalf("EXPLAIN with wrong param count err = %v, want ErrSyntax", err)
 	}
 
+	// Uncompilable WHERE predicates must propagate errors instead of falling back to Seq Scan.
+	for _, q := range []string{
+		`EXPLAIN DELETE FROM tx_t WHERE nosuchfunction(id) = 1`,
+		`EXPLAIN UPDATE tx_t SET v = 'x' WHERE nosuchfunction(id) = 1`,
+	} {
+		rows, err := db.QueryContext(ctx, q)
+		if err == nil {
+			_ = rows.Close()
+			t.Fatalf("Query(%q) unexpectedly succeeded", q)
+		}
+	}
+
 	// Transaction rollback rolls back EXPLAIN ANALYZE INSERT.
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

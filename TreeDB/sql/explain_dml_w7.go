@@ -235,7 +235,10 @@ func (c *sqlConn) buildExplainDMLPlan(ctx context.Context, target Stmt, opts *Ex
 			if !isPart {
 				scanCol = col
 			}
-			nodeType, indexName, filter := c.planExplainDMLScan(ctx, scanCol, s.Table, s.Alias, s.Where, params)
+			nodeType, indexName, filter, err := c.planExplainDMLScan(ctx, scanCol, s.Table, s.Alias, s.Where, params)
+			if err != nil {
+				return explainDMLPlan{}, err
+			}
 			plan.ChildNodeType = nodeType
 			plan.ChildRelation = s.Table
 			plan.ChildIndexName = indexName
@@ -269,7 +272,10 @@ func (c *sqlConn) buildExplainDMLPlan(ctx context.Context, target Stmt, opts *Ex
 			if !isPart {
 				scanCol = col
 			}
-			nodeType, indexName, filter := c.planExplainDMLScan(ctx, scanCol, s.Table, s.Alias, s.Where, params)
+			nodeType, indexName, filter, err := c.planExplainDMLScan(ctx, scanCol, s.Table, s.Alias, s.Where, params)
+			if err != nil {
+				return explainDMLPlan{}, err
+			}
 			plan.ChildNodeType = nodeType
 			plan.ChildRelation = s.Table
 			plan.ChildIndexName = indexName
@@ -366,20 +372,26 @@ func (c *sqlConn) planExplainDMLScan(
 	table, alias string,
 	where Expr,
 	params []ParamValue,
-) (nodeType, indexName, filter string) {
+) (nodeType, indexName, filter string, err error) {
 	nodeType = "Seq Scan"
 	if where == nil {
-		return nodeType, "", ""
+		return nodeType, "", "", nil
 	}
 	if col != nil {
 		sel := &SelectStmt{
-			Select: []SelectItem{{Star: true}},
-			From:   TableRef{Name: table, Alias: alias},
+			Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
+			From:   TableRef{Name: table, Alias: dmlTargetAlias(table, alias)},
 			Where:  where,
 		}
-		if cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx)); err == nil && cs != nil && cs.Plan != nil {
+		cs, cerr := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx))
+		if cerr != nil {
+			return "", "", "", cerr
+		}
+		if cs != nil && cs.Plan != nil {
 			exp := cs.Plan.Explain()
 			switch exp.Route {
+			case query.RouteTextBM25F, query.RouteVectorFilteredANN, query.RouteHybridRRF:
+				return "", "", "", fmt.Errorf("%w: ranked search predicates (MATCH/VECTOR_DISTANCE) are not supported in UPDATE/DELETE WHERE", ErrUnsupportedSQL)
 			case query.RoutePrimaryKeyRange:
 				nodeType = "Primary Key Scan"
 			case query.RouteIndexedRowScan, query.RouteCoveringIndex:
@@ -398,7 +410,7 @@ func (c *sqlConn) planExplainDMLScan(
 	if filter == "" {
 		filter = "(where)"
 	}
-	return nodeType, indexName, filter
+	return nodeType, indexName, filter, nil
 }
 
 func explainDMLDurationMS(d time.Duration) float64 {
