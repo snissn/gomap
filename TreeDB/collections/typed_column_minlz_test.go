@@ -229,6 +229,69 @@ func TestTypedColumnAndSemanticStreamMinLZEndToEndReopenScanAndRace(t *testing.T
 		t.Fatalf("ScanBorrowedDocumentsFunc count=%d want %d", scanned, totalRows)
 	}
 
+	// Prepared typed-column predicate scan and aggregate on persisted MinLZ int64
+	// column must execute directly over typed_column_part without layout fallback.
+	const (
+		rangeLow  = int64(1725500000000000) + 100*1000
+		rangeHigh = int64(1725500000000000) + 600*1000
+	)
+	var wantRangeCount int64
+	var wantRangeSum int64
+	for i := 0; i < totalRows; i++ {
+		ts := int64(1725500000000000) + int64((i^0x3f))*1000
+		if ts >= rangeLow && ts <= rangeHigh {
+			wantRangeCount++
+			wantRangeSum += ts
+		}
+	}
+	predRes, err := col.RunTypedColumnInt64PredicateScan(TypedColumnInt64PredicateScanRequest{
+		Column: "time_us",
+		Kind:   TypedColumnInt64PredicateRange,
+		Low:    rangeLow,
+		High:   rangeHigh,
+	})
+	if err != nil {
+		t.Fatalf("RunTypedColumnInt64PredicateScan(minlz): %v", err)
+	}
+	if predRes.Diagnostics.Fallback {
+		t.Fatalf("RunTypedColumnInt64PredicateScan(minlz) unexpectedly fell back: reason=%q", predRes.Diagnostics.FallbackReason)
+	}
+	if predRes.Diagnostics.DirectTypedColumnAssetReads == 0 {
+		t.Fatalf("RunTypedColumnInt64PredicateScan(minlz) expected direct typed-column asset reads")
+	}
+	if predRes.Diagnostics.FastDecodeUnsupportedPlans != 0 || predRes.Diagnostics.CertificationFailures != 0 {
+		t.Fatalf("RunTypedColumnInt64PredicateScan(minlz) unexpected layout/cert failure: unsupported=%d cert_failures=%d reason=%q",
+			predRes.Diagnostics.FastDecodeUnsupportedPlans, predRes.Diagnostics.CertificationFailures, predRes.Diagnostics.CertificationFailureReason)
+	}
+	if int64(len(predRes.Rows)) != wantRangeCount {
+		t.Fatalf("RunTypedColumnInt64PredicateScan(minlz) rows=%d want %d", len(predRes.Rows), wantRangeCount)
+	}
+
+	aggRes, err := col.RunTypedColumnInt64PredicateAggregate(TypedColumnInt64PredicateAggregateRequest{
+		Column:     "time_us",
+		Kind:       TypedColumnInt64PredicateRange,
+		Low:        rangeLow,
+		High:       rangeHigh,
+		Expression: TypedColumnInt64AggregateIdentity,
+	})
+	if err != nil {
+		t.Fatalf("RunTypedColumnInt64PredicateAggregate(minlz): %v", err)
+	}
+	if aggRes.Diagnostics.Fallback {
+		t.Fatalf("RunTypedColumnInt64PredicateAggregate(minlz) unexpectedly fell back: reason=%q", aggRes.Diagnostics.FallbackReason)
+	}
+	if aggRes.Diagnostics.DirectTypedColumnAssetReads == 0 {
+		t.Fatalf("RunTypedColumnInt64PredicateAggregate(minlz) expected direct typed-column asset reads")
+	}
+	if aggRes.Diagnostics.FastDecodeUnsupportedPlans != 0 || aggRes.Diagnostics.CertificationFailures != 0 {
+		t.Fatalf("RunTypedColumnInt64PredicateAggregate(minlz) unexpected layout/cert failure: unsupported=%d cert_failures=%d reason=%q",
+			aggRes.Diagnostics.FastDecodeUnsupportedPlans, aggRes.Diagnostics.CertificationFailures, aggRes.Diagnostics.CertificationFailureReason)
+	}
+	if aggRes.Count != wantRangeCount || aggRes.Sum != wantRangeSum {
+		t.Fatalf("RunTypedColumnInt64PredicateAggregate(minlz) count=%d sum=%d want count=%d sum=%d",
+			aggRes.Count, aggRes.Sum, wantRangeCount, wantRangeSum)
+	}
+
 	// Concurrent point reads under -race.
 	var wg sync.WaitGroup
 	errCh := make(chan error, 8)
