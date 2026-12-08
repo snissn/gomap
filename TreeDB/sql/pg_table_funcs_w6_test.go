@@ -177,6 +177,10 @@ func TestPGTableFuncsW6_RegexpSplitToTable(t *testing.T) {
 	if want := []string{"a\na"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("newline-sensitive negated class: got %v, want %v", got, want)
 	}
+	got = pgTableFuncsW6Strings(t, db, `SELECT * FROM regexp_split_to_table($1, '[^-x]+', 'n')`, "-x-y-x")
+	if want := []string{"-x-", "-x"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("newline-sensitive negated leading hyphen: got %v, want %v", got, want)
+	}
 
 	// Error cases.
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM regexp_split_to_table('a,b', ',', 'g')`, "22023", "global option")
@@ -234,6 +238,10 @@ func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
 			[]string{"[1,2,3]"},
 		},
 		{
+			`SELECT * FROM json_to_record('{"a":[[1,2],[3,4]]}') AS x(a int[])`,
+			[]string{"[[1,2],[3,4]]"},
+		},
+		{
 			`SELECT * FROM json_to_record(NULL) AS x(a int, b text)`,
 			[]string{"<NULL>", "<NULL>"},
 		},
@@ -283,6 +291,15 @@ func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
 
 	// Unsupported column type -> fail closed ErrUnsupportedSQL.
 	pgTableFuncsW6AssertUnsupported(t, db, `SELECT * FROM json_to_record('{"a":1}') AS x(a custom_unknown_type)`)
+
+	// View catalog metadata preserves declared ColumnDefs types.
+	if _, err := db.Exec(`CREATE VIEW w6_json_rec_view AS SELECT * FROM json_to_record('{"a":1,"b":true,"c":"hi"}') AS x(a int, b boolean, c text)`); err != nil {
+		t.Fatalf("create view: %v", err)
+	}
+	got := pgTableFuncsW6Strings(t, db, `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'w6_json_rec_view' ORDER BY ordinal_position`)
+	if want := []string{"a", "integer", "b", "boolean", "c", "text"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("view catalog types: got %v, want %v", got, want)
+	}
 }
 
 func TestPGTableFuncsW6_JSONToRecordSet(t *testing.T) {

@@ -426,8 +426,8 @@ func pgRegexpExcludeNewlineFromNegatedClasses(pat string) string {
 			if i+1 < len(pat) && pat[i+1] == '^' {
 				b.WriteByte('^')
 				i++
-				if i+1 < len(pat) && pat[i+1] == ']' {
-					b.WriteByte(']')
+				if i+1 < len(pat) && (pat[i+1] == ']' || pat[i+1] == '-') {
+					b.WriteByte(pat[i+1])
 					i++
 				}
 				b.WriteString(`\n`)
@@ -743,20 +743,16 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 	}
 	if strings.HasSuffix(cd.NormType, "[]") {
 		if arr, ok := raw.([]any); ok {
-			elemCD := TableFuncColDef{
-				Name:     cd.Name,
-				Type:     strings.TrimSuffix(baseType, "[]"),
-				NormType: strings.TrimSuffix(cd.NormType, "[]"),
+			elemBase := baseType
+			for strings.HasSuffix(elemBase, "[]") {
+				elemBase = strings.TrimSpace(strings.TrimSuffix(elemBase, "[]"))
 			}
-			elems := make([]query.Value, len(arr))
-			for i, item := range arr {
-				v, err := convertJSONFieldValue(item, elemCD)
-				if err != nil {
-					return query.Value{}, err
-				}
-				elems[i] = v
+			elemNorm := cd.NormType
+			for strings.HasSuffix(elemNorm, "[]") {
+				elemNorm = strings.TrimSuffix(elemNorm, "[]")
 			}
-			return query.ArrayValue(elems), nil
+			scalarCD := TableFuncColDef{Name: cd.Name, Type: elemBase, NormType: elemNorm}
+			return convertJSONArrayElems(arr, scalarCD)
 		}
 		if s, ok := raw.(string); ok {
 			v, err := evalSQLCastValue(query.StringValue(s), cd.NormType)
@@ -797,6 +793,29 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 		return query.Value{}, wrapJSONCastError(err)
 	}
 	return val, nil
+}
+
+func convertJSONArrayElems(arr []any, scalarCD TableFuncColDef) (query.Value, error) {
+	isJSONElem := scalarCD.Type == "JSON" || scalarCD.Type == "JSONB"
+	elems := make([]query.Value, len(arr))
+	for i, item := range arr {
+		if !isJSONElem {
+			if sub, ok := item.([]any); ok {
+				v, err := convertJSONArrayElems(sub, scalarCD)
+				if err != nil {
+					return query.Value{}, err
+				}
+				elems[i] = v
+				continue
+			}
+		}
+		v, err := convertJSONFieldValue(item, scalarCD)
+		if err != nil {
+			return query.Value{}, err
+		}
+		elems[i] = v
+	}
+	return query.ArrayValue(elems), nil
 }
 
 func checkJSONCharLength(s, normType string) error {
