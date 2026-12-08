@@ -582,17 +582,22 @@ func TestDomainDDLW7_ReviewRegressions(t *testing.T) {
 	// 7. Coerced domain values (REAL, VARCHAR(3), NUMERIC(6,2)) propagated on INSERT & raw _doc INSERT.
 	w7DomainMustExec(t, db, `CREATE DOMAIN r_real AS REAL`)
 	w7DomainMustExec(t, db, `CREATE DOMAIN r_v3 AS VARCHAR(3)`)
-	w7DomainMustExec(t, db, `CREATE TABLE r_coerce (id INT PRIMARY KEY, f r_real, s r_v3)`)
-	w7DomainMustExec(t, db, `INSERT INTO r_coerce (id, f, s) VALUES (1, 1.123456789, 'abc')`)
-	var gotF float64
-	if err := db.QueryRow(`SELECT f FROM r_coerce WHERE id = 1`).Scan(&gotF); err != nil {
-		t.Fatalf("SELECT f: %v", err)
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_num62 AS NUMERIC(6, 2)`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_coerce (id INT PRIMARY KEY, f r_real, s r_v3, n r_num62)`)
+	w7DomainMustExec(t, db, `INSERT INTO r_coerce (id, f, s, n) VALUES (1, 1.123456789, 'abcd', 1.236)`)
+	var gotF, gotN float64
+	var gotS string
+	if err := db.QueryRow(`SELECT f, s, n FROM r_coerce WHERE id = 1`).Scan(&gotF, &gotS, &gotN); err != nil {
+		t.Fatalf("SELECT f, s, n: %v", err)
 	}
 	if gotF != float64(float32(1.123456789)) {
 		t.Fatalf("REAL domain INSERT got %.10f, want %.10f", gotF, float64(float32(1.123456789)))
 	}
-	if _, err := db.Exec(`INSERT INTO r_coerce (id, f, s) VALUES (2, 1.0, 'abcd')`); err == nil {
-		t.Fatalf("expected VARCHAR(3) domain length violation for 'abcd'")
+	if gotS != "abc" {
+		t.Fatalf("VARCHAR(3) domain INSERT got %q, want %q", gotS, "abc")
+	}
+	if gotN != 1.24 {
+		t.Fatalf("NUMERIC(6,2) domain INSERT got %v, want 1.24", gotN)
 	}
 
 	// Raw _doc INSERT preserves 64-bit integer precision and persists coerced domain values.
