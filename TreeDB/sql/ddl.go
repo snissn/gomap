@@ -2721,12 +2721,26 @@ func inferCTASProjectionSchema(
 		}
 	}
 	// Non-extended SELECT * against a real collection compiles via compileSelectWithDatabase,
-	// which always projects (_id, _doc) rather than expanding schema columns.
+	// which expands declared RowSchema columns when present (or 0 columns for explicit
+	// zero-column tables), and projects (_id, _doc) for schemaless collections.
 	nativeStar := false
+	nativeZeroCols := false
+	var nativeRowSchema *collections.RowSchema
 	if hasStar && !sel.HasExtended && sel.From.Subquery == nil && sel.From.Name != "" && !isVirtualCatalogTable(sel.From.Name) {
 		if _, isCTE := cteSchemas[sel.From.Name]; !isCTE {
 			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && !isView {
-				nativeStar = true
+				if col, cErr := mgr.OpenCollection(sel.From.Name); cErr == nil {
+					meta := col.Meta()
+					if isExplicitZeroColumnTable(meta) {
+						nativeZeroCols = true
+					} else if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+						nativeRowSchema = meta.Options.RowSchema
+					} else {
+						nativeStar = true
+					}
+				} else {
+					nativeStar = true
+				}
 			}
 		}
 	}
@@ -2995,6 +3009,20 @@ func inferCTASProjectionSchema(
 			continue
 		}
 		if item.Star {
+			if nativeZeroCols {
+				continue
+			}
+			if nativeRowSchema != nil {
+				for _, rc := range nativeRowSchema.Columns {
+					outCols = append(outCols, rc.Name)
+					colTypeName := rowColTypeToCTASName(rc.Type)
+					if rc.ArrayElementType != "" {
+						colTypeName = rc.ArrayElementType + "[]"
+					}
+					outTypes = append(outTypes, colTypeName)
+				}
+				continue
+			}
 			if nativeStar {
 				outCols = append(outCols, "_id", "_doc")
 				outTypes = append(outTypes, "TEXT", "TEXT")

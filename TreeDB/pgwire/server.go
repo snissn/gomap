@@ -3512,7 +3512,19 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 						continue
 					}
 				}
-				// TreeDB/sql expands native SELECT * into (_id, _doc).
+				// TreeDB/sql expands native SELECT * into declared RowSchema columns
+				// (or 0 columns for explicit zero-column tables), and (_id, _doc) for
+				// schemaless collections.
+				if schema := c.lookupRowSchema(s.From.Name); schema != nil {
+					for _, sc := range schema.Columns {
+						oid := rowColDefToOID(sc)
+						if oid == 0 {
+							oid = OIDText
+						}
+						cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+					}
+					continue
+				}
 				cols = append(cols,
 					colDesc{Name: "_id", OID: OIDText},
 					colDesc{Name: "_doc", OID: OIDJSON},

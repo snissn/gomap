@@ -433,6 +433,36 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			if isExplicitZeroColumnTable(c.meta) {
 				continue
 			}
+			if c.meta.Options.RowSchema != nil && len(c.meta.Options.RowSchema.Columns) > 0 {
+				for _, col := range c.meta.Options.RowSchema.Columns {
+					colName := col.Name
+					ident := &IdentExpr{Parts: []string{colName}}
+					qe, err := c.lowerExprWithGroup(ident, c.hasAgg, groupKeyNames)
+					if err != nil {
+						return plan, err
+					}
+					outIdx := len(c.outColumns)
+					srcIdx := len(postProject)
+					postProject = append(postProject, query.NamedExpr{
+						Name: colName,
+						Expr: qe,
+					})
+					c.outColumns = append(c.outColumns, colName)
+					if rowSchemaHasArrayCol(c.meta.Options.RowSchema, colName) {
+						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+					}
+					c.outColExprs = append(c.outColExprs, qe)
+					c.outColIsVecDist = append(c.outColIsVecDist, false)
+					if outIdx != srcIdx {
+						c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+							OutColIdx:    outIdx,
+							SourceColIdx: srcIdx,
+							Field:        "",
+						})
+					}
+				}
+				continue
+			}
 			outIDIdx := len(c.outColumns)
 			srcIDIdx := len(postProject)
 			postProject = append(postProject,
