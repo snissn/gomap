@@ -688,25 +688,17 @@ func (c *jpEvalCtx) appendRes(out []jsonbNode, item jsonbNode) ([]jsonbNode, err
 
 func (c *jpEvalCtx) unwrapArraysLax(in []jsonbNode) ([]jsonbNode, error) {
 	var out []jsonbNode
-	var unwrap func(item jsonbNode, depth int) error
-	unwrap = func(item jsonbNode, depth int) error {
-		if depth > maxJSONBDepth {
-			return fmt.Errorf("json nesting depth exceeds maximum %d", maxJSONBDepth)
-		}
+	var err error
+	for _, item := range in {
 		if item.kind == jsonbArray {
 			for _, e := range item.elems {
-				if err := unwrap(e, depth+1); err != nil {
-					return err
+				if out, err = c.appendRes(out, e); err != nil {
+					return nil, err
 				}
 			}
-			return nil
+			continue
 		}
-		var err error
-		out, err = c.appendRes(out, item)
-		return err
-	}
-	for _, item := range in {
-		if err := unwrap(item, 0); err != nil {
+		if out, err = c.appendRes(out, item); err != nil {
 			return nil, err
 		}
 	}
@@ -1006,31 +998,98 @@ func evalCmpOrder(cmp int, op jpCmpOp) jpTriBool {
 	return jpFalse
 }
 
+type jpDecimal struct {
+	neg bool
+	sig string
+	exp *big.Int
+}
+
+func parseJSONDecimal(s string) (jpDecimal, bool) {
+	if s == "" {
+		return jpDecimal{}, false
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if s[0] == '+' {
+		s = s[1:]
+	}
+	mant := s
+	exp := new(big.Int)
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		mant = s[:idx]
+		if _, ok := exp.SetString(s[idx+1:], 10); !ok {
+			return jpDecimal{}, false
+		}
+	}
+	intLen := len(mant)
+	digits := mant
+	if dot := strings.IndexByte(mant, '.'); dot >= 0 {
+		intLen = dot
+		digits = mant[:dot] + mant[dot+1:]
+	}
+	if len(digits) == 0 {
+		return jpDecimal{}, false
+	}
+	first := -1
+	last := -1
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return jpDecimal{}, false
+		}
+		if digits[i] != '0' {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return jpDecimal{}, true
+	}
+	exp.Add(exp, big.NewInt(int64(intLen-first)))
+	return jpDecimal{neg: neg, sig: digits[first : last+1], exp: exp}, true
+}
+
 func compareJSONNumbers(a, b string) (int, bool) {
 	if a == b {
 		return 0, true
 	}
-	smallExp := func(s string) bool {
-		idx := strings.IndexAny(s, "eE")
-		if idx < 0 {
-			return true
-		}
-		exp, err := strconv.ParseInt(s[idx+1:], 10, 64)
-		return err == nil && exp >= -1000 && exp <= 1000
-	}
-	if len(a) <= 100 && len(b) <= 100 && smallExp(a) && smallExp(b) {
-		if ra, ok1 := new(big.Rat).SetString(a); ok1 {
-			if rb, ok2 := new(big.Rat).SetString(b); ok2 {
-				return ra.Cmp(rb), true
-			}
-		}
-	}
-	fa, ok1 := new(big.Float).SetPrec(256).SetString(a)
-	fb, ok2 := new(big.Float).SetPrec(256).SetString(b)
+	da, ok1 := parseJSONDecimal(a)
+	db, ok2 := parseJSONDecimal(b)
 	if !ok1 || !ok2 {
 		return 0, false
 	}
-	return fa.Cmp(fb), true
+	if da.sig == "" && db.sig == "" {
+		return 0, true
+	}
+	if da.sig == "" {
+		if db.neg {
+			return 1, true
+		}
+		return -1, true
+	}
+	if db.sig == "" {
+		if da.neg {
+			return -1, true
+		}
+		return 1, true
+	}
+	if da.neg != db.neg {
+		if da.neg {
+			return -1, true
+		}
+		return 1, true
+	}
+	cmp := da.exp.Cmp(db.exp)
+	if cmp == 0 {
+		cmp = strings.Compare(da.sig, db.sig)
+	}
+	if da.neg {
+		cmp = -cmp
+	}
+	return cmp, true
 }
 
 // ---------------------------------------------------------------------------

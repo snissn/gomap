@@ -258,12 +258,19 @@ func TestJSONPathW6_StrictLaxAndSilent(t *testing.T) {
 		}
 	}
 
-	// Lax mode auto-wraps non-arrays for [0] / [*] and auto-unwraps arrays for .key / .*.
+	// Lax mode auto-wraps non-arrays for [0] / [*] and auto-unwraps one level per step.
 	if got := jsonpathW6QueryString(t, db, `SELECT jsonb_path_query_array('{"a":1}', '$[0].a')`); !got.Valid || got.String != `[1]` {
 		t.Fatalf("lax auto-wrap = %+v, want [1]", got)
 	}
 	if got := jsonpathW6QueryString(t, db, `SELECT jsonb_path_query_array('[{"a":1},{"a":2}]', '$.a')`); !got.Valid || got.String != `[1,2]` {
 		t.Fatalf("lax auto-unwrap = %+v, want [1,2]", got)
+	}
+	// Regression: lax unwrap is one level per step (not recursive flattening).
+	if got := jsonpathW6QueryString(t, db, `SELECT jsonb_path_query_array('[[1]]', '$ ? (@ == 1)')`); !got.Valid || got.String != `[[1]]` {
+		t.Fatalf("lax 1-level unwrap [[1]] = %+v, want [[1]]", got)
+	}
+	if got := jsonpathW6QueryString(t, db, `SELECT jsonb_path_query_array('[[[1]]]', '$ ? (@ == 1)')`); !got.Valid || got.String != `[]` {
+		t.Fatalf("lax 1-level unwrap [[[1]]] = %+v, want []", got)
 	}
 }
 
@@ -315,11 +322,25 @@ func TestJSONPathW6_QueryFirstArrayAndTableFunc(t *testing.T) {
 		t.Fatalf("FROM jsonb_path_query_tz = %v, want %v", gotRowsTZ, wantRowsTZ)
 	}
 
-	// Numeric exact equality (1 == 1.0, large integer precision).
+	// Numeric exact equality (1 == 1.0, large integer precision, >100-digit exact decimal comparison).
 	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{"n":1.0}', '$.n == 1')`); !got.Valid || !got.Bool {
 		t.Fatalf("numeric 1.0 == 1 = %+v, want true", got)
 	}
 	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{"n":18446744073709551617}', '$.n == 18446744073709551616')`); !got.Valid || got.Bool {
 		t.Fatalf("big int precision = %+v, want false", got)
+	}
+	tenPow100 := "1" + "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+	tenPow100Plus1 := "1" + "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match($1, $2)`, `{"n":`+tenPow100Plus1+`}`, `$.n == `+tenPow100); !got.Valid || got.Bool {
+		t.Fatalf("10^100+1 == 10^100 = %+v, want false", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match($1, $2)`, `{"n":`+tenPow100Plus1+`}`, `$.n > `+tenPow100); !got.Valid || !got.Bool {
+		t.Fatalf("10^100+1 > 10^100 = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match($1, '$.n == 1e100')`, `{"n":`+tenPow100+`}`); !got.Valid || !got.Bool {
+		t.Fatalf("10^100 == 1e100 = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{"n":-0.0}', '$.n == 0')`); !got.Valid || !got.Bool {
+		t.Fatalf("-0.0 == 0 = %+v, want true", got)
 	}
 }
