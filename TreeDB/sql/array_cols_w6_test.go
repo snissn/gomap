@@ -305,6 +305,19 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("JOIN array cols = (%q, %q), want both {updated,\"a,b\"}", leftTags, rightTags)
 	}
 
+	// UPDATE ... FROM ... RETURNING must preserve PG array text format for both target and FROM columns.
+	var updTargetNums, updFromTags string
+	if err := db.QueryRowContext(ctx, `
+		UPDATE arr_dml SET nums = '{7,8}' FROM arr_copy s
+		WHERE arr_dml.id = s.id AND arr_dml.id = 1
+		RETURNING arr_dml.nums, s.tags
+	`).Scan(&updTargetNums, &updFromTags); err != nil {
+		t.Fatalf("UPDATE FROM RETURNING array cols: %v", err)
+	}
+	if updTargetNums != "{7,8}" || updFromTags != `{updated,"a,b"}` {
+		t.Fatalf("UPDATE FROM RETURNING = (%q, %q), want ({7,8}, {updated,\"a,b\"})", updTargetNums, updFromTags)
+	}
+
 	// Extended GROUP BY (via CTE) preserves PG array formatting on grouped array key.
 	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT tags FROM arr_copy) SELECT tags FROM c GROUP BY tags`); got != `{updated,"a,b"}` {
 		t.Fatalf("CTE GROUP BY array col = %q, want %q", got, `{updated,"a,b"}`)

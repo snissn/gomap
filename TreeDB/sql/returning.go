@@ -161,6 +161,13 @@ func attachFromColsForReturning(
 		outHidden[nTarget+i] = true
 	}
 
+	var outAsPGArrayCols []bool
+	if len(targetTbl.asPGArrayCols) > 0 || len(fromTbl.asPGArrayCols) > 0 {
+		outAsPGArrayCols = make([]bool, nTarget+nFrom)
+		copy(outAsPGArrayCols[:nTarget], targetTbl.asPGArrayCols)
+		copy(outAsPGArrayCols[nTarget:], fromTbl.asPGArrayCols)
+	}
+
 	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
 	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
 
@@ -226,6 +233,7 @@ func attachFromColsForReturning(
 	return &memTable{
 		columns:       outCols,
 		hidden:        outHidden,
+		asPGArrayCols: outAsPGArrayCols,
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
 		databaseName:  targetTbl.databaseName,

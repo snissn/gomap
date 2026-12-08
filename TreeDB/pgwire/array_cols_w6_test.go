@@ -52,4 +52,18 @@ func TestPGWire_ArrayColumnsOIDsAndCopyFailClosedW6(t *testing.T) {
 	if pgErr.Code != SQLStateFeatureNotSupported {
 		t.Fatalf("COPY TEXT array error SQLSTATE = %q (msg=%q), want %q", pgErr.Code, pgErr.Message, SQLStateFeatureNotSupported)
 	}
+
+	// Binary result format for array OIDs must fail closed (0A000) rather than
+	// emitting ASCII PG array text tagged as binary.
+	for _, oid := range []uint32{OIDInt4Array, OIDTextArray, OIDByteaArray, OIDFloat8Array, OIDBoolArray, OIDJSONArray} {
+		if _, err := appendEncodedValue(nil, `{1,2}`, oid, FormatBinary); err == nil {
+			t.Fatalf("expected binary format error for array OID %d, got nil", oid)
+		} else if pe, ok := err.(*PGError); !ok || pe.Code != SQLStateFeatureNotSupported {
+			t.Fatalf("binary format error for array OID %d = %v, want PGError %s", oid, err, SQLStateFeatureNotSupported)
+		}
+		got, err := appendEncodedValue(nil, `{1,2}`, oid, FormatText)
+		if err != nil || string(got) != `{1,2}` {
+			t.Fatalf("text format for array OID %d = (%q, %v), want ({1,2}, nil)", oid, string(got), err)
+		}
+	}
 }

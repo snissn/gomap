@@ -831,7 +831,24 @@ func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte,
 	}
 }
 
+func isUnsupportedBinaryArrayOID(oid uint32) bool {
+	switch oid {
+	case OIDJSONArray, OIDBoolArray, OIDByteaArray, OIDInt2Array, OIDInt4Array,
+		OIDTextArray, OIDInt8Array, OIDFloat4Array, OIDFloat8Array, OIDArrayOID,
+		OIDNumericArray, OIDJSONBArray:
+		return true
+	default:
+		return false
+	}
+}
+
 func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byte, error) {
+	if isUnsupportedBinaryArrayOID(oid) {
+		return dst, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
+		}
+	}
 	switch oid {
 	case OIDText, OIDVarchar, OIDJSON:
 		return appendEncodedQueryValueText(dst, v, oid)
@@ -932,6 +949,12 @@ func appendEncodedValue(dst []byte, v any, oid uint32, format int16) ([]byte, er
 }
 
 func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
+	if isUnsupportedBinaryArrayOID(oid) {
+		return dst, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
+		}
+	}
 	// When the advertised column OID is a text or JSON type, PostgreSQL binary
 	// format transmits UTF-8 text bytes (prefixed with version 1 for JSONB),
 	// matching the advertised OID even if the Go runtime value is numeric/bool.
@@ -944,6 +967,10 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	case OIDNameArray:
 		if elems, ok := decodeStringArrayValue(v); ok {
 			return appendPGNameArrayBinary(dst, elems), nil
+		}
+		return dst, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("binary result format is not supported for array type OID %d", oid),
 		}
 	}
 	switch x := v.(type) {
