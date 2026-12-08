@@ -5121,7 +5121,21 @@ func execAlterDocumentTableAddColumnWithDefault(
 			if end > len(savedIDs) {
 				end = len(savedIDs)
 			}
-			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
+			if format == collections.DocumentFormatTemplateV1 && hasDefault {
+				var enc collections.TemplateV1Encoder
+				chunkDocs := savedDocs[start:end]
+				encoded := make([][]byte, len(chunkDocs))
+				for i, rawJSON := range chunkDocs {
+					b, encErr := enc.EncodeDocumentJSON(rawJSON)
+					if encErr != nil {
+						return encErr
+					}
+					encoded[i] = b
+				}
+				if _, err := tempCol.InsertBatchWithTemplateV1Encoder(savedIDs[start:end], encoded, &enc); err != nil {
+					return err
+				}
+			} else if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
 				return err
 			}
 		}
