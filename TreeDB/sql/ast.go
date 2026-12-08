@@ -330,24 +330,39 @@ type DDLOption struct {
 	IsList bool
 }
 
+// CreateTableLikeClause represents a LIKE source_table [INCLUDING|EXCLUDING ...]
+// item inside a CREATE TABLE (...) column/constraint list.
+type CreateTableLikeClause struct {
+	SourceTable        string
+	InsertAt           int  // index in CreateTableStmt.Columns where this LIKE clause appeared
+	IncludeDefaults    bool // INCLUDING DEFAULTS / ALL
+	IncludeConstraints bool // INCLUDING CONSTRAINTS / ALL
+	IncludeIndexes     bool // INCLUDING INDEXES / ALL
+}
+
 // CreateTableStmt represents:
-// CREATE [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)]
+// CREATE [UNLOGGED | [LOCAL] TEMP | TEMPORARY] TABLE [IF NOT EXISTS] name
 //
+//	[(col type [NOT NULL | NULL] [PRIMARY KEY] | LIKE src [INCLUDING|EXCLUDING ...], ...)]
 //	[ENGINE = document|row|column|hybrid|vector]
 //	[WITH (key = val, ...)]
 type CreateTableStmt struct {
-	Name        string
-	Temporary   bool
-	IfNotExists bool
-	Columns     []ColumnDef
-	Checks      []CheckConstraintDef
-	ForeignKeys []ForeignKeyConstraintDef
-	Engine      string
-	HasEngine   bool
-	Options     []DDLOption
-	AsSelect    *SelectStmt
-	WithNoData  bool
-	NumParam    int
+	Name            string
+	Temporary       bool
+	Unlogged        bool
+	IfNotExists     bool
+	Columns         []ColumnDef
+	HasColumnList   bool // true when (...) was explicitly written, including empty ()
+	Likes           []CreateTableLikeClause
+	TablePrimaryKey string // deferred table-level PRIMARY KEY column resolved after LIKE expansion
+	Checks          []CheckConstraintDef
+	ForeignKeys     []ForeignKeyConstraintDef
+	Engine          string
+	HasEngine       bool
+	Options         []DDLOption
+	AsSelect        *SelectStmt
+	WithNoData      bool
+	NumParam        int
 }
 
 func (*CreateTableStmt) stmtNode() {}

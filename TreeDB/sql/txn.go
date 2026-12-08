@@ -1037,7 +1037,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
-	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateTypeStmt, *DropTypeStmt:
+	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -2879,6 +2879,28 @@ func loadCollectionToMemTableInTx(
 			return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil
 		}
 		return raw, query.NullValue(), false, nil
+	}
+
+	if isExplicitZeroColumnTable(meta) {
+		tbl := newMemTable(nil)
+		var scanned int64
+		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
+			scanned++
+			if scanned&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			tbl.rows = append(tbl.rows, []query.Value{})
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if truncated && opts.MaxScanDocs > 0 {
+			return nil, fmt.Errorf("treedb/sql: scan exceeded MaxScanDocs (%d) on table %q", opts.MaxScanDocs, name)
+		}
+		return tbl.cloneWithAlias(alias, name), nil
 	}
 
 	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {

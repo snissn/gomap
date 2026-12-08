@@ -31,6 +31,7 @@ func pgTableFuncErr(code, format string, a ...any) error {
 func isPGTableFunc(name string) bool {
 	switch name {
 	case "UNNEST", "PG_INPUT_ERROR_INFO",
+		"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
 		"STRING_TO_TABLE", "REGEXP_SPLIT_TO_TABLE",
 		"JSON_TO_RECORD", "JSONB_TO_RECORD",
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":

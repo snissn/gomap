@@ -352,7 +352,7 @@ func (c *Connector) StreamSelectParams(
 	}
 	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil ||
-		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) {
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
 		return nil, false, nil
 	}
 	if sel.NumParam >= 0 && len(params) != sel.NumParam {
@@ -984,6 +984,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	}
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
+	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
+		return nil, err
+	} else {
+		stmt = expanded
+	}
 	if c.activeTx != nil {
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
@@ -1184,6 +1189,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	if g, ok := stmt.(*GrantStmt); ok {
 		return c.execGrant(ctx, g, args) // validated no-op, also inside transactions
 	}
+	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
+		return nil, err
+	} else {
+		stmt = expanded
+	}
 	if c.activeTx != nil {
 		return c.execDMLASTInTx(ctx, stmt, args)
 	}
@@ -1366,6 +1376,18 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *CreateFunctionStmt:
+		if err := ExecCreateFunction(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropFunctionStmt:
+		if err := ExecDropFunction(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	default:
 		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, or TRUNCATE", ErrSyntax)
 	}
@@ -1401,7 +1423,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt, *CreateTypeStmt, *DropTypeStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
 		return 0
 	default:
 		return -1

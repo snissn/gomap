@@ -831,6 +831,8 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		wantMin, wantMax = 1, 1
 	case "PG_INPUT_ERROR_INFO":
 		wantMin, wantMax = 2, 2
+	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
+		wantMin, wantMax = 2, 4
 	case "STRING_TO_TABLE", "REGEXP_SPLIT_TO_TABLE":
 		wantMin, wantMax = 2, 3
 	case "JSON_TO_RECORD", "JSONB_TO_RECORD", "JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
@@ -2826,8 +2828,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
-			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+		if len(id.Parts) == 2 && p.cur.Kind == TokLParen {
+			if strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public") {
+				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+			}
+			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[0] + "." + id.Parts[1]))
 		}
 		return id, nil
 
@@ -2846,8 +2851,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
-				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+			if len(id.Parts) == 2 && p.cur.Kind == TokLParen {
+				if strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public") {
+					return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+				}
+				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[0] + "." + id.Parts[1]))
 			}
 			return id, nil
 		}
@@ -3116,7 +3124,7 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "NUMERIC", "DECIMAL",
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
-		"JSON", "JSONB", "UUID", "BYTEA", "OID",
+		"JSON", "JSONB", "JSONPATH", "UUID", "BYTEA", "OID",
 		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
 		return true
 	default:
@@ -3163,6 +3171,9 @@ func sqlHexVal(c byte) (byte, bool) {
 }
 
 func decodeSQLStringToken(tok Token) (string, error) {
+	if tok.Quote == '$' {
+		return tok.Raw, nil
+	}
 	if tok.Quote != 'E' {
 		return unescapeSQLQuote(tok.Raw, '\''), nil
 	}
@@ -3487,13 +3498,19 @@ func (p *parser) parseCreate() (Stmt, error) {
 		if _, err := p.expect(TokReplace); err != nil {
 			return nil, err
 		}
-		if p.cur.Kind != TokView {
-			return nil, fmt.Errorf("%w: expected VIEW after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		if p.cur.Kind == TokView {
+			return p.parseCreateView(true)
 		}
-		return p.parseCreateView(true)
+		if p.isIdentWord("FUNCTION") {
+			return p.parseCreateFunction(true)
+		}
+		return nil, fmt.Errorf("%w: expected VIEW or FUNCTION after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	if p.cur.Kind == TokView {
 		return p.parseCreateView(false)
+	}
+	if p.isIdentWord("FUNCTION") {
+		return p.parseCreateFunction(false)
 	}
 	if p.isIdentWord("TABLE") {
 		return p.parseCreateTable(false)
@@ -3504,6 +3521,18 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleCreate)
 	}
+	if p.isIdentWord("LOCAL") {
+		p.advance()
+		if !p.isIdentWord("TEMP") && !p.isIdentWord("TEMPORARY") {
+			return nil, fmt.Errorf("%w: expected TEMP or TEMPORARY after CREATE LOCAL, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		kw := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		if !p.isIdentWord("TABLE") {
+			return nil, fmt.Errorf("%w: expected TABLE after CREATE LOCAL %s, got %q at offset %d", ErrSyntax, kw, p.cur.Raw, p.cur.Pos)
+		}
+		return p.parseCreateTable(true)
+	}
 	if p.isIdentWord("TEMP") || p.isIdentWord("TEMPORARY") {
 		kw := strings.ToUpper(p.cur.Raw)
 		p.advance()
@@ -3511,6 +3540,18 @@ func (p *parser) parseCreate() (Stmt, error) {
 			return nil, fmt.Errorf("%w: expected TABLE after CREATE %s, got %q at offset %d", ErrSyntax, kw, p.cur.Raw, p.cur.Pos)
 		}
 		return p.parseCreateTable(true)
+	}
+	if p.isIdentWord("UNLOGGED") {
+		p.advance()
+		if !p.isIdentWord("TABLE") {
+			return nil, fmt.Errorf("%w: expected TABLE after CREATE UNLOGGED, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		stmt, err := p.parseCreateTable(false)
+		if err != nil {
+			return nil, err
+		}
+		stmt.Unlogged = true
+		return stmt, nil
 	}
 	if p.isIdentWord("INDEX") {
 		return p.parseCreateIndex(IndexKindBTree, false)
@@ -3628,6 +3669,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	}
 	if p.isIdentWord("TYPE") {
 		return p.parseDropType()
+	}
+	if p.isIdentWord("FUNCTION") {
+		return p.parseDropFunction()
 	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
@@ -3941,45 +3985,59 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	}
 	stmt.Name = name
 
+	hasColList := false
 	if p.cur.Kind == TokLParen {
+		hasColList = true
+		stmt.HasColumnList = true
 		p.advance()
 		if p.cur.Kind == TokRParen {
-			return nil, fmt.Errorf("%w: CREATE TABLE column list cannot be empty", ErrSyntax)
-		}
-		var tablePKCol string
-		for {
-			if p.isTableConstraintStart() {
-				if err := p.parseTableConstraint(stmt, &tablePKCol); err != nil {
-					return nil, err
+			p.advance()
+		} else {
+			var tablePKCol string
+			for {
+				if p.cur.Kind == TokLike {
+					lc, err := p.parseCreateTableLikeClause(len(stmt.Columns))
+					if err != nil {
+						return nil, err
+					}
+					stmt.Likes = append(stmt.Likes, lc)
+				} else if p.isTableConstraintStart() {
+					if err := p.parseTableConstraint(stmt, &tablePKCol); err != nil {
+						return nil, err
+					}
+				} else {
+					col, err := p.parseColumnDef()
+					if err != nil {
+						return nil, err
+					}
+					stmt.Columns = append(stmt.Columns, col)
 				}
-			} else {
-				col, err := p.parseColumnDef()
-				if err != nil {
-					return nil, err
+				if p.cur.Kind == TokComma {
+					p.advance()
+					continue
 				}
-				stmt.Columns = append(stmt.Columns, col)
+				break
 			}
-			if p.cur.Kind == TokComma {
-				p.advance()
-				continue
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
 			}
-			break
-		}
-		if _, err := p.expect(TokRParen); err != nil {
-			return nil, err
-		}
-		if tablePKCol != "" {
-			found := false
-			for i := range stmt.Columns {
-				if stmt.Columns[i].Name == tablePKCol {
-					stmt.Columns[i].PrimaryKey = true
-					stmt.Columns[i].Nullable = false
-					found = true
-					break
+			if tablePKCol != "" {
+				found := false
+				for i := range stmt.Columns {
+					if stmt.Columns[i].Name == tablePKCol {
+						stmt.Columns[i].PrimaryKey = true
+						stmt.Columns[i].Nullable = false
+						found = true
+						break
+					}
 				}
-			}
-			if !found {
-				return nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, tablePKCol, stmt.Name)
+				if !found {
+					if len(stmt.Likes) > 0 {
+						stmt.TablePrimaryKey = tablePKCol
+					} else {
+						return nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, tablePKCol, stmt.Name)
+					}
+				}
 			}
 		}
 	}
@@ -4037,7 +4095,7 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 
 	if p.cur.Kind == TokAs {
 		p.advance() // consume AS
-		if len(stmt.Columns) > 0 {
+		if hasColList {
 			return nil, fmt.Errorf("%w: CREATE TABLE ... AS SELECT does not support typed column definitions", ErrSyntax)
 		}
 		var sel *SelectStmt
@@ -4083,6 +4141,53 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	}
 
 	return stmt, nil
+}
+
+func (p *parser) parseCreateTableLikeClause(insertAt int) (CreateTableLikeClause, error) {
+	if _, err := p.expect(TokLike); err != nil {
+		return CreateTableLikeClause{}, err
+	}
+	src, err := p.parseTableName()
+	if err != nil {
+		return CreateTableLikeClause{}, err
+	}
+	lc := CreateTableLikeClause{
+		SourceTable: src,
+		InsertAt:    insertAt,
+	}
+	for p.isIdentWord("INCLUDING") || p.isIdentWord("EXCLUDING") {
+		include := p.isIdentWord("INCLUDING")
+		action := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		if p.cur.Kind != TokIdent && !isSoftIdentKeyword(p.cur.Kind) {
+			return CreateTableLikeClause{}, fmt.Errorf("%w: expected LIKE option after %s, got %q at offset %d", ErrSyntax, action, p.cur.Raw, p.cur.Pos)
+		}
+		opt := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		switch opt {
+		case "DEFAULTS":
+			lc.IncludeDefaults = include
+		case "CONSTRAINTS":
+			lc.IncludeConstraints = include
+		case "INDEXES":
+			lc.IncludeIndexes = include
+		case "ALL":
+			lc.IncludeDefaults = include
+			lc.IncludeConstraints = include
+			lc.IncludeIndexes = include
+		case "COMMENTS", "COMPRESSION", "STATISTICS", "STORAGE":
+			// TreeDB does not persist column comments, compression, extended
+			// statistics, or storage parameters; both INCLUDING and EXCLUDING
+			// are exact no-ops.
+		case "GENERATED", "IDENTITY":
+			if include {
+				return CreateTableLikeClause{}, fmt.Errorf("%w: CREATE TABLE ... LIKE ... INCLUDING %s is not supported", ErrUnsupportedSQL, opt)
+			}
+		default:
+			return CreateTableLikeClause{}, fmt.Errorf("%w: invalid CREATE TABLE ... LIKE option %q after %s", ErrSyntax, opt, action)
+		}
+	}
+	return lc, nil
 }
 
 func isSerialSQLType(typeName string) bool {
@@ -5077,6 +5182,17 @@ func splitSQLStatements(src string) ([]string, error) {
 				}
 				i++
 			}
+		case '$':
+			if tagEnd, ok := scanDollarQuoteTag(src, i); ok {
+				tag := src[i:tagEnd]
+				closeIdx := strings.Index(src[tagEnd:], tag)
+				if closeIdx < 0 {
+					return nil, fmt.Errorf("%w: unterminated dollar-quoted string at offset %d", ErrSyntax, i)
+				}
+				i = tagEnd + closeIdx + len(tag)
+				continue
+			}
+			i++
 		case '-':
 			if i+1 < n && src[i+1] == '-' {
 				i += 2

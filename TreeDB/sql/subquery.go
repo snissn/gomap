@@ -1416,6 +1416,11 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	if !ok {
 		return nil, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
+	if expanded, expErr := expandUserFunctionsInStmt(ec.ctx, ec.mgr, viewSel); expErr != nil {
+		return nil, expErr
+	} else if expSel, ok := expanded.(*SelectStmt); ok {
+		viewSel = expSel
+	}
 	// Evaluate persisted view in an isolated CTE namespace so caller CTEs cannot
 	// shadow tables referenced by the view definition, while retaining shared
 	// memory accounting and cycle detection.
@@ -1516,6 +1521,29 @@ func navigateNestedValue(v query.Value, subPath string) query.Value {
 
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
 	meta := col.Meta()
+	if isExplicitZeroColumnTable(meta) {
+		opts := ec.opts
+		opts.NullSemantics = query.NullSemanticsSQL
+		cp, err := query.Compile(col, ec.mgr, query.QueryPlan{
+			CollectionName: name,
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+			},
+		}, opts)
+		if err != nil {
+			return nil, err
+		}
+		res, err := cp.Execute(ec.ctx)
+		if err != nil {
+			return nil, err
+		}
+		tbl := newMemTable(nil)
+		tbl.rows = make([][]query.Value, len(res.Rows))
+		for i := range res.Rows {
+			tbl.rows[i] = []query.Value{}
+		}
+		return tbl.cloneWithAlias(alias, name), nil
+	}
 	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
 		hasID := false
 		hasDoc := false
