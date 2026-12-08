@@ -463,7 +463,7 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		out := make([]catalogColumnInfo, 0, len(meta.Options.RowSchema.Columns))
 		for _, sc := range meta.Options.RowSchema.Columns {
-			oid, typlen, dataType, udtName := rowColTypeToCatalogMeta(sc.Type)
+			oid, typlen, dataType, udtName := rowColDefToCatalogMeta(sc)
 			out = append(out, catalogColumnInfo{
 				name:     sc.Name,
 				oid:      oid,

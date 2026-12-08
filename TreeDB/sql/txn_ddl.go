@@ -558,10 +558,11 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
-		Name:          colDef.Name,
-		Type:          mc.rowType,
-		Nullable:      colDef.Nullable,
-		AutoIncrement: colDef.AutoIncrement,
+		Name:             colDef.Name,
+		Type:             mc.rowType,
+		Nullable:         colDef.Nullable,
+		AutoIncrement:    colDef.AutoIncrement,
+		ArrayElementType: mc.arrayElemType,
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -805,6 +806,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			if mc.isVector || colPlan.def.Type == collections.RowColFloat32Vector {
 				return nil, fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
+			}
+			if mc.arrayElemType != "" || colPlan.def.ArrayElementType != "" {
+				return nil, fmt.Errorf("%w: ALTER COLUMN TYPE involving array columns is not supported", ErrUnsupportedSQL)
 			}
 			if colPlan.def.AutoIncrement && mc.rowType != collections.RowColInt64 {
 				return nil, fmt.Errorf("%w: SERIAL column %q can only change to an integer type", ErrUnsupportedSQL, colPlan.def.Name)

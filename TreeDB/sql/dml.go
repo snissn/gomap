@@ -418,7 +418,7 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 				if sc.PrimaryKey {
 					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
 				}
-				if sc.Type != collections.RowColJSON {
+				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
 					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
 				}
 			} else {
@@ -632,6 +632,16 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires bytes", col.Name)
 		}
 	case collections.RowColJSON:
+		if col.ArrayElementType != "" {
+			rv, err := evalArrayColRowValue(op.Val, col)
+			if err != nil {
+				return collections.TemplateV1FieldPatch{}, err
+			}
+			if rv.IsNull {
+				return collections.PatchSetNull(op.Path), nil
+			}
+			return collections.PatchSetRawJSON(op.Path, rv.Bytes), nil
+		}
 		switch op.Val.Kind {
 		case query.KindString, query.KindBytes:
 			trimmed := bytes.TrimSpace(op.Val.Bytes)
@@ -1231,7 +1241,23 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 			if op.RowCol != nil && !op.Val.IsNullOrMissing() {
 				switch op.RowCol.Type {
 				case collections.RowColJSON:
-					if op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes {
+					if op.RowCol.ArrayElementType != "" {
+						rv, err := evalArrayColRowValue(op.Val, *op.RowCol)
+						if err != nil {
+							return err
+						}
+						if rv.IsNull {
+							val = nil
+						} else {
+							var parsed any
+							dec := json.NewDecoder(bytes.NewReader(rv.Bytes))
+							dec.UseNumber()
+							if err := dec.Decode(&parsed); err != nil {
+								return fmt.Errorf("treedb/sql: invalid array value for column %q: %w", op.RowCol.Name, err)
+							}
+							val = parsed
+						}
+					} else if op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes {
 						var parsed any
 						dec := json.NewDecoder(bytes.NewReader(op.Val.Bytes))
 						dec.UseNumber()
@@ -2752,6 +2778,9 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string", col.Name)
 		}
 	case collections.RowColJSON:
+		if col.ArrayElementType != "" {
+			return evalArrayColRowValue(v, col)
+		}
 		switch v.Kind {
 		case query.KindString, query.KindBytes:
 			if !json.Valid(v.Bytes) {
@@ -3415,7 +3444,7 @@ func evalMultiUpdateOps(
 				if sc.PrimaryKey {
 					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
 				}
-				if sc.Type != collections.RowColJSON {
+				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
 					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
 				}
 			} else {

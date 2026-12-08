@@ -1,0 +1,217 @@
+package sql
+
+import (
+	"database/sql/driver"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+// parseArrayColumnTypeName splits trailing "[]" dimensions from a normalized
+// SQL column type name (e.g. "INT[][]" -> "INT", true).
+func parseArrayColumnTypeName(rawTypeName string) (base string, isArray bool) {
+	s := strings.ToUpper(strings.TrimSpace(rawTypeName))
+	for strings.HasSuffix(s, "[]") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, "[]"))
+		isArray = true
+	}
+	return s, isArray
+}
+
+// normalizeArrayElementType validates a scalar SQL base type for an array
+// column and returns its canonical element type name stored in
+// RowColumnDef.ArrayElementType.
+func normalizeArrayElementType(base string) (string, bool) {
+	switch strings.ToUpper(strings.TrimSpace(base)) {
+	case "SMALLINT", "INT2":
+		return "INT2", true
+	case "INT", "INTEGER", "INT4":
+		return "INT4", true
+	case "BIGINT", "INT8", "INT64", "UBIGINT", "UINT64", "UINT", "UINT32":
+		return "INT8", true
+	case "OID":
+		return "OID", true
+	case "FLOAT4", "REAL":
+		return "FLOAT4", true
+	case "FLOAT", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
+		return "FLOAT8", true
+	case "NUMERIC", "DECIMAL":
+		return "NUMERIC", true
+	case "BOOL", "BOOLEAN":
+		return "BOOL", true
+	case "TEXT", "STRING", "VARCHAR", "CHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ":
+		return "TEXT", true
+	case "NAME":
+		return "NAME", true
+	case "INTERVAL":
+		return "INTERVAL", true
+	case "INET":
+		return "INET", true
+	case "CIDR":
+		return "CIDR", true
+	case "TIMETZ":
+		return "TIMETZ", true
+	case "MONEY":
+		return "MONEY", true
+	case "REGCLASS":
+		return "REGCLASS", true
+	case "REGTYPE":
+		return "REGTYPE", true
+	case "REGPROC":
+		return "REGPROC", true
+	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
+		return "BYTEA", true
+	case "JSON", "JSONB":
+		return "JSON", true
+	default:
+		return "", false
+	}
+}
+
+func arrayCastElementTarget(elemType string) string {
+	switch strings.ToUpper(strings.TrimSpace(elemType)) {
+	case "JSON", "JSONB":
+		return "TEXT"
+	default:
+		return strings.ToUpper(strings.TrimSpace(elemType))
+	}
+}
+
+// encodeByteaArrayLeavesForJSON recursively converts KindBytes leaves in an
+// array value to PG hex-prefixed KindString ("\x...") so they survive JSON
+// storage and format back in PG array text format without base64 corruption.
+func encodeByteaArrayLeavesForJSON(v query.Value) query.Value {
+	switch v.Kind {
+	case query.KindArray:
+		out := make([]query.Value, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = encodeByteaArrayLeavesForJSON(e)
+		}
+		return query.ArrayValue(out)
+	case query.KindBytes:
+		return query.StringValue(`\x` + hex.EncodeToString(v.Bytes))
+	default:
+		return v
+	}
+}
+
+// evalArrayColRowValue validates and converts an INSERT/UPDATE value for a
+// RowSchema array column (Type == RowColJSON, ArrayElementType != "") into
+// canonical RowColJSON bytes. Accepts ARRAY[...] (KindArray), PG array string
+// literals ('{1,2}', '{"a","b"}', '{}', '{{1,2},{3,4}}'), and NULL.
+func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collections.RowValue, error) {
+	if v.IsNullOrMissing() {
+		if !col.Nullable {
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+		}
+		return collections.RowNull(), nil
+	}
+	in := v
+	if in.Kind == query.KindBytes {
+		in = query.StringValue(string(in.Bytes))
+	}
+	target := arrayCastElementTarget(col.ArrayElementType) + "[]"
+	casted, err := query.EvalCastValue(in, target, nil)
+	if err != nil {
+		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
+	}
+	if casted.Kind != query.KindArray {
+		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires an array value", col.Name)
+	}
+	if strings.EqualFold(col.ArrayElementType, "BYTEA") {
+		casted = encodeByteaArrayLeavesForJSON(casted)
+	}
+	sanitized, _ := sanitizeForJSON(queryValueToGo(casted))
+	b, err := json.Marshal(sanitized)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	return collections.RowJSON(b), nil
+}
+
+// queryValueToPGArrayDriverValue formats a query.Value belonging to an array
+// column in PostgreSQL array text format (e.g. "{1,2,3}", "{a,\"b c\",NULL}").
+func queryValueToPGArrayDriverValue(v query.Value) (driver.Value, error) {
+	if v.IsNullOrMissing() {
+		return nil, nil
+	}
+	if v.Kind == query.KindArray {
+		b, err := query.FormatValueString(v, nil)
+		if err != nil {
+			return nil, err
+		}
+		return string(b), nil
+	}
+	return queryValueToDriverValue(v)
+}
+
+func rowSchemaHasArrayCol(schema *collections.RowSchema, colName string) bool {
+	if schema == nil || colName == "" {
+		return false
+	}
+	for _, c := range schema.Columns {
+		if c.Name == colName {
+			return c.ArrayElementType != ""
+		}
+	}
+	return false
+}
+
+func markAsPGArrayCol(flags *[]bool, idx int) {
+	if idx < 0 {
+		return
+	}
+	if len(*flags) <= idx {
+		grown := make([]bool, idx+1)
+		copy(grown, *flags)
+		*flags = grown
+	}
+	(*flags)[idx] = true
+}
+
+func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
+	if tbl == nil || schema == nil {
+		return
+	}
+	for i, cn := range tbl.columns {
+		if rowSchemaHasArrayCol(schema, cn) {
+			markAsPGArrayCol(&tbl.asPGArrayCols, i)
+		}
+	}
+}
+
+func rowColDefToCatalogMeta(sc collections.RowColumnDef) (oid int64, typlen int64, dataType, udtName string) {
+	if sc.ArrayElementType != "" {
+		switch strings.ToUpper(sc.ArrayElementType) {
+		case "INT2":
+			return 1005, -1, "ARRAY", "_int2"
+		case "INT4":
+			return 1007, -1, "ARRAY", "_int4"
+		case "INT8":
+			return 1016, -1, "ARRAY", "_int8"
+		case "OID":
+			return 1028, -1, "ARRAY", "_oid"
+		case "FLOAT4":
+			return 1021, -1, "ARRAY", "_float4"
+		case "FLOAT8":
+			return 1022, -1, "ARRAY", "_float8"
+		case "NUMERIC":
+			return 1231, -1, "ARRAY", "_numeric"
+		case "BOOL":
+			return 1000, -1, "ARRAY", "_bool"
+		case "BYTEA":
+			return 1001, -1, "ARRAY", "_bytea"
+		case "NAME":
+			return 1003, -1, "ARRAY", "_name"
+		case "JSON":
+			return 199, -1, "ARRAY", "_json"
+		default:
+			return 1009, -1, "ARRAY", "_text"
+		}
+	}
+	return rowColTypeToCatalogMeta(sc.Type)
+}

@@ -1,0 +1,444 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func arrayColsOpenRowDB(t *testing.T) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	mgr, closeMgr := openNonWALBackendTestManager(t, t.TempDir())
+	db := tdbsql.OpenDB(mgr)
+	return db, mgr, func() {
+		_ = db.Close()
+		closeMgr()
+	}
+}
+
+func arrayColsOpenNativeTxDB(t *testing.T) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	mgr, closeMgr := openNativeSQLTestManager(t, t.TempDir())
+	db := tdbsql.OpenDB(mgr)
+	return db, mgr, func() {
+		_ = db.Close()
+		closeMgr()
+	}
+}
+
+func arrayColsExec(t *testing.T, db *stdsql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func arrayColsQueryString(t *testing.T, db *stdsql.DB, query string, args ...any) string {
+	t.Helper()
+	var s string
+	if err := db.QueryRowContext(context.Background(), query, args...).Scan(&s); err != nil {
+		t.Fatalf("query %q: %v", query, err)
+	}
+	return s
+}
+
+func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
+	db, _, cleanup := arrayColsOpenRowDB(t)
+	defer cleanup()
+
+	arrayColsExec(t, db, `
+		CREATE TABLE arr_types (
+			id INT PRIMARY KEY,
+			i2 INT2[],
+			i4 INT[],
+			i8 BIGINT[],
+			txt TEXT[],
+			vc VARCHAR(20)[],
+			ch CHAR(5)[],
+			b BOOL[],
+			f4 FLOAT4[],
+			f8 DOUBLE PRECISION[],
+			num NUMERIC(10, 2)[],
+			bin BYTEA[],
+			d DATE[],
+			ts TIMESTAMP(6)[],
+			tstz TIMESTAMP WITH TIME ZONE[],
+			j JSON[],
+			jb JSONB[],
+			mat INT[][],
+			cube TEXT[][][],
+			bounded INT[3],
+			bounded2 INT[2][3],
+			sql_arr INT ARRAY,
+			sql_arr_n TEXT ARRAY[4],
+			vc_arr VARCHAR(16) ARRAY
+		) ENGINE = row
+	`)
+
+	arrayColsExec(t, db, `
+		INSERT INTO arr_types (
+			id, i2, i4, i8, txt, vc, ch, b, f4, f8, num, bin, d, ts, tstz, j, jb,
+			mat, cube, bounded, bounded2, sql_arr, sql_arr_n, vc_arr
+		) VALUES (
+			1,
+			'{1,2}',
+			ARRAY[10, 20, 30],
+			'{100,200,NULL}',
+			'{"a","b c",NULL,"NULL",""}',
+			ARRAY['hello', 'world'],
+			'{x,y}',
+			'{t,f,NULL}',
+			'{1.5,2.5}',
+			ARRAY[3.25, 4.5],
+			'{10.5,20.25}',
+			ARRAY['\xdeadbeef'::bytea, ''::bytea, NULL],
+			'{2026-12-08}',
+			'{"2026-12-08 01:02:03"}',
+			'{"2026-12-08T01:02:03Z"}',
+			ARRAY['{"k":1}'],
+			ARRAY['{"m":2}'],
+			'{{1,2},{3,4}}',
+			'{{{a,b},{c,d}}}',
+			ARRAY[7, 8, 9],
+			ARRAY[[1, 2], [3, 4]],
+			'{5,6}',
+			ARRAY['p', 'q'],
+			'{foo,bar}'
+		)
+	`)
+
+	checks := []struct {
+		col  string
+		want string
+	}{
+		{"i2", "{1,2}"},
+		{"i4", "{10,20,30}"},
+		{"i8", "{100,200,NULL}"},
+		{"txt", `{a,"b c",NULL,"NULL",""}`},
+		{"vc", "{hello,world}"},
+		{"ch", "{x,y}"},
+		{"b", "{true,false,NULL}"},
+		{"f4", "{1.5,2.5}"},
+		{"f8", "{3.25,4.5}"},
+		{"num", "{10.5,20.25}"},
+		{"bin", `{"\\xdeadbeef","\\x",NULL}`},
+		{"d", "{2026-12-08}"},
+		{"ts", `{"2026-12-08 01:02:03"}`},
+		{"tstz", "{2026-12-08T01:02:03Z}"},
+		{"j", `{"{\"k\":1}"}`},
+		{"jb", `{"{\"m\":2}"}`},
+		{"mat", "{{1,2},{3,4}}"},
+		{"cube", "{{{a,b},{c,d}}}"},
+		{"bounded", "{7,8,9}"},
+		{"bounded2", "{{1,2},{3,4}}"},
+		{"sql_arr", "{5,6}"},
+		{"sql_arr_n", "{p,q}"},
+		{"vc_arr", "{foo,bar}"},
+	}
+	for _, tc := range checks {
+		got := arrayColsQueryString(t, db, "SELECT "+tc.col+" FROM arr_types WHERE id = 1")
+		if got != tc.want {
+			t.Fatalf("SELECT %s = %q, want %q", tc.col, got, tc.want)
+		}
+	}
+
+	// Verify information_schema.columns reports ARRAY and PostgreSQL udt_name.
+	var dataType, udtName string
+	if err := db.QueryRowContext(context.Background(), `
+		SELECT data_type, udt_name
+		FROM information_schema.columns
+		WHERE table_name = 'arr_types' AND column_name = 'i4'
+	`).Scan(&dataType, &udtName); err != nil {
+		t.Fatalf("information_schema.columns i4: %v", err)
+	}
+	if dataType != "ARRAY" || udtName != "_int4" {
+		t.Fatalf("i4 catalog = (%q, %q), want (ARRAY, _int4)", dataType, udtName)
+	}
+	if err := db.QueryRowContext(context.Background(), `
+		SELECT data_type, udt_name
+		FROM information_schema.columns
+		WHERE table_name = 'arr_types' AND column_name = 'txt'
+	`).Scan(&dataType, &udtName); err != nil {
+		t.Fatalf("information_schema.columns txt: %v", err)
+	}
+	if dataType != "ARRAY" || udtName != "_text" {
+		t.Fatalf("txt catalog = (%q, %q), want (ARRAY, _text)", dataType, udtName)
+	}
+}
+
+func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
+	db, _, cleanup := arrayColsOpenRowDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	arrayColsExec(t, db, `CREATE TABLE arr_dml (id INT PRIMARY KEY, nums INT[], tags TEXT[]) ENGINE = row`)
+
+	// INSERT with PG literal, empty literal '{}', ARRAY[], and NULL + RETURNING.
+	var retNums, retTags string
+	if err := db.QueryRowContext(ctx,
+		`INSERT INTO arr_dml (id, nums, tags) VALUES (1, '{10,20,30}', '{"x","y z"}') RETURNING nums, tags`,
+	).Scan(&retNums, &retTags); err != nil {
+		t.Fatalf("INSERT RETURNING: %v", err)
+	}
+	if retNums != "{10,20,30}" || retTags != `{x,"y z"}` {
+		t.Fatalf("INSERT RETURNING = (%q, %q), want ({10,20,30}, {x,\"y z\"})", retNums, retTags)
+	}
+
+	arrayColsExec(t, db, `INSERT INTO arr_dml (id, nums, tags) VALUES (2, '{}', ARRAY[]), (3, NULL, NULL)`)
+
+	// SELECT * must format array columns in PG array text format.
+	starRows, err := db.QueryContext(ctx, `SELECT * FROM arr_dml WHERE id = 2`)
+	if err != nil {
+		t.Fatalf("SELECT * id=2: %v", err)
+	}
+	starCols, err := starRows.Columns()
+	if err != nil {
+		_ = starRows.Close()
+		t.Fatalf("SELECT * Columns: %v", err)
+	}
+	if !starRows.Next() {
+		_ = starRows.Close()
+		t.Fatalf("SELECT * id=2 returned no rows")
+	}
+	rawVals := make([]any, len(starCols))
+	dests := make([]any, len(starCols))
+	for i := range rawVals {
+		dests[i] = &rawVals[i]
+	}
+	if err := starRows.Scan(dests...); err != nil {
+		_ = starRows.Close()
+		t.Fatalf("SELECT * Scan: %v", err)
+	}
+	_ = starRows.Close()
+	byCol := make(map[string]any, len(starCols))
+	for i, c := range starCols {
+		byCol[c] = rawVals[i]
+	}
+	if byCol["nums"] != "{}" || byCol["tags"] != "{}" {
+		t.Fatalf("SELECT * id=2 got nums=%v tags=%v, want {} and {}", byCol["nums"], byCol["tags"])
+	}
+
+	var nums, tags stdsql.NullString
+
+	if err := db.QueryRowContext(ctx, `SELECT nums, tags FROM arr_dml WHERE id = 3`).Scan(&nums, &tags); err != nil {
+		t.Fatalf("SELECT id=3: %v", err)
+	}
+	if nums.Valid || tags.Valid {
+		t.Fatalf("id=3 = (%+v, %+v), want (NULL, NULL)", nums, tags)
+	}
+
+	// Subscripting and array_length still see native array values during evaluation.
+	var elem, length int64
+	if err := db.QueryRowContext(ctx, `SELECT nums[2], array_length(nums, 1) FROM arr_dml WHERE nums[1] = 10`).Scan(&elem, &length); err != nil {
+		t.Fatalf("SELECT subscript/array_length: %v", err)
+	}
+	if elem != 20 || length != 3 {
+		t.Fatalf("subscript/array_length = (%d, %d), want (20, 3)", elem, length)
+	}
+
+	// UPDATE with PG literal and ARRAY[...] + RETURNING.
+	if err := db.QueryRowContext(ctx,
+		`UPDATE arr_dml SET nums = '{99,100}', tags = ARRAY['updated', 'a,b'] WHERE id = 1 RETURNING nums, tags`,
+	).Scan(&retNums, &retTags); err != nil {
+		t.Fatalf("UPDATE RETURNING: %v", err)
+	}
+	if retNums != "{99,100}" || retTags != `{updated,"a,b"}` {
+		t.Fatalf("UPDATE RETURNING = (%q, %q), want ({99,100}, {updated,\"a,b\"})", retNums, retTags)
+	}
+
+	// UPDATE to NULL.
+	arrayColsExec(t, db, `UPDATE arr_dml SET nums = NULL WHERE id = 1`)
+	if err := db.QueryRowContext(ctx, `SELECT nums FROM arr_dml WHERE id = 1`).Scan(&nums); err != nil {
+		t.Fatalf("SELECT nums after NULL update: %v", err)
+	}
+	if nums.Valid {
+		t.Fatalf("expected NULL after update, got %+v", nums)
+	}
+
+	// INSERT INTO ... SELECT preserves array values across tables.
+	arrayColsExec(t, db, `CREATE TABLE arr_copy (id INT PRIMARY KEY, nums INT[], tags TEXT[]) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_copy SELECT id, nums, tags FROM arr_dml WHERE id = 1`)
+	if got := arrayColsQueryString(t, db, `SELECT tags FROM arr_copy WHERE id = 1`); got != `{updated,"a,b"}` {
+		t.Fatalf("arr_copy tags = %q, want %q", got, `{updated,"a,b"}`)
+	}
+}
+
+func TestArrayColsAlterTableAddColumnAndTx(t *testing.T) {
+	t.Run("autocommit_empty_and_nonempty", func(t *testing.T) {
+		db, _, cleanup := arrayColsOpenRowDB(t)
+		defer cleanup()
+
+		arrayColsExec(t, db, `CREATE TABLE alter_arr (id INT PRIMARY KEY) ENGINE = row`)
+		arrayColsExec(t, db, `ALTER TABLE alter_arr ADD COLUMN a INT[]`)
+		arrayColsExec(t, db, `INSERT INTO alter_arr (id, a) VALUES (1, '{1,2,3}')`)
+
+		// ADD COLUMN on non-empty table preserves existing array column and adds new array column.
+		arrayColsExec(t, db, `ALTER TABLE alter_arr ADD COLUMN b TEXT[][]`)
+		arrayColsExec(t, db, `ALTER TABLE alter_arr ADD COLUMN c BOOL ARRAY`)
+		arrayColsExec(t, db, `UPDATE alter_arr SET b = '{{a,b},{c,d}}', c = ARRAY[true, false] WHERE id = 1`)
+
+		if got := arrayColsQueryString(t, db, `SELECT a FROM alter_arr WHERE id = 1`); got != "{1,2,3}" {
+			t.Fatalf("a = %q, want {1,2,3}", got)
+		}
+		if got := arrayColsQueryString(t, db, `SELECT b FROM alter_arr WHERE id = 1`); got != "{{a,b},{c,d}}" {
+			t.Fatalf("b = %q, want {{a,b},{c,d}}", got)
+		}
+		if got := arrayColsQueryString(t, db, `SELECT c FROM alter_arr WHERE id = 1`); got != "{true,false}" {
+			t.Fatalf("c = %q, want {true,false}", got)
+		}
+	})
+
+	t.Run("explicit_tx_commit_and_rollback", func(t *testing.T) {
+		db, _, cleanup := arrayColsOpenNativeTxDB(t)
+		defer cleanup()
+		ctx := context.Background()
+
+		arrayColsExec(t, db, `CREATE TABLE tx_arr (id INT PRIMARY KEY, vals INT[]) ENGINE = row`)
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tx_arr ADD COLUMN labels TEXT[]`); err != nil {
+			t.Fatalf("tx ALTER TABLE ADD COLUMN: %v", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tx_arr (id, vals, labels) VALUES (1, '{4,5}', '{"k","v"}')`); err != nil {
+			t.Fatalf("tx INSERT: %v", err)
+		}
+		var gotVals, gotLabels string
+		if err := tx.QueryRowContext(ctx, `SELECT vals, labels FROM tx_arr WHERE id = 1`).Scan(&gotVals, &gotLabels); err != nil {
+			t.Fatalf("tx SELECT: %v", err)
+		}
+		if gotVals != "{4,5}" || gotLabels != "{k,v}" {
+			t.Fatalf("tx SELECT = (%q, %q), want ({4,5}, {k,v})", gotVals, gotLabels)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+
+		if got := arrayColsQueryString(t, db, `SELECT labels FROM tx_arr WHERE id = 1`); got != "{k,v}" {
+			t.Fatalf("post-commit SELECT labels = %q, want {k,v}", got)
+		}
+
+		// Rolled-back ALTER TABLE ADD COLUMN must not persist.
+		tx2, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx 2: %v", err)
+		}
+		if _, err := tx2.ExecContext(ctx, `ALTER TABLE tx_arr ADD COLUMN temp_arr INT[]`); err != nil {
+			t.Fatalf("tx2 ALTER TABLE: %v", err)
+		}
+		if err := tx2.Rollback(); err != nil {
+			t.Fatalf("Rollback: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO tx_arr (id, temp_arr) VALUES (2, '{1}')`); err == nil {
+			t.Fatalf("expected error referencing rolled-back column temp_arr")
+		}
+	})
+}
+
+func TestArrayColsDocumentEngineAndVectorCompat(t *testing.T) {
+	db, mgr, cleanup := arrayColsOpenRowDB(t)
+	defer cleanup()
+
+	// ENGINE = document accepts array column declarations in DeclaredColumns.
+	arrayColsExec(t, db, `CREATE TABLE doc_arr (a INT[], b TEXT[]) ENGINE = document`)
+	arrayColsExec(t, db, `ALTER TABLE doc_arr ADD COLUMN c BOOL[]`)
+	arrayColsExec(t, db, `INSERT INTO doc_arr (a, b, c) VALUES (ARRAY[1, 2], ARRAY['x'], ARRAY[true])`)
+
+	// Legacy FLOAT32[4] vector syntax must remain RowColFloat32Vector.
+	arrayColsExec(t, db, `CREATE TABLE vec_compat (id INT PRIMARY KEY, v FLOAT32[4] NOT NULL) ENGINE = hybrid`)
+	col, err := mgr.OpenCollection("vec_compat")
+	if err != nil {
+		t.Fatalf("OpenCollection vec_compat: %v", err)
+	}
+	rs := col.Meta().Options.RowSchema
+	if rs == nil || len(rs.Columns) != 2 || rs.Columns[1].Type != collections.RowColFloat32Vector || rs.Columns[1].ArrayElementType != "" {
+		t.Fatalf("unexpected vec_compat schema: %+v", rs)
+	}
+}
+
+func TestArrayColsFailClosed(t *testing.T) {
+	db, _, cleanup := arrayColsOpenRowDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Unsupported array element types and invalid array type syntax fail closed.
+	badDDLs := []struct {
+		ddl         string
+		wantUnsupp  bool
+		description string
+	}{
+		{`CREATE TABLE bad1 (a SERIAL[]) ENGINE = row`, true, "SERIAL[]"},
+		{`CREATE TABLE bad2 (a BIGSERIAL[]) ENGINE = row`, true, "BIGSERIAL[]"},
+		{`CREATE TABLE bad3 (a VECTOR[]) ENGINE = row`, true, "VECTOR[]"},
+		{`CREATE TABLE bad4 (a VECTOR(4)[]) ENGINE = row`, true, "VECTOR(4)[]"},
+		{`CREATE TABLE bad5 (a UNKNOWNTYPE[]) ENGINE = row`, true, "UNKNOWNTYPE[]"},
+		{`CREATE TABLE bad6 (a INT[0]) ENGINE = row`, false, "INT[0]"},
+		{`CREATE TABLE bad7 (a INT[-1]) ENGINE = row`, false, "INT[-1]"},
+		{`CREATE TABLE bad8 (a INT[abc]) ENGINE = row`, false, "INT[abc]"},
+		{`CREATE TABLE bad9 (a INT ARRAY[]) ENGINE = row`, false, "INT ARRAY[]"},
+		{`CREATE TABLE bad10 (a INT ARRAY ARRAY) ENGINE = row`, false, "INT ARRAY ARRAY"},
+		{`CREATE TABLE bad11 (a INT[] ARRAY) ENGINE = row`, false, "INT[] ARRAY"},
+		{`CREATE TABLE bad12 (a INT[] PRIMARY KEY) ENGINE = row`, false, "PRIMARY KEY on array"},
+		{`CREATE TABLE bad13 (_id INT[]) ENGINE = row`, false, "_id array"},
+		{`CREATE TABLE bad14 (a INT[]) ENGINE = column`, false, "ENGINE = column array"},
+	}
+	for _, tc := range badDDLs {
+		_, err := db.ExecContext(ctx, tc.ddl)
+		if err == nil {
+			t.Fatalf("%s (%q): expected error, got nil", tc.description, tc.ddl)
+		}
+		if tc.wantUnsupp && !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("%s (%q): got %v, want ErrUnsupportedSQL", tc.description, tc.ddl, err)
+		}
+	}
+
+	// Setup table for DML and ALTER COLUMN TYPE fail-closed checks.
+	arrayColsExec(t, db, `CREATE TABLE strict_arr (id INT PRIMARY KEY, a INT[] NOT NULL, s TEXT) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO strict_arr (id, a, s) VALUES (1, '{1,2}', 'ok')`)
+
+	// ALTER COLUMN TYPE involving array columns fails closed with ErrUnsupportedSQL.
+	for _, ddl := range []string{
+		`ALTER TABLE strict_arr ALTER COLUMN s SET DATA TYPE INT[]`,
+		`ALTER TABLE strict_arr ALTER COLUMN a SET DATA TYPE TEXT`,
+	} {
+		_, err := db.ExecContext(ctx, ddl)
+		if err == nil || !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("%q: got %v, want ErrUnsupportedSQL", ddl, err)
+		}
+	}
+
+	// Malformed array literals, wrong types, NOT NULL violations, and nested path updates fail closed.
+	badDMLs := []string{
+		`INSERT INTO strict_arr (id, a) VALUES (2, 'not_an_array')`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, '[1,2,3]')`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, '{1,abc}')`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, 123)`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, NULL)`,
+		`UPDATE strict_arr SET a = '{bad}' WHERE id = 1`,
+		`UPDATE strict_arr SET a = NULL WHERE id = 1`,
+		`UPDATE strict_arr SET a.x = 1 WHERE id = 1`,
+	}
+	for _, dml := range badDMLs {
+		if _, err := db.ExecContext(ctx, dml); err == nil {
+			t.Fatalf("expected error for %q, got nil", dml)
+		}
+	}
+
+	// Verify existing row remained intact after rejected DMLs.
+	if got := arrayColsQueryString(t, db, `SELECT a FROM strict_arr WHERE id = 1`); got != "{1,2}" {
+		t.Fatalf("row 1 after failed DMLs = %q, want {1,2}", got)
+	}
+	// Sanity-check that plain JSON columns still return JSON format (not PG array format).
+	arrayColsExec(t, db, `CREATE TABLE plain_json (id INT PRIMARY KEY, j JSON) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO plain_json (id, j) VALUES (1, ARRAY[1, 2, 3])`)
+	if got := arrayColsQueryString(t, db, `SELECT j FROM plain_json WHERE id = 1`); !strings.HasPrefix(got, "[") {
+		t.Fatalf("plain JSON column = %q, want JSON array [...]", got)
+	}
+}

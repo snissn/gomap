@@ -32,11 +32,12 @@ const (
 
 // RowColumnDef defines one column in a strict RowSchema.
 type RowColumnDef struct {
-	Name          string        `json:"name"`
-	Type          RowColumnType `json:"type"`
-	Nullable      bool          `json:"nullable,omitempty"`
-	PrimaryKey    bool          `json:"primary_key,omitempty"`
-	AutoIncrement bool          `json:"auto_increment,omitempty"`
+	Name             string        `json:"name"`
+	Type             RowColumnType `json:"type"`
+	Nullable         bool          `json:"nullable,omitempty"`
+	PrimaryKey       bool          `json:"primary_key,omitempty"`
+	AutoIncrement    bool          `json:"auto_increment,omitempty"`
+	ArrayElementType string        `json:"array_element_type,omitempty"`
 }
 
 // RowCheckConstraint declares a durable SQL CHECK (<expr>) constraint on a RowSchema.
@@ -225,6 +226,9 @@ func ValidateRowSchema(schema *RowSchema) error {
 		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes, RowColJSON, RowColFloat32Vector:
 		default:
 			return fmt.Errorf("collections: row_schema column %q has unsupported type %q", col.Name, col.Type)
+		}
+		if col.ArrayElementType != "" && col.Type != RowColJSON {
+			return fmt.Errorf("collections: row_schema array column %q requires json storage type (got %q)", col.Name, col.Type)
 		}
 		if col.PrimaryKey {
 			pkCount++

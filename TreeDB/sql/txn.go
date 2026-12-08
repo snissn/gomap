@@ -3060,17 +3060,18 @@ func executeSelectInTx(
 
 	docFmt := docFormatForTx(col, txMeta)
 	cs := &CompiledSelect{
-		Explain:      sel.Explain,
-		LimitZero:    sc.limitZero,
-		PostDistinct: sc.postDistinct,
-		PostLimit:    sc.postLimit,
-		PostOffset:   sc.postOffset,
-		Columns:      sc.outColumns,
-		JoinExtracts: sc.joinExtracts,
-		AsTextCols:   sc.asTextCols,
-		DocColIdx:    sc.docColIdx,
-		DocFormat:    docFmt,
-		Collection:   col,
+		Explain:       sel.Explain,
+		LimitZero:     sc.limitZero,
+		PostDistinct:  sc.postDistinct,
+		PostLimit:     sc.postLimit,
+		PostOffset:    sc.postOffset,
+		Columns:       sc.outColumns,
+		JoinExtracts:  sc.joinExtracts,
+		AsTextCols:    sc.asTextCols,
+		AsPGArrayCols: sc.asPGArrayCols,
+		DocColIdx:     sc.docColIdx,
+		DocFormat:     docFmt,
+		Collection:    col,
 	}
 	if cs.LimitZero {
 		return cs, &query.QueryResult{Columns: cs.Columns}, nil

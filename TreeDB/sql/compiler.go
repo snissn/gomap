@@ -31,18 +31,19 @@ type joinFieldExtract struct {
 // CompiledSelect pairs a compiled TreeDB/query physical plan with SQL-level
 // output metadata (EXPLAIN mode, column names, join field extraction, star format).
 type CompiledSelect struct {
-	Plan         *query.CompiledPlan
-	Explain      bool
-	LimitZero    bool
-	PostDistinct bool
-	PostLimit    int
-	PostOffset   int
-	Columns      []string
-	JoinExtracts []joinFieldExtract
-	AsTextCols   []bool
-	DocColIdx    int // >= 0 if SELECT * projects _doc that may need JSON materialization
-	DocFormat    collections.DocumentFormat
-	Collection   *collections.Collection
+	Plan          *query.CompiledPlan
+	Explain       bool
+	LimitZero     bool
+	PostDistinct  bool
+	PostLimit     int
+	PostOffset    int
+	Columns       []string
+	JoinExtracts  []joinFieldExtract
+	AsTextCols    []bool
+	AsPGArrayCols []bool
+	DocColIdx     int // >= 0 if SELECT * projects _doc that may need JSON materialization
+	DocFormat     collections.DocumentFormat
+	Collection    *collections.Collection
 }
 
 // CompileSelect lowers a parsed SelectStmt onto a TreeDB/query CompiledPlan
@@ -169,18 +170,19 @@ func compileSelectWithContext(
 	}
 
 	return &CompiledSelect{
-		Plan:         cp,
-		Explain:      stmt.Explain,
-		LimitZero:    c.limitZero,
-		PostDistinct: c.postDistinct,
-		PostLimit:    c.postLimit,
-		PostOffset:   c.postOffset,
-		Columns:      c.outColumns,
-		JoinExtracts: c.joinExtracts,
-		AsTextCols:   c.asTextCols,
-		DocColIdx:    c.docColIdx,
-		DocFormat:    docFmt,
-		Collection:   col,
+		Plan:          cp,
+		Explain:       stmt.Explain,
+		LimitZero:     c.limitZero,
+		PostDistinct:  c.postDistinct,
+		PostLimit:     c.postLimit,
+		PostOffset:    c.postOffset,
+		Columns:       c.outColumns,
+		JoinExtracts:  c.joinExtracts,
+		AsTextCols:    c.asTextCols,
+		AsPGArrayCols: c.asPGArrayCols,
+		DocColIdx:     c.docColIdx,
+		DocFormat:     docFmt,
+		Collection:    col,
 	}, nil
 }
 
@@ -216,6 +218,7 @@ type selectCompiler struct {
 	joinFieldsSeen       map[string]struct{}
 	joinExtracts         []joinFieldExtract
 	asTextCols           []bool
+	asPGArrayCols        []bool
 	outColumns           []string
 	outColExprs          []*query.Expr
 	outColIsVecDist      []bool
@@ -463,6 +466,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			Expr: qe,
 		})
 		c.outColumns = append(c.outColumns, colName)
+		if qe != nil && qe.Kind == query.ExprFieldRef && rowSchemaHasArrayCol(c.meta.Options.RowSchema, qe.Path) {
+			markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+		}
 		orderExpr := qe
 		isVecDist := exprContainsVectorDistance(item.Expr)
 		c.outColExprs = append(c.outColExprs, orderExpr)
@@ -587,7 +593,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		plan.GroupBy.Aggs = c.aggs
 	}
 	plan.PostProject = postProject
-	if plan.Distinct && len(c.asTextCols) > 0 {
+	if plan.Distinct && (len(c.asTextCols) > 0 || len(c.asPGArrayCols) > 0) {
 		c.postDistinct = true
 		c.postLimit = plan.Limit
 		c.postOffset = plan.Offset

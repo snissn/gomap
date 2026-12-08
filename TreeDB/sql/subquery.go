@@ -100,6 +100,7 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 type memTable struct {
 	columns       []string
 	hidden        []bool          // optional per-column flag; hidden columns are omitted from SELECT *
+	asPGArrayCols []bool          // optional per-column flag; columns backed by SQL array types format in PG array text
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
 	databaseName  string
@@ -109,6 +110,10 @@ type memTable struct {
 
 func (t *memTable) isHidden(colIdx int) bool {
 	return colIdx >= 0 && colIdx < len(t.hidden) && t.hidden[colIdx]
+}
+
+func (t *memTable) isPGArray(colIdx int) bool {
+	return colIdx >= 0 && colIdx < len(t.asPGArrayCols) && t.asPGArrayCols[colIdx]
 }
 
 func newMemTable(cols []string) *memTable {
@@ -154,6 +159,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	return &memTable{
 		columns:       t.columns,
 		hidden:        t.hidden,
+		asPGArrayCols: t.asPGArrayCols,
 		colIndex:      idx,
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
@@ -262,9 +268,10 @@ func (t *memTable) resolveSlot(path string) int {
 }
 
 type memTableRows struct {
-	cols []string
-	rows [][]query.Value
-	pos  int
+	cols          []string
+	rows          [][]query.Value
+	asPGArrayCols []bool
+	pos           int
 }
 
 func (r *memTableRows) Columns() []string { return r.cols }
@@ -283,7 +290,15 @@ func (r *memTableRows) Next(dest []driver.Value) error {
 			dest[i] = nil
 			continue
 		}
-		dv, err := queryValueToDriverValue(row[i])
+		var (
+			dv  driver.Value
+			err error
+		)
+		if i < len(r.asPGArrayCols) && r.asPGArrayCols[i] {
+			dv, err = queryValueToPGArrayDriverValue(row[i])
+		} else {
+			dv, err = queryValueToDriverValue(row[i])
+		}
 		if err != nil {
 			return err
 		}
@@ -393,7 +408,7 @@ func execExtendedSelectWithLoader(
 		plan = appendExplainAnalyzeNotes(plan, stmt.ExplainOpts, len(tbl.rows), time.Since(start))
 		return &explainRows{plan: plan}, nil
 	}
-	return &memTableRows{cols: tbl.columns, rows: tbl.rows}, nil
+	return &memTableRows{cols: tbl.columns, rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
 }
 
 func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {
@@ -879,6 +894,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// while also keeping access to pre-projection columns if ORDER BY references a non-projected column!
 	var outCols []string
 	var projExprs []*compiledMemExpr
+	var outAsPGArrayCols []bool
 	aliasToOutIdx := make(map[string]int, len(selItems))
 
 	for i, item := range selItems {
@@ -888,9 +904,13 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					continue
 				}
 				colName := src.columns[colIdx]
+				outIdx := len(outCols)
 				outCols = append(outCols, colName)
 				cIdx := colIdx
 				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
+				if src.isPGArray(cIdx) {
+					markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+				}
 			}
 			continue
 		}
@@ -905,6 +925,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
+		if ce.slotOnly && src.isPGArray(ce.slotIdx) {
+			markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+		}
 		if item.Alias != "" {
 			aliasToOutIdx[item.Alias] = outIdx
 		}
@@ -1069,6 +1092,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		return nil, err
 	}
 	out := newMemTable(outCols)
+	out.asPGArrayCols = outAsPGArrayCols
 	out.rows = projRows
 	return out, nil
 }
@@ -1124,6 +1148,7 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	if err := ec.budget.checkResultRows(tbl.rows); err != nil {
 		return nil, err
 	}
+	tbl.asPGArrayCols = cs.AsPGArrayCols
 	return tbl, nil
 }
 
@@ -1560,6 +1585,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			tbl.hidden = make([]bool, len(cols))
 			tbl.hidden[docColIdx] = true
 		}
+		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))
