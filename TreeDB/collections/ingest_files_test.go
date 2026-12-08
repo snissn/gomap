@@ -1,0 +1,307 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/snissn/compress/gzip"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+)
+
+func ingestFilesOpenTestManager(t *testing.T) *CollectionManager {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend db: %v", err)
+	}
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	})
+	return mgr
+}
+
+func ingestFilesWritePlain(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func ingestFilesWriteGzip(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write([]byte(content)); err != nil {
+		t.Fatalf("gzip write %s: %v", path, err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write gzip %s: %v", path, err)
+	}
+}
+
+func ingestFilesCreateCollection(t *testing.T, mgr *CollectionManager, name string, opts CollectionOptions) *Collection {
+	t.Helper()
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: opts}); err != nil {
+		t.Fatalf("CreateCollection(%q): %v", name, err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%q): %v", name, err)
+	}
+	return col
+}
+
+func ingestFilesReadAllDocs(t *testing.T, col *Collection) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	records, _, err := col.ScanDocuments(10000)
+	if err != nil {
+		t.Fatalf("ScanDocuments: %v", err)
+	}
+	for _, rec := range records {
+		out[string(rec.ID)] = string(rec.Document)
+	}
+	return out
+}
+
+func TestIngestFiles_MultiFormatGlobAndParallelParity(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// Create 6 small files across .json.gz, .ndjson, .jsonl, and .tsv.
+	var gz1, gz2, nd1, jl1 strings.Builder
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&gz1, `{"_id":"gz1_%03d","src":"gz1","n":%d}`+"\n", i, i)
+		fmt.Fprintf(&gz2, `{"_id":"gz2_%03d","src":"gz2","n":%d}`+"\n", i, i+100)
+		fmt.Fprintf(&nd1, `{"_id":"nd1_%03d","src":"nd1","n":%d}`+"\n", i, i+200)
+		fmt.Fprintf(&jl1, `{"_id":"jl1_%03d","src":"jl1","n":%d}`+"\n", i, i+300)
+	}
+	ingestFilesWriteGzip(t, filepath.Join(dataDir, "part_01.json.gz"), gz1.String())
+	ingestFilesWriteGzip(t, filepath.Join(dataDir, "part_02.json.gz"), gz2.String())
+	ingestFilesWritePlain(t, filepath.Join(dataDir, "part_03.ndjson"), nd1.String())
+	ingestFilesWritePlain(t, filepath.Join(dataDir, "part_04.jsonl"), jl1.String())
+
+	var tsv1, tsv2 strings.Builder
+	tsv1.WriteString("_id\tsrc\tlabel\n")
+	tsv2.WriteString("_id\tsrc\tlabel\n")
+	for i := 0; i < 15; i++ {
+		fmt.Fprintf(&tsv1, "tsv1_%03d\ttsv1\tval_%d\n", i, i)
+		if i%3 == 0 {
+			fmt.Fprintf(&tsv2, "tsv2_%03d\ttsv2\t\\N\n", i)
+		} else {
+			fmt.Fprintf(&tsv2, "tsv2_%03d\ttsv2\tline\\t%d\n", i, i)
+		}
+	}
+	ingestFilesWritePlain(t, filepath.Join(dataDir, "part_05.tsv"), tsv1.String())
+	ingestFilesWriteGzip(t, filepath.Join(dataDir, "part_06.tsv.gz"), tsv2.String())
+
+	patterns := []string{
+		filepath.Join(dataDir, "*.json.gz"),
+		filepath.Join(dataDir, "*.ndjson"),
+		filepath.Join(dataDir, "*.jsonl"),
+		filepath.Join(dataDir, "*.tsv"),
+		filepath.Join(dataDir, "*.tsv.gz"),
+	}
+
+	// Run with Workers=1 and Workers=4 into separate collections and compare exact parity.
+	mgr1 := ingestFilesOpenTestManager(t)
+	col1 := ingestFilesCreateCollection(t, mgr1, "events_w1", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res1, err := col1.IngestFiles(context.Background(), patterns, IngestFilesOptions{
+		Workers:   1,
+		BatchSize: 256_000,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(Workers=1): %v", err)
+	}
+
+	mgr4 := ingestFilesOpenTestManager(t)
+	col4 := ingestFilesCreateCollection(t, mgr4, "events_w4", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res4, err := col4.IngestFiles(context.Background(), patterns, IngestFilesOptions{
+		Workers:   4,
+		BatchSize: 256_000,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(Workers=4): %v", err)
+	}
+
+	const wantRows = 25*4 + 15*2 // 130
+	if res1.FilesProcessed != 6 || res4.FilesProcessed != 6 {
+		t.Fatalf("FilesProcessed w1=%d w4=%d, want 6", res1.FilesProcessed, res4.FilesProcessed)
+	}
+	if res1.RowsInserted != wantRows || res4.RowsInserted != wantRows {
+		t.Fatalf("RowsInserted w1=%d w4=%d, want %d", res1.RowsInserted, res4.RowsInserted, wantRows)
+	}
+	if res1.RowsSkipped != 0 || res4.RowsSkipped != 0 {
+		t.Fatalf("RowsSkipped w1=%d w4=%d, want 0", res1.RowsSkipped, res4.RowsSkipped)
+	}
+	if res1.BytesRead <= 0 || res1.BytesRead != res4.BytesRead {
+		t.Fatalf("BytesRead mismatch w1=%d w4=%d", res1.BytesRead, res4.BytesRead)
+	}
+	if res1.WallDuration <= 0 || res4.WallDuration <= 0 {
+		t.Fatalf("expected positive WallDuration, got w1=%v w4=%v", res1.WallDuration, res4.WallDuration)
+	}
+
+	docs1 := ingestFilesReadAllDocs(t, col1)
+	docs4 := ingestFilesReadAllDocs(t, col4)
+	if !reflect.DeepEqual(docs1, docs4) {
+		t.Fatalf("Workers=1 vs Workers=4 document parity mismatch (len w1=%d w4=%d)", len(docs1), len(docs4))
+	}
+}
+
+func TestIngestFiles_OnErrorStopVsIgnore(t *testing.T) {
+	dataDir := t.TempDir()
+	content := strings.Join([]string{
+		`{"_id":"ok1","v":1}`,
+		`not valid json`,
+		`[1,2,3]`,
+		`{"_id":"dup","_id":"dup2","v":2}`,
+		`{"_id":"ok2","v":3}`,
+		``,
+	}, "\n")
+	filePath := filepath.Join(dataDir, "mixed.ndjson")
+	ingestFilesWritePlain(t, filePath, content)
+
+	// ON_ERROR stop (default) must fail.
+	mgrStop := ingestFilesOpenTestManager(t)
+	colStop := ingestFilesCreateCollection(t, mgrStop, "stop_col", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	if _, err := colStop.IngestFiles(context.Background(), []string{filePath}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorStop,
+		Workers: 2,
+	}); err == nil {
+		t.Fatal("expected error under ON_ERROR=stop, got nil")
+	}
+
+	// ON_ERROR ignore must skip malformed rows and ingest valid rows.
+	mgrIgnore := ingestFilesOpenTestManager(t)
+	colIgnore := ingestFilesCreateCollection(t, mgrIgnore, "ignore_col", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res, err := colIgnore.IngestFiles(context.Background(), []string{filePath}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorIgnore,
+		Workers: 2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(ON_ERROR=ignore): %v", err)
+	}
+	if res.RowsInserted != 2 || res.RowsSkipped != 3 {
+		t.Fatalf("got inserted=%d skipped=%d, want inserted=2 skipped=3", res.RowsInserted, res.RowsSkipped)
+	}
+	docs := ingestFilesReadAllDocs(t, colIgnore)
+	if len(docs) != 2 || docs["ok1"] == "" || docs["ok2"] == "" {
+		t.Fatalf("unexpected docs after ON_ERROR=ignore: %v", docs)
+	}
+}
+
+func TestIngestFiles_PreparedBatchAndRowSchemaAndCancel(t *testing.T) {
+	dataDir := t.TempDir()
+	for f := 0; f < 4; f++ {
+		var sb strings.Builder
+		for r := 0; r < 30; r++ {
+			id := f*100 + r
+			fmt.Fprintf(&sb, "%d\tuser_%d\t%.1f\n", id, id, float64(id)*0.5)
+		}
+		ingestFilesWritePlain(t, filepath.Join(dataDir, fmt.Sprintf("rows_%02d.tsv", f)), sb.String())
+	}
+
+	// 1. RowSchema TSV ingest with Workers=4 and small BatchSize (exercises multi-batch RowSchema path).
+	mgr := ingestFilesOpenTestManager(t)
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "name", Type: RowColString},
+			{Name: "score", Type: RowColFloat64, Nullable: true},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	col := ingestFilesCreateCollection(t, mgr, "users_row", opts)
+	res, err := col.IngestFiles(context.Background(), []string{filepath.Join(dataDir, "rows_*.tsv")}, IngestFilesOptions{
+		Format:    IngestFilesFormatTSV,
+		Workers:   4,
+		BatchSize: 25,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(RowSchema TSV): %v", err)
+	}
+	if res.FilesProcessed != 4 || res.RowsInserted != 120 {
+		t.Fatalf("RowSchema TSV got files=%d rows=%d, want 4/120", res.FilesProcessed, res.RowsInserted)
+	}
+
+	// 2. Small BatchSize <= preparedInsertMaxRows on JSON collection (exercises PrepareInsertBatchOwned / fallback).
+	var jsonBuf strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&jsonBuf, `{"_id":"p_%03d","v":%d}`+"\n", i, i)
+	}
+	jsonPath := filepath.Join(dataDir, "prep.ndjson")
+	ingestFilesWritePlain(t, jsonPath, jsonBuf.String())
+
+	colPrep := ingestFilesCreateCollection(t, mgr, "prep_json", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	prepRes, err := colPrep.IngestFiles(context.Background(), []string{jsonPath}, IngestFilesOptions{
+		Workers:   2,
+		BatchSize: 20,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(prepared path): %v", err)
+	}
+	if prepRes.RowsInserted != 60 {
+		t.Fatalf("prepared path rows=%d, want 60", prepRes.RowsInserted)
+	}
+
+	// 3. Context cancellation must fail promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := colPrep.IngestFiles(ctx, []string{jsonPath}, IngestFilesOptions{Workers: 2}); err == nil {
+		t.Fatal("expected context canceled error, got nil")
+	}
+
+	// 4. Deterministic sorted glob expansion check.
+	expanded, err := ExpandIngestFilePatterns([]string{filepath.Join(dataDir, "rows_*.tsv")})
+	if err != nil {
+		t.Fatalf("ExpandIngestFilePatterns: %v", err)
+	}
+	if !sort.StringsAreSorted(expanded) || len(expanded) != 4 {
+		t.Fatalf("expected 4 deterministically sorted files, got %v", expanded)
+	}
+}
+
+func TestIngestFiles_NoStdlibGzipInProduction(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "ingest_files.go", nil, parser.ImportsOnly)
+	if err != nil {
+		t.Fatalf("parse ingest_files.go: %v", err)
+	}
+	hasSnissnGzip := false
+	for _, imp := range f.Imports {
+		path := strings.Trim(imp.Path.Value, `"`)
+		if path == "compress/gzip" {
+			t.Fatal("ingest_files.go MUST NOT import stdlib compress/gzip; use github.com/snissn/compress/gzip")
+		}
+		if path == "github.com/snissn/compress/gzip" {
+			hasSnissnGzip = true
+		}
+	}
+	if !hasSnissnGzip {
+		t.Fatal("expected ingest_files.go to import github.com/snissn/compress/gzip")
+	}
+}

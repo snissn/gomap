@@ -1,0 +1,220 @@
+package sql
+
+import (
+	"bytes"
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/snissn/compress/gzip"
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+)
+
+func ingestFilesOpenSQLDB(t *testing.T, opts ...Option) (*stdsql.DB, *collections.CollectionManager) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend db: %v", err)
+	}
+	mgr := collections.NewCollectionManager(db)
+	conn := NewConnector(mgr, opts...)
+	sqlDB := stdsql.OpenDB(conn)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = db.Close()
+	})
+	return sqlDB, mgr
+}
+
+func ingestFilesWriteGzipSQL(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write([]byte(content)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestCopyFromFile_FailClosedAndRootTraversalSecurity(t *testing.T) {
+	baseDir := t.TempDir()
+	allowedDir := filepath.Join(baseDir, "allowed")
+	outsideDir := filepath.Join(baseDir, "outside")
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	allowedFile := filepath.Join(allowedDir, "ok.ndjson")
+	outsideFile := filepath.Join(outsideDir, "secret.ndjson")
+	if err := os.WriteFile(allowedFile, []byte(`{"id":1,"name":"alice"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideFile, []byte(`{"id":2,"name":"secret"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(allowedDir, "escape.ndjson")
+	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+
+	// 1. Default Connector (fail-closed) MUST reject COPY FROM file.
+	dbDisabled, _ := ingestFilesOpenSQLDB(t)
+	if _, err := dbDisabled.Exec(`CREATE TABLE sec_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := dbDisabled.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, allowedFile)); !errors.Is(err, ErrCopyFromFileDisabled) {
+		t.Fatalf("expected ErrCopyFromFileDisabled by default, got: %v", err)
+	}
+
+	// 2. Enabled with CopyFromRoots must allow files inside root and reject ../ and symlinks escaping root.
+	dbRooted, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{allowedDir}))
+	if _, err := dbRooted.Exec(`CREATE TABLE sec_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+
+	// Allowed file succeeds.
+	res, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, allowedFile))
+	if err != nil {
+		t.Fatalf("allowed COPY FROM failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("allowed COPY RowsAffected=%d, want 1", n)
+	}
+
+	// ../ traversal to existing outside file rejected.
+	traversalPath := filepath.Join(allowedDir, "..", "outside", "secret.ndjson")
+	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, traversalPath)); !errors.Is(err, ErrCopyFromPathDenied) {
+		t.Fatalf("expected ErrCopyFromPathDenied for ../ traversal, got: %v", err)
+	}
+
+	// ../ traversal to non-existent file outside root still rejected as ErrCopyFromPathDenied.
+	missingTraversal := filepath.Join(allowedDir, "..", "outside", "does_not_exist.ndjson")
+	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, missingTraversal)); !errors.Is(err, ErrCopyFromPathDenied) {
+		t.Fatalf("expected ErrCopyFromPathDenied for missing ../ traversal, got: %v", err)
+	}
+
+	// ../ glob traversal outside root rejected.
+	globTraversal := filepath.Join(allowedDir, "..", "outside", "*.ndjson")
+	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, globTraversal)); !errors.Is(err, ErrCopyFromPathDenied) {
+		t.Fatalf("expected ErrCopyFromPathDenied for glob ../ traversal, got: %v", err)
+	}
+
+	// Symlink inside allowedDir pointing outside allowedDir rejected.
+	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, escapeLink)); !errors.Is(err, ErrCopyFromPathDenied) {
+		t.Fatalf("expected ErrCopyFromPathDenied for symlink escape, got: %v", err)
+	}
+}
+
+func TestCopyFromFile_GlobMultiFormatOnErrorAndWorkerParity(t *testing.T) {
+	dataDir := t.TempDir()
+
+	var gzBuf, ndBuf strings.Builder
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&gzBuf, `{"id":%d,"kind":"gz","score":%d}`+"\n", i, i*10)
+	}
+	gzBuf.WriteString("not-json-garbage\n")
+	for i := 41; i <= 80; i++ {
+		fmt.Fprintf(&ndBuf, `{"id":%d,"kind":"nd","score":%d}`+"\n", i, i*10)
+	}
+	ingestFilesWriteGzipSQL(t, filepath.Join(dataDir, "b1.json.gz"), gzBuf.String())
+	if err := os.WriteFile(filepath.Join(dataDir, "b2.ndjson"), []byte(ndBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var tsvBuf strings.Builder
+	for i := 81; i <= 100; i++ {
+		fmt.Fprintf(&tsvBuf, "%d\ttsv\t%d\n", i, i*10)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "b3.tsv"), []byte(tsvBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runLoad := func(workers int) (int64, []string) {
+		db, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+		if _, err := db.Exec(`CREATE TABLE items (id INT PRIMARY KEY, kind TEXT, score INT)`); err != nil {
+			t.Fatalf("create table: %v", err)
+		}
+
+		// ON_ERROR stop on b1.json.gz must fail.
+		if _, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT json, ON_ERROR stop, WORKERS %d)`,
+			filepath.Join(dataDir, "b1.json.gz"), workers)); err == nil {
+			t.Fatalf("expected ON_ERROR stop failure for workers=%d", workers)
+		}
+
+		// ON_ERROR ignore on b1.json.gz + b2.ndjson + b3.tsv.
+		r1, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT json, ON_ERROR ignore, WORKERS %d, BATCH_SIZE 16)`,
+			filepath.Join(dataDir, "b1.json.gz"), workers))
+		if err != nil {
+			t.Fatalf("copy b1 (w=%d): %v", workers, err)
+		}
+		n1, _ := r1.RowsAffected()
+
+		r2, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT ndjson, ON_ERROR stop, WORKERS %d, BATCH_SIZE 16)`,
+			filepath.Join(dataDir, "b2.ndjson"), workers))
+		if err != nil {
+			t.Fatalf("copy b2 (w=%d): %v", workers, err)
+		}
+		n2, _ := r2.RowsAffected()
+
+		r3, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT tsv, ON_ERROR stop, WORKERS %d, BATCH_SIZE 16)`,
+			filepath.Join(dataDir, "b3.tsv"), workers))
+		if err != nil {
+			t.Fatalf("copy b3 (w=%d): %v", workers, err)
+		}
+		n3, _ := r3.RowsAffected()
+
+		var count int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		if count != n1+n2+n3 || count != 100 {
+			t.Fatalf("workers=%d count=%d (n1=%d n2=%d n3=%d), want 100", workers, count, n1, n2, n3)
+		}
+
+		rows, err := db.QueryContext(context.Background(), `SELECT id, kind, score FROM items ORDER BY id`)
+		if err != nil {
+			t.Fatalf("select: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out []string
+		for rows.Next() {
+			var id, score int
+			var kind string
+			if err := rows.Scan(&id, &kind, &score); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			out = append(out, fmt.Sprintf("%d:%s:%d", id, kind, score))
+		}
+		return count, out
+	}
+
+	c1, rows1 := runLoad(1)
+	c4, rows4 := runLoad(4)
+	if c1 != c4 || len(rows1) != len(rows4) {
+		t.Fatalf("count mismatch w1=%d w4=%d", c1, c4)
+	}
+	for i := range rows1 {
+		if rows1[i] != rows4[i] {
+			t.Fatalf("row %d mismatch: w1=%q w4=%q", i, rows1[i], rows4[i])
+		}
+	}
+}
