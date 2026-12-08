@@ -2634,13 +2634,20 @@ func (c *selectCompiler) collectReferencedInputCols(e Expr, out map[string]bool)
 	}
 }
 
+func ftsCastBaseType(raw string) string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if lp := strings.IndexByte(upper, '('); lp >= 0 {
+		if rp := strings.IndexByte(upper[lp+1:], ')'); rp >= 0 {
+			upper = strings.TrimSpace(upper[:lp] + upper[lp+1+rp+1:])
+		}
+	}
+	return upper
+}
+
 func isExplicitFTSExpr(e Expr) bool {
 	switch n := e.(type) {
 	case *CastExpr:
-		base, _, err := parseSQLCastTarget(n.TargetType)
-		if err != nil {
-			return false
-		}
+		base := ftsCastBaseType(n.TargetType)
 		return base == "TSVECTOR" || base == "TSQUERY"
 	case *FuncExpr:
 		switch strings.ToUpper(n.Name) {
@@ -2657,11 +2664,7 @@ func isExplicitFTSExpr(e Expr) bool {
 func isExplicitTextFTSOperand(e Expr) bool {
 	switch n := e.(type) {
 	case *CastExpr:
-		base, _, err := parseSQLCastTarget(n.TargetType)
-		if err != nil {
-			return false
-		}
-		switch base {
+		switch ftsCastBaseType(n.TargetType) {
 		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR", "NAME":
 			return true
 		}
