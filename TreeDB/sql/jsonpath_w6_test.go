@@ -343,4 +343,18 @@ func TestJSONPathW6_QueryFirstArrayAndTableFunc(t *testing.T) {
 	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{"n":-0.0}', '$.n == 0')`); !got.Valid || !got.Bool {
 		t.Fatalf("-0.0 == 0 = %+v, want true", got)
 	}
+	// Regression: leading-zero / signed numeric literals normalize to valid JSON numbers on output.
+	for _, tc := range []struct {
+		pat, want string
+	}{
+		{`01`, `[1]`},
+		{`-01`, `[-1]`},
+		{`00.5`, `[0.5]`},
+		{`+05`, `[5]`},
+		{`-00.25e2`, `[-0.25e2]`},
+	} {
+		if got := jsonpathW6QueryString(t, db, `SELECT jsonb_path_query_array('{}', $1)`, tc.pat); !got.Valid || got.String != tc.want {
+			t.Fatalf("jsonb_path_query_array('{}', %q) = %+v, want %s", tc.pat, got, tc.want)
+		}
+	}
 }

@@ -595,6 +595,37 @@ func (p *jpParser) parseInt64Tok(neg bool) int64 {
 	return n
 }
 
+func normalizeJSONNumberLiteral(s string) string {
+	neg := false
+	if len(s) > 0 && s[0] == '-' {
+		neg = true
+		s = s[1:]
+	} else if len(s) > 0 && s[0] == '+' {
+		s = s[1:]
+	}
+	expPart := ""
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		expPart = s[idx:]
+		s = s[:idx]
+	}
+	intPart, fracPart := s, ""
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		intPart, fracPart = s[:dot], s[dot:]
+	}
+	i := 0
+	for i < len(intPart)-1 && intPart[i] == '0' {
+		i++
+	}
+	intPart = intPart[i:]
+	if intPart == "" {
+		intPart = "0"
+	}
+	if neg {
+		return "-" + intPart + fracPart + expPart
+	}
+	return intPart + fracPart + expPart
+}
+
 func (p *jpParser) parsePrimary() *jpNode {
 	switch p.cur.kind {
 	case jpTokDollar:
@@ -616,7 +647,7 @@ func (p *jpParser) parsePrimary() *jpNode {
 		p.next()
 		return &jpNode{kind: jpLit, lit: jsonbNode{kind: jsonbString, str: s}}
 	case jpTokNumber:
-		s := p.cur.val
+		s := normalizeJSONNumberLiteral(p.cur.val)
 		p.next()
 		return &jpNode{kind: jpLit, lit: jsonbNode{kind: jsonbNumber, str: s}}
 	case jpTokArith:
@@ -634,6 +665,7 @@ func (p *jpParser) parsePrimary() *jpNode {
 		if neg {
 			s = "-" + s
 		}
+		s = normalizeJSONNumberLiteral(s)
 		p.next()
 		return &jpNode{kind: jpLit, lit: jsonbNode{kind: jsonbNumber, str: s}}
 	case jpTokIdent:
