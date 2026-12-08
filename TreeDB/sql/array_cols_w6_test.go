@@ -386,22 +386,27 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 	}
 
 	// Partitioned parent with array columns routes INSERTs and formats SELECTs in PG array text.
-	arrayColsExec(t, db, `CREATE TABLE arr_part_parent (id INT, a INT[]) PARTITION BY RANGE (id) ENGINE = row`)
-	arrayColsExec(t, db, `CREATE TABLE arr_part_child PARTITION OF arr_part_parent FOR VALUES FROM (0) TO (100)`)
-	arrayColsExec(t, db, `INSERT INTO arr_part_parent (id, a) VALUES (1, '{1,2}')`)
-	if got := arrayColsQueryString(t, db, `SELECT a FROM arr_part_parent WHERE id = 1`); got != "{1,2}" {
-		t.Fatalf("partition parent SELECT array col = %q, want {1,2}", got)
-	}
-	if got := arrayColsQueryString(t, db, `SELECT a FROM arr_part_child WHERE id = 1`); got != "{1,2}" {
-		t.Fatalf("partition child array col = %q, want {1,2}", got)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO arr_part_child (id, a) VALUES (2, '{not_int}')`); err == nil {
-		t.Fatalf("expected error inserting invalid INT[] literal into inherited partition child")
-	}
-	arrayColsExec(t, db, `CREATE TABLE arr_part_bad_attach (id INT, a TEXT[]) ENGINE = row`)
-	if _, err := db.ExecContext(ctx, `ALTER TABLE arr_part_parent ATTACH PARTITION arr_part_bad_attach FOR VALUES FROM (100) TO (200)`); err == nil {
-		t.Fatalf("expected error attaching TEXT[] child to INT[] partitioned parent")
-	}
+	t.Run("partitioned_array_cols", func(t *testing.T) {
+		partDB, _, partCleanup := arrayColsOpenNativeTxDB(t)
+		defer partCleanup()
+
+		arrayColsExec(t, partDB, `CREATE TABLE arr_part_parent (id INT, a INT[]) PARTITION BY RANGE (id) ENGINE = row`)
+		arrayColsExec(t, partDB, `CREATE TABLE arr_part_child PARTITION OF arr_part_parent FOR VALUES FROM (0) TO (100)`)
+		arrayColsExec(t, partDB, `INSERT INTO arr_part_parent (id, a) VALUES (1, '{1,2}')`)
+		if got := arrayColsQueryString(t, partDB, `SELECT a FROM arr_part_parent WHERE id = 1`); got != "{1,2}" {
+			t.Fatalf("partition parent SELECT array col = %q, want {1,2}", got)
+		}
+		if got := arrayColsQueryString(t, partDB, `SELECT a FROM arr_part_child WHERE id = 1`); got != "{1,2}" {
+			t.Fatalf("partition child array col = %q, want {1,2}", got)
+		}
+		if _, err := partDB.ExecContext(ctx, `INSERT INTO arr_part_child (id, a) VALUES (2, '{not_int}')`); err == nil {
+			t.Fatalf("expected error inserting invalid INT[] literal into inherited partition child")
+		}
+		arrayColsExec(t, partDB, `CREATE TABLE arr_part_bad_attach (id INT, a TEXT[]) ENGINE = row`)
+		if _, err := partDB.ExecContext(ctx, `ALTER TABLE arr_part_parent ATTACH PARTITION arr_part_bad_attach FOR VALUES FROM (100) TO (200)`); err == nil {
+			t.Fatalf("expected error attaching TEXT[] child to INT[] partitioned parent")
+		}
+	})
 
 	// CREATE TABLE ... (LIKE ...) preserves array element types.
 	arrayColsExec(t, db, `CREATE TABLE arr_like_copy (LIKE arr_copy) ENGINE = row`)
