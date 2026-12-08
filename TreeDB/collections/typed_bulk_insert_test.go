@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -842,5 +843,59 @@ func TestMergeCollectionInsertStats(t *testing.T) {
 				t.Fatalf("mergeCollectionInsertStats dropped field %s", rt.Field(i).Name)
 			}
 		}
+	}
+}
+
+func TestBulkInsertFloat32Vectors_FilteredAndOrdinalSearch(t *testing.T) {
+	const (
+		dims = 32
+		n    = 200
+	)
+	_, d, col, def := openTypedBulkVectorTestCollection(t, dims, VectorMetricCosine)
+	defer func() { _ = d.Close() }()
+
+	ids, flat := makeDeterministicUnitVectorsFlat(n, dims)
+	if _, _, err := col.BulkInsertFloat32Vectors(ids, "embedding", flat, dims, TypedBulkInsertOptions{
+		BatchSize: 64,
+	}); err != nil {
+		t.Fatalf("BulkInsertFloat32Vectors: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	allowIDs := make([][]byte, 0, n/5)
+	for i := 0; i < n; i += 5 {
+		allowIDs = append(allowIDs, ids[i])
+	}
+	allowSet := NewSortedDocIDSet(allowIDs)
+
+	prep, err := col.PrepareVectorOrdinalFilter(def.Name, allowSet)
+	if err != nil {
+		t.Fatalf("PrepareVectorOrdinalFilter: %v", err)
+	}
+	if got := prep.EligibleBaseCount(); got != len(allowIDs) {
+		t.Fatalf("EligibleBaseCount=%d want %d", got, len(allowIDs))
+	}
+
+	opts := VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     flat[:dims],
+		TopK:      5,
+		EfSearch:  32,
+	}
+	respFiltered, err := col.SearchVectorIndexFiltered(context.Background(), opts, allowSet)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexFiltered: %v", err)
+	}
+	respOrdinal, err := col.SearchVectorIndexWithOrdinalFilter(context.Background(), opts, prep)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithOrdinalFilter: %v", err)
+	}
+	if len(respFiltered.Results) != 5 || len(respOrdinal.Results) != 5 {
+		t.Fatalf("filtered=%d ordinal=%d want 5", len(respFiltered.Results), len(respOrdinal.Results))
+	}
+	if !bytes.Equal(respFiltered.Results[0].ID, ids[0]) || !bytes.Equal(respOrdinal.Results[0].ID, ids[0]) {
+		t.Fatalf("top-1 mismatch: filtered=%q ordinal=%q want %q", respFiltered.Results[0].ID, respOrdinal.Results[0].ID, ids[0])
 	}
 }
