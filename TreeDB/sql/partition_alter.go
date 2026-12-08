@@ -385,6 +385,30 @@ func execAlterTableAttachPartition(ctx context.Context, mgr *collections.Collect
 		return err
 	}
 
+	// If parent is itself a partition (sub-partitioning), validate existing rows in child
+	// against every ancestor's partition bound up to the root partitioned table.
+	for curRec := parentRec; curRec.Parent != "" && curRec.Bound != nil; {
+		ancCol, ancOpenErr := mgr.OpenCollection(curRec.Parent)
+		if ancOpenErr != nil {
+			return ancOpenErr
+		}
+		ancRec, ancOK, ancErr := readPartitionMetaFromCol(partCol, curRec.Parent)
+		if ancErr != nil {
+			return ancErr
+		}
+		if !ancOK || ancRec == nil || ancRec.Spec == nil {
+			break
+		}
+		ancColTypes, ancTypeErr := partitionKeyColumnTypes(ancRec.Spec, ancCol.Meta())
+		if ancTypeErr != nil {
+			return ancTypeErr
+		}
+		if err := validateTableHierarchyRowsForAttach(ctx, mgr, partCol, childName, ancRec.Spec, *curRec.Bound, ancRec.Children, ancColTypes); err != nil {
+			return err
+		}
+		curRec = ancRec
+	}
+
 	// If parent has a DEFAULT partition and we are attaching a non-default partition,
 	// ensure no existing row in the DEFAULT partition now falls into normBound.
 	if !normBound.IsDefault {

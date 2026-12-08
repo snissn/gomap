@@ -393,4 +393,17 @@ func TestPartitionAttachDetachW6_CheckConstraintsPrimaryKeyAndRLS(t *testing.T) 
 	w6PartAlterMustExec(t, db, `CREATE TABLE fk_child_ok (id INT, ref_id INT REFERENCES fk_ref(ref_id) ON DELETE CASCADE)`)
 	w6PartAlterMustExec(t, db, `INSERT INTO fk_child_ok (id, ref_id) VALUES (5, 1)`)
 	w6PartAlterMustExec(t, db, `ALTER TABLE fk_parent ATTACH PARTITION fk_child_ok FOR VALUES FROM (0) TO (10)`)
+
+	// Attaching a leaf to a sub-partitioned middle table must validate ancestor bounds too.
+	w6PartAlterMustExec(t, db, `CREATE TABLE anc_root (id INT NOT NULL, region TEXT) PARTITION BY RANGE (id)`)
+	w6PartAlterMustExec(t, db, `CREATE TABLE anc_mid PARTITION OF anc_root FOR VALUES FROM (0) TO (100) PARTITION BY LIST (region)`)
+	w6PartAlterMustExec(t, db, `CREATE TABLE anc_leaf_bad (id INT NOT NULL, region TEXT)`)
+	w6PartAlterMustExec(t, db, `INSERT INTO anc_leaf_bad (id, region) VALUES (150, 'us')`)
+	// Satisfies anc_mid's LIST ('us') bound, but violates anc_root's RANGE [0, 100) bound -> 23514.
+	_, err = db.Exec(`ALTER TABLE anc_mid ATTACH PARTITION anc_leaf_bad FOR VALUES IN ('us')`)
+	w6PartAlterWantSQLState(t, err, "23514", "partition constraint")
+
+	w6PartAlterMustExec(t, db, `CREATE TABLE anc_leaf_ok (id INT NOT NULL, region TEXT)`)
+	w6PartAlterMustExec(t, db, `INSERT INTO anc_leaf_ok (id, region) VALUES (50, 'us')`)
+	w6PartAlterMustExec(t, db, `ALTER TABLE anc_mid ATTACH PARTITION anc_leaf_ok FOR VALUES IN ('us')`)
 }
