@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection || name == reservedSchemasCollection || name == reservedTriggersCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -4014,6 +4014,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 		resetTableSerialSequences(mgr, stmt.Name)
 		_ = deleteTableColumnUserTypes(ctx, mgr, stmt.Name)
 		cleanupDroppedTablePartitionMeta(ctx, mgr, stmt.Name)
+		_ = dropTriggersForTable(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()

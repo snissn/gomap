@@ -789,6 +789,8 @@ type sqlConn struct {
 	txSavedSearchPath         []string
 	txSavedSearchPathSet      bool
 	txHasLocalSearchPath      bool
+	lastOnConflictInserted    int64
+	lastOnConflictUpdated     int64
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -1186,7 +1188,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
-		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
+		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1214,7 +1216,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
-		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1244,7 +1246,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
-		} else if isPart || c.tableInvolvesConstraints(s.Table, true) {
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1425,7 +1427,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
-		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
+		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
@@ -1455,7 +1457,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
-		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
@@ -1487,7 +1489,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
-		} else if isPart || c.tableInvolvesConstraints(s.Table, true) {
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || tableHasTriggers(c.connector.mgr, s.Table) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
@@ -1632,6 +1634,18 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *CreateTriggerStmt:
+		if err := ExecCreateTrigger(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropTriggerStmt:
+		if err := ExecDropTrigger(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	default:
 		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, or TRUNCATE", ErrSyntax)
 	}
@@ -1669,7 +1683,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
 		return 0
 	default:
 		return -1

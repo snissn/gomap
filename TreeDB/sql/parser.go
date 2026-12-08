@@ -3814,13 +3814,33 @@ func (p *parser) parseCreate() (Stmt, error) {
 		if p.isIdentWord("FUNCTION") {
 			return p.parseCreateFunction(true)
 		}
-		return nil, fmt.Errorf("%w: expected VIEW or FUNCTION after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		if p.isIdentWord("TRIGGER") {
+			return p.parseCreateTrigger(true)
+		}
+		if p.isIdentWord("CONSTRAINT") {
+			p.advance()
+			if p.isIdentWord("TRIGGER") {
+				return nil, fmt.Errorf("%w: CREATE CONSTRAINT TRIGGER is not supported", ErrUnsupportedSQL)
+			}
+			return nil, fmt.Errorf("%w: expected TRIGGER after CREATE OR REPLACE CONSTRAINT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		return nil, fmt.Errorf("%w: expected VIEW, FUNCTION, or TRIGGER after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	if p.cur.Kind == TokView {
 		return p.parseCreateView(false)
 	}
 	if p.isIdentWord("FUNCTION") {
 		return p.parseCreateFunction(false)
+	}
+	if p.isIdentWord("TRIGGER") {
+		return p.parseCreateTrigger(false)
+	}
+	if p.isIdentWord("CONSTRAINT") {
+		p.advance()
+		if p.isIdentWord("TRIGGER") {
+			return nil, fmt.Errorf("%w: CREATE CONSTRAINT TRIGGER is not supported", ErrUnsupportedSQL)
+		}
+		return nil, fmt.Errorf("%w: DDL statement CREATE CONSTRAINT %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	if p.isIdentWord("TABLE") {
 		return p.parseCreateTable(false)
@@ -3988,6 +4008,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	}
 	if p.isIdentWord("SCHEMA") {
 		return p.parseDropSchema()
+	}
+	if p.isIdentWord("TRIGGER") {
+		return p.parseDropTrigger()
 	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
