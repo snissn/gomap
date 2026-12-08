@@ -348,17 +348,18 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 
 	var (
 		hasDeclaredFilter  bool
-		declaredSpec       remoteHNSWDeclaredFilterSpec
+		declaredSpecs      []remoteHNSWDeclaredFilterSpec
 		declaredTypedParts []remoteTypedColumnPartInfo
+		declaredSingleGen  bool
 	)
 	if opts.DeclaredScalarFilter != nil {
 		var filterOK bool
-		declaredSpec, filterOK = extractRemoteDeclaredScalarEqualityFilter(opts.DeclaredScalarFilter, resolved.catalog)
+		declaredSpecs, filterOK = extractRemoteDeclaredScalarFilter(opts.DeclaredScalarFilter, resolved.catalog)
 		if !filterOK {
 			return resp, false, nil
 		}
 		var partsOK bool
-		declaredTypedParts, partsOK = findRemoteTypedColumnParts(resolved.records, graph, c.db.ColumnAssetRootDir())
+		declaredTypedParts, declaredSingleGen, partsOK = findRemoteTypedColumnParts(resolved.records, graph, c.db.ColumnAssetRootDir())
 		if !partsOK {
 			return resp, false, nil
 		}
@@ -437,7 +438,7 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		}()
 		go func() {
 			defer preloadWG.Done()
-			declaredBitset, declaredEligibleCount, filterEligible, filterErr = handle.resolveRemoteDeclaredScalarFilter(ctx, reader, declaredSpec, declaredTypedParts)
+			declaredBitset, declaredEligibleCount, filterEligible, filterErr = handle.resolveRemoteDeclaredScalarFilters(ctx, reader, declaredSpecs, declaredTypedParts, declaredSingleGen)
 		}()
 		preloadWG.Wait()
 		if !sq4Eligible || !filterEligible {
@@ -462,7 +463,7 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		}
 		if hasDeclaredFilter {
 			var filterEligible bool
-			declaredBitset, declaredEligibleCount, filterEligible, err = handle.resolveRemoteDeclaredScalarFilter(ctx, reader, declaredSpec, declaredTypedParts)
+			declaredBitset, declaredEligibleCount, filterEligible, err = handle.resolveRemoteDeclaredScalarFilters(ctx, reader, declaredSpecs, declaredTypedParts, declaredSingleGen)
 			if !filterEligible {
 				return VectorIndexSearchResponse{}, false, nil
 			}
