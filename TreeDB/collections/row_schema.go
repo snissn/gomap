@@ -68,6 +68,7 @@ type RowSchema struct {
 	// this invariant fail-closed so SQL/query planners may safely push
 	// PRIMARY KEY equality, range, and ORDER BY predicates directly to _id.
 	OrderedPrimaryKeyIDs bool                      `json:"ordered_primary_key_ids,omitempty"`
+	TypedColumnOrderBy   []string                  `json:"typed_column_order_by,omitempty"`
 	CheckConstraints     []RowCheckConstraint      `json:"check_constraints,omitempty"`
 	ForeignKeys          []RowForeignKeyConstraint `json:"foreign_keys,omitempty"`
 }
@@ -263,6 +264,11 @@ func ValidateRowSchema(schema *RowSchema) error {
 			return fmt.Errorf("collections: row_schema ordered_primary_key_ids unsupported on primary_key column %q of type %s", pkCol.Name, pkCol.Type)
 		}
 	}
+	if len(schema.TypedColumnOrderBy) > 0 {
+		if err := validateOrderByColumnsForRowSchema(schema, seen); err != nil {
+			return err
+		}
+	}
 	if len(schema.CheckConstraints) > 0 || len(schema.ForeignKeys) > 0 {
 		seenConstraints := make(map[string]struct{}, len(schema.CheckConstraints)+len(schema.ForeignKeys))
 		for i, cc := range schema.CheckConstraints {
@@ -338,6 +344,9 @@ func copyRowSchema(s *RowSchema) *RowSchema {
 		Columns:              slices.Clone(s.Columns),
 		OrderedPrimaryKeyIDs: s.OrderedPrimaryKeyIDs,
 	}
+	if len(s.TypedColumnOrderBy) > 0 {
+		out.TypedColumnOrderBy = slices.Clone(s.TypedColumnOrderBy)
+	}
 	if len(s.CheckConstraints) > 0 {
 		out.CheckConstraints = slices.Clone(s.CheckConstraints)
 	}
@@ -357,6 +366,9 @@ func rowSchemaEqual(a, b *RowSchema) bool {
 		return a == b
 	}
 	if a.OrderedPrimaryKeyIDs != b.OrderedPrimaryKeyIDs {
+		return false
+	}
+	if !slices.Equal(a.TypedColumnOrderBy, b.TypedColumnOrderBy) {
 		return false
 	}
 	if len(a.Columns) != len(b.Columns) {
@@ -443,7 +455,7 @@ func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
 		return nil, err
 	}
 	return &compiledRowSchema{
-		schema:         *copyRowSchema(&RowSchema{Columns: cols, OrderedPrimaryKeyIDs: schema.OrderedPrimaryKeyIDs, CheckConstraints: schema.CheckConstraints, ForeignKeys: schema.ForeignKeys}),
+		schema:         *copyRowSchema(&RowSchema{Columns: cols, OrderedPrimaryKeyIDs: schema.OrderedPrimaryKeyIDs, TypedColumnOrderBy: schema.TypedColumnOrderBy, CheckConstraints: schema.CheckConstraints, ForeignKeys: schema.ForeignKeys}),
 		sortedFields:   sortedFields,
 		sortedToCol:    sortedIdx,
 		colToSorted:    colToSorted,

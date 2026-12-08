@@ -951,6 +951,12 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 		if out, ch := r.resolveSelect(s, nil); ch {
 			return out, nil
 		}
+	case *ShowCreateTableStmt:
+		if n := r.rel(s.Table); n != s.Table {
+			cp := *s
+			cp.Table = n
+			return &cp, nil
+		}
 	case *InsertStmt:
 		cp, ch := *s, false
 		if n := r.rel(s.Table); n != s.Table {

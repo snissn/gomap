@@ -4346,6 +4346,9 @@ func (p *parser) parseShow() (Stmt, error) {
 		p.advance()
 		return &ShowSearchPathStmt{}, nil
 	}
+	if p.cur.Kind == TokCreate {
+		return p.parseShowCreateTable()
+	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after SHOW", ErrSyntax)
 	}
@@ -4477,6 +4480,12 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 			}
 			stmt.Engine = eng
 			stmt.HasEngine = true
+			continue
+		}
+		if p.cur.Kind == TokOrder {
+			if err := p.parseCreateTableOrderBy(stmt); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if p.cur.Kind == TokWith {

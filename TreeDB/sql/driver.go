@@ -1167,6 +1167,12 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if c.activeTx != nil {
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
+	if s, ok := stmt.(*ShowCreateTableStmt); ok {
+		if len(args) != 0 {
+			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
+		}
+		return execShowCreateTable(ctx, c.connector.mgr, s.Table)
+	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))
@@ -1737,7 +1743,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateMaterializedViewStmt, *RefreshMaterializedViewStmt, *DropMaterializedViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateDomainStmt, *DropDomainStmt, *AlterTypeAddValueStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateMaterializedViewStmt, *RefreshMaterializedViewStmt, *DropMaterializedViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateDomainStmt, *DropDomainStmt, *AlterTypeAddValueStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *ShowCreateTableStmt, *SetConstraintsStmt, *CommentStmt:
 		return 0
 	default:
 		return -1

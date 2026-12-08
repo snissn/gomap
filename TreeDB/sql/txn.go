@@ -2767,6 +2767,12 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if s, ok := stmt.(*ShowCreateTableStmt); ok {
+		if len(args) != 0 {
+			return nil, fmt.Errorf("%w: SHOW CREATE TABLE takes no arguments, got %d", ErrSyntax, len(args))
+		}
+		return execShowCreateTableInTx(ctx, c.connector.mgr, c.activeTx, s.Table)
+	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if len(args) != 0 {
 			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))

@@ -1401,6 +1401,11 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 		copy(cloned, *opts.DeclaredColumns)
 		opts.DeclaredColumns = &cloned
 	}
+	if opts.TypedColumnOrderBy != nil {
+		cloned := make([]string, len(*opts.TypedColumnOrderBy))
+		copy(cloned, *opts.TypedColumnOrderBy)
+		opts.TypedColumnOrderBy = &cloned
+	}
 	if opts.ColumnSidecars != nil {
 		opts.ColumnSidecars = opts.ColumnSidecars.copy()
 	}
@@ -1430,6 +1435,9 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 		return false
 	}
 	if !declaredColumnsEqual(a.DeclaredColumns, b.DeclaredColumns) {
+		return false
+	}
+	if !declaredColumnsEqual(a.TypedColumnOrderBy, b.TypedColumnOrderBy) {
 		return false
 	}
 	return rowSchemaEqual(a.RowSchema, b.RowSchema) && projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
