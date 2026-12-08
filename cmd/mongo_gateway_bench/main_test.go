@@ -4279,6 +4279,32 @@ func assertNativeWireBenchmarkPlainJSONNumbers(t *testing.T, raw []byte) {
 	}
 }
 
+func TestNativeWireBenchmarkJSONDocumentMatchesCanonical(t *testing.T) {
+	for _, extra := range []int{0, 1, 3, 4, 8, 32} {
+		for _, ordinal := range []int{0, 1, 7, 10, 99, 12345} {
+			canonical := benchmarkGatewayDocumentWithExtraFields(ordinal, extra)
+			wantRaw, err := bson.MarshalExtJSON(canonical, false, false)
+			if err != nil {
+				t.Fatalf("MarshalExtJSON(extra=%d, ordinal=%d): %v", extra, ordinal, err)
+			}
+			gotRaw, err := nativeWireBenchmarkJSONDocument(ordinal, documentShapeGateway, extra, nil)
+			if err != nil {
+				t.Fatalf("nativeWireBenchmarkJSONDocument(extra=%d, ordinal=%d): %v", extra, ordinal, err)
+			}
+			var wantMap, gotMap map[string]any
+			if err := json.Unmarshal(wantRaw, &wantMap); err != nil {
+				t.Fatalf("unmarshal canonical JSON(extra=%d, ordinal=%d): %v", extra, ordinal, err)
+			}
+			if err := json.Unmarshal(gotRaw, &gotMap); err != nil {
+				t.Fatalf("unmarshal native JSON(extra=%d, ordinal=%d): %v raw=%s", extra, ordinal, err, gotRaw)
+			}
+			if !reflect.DeepEqual(gotMap, wantMap) {
+				t.Fatalf("nativeWireBenchmarkJSONDocument(extra=%d, ordinal=%d) mismatch:\n got=%s\nwant=%s", extra, ordinal, gotRaw, wantRaw)
+			}
+		}
+	}
+}
+
 func TestWriteResultKeepsTextHeaderStableForIndexedUpdateKnob(t *testing.T) {
 	result := &benchmarkResult{
 		Target:          "treedb",

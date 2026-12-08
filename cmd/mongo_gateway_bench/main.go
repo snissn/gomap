@@ -7035,13 +7035,22 @@ func appendTwoDigits(dst []byte, n int) []byte {
 	return append(dst, byte('0'+(n/10)%10), byte('0'+n%10))
 }
 
-func appendFourDigits(dst []byte, n int) []byte {
+func appendSixDigits(dst []byte, n int) []byte {
 	return append(dst,
+		byte('0'+(n/100000)%10),
+		byte('0'+(n/10000)%10),
 		byte('0'+(n/1000)%10),
 		byte('0'+(n/100)%10),
 		byte('0'+(n/10)%10),
 		byte('0'+n%10),
 	)
+}
+
+func appendZeroPaddedMin2(dst []byte, n int) []byte {
+	if n >= 0 && n < 100 {
+		return appendTwoDigits(dst, n)
+	}
+	return strconv.AppendInt(dst, int64(n), 10)
 }
 
 func nativeWireBenchmarkJSONDocument(i int, shape string, extraIndexFields int, prebuilt []bson.D) ([]byte, error) {
@@ -7056,7 +7065,11 @@ func nativeWireBenchmarkJSONDocument(i int, shape string, extraIndexFields int, 
 		return bson.MarshalExtJSON(bson.Raw(raw), false, false)
 	}
 	city := benchmarkCity(i)
-	buf := make([]byte, 0, 320+extraIndexFields*28)
+	extraCount := 0
+	if extraIndexFields > 3 {
+		extraCount = extraIndexFields - 3
+	}
+	buf := make([]byte, 0, 320+extraCount*28)
 	buf = append(buf, `{"_id":"`...)
 	buf = append(buf, benchmarkID(i)...)
 	buf = append(buf, `","email":"`...)
@@ -7083,14 +7096,13 @@ func nativeWireBenchmarkJSONDocument(i int, shape string, extraIndexFields int, 
 	buf = append(buf, `,"bio":"`...)
 	buf = append(buf, nativeWireBenchmarkBio96...)
 	buf = append(buf, `"}`...)
-	for k := 0; k < extraIndexFields; k++ {
-		fieldIdx := 3 + k
-		buf = append(buf, `,"`...)
-		buf = append(buf, extraSecondaryIndexFieldName(fieldIdx)...)
-		buf = append(buf, `":"v-`...)
-		buf = appendTwoDigits(buf, fieldIdx)
+	for k := 3; k < extraIndexFields; k++ {
+		buf = append(buf, `,"idx_f`...)
+		buf = appendZeroPaddedMin2(buf, k)
+		buf = append(buf, `":"v`...)
+		buf = appendZeroPaddedMin2(buf, k)
 		buf = append(buf, '-')
-		buf = appendFourDigits(buf, i%256)
+		buf = appendSixDigits(buf, (i*(k*31+17))%10000)
 		buf = append(buf, '"')
 	}
 	buf = append(buf, '}')
