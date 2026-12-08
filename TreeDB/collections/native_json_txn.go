@@ -663,6 +663,8 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		return backenddb.ErrClosed
 	}
 	var committing *backenddb.NativePreparedPublication
+	var commitNativeAttempted bool
+	var commitNativePrePublication bool
 	defer func() {
 		if committing != nil {
 			// Attachment clears Custody before the cache can assign or install
@@ -675,8 +677,17 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		err, stages, lease := t.closeLocked()
 		if err != nil {
 			clearNativeCommitRetry(expired, retry, projected)
+			commitNativePrePublication = false
 		}
 		resultErr = errors.Join(resultErr, err)
+		if err == nil && apply == nil && (!commitNativeAttempted || commitNativePrePublication) &&
+			resultErr != nil &&
+			errors.Is(resultErr, memtable.ErrCOWCapacity) &&
+			!errors.Is(resultErr, ErrMutationNotAccepted) &&
+			!errors.Is(resultErr, ErrCommitAmbiguous) &&
+			!backenddb.CommitPublicationAccepted(resultErr) {
+			resultErr = mutationNotAcceptedError(resultErr)
+		}
 		t.mu.Unlock()
 		t = nil
 		for i := range stages {
@@ -862,6 +873,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			cleanupErr := finishPrivateNative(reimported.Release())
 			if cleanupErr != nil {
 				clearNativeCommitRetry(expired, retry, projected)
+				commitNativePrePublication = false
 			}
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
@@ -971,6 +983,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 	}
 	t.custody = nil
 	committing = native
+	commitNativeAttempted = true
 	result, err := t.core.CommitNative(native, intent, sync)
 	committing = nil
 	for i := 0; i < t.count; i++ {
@@ -1024,6 +1037,11 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		apply.result = result
 	}
 
+	commitNativePrePublication = apply == nil && err != nil &&
+		!result.Assigned && result.AssignedLSN == 0 && !result.Uncertain &&
+		!result.LogicalInstalled && !result.WALCompleted && !result.WALStable &&
+		!backenddb.CommitPublicationAccepted(err) &&
+		!errors.Is(err, ErrCommitAmbiguous)
 	if apply == nil && err != nil && (result.Assigned || result.LogicalInstalled) {
 		err = commitAmbiguousError("native command publication completion", err)
 	}
@@ -1031,6 +1049,7 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		cleanupErr := cancelPrivateNativePublication(native)
 		if cleanupErr != nil {
 			clearNativeCommitRetry(expired, retry, projected)
+			commitNativePrePublication = false
 		}
 		err = errors.Join(err, cleanupErr)
 	}
