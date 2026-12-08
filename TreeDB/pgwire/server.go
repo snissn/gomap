@@ -1050,7 +1050,8 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		}
 	}
 
-	isQuery, tag, hasCount := classifyStmt(parsed, execSQL)
+	classifyAST := c.sqlPreparedTarget(parsed)
+	isQuery, tag, hasCount := classifyStmt(classifyAST, execSQL)
 	if isQuery {
 		rows, err := c.queryDB(ctx, execSQL)
 		if err != nil {
@@ -1058,7 +1059,7 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		}
 		defer rows.Close()
 
-		cols, err := c.resolveRowsCols(rows, parsed, nil, nil)
+		cols, err := c.resolveRowsCols(rows, classifyAST, nil, nil)
 		if err != nil {
 			return err, nil
 		}
@@ -1152,7 +1153,8 @@ func (c *connHandler) handleParse(payload []byte) error {
 			return c.failExtended(parseErr)
 		}
 		ps.ast = parsed
-		isQuery, tag, hasCount := classifyStmt(parsed, execSQL)
+		classifyAST := c.sqlPreparedTarget(parsed)
+		isQuery, tag, hasCount := classifyStmt(classifyAST, execSQL)
 		if isQuery {
 			ps.kind = stmtKindQuery
 			ps.returnsRows = true
@@ -1199,7 +1201,7 @@ func (c *connHandler) handleParse(payload []byte) error {
 		}
 
 		if ps.returnsRows {
-			ps.cols = c.describeSelectASTWithParams(parsed, ps.paramOIDs)
+			ps.cols = c.describeSelectASTWithParams(classifyAST, ps.paramOIDs)
 			initStreamSelectMeta(ps)
 		}
 
@@ -2608,6 +2610,11 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		}
 		c.unnamedPortal.closeRows()
 		c.unnamedPortal.ps = nil
+		if c.srv.mgr != nil && c.sqlConn != nil {
+			if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
+				return true, err
+			}
+		}
 		return true, c.wc.writeCommandComplete("DISCARD ALL")
 
 	case "DEALLOCATE":
@@ -2618,6 +2625,11 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 				}
 				delete(c.stmts, name)
 			}
+			if c.srv.mgr != nil && c.sqlConn != nil {
+				if err := c.execSessionSQL("DEALLOCATE ALL"); err != nil {
+					return true, err
+				}
+			}
 			return true, c.wc.writeCommandComplete("DEALLOCATE ALL")
 		}
 		if len(fields) >= 2 {
@@ -2627,6 +2639,11 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 					_ = ps.stmt.Close()
 				}
 				delete(c.stmts, target)
+			} else if c.srv.mgr != nil && c.sqlConn != nil {
+				// Not a protocol statement: target the SQL-level PREPARE registry.
+				if err := c.execSessionSQL(s); err != nil {
+					return true, err
+				}
 			}
 		}
 		return true, c.wc.writeCommandComplete("DEALLOCATE")
@@ -2699,6 +2716,12 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		}
 	}
 	return false, nil
+}
+
+// execSessionSQL forwards a session command (SQL-level DEALLOCATE) to TreeDB/sql.
+func (c *connHandler) execSessionSQL(s string) error {
+	_, err := c.execDB(c.baseDatabaseCtx(), s)
+	return err
 }
 
 func (c *connHandler) queryContext(ctx context.Context) context.Context {
@@ -2885,6 +2908,13 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE INDEX", false
 	case *tdbsql.RoleStmt:
 		return false, s.CommandTag(), false
+	case *tdbsql.PrepareStmt:
+		return false, "PREPARE", false
+	case *tdbsql.DeallocateStmt:
+		if s.All {
+			return false, "DEALLOCATE ALL", false
+		}
+		return false, "DEALLOCATE", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
@@ -2906,6 +2936,20 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 	default:
 		return false, "OK", false
 	}
+}
+
+// sqlPreparedTarget resolves SQL-level EXECUTE to the session's prepared inner
+// statement so it is classified (rows vs. command tag) like that statement.
+// Any other statement (or an unknown name) is returned unchanged.
+func (c *connHandler) sqlPreparedTarget(ast tdbsql.Stmt) tdbsql.Stmt {
+	ex, ok := ast.(*tdbsql.ExecuteStmt)
+	if !ok || c.sqlConn == nil {
+		return ast
+	}
+	if inner, found := tdbsql.PreparedStatementQuery(c.sqlConn, ex.Name); found {
+		return inner
+	}
+	return ast
 }
 
 func astNumParams(ast tdbsql.Stmt) int {
