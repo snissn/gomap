@@ -108,6 +108,33 @@ func TestWindowFramesW6_RowsAggregatesAndValueFuncs(t *testing.T) {
 	if nthNull.Valid || curVal != 100 {
 		t.Fatalf("got nthNull=%+v curVal=%d, want NULL and 100", nthNull, curVal)
 	}
+
+	// Scalar subquery inside frame offset expression.
+	subRows, err := db.Query(`
+		SELECT id, SUM(val) OVER (PARTITION BY grp ORDER BY val ASC, id ASC ROWS (SELECT 1) PRECEDING)
+		FROM wf_rows WHERE grp = 'a' ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("subquery frame offset: %v", err)
+	}
+	defer func() { _ = subRows.Close() }()
+	wantSub := []int64{10, 30, 40, 50}
+	var gotSub []int64
+	for subRows.Next() {
+		var id, s int64
+		if err := subRows.Scan(&id, &s); err != nil {
+			t.Fatalf("scan sub: %v", err)
+		}
+		gotSub = append(gotSub, s)
+	}
+	if len(gotSub) != len(wantSub) {
+		t.Fatalf("subquery offset rows: got %v, want %v", gotSub, wantSub)
+	}
+	for i := range wantSub {
+		if gotSub[i] != wantSub[i] {
+			t.Fatalf("subquery offset row %d: got %d, want %d", i, gotSub[i], wantSub[i])
+		}
+	}
 }
 
 func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
@@ -335,6 +362,38 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 	for i := range wantBig {
 		if gotBig[i] != wantBig[i] {
 			t.Fatalf("bigdays row %d: got %d, want %d", i, gotBig[i], wantBig[i])
+		}
+	}
+
+	// Mixed-sign positive interval ("1 day -1 hour" == +23 hours).
+	winFrameExec(t, db, `CREATE TABLE wf_ts_mixed (id INT PRIMARY KEY, ts TIMESTAMP, v INT)`)
+	winFrameExec(t, db, `INSERT INTO wf_ts_mixed (id, ts, v) VALUES (1, ?, 10)`, base)
+	winFrameExec(t, db, `INSERT INTO wf_ts_mixed (id, ts, v) VALUES (2, ?, 20)`, base.Add(23*time.Hour))
+	winFrameExec(t, db, `INSERT INTO wf_ts_mixed (id, ts, v) VALUES (3, ?, 30)`, base.Add(24*time.Hour))
+
+	mixRows, err := db.Query(`
+		SELECT id, SUM(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 day -1 hour' PRECEDING AND CURRENT ROW)
+		FROM wf_ts_mixed ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query mixed-sign interval range: %v", err)
+	}
+	defer func() { _ = mixRows.Close() }()
+	wantMix := []int64{10, 30, 50}
+	var gotMix []int64
+	for mixRows.Next() {
+		var id, s int64
+		if err := mixRows.Scan(&id, &s); err != nil {
+			t.Fatalf("scan mixed: %v", err)
+		}
+		gotMix = append(gotMix, s)
+	}
+	if len(gotMix) != len(wantMix) {
+		t.Fatalf("mixed rows: got %v, want %v", gotMix, wantMix)
+	}
+	for i := range wantMix {
+		if gotMix[i] != wantMix[i] {
+			t.Fatalf("mixed row %d: got %d, want %d", i, gotMix[i], wantMix[i])
 		}
 	}
 }

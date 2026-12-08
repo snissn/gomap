@@ -1578,7 +1578,21 @@ func parseWindowInterval(s string) (iv windowInterval, neg bool, ok bool) {
 		}
 		i += 2
 	}
-	if iv.years < 0 || iv.months < 0 || iv.days < 0 || iv.micros < 0 {
+	// Normalize combined calendar months and days+microseconds before testing negativity
+	// (e.g. "1 day -1 hour" == "+23 hours" is positive; "-1 day +1 hour" is negative).
+	totalMonths := iv.years*12 + iv.months
+	iv.years = totalMonths / 12
+	iv.months = totalMonths % 12
+	if iv.days > 0 && iv.micros < 0 {
+		iv.days--
+		iv.micros += windowMicrosPerDay
+	} else if iv.days < 0 && iv.micros > 0 {
+		iv.days++
+		iv.micros -= windowMicrosPerDay
+	}
+	// Match PostgreSQL interval comparison (30 days/month) for combined sign check.
+	totalDays := float64(totalMonths)*30 + float64(iv.days) + float64(iv.micros)/float64(windowMicrosPerDay)
+	if totalDays < 0 {
 		return iv, true, true
 	}
 	return iv, false, true

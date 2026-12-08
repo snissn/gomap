@@ -2669,6 +2669,12 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 				return true
 			}
 		}
+		if n.Over.Frame != nil {
+			if exprRefsOuterWithAliases(n.Over.Frame.Start.Offset, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+				exprRefsOuterWithAliases(n.Over.Frame.End.Offset, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
+				return true
+			}
+		}
 		return false
 	default:
 		return false
@@ -3014,6 +3020,12 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 		}
 		for _, o := range n.Over.OrderBy {
 			if exprRefsInner(o.Expr, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		if n.Over.Frame != nil {
+			if exprRefsInner(n.Over.Frame.Start.Offset, innerAliases, innerCols, outer) ||
+				exprRefsInner(n.Over.Frame.End.Offset, innerAliases, innerCols, outer) {
 				return true
 			}
 		}
@@ -3453,6 +3465,24 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			}
 			overCopy.OrderBy = orderBy
 		}
+		if n.Over.Frame != nil {
+			fc := *n.Over.Frame
+			if fc.Start.Offset != nil {
+				rs, err := ec.resolveSubqueriesInExpr(fc.Start.Offset, outer, outerTbl)
+				if err != nil {
+					return nil, err
+				}
+				fc.Start.Offset = rs
+			}
+			if fc.End.Offset != nil {
+				re, err := ec.resolveSubqueriesInExpr(fc.End.Offset, outer, outerTbl)
+				if err != nil {
+					return nil, err
+				}
+				fc.End.Offset = re
+			}
+			overCopy.Frame = &fc
+		}
 		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: &overCopy}, nil
 
 	case *JSONPathExpr:
@@ -3750,6 +3780,12 @@ func containsNonWindowAggregate(e Expr) bool {
 			}
 			for _, o := range n.Over.OrderBy {
 				if containsNonWindowAggregate(o.Expr) {
+					return true
+				}
+			}
+			if n.Over.Frame != nil {
+				if containsNonWindowAggregate(n.Over.Frame.Start.Offset) ||
+					containsNonWindowAggregate(n.Over.Frame.End.Offset) {
 					return true
 				}
 			}
