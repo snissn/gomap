@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
 	"strings"
@@ -383,31 +384,52 @@ func TestMatViewDDLW7_UserFunctionExpansionOnCreateAndRefresh(t *testing.T) {
 func TestMatViewDDLW7_SearchPathAndDropSchemaCascade(t *testing.T) {
 	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
 	defer cleanup()
-	db.SetMaxOpenConns(1)
 
-	w7MatViewMustExec(t, db, `CREATE SCHEMA mv_s`)
-	w7MatViewMustExec(t, db, `SET search_path TO mv_s`)
-	w7MatViewMustExec(t, db, `CREATE TABLE src (id INT PRIMARY KEY, v INT)`)
-	w7MatViewMustExec(t, db, `INSERT INTO src (id, v) VALUES (1, 10)`)
-	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_sp AS SELECT id, v FROM src`)
-	if got := w7MatViewQueryInt(t, db, `SELECT SUM(v) FROM mv_sp`); got != 10 {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	mustExec := func(q string) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	queryInt := func(q string) int64 {
+		t.Helper()
+		var got int64
+		if err := conn.QueryRowContext(ctx, q).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return got
+	}
+
+	mustExec(`CREATE SCHEMA mv_s`)
+	mustExec(`SET search_path TO mv_s`)
+	mustExec(`CREATE TABLE src (id INT PRIMARY KEY, v INT)`)
+	mustExec(`INSERT INTO src (id, v) VALUES (1, 10)`)
+	mustExec(`CREATE MATERIALIZED VIEW mv_sp AS SELECT id, v FROM src`)
+	if got := queryInt(`SELECT SUM(v) FROM mv_sp`); got != 10 {
 		t.Fatalf("initial mv_sp sum = %d, want 10", got)
 	}
 
 	// Switch search_path back to public; REFRESH must still resolve mv_s.src via persisted creation-time search_path.
-	w7MatViewMustExec(t, db, `SET search_path TO public`)
-	w7MatViewMustExec(t, db, `INSERT INTO mv_s.src (id, v) VALUES (2, 25)`)
-	w7MatViewMustExec(t, db, `REFRESH MATERIALIZED VIEW mv_s.mv_sp`)
-	if got := w7MatViewQueryInt(t, db, `SELECT SUM(v) FROM mv_s.mv_sp`); got != 35 {
+	mustExec(`SET search_path TO public`)
+	mustExec(`INSERT INTO mv_s.src (id, v) VALUES (2, 25)`)
+	mustExec(`REFRESH MATERIALIZED VIEW mv_s.mv_sp`)
+	if got := queryInt(`SELECT SUM(v) FROM mv_s.mv_sp`); got != 35 {
 		t.Fatalf("refreshed mv_s.mv_sp sum = %d, want 35", got)
 	}
 
 	// DROP SCHEMA CASCADE must drop both backing collection and matview catalog entry.
-	w7MatViewMustExec(t, db, `DROP SCHEMA mv_s CASCADE`)
-	w7MatViewMustExec(t, db, `CREATE SCHEMA mv_s`)
-	w7MatViewMustExec(t, db, `CREATE TABLE mv_s.mv_sp (id INT PRIMARY KEY)`)
-	w7MatViewMustExec(t, db, `INSERT INTO mv_s.mv_sp (id) VALUES (99)`)
-	if got := w7MatViewQueryInt(t, db, `SELECT id FROM mv_s.mv_sp`); got != 99 {
+	mustExec(`DROP SCHEMA mv_s CASCADE`)
+	mustExec(`CREATE SCHEMA mv_s`)
+	mustExec(`CREATE TABLE mv_s.mv_sp (id INT PRIMARY KEY)`)
+	mustExec(`INSERT INTO mv_s.mv_sp (id) VALUES (99)`)
+	if got := queryInt(`SELECT id FROM mv_s.mv_sp`); got != 99 {
 		t.Fatalf("recreated table mv_s.mv_sp id = %d, want 99", got)
 	}
 }
