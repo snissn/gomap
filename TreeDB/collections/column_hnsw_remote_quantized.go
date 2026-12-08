@@ -634,7 +634,7 @@ func (h *remoteHNSWPackHandle) searchFilteredBitsetSQ4(
 	}
 	selectivity := float64(eligibleCount) / float64(rows)
 	if selectivity <= filteredVectorBitmapGatedMaxSelect {
-		ef = min(max(ef*2, 128), 512)
+		ef = max(ef, min(max(ef*2, 128), 512))
 	}
 	if ef > rows {
 		ef = rows

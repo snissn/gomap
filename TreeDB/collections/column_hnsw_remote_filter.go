@@ -108,7 +108,7 @@ func extractRemoteDeclaredScalarEqualityFilter(
 		return remoteHNSWDeclaredFilterSpec{}, false
 	}
 	idxDef, ok := findIndex(catalog.meta.Indexes, filter.IndexName)
-	if !ok || len(idxDef.Components) != 0 || idxDef.MultiKey {
+	if !ok || len(idxDef.Components) != 0 || idxDef.MultiKey || idxDef.PartialFilter != nil {
 		return remoteHNSWDeclaredFilterSpec{}, false
 	}
 
@@ -907,7 +907,7 @@ func (h *remoteHNSWPackHandle) searchFilteredBitsetExact(
 	}
 	selectivity := float64(eligibleCount) / float64(rows)
 	if selectivity <= filteredVectorBitmapGatedMaxSelect {
-		ef = min(max(ef*2, 128), 512)
+		ef = max(ef, min(max(ef*2, 128), 512))
 	}
 	if ef > rows {
 		ef = rows
