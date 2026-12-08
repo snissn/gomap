@@ -383,6 +383,7 @@ func TestMatViewDDLW7_UserFunctionExpansionOnCreateAndRefresh(t *testing.T) {
 func TestMatViewDDLW7_SearchPathAndDropSchemaCascade(t *testing.T) {
 	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
 	defer cleanup()
+	db.SetMaxOpenConns(1)
 
 	w7MatViewMustExec(t, db, `CREATE SCHEMA mv_s`)
 	w7MatViewMustExec(t, db, `SET search_path TO mv_s`)
