@@ -317,6 +317,46 @@ func markMemTablePGArrayCols(tbl *memTable, schema *collections.RowSchema) {
 	}
 }
 
+// exprProducesPGArray reports whether e evaluates to a value preserving the
+// array-column output format of an underlying SQL array column (through direct
+// references, CASE, COALESCE, NULLIF, and value-preserving aggregate/window functions).
+func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return isIdentArray(n)
+	case *CaseExpr:
+		for _, w := range n.Whens {
+			if exprProducesPGArray(w.Then, isIdentArray) {
+				return true
+			}
+		}
+		return exprProducesPGArray(n.Else, isIdentArray)
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "COALESCE":
+			for _, arg := range n.Args {
+				if exprProducesPGArray(arg, isIdentArray) {
+					return true
+				}
+			}
+			return false
+		case "NULLIF", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LEAD", "LAG":
+			if len(n.Args) > 0 {
+				return exprProducesPGArray(n.Args[0], isIdentArray)
+			}
+			return false
+		}
+	case *WindowExpr:
+		if n.Func != nil {
+			return exprProducesPGArray(n.Func, isIdentArray)
+		}
+	}
+	return false
+}
+
 func rowColDefToCatalogMeta(sc collections.RowColumnDef) (oid int64, typlen int64, dataType, udtName string) {
 	if sc.ArrayElementType != "" {
 		switch strings.ToUpper(sc.ArrayElementType) {

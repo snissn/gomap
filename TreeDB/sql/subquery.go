@@ -927,7 +927,12 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
-		if ce.slotOnly && src.isPGArray(ce.slotIdx) {
+		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
 			markAsPGArrayCol(&outAsPGArrayCols, outIdx)
 		}
 		if item.Alias != "" {
@@ -1512,12 +1517,18 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 			}
 		}
 	}
+	var outAsPGArrayCols []bool
+	if len(src.asPGArrayCols) > 0 {
+		outAsPGArrayCols = make([]bool, len(outCols))
+		copy(outAsPGArrayCols, src.asPGArrayCols)
+	}
 	return &memTable{
-		columns:     outCols,
-		hidden:      outHidden,
-		colIndex:    outIdx,
-		rootAliases: outRoots,
-		rows:        outRows,
+		columns:       outCols,
+		hidden:        outHidden,
+		asPGArrayCols: outAsPGArrayCols,
+		colIndex:      outIdx,
+		rootAliases:   outRoots,
+		rows:          outRows,
 	}, nil
 }
 
@@ -4410,6 +4421,16 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	for i, ge := range grpExprs {
 		if ge != nil && ge.slotOnly && src.isPGArray(ge.slotIdx) {
 			markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
+		}
+	}
+	for i, a := range aggs {
+		if a.fn != nil && exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
+			markAsPGArrayCol(&grpTbl.asPGArrayCols, len(grpKeyNames)+i)
 		}
 	}
 	grpTbl.databaseName = src.databaseName

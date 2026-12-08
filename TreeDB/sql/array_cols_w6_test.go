@@ -186,6 +186,22 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 		t.Fatalf("SELECT i4 GROUP BY i4 = %q, want {10,20,30}", got)
 	}
 
+	// Array-preserving expressions (MIN, CASE, COALESCE) preserve PG array text formatting.
+	if got := arrayColsQueryString(t, db, `SELECT MIN(i4) FROM arr_types`); got != "{10,20,30}" {
+		t.Fatalf("SELECT MIN(i4) = %q, want {10,20,30}", got)
+	}
+	if got := arrayColsQueryString(t, db, `SELECT CASE WHEN id = 1 THEN i4 ELSE i4 END FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
+		t.Fatalf("SELECT CASE i4 = %q, want {10,20,30}", got)
+	}
+	if got := arrayColsQueryString(t, db, `SELECT COALESCE(NULL, i4) FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
+		t.Fatalf("SELECT COALESCE(NULL, i4) = %q, want {10,20,30}", got)
+	}
+
+	// CTE with CROSS JOIN UNNEST preserves PG array text formatting on the source array column.
+	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT i4 FROM arr_types WHERE id = 1) SELECT i4 FROM c CROSS JOIN UNNEST(i4) AS e LIMIT 1`); got != "{10,20,30}" {
+		t.Fatalf("CTE CROSS JOIN UNNEST source array col = %q, want {10,20,30}", got)
+	}
+
 	// CTE with column alias and derived table preserve PG array text formatting.
 	if got := arrayColsQueryString(t, db, `WITH c(vals) AS (SELECT i4 FROM arr_types WHERE id = 1) SELECT vals FROM c`); got != "{10,20,30}" {
 		t.Fatalf("CTE renamed array col = %q, want {10,20,30}", got)

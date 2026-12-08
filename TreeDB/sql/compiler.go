@@ -466,16 +466,12 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			}
 		}
 
-		isPGArrayOut := false
-		if id, ok := item.Expr.(*IdentExpr); ok {
+		isPGArrayOut := exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
 			if fField, ok := c.matchJoinField(id); ok {
-				if rowSchemaHasArrayCol(c.joinSchema, fField) {
-					isPGArrayOut = true
-				}
-			} else if rowSchemaHasArrayCol(c.meta.Options.RowSchema, c.stripPrimaryPrefix(id.Path())) {
-				isPGArrayOut = true
+				return rowSchemaHasArrayCol(c.joinSchema, fField)
 			}
-		}
+			return rowSchemaHasArrayCol(c.meta.Options.RowSchema, c.stripPrimaryPrefix(id.Path()))
+		})
 		qe, err := c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
 		if err != nil {
 			return plan, err
