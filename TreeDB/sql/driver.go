@@ -507,6 +507,9 @@ func (c *Connector) StreamSelectParams(
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle
 	}
+	if effectiveAggMetaModeFromCtx(ctx) == aggMetaOff {
+		qopts.DisableAggregateMetadata = true
+	}
 	if cols, handled, rerr := tryStreamQueryReadySQL(ctx, col, colHandle, sel, params, qopts, validateCols, emit); handled {
 		return cols, true, rerr
 	}
@@ -1336,6 +1339,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return nil, pErr
 	}
 	qopts := c.effectiveQueryOpts()
+	if c.effectiveAggMetaMode(ctx) == aggMetaOff {
+		qopts.DisableAggregateMetadata = true
+	}
 	if sel.HasExtended || selIsPart || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 	}

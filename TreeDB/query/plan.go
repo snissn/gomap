@@ -46,6 +46,9 @@ type QueryOptions struct {
 	// VectorOrdinalFilterCache optionally caches compiled PreparedVectorOrdinalFilter
 	// instances across repeated filtered vector ANN queries.
 	VectorOrdinalFilterCache VectorOrdinalFilterCache
+	// DisableAggregateMetadata forces pure columnar/row execution by skipping
+	// declared collection AggregateMetadata shortcuts (e.g. SET treedb.aggregate_metadata = 'off').
+	DisableAggregateMetadata bool
 }
 
 func (o QueryOptions) effectiveMaxMemoryBytes() int64 {

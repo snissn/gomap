@@ -946,4 +946,66 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("SET LOCAL mutated session treedb.aggregate_metadata to %q, want auto", mode)
 		}
 	})
+
+	// 9. SET treedb.aggregate_metadata = 'off' is honored even on the generic planner fallback (OFFSET 0).
+	t.Run("AggregateMetadataOffHonoredOnGenericFallback", func(t *testing.T) {
+		fxMeta := qrdOpenBlueskyFixture(t, true, 1)
+		db := tdbsql.OpenDB(fxMeta.mgr)
+		defer func() { _ = db.Close() }()
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		const qFallback = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC OFFSET 0`
+		var engine, route, idxs, preds, notesAuto, notesOff string
+		if err := conn.QueryRowContext(ctx, "EXPLAIN ANALYZE "+qFallback).Scan(&engine, &route, &idxs, &preds, &notesAuto); err != nil {
+			t.Fatalf("EXPLAIN ANALYZE auto: %v", err)
+		}
+		telAuto, ok := tdbsql.ParseColumnarExplainTelemetry(notesAuto)
+		if !ok || telAuto.RowsScanned != 0 {
+			t.Fatalf("expected auto aggregate metadata shortcut to scan 0 rows on OFFSET 0 fallback, got tel=%+v notes=%q", telAuto, notesAuto)
+		}
+
+		qrdExec(t, conn, `SET treedb.aggregate_metadata = 'off'`)
+		if err := conn.QueryRowContext(ctx, "EXPLAIN ANALYZE "+qFallback).Scan(&engine, &route, &idxs, &preds, &notesOff); err != nil {
+			t.Fatalf("EXPLAIN ANALYZE off: %v", err)
+		}
+		telOff, ok := tdbsql.ParseColumnarExplainTelemetry(notesOff)
+		if !ok || telOff.AggregateMetadataMode != "off" || telOff.RowsScanned <= 0 {
+			t.Fatalf("expected aggregate_metadata=off to bypass metadata shortcut (rows_scanned > 0) on OFFSET 0 fallback, got tel=%+v notes=%q", telOff, notesOff)
+		}
+	})
+
+	// 10. SET max_memory_bytes is enforced inside explicit transactions (both plain and extended SELECTs).
+	t.Run("TransactionRespectsSessionMaxMemory", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, err := fx.mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "qrd_tx_mem",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection qrd_tx_mem: %v", err)
+		}
+		qrdExec(t, conn, `INSERT INTO qrd_tx_mem (id, label) VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')`)
+		qrdExec(t, conn, `SET max_memory_bytes = 1`)
+		qrdExec(t, conn, `BEGIN`)
+		defer func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }()
+
+		if _, err := conn.QueryContext(ctx, `SELECT id, label FROM qrd_tx_mem ORDER BY id`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on tx SELECT, got %v", err)
+		}
+		if _, err := conn.QueryContext(ctx, `WITH x AS (SELECT id, label FROM qrd_tx_mem) SELECT * FROM x`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on tx CTE SELECT, got %v", err)
+		}
+	})
 }

@@ -220,6 +220,9 @@ func (c *sqlConn) effectiveQueryOpts() query.QueryOptions {
 	if c.sessionMaxMemBytes > 0 {
 		qopts.MaxMemoryBytes = c.sessionMaxMemBytes
 	}
+	if c.aggMetaMode == aggMetaOff {
+		qopts.DisableAggregateMetadata = true
+	}
 	return qopts
 }
 

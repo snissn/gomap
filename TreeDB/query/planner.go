@@ -1692,7 +1692,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	}
 
 	// Automatically attach declared AggregateMetadata when available and RLS is disabled.
-	if !cp.col.RLSEnabled() && len(layout.DerivedAccelerators) > 0 {
+	if !cp.opts.DisableAggregateMetadata && !cp.col.RLSEnabled() && len(layout.DerivedAccelerators) > 0 {
 		if aggMetaName := matchColumnAggregateMetadataName(meta, req); aggMetaName != "" {
 			req.AggregateMetadataName = aggMetaName
 		}
