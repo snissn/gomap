@@ -1125,6 +1125,86 @@ func TestL0BufferRLSCallerFlushPreservesUnrestrictedBufferedRows(t *testing.T) {
 	}
 }
 
+func TestL0BufferTransientCloseFlushFailureRemainsDrainable(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() { _ = d.Close() }()
+
+	col := tieredCompactCreateCollection(t, mgr, "transient_close_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	ids, docs := tieredCompactMakeBatch(1, 4)
+	if res, err := col.InsertBatchColumnarBuffered(ids, docs); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	// Inject a one-shot transient flush error during mgr.Close().
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	restore := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		if failOnce.CompareAndSwap(true, false) {
+			return errors.New("injected transient close flush failure")
+		}
+		return nil
+	})
+	defer restore()
+
+	if err := mgr.Close(); err == nil {
+		t.Fatal("expected mgr.Close() to return injected transient flush error")
+	}
+	// Buffer must remain reachable with all 4 rows retained for drain.
+	if got := col.ColumnarBufferStats().BufferedRows; got != 4 {
+		t.Fatalf("BufferedRows after transient Close failure=%d want 4", got)
+	}
+
+	// A live handle opened on the still-open DB must be able to drain the
+	// retained rows via FlushColumnarBuffer() and Checkpoint().
+	mgr2 := NewCollectionManager(d)
+	col2, err := mgr2.OpenCollection("transient_close_events")
+	if err != nil {
+		t.Fatalf("mgr2.OpenCollection after transient Close failure: %v", err)
+	}
+	flushRes, err := col2.FlushColumnarBuffer()
+	if err != nil {
+		t.Fatalf("col2.FlushColumnarBuffer() after transient Close failure: %v", err)
+	}
+	if !flushRes.Flushed || flushRes.FlushedRows != 4 {
+		t.Fatalf("unexpected flush stats after transient Close failure: %+v", flushRes)
+	}
+	if got := col2.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows after drain=%d want 0", got)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("d.Checkpoint() after drain: %v", err)
+	}
+	if err := mgr2.Close(); err != nil {
+		t.Fatalf("mgr2.Close(): %v", err)
+	}
+	// Note: d.Close() re-reports mgr's memoized managerCloseError from the
+	// earlier injected close failure; reopen below proves all 4 rows survived.
+	_ = d.Close()
+
+	// Reopen DB and verify all 4 rows survived durably!
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("transient_close_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for _, id := range ids {
+		doc, getErr := reopenedCol.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+}
+
 func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)

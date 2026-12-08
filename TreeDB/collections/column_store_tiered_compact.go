@@ -351,12 +351,10 @@ func (s *typedColumnL0BufferState) ensureHooks() {
 	s.hooksOnce.Do(func() {
 		db := s.collection.db
 		s.unregisterBarrier = db.RegisterCommandWALRawPublishBarrier(func() error {
-			if s.closed.Load() {
-				return nil
-			}
 			// Keep both queued and in-flight buffered flushes visible to
-			// checkpoint barriers so DB.Checkpoint() never seals before an
-			// in-flight InsertBatch finishes publishing to WAL and roots.
+			// checkpoint barriers (including after a transient close-time
+			// flush failure) so DB.Checkpoint() never seals before buffered
+			// rows reach WAL and published roots.
 			if s.pendingRows.Load() <= 0 && s.inFlightFlushes.Load() <= 0 {
 				return nil
 			}
@@ -386,13 +384,29 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	s.flushMu.Lock()
 	s.mu.Lock()
 	alreadyClosed := s.closed.Swap(true)
+	hasPending := s.bufferedRows > 0
 	s.mu.Unlock()
-	if alreadyClosed {
+	if alreadyClosed && !hasPending {
 		s.flushMu.Unlock()
 		return nil
 	}
 	_, flushErr := s.collection.flushColumnarBufferLocked(s)
+	remaining := s.pendingRows.Load()
+	if remaining > 0 {
+		// Reopen buffer state for a live sibling handle on the same DB while
+		// the closing manager's own handles remain rejected by isClosing().
+		s.mu.Lock()
+		s.closed.Store(false)
+		s.mu.Unlock()
+	}
 	s.flushMu.Unlock()
+
+	// If a transient flush error left acknowledged rows requeued, keep the
+	// buffer registered and its checkpoint/close hooks active so a subsequent
+	// FlushColumnarBuffer() or DB.Checkpoint() can still drain and persist them.
+	if remaining > 0 {
+		return flushErr
+	}
 
 	if s.unregisterBarrier != nil {
 		s.unregisterBarrier()
@@ -662,7 +676,7 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 	}
 
 	flusher := state.collection
-	if flusher == nil {
+	if flusher == nil || (flusher.manager != nil && flusher.manager.isClosing() && c != nil && !c.RLSEnabled() && (c.manager == nil || !c.manager.isClosing())) {
 		flusher = c
 	}
 	var insertedIDs [][]byte
