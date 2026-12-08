@@ -305,6 +305,9 @@ const (
 	fnRegexpInstr
 	fnJsonbSet
 	fnJsonbInsert
+	fnFromUnixTimestamp64Micro
+	fnToHour
+	fnDateDiff
 )
 
 type dateTruncUnit uint8
@@ -552,6 +555,12 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJsonbSet, true
 	case "JSONB_INSERT":
 		return fnJsonbInsert, true
+	case "FROMUNIXTIMESTAMP64MICRO", "FROM_UNIX_TIMESTAMP64_MICRO":
+		return fnFromUnixTimestamp64Micro, true
+	case "TOHOUR", "TO_HOUR":
+		return fnToHour, true
+	case "DATE_DIFF", "DATEDIFF":
+		return fnDateDiff, true
 	default:
 		return 0, false
 	}
@@ -896,6 +905,18 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 					return nil, fmt.Errorf("%w: EXTRACT unsupported field %q", ErrUnsupportedPlan, args[0].lit.AsString())
 				}
 				ce.extractField = f
+			}
+		case fnFromUnixTimestamp64Micro:
+			if len(args) != 1 {
+				return nil, fmt.Errorf("%w: FROMUNIXTIMESTAMP64MICRO requires 1 argument", ErrUnsupportedPlan)
+			}
+		case fnToHour:
+			if len(args) != 1 {
+				return nil, fmt.Errorf("%w: TOHOUR requires 1 argument", ErrUnsupportedPlan)
+			}
+		case fnDateDiff:
+			if len(args) != 3 {
+				return nil, fmt.Errorf("%w: DATE_DIFF requires 3 arguments", ErrUnsupportedPlan)
 			}
 		case fnMongoType:
 			if len(args) != 2 || args[0] == nil || args[1] == nil {
@@ -2655,6 +2676,25 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 	case fnPgInputIsValid, fnFormat, fnWidthBucket, fnToChar, fnToDate, fnToTimestamp,
 		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
+
+	case fnFromUnixTimestamp64Micro:
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if iv, ok := scalarValueAsInt64(v); ok {
+			return Int64Value(iv), nil
+		}
+		return NullValue(), nil
+
+	case fnToHour:
+		return ce.evalToHour(tuple, meta, arena, semantics)
+
+	case fnDateDiff:
+		return ce.evalDateDiff(tuple, meta, arena, semantics)
 	}
 	return NullValue(), nil
 }
@@ -5994,6 +6034,12 @@ func (ce *CompiledExpr) evalExtract(tuple []Value, meta RowMeta, arena *ByteAren
 	}
 
 	if tv.Kind == KindInt64 {
+		if ce.args[1].kind == ExprFunc && ce.args[1].fn == fnFromUnixTimestamp64Micro {
+			if field == extractFieldEpoch {
+				return Float64Value(float64(tv.I64) / 1e6), nil
+			}
+			return extractFromTime(field, time.UnixMicro(tv.I64).UTC()), nil
+		}
 		if field == extractFieldEpoch {
 			return Int64Value(tv.I64), nil
 		}
@@ -6042,6 +6088,88 @@ func (ce *CompiledExpr) evalExtract(tuple []Value, meta RowMeta, arena *ByteAren
 		return NullValue(), nil
 	}
 	return extractFromTime(field, t), nil
+}
+
+func (ce *CompiledExpr) evalToHour(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 1 {
+		return NullValue(), nil
+	}
+	tv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if tv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if tv.Kind == KindInt64 {
+		const hourUS = int64(3_600_000_000)
+		hours := tv.I64 / hourUS
+		if tv.I64 < 0 && tv.I64%hourUS != 0 {
+			hours--
+		}
+		h := hours % 24
+		if h < 0 {
+			h += 24
+		}
+		return Int64Value(h), nil
+	}
+	t, ok := parseTimestampValue(tv)
+	if !ok {
+		return NullValue(), nil
+	}
+	return Int64Value(int64(t.UTC().Hour())), nil
+}
+
+func (ce *CompiledExpr) evalDateDiff(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 3 {
+		return NullValue(), nil
+	}
+	uv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	sv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	ev, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if uv.IsNullOrMissing() || sv.IsNullOrMissing() || ev.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if uv.Kind != KindString && uv.Kind != KindBytes {
+		return Value{}, fmt.Errorf("DATE_DIFF: unit must be a string")
+	}
+	startUS, okS := scalarValueAsInt64(sv)
+	endUS, okE := scalarValueAsInt64(ev)
+	if !okS || !okE {
+		ts, ok1 := parseTimestampValue(sv)
+		te, ok2 := parseTimestampValue(ev)
+		if !ok1 || !ok2 {
+			return NullValue(), nil
+		}
+		startUS = ts.UTC().UnixMicro()
+		endUS = te.UTC().UnixMicro()
+	}
+	diffUS := endUS - startUS
+	switch strings.ToLower(strings.TrimSpace(uv.AsStringUnsafe())) {
+	case "microsecond", "microseconds", "us":
+		return Int64Value(diffUS), nil
+	case "millisecond", "milliseconds", "ms":
+		return Int64Value(diffUS / 1000), nil
+	case "second", "seconds", "s":
+		return Int64Value(diffUS / 1_000_000), nil
+	case "minute", "minutes":
+		return Int64Value(diffUS / 60_000_000), nil
+	case "hour", "hours":
+		return Int64Value(diffUS / 3_600_000_000), nil
+	case "day", "days":
+		return Int64Value(diffUS / 86_400_000_000), nil
+	default:
+		return Value{}, fmt.Errorf("DATE_DIFF: unsupported unit %q", uv.AsString())
+	}
 }
 
 func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {

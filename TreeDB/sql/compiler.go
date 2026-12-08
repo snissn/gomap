@@ -696,6 +696,25 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 			}
 		}
 	}
+	if strings.HasPrefix(path, "data.") {
+		if layout, err := collections.ResolveTypedStorageLayout(c.meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
+			suffix := path[len("data."):]
+			hasDataCol := false
+			matchesDeclared := false
+			for _, f := range layout.Fields {
+				if f.Name == "data" || f.Path == "data" || strings.HasPrefix(f.Name, "data.") || strings.HasPrefix(f.Path, "data.") {
+					hasDataCol = true
+					break
+				}
+				if f.Path == suffix || f.Name == suffix {
+					matchesDeclared = true
+				}
+			}
+			if !hasDataCol && matchesDeclared {
+				return suffix
+			}
+		}
+	}
 	return path
 }
 
@@ -1328,7 +1347,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		return query.Call("JSON_EXTRACT", a0, a1), nil
 
-	case "COUNT", "SUM", "AVG", "MIN", "MAX":
+	case "COUNT", "SUM", "AVG", "MIN", "MAX", "UNIQEXACT":
 		if !inPostGroup {
 			return nil, fmt.Errorf("%w: aggregate %s() not permitted in this clause", ErrSyntax, fn.Name)
 		}
@@ -1361,7 +1380,7 @@ func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
 	var err error
 	switch fn.Name {
 	case "COUNT":
-		if fn.Star {
+		if fn.Star || (len(fn.Args) == 0 && !fn.Distinct) {
 			op = query.AggCountStar
 		} else {
 			if len(fn.Args) != 1 {
@@ -1377,6 +1396,12 @@ func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
 				op = query.AggCount
 			}
 		}
+	case "UNIQEXACT":
+		if len(fn.Args) != 1 {
+			return nil, fmt.Errorf("%w: UNIQEXACT requires 1 argument", ErrSyntax)
+		}
+		op = query.AggCountDistinct
+		argExpr, err = c.lowerExpr(fn.Args[0], false)
 	case "SUM":
 		if len(fn.Args) != 1 {
 			return nil, fmt.Errorf("%w: SUM requires 1 argument", ErrSyntax)
@@ -1860,7 +1885,7 @@ func containsAggregate(e Expr) bool {
 	switch n := e.(type) {
 	case *FuncExpr:
 		switch n.Name {
-		case "COUNT", "SUM", "AVG", "MIN", "MAX":
+		case "COUNT", "SUM", "AVG", "MIN", "MAX", "UNIQEXACT":
 			return true
 		}
 		for _, a := range n.Args {
