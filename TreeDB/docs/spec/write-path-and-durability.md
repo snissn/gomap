@@ -914,6 +914,15 @@ reconcile the rows before retrying.
 Command-WAL and relaxed owners use their ordinary acknowledgement contract.
 Empty COPY input returns a zero count without forcing a seal.
 
+Streaming `COPY ... FROM STDIN (FORMAT json | ndjson | jsonl)` is a non-transactional
+bulk-ingest path that commits each bounded `Collection.InsertBatch` as it fills
+(default `256000` rows / `64 MiB`). On `CopyFail`, transport error, collection
+incarnation change, or an invalid line under `ON_ERROR stop`, earlier committed
+batches remain visible and the server returns an `ErrorResponse` whose message
+includes `(committed N rows in earlier batches)` when `N > 0` so clients can
+reconcile the accepted prefix before retrying. Transport EOF without `CopyDone`
+does not process an unterminated trailing line.
+
 ## 6. Checkpoint Semantics
 
 `DB.Checkpoint()` in cached mode is a forced durability/cleanup boundary.

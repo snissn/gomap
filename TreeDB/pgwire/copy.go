@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -336,10 +337,16 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 
 	var count int64
 	if spec.format == copyFormatJSON {
-		if tx != nil {
+		if c.tx != nil {
 			return 0, &PGError{
 				Code:    SQLStateFeatureNotSupported,
 				Message: "COPY FORMAT json cannot run inside an explicit transaction block",
+			}
+		}
+		if c.implicitTx != nil {
+			return 0, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: "COPY FORMAT json cannot run inside an implicit transaction from earlier extended-protocol DML; send Sync to finish the pipeline before retrying",
 			}
 		}
 		if schema != nil {
@@ -901,6 +908,7 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 	docFormat := col.StorageLayoutSummary().DocumentFormat
 	ids := make([][]byte, 0, initCap)
 	docs := make([][]byte, 0, initCap)
+	lineNums := make([]int64, 0, initCap)
 	var encodedDocs [][]byte
 	var idArena []byte
 	var docArena []byte
@@ -908,6 +916,20 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 	var totalInserted int64
 	var seq uint64
 	var lineNum int64
+
+	annotateCommittedPrefix := func(err error) error {
+		if err == nil || totalInserted == 0 {
+			return err
+		}
+		var pgErr *PGError
+		if errors.As(err, &pgErr) && pgErr != nil {
+			return &PGError{
+				Code:    pgErr.Code,
+				Message: fmt.Sprintf("%s (committed %d rows in earlier batches)", pgErr.Message, totalInserted),
+			}
+		}
+		return fmt.Errorf("%w (committed %d rows in earlier batches)", err, totalInserted)
+	}
 
 	appendGeneratedID := func() []byte {
 		seq++
@@ -921,46 +943,10 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 		return idArena[start:len(idArena):len(idArena)]
 	}
 
-	flushBatch := func() error {
-		if len(docs) == 0 {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return MapError(err)
-		}
-		if docFormat == collections.DocumentFormatTemplateV1 {
-			var enc collections.TemplateV1Encoder
-			if cap(encodedDocs) < len(docs) {
-				encodedDocs = make([][]byte, len(docs))
-			} else {
-				encodedDocs = encodedDocs[:len(docs)]
-			}
-			for i, rawJSON := range docs {
-				b, encErr := enc.EncodeDocumentJSON(rawJSON)
-				if encErr != nil {
-					return MapError(encErr)
-				}
-				encodedDocs[i] = b
-			}
-			if col.RLSEnabled() {
-				if _, err := col.InsertBatchContext(ctx, ids, encodedDocs); err != nil {
-					return MapError(err)
-				}
-			} else {
-				if _, err := col.InsertBatchWithTemplateV1Encoder(ids, encodedDocs, &enc); err != nil {
-					return MapError(err)
-				}
-			}
-			clear(encodedDocs)
-			encodedDocs = encodedDocs[:0]
-		} else {
-			if _, err := col.InsertBatchContext(ctx, ids, docs); err != nil {
-				return MapError(err)
-			}
-		}
-		totalInserted += int64(len(docs))
+	resetBatch := func() {
 		ids = ids[:0]
 		docs = docs[:0]
+		lineNums = lineNums[:0]
 		if cap(docArena) > copyJSONMaxBatchBytes*2 {
 			docArena = nil
 		} else {
@@ -972,6 +958,81 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 			idArena = idArena[:0]
 		}
 		batchBytes = 0
+	}
+
+	flushBatch := func() error {
+		if len(docs) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return MapError(err)
+		}
+		if err := c.srv.mgr.ValidateCollectionIncarnation(col); err != nil {
+			return MapError(err)
+		}
+		insertedInBatch := 0
+		if docFormat == collections.DocumentFormatTemplateV1 {
+			var enc collections.TemplateV1Encoder
+			if cap(encodedDocs) < len(docs) {
+				encodedDocs = make([][]byte, 0, len(docs))
+			} else {
+				encodedDocs = encodedDocs[:0]
+			}
+			validIDs := ids[:0]
+			for i, rawJSON := range docs {
+				b, encErr := enc.EncodeDocumentJSON(rawJSON)
+				if encErr != nil {
+					if spec.onError == copyOnErrorIgnore {
+						continue
+					}
+					return &PGError{
+						Code:    SQLStateInvalidTextRepr,
+						Message: fmt.Sprintf("COPY FORMAT json invalid template-v1 document on line %d: %v", lineNums[i], encErr),
+					}
+				}
+				encodedDocs = append(encodedDocs, b)
+				validIDs = append(validIDs, ids[i])
+			}
+			if len(encodedDocs) == 0 {
+				clear(encodedDocs)
+				encodedDocs = encodedDocs[:0]
+				resetBatch()
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				clear(encodedDocs)
+				encodedDocs = encodedDocs[:0]
+				return MapError(err)
+			}
+			if err := c.srv.mgr.ValidateCollectionIncarnation(col); err != nil {
+				clear(encodedDocs)
+				encodedDocs = encodedDocs[:0]
+				return MapError(err)
+			}
+			if col.RLSEnabled() {
+				if _, err := col.InsertBatchContext(ctx, validIDs, encodedDocs); err != nil {
+					clear(encodedDocs)
+					encodedDocs = encodedDocs[:0]
+					return MapError(err)
+				}
+			} else {
+				if _, err := col.InsertBatchWithTemplateV1Encoder(validIDs, encodedDocs, &enc); err != nil {
+					clear(encodedDocs)
+					encodedDocs = encodedDocs[:0]
+					return MapError(err)
+				}
+			}
+			insertedInBatch = len(encodedDocs)
+			clear(encodedDocs)
+			encodedDocs = encodedDocs[:0]
+		} else {
+			if _, err := col.InsertBatchContext(ctx, ids, docs); err != nil {
+				return MapError(err)
+			}
+			insertedInBatch = len(docs)
+		}
+		totalInserted += int64(insertedInBatch)
+		resetBatch()
 		return nil
 	}
 
@@ -992,7 +1053,17 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 		}
 		var id []byte
 		if bytes.Contains(line, copyJSONIDNeedle) || bytes.IndexByte(line, '\\') >= 0 {
-			if explicitID, err := jsonparser.GetString(line, "_id"); err == nil && len(explicitID) > 0 {
+			explicitID, dupID := extractCopyJSONExplicitID(line)
+			if dupID {
+				if spec.onError == copyOnErrorIgnore {
+					return nil
+				}
+				return &PGError{
+					Code:    SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("COPY FORMAT json duplicate top-level _id on line %d", lineNum),
+				}
+			}
+			if len(explicitID) > 0 {
 				start := len(idArena)
 				idArena = append(idArena, explicitID...)
 				id = idArena[start:len(idArena):len(idArena)]
@@ -1005,6 +1076,7 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 		docArena = append(docArena, line...)
 		docs = append(docs, docArena[start:len(docArena):len(docArena)])
 		ids = append(ids, id)
+		lineNums = append(lineNums, lineNum)
 		batchBytes += len(line)
 		if len(docs) >= batchSize || batchBytes >= copyJSONMaxBatchBytes {
 			return flushBatch()
@@ -1068,7 +1140,7 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 			}
 		}
 		if readErr == io.EOF {
-			if len(carry) > 0 {
+			if stream.done && len(carry) > 0 {
 				if err := processLine(carry); err != nil {
 					streamErr = err
 				}
@@ -1086,18 +1158,55 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 		if !stream.done {
 			c.discardTrailingCopy = true
 		}
-		return 0, streamErr
+		return 0, annotateCommittedPrefix(streamErr)
 	}
 	if err := stream.waitDone(); err != nil {
-		return 0, err
+		return 0, annotateCommittedPrefix(err)
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, MapError(err)
+		return 0, annotateCommittedPrefix(MapError(err))
 	}
 	if err := flushBatch(); err != nil {
-		return 0, err
+		return 0, annotateCommittedPrefix(err)
 	}
 	return totalInserted, nil
+}
+
+// extractCopyJSONExplicitID inspects top-level object keys to extract a single
+// string "_id" field (including escaped key forms like "\u005fid") and rejects
+// duplicate top-level "_id" fields so storage key and document payload never diverge.
+func extractCopyJSONExplicitID(line []byte) (id string, duplicate bool) {
+	seen := 0
+	var foundID string
+	_ = jsonparser.ObjectEach(line, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+		keyStr := string(key)
+		if bytes.IndexByte(key, '\\') >= 0 {
+			if unescaped, err := jsonparser.Unescape(key, nil); err == nil {
+				keyStr = string(unescaped)
+			}
+		}
+		if keyStr != "_id" {
+			return nil
+		}
+		seen++
+		if seen > 1 {
+			return errors.New("duplicate _id")
+		}
+		if dataType == jsonparser.String && len(value) > 0 {
+			if bytes.IndexByte(value, '\\') >= 0 {
+				if unescaped, err := jsonparser.Unescape(value, nil); err == nil {
+					foundID = string(unescaped)
+				}
+			} else {
+				foundID = string(value)
+			}
+		}
+		return nil
+	})
+	if seen > 1 {
+		return "", true
+	}
+	return foundID, false
 }
 
 // copyDataReader presents a contiguous io.Reader over a sequence of PG CopyData ('d')

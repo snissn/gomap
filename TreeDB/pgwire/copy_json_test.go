@@ -325,6 +325,43 @@ func TestPGWire_CopyJSON_ColumnShreddedBlueskyRoundTripAndSQL(t *testing.T) {
 	if string(delRes.rows[0][0]) != "did:plc:explicit" || string(delRes.rows[0][1]) != "1725500099000000" {
 		t.Fatalf("delete row = (%q, %q), want (did:plc:explicit, 1725500099000000)", string(delRes.rows[0][0]), string(delRes.rows[0][1]))
 	}
+
+	// q2-style: COUNT(*) + COUNT(DISTINCT did) per collection.
+	q2Res := c.simpleQuery(`SELECT "commit.collection", COUNT(*) AS cnt, COUNT(DISTINCT did) AS users FROM bluesky WHERE "commit.collection" != '' GROUP BY "commit.collection" ORDER BY cnt DESC, "commit.collection" ASC`)
+	if q2Res.err != nil || len(q2Res.rows) != 4 {
+		t.Fatalf("q2-style query: %+v", q2Res)
+	}
+	if string(q2Res.rows[0][0]) != "app.bsky.feed.like" || string(q2Res.rows[0][1]) != "6" || string(q2Res.rows[0][2]) != "6" {
+		t.Fatalf("q2 top row = (%q, %q, %q), want (app.bsky.feed.like, 6, 6)", string(q2Res.rows[0][0]), string(q2Res.rows[0][1]), string(q2Res.rows[0][2]))
+	}
+
+	// q3-style: hourly bucket counts.
+	q3Res := c.simpleQuery(`SELECT "commit.collection", FLOOR(time_us / 3600000000) AS hr, COUNT(*) AS cnt FROM bluesky GROUP BY "commit.collection", FLOOR(time_us / 3600000000) ORDER BY cnt DESC, "commit.collection" ASC`)
+	if q3Res.err != nil || len(q3Res.rows) != 4 {
+		t.Fatalf("q3-style query: %+v", q3Res)
+	}
+	if string(q3Res.rows[0][0]) != "app.bsky.feed.like" || string(q3Res.rows[0][1]) != "479305" || string(q3Res.rows[0][2]) != "6" {
+		t.Fatalf("q3 top row = (%q, %q, %q), want (app.bsky.feed.like, 479305, 6)", string(q3Res.rows[0][0]), string(q3Res.rows[0][1]), string(q3Res.rows[0][2]))
+	}
+
+	// q4-style: earliest timestamp per did for create operations.
+	q4Res := c.simpleQuery(`SELECT did, MIN(time_us) AS first_ts FROM bluesky WHERE "commit.operation" = 'create' GROUP BY did ORDER BY first_ts ASC LIMIT 3`)
+	if q4Res.err != nil || len(q4Res.rows) != 3 {
+		t.Fatalf("q4-style query: %+v", q4Res)
+	}
+	if string(q4Res.rows[0][0]) != "did:plc:user0000" || string(q4Res.rows[0][1]) != "1725500000000000" ||
+		string(q4Res.rows[1][0]) != "did:plc:user0001" || string(q4Res.rows[1][1]) != "1725500000001000" {
+		t.Fatalf("q4 rows = %+v", q4Res.rows)
+	}
+
+	// q5-style: timestamp span (MAX - MIN) per did.
+	q5Res := c.simpleQuery(`SELECT did, MAX(time_us) - MIN(time_us) AS span FROM bluesky GROUP BY did ORDER BY span DESC, did ASC LIMIT 1`)
+	if q5Res.err != nil || len(q5Res.rows) != 1 {
+		t.Fatalf("q5-style query: %+v", q5Res)
+	}
+	if string(q5Res.rows[0][0]) != "did:plc:user0000" || string(q5Res.rows[0][1]) != "14000" {
+		t.Fatalf("q5 top row = (%q, %q), want (did:plc:user0000, 14000)", string(q5Res.rows[0][0]), string(q5Res.rows[0][1]))
+	}
 }
 
 func TestPGWire_CopyJSON_MultiBatchStreaming(t *testing.T) {
@@ -536,5 +573,176 @@ func TestPGWire_CopyJSON_EscapedIDKeyPreserved(t *testing.T) {
 	if string(res.rows[0][0]) != "k1" || string(res.rows[0][1]) != "1" ||
 		string(res.rows[1][0]) != "k2" || string(res.rows[1][1]) != "2" {
 		t.Fatalf("unexpected rows: %+v", res.rows)
+	}
+
+	// Duplicate top-level _id is rejected in stop mode and skipped in ignore mode.
+	dupPayload := `{"_id":"first","_id":"last","v":9}` + "\n"
+	_, pgErr, state = runCopyIn(t, c, `COPY esc_id_json FROM STDIN (FORMAT json, ON_ERROR stop)`, []byte(dupPayload))
+	if pgErr == nil || pgErr.Code != SQLStateInvalidTextRepr || state != 'I' {
+		t.Fatalf("duplicate _id stop mode: err=%v state=%q, want 22P02 + 'I'", pgErr, state)
+	}
+	tag, pgErr, state = runCopyIn(t, c, `COPY esc_id_json FROM STDIN (FORMAT json, ON_ERROR ignore)`, []byte(dupPayload+`{"_id":"k3","v":3}`+"\n"))
+	if pgErr != nil || tag != "COPY 1" || state != 'I' {
+		t.Fatalf("duplicate _id ignore mode: tag=%q err=%v state=%q, want COPY 1", tag, pgErr, state)
+	}
+}
+
+func TestPGWire_CopyJSON_TemplateV1EncoderErrorsAndPrefixDetail(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatTemplateV1})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	_ = c.nc.SetDeadline(time.Now().Add(15 * time.Second))
+
+	if res := c.simpleQuery(`CREATE TABLE tv1_err ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	// ON_ERROR ignore skips template-v1 encoder input errors (empty key "") while inserting neighbors.
+	ignorePayload := "{\"v\":1}\n{\"\":2}\n{\"v\":3}\n"
+	tag, pgErr, state := runCopyIn(t, c, `COPY tv1_err FROM STDIN (FORMAT json, ON_ERROR ignore)`, []byte(ignorePayload))
+	if pgErr != nil || tag != "COPY 2" || state != 'I' {
+		t.Fatalf("template-v1 ON_ERROR ignore: tag=%q err=%v state=%q, want COPY 2", tag, pgErr, state)
+	}
+
+	// ON_ERROR stop crossing a BATCH_SIZE 1 flush boundary reports the line and committed prefix.
+	stopPayload := "{\"_id\":\"ok1\",\"v\":10}\n{\"\":20}\n"
+	_, pgErr, state = runCopyIn(t, c, `COPY tv1_err FROM STDIN (FORMAT json, ON_ERROR stop, BATCH_SIZE 1)`, []byte(stopPayload))
+	if pgErr == nil || pgErr.Code != SQLStateInvalidTextRepr || state != 'I' {
+		t.Fatalf("template-v1 ON_ERROR stop: err=%v state=%q, want 22P02 + 'I'", pgErr, state)
+	}
+	if !strings.Contains(pgErr.Message, "line 2") || !strings.Contains(pgErr.Message, "committed 1 rows in earlier batches") {
+		t.Fatalf("stop error message = %q, want line 2 + committed 1 rows in earlier batches", pgErr.Message)
+	}
+}
+
+func TestPGWire_CopyJSON_TransportEOFWithoutCopyDoneDoesNotInsertTrailingLine(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatJSON})
+	c := dialPG(t, "tcp", env.addr, false)
+	_ = c.nc.SetDeadline(time.Now().Add(15 * time.Second))
+
+	if res := c.simpleQuery(`CREATE TABLE eof_t ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	if err := c.writeMsg(msgQuery, append([]byte(`COPY eof_t FROM STDIN (FORMAT json, BATCH_SIZE 1)`), 0)); err != nil {
+		t.Fatalf("write COPY: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush COPY: %v", err)
+	}
+	typ, _, err := c.readMsg()
+	if err != nil || typ != respCopyInResponse {
+		t.Fatalf("expected CopyInResponse, got typ=%q err=%v", typ, err)
+	}
+	// Send unterminated final line and abruptly close socket without CopyDone.
+	if err := c.writeMsg(msgCopyData, []byte(`{"_id":"unterminated","v":1}`)); err != nil {
+		t.Fatalf("write CopyData: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush CopyData: %v", err)
+	}
+	c.close()
+
+	// Verify on a fresh connection that 0 rows were inserted.
+	c2 := dialPG(t, "tcp", env.addr, false)
+	defer c2.close()
+	_ = c2.nc.SetDeadline(time.Now().Add(15 * time.Second))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		res := c2.simpleQuery(`SELECT COUNT(*) FROM eof_t`)
+		if res.err != nil {
+			t.Fatalf("SELECT COUNT(*): %v", res.err)
+		}
+		if len(res.rows) == 1 && string(res.rows[0][0]) != "0" {
+			t.Fatalf("unterminated trailing line was inserted on transport EOF: count=%s", string(res.rows[0][0]))
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestPGWire_CopyJSON_CollectionReplacedMidStreamFailsClosed(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatJSON})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	_ = c.nc.SetDeadline(time.Now().Add(15 * time.Second))
+
+	if res := c.simpleQuery(`CREATE TABLE swap_t ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	if err := c.writeMsg(msgQuery, append([]byte(`COPY swap_t FROM STDIN (FORMAT json, BATCH_SIZE 1)`), 0)); err != nil {
+		t.Fatalf("write COPY: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush COPY: %v", err)
+	}
+	typ, _, err := c.readMsg()
+	if err != nil || typ != respCopyInResponse {
+		t.Fatalf("expected CopyInResponse, got typ=%q err=%v", typ, err)
+	}
+
+	// Send first batch (flushes immediately because BATCH_SIZE 1).
+	if err := c.writeMsg(msgCopyData, []byte("{\"_id\":\"b1\",\"v\":1}\n")); err != nil {
+		t.Fatalf("write first CopyData: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush first CopyData: %v", err)
+	}
+	// Wait until batch 1 is visible, then drop and recreate swap_t from a second connection.
+	c2 := dialPG(t, "tcp", env.addr, false)
+	defer c2.close()
+	_ = c2.nc.SetDeadline(time.Now().Add(15 * time.Second))
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		res := c2.simpleQuery(`SELECT COUNT(*) FROM swap_t`)
+		if res.err == nil && len(res.rows) == 1 && string(res.rows[0][0]) == "1" {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for first batch commit: %+v", res)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if res := c2.simpleQuery(`DROP TABLE swap_t`); res.err != nil {
+		t.Fatalf("DROP TABLE swap_t: %v", res.err)
+	}
+	if res := c2.simpleQuery(`CREATE TABLE swap_t ENGINE = document`); res.err != nil {
+		t.Fatalf("recreate swap_t: %v", res.err)
+	}
+
+	// Send second batch + CopyDone; COPY must fail without writing into the replacement collection.
+	if err := c.writeMsg(msgCopyData, []byte("{\"_id\":\"b2\",\"v\":2}\n")); err != nil {
+		t.Fatalf("write second CopyData: %v", err)
+	}
+	if err := c.writeMsg(msgCopyDone, nil); err != nil {
+		t.Fatalf("write CopyDone: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush second batch: %v", err)
+	}
+	var gotErr *PGError
+	for {
+		typ, payload, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		if typ == respError {
+			gotErr = parseErrorPayload(payload)
+		}
+		if typ == respReadyForQuery {
+			break
+		}
+	}
+	if gotErr == nil {
+		t.Fatalf("expected error when collection was replaced mid-COPY, got nil")
+	}
+
+	// Replacement collection must remain empty (0 rows).
+	res := c2.simpleQuery(`SELECT COUNT(*) FROM swap_t`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("replacement collection should have 0 rows, got %+v", res)
 	}
 }

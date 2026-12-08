@@ -14,9 +14,10 @@ import (
 )
 
 type nativeOpenCacheEntry struct {
-	schema weak.Pointer[nativeSchemaState]
-	meta   CollectionMeta
-	coord  *collectionSchemaCoordinator
+	incarnation uint64
+	schema      weak.Pointer[nativeSchemaState]
+	meta        CollectionMeta
+	coord       *collectionSchemaCoordinator
 }
 
 var nativeBulkCapacityDrainHook atomic.Pointer[func()]
@@ -75,10 +76,11 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	}
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
-		if entry.schema.Value() == state.schema && entry.coord != nil {
+		if entry.incarnation == state.incarnation && entry.schema.Value() == state.schema && entry.coord != nil {
 			col := &Collection{
 				manager:                 m,
 				nativeJSON:              m.nativeJSON,
+				nativeIncarnation:       state.incarnation,
 				nativeSchemaCoordinator: entry.coord,
 				name:                    name,
 			}
@@ -96,12 +98,19 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	}
 	coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))
 	entry := &nativeOpenCacheEntry{
-		schema: weak.Make(state.schema),
-		meta:   *meta,
-		coord:  coord,
+		incarnation: state.incarnation,
+		schema:      weak.Make(state.schema),
+		meta:        *meta,
+		coord:       coord,
 	}
 	m.nativeJSON.openCache.Store(name, entry)
-	col := &Collection{manager: m, nativeJSON: m.nativeJSON, nativeSchemaCoordinator: coord, name: name}
+	col := &Collection{
+		manager:                 m,
+		nativeJSON:              m.nativeJSON,
+		nativeIncarnation:       state.incarnation,
+		nativeSchemaCoordinator: coord,
+		name:                    name,
+	}
 	col.setMetaPtr(&entry.meta)
 	return col, nil
 }
