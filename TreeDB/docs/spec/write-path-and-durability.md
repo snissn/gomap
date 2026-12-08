@@ -298,6 +298,15 @@ The fixed consequences are:
   with no error (`!durabilitycut.Enabled()`, `!dirSyncPending`, and default sync
   hook) and avoids double-syncing the parent directory on fixed-container
   publication.
+  In addition, under `command_wal_durable` (`ExternalCommandWAL` with strict
+  sync), value-log and outer-leaf segment rotations defer predecessor-segment
+  `fdatasync` and parent-directory `fsync` until the next durability barrier
+  (`StableResourceSet.SyncThrough`, `Checkpoint`, `Close`, `Sync`, or
+  `FlushValueLogExternalRefs`), tracking deferred rotation state independently
+  of active-writer `vlogDirty`/`vlogSyncPending` flags so intervening
+  synchronous appends on the successor segment cannot bypass predecessor sync
+  before durable root publication (see
+  [storage format](storage-format.md)).
   Under `command_wal_relaxed`, pressure-only COW materializations
   (`cowGenerationPressureMaterialization`, `cowReservationPressureMaterialization`,
   and `cowSynchronousPressureMaterialization`) follow the same pre-publication

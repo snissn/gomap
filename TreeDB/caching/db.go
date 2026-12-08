@@ -2588,12 +2588,12 @@ func (db *DB) hasDirtyValueLogLanes() bool {
 		return false
 	}
 	for i := range db.lanes {
-		if db.lanes[i].vlogDirty.Load() || db.lanes[i].vlogSyncPending.Load() {
+		if db.lanes[i].vlogDirty.Load() || db.lanes[i].vlogSyncPending.Load() || db.lanes[i].vlogDeferredRotationSyncPending.Load() {
 			return true
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if l.vlogDirty.Load() || l.vlogSyncPending.Load() {
+		if l.vlogDirty.Load() || l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load() {
 			return true
 		}
 	}
@@ -2691,13 +2691,93 @@ func (db *DB) recordValueLogMaterializationSyncCoverageMuHeld(l *lane, w valueWr
 	l.vlogMaterializationSyncValid = true
 }
 
+func (db *DB) syncValueLogDirStrict(dir string, resource durabilitycut.Resource) error {
+	if dir == "" || runtime.GOOS == "windows" {
+		return nil
+	}
+	if err := durabilitycut.EmitPath(durabilitycut.BeforeNewFileDirectorySync, resource, dir, dir); err != nil {
+		return err
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("cachingdb: failed to open dir %q for sync: %w", dir, err)
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return fmt.Errorf("cachingdb: failed to sync dir %q: %w", dir, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("cachingdb: failed to close dir %q after sync: %w", dir, closeErr)
+	}
+	return durabilitycut.EmitPath(durabilitycut.AfterNewFileDirectorySync, resource, dir, dir)
+}
+
+// syncDeferredRotatedValueLogMuHeld syncs any rotated segments and deferred
+// directory creations recorded when rotating without an immediate fsync under
+// externalCommandWAL. Caller holds l.vlogMu.
+func (db *DB) syncDeferredRotatedValueLogMuHeld(l *lane, syncPath valueLogSyncPath) error {
+	if db == nil || l == nil || db.relaxedSync {
+		return nil
+	}
+	if len(l.vlogUnsyncedRotatedPaths) > 0 {
+		fileIDs := make([]uint32, 0, len(l.vlogUnsyncedRotatedPaths))
+		for id := range l.vlogUnsyncedRotatedPaths {
+			fileIDs = append(fileIDs, id)
+		}
+		sort.Slice(fileIDs, func(i, j int) bool { return fileIDs[i] < fileIDs[j] })
+		for _, id := range fileIDs {
+			path := l.vlogUnsyncedRotatedPaths[id]
+			if path == "" {
+				delete(l.vlogUnsyncedRotatedPaths, id)
+				continue
+			}
+			start := time.Now()
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					delete(l.vlogUnsyncedRotatedPaths, id)
+					continue
+				}
+				db.observeValueLogSync(syncPath, 0, time.Since(start), err)
+				return err
+			}
+			syncErr := db.syncRotatedValueLogFile(f)
+			closeErr := f.Close()
+			if syncErr == nil {
+				syncErr = closeErr
+			}
+			db.observeValueLogSync(syncPath, 0, time.Since(start), syncErr)
+			if syncErr != nil {
+				return syncErr
+			}
+			delete(l.vlogUnsyncedRotatedPaths, id)
+		}
+	}
+	if l.vlogDirSyncPending {
+		dir := db.valueLogDirForLane(l)
+		resource := durabilitycut.ResourceValueLog
+		if db.isLeafLogAppendLane(l) {
+			resource = durabilitycut.ResourceOuterLeaf
+		}
+		if err := db.syncValueLogDirStrict(dir, resource); err != nil {
+			return err
+		}
+		l.vlogDirSyncPending = false
+	}
+	if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
+		l.vlogDeferredRotationSyncPending.Store(false)
+	}
+	return nil
+}
+
 func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) error {
 	if db == nil {
 		return nil
 	}
 	actualSync := sync && !db.relaxedSync
 	flushLane := func(l *lane) error {
-		if !l.vlogDirty.Load() && !(actualSync && l.vlogSyncPending.Load()) {
+		if !l.vlogDirty.Load() && !(actualSync && (l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load())) {
 			return nil
 		}
 		waitStart := time.Now()
@@ -2705,13 +2785,17 @@ func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) er
 		waited := time.Since(waitStart)
 		w := l.vlog
 		var err error
+		syncDeferred := actualSync && (l.vlogDeferredRotationSyncPending.Load() || len(l.vlogUnsyncedRotatedPaths) > 0 || l.vlogDirSyncPending)
 		syncBoundary := actualSync && l.vlogSyncPending.Load()
-		if w != nil {
+		if syncDeferred {
+			err = db.syncDeferredRotatedValueLogMuHeld(l, syncPath)
+		}
+		if err == nil && w != nil {
 			if syncBoundary {
 				start := time.Now()
 				err = w.Sync()
 				db.observeValueLogSync(syncPath, waited, time.Since(start), err)
-			} else {
+			} else if l.vlogDirty.Load() {
 				err = w.Flush()
 			}
 		}
@@ -3603,6 +3687,9 @@ func (db *DB) detachLeafLogAppendLaneMuHeld(l *lane) error {
 			return err
 		}
 		if !db.relaxedSync {
+			if err := db.syncDeferredRotatedValueLogMuHeld(l, valueLogSyncPathCheckpoint); err != nil {
+				return err
+			}
 			if err := w.Sync(); err != nil {
 				return err
 			}
@@ -5281,8 +5368,16 @@ func (db *DB) syncValueLogLane(l *lane) error {
 	waitStart := time.Now()
 	l.vlogMu.Lock()
 	waited := time.Since(waitStart)
+	if err := db.syncDeferredRotatedValueLogMuHeld(l, valueLogSyncPathExternalRef); err != nil {
+		l.vlogMu.Unlock()
+		return err
+	}
 	w := l.vlog
 	if w == nil {
+		l.vlogMu.Unlock()
+		return nil
+	}
+	if !l.vlogDirty.Load() && !l.vlogSyncPending.Load() && valueWriterPendingBytes(w) == 0 && db.testOnVlogSync == nil && !durabilitycut.Enabled() {
 		l.vlogMu.Unlock()
 		return nil
 	}
@@ -30415,11 +30510,17 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 	}
 	leafDirNotifier, hasLeafDirNotifier := db.backend.(leafLogDirSyncNotifier)
 
+	syncRotate := !db.relaxedSync && !db.externalCommandWAL
+	deferredRotationSync := false
+	deferredRotationPrevFileID := uint32(0)
+	deferredRotationPrevPath := ""
+	deferredRotationDirSync := false
+
 	if l.vlog != nil {
 		oldSize := l.vlog.Size()
 		var rotateErr error
 		if capture == nil {
-			rotateErr = l.vlog.RotateToWithSync(path, fileID, !db.relaxedSync)
+			rotateErr = l.vlog.RotateToWithSync(path, fileID, syncRotate)
 		} else {
 			stableWriter, ok := l.vlog.(stableValueWriter)
 			if !ok {
@@ -30448,7 +30549,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 			if registrationErr != nil {
 				return registrationErr
 			}
-			rotation, stableErr := stableWriter.RotateToWithStableResources(path, fileID, !db.relaxedSync, closed, active)
+			rotation, stableErr := stableWriter.RotateToWithStableResources(path, fileID, syncRotate, closed, active)
 			if stableErr == nil {
 				stableInstalled = true
 				stableErr = capture.addRotation(rotation)
@@ -30463,9 +30564,23 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 			}
 			rotationErr = err
 		}
+		leafDirNotified := false
 		if capture == nil && hasLeafDirNotifier && db.isLeafLogAppendLane(l) {
 			if uncertified, ok := any(l.vlog).(interface{ StableCreationNamespaceUncertified() bool }); ok && uncertified.StableCreationNamespaceUncertified() {
 				leafDirNotifier.NoteLeafLogDirSyncPending()
+				leafDirNotified = true
+			}
+		}
+		if capture == nil && !syncRotate && !db.relaxedSync {
+			deferredRotationSync = true
+			if oldSeq > 0 && oldPath != "" {
+				if prevID, encodeErr := valuelog.EncodeFileID(uint32(l.id), uint32(oldSeq)); encodeErr == nil && prevID != 0 {
+					deferredRotationPrevFileID = prevID
+					deferredRotationPrevPath = oldPath
+				}
+			}
+			if !leafDirNotified {
+				deferredRotationDirSync = true
 			}
 		}
 		l.vlogRotateTotal.Add(1)
@@ -30564,6 +30679,21 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 	}
 	l.vlogPath = path
 	l.vlogLiveBytes.Store(0)
+	if deferredRotationSync {
+		if deferredRotationPrevFileID != 0 && deferredRotationPrevPath != "" {
+			if l.vlogUnsyncedRotatedPaths == nil {
+				l.vlogUnsyncedRotatedPaths = make(map[uint32]string)
+			}
+			l.vlogUnsyncedRotatedPaths[deferredRotationPrevFileID] = deferredRotationPrevPath
+		}
+		if deferredRotationDirSync {
+			l.vlogDirSyncPending = true
+		}
+		if len(l.vlogUnsyncedRotatedPaths) > 0 || l.vlogDirSyncPending {
+			l.vlogDeferredRotationSyncPending.Store(true)
+		}
+		l.vlogSyncPending.Store(true)
+	}
 	if db.isLeafLogAppendLane(l) {
 		// The concrete registrar already owns this file and queues its manifest
 		// identity. COW can checkpoint an empty cut without a backend commit, so

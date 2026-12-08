@@ -2675,6 +2675,25 @@ proof on stable relative-namespace platforms so the first durable root
 publication reuses and revalidates that proof without paying a directory sync
 on the checkpoint path.
 
+Under `ExternalCommandWAL` with strict sync (`command_wal_durable`), value-log
+and outer-leaf segment rotations (`rotateValueLogMuHeldToSeqCapture`) flush
+user-space buffers and defer the closed segment's `fdatasync` and parent
+directory `fsync` rather than blocking background flush/rotation on immediate
+device syncs:
+- Captured outer-leaf rotations (`RotateToWithStableResources(..., false, ...)`)
+  record `contentSynced=false` on the closed token so `StableResourceSet.SyncThrough`
+  persists the closed segment once before durable root publication.
+- Uncaptured value-log and leaf-log rotations (`RotateToWithSync(..., false)`)
+  record the closed `(fileID -> path)` in the lane's deferred-sync map and mark
+  deferred directory sync (or `NoteLeafLogDirSyncPending()` for leaf-log lanes)
+  plus an independent atomic `vlogDeferredRotationSyncPending` flag so clean
+  active-writer flags (for example after an intervening synchronous append on
+  the successor segment) never mask pending rotated segments.
+- Every durability boundary (`Checkpoint`, `Close`, `Sync`, `syncValueLogLane`,
+  `detachLeafLogAppendLaneMuHeld`, and `FlushValueLogExternalRefs`) drains all
+  pending deferred rotated segments and directory syncs fail-closed before any
+  durable root publication or external-reference command-WAL acknowledgement.
+
 An ordinary successor may reuse its inherited revision while the candidate's
 external leaf files are covered by it. A successor that needs a new raw file
 selects the replacement revision in its own dependency closure. The alternate

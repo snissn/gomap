@@ -100,12 +100,20 @@ type lane struct {
 	vlogMaterializationSyncFileID uint32
 	vlogMaterializationSyncSeq    int
 	vlogMaterializationSyncSize   int64
-	backendReadDirtySeq           atomic.Uint64
-	backendReadFlushedSeq         atomic.Uint64
-	vlogLiveBytes                 atomic.Int64
-	vlogClosedBytes               atomic.Int64
-	vlogClosedSizes               map[string]int64
-	vlogCreatedSegments           []laneValueLogSegment
+	// Deferred rotation sync state (protected by vlogMu; mirrored in
+	// vlogDeferredRotationSyncPending so clean-lane guards stay independent of
+	// active-writer vlogDirty/vlogSyncPending). Used under externalCommandWAL
+	// when rotation defers segment/directory fsync until the next durability
+	// boundary (checkpoint, Sync, or external-ref sync).
+	vlogUnsyncedRotatedPaths        map[uint32]string
+	vlogDirSyncPending              bool
+	vlogDeferredRotationSyncPending atomic.Bool
+	backendReadDirtySeq             atomic.Uint64
+	backendReadFlushedSeq           atomic.Uint64
+	vlogLiveBytes                   atomic.Int64
+	vlogClosedBytes                 atomic.Int64
+	vlogClosedSizes                 map[string]int64
+	vlogCreatedSegments             []laneValueLogSegment
 
 	// Observability counters for diagnosing pathological lane shapes (e.g. huge l0).
 	// These are incremented on segment rotation and allow distinguishing useful
