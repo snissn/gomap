@@ -437,6 +437,80 @@ func TestFWHTRotateZeroAllocsAndConcurrentRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestFWHTRotationLargeFiniteNoOverflow(t *testing.T) {
+	for _, dims := range []int{64, 768} {
+		plan, err := NewFWHTRotationPlan(dims, DefaultFWHTRotationSeed)
+		if err != nil {
+			t.Fatalf("NewFWHTRotationPlan(%d): %v", dims, err)
+		}
+		for _, val := range []float32{1e37, 1e38} {
+			// Constant vector c*1: DC-preserving Q*1 == 1 must leave every coordinate
+			// finite and equal to val, and SQ4 must encode (val, 0) rather than (0, 0).
+			src := make([]float32, dims)
+			for i := range src {
+				src[i] = val
+			}
+			rot := make([]float32, dims)
+			plan.Rotate(rot, src, nil)
+			for i, got := range rot {
+				if math.IsNaN(float64(got)) || math.IsInf(float64(got), 0) {
+					t.Fatalf("dims=%d val=%g rot[%d]=%v overflowed", dims, val, i, got)
+				}
+				if math.Abs(float64(got)-float64(val)) > 1e-5*float64(val) {
+					t.Fatalf("dims=%d val=%g rot[%d]=%g want %g", dims, val, i, got, val)
+				}
+			}
+
+			// In-place forward + inverse round-trip.
+			inPlace := append([]float32(nil), src...)
+			plan.RotateInPlace(inPlace)
+			plan.InverseRotateInPlace(inPlace)
+			for i, got := range inPlace {
+				if math.IsNaN(float64(got)) || math.IsInf(float64(got), 0) {
+					t.Fatalf("dims=%d val=%g roundtrip[%d]=%v overflowed", dims, val, i, got)
+				}
+				if math.Abs(float64(got)-float64(val)) > 1e-5*float64(val) {
+					t.Fatalf("dims=%d val=%g roundtrip[%d]=%g want %g", dims, val, i, got, val)
+				}
+			}
+
+			// SQ4 encode must preserve (val, 0), not collapse to (0, 0).
+			code := make([]byte, SQ4PackedBytes(dims))
+			minVal, scale := Float32ToSQ4AsymmetricRotated(code, src, plan, nil, nil)
+			if minVal != val || scale != 0 {
+				t.Fatalf("dims=%d val=%g SQ4 encoded (min=%g, scale=%g) want (%g, 0)", dims, val, minVal, scale, val)
+			}
+		}
+
+		// Alternating ±1e37 vector must stay finite and satisfy Q^T(Qx) ≈ x.
+		alt := make([]float32, dims)
+		for i := range alt {
+			if i%2 == 0 {
+				alt[i] = 1e37
+			} else {
+				alt[i] = -1e37
+			}
+		}
+		rot := make([]float32, dims)
+		plan.Rotate(rot, alt, nil)
+		for i, got := range rot {
+			if math.IsNaN(float64(got)) || math.IsInf(float64(got), 0) {
+				t.Fatalf("dims=%d alternating 1e37 rot[%d]=%v overflowed", dims, i, got)
+			}
+		}
+		rec := make([]float32, dims)
+		plan.InverseRotate(rec, rot, nil)
+		for i, got := range rec {
+			if math.IsNaN(float64(got)) || math.IsInf(float64(got), 0) {
+				t.Fatalf("dims=%d alternating 1e37 rec[%d]=%v overflowed", dims, i, got)
+			}
+			if math.Abs(float64(got)-float64(alt[i])) > 1e-4*1e37 {
+				t.Fatalf("dims=%d alternating 1e37 rec[%d]=%g want %g", dims, i, got, alt[i])
+			}
+		}
+	}
+}
+
 func BenchmarkFWHTRotate768D(b *testing.B) {
 	plan, err := NewFWHTRotationPlan(768, DefaultFWHTRotationSeed)
 	if err != nil {

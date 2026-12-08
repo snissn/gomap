@@ -95,11 +95,13 @@ func (c SQ4FWHTConfig) Hash64() uint64 {
 // [min, max] SQ4 quantization while sparse high-magnitude outlier dimensions
 // are spread uniformly across all D coordinates.
 type FWHTRotationPlan struct {
-	dims          int
-	seed          uint64
-	blocks        []int
-	perm          []int
-	combinedScale []float32 // s[perm[i]] / sqrt(blockLen(perm[i]) * blockLen(i))
+	dims             int
+	seed             uint64
+	blocks           []int
+	perm             []int
+	combinedScale    []float32 // s[perm[i]] / sqrt(blockLen(perm[i]) * blockLen(i))
+	combinedScale64  []float64 // float64 copy for overflow-free fallback on large finite vectors
+	safeF32LimitBits uint32    // max |x| float32 bits guaranteed not to overflow unnormalized f32 FWHT
 }
 
 // NewFWHTRotationPlan builds a deterministic, immutable 2-round exact-dimension
@@ -150,18 +152,33 @@ func NewFWHTRotationPlan(dims int, seed uint64) (*FWHTRotationPlan, error) {
 	}
 
 	combinedScale := make([]float32, dims)
+	combinedScale64 := make([]float64, dims)
+	maxBlockLen := 1
+	for _, blk := range blocks {
+		if blk > maxBlockLen {
+			maxBlockLen = blk
+		}
+	}
 	for i := 0; i < dims; i++ {
 		srcIdx := perm[i]
 		denom := math.Sqrt(float64(blockLenOf[srcIdx]) * float64(blockLenOf[i]))
-		combinedScale[i] = float32(signs[srcIdx] / denom)
+		s64 := signs[srcIdx] / denom
+		combinedScale64[i] = s64
+		combinedScale[i] = float32(s64)
 	}
+	// Unnormalized butterfly sums amplify magnitude by at most maxBlockLen.
+	// Guard with a 4x safety margin so neither Round 1 nor Round 2 can overflow
+	// float32; inputs exceeding this threshold use the exact float64 fallback.
+	safeF32Limit := float32(math.MaxFloat32 / (4.0 * float64(maxBlockLen)))
 
 	return &FWHTRotationPlan{
-		dims:          dims,
-		seed:          seed,
-		blocks:        blocks,
-		perm:          perm,
-		combinedScale: combinedScale,
+		dims:             dims,
+		seed:             seed,
+		blocks:           blocks,
+		perm:             perm,
+		combinedScale:    combinedScale,
+		combinedScale64:  combinedScale64,
+		safeF32LimitBits: math.Float32bits(safeF32Limit),
 	}, nil
 }
 
@@ -205,6 +222,11 @@ func (p *FWHTRotationPlan) Rotate(dst, src, tmp []float32) {
 	}
 	dst = dst[:n]
 	src = src[:n]
+
+	if fwhtNeedsFloat64(src, p.safeF32LimitBits) {
+		p.rotateFloat64(dst, src)
+		return
+	}
 
 	if len(tmp) >= n {
 		p.rotateCore(dst, src, tmp[:n])
@@ -283,6 +305,11 @@ func (p *FWHTRotationPlan) InverseRotate(dst, src, tmp []float32) {
 	dst = dst[:n]
 	src = src[:n]
 
+	if fwhtNeedsFloat64(src, p.safeF32LimitBits) {
+		p.inverseRotateFloat64(dst, src)
+		return
+	}
+
 	if len(tmp) >= n {
 		p.inverseRotateCore(dst, src, tmp[:n])
 		return
@@ -346,6 +373,118 @@ func (p *FWHTRotationPlan) inverseRotateCore(dst, src, tmp []float32) {
 // allocations for all D <= 2048.
 func (p *FWHTRotationPlan) InverseRotateInPlace(v []float32) {
 	p.InverseRotate(v, v, nil)
+}
+
+func fwhtNeedsFloat64(src []float32, limitBits uint32) bool {
+	n := len(src)
+	i := 0
+	for ; i+3 < n; i += 4 {
+		b0 := math.Float32bits(src[i]) & 0x7fffffff
+		b1 := math.Float32bits(src[i+1]) & 0x7fffffff
+		b2 := math.Float32bits(src[i+2]) & 0x7fffffff
+		b3 := math.Float32bits(src[i+3]) & 0x7fffffff
+		if b0 > limitBits || b1 > limitBits || b2 > limitBits || b3 > limitBits {
+			return true
+		}
+	}
+	for ; i < n; i++ {
+		if math.Float32bits(src[i])&0x7fffffff > limitBits {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *FWHTRotationPlan) rotateFloat64(dst, src []float32) {
+	n := p.dims
+	var tmp64, out64 []float64
+	if n <= fwhtStackScratchLimit {
+		var tmpBuf [fwhtStackScratchLimit]float64
+		var outBuf [fwhtStackScratchLimit]float64
+		tmp64 = tmpBuf[:n]
+		out64 = outBuf[:n]
+	} else {
+		tmp64 = make([]float64, n)
+		out64 = make([]float64, n)
+	}
+	for i := 0; i < n; i++ {
+		tmp64[i] = float64(src[i])
+	}
+	off := 0
+	for _, blk := range p.blocks {
+		fwhtInPlaceFloat64(tmp64[off : off+blk])
+		off += blk
+	}
+	perm := p.perm
+	scale := p.combinedScale64
+	for i := 0; i < n; i++ {
+		out64[i] = tmp64[perm[i]] * scale[i]
+	}
+	off = 0
+	for _, blk := range p.blocks {
+		fwhtInPlaceFloat64(out64[off : off+blk])
+		off += blk
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = float32(out64[i])
+	}
+}
+
+func (p *FWHTRotationPlan) inverseRotateFloat64(dst, src []float32) {
+	n := p.dims
+	var tmp64, out64 []float64
+	if n <= fwhtStackScratchLimit {
+		var tmpBuf [fwhtStackScratchLimit]float64
+		var outBuf [fwhtStackScratchLimit]float64
+		tmp64 = tmpBuf[:n]
+		out64 = outBuf[:n]
+	} else {
+		tmp64 = make([]float64, n)
+		out64 = make([]float64, n)
+	}
+	for i := 0; i < n; i++ {
+		tmp64[i] = float64(src[i])
+	}
+	off := 0
+	for _, blk := range p.blocks {
+		fwhtInPlaceFloat64(tmp64[off : off+blk])
+		off += blk
+	}
+	perm := p.perm
+	scale := p.combinedScale64
+	for i := 0; i < n; i++ {
+		out64[perm[i]] = tmp64[i] * scale[i]
+	}
+	off = 0
+	for _, blk := range p.blocks {
+		fwhtInPlaceFloat64(out64[off : off+blk])
+		off += blk
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = float32(out64[i])
+	}
+}
+
+func fwhtInPlaceFloat64(v []float64) {
+	n := len(v)
+	if n <= 1 {
+		return
+	}
+	for width := 1; width < n; width <<= 1 {
+		step := width << 1
+		for start := 0; start < n; start += step {
+			lo := v[start : start+width]
+			hi := v[start+width : start+step]
+			_ = lo[width-1]
+			_ = hi[width-1]
+			for i := 0; i < width; i++ {
+				a := lo[i]
+				b := hi[i]
+				lo[i] = a + b
+				hi[i] = a - b
+			}
+		}
+	}
 }
 
 // fwhtBlockDecomposition partitions [0, dims) into power-of-2 block lengths:

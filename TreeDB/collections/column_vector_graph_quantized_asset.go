@@ -1309,7 +1309,7 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 	}
 	rotPlan, err := vectorops.NewFWHTRotationPlan(def.Dimensions, vectorops.DefaultFWHTRotationSeed)
 	if err != nil {
-		return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q sq4 rotation plan: %w", q.Name, err)
+		return nil, sourceCfg, fmt.Errorf("collections: column_graph quantized index %q sq4 rotation plan: %w", q.Name, err)
 	}
 	primaryIDs := make([]int64, rowCount)
 	codes := make([]byte, totalCodeBytes)
