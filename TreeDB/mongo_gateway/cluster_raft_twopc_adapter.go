@@ -1415,6 +1415,15 @@ func (s *RaftMultiShardClusterSubmitter) submitRaftShard2PCWrite(ctx context.Con
 func (s *RaftMultiShardClusterSubmitter) ListDatabaseGroups(_ context.Context, dbName string) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	// When a live RouteProvider is configured, dynamically placed or rebalanced
+	// collections in dbName may reside on any configured shard group outside
+	// static databaseGroups/routes; return all groups so multi-group change
+	// stream discovery never misses dynamic route owners.
+	if s.routeProvider != nil {
+		out := make([]string, len(s.groupOrder))
+		copy(out, s.groupOrder)
+		return out, nil
+	}
 	if gs, ok := s.databaseGroups[dbName]; ok && len(gs) > 0 {
 		seen := make(map[string]struct{}, len(gs))
 		out := make([]string, 0, len(gs))

@@ -597,9 +597,29 @@ func TestRaftMultiShard_LiveCatalogMetaRouteProviderRebalance(t *testing.T) {
 		t.Fatalf("unexpected ord-rebal-2 on shard-1 after live rebalance, found=%v err=%v", foundOn1, err)
 	}
 
+	// ListDatabaseGroups must include all configured shard groups when a live
+	// RouteProvider is active, even if static DatabaseGroups only listed a subset.
+	if err := sub.ReloadRoutes(
+		map[string]string{"app.invoices": "shard-1"},
+		map[string][]string{"app": {"shard-1"}},
+	); err != nil {
+		t.Fatalf("ReloadRoutes subset dbGroups: %v", err)
+	}
+	dbGroups, err := sub.ListDatabaseGroups(ctx, "app")
+	if err != nil || !reflect.DeepEqual(dbGroups, []string{"shard-1", "shard-2"}) {
+		t.Fatalf("ListDatabaseGroups with RouteProvider=(%v,%v), want [shard-1 shard-2]", dbGroups, err)
+	}
+
 	// Fail closed if RouteProvider returns an unknown group (must NOT fall back to static routes).
 	dynProvider.setRoute("app", "invoices", "shard-does-not-exist")
 	if _, _, err := sub.ResolveRouteGroup(ctx, "app", "invoices"); err == nil || !strings.Contains(err.Error(), "unknown Raft shard group") {
 		t.Fatalf("expected fail-closed unknown group error from RouteProvider, got %v", err)
+	}
+
+	// Clearing RouteProvider restores static DatabaseGroups filtering.
+	sub.SetRouteProvider(nil)
+	dbGroups, err = sub.ListDatabaseGroups(ctx, "app")
+	if err != nil || !reflect.DeepEqual(dbGroups, []string{"shard-1"}) {
+		t.Fatalf("ListDatabaseGroups after clearing RouteProvider=(%v,%v), want [shard-1]", dbGroups, err)
 	}
 }
