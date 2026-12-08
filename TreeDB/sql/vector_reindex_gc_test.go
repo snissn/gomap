@@ -240,14 +240,43 @@ func TestSQLVectorCosineNormalizedF32V1EndToEnd(t *testing.T) {
 			t.Fatalf("INSERT id=%d: %v", i, err)
 		}
 	}
-	// Verify INSERT ... RETURNING also works through canonical typed admission.
+	// Verify INSERT ... RETURNING projects canonicalized unit-normalized vector values.
+	unnorm := make([]float32, 16)
+	unnorm[0] = 2.0
 	var retID int
 	var retCat string
-	if err := db.QueryRowContext(ctx, "INSERT INTO vec_norm_p10 (id, cat, emb) VALUES ($1, $2, $3) RETURNING id, cat", 51, "c1", makeRawVec()).Scan(&retID, &retCat); err != nil {
+	var retEmb string
+	if err := db.QueryRowContext(ctx, "INSERT INTO vec_norm_p10 (id, cat, emb) VALUES ($1, $2, $3) RETURNING id, cat, emb", 51, "c1", unnorm).Scan(&retID, &retCat, &retEmb); err != nil {
 		t.Fatalf("INSERT RETURNING: %v", err)
 	}
 	if retID != 51 || retCat != "c1" {
 		t.Fatalf("INSERT RETURNING got id=%d cat=%q want 51/c1", retID, retCat)
+	}
+	if !strings.HasPrefix(retEmb, "[1,0,0,") && !strings.HasPrefix(retEmb, "[1.0") {
+		t.Fatalf("INSERT RETURNING expected unit-normalized emb starting with 1, got %q", retEmb)
+	}
+
+	// Verify string document IDs (id TEXT NOT NULL) resolve consistently without _id.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE vec_norm_text_p10 (
+		id TEXT NOT NULL,
+		cat TEXT NOT NULL,
+		emb VECTOR(16) NOT NULL
+	) ENGINE = vector WITH (
+		metric = 'cosine',
+		vector_representation = 'cosine_normalized_f32_v1',
+		vector_quant = 'scalar_u8'
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE vec_norm_text_p10: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO vec_norm_text_p10 (id, cat, emb) VALUES ($1, $2, $3)", "doc-alpha", "c0", unnorm); err != nil {
+		t.Fatalf("INSERT string id into vec_norm_text_p10: %v", err)
+	}
+	var gotTextID, gotTextCat string
+	if err := db.QueryRowContext(ctx, "SELECT id, cat FROM vec_norm_text_p10 WHERE id = 'doc-alpha'").Scan(&gotTextID, &gotTextCat); err != nil {
+		t.Fatalf("SELECT string id from vec_norm_text_p10: %v", err)
+	}
+	if gotTextID != "doc-alpha" || gotTextCat != "c0" {
+		t.Fatalf("vec_norm_text_p10 got id=%q cat=%q want doc-alpha/c0", gotTextID, gotTextCat)
 	}
 
 	if err := col.Flush(); err != nil {

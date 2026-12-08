@@ -150,7 +150,11 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 	}
 
 	if hasCosineNormalizedF32V1(meta) {
-		if err := insertBatchCosineNormalizedF32V1(col, meta, ids, docs); err != nil {
+		normIDs, retained, _, typedCols, err := prepareCosineNormalizedF32V1Batch(meta, ids, docs, idColIdx >= 0)
+		if err != nil {
+			return 0, err
+		}
+		if _, _, err := col.InsertTypedBatchWithStats(normIDs, retained, typedCols); err != nil {
 			return 0, err
 		}
 		return int64(len(stmt.Rows)), nil
@@ -2012,22 +2016,23 @@ func hasCosineNormalizedF32V1(meta collections.CollectionMeta) bool {
 	return false
 }
 
-func insertBatchCosineNormalizedF32V1(
-	col *collections.Collection,
+func prepareCosineNormalizedF32V1Batch(
 	meta collections.CollectionMeta,
 	ids [][]byte,
 	docs [][]byte,
-) error {
+	explicitID bool,
+) ([][]byte, [][]byte, [][]byte, []collections.TypedColumnBatch, error) {
 	cfg := meta.Options.ColumnStore
 	if cfg == nil {
-		return errors.New("treedb/sql: cosine_normalized_f32_v1 table missing column store metadata")
+		return nil, nil, nil, nil, errors.New("treedb/sql: cosine_normalized_f32_v1 table missing typed storage metadata")
 	}
 	n := len(docs)
 	if n == 0 {
-		return nil
+		return nil, nil, nil, nil, nil
 	}
 	normIDs := make([][]byte, n)
 	retained := make([][]byte, n)
+	canonicalDocs := make([][]byte, n)
 	typedCols := make([]collections.TypedColumnBatch, len(cfg.Columns))
 	for ci, c := range cfg.Columns {
 		typedCols[ci].Name = c.Name
@@ -2036,7 +2041,7 @@ func insertBatchCosineNormalizedF32V1(
 		} else if c.ValueType == collections.ColumnStoreValueFloat32Vector {
 			typedCols[ci].Float32Vectors = make([][]float32, n)
 		} else {
-			return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 unsupported declared column %q", c.Name)
+			return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 unsupported declared column %q", c.Name)
 		}
 	}
 
@@ -2045,24 +2050,26 @@ func insertBatchCosineNormalizedF32V1(
 		dec.UseNumber()
 		var docMap map[string]any
 		if err := dec.Decode(&docMap); err != nil || docMap == nil {
-			return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 insert row %d must be a JSON object", i)
+			return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 insert row %d must be a JSON object", i)
 		}
 		rowID := ids[i]
-		if len(rowID) == 0 {
+		if !explicitID {
 			if rawID, ok := docMap["id"]; ok && rawID != nil {
 				switch v := rawID.(type) {
 				case string:
-					rowID = []byte(v)
+					if v != "" {
+						rowID = []byte(v)
+					}
 				case json.Number:
-					rowID = []byte(v.String())
-				default:
-					rowID = []byte(fmt.Sprint(v))
+					if len(rowID) == 0 && v.String() != "" {
+						rowID = []byte(v.String())
+					}
 				}
 			}
-			if len(rowID) == 0 {
-				rowID = []byte(fmt.Sprintf("sql_%d_%d", time.Now().UnixNano(), i))
-				docMap["id"] = string(rowID)
-			}
+		}
+		if len(rowID) == 0 {
+			rowID = []byte(fmt.Sprintf("sql_%d_%d", time.Now().UnixNano(), i))
+			docMap["id"] = string(rowID)
 		} else if _, hasID := docMap["id"]; !hasID {
 			docMap["id"] = string(rowID)
 		}
@@ -2071,51 +2078,74 @@ func insertBatchCosineNormalizedF32V1(
 		for ci, c := range cfg.Columns {
 			val, exists := docMap[c.Path]
 			if !exists || val == nil {
-				return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 requires non-null column %q", c.Name)
+				return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 requires non-null column %q", c.Name)
 			}
 			switch c.ValueType {
 			case collections.ColumnStoreValueString:
 				s, ok := val.(string)
 				if !ok {
-					return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q requires string value", c.Name)
+					return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q requires string value", c.Name)
 				}
 				typedCols[ci].Strings[i] = s
 			case collections.ColumnStoreValueFloat32Vector:
 				arr, ok := val.([]any)
 				if !ok {
-					return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q requires float vector", c.Name)
+					return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q requires float vector", c.Name)
 				}
 				if len(arr) != c.VectorDims {
-					return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q dimension mismatch: got %d want %d", c.Name, len(arr), c.VectorDims)
+					return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q dimension mismatch: got %d want %d", c.Name, len(arr), c.VectorDims)
 				}
 				vec := make([]float32, len(arr))
+				var normSq float64
 				for d, elem := range arr {
+					var f float64
 					switch num := elem.(type) {
 					case json.Number:
-						f, err := num.Float64()
+						parsed, err := num.Float64()
 						if err != nil {
-							return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q invalid vector element: %w", c.Name, err)
+							return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q invalid vector element: %w", c.Name, err)
 						}
-						vec[d] = float32(f)
+						f = parsed
 					case float64:
-						vec[d] = float32(num)
+						f = num
 					default:
-						return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q element %d is not numeric", c.Name, d)
+						return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q element %d is not numeric", c.Name, d)
 					}
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q element %d must be finite", c.Name, d)
+					}
+					f32 := float32(f)
+					vec[d] = f32
+					normSq += float64(f32) * float64(f32)
+				}
+				if normSq == 0 {
+					return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 column %q has zero magnitude", c.Name)
+				}
+				invNorm := 1.0 / math.Sqrt(normSq)
+				for d := range vec {
+					vec[d] = float32(float64(vec[d]) * invNorm)
 				}
 				typedCols[ci].Float32Vectors[i] = vec
+				docMap[c.Path] = vec
 			}
+		}
+		canonBytes, err := json.Marshal(docMap)
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 marshal canonical JSON: %w", err)
+		}
+		canonicalDocs[i] = canonBytes
+
+		for _, c := range cfg.Columns {
 			delete(docMap, c.Path)
 		}
 		retBytes, err := json.Marshal(docMap)
 		if err != nil {
-			return fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 marshal retained JSON: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("treedb/sql: cosine_normalized_f32_v1 marshal retained JSON: %w", err)
 		}
 		retained[i] = retBytes
 	}
 
-	_, _, err := col.InsertTypedBatchWithStats(normIDs, retained, typedCols)
-	return err
+	return normIDs, retained, canonicalDocs, typedCols, nil
 }
 
 func resolveInsertColumnLayout(meta collections.CollectionMeta, stmt *InsertStmt) (idColIdx int, docColIdx int, err error) {
