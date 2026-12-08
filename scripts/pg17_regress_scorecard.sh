@@ -1,13 +1,238 @@
 #!/usr/bin/env bash
 # Non-blocking PG17 pg_regress scorecard for treedb-pgwire (issue #6743, tracker #6742).
-# Runs every test in PG17 parallel_schedule serially via psql and reports a Markdown scorecard.
+# Runs every test in PG17 parallel_schedule serially via psql and reports a Markdown scorecard,
+# machine-readable scorecard.json, and optional Delta vs Previous Run summary (issue #6891).
 # Exits non-zero ONLY on server panics or server start failure, never on diff mismatches.
 set -uo pipefail
 
 PG_TAG="${PG_TAG:-REL_17_12}"
 PSQL_IMAGE="${PSQL_IMAGE:-postgres:17}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-60}"
+SCORECARD_JSON_OUT="${SCORECARD_JSON_OUT:-scorecard.json}"
+PREVIOUS_SCORECARD_JSON="${PREVIOUS_SCORECARD_JSON:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+write_scorecard_json() { # args: out_path top_errors_file
+  local out_path="$1"
+  local top_errors_file="${2:-}"
+  [[ -z "$out_path" ]] && return 0
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "warning: python3 not found; skipping scorecard JSON emission" >&2
+    return 0
+  fi
+  local out_dir
+  out_dir="$(dirname "$out_path")"
+  mkdir -p "$out_dir" || return 0
+  local commit_sha="${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)}"
+  local run_id="${GITHUB_RUN_ID:-}"
+  python3 - "$out_path" "$top_errors_file" \
+    "$PG_TAG" "$commit_sha" "$run_id" \
+    "$TOTAL" "$MISSING" "$PASSED" "$RESULT_SETS" "$ERROR_LINES" "$SERVER_PANICS" <<'PYEOF'
+import datetime
+import json
+import sys
+
+(
+    out_path,
+    top_errors_file,
+    pg_tag,
+    commit_sha,
+    run_id,
+    total,
+    missing,
+    passed,
+    result_sets,
+    error_lines,
+    server_panics,
+) = sys.argv[1:12]
+
+top_errors = []
+if top_errors_file:
+    try:
+        with open(top_errors_file, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) != 2:
+                    continue
+                try:
+                    count = int(parts[0])
+                except ValueError:
+                    continue
+                top_errors.append({"pattern": parts[1], "count": count})
+    except OSError:
+        pass
+
+payload = {
+    "schema_version": 1,
+    "pg_tag": pg_tag,
+    "commit_sha": commit_sha,
+    "run_id": run_id,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "metrics": {
+        "tests_in_schedule": int(total),
+        "missing_sql_files": int(missing),
+        "full_passes": int(passed),
+        "select_result_sets": int(result_sets),
+        "error_lines": int(error_lines),
+        "server_panics": int(server_panics),
+    },
+    "top_errors": top_errors,
+}
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+    fh.write("\n")
+PYEOF
+}
+
+render_scorecard_diff() { # args: prev_json curr_json
+  local prev_path="${1:-}"
+  local curr_path="${2:-}"
+  if [[ -z "$prev_path" || ! -f "$prev_path" ]]; then
+    echo "### Delta vs Previous Run"
+    echo
+    echo "_No previous baseline \`scorecard.json\` artifact available._"
+    return 0
+  fi
+  if [[ -z "$curr_path" || ! -f "$curr_path" ]]; then
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "warning: python3 not found; skipping scorecard delta summary" >&2
+    return 0
+  fi
+  python3 - "$prev_path" "$curr_path" <<'PYEOF' || true
+import json
+import sys
+
+prev_path, curr_path = sys.argv[1:3]
+
+def load_json(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("scorecard root must be a JSON object")
+    return data
+
+try:
+    prev = load_json(prev_path)
+    curr = load_json(curr_path)
+except Exception as exc:
+    print(f"warning: failed to parse scorecard JSON for delta: {exc}", file=sys.stderr)
+    print("### Delta vs Previous Run")
+    print()
+    print("_Previous baseline `scorecard.json` could not be parsed; skipping delta._")
+    sys.exit(0)
+
+def get_int(obj, key):
+    if not isinstance(obj, dict):
+        return None
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+def fmt_delta(curr_val, prev_val):
+    if curr_val is None or prev_val is None:
+        return "n/a"
+    diff = curr_val - prev_val
+    if diff > 0:
+        return f"+{diff}"
+    return str(diff)
+
+def md_code_cell(text):
+    clean = " ".join(str(text).splitlines()).replace("|", "\\|")
+    if "`" in clean:
+        return f"`` {clean} ``"
+    return f"`{clean}`"
+
+prev_metrics = prev.get("metrics") if isinstance(prev.get("metrics"), dict) else {}
+curr_metrics = curr.get("metrics") if isinstance(curr.get("metrics"), dict) else {}
+
+print("### Delta vs Previous Run")
+print()
+
+baseline_parts = []
+if prev.get("run_id"):
+    baseline_parts.append(f"run `{prev['run_id']}`")
+if prev.get("commit_sha"):
+    baseline_parts.append(f"`{str(prev['commit_sha'])[:7]}`")
+if prev.get("pg_tag"):
+    baseline_parts.append(f"`{prev['pg_tag']}`")
+if baseline_parts:
+    print(f"Baseline: {', '.join(baseline_parts)}")
+    print()
+
+print("| Metric | Previous | Current | Delta |")
+print("| --- | ---: | ---: | ---: |")
+rows = [
+    ("Full passes", "full_passes"),
+    ("SELECT result sets", "select_result_sets"),
+    ("ERROR lines", "error_lines"),
+    ("Server panics", "server_panics"),
+]
+for label, key in rows:
+    p_val = get_int(prev_metrics, key)
+    c_val = get_int(curr_metrics, key)
+    p_str = "n/a" if p_val is None else str(p_val)
+    c_str = "n/a" if c_val is None else str(c_val)
+    print(f"| {label} | {p_str} | {c_str} | {fmt_delta(c_val, p_val)} |")
+
+def error_map(doc):
+    out = {}
+    items = doc.get("top_errors")
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        pat = item.get("pattern")
+        cnt = get_int(item, "count")
+        if isinstance(pat, str) and pat and cnt is not None:
+            out[pat] = cnt
+    return out
+
+prev_errs = error_map(prev)
+curr_errs = error_map(curr)
+err_deltas = []
+for pat in set(prev_errs) | set(curr_errs):
+    p_cnt = prev_errs.get(pat, 0)
+    c_cnt = curr_errs.get(pat, 0)
+    diff = c_cnt - p_cnt
+    if diff != 0:
+        err_deltas.append((pat, p_cnt, c_cnt, diff))
+
+err_deltas.sort(key=lambda item: (-abs(item[3]), item[0]))
+if err_deltas:
+    print()
+    print("#### Top error pattern deltas")
+    print()
+    print("| Error pattern | Previous | Current | Delta |")
+    print("| --- | ---: | ---: | ---: |")
+    for pat, p_cnt, c_cnt, _ in err_deltas[:10]:
+        print(f"| {md_code_cell(pat)} | {p_cnt} | {c_cnt} | {fmt_delta(c_cnt, p_cnt)} |")
+PYEOF
+}
+
+if [[ "${1:-}" == "--diff" ]]; then
+  render_scorecard_diff "${2:-}" "${3:-}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--write-json" ]]; then
+  TOTAL="${TOTAL:-0}"
+  MISSING="${MISSING:-0}"
+  PASSED="${PASSED:-0}"
+  RESULT_SETS="${RESULT_SETS:-0}"
+  ERROR_LINES="${ERROR_LINES:-0}"
+  SERVER_PANICS="${SERVER_PANICS:-0}"
+  write_scorecard_json "${2:-$SCORECARD_JSON_OUT}" "${3:-}"
+  exit 0
+fi
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pg17-scorecard.XXXXXX")"
 SERVER_PID=""
 SERVER_LOG="$WORK/server.log"
@@ -87,6 +312,15 @@ done < <(sed -n 's/^test: *//p' "$REG/parallel_schedule" | tr -s ' ' '\n' | grep
 LOG_PANICS=$(grep -Eic '(^|[^a-z])panic(:|ked| recovered)|fatal error:' "$SERVER_LOG" 2>/dev/null || true)
 [[ "$LOG_PANICS" -gt "$SERVER_PANICS" ]] && SERVER_PANICS="$LOG_PANICS"
 
+TOP_ERRORS_FILE="$WORK/top_errors.txt"
+{
+  cat "$WORK"/results/*.out 2>/dev/null | grep -E 'ERROR:' \
+    | sed -E 's/^.*ERROR:[[:space:]]*//; s/"[^"]*"/"X"/g; s/[0-9]+/N/g' \
+    | sort | uniq -c | sort -rn | head -20
+} >"$TOP_ERRORS_FILE" || true
+
+write_scorecard_json "$SCORECARD_JSON_OUT" "$TOP_ERRORS_FILE" || true
+
 report() {
   echo "## PG17 pg_regress scorecard ($PG_TAG)"
   echo
@@ -102,10 +336,12 @@ report() {
   echo "### Top 20 error patterns"
   echo
   echo '```'
-  cat "$WORK"/results/*.out 2>/dev/null | grep -E 'ERROR:' \
-    | sed -E 's/^.*ERROR:[[:space:]]*//; s/"[^"]*"/"X"/g; s/[0-9]+/N/g' \
-    | sort | uniq -c | sort -rn | head -20
+  cat "$TOP_ERRORS_FILE" 2>/dev/null || true
   echo '```'
+  if [[ -n "$PREVIOUS_SCORECARD_JSON" || "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo
+    render_scorecard_diff "$PREVIOUS_SCORECARD_JSON" "$SCORECARD_JSON_OUT"
+  fi
 }
 SCORE="$(report)"
 echo "$SCORE"
