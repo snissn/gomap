@@ -475,7 +475,7 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 		}
 		return out
 	}
-	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+	if meta.Options.DeclaredColumns != nil {
 		typedByName := make(map[string]collections.ColumnStoreColumn)
 		if meta.Options.ColumnStore != nil {
 			for _, tc := range meta.Options.ColumnStore.Columns {
@@ -614,7 +614,7 @@ func catalogColumnsForRelation(ec *extendedExecCtx, relName string, useExtendedS
 		if col, err := ec.mgr.OpenCollection(relName); err == nil {
 			meta := col.Meta()
 			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
-				(meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0)
+				meta.Options.DeclaredColumns != nil
 			if !hasExplicitSchema && useExtendedSchemaless {
 				tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), "")
 				if lErr != nil {
