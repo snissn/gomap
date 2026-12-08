@@ -1783,13 +1783,17 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 		}
 		values, err := collectColumnRetainedSemanticStreamV1JSONCursorDocument(cfg, retainedSkipTrie, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredPathTrie, declaredValuesDest, declaredStringInterner, jsonCursor)
 		if errors.Is(err, errColumnRetainedSemanticStreamV1JSONCursorDepth) || errors.Is(err, errColumnRetainedSemanticStreamV1JSONCursorScratch) {
-			if blockBudget > 0 {
-				return columnRetainedSemanticStreamV1PreparedBlock{}, nil, 0, fmt.Errorf("%w: retained JSON cursor row %d exceeds prepared structural limit: %v", ErrPreparedInsertResourceLimit, row, err)
-			}
 			// Bounded cursor parse errors occur before retained emission, so this
-			// fallback cannot leave a partial stream behind. Preserve existing
-			// behavior for documents beyond the bounded parse arena.
+			// fallback cannot leave a partial stream behind. Hand deeper or wider
+			// valid documents within the batch byte/admission budget to the
+			// established collector while keeping streams/interner quotas and
+			// block path/entry/output budgets strictly enforced.
+			prevMaxPathBytes := streams.maxPathBytes
+			if errors.Is(err, errColumnRetainedSemanticStreamV1JSONCursorDepth) {
+				streams.maxPathBytes = 0
+			}
 			values, err = collectColumnRetainedSemanticStreamV1RetainedJSONParserDocument(cfg, retainedSkipTrie, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredPathTrie, declaredValuesDest, declaredStringInterner)
+			streams.maxPathBytes = prevMaxPathBytes
 		}
 		if err != nil {
 			return columnRetainedSemanticStreamV1PreparedBlock{}, nil, 0, fmt.Errorf("collections: semantic-stream-v1 retained row %d: %w", row, err)
@@ -3319,6 +3323,12 @@ func collectColumnRetainedSemanticStreamV1RetainedJSONParserDocument(cfg ColumnS
 	if err := collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(document, nil, row, streamEntryCapacity, skip, streams, pathInterner, declared, valuesRaw); err != nil {
 		return nil, err
 	}
+	if pathInterner != nil && pathInterner.err != nil {
+		return nil, pathInterner.err
+	}
+	if streams != nil && streams.err != nil {
+		return nil, streams.err
+	}
 	if declared == nil {
 		return nil, nil
 	}
@@ -3356,6 +3366,9 @@ func collectColumnRetainedSemanticStreamJSONParserPaths(raw []byte, dataType jso
 			return errors.New("semantic-stream-v1 retained root must be a JSON object")
 		}
 		appendColumnRetainedSemanticStreamValueNoCopy(path, row, raw, streamEntryCapacity, streams)
+		if streams != nil && streams.err != nil {
+			return streams.err
+		}
 		return nil
 	default:
 		return fmt.Errorf("unsupported semantic-stream-v1 retained value type %s", dataType)
@@ -3376,6 +3389,9 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPaths(raw []byte, path [
 			return err
 		}
 		valuePath := pathInterner.intern(key)
+		if pathInterner != nil && pathInterner.err != nil {
+			return pathInterner.err
+		}
 		for i := range retainedObjectValues {
 			if retainedObjectValues[i].path == valuePath {
 				retainedObjectValues[i] = retainedObjectValue{path: valuePath, raw: valueRaw, valueType: dataType}
@@ -3447,6 +3463,9 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(raw []byte
 			return nil
 		}
 		valuePath := pathInterner.intern(key)
+		if pathInterner != nil && pathInterner.err != nil {
+			return pathInterner.err
+		}
 		nextValue := retainedObjectValue{
 			path:         valuePath,
 			declaredRaw:  value,
