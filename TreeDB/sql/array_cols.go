@@ -480,6 +480,8 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 		return false
 	}
 	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.AsPGArray
 	case *IdentExpr:
 		return isIdentArray(n)
 	case *CastExpr:

@@ -225,6 +225,9 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 	if got := arrayColsQueryString(t, db, `WITH RECURSIVE c(a) AS (SELECT NULL UNION ALL SELECT i4 FROM arr_types WHERE id = 1) SELECT a FROM c WHERE a IS NOT NULL`); got != "{10,20,30}" {
 		t.Fatalf("WITH RECURSIVE UNION ALL array col = %q, want {10,20,30}", got)
 	}
+	if got := arrayColsQueryString(t, db, `SELECT (SELECT i4 FROM arr_types WHERE id = 1)`); got != "{10,20,30}" {
+		t.Fatalf("scalar subquery array col = %q, want {10,20,30}", got)
+	}
 
 	// Derived SELECT DISTINCT + LIMIT/OFFSET over array column must deduplicate and paginate properly.
 	arrayColsExec(t, db, `CREATE TABLE arr_distinct (id INT PRIMARY KEY, a INT[]) ENGINE = row`)
