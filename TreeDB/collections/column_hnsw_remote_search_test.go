@@ -655,12 +655,14 @@ func buildRemoteHNSWSQ4FilterFixture(t *testing.T, totalRows, dims, tenantCount 
 			"column_sidecars": {
 				"columns": [
 					{"name": "tenant", "path": "tenant", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "seq", "path": "seq", "value_type": "int64", "owner": "typed_column_part"},
 					{"name": "embedding", "path": "embedding", "value_type": "float32_vector", "owner": "typed_column_part", "vector_dims": %d}
 				]
 			}
 		},
 		"indexes": [
-			{"name": "idx_tenant", "field": "tenant", "value_type": "string"}
+			{"name": "idx_tenant", "field": "tenant", "value_type": "string"},
+			{"name": "idx_seq", "field": "seq", "value_type": "int64"}
 		],
 		"vector_indexes": [
 			{
@@ -767,7 +769,7 @@ func buildRemoteHNSWSQ4FilterFixture(t *testing.T, totalRows, dims, tenantCount 
 		_ = d.Close()
 		t.Fatalf("resolveRemoteSQ4AssetForQuery failed")
 	}
-	typedParts, partsOK := findRemoteTypedColumnParts(resolved.records, resolved.graph, d.ColumnAssetRootDir())
+	typedParts, _, partsOK := findRemoteTypedColumnParts(resolved.records, resolved.graph, d.ColumnAssetRootDir())
 	if !partsOK {
 		_ = localPack.Close()
 		_ = mgr.Close()
@@ -1167,5 +1169,185 @@ func TestRemoteDemandPagedHNSW_DeclaredScalarFilterColumnarBitset(t *testing.T) 
 	}
 	if got := fix.totalBytesRead(); got != 0 {
 		t.Fatalf("warm repeat SQ4 QuantizedRerank DeclaredScalarFilter read %d remote bytes, want 0", got)
+	}
+}
+
+func TestRemoteDemandPagedHNSW_CompoundAndRangeDeclaredScalarFilter(t *testing.T) {
+	const (
+		totalRows = 4000
+		dims      = 64
+		tenants   = 10
+		topK      = 10
+		efSearch  = 128
+		seqLow    = 1000
+		seqHigh   = 3000 // exclusive
+	)
+	fix := buildRemoteHNSWSQ4FilterFixture(t, totalRows, dims, tenants)
+	t.Cleanup(fix.cleanup)
+
+	ctx := context.Background()
+	query := fix.vecs[1520]
+	var localScratch columnVectorGraphNativeSearchScratch
+
+	// Exact ground truth for (tenant == "tenant-0" AND seq >= 1000 AND seq < 3000).
+	var compoundIDs [][]byte
+	compoundAllowed := make(map[string]struct{}, 256)
+	var rangeIDs [][]byte
+	rangeAllowed := make(map[string]struct{}, 2048)
+	for i := 0; i < totalRows; i++ {
+		if i >= seqLow && i < seqHigh {
+			rangeIDs = append(rangeIDs, fix.ids[i])
+			rangeAllowed[string(fix.ids[i])] = struct{}{}
+			if fix.tenants[i] == "tenant-0" {
+				compoundIDs = append(compoundIDs, fix.ids[i])
+				compoundAllowed[string(fix.ids[i])] = struct{}{}
+			}
+		}
+	}
+	rangeOrds, _ := fix.localPack.resolveDocIDsInto(NewSortedDocIDSet(rangeIDs).IDs, nil, nil, nil, nil)
+	localRangeGT, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, rangeOrds, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local range exact ground truth: %v", err)
+	}
+	compoundOrds, _ := fix.localPack.resolveDocIDsInto(NewSortedDocIDSet(compoundIDs).IDs, nil, nil, nil, nil)
+	localCompoundGT, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, compoundOrds, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local compound exact ground truth: %v", err)
+	}
+
+	// (a) Single int64 Range predicate: seq >= 1000 AND seq < 3000.
+	rangeFilter := &HybridScalarFilter{
+		IndexName: "idx_seq",
+		Range: &IndexRangeOptions{
+			Lower: IndexRangeBound{Value: int64(seqLow), Inclusive: true},
+			Upper: IndexRangeBound{Value: int64(seqHigh), Inclusive: false},
+		},
+	}
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	rangeResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      rangeFilter,
+	})
+	if err != nil {
+		t.Fatalf("remote range DeclaredScalarFilter search: %v", err)
+	}
+	if len(rangeResp.Results) != topK {
+		t.Fatalf("range DeclaredScalarFilter len=%d want %d", len(rangeResp.Results), topK)
+	}
+	if rangeResp.Stats.FilteredEligibleDocs != uint64(len(rangeOrds)) {
+		t.Fatalf("range DeclaredScalarFilter eligible=%d want %d", rangeResp.Stats.FilteredEligibleDocs, len(rangeOrds))
+	}
+	if !bytes.Equal(rangeResp.Results[0].ID, localRangeGT[0].ID) {
+		t.Fatalf("range DeclaredScalarFilter top1=%q want %q", rangeResp.Results[0].ID, localRangeGT[0].ID)
+	}
+	for _, r := range rangeResp.Results {
+		if _, ok := rangeAllowed[string(r.ID)]; !ok {
+			t.Fatalf("range DeclaredScalarFilter returned out-of-range docID %q", r.ID)
+		}
+	}
+	if got := fix.packTracker.docIDHashBytesRead.Load(); got != 0 {
+		t.Fatalf("range DeclaredScalarFilter read %d bytes from DocumentIDHash, want 0", got)
+	}
+
+	// (b) Compound AND predicate: tenant == "tenant-0" AND seq in [1000, 3000).
+	compoundFilter := &HybridScalarFilter{
+		And: []HybridScalarFilter{
+			{IndexName: "idx_tenant", Value: "tenant-0"},
+			*rangeFilter,
+		},
+	}
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	compoundResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      compoundFilter,
+	})
+	if err != nil {
+		t.Fatalf("remote compound AND DeclaredScalarFilter search: %v", err)
+	}
+	if len(compoundResp.Results) != topK {
+		t.Fatalf("compound AND DeclaredScalarFilter len=%d want %d", len(compoundResp.Results), topK)
+	}
+	for _, r := range compoundResp.Results {
+		if _, ok := compoundAllowed[string(r.ID)]; !ok {
+			t.Fatalf("compound AND DeclaredScalarFilter returned non-matching docID %q", r.ID)
+		}
+	}
+	if recall := computeRemoteHNSWRecallAtK(compoundResp.Results, localCompoundGT, topK); recall < 0.90 {
+		t.Fatalf("compound AND DeclaredScalarFilter Recall@%d=%.3f < 0.90", topK, recall)
+	}
+	if got := fix.packTracker.docIDHashBytesRead.Load(); got != 0 {
+		t.Fatalf("compound AND DeclaredScalarFilter read %d bytes from DocumentIDHash, want 0", got)
+	}
+
+	// Warm repeat of compound AND must read 0 remote bytes.
+	fix.resetTrackers()
+	warmCompound, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      compoundFilter,
+	})
+	if err != nil {
+		t.Fatalf("warm repeat compound AND: %v", err)
+	}
+	if len(warmCompound.Results) != topK {
+		t.Fatalf("warm repeat compound AND len=%d want %d", len(warmCompound.Results), topK)
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("warm repeat compound AND read %d remote bytes, want 0", got)
+	}
+
+	// (c) Impossible range (lower > upper) returns 0 results with 0 extra reads.
+	fix.resetTrackers()
+	emptyResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter: &HybridScalarFilter{
+			IndexName: "idx_seq",
+			Range: &IndexRangeOptions{
+				Lower: IndexRangeBound{Value: int64(3000), Inclusive: false},
+				Upper: IndexRangeBound{Value: int64(1000), Inclusive: false},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("impossible range DeclaredScalarFilter: %v", err)
+	}
+	if len(emptyResp.Results) != 0 {
+		t.Fatalf("impossible range len=%d want 0", len(emptyResp.Results))
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("impossible range read %d remote bytes, want 0", got)
 	}
 }
