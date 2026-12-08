@@ -696,25 +696,6 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 			}
 		}
 	}
-	if strings.HasPrefix(path, "data.") {
-		if layout, err := collections.ResolveTypedStorageLayout(c.meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
-			suffix := path[len("data."):]
-			hasDataCol := false
-			matchesDeclared := false
-			for _, f := range layout.Fields {
-				if f.Name == "data" || f.Path == "data" || strings.HasPrefix(f.Name, "data.") || strings.HasPrefix(f.Path, "data.") {
-					hasDataCol = true
-					break
-				}
-				if f.Path == suffix || f.Name == suffix {
-					matchesDeclared = true
-				}
-			}
-			if !hasDataCol && matchesDeclared {
-				return suffix
-			}
-		}
-	}
 	return path
 }
 

@@ -1947,11 +1947,13 @@ func exprOnlyUsesSpanPair(e *Expr, minName, maxName string) bool {
 		return true
 	}
 	switch e.Kind {
+	case ExprLiteral:
+		return true
 	case ExprFieldRef:
 		return e.Path != minName && e.Path != maxName
 	case ExprBinary:
 		return exprOnlyUsesSpanPair(e.Left, minName, maxName) && exprOnlyUsesSpanPair(e.Right, minName, maxName)
-	case ExprUnary, ExprInList, ExprLike:
+	case ExprUnary, ExprInList, ExprLike, ExprRegex:
 		return exprOnlyUsesSpanPair(e.Child, minName, maxName)
 	case ExprFunc:
 		for _, a := range e.Args {
@@ -1961,7 +1963,9 @@ func exprOnlyUsesSpanPair(e *Expr, minName, maxName string) bool {
 		}
 		return true
 	default:
-		return true
+		// Fail closed on any other expression kind so MIN/MAX references cannot
+		// bypass the span-only check.
+		return false
 	}
 }
 

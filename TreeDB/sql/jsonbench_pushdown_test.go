@@ -255,7 +255,7 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				}
 
 				queries := []string{
-					`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky GROUP BY event ORDER BY count DESC`,
+					`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`,
 					`SELECT COALESCE("commit.collection", '') AS event, COUNT(*) AS count FROM bluesky GROUP BY COALESCE("commit.collection", '') ORDER BY count DESC`,
 				}
 				for _, q := range queries {
@@ -309,7 +309,7 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				}
 
 				queries := []string{
-					`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count, uniqExact(COALESCE(data.did, '')) AS users FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' GROUP BY event ORDER BY count DESC`,
+					`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count, uniqExact(COALESCE(data.did, '')) AS users FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' GROUP BY event ORDER BY count DESC`,
 					`SELECT COALESCE("commit.collection", '') AS event, COUNT(*) AS count, COUNT(DISTINCT COALESCE(did, '')) AS users FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' GROUP BY COALESCE("commit.collection", '') ORDER BY count DESC`,
 				}
 				for _, q := range queries {
@@ -371,7 +371,7 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				})
 
 				queries := []string{
-					`SELECT data.commit.collection AS event, toHour(fromUnixTimestamp64Micro(data.time_us)) AS hour_of_day, count() AS count FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection IN ['app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like'] GROUP BY event, hour_of_day ORDER BY hour_of_day, event`,
+					`SELECT data.commit.collection AS event, toHour(fromUnixTimestamp64Micro(data.time_us)) AS hour_of_day, count() AS count FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection IN ['app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like'] GROUP BY event, hour_of_day ORDER BY hour_of_day, event`,
 					`SELECT "commit.collection" AS event, EXTRACT(HOUR FROM fromUnixTimestamp64Micro(time_us)) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
 					`SELECT "commit.collection" AS event, (FLOOR(time_us / 3600000000) % 24) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
 					`SELECT "commit.collection" AS event, (intDiv(time_us, 3600000000) % 24) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
@@ -425,7 +425,7 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				}
 
 				queries := []string{
-					`SELECT data.did::String AS user_id, min(fromUnixTimestamp64Micro(data.time_us)) AS first_post_ts FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY first_post_ts ASC LIMIT 3`,
+					`SELECT data.did::String AS user_id, min(fromUnixTimestamp64Micro(data.time_us)) AS first_post_ts FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY first_post_ts ASC LIMIT 3`,
 					`SELECT COALESCE(did, '') AS user_id, MIN(time_us) AS first_post_ts FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' GROUP BY COALESCE(did, '') ORDER BY first_post_ts ASC LIMIT 3`,
 				}
 				for _, q := range queries {
@@ -487,11 +487,11 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 						want: wantUS,
 					},
 					{
-						sql:  `SELECT data.did::String AS user_id, date_diff('microseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
+						sql:  `SELECT data.did::String AS user_id, date_diff('microseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
 						want: wantUS,
 					},
 					{
-						sql:  `SELECT data.did::String AS user_id, date_diff('milliseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
+						sql:  `SELECT data.did::String AS user_id, date_diff('milliseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
 						want: wantMS,
 					},
 				} {
@@ -535,9 +535,9 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				want := physRes.Groups[0].Int64
 
 				queries := []string{
-					`SELECT SUM((intDiv(data.time_us, 1000000) % 86400) * (intDiv(data.time_us, 1000000) % 86400)) AS sum_sq FROM bluesky`,
+					`SELECT SUM((intDiv(data.time_us, 1000000) % 86400) * (intDiv(data.time_us, 1000000) % 86400)) AS sum_sq FROM bluesky AS data`,
 					`SELECT SUM((FLOOR(time_us / 1000000) % 86400) * (FLOOR(time_us / 1000000) % 86400)) AS sum_sq FROM bluesky`,
-					`SELECT SUM(POWER(toUnixTimestamp(fromUnixTimestamp64Micro(data.time_us)) % 86400, 2)) AS sum_sq FROM bluesky`,
+					`SELECT SUM(POWER(toUnixTimestamp(fromUnixTimestamp64Micro(data.time_us)) % 86400, 2)) AS sum_sq FROM bluesky AS data`,
 				}
 				for _, q := range queries {
 					assertSQLUsesColumnSidecar(t, db, col, mgr, q)
