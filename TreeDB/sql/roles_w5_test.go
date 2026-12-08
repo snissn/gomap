@@ -20,13 +20,6 @@ func w5RoleErr(t *testing.T, db *stdsql.DB, q, wantCode, wantMsg string) {
 	}
 }
 
-func w5Exec(t *testing.T, db *stdsql.DB, q string) {
-	t.Helper()
-	if _, err := db.Exec(q); err != nil {
-		t.Fatalf("%s: %v", q, err)
-	}
-}
-
 func TestRolesW5_CreateAlterDrop(t *testing.T) {
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()
