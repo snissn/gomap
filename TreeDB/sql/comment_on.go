@@ -211,11 +211,11 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 				return err
 			}
 			meta := col.Meta()
-			if meta.Options.RowSchema != nil || len(meta.Options.DeclaredColumns) > 0 {
+			if meta.Options.RowSchema != nil || (meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0) {
 				cols := catalogColumnsForMeta(meta)
 				found := false
 				for _, c := range cols {
-					if c.Name == name {
+					if c.name == name {
 						found = true
 						break
 					}
@@ -237,7 +237,7 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			if len(vCols) > 0 {
 				found := false
 				for _, c := range vCols {
-					if c.Name == name {
+					if c.name == name {
 						found = true
 						break
 					}
