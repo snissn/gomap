@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"slices"
@@ -13,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 type countingReaderAt struct {
@@ -1148,12 +1149,12 @@ func TestTextV3ZSTDCorruptFailClosed(t *testing.T) {
 	footerLen := int(binary.LittleEndian.Uint32(noPosBytes[trailerOff+8 : trailerOff+12]))
 	binary.LittleEndian.PutUint32(noPosBytes[8:12], textV3FlagZSTDPositions)
 	binary.LittleEndian.PutUint32(noPosBytes[footerOff+4:footerOff+8], textV3FlagZSTDPositions)
-	fCRC := crc32.Checksum(noPosBytes[footerOff:footerOff+footerLen], textV3CRC32)
+	fCRC := crc.ChecksumCastagnoli(noPosBytes[footerOff : footerOff+footerLen])
 	binary.LittleEndian.PutUint32(noPosBytes[trailerOff+12:trailerOff+16], fCRC)
 	var crcIn [20]byte
 	copy(crcIn[0:16], noPosBytes[trailerOff:trailerOff+16])
 	copy(crcIn[16:20], noPosBytes[trailerOff+20:trailerOff+24])
-	tCRC := crc32.Checksum(crcIn[:], textV3CRC32)
+	tCRC := crc.ChecksumCastagnoli(crcIn[:])
 	binary.LittleEndian.PutUint32(noPosBytes[trailerOff+16:trailerOff+20], tCRC)
 	if _, err := OpenTextV3Reader(bytes.NewReader(noPosBytes), int64(len(noPosBytes))); !errors.Is(err, ErrTextV3Corrupt) {
 		t.Fatalf("OpenTextV3Reader(zstdPositions without hasPositions) err=%v want ErrTextV3Corrupt", err)

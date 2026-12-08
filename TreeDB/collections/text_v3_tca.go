@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"slices"
 	"sort"
@@ -14,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/snissn/compress/zstd"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 const (
@@ -40,7 +40,6 @@ const (
 
 var (
 	textV3Magic = [4]byte{'T', '3', 'I', 'X'}
-	textV3CRC32 = crc32.MakeTable(crc32.Castagnoli)
 
 	// ErrTextV3Corrupt reports that a text-v3 columnar inverted-index asset failed
 	// magic, version, bounds, or checksum validation.
@@ -632,7 +631,7 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if uint64(len(footerBuf)) > uint64(^uint32(0)) {
 		return int64(written), errors.New("collections: text-v3 footer exceeds 4GiB")
 	}
-	footerCRC := crc32.Checksum(footerBuf, textV3CRC32)
+	footerCRC := crc.ChecksumCastagnoli(footerBuf)
 	if err := writeBytes(footerBuf); err != nil {
 		return int64(written), err
 	}
@@ -647,7 +646,7 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	var crcInput [20]byte
 	copy(crcInput[0:16], trailer[0:16])
 	copy(crcInput[16:20], trailer[20:24])
-	trailerCRC := crc32.Checksum(crcInput[:], textV3CRC32)
+	trailerCRC := crc.ChecksumCastagnoli(crcInput[:])
 	binary.LittleEndian.PutUint32(trailer[16:20], trailerCRC)
 	if err := writeBytes(trailer[:]); err != nil {
 		return int64(written), err
@@ -749,7 +748,7 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 	copy(crcInput[0:16], trailer[0:16])
 	copy(crcInput[16:20], trailer[20:24])
 	wantTrailerCRC := binary.LittleEndian.Uint32(trailer[16:20])
-	if got := crc32.Checksum(crcInput[:], textV3CRC32); got != wantTrailerCRC {
+	if got := crc.ChecksumCastagnoli(crcInput[:]); got != wantTrailerCRC {
 		return nil, fmt.Errorf("%w: trailer CRC32C mismatch (got 0x%08x want 0x%08x)", ErrTextV3Corrupt, got, wantTrailerCRC)
 	}
 
@@ -773,7 +772,7 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 			return nil, fmt.Errorf("%w: read footer: %v", ErrTextV3Corrupt, err)
 		}
 	}
-	if got := crc32.Checksum(footerBuf, textV3CRC32); got != wantFooterCRC {
+	if got := crc.ChecksumCastagnoli(footerBuf); got != wantFooterCRC {
 		return nil, fmt.Errorf("%w: footer CRC32C mismatch (got 0x%08x want 0x%08x)", ErrTextV3Corrupt, got, wantFooterCRC)
 	}
 
