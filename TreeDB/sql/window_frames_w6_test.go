@@ -208,6 +208,71 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 			t.Fatalf("ts row %d: got %d, want %d", i, gotTS[i], wantTS[i])
 		}
 	}
+
+	// Fractional-second timestamps must sort and search chronologically ('.' < 'Z' lexicographically).
+	winFrameExec(t, db, `CREATE TABLE wf_ts_frac (id INT PRIMARY KEY, ts TIMESTAMP, v INT)`)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	winFrameExec(t, db, `INSERT INTO wf_ts_frac (id, ts, v) VALUES (1, ?, 10)`, t0)
+	winFrameExec(t, db, `INSERT INTO wf_ts_frac (id, ts, v) VALUES (2, ?, 20)`, t0.Add(500*time.Millisecond))
+	winFrameExec(t, db, `INSERT INTO wf_ts_frac (id, ts, v) VALUES (3, ?, 30)`, t0.Add(1000*time.Millisecond))
+
+	fracRows, err := db.Query(`
+		SELECT id, SUM(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '600 milliseconds' PRECEDING AND INTERVAL '600 milliseconds' FOLLOWING)
+		FROM wf_ts_frac ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query fractional ts range: %v", err)
+	}
+	defer func() { _ = fracRows.Close() }()
+	wantFrac := []int64{30, 60, 50}
+	var gotFrac []int64
+	for fracRows.Next() {
+		var id, s int64
+		if err := fracRows.Scan(&id, &s); err != nil {
+			t.Fatalf("scan frac: %v", err)
+		}
+		gotFrac = append(gotFrac, s)
+	}
+	if len(gotFrac) != len(wantFrac) {
+		t.Fatalf("frac rows: got %v, want %v", gotFrac, wantFrac)
+	}
+	for i := range wantFrac {
+		if gotFrac[i] != wantFrac[i] {
+			t.Fatalf("frac row %d: got %d, want %d", i, gotFrac[i], wantFrac[i])
+		}
+	}
+
+	// Calendar month-end clamping: 2026-03-31 - 1 month == 2026-02-28 (not 2026-03-03).
+	winFrameExec(t, db, `CREATE TABLE wf_ts_month (id INT PRIMARY KEY, ts TIMESTAMP, v INT)`)
+	winFrameExec(t, db, `INSERT INTO wf_ts_month (id, ts, v) VALUES (1, ?, 10)`, time.Date(2026, 2, 28, 0, 0, 0, 0, time.UTC))
+	winFrameExec(t, db, `INSERT INTO wf_ts_month (id, ts, v) VALUES (2, ?, 20)`, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	winFrameExec(t, db, `INSERT INTO wf_ts_month (id, ts, v) VALUES (3, ?, 30)`, time.Date(2026, 3, 31, 0, 0, 0, 0, time.UTC))
+
+	monthRows, err := db.Query(`
+		SELECT id, SUM(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW)
+		FROM wf_ts_month ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query month clamping range: %v", err)
+	}
+	defer func() { _ = monthRows.Close() }()
+	wantMonth := []int64{10, 30, 60}
+	var gotMonth []int64
+	for monthRows.Next() {
+		var id, s int64
+		if err := monthRows.Scan(&id, &s); err != nil {
+			t.Fatalf("scan month: %v", err)
+		}
+		gotMonth = append(gotMonth, s)
+	}
+	if len(gotMonth) != len(wantMonth) {
+		t.Fatalf("month rows: got %v, want %v", gotMonth, wantMonth)
+	}
+	for i := range wantMonth {
+		if gotMonth[i] != wantMonth[i] {
+			t.Fatalf("month row %d: got %d, want %d", i, gotMonth[i], wantMonth[i])
+		}
+	}
 }
 
 func TestWindowFramesW6_GroupsMode(t *testing.T) {

@@ -477,6 +477,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	// Validate and precompile explicit window frame bounds (even on empty input).
 	frame := over.Frame
 	var startOffsetCE, endOffsetCE *compiledMemExpr
+	hasRangeOff := false
 	if frame != nil {
 		if frame.Exclude != FrameExcludeNoOthers {
 			return nil, fmt.Errorf("%w: window frame exclusion is not supported", ErrUnsupportedSQL)
@@ -484,7 +485,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		if frame.Mode == FrameModeGroups && len(over.OrderBy) == 0 {
 			return nil, fmt.Errorf("%w: GROUPS mode requires an ORDER BY clause", ErrSyntax)
 		}
-		hasRangeOff := frame.Mode == FrameModeRange &&
+		hasRangeOff = frame.Mode == FrameModeRange &&
 			(frame.Start.Kind == FrameBoundOffsetPreceding || frame.Start.Kind == FrameBoundOffsetFollowing ||
 				frame.End.Kind == FrameBoundOffsetPreceding || frame.End.Kind == FrameBoundOffsetFollowing)
 		if hasRangeOff {
@@ -624,22 +625,78 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	}
 
 	for _, part := range partitions {
-		if hasOrder && len(part) > 1 {
-			sort.SliceStable(part, func(i, j int) bool {
-				ki := orderKeys[part[i]]
-				kj := orderKeys[part[j]]
-				for k, ob := range over.OrderBy {
-					nullsLast := ob.NullsLast
-					if !ob.HasNullsOrder {
-						nullsLast = !ob.Desc
-					}
-					cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast)
-					if cmp != 0 {
-						return cmp < 0
-					}
+		// When RANGE has an offset over string-encoded timestamps, parse once and
+		// sort/group/search chronologically so fractional seconds and timezones
+		// match the binary search comparator.
+		var partTS map[int]time.Time
+		if hasOrder && hasRangeOff && len(over.OrderBy) == 1 {
+			allTS := true
+			hasAnyNonNull := false
+			cand := make(map[int]time.Time, len(part))
+			for _, rowIdx := range part {
+				kv := orderKeys[rowIdx][0]
+				if kv.IsNullOrMissing() {
+					continue
 				}
-				return false
-			})
+				hasAnyNonNull = true
+				if kv.Kind != query.KindString {
+					allTS = false
+					break
+				}
+				t, ok := parseWindowTimestamp(kv.AsString())
+				if !ok {
+					allTS = false
+					break
+				}
+				cand[rowIdx] = t
+			}
+			if allTS && hasAnyNonNull {
+				partTS = cand
+			}
+		}
+
+		if hasOrder && len(part) > 1 {
+			if partTS != nil {
+				ob := over.OrderBy[0]
+				nullsLast := ob.NullsLast
+				if !ob.HasNullsOrder {
+					nullsLast = !ob.Desc
+				}
+				sort.SliceStable(part, func(i, j int) bool {
+					ti, oki := partTS[part[i]]
+					tj, okj := partTS[part[j]]
+					if !oki && !okj {
+						return false
+					}
+					if !oki {
+						return !nullsLast
+					}
+					if !okj {
+						return nullsLast
+					}
+					c := ti.Compare(tj)
+					if ob.Desc {
+						c = -c
+					}
+					return c < 0
+				})
+			} else {
+				sort.SliceStable(part, func(i, j int) bool {
+					ki := orderKeys[part[i]]
+					kj := orderKeys[part[j]]
+					for k, ob := range over.OrderBy {
+						nullsLast := ob.NullsLast
+						if !ob.HasNullsOrder {
+							nullsLast = !ob.Desc
+						}
+						cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast)
+						if cmp != 0 {
+							return cmp < 0
+						}
+					}
+					return false
+				})
+			}
 		}
 
 		// Compute peer groups [start, end) within this partition.
@@ -651,7 +708,16 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 			start := 0
 			for start < len(part) {
 				end := start + 1
-				for end < len(part) && valueTuplesEqual(orderKeys[part[start]], orderKeys[part[end]]) {
+				for end < len(part) {
+					if partTS != nil {
+						ts, oks := partTS[part[start]]
+						te, oke := partTS[part[end]]
+						if oks != oke || (oks && !ts.Equal(te)) {
+							break
+						}
+					} else if !valueTuplesEqual(orderKeys[part[start]], orderKeys[part[end]]) {
+						break
+					}
 					end++
 				}
 				peers = append(peers, windowPeerGroup{start: start, end: end})
@@ -740,7 +806,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				}
 			} else {
 				for pos, rowIdx := range part {
-					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
 						return nil, err
 					}
@@ -762,7 +828,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				}
 			} else {
 				for pos, rowIdx := range part {
-					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
 						return nil, err
 					}
@@ -804,7 +870,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				if frame == nil {
 					fStart, fEnd = 0, peers[peerOf[pos]].end
 				} else {
-					fStart, fEnd, err = evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err = evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
 						return nil, err
 					}
@@ -865,7 +931,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				}
 			} else {
 				for pos, rowIdx := range part {
-					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
 					if err != nil {
 						return nil, err
 					}
@@ -1038,6 +1104,7 @@ func evalWindowFrameBounds(
 	peers []windowPeerGroup,
 	peerOf []int,
 	orderKeys [][]query.Value,
+	partTS map[int]time.Time,
 	over *WindowSpec,
 	nonNullStart, nonNullEnd int,
 	tbl *memTable,
@@ -1063,10 +1130,10 @@ func evalWindowFrameBounds(
 			return 0, 0, err
 		}
 	case FrameModeRange:
-		if fStart, err = evalRangeFrameBound(frame.Start, false, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE); err != nil {
+		if fStart, err = evalRangeFrameBound(frame.Start, false, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, startOffsetCE); err != nil {
 			return 0, 0, err
 		}
-		if fEnd, err = evalRangeFrameBound(frame.End, true, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, endOffsetCE); err != nil {
+		if fEnd, err = evalRangeFrameBound(frame.End, true, pos, part, peers, peerOf, orderKeys, partTS, over, nonNullStart, nonNullEnd, tbl, endOffsetCE); err != nil {
 			return 0, 0, err
 		}
 	default:
@@ -1207,6 +1274,7 @@ func evalRangeFrameBound(
 	peers []windowPeerGroup,
 	peerOf []int,
 	orderKeys [][]query.Value,
+	partTS map[int]time.Time,
 	over *WindowSpec,
 	nonNullStart, nonNullEnd int,
 	tbl *memTable,
@@ -1275,33 +1343,28 @@ func evalRangeFrameBound(
 		isFollowing := bound.Kind == FrameBoundOffsetFollowing
 		add := isFollowing != desc
 
-		// Handle RFC3339/SQL timestamp strings with interval offsets.
-		if curVal.Kind == query.KindString && ov.Kind == query.KindString {
-			if curT, ok := parseWindowTimestamp(curVal.AsString()); ok {
-				var targetT time.Time
-				if add {
-					targetT = curT.AddDate(ivYears, ivMonths, 0).Add(time.Duration(ivMillis) * time.Millisecond)
-				} else {
-					targetT = curT.AddDate(-ivYears, -ivMonths, 0).Add(-time.Duration(ivMillis) * time.Millisecond)
-				}
-				span := nonNullEnd - nonNullStart
-				idx := sort.Search(span, func(j int) bool {
-					kVal := orderKeys[part[nonNullStart+j]][0]
-					kt, ok := parseWindowTimestamp(kVal.AsString())
-					var c int
-					if ok {
-						c = kt.Compare(targetT)
-					}
-					if desc {
-						c = -c
-					}
-					if isEnd {
-						return c > 0
-					}
-					return c >= 0
-				})
-				return nonNullStart + idx, nil
+		// Handle RFC3339/SQL timestamp strings with interval offsets using the
+		// same chronological ordering that sorted part.
+		if partTS != nil && curVal.Kind == query.KindString && ov.Kind == query.KindString {
+			curT := partTS[part[pos]]
+			var targetT time.Time
+			if add {
+				targetT = addClampedMonths(curT, ivYears, ivMonths).Add(time.Duration(ivMillis) * time.Millisecond)
+			} else {
+				targetT = addClampedMonths(curT, -ivYears, -ivMonths).Add(-time.Duration(ivMillis) * time.Millisecond)
 			}
+			span := nonNullEnd - nonNullStart
+			idx := sort.Search(span, func(j int) bool {
+				c := partTS[part[nonNullStart+j]].Compare(targetT)
+				if desc {
+					c = -c
+				}
+				if isEnd {
+					return c > 0
+				}
+				return c >= 0
+			})
+			return nonNullStart + idx, nil
 		}
 
 		targetVal, infDir, err := addSubRangeOffset(curVal, ov, add, ivYears, ivMonths, ivMillis)
@@ -1358,9 +1421,9 @@ func addSubRangeOffset(curVal, ov query.Value, add bool, ivYears, ivMonths int, 
 		}
 		t := time.UnixMilli(curVal.I64).UTC()
 		if add {
-			return query.DateTimeValue(t.AddDate(ivYears, ivMonths, 0).UnixMilli() + ivMillis), 0, nil
+			return query.DateTimeValue(addClampedMonths(t, ivYears, ivMonths).UnixMilli() + ivMillis), 0, nil
 		}
-		return query.DateTimeValue(t.AddDate(-ivYears, -ivMonths, 0).UnixMilli() - ivMillis), 0, nil
+		return query.DateTimeValue(addClampedMonths(t, -ivYears, -ivMonths).UnixMilli() - ivMillis), 0, nil
 	}
 	if curVal.Kind == query.KindInt64 && ov.Kind == query.KindInt64 {
 		if add {
@@ -1535,4 +1598,23 @@ func parseWindowTimestamp(s string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// addClampedMonths adds years and months using SQL/PostgreSQL calendar clamping
+// (e.g. 2026-03-31 - 1 month -> 2026-02-28 instead of Go's 2026-03-03).
+func addClampedMonths(t time.Time, years, months int) time.Time {
+	totalMonths := t.Year()*12 + int(t.Month()-1) + years*12 + months
+	targetYear := totalMonths / 12
+	rem := totalMonths % 12
+	if rem < 0 {
+		rem += 12
+		targetYear--
+	}
+	targetMonth := time.Month(rem + 1)
+	maxDay := time.Date(targetYear, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	day := t.Day()
+	if day > maxDay {
+		day = maxDay
+	}
+	return time.Date(targetYear, targetMonth, day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 }
