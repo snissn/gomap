@@ -451,3 +451,70 @@ func TestW7Lateral_FailClosedAndBudget(t *testing.T) {
 		t.Fatalf("err = %v, want ErrMemoryLimitExceeded", err)
 	}
 }
+
+func TestW7Lateral_CodexRegressions(t *testing.T) {
+	db := w7LateralOpenDB(t)
+	w7LateralExec(t, db,
+		`CREATE TABLE lat_ra (id BIGINT PRIMARY KEY)`,
+		`INSERT INTO lat_ra VALUES (1), (2)`,
+		`CREATE TABLE lat_rb (id BIGINT PRIMARY KEY)`,
+		`INSERT INTO lat_rb VALUES (10), (11)`,
+		`CREATE TABLE lat_rc (id BIGINT PRIMARY KEY)`,
+		`INSERT INTO lat_rc VALUES (1)`,
+		`CREATE TABLE lat_rd (ref_id BIGINT PRIMARY KEY)`,
+		`INSERT INTO lat_rd VALUES (10)`,
+	)
+
+	// 1. Intervening lexical scope shadowing in nested subqueries:
+	// (a) EXISTS references inner b.id (10), not outer a.id (1, 2).
+	w7LateralAssertRows(t, db,
+		`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (SELECT b.id AS k FROM lat_rb b WHERE a.id > 0 AND EXISTS (SELECT 1 FROM lat_rd d WHERE d.ref_id = id)) s ORDER BY a.id, s.k`,
+		[][]string{{"1", "10"}, {"2", "10"}},
+	)
+	// (b) Nested scalar subquery referencing shadowed b.id fails closed instead of silently substituting outer a.id.
+	if rows, err := db.Query(`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (SELECT (SELECT id) AS k FROM lat_rb b WHERE a.id > 0) s`); err == nil {
+		_ = rows.Close()
+		t.Fatalf("expected ErrUnsupportedSQL for nested scalar subquery referencing shadowed b.id, got nil")
+	} else if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("nested shadowed scalar subquery err = %v, want ErrUnsupportedSQL", err)
+	}
+
+	// 2. Compact equality JOIN predicate inside LATERAL.
+	w7LateralAssertRows(t, db,
+		`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (SELECT b.id AS k FROM lat_rb b JOIN lat_rc c ON c.id = a.id) s ORDER BY a.id, s.k`,
+		[][]string{{"1", "10"}, {"1", "11"}},
+	)
+
+	// 3. Substituted integer constants in GROUP BY / ORDER BY are not treated as positional ordinals.
+	w7LateralAssertRows(t, db,
+		`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (SELECT count(*) AS k FROM lat_rb GROUP BY a.id) s ORDER BY a.id`,
+		[][]string{{"1", "2"}, {"2", "2"}},
+	)
+	w7LateralAssertRows(t, db,
+		`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (SELECT b.id AS k FROM lat_rb b ORDER BY a.id, b.id) s ORDER BY a.id, s.k`,
+		[][]string{{"1", "10"}, {"1", "11"}, {"2", "10"}, {"2", "11"}},
+	)
+
+	// 4. Correlated recursive CTE term inside LATERAL.
+	w7LateralAssertRows(t, db,
+		`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r WHERE k < a.id) SELECT k FROM r) s ORDER BY a.id, s.k`,
+		[][]string{{"1", "1"}, {"2", "1"}, {"2", "2"}},
+	)
+
+	// 5. Correlated window frame bound inside LATERAL.
+	w7LateralAssertRows(t, db,
+		`SELECT a.id, s.k FROM lat_ra a CROSS JOIN LATERAL (SELECT SUM(b.id) OVER (ORDER BY b.id ROWS BETWEEN a.id PRECEDING AND CURRENT ROW) AS k FROM lat_rb b) s ORDER BY a.id, s.k`,
+		[][]string{{"1", "10"}, {"1", "21"}, {"2", "10"}, {"2", "21"}},
+	)
+
+	// 6. Empty left input with row-dependent LIMIT a.id returns 0 rows without error.
+	cols, rows := w7LateralQuery(t, db,
+		`SELECT a.id, s.k FROM (SELECT id FROM lat_ra WHERE id < 0) a CROSS JOIN LATERAL (SELECT 1 AS k LIMIT a.id) s`,
+	)
+	if !reflect.DeepEqual(cols, []string{"a.id", "s.k"}) {
+		t.Fatalf("empty left LIMIT a.id cols = %v, want [a.id s.k]", cols)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("empty left LIMIT a.id rows = %v, want empty", rows)
+	}
+}

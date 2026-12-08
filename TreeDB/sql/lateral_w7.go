@@ -401,14 +401,14 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 		}
 		return &cp
 	case *SubqueryExpr:
-		return &SubqueryExpr{Query: b.rewriteSelect(n.Query, ctes)}
+		return &SubqueryExpr{Query: b.rewriteSelect(n.Query, ctes, ia, ic)}
 	case *InSubqueryExpr:
 		cp := *n
-		cp.Child, cp.Query = rw(n.Child), b.rewriteSelect(n.Query, ctes)
+		cp.Child, cp.Query = rw(n.Child), b.rewriteSelect(n.Query, ctes, ia, ic)
 		return &cp
 	case *ExistsExpr:
 		cp := *n
-		cp.Query = b.rewriteSelect(n.Query, ctes)
+		cp.Query = b.rewriteSelect(n.Query, ctes, ia, ic)
 		return &cp
 	case *WindowExpr:
 		cp := *n
@@ -418,7 +418,13 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 		if n.Over != nil {
 			cpOver := *n.Over
 			cpOver.PartitionBy = rwSlice(n.Over.PartitionBy)
-			cpOver.OrderBy = b.rewriteOrderBy(n.Over.OrderBy, ia, ic, la, ctes)
+			cpOver.OrderBy = b.rewriteOrderBy(n.Over.OrderBy, ia, ic, la, ctes, false)
+			if n.Over.Frame != nil {
+				cpFrame := *n.Over.Frame
+				cpFrame.Start.Offset = rw(n.Over.Frame.Start.Offset)
+				cpFrame.End.Offset = rw(n.Over.Frame.End.Offset)
+				cpOver.Frame = &cpFrame
+			}
 			cp.Over = &cpOver
 		}
 		return &cp
@@ -427,13 +433,45 @@ func (b *lateralOuterBinding) rewriteExpr(e Expr, ia, ic, la map[string]bool, ct
 	}
 }
 
-func (b *lateralOuterBinding) rewriteOrderBy(items []OrderByItem, ia, ic, la map[string]bool, ctes map[string]*memTable) []OrderByItem {
+func wrapNonPositionalConst(orig, rw Expr) Expr {
+	if rw == orig || rw == nil {
+		return rw
+	}
+	if lit, ok := rw.(*LiteralExpr); ok && (lit.Val.Kind == query.KindInt64 || lit.Val.Kind == query.KindUint64) {
+		return &FuncExpr{Name: "COALESCE", Args: []Expr{lit}}
+	}
+	return rw
+}
+
+func mergeShadowMap(a, b map[string]bool) map[string]bool {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make(map[string]bool, len(a)+len(b))
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		out[k] = v
+	}
+	return out
+}
+
+func (b *lateralOuterBinding) rewriteOrderBy(items []OrderByItem, ia, ic, la map[string]bool, ctes map[string]*memTable, protectPositional bool) []OrderByItem {
 	if len(items) == 0 {
 		return items
 	}
 	out := make([]OrderByItem, len(items))
 	for i, it := range items {
-		it.Expr = b.rewriteExpr(it.Expr, ia, ic, la, ctes)
+		orig := it.Expr
+		rw := b.rewriteExpr(orig, ia, ic, la, ctes)
+		if protectPositional {
+			rw = wrapNonPositionalConst(orig, rw)
+		}
+		it.Expr = rw
 		out[i] = it
 	}
 	return out
@@ -471,7 +509,7 @@ func (b *lateralOuterBinding) rewriteTableFunc(tf *TableFunc, ia, ic map[string]
 	return &cp
 }
 
-func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[string]*memTable) *SelectStmt {
+func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[string]*memTable, shadowAliases, shadowCols map[string]bool) *SelectStmt {
 	if sub == nil || b.err != nil {
 		return sub
 	}
@@ -480,6 +518,8 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		b.err = err
 		return sub
 	}
+	effAliases := mergeShadowMap(shadowAliases, ia)
+	effCols := mergeShadowMap(shadowCols, ic)
 	cp := *sub
 	effCTEs := scopeCTEs
 	if len(sub.With) > 0 {
@@ -491,17 +531,29 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		for i, cte := range sub.With {
 			cpCTE := *cte
 			if cte.Query != nil {
-				cpCTE.Query = b.rewriteSelect(cte.Query, effCTEs)
+				cpCTE.Query = b.rewriteSelect(cte.Query, effCTEs, shadowAliases, shadowCols)
 			}
 			cp.With[i] = &cpCTE
 			advanceLocalCTESchema(effCTEs, cte, b.ec.mgr)
 		}
 	}
+	if sub.recursive != nil {
+		cpRec := *sub.recursive
+		if cpRec.term != nil {
+			termCTEs := make(map[string]*memTable, len(effCTEs)+1)
+			for k, v := range effCTEs {
+				termCTEs[k] = v
+			}
+			advanceLocalCTESchema(termCTEs, &CTEDef{Name: cpRec.name, Columns: cpRec.columns, Query: sub}, b.ec.mgr)
+			cpRec.term = b.rewriteSelect(cpRec.term, termCTEs, shadowAliases, shadowCols)
+		}
+		cp.recursive = &cpRec
+	}
 	if sub.From.Subquery != nil {
-		cp.From.Subquery = b.rewriteSelect(sub.From.Subquery, effCTEs)
+		cp.From.Subquery = b.rewriteSelect(sub.From.Subquery, effCTEs, shadowAliases, shadowCols)
 	}
 	if sub.From.TableFunc != nil {
-		cp.From.TableFunc = b.rewriteTableFunc(sub.From.TableFunc, nil, nil, effCTEs)
+		cp.From.TableFunc = b.rewriteTableFunc(sub.From.TableFunc, shadowAliases, shadowCols, effCTEs)
 	}
 	rewriteJoin := func(jc *JoinClause) *JoinClause {
 		if jc == nil {
@@ -509,17 +561,31 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		}
 		cpJ := *jc
 		if jc.Subquery != nil {
-			cpJ.Subquery = b.rewriteSelect(jc.Subquery, effCTEs)
+			if jc.Lateral {
+				cpJ.Subquery = b.rewriteSelect(jc.Subquery, effCTEs, effAliases, effCols)
+			} else {
+				cpJ.Subquery = b.rewriteSelect(jc.Subquery, effCTEs, shadowAliases, shadowCols)
+			}
 		}
 		if jc.TableFunc != nil {
 			if jc.Lateral {
-				cpJ.TableFunc = b.rewriteTableFunc(jc.TableFunc, ia, ic, effCTEs)
+				cpJ.TableFunc = b.rewriteTableFunc(jc.TableFunc, effAliases, effCols, effCTEs)
 			} else {
-				cpJ.TableFunc = b.rewriteTableFunc(jc.TableFunc, nil, nil, effCTEs)
+				cpJ.TableFunc = b.rewriteTableFunc(jc.TableFunc, shadowAliases, shadowCols, effCTEs)
 			}
 		}
 		if jc.OnExpr != nil {
-			cpJ.OnExpr = b.rewriteExpr(jc.OnExpr, ia, ic, nil, effCTEs)
+			cpJ.OnExpr = b.rewriteExpr(jc.OnExpr, effAliases, effCols, nil, effCTEs)
+		} else if !jc.IsCross && jc.LeftField != "" && jc.RightField != "" {
+			lIdent := &IdentExpr{Parts: strings.Split(jc.LeftField, ".")}
+			rIdent := &IdentExpr{Parts: strings.Split(jc.RightField, ".")}
+			rwL := b.rewriteExpr(lIdent, effAliases, effCols, nil, effCTEs)
+			rwR := b.rewriteExpr(rIdent, effAliases, effCols, nil, effCTEs)
+			if rwL != lIdent || rwR != rIdent {
+				cpJ.OnExpr = &BinaryExpr{Op: query.OpEq, Left: rwL, Right: rwR}
+				cpJ.LeftField = ""
+				cpJ.RightField = ""
+			}
 		}
 		return &cpJ
 	}
@@ -535,7 +601,7 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		for i, row := range sub.Values {
 			cpRow := make([]Expr, len(row))
 			for j, ex := range row {
-				cpRow[j] = b.rewriteExpr(ex, nil, nil, nil, effCTEs)
+				cpRow[j] = b.rewriteExpr(ex, shadowAliases, shadowCols, nil, effCTEs)
 			}
 			cp.Values[i] = cpRow
 		}
@@ -544,7 +610,7 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 		cp.Select = make([]SelectItem, len(sub.Select))
 		for i, item := range sub.Select {
 			if !item.Star && item.Expr != nil {
-				rw := b.rewriteExpr(item.Expr, ia, ic, nil, effCTEs)
+				rw := b.rewriteExpr(item.Expr, effAliases, effCols, nil, effCTEs)
 				if item.Alias == "" && rw != item.Expr {
 					if id, ok := item.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 						item.Alias = id.Parts[len(id.Parts)-1]
@@ -555,18 +621,19 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 			cp.Select[i] = item
 		}
 	}
-	cp.Where = b.rewriteExpr(sub.Where, ia, ic, nil, effCTEs)
+	cp.Where = b.rewriteExpr(sub.Where, effAliases, effCols, nil, effCTEs)
 	allAliases, unambigAliases, _ := collectSelectAliases(sub)
 	if len(sub.GroupBy) > 0 {
 		cp.GroupBy = make([]Expr, len(sub.GroupBy))
 		for i, ge := range sub.GroupBy {
-			cp.GroupBy[i] = b.rewriteExpr(ge, ia, ic, unambigAliases, effCTEs)
+			rw := b.rewriteExpr(ge, effAliases, effCols, unambigAliases, effCTEs)
+			cp.GroupBy[i] = wrapNonPositionalConst(ge, rw)
 		}
 	}
-	cp.Having = b.rewriteExpr(sub.Having, ia, ic, unambigAliases, effCTEs)
-	cp.OrderBy = b.rewriteOrderBy(sub.OrderBy, ia, ic, allAliases, effCTEs)
-	cp.Limit = b.rewriteExpr(sub.Limit, ia, ic, nil, effCTEs)
-	cp.Offset = b.rewriteExpr(sub.Offset, ia, ic, nil, effCTEs)
+	cp.Having = b.rewriteExpr(sub.Having, effAliases, effCols, unambigAliases, effCTEs)
+	cp.OrderBy = b.rewriteOrderBy(sub.OrderBy, effAliases, effCols, allAliases, effCTEs, true)
+	cp.Limit = b.rewriteExpr(sub.Limit, effAliases, effCols, nil, effCTEs)
+	cp.Offset = b.rewriteExpr(sub.Offset, effAliases, effCols, nil, effCTEs)
 	return &cp
 }
 
@@ -639,6 +706,61 @@ func buildLateralJoinedSchema(left *memTable, leftAlias, leftTable string, right
 	}
 }
 
+func (ec *extendedExecCtx) inferEmptyLateralSubquerySchema(
+	sub *SelectStmt,
+	rightAlias string,
+	colAliases []string,
+	left *memTable,
+	leftScope *outerScope,
+	outer *outerScope,
+) (*memTable, error) {
+	if len(sub.Values) > 0 {
+		cols := make([]string, len(sub.Values[0]))
+		for i := range cols {
+			cols[i] = fmt.Sprintf("column%d", i+1)
+		}
+		tbl := newMemTable(cols)
+		if len(colAliases) > 0 {
+			var err error
+			if tbl, err = renameMemTableColumns(tbl, rightAlias, colAliases); err != nil {
+				return nil, err
+			}
+		}
+		return tbl.cloneWithAlias(rightAlias, ""), nil
+	}
+	if cols, ok := collectOrderedSelectOutputColumnsSeen(sub, ec.mgr, ec.ctes, nil); ok {
+		tbl := newMemTable(cols)
+		if len(colAliases) > 0 {
+			var err error
+			if tbl, err = renameMemTableColumns(tbl, rightAlias, colAliases); err != nil {
+				return nil, err
+			}
+		}
+		return tbl.cloneWithAlias(rightAlias, ""), nil
+	}
+	binding := &lateralOuterBinding{ec: ec, left: left, row: nil, scope: leftScope}
+	rewritten := binding.rewriteSelect(sub, ec.ctes, nil, nil)
+	if binding.err != nil {
+		return nil, binding.err
+	}
+	cp := *rewritten
+	cp.Where = &LiteralExpr{Val: query.BoolValue(false)}
+	cp.Having = nil
+	cp.Limit = &LiteralExpr{Val: query.Int64Value(0)}
+	cp.Offset = nil
+	subTbl, err := ec.evalSelect(&cp, outer)
+	if err != nil {
+		return nil, err
+	}
+	subTbl = normalizeDerivedMemTable(subTbl, &cp)
+	if len(colAliases) > 0 {
+		if subTbl, err = renameMemTableColumns(subTbl, rightAlias, colAliases); err != nil {
+			return nil, err
+		}
+	}
+	return subTbl.cloneWithAlias(rightAlias, ""), nil
+}
+
 // execLateralJoin executes a correlated LATERAL join (CROSS, INNER, or LEFT)
 // by evaluating j's subquery or table function once per left row.
 func (ec *extendedExecCtx) execLateralJoin(
@@ -662,7 +784,7 @@ func (ec *extendedExecCtx) execLateralJoin(
 			}
 			return ec.evalTableFunc(tf, j.Alias, j.ColumnAliases, outer)
 		}
-		sub := binding.rewriteSelect(j.Subquery, ec.ctes)
+		sub := binding.rewriteSelect(j.Subquery, ec.ctes, nil, nil)
 		if binding.err != nil {
 			return nil, binding.err
 		}
@@ -694,7 +816,7 @@ func (ec *extendedExecCtx) execLateralJoin(
 			rightSchema = newMemTable(cols).cloneWithAlias(rightAlias, "")
 		} else {
 			var err error
-			rightSchema, err = evalRight(nil)
+			rightSchema, err = ec.inferEmptyLateralSubquerySchema(j.Subquery, rightAlias, j.ColumnAliases, left, leftScope, outer)
 			if err != nil {
 				return nil, 0, err
 			}
