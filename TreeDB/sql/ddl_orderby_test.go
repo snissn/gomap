@@ -274,3 +274,78 @@ func TestOrderBy_ShowCreateTableWithSearchPath(t *testing.T) {
 		t.Fatalf("SHOW CREATE TABLE events = (%q, %q), want ORDER BY (tenant_id, ts)", tbl, ddl)
 	}
 }
+
+func TestOrderBy_ShowCreateTableInTransaction(t *testing.T) {
+	mgr, closeMgr := openNativeSQLTestManager(t)
+	defer closeMgr()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`CREATE TABLE tx_events (id BIGINT PRIMARY KEY, tenant BIGINT NOT NULL, ts BIGINT NOT NULL) ENGINE = row ORDER BY (tenant, ts)`); err != nil {
+		t.Fatalf("tx CREATE TABLE: %v", err)
+	}
+	var tbl, ddl string
+	if err := tx.QueryRow(`SHOW CREATE TABLE tx_events`).Scan(&tbl, &ddl); err != nil {
+		t.Fatalf("tx SHOW CREATE TABLE before commit: %v", err)
+	}
+	if tbl != "tx_events" || !strings.Contains(ddl, "ORDER BY (tenant, ts)") {
+		t.Fatalf("tx SHOW CREATE TABLE = (%q, %q), want ORDER BY (tenant, ts)", tbl, ddl)
+	}
+	if _, err := tx.Exec(`DROP TABLE tx_events`); err != nil {
+		t.Fatalf("tx DROP TABLE: %v", err)
+	}
+	if err := tx.QueryRow(`SHOW CREATE TABLE tx_events`).Scan(&tbl, &ddl); err == nil {
+		t.Fatalf("expected error for SHOW CREATE TABLE after staged DROP, got (%q, %q)", tbl, ddl)
+	}
+}
+
+func TestOrderBy_ShowCreateTableQuotedIdentifiersRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	_, db, closeFn := orderbyOpenDB(t, dir, true)
+	defer closeFn()
+
+	if _, err := db.Exec(`CREATE TABLE "odd table" ("odd col" BIGINT NOT NULL, "select" TEXT) ENGINE = row ORDER BY ("odd col", "select")`); err != nil {
+		t.Fatalf("CREATE TABLE quoted: %v", err)
+	}
+	var tbl, ddl string
+	if err := db.QueryRow(`SHOW CREATE TABLE "odd table"`).Scan(&tbl, &ddl); err != nil {
+		t.Fatalf("SHOW CREATE TABLE quoted: %v", err)
+	}
+	if tbl != "odd table" {
+		t.Fatalf("table = %q, want %q", tbl, "odd table")
+	}
+	stmt, err := tdbsql.Parse(ddl)
+	if err != nil {
+		t.Fatalf("Parse(SHOW CREATE TABLE output %q) failed: %v", ddl, err)
+	}
+	ct, ok := stmt.(*tdbsql.CreateTableStmt)
+	if !ok {
+		t.Fatalf("parsed stmt type = %T, want *CreateTableStmt", stmt)
+	}
+	if ct.Name != "odd table" || !slices.Equal(ct.OrderBy, []string{"odd col", "select"}) {
+		t.Fatalf("round-trip parsed CreateTableStmt = name:%q orderBy:%v", ct.Name, ct.OrderBy)
+	}
+}
+
+func TestOrderBy_ShowCreateTableHybridVectorDims(t *testing.T) {
+	dir := t.TempDir()
+	_, db, closeFn := orderbyOpenDB(t, dir, true)
+	defer closeFn()
+
+	if _, err := db.Exec(`CREATE TABLE hybrid_vecs (id BIGINT PRIMARY KEY, vec VECTOR(3) NOT NULL) ENGINE = hybrid ORDER BY (id)`); err != nil {
+		t.Fatalf("CREATE TABLE hybrid_vecs: %v", err)
+	}
+	var tbl, ddl string
+	if err := db.QueryRow(`SHOW CREATE TABLE hybrid_vecs`).Scan(&tbl, &ddl); err != nil {
+		t.Fatalf("SHOW CREATE TABLE hybrid_vecs: %v", err)
+	}
+	if !strings.Contains(ddl, "VECTOR(3)") || !strings.Contains(ddl, "ORDER BY (id)") {
+		t.Fatalf("SHOW CREATE TABLE hybrid_vecs = (%q, %q), want VECTOR(3) and ORDER BY (id)", tbl, ddl)
+	}
+}

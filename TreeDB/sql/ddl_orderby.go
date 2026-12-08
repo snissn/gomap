@@ -225,17 +225,74 @@ func formatTypedStorageValueTypeForShowCreate(vt string, vectorDims int) string 
 	}
 }
 
+func quoteShowCreateIdent(name string) string {
+	if name == "" {
+		return `""`
+	}
+	needsQuote := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			needsQuote = true
+			break
+		}
+		if !isAlpha && !isDigit {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote && lookupKeyword(strings.ToUpper(name)) != TokIdent {
+		needsQuote = true
+	}
+	if !needsQuote {
+		return name
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func quoteShowCreateTableName(name string) string {
+	if !strings.Contains(name, ".") {
+		return quoteShowCreateIdent(name)
+	}
+	parts := strings.Split(name, ".")
+	for i, part := range parts {
+		parts[i] = quoteShowCreateIdent(part)
+	}
+	return strings.Join(parts, ".")
+}
+
 // FormatShowCreateTable reconstructs a canonical CREATE TABLE DDL statement
 // from persisted CollectionMeta, including ENGINE = ... and ORDER BY (...).
 func FormatShowCreateTable(meta collections.CollectionMeta) string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE ")
-	b.WriteString(meta.Name)
+	b.WriteString(quoteShowCreateTableName(meta.Name))
+
+	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
+	var vectorDimsByCol map[string]int
+	if layoutErr == nil && len(layout.Fields) > 0 {
+		for _, field := range layout.Fields {
+			if field.VectorDims > 0 {
+				if vectorDimsByCol == nil {
+					vectorDimsByCol = make(map[string]int)
+				}
+				vectorDimsByCol[field.Name] = field.VectorDims
+			}
+		}
+	}
 
 	var colDefs []string
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		for _, col := range meta.Options.RowSchema.Columns {
-			def := col.Name + " " + formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
+			typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
+			if col.Type == collections.RowColFloat32Vector {
+				if dim := vectorDimsByCol[col.Name]; dim > 0 {
+					typeStr = fmt.Sprintf("VECTOR(%d)", dim)
+				}
+			}
+			def := quoteShowCreateIdent(col.Name) + " " + typeStr
 			if !col.Nullable {
 				def += " NOT NULL"
 			}
@@ -244,9 +301,9 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			}
 			colDefs = append(colDefs, def)
 		}
-	} else if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && len(layout.Fields) > 0 {
+	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {
-			def := field.Name + " " + formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
+			def := quoteShowCreateIdent(field.Name) + " " + formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
 			if !field.Nullable {
 				def += " NOT NULL"
 			}
@@ -267,8 +324,12 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 
 	orderBy := collections.CollectionOrderByColumns(meta)
 	if len(orderBy) > 0 {
+		quoted := make([]string, len(orderBy))
+		for i, c := range orderBy {
+			quoted[i] = quoteShowCreateIdent(c)
+		}
 		b.WriteString(" ORDER BY (")
-		b.WriteString(strings.Join(orderBy, ", "))
+		b.WriteString(strings.Join(quoted, ", "))
 		b.WriteString(")")
 	}
 
@@ -291,6 +352,27 @@ func (r *showCreateTableRows) Next(dest []driver.Value) error {
 	dest[0] = r.table
 	dest[1] = r.createDDL
 	return nil
+}
+
+func execShowCreateTableInTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, table string) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if tx != nil && tx.HasStagedDDL() {
+		for _, st := range tx.StagedDDLCollections() {
+			if st.Name != table {
+				continue
+			}
+			if st.StagedDropped {
+				return nil, fmt.Errorf("treedb/sql: table %q does not exist", table)
+			}
+			return &showCreateTableRows{
+				table:     st.Meta.Name,
+				createDDL: FormatShowCreateTable(st.Meta),
+			}, nil
+		}
+	}
+	return execShowCreateTable(ctx, mgr, table)
 }
 
 func execShowCreateTable(ctx context.Context, mgr *collections.CollectionManager, table string) (driver.Rows, error) {
