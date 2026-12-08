@@ -89,7 +89,7 @@ func TestSQLFailClosedUnsupported(t *testing.T) {
 		name string
 		sql  string
 	}{
-		{"cte_recursive", "WITH RECURSIVE cte AS (SELECT 1) SELECT * FROM cte"},
+		{"cte_recursive_cycle", "WITH RECURSIVE cte(x) AS (SELECT 1 UNION ALL SELECT x FROM cte) CYCLE x SET c USING p SELECT * FROM cte"},
 		{"window_rows_frame", "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
 		{"window_range_frame", "SELECT SUM(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
 		{"window_in_where", "SELECT x FROM a WHERE ROW_NUMBER() OVER (ORDER BY x) = 1"},

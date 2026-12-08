@@ -134,8 +134,8 @@ func TestSQLDialect_CTE(t *testing.T) {
 		t.Fatalf("chained CTE got %+v, want %+v", got, want)
 	}
 
-	// WITH RECURSIVE must fail closed with ErrUnsupportedSQL.
-	if _, err := db.Query(`WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+	// WITH RECURSIVE SEARCH/CYCLE must fail closed with ErrUnsupportedSQL.
+	if _, err := db.Query(`WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x FROM r) SEARCH DEPTH FIRST BY x SET o SELECT * FROM r`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("WITH RECURSIVE err=%v, want ErrUnsupportedSQL", err)
 	}
 
