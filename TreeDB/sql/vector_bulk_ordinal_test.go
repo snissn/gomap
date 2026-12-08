@@ -299,6 +299,115 @@ func createFilteredVectorTableForTest(tb testing.TB, db *stdsql.DB, mgr *collect
 	}
 }
 
+func TestSQLBulkVectorInsert_CodexEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	owner, mgr, conn, db := openVectorBulkTestEnv(t, dir)
+	defer func() {
+		_ = db.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+	ctx := context.Background()
+
+	// 1. P1: Multi-row INSERT exceeding single chunk (4097 rows) falls back to
+	// atomic insert so a duplicate key on row 4097 commits 0 new rows.
+	t.Run("large_batch_4097_atomic_fallback", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE vec_atomic_4097 (
+			emb VECTOR(4) NOT NULL
+		) ENGINE = vector WITH (metric = 'cosine', retained_payload = 'non_column')`); err != nil {
+			t.Fatalf("CREATE TABLE vec_atomic_4097: %v", err)
+		}
+		v := []float32{1, 0, 0, 0}
+		if _, err := db.ExecContext(ctx, `INSERT INTO vec_atomic_4097 (_id, emb) VALUES (?, ?)`, "existing_dup", v); err != nil {
+			t.Fatalf("seed existing row: %v", err)
+		}
+		const nRows = collections.DefaultTypedBulkInsertBatchSize + 1
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO vec_atomic_4097 (_id, emb) VALUES ")
+		args := make([]any, 0, nRows*2)
+		for i := 0; i < nRows; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("(?, ?)")
+			id := fmt.Sprintf("r%05d", i)
+			if i == nRows-1 {
+				id = "existing_dup"
+			}
+			args = append(args, id, v)
+		}
+		if _, err := db.ExecContext(ctx, sb.String(), args...); err == nil {
+			t.Fatalf("expected duplicate key error on 4097th row, got nil")
+		}
+		var cnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vec_atomic_4097`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT vec_atomic_4097: %v", err)
+		}
+		if cnt != 1 {
+			t.Fatalf("vec_atomic_4097 count=%d want 1 (atomic rollback, 0 partial rows)", cnt)
+		}
+	})
+
+	// 2. P2: Table with declared typed `id` column falls back cleanly instead
+	// of colliding with auto-generated retained `{"id":...}`.
+	t.Run("declared_typed_id_column_fallback", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE vec_decl_id (
+			id TEXT NOT NULL,
+			emb VECTOR(2) NOT NULL
+		) ENGINE = vector WITH (metric = 'cosine', retained_payload = 'non_column')`); err != nil {
+			t.Fatalf("CREATE TABLE vec_decl_id: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO vec_decl_id (id, emb) VALUES (?, ?), (?, ?)`,
+			"a", []float32{1, 0},
+			"b", []float32{0, 1},
+		); err != nil {
+			t.Fatalf("multi-row INSERT vec_decl_id: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vec_decl_id`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT vec_decl_id: %v", err)
+		}
+		if cnt != 2 {
+			t.Fatalf("vec_decl_id count=%d want 2", cnt)
+		}
+	})
+
+	// 3. P2: Duplicate ordinary integer `id` values without explicit `_id` on
+	// cosine_normalized_f32_v1 preserve generated document keys (matching
+	// separate single-row inserts).
+	t.Run("duplicate_ordinary_int_id_preserves_auto_doc_key", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `CREATE TABLE vec_dup_int_id (
+			id INT NOT NULL,
+			cat TEXT NOT NULL,
+			emb VECTOR(4) NOT NULL
+		) ENGINE = vector WITH (
+			metric = 'cosine',
+			vector_representation = 'cosine_normalized_f32_v1'
+		)`); err != nil {
+			t.Fatalf("CREATE TABLE vec_dup_int_id: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO vec_dup_int_id (id, cat, emb) VALUES (?, ?, ?), (?, ?, ?)`,
+			42, "first", []float32{1, 0, 0, 0},
+			42, "second", []float32{0, 1, 0, 0},
+		); err != nil {
+			t.Fatalf("multi-row INSERT vec_dup_int_id with duplicate ordinary int id: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vec_dup_int_id WHERE id = 42`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT vec_dup_int_id: %v", err)
+		}
+		if cnt != 2 {
+			t.Fatalf("vec_dup_int_id count for id=42 got %d want 2", cnt)
+		}
+	})
+}
+
 func TestSQLVectorOrdinalFilterCache_ParityInvalidationAndRace(t *testing.T) {
 	const (
 		totalRows = 600

@@ -39,7 +39,7 @@ func tryExecBulkVectorInsert(
 	docColIdx int,
 ) (int64, bool, error) {
 	n := len(stmt.Rows)
-	if n < 2 || docColIdx >= 0 || meta.Options.Engine != collections.EngineVector || format != collections.DocumentFormatJSON || col.RLSEnabled() {
+	if n < 2 || n > collections.DefaultTypedBulkInsertBatchSize || docColIdx >= 0 || meta.Options.Engine != collections.EngineVector || format != collections.DocumentFormatJSON || col.RLSEnabled() {
 		return 0, false, nil
 	}
 
@@ -97,6 +97,7 @@ func tryExecBulkVectorInsert(
 	ids := make([][]byte, n)
 	typedCols := make([]collections.TypedColumnBatch, len(fields))
 	singleVecDims := 0
+	vectorBytesPerRow := 0
 	for fi, f := range fields {
 		typedCols[fi].Name = f.name
 		if f.isString {
@@ -107,6 +108,7 @@ func tryExecBulkVectorInsert(
 			}
 			typedCols[fi].Float32VectorsFlat = make([]float32, n*f.vectorDims)
 			singleVecDims = f.vectorDims
+			vectorBytesPerRow += f.vectorDims * 4
 		}
 	}
 
@@ -151,16 +153,9 @@ func tryExecBulkVectorInsert(
 			if err != nil {
 				return 0, true, err
 			}
-		} else if hasRetainedIDVal && retainedIDVal.Kind != query.KindNull && retainedIDVal.Kind != query.KindMissing {
-			switch retainedIDVal.Kind {
-			case query.KindString:
-				if s := retainedIDVal.AsString(); s != "" {
-					rowID = []byte(s)
-				}
-			case query.KindInt64:
-				rowID = []byte(strconv.FormatInt(retainedIDVal.I64, 10))
-			case query.KindUint64:
-				rowID = []byte(strconv.FormatUint(retainedIDVal.U64, 10))
+		} else if hasRetainedIDVal && retainedIDVal.Kind == query.KindString {
+			if s := retainedIDVal.AsString(); s != "" {
+				rowID = []byte(s)
 			}
 		}
 		if len(rowID) == 0 {
@@ -245,7 +240,32 @@ func tryExecBulkVectorInsert(
 		}
 	}
 
+	// Preserve SQL statement atomicity: only use BulkInsertTypedBatch when the
+	// entire statement fits in a single atomic chunk (matching BulkInsertTypedBatch's
+	// exact chunk byte budget). Multi-chunk statements fall back cleanly to the
+	// standard single-batch insert path.
+	totalChunkBytes := 0
+	for ri, id := range ids {
+		rowBytes := 32 + len(id) + vectorBytesPerRow
+		if retained != nil {
+			rowBytes += len(retained[ri])
+		} else {
+			rowBytes += len(id) + 10
+		}
+		for _, tc := range typedCols {
+			if tc.Strings != nil {
+				rowBytes += len(tc.Strings[ri]) + 4
+			}
+		}
+		totalChunkBytes += rowBytes
+		if totalChunkBytes > collections.DefaultTypedBulkInsertMaxChunkBytes {
+			return 0, false, nil
+		}
+	}
+
 	opts := collections.TypedBulkInsertOptions{
+		BatchSize:      collections.DefaultTypedBulkInsertBatchSize,
+		MaxChunkBytes:  collections.DefaultTypedBulkInsertMaxChunkBytes,
 		SkipFinalFlush: true,
 	}
 	if retained == nil && len(typedCols) == 1 && typedCols[0].Float32VectorsFlat != nil {
@@ -271,7 +291,7 @@ func planBulkVectorFields(meta collections.CollectionMeta, layout collections.Ty
 	vectorFieldDims := make(map[string]int)
 
 	for _, f := range layout.Fields {
-		if f.Nullable || f.Name == "" || f.Path != f.Name || !utf8.ValidString(f.Name) {
+		if f.Nullable || f.Name == "" || f.Path != f.Name || f.Name == "id" || f.Path == "id" || !utf8.ValidString(f.Name) {
 			return nil, false
 		}
 		stmtIdx, present := colIdxByName[f.Name]
