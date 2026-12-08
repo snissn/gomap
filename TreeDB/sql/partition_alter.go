@@ -657,9 +657,17 @@ func validateAttachChildSchema(parentName string, parentMeta collections.Collect
 		if !ok {
 			return partErr("42804", "table %q to be attached is missing column %q", childName, pc.Name)
 		}
-		if cc.Type != pc.Type {
+		if cc.Type != pc.Type || !strings.EqualFold(cc.ArrayElementType, pc.ArrayElementType) {
+			ccType := rowColTypeToSQL[cc.Type]
+			if cc.ArrayElementType != "" {
+				ccType = cc.ArrayElementType + "[]"
+			}
+			pcType := rowColTypeToSQL[pc.Type]
+			if pc.ArrayElementType != "" {
+				pcType = pc.ArrayElementType + "[]"
+			}
 			return partErr("42804", "child table %q column %q has type %s, expected %s",
-				childName, pc.Name, rowColTypeToSQL[cc.Type], rowColTypeToSQL[pc.Type])
+				childName, pc.Name, ccType, pcType)
 		}
 		if !pc.Nullable && cc.Nullable {
 			return partErr("42804", "column %q in child table %q must be marked NOT NULL", pc.Name, childName)

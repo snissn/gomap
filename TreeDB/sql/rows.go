@@ -99,22 +99,23 @@ func (r *showTablesRows) Next(dest []driver.Value) error {
 }
 
 type queryRows struct {
-	cols         []string
-	rows         []query.Row
-	pos          int
-	joinExtracts []joinFieldExtract
-	asTextCols   []bool
-	postDistinct bool
-	postLimit    int
-	postOffset   int
-	seenDistinct map[string]struct{}
-	postSkipped  int
-	postEmitted  int
-	docColIdx    int
-	docFormat    collections.DocumentFormat
-	col          *collections.Collection
-	mat          *collections.StoredDocumentJSONMaterializer
-	matBuf       []byte
+	cols          []string
+	rows          []query.Row
+	pos           int
+	joinExtracts  []joinFieldExtract
+	asTextCols    []bool
+	asPGArrayCols []bool
+	postDistinct  bool
+	postLimit     int
+	postOffset    int
+	seenDistinct  map[string]struct{}
+	postSkipped   int
+	postEmitted   int
+	docColIdx     int
+	docFormat     collections.DocumentFormat
+	col           *collections.Collection
+	mat           *collections.StoredDocumentJSONMaterializer
+	matBuf        []byte
 }
 
 func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
@@ -131,17 +132,18 @@ func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
 		seen = make(map[string]struct{}, len(rows))
 	}
 	return &queryRows{
-		cols:         cols,
-		rows:         rows,
-		joinExtracts: cs.JoinExtracts,
-		asTextCols:   cs.AsTextCols,
-		postDistinct: cs.PostDistinct,
-		postLimit:    cs.PostLimit,
-		postOffset:   cs.PostOffset,
-		seenDistinct: seen,
-		docColIdx:    cs.DocColIdx,
-		docFormat:    cs.DocFormat,
-		col:          cs.Collection,
+		cols:          cols,
+		rows:          rows,
+		joinExtracts:  cs.JoinExtracts,
+		asTextCols:    cs.AsTextCols,
+		asPGArrayCols: cs.AsPGArrayCols,
+		postDistinct:  cs.PostDistinct,
+		postLimit:     cs.PostLimit,
+		postOffset:    cs.PostOffset,
+		seenDistinct:  seen,
+		docColIdx:     cs.DocColIdx,
+		docFormat:     cs.DocFormat,
+		col:           cs.Collection,
 	}
 }
 
@@ -252,6 +254,8 @@ func (r *queryRows) populateNextRow(dest []driver.Value) error {
 			var err error
 			if je.OutColIdx < len(r.asTextCols) && r.asTextCols[je.OutColIdx] {
 				dv, err = queryValueToTextDriverValue(v)
+			} else if je.OutColIdx < len(r.asPGArrayCols) && r.asPGArrayCols[je.OutColIdx] {
+				dv, err = queryValueToPGArrayDriverValue(v)
 			} else {
 				dv, err = queryValueToDriverValue(v)
 			}
@@ -280,6 +284,8 @@ func (r *queryRows) populateNextRow(dest []driver.Value) error {
 		var err error
 		if i < len(r.asTextCols) && r.asTextCols[i] {
 			dv, err = queryValueToTextDriverValue(row.Values[i])
+		} else if i < len(r.asPGArrayCols) && r.asPGArrayCols[i] {
+			dv, err = queryValueToPGArrayDriverValue(row.Values[i])
 		} else {
 			dv, err = queryValueToDriverValue(row.Values[i])
 		}

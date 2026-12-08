@@ -247,13 +247,25 @@ type TableInfo struct {
 }
 
 type mappedSQLColumnType struct {
-	rowType  collections.RowColumnType
-	colType  collections.ColumnStoreValueType
-	isJSON   bool
-	isVector bool
+	rowType       collections.RowColumnType
+	colType       collections.ColumnStoreValueType
+	isJSON        bool
+	isVector      bool
+	arrayElemType string
 }
 
 func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
+	if base, isArray := parseArrayColumnTypeName(col.TypeName); isArray {
+		elemType, ok := normalizeArrayElementType(base)
+		if !ok {
+			return mappedSQLColumnType{}, fmt.Errorf("%w: unsupported array column type %q for column %q", ErrUnsupportedSQL, col.TypeName, col.Name)
+		}
+		return mappedSQLColumnType{
+			rowType:       collections.RowColJSON,
+			isJSON:        true,
+			arrayElemType: elemType,
+		}, nil
+	}
 	switch strings.ToUpper(strings.TrimSpace(col.TypeName)) {
 	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2",
 		"SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8", "OID":
@@ -964,11 +976,12 @@ func buildCreateTableMetaWithTxAndCatalog(
 			cols := make([]collections.RowColumnDef, len(stmt.Columns))
 			for i, col := range stmt.Columns {
 				cols[i] = collections.RowColumnDef{
-					Name:          col.Name,
-					Type:          mappedCols[i].rowType,
-					Nullable:      col.Nullable,
-					PrimaryKey:    col.PrimaryKey,
-					AutoIncrement: col.AutoIncrement,
+					Name:             col.Name,
+					Type:             mappedCols[i].rowType,
+					Nullable:         col.Nullable,
+					PrimaryKey:       col.PrimaryKey,
+					AutoIncrement:    col.AutoIncrement,
+					ArrayElementType: mappedCols[i].arrayElemType,
 				}
 			}
 			return &collections.RowSchema{
@@ -1569,6 +1582,9 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
+			if rc.ArrayElementType != "" {
+				typeName = rc.ArrayElementType + "[]"
+			}
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
@@ -2162,6 +2178,11 @@ func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallb
 		return "TEXT", true
 	}
 	if otherType != "" {
+		if otherType == "JSON" {
+			if _, isArr := parseArrayColumnTypeName(fallbackType); isArr {
+				return fallbackType, false
+			}
+		}
 		return otherType, false
 	}
 	if hasFloat64 {
@@ -2828,7 +2849,11 @@ func inferCTASProjectionSchema(
 			}
 			for _, rc := range meta.Options.RowSchema.Columns {
 				sCols = append(sCols, rc.Name)
-				sTypes = append(sTypes, rowColTypeToCTASName(rc.Type))
+				colTypeName := rowColTypeToCTASName(rc.Type)
+				if rc.ArrayElementType != "" {
+					colTypeName = rc.ArrayElementType + "[]"
+				}
+				sTypes = append(sTypes, colTypeName)
 			}
 			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
@@ -4709,10 +4734,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
-		Name:          colDef.Name,
-		Type:          mc.rowType,
-		Nullable:      colDef.Nullable,
-		AutoIncrement: colDef.AutoIncrement,
+		Name:             colDef.Name,
+		Type:             mc.rowType,
+		Nullable:         colDef.Nullable,
+		AutoIncrement:    colDef.AutoIncrement,
+		ArrayElementType: mc.arrayElemType,
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -4751,7 +4777,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			savedIDs[rIdx] = []byte(idStr)
 			rowVals := make([]collections.RowValue, len(newCols))
 			for cIdx, c := range oldCols {
-				rv, convErr := queryValueToRowValue(r.Values[cIdx+1], c.Type)
+				rv, convErr := queryValueToRowValueForCol(r.Values[cIdx+1], c)
 				if convErr != nil {
 					return convErr
 				}
@@ -5567,6 +5593,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if mc.isVector || c.def.Type == collections.RowColFloat32Vector {
 				return fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
 			}
+			if mc.arrayElemType != "" || c.def.ArrayElementType != "" {
+				return fmt.Errorf("%w: ALTER COLUMN TYPE involving array columns is not supported", ErrUnsupportedSQL)
+			}
 			if c.def.AutoIncrement && mc.rowType != collections.RowColInt64 {
 				return fmt.Errorf("%w: SERIAL column %q can only change to an integer type", ErrUnsupportedSQL, c.def.Name)
 			}
@@ -5637,7 +5666,6 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		out := make([]collections.RowValue, len(plan))
 		for j, c := range plan {
 			v := vals[1+c.src]
-			typ := oldCols[c.src].Type
 			var rv collections.RowValue
 			var cErr error
 			switch {
@@ -5646,7 +5674,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			case c.retyped:
 				rv, cErr = alterImplicitCast(v, c.def.Type)
 			default:
-				rv, cErr = queryValueToRowValue(v, typ)
+				rv, cErr = queryValueToRowValueForCol(v, c.def)
 			}
 			if cErr != nil {
 				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)

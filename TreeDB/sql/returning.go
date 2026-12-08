@@ -85,6 +85,9 @@ func rowValueToQueryValue(col collections.RowColumnDef, rv collections.RowValue)
 			dec := json.NewDecoder(bytes.NewReader(rv.Bytes))
 			dec.UseNumber()
 			if v, err := decodeOrderedJSONValue(dec); err == nil {
+				if col.ArrayElementType != "" {
+					v = decodeStoredArrayLeaves(col.ArrayElementType, v)
+				}
 				return v
 			}
 		}
@@ -158,6 +161,13 @@ func attachFromColsForReturning(
 		outHidden[nTarget+i] = true
 	}
 
+	var outAsPGArrayCols []bool
+	if len(targetTbl.asPGArrayCols) > 0 || len(fromTbl.asPGArrayCols) > 0 {
+		outAsPGArrayCols = make([]bool, nTarget+nFrom)
+		copy(outAsPGArrayCols[:nTarget], targetTbl.asPGArrayCols)
+		copy(outAsPGArrayCols[nTarget:], fromTbl.asPGArrayCols)
+	}
+
 	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
 	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
 
@@ -223,6 +233,7 @@ func attachFromColsForReturning(
 	return &memTable{
 		columns:       outCols,
 		hidden:        outHidden,
+		asPGArrayCols: outAsPGArrayCols,
 		colIndex:      colIdx,
 		rootAliases:   outRoots,
 		databaseName:  targetTbl.databaseName,
@@ -259,6 +270,7 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 		}
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		registerReturningTableAliases(tbl, tableName)
 		return tbl
@@ -266,6 +278,7 @@ func buildEmptyReturningMemTable(meta collections.CollectionMeta, tableName, dbN
 	cols := []string{"_id", "_doc"}
 	tbl := newMemTable(cols)
 	tbl.databaseName = dbName
+	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	registerReturningTableAliases(tbl, tableName)
 	return tbl
 }
@@ -335,6 +348,7 @@ func buildReturningMemTableFromRowSchema(
 	}
 	tbl := newMemTable(cols)
 	tbl.hidden = hidden
+	markMemTablePGArrayCols(tbl, schema)
 	tbl.databaseName = dbName
 	registerReturningTableAliases(tbl, tableName)
 
@@ -416,7 +430,11 @@ func loadReturningMemTableByIDs(
 			}
 			cols = append(cols, cn)
 			hidden = append(hidden, false)
-			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(cn)})
+			expr := query.Field(cn)
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
+				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
+			}
+			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
 		}
 		if !hasDoc {
 			cols = append(cols, "_doc")
@@ -426,6 +444,7 @@ func loadReturningMemTableByIDs(
 
 		tbl := newMemTable(cols)
 		tbl.hidden = hidden
+		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.databaseName = dbName
 		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
 		registerReturningTableAliases(tbl, tableName)
@@ -623,6 +642,7 @@ func loadReturningMemTableByIDs(
 
 	tbl := newMemTable(cols)
 	tbl.databaseName = dbName
+	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
 	tbl.hidden = make([]bool, len(cols))
 	for i, c := range cols {
@@ -669,6 +689,7 @@ func projectReturningMemTable(
 	}
 	var outCols []string
 	var projExprs []*compiledMemExpr
+	var outAsPGArrayCols []bool
 	visibleCols := len(src.columns)
 
 	for i, item := range items {
@@ -678,8 +699,12 @@ func projectReturningMemTable(
 					continue
 				}
 				cIdx := colIdx
+				outIdx := len(outCols)
 				outCols = append(outCols, src.columns[colIdx])
 				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
+				if src.isPGArray(cIdx) {
+					markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+				}
 			}
 			continue
 		}
@@ -691,8 +716,17 @@ func projectReturningMemTable(
 		if err != nil {
 			return nil, err
 		}
+		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
+		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
+			markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+		}
 	}
 
 	projRows := make([][]query.Value, 0, len(src.rows))
@@ -713,7 +747,7 @@ func projectReturningMemTable(
 	if err := budget.checkResultRows(projRows); err != nil {
 		return nil, err
 	}
-	return &memTableRows{cols: outCols, rows: projRows}, nil
+	return &memTableRows{cols: outCols, rows: projRows, asPGArrayCols: outAsPGArrayCols}, nil
 }
 
 func buildReturningMemTableFromRawDocs(
@@ -919,6 +953,7 @@ func buildReturningMemTableFromDocs(
 
 	tbl := newMemTable(cols)
 	tbl.databaseName = dbName
+	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	tbl.hidden = make([]bool, len(cols))
 	if len(schemaColNames) > 0 {
 		declared := make(map[string]bool, len(schemaColNames))

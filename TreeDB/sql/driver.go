@@ -512,6 +512,11 @@ func (c *Connector) StreamSelectParams(
 			return nil, false, nil
 		}
 	}
+	for _, asArr := range cs.AsPGArrayCols {
+		if asArr {
+			return nil, false, nil
+		}
+	}
 	if validateCols != nil && !validateCols(cs.Columns, col.Meta().Options.RowSchema) {
 		return nil, false, nil
 	}
@@ -1740,6 +1745,11 @@ func canStreamSelectRows(cs *CompiledSelect) bool {
 	}
 	for _, asText := range cs.AsTextCols {
 		if asText {
+			return false
+		}
+	}
+	for _, asArr := range cs.AsPGArrayCols {
+		if asArr {
 			return false
 		}
 	}

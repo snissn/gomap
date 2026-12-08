@@ -31,18 +31,19 @@ type joinFieldExtract struct {
 // CompiledSelect pairs a compiled TreeDB/query physical plan with SQL-level
 // output metadata (EXPLAIN mode, column names, join field extraction, star format).
 type CompiledSelect struct {
-	Plan         *query.CompiledPlan
-	Explain      bool
-	LimitZero    bool
-	PostDistinct bool
-	PostLimit    int
-	PostOffset   int
-	Columns      []string
-	JoinExtracts []joinFieldExtract
-	AsTextCols   []bool
-	DocColIdx    int // >= 0 if SELECT * projects _doc that may need JSON materialization
-	DocFormat    collections.DocumentFormat
-	Collection   *collections.Collection
+	Plan          *query.CompiledPlan
+	Explain       bool
+	LimitZero     bool
+	PostDistinct  bool
+	PostLimit     int
+	PostOffset    int
+	Columns       []string
+	JoinExtracts  []joinFieldExtract
+	AsTextCols    []bool
+	AsPGArrayCols []bool
+	DocColIdx     int // >= 0 if SELECT * projects _doc that may need JSON materialization
+	DocFormat     collections.DocumentFormat
+	Collection    *collections.Collection
 }
 
 // CompileSelect lowers a parsed SelectStmt onto a TreeDB/query CompiledPlan
@@ -141,6 +142,27 @@ func compileSelectWithContext(
 	if stmt.Join != nil {
 		c.joinTable = stmt.Join.Table
 		c.joinAlias = stmt.Join.Alias
+		if resolver != nil && stmt.Join.Table != "" {
+			if jcol, jerr := resolver.OpenCollection(stmt.Join.Table); jerr == nil && jcol != nil {
+				c.joinSchema = jcol.Meta().Options.RowSchema
+			}
+		}
+	}
+	if stmt.Unnest != nil && stmt.Unnest.Path != "" {
+		uPath := stmt.Unnest.Path
+		var decodeTarget string
+		if c.joinAlias != "" && strings.HasPrefix(uPath, c.joinAlias+".") {
+			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinAlias+".")); ok {
+				decodeTarget = strings.TrimSuffix(t, "[]")
+			}
+		} else if c.joinTable != "" && strings.HasPrefix(uPath, c.joinTable+".") {
+			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinTable+".")); ok {
+				decodeTarget = strings.TrimSuffix(t, "[]")
+			}
+		} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, c.stripPrimaryPrefix(uPath)); ok {
+			decodeTarget = strings.TrimSuffix(t, "[]")
+		}
+		c.unnestDecodeTarget = decodeTarget
 	}
 
 	plan, err := c.buildPlan()
@@ -169,33 +191,36 @@ func compileSelectWithContext(
 	}
 
 	return &CompiledSelect{
-		Plan:         cp,
-		Explain:      stmt.Explain,
-		LimitZero:    c.limitZero,
-		PostDistinct: c.postDistinct,
-		PostLimit:    c.postLimit,
-		PostOffset:   c.postOffset,
-		Columns:      c.outColumns,
-		JoinExtracts: c.joinExtracts,
-		AsTextCols:   c.asTextCols,
-		DocColIdx:    c.docColIdx,
-		DocFormat:    docFmt,
-		Collection:   col,
+		Plan:          cp,
+		Explain:       stmt.Explain,
+		LimitZero:     c.limitZero,
+		PostDistinct:  c.postDistinct,
+		PostLimit:     c.postLimit,
+		PostOffset:    c.postOffset,
+		Columns:       c.outColumns,
+		JoinExtracts:  c.joinExtracts,
+		AsTextCols:    c.asTextCols,
+		AsPGArrayCols: c.asPGArrayCols,
+		DocColIdx:     c.docColIdx,
+		DocFormat:     docFmt,
+		Collection:    col,
 	}, nil
 }
 
 type selectCompiler struct {
-	col           *collections.Collection
-	databaseName  string
-	sessionLookup func(string) (string, bool)
-	meta          collections.CollectionMeta
-	stmt          *SelectStmt
-	params        []ParamValue
-	primaryTable  string
-	primaryAlias  string
-	unnestAlias   string
-	joinTable     string
-	joinAlias     string
+	col                *collections.Collection
+	databaseName       string
+	sessionLookup      func(string) (string, bool)
+	meta               collections.CollectionMeta
+	stmt               *SelectStmt
+	params             []ParamValue
+	primaryTable       string
+	primaryAlias       string
+	unnestAlias        string
+	unnestDecodeTarget string
+	joinTable          string
+	joinAlias          string
+	joinSchema         *collections.RowSchema
 
 	textSearch            *query.TextSearchSpec
 	vectorSearch          *query.VectorSearchSpec
@@ -216,6 +241,7 @@ type selectCompiler struct {
 	joinFieldsSeen       map[string]struct{}
 	joinExtracts         []joinFieldExtract
 	asTextCols           []bool
+	asPGArrayCols        []bool
 	outColumns           []string
 	outColExprs          []*query.Expr
 	outColIsVecDist      []bool
@@ -436,25 +462,36 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		// compares only visible SQL columns rather than the hidden joined object.
 		if c.joinAlias != "" && !c.hasAgg && !c.stmt.Distinct {
 			if fField, ok := c.matchJoinField(item.Expr); ok {
-				c.recordJoinField(fField)
-				srcIdx := ensureJoinObjCol()
-				outIdx := len(c.outColumns)
-				c.outColumns = append(c.outColumns, colName)
-				jExpr := query.Field(c.joinAlias + "." + fField)
-				c.outColExprs = append(c.outColExprs, jExpr)
-				c.outColIsVecDist = append(c.outColIsVecDist, false)
-				c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
-					OutColIdx:    outIdx,
-					SourceColIdx: srcIdx,
-					Field:        fField,
-				})
-				if item.Alias != "" {
-					c.registerSelectAlias(item.Alias, jExpr, false)
+				if _, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); !needsDecode {
+					c.recordJoinField(fField)
+					srcIdx := ensureJoinObjCol()
+					outIdx := len(c.outColumns)
+					c.outColumns = append(c.outColumns, colName)
+					if rowSchemaHasArrayCol(c.joinSchema, fField) {
+						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+					}
+					jExpr := query.Field(c.joinAlias + "." + fField)
+					c.outColExprs = append(c.outColExprs, jExpr)
+					c.outColIsVecDist = append(c.outColIsVecDist, false)
+					c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+						OutColIdx:    outIdx,
+						SourceColIdx: srcIdx,
+						Field:        fField,
+					})
+					if item.Alias != "" {
+						c.registerSelectAlias(item.Alias, jExpr, false)
+					}
+					continue
 				}
-				continue
 			}
 		}
 
+		isPGArrayOut := exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
+			if fField, ok := c.matchJoinField(id); ok {
+				return rowSchemaHasArrayCol(c.joinSchema, fField)
+			}
+			return rowSchemaHasArrayCol(c.meta.Options.RowSchema, c.stripPrimaryPrefix(id.Path()))
+		})
 		qe, err := c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
 		if err != nil {
 			return plan, err
@@ -466,6 +503,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			Expr: qe,
 		})
 		c.outColumns = append(c.outColumns, colName)
+		if isPGArrayOut || (qe != nil && qe.Kind == query.ExprFieldRef && rowSchemaHasArrayCol(c.meta.Options.RowSchema, qe.Path)) {
+			markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+		}
 		orderExpr := qe
 		isVecDist := exprContainsVectorDistance(item.Expr)
 		c.outColExprs = append(c.outColExprs, orderExpr)
@@ -1035,7 +1075,18 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 		}
+		if fField, ok := c.matchJoinField(n); ok {
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); needsDecode {
+				return query.Call("CAST", query.Field(c.joinAlias+"."+fField), query.Lit(query.StringValue(castTarget))), nil
+			}
+		}
 		path := c.stripPrimaryPrefix(n.Path())
+		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && path == c.unnestAlias {
+			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
+		}
+		if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, path); needsDecode {
+			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(castTarget))), nil
+		}
 		return query.Field(path), nil
 
 	case *JSONPathExpr:

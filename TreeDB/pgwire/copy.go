@@ -417,6 +417,12 @@ func copyRowValueToSQLArg(sc collections.RowColumnDef, v collections.RowValue) (
 	case collections.RowColBytes:
 		return v.Bytes, nil
 	case collections.RowColJSON:
+		if sc.ArrayElementType != "" {
+			return nil, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: fmt.Sprintf("transactional COPY on array column %q is not supported", sc.Name),
+			}
+		}
 		return string(v.Bytes), nil
 	default:
 		return nil, &PGError{
@@ -1490,6 +1496,9 @@ func decodeCopyBinaryCell(raw []byte, sc collections.RowColumnDef) (collections.
 		copy(cp, raw)
 		return collections.RowBytes(cp), nil
 	case collections.RowColJSON:
+		if sc.ArrayElementType != "" {
+			return collections.RowValue{}, &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("COPY BINARY on array column %q is not supported", sc.Name)}
+		}
 		data := raw
 		if len(data) > 0 && data[0] == 1 && !json.Valid(data) {
 			data = data[1:]
@@ -1752,6 +1761,9 @@ func decodeCopyTextCell(raw []byte, sc collections.RowColumnDef) (collections.Ro
 		}
 		return collections.RowBytes(b), nil
 	case collections.RowColJSON:
+		if sc.ArrayElementType != "" {
+			return collections.RowValue{}, &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("COPY TEXT on array column %q is not supported", sc.Name)}
+		}
 		if !json.Valid(raw) {
 			return collections.RowValue{}, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("column %q invalid JSON", sc.Name)}
 		}

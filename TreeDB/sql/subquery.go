@@ -100,6 +100,7 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 type memTable struct {
 	columns       []string
 	hidden        []bool          // optional per-column flag; hidden columns are omitted from SELECT *
+	asPGArrayCols []bool          // optional per-column flag; columns backed by SQL array types format in PG array text
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
 	databaseName  string
@@ -109,6 +110,10 @@ type memTable struct {
 
 func (t *memTable) isHidden(colIdx int) bool {
 	return colIdx >= 0 && colIdx < len(t.hidden) && t.hidden[colIdx]
+}
+
+func (t *memTable) isPGArray(colIdx int) bool {
+	return colIdx >= 0 && colIdx < len(t.asPGArrayCols) && t.asPGArrayCols[colIdx]
 }
 
 func newMemTable(cols []string) *memTable {
@@ -154,6 +159,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	return &memTable{
 		columns:       t.columns,
 		hidden:        t.hidden,
+		asPGArrayCols: t.asPGArrayCols,
 		colIndex:      idx,
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
@@ -215,6 +221,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
+	out.asPGArrayCols = tbl.asPGArrayCols
 	out.rootAliases = tbl.rootAliases
 	out.rows = tbl.rows
 	return out
@@ -262,9 +269,10 @@ func (t *memTable) resolveSlot(path string) int {
 }
 
 type memTableRows struct {
-	cols []string
-	rows [][]query.Value
-	pos  int
+	cols          []string
+	rows          [][]query.Value
+	asPGArrayCols []bool
+	pos           int
 }
 
 func (r *memTableRows) Columns() []string { return r.cols }
@@ -283,7 +291,15 @@ func (r *memTableRows) Next(dest []driver.Value) error {
 			dest[i] = nil
 			continue
 		}
-		dv, err := queryValueToDriverValue(row[i])
+		var (
+			dv  driver.Value
+			err error
+		)
+		if i < len(r.asPGArrayCols) && r.asPGArrayCols[i] {
+			dv, err = queryValueToPGArrayDriverValue(row[i])
+		} else {
+			dv, err = queryValueToDriverValue(row[i])
+		}
 		if err != nil {
 			return err
 		}
@@ -393,7 +409,7 @@ func execExtendedSelectWithLoader(
 		plan = appendExplainAnalyzeNotes(plan, stmt.ExplainOpts, len(tbl.rows), time.Since(start))
 		return &explainRows{plan: plan}, nil
 	}
-	return &memTableRows{cols: tbl.columns, rows: tbl.rows}, nil
+	return &memTableRows{cols: tbl.columns, rows: tbl.rows, asPGArrayCols: tbl.asPGArrayCols}, nil
 }
 
 func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {
@@ -460,6 +476,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 				}
 				renamed := newMemTable(cte.Columns)
+				renamed.asPGArrayCols = mat.asPGArrayCols
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
@@ -887,6 +904,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// while also keeping access to pre-projection columns if ORDER BY references a non-projected column!
 	var outCols []string
 	var projExprs []*compiledMemExpr
+	var outAsPGArrayCols []bool
 	aliasToOutIdx := make(map[string]int, len(selItems))
 
 	for i, item := range selItems {
@@ -896,9 +914,13 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					continue
 				}
 				colName := src.columns[colIdx]
+				outIdx := len(outCols)
 				outCols = append(outCols, colName)
 				cIdx := colIdx
 				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
+				if src.isPGArray(cIdx) {
+					markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+				}
 			}
 			continue
 		}
@@ -913,6 +935,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
+		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
+			markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+		}
 		if item.Alias != "" {
 			aliasToOutIdx[item.Alias] = outIdx
 		}
@@ -1077,6 +1107,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		return nil, err
 	}
 	out := newMemTable(outCols)
+	out.asPGArrayCols = outAsPGArrayCols
 	out.rows = projRows
 	return out, nil
 }
@@ -1132,6 +1163,7 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 	if err := ec.budget.checkResultRows(tbl.rows); err != nil {
 		return nil, err
 	}
+	tbl.asPGArrayCols = cs.AsPGArrayCols
 	return tbl, nil
 }
 
@@ -1233,6 +1265,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	}
 	out := newMemTable(newCols)
 	out.hidden = tbl.hidden
+	out.asPGArrayCols = tbl.asPGArrayCols
 	out.databaseName = tbl.databaseName
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
@@ -1509,12 +1542,18 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 			}
 		}
 	}
+	var outAsPGArrayCols []bool
+	if len(src.asPGArrayCols) > 0 {
+		outAsPGArrayCols = make([]bool, len(outCols))
+		copy(outAsPGArrayCols, src.asPGArrayCols)
+	}
 	return &memTable{
-		columns:     outCols,
-		hidden:      outHidden,
-		colIndex:    outIdx,
-		rootAliases: outRoots,
-		rows:        outRows,
+		columns:       outCols,
+		hidden:        outHidden,
+		asPGArrayCols: outAsPGArrayCols,
+		colIndex:      outIdx,
+		rootAliases:   outRoots,
+		rows:          outRows,
 	}, nil
 }
 
@@ -1582,7 +1621,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		for _, cn := range schemaColNames {
 			cols = append(cols, cn)
-			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(cn)})
+			expr := query.Field(cn)
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
+				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
+			}
+			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
 		}
 		docColIdx := -1
 		if !hasDoc {
@@ -1608,6 +1651,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			tbl.hidden = make([]bool, len(cols))
 			tbl.hidden[docColIdx] = true
 		}
+		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))
@@ -1837,6 +1881,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			copy(outHidden[:nLeft], left.hidden)
 			copy(outHidden[nLeft:], right.hidden)
 		}
+		var outAsPGArrayCols []bool
+		if len(left.asPGArrayCols) > 0 || len(right.asPGArrayCols) > 0 {
+			outAsPGArrayCols = make([]bool, nLeft+nRight)
+			copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
+			copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
+		}
 		outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 		for k, v := range left.rootAliases {
 			outRoots[k] = v
@@ -1857,11 +1907,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			outRoots[j.Table] = true
 		}
 		return &memTable{
-			columns:     outCols,
-			hidden:      outHidden,
-			colIndex:    colIdx,
-			rootAliases: outRoots,
-			rows:        outRows,
+			columns:       outCols,
+			hidden:        outHidden,
+			asPGArrayCols: outAsPGArrayCols,
+			colIndex:      colIdx,
+			rootAliases:   outRoots,
+			rows:          outRows,
 		}
 	}
 
@@ -3279,12 +3330,12 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			return nil, fmt.Errorf("%w: scalar subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 		}
 		if len(tbl.rows) == 0 {
-			return &LiteralExpr{Val: query.NullValue()}, nil
+			return &LiteralExpr{Val: query.NullValue(), AsPGArray: tbl.isPGArray(0)}, nil
 		}
 		if len(tbl.rows) > 1 {
 			return nil, fmt.Errorf("treedb/sql: scalar subquery returned more than one row (%d rows)", len(tbl.rows))
 		}
-		return &LiteralExpr{Val: tbl.rows[0][0]}, nil
+		return &LiteralExpr{Val: tbl.rows[0][0], AsPGArray: tbl.isPGArray(0)}, nil
 
 	case *InSubqueryExpr:
 		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
@@ -3715,6 +3766,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 						return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 					}
 					renamed := newMemTable(cte.Columns)
+					renamed.asPGArrayCols = mat.asPGArrayCols
 					renamed.rows = mat.rows
 					mat = renamed
 				} else {
@@ -3940,6 +3992,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 
 	// Compile GROUP BY key expressions (resolving positional GROUP BY 1..N and SELECT aliases first).
 	grpExprs := make([]*compiledMemExpr, len(groupBy))
+	grpKeyIsArray := make([]bool, len(groupBy))
 	grpKeyNames := make([]string, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	grpSlotToName := make(map[int]string, len(groupBy))
@@ -3980,6 +4033,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			return nil, nil, nil, err
 		}
 		grpExprs[i] = ce
+		if (ce != nil && ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(ge, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
+			grpKeyIsArray[i] = true
+		}
 		kName := fmt.Sprintf("__grp_%d", i)
 		grpKeyNames[i] = kName
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
@@ -4469,6 +4530,21 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		outCols = append(outCols, a.name)
 	}
 	grpTbl := newMemTable(outCols)
+	for i, isArr := range grpKeyIsArray {
+		if isArr {
+			markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
+		}
+	}
+	for i, a := range aggs {
+		if a.fn != nil && exprProducesPGArray(a.fn, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
+			markAsPGArrayCol(&grpTbl.asPGArrayCols, len(grpKeyNames)+i)
+		}
+	}
 	grpTbl.databaseName = src.databaseName
 	grpTbl.sessionLookup = src.sessionLookup
 	grpTbl.rows = make([][]query.Value, 0, len(groups))

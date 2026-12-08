@@ -487,7 +487,9 @@ func rowValuesToQueryTuple(schema *collections.RowSchema, rv []collections.RowVa
 		case collections.RowColBytes:
 			tuple[i] = query.BytesValue(v.Bytes)
 		case collections.RowColJSON:
-			if len(v.Bytes) > 0 {
+			if col.ArrayElementType != "" {
+				tuple[i] = rowValueToQueryValue(col, v)
+			} else if len(v.Bytes) > 0 {
 				tuple[i] = query.StringValue(string(v.Bytes))
 			} else {
 				tuple[i] = query.StringValue(v.String)
@@ -1318,7 +1320,7 @@ func (c *sqlConn) replaceRowTupleInTx(
 ) error {
 	rvRow := make([]collections.RowValue, len(schema.Columns))
 	for i, sc := range schema.Columns {
-		rv, err := queryValueToRowValue(tuple[i], sc.Type)
+		rv, err := queryValueToRowValueForCol(tuple[i], sc)
 		if err != nil {
 			return err
 		}

@@ -597,6 +597,10 @@ func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v que
 			if v.Kind == query.KindInt64 && v.I64 >= 0 {
 				return query.Uint64Value(uint64(v.I64))
 			}
+		case collections.RowColJSON:
+			if col.ArrayElementType != "" {
+				return decodeStoredArrayLeaves(col.ArrayElementType, v)
+			}
 		case collections.RowColFloat64:
 			switch v.Kind {
 			case query.KindInt64:
@@ -2996,6 +3000,7 @@ func loadCollectionToMemTableInTx(
 			tbl.hidden = make([]bool, len(cols))
 			tbl.hidden[docColIdx] = true
 		}
+		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 
 		var scanned int64
 		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
@@ -3020,6 +3025,11 @@ func loadCollectionToMemTableInTx(
 					}
 					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
 						return false, err
+					}
+					if meta.Options.RowSchema != nil {
+						for pi, path := range projPaths {
+							tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
+						}
 					}
 				} else {
 					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, meta.Options.RowSchema, tuple); err != nil {
@@ -3246,17 +3256,18 @@ func executeSelectInTx(
 
 	docFmt := docFormatForTx(col, txMeta)
 	cs := &CompiledSelect{
-		Explain:      sel.Explain,
-		LimitZero:    sc.limitZero,
-		PostDistinct: sc.postDistinct,
-		PostLimit:    sc.postLimit,
-		PostOffset:   sc.postOffset,
-		Columns:      sc.outColumns,
-		JoinExtracts: sc.joinExtracts,
-		AsTextCols:   sc.asTextCols,
-		DocColIdx:    sc.docColIdx,
-		DocFormat:    docFmt,
-		Collection:   col,
+		Explain:       sel.Explain,
+		LimitZero:     sc.limitZero,
+		PostDistinct:  sc.postDistinct,
+		PostLimit:     sc.postLimit,
+		PostOffset:    sc.postOffset,
+		Columns:       sc.outColumns,
+		JoinExtracts:  sc.joinExtracts,
+		AsTextCols:    sc.asTextCols,
+		AsPGArrayCols: sc.asPGArrayCols,
+		DocColIdx:     sc.docColIdx,
+		DocFormat:     docFmt,
+		Collection:    col,
 	}
 	if cs.LimitZero {
 		return cs, &query.QueryResult{Columns: cs.Columns}, nil

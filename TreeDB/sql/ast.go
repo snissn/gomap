@@ -558,7 +558,8 @@ func (e *IdentExpr) Path() string {
 
 // LiteralExpr represents a constant SQL literal value.
 type LiteralExpr struct {
-	Val query.Value
+	Val       query.Value
+	AsPGArray bool
 }
 
 func (*LiteralExpr) exprNode() {}

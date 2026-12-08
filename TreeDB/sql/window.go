@@ -363,6 +363,12 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 	copy(newCols, tbl.columns)
 	tbl.columns = newCols
 
+	if len(tbl.asPGArrayCols) > 0 {
+		newArrCols := make([]bool, len(tbl.asPGArrayCols), len(tbl.columns)+len(plan.exprs))
+		copy(newArrCols, tbl.asPGArrayCols)
+		tbl.asPGArrayCols = newArrCols
+	}
+
 	newColIdx := make(map[string]int, len(tbl.colIndex)+len(plan.exprs))
 	for k, v := range tbl.colIndex {
 		newColIdx[k] = v
@@ -401,6 +407,14 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 		colIdx := len(tbl.columns)
 		tbl.columns = append(tbl.columns, colName)
 		tbl.colIndex[colName] = colIdx
+		if exprProducesPGArray(we, func(id *IdentExpr) bool {
+			if slot, subPath, ok := tbl.resolvePath(id.Path()); ok && subPath == "" {
+				return tbl.isPGArray(slot)
+			}
+			return false
+		}) {
+			markAsPGArrayCol(&tbl.asPGArrayCols, colIdx)
+		}
 		for r := 0; r < numRows; r++ {
 			tbl.rows[r] = append(tbl.rows[r], outVals[r])
 		}

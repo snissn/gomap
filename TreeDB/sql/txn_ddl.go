@@ -601,10 +601,11 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
-		Name:          colDef.Name,
-		Type:          mc.rowType,
-		Nullable:      colDef.Nullable,
-		AutoIncrement: colDef.AutoIncrement,
+		Name:             colDef.Name,
+		Type:             mc.rowType,
+		Nullable:         colDef.Nullable,
+		AutoIncrement:    colDef.AutoIncrement,
+		ArrayElementType: mc.arrayElemType,
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -855,6 +856,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if mc.isVector || colPlan.def.Type == collections.RowColFloat32Vector {
 				return nil, fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
 			}
+			if mc.arrayElemType != "" || colPlan.def.ArrayElementType != "" {
+				return nil, fmt.Errorf("%w: ALTER COLUMN TYPE involving array columns is not supported", ErrUnsupportedSQL)
+			}
 			if colPlan.def.AutoIncrement && mc.rowType != collections.RowColInt64 {
 				return nil, fmt.Errorf("%w: SERIAL column %q can only change to an integer type", ErrUnsupportedSQL, colPlan.def.Name)
 			}
@@ -938,7 +942,6 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		out := make([]collections.RowValue, len(plan))
 		for j, p := range plan {
 			v := r.Values[1+p.src]
-			typ := oldCols[p.src].Type
 			var rv collections.RowValue
 			var cErr error
 			switch {
@@ -947,7 +950,7 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			case p.retyped:
 				rv, cErr = alterImplicitCast(v, p.def.Type)
 			default:
-				rv, cErr = queryValueToRowValue(v, typ)
+				rv, cErr = queryValueToRowValueForCol(v, p.def)
 			}
 			if cErr != nil {
 				return nil, fmt.Errorf("treedb/sql: column %q: %w", p.def.Name, cErr)
@@ -1133,7 +1136,7 @@ func extractRowSchemaValuesFromTx(
 				rvRow[ci] = collections.RowString(string(rec.ID))
 				continue
 			}
-			rv, cErr := queryValueToRowValue(tuple[ci], sc.Type)
+			rv, cErr := queryValueToRowValueForCol(tuple[ci], sc)
 			if cErr != nil {
 				return false, cErr
 			}

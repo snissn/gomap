@@ -5771,7 +5771,8 @@ Collection metadata under `options` also supports an optional `row_schema`
 field (`CollectionOptions.RowSchema`, JSON key `"row_schema"`, omitted when
 nil) declaring an immutable ordered list of strict typed columns (`int64`,
 `uint64`, `float64`, `bool`, `string`, `bytes`, `json`, `float32_vector`, each
-with `nullable`, optional single `primary_key`, and optional `auto_increment` flags). `options.row_schema`
+with `nullable`, optional single `primary_key`, optional `auto_increment`, and
+optional `array_element_type` metadata). `options.row_schema`
 is permitted only on `EngineRow` and `EngineHybrid` collections using
 `DocumentFormat="template-v1"`, and is rejected fail-closed on `EngineDocument`,
 `EngineColumn`, `EngineVector`, `EngineDefault`, or non-`template-v1` document
@@ -5897,6 +5898,10 @@ To preserve monotonic `SERIAL` high-water marks across row deletions and databas
 - **Document payload (JSON):** `{"table":"<tableName>","column":"<columnName>","value":<int64>}`.
 - **Persistence & reopen semantics:** Every auto-generated value and every explicit insert value exceeding the current high-water mark durably updates the column's `_treedb_sql_sequences` record. On first use after reopen, the counter initializes from `max(persisted, live_column_max)` so deleting the highest-numbered rows never causes previously issued IDs to be reused.
 - **Reset semantics:** Sequence records are cleared only on `DROP TABLE` (including automatic cleanup of connection-owned `TEMP` tables), `TRUNCATE TABLE`, or column-scoped initialization during `ALTER TABLE ... ADD COLUMN ... SERIAL` (which initializes only the newly added column to the backfilled row count while preserving all existing columns' counters).
+
+## SQL Array Column Metadata (`array_element_type`) (#6894)
+
+`options.row_schema.columns[]` (`collections.RowColumnDef`) supports an optional string `array_element_type` field (`json:"array_element_type,omitempty"`) recording the canonical PostgreSQL element type name (such as `"INT4"`, `"TEXT"`, `"FLOAT8"`, `"BOOL"`, `"BYTEA"`, `"JSON"`) for SQL array columns (`INT[]`, `TEXT[][]`, `INT ARRAY`, etc.). `ValidateRowSchema` enforces fail-closed that non-empty `array_element_type` is permitted only on `type: "json"` columns. Array payloads are stored as canonical JSON arrays in `RowColJSON` (with `BYTEA[]` leaves hex-encoded as `\x...` strings on disk and decoded back to `KindBytes` on read), persisted via `nativewire` v7 / catalog JSON metadata across restarts, and formatted in PostgreSQL array text format (`{...}`) on SQL `SELECT`/`RETURNING`.
 
 ## Experimental browser backing storage
 

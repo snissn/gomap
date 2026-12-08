@@ -4853,6 +4853,7 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		upper = "VARCHAR"
 	}
 
+	vecDims := 0
 	// Handle VECTOR(N), VARCHAR(N), CHAR(N), NUMERIC(p[,s]), DECIMAL(p[,s]), TIMESTAMP(p), TIMESTAMPTZ(p)
 	if p.cur.Kind == TokLParen {
 		p.advance()
@@ -4888,18 +4889,16 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
-			return "VECTOR", n, nil
+			vecDims = n
 		case "VARCHAR", "CHAR":
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
-			return upper, 0, nil
 		case "NUMERIC", "DECIMAL":
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: precision for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
 			_ = hasSecond
-			return upper, 0, nil
 		case "TIMESTAMP", "TIMESTAMPTZ":
 			if n < 0 {
 				return "", 0, fmt.Errorf("%w: precision for %s must be a non-negative integer, got %d", ErrSyntax, upper, n)
@@ -4927,31 +4926,71 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		}
 	}
 
-	// Handle FLOAT32[N] / FLOAT32[] / FLOAT4[N] / FLOAT4[]
-	if p.cur.Kind == TokLBracket {
+	// Handle SQL-standard ARRAY suffix: e.g. INT ARRAY, TEXT ARRAY[4]
+	if p.isIdentWord("ARRAY") {
 		p.advance()
-		dim := 0
-		if p.cur.Kind != TokRBracket {
+		if p.cur.Kind == TokLBracket {
+			p.advance()
 			if p.cur.Kind != TokInt {
-				return "", 0, fmt.Errorf("%w: expected positive integer array dimension for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
+				return "", 0, fmt.Errorf("%w: expected positive integer array dimension after ARRAY for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
 			}
 			n, err := strconv.Atoi(p.cur.Raw)
 			if err != nil || n <= 0 {
 				return "", 0, fmt.Errorf("%w: array dimension for %s must be a positive integer, got %q", ErrSyntax, upper, p.cur.Raw)
 			}
-			dim = n
 			p.advance()
+			if _, err := p.expect(TokRBracket); err != nil {
+				return "", 0, err
+			}
 		}
-		if _, err := p.expect(TokRBracket); err != nil {
-			return "", 0, err
+		if p.cur.Kind == TokLBracket || p.isIdentWord("ARRAY") {
+			return "", 0, fmt.Errorf("%w: unexpected %q after ARRAY type suffix at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
-		if upper == "FLOAT32" || upper == "FLOAT4" {
-			return "VECTOR", dim, nil
+		if upper == "VECTOR" {
+			return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrUnsupportedSQL, upper)
 		}
-		return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrSyntax, upper)
+		return upper + "[]", 0, nil
 	}
 
-	return upper, 0, nil
+	// Handle [] / [N] / [][] array suffixes (and legacy FLOAT32[N] / FLOAT32[] vector alias).
+	if p.cur.Kind == TokLBracket {
+		dimCount := 0
+		firstDim := 0
+		for p.cur.Kind == TokLBracket {
+			p.advance()
+			dim := 0
+			if p.cur.Kind != TokRBracket {
+				if p.cur.Kind != TokInt {
+					return "", 0, fmt.Errorf("%w: expected positive integer array dimension for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
+				}
+				n, err := strconv.Atoi(p.cur.Raw)
+				if err != nil || n <= 0 {
+					return "", 0, fmt.Errorf("%w: array dimension for %s must be a positive integer, got %q", ErrSyntax, upper, p.cur.Raw)
+				}
+				dim = n
+				p.advance()
+			}
+			if _, err := p.expect(TokRBracket); err != nil {
+				return "", 0, err
+			}
+			if dimCount == 0 {
+				firstDim = dim
+			}
+			dimCount++
+		}
+		if p.isIdentWord("ARRAY") {
+			return "", 0, fmt.Errorf("%w: unexpected ARRAY after [] array type suffix at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		if upper == "FLOAT32" && dimCount == 1 {
+			return "VECTOR", firstDim, nil
+		}
+		if upper == "VECTOR" {
+			return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrUnsupportedSQL, upper)
+		}
+		return upper + strings.Repeat("[]", dimCount), 0, nil
+	}
+
+	return upper, vecDims, nil
 }
 
 func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt, error) {

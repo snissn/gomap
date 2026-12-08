@@ -29,6 +29,7 @@ type pgCatalogTypeDef struct {
 var pgCatalogBuiltinTypes = []pgCatalogTypeDef{
 	{oid: 16, name: "bool", typlen: 1, category: "B", typarray: 1000},
 	{oid: 17, name: "bytea", typlen: -1, category: "U", typarray: 1001},
+	{oid: 19, name: "name", typlen: 64, category: "S", typarray: 1003},
 	{oid: 20, name: "int8", typlen: 8, category: "N", typarray: 1016},
 	{oid: 21, name: "int2", typlen: 2, category: "N", typarray: 1005},
 	{oid: 23, name: "int4", typlen: 4, category: "N", typarray: 1007},
@@ -45,8 +46,10 @@ var pgCatalogBuiltinTypes = []pgCatalogTypeDef{
 	{oid: 2950, name: "uuid", typlen: 16, category: "U", typarray: 2951},
 	{oid: 3802, name: "jsonb", typlen: -1, category: "U", typarray: 3807},
 	// Array types commonly queried by pgx/psycopg/ORMs.
+	{oid: 199, name: "_json", typlen: -1, category: "A", typelem: 114},
 	{oid: 1000, name: "_bool", typlen: -1, category: "A", typelem: 16},
 	{oid: 1001, name: "_bytea", typlen: -1, category: "A", typelem: 17},
+	{oid: 1003, name: "_name", typlen: -1, category: "A", typelem: 19},
 	{oid: 1005, name: "_int2", typlen: -1, category: "A", typelem: 21},
 	{oid: 1007, name: "_int4", typlen: -1, category: "A", typelem: 23},
 	{oid: 1009, name: "_text", typlen: -1, category: "A", typelem: 25},
@@ -54,6 +57,9 @@ var pgCatalogBuiltinTypes = []pgCatalogTypeDef{
 	{oid: 1016, name: "_int8", typlen: -1, category: "A", typelem: 20},
 	{oid: 1021, name: "_float4", typlen: -1, category: "A", typelem: 700},
 	{oid: 1022, name: "_float8", typlen: -1, category: "A", typelem: 701},
+	{oid: 1028, name: "_oid", typlen: -1, category: "A", typelem: 26},
+	{oid: 1231, name: "_numeric", typlen: -1, category: "A", typelem: 1700},
+	{oid: 3807, name: "_jsonb", typlen: -1, category: "A", typelem: 3802},
 }
 
 func normalizeVirtualCatalogName(name string) string {
@@ -463,7 +469,7 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		out := make([]catalogColumnInfo, 0, len(meta.Options.RowSchema.Columns))
 		for _, sc := range meta.Options.RowSchema.Columns {
-			oid, typlen, dataType, udtName := rowColTypeToCatalogMeta(sc.Type)
+			oid, typlen, dataType, udtName := rowColDefToCatalogMeta(sc)
 			out = append(out, catalogColumnInfo{
 				name:     sc.Name,
 				oid:      oid,

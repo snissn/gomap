@@ -541,6 +541,7 @@ func buildEmptyPartitionParentMemTable(meta collections.CollectionMeta, name, al
 		tbl.hidden = make([]bool, len(cols))
 		tbl.hidden[docColIdx] = true
 	}
+	markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 	return tbl.cloneWithAlias(alias, name)
 }
 
@@ -875,7 +876,7 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 			qr = append(qr, query.BytesValue(ids[ri]))
 		}
 		for ci, c := range schema.Columns {
-			if c.Type == collections.RowColJSON && !rvRow[ci].IsNull {
+			if c.Type == collections.RowColJSON && c.ArrayElementType == "" && !rvRow[ci].IsNull {
 				qr = append(qr, query.StringValue(string(rvRow[ci].Bytes)))
 			} else {
 				qr = append(qr, rowValueToQueryValue(c, rvRow[ci]))
