@@ -2602,6 +2602,15 @@ func (s *Server) compileQueryPlanForAggregate(
 	db string,
 	compiled *compiledMongoAggregate,
 ) (*query.CompiledPlan, int64, error) {
+	return s.compileQueryPlanForAggregateWithResolver(col, db, compiled, nil)
+}
+
+func (s *Server) compileQueryPlanForAggregateWithResolver(
+	col *collections.Collection,
+	db string,
+	compiled *compiledMongoAggregate,
+	resolver query.CollectionResolver,
+) (*query.CompiledPlan, int64, error) {
 	if col != nil && compiled.plan.VectorSearch != nil && compiled.vectorSearchPath != "" {
 		meta := col.MetaView()
 		var matchedIdx *collections.VectorIndexDefinition
@@ -2619,7 +2628,9 @@ func (s *Server) compileQueryPlanForAggregate(
 			return nil, 0, fmt.Errorf("Mongo gateway $vectorSearch path %q does not match vector index %q field %q", compiled.vectorSearchPath, matchedIdx.Name, matchedIdx.Field)
 		}
 	}
-	resolver := mongoDBCollectionResolver{server: s, db: db}
+	if resolver == nil {
+		resolver = mongoDBCollectionResolver{server: s, db: db}
+	}
 	var maxScan int64
 	if s.MaxFindScanDocuments < maxInt {
 		maxScan = int64(s.maxFindScanDocuments())
@@ -2695,7 +2706,17 @@ func (s *Server) executeCompiledMongoAggregate(
 	db string,
 	compiled *compiledMongoAggregate,
 ) ([]wire.Document, query.ExplainPlan, query.ExecutionStats, error) {
-	cp, maxScan, err := s.compileQueryPlanForAggregate(col, db, compiled)
+	return s.executeCompiledMongoAggregateWithResolver(ctx, col, db, compiled, nil)
+}
+
+func (s *Server) executeCompiledMongoAggregateWithResolver(
+	ctx context.Context,
+	col *collections.Collection,
+	db string,
+	compiled *compiledMongoAggregate,
+	resolver query.CollectionResolver,
+) ([]wire.Document, query.ExplainPlan, query.ExecutionStats, error) {
+	cp, maxScan, err := s.compileQueryPlanForAggregateWithResolver(col, db, compiled, resolver)
 	if err != nil {
 		return nil, query.ExplainPlan{}, query.ExecutionStats{}, err
 	}
