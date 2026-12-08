@@ -248,6 +248,9 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 				}
 				renamed := newMemTable(cte.Columns)
+				if len(mat.asPGArrayCols) > 0 {
+					renamed.asPGArrayCols = append([]bool(nil), mat.asPGArrayCols...)
+				}
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
