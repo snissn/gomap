@@ -148,6 +148,22 @@ func compileSelectWithContext(
 			}
 		}
 	}
+	if stmt.Unnest != nil && stmt.Unnest.Path != "" {
+		uPath := stmt.Unnest.Path
+		var decodeTarget string
+		if c.joinAlias != "" && strings.HasPrefix(uPath, c.joinAlias+".") {
+			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinAlias+".")); ok {
+				decodeTarget = strings.TrimSuffix(t, "[]")
+			}
+		} else if c.joinTable != "" && strings.HasPrefix(uPath, c.joinTable+".") {
+			if t, ok := rowSchemaArrayReadDecodeTarget(c.joinSchema, strings.TrimPrefix(uPath, c.joinTable+".")); ok {
+				decodeTarget = strings.TrimSuffix(t, "[]")
+			}
+		} else if t, ok := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, c.stripPrimaryPrefix(uPath)); ok {
+			decodeTarget = strings.TrimSuffix(t, "[]")
+		}
+		c.unnestDecodeTarget = decodeTarget
+	}
 
 	plan, err := c.buildPlan()
 	if err != nil {
@@ -192,18 +208,19 @@ func compileSelectWithContext(
 }
 
 type selectCompiler struct {
-	col           *collections.Collection
-	databaseName  string
-	sessionLookup func(string) (string, bool)
-	meta          collections.CollectionMeta
-	stmt          *SelectStmt
-	params        []ParamValue
-	primaryTable  string
-	primaryAlias  string
-	unnestAlias   string
-	joinTable     string
-	joinAlias     string
-	joinSchema    *collections.RowSchema
+	col                *collections.Collection
+	databaseName       string
+	sessionLookup      func(string) (string, bool)
+	meta               collections.CollectionMeta
+	stmt               *SelectStmt
+	params             []ParamValue
+	primaryTable       string
+	primaryAlias       string
+	unnestAlias        string
+	unnestDecodeTarget string
+	joinTable          string
+	joinAlias          string
+	joinSchema         *collections.RowSchema
 
 	textSearch            *query.TextSearchSpec
 	vectorSearch          *query.VectorSearchSpec
@@ -1064,6 +1081,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 		}
 		path := c.stripPrimaryPrefix(n.Path())
+		if c.unnestAlias != "" && c.unnestDecodeTarget != "" && path == c.unnestAlias {
+			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(c.unnestDecodeTarget))), nil
+		}
 		if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, path); needsDecode {
 			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(castTarget))), nil
 		}

@@ -181,6 +181,20 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 		t.Fatalf("f[1] * 100 = %g, want 1e20", scaled)
 	}
 
+	// Native CROSS JOIN UNNEST must restore element types for BYTEA[] and FLOAT8[].
+	if err := db.QueryRowContext(context.Background(), `SELECT octet_length(e) FROM arr_types CROSS JOIN UNNEST(bin) AS e WHERE id = 1 LIMIT 1`).Scan(&byteaLen); err != nil {
+		t.Fatalf("native UNNEST octet_length(e): %v", err)
+	}
+	if byteaLen != 4 {
+		t.Fatalf("native UNNEST octet_length(e) = %d, want 4", byteaLen)
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT e * 100 FROM arr_float_arith CROSS JOIN UNNEST(f) AS e WHERE id = 1 LIMIT 1`).Scan(&scaled); err != nil {
+		t.Fatalf("native UNNEST FLOAT8[] e * 100: %v", err)
+	}
+	if scaled != 1e20 {
+		t.Fatalf("native UNNEST FLOAT8[] e * 100 = %g, want 1e20", scaled)
+	}
+
 	// GROUP BY on array column still formats in PG array text format.
 	if got := arrayColsQueryString(t, db, `SELECT i4 FROM arr_types GROUP BY i4`); got != "{10,20,30}" {
 		t.Fatalf("SELECT i4 GROUP BY i4 = %q, want {10,20,30}", got)
