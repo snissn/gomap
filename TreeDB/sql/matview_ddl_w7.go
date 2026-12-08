@@ -34,6 +34,7 @@ type CreateMaterializedViewStmt struct {
 	QuerySQL    string
 	Query       *SelectStmt
 	WithNoData  bool
+	SearchPath  []string
 }
 
 func (*CreateMaterializedViewStmt) stmtNode() {}
@@ -57,10 +58,11 @@ type DropMaterializedViewStmt struct {
 func (*DropMaterializedViewStmt) stmtNode() {}
 
 type persistedMatViewRecord struct {
-	Name      string   `json:"name"`
-	SQL       string   `json:"sql"`
-	Columns   []string `json:"columns,omitempty"`
-	Populated bool     `json:"populated"`
+	Name       string   `json:"name"`
+	SQL        string   `json:"sql"`
+	Columns    []string `json:"columns,omitempty"`
+	Populated  bool     `json:"populated"`
+	SearchPath []string `json:"search_path,omitempty"`
 }
 
 type matViewWrappedStateErr struct {
@@ -346,13 +348,63 @@ func checkNotMatViewDML(ctx context.Context, mgr *collections.CollectionManager,
 			return matViewWrapErr(matViewSQLStateWrongObjectType, ErrUnsupportedSQL, "cannot change materialized view %q", target)
 		}
 		if s.Select != nil {
-			return checkSelectMatViewsPopulatedWithCol(ctx, mgr, mvCol, s.Select)
+			if err := checkSelectMatViewsPopulatedWithCol(ctx, mgr, mvCol, s.Select); err != nil {
+				return err
+			}
 		}
-		return nil
+		var refs []string
+		seen := make(map[string]bool)
+		cteScope := make(map[string]bool)
+		for _, row := range s.Rows {
+			for _, e := range row {
+				walkExprTableRefs(e, cteScope, seen, &refs)
+			}
+		}
+		for _, item := range s.Returning {
+			walkExprTableRefs(item.Expr, cteScope, seen, &refs)
+		}
+		return checkTableRefsPopulated(ctx, mgr, mvCol, refs, make(map[string]bool))
 	case *UpdateStmt:
 		target = s.Table
+		if _, ok, err := lookupMatViewInCol(mvCol, target); err != nil {
+			return err
+		} else if ok {
+			return matViewWrapErr(matViewSQLStateWrongObjectType, ErrUnsupportedSQL, "cannot change materialized view %q", target)
+		}
+		var refs []string
+		seen := make(map[string]bool)
+		cteScope := make(map[string]bool)
+		walkTableRefPtr(s.From, cteScope, seen, &refs)
+		for _, j := range s.FromJoins {
+			walkJoinTableRefs(j, cteScope, seen, &refs)
+		}
+		for _, a := range s.Assignments {
+			walkExprTableRefs(a.Value, cteScope, seen, &refs)
+		}
+		walkExprTableRefs(s.Where, cteScope, seen, &refs)
+		for _, item := range s.Returning {
+			walkExprTableRefs(item.Expr, cteScope, seen, &refs)
+		}
+		return checkTableRefsPopulated(ctx, mgr, mvCol, refs, make(map[string]bool))
 	case *DeleteStmt:
 		target = s.Table
+		if _, ok, err := lookupMatViewInCol(mvCol, target); err != nil {
+			return err
+		} else if ok {
+			return matViewWrapErr(matViewSQLStateWrongObjectType, ErrUnsupportedSQL, "cannot change materialized view %q", target)
+		}
+		var refs []string
+		seen := make(map[string]bool)
+		cteScope := make(map[string]bool)
+		walkTableRefPtr(s.Using, cteScope, seen, &refs)
+		for _, j := range s.UsingJoins {
+			walkJoinTableRefs(j, cteScope, seen, &refs)
+		}
+		walkExprTableRefs(s.Where, cteScope, seen, &refs)
+		for _, item := range s.Returning {
+			walkExprTableRefs(item.Expr, cteScope, seen, &refs)
+		}
+		return checkTableRefsPopulated(ctx, mgr, mvCol, refs, make(map[string]bool))
 	case *DropTableStmt:
 		target, notTable = s.Name, true
 	case *TruncateTableStmt:
@@ -429,6 +481,39 @@ func collectSelectTableRefs(sel *SelectStmt) []string {
 	return refs
 }
 
+func walkTableRefPtr(ref *TableRef, cteScope, seen map[string]bool, out *[]string) {
+	if ref == nil {
+		return
+	}
+	if ref.Subquery != nil {
+		walkSelectTableRefs(ref.Subquery, cteScope, seen, out)
+	} else if ref.TableFunc != nil {
+		for _, a := range ref.TableFunc.Args {
+			walkExprTableRefs(a, cteScope, seen, out)
+		}
+	} else if ref.Name != "" && !cteScope[strings.ToLower(ref.Name)] && !seen[ref.Name] {
+		seen[ref.Name] = true
+		*out = append(*out, ref.Name)
+	}
+}
+
+func walkJoinTableRefs(j *JoinClause, cteScope, seen map[string]bool, out *[]string) {
+	if j == nil {
+		return
+	}
+	if j.Subquery != nil {
+		walkSelectTableRefs(j.Subquery, cteScope, seen, out)
+	} else if j.TableFunc != nil {
+		for _, a := range j.TableFunc.Args {
+			walkExprTableRefs(a, cteScope, seen, out)
+		}
+	} else if j.Table != "" && !cteScope[strings.ToLower(j.Table)] && !seen[j.Table] {
+		seen[j.Table] = true
+		*out = append(*out, j.Table)
+	}
+	walkExprTableRefs(j.OnExpr, cteScope, seen, out)
+}
+
 func walkSelectTableRefs(sel *SelectStmt, outerCTEs, seen map[string]bool, out *[]string) {
 	if sel == nil {
 		return
@@ -440,37 +525,22 @@ func walkSelectTableRefs(sel *SelectStmt, outerCTEs, seen map[string]bool, out *
 			cteScope[k] = true
 		}
 		for _, cte := range sel.With {
-			if cte != nil {
+			if cte == nil {
+				continue
+			}
+			if cte.Query != nil && cte.Query.recursive != nil {
 				cteScope[strings.ToLower(cte.Name)] = true
 				walkSelectTableRefs(cte.Query, cteScope, seen, out)
+			} else {
+				walkSelectTableRefs(cte.Query, cteScope, seen, out)
+				cteScope[strings.ToLower(cte.Name)] = true
 			}
 		}
 	}
-	addRef := func(name string) {
-		if name != "" && !cteScope[strings.ToLower(name)] && !seen[name] {
-			seen[name] = true
-			*out = append(*out, name)
-		}
-	}
-	if sel.From.Subquery != nil {
-		walkSelectTableRefs(sel.From.Subquery, cteScope, seen, out)
-	} else {
-		addRef(sel.From.Name)
-	}
-	walkJoin := func(j *JoinClause) {
-		if j == nil {
-			return
-		}
-		if j.Subquery != nil {
-			walkSelectTableRefs(j.Subquery, cteScope, seen, out)
-		} else {
-			addRef(j.Table)
-		}
-		walkExprTableRefs(j.OnExpr, cteScope, seen, out)
-	}
-	walkJoin(sel.Join)
+	walkTableRefPtr(&sel.From, cteScope, seen, out)
+	walkJoinTableRefs(sel.Join, cteScope, seen, out)
 	for _, ej := range sel.ExtraJoins {
-		walkJoin(ej)
+		walkJoinTableRefs(ej, cteScope, seen, out)
 	}
 	for _, item := range sel.Select {
 		walkExprTableRefs(item.Expr, cteScope, seen, out)
@@ -587,6 +657,11 @@ type matViewMaterialized struct {
 }
 
 func materializeMatViewQuery(ctx context.Context, mgr *collections.CollectionManager, sel *SelectStmt, aliases []string, name string, withNoData bool, qOpts query.QueryOptions) (matViewMaterialized, error) {
+	if expanded, err := expandUserFunctionsInStmt(ctx, mgr, sel); err != nil {
+		return matViewMaterialized{}, err
+	} else if expSel, ok := expanded.(*SelectStmt); ok {
+		sel = expSel
+	}
 	var (
 		cols      []string
 		projTypes []string
@@ -728,7 +803,13 @@ func ExecCreateMaterializedView(ctx context.Context, mgr *collections.Collection
 		_, _ = mgr.DropCollection(stmt.Name)
 		return 0, err
 	}
-	rec := persistedMatViewRecord{Name: stmt.Name, SQL: stmt.QuerySQL, Columns: stmt.Columns, Populated: !stmt.WithNoData}
+	rec := persistedMatViewRecord{
+		Name:       stmt.Name,
+		SQL:        stmt.QuerySQL,
+		Columns:    stmt.Columns,
+		Populated:  !stmt.WithNoData,
+		SearchPath: append([]string(nil), stmt.SearchPath...),
+	}
 	if err := putMatViewRecord(mvCol, rec); err != nil {
 		_, _ = mgr.DropCollection(stmt.Name)
 		return 0, err
@@ -829,6 +910,13 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 	sel, ok := parsed.(*SelectStmt)
 	if !ok {
 		return fmt.Errorf("treedb/sql: materialized view %q does not contain a SELECT statement", stmt.Name)
+	}
+	if len(rec.SearchPath) > 0 {
+		if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, rec.SearchPath, sel); rErr != nil {
+			return rErr
+		} else if resolved != nil {
+			sel = resolved
+		}
 	}
 	m, err := materializeMatViewQuery(ctx, mgr, sel, rec.Columns, stmt.Name, false, qOpts)
 	if err != nil {
@@ -964,6 +1052,11 @@ func ExecDropMaterializedView(ctx context.Context, mgr *collections.CollectionMa
 	for _, mv := range allMVs {
 		if parsed, pErr := Parse(mv.SQL); pErr == nil {
 			if sel, ok := parsed.(*SelectStmt); ok {
+				if len(mv.SearchPath) > 0 {
+					if resolved, rErr := resolveSelectWithSearchPath(ctx, mgr, mv.SearchPath, sel); rErr == nil && resolved != nil {
+						sel = resolved
+					}
+				}
 				mvDeps[mv.Name] = collectSelectTableRefs(sel)
 			}
 		}

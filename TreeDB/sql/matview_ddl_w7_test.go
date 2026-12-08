@@ -331,3 +331,82 @@ func TestMatViewDDLW7_CascadeTransitiveThroughViews(t *testing.T) {
 		t.Fatalf("expected v2_chain to be dropped by CASCADE")
 	}
 }
+
+func TestMatViewDDLW7_UnpopulatedInMultiDMLTableFuncAndShadowingCTE(t *testing.T) {
+	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7MatViewMustExec(t, db, `CREATE TABLE dml_src (id INT PRIMARY KEY, v INT)`)
+	w7MatViewMustExec(t, db, `CREATE TABLE dml_dst (id INT PRIMARY KEY, v INT)`)
+	w7MatViewMustExec(t, db, `INSERT INTO dml_src (id, v) VALUES (1, 10)`)
+	w7MatViewMustExec(t, db, `INSERT INTO dml_dst (id, v) VALUES (1, 1)`)
+	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_unpop_dml AS SELECT id, v FROM dml_src WITH NO DATA`)
+
+	// UPDATE ... FROM unpopulated matview -> 55000.
+	_, err := db.Exec(`UPDATE dml_dst SET v = m.v FROM mv_unpop_dml AS m WHERE dml_dst.id = m.id`)
+	w7MatViewWantSQLState(t, err, "55000", `materialized view "mv_unpop_dml" has not been populated`)
+
+	// DELETE ... USING unpopulated matview -> 55000.
+	_, err = db.Exec(`DELETE FROM dml_dst USING mv_unpop_dml WHERE dml_dst.id = mv_unpop_dml.id`)
+	w7MatViewWantSQLState(t, err, "55000", `materialized view "mv_unpop_dml" has not been populated`)
+
+	// Table function argument referencing unpopulated matview -> 55000.
+	var dummy int64
+	err = db.QueryRow(`SELECT COUNT(*) FROM generate_series(1, (SELECT COUNT(*) FROM mv_unpop_dml))`).Scan(&dummy)
+	w7MatViewWantSQLState(t, err, "55000", `materialized view "mv_unpop_dml" has not been populated`)
+
+	// Nonrecursive CTE shadowing the matview name still references the underlying unpopulated matview -> 55000.
+	err = db.QueryRow(`WITH mv_unpop_dml AS (SELECT id FROM mv_unpop_dml) SELECT COUNT(*) FROM mv_unpop_dml`).Scan(&dummy)
+	w7MatViewWantSQLState(t, err, "55000", `materialized view "mv_unpop_dml" has not been populated`)
+}
+
+func TestMatViewDDLW7_UserFunctionExpansionOnCreateAndRefresh(t *testing.T) {
+	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7MatViewMustExec(t, db, `CREATE TABLE fn_src (id INT PRIMARY KEY, v INT)`)
+	w7MatViewMustExec(t, db, `INSERT INTO fn_src (id, v) VALUES (1, 5), (2, 10)`)
+	w7MatViewMustExec(t, db, `CREATE FUNCTION w7_mv_double(x INT) RETURNS INT LANGUAGE SQL AS $$ SELECT $1 * 2 $$`)
+	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_fn AS SELECT id, w7_mv_double(v) AS dv FROM fn_src`)
+
+	if got := w7MatViewQueryInt(t, db, `SELECT SUM(dv) FROM mv_fn`); got != 30 {
+		t.Fatalf("initial SUM(dv) = %d, want 30", got)
+	}
+
+	w7MatViewMustExec(t, db, `INSERT INTO fn_src (id, v) VALUES (3, 7)`)
+	w7MatViewMustExec(t, db, `REFRESH MATERIALIZED VIEW mv_fn`)
+	if got := w7MatViewQueryInt(t, db, `SELECT SUM(dv) FROM mv_fn`); got != 44 {
+		t.Fatalf("refreshed SUM(dv) = %d, want 44", got)
+	}
+}
+
+func TestMatViewDDLW7_SearchPathAndDropSchemaCascade(t *testing.T) {
+	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7MatViewMustExec(t, db, `CREATE SCHEMA mv_s`)
+	w7MatViewMustExec(t, db, `SET search_path TO mv_s`)
+	w7MatViewMustExec(t, db, `CREATE TABLE src (id INT PRIMARY KEY, v INT)`)
+	w7MatViewMustExec(t, db, `INSERT INTO src (id, v) VALUES (1, 10)`)
+	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_sp AS SELECT id, v FROM src`)
+	if got := w7MatViewQueryInt(t, db, `SELECT SUM(v) FROM mv_sp`); got != 10 {
+		t.Fatalf("initial mv_sp sum = %d, want 10", got)
+	}
+
+	// Switch search_path back to public; REFRESH must still resolve mv_s.src via persisted creation-time search_path.
+	w7MatViewMustExec(t, db, `SET search_path TO public`)
+	w7MatViewMustExec(t, db, `INSERT INTO mv_s.src (id, v) VALUES (2, 25)`)
+	w7MatViewMustExec(t, db, `REFRESH MATERIALIZED VIEW mv_s.mv_sp`)
+	if got := w7MatViewQueryInt(t, db, `SELECT SUM(v) FROM mv_s.mv_sp`); got != 35 {
+		t.Fatalf("refreshed mv_s.mv_sp sum = %d, want 35", got)
+	}
+
+	// DROP SCHEMA CASCADE must drop both backing collection and matview catalog entry.
+	w7MatViewMustExec(t, db, `DROP SCHEMA mv_s CASCADE`)
+	w7MatViewMustExec(t, db, `CREATE SCHEMA mv_s`)
+	w7MatViewMustExec(t, db, `CREATE TABLE mv_s.mv_sp (id INT PRIMARY KEY)`)
+	w7MatViewMustExec(t, db, `INSERT INTO mv_s.mv_sp (id) VALUES (99)`)
+	if got := w7MatViewQueryInt(t, db, `SELECT id FROM mv_s.mv_sp`); got != 99 {
+		t.Fatalf("recreated table mv_s.mv_sp id = %d, want 99", got)
+	}
+}
