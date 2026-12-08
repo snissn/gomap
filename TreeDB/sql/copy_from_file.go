@@ -202,7 +202,11 @@ func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 	if pos >= len(toks) || toks[pos].Kind != TokString {
 		return nil, fmt.Errorf("%w: COPY FROM requires a single-quoted file path or glob pattern", ErrSyntax)
 	}
-	spec.Pattern = unquoteCopyString(toks[pos])
+	decodedPattern, err := decodeSQLStringToken(toks[pos])
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid COPY FROM path string: %v", ErrSyntax, err)
+	}
+	spec.Pattern = decodedPattern
 	if strings.TrimSpace(spec.Pattern) == "" {
 		return nil, &SQLStateError{Code: "22023", Message: "treedb/sql: COPY FROM path cannot be empty"}
 	}
@@ -353,14 +357,6 @@ func copyTokenIdent(tok Token) (string, bool) {
 
 func isCopyIdentStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-}
-
-func unquoteCopyString(tok Token) string {
-	s := tok.Raw
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
-	}
-	return s
 }
 
 func unquoteCopyToken(tok Token) string {

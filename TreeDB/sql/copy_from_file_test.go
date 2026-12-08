@@ -368,4 +368,18 @@ func TestCopyFromFile_ArrayEnumSerialAndBracketFilenames(t *testing.T) {
 	if maxID != 11 {
 		t.Fatalf("post-COPY SERIAL MAX(id) = %d, want 11", maxID)
 	}
+
+	// 4. Filename containing an apostrophe (`O'Brien.jsonl`) escaped as `''` in SQL string literal.
+	apostropheFile := filepath.Join(dataDir, "O'Brien.jsonl")
+	if err := os.WriteFile(apostropheFile, []byte(`{"id":20,"label":"obrien"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapedSQLPath := strings.ReplaceAll(apostropheFile, "'", "''")
+	resApos, err := db.Exec(fmt.Sprintf(`COPY ser_tbl FROM '%s' (FORMAT jsonl)`, escapedSQLPath))
+	if err != nil {
+		t.Fatalf("COPY ser_tbl from O'Brien.jsonl: %v", err)
+	}
+	if n, _ := resApos.RowsAffected(); n != 1 {
+		t.Fatalf("COPY O'Brien.jsonl RowsAffected=%d, want 1", n)
+	}
 }
