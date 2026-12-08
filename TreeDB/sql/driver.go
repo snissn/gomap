@@ -90,6 +90,8 @@ type Connector struct {
 
 	vecOrdFilterHits   atomic.Int64
 	vecOrdFilterMisses atomic.Int64
+	qrGenHits          atomic.Int64
+	qrGenMisses        atomic.Int64
 
 	roles roleRegistry // CREATE/ALTER/DROP ROLE catalog (roles.go)
 }
@@ -117,6 +119,13 @@ type cachedCollectionHandle struct {
 	ordFilterMu    sync.Mutex
 	ordFilterClock uint64
 	ordFilters     map[cachedVectorOrdinalFilterKey]*cachedVectorOrdinalFilterEntry
+
+	qrMu       sync.Mutex
+	qrPrepared *collections.QueryReadyColumnPreparedGeneration
+	qrToken    collections.CollectionStateToken
+	qrRefs     int
+	qrRetiring bool
+	qrBuild    *qrInflightBuild
 }
 
 // VectorOrdinalFilterCacheStats returns cumulative PreparedVectorOrdinalFilter
@@ -242,7 +251,7 @@ func (c *Connector) acquireCollection(name string) (*collections.Collection, *ca
 		shouldClose := entry.refs == 0
 		c.colCacheMu.Unlock()
 		if shouldClose {
-			_ = entry.col.CloseVectorIndexPreparedSearchCache()
+			entry.closeCaches()
 		}
 	} else {
 		c.colCacheMu.Unlock()
@@ -262,7 +271,7 @@ func (c *Connector) acquireCollection(name string) (*collections.Collection, *ca
 		token: tok,
 		refs:  1,
 	}
-	var closeOld *collections.Collection
+	var closeOld *cachedCollectionHandle
 	c.colCacheMu.Lock()
 	if c.colCacheClosed {
 		// Connector.Close() already drained the cache; do not re-populate it.
@@ -278,13 +287,13 @@ func (c *Connector) acquireCollection(name string) (*collections.Collection, *ca
 	if prev := c.colCache[name]; prev != nil {
 		prev.retired = true
 		if prev.refs == 0 {
-			closeOld = prev.col
+			closeOld = prev
 		}
 	}
 	c.colCache[name] = newEntry
 	c.colCacheMu.Unlock()
 	if closeOld != nil {
-		_ = closeOld.CloseVectorIndexPreparedSearchCache()
+		closeOld.closeCaches()
 	}
 	return col, newEntry, nil
 }
@@ -293,15 +302,15 @@ func (c *Connector) releaseCollectionHandle(entry *cachedCollectionHandle) {
 	if c == nil || entry == nil {
 		return
 	}
-	var closeCol *collections.Collection
+	var closeEntry *cachedCollectionHandle
 	c.colCacheMu.Lock()
 	entry.refs--
 	if entry.retired && entry.refs == 0 {
-		closeCol = entry.col
+		closeEntry = entry
 	}
 	c.colCacheMu.Unlock()
-	if closeCol != nil {
-		_ = closeCol.CloseVectorIndexPreparedSearchCache()
+	if closeEntry != nil {
+		closeEntry.closeCaches()
 	}
 }
 
@@ -309,18 +318,18 @@ func (c *Connector) invalidateCollection(name string) {
 	if c == nil || name == "" {
 		return
 	}
-	var closeCol *collections.Collection
+	var closeEntry *cachedCollectionHandle
 	c.colCacheMu.Lock()
 	if entry := c.colCache[name]; entry != nil {
 		delete(c.colCache, name)
 		entry.retired = true
 		if entry.refs == 0 {
-			closeCol = entry.col
+			closeEntry = entry
 		}
 	}
 	c.colCacheMu.Unlock()
-	if closeCol != nil {
-		_ = closeCol.CloseVectorIndexPreparedSearchCache()
+	if closeEntry != nil {
+		closeEntry.closeCaches()
 	}
 }
 
@@ -328,7 +337,7 @@ func (c *Connector) closeCollectionCache() {
 	if c == nil {
 		return
 	}
-	var toClose []*collections.Collection
+	var toClose []*cachedCollectionHandle
 	c.colCacheMu.Lock()
 	c.colCacheClosed = true
 	for name, entry := range c.colCache {
@@ -336,13 +345,13 @@ func (c *Connector) closeCollectionCache() {
 		if entry != nil {
 			entry.retired = true
 			if entry.refs == 0 {
-				toClose = append(toClose, entry.col)
+				toClose = append(toClose, entry)
 			}
 		}
 	}
 	c.colCacheMu.Unlock()
-	for _, col := range toClose {
-		_ = col.CloseVectorIndexPreparedSearchCache()
+	for _, entry := range toClose {
+		entry.closeCaches()
 	}
 }
 
@@ -498,6 +507,13 @@ func (c *Connector) StreamSelectParams(
 	qopts.OmitRowID = true
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle
+	}
+	qopts.MaxMemoryBytes = effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
+	if effectiveAggMetaModeFromCtx(ctx) == aggMetaOff {
+		qopts.DisableAggregateMetadata = true
+	}
+	if cols, handled, rerr := tryStreamQueryReadySQL(ctx, col, colHandle, sel, params, qopts, validateCols, emit); handled {
+		return cols, true, rerr
 	}
 	cs, err := compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
@@ -791,6 +807,9 @@ type sqlConn struct {
 	txHasLocalSearchPath      bool
 	lastOnConflictInserted    int64
 	lastOnConflictUpdated     int64
+	aggMetaMode               aggregateMetadataMode
+	aggMetaModeSet            bool
+	sessionMaxMemBytes        int64
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -954,6 +973,9 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.txSavedSearchPath = nil
 	c.txSavedSearchPathSet = false
 	c.txHasLocalSearchPath = false
+	c.aggMetaMode = aggMetaAuto
+	c.aggMetaModeSet = false
+	c.sessionMaxMemBytes = 0
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
@@ -1003,6 +1025,12 @@ func checkNamedValue(nv *driver.NamedValue) error {
 }
 
 func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if showKind, ok := matchSQLSessionShow(queryStr); ok {
+		return c.querySessionShow(ctx, showKind, args)
+	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {
 		return nil, err
@@ -1023,11 +1051,13 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			return nil, fmt.Errorf("%w: multi-statement batches are not permitted inside a transaction", ErrTransactionsUnsupported)
 		}
 		type parsedBatchPart struct {
-			txnKind  sqlTxnControlKind
-			isTxn    bool
-			stmt     Stmt
-			parseErr error
-			nParams  int
+			txnKind    sqlTxnControlKind
+			isTxn      bool
+			sessionCmd sqlSessionSettingCmd
+			isSession  bool
+			stmt       Stmt
+			parseErr   error
+			nParams    int
 		}
 		parsed := make([]parsedBatchPart, len(parts))
 		remainingParams := len(args)
@@ -1036,6 +1066,15 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 		for i, part := range parts {
 			if kind, ok := matchSQLTxnControl(part); ok {
 				parsed[i] = parsedBatchPart{txnKind: kind, isTxn: true}
+				continue
+			}
+			if sessCmd, matched, sessErr := matchSQLSessionSet(part); matched {
+				if sessErr != nil {
+					parsed[i] = parsedBatchPart{parseErr: sessErr}
+					hasParseErr = true
+					continue
+				}
+				parsed[i] = parsedBatchPart{sessionCmd: sessCmd, isSession: true}
 				continue
 			}
 			stmt, err := c.connector.cfg.parseCache.Parse(part)
@@ -1085,6 +1124,15 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 				lastRes = res
 				continue
 			}
+			if p.isSession {
+				res, err := c.execSessionSetting(p.sessionCmd, nil)
+				if err != nil {
+					rollbackBatchTx()
+					return nil, err
+				}
+				lastRes = res
+				continue
+			}
 			if p.parseErr != nil {
 				rollbackBatchTx()
 				return nil, p.parseErr
@@ -1120,6 +1168,12 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 		}
 		return c.execSQLSavepointControl(ctx, kind, spName, args)
 	}
+	if sessCmd, matched, err := matchSQLSessionSet(queryStr); matched {
+		if err != nil {
+			return nil, err
+		}
+		return c.execSessionSetting(sessCmd, args)
+	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {
 		return nil, err
@@ -1143,6 +1197,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
 	ctx = c.withSearchPathSession(ctx)
+	ctx = c.withSessionSettings(ctx)
 	if resolved, err := c.resolveStmtSearchPath(ctx, stmt); err != nil {
 		return nil, err
 	} else {
@@ -1211,7 +1266,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if err != nil {
 			return nil, err
 		}
-		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 	case *UpdateStmt:
 		if len(s.Returning) == 0 {
 			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
@@ -1239,7 +1294,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if err != nil {
 			return nil, err
 		}
-		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		c.connector.recordUpdateStats(st)
 		return rows, err
 	case *DeleteStmt:
@@ -1269,7 +1324,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if err != nil {
 			return nil, err
 		}
-		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
@@ -1287,14 +1342,15 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if pErr != nil {
 		return nil, pErr
 	}
+	qopts := c.effectiveQueryOptsWithCtx(ctx)
 	if sel.HasExtended || selIsPart || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
-		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+		return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 	}
 	col, colHandle, err := c.connector.acquireCollection(sel.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
-				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+				return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 			}
 		}
 		return nil, err
@@ -1303,17 +1359,21 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if sel.Join != nil {
 		if _, jErr := c.connector.mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.Join.Table); vErr == nil && isView {
-				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+				return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 			}
 		}
 		if postJoinUnnestResolvesToJoin(c.connector.mgr, sel, nil) {
-			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+			return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 		}
 	}
-	qopts := c.connector.cfg.queryOpts
 	qopts.OmitRowID = true
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle
+	}
+	if sel.Explain && sel.Join == nil {
+		if rows, handled, rerr := tryExecColumnarExplain(ctx, c, col, colHandle, sel, params, qopts); handled {
+			return rows, rerr
+		}
 	}
 	if !sel.Explain && sel.Join == nil {
 		var pkFast preparedPKFastExec
@@ -1330,6 +1390,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			}
 			_ = sr.Close()
 		}
+		if rows, handled, rerr := tryExecQueryReadySQL(ctx, c, col, colHandle, sel, params, qopts); handled {
+			return rows, rerr
+		}
 	}
 	cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
@@ -1340,21 +1403,29 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return nil, err
 		}
 		plan := cs.Plan.Explain()
+		aggMode := c.effectiveAggMetaMode(ctx)
 		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
 			rowCount := 0
+			var execStats *query.ExecutionStats
 			start := time.Now()
 			if !cs.LimitZero {
 				res, err := cs.Plan.Execute(ctx)
 				if err != nil {
 					return nil, err
 				}
+				st := res.Stats
+				execStats = &st
 				n, err := countDriverRows(newQueryRows(cs, res))
 				if err != nil {
 					return nil, err
 				}
 				rowCount = n
 			}
-			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, time.Since(start))
+			elapsed := time.Since(start)
+			plan = enrichStandardExplainPlan(plan, sel.ExplainOpts, aggMode, execStats, elapsed, true)
+			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, elapsed)
+		} else {
+			plan = enrichStandardExplainPlan(plan, sel.ExplainOpts, aggMode, nil, 0, false)
 		}
 		return newExplainRows(cs.Collection, plan), nil
 	}
@@ -1396,6 +1467,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
 	ctx = c.withSearchPathSession(ctx)
+	ctx = c.withSessionSettings(ctx)
 	if m, ok := stmt.(*MaintenanceStmt); ok {
 		return c.execMaintenance(ctx, m, args)
 	}
@@ -1450,7 +1522,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			})
 		}
 		if len(s.Returning) > 0 {
-			rows, err := execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+			rows, err := execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -1460,7 +1532,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 			return driver.RowsAffected(n), nil
 		}
-		n, err := execInsertWithQueryOpts(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		n, err := execInsertWithQueryOpts(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1480,7 +1552,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			})
 		}
 		if len(s.Returning) > 0 {
-			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 			c.connector.recordUpdateStats(st)
 			if err != nil {
 				return nil, err
@@ -1491,7 +1563,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 			return driver.RowsAffected(n), nil
 		}
-		n, st, err := ExecUpdate(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		n, st, err := ExecUpdate(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		c.connector.recordUpdateStats(st)
 		if err != nil {
 			return nil, err
@@ -1512,7 +1584,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			})
 		}
 		if len(s.Returning) > 0 {
-			rows, err := execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+			rows, err := execDeleteReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 			if err != nil {
 				return nil, err
 			}
@@ -1522,7 +1594,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 			return driver.RowsAffected(n), nil
 		}
-		n, err := ExecDelete(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		n, err := ExecDelete(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		if err != nil {
 			return nil, err
 		}
@@ -1531,7 +1603,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	case *CreateTableStmt:
 		var tempOwner uint64
 		if s.AsSelect != nil {
-			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts, &tempOwner)
+			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx), &tempOwner)
 			if tempOwner != 0 {
 				c.trackTempTable(s.Name, tempOwner)
 			}
@@ -1613,7 +1685,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(0), nil
 
 	case *CreateMaterializedViewStmt:
-		n, err := ExecCreateMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		n, err := ExecCreateMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1621,7 +1693,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *RefreshMaterializedViewStmt:
-		if err := ExecRefreshMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts); err != nil {
+		if err := ExecRefreshMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
 			return nil, err
 		}
 		c.connector.invalidateCollection(s.Name)
