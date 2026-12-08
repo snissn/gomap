@@ -2955,6 +2955,12 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE TYPE", false
 	case *tdbsql.DropTypeStmt:
 		return false, "DROP TYPE", false
+	case *tdbsql.CreateDomainStmt:
+		return false, "CREATE DOMAIN", false
+	case *tdbsql.DropDomainStmt:
+		return false, "DROP DOMAIN", false
+	case *tdbsql.AlterTypeAddValueStmt:
+		return false, "ALTER TYPE", false
 	case *tdbsql.CreateFunctionStmt:
 		return false, "CREATE FUNCTION", false
 	case *tdbsql.DropFunctionStmt:

@@ -5637,7 +5637,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if isUserType {
 				retypedUserTypes[c.def.Name] = targetUT.Name
-				if targetUT.Kind == UserTypeEnum {
+				if targetUT.Kind == UserTypeEnum || targetUT.Kind == UserTypeDomain {
 					targetEnumByCol[c.def.Name] = targetUT
 				} else {
 					delete(targetEnumByCol, c.def.Name)

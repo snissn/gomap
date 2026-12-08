@@ -2443,11 +2443,9 @@ func prepareInsertDocsWithMgr(
 				var parsed map[string]any
 				if json.Unmarshal(raw, &parsed) == nil {
 					for colName, ut := range enumCols {
-						if val, present := parsed[colName]; present && val != nil {
-							s, ok := val.(string)
-							if !ok || !enumHasLabel(ut, s) {
-								return nil, nil, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, fmt.Sprintf("%v", val))
-							}
+						val, present := parsed[colName]
+						if err := validateJSONDocUserTypeValue(ut, val, present); err != nil {
+							return nil, nil, err
 						}
 					}
 				}
@@ -2939,6 +2937,11 @@ func prepareInsertRowSchema(
 			if sc.AutoIncrement && isDefaultKeywordExpr(expr) {
 				continue
 			}
+			if isDefaultKeywordExpr(expr) {
+				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
+					continue
+				}
+			}
 			rv, err := evalExprToRowValueWithMgr(expr, params, sc, mgr)
 			if err != nil {
 				return nil, nil, err
@@ -2978,6 +2981,15 @@ func prepareInsertRowSchema(
 					cells[si] = collections.RowInt64(nextVal)
 				}
 				assigned[si] = true
+			} else if !assigned[si] {
+				if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
+					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[si] = rv
+					assigned[si] = true
+				}
 			}
 		}
 		if idColIdx >= 0 && idColIdx < len(row) && hasDeclaredIDCol {

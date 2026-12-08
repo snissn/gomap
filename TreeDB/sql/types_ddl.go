@@ -34,6 +34,7 @@ type UserTypeKind string
 const (
 	UserTypeEnum      UserTypeKind = "enum"
 	UserTypeComposite UserTypeKind = "composite"
+	UserTypeDomain    UserTypeKind = "domain"
 )
 
 // CompositeFieldDef declares one attribute of a composite type.
@@ -63,10 +64,17 @@ type DropTypeStmt struct {
 func (*DropTypeStmt) stmtNode() {}
 
 type persistedUserType struct {
-	Name       string              `json:"name"`
-	Kind       UserTypeKind        `json:"kind"`
-	EnumLabels []string            `json:"enum_labels,omitempty"`
-	Fields     []CompositeFieldDef `json:"fields,omitempty"`
+	Name           string                 `json:"name"`
+	Kind           UserTypeKind           `json:"kind"`
+	EnumLabels     []string               `json:"enum_labels,omitempty"`
+	Fields         []CompositeFieldDef    `json:"fields,omitempty"`
+	BaseType       string                 `json:"base_type,omitempty"`
+	BaseVectorDims int                    `json:"base_vector_dims,omitempty"`
+	StorageType    string                 `json:"storage_type,omitempty"`
+	NotNull        bool                   `json:"not_null,omitempty"`
+	DefaultExpr    string                 `json:"default_expr,omitempty"`
+	DomainChecks   []persistedDomainCheck `json:"domain_checks,omitempty"`
+	resolvedParent *persistedUserType     `json:"-"`
 }
 
 type persistedTableTypeBindings struct {
@@ -179,7 +187,9 @@ func (p *parser) parseCreateType() (Stmt, error) {
 					return nil, err
 				}
 				if p.isIdentWord("COLLATE") {
-					return nil, fmt.Errorf("%w: COLLATE in composite type attribute is not supported", ErrUnsupportedSQL)
+					if _, err := p.parseCollateClause(); err != nil {
+						return nil, err
+					}
 				}
 				fields = append(fields, CompositeFieldDef{Name: fname, TypeName: typeName, VectorDims: vecDims})
 				if p.cur.Kind != TokComma {
@@ -303,6 +313,9 @@ func lookupUserType(mgr *collections.CollectionManager, rawName string) (*persis
 	if err := json.Unmarshal(raw, &ut); err != nil {
 		return nil, false, fmt.Errorf("treedb/sql: corrupt user type metadata for %q: %w", name, err)
 	}
+	if ut.Kind == UserTypeDomain {
+		resolveDomainParentsInCollection(col, &ut, 0)
+	}
 	return &ut, true, nil
 }
 
@@ -384,13 +397,20 @@ func ExecCreateType(ctx context.Context, mgr *collections.CollectionManager, stm
 
 // ExecDropType executes DROP TYPE [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
 func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt *DropTypeStmt) error {
+	if stmt == nil || len(stmt.Names) == 0 {
+		return fmt.Errorf("%w: nil or empty DROP TYPE statement", ErrSyntax)
+	}
+	return execDropUserTypes(ctx, mgr, stmt.Names, stmt.IfExists, stmt.Cascade, false)
+}
+
+func execDropUserTypes(ctx context.Context, mgr *collections.CollectionManager, names []string, ifExists, cascade, requireDomain bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if mgr == nil {
 		return errors.New("treedb/sql: nil CollectionManager")
 	}
-	if stmt == nil || len(stmt.Names) == 0 {
+	if len(names) == 0 {
 		return fmt.Errorf("%w: nil or empty DROP TYPE statement", ErrSyntax)
 	}
 
@@ -419,28 +439,36 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 	col, err := mgr.OpenCollection(reservedTypesCollection)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			if stmt.IfExists {
+			if ifExists {
 				return nil
 			}
-			return typeErr(sqlStateUndefinedObject, "type %q does not exist", normalizeUserTypeName(stmt.Names[0]))
+			return typeErr(sqlStateUndefinedObject, "type %q does not exist", normalizeUserTypeName(names[0]))
 		}
 		return err
 	}
 
-	dropSet := make(map[string]struct{}, len(stmt.Names))
+	dropSet := make(map[string]struct{}, len(names))
 	var toDrop []string
-	for _, rawName := range stmt.Names {
+	for _, rawName := range names {
 		name := normalizeUserTypeName(rawName)
 		if _, seen := dropSet[name]; seen {
 			continue
 		}
-		if raw, err := col.Get([]byte("type:" + name)); err != nil {
+		raw, err := col.Get([]byte("type:" + name))
+		if err != nil {
 			return err
-		} else if len(raw) == 0 {
-			if stmt.IfExists {
+		}
+		if len(raw) == 0 {
+			if ifExists {
 				continue
 			}
 			return typeErr(sqlStateUndefinedObject, "type %q does not exist", name)
+		}
+		if requireDomain {
+			var ut persistedUserType
+			if json.Unmarshal(raw, &ut) == nil && ut.Kind != UserTypeDomain {
+				return typeErr(typeSQLStateWrongObjectType, "%q is not a domain", name)
+			}
 		}
 		dropSet[name] = struct{}{}
 		toDrop = append(toDrop, name)
@@ -470,22 +498,34 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 		}
 	}
 
-	// Enforce RESTRICT or transitively expand CASCADE across dependent composite types.
+	// Enforce RESTRICT or transitively expand CASCADE across dependent composite types and domains.
 	for added := true; added; {
 		added = false
 		for tName, ut := range allTypes {
-			if _, dropping := dropSet[tName]; dropping || ut.Kind != UserTypeComposite {
+			if _, dropping := dropSet[tName]; dropping {
 				continue
 			}
-			for _, f := range ut.Fields {
-				if dep := normalizeUserTypeName(f.TypeName); func() bool { _, ok := dropSet[dep]; return ok }() {
-					if !stmt.Cascade {
+			switch ut.Kind {
+			case UserTypeComposite:
+				for _, f := range ut.Fields {
+					if dep := normalizeUserTypeName(f.TypeName); func() bool { _, ok := dropSet[dep]; return ok }() {
+						if !cascade {
+							return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", dep)
+						}
+						dropSet[tName] = struct{}{}
+						toDrop = append(toDrop, tName)
+						added = true
+						break
+					}
+				}
+			case UserTypeDomain:
+				if dep := normalizeUserTypeName(ut.BaseType); func() bool { _, ok := dropSet[dep]; return ok }() {
+					if !cascade {
 						return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", dep)
 					}
 					dropSet[tName] = struct{}{}
 					toDrop = append(toDrop, tName)
 					added = true
-					break
 				}
 			}
 		}
@@ -504,7 +544,7 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 		}
 		for colName, typeName := range b.Columns {
 			if _, dropping := dropSet[typeName]; dropping {
-				if !stmt.Cascade {
+				if !cascade {
 					return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", typeName)
 				}
 				tableColsToDrop[b.Table] = append(tableColsToDrop[b.Table], colName)
@@ -579,6 +619,13 @@ func mapSQLColumnTypeWithMgr(mgr *collections.CollectionManager, col ColumnDef) 
 	}
 	if ok && (ut.Kind == UserTypeEnum || ut.Kind == UserTypeComposite) {
 		return mapSQLColumnType(ColumnDef{TypeName: "TEXT"})
+	}
+	if ok && ut.Kind == UserTypeDomain {
+		st := ut.StorageType
+		if st == "" {
+			st = ut.BaseType
+		}
+		return mapSQLColumnType(ColumnDef{TypeName: st, VectorDims: ut.BaseVectorDims})
 	}
 	return mappedSQLColumnType{}, err
 }
@@ -932,7 +979,10 @@ func loadTableEnumColumnsCtx(ctx context.Context, mgr *collections.CollectionMan
 		if err := json.Unmarshal(tRaw, &ut); err != nil {
 			return nil, err
 		}
-		if ut.Kind == UserTypeEnum {
+		if ut.Kind == UserTypeEnum || ut.Kind == UserTypeDomain {
+			if ut.Kind == UserTypeDomain {
+				resolveDomainParentsInCollection(col, &ut, 0)
+			}
 			if out == nil {
 				out = make(map[string]*persistedUserType)
 			}
@@ -1021,31 +1071,17 @@ func enumHasLabel(ut *persistedUserType, val string) bool {
 }
 
 func evalUserTypeCastValue(v query.Value, ut *persistedUserType) (query.Value, error) {
-	if v.IsNullOrMissing() {
-		return query.NullValue(), nil
-	}
-	switch ut.Kind {
-	case UserTypeEnum:
-		if v.Kind != query.KindString {
-			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, formatValueForEnumError(v))
-		}
-		s := v.AsString()
-		if !enumHasLabel(ut, s) {
-			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, s)
-		}
-		return query.StringValue(s), nil
-	case UserTypeComposite:
-		if v.Kind == query.KindString {
-			return v, nil
-		}
-		return evalSQLCastValue(v, "TEXT")
-	default:
-		return query.Value{}, fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, ut.Name)
-	}
+	return evalUserTypeCastValueRec(v, ut, nil, 0)
 }
 
 func validateRowValueForEnum(ut *persistedUserType, rv collections.RowValue) error {
-	if ut == nil || ut.Kind != UserTypeEnum || rv.IsNull || enumHasLabel(ut, rv.String) {
+	if ut == nil {
+		return nil
+	}
+	if ut.Kind == UserTypeDomain {
+		return validateRowValueForDomain(ut, rv)
+	}
+	if ut.Kind != UserTypeEnum || rv.IsNull || enumHasLabel(ut, rv.String) {
 		return nil
 	}
 	return typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, rv.String)
@@ -1075,7 +1111,9 @@ func evalSQLCastExprValueWithLookup(innerAST Expr, v query.Value, targetType str
 		return res, nil
 	}
 	if ut, ok := lookupUserTypeFromSession(sessionLookup, targetType); ok {
-		return evalUserTypeCastValue(v, ut)
+		return evalUserTypeCastValueRec(v, ut, func(name string) (*persistedUserType, bool) {
+			return lookupUserTypeFromSession(sessionLookup, name)
+		}, 0)
 	}
 	return query.Value{}, err
 }
@@ -1088,7 +1126,7 @@ func evalSQLCastExprValueWithMgr(innerAST Expr, v query.Value, targetType string
 	if ut, ok, lErr := lookupUserType(mgr, targetType); lErr != nil {
 		return query.Value{}, lErr
 	} else if ok {
-		return evalUserTypeCastValue(v, ut)
+		return evalUserTypeCastValueRec(v, ut, nil, 0)
 	}
 	return query.Value{}, err
 }
@@ -1099,8 +1137,11 @@ func lowerSQLCastExprWithLookup(innerAST Expr, inner *query.Expr, targetType str
 		return expr, nil
 	}
 	if ut, ok := lookupUserTypeFromSession(sessionLookup, targetType); ok {
+		parentLookup := func(name string) (*persistedUserType, bool) {
+			return lookupUserTypeFromSession(sessionLookup, name)
+		}
 		if inner != nil && inner.Kind == query.ExprLiteral {
-			v, err := evalUserTypeCastValue(inner.Lit, ut)
+			v, err := evalUserTypeCastValueRec(inner.Lit, ut, parentLookup, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -1111,7 +1152,7 @@ func lowerSQLCastExprWithLookup(innerAST Expr, inner *query.Expr, targetType str
 			if len(args) != 1 {
 				return query.NullValue(), nil
 			}
-			return evalUserTypeCastValue(args[0], &utCopy)
+			return evalUserTypeCastValueRec(args[0], &utCopy, parentLookup, 0)
 		}, inner), nil
 	}
 	return nil, err
