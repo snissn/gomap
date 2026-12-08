@@ -270,3 +270,64 @@ func TestMatViewDDLW7_PersistenceAcrossReopen(t *testing.T) {
 		t.Fatalf("after reopen+refresh mv_unpop count = %d, want 3", got)
 	}
 }
+
+func TestMatViewDDLW7_FailedRefreshPreservesExistingSnapshot(t *testing.T) {
+	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7MatViewMustExec(t, db, `CREATE TABLE uniq_src (id INT PRIMARY KEY, code TEXT)`)
+	w7MatViewMustExec(t, db, `INSERT INTO uniq_src (id, code) VALUES (1, 'a'), (2, 'b')`)
+	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_uniq AS SELECT code FROM uniq_src`)
+	w7MatViewMustExec(t, db, `CREATE UNIQUE INDEX idx_mv_uniq_code ON mv_uniq (code)`)
+
+	if got := w7MatViewQueryInt(t, db, `SELECT COUNT(*) FROM mv_uniq`); got != 2 {
+		t.Fatalf("initial mv_uniq count = %d, want 2", got)
+	}
+
+	// Introduce a duplicate key in the source table so REFRESH violates the unique index.
+	w7MatViewMustExec(t, db, `INSERT INTO uniq_src (id, code) VALUES (3, 'a')`)
+	if _, err := db.Exec(`REFRESH MATERIALIZED VIEW mv_uniq`); err == nil {
+		t.Fatalf("expected REFRESH MATERIALIZED VIEW to fail on unique index violation, got nil")
+	}
+
+	// Original snapshot must remain intact (not cleared/empty).
+	if got := w7MatViewQueryInt(t, db, `SELECT COUNT(*) FROM mv_uniq`); got != 2 {
+		t.Fatalf("mv_uniq count after failed refresh = %d, want 2", got)
+	}
+
+	// Once duplicate is resolved, REFRESH succeeds with the updated snapshot.
+	w7MatViewMustExec(t, db, `DELETE FROM uniq_src WHERE id = 3`)
+	w7MatViewMustExec(t, db, `INSERT INTO uniq_src (id, code) VALUES (4, 'c')`)
+	w7MatViewMustExec(t, db, `REFRESH MATERIALIZED VIEW mv_uniq`)
+	if got := w7MatViewQueryInt(t, db, `SELECT COUNT(*) FROM mv_uniq`); got != 3 {
+		t.Fatalf("mv_uniq count after successful refresh = %d, want 3", got)
+	}
+}
+
+func TestMatViewDDLW7_CascadeTransitiveThroughViews(t *testing.T) {
+	db, cleanup := w7MatViewOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7MatViewMustExec(t, db, `CREATE TABLE base_chain (id INT PRIMARY KEY)`)
+	w7MatViewMustExec(t, db, `INSERT INTO base_chain (id) VALUES (1), (2)`)
+	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_root AS SELECT id FROM base_chain`)
+	w7MatViewMustExec(t, db, `CREATE VIEW v1_chain AS SELECT id FROM mv_root`)
+	w7MatViewMustExec(t, db, `CREATE VIEW v2_chain AS SELECT id FROM v1_chain`)
+	w7MatViewMustExec(t, db, `CREATE MATERIALIZED VIEW mv_leaf AS SELECT id FROM v1_chain`)
+
+	// Default RESTRICT blocks drop while dependent views exist.
+	_, err := db.Exec(`DROP MATERIALIZED VIEW mv_root`)
+	w7MatViewWantSQLState(t, err, "2BP01", `cannot drop materialized view "mv_root"`)
+
+	// CASCADE drops mv_root, v1_chain, v2_chain, and mv_leaf transitively.
+	w7MatViewMustExec(t, db, `DROP MATERIALIZED VIEW mv_root CASCADE`)
+
+	_, err = db.Exec(`DROP MATERIALIZED VIEW mv_leaf`)
+	w7MatViewWantSQLState(t, err, "42P01", `materialized view "mv_leaf" does not exist`)
+	if _, err := db.Exec(`DROP VIEW v1_chain`); err == nil {
+		t.Fatalf("expected v1_chain to be dropped by CASCADE")
+	}
+	if _, err := db.Exec(`DROP VIEW v2_chain`); err == nil {
+		t.Fatalf("expected v2_chain to be dropped by CASCADE")
+	}
+}

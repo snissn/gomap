@@ -854,7 +854,40 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 	if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
 		return err
 	}
-	if err != nil || !backingSchemaMatchesCols(col, m.colNames) {
+	var (
+		prevIDs  [][]byte
+		prevDocs [][]byte
+		prevMeta collections.CollectionMeta
+		hadCol   bool
+		recreate = err != nil || !backingSchemaMatchesCols(col, m.colNames)
+	)
+	if col != nil {
+		hadCol = true
+		prevMeta = col.Meta()
+		if prevIDs, prevDocs, err = snapshotMatViewDocsLocked(ctx, col); err != nil {
+			return err
+		}
+	}
+	restorePrevious := func() {
+		if !hadCol {
+			return
+		}
+		if recreate {
+			_, _ = mgr.DropCollection(stmt.Name)
+			if _, _, cErr := mgr.CreateCollectionWithStatus(prevMeta); cErr != nil {
+				return
+			}
+			if rCol, oErr := mgr.OpenCollection(stmt.Name); oErr == nil {
+				_ = restoreMatViewDocsLocked(rCol, prevIDs, prevDocs)
+			}
+			return
+		}
+		if rCol, oErr := mgr.OpenCollection(stmt.Name); oErr == nil {
+			_ = clearMatViewBackingLocked(ctx, rCol)
+			_ = restoreMatViewDocsLocked(rCol, prevIDs, prevDocs)
+		}
+	}
+	if recreate {
 		createStmt, bErr := buildMatViewBackingCreateStmt(stmt.Name, m, sel)
 		if bErr != nil {
 			return bErr
@@ -864,20 +897,49 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 		}
 		var created bool
 		if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, nil, &created, true); err != nil {
+			restorePrevious()
 			return err
 		}
 	} else if err := clearMatViewBackingLocked(ctx, col); err != nil {
+		restorePrevious()
 		return err
 	}
 
 	if len(m.rows) > 0 {
 		insStmt := &InsertStmt{Table: stmt.Name, Columns: m.colNames, Rows: valuesToLiteralExprRows(m.rows)}
 		if _, err := execInsertLocked(ctx, mgr, insStmt, -1, nil, defaultFormat, qOpts); err != nil {
+			restorePrevious()
 			return err
 		}
 	}
 	rec.Populated = true
 	return putMatViewRecord(mvCol, rec)
+}
+
+func snapshotMatViewDocsLocked(ctx context.Context, col *collections.Collection) ([][]byte, [][]byte, error) {
+	var ids, docs [][]byte
+	_, err := col.ScanDocumentsFunc(math.MaxInt, func(doc collections.DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ids = append(ids, append([]byte(nil), doc.ID...))
+		docs = append(docs, append([]byte(nil), doc.Document...))
+		return true, nil
+	})
+	return ids, docs, err
+}
+
+func restoreMatViewDocsLocked(col *collections.Collection, ids, docs [][]byte) error {
+	for start := 0; start < len(ids); start += 1024 {
+		end := start + 1024
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if _, err := col.InsertBatch(ids[start:end], docs[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ExecDropMaterializedView executes DROP MATERIALIZED VIEW [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
@@ -932,6 +994,30 @@ func ExecDropMaterializedView(ctx context.Context, mgr *collections.CollectionMa
 			}
 		}
 	}
+
+	var allViews []persistedViewRecord
+	viewDeps := make(map[string][]string)
+	if vCol, vErr := mgr.OpenCollection(reservedViewsCollection); vErr == nil {
+		_, scanErr := vCol.ScanDocumentsFunc(math.MaxInt, func(doc collections.DocumentRecord) (bool, error) {
+			var vRec persistedViewRecord
+			if len(doc.Document) == 0 || json.Unmarshal(doc.Document, &vRec) != nil {
+				return true, nil
+			}
+			allViews = append(allViews, vRec)
+			if parsed, pErr := Parse(vRec.SQL); pErr == nil {
+				if sel, ok := parsed.(*SelectStmt); ok {
+					viewDeps[vRec.Name] = collectSelectTableRefs(sel)
+				}
+			}
+			return true, nil
+		})
+		if scanErr != nil {
+			return nil, scanErr
+		}
+	}
+
+	// Fixed-point dependency closure across both materialized views and ordinary views.
+	var viewsToDrop []string
 	for changed := true; changed; {
 		changed = false
 		for _, mv := range allMVs {
@@ -950,32 +1036,21 @@ func ExecDropMaterializedView(ctx context.Context, mgr *collections.CollectionMa
 				}
 			}
 		}
-	}
-
-	var viewsToDrop []string
-	if vCol, vErr := mgr.OpenCollection(reservedViewsCollection); vErr == nil {
-		_, scanErr := vCol.ScanDocumentsFunc(math.MaxInt, func(doc collections.DocumentRecord) (bool, error) {
-			var vRec persistedViewRecord
-			if len(doc.Document) == 0 || json.Unmarshal(doc.Document, &vRec) != nil {
-				return true, nil
+		for _, vRec := range allViews {
+			if dropSet[vRec.Name] {
+				continue
 			}
-			if parsed, pErr := Parse(vRec.SQL); pErr == nil {
-				if sel, ok := parsed.(*SelectStmt); ok {
-					for _, ref := range collectSelectTableRefs(sel) {
-						if dropSet[ref] {
-							if !stmt.Cascade {
-								return false, matViewErr(matViewSQLStateDependentObjects, "cannot drop materialized view %q because other objects depend on it", ref)
-							}
-							viewsToDrop = append(viewsToDrop, vRec.Name)
-							break
-						}
+			for _, ref := range viewDeps[vRec.Name] {
+				if dropSet[ref] {
+					if !stmt.Cascade {
+						return nil, matViewErr(matViewSQLStateDependentObjects, "cannot drop materialized view %q because other objects depend on it", ref)
 					}
+					dropSet[vRec.Name] = true
+					viewsToDrop = append(viewsToDrop, vRec.Name)
+					changed = true
+					break
 				}
 			}
-			return true, nil
-		})
-		if scanErr != nil {
-			return nil, scanErr
 		}
 	}
 
