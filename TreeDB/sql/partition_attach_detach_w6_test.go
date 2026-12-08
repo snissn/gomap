@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
 	"strings"
@@ -309,5 +310,62 @@ func TestPartitionAttachDetachW6_ValidationErrorsAndIfExistsAndSubpartition(t *t
 	}
 	if _, err := db.Exec(`ALTER TABLE IF EXISTS plain DROP COLUMN id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("expected ErrUnsupportedSQL for ALTER TABLE IF EXISTS DROP COLUMN, got %v", err)
+	}
+}
+
+func TestPartitionAttachDetachW6_CheckConstraintsPrimaryKeyAndRLS(t *testing.T) {
+	mgr, db, done := w6PartAlterOpenDB(t)
+	defer done()
+
+	// Parent with PRIMARY KEY and CHECK constraint.
+	w6PartAlterMustExec(t, db, `CREATE TABLE orders (id BIGINT PRIMARY KEY, amount INT CHECK (amount > 0)) PARTITION BY RANGE (id)`)
+
+	// Child missing PRIMARY KEY -> 42804.
+	w6PartAlterMustExec(t, db, `CREATE TABLE orders_no_pk (id BIGINT NOT NULL, amount INT CHECK (amount > 0))`)
+	_, err := db.Exec(`ALTER TABLE orders ATTACH PARTITION orders_no_pk FOR VALUES FROM (0) TO (100)`)
+	w6PartAlterWantSQLState(t, err, "42804", "PRIMARY KEY")
+
+	// Child with PRIMARY KEY on wrong column -> 42804.
+	w6PartAlterMustExec(t, db, `CREATE TABLE orders_wrong_pk (id BIGINT NOT NULL, amount INT PRIMARY KEY CHECK (amount > 0))`)
+	_, err = db.Exec(`ALTER TABLE orders ATTACH PARTITION orders_wrong_pk FOR VALUES FROM (0) TO (100)`)
+	w6PartAlterWantSQLState(t, err, "42804", "PRIMARY KEY")
+
+	// Child missing parent CHECK constraint -> 23514.
+	w6PartAlterMustExec(t, db, `CREATE TABLE orders_no_chk (id BIGINT PRIMARY KEY, amount INT)`)
+	_, err = db.Exec(`ALTER TABLE orders ATTACH PARTITION orders_no_chk FOR VALUES FROM (0) TO (100)`)
+	w6PartAlterWantSQLState(t, err, "23514", "missing check constraint")
+
+	// Child with matching PRIMARY KEY and CHECK constraint attaches cleanly.
+	w6PartAlterMustExec(t, db, `CREATE TABLE orders_ok (id BIGINT PRIMARY KEY, amount INT CHECK (amount > 0))`)
+	w6PartAlterMustExec(t, db, `INSERT INTO orders_ok (id, amount) VALUES (10, 50)`)
+	w6PartAlterMustExec(t, db, `ALTER TABLE orders ATTACH PARTITION orders_ok FOR VALUES FROM (0) TO (100)`)
+
+	// RLS on an existing DEFAULT partition must require AllowBypass during ATTACH scan.
+	w6PartAlterMustExec(t, db, `CREATE TABLE rls_parent (id BIGINT NOT NULL, tenant_id TEXT) PARTITION BY RANGE (id)`)
+	w6PartAlterMustExec(t, db, `CREATE TABLE rls_def PARTITION OF rls_parent DEFAULT`)
+	w6PartAlterMustExec(t, db, `INSERT INTO rls_def (id, tenant_id) VALUES (50, 't-b')`)
+	defCol, err := mgr.OpenCollection("rls_def")
+	if err != nil {
+		t.Fatalf("OpenCollection(rls_def): %v", err)
+	}
+	defCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	w6PartAlterMustExec(t, db, `CREATE TABLE rls_new (id BIGINT NOT NULL, tenant_id TEXT)`)
+	// Without principal -> ErrRLSMissingPrincipal.
+	if _, err := db.ExecContext(context.Background(), `ALTER TABLE rls_parent ATTACH PARTITION rls_new FOR VALUES FROM (0) TO (100)`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+		t.Fatalf("ATTACH with RLS default partition (no principal) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	// Non-bypass tenant principal (cannot see 't-b' row in rls_def) -> ErrRLSDenied.
+	tenantCtx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t-a", SubjectID: "u1"})
+	if _, err := db.ExecContext(tenantCtx, `ALTER TABLE rls_parent ATTACH PARTITION rls_new FOR VALUES FROM (0) TO (100)`); !errors.Is(err, collections.ErrRLSDenied) {
+		t.Fatalf("ATTACH with RLS default partition (non-bypass) err=%v, want ErrRLSDenied", err)
+	}
+	// AllowBypass admin principal sees the conflicting row (id=50) in rls_def -> 23514.
+	adminCtx := collections.WithPrincipal(context.Background(), collections.Principal{SubjectID: "admin", AllowBypass: true})
+	_, err = db.ExecContext(adminCtx, `ALTER TABLE rls_parent ATTACH PARTITION rls_new FOR VALUES FROM (0) TO (100)`)
+	w6PartAlterWantSQLState(t, err, "23514", "default partition")
+	// AllowBypass admin principal attaching a non-conflicting range [100, 200) succeeds.
+	if _, err := db.ExecContext(adminCtx, `ALTER TABLE rls_parent ATTACH PARTITION rls_new FOR VALUES FROM (100) TO (200)`); err != nil {
+		t.Fatalf("ATTACH non-conflicting range with AllowBypass: %v", err)
 	}
 }

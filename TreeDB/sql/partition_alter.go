@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"slices"
+	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -150,6 +152,131 @@ func checkPartitionAlterRLS(ctx context.Context, table string, col *collections.
 	return nil
 }
 
+func collectAttachLockTargets(partCol *collections.Collection, parentName, childName string, isDefault bool) ([]string, error) {
+	set := map[string]struct{}{
+		parentName: {},
+		childName:  {},
+	}
+	if partCol != nil {
+		childSubtree, err := collectPartitionSubtreeTables(partCol, childName)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range childSubtree {
+			set[t] = struct{}{}
+		}
+		if !isDefault {
+			parentRec, ok, err := readPartitionMetaFromCol(partCol, parentName)
+			if err != nil {
+				return nil, err
+			}
+			if ok && parentRec != nil {
+				for _, sib := range parentRec.Children {
+					if sib.Bound.IsDefault {
+						defSubtree, err := collectPartitionSubtreeTables(partCol, sib.Name)
+						if err != nil {
+							return nil, err
+						}
+						for _, t := range defSubtree {
+							set[t] = struct{}{}
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	targets := make([]string, 0, len(set))
+	for t := range set {
+		targets = append(targets, t)
+	}
+	slices.Sort(targets)
+	return targets, nil
+}
+
+func acquirePartitionAttachLocks(ctx context.Context, mgr *collections.CollectionManager, parentName, childName string, isDefault bool) (func(), error) {
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		// Discover all tables that will be mutated or scanned (parent, child subtree,
+		// and any existing DEFAULT partition subtree) without holding table locks.
+		uPartDiscover, err := acquireTableWriteLock(ctx, mgr, reservedPartitionsCollection)
+		if err != nil {
+			unlockBarrier()
+			return nil, err
+		}
+		var partCol *collections.Collection
+		if c, openErr := mgr.OpenCollection(reservedPartitionsCollection); openErr == nil {
+			partCol = c
+		} else if !errors.Is(openErr, collections.ErrCollectionNotFound) {
+			uPartDiscover()
+			unlockBarrier()
+			return nil, openErr
+		}
+		targets, err := collectAttachLockTargets(partCol, parentName, childName, isDefault)
+		uPartDiscover()
+		if err != nil {
+			unlockBarrier()
+			return nil, err
+		}
+
+		// Acquire write locks on all targets in deterministic sorted order, then lock
+		// the partition catalog.
+		var unlocks []func()
+		releaseRound := func() {
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+		}
+		lockErr := error(nil)
+		for _, t := range targets {
+			u, err := acquireTableWriteLock(ctx, mgr, t)
+			if err != nil {
+				lockErr = err
+				break
+			}
+			unlocks = append(unlocks, u)
+		}
+		if lockErr != nil {
+			releaseRound()
+			unlockBarrier()
+			return nil, lockErr
+		}
+		uPart, err := acquireTableWriteLock(ctx, mgr, reservedPartitionsCollection)
+		if err != nil {
+			releaseRound()
+			unlockBarrier()
+			return nil, err
+		}
+		unlocks = append(unlocks, uPart)
+
+		// Verify the set of lock targets did not change while acquiring table locks.
+		var verifyCol *collections.Collection
+		if c, openErr := mgr.OpenCollection(reservedPartitionsCollection); openErr == nil {
+			verifyCol = c
+		} else if !errors.Is(openErr, collections.ErrCollectionNotFound) {
+			releaseRound()
+			unlockBarrier()
+			return nil, openErr
+		}
+		verified, err := collectAttachLockTargets(verifyCol, parentName, childName, isDefault)
+		if err != nil {
+			releaseRound()
+			unlockBarrier()
+			return nil, err
+		}
+		if slices.Equal(targets, verified) {
+			return func() {
+				releaseRound()
+				unlockBarrier()
+			}, nil
+		}
+		releaseRound()
+	}
+}
+
 func execAlterTableAttachPartition(ctx context.Context, mgr *collections.CollectionManager, parentName string, ifExists bool, act AlterTableAction) error {
 	childName := act.PartitionName
 	if childName == "" || act.PartitionBound == nil {
@@ -159,7 +286,7 @@ func execAlterTableAttachPartition(ctx context.Context, mgr *collections.Collect
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", childName)
 	}
 
-	unlock, err := acquirePartitionAlterLocks(ctx, mgr, parentName, childName)
+	unlock, err := acquirePartitionAttachLocks(ctx, mgr, parentName, childName, act.PartitionBound.IsDefault)
 	if err != nil {
 		return err
 	}
@@ -419,6 +546,10 @@ func extractVectorDimsByCol(meta collections.CollectionMeta) map[string]int {
 	return dims
 }
 
+func normalizeCheckExpr(expr string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(expr)), " ")
+}
+
 func validateAttachChildSchema(parentName string, parentMeta collections.CollectionMeta, childName string, childMeta collections.CollectionMeta) error {
 	parentCols := parentMeta.Options.RowSchema.Columns
 	childCols := childMeta.Options.RowSchema.Columns
@@ -426,6 +557,13 @@ func validateAttachChildSchema(parentName string, parentMeta collections.Collect
 	childByName := make(map[string]collections.RowColumnDef, len(childCols))
 	for _, c := range childCols {
 		childByName[c.Name] = c
+	}
+	parentHasPK := false
+	for _, pc := range parentCols {
+		if pc.PrimaryKey {
+			parentHasPK = true
+			break
+		}
 	}
 	parentByName := make(map[string]struct{}, len(parentCols))
 	parentVecDims := extractVectorDimsByCol(parentMeta)
@@ -444,6 +582,12 @@ func validateAttachChildSchema(parentName string, parentMeta collections.Collect
 		if !pc.Nullable && cc.Nullable {
 			return partErr("42804", "column %q in child table %q must be marked NOT NULL", pc.Name, childName)
 		}
+		if pc.PrimaryKey && !cc.PrimaryKey {
+			return partErr("42804", "child table %q must have PRIMARY KEY on column %q to match parent table %q", childName, pc.Name, parentName)
+		}
+		if parentHasPK && !pc.PrimaryKey && cc.PrimaryKey {
+			return partErr("42804", "child table %q has PRIMARY KEY on column %q which does not match parent table %q", childName, pc.Name, parentName)
+		}
 		if pc.Type == collections.RowColFloat32Vector && parentVecDims[pc.Name] != childVecDims[pc.Name] {
 			return partErr("42804", "child table %q column %q has vector dimension %d, expected %d",
 				childName, pc.Name, childVecDims[pc.Name], parentVecDims[pc.Name])
@@ -452,6 +596,17 @@ func validateAttachChildSchema(parentName string, parentMeta collections.Collect
 	for _, cc := range childCols {
 		if _, ok := parentByName[cc.Name]; !ok {
 			return partErr("42804", "child table %q contains column %q not in parent table %q", childName, cc.Name, parentName)
+		}
+	}
+	if len(parentMeta.Options.RowSchema.CheckConstraints) > 0 {
+		childChecks := make(map[string]struct{}, len(childMeta.Options.RowSchema.CheckConstraints))
+		for _, cc := range childMeta.Options.RowSchema.CheckConstraints {
+			childChecks[normalizeCheckExpr(cc.Expr)] = struct{}{}
+		}
+		for _, pc := range parentMeta.Options.RowSchema.CheckConstraints {
+			if _, ok := childChecks[normalizeCheckExpr(pc.Expr)]; !ok {
+				return partErr("23514", "child table %q is missing check constraint %q (%s)", childName, pc.Name, pc.Expr)
+			}
 		}
 	}
 	return nil
@@ -484,6 +639,9 @@ func collectPartitionSubtreeTables(partCol *collections.Collection, root string)
 func scanPartitionKeyTuples(ctx context.Context, mgr *collections.CollectionManager, table string, spec *PartitionSpec, colTypes []collections.RowColumnType) ([][]PartitionBoundDatum, error) {
 	col, err := mgr.OpenCollection(table)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkPartitionAlterRLS(ctx, table, col); err != nil {
 		return nil, err
 	}
 	postProj := make([]query.NamedExpr, len(spec.Columns))
