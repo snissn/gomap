@@ -404,6 +404,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	for i, item := range c.stmt.Select {
 		if item.Star {
+			if isExplicitZeroColumnTable(c.meta) {
+				continue
+			}
 			outIDIdx := len(c.outColumns)
 			srcIDIdx := len(postProject)
 			postProject = append(postProject,

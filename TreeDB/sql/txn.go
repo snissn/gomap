@@ -2866,6 +2866,28 @@ func loadCollectionToMemTableInTx(
 		return raw, query.NullValue(), false, nil
 	}
 
+	if isExplicitZeroColumnTable(meta) {
+		tbl := newMemTable(nil)
+		var scanned int64
+		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
+			scanned++
+			if scanned&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			tbl.rows = append(tbl.rows, []query.Value{})
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if truncated && opts.MaxScanDocs > 0 {
+			return nil, fmt.Errorf("treedb/sql: scan exceeded MaxScanDocs (%d) on table %q", opts.MaxScanDocs, name)
+		}
+		return tbl.cloneWithAlias(alias, name), nil
+	}
+
 	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
 		hasID := false
 		hasDoc := false
