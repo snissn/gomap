@@ -4400,6 +4400,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		outCols = append(outCols, a.name)
 	}
 	grpTbl := newMemTable(outCols)
+	for i, ge := range grpExprs {
+		if ge != nil && ge.slotOnly && src.isPGArray(ge.slotIdx) {
+			markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
+		}
+	}
 	grpTbl.databaseName = src.databaseName
 	grpTbl.sessionLookup = src.sessionLookup
 	grpTbl.rows = make([][]query.Value, 0, len(groups))

@@ -471,7 +471,9 @@ func rowValuesToQueryTuple(schema *collections.RowSchema, rv []collections.RowVa
 		case collections.RowColBytes:
 			tuple[i] = query.BytesValue(v.Bytes)
 		case collections.RowColJSON:
-			if len(v.Bytes) > 0 {
+			if col.ArrayElementType != "" {
+				tuple[i] = rowValueToQueryValue(col, v)
+			} else if len(v.Bytes) > 0 {
 				tuple[i] = query.StringValue(string(v.Bytes))
 			} else {
 				tuple[i] = query.StringValue(v.String)

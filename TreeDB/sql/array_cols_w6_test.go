@@ -238,7 +238,7 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 
 	// Subscripting and array_length still see native array values during evaluation.
 	var elem, length int64
-	if err := db.QueryRowContext(ctx, `SELECT nums[2], array_length(nums, 1) FROM arr_dml WHERE nums[1] = 10`).Scan(&elem, &length); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT nums[2], array_length(nums) FROM arr_dml WHERE nums[1] = 10`).Scan(&elem, &length); err != nil {
 		t.Fatalf("SELECT subscript/array_length: %v", err)
 	}
 	if elem != 20 || length != 3 {
@@ -269,6 +269,34 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 	arrayColsExec(t, db, `INSERT INTO arr_copy SELECT id, nums, tags FROM arr_dml WHERE id = 1`)
 	if got := arrayColsQueryString(t, db, `SELECT tags FROM arr_copy WHERE id = 1`); got != `{updated,"a,b"}` {
 		t.Fatalf("arr_copy tags = %q, want %q", got, `{updated,"a,b"}`)
+	}
+
+	// Lookup JOIN formats both local and foreign array columns in PG array text format.
+	var leftTags, rightTags string
+	if err := db.QueryRowContext(ctx, `SELECT a.tags, b.tags FROM arr_dml a JOIN arr_copy b ON a.id = b.id WHERE a.id = 1`).Scan(&leftTags, &rightTags); err != nil {
+		t.Fatalf("JOIN SELECT array cols: %v", err)
+	}
+	if leftTags != `{updated,"a,b"}` || rightTags != `{updated,"a,b"}` {
+		t.Fatalf("JOIN array cols = (%q, %q), want both {updated,\"a,b\"}", leftTags, rightTags)
+	}
+
+	// Extended GROUP BY (via CTE) preserves PG array formatting on grouped array key.
+	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT tags FROM arr_copy) SELECT tags FROM c GROUP BY tags`); got != `{updated,"a,b"}` {
+		t.Fatalf("CTE GROUP BY array col = %q, want %q", got, `{updated,"a,b"}`)
+	}
+
+	// CHECK constraint sees decoded native KindArray for array_length(a).
+	arrayColsExec(t, db, `CREATE TABLE arr_check (id INT PRIMARY KEY, a INT[], CHECK (array_length(a) = 2)) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_check (id, a) VALUES (1, '{10,20}')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_check (id, a) VALUES (2, '{10,20,30}')`); err == nil {
+		t.Fatalf("expected CHECK constraint failure for 3-element array")
+	}
+
+	// ON CONFLICT DO UPDATE must validate array target even when copying from a JSON column.
+	arrayColsExec(t, db, `CREATE TABLE arr_upsert (id INT PRIMARY KEY, a INT[], j JSON) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_upsert (id, a, j) VALUES (1, '{1,2}', '{"not":"an array"}')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_upsert (id, a, j) VALUES (1, '{3,4}', '{"not":"an array"}') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.j`); err == nil {
+		t.Fatalf("expected error assigning JSON object EXCLUDED.j to INT[] column in ON CONFLICT DO UPDATE")
 	}
 }
 

@@ -142,6 +142,11 @@ func compileSelectWithContext(
 	if stmt.Join != nil {
 		c.joinTable = stmt.Join.Table
 		c.joinAlias = stmt.Join.Alias
+		if resolver != nil && stmt.Join.Table != "" {
+			if jcol, jerr := resolver.OpenCollection(stmt.Join.Table); jerr == nil && jcol != nil {
+				c.joinSchema = jcol.Meta().Options.RowSchema
+			}
+		}
 	}
 
 	plan, err := c.buildPlan()
@@ -198,6 +203,7 @@ type selectCompiler struct {
 	unnestAlias   string
 	joinTable     string
 	joinAlias     string
+	joinSchema    *collections.RowSchema
 
 	textSearch            *query.TextSearchSpec
 	vectorSearch          *query.VectorSearchSpec
@@ -440,6 +446,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				srcIdx := ensureJoinObjCol()
 				outIdx := len(c.outColumns)
 				c.outColumns = append(c.outColumns, colName)
+				if rowSchemaHasArrayCol(c.joinSchema, fField) {
+					markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+				}
 				jExpr := query.Field(c.joinAlias + "." + fField)
 				c.outColExprs = append(c.outColExprs, jExpr)
 				c.outColIsVecDist = append(c.outColIsVecDist, false)
@@ -457,7 +466,11 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 		isPGArrayOut := false
 		if id, ok := item.Expr.(*IdentExpr); ok {
-			if rowSchemaHasArrayCol(c.meta.Options.RowSchema, c.stripPrimaryPrefix(id.Path())) {
+			if fField, ok := c.matchJoinField(id); ok {
+				if rowSchemaHasArrayCol(c.joinSchema, fField) {
+					isPGArrayOut = true
+				}
+			} else if rowSchemaHasArrayCol(c.meta.Options.RowSchema, c.stripPrimaryPrefix(id.Path())) {
 				isPGArrayOut = true
 			}
 		}
