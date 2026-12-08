@@ -1123,20 +1123,6 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
 	}
-	if isUserType {
-		if c.txTypeBindings == nil {
-			c.txTypeBindings = make(map[string]map[string]string)
-		}
-		if c.txTypeBindings[stmt.Table] == nil {
-			existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
-			cp := make(map[string]string, len(existingBindings)+1)
-			for k, v := range existingBindings {
-				cp[k] = v
-			}
-			c.txTypeBindings[stmt.Table] = cp
-		}
-		c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
-	}
 	return driver.RowsAffected(0), nil
 }
 
