@@ -1587,10 +1587,6 @@ func (r *TextV3Reader) scanLexiconBlockRange(startBlock, endBlock int, chunkLimi
 		if res.err != nil {
 			return res.err
 		}
-		if nextLaunch < len(chunks) && !stop.Load() {
-			launch(nextLaunch)
-			nextLaunch++
-		}
 		for k := c.startBlock; k < c.endBlock; k++ {
 			lm := r.lexBlocks[k]
 			rel := int(lm.blockOff - c.startOff)
@@ -1601,6 +1597,10 @@ func (r *TextV3Reader) scanLexiconBlockRange(startBlock, endBlock int, chunkLimi
 			if !cont {
 				return nil
 			}
+		}
+		if nextLaunch < len(chunks) && !stop.Load() {
+			launch(nextLaunch)
+			nextLaunch++
 		}
 	}
 	return nil
