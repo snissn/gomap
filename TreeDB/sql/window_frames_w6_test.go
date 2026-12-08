@@ -436,15 +436,14 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 
 	// Mixed int64 + larger float64 keys: int64 overflow boundary (MaxInt64 + 1) must stay finite.
 	ovfRows, err := db.Query(`
-		WITH t AS (
-			SELECT 1 AS id, 9223372036854775806 AS k
-			UNION ALL
-			SELECT 2 AS id, 9223372036854775807 AS k
-			UNION ALL
-			SELECT 3 AS id, 9223372036854777856.0 AS k
-		)
-		SELECT id, COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
-		FROM t ORDER BY id ASC
+		SELECT
+			id,
+			COUNT(*) OVER (
+				ORDER BY CASE id WHEN 1 THEN 9223372036854775806 WHEN 2 THEN 9223372036854775807 ELSE 9223372036854777856.0 END ASC
+				RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING
+			)
+		FROM wf_big_int
+		ORDER BY id ASC
 	`)
 	if err != nil {
 		t.Fatalf("query mixed int64/float64 overflow range: %v", err)
@@ -470,15 +469,14 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 
 	// Infinite float64 keys (±Infinity) stay in their own 0 PRECEDING..0 FOLLOWING frame.
 	infRows, err := db.Query(`
-		WITH t AS (
-			SELECT 1 AS id, CAST('-Infinity' AS DOUBLE PRECISION) AS k
-			UNION ALL
-			SELECT 2 AS id, 10.0 AS k
-			UNION ALL
-			SELECT 3 AS id, CAST('Infinity' AS DOUBLE PRECISION) AS k
-		)
-		SELECT id, COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING)
-		FROM t ORDER BY id ASC
+		SELECT
+			id,
+			COUNT(*) OVER (
+				ORDER BY CASE id WHEN 1 THEN CAST('-Infinity' AS DOUBLE PRECISION) WHEN 2 THEN 10.0 ELSE CAST('Infinity' AS DOUBLE PRECISION) END ASC
+				RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING
+			)
+		FROM wf_big_int
+		ORDER BY id ASC
 	`)
 	if err != nil {
 		t.Fatalf("query infinite float64 range: %v", err)
