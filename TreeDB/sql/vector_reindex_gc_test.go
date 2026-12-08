@@ -146,3 +146,154 @@ func TestSQLVectorReindexReclaimsSupersededAssetsAndQuantizedSession(t *testing.
 		}
 	}
 }
+
+func TestSQLVectorCosineNormalizedF32V1EndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	owner, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+
+	mgr := collections.NewCollectionManager(owner)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	db := tdbsql.OpenDB(mgr)
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	ctx := context.Background()
+
+	// Fail-closed DDL validation checks.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_rep_metric (
+		id INT NOT NULL,
+		emb VECTOR(8) NOT NULL
+	) ENGINE = vector WITH (metric = 'l2', vector_representation = 'cosine_normalized_f32_v1')`); err == nil {
+		t.Fatalf("expected error for l2 metric with cosine_normalized_f32_v1")
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_rep_null (
+		id INT NOT NULL,
+		emb VECTOR(8)
+	) ENGINE = vector WITH (metric = 'cosine', vector_representation = 'cosine_normalized_f32_v1')`); err == nil {
+		t.Fatalf("expected error for nullable vector column with cosine_normalized_f32_v1")
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE bad_rep_name (
+		id INT NOT NULL,
+		emb VECTOR(8) NOT NULL
+	) ENGINE = vector WITH (metric = 'cosine', vector_representation = 'bogus_v99')`); err == nil {
+		t.Fatalf("expected error for unknown vector_representation")
+	}
+
+	ddl := `CREATE TABLE vec_norm_p10 (
+		id INT NOT NULL,
+		cat TEXT NOT NULL,
+		emb VECTOR(16) NOT NULL
+	) ENGINE = vector WITH (
+		metric = 'cosine',
+		vector_representation = 'cosine_normalized_f32_v1',
+		vector_quant = 'scalar_u8',
+		m = 16,
+		ef_construction = 64,
+		ef_search = 64
+	)`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("CREATE TABLE cosine_normalized_f32_v1: %v", err)
+	}
+
+	col, err := mgr.OpenCollection("vec_norm_p10")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	meta := col.Meta()
+	if len(meta.VectorIndexes) != 1 || meta.VectorIndexes[0].Representation != collections.VectorIndexRepresentationCosineNormalizedF32V1 {
+		t.Fatalf("unexpected VectorIndexes=%+v", meta.VectorIndexes)
+	}
+
+	rng := rand.New(rand.NewSource(123))
+	makeRawVec := func() []float32 {
+		// Unnormalized non-zero vector — canonical typed admission normalizes it automatically.
+		vals := make([]float32, 16)
+		for i := range vals {
+			vals[i] = float32(rng.NormFloat64()*3.0 + 0.5)
+		}
+		return vals
+	}
+	makeVecLit := func() string {
+		v := makeRawVec()
+		parts := make([]string, len(v))
+		for i, x := range v {
+			parts[i] = fmt.Sprintf("%.5f", x)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	}
+
+	for i := 1; i <= 50; i++ {
+		if _, err := db.ExecContext(ctx, "INSERT INTO vec_norm_p10 (id, cat, emb) VALUES ($1, $2, $3)", i, fmt.Sprintf("c%d", i%5), makeRawVec()); err != nil {
+			t.Fatalf("INSERT id=%d: %v", i, err)
+		}
+	}
+	// Verify INSERT ... RETURNING also works through canonical typed admission.
+	var retID int
+	var retCat string
+	if err := db.QueryRowContext(ctx, "INSERT INTO vec_norm_p10 (id, cat, emb) VALUES ($1, $2, $3) RETURNING id, cat", 51, "c1", makeRawVec()).Scan(&retID, &retCat); err != nil {
+		t.Fatalf("INSERT RETURNING: %v", err)
+	}
+	if retID != 51 || retCat != "c1" {
+		t.Fatalf("INSERT RETURNING got id=%d cat=%q want 51/c1", retID, retCat)
+	}
+
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "REINDEX TABLE vec_norm_p10"); err != nil {
+		t.Fatalf("REINDEX TABLE: %v", err)
+	}
+
+	for _, mode := range []string{"quantized_rerank", "quantized_only", "exact"} {
+		qCtx := tdbsql.WithSessionParamLookup(ctx, func(name string) (string, bool) {
+			switch name {
+			case "hnsw.ef_search":
+				return "64", true
+			case "hnsw.query_mode":
+				return mode, true
+			case "hnsw.quantized_index":
+				return "scalar_u8", true
+			case "hnsw.rerank_candidates":
+				return "32", true
+			default:
+				return "", false
+			}
+		})
+		qLit := makeVecLit()
+		rows, err := db.QueryContext(qCtx, fmt.Sprintf("SELECT id, cat FROM vec_norm_p10 ORDER BY VECTOR_DISTANCE(emb, '%s', 'cosine') LIMIT 5", qLit))
+		if err != nil {
+			t.Fatalf("ANN SELECT mode=%s: %v", mode, err)
+		}
+		got := 0
+		for rows.Next() {
+			var id int
+			var cat string
+			if err := rows.Scan(&id, &cat); err != nil {
+				_ = rows.Close()
+				t.Fatalf("Scan mode=%s: %v", mode, err)
+			}
+			got++
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			t.Fatalf("rows.Err mode=%s: %v", mode, err)
+		}
+		_ = rows.Close()
+		if got != 5 {
+			t.Fatalf("mode=%s got %d rows want 5", mode, got)
+		}
+	}
+}

@@ -1433,7 +1433,11 @@ func execInsertReturning(
 		return nil, err
 	}
 
-	if format == collections.DocumentFormatTemplateV1 {
+	if hasCosineNormalizedF32V1(meta) {
+		if err := insertBatchCosineNormalizedF32V1(col, meta, ids, docs); err != nil {
+			return nil, err
+		}
+	} else if format == collections.DocumentFormatTemplateV1 {
 		var enc collections.TemplateV1Encoder
 		encoded := make([][]byte, len(docs))
 		for i, rawJSON := range docs {
