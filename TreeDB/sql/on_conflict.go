@@ -905,7 +905,7 @@ func execInsertOnConflictInTxWithTargetInner(
 			return 0, target, nil, err
 		}
 	} else {
-		ids, docs, err = prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+		ids, docs, err = prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
 		if err != nil {
 			return 0, target, nil, err
 		}

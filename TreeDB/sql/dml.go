@@ -144,7 +144,7 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		return execInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
 
-	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -2258,6 +2258,22 @@ func prepareInsertDocs(
 	idColIdx int,
 	docColIdx int,
 ) ([][]byte, [][]byte, error) {
+	return prepareInsertDocsWithMgr(context.Background(), nil, stmt, params, format, idColIdx, docColIdx)
+}
+
+func prepareInsertDocsWithMgr(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	format collections.DocumentFormat,
+	idColIdx int,
+	docColIdx int,
+) ([][]byte, [][]byte, error) {
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+	if err != nil {
+		return nil, nil, err
+	}
 	ids := make([][]byte, len(stmt.Rows))
 	docs := make([][]byte, len(stmt.Rows))
 
@@ -2266,7 +2282,7 @@ func prepareInsertDocs(
 			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
 		}
 		if idColIdx >= 0 && idColIdx < len(row) {
-			iv, err := evalDMLExpr(row[idColIdx], params)
+			iv, err := evalDMLExprWithMgr(row[idColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2280,7 +2296,7 @@ func prepareInsertDocs(
 		}
 
 		if docColIdx >= 0 && docColIdx < len(row) {
-			dv, err := evalDMLExpr(row[docColIdx], params)
+			dv, err := evalDMLExprWithMgr(row[docColIdx], params, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2290,6 +2306,19 @@ func prepareInsertDocs(
 				raw = dv.Bytes
 			default:
 				return nil, nil, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
+			}
+			if len(enumCols) > 0 {
+				var parsed map[string]any
+				if json.Unmarshal(raw, &parsed) == nil {
+					for colName, ut := range enumCols {
+						if val, present := parsed[colName]; present && val != nil {
+							s, ok := val.(string)
+							if !ok || !enumHasLabel(ut, s) {
+								return nil, nil, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, fmt.Sprintf("%v", val))
+							}
+						}
+					}
+				}
 			}
 			encoded, err := encodeRawDocForFormat(raw, format, ids[ri])
 			if err != nil {
@@ -2306,9 +2335,14 @@ func prepareInsertDocs(
 					setNestedMap(docMap, colName, nil)
 					continue
 				}
-				v, err := evalDMLExpr(row[ci], params)
+				v, err := evalDMLExprWithMgr(row[ci], params, mgr)
 				if err != nil {
 					return nil, nil, err
+				}
+				if ut, isEnum := enumCols[colName]; isEnum {
+					if v, err = evalUserTypeCastValue(v, ut); err != nil {
+						return nil, nil, err
+					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
 			}

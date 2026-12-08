@@ -337,3 +337,68 @@ func TestTypesDDLW6_AlterColumnTypeUserType(t *testing.T) {
 	w6TypesMustExec(t, db, `INSERT INTO notes (id, body) VALUES (3, 'anything')`)
 	w6TypesMustExec(t, db, `DROP TYPE mood RESTRICT`)
 }
+
+func TestTypesDDLW6_DocumentEngineEnumValidation(t *testing.T) {
+	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
+	w6TypesMustExec(t, db, `CREATE TABLE doc_moods (m mood) ENGINE = document`)
+	w6TypesMustExec(t, db, `INSERT INTO doc_moods (_id, m) VALUES ('1', 'happy')`)
+
+	// Non-row-schema prepareInsertDocs path must reject invalid enum labels with 22P02.
+	_, err := db.Exec(`INSERT INTO doc_moods (_id, m) VALUES ('2', 'invalid')`)
+	w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "invalid"`)
+}
+
+func TestTypesDDLW6_CreateTableLikePreservesUserTypes(t *testing.T) {
+	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
+	w6TypesMustExec(t, db, `CREATE TABLE like_src (id INT PRIMARY KEY, m mood)`)
+	w6TypesMustExec(t, db, `CREATE TABLE like_dst (LIKE like_src)`)
+	w6TypesMustExec(t, db, `DROP TABLE like_src`)
+
+	// Copied table must still enforce enum labels and block DROP TYPE RESTRICT.
+	w6TypesMustExec(t, db, `INSERT INTO like_dst (id, m) VALUES (1, 'ok')`)
+	_, err := db.Exec(`INSERT INTO like_dst (id, m) VALUES (2, 'bad')`)
+	w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "bad"`)
+	_, err = db.Exec(`DROP TYPE mood RESTRICT`)
+	w6TypesWantSQLState(t, err, "2BP01", `cannot drop type mood`)
+}
+
+func TestTypesDDLW6_TxCreateTableRejectsConcurrentlyDroppedType(t *testing.T) {
+	db, cleanup := w6TypesOpenNativeDB(t)
+	defer cleanup()
+
+	w6TypesMustExec(t, db, `CREATE TYPE race_mood AS ENUM ('a', 'b')`)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE tx_race (id INT PRIMARY KEY, m race_mood) ENGINE = row`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE TABLE in tx: %v", err)
+	}
+
+	// Another connection attempts DROP TYPE concurrently while tx is open.
+	// Because ExecDropType coordinates with txDDLBarrierLockKey, DROP TYPE
+	// cannot delete race_mood out from under the committing tx: either tx
+	// commits first and DROP TYPE fails with 2BP01, or DROP TYPE runs first
+	// and tx.Commit fails with 42704.
+	dropErrCh := make(chan error, 1)
+	go func() {
+		_, dErr := db.Exec(`DROP TYPE race_mood`)
+		dropErrCh <- dErr
+	}()
+
+	commitErr := tx.Commit()
+	dropErr := <-dropErrCh
+	if commitErr == nil {
+		w6TypesWantSQLState(t, dropErr, "2BP01", `cannot drop type race_mood`)
+	} else {
+		w6TypesWantSQLState(t, commitErr, "42704", `type "race_mood" does not exist`)
+	}
+}

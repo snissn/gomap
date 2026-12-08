@@ -193,7 +193,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		return nil, err
 	}
-	colBindings, err := collectColumnUserTypes(c.connector.mgr, stmt.Columns)
+	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +284,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		return nil, err
 	}
-	colBindings, err := collectColumnUserTypes(c.connector.mgr, stmt.Columns)
+	colBindings, err := collectCreateTableUserTypes(ctx, c.connector.mgr, stmt)
 	if err != nil {
 		return nil, err
 	}
@@ -337,6 +337,11 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	if err := checkNoIncomingForeignKeysInTx(c.connector.mgr, c.activeTx, stmt.Name, "drop"); err != nil {
 		return nil, err
+	}
+	if partMeta, ok, err := LookupTablePartitionMeta(c.connector.mgr, stmt.Name); err != nil {
+		return nil, err
+	} else if ok && partMeta != nil {
+		return nil, fmt.Errorf("%w: dropping a partitioned table or partition is not supported inside a transaction", ErrTransactionsUnsupported)
 	}
 	if err := c.activeTx.StageDropCollection(stmt.Name); err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
@@ -505,6 +510,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
+		return nil, err
+	}
 	colDef := stmt.Column
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return nil, fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
@@ -670,6 +678,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if err := rejectAlterOnPartitionedTable(c.connector.mgr, stmt.Table); err != nil {
+		return nil, err
 	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -1242,6 +1253,12 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		if st.StagedCreated || (st.SchemaAltered && st.ExistedInSnap) {
 			earlyPhaseSet[st.Name] = true
 		}
+	}
+
+	if err := validateReferencedUserTypesExist(mgr, typeBindings, droppedSet); err != nil {
+		cleanupRolledBackSerialSequences(mgr, tx)
+		_ = tx.Abort()
+		return err
 	}
 
 	// 3. Re-validate pending UNIQUE B-tree indexes on existing non-dropped,

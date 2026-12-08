@@ -405,10 +405,10 @@ func TestSQLDialect_WindowFunctions(t *testing.T) {
 		}
 	}
 
-	// Fail-closed: explicit ROWS/RANGE frame clauses and window in WHERE.
+	// Fail-closed: unsupported frame exclusions and window in WHERE.
 	for _, q := range []string{
-		`SELECT SUM(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM emp_win`,
-		`SELECT SUM(salary) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM emp_win`,
+		`SELECT SUM(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM emp_win`,
+		`SELECT SUM(salary) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM emp_win`,
 		`SELECT name FROM emp_win WHERE ROW_NUMBER() OVER (ORDER BY salary) = 1`,
 	} {
 		if _, err := db.Query(q); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {

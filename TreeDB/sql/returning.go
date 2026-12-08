@@ -1412,7 +1412,7 @@ func execInsertReturning(
 		return rows, nil
 	}
 
-	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}

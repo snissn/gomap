@@ -394,6 +394,17 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 		return fmt.Errorf("%w: nil or empty DROP TYPE statement", ErrSyntax)
 	}
 
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return err
+	}
+	barrierLocked := true
+	defer func() {
+		if barrierLocked && unlockBarrier != nil {
+			unlockBarrier()
+		}
+	}()
+
 	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
 	if err != nil {
 		return err
@@ -502,10 +513,12 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 	}
 
 	if len(tableColsToDrop) > 0 {
-		// Release the types catalog lock before invoking ALTER TABLE DROP COLUMN
-		// (which acquires the DDL barrier lock and updates _treedb_sql_types).
+		// Release the types catalog and DDL barrier locks before invoking
+		// ALTER TABLE DROP COLUMN (which acquires txDDLBarrierLockKey itself).
 		locked = false
 		unlock()
+		barrierLocked = false
+		unlockBarrier()
 		for tbl, colNames := range tableColsToDrop {
 			actions := make([]AlterTableAction, len(colNames))
 			for i, colName := range colNames {
@@ -520,7 +533,12 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 				return err
 			}
 		}
-		var lErr error
+		var bErr, lErr error
+		unlockBarrier, bErr = acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
+		if bErr != nil {
+			return bErr
+		}
+		barrierLocked = true
 		unlock, lErr = acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
 		if lErr != nil {
 			return lErr
@@ -563,6 +581,102 @@ func mapSQLColumnTypeWithMgr(mgr *collections.CollectionManager, col ColumnDef) 
 		return mappedSQLColumnType{rowType: collections.RowColString, colType: collections.ColumnStoreValueString}, nil
 	}
 	return mappedSQLColumnType{}, err
+}
+
+func recordCreateTableUserTypes(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) error {
+	bindings, err := collectCreateTableUserTypes(ctx, mgr, stmt)
+	if err != nil || len(bindings) == 0 {
+		return err
+	}
+	return persistTableColumnBindingsMap(ctx, mgr, stmt.Name, bindings)
+}
+
+func collectCreateTableUserTypes(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) (map[string]string, error) {
+	if mgr == nil || stmt == nil {
+		return nil, nil
+	}
+	var bindings map[string]string
+	for _, lc := range stmt.Likes {
+		srcBindings, err := loadTableColumnBindingsCtx(ctx, mgr, lc.SourceTable)
+		if err != nil {
+			return nil, err
+		}
+		for colName, typeName := range srcBindings {
+			if bindings == nil {
+				bindings = make(map[string]string)
+			}
+			bindings[colName] = typeName
+		}
+	}
+	explicit, err := collectColumnUserTypes(mgr, stmt.Columns)
+	if err != nil {
+		return nil, err
+	}
+	for colName, typeName := range explicit {
+		if bindings == nil {
+			bindings = make(map[string]string)
+		}
+		bindings[colName] = typeName
+	}
+	return bindings, nil
+}
+
+func validateReferencedUserTypesExist(mgr *collections.CollectionManager, typeBindings map[string]map[string]string, droppedSet map[string]bool) error {
+	if mgr == nil || len(typeBindings) == 0 {
+		return nil
+	}
+	checked := make(map[string]bool)
+	for tbl, cols := range typeBindings {
+		if droppedSet[tbl] || len(cols) == 0 {
+			continue
+		}
+		for _, typeName := range cols {
+			if checked[typeName] {
+				continue
+			}
+			_, ok, err := lookupUserType(mgr, typeName)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return typeErr(sqlStateUndefinedObject, "type %q does not exist", typeName)
+			}
+			checked[typeName] = true
+		}
+	}
+	return nil
+}
+
+func loadTableColumnBindingsCtx(ctx context.Context, mgr *collections.CollectionManager, tableName string) (map[string]string, error) {
+	if mgr == nil || tableName == "" {
+		return nil, nil
+	}
+	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
+		if raw, ok := lookup(typeTxColLookupPrefix + tableName); ok {
+			if raw == "" {
+				return nil, nil
+			}
+			var colMap map[string]string
+			_ = json.Unmarshal([]byte(raw), &colMap)
+			return colMap, nil
+		}
+	}
+	col, err := mgr.OpenCollection(reservedTypesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	raw, err := col.Get([]byte("col:" + tableName))
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	var b persistedTableTypeBindings
+	if json.Unmarshal(raw, &b) != nil || len(b.Columns) == 0 {
+		return nil, nil
+	}
+	return b.Columns, nil
 }
 
 func recordTableColumnUserTypes(ctx context.Context, mgr *collections.CollectionManager, tableName string, cols []ColumnDef) error {

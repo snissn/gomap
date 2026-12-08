@@ -1346,7 +1346,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return rows, nil
 	}
 
-	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, c.connector.mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1985,7 +1985,7 @@ func execInsertInTx(
 		return inserted, nil
 	}
 
-	ids, docs, err := prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
