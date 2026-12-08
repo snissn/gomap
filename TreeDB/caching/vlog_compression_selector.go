@@ -81,13 +81,10 @@ const (
 )
 
 var (
-	vlogAutoCandidatesNoDict                 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD}
-	vlogAutoCandidatesWithDict               = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
-	vlogAutoCandidatesWithDictNoLZ4          = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDict}
-	vlogAutoCandidatesNoDictWithMinLZ        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ}
-	vlogAutoCandidatesWithDictWithMinLZ      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
-	vlogAutoCandidatesWithDictNoLZ4WithMinLZ = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDict}
-	vlogSelectorBlockCodecs                  = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD}
+	vlogAutoCandidatesNoDict        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ}
+	vlogAutoCandidatesWithDict      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
+	vlogAutoCandidatesWithDictNoLZ4 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDict}
+	vlogSelectorBlockCodecs         = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD, valuelog.BlockCodecMinLZ}
 )
 
 var (
@@ -141,6 +138,10 @@ const (
 	// For large payloads, allow strong observed dict wins to override generic
 	// throughput scoring so we do not lock highly-compressible streams into
 	// block mode.
+	// Adaptive dict cutoff for MinLZ: payloads <= 16 KiB benefit from dictionary
+	// compression, whereas payloads > 16 KiB avoid dictLen offset inflation and
+	// run faster on no-dict block MinLZ.
+	vlogMinLZAdaptiveDictCutoffBytes      = 16 << 10
 	largePayloadDictPreferMinPayloadBytes = 32 << 10
 	largePayloadDictPreferMinSamples      = 4
 	largePayloadDictPreferAbsRatioMax     = 0.15
@@ -410,6 +411,16 @@ func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable boo
 	}
 	if bestDictCand == vlogAutoCandidateOff {
 		return vlogAutoCandidateOff, false
+	}
+	// Above the 16 KiB adaptive dict cutoff, do not force dict mode when no-dict
+	// MinLZ is already within 5% ratio at higher throughput.
+	if unitPayloadBytes > vlogMinLZAdaptiveDictCutoffBytes {
+		minlz := s.metric(vlogAutoCandidateBlockMinLZ)
+		if minlz.samples >= largePayloadDictPreferMinSamples &&
+			minlz.ratio <= dict.ratio*1.05 &&
+			minlz.throughput > dict.throughput {
+			return vlogAutoCandidateOff, false
+		}
 	}
 	bestBlock := s.metric(vlogAutoCandidateBlockSnappy)
 	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
@@ -939,21 +950,11 @@ func (s *vlogCompressionSelector) candidateLikelyBeneficial(c vlogAutoCandidate)
 }
 
 func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlogAutoCandidate {
-	includeMinLZ := s != nil && s.seedCodec == valuelog.BlockCodecMinLZ
 	if dictAvailable {
 		if s.disableDictLZ4 {
-			if includeMinLZ {
-				return vlogAutoCandidatesWithDictNoLZ4WithMinLZ[:]
-			}
 			return vlogAutoCandidatesWithDictNoLZ4[:]
 		}
-		if includeMinLZ {
-			return vlogAutoCandidatesWithDictWithMinLZ[:]
-		}
 		return vlogAutoCandidatesWithDict[:]
-	}
-	if includeMinLZ {
-		return vlogAutoCandidatesNoDictWithMinLZ[:]
 	}
 	return vlogAutoCandidatesNoDict[:]
 }
