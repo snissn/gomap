@@ -22,9 +22,9 @@ const (
 	reservedTypesCollection = "_treedb_sql_types"
 	typeLookupPrefix        = "\x00pgtype\x00"
 
-	sqlStateInvalidTextRepresentation = "22P02"
-	sqlStateDuplicateColumn           = "42701"
-	sqlStateDependentObjects          = "2BP01"
+	typeSQLStateInvalidTextRepresentation = "22P02"
+	typeSQLStateDuplicateColumn           = "42701"
+	typeSQLStateDependentObjects          = "2BP01"
 )
 
 // UserTypeKind identifies a user-defined PostgreSQL type kind.
@@ -357,7 +357,7 @@ func ExecCreateType(ctx context.Context, mgr *collections.CollectionManager, stm
 		for _, f := range stmt.Fields {
 			lower := strings.ToLower(f.Name)
 			if _, dup := seen[lower]; dup {
-				return typeErr(sqlStateDuplicateColumn, "column name %q specified more than once", f.Name)
+				return typeErr(typeSQLStateDuplicateColumn, "column name %q specified more than once", f.Name)
 			}
 			seen[lower] = struct{}{}
 			if _, err := mapSQLColumnType(ColumnDef{Name: f.Name, TypeName: f.TypeName, VectorDims: f.VectorDims}); err != nil {
@@ -463,7 +463,7 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 			for _, f := range ut.Fields {
 				if dep := normalizeUserTypeName(f.TypeName); func() bool { _, ok := dropSet[dep]; return ok }() {
 					if !stmt.Cascade {
-						return typeErr(sqlStateDependentObjects, "cannot drop type %s because other objects depend on it", dep)
+						return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", dep)
 					}
 					dropSet[tName] = struct{}{}
 					toDrop = append(toDrop, tName)
@@ -489,7 +489,7 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 		for colName, typeName := range b.Columns {
 			if _, dropping := dropSet[typeName]; dropping {
 				if !stmt.Cascade {
-					return typeErr(sqlStateDependentObjects, "cannot drop type %s because other objects depend on it", typeName)
+					return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", typeName)
 				}
 				delete(b.Columns, colName)
 				changed = true
@@ -735,11 +735,11 @@ func evalUserTypeCastValue(v query.Value, ut *persistedUserType) (query.Value, e
 	switch ut.Kind {
 	case UserTypeEnum:
 		if v.Kind != query.KindString {
-			return query.Value{}, typeErr(sqlStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, formatValueForEnumError(v))
+			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, formatValueForEnumError(v))
 		}
 		s := v.AsString()
 		if !enumHasLabel(ut, s) {
-			return query.Value{}, typeErr(sqlStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, s)
+			return query.Value{}, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, s)
 		}
 		return query.StringValue(s), nil
 	case UserTypeComposite:
@@ -756,7 +756,7 @@ func validateRowValueForEnum(ut *persistedUserType, rv collections.RowValue) err
 	if ut == nil || ut.Kind != UserTypeEnum || rv.IsNull || enumHasLabel(ut, rv.String) {
 		return nil
 	}
-	return typeErr(sqlStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, rv.String)
+	return typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, rv.String)
 }
 
 func validateUpdateOpsEnumColumns(mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) error {
