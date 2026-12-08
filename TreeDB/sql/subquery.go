@@ -5204,8 +5204,16 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
-			v, err := evalStaticParamExpr(item, params)
+			var lookup func(string) (string, bool)
+			if tbl != nil {
+				lookup = tbl.sessionLookup
+			}
+			v, err := evalStaticParamExprWithLookup(item, params, lookup)
 			if err != nil {
+				var stateErr *SQLStateError
+				if errors.As(err, &stateErr) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters", ErrUnsupportedSQL)
 			}
 			vals[i] = v
@@ -5283,7 +5291,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return lowerSQLCastExpr(n.Expr, ch, n.TargetType)
+		var lookup func(string) (string, bool)
+		if tbl != nil {
+			lookup = tbl.sessionLookup
+		}
+		return lowerSQLCastExprWithLookup(n.Expr, ch, n.TargetType, lookup)
 	case *ArrayExpr:
 		args := make([]*query.Expr, len(n.Elements))
 		allLit := true
@@ -5449,6 +5461,10 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 }
 
 func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
+	return evalStaticParamExprWithLookup(e, params, nil)
+}
+
+func evalStaticParamExprWithLookup(e Expr, params []ParamValue, lookup func(string) (string, bool)) (query.Value, error) {
 	switch n := e.(type) {
 	case *LiteralExpr:
 		return n.Val, nil
@@ -5458,19 +5474,15 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return params[n.Index].Val, nil
 	case *CastExpr:
-		v, err := evalStaticParamExpr(n.Expr, params)
+		v, err := evalStaticParamExprWithLookup(n.Expr, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}
-		normTarget, err := normalizeCastTargetType(n.TargetType)
-		if err != nil {
-			return query.Value{}, err
-		}
-		return evalSQLCastValue(v, normTarget)
+		return evalSQLCastExprValueWithLookup(n.Expr, v, n.TargetType, lookup)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
-			v, err := evalStaticParamExpr(elem, params)
+			v, err := evalStaticParamExprWithLookup(elem, params, lookup)
 			if err != nil {
 				return query.Value{}, err
 			}
@@ -5481,17 +5493,17 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return query.ArrayValue(vals), nil
 	case *SubscriptExpr:
-		arr, err := evalStaticParamExpr(n.Target, params)
+		arr, err := evalStaticParamExprWithLookup(n.Target, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}
-		idx, err := evalStaticParamExpr(n.Index, params)
+		idx, err := evalStaticParamExprWithLookup(n.Index, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return query.EvalArraySubscript(arr, idx)
 	case *UnaryExpr:
-		v, err := evalStaticParamExpr(n.Child, params)
+		v, err := evalStaticParamExprWithLookup(n.Child, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}

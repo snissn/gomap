@@ -623,6 +623,7 @@ type sqlSavepoint struct {
 	stagedTemplateJSON      map[string]map[string][]byte
 	txDDLOpsLen             int
 	txTempTables            map[string]bool
+	txTypeBindings          map[string]map[string]string
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
@@ -639,6 +640,7 @@ type sqlConn struct {
 	savepoints                []sqlSavepoint
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
+	txTypeBindings            map[string]map[string]string
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool
 	txDeferredFKChecks        []deferredFKCheck
@@ -981,6 +983,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return c.queryPreparedCommand(ctx, stmt, args)
 	}
 	ctx = c.withSeqSession(ctx)
+	ctx = c.withTypeSession(ctx)
 	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
 		return nil, err
 	} else {
@@ -1173,6 +1176,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return c.execPreparedCommandResult(ctx, stmt, args)
 	}
 	ctx = c.withSeqSession(ctx)
+	ctx = c.withTypeSession(ctx)
 	if m, ok := stmt.(*MaintenanceStmt); ok {
 		return c.execMaintenance(ctx, m, args)
 	}
@@ -1360,6 +1364,18 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *CreateTypeStmt:
+		if err := ExecCreateType(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropTypeStmt:
+		if err := ExecDropType(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	case *CreateFunctionStmt:
 		if err := ExecCreateFunction(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
@@ -1407,7 +1423,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
 		return 0
 	default:
 		return -1

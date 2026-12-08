@@ -3453,12 +3453,17 @@ func (p *parser) parseCastTypeName() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Allow optional schema prefix such as pg_catalog.int4.
+	// Allow optional schema prefix such as pg_catalog.int4 or myschema.my_enum.
 	if p.cur.Kind == TokDot {
 		p.advance()
-		name, err = p.expectIdent()
+		second, err := p.expectIdent()
 		if err != nil {
 			return "", err
+		}
+		if strings.EqualFold(name, "pg_catalog") || strings.EqualFold(name, "public") {
+			name = second
+		} else {
+			name = name + "." + second
 		}
 	}
 	upper := strings.ToUpper(name)
@@ -3649,6 +3654,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.isIdentWord("TABLE") {
 		return p.parseCreateTable(false)
 	}
+	if p.isIdentWord("TYPE") {
+		return p.parseCreateType()
+	}
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleCreate)
 	}
@@ -3797,6 +3805,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	}
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleDrop)
+	}
+	if p.isIdentWord("TYPE") {
+		return p.parseDropType()
 	}
 	if p.isIdentWord("FUNCTION") {
 		return p.parseDropFunction()
@@ -4794,6 +4805,18 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 	rawType, err := p.expectIdent()
 	if err != nil {
 		return "", 0, err
+	}
+	if p.cur.Kind == TokDot {
+		p.advance()
+		second, err := p.expectIdent()
+		if err != nil {
+			return "", 0, err
+		}
+		if strings.EqualFold(rawType, "public") || strings.EqualFold(rawType, "pg_catalog") {
+			rawType = second
+		} else {
+			rawType = rawType + "." + second
+		}
 	}
 	upper := strings.ToUpper(rawType)
 	if upper == "DOUBLE" && p.isIdentWord("PRECISION") {
