@@ -344,6 +344,48 @@ func TestClusterBootstrap_ConfigValidation(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "multi-replica TCP shard with non-numeric port RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1", RaftAddr: "127.0.0.1:notaport"},
+					{NodeID: "shard-a-n2", RaftAddr: "127.0.0.1:24002"},
+				}
+			},
+		},
+		{
+			name: "multi-replica TCP shard with overflowing port RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1", RaftAddr: "127.0.0.1:99999999999999999999999"},
+					{NodeID: "shard-a-n2", RaftAddr: "127.0.0.1:24002"},
+				}
+			},
+		},
+		{
+			name: "whitespace-only TLSCertFile treated as missing",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSCertFile = "   "
+				cfg.TLSKeyFile = "/tmp/key.pem"
+			},
+		},
+		{
+			name: "whitespace-only TLSCAFile with RequireClientCert",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSCertFile = "/tmp/cert.pem"
+				cfg.TLSKeyFile = "/tmp/key.pem"
+				cfg.TLSCAFile = " 	 "
+				cfg.RequireClientCert = true
+			},
+		},
+		{
+			name: "whitespace-only TLS cert and key cannot bypass non-loopback plaintext policy",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.MongoAddr = "0.0.0.0:27017"
+				cfg.TLSCertFile = "   "
+				cfg.TLSKeyFile = "   "
+			},
+		},
 	}
 
 	for _, tc := range cases {

@@ -144,10 +144,10 @@ func (f clusterConfigFile) toBootstrapConfig() mongogateway.ClusterBootstrapConf
 type bootstrapUserFlags []string
 
 func (b *bootstrapUserFlags) String() string {
-	if b == nil {
+	if b == nil || len(*b) == 0 {
 		return ""
 	}
-	return strings.Join(*b, ",")
+	return "[redacted]"
 }
 
 func (b *bootstrapUserFlags) Set(value string) error {
@@ -415,7 +415,7 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 			MongoAddr:   cfg.MongoAddr,
 			NativeAddr:  cfg.NativeAddr,
 			MetricsAddr: cfg.MetricsAddr,
-			TLSEnabled:  strings.TrimSpace(cfg.MongoAddr) != "" && cfg.TLSCertFile != "",
+			TLSEnabled:  strings.TrimSpace(cfg.MongoAddr) != "" && strings.TrimSpace(cfg.TLSCertFile) != "",
 			AuthEnabled: cfg.AuthenticationEnabled,
 			Shards:      shardNames,
 			RouteCount:  len(cfg.Routes),
@@ -470,7 +470,7 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 		MongoAddr:   srv.MongoAddr(),
 		NativeAddr:  srv.NativeAddr(),
 		MetricsAddr: srv.MetricsAddr(),
-		TLSEnabled:  srv.MongoAddr() != "" && cfg.TLSCertFile != "",
+		TLSEnabled:  srv.MongoAddr() != "" && strings.TrimSpace(cfg.TLSCertFile) != "",
 		AuthEnabled: cfg.AuthenticationEnabled,
 		Shards:      shardNames,
 	}
@@ -575,14 +575,14 @@ func parseBootstrapUserFlags(raw []string) ([]mongogateway.ClusterBootstrapUserC
 		return nil, nil
 	}
 	users := make([]mongogateway.ClusterBootstrapUserConfig, 0, len(raw))
-	for _, entry := range raw {
+	for i, entry := range raw {
 		parts := strings.SplitN(entry, ":", 3)
 		switch len(parts) {
 		case 2:
 			user := strings.TrimSpace(parts[0])
 			pass := parts[1]
 			if user == "" || pass == "" {
-				return nil, fmt.Errorf("invalid -bootstrap-user %q (expected non-empty user:pass or db:user:pass)", entry)
+				return nil, fmt.Errorf("invalid -bootstrap-user[%d]: username and password must be non-empty (expected user:pass or db:user:pass)", i)
 			}
 			users = append(users, mongogateway.ClusterBootstrapUserConfig{
 				Database: "admin",
@@ -594,7 +594,7 @@ func parseBootstrapUserFlags(raw []string) ([]mongogateway.ClusterBootstrapUserC
 			user := strings.TrimSpace(parts[1])
 			pass := parts[2]
 			if db == "" || user == "" || pass == "" {
-				return nil, fmt.Errorf("invalid -bootstrap-user %q (expected non-empty user:pass or db:user:pass)", entry)
+				return nil, fmt.Errorf("invalid -bootstrap-user[%d]: database, username, and password must be non-empty (expected user:pass or db:user:pass)", i)
 			}
 			users = append(users, mongogateway.ClusterBootstrapUserConfig{
 				Database: db,
@@ -602,7 +602,7 @@ func parseBootstrapUserFlags(raw []string) ([]mongogateway.ClusterBootstrapUserC
 				Password: pass,
 			})
 		default:
-			return nil, fmt.Errorf("invalid -bootstrap-user %q (expected user:pass or db:user:pass)", entry)
+			return nil, fmt.Errorf("invalid -bootstrap-user[%d]: missing separator (expected user:pass or db:user:pass)", i)
 		}
 	}
 	return users, nil

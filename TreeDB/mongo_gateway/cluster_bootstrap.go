@@ -135,13 +135,16 @@ func (cfg ClusterBootstrapConfig) Validate() error {
 			}
 		}
 	}
-	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
+	tlsCertFile := strings.TrimSpace(cfg.TLSCertFile)
+	tlsKeyFile := strings.TrimSpace(cfg.TLSKeyFile)
+	tlsCAFile := strings.TrimSpace(cfg.TLSCAFile)
+	if (tlsCertFile == "") != (tlsKeyFile == "") {
 		return errors.New("mongogateway: cluster bootstrap TLSCertFile and TLSKeyFile must be supplied together")
 	}
-	if cfg.RequireClientCert && cfg.TLSCAFile == "" {
+	if cfg.RequireClientCert && tlsCAFile == "" {
 		return errors.New("mongogateway: cluster bootstrap TLSCAFile is required when RequireClientCert is enabled")
 	}
-	if cfg.RequireClientCert && cfg.TLSCertFile == "" {
+	if cfg.RequireClientCert && tlsCertFile == "" {
 		return errors.New("mongogateway: cluster bootstrap TLSCertFile and TLSKeyFile are required when RequireClientCert is enabled")
 	}
 	if cfg.TLSMinVersion != 0 && cfg.TLSMinVersion != tls.VersionTLS12 && cfg.TLSMinVersion != tls.VersionTLS13 {
@@ -150,7 +153,7 @@ func (cfg ClusterBootstrapConfig) Validate() error {
 	if cfg.TLSHandshakeTimeout < 0 {
 		return fmt.Errorf("mongogateway: cluster bootstrap tls_handshake_timeout must be >= 0 (got %s)", cfg.TLSHandshakeTimeout)
 	}
-	if mongoAddr := strings.TrimSpace(cfg.MongoAddr); mongoAddr != "" && cfg.TLSCertFile == "" {
+	if mongoAddr := strings.TrimSpace(cfg.MongoAddr); mongoAddr != "" && tlsCertFile == "" {
 		if !isLoopbackHostPort(mongoAddr) {
 			if cfg.AuthenticationEnabled {
 				return fmt.Errorf("mongogateway: cluster bootstrap refusing password authentication on plaintext non-loopback mongo_addr %q; configure TLS", mongoAddr)
@@ -239,10 +242,12 @@ func validateStaticRaftAddr(raw string) error {
 	if port == "" || port == "0" {
 		return fmt.Errorf("static raft_addr %q must specify a non-ephemeral port", addr)
 	}
-	if portNum, err := strconv.Atoi(port); err == nil {
-		if portNum <= 0 || portNum > 65535 {
-			return fmt.Errorf("static raft_addr %q port %d out of range [1, 65535]", addr, portNum)
-		}
+	portNum, err := strconv.Atoi(port)
+	if err != nil {
+		return fmt.Errorf("static raft_addr %q must specify a numeric port in [1, 65535]: %w", addr, err)
+	}
+	if portNum <= 0 || portNum > 65535 {
+		return fmt.Errorf("static raft_addr %q port %d out of range [1, 65535]", addr, portNum)
 	}
 	return nil
 }
@@ -375,6 +380,9 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	cfg.TLSCertFile = strings.TrimSpace(cfg.TLSCertFile)
+	cfg.TLSKeyFile = strings.TrimSpace(cfg.TLSKeyFile)
+	cfg.TLSCAFile = strings.TrimSpace(cfg.TLSCAFile)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}

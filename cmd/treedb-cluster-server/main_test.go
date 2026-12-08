@@ -411,4 +411,24 @@ func TestRunArgs_ValidateTLSAuthAndStaticRaftAddr(t *testing.T) {
 	if parsed[1].Database != "mydb" || parsed[1].Username != "bob" || parsed[1].Password != "pass:with:colons" {
 		t.Fatalf("unexpected parsed[1]: %+v", parsed[1])
 	}
+
+	// 4. Malformed -bootstrap-user errors and flag String() must never leak passwords.
+	for _, bad := range []string{":supersecret123", "admin::supersecret123", "supersecret123"} {
+		var outBuf, errBuf bytes.Buffer
+		err := runArgs(context.Background(), []string{"-mode", "validate", "-auth", "-bootstrap-user", bad}, &outBuf, &errBuf)
+		if err == nil {
+			t.Fatalf("expected error for malformed -bootstrap-user %q, got nil", bad)
+		}
+		if strings.Contains(err.Error(), "supersecret123") || strings.Contains(errBuf.String(), "supersecret123") {
+			t.Fatalf("malformed -bootstrap-user leaked password: err=%q stderr=%q", err.Error(), errBuf.String())
+		}
+	}
+	var flagVals bootstrapUserFlags
+	if got := flagVals.String(); got != "" {
+		t.Fatalf("empty bootstrapUserFlags.String()=%q want empty", got)
+	}
+	_ = flagVals.Set("alice:supersecret123")
+	if got := flagVals.String(); got != "[redacted]" || strings.Contains(got, "supersecret123") {
+		t.Fatalf("populated bootstrapUserFlags.String()=%q want [redacted]", got)
+	}
 }
