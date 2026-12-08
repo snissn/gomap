@@ -22,6 +22,15 @@ var (
 	ErrUnsupportedPlan = errors.New("query: unsupported plan")
 )
 
+// VectorOrdinalFilterCache caches compiled *collections.PreparedVectorOrdinalFilter
+// instances across repeated filtered vector ANN queries on the same collection
+// state. Implementations must be safe for concurrent use and invalidate entries
+// whenever the underlying collection state changes (e.g. via CollectionStateToken).
+type VectorOrdinalFilterCache interface {
+	GetVectorOrdinalFilter(indexName, filterSignature string) (*collections.PreparedVectorOrdinalFilter, int64, bool)
+	PutVectorOrdinalFilter(indexName, filterSignature string, filter *collections.PreparedVectorOrdinalFilter, allowCount int64)
+}
+
 // QueryOptions configures query semantics, resource limits, parallelism, and bound parameters.
 type QueryOptions struct {
 	NullSemantics     NullSemantics
@@ -34,6 +43,9 @@ type QueryOptions struct {
 	// OmitRowID skips copying Row.ID into materialized QueryResult rows when
 	// callers (such as TreeDB/sql) only consume Row.Values.
 	OmitRowID bool
+	// VectorOrdinalFilterCache optionally caches compiled PreparedVectorOrdinalFilter
+	// instances across repeated filtered vector ANN queries.
+	VectorOrdinalFilterCache VectorOrdinalFilterCache
 }
 
 func (o QueryOptions) effectiveMaxMemoryBytes() int64 {

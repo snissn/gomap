@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -441,6 +442,25 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 	var resp collections.VectorIndexSearchResponse
 	var err error
 	if len(cp.indexPreds) > 0 {
+		var (
+			filterCache = cp.opts.VectorOrdinalFilterCache
+			filterSig   string
+			canCache    bool
+		)
+		if filterCache != nil && !cp.col.RLSEnabled() {
+			filterSig, canCache = encodeVectorIndexFilterSignature(cp.indexCombinator, cp.indexPreds)
+		}
+		if canCache {
+			if prepared, cachedAllowCount, hit := filterCache.GetVectorOrdinalFilter(cp.vectorIndex, filterSig); hit && prepared != nil {
+				stats.IndexCandidates += cachedAllowCount
+				resp, err = cp.col.SearchVectorIndexWithOrdinalFilter(ctx, vecOpts, prepared)
+				if err != nil {
+					return nil, err
+				}
+				goto handleVectorResults
+			}
+		}
+
 		sets := make([]collections.SortedDocIDSet, len(cp.indexPreds))
 		for i, pred := range cp.indexPreds {
 			s, err := cp.col.EvaluateIndexPredicate(ctx, pred)
@@ -456,7 +476,16 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 		} else {
 			allowSet = collections.IntersectSortedDocIDSets(sets...)
 		}
-		resp, err = cp.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
+		if canCache {
+			if prepared, pErr := cp.col.PrepareVectorOrdinalFilter(cp.vectorIndex, allowSet); pErr == nil && prepared != nil {
+				filterCache.PutVectorOrdinalFilter(cp.vectorIndex, filterSig, prepared, int64(allowSet.Len()))
+				resp, err = cp.col.SearchVectorIndexWithOrdinalFilter(ctx, vecOpts, prepared)
+			} else {
+				resp, err = cp.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
+			}
+		} else {
+			resp, err = cp.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
+		}
 	} else {
 		resp, err = cp.col.SearchVectorIndex(vecOpts)
 	}
@@ -464,6 +493,7 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 		return nil, err
 	}
 
+handleVectorResults:
 	stats.RowsExamined = int64(len(resp.Results))
 	if needDocs {
 		stats.PrimaryDocsRead = int64(len(resp.Results))
@@ -480,6 +510,126 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 		}
 	}
 	return cp.processSearchHits(ctx, hits, stats)
+}
+
+func encodeVectorIndexFilterSignature(combinator collections.IndexedPredicateCombinator, preds []collections.IndexedScalarPredicate) (string, bool) {
+	if len(preds) == 0 {
+		return "", false
+	}
+	var b []byte
+	b = append(b, "c:"...)
+	b = strconv.AppendInt(b, int64(len(combinator)), 10)
+	b = append(b, ':')
+	b = append(b, combinator...)
+	b = append(b, ";n:"...)
+	b = strconv.AppendInt(b, int64(len(preds)), 10)
+	for _, p := range preds {
+		b = append(b, "|i:"...)
+		b = strconv.AppendInt(b, int64(len(p.IndexName)), 10)
+		b = append(b, ':')
+		b = append(b, p.IndexName...)
+		b = append(b, ";o:"...)
+		b = strconv.AppendInt(b, int64(len(p.Op)), 10)
+		b = append(b, ':')
+		b = append(b, p.Op...)
+		b = append(b, ";p:"...)
+		b = strconv.AppendInt(b, int64(len(p.Prefix)), 10)
+		for _, pv := range p.Prefix {
+			var ok bool
+			b, ok = appendFilterSigValue(b, pv)
+			if !ok {
+				return "", false
+			}
+		}
+		switch p.Op {
+		case collections.IndexedPredicateEq:
+			b = append(b, ";v:"...)
+			var ok bool
+			b, ok = appendFilterSigValue(b, p.Value)
+			if !ok {
+				return "", false
+			}
+		case collections.IndexedPredicateIn:
+			b = append(b, ";vs:"...)
+			b = strconv.AppendInt(b, int64(len(p.Values)), 10)
+			for _, vv := range p.Values {
+				var ok bool
+				b, ok = appendFilterSigValue(b, vv)
+				if !ok {
+					return "", false
+				}
+			}
+		case collections.IndexedPredicateRange:
+			b = append(b, ";l:"...)
+			var ok bool
+			b, ok = appendFilterSigRangeBound(b, p.Lower)
+			if !ok {
+				return "", false
+			}
+			b = append(b, ";u:"...)
+			b, ok = appendFilterSigRangeBound(b, p.Upper)
+			if !ok {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+	}
+	return string(b), true
+}
+
+func appendFilterSigRangeBound(b []byte, bound collections.IndexRangeBound) ([]byte, bool) {
+	if bound.Unbounded {
+		return append(b, 'U'), true
+	}
+	if bound.Inclusive {
+		b = append(b, 'I')
+	} else {
+		b = append(b, 'E')
+	}
+	return appendFilterSigValue(b, bound.Value)
+}
+
+func appendFilterSigValue(b []byte, v any) ([]byte, bool) {
+	switch x := v.(type) {
+	case nil:
+		return append(b, "(N)"...), true
+	case bool:
+		if x {
+			return append(b, "(B1)"...), true
+		}
+		return append(b, "(B0)"...), true
+	case int:
+		b = append(b, "(I"...)
+		b = strconv.AppendInt(b, int64(x), 10)
+		return append(b, ')'), true
+	case int64:
+		b = append(b, "(I"...)
+		b = strconv.AppendInt(b, x, 10)
+		return append(b, ')'), true
+	case uint64:
+		b = append(b, "(U"...)
+		b = strconv.AppendUint(b, x, 10)
+		return append(b, ')'), true
+	case float64:
+		b = append(b, "(F"...)
+		b = strconv.AppendUint(b, math.Float64bits(x), 16)
+		return append(b, ')'), true
+	case string:
+		b = append(b, "(S"...)
+		b = strconv.AppendInt(b, int64(len(x)), 10)
+		b = append(b, ':')
+		b = append(b, x...)
+		return append(b, ')'), true
+	case []byte:
+		b = append(b, "(Y"...)
+		b = strconv.AppendInt(b, int64(len(x)), 10)
+		b = append(b, ':')
+		b = append(b, x...)
+		return append(b, ')'), true
+	default:
+		return nil, false
+	}
 }
 
 // --- Route 3b: Text BM25F ---

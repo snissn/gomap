@@ -1291,7 +1291,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					Representation:   vectorRepresentation,
 					QuantizedIndexes: vectorQuantized,
 				}
-				if len(vecDef.QuantizedIndexes) > 0 || isNormalizedCosine {
+				if len(vecDef.QuantizedIndexes) > 0 || isNormalizedCosine || cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn {
 					vecDef.Strategy = collections.VectorIndexStrategyColumnGraph
 				}
 				initialVectorIndexes = []collections.VectorIndexDefinition{vecDef}
@@ -1330,7 +1330,8 @@ func buildCreateTableMetaWithTxAndCatalog(
 		if err != nil {
 			return err
 		}
-		if vectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1 && opts.ColumnStore != nil {
+		if (vectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1 ||
+			(engine == collections.EngineVector && cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn)) && opts.ColumnStore != nil {
 			opts.ColumnStore.RetainedPayload = collections.ColumnRetainedPayloadNonColumn
 			opts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingJSON
 		}

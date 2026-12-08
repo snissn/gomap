@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -87,14 +88,133 @@ type Connector struct {
 	colCache       map[string]*cachedCollectionHandle
 	colCacheClosed bool
 
+	vecOrdFilterHits   atomic.Int64
+	vecOrdFilterMisses atomic.Int64
+
 	roles roleRegistry // CREATE/ALTER/DROP ROLE catalog (roles.go)
 }
 
+const maxVectorOrdinalFilterCacheEntries = 64
+
+type cachedVectorOrdinalFilterKey struct {
+	indexName       string
+	filterSignature string
+}
+
+type cachedVectorOrdinalFilterEntry struct {
+	filter     *collections.PreparedVectorOrdinalFilter
+	allowCount int64
+	lastUsed   uint64
+}
+
 type cachedCollectionHandle struct {
+	owner   *Connector
 	col     *collections.Collection
 	token   collections.CollectionStateToken
 	refs    int
 	retired bool
+
+	ordFilterMu    sync.Mutex
+	ordFilterClock uint64
+	ordFilters     map[cachedVectorOrdinalFilterKey]*cachedVectorOrdinalFilterEntry
+}
+
+// VectorOrdinalFilterCacheStats returns cumulative PreparedVectorOrdinalFilter
+// cache hit and miss counts observed by this Connector.
+func (c *Connector) VectorOrdinalFilterCacheStats() (hits, misses int64) {
+	if c == nil {
+		return 0, 0
+	}
+	return c.vecOrdFilterHits.Load(), c.vecOrdFilterMisses.Load()
+}
+
+func (h *cachedCollectionHandle) GetVectorOrdinalFilter(indexName, filterSignature string) (*collections.PreparedVectorOrdinalFilter, int64, bool) {
+	if h == nil || h.col == nil || !h.token.Available() {
+		return nil, 0, false
+	}
+	curTok, err := h.col.CaptureStateToken()
+	if err != nil || curTok != h.token {
+		h.ordFilterMu.Lock()
+		h.ordFilters = nil
+		h.ordFilterMu.Unlock()
+		if h.owner != nil {
+			h.owner.vecOrdFilterMisses.Add(1)
+		}
+		return nil, 0, false
+	}
+	key := cachedVectorOrdinalFilterKey{
+		indexName:       indexName,
+		filterSignature: filterSignature,
+	}
+	h.ordFilterMu.Lock()
+	entry := h.ordFilters[key]
+	if entry != nil && entry.filter != nil {
+		h.ordFilterClock++
+		entry.lastUsed = h.ordFilterClock
+		f, allowCount := entry.filter, entry.allowCount
+		h.ordFilterMu.Unlock()
+		if h.owner != nil {
+			h.owner.vecOrdFilterHits.Add(1)
+		}
+		return f, allowCount, true
+	}
+	h.ordFilterMu.Unlock()
+	if h.owner != nil {
+		h.owner.vecOrdFilterMisses.Add(1)
+	}
+	return nil, 0, false
+}
+
+func (h *cachedCollectionHandle) PutVectorOrdinalFilter(indexName, filterSignature string, filter *collections.PreparedVectorOrdinalFilter, allowCount int64) {
+	if h == nil || h.col == nil || filter == nil || !h.token.Available() {
+		return
+	}
+	curTok, err := h.col.CaptureStateToken()
+	if err != nil || curTok != h.token {
+		h.ordFilterMu.Lock()
+		h.ordFilters = nil
+		h.ordFilterMu.Unlock()
+		return
+	}
+	key := cachedVectorOrdinalFilterKey{
+		indexName:       indexName,
+		filterSignature: filterSignature,
+	}
+	h.ordFilterMu.Lock()
+	if h.ordFilters == nil {
+		h.ordFilters = make(map[cachedVectorOrdinalFilterKey]*cachedVectorOrdinalFilterEntry)
+	}
+	h.ordFilterClock++
+	if existing := h.ordFilters[key]; existing != nil {
+		existing.filter = filter
+		existing.allowCount = allowCount
+		existing.lastUsed = h.ordFilterClock
+		h.ordFilterMu.Unlock()
+		return
+	}
+	if len(h.ordFilters) >= maxVectorOrdinalFilterCacheEntries {
+		var (
+			evictKey   cachedVectorOrdinalFilterKey
+			evictFound bool
+			minUsed    uint64
+		)
+		for k, v := range h.ordFilters {
+			if !evictFound || v.lastUsed < minUsed {
+				evictKey = k
+				minUsed = v.lastUsed
+				evictFound = true
+			}
+		}
+		if evictFound {
+			delete(h.ordFilters, evictKey)
+		}
+	}
+	h.ordFilters[key] = &cachedVectorOrdinalFilterEntry{
+		filter:     filter,
+		allowCount: allowCount,
+		lastUsed:   h.ordFilterClock,
+	}
+	h.ordFilterMu.Unlock()
 }
 
 func (c *Connector) acquireCollection(name string) (*collections.Collection, *cachedCollectionHandle, error) {
@@ -137,6 +257,7 @@ func (c *Connector) acquireCollection(name string) (*collections.Collection, *ca
 		return col, nil, nil
 	}
 	newEntry := &cachedCollectionHandle{
+		owner: c,
 		col:   col,
 		token: tok,
 		refs:  1,
@@ -375,6 +496,9 @@ func (c *Connector) StreamSelectParams(
 	}
 	qopts := c.cfg.queryOpts
 	qopts.OmitRowID = true
+	if colHandle != nil {
+		qopts.VectorOrdinalFilterCache = colHandle
+	}
 	cs, err := compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, false, nil
@@ -1116,6 +1240,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	}
 	qopts := c.connector.cfg.queryOpts
 	qopts.OmitRowID = true
+	if colHandle != nil {
+		qopts.VectorOrdinalFilterCache = colHandle
+	}
 	if !sel.Explain && sel.Join == nil {
 		var pkFast preparedPKFastExec
 		if preparePKFastExec(col, sel, params, nil, &pkFast) {
