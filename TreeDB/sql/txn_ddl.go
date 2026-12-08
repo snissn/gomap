@@ -157,7 +157,7 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 		return c.execCreateTableAsSelectInTx(ctx, stmt, params)
 	}
 
-	meta, engine, err := buildCreateTableMeta(ctx, c.connector.mgr, stmt, false)
+	meta, engine, err := buildCreateTableMetaWithTx(ctx, c.connector.mgr, c.activeTx, stmt, false)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +281,7 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 		Columns: colNames,
 		Rows:    valuesToLiteralExprRows(rows),
 	}
-	n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, nil, -1)
+	n, err := execInsertInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, nil, -1)
 	if err != nil {
 		_ = c.activeTx.StageDropCollection(stmt.Name)
 		delete(c.txTempTables, stmt.Name)
@@ -554,6 +554,8 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
 		OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs,
+		CheckConstraints:     slices.Clone(meta.Options.RowSchema.CheckConstraints),
+		ForeignKeys:          slices.Clone(meta.Options.RowSchema.ForeignKeys),
 	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
 		return nil, err
@@ -639,9 +641,103 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	for i, col := range oldCols {
 		plan[i] = alterColPlan{def: col, src: i, usingIdx: -1}
 	}
+	newChecks := slices.Clone(meta.Options.RowSchema.CheckConstraints)
+	newFKs := slices.Clone(meta.Options.RowSchema.ForeignKeys)
+	var addedChecks []collections.RowCheckConstraint
+	var addedFKs []collections.RowForeignKeyConstraint
 	var usings []Expr
 	dropIdx := map[string]bool{}
 	for _, act := range stmt.Actions {
+		switch act.Kind {
+		case AlterActionAddCheck:
+			colByName := make(map[string]int, len(plan))
+			for pi, p := range plan {
+				colByName[p.def.Name] = pi
+			}
+			cc := act.Check
+			expr := cc.Expr
+			if expr == nil {
+				var err error
+				expr, err = parseCheckExprCached(cc.ExprSQL)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := validateCheckExprAST(stmt.Table, colByName, expr); err != nil {
+				return nil, err
+			}
+			usedNames := make(map[string]struct{}, len(newChecks)+len(newFKs))
+			for _, existing := range newChecks {
+				if existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
+			for _, existing := range newFKs {
+				if existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
+			cname := cc.Name
+			if cname != "" {
+				if _, dup := usedNames[cname]; dup {
+					return nil, fmt.Errorf("treedb/sql: duplicate constraint name %q on table %q", cname, stmt.Table)
+				}
+			} else {
+				cname = allocateConstraintName(usedNames, fmt.Sprintf("%s_check", stmt.Table))
+			}
+			rc := collections.RowCheckConstraint{Name: cname, Expr: cc.ExprSQL}
+			newChecks = append(newChecks, rc)
+			addedChecks = append(addedChecks, rc)
+			continue
+		case AlterActionAddForeignKey:
+			colByName := make(map[string]int, len(plan))
+			curCols := make([]collections.RowColumnDef, len(plan))
+			for pi, p := range plan {
+				colByName[p.def.Name] = pi
+				curCols[pi] = p.def
+			}
+			usedNames := make(map[string]struct{}, len(newChecks)+len(newFKs))
+			for _, existing := range newChecks {
+				if existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
+			for _, existing := range newFKs {
+				if existing.Name != "" {
+					usedNames[existing.Name] = struct{}{}
+				}
+			}
+			selfSchema := &collections.RowSchema{Columns: curCols, OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs}
+			rfk, err := resolveForeignKeyDef(c.connector.mgr, c.activeTx, stmt.Table, selfSchema, colByName, usedNames, *act.ForeignKey)
+			if err != nil {
+				return nil, err
+			}
+			newFKs = append(newFKs, rfk)
+			addedFKs = append(addedFKs, rfk)
+			continue
+		case AlterActionDropConstraint:
+			found := false
+			for ci, existing := range newChecks {
+				if existing.Name == act.ConstraintName {
+					newChecks = append(newChecks[:ci], newChecks[ci+1:]...)
+					found = true
+					break
+				}
+			}
+			if !found {
+				for fi, existing := range newFKs {
+					if existing.Name == act.ConstraintName {
+						newFKs = append(newFKs[:fi], newFKs[fi+1:]...)
+						found = true
+						break
+					}
+				}
+			}
+			if !found && !act.IfExists {
+				return nil, fmt.Errorf("treedb/sql: constraint %q of table %q does not exist", act.ConstraintName, stmt.Table)
+			}
+			continue
+		}
 		i := alterFindColumn(plan, act.Column)
 		if i < 0 {
 			if act.Kind == AlterActionDropColumn && act.IfExists {
@@ -731,7 +827,12 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	for i, p := range plan {
 		newCols[i] = p.def
 	}
-	newSchema := &collections.RowSchema{Columns: newCols, OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs}
+	newSchema := &collections.RowSchema{
+		Columns:              newCols,
+		OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs,
+		CheckConstraints:     newChecks,
+		ForeignKeys:          newFKs,
+	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
 		return nil, err
 	}
@@ -778,6 +879,24 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			out[j] = rv
 		}
 		newRows[rIdx] = out
+	}
+
+	if len(addedChecks) > 0 {
+		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: addedChecks}
+		for _, rv := range newRows {
+			if err := validateCheckConstraintsOnRowValues(stmt.Table, checkSchema, rv); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(addedFKs) > 0 {
+		fkSchema := &collections.RowSchema{Columns: newCols, ForeignKeys: addedFKs}
+		for _, rv := range newRows {
+			tuple := rowValuesToQueryTuple(fkSchema, rv)
+			if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, fkSchema, tuple); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	format := docFormatForTx(col, meta)
@@ -913,6 +1032,16 @@ func extractRowSchemaValuesFromTx(
 func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transaction) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := c.validateDeferredFKChecksInTx(ctx, tx, nil); err != nil {
+		if c.connector != nil {
+			cleanupRolledBackSerialSequences(c.connector.mgr, tx)
+		}
+		unlockRead := c.detachTxDDLUnlock()
+		c.clearActiveTx(tx)
+		defer releaseTxDDLUnlock(unlockRead)
+		_ = tx.Abort()
+		return err
 	}
 	ddlOps := c.txDDLOps
 	tempTables := c.txTempTables

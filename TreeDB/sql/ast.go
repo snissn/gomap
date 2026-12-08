@@ -35,6 +35,14 @@ var (
 	// DO UPDATE statement attempts to update the same conflicting row more than
 	// once (PostgreSQL SQLSTATE 21000).
 	ErrOnConflictSecondUpdate = errors.New("treedb/sql: ON CONFLICT DO UPDATE command cannot affect row a second time")
+
+	// ErrCheckViolation is returned when an INSERT, UPDATE, or ALTER TABLE ADD CHECK
+	// violates a table CHECK constraint (PostgreSQL SQLSTATE 23514).
+	ErrCheckViolation = errors.New("treedb/sql: new row violates check constraint")
+
+	// ErrForeignKeyViolation is returned when an INSERT, UPDATE, DELETE, ALTER TABLE,
+	// or deferred COMMIT violates a FOREIGN KEY constraint (PostgreSQL SQLSTATE 23503).
+	ErrForeignKeyViolation = errors.New("treedb/sql: insert or update or delete violates foreign key constraint")
 )
 
 // Stmt is the root AST node interface for a parsed SQL statement.
@@ -252,6 +260,25 @@ type DeleteStmt struct {
 
 func (*DeleteStmt) stmtNode() {}
 
+// CheckConstraintDef represents a parsed SQL CHECK (<expr>) constraint.
+type CheckConstraintDef struct {
+	Name    string
+	ExprSQL string
+	Expr    Expr
+}
+
+// ForeignKeyConstraintDef represents a parsed SQL FOREIGN KEY / REFERENCES constraint.
+type ForeignKeyConstraintDef struct {
+	Name              string
+	Columns           []string
+	RefTable          string
+	RefColumns        []string
+	OnDelete          string
+	OnUpdate          string
+	Deferrable        bool
+	InitiallyDeferred bool
+}
+
 // ColumnDef declares one typed column in a CREATE TABLE statement.
 type ColumnDef struct {
 	Name          string
@@ -260,6 +287,8 @@ type ColumnDef struct {
 	Nullable      bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
 	PrimaryKey    bool
 	AutoIncrement bool // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
+	Checks        []CheckConstraintDef
+	ForeignKeys   []ForeignKeyConstraintDef
 }
 
 // DDLListDirection records the optional sort direction attached to an item in a
@@ -291,6 +320,8 @@ type CreateTableStmt struct {
 	Temporary   bool
 	IfNotExists bool
 	Columns     []ColumnDef
+	Checks      []CheckConstraintDef
+	ForeignKeys []ForeignKeyConstraintDef
 	Engine      string
 	HasEngine   bool
 	Options     []DDLOption
@@ -390,19 +421,34 @@ const (
 	AlterActionSetNotNull
 	AlterActionDropNotNull
 	AlterActionSetType
+	AlterActionAddCheck
+	AlterActionAddForeignKey
+	AlterActionDropConstraint
 )
 
 // AlterTableAction is one action of an AlterTableStmt.
 type AlterTableAction struct {
-	Kind       AlterTableActionKind
-	Column     string
-	IfExists   bool   // DROP COLUMN IF EXISTS
-	Cascade    bool   // DROP COLUMN ... CASCADE (RESTRICT is the default)
-	Default    Expr   // SET DEFAULT expression
-	TypeName   string // SET DATA TYPE target (normalized uppercase)
-	VectorDims int
-	Using      Expr // optional TYPE ... USING expression
+	Kind           AlterTableActionKind
+	Column         string
+	IfExists       bool   // DROP COLUMN / DROP CONSTRAINT IF EXISTS
+	Cascade        bool   // DROP COLUMN / DROP CONSTRAINT ... CASCADE (RESTRICT is the default)
+	Default        Expr   // SET DEFAULT expression
+	TypeName       string // SET DATA TYPE target (normalized uppercase)
+	VectorDims     int
+	Using          Expr // optional TYPE ... USING expression
+	ConstraintName string
+	Check          *CheckConstraintDef
+	ForeignKey     *ForeignKeyConstraintDef
 }
+
+// SetConstraintsStmt represents SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
+type SetConstraintsStmt struct {
+	All      bool
+	Names    []string
+	Deferred bool
+}
+
+func (*SetConstraintsStmt) stmtNode() {}
 
 // AlterTableStmt represents ALTER TABLE t action [, action ...] where every
 // action is DROP COLUMN or ALTER COLUMN (ADD COLUMN uses AlterTableAddColumnStmt).

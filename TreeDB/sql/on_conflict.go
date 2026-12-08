@@ -684,7 +684,7 @@ func execInsertOnConflictAutocommitCore(
 			return 0, nil, err
 		}
 		var stagedTemplateJSON map[string]map[string][]byte
-		n, target, rows, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
+		n, target, rows, err := execInsertOnConflictInTxWithTarget(ctx, nil, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
 		if err != nil {
 			_ = tx.Abort()
 			return 0, nil, err
@@ -760,6 +760,7 @@ func (c *sqlConn) execInsertOnConflictReturningInTx(
 	}
 	_, _, rows, err := execInsertOnConflictInTxWithTarget(
 		ctx,
+		c,
 		c.connector.mgr,
 		c.activeTx,
 		&c.stagedTemplateJSON,
@@ -774,6 +775,7 @@ func (c *sqlConn) execInsertOnConflictReturningInTx(
 
 func execInsertOnConflictInTx(
 	ctx context.Context,
+	conn *sqlConn,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stagedTemplateJSON *map[string]map[string][]byte,
@@ -781,12 +783,41 @@ func execInsertOnConflictInTx(
 	params []ParamValue,
 	selectColCount int,
 ) (int64, error) {
-	n, _, _, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, false, query.QueryOptions{})
+	n, _, _, err := execInsertOnConflictInTxWithTarget(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, false, query.QueryOptions{})
 	return n, err
 }
 
 func execInsertOnConflictInTxWithTarget(
 	ctx context.Context,
+	conn *sqlConn,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+	wantReturning bool,
+	qOpts query.QueryOptions,
+) (int64, onConflictTarget, driver.Rows, error) {
+	if conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true) {
+		var (
+			n      int64
+			target onConflictTarget
+			rows   driver.Rows
+		)
+		err := conn.withStmtSavepoint(func() error {
+			var innerErr error
+			n, target, rows, innerErr = execInsertOnConflictInTxWithTargetInner(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
+			return innerErr
+		})
+		return n, target, rows, err
+	}
+	return execInsertOnConflictInTxWithTargetInner(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
+}
+
+func execInsertOnConflictInTxWithTargetInner(
+	ctx context.Context,
+	conn *sqlConn,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stagedTemplateJSON *map[string]map[string][]byte,
@@ -939,6 +970,10 @@ func execInsertOnConflictInTxWithTarget(
 		retDocs = make([][]byte, 0, len(ids))
 	}
 
+	var (
+		postTuples    [][]query.Value
+		parentChanges []parentRowChange
+	)
 	for i := range ids {
 		if err := ctx.Err(); err != nil {
 			rollbackStmt()
@@ -997,9 +1032,18 @@ func execInsertOnConflictInTxWithTarget(
 
 		if !hasConflict {
 			// No targeted conflict: perform normal insert (untargeted conflicts still fail with 23505).
+			if meta.Options.RowSchema != nil && i < len(rowValues) {
+				if err := validateCheckConstraintsOnRowValues(stmt.Table, meta.Options.RowSchema, rowValues[i]); err != nil {
+					rollbackStmt()
+					return 0, target, nil, err
+				}
+			}
 			if _, iErr := tx.Insert(stmt.Table, proposedID, proposedDoc); iErr != nil {
 				rollbackStmt()
 				return 0, target, nil, iErr
+			}
+			if meta.Options.RowSchema != nil && i < len(rowValues) && len(meta.Options.RowSchema.ForeignKeys) > 0 {
+				postTuples = append(postTuples, rowValuesToQueryTuple(meta.Options.RowSchema, rowValues[i]))
 			}
 			undoLog = append(undoLog, undoEntry{
 				id:      append([]byte(nil), proposedID...),
@@ -1152,6 +1196,19 @@ func execInsertOnConflictInTxWithTarget(
 				}
 				updatedRow[colIdx] = rv
 			}
+			if err := validateCheckConstraintsOnRowValues(stmt.Table, schema, updatedRow); err != nil {
+				rollbackStmt()
+				return 0, target, nil, err
+			}
+			if len(schema.ForeignKeys) > 0 {
+				postTuples = append(postTuples, rowValuesToQueryTuple(schema, updatedRow))
+			}
+			if conn != nil {
+				parentChanges = append(parentChanges, parentRowChange{
+					oldTuple: rowValuesToQueryTuple(schema, initialExistingRow),
+					newTuple: rowValuesToQueryTuple(schema, updatedRow),
+				})
+			}
 			encDocs, encRawJSONs, encErr := encodeRowSchemaValuesForTx(schema, [][]collections.RowValue{updatedRow}, format)
 			if encErr != nil {
 				rollbackStmt()
@@ -1226,6 +1283,21 @@ func execInsertOnConflictInTxWithTarget(
 		}
 		affectedIDs[string(conflictID)] = struct{}{}
 		affected++
+	}
+
+	if conn != nil && meta.Options.RowSchema != nil {
+		for _, pt := range postTuples {
+			if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, pt); err != nil {
+				rollbackStmt()
+				return 0, target, nil, err
+			}
+		}
+		if len(parentChanges) > 0 {
+			if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, parentChanges, nil); err != nil {
+				rollbackStmt()
+				return 0, target, nil, err
+			}
+		}
 	}
 
 	if wantReturning {

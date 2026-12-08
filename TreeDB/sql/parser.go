@@ -354,6 +354,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 		stmt, err = p.parseUpdate()
 	case TokDelete:
 		stmt, err = p.parseDelete()
+	case TokSet:
+		stmt, err = p.parseSet()
 	default:
 		if p.isIdentWord("TABLE") {
 			stmt, err = p.parseTableShorthand()
@@ -3546,9 +3548,20 @@ func (p *parser) parseAlter() (Stmt, error) {
 		if p.cur.Kind == TokEOF {
 			return nil, fmt.Errorf("%w: unexpected EOF after ALTER TABLE %s", ErrSyntax, tbl)
 		}
-		return nil, fmt.Errorf("%w: ALTER TABLE %s is not supported (only ADD/DROP/ALTER COLUMN are supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		return nil, fmt.Errorf("%w: ALTER TABLE %s is not supported (only ADD/DROP/ALTER COLUMN or CONSTRAINT are supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	p.advance() // consume ADD
+	if p.isIdentWord("CONSTRAINT") || (p.isIdentWord("CHECK") && p.peekToken().Kind == TokLParen) ||
+		(p.isIdentWord("FOREIGN") && p.peekToken().Kind == TokIdent && eqFoldASCII(p.peekToken().Raw, "KEY")) {
+		act, err := p.parseAlterAddConstraint()
+		if err != nil {
+			return nil, err
+		}
+		if p.cur.Kind == TokComma {
+			return nil, fmt.Errorf("%w: ALTER TABLE ADD CONSTRAINT cannot be combined with other actions", ErrUnsupportedSQL)
+		}
+		return &AlterTableStmt{Table: tbl, Actions: []AlterTableAction{act}}, nil
+	}
 	if p.cur.Kind == TokColumn {
 		p.advance()
 	}
@@ -3596,6 +3609,30 @@ func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
 
 func (p *parser) parseAlterDropColumn() (AlterTableAction, error) {
 	p.advance() // DROP
+	if p.isIdentWord("CONSTRAINT") {
+		p.advance()
+		act := AlterTableAction{Kind: AlterActionDropConstraint}
+		if p.isIdentWord("IF") {
+			p.advance()
+			if p.cur.Kind != TokExists {
+				return act, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			p.advance()
+			act.IfExists = true
+		}
+		name, err := p.expectIdent()
+		if err != nil {
+			return act, err
+		}
+		act.ConstraintName = name
+		if p.isIdentWord("CASCADE") {
+			p.advance()
+			act.Cascade = true
+		} else if p.isIdentWord("RESTRICT") {
+			p.advance()
+		}
+		return act, nil
+	}
 	act := AlterTableAction{Kind: AlterActionDropColumn}
 	if p.cur.Kind == TokColumn {
 		p.advance()
@@ -3744,12 +3781,19 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 		if p.cur.Kind == TokRParen {
 			return nil, fmt.Errorf("%w: CREATE TABLE column list cannot be empty", ErrSyntax)
 		}
+		var tablePKCol string
 		for {
-			col, err := p.parseColumnDef()
-			if err != nil {
-				return nil, err
+			if p.isTableConstraintStart() {
+				if err := p.parseTableConstraint(stmt, &tablePKCol); err != nil {
+					return nil, err
+				}
+			} else {
+				col, err := p.parseColumnDef()
+				if err != nil {
+					return nil, err
+				}
+				stmt.Columns = append(stmt.Columns, col)
 			}
-			stmt.Columns = append(stmt.Columns, col)
 			if p.cur.Kind == TokComma {
 				p.advance()
 				continue
@@ -3758,6 +3802,20 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 		}
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
+		}
+		if tablePKCol != "" {
+			found := false
+			for i := range stmt.Columns {
+				if stmt.Columns[i].Name == tablePKCol {
+					stmt.Columns[i].PrimaryKey = true
+					stmt.Columns[i].Nullable = false
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, tablePKCol, stmt.Name)
+			}
 		}
 	}
 
@@ -3891,6 +3949,15 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 	explicitNull := false
 	explicitNotNull := false
 	for {
+		var constraintName string
+		if p.isIdentWord("CONSTRAINT") {
+			p.advance()
+			cname, err := p.expectIdent()
+			if err != nil {
+				return ColumnDef{}, err
+			}
+			constraintName = cname
+		}
 		if p.cur.Kind == TokNot {
 			p.advance()
 			if _, err := p.expect(TokNull); err != nil {
@@ -3904,6 +3971,9 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			continue
 		}
 		if p.cur.Kind == TokNull {
+			if constraintName != "" {
+				return ColumnDef{}, fmt.Errorf("%w: unexpected NULL after CONSTRAINT %q at offset %d", ErrSyntax, constraintName, p.cur.Pos)
+			}
 			p.advance()
 			if explicitNotNull || col.PrimaryKey || col.AutoIncrement {
 				return ColumnDef{}, fmt.Errorf("%w: column %q cannot be NULL when NOT NULL, PRIMARY KEY, or SERIAL is specified", ErrSyntax, name)
@@ -3925,9 +3995,388 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 			col.Nullable = false
 			continue
 		}
+		if p.isIdentWord("CHECK") {
+			cc, err := p.parseCheckConstraint(constraintName)
+			if err != nil {
+				return ColumnDef{}, err
+			}
+			col.Checks = append(col.Checks, cc)
+			continue
+		}
+		if p.isIdentWord("REFERENCES") {
+			fk, err := p.parseReferencesClause(constraintName, []string{name})
+			if err != nil {
+				return ColumnDef{}, err
+			}
+			col.ForeignKeys = append(col.ForeignKeys, fk)
+			continue
+		}
+		if constraintName != "" {
+			return ColumnDef{}, fmt.Errorf("%w: expected CHECK, REFERENCES, NOT NULL, or PRIMARY KEY after CONSTRAINT %q, got %q at offset %d", ErrSyntax, constraintName, p.cur.Raw, p.cur.Pos)
+		}
 		break
 	}
 	return col, nil
+}
+
+func (p *parser) parseSet() (Stmt, error) {
+	if _, err := p.expect(TokSet); err != nil {
+		return nil, err
+	}
+	if !p.isIdentWord("CONSTRAINTS") {
+		return nil, fmt.Errorf("%w: SET %s is not supported (only SET CONSTRAINTS is supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+	}
+	p.advance() // CONSTRAINTS
+	stmt := &SetConstraintsStmt{}
+	if p.isIdentWord("ALL") {
+		p.advance()
+		stmt.All = true
+	} else {
+		for {
+			name, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Names = append(stmt.Names, name)
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+	}
+	if p.isIdentWord("DEFERRED") {
+		p.advance()
+		stmt.Deferred = true
+	} else if p.isIdentWord("IMMEDIATE") {
+		p.advance()
+		stmt.Deferred = false
+	} else {
+		return nil, fmt.Errorf("%w: expected DEFERRED or IMMEDIATE in SET CONSTRAINTS, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	return stmt, nil
+}
+
+func (p *parser) isTableConstraintStart() bool {
+	if p.isIdentWord("CONSTRAINT") {
+		return true
+	}
+	if p.isIdentWord("CHECK") && p.peekToken().Kind == TokLParen {
+		return true
+	}
+	if p.isIdentWord("FOREIGN") && p.peekToken().Kind == TokIdent && eqFoldASCII(p.peekToken().Raw, "KEY") {
+		return true
+	}
+	if p.isIdentWord("PRIMARY") && p.peekToken().Kind == TokIdent && eqFoldASCII(p.peekToken().Raw, "KEY") {
+		return true
+	}
+	return false
+}
+
+func (p *parser) parseTableConstraint(stmt *CreateTableStmt, tablePKCol *string) error {
+	var name string
+	if p.isIdentWord("CONSTRAINT") {
+		p.advance()
+		cname, err := p.expectIdent()
+		if err != nil {
+			return err
+		}
+		name = cname
+	}
+	if p.isIdentWord("CHECK") {
+		cc, err := p.parseCheckConstraint(name)
+		if err != nil {
+			return err
+		}
+		stmt.Checks = append(stmt.Checks, cc)
+		return nil
+	}
+	if p.isIdentWord("FOREIGN") {
+		fk, err := p.parseTableForeignKeyConstraint(name)
+		if err != nil {
+			return err
+		}
+		stmt.ForeignKeys = append(stmt.ForeignKeys, fk)
+		return nil
+	}
+	if p.isIdentWord("PRIMARY") {
+		p.advance()
+		if !p.isIdentWord("KEY") {
+			return fmt.Errorf("%w: expected KEY after PRIMARY, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		if _, err := p.expect(TokLParen); err != nil {
+			return err
+		}
+		colName, err := p.expectIdent()
+		if err != nil {
+			return err
+		}
+		if p.cur.Kind == TokComma {
+			return fmt.Errorf("%w: composite PRIMARY KEY is not supported", ErrUnsupportedSQL)
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return err
+		}
+		if *tablePKCol != "" {
+			return fmt.Errorf("%w: multiple PRIMARY KEY constraints are not supported", ErrSyntax)
+		}
+		*tablePKCol = colName
+		return nil
+	}
+	return fmt.Errorf("%w: expected CHECK, FOREIGN KEY, or PRIMARY KEY in table constraint, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+}
+
+func (p *parser) parseAlterAddConstraint() (AlterTableAction, error) {
+	var name string
+	if p.isIdentWord("CONSTRAINT") {
+		p.advance()
+		cname, err := p.expectIdent()
+		if err != nil {
+			return AlterTableAction{}, err
+		}
+		name = cname
+	}
+	if p.isIdentWord("CHECK") {
+		cc, err := p.parseCheckConstraint(name)
+		if err != nil {
+			return AlterTableAction{}, err
+		}
+		return AlterTableAction{
+			Kind:           AlterActionAddCheck,
+			ConstraintName: cc.Name,
+			Check:          &cc,
+		}, nil
+	}
+	if p.isIdentWord("FOREIGN") {
+		fk, err := p.parseTableForeignKeyConstraint(name)
+		if err != nil {
+			return AlterTableAction{}, err
+		}
+		return AlterTableAction{
+			Kind:           AlterActionAddForeignKey,
+			ConstraintName: fk.Name,
+			ForeignKey:     &fk,
+		}, nil
+	}
+	return AlterTableAction{}, fmt.Errorf("%w: ALTER TABLE ADD CONSTRAINT only supports CHECK and FOREIGN KEY, got %q at offset %d", ErrUnsupportedSQL, p.cur.Raw, p.cur.Pos)
+}
+
+func (p *parser) parseCheckConstraint(name string) (CheckConstraintDef, error) {
+	p.advance() // CHECK
+	if _, err := p.expect(TokLParen); err != nil {
+		return CheckConstraintDef{}, err
+	}
+	startPos := p.cur.Pos
+	expr, err := p.parseExpr()
+	if err != nil {
+		return CheckConstraintDef{}, err
+	}
+	if p.cur.Kind != TokRParen {
+		return CheckConstraintDef{}, fmt.Errorf("%w: expected ')' after CHECK expression, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	endPos := p.cur.Pos
+	p.advance() // ')'
+	exprSQL := strings.TrimSpace(p.lex.src[startPos:endPos])
+	if exprSQL == "" {
+		return CheckConstraintDef{}, fmt.Errorf("%w: CHECK constraint expression cannot be empty", ErrSyntax)
+	}
+	if p.maxParamIdx > 0 {
+		return CheckConstraintDef{}, fmt.Errorf("%w: CHECK constraint cannot contain parameters", ErrUnsupportedSQL)
+	}
+	return CheckConstraintDef{
+		Name:    name,
+		ExprSQL: exprSQL,
+		Expr:    expr,
+	}, nil
+}
+
+func (p *parser) parseTableForeignKeyConstraint(name string) (ForeignKeyConstraintDef, error) {
+	p.advance() // FOREIGN
+	if !p.isIdentWord("KEY") {
+		return ForeignKeyConstraintDef{}, fmt.Errorf("%w: expected KEY after FOREIGN, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	p.advance() // KEY
+	if _, err := p.expect(TokLParen); err != nil {
+		return ForeignKeyConstraintDef{}, err
+	}
+	if p.cur.Kind == TokRParen {
+		return ForeignKeyConstraintDef{}, fmt.Errorf("%w: FOREIGN KEY column list cannot be empty", ErrSyntax)
+	}
+	var cols []string
+	for {
+		colName, err := p.expectIdent()
+		if err != nil {
+			return ForeignKeyConstraintDef{}, err
+		}
+		cols = append(cols, colName)
+		if p.cur.Kind == TokComma {
+			p.advance()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return ForeignKeyConstraintDef{}, err
+	}
+	if !p.isIdentWord("REFERENCES") {
+		return ForeignKeyConstraintDef{}, fmt.Errorf("%w: expected REFERENCES after FOREIGN KEY (...), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	return p.parseReferencesClause(name, cols)
+}
+
+func (p *parser) parseReferencesClause(name string, cols []string) (ForeignKeyConstraintDef, error) {
+	p.advance() // REFERENCES
+	refTable, err := p.parseTableName()
+	if err != nil {
+		return ForeignKeyConstraintDef{}, err
+	}
+	var refCols []string
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		if p.cur.Kind == TokRParen {
+			return ForeignKeyConstraintDef{}, fmt.Errorf("%w: REFERENCES column list cannot be empty", ErrSyntax)
+		}
+		for {
+			colName, err := p.expectIdent()
+			if err != nil {
+				return ForeignKeyConstraintDef{}, err
+			}
+			refCols = append(refCols, colName)
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return ForeignKeyConstraintDef{}, err
+		}
+	}
+	fk := ForeignKeyConstraintDef{
+		Name:       name,
+		Columns:    cols,
+		RefTable:   refTable,
+		RefColumns: refCols,
+	}
+	hasOnDelete := false
+	hasOnUpdate := false
+	hasDeferrable := false
+	hasInitially := false
+	for {
+		if p.cur.Kind == TokOn {
+			p.advance()
+			if p.cur.Kind == TokDelete {
+				if hasOnDelete {
+					return ForeignKeyConstraintDef{}, fmt.Errorf("%w: duplicate ON DELETE clause in FOREIGN KEY", ErrSyntax)
+				}
+				p.advance()
+				act, err := p.parseFKReferentialAction()
+				if err != nil {
+					return ForeignKeyConstraintDef{}, err
+				}
+				fk.OnDelete = act
+				hasOnDelete = true
+				continue
+			}
+			if p.cur.Kind == TokUpdate {
+				if hasOnUpdate {
+					return ForeignKeyConstraintDef{}, fmt.Errorf("%w: duplicate ON UPDATE clause in FOREIGN KEY", ErrSyntax)
+				}
+				p.advance()
+				act, err := p.parseFKReferentialAction()
+				if err != nil {
+					return ForeignKeyConstraintDef{}, err
+				}
+				fk.OnUpdate = act
+				hasOnUpdate = true
+				continue
+			}
+			return ForeignKeyConstraintDef{}, fmt.Errorf("%w: expected DELETE or UPDATE after ON in FOREIGN KEY, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		if p.isIdentWord("MATCH") {
+			p.advance()
+			if p.isIdentWord("SIMPLE") {
+				p.advance()
+				continue
+			}
+			return ForeignKeyConstraintDef{}, fmt.Errorf("%w: FOREIGN KEY MATCH %s is not supported (only MATCH SIMPLE is supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		}
+		if p.cur.Kind == TokNot && p.peekToken().Kind == TokIdent && eqFoldASCII(p.peekToken().Raw, "DEFERRABLE") {
+			if hasDeferrable {
+				return ForeignKeyConstraintDef{}, fmt.Errorf("%w: duplicate DEFERRABLE clause in FOREIGN KEY", ErrSyntax)
+			}
+			p.advance() // NOT
+			p.advance() // DEFERRABLE
+			fk.Deferrable = false
+			hasDeferrable = true
+			continue
+		}
+		if p.isIdentWord("DEFERRABLE") {
+			if hasDeferrable {
+				return ForeignKeyConstraintDef{}, fmt.Errorf("%w: duplicate DEFERRABLE clause in FOREIGN KEY", ErrSyntax)
+			}
+			p.advance()
+			fk.Deferrable = true
+			hasDeferrable = true
+			continue
+		}
+		if p.isIdentWord("INITIALLY") {
+			if hasInitially {
+				return ForeignKeyConstraintDef{}, fmt.Errorf("%w: duplicate INITIALLY clause in FOREIGN KEY", ErrSyntax)
+			}
+			p.advance()
+			if p.isIdentWord("DEFERRED") {
+				p.advance()
+				fk.InitiallyDeferred = true
+				hasInitially = true
+				continue
+			}
+			if p.isIdentWord("IMMEDIATE") {
+				p.advance()
+				fk.InitiallyDeferred = false
+				hasInitially = true
+				continue
+			}
+			return ForeignKeyConstraintDef{}, fmt.Errorf("%w: expected DEFERRED or IMMEDIATE after INITIALLY, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		break
+	}
+	if fk.InitiallyDeferred && !fk.Deferrable {
+		return ForeignKeyConstraintDef{}, fmt.Errorf("%w: constraint declared INITIALLY DEFERRED must be DEFERRABLE", ErrSyntax)
+	}
+	return fk, nil
+}
+
+func (p *parser) parseFKReferentialAction() (string, error) {
+	if p.isIdentWord("CASCADE") {
+		p.advance()
+		return "CASCADE", nil
+	}
+	if p.isIdentWord("RESTRICT") {
+		p.advance()
+		return "RESTRICT", nil
+	}
+	if p.isIdentWord("NO") {
+		p.advance()
+		if !p.isIdentWord("ACTION") {
+			return "", fmt.Errorf("%w: expected ACTION after NO in FOREIGN KEY action, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		return "NO ACTION", nil
+	}
+	if p.cur.Kind == TokSet {
+		p.advance()
+		if p.cur.Kind == TokNull {
+			p.advance()
+			return "SET NULL", nil
+		}
+		if p.isIdentWord("DEFAULT") {
+			return "", fmt.Errorf("%w: FOREIGN KEY SET DEFAULT action is not supported", ErrUnsupportedSQL)
+		}
+		return "", fmt.Errorf("%w: expected NULL after SET in FOREIGN KEY action, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	return "", fmt.Errorf("%w: expected CASCADE, RESTRICT, NO ACTION, or SET NULL, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 }
 
 func (p *parser) parseSQLColumnType() (string, int, error) {

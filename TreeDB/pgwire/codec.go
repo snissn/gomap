@@ -70,6 +70,8 @@ const (
 	SQLStateInvalidColumnReference = "42P10"
 	SQLStateCardinalityViolation   = "21000"
 	SQLStateNotNullViolation       = "23502"
+	SQLStateForeignKeyViolation    = "23503"
+	SQLStateCheckViolation         = "23514"
 	SQLStateInvalidParameter       = "22023"
 	SQLStateInvalidTextRepr        = "22P02"
 	SQLStateProgramLimitExceeded   = "54000"
@@ -172,6 +174,12 @@ func MapError(err error) *PGError {
 	}
 	if errors.Is(err, tdbsql.ErrOnConflictSecondUpdate) {
 		return &PGError{Code: SQLStateCardinalityViolation, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrCheckViolation) {
+		return &PGError{Code: SQLStateCheckViolation, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrForeignKeyViolation) {
+		return &PGError{Code: SQLStateForeignKeyViolation, Message: err.Error()}
 	}
 	if errors.Is(err, tdbsql.ErrUnsupportedSQL) ||
 		errors.Is(err, tdbsql.ErrTransactionsUnsupported) ||
