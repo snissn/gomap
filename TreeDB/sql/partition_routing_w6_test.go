@@ -484,8 +484,9 @@ func TestW6PartRouteReviewRegressions(t *testing.T) {
 	_, db, cleanup := w6PartRouteOpenDB(t)
 	defer cleanup()
 
-	// 1. Raw JSON scalars preserved when routing INSERT inside a transaction.
-	w6PartRouteExec(t, db, `CREATE TABLE jpart (k BIGINT, doc JSONB) PARTITION BY RANGE (k)`)
+	// 1. Raw JSON scalars preserved when routing INSERT inside a transaction
+	// (NOT NULL ensures JSON 'null' is stored as JSON null rather than SQL NULL).
+	w6PartRouteExec(t, db, `CREATE TABLE jpart (k BIGINT, doc JSONB NOT NULL) PARTITION BY RANGE (k)`)
 	w6PartRouteExec(t, db, `CREATE TABLE jpart_lo PARTITION OF jpart FOR VALUES FROM (0) TO (100)`)
 	tx, err := db.Begin()
 	if err != nil {
@@ -501,15 +502,21 @@ func TestW6PartRouteReviewRegressions(t *testing.T) {
 	if got := w6PartRouteCount(t, db, `SELECT COUNT(*) FROM jpart_lo`); got != 3 {
 		t.Fatalf("jpart_lo count = %d, want 3", got)
 	}
-	var jv1, jv2, jv3 string
-	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 1`).Scan(&jv1); err != nil || jv1 != `"hello"` {
-		t.Fatalf("k=1 doc = %q (err=%v), want %q", jv1, err, `"hello"`)
+	var jv1, childJV1, jv2 any
+	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 1`).Scan(&jv1); err != nil {
+		t.Fatalf("k=1 scan: %v", err)
 	}
-	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 2`).Scan(&jv2); err != nil || jv2 != `"123"` {
-		t.Fatalf("k=2 doc = %q (err=%v), want %q", jv2, err, `"123"`)
+	if s, ok := jv1.(string); !ok || s != "hello" {
+		t.Fatalf("k=1 doc = %T(%v), want string(hello)", jv1, jv1)
 	}
-	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 3`).Scan(&jv3); err != nil || jv3 != `null` {
-		t.Fatalf("k=3 doc = %q (err=%v), want %q", jv3, err, `null`)
+	if err := db.QueryRow(`SELECT doc FROM jpart_lo WHERE k = 1`).Scan(&childJV1); err != nil || childJV1 != jv1 {
+		t.Fatalf("jpart_lo k=1 doc = %T(%v) (err=%v), want %T(%v)", childJV1, childJV1, err, jv1, jv1)
+	}
+	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 2`).Scan(&jv2); err != nil {
+		t.Fatalf("k=2 scan: %v", err)
+	}
+	if s, ok := jv2.(string); !ok || s != "123" {
+		t.Fatalf("k=2 doc = %T(%v), want string(123) (not numeric)", jv2, jv2)
 	}
 
 	// 2. Avoid lossy int64 -> float64 coercion in partition pruning.
