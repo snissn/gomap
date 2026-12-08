@@ -370,6 +370,10 @@ func grantTargetClass(objectType string) (class, noun string) {
 // ExecGrant validates a GRANT/REVOKE statement and executes it as a no-op.
 // TreeDB does not model privileges or roles; nothing is recorded or enforced.
 func ExecGrant(ctx context.Context, mgr *collections.CollectionManager, stmt *GrantStmt) error {
+	return execGrantWithTx(ctx, mgr, nil, stmt)
+}
+
+func execGrantWithTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Tx, stmt *GrantStmt) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -404,7 +408,7 @@ func ExecGrant(ctx context.Context, mgr *collections.CollectionManager, stmt *Gr
 	for _, obj := range stmt.Objects {
 		switch stmt.ObjectType {
 		case "TABLE":
-			if err := grantValidateRelation(ctx, mgr, obj, stmt.Privileges); err != nil {
+			if err := grantValidateRelation(ctx, mgr, tx, obj, stmt.Privileges); err != nil {
 				return err
 			}
 		case "SCHEMA", "ALL TABLES IN SCHEMA", "ALL SEQUENCES IN SCHEMA", "ALL FUNCTIONS IN SCHEMA",
@@ -420,26 +424,43 @@ func ExecGrant(ctx context.Context, mgr *collections.CollectionManager, stmt *Gr
 	return nil
 }
 
-func grantValidateRelation(ctx context.Context, mgr *collections.CollectionManager, name string, privs []GrantPrivilege) error {
+func grantValidateRelation(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Tx, name string, privs []GrantPrivilege) error {
 	notExist := fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, name)
 	if isReservedInternalCollection(name) || collections.ValidateCollectionName(name) != nil {
 		return notExist
 	}
-	col, err := mgr.OpenCollection(name)
-	if err != nil {
-		if !errors.Is(err, collections.ErrCollectionNotFound) {
-			return err
+	var meta collections.CollectionMeta
+	foundInTx := false
+	if tx != nil {
+		for _, st := range tx.StagedDDLCollections() {
+			if st.Name == name {
+				if st.StagedDropped {
+					return notExist
+				}
+				meta = st.Meta
+				foundInTx = true
+				break
+			}
 		}
-		_, ok, verr := lookupView(ctx, mgr, name)
-		if verr != nil {
-			return verr
-		}
-		if !ok {
-			return notExist
-		}
-		return nil // view: column lists not validated
 	}
-	schema := col.Meta().Options.RowSchema
+	if !foundInTx {
+		col, err := mgr.OpenCollection(name)
+		if err != nil {
+			if !errors.Is(err, collections.ErrCollectionNotFound) {
+				return err
+			}
+			_, ok, verr := lookupView(ctx, mgr, name)
+			if verr != nil {
+				return verr
+			}
+			if !ok {
+				return notExist
+			}
+			return nil // view: column lists not validated
+		}
+		meta = col.Meta()
+	}
+	schema := meta.Options.RowSchema
 	if schema == nil {
 		return nil
 	}
@@ -465,7 +486,7 @@ func (c *sqlConn) execGrant(ctx context.Context, stmt *GrantStmt, args []driver.
 	if len(args) != 0 {
 		return nil, fmt.Errorf("%w: expected 0 statement arguments, got %d", ErrSyntax, len(args))
 	}
-	if err := ExecGrant(ctx, c.connector.mgr, stmt); err != nil {
+	if err := execGrantWithTx(ctx, c.connector.mgr, c.activeTx, stmt); err != nil {
 		return nil, err
 	}
 	return driver.RowsAffected(0), nil
