@@ -302,7 +302,7 @@ func (p *parser) parseMaintenanceTargets(stmt *MaintenanceStmt) (Stmt, error) {
 				return nil, err
 			}
 			if !stmt.Analyze {
-				return nil, errors.New("ANALYZE option must be specified when a column list is provided")
+				return nil, &maintenanceError{msg: "ANALYZE option must be specified when a column list is provided", base: ErrSyntax}
 			}
 		}
 		stmt.Targets = append(stmt.Targets, target)
