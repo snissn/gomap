@@ -17,6 +17,7 @@ import (
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
 	"github.com/snissn/gomap/TreeDB/internal/raftentry"
+	"github.com/snissn/gomap/TreeDB/internal/raftplacement"
 	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
 )
 
@@ -112,6 +113,12 @@ type RaftMultiShardClusterSubmitterOptions struct {
 	Groups []*RaftShardGroup
 	// Routes maps "db.collection" -> groupID.
 	Routes map[string]string
+	// RouteProvider optionally resolves collection routes dynamically (for
+	// example via a live replicated CatalogMetaClusterRouteProvider). When set,
+	// a valid group returned by RouteProvider takes precedence over static
+	// Routes; ErrUnplacedCollection and ErrCatalogMetaUnavailable fall back to
+	// static Routes if present.
+	RouteProvider treenativewire.ClusterRouteProvider
 	// DatabaseGroups optionally maps dbName -> []groupID for ListDatabaseGroups.
 	// When a database is not present in DatabaseGroups, all configured groups
 	// are returned in sorted order.
@@ -141,6 +148,8 @@ type RaftMultiShardClusterSubmitter struct {
 	ownedParticipants []*raftcluster.Shard2PCParticipant
 	routes            map[string]string
 	databaseGroups    map[string][]string
+	routeProvider     treenativewire.ClusterRouteProvider
+	routeEpoch        uint64
 
 	store  *raftcluster.TwoPCCoordinatorStore
 	reaper *raftcluster.TwoPCRecoveryReaper
@@ -177,6 +186,7 @@ func NewRaftMultiShardClusterSubmitter(opts RaftMultiShardClusterSubmitterOption
 		groupOrder:      make([]string, 0, len(opts.Groups)),
 		routes:          make(map[string]string, len(opts.Routes)),
 		databaseGroups:  make(map[string][]string, len(opts.DatabaseGroups)),
+		routeProvider:   opts.RouteProvider,
 		store:           opts.CoordinatorStore,
 		confirmed:       make(map[string]map[string]bool),
 		idemCatVerCache: make(map[string]uint64),
@@ -380,9 +390,130 @@ func (s *RaftMultiShardClusterSubmitter) Close() error {
 
 // SetRoute updates or adds a "db.collection" -> groupID routing entry.
 func (s *RaftMultiShardClusterSubmitter) SetRoute(dbName, collection, groupID string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	s.routes[dbName+"."+collection] = groupID
+	s.routeEpoch++
 	s.mu.Unlock()
+}
+
+// RemoveRoute removes a static "db.collection" routing entry if present.
+func (s *RaftMultiShardClusterSubmitter) RemoveRoute(dbName, collection string) {
+	if s == nil {
+		return
+	}
+	key := dbName + "." + collection
+	s.mu.Lock()
+	if _, ok := s.routes[key]; ok {
+		delete(s.routes, key)
+		s.routeEpoch++
+	}
+	s.mu.Unlock()
+}
+
+// SetRouteProvider installs or clears the live dynamic ClusterRouteProvider.
+func (s *RaftMultiShardClusterSubmitter) SetRouteProvider(p treenativewire.ClusterRouteProvider) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.routeProvider = p
+	s.routeEpoch++
+	s.mu.Unlock()
+}
+
+// ReloadRoutes atomically replaces the static route table (and optionally
+// databaseGroups when non-nil). Every route key must be non-empty and every
+// referenced groupID must exist in the submitter's configured Raft shard
+// groups; on any validation error, ReloadRoutes fails closed without mutating
+// live routes or advancing RouteEpoch.
+//
+// In-flight prepared 2PC transactions are unaffected because CommitShardTransaction
+// and AbortShardTransaction target their prepared groupID directly.
+func (s *RaftMultiShardClusterSubmitter) ReloadRoutes(routes map[string]string, databaseGroups map[string][]string) error {
+	if s == nil {
+		return errors.New("mongogateway: RaftMultiShardClusterSubmitter is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nextRoutes := make(map[string]string, len(routes))
+	for k, rawGID := range routes {
+		if strings.TrimSpace(k) == "" {
+			return errors.New("mongogateway: reload route key must be non-empty")
+		}
+		gid := strings.TrimSpace(rawGID)
+		if gid == "" {
+			return fmt.Errorf("mongogateway: reload route %q requires a non-empty groupID", k)
+		}
+		if g, ok := s.groups[gid]; !ok || g == nil {
+			return fmt.Errorf("mongogateway: reload route %q references unknown Raft shard group %q", k, gid)
+		}
+		nextRoutes[k] = gid
+	}
+
+	var nextDBGroups map[string][]string
+	if databaseGroups != nil {
+		nextDBGroups = make(map[string][]string, len(databaseGroups))
+		for db, gs := range databaseGroups {
+			if strings.TrimSpace(db) == "" {
+				return errors.New("mongogateway: reload databaseGroups key must be non-empty")
+			}
+			seen := make(map[string]struct{}, len(gs))
+			cp := make([]string, 0, len(gs))
+			for _, rawGID := range gs {
+				gid := strings.TrimSpace(rawGID)
+				if gid == "" {
+					return fmt.Errorf("mongogateway: reload databaseGroups[%q] contains empty groupID", db)
+				}
+				if g, ok := s.groups[gid]; !ok || g == nil {
+					return fmt.Errorf("mongogateway: reload databaseGroups[%q] references unknown Raft shard group %q", db, gid)
+				}
+				if _, dup := seen[gid]; dup {
+					continue
+				}
+				seen[gid] = struct{}{}
+				cp = append(cp, gid)
+			}
+			sort.Strings(cp)
+			nextDBGroups[db] = cp
+		}
+	}
+
+	s.routes = nextRoutes
+	if nextDBGroups != nil {
+		s.databaseGroups = nextDBGroups
+	}
+	s.routeEpoch++
+	return nil
+}
+
+// SnapshotRoutes returns a defensive copy of the current static route table.
+func (s *RaftMultiShardClusterSubmitter) SnapshotRoutes() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.routes))
+	for k, v := range s.routes {
+		out[k] = v
+	}
+	return out
+}
+
+// RouteEpoch returns the monotonic route configuration epoch, incremented on
+// every SetRoute, RemoveRoute, ReloadRoutes, or SetRouteProvider mutation.
+func (s *RaftMultiShardClusterSubmitter) RouteEpoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	epoch := s.routeEpoch
+	s.mu.RUnlock()
+	return epoch
 }
 
 func (s *RaftMultiShardClusterSubmitter) group(groupID string) (*RaftShardGroup, error) {
@@ -429,7 +560,7 @@ func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Contex
 		return treenativewire.ClusterSubmitResult{}, errors.New("mongogateway: RaftMultiShardClusterSubmitter is nil")
 	}
 
-	groupID, colName, docIDs, err := s.resolveCommandTargetGroupAndKeys(entry, metadata)
+	groupID, colName, docIDs, err := s.resolveCommandTargetGroupAndKeys(ctx, entry, metadata)
 	if err != nil {
 		return treenativewire.ClusterSubmitResult{}, err
 	}
@@ -514,7 +645,7 @@ func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Contex
 	}, nil
 }
 
-func (s *RaftMultiShardClusterSubmitter) resolveCommandTargetGroupAndKeys(entry []byte, metadata treenativewire.ClusterRequestMetadata) (string, string, [][]byte, error) {
+func (s *RaftMultiShardClusterSubmitter) resolveCommandTargetGroupAndKeys(ctx context.Context, entry []byte, metadata treenativewire.ClusterRequestMetadata) (string, string, [][]byte, error) {
 	colName, docIDs, err := extractCollectionAndDocIDsFromCommandEntryV1(entry)
 	if err != nil {
 		return "", "", nil, err
@@ -528,13 +659,77 @@ func (s *RaftMultiShardClusterSubmitter) resolveCommandTargetGroupAndKeys(entry 
 	if colName == "" {
 		return "", "", nil, errors.New("mongogateway: cannot route command entry without target collection or group")
 	}
-	s.mu.RLock()
-	gid, ok := s.routes[colName]
-	s.mu.RUnlock()
-	if !ok || strings.TrimSpace(gid) == "" {
-		return "", "", nil, fmt.Errorf("mongogateway: no route for collection %q", colName)
+	dbName := metadata.ClusterRouteDatabase
+	collection := metadata.ClusterRouteCollection
+	if dbName == "" || collection == "" {
+		if db, col, ok := strings.Cut(colName, "."); ok {
+			dbName = db
+			collection = col
+		} else {
+			collection = colName
+		}
+	}
+	gid, err := s.resolveShardGroupForCollection(ctx, dbName, collection, colName)
+	if err != nil {
+		return "", "", nil, err
 	}
 	return gid, colName, docIDs, nil
+}
+
+// resolveShardGroupForCollection resolves a collection to its target Raft shard
+// group ID. When a live RouteProvider is configured, it is consulted first and
+// overrides static routes whenever it resolves a known group. If RouteProvider
+// returns ErrUnplacedCollection or ErrCatalogMetaUnavailable, resolution falls
+// back to static routes when present; all other provider errors and unknown
+// group targets fail closed.
+func (s *RaftMultiShardClusterSubmitter) resolveShardGroupForCollection(ctx context.Context, dbName, collection, routeKey string) (string, error) {
+	if s == nil {
+		return "", errors.New("mongogateway: RaftMultiShardClusterSubmitter is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.RLock()
+	provider := s.routeProvider
+	s.mu.RUnlock()
+
+	if provider != nil {
+		req := treenativewire.ClusterRouteRequest{
+			Database:   dbName,
+			Catalog:    "default",
+			Collection: collection,
+			Shape:      treenativewire.ClusterRouteShapeCollection,
+		}
+		target, err := provider.ClusterRoute(ctx, req)
+		if err == nil {
+			gid := strings.TrimSpace(target.GroupID)
+			if gid == "" {
+				return "", fmt.Errorf("mongogateway: route provider returned empty shard group for %q", routeKey)
+			}
+			if _, grpErr := s.group(gid); grpErr != nil {
+				return "", fmt.Errorf("mongogateway: route provider returned unknown Raft shard group %q for %q", gid, routeKey)
+			}
+			return gid, nil
+		}
+		if !errors.Is(err, raftplacement.ErrUnplacedCollection) && !errors.Is(err, raftplacement.ErrCatalogMetaUnavailable) {
+			return "", err
+		}
+		s.mu.RLock()
+		gid, ok := s.routes[routeKey]
+		s.mu.RUnlock()
+		if ok && strings.TrimSpace(gid) != "" {
+			return gid, nil
+		}
+		return "", err
+	}
+
+	s.mu.RLock()
+	gid, ok := s.routes[routeKey]
+	s.mu.RUnlock()
+	if !ok || strings.TrimSpace(gid) == "" {
+		return "", fmt.Errorf("mongogateway: no route for %s", routeKey)
+	}
+	return gid, nil
 }
 
 func extractCollectionAndDocIDsFromCommandEntryV1(entry []byte) (string, [][]byte, error) {
@@ -652,11 +847,16 @@ func encodeClusterResponseMetaSection(ack iwire.AckPolicy, catalogVersion uint64
 // ResolveRouteGroup resolves (dbName, collection) to its owning Raft groupID
 // and live leadership term.
 func (s *RaftMultiShardClusterSubmitter) ResolveRouteGroup(ctx context.Context, dbName, collection string) (string, uint64, error) {
-	s.mu.RLock()
-	gid, ok := s.routes[dbName+"."+collection]
-	s.mu.RUnlock()
-	if !ok {
-		return "", 0, fmt.Errorf("mongogateway: no route for %s.%s", dbName, collection)
+	if s == nil {
+		return "", 0, errors.New("mongogateway: RaftMultiShardClusterSubmitter is nil")
+	}
+	routeKey := collection
+	if dbName != "" {
+		routeKey = dbName + "." + collection
+	}
+	gid, err := s.resolveShardGroupForCollection(ctx, dbName, collection, routeKey)
+	if err != nil {
+		return "", 0, err
 	}
 	g, err := s.group(gid)
 	if err != nil {
@@ -1216,8 +1416,27 @@ func (s *RaftMultiShardClusterSubmitter) ListDatabaseGroups(_ context.Context, d
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if gs, ok := s.databaseGroups[dbName]; ok && len(gs) > 0 {
-		out := make([]string, len(gs))
-		copy(out, gs)
+		seen := make(map[string]struct{}, len(gs))
+		out := make([]string, 0, len(gs))
+		for _, gid := range gs {
+			if _, dup := seen[gid]; dup {
+				continue
+			}
+			seen[gid] = struct{}{}
+			out = append(out, gid)
+		}
+		prefix := dbName + "."
+		for routeKey, gid := range s.routes {
+			if strings.HasPrefix(routeKey, prefix) {
+				if _, exists := s.groups[gid]; exists {
+					if _, dup := seen[gid]; !dup {
+						seen[gid] = struct{}{}
+						out = append(out, gid)
+					}
+				}
+			}
+		}
+		sort.Strings(out)
 		return out, nil
 	}
 	out := make([]string, len(s.groupOrder))
