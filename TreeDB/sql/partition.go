@@ -43,7 +43,7 @@ const (
 type PartitionBoundDatum struct {
 	Kind      PartitionBoundKind `json:"kind"`
 	ValueType string             `json:"value_type,omitempty"` // "INT", "FLOAT", "STRING", "BOOL"
-	CastType  string             `json:"cast_type,omitempty"`  // optional explicit ::type cast
+	CastTypes []string           `json:"cast_types,omitempty"` // optional typed-literal prefix / ::type casts
 	IntVal    int64              `json:"int_val,omitempty"`
 	FloatVal  float64            `json:"float_val,omitempty"`
 	StrVal    string             `json:"str_val,omitempty"`
@@ -291,8 +291,10 @@ func (p *parser) parsePartitionBoundDatum(allowMinMax bool) (PartitionBoundDatum
 	case hasSign:
 		return PartitionBoundDatum{}, fmt.Errorf("%w: non-literal expressions in partition bounds are not supported", ErrUnsupportedSQL)
 	case p.cur.Kind == TokString || (p.cur.Kind == TokIdent && p.peekToken().Kind == TokString):
+		var prefixType string
 		if p.cur.Kind == TokIdent {
-			p.advance() // consume typed literal prefix (e.g. DATE '2020-01-01')
+			prefixType = strings.ToUpper(p.cur.Raw)
+			p.advance() // consume typed literal prefix (e.g. DATE '2020-01-01', INTEGER '01')
 		}
 		s, err := decodeSQLStringToken(p.cur)
 		if err != nil {
@@ -300,6 +302,9 @@ func (p *parser) parsePartitionBoundDatum(allowMinMax bool) (PartitionBoundDatum
 		}
 		p.advance()
 		d = PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "STRING", StrVal: s}
+		if prefixType != "" {
+			d.CastTypes = []string{prefixType}
+		}
 	case p.cur.Kind == TokTrue || p.cur.Kind == TokFalse:
 		d = PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "BOOL", BoolVal: p.cur.Kind == TokTrue}
 		p.advance()
@@ -307,13 +312,13 @@ func (p *parser) parsePartitionBoundDatum(allowMinMax bool) (PartitionBoundDatum
 		return PartitionBoundDatum{}, fmt.Errorf("%w: non-literal expressions in partition bounds are not supported", ErrUnsupportedSQL)
 	}
 
-	if p.cur.Kind == TokDoubleColon {
+	for p.cur.Kind == TokDoubleColon {
 		p.advance()
 		castType, _, err := p.parseSQLColumnType()
 		if err != nil {
 			return PartitionBoundDatum{}, err
 		}
-		d.CastType = castType
+		d.CastTypes = append(d.CastTypes, castType)
 	}
 	if p.cur.Kind != TokComma && p.cur.Kind != TokRParen {
 		return PartitionBoundDatum{}, fmt.Errorf("%w: non-literal expressions in partition bounds are not supported", ErrUnsupportedSQL)
@@ -446,16 +451,47 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 	if _, err := normalizeAndValidatePartitionBound(stmt.Name, parentPart.Spec, parentMeta, po.Bound, parentPart.Children, skipOverlap); err != nil {
 		return nil, err
 	}
+	vecDimsByCol := make(map[string]int)
+	if layout, layoutErr := collections.ResolveTypedStorageLayout(parentMeta); layoutErr == nil {
+		for _, f := range layout.Fields {
+			if f.VectorDims > 0 {
+				if f.Name != "" {
+					vecDimsByCol[f.Name] = f.VectorDims
+				}
+				if f.Path != "" {
+					vecDimsByCol[f.Path] = f.VectorDims
+				}
+			}
+		}
+	}
+	if parentMeta.Options.ColumnSidecars != nil {
+		for _, c := range parentMeta.Options.ColumnSidecars.Columns {
+			if c.VectorDims > 0 {
+				if c.Name != "" {
+					vecDimsByCol[c.Name] = c.VectorDims
+				}
+				if c.Path != "" {
+					vecDimsByCol[c.Path] = c.VectorDims
+				}
+			}
+		}
+	}
 	inherited := make([]ColumnDef, len(parentMeta.Options.RowSchema.Columns))
 	for i, c := range parentMeta.Options.RowSchema.Columns {
 		tname := rowColTypeToSQL[c.Type]
 		if tname == "" {
 			tname = "TEXT"
 		}
-		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement}
+		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, VectorDims: vecDimsByCol[c.Name], Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement}
 	}
 	eff := *stmt
 	eff.Columns = inherited
+	if !eff.HasEngine {
+		if eng := collections.InferCollectionEngine(parentMeta); eng != "" {
+			eff.Engine = string(eng)
+			eff.HasEngine = true
+		}
+	}
 	if len(parentMeta.Options.RowSchema.CheckConstraints) > 0 {
 		checks := make([]CheckConstraintDef, len(parentMeta.Options.RowSchema.CheckConstraints))
 		for i, rc := range parentMeta.Options.RowSchema.CheckConstraints {
@@ -617,15 +653,18 @@ func coercePartitionBoundDatum(d PartitionBoundDatum, colName string, colType co
 	if d.Kind != PartitionBoundValue {
 		return d, nil
 	}
-	if d.CastType != "" {
-		mc, err := mapSQLColumnType(ColumnDef{Name: colName, TypeName: d.CastType})
-		if err != nil || mc.isJSON || mc.isVector {
-			return PartitionBoundDatum{}, fmt.Errorf("%w: unsupported cast type %q in partition bound", ErrUnsupportedSQL, d.CastType)
-		}
-		d.CastType = ""
-		d, err = coercePartitionBoundDatum(d, colName, mc.rowType)
-		if err != nil {
-			return PartitionBoundDatum{}, err
+	if len(d.CastTypes) > 0 {
+		casts := d.CastTypes
+		d.CastTypes = nil
+		for _, ct := range casts {
+			mc, err := mapSQLColumnType(ColumnDef{Name: colName, TypeName: ct})
+			if err != nil || mc.isJSON || mc.isVector {
+				return PartitionBoundDatum{}, fmt.Errorf("%w: unsupported cast type %q in partition bound", ErrUnsupportedSQL, ct)
+			}
+			d, err = coercePartitionBoundDatum(d, colName, mc.rowType)
+			if err != nil {
+				return PartitionBoundDatum{}, err
+			}
 		}
 	}
 	switch colType {

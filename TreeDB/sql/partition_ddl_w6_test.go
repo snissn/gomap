@@ -163,12 +163,18 @@ func TestPartitionDDLW6_ListAndHashAndSubpartition(t *testing.T) {
 		t.Fatalf("unexpected subpartition metadata: %+v", subMeta)
 	}
 
-	// Explicit ::type casts in partition bounds must be evaluated before overlap checks.
+	// Explicit ::type casts and typed literal prefixes in partition bounds must be evaluated before overlap checks.
 	partDDLMustExec(t, db, `CREATE TABLE items_cast_1 PARTITION OF items FOR VALUES IN ('01'::int)`)
 	_, err := db.Exec(`CREATE TABLE items_cast_dup PARTITION OF items FOR VALUES IN ('1')`)
 	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
 	_, err = db.Exec(`CREATE TABLE items_cast_bad PARTITION OF items FOR VALUES IN ('notanint'::int)`)
 	partDDLWantSQLState(t, err, "22P02", "invalid input syntax for type bigint")
+	partDDLMustExec(t, db, `CREATE TABLE items_typed_2 PARTITION OF items FOR VALUES IN (INTEGER '02')`)
+	_, err = db.Exec(`CREATE TABLE items_typed_dup PARTITION OF items FOR VALUES IN ('2')`)
+	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
+	if _, err := db.Exec(`CREATE TABLE items_typed_bad PARTITION OF items FOR VALUES IN (BOGUSTYPE '3')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for unsupported typed literal prefix, got %v", err)
+	}
 
 	// LIST overlap (value and NULL) and duplicate DEFAULT must fail.
 	_, err = db.Exec(`CREATE TABLE items_dup_val PARTITION OF items FOR VALUES IN ('b', 'd')`)
@@ -315,6 +321,40 @@ func TestPartitionDDLW6_ValidationAndFailClosed(t *testing.T) {
 			t.Fatalf("%s: expected ErrUnsupportedSQL, got %v", q, err)
 		}
 	}
+
+	// Fixed-dimension VECTOR(4) on ENGINE = hybrid parent must preserve dimensions on inherited children.
+	t.Run("HybridFixedVectorDims", func(t *testing.T) {
+		vmgr, vcleanup := openCommandWALTestManager(t, t.TempDir())
+		defer vcleanup()
+		vdb := tdbsql.OpenDB(vmgr)
+		defer func() { _ = vdb.Close() }()
+
+		partDDLMustExec(t, vdb, `CREATE TABLE vec_part (k INT, emb VECTOR(4)) ENGINE = hybrid PARTITION BY RANGE (k)`)
+		partDDLMustExec(t, vdb, `CREATE TABLE vec_part_1 PARTITION OF vec_part FOR VALUES FROM (0) TO (10)`)
+		partDDLMustExec(t, vdb, `CREATE TABLE vec_part_2 PARTITION OF vec_part FOR VALUES FROM (10) TO (20) ENGINE = hybrid`)
+		if _, err := vdb.Exec(`CREATE TABLE vec_part_row PARTITION OF vec_part FOR VALUES FROM (20) TO (30) ENGINE = row`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for fixed-dim vector child with ENGINE = row, got %v", err)
+		}
+		for _, childName := range []string{"vec_part_1", "vec_part_2"} {
+			col, err := vmgr.OpenCollection(childName)
+			if err != nil {
+				t.Fatalf("OpenCollection(%q): %v", childName, err)
+			}
+			layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+			if err != nil {
+				t.Fatalf("ResolveTypedStorageLayout(%q): %v", childName, err)
+			}
+			foundDim := 0
+			for _, f := range layout.Fields {
+				if f.Name == "emb" {
+					foundDim = f.VectorDims
+				}
+			}
+			if foundDim != 4 {
+				t.Fatalf("%s inherited emb VectorDims = %d, want 4", childName, foundDim)
+			}
+		}
+	})
 
 	// Fail closed (ErrUnsupportedSQL) on unsupported sub-clauses.
 	unsupported := []string{
