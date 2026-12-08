@@ -1235,6 +1235,9 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
 	}
+	if tf.Name == "JSON_TABLE" {
+		return ec.evalJSONTable(tf, alias, colAliases, outer)
+	}
 	if isPGTableFunc(tf.Name) {
 		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}

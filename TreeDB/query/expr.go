@@ -310,6 +310,9 @@ const (
 	fnJsonbPathQuery
 	fnJsonbPathQueryFirst
 	fnJsonbPathQueryArray
+	fnSQLJSONExists
+	fnSQLJSONValue
+	fnSQLJSONQuery
 	fnBoolEq
 	fnBoolNe
 	fnBoolLt
@@ -571,6 +574,12 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJsonbPathQueryFirst, true
 	case "JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
 		return fnJsonbPathQueryArray, true
+	case "JSON_EXISTS":
+		return fnSQLJSONExists, true
+	case "JSON_VALUE":
+		return fnSQLJSONValue, true
+	case "JSON_QUERY":
+		return fnSQLJSONQuery, true
 	case "BOOLEQ":
 		return fnBoolEq, true
 	case "BOOLNE":
@@ -2734,6 +2743,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent,
 		fnDateBin, fnPgSizeBytes, fnArrayFill, fnRegexpSubstr:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
+
+	case fnSQLJSONExists, fnSQLJSONValue, fnSQLJSONQuery:
+		return ce.evalSQLJSONFunc(tuple, meta, arena, semantics, ce.fn)
 
 	case fnFromUnixTimestamp64Micro:
 		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
