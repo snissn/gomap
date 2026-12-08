@@ -1651,7 +1651,7 @@ func TestVlogCompressionSelector_MinLZAdaptive16KiBDictCutoff(t *testing.T) {
 	s := newVlogCompressionSelector(vlogAutoSize, 0, 0)
 	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
 	s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.10, throughput: 1.05, samples: 8}
-	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.90, samples: 8}
+	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.90, samples: 16}
 	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.95, samples: 8}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.25, throughput: 0.50, samples: 8}
 	// MinLZ within 5% ratio of dict at higher throughput.

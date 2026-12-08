@@ -1432,6 +1432,10 @@ Coverage:
   - `TestChooseValueLogRawWriteK_WALOffRawPolicyUnchanged` preserves ingest K.
   - `TestChooseValueLogRawWriteK_LiveLeafLogCapsGroupedFramesForColdReads`
     preserves the dedicated leaf-lane cap.
+  - `TestVlogCompressionSelector_AutoIncludesAndSelectsMinLZ` verifies
+    `BlockCodecMinLZ` candidacy and Pareto selection in `ValueLogCompressionAuto`.
+  - `TestVlogCompressionSelector_MinLZAdaptive16KiBDictCutoff` verifies the
+    16 KiB adaptive dictionary-preference cutoff against fast no-dict MinLZ.
 
 - `TreeDB/raw_frame_command_wal_test.go`:
   - `TestPublicCommandWALRawFrames_DurableGrouping` uses the public command-WAL
