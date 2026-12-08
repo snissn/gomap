@@ -346,9 +346,9 @@ func lookupRegisteredSchema(mgr *collections.CollectionManager, name string) (*p
 }
 
 type schemaObjects struct {
-	tables, views, types []string
-	funcIDs              [][]byte
-	hasAny               bool
+	tables, views, matViews, types []string
+	funcIDs                        [][]byte
+	hasAny                         bool
 }
 
 func collectSchemaObjects(ctx context.Context, mgr *collections.CollectionManager, schema string) (schemaObjects, error) {
@@ -357,12 +357,23 @@ func collectSchemaObjects(ctx context.Context, mgr *collections.CollectionManage
 		return objs, nil
 	}
 	prefix := schema + "."
+	allMVs, err := listMatViews(ctx, mgr)
+	if err != nil {
+		return objs, err
+	}
+	mvSet := make(map[string]bool)
+	for _, mv := range allMVs {
+		if strings.HasPrefix(mv.Name, prefix) {
+			objs.matViews = append(objs.matViews, mv.Name)
+			mvSet[mv.Name] = true
+		}
+	}
 	metas, err := mgr.ListCollections()
 	if err != nil {
 		return objs, err
 	}
 	for _, m := range metas {
-		if !isReservedInternalCollection(m.Name) && !strings.HasPrefix(m.Name, "__treedb_sql_alter_") && strings.HasPrefix(m.Name, prefix) {
+		if !isReservedInternalCollection(m.Name) && !strings.HasPrefix(m.Name, "__treedb_sql_alter_") && !mvSet[m.Name] && strings.HasPrefix(m.Name, prefix) {
 			objs.tables = append(objs.tables, m.Name)
 		}
 	}
@@ -402,7 +413,7 @@ func collectSchemaObjects(ctx context.Context, mgr *collections.CollectionManage
 	} else if !errors.Is(err, collections.ErrCollectionNotFound) {
 		return objs, err
 	}
-	objs.hasAny = len(objs.tables) > 0 || len(objs.views) > 0 || len(objs.types) > 0 || len(objs.funcIDs) > 0
+	objs.hasAny = len(objs.tables) > 0 || len(objs.views) > 0 || len(objs.matViews) > 0 || len(objs.types) > 0 || len(objs.funcIDs) > 0
 	return objs, nil
 }
 
@@ -509,6 +520,17 @@ func ExecDropSchema(ctx context.Context, mgr *collections.CollectionManager, stm
 			for _, v := range plan.objs.views {
 				if err := ExecDropView(ctx, mgr, &DropViewStmt{Name: v, IfExists: true}); err != nil {
 					return err
+				}
+			}
+			if len(plan.objs.matViews) > 0 {
+				droppedMVs, err := ExecDropMaterializedView(ctx, mgr, &DropMaterializedViewStmt{Names: plan.objs.matViews, IfExists: true, Cascade: true})
+				if err != nil {
+					return err
+				}
+				if onDropTable != nil {
+					for _, mvName := range droppedMVs {
+						onDropTable(mvName)
+					}
 				}
 			}
 			if err := dropSchemaTablesCascade(ctx, mgr, plan.objs.tables, onDropTable); err != nil {
@@ -1088,6 +1110,42 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 		if n != s.Name {
 			cp := *s
 			cp.Name = n
+			return &cp, nil
+		}
+	case *CreateMaterializedViewStmt:
+		cp := *s
+		next, err := qualifyCreateName(r.ctx, r.mgr, r.searchPath, s.Name)
+		if err != nil {
+			return nil, err
+		}
+		cp.Name = next
+		cp.SearchPath = append([]string(nil), r.searchPath...)
+		if sub, c := r.resolveSelect(s.Query, nil); c {
+			cp.Query = sub
+		}
+		return &cp, nil
+	case *RefreshMaterializedViewStmt:
+		if n := r.rel(s.Name); n != s.Name {
+			cp := *s
+			cp.Name = n
+			return &cp, nil
+		}
+	case *DropMaterializedViewStmt:
+		cp := *s
+		ch := false
+		names := make([]string, len(s.Names))
+		for i, name := range s.Names {
+			if s.IfExists {
+				names[i] = r.relOptional(name)
+			} else {
+				names[i] = r.rel(name)
+			}
+			if names[i] != name {
+				ch = true
+			}
+		}
+		if ch {
+			cp.Names = names
 			return &cp, nil
 		}
 	case *TruncateTableStmt:
