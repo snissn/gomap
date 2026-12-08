@@ -465,35 +465,14 @@ func matchExtJSONPredicatePositive(doc []byte, pred findPredicate) (bool, error)
 	}
 
 	if !exists {
-		switch pred.op {
-		case findPredicateEq:
-			return pred.values[0].Type == bson.TypeNull, nil
-		case findPredicateNE:
-			return pred.values[0].Type != bson.TypeNull, nil
-		case findPredicateIn:
-			for _, v := range pred.values {
-				if v.Type == bson.TypeNull {
-					return true, nil
-				}
-			}
-			return false, nil
-		case findPredicateNIN:
-			for _, v := range pred.values {
-				if v.Type == bson.TypeNull {
-					return false, nil
-				}
-			}
-			return true, nil
-		default:
-			return false, nil
-		}
+		return missingValueMatchesPredicate(pred), nil
 	}
 
 	val := parseExtJSONValue(raw, dt)
-	return matchExtJSONValueAgainstPredicate(val, pred)
+	return matchExtJSONValueAgainstPredicate(val, pred, true)
 }
 
-func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool, error) {
+func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate, allowArrayTraverse bool) (bool, error) {
 	switch pred.op {
 	case findPredicateSize:
 		if val.bsonType != bson.TypeArray {
@@ -513,7 +492,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		if (uint32(1)<<uint(val.bsonType))&mask != 0 {
 			return true, nil
 		}
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -569,7 +548,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 				el := parseExtJSONValue(elRaw, elDT)
 				allOK := true
 				for _, sp := range em.scalarPreds {
-					m, err := matchExtJSONValueAgainstPredicate(el, sp)
+					m, err := matchExtJSONValueAgainstPredicate(el, sp, false)
 					if err != nil {
 						matchErr = err
 						return
@@ -602,7 +581,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		return matched, matchErr
 
 	case findPredicateMod:
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -621,7 +600,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		if val.bsonType == bson.TypeString {
 			return re.MatchString(val.strVal), nil
 		}
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -637,7 +616,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		return false, nil
 
 	case findPredicateEq:
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -652,7 +631,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		return extJSONScalarEqualsBSON(val, pred.values[0]), nil
 
 	case findPredicateNE:
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -667,7 +646,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		return !extJSONScalarEqualsBSON(val, pred.values[0]), nil
 
 	case findPredicateIn:
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -691,7 +670,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		return false, nil
 
 	case findPredicateNIN:
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -715,7 +694,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate) (bool
 		return true, nil
 
 	case findPredicateGT, findPredicateGTE, findPredicateLT, findPredicateLTE:
-		if val.bsonType == bson.TypeArray {
+		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -799,6 +778,11 @@ func extJSONScalarEqualsBSON(val extJSONVal, target bson.RawValue) bool {
 func extJSONScalarCompareBSON(val extJSONVal, target bson.RawValue, op findPredicateOp) bool {
 	var cmp int
 	switch target.Type {
+	case bson.TypeNull:
+		if val.bsonType != bson.TypeNull {
+			return false
+		}
+		cmp = 0
 	case bson.TypeString:
 		if val.bsonType != bson.TypeString {
 			return false
@@ -819,7 +803,7 @@ func extJSONScalarCompareBSON(val extJSONVal, target bson.RawValue, op findPredi
 			cmp = 1
 		}
 	case bson.TypeInt32, bson.TypeInt64, bson.TypeDouble:
-		if !val.isNum {
+		if !val.isNum || (!val.isInt && math.IsNaN(val.floatVal)) {
 			return false
 		}
 		switch target.Type {
