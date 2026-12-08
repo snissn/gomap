@@ -263,12 +263,13 @@ func (p *columnHNSWPreparedQuantizedScorePlane) scoreOrdinals(ordinals []int, ds
 
 func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query []float32, opts columnHNSWPreparedTraversalOptions, scratch *columnVectorGraphNativeSearchScratch, scorePlane columnHNSWPreparedTraversalScorePlane) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	ctx := opts.Context
-	if ctx != nil {
-		if ctx.Done() == nil {
-			// context.Background() / context.TODO() can never be cancelled;
-			// normalize to nil so the hot loop takes the zero-overhead fast path.
-			ctx = nil
-		} else if err := ctx.Err(); err != nil {
+	if ctx == context.Background() || ctx == context.TODO() {
+		// Standard non-cancellable contexts can never be cancelled; normalize
+		// to nil so the hot loop takes the zero-overhead fast path while
+		// preserving ctx.Err() checks for custom context.Context implementations.
+		ctx = nil
+	} else if ctx != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, columnVectorGraphNativeSearchStats{}, err
 		}
 	}
@@ -474,6 +475,9 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 		len(scratch.tombstonedOrdinals) == 0 &&
 		len(scratch.tombstonedDocIDs) == 0 &&
 		rowCount64 <= math.MaxUint32
+	if acornEnabled {
+		scratch.acornDeferredBridges = scratch.acornDeferredBridges[:0]
+	}
 	traversalSteps := 0
 	for {
 		if ctx != nil && traversalSteps&63 == 0 {
@@ -487,6 +491,16 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 		if !ok {
 			if len(scratch.top) >= retainedCandidateLimit {
 				break
+			}
+			if acornEnabled && rowIDScorePlane != nil && len(scratch.acornDeferredBridges) > 0 {
+				batch := popAcornDeferredBridgeBatch(scratch)
+				scored, err := rowIDScorePlane.scoreAndPushFrontierVisitedRowIDsPrevalidated(batch, retainedCandidateLimit, scratch, stats)
+				if err != nil {
+					flushLayer0AdjacencyStats()
+					return nil, *stats, err
+				}
+				visitedCandidates += uint64(scored)
+				continue
 			}
 			var seed int
 			var seedOK bool
@@ -615,7 +629,8 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 					visitBits,
 					visitMarks,
 					visitEpoch,
-					len(scratch.frontier) == 0 && len(scratch.top) < retainedCandidateLimit,
+					len(scratch.top) < retainedCandidateLimit,
+					len(scratch.frontier) == 0,
 					scratch,
 					countLoopEdges,
 					&loopEdgeVisits,
@@ -1186,15 +1201,37 @@ func columnHNSWSearchPackNextCandidateSeedBitsetWithContext(ctx context.Context,
 	return 0, false, nil
 }
 
+const acornDeferredBridgeDrainBatch = 64
+
+func popAcornDeferredBridgeBatch(scratch *columnVectorGraphNativeSearchScratch) []uint32 {
+	deferred := scratch.acornDeferredBridges
+	n := len(deferred)
+	if n == 0 {
+		return nil
+	}
+	take := n
+	if take > acornDeferredBridgeDrainBatch {
+		take = acornDeferredBridgeDrainBatch
+	}
+	start := n - take
+	scratch.scoreTileRowIDs = ensureColumnVectorGraphNativeUint32Scratch(scratch.scoreTileRowIDs, take)
+	batch := scratch.scoreTileRowIDs[:take]
+	copy(batch, deferred[start:n])
+	scratch.acornDeferredBridges = deferred[:start]
+	return batch
+}
+
 // expandLayer0Acorn1Tile performs predicate-aware 2-hop expansion (ACORN-1
 // style) on a direct layer-0 CSR slice during BitmapGatedHNSW traversal:
 //   - Unvisited allowed 1-hop neighbors are appended directly to tile.
 //   - Unvisited disallowed 1-hop neighbors are NOT scored; instead they are
 //     marked visited and their layer-0 adjacency lists are scanned for
 //     unvisited allowed 2-hop neighbors (prefetching 2 bridges ahead).
-//   - If no allowed 1-hop or 2-hop neighbors are found while the frontier is
-//     empty and scratch.top is under-filled, the disallowed 1-hop bridges are
-//     returned as a fallback so traversal never strands in a disallowed region.
+//   - While scratch.top is under-filled (topUnderfilled), skipped disallowed
+//     1-hop bridges are preserved in scratch.acornDeferredBridges (or returned
+//     immediately when the frontier is already empty and tile is empty) so that
+//     if an allowed branch later dead-ends, traversal can recover connectivity
+//     through deferred bridges without losing recall.
 func expandLayer0Acorn1Tile(
 	candidateOrdinal int,
 	adjacency []uint32,
@@ -1206,7 +1243,8 @@ func expandLayer0Acorn1Tile(
 	visitBits []uint64,
 	visitMarks []uint16,
 	visitEpoch uint16,
-	frontierEmptyAndUnderfilled bool,
+	topUnderfilled bool,
+	frontierEmpty bool,
 	scratch *columnVectorGraphNativeSearchScratch,
 	countLoopEdges bool,
 	loopEdgeVisits *uint64,
@@ -1307,8 +1345,12 @@ func expandLayer0Acorn1Tile(
 		}
 	}
 
-	if len(tile) == 0 && frontierEmptyAndUnderfilled && len(bridges) > 0 {
-		tile = append(tile, bridges...)
+	if topUnderfilled && len(bridges) > 0 {
+		if len(tile) == 0 && frontierEmpty {
+			tile = append(tile, bridges...)
+		} else {
+			scratch.acornDeferredBridges = append(scratch.acornDeferredBridges, bridges...)
+		}
 	}
 	scratch.scoreTileRowIDs = tile
 	return tile, extraExpansions, extraAdjacencyElems, nil

@@ -1165,6 +1165,7 @@ type columnVectorGraphNativeSearchScratch struct {
 	scoreTileOrdinals            []int
 	scoreTileScores              []float64
 	scoreTileRowIDs              []uint32
+	acornDeferredBridges         []uint32
 	segmentedScoreRowIDs         []uint32
 	filterNavigationRowIDs       []uint32
 	scoreTileDots                []float32

@@ -141,10 +141,12 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContext(ctx context.C
 
 func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx context.Context, query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) (_ []columnVectorGraphNativeSearchResult, stats columnVectorGraphNativeSearchStats, err error) {
 
-	if ctx == nil || ctx.Done() == nil {
+	if ctx == context.Background() || ctx == context.TODO() {
 		ctx = nil
-	} else if err := ctx.Err(); err != nil {
-		return nil, stats, err
+	} else if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, stats, err
+		}
 	}
 	if v == nil {
 		return nil, stats, errColumnHNSWSearchPackSearchUnavailable
@@ -361,6 +363,9 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 		len(scratch.tombstonedOrdinals) == 0 &&
 		len(scratch.tombstonedDocIDs) == 0 &&
 		rowCount64 <= math.MaxUint32
+	if acornEnabled {
+		scratch.acornDeferredBridges = scratch.acornDeferredBridges[:0]
+	}
 	traversalSteps := 0
 	for {
 		if ctx != nil && traversalSteps&63 == 0 {
@@ -375,6 +380,14 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 		}
 		candidate, ok := scratch.popFrontierAccounting(&stats)
 		if !ok {
+			if acornEnabled && len(scratch.top) < efSearch && len(scratch.acornDeferredBridges) > 0 {
+				batch := popAcornDeferredBridgeBatch(scratch)
+				if err := v.scoreAndPushFrontierVisitedTileFast(normalizedQuery, batch, efSearch, opts.ScoreBatchMode, scratch, &stats, &visitedCandidates); err != nil {
+					flushLayer0AdjacencyStats()
+					return nil, stats, err
+				}
+				continue
+			}
 			if columnHNSWSearchPackStopsAtEmptyFrontier(v.Header.Version) {
 				break
 			}
@@ -502,7 +515,8 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 				nil,
 				visitMarks,
 				visitEpoch,
-				len(scratch.frontier) == 0 && len(scratch.top) < efSearch,
+				len(scratch.top) < efSearch,
+				len(scratch.frontier) == 0,
 				scratch,
 				countLoopEdges,
 				&loopEdgeVisits,

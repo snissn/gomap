@@ -168,11 +168,24 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedRawDotScorePlane(
 		len(scratch.tombstonedOrdinals) == 0 &&
 		len(scratch.tombstonedDocIDs) == 0 &&
 		rowCount64 <= math.MaxUint32
+	if acornEnabled {
+		scratch.acornDeferredBridges = scratch.acornDeferredBridges[:0]
+	}
 	for {
 		candidate, ok := scratch.popRawDotFrontierAccounting(stats)
 		if !ok {
 			if len(scratch.rawDot.top) >= retainedCandidateLimit {
 				break
+			}
+			if acornEnabled && len(scratch.acornDeferredBridges) > 0 {
+				batch := popAcornDeferredBridgeBatch(scratch)
+				scored, err := rawDotScorePlane.scoreAndPushRawDotFrontierVisitedRowIDsPrevalidated(batch, retainedCandidateLimit, scratch, stats)
+				if err != nil {
+					flushLayer0AdjacencyStats()
+					return nil, *stats, err
+				}
+				visitedCandidates += uint64(scored)
+				continue
 			}
 			seed, seedOK := columnHNSWSearchPackNextCandidateSeed(nextSeed, rowCount, visitMarks, visitEpoch)
 			if !seedOK {
@@ -240,7 +253,8 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedRawDotScorePlane(
 				nil,
 				visitMarks,
 				visitEpoch,
-				len(scratch.rawDot.frontier) == 0 && len(scratch.rawDot.top) < retainedCandidateLimit,
+				len(scratch.rawDot.top) < retainedCandidateLimit,
+				len(scratch.rawDot.frontier) == 0,
 				scratch,
 				countLoopEdges,
 				&loopEdgeVisits,

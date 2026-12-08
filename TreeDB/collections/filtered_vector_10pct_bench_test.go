@@ -597,3 +597,144 @@ func BenchmarkFilteredANN10Pct768D(b *testing.B) {
 	}
 	_ = slices.Clone(allowIdx)
 }
+
+type testAcorn1ExactRowIDScorePlane struct {
+	view  *columnHNSWSearchPackPreparedView
+	query []float32
+}
+
+func (p *testAcorn1ExactRowIDScorePlane) kind() columnHNSWPreparedTraversalScorePlaneKind {
+	return columnHNSWPreparedTraversalScorePlaneKindExactFP32
+}
+
+func (p *testAcorn1ExactRowIDScorePlane) prepareForHNSWPreparedTraversal(v *columnHNSWSearchPackPreparedView, query []float32, opts columnHNSWPreparedTraversalOptions, scratch *columnVectorGraphNativeSearchScratch) error {
+	p.view = v
+	p.query = append(p.query[:0], query...)
+	return nil
+}
+
+func (p *testAcorn1ExactRowIDScorePlane) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
+	return p.view.scoreOrdinal(p.query, ordinal, 0, scratch, stats)
+}
+
+func (p *testAcorn1ExactRowIDScorePlane) scoreOrdinals(ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	if cap(dst) < len(ordinals) {
+		dst = make([]float64, len(ordinals))
+	} else {
+		dst = dst[:len(ordinals)]
+	}
+	for i, ord := range ordinals {
+		s, err := p.scoreOrdinal(ord, scratch, stats)
+		if err != nil {
+			return nil, err
+		}
+		dst[i] = s
+	}
+	return dst, nil
+}
+
+func (p *testAcorn1ExactRowIDScorePlane) scoreRowIDsPrevalidated(rowIDs []uint32, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	return p.view.scoreRowIDs(p.query, rowIDs, dst, 0, scratch, stats)
+}
+
+func (p *testAcorn1ExactRowIDScorePlane) scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs []uint32, topK int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, error) {
+	scores, err := p.scoreRowIDsPrevalidated(rowIDs, scratch.scoreTileScores, scratch, stats)
+	if err != nil {
+		return 0, err
+	}
+	for i, rowID := range rowIDs {
+		cand := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: scores[i]}
+		if scratch.insertTop(topK, cand) {
+			scratch.pushFrontierAccounting(cand, stats)
+		}
+	}
+	return len(rowIDs), nil
+}
+
+// TestAcorn1DeferredBridgeConnectivityFallback verifies that when an allowed
+// 1-hop branch dead-ends while scratch.top is still under-filled, ACORN-1
+// recovers connectivity through preserved disallowed 1-hop bridges.
+// Graph: 0-1, 0-2, 1-2, 2-3, 3-4; entry=0; allowed={1, 4}; TopK=2, EfSearch=2.
+func TestAcorn1DeferredBridgeConnectivityFallback(t *testing.T) {
+	pack := &columnHNSWSearchPackPreparedView{
+		status:        columnHNSWSearchPackPreparedStatusHeap,
+		ephemeralHeap: true,
+		Header: columnHNSWSearchPackHeader{
+			Version:             columnHNSWSearchPackVersionV5,
+			Rows:                5,
+			Dimensions:          2,
+			VectorStride:        2,
+			M:                   4,
+			EfSearch:            2,
+			Metric:              VectorMetricCosine,
+			EntryOrdinal:        0,
+			MaxLayer:            0,
+			AdjacencyLayerCount: 1,
+		},
+		Levels: []uint16{0, 0, 0, 0, 0},
+		NormalizedVectors: []float32{
+			1, 0, // 0 (entry, disallowed)
+			0.9, 0.43589, // 1 (allowed)
+			0.8, 0.6, // 2 (disallowed bridge)
+			0.7, 0.71414, // 3 (disallowed bridge)
+			0.6, 0.8, // 4 (allowed, 3 hops from 0 via 2->3->4)
+		},
+		AdjacencyLayers: []columnHNSWSearchPackPreparedLayer{
+			{
+				Offsets: []uint64{0, 2, 4, 7, 9, 10},
+				Neighbors: []uint32{
+					1, 2, // 0 -> 1, 2
+					0, 2, // 1 -> 0, 2
+					0, 1, 3, // 2 -> 0, 1, 3
+					2, 4, // 3 -> 2, 4
+					3, // 4 -> 3
+				},
+			},
+		},
+	}
+	allowBits := buildFilteredOrdinalBitset(5, []uint32{1, 4})
+	query := []float32{1, 0}
+
+	checkOrdinals := func(name string, res []columnVectorGraphNativeSearchResult) {
+		t.Helper()
+		if len(res) != 2 {
+			t.Fatalf("%s: got %d results (%+v), want 2 ({1, 4})", name, len(res), res)
+		}
+		got := []int{res[0].Ordinal, res[1].Ordinal}
+		sort.Ints(got)
+		if got[0] != 1 || got[1] != 4 {
+			t.Fatalf("%s: got ordinals %v, want [1 4]", name, got)
+		}
+	}
+
+	// 1. FP32 path (V5 stops at empty frontier without linear seed scanning, so
+	// finding ordinal 4 proves deferred bridge 2 was preserved and drained).
+	var scratchFP32 columnVectorGraphNativeSearchScratch
+	resFP32, _, err := pack.searchCosineWithContext(context.Background(), query, columnVectorGraphNativeSearchOptions{
+		TopK:                      2,
+		EfSearch:                  2,
+		AllowedOrdinals:           allowBits,
+		HasAllowedOrdinals:        true,
+		OmitResultMaterialization: true,
+	}, &scratchFP32)
+	if err != nil {
+		t.Fatalf("fp32 searchCosineWithContext: %v", err)
+	}
+	checkOrdinals("fp32", resFP32)
+
+	// 2. Prepared score-plane path (quantized codecs).
+	var scratchPlane columnVectorGraphNativeSearchScratch
+	scratchPlane.allowedOrdinals = allowBits
+	scratchPlane.hasAllowedOrdinals = true
+	plane := &testAcorn1ExactRowIDScorePlane{}
+	resPlane, _, err := pack.searchCosinePreparedScorePlane(query, columnHNSWPreparedTraversalOptions{
+		Context:                   context.Background(),
+		TopK:                      2,
+		EfSearch:                  2,
+		OmitResultMaterialization: true,
+	}, &scratchPlane, plane)
+	if err != nil {
+		t.Fatalf("prepared score plane search: %v", err)
+	}
+	checkOrdinals("prepared_score_plane", resPlane)
+}
