@@ -2325,3 +2325,228 @@ func TestCollectionTxn_ReadCommitted_RefreshSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionTxn_SerializableSSI(t *testing.T) {
+	for _, mode := range []string{"legacy", "native"} {
+		t.Run(mode, func(t *testing.T) {
+			var mgr *CollectionManager
+			if mode == "native" {
+				mgr = openNativeTxnTestManager(t)
+			} else {
+				_, mgr, _ = openTxnTestManager(t)
+			}
+
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "ssi_a"}); err != nil {
+				t.Fatalf("CreateCollection ssi_a: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "ssi_b"}); err != nil {
+				t.Fatalf("CreateCollection ssi_b: %v", err)
+			}
+			colA, err := mgr.OpenCollection("ssi_a")
+			if err != nil {
+				t.Fatalf("OpenCollection ssi_a: %v", err)
+			}
+			colB, err := mgr.OpenCollection("ssi_b")
+			if err != nil {
+				t.Fatalf("OpenCollection ssi_b: %v", err)
+			}
+			if _, err := colA.Insert([]byte("k1"), []byte(`{"v":10}`)); err != nil {
+				t.Fatalf("seed ssi_a k1: %v", err)
+			}
+			if _, err := colA.Insert([]byte("k2"), []byte(`{"v":20}`)); err != nil {
+				t.Fatalf("seed ssi_a k2: %v", err)
+			}
+			if _, err := colB.Insert([]byte("b1"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("seed ssi_b b1: %v", err)
+			}
+
+			ctx := context.Background()
+
+			// 1. G2-item (write skew on point reads): T1 reads k1 & writes k2; T2 reads k2 & writes k1.
+			t1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction t1: %v", err)
+			}
+			if t1.Isolation() != IsolationSerializable {
+				t.Fatalf("t1.Isolation() = %v, want IsolationSerializable", t1.Isolation())
+			}
+			t2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction t2: %v", err)
+			}
+			if _, err := t1.Get("ssi_a", []byte("k1")); err != nil {
+				t.Fatalf("t1 Get k1: %v", err)
+			}
+			if _, err := t2.Get("ssi_a", []byte("k2")); err != nil {
+				t.Fatalf("t2 Get k2: %v", err)
+			}
+			if ok, err := t1.Replace("ssi_a", []byte("k2"), []byte(`{"v":120}`)); err != nil || !ok {
+				t.Fatalf("t1 Replace k2: ok=%v err=%v", ok, err)
+			}
+			if ok, err := t2.Replace("ssi_a", []byte("k1"), []byte(`{"v":110}`)); err != nil || !ok {
+				t.Fatalf("t2 Replace k1: ok=%v err=%v", ok, err)
+			}
+			if err := t1.Commit(ctx); err != nil {
+				t.Fatalf("t1 Commit: %v", err)
+			}
+			if err := t2.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("t2 Commit (G2-item write skew) = %v, want ErrTxnConflict", err)
+			}
+
+			// 2. G2 (phantom anti-dependency via Scan): T1 scans ssi_a and inserts k3; T2 scans ssi_a and inserts k4.
+			p1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction p1: %v", err)
+			}
+			p2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction p2: %v", err)
+			}
+			if _, err := p1.Scan("ssi_a", 100, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("p1 Scan: %v", err)
+			}
+			if _, err := p2.Scan("ssi_a", 100, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("p2 Scan: %v", err)
+			}
+			if _, err := p1.Insert("ssi_a", []byte("k3"), []byte(`{"v":30}`)); err != nil {
+				t.Fatalf("p1 Insert k3: %v", err)
+			}
+			if _, err := p2.Insert("ssi_a", []byte("k4"), []byte(`{"v":40}`)); err != nil {
+				t.Fatalf("p2 Insert k4: %v", err)
+			}
+			if err := p1.Commit(ctx); err != nil {
+				t.Fatalf("p1 Commit: %v", err)
+			}
+			if err := p2.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("p2 Commit (G2 phantom) = %v, want ErrTxnConflict", err)
+			}
+
+			// 3. Scan conflict also detects concurrent non-transactional writes.
+			ntx1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction ntx1: %v", err)
+			}
+			if _, err := ntx1.Scan("ssi_a", 100, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("ntx1 Scan: %v", err)
+			}
+			if _, err := colA.Insert([]byte("k_non_txn"), []byte(`{"v":999}`)); err != nil {
+				t.Fatalf("non-txn Insert: %v", err)
+			}
+			if _, err := ntx1.Insert("ssi_b", []byte("b_after_scan"), []byte(`{"v":2}`)); err != nil {
+				t.Fatalf("ntx1 Insert ssi_b: %v", err)
+			}
+			if err := ntx1.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("ntx1 Commit after non-txn write to scanned collection = %v, want ErrTxnConflict", err)
+			}
+
+			// 4. Savepoint rollback preserves point-read and scan conflict tracking (cannot bypass SSI).
+			sp1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction sp1: %v", err)
+			}
+			sp2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction sp2: %v", err)
+			}
+			if err := sp2.Savepoint("s1"); err != nil {
+				t.Fatalf("sp2 Savepoint: %v", err)
+			}
+			if _, err := sp2.Get("ssi_a", []byte("k1")); err != nil {
+				t.Fatalf("sp2 Get k1: %v", err)
+			}
+			if err := sp2.RollbackToSavepoint("s1"); err != nil {
+				t.Fatalf("sp2 RollbackToSavepoint: %v", err)
+			}
+			if ok, err := sp1.Replace("ssi_a", []byte("k1"), []byte(`{"v":500}`)); err != nil || !ok {
+				t.Fatalf("sp1 Replace k1: ok=%v err=%v", ok, err)
+			}
+			if err := sp1.Commit(ctx); err != nil {
+				t.Fatalf("sp1 Commit: %v", err)
+			}
+			if _, err := sp2.Insert("ssi_b", []byte("b_sp"), []byte(`{"v":3}`)); err != nil {
+				t.Fatalf("sp2 Insert ssi_b: %v", err)
+			}
+			if err := sp2.Commit(ctx); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("sp2 Commit after savepoint rollback = %v, want ErrTxnConflict", err)
+			}
+
+			// 5. Disjoint point-read/write keys on same collection AND disjoint collections both commit cleanly.
+			d1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction d1: %v", err)
+			}
+			d2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction d2: %v", err)
+			}
+			if _, err := d1.Get("ssi_a", []byte("k1")); err != nil {
+				t.Fatalf("d1 Get k1: %v", err)
+			}
+			if ok, err := d1.Replace("ssi_a", []byte("k1"), []byte(`{"v":501}`)); err != nil || !ok {
+				t.Fatalf("d1 Replace k1: ok=%v err=%v", ok, err)
+			}
+			if _, err := d2.Get("ssi_a", []byte("k2")); err != nil {
+				t.Fatalf("d2 Get k2: %v", err)
+			}
+			if ok, err := d2.Replace("ssi_a", []byte("k2"), []byte(`{"v":502}`)); err != nil || !ok {
+				t.Fatalf("d2 Replace k2: ok=%v err=%v", ok, err)
+			}
+			if err := d1.Commit(ctx); err != nil {
+				t.Fatalf("d1 Commit (disjoint point keys): %v", err)
+			}
+			if err := d2.Commit(ctx); err != nil {
+				t.Fatalf("d2 Commit (disjoint point keys): %v", err)
+			}
+
+			// Disjoint collections with full scans also both commit cleanly.
+			c1, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction c1: %v", err)
+			}
+			c2, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction c2: %v", err)
+			}
+			if _, err := c1.Scan("ssi_a", 100, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("c1 Scan ssi_a: %v", err)
+			}
+			if _, err := c1.Insert("ssi_a", []byte("k_disjoint_a"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("c1 Insert ssi_a: %v", err)
+			}
+			if _, err := c2.Scan("ssi_b", 100, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("c2 Scan ssi_b: %v", err)
+			}
+			if _, err := c2.Insert("ssi_b", []byte("b_disjoint_b"), []byte(`{"v":2}`)); err != nil {
+				t.Fatalf("c2 Insert ssi_b: %v", err)
+			}
+			if err := c1.Commit(ctx); err != nil {
+				t.Fatalf("c1 Commit (disjoint collections): %v", err)
+			}
+			if err := c2.Commit(ctx); err != nil {
+				t.Fatalf("c2 Commit (disjoint collections): %v", err)
+			}
+
+			// 6. Read-only SERIALIZABLE transaction on a consistent snapshot commits cleanly even during concurrent writes.
+			ro, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable, ReadOnly: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction ro: %v", err)
+			}
+			if _, err := ro.Scan("ssi_a", 100, func(DocumentRecord) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("ro Scan ssi_a: %v", err)
+			}
+			wTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationSerializable})
+			if err != nil {
+				t.Fatalf("BeginTransaction wTx: %v", err)
+			}
+			if _, err := wTx.Insert("ssi_a", []byte("k_during_ro"), []byte(`{"v":77}`)); err != nil {
+				t.Fatalf("wTx Insert: %v", err)
+			}
+			if err := wTx.Commit(ctx); err != nil {
+				t.Fatalf("wTx Commit: %v", err)
+			}
+			if err := ro.Commit(ctx); err != nil {
+				t.Fatalf("ro Commit: %v", err)
+			}
+		})
+	}
+}
