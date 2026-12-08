@@ -87,6 +87,14 @@ func (h *cachedCollectionHandle) cachedQueryReadyStats() (collections.QueryReady
 	return prep.Stats(), true
 }
 
+// qrInflightBuild deduplicates concurrent QueryReadyColumnPreparedGeneration
+// builds for the same cachedCollectionHandle and CollectionStateToken.
+type qrInflightBuild struct {
+	token collections.CollectionStateToken
+	done  chan struct{}
+	err   error
+}
+
 func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 	ctx context.Context,
 	maxMemBytes int64,
@@ -115,63 +123,89 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 		return nil, nil, collections.ErrColumnQueryPlanUnsupported
 	}
 
-	h.qrMu.Lock()
-	if h.qrRetiring {
-		h.qrMu.Unlock()
-		return nil, nil, collections.ErrColumnQueryPlanUnsupported
-	}
-	if h.qrPrepared != nil && h.qrToken == curTok {
-		prep := h.qrPrepared
-		h.qrRefs++
-		h.qrMu.Unlock()
-		if h.owner != nil {
-			h.owner.qrGenHits.Add(1)
+	for {
+		h.qrMu.Lock()
+		if h.qrRetiring {
+			h.qrMu.Unlock()
+			return nil, nil, collections.ErrColumnQueryPlanUnsupported
 		}
-		return prep, func() { h.releaseQueryReadyPrepared(prep) }, nil
-	}
-	h.qrMu.Unlock()
-
-	prepOpts := collections.QueryReadyColumnPreparationOptions{}
-	if maxMemBytes >= 64<<20 {
-		prepOpts.MaxInFlightBytes = maxMemBytes
-	}
-	built, err := h.col.PrepareQueryReadyColumnGeneration(ctx, prepOpts)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	h.qrMu.Lock()
-	if h.qrRetiring {
-		h.qrMu.Unlock()
-		_ = built.Close()
-		return nil, nil, collections.ErrColumnQueryPlanUnsupported
-	}
-	if h.qrPrepared != nil && h.qrToken == curTok {
-		// Another goroutine raced and won; reuse theirs and close ours.
-		prep := h.qrPrepared
-		h.qrRefs++
-		h.qrMu.Unlock()
-		_ = built.Close()
-		if h.owner != nil {
-			h.owner.qrGenHits.Add(1)
+		if h.qrPrepared != nil && h.qrToken == curTok {
+			prep := h.qrPrepared
+			h.qrRefs++
+			h.qrMu.Unlock()
+			if h.owner != nil {
+				h.owner.qrGenHits.Add(1)
+			}
+			return prep, func() { h.releaseQueryReadyPrepared(prep) }, nil
 		}
-		return prep, func() { h.releaseQueryReadyPrepared(prep) }, nil
+		if h.qrBuild != nil && h.qrBuild.token == curTok {
+			wait := h.qrBuild
+			h.qrMu.Unlock()
+			if ctx != nil {
+				select {
+				case <-wait.done:
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			} else {
+				<-wait.done
+			}
+			if wait.err != nil {
+				return nil, nil, wait.err
+			}
+			continue
+		}
+		build := &qrInflightBuild{
+			token: curTok,
+			done:  make(chan struct{}),
+		}
+		h.qrBuild = build
+		h.qrMu.Unlock()
+
+		prepOpts := collections.QueryReadyColumnPreparationOptions{}
+		if maxMemBytes > 0 {
+			prepOpts.MaxInFlightBytes = maxMemBytes
+		}
+		buildCtx := context.Background()
+		if ctx != nil {
+			buildCtx = context.WithoutCancel(ctx)
+		}
+		built, buildErr := h.col.PrepareQueryReadyColumnGeneration(buildCtx, prepOpts)
+
+		h.qrMu.Lock()
+		if h.qrBuild == build {
+			h.qrBuild = nil
+		}
+		if buildErr != nil {
+			build.err = buildErr
+			close(build.done)
+			h.qrMu.Unlock()
+			return nil, nil, buildErr
+		}
+		if h.qrRetiring {
+			build.err = collections.ErrColumnQueryPlanUnsupported
+			close(build.done)
+			h.qrMu.Unlock()
+			_ = built.Close()
+			return nil, nil, collections.ErrColumnQueryPlanUnsupported
+		}
+		var old *collections.QueryReadyColumnPreparedGeneration
+		if h.qrRefs == 0 && h.qrPrepared != nil {
+			old = h.qrPrepared
+		}
+		h.qrPrepared = built
+		h.qrToken = curTok
+		h.qrRefs++
+		close(build.done)
+		h.qrMu.Unlock()
+		if old != nil {
+			_ = old.Close()
+		}
+		if h.owner != nil {
+			h.owner.qrGenMisses.Add(1)
+		}
+		return built, func() { h.releaseQueryReadyPrepared(built) }, nil
 	}
-	var old *collections.QueryReadyColumnPreparedGeneration
-	if h.qrRefs == 0 && h.qrPrepared != nil {
-		old = h.qrPrepared
-	}
-	h.qrPrepared = built
-	h.qrToken = curTok
-	h.qrRefs++
-	h.qrMu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
-	if h.owner != nil {
-		h.owner.qrGenMisses.Add(1)
-	}
-	return built, func() { h.releaseQueryReadyPrepared(built) }, nil
 }
 
 func (h *cachedCollectionHandle) releaseQueryReadyPrepared(prep *collections.QueryReadyColumnPreparedGeneration) {
@@ -544,15 +578,15 @@ func (r *sessionShowRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func (c *sqlConn) querySessionShow(kind sqlSessionSettingKind, args []driver.NamedValue) (driver.Rows, error) {
+func (c *sqlConn) querySessionShow(ctx context.Context, kind sqlSessionSettingKind, args []driver.NamedValue) (driver.Rows, error) {
 	if len(args) != 0 {
 		return nil, fmt.Errorf("%w: SHOW takes no arguments, got %d", ErrSyntax, len(args))
 	}
 	switch kind {
 	case sqlSessionSettingShowAggMeta:
-		return &sessionShowRows{col: "treedb.aggregate_metadata", val: c.aggMetaMode.String()}, nil
+		return &sessionShowRows{col: "treedb.aggregate_metadata", val: c.effectiveAggMetaMode(ctx).String()}, nil
 	case sqlSessionSettingShowMaxMem:
-		mem := c.effectiveQueryOpts().MaxMemoryBytes
+		mem := c.effectiveQueryOptsWithCtx(ctx).MaxMemoryBytes
 		if mem <= 0 {
 			mem = query.DefaultMaxMemoryBytes
 		}
@@ -738,14 +772,19 @@ func qrdPredicatesEqual(a, b []collections.ColumnPhysicalQueryPredicate) bool {
 				for _, v := range pa.Values {
 					setA[v] = struct{}{}
 				}
+				if len(setA) != len(pa.Values) {
+					continue
+				}
+				setB := make(map[string]struct{}, len(pb.Values))
 				same := true
 				for _, v := range pb.Values {
 					if _, ok := setA[v]; !ok {
 						same = false
 						break
 					}
+					setB[v] = struct{}{}
 				}
-				if !same {
+				if !same || len(setB) != len(setA) {
 					continue
 				}
 			}
@@ -861,6 +900,9 @@ func matchQueryReadySQLPlan(
 					pushed = append(pushed, fmt.Sprintf("%s != ''", ci.name))
 					return true
 				}
+				if ci.nullable && strVal == "" {
+					return false
+				}
 				preds = append(preds, collections.ColumnPhysicalQueryPredicate{
 					Column: ci.name,
 					Kind:   collections.ColumnPhysicalQueryPredicateEqual,
@@ -887,6 +929,9 @@ func matchQueryReadySQLPlan(
 			for _, item := range x.List {
 				v, ok := qrdEvalConstString(item, params)
 				if !ok {
+					return false
+				}
+				if ci.nullable && v == "" {
 					return false
 				}
 				vals = append(vals, v)
@@ -1842,17 +1887,16 @@ func emitQueryReadyResult(
 	// Enforce memory budget across materialized output rows (matching streamedRows).
 	var usedBytes int64
 	rowBaseBytes := int64(len(plan.outKinds)) * streamCellBytes
-	hasKeyCol := false
+	keyColCount := 0
 	for _, kind := range plan.outKinds {
 		if kind == qrdColGroupKey {
-			hasKeyCol = true
-			break
+			keyColCount++
 		}
 	}
 	for i := range ordered {
 		usedBytes += rowBaseBytes
-		if hasKeyCol {
-			usedBytes += int64(len(ordered[i].Key))
+		if keyColCount > 0 {
+			usedBytes += int64(keyColCount) * int64(len(ordered[i].Key))
 		}
 		if usedBytes > maxMemBytes {
 			return 0, query.ErrMemoryLimitExceeded

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ func FormatColumnarExplainNote(t ColumnarExplainTelemetry, showTiming bool) stri
 	}
 	if t.AggregateMetadataName != "" {
 		b.WriteString(" aggregate_metadata_name=")
-		b.WriteString(t.AggregateMetadataName)
+		b.WriteString(url.QueryEscape(t.AggregateMetadataName))
 	}
 	b.WriteString(" parts_total=")
 	b.WriteString(strconv.Itoa(t.PartsTotal))
@@ -87,7 +88,11 @@ func ParseColumnarExplainTelemetry(notes string) (ColumnarExplainTelemetry, bool
 			case "aggregate_metadata":
 				out.AggregateMetadataMode = v
 			case "aggregate_metadata_name":
-				out.AggregateMetadataName = v
+				if unescaped, err := url.QueryUnescape(v); err == nil {
+					out.AggregateMetadataName = unescaped
+				} else {
+					out.AggregateMetadataName = v
+				}
 			case "parts_total":
 				if n, err := strconv.Atoi(v); err == nil {
 					out.PartsTotal = n
@@ -190,6 +195,9 @@ func tryExecColumnarExplain(
 	qopts query.QueryOptions,
 ) (driver.Rows, bool, error) {
 	if sel == nil || !sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 {
+		return nil, false, nil
+	}
+	if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze && qopts.MaxResultBytes > 0 {
 		return nil, false, nil
 	}
 	aggMode := conn.effectiveAggMetaMode(ctx)

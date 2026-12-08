@@ -1330,7 +1330,11 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 					if v.Kind != KindString {
 						return false
 					}
-					vals[i] = v.AsString()
+					s := v.AsString()
+					if f.Nullable && s == "" {
+						return false
+					}
+					vals[i] = s
 				}
 				colPreds = append(colPreds, collections.ColumnPhysicalQueryPredicate{
 					Column: colName,
@@ -1339,12 +1343,16 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				})
 				pushed = append(pushed, fmt.Sprintf("%s IN (%d)", colName, len(vals)))
 			} else if c.op == OpEq && c.val.Kind == KindString {
+				s := c.val.AsString()
+				if f.Nullable && s == "" {
+					return false
+				}
 				colPreds = append(colPreds, collections.ColumnPhysicalQueryPredicate{
 					Column: colName,
 					Kind:   collections.ColumnPhysicalQueryPredicateEqual,
-					Value:  c.val.AsString(),
+					Value:  s,
 				})
-				pushed = append(pushed, fmt.Sprintf("%s == %q", colName, c.val.AsString()))
+				pushed = append(pushed, fmt.Sprintf("%s == %q", colName, s))
 			} else {
 				return false
 			}

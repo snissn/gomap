@@ -22,6 +22,7 @@ func TestExplainColumnarTelemetryRoundTrip(t *testing.T) {
 	in := tdbsql.ColumnarExplainTelemetry{
 		Path:                  tdbsql.ColumnarPathTopKZoneMapPrune,
 		AggregateMetadataMode: "off",
+		AggregateMetadataName: "event count;1",
 		PartsTotal:            8,
 		PartsPruned:           5,
 		RowsScanned:           1234,
@@ -34,6 +35,7 @@ func TestExplainColumnarTelemetryRoundTrip(t *testing.T) {
 		t.Fatalf("ParseColumnarExplainTelemetry failed on %q", note)
 	}
 	if got.Path != in.Path || got.AggregateMetadataMode != in.AggregateMetadataMode ||
+		got.AggregateMetadataName != in.AggregateMetadataName ||
 		got.PartsTotal != in.PartsTotal || got.PartsPruned != in.PartsPruned ||
 		got.RowsScanned != in.RowsScanned || got.RowsReturned != 3 ||
 		got.WallDuration != in.WallDuration || !got.HasAnalyze {

@@ -125,6 +125,7 @@ type cachedCollectionHandle struct {
 	qrToken    collections.CollectionStateToken
 	qrRefs     int
 	qrRetiring bool
+	qrBuild    *qrInflightBuild
 }
 
 // VectorOrdinalFilterCacheStats returns cumulative PreparedVectorOrdinalFilter
@@ -1028,7 +1029,7 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 		return nil, err
 	}
 	if showKind, ok := matchSQLSessionShow(queryStr); ok {
-		return c.querySessionShow(showKind, args)
+		return c.querySessionShow(ctx, showKind, args)
 	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {
@@ -1265,7 +1266,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if err != nil {
 			return nil, err
 		}
-		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 	case *UpdateStmt:
 		if len(s.Returning) == 0 {
 			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
@@ -1293,7 +1294,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if err != nil {
 			return nil, err
 		}
-		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		c.connector.recordUpdateStats(st)
 		return rows, err
 	case *DeleteStmt:
@@ -1323,7 +1324,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if err != nil {
 			return nil, err
 		}
-		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
@@ -1521,7 +1522,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			})
 		}
 		if len(s.Returning) > 0 {
-			rows, err := execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+			rows, err := execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -1531,7 +1532,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 			return driver.RowsAffected(n), nil
 		}
-		n, err := execInsertWithQueryOpts(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		n, err := execInsertWithQueryOpts(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1551,7 +1552,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			})
 		}
 		if len(s.Returning) > 0 {
-			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 			c.connector.recordUpdateStats(st)
 			if err != nil {
 				return nil, err
@@ -1562,7 +1563,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 			return driver.RowsAffected(n), nil
 		}
-		n, st, err := ExecUpdate(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		n, st, err := ExecUpdate(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		c.connector.recordUpdateStats(st)
 		if err != nil {
 			return nil, err
@@ -1583,7 +1584,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			})
 		}
 		if len(s.Returning) > 0 {
-			rows, err := execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+			rows, err := execDeleteReturning(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 			if err != nil {
 				return nil, err
 			}
@@ -1593,7 +1594,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 			}
 			return driver.RowsAffected(n), nil
 		}
-		n, err := ExecDelete(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		n, err := ExecDelete(ctx, c.connector.mgr, s, params, c.effectiveQueryOptsWithCtx(ctx), c.connector.cfg.dmlChunkSize)
 		if err != nil {
 			return nil, err
 		}
@@ -1602,7 +1603,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	case *CreateTableStmt:
 		var tempOwner uint64
 		if s.AsSelect != nil {
-			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts, &tempOwner)
+			n, err := execCreateTableAsSelect(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx), &tempOwner)
 			if tempOwner != 0 {
 				c.trackTempTable(s.Name, tempOwner)
 			}
@@ -1684,7 +1685,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(0), nil
 
 	case *CreateMaterializedViewStmt:
-		n, err := ExecCreateMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		n, err := ExecCreateMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1692,7 +1693,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *RefreshMaterializedViewStmt:
-		if err := ExecRefreshMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts); err != nil {
+		if err := ExecRefreshMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.effectiveQueryOptsWithCtx(ctx)); err != nil {
 			return nil, err
 		}
 		c.connector.invalidateCollection(s.Name)

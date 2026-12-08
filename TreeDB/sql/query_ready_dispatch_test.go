@@ -1142,4 +1142,77 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			}
 		}
 	})
+
+	// 16. CTAS respects session SET max_memory_bytes.
+	t.Run("CTASRespectsSessionMaxMemory", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		qrdExec(t, conn, `SET max_memory_bytes = 1`)
+		if _, err := conn.ExecContext(ctx, `CREATE TABLE qrd_ctas_mem AS SELECT did FROM bluesky`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on CTAS with SET max_memory_bytes=1, got %v", err)
+		}
+	})
+
+	// 17. Nullable dictionary column WHERE col = '' excludes NULL rows.
+	t.Run("NullableEmptyStringWhereExcludesNull", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		rows, err := db.QueryContext(ctx, `SELECT COALESCE("commit.collection", '') AS ev, COUNT(*) FROM bluesky WHERE "commit.collection" = '' GROUP BY COALESCE("commit.collection", '')`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		if rows.Next() {
+			t.Fatalf("expected 0 rows for nullable commit.collection = '' (NULL must not match '')")
+		}
+	})
+
+	// 18. SHOW reflects inherited WithSessionParamLookup values.
+	t.Run("ShowReflectsInheritedSettings", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		inheritedCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+			switch key {
+			case "treedb.aggregate_metadata":
+				return "off", true
+			case "treedb.max_memory_bytes":
+				return "4096", true
+			}
+			return "", false
+		})
+		var mode, mem string
+		if err := db.QueryRowContext(inheritedCtx, `SHOW treedb.aggregate_metadata`).Scan(&mode); err != nil {
+			t.Fatalf("SHOW aggregate_metadata: %v", err)
+		}
+		if mode != "off" {
+			t.Fatalf("SHOW treedb.aggregate_metadata = %q, want off", mode)
+		}
+		if err := db.QueryRowContext(inheritedCtx, `SHOW max_memory_bytes`).Scan(&mem); err != nil {
+			t.Fatalf("SHOW max_memory_bytes: %v", err)
+		}
+		if mem != "4096" {
+			t.Fatalf("SHOW max_memory_bytes = %q, want 4096", mem)
+		}
+	})
+
+	// 19. EXPLAIN ANALYZE enforces WithMaxResultBytes identically to SELECT.
+	t.Run("ExplainAnalyzeEnforcesMaxResultBytes", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr, tdbsql.WithMaxResultBytes(1))
+		defer func() { _ = db.Close() }()
+
+		var engine, route, idxs, preds, notes string
+		err := db.QueryRowContext(ctx, `EXPLAIN ANALYZE SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`).Scan(&engine, &route, &idxs, &preds, &notes)
+		if !errors.Is(err, query.ErrResultSizeExceeded) {
+			t.Fatalf("expected ErrResultSizeExceeded on EXPLAIN ANALYZE with WithMaxResultBytes(1), got %v", err)
+		}
+	})
 }
