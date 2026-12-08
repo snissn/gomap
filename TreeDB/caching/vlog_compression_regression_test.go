@@ -236,6 +236,7 @@ func TestAppendValueLog_AutoBalancedCompactRetainedTemplateBatchUsesBlockFrames(
 	selector.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.99, throughput: 0.20, samples: 16}
 	selector.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.99, throughput: 0.20, samples: 16}
 	selector.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.99, throughput: 0.20, samples: 16}
+	selector.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.99, throughput: 0.20, samples: 16}
 
 	db := &DB{
 		closeCh:                  make(chan struct{}),

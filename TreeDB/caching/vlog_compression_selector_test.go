@@ -52,8 +52,8 @@ func TestVlogCompressionSelector_ExplorationProbeOutsideHold(t *testing.T) {
 	if mode != vlogWriteBlock {
 		t.Fatalf("expected block exploration probe, got mode=%v", mode)
 	}
-	if codec != valuelog.BlockCodecLZ4 {
-		t.Fatalf("expected lz4 exploration probe for unsampled block codec, got %v", codec)
+	if codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("expected minlz exploration probe for highest-prior unsampled block codec, got %v", codec)
 	}
 }
 
@@ -67,6 +67,7 @@ func TestVlogCompressionSelector_ExplorationProbesDictWhenAvailable(t *testing.T
 	s.observe(vlogWriteBlock, valuelog.BlockCodecSnappy, 1024, 760, 900, false)
 	s.observe(vlogWriteBlock, valuelog.BlockCodecLZ4, 1024, 780, 920, false)
 	s.observe(vlogWriteBlock, valuelog.BlockCodecZSTD, 1024, 700, 880, false)
+	s.observe(vlogWriteBlock, valuelog.BlockCodecMinLZ, 1024, 710, 910, false)
 
 	mode, _, probe := s.choose(true, 512, 512)
 	if !probe {
@@ -823,6 +824,7 @@ func TestVlogCompressionSelector_ExplorationSkipsOffWhenCompressionStrong(t *tes
 	// without skip logic.
 	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 1.20, throughput: 0.95, samples: 8}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 1.10, throughput: 0.80, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 1.15, throughput: 0.90, samples: 8}
 
 	mode, codec, probe := s.choose(false, 64, 64)
 	if probe {
@@ -842,6 +844,7 @@ func TestVlogCompressionSelector_ExplorationSkipsDominatedBlockCodec(t *testing.
 	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.12, throughput: 0.90, samples: 8}
 	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.26, throughput: 0.95, samples: 8}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.30, throughput: 0.80, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.28, throughput: 0.90, samples: 8}
 
 	mode, codec, probe := s.choose(false, 64, 64)
 	if probe {
@@ -861,6 +864,7 @@ func TestVlogCompressionSelector_ExplorationStopsAfterStrongBlockSignal(t *testi
 	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.10, throughput: 0.90, samples: 8}
 	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.22, throughput: 0.95, samples: 8}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.24, throughput: 0.80, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.23, throughput: 0.90, samples: 8}
 
 	mode, codec, probe := s.choose(false, 64, 64)
 	if probe {
@@ -878,7 +882,9 @@ func TestVlogCompressionSelector_ExplorationContinuesUntilBothBlockCodecsSampled
 	s.exploreRemaining = 64
 	s.dwellBytes = 0
 	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.12, throughput: 0.95, samples: 8}
-	// LZ4 unsampled: exploration should still probe it before freezing.
+	// LZ4 unsampled while other block codecs are sampled: exploration should probe LZ4 before freezing.
+	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.14, throughput: 0.80, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.13, throughput: 0.96, samples: 8}
 	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{}
 
 	mode, codec, probe := s.choose(false, 64, 64)
@@ -896,6 +902,7 @@ func TestVlogCompressionSelector_ShouldSkipExploration_WhenAllAlternativesDomina
 	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.013, throughput: 1.00, samples: 8}
 	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.047, throughput: 0.95, samples: 8}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.051, throughput: 0.80, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.049, throughput: 0.90, samples: 8}
 	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
 	if !s.shouldSkipExploration(false) {
 		t.Fatalf("expected exploration skip when all alternatives are dominated")
@@ -1617,5 +1624,48 @@ func TestChooseValueLogLeafBlockCodec_HonorsZSTDAndAutoPolicy(t *testing.T) {
 	}
 	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecLZ4); ok || got != valuelog.BlockCodecLZ4 {
 		t.Fatalf("auto/lz4: codec=%v ok=%t want (lz4, false)", got, ok)
+	}
+}
+
+func TestVlogCompressionSelector_AutoIncludesAndSelectsMinLZ(t *testing.T) {
+	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	s.dwellBytes = 0
+	s.exploreBytes = 0
+	s.exploreRemaining = 0
+	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
+	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.40, throughput: 1.10, samples: 16}
+	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.36, throughput: 1.15, samples: 16}
+	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.21, throughput: 0.50, samples: 16}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.22, throughput: 1.35, samples: 16}
+
+	mode, codec, probe := s.choose(false, 64<<10, 64<<10)
+	if probe {
+		t.Fatalf("unexpected probe when exploreBytes=0")
+	}
+	if mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("expected auto selector to pick BlockCodecMinLZ on Pareto win, got mode=%v codec=%v", mode, codec)
+	}
+}
+
+func TestVlogCompressionSelector_MinLZAdaptive16KiBDictCutoff(t *testing.T) {
+	s := newVlogCompressionSelector(vlogAutoSize, 0, 0)
+	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 8}
+	s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.10, throughput: 1.05, samples: 8}
+	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.90, samples: 16}
+	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.95, samples: 8}
+	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.25, throughput: 0.50, samples: 8}
+	// MinLZ within 5% ratio of dict at higher throughput.
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.104, throughput: 1.10, samples: 8}
+
+	// Above 16 KiB adaptive dict cutoff (e.g., 64 KiB): do NOT force dict over fast MinLZ block mode.
+	if cand, ok := s.shouldPreferLargePayloadDict(true, 64<<10); ok {
+		t.Fatalf("expected >16KiB payload not to force dict when MinLZ is within 5%% ratio at higher throughput, got cand=%v", cand)
+	}
+
+	// When MinLZ ratio is >5% worse than dict (and dict passes throughput parity), dict preference activates.
+	s.metrics[vlogAutoCandidateDict] = vlogCandidateMetrics{ratio: 0.05, throughput: 1.12, samples: 8}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.20, throughput: 1.10, samples: 8}
+	if cand, ok := s.shouldPreferLargePayloadDict(true, 64<<10); !ok || cand != vlogAutoCandidateDict {
+		t.Fatalf("expected dict preference when MinLZ ratio is >5%% worse, got cand=%v ok=%t", cand, ok)
 	}
 }
