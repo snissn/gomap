@@ -196,7 +196,7 @@ func (ec *extendedExecCtx) evalGenerateSeriesW7(tf *TableFunc, alias string, col
 		err  error
 	)
 	if args[0].Kind == query.KindString || args[0].Kind == query.KindBytes {
-		rows, err = evalGenerateSeriesTimestampW7(tf, args, ec.budget)
+		rows, err = evalGenerateSeriesTimestampW7(tf, args, ec.budget, SessionParamLookupFromContext(ec.ctx))
 	} else {
 		hasFloat := false
 		for i, v := range args {
@@ -496,7 +496,7 @@ func addPGIntervalW7(t time.Time, iv query.PGIntervalW7) time.Time {
 	return t
 }
 
-func evalGenerateSeriesTimestampW7(tf *TableFunc, args []query.Value, budget *memBudget) ([][]query.Value, error) {
+func evalGenerateSeriesTimestampW7(tf *TableFunc, args []query.Value, budget *memBudget, sessionLookup func(string) (string, bool)) ([][]query.Value, error) {
 	if len(args) < 3 {
 		return nil, pgTableFuncErr(sqlStateInvalidParameter, "generate_series for timestamp requires a step interval argument")
 	}
@@ -530,6 +530,18 @@ func evalGenerateSeriesTimestampW7(tf *TableFunc, args []query.Value, budget *me
 			return nil, err
 		}
 		start, stop = start.In(loc), stop.In(loc)
+	} else if withTZ && sessionLookup != nil {
+		tzStr, ok := sessionLookup("timezone")
+		if !ok {
+			tzStr, ok = sessionLookup("TimeZone")
+		}
+		if ok && strings.TrimSpace(tzStr) != "" {
+			loc, err := loadPGTimeZoneW7(tzStr)
+			if err != nil {
+				return nil, err
+			}
+			start, stop = start.In(loc), stop.In(loc)
+		}
 	}
 
 	cmp := new(big.Int).Mul(big.NewInt(step.Months), big.NewInt(30*86_400_000_000))

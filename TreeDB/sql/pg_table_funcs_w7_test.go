@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -22,9 +23,9 @@ func w7TableCastsOpenDB(t *testing.T) (*sql.DB, func()) {
 	}
 }
 
-func w7TableCastsQueryRows(t *testing.T, db *sql.DB, q string) [][]string {
+func w7TableCastsQueryRowsCtx(t *testing.T, ctx context.Context, db *sql.DB, q string) [][]string {
 	t.Helper()
-	rows, err := db.Query(q)
+	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		t.Fatalf("%s: %v", q, err)
 	}
@@ -59,6 +60,11 @@ func w7TableCastsQueryRows(t *testing.T, db *sql.DB, q string) [][]string {
 		t.Fatalf("%s rows err: %v", q, err)
 	}
 	return out
+}
+
+func w7TableCastsQueryRows(t *testing.T, db *sql.DB, q string) [][]string {
+	t.Helper()
+	return w7TableCastsQueryRowsCtx(t, context.Background(), db, q)
 }
 
 func w7TableCastsAssertSQLState(t *testing.T, db *sql.DB, q, wantCode string) {
@@ -114,6 +120,10 @@ func TestPGW7GenerateSeriesTimestampAndNumeric(t *testing.T) {
 			[][]string{{"2024-03-09 02:30:00-05"}, {"2024-03-10 03:30:00-04"}, {"2024-03-11 03:30:00-04"}},
 		},
 		{
+			`SELECT * FROM generate_series('2024-03-01 12:00:00-05'::timestamptz, '2024-03-31 12:00:00-04'::timestamptz, '0.5 months'::interval, 'America/New_York')`,
+			[][]string{{"2024-03-01 12:00:00-05"}, {"2024-03-16 12:00:00-04"}, {"2024-03-31 12:00:00-04"}},
+		},
+		{
 			`SELECT * FROM generate_series('2024-01-05'::timestamp, '2024-01-01'::timestamp, '1 day'::interval)`,
 			nil,
 		},
@@ -147,6 +157,19 @@ func TestPGW7GenerateSeriesTimestampAndNumeric(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s:\ngot  %v\nwant %v", tc.q, got, tc.want)
 		}
+	}
+
+	// 3-arg timestamptz generate_series must honor session TimeZone across DST.
+	nyCtx := tdbsql.WithSessionParamLookup(context.Background(), func(name string) (string, bool) {
+		if strings.EqualFold(name, "timezone") {
+			return "America/New_York", true
+		}
+		return "", false
+	})
+	gotSessionTZ := w7TableCastsQueryRowsCtx(t, nyCtx, db, `SELECT * FROM generate_series('2024-03-09 12:00:00-05'::timestamptz, '2024-03-11 12:00:00-04'::timestamptz, '1 day'::interval)`)
+	wantSessionTZ := [][]string{{"2024-03-09 12:00:00-05"}, {"2024-03-10 12:00:00-04"}, {"2024-03-11 12:00:00-04"}}
+	if !reflect.DeepEqual(gotSessionTZ, wantSessionTZ) {
+		t.Fatalf("session TimeZone generate_series:\ngot  %v\nwant %v", gotSessionTZ, wantSessionTZ)
 	}
 
 	// Zero-step and NaN/Inf errors (SQLSTATE 22023).
@@ -219,6 +242,19 @@ func TestPGW7UnnestMultiArgAndMultiDim(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s:\ngot  %v\nwant %v", tc.q, got, tc.want)
 		}
+	}
+
+	// 3-arg timestamptz generate_series must honor session TimeZone across DST.
+	nyCtx := tdbsql.WithSessionParamLookup(context.Background(), func(name string) (string, bool) {
+		if strings.EqualFold(name, "timezone") {
+			return "America/New_York", true
+		}
+		return "", false
+	})
+	gotSessionTZ := w7TableCastsQueryRowsCtx(t, nyCtx, db, `SELECT * FROM generate_series('2024-03-09 12:00:00-05'::timestamptz, '2024-03-11 12:00:00-04'::timestamptz, '1 day'::interval)`)
+	wantSessionTZ := [][]string{{"2024-03-09 12:00:00-05"}, {"2024-03-10 12:00:00-04"}, {"2024-03-11 12:00:00-04"}}
+	if !reflect.DeepEqual(gotSessionTZ, wantSessionTZ) {
+		t.Fatalf("session TimeZone generate_series:\ngot  %v\nwant %v", gotSessionTZ, wantSessionTZ)
 	}
 
 	// Non-array arg in second position and too many column aliases must error.
@@ -390,13 +426,16 @@ func TestPGW7DDLColumnTypes(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO w7_ctas_ts VALUES ('2024-01-01 00:00:00')`); err != nil {
 		t.Fatalf("INSERT into w7_ctas_ts: %v", err)
 	}
+	if got := w7TableCastsQueryRows(t, db, `SELECT generate_series FROM w7_ctas_ts`); !reflect.DeepEqual(got, [][]string{{"2024-01-01 00:00:00"}}) {
+		t.Fatalf("SELECT w7_ctas_ts = %v, want [[2024-01-01 00:00:00]]", got)
+	}
 	if _, err := db.ExecContext(ctx, `CREATE TABLE w7_ctas_num AS SELECT * FROM generate_series(1.0, 3.0, 0.5) WITH NO DATA`); err != nil {
 		t.Fatalf("CTAS numeric generate_series WITH NO DATA: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO w7_ctas_num VALUES (1.5)`); err != nil {
 		t.Fatalf("INSERT into w7_ctas_num: %v", err)
 	}
-	if got := w7TableCastsQueryRows(t, db, `SELECT * FROM w7_ctas_num`); !reflect.DeepEqual(got, [][]string{{"1.5"}}) {
+	if got := w7TableCastsQueryRows(t, db, `SELECT generate_series FROM w7_ctas_num`); !reflect.DeepEqual(got, [][]string{{"1.5"}}) {
 		t.Fatalf("SELECT w7_ctas_num = %v, want [[1.5]]", got)
 	}
 }

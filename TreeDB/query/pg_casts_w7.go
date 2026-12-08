@@ -389,7 +389,21 @@ func ParsePGIntervalW7(raw string) (PGIntervalW7, error) {
 			return
 		}
 		if scale, mPerUnit := pgIntervalUnitScale(unit); mPerUnit > 0 {
-			addCalendarMonthsW6(val, mPerUnit, months, micros)
+			if mPerUnit > 1 {
+				mRat := new(big.Rat).Mul(val, new(big.Rat).SetInt64(mPerUnit))
+				months.Add(months, roundRatHalfAwayFromZero(mRat))
+			} else {
+				whole := new(big.Int).Quo(val.Num(), val.Denom())
+				months.Add(months, whole)
+				if frac := new(big.Rat).Sub(val, new(big.Rat).SetInt(whole)); frac.Sign() != 0 {
+					dRat := new(big.Rat).Mul(frac, new(big.Rat).SetInt64(30))
+					wholeDays := new(big.Int).Quo(dRat.Num(), dRat.Denom())
+					days.Add(days, wholeDays)
+					if fracDays := new(big.Rat).Sub(dRat, new(big.Rat).SetInt(wholeDays)); fracDays.Sign() != 0 {
+						micros.Add(micros, fracDays.Mul(fracDays, new(big.Rat).SetInt64(86_400_000_000)))
+					}
+				}
+			}
 		} else {
 			micros.Add(micros, val.Mul(val, new(big.Rat).SetInt64(scale)))
 		}
