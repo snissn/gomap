@@ -206,6 +206,10 @@ const (
 	ColumnStoreTypedColumnCompressionZSTD    ColumnStoreTypedColumnCompression = "zstd"
 )
 
+// TypedColumnCompressionMinLZ selects opt-in MinLZ SIMD block compression
+// ("minlz") for typed columns and semantic-stream-v1 retained payload blocks.
+const TypedColumnCompressionMinLZ = "minlz"
+
 // ColumnAssetReadIntegrity controls hot physical column asset read validation.
 // It does not change durability, manifest/header/schema validation, or the
 // checksum fields written into typed column asset refs.

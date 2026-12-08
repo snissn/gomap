@@ -13,7 +13,7 @@ const typedColumnCodecRows = 8192
 
 var typedColumnCodecBenchmarkSink uint64
 
-var typedColumnCodecCompressions = []Compression{CompressionNone, CompressionSnappy, CompressionLZ4, CompressionZSTD}
+var typedColumnCodecCompressions = []Compression{CompressionNone, CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ}
 
 type typedColumnCodecLayout struct {
 	name            string
@@ -61,7 +61,7 @@ func TestTypedColumnZstdDecodeCapsDeclaredRawBytes1952(t *testing.T) {
 
 func TestTypedColumnCompressionKeepIfSmallerFallback(t *testing.T) {
 	values := []int64{0x1122334455667788}
-	for _, compression := range []Compression{CompressionSnappy, CompressionLZ4, CompressionZSTD} {
+	for _, compression := range []Compression{CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ} {
 		t.Run(compression.String(), func(t *testing.T) {
 			builder := NewGranuleBuilder(Config{Encoding: EncodingRawInt64, Compression: compression})
 			granule, err := builder.BuildInt64(values)
@@ -96,7 +96,7 @@ func TestTypedColumnCompressionKeepIfSmallerFallback(t *testing.T) {
 }
 
 func TestTypedColumnCompressionCorruptionFailsClosed(t *testing.T) {
-	for _, compression := range []Compression{CompressionSnappy, CompressionLZ4, CompressionZSTD} {
+	for _, compression := range []Compression{CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ} {
 		t.Run(compression.String(), func(t *testing.T) {
 			base := mustBuildKeptCompressedDeltaGranule(t, compression)
 			cases := []struct {
