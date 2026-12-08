@@ -760,7 +760,7 @@ func scanPartitionKeyTuples(ctx context.Context, mgr *collections.CollectionMana
 	for rIdx, r := range res.Rows {
 		tup := make([]PartitionBoundDatum, len(colTypes))
 		for cIdx, ct := range colTypes {
-			tup[cIdx] = queryValueToPartitionDatum(r.Values[cIdx], ct)
+			tup[cIdx] = queryValueToPartitionBoundDatum(r.Values[cIdx], ct)
 		}
 		tuples[rIdx] = tup
 	}
@@ -878,7 +878,7 @@ func rowMatchesNonDefaultBound(
 	}
 }
 
-func queryValueToPartitionDatum(v query.Value, colType collections.RowColumnType) PartitionBoundDatum {
+func queryValueToPartitionBoundDatum(v query.Value, colType collections.RowColumnType) PartitionBoundDatum {
 	if v.IsNullOrMissing() {
 		return PartitionBoundDatum{Kind: PartitionBoundNull}
 	}
