@@ -1160,6 +1160,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
+	if g, ok := stmt.(*GrantStmt); ok {
+		return c.execGrant(ctx, g, args) // validated no-op, also inside transactions
+	}
 	if c.activeTx != nil {
 		return c.execDMLASTInTx(ctx, stmt, args)
 	}
