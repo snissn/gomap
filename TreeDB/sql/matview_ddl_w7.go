@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -854,92 +855,65 @@ func ExecRefreshMaterializedView(ctx context.Context, mgr *collections.Collectio
 	if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
 		return err
 	}
-	var (
-		prevIDs  [][]byte
-		prevDocs [][]byte
-		prevMeta collections.CollectionMeta
-		hadCol   bool
-		recreate = err != nil || !backingSchemaMatchesCols(col, m.colNames)
-	)
-	if col != nil {
-		hadCol = true
-		prevMeta = col.Meta()
-		if prevIDs, prevDocs, err = snapshotMatViewDocsLocked(ctx, col); err != nil {
-			return err
-		}
-	}
-	restorePrevious := func() {
-		if !hadCol {
-			return
-		}
+	recreate := err != nil || !backingSchemaMatchesCols(col, m.colNames)
+
+	// Stage the refreshed rows in a temporary collection and atomically swap it
+	// into place via RenameCollection so a failed refresh (e.g. unique index
+	// violation) never clears or corrupts the existing materialized snapshot.
+	var tempName string
+	for attempt := 0; attempt < 32; attempt++ {
+		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		if recreate {
-			_, _ = mgr.DropCollection(stmt.Name)
-			if _, _, cErr := mgr.CreateCollectionWithStatus(prevMeta); cErr != nil {
-				return
+			createStmt, bErr := buildMatViewBackingCreateStmt(cand, m, sel)
+			if bErr != nil {
+				return bErr
 			}
-			if rCol, oErr := mgr.OpenCollection(stmt.Name); oErr == nil {
-				_ = restoreMatViewDocsLocked(rCol, prevIDs, prevDocs)
+			var created bool
+			if cErr := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, nil, &created, true); cErr != nil {
+				return cErr
 			}
-			return
-		}
-		if rCol, oErr := mgr.OpenCollection(stmt.Name); oErr == nil {
-			_ = clearMatViewBackingLocked(ctx, rCol)
-			_ = restoreMatViewDocsLocked(rCol, prevIDs, prevDocs)
+			if created {
+				tempName = cand
+				break
+			}
+		} else {
+			tempMeta := col.Meta()
+			tempMeta.Name = cand
+			_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+			if cErr != nil {
+				return cErr
+			}
+			if !existed {
+				tempName = cand
+				break
+			}
 		}
 	}
-	if recreate {
-		createStmt, bErr := buildMatViewBackingCreateStmt(stmt.Name, m, sel)
-		if bErr != nil {
-			return bErr
-		}
-		if _, dErr := mgr.DropCollection(stmt.Name); dErr != nil && !errors.Is(dErr, collections.ErrCollectionNotFound) {
-			return dErr
-		}
-		var created bool
-		if err := execCreateTableWithCreatedLocked(ctx, mgr, &createStmt, nil, &created, true); err != nil {
-			restorePrevious()
-			return err
-		}
-	} else if err := clearMatViewBackingLocked(ctx, col); err != nil {
-		restorePrevious()
-		return err
+	if tempName == "" {
+		return fmt.Errorf("treedb/sql: failed to allocate staging collection for REFRESH MATERIALIZED VIEW %q", stmt.Name)
 	}
+	published := false
+	defer func() {
+		if !published {
+			_, _ = mgr.DropCollection(tempName)
+		}
+	}()
 
 	if len(m.rows) > 0 {
-		insStmt := &InsertStmt{Table: stmt.Name, Columns: m.colNames, Rows: valuesToLiteralExprRows(m.rows)}
+		insStmt := &InsertStmt{Table: tempName, Columns: m.colNames, Rows: valuesToLiteralExprRows(m.rows)}
 		if _, err := execInsertLocked(ctx, mgr, insStmt, -1, nil, defaultFormat, qOpts); err != nil {
-			restorePrevious()
 			return err
 		}
 	}
+	if err := mgr.RenameCollection(tempName, stmt.Name, true); err != nil {
+		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+		}
+		return err
+	}
+	published = true
 	rec.Populated = true
 	return putMatViewRecord(mvCol, rec)
-}
-
-func snapshotMatViewDocsLocked(ctx context.Context, col *collections.Collection) ([][]byte, [][]byte, error) {
-	var ids, docs [][]byte
-	_, err := col.ScanDocumentsFunc(math.MaxInt, func(doc collections.DocumentRecord) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		ids = append(ids, append([]byte(nil), doc.ID...))
-		docs = append(docs, append([]byte(nil), doc.Document...))
-		return true, nil
-	})
-	return ids, docs, err
-}
-
-func restoreMatViewDocsLocked(col *collections.Collection, ids, docs [][]byte) error {
-	for start := 0; start < len(ids); start += 1024 {
-		end := start + 1024
-		if end > len(ids) {
-			end = len(ids)
-		}
-		if _, err := col.InsertBatch(ids[start:end], docs[start:end]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // ExecDropMaterializedView executes DROP MATERIALIZED VIEW [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
