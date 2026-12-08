@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -304,4 +305,62 @@ func TestIngestFiles_NoStdlibGzipInProduction(t *testing.T) {
 	if !hasSnissnGzip {
 		t.Fatal("expected ingest_files.go to import github.com/snissn/compress/gzip")
 	}
+}
+
+func TestIngestFiles_RowColJSONPreservesEscapedStrings(t *testing.T) {
+	dataDir := t.TempDir()
+	jsonPath := filepath.Join(dataDir, "escaped.ndjson")
+	content := strings.Join([]string{
+		`{"id":1,"payload":"a\nb"}`,
+		`{"id":2,"payload":"quote\"slash\\tab\t"}`,
+		`{"id":3,"payload":{"nested":"x\ny"}}`,
+	}, "\n") + "\n"
+	ingestFilesWritePlain(t, jsonPath, content)
+
+	mgr := ingestFilesOpenTestManager(t)
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "payload", Type: RowColJSON},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	col := ingestFilesCreateCollection(t, mgr, "json_escaped_rows", opts)
+
+	res, err := col.IngestFiles(context.Background(), []string{jsonPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatNDJSON,
+		Workers: 2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != 3 {
+		t.Fatalf("RowsInserted=%d, want 3", res.RowsInserted)
+	}
+
+	// Verify decoded string values preserve escapes without double-escaping.
+	checkStringPayload := func(id int64, want string) {
+		t.Helper()
+		pkBytes, err := EncodeRowPrimaryKeyID(schema.Columns[0], RowInt64(id))
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(%d): %v", id, err)
+		}
+		row, found, err := col.GetRow(pkBytes, nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(%d): found=%v err=%v", id, found, err)
+		}
+		var got string
+		if err := json.Unmarshal(row[1].Bytes, &got); err != nil {
+			t.Fatalf("unmarshal payload %d (%q): %v", id, string(row[1].Bytes), err)
+		}
+		if got != want {
+			t.Fatalf("doc %d payload = %q (raw=%q), want %q", id, got, string(row[1].Bytes), want)
+		}
+	}
+	checkStringPayload(1, "a\nb")
+	checkStringPayload(2, "quote\"slash\\tab\t")
 }

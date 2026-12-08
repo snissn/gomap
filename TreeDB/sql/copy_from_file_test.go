@@ -218,3 +218,56 @@ func TestCopyFromFile_GlobMultiFormatOnErrorAndWorkerParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyFromFile_RejectsCheckAndForeignKeyConstraints(t *testing.T) {
+	dataDir := t.TempDir()
+	ndPath := filepath.Join(dataDir, "rows.ndjson")
+	if err := os.WriteFile(ndPath, []byte(`{"id":1,"score":-5,"parent_id":999}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	if _, err := db.Exec(`CREATE TABLE parents (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create parents: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE checked_tbl (id INT PRIMARY KEY, score INT CHECK (score > 0))`); err != nil {
+		t.Fatalf("create checked_tbl: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE fk_tbl (id INT PRIMARY KEY, parent_id INT REFERENCES parents(id))`); err != nil {
+		t.Fatalf("create fk_tbl: %v", err)
+	}
+
+	// CHECK-constrained table must fail closed before ingesting any rows.
+	if _, err := db.Exec(fmt.Sprintf(`COPY checked_tbl FROM '%s' (FORMAT ndjson)`, ndPath)); err == nil {
+		t.Fatal("expected error for COPY FROM file on CHECK-constrained table, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for CHECK table, got: %v", err)
+		}
+	}
+	var checkedCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM checked_tbl`).Scan(&checkedCount); err != nil {
+		t.Fatalf("count checked_tbl: %v", err)
+	}
+	if checkedCount != 0 {
+		t.Fatalf("checked_tbl count=%d, want 0", checkedCount)
+	}
+
+	// FOREIGN KEY-constrained table must fail closed before ingesting any rows.
+	if _, err := db.Exec(fmt.Sprintf(`COPY fk_tbl FROM '%s' (FORMAT ndjson)`, ndPath)); err == nil {
+		t.Fatal("expected error for COPY FROM file on FOREIGN KEY-constrained table, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for FK table, got: %v", err)
+		}
+	}
+	var fkCount int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM fk_tbl`).Scan(&fkCount); err != nil {
+		t.Fatalf("count fk_tbl: %v", err)
+	}
+	if fkCount != 0 {
+		t.Fatalf("fk_tbl count=%d, want 0", fkCount)
+	}
+}

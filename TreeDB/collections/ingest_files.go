@@ -1429,8 +1429,16 @@ func decodeIngestJSONCell(raw []byte, dt jsonparser.ValueType, sc RowColumnDef) 
 		return RowBytes(cp), nil
 	case RowColJSON:
 		if dt == jsonparser.String {
-			// Re-quote as a JSON string value.
-			quoted := appendIngestJSONStringBytes(nil, raw)
+			// jsonparser.ObjectEach supplies raw JSON string contents with escapes
+			// intact (without surrounding quotes). Wrap directly in quotes to
+			// avoid double-escaping sequences like \n or \".
+			quoted := make([]byte, len(raw)+2)
+			quoted[0] = '"'
+			copy(quoted[1:], raw)
+			quoted[len(raw)+1] = '"'
+			if !json.Valid(quoted) {
+				return RowValue{}, fmt.Errorf("column %q invalid JSON string", sc.Name)
+			}
 			return RowJSON(quoted), nil
 		}
 		cp := make([]byte, len(raw))

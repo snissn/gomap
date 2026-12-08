@@ -548,6 +548,13 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	if err != nil {
 		return collections.IngestFilesResult{}, err
 	}
+	if meta := col.Meta(); meta.Options.RowSchema != nil &&
+		(len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0) {
+		return collections.IngestFilesResult{}, &SQLStateError{
+			Code:    "0A000",
+			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with CHECK or FOREIGN KEY constraints", spec.Table),
+		}
+	}
 	ingestOpts := collections.IngestFilesOptions{
 		Format:       spec.Format,
 		OnError:      spec.OnError,
