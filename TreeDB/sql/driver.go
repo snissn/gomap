@@ -1157,6 +1157,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
 	ctx = c.withSeqSession(ctx)
+	if m, ok := stmt.(*MaintenanceStmt); ok {
+		return c.execMaintenance(ctx, m, args)
+	}
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
