@@ -484,9 +484,8 @@ func TestW6PartRouteReviewRegressions(t *testing.T) {
 	_, db, cleanup := w6PartRouteOpenDB(t)
 	defer cleanup()
 
-	// 1. Raw JSON scalars preserved when routing INSERT inside a transaction
-	// (NOT NULL ensures JSON 'null' is stored as JSON null rather than SQL NULL).
-	w6PartRouteExec(t, db, `CREATE TABLE jpart (k BIGINT, doc JSONB NOT NULL) PARTITION BY RANGE (k)`)
+	// 1. Raw JSON scalars preserved when routing INSERT inside a transaction.
+	w6PartRouteExec(t, db, `CREATE TABLE jpart (k BIGINT, doc JSONB) PARTITION BY RANGE (k)`)
 	w6PartRouteExec(t, db, `CREATE TABLE jpart_lo PARTITION OF jpart FOR VALUES FROM (0) TO (100)`)
 	tx, err := db.Begin()
 	if err != nil {
