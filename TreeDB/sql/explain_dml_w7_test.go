@@ -21,6 +21,16 @@ func w7ExplainDMLOpenDB(t *testing.T) (*stdsql.DB, func()) {
 	}
 }
 
+func w7ExplainDMLOpenNativeDB(t *testing.T) (*stdsql.DB, func()) {
+	t.Helper()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	return db, func() {
+		_ = db.Close()
+		cleanup()
+	}
+}
+
 func w7ExplainDMLQueryLines(t *testing.T, db *stdsql.DB, query string, args ...any) []string {
 	t.Helper()
 	rows, err := db.QueryContext(context.Background(), query, args...)
@@ -324,11 +334,11 @@ func TestW7ExplainDMLAnalyzeExecutesAndReportsRowsTiming(t *testing.T) {
 }
 
 func TestW7ExplainDMLValidationAndTransactions(t *testing.T) {
-	db, cleanup := w7ExplainDMLOpenDB(t)
+	db, cleanup := w7ExplainDMLOpenNativeDB(t)
 	defer cleanup()
 
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, `CREATE TABLE tx_t (id INT PRIMARY KEY, v TEXT)`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tx_t (id INT PRIMARY KEY, v TEXT) ENGINE = row`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `CREATE VIEW tx_v AS SELECT id, v FROM tx_t`); err != nil {
