@@ -231,9 +231,7 @@ func prepareRemoteSQ4Scorer(
 		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: remote sq4 %q query dims=%d want %d", ErrVectorIndexSearchUnavailable, asset.qdef.Name, len(normalizedQuery), dims)
 	}
 	rotatedQuery := make([]float32, dims)
-	if err := asset.rotationPlan.Rotate(rotatedQuery, normalizedQuery); err != nil {
-		return columnVectorGraphSQ4QuantizedScorer{}, fmt.Errorf("%w: remote sq4 %q rotate query: %v", ErrVectorIndexSearchUnavailable, asset.qdef.Name, err)
-	}
+	asset.rotationPlan.Rotate(rotatedQuery, normalizedQuery, nil)
 
 	var (
 		queryInt8 []int8
