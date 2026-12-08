@@ -96,6 +96,8 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 		return syntax("22007")
 	case "JSON", "JSONB", "BYTEA":
 		return false, "invalid input syntax for type " + shown, "", "22P02", nil
+	case "TSVECTOR", "TSQUERY":
+		return false, fmt.Sprintf("syntax error in %s: %q", shown, s), "", "42601", nil
 	default:
 		return syntax("22P02")
 	}

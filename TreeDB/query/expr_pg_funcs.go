@@ -223,6 +223,12 @@ func pgInputCheck(sv Value, s, tname string) (Value, error) {
 		return BoolValue(pgIsValidUUID(trimmed)), nil
 	case "BYTEA":
 		return BoolValue(pgIsValidBytea(s)), nil
+	case "TSVECTOR":
+		_, err := parseTSVector(s)
+		return BoolValue(err == nil), nil
+	case "TSQUERY":
+		_, err := parseTSQuery(s, ftsConfigSimple, false)
+		return BoolValue(err == nil), nil
 	default:
 		return Value{}, fmt.Errorf("type %q does not exist", tname)
 	}
