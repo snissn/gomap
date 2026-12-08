@@ -4,6 +4,8 @@ import (
 	"context"
 	stdsql "database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -364,5 +366,25 @@ func TestPGFTS_ErrorsAndFailClosed(t *testing.T) {
 	// Fail-closed on ALTER TEXT SEARCH CONFIGURATION.
 	if _, err := tdbsql.Parse(`ALTER TEXT SEARCH CONFIGURATION english ALTER MAPPING FOR asciiword WITH simple`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("ALTER TEXT SEARCH CONFIGURATION: err = %v, want ErrUnsupportedSQL", err)
+	}
+
+	// Oversized tsvector output (> 1 MiB) and oversized @@ left operand must fail with SQLSTATE 54000.
+	var sb strings.Builder
+	for i := 0; i < 80000; i++ {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		fmt.Fprintf(&sb, "w%05d", i)
+	}
+	var got any
+	err := db.QueryRowContext(context.Background(), `SELECT to_tsvector('simple', $1)`, sb.String()).Scan(&got)
+	var stater interface{ SQLState() string }
+	if !errors.As(err, &stater) || stater.SQLState() != "54000" {
+		t.Fatalf("oversized to_tsvector output: err = %v, want SQLSTATE 54000", err)
+	}
+	oversizedVec := "'" + strings.Repeat("a", (1<<20)+16) + "':1"
+	err = db.QueryRowContext(context.Background(), `SELECT $1 @@ to_tsquery('simple', 'a')`, oversizedVec).Scan(&got)
+	if !errors.As(err, &stater) || stater.SQLState() != "54000" {
+		t.Fatalf("oversized @@ tsvector: err = %v, want SQLSTATE 54000", err)
 	}
 }

@@ -1,6 +1,7 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -39,6 +40,10 @@ func ftsSyntaxError(format string, args ...any) error {
 
 func ftsUnsupportedError(format string, args ...any) error {
 	return &pgFTSError{code: "0A000", msg: fmt.Sprintf(format, args...), base: ErrUnsupportedPlan}
+}
+
+func ftsLimitError(format string, args ...any) error {
+	return &pgFTSError{code: "54000", msg: fmt.Sprintf(format, args...)}
 }
 
 func parseFTSConfig(raw string) (ftsConfig, string, error) {
@@ -260,7 +265,7 @@ func (v tsVector) String() string {
 
 func parseTSVector(input string) (tsVector, error) {
 	if len(input) > maxFTSInputBytes {
-		return tsVector{}, ftsSyntaxError("tsvector input exceeds maximum length")
+		return tsVector{}, ftsLimitError("string is too long for tsvector (%d bytes, max %d bytes)", len(input), maxFTSInputBytes)
 	}
 	byWord := make(map[string][]tsPos)
 	for i, n := 0, len(input); i < n; {
@@ -1359,9 +1364,16 @@ func evalTextSearchMatch(lv, rv Value, arena *ByteArena) (Value, error) {
 	if !lok || !rok {
 		return Value{}, ftsSyntaxError("operator @@ requires tsvector/text and tsquery/text operands")
 	}
+	if len(ls) > maxFTSInputBytes {
+		return Value{}, ftsLimitError("string is too long for tsvector (%d bytes, max %d bytes)", len(ls), maxFTSInputBytes)
+	}
 	var vec tsVector
 	if looksLikeTSVector(ls) {
 		if vec, err = parseTSVector(ls); err != nil {
+			var fe *pgFTSError
+			if errors.As(err, &fe) && fe.code == "54000" {
+				return Value{}, err
+			}
 			vec = buildTSVector(ls, ftsConfigEnglish)
 		}
 	} else {
@@ -1419,11 +1431,18 @@ func (ce *CompiledExpr) evalPGFTSFunc(tuple []Value, meta RowMeta, arena *ByteAr
 		return Value{}, ftsSyntaxError("full-text search input must be text")
 	}
 	if len(text) > maxFTSInputBytes {
+		if ce.fn == fnToTSVector {
+			return Value{}, ftsLimitError("string is too long for tsvector (%d bytes, max %d bytes)", len(text), maxFTSInputBytes)
+		}
 		return Value{}, ftsSyntaxError("full-text search input exceeds maximum length")
 	}
 	switch ce.fn {
 	case fnToTSVector:
-		return ftsStringValue(buildTSVector(text, cfg).String(), arena)
+		out := buildTSVector(text, cfg).String()
+		if len(out) > maxFTSInputBytes {
+			return Value{}, ftsLimitError("string is too long for tsvector (%d bytes, max %d bytes)", len(out), maxFTSInputBytes)
+		}
+		return ftsStringValue(out, arena)
 	case fnToTSQuery:
 		q, err := parseTSQuery(text, cfg, true)
 		if err != nil {
