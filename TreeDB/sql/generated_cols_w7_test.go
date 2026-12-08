@@ -5,6 +5,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -851,5 +852,51 @@ func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
 	}
 	if gotCopyJSON != `{"k":42}` || gotK != "42" {
 		t.Fatalf("fk_json_child (copy_json, ->>'k') = (%q, %q), want (%q, \"42\")", gotCopyJSON, gotK, `{"k":42}`)
+	}
+}
+
+func TestW7GenColsConcurrentAutocommitUpdates(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenRowDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	w7GenColsExec(t, db, `
+		CREATE TABLE conc_gen (
+			id INT PRIMARY KEY,
+			a INT NOT NULL,
+			b INT GENERATED ALWAYS AS (a * 2) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO conc_gen (id, a) VALUES (1, 0)`)
+
+	const workers = 8
+	const iters = 15
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if _, err := db.ExecContext(ctx, `UPDATE conc_gen SET a = a + 1 WHERE id = 1`); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent update error: %v", err)
+	}
+
+	var a, b int64
+	if err := db.QueryRowContext(ctx, `SELECT a, b FROM conc_gen WHERE id = 1`).Scan(&a, &b); err != nil {
+		t.Fatalf("select conc_gen: %v", err)
+	}
+	wantA := int64(workers * iters)
+	if a != wantA || b != wantA*2 {
+		t.Fatalf("conc_gen got (a=%d, b=%d), want (%d, %d)", a, b, wantA, wantA*2)
 	}
 }

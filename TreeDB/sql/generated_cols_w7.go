@@ -22,7 +22,10 @@ const (
 	sqlStateDependentObjects = "2BP01"
 )
 
-var generatedExprASTCache sync.Map // map[string]Expr
+var (
+	generatedExprASTCache sync.Map // map[string]Expr
+	genColUpdateMu        sync.Mutex
+)
 
 func errGeneratedInsertWrite(colName string) error {
 	return &SQLStateError{
@@ -887,6 +890,8 @@ func applyUpdateSingleWithGeneratedCols(
 	id []byte,
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
+	genColUpdateMu.Lock()
+	defer genColUpdateMu.Unlock()
 	var stats UpdateStats
 	patches, found, err := prepareUpdatePatchesWithGeneratedCols(ctx, mgr, col, format, id, ops)
 	if err != nil {
@@ -917,6 +922,8 @@ func applyUpdateChunkWithGeneratedCols(
 	ids [][]byte,
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
+	genColUpdateMu.Lock()
+	defer genColUpdateMu.Unlock()
 	var stats UpdateStats
 	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
 	var noopMatched int64
@@ -965,6 +972,8 @@ func applyUpdateMultiRowWithGeneratedCols(
 	ids [][]byte,
 	allOps [][]compiledUpdateOp,
 ) (int64, UpdateStats, error) {
+	genColUpdateMu.Lock()
+	defer genColUpdateMu.Unlock()
 	var stats UpdateStats
 	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
 	var noopMatched int64
@@ -1013,6 +1022,8 @@ func applyUpdateChunkReturningIDsWithGeneratedCols(
 	ids [][]byte,
 	ops []compiledUpdateOp,
 ) ([][]byte, UpdateStats, error) {
+	genColUpdateMu.Lock()
+	defer genColUpdateMu.Unlock()
 	var stats UpdateStats
 	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
 	var matchedIDs [][]byte
