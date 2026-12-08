@@ -207,7 +207,7 @@ func fixedWALAheadOccupancyThreshold(capacity int64) int64 {
 	if usable <= 0 {
 		return 0
 	}
-	if capacity >= 32<<20 {
+	if capacity >= 8<<20 {
 		return (usable * 3) / 4
 	}
 	return (usable + 1) / 2

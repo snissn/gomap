@@ -544,7 +544,7 @@ func writeInitializedFixedWALCancelable(file *os.File, capacity int64, cancelled
 	if err := fixedWALInitializeWrite(file, header, 0); err != nil {
 		return nil, err
 	}
-	const writebackHintChunk = 4 << 20
+	const writebackHintChunk = 1 << 20
 	hintWriteback := !durabilitycut.Enabled() && capacity >= writebackHintChunk
 	var hintedEnd int64
 	for off := int64(len(header)); off < capacity; {

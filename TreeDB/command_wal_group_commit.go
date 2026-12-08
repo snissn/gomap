@@ -14,6 +14,7 @@ import (
 
 const (
 	defaultPublicCommandWALGroupDelay      = 200 * time.Microsecond
+	defaultPublicCommandWALGroupPeerDelay  = 1500 * time.Microsecond
 	defaultPublicCommandWALGroupMaxCommits = 64
 	defaultPublicCommandWALGroupMaxBytes   = 32 << 20
 )
@@ -50,6 +51,7 @@ type publicCommandWALGroupCommit struct {
 	testBeforeLeaderWait     func()
 	testBeforeNativeComplete func()
 	durableIntents           atomic.Int64
+	leaderWaitingPeer        atomic.Bool
 	publishTicketAtomic      atomic.Uint64
 
 	attempts             atomic.Uint64
@@ -134,7 +136,7 @@ func (tdb *DB) appendAndCaptureOrdinaryPublicCommandWAL(bytes int, preparedBytes
 	releaseIntent := func() {
 		if intentPending {
 			intentPending = false
-			group.durableIntents.Add(-1)
+			group.releaseDurableIntent()
 		}
 	}
 	defer releaseIntent()
@@ -359,7 +361,7 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedByt
 	releaseDurableIntent := func() {
 		if durableIntentPending {
 			durableIntentPending = false
-			tdb.commandWALGroupCommit.durableIntents.Add(-1)
+			tdb.commandWALGroupCommit.releaseDurableIntent()
 		}
 	}
 	if durable && !intentRegistered {
@@ -839,6 +841,19 @@ type publicCommandWALCapturedGroup struct {
 	err                     error
 }
 
+func (group *publicCommandWALGroupCommit) releaseDurableIntent() {
+	if group.durableIntents.Add(-1) == 0 && group.leaderWaitingPeer.Load() {
+		group.mu.Lock()
+		if group.leaderWaitingPeer.Load() && group.durableIntents.Load() == 0 && group.wake != nil {
+			select {
+			case group.wake <- struct{}{}:
+			default:
+			}
+		}
+		group.mu.Unlock()
+	}
+}
+
 func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	group.mu.Lock()
 	group.initLocked()
@@ -848,9 +863,28 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	relaxedOnly := group.pendingCommits == 0 && len(group.pendingForceTickets) == 0
 	immediate := relaxedOnly || group.pendingSealed || (group.pendingCount == 1 && group.pendingSingleton == group.nextTicket && group.durableIntents.Load() == 0)
 	var delay time.Duration
+	var waitingPeer bool
 	if !immediate {
 		delay = time.Until(group.pendingDeadline)
-		if delay <= 0 && group.pendingCount == 1 && !group.pendingTriggered &&
+		if !group.pendingTriggered &&
+			tdb.cached != nil && tdb.cached.COWMode() &&
+			group.delay == defaultPublicCommandWALGroupDelay &&
+			group.testBeforeSync == nil && group.testBeforeLeaderWait == nil &&
+			group.pendingCount < group.maxCommits &&
+			group.pendingBytes < group.maxBytes &&
+			group.durableIntents.Load() > 0 {
+			// In COW mode, concurrent durable producers announce themselves on
+			// durableIntents before entering collection/COW serialization.
+			// When peers are actively in flight, wait up to a bounded
+			// coalescing window (waking immediately once durableIntents drains
+			// to 0) so active producers share one fdatasync instead of
+			// fracturing into tiny groups when serial commit work exceeds the
+			// 200us idle delay or a prior fdatasync expired pendingDeadline.
+			if delay < defaultPublicCommandWALGroupPeerDelay {
+				delay = defaultPublicCommandWALGroupPeerDelay
+			}
+			waitingPeer = true
+		} else if delay <= 0 && group.pendingCount == 1 && !group.pendingTriggered &&
 			tdb.cached != nil && tdb.cached.COWMode() &&
 			group.durableIntents.Load() > 0 &&
 			group.delay > 0 && group.delay <= 5*time.Millisecond {
@@ -860,6 +894,14 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 			// producers are already announced on durableIntents, grant one real
 			// coalescing window instead of flushing a size-1 group immediately.
 			delay = group.delay
+		}
+		if waitingPeer {
+			group.leaderWaitingPeer.Store(true)
+			if group.durableIntents.Load() == 0 {
+				group.leaderWaitingPeer.Store(false)
+				waitingPeer = false
+				delay = 0
+			}
 		}
 		immediate = delay <= 0
 		if immediate && !group.pendingTriggered {
@@ -887,6 +929,9 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	var batch publicCommandWALCapturedGroup
 	returned := false
 	defer func() {
+		if waitingPeer {
+			group.leaderWaitingPeer.Store(false)
+		}
 		if !returned {
 			// A detached but unspent reservation is still the active leader's
 			// responsibility if a capture hook unwinds before backend custody.
@@ -913,7 +958,10 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 				}
 			}
 		}
-
+	}
+	if waitingPeer {
+		group.leaderWaitingPeer.Store(false)
+		waitingPeer = false
 	}
 	// Public append and ticket registration use the same outer mutex. Holding
 	// it through capture binds the tickets to an exact complete WAL prefix.
