@@ -319,6 +319,26 @@ func TestW7GenColsValidationAndRejections(t *testing.T) {
 	if gotS != "123" || gotG != "123" {
 		t.Fatalf("preflight_gen mutated despite preflight error: got (%q, %q), want (\"123\", \"123\")", gotS, gotG)
 	}
+
+	// Multi-row UPDATE on non-WAL backend must validate/precompute generated columns for all rows before mutating any row.
+	w7GenColsExec(t, db, `
+		CREATE TABLE atomic_gen_upd (
+			id INT PRIMARY KEY,
+			a INT NOT NULL,
+			q INT GENERATED ALWAYS AS (100 / (a - 2)) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO atomic_gen_upd (id, a) VALUES (1, 0), (2, 1)`)
+	if _, err := db.ExecContext(context.Background(), `UPDATE atomic_gen_upd SET a = a + 1`); err == nil {
+		t.Fatalf("expected division-by-zero error on row 2 in multi-row UPDATE, got nil")
+	}
+	var a1, q1 int64
+	if err := db.QueryRowContext(context.Background(), `SELECT a, q FROM atomic_gen_upd WHERE id = 1`).Scan(&a1, &q1); err != nil {
+		t.Fatalf("select atomic_gen_upd id=1: %v", err)
+	}
+	if a1 != 0 || q1 != -50 {
+		t.Fatalf("row 1 partially mutated despite row 2 failure: got (a=%d, q=%d), want (0, -50)", a1, q1)
+	}
 }
 
 func TestW7GenColsAlterTableAndLike(t *testing.T) {

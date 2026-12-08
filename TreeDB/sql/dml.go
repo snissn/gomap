@@ -307,6 +307,9 @@ func execUpdateCore(
 		if len(joinRes.matchedIDs) == 0 {
 			return 0, stats, nil
 		}
+		if format == collections.DocumentFormatTemplateV1 && rowSchemaHasGeneratedCols(schema) {
+			return applyUpdateMultiRowWithGeneratedCols(ctx, mgr, col, format, joinRes.matchedIDs, allOps)
+		}
 		var totalAffected int64
 		for i, id := range joinRes.matchedIDs {
 			if err := ctx.Err(); err != nil {
@@ -347,6 +350,14 @@ func execUpdateCore(
 	}
 	if len(ids) == 0 {
 		return 0, stats, nil
+	}
+	if format == collections.DocumentFormatTemplateV1 && rowSchemaHasGeneratedCols(schema) {
+		affected, st, err := applyUpdateChunkWithGeneratedCols(ctx, mgr, col, format, ids, ops)
+		stats.add(st)
+		if affected > 0 {
+			stats.ChunksExecuted++
+		}
+		return affected, stats, err
 	}
 	if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
 		return 0, stats, err

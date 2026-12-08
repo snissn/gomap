@@ -787,6 +787,62 @@ func patchDocBytesWithGeneratedCols(
 	return repl, patchedJSON, changed, nil
 }
 
+func prepareUpdatePatchesWithGeneratedCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	id []byte,
+	ops []compiledUpdateOp,
+) ([]collections.TemplateV1FieldPatch, bool, error) {
+	meta := col.Meta()
+	schema := meta.Options.RowSchema
+	cur, found, err := col.GetInto(id, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	activeOps := ops
+	if len(activeOps) > 0 && hasIncOp(activeOps) {
+		filtered, fErr := filterTemplateV1IncOpsForRawDoc(col, cur, activeOps)
+		if fErr != nil {
+			return nil, false, fErr
+		}
+		activeOps = filtered
+	}
+	var baseDoc []byte = cur
+	if len(activeOps) > 0 {
+		repl, _, changed, pErr := patchDocBytesForTx(col, format, cur, nil, false, activeOps)
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		if changed && len(repl) > 0 {
+			baseDoc = repl
+		}
+	}
+	tuple, err := extractSchemaTupleFromTxDoc(col, format, baseDoc, nil, false, id, schema)
+	if err != nil {
+		return nil, false, err
+	}
+	genOps, err := buildGeneratedColUpdateOps(ctx, mgr, meta.Name, schema, tuple)
+	if err != nil {
+		return nil, false, err
+	}
+	combinedOps := make([]compiledUpdateOp, 0, len(activeOps)+len(genOps))
+	combinedOps = append(combinedOps, activeOps...)
+	combinedOps = append(combinedOps, genOps...)
+	if len(combinedOps) == 0 {
+		return nil, true, nil
+	}
+	patches, err := buildTemplateV1Patches(combinedOps)
+	if err != nil {
+		return nil, false, err
+	}
+	return patches, true, nil
+}
+
 func applyUpdateSingleWithGeneratedCols(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -796,50 +852,15 @@ func applyUpdateSingleWithGeneratedCols(
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
-	meta := col.Meta()
-	schema := meta.Options.RowSchema
-	cur, found, err := col.GetInto(id, nil)
+	patches, found, err := prepareUpdatePatchesWithGeneratedCols(ctx, mgr, col, format, id, ops)
 	if err != nil {
 		return 0, stats, err
 	}
 	if !found {
 		return 0, stats, nil
 	}
-	activeOps := ops
-	if len(activeOps) > 0 && hasIncOp(activeOps) {
-		filtered, fErr := filterTemplateV1IncOpsForRawDoc(col, cur, activeOps)
-		if fErr != nil {
-			return 0, stats, fErr
-		}
-		activeOps = filtered
-	}
-	var baseDoc []byte = cur
-	if len(activeOps) > 0 {
-		repl, _, changed, pErr := patchDocBytesForTx(col, format, cur, nil, false, activeOps)
-		if pErr != nil {
-			return 0, stats, pErr
-		}
-		if changed && len(repl) > 0 {
-			baseDoc = repl
-		}
-	}
-	tuple, err := extractSchemaTupleFromTxDoc(col, format, baseDoc, nil, false, id, schema)
-	if err != nil {
-		return 0, stats, err
-	}
-	genOps, err := buildGeneratedColUpdateOps(ctx, mgr, meta.Name, schema, tuple)
-	if err != nil {
-		return 0, stats, err
-	}
-	combinedOps := make([]compiledUpdateOp, 0, len(activeOps)+len(genOps))
-	combinedOps = append(combinedOps, activeOps...)
-	combinedOps = append(combinedOps, genOps...)
-	if len(combinedOps) == 0 {
+	if len(patches) == 0 {
 		return 1, stats, nil
-	}
-	patches, err := buildTemplateV1Patches(combinedOps)
-	if err != nil {
-		return 0, stats, err
 	}
 	matched, _, pstats, err := col.UpdateTemplateV1Patch(id, patches)
 	stats.TemplateV1PatchStats = pstats
@@ -860,17 +881,92 @@ func applyUpdateChunkWithGeneratedCols(
 	ids [][]byte,
 	ops []compiledUpdateOp,
 ) (int64, UpdateStats, error) {
-	var total int64
 	var stats UpdateStats
+	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+	var noopMatched int64
 	for _, id := range ids {
-		n, st, err := applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
-		stats.add(st)
-		total += n
+		if err := ctx.Err(); err != nil {
+			return 0, stats, err
+		}
+		patches, found, err := prepareUpdatePatchesWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		if err != nil {
-			return total, stats, err
+			return 0, stats, err
+		}
+		if !found {
+			continue
+		}
+		if len(patches) == 0 {
+			noopMatched++
+			continue
+		}
+		items = append(items, collections.TemplateV1PatchBatchItem{
+			DocumentID: id,
+			Patches:    patches,
+		})
+	}
+	if len(items) == 0 {
+		return noopMatched, stats, nil
+	}
+	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	stats.TemplateV1PatchStats = pstats
+	if err != nil {
+		return 0, stats, err
+	}
+	matched := noopMatched
+	for _, r := range results {
+		if r.Matched {
+			matched++
 		}
 	}
-	return total, stats, nil
+	return matched, stats, nil
+}
+
+func applyUpdateMultiRowWithGeneratedCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	ids [][]byte,
+	allOps [][]compiledUpdateOp,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
+	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+	var noopMatched int64
+	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return 0, stats, err
+		}
+		patches, found, err := prepareUpdatePatchesWithGeneratedCols(ctx, mgr, col, format, id, allOps[i])
+		if err != nil {
+			return 0, stats, err
+		}
+		if !found {
+			continue
+		}
+		if len(patches) == 0 {
+			noopMatched++
+			continue
+		}
+		items = append(items, collections.TemplateV1PatchBatchItem{
+			DocumentID: id,
+			Patches:    patches,
+		})
+	}
+	if len(items) == 0 {
+		return noopMatched, stats, nil
+	}
+	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	stats.TemplateV1PatchStats = pstats
+	if err != nil {
+		return 0, stats, err
+	}
+	matched := noopMatched
+	for _, r := range results {
+		if r.Matched {
+			matched++
+		}
+	}
+	return matched, stats, nil
 }
 
 func applyUpdateChunkReturningIDsWithGeneratedCols(
@@ -882,15 +978,39 @@ func applyUpdateChunkReturningIDsWithGeneratedCols(
 	ops []compiledUpdateOp,
 ) ([][]byte, UpdateStats, error) {
 	var stats UpdateStats
-	matchedIDs := make([][]byte, 0, len(ids))
+	items := make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+	var matchedIDs [][]byte
 	for _, id := range ids {
-		n, st, err := applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
-		stats.add(st)
-		if err != nil {
-			return matchedIDs, stats, err
+		if err := ctx.Err(); err != nil {
+			return nil, stats, err
 		}
-		if n > 0 {
+		patches, found, err := prepareUpdatePatchesWithGeneratedCols(ctx, mgr, col, format, id, ops)
+		if err != nil {
+			return nil, stats, err
+		}
+		if !found {
+			continue
+		}
+		if len(patches) == 0 {
 			matchedIDs = append(matchedIDs, id)
+			continue
+		}
+		items = append(items, collections.TemplateV1PatchBatchItem{
+			DocumentID: id,
+			Patches:    patches,
+		})
+	}
+	if len(items) == 0 {
+		return matchedIDs, stats, nil
+	}
+	results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+	stats.TemplateV1PatchStats = pstats
+	if err != nil {
+		return nil, stats, err
+	}
+	for i, r := range results {
+		if r.Matched {
+			matchedIDs = append(matchedIDs, items[i].DocumentID)
 		}
 	}
 	return matchedIDs, stats, nil
