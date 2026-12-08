@@ -5,11 +5,57 @@ import (
 	"math"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
+
+// WindowFrameMode specifies the frame unit: RANGE, ROWS, or GROUPS.
+type WindowFrameMode uint8
+
+const (
+	FrameModeRange WindowFrameMode = iota
+	FrameModeRows
+	FrameModeGroups
+)
+
+// WindowFrameBoundKind specifies a window frame start or end bound.
+type WindowFrameBoundKind uint8
+
+const (
+	FrameBoundUnboundedPreceding WindowFrameBoundKind = iota
+	FrameBoundOffsetPreceding
+	FrameBoundCurrentRow
+	FrameBoundOffsetFollowing
+	FrameBoundUnboundedFollowing
+)
+
+// WindowFrameBound is a single start or end bound in a window frame clause.
+type WindowFrameBound struct {
+	Kind   WindowFrameBoundKind
+	Offset Expr // non-nil only for OffsetPreceding / OffsetFollowing
+}
+
+// WindowFrameExclude specifies the frame exclusion mode.
+type WindowFrameExclude uint8
+
+const (
+	FrameExcludeNoOthers WindowFrameExclude = iota
+	FrameExcludeCurrentRow
+	FrameExcludeGroup
+	FrameExcludeTies
+)
+
+// WindowFrame represents {ROWS | RANGE | GROUPS} BETWEEN start AND end [EXCLUDE ...].
+type WindowFrame struct {
+	Mode    WindowFrameMode
+	Start   WindowFrameBound
+	End     WindowFrameBound
+	Exclude WindowFrameExclude
+}
 
 // windowEvalPlan collects all WindowExpr occurrences in a SELECT/ORDER BY
 // and maps them to collision-free synthetic column names (__win_0, __win_1, ...).
@@ -60,6 +106,10 @@ func (p *windowEvalPlan) reserveExprIdents(e Expr) {
 			}
 			for _, ob := range n.Over.OrderBy {
 				p.reserveExprIdents(ob.Expr)
+			}
+			if n.Over.Frame != nil {
+				p.reserveExprIdents(n.Over.Frame.Start.Offset)
+				p.reserveExprIdents(n.Over.Frame.End.Offset)
 			}
 		}
 	case *BinaryExpr:
@@ -376,6 +426,10 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 		if fn.Star || len(fn.Args) != 1 {
 			return nil, fmt.Errorf("%w: %s requires 1 argument", ErrSyntax, fn.Name)
 		}
+	case "NTH_VALUE":
+		if fn.Star || len(fn.Args) != 2 {
+			return nil, fmt.Errorf("%w: NTH_VALUE requires 2 arguments", ErrSyntax)
+		}
 	case "COUNT":
 		if !fn.Star && len(fn.Args) != 1 {
 			return nil, fmt.Errorf("%w: COUNT requires 1 argument or *", ErrSyntax)
@@ -418,6 +472,43 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 			return nil, err
 		}
 		argExprs[i] = ce
+	}
+
+	// Validate and precompile explicit window frame bounds (even on empty input).
+	frame := over.Frame
+	var startOffsetCE, endOffsetCE *compiledMemExpr
+	if frame != nil {
+		if frame.Exclude != FrameExcludeNoOthers {
+			return nil, fmt.Errorf("%w: window frame exclusion is not supported", ErrUnsupportedSQL)
+		}
+		if frame.Mode == FrameModeGroups && len(over.OrderBy) == 0 {
+			return nil, fmt.Errorf("%w: GROUPS mode requires an ORDER BY clause", ErrSyntax)
+		}
+		hasRangeOff := frame.Mode == FrameModeRange &&
+			(frame.Start.Kind == FrameBoundOffsetPreceding || frame.Start.Kind == FrameBoundOffsetFollowing ||
+				frame.End.Kind == FrameBoundOffsetPreceding || frame.End.Kind == FrameBoundOffsetFollowing)
+		if hasRangeOff {
+			if len(over.OrderBy) == 0 {
+				return nil, fmt.Errorf("%w: RANGE with offset PRECEDING/FOLLOWING requires an ORDER BY clause", ErrSyntax)
+			}
+			if len(over.OrderBy) > 1 {
+				return nil, fmt.Errorf("%w: RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column", ErrSyntax)
+			}
+		}
+		if frame.Start.Offset != nil {
+			ce, err := compileMemExpr(frame.Start.Offset, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			startOffsetCE = ce
+		}
+		if frame.End.Offset != nil {
+			ce, err := compileMemExpr(frame.End.Offset, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			endOffsetCE = ce
+		}
 	}
 
 	numRows := len(tbl.rows)
@@ -553,13 +644,9 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 
 		// Compute peer groups [start, end) within this partition.
 		// Without ORDER BY, the entire partition is one peer group (SQL RANGE semantics).
-		type peerGroup struct {
-			start int
-			end   int
-		}
-		var peers []peerGroup
+		var peers []windowPeerGroup
 		if !hasOrder {
-			peers = []peerGroup{{start: 0, end: len(part)}}
+			peers = []windowPeerGroup{{start: 0, end: len(part)}}
 		} else {
 			start := 0
 			for start < len(part) {
@@ -567,8 +654,28 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 				for end < len(part) && valueTuplesEqual(orderKeys[part[start]], orderKeys[part[end]]) {
 					end++
 				}
-				peers = append(peers, peerGroup{start: start, end: end})
+				peers = append(peers, windowPeerGroup{start: start, end: end})
 				start = end
+			}
+		}
+
+		// Map each row position in part to its peer group index when needed.
+		var peerOf []int
+		nonNullStart, nonNullEnd := 0, len(part)
+		if frame != nil || fn.Name == "NTH_VALUE" {
+			peerOf = make([]int, len(part))
+			for gIdx, pg := range peers {
+				for pos := pg.start; pos < pg.end; pos++ {
+					peerOf[pos] = gIdx
+				}
+			}
+			if frame != nil && frame.Mode == FrameModeRange && len(over.OrderBy) == 1 {
+				for nonNullStart < nonNullEnd && orderKeys[part[nonNullStart]][0].IsNullOrMissing() {
+					nonNullStart++
+				}
+				for nonNullEnd > nonNullStart && orderKeys[part[nonNullEnd-1]][0].IsNullOrMissing() {
+					nonNullEnd--
+				}
 			}
 		}
 
@@ -626,26 +733,114 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 			}
 
 		case "FIRST_VALUE":
-			firstVal := arg0Vals[part[0]]
-			for _, rowIdx := range part {
-				results[rowIdx] = firstVal
+			if frame == nil {
+				firstVal := arg0Vals[part[0]]
+				for _, rowIdx := range part {
+					results[rowIdx] = firstVal
+				}
+			} else {
+				for pos, rowIdx := range part {
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					if err != nil {
+						return nil, err
+					}
+					if fStart < fEnd {
+						results[rowIdx] = arg0Vals[part[fStart]]
+					} else {
+						results[rowIdx] = query.NullValue()
+					}
+				}
 			}
 
 		case "LAST_VALUE":
-			for _, pg := range peers {
-				lastVal := arg0Vals[part[pg.end-1]]
-				for pos := pg.start; pos < pg.end; pos++ {
-					results[part[pos]] = lastVal
+			if frame == nil {
+				for _, pg := range peers {
+					lastVal := arg0Vals[part[pg.end-1]]
+					for pos := pg.start; pos < pg.end; pos++ {
+						results[part[pos]] = lastVal
+					}
+				}
+			} else {
+				for pos, rowIdx := range part {
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					if err != nil {
+						return nil, err
+					}
+					if fStart < fEnd {
+						results[rowIdx] = arg0Vals[part[fEnd-1]]
+					} else {
+						results[rowIdx] = query.NullValue()
+					}
+				}
+			}
+
+		case "NTH_VALUE":
+			for pos, rowIdx := range part {
+				nv, err := argExprs[1].eval(tbl.rows[rowIdx])
+				if err != nil {
+					return nil, err
+				}
+				if nv.IsNullOrMissing() {
+					results[rowIdx] = query.NullValue()
+					continue
+				}
+				var n int64
+				switch nv.Kind {
+				case query.KindInt64:
+					n = nv.I64
+				case query.KindUint64:
+					if nv.U64 > math.MaxInt64 {
+						n = math.MaxInt64
+					} else {
+						n = int64(nv.U64)
+					}
+				default:
+					return nil, fmt.Errorf("%w: argument of nth_value must be an integer", ErrSyntax)
+				}
+				if n <= 0 {
+					return nil, fmt.Errorf("%w: argument of nth_value must be greater than zero", ErrSyntax)
+				}
+				var fStart, fEnd int
+				if frame == nil {
+					fStart, fEnd = 0, peers[peerOf[pos]].end
+				} else {
+					fStart, fEnd, err = evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					if err != nil {
+						return nil, err
+					}
+				}
+				frameLen := int64(fEnd - fStart)
+				if fStart < fEnd && n <= frameLen {
+					results[rowIdx] = arg0Vals[part[fStart+int(n-1)]]
+				} else {
+					results[rowIdx] = query.NullValue()
 				}
 			}
 
 		case "COUNT", "SUM", "AVG", "MIN", "MAX":
-			var acc windowAggAcc
-			acc.op = fn.Name
-			acc.star = fn.Star
-			for _, pg := range peers {
-				for pos := pg.start; pos < pg.end; pos++ {
-					rowIdx := part[pos]
+			if frame == nil || (frame.Mode != FrameModeRows && frame.Start.Kind == FrameBoundUnboundedPreceding && frame.End.Kind == FrameBoundCurrentRow) {
+				var acc windowAggAcc
+				acc.op = fn.Name
+				acc.star = fn.Star
+				for _, pg := range peers {
+					for pos := pg.start; pos < pg.end; pos++ {
+						rowIdx := part[pos]
+						if fn.Star {
+							acc.add(query.Int64Value(1))
+						} else {
+							acc.add(arg0Vals[rowIdx])
+						}
+					}
+					val := acc.result()
+					for pos := pg.start; pos < pg.end; pos++ {
+						results[part[pos]] = val
+					}
+				}
+			} else if frame.Start.Kind == FrameBoundUnboundedPreceding && frame.End.Kind == FrameBoundUnboundedFollowing {
+				var acc windowAggAcc
+				acc.op = fn.Name
+				acc.star = fn.Star
+				for _, rowIdx := range part {
 					if fn.Star {
 						acc.add(query.Int64Value(1))
 					} else {
@@ -653,8 +848,38 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 					}
 				}
 				val := acc.result()
-				for pos := pg.start; pos < pg.end; pos++ {
-					results[part[pos]] = val
+				for _, rowIdx := range part {
+					results[rowIdx] = val
+				}
+			} else if frame.Mode == FrameModeRows && frame.Start.Kind == FrameBoundUnboundedPreceding && frame.End.Kind == FrameBoundCurrentRow {
+				var acc windowAggAcc
+				acc.op = fn.Name
+				acc.star = fn.Star
+				for _, rowIdx := range part {
+					if fn.Star {
+						acc.add(query.Int64Value(1))
+					} else {
+						acc.add(arg0Vals[rowIdx])
+					}
+					results[rowIdx] = acc.result()
+				}
+			} else {
+				for pos, rowIdx := range part {
+					fStart, fEnd, err := evalWindowFrameBounds(frame, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE, endOffsetCE)
+					if err != nil {
+						return nil, err
+					}
+					var acc windowAggAcc
+					acc.op = fn.Name
+					acc.star = fn.Star
+					for pIdx := fStart; pIdx < fEnd; pIdx++ {
+						if fn.Star {
+							acc.add(query.Int64Value(1))
+						} else {
+							acc.add(arg0Vals[part[pIdx]])
+						}
+					}
+					results[rowIdx] = acc.result()
 				}
 			}
 		}
@@ -799,4 +1024,515 @@ func (a *windowAggAcc) result() query.Value {
 	default:
 		return query.NullValue()
 	}
+}
+
+type windowPeerGroup struct {
+	start int
+	end   int
+}
+
+func evalWindowFrameBounds(
+	frame *WindowFrame,
+	pos int,
+	part []int,
+	peers []windowPeerGroup,
+	peerOf []int,
+	orderKeys [][]query.Value,
+	over *WindowSpec,
+	nonNullStart, nonNullEnd int,
+	tbl *memTable,
+	startOffsetCE, endOffsetCE *compiledMemExpr,
+) (int, int, error) {
+	n := len(part)
+	var fStart, fEnd int
+	var err error
+	switch frame.Mode {
+	case FrameModeRows:
+		if fStart, err = evalRowsFrameBound(frame.Start, false, pos, n, tbl.rows[part[pos]], startOffsetCE); err != nil {
+			return 0, 0, err
+		}
+		if fEnd, err = evalRowsFrameBound(frame.End, true, pos, n, tbl.rows[part[pos]], endOffsetCE); err != nil {
+			return 0, 0, err
+		}
+	case FrameModeGroups:
+		g := peerOf[pos]
+		if fStart, err = evalGroupsFrameBound(frame.Start, false, g, n, peers, tbl.rows[part[pos]], startOffsetCE); err != nil {
+			return 0, 0, err
+		}
+		if fEnd, err = evalGroupsFrameBound(frame.End, true, g, n, peers, tbl.rows[part[pos]], endOffsetCE); err != nil {
+			return 0, 0, err
+		}
+	case FrameModeRange:
+		if fStart, err = evalRangeFrameBound(frame.Start, false, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, startOffsetCE); err != nil {
+			return 0, 0, err
+		}
+		if fEnd, err = evalRangeFrameBound(frame.End, true, pos, part, peers, peerOf, orderKeys, over, nonNullStart, nonNullEnd, tbl, endOffsetCE); err != nil {
+			return 0, 0, err
+		}
+	default:
+		return 0, 0, fmt.Errorf("%w: unsupported window frame mode", ErrUnsupportedSQL)
+	}
+	if fStart > fEnd {
+		return fStart, fStart, nil
+	}
+	return fStart, fEnd, nil
+}
+
+func evalIntFrameOffset(ce *compiledMemExpr, row []query.Value, isEnd bool, modeName string) (int64, error) {
+	v, err := ce.eval(row)
+	if err != nil {
+		return 0, err
+	}
+	which := "starting"
+	if isEnd {
+		which = "ending"
+	}
+	if v.IsNullOrMissing() {
+		return 0, fmt.Errorf("%w: frame %s offset must not be null", ErrSyntax, which)
+	}
+	switch v.Kind {
+	case query.KindInt64:
+		if v.I64 < 0 {
+			return 0, fmt.Errorf("%w: frame %s offset must not be negative", ErrSyntax, which)
+		}
+		return v.I64, nil
+	case query.KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return math.MaxInt64, nil
+		}
+		return int64(v.U64), nil
+	default:
+		return 0, fmt.Errorf("%w: argument of %s must be type bigint", ErrSyntax, modeName)
+	}
+}
+
+func evalRowsFrameBound(bound WindowFrameBound, isEnd bool, pos, n int, row []query.Value, ce *compiledMemExpr) (int, error) {
+	switch bound.Kind {
+	case FrameBoundUnboundedPreceding:
+		return 0, nil
+	case FrameBoundUnboundedFollowing:
+		return n, nil
+	case FrameBoundCurrentRow:
+		if isEnd {
+			return pos + 1, nil
+		}
+		return pos, nil
+	case FrameBoundOffsetPreceding:
+		k, err := evalIntFrameOffset(ce, row, isEnd, "ROWS")
+		if err != nil {
+			return 0, err
+		}
+		if isEnd {
+			if k > int64(pos) {
+				return 0, nil
+			}
+			return pos - int(k) + 1, nil
+		}
+		if k >= int64(pos) {
+			return 0, nil
+		}
+		return pos - int(k), nil
+	case FrameBoundOffsetFollowing:
+		k, err := evalIntFrameOffset(ce, row, isEnd, "ROWS")
+		if err != nil {
+			return 0, err
+		}
+		if isEnd {
+			if k >= int64(n-1-pos) {
+				return n, nil
+			}
+			return pos + int(k) + 1, nil
+		}
+		if k >= int64(n-pos) {
+			return n, nil
+		}
+		return pos + int(k), nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported window frame bound", ErrUnsupportedSQL)
+	}
+}
+
+func evalGroupsFrameBound(bound WindowFrameBound, isEnd bool, g, n int, peers []windowPeerGroup, row []query.Value, ce *compiledMemExpr) (int, error) {
+	numGroups := len(peers)
+	switch bound.Kind {
+	case FrameBoundUnboundedPreceding:
+		return 0, nil
+	case FrameBoundUnboundedFollowing:
+		return n, nil
+	case FrameBoundCurrentRow:
+		if isEnd {
+			return peers[g].end, nil
+		}
+		return peers[g].start, nil
+	case FrameBoundOffsetPreceding:
+		k, err := evalIntFrameOffset(ce, row, isEnd, "GROUPS")
+		if err != nil {
+			return 0, err
+		}
+		if isEnd {
+			if k > int64(g) {
+				return 0, nil
+			}
+			return peers[g-int(k)].end, nil
+		}
+		if k >= int64(g) {
+			return 0, nil
+		}
+		return peers[g-int(k)].start, nil
+	case FrameBoundOffsetFollowing:
+		k, err := evalIntFrameOffset(ce, row, isEnd, "GROUPS")
+		if err != nil {
+			return 0, err
+		}
+		if isEnd {
+			if k >= int64(numGroups-1-g) {
+				return n, nil
+			}
+			return peers[g+int(k)].end, nil
+		}
+		if k >= int64(numGroups-g) {
+			return n, nil
+		}
+		return peers[g+int(k)].start, nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported window frame bound", ErrUnsupportedSQL)
+	}
+}
+
+func evalRangeFrameBound(
+	bound WindowFrameBound,
+	isEnd bool,
+	pos int,
+	part []int,
+	peers []windowPeerGroup,
+	peerOf []int,
+	orderKeys [][]query.Value,
+	over *WindowSpec,
+	nonNullStart, nonNullEnd int,
+	tbl *memTable,
+	ce *compiledMemExpr,
+) (int, error) {
+	switch bound.Kind {
+	case FrameBoundUnboundedPreceding:
+		return 0, nil
+	case FrameBoundUnboundedFollowing:
+		return len(part), nil
+	case FrameBoundCurrentRow:
+		if isEnd {
+			return peers[peerOf[pos]].end, nil
+		}
+		return peers[peerOf[pos]].start, nil
+	case FrameBoundOffsetPreceding, FrameBoundOffsetFollowing:
+		ov, err := ce.eval(tbl.rows[part[pos]])
+		if err != nil {
+			return 0, err
+		}
+		which := "starting"
+		if isEnd {
+			which = "ending"
+		}
+		if ov.IsNullOrMissing() {
+			return 0, fmt.Errorf("%w: frame %s offset must not be null", ErrSyntax, which)
+		}
+		var ivYears, ivMonths int
+		var ivMillis int64
+		switch ov.Kind {
+		case query.KindInt64:
+			if ov.I64 < 0 {
+				return 0, fmt.Errorf("%w: frame %s offset must not be negative", ErrSyntax, which)
+			}
+		case query.KindUint64:
+			// always non-negative
+		case query.KindFloat64:
+			if math.IsNaN(ov.F64) {
+				return 0, fmt.Errorf("%w: frame %s offset must not be NaN", ErrSyntax, which)
+			}
+			if ov.F64 < 0 {
+				return 0, fmt.Errorf("%w: frame %s offset must not be negative", ErrSyntax, which)
+			}
+		case query.KindString:
+			var neg, ok bool
+			ivYears, ivMonths, ivMillis, neg, ok = parseWindowInterval(ov.AsString())
+			if !ok {
+				return 0, fmt.Errorf("%w: unsupported RANGE offset %q", ErrUnsupportedSQL, ov.AsString())
+			}
+			if neg {
+				return 0, fmt.Errorf("%w: frame %s offset must not be negative", ErrSyntax, which)
+			}
+		default:
+			return 0, fmt.Errorf("%w: unsupported RANGE offset type %s", ErrUnsupportedSQL, ov.Kind.String())
+		}
+
+		curVal := orderKeys[part[pos]][0]
+		if curVal.IsNullOrMissing() {
+			if isEnd {
+				return peers[peerOf[pos]].end, nil
+			}
+			return peers[peerOf[pos]].start, nil
+		}
+
+		desc := over.OrderBy[0].Desc
+		isFollowing := bound.Kind == FrameBoundOffsetFollowing
+		add := isFollowing != desc
+
+		// Handle RFC3339/SQL timestamp strings with interval offsets.
+		if curVal.Kind == query.KindString && ov.Kind == query.KindString {
+			if curT, ok := parseWindowTimestamp(curVal.AsString()); ok {
+				var targetT time.Time
+				if add {
+					targetT = curT.AddDate(ivYears, ivMonths, 0).Add(time.Duration(ivMillis) * time.Millisecond)
+				} else {
+					targetT = curT.AddDate(-ivYears, -ivMonths, 0).Add(-time.Duration(ivMillis) * time.Millisecond)
+				}
+				span := nonNullEnd - nonNullStart
+				idx := sort.Search(span, func(j int) bool {
+					kVal := orderKeys[part[nonNullStart+j]][0]
+					kt, ok := parseWindowTimestamp(kVal.AsString())
+					var c int
+					if ok {
+						c = kt.Compare(targetT)
+					}
+					if desc {
+						c = -c
+					}
+					if isEnd {
+						return c > 0
+					}
+					return c >= 0
+				})
+				return nonNullStart + idx, nil
+			}
+		}
+
+		targetVal, infDir, err := addSubRangeOffset(curVal, ov, add, ivYears, ivMonths, ivMillis)
+		if err != nil {
+			return 0, err
+		}
+
+		cmpInOrder := func(k query.Value) int {
+			var c int
+			if infDir < 0 {
+				c = 1
+			} else if infDir > 0 {
+				c = -1
+			} else {
+				cmp, ok := query.CompareValues(k, targetVal, query.NullSemanticsSQL)
+				if !ok {
+					return 0
+				}
+				c = cmp
+			}
+			if desc {
+				c = -c
+			}
+			return c
+		}
+
+		span := nonNullEnd - nonNullStart
+		idx := sort.Search(span, func(j int) bool {
+			c := cmpInOrder(orderKeys[part[nonNullStart+j]][0])
+			if isEnd {
+				return c > 0
+			}
+			return c >= 0
+		})
+		return nonNullStart + idx, nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported window frame bound", ErrUnsupportedSQL)
+	}
+}
+
+func addSubRangeOffset(curVal, ov query.Value, add bool, ivYears, ivMonths int, ivMillis int64) (query.Value, int, error) {
+	if curVal.Kind == query.KindDateTime && ov.Kind == query.KindString {
+		if ivYears == 0 && ivMonths == 0 {
+			if add {
+				if curVal.I64 > math.MaxInt64-ivMillis {
+					return query.Value{}, 1, nil
+				}
+				return query.DateTimeValue(curVal.I64 + ivMillis), 0, nil
+			}
+			if curVal.I64 < math.MinInt64+ivMillis {
+				return query.Value{}, -1, nil
+			}
+			return query.DateTimeValue(curVal.I64 - ivMillis), 0, nil
+		}
+		t := time.UnixMilli(curVal.I64).UTC()
+		if add {
+			return query.DateTimeValue(t.AddDate(ivYears, ivMonths, 0).UnixMilli() + ivMillis), 0, nil
+		}
+		return query.DateTimeValue(t.AddDate(-ivYears, -ivMonths, 0).UnixMilli() - ivMillis), 0, nil
+	}
+	if curVal.Kind == query.KindInt64 && ov.Kind == query.KindInt64 {
+		if add {
+			if curVal.I64 > math.MaxInt64-ov.I64 {
+				return query.Value{}, 1, nil
+			}
+			return query.Int64Value(curVal.I64 + ov.I64), 0, nil
+		}
+		if curVal.I64 < math.MinInt64+ov.I64 {
+			return query.Value{}, -1, nil
+		}
+		return query.Int64Value(curVal.I64 - ov.I64), 0, nil
+	}
+	isNum := func(k query.ValueKind) bool {
+		return k == query.KindInt64 || k == query.KindUint64 || k == query.KindFloat64
+	}
+	if isNum(curVal.Kind) && isNum(ov.Kind) {
+		if curVal.Kind == query.KindFloat64 || ov.Kind == query.KindFloat64 {
+			cf, _ := curVal.AsFloat64()
+			of, _ := ov.AsFloat64()
+			f := cf - of
+			if add {
+				f = cf + of
+			}
+			if math.IsInf(f, 1) {
+				return query.Value{}, 1, nil
+			}
+			if math.IsInf(f, -1) {
+				return query.Value{}, -1, nil
+			}
+			return query.Float64Value(f), 0, nil
+		}
+		res := new(big.Int)
+		if curVal.Kind == query.KindUint64 {
+			res.SetUint64(curVal.U64)
+		} else {
+			res.SetInt64(curVal.I64)
+		}
+		off := new(big.Int)
+		if ov.Kind == query.KindUint64 {
+			off.SetUint64(ov.U64)
+		} else {
+			off.SetInt64(ov.I64)
+		}
+		if add {
+			res.Add(res, off)
+		} else {
+			res.Sub(res, off)
+		}
+		if curVal.Kind == query.KindUint64 {
+			if res.IsUint64() {
+				return query.Uint64Value(res.Uint64()), 0, nil
+			}
+			if res.Sign() < 0 {
+				return query.Value{}, -1, nil
+			}
+			return query.Value{}, 1, nil
+		}
+		if res.IsInt64() {
+			return query.Int64Value(res.Int64()), 0, nil
+		}
+		if res.Sign() > 0 {
+			return query.Value{}, 1, nil
+		}
+		return query.Value{}, -1, nil
+	}
+	return query.Value{}, 0, fmt.Errorf("%w: RANGE with offset PRECEDING/FOLLOWING is not supported for column type %s and offset type %s", ErrUnsupportedSQL, curVal.Kind.String(), ov.Kind.String())
+}
+
+// parseWindowInterval parses PostgreSQL-style interval strings (e.g. "1 day",
+// "2 hours 30 minutes", "01:30:00") into calendar years/months and milliseconds.
+func parseWindowInterval(s string) (years, months int, millis int64, neg bool, ok bool) {
+	fields := strings.Fields(strings.TrimSpace(s))
+	if len(fields) == 0 {
+		return 0, 0, 0, false, false
+	}
+	var totalYears, totalMonths int
+	var totalMillis int64
+	for i := 0; i < len(fields); {
+		tok := fields[i]
+		if strings.Contains(tok, ":") {
+			sign := int64(1)
+			raw := tok
+			if strings.HasPrefix(raw, "-") {
+				sign = -1
+				raw = raw[1:]
+			} else if strings.HasPrefix(raw, "+") {
+				raw = raw[1:]
+			}
+			parts := strings.Split(raw, ":")
+			if len(parts) < 2 || len(parts) > 3 {
+				return 0, 0, 0, false, false
+			}
+			h, err1 := strconv.ParseInt(parts[0], 10, 64)
+			m, err2 := strconv.ParseInt(parts[1], 10, 64)
+			if err1 != nil || err2 != nil || h < 0 || m < 0 {
+				return 0, 0, 0, false, false
+			}
+			var secMs int64
+			if len(parts) == 3 {
+				secF, err3 := strconv.ParseFloat(parts[2], 64)
+				if err3 != nil || secF < 0 || math.IsNaN(secF) || math.IsInf(secF, 0) {
+					return 0, 0, 0, false, false
+				}
+				secMs = int64(math.Round(secF * 1000))
+			}
+			totalMillis += sign * ((h*3600+m*60)*1000 + secMs)
+			i++
+			continue
+		}
+		num, err := strconv.ParseFloat(tok, 64)
+		if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+			return 0, 0, 0, false, false
+		}
+		if i+1 >= len(fields) {
+			// Bare "0" is a valid zero interval.
+			if num == 0 {
+				i++
+				continue
+			}
+			return 0, 0, 0, false, false
+		}
+		unit := strings.ToLower(strings.TrimRight(fields[i+1], ","))
+		switch unit {
+		case "y", "yr", "yrs", "year", "years":
+			if num != math.Trunc(num) {
+				return 0, 0, 0, false, false
+			}
+			totalYears += int(num)
+		case "mon", "mons", "month", "months":
+			if num != math.Trunc(num) {
+				return 0, 0, 0, false, false
+			}
+			totalMonths += int(num)
+		case "w", "week", "weeks":
+			totalMillis += int64(math.Round(num * 7 * 24 * 3600 * 1000))
+		case "d", "day", "days":
+			totalMillis += int64(math.Round(num * 24 * 3600 * 1000))
+		case "h", "hr", "hrs", "hour", "hours":
+			totalMillis += int64(math.Round(num * 3600 * 1000))
+		case "m", "min", "mins", "minute", "minutes":
+			totalMillis += int64(math.Round(num * 60 * 1000))
+		case "s", "sec", "secs", "second", "seconds":
+			totalMillis += int64(math.Round(num * 1000))
+		case "ms", "msec", "msecs", "millisecond", "milliseconds":
+			totalMillis += int64(math.Round(num))
+		case "us", "usec", "usecs", "microsecond", "microseconds":
+			totalMillis += int64(math.Round(num / 1000))
+		default:
+			return 0, 0, 0, false, false
+		}
+		i += 2
+	}
+	if totalYears < 0 || totalMonths < 0 || totalMillis < 0 {
+		return totalYears, totalMonths, totalMillis, true, true
+	}
+	return totalYears, totalMonths, totalMillis, false, true
+}
+
+func parseWindowTimestamp(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }

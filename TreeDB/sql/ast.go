@@ -659,10 +659,11 @@ type ExistsExpr struct {
 
 func (*ExistsExpr) exprNode() {}
 
-// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...]).
+// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...] [frame_clause]).
 type WindowSpec struct {
 	PartitionBy []Expr
 	OrderBy     []OrderByItem
+	Frame       *WindowFrame
 }
 
 // WindowExpr represents a window function call: func(...) OVER (...).

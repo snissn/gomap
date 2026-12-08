@@ -3997,7 +3997,26 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				newOrd[i] = o
 				newOrd[i].Expr = ro
 			}
-			return &WindowExpr{Func: &newFn, Over: &WindowSpec{PartitionBy: newPart, OrderBy: newOrd}}, nil
+			var newFrame *WindowFrame
+			if n.Over.Frame != nil {
+				fc := *n.Over.Frame
+				if fc.Start.Offset != nil {
+					ro, err := rewriteAggExpr(fc.Start.Offset, resolveAliases)
+					if err != nil {
+						return nil, err
+					}
+					fc.Start.Offset = ro
+				}
+				if fc.End.Offset != nil {
+					ro, err := rewriteAggExpr(fc.End.Offset, resolveAliases)
+					if err != nil {
+						return nil, err
+					}
+					fc.End.Offset = ro
+				}
+				newFrame = &fc
+			}
+			return &WindowExpr{Func: &newFn, Over: &WindowSpec{PartitionBy: newPart, OrderBy: newOrd, Frame: newFrame}}, nil
 
 		case *FuncExpr:
 			switch n.Name {
