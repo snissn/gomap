@@ -1823,6 +1823,23 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		stmt.NumParam = p.maxParamIdx
 		return stmt, nil
 	}
+	if p.isIdentWord("DEFAULT") && p.peekToken().Kind == TokValues {
+		p.advance() // DEFAULT
+		p.advance() // VALUES
+		stmt.Rows = [][]Expr{{}}
+		oc, err := p.parseOnConflictClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.OnConflict = oc
+		ret, err := p.parseReturningClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Returning = ret
+		stmt.NumParam = p.maxParamIdx
+		return stmt, nil
+	}
 	if _, err := p.expect(TokValues); err != nil {
 		return nil, err
 	}
@@ -4594,11 +4611,14 @@ func (p *parser) parseCreateTableLikeClause(insertAt int) (CreateTableLikeClause
 			lc.IncludeDefaults = include
 			lc.IncludeConstraints = include
 			lc.IncludeIndexes = include
+			lc.IncludeGenerated = include
 		case "COMMENTS", "COMPRESSION", "STATISTICS", "STORAGE":
 			// TreeDB does not persist column comments, compression, extended
 			// statistics, or storage parameters; both INCLUDING and EXCLUDING
 			// are exact no-ops.
-		case "GENERATED", "IDENTITY":
+		case "GENERATED":
+			lc.IncludeGenerated = include
+		case "IDENTITY":
 			if include {
 				return CreateTableLikeClause{}, fmt.Errorf("%w: CREATE TABLE ... LIKE ... INCLUDING %s is not supported", ErrUnsupportedSQL, opt)
 			}
@@ -4696,6 +4716,15 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 				return ColumnDef{}, err
 			}
 			col.Checks = append(col.Checks, cc)
+			continue
+		}
+		if p.isIdentWord("GENERATED") {
+			if constraintName != "" {
+				return ColumnDef{}, fmt.Errorf("%w: unexpected GENERATED after CONSTRAINT %q at offset %d", ErrSyntax, constraintName, p.cur.Pos)
+			}
+			if err := p.parseGeneratedColumnClause(&col); err != nil {
+				return ColumnDef{}, err
+			}
 			continue
 		}
 		if p.isIdentWord("REFERENCES") {

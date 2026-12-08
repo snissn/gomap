@@ -985,6 +985,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 					PrimaryKey:       col.PrimaryKey,
 					AutoIncrement:    col.AutoIncrement,
 					ArrayElementType: mappedCols[i].arrayElemType,
+					GeneratedExpr:    col.GeneratedExpr,
 				}
 			}
 			return &collections.RowSchema{
@@ -1320,6 +1321,14 @@ func buildCreateTableMetaWithTxAndCatalog(
 		if (stmt.PartitionBy != nil || stmt.PartitionOf != nil) && cfg.RowSchema == nil {
 			return fmt.Errorf("%w: partitioned table DDL requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 		}
+		for _, col := range stmt.Columns {
+			if col.GeneratedExpr != "" && cfg.RowSchema == nil {
+				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
+		}
+		if err := validateGeneratedColumnDefs(stmt.Name, stmt.Columns); err != nil {
+			return err
+		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
 		}
@@ -1592,6 +1601,10 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if rc.ArrayElementType != "" {
 				typeName = rc.ArrayElementType + "[]"
 			}
+			var genExpr string
+			if lc.IncludeGenerated {
+				genExpr = rc.GeneratedExpr
+			}
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
@@ -1599,6 +1612,7 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				Nullable:      rc.Nullable,
 				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
 				AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
+				GeneratedExpr: genExpr,
 			})
 		}
 		return cols, nil
@@ -4722,6 +4736,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if colDef.AutoIncrement {
 				return fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
+			if colDef.GeneratedExpr != "" {
+				return fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
 			if !colDef.Nullable {
 				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
@@ -4802,7 +4819,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			return err
 		}
 	}
-	if !colDef.Nullable && !colDef.AutoIncrement && nonEmpty {
+	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty {
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
@@ -4821,6 +4838,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+		GeneratedExpr:    colDef.GeneratedExpr,
 	}
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
@@ -4839,6 +4857,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		ForeignKeys:          slices.Clone(rowSchema.ForeignKeys),
 	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
+		return err
+	}
+	if err := validateRowSchemaGeneratedCols(stmt.Table, newSchema); err != nil {
 		return err
 	}
 
@@ -4879,6 +4900,12 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				rowVals[len(oldCols)] = collections.RowString(idStr)
 			} else if colDef.AutoIncrement {
 				rowVals[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
+			} else if colDef.GeneratedExpr != "" {
+				gv, gErr := evalGeneratedColForBackfill(stmt.Table, newSchema, len(oldCols), rowVals)
+				if gErr != nil {
+					return gErr
+				}
+				rowVals[len(oldCols)] = gv
 			} else if hasDomainBackfill {
 				rowVals[len(oldCols)] = domainBackfillRV
 			} else {
@@ -5694,6 +5721,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.PrimaryKey || c.def.Name == "_id" {
 				return fmt.Errorf("%w: cannot drop primary key column %q", ErrUnsupportedSQL, c.def.Name)
 			}
+			if err := checkAlterDropColumnGeneratedDeps(stmt.Table, plan, c.def.Name); err != nil {
+				return err
+			}
 			if err := checkColumnNotReferencedByIncomingFKInTx(mgr, nil, stmt.Table, c.def.Name); err != nil {
 				return err
 			}
@@ -5714,8 +5744,14 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			delete(targetEnumByCol, c.def.Name)
 			plan = append(plan[:i], plan[i+1:]...)
 		case AlterActionSetDefault:
+			if c.def.GeneratedExpr != "" {
+				return errGeneratedAlterDefault(c.def.Name)
+			}
 			return fmt.Errorf("%w: ALTER COLUMN SET DEFAULT is not supported (column defaults are not persisted)", ErrUnsupportedSQL)
 		case AlterActionDropDefault:
+			if c.def.GeneratedExpr != "" {
+				return errGeneratedAlterDefault(c.def.Name)
+			}
 			// Columns never carry a persisted default, so this is a valid no-op.
 		case AlterActionSetNotNull:
 			c.def.Nullable = false
@@ -5725,6 +5761,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			c.def.Nullable = true
 		case AlterActionSetType:
+			if err := checkAlterColumnTypeGeneratedDeps(stmt.Table, plan, c.def.Name); err != nil {
+				return err
+			}
 			if c.def.PrimaryKey || c.def.Name == "_id" {
 				return fmt.Errorf("%w: cannot change the type of primary key column %q", ErrUnsupportedSQL, c.def.Name)
 			}

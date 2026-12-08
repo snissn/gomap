@@ -1120,6 +1120,15 @@ func execInsertOnConflictInTxWithTargetInner(
 		// Evaluate all SET assignments.
 		evaluatedVals := make([]query.Value, len(stmt.OnConflict.Assignments))
 		for aIdx, assign := range stmt.OnConflict.Assignments {
+			if meta.Options.RowSchema != nil {
+				if sc, ok := rowSchemaColumnByName(meta.Options.RowSchema, assign.Column); ok && sc.GeneratedExpr != "" {
+					if isDefaultKeywordExpr(assign.Value) {
+						continue
+					}
+					rollbackStmt()
+					return 0, target, nil, errGeneratedUpdateWrite(sc.Name)
+				}
+			}
 			normVal := normalizeOnConflictExpr(assign.Value, stmt.Table)
 			ce, cErr := compileMemExpr(normVal, evalTbl, params)
 			if cErr != nil {
@@ -1178,6 +1187,9 @@ func execInsertOnConflictInTxWithTargetInner(
 					return 0, target, nil, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
 				}
 				colDef := schema.Columns[colIdx]
+				if colDef.GeneratedExpr != "" {
+					continue
+				}
 				var (
 					rv   collections.RowValue
 					rErr error
@@ -1217,6 +1229,12 @@ func execInsertOnConflictInTxWithTargetInner(
 					}
 				}
 				updatedRow[colIdx] = rv
+			}
+			if rowSchemaHasGeneratedCols(schema) {
+				if err := evalGeneratedColsOnRowValues(stmt.Table, schema, updatedRow); err != nil {
+					rollbackStmt()
+					return 0, target, nil, err
+				}
 			}
 			if err := validateCheckConstraintsOnRowValues(stmt.Table, schema, updatedRow); err != nil {
 				rollbackStmt()

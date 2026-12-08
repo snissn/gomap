@@ -1,0 +1,482 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func w7GenColsOpenRowDB(t *testing.T) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	mgr, closeMgr := openNonWALBackendTestManager(t, t.TempDir())
+	db := tdbsql.OpenDB(mgr)
+	return db, mgr, func() {
+		_ = db.Close()
+		closeMgr()
+	}
+}
+
+func w7GenColsOpenNativeTxDB(t *testing.T) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	mgr, closeMgr := openNativeSQLTestManager(t)
+	db := tdbsql.OpenDB(mgr)
+	return db, mgr, func() {
+		_ = db.Close()
+		closeMgr()
+	}
+}
+
+func w7GenColsExec(t *testing.T, db *stdsql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+func w7GenColsAssertSQLState(t *testing.T, db *stdsql.DB, query, wantCode, wantSubstr string) {
+	t.Helper()
+	_, err := db.ExecContext(context.Background(), query)
+	if err == nil {
+		t.Fatalf("exec %q: expected error (SQLSTATE %s, %q), got nil", query, wantCode, wantSubstr)
+	}
+	var se *tdbsql.SQLStateError
+	if !errors.As(err, &se) {
+		t.Fatalf("exec %q: expected SQLStateError(%s), got %T: %v", query, wantCode, err, err)
+	}
+	if se.SQLState() != wantCode {
+		t.Fatalf("exec %q: SQLSTATE = %q, want %q (msg=%q)", query, se.SQLState(), wantCode, se.Error())
+	}
+	if wantSubstr != "" && !strings.Contains(se.Error(), wantSubstr) {
+		t.Fatalf("exec %q: error %q does not contain %q", query, se.Error(), wantSubstr)
+	}
+}
+
+func w7GenColsAssertErr(t *testing.T, db *stdsql.DB, query, wantSubstr string) {
+	t.Helper()
+	_, err := db.ExecContext(context.Background(), query)
+	if err == nil {
+		t.Fatalf("exec %q: expected error containing %q, got nil", query, wantSubstr)
+	}
+	if wantSubstr != "" && !strings.Contains(err.Error(), wantSubstr) {
+		t.Fatalf("exec %q: error %q does not contain %q", query, err.Error(), wantSubstr)
+	}
+}
+
+func TestW7GenColsCreateInsertUpdateReturning(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenRowDB(t)
+	defer cleanup()
+
+	w7GenColsExec(t, db, `
+		CREATE TABLE products (
+			id SERIAL PRIMARY KEY,
+			name TEXT NOT NULL,
+			price INT NOT NULL,
+			qty INT NOT NULL,
+			total INT GENERATED ALWAYS AS (price * qty) STORED NOT NULL,
+			label TEXT GENERATED ALWAYS AS (name || ':' || CAST(price AS TEXT)) STORED,
+			CHECK (total >= 0)
+		) ENGINE = row
+	`)
+
+	// Explicit column list omitting generated columns + RETURNING.
+	var id, total int64
+	var label string
+	if err := db.QueryRowContext(context.Background(),
+		`INSERT INTO products (name, price, qty) VALUES ('widget', 12, 3) RETURNING id, total, label`,
+	).Scan(&id, &total, &label); err != nil {
+		t.Fatalf("insert returning: %v", err)
+	}
+	if id != 1 || total != 36 || label != "widget:12" {
+		t.Fatalf("got (%d, %d, %q), want (1, 36, \"widget:12\")", id, total, label)
+	}
+
+	// Explicit column list passing DEFAULT for generated columns.
+	w7GenColsExec(t, db, `INSERT INTO products (name, price, qty, total, label) VALUES ('gadget', 5, 4, DEFAULT, DEFAULT)`)
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT total, label FROM products WHERE id = 2`,
+	).Scan(&total, &label); err != nil {
+		t.Fatalf("select id=2: %v", err)
+	}
+	if total != 20 || label != "gadget:5" {
+		t.Fatalf("id=2 got (%d, %q), want (20, \"gadget:5\")", total, label)
+	}
+
+	// Reject explicit non-DEFAULT INSERT into generated column with SQLSTATE 428C9.
+	w7GenColsAssertSQLState(t, db,
+		`INSERT INTO products (name, price, qty, total) VALUES ('bad', 1, 1, 99)`,
+		"428C9", "cannot insert a non-DEFAULT value into column",
+	)
+	w7GenColsAssertSQLState(t, db,
+		`INSERT INTO products (name, price, qty, label) VALUES ('bad', 1, 1, NULL)`,
+		"428C9", "cannot insert a non-DEFAULT value into column",
+	)
+
+	// Point PK UPDATE recomputes generated columns and returns updated values.
+	if err := db.QueryRowContext(context.Background(),
+		`UPDATE products SET price = 20, qty = 2 WHERE id = 1 RETURNING total, label`,
+	).Scan(&total, &label); err != nil {
+		t.Fatalf("update returning: %v", err)
+	}
+	if total != 40 || label != "widget:20" {
+		t.Fatalf("after update id=1 got (%d, %q), want (40, \"widget:20\")", total, label)
+	}
+
+	// Increment UPDATE recomputes generated columns.
+	w7GenColsExec(t, db, `UPDATE products SET qty = qty + 1 WHERE name = 'gadget'`)
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT total FROM products WHERE id = 2`,
+	).Scan(&total); err != nil {
+		t.Fatalf("select after inc: %v", err)
+	}
+	if total != 25 {
+		t.Fatalf("after inc id=2 total = %d, want 25", total)
+	}
+
+	// Reject explicit non-DEFAULT UPDATE of generated column with SQLSTATE 428C9.
+	w7GenColsAssertSQLState(t, db,
+		`UPDATE products SET total = 999 WHERE id = 1`,
+		"428C9", "can only be updated to DEFAULT",
+	)
+
+	// UPDATE SET gen_col = DEFAULT is allowed and preserves/recomputes value.
+	w7GenColsExec(t, db, `UPDATE products SET total = DEFAULT WHERE id = 1`)
+	w7GenColsExec(t, db, `UPDATE products SET price = 15, total = DEFAULT WHERE id = 1`)
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT total, label FROM products WHERE id = 1`,
+	).Scan(&total, &label); err != nil {
+		t.Fatalf("select after DEFAULT update: %v", err)
+	}
+	if total != 30 || label != "widget:15" {
+		t.Fatalf("after DEFAULT update got (%d, %q), want (30, \"widget:15\")", total, label)
+	}
+
+	// UPDATE ... FROM recomputes generated columns and rejects direct writes.
+	w7GenColsExec(t, db, `CREATE TABLE price_adj (pid INT PRIMARY KEY, new_price INT NOT NULL) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO price_adj (pid, new_price) VALUES (2, 10)`)
+	w7GenColsAssertSQLState(t, db,
+		`UPDATE products SET total = a.new_price FROM price_adj a WHERE products.id = a.pid`,
+		"428C9", "can only be updated to DEFAULT",
+	)
+	w7GenColsExec(t, db, `UPDATE products SET price = a.new_price FROM price_adj a WHERE products.id = a.pid`)
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT total, label FROM products WHERE id = 2`,
+	).Scan(&total, &label); err != nil {
+		t.Fatalf("select after UPDATE FROM: %v", err)
+	}
+	if total != 50 || label != "gadget:10" {
+		t.Fatalf("after UPDATE FROM got (%d, %q), want (50, \"gadget:10\")", total, label)
+	}
+}
+
+func TestW7GenColsPositionalInsertPolish(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenRowDB(t)
+	defer cleanup()
+
+	// Trailing generated NOT NULL column.
+	w7GenColsExec(t, db, `
+		CREATE TABLE pos_trailing (
+			a INT NOT NULL,
+			b INT GENERATED ALWAYS AS (a * 3) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO pos_trailing VALUES (4)`)
+	w7GenColsExec(t, db, `INSERT INTO pos_trailing VALUES (5, DEFAULT)`)
+	w7GenColsAssertSQLState(t, db, `INSERT INTO pos_trailing VALUES (6, 18)`, "428C9", "cannot insert a non-DEFAULT value")
+
+	rows, err := db.QueryContext(context.Background(), `SELECT a, b FROM pos_trailing ORDER BY a`)
+	if err != nil {
+		t.Fatalf("select pos_trailing: %v", err)
+	}
+	defer rows.Close()
+	var got [][2]int64
+	for rows.Next() {
+		var a, b int64
+		if err := rows.Scan(&a, &b); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, [2]int64{a, b})
+	}
+	want := [][2]int64{{4, 12}, {5, 15}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("pos_trailing = %v, want %v", got, want)
+	}
+
+	// Middle generated column.
+	w7GenColsExec(t, db, `
+		CREATE TABLE pos_mid (
+			a INT,
+			g INT GENERATED ALWAYS AS (a * 2) STORED,
+			c INT
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO pos_mid VALUES (7, DEFAULT, 11)`)
+	w7GenColsExec(t, db, `INSERT INTO pos_mid (a, c) VALUES (8, 12)`)
+	w7GenColsExec(t, db, `INSERT INTO pos_mid DEFAULT VALUES`)
+	w7GenColsAssertSQLState(t, db, `INSERT INTO pos_mid VALUES (9, 18, 13)`, "428C9", "cannot insert a non-DEFAULT value")
+
+	var a, g, c stdsql.NullInt64
+	if err := db.QueryRowContext(context.Background(), `SELECT a, g, c FROM pos_mid WHERE a = 7`).Scan(&a, &g, &c); err != nil {
+		t.Fatalf("select a=7: %v", err)
+	}
+	if a.Int64 != 7 || g.Int64 != 14 || c.Int64 != 11 {
+		t.Fatalf("a=7 got (%v, %v, %v), want (7, 14, 11)", a, g, c)
+	}
+
+	// INSERT INTO ... SELECT (positional and explicit).
+	w7GenColsExec(t, db, `CREATE TABLE src_vals (x INT) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO src_vals VALUES (10), (20)`)
+	w7GenColsExec(t, db, `INSERT INTO pos_trailing SELECT x FROM src_vals`)
+	var b10, b20 int64
+	if err := db.QueryRowContext(context.Background(), `SELECT b FROM pos_trailing WHERE a = 10`).Scan(&b10); err != nil {
+		t.Fatalf("select a=10: %v", err)
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT b FROM pos_trailing WHERE a = 20`).Scan(&b20); err != nil {
+		t.Fatalf("select a=20: %v", err)
+	}
+	if b10 != 30 || b20 != 60 {
+		t.Fatalf("INSERT SELECT generated values = (%d, %d), want (30, 60)", b10, b20)
+	}
+}
+
+func TestW7GenColsValidationAndRejections(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenRowDB(t)
+	defer cleanup()
+
+	// Generated column referencing another generated column -> 42P17.
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_chain (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, c INT GENERATED ALWAYS AS (b + 1) STORED) ENGINE = row`,
+		"42P17", "cannot use generated column",
+	)
+	// Self-referencing generated column -> 42P17.
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_self (a INT, b INT GENERATED ALWAYS AS (b + 1) STORED) ENGINE = row`,
+		"42P17", "cannot use generated column",
+	)
+	// Subquery in generation expression -> 0A000.
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_subq (a INT, b INT GENERATED ALWAYS AS ((SELECT 1)) STORED) ENGINE = row`,
+		"0A000", "subquery",
+	)
+	// Aggregate in generation expression -> 42803.
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_agg (a INT, b INT GENERATED ALWAYS AS (SUM(a)) STORED) ENGINE = row`,
+		"42803", "aggregate",
+	)
+	// VIRTUAL is unsupported; missing STORED is 42601.
+	w7GenColsAssertErr(t, db,
+		`CREATE TABLE bad_virt (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL) ENGINE = row`,
+		"VIRTUAL is not supported",
+	)
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_nostored (a INT, b INT GENERATED ALWAYS AS (a + 1)) ENGINE = row`,
+		"42601", "expected STORED",
+	)
+	// SERIAL + GENERATED -> 42601.
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_serial (a SERIAL GENERATED ALWAYS AS (1) STORED) ENGINE = row`,
+		"42601", "cannot be both SERIAL and GENERATED",
+	)
+	// ENGINE = document rejects generated columns.
+	w7GenColsAssertErr(t, db,
+		`CREATE TABLE bad_doc (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED) ENGINE = document`,
+		"strict row schema",
+	)
+	// NOT NULL generated column rejects NULL result.
+	w7GenColsExec(t, db, `CREATE TABLE nn_gen (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED NOT NULL) ENGINE = row`)
+	w7GenColsAssertErr(t, db, `INSERT INTO nn_gen (a) VALUES (NULL)`, "NOT NULL")
+}
+
+func TestW7GenColsAlterTableAndLike(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenRowDB(t)
+	defer cleanup()
+
+	w7GenColsExec(t, db, `CREATE TABLE items (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO items VALUES (1, 10, 5), (2, 20, 3)`)
+
+	// ALTER TABLE ADD COLUMN with GENERATED ALWAYS AS (...) STORED backfills existing rows.
+	w7GenColsExec(t, db, `ALTER TABLE items ADD COLUMN diff INT GENERATED ALWAYS AS (a - b) STORED NOT NULL`)
+
+	var d1, d2 int64
+	if err := db.QueryRowContext(context.Background(), `SELECT diff FROM items WHERE id = 1`).Scan(&d1); err != nil {
+		t.Fatalf("select diff id=1: %v", err)
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT diff FROM items WHERE id = 2`).Scan(&d2); err != nil {
+		t.Fatalf("select diff id=2: %v", err)
+	}
+	if d1 != 5 || d2 != 17 {
+		t.Fatalf("backfilled diffs = (%d, %d), want (5, 17)", d1, d2)
+	}
+
+	// Reject adding generated column referencing another generated column.
+	w7GenColsAssertSQLState(t, db,
+		`ALTER TABLE items ADD COLUMN diff2 INT GENERATED ALWAYS AS (diff * 2) STORED`,
+		"42P17", "cannot use generated column",
+	)
+
+	// Reject dropping a column referenced by a generated column (2BP01).
+	w7GenColsAssertSQLState(t, db, `ALTER TABLE items DROP COLUMN a`, "2BP01", "depends on it")
+
+	// Reject SET DEFAULT / DROP DEFAULT (42601) and SET DATA TYPE (0A000) on generated column.
+	w7GenColsAssertSQLState(t, db, `ALTER TABLE items ALTER COLUMN diff SET DEFAULT 0`, "42601", "generated column")
+	w7GenColsAssertSQLState(t, db, `ALTER TABLE items ALTER COLUMN diff DROP DEFAULT`, "42601", "generated column")
+	w7GenColsAssertSQLState(t, db, `ALTER TABLE items ALTER COLUMN diff SET DATA TYPE TEXT`, "0A000", "generated column")
+
+	// CREATE TABLE LIKE INCLUDING GENERATED vs EXCLUDING GENERATED.
+	w7GenColsExec(t, db, `CREATE TABLE items_inc (LIKE items INCLUDING GENERATED) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO items_inc (id, a, b) VALUES (1, 9, 4)`)
+	var dInc int64
+	if err := db.QueryRowContext(context.Background(), `SELECT diff FROM items_inc WHERE id = 1`).Scan(&dInc); err != nil {
+		t.Fatalf("select items_inc: %v", err)
+	}
+	if dInc != 5 {
+		t.Fatalf("items_inc diff = %d, want 5", dInc)
+	}
+	w7GenColsAssertSQLState(t, db, `INSERT INTO items_inc VALUES (2, 9, 4, 999)`, "428C9", "cannot insert a non-DEFAULT value")
+
+	w7GenColsExec(t, db, `CREATE TABLE items_exc (LIKE items EXCLUDING GENERATED) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO items_exc VALUES (1, 9, 4, 999)`)
+	var dExc int64
+	if err := db.QueryRowContext(context.Background(), `SELECT diff FROM items_exc WHERE id = 1`).Scan(&dExc); err != nil {
+		t.Fatalf("select items_exc: %v", err)
+	}
+	if dExc != 999 {
+		t.Fatalf("items_exc diff = %d, want 999", dExc)
+	}
+}
+
+func TestW7GenColsTxAndOnConflict(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenNativeTxDB(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	w7GenColsExec(t, db, `
+		CREATE TABLE ledger (
+			id INT PRIMARY KEY,
+			debit INT NOT NULL,
+			credit INT NOT NULL,
+			net INT GENERATED ALWAYS AS (credit - debit) STORED NOT NULL
+		) ENGINE = row
+	`)
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ledger (id, debit, credit) VALUES (1, 30, 100)`); err != nil {
+		t.Fatalf("tx insert: %v", err)
+	}
+	var net int64
+	if err := tx.QueryRowContext(ctx, `UPDATE ledger SET debit = 45 WHERE id = 1 RETURNING net`).Scan(&net); err != nil {
+		t.Fatalf("tx update returning: %v", err)
+	}
+	if net != 55 {
+		t.Fatalf("tx update net = %d, want 55", net)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE ledger ADD COLUMN doubled INT GENERATED ALWAYS AS (credit * 2) STORED NOT NULL`); err != nil {
+		t.Fatalf("tx alter add generated col: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	var doubled int64
+	if err := db.QueryRowContext(ctx, `SELECT net, doubled FROM ledger WHERE id = 1`).Scan(&net, &doubled); err != nil {
+		t.Fatalf("select after commit: %v", err)
+	}
+	if net != 55 || doubled != 200 {
+		t.Fatalf("after commit got (%d, %d), want (55, 200)", net, doubled)
+	}
+
+	// ON CONFLICT DO UPDATE recomputes generated columns and rejects direct writes.
+	w7GenColsAssertSQLState(t, db,
+		`INSERT INTO ledger (id, debit, credit) VALUES (1, 10, 200) ON CONFLICT (id) DO UPDATE SET net = 999`,
+		"428C9", "can only be updated to DEFAULT",
+	)
+	w7GenColsExec(t, db, `INSERT INTO ledger (id, debit, credit) VALUES (1, 10, 250) ON CONFLICT (id) DO UPDATE SET debit = EXCLUDED.debit, credit = EXCLUDED.credit`)
+	if err := db.QueryRowContext(ctx, `SELECT net, doubled FROM ledger WHERE id = 1`).Scan(&net, &doubled); err != nil {
+		t.Fatalf("select after upsert: %v", err)
+	}
+	if net != 240 || doubled != 500 {
+		t.Fatalf("after upsert got (%d, %d), want (240, 500)", net, doubled)
+	}
+}
+
+func TestW7GenColsReopenPersistence(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Session 1: create table with generated column, insert, and add another generated column.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 1: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+
+		w7GenColsExec(t, db, `
+			CREATE TABLE persist_gen (
+				id INT PRIMARY KEY,
+				x INT NOT NULL,
+				sq INT GENERATED ALWAYS AS (x * x) STORED NOT NULL
+			) ENGINE = row
+		`)
+		w7GenColsExec(t, db, `INSERT INTO persist_gen VALUES (1, 4)`)
+		w7GenColsExec(t, db, `ALTER TABLE persist_gen ADD COLUMN cube INT GENERATED ALWAYS AS (x * x * x) STORED NOT NULL`)
+
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	// Session 2: reopen and verify metadata, existing values, new inserts, updates, and 428C9 enforcement.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 2: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = db.Close()
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		var sq, cube int64
+		if err := db.QueryRowContext(ctx, `SELECT sq, cube FROM persist_gen WHERE id = 1`).Scan(&sq, &cube); err != nil {
+			t.Fatalf("select id=1 after reopen: %v", err)
+		}
+		if sq != 16 || cube != 64 {
+			t.Fatalf("id=1 after reopen got (%d, %d), want (16, 64)", sq, cube)
+		}
+
+		// Insert new row after reopen (positional).
+		w7GenColsExec(t, db, `INSERT INTO persist_gen VALUES (2, 3, DEFAULT, DEFAULT)`)
+		if err := db.QueryRowContext(ctx, `SELECT sq, cube FROM persist_gen WHERE id = 2`).Scan(&sq, &cube); err != nil {
+			t.Fatalf("select id=2 after reopen: %v", err)
+		}
+		if sq != 9 || cube != 27 {
+			t.Fatalf("id=2 after reopen got (%d, %d), want (9, 27)", sq, cube)
+		}
+
+		// Update row after reopen.
+		w7GenColsExec(t, db, `UPDATE persist_gen SET x = 5 WHERE id = 1`)
+		if err := db.QueryRowContext(ctx, `SELECT sq, cube FROM persist_gen WHERE id = 1`).Scan(&sq, &cube); err != nil {
+			t.Fatalf("select id=1 after update: %v", err)
+		}
+		if sq != 25 || cube != 125 {
+			t.Fatalf("id=1 after update got (%d, %d), want (25, 125)", sq, cube)
+		}
+
+		// Explicit write rejection still enforced after reopen.
+		w7GenColsAssertSQLState(t, db, `INSERT INTO persist_gen VALUES (3, 2, 999, DEFAULT)`, "428C9", "cannot insert a non-DEFAULT value")
+		w7GenColsAssertSQLState(t, db, `UPDATE persist_gen SET sq = 999 WHERE id = 1`, "428C9", "can only be updated to DEFAULT")
+	}
+}

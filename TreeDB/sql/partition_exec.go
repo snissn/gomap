@@ -1159,7 +1159,7 @@ func preflightPartitionedUpdateNoMove(
 					stagedRaw, hasStaged = m[string(id)]
 				}
 			}
-			repl, _, changed, err := patchDocBytesForTx(childCol, format, cur, stagedRaw, hasStaged, ops)
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(childCol, childCol.Meta().Options.RowSchema, child.Name, id, format, cur, stagedRaw, hasStaged, ops)
 			if err != nil {
 				return err
 			}

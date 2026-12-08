@@ -553,6 +553,9 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 				if sc.PrimaryKey {
 					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
 				}
+				if sc.GeneratedExpr != "" {
+					return nil, errGeneratedUpdateWrite(sc.Name)
+				}
 				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
 					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
 				}
@@ -560,6 +563,12 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 				sc, ok := rowSchemaColumnByName(schema, a.Column)
 				if !ok {
 					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+				}
+				if sc.GeneratedExpr != "" {
+					if isDefaultKeywordExpr(a.Value) {
+						continue
+					}
+					return nil, errGeneratedUpdateWrite(sc.Name)
 				}
 				scCopy := sc
 				rowCol = &scCopy
@@ -662,6 +671,8 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			} else {
 				op.Val = params[pe.Index].Val
 			}
+		} else if isDefaultKeywordExpr(a.Value) {
+			op.Val = query.NullValue()
 		} else {
 			v, err := evalDMLExprWithMgr(a.Value, params, mgr)
 			if err != nil {
@@ -939,6 +950,9 @@ func applyUpdateSingle(
 	var stats UpdateStats
 	switch format {
 	case collections.DocumentFormatTemplateV1:
+		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+			return applyUpdateSingleWithGeneratedCols(col, format, id, ops)
+		}
 		if hasIncOp(ops) {
 			filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
 			if err != nil {
@@ -1018,6 +1032,9 @@ func applyUpdateChunk(
 	var stats UpdateStats
 	switch format {
 	case collections.DocumentFormatTemplateV1:
+		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+			return applyUpdateChunkWithGeneratedCols(col, format, ids, ops)
+		}
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64
 		if hasIncOp(ops) {
@@ -2932,7 +2949,7 @@ func prepareInsertRowSchema(
 		return nil, nil, err
 	}
 	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && !hasEffectiveDomainDefault(enumCols, sc.Name) {
+		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && sc.GeneratedExpr == "" && !hasEffectiveDomainDefault(enumCols, sc.Name) {
 			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
 		}
 	}
@@ -2946,7 +2963,7 @@ func prepareInsertRowSchema(
 		}
 		for ci := len(row); ci < len(cols); ci++ {
 			si := insertToSchema[ci]
-			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
+			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && schema.Columns[si].GeneratedExpr == "" && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
 				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
 			}
 		}
@@ -2973,7 +2990,19 @@ func prepareInsertRowSchema(
 				continue
 			}
 			sc := schema.Columns[si]
-			if sc.AutoIncrement && isDefaultKeywordExpr(expr) {
+			if sc.GeneratedExpr != "" {
+				if isDefaultKeywordExpr(expr) {
+					continue
+				}
+				return nil, nil, errGeneratedInsertWrite(sc.Name)
+			}
+			if isDefaultKeywordExpr(expr) {
+				if sc.AutoIncrement {
+					continue
+				}
+				if !sc.Nullable {
+					return nil, nil, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
+				}
 				continue
 			}
 			if isDefaultKeywordExpr(expr) {
@@ -3033,6 +3062,21 @@ func prepareInsertRowSchema(
 					}
 					cells[si] = rv
 					assigned[si] = true
+				}
+			}
+		}
+		if rowSchemaHasGeneratedCols(schema) {
+			if err := evalGeneratedColsOnRowValues(stmt.Table, schema, cells); err != nil {
+				return nil, nil, err
+			}
+			for si, sc := range schema.Columns {
+				if sc.GeneratedExpr == "" {
+					continue
+				}
+				if ut, isEnum := enumCols[sc.Name]; isEnum {
+					if err := validateRowValueForEnum(ut, cells[si]); err != nil {
+						return nil, nil, err
+					}
 				}
 			}
 		}
@@ -3213,11 +3257,26 @@ func updateAssignmentsTouchPrimaryKey(schema *collections.RowSchema, assignments
 	if schema == nil {
 		return false
 	}
+	var genPKExpr Expr
+	for _, sc := range schema.Columns {
+		if sc.PrimaryKey && sc.GeneratedExpr != "" {
+			if e, err := parseGeneratedExprCached(sc.GeneratedExpr); err == nil {
+				genPKExpr = e
+			}
+			break
+		}
+	}
 	for _, a := range assignments {
-		if a.Column == "_id" || strings.Contains(a.Column, ".") {
+		if a.Column == "_id" {
 			continue
 		}
-		if sc, ok := rowSchemaColumnByName(schema, a.Column); ok && sc.PrimaryKey {
+		top := a.Column
+		if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+			top = a.Column[:dot]
+		} else if sc, ok := rowSchemaColumnByName(schema, a.Column); ok && sc.PrimaryKey {
+			return true
+		}
+		if genPKExpr != nil && exprReferencesColumn("", top, genPKExpr) {
 			return true
 		}
 	}
@@ -3843,6 +3902,7 @@ func evalMultiUpdateOps(
 	rowCols := make([]*collections.RowColumnDef, len(assignments))
 	compiledExprs := make([]*compiledMemExpr, len(assignments))
 	vecParamIdx := make([]int, len(assignments))
+	skipAssign := make([]bool, len(assignments))
 
 	for i, a := range assignments {
 		vecParamIdx[i] = -1
@@ -3859,6 +3919,9 @@ func evalMultiUpdateOps(
 				if sc.PrimaryKey {
 					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
 				}
+				if sc.GeneratedExpr != "" {
+					return nil, errGeneratedUpdateWrite(sc.Name)
+				}
 				if sc.Type != collections.RowColJSON || sc.ArrayElementType != "" {
 					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
 				}
@@ -3869,6 +3932,13 @@ func evalMultiUpdateOps(
 				}
 				if sc.PrimaryKey {
 					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+				}
+				if sc.GeneratedExpr != "" {
+					if isDefaultKeywordExpr(a.Value) {
+						skipAssign[i] = true
+						continue
+					}
+					return nil, errGeneratedUpdateWrite(sc.Name)
 				}
 				scCopy := sc
 				rowCols[i] = &scCopy
@@ -3904,8 +3974,11 @@ func evalMultiUpdateOps(
 		if err := res.ec.ctx.Err(); err != nil {
 			return nil, err
 		}
-		rowOps := make([]compiledUpdateOp, len(assignments))
+		rowOps := make([]compiledUpdateOp, 0, len(assignments))
 		for i, a := range assignments {
+			if skipAssign[i] {
+				continue
+			}
 			op := compiledUpdateOp{
 				Path:   a.Column,
 				Kind:   updateOpSet,
@@ -3935,7 +4008,7 @@ func evalMultiUpdateOps(
 					return nil, err
 				}
 			}
-			rowOps[i] = op
+			rowOps = append(rowOps, op)
 		}
 		allOps = append(allOps, rowOps)
 	}

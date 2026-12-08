@@ -310,7 +310,9 @@ type ColumnDef struct {
 	VectorDims    int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
 	Nullable      bool   // true unless NOT NULL, PRIMARY KEY, or SERIAL is specified
 	PrimaryKey    bool
-	AutoIncrement bool // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
+	AutoIncrement bool   // true for SERIAL / SMALLSERIAL / BIGSERIAL columns
+	GeneratedExpr string // non-empty for GENERATED ALWAYS AS (expr) STORED columns
+	GeneratedAST  Expr   // parsed AST for GeneratedExpr
 	Checks        []CheckConstraintDef
 	ForeignKeys   []ForeignKeyConstraintDef
 }
@@ -342,6 +344,7 @@ type CreateTableLikeClause struct {
 	IncludeDefaults    bool // INCLUDING DEFAULTS / ALL
 	IncludeConstraints bool // INCLUDING CONSTRAINTS / ALL
 	IncludeIndexes     bool // INCLUDING INDEXES / ALL
+	IncludeGenerated   bool // INCLUDING GENERATED / ALL
 }
 
 // CreateTableStmt represents:

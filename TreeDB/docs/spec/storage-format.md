@@ -5790,8 +5790,8 @@ Collection metadata under `options` also supports an optional `row_schema`
 field (`CollectionOptions.RowSchema`, JSON key `"row_schema"`, omitted when
 nil) declaring an immutable ordered list of strict typed columns (`int64`,
 `uint64`, `float64`, `bool`, `string`, `bytes`, `json`, `float32_vector`, each
-with `nullable`, optional single `primary_key`, optional `auto_increment`, and
-optional `array_element_type` metadata). `options.row_schema`
+with `nullable`, optional single `primary_key`, optional `auto_increment`,
+optional `array_element_type`, and optional `generated_expr` metadata). `options.row_schema`
 is permitted only on `EngineRow` and `EngineHybrid` collections using
 `DocumentFormat="template-v1"`, and is rejected fail-closed on `EngineDocument`,
 `EngineColumn`, `EngineVector`, `EngineDefault`, or non-`template-v1` document
@@ -5921,6 +5921,10 @@ To preserve monotonic `SERIAL` high-water marks across row deletions and databas
 ## SQL Array Column Metadata (`array_element_type`) (#6894)
 
 `options.row_schema.columns[]` (`collections.RowColumnDef`) supports an optional string `array_element_type` field (`json:"array_element_type,omitempty"`) recording the canonical PostgreSQL element type name (such as `"INT4"`, `"TEXT"`, `"FLOAT8"`, `"BOOL"`, `"BYTEA"`, `"JSON"`) for SQL array columns (`INT[]`, `TEXT[][]`, `INT ARRAY`, etc.). `ValidateRowSchema` enforces fail-closed that non-empty `array_element_type` is permitted only on `type: "json"` columns. Array payloads are stored as canonical JSON arrays in `RowColJSON` (with `BYTEA[]` leaves hex-encoded as `\x...` strings on disk and decoded back to `KindBytes` on read), persisted via `nativewire` v7 / catalog JSON metadata across restarts, and formatted in PostgreSQL array text format (`{...}`) on SQL `SELECT`/`RETURNING`.
+
+## SQL Stored Generated Column Metadata (`generated_expr`) (#6986)
+
+`options.row_schema.columns[]` (`collections.RowColumnDef`) supports an optional string `generated_expr` field (`json:"generated_expr,omitempty"`) recording the canonical SQL generation expression for `GENERATED ALWAYS AS (<expr>) STORED` columns. `ValidateRowSchema` enforces fail-closed that `generated_expr` is non-whitespace when set and cannot be combined with `auto_increment: true`. Generated column values are computed and materialized on `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, and `ALTER TABLE ADD COLUMN` backfill, stored inline in the row's `template-v1` payload alongside regular columns, and persisted across restarts via `nativewire` v7 / catalog JSON metadata.
 
 ## Experimental browser backing storage
 

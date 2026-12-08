@@ -1526,6 +1526,9 @@ func applyUpdateChunkReturningIDs(
 	var stats UpdateStats
 	switch format {
 	case collections.DocumentFormatTemplateV1:
+		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+			return applyUpdateChunkReturningIDsWithGeneratedCols(col, format, ids, ops)
+		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
 		if hasIncOp(ops) {
@@ -1745,7 +1748,7 @@ func execUpdateReturning(
 			if !found {
 				continue
 			}
-			repl, _, changed, err := patchDocBytesForTx(col, format, cur, nil, false, allOps[i])
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(col, schema, stmt.Table, id, format, cur, nil, false, allOps[i])
 			if err != nil {
 				return nil, stats, err
 			}
