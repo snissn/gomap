@@ -116,10 +116,10 @@ func extractFromTimeW6(field extractFieldKind, t time.Time) Value {
 			return Int64Value(-int64((1 - y + 99) / 100))
 		}
 	case extractFieldDecade:
-		if y := t.Year(); y > 0 {
+		if y := t.Year(); y >= 0 {
 			return Int64Value(int64(y / 10))
 		} else {
-			return Int64Value(-int64((1 - y + 9) / 10))
+			return Int64Value(-int64((9 - y) / 10))
 		}
 	case extractFieldISOYear:
 		isoY, _ := t.ISOWeek()
@@ -183,11 +183,14 @@ func parseDateTruncUnitW6(lower string) (dateTruncUnit, bool) {
 }
 
 func pgTruncPeriodYear(y, period int, oneBased bool) int {
-	if y > 0 {
-		if oneBased {
-			return ((y-1)/period)*period + 1
+	if !oneBased {
+		if y >= 0 {
+			return (y / period) * period
 		}
-		return (y / period) * period
+		return -((period - 1 - y) / period) * period
+	}
+	if y > 0 {
+		return ((y-1)/period)*period + 1
 	}
 	bcYear := 1 - y
 	return 1 - ((bcYear-1)/period+1)*period
