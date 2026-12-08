@@ -170,12 +170,12 @@ func (p *parser) parseMaintenanceOptions(stmt *MaintenanceStmt, cmd string) erro
 			return fmt.Errorf("%w: unexpected token %q in %s option list at offset %d", ErrSyntax, p.cur.Raw, cmd, p.cur.Pos)
 		}
 		if name == "" || strings.Contains(name, ",") || !strings.Contains(maintenanceOptionNames[cmd], ","+name+",") {
-			return fmt.Errorf("unrecognized %s option \"%s\"", cmd, name)
+			return &maintenanceError{msg: fmt.Sprintf("unrecognized %s option \"%s\"", cmd, name), base: ErrSyntax}
 		}
 		switch name {
 		case "buffer_usage_limit":
 			if !hasArg {
-				return fmt.Errorf("%s requires a parameter", name)
+				return &maintenanceError{msg: fmt.Sprintf("%s requires a parameter", name), base: ErrSyntax}
 			}
 		case "parallel":
 			n, err := strconv.Atoi(arg)
@@ -378,10 +378,10 @@ func validateMaintenanceColumns(meta collections.CollectionMeta, t MaintenanceTa
 			}
 		}
 		if resolved == "" {
-			return fmt.Errorf("column \"%s\" of relation \"%s\" does not exist", name, t.Table)
+			return &SQLStateError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", name, t.Table)}
 		}
 		if _, dup := seen[resolved]; dup {
-			return fmt.Errorf("column \"%s\" of relation \"%s\" appears more than once", name, t.Table)
+			return &SQLStateError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" appears more than once", name, t.Table)}
 		}
 		seen[resolved] = struct{}{}
 	}
