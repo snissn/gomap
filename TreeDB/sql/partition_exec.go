@@ -804,17 +804,33 @@ func execPartitionedInsertReturning(
 	return rows, nil
 }
 
-func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *InsertStmt, childName string, rowValues [][]collections.RowValue) *InsertStmt {
+func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *InsertStmt, childName string, ids [][]byte, rowValues [][]collections.RowValue) *InsertStmt {
 	schema := parentMeta.Options.RowSchema
-	cols := make([]string, len(schema.Columns))
-	for i, c := range schema.Columns {
-		cols[i] = c.Name
+	hasDeclaredID, hasPK := false, false
+	for _, c := range schema.Columns {
+		if c.Name == "_id" {
+			hasDeclaredID = true
+		}
+		if c.PrimaryKey {
+			hasPK = true
+		}
+	}
+	includeExplicitID := !hasDeclaredID && !hasPK && len(ids) == len(rowValues)
+	cols := make([]string, 0, len(schema.Columns)+1)
+	if includeExplicitID {
+		cols = append(cols, "_id")
+	}
+	for _, c := range schema.Columns {
+		cols = append(cols, c.Name)
 	}
 	qRows := make([][]query.Value, len(rowValues))
 	for ri, rvRow := range rowValues {
-		qr := make([]query.Value, len(schema.Columns))
+		qr := make([]query.Value, 0, len(cols))
+		if includeExplicitID {
+			qr = append(qr, query.BytesValue(ids[ri]))
+		}
 		for ci, c := range schema.Columns {
-			qr[ci] = rowValueToQueryValue(c, rvRow[ci])
+			qr = append(qr, rowValueToQueryValue(c, rvRow[ci]))
 		}
 		qRows[ri] = qr
 	}
@@ -828,6 +844,48 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 	return &copied
 }
 
+func withPartitionTxSavepoint(
+	ctx context.Context,
+	conn *sqlConn,
+	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
+	fn func() error,
+) error {
+	const spName = "__treedb_part_stmt_sp"
+	if conn != nil && conn.activeTx != nil {
+		if _, err := conn.execSQLSavepointControl(ctx, sqlTxnControlSavepoint, spName, nil); err != nil {
+			return err
+		}
+		if err := fn(); err != nil {
+			_, _ = conn.execSQLSavepointControl(ctx, sqlTxnControlRollbackToSavepoint, spName, nil)
+			_, _ = conn.execSQLSavepointControl(ctx, sqlTxnControlReleaseSavepoint, spName, nil)
+			return err
+		}
+		_, _ = conn.execSQLSavepointControl(ctx, sqlTxnControlReleaseSavepoint, spName, nil)
+		return nil
+	}
+	if tx == nil {
+		return fn()
+	}
+	var savedStaged map[string]map[string][]byte
+	if stagedTemplateJSON != nil {
+		savedStaged = cloneStagedTemplateJSON(*stagedTemplateJSON)
+	}
+	if err := tx.Savepoint(spName); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		_ = tx.RollbackToSavepoint(spName)
+		_ = tx.ReleaseSavepoint(spName)
+		if stagedTemplateJSON != nil {
+			*stagedTemplateJSON = savedStaged
+		}
+		return err
+	}
+	_ = tx.ReleaseSavepoint(spName)
+	return nil
+}
+
 func execPartitionedInsertInTx(
 	ctx context.Context,
 	conn *sqlConn,
@@ -839,20 +897,25 @@ func execPartitionedInsertInTx(
 	params []ParamValue,
 	selectColCount int,
 ) (int64, error) {
-	_, parentMeta, _, rowValues, batches, err := planPartitionedInsert(ctx, mgr, partMeta, stmt, selectColCount, params)
+	_, parentMeta, _, _, batches, err := planPartitionedInsert(ctx, mgr, partMeta, stmt, selectColCount, params)
 	if err != nil || len(batches) == 0 {
 		return 0, err
 	}
 	var total int64
-	for _, b := range batches {
-		childStmt := buildChildLiteralInsertStmt(parentMeta, stmt, b.child, b.rows)
-		n, err := execInsertInTx(ctx, conn, mgr, tx, stagedTemplateJSON, childStmt, nil, -1)
-		if err != nil {
-			return 0, err
+	err = withPartitionTxSavepoint(ctx, conn, tx, stagedTemplateJSON, func() error {
+		for _, b := range batches {
+			childStmt := buildChildLiteralInsertStmt(parentMeta, stmt, b.child, b.ids, b.rows)
+			n, iErr := execInsertInTx(ctx, conn, mgr, tx, stagedTemplateJSON, childStmt, nil, -1)
+			if iErr != nil {
+				return iErr
+			}
+			total += n
 		}
-		total += n
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
-	_ = rowValues
 	return total, nil
 }
 
@@ -880,11 +943,17 @@ func (c *sqlConn) execPartitionedInsertReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	for _, b := range batches {
-		childStmt := buildChildLiteralInsertStmt(parentMeta, stmt, b.child, b.rows)
-		if _, err := execInsertInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, childStmt, nil, -1); err != nil {
-			return nil, err
+	err = withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
+		for _, b := range batches {
+			childStmt := buildChildLiteralInsertStmt(parentMeta, stmt, b.child, b.ids, b.rows)
+			if _, iErr := execInsertInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, childStmt, nil, -1); iErr != nil {
+				return iErr
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
@@ -1196,13 +1265,18 @@ func execPartitionedUpdateInTx(
 		return 0, err
 	}
 	var total int64
-	for _, child := range children {
-		childStmt := rewriteChildUpdateStmt(stmt, child.Name)
-		n, err := execUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
-		total += n
-		if err != nil {
-			return total, err
+	if err := withPartitionTxSavepoint(ctx, conn, tx, stagedTemplateJSON, func() error {
+		for _, child := range children {
+			childStmt := rewriteChildUpdateStmt(stmt, child.Name)
+			n, uErr := execUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
+			if uErr != nil {
+				return uErr
+			}
+			total += n
 		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	return total, nil
 }
@@ -1220,10 +1294,18 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	if err := preflightPartitionedUpdateNoMove(ctx, c.connector.mgr, partMeta, colTypes, stmt, params, c.connector.cfg.queryOpts, children, c.activeTx, c.stagedTemplateJSON, c.txTableLoader()); err != nil {
 		return nil, err
 	}
-	return collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
-		childStmt := rewriteChildUpdateStmt(stmt, childName)
-		return c.execUpdateReturningInTx(ctx, &childStmt, params)
-	})
+	var out driver.Rows
+	if err := withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
+		var rErr error
+		out, rErr = collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
+			childStmt := rewriteChildUpdateStmt(stmt, childName)
+			return c.execUpdateReturningInTx(ctx, &childStmt, params)
+		})
+		return rErr
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // --- DELETE Expansion ---
@@ -1288,13 +1370,18 @@ func execPartitionedDeleteInTx(
 		return 0, err
 	}
 	var total int64
-	for _, child := range children {
-		childStmt := rewriteChildDeleteStmt(stmt, child.Name)
-		n, err := execDeleteInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
-		total += n
-		if err != nil {
-			return total, err
+	if err := withPartitionTxSavepoint(ctx, conn, tx, stagedTemplateJSON, func() error {
+		for _, child := range children {
+			childStmt := rewriteChildDeleteStmt(stmt, child.Name)
+			n, dErr := execDeleteInTx(ctx, conn, mgr, tx, stagedTemplateJSON, &childStmt, params, qOpts)
+			if dErr != nil {
+				return dErr
+			}
+			total += n
 		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	return total, nil
 }
@@ -1309,10 +1396,18 @@ func (c *sqlConn) execPartitionedDeleteReturningInTx(
 	if err != nil {
 		return nil, err
 	}
-	return collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
-		childStmt := rewriteChildDeleteStmt(stmt, childName)
-		return c.execDeleteReturningInTx(ctx, &childStmt, params)
-	})
+	var out driver.Rows
+	if err := withPartitionTxSavepoint(ctx, c, c.activeTx, &c.stagedTemplateJSON, func() error {
+		var rErr error
+		out, rErr = collectPartitionReturningRows(ctx, parentMeta, stmt.Table, stmt.Alias, stmt.Returning, params, c.connector.cfg.queryOpts, children, func(childName string) (driver.Rows, error) {
+			childStmt := rewriteChildDeleteStmt(stmt, childName)
+			return c.execDeleteReturningInTx(ctx, &childStmt, params)
+		})
+		return rErr
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func collectPartitionReturningRows(

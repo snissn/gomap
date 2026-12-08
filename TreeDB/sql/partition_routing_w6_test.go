@@ -402,3 +402,80 @@ func TestW6PartRouteTransactionsConstraintsAndEdgeCases(t *testing.T) {
 		t.Fatalf("committed SUM(bal) = %d, want 325", got)
 	}
 }
+
+func TestW6PartRouteTxSavepointAndPreserveID(t *testing.T) {
+	_, db, cleanup := w6PartRouteOpenDB(t)
+	defer cleanup()
+
+	// 1. Multi-child routed INSERT in a transaction rolls back earlier child writes
+	// when a later child fails (statement-level internal savepoint).
+	w6PartRouteExec(t, db, `CREATE TABLE sp_acct (id BIGINT PRIMARY KEY, bal BIGINT CHECK (bal >= 0)) PARTITION BY RANGE (id)`)
+	w6PartRouteExec(t, db, `CREATE TABLE sp_acct_lo PARTITION OF sp_acct FOR VALUES FROM (0) TO (100)`)
+	w6PartRouteExec(t, db, `CREATE TABLE sp_acct_hi PARTITION OF sp_acct FOR VALUES FROM (100) TO (200)`)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	// First row targets sp_acct_lo (valid); second row targets sp_acct_hi (fails CHECK).
+	if _, err := tx.Exec(`INSERT INTO sp_acct VALUES (10, 50), (150, -1)`); !errors.Is(err, tdbsql.ErrCheckViolation) {
+		_ = tx.Rollback()
+		t.Fatalf("multi-child tx INSERT err = %v, want ErrCheckViolation", err)
+	}
+	// Earlier child write into sp_acct_lo must have been rolled back by internal savepoint.
+	var stagedLo int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sp_acct_lo`).Scan(&stagedLo); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("query sp_acct_lo in tx: %v", err)
+	}
+	if stagedLo != 0 {
+		_ = tx.Rollback()
+		t.Fatalf("sp_acct_lo staged count = %d, want 0 after failed multi-child INSERT", stagedLo)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := w6PartRouteCount(t, db, `SELECT COUNT(*) FROM sp_acct`); got != 0 {
+		t.Fatalf("sp_acct count after commit = %d, want 0", got)
+	}
+
+	// 2. Partitioned table with no declared PK or _id preserves prepared _id in tx.
+	w6PartRouteExec(t, db, `CREATE TABLE logs (k BIGINT, msg TEXT) PARTITION BY RANGE (k)`)
+	w6PartRouteExec(t, db, `CREATE TABLE logs_lo PARTITION OF logs FOR VALUES FROM (0) TO (100)`)
+
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin 2: %v", err)
+	}
+	var retExplicitID string
+	if err := tx2.QueryRow(`INSERT INTO logs (_id, k, msg) VALUES ('custom-id-1', 10, 'explicit') RETURNING _id`).Scan(&retExplicitID); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx explicit _id INSERT RETURNING: %v", err)
+	}
+	if retExplicitID != "custom-id-1" {
+		_ = tx2.Rollback()
+		t.Fatalf("explicit RETURNING _id = %q, want custom-id-1", retExplicitID)
+	}
+	var retAutoID string
+	if err := tx2.QueryRow(`INSERT INTO logs (k, msg) VALUES (20, 'auto') RETURNING _id`).Scan(&retAutoID); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx auto _id INSERT RETURNING: %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("Commit 2: %v", err)
+	}
+
+	var storedExplicitID, storedAutoID string
+	if err := db.QueryRow(`SELECT _id FROM logs_lo WHERE k = 10`).Scan(&storedExplicitID); err != nil {
+		t.Fatalf("select explicit _id: %v", err)
+	}
+	if storedExplicitID != "custom-id-1" {
+		t.Fatalf("stored explicit _id = %q, want custom-id-1", storedExplicitID)
+	}
+	if err := db.QueryRow(`SELECT _id FROM logs_lo WHERE k = 20`).Scan(&storedAutoID); err != nil {
+		t.Fatalf("select auto _id: %v", err)
+	}
+	if storedAutoID != retAutoID {
+		t.Fatalf("stored auto _id = %q != RETURNING _id %q", storedAutoID, retAutoID)
+	}
+}
