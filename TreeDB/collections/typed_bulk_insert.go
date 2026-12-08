@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"unicode/utf8"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
 const (
@@ -75,10 +77,14 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 	if c.RLSEnabled() {
 		return nil, CollectionInsertStats{}, ErrRLSMissingPrincipal
 	}
-	if c == nil || c.db == nil {
+	if c == nil || (c.db == nil && c.nativeJSON == nil) {
 		return nil, CollectionInsertStats{}, errCollectionNil
 	}
-	if err := c.ensureWriteDomainOpen(); err != nil {
+	if c.nativeJSON != nil {
+		if c.manager != nil && c.manager.isClosing() {
+			return nil, CollectionInsertStats{}, backenddb.ErrClosed
+		}
+	} else if err := c.ensureWriteDomainOpen(); err != nil {
 		return nil, CollectionInsertStats{}, err
 	}
 	if retained != nil && len(retained) != len(ids) {

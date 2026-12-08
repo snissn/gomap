@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
@@ -545,5 +546,127 @@ func TestBulkInsertTypedBatch_ChunkPlanningRespectsLargeRetainedPayload(t *testi
 	}
 	if doc.ID != string(ids[n-1]) || len(doc.Blob) != len(largeBlob) {
 		t.Fatalf("reopened doc mismatch: id=%q blobLen=%d want %d", doc.ID, len(doc.Blob), len(largeBlob))
+	}
+}
+
+func TestBulkInsertFloat32Vectors_NativeCollectionHandle(t *testing.T) {
+	const (
+		dims = 8
+		n    = 20
+	)
+	dir := t.TempDir()
+	owner, err := treedb.Open(nativeTypedGroupOptions(dir))
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+
+	meta := typedBulkVectorCollectionMeta("native_vecs", dims, VectorIndexDefinition{})
+	meta.VectorIndexes = nil
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("native_vecs")
+	if err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.nativeJSON == nil || col.db != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("expected native collection handle (nativeJSON!=nil, db==nil), got nativeJSON=%v db=%v", col.nativeJSON != nil, col.db != nil)
+	}
+
+	ids, flat := makeDeterministicUnitVectorsFlat(n, dims)
+	// First half via BulkInsertFloat32Vectors (auto-generated retained JSON).
+	out1, stats1, err := col.BulkInsertFloat32Vectors(ids[:10], "embedding", flat[:10*dims], dims, TypedBulkInsertOptions{
+		BatchSize: 4,
+	})
+	if err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("BulkInsertFloat32Vectors on native handle: %v", err)
+	}
+	if len(out1) != 10 || stats1.Documents != 10 {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("out1=%d stats1.Documents=%d want 10", len(out1), stats1.Documents)
+	}
+
+	// Second half via BulkInsertTypedBatch with explicit retained JSON.
+	retained2 := make([][]byte, 10)
+	for i, id := range ids[10:] {
+		retained2[i] = []byte(fmt.Sprintf(`{"id":%q,"batch":2}`, id))
+	}
+	out2, stats2, err := col.BulkInsertTypedBatch(ids[10:], retained2, []TypedColumnBatch{{
+		Name:               "embedding",
+		Float32VectorsFlat: flat[10*dims:],
+	}}, TypedBulkInsertOptions{
+		BatchSize: 4,
+	})
+	if err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("BulkInsertTypedBatch on native handle: %v", err)
+	}
+	if len(out2) != 10 || stats2.Documents != 10 {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("out2=%d stats2.Documents=%d want 10", len(out2), stats2.Documents)
+	}
+
+	if err := mgr.Close(); err != nil {
+		_ = owner.Close()
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatalf("owner.Close: %v", err)
+	}
+
+	// Reopen and verify all documents persisted across close+reopen.
+	owner2, err := treedb.Open(nativeTypedGroupOptions(dir))
+	if err != nil {
+		t.Fatalf("reopen treedb.Open: %v", err)
+	}
+	defer func() { _ = owner2.Close() }()
+	backend2, err := owner2.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("reopen NativeSemanticBackend: %v", err)
+	}
+	mgr2 := NewCollectionManager(backend2)
+	defer func() { _ = mgr2.Close() }()
+	col2, err := mgr2.OpenCollection("native_vecs")
+	if err != nil {
+		t.Fatalf("reopen OpenCollection: %v", err)
+	}
+	for _, idx := range []int{0, 5, 9, 10, 15, n - 1} {
+		raw, err := col2.Get(ids[idx])
+		if err != nil {
+			t.Fatalf("reopen Get(%q): %v", ids[idx], err)
+		}
+		var doc struct {
+			ID        string    `json:"id"`
+			Embedding []float32 `json:"embedding"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("reopen Unmarshal(%q): %v", ids[idx], err)
+		}
+		if doc.ID != string(ids[idx]) || len(doc.Embedding) != dims {
+			t.Fatalf("reopen doc[%d] id=%q dims=%d want id=%q dims=%d", idx, doc.ID, len(doc.Embedding), ids[idx], dims)
+		}
+		want := flat[idx*dims : (idx+1)*dims]
+		for d := 0; d < dims; d++ {
+			if math.Abs(float64(doc.Embedding[d]-want[d])) > 1e-5 {
+				t.Fatalf("reopen doc[%d].Embedding[%d]=%v want %v", idx, d, doc.Embedding[d], want[d])
+			}
+		}
 	}
 }
