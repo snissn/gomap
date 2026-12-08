@@ -1259,6 +1259,9 @@ func appendGoawayBody(dst []byte, lastAcceptedRequestID uint64) ([]byte, error) 
 func (s *Server) writeError(w io.Writer, request iwire.Header, err error) error {
 	code := errorCodeFor(err)
 	logDebug("writeError: code=%d err=%v", code, err)
+	if code == iwire.ErrDurabilityUnavailable && (isRecoveryRequiredError(err) || !hasProtocolErrorReason(err)) {
+		log.Printf("nativewire durability_unavailable request_id=%d stream_id=%d err_type=%T err=%v", request.RequestID, request.StreamID, err, err)
+	}
 	if debugLoggingEnabled() {
 		var ambiguous *collections.CommitAmbiguousError
 		if errors.As(err, &ambiguous) && ambiguous != nil {
