@@ -36,6 +36,23 @@ func (s *Server) tryExecuteTemplateV1Find(
 		return findResultSet{}, false, nil
 	}
 	plan = finalizeFindPlan(plan)
+	// Yield to executeFindWithView whenever an index or direct _id lookup can
+	// satisfy the query (single-field, compound, or $or index union).
+	if findPlanHasDirectCandidate(meta, plan.predicates) {
+		return findResultSet{}, false, nil
+	}
+	if len(plan.orBranches) > 0 && len(meta.Indexes) > 0 {
+		allBranchesIndexed := true
+		for _, br := range plan.orBranches {
+			if !findPlanHasDirectCandidate(meta, br) {
+				allBranchesIndexed = false
+				break
+			}
+		}
+		if allBranchesIndexed {
+			return findResultSet{}, false, nil
+		}
+	}
 	if !canEvalExtJSONPlan(plan) {
 		return findResultSet{}, false, nil
 	}
