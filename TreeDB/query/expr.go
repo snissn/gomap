@@ -305,6 +305,18 @@ const (
 	fnRegexpInstr
 	fnJsonbSet
 	fnJsonbInsert
+	fnBoolEq
+	fnBoolNe
+	fnBoolLt
+	fnBoolGt
+	fnBoolLe
+	fnBoolGe
+	fnBoolContext
+	fnGCD
+	fnLCM
+	fnQuoteLiteral
+	fnQuoteNullable
+	fnQuoteIdent
 	fnFromUnixTimestamp64Micro
 	fnToUnixTimestamp
 	fnToHour
@@ -556,6 +568,30 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJsonbSet, true
 	case "JSONB_INSERT":
 		return fnJsonbInsert, true
+	case "BOOLEQ":
+		return fnBoolEq, true
+	case "BOOLNE":
+		return fnBoolNe, true
+	case "BOOLLT":
+		return fnBoolLt, true
+	case "BOOLGT":
+		return fnBoolGt, true
+	case "BOOLLE":
+		return fnBoolLe, true
+	case "BOOLGE":
+		return fnBoolGe, true
+	case "__PG_BOOL_CTX":
+		return fnBoolContext, true
+	case "GCD":
+		return fnGCD, true
+	case "LCM":
+		return fnLCM, true
+	case "QUOTE_LITERAL":
+		return fnQuoteLiteral, true
+	case "QUOTE_NULLABLE":
+		return fnQuoteNullable, true
+	case "QUOTE_IDENT":
+		return fnQuoteIdent, true
 	case "FROMUNIXTIMESTAMP64MICRO", "FROM_UNIX_TIMESTAMP64_MICRO":
 		return fnFromUnixTimestamp64Micro, true
 	case "TOUNIXTIMESTAMP", "TO_UNIX_TIMESTAMP":
@@ -2681,7 +2717,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		return ce.evalPGSessionFunc(tuple, meta, arena, semantics)
 
 	case fnPgInputIsValid, fnFormat, fnWidthBucket, fnToChar, fnToDate, fnToTimestamp,
-		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert:
+		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert,
+		fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe, fnBoolContext,
+		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 
 	case fnFromUnixTimestamp64Micro:
@@ -4098,20 +4136,34 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	}
 	switch base {
 	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT":
+		bitSize := 64
+		typeName := "bigint"
+		switch base {
+		case "INT2", "SMALLINT":
+			bitSize = 16
+			typeName = "smallint"
+		case "INT", "INT4", "INTEGER":
+			bitSize = 32
+			typeName = "integer"
+		}
 		var n int64
 		switch v.Kind {
 		case KindInt64:
 			n = v.I64
 		case KindUint64:
 			if v.U64 > math.MaxInt64 {
-				return Value{}, fmt.Errorf("value %d out of range for type integer", v.U64)
+				return Value{}, fmt.Errorf("%s out of range", typeName)
 			}
 			n = int64(v.U64)
 		case KindFloat64:
-			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) || v.F64 < float64(math.MinInt64) || v.F64 >= 9223372036854775808.0 {
-				return Value{}, fmt.Errorf("value %v out of range for type integer", v.F64)
+			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+				return Value{}, fmt.Errorf("%s out of range", typeName)
 			}
-			n = int64(v.F64)
+			r := math.RoundToEven(v.F64)
+			if r < float64(math.MinInt64) || r >= 9223372036854775808.0 {
+				return Value{}, fmt.Errorf("%s out of range", typeName)
+			}
+			n = int64(r)
 		case KindBool:
 			if v.Bool {
 				n = 1
@@ -4120,9 +4172,12 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			}
 		case KindString:
 			s := strings.TrimSpace(v.AsStringUnsafe())
-			parsed, err := strconv.ParseInt(s, 10, 64)
-			if err != nil {
-				return Value{}, fmt.Errorf("invalid input syntax for type integer: %q", v.AsString())
+			parsed, rangeErr, ok := pgParsePGInt(s, bitSize)
+			if !ok {
+				if rangeErr {
+					return Value{}, fmt.Errorf("value %q is out of range for type %s", v.AsString(), typeName)
+				}
+				return Value{}, fmt.Errorf("invalid input syntax for type %s: %q", typeName, v.AsString())
 			}
 			n = parsed
 		default:
@@ -4131,11 +4186,11 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		switch base {
 		case "INT2", "SMALLINT":
 			if n < math.MinInt16 || n > math.MaxInt16 {
-				return Value{}, fmt.Errorf("smallint out of range: %d", n)
+				return Value{}, fmt.Errorf("smallint out of range")
 			}
 		case "INT", "INT4", "INTEGER":
 			if n < math.MinInt32 || n > math.MaxInt32 {
-				return Value{}, fmt.Errorf("integer out of range: %d", n)
+				return Value{}, fmt.Errorf("integer out of range")
 			}
 		}
 		return Int64Value(n), nil
@@ -4288,14 +4343,11 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		case KindFloat64:
 			return BoolValue(v.F64 != 0 && !math.IsNaN(v.F64)), nil
 		case KindString:
-			switch strings.ToLower(strings.TrimSpace(v.AsStringUnsafe())) {
-			case "t", "true", "y", "yes", "on", "1":
-				return BoolValue(true), nil
-			case "f", "false", "n", "no", "off", "0":
-				return BoolValue(false), nil
-			default:
+			b, ok := ParsePGBool(v.AsStringUnsafe())
+			if !ok {
 				return Value{}, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
 			}
+			return BoolValue(b), nil
 		default:
 			return BoolValue(false), nil
 		}

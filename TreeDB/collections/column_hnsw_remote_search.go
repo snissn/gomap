@@ -110,6 +110,13 @@ type remoteHNSWPackHandle struct {
 	sq4Mu    sync.Mutex
 	sq4Cache map[remoteHNSWSQ4CacheKey]*remoteHNSWSQ4CacheEntry
 
+	// Optional bulk-loaded Layer-0 adjacency slice (populated when
+	// adjNeighborSecs[0].Length <= remoteHNSWBulkLayer0MaxBytes during
+	// quantized search so traversal executes with 0 graph S3 GETs).
+	layer0BulkMu        sync.Mutex
+	layer0BulkEntry     *remoteHNSWLayer0BulkEntry
+	layer0BulkNeighbors atomic.Pointer[[]uint32]
+
 	// Lazily loaded RowRef mapping for sound columnar DeclaredScalarFilter alignment.
 	rowRefMu sync.Mutex
 	rowRef   remoteHNSWRowRefMapping
@@ -348,17 +355,18 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 
 	var (
 		hasDeclaredFilter  bool
-		declaredSpec       remoteHNSWDeclaredFilterSpec
+		declaredSpecs      []remoteHNSWDeclaredFilterSpec
 		declaredTypedParts []remoteTypedColumnPartInfo
+		declaredSingleGen  bool
 	)
 	if opts.DeclaredScalarFilter != nil {
 		var filterOK bool
-		declaredSpec, filterOK = extractRemoteDeclaredScalarEqualityFilter(opts.DeclaredScalarFilter, resolved.catalog)
+		declaredSpecs, filterOK = extractRemoteDeclaredScalarFilter(opts.DeclaredScalarFilter, resolved.catalog)
 		if !filterOK {
 			return resp, false, nil
 		}
 		var partsOK bool
-		declaredTypedParts, partsOK = findRemoteTypedColumnParts(resolved.records, graph, c.db.ColumnAssetRootDir())
+		declaredTypedParts, declaredSingleGen, partsOK = findRemoteTypedColumnParts(resolved.records, graph, c.db.ColumnAssetRootDir())
 		if !partsOK {
 			return resp, false, nil
 		}
@@ -422,11 +430,12 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		declaredBitset        []uint64
 		declaredEligibleCount int
 	)
-	if queryMode.quantized() && hasDeclaredFilter {
+	if queryMode.quantized() {
 		var (
 			sq4Eligible    bool
 			sq4Err         error
-			filterEligible bool
+			layer0Err      error
+			filterEligible = true
 			filterErr      error
 			preloadWG      sync.WaitGroup
 		)
@@ -437,8 +446,15 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		}()
 		go func() {
 			defer preloadWG.Done()
-			declaredBitset, declaredEligibleCount, filterEligible, filterErr = handle.resolveRemoteDeclaredScalarFilter(ctx, reader, declaredSpec, declaredTypedParts)
+			_, layer0Err = handle.ensureLayer0AdjacencyBulkLoaded(ctx, path)
 		}()
+		if hasDeclaredFilter {
+			preloadWG.Add(1)
+			go func() {
+				defer preloadWG.Done()
+				declaredBitset, declaredEligibleCount, filterEligible, filterErr = handle.resolveRemoteDeclaredScalarFilters(ctx, reader, declaredSpecs, declaredTypedParts, declaredSingleGen)
+			}()
+		}
 		preloadWG.Wait()
 		if !sq4Eligible || !filterEligible {
 			return VectorIndexSearchResponse{}, false, nil
@@ -446,29 +462,20 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		if sq4Err != nil {
 			return resp, true, sq4Err
 		}
+		if layer0Err != nil {
+			return resp, true, layer0Err
+		}
 		if filterErr != nil {
 			return resp, true, filterErr
 		}
-	} else {
-		if queryMode.quantized() {
-			var sq4Eligible bool
-			sq4Asset, sq4Eligible, err = handle.getOrLoadRemoteSQ4Asset(ctx, sq4Path, def, graph, sq4Def, sq4Set)
-			if !sq4Eligible {
-				return VectorIndexSearchResponse{}, false, nil
-			}
-			if err != nil {
-				return resp, true, err
-			}
+	} else if hasDeclaredFilter {
+		var filterEligible bool
+		declaredBitset, declaredEligibleCount, filterEligible, err = handle.resolveRemoteDeclaredScalarFilters(ctx, reader, declaredSpecs, declaredTypedParts, declaredSingleGen)
+		if !filterEligible {
+			return VectorIndexSearchResponse{}, false, nil
 		}
-		if hasDeclaredFilter {
-			var filterEligible bool
-			declaredBitset, declaredEligibleCount, filterEligible, err = handle.resolveRemoteDeclaredScalarFilter(ctx, reader, declaredSpec, declaredTypedParts)
-			if !filterEligible {
-				return VectorIndexSearchResponse{}, false, nil
-			}
-			if err != nil {
-				return resp, true, err
-			}
+		if err != nil {
+			return resp, true, err
 		}
 	}
 
@@ -1276,6 +1283,25 @@ func (h *remoteHNSWPackHandle) fetchUpperLayerNeighbors(ctx context.Context, rea
 func (h *remoteHNSWPackHandle) fetchLayer0Neighbors(ctx context.Context, reader io.ReaderAt, ords []uint32) ([][]uint32, error) {
 	out := make([][]uint32, len(ords))
 	if len(ords) == 0 {
+		return out, nil
+	}
+
+	if bulkPtr := h.layer0BulkNeighbors.Load(); bulkPtr != nil {
+		bulk := *bulkPtr
+		for i, ord := range ords {
+			if int(ord) >= h.header.Rows {
+				return nil, fmt.Errorf("collections: remote hnsw layer-0 ordinal=%d outside rows=%d", ord, h.header.Rows)
+			}
+			start := h.layer0Offsets[ord]
+			end := h.layer0Offsets[ord+1]
+			if start == end {
+				continue
+			}
+			if end > uint64(len(bulk)) || start > end {
+				return nil, fmt.Errorf("collections: remote hnsw layer-0 offsets [%d,%d) exceed bulk len=%d", start, end, len(bulk))
+			}
+			out[i] = bulk[start:end]
+		}
 		return out, nil
 	}
 

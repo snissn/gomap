@@ -3352,7 +3352,10 @@ unnormalized for `InnerProduct` and `L2`); declared `fp8_e4m3` v1 score planes
 for `Cosine`, raw unnormalized for `InnerProduct` and `L2`); declared `sq4` v1
 score planes use `packed_uint4_vector` over `raw_packed_uint4_vector` (plus
 `float32` / `raw_float32` per-vector `sq4_min` and `sq4_scale` side columns for
-asymmetric `[min, max]` reconstruction `min + scale * q`, `q in [0..15]`) with asset IDs
+FWHT-rotated asymmetric `[min, max]` reconstruction `min + scale * q`,
+`q in [0..15]`, using exact-dimension 2-round orthogonal rotation
+`dc_preserving_perm_fwht2_exact_v1`, seed `0x7371346677687401`, config-hashed in column
+paths and `CodecDescriptor`) with asset IDs
 `quantized/<name>/sq4/codes` (8× smaller codes than FP32, unit-normalized for
 `Cosine`, raw unnormalized for `InnerProduct` and `L2`). The vector-index-state checksum
 includes the control record, but the record's base checksum excludes
@@ -4232,7 +4235,10 @@ ids `quantized/<name>/fp8_e4m3/codes` with `byte_vector` / `raw_fixed_bytes`
 plus a per-vector `fp8_scale` (`float32` / `raw_float32`) side column, and
 `sq4` v1 assets use asset ids `quantized/<name>/sq4/codes` with
 `packed_uint4_vector` / `raw_packed_uint4_vector` plus per-vector `sq4_min` and
-`sq4_scale` (`float32` / `raw_float32`) side columns. Query modes that select quantized assets fail closed
+`sq4_scale` (`float32` / `raw_float32`) side columns storing FWHT-rotated
+(`dc_preserving_perm_fwht2_exact_v1`) asymmetric 4-bit codes with the rotation config
+hash embedded in the typed-column schema identity so unrotated/mismatched assets
+fail closed. Query modes that select quantized assets fail closed
 when matching state is absent or stale. Old
 adjacency-source refs are `#1989-quarantined` compatibility. Current graph
 manifests may still contain row graph refs and legacy layer-source trailer refs

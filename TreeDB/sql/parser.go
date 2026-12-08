@@ -831,6 +831,10 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		wantMin, wantMax = 1, 1
 	case "PG_INPUT_ERROR_INFO":
 		wantMin, wantMax = 2, 2
+	case "STRING_TO_TABLE", "REGEXP_SPLIT_TO_TABLE":
+		wantMin, wantMax = 2, 3
+	case "JSON_TO_RECORD", "JSONB_TO_RECORD", "JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
+		wantMin, wantMax = 1, 1
 	default:
 		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tableName)
 	}
@@ -858,7 +862,7 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		return nil, fmt.Errorf("%w: %s requires %d to %d arguments, got %d", ErrSyntax, strings.ToLower(upper), wantMin, wantMax, len(args))
 	}
 	tf := &TableFunc{Name: upper, Args: args}
-	if upper == "UNNEST" && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
+	if (upper == "UNNEST" || isW6OrdinalityTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
 		p.advance()
 		p.advance()
 		tf.WithOrdinality = true
@@ -978,14 +982,21 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 			j.Alias = bareTableQualifier(table)
 		}
 	}
-	if p.cur.Kind == TokAs {
+	if j.TableFunc != nil {
+		a, cols, err := p.parseTableFuncAliasAndCols(j.TableFunc)
+		if err != nil {
+			return nil, err
+		}
+		j.Alias = a
+		j.ColumnAliases = cols
+	} else if p.cur.Kind == TokAs {
 		p.advance()
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
 		j.Alias = a
-		if j.TableFunc != nil || j.Subquery != nil {
+		if j.Subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, err
@@ -998,7 +1009,7 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 			return nil, err
 		}
 		j.Alias = a
-		if j.TableFunc != nil || j.Subquery != nil {
+		if j.Subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, err
@@ -1112,6 +1123,13 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		}
 		if joinGroup {
 			// A parenthesized join group cannot take an alias.
+		} else if stmt.From.TableFunc != nil {
+			a, cols, err := p.parseTableFuncAliasAndCols(stmt.From.TableFunc)
+			if err != nil {
+				return nil, err
+			}
+			stmt.From.Alias = a
+			stmt.From.ColumnAliases = cols
 		} else if p.cur.Kind == TokAs {
 			p.advance()
 			alias, err := p.expectIdent()
@@ -1119,7 +1137,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
-			if stmt.From.TableFunc != nil || stmt.From.Subquery != nil {
+			if stmt.From.Subquery != nil {
 				cols, err := p.parseOptionalColumnAliases()
 				if err != nil {
 					return nil, err
@@ -1132,7 +1150,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
-			if stmt.From.TableFunc != nil || stmt.From.Subquery != nil {
+			if stmt.From.Subquery != nil {
 				cols, err := p.parseOptionalColumnAliases()
 				if err != nil {
 					return nil, err
@@ -1382,7 +1400,7 @@ func (p *parser) parseLimitOffsetClauses() (limit Expr, offset Expr, err error) 
 				return nil, nil, fmt.Errorf("%w: duplicate LIMIT clause at offset %d", ErrSyntax, p.cur.Pos)
 			}
 			p.advance()
-			e, err := p.parsePrimary()
+			e, err := p.parsePostfixCast()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1392,7 +1410,7 @@ func (p *parser) parseLimitOffsetClauses() (limit Expr, offset Expr, err error) 
 				return nil, nil, fmt.Errorf("%w: duplicate OFFSET clause at offset %d", ErrSyntax, p.cur.Pos)
 			}
 			p.advance()
-			e, err := p.parsePrimary()
+			e, err := p.parsePostfixCast()
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1547,34 +1565,53 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	}
 
 	lateral := p.acceptLateral()
-	if p.cur.Kind == TokLParen {
-		return nil, fmt.Errorf("%w: subqueries in JOIN are not supported", ErrUnsupportedSQL)
-	}
-	table, err := p.parseTableName()
-	if err != nil {
-		return nil, err
-	}
+	var table string
+	var subquery *SelectStmt
 	var tableFunc *TableFunc
 	var alias string
 	var colAliases []string
 	if p.cur.Kind == TokLParen {
-		tf, err := p.parseTableFuncArgs(table)
+		if p.parenFromIsJoinGroup() {
+			return nil, fmt.Errorf("%w: parenthesized join groups on the right-hand side of JOIN are not supported", ErrUnsupportedSQL)
+		}
+		p.advance()
+		sub, err := p.parseParenDerivedSource()
 		if err != nil {
 			return nil, err
 		}
-		tableFunc = tf
-		table = ""
+		subquery = sub
 	} else {
-		alias = bareTableQualifier(table)
+		var err error
+		table, err = p.parseTableName()
+		if err != nil {
+			return nil, err
+		}
+		if p.cur.Kind == TokLParen {
+			tf, err := p.parseTableFuncArgs(table)
+			if err != nil {
+				return nil, err
+			}
+			tableFunc = tf
+			table = ""
+		} else {
+			alias = bareTableQualifier(table)
+		}
 	}
-	if p.cur.Kind == TokAs {
+	if tableFunc != nil {
+		a, cols, err := p.parseTableFuncAliasAndCols(tableFunc)
+		if err != nil {
+			return nil, err
+		}
+		alias = a
+		colAliases = cols
+	} else if p.cur.Kind == TokAs {
 		p.advance()
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
 		alias = a
-		if tableFunc != nil {
+		if subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, err
@@ -1587,13 +1624,16 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
-		if tableFunc != nil {
+		if subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, err
 			}
 			colAliases = cols
 		}
+	}
+	if subquery != nil && alias == "" {
+		return nil, fmt.Errorf("%w: subquery in FROM must have an alias", ErrSyntax)
 	}
 
 	if _, err := p.expect(TokOn); err != nil {
@@ -1608,6 +1648,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		IsRight:       isRight,
 		IsFull:        isFull,
 		Table:         table,
+		Subquery:      subquery,
 		TableFunc:     tableFunc,
 		Alias:         alias,
 		ColumnAliases: colAliases,
@@ -1901,6 +1942,13 @@ func (p *parser) parseDMLTableSourceList() (*TableRef, []*JoinClause, error) {
 	}
 	if joinGroup {
 		// A parenthesized join group cannot take an alias.
+	} else if sel.From.TableFunc != nil {
+		a, cols, err := p.parseTableFuncAliasAndCols(sel.From.TableFunc)
+		if err != nil {
+			return nil, nil, err
+		}
+		sel.From.Alias = a
+		sel.From.ColumnAliases = cols
 	} else if p.cur.Kind == TokAs {
 		p.advance()
 		alias, err := p.expectIdent()
@@ -1908,7 +1956,7 @@ func (p *parser) parseDMLTableSourceList() (*TableRef, []*JoinClause, error) {
 			return nil, nil, err
 		}
 		sel.From.Alias = alias
-		if sel.From.TableFunc != nil || sel.From.Subquery != nil {
+		if sel.From.Subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, nil, err
@@ -1921,7 +1969,7 @@ func (p *parser) parseDMLTableSourceList() (*TableRef, []*JoinClause, error) {
 			return nil, nil, err
 		}
 		sel.From.Alias = alias
-		if sel.From.TableFunc != nil || sel.From.Subquery != nil {
+		if sel.From.Subquery != nil {
 			cols, err := p.parseOptionalColumnAliases()
 			if err != nil {
 				return nil, nil, err
@@ -2282,6 +2330,24 @@ func (p *parser) parseComparison() (Expr, error) {
 				op = query.OpIsNotDistinctFrom
 			}
 			return &BinaryExpr{Op: op, Left: left, Right: right}, nil
+		}
+		if p.cur.Kind == TokTrue || p.cur.Kind == TokFalse {
+			want := p.cur.Kind == TokTrue
+			p.advance()
+			op := query.OpIsNotDistinctFrom
+			if negated {
+				op = query.OpIsDistinctFrom
+			}
+			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
+			return &BinaryExpr{Op: op, Left: coerced, Right: &LiteralExpr{Val: query.BoolValue(want)}}, nil
+		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Raw, "UNKNOWN") {
+			p.advance()
+			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
+			if negated {
+				return &UnaryExpr{Op: query.OpIsNotNull, Child: coerced}, nil
+			}
+			return &UnaryExpr{Op: query.OpIsNull, Child: coerced}, nil
 		}
 		if _, err := p.expect(TokNull); err != nil {
 			return nil, err
@@ -2693,7 +2759,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if p.peekToken().Kind == TokLParen {
 			return p.parseExists(false)
 		}
-		return p.parseIdentPath()
+		id, err := p.parseIdentPath()
+		if err != nil {
+			return nil, err
+		}
+		if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
+			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+		}
+		return id, nil
 
 	case TokLParen:
 		p.advance()
@@ -2749,7 +2822,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 				return &FuncExpr{Name: name}, nil
 			}
 		}
-		return p.parseIdentPath()
+		id, err := p.parseIdentPath()
+		if err != nil {
+			return nil, err
+		}
+		if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
+			return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+		}
+		return id, nil
 
 	case TokLeft, TokRight:
 		if p.peekToken().Kind == TokLParen {
@@ -2762,7 +2842,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 			if p.peekToken().Kind == TokLParen {
 				return p.parseFuncCall()
 			}
-			return p.parseIdentPath()
+			id, err := p.parseIdentPath()
+			if err != nil {
+				return nil, err
+			}
+			if len(id.Parts) == 2 && p.cur.Kind == TokLParen && (strings.EqualFold(id.Parts[0], "pg_catalog") || strings.EqualFold(id.Parts[0], "public")) {
+				return p.parseFuncCallWithName(strings.ToUpper(id.Parts[1]))
+			}
+			return id, nil
 		}
 		return nil, fmt.Errorf("%w: unexpected token %q in expression at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
@@ -2829,6 +2916,10 @@ func (p *parser) parseIdentPath() (*IdentExpr, error) {
 func (p *parser) parseFuncCall() (Expr, error) {
 	name := strings.ToUpper(p.cur.Raw)
 	p.advance()
+	return p.parseFuncCallWithName(name)
+}
+
+func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
 	}
@@ -5046,7 +5137,7 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 // appendOnJoin attaches an ON-based join; later joins chain left-associatively
 // through ExtraJoins, which execMemJoin applies to the accumulated source.
 func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
-	if j.IsRight || j.IsFull || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil {
+	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil {
 		stmt.HasExtended = true
 	}
 	if stmt.Join == nil {
@@ -5124,17 +5215,16 @@ func (p *parser) parseGroupPrimary(ref *TableRef) error {
 		ref.Name = name
 		ref.Alias = bareTableQualifier(name)
 	}
-	if p.cur.Kind == TokAs || p.isBareAlias() {
+	if isFunc {
+		if ref.Alias, ref.ColumnAliases, err = p.parseTableFuncAliasAndCols(ref.TableFunc); err != nil {
+			return err
+		}
+	} else if p.cur.Kind == TokAs || p.isBareAlias() {
 		if p.cur.Kind == TokAs {
 			p.advance()
 		}
 		if ref.Alias, err = p.expectIdent(); err != nil {
 			return err
-		}
-		if isFunc {
-			if ref.ColumnAliases, err = p.parseOptionalColumnAliases(); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
