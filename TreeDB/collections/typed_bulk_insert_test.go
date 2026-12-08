@@ -670,3 +670,49 @@ func TestBulkInsertFloat32Vectors_NativeCollectionHandle(t *testing.T) {
 		}
 	}
 }
+
+func TestFlatVectorCarrierAdmissionAccounting(t *testing.T) {
+	const (
+		dims = 8
+		n    = 4
+	)
+	ids, flat := makeDeterministicUnitVectorsFlat(n, dims)
+	retained := make([][]byte, n)
+	sliced := make([][]float32, n)
+	for i, id := range ids {
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q}`, id))
+		sliced[i] = flat[i*dims : (i+1)*dims]
+	}
+	slicedCols := []TypedColumnBatch{{Name: "embedding", Float32Vectors: sliced}}
+	flatCols := []TypedColumnBatch{{Name: "embedding", Float32VectorsFlat: flat}}
+
+	// 1. sourceImportInputBoundsV2 accepts small flat batch and rejects oversized flat batch.
+	if err := sourceImportInputBoundsV2(ids, retained, flatCols); err != nil {
+		t.Fatalf("sourceImportInputBoundsV2 small flat batch: %v", err)
+	}
+	oversized := make([]float32, MaxVectorPartitionSourceImportInputBytesV2/4+1)
+	if err := sourceImportInputBoundsV2(ids[:1], retained[:1], []TypedColumnBatch{{Name: "embedding", Float32VectorsFlat: oversized}}); err == nil {
+		t.Fatal("sourceImportInputBoundsV2 accepted oversized Float32VectorsFlat beyond cap")
+	}
+
+	// 2. nativeSourceImportCapacityV2 charges identical owned/work bytes for flat vs sliced.
+	var chunk VectorPartitionSourceImportChunkV2
+	ownedSliced, workSliced, err := nativeSourceImportCapacityV2(chunk, ids, retained, slicedCols)
+	if err != nil {
+		t.Fatalf("nativeSourceImportCapacityV2 sliced: %v", err)
+	}
+	ownedFlat, workFlat, err := nativeSourceImportCapacityV2(chunk, ids, retained, flatCols)
+	if err != nil {
+		t.Fatalf("nativeSourceImportCapacityV2 flat: %v", err)
+	}
+	if ownedFlat != ownedSliced || workFlat != workSliced {
+		t.Fatalf("nativeSourceImportCapacityV2 mismatch: flat=(%d,%d) sliced=(%d,%d)", ownedFlat, workFlat, ownedSliced, workSliced)
+	}
+
+	// 3. typedUpsertGroupInputBytes charges identical bytes for flat vs sliced.
+	bytesSliced := typedUpsertGroupInputBytes(ids, retained, slicedCols)
+	bytesFlat := typedUpsertGroupInputBytes(ids, retained, flatCols)
+	if bytesFlat != bytesSliced || bytesFlat <= 0 {
+		t.Fatalf("typedUpsertGroupInputBytes mismatch: flat=%d sliced=%d", bytesFlat, bytesSliced)
+	}
+}

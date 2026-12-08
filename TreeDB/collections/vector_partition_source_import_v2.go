@@ -691,6 +691,11 @@ func sourceImportInputBoundsV2(ids, retained [][]byte, columns []TypedColumnBatc
 				return errors.New("collections: source import input bytes cap")
 			}
 		}
+		if len(column.Float32VectorsFlat) > 0 {
+			if len(column.Float32VectorsFlat) > remaining/4 || !take(len(column.Float32VectorsFlat)*4) {
+				return errors.New("collections: source import input bytes cap")
+			}
+		}
 	}
 	return nil
 }
