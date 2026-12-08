@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
 	"strings"
@@ -544,17 +545,31 @@ func TestDomainDDLW7_ReviewRegressions(t *testing.T) {
 		t.Fatalf("r_date cast = %q, want 2025-01-15*", got)
 	}
 
-	// 5. search_path resolution for CREATE DOMAIN, ALTER TYPE, DROP DOMAIN.
+	// 5. search_path resolution for CREATE DOMAIN, ALTER TYPE, DROP DOMAIN (pinned session conn).
 	w7DomainMustExec(t, db, `CREATE SCHEMA s_dom`)
-	w7DomainMustExec(t, db, `SET search_path TO s_dom`)
-	w7DomainMustExec(t, db, `CREATE TYPE sp_enum AS ENUM ('a')`)
-	w7DomainMustExec(t, db, `ALTER TYPE sp_enum ADD VALUE 'b'`)
-	w7DomainMustExec(t, db, `CREATE DOMAIN sp_dom AS sp_enum NOT NULL`)
-	if got := w7DomainQueryString(t, db, `SELECT 'b'::s_dom.sp_dom`); got != "b" {
-		t.Fatalf("s_dom.sp_dom cast = %q, want b", got)
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
 	}
-	w7DomainMustExec(t, db, `DROP DOMAIN sp_dom`)
-	w7DomainMustExec(t, db, `SET search_path TO public`)
+	defer func() { _ = conn.Close() }()
+	for _, q := range []string{
+		`SET search_path TO s_dom`,
+		`CREATE TYPE sp_enum AS ENUM ('a')`,
+		`ALTER TYPE sp_enum ADD VALUE 'b'`,
+		`CREATE DOMAIN sp_dom AS sp_enum NOT NULL`,
+	} {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	var gotSP string
+	if err := conn.QueryRowContext(ctx, `SELECT 'b'::s_dom.sp_dom`).Scan(&gotSP); err != nil || gotSP != "b" {
+		t.Fatalf("s_dom.sp_dom cast = %q (err=%v), want b", gotSP, err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP DOMAIN sp_dom`); err != nil {
+		t.Fatalf("DROP DOMAIN sp_dom: %v", err)
+	}
 
 	// 6. Explicit column NOT NULL with domain DEFAULT allows omitting column in INSERT.
 	w7DomainMustExec(t, db, `CREATE DOMAIN r_def_tag AS TEXT DEFAULT 'anon' NOT NULL`)
