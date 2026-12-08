@@ -950,15 +950,26 @@ func (c *jpEvalCtx) evalPred(n *jpNode, cur jsonbNode) (jpTriBool, error) {
 				return jpUnknown, err
 			}
 		}
+		hasTrue := false
 		hasUnknown := false
 		for _, a := range lhs {
 			for _, b := range rhs {
-				if res := compareJSONBItems(a, b, n.op); res == jpTrue {
-					return jpTrue, nil
+				res := compareJSONBItems(a, b, n.op)
+				if res == jpTrue {
+					if !c.strict {
+						return jpTrue, nil
+					}
+					hasTrue = true
 				} else if res == jpUnknown {
+					if c.strict {
+						return jpUnknown, nil
+					}
 					hasUnknown = true
 				}
 			}
+		}
+		if hasTrue {
+			return jpTrue, nil
 		}
 		if hasUnknown {
 			return jpUnknown, nil
@@ -978,27 +989,23 @@ func jpBool(b bool) jpTriBool {
 
 func compareJSONBItems(a, b jsonbNode, op jpCmpOp) jpTriBool {
 	if a.kind == jsonbNull || b.kind == jsonbNull {
-		eq := a.kind == jsonbNull && b.kind == jsonbNull
-		if op == jpOpEq {
-			return jpBool(eq)
+		if a.kind == jsonbNull && b.kind == jsonbNull {
+			return evalCmpOrder(0, op)
 		}
-		if op == jpOpNeq {
-			return jpBool(!eq)
-		}
-		return jpUnknown
+		return jpBool(op == jpOpNeq)
 	}
 	if a.kind != b.kind {
 		return jpUnknown
 	}
 	switch a.kind {
 	case jsonbBool:
-		if op == jpOpEq {
-			return jpBool(a.bval == b.bval)
+		cmp := 0
+		if !a.bval && b.bval {
+			cmp = -1
+		} else if a.bval && !b.bval {
+			cmp = 1
 		}
-		if op == jpOpNeq {
-			return jpBool(a.bval != b.bval)
-		}
-		return jpUnknown
+		return evalCmpOrder(cmp, op)
 	case jsonbString:
 		return evalCmpOrder(strings.Compare(a.str, b.str), op)
 	case jsonbNumber:
@@ -1246,8 +1253,13 @@ func (ce *CompiledExpr) evalJsonbPathFunc(tuple []Value, meta RowMeta, arena *By
 			}
 			return Value{}, err
 		}
-		if len(res) == 1 && res[0].kind == jsonbBool {
-			return BoolValue(res[0].bval), nil
+		if len(res) == 1 {
+			if res[0].kind == jsonbBool {
+				return BoolValue(res[0].bval), nil
+			}
+			if res[0].kind == jsonbNull {
+				return NullValue(), nil
+			}
 		}
 		if silent || (!prog.strict && len(res) == 0) {
 			return NullValue(), nil
@@ -1258,6 +1270,9 @@ func (ce *CompiledExpr) evalJsonbPathFunc(tuple []Value, meta RowMeta, arena *By
 	res, err := ctx.evalNode(prog.root, target)
 	if err != nil {
 		if silent && isJSONPathSilentErr(err) {
+			if mode == jpModeQueryArray {
+				return serializeJSONBNode(jsonbNode{kind: jsonbArray}, arena, budget)
+			}
 			return NullValue(), nil
 		}
 		return Value{}, err

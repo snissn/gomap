@@ -357,4 +357,31 @@ func TestJSONPathW6_QueryFirstArrayAndTableFunc(t *testing.T) {
 			t.Fatalf("jsonb_path_query_array('{}', %q) = %+v, want %s", tc.pat, got, tc.want)
 		}
 	}
+
+	// Regression: strict sequence comparison UNKNOWN precedence, boolean ordering,
+	// null ordering, singleton JSON null in jsonb_path_match, and silent query_array.
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('[1,"x"]', 'strict $[*] == 1')`); got.Valid {
+		t.Fatalf("strict $[*] == 1 on [1,\"x\"] = %+v, want NULL", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('[1,"x"]', 'lax $[*] == 1')`); !got.Valid || !got.Bool {
+		t.Fatalf("lax $[*] == 1 on [1,\"x\"] = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{}', 'true > false')`); !got.Valid || !got.Bool {
+		t.Fatalf("true > false = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{}', 'false < true')`); !got.Valid || !got.Bool {
+		t.Fatalf("false < true = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{}', 'null <= null')`); !got.Valid || !got.Bool {
+		t.Fatalf("null <= null = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{}', '!(null < 1)')`); !got.Valid || !got.Bool {
+		t.Fatalf("!(null < 1) = %+v, want true", got)
+	}
+	if got := jsonpathW6QueryBool(t, db, `SELECT jsonb_path_match('{"flag":null}', '$.flag')`); got.Valid {
+		t.Fatalf("jsonb_path_match singleton JSON null = %+v, want NULL", got)
+	}
+	if got := jsonpathW6QueryString(t, db, `SELECT jsonb_path_query_array('{}', 'strict $.missing', '{}', true)`); !got.Valid || got.String != `[]` {
+		t.Fatalf("jsonb_path_query_array strict silent = %+v, want []", got)
+	}
 }
