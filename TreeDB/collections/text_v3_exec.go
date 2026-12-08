@@ -1330,25 +1330,25 @@ func (r *TextV3Reader) execPhraseDirect(plan *textV3Plan, onMatch func(docID uin
 			}
 		}
 	}
-	// Postings-first execution: fetch postings in parallel and intersect them
-	// before touching positions. If 0 candidate docs survive, return immediately
-	// with 0 position ReadAt calls.
+	// Postings-first streaming execution: fetch postings in parallel and drive
+	// rarest-first intersection via textV3PhraseIter, which lazy-loads positions
+	// via ReadPositionsBatch only on the first aligned candidate doc (0 position
+	// ReadAt calls when 0 candidates survive) and stops immediately when onMatch
+	// returns false without buffering all candidates.
 	postings, err := r.ReadPostingsBatch(plan.terms)
 	if err != nil {
 		return err
 	}
-	candDocs, candDocIndices, err := intersectTextV3PhrasePostings(postings)
-	if err != nil {
-		return err
+	it := newTextV3LazyPhraseIter(r, plan.terms, postings, plan.slop)
+	for {
+		docID, ok := it.Next()
+		if !ok {
+			return it.Err()
+		}
+		if !onMatch(docID) {
+			return nil
+		}
 	}
-	if len(candDocs) == 0 {
-		return nil
-	}
-	positions, err := r.ReadPositionsBatch(plan.terms)
-	if err != nil {
-		return err
-	}
-	return matchTextV3PhraseCandidates(candDocs, candDocIndices, positions, plan.slop, onMatch)
 }
 
 func allTermPlans(plans []*textV3Plan) bool {

@@ -1641,7 +1641,9 @@ func TestTextV3PosBlockSkipAndPostingsFirstPhrase(t *testing.T) {
 				}
 			}
 
-			// 3. Phrase query parity (slop=0 and slop=2).
+			// 3. Phrase query parity (slop=0 and slop=2) and streaming early-stop
+			// verification (CollectLimit(limit=1) stops on doc 0 without scanning
+			// later posting blocks).
 			gotExact, err := r.Count(TextV3Phrase([]string{"hot_a", "hot_b"}, 0))
 			if err != nil || gotExact != wantExact {
 				t.Fatalf("Count(exact phrase)=%d err=%v want %d", gotExact, err, wantExact)
@@ -1649,6 +1651,29 @@ func TestTextV3PosBlockSkipAndPostingsFirstPhrase(t *testing.T) {
 			gotSlop2, err := r.Count(TextV3Phrase([]string{"hot_a", "hot_b"}, 2))
 			if err != nil || gotSlop2 != wantSlop2 {
 				t.Fatalf("Count(slop2 phrase)=%d err=%v want %d", gotSlop2, err, wantSlop2)
+			}
+			lim1, err := r.CollectLimit(TextV3Phrase([]string{"hot_a", "hot_b"}, 0), TextV3ExecOptions{}, 1)
+			if err != nil || !slices.Equal(lim1, []uint32{0}) {
+				t.Fatalf("CollectLimit(phrase, 1)=%v err=%v want [0]", lim1, err)
+			}
+			// Verify directly via textV3PhraseIter that stopping after doc 0 leaves
+			// posting iterators on block 0 (docIndex == 0), proving no full-list
+			// buffering or scan occurred.
+			infoB, ok, err := r.LookupTerm("hot_b")
+			if err != nil || !ok {
+				t.Fatalf("LookupTerm(hot_b): ok=%v err=%v", ok, err)
+			}
+			pits, err := r.ReadPostingsBatch([]TextV3TermInfo{infoA, infoB})
+			if err != nil {
+				t.Fatalf("ReadPostingsBatch: %v", err)
+			}
+			lazyIt := newTextV3LazyPhraseIter(r, []TextV3TermInfo{infoA, infoB}, pits, 0)
+			firstDoc, ok := lazyIt.Next()
+			if !ok || firstDoc != 0 || lazyIt.Err() != nil {
+				t.Fatalf("lazyIt.Next()=(%d, %v, %v) want (0, true, nil)", firstDoc, ok, lazyIt.Err())
+			}
+			if pits[0].DocIndex() != 0 || pits[1].DocIndex() != 0 {
+				t.Fatalf("early-stop scanned past doc 0: docIndices=(%d, %d)", pits[0].DocIndex(), pits[1].DocIndex())
 			}
 		})
 	}
