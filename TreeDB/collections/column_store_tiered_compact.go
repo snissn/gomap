@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -275,23 +276,69 @@ type typedColumnL0BufferState struct {
 	closed            atomic.Bool
 }
 
+type typedColumnL0BufferKey struct {
+	db   *backenddb.DB
+	name string
+}
+
 var (
-	typedColumnL0Buffers sync.Map // map[*Collection]*typedColumnL0BufferState
-	typedColumnBgWorkers sync.Map // map[*Collection]*BackgroundColumnCompactionController
+	typedColumnL0Buffers                   sync.Map // map[typedColumnL0BufferKey]*typedColumnL0BufferState
+	typedColumnBgWorkers                   sync.Map // map[*Collection]*BackgroundColumnCompactionController
+	typedColumnL0BufferBeforeFlushHookMu   sync.RWMutex
+	typedColumnL0BufferBeforeFlushTestHook func() error
 )
 
-func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0BufferState {
-	if c == nil {
+func runTypedColumnL0BufferBeforeFlushHook() error {
+	typedColumnL0BufferBeforeFlushHookMu.RLock()
+	hook := typedColumnL0BufferBeforeFlushTestHook
+	typedColumnL0BufferBeforeFlushHookMu.RUnlock()
+	if hook == nil {
 		return nil
 	}
-	if existing, ok := typedColumnL0Buffers.Load(c); ok {
-		return existing.(*typedColumnL0BufferState)
+	return hook()
+}
+
+func setTypedColumnL0BufferBeforeFlushTestHook(hook func() error) func() {
+	typedColumnL0BufferBeforeFlushHookMu.Lock()
+	prev := typedColumnL0BufferBeforeFlushTestHook
+	typedColumnL0BufferBeforeFlushTestHook = hook
+	typedColumnL0BufferBeforeFlushHookMu.Unlock()
+	return func() {
+		typedColumnL0BufferBeforeFlushHookMu.Lock()
+		typedColumnL0BufferBeforeFlushTestHook = prev
+		typedColumnL0BufferBeforeFlushHookMu.Unlock()
+	}
+}
+
+func typedColumnL0BufferKeyFor(c *Collection) (typedColumnL0BufferKey, bool) {
+	if c == nil || c.db == nil {
+		return typedColumnL0BufferKey{}, false
+	}
+	name := c.currentMeta().Name
+	if name == "" {
+		return typedColumnL0BufferKey{}, false
+	}
+	return typedColumnL0BufferKey{db: c.db, name: name}, true
+}
+
+func getTypedColumnL0BufferState(c *Collection, create bool) *typedColumnL0BufferState {
+	key, ok := typedColumnL0BufferKeyFor(c)
+	if !ok {
+		return nil
+	}
+	if existing, loaded := typedColumnL0Buffers.Load(key); loaded {
+		state := existing.(*typedColumnL0BufferState)
+		// Always wait for hook initialization to finish before returning an
+		// existing buffer so concurrent first inserts cannot return success
+		// before checkpoint/close barriers are registered.
+		state.ensureHooks()
+		return state
 	}
 	if !create {
 		return nil
 	}
 	created := &typedColumnL0BufferState{collection: c}
-	actual, _ := typedColumnL0Buffers.LoadOrStore(c, created)
+	actual, _ := typedColumnL0Buffers.LoadOrStore(key, created)
 	state := actual.(*typedColumnL0BufferState)
 	state.ensureHooks()
 	return state
@@ -353,7 +400,9 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	if s.unregisterClose != nil {
 		s.unregisterClose()
 	}
-	typedColumnL0Buffers.Delete(s.collection)
+	if key, ok := typedColumnL0BufferKeyFor(s.collection); ok {
+		typedColumnL0Buffers.CompareAndDelete(key, s)
+	}
 	return flushErr
 }
 
@@ -376,9 +425,9 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 
 	var states []*typedColumnL0BufferState
 	typedColumnL0Buffers.Range(func(key, value any) bool {
-		col, _ := key.(*Collection)
+		k, _ := key.(typedColumnL0BufferKey)
 		st, _ := value.(*typedColumnL0BufferState)
-		if col != nil && st != nil && (col.manager == m || (m.db != nil && col.db == m.db)) {
+		if st != nil && ((m.db != nil && k.db == m.db) || (st.collection != nil && st.collection.manager == m)) {
 			states = append(states, st)
 		}
 		return true
@@ -542,7 +591,11 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		allDocs = append(allDocs, b.docs...)
 	}
 
-	insertedIDs, err := c.InsertBatch(allIDs, allDocs)
+	var insertedIDs [][]byte
+	err := runTypedColumnL0BufferBeforeFlushHook()
+	if err == nil {
+		insertedIDs, err = c.InsertBatch(allIDs, allDocs)
+	}
 	if err == nil {
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(totalRows))
@@ -558,27 +611,37 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		}, nil
 	}
 
-	// Do not re-enqueue permanently rejected batches into the buffer (which
-	// would poison future Flush/Checkpoint/Close calls). If multiple batches
-	// were coalesced, commit each batch individually in FIFO order so earlier
-	// valid batches are preserved durably while only invalid batches fail.
+	// Distinguish permanent batch validation/conflict rejections from transient
+	// storage/I/O/asset-preparation errors. Permanently rejected batches are
+	// dropped so they never poison future Flush/Checkpoint/Close calls, whereas
+	// transiently failed batches are retained in the buffer for retry.
 	if len(batches) == 1 {
+		if !isPermanentColumnarBatchError(err) {
+			requeueColumnarBatches(state, batches)
+		}
 		return TypedColumnL0BufferFlushStats{}, err
 	}
 
 	var committedIDs [][]byte
 	var committedRows int
 	var committedBytes int64
+	var retryBatches []bufferedColumnarBatch
 	var batchErrs []error
 	for _, b := range batches {
 		idsOut, bErr := c.InsertBatch(b.ids, b.docs)
 		if bErr != nil {
+			if !isPermanentColumnarBatchError(bErr) {
+				retryBatches = append(retryBatches, b)
+			}
 			batchErrs = append(batchErrs, bErr)
 			continue
 		}
 		committedIDs = append(committedIDs, idsOut...)
 		committedRows += len(b.docs)
 		committedBytes += b.bytes
+	}
+	if len(retryBatches) > 0 {
+		requeueColumnarBatches(state, retryBatches)
 	}
 	if committedRows > 0 {
 		state.totalFlushes.Add(1)
@@ -594,6 +657,47 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		FlushedBytes: committedBytes,
 		InsertedIDs:  committedIDs,
 	}, errors.Join(batchErrs...)
+}
+
+func requeueColumnarBatches(state *typedColumnL0BufferState, retry []bufferedColumnarBatch) {
+	if state == nil || len(retry) == 0 {
+		return
+	}
+	var rows int
+	var totalBytes int64
+	for _, b := range retry {
+		rows += len(b.docs)
+		totalBytes += b.bytes
+	}
+	state.mu.Lock()
+	state.batches = append(retry, state.batches...)
+	state.bufferedRows += rows
+	state.bufferedBytes += totalBytes
+	state.pendingRows.Store(int64(state.bufferedRows))
+	state.mu.Unlock()
+}
+
+func isPermanentColumnarBatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrPrimaryKeyIndexOmitted) ||
+		errors.Is(err, ErrRLSMissingPrincipal) ||
+		errors.Is(err, ErrRLSDenied) ||
+		errors.Is(err, ErrDocumentExists) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "invalid json") ||
+		strings.Contains(msg, "invalid bson") ||
+		strings.Contains(msg, "invalid document") ||
+		strings.Contains(msg, "invalid _id") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "malformed") ||
+		strings.Contains(msg, "parse json") ||
+		strings.Contains(msg, "syntax error") ||
+		strings.Contains(msg, "unexpected end of json") ||
+		strings.Contains(msg, "document must be")
 }
 
 // WithColumnarReadSnapshot flushes any buffered L0 columnar rows before

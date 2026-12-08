@@ -921,7 +921,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/stable_resource_inventory_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 28, occurrences: 28},
 	{path: "TreeDB/collections/stable_resource_supported_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
 	{path: "TreeDB/collections/stable_resource_windows_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 6},
-	{path: "TreeDB/docs/spec/authority-inventory.md", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 59},
+	{path: "TreeDB/docs/spec/authority-inventory.md", classification: typedStorageLegacyCompatibility, matchingLines: 23, occurrences: 68},
 	{path: "TreeDB/internal/authorityinventory/inventory.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 5},
 	{path: "TreeDB/internal/authorityinventory/inventory_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
 	{path: "TreeDB/power_loss_certification_resources_helpers_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 9, occurrences: 11},

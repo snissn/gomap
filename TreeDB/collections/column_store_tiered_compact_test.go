@@ -814,3 +814,96 @@ func TestTieredCompactBackgroundRecompressesPartLargerThanTargetRows(t *testing.
 		}
 	}
 }
+
+func TestL0BufferSharedAcrossMultipleCollectionHandles(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	col1 := tieredCompactCreateCollection(t, mgr, "shared_handle_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	}))
+	col2, err := mgr.OpenCollection("shared_handle_events")
+	if err != nil {
+		t.Fatalf("OpenCollection second handle: %v", err)
+	}
+
+	ids, docs := tieredCompactMakeBatch(1, 5)
+	if res, err := col1.InsertBatchColumnarBuffered(ids, docs); err != nil || res.Flushed {
+		t.Fatalf("col1 InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+	if got := col2.ColumnarBufferStats().BufferedRows; got != 5 {
+		t.Fatalf("col2 BufferedRows=%d want 5", got)
+	}
+	err = col2.WithColumnarReadSnapshot(context.Background(), func() error {
+		for _, id := range ids {
+			doc, getErr := col2.Get(id)
+			if getErr != nil || len(doc) == 0 {
+				return fmt.Errorf("col2 Get(%s) missing: len=%d err=%v", id, len(doc), getErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("col2 WithColumnarReadSnapshot: %v", err)
+	}
+	if got := col1.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("col1 BufferedRows after col2 snapshot flush=%d want 0", got)
+	}
+}
+
+func TestL0BufferRetainsBatchOnTransientFlushError(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "transient_err_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	ids, docs := tieredCompactMakeBatch(1, 4)
+	if res, err := col.InsertBatchColumnarBuffered(ids, docs); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	restore := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		if failOnce.CompareAndSwap(true, false) {
+			return errors.New("injected transient storage flush failure")
+		}
+		return nil
+	})
+	defer restore()
+
+	if _, err := col.FlushColumnarBuffer(); err == nil {
+		t.Fatal("expected injected transient error on first FlushColumnarBuffer")
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 4 {
+		t.Fatalf("BufferedRows after transient failure=%d want 4 (retained for retry)", got)
+	}
+
+	res, err := col.FlushColumnarBuffer()
+	if err != nil {
+		t.Fatalf("retry FlushColumnarBuffer: %v", err)
+	}
+	if !res.Flushed || res.FlushedRows != 4 {
+		t.Fatalf("unexpected retry flush stats: %+v", res)
+	}
+	for _, id := range ids {
+		doc, getErr := col.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after retry flush: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+}
