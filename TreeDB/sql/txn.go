@@ -252,6 +252,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txTypeBindings = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
@@ -269,6 +270,7 @@ func (c *sqlConn) abortActiveTx() error {
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txTypeBindings = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
@@ -286,6 +288,7 @@ func (c *sqlConn) abortActiveTx() error {
 	c.savepoints = nil
 	c.txDDLOps = nil
 	c.txTempTables = nil
+	c.txTypeBindings = nil
 	c.txConstraintMode = nil
 	c.txConstraintAllDeferred = nil
 	c.txDeferredFKChecks = nil
@@ -473,6 +476,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			stagedTemplateJSON:      cloneStagedTemplateJSON(c.stagedTemplateJSON),
 			txDDLOpsLen:             len(c.txDDLOps),
 			txTempTables:            cloneStringBoolMap(c.txTempTables),
+			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
 			txDeferredFKChecksLen:   len(c.txDeferredFKChecks),
@@ -490,6 +494,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 					c.txDDLOps = c.txDDLOps[:c.savepoints[i].txDDLOpsLen]
 				}
 				c.txTempTables = cloneStringBoolMap(c.savepoints[i].txTempTables)
+				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
 				c.txConstraintAllDeferred = cloneBoolPtr(c.savepoints[i].txConstraintAllDeferred)
 				if c.savepoints[i].txDeferredFKChecksLen <= len(c.txDeferredFKChecks) {
@@ -1032,7 +1037,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
-	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt:
+	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -1341,7 +1346,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return rows, nil
 	}
 
-	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, c.connector.mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1445,13 +1450,18 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err != nil {
 			return nil, err
 		}
+		for _, rowOps := range perRowOps {
+			if err := validateUpdateOpsEnumColumns(ctx, c.connector.mgr, stmt.Table, rowOps); err != nil {
+				return nil, err
+			}
+		}
 		ids = joinRes.matchedIDs
 	} else {
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
 		var err error
-		singleOps, err = compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 		if err != nil {
 			return nil, err
 		}
@@ -1975,7 +1985,7 @@ func execInsertInTx(
 		return inserted, nil
 	}
 
-	ids, docs, err := prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, stmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -2165,10 +2175,15 @@ func execUpdateInTx(
 		if err != nil {
 			return 0, err
 		}
+		for _, rowOps := range perRowOps {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
+				return 0, err
+			}
+		}
 		ids = joinRes.matchedIDs
 	} else {
 		var err error
-		singleOps, err = compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}

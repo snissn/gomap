@@ -1235,6 +1235,9 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
 	}
+	if tf.Name == "JSON_TABLE" {
+		return ec.evalJSONTable(tf, alias, colAliases, outer)
+	}
 	if isPGTableFunc(tf.Name) {
 		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}
@@ -2697,6 +2700,12 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 				return true
 			}
 		}
+		if n.Over.Frame != nil {
+			if exprRefsOuterWithAliases(n.Over.Frame.Start.Offset, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+				exprRefsOuterWithAliases(n.Over.Frame.End.Offset, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
+				return true
+			}
+		}
 		return false
 	default:
 		return false
@@ -3042,6 +3051,12 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 		}
 		for _, o := range n.Over.OrderBy {
 			if exprRefsInner(o.Expr, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		if n.Over.Frame != nil {
+			if exprRefsInner(n.Over.Frame.Start.Offset, innerAliases, innerCols, outer) ||
+				exprRefsInner(n.Over.Frame.End.Offset, innerAliases, innerCols, outer) {
 				return true
 			}
 		}
@@ -3481,6 +3496,24 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 			}
 			overCopy.OrderBy = orderBy
 		}
+		if n.Over.Frame != nil {
+			fc := *n.Over.Frame
+			if fc.Start.Offset != nil {
+				rs, err := ec.resolveSubqueriesInExpr(fc.Start.Offset, outer, outerTbl)
+				if err != nil {
+					return nil, err
+				}
+				fc.Start.Offset = rs
+			}
+			if fc.End.Offset != nil {
+				re, err := ec.resolveSubqueriesInExpr(fc.End.Offset, outer, outerTbl)
+				if err != nil {
+					return nil, err
+				}
+				fc.End.Offset = re
+			}
+			overCopy.Frame = &fc
+		}
 		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: &overCopy}, nil
 
 	case *JSONPathExpr:
@@ -3781,6 +3814,12 @@ func containsNonWindowAggregate(e Expr) bool {
 					return true
 				}
 			}
+			if n.Over.Frame != nil {
+				if containsNonWindowAggregate(n.Over.Frame.Start.Offset) ||
+					containsNonWindowAggregate(n.Over.Frame.End.Offset) {
+					return true
+				}
+			}
 		}
 		return false
 	case *FuncExpr:
@@ -4025,7 +4064,26 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				newOrd[i] = o
 				newOrd[i].Expr = ro
 			}
-			return &WindowExpr{Func: &newFn, Over: &WindowSpec{PartitionBy: newPart, OrderBy: newOrd}}, nil
+			var newFrame *WindowFrame
+			if n.Over.Frame != nil {
+				fc := *n.Over.Frame
+				if fc.Start.Offset != nil {
+					ro, err := rewriteAggExpr(fc.Start.Offset, resolveAliases)
+					if err != nil {
+						return nil, err
+					}
+					fc.Start.Offset = ro
+				}
+				if fc.End.Offset != nil {
+					ro, err := rewriteAggExpr(fc.End.Offset, resolveAliases)
+					if err != nil {
+						return nil, err
+					}
+					fc.End.Offset = ro
+				}
+				newFrame = &fc
+			}
+			return &WindowExpr{Func: &newFn, Over: &WindowSpec{PartitionBy: newPart, OrderBy: newOrd, Frame: newFrame}}, nil
 
 		case *FuncExpr:
 			switch n.Name {
@@ -5149,8 +5207,16 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		}
 		vals := make([]query.Value, len(n.List))
 		for i, item := range n.List {
-			v, err := evalStaticParamExpr(item, params)
+			var lookup func(string) (string, bool)
+			if tbl != nil {
+				lookup = tbl.sessionLookup
+			}
+			v, err := evalStaticParamExprWithLookup(item, params, lookup)
 			if err != nil {
+				var stateErr *SQLStateError
+				if errors.As(err, &stateErr) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters", ErrUnsupportedSQL)
 			}
 			vals[i] = v
@@ -5228,7 +5294,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return lowerSQLCastExpr(n.Expr, ch, n.TargetType)
+		var lookup func(string) (string, bool)
+		if tbl != nil {
+			lookup = tbl.sessionLookup
+		}
+		return lowerSQLCastExprWithLookup(n.Expr, ch, n.TargetType, lookup)
 	case *ArrayExpr:
 		args := make([]*query.Expr, len(n.Elements))
 		allLit := true
@@ -5394,6 +5464,10 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 }
 
 func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
+	return evalStaticParamExprWithLookup(e, params, nil)
+}
+
+func evalStaticParamExprWithLookup(e Expr, params []ParamValue, lookup func(string) (string, bool)) (query.Value, error) {
 	switch n := e.(type) {
 	case *LiteralExpr:
 		return n.Val, nil
@@ -5403,19 +5477,15 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return params[n.Index].Val, nil
 	case *CastExpr:
-		v, err := evalStaticParamExpr(n.Expr, params)
+		v, err := evalStaticParamExprWithLookup(n.Expr, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}
-		normTarget, err := normalizeCastTargetType(n.TargetType)
-		if err != nil {
-			return query.Value{}, err
-		}
-		return evalSQLCastValue(v, normTarget)
+		return evalSQLCastExprValueWithLookup(n.Expr, v, n.TargetType, lookup)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
-			v, err := evalStaticParamExpr(elem, params)
+			v, err := evalStaticParamExprWithLookup(elem, params, lookup)
 			if err != nil {
 				return query.Value{}, err
 			}
@@ -5426,17 +5496,17 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return query.ArrayValue(vals), nil
 	case *SubscriptExpr:
-		arr, err := evalStaticParamExpr(n.Target, params)
+		arr, err := evalStaticParamExprWithLookup(n.Target, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}
-		idx, err := evalStaticParamExpr(n.Index, params)
+		idx, err := evalStaticParamExprWithLookup(n.Index, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return query.EvalArraySubscript(arr, idx)
 	case *UnaryExpr:
-		v, err := evalStaticParamExpr(n.Child, params)
+		v, err := evalStaticParamExprWithLookup(n.Child, params, lookup)
 		if err != nil {
 			return query.Value{}, err
 		}

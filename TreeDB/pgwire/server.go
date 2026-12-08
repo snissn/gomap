@@ -2930,6 +2930,10 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, s.Kind.CommandTag(), false
 	case *tdbsql.CommentStmt:
 		return false, "COMMENT", false
+	case *tdbsql.CreateTypeStmt:
+		return false, "CREATE TYPE", false
+	case *tdbsql.DropTypeStmt:
+		return false, "DROP TYPE", false
 	case *tdbsql.CreateFunctionStmt:
 		return false, "CREATE FUNCTION", false
 	case *tdbsql.DropFunctionStmt:

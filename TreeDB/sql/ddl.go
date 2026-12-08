@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection || name == reservedTypesCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -649,6 +649,16 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
+	if err := recordCreateTableUserTypes(ctx, mgr, stmt); err != nil {
+		return err
+	}
+	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
+		if err := persistCreateTablePartitionMeta(ctx, mgr, stmt); err != nil {
+			_, _ = mgr.DropCollection(stmt.Name)
+			return err
+		}
+	}
+
 	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
 	if stmt.Temporary && tempOwnerOut != nil {
@@ -690,6 +700,16 @@ func buildCreateTableMetaWithTxAndCatalog(
 			return err
 		} else if isView {
 			return fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
+		}
+		if tx != nil && (stmt.PartitionBy != nil || stmt.PartitionOf != nil) {
+			return fmt.Errorf("%w: partitioned table DDL is not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+		if stmt.PartitionOf != nil {
+			effStmt, err := preparePartitionOfStmt(mgr, stmt)
+			if err != nil {
+				return err
+			}
+			stmt = effStmt
 		}
 
 		var (
@@ -910,7 +930,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 				return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
 			}
 			colIdxByName[col.Name] = i
-			mc, err := mapSQLColumnType(col)
+			mc, err := mapSQLColumnTypeWithMgr(mgr, col)
 			if err != nil {
 				return err
 			}
@@ -932,6 +952,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", pkColName)
+		}
+		if err := validatePartitionBySpec(stmt.PartitionBy, stmt.Columns, mappedCols, colIdxByName, hasPrimaryKey, pkColName); err != nil {
+			return err
 		}
 
 		buildRowSchema := func() *collections.RowSchema {
@@ -1278,6 +1301,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 			}
 		}
 
+		if (stmt.PartitionBy != nil || stmt.PartitionOf != nil) && cfg.RowSchema == nil {
+			return fmt.Errorf("%w: partitioned table DDL requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
 		}
@@ -3919,6 +3945,8 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, stmt.Name)
+		_ = deleteTableColumnUserTypes(ctx, mgr, stmt.Name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
@@ -3961,6 +3989,8 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, name)
+		_ = deleteTableColumnUserTypes(ctx, mgr, name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, name)
 	}
 	tempTableOwnerMu.Lock()
 	if tempTableOwners[key] == ownerToken {
@@ -4558,6 +4588,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
+	}
 	colDef := stmt.Column
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
 		return fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
@@ -4565,7 +4598,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnType(colDef)
+	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
 	if err != nil {
 		return err
 	}
@@ -4804,6 +4837,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
+	}
+	if err := addTableColumnUserType(ctx, mgr, stmt.Table, colDef); err != nil {
+		return err
 	}
 	return nil
 }
@@ -5305,6 +5341,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
 	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
+	}
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
@@ -5351,6 +5390,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	var usings []Expr
 	dropIdx := map[string]bool{}
 	var droppedSerial []string
+	var droppedUserTypeCols []string
+	retypedUserTypes := map[string]string{}
+	targetEnumByCol := map[string]*persistedUserType{}
 	for _, act := range stmt.Actions {
 		switch act.Kind {
 		case AlterActionAddCheck:
@@ -5470,6 +5512,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.AutoIncrement {
 				droppedSerial = append(droppedSerial, c.def.Name)
 			}
+			droppedUserTypeCols = append(droppedUserTypeCols, c.def.Name)
+			delete(retypedUserTypes, c.def.Name)
+			delete(targetEnumByCol, c.def.Name)
 			plan = append(plan[:i], plan[i+1:]...)
 		case AlterActionSetDefault:
 			return fmt.Errorf("%w: ALTER COLUMN SET DEFAULT is not supported (column defaults are not persisted)", ErrUnsupportedSQL)
@@ -5495,9 +5540,25 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
 				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
 			}
-			mc, mErr := mapSQLColumnType(ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
+			colDef := ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims}
+			mc, mErr := mapSQLColumnTypeWithMgr(mgr, colDef)
 			if mErr != nil {
 				return mErr
+			}
+			targetUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+			if uErr != nil {
+				return uErr
+			}
+			if isUserType {
+				retypedUserTypes[c.def.Name] = targetUT.Name
+				if targetUT.Kind == UserTypeEnum {
+					targetEnumByCol[c.def.Name] = targetUT
+				} else {
+					delete(targetEnumByCol, c.def.Name)
+				}
+			} else {
+				retypedUserTypes[c.def.Name] = ""
+				delete(targetEnumByCol, c.def.Name)
 			}
 			if mc.isVector || c.def.Type == collections.RowColFloat32Vector {
 				return fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
@@ -5588,6 +5649,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
+			}
+			if ut, ok := targetEnumByCol[c.def.Name]; ok {
+				if err := validateRowValueForEnum(ut, rv); err != nil {
+					return err
+				}
 			}
 			out[j] = rv
 		}
@@ -5685,6 +5751,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	for _, name := range droppedSerial {
 		initColumnSerialSequence(mgr, stmt.Table, name, 0)
+	}
+	if err := updateTableColumnUserTypesAfterAlter(ctx, mgr, stmt.Table, droppedUserTypeCols, retypedUserTypes); err != nil {
+		return err
 	}
 	return nil
 }

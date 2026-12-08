@@ -90,8 +90,8 @@ func TestSQLFailClosedUnsupported(t *testing.T) {
 		sql  string
 	}{
 		{"cte_recursive_cycle", "WITH RECURSIVE cte(x) AS (SELECT 1 UNION ALL SELECT x FROM cte) CYCLE x SET c USING p SELECT * FROM cte"},
-		{"window_rows_frame", "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
-		{"window_range_frame", "SELECT SUM(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
+		{"window_frame_exclude_current_row", "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM a"},
+		{"window_frame_exclude_group", "SELECT SUM(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM a"},
 		{"window_in_where", "SELECT x FROM a WHERE ROW_NUMBER() OVER (ORDER BY x) = 1"},
 		{"ddl_alter_rename", "ALTER TABLE users RENAME TO people"},
 		{"ddl_drop_index_concurrently_cascade", "DROP INDEX CONCURRENTLY idx_users CASCADE"},

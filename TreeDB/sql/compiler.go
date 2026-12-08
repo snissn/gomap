@@ -1177,7 +1177,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return lowerSQLCastExpr(n.Expr, inner, n.TargetType)
+		return lowerSQLCastExprWithLookup(n.Expr, inner, n.TargetType, c.sessionLookup)
 
 	case *ArrayExpr:
 		args := make([]*query.Expr, len(n.Elements))
@@ -1487,7 +1487,7 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 		if err != nil {
 			return query.Value{}, err
 		}
-		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+		return evalSQLCastExprValueWithLookup(n.Expr, v, n.TargetType, c.sessionLookup)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {

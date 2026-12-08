@@ -164,6 +164,8 @@ type TableFunc struct {
 	// ColumnDefs holds typed columns from AS alias(col type, ...) for
 	// record-returning table functions such as json[b]_to_record[set].
 	ColumnDefs []TableFuncColDef
+	// JSONTable holds the parsed specification for FROM JSON_TABLE(...).
+	JSONTable *JSONTableSpec
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
@@ -362,6 +364,8 @@ type CreateTableStmt struct {
 	Options         []DDLOption
 	AsSelect        *SelectStmt
 	WithNoData      bool
+	PartitionBy     *PartitionSpec
+	PartitionOf     *PartitionOfSpec
 	NumParam        int
 }
 
@@ -686,10 +690,11 @@ type ExistsExpr struct {
 
 func (*ExistsExpr) exprNode() {}
 
-// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...]).
+// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...] [frame_clause]).
 type WindowSpec struct {
 	PartitionBy []Expr
 	OrderBy     []OrderByItem
+	Frame       *WindowFrame
 }
 
 // WindowExpr represents a window function call: func(...) OVER (...).

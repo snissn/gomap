@@ -187,6 +187,8 @@ func (ec *extendedExecCtx) lateralCheckJoin(stmt *SelectStmt, j *JoinClause, out
 // tableFuncColumnNames returns the output column names of a table function.
 func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []string {
 	switch tf.Name {
+	case "JSON_TABLE":
+		return jsonTableColumnNames(tf, colAliases)
 	case "PG_INPUT_ERROR_INFO":
 		cols := []string{"message", "detail", "hint", "sql_error_code"}
 		for i, a := range colAliases {
