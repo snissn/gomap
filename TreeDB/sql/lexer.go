@@ -36,6 +36,7 @@ const (
 	TokSlash         // /
 	TokPercent       // %
 	TokEq            // =
+	TokFatArrow      // =>
 	TokNeq           // != or <>
 	TokLt            // <
 	TokLte           // <=
@@ -361,6 +362,10 @@ func (l *Lexer) Next() Token {
 	case '%':
 		return Token{Kind: TokPercent, Raw: s[start:l.pos], Pos: start}
 	case '=':
+		if l.pos < n && s[l.pos] == '>' {
+			l.pos++
+			return Token{Kind: TokFatArrow, Raw: s[start:l.pos], Pos: start}
+		}
 		return Token{Kind: TokEq, Raw: s[start:l.pos], Pos: start}
 	case '-':
 		if l.pos < n && s[l.pos] == '>' {

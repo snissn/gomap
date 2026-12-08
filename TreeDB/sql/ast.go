@@ -628,10 +628,12 @@ func (*JSONPathExpr) exprNode() {}
 
 // FuncExpr represents a SQL function or aggregate call (e.g. COUNT(*), SUM(x), MATCH(...), VECTOR_DISTANCE(...)).
 type FuncExpr struct {
-	Name     string // normalized uppercase
-	Args     []Expr
-	Distinct bool
-	Star     bool
+	Name        string // normalized uppercase
+	Args        []Expr
+	Distinct    bool
+	Star        bool
+	OrderBy     []OrderByItem // optional ORDER BY inside aggregate call (e.g. array_agg(x ORDER BY y))
+	WithinGroup []OrderByItem // optional WITHIN GROUP (ORDER BY ...) for ordered-set aggregates
 }
 
 func (*FuncExpr) exprNode() {}

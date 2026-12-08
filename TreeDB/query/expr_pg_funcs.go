@@ -1826,7 +1826,8 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 			err = appendIntPad(isoW, 2, fm)
 			i += 2
 		case hasPrefixFold(rest, "IDDD"):
-			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+			err = appendIntPad(pgISODayOfYearW7(t), 3, fm)
+			i += 4
 		case hasPrefixFold(rest, "YYYY"):
 			err = appendIntPad(t.Year(), 4, fm)
 			i += 4
@@ -1917,7 +1918,8 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 			err = appendIntPad(t.Minute(), 2, fm)
 			i += 2
 		case hasPrefixFold(rest, "SSSS"):
-			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+			err = appendIntPad(t.Hour()*3600+t.Minute()*60+t.Second(), 1, fm)
+			i += 4
 		case hasPrefixFold(rest, "SS"):
 			err = appendIntPad(t.Second(), 2, fm)
 			i += 2
@@ -1967,8 +1969,22 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 				}
 			}
 			i += 2
-		case hasPrefixFold(rest, "TZH") || hasPrefixFold(rest, "TZM"):
-			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+		case hasPrefixFold(rest, "TZH"):
+			_, off := t.Zone()
+			sign := "+"
+			if off < 0 {
+				sign = "-"
+				off = -off
+			}
+			err = appendBounded(fmt.Sprintf("%s%02d", sign, off/3600))
+			i += 3
+		case hasPrefixFold(rest, "TZM"):
+			_, off := t.Zone()
+			if off < 0 {
+				off = -off
+			}
+			err = appendIntPad((off%3600)/60, 2, fm)
+			i += 3
 		case hasPrefixFold(rest, "TZ"):
 			zone, _ := t.Zone()
 			if zone == "" {
@@ -1994,12 +2010,57 @@ func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []b
 				err = appendBounded(fmt.Sprintf("%s%02d:%02d", sign, h, m))
 			}
 			i += 2
-		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
-			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
-			hasPrefixFold(rest, "WW") || hasPrefixFold(rest, "CC") ||
-			hasPrefixFold(rest, "RM") || rest[0] == 'Q' || rest[0] == 'q' ||
-			rest[0] == 'J' || rest[0] == 'j':
-			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D."):
+			isUpper := rest[0] == 'B' || rest[0] == 'A'
+			if t.Year() <= 0 {
+				if isUpper {
+					err = appendBounded("B.C.")
+				} else {
+					err = appendBounded("b.c.")
+				}
+			} else {
+				if isUpper {
+					err = appendBounded("A.D.")
+				} else {
+					err = appendBounded("a.d.")
+				}
+			}
+			i += 4
+		case hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD"):
+			isUpper := rest[0] == 'B' || rest[0] == 'A'
+			if t.Year() <= 0 {
+				if isUpper {
+					err = appendBounded("BC")
+				} else {
+					err = appendBounded("bc")
+				}
+			} else {
+				if isUpper {
+					err = appendBounded("AD")
+				} else {
+					err = appendBounded("ad")
+				}
+			}
+			i += 2
+		case hasPrefixFold(rest, "WW"):
+			err = appendIntPad(((t.YearDay()-1)/7)+1, 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "CC"):
+			c := (t.Year() + 99) / 100
+			if t.Year() <= 0 {
+				c = -((1 - t.Year() + 99) / 100)
+			}
+			err = appendIntPad(c, 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "RM"):
+			err = appendBounded(pgFormatRomanMonthW7(int(t.Month()), rest[0] == 'R', fm))
+			i += 2
+		case rest[0] == 'Q' || rest[0] == 'q':
+			err = appendIntPad(((int(t.Month())-1)/3)+1, 1, fm)
+			i++
+		case rest[0] == 'J' || rest[0] == 'j':
+			err = appendBounded(strconv.FormatInt(pgDate2J(t.Year(), int(t.Month()), t.Day()), 10))
+			i++
 		case rest[0] == 'W' || rest[0] == 'w':
 			err = appendIntPad(((t.Day()-1)/7)+1, 1, fm)
 			i++
@@ -2847,7 +2908,18 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			parsedNumeric = true
 			fi += 2
 		case hasPrefixFold(rest, "SSSS"):
-			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
+			v, err := readDigits(5, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 0 || v > 86399 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: seconds past midnight %d", v)
+			}
+			hour = v / 3600
+			minute = (v % 3600) / 60
+			second = v % 60
+			parsedNumeric = true
+			fi += 4
 		case hasPrefixFold(rest, "SS"):
 			v, err := readDigits(2, false)
 			if err != nil {
@@ -3011,13 +3083,58 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				hasTZ = true
 			}
 			fi += 2
+		case hasPrefixFold(rest, "RM"):
+			skipSpaces()
+			m, consumed, ok := pgParseRomanMonthW7(s[si:])
+			if !ok {
+				return time.Time{}, fmt.Errorf("invalid value %q for format %q", s, fmtStr)
+			}
+			month = m
+			hasGreg = true
+			si += consumed
+			fi += 2
+		case hasPrefixFold(rest, "DAY"):
+			skipSpaces()
+			consumed, ok := pgParseWeekdayNameW7(s[si:], true)
+			if !ok {
+				return time.Time{}, fmt.Errorf("invalid value %q for format %q", s, fmtStr)
+			}
+			si += consumed
+			fi += 3
+		case hasPrefixFold(rest, "DY"):
+			skipSpaces()
+			consumed, ok := pgParseWeekdayNameW7(s[si:], false)
+			if !ok {
+				return time.Time{}, fmt.Errorf("invalid value %q for format %q", s, fmtStr)
+			}
+			si += consumed
+			fi += 2
+		case hasPrefixFold(rest, "WW"):
+			v, err := readDigits(2, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 53 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: week of year %d", v)
+			}
+			ddd = (v-1)*7 + 1
+			hasDDD = true
+			hasGreg = true
+			parsedNumeric = true
+			fi += 2
+		case rest[0] == 'J' || rest[0] == 'j':
+			v, err := readDigits(0, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			year, month, day = pgJulianToDateW7(int64(v))
+			hasGreg = true
+			parsedNumeric = true
+			fi++
 		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
 			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
-			hasPrefixFold(rest, "SSSS") || hasPrefixFold(rest, "DAY") ||
-			hasPrefixFold(rest, "DY") || hasPrefixFold(rest, "WW") ||
-			hasPrefixFold(rest, "CC") || hasPrefixFold(rest, "RM") ||
-			hasPrefixFold(rest, "TZ") || rest[0] == 'Q' || rest[0] == 'q' ||
-			rest[0] == 'J' || rest[0] == 'j':
+			hasPrefixFold(rest, "CC") || hasPrefixFold(rest, "TZ") ||
+			rest[0] == 'Q' || rest[0] == 'q':
 			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
 		case rest[0] == 'W' || rest[0] == 'w':
 			v, err := readDigits(1, false)

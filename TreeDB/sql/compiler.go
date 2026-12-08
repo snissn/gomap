@@ -1969,7 +1969,9 @@ func containsAggregate(e Expr) bool {
 	switch n := e.(type) {
 	case *FuncExpr:
 		switch n.Name {
-		case "COUNT", "SUM", "AVG", "MIN", "MAX", "UNIQEXACT":
+		case "COUNT", "SUM", "AVG", "MIN", "MAX", "UNIQEXACT",
+			"ARRAY_AGG", "STRING_AGG", "JSONB_AGG", "JSON_AGG",
+			"PERCENTILE_CONT", "PERCENTILE_DISC":
 			return true
 		}
 		for _, a := range n.Args {
@@ -2317,6 +2319,26 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 			b.WriteString(exprCanonicalKeyWith(a, normIdent))
 		}
 		b.WriteByte(')')
+		if len(n.OrderBy) > 0 {
+			b.WriteString(":OB[")
+			for i, ob := range n.OrderBy {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, "%s:%v:%v:%v", exprCanonicalKeyWith(ob.Expr, normIdent), ob.Desc, ob.HasNullsOrder, ob.NullsLast)
+			}
+			b.WriteByte(']')
+		}
+		if len(n.WithinGroup) > 0 {
+			b.WriteString(":WG[")
+			for i, ob := range n.WithinGroup {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, "%s:%v:%v:%v", exprCanonicalKeyWith(ob.Expr, normIdent), ob.Desc, ob.HasNullsOrder, ob.NullsLast)
+			}
+			b.WriteByte(']')
+		}
 		return b.String()
 	case *CastExpr:
 		return "cast:" + n.TargetType + "(" + exprCanonicalKeyWith(n.Expr, normIdent) + ")"
