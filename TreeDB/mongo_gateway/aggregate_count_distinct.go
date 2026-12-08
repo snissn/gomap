@@ -71,6 +71,9 @@ func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	defer cancel()
+	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
+		return s.clusterRoutedCountResponse(ctx, provider, command)
+	}
 	_, _, name, doc, err := s.mongoCollectionReadCommand(command, "count")
 	if err != nil || doc != nil {
 		return doc, err
@@ -322,6 +325,9 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	}
 	if isChangeStreamPipeline(pipeline) {
 		return s.changeStreamAggregateResponse(ctx, command, pipeline, cursorOwner)
+	}
+	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
+		return s.clusterRoutedAggregateResponse(ctx, provider, command, pipeline, cursorOwner)
 	}
 	db, collection, name, doc, err := s.mongoCollectionReadCommand(command, "aggregate")
 	if err != nil || doc != nil {
