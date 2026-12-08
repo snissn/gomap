@@ -604,11 +604,10 @@ func makeNullRecordRow(colCount int, withOrd bool, ord int64) []query.Value {
 }
 
 func newJSONTableFuncDecoder(fn string, arg query.Value) (*json.Decoder, error) {
-	raw, err := tableFuncArgText(fn, 0, arg)
+	rawBytes, err := jsonTableFuncInputBytes(fn, arg)
 	if err != nil {
 		return nil, err
 	}
-	rawBytes := []byte(raw)
 	if !json.Valid(rawBytes) {
 		return nil, pgTableFuncErr(sqlStateInvalidTextRepr, "invalid input syntax for type %s", jsonTypeNameForFunc(fn))
 	}
