@@ -2971,6 +2971,12 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE TRIGGER", false
 	case *tdbsql.DropTriggerStmt:
 		return false, "DROP TRIGGER", false
+	case *tdbsql.CreateMaterializedViewStmt:
+		return false, "SELECT ", true
+	case *tdbsql.RefreshMaterializedViewStmt:
+		return false, "REFRESH MATERIALIZED VIEW", false
+	case *tdbsql.DropMaterializedViewStmt:
+		return false, "DROP MATERIALIZED VIEW", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
@@ -2991,6 +2997,8 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "DROP TABLE", false
 	case "GRANT", "REVOKE":
 		return false, firstKeywordUpper(rawSQL), false
+	case "REFRESH":
+		return false, "REFRESH MATERIALIZED VIEW", false
 	default:
 		return false, "OK", false
 	}

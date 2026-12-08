@@ -389,6 +389,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 			stmt, err = p.parseGrantRevoke()
 		} else if p.isIdentWord("COMMENT") {
 			stmt, err = p.parseCommentOn()
+		} else if p.isIdentWord("REFRESH") {
+			stmt, err = p.parseRefreshMaterializedView()
 		} else {
 			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
@@ -3834,6 +3836,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.cur.Kind == TokView {
 		return p.parseCreateView(false)
 	}
+	if p.isIdentWord("MATERIALIZED") {
+		return p.parseCreateMaterializedView()
+	}
 	if p.isIdentWord("FUNCTION") {
 		return p.parseCreateFunction(false)
 	}
@@ -3983,6 +3988,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	}
 	if p.isIdentWord("INDEX") {
 		return p.parseDropIndex()
+	}
+	if p.isIdentWord("MATERIALIZED") {
+		return p.parseDropMaterializedView()
 	}
 	if p.cur.Kind == TokView {
 		p.advance() // consume VIEW

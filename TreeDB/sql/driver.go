@@ -1156,6 +1156,14 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	} else {
 		stmt = expanded
 	}
+	if err := checkNotMatViewDML(ctx, c.connector.mgr, stmt); err != nil {
+		return nil, err
+	}
+	if sel, ok := stmt.(*SelectStmt); ok {
+		if err := checkSelectMatViewsPopulated(ctx, c.connector.mgr, sel); err != nil {
+			return nil, err
+		}
+	}
 	if c.activeTx != nil {
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
@@ -1404,6 +1412,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	} else {
 		stmt = expanded
 	}
+	if err := checkNotMatViewDML(ctx, c.connector.mgr, stmt); err != nil {
+		return nil, err
+	}
 	if c.activeTx != nil {
 		return c.execDMLASTInTx(ctx, stmt, args)
 	}
@@ -1595,6 +1606,31 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *CreateMaterializedViewStmt:
+		n, err := ExecCreateMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+		if err != nil {
+			return nil, err
+		}
+		c.connector.invalidateCollection(s.Name)
+		return driver.RowsAffected(n), nil
+
+	case *RefreshMaterializedViewStmt:
+		if err := ExecRefreshMaterializedView(ctx, c.connector.mgr, s, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts); err != nil {
+			return nil, err
+		}
+		c.connector.invalidateCollection(s.Name)
+		return driver.RowsAffected(0), nil
+
+	case *DropMaterializedViewStmt:
+		dropped, err := ExecDropMaterializedView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range dropped {
+			c.connector.invalidateCollection(name)
+		}
+		return driver.RowsAffected(0), nil
+
 	case *CreateTypeStmt:
 		if err := ExecCreateType(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
@@ -1683,7 +1719,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateMaterializedViewStmt, *RefreshMaterializedViewStmt, *DropMaterializedViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTriggerStmt, *DropTriggerStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
 		return 0
 	default:
 		return -1
