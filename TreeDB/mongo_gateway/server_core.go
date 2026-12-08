@@ -57,6 +57,8 @@ type ClusterCatalogVersionProvider func(context.Context) (uint64, error)
 var clusterIdempotencyNonceFallback atomic.Uint64
 
 type Server struct {
+	routedRetryOnce        sync.Once
+	routedRetryStore       *routedRetryableWriteCache
 	MaxMessageLength       int32
 	MaxFindScanDocuments   int
 	MaxCursorRetainedBytes int

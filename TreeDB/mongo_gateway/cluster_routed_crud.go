@@ -83,6 +83,8 @@ func (r routedClusterCollectionResolver) OpenCollection(name string) (*collectio
 type routedRetryableWriteKey struct {
 	sessionUUID [16]byte
 	txnNumber   int64
+	hasStmtID   bool
+	stmtID      int64
 	commandName string
 	db          string
 	collection  string
@@ -101,17 +103,13 @@ type routedRetryableWriteCache struct {
 	order   []routedRetryableWriteKey
 }
 
-var routedRetryCaches sync.Map // map[*Server]*routedRetryableWriteCache
-
 func (s *Server) routedRetryCache() *routedRetryableWriteCache {
-	if v, ok := routedRetryCaches.Load(s); ok {
-		return v.(*routedRetryableWriteCache)
-	}
-	c := &routedRetryableWriteCache{
-		entries: make(map[routedRetryableWriteKey]*routedRetryableWriteEntry),
-	}
-	actual, _ := routedRetryCaches.LoadOrStore(s, c)
-	return actual.(*routedRetryableWriteCache)
+	s.routedRetryOnce.Do(func() {
+		s.routedRetryStore = &routedRetryableWriteCache{
+			entries: make(map[routedRetryableWriteKey]*routedRetryableWriteEntry),
+		}
+	})
+	return s.routedRetryStore
 }
 
 func computeRoutedRetryFingerprint(commandName, db, collection string, command wire.Document, sequences []wire.DocumentSequence) [32]byte {
@@ -122,7 +120,7 @@ func computeRoutedRetryFingerprint(commandName, db, collection string, command w
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(collection))
 	raw := bson.Raw(command)
-	for _, field := range []string{"documents", "updates", "deletes", "ordered"} {
+	for _, field := range []string{"documents", "updates", "deletes", "ordered", "stmtId", "stmtIds"} {
 		if val := raw.Lookup(field); !val.IsZero() {
 			_, _ = h.Write([]byte{0})
 			_, _ = h.Write([]byte(field))
@@ -143,6 +141,8 @@ func computeRoutedRetryFingerprint(commandName, db, collection string, command w
 	return sum
 }
 
+var errRoutedRetryMultiStmtUnsupported = errors.New("Mongo gateway routed retryable write supports at most one statement per command")
+
 func parseRoutedRetryableWriteHeader(command wire.Document, commandName, db, collection string) (routedRetryableWriteKey, bool, error) {
 	raw := bson.Raw(command)
 	txnVal := raw.Lookup("txnNumber")
@@ -161,11 +161,48 @@ func parseRoutedRetryableWriteHeader(command wire.Document, commandName, db, col
 	if !ok || len(data) != 16 {
 		return routedRetryableWriteKey{}, false, fmt.Errorf("Mongo gateway %s lsid.id must be a 16-byte binary UUID", commandName)
 	}
+	var (
+		hasStmtID bool
+		stmtID    int64
+	)
+	stmtVal := raw.Lookup("stmtId")
+	stmtIDsVal := raw.Lookup("stmtIds")
+	if !stmtVal.IsZero() && !stmtIDsVal.IsZero() {
+		return routedRetryableWriteKey{}, false, fmt.Errorf("Mongo gateway %s cannot specify both stmtId and stmtIds", commandName)
+	}
+	if !stmtVal.IsZero() {
+		id, ok := strictBSONInt64(stmtVal)
+		if !ok {
+			return routedRetryableWriteKey{}, false, fmt.Errorf("Mongo gateway %s stmtId must be an integer", commandName)
+		}
+		hasStmtID = true
+		stmtID = id
+	} else if !stmtIDsVal.IsZero() {
+		arr, ok := stmtIDsVal.ArrayOK()
+		if !ok {
+			return routedRetryableWriteKey{}, false, fmt.Errorf("Mongo gateway %s stmtIds must be an array of integers", commandName)
+		}
+		vals, err := arr.Values()
+		if err != nil || len(vals) == 0 {
+			return routedRetryableWriteKey{}, false, fmt.Errorf("Mongo gateway %s stmtIds must be a non-empty array of integers", commandName)
+		}
+		if len(vals) > 1 {
+			return routedRetryableWriteKey{}, false, errRoutedRetryMultiStmtUnsupported
+		}
+		id, ok := strictBSONInt64(vals[0])
+		if !ok {
+			return routedRetryableWriteKey{}, false, fmt.Errorf("Mongo gateway %s stmtIds elements must be integers", commandName)
+		}
+		hasStmtID = true
+		stmtID = id
+	}
 	var uuid [16]byte
 	copy(uuid[:], data)
 	return routedRetryableWriteKey{
 		sessionUUID: uuid,
 		txnNumber:   txnNum,
+		hasStmtID:   hasStmtID,
+		stmtID:      stmtID,
 		commandName: commandName,
 		db:          db,
 		collection:  collection,
@@ -194,16 +231,20 @@ func (s *Server) executeRoutedRetryableWrite(
 	command wire.Document,
 	sequences []wire.DocumentSequence,
 	commandName, db, collection string,
-	fn func() (wire.Document, error),
+	fn func(retryTxnID string) (wire.Document, error),
 ) (wire.Document, error) {
 	key, hasRetry, err := parseRoutedRetryableWriteHeader(command, commandName, db, collection)
 	if err != nil {
+		if errors.Is(err, errRoutedRetryMultiStmtUnsupported) {
+			return commandError(commandCodeCommandNotSupported, "CommandNotSupported", err.Error())
+		}
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	if !hasRetry {
-		return fn()
+		return fn("")
 	}
 	fp := computeRoutedRetryFingerprint(commandName, db, collection, command, sequences)
+	detTxnID := fmt.Sprintf("routed-retry:%x:%d:%t:%d:%x", key.sessionUUID, key.txnNumber, key.hasStmtID, key.stmtID, fp[:8])
 	cache := s.routedRetryCache()
 
 	cache.mu.Lock()
@@ -245,7 +286,7 @@ func (s *Server) executeRoutedRetryableWrite(
 	cache.entries[key] = entry
 	cache.mu.Unlock()
 
-	reply, execErr := fn()
+	reply, execErr := fn(detTxnID)
 
 	cache.mu.Lock()
 	if execErr == nil && isRoutedRetryableReplyOK(reply) {
@@ -349,8 +390,15 @@ func mapRoutedCRUDCommitError(res multiShard2PCResult) (wire.Document, error) {
 }
 
 func commitRoutedCRUDWrites(ctx context.Context, provider ClusterMultiShardTxnProvider, groupID string, term uint64, writes []ClusterTxnWrite) multiShard2PCResult {
+	return commitRoutedCRUDWritesWithTxnID(ctx, provider, groupID, term, "", writes)
+}
+
+func commitRoutedCRUDWritesWithTxnID(ctx context.Context, provider ClusterMultiShardTxnProvider, groupID string, term uint64, txnID string, writes []ClusterTxnWrite) multiShard2PCResult {
 	if len(writes) == 0 {
 		return multiShard2PCResult{}
+	}
+	if txnID == "" {
+		txnID = nextRoutedCRUDTxnID()
 	}
 	staged := make([]stagedMultiShardWrite, len(writes))
 	for i, w := range writes {
@@ -360,7 +408,7 @@ func commitRoutedCRUDWrites(ctx context.Context, provider ClusterMultiShardTxnPr
 			write:   w,
 		}
 	}
-	return executeMultiShard2PC(ctx, provider, nextRoutedCRUDTxnID(), staged)
+	return executeMultiShard2PC(ctx, provider, txnID, staged)
 }
 
 func checkRoutedCRUDPrepareLocks(provider ClusterMultiShardTxnProvider, groupID, colName string, docIDs [][]byte) error {
@@ -894,12 +942,12 @@ func (s *Server) clusterRoutedInsertResponse(ctx context.Context, provider Clust
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-	return s.executeRoutedRetryableWrite(ctx, command, sequences, "insert", db, collection, func() (wire.Document, error) {
-		return s.executeClusterRoutedInsert(ctx, provider, command, sequences, db, collection)
+	return s.executeRoutedRetryableWrite(ctx, command, sequences, "insert", db, collection, func(retryTxnID string) (wire.Document, error) {
+		return s.executeClusterRoutedInsert(ctx, provider, command, sequences, db, collection, retryTxnID)
 	})
 }
 
-func (s *Server) executeClusterRoutedInsert(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence, db, collection string) (wire.Document, error) {
+func (s *Server) executeClusterRoutedInsert(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence, db, collection, retryTxnID string) (wire.Document, error) {
 	colName, err := gatewayCollectionName(db, collection)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -911,6 +959,9 @@ func (s *Server) executeClusterRoutedInsert(ctx context.Context, provider Cluste
 	ordered, _, err := mongoCommandOrdered(command)
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if retryTxnID != "" && len(docs) > 1 {
+		return commandError(commandCodeCommandNotSupported, "CommandNotSupported", errRoutedRetryMultiStmtUnsupported.Error())
 	}
 	if len(docs) > defaultMaxWriteBatchSize {
 		return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway insert exceeds maxWriteBatchSize %d", defaultMaxWriteBatchSize))
@@ -951,7 +1002,7 @@ func (s *Server) executeClusterRoutedInsert(ctx context.Context, provider Cluste
 			continue
 		}
 
-		res := commitRoutedCRUDWrites(ctx, provider, groupID, term, []ClusterTxnWrite{{
+		res := commitRoutedCRUDWritesWithTxnID(ctx, provider, groupID, term, retryTxnID, []ClusterTxnWrite{{
 			Collection:           colName,
 			DocumentID:           prep.id,
 			Document:             prep.payload,
@@ -991,12 +1042,12 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-	return s.executeRoutedRetryableWrite(ctx, command, sequences, "update", db, collection, func() (wire.Document, error) {
-		return s.executeClusterRoutedUpdate(ctx, provider, command, sequences, db, collection)
+	return s.executeRoutedRetryableWrite(ctx, command, sequences, "update", db, collection, func(retryTxnID string) (wire.Document, error) {
+		return s.executeClusterRoutedUpdate(ctx, provider, command, sequences, db, collection, retryTxnID)
 	})
 }
 
-func (s *Server) executeClusterRoutedUpdate(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence, db, collection string) (wire.Document, error) {
+func (s *Server) executeClusterRoutedUpdate(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence, db, collection, retryTxnID string) (wire.Document, error) {
 	colName, err := gatewayCollectionName(db, collection)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -1008,6 +1059,9 @@ func (s *Server) executeClusterRoutedUpdate(ctx context.Context, provider Cluste
 	ordered, _, err := mongoCommandOrdered(command)
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if retryTxnID != "" && len(updates) > 1 {
+		return commandError(commandCodeCommandNotSupported, "CommandNotSupported", errRoutedRetryMultiStmtUnsupported.Error())
 	}
 	if len(updates) > defaultMaxWriteBatchSize {
 		return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway update exceeds maxWriteBatchSize %d", defaultMaxWriteBatchSize))
@@ -1259,7 +1313,7 @@ func (s *Server) executeClusterRoutedUpdate(ctx context.Context, provider Cluste
 		// Commit each update item independently so a subsequent unique-index
 		// conflict never rolls back earlier successful updates.
 		if len(itemWrites) > 0 {
-			res := commitRoutedCRUDWrites(ctx, provider, groupID, term, itemWrites)
+			res := commitRoutedCRUDWritesWithTxnID(ctx, provider, groupID, term, retryTxnID, itemWrites)
 			if res.err != nil {
 				if collections.IsDuplicateKeyError(res.err) {
 					writeErrors = append(writeErrors, mongoWriteError{index: i, err: res.err})
@@ -1301,12 +1355,12 @@ func (s *Server) clusterRoutedDeleteResponse(ctx context.Context, provider Clust
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-	return s.executeRoutedRetryableWrite(ctx, command, sequences, "delete", db, collection, func() (wire.Document, error) {
-		return s.executeClusterRoutedDelete(ctx, provider, command, sequences, db, collection)
+	return s.executeRoutedRetryableWrite(ctx, command, sequences, "delete", db, collection, func(retryTxnID string) (wire.Document, error) {
+		return s.executeClusterRoutedDelete(ctx, provider, command, sequences, db, collection, retryTxnID)
 	})
 }
 
-func (s *Server) executeClusterRoutedDelete(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence, db, collection string) (wire.Document, error) {
+func (s *Server) executeClusterRoutedDelete(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence, db, collection, retryTxnID string) (wire.Document, error) {
 	colName, err := gatewayCollectionName(db, collection)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -1317,6 +1371,9 @@ func (s *Server) executeClusterRoutedDelete(ctx context.Context, provider Cluste
 	}
 	if _, _, err := mongoCommandOrdered(command); err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if retryTxnID != "" && len(deletes) > 1 {
+		return commandError(commandCodeCommandNotSupported, "CommandNotSupported", errRoutedRetryMultiStmtUnsupported.Error())
 	}
 	if len(deletes) > defaultMaxWriteBatchSize {
 		return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway delete exceeds maxWriteBatchSize %d", defaultMaxWriteBatchSize))
@@ -1414,7 +1471,7 @@ func (s *Server) executeClusterRoutedDelete(ctx context.Context, provider Cluste
 	}
 
 	if len(pending) > 0 {
-		res := commitRoutedCRUDWrites(ctx, provider, groupID, term, pending)
+		res := commitRoutedCRUDWritesWithTxnID(ctx, provider, groupID, term, retryTxnID, pending)
 		if res.err != nil {
 			return mapRoutedCRUDCommitError(res)
 		}

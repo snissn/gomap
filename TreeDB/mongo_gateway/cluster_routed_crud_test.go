@@ -762,4 +762,57 @@ func TestClusterRoutedCRUD_RetryableWriteDeduplication(t *testing.T) {
 	if ctrDoc["count"] != int32(2) {
 		t.Fatalf("expected stored count=2 after txnNumber=3, got %#v", ctrDoc["count"])
 	}
+
+	// 4. Different stmtId under the same txnNumber executes independently and deduplicates on replay.
+	stmtCmd := bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ctr-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(1)}}}}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "stmtId", Value: int32(7)},
+	}
+	var stmtRes1, stmtRes2 bson.M
+	if err := db.RunCommand(ctx, stmtCmd).Decode(&stmtRes1); err != nil {
+		t.Fatalf("retryable update txnNumber=3 stmtId=7 #1: %v", err)
+	}
+	if err := db.RunCommand(ctx, stmtCmd).Decode(&stmtRes2); err != nil {
+		t.Fatalf("retryable update txnNumber=3 stmtId=7 #2 (replay): %v", err)
+	}
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "ctr-1"}}).Decode(&ctrDoc); err != nil {
+		t.Fatalf("FindOne(ctr-1) after stmtId=7: %v", err)
+	}
+	if ctrDoc["count"] != int32(3) {
+		t.Fatalf("expected stored count=3 after stmtId=7 replay, got %#v", ctrDoc["count"])
+	}
+
+	// 5. Multi-item retryable batch is rejected cleanly before mutation.
+	multiErr := db.RunCommand(ctx, bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ctr-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(10)}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ctr-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(20)}}}}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(4)},
+	}).Err()
+	if multiErr == nil {
+		t.Fatalf("expected multi-item retryable update batch to be rejected, got nil")
+	}
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "ctr-1"}}).Decode(&ctrDoc); err != nil {
+		t.Fatalf("FindOne(ctr-1) after rejected multi-item batch: %v", err)
+	}
+	if ctrDoc["count"] != int32(3) {
+		t.Fatalf("expected stored count=3 unchanged after rejected multi-item batch, got %#v", ctrDoc["count"])
+	}
 }
