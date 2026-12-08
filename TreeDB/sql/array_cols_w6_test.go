@@ -385,10 +385,13 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("CTE GROUP BY COALESCE(array) = %q, want %q", got, `{updated,"a,b"}`)
 	}
 
-	// Partitioned parent with array columns preserves ArrayElementType on child partitions and rejects mismatched ATTACH.
+	// Partitioned parent with array columns routes INSERTs and formats SELECTs in PG array text.
 	arrayColsExec(t, db, `CREATE TABLE arr_part_parent (id INT, a INT[]) PARTITION BY RANGE (id) ENGINE = row`)
 	arrayColsExec(t, db, `CREATE TABLE arr_part_child PARTITION OF arr_part_parent FOR VALUES FROM (0) TO (100)`)
-	arrayColsExec(t, db, `INSERT INTO arr_part_child (id, a) VALUES (1, '{1,2}')`)
+	arrayColsExec(t, db, `INSERT INTO arr_part_parent (id, a) VALUES (1, '{1,2}')`)
+	if got := arrayColsQueryString(t, db, `SELECT a FROM arr_part_parent WHERE id = 1`); got != "{1,2}" {
+		t.Fatalf("partition parent SELECT array col = %q, want {1,2}", got)
+	}
 	if got := arrayColsQueryString(t, db, `SELECT a FROM arr_part_child WHERE id = 1`); got != "{1,2}" {
 		t.Fatalf("partition child array col = %q, want {1,2}", got)
 	}
@@ -607,6 +610,8 @@ func TestArrayColsFailClosed(t *testing.T) {
 		`INSERT INTO strict_arr (id, a) VALUES (2, 'not_an_array')`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, '[1,2,3]')`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, '{1,abc}')`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, ARRAY[[1],[2,3]])`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, ARRAY[ARRAY[1], 2])`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, 123)`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, NULL)`,
 		`UPDATE strict_arr SET a = '{bad}' WHERE id = 1`,

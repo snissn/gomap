@@ -168,6 +168,72 @@ func decodeStoredArrayLeaves(elemType string, v query.Value) query.Value {
 	}
 }
 
+type arrayColStateError struct {
+	code string
+	msg  string
+}
+
+func (e *arrayColStateError) Error() string    { return e.msg }
+func (e *arrayColStateError) SQLState() string { return e.code }
+
+// validateRectangularArrayDims enforces PostgreSQL's rectangular multidimensional
+// array invariant: all sibling elements at a nesting level must either all be
+// scalars or all be subarrays with identical recursive dimensions (SQLSTATE 22P02).
+func validateRectangularArrayDims(v query.Value) ([]int, error) {
+	if v.Kind != query.KindArray {
+		return nil, nil
+	}
+	n := len(v.Elems)
+	if n == 0 {
+		return []int{0}, nil
+	}
+	firstIsArr := v.Elems[0].Kind == query.KindArray
+	var expectedSub []int
+	if firstIsArr {
+		var err error
+		expectedSub, err = validateRectangularArrayDims(v.Elems[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := 1; i < n; i++ {
+		elemIsArr := v.Elems[i].Kind == query.KindArray
+		if elemIsArr != firstIsArr {
+			return nil, &arrayColStateError{
+				code: "22P02",
+				msg:  "multidimensional arrays must have array expressions with matching dimensions",
+			}
+		}
+		if elemIsArr {
+			sub, err := validateRectangularArrayDims(v.Elems[i])
+			if err != nil {
+				return nil, err
+			}
+			if len(sub) != len(expectedSub) {
+				return nil, &arrayColStateError{
+					code: "22P02",
+					msg:  "multidimensional arrays must have array expressions with matching dimensions",
+				}
+			}
+			for j := range sub {
+				if sub[j] != expectedSub[j] {
+					return nil, &arrayColStateError{
+						code: "22P02",
+						msg:  "multidimensional arrays must have array expressions with matching dimensions",
+					}
+				}
+			}
+		}
+	}
+	if !firstIsArr {
+		return []int{n}, nil
+	}
+	dims := make([]int, 1+len(expectedSub))
+	dims[0] = n
+	copy(dims[1:], expectedSub)
+	return dims, nil
+}
+
 func validateJSONArrayLeaves(v query.Value) error {
 	switch v.Kind {
 	case query.KindMissing, query.KindNull:
@@ -226,6 +292,9 @@ func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collecti
 	}
 	if casted.Kind != query.KindArray {
 		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires an array value", col.Name)
+	}
+	if _, err := validateRectangularArrayDims(casted); err != nil {
+		return collections.RowValue{}, err
 	}
 	if strings.EqualFold(col.ArrayElementType, "JSON") {
 		if err := validateJSONArrayLeaves(casted); err != nil {
