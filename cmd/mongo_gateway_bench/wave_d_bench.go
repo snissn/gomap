@@ -361,6 +361,11 @@ func runWaveDChangeStreamE2EPhase(ctx context.Context, cfg config, target *bench
 		}).Err()
 	}()
 
+	// Strip parent deadline so MongoDB Go driver v2 does not inject a duplicate
+	// maxTimeMS field alongside getMoreCmd's explicit maxTimeMS.
+	getMoreCtx, cancelGetMoreCtx := withoutDeadline(ctx)
+	defer cancelGetMoreCtx()
+
 	var (
 		completedOps         int
 		deliveredEvents      int
@@ -389,7 +394,7 @@ func runWaveDChangeStreamE2EPhase(ctx context.Context, cfg config, target *bench
 					{Key: "batchSize", Value: int32(64)},
 					{Key: "maxTimeMS", Value: int64(2000)},
 				}
-				moreRaw, err := db.RunCommand(ctx, getMoreCmd).Raw()
+				moreRaw, err := db.RunCommand(getMoreCtx, getMoreCmd).Raw()
 				if err != nil {
 					sample(time.Since(begin))
 					return fmt.Errorf("getMore event %d: %w", i, err)
