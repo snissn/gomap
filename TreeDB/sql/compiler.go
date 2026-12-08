@@ -1108,14 +1108,6 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		if n.Op == query.OpTextSearchMatch {
-			if isExplicitTextFTSOperand(n.Left) {
-				l = query.Call("TO_TSVECTOR", l)
-			}
-			if isExplicitTextFTSOperand(n.Right) {
-				r = query.Call("PLAINTO_TSQUERY", r)
-			}
-		}
 		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
 
 	case *UnaryExpr:
@@ -1815,6 +1807,13 @@ func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.E
 		}
 		if isFixedCharCastExpr(rightAST) {
 			r = trimTrailingSpacesExpr(r)
+		}
+	} else if op == query.OpTextSearchMatch {
+		if isExplicitTextFTSOperand(leftAST) {
+			l = query.Call("TO_TSVECTOR", l)
+		}
+		if isExplicitTextFTSOperand(rightAST) {
+			r = query.Call("PLAINTO_TSQUERY", r)
 		}
 	}
 	return query.Bin(op, l, r)
