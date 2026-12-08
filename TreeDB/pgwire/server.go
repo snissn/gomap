@@ -3424,7 +3424,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		}
 		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews)
 		scope.paramOIDs = paramOIDs
-		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil
+		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil || (s.Join != nil && (s.Join.Subquery != nil || s.Join.TableFunc != nil))
 		if !extended {
 			if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
 				extended = true
