@@ -2007,6 +2007,12 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 	return false
 }
 
+func isExplicitZeroColumnTable(meta collections.CollectionMeta) bool {
+	return meta.Options.RowSchema == nil &&
+		meta.Options.DeclaredColumns != nil &&
+		len(*meta.Options.DeclaredColumns) == 0
+}
+
 func hasCosineNormalizedF32V1(meta collections.CollectionMeta) bool {
 	for _, vi := range meta.VectorIndexes {
 		if vi.Representation == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
@@ -2149,6 +2155,9 @@ func prepareCosineNormalizedF32V1Batch(
 }
 
 func resolveInsertColumnLayout(meta collections.CollectionMeta, stmt *InsertStmt) (idColIdx int, docColIdx int, err error) {
+	if isExplicitZeroColumnTable(meta) && len(stmt.Columns) > 0 {
+		return -1, -1, fmt.Errorf("treedb/sql: column %q of relation %q does not exist", stmt.Columns[0], meta.Name)
+	}
 	seenCols := make(map[string]struct{}, len(stmt.Columns))
 	for _, c := range stmt.Columns {
 		if _, dup := seenCols[c]; dup {

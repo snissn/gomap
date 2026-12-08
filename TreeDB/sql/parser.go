@@ -3500,6 +3500,18 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleCreate)
 	}
+	if p.isIdentWord("LOCAL") {
+		p.advance()
+		if !p.isIdentWord("TEMP") && !p.isIdentWord("TEMPORARY") {
+			return nil, fmt.Errorf("%w: expected TEMP or TEMPORARY after CREATE LOCAL, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		kw := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		if !p.isIdentWord("TABLE") {
+			return nil, fmt.Errorf("%w: expected TABLE after CREATE LOCAL %s, got %q at offset %d", ErrSyntax, kw, p.cur.Raw, p.cur.Pos)
+		}
+		return p.parseCreateTable(true)
+	}
 	if p.isIdentWord("TEMP") || p.isIdentWord("TEMPORARY") {
 		kw := strings.ToUpper(p.cur.Raw)
 		p.advance()
@@ -3507,6 +3519,18 @@ func (p *parser) parseCreate() (Stmt, error) {
 			return nil, fmt.Errorf("%w: expected TABLE after CREATE %s, got %q at offset %d", ErrSyntax, kw, p.cur.Raw, p.cur.Pos)
 		}
 		return p.parseCreateTable(true)
+	}
+	if p.isIdentWord("UNLOGGED") {
+		p.advance()
+		if !p.isIdentWord("TABLE") {
+			return nil, fmt.Errorf("%w: expected TABLE after CREATE UNLOGGED, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		stmt, err := p.parseCreateTable(false)
+		if err != nil {
+			return nil, err
+		}
+		stmt.Unlogged = true
+		return stmt, nil
 	}
 	if p.isIdentWord("INDEX") {
 		return p.parseCreateIndex(IndexKindBTree, false)
@@ -3934,45 +3958,59 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	}
 	stmt.Name = name
 
+	hasColList := false
 	if p.cur.Kind == TokLParen {
+		hasColList = true
+		stmt.HasColumnList = true
 		p.advance()
 		if p.cur.Kind == TokRParen {
-			return nil, fmt.Errorf("%w: CREATE TABLE column list cannot be empty", ErrSyntax)
-		}
-		var tablePKCol string
-		for {
-			if p.isTableConstraintStart() {
-				if err := p.parseTableConstraint(stmt, &tablePKCol); err != nil {
-					return nil, err
+			p.advance()
+		} else {
+			var tablePKCol string
+			for {
+				if p.cur.Kind == TokLike {
+					lc, err := p.parseCreateTableLikeClause(len(stmt.Columns))
+					if err != nil {
+						return nil, err
+					}
+					stmt.Likes = append(stmt.Likes, lc)
+				} else if p.isTableConstraintStart() {
+					if err := p.parseTableConstraint(stmt, &tablePKCol); err != nil {
+						return nil, err
+					}
+				} else {
+					col, err := p.parseColumnDef()
+					if err != nil {
+						return nil, err
+					}
+					stmt.Columns = append(stmt.Columns, col)
 				}
-			} else {
-				col, err := p.parseColumnDef()
-				if err != nil {
-					return nil, err
+				if p.cur.Kind == TokComma {
+					p.advance()
+					continue
 				}
-				stmt.Columns = append(stmt.Columns, col)
+				break
 			}
-			if p.cur.Kind == TokComma {
-				p.advance()
-				continue
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
 			}
-			break
-		}
-		if _, err := p.expect(TokRParen); err != nil {
-			return nil, err
-		}
-		if tablePKCol != "" {
-			found := false
-			for i := range stmt.Columns {
-				if stmt.Columns[i].Name == tablePKCol {
-					stmt.Columns[i].PrimaryKey = true
-					stmt.Columns[i].Nullable = false
-					found = true
-					break
+			if tablePKCol != "" {
+				found := false
+				for i := range stmt.Columns {
+					if stmt.Columns[i].Name == tablePKCol {
+						stmt.Columns[i].PrimaryKey = true
+						stmt.Columns[i].Nullable = false
+						found = true
+						break
+					}
 				}
-			}
-			if !found {
-				return nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, tablePKCol, stmt.Name)
+				if !found {
+					if len(stmt.Likes) > 0 {
+						stmt.TablePrimaryKey = tablePKCol
+					} else {
+						return nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, tablePKCol, stmt.Name)
+					}
+				}
 			}
 		}
 	}
@@ -4030,7 +4068,7 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 
 	if p.cur.Kind == TokAs {
 		p.advance() // consume AS
-		if len(stmt.Columns) > 0 {
+		if hasColList {
 			return nil, fmt.Errorf("%w: CREATE TABLE ... AS SELECT does not support typed column definitions", ErrSyntax)
 		}
 		var sel *SelectStmt
@@ -4076,6 +4114,53 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	}
 
 	return stmt, nil
+}
+
+func (p *parser) parseCreateTableLikeClause(insertAt int) (CreateTableLikeClause, error) {
+	if _, err := p.expect(TokLike); err != nil {
+		return CreateTableLikeClause{}, err
+	}
+	src, err := p.parseTableName()
+	if err != nil {
+		return CreateTableLikeClause{}, err
+	}
+	lc := CreateTableLikeClause{
+		SourceTable: src,
+		InsertAt:    insertAt,
+	}
+	for p.isIdentWord("INCLUDING") || p.isIdentWord("EXCLUDING") {
+		include := p.isIdentWord("INCLUDING")
+		action := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		if p.cur.Kind != TokIdent && !isSoftIdentKeyword(p.cur.Kind) {
+			return CreateTableLikeClause{}, fmt.Errorf("%w: expected LIKE option after %s, got %q at offset %d", ErrSyntax, action, p.cur.Raw, p.cur.Pos)
+		}
+		opt := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		switch opt {
+		case "DEFAULTS":
+			lc.IncludeDefaults = include
+		case "CONSTRAINTS":
+			lc.IncludeConstraints = include
+		case "INDEXES":
+			lc.IncludeIndexes = include
+		case "ALL":
+			lc.IncludeDefaults = include
+			lc.IncludeConstraints = include
+			lc.IncludeIndexes = include
+		case "COMMENTS", "COMPRESSION", "STATISTICS", "STORAGE":
+			// TreeDB does not persist column comments, compression, extended
+			// statistics, or storage parameters; both INCLUDING and EXCLUDING
+			// are exact no-ops.
+		case "GENERATED", "IDENTITY":
+			if include {
+				return CreateTableLikeClause{}, fmt.Errorf("%w: CREATE TABLE ... LIKE ... INCLUDING %s is not supported", ErrUnsupportedSQL, opt)
+			}
+		default:
+			return CreateTableLikeClause{}, fmt.Errorf("%w: invalid CREATE TABLE ... LIKE option %q after %s", ErrSyntax, opt, action)
+		}
+	}
+	return lc, nil
 }
 
 func isSerialSQLType(typeName string) bool {

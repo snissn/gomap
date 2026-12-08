@@ -525,6 +525,12 @@ func TestSQ4L2FastPathRecallParityAndZeroAllocs(t *testing.T) {
 	if _, err := col.SearchVectorIndexWithBuffer(opts, &buf); err != nil {
 		t.Fatalf("warmup search: %v", err)
 	}
+	if collectionsRaceEnabled {
+		return
+	}
+	if !enterIsolatedVectorAllocationGate(t, "sq4-l2-search-with-buffer") {
+		return
+	}
 	allocs := testing.AllocsPerRun(50, func() {
 		if _, err := col.SearchVectorIndexWithBuffer(opts, &buf); err != nil {
 			t.Fatalf("search: %v", err)
