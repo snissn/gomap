@@ -661,10 +661,14 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		allDocs = append(allDocs, b.docs...)
 	}
 
+	flusher := state.collection
+	if flusher == nil {
+		flusher = c
+	}
 	var insertedIDs [][]byte
 	err := runTypedColumnL0BufferBeforeFlushHook()
 	if err == nil {
-		insertedIDs, err = c.InsertBatch(allIDs, allDocs)
+		insertedIDs, err = flusher.InsertBatch(allIDs, allDocs)
 	}
 	if err == nil {
 		state.totalFlushes.Add(1)
@@ -698,7 +702,7 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 	var retryBatches []bufferedColumnarBatch
 	var batchErrs []error
 	for _, b := range batches {
-		idsOut, bErr := c.InsertBatch(b.ids, b.docs)
+		idsOut, bErr := flusher.InsertBatch(b.ids, b.docs)
 		if bErr != nil {
 			if !isPermanentColumnarBatchError(bErr) {
 				retryBatches = append(retryBatches, b)
@@ -752,8 +756,6 @@ func isPermanentColumnarBatchError(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrPrimaryKeyIndexOmitted) ||
-		errors.Is(err, ErrRLSMissingPrincipal) ||
-		errors.Is(err, ErrRLSDenied) ||
 		errors.Is(err, ErrDocumentExists) {
 		return true
 	}

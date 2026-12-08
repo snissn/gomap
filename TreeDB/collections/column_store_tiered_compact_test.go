@@ -1066,6 +1066,65 @@ func TestL0BufferRLSEnabledHandleBypassesSharedBuffer(t *testing.T) {
 	}
 }
 
+func TestL0BufferRLSCallerFlushPreservesUnrestrictedBufferedRows(t *testing.T) {
+	dir := t.TempDir()
+	d, unrestrictedMgr := tieredCompactOpenDB(t, dir, true)
+	rlsMgr := NewCollectionManager(d)
+	defer func() {
+		_ = rlsMgr.Close()
+		_ = unrestrictedMgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	colUnrestricted := tieredCompactCreateCollection(t, unrestrictedMgr, "rls_flush_preserve_events", cfg)
+	colRLS, err := rlsMgr.OpenCollection("rls_flush_preserve_events")
+	if err != nil {
+		t.Fatalf("rlsMgr.OpenCollection: %v", err)
+	}
+	colRLS.SetRLSPolicy(RLSPolicy{Enabled: true})
+
+	// Unrestricted handle buffers batch 1; RLS handle triggers FlushColumnarBuffer().
+	ids1, docs1 := tieredCompactMakeBatch(1, 3)
+	if res, err := colUnrestricted.InsertBatchColumnarBuffered(ids1, docs1); err != nil || res.Flushed {
+		t.Fatalf("unrestricted InsertBatchColumnarBuffered(1): res=%+v err=%v", res, err)
+	}
+	flushRes, err := colRLS.FlushColumnarBuffer()
+	if err != nil {
+		t.Fatalf("colRLS FlushColumnarBuffer: %v", err)
+	}
+	if !flushRes.Flushed || flushRes.FlushedRows != 3 {
+		t.Fatalf("unexpected flush stats from colRLS: %+v", flushRes)
+	}
+	for _, id := range ids1 {
+		doc, getErr := colUnrestricted.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("batch 1 row %s lost after RLS handle FlushColumnarBuffer: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+
+	// Unrestricted handle buffers batch 2; RLS handle triggers WithColumnarReadSnapshot().
+	ids2, docs2 := tieredCompactMakeBatch(10, 2)
+	if res, err := colUnrestricted.InsertBatchColumnarBuffered(ids2, docs2); err != nil || res.Flushed {
+		t.Fatalf("unrestricted InsertBatchColumnarBuffered(2): res=%+v err=%v", res, err)
+	}
+	if err := colRLS.WithColumnarReadSnapshot(context.Background(), func() error {
+		return nil
+	}); err != nil {
+		t.Fatalf("colRLS WithColumnarReadSnapshot: %v", err)
+	}
+	for _, id := range ids2 {
+		doc, getErr := colUnrestricted.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("batch 2 row %s lost after RLS handle WithColumnarReadSnapshot: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+}
+
 func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)
