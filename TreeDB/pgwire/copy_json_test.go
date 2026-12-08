@@ -498,3 +498,43 @@ func TestPGWire_CopyJSON_ErrorCases(t *testing.T) {
 		t.Fatalf("SELECT after oversized COPY: %+v", res)
 	}
 }
+
+func TestPGWire_CopyJSON_EscapedIDKeyPreserved(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "document", DefaultFormat: collections.DocumentFormatJSON})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+	_ = c.nc.SetDeadline(time.Now().Add(15 * time.Second))
+
+	if res := c.simpleQuery(`CREATE TABLE esc_id_json ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	payload := `{"\u005fid":"k1","v":1}` + "\n" + `{"\u005f\u0069\u0064":"k2","v":2}` + "\n"
+	tag, pgErr, state := runCopyIn(t, c, `COPY esc_id_json FROM STDIN (FORMAT json)`, []byte(payload))
+	if pgErr != nil || tag != "COPY 2" || state != 'I' {
+		t.Fatalf("COPY escaped _id: tag=%q err=%v state=%q", tag, pgErr, state)
+	}
+
+	col, err := env.mgr.OpenCollection("esc_id_json")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for _, id := range []string{"k1", "k2"} {
+		raw, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("col.Get(%q): %v", id, err)
+		}
+		if len(raw) == 0 {
+			t.Fatalf("col.Get(%q) returned empty payload", id)
+		}
+	}
+
+	res := c.simpleQuery(`SELECT _id, v FROM esc_id_json ORDER BY _id ASC`)
+	if res.err != nil || len(res.rows) != 2 {
+		t.Fatalf("SELECT esc_id_json: %+v", res)
+	}
+	if string(res.rows[0][0]) != "k1" || string(res.rows[0][1]) != "1" ||
+		string(res.rows[1][0]) != "k2" || string(res.rows[1][1]) != "2" {
+		t.Fatalf("unexpected rows: %+v", res.rows)
+	}
+}

@@ -991,7 +991,7 @@ func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Colle
 			}
 		}
 		var id []byte
-		if bytes.Contains(line, copyJSONIDNeedle) {
+		if bytes.Contains(line, copyJSONIDNeedle) || bytes.IndexByte(line, '\\') >= 0 {
 			if explicitID, err := jsonparser.GetString(line, "_id"); err == nil && len(explicitID) > 0 {
 				start := len(idArena)
 				idArena = append(idArena, explicitID...)
