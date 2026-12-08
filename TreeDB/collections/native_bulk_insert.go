@@ -611,11 +611,13 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				Key:       item.id,
 			}
 			if walEnabled {
-				canonicalDoc := item.document
-				if isTemplateV1 {
-					canonicalDoc = documents[origIdx]
-				}
-				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: canonicalDoc}
+				// For template-v1, prepareNativeBulkInsertPreimage only reaches
+				// this path when len(tplRecords) == 0 (all referenced templates
+				// already exist and are tracked as tplNS dependencies), and
+				// native_json_composite_replay sets allowTemplateV1Stored=true.
+				// Logging the compact TD1D item.document avoids writing the
+				// redundant TD1I envelope into the Command WAL on every batch.
+				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: item.document}
 			}
 		}
 		if tplDepCount > 0 {
@@ -645,11 +647,13 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				document:   item.document,
 			}
 			if walEnabled {
-				canonicalDoc := item.document
-				if isTemplateV1 {
-					canonicalDoc = documents[origIdx]
-				}
-				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: canonicalDoc}
+				// For template-v1, prepareNativeBulkInsertPreimage only reaches
+				// this path when len(tplRecords) == 0 (all referenced templates
+				// already exist and are tracked as tplNS dependencies), and
+				// native_json_composite_replay sets allowTemplateV1Stored=true.
+				// Logging the compact TD1D item.document avoids writing the
+				// redundant TD1I envelope into the Command WAL on every batch.
+				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: item.document}
 			}
 		}
 

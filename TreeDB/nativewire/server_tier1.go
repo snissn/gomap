@@ -536,7 +536,11 @@ func (s *Server) maxFindAndModifyDocumentBytes(req collections.FindAndModifyRequ
 	// UpsertedID + uvarint(len(Document)) + Document.
 	overhead := int64(1 + 10 + 10)
 	if req.Upsert {
-		overhead += int64(len(req.UpsertID))
+		upsertIDLen := len(req.UpsertID)
+		if upsertIDLen == 0 {
+			upsertIDLen = len(req.DocumentID)
+		}
+		overhead += int64(upsertIDLen)
 	}
 	budget := maxPayload - overhead
 	if budget <= 0 {

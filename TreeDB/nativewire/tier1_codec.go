@@ -740,6 +740,9 @@ func appendFindAndModifyReq(dst []byte, req collections.FindAndModifyRequest) []
 	if req.UpsertIDValue != nil {
 		flags |= 1 << 5
 	}
+	if len(req.DocumentID) > 0 {
+		flags |= 1 << 6
+	}
 	dst = append(dst, flags)
 	dst = appendDocumentFilter(dst, req.Filter)
 	if req.Sort != nil {
@@ -760,6 +763,9 @@ func appendFindAndModifyReq(dst []byte, req collections.FindAndModifyRequest) []
 	}
 	dst = appendVarintU64(dst, uint64(req.MaxScanDocuments))
 	dst = appendVarintU64(dst, uint64(req.MaxResponseBytes))
+	if len(req.DocumentID) > 0 {
+		dst = appendLenBytes(dst, req.DocumentID)
+	}
 	return dst
 }
 
@@ -837,6 +843,12 @@ func decodeFindAndModifyReq(raw []byte) (collections.FindAndModifyRequest, error
 	}
 	req.MaxScanDocuments = int(maxScan)
 	req.MaxResponseBytes = int(maxResp)
+	if flags&(1<<6) != 0 {
+		req.DocumentID, err = r.readBytes()
+		if err != nil {
+			return collections.FindAndModifyRequest{}, err
+		}
+	}
 	return req, nil
 }
 

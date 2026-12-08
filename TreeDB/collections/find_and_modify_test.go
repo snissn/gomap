@@ -317,3 +317,98 @@ func BenchmarkFindAndModifyRemoveSort(b *testing.B) {
 		})
 	}
 }
+
+func TestFindAndModifyDirectDocumentIDFastPath(t *testing.T) {
+	ctx := context.Background()
+	formats := []DocumentFormat{DocumentFormatBSON, DocumentFormatJSON, DocumentFormatTemplateV1}
+
+	for _, standalone := range []bool{false, true} {
+		mode := "legacy"
+		if standalone {
+			mode = "cow"
+		}
+		for _, format := range formats {
+			t.Run(fmt.Sprintf("%s_%s", mode, format), func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, standalone)
+				defer cleanup()
+
+				col := createTier2TestCollection(t, mgr, &CollectionMeta{
+					Name:    "fam_direct_id",
+					Options: CollectionOptions{DocumentFormat: format},
+				})
+
+				for i := 0; i < 32; i++ {
+					id := fmt.Sprintf("d%02d", i)
+					raw := fmt.Sprintf(`{"_id":%q,"seq":%d,"dept":"eng"}`, id, i)
+					if _, err := col.Insert([]byte(id), encodeTestDocForFormat(t, format, raw)); err != nil {
+						t.Fatalf("Insert %s: %v", id, err)
+					}
+				}
+
+				// Direct DocumentID lookup must bypass collection scans even with MaxScanDocuments=1
+				// and no secondary indexes.
+				mut := DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpInc, Path: "seq", Value: FieldInt64(5)}},
+				}
+				res, err := col.FindAndModify(ctx, FindAndModifyRequest{
+					DocumentID:       []byte("d25"),
+					Mutation:         &mut,
+					ReturnNew:        true,
+					MaxScanDocuments: 1,
+				})
+				if err != nil || !res.Found {
+					t.Fatalf("FindAndModify(DocumentID=d25) = (%+v, %v), want Found=true", res, err)
+				}
+				m := decodeTestDocToMap(t, col, format, res.Document)
+				if m["_id"] != "d25" {
+					t.Fatalf("got _id=%v want d25", m["_id"])
+				}
+				if got, ok := m["seq"].(float64); !ok || int64(got) != 30 {
+					t.Fatalf("got seq=%v (%T) want 30", m["seq"], m["seq"])
+				}
+
+				// Filter is still enforced on the direct DocumentID target.
+				miss, err := col.FindAndModify(ctx, FindAndModifyRequest{
+					DocumentID: []byte("d25"),
+					Filter: DocumentFilter{
+						Predicates: []FieldPredicate{{Field: "dept", Op: FilterOpEq, Value: FieldString("ops")}},
+					},
+					Mutation:  &mut,
+					ReturnNew: true,
+				})
+				if err != nil || miss.Found {
+					t.Fatalf("FindAndModify(DocumentID=d25, non-matching filter) = (%+v, %v), want Found=false", miss, err)
+				}
+
+				// Upsert with DocumentID defaults UpsertID to DocumentID when unset.
+				upsertRes, err := col.FindAndModify(ctx, FindAndModifyRequest{
+					DocumentID: []byte("d99"),
+					Mutation: &DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "dept", Value: FieldString("new")}},
+					},
+					Upsert:    true,
+					ReturnNew: true,
+				})
+				if err != nil || !upsertRes.Upserted || !bytes.Equal(upsertRes.UpsertedID, []byte("d99")) {
+					t.Fatalf("FindAndModify(DocumentID=d99, upsert) = (%+v, %v), want Upserted=true id=d99", upsertRes, err)
+				}
+
+				// Remove with DocumentID removes only the targeted document.
+				remRes, err := col.FindAndModify(ctx, FindAndModifyRequest{
+					DocumentID: []byte("d25"),
+					Remove:     true,
+				})
+				if err != nil || !remRes.Found {
+					t.Fatalf("FindAndModify(DocumentID=d25, remove) = (%+v, %v), want Found=true", remRes, err)
+				}
+				afterRem, err := col.FindAndModify(ctx, FindAndModifyRequest{
+					DocumentID: []byte("d25"),
+					Remove:     true,
+				})
+				if err != nil || afterRem.Found {
+					t.Fatalf("second Remove(DocumentID=d25) = (%+v, %v), want Found=false", afterRem, err)
+				}
+			})
+		}
+	}
+}
