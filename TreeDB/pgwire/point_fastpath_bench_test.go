@@ -165,9 +165,9 @@ func TestPGWireUnnamedPortalReuseSafety(t *testing.T) {
 		t.Fatalf("s1 text tag=%q, want tag-7", r.rows[0][1])
 	}
 
-	// 3. SELECT * (returns _id, _doc) and explicit column projection fast path.
+	// 3. SELECT * (expands declared RowSchema columns: id, tag, active, score, raw).
 	r = c.execExtended(t, "sstar", nil, [][]byte{[]byte("2")}, nil, 0)
-	if r.err != nil || len(r.rows) != 1 || len(r.rows[0]) != 2 || !strings.Contains(string(r.rows[0][1]), `"tag":"tag-2"`) {
+	if r.err != nil || len(r.rows) != 1 || len(r.rows[0]) != 5 || string(r.rows[0][0]) != "2" || string(r.rows[0][1]) != "tag-2" {
 		t.Fatalf("sstar failed: err=%v rows=%v", r.err, r.rows)
 	}
 

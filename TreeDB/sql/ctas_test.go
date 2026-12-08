@@ -337,8 +337,8 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if _, err := db.Exec(`CREATE TABLE row_star_nodata AS SELECT * FROM row_star_src WITH NO DATA`); err != nil {
 			t.Fatalf("CTAS SELECT * FROM row table WITH NO DATA: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO row_star_nodata VALUES ('k1', '{"id":1,"label":"a"}')`); err != nil {
-			t.Fatalf("positional INSERT matching (_id, col2) star projection: %v", err)
+		if _, err := db.Exec(`INSERT INTO row_star_nodata VALUES (1, 'a')`); err != nil {
+			t.Fatalf("positional INSERT matching (id, label) star projection: %v", err)
 		}
 	})
 

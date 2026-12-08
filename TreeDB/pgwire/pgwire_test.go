@@ -1856,33 +1856,64 @@ func TestPGWire_SelectStarMatchesSQLProjection(t *testing.T) {
 		t.Fatalf("INSERT star_doc: %v", res.err)
 	}
 
-	// 1) Simple query SELECT * on a 3-column row-schema table must advertise (_id text, _doc json),
-	// matching TreeDB/sql's actual projection instead of advertising bigint for _doc.
+	// 1) Simple query SELECT * on a 3-column row-schema table must expand to declared columns
+	// (id bigint, n bigint, label text), matching TreeDB/sql's actual projection.
 	res := c.simpleQuery(`SELECT * FROM star_tbl`)
 	if res.err != nil {
 		t.Fatalf("simple SELECT * failed: %v", res.err)
 	}
-	if len(res.cols) != 2 {
-		t.Fatalf("simple SELECT * cols=%d, want 2 (%+v)", len(res.cols), res.cols)
+	if len(res.cols) != 3 {
+		t.Fatalf("simple SELECT * cols=%d, want 3 (%+v)", len(res.cols), res.cols)
 	}
-	if res.cols[0].Name != "_id" || res.cols[0].OID != OIDText ||
-		res.cols[1].Name != "_doc" || res.cols[1].OID != OIDJSON {
-		t.Fatalf("simple SELECT * RowDescription = %+v, want (_id:OIDText, _doc:OIDJSON)", res.cols)
+	if res.cols[0].Name != "id" || res.cols[0].OID != OIDInt8 ||
+		res.cols[1].Name != "n" || res.cols[1].OID != OIDInt8 ||
+		res.cols[2].Name != "label" || res.cols[2].OID != OIDText {
+		t.Fatalf("simple SELECT * RowDescription = %+v, want (id:OIDInt8, n:OIDInt8, label:OIDText)", res.cols)
 	}
-	if len(res.rows) != 1 || !strings.Contains(string(res.rows[0][1]), `"alpha"`) {
-		t.Fatalf("simple SELECT * rows = %+v, want 1 row containing alpha", res.rows)
+	if len(res.rows) != 1 || string(res.rows[0][0]) != "1" || string(res.rows[0][1]) != "42" || string(res.rows[0][2]) != "alpha" {
+		t.Fatalf("simple SELECT * rows = %+v, want [1 42 alpha]", res.rows)
 	}
 
-	// 2) Extended protocol (binary format) on row-schema, schemaless, and joined SELECT *
-	// must all agree on (_id:OIDText, _doc:OIDJSON) and scan cleanly without column-count mismatch.
+	// 2) Extended protocol (binary format): row-schema SELECT * expands to declared columns,
+	// while schemaless document SELECT * and joined SELECT * still agree with TreeDB/sql's projection.
 	cases := []struct {
-		name  string
-		query string
-		want  string
+		name     string
+		query    string
+		wantCols []colDesc
+		wantCol  int
+		wantSub  string
 	}{
-		{name: "row_star", query: `SELECT * FROM star_tbl`, want: `"alpha"`},
-		{name: "doc_star", query: `SELECT * FROM star_doc`, want: `"doc_alpha"`},
-		{name: "join_star", query: `SELECT * FROM star_tbl a JOIN star_tbl b ON a.id = b.id`, want: `"alpha"`},
+		{
+			name:  "row_star",
+			query: `SELECT * FROM star_tbl`,
+			wantCols: []colDesc{
+				{Name: "id", OID: OIDInt8, Format: FormatBinary},
+				{Name: "n", OID: OIDInt8, Format: FormatBinary},
+				{Name: "label", OID: OIDText, Format: FormatBinary},
+			},
+			wantCol: 2,
+			wantSub: "alpha",
+		},
+		{
+			name:  "doc_star",
+			query: `SELECT * FROM star_doc`,
+			wantCols: []colDesc{
+				{Name: "_id", OID: OIDText, Format: FormatBinary},
+				{Name: "_doc", OID: OIDJSON, Format: FormatBinary},
+			},
+			wantCol: 1,
+			wantSub: `"doc_alpha"`,
+		},
+		{
+			name:  "join_star",
+			query: `SELECT * FROM star_tbl a JOIN star_tbl b ON a.id = b.id`,
+			wantCols: []colDesc{
+				{Name: "_id", OID: OIDText, Format: FormatBinary},
+				{Name: "_doc", OID: OIDJSON, Format: FormatBinary},
+			},
+			wantCol: 1,
+			wantSub: `"alpha"`,
+		},
 	}
 	for _, tc := range cases {
 		c.writeParse(tc.name, tc.query, nil)
@@ -1899,10 +1930,13 @@ func TestPGWire_SelectStarMatchesSQLProjection(t *testing.T) {
 			t.Fatalf("%s: expected RowDescription, got %q %v", tc.name, typ, err)
 		}
 		cols := parseRowDescription(payload)
-		if len(cols) != 2 ||
-			cols[0].Name != "_id" || cols[0].OID != OIDText || cols[0].Format != FormatBinary ||
-			cols[1].Name != "_doc" || cols[1].OID != OIDJSON || cols[1].Format != FormatBinary {
-			t.Fatalf("%s: RowDescription = %+v, want (_id:OIDText, _doc:OIDJSON) binary", tc.name, cols)
+		if len(cols) != len(tc.wantCols) {
+			t.Fatalf("%s: RowDescription = %+v, want %+v", tc.name, cols, tc.wantCols)
+		}
+		for i, want := range tc.wantCols {
+			if cols[i].Name != want.Name || cols[i].OID != want.OID || cols[i].Format != want.Format {
+				t.Fatalf("%s: RowDescription[%d] = %+v, want %+v", tc.name, i, cols[i], want)
+			}
 		}
 
 		typ, payload, err = c.readMsg()
@@ -1910,8 +1944,8 @@ func TestPGWire_SelectStarMatchesSQLProjection(t *testing.T) {
 			t.Fatalf("%s: expected DataRow, got %q %v", tc.name, typ, err)
 		}
 		row := parseDataRow(payload)
-		if len(row) != 2 || !strings.Contains(string(row[1]), tc.want) {
-			t.Fatalf("%s: DataRow = (%q, %q), want _doc containing %s", tc.name, row[0], row[1], tc.want)
+		if len(row) != len(tc.wantCols) || !strings.Contains(string(row[tc.wantCol]), tc.wantSub) {
+			t.Fatalf("%s: DataRow = %q, want col[%d] containing %s", tc.name, row, tc.wantCol, tc.wantSub)
 		}
 
 		expectCommandComplete(t, c, "SELECT 1")

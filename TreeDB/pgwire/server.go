@@ -2996,15 +2996,23 @@ func astNumParams(ast tdbsql.Stmt) int {
 	}
 }
 
-func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
+func (c *connHandler) lookupCollectionMeta(table string) (collections.CollectionMeta, bool) {
 	if c.srv.mgr == nil || table == "" {
-		return nil
+		return collections.CollectionMeta{}, false
 	}
 	col, err := c.srv.mgr.OpenCollection(table)
 	if err != nil {
+		return collections.CollectionMeta{}, false
+	}
+	return col.Meta(), true
+}
+
+func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
+	meta, ok := c.lookupCollectionMeta(table)
+	if !ok {
 		return nil
 	}
-	return col.Meta().Options.RowSchema
+	return meta.Options.RowSchema
 }
 
 func schemaOIDMap(schema *collections.RowSchema) map[string]uint32 {
@@ -3515,15 +3523,20 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 				// TreeDB/sql expands native SELECT * into declared RowSchema columns
 				// (or 0 columns for explicit zero-column tables), and (_id, _doc) for
 				// schemaless collections.
-				if schema := c.lookupRowSchema(s.From.Name); schema != nil {
-					for _, sc := range schema.Columns {
-						oid := rowColDefToOID(sc)
-						if oid == 0 {
-							oid = OIDText
-						}
-						cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+				if meta, ok := c.lookupCollectionMeta(s.From.Name); ok {
+					if meta.Options.RowSchema == nil && meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) == 0 {
+						continue
 					}
-					continue
+					if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+						for _, sc := range meta.Options.RowSchema.Columns {
+							oid := rowColDefToOID(sc)
+							if oid == 0 {
+								oid = OIDText
+							}
+							cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+						}
+						continue
+					}
 				}
 				cols = append(cols,
 					colDesc{Name: "_id", OID: OIDText},
