@@ -547,7 +547,65 @@ func extractVectorDimsByCol(meta collections.CollectionMeta) map[string]int {
 }
 
 func normalizeCheckExpr(expr string) string {
-	return strings.Join(strings.Fields(strings.TrimSpace(expr)), " ")
+	s := strings.TrimSpace(expr)
+	var b strings.Builder
+	b.Grow(len(s))
+	var quote byte
+	inSpace := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if ch == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i++
+					b.WriteByte(s[i])
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			if inSpace {
+				b.WriteByte(' ')
+				inSpace = false
+			}
+			quote = ch
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			if b.Len() > 0 {
+				inSpace = true
+			}
+			continue
+		}
+		if inSpace {
+			b.WriteByte(' ')
+			inSpace = false
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func normalizeFKAction(action string) string {
+	a := strings.ToUpper(strings.Join(strings.Fields(strings.TrimSpace(action)), " "))
+	if a == "" {
+		return "NO ACTION"
+	}
+	return a
+}
+
+func foreignKeyMatches(a, b collections.RowForeignKeyConstraint) bool {
+	return a.RefTable == b.RefTable &&
+		slices.Equal(a.Columns, b.Columns) &&
+		slices.Equal(a.RefColumns, b.RefColumns) &&
+		normalizeFKAction(a.OnDelete) == normalizeFKAction(b.OnDelete) &&
+		normalizeFKAction(a.OnUpdate) == normalizeFKAction(b.OnUpdate) &&
+		a.Deferrable == b.Deferrable &&
+		a.InitiallyDeferred == b.InitiallyDeferred
 }
 
 func validateAttachChildSchema(parentName string, parentMeta collections.CollectionMeta, childName string, childMeta collections.CollectionMeta) error {
@@ -606,6 +664,21 @@ func validateAttachChildSchema(parentName string, parentMeta collections.Collect
 		for _, pc := range parentMeta.Options.RowSchema.CheckConstraints {
 			if _, ok := childChecks[normalizeCheckExpr(pc.Expr)]; !ok {
 				return partErr("23514", "child table %q is missing check constraint %q (%s)", childName, pc.Name, pc.Expr)
+			}
+		}
+	}
+	if len(parentMeta.Options.RowSchema.ForeignKeys) > 0 {
+		childFKs := childMeta.Options.RowSchema.ForeignKeys
+		for _, pfk := range parentMeta.Options.RowSchema.ForeignKeys {
+			matched := false
+			for _, cfk := range childFKs {
+				if foreignKeyMatches(pfk, cfk) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return partErr("23503", "child table %q is missing foreign key constraint %q referencing %q", childName, pfk.Name, pfk.RefTable)
 			}
 		}
 	}

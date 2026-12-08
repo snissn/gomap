@@ -368,4 +368,29 @@ func TestPartitionAttachDetachW6_CheckConstraintsPrimaryKeyAndRLS(t *testing.T) 
 	if _, err := db.ExecContext(adminCtx, `ALTER TABLE rls_parent ATTACH PARTITION rls_new FOR VALUES FROM (100) TO (200)`); err != nil {
 		t.Fatalf("ATTACH non-conflicting range with AllowBypass: %v", err)
 	}
+
+	// CHECK comparison must preserve whitespace inside string literals ('a  b' != 'a b').
+	w6PartAlterMustExec(t, db, `CREATE TABLE chk_lit_p (id INT, tag TEXT CHECK (tag = 'a  b')) PARTITION BY RANGE (id)`)
+	w6PartAlterMustExec(t, db, `CREATE TABLE chk_lit_bad (id INT, tag TEXT CHECK (tag = 'a b'))`)
+	_, err = db.Exec(`ALTER TABLE chk_lit_p ATTACH PARTITION chk_lit_bad FOR VALUES FROM (0) TO (10)`)
+	w6PartAlterWantSQLState(t, err, "23514", "missing check constraint")
+	w6PartAlterMustExec(t, db, `CREATE TABLE chk_lit_ok (id INT, tag TEXT CHECK (tag   =   'a  b'))`)
+	w6PartAlterMustExec(t, db, `ALTER TABLE chk_lit_p ATTACH PARTITION chk_lit_ok FOR VALUES FROM (0) TO (10)`)
+
+	// Parent FOREIGN KEY constraints must be present with matching actions on attached child.
+	w6PartAlterMustExec(t, db, `CREATE TABLE fk_ref (ref_id INT PRIMARY KEY)`)
+	w6PartAlterMustExec(t, db, `INSERT INTO fk_ref (ref_id) VALUES (1)`)
+	w6PartAlterMustExec(t, db, `CREATE TABLE fk_parent (id INT, ref_id INT REFERENCES fk_ref(ref_id) ON DELETE CASCADE) PARTITION BY RANGE (id)`)
+
+	w6PartAlterMustExec(t, db, `CREATE TABLE fk_child_missing (id INT, ref_id INT)`)
+	_, err = db.Exec(`ALTER TABLE fk_parent ATTACH PARTITION fk_child_missing FOR VALUES FROM (0) TO (10)`)
+	w6PartAlterWantSQLState(t, err, "23503", "missing foreign key constraint")
+
+	w6PartAlterMustExec(t, db, `CREATE TABLE fk_child_wrong_act (id INT, ref_id INT REFERENCES fk_ref(ref_id) ON DELETE RESTRICT)`)
+	_, err = db.Exec(`ALTER TABLE fk_parent ATTACH PARTITION fk_child_wrong_act FOR VALUES FROM (0) TO (10)`)
+	w6PartAlterWantSQLState(t, err, "23503", "missing foreign key constraint")
+
+	w6PartAlterMustExec(t, db, `CREATE TABLE fk_child_ok (id INT, ref_id INT REFERENCES fk_ref(ref_id) ON DELETE CASCADE)`)
+	w6PartAlterMustExec(t, db, `INSERT INTO fk_child_ok (id, ref_id) VALUES (5, 1)`)
+	w6PartAlterMustExec(t, db, `ALTER TABLE fk_parent ATTACH PARTITION fk_child_ok FOR VALUES FROM (0) TO (10)`)
 }
