@@ -848,7 +848,7 @@ func (s *Server) authorizeCommand(name string, command wire.Document, owner int6
 	if target.privilege == authorizationPublic {
 		return target, nil, nil, true
 	}
-	if s.AuthCatalog == nil || s.clusterSubmitterConfigured() {
+	if s.AuthCatalog == nil || (s.clusterSubmitterConfigured() && !s.clusterMultiShardTxnSupported()) {
 		s.authorizationDenied.Add(1)
 		doc, commandErr := commandError(13, "Unauthorized", "not authorized for command "+name)
 		return target, doc, commandErr, false

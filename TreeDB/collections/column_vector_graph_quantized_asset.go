@@ -31,6 +31,7 @@ const (
 	columnVectorGraphQuantizedFP8ScaleColumnName                 = "fp8_scale"
 	columnVectorGraphQuantizedSQ4ScaleColumnName                 = "sq4_scale"
 	columnVectorGraphQuantizedSQ4MinColumnName                   = "sq4_min"
+	columnVectorGraphQuantizedSQ4PathConfigHashFormat            = "%s_quantized_sq4_%016x_%s"
 	columnVectorGraphQuantizedRabitQPathConfigHashFormat         = "%s_quantized_rabitq_1bit_%016x_%s"
 	columnVectorGraphQuantizedRabitQFastScanPathConfigHashFormat = "%s_quantized_rabitq_1bit_fastscan_%016x_%s"
 	columnVectorGraphQuantizedBRQPathConfigHashFormat            = "%s_quantized_brq_1bit_%016x_%s"
@@ -117,6 +118,7 @@ type columnVectorGraphQuantizedAssetLoadStatus struct {
 	ScalarU8CodeSums []uint32
 	RabitQPlan       *rabitq.Plan
 	BRQPlan          *brq.Plan
+	SQ4RotationPlan  *vectorops.FWHTRotationPlan
 	Err              error
 	Health           columnVectorGraphQuantizedAssetHealth
 	OpenNanos        uint64
@@ -1305,6 +1307,10 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 	if _, err := checkedColumnVectorGraphQuantizedRowBytes(rowCount, 8, "sq4 scale+min"); err != nil {
 		return nil, ColumnStoreConfig{}, err
 	}
+	rotPlan, err := vectorops.NewFWHTRotationPlan(def.Dimensions, vectorops.DefaultFWHTRotationSeed)
+	if err != nil {
+		return nil, sourceCfg, fmt.Errorf("collections: column_graph quantized index %q sq4 rotation plan: %w", q.Name, err)
+	}
 	primaryIDs := make([]int64, rowCount)
 	codes := make([]byte, totalCodeBytes)
 	scales := make([]float32, rowCount)
@@ -1315,6 +1321,8 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 		if def.Metric == VectorMetricCosine && !canonicalCosine {
 			f32Row = make([]float32, def.Dimensions)
 		}
+		rotRow := make([]float32, def.Dimensions)
+		rotTmp := make([]float32, def.Dimensions)
 		for rowIdx := lo; rowIdx < hi; rowIdx++ {
 			row := rows[rowIdx]
 			primaryIDs[rowIdx] = int64(rowIdx)
@@ -1345,7 +1353,7 @@ func prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection string, base Co
 				srcVec = row.Vector
 			}
 			dst := codes[rowIdx*packedBytes : (rowIdx+1)*packedBytes]
-			mins[rowIdx], scales[rowIdx] = vectorops.Float32ToSQ4Asymmetric(dst, srcVec)
+			mins[rowIdx], scales[rowIdx] = vectorops.Float32ToSQ4AsymmetricRotated(dst, srcVec, rotPlan, rotRow, rotTmp)
 		}
 		return nil
 	}); err != nil {
@@ -1511,11 +1519,12 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 		if q.Version != 1 {
 			return ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q sq4 version=%d is unsupported", q.Name, q.Version)
 		}
+		cfgHash := vectorops.DefaultSQ4FWHTConfig().Hash64()
 		f32ValType := ColumnStoreValueFloat32
 		columns = []ColumnStoreColumn{
 			{
 				Name:           columnVectorGraphQuantizedPackedCodesColumnName,
-				Path:           def.Field + "_quantized_sq4_codes",
+				Path:           fmt.Sprintf(columnVectorGraphQuantizedSQ4PathConfigHashFormat, def.Field, cfgHash, columnVectorGraphQuantizedPackedCodesColumnName),
 				Owner:          TypedStorageOwnerColumnPart,
 				ValueType:      ColumnStoreValuePackedUint4Vector,
 				ElementsPerRow: def.Dimensions,
@@ -1523,14 +1532,14 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 			},
 			{
 				Name:               columnVectorGraphQuantizedSQ4ScaleColumnName,
-				Path:               def.Field + "_quantized_sq4_scale",
+				Path:               fmt.Sprintf(columnVectorGraphQuantizedSQ4PathConfigHashFormat, def.Field, cfgHash, columnVectorGraphQuantizedSQ4ScaleColumnName),
 				Owner:              TypedStorageOwnerColumnPart,
 				ValueType:          f32ValType,
 				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
 			},
 			{
 				Name:               columnVectorGraphQuantizedSQ4MinColumnName,
-				Path:               def.Field + "_quantized_sq4_min",
+				Path:               fmt.Sprintf(columnVectorGraphQuantizedSQ4PathConfigHashFormat, def.Field, cfgHash, columnVectorGraphQuantizedSQ4MinColumnName),
 				Owner:              TypedStorageOwnerColumnPart,
 				ValueType:          f32ValType,
 				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
@@ -2331,6 +2340,16 @@ func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, c
 						continue
 					}
 					status.BRQPlan = plan
+				case QuantizedVectorCodecSQ4:
+					plan, planErr := vectorops.NewFWHTRotationPlan(def.Dimensions, vectorops.DefaultFWHTRotationSeed)
+					if planErr != nil {
+						status.Prepared = nil
+						status.Err = fmt.Errorf("%w: quantized asset %q sq4 rotation plan: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, planErr)
+						status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+						out[q.Name] = status
+						continue
+					}
+					status.SQ4RotationPlan = plan
 				}
 				status.Health = columnVectorGraphQuantizedAssetHealthHeapCopy
 				if assetSet.Codes.AssetBytes > 0 {
@@ -2711,6 +2730,15 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccess(ctx conte
 			return status, status.Err
 		}
 		status.BRQPlan = plan
+	case QuantizedVectorCodecSQ4:
+		plan, planErr := vectorops.NewFWHTRotationPlan(def.Dimensions, vectorops.DefaultFWHTRotationSeed)
+		if planErr != nil {
+			status.Prepared = nil
+			status.Err = fmt.Errorf("%w: quantized asset %q sq4 rotation plan: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, planErr)
+			status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+			return status, status.Err
+		}
+		status.SQ4RotationPlan = plan
 	}
 	stats := resource.manager.Stats()
 	status.ActiveHandles = stats.ActiveHandles
@@ -3271,10 +3299,11 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 		if q.Version != 1 {
 			return quantizedasset.SchemaDescriptor{}, fmt.Errorf("sq4 version=%d is unsupported", q.Version)
 		}
+		cfg := vectorops.DefaultSQ4FWHTConfig()
 		packedBytes := vectorops.SQ4PackedBytes(def.Dimensions)
 		schema.CodeDimensions = def.Dimensions
 		schema.CodeWidthBits = 4
-		schema.Codec = quantizedasset.CodecDescriptor{Name: q.Codec, Version: q.Version}
+		schema.Codec = quantizedasset.CodecDescriptor{Name: q.Codec, Version: q.Version, ConfigHash: cfg.Hash64(), Config: cfg.CanonicalBytes()}
 		schema.Columns = []quantizedasset.ColumnDescriptor{
 			{
 				Role:             quantizedasset.RolePackedCodes,

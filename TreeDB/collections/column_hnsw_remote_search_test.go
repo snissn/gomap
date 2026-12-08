@@ -1351,3 +1351,91 @@ func TestRemoteDemandPagedHNSW_CompoundAndRangeDeclaredScalarFilter(t *testing.T
 		t.Fatalf("impossible range read %d remote bytes, want 0", got)
 	}
 }
+
+func TestRemoteDemandPagedHNSW_BulkLayer0AdjacencyAndFallback(t *testing.T) {
+	const (
+		totalRows = 4000
+		dims      = 64
+		tenants   = 10
+		topK      = 10
+		efSearch  = 64
+	)
+	fix := buildRemoteHNSWSQ4FilterFixture(t, totalRows, dims, tenants)
+	t.Cleanup(fix.cleanup)
+
+	ctx := context.Background()
+	query := fix.vecs[77]
+	filter := &HybridScalarFilter{IndexName: "idx_tenant", Value: "tenant-0"}
+
+	// (a) Default bulk Layer-0 adjacency path: must match demand-paged results identically.
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	bulkResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      filter,
+	})
+	if err != nil {
+		t.Fatalf("bulk Layer-0 SQ4 search: %v", err)
+	}
+	if len(bulkResp.Results) != topK {
+		t.Fatalf("bulk Layer-0 len=%d want %d", len(bulkResp.Results), topK)
+	}
+
+	// Warm repeat on a DIFFERENT query must read 0 Layer-0 adjacency bytes (only
+	// exact rerank FP32 vectors + docIDs if not cached).
+	fix.resetTrackers()
+	warmSame, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      filter,
+	})
+	if err != nil {
+		t.Fatalf("warm bulk Layer-0 repeat: %v", err)
+	}
+	if len(warmSame.Results) != topK || fix.totalBytesRead() != 0 {
+		t.Fatalf("warm bulk Layer-0 repeat len=%d bytes=%d want len=%d bytes=0", len(warmSame.Results), fix.totalBytesRead(), topK)
+	}
+
+	// (b) Demand-paged fallback when remoteHNSWBulkLayer0MaxBytes = 0 (simulates >160 MiB 10M pack).
+	prevMax := remoteHNSWBulkLayer0MaxBytes
+	remoteHNSWBulkLayer0MaxBytes = 0
+	t.Cleanup(func() { remoteHNSWBulkLayer0MaxBytes = prevMax })
+
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	pagedResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      filter,
+	})
+	if err != nil {
+		t.Fatalf("demand-paged fallback SQ4 search: %v", err)
+	}
+	if len(pagedResp.Results) != len(bulkResp.Results) {
+		t.Fatalf("paged len=%d != bulk len=%d", len(pagedResp.Results), len(bulkResp.Results))
+	}
+	for i := range bulkResp.Results {
+		if !bytes.Equal(pagedResp.Results[i].ID, bulkResp.Results[i].ID) {
+			t.Fatalf("result[%d] mismatch paged=%q bulk=%q", i, pagedResp.Results[i].ID, bulkResp.Results[i].ID)
+		}
+	}
+}

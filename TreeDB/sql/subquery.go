@@ -1235,7 +1235,7 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
 	}
-	if tf.Name == "UNNEST" || tf.Name == "PG_INPUT_ERROR_INFO" || tf.Name == "JSONB_PATH_QUERY" || tf.Name == "JSONB_PATH_QUERY_TZ" {
+	if isPGTableFunc(tf.Name) {
 		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}
 	if tf.Name != "GENERATE_SERIES" {
@@ -2266,7 +2266,7 @@ func collectAliasedSelectOutputColumnsSeen(sel *SelectStmt, colAliases []string,
 
 func collectOrderedTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
 	if ref.TableFunc != nil {
-		return []string{tableFuncOutputColName(ref.TableFunc, ref.Alias, ref.ColumnAliases)}, true
+		return tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases), true
 	}
 	if ref.Subquery != nil {
 		ordered, ok := collectOrderedSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)
@@ -5077,6 +5077,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		l, err := lowerExprForMem(n.Left, tbl, params)
 		if err != nil {
 			return nil, err
+		}
+		if quant, arrArg, ok := isQuantifiedArrayFunc(n.Right); ok {
+			arrExpr, err := lowerExprForMem(arrArg, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
 		}
 		r, err := lowerExprForMem(n.Right, tbl, params)
 		if err != nil {

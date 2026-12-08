@@ -101,6 +101,12 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 			}
 			rows = append(rows, row)
 		}
+	default:
+		var err error
+		cols, rows, err = ec.evalPGTableFuncW6(tf, alias, colAliases, args)
+		if err != nil {
+			return nil, err
+		}
 	}
 	tbl := newMemTable(cols)
 	tbl.databaseName = emptyTbl.databaseName
@@ -198,6 +204,10 @@ func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []st
 			}
 		}
 		return cols
+	default:
+		if cols, ok := tableFuncW6ColumnNames(tf, alias, colAliases); ok {
+			return cols
+		}
 	}
 	return []string{tableFuncOutputColName(tf, alias, colAliases)}
 }

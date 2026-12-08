@@ -1094,6 +1094,13 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
+		if quant, arrArg, ok := isQuantifiedArrayFunc(n.Right); ok {
+			arrExpr, err := c.lowerExprWithGroup(arrArg, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
+		}
 		r, err := c.lowerExprWithGroup(n.Right, inPostGroup, groupKeyNames)
 		if err != nil {
 			return nil, err

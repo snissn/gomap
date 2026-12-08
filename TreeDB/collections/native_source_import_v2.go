@@ -94,6 +94,16 @@ func nativeSourceImportCapacityV2(input VectorPartitionSourceImportChunkV2, ids,
 				return
 			}
 		}
+		if len(col.Float32VectorsFlat) > 0 {
+			var n uint64
+			n, err = nativeTypedCheckedMul(uint64(len(col.Float32VectorsFlat)), 4)
+			if err != nil {
+				return
+			}
+			if err = add(n); err != nil {
+				return
+			}
+		}
 	}
 	// Each provenance record has a fixed digest/five ordinals and one original
 	// bounded string; the same leaf encoder supplies these fields, without JSON.

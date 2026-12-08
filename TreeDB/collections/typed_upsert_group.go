@@ -441,6 +441,11 @@ func typedUpsertGroupInputBytes(ids, retained [][]byte, columns []TypedColumnBat
 				return -1
 			}
 		}
+		if len(column.Float32VectorsFlat) > 0 {
+			if len(column.Float32VectorsFlat) > math.MaxInt/4 || !add(len(column.Float32VectorsFlat)*4) {
+				return -1
+			}
+		}
 	}
 	return total
 }

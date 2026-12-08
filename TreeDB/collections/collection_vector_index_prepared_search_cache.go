@@ -754,9 +754,10 @@ func collectionVectorIndexPreparedQuantizedAssetShareable(status columnVectorGra
 	case QuantizedVectorCodecScalarU8,
 		QuantizedVectorCodecFloat16,
 		QuantizedVectorCodecBFloat16,
-		QuantizedVectorCodecFP8E4M3,
-		QuantizedVectorCodecSQ4:
+		QuantizedVectorCodecFP8E4M3:
 		return true
+	case QuantizedVectorCodecSQ4:
+		return status.SQ4RotationPlan != nil
 	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		return status.RabitQPlan != nil
 	case brq.CodecName:
