@@ -1848,7 +1848,7 @@ func isComparisonBinaryOp(op query.BinaryOp) bool {
 	}
 }
 
-type sqlColTypeLookup func(id *IdentExpr) (collections.RowColType, bool, bool)
+type sqlColTypeLookup func(id *IdentExpr) (collections.RowColumnType, bool, bool)
 
 type sqlJSONBClass uint8
 
@@ -1858,7 +1858,7 @@ const (
 	sqlJSONBNo
 )
 
-func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColType, bool, bool) {
+func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 	if c == nil || id == nil {
 		return 0, false, false
 	}
