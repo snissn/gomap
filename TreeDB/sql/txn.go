@@ -592,6 +592,10 @@ func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v que
 			if v.Kind == query.KindInt64 && v.I64 >= 0 {
 				return query.Uint64Value(uint64(v.I64))
 			}
+		case collections.RowColJSON:
+			if strings.EqualFold(col.ArrayElementType, "BYTEA") {
+				return decodeByteaArrayLeavesFromJSON(v)
+			}
 		case collections.RowColFloat64:
 			switch v.Kind {
 			case query.KindInt64:

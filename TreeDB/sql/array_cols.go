@@ -99,6 +99,51 @@ func encodeByteaArrayLeavesForJSON(v query.Value) query.Value {
 	}
 }
 
+// decodeByteaArrayLeavesFromJSON recursively decodes PG hex-prefixed
+// KindString ("\x...") leaves stored in a BYTEA[] JSON payload back into
+// native KindBytes so expressions such as octet_length(b[1]) see raw bytes.
+func decodeByteaArrayLeavesFromJSON(v query.Value) query.Value {
+	switch v.Kind {
+	case query.KindArray:
+		out := make([]query.Value, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = decodeByteaArrayLeavesFromJSON(e)
+		}
+		return query.ArrayValue(out)
+	case query.KindString:
+		s := v.AsString()
+		if len(s) >= 2 && s[0] == '\\' && (s[1] == 'x' || s[1] == 'X') {
+			if decoded, err := hex.DecodeString(s[2:]); err == nil {
+				return query.BytesValue(decoded)
+			}
+		}
+		return v
+	default:
+		return v
+	}
+}
+
+func validateJSONArrayLeaves(v query.Value) error {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindArray:
+		for _, elem := range v.Elems {
+			if err := validateJSONArrayLeaves(elem); err != nil {
+				return err
+			}
+		}
+		return nil
+	case query.KindString, query.KindBytes:
+		if !json.Valid(v.Bytes) {
+			return fmt.Errorf("invalid input syntax for type json: %q", string(v.Bytes))
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid input syntax for type json: unexpected %s element", v.Kind)
+	}
+}
+
 // evalArrayColRowValue validates and converts an INSERT/UPDATE value for a
 // RowSchema array column (Type == RowColJSON, ArrayElementType != "") into
 // canonical RowColJSON bytes. Accepts ARRAY[...] (KindArray), PG array string
@@ -121,6 +166,11 @@ func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collecti
 	}
 	if casted.Kind != query.KindArray {
 		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires an array value", col.Name)
+	}
+	if strings.EqualFold(col.ArrayElementType, "JSON") {
+		if err := validateJSONArrayLeaves(casted); err != nil {
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid json array element: %w", col.Name, err)
+		}
 	}
 	if strings.EqualFold(col.ArrayElementType, "BYTEA") {
 		casted = encodeByteaArrayLeavesForJSON(casted)
@@ -156,6 +206,18 @@ func rowSchemaHasArrayCol(schema *collections.RowSchema, colName string) bool {
 	for _, c := range schema.Columns {
 		if c.Name == colName {
 			return c.ArrayElementType != ""
+		}
+	}
+	return false
+}
+
+func rowSchemaIsByteaArrayCol(schema *collections.RowSchema, colName string) bool {
+	if schema == nil || colName == "" {
+		return false
+	}
+	for _, c := range schema.Columns {
+		if c.Name == colName {
+			return strings.EqualFold(c.ArrayElementType, "BYTEA")
 		}
 	}
 	return false

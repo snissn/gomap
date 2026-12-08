@@ -23,7 +23,7 @@ func arrayColsOpenRowDB(t *testing.T) (*stdsql.DB, *collections.CollectionManage
 
 func arrayColsOpenNativeTxDB(t *testing.T) (*stdsql.DB, *collections.CollectionManager, func()) {
 	t.Helper()
-	mgr, closeMgr := openNativeSQLTestManager(t, t.TempDir())
+	mgr, closeMgr := openNativeSQLTestManager(t)
 	db := tdbsql.OpenDB(mgr)
 	return db, mgr, func() {
 		_ = db.Close()
@@ -145,6 +145,28 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("SELECT %s = %q, want %q", tc.col, got, tc.want)
 		}
+	}
+
+	// BYTEA[] elements must decode back to raw bytes on read (octet_length = 4, not 10).
+	var byteaLen int64
+	if err := db.QueryRowContext(context.Background(), `SELECT octet_length(bin[1]) FROM arr_types WHERE id = 1`).Scan(&byteaLen); err != nil {
+		t.Fatalf("SELECT octet_length(bin[1]): %v", err)
+	}
+	if byteaLen != 4 {
+		t.Fatalf("octet_length(bin[1]) = %d, want 4", byteaLen)
+	}
+
+	// GROUP BY on array column still formats in PG array text format.
+	if got := arrayColsQueryString(t, db, `SELECT i4 FROM arr_types GROUP BY i4`); got != "{10,20,30}" {
+		t.Fatalf("SELECT i4 GROUP BY i4 = %q, want {10,20,30}", got)
+	}
+
+	// CTE with column alias and derived table preserve PG array text formatting.
+	if got := arrayColsQueryString(t, db, `WITH c(vals) AS (SELECT i4 FROM arr_types WHERE id = 1) SELECT vals FROM c`); got != "{10,20,30}" {
+		t.Fatalf("CTE renamed array col = %q, want {10,20,30}", got)
+	}
+	if got := arrayColsQueryString(t, db, `SELECT sub.i4 FROM (SELECT t.i4 FROM arr_types t WHERE t.id = 1) AS sub`); got != "{10,20,30}" {
+		t.Fatalf("derived normalized array col = %q, want {10,20,30}", got)
 	}
 
 	// Verify information_schema.columns reports ARRAY and PostgreSQL udt_name.
@@ -415,6 +437,13 @@ func TestArrayColsFailClosed(t *testing.T) {
 	}
 
 	// Malformed array literals, wrong types, NOT NULL violations, and nested path updates fail closed.
+	arrayColsExec(t, db, `CREATE TABLE strict_json_arr (id INT PRIMARY KEY, j JSON[]) ENGINE = row`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO strict_json_arr (id, j) VALUES (1, ARRAY['not valid json'])`); err == nil {
+		t.Fatalf("expected error for invalid JSON element in JSON[] column")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO strict_json_arr (id, j) VALUES (1, '{"not valid json"}')`); err == nil {
+		t.Fatalf("expected error for invalid JSON element in JSON[] PG literal")
+	}
 	badDMLs := []string{
 		`INSERT INTO strict_arr (id, a) VALUES (2, 'not_an_array')`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, '[1,2,3]')`,

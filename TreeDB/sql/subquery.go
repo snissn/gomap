@@ -221,6 +221,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	}
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
+	out.asPGArrayCols = tbl.asPGArrayCols
 	out.rootAliases = tbl.rootAliases
 	out.rows = tbl.rows
 	return out
@@ -475,6 +476,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 				}
 				renamed := newMemTable(cte.Columns)
+				renamed.asPGArrayCols = mat.asPGArrayCols
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
@@ -1250,6 +1252,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	}
 	out := newMemTable(newCols)
 	out.hidden = tbl.hidden
+	out.asPGArrayCols = tbl.asPGArrayCols
 	out.databaseName = tbl.databaseName
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
@@ -1559,7 +1562,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		for _, cn := range schemaColNames {
 			cols = append(cols, cn)
-			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(cn)})
+			expr := query.Field(cn)
+			if rowSchemaIsByteaArrayCol(meta.Options.RowSchema, cn) {
+				expr = query.Call("CAST", expr, query.Lit(query.StringValue("BYTEA[]")))
+			}
+			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
 		}
 		docColIdx := -1
 		if !hasDoc {
@@ -3663,6 +3670,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 						return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
 					}
 					renamed := newMemTable(cte.Columns)
+					renamed.asPGArrayCols = mat.asPGArrayCols
 					renamed.rows = mat.rows
 					mat = renamed
 				} else {

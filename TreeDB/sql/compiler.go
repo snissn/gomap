@@ -455,6 +455,12 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			}
 		}
 
+		isPGArrayOut := false
+		if id, ok := item.Expr.(*IdentExpr); ok {
+			if rowSchemaHasArrayCol(c.meta.Options.RowSchema, c.stripPrimaryPrefix(id.Path())) {
+				isPGArrayOut = true
+			}
+		}
 		qe, err := c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
 		if err != nil {
 			return plan, err
@@ -466,7 +472,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			Expr: qe,
 		})
 		c.outColumns = append(c.outColumns, colName)
-		if qe != nil && qe.Kind == query.ExprFieldRef && rowSchemaHasArrayCol(c.meta.Options.RowSchema, qe.Path) {
+		if isPGArrayOut || (qe != nil && qe.Kind == query.ExprFieldRef && rowSchemaHasArrayCol(c.meta.Options.RowSchema, qe.Path)) {
 			markAsPGArrayCol(&c.asPGArrayCols, outIdx)
 		}
 		orderExpr := qe
@@ -1039,6 +1045,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 		}
 		path := c.stripPrimaryPrefix(n.Path())
+		if rowSchemaIsByteaArrayCol(c.meta.Options.RowSchema, path) {
+			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue("BYTEA[]"))), nil
+		}
 		return query.Field(path), nil
 
 	case *JSONPathExpr:
