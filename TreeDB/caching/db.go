@@ -5586,22 +5586,51 @@ func (db *DB) ValueLogRetainedPaths() []string {
 // PruneRetainedValueLogsForMaintenance runs a synchronous retained value-log
 // prune before full backend maintenance computes reclaim candidates.
 func (db *DB) PruneRetainedValueLogsForMaintenance() {
+	_ = db.PruneRetainedValueLogsForMaintenanceContext(context.Background())
+}
+
+// PruneRetainedValueLogsForMaintenanceContext runs a synchronous retained
+// value-log prune before full backend maintenance computes reclaim candidates,
+// preempting any opportunistic background prune and respecting ctx cancellation.
+func (db *DB) PruneRetainedValueLogsForMaintenanceContext(ctx context.Context) error {
 	if db == nil || !db.valueLogEnabled() {
-		return
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	for {
-		db.waitForRetainedValueLogPrune()
-		if _, ran := db.runRetainedValueLogPruneInline(true, nil); ran {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Preempt any opportunistic background prune before waiting so callers
+		// holding writeMu (e.g. BeginValueLogMaintenanceFence) cannot deadlock
+		// with an auto-checkpoint holding checkpointing=true while waiting for
+		// writeMu and a background prune waiting on checkpointCond for
+		// checkpointing to clear.
+		db.cancelBackgroundRetainedValueLogPrune(errRetainedPrunePreempted)
+		if err := db.waitForRetainedValueLogPruneContext(ctx); err != nil {
+			return err
+		}
+		if _, ran := db.runRetainedValueLogPruneInlineWithContext(ctx, true, nil); ran {
+			return ctx.Err()
 		}
 		db.retainedPruneMu.Lock()
 		done := db.retainedPruneDone
+		bg := db.retainedPruneBackground
 		closing := db.closing.Load()
 		db.retainedPruneMu.Unlock()
 		if closing || done == nil {
-			return
+			return ctx.Err()
 		}
-		<-done
+		if bg {
+			db.cancelBackgroundRetainedValueLogPrune(errRetainedPrunePreempted)
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -5774,7 +5803,7 @@ func (db *DB) ReclaimObservedValueLogSources(ctx context.Context, ids []uint32) 
 		return stats, err
 	}
 	finishRotateFence()
-	if err := db.Checkpoint(); err != nil {
+	if err := db.CheckpointContext(ctx); err != nil {
 		return stats, err
 	}
 	run := func() error {
@@ -5900,7 +5929,9 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	db.writeMu.Lock()
+	if err := lockCheckpointWriteMutexContext(ctx, &db.writeMu); err != nil {
+		return nil, err
+	}
 	unlock := func() {
 		db.writeMu.Unlock()
 	}
@@ -5943,6 +5974,10 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 	}
 	if db.indexOuterLeavesInValueLog {
 		for _, l := range db.leafLogAppendLanesSnapshot() {
+			if err := ctx.Err(); err != nil {
+				unlock()
+				return nil, err
+			}
 			if l == nil {
 				continue
 			}
@@ -5973,7 +6008,9 @@ func (db *DB) rotateObservedValueLogSources(ctx context.Context, ids map[uint32]
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	db.writeMu.Lock()
+	if err := lockCheckpointWriteMutexContext(ctx, &db.writeMu); err != nil {
+		return err
+	}
 	defer db.writeMu.Unlock()
 	for i := range db.lanes {
 		if err := ctx.Err(); err != nil {
@@ -6198,6 +6235,7 @@ type backendPointerProjectionIterator interface {
 var (
 	errForegroundWritesResumed         = errors.New("cachingdb: foreground writes resumed")
 	errRetainedPruneCloseCanceled      = errors.New("cachingdb: retained prune canceled by close")
+	errRetainedPrunePreempted          = errors.New("cachingdb: retained prune preempted by maintenance")
 	errRetainedPruneScanBudgetExceeded = errors.New("cachingdb: retained prune live-ID scan budget exceeded")
 )
 
@@ -6302,6 +6340,9 @@ func (db *DB) observeRetainedPruneAbortError(out *retainedValueLogPruneStats, er
 	}
 	if errors.Is(err, errForegroundWritesResumed) {
 		out.AbortedForegroundWrites = true
+		return true
+	}
+	if errors.Is(err, errRetainedPrunePreempted) {
 		return true
 	}
 	if errors.Is(err, errRetainedPruneScanBudgetExceeded) {
@@ -7631,8 +7672,14 @@ const (
 	retainedPruneQuietWaitStopped
 )
 
-func (db *DB) waitForRetainedValueLogPruneQuietOrForce(quietWindow time.Duration) retainedPruneQuietWaitResult {
+func (db *DB) waitForRetainedValueLogPruneQuietOrForce(ctx context.Context, quietWindow time.Duration) retainedPruneQuietWaitResult {
 	if db == nil {
+		return retainedPruneQuietWaitStopped
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if db.closing.Load() || ctx.Err() != nil {
 		return retainedPruneQuietWaitStopped
 	}
 	if quietWindow <= 0 {
@@ -7644,10 +7691,7 @@ func (db *DB) waitForRetainedValueLogPruneQuietOrForce(quietWindow time.Duration
 	ticker := time.NewTicker(foregroundMaintenancePollInterval())
 	defer ticker.Stop()
 	for {
-		if db.closing.Load() {
-			if db.retainedPruneForceRequested.Swap(false) {
-				return retainedPruneQuietWaitForced
-			}
+		if db.closing.Load() || ctx.Err() != nil {
 			return retainedPruneQuietWaitStopped
 		}
 		if db.retainedPruneForceRequested.Swap(false) {
@@ -7665,10 +7709,9 @@ func (db *DB) waitForRetainedValueLogPruneQuietOrForce(quietWindow time.Duration
 			return retainedPruneQuietWaitAdmitted
 		}
 		select {
+		case <-ctx.Done():
+			return retainedPruneQuietWaitStopped
 		case <-db.closeCh:
-			if db.retainedPruneForceRequested.Swap(false) {
-				return retainedPruneQuietWaitForced
-			}
 			return retainedPruneQuietWaitStopped
 		case <-ticker.C:
 		}
@@ -7954,7 +7997,11 @@ func (db *DB) scheduleRetainedValueLogPruneWithForce(force bool) {
 			go func(done <-chan struct{}) {
 				defer db.wg.Done()
 				if done != nil {
-					<-done
+					select {
+					case <-done:
+					case <-db.closeCh:
+						return
+					}
 				}
 				if db == nil || db.closing.Load() {
 					return
@@ -7967,27 +8014,30 @@ func (db *DB) scheduleRetainedValueLogPruneWithForce(force bool) {
 		return
 	}
 	done := make(chan struct{})
+	pruneCtx, pruneCancel := context.WithCancelCause(context.Background())
 	db.retainedPruneDone = done
+	db.retainedPruneCancel = pruneCancel
+	db.retainedPruneBackground = true
 	db.retainedPruneMu.Unlock()
 	go func() {
-		var pruneCancel context.CancelCauseFunc
 		defer func() {
-			if pruneCancel != nil {
-				pruneCancel(context.Canceled)
-			}
+			pruneCancel(context.Canceled)
 			db.retainedPruneMu.Lock()
 			close(done)
 			if db.retainedPruneRunningDone == done {
 				db.retainedPruneRunningDone = nil
-				db.retainedPruneCancel = nil
 			}
-			db.retainedPruneDone = nil
+			if db.retainedPruneDone == done {
+				db.retainedPruneCancel = nil
+				db.retainedPruneBackground = false
+				db.retainedPruneDone = nil
+			}
 			db.retainedPruneMu.Unlock()
 		}()
 		requestedForce := db.retainedPruneForceRequested.Swap(false)
 		effectiveForce := force || requestedForce
 		if !effectiveForce {
-			quietWaitResult := db.waitForRetainedValueLogPruneQuietOrForce(retainedPruneQuietWindow)
+			quietWaitResult := db.waitForRetainedValueLogPruneQuietOrForce(pruneCtx, retainedPruneQuietWindow)
 			if hook := db.testRetainedPruneQuietWaitExitHook; hook != nil {
 				hook(quietWaitResult)
 			}
@@ -8005,6 +8055,13 @@ func (db *DB) scheduleRetainedValueLogPruneWithForce(force bool) {
 				return
 			}
 		}
+		if pruneCtx.Err() != nil {
+			if db.closing.Load() {
+				db.retainedValueLogPruneScheduleSkipClosing.Add(1)
+				db.observeRetainedValueLogPruneCloseAbort(effectiveForce, false, 0)
+			}
+			return
+		}
 		if !db.shouldScheduleRetainedValueLogPruneWithForce(effectiveForce) {
 			closed := db.valueLogRetainedClosedBytes.Load()
 			if closed <= 0 {
@@ -8018,17 +8075,23 @@ func (db *DB) scheduleRetainedValueLogPruneWithForce(force bool) {
 		// cutovers or other backend maintenance windows. Mark it running only now,
 		// after quiet-window admission and pressure checks have passed. Scheduled
 		// quiet-wait sleepers must not block generational maintenance.
-		pruneCtx, cancel := context.WithCancelCause(context.Background())
-		pruneCancel = cancel
 		db.retainedPruneMu.Lock()
+		if pruneCtx.Err() != nil {
+			db.retainedPruneMu.Unlock()
+			if db.closing.Load() {
+				db.observeRetainedValueLogPruneCloseAbort(effectiveForce, false, 0)
+			}
+			return
+		}
 		db.retainedPruneRunningDone = done
-		db.retainedPruneCancel = cancel
 		db.retainedPruneMu.Unlock()
 		db.checkpointMu.Lock()
 		for db.checkpointing.Load() || db.maintenanceActive.Load() {
-			if db.closing.Load() {
+			if db.closing.Load() || pruneCtx.Err() != nil {
 				db.checkpointMu.Unlock()
-				db.observeRetainedValueLogPruneCloseAbort(effectiveForce, false, 0)
+				if db.closing.Load() {
+					db.observeRetainedValueLogPruneCloseAbort(effectiveForce, false, 0)
+				}
 				return
 			}
 			db.checkpointCond.Wait()
@@ -8092,15 +8155,51 @@ func (db *DB) cancelActiveRetainedValueLogPrune() {
 	}
 }
 
-func (db *DB) waitForRetainedValueLogPrune() {
+func (db *DB) cancelBackgroundRetainedValueLogPrune(cause error) {
 	if db == nil || !db.valueLogEnabled() {
 		return
 	}
 	db.retainedPruneMu.Lock()
+	var cancel context.CancelCauseFunc
+	if db.retainedPruneBackground {
+		cancel = db.retainedPruneCancel
+	}
+	db.retainedPruneMu.Unlock()
+	if cancel != nil {
+		cancel(cause)
+	}
+	if db.checkpointCond != nil {
+		db.checkpointMu.Lock()
+		db.checkpointCond.Broadcast()
+		db.checkpointMu.Unlock()
+	}
+}
+
+func (db *DB) waitForRetainedValueLogPrune() {
+	_ = db.waitForRetainedValueLogPruneContext(context.Background())
+}
+
+func (db *DB) waitForRetainedValueLogPruneContext(ctx context.Context) error {
+	if db == nil || !db.valueLogEnabled() {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	db.retainedPruneMu.Lock()
 	done := db.retainedPruneDone
 	db.retainedPruneMu.Unlock()
-	if done != nil {
-		<-done
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -8111,8 +8210,12 @@ func (db *DB) waitForActiveRetainedValueLogPrune() {
 	db.retainedPruneMu.Lock()
 	done := db.retainedPruneRunningDone
 	db.retainedPruneMu.Unlock()
-	if done != nil {
-		<-done
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-db.closeCh:
 	}
 }
 
@@ -8143,6 +8246,7 @@ func (db *DB) runRetainedValueLogPruneInlineWithContext(ctx context.Context, for
 	db.retainedPruneDone = done
 	db.retainedPruneRunningDone = done
 	db.retainedPruneCancel = pruneCancel
+	db.retainedPruneBackground = false
 	db.retainedPruneMu.Unlock()
 	defer func() {
 		pruneCancel(context.Canceled)
@@ -8150,9 +8254,12 @@ func (db *DB) runRetainedValueLogPruneInlineWithContext(ctx context.Context, for
 		close(done)
 		if db.retainedPruneRunningDone == done {
 			db.retainedPruneRunningDone = nil
-			db.retainedPruneCancel = nil
 		}
-		db.retainedPruneDone = nil
+		if db.retainedPruneDone == done {
+			db.retainedPruneCancel = nil
+			db.retainedPruneBackground = false
+			db.retainedPruneDone = nil
+		}
 		db.retainedPruneMu.Unlock()
 	}()
 
@@ -10208,6 +10315,7 @@ type DB struct {
 	retainedPruneDone                                            chan struct{}
 	retainedPruneRunningDone                                     chan struct{}
 	retainedPruneCancel                                          context.CancelCauseFunc
+	retainedPruneBackground                                      bool
 	vlogGenerationRemapSuccesses                                 atomic.Uint64
 	vlogGenerationRemapFailures                                  atomic.Uint64
 	vlogGenerationRewriteBytesIn                                 atomic.Uint64
