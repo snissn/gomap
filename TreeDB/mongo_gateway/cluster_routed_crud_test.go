@@ -445,9 +445,9 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 		t.Fatalf("unordered update did not commit both surviving entries: led-1=%+v led-2=%+v", got1, got2)
 	}
 
-	// 3. Routed multi-shard aggregate with $lookup must fail closed with
-	// CommandNotSupported (115).
-	_, lookupErr := ledger.Aggregate(ctx, mongo.Pipeline{
+	// 3. Routed multi-shard aggregate with $lookup executes via ReadIndex-fenced
+	// cross-shard collection resolution.
+	lookupCur, lookupErr := ledger.Aggregate(ctx, mongo.Pipeline{
 		{{Key: "$lookup", Value: bson.D{
 			{Key: "from", Value: "accounts"},
 			{Key: "localField", Value: "account"},
@@ -455,28 +455,32 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 			{Key: "as", Value: "acct"},
 		}}},
 	})
-	if lookupErr == nil {
-		t.Fatalf("expected routed aggregate $lookup to fail closed, got nil")
+	if lookupErr != nil {
+		t.Fatalf("expected routed aggregate $lookup to succeed, got: %v", lookupErr)
 	}
-	var cmdErr mongo.CommandError
-	if !errors.As(lookupErr, &cmdErr) || cmdErr.Code != commandCodeCommandNotSupported {
-		t.Fatalf("expected CommandNotSupported (code %d) for routed $lookup, got: %v", commandCodeCommandNotSupported, lookupErr)
+	var lookupDocs []bson.M
+	if err := lookupCur.All(ctx, &lookupDocs); err != nil {
+		t.Fatalf("lookupCur.All: %v", err)
+	}
+	if len(lookupDocs) == 0 {
+		t.Fatalf("expected non-empty routed $lookup result")
 	}
 
-	// 4. Retryable writes (txnNumber without transaction markers) must be rejected
-	// cleanly so replayed mutations cannot double-apply.
+	// 4. Stray transaction markers on non-transactional routed writes must still
+	// be rejected, while valid retryable writes (lsid + positive txnNumber) are
+	// deduplicated cleanly.
 	lsid := testSessionDoc(0xC7)
-	retryErr := db.RunCommand(ctx, bson.D{
+	strayErr := db.RunCommand(ctx, bson.D{
 		{Key: "update", Value: "ledger"},
 		{Key: "updates", Value: bson.A{bson.D{
 			{Key: "q", Value: bson.D{{Key: "_id", Value: "led-1"}}},
 			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "amount", Value: int32(1)}}}}},
 		}}},
 		{Key: "lsid", Value: lsid},
-		{Key: "txnNumber", Value: int64(1)},
+		{Key: "txnNumber", Value: int64(-1)},
 	}).Err()
-	if retryErr == nil {
-		t.Fatalf("expected retryable routed update with txnNumber to be rejected, got nil")
+	if strayErr == nil {
+		t.Fatalf("expected routed update with non-positive txnNumber to be rejected, got nil")
 	}
 
 	// 5. Routed find with limit: 1 on shard-2 must stop before MaxFindScanDocuments
@@ -588,5 +592,174 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 	}
 	if eqDel.DeletedCount != 1 {
 		t.Fatalf("expected deleted=1 for compound exact-_id delete, got %+v", eqDel)
+	}
+}
+
+func TestClusterRoutedCRUD_CrossShardAndSelfLookup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	_, client := openTestRoutedCRUDCluster(t, ctx)
+	db := client.Database("app")
+	accounts := db.Collection("accounts")
+	ledger := db.Collection("ledger")
+
+	if _, err := accounts.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "acc-1"}, {Key: "owner", Value: "alice"}},
+		bson.D{{Key: "_id", Value: "acc-2"}, {Key: "owner", Value: "bob"}},
+	}); err != nil {
+		t.Fatalf("accounts.InsertMany: %v", err)
+	}
+	if _, err := ledger.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "led-1"}, {Key: "accountId", Value: "acc-1"}, {Key: "amount", Value: int32(100)}},
+		bson.D{{Key: "_id", Value: "led-2"}, {Key: "accountId", Value: "acc-1"}, {Key: "amount", Value: int32(250)}, {Key: "parentId", Value: "led-1"}},
+		bson.D{{Key: "_id", Value: "led-3"}, {Key: "accountId", Value: "acc-2"}, {Key: "amount", Value: int32(50)}},
+	}); err != nil {
+		t.Fatalf("ledger.InsertMany: %v", err)
+	}
+
+	// 1. Cross-shard $lookup: app.accounts (shard-1) joining from: "ledger" (shard-2).
+	cur, err := accounts.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "_id", Value: "acc-1"}}}},
+		{{Key: "$lookup", Value: bson.D{
+			{Key: "from", Value: "ledger"},
+			{Key: "localField", Value: "_id"},
+			{Key: "foreignField", Value: "accountId"},
+			{Key: "as", Value: "entries"},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("cross-shard accounts.Aggregate($lookup ledger): %v", err)
+	}
+	var crossDocs []bson.M
+	if err := cur.All(ctx, &crossDocs); err != nil {
+		t.Fatalf("cross-shard cur.All: %v", err)
+	}
+	if len(crossDocs) != 1 {
+		t.Fatalf("expected 1 cross-shard lookup doc, got %d (%+v)", len(crossDocs), crossDocs)
+	}
+	entries, ok := crossDocs[0]["entries"].(bson.A)
+	if !ok || len(entries) != 2 {
+		t.Fatalf("expected 2 joined ledger entries for acc-1, got %T %+v", crossDocs[0]["entries"], crossDocs[0]["entries"])
+	}
+
+	// 2. Self-$lookup on shard-2: app.ledger (shard-2) joining from: "ledger" (shard-2).
+	selfCur, err := ledger.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "_id", Value: "led-2"}}}},
+		{{Key: "$lookup", Value: bson.D{
+			{Key: "from", Value: "ledger"},
+			{Key: "localField", Value: "parentId"},
+			{Key: "foreignField", Value: "_id"},
+			{Key: "as", Value: "parent"},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("self-$lookup ledger.Aggregate($lookup ledger): %v", err)
+	}
+	var selfDocs []bson.M
+	if err := selfCur.All(ctx, &selfDocs); err != nil {
+		t.Fatalf("self-$lookup cur.All: %v", err)
+	}
+	if len(selfDocs) != 1 {
+		t.Fatalf("expected 1 self-lookup doc, got %d (%+v)", len(selfDocs), selfDocs)
+	}
+	parents, ok := selfDocs[0]["parent"].(bson.A)
+	if !ok || len(parents) != 1 {
+		t.Fatalf("expected 1 joined parent ledger entry for led-2, got %T %+v", selfDocs[0]["parent"], selfDocs[0]["parent"])
+	}
+}
+
+func TestClusterRoutedCRUD_RetryableWriteDeduplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	_, client := openTestRoutedCRUDCluster(t, ctx)
+	db := client.Database("app")
+	ledger := db.Collection("ledger")
+
+	if _, err := ledger.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "ctr-1"},
+		{Key: "count", Value: int32(0)},
+	}); err != nil {
+		t.Fatalf("ledger.InsertOne(ctr-1): %v", err)
+	}
+
+	lsid := bson.D{{Key: "id", Value: bson.Binary{
+		Subtype: 4,
+		Data:    []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+	}}}
+
+	// 1. Replay the exact same retryable $inc update (lsid + txnNumber: 1) twice on shard-2.
+	updCmd := bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ctr-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(1)}}}}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+	}
+	var updRes1, updRes2 bson.M
+	if err := db.RunCommand(ctx, updCmd).Decode(&updRes1); err != nil {
+		t.Fatalf("retryable update #1: %v", err)
+	}
+	if err := db.RunCommand(ctx, updCmd).Decode(&updRes2); err != nil {
+		t.Fatalf("retryable update #2 (replay): %v", err)
+	}
+	if updRes1["ok"] != 1.0 || updRes2["ok"] != 1.0 {
+		t.Fatalf("expected ok:1 for both retryable updates, got %+v and %+v", updRes1, updRes2)
+	}
+
+	var ctrDoc bson.M
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "ctr-1"}}).Decode(&ctrDoc); err != nil {
+		t.Fatalf("FindOne(ctr-1) after replayed update: %v", err)
+	}
+	if ctrDoc["count"] != int32(1) {
+		t.Fatalf("expected stored count=1 after replayed retryable $inc, got %#v", ctrDoc["count"])
+	}
+
+	// 2. Replay the exact same retryable insert (lsid + txnNumber: 2) twice on shard-2.
+	insCmd := bson.D{
+		{Key: "insert", Value: "ledger"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "retry-ins-1"}, {Key: "v", Value: "ok"}},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+	}
+	var insRes1, insRes2 bson.M
+	if err := db.RunCommand(ctx, insCmd).Decode(&insRes1); err != nil {
+		t.Fatalf("retryable insert #1: %v", err)
+	}
+	if err := db.RunCommand(ctx, insCmd).Decode(&insRes2); err != nil {
+		t.Fatalf("retryable insert #2 (replay): %v", err)
+	}
+	if insRes1["ok"] != 1.0 || insRes1["n"] != int32(1) || insRes2["ok"] != 1.0 || insRes2["n"] != int32(1) {
+		t.Fatalf("expected ok:1,n:1 for both retryable inserts, got %+v and %+v", insRes1, insRes2)
+	}
+
+	// 3. A different txnNumber: 3 executes normally and increments the counter to 2.
+	updCmd3 := bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ctr-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(1)}}}}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+	}
+	var updRes3 bson.M
+	if err := db.RunCommand(ctx, updCmd3).Decode(&updRes3); err != nil {
+		t.Fatalf("retryable update txnNumber=3: %v", err)
+	}
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "ctr-1"}}).Decode(&ctrDoc); err != nil {
+		t.Fatalf("FindOne(ctr-1) after txnNumber=3: %v", err)
+	}
+	if ctrDoc["count"] != int32(2) {
+		t.Fatalf("expected stored count=2 after txnNumber=3, got %#v", ctrDoc["count"])
 	}
 }
