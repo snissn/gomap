@@ -8,6 +8,7 @@ import (
 	"slices"
 	"unsafe"
 
+	internalcrc "github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/quantizedasset"
 	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
@@ -15,9 +16,24 @@ import (
 )
 
 const (
-	remoteHNSWSQ4ChunkBytes = 2 << 20 // 2 MiB parallel burst chunks for remote SQ4 bulk load
-	remoteHNSWSQ4MinRerankK = 32
+	remoteHNSWSQ4ChunkBytes      = 2 << 20   // 2 MiB parallel burst chunks for remote SQ4 bulk load
+	remoteHNSWSQ4LargeChunkBytes = 4 << 20   // 4 MiB chunks for >128 MiB SQ4 assets (e.g. 10M docs)
+	remoteHNSWSQ4LargeThreshold  = 128 << 20 // 128 MiB threshold for 4 MiB burst chunks
+	remoteHNSWSQ4MinRerankK      = 32
 )
+
+// remoteHNSWBulkLayer0MaxBytes caps eager parallel bulk prefetch of Layer-0
+// adjacency during remote quantized search. Packs at or below this threshold
+// (e.g. <= 1M-1.5M docs, ~100-128 MiB Layer-0) stream Layer-0 adjacency in
+// parallel with SQ4 so traversal executes with 0 graph S3 GETs; larger packs
+// (e.g. 10M docs) stay demand-paged per wavefront. Var for test override.
+var remoteHNSWBulkLayer0MaxBytes int64 = 160 << 20
+
+type remoteHNSWLayer0BulkEntry struct {
+	ready  chan struct{}
+	loaded bool
+	err    error
+}
 
 type remoteHNSWSQ4CacheKey struct {
 	quantizedName string
@@ -140,19 +156,23 @@ func loadRemoteSQ4Asset(
 		return nil, true, fmt.Errorf("collections: remote sq4 asset %q range [%d,+%d) exceeds remote size=%d", qdef.Name, ref.Offset, ref.Length, remoteSize)
 	}
 
+	chunkBytes := int64(remoteHNSWSQ4ChunkBytes)
+	if ref.Length > remoteHNSWSQ4LargeThreshold {
+		chunkBytes = remoteHNSWSQ4LargeChunkBytes
+	}
 	raw := make([]byte, ref.Length)
-	if ref.Length <= remoteHNSWSQ4ChunkBytes {
+	if ref.Length <= chunkBytes {
 		if err := readRemoteRanges(ctx, reader, []int64{ref.Offset}, []int64{ref.Length}, [][]byte{raw}); err != nil {
 			return nil, true, fmt.Errorf("collections: remote sq4 asset %q read: %w", qdef.Name, err)
 		}
 	} else {
-		nChunks := int((ref.Length + remoteHNSWSQ4ChunkBytes - 1) / remoteHNSWSQ4ChunkBytes)
+		nChunks := int((ref.Length + chunkBytes - 1) / chunkBytes)
 		offsets := make([]int64, nChunks)
 		lengths := make([]int64, nChunks)
 		dst := make([][]byte, nChunks)
 		var pos int64
 		for i := 0; i < nChunks; i++ {
-			chunkLen := min(int64(remoteHNSWSQ4ChunkBytes), ref.Length-pos)
+			chunkLen := min(chunkBytes, ref.Length-pos)
 			offsets[i] = ref.Offset + pos
 			lengths[i] = chunkLen
 			dst[i] = raw[pos : pos+chunkLen]
@@ -274,6 +294,121 @@ func prepareRemoteSQ4Scorer(
 		return columnVectorGraphSQ4QuantizedScorer{}, err
 	}
 	return scorer, nil
+}
+
+// ensureLayer0AdjacencyBulkLoaded singleflight-loads the entire Layer-0
+// adjacency neighbor array in parallel 2 MiB chunks when its byte size fits
+// within remoteHNSWBulkLayer0MaxBytes, verifying CRC32 and neighbor bounds.
+// When loaded, fetchLayer0Neighbors serves directly from RAM with 0 remote GETs.
+func (h *remoteHNSWPackHandle) ensureLayer0AdjacencyBulkLoaded(
+	ctx context.Context,
+	packPath string,
+) (bool, error) {
+	if h.layer0BulkNeighbors.Load() != nil {
+		return true, nil
+	}
+	if len(h.adjNeighborSecs) == 0 {
+		return false, nil
+	}
+	sec := h.adjNeighborSecs[0]
+	if sec.Length == 0 || sec.Length > uint64(remoteHNSWBulkLayer0MaxBytes) || sec.Length%4 != 0 {
+		return false, nil
+	}
+
+	h.layer0BulkMu.Lock()
+	if h.layer0BulkNeighbors.Load() != nil {
+		h.layer0BulkMu.Unlock()
+		return true, nil
+	}
+	entry := h.layer0BulkEntry
+	if entry == nil {
+		entry = &remoteHNSWLayer0BulkEntry{ready: make(chan struct{})}
+		h.layer0BulkEntry = entry
+		loadCtx := context.WithoutCancel(ctx)
+		go func() {
+			var (
+				loaded bool
+				err    error
+			)
+			lease, acquired := remotecolumn.Acquire(packPath)
+			if !acquired || lease.Reader() == nil {
+				if lease != nil {
+					_ = lease.Release()
+				}
+			} else {
+				defer func() { _ = lease.Release() }()
+				var neighbors []uint32
+				neighbors, err = h.loadLayer0AdjacencyBulk(loadCtx, lease.Reader(), sec)
+				if err == nil {
+					h.layer0BulkNeighbors.Store(&neighbors)
+					loaded = true
+				}
+			}
+			entry.loaded = loaded
+			entry.err = err
+			if err != nil || !loaded {
+				h.layer0BulkMu.Lock()
+				if h.layer0BulkEntry == entry {
+					h.layer0BulkEntry = nil
+				}
+				h.layer0BulkMu.Unlock()
+			}
+			close(entry.ready)
+		}()
+	}
+	h.layer0BulkMu.Unlock()
+
+	select {
+	case <-entry.ready:
+		return entry.loaded, entry.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (h *remoteHNSWPackHandle) loadLayer0AdjacencyBulk(
+	ctx context.Context,
+	reader io.ReaderAt,
+	sec columnHNSWSearchPackSection,
+) ([]uint32, error) {
+	raw := make([]byte, sec.Length)
+	chunkBytes := int64(remoteHNSWSQ4ChunkBytes)
+	base := h.baseOffset + int64(sec.Offset)
+	if int64(len(raw)) <= chunkBytes {
+		if err := readRemoteRanges(ctx, reader, []int64{base}, []int64{int64(len(raw))}, [][]byte{raw}); err != nil {
+			return nil, fmt.Errorf("collections: remote hnsw layer-0 adjacency bulk read: %w", err)
+		}
+	} else {
+		nChunks := int((int64(len(raw)) + chunkBytes - 1) / chunkBytes)
+		offsets := make([]int64, nChunks)
+		lengths := make([]int64, nChunks)
+		dst := make([][]byte, nChunks)
+		var pos int64
+		for i := 0; i < nChunks; i++ {
+			chunkLen := min(chunkBytes, int64(len(raw))-pos)
+			offsets[i] = base + pos
+			lengths[i] = chunkLen
+			dst[i] = raw[pos : pos+chunkLen]
+			pos += chunkLen
+		}
+		if err := readRemoteRanges(ctx, reader, offsets, lengths, dst); err != nil {
+			return nil, fmt.Errorf("collections: remote hnsw layer-0 adjacency bulk chunked read: %w", err)
+		}
+	}
+	if got := internalcrc.Checksum(raw); got != sec.Checksum {
+		return nil, fmt.Errorf("collections: remote hnsw layer-0 adjacency checksum=%08x want %08x", got, sec.Checksum)
+	}
+	count := len(raw) / 4
+	neighbors := make([]uint32, count)
+	rows := uint32(h.header.Rows)
+	for i := 0; i < count; i++ {
+		u := uint32(raw[i*4]) | uint32(raw[i*4+1])<<8 | uint32(raw[i*4+2])<<16 | uint32(raw[i*4+3])<<24
+		if u >= rows {
+			return nil, fmt.Errorf("collections: remote hnsw layer-0 neighbor[%d]=%d outside rows=%d", i, u, rows)
+		}
+		neighbors[i] = u
+	}
+	return neighbors, nil
 }
 
 // searchWavefrontSQ4 traverses the remote HNSW pack fetching ONLY adjacency
