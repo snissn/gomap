@@ -1269,8 +1269,14 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	j.writer.f = prepared
 	j.writer.fileSink.file = prepared
 	j.writer.size = activeInfo.Size()
+	j.writer.writtenFileBytes = activeInfo.Size()
+	j.writer.writebackHintOffset = activeInfo.Size()
 	oldFixed := j.writer.fixed
 	transferFixedWALPendingBuf(state, oldFixed)
+	if state == nil && oldFixed != nil && len(oldFixed.pending) == 0 {
+		releaseFixedWALPendingBuf(oldFixed.pending)
+		oldFixed.pending = nil
+	}
 	j.writer.fixed = state
 	j.writer.containerSelection = selection
 	j.writer.resetBufioForContainer()

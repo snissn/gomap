@@ -1382,17 +1382,26 @@ The choice uses the actual opened file at creation; existing files and captured
 handles keep their detected format. See [storage format](storage-format.md#initialized-command-wal-container-v3).
 
 The configured logical command-WAL segment target is independent of initialized
-physical capacity. Physical pressure grows fresh reserves geometrically up to
-the target's physical byte budget and the 64 MiB (67,108,864-byte) limit for
-ahead reserves. A larger atomic frame can require a larger reserve for its
-own successor. Initial and forced/checkpoint successors start with at most
-4,199,424 bytes of normal reserve. A zero logical target still requires
+physical capacity. Initial and forced/checkpoint successors start with at most
+4,199,424 bytes of normal fixed reserve so point/OLTP durable writes stay on
+fixed containers (`fdatasync` without `i_size`/journal metadata overhead). In
+production journals, non-forced pressure or logical rotations driven by bulk
+frames (`>= 32 KiB`) switch to append-only strict V2 stream/full-sync
+successors (`bulk_pressure_stream`) without initializing multi-MiB zero-filled
+fixed reserves or spawning background ahead reserves; subsequent forced
+checkpoint rotations (and logical rotations for small frames) return to a fresh
+4,199,424-byte fixed container. For small-frame fixed rotations and explicit
+low-level fixed fixtures, physical pressure grows fresh reserves geometrically
+up to the target's physical byte budget and the 64 MiB (67,108,864-byte) limit
+for ahead reserves, and a larger atomic frame can require a larger reserve for
+its own successor. A zero logical target still requires
 physical-fit checks. A large configured target may get more physical WAL
 rotations, each with the ordinary file and namespace obligations. Successor
 preparation precedes installation; required file and namespace obligations
 follow the existing policy and settle before durable ACK. Fixed-container
 initialization itself is completely synced before publication. Capacity changes
-do not change logical frontiers, dependency closure, or ACK requirements.
+and heterogeneous fixed/stream segment transitions do not change logical
+frontiers, dependency closure, or ACK requirements.
 Occupied published files retain their existing size and identity.
 
 

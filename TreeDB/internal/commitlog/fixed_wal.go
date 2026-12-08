@@ -27,6 +27,7 @@ const (
 	fixedWALAlignment               = 64
 	fixedWALDefaultCapacity         = 4_199_424
 	fixedWALDefaultPhysicalBudget   = 64 << 20
+	fixedWALBulkStreamMinIncoming   = 32 << 10
 	fixedWALBulkSteppingMinIncoming = 128 << 10
 	fixedWALBulkSteppingFastMin     = 512 << 10
 	fixedWALBulkSteppingMinFrames   = 8
@@ -322,11 +323,39 @@ const (
 	fixedWALPressureRotation
 )
 
-type fixedWALSizePlan struct{ capacity, incoming int64 }
+type fixedWALSizePlan struct {
+	capacity, incoming int64
+	bulkStream         bool
+}
+
+// fixedWALBulkStreamSuccessor reports whether a production command-WAL
+// rotation should switch to an append-only stream segment instead of
+// zero-filling a multi-MiB fixed container.
+//
+// Point/OLTP durable writes (< fixedWALBulkStreamMinIncoming) stay on fixed
+// containers so they keep fdatasync without ext4 i_size/journal metadata
+// overhead. Bulk workloads (large frames >= fixedWALBulkStreamMinIncoming)
+// switch to append-only stream segments on pressure/logical rotation to
+// eliminate multi-MiB zero-fill write amplification and ahead_wait stalls.
+// Forced/checkpoint rotations (and logical rotations for small frames) return
+// to a fresh 4 MiB fixed container.
+func fixedWALBulkStreamSuccessor(current *fixedWAL, reason fixedWALRotationReason, incoming int64) bool {
+	if reason == fixedWALForcedRotation {
+		return false
+	}
+	effectiveIncoming := incoming
+	if current != nil && current.maxIncoming > effectiveIncoming {
+		effectiveIncoming = current.maxIncoming
+	}
+	return effectiveIncoming >= fixedWALBulkStreamMinIncoming
+}
 
 // The plan lives only during existing exclusive writer ownership. It is a
 // physical reserve decision, never a logical frontier or durability receipt.
 func (w *Writer) fixedSuccessorSizePlan() (fixedWALSizePlan, error) {
+	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(w.fixed, w.fixedRotationReason, w.fixedIncomingBytes) {
+		return fixedWALSizePlan{incoming: w.fixedIncomingBytes, bulkStream: true}, nil
+	}
 	return fixedSuccessorSizePlan(w.fixed, w.fixedBudget, w.fixedRotationReason, w.fixedIncomingBytes)
 }
 
@@ -1063,7 +1092,11 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 		return nil, 0, selection, err
 	}
 	if state == nil && info.Size() == 0 {
-		selection = selectWALContainer(*file, plan.capacity, w.productionMediumPolicy, w.preferExt4Stream)
+		if plan.bulkStream {
+			selection = bulkStreamWALContainer(*file)
+		} else {
+			selection = selectWALContainer(*file, plan.capacity, w.productionMediumPolicy, w.preferExt4Stream)
+		}
 	}
 	needsCapacity := state != nil && state.logical == 0 && !state.fitsEmptyFrame(plan.incoming)
 	if (state == nil && selection.fixed) || needsCapacity {
