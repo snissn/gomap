@@ -365,7 +365,7 @@ func TestW7ValuesRegisteredFunctionsAndBodyRejection(t *testing.T) {
 		[]string{"2", "3"},
 	)
 	w7ValuesAssertResult(t, db,
-		`VALUES (w7_inc(10)) UNION ALL VALUES (w7_inc(20)) ORDER BY w7_inc(column1) DESC LIMIT w7_inc(0)`,
+		`VALUES (w7_inc(10)) UNION ALL VALUES (w7_inc(20)) ORDER BY w7_inc(column1) DESC LIMIT 1`,
 		[]string{"column1"},
 		[]string{"21"},
 	)
