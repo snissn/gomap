@@ -585,6 +585,7 @@ func (b *lateralOuterBinding) rewriteSelect(sub *SelectStmt, scopeCTEs map[strin
 				cpJ.OnExpr = &BinaryExpr{Op: query.OpEq, Left: rwL, Right: rwR}
 				cpJ.LeftField = ""
 				cpJ.RightField = ""
+				cp.HasExtended = true
 			}
 		}
 		return &cpJ
