@@ -57,7 +57,9 @@ type Expr interface {
 	exprNode()
 }
 
-// CTEDef represents one non-recursive Common Table Expression in a WITH clause.
+// CTEDef represents one Common Table Expression in a WITH clause. For a
+// WITH RECURSIVE "anchor UNION [ALL] term" body, Query is the anchor and
+// carries the recursive plan (see recursiveCTEPlan).
 type CTEDef struct {
 	Name    string
 	Columns []string
@@ -130,6 +132,8 @@ type SelectStmt struct {
 	HasExtended bool // true when CTEs, literal SELECT, subqueries, windows, or RIGHT/FULL joins are used
 
 	pkFast *pkSelectFastShape
+	// recursive is set on the non-recursive term of a WITH RECURSIVE CTE body.
+	recursive *recursiveCTEPlan
 }
 
 func (*SelectStmt) stmtNode() {}
@@ -182,6 +186,10 @@ type JoinClause struct {
 	Lateral       bool // LATERAL keyword preceded this source
 	LeftField     string
 	RightField    string
+	// OnExpr holds a general JOIN ... ON condition (AND/OR/NOT, non-equality
+	// comparisons, literals). It is nil when the condition is a single
+	// column = column equality, which is carried in LeftField/RightField.
+	OnExpr Expr
 }
 
 // OrderByItem represents one ORDER BY expression and direction.
@@ -369,6 +377,9 @@ type CreateIndexStmt struct {
 	Columns     []IndexColumnSpec
 	Options     []DDLOption
 	Where       Expr
+	// Concurrently records CREATE INDEX CONCURRENTLY. TreeDB builds indexes
+	// synchronously, so outside a transaction block it is a no-op.
+	Concurrently bool
 }
 
 func (*CreateIndexStmt) stmtNode() {}
@@ -378,11 +389,19 @@ type ShowTablesStmt struct{}
 
 func (*ShowTablesStmt) stmtNode() {}
 
-// DropIndexStmt represents DROP INDEX [IF EXISTS] name ON table.
+// DropIndexStmt represents DROP INDEX [IF EXISTS] name ON table, or the
+// PostgreSQL form DROP INDEX [CONCURRENTLY] [IF EXISTS] name [, ...]
+// [CASCADE | RESTRICT]. When Table is empty the owning table of each name is
+// resolved from the catalog at execution time.
 type DropIndexStmt struct {
 	Name     string
 	Table    string
 	IfExists bool
+	// ExtraNames holds the second and later names of a multi-name DROP INDEX
+	// (only valid when Table is empty).
+	ExtraNames   []string
+	Concurrently bool
+	Cascade      bool
 }
 
 func (*DropIndexStmt) stmtNode() {}

@@ -654,3 +654,64 @@ func TestCachedRangeReaderAt_ReadRanges_StaleETagFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrRemoteSnapshotStale from ReadRanges after ETag drift, got %v", err)
 	}
 }
+
+func TestCachedRangeReaderAt_ReadRanges_HighFanout64Workers(t *testing.T) {
+	const (
+		payloadSize = 16 << 20 // 16 MiB
+		numRanges   = 200
+		rangeLen    = 256
+		rtt         = 6 * time.Millisecond
+		etag        = `"etag-rr-64w"`
+		key         = "objects/tca/rr-64w.tca"
+	)
+	payload := deterministicPayload(payloadSize)
+	sha := sha256HexForPrefetchTest(payload)
+
+	srv, _, maxFlight := startSimulatedRTTRangeServer(t, payload, etag, rtt, 0)
+	client := srv.Client()
+	tr := client.Transport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 128
+	tr.MaxIdleConnsPerHost = 128
+	tr.MaxConnsPerHost = 128
+	client.Transport = tr
+	backend := objstore.NewHTTPBackend(srv.URL, client, nil)
+
+	reader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: objstore.DefaultBlockSize,
+		RAMCache:  objstore.NewSharedRangeBlockCache(32 << 20),
+		ETag:      etag,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	offsets := make([]int64, numRanges)
+	lengths := make([]int64, numRanges)
+	dst := make([][]byte, numRanges)
+	for i := 0; i < numRanges; i++ {
+		offsets[i] = int64(i) * (64 << 10)
+		lengths[i] = rangeLen
+		dst[i] = make([]byte, rangeLen)
+	}
+
+	t0 := time.Now()
+	if err := reader.ReadRanges(context.Background(), offsets, lengths, dst); err != nil {
+		t.Fatalf("ReadRanges 200x256B: %v", err)
+	}
+	elapsed := time.Since(t0)
+	for i := 0; i < numRanges; i++ {
+		want := payload[offsets[i] : offsets[i]+rangeLen]
+		if !bytes.Equal(dst[i], want) {
+			t.Fatalf("range %d payload mismatch", i)
+		}
+	}
+	t.Logf("ReadRanges 200x256B @6ms RTT: elapsed=%v wireBytes=%d maxInFlight=%d",
+		elapsed, reader.Stats().OriginBytesRead, maxFlight.Load())
+	if maxFlight.Load() < 16 {
+		t.Fatalf("expected high-fanout ReadRanges maxInFlight >= 16, got %d", maxFlight.Load())
+	}
+	if reader.Stats().OriginBytesRead >= 128<<10 {
+		t.Fatalf("expected wire bytes < 128 KiB, got %d", reader.Stats().OriginBytesRead)
+	}
+}

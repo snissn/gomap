@@ -1039,8 +1039,9 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 			if id, ok := c.Expr.(*IdentExpr); ok && len(id.Parts) > 0 {
 				qual = strings.ToLower(id.Parts[len(id.Parts)-1])
 			}
+			q, _ := starQualifier(c)
 			for _, src := range sources {
-				if qual != "" && strings.ToLower(src.alias) != qual && strings.ToLower(src.name) != qual {
+				if qual != "" && strings.ToLower(src.alias) != qual && strings.ToLower(src.name) != qual && !sourceMatchesStarQualifier(q, src.alias, src.name) {
 					continue
 				}
 				for _, bc := range src.cols {
