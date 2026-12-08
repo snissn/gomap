@@ -68,8 +68,12 @@ func TestIndexDDLNamesW5_Parse(t *testing.T) {
 	}
 }
 
+// Index catalog mutations are rejected under command_wal_v2 (openTestManager),
+// so autocommit tests use the non-WAL backend fixture and the transactional
+// test uses the native SQL fixture, matching ddl_test.go / txn_ddl_test.go.
+
 func TestIndexDDLNamesW5_DefaultNamesAndDrop(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
@@ -111,7 +115,7 @@ func TestIndexDDLNamesW5_DefaultNamesAndDrop(t *testing.T) {
 }
 
 func TestIndexDDLNamesW5_LongNameTruncation(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
@@ -128,7 +132,7 @@ func TestIndexDDLNamesW5_LongNameTruncation(t *testing.T) {
 }
 
 func TestIndexDDLNamesW5_Ambiguous(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
@@ -151,7 +155,7 @@ func TestIndexDDLNamesW5_Ambiguous(t *testing.T) {
 }
 
 func TestIndexDDLNamesW5_InTransaction(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
