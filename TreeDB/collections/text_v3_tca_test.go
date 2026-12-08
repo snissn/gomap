@@ -1688,12 +1688,12 @@ func TestTextV3PosBlockSkipAndPostingsFirstPhrase(t *testing.T) {
 	footerLen := uint64(binary.LittleEndian.Uint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+8:]))
 	binary.LittleEndian.PutUint32(noPosBytes[8:12], textV3FlagPosBlockSkip)
 	binary.LittleEndian.PutUint32(noPosBytes[footerOff+4:footerOff+8], textV3FlagPosBlockSkip)
-	newFooterCRC := crc32.Checksum(noPosBytes[footerOff:footerOff+footerLen], textV3CRC32)
+	newFooterCRC := crc.ChecksumCastagnoli(noPosBytes[footerOff : footerOff+footerLen])
 	binary.LittleEndian.PutUint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+12:], newFooterCRC)
 	var crcIn [20]byte
 	copy(crcIn[0:16], noPosBytes[len(noPosBytes)-textV3TrailerSize:len(noPosBytes)-textV3TrailerSize+16])
 	copy(crcIn[16:20], noPosBytes[len(noPosBytes)-4:])
-	binary.LittleEndian.PutUint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+16:], crc32.Checksum(crcIn[:], textV3CRC32))
+	binary.LittleEndian.PutUint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+16:], crc.ChecksumCastagnoli(crcIn[:]))
 	if _, err := OpenTextV3Reader(bytes.NewReader(noPosBytes), int64(len(noPosBytes))); !errors.Is(err, ErrTextV3Corrupt) {
 		t.Fatalf("expected ErrTextV3Corrupt for posBlockSkip without hasPositions, got %v", err)
 	}
