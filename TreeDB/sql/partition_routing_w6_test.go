@@ -479,3 +479,96 @@ func TestW6PartRouteTxSavepointAndPreserveID(t *testing.T) {
 		t.Fatalf("stored auto _id = %q != RETURNING _id %q", storedAutoID, retAutoID)
 	}
 }
+
+func TestW6PartRouteReviewRegressions(t *testing.T) {
+	_, db, cleanup := w6PartRouteOpenDB(t)
+	defer cleanup()
+
+	// 1. Raw JSON scalars preserved when routing INSERT inside a transaction.
+	w6PartRouteExec(t, db, `CREATE TABLE jpart (k BIGINT, doc JSONB) PARTITION BY RANGE (k)`)
+	w6PartRouteExec(t, db, `CREATE TABLE jpart_lo PARTITION OF jpart FOR VALUES FROM (0) TO (100)`)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO jpart VALUES (1, '"hello"'), (2, '"123"'), (3, 'null')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx JSON scalar INSERT: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := w6PartRouteCount(t, db, `SELECT COUNT(*) FROM jpart_lo`); got != 3 {
+		t.Fatalf("jpart_lo count = %d, want 3", got)
+	}
+	var jv1, jv2, jv3 string
+	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 1`).Scan(&jv1); err != nil || jv1 != `"hello"` {
+		t.Fatalf("k=1 doc = %q (err=%v), want %q", jv1, err, `"hello"`)
+	}
+	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 2`).Scan(&jv2); err != nil || jv2 != `"123"` {
+		t.Fatalf("k=2 doc = %q (err=%v), want %q", jv2, err, `"123"`)
+	}
+	if err := db.QueryRow(`SELECT doc FROM jpart WHERE k = 3`).Scan(&jv3); err != nil || jv3 != `null` {
+		t.Fatalf("k=3 doc = %q (err=%v), want %q", jv3, err, `null`)
+	}
+
+	// 2. Avoid lossy int64 -> float64 coercion in partition pruning.
+	w6PartRouteExec(t, db, `CREATE TABLE fpart (x DOUBLE PRECISION, tag TEXT) PARTITION BY RANGE (x)`)
+	w6PartRouteExec(t, db, `CREATE TABLE fpart_hi PARTITION OF fpart FOR VALUES FROM (9007199254740992) TO (MAXVALUE)`)
+	w6PartRouteExec(t, db, `INSERT INTO fpart VALUES (9007199254740992, 'edge')`)
+	if got := w6PartRouteCount(t, db, `SELECT COUNT(*) FROM fpart WHERE x < 9007199254740993`); got != 1 {
+		t.Fatalf("float64 pruning COUNT = %d, want 1", got)
+	}
+
+	// 3. Foreign keys referencing a partitioned parent's PK resolve routed child rows.
+	w6PartRouteExec(t, db, `CREATE TABLE fk_parent (id BIGINT PRIMARY KEY, name TEXT) PARTITION BY RANGE (id)`)
+	w6PartRouteExec(t, db, `CREATE TABLE fk_parent_lo PARTITION OF fk_parent FOR VALUES FROM (0) TO (100)`)
+	w6PartRouteExec(t, db, `CREATE TABLE fk_parent_hi PARTITION OF fk_parent FOR VALUES FROM (100) TO (200)`)
+	w6PartRouteExec(t, db, `INSERT INTO fk_parent VALUES (10, 'ten'), (150, 'onefifty')`)
+	w6PartRouteExec(t, db, `CREATE TABLE fk_child (cid BIGINT PRIMARY KEY, pid BIGINT REFERENCES fk_parent(id))`)
+	w6PartRouteExec(t, db, `INSERT INTO fk_child VALUES (1, 10), (2, 150)`)
+	if _, err := db.Exec(`INSERT INTO fk_child VALUES (3, 99)`); !errors.Is(err, tdbsql.ErrForeignKeyViolation) {
+		t.Fatalf("missing FK ref err = %v, want ErrForeignKeyViolation", err)
+	}
+
+	// 4. Autocommit multi-child INSERT is atomic across children.
+	if _, err := db.Exec(`INSERT INTO fk_parent VALUES (20, 'fresh'), (150, 'dup')`); err == nil {
+		t.Fatalf("expected duplicate PK error on second child, got nil")
+	}
+	if got := w6PartRouteCount(t, db, `SELECT COUNT(*) FROM fk_parent_lo WHERE id = 20`); got != 0 {
+		t.Fatalf("autocommit multi-child INSERT leaked id=20 into fk_parent_lo: count=%d", got)
+	}
+
+	// 5. SELECT ... FOR UPDATE on partitioned parent fails closed.
+	txLock, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin lock tx: %v", err)
+	}
+	if _, err := txLock.Query(`SELECT id FROM fk_parent WHERE id = 10 FOR UPDATE`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		_ = txLock.Rollback()
+		t.Fatalf("SELECT FOR UPDATE on partitioned parent err = %v, want ErrUnsupportedSQL", err)
+	}
+	_ = txLock.Rollback()
+
+	// 6. Self-referencing UPDATE ... FROM and DELETE ... USING fail closed.
+	if _, err := db.Exec(`UPDATE fk_parent AS t SET name = s.name FROM fk_parent AS s WHERE t.id = s.id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("self-referencing UPDATE FROM err = %v, want ErrUnsupportedSQL", err)
+	}
+	if _, err := db.Exec(`DELETE FROM fk_parent AS t USING fk_parent AS s WHERE t.id = s.id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("self-referencing DELETE USING err = %v, want ErrUnsupportedSQL", err)
+	}
+
+	// 7. RETURNING * column metadata is stable when pruning selects 0 children.
+	r, err := db.Query(`DELETE FROM jpart WHERE k = 999 RETURNING *`)
+	if err != nil {
+		t.Fatalf("pruned DELETE RETURNING *: %v", err)
+	}
+	cols, err := r.Columns()
+	_ = r.Close()
+	if err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	if len(cols) != 2 || cols[0] != "k" || cols[1] != "doc" {
+		t.Fatalf("pruned RETURNING * cols = %v, want [k doc]", cols)
+	}
+}

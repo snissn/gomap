@@ -3015,7 +3015,11 @@ func materializeSelectWithCols(
 	if sel.Explain {
 		return nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
 	}
-	if sel.HasExtended || isPartitionedParentTable(mgr, sel.From.Name) || (sel.Join != nil && isPartitionedParentTable(mgr, sel.Join.Table)) {
+	selIsPart, pErr := selectInvolvesPartitionedParent(mgr, sel)
+	if pErr != nil {
+		return nil, nil, pErr
+	}
+	if sel.HasExtended || selIsPart {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
 			return nil, nil, err

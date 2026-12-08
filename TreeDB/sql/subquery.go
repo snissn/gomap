@@ -497,9 +497,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					}
 				}
 			}
-			if !joinIsCTEOrView && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.ctes) &&
-				!isPartitionedParentTable(ec.mgr, stmt.From.Name) &&
-				(stmt.Join == nil || !isPartitionedParentTable(ec.mgr, stmt.Join.Table)) {
+			selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, stmt)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if !joinIsCTEOrView && !selIsPart && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.ctes) {
 				col, err := ec.mgr.OpenCollection(stmt.From.Name)
 				if err == nil {
 					meta := col.Meta()

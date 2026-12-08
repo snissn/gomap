@@ -678,6 +678,20 @@ func txParentRowExists(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, refTable); pErr != nil {
+		return false, pErr
+	} else if isPart {
+		if err := rejectSubPartitioning(mgr, partMeta); err != nil {
+			return false, err
+		}
+		for _, child := range partMeta.Children {
+			ok, cErr := txParentRowExists(ctx, mgr, tx, stagedTemplateJSON, child.Name, refCols, vals)
+			if cErr != nil || ok {
+				return ok, cErr
+			}
+		}
+		return false, nil
+	}
 	refMeta, err := tx.Meta(refTable)
 	if err != nil {
 		return false, err

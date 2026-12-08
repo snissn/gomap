@@ -27,6 +27,27 @@ func isPartitionedParentTable(mgr *collections.CollectionManager, table string) 
 	return err == nil && ok
 }
 
+func selectInvolvesPartitionedParent(mgr *collections.CollectionManager, sel *SelectStmt) (bool, error) {
+	if sel == nil {
+		return false, nil
+	}
+	if sel.From.Name != "" {
+		if _, ok, err := lookupPartitionedParent(mgr, sel.From.Name); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+	if sel.Join != nil && sel.Join.Table != "" {
+		if _, ok, err := lookupPartitionedParent(mgr, sel.Join.Table); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func rejectSubPartitioning(mgr *collections.CollectionManager, parentMeta *TablePartitionMeta) error {
 	if parentMeta == nil {
 		return nil
@@ -201,6 +222,30 @@ func evalConstPartitionDatum(e Expr, params []ParamValue, colName string, colTyp
 	v, err := evalDMLExpr(e, params)
 	if err != nil {
 		return PartitionBoundDatum{}, false
+	}
+	// Avoid lossy numeric coercion that could round a pruning boundary and drop
+	// matching rows (e.g. int64 > 2^53 coerced to float64, or fractional float
+	// coerced to int64, or NaN).
+	switch colType {
+	case collections.RowColFloat64:
+		switch v.Kind {
+		case query.KindInt64:
+			if int64(float64(v.I64)) != v.I64 {
+				return PartitionBoundDatum{}, false
+			}
+		case query.KindUint64:
+			if uint64(float64(v.U64)) != v.U64 {
+				return PartitionBoundDatum{}, false
+			}
+		case query.KindFloat64:
+			if math.IsNaN(v.F64) {
+				return PartitionBoundDatum{}, false
+			}
+		}
+	case collections.RowColInt64, collections.RowColUint64:
+		if v.Kind == query.KindFloat64 {
+			return PartitionBoundDatum{}, false
+		}
 	}
 	d, err := queryValueToPartitionDatum(v, colName, colType)
 	if err != nil {
@@ -830,7 +875,11 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 			qr = append(qr, query.BytesValue(ids[ri]))
 		}
 		for ci, c := range schema.Columns {
-			qr = append(qr, rowValueToQueryValue(c, rvRow[ci]))
+			if c.Type == collections.RowColJSON && !rvRow[ci].IsNull {
+				qr = append(qr, query.StringValue(string(rvRow[ci].Bytes)))
+			} else {
+				qr = append(qr, rowValueToQueryValue(c, rvRow[ci]))
+			}
 		}
 		qRows[ri] = qr
 	}
@@ -1182,6 +1231,29 @@ func selectPartitionChildrenForDML(
 	return parentMeta, colTypes, children, nil
 }
 
+func multiDMLReferencesTable(table string, fromRef *TableRef, joins []*JoinClause) bool {
+	if fromRef != nil && fromRef.Name == table {
+		return true
+	}
+	for _, j := range joins {
+		if j != nil && j.Table == table {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePartitionedUpdateStmt(parentMeta collections.CollectionMeta, stmt *UpdateStmt, params []ParamValue) error {
+	if stmt.From != nil {
+		if multiDMLReferencesTable(stmt.Table, stmt.From, stmt.FromJoins) {
+			return fmt.Errorf("%w: self-referencing UPDATE ... FROM on partitioned table %q is not supported", ErrUnsupportedSQL, stmt.Table)
+		}
+		return nil
+	}
+	_, err := compileUpdateOps(stmt.Assignments, params, parentMeta.Options.RowSchema)
+	return err
+}
+
 func execPartitionedUpdate(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -1192,9 +1264,15 @@ func execPartitionedUpdate(
 	chunkSize int,
 ) (int64, UpdateStats, error) {
 	var stats UpdateStats
-	_, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
-	if err != nil || len(children) == 0 {
+	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
+	if err != nil {
 		return 0, stats, err
+	}
+	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return 0, stats, err
+	}
+	if len(children) == 0 {
+		return 0, stats, nil
 	}
 	if err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, nil, nil, nil); err != nil {
 		return 0, stats, err
@@ -1226,6 +1304,9 @@ func execPartitionedUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
+	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return nil, stats, err
+	}
 	if err := preflightPartitionedUpdateNoMove(ctx, mgr, partMeta, colTypes, stmt, params, qOpts, children, nil, nil, nil); err != nil {
 		return nil, stats, err
 	}
@@ -1249,9 +1330,15 @@ func execPartitionedUpdateInTx(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int64, error) {
-	_, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
-	if err != nil || len(children) == 0 {
+	parentMeta, colTypes, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.From != nil, params)
+	if err != nil {
 		return 0, err
+	}
+	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return 0, err
+	}
+	if len(children) == 0 {
+		return 0, nil
 	}
 	var staged map[string]map[string][]byte
 	if stagedTemplateJSON != nil {
@@ -1291,6 +1378,9 @@ func (c *sqlConn) execPartitionedUpdateReturningInTx(
 	if err != nil {
 		return nil, err
 	}
+	if err := validatePartitionedUpdateStmt(parentMeta, stmt, params); err != nil {
+		return nil, err
+	}
 	if err := preflightPartitionedUpdateNoMove(ctx, c.connector.mgr, partMeta, colTypes, stmt, params, c.connector.cfg.queryOpts, children, c.activeTx, c.stagedTemplateJSON, c.txTableLoader()); err != nil {
 		return nil, err
 	}
@@ -1319,6 +1409,9 @@ func execPartitionedDelete(
 	qOpts query.QueryOptions,
 	chunkSize int,
 ) (int64, error) {
+	if stmt.Using != nil && multiDMLReferencesTable(stmt.Table, stmt.Using, stmt.UsingJoins) {
+		return 0, fmt.Errorf("%w: self-referencing DELETE ... USING on partitioned table %q is not supported", ErrUnsupportedSQL, stmt.Table)
+	}
 	_, _, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.Using != nil, params)
 	if err != nil || len(children) == 0 {
 		return 0, err
@@ -1344,6 +1437,9 @@ func execPartitionedDeleteReturning(
 	qOpts query.QueryOptions,
 	chunkSize int,
 ) (driver.Rows, error) {
+	if stmt.Using != nil && multiDMLReferencesTable(stmt.Table, stmt.Using, stmt.UsingJoins) {
+		return nil, fmt.Errorf("%w: self-referencing DELETE ... USING on partitioned table %q is not supported", ErrUnsupportedSQL, stmt.Table)
+	}
 	parentMeta, _, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.Using != nil, params)
 	if err != nil {
 		return nil, err
@@ -1365,6 +1461,9 @@ func execPartitionedDeleteInTx(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int64, error) {
+	if stmt.Using != nil && multiDMLReferencesTable(stmt.Table, stmt.Using, stmt.UsingJoins) {
+		return 0, fmt.Errorf("%w: self-referencing DELETE ... USING on partitioned table %q is not supported", ErrUnsupportedSQL, stmt.Table)
+	}
 	_, _, children, err := selectPartitionChildrenForDML(mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.Using != nil, params)
 	if err != nil || len(children) == 0 {
 		return 0, err
@@ -1392,6 +1491,9 @@ func (c *sqlConn) execPartitionedDeleteReturningInTx(
 	stmt *DeleteStmt,
 	params []ParamValue,
 ) (driver.Rows, error) {
+	if stmt.Using != nil && multiDMLReferencesTable(stmt.Table, stmt.Using, stmt.UsingJoins) {
+		return nil, fmt.Errorf("%w: self-referencing DELETE ... USING on partitioned table %q is not supported", ErrUnsupportedSQL, stmt.Table)
+	}
 	parentMeta, _, children, err := selectPartitionChildrenForDML(c.connector.mgr, partMeta, stmt.Table, stmt.Alias, stmt.Where, stmt.Using != nil, params)
 	if err != nil {
 		return nil, err
@@ -1441,6 +1543,9 @@ func collectPartitionReturningRows(
 	if len(outCols) == 0 {
 		return emptyPartitionReturningRows(ctx, parentMeta, table, alias, returning, params, qOpts)
 	}
+	if err := newMemBudget(qOpts).checkResultRows(outRows); err != nil {
+		return nil, err
+	}
 	return &memTableRows{cols: outCols, rows: outRows}, nil
 }
 
@@ -1474,8 +1579,8 @@ func emptyPartitionReturningRows(
 	qOpts query.QueryOptions,
 ) (driver.Rows, error) {
 	budget := newMemBudget(qOpts)
-	src := buildEmptyPartitionParentMemTable(parentMeta, table, alias)
-	src.databaseName = DatabaseNameFromContext(ctx)
+	src := buildEmptyReturningMemTable(parentMeta, table, DatabaseNameFromContext(ctx))
+	registerReturningTableAlias(src, alias)
 	src.sessionLookup = SessionParamLookupFromContext(ctx)
 	return projectReturningMemTable(src, returning, params, budget)
 }

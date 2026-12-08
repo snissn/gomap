@@ -1168,11 +1168,13 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	}
 	var rows driver.Rows
 	var qErr error
-	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	selIsPart, pErr := selectInvolvesPartitionedParent(c.connector.mgr, sel)
+	if pErr != nil {
+		return 0, nil, pErr
+	}
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
-		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) ||
-		isPartitionedParentTable(c.connector.mgr, sel.From.Name) ||
-		(sel.Join != nil && isPartitionedParentTable(c.connector.mgr, sel.Join.Table)) {
+		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
 		if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
@@ -2760,11 +2762,16 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err := c.refreshReadCommittedSnapshot(); err != nil {
 		return nil, err
 	}
-	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+	selIsPart, pErr := selectInvolvesPartitionedParent(c.connector.mgr, sel)
+	if pErr != nil {
+		return nil, pErr
+	}
+	if selIsPart && sel.Locking != nil && sel.Locking.Mode != RowLockNone {
+		return nil, fmt.Errorf("%w: SELECT ... FOR UPDATE/SHARE on partitioned table %q is not supported", ErrUnsupportedSQL, sel.From.Name)
+	}
+	if sel.HasExtended || selIsPart || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
-		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) ||
-		isPartitionedParentTable(c.connector.mgr, sel.From.Name) ||
-		(sel.Join != nil && isPartitionedParentTable(c.connector.mgr, sel.Join.Table)) {
+		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
 	}
 	if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
