@@ -352,17 +352,9 @@ func (r *TextV3Reader) ForEach(expr TextV3Expr, opts TextV3ExecOptions, fn func(
 		return nil
 	}
 
-	// Direct postings-first + rarest-pair-first fast path for standalone phrase.
-	if plan.kind == textV3PlanPhrase {
-		filter := opts.Filter
-		return r.execPhraseDirectRange(plan, opts.MinDoc, opts.MaxDoc, opts.hasUpperBound(), func(docID uint32) bool {
-			if filter != nil && !filter(docID) {
-				return true
-			}
-			return fn(docID)
-		})
-	}
-
+	// Route standalone phrases through materializePlan (streaming textV3PhraseIter
+	// with 2-stage progressive rarest-pair lazy position loading) so callers that
+	// return false early stop immediately without buffering all candidate docs.
 	it, err := r.materializePlan(plan, false)
 	if err != nil {
 		return err

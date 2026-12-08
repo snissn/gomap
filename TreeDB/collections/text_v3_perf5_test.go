@@ -607,3 +607,72 @@ func TestTextV3MinLZCompressionRoundTripAndGuards(t *testing.T) {
 		t.Fatal("expected error from textV3MinLZDecompress on invalid/oversize header")
 	}
 }
+
+func TestTextV3ForEachPhraseEarlyStopStreaming(t *testing.T) {
+	const numDocs = 1024
+	w := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:       TextAnalyzerSplitByNonAlpha,
+		StorePositions: true,
+	})
+	for d := 0; d < numDocs; d++ {
+		if err := w.AddDocument(uint32(d), "alpha beta gamma"); err != nil {
+			t.Fatalf("AddDocument(%d): %v", d, err)
+		}
+	}
+	var buf bytes.Buffer
+	if _, err := w.WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	data := buf.Bytes()
+	r, err := OpenTextV3Reader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+
+	expr := TextV3Phrase([]string{"alpha", "beta", "gamma"}, 0)
+
+	// 1. ForEach returning false on the first match stops immediately at doc 0.
+	var got []uint32
+	if err := r.ForEach(expr, TextV3ExecOptions{}, func(docID uint32) bool {
+		got = append(got, docID)
+		return false
+	}); err != nil {
+		t.Fatalf("ForEach early stop: %v", err)
+	}
+	if !slices.Equal(got, []uint32{0}) {
+		t.Fatalf("ForEach early stop = %v, want [0]", got)
+	}
+
+	// 2. ForEach with MinDoc > 0 and early stop advances directly and stops on first match.
+	got = got[:0]
+	if err := r.ForEach(expr, TextV3ExecOptions{MinDoc: 512}, func(docID uint32) bool {
+		got = append(got, docID)
+		return false
+	}); err != nil {
+		t.Fatalf("ForEach(MinDoc=512) early stop: %v", err)
+	}
+	if !slices.Equal(got, []uint32{512}) {
+		t.Fatalf("ForEach(MinDoc=512) early stop = %v, want [512]", got)
+	}
+
+	// 3. Verify streaming iterator stops at docIndex 0 without intersecting remaining docs.
+	plan, err := r.planExpr(expr)
+	if err != nil {
+		t.Fatalf("planExpr: %v", err)
+	}
+	it, err := r.materializePlan(plan, false)
+	if err != nil {
+		t.Fatalf("materializePlan: %v", err)
+	}
+	pit, ok := it.(*textV3PhraseIter)
+	if !ok {
+		t.Fatalf("expected *textV3PhraseIter, got %T", it)
+	}
+	doc, ok := pit.Next()
+	if !ok || doc != 0 {
+		t.Fatalf("pit.Next() = (%d, %v), want (0, true)", doc, ok)
+	}
+	if idx := pit.postings[pit.order[0]].DocIndex(); idx != 0 {
+		t.Fatalf("streaming phrase iterator advanced driver to DocIndex=%d, want 0", idx)
+	}
+}
