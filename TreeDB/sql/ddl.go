@@ -290,7 +290,7 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			colType: collections.ColumnStoreValueBool,
 		}, nil
 	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
-		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
+		"INTERVAL", "INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "BIT VARYING", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
 		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return mappedSQLColumnType{
 			rowType: collections.RowColString,
@@ -2434,15 +2434,19 @@ func validateSelectExprsStatic(ctx context.Context, mgr *collections.CollectionM
 		if tf.Name != "GENERATE_SERIES" {
 			return fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
 		}
-		if len(tf.Args) < 2 || len(tf.Args) > 3 {
-			return fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(tf.Args))
+		if len(tf.Args) < 2 || len(tf.Args) > 4 {
+			return fmt.Errorf("%w: generate_series requires 2 to 4 arguments, got %d", ErrSyntax, len(tf.Args))
 		}
-		if len(colAliases) > 1 {
+		maxCols := 1
+		if tf.WithOrdinality {
+			maxCols = 2
+		}
+		if len(colAliases) > maxCols {
 			name := alias
 			if name == "" {
 				name = "generate_series"
 			}
-			return fmt.Errorf("%w: table %q has 1 columns available but %d columns specified", ErrSyntax, name, len(colAliases))
+			return fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, maxCols, len(colAliases))
 		}
 		for _, arg := range tf.Args {
 			if err := validateExprStatic(ctx, mgr, arg, localCTEs, seenViews); err != nil {
@@ -2736,24 +2740,28 @@ func inferCTASProjectionSchema(
 			if tf.Name != "GENERATE_SERIES" {
 				return fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
 			}
-			if len(tf.Args) < 2 || len(tf.Args) > 3 {
-				return fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(tf.Args))
+			if len(tf.Args) < 2 || len(tf.Args) > 4 {
+				return fmt.Errorf("%w: generate_series requires 2 to 4 arguments, got %d", ErrSyntax, len(tf.Args))
 			}
-			if len(colAliases) > 1 {
+			gsCols := generateSeriesColumnNamesW7(tf, alias, colAliases)
+			if len(colAliases) > len(gsCols) {
 				tname := alias
 				if tname == "" {
 					tname = "generate_series"
 				}
-				return fmt.Errorf("%w: table %q has 1 columns available but %d columns specified", ErrSyntax, tname, len(colAliases))
+				return fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, tname, len(gsCols), len(colAliases))
 			}
-			colName := tableFuncOutputColName(tf, alias, colAliases)
+			gsTypes := make([]string, len(gsCols))
+			for i := range gsTypes {
+				gsTypes[i] = "BIGINT"
+			}
 			tableName := ""
 			if alias == "" {
 				tableName = strings.ToLower(tf.Name)
 			}
 			addSource(alias, tableName, ctasSourceSchema{
-				cols:  []string{colName},
-				types: []string{"BIGINT"},
+				cols:  gsCols,
+				types: gsTypes,
 			})
 			return nil
 		}

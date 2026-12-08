@@ -53,6 +53,14 @@ func normalizeArrayElementType(base string) (string, bool) {
 		return "INET", true
 	case "CIDR":
 		return "CIDR", true
+	case "MACADDR":
+		return "MACADDR", true
+	case "MACADDR8":
+		return "MACADDR8", true
+	case "BIT":
+		return "BIT", true
+	case "VARBIT", "BIT VARYING":
+		return "VARBIT", true
 	case "TIMETZ":
 		return "TIMETZ", true
 	case "MONEY":

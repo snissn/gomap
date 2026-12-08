@@ -230,6 +230,9 @@ func pgInputCheck(sv Value, s, tname string) (Value, error) {
 		_, err := parseTSQuery(s, ftsConfigSimple, false)
 		return BoolValue(err == nil), nil
 	default:
+		if v, handled, w7err := pgInputCheckW7(sv, base, mods); handled {
+			return v, w7err
+		}
 		return Value{}, fmt.Errorf("type %q does not exist", tname)
 	}
 }

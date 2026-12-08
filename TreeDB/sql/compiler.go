@@ -1767,11 +1767,27 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TIMETZ", nil
-	case "INET", "CIDR", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
+	case "INET", "CIDR", "MACADDR", "MACADDR8", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return base, nil
+	case "BIT":
+		if len(mods) == 0 {
+			return "BIT(1)", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > 1<<20 {
+			return "", fmt.Errorf("%w: length for type BIT must be between 1 and %d", ErrSyntax, 1<<20)
+		}
+		return fmt.Sprintf("BIT(%d)", mods[0]), nil
+	case "VARBIT", "BIT VARYING":
+		if len(mods) == 0 {
+			return "VARBIT", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > 1<<20 {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, 1<<20)
+		}
+		return fmt.Sprintf("VARBIT(%d)", mods[0]), nil
 	case "INTERVAL":
 		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)

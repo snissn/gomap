@@ -4375,6 +4375,10 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		return evalRegCastValue(v, base, arena)
 	case "INET", "CIDR":
 		return evalInetCastValue(v, base, arena)
+	case "MACADDR", "MACADDR8":
+		return evalMacAddrCastValue(v, base, arena)
+	case "BIT", "VARBIT", "BIT VARYING":
+		return evalBitCastValue(v, base, mods, arena)
 	case "TIMETZ", "TIME WITH TIME ZONE":
 		return evalTimeTZCastValue(v, arena)
 	case "MONEY":
@@ -6660,7 +6664,7 @@ func pgCastStringArg(v Value, target string) (string, error) {
 }
 
 func pgBadInput(typ string, v Value) error {
-	return fmt.Errorf("invalid input syntax for type %s: %q", typ, v.AsString())
+	return pgCastErr("22P02", "invalid input syntax for type %s: %q", typ, v.AsString())
 }
 
 // evalRegCastValue casts to REGCLASS/REGTYPE/REGPROC. Numeric input and
@@ -6686,6 +6690,12 @@ func evalRegCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return Value{}, err
 		}
 		return scalarStringResult(strconv.FormatInt(oid.I64, 10), arena)
+	}
+	if target == "REGTYPE" {
+		if !validRegTypeW7(s) {
+			return Value{}, pgBadInput(name, v)
+		}
+		return scalarStringResult(s, arena)
 	}
 	if !validRegIdent(s, target == "REGPROC") {
 		return Value{}, pgBadInput(name, v)
@@ -6745,11 +6755,19 @@ func evalInetCastValue(v Value, target string, arena *ByteArena) (Value, error) 
 	bad := pgBadInput(strings.ToLower(target), v)
 	if strings.Contains(s, "/") {
 		pfx, perr := netip.ParsePrefix(s)
-		if perr != nil || pfx.Addr().Zone() != "" {
+		if perr != nil {
+			var ok bool
+			if target == "CIDR" {
+				pfx, ok = parsePGAbbrevCIDRW7(s)
+			}
+			if !ok {
+				return Value{}, bad
+			}
+		} else if pfx.Addr().Zone() != "" {
 			return Value{}, bad
 		}
 		if target == "CIDR" && pfx.Masked() != pfx {
-			return Value{}, fmt.Errorf("invalid cidr value: %q: value has bits set to right of mask", v.AsString())
+			return Value{}, pgCastErr("22P02", "invalid cidr value: %q: value has bits set to right of mask", v.AsString())
 		}
 		if target == "INET" && pfx.Bits() == pfx.Addr().BitLen() {
 			return scalarStringResult(pfx.Addr().String(), arena)
@@ -6890,7 +6908,7 @@ func parseMoneyCents(s string) (neg bool, mag uint64, ok bool) {
 func evalMoneyCastValue(v Value, arena *ByteArena) (Value, error) {
 	var neg bool
 	var mag uint64
-	outOfRange := fmt.Errorf("value out of range for type money")
+	outOfRange := pgCastErr("22003", "value out of range for type money")
 	switch v.Kind {
 	case KindInt64:
 		neg = v.I64 < 0
