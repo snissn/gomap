@@ -312,7 +312,7 @@ func execUpdateCore(
 			if err := ctx.Err(); err != nil {
 				return totalAffected, stats, err
 			}
-			affected, st, err := applyUpdateSingle(col, format, id, allOps[i])
+			affected, st, err := applyUpdateSingle(ctx, mgr, col, format, id, allOps[i])
 			stats.add(st)
 			totalAffected += affected
 			if err != nil {
@@ -335,7 +335,7 @@ func execUpdateCore(
 		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
 			return 0, stats, err
 		}
-		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
+		affected, st, err := applyUpdateSingle(ctx, mgr, col, format, pointID, ops)
 		stats.add(st)
 		return affected, stats, err
 	}
@@ -362,7 +362,7 @@ func execUpdateCore(
 			end = len(ids)
 		}
 		chunk := ids[start:end]
-		affected, st, err := applyUpdateChunk(col, format, chunk, ops)
+		affected, st, err := applyUpdateChunk(ctx, mgr, col, format, chunk, ops)
 		stats.add(st)
 		stats.ChunksExecuted++
 		totalAffected += affected
@@ -942,6 +942,8 @@ func buildBSONSetFields(ops []compiledUpdateOp) ([]collections.BSONSetField, err
 }
 
 func applyUpdateSingle(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	id []byte,
@@ -951,7 +953,7 @@ func applyUpdateSingle(
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
-			return applyUpdateSingleWithGeneratedCols(col, format, id, ops)
+			return applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		}
 		if hasIncOp(ops) {
 			filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
@@ -1024,6 +1026,8 @@ func applyUpdateSingle(
 }
 
 func applyUpdateChunk(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	ids [][]byte,
@@ -1033,7 +1037,7 @@ func applyUpdateChunk(
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
-			return applyUpdateChunkWithGeneratedCols(col, format, ids, ops)
+			return applyUpdateChunkWithGeneratedCols(ctx, mgr, col, format, ids, ops)
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var noopMatched int64

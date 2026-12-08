@@ -1097,6 +1097,9 @@ func (c *sqlConn) enforceParentDeleteFKsInTx(
 						}
 					}
 				}
+				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, newTuple); err != nil {
+					return err
+				}
 				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
@@ -1249,6 +1252,9 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 						}
 					}
 				}
+				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, newTuple); err != nil {
+					return err
+				}
 				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
@@ -1286,6 +1292,9 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 							break
 						}
 					}
+				}
+				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, newTuple); err != nil {
+					return err
 				}
 				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
 					return err

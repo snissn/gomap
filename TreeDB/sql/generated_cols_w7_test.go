@@ -522,3 +522,99 @@ func TestW7GenColsReopenPersistence(t *testing.T) {
 		w7GenColsAssertSQLState(t, db, `UPDATE persist_gen SET sq = 999 WHERE id = 1`, "428C9", "can only be updated to DEFAULT")
 	}
 }
+
+func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
+	db, _, cleanup := w7GenColsOpenNativeTxDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// 1. Partitioned table inherits GeneratedExpr and recomputes on routed INSERT/UPDATE.
+	w7GenColsExec(t, db, `
+		CREATE TABLE part_gen (
+			id INT NOT NULL,
+			v INT NOT NULL,
+			doubled INT GENERATED ALWAYS AS (v * 2) STORED NOT NULL
+		) PARTITION BY RANGE (id) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `CREATE TABLE part_gen_p1 PARTITION OF part_gen FOR VALUES FROM (0) TO (100)`)
+	w7GenColsExec(t, db, `INSERT INTO part_gen (id, v) VALUES (10, 7)`)
+	var got int64
+	if err := db.QueryRowContext(ctx, `SELECT doubled FROM part_gen WHERE id = 10`).Scan(&got); err != nil {
+		t.Fatalf("select part_gen after insert: %v", err)
+	}
+	if got != 14 {
+		t.Fatalf("part_gen doubled after insert = %d, want 14", got)
+	}
+	w7GenColsExec(t, db, `UPDATE part_gen SET v = 12 WHERE id = 10`)
+	if err := db.QueryRowContext(ctx, `SELECT doubled FROM part_gen WHERE id = 10`).Scan(&got); err != nil {
+		t.Fatalf("select part_gen after update: %v", err)
+	}
+	if got != 24 {
+		t.Fatalf("part_gen doubled after update = %d, want 24", got)
+	}
+
+	// 2. Foreign-key ON UPDATE CASCADE and ON DELETE SET NULL recompute child generated columns.
+	w7GenColsExec(t, db, `CREATE TABLE fk_parent (id INT PRIMARY KEY) ENGINE = row`)
+	w7GenColsExec(t, db, `
+		CREATE TABLE fk_child (
+			cid INT PRIMARY KEY,
+			pid INT REFERENCES fk_parent(id) ON UPDATE CASCADE ON DELETE SET NULL,
+			pid10 INT GENERATED ALWAYS AS (pid * 10) STORED
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO fk_parent (id) VALUES (2)`)
+	w7GenColsExec(t, db, `INSERT INTO fk_child (cid, pid) VALUES (1, 2)`)
+	w7GenColsExec(t, db, `UPDATE fk_parent SET id = 5 WHERE id = 2`)
+	var pid10 stdsql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT pid10 FROM fk_child WHERE cid = 1`).Scan(&pid10); err != nil {
+		t.Fatalf("select fk_child after cascade: %v", err)
+	}
+	if !pid10.Valid || pid10.Int64 != 50 {
+		t.Fatalf("fk_child pid10 after ON UPDATE CASCADE = %v, want 50", pid10)
+	}
+	w7GenColsExec(t, db, `DELETE FROM fk_parent WHERE id = 5`)
+	if err := db.QueryRowContext(ctx, `SELECT pid10 FROM fk_child WHERE cid = 1`).Scan(&pid10); err != nil {
+		t.Fatalf("select fk_child after set null: %v", err)
+	}
+	if pid10.Valid {
+		t.Fatalf("fk_child pid10 after ON DELETE SET NULL = %v, want NULL", pid10)
+	}
+
+	// 3. Generated ENUM column validated on UPDATE and ON CONFLICT DO UPDATE.
+	w7GenColsExec(t, db, `CREATE TYPE w7_gen_mood AS ENUM ('low', 'high')`)
+	w7GenColsExec(t, db, `
+		CREATE TABLE enum_gen (
+			id INT PRIMARY KEY,
+			s TEXT NOT NULL,
+			m w7_gen_mood GENERATED ALWAYS AS (s) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO enum_gen (id, s) VALUES (1, 'low')`)
+	w7GenColsAssertErr(t, db, `UPDATE enum_gen SET s = 'invalid' WHERE id = 1`, "invalid input value for enum")
+	w7GenColsAssertErr(t, db, `INSERT INTO enum_gen (id, s) VALUES (1, 'low') ON CONFLICT (id) DO UPDATE SET s = 'invalid'`, "invalid input value for enum")
+	w7GenColsExec(t, db, `UPDATE enum_gen SET s = 'high' WHERE id = 1`)
+	var mood string
+	if err := db.QueryRowContext(ctx, `SELECT m FROM enum_gen WHERE id = 1`).Scan(&mood); err != nil {
+		t.Fatalf("select enum_gen: %v", err)
+	}
+	if mood != "high" {
+		t.Fatalf("enum_gen m = %q, want \"high\"", mood)
+	}
+
+	// 4. CREATE TABLE LIKE INCLUDING GENERATED rebinds table-qualified column references.
+	w7GenColsExec(t, db, `
+		CREATE TABLE like_qual_src (
+			id INT PRIMARY KEY,
+			a INT NOT NULL,
+			g INT GENERATED ALWAYS AS (like_qual_src.a * 5) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `CREATE TABLE like_qual_dst (LIKE like_qual_src INCLUDING GENERATED) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO like_qual_dst (id, a) VALUES (1, 6)`)
+	if err := db.QueryRowContext(ctx, `SELECT g FROM like_qual_dst WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("select like_qual_dst: %v", err)
+	}
+	if got != 30 {
+		t.Fatalf("like_qual_dst g = %d, want 30", got)
+	}
+}

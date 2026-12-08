@@ -1602,8 +1602,8 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				typeName = rc.ArrayElementType + "[]"
 			}
 			var genExpr string
-			if lc.IncludeGenerated {
-				genExpr = rc.GeneratedExpr
+			if lc.IncludeGenerated && rc.GeneratedExpr != "" {
+				genExpr = rebindCheckExprSQL(rc.GeneratedExpr, lc.SourceTable)
 			}
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,

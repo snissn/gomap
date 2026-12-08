@@ -1518,6 +1518,8 @@ func execInsertReturning(
 }
 
 func applyUpdateChunkReturningIDs(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	ids [][]byte,
@@ -1527,7 +1529,7 @@ func applyUpdateChunkReturningIDs(
 	switch format {
 	case collections.DocumentFormatTemplateV1:
 		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
-			return applyUpdateChunkReturningIDsWithGeneratedCols(col, format, ids, ops)
+			return applyUpdateChunkReturningIDsWithGeneratedCols(ctx, mgr, col, format, ids, ops)
 		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
@@ -1748,7 +1750,7 @@ func execUpdateReturning(
 			if !found {
 				continue
 			}
-			repl, _, changed, err := patchDocBytesWithGeneratedCols(col, schema, stmt.Table, id, format, cur, nil, false, allOps[i])
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, schema, stmt.Table, id, format, cur, nil, false, allOps[i])
 			if err != nil {
 				return nil, stats, err
 			}
@@ -1776,7 +1778,7 @@ func execUpdateReturning(
 			if err := ctx.Err(); err != nil {
 				return nil, stats, err
 			}
-			_, st, err := applyUpdateSingle(col, format, id, rowOpsList[i])
+			_, st, err := applyUpdateSingle(ctx, mgr, col, format, id, rowOpsList[i])
 			stats.add(st)
 			if err != nil {
 				return nil, stats, err
@@ -1800,7 +1802,7 @@ func execUpdateReturning(
 		if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, [][]byte{pointID}, ops, stmt.Returning, params, qOpts); err != nil {
 			return nil, stats, err
 		}
-		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
+		affected, st, err := applyUpdateSingle(ctx, mgr, col, format, pointID, ops)
 		stats.add(st)
 		if err != nil {
 			return nil, stats, err
@@ -1834,7 +1836,7 @@ func execUpdateReturning(
 		if end > len(ids) {
 			end = len(ids)
 		}
-		matched, st, err := applyUpdateChunkReturningIDs(col, format, ids[start:end], ops)
+		matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids[start:end], ops)
 		stats.add(st)
 		stats.ChunksExecuted++
 		if err != nil {

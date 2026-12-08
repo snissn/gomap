@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -573,7 +574,49 @@ func rowValueToQueryValueForGenPatch(sc collections.RowColumnDef, rv collections
 	return query.NullValue()
 }
 
-func buildGeneratedColUpdateOps(tableName string, schema *collections.RowSchema, tuple []query.Value) ([]compiledUpdateOp, error) {
+// recomputeGeneratedColsOnTuple recomputes every generated column in schema
+// directly on tuple (used by foreign-key referential actions) and validates
+// enum constraints when mgr is provided.
+func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema, tuple []query.Value) error {
+	if !rowSchemaHasGeneratedCols(schema) {
+		return nil
+	}
+	var enumCols map[string]*UserTypeDef
+	if mgr != nil {
+		var err error
+		enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, tableName)
+		if err != nil {
+			return err
+		}
+	}
+	tbl := buildMemTableForRowSchema(tableName, schema)
+	for si, sc := range schema.Columns {
+		if sc.GeneratedExpr == "" {
+			continue
+		}
+		rv, err := evalGeneratedExprToRowValue(tbl, tuple, sc)
+		if err != nil {
+			return err
+		}
+		if ut, isEnum := enumCols[sc.Name]; isEnum {
+			if err := validateRowValueForEnum(ut, rv); err != nil {
+				return err
+			}
+		}
+		tuple[si] = rowValueToQueryValueForGenPatch(sc, rv)
+	}
+	return nil
+}
+
+func buildGeneratedColUpdateOps(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema, tuple []query.Value) ([]compiledUpdateOp, error) {
+	var enumCols map[string]*UserTypeDef
+	if mgr != nil {
+		var err error
+		enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, tableName)
+		if err != nil {
+			return nil, err
+		}
+	}
 	tbl := buildMemTableForRowSchema(tableName, schema)
 	var genOps []compiledUpdateOp
 	for _, sc := range schema.Columns {
@@ -583,6 +626,11 @@ func buildGeneratedColUpdateOps(tableName string, schema *collections.RowSchema,
 		rv, err := evalGeneratedExprToRowValue(tbl, tuple, sc)
 		if err != nil {
 			return nil, err
+		}
+		if ut, isEnum := enumCols[sc.Name]; isEnum {
+			if err := validateRowValueForEnum(ut, rv); err != nil {
+				return nil, err
+			}
 		}
 		scCopy := sc
 		genOps = append(genOps, compiledUpdateOp{
@@ -599,6 +647,8 @@ func buildGeneratedColUpdateOps(tableName string, schema *collections.RowSchema,
 // generated columns, recomputes and patches all generated columns onto the
 // resulting document.
 func patchDocBytesWithGeneratedCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	schema *collections.RowSchema,
 	tableName string,
@@ -641,7 +691,7 @@ func patchDocBytesWithGeneratedCols(
 	if err != nil {
 		return nil, nil, false, err
 	}
-	genOps, err := buildGeneratedColUpdateOps(tableName, schema, tuple)
+	genOps, err := buildGeneratedColUpdateOps(ctx, mgr, tableName, schema, tuple)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -659,6 +709,8 @@ func patchDocBytesWithGeneratedCols(
 }
 
 func applyUpdateSingleWithGeneratedCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	id []byte,
@@ -696,7 +748,7 @@ func applyUpdateSingleWithGeneratedCols(
 	if err != nil {
 		return 0, stats, err
 	}
-	genOps, err := buildGeneratedColUpdateOps(meta.Name, schema, tuple)
+	genOps, err := buildGeneratedColUpdateOps(ctx, mgr, meta.Name, schema, tuple)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -722,6 +774,8 @@ func applyUpdateSingleWithGeneratedCols(
 }
 
 func applyUpdateChunkWithGeneratedCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	ids [][]byte,
@@ -730,7 +784,7 @@ func applyUpdateChunkWithGeneratedCols(
 	var total int64
 	var stats UpdateStats
 	for _, id := range ids {
-		n, st, err := applyUpdateSingleWithGeneratedCols(col, format, id, ops)
+		n, st, err := applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		stats.add(st)
 		total += n
 		if err != nil {
@@ -741,6 +795,8 @@ func applyUpdateChunkWithGeneratedCols(
 }
 
 func applyUpdateChunkReturningIDsWithGeneratedCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	ids [][]byte,
@@ -749,7 +805,7 @@ func applyUpdateChunkReturningIDsWithGeneratedCols(
 	var stats UpdateStats
 	matchedIDs := make([][]byte, 0, len(ids))
 	for _, id := range ids {
-		n, st, err := applyUpdateSingleWithGeneratedCols(col, format, id, ops)
+		n, st, err := applyUpdateSingleWithGeneratedCols(ctx, mgr, col, format, id, ops)
 		stats.add(st)
 		if err != nil {
 			return matchedIDs, stats, err

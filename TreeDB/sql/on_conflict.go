@@ -1236,7 +1236,16 @@ func execInsertOnConflictInTxWithTargetInner(
 					return 0, target, nil, err
 				}
 				for cIdx, colDef := range schema.Columns {
-					if colDef.PrimaryKey && colDef.GeneratedExpr != "" {
+					if colDef.GeneratedExpr == "" {
+						continue
+					}
+					if ut, isEnum := enumCols[colDef.Name]; isEnum {
+						if vErr := validateRowValueForEnum(ut, updatedRow[cIdx]); vErr != nil {
+							rollbackStmt()
+							return 0, target, nil, vErr
+						}
+					}
+					if colDef.PrimaryKey {
 						newID, idErr := rowValueToIDBytes(colDef, updatedRow[cIdx])
 						if idErr != nil {
 							rollbackStmt()

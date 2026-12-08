@@ -867,6 +867,9 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 		cols = append(cols, "_id")
 	}
 	for _, c := range schema.Columns {
+		if c.GeneratedExpr != "" {
+			continue
+		}
 		cols = append(cols, c.Name)
 	}
 	qRows := make([][]query.Value, len(rowValues))
@@ -876,6 +879,9 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 			qr = append(qr, query.BytesValue(ids[ri]))
 		}
 		for ci, c := range schema.Columns {
+			if c.GeneratedExpr != "" {
+				continue
+			}
 			if c.Type == collections.RowColJSON && c.ArrayElementType == "" && !rvRow[ci].IsNull {
 				qr = append(qr, query.StringValue(string(rvRow[ci].Bytes)))
 			} else {
@@ -1159,7 +1165,7 @@ func preflightPartitionedUpdateNoMove(
 					stagedRaw, hasStaged = m[string(id)]
 				}
 			}
-			repl, _, changed, err := patchDocBytesWithGeneratedCols(childCol, childCol.Meta().Options.RowSchema, child.Name, id, format, cur, stagedRaw, hasStaged, ops)
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, childCol, childCol.Meta().Options.RowSchema, child.Name, id, format, cur, stagedRaw, hasStaged, ops)
 			if err != nil {
 				return err
 			}

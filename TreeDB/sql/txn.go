@@ -1599,7 +1599,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			rowOps = perRowOps[i]
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
+		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, c.connector.mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
 			return nil, err
 		}
@@ -2301,7 +2301,7 @@ func execUpdateInTx(
 				var newRawJSON []byte
 				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
-					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps)
+					repl, patchedJSON, chg, pErr := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, pointID, format, current, stagedRaw, hasStagedRaw, singleOps)
 					if pErr == nil && chg {
 						newRawJSON = patchedJSON
 					}
@@ -2359,7 +2359,7 @@ func execUpdateInTx(
 			rowOps = perRowOps[i]
 		}
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
-		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
+		repl, patchedJSON, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, meta.Options.RowSchema, stmt.Table, id, format, cur, stagedRaw, hasStagedRaw, rowOps)
 		if err != nil {
 			return 0, err
 		}
