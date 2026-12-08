@@ -2748,7 +2748,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 
 	case fnSQLJSONExists, fnSQLJSONValue, fnSQLJSONQuery:
-		return ce.evalSQLJSONFunc(tuple, meta, arena, semantics, ce.funcID)
+		return ce.evalSQLJSONFunc(tuple, meta, arena, semantics, ce.fn)
 
 	case fnFromUnixTimestamp64Micro:
 		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
