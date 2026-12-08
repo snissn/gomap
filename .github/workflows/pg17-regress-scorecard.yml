@@ -1,12 +1,13 @@
 name: PG17 Regress Scorecard
 
-# Non-blocking informational scorecard (issue #6743, tracker #6742).
+# Non-blocking informational scorecard (issue #6743, tracker #6742, diff summary #6891).
 # Fails only on server panics or server start failure, never on PG diffs.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   scorecard:
@@ -17,5 +18,52 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Fetch previous scorecard baseline
+        id: prev_scorecard
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          prev_dir="${RUNNER_TEMP:-/tmp}/pg17-prev-scorecard"
+          mkdir -p "$prev_dir"
+          run_id=""
+          while read -r rid; do
+            if [[ -z "$rid" || "$rid" == "$GITHUB_RUN_ID" ]]; then continue; fi
+            has_art="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/artifacts" \
+              --jq '.artifacts[] | select(.name == "pg17-regress-scorecard" and .expired == false) | .id' 2>/dev/null | head -n 1 || true)"
+            if [[ -n "$has_art" ]]; then
+              run_id="$rid"
+              break
+            fi
+          done < <(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/pg17-regress-scorecard.yml/runs?status=success&per_page=20" \
+            --jq '.workflow_runs[].id' 2>/dev/null || true)
+          if [[ -n "$run_id" ]]; then
+            echo "Downloading previous scorecard.json from run $run_id"
+            if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "pg17-regress-scorecard" --dir "$prev_dir" \
+              && [[ -f "$prev_dir/scorecard.json" ]]; then
+              echo "path=$prev_dir/scorecard.json" >>"$GITHUB_OUTPUT"
+              echo "run_id=$run_id" >>"$GITHUB_OUTPUT"
+            else
+              echo "Failed to download scorecard.json from run $run_id; continuing without baseline."
+            fi
+          else
+            echo "No previous successful pg17-regress-scorecard artifact found."
+          fi
       - name: Run PG17 regress scorecard
+        env:
+          SCORECARD_JSON_OUT: scorecard.json
+          PREVIOUS_SCORECARD_JSON: ${{ steps.prev_scorecard.outputs.path }}
         run: bash scripts/pg17_regress_scorecard.sh
+      - name: Upload scorecard artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg17-regress-scorecard
+          path: scorecard.json
+          if-no-files-found: warn
+          retention-days: 90
