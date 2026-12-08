@@ -541,23 +541,52 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 		t.Fatalf("expected unsupported writeConcern w:2 on routed insert to be rejected, got nil")
 	}
 
-	// 9. Routed update & delete with {_id: {$eq: ...}} must use the point-read
-	// path instead of full-collection scan (succeeds with MaxFindScanDocuments=2 on 3 docs).
+	// 9. Routed update & delete with compound {_id: "led-3", status: "open"} must
+	// use the parsed exact-ID point-read path instead of full-collection scan
+	// (succeeds with MaxFindScanDocuments=2 on 3 docs).
 	eqUpd, err := ledger.UpdateOne(ctx,
-		bson.D{{Key: "_id", Value: bson.D{{Key: "$eq", Value: "led-3"}}}},
+		bson.D{{Key: "_id", Value: "led-3"}, {Key: "status", Value: "open"}},
 		bson.D{{Key: "$set", Value: bson.D{{Key: "note", Value: "eq-ok"}}}},
 	)
 	if err != nil {
-		t.Fatalf("ledger.UpdateOne({_id: {$eq: led-3}}) with MaxFindScanDocuments=2: %v", err)
+		t.Fatalf("ledger.UpdateOne({_id: led-3, status: open}) with MaxFindScanDocuments=2: %v", err)
 	}
 	if eqUpd.MatchedCount != 1 || eqUpd.ModifiedCount != 1 {
-		t.Fatalf("expected matched=1 modified=1 for $eq _id update, got %+v", eqUpd)
+		t.Fatalf("expected matched=1 modified=1 for compound exact-_id update, got %+v", eqUpd)
 	}
-	eqDel, err := ledger.DeleteOne(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$eq", Value: "led-3"}}}})
+
+	// 10. A parse-invalid later update entry (e.g. replacement with multi: true)
+	// must fail the entire command BEFORE item 0 commits.
+	parseErr := db.RunCommand(ctx, bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-3"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "note", Value: "must-not-commit"}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-2"}}},
+				{Key: "u", Value: bson.D{{Key: "replaced", Value: true}}},
+				{Key: "multi", Value: true},
+			},
+		}},
+	}).Err()
+	if parseErr == nil {
+		t.Fatalf("expected parse-invalid multi replacement update batch to fail, got nil")
+	}
+	var led3After bson.M
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-3"}}).Decode(&led3After); err != nil {
+		t.Fatalf("FindOne(led-3) after rejected parse batch: %v", err)
+	}
+	if led3After["note"] != "eq-ok" {
+		t.Fatalf("item 0 should not have committed on parse-invalid batch: %+v", led3After)
+	}
+
+	eqDel, err := ledger.DeleteOne(ctx, bson.D{{Key: "_id", Value: "led-3"}, {Key: "status", Value: "open"}})
 	if err != nil {
-		t.Fatalf("ledger.DeleteOne({_id: {$eq: led-3}}) with MaxFindScanDocuments=2: %v", err)
+		t.Fatalf("ledger.DeleteOne({_id: led-3, status: open}) with MaxFindScanDocuments=2: %v", err)
 	}
 	if eqDel.DeletedCount != 1 {
-		t.Fatalf("expected deleted=1 for $eq _id delete, got %+v", eqDel)
+		t.Fatalf("expected deleted=1 for compound exact-_id delete, got %+v", eqDel)
 	}
 }

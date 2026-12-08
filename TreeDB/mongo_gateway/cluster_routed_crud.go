@@ -164,7 +164,26 @@ func (s *Server) clusterRoutedFindResponse(ctx context.Context, provider Cluster
 	}
 
 	var matched []wire.Document
-	if exactID, ok := planExactIDKey(plan); ok {
+	if opener, ok := provider.(clusterShardCollectionOpener); ok {
+		col, err := opener.openRoutedShardCollection(ctx, groupID, colName)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if plan.hint.present {
+				return commandError(commandCodeBadValue, "BadValue", "Mongo gateway find hint does not name an existing index")
+			}
+			return marshalCursorResponse(db, collection, bson.A{})
+		}
+		if err != nil {
+			return mongoClusterMutationCommandError(err)
+		}
+		result, err := s.executeFindContext(ctx, col, plan)
+		if err != nil {
+			return readCommandError(ctx, err)
+		}
+		if ctx.Err() != nil {
+			return readCommandError(ctx, ctx.Err())
+		}
+		matched = result.docs
+	} else if exactID, ok := planExactIDKey(plan); ok {
 		doc, found, err := provider.GetShardDocument(ctx, groupID, colName, exactID)
 		if err != nil {
 			return mongoClusterMutationCommandError(err)
@@ -192,25 +211,6 @@ func (s *Server) clusterRoutedFindResponse(ctx context.Context, provider Cluster
 		if plan.limit > 0 && int(plan.limit) < len(matched) {
 			matched = matched[:plan.limit]
 		}
-	} else if opener, ok := provider.(clusterShardCollectionOpener); ok {
-		col, err := opener.openRoutedShardCollection(ctx, groupID, colName)
-		if errors.Is(err, collections.ErrCollectionNotFound) {
-			if plan.hint.present {
-				return commandError(commandCodeBadValue, "BadValue", "Mongo gateway find hint does not name an existing index")
-			}
-			return marshalCursorResponse(db, collection, bson.A{})
-		}
-		if err != nil {
-			return mongoClusterMutationCommandError(err)
-		}
-		result, err := s.executeFindContext(ctx, col, plan)
-		if err != nil {
-			return readCommandError(ctx, err)
-		}
-		if ctx.Err() != nil {
-			return readCommandError(ctx, ctx.Err())
-		}
-		matched = result.docs
 	} else {
 		qp, ok := provider.(ClusterMultiShardQueryProvider)
 		if !ok {
@@ -320,22 +320,7 @@ func (s *Server) clusterRoutedCountResponse(ctx context.Context, provider Cluste
 		limit:       limit,
 	})
 
-	var rows []multiShardOverlayDoc
-	if exactID, ok := planExactIDKey(plan); ok {
-		doc, found, err := provider.GetShardDocument(ctx, groupID, colName, exactID)
-		if err != nil {
-			return mongoClusterMutationCommandError(err)
-		}
-		if found {
-			cloned := append([]byte(nil), doc...)
-			rows = []multiShardOverlayDoc{{
-				id:        exactID,
-				doc:       cloned,
-				baseFound: true,
-				baseDoc:   cloned,
-			}}
-		}
-	} else if opener, ok := provider.(clusterShardCollectionOpener); ok {
+	if opener, ok := provider.(clusterShardCollectionOpener); ok {
 		col, err := opener.openRoutedShardCollection(ctx, groupID, colName)
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			return marshalDocument(bson.D{{Key: "n", Value: int64(0)}, {Key: "ok", Value: 1.0}})
@@ -356,6 +341,22 @@ func (s *Server) clusterRoutedCountResponse(ctx context.Context, provider Cluste
 			return readCommandError(ctx, ctx.Err())
 		}
 		return marshalDocument(bson.D{{Key: "n", Value: int64(len(result.docs))}, {Key: "ok", Value: 1.0}})
+	}
+	var rows []multiShardOverlayDoc
+	if exactID, ok := planExactIDKey(plan); ok {
+		doc, found, err := provider.GetShardDocument(ctx, groupID, colName, exactID)
+		if err != nil {
+			return mongoClusterMutationCommandError(err)
+		}
+		if found {
+			cloned := append([]byte(nil), doc...)
+			rows = []multiShardOverlayDoc{{
+				id:        exactID,
+				doc:       cloned,
+				baseFound: true,
+				baseDoc:   cloned,
+			}}
+		}
 	} else {
 		qp, ok := provider.(ClusterMultiShardQueryProvider)
 		if !ok {
@@ -748,15 +749,20 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 		return errDoc, err
 	}
 
-	var matchedTotal, modifiedTotal int32
-	var upserted []mongoUpdateUpserted
-	var writeErrors []mongoWriteError
-
+	parsed := make([]mongoUpdateItem, len(updates))
 	for i, upd := range updates {
 		item, err := parseMongoUpdateItem(i, upd)
 		if err != nil {
 			return mongoUpdateParseCommandError(err)
 		}
+		parsed[i] = item
+	}
+
+	var matchedTotal, modifiedTotal int32
+	var upserted []mongoUpdateUpserted
+	var writeErrors []mongoWriteError
+
+	for i, item := range parsed {
 
 		var (
 			idBytes           []byte
