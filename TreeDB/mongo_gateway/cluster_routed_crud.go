@@ -105,6 +105,25 @@ type routedRetryableWriteCache struct {
 	order   []routedRetryableWriteKey
 }
 
+func (c *routedRetryableWriteCache) evictLocked() {
+	if len(c.entries) <= maxRoutedRetryableWriteCacheEntries || len(c.order) == 0 {
+		return
+	}
+	kept := c.order[:0]
+	for _, k := range c.order {
+		e, exists := c.entries[k]
+		if !exists {
+			continue
+		}
+		if len(c.entries) > maxRoutedRetryableWriteCacheEntries && !e.inFlight {
+			delete(c.entries, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	c.order = kept
+}
+
 func (s *Server) routedRetryCache() *routedRetryableWriteCache {
 	s.routedRetryOnce.Do(func() {
 		s.routedRetryStore = &routedRetryableWriteCache{
@@ -321,13 +340,7 @@ func (s *Server) executeRoutedRetryableWrite(
 		}
 		cache.entries[key] = entry
 		cache.order = append(cache.order, key)
-		for len(cache.entries) > maxRoutedRetryableWriteCacheEntries && len(cache.order) > 0 {
-			oldest := cache.order[0]
-			cache.order = cache.order[1:]
-			if e, exists := cache.entries[oldest]; exists && !e.inFlight {
-				delete(cache.entries, oldest)
-			}
-		}
+		cache.evictLocked()
 	}
 	attempt := entry.attempt
 	cache.mu.Unlock()
@@ -347,6 +360,7 @@ func (s *Server) executeRoutedRetryableWrite(
 		// attempt so replay deduplicates via 2PC recovery.
 		entry.attempt++
 	}
+	cache.evictLocked()
 	close(entry.done)
 	cache.mu.Unlock()
 
