@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -49,6 +50,18 @@ func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, false)
 	case fnJsonbInsert:
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, true)
+	case fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe:
+		return ce.evalBoolCmpFunc(tuple, meta, arena, semantics)
+	case fnGCD:
+		return ce.evalGCD(tuple, meta, arena, semantics)
+	case fnLCM:
+		return ce.evalLCM(tuple, meta, arena, semantics)
+	case fnQuoteLiteral:
+		return ce.evalQuoteLiteral(tuple, meta, arena, semantics, false)
+	case fnQuoteNullable:
+		return ce.evalQuoteLiteral(tuple, meta, arena, semantics, true)
+	case fnQuoteIdent:
+		return ce.evalQuoteIdent(tuple, meta, arena, semantics)
 	default:
 		return NullValue(), nil
 	}
@@ -110,6 +123,13 @@ func pgInputCheck(sv Value, s, tname string) (Value, error) {
 	switch base {
 	case "INT2", "SMALLINT":
 		return BoolValue(pgIsValidPGInt(trimmed, 16)), nil
+	case "INT2VECTOR":
+		for _, tok := range strings.Fields(trimmed) {
+			if !pgIsValidPGInt(tok, 16) {
+				return BoolValue(false), nil
+			}
+		}
+		return BoolValue(true), nil
 	case "INT4", "INT", "INTEGER":
 		return BoolValue(pgIsValidPGInt(trimmed, 32)), nil
 	case "INT8", "BIGINT", "INT64":
@@ -240,9 +260,12 @@ func pgIsValidFloat(trimmed string, bitSize int) bool {
 	return true
 }
 
-func pgIsValidBool(trimmed string) bool {
+// ParsePGBool parses PostgreSQL boolean text input (case-insensitive,
+// whitespace-trimmed, accepting all unambiguous PostgreSQL prefixes).
+func ParsePGBool(s string) (bool, bool) {
+	trimmed := strings.TrimSpace(s)
 	if trimmed == "" || len(trimmed) > 5 {
-		return false
+		return false, false
 	}
 	var buf [5]byte
 	for i := 0; i < len(trimmed); i++ {
@@ -253,12 +276,18 @@ func pgIsValidBool(trimmed string) bool {
 		buf[i] = c
 	}
 	switch string(buf[:len(trimmed)]) {
-	case "t", "tr", "tru", "true", "y", "ye", "yes", "on", "1",
-		"f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0":
-		return true
+	case "t", "tr", "tru", "true", "y", "ye", "yes", "on", "1":
+		return true, true
+	case "f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0":
+		return false, true
 	default:
-		return false
+		return false, false
 	}
+}
+
+func pgIsValidBool(trimmed string) bool {
+	_, ok := ParsePGBool(trimmed)
+	return ok
 }
 
 func pgParseHex4(b []byte) (uint16, bool) {
@@ -675,11 +704,13 @@ func isASCIIHexDigit(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// pgIsValidPGInt validates PostgreSQL 17 integer input syntax (decimal, 0x hex,
-// 0o octal, 0b binary, and '_' digit separators) within the signed bitSize range.
-func pgIsValidPGInt(s string, bitSize int) bool {
+// pgParsePGInt parses PostgreSQL 17 integer input syntax (decimal, 0x hex,
+// 0o octal, 0b binary, and '_' digit separators) within the signed bitSize
+// range. When ok is false, rangeErr distinguishes out-of-range valid syntax
+// (true) from invalid input syntax (false).
+func pgParsePGInt(s string, bitSize int) (val int64, rangeErr bool, ok bool) {
 	if len(s) == 0 {
-		return false
+		return 0, false, false
 	}
 	var buf [128]byte
 	n := 0
@@ -692,7 +723,7 @@ func pgIsValidPGInt(s string, bitSize int) bool {
 		i++
 	}
 	if i >= len(s) {
-		return false
+		return 0, false, false
 	}
 	base := 10
 	allowLeadingUnderscore := false
@@ -713,7 +744,7 @@ func pgIsValidPGInt(s string, bitSize int) bool {
 		}
 	}
 	if i >= len(s) {
-		return false
+		return 0, false, false
 	}
 	isBaseDigit := func(c byte) bool {
 		switch base {
@@ -730,19 +761,23 @@ func pgIsValidPGInt(s string, bitSize int) bool {
 	}
 	digits := 0
 	prevUnderscore := false
+	overflowBuf := false
 	for ; i < len(s); i++ {
 		c := s[i]
 		if c == '_' {
 			if prevUnderscore || (digits == 0 && !allowLeadingUnderscore) {
-				return false
+				return 0, false, false
 			}
 			prevUnderscore = true
 			continue
 		}
 		if !isBaseDigit(c) {
-			return false
+			return 0, false, false
 		}
 		prevUnderscore = false
+		if overflowBuf {
+			continue
+		}
 		// Skip insignificant leading zeros so very long zero-padded literals fit in buf.
 		if digits == 0 && c == '0' {
 			digits = 1
@@ -757,17 +792,34 @@ func pgIsValidPGInt(s string, bitSize int) bool {
 			continue
 		}
 		if n >= len(buf) {
-			return false
+			overflowBuf = true
+			continue
 		}
 		buf[n] = c
 		n++
 		digits++
 	}
 	if digits == 0 || prevUnderscore {
-		return false
+		return 0, false, false
 	}
-	_, err := strconv.ParseInt(unsafe.String(&buf[0], n), base, bitSize)
-	return err == nil
+	if overflowBuf {
+		return 0, true, false
+	}
+	parsed, err := strconv.ParseInt(unsafe.String(&buf[0], n), base, bitSize)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, true, false
+		}
+		return 0, false, false
+	}
+	return parsed, false, true
+}
+
+// pgIsValidPGInt validates PostgreSQL 17 integer input syntax (decimal, 0x hex,
+// 0o octal, 0b binary, and '_' digit separators) within the signed bitSize range.
+func pgIsValidPGInt(s string, bitSize int) bool {
+	_, _, ok := pgParsePGInt(s, bitSize)
+	return ok
 }
 
 func pgIsValidBytea(s string) bool {
@@ -5575,4 +5627,223 @@ func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInse
 	default:
 		return cur, nil
 	}
+}
+
+func (ce *CompiledExpr) evalBoolCmpFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("boolean comparison function requires 2 arguments")
+	}
+	lv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	rv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if lv.Kind != KindBool || rv.Kind != KindBool {
+		return Value{}, fmt.Errorf("boolean comparison function requires boolean arguments")
+	}
+	var res bool
+	switch ce.fn {
+	case fnBoolEq:
+		res = lv.Bool == rv.Bool
+	case fnBoolNe:
+		res = lv.Bool != rv.Bool
+	case fnBoolLt:
+		res = !lv.Bool && rv.Bool
+	case fnBoolGt:
+		res = lv.Bool && !rv.Bool
+	case fnBoolLe:
+		res = !lv.Bool || rv.Bool
+	case fnBoolGe:
+		res = lv.Bool || !rv.Bool
+	}
+	return BoolValue(res), nil
+}
+
+func pgAbsInt64ToUint64(v int64) uint64 {
+	if v >= 0 {
+		return uint64(v)
+	}
+	return uint64(-(v + 1)) + 1
+}
+
+func pgGCDUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func pgInt64Arg(v Value, fnName string) (int64, error) {
+	switch v.Kind {
+	case KindInt64:
+		return v.I64, nil
+	case KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return 0, fmt.Errorf("bigint out of range")
+		}
+		return int64(v.U64), nil
+	default:
+		return 0, fmt.Errorf("%s requires integer arguments", fnName)
+	}
+}
+
+func (ce *CompiledExpr) evalGCD(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("gcd requires 2 arguments")
+	}
+	av, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	bv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if av.IsNullOrMissing() || bv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	a, err := pgInt64Arg(av, "gcd")
+	if err != nil {
+		return Value{}, err
+	}
+	b, err := pgInt64Arg(bv, "gcd")
+	if err != nil {
+		return Value{}, err
+	}
+	g := pgGCDUint64(pgAbsInt64ToUint64(a), pgAbsInt64ToUint64(b))
+	if g > math.MaxInt64 {
+		return Value{}, fmt.Errorf("bigint out of range")
+	}
+	return Int64Value(int64(g)), nil
+}
+
+func (ce *CompiledExpr) evalLCM(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return Value{}, fmt.Errorf("lcm requires 2 arguments")
+	}
+	av, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	bv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if av.IsNullOrMissing() || bv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	a, err := pgInt64Arg(av, "lcm")
+	if err != nil {
+		return Value{}, err
+	}
+	b, err := pgInt64Arg(bv, "lcm")
+	if err != nil {
+		return Value{}, err
+	}
+	ua := pgAbsInt64ToUint64(a)
+	ub := pgAbsInt64ToUint64(b)
+	if ua == 0 || ub == 0 {
+		return Int64Value(0), nil
+	}
+	g := pgGCDUint64(ua, ub)
+	hi, lo := bits.Mul64(ua/g, ub)
+	if hi != 0 || lo > math.MaxInt64 {
+		return Value{}, fmt.Errorf("bigint out of range")
+	}
+	return Int64Value(int64(lo)), nil
+}
+
+func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics, nullable bool) (Value, error) {
+	if len(ce.args) != 1 {
+		if nullable {
+			return Value{}, fmt.Errorf("quote_nullable requires 1 argument")
+		}
+		return Value{}, fmt.Errorf("quote_literal requires 1 argument")
+	}
+	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if v.IsNullOrMissing() {
+		if nullable {
+			return StringValue("NULL"), nil
+		}
+		return NullValue(), nil
+	}
+	rawBytes, err := FormatValueString(v, arena)
+	if err != nil {
+		return Value{}, err
+	}
+	raw := string(rawBytes)
+	hasBackslash := strings.IndexByte(raw, '\\') >= 0
+	var b strings.Builder
+	b.Grow(len(raw) + 4)
+	if hasBackslash {
+		b.WriteByte('E')
+	}
+	b.WriteByte('\'')
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\'' || (hasBackslash && c == '\\') {
+			b.WriteByte(c)
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('\'')
+	out := b.String()
+	if arena != nil {
+		copied, err := arena.CopyString(out)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringBytesValue(copied), nil
+	}
+	return StringValue(out), nil
+}
+
+func (ce *CompiledExpr) evalQuoteIdent(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 1 {
+		return Value{}, fmt.Errorf("quote_ident requires 1 argument")
+	}
+	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if v.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	rawBytes, err := FormatValueString(v, arena)
+	if err != nil {
+		return Value{}, err
+	}
+	raw := string(rawBytes)
+	if !pgNeedsIdentQuoting(raw) {
+		return StringBytesValue(rawBytes), nil
+	}
+	var b strings.Builder
+	b.Grow(len(raw) + 4)
+	b.WriteByte('"')
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '"' {
+			b.WriteByte('"')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	out := b.String()
+	if arena != nil {
+		copied, err := arena.CopyString(out)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringBytesValue(copied), nil
+	}
+	return StringValue(out), nil
 }

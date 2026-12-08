@@ -33,6 +33,16 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 			return false, fmt.Sprintf("value %q is out of range for type %s", s, shown), "", "22003", nil
 		}
 		return syntax("22P02")
+	case "INT2VECTOR":
+		for _, tok := range strings.Fields(trimmed) {
+			if _, rangeErr, ok := pgParsePGInt(tok, 16); !ok {
+				if rangeErr {
+					return false, fmt.Sprintf("value %q is out of range for type smallint", tok), "", "22003", nil
+				}
+				return false, fmt.Sprintf("invalid input syntax for type smallint: %q", tok), "", "22P02", nil
+			}
+		}
+		return syntax("22P02")
 	case "FLOAT4", "REAL", "FLOAT8", "FLOAT", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
 		bits := 64
 		if base == "FLOAT4" || base == "REAL" {
