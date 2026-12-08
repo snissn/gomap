@@ -1469,6 +1469,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 
 	type pendingTxUpdate struct {
 		id          []byte
+		newID       []byte
 		original    []byte
 		replacement []byte
 		prevRawJSON []byte
@@ -1502,7 +1503,30 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err != nil {
 			return nil, err
 		}
-		if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+		newID := id
+		if updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments) && changed && meta.Options.RowSchema != nil {
+			schema := meta.Options.RowSchema
+			nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+			if err != nil {
+				return nil, err
+			}
+			pkCol, pkIdx, ok := rowSchemaPKColWithIndex(schema)
+			if !ok {
+				return nil, fmt.Errorf("%w: primary key column not found on %q", ErrUnsupportedSQL, stmt.Table)
+			}
+			if nt[pkIdx].IsNullOrMissing() {
+				return nil, fmt.Errorf("treedb/sql: primary key column %q cannot be NULL", pkCol.Name)
+			}
+			rv, err := queryValueToRowValue(nt[pkIdx], pkCol.Type)
+			if err != nil {
+				return nil, err
+			}
+			newID, err = EncodeRowPrimaryKeyID(pkCol, rv)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := budget.addBytes(int64(len(newID)) + 24); err != nil {
 			return nil, err
 		}
 		postDoc := cur
@@ -1511,6 +1535,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 		}
 		pending = append(pending, pendingTxUpdate{
 			id:          id,
+			newID:       newID,
 			original:    cur,
 			replacement: repl,
 			prevRawJSON: stagedRaw,
@@ -1518,7 +1543,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			newRawJSON:  patchedJSON,
 			changed:     changed,
 		})
-		matchedIDs = append(matchedIDs, id)
+		matchedIDs = append(matchedIDs, newID)
 		postDocs = append(postDocs, postDoc)
 		if joinRes != nil {
 			rowIndices = append(rowIndices, i)
@@ -1559,6 +1584,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 		return nil, err
 	}
 	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
+	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
 	var (
 		oldTuples [][]query.Value
 		newTuples [][]query.Value
@@ -1574,7 +1600,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.id, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
 				if err != nil {
 					return nil, err
 				}
@@ -1591,17 +1617,42 @@ func (c *sqlConn) execUpdateReturningInTx(
 		}
 	}
 	runUpdate := func() error {
+		if touchesPK {
+			for _, pu := range pending {
+				if pu.changed && string(pu.newID) != string(pu.id) {
+					if _, err := c.activeTx.Delete(stmt.Table, pu.id); err != nil {
+						return err
+					}
+					if format == collections.DocumentFormatTemplateV1 {
+						deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
+					}
+				}
+			}
+		}
 		for i, pu := range pending {
 			if pu.changed {
-				if _, err := c.activeTx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
-					rollbackUpdates(i)
-					return err
-				}
-				if format == collections.DocumentFormatTemplateV1 {
-					if len(pu.newRawJSON) > 0 {
-						setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
-					} else {
-						deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
+				if touchesPK && string(pu.newID) != string(pu.id) {
+					if _, err := c.activeTx.Insert(stmt.Table, pu.newID, pu.replacement); err != nil {
+						return err
+					}
+					if format == collections.DocumentFormatTemplateV1 {
+						if len(pu.newRawJSON) > 0 {
+							setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON)
+						} else {
+							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.newID)
+						}
+					}
+				} else {
+					if _, err := c.activeTx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+						rollbackUpdates(i)
+						return err
+					}
+					if format == collections.DocumentFormatTemplateV1 {
+						if len(pu.newRawJSON) > 0 {
+							setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+						} else {
+							deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
+						}
 					}
 				}
 			}
@@ -1625,7 +1676,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 		}
 		return nil
 	}
-	if hasConstraints {
+	if hasConstraints || touchesPK {
 		if err := c.withStmtSavepoint(runUpdate); err != nil {
 			return nil, err
 		}
@@ -2094,6 +2145,7 @@ func execUpdateInTx(
 	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
 	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
+	touchesPK := updateAssignmentsTouchPrimaryKey(meta.Options.RowSchema, stmt.Assignments)
 
 	var (
 		ids       [][]byte
@@ -2122,7 +2174,7 @@ func execUpdateInTx(
 		}
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-		if !hasConstraints {
+		if !hasConstraints && !touchesPK {
 			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
 			} else if ok {
@@ -2162,6 +2214,7 @@ func execUpdateInTx(
 	// mid-statement error never leaves earlier rows partially updated.
 	type pendingTxUpdate struct {
 		id          []byte
+		newID       []byte
 		original    []byte
 		replacement []byte
 		prevRawJSON []byte
@@ -2190,8 +2243,32 @@ func execUpdateInTx(
 		if err != nil {
 			return 0, err
 		}
+		newID := id
+		if touchesPK && changed && meta.Options.RowSchema != nil {
+			schema := meta.Options.RowSchema
+			nt, err := extractSchemaTupleFromTxDoc(col, format, repl, patchedJSON, len(patchedJSON) > 0, id, schema)
+			if err != nil {
+				return 0, err
+			}
+			pkCol, pkIdx, ok := rowSchemaPKColWithIndex(schema)
+			if !ok {
+				return 0, fmt.Errorf("%w: primary key column not found on %q", ErrUnsupportedSQL, stmt.Table)
+			}
+			if nt[pkIdx].IsNullOrMissing() {
+				return 0, fmt.Errorf("treedb/sql: primary key column %q cannot be NULL", pkCol.Name)
+			}
+			rv, err := queryValueToRowValue(nt[pkIdx], pkCol.Type)
+			if err != nil {
+				return 0, err
+			}
+			newID, err = EncodeRowPrimaryKeyID(pkCol, rv)
+			if err != nil {
+				return 0, err
+			}
+		}
 		pending = append(pending, pendingTxUpdate{
 			id:          id,
+			newID:       newID,
 			original:    cur,
 			replacement: repl,
 			prevRawJSON: stagedRaw,
@@ -2232,7 +2309,7 @@ func execUpdateInTx(
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.id, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
 				if err != nil {
 					return 0, err
 				}
@@ -2250,17 +2327,42 @@ func execUpdateInTx(
 	}
 	var affected int64
 	runUpdate := func() error {
+		if touchesPK {
+			for _, pu := range pending {
+				if pu.changed && string(pu.newID) != string(pu.id) {
+					if _, err := tx.Delete(stmt.Table, pu.id); err != nil {
+						return err
+					}
+					if format == collections.DocumentFormatTemplateV1 {
+						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+					}
+				}
+			}
+		}
 		for i, pu := range pending {
 			if pu.changed {
-				if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
-					rollbackUpdates(i)
-					return err
-				}
-				if format == collections.DocumentFormatTemplateV1 {
-					if len(pu.newRawJSON) > 0 {
-						setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
-					} else {
-						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+				if touchesPK && string(pu.newID) != string(pu.id) {
+					if _, err := tx.Insert(stmt.Table, pu.newID, pu.replacement); err != nil {
+						return err
+					}
+					if format == collections.DocumentFormatTemplateV1 {
+						if len(pu.newRawJSON) > 0 {
+							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.newID, pu.newRawJSON)
+						} else {
+							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.newID)
+						}
+					}
+				} else {
+					if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+						rollbackUpdates(i)
+						return err
+					}
+					if format == collections.DocumentFormatTemplateV1 {
+						if len(pu.newRawJSON) > 0 {
+							setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+						} else {
+							deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+						}
 					}
 				}
 			}
@@ -2285,7 +2387,10 @@ func execUpdateInTx(
 		}
 		return nil
 	}
-	if hasConstraints {
+	if touchesPK && conn == nil {
+		return 0, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
+	}
+	if hasConstraints || touchesPK {
 		if err := conn.withStmtSavepoint(runUpdate); err != nil {
 			return 0, err
 		}

@@ -17,11 +17,14 @@ import (
 )
 
 // TypedColumnBatch supplies one required, non-null declared column. Exactly one
-// carrier is used: Strings for string columns, Float32Vectors for vector columns.
+// carrier is used: Strings for string columns, or Float32Vectors /
+// Float32VectorsFlat for vector columns. When Float32VectorsFlat is set, it
+// supplies len(ids)*VectorDims contiguous float32 values in row-major order.
 type TypedColumnBatch struct {
-	Name           string
-	Strings        []string
-	Float32Vectors [][]float32
+	Name               string
+	Strings            []string
+	Float32Vectors     [][]float32
+	Float32VectorsFlat []float32
 }
 
 func newTrustedTypedProjection(meta CollectionMeta, ids, retained [][]byte, columns []TypedColumnBatch) (*trustedFloat32Projection, error) {
@@ -71,7 +74,7 @@ func newTrustedTypedProjection(meta CollectionMeta, ids, retained [][]byte, colu
 		seen[colIndex] = true
 		col := cfg.Columns[colIndex]
 		if col.ValueType == ColumnStoreValueString {
-			if input.Float32Vectors != nil || len(input.Strings) != len(ids) {
+			if input.Float32Vectors != nil || input.Float32VectorsFlat != nil || len(input.Strings) != len(ids) {
 				return nil, errors.New("collections: typed string carrier mismatch")
 			}
 			for row, s := range input.Strings {
@@ -81,38 +84,56 @@ func newTrustedTypedProjection(meta CollectionMeta, ids, retained [][]byte, colu
 				values[row*len(columns)+colIndex] = columnDeclaredValue{Type: col.ValueType, Present: true, String: strings.Clone(s)}
 			}
 		} else {
-			if input.Strings != nil || len(input.Float32Vectors) != len(ids) {
+			useFlat := input.Float32VectorsFlat != nil
+			if input.Strings != nil || (useFlat && input.Float32Vectors != nil) {
 				return nil, errors.New("collections: typed vector carrier mismatch")
 			}
 			if col.VectorDims <= 0 || len(ids) > int(^uint(0)>>1)/col.VectorDims {
 				return nil, errors.New("collections: typed batch vector size overflow")
 			}
-			for _, vector := range input.Float32Vectors {
-				if len(vector) != col.VectorDims {
+			dims := col.VectorDims
+			if useFlat {
+				if len(input.Float32VectorsFlat) != len(ids)*dims {
 					return nil, errors.New("collections: typed vector dimensions mismatch")
+				}
+			} else {
+				if len(input.Float32Vectors) != len(ids) {
+					return nil, errors.New("collections: typed vector carrier mismatch")
+				}
+				for _, vector := range input.Float32Vectors {
+					if len(vector) != dims {
+						return nil, errors.New("collections: typed vector dimensions mismatch")
+					}
 				}
 			}
 			normalizedDef, normalizedRepresentation := cosineNormalizedF32V1DefinitionForField(meta, col.Path)
-			owned := make([]float32, len(ids)*col.VectorDims)
-			for row, vector := range input.Float32Vectors {
-				if len(vector) != col.VectorDims {
-					return nil, errors.New("collections: typed vector dimensions mismatch")
+			requireCosineNonZero := false
+			if !normalizedRepresentation {
+				for _, index := range meta.VectorIndexes {
+					if index.Field == col.Path && index.Metric == VectorMetricCosine {
+						requireCosineNonZero = true
+						break
+					}
 				}
-				v := owned[row*col.VectorDims : (row+1)*col.VectorDims : (row+1)*col.VectorDims]
+			}
+			owned := make([]float32, len(ids)*dims)
+			for row := range ids {
+				var vector []float32
+				if useFlat {
+					vector = input.Float32VectorsFlat[row*dims : (row+1)*dims]
+				} else {
+					vector = input.Float32Vectors[row]
+					if len(vector) != dims {
+						return nil, errors.New("collections: typed vector dimensions mismatch")
+					}
+				}
+				v := owned[row*dims : (row+1)*dims : (row+1)*dims]
 				if normalizedRepresentation {
 					if err := normalizeCosineNormalizedF32V1Into(v, vector, normalizedDef.Dimensions); err != nil {
 						return nil, err
 					}
-				} else {
-					if err := validateFloat32Vector(vector); err != nil {
-						return nil, err
-					}
-					for _, index := range meta.VectorIndexes {
-						if index.Field == col.Path && index.Metric == VectorMetricCosine && vectorNormSquared(vector) == 0 {
-							return nil, errors.New("collections: typed cosine vector has zero magnitude")
-						}
-					}
-					copy(v, vector)
+				} else if err := copyAndValidateFloat32Vector(v, vector, requireCosineNonZero); err != nil {
+					return nil, err
 				}
 				values[row*len(columns)+colIndex] = columnDeclaredValue{Type: col.ValueType, Present: true, Float32Vector: v}
 			}
@@ -712,4 +733,48 @@ func (c *Collection) reconstructTrustedTypedProjectionDocs(resultIDs, inputIDs, 
 		docs[i] = c.reconstructTrustedTypedProjectionDoc(id, retained[i], projection)
 	}
 	return docs
+}
+
+func typedBulkSchemaColumns(meta CollectionMeta) ([]typedBulkSchemaColumn, func([][]byte, [][]byte) error, error) {
+	cfg := meta.Options.ColumnStore
+	if cfg == nil || len(cfg.Columns) == 0 {
+		return nil, nil, errors.New("collections: typed batch counts do not match schema")
+	}
+	if err := validateTypedProjectionMeta(meta, &trustedFloat32Projection{columns: cfg.Columns, schemaHash: cfg.SchemaHash}); err != nil {
+		return nil, nil, err
+	}
+	out := make([]typedBulkSchemaColumn, len(cfg.Columns))
+	for i, col := range cfg.Columns {
+		isStr := col.ValueType == ColumnStoreValueString
+		requireCosineNonZero := false
+		if !isStr {
+			if _, normalized := cosineNormalizedF32V1DefinitionForField(meta, col.Path); normalized {
+				requireCosineNonZero = true
+			} else {
+				for _, idx := range meta.VectorIndexes {
+					if idx.Field == col.Path && idx.Metric == VectorMetricCosine {
+						requireCosineNonZero = true
+						break
+					}
+				}
+			}
+		}
+		out[i] = typedBulkSchemaColumn{
+			name:                 col.Name,
+			isString:             isStr,
+			vectorDims:           col.VectorDims,
+			requireCosineNonZero: requireCosineNonZero,
+		}
+	}
+	validateRetained := func(ids, retained [][]byte) error {
+		p := &trustedFloat32Projection{
+			columns:      cfg.Columns,
+			schemaHash:   cfg.SchemaHash,
+			typedRows:    map[string][]columnDeclaredValue{},
+			retainedJSON: retained,
+		}
+		_, err := validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids, p, false)
+		return err
+	}
+	return out, validateRetained, nil
 }

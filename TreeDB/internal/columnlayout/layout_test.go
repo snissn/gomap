@@ -89,6 +89,22 @@ func TestCapabilityValidationRejectsWrongEncodingCompressionAndRows(t *testing.T
 	if cap := compressedCaps.SupportsSemanticOperation(columnsemantics.OpPruneOrderedRange); !cap.Supported() {
 		t.Fatalf("compressed pruning cap=%+v want stats-backed pruning support", cap)
 	}
+	minlzCaps := CapabilitiesFor(Descriptor{Logical: columnsemantics.LogicalInt64, Physical: typedcolumn.ColumnTypeInt64, Encoding: typedcolumn.EncodingDeltaVarint, Compression: typedcolumn.CompressionMinLZ})
+	if cap := minlzCaps.SupportsSemanticOperation(columnsemantics.OpSum); !cap.Supported() {
+		t.Fatalf("minlz sum cap=%+v want decode-on-scan support", cap)
+	}
+	if cap := minlzCaps.Supports(OpInt64RangePredicate); !cap.Supported() {
+		t.Fatalf("minlz range predicate cap=%+v want decode-on-scan support", cap)
+	}
+	if cap := minlzCaps.SupportsSemanticOperation(columnsemantics.OpDirectScalarValueCarrier); cap.Supported() || cap.Reason != ReasonCompressedDirectView {
+		t.Fatalf("minlz direct carrier cap=%+v want %s", cap, ReasonCompressedDirectView)
+	}
+	if cap := minlzCaps.SupportsSemanticOperation(columnsemantics.OpStatsSum); !cap.Supported() {
+		t.Fatalf("minlz stats cap=%+v want stats support", cap)
+	}
+	if cap := minlzCaps.SupportsSemanticOperation(columnsemantics.OpPruneOrderedRange); !cap.Supported() {
+		t.Fatalf("minlz pruning cap=%+v want stats-backed pruning support", cap)
+	}
 	emptyRows := typedcolumn.EncodedGranule{Rows: 0, Encoding: typedcolumn.EncodingRawInt64, Compression: typedcolumn.CompressionNone, RawBytes: 0, StoredBytes: 0}
 	if err := caps.ValidateGranule(emptyRows); err != nil {
 		t.Fatalf("empty rows err=%v want zero-row empty payload accepted", err)

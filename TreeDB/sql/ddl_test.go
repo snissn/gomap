@@ -973,8 +973,8 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 	if _, err := db.Exec(`UPDATE u SET unknown_col = 1 WHERE _id = '1'`); err == nil {
 		t.Fatalf("expected unknown column error on UPDATE unknown_col")
 	}
-	if _, err := db.Exec(`UPDATE u SET id = 999 WHERE _id = '1'`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("expected ErrUnsupportedSQL on PRIMARY KEY UPDATE, got %v", err)
+	if _, err := db.Exec(`UPDATE u SET _id = '999' WHERE _id = '1'`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL on _id UPDATE, got %v", err)
 	}
 }
 
