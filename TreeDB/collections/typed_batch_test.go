@@ -839,3 +839,25 @@ func TestTypedMinimaUniqueAdmission(t *testing.T) {
 		t.Fatalf("failed replacement changed state: %q %v", ids, err)
 	}
 }
+
+func typedBulkVectorCollectionMeta(name string, dims int, def VectorIndexDefinition) CollectionMeta {
+	return CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns: []ColumnStoreColumn{{
+					Name:       "embedding",
+					Path:       "embedding",
+					ValueType:  ColumnStoreValueFloat32Vector,
+					Owner:      TypedStorageOwnerColumnPart,
+					VectorDims: dims,
+				}},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}
+}

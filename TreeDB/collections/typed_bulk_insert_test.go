@@ -1,0 +1,408 @@
+package collections
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+)
+
+func openTypedBulkVectorTestDB(t testing.TB, dir string) *backenddb.DB {
+	t.Helper()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+		CommandWAL:             true,
+		ResolvedProfile:        backenddb.ProfileCommandWALDurable,
+	})
+	if err != nil {
+		t.Fatalf("Open DB: %v", err)
+	}
+	return d
+}
+
+func openTypedBulkVectorTestCollection(t testing.TB, dims int, metric VectorMetric) (string, *backenddb.DB, *Collection, VectorIndexDefinition) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures:  []string{backenddb.RequiredFeatureCommandWALV1},
+		DurabilityProfile: backenddb.ProfileCommandWALDurable,
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openTypedBulkVectorTestDB(t, dir)
+	def, err := normalizeVectorIndexDefinition(VectorIndexDefinition{
+		Name:           "embedding_graph",
+		Field:          "embedding",
+		Metric:         metric,
+		Dimensions:     dims,
+		M:              8,
+		EfConstruction: 32,
+		EfSearch:       32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("normalizeVectorIndexDefinition: %v", err)
+	}
+	meta := typedBulkVectorCollectionMeta("vecs", dims, def)
+	if _, err := NewCollectionManager(d).CreateCollection(&meta); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := NewCollectionManager(d).OpenCollection("vecs")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	return dir, d, col, def
+}
+
+func makeDeterministicUnitVectorsFlat(n, dims int) ([][]byte, []float32) {
+	ids := make([][]byte, n)
+	flat := make([]float32, n*dims)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("vec-%06d", i))
+		v := flat[i*dims : (i+1)*dims]
+		var norm2 float64
+		for d := 0; d < dims; d++ {
+			x := float32(math.Sin(float64((i+1)*13+(d+1)*29) * 0.037))
+			v[d] = x
+			norm2 += float64(x) * float64(x)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for d := 0; d < dims; d++ {
+			v[d] *= inv
+		}
+	}
+	return ids, flat
+}
+
+func TestBulkInsertFloat32Vectors_DurabilityReopenAndSearch(t *testing.T) {
+	const (
+		dims = 16
+		n    = 250
+	)
+	dir, d, col, def := openTypedBulkVectorTestCollection(t, dims, VectorMetricCosine)
+	ids, flat := makeDeterministicUnitVectorsFlat(n, dims)
+
+	// Use a small BatchSize to force multi-chunk durable commits.
+	out, stats, err := col.BulkInsertFloat32Vectors(ids, "embedding", flat, dims, TypedBulkInsertOptions{
+		BatchSize: 37,
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("BulkInsertFloat32Vectors: %v", err)
+	}
+	if len(out) != n {
+		_ = d.Close()
+		t.Fatalf("returned IDs=%d want %d", len(out), n)
+	}
+	if stats.Documents != n {
+		_ = d.Close()
+		t.Fatalf("stats.Documents=%d want %d", stats.Documents, n)
+	}
+
+	// Mutate caller buffers after return to verify ownership isolation.
+	for i := range flat {
+		flat[i] = -999
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen and verify Get, RebuildVectorIndex, and SearchVectorIndex.
+	reopened := openTypedBulkVectorTestDB(t, dir)
+	defer reopened.Close()
+	col2, err := NewCollectionManager(reopened).OpenCollection("vecs")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+
+	_, origFlat := makeDeterministicUnitVectorsFlat(n, dims)
+	for _, idx := range []int{0, 36, 37, 123, n - 1} {
+		raw, err := col2.Get(ids[idx])
+		if err != nil {
+			t.Fatalf("Get(%q): %v", ids[idx], err)
+		}
+		var doc struct {
+			ID        string    `json:"id"`
+			Embedding []float32 `json:"embedding"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("Unmarshal(%q): %v", ids[idx], err)
+		}
+		if doc.ID != string(ids[idx]) {
+			t.Fatalf("doc.ID=%q want %q", doc.ID, ids[idx])
+		}
+		if len(doc.Embedding) != dims {
+			t.Fatalf("doc.Embedding len=%d want %d", len(doc.Embedding), dims)
+		}
+		want := origFlat[idx*dims : (idx+1)*dims]
+		for j := 0; j < dims; j++ {
+			if math.Abs(float64(doc.Embedding[j]-want[j])) > 1e-5 {
+				t.Fatalf("doc[%d].Embedding[%d]=%v want %v", idx, j, doc.Embedding[j], want[j])
+			}
+		}
+	}
+
+	if _, err := col2.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	target := 42
+	query := origFlat[target*dims : (target+1)*dims]
+	resp, err := col2.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     query,
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("SearchVectorIndex: %v", err)
+	}
+	if len(resp.Results) == 0 {
+		t.Fatalf("SearchVectorIndex returned 0 hits")
+	}
+	if !bytes.Equal(resp.Results[0].ID, ids[target]) {
+		t.Fatalf("top-1 hit=%q want %q (score=%v)", resp.Results[0].ID, ids[target], resp.Results[0].Score)
+	}
+}
+
+func TestBulkInsertTypedBatch_WithStringsAndSpecialIDs(t *testing.T) {
+	_, d, col := openTypedMinimaCollection(t)
+	defer d.Close()
+
+	const n = 25
+	const dims = 8
+	ids := make([][]byte, n)
+	flat := make([]float32, n*dims)
+	contents := make([]string, n)
+	users := make([]string, n)
+	paths := make([]string, n)
+	for i := 0; i < n; i++ {
+		if i == 0 {
+			ids[i] = []byte(`doc/"quoted"\0`)
+		} else {
+			ids[i] = []byte(fmt.Sprintf("doc-%03d", i))
+		}
+		flat[i*dims+(i%dims)] = 1.0
+		contents[i] = fmt.Sprintf("searchable text %d", i)
+		users[i] = fmt.Sprintf("user-%d", i%3)
+		paths[i] = fmt.Sprintf("/p/%d", i)
+	}
+
+	cols := []TypedColumnBatch{
+		{Name: "embedding", Float32VectorsFlat: flat},
+		{Name: "content", Strings: contents},
+		{Name: "user", Strings: users},
+		{Name: "path", Strings: paths},
+	}
+
+	out, stats, err := col.BulkInsertTypedBatch(ids, nil, cols, TypedBulkInsertOptions{
+		BatchSize: 7,
+	})
+	if err != nil {
+		t.Fatalf("BulkInsertTypedBatch: %v", err)
+	}
+	if len(out) != n || stats.Documents != n {
+		t.Fatalf("out=%d stats.Documents=%d want %d", len(out), stats.Documents, n)
+	}
+
+	raw, err := col.Get(ids[0])
+	if err != nil {
+		t.Fatalf("Get special ID: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("Unmarshal special ID doc: %v", err)
+	}
+	if doc["id"] != string(ids[0]) {
+		t.Fatalf("id=%v want %q", doc["id"], ids[0])
+	}
+	if doc["content"] != contents[0] {
+		t.Fatalf("content=%v want %q", doc["content"], contents[0])
+	}
+}
+
+func TestBulkInsertFloat32Vectors_FailClosedValidation(t *testing.T) {
+	const dims = 8
+	cases := []struct {
+		name    string
+		mutate  func(ids [][]byte, flat []float32) ([][]byte, []float32, int)
+		wantErr string
+	}{
+		{
+			name: "dimension_mismatch_short",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				return ids, flat[:len(flat)-1], dims
+			},
+			wantErr: "flat length",
+		},
+		{
+			name: "dimension_mismatch_schema",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				badDims := dims - 1
+				return ids, make([]float32, len(ids)*badDims), badDims
+			},
+			wantErr: "dimensions mismatch",
+		},
+		{
+			name: "nan_in_later_chunk",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				flat[(len(ids)-1)*dims+3] = float32(math.NaN())
+				return ids, flat, dims
+			},
+			wantErr: "non-finite",
+		},
+		{
+			name: "pos_inf_in_later_chunk",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				flat[(len(ids)-1)*dims+2] = float32(math.Inf(1))
+				return ids, flat, dims
+			},
+			wantErr: "non-finite",
+		},
+		{
+			name: "neg_inf_in_later_chunk",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				flat[(len(ids)-1)*dims+5] = float32(math.Inf(-1))
+				return ids, flat, dims
+			},
+			wantErr: "non-finite",
+		},
+		{
+			name: "cosine_zero_magnitude_in_later_chunk",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				base := (len(ids) - 1) * dims
+				for d := 0; d < dims; d++ {
+					flat[base+d] = 0
+				}
+				return ids, flat, dims
+			},
+			wantErr: "zero magnitude",
+		},
+		{
+			name: "duplicate_id_across_chunks",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				ids[len(ids)-1] = append([]byte(nil), ids[0]...)
+				return ids, flat, dims
+			},
+			wantErr: ErrDuplicateDocumentID.Error(),
+		},
+		{
+			name: "empty_id",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				ids[len(ids)-1] = nil
+				return ids, flat, dims
+			},
+			wantErr: "ID is empty",
+		},
+		{
+			name: "invalid_utf8_id",
+			mutate: func(ids [][]byte, flat []float32) ([][]byte, []float32, int) {
+				ids[len(ids)-1] = []byte{0xff, 0xfe}
+				return ids, flat, dims
+			},
+			wantErr: "UTF-8",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, d, col, _ := openTypedBulkVectorTestCollection(t, dims, VectorMetricCosine)
+			defer d.Close()
+
+			ids, flat := makeDeterministicUnitVectorsFlat(20, dims)
+			ids, flat, callDims := tc.mutate(ids, flat)
+
+			_, _, err := col.BulkInsertFloat32Vectors(ids, "embedding", flat, callDims, TypedBulkInsertOptions{
+				BatchSize: 5,
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err=%q want substring %q", err.Error(), tc.wantErr)
+			}
+
+			// Fail closed: row 0 from chunk 0 must NOT have been persisted.
+			if len(ids) > 0 && len(ids[0]) > 0 {
+				raw, getErr := col.Get(ids[0])
+				if getErr != nil || raw != nil {
+					t.Fatalf("fail-closed violated: Get(ids[0]) raw=%q err=%v want nil, nil", raw, getErr)
+				}
+			}
+		})
+	}
+}
+
+func TestInsertTypedBatchWithStats_FlatCarrierAmbiguityRejected(t *testing.T) {
+	const dims = 8
+	_, d, col, _ := openTypedBulkVectorTestCollection(t, dims, VectorMetricL2)
+	defer d.Close()
+
+	ids := [][]byte{[]byte("a")}
+	retained := [][]byte{[]byte(`{"id":"a"}`)}
+	vec := []float32{1, 2, 3, 4, 5, 6, 7, 8}
+	_, _, err := col.InsertTypedBatchWithStats(ids, retained, []TypedColumnBatch{{
+		Name:               "embedding",
+		Float32Vectors:     [][]float32{vec},
+		Float32VectorsFlat: vec,
+	}})
+	if err == nil {
+		t.Fatal("expected carrier mismatch error when both Float32Vectors and Float32VectorsFlat are set")
+	}
+}
+
+func TestBulkInsertFloat32Vectors_ConcurrentWritersRace(t *testing.T) {
+	const (
+		dims    = 16
+		writers = 4
+		perW    = 60
+	)
+	_, d, col, _ := openTypedBulkVectorTestCollection(t, dims, VectorMetricCosine)
+	defer d.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for w := 0; w < writers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ids := make([][]byte, perW)
+			flat := make([]float32, perW*dims)
+			for i := 0; i < perW; i++ {
+				ids[i] = []byte(fmt.Sprintf("w%d-doc-%04d", w, i))
+				flat[i*dims+(i%dims)] = 1.0
+			}
+			_, _, err := col.BulkInsertFloat32Vectors(ids, "embedding", flat, dims, TypedBulkInsertOptions{
+				BatchSize:      15,
+				SkipFinalFlush: true,
+			})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent BulkInsertFloat32Vectors: %v", err)
+		}
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	for w := 0; w < writers; w++ {
+		id := []byte(fmt.Sprintf("w%d-doc-%04d", w, perW-1))
+		if _, err := col.Get(id); err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+	}
+}

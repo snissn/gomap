@@ -676,8 +676,8 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_physical_asset_test.go", classification: typedStorageLegacyDeferred, matchingLines: 229, occurrences: 241},
 	{path: "TreeDB/collections/validated_float32_projection_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 23, occurrences: 30},
 	// Typed admission reuses existing exported schema names and replay fixtures.
-	{path: "TreeDB/collections/typed_batch.go", classification: typedStorageLegacyCompatibility, matchingLines: 23, occurrences: 25},
-	{path: "TreeDB/collections/typed_batch_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 23},
+	{path: "TreeDB/collections/typed_batch.go", classification: typedStorageLegacyCompatibility, matchingLines: 25, occurrences: 27},
+	{path: "TreeDB/collections/typed_batch_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 23, occurrences: 27},
 	{path: "TreeDB/collections/typed_graph_base_alias.go", classification: typedStorageLegacyCompatibility, matchingLines: 10, occurrences: 12},
 	{path: "TreeDB/collections/typed_graph_base_alias_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 7, occurrences: 8},
 	{path: "TreeDB/collections/typed_graph_base_closure.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
