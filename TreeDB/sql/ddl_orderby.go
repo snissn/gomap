@@ -124,18 +124,54 @@ func validateCreateTableOrderBy(
 	return nil
 }
 
+// applyCreateTableOrderBySortKey wires CREATE TABLE ... ORDER BY (col1, col2, ...)
+// directly into cfg.SortKey so typed-column part publication and compaction
+// physically sort parts by the declared ORDER BY key whenever all ORDER BY
+// columns are supported by typed-column part sort keys (non-null bool/int64/string,
+// up to 8 columns). Rejects conflicting ORDER BY and WITH (sort_key = ...).
+func applyCreateTableOrderBySortKey(orderBy []string, cfg *collections.EnginePresetConfig) error {
+	if len(orderBy) == 0 || cfg == nil {
+		return nil
+	}
+	if len(cfg.SortKey) > 0 {
+		return fmt.Errorf("treedb/sql: cannot combine CREATE TABLE ORDER BY with WITH (sort_key = ...)")
+	}
+	if len(cfg.Columns) == 0 || len(orderBy) > 8 {
+		return nil
+	}
+	colIdx := make(map[string]int, len(cfg.Columns))
+	for i, c := range cfg.Columns {
+		colIdx[c.Name] = i
+	}
+	sortKeys := make([]collections.ColumnSortKey, 0, len(orderBy))
+	for _, name := range orderBy {
+		idx, ok := colIdx[name]
+		if !ok {
+			return nil
+		}
+		col := cfg.Columns[idx]
+		if col.Nullable {
+			return nil
+		}
+		switch string(col.ValueType) {
+		case "bool", "int64", "string":
+		default:
+			return nil
+		}
+		sortKeys = append(sortKeys, collections.ColumnSortKey{Column: name})
+	}
+	cfg.SortKey = sortKeys
+	return nil
+}
+
 func applyCreateTableOrderByOptions(opts *collections.CollectionOptions, orderBy []string) {
 	if opts == nil || len(orderBy) == 0 {
 		return
 	}
-	if opts.ColumnStore != nil {
-		opts.ColumnStore.ColumnStoreOrderBy = slices.Clone(orderBy)
-	}
-	if opts.ColumnSidecars != nil {
-		opts.ColumnSidecars.ColumnStoreOrderBy = slices.Clone(orderBy)
-	}
+	cloned := slices.Clone(orderBy)
+	opts.TypedColumnOrderBy = &cloned
 	if opts.RowSchema != nil {
-		opts.RowSchema.ColumnStoreOrderBy = slices.Clone(orderBy)
+		opts.RowSchema.TypedColumnOrderBy = slices.Clone(orderBy)
 	}
 }
 
@@ -165,27 +201,27 @@ func formatSQLColumnTypeForShowCreate(rowType collections.RowColumnType, arrayEl
 	}
 }
 
-func formatColumnStoreValueTypeForShowCreate(vt collections.ColumnStoreValueType, vectorDims int) string {
+func formatTypedStorageValueTypeForShowCreate(vt string, vectorDims int) string {
 	switch vt {
-	case collections.ColumnStoreValueInt64, collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt16, collections.ColumnStoreValueInt8:
+	case "int64", "int32", "int16", "int8":
 		return "BIGINT"
-	case collections.ColumnStoreValueUint64, collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint16, collections.ColumnStoreValueUint8:
+	case "uint64", "uint32", "uint16", "uint8":
 		return "UBIGINT"
-	case collections.ColumnStoreValueDouble, collections.ColumnStoreValueFloat32:
+	case "double", "float32":
 		return "DOUBLE"
-	case collections.ColumnStoreValueBool:
+	case "bool":
 		return "BOOLEAN"
-	case collections.ColumnStoreValueString:
+	case "string":
 		return "TEXT"
-	case collections.ColumnStoreValueBytes:
+	case "bytes":
 		return "BYTEA"
-	case collections.ColumnStoreValueFloat32Vector:
+	case "float32_vector":
 		if vectorDims > 0 {
 			return fmt.Sprintf("VECTOR(%d)", vectorDims)
 		}
 		return "VECTOR"
 	default:
-		return strings.ToUpper(string(vt))
+		return strings.ToUpper(vt)
 	}
 }
 
@@ -208,10 +244,10 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 			}
 			colDefs = append(colDefs, def)
 		}
-	} else if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
-		for _, col := range meta.Options.ColumnStore.Columns {
-			def := col.Name + " " + formatColumnStoreValueTypeForShowCreate(col.ValueType, col.VectorDims)
-			if !col.Nullable {
+	} else if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && len(layout.Fields) > 0 {
+		for _, field := range layout.Fields {
+			def := field.Name + " " + formatTypedStorageValueTypeForShowCreate(string(field.ValueType), field.VectorDims)
+			if !field.Nullable {
 				def += " NOT NULL"
 			}
 			colDefs = append(colDefs, def)

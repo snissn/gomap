@@ -367,6 +367,9 @@ func BuildPartZoneMapFromColumnPart(part *ColumnPart) PartZoneMap {
 		}
 	}
 	for name, col := range part.Columns {
+		if col.Definition.StatsDisabled {
+			continue
+		}
 		kind := zoneMapKindForColumnType(col.Definition.Type)
 		if kind == ZoneMapKindUnknown {
 			continue

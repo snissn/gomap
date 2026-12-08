@@ -356,6 +356,45 @@ func TestZoneMapPrune_BuildPartZoneMapFromColumnPart(t *testing.T) {
 	}
 }
 
+func TestZoneMapPrune_StatsDisabledFloatBitCarrierNotPruned(t *testing.T) {
+	// DOUBLE/FLOAT32 columns carried as IEEE-754 bit patterns inside physical
+	// int64 columns set StatsDisabled=true. Their raw bit-pattern granule min/max
+	// must NOT be interpreted as logical int64 bounds (e.g. 1.0 == 0x3ff0000000000000).
+	opts := Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+			{Name: "x", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, StatsDisabled: true},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id", Direction: SortKeyAsc}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 4},
+	}
+	oneBits := int64(math.Float64bits(1.0))
+	part, err := BuildColumnPart(11, opts, Batch{
+		Rows: 8,
+		Columns: map[string][]int64{
+			"id": {1, 2, 3, 4, 5, 6, 7, 8},
+			"x":  {oneBits, oneBits, oneBits, oneBits, oneBits, oneBits, oneBits, oneBits},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	zm := BuildPartZoneMapFromColumnPart(part)
+	if _, exists := zm.Columns["x"]; exists {
+		t.Fatalf("expected StatsDisabled column x to be omitted from part zone map, got %+v", zm.Columns["x"])
+	}
+	if !EvalPartZoneMap(zm, ZMEq("x", ZoneMapInt64(1))) {
+		t.Fatal("StatsDisabled float bit-carrier part was falsely pruned by integer equality x = 1")
+	}
+	keptGranules, stats := PruneGranulesByZoneMaps(zm.Granules, ZMEq("x", ZoneMapInt64(1)), []string{"id"})
+	if len(keptGranules) != 2 || stats.PrunedGranules != 0 {
+		t.Fatalf("StatsDisabled float bit-carrier granules falsely pruned: kept=%v stats=%+v", keptGranules, stats)
+	}
+}
+
 type orderbyDiffRow struct {
 	i64Null bool
 	i64     int64

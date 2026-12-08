@@ -241,7 +241,6 @@ type ColumnStoreConfig struct {
 	OmitPrimaryKeyIndex                    bool                              `json:"omit_primary_key_index,omitempty"`
 	Columns                                []ColumnStoreColumn               `json:"columns,omitempty"`
 	SortKey                                []ColumnSortKey                   `json:"sort_key,omitempty"`
-	ColumnStoreOrderBy                     []string                          `json:"column_store_order_by,omitempty"`
 	AggregateMetadata                      []ColumnAggregateMetadata         `json:"aggregate_metadata,omitempty"`
 	RetainedPayload                        ColumnRetainedPayloadPolicy       `json:"retained_payload,omitempty"`
 	RetainedPayloadEncoding                ColumnRetainedPayloadEncoding     `json:"retained_payload_encoding,omitempty"`
@@ -1340,7 +1339,6 @@ func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
 	return !cfg.OmitPrimaryKeyIndex &&
 		len(cfg.Columns) == 0 &&
 		len(cfg.SortKey) == 0 &&
-		len(cfg.ColumnStoreOrderBy) == 0 &&
 		len(cfg.AggregateMetadata) == 0 &&
 		cfg.RetainedPayload == "" &&
 		cfg.RetainedPayloadEncoding == "" &&
@@ -1370,9 +1368,6 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 	out := cfg
 	out.Columns = append([]ColumnStoreColumn(nil), cfg.Columns...)
 	out.SortKey = append([]ColumnSortKey(nil), cfg.SortKey...)
-	if len(cfg.ColumnStoreOrderBy) > 0 {
-		out.ColumnStoreOrderBy = append([]string(nil), cfg.ColumnStoreOrderBy...)
-	}
 	out.AggregateMetadata = cloneColumnAggregateMetadata(cfg.AggregateMetadata)
 	if cfg.AssetManager != nil {
 		assetManager := *cfg.AssetManager
@@ -1406,6 +1401,11 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 		copy(cloned, *opts.DeclaredColumns)
 		opts.DeclaredColumns = &cloned
 	}
+	if opts.TypedColumnOrderBy != nil {
+		cloned := make([]string, len(*opts.TypedColumnOrderBy))
+		copy(cloned, *opts.TypedColumnOrderBy)
+		opts.TypedColumnOrderBy = &cloned
+	}
 	if opts.ColumnSidecars != nil {
 		opts.ColumnSidecars = opts.ColumnSidecars.copy()
 	}
@@ -1435,6 +1435,9 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 		return false
 	}
 	if !declaredColumnsEqual(a.DeclaredColumns, b.DeclaredColumns) {
+		return false
+	}
+	if !declaredColumnsEqual(a.TypedColumnOrderBy, b.TypedColumnOrderBy) {
 		return false
 	}
 	return rowSchemaEqual(a.RowSchema, b.RowSchema) && projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
@@ -1481,14 +1484,8 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		!columnLocatorConfigEqual(a.Locator, b.Locator) ||
 		len(a.Columns) != len(b.Columns) ||
 		len(a.SortKey) != len(b.SortKey) ||
-		len(a.ColumnStoreOrderBy) != len(b.ColumnStoreOrderBy) ||
 		len(a.AggregateMetadata) != len(b.AggregateMetadata) {
 		return false
-	}
-	for i := range a.ColumnStoreOrderBy {
-		if a.ColumnStoreOrderBy[i] != b.ColumnStoreOrderBy[i] {
-			return false
-		}
 	}
 	for i := range a.Columns {
 		if a.Columns[i] != b.Columns[i] {

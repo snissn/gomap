@@ -84,7 +84,7 @@ func TestOrderBy_CreateTableParseAndPersistence(t *testing.T) {
 	}
 	closeFn()
 
-	// Phase 2: Reopen DB and verify ColumnStoreOrderBy survives close/reopen!
+	// Phase 2: Reopen DB and verify TypedColumnOrderBy survives close/reopen!
 	mgr2, db2, closeFn2 := orderbyOpenDB(t, dir, false)
 	defer closeFn2()
 
@@ -100,7 +100,7 @@ func TestOrderBy_CreateTableParseAndPersistence(t *testing.T) {
 			t.Fatalf("reopen OpenCollection(%s): %v", table, err)
 		}
 		if got := collections.CollectionOrderByColumns(c.Meta()); !slices.Equal(got, want) {
-			t.Fatalf("reopen %s ColumnStoreOrderBy = %v, want %v", table, got, want)
+			t.Fatalf("reopen %s TypedColumnOrderBy = %v, want %v", table, got, want)
 		}
 		gotTbl, gotDDL := orderbyShowCreateTable(t, db2, table)
 		wantClause := "ORDER BY (" + strings.Join(want, ", ") + ")"
@@ -158,11 +158,88 @@ func TestOrderBy_CreateTableValidationErrors(t *testing.T) {
 			name: "document_engine_rejected",
 			sql:  `CREATE TABLE bad6 (a BIGINT) ENGINE = document ORDER BY (a)`,
 		},
+		{
+			name: "conflict_with_sort_key",
+			sql:  `CREATE TABLE bad7 (a BIGINT NOT NULL, b BIGINT NOT NULL) ENGINE = column ORDER BY (a) WITH (sort_key = 'b')`,
+		},
 	}
 
 	for _, tc := range badDDLs {
 		if _, err := db.Exec(tc.sql); err == nil {
 			t.Errorf("%s: expected error for %q, got nil", tc.name, tc.sql)
 		}
+	}
+}
+
+func TestOrderBy_PhysicalPartSortingAndZoneMapPruning(t *testing.T) {
+	dir := t.TempDir()
+	mgr, db, closeFn := orderbyOpenDB(t, dir, true)
+	defer closeFn()
+
+	if _, err := db.Exec(`CREATE TABLE metrics (tenant BIGINT NOT NULL, ts BIGINT NOT NULL, val BIGINT NOT NULL) ENGINE = column ORDER BY (tenant, ts)`); err != nil {
+		t.Fatalf("CREATE TABLE metrics: %v", err)
+	}
+
+	// Verify ORDER BY (tenant, ts) was wired directly into the typed-storage SortKey.
+	col, err := mgr.OpenCollection("metrics")
+	if err != nil {
+		t.Fatalf("OpenCollection(metrics): %v", err)
+	}
+	layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+	if err != nil {
+		t.Fatalf("ResolveTypedStorageLayout: %v", err)
+	}
+	wantSortKey := []collections.ColumnSortKey{{Column: "tenant"}, {Column: "ts"}}
+	if !slices.Equal(layout.SortKey, wantSortKey) {
+		t.Fatalf("layout.SortKey = %+v, want %+v", layout.SortKey, wantSortKey)
+	}
+
+	// Insert unsorted rows across 3 tenants and multiple timestamps in two batches.
+	if _, err := db.Exec(`INSERT INTO metrics (tenant, ts, val) VALUES
+		(3, 300, 30),
+		(1, 200, 12),
+		(2, 150, 21),
+		(1, 100, 11),
+		(2, 250, 22),
+		(3, 100, 31)`); err != nil {
+		t.Fatalf("INSERT batch 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO metrics (tenant, ts, val) VALUES
+		(2, 100, 20),
+		(1, 300, 13),
+		(3, 200, 32)`); err != nil {
+		t.Fatalf("INSERT batch 2: %v", err)
+	}
+
+	// Query selective leading-key + secondary-key range predicate and verify exact results.
+	rows, err := db.Query(`SELECT tenant, ts, val FROM metrics WHERE tenant = 2 AND ts >= 150 AND ts <= 250 ORDER BY ts`)
+	if err != nil {
+		t.Fatalf("SELECT filtered: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type rowTriple struct{ tenant, ts, val int64 }
+	var got []rowTriple
+	for rows.Next() {
+		var r rowTriple
+		if err := rows.Scan(&r.tenant, &r.ts, &r.val); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	want := []rowTriple{{2, 150, 21}, {2, 250, 22}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("filtered query = %+v, want %+v", got, want)
+	}
+
+	// Out-of-range query (pruned by zone map) returns 0 rows.
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM metrics WHERE tenant = 99`).Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT out-of-range: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("out-of-range count = %d, want 0", cnt)
 	}
 }

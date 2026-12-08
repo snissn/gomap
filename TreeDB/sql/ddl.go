@@ -1342,6 +1342,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 			}
 		}
 
+		if err := applyCreateTableOrderBySortKey(stmt.OrderBy, &cfg); err != nil {
+			return err
+		}
 		opts, err := collections.CollectionOptionsForEngine(engine, cfg)
 		if err != nil {
 			return err

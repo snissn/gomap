@@ -151,35 +151,35 @@ func TestOrderBy_RowSchemaValidationAndRowBatchExtraction(t *testing.T) {
 			{Name: "name", Type: RowColString, Nullable: true},
 			{Name: "payload", Type: RowColJSON, Nullable: true},
 		},
-		ColumnStoreOrderBy: []string{"tenant", "name"},
+		TypedColumnOrderBy: []string{"tenant", "name"},
 	}
 	if err := ValidateRowSchema(validSchema); err != nil {
 		t.Fatalf("ValidateRowSchema(valid): %v", err)
 	}
 	cloned := copyRowSchema(validSchema)
 	if !rowSchemaEqual(validSchema, cloned) {
-		t.Fatal("copyRowSchema did not preserve ColumnStoreOrderBy equality")
+		t.Fatal("copyRowSchema did not preserve TypedColumnOrderBy equality")
 	}
 
 	// Unknown column rejected.
 	badUnknown := copyRowSchema(validSchema)
-	badUnknown.ColumnStoreOrderBy = []string{"nonexistent"}
+	badUnknown.TypedColumnOrderBy = []string{"nonexistent"}
 	if err := ValidateRowSchema(badUnknown); err == nil {
-		t.Fatal("expected error for unknown ColumnStoreOrderBy column")
+		t.Fatal("expected error for unknown TypedColumnOrderBy column")
 	}
 
 	// Duplicate column rejected.
 	badDup := copyRowSchema(validSchema)
-	badDup.ColumnStoreOrderBy = []string{"tenant", "tenant"}
+	badDup.TypedColumnOrderBy = []string{"tenant", "tenant"}
 	if err := ValidateRowSchema(badDup); err == nil {
-		t.Fatal("expected error for duplicate ColumnStoreOrderBy column")
+		t.Fatal("expected error for duplicate TypedColumnOrderBy column")
 	}
 
 	// Non-orderable JSON column rejected.
 	badJSON := copyRowSchema(validSchema)
-	badJSON.ColumnStoreOrderBy = []string{"payload"}
+	badJSON.TypedColumnOrderBy = []string{"payload"}
 	if err := ValidateRowSchema(badJSON); err == nil {
-		t.Fatal("expected error for JSON ColumnStoreOrderBy column")
+		t.Fatal("expected error for JSON TypedColumnOrderBy column")
 	}
 
 	// Extract OrderByColumnData from row batch and sort.
@@ -188,7 +188,7 @@ func TestOrderBy_RowSchemaValidationAndRowBatchExtraction(t *testing.T) {
 		{RowInt64(1), RowNull(), RowNull()},
 		{RowInt64(1), RowString("a"), RowNull()},
 	}
-	cols, err := OrderByColumnDataFromRowBatch(validSchema, validSchema.ColumnStoreOrderBy, rows)
+	cols, err := OrderByColumnDataFromRowBatch(validSchema, validSchema.TypedColumnOrderBy, rows)
 	if err != nil {
 		t.Fatalf("OrderByColumnDataFromRowBatch: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestOrderBy_TypedColumnAdapterZoneMapWiring(t *testing.T) {
 		Part: part,
 		Columns: []typedColumnAdapterColumn{
 			{
-				Field:      TypedStorageField{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64},
+				Field:      TypedStorageField{Name: "ts", Path: "ts", ValueType: "int64"},
 				Definition: opts.Columns[1],
 			},
 		},

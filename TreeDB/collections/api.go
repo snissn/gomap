@@ -1502,6 +1502,9 @@ type CollectionOptions struct {
 	// order independently of physical storage projection order (e.g. when
 	// WITH (columns = ...) reorders or projects columns).
 	DeclaredColumns *[]string `json:"declared_columns,omitempty"`
+	// TypedColumnOrderBy persists the declared SQL ORDER BY (col1, col2, ...)
+	// clustering order for typed-column and hybrid tables across reopen.
+	TypedColumnOrderBy *[]string `json:"typed_column_order_by,omitempty"`
 	// PrimaryLayout declares whether the collection stores full primary rows
 	// ("row") or column-shredded parts ("column_shredded"). Empty defaults to
 	// row-primary unless a shredded ColumnStore is explicitly configured.

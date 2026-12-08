@@ -41,46 +41,43 @@ type OrderByMergeSource struct {
 	RowIndex    int
 }
 
-// CollectionOrderByColumns returns the effective persisted ColumnStoreOrderBy
-// columns for meta (checking ColumnStore, ColumnSidecars, then RowSchema).
+// CollectionOrderByColumns returns the effective persisted TypedColumnOrderBy
+// columns for meta (checking CollectionOptions then RowSchema).
 func CollectionOrderByColumns(meta CollectionMeta) []string {
-	if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.ColumnStoreOrderBy) > 0 {
-		return slices.Clone(meta.Options.ColumnStore.ColumnStoreOrderBy)
+	if meta.Options.TypedColumnOrderBy != nil && len(*meta.Options.TypedColumnOrderBy) > 0 {
+		return slices.Clone(*meta.Options.TypedColumnOrderBy)
 	}
-	if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.ColumnStoreOrderBy) > 0 {
-		return slices.Clone(meta.Options.ColumnSidecars.ColumnStoreOrderBy)
-	}
-	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.ColumnStoreOrderBy) > 0 {
-		return slices.Clone(meta.Options.RowSchema.ColumnStoreOrderBy)
+	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.TypedColumnOrderBy) > 0 {
+		return slices.Clone(meta.Options.RowSchema.TypedColumnOrderBy)
 	}
 	return nil
 }
 
 func validateOrderByColumnsForRowSchema(schema *RowSchema, seen map[string]struct{}) error {
-	if schema == nil || len(schema.ColumnStoreOrderBy) == 0 {
+	if schema == nil || len(schema.TypedColumnOrderBy) == 0 {
 		return nil
 	}
 	colByName := make(map[string]RowColumnDef, len(schema.Columns))
 	for _, c := range schema.Columns {
 		colByName[c.Name] = c
 	}
-	dup := make(map[string]struct{}, len(schema.ColumnStoreOrderBy))
-	for _, name := range schema.ColumnStoreOrderBy {
+	dup := make(map[string]struct{}, len(schema.TypedColumnOrderBy))
+	for _, name := range schema.TypedColumnOrderBy {
 		if name == "" {
-			return fmt.Errorf("collections: row_schema column_store_order_by contains empty column name")
+			return fmt.Errorf("collections: row_schema typed_column_order_by contains empty column name")
 		}
 		if _, ok := seen[name]; !ok {
-			return fmt.Errorf("collections: row_schema column_store_order_by references unknown column %q", name)
+			return fmt.Errorf("collections: row_schema typed_column_order_by references unknown column %q", name)
 		}
 		if _, exists := dup[name]; exists {
-			return fmt.Errorf("collections: row_schema column_store_order_by duplicate column %q", name)
+			return fmt.Errorf("collections: row_schema typed_column_order_by duplicate column %q", name)
 		}
 		dup[name] = struct{}{}
 		col := colByName[name]
 		switch col.Type {
 		case RowColInt64, RowColUint64, RowColFloat64, RowColString, RowColBool:
 		default:
-			return fmt.Errorf("collections: row_schema column_store_order_by column %q of type %s is not orderable", name, col.Type)
+			return fmt.Errorf("collections: row_schema typed_column_order_by column %q of type %s is not orderable", name, col.Type)
 		}
 	}
 	return nil

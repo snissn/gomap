@@ -77,7 +77,8 @@ type TypedStorageLayout struct {
 
 	// Fields contains explicit authoritative owners for declared/logical fields.
 	// Unknown document fields are represented by RetainedDocumentOwnsRemainder.
-	Fields []TypedStorageField `json:"fields,omitempty"`
+	Fields  []TypedStorageField `json:"fields,omitempty"`
+	SortKey []ColumnSortKey     `json:"sort_key,omitempty"`
 
 	// RetainedPayload records the compatibility retained-payload policy that
 	// produced the document_payload behavior below.
@@ -140,6 +141,7 @@ func ResolveTypedStorageLayout(meta CollectionMeta) (TypedStorageLayout, error) 
 		Collection:          meta.Name,
 		Enabled:             cfg.Enabled,
 		Fields:              fields,
+		SortKey:             cloneColumnSortKeys(cfg.SortKey),
 		RetainedPayload:     cfg.RetainedPayload,
 		DerivedAccelerators: derivedAcceleratorsFromTypedStorageCompatibilityConfig(*cfg),
 	}
@@ -499,6 +501,7 @@ func NormalizeTypedStorageLayout(in TypedStorageLayout) (TypedStorageLayout, err
 func (l TypedStorageLayout) copy() TypedStorageLayout {
 	out := l
 	out.Fields = append([]TypedStorageField(nil), l.Fields...)
+	out.SortKey = cloneColumnSortKeys(l.SortKey)
 	out.DerivedAccelerators = append([]TypedStorageDerivedAccelerator(nil), l.DerivedAccelerators...)
 	return out
 }
