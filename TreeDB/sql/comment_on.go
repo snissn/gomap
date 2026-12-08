@@ -210,9 +210,11 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			if err != nil {
 				return err
 			}
-			if rs := col.Meta().Options.RowSchema; rs != nil {
+			meta := col.Meta()
+			if meta.Options.RowSchema != nil || len(meta.Options.DeclaredColumns) > 0 {
+				cols := catalogColumnsForMeta(meta)
 				found := false
-				for _, c := range rs.Columns {
+				for _, c := range cols {
 					if c.Name == name {
 						found = true
 						break
@@ -226,6 +228,24 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			return err
 		} else if !view {
 			return &pgUndefinedRelationError{name: table}
+		} else {
+			ec := &extendedExecCtx{ctx: ctx, mgr: mgr}
+			vCols, err := catalogColumnsForView(ec, table, nil)
+			if err != nil {
+				return err
+			}
+			if len(vCols) > 0 {
+				found := false
+				for _, c := range vCols {
+					if c.Name == name {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return fmt.Errorf("treedb/sql: column %q of relation %q does not exist", name, table)
+				}
+			}
 		}
 	case "INDEX":
 		owner, ok, err := findIndexOwner(mgr, name)
@@ -268,27 +288,46 @@ func findIndexOwner(mgr *collections.CollectionManager, index string) (string, b
 	if err != nil {
 		return "", false, err
 	}
+	var owners []string
 	for _, m := range metas {
 		if isReservedInternalCollection(m.Name) || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
 			continue
 		}
+		matched := false
 		for _, idx := range m.Indexes {
 			if idx.Name == index {
-				return m.Name, true, nil
+				matched = true
+				break
 			}
 		}
-		for _, idx := range m.VectorIndexes {
-			if idx.Name == index {
-				return m.Name, true, nil
+		if !matched {
+			for _, idx := range m.VectorIndexes {
+				if idx.Name == index {
+					matched = true
+					break
+				}
 			}
 		}
-		for _, idx := range m.TextIndexes {
-			if idx.Name == index {
-				return m.Name, true, nil
+		if !matched {
+			for _, idx := range m.TextIndexes {
+				if idx.Name == index {
+					matched = true
+					break
+				}
 			}
+		}
+		if matched {
+			owners = append(owners, m.Name)
 		}
 	}
-	return "", false, nil
+	switch len(owners) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return owners[0], true, nil
+	default:
+		return "", false, fmt.Errorf("%w: index name %q is ambiguous (defined on tables %s)", ErrUnsupportedSQL, index, strings.Join(owners, ", "))
+	}
 }
 
 func storeComment(ctx context.Context, mgr *collections.CollectionManager, rec commentTarget, id []byte, comment *string) error {
