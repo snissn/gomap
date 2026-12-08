@@ -43,14 +43,28 @@ func (c *connHandler) handleCopyFromFile(ctx context.Context, sqlStr string) (in
 		}
 	}
 
-	res, err := tdbsql.ExecCopyFromFile(ctx, c.srv.mgr, c.srv.cfg.AllowCopyFromFile, c.srv.cfg.CopyFromRoots, sqlStr)
-	if err != nil {
-		return 0, MapError(err)
+	if !c.srv.cfg.AllowCopyFromFile {
+		return 0, MapError(tdbsql.ErrCopyFromFileDisabled)
 	}
-	if res.RowsInserted > 0 {
+
+	var rowsInserted int64
+	if c.sqlConn != nil && c.srv.cfg.DB == nil {
+		res, err := c.execDB(ctx, sqlStr)
+		if err != nil {
+			return 0, MapError(err)
+		}
+		rowsInserted, _ = res.RowsAffected()
+	} else {
+		res, err := tdbsql.ExecCopyFromFile(ctx, c.srv.mgr, c.srv.cfg.AllowCopyFromFile, c.srv.cfg.CopyFromRoots, sqlStr)
+		if err != nil {
+			return 0, MapError(err)
+		}
+		rowsInserted = res.RowsInserted
+	}
+	if rowsInserted > 0 {
 		if err := c.srv.mgr.SealLegacyDurableWrite(); err != nil {
 			return 0, MapError(&collections.CommitAmbiguousError{Operation: "COPY", Err: err})
 		}
 	}
-	return res.RowsInserted, nil
+	return rowsInserted, nil
 }

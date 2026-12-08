@@ -396,3 +396,87 @@ func TestCopyFromFile_ArrayEnumSerialAndBracketFilenames(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyFromFile_SearchPathMatViewAndTriggerGuards(t *testing.T) {
+	dataDir := t.TempDir()
+	ndPath := filepath.Join(dataDir, "rows.ndjson")
+	if err := os.WriteFile(ndPath, []byte(`{"id":1,"name":"scoped"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// 1. search_path resolution: CREATE SCHEMA app; SET search_path TO app; COPY unqualified table resolves to app.t.
+	if _, err := conn.ExecContext(ctx, `CREATE SCHEMA app`); err != nil {
+		t.Fatalf("create schema app: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE app.scoped_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create app.scoped_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `SET search_path TO app`); err != nil {
+		t.Fatalf("set search_path: %v", err)
+	}
+	res, err := conn.ExecContext(ctx, fmt.Sprintf(`COPY scoped_tbl FROM '%s' (FORMAT ndjson)`, ndPath))
+	if err != nil {
+		t.Fatalf("COPY under search_path=app failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("COPY under search_path=app RowsAffected=%d, want 1", n)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM app.scoped_tbl`).Scan(&cnt); err != nil {
+		t.Fatalf("count app.scoped_tbl: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("app.scoped_tbl count=%d, want 1", cnt)
+	}
+
+	// Reset search_path back to public for matview & trigger tests.
+	if _, err := conn.ExecContext(ctx, `SET search_path TO public`); err != nil {
+		t.Fatalf("reset search_path: %v", err)
+	}
+
+	// 2. Materialized view must be rejected with SQLSTATE 0A000.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE mv_src (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create mv_src: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE MATERIALIZED VIEW mv_target AS SELECT id, name FROM mv_src`); err != nil {
+		t.Fatalf("create matview: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`COPY mv_target FROM '%s' (FORMAT ndjson)`, ndPath)); err == nil {
+		t.Fatal("expected error for COPY FROM file into materialized view, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for materialized view, got: %v", err)
+		}
+	}
+
+	// 3. Table with INSERT trigger must be rejected with SQLSTATE 0A000.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE trig_log (msg TEXT)`); err != nil {
+		t.Fatalf("create trig_log: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE trig_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create trig_tbl: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE FUNCTION log_ins() RETURNS TRIGGER LANGUAGE SQL AS $$ INSERT INTO trig_log (msg) VALUES ('ins') $$`); err != nil {
+		t.Fatalf("create trigger function: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TRIGGER trg_after_ins AFTER INSERT ON trig_tbl FOR EACH STATEMENT EXECUTE FUNCTION log_ins()`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`COPY trig_tbl FROM '%s' (FORMAT ndjson)`, ndPath)); err == nil {
+		t.Fatal("expected error for COPY FROM file into trigger table, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for trigger table, got: %v", err)
+		}
+	}
+}
