@@ -194,14 +194,7 @@ func tryExecColumnarExplain(
 	}
 
 	meta := col.Meta()
-	engine := meta.Options.Engine
-	if engine == "" {
-		if schema.hasColumnStore {
-			engine = collections.EngineColumn
-		} else {
-			engine = collections.EngineDocument
-		}
-	}
+	engine := collections.InferCollectionEngine(meta)
 
 	explainPlan := query.ExplainPlan{
 		Engine:           engine,

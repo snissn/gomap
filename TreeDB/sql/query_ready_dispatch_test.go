@@ -754,3 +754,79 @@ func TestQueryReadyConcurrentDispatchRace(t *testing.T) {
 		t.Fatalf("expected cache reuse under concurrency, got hits=%d misses=%d", hits, misses)
 	}
 }
+
+func TestQueryReadyDispatchReviewFixes(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, false, 1)
+	ctx := context.Background()
+
+	// 1. ORDER BY SUM(-time_us) must NOT alias projected SUM(time_us).
+	t.Run("OrderByAggregateArgsMustMatch", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		const qFast = `SELECT did, SUM(time_us) AS s FROM bluesky WHERE did != '' GROUP BY did ORDER BY SUM(-time_us) DESC LIMIT 3`
+		const qRef = `SELECT did, SUM(time_us) AS s FROM bluesky WHERE did != '' GROUP BY did ORDER BY SUM(-time_us) DESC LIMIT 3 OFFSET 0`
+
+		scanPairs := func(q string) []string {
+			rows, err := db.QueryContext(ctx, q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			defer func() { _ = rows.Close() }()
+			var out []string
+			for rows.Next() {
+				var did string
+				var sum int64
+				if err := rows.Scan(&did, &sum); err != nil {
+					t.Fatalf("scan: %v", err)
+				}
+				out = append(out, fmt.Sprintf("%s=%d", did, sum))
+			}
+			return out
+		}
+		got := scanPairs(qFast)
+		want := scanPairs(qRef)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("ORDER BY SUM(-time_us) mismatch:\ngot:  %v\nwant: %v", got, want)
+		}
+	})
+
+	// 2. Mixed-unit span projections preserve independent scaling per output column.
+	t.Run("MixedUnitSpanProjections", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		const q = `SELECT data.did::String AS user_id, (MAX(data.time_us) - MIN(data.time_us)) AS span_us, date_diff('milliseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS span_ms FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY span_ms DESC LIMIT 3`
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("mixed span query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		count := 0
+		for rows.Next() {
+			var uid string
+			var us, ms int64
+			if err := rows.Scan(&uid, &us, &ms); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			if us/1000 != ms || (us > 0 && us == ms) {
+				t.Fatalf("mixed span unit mismatch for %s: us=%d ms=%d", uid, us, ms)
+			}
+			count++
+		}
+		if count != 3 {
+			t.Fatalf("expected 3 rows, got %d", count)
+		}
+	})
+
+	// 3. WithMaxResultBytes enforces ErrResultSizeExceeded on grouped COUNT.
+	t.Run("MaxResultBytesEnforced", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr, tdbsql.WithMaxResultBytes(1))
+		defer func() { _ = db.Close() }()
+
+		_, err := db.QueryContext(ctx, `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`)
+		if !errors.Is(err, query.ErrResultSizeExceeded) {
+			t.Fatalf("expected ErrResultSizeExceeded with WithMaxResultBytes(1), got %v", err)
+		}
+	})
+}

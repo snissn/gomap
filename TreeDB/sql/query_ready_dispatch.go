@@ -534,7 +534,7 @@ type queryReadySQLPlan struct {
 	aggMetaMode     aggregateMetadataMode
 	outCols         []string
 	outKinds        []qrdColKind
-	spanDivisor     int64 // >= 1; for q5 date_diff unit scaling
+	outSpanDivs     []int64 // per-output-column divisor (>= 1); for q5 date_diff unit scaling
 	orderBy         []qrdOrderSpec
 	limit           int
 	pushedPreds     []string
@@ -907,7 +907,7 @@ func matchQueryReadySQLPlan(
 			aggMetaMode:     aggMode,
 			outCols:         outCols,
 			outKinds:        []qrdColKind{qrdColInt64},
-			spanDivisor:     1,
+			outSpanDivs:     []int64{1},
 			limit:           limit,
 			pushedPreds:     pushed,
 			alreadyOrdered:  true,
@@ -1000,6 +1000,10 @@ func matchQueryReadySQLPlan(
 
 	// Inspect SELECT list items against the group keys and supported aggregates.
 	outKinds := make([]qrdColKind, len(sel.Select))
+	outSpanDivs := make([]int64, len(sel.Select))
+	for i := range outSpanDivs {
+		outSpanDivs[i] = 1
+	}
 	var (
 		hasCount    bool
 		hasDistinct bool
@@ -1008,7 +1012,6 @@ func matchQueryReadySQLPlan(
 		hasMax      bool
 		hasSum      bool
 		hasSpan     bool
-		spanDivisor int64 = 1
 		valueCol    qrdColumnInfo
 		hasValueCol bool
 		aggColIdx   = -1
@@ -1051,7 +1054,7 @@ func matchQueryReadySQLPlan(
 				return nil, schema, false
 			}
 			hasSpan = true
-			spanDivisor = div
+			outSpanDivs[i] = div
 			outKinds[i] = qrdColInt64
 			aggColIdx = i
 			continue
@@ -1218,7 +1221,7 @@ func matchQueryReadySQLPlan(
 	// Push TopK directly into QueryReadyOperator (#6885 dynamic Top-K + zone-map pruning)
 	// when ordering by the single int64 aggregate (MIN, MAX, SUM, Span) with LIMIT K.
 	alreadyOrdered := false
-	if limit > 0 && len(orderBy) == 1 && aggColIdx >= 0 && orderBy[0].colIdx == aggColIdx {
+	if limit > 0 && len(orderBy) == 1 && orderBy[0].colIdx >= 0 && orderBy[0].colIdx < len(outKinds) && outKinds[orderBy[0].colIdx] == qrdColInt64 {
 		switch req.Kind {
 		case collections.ColumnPhysicalQueryGroupMinInt64,
 			collections.ColumnPhysicalQueryGroupMaxInt64,
@@ -1230,12 +1233,13 @@ func matchQueryReadySQLPlan(
 			} else {
 				req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Asc
 			}
-			// When spanDivisor == 1 (or non-span), kernel TopK order is exact.
-			if spanDivisor == 1 {
+			// When the ordered column divisor == 1, kernel TopK order is exact.
+			if outSpanDivs[orderBy[0].colIdx] == 1 {
 				alreadyOrdered = true
 			}
 		}
 	}
+	_ = aggColIdx
 
 	matchedAggMeta := ""
 	if !schema.hasMutations {
@@ -1248,7 +1252,7 @@ func matchQueryReadySQLPlan(
 		aggMetaMode:    aggMode,
 		outCols:        outCols,
 		outKinds:       outKinds,
-		spanDivisor:    spanDivisor,
+		outSpanDivs:    outSpanDivs,
 		orderBy:        orderBy,
 		limit:          limit,
 		pushedPreds:    pushed,
@@ -1532,15 +1536,75 @@ func qrdResolveOrderByCol(e Expr, items []SelectItem, outCols []string, normPath
 			}
 		}
 	}
-	// Match COUNT(*) / MIN / MAX / SUM / Span directly.
-	if fn, ok := e.(*FuncExpr); ok {
-		for i, item := range items {
-			if ifn, ok2 := item.Expr.(*FuncExpr); ok2 && ifn.Name == fn.Name && ifn.Star == fn.Star && ifn.Distinct == fn.Distinct {
-				return i
-			}
+	// Match COUNT(*) / MIN / MAX / SUM / Span directly, requiring structurally equal arguments.
+	for i, item := range items {
+		if qrdExprsEqual(e, item.Expr, normPath) {
+			return i
 		}
 	}
 	return -1
+}
+
+func qrdExprsEqual(a, b Expr, normPath func(Expr) (string, bool)) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch xa := a.(type) {
+	case *IdentExpr:
+		xb, ok := b.(*IdentExpr)
+		if !ok {
+			return false
+		}
+		pa, ok1 := normPath(xa)
+		pb, ok2 := normPath(xb)
+		return ok1 && ok2 && pa == pb
+	case *LiteralExpr:
+		xb, ok := b.(*LiteralExpr)
+		if !ok || xa.Val.Kind != xb.Val.Kind {
+			return false
+		}
+		switch xa.Val.Kind {
+		case query.KindNull, query.KindMissing:
+			return true
+		case query.KindBool:
+			return xa.Val.Bool == xb.Val.Bool
+		case query.KindInt64:
+			return xa.Val.I64 == xb.Val.I64
+		case query.KindUint64:
+			return xa.Val.U64 == xb.Val.U64
+		case query.KindFloat64:
+			return xa.Val.F64 == xb.Val.F64
+		case query.KindString:
+			return xa.Val.AsString() == xb.Val.AsString()
+		default:
+			return false
+		}
+	case *ParamExpr:
+		xb, ok := b.(*ParamExpr)
+		return ok && xa.Index == xb.Index
+	case *UnaryExpr:
+		xb, ok := b.(*UnaryExpr)
+		return ok && xa.Op == xb.Op && qrdExprsEqual(xa.Child, xb.Child, normPath)
+	case *BinaryExpr:
+		xb, ok := b.(*BinaryExpr)
+		return ok && xa.Op == xb.Op && qrdExprsEqual(xa.Left, xb.Left, normPath) && qrdExprsEqual(xa.Right, xb.Right, normPath)
+	case *CastExpr:
+		xb, ok := b.(*CastExpr)
+		return ok && strings.EqualFold(xa.TargetType, xb.TargetType) && qrdExprsEqual(xa.Expr, xb.Expr, normPath)
+	case *FuncExpr:
+		xb, ok := b.(*FuncExpr)
+		if !ok || xa.Name != xb.Name || xa.Star != xb.Star || xa.Distinct != xb.Distinct || len(xa.Args) != len(xb.Args) {
+			return false
+		}
+		for i := range xa.Args {
+			if !qrdExprsEqual(xa.Args[i], xb.Args[i], normPath) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // --- Execution & Result Materialization ---
@@ -1736,8 +1800,8 @@ func emitQueryReadyResult(
 				}
 			case qrdColInt64:
 				v := g.Int64
-				if plan.spanDivisor > 1 {
-					v /= plan.spanDivisor
+				if ci < len(plan.outSpanDivs) && plan.outSpanDivs[ci] > 1 {
+					v /= plan.outSpanDivs[ci]
 				}
 				rowBuf[ci] = query.Int64Value(v)
 			}
@@ -1767,9 +1831,10 @@ func compareQRDGroups(plan *queryReadySQLPlan, a, b *collections.ColumnPhysicalQ
 			}
 		case qrdColInt64:
 			va, vb := a.Int64, b.Int64
-			if plan.spanDivisor > 1 {
-				va /= plan.spanDivisor
-				vb /= plan.spanDivisor
+			if ob.colIdx < len(plan.outSpanDivs) && plan.outSpanDivs[ob.colIdx] > 1 {
+				div := plan.outSpanDivs[ob.colIdx]
+				va /= div
+				vb /= div
 			}
 			cmp = cmpInt64(va, vb)
 		}
@@ -1804,7 +1869,7 @@ func tryExecQueryReadySQL(
 	params []ParamValue,
 	qopts query.QueryOptions,
 ) (driver.Rows, bool, error) {
-	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 {
+	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 || qopts.MaxResultBytes > 0 {
 		return nil, false, nil
 	}
 	aggMode := conn.effectiveAggMetaMode(ctx)
@@ -1841,7 +1906,7 @@ func tryStreamQueryReadySQL(
 	validateCols func(cols []string, schema *collections.RowSchema) bool,
 	emit func(row []query.Value) error,
 ) ([]string, bool, error) {
-	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 {
+	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 || qopts.MaxResultBytes > 0 {
 		return nil, false, nil
 	}
 	aggMode := effectiveAggMetaModeFromCtx(ctx)
