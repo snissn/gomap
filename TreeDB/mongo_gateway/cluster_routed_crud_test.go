@@ -540,4 +540,24 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 	if wcErr == nil {
 		t.Fatalf("expected unsupported writeConcern w:2 on routed insert to be rejected, got nil")
 	}
+
+	// 9. Routed update & delete with {_id: {$eq: ...}} must use the point-read
+	// path instead of full-collection scan (succeeds with MaxFindScanDocuments=2 on 3 docs).
+	eqUpd, err := ledger.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: bson.D{{Key: "$eq", Value: "led-3"}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "note", Value: "eq-ok"}}}},
+	)
+	if err != nil {
+		t.Fatalf("ledger.UpdateOne({_id: {$eq: led-3}}) with MaxFindScanDocuments=2: %v", err)
+	}
+	if eqUpd.MatchedCount != 1 || eqUpd.ModifiedCount != 1 {
+		t.Fatalf("expected matched=1 modified=1 for $eq _id update, got %+v", eqUpd)
+	}
+	eqDel, err := ledger.DeleteOne(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$eq", Value: "led-3"}}}})
+	if err != nil {
+		t.Fatalf("ledger.DeleteOne({_id: {$eq: led-3}}) with MaxFindScanDocuments=2: %v", err)
+	}
+	if eqDel.DeletedCount != 1 {
+		t.Fatalf("expected deleted=1 for $eq _id delete, got %+v", eqDel)
+	}
 }

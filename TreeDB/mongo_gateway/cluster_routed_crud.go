@@ -748,7 +748,6 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 		return errDoc, err
 	}
 
-	pending := make([]ClusterTxnWrite, 0, len(updates))
 	var matchedTotal, modifiedTotal int32
 	var upserted []mongoUpdateUpserted
 	var writeErrors []mongoWriteError
@@ -758,19 +757,59 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 		if err != nil {
 			return mongoUpdateParseCommandError(err)
 		}
-		rawUpd := bson.Raw(upd)
-		qDoc, ok := rawUpd.Lookup("q").DocumentOK()
-		if !ok {
-			return commandError(commandCodeBadValue, "BadValue", "update entry missing q document")
+
+		var (
+			idBytes           []byte
+			usePointRead      bool
+			needsFilterVerify bool
+		)
+		if item.exactID {
+			idBytes = item.key
+			usePointRead = true
+		} else if exactKey, ok := planExactIDKey(item.plan); ok {
+			idBytes = exactKey
+			usePointRead = true
+			needsFilterVerify = true
 		}
-		if idBytes, exactErr := extractExactIDFilter(qDoc, "update"); exactErr == nil {
+
+		var (
+			itemWrites   []ClusterTxnWrite
+			itemMatched  int32
+			itemModified int32
+			itemUpserted []mongoUpdateUpserted
+		)
+
+		if usePointRead {
 			if lockErr := checkRoutedCRUDPrepareLocks(provider, groupID, colName, [][]byte{idBytes}); lockErr != nil {
 				return mapRoutedCRUDCommitError(multiShard2PCResult{err: lockErr})
 			}
 			item.key = idBytes
-			existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, nil, pending, groupID, colName, idBytes)
+			existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, nil, nil, groupID, colName, idBytes)
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
+			}
+			if found && needsFilterVerify {
+				match, err := documentMatchesPlan(existing, item.plan)
+				if err != nil {
+					writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
+					if ordered {
+						break
+					}
+					continue
+				}
+				if match && len(item.elemMatchPreds) > 0 {
+					match, err = documentMatchesPositionalElemMatch(existing, item.elemMatchPreds)
+					if err != nil {
+						writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
+						if ordered {
+							break
+						}
+						continue
+					}
+				}
+				if !match {
+					found = false
+				}
 			}
 			if !found {
 				if !item.upsert {
@@ -792,7 +831,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 					}
 					continue
 				}
-				pending = append(pending, ClusterTxnWrite{
+				itemWrites = append(itemWrites, ClusterTxnWrite{
 					Collection:           colName,
 					DocumentID:           id,
 					Document:             payload,
@@ -801,51 +840,47 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 					ExpectedPrevFound:    baseFound,
 					ExpectedPrevDocument: baseDoc,
 				})
-				matchedTotal++
-				upserted = append(upserted, mongoUpdateUpserted{
+				itemMatched++
+				itemUpserted = append(itemUpserted, mongoUpdateUpserted{
 					index: i,
 					id:    bson.Raw(upsertDoc).Lookup("_id"),
 				})
-				continue
-			}
-
-			replacement, changed, err := applyMongoUpdateToBSONDocument(item, existing)
-			if err != nil {
-				writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
-				if ordered {
-					break
+			} else {
+				replacement, changed, err := applyMongoUpdateToBSONDocument(item, existing)
+				if err != nil {
+					writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
+					if ordered {
+						break
+					}
+					continue
 				}
-				continue
+				itemMatched++
+				if changed {
+					op := ClusterTxnWriteUpdate
+					if len(item.mutation.replace) > 0 {
+						op = ClusterTxnWritePut
+					}
+					itemWrites = append(itemWrites, ClusterTxnWrite{
+						Collection:           colName,
+						DocumentID:           idBytes,
+						Document:             replacement,
+						Op:                   op,
+						HasExpectedPrev:      true,
+						ExpectedPrevFound:    baseFound,
+						ExpectedPrevDocument: baseDoc,
+					})
+					itemModified++
+				}
 			}
-			matchedTotal++
-			if !changed {
-				continue
-			}
-			op := ClusterTxnWriteUpdate
-			if len(item.mutation.replace) > 0 {
-				op = ClusterTxnWritePut
-			}
-			pending = append(pending, ClusterTxnWrite{
-				Collection:           colName,
-				DocumentID:           idBytes,
-				Document:             replacement,
-				Op:                   op,
-				HasExpectedPrev:      true,
-				ExpectedPrevFound:    baseFound,
-				ExpectedPrevDocument: baseDoc,
-			})
-			modifiedTotal++
-			continue
 		} else {
 			qp, ok := provider.(ClusterMultiShardQueryProvider)
 			if !ok {
-				return commandError(commandCodeBadValue, "BadValue", exactErr.Error())
+				return commandError(commandCodeBadValue, "BadValue", "routed update with non-_id filter requires ClusterMultiShardQueryProvider")
 			}
-			rows, err := scanMultiShardTxnCollection(ctx, qp, nil, pending, groupID, colName, s.maxFindScanDocuments())
+			rows, err := scanMultiShardTxnCollection(ctx, qp, nil, nil, groupID, colName, s.maxFindScanDocuments())
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
-			itemMatched := false
 			itemFailed := false
 			for _, row := range rows {
 				match, err := documentMatchesPlan(row.doc, item.plan)
@@ -873,14 +908,13 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 					itemFailed = true
 					break
 				}
-				itemMatched = true
-				matchedTotal++
+				itemMatched++
 				if changed {
 					op := ClusterTxnWriteUpdate
 					if len(itemCopy.mutation.replace) > 0 {
 						op = ClusterTxnWritePut
 					}
-					pending = append(pending, ClusterTxnWrite{
+					itemWrites = append(itemWrites, ClusterTxnWrite{
 						Collection:           colName,
 						DocumentID:           append([]byte(nil), row.id...),
 						Document:             replacement,
@@ -889,7 +923,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 						ExpectedPrevFound:    row.baseFound,
 						ExpectedPrevDocument: append([]byte(nil), row.baseDoc...),
 					})
-					modifiedTotal++
+					itemModified++
 				}
 				if !item.multi {
 					break
@@ -901,7 +935,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 				}
 				continue
 			}
-			if !itemMatched && item.upsert {
+			if itemMatched == 0 && item.upsert {
 				upsertDoc, err := mongoUpsertDocument(item)
 				if err != nil {
 					writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
@@ -918,7 +952,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 					}
 					continue
 				}
-				_, exists, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, nil, pending, groupID, colName, id)
+				_, exists, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, nil, nil, groupID, colName, id)
 				if err != nil {
 					return mongoClusterMutationCommandError(err)
 				}
@@ -930,7 +964,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 					}
 					continue
 				}
-				pending = append(pending, ClusterTxnWrite{
+				itemWrites = append(itemWrites, ClusterTxnWrite{
 					Collection:           colName,
 					DocumentID:           id,
 					Document:             payload,
@@ -939,20 +973,33 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 					ExpectedPrevFound:    baseFound,
 					ExpectedPrevDocument: baseDoc,
 				})
-				matchedTotal++
-				upserted = append(upserted, mongoUpdateUpserted{
+				itemMatched++
+				itemUpserted = append(itemUpserted, mongoUpdateUpserted{
 					index: i,
 					id:    bson.Raw(upsertDoc).Lookup("_id"),
 				})
 			}
 		}
-	}
 
-	if len(pending) > 0 {
-		res := commitRoutedCRUDWrites(ctx, provider, groupID, term, pending)
-		if res.err != nil {
-			return mapRoutedCRUDCommitError(res)
+		// Commit each update item independently so a subsequent unique-index
+		// conflict never rolls back earlier successful updates.
+		if len(itemWrites) > 0 {
+			res := commitRoutedCRUDWrites(ctx, provider, groupID, term, itemWrites)
+			if res.err != nil {
+				if collections.IsDuplicateKeyError(res.err) {
+					writeErrors = append(writeErrors, mongoWriteError{index: i, err: res.err})
+					if ordered {
+						break
+					}
+					continue
+				}
+				return mapRoutedCRUDCommitError(res)
+			}
 		}
+
+		matchedTotal += itemMatched
+		modifiedTotal += itemModified
+		upserted = append(upserted, itemUpserted...)
 	}
 
 	if len(writeErrors) > 0 {
@@ -1007,17 +1054,37 @@ func (s *Server) clusterRoutedDeleteResponse(ctx context.Context, provider Clust
 		if err != nil {
 			return mongoUpdateParseCommandError(err)
 		}
-		qDoc, ok := bson.Raw(del).Lookup("q").DocumentOK()
-		if !ok {
-			return commandError(commandCodeBadValue, "BadValue", "delete entry missing q document")
+
+		var (
+			idBytes           []byte
+			usePointRead      bool
+			needsFilterVerify bool
+		)
+		if delItem.exactID {
+			idBytes = delItem.key
+			usePointRead = true
+		} else if exactKey, ok := planExactIDKey(delItem.plan); ok {
+			idBytes = exactKey
+			usePointRead = true
+			needsFilterVerify = true
 		}
-		if idBytes, exactErr := extractExactIDFilter(qDoc, "delete"); exactErr == nil {
+
+		if usePointRead {
 			if lockErr := checkRoutedCRUDPrepareLocks(provider, groupID, colName, [][]byte{idBytes}); lockErr != nil {
 				return mapRoutedCRUDCommitError(multiShard2PCResult{err: lockErr})
 			}
-			_, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, nil, pending, groupID, colName, idBytes)
+			existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, nil, pending, groupID, colName, idBytes)
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
+			}
+			if found && needsFilterVerify {
+				match, err := documentMatchesPlan(existing, delItem.plan)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				if !match {
+					found = false
+				}
 			}
 			if !found {
 				continue
@@ -1035,7 +1102,7 @@ func (s *Server) clusterRoutedDeleteResponse(ctx context.Context, provider Clust
 		} else {
 			qp, ok := provider.(ClusterMultiShardQueryProvider)
 			if !ok {
-				return commandError(commandCodeBadValue, "BadValue", exactErr.Error())
+				return commandError(commandCodeBadValue, "BadValue", "routed delete with non-_id filter requires ClusterMultiShardQueryProvider")
 			}
 			rows, err := scanMultiShardTxnCollection(ctx, qp, nil, pending, groupID, colName, s.maxFindScanDocuments())
 			if err != nil {
