@@ -1438,6 +1438,25 @@ func execInsertReturning(
 	if err != nil {
 		return nil, err
 	}
+
+	isNormalizedCosine := hasCosineNormalizedF32V1(meta)
+	var (
+		normIDs       [][]byte
+		retained      [][]byte
+		typedCols     []collections.TypedColumnBatch
+		returningIDs  = ids
+		returningDocs = docs
+	)
+	if isNormalizedCosine {
+		var canonicalDocs [][]byte
+		normIDs, retained, canonicalDocs, typedCols, err = prepareCosineNormalizedF32V1Batch(meta, ids, docs, idColIdx >= 0)
+		if err != nil {
+			return nil, err
+		}
+		returningIDs = normIDs
+		returningDocs = canonicalDocs
+	}
+
 	// Stage and budget RETURNING projection from the prepared documents BEFORE
 	// committing writes so memory-limit or runtime projection failures never
 	// leave partial or committed inserts behind.
@@ -1445,7 +1464,7 @@ func execInsertReturning(
 	if rawFmt == collections.DocumentFormatTemplateV1 {
 		rawFmt = collections.DocumentFormatJSON
 	}
-	src, err := buildReturningMemTableFromRawDocs(meta, stmt.Table, ids, docs, rawFmt, DatabaseNameFromContext(ctx), budget)
+	src, err := buildReturningMemTableFromRawDocs(meta, stmt.Table, returningIDs, returningDocs, rawFmt, DatabaseNameFromContext(ctx), budget)
 	if err != nil {
 		return nil, err
 	}
@@ -1455,7 +1474,11 @@ func execInsertReturning(
 		return nil, err
 	}
 
-	if format == collections.DocumentFormatTemplateV1 {
+	if isNormalizedCosine {
+		if _, _, err := col.InsertTypedBatchWithStats(normIDs, retained, typedCols); err != nil {
+			return nil, err
+		}
+	} else if format == collections.DocumentFormatTemplateV1 {
 		var enc collections.TemplateV1Encoder
 		encoded := make([][]byte, len(docs))
 		for i, rawJSON := range docs {
@@ -1663,6 +1686,9 @@ func execUpdateReturning(
 	}
 	meta := col.Meta()
 	schema := meta.Options.RowSchema
+	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+		return nil, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
 

@@ -177,6 +177,8 @@ func canonicalColumnStoreTypedColumnCompression(name string, raw ColumnStoreType
 		return ColumnStoreTypedColumnCompressionSnappy, nil
 	case "lz4":
 		return ColumnStoreTypedColumnCompressionLZ4, nil
+	case "minlz":
+		return TypedColumnCompressionMinLZ, nil
 	case "zstd":
 		if name == "typed_column_section_compression" {
 			return ColumnStoreTypedColumnCompressionZSTD, nil
@@ -212,6 +214,8 @@ func parseColumnStoreTypedColumnCompression(name string, raw ColumnStoreTypedCol
 		return typedcolumn.CompressionLZ4, nil
 	case ColumnStoreTypedColumnCompressionZSTD:
 		return typedcolumn.CompressionZSTD, nil
+	case TypedColumnCompressionMinLZ:
+		return typedcolumn.CompressionMinLZ, nil
 	default:
 		return 0, fmt.Errorf("%w: unknown %s %q", errTypedColumnProductionLayoutUnsupported, name, raw)
 	}
@@ -229,6 +233,8 @@ func parseTypedColumnBenchmarkCompression(raw string) (typedcolumn.Compression, 
 		return typedcolumn.CompressionLZ4, true, nil
 	case "zstd":
 		return typedcolumn.CompressionZSTD, true, nil
+	case "minlz":
+		return typedcolumn.CompressionMinLZ, true, nil
 	case "zstd_dict", "zstd-dict":
 		return 0, false, fmt.Errorf("%w: unsupported compression zstd_dict (production zstd dictionary encode/decode is deferred)", errTypedColumnProductionLayoutUnsupported)
 	default:

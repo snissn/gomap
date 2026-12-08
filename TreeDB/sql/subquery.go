@@ -491,7 +491,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	// Skip the native fast path for SELECT * over a RowSchema collection so
 	// derived/subquery tables materialize every declared schema column rather
 	// than collapsing to (_id, _doc).
-	if ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil {
+	if ec.loadTable == nil && !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil && (stmt.Join == nil || stmt.Join.Subquery == nil) {
 		if _, isCTE := ec.ctes[stmt.From.Name]; !isCTE {
 			hasStar := false
 			for _, item := range stmt.Select {
@@ -629,7 +629,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		rightStart := len(src.columns)
 		src, jErr = ec.execMemJoin(src, leftAlias, leftTable, rightTbl, rightAlias, j)
 		if qualStar && jErr == nil {
-			jAlias, jTable := starRefNames(TableRef{Name: j.Table, TableFunc: j.TableFunc, Alias: j.Alias})
+			jAlias, jTable := starRefNames(TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias})
 			starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + len(rightTbl.columns)})
 		}
 		return jErr
@@ -1263,7 +1263,7 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
 	}
-	if tf.Name == "UNNEST" || tf.Name == "PG_INPUT_ERROR_INFO" {
+	if isPGTableFunc(tf.Name) {
 		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}
 	if tf.Name != "GENERATE_SERIES" {
@@ -2306,7 +2306,7 @@ func collectAliasedSelectOutputColumnsSeen(sel *SelectStmt, colAliases []string,
 
 func collectOrderedTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
 	if ref.TableFunc != nil {
-		return []string{tableFuncOutputColName(ref.TableFunc, ref.Alias, ref.ColumnAliases)}, true
+		return tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases), true
 	}
 	if ref.Subquery != nil {
 		ordered, ok := collectOrderedSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)
@@ -5123,6 +5123,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		l, err := lowerExprForMem(n.Left, tbl, params)
 		if err != nil {
 			return nil, err
+		}
+		if quant, arrArg, ok := isQuantifiedArrayFunc(n.Right); ok {
+			arrExpr, err := lowerExprForMem(arrArg, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			return lowerQuantifiedArrayCompare(n.Op, quant, l, arrExpr)
 		}
 		r, err := lowerExprForMem(n.Right, tbl, params)
 		if err != nil {

@@ -121,6 +121,17 @@ func main() {
 - **Bulk `COPY ... FROM STDIN`**: supports `FORMAT binary` (`PGCOPY\n\377\r\n\0`
   compatible with `libpq` `PQputCopyData`) and `FORMAT text` (tab-delimited with
   `\N` NULLs), with clean abort on `CopyFail` (`'f'`).
+- **Streaming NDJSON `COPY ... FROM STDIN (FORMAT json | ndjson | jsonl)`**:
+  streams newline-delimited JSON objects directly into `Collection.InsertBatch`
+  in bounded batches (`BATCH_SIZE`, default `256000`, capped at `64 MiB` per
+  batch) with `ON_ERROR stop` (default) or `ON_ERROR ignore`. Unlike classic
+  transactional `FORMAT binary`/`text`, `FORMAT json` cannot run inside an
+  explicit or implicit transaction block and commits each full batch as it
+  streams so multi-billion-row loads run in bounded RAM. If a later batch or
+  line fails (`ON_ERROR stop`, `CopyFail`, transport error, or collection
+  replacement), earlier committed batches remain visible and the error message
+  reports `(committed N rows in earlier batches)` so clients can reconcile the
+  accepted prefix.
 
 ## Fail-Closed Boundaries & Non-Goals
 

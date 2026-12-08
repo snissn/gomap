@@ -1648,7 +1648,7 @@ func selectImageSectionPayloadWithCodec(section ColumnPartImageSection, data []b
 
 func canCompressImageSection(section ColumnPartImageSection, rawBytes int, compression Compression) bool {
 	switch compression {
-	case CompressionSnappy, CompressionLZ4, CompressionZSTD:
+	case CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ:
 		if rawBytes > maxCompressedImageSectionRawBytes {
 			return false
 		}

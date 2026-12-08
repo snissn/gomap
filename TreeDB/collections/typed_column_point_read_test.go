@@ -28,6 +28,7 @@ func TestColumnShreddedSemanticStreamPointReadParityCompactionReopenAndConcurren
 		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault},
 		{name: "lz4", compression: ColumnStoreTypedColumnCompressionLZ4},
 		{name: "snappy", compression: ColumnStoreTypedColumnCompressionSnappy},
+		{name: "minlz", compression: TypedColumnCompressionMinLZ},
 	}
 
 	for _, tc := range codecs {

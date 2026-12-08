@@ -71,6 +71,12 @@ func lowerPGCatalogFunc(name string, args []*query.Expr, sessionLookup func(stri
 		}
 		return query.CallCustom(upper, evalPGEncodingToChar, args...), true, nil
 
+	case "TO_REGTYPE":
+		if len(args) != 1 {
+			return nil, true, fmt.Errorf("%w: TO_REGTYPE requires 1 argument", ErrSyntax)
+		}
+		return query.CallCustom(upper, evalToRegType, args...), true, nil
+
 	case "CURRENT_SETTING":
 		if len(args) < 1 || len(args) > 2 {
 			return nil, true, fmt.Errorf("%w: CURRENT_SETTING requires 1 or 2 arguments", ErrSyntax)
@@ -114,14 +120,11 @@ func pgCatalogArgAsBool(v query.Value) (bool, error) {
 	case query.KindBool:
 		return v.Bool, nil
 	case query.KindString:
-		switch strings.ToLower(strings.TrimSpace(v.AsString())) {
-		case "t", "true", "y", "yes", "on", "1":
-			return true, nil
-		case "f", "false", "n", "no", "off", "0":
-			return false, nil
-		default:
+		b, ok := query.ParsePGBool(v.AsString())
+		if !ok {
 			return false, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
 		}
+		return b, nil
 	default:
 		return false, fmt.Errorf("invalid input syntax for type boolean: got %s", v.Kind)
 	}
@@ -389,4 +392,142 @@ func evalCurrentSettingWithLookup(args []query.Value, sessionLookup func(string)
 		return query.NullValue(), nil
 	}
 	return query.Value{}, fmt.Errorf("unrecognized configuration parameter %q", rawName)
+}
+
+func evalToRegType(args []query.Value) (query.Value, error) {
+	if len(args) != 1 {
+		return query.Value{}, fmt.Errorf("%w: TO_REGTYPE requires 1 argument", ErrSyntax)
+	}
+	if args[0].IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	raw := strings.ToLower(strings.TrimSpace(args[0].AsString()))
+	raw = strings.TrimPrefix(raw, "pg_catalog.")
+	raw = strings.TrimPrefix(raw, "public.")
+	raw = strings.Trim(raw, `"`)
+	switch raw {
+	case "bool", "boolean":
+		return query.Int64Value(16), nil
+	case "bytea":
+		return query.Int64Value(17), nil
+	case "name":
+		return query.Int64Value(19), nil
+	case "int8", "bigint":
+		return query.Int64Value(20), nil
+	case "int2", "smallint":
+		return query.Int64Value(21), nil
+	case "int4", "int", "integer":
+		return query.Int64Value(23), nil
+	case "text":
+		return query.Int64Value(25), nil
+	case "oid":
+		return query.Int64Value(26), nil
+	case "json":
+		return query.Int64Value(114), nil
+	case "float4", "real":
+		return query.Int64Value(700), nil
+	case "float8", "double precision":
+		return query.Int64Value(701), nil
+	case "bpchar", "char", "character":
+		return query.Int64Value(1042), nil
+	case "varchar", "character varying":
+		return query.Int64Value(1043), nil
+	case "date":
+		return query.Int64Value(1082), nil
+	case "timestamp", "timestamp without time zone":
+		return query.Int64Value(1114), nil
+	case "timestamptz", "timestamp with time zone":
+		return query.Int64Value(1184), nil
+	case "numeric", "decimal":
+		return query.Int64Value(1700), nil
+	case "regtype":
+		return query.Int64Value(2206), nil
+	case "uuid":
+		return query.Int64Value(2950), nil
+	case "jsonb":
+		return query.Int64Value(3802), nil
+	default:
+		// PostgreSQL to_regtype() returns NULL (not an error) for unknown/uninstalled types (e.g. hstore).
+		return query.NullValue(), nil
+	}
+}
+
+func isQuantifiedArrayFunc(e Expr) (string, Expr, bool) {
+	fn, ok := e.(*FuncExpr)
+	if !ok || fn.Star || fn.Distinct || len(fn.Args) != 1 {
+		return "", nil, false
+	}
+	upper := strings.ToUpper(strings.TrimSpace(fn.Name))
+	if upper != "ANY" && upper != "SOME" && upper != "ALL" {
+		return "", nil, false
+	}
+	return upper, fn.Args[0], true
+}
+
+func lowerQuantifiedArrayCompare(op query.BinaryOp, quant string, lhs, arrExpr *query.Expr) (*query.Expr, error) {
+	switch op {
+	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+	default:
+		return nil, fmt.Errorf("%w: unsupported operator with %s(array)", ErrUnsupportedSQL, quant)
+	}
+	isAll := quant == "ALL"
+	fn := func(args []query.Value) (query.Value, error) {
+		if len(args) != 2 {
+			return query.NullValue(), nil
+		}
+		lv, rv := args[0], args[1]
+		if rv.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		if rv.Kind != query.KindArray {
+			return query.Value{}, fmt.Errorf("%w: %s() right-hand side must be an array", ErrUnsupportedSQL, quant)
+		}
+		if len(rv.Elems) == 0 {
+			return query.BoolValue(isAll), nil
+		}
+		if lv.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		hasNull := false
+		for _, elem := range rv.Elems {
+			if elem.IsNullOrMissing() {
+				hasNull = true
+				continue
+			}
+			cmp, ok := query.CompareValues(lv, elem, query.NullSemanticsSQL)
+			if !ok {
+				hasNull = true
+				continue
+			}
+			var match bool
+			switch op {
+			case query.OpEq:
+				match = cmp == 0
+			case query.OpNeq:
+				match = cmp != 0
+			case query.OpLt:
+				match = cmp < 0
+			case query.OpLte:
+				match = cmp <= 0
+			case query.OpGt:
+				match = cmp > 0
+			case query.OpGte:
+				match = cmp >= 0
+			}
+			if isAll {
+				if !match {
+					return query.BoolValue(false), nil
+				}
+			} else {
+				if match {
+					return query.BoolValue(true), nil
+				}
+			}
+		}
+		if hasNull {
+			return query.NullValue(), nil
+		}
+		return query.BoolValue(isAll), nil
+	}
+	return query.CallCustom("QUANT_"+quant, fn, lhs, arrExpr), nil
 }

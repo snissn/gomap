@@ -438,15 +438,31 @@ func resolveCreateTableConstraints(
 }
 
 func rowSchemaPKCol(schema *collections.RowSchema) (collections.RowColumnDef, bool) {
+	col, _, ok := rowSchemaPKColWithIndex(schema)
+	return col, ok
+}
+
+func rowSchemaPKColWithIndex(schema *collections.RowSchema) (collections.RowColumnDef, int, bool) {
 	if schema == nil {
-		return collections.RowColumnDef{}, false
+		return collections.RowColumnDef{}, -1, false
 	}
-	for _, col := range schema.Columns {
+	for i, col := range schema.Columns {
 		if col.PrimaryKey {
-			return col, true
+			return col, i, true
 		}
 	}
-	return collections.RowColumnDef{}, false
+	return collections.RowColumnDef{}, -1, false
+}
+
+func (c *sqlConn) updateTouchesTablePrimaryKey(table string, assignments []Assignment) bool {
+	if c == nil || c.connector == nil || c.connector.mgr == nil {
+		return false
+	}
+	col, err := c.connector.mgr.OpenCollection(table)
+	if err != nil {
+		return false
+	}
+	return updateAssignmentsTouchPrimaryKey(col.Meta().Options.RowSchema, assignments)
 }
 
 func rowValuesToQueryTuple(schema *collections.RowSchema, rv []collections.RowValue) []query.Value {
