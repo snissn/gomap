@@ -656,6 +656,19 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 			return fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
 		}
 
+		var (
+			copiedIndexes       []collections.IndexDefinition
+			copiedTextIndexes   []collections.TextIndexDefinition
+			copiedVectorIndexes []collections.VectorIndexDefinition
+		)
+		if len(stmt.Likes) > 0 {
+			var err error
+			stmt, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, err = expandCreateTableLikes(ctx, mgr, tx, stmt)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Resolve collection engine preset.
 		var engine collections.CollectionEngine
 		if stmt.HasEngine {
@@ -1207,12 +1220,322 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 		outMeta = collections.CollectionMeta{
 			Name:          stmt.Name,
 			Options:       opts,
-			VectorIndexes: initialVectorIndexes,
+			Indexes:       copiedIndexes,
+			TextIndexes:   copiedTextIndexes,
+			VectorIndexes: append(initialVectorIndexes, copiedVectorIndexes...),
 		}
 		outEng = engine
 		return nil
 	}()
 	return outMeta, outEng, err
+}
+
+func expandCreateTableLikes(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *CreateTableStmt,
+) (*CreateTableStmt, []collections.IndexDefinition, []collections.TextIndexDefinition, []collections.VectorIndexDefinition, error) {
+	if len(stmt.Likes) == 0 {
+		return stmt, nil, nil, nil, nil
+	}
+
+	var takenNames map[string]struct{}
+	ensureTakenNames := func() error {
+		if takenNames != nil {
+			return nil
+		}
+		takenNames = make(map[string]struct{}, 16)
+		takenNames[bareTableQualifier(stmt.Name)] = struct{}{}
+		metas, err := mgr.ListCollections()
+		if err != nil {
+			return err
+		}
+		for _, m := range metas {
+			if isReservedInternalCollection(m.Name) {
+				continue
+			}
+			addMetaRelationNames(takenNames, m)
+		}
+		return nil
+	}
+
+	expanded := *stmt
+	expanded.Columns = make([]ColumnDef, 0, len(stmt.Columns))
+	expanded.Checks = append([]CheckConstraintDef(nil), stmt.Checks...)
+	expanded.Likes = nil
+
+	var (
+		copiedIndexes       []collections.IndexDefinition
+		copiedTextIndexes   []collections.TextIndexDefinition
+		copiedVectorIndexes []collections.VectorIndexDefinition
+	)
+
+	likeIdx := 0
+	emitLikesAt := func(pos int) error {
+		for likeIdx < len(stmt.Likes) && stmt.Likes[likeIdx].InsertAt == pos {
+			lc := stmt.Likes[likeIdx]
+			likeIdx++
+
+			srcMeta, err := lookupLikeSourceMeta(ctx, mgr, tx, lc.SourceTable)
+			if err != nil {
+				return err
+			}
+
+			srcCols, err := likeColumnsFromMeta(srcMeta, lc)
+			if err != nil {
+				return err
+			}
+			expanded.Columns = append(expanded.Columns, srcCols...)
+
+			if lc.IncludeConstraints && srcMeta.Options.RowSchema != nil {
+				for _, cc := range srcMeta.Options.RowSchema.CheckConstraints {
+					expanded.Checks = append(expanded.Checks, CheckConstraintDef{
+						Name:    cc.Name,
+						ExprSQL: cc.Expr,
+					})
+				}
+			}
+
+			if lc.IncludeIndexes && (len(srcMeta.Indexes) > 0 || len(srcMeta.TextIndexes) > 0 || len(srcMeta.VectorIndexes) > 0) {
+				if err := ensureTakenNames(); err != nil {
+					return err
+				}
+				addMetaRelationNames(takenNames, srcMeta)
+				for _, idx := range srcMeta.Indexes {
+					cp := idx
+					newName := pgDefaultIndexName(stmt.Name, indexColumnSpecsFromDef(idx), func(n string) bool {
+						_, ok := takenNames[n]
+						return ok
+					})
+					takenNames[newName] = struct{}{}
+					cp.Name = newName
+					copiedIndexes = append(copiedIndexes, cp)
+				}
+				for _, tidx := range srcMeta.TextIndexes {
+					cp := tidx
+					cols := make([]IndexColumnSpec, 0, len(tidx.Fields))
+					for _, f := range tidx.Fields {
+						cols = append(cols, IndexColumnSpec{Column: f.Field})
+					}
+					newName := pgDefaultIndexName(stmt.Name, cols, func(n string) bool {
+						_, ok := takenNames[n]
+						return ok
+					})
+					takenNames[newName] = struct{}{}
+					cp.Name = newName
+					copiedTextIndexes = append(copiedTextIndexes, cp)
+				}
+				for _, vidx := range srcMeta.VectorIndexes {
+					cp := vidx
+					newName := pgDefaultIndexName(stmt.Name, []IndexColumnSpec{{Column: vidx.Field}}, func(n string) bool {
+						_, ok := takenNames[n]
+						return ok
+					})
+					takenNames[newName] = struct{}{}
+					cp.Name = newName
+					copiedVectorIndexes = append(copiedVectorIndexes, cp)
+				}
+			}
+		}
+		return nil
+	}
+
+	for i, col := range stmt.Columns {
+		if err := emitLikesAt(i); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		expanded.Columns = append(expanded.Columns, col)
+	}
+	if err := emitLikesAt(len(stmt.Columns)); err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	if expanded.TablePrimaryKey != "" {
+		found := false
+		for i := range expanded.Columns {
+			if expanded.Columns[i].Name == expanded.TablePrimaryKey {
+				if expanded.Columns[i].PrimaryKey {
+					return nil, nil, nil, nil, fmt.Errorf("treedb/sql: multiple PRIMARY KEY columns (%q and %q) are not supported", expanded.TablePrimaryKey, expanded.TablePrimaryKey)
+				}
+				expanded.Columns[i].PrimaryKey = true
+				expanded.Columns[i].Nullable = false
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, nil, nil, nil, fmt.Errorf("%w: PRIMARY KEY column %q does not exist in table %q", ErrSyntax, expanded.TablePrimaryKey, expanded.Name)
+		}
+		expanded.TablePrimaryKey = ""
+	}
+
+	return &expanded, copiedIndexes, copiedTextIndexes, copiedVectorIndexes, nil
+}
+
+func lookupLikeSourceMeta(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	srcName string,
+) (collections.CollectionMeta, error) {
+	if isReservedInternalCollection(srcName) {
+		return collections.CollectionMeta{}, fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, srcName)
+	}
+	var (
+		meta collections.CollectionMeta
+		err  error
+	)
+	if tx != nil {
+		meta, err = tx.Meta(srcName)
+	} else {
+		var col *collections.Collection
+		col, err = mgr.OpenCollection(srcName)
+		if err == nil {
+			meta = col.Meta()
+		}
+	}
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, viewErr := lookupView(ctx, mgr, srcName); viewErr == nil && isView {
+				return collections.CollectionMeta{}, fmt.Errorf("%w: CREATE TABLE ... LIKE view %q is not supported", ErrUnsupportedSQL, srcName)
+			}
+			return collections.CollectionMeta{}, fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, srcName)
+		}
+		return collections.CollectionMeta{}, err
+	}
+	return meta, nil
+}
+
+func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
+	if meta.Options.RowSchema != nil {
+		vecDims := make(map[string]int)
+		if meta.Options.ColumnSidecars != nil {
+			for _, c := range meta.Options.ColumnSidecars.Columns {
+				if c.VectorDims > 0 {
+					vecDims[c.Name] = c.VectorDims
+				}
+			}
+		}
+		if meta.Options.ColumnStore != nil {
+			for _, c := range meta.Options.ColumnStore.Columns {
+				if c.VectorDims > 0 {
+					vecDims[c.Name] = c.VectorDims
+				}
+			}
+		}
+		cols := make([]ColumnDef, 0, len(meta.Options.RowSchema.Columns))
+		for _, rc := range meta.Options.RowSchema.Columns {
+			typeName, err := rowColumnTypeToSQLType(rc.Type)
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, ColumnDef{
+				Name:          rc.Name,
+				TypeName:      typeName,
+				VectorDims:    vecDims[rc.Name],
+				Nullable:      rc.Nullable,
+				PrimaryKey:    lc.IncludeIndexes && rc.PrimaryKey,
+				AutoIncrement: lc.IncludeDefaults && rc.AutoIncrement,
+			})
+		}
+		return cols, nil
+	}
+	var typedCols []collections.ColumnStoreColumn
+	if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
+		typedCols = meta.Options.ColumnStore.Columns
+	} else if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
+		typedCols = meta.Options.ColumnSidecars.Columns
+	}
+	if len(typedCols) > 0 {
+		cols := make([]ColumnDef, 0, len(typedCols))
+		for _, c := range typedCols {
+			typeName, err := columnStoreValueTypeToSQLType(c.ValueType)
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, ColumnDef{
+				Name:       c.Name,
+				TypeName:   typeName,
+				VectorDims: c.VectorDims,
+				Nullable:   c.Nullable,
+			})
+		}
+		return cols, nil
+	}
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		cols := make([]ColumnDef, 0, len(*meta.Options.DeclaredColumns))
+		for _, name := range *meta.Options.DeclaredColumns {
+			cols = append(cols, ColumnDef{
+				Name:     name,
+				TypeName: "JSONB",
+				Nullable: true,
+			})
+		}
+		return cols, nil
+	}
+	return nil, nil
+}
+
+func rowColumnTypeToSQLType(t collections.RowColumnType) (string, error) {
+	switch t {
+	case collections.RowColInt64:
+		return "BIGINT", nil
+	case collections.RowColUint64:
+		return "UBIGINT", nil
+	case collections.RowColFloat64:
+		return "DOUBLE PRECISION", nil
+	case collections.RowColBool:
+		return "BOOLEAN", nil
+	case collections.RowColString:
+		return "TEXT", nil
+	case collections.RowColBytes:
+		return "BYTEA", nil
+	case collections.RowColJSON:
+		return "JSONB", nil
+	case collections.RowColFloat32Vector:
+		return "VECTOR", nil
+	default:
+		return "", fmt.Errorf("%w: CREATE TABLE ... LIKE unsupported source column type %q", ErrUnsupportedSQL, t)
+	}
+}
+
+func columnStoreValueTypeToSQLType(t collections.ColumnStoreValueType) (string, error) {
+	switch t {
+	case collections.ColumnStoreValueBool:
+		return "BOOLEAN", nil
+	case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16,
+		collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64:
+		return "BIGINT", nil
+	case collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16,
+		collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64:
+		return "UBIGINT", nil
+	case collections.ColumnStoreValueFloat16, collections.ColumnStoreValueBFloat16,
+		collections.ColumnStoreValueFloat32, collections.ColumnStoreValueDouble:
+		return "DOUBLE PRECISION", nil
+	case collections.ColumnStoreValueString:
+		return "TEXT", nil
+	case collections.ColumnStoreValueBytes:
+		return "BYTEA", nil
+	case collections.ColumnStoreValueFloat32Vector:
+		return "VECTOR", nil
+	default:
+		return "", fmt.Errorf("%w: CREATE TABLE ... LIKE unsupported source column store type %q", ErrUnsupportedSQL, t)
+	}
+}
+
+func indexColumnSpecsFromDef(idx collections.IndexDefinition) []IndexColumnSpec {
+	if len(idx.Components) > 0 {
+		cols := make([]IndexColumnSpec, 0, len(idx.Components))
+		for _, c := range idx.Components {
+			cols = append(cols, IndexColumnSpec{Column: c.Field})
+		}
+		return cols
+	}
+	if idx.Field != "" {
+		return []IndexColumnSpec{{Column: idx.Field}}
+	}
+	return nil
 }
 
 func execCreateTableAsSelect(
