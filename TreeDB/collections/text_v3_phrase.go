@@ -230,3 +230,131 @@ func matchTextV3SlopPhrase(posLists [][]uint32, maxSlop int, idx []int) bool {
 	}
 	return false
 }
+
+// intersectTextV3PhrasePostings intersects k >= 2 posting lists rarest-first
+// using block-skipping Advance calls and returns every candidate docID present
+// in all posting lists along with its flattened per-term docIndex table
+// (candDocIndices[c*k+i] is postings[i].DocIndex() for candDocs[c]).
+//
+// Callers can skip fetching positions completely when len(candDocs) == 0.
+func intersectTextV3PhrasePostings(postings []*TextV3PostingIter) ([]uint32, []int, error) {
+	k := len(postings)
+	if k < 2 {
+		return nil, nil, nil
+	}
+	order := make([]int, k)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return postings[order[i]].DocCount() < postings[order[j]].DocCount()
+	})
+
+	driver := postings[order[0]]
+	target, ok := driver.Next()
+	if !ok {
+		return nil, nil, driver.Err()
+	}
+
+	var candDocs []uint32
+	var candDocIndices []int
+	for {
+		matchedAll := true
+		for oi := 1; oi < k; oi++ {
+			it := postings[order[oi]]
+			doc, childOK := it.Advance(target)
+			if !childOK {
+				if err := it.Err(); err != nil {
+					return nil, nil, err
+				}
+				return candDocs, candDocIndices, nil
+			}
+			if doc > target {
+				target = doc
+				matchedAll = false
+				break
+			}
+		}
+		if !matchedAll {
+			nextDoc, nextOK := driver.Advance(target)
+			if !nextOK {
+				if err := driver.Err(); err != nil {
+					return nil, nil, err
+				}
+				return candDocs, candDocIndices, nil
+			}
+			target = nextDoc
+			continue
+		}
+
+		candDocs = append(candDocs, target)
+		for i := 0; i < k; i++ {
+			candDocIndices = append(candDocIndices, postings[i].DocIndex())
+		}
+
+		nextDoc, nextOK := driver.Next()
+		if !nextOK {
+			if err := driver.Err(); err != nil {
+				return nil, nil, err
+			}
+			return candDocs, candDocIndices, nil
+		}
+		target = nextDoc
+	}
+}
+
+func matchTextV3PhraseCandidates(
+	candDocs []uint32,
+	candDocIndices []int,
+	positions []*TextV3PositionIter,
+	maxSlop int,
+	onMatch func(docID uint32) bool,
+) error {
+	k := len(positions)
+	if len(candDocs) == 0 || k == 0 {
+		return nil
+	}
+	aliasedPos := false
+	for i := 0; i < k && !aliasedPos; i++ {
+		for j := i + 1; j < k; j++ {
+			if positions[i] == positions[j] {
+				aliasedPos = true
+				break
+			}
+		}
+	}
+	posLists := make([][]uint32, k)
+	var aliasCopies [][]uint32
+	if aliasedPos {
+		aliasCopies = make([][]uint32, k)
+	}
+	exactIdx := make([]int, k)
+
+	for c, docID := range candDocs {
+		base := c * k
+		for i := 0; i < k; i++ {
+			p, err := positions[i].SeekDoc(candDocIndices[base+i])
+			if err != nil {
+				return err
+			}
+			if aliasedPos {
+				aliasCopies[i] = append(aliasCopies[i][:0], p...)
+				posLists[i] = aliasCopies[i]
+			} else {
+				posLists[i] = p
+			}
+		}
+		var matched bool
+		if maxSlop == 0 {
+			matched = matchTextV3ExactPhrase(posLists, exactIdx)
+		} else {
+			matched = matchTextV3SlopPhrase(posLists, maxSlop, exactIdx)
+		}
+		if matched {
+			if !onMatch(docID) {
+				return nil
+			}
+		}
+	}
+	return nil
+}

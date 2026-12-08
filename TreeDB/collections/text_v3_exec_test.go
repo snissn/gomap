@@ -1125,3 +1125,68 @@ func TestTextV3Exec_ZSTDParityAndParallelPhrase(t *testing.T) {
 		}
 	}
 }
+
+func TestTextV3BitsetNotCountParity(t *testing.T) {
+	corpus := buildTextV3SynthCorpus(t, 6, 150) // 900 docs spanning 15 uint64 bitset words
+
+	exprs := []struct {
+		name string
+		expr TextV3Expr
+	}{
+		{"term_not_term", TextV3Not(TextV3Term("error"), TextV3Term("timeout"))},
+		{"or2_not_term", TextV3Not(TextV3Or(TextV3Term("error"), TextV3Term("warning")), TextV3Term("timeout"))},
+		{"or4_not_term", TextV3Not(TextV3Or(TextV3Term("error"), TextV3Term("warning"), TextV3Term("retry"), TextV3Term("reset")), TextV3Term("connection"))},
+		{"term_not_or2", TextV3Not(TextV3Term("error"), TextV3Or(TextV3Term("timeout"), TextV3Term("critical")))},
+		{"matchall_not_term", TextV3Not(TextV3MatchAll(), TextV3Term("error"))},
+		{"matchall_not_or2", TextV3Not(TextV3MatchAll(), TextV3Or(TextV3Term("error"), TextV3Term("timeout")))},
+		{"matchall_not_missing", TextV3Not(TextV3MatchAll(), TextV3Term("nonexistent_xyz"))},
+		{"matchall_not_matchall", TextV3Not(TextV3MatchAll(), TextV3MatchAll())},
+		{"term_not_missing", TextV3Not(TextV3Term("error"), TextV3Term("nonexistent_xyz"))},
+		{"missing_not_term", TextV3Not(TextV3Term("nonexistent_xyz"), TextV3Term("error"))},
+		{"and_not_term", TextV3Not(TextV3And(TextV3Term("error"), TextV3Term("connection")), TextV3Term("timeout"))},
+		{"nested_not", TextV3Not(TextV3Not(TextV3Term("error"), TextV3Term("timeout")), TextV3Term("retry"))},
+		{"and2_dense", TextV3And(TextV3Term("error"), TextV3Term("timeout"))},
+		{"and4_dense", TextV3And(TextV3Term("error"), TextV3Term("timeout"), TextV3Term("connection"), TextV3Term("reset"))},
+		{"or2_direct", TextV3Or(TextV3Term("deadlock"), TextV3Term("overflow"))},
+		{"minmatch2_dense", TextV3MinMatch(2, TextV3Term("error"), TextV3Term("timeout"), TextV3Term("connection"), TextV3Term("warning"))},
+	}
+
+	optCases := []struct {
+		name string
+		opts TextV3ExecOptions
+	}{
+		{"unbounded", TextV3ExecOptions{}},
+		{"single_word_mid", TextV3ExecOptions{MinDoc: 10, MaxDoc: 50, HasMaxDoc: true}},
+		{"word_boundary_63_65", TextV3ExecOptions{MinDoc: 63, MaxDoc: 65, HasMaxDoc: true}},
+		{"exact_word_64_128", TextV3ExecOptions{MinDoc: 64, MaxDoc: 128, HasMaxDoc: true}},
+		{"multi_word_range", TextV3ExecOptions{MinDoc: 65, MaxDoc: 513, HasMaxDoc: true}},
+		{"min_only", TextV3ExecOptions{MinDoc: 400}},
+		{"max_only", TextV3ExecOptions{MaxDoc: 200, HasMaxDoc: true}},
+		{"max_past_end", TextV3ExecOptions{MinDoc: 700, MaxDoc: 2000, HasMaxDoc: true}},
+		{"empty_range", TextV3ExecOptions{MinDoc: 100, MaxDoc: 100, HasMaxDoc: true}},
+	}
+
+	for _, ec := range exprs {
+		for _, oc := range optCases {
+			got, err := corpus.reader.CountWithOptions(ec.expr, oc.opts)
+			if err != nil {
+				t.Fatalf("%s/%s: CountWithOptions error: %v", ec.name, oc.name, err)
+			}
+			// Cross-check against ForEach (which exercises streaming iterators) AND oracle.
+			var foreachCount uint64
+			if err := corpus.reader.ForEach(ec.expr, oc.opts, func(uint32) bool {
+				foreachCount++
+				return true
+			}); err != nil {
+				t.Fatalf("%s/%s: ForEach error: %v", ec.name, oc.name, err)
+			}
+			if got != foreachCount {
+				t.Fatalf("%s/%s: CountWithOptions=%d != ForEach=%d", ec.name, oc.name, got, foreachCount)
+			}
+			want := uint64(len(corpus.oracleMatches(ec.expr, oc.opts)))
+			if got != want {
+				t.Fatalf("%s/%s: CountWithOptions=%d != oracle=%d", ec.name, oc.name, got, want)
+			}
+		}
+	}
+}

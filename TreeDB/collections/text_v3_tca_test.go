@@ -487,8 +487,8 @@ func TestTextV3CoalescedLexiconScanReadAtCounts(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("scanLexiconBlockRange early stop: %v", err)
 	}
-	if blocksVisited != 5 || cra.reads.Load() != 1 {
-		t.Fatalf("early-stop blocksVisited=%d reads=%d want 5,1", blocksVisited, cra.reads.Load())
+	if blocksVisited != 5 || cra.reads.Load() < 1 || cra.reads.Load() > textV3LexiconScanMaxPrefetch {
+		t.Fatalf("early-stop blocksVisited=%d reads=%d want 5,[1..%d]", blocksVisited, cra.reads.Load(), textV3LexiconScanMaxPrefetch)
 	}
 
 	// 5. Full scan with 16 KiB chunk limit splits into multiple chunks (far fewer than 250 blocks).
@@ -1345,4 +1345,429 @@ func TestTextV3ParallelBatchReadsLatencyAndRace(t *testing.T) {
 			wg.Wait()
 		})
 	}
+}
+
+func TestTextV3FooterHotTermsZeroReadAt(t *testing.T) {
+	w := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:          TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		CompressPositions: true,
+		FooterMinDocFreq:  40,
+		FooterMaxHotTerms: 12,
+	})
+
+	const numDocs = 200
+	// 15 hot terms with DocFreq >= 40 (top 12 should be embedded in footer,
+	// bottom 3 evicted by FooterMaxHotTerms and still resolved via lexicon).
+	hotTerms := make([]string, 15)
+	hotDF := make([]uint32, 15)
+	for i := range hotTerms {
+		hotTerms[i] = fmt.Sprintf("hot_term_%02d", i)
+		hotDF[i] = uint32(40 + i*10) // 40, 50, ..., 180
+	}
+
+	// Add enough unique rare terms so the lexicon exceeds 64 KiB and is NOT
+	// cached in the initial tail read (cachedLexicon == nil).
+	for d := 0; d < numDocs; d++ {
+		var toks []TextToken
+		pos := 0
+		for i, term := range hotTerms {
+			if uint32(d) < hotDF[i] {
+				toks = append(toks, TextToken{Term: term, Position: pos})
+				pos++
+			}
+		}
+		for r := 0; r < 60; r++ {
+			toks = append(toks, TextToken{
+				Term:     fmt.Sprintf("rare_lexicon_padding_term_%04d_%02d", d, r),
+				Position: pos,
+			})
+			pos++
+		}
+		if err := w.AddTokens(uint32(d), toks); err != nil {
+			t.Fatalf("AddTokens(%d): %v", d, err)
+		}
+	}
+
+	data := buildTextV3Bytes(t, w)
+	cra := &countingReaderAt{data: data}
+	r, err := OpenTextV3Reader(cra, int64(len(data)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+	if r.cachedLexicon != nil {
+		t.Fatalf("expected cachedLexicon == nil for large lexicon (lexiconLen=%d)", r.lexiconLen)
+	}
+	if (r.flags & textV3FlagFooterHotTerms) == 0 {
+		t.Fatalf("expected textV3FlagFooterHotTerms flag to be set")
+	}
+	if len(r.hotTerms) != 12 {
+		t.Fatalf("len(hotTerms)=%d want 12", len(r.hotTerms))
+	}
+
+	// Top 12 hot terms (indices 3..14, DF 70..180) must resolve with 0 ReadAt calls.
+	cra.reads.Store(0)
+	topHot := hotTerms[3:]
+	for i, term := range topHot {
+		info, ok, err := r.LookupTerm(term)
+		if err != nil || !ok {
+			t.Fatalf("LookupTerm(%q) = (%v, %v), want found", term, ok, err)
+		}
+		if info.DocFreq != hotDF[i+3] {
+			t.Fatalf("LookupTerm(%q) DocFreq=%d want %d", term, info.DocFreq, hotDF[i+3])
+		}
+		cnt, err := r.Count(TextV3Term(term))
+		if err != nil || cnt != uint64(hotDF[i+3]) {
+			t.Fatalf("Count(%q) = (%d, %v) want %d", term, cnt, err, hotDF[i+3])
+		}
+	}
+	infos, found, err := r.LookupTermsBatch(topHot)
+	if err != nil {
+		t.Fatalf("LookupTermsBatch(topHot): %v", err)
+	}
+	for i, term := range topHot {
+		if !found[i] || infos[i].DocFreq != hotDF[i+3] {
+			t.Fatalf("LookupTermsBatch[%d](%q) found=%v df=%d want true,%d", i, term, found[i], infos[i].DocFreq, hotDF[i+3])
+		}
+	}
+	if got := cra.reads.Load(); got != 0 {
+		t.Fatalf("expected 0 ReadAt calls for footer hot terms, got %d", got)
+	}
+
+	// Evicted hot terms (indices 0..2) and rare terms must still resolve accurately via lexicon.
+	for i := 0; i < 3; i++ {
+		cra.reads.Store(0)
+		info, ok, err := r.LookupTerm(hotTerms[i])
+		if err != nil || !ok || info.DocFreq != hotDF[i] {
+			t.Fatalf("evicted hot term %q: ok=%v df=%d err=%v want true,%d,nil", hotTerms[i], ok, info.DocFreq, err, hotDF[i])
+		}
+		if cra.reads.Load() == 0 {
+			t.Fatalf("expected lexicon ReadAt for evicted term %q", hotTerms[i])
+		}
+	}
+
+	rareTerm := "rare_lexicon_padding_term_0123_45"
+	cra.reads.Store(0)
+	rareInfo, ok, err := r.LookupTerm(rareTerm)
+	if err != nil || !ok || rareInfo.DocFreq != 1 {
+		t.Fatalf("rare term %q: ok=%v df=%d err=%v want true,1,nil", rareTerm, ok, rareInfo.DocFreq, err)
+	}
+	if cra.reads.Load() == 0 {
+		t.Fatalf("expected lexicon ReadAt for rare term %q", rareTerm)
+	}
+
+	// Mixed LookupTermsBatch (hot + rare + missing).
+	mixInfos, mixFound, err := r.LookupTermsBatch([]string{topHot[0], rareTerm, "no_such_term_xyz", topHot[5]})
+	if err != nil {
+		t.Fatalf("LookupTermsBatch(mixed): %v", err)
+	}
+	if !mixFound[0] || mixInfos[0].DocFreq != hotDF[3] ||
+		!mixFound[1] || mixInfos[1].DocFreq != 1 ||
+		mixFound[2] ||
+		!mixFound[3] || mixInfos[3].DocFreq != hotDF[8] {
+		t.Fatalf("unexpected mixed LookupTermsBatch results: found=%v infos=%+v", mixFound, mixInfos)
+	}
+
+	// Threshold above max DocFreq: no hot terms embedded, opens and reads cleanly.
+	wNone := NewTextV3Writer(TextV3WriterOptions{FooterMinDocFreq: 999999})
+	if err := wNone.AddDocument(0, "alpha beta"); err != nil {
+		t.Fatalf("AddDocument: %v", err)
+	}
+	noneData := buildTextV3Bytes(t, wNone)
+	rNone, err := OpenTextV3Reader(bytes.NewReader(noneData), int64(len(noneData)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(none): %v", err)
+	}
+	if (rNone.flags & textV3FlagFooterHotTerms) != 0 {
+		t.Fatalf("expected textV3FlagFooterHotTerms clear when no term meets threshold")
+	}
+}
+
+type regionCountingReaderAt struct {
+	data     []byte
+	posStart uint64
+	posEnd   uint64
+	posReads atomic.Int64
+	allReads atomic.Int64
+}
+
+func (c *regionCountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.allReads.Add(1)
+	uoff := uint64(off)
+	uend := uoff + uint64(len(p))
+	if c.posEnd > c.posStart && uoff < c.posEnd && uend > c.posStart {
+		c.posReads.Add(1)
+	}
+	if off < 0 || off > int64(len(c.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestTextV3PosBlockSkipAndPostingsFirstPhrase(t *testing.T) {
+	for _, zstdPos := range []bool{false, true} {
+		t.Run(fmt.Sprintf("zstd=%v", zstdPos), func(t *testing.T) {
+			w := NewTextV3Writer(TextV3WriterOptions{
+				Analyzer:          TextAnalyzerSplitByNonAlpha,
+				StorePositions:    true,
+				CompressPositions: zstdPos,
+			})
+
+			const numDocs = 400 // 4 blocks (128, 128, 128, 16) with multiple 16-doc sub-blocks
+			oracleA := make([][]uint32, numDocs)
+			oracleB := make([][]uint32, numDocs)
+			var wantExact, wantSlop2 uint64
+
+			for d := 0; d < numDocs; d++ {
+				var toks []TextToken
+				// Varied multi-tf positions for hot_a and hot_b.
+				base := d % 7
+				aPos := []uint32{uint32(base), uint32(base + 5), uint32(base + 12 + (d % 3))}
+				var bPos []uint32
+				switch d % 5 {
+				case 0:
+					// Exact phrase: hot_a at base, hot_b at base+1
+					bPos = []uint32{uint32(base + 1), uint32(base + 20)}
+					wantExact++
+					wantSlop2++
+				case 1:
+					// Slop 2 phrase: hot_a at base+5, hot_b at base+8 (gap = 2)
+					bPos = []uint32{uint32(base + 8)}
+					wantSlop2++
+				default:
+					// Non-matching positions
+					bPos = []uint32{uint32(base + 30), uint32(base + 40)}
+				}
+				oracleA[d] = aPos
+				oracleB[d] = bPos
+				for _, p := range aPos {
+					toks = append(toks, TextToken{Term: "hot_a", Position: int(p)})
+				}
+				for _, p := range bPos {
+					toks = append(toks, TextToken{Term: "hot_b", Position: int(p)})
+				}
+				// Disjoint terms for 0-candidate postings-first phrase test.
+				if d%2 == 0 {
+					toks = append(toks, TextToken{Term: "disjoint_even", Position: 100})
+				} else {
+					toks = append(toks, TextToken{Term: "disjoint_odd", Position: 101})
+				}
+				if err := w.AddTokens(uint32(d), toks); err != nil {
+					t.Fatalf("AddTokens(%d): %v", d, err)
+				}
+			}
+
+			data := buildTextV3Bytes(t, w)
+			rc := &regionCountingReaderAt{data: data}
+			r, err := OpenTextV3Reader(rc, int64(len(data)))
+			if err != nil {
+				t.Fatalf("OpenTextV3Reader: %v", err)
+			}
+			if (r.flags & textV3FlagPosBlockSkip) == 0 {
+				t.Fatalf("expected textV3FlagPosBlockSkip flag set when StorePositions=true")
+			}
+			rc.posStart = r.positionsOff
+			rc.posEnd = r.positionsOff + r.positionsLen
+
+			// 1. Empty-intersection phrase must issue 0 position ReadAt calls on both
+			// direct and lazy-iterator paths.
+			rc.posReads.Store(0)
+			cnt, err := r.Count(TextV3Phrase([]string{"disjoint_even", "disjoint_odd"}, 0))
+			if err != nil || cnt != 0 {
+				t.Fatalf("Count(disjoint phrase) = (%d, %v) want 0, nil", cnt, err)
+			}
+			if got := rc.posReads.Load(); got != 0 {
+				t.Fatalf("expected 0 position ReadAt calls for empty-intersection direct phrase, got %d", got)
+			}
+
+			rc.posReads.Store(0)
+			cnt, err = r.CountWithOptions(TextV3Phrase([]string{"disjoint_even", "disjoint_odd"}, 2), TextV3ExecOptions{MinDoc: 1})
+			if err != nil || cnt != 0 {
+				t.Fatalf("CountWithOptions(disjoint phrase) = (%d, %v) want 0, nil", cnt, err)
+			}
+			if got := rc.posReads.Load(); got != 0 {
+				t.Fatalf("expected 0 position ReadAt calls for empty-intersection lazy phrase iter, got %d", got)
+			}
+
+			rc.posReads.Store(0)
+			cnt, err = r.Count(TextV3And(TextV3Term("hot_a"), TextV3Phrase([]string{"disjoint_even", "disjoint_odd"}, 0)))
+			if err != nil || cnt != 0 {
+				t.Fatalf("Count(AND disjoint phrase) = (%d, %v) want 0, nil", cnt, err)
+			}
+			if got := rc.posReads.Load(); got != 0 {
+				t.Fatalf("expected 0 position ReadAt calls for AND(term, empty phrase), got %d", got)
+			}
+
+			// 2. Multi-block and sub-block SeekDoc parity with brute-force oracle.
+			infoA, ok, err := r.LookupTerm("hot_a")
+			if err != nil || !ok {
+				t.Fatalf("LookupTerm(hot_a): ok=%v err=%v", ok, err)
+			}
+			posIt, err := r.ReadPositions(infoA)
+			if err != nil {
+				t.Fatalf("ReadPositions(hot_a): %v", err)
+			}
+			probeOrder := []int{
+				0, 15, 16, 17, 31, 32, 47, 48, 63, 64, 111, 112, 127,
+				128, 129, 143, 144, 255, 256, 383, 384, 399,
+				// Backward & intra-sub-block jumps
+				399, 384, 200, 199, 127, 17, 16, 15, 1, 0,
+				// Sequential across sub-block boundary
+				14, 15, 16, 17, 31, 32, 33,
+			}
+			for _, docIdx := range probeOrder {
+				got, err := posIt.SeekDoc(docIdx)
+				if err != nil {
+					t.Fatalf("SeekDoc(%d): %v", docIdx, err)
+				}
+				if !slices.Equal(got, oracleA[docIdx]) {
+					t.Fatalf("SeekDoc(%d)=%v want %v", docIdx, got, oracleA[docIdx])
+				}
+			}
+			// Full sequential scan parity.
+			posIt.Reset()
+			for d := 0; d < numDocs; d++ {
+				got, ok := posIt.NextPositions()
+				if !ok {
+					t.Fatalf("NextPositions(%d) stopped early: err=%v", d, posIt.Err())
+				}
+				if !slices.Equal(got, oracleA[d]) {
+					t.Fatalf("NextPositions(%d)=%v want %v", d, got, oracleA[d])
+				}
+			}
+
+			// 3. Phrase query parity (slop=0 and slop=2).
+			gotExact, err := r.Count(TextV3Phrase([]string{"hot_a", "hot_b"}, 0))
+			if err != nil || gotExact != wantExact {
+				t.Fatalf("Count(exact phrase)=%d err=%v want %d", gotExact, err, wantExact)
+			}
+			gotSlop2, err := r.Count(TextV3Phrase([]string{"hot_a", "hot_b"}, 2))
+			if err != nil || gotSlop2 != wantSlop2 {
+				t.Fatalf("Count(slop2 phrase)=%d err=%v want %d", gotSlop2, err, wantSlop2)
+			}
+		})
+	}
+
+	// 4. Fail-closed: textV3FlagPosBlockSkip without textV3FlagHasPositions must fail.
+	wNoPos := NewTextV3Writer(TextV3WriterOptions{StorePositions: false})
+	if err := wNoPos.AddDocument(0, "alpha beta"); err != nil {
+		t.Fatalf("AddDocument: %v", err)
+	}
+	noPosBytes := buildTextV3Bytes(t, wNoPos)
+	footerOff := binary.LittleEndian.Uint64(noPosBytes[len(noPosBytes)-textV3TrailerSize:])
+	footerLen := uint64(binary.LittleEndian.Uint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+8:]))
+	binary.LittleEndian.PutUint32(noPosBytes[8:12], textV3FlagPosBlockSkip)
+	binary.LittleEndian.PutUint32(noPosBytes[footerOff+4:footerOff+8], textV3FlagPosBlockSkip)
+	newFooterCRC := crc32.Checksum(noPosBytes[footerOff:footerOff+footerLen], textV3CRC32)
+	binary.LittleEndian.PutUint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+12:], newFooterCRC)
+	var crcIn [20]byte
+	copy(crcIn[0:16], noPosBytes[len(noPosBytes)-textV3TrailerSize:len(noPosBytes)-textV3TrailerSize+16])
+	copy(crcIn[16:20], noPosBytes[len(noPosBytes)-4:])
+	binary.LittleEndian.PutUint32(noPosBytes[len(noPosBytes)-textV3TrailerSize+16:], crc32.Checksum(crcIn[:], textV3CRC32))
+	if _, err := OpenTextV3Reader(bytes.NewReader(noPosBytes), int64(len(noPosBytes))); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("expected ErrTextV3Corrupt for posBlockSkip without hasPositions, got %v", err)
+	}
+}
+
+func TestTextV3ParallelScanLexiconAll(t *testing.T) {
+	w := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:        TextAnalyzerSplitByNonAlpha,
+		StorePositions:  false,
+		CompressLexicon: false,
+	})
+
+	const numTerms = 12000
+	wantTerms := make([]string, numTerms)
+	toks := make([]TextToken, numTerms)
+	for i := 0; i < numTerms; i++ {
+		term := fmt.Sprintf("lex_parallel_scan_term_%06d", i)
+		wantTerms[i] = term
+		toks[i] = TextToken{Term: term, Position: i}
+	}
+	if err := w.AddTokens(0, toks); err != nil {
+		t.Fatalf("AddTokens: %v", err)
+	}
+	data := buildTextV3Bytes(t, w)
+
+	dra := &delayedReaderAt{ra: bytes.NewReader(data), delay: 2 * time.Millisecond}
+	r, err := OpenTextV3Reader(dra, int64(len(data)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+	if r.cachedLexicon != nil {
+		t.Fatalf("expected cachedLexicon == nil (lexiconLen=%d)", r.lexiconLen)
+	}
+
+	// 1. Force multi-chunk parallel scan via 32 KiB chunk limit (~8+ chunks) and
+	// verify concurrent prefetching + exact ascending order.
+	dra.reads.Store(0)
+	dra.maxInFlight.Store(0)
+	var gotTerms []string
+	err = r.scanLexiconBlockRange(0, len(r.lexBlocks), 32<<10, func(b int, blockBytes []byte) (bool, error) {
+		return true, r.decodeLexiconBlock(blockBytes, r.lexBlocks[b].termCount, func(info TextV3TermInfo) (bool, error) {
+			gotTerms = append(gotTerms, info.Term)
+			return true, nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("scanLexiconBlockRange: %v", err)
+	}
+	if !slices.Equal(gotTerms, wantTerms) {
+		t.Fatalf("scanLexiconBlockRange got %d terms, want %d (exact ascending order mismatch)", len(gotTerms), len(wantTerms))
+	}
+	if dra.maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent chunk prefetching (maxInFlight >= 2), got %d (reads=%d)", dra.maxInFlight.Load(), dra.reads.Load())
+	}
+
+	// 2. Early-stop cancellation must stop cleanly with exact prefix of terms.
+	var stoppedTerms []string
+	const stopAfter = 500
+	err = r.scanLexiconBlockRange(0, len(r.lexBlocks), 32<<10, func(b int, blockBytes []byte) (bool, error) {
+		stop := false
+		decErr := r.decodeLexiconBlock(blockBytes, r.lexBlocks[b].termCount, func(info TextV3TermInfo) (bool, error) {
+			stoppedTerms = append(stoppedTerms, info.Term)
+			if len(stoppedTerms) >= stopAfter {
+				stop = true
+				return false, nil
+			}
+			return true, nil
+		})
+		return !stop, decErr
+	})
+	if err != nil {
+		t.Fatalf("scanLexiconBlockRange(early stop): %v", err)
+	}
+	if !slices.Equal(stoppedTerms, wantTerms[:stopAfter]) {
+		t.Fatalf("early stop got %d terms, want exact first %d terms", len(stoppedTerms), stopAfter)
+	}
+
+	// 3. Concurrent ScanLexiconAll callers under -race.
+	rFast, err := OpenTextV3Reader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(fast): %v", err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var count int
+			if err := rFast.ScanLexiconAll(func(TextV3TermInfo) (bool, error) {
+				count++
+				return true, nil
+			}); err != nil {
+				t.Errorf("ScanLexiconAll: %v", err)
+				return
+			}
+			if count != numTerms {
+				t.Errorf("ScanLexiconAll count=%d want %d", count, numTerms)
+			}
+		}()
+	}
+	wg.Wait()
 }

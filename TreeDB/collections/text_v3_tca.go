@@ -17,25 +17,30 @@ import (
 )
 
 const (
-	textV3FormatVersion         uint32 = 1
-	textV3FlagHasPositions      uint32 = 1 << 0
-	textV3FlagZSTDLexicon       uint32 = 1 << 1
-	textV3FlagZSTDPositions     uint32 = 1 << 2
-	textV3FlagMask              uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions
-	textV3HeaderSize                   = 16
-	textV3TrailerSize                  = 24
-	textV3LexiconBlockSize             = 64
-	textV3LexiconBlockSizeZSTD         = 256
-	textV3PostingBlockMetaSize         = 9
-	textV3InitialTailReadBytes         = 64 << 10
-	textV3LexiconScanChunkBytes        = 4 << 20
-	textV3PostingsBatchMaxGap   uint64 = 64 << 10
-	textV3PostingsBatchMaxChunk uint64 = 4 << 20
-	textV3PositionsZSTDMinBytes        = 128
-	textV3PosCodecRaw           byte   = 0
-	textV3PosCodecZSTD          byte   = 1
-	textV3MaxParallelReads             = 8
-	textV3ZSTDMaxDecodeBytes           = 256 << 20
+	textV3FormatVersion            uint32 = 1
+	textV3FlagHasPositions         uint32 = 1 << 0
+	textV3FlagZSTDLexicon          uint32 = 1 << 1
+	textV3FlagZSTDPositions        uint32 = 1 << 2
+	textV3FlagFooterHotTerms       uint32 = 1 << 3
+	textV3FlagPosBlockSkip         uint32 = 1 << 4
+	textV3FlagMask                 uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip
+	textV3HeaderSize                      = 16
+	textV3TrailerSize                     = 24
+	textV3LexiconBlockSize                = 64
+	textV3LexiconBlockSizeZSTD            = 256
+	textV3PostingBlockMetaSize            = 9
+	textV3InitialTailReadBytes            = 64 << 10
+	textV3LexiconScanChunkBytes           = 8 << 20
+	textV3LexiconScanMaxPrefetch          = 4
+	textV3PosSubBlockSize                 = 16
+	textV3DefaultFooterMaxHotTerms        = 16384
+	textV3PostingsBatchMaxGap      uint64 = 64 << 10
+	textV3PostingsBatchMaxChunk    uint64 = 4 << 20
+	textV3PositionsZSTDMinBytes           = 128
+	textV3PosCodecRaw              byte   = 0
+	textV3PosCodecZSTD             byte   = 1
+	textV3MaxParallelReads                = 8
+	textV3ZSTDMaxDecodeBytes              = 256 << 20
 )
 
 var (
@@ -172,6 +177,15 @@ type TextV3WriterOptions struct {
 	// (1..65535). When 0, defaults to 256 if CompressLexicon is true, or 64
 	// otherwise.
 	LexiconBlockTerms int
+	// FooterMinDocFreq embeds a ZSTD-compressed hot-term lexicon table inside
+	// the T3IX footer for terms with DocFreq >= FooterMinDocFreq (sets header
+	// flag textV3FlagFooterHotTerms when at least one term qualifies). When 0
+	// (default), no hot-term table is embedded.
+	FooterMinDocFreq uint32
+	// FooterMaxHotTerms caps the number of terms embedded in the footer hot-term
+	// table when FooterMinDocFreq > 0 (keeping the highest-DocFreq terms first).
+	// When 0, defaults to 16384.
+	FooterMaxHotTerms int
 }
 
 type textV3TermBuilder struct {
@@ -359,12 +373,25 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if w.opts.LexiconBlockTerms < 0 || w.opts.LexiconBlockTerms > 65535 {
 		return 0, fmt.Errorf("collections: invalid LexiconBlockTerms %d (must be 0..65535)", w.opts.LexiconBlockTerms)
 	}
+	if w.opts.FooterMaxHotTerms < 0 {
+		return 0, fmt.Errorf("collections: invalid FooterMaxHotTerms %d (must be >= 0)", w.opts.FooterMaxHotTerms)
+	}
 	lexBlockSize := w.opts.LexiconBlockTerms
 	if lexBlockSize == 0 {
 		if w.opts.CompressLexicon {
 			lexBlockSize = textV3LexiconBlockSizeZSTD
 		} else {
 			lexBlockSize = textV3LexiconBlockSize
+		}
+	}
+
+	hasHotTerms := false
+	if w.opts.FooterMinDocFreq > 0 {
+		for _, tb := range w.terms {
+			if uint32(len(tb.docIDs)) >= w.opts.FooterMinDocFreq {
+				hasHotTerms = true
+				break
+			}
 		}
 	}
 
@@ -379,13 +406,16 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	// 1. Header (16 bytes)
 	var flags uint32
 	if w.opts.StorePositions {
-		flags |= textV3FlagHasPositions
+		flags |= textV3FlagHasPositions | textV3FlagPosBlockSkip
 		if w.opts.CompressPositions {
 			flags |= textV3FlagZSTDPositions
 		}
 	}
 	if w.opts.CompressLexicon {
 		flags |= textV3FlagZSTDLexicon
+	}
+	if hasHotTerms {
+		flags |= textV3FlagFooterHotTerms
 	}
 	var hdr [textV3HeaderSize]byte
 	copy(hdr[0:4], textV3Magic[:])
@@ -490,8 +520,24 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 				if end > docCount {
 					end = docCount
 				}
+				blockDocs := end - start
+				numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
+				subHeaderBytes := (numSub - 1) * 4
+
 				before := len(blockBuf)
+				for s := 0; s < subHeaderBytes; s++ {
+					blockBuf = append(blockBuf, 0)
+				}
+				dataStart := len(blockBuf)
 				for d := start; d < end; d++ {
+					dInBlock := d - start
+					if dInBlock > 0 && dInBlock%textV3PosSubBlockSize == 0 {
+						subIdx := dInBlock/textV3PosSubBlockSize - 1
+						binary.LittleEndian.PutUint32(
+							blockBuf[before+subIdx*4:before+(subIdx+1)*4],
+							uint32(len(blockBuf)-dataStart),
+						)
+					}
 					tf := int(tb.posCounts[d])
 					blockBuf = binary.AppendUvarint(blockBuf, uint64(tf))
 					var prevPos uint32
@@ -628,6 +674,65 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		footerBuf = binary.AppendUvarint(footerBuf, uint64(lm.blockLen))
 		footerBuf = binary.AppendUvarint(footerBuf, uint64(lm.termCount))
 	}
+	if hasHotTerms {
+		hot := make([]TextV3TermInfo, 0)
+		for _, info := range termInfos {
+			if info.DocFreq >= w.opts.FooterMinDocFreq {
+				hot = append(hot, info)
+			}
+		}
+		maxHot := w.opts.FooterMaxHotTerms
+		if maxHot == 0 {
+			maxHot = textV3DefaultFooterMaxHotTerms
+		}
+		if len(hot) > maxHot {
+			sort.Slice(hot, func(i, j int) bool {
+				if hot[i].DocFreq != hot[j].DocFreq {
+					return hot[i].DocFreq > hot[j].DocFreq
+				}
+				return hot[i].Term < hot[j].Term
+			})
+			hot = hot[:maxHot]
+			sort.Slice(hot, func(i, j int) bool {
+				return hot[i].Term < hot[j].Term
+			})
+		}
+
+		var hotBuf []byte
+		hotBuf = binary.LittleEndian.AppendUint32(hotBuf, uint32(len(hot)))
+		var prevTerm string
+		for j, info := range hot {
+			shared := 0
+			if j > 0 {
+				shared = commonPrefixLen(prevTerm, info.Term)
+			}
+			suffix := info.Term[shared:]
+			hotBuf = binary.AppendUvarint(hotBuf, uint64(shared))
+			hotBuf = binary.AppendUvarint(hotBuf, uint64(len(suffix)))
+			hotBuf = append(hotBuf, suffix...)
+			hotBuf = binary.AppendUvarint(hotBuf, uint64(info.DocFreq))
+			hotBuf = binary.AppendUvarint(hotBuf, info.PostingsOff)
+			hotBuf = binary.AppendUvarint(hotBuf, uint64(info.PostingsLen))
+			if w.opts.StorePositions {
+				hotBuf = binary.AppendUvarint(hotBuf, info.PositionsOff)
+				hotBuf = binary.AppendUvarint(hotBuf, uint64(info.PositionsLen))
+			}
+			prevTerm = info.Term
+		}
+		if len(hotBuf) > textV3ZSTDMaxDecodeBytes {
+			return int64(written), fmt.Errorf("collections: footer hot-term table uncompressed size %d exceeds ZSTD decode cap %d", len(hotBuf), textV3ZSTDMaxDecodeBytes)
+		}
+		var err error
+		compBuf, err = textV3ZSTDCompress(compBuf[:0], hotBuf)
+		if err != nil {
+			return int64(written), fmt.Errorf("collections: zstd compress footer hot-term table: %w", err)
+		}
+		if uint64(len(compBuf)) > uint64(^uint32(0)) {
+			return int64(written), errors.New("collections: footer hot-term table exceeds 4GiB")
+		}
+		footerBuf = binary.LittleEndian.AppendUint32(footerBuf, uint32(len(compBuf)))
+		footerBuf = append(footerBuf, compBuf...)
+	}
 	if uint64(len(footerBuf)) > uint64(^uint32(0)) {
 		return int64(written), errors.New("collections: text-v3 footer exceeds 4GiB")
 	}
@@ -687,6 +792,9 @@ type TextV3Reader struct {
 	lexiconLen   uint64
 	lexBlockSize uint32
 	lexBlocks    []textV3LexBlockMeta
+	// hotTerms holds the optional ZSTD-compressed hot-term lexicon table decoded
+	// once from the footer at OpenTextV3Reader for 0-ReadAt lookups.
+	hotTerms map[string]TextV3TermInfo
 	// cachedLexicon is populated when the entire lexicon section fit inside the
 	// initial tail read buffer, enabling 0-Range-GET LookupTerm calls.
 	cachedLexicon []byte
@@ -810,6 +918,9 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagZSTDPositions) != 0 {
 		return nil, fmt.Errorf("%w: zstd positions flag set without positions flag", ErrTextV3Corrupt)
 	}
+	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagPosBlockSkip) != 0 {
+		return nil, fmt.Errorf("%w: pos block skip flag set without positions flag", ErrTextV3Corrupt)
+	}
 	if lexiconOff != positionsOff+positionsLen || lexiconLen > footerOff-lexiconOff || lexiconOff+lexiconLen != footerOff {
 		return nil, fmt.Errorf("%w: invalid lexicon section bounds", ErrTextV3Corrupt)
 	}
@@ -866,6 +977,111 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 			termCount: uint16(tCount),
 		}
 	}
+	var hotTerms map[string]TextV3TermInfo
+	if (fFlags & textV3FlagFooterHotTerms) != 0 {
+		if len(footerBuf)-off < 4 {
+			return nil, fmt.Errorf("%w: truncated footer hot-term length", ErrTextV3Corrupt)
+		}
+		hotCompLen := binary.LittleEndian.Uint32(footerBuf[off : off+4])
+		off += 4
+		if uint64(hotCompLen) > uint64(len(footerBuf)-off) {
+			return nil, fmt.Errorf("%w: truncated footer hot-term payload", ErrTextV3Corrupt)
+		}
+		hotRaw, err := textV3ZSTDDecompress(nil, footerBuf[off:off+int(hotCompLen)])
+		if err != nil {
+			return nil, fmt.Errorf("%w: decompress footer hot-term table: %v", ErrTextV3Corrupt, err)
+		}
+		off += int(hotCompLen)
+
+		if len(hotRaw) < 4 {
+			return nil, fmt.Errorf("%w: truncated footer hot-term count", ErrTextV3Corrupt)
+		}
+		hotCount := binary.LittleEndian.Uint32(hotRaw[0:4])
+		if hotCount > termCount {
+			return nil, fmt.Errorf("%w: footer hot-term count %d > termCount %d", ErrTextV3Corrupt, hotCount, termCount)
+		}
+		hotTerms = make(map[string]TextV3TermInfo, hotCount)
+		hOff := 4
+		hasPos := (fFlags & textV3FlagHasPositions) != 0
+		var termBuf []byte
+		var prevTerm string
+		for i := uint32(0); i < hotCount; i++ {
+			shared, n := binary.Uvarint(hotRaw[hOff:])
+			if n <= 0 || shared > uint64(len(termBuf)) {
+				return nil, fmt.Errorf("%w: corrupt footer hot-term shared prefix len", ErrTextV3Corrupt)
+			}
+			hOff += n
+			suffixLen, n := binary.Uvarint(hotRaw[hOff:])
+			if n <= 0 || suffixLen > uint64(len(hotRaw)-hOff-n) {
+				return nil, fmt.Errorf("%w: corrupt footer hot-term suffix len", ErrTextV3Corrupt)
+			}
+			hOff += n
+			termBuf = append(termBuf[:int(shared)], hotRaw[hOff:hOff+int(suffixLen)]...)
+			hOff += int(suffixLen)
+
+			docFreq, n := binary.Uvarint(hotRaw[hOff:])
+			if n <= 0 || docFreq == 0 || docFreq > uint64(^uint32(0)) {
+				return nil, fmt.Errorf("%w: corrupt footer hot-term docFreq", ErrTextV3Corrupt)
+			}
+			hOff += n
+			postOff, n := binary.Uvarint(hotRaw[hOff:])
+			if n <= 0 {
+				return nil, fmt.Errorf("%w: corrupt footer hot-term postingsOff", ErrTextV3Corrupt)
+			}
+			hOff += n
+			postLen, n := binary.Uvarint(hotRaw[hOff:])
+			if n <= 0 || postLen > uint64(^uint32(0)) {
+				return nil, fmt.Errorf("%w: corrupt footer hot-term postingsLen", ErrTextV3Corrupt)
+			}
+			hOff += n
+
+			var posOff, posLen uint64
+			if hasPos {
+				posOff, n = binary.Uvarint(hotRaw[hOff:])
+				if n <= 0 {
+					return nil, fmt.Errorf("%w: corrupt footer hot-term positionsOff", ErrTextV3Corrupt)
+				}
+				hOff += n
+				posLen, n = binary.Uvarint(hotRaw[hOff:])
+				if n <= 0 || posLen > uint64(^uint32(0)) {
+					return nil, fmt.Errorf("%w: corrupt footer hot-term positionsLen", ErrTextV3Corrupt)
+				}
+				hOff += n
+			}
+
+			term := string(termBuf)
+			if i > 0 && term <= prevTerm {
+				return nil, fmt.Errorf("%w: unsorted terms in footer hot-term table", ErrTextV3Corrupt)
+			}
+			prevTerm = term
+
+			info := TextV3TermInfo{
+				Term:         term,
+				DocFreq:      uint32(docFreq),
+				PostingsOff:  postOff,
+				PostingsLen:  uint32(postLen),
+				PositionsOff: posOff,
+				PositionsLen: uint32(posLen),
+			}
+			if info.PostingsOff < postingsOff ||
+				info.PostingsOff > postingsOff+postingsLen ||
+				uint64(info.PostingsLen) > (postingsOff+postingsLen)-info.PostingsOff {
+				return nil, fmt.Errorf("%w: footer hot-term %q postings out of bounds", ErrTextV3Corrupt, info.Term)
+			}
+			if hasPos {
+				if info.PositionsOff < positionsOff ||
+					info.PositionsOff > positionsOff+positionsLen ||
+					uint64(info.PositionsLen) > (positionsOff+positionsLen)-info.PositionsOff {
+					return nil, fmt.Errorf("%w: footer hot-term %q positions out of bounds", ErrTextV3Corrupt, info.Term)
+				}
+			}
+			hotTerms[term] = info
+		}
+		if hOff != len(hotRaw) {
+			return nil, fmt.Errorf("%w: trailing bytes in footer hot-term table", ErrTextV3Corrupt)
+		}
+	}
+
 	if off != len(footerBuf) {
 		return nil, fmt.Errorf("%w: trailing bytes in footer", ErrTextV3Corrupt)
 	}
@@ -894,6 +1110,7 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 		lexiconLen:    lexiconLen,
 		lexBlockSize:  lexBlockSize,
 		lexBlocks:     lexBlocks,
+		hotTerms:      hotTerms,
 		cachedLexicon: cachedLex,
 	}, nil
 }
@@ -930,12 +1147,21 @@ func (r *TextV3Reader) hasZSTDPositions() bool {
 	return r != nil && (r.flags&textV3FlagZSTDPositions) != 0
 }
 
+func (r *TextV3Reader) hasPosBlockSkip() bool {
+	return r != nil && (r.flags&textV3FlagPosBlockSkip) != 0
+}
+
 // LookupTerm looks up exact term metadata in the block-indexed front-coded lexicon.
-// Performs 0 Range GETs if the lexicon fit in the footer tail read, or at most
-// 1 Range GET otherwise.
+// Performs 0 Range GETs if the term is in the footer hot-term table or the lexicon
+// fit in the footer tail read, or at most 1 Range GET otherwise.
 func (r *TextV3Reader) LookupTerm(term string) (TextV3TermInfo, bool, error) {
 	if r == nil || len(r.lexBlocks) == 0 {
 		return TextV3TermInfo{}, false, nil
+	}
+	if r.hotTerms != nil {
+		if info, ok := r.hotTerms[term]; ok {
+			return info, true, nil
+		}
 	}
 	// Find the last block with firstTerm <= term.
 	idx := sort.Search(len(r.lexBlocks), func(i int) bool {
@@ -1005,6 +1231,13 @@ func (r *TextV3Reader) LookupTermsBatch(terms []string) ([]TextV3TermInfo, []boo
 	for i, term := range terms {
 		if term == "" {
 			continue
+		}
+		if r.hotTerms != nil {
+			if info, ok := r.hotTerms[term]; ok {
+				infos[i] = info
+				found[i] = true
+				continue
+			}
 		}
 		idx := sort.Search(len(r.lexBlocks), func(j int) bool {
 			return r.lexBlocks[j].firstTerm > term
@@ -1145,8 +1378,9 @@ func (r *TextV3Reader) LookupTermsBatch(terms []string) ([]TextV3TermInfo, []boo
 }
 
 // ScanLexiconPrefix invokes fn in sorted order for every term starting with prefix.
-// Contiguous matching lexicon blocks are fetched in coalesced chunks (up to 4 MiB
-// per ReadAt) rather than one ReadAt per lexicon block.
+// Contiguous matching lexicon blocks are fetched in coalesced chunks (up to 8 MiB
+// per ReadAt, prefetching up to 4 chunks concurrently when spanning multiple
+// chunks) rather than one ReadAt per lexicon block.
 func (r *TextV3Reader) ScanLexiconPrefix(prefix string, fn func(TextV3TermInfo) (bool, error)) error {
 	if r == nil || fn == nil {
 		return nil
@@ -1205,8 +1439,9 @@ func (r *TextV3Reader) ScanLexiconPrefix(prefix string, fn func(TextV3TermInfo) 
 }
 
 // ScanLexiconAll invokes fn in sorted order for every term in the lexicon.
-// Contiguous lexicon blocks are fetched in coalesced chunks (up to 4 MiB per
-// ReadAt) rather than one ReadAt per lexicon block.
+// Contiguous lexicon blocks are fetched in coalesced chunks (up to 8 MiB per
+// ReadAt, prefetching up to 4 chunks concurrently when spanning multiple chunks)
+// rather than one ReadAt per lexicon block.
 func (r *TextV3Reader) ScanLexiconAll(fn func(TextV3TermInfo) (bool, error)) error {
 	if r == nil || fn == nil || len(r.lexBlocks) == 0 {
 		return nil
@@ -1249,7 +1484,13 @@ func (r *TextV3Reader) scanLexiconBlockRange(startBlock, endBlock int, chunkLimi
 		return nil
 	}
 
-	var chunkBuf []byte
+	type lexScanChunk struct {
+		startBlock int
+		endBlock   int
+		startOff   uint64
+		endOff     uint64
+	}
+	chunks := make([]lexScanChunk, 0, 4)
 	for b := startBlock; b < endBlock; {
 		batchStartOff := r.lexBlocks[b].blockOff
 		batchEndOff := batchStartOff + uint64(r.lexBlocks[b].blockLen)
@@ -1266,20 +1507,26 @@ func (r *TextV3Reader) scanLexiconBlockRange(startBlock, endBlock int, chunkLimi
 			batchEndOff = nextEndOff
 			batchEnd++
 		}
-
-		spanLen := int(batchEndOff - batchStartOff)
-		if cap(chunkBuf) < spanLen {
-			chunkBuf = make([]byte, spanLen)
-		} else {
-			chunkBuf = chunkBuf[:spanLen]
+		chunks = append(chunks, lexScanChunk{
+			startBlock: b,
+			endBlock:   batchEnd,
+			startOff:   batchStartOff,
+			endOff:     batchEndOff,
+		})
+		b = batchEnd
+	}
+	if len(chunks) == 0 {
+		return nil
+	}
+	if len(chunks) == 1 {
+		c := chunks[0]
+		chunkBuf := make([]byte, c.endOff-c.startOff)
+		if err := readFullAt(r.ra, chunkBuf, int64(r.lexiconOff+c.startOff)); err != nil {
+			return fmt.Errorf("%w: read lexicon blocks [%d,%d): %v", ErrTextV3Corrupt, c.startBlock, c.endBlock, err)
 		}
-		if err := readFullAt(r.ra, chunkBuf, int64(r.lexiconOff+batchStartOff)); err != nil {
-			return fmt.Errorf("%w: read lexicon blocks [%d,%d): %v", ErrTextV3Corrupt, b, batchEnd, err)
-		}
-
-		for k := b; k < batchEnd; k++ {
+		for k := c.startBlock; k < c.endBlock; k++ {
 			lm := r.lexBlocks[k]
-			rel := int(lm.blockOff - batchStartOff)
+			rel := int(lm.blockOff - c.startOff)
 			cont, err := onBlock(k, chunkBuf[rel:rel+int(lm.blockLen)])
 			if err != nil {
 				return err
@@ -1288,7 +1535,73 @@ func (r *TextV3Reader) scanLexiconBlockRange(startBlock, endBlock int, chunkLimi
 				return nil
 			}
 		}
-		b = batchEnd
+		return nil
+	}
+
+	// Prefetch up to textV3LexiconScanMaxPrefetch chunks concurrently while
+	// delivering blocks to onBlock in exact ascending order with clean early-stop
+	// cancellation.
+	type chunkResult struct {
+		buf []byte
+		err error
+	}
+	results := make([]chan chunkResult, len(chunks))
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	launch := func(idx int) {
+		ch := make(chan chunkResult, 1)
+		results[idx] = ch
+		wg.Add(1)
+		go func(c lexScanChunk) {
+			defer wg.Done()
+			if stop.Load() {
+				ch <- chunkResult{}
+				return
+			}
+			buf := make([]byte, c.endOff-c.startOff)
+			err := readFullAt(r.ra, buf, int64(r.lexiconOff+c.startOff))
+			if err != nil {
+				err = fmt.Errorf("%w: read lexicon blocks [%d,%d): %v", ErrTextV3Corrupt, c.startBlock, c.endBlock, err)
+			}
+			ch <- chunkResult{buf: buf, err: err}
+		}(chunks[idx])
+	}
+
+	prefetch := textV3LexiconScanMaxPrefetch
+	if prefetch > len(chunks) {
+		prefetch = len(chunks)
+	}
+	nextLaunch := 0
+	for nextLaunch < prefetch {
+		launch(nextLaunch)
+		nextLaunch++
+	}
+	defer func() {
+		stop.Store(true)
+		wg.Wait()
+	}()
+
+	for ci, c := range chunks {
+		res := <-results[ci]
+		results[ci] = nil
+		if res.err != nil {
+			return res.err
+		}
+		if nextLaunch < len(chunks) && !stop.Load() {
+			launch(nextLaunch)
+			nextLaunch++
+		}
+		for k := c.startBlock; k < c.endBlock; k++ {
+			lm := r.lexBlocks[k]
+			rel := int(lm.blockOff - c.startOff)
+			cont, err := onBlock(k, res.buf[rel:rel+int(lm.blockLen)])
+			if err != nil {
+				return err
+			}
+			if !cont {
+				return nil
+			}
+		}
 	}
 	return nil
 }
@@ -1850,6 +2163,67 @@ func (it *TextV3PostingIter) Reset() {
 	it.err = nil
 }
 
+// setBitset decodes all posting blocks directly into words in a tight loop
+// without per-document iterator state updates or interface dispatch.
+func (it *TextV3PostingIter) setBitset(words []uint64) error {
+	if it == nil {
+		return nil
+	}
+	dataOff := it.dataStartOff
+	var decoded [textV3BlockSize]uint32
+	var prevMaxDoc uint32
+	for b := 0; b < it.numBlocks; b++ {
+		maxDoc, count, byteLen := it.blockMeta(b)
+		payload := it.raw[dataOff : dataOff+byteLen]
+		if err := decodeTextV3DocBlock(payload, count, prevMaxDoc, b == 0, &decoded); err != nil {
+			return err
+		}
+		if decoded[count-1] != maxDoc {
+			return fmt.Errorf("%w: decoded block maxDoc %d != header maxDoc %d", ErrTextV3Corrupt, decoded[count-1], maxDoc)
+		}
+		for _, doc := range decoded[:count] {
+			words[doc>>6] |= uint64(1) << (doc & 63)
+		}
+		dataOff += byteLen
+		prevMaxDoc = maxDoc
+	}
+	return nil
+}
+
+// addMinMatch2Bitsets updates bit-sliced occurrence bitsets (seen1, seen2) for
+// all docIDs in this posting list: bits already set in seen1 are promoted to
+// seen2, and all docIDs are recorded in seen1.
+func (it *TextV3PostingIter) addMinMatch2Bitsets(seen1, seen2 []uint64) error {
+	if it == nil {
+		return nil
+	}
+	dataOff := it.dataStartOff
+	var decoded [textV3BlockSize]uint32
+	var prevMaxDoc uint32
+	for b := 0; b < it.numBlocks; b++ {
+		maxDoc, count, byteLen := it.blockMeta(b)
+		payload := it.raw[dataOff : dataOff+byteLen]
+		if err := decodeTextV3DocBlock(payload, count, prevMaxDoc, b == 0, &decoded); err != nil {
+			return err
+		}
+		if decoded[count-1] != maxDoc {
+			return fmt.Errorf("%w: decoded block maxDoc %d != header maxDoc %d", ErrTextV3Corrupt, decoded[count-1], maxDoc)
+		}
+		for _, doc := range decoded[:count] {
+			wIdx := doc >> 6
+			bit := uint64(1) << (doc & 63)
+			if seen1[wIdx]&bit != 0 {
+				seen2[wIdx] |= bit
+			} else {
+				seen1[wIdx] |= bit
+			}
+		}
+		dataOff += byteLen
+		prevMaxDoc = maxDoc
+	}
+	return nil
+}
+
 // ReadPositions fetches the entire contiguous positions slice for info in a
 // single ReadAt call and returns an iterator aligned with the posting blocks.
 func (r *TextV3Reader) ReadPositions(info TextV3TermInfo) (*TextV3PositionIter, error) {
@@ -2031,24 +2405,55 @@ func (r *TextV3Reader) parsePositionsIter(raw []byte, info TextV3TermInfo) (*Tex
 		return nil, fmt.Errorf("%w: positions payload len mismatch", ErrTextV3Corrupt)
 	}
 
+	hasSubBlockSkip := r.hasPosBlockSkip()
+	if hasSubBlockSkip {
+		for b := 0; b < numBlocks; b++ {
+			blockStart := blockOffsets[b]
+			blockEnd := blockOffsets[b+1]
+			blockDocs := textV3BlockSize
+			if b == numBlocks-1 {
+				rem := int(info.DocFreq) - b*textV3BlockSize
+				if rem < blockDocs {
+					blockDocs = rem
+				}
+			}
+			numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
+			subHeaderBytes := (numSub - 1) * 4
+			if blockStart+subHeaderBytes >= blockEnd {
+				return nil, fmt.Errorf("%w: positions block %d sub-block header truncated", ErrTextV3Corrupt, b)
+			}
+			dataLen := uint64(blockEnd - (blockStart + subHeaderBytes))
+			var prevSub uint32
+			for s := 0; s < numSub-1; s++ {
+				subOff := binary.LittleEndian.Uint32(raw[blockStart+s*4 : blockStart+(s+1)*4])
+				if subOff == 0 || uint64(subOff) >= dataLen || (s > 0 && subOff <= prevSub) {
+					return nil, fmt.Errorf("%w: positions block %d sub-block offset %d invalid", ErrTextV3Corrupt, b, s)
+				}
+				prevSub = subOff
+			}
+		}
+	}
+
 	return &TextV3PositionIter{
-		raw:          raw,
-		numBlocks:    numBlocks,
-		docCount:     info.DocFreq,
-		blockOffsets: blockOffsets,
-		curBlock:     -1,
-		curInBlock:   -1,
-		curDocIndex:  -1,
+		raw:             raw,
+		numBlocks:       numBlocks,
+		docCount:        info.DocFreq,
+		blockOffsets:    blockOffsets,
+		hasSubBlockSkip: hasSubBlockSkip,
+		curBlock:        -1,
+		curInBlock:      -1,
+		curDocIndex:     -1,
 	}, nil
 }
 
 // TextV3PositionIter iterates or seeks per-document token positions for a term,
 // aligned with the 128-doc posting blocks.
 type TextV3PositionIter struct {
-	raw          []byte
-	numBlocks    int
-	docCount     uint32
-	blockOffsets []int
+	raw             []byte
+	numBlocks       int
+	docCount        uint32
+	blockOffsets    []int
+	hasSubBlockSkip bool
 
 	curBlock    int
 	curInBlock  int
@@ -2123,14 +2528,39 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 		return it.buf, nil
 	}
 
+	blockStart := it.blockOffsets[targetBlock]
 	blockEnd := it.blockOffsets[targetBlock+1]
 	var off int
 	var startInBlock int
-	if targetBlock == it.curBlock && targetInBlock > it.curInBlock {
+	if it.hasSubBlockSkip {
+		blockDocs := textV3BlockSize
+		if targetBlock == it.numBlocks-1 {
+			rem := int(it.docCount) - targetBlock*textV3BlockSize
+			if rem < blockDocs {
+				blockDocs = rem
+			}
+		}
+		numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
+		subHeaderBytes := (numSub - 1) * 4
+		dataStart := blockStart + subHeaderBytes
+		targetSub := targetInBlock / textV3PosSubBlockSize
+		if targetBlock == it.curBlock && targetInBlock > it.curInBlock && targetSub == it.curInBlock/textV3PosSubBlockSize {
+			off = it.curByteOff
+			startInBlock = it.curInBlock + 1
+		} else {
+			if targetSub == 0 {
+				off = dataStart
+			} else {
+				subRel := int(binary.LittleEndian.Uint32(it.raw[blockStart+(targetSub-1)*4 : blockStart+targetSub*4]))
+				off = dataStart + subRel
+			}
+			startInBlock = targetSub * textV3PosSubBlockSize
+		}
+	} else if targetBlock == it.curBlock && targetInBlock > it.curInBlock {
 		off = it.curByteOff
 		startInBlock = it.curInBlock + 1
 	} else {
-		off = it.blockOffsets[targetBlock]
+		off = blockStart
 		startInBlock = 0
 	}
 

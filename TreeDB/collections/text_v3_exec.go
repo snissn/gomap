@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 )
 
 const (
@@ -267,21 +266,41 @@ func (r *TextV3Reader) CountWithOptions(expr TextV3Expr, opts TextV3ExecOptions)
 		return count, err
 	}
 
-	// Bitset count fast path for multi-term OR when no scalar filter is active.
-	if plan.kind == textV3PlanOr && opts.Filter == nil && r.canUseBitsetForOr(plan, false) {
-		bs, ok, err := r.buildOrBitset(plan)
-		if err != nil {
-			return 0, err
-		}
-		if ok {
-			if opts.MinDoc == 0 && !opts.hasUpperBound() {
-				return bs.count(), nil
+	// Fast count paths when no scalar filter is active.
+	if opts.Filter == nil {
+		switch plan.kind {
+		case textV3PlanNot:
+			if plan.include.kind == textV3PlanMatchAll && plan.exclude.kind == textV3PlanTerm && opts.isUnbounded() {
+				return uint64(r.docCount - plan.exclude.term.DocFreq), nil
 			}
-			hi := bs.maxDoc + 1
-			if opts.hasUpperBound() && opts.MaxDoc < hi {
-				hi = opts.MaxDoc
+			if r.docCount > 0 && r.docCount <= textV3BitsetMaxDocs {
+				return r.countNotBitset(plan, opts)
 			}
-			return bs.countRange(opts.MinDoc, hi), nil
+
+		case textV3PlanOr:
+			if r.canUseBitsetForOr(plan, false) {
+				bs, ok, err := r.buildOrBitset(plan)
+				if err != nil {
+					return 0, err
+				}
+				if ok {
+					return bs.countOpts(opts), nil
+				}
+			}
+			if len(plan.terms) == 2 && len(plan.children) == 0 {
+				return r.countOr2Terms(plan.terms, opts)
+			}
+
+		case textV3PlanAnd:
+			if allTermPlans(plan.children) {
+				return r.countAllTermAnd(plan, opts)
+			}
+
+		case textV3PlanMinMatch:
+			if plan.minMatch == 2 && r.docCount > 0 && r.docCount <= textV3BitsetMaxDocs &&
+				plan.cost >= uint64(r.docCount)/8 && allTermPlans(plan.children) {
+				return r.countMinMatch2Bitset(plan, opts)
+			}
 		}
 	}
 
@@ -1291,47 +1310,338 @@ func extractSyntaxLiteralPrefix(re *syntax.Regexp) (string, bool) {
 	}
 }
 
-func (r *TextV3Reader) readPhraseStreams(terms []TextV3TermInfo) ([]*TextV3PostingIter, []*TextV3PositionIter, error) {
-	k := len(terms)
+func (r *TextV3Reader) execPhraseDirect(plan *textV3Plan, onMatch func(docID uint32) bool) error {
+	k := len(plan.terms)
 	if k == 0 {
-		return nil, nil, nil
+		return nil
 	}
 	if k == 1 {
-		pit, err := r.ReadPostings(terms[0])
+		pit, err := r.ReadPostings(plan.terms[0])
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		return []*TextV3PostingIter{pit}, make([]*TextV3PositionIter, 1), nil
+		for {
+			docID, ok := pit.Next()
+			if !ok {
+				return pit.Err()
+			}
+			if !onMatch(docID) {
+				return nil
+			}
+		}
 	}
-	var (
-		postings  []*TextV3PostingIter
-		positions []*TextV3PositionIter
-		postErr   error
-		posErr    error
-		wg        sync.WaitGroup
-	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		positions, posErr = r.ReadPositionsBatch(terms)
-	}()
-	postings, postErr = r.ReadPostingsBatch(terms)
-	wg.Wait()
-	if postErr != nil {
-		return nil, nil, postErr
-	}
-	if posErr != nil {
-		return nil, nil, posErr
-	}
-	return postings, positions, nil
-}
-
-func (r *TextV3Reader) execPhraseDirect(plan *textV3Plan, onMatch func(docID uint32) bool) error {
-	postings, positions, err := r.readPhraseStreams(plan.terms)
+	// Postings-first execution: fetch postings in parallel and intersect them
+	// before touching positions. If 0 candidate docs survive, return immediately
+	// with 0 position ReadAt calls.
+	postings, err := r.ReadPostingsBatch(plan.terms)
 	if err != nil {
 		return err
 	}
-	return MatchPhrase(postings, positions, plan.slop, onMatch)
+	candDocs, candDocIndices, err := intersectTextV3PhrasePostings(postings)
+	if err != nil {
+		return err
+	}
+	if len(candDocs) == 0 {
+		return nil
+	}
+	positions, err := r.ReadPositionsBatch(plan.terms)
+	if err != nil {
+		return err
+	}
+	return matchTextV3PhraseCandidates(candDocs, candDocIndices, positions, plan.slop, onMatch)
+}
+
+func allTermPlans(plans []*textV3Plan) bool {
+	if len(plans) < 2 {
+		return false
+	}
+	for _, ch := range plans {
+		if ch.kind != textV3PlanTerm {
+			return false
+		}
+	}
+	return true
+}
+
+func extractTermList(plan *textV3Plan) ([]TextV3TermInfo, bool) {
+	if plan == nil {
+		return nil, false
+	}
+	switch plan.kind {
+	case textV3PlanTerm:
+		return []TextV3TermInfo{plan.term}, true
+	case textV3PlanOr:
+		if len(plan.terms) > 0 && len(plan.children) == 0 {
+			return plan.terms, true
+		}
+	}
+	return nil, false
+}
+
+func (r *TextV3Reader) materializePlanBitset(plan *textV3Plan) (*textV3Bitset, error) {
+	if r.docCount == 0 {
+		return &textV3Bitset{}, nil
+	}
+	bs := newTextV3Bitset(r.docCount - 1)
+	if plan == nil || plan.kind == textV3PlanEmpty {
+		return bs, nil
+	}
+	switch plan.kind {
+	case textV3PlanMatchAll:
+		bs.setRange(0, r.docCount)
+		return bs, nil
+	case textV3PlanTerm:
+		pit, err := r.ReadPostings(plan.term)
+		if err != nil {
+			return nil, err
+		}
+		if err := pit.setBitset(bs.words); err != nil {
+			return nil, err
+		}
+		return bs, nil
+	case textV3PlanOr:
+		if len(plan.terms) > 0 && len(plan.children) == 0 {
+			pits, err := r.ReadPostingsBatch(plan.terms)
+			if err != nil {
+				return nil, err
+			}
+			for _, pit := range pits {
+				if err := pit.setBitset(bs.words); err != nil {
+					return nil, err
+				}
+			}
+			return bs, nil
+		}
+	case textV3PlanNot:
+		incBS, err := r.materializePlanBitset(plan.include)
+		if err != nil {
+			return nil, err
+		}
+		excBS, err := r.materializePlanBitset(plan.exclude)
+		if err != nil {
+			return nil, err
+		}
+		incBS.andNot(excBS)
+		return incBS, nil
+	}
+
+	it, err := r.materializePlan(plan, false)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		doc, ok := it.Next()
+		if !ok {
+			if err := it.Err(); err != nil {
+				return nil, err
+			}
+			break
+		}
+		bs.set(doc)
+	}
+	return bs, nil
+}
+
+func (r *TextV3Reader) countNotBitset(plan *textV3Plan, opts TextV3ExecOptions) (uint64, error) {
+	incTerms, incOK := extractTermList(plan.include)
+	excTerms, excOK := extractTermList(plan.exclude)
+
+	var incBS, excBS *textV3Bitset
+	if incOK && excOK {
+		allTerms := make([]TextV3TermInfo, 0, len(incTerms)+len(excTerms))
+		allTerms = append(allTerms, incTerms...)
+		allTerms = append(allTerms, excTerms...)
+		pits, err := r.ReadPostingsBatch(allTerms)
+		if err != nil {
+			return 0, err
+		}
+		incBS = newTextV3Bitset(r.docCount - 1)
+		excBS = newTextV3Bitset(r.docCount - 1)
+		for _, pit := range pits[:len(incTerms)] {
+			if err := pit.setBitset(incBS.words); err != nil {
+				return 0, err
+			}
+		}
+		for _, pit := range pits[len(incTerms):] {
+			if err := pit.setBitset(excBS.words); err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		var err error
+		incBS, err = r.materializePlanBitset(plan.include)
+		if err != nil {
+			return 0, err
+		}
+		excBS, err = r.materializePlanBitset(plan.exclude)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	if opts.MinDoc == 0 && !opts.hasUpperBound() {
+		return incBS.countAndNot(excBS), nil
+	}
+	hi := r.docCount
+	if opts.hasUpperBound() && opts.MaxDoc < hi {
+		hi = opts.MaxDoc
+	}
+	return incBS.countAndNotRange(excBS, opts.MinDoc, hi), nil
+}
+
+func (r *TextV3Reader) countOr2Terms(terms []TextV3TermInfo, opts TextV3ExecOptions) (uint64, error) {
+	pits, err := r.ReadPostingsBatch(terms)
+	if err != nil {
+		return 0, err
+	}
+	a, b := pits[0], pits[1]
+	hasUpper := opts.hasUpperBound()
+	maxDoc := opts.MaxDoc
+
+	var aDoc, bDoc uint32
+	var aOk, bOk bool
+	if opts.MinDoc > 0 {
+		aDoc, aOk = a.Advance(opts.MinDoc)
+		bDoc, bOk = b.Advance(opts.MinDoc)
+	} else {
+		aDoc, aOk = a.Next()
+		bDoc, bOk = b.Next()
+	}
+	if !aOk && a.Err() != nil {
+		return 0, a.Err()
+	}
+	if !bOk && b.Err() != nil {
+		return 0, b.Err()
+	}
+
+	var count uint64
+	for aOk || bOk {
+		var cur uint32
+		if aOk && (!bOk || aDoc <= bDoc) {
+			cur = aDoc
+		} else {
+			cur = bDoc
+		}
+		if hasUpper && cur >= maxDoc {
+			break
+		}
+		count++
+		if aOk && aDoc == cur {
+			aDoc, aOk = a.Next()
+			if !aOk && a.Err() != nil {
+				return 0, a.Err()
+			}
+		}
+		if bOk && bDoc == cur {
+			bDoc, bOk = b.Next()
+			if !bOk && b.Err() != nil {
+				return 0, b.Err()
+			}
+		}
+	}
+	return count, nil
+}
+
+func (r *TextV3Reader) countAllTermAnd(plan *textV3Plan, opts TextV3ExecOptions) (uint64, error) {
+	termInfos := make([]TextV3TermInfo, len(plan.children))
+	for i, ch := range plan.children {
+		termInfos[i] = ch.term
+	}
+	pits, err := r.ReadPostingsBatch(termInfos)
+	if err != nil {
+		return 0, err
+	}
+	sort.SliceStable(pits, func(i, j int) bool {
+		return pits[i].DocCount() < pits[j].DocCount()
+	})
+	if len(pits) == 0 || pits[0] == nil || pits[0].DocCount() == 0 {
+		return 0, nil
+	}
+
+	// Dense high-frequency AND: bitset intersection beats per-doc Advance.
+	if r.docCount > 0 && r.docCount <= textV3BitsetMaxDocs && uint64(pits[0].DocCount()) >= uint64(r.docCount)/8 {
+		acc := newTextV3Bitset(r.docCount - 1)
+		if err := pits[0].setBitset(acc.words); err != nil {
+			return 0, err
+		}
+		tmp := newTextV3Bitset(r.docCount - 1)
+		for i := 1; i < len(pits); i++ {
+			clear(tmp.words)
+			if err := pits[i].setBitset(tmp.words); err != nil {
+				return 0, err
+			}
+			acc.and(tmp)
+		}
+		return acc.countOpts(opts), nil
+	}
+
+	// Sparse-driver AND: tight concrete *TextV3PostingIter leapfrog loop (zero
+	// interface dispatch).
+	driver := pits[0]
+	hasUpper := opts.hasUpperBound()
+	maxDoc := opts.MaxDoc
+
+	var cand uint32
+	var ok bool
+	if opts.MinDoc > 0 {
+		cand, ok = driver.Advance(opts.MinDoc)
+	} else {
+		cand, ok = driver.Next()
+	}
+
+	var count uint64
+	for ok {
+		if hasUpper && cand >= maxDoc {
+			return count, nil
+		}
+		matchedAll := true
+		for i := 1; i < len(pits); i++ {
+			doc, childOK := pits[i].Advance(cand)
+			if !childOK {
+				if err := pits[i].Err(); err != nil {
+					return 0, err
+				}
+				return count, nil
+			}
+			if doc > cand {
+				cand = doc
+				matchedAll = false
+				break
+			}
+		}
+		if matchedAll {
+			count++
+			cand, ok = driver.Next()
+		} else {
+			if hasUpper && cand >= maxDoc {
+				return count, nil
+			}
+			cand, ok = driver.Advance(cand)
+		}
+	}
+	if err := driver.Err(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (r *TextV3Reader) countMinMatch2Bitset(plan *textV3Plan, opts TextV3ExecOptions) (uint64, error) {
+	termInfos := make([]TextV3TermInfo, len(plan.children))
+	for i, ch := range plan.children {
+		termInfos[i] = ch.term
+	}
+	pits, err := r.ReadPostingsBatch(termInfos)
+	if err != nil {
+		return 0, err
+	}
+	seen1 := newTextV3Bitset(r.docCount - 1)
+	seen2 := newTextV3Bitset(r.docCount - 1)
+	for _, pit := range pits {
+		if err := pit.addMinMatch2Bitsets(seen1.words, seen2.words); err != nil {
+			return 0, err
+		}
+	}
+	return seen2.countOpts(opts), nil
 }
 
 func (r *TextV3Reader) canUseBitsetForOr(plan *textV3Plan, earlyExit bool) bool {
@@ -1369,15 +1679,8 @@ func (r *TextV3Reader) buildOrBitset(plan *textV3Plan) (*textV3Bitset, bool, err
 			if pit == nil {
 				continue
 			}
-			for {
-				doc, ok := pit.Next()
-				if !ok {
-					if err := pit.Err(); err != nil {
-						return nil, false, err
-					}
-					break
-				}
-				bs.set(doc)
+			if err := pit.setBitset(bs.words); err != nil {
+				return nil, false, err
 			}
 		}
 		return bs, true, nil
@@ -1537,11 +1840,11 @@ func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3
 		return newTextV3MinMatchIter(plan.minMatch, iters), nil
 
 	case textV3PlanPhrase:
-		postings, positions, err := r.readPhraseStreams(plan.terms)
+		postings, err := r.ReadPostingsBatch(plan.terms)
 		if err != nil {
 			return nil, err
 		}
-		return newTextV3PhraseIter(postings, positions, plan.slop), nil
+		return newTextV3LazyPhraseIter(r, plan.terms, postings, plan.slop), nil
 
 	default:
 		return textV3EmptyIter{}, nil
@@ -2277,6 +2580,8 @@ func (m *textV3MinMatchIter) Reset() {
 // --- Composable Streaming Phrase Iterator (with Advance block skipping) ---
 
 type textV3PhraseIter struct {
+	reader    *TextV3Reader
+	terms     []TextV3TermInfo
 	postings  []*TextV3PostingIter
 	positions []*TextV3PositionIter
 	order     []int
@@ -2290,7 +2595,7 @@ type textV3PhraseIter struct {
 	err       error
 }
 
-func newTextV3PhraseIter(postings []*TextV3PostingIter, positions []*TextV3PositionIter, maxSlop int) *textV3PhraseIter {
+func newTextV3LazyPhraseIter(reader *TextV3Reader, terms []TextV3TermInfo, postings []*TextV3PostingIter, maxSlop int) *textV3PhraseIter {
 	k := len(postings)
 	order := make([]int, k)
 	for i := range order {
@@ -2300,12 +2605,13 @@ func newTextV3PhraseIter(postings []*TextV3PostingIter, positions []*TextV3Posit
 		return postings[order[i]].DocCount() < postings[order[j]].DocCount()
 	})
 	return &textV3PhraseIter{
-		postings:  postings,
-		positions: positions,
-		order:     order,
-		maxSlop:   maxSlop,
-		posLists:  make([][]uint32, k),
-		exactIdx:  make([]int, k),
+		reader:   reader,
+		terms:    terms,
+		postings: postings,
+		order:    order,
+		maxSlop:  maxSlop,
+		posLists: make([][]uint32, k),
+		exactIdx: make([]int, k),
 	}
 }
 
@@ -2335,7 +2641,18 @@ func (p *textV3PhraseIter) findFrom(target uint32, ok bool) (uint32, bool) {
 			continue
 		}
 
-		// All posting iterators are aligned at target; verify positions.
+		// All posting iterators are aligned at target; lazy-load positions on
+		// first candidate doc so empty conjunctions incur 0 position ReadAt calls.
+		if p.positions == nil {
+			posIters, err := p.reader.ReadPositionsBatch(p.terms)
+			if err != nil {
+				p.err = err
+				p.valid = false
+				p.exhausted = true
+				return 0, false
+			}
+			p.positions = posIters
+		}
 		for i := 0; i < k; i++ {
 			pos, err := p.positions[i].SeekDoc(p.postings[i].DocIndex())
 			if err != nil {
@@ -2432,6 +2749,128 @@ func (b *textV3Bitset) grow(maxDoc uint32) {
 
 func (b *textV3Bitset) set(doc uint32) {
 	b.words[doc>>6] |= uint64(1) << (doc & 63)
+}
+
+func (b *textV3Bitset) setRange(lo, hi uint32) {
+	if lo >= hi || len(b.words) == 0 {
+		return
+	}
+	maxExclusive := b.maxDoc + 1
+	if hi > maxExclusive {
+		hi = maxExclusive
+	}
+	if lo >= hi {
+		return
+	}
+	startWord := int(lo >> 6)
+	endWord := int((hi - 1) >> 6)
+	loMask := ^uint64(0) << (lo & 63)
+	hiBits := hi & 63
+	var hiMask uint64
+	if hiBits == 0 {
+		hiMask = ^uint64(0)
+	} else {
+		hiMask = (uint64(1) << hiBits) - 1
+	}
+	if startWord == endWord {
+		b.words[startWord] |= loMask & hiMask
+		return
+	}
+	b.words[startWord] |= loMask
+	for w := startWord + 1; w < endWord; w++ {
+		b.words[w] = ^uint64(0)
+	}
+	b.words[endWord] |= hiMask
+}
+
+func (b *textV3Bitset) and(other *textV3Bitset) {
+	n := len(b.words)
+	if len(other.words) < n {
+		n = len(other.words)
+	}
+	for i := 0; i < n; i++ {
+		b.words[i] &= other.words[i]
+	}
+	for i := n; i < len(b.words); i++ {
+		b.words[i] = 0
+	}
+}
+
+func (b *textV3Bitset) andNot(other *textV3Bitset) {
+	n := len(b.words)
+	if len(other.words) < n {
+		n = len(other.words)
+	}
+	for i := 0; i < n; i++ {
+		b.words[i] &^= other.words[i]
+	}
+}
+
+func (b *textV3Bitset) countOpts(opts TextV3ExecOptions) uint64 {
+	if opts.MinDoc == 0 && !opts.hasUpperBound() {
+		return b.count()
+	}
+	if len(b.words) == 0 {
+		return 0
+	}
+	hi := b.maxDoc + 1
+	if opts.hasUpperBound() && opts.MaxDoc < hi {
+		hi = opts.MaxDoc
+	}
+	return b.countRange(opts.MinDoc, hi)
+}
+
+func (b *textV3Bitset) countAndNot(exc *textV3Bitset) uint64 {
+	var total uint64
+	n := len(b.words)
+	if len(exc.words) < n {
+		n = len(exc.words)
+	}
+	for i := 0; i < n; i++ {
+		total += uint64(bits.OnesCount64(b.words[i] &^ exc.words[i]))
+	}
+	for i := n; i < len(b.words); i++ {
+		total += uint64(bits.OnesCount64(b.words[i]))
+	}
+	return total
+}
+
+func (b *textV3Bitset) countAndNotRange(exc *textV3Bitset, lo, hi uint32) uint64 {
+	if lo >= hi || len(b.words) == 0 {
+		return 0
+	}
+	maxExclusive := b.maxDoc + 1
+	if hi > maxExclusive {
+		hi = maxExclusive
+	}
+	if lo >= hi {
+		return 0
+	}
+	startWord := int(lo >> 6)
+	endWord := int((hi - 1) >> 6)
+	loMask := ^uint64(0) << (lo & 63)
+	hiBits := hi & 63
+	var hiMask uint64
+	if hiBits == 0 {
+		hiMask = ^uint64(0)
+	} else {
+		hiMask = (uint64(1) << hiBits) - 1
+	}
+	wordDiff := func(w int) uint64 {
+		if w < len(exc.words) {
+			return b.words[w] &^ exc.words[w]
+		}
+		return b.words[w]
+	}
+	if startWord == endWord {
+		return uint64(bits.OnesCount64(wordDiff(startWord) & loMask & hiMask))
+	}
+	total := uint64(bits.OnesCount64(wordDiff(startWord) & loMask))
+	for w := startWord + 1; w < endWord; w++ {
+		total += uint64(bits.OnesCount64(wordDiff(w)))
+	}
+	total += uint64(bits.OnesCount64(wordDiff(endWord) & hiMask))
+	return total
 }
 
 func (b *textV3Bitset) count() uint64 {
