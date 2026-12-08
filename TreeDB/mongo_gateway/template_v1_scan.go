@@ -106,7 +106,16 @@ func (s *Server) tryExecuteTemplateV1Find(
 			}
 			jsonScratch = jsonBytes
 
-			ok, err := matchExtJSONPlan(jsonBytes, plan)
+			var raw bson.Raw
+			var ok bool
+			if bytes.Contains(jsonBytes, []byte("\"$numberDecimal\"")) {
+				if err := bson.UnmarshalExtJSON(jsonBytes, true, &raw); err != nil {
+					return false, err
+				}
+				ok, err = documentMatchesPlan(wire.Document(raw), plan)
+			} else {
+				ok, err = matchExtJSONPlan(jsonBytes, plan)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -119,9 +128,10 @@ func (s *Server) tryExecuteTemplateV1Find(
 				return true, nil
 			}
 
-			var raw bson.Raw
-			if err := bson.UnmarshalExtJSON(jsonBytes, true, &raw); err != nil {
-				return false, err
+			if raw == nil {
+				if err := bson.UnmarshalExtJSON(jsonBytes, true, &raw); err != nil {
+					return false, err
+				}
 			}
 			docs = append(docs, wire.Document(raw))
 			matched++
@@ -197,17 +207,12 @@ func canEvalExtJSONPredicates(preds []findPredicate) bool {
 }
 
 func canEvalExtJSONPredicate(pred findPredicate) bool {
-	// Dotted paths are supported for object traversal, but fall back if any
-	// segment is numeric (array index traversal) to guarantee 100% parity.
+	// Dotted paths may traverse array elements (e.g. {events: [{kind: "click"}]}).
+	// Fall back to the BSON evaluator for dotted paths to preserve exact MongoDB
+	// array-element traversal semantics while keeping top-level fields and
+	// $elemMatch on the fast path.
 	if strings.Contains(pred.field, ".") {
-		for _, seg := range strings.Split(pred.field, ".") {
-			if seg == "" {
-				return false
-			}
-			if seg[0] >= '0' && seg[0] <= '9' {
-				return false
-			}
-		}
+		return false
 	}
 	switch pred.op {
 	case findPredicateEq, findPredicateNE, findPredicateGT, findPredicateGTE, findPredicateLT, findPredicateLTE:
@@ -767,7 +772,7 @@ func extJSONScalarEqualsBSON(val extJSONVal, target bson.RawValue) bool {
 		if val.isInt {
 			return val.intVal == int64(n)
 		}
-		return val.floatVal == float64(n)
+		return cmpInt64Float64(int64(n), val.floatVal) == 0
 	case bson.TypeInt64:
 		n, _ := target.Int64OK()
 		if !val.isNum {
@@ -776,14 +781,14 @@ func extJSONScalarEqualsBSON(val extJSONVal, target bson.RawValue) bool {
 		if val.isInt {
 			return val.intVal == n
 		}
-		return val.floatVal == float64(n)
+		return cmpInt64Float64(n, val.floatVal) == 0
 	case bson.TypeDouble:
 		f, _ := target.DoubleOK()
 		if !val.isNum {
 			return false
 		}
 		if val.isInt {
-			return float64(val.intVal) == f
+			return cmpInt64Float64(val.intVal, f) == 0
 		}
 		return val.floatVal == f
 	default:
@@ -823,19 +828,19 @@ func extJSONScalarCompareBSON(val extJSONVal, target bson.RawValue, op findPredi
 			if val.isInt {
 				cmp = cmpInt64(val.intVal, int64(tn))
 			} else {
-				cmp = cmpFloat64(val.floatVal, float64(tn))
+				cmp = -cmpInt64Float64(int64(tn), val.floatVal)
 			}
 		case bson.TypeInt64:
 			tn, _ := target.Int64OK()
 			if val.isInt {
 				cmp = cmpInt64(val.intVal, tn)
 			} else {
-				cmp = cmpFloat64(val.floatVal, float64(tn))
+				cmp = -cmpInt64Float64(tn, val.floatVal)
 			}
 		case bson.TypeDouble:
 			tf, _ := target.DoubleOK()
 			if val.isInt {
-				cmp = cmpFloat64(float64(val.intVal), tf)
+				cmp = cmpInt64Float64(val.intVal, tf)
 			} else {
 				cmp = cmpFloat64(val.floatVal, tf)
 			}
@@ -872,6 +877,34 @@ func cmpFloat64(a, b float64) int {
 		return -1
 	}
 	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// cmpInt64Float64 compares an exact int64 against a finite float64 without
+// lossy float64(int64) rounding (e.g. int64(2^53+1) > float64(2^53)).
+func cmpInt64Float64(i int64, f float64) int {
+	const minInt64Float = -9223372036854775808.0 // -2^63 (exact in float64)
+	const maxInt64Float = 9223372036854775808.0  //  2^63 (exact in float64; strictly > math.MaxInt64)
+	if f < minInt64Float {
+		return 1
+	}
+	if f >= maxInt64Float {
+		return -1
+	}
+	trunc := math.Trunc(f)
+	fi := int64(trunc)
+	if i < fi {
+		return -1
+	}
+	if i > fi {
+		return 1
+	}
+	if f > trunc {
+		return -1
+	}
+	if f < trunc {
 		return 1
 	}
 	return 0
