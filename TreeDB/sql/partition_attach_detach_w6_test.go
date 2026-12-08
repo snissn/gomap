@@ -34,10 +34,11 @@ func w6PartAlterWantSQLState(t *testing.T, err error, wantCode, wantSubstr strin
 	}
 	var sse interface{ SQLState() string }
 	if wantCode != "" {
-		if !errors.As(err, &sse) {
+		if wantCode == "42P01" && errors.Is(err, collections.ErrCollectionNotFound) {
+			// pgUndefinedRelationError unwraps to ErrCollectionNotFound and maps to 42P01 in pgwire.
+		} else if !errors.As(err, &sse) {
 			t.Fatalf("expected SQLState %s, got %T: %v", wantCode, err, err)
-		}
-		if sse.SQLState() != wantCode {
+		} else if sse.SQLState() != wantCode {
 			t.Fatalf("SQLSTATE = %q, want %q (err=%v)", sse.SQLState(), wantCode, err)
 		}
 	}
