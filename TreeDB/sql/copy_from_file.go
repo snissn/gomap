@@ -536,6 +536,12 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	if !allow {
 		return collections.IngestFilesResult{}, ErrCopyFromFileDisabled
 	}
+	if isReservedInternalCollection(spec.Table) {
+		return collections.IngestFilesResult{}, &SQLStateError{
+			Code:    "42501",
+			Message: fmt.Sprintf("treedb/sql: cannot COPY into reserved collection %q", spec.Table),
+		}
+	}
 	files, err := ValidateCopyFromPattern(spec.Pattern, roots)
 	if err != nil {
 		return collections.IngestFilesResult{}, err

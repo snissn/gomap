@@ -382,4 +382,17 @@ func TestCopyFromFile_ArrayEnumSerialAndBracketFilenames(t *testing.T) {
 	if n, _ := resApos.RowsAffected(); n != 1 {
 		t.Fatalf("COPY O'Brien.jsonl RowsAffected=%d, want 1", n)
 	}
+
+	// 5. Reserved internal SQL catalog collection rejected with SQLSTATE 42501.
+	if _, err := db.Exec(`CREATE VIEW sample_v AS SELECT 1 AS x`); err != nil {
+		t.Fatalf("create view: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`COPY "%s" FROM '%s' (FORMAT jsonl)`, reservedViewsCollection, escapedSQLPath)); err == nil {
+		t.Fatal("expected error for COPY FROM file into reserved SQL catalog collection, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "42501" {
+			t.Fatalf("expected SQLSTATE 42501 for reserved catalog collection, got: %v", err)
+		}
+	}
 }
