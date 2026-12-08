@@ -466,11 +466,13 @@ func TestDomainDDLW7_AlterTableAddColumnPopulatedTable(t *testing.T) {
 }
 
 func TestDomainDDLW7_ConcurrentCheckEvalAndSharedCheckCache(t *testing.T) {
-	db, cleanup := w7DomainOpenDB(t, t.TempDir())
+	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
 
 	// Table CHECK and domain CHECK share the exact same SQL string "VALUE > 0".
-	w7DomainMustExec(t, db, `CREATE TABLE upper_val_tbl (id INT PRIMARY KEY, "VALUE" INT CHECK ("VALUE" > 0))`)
+	w7DomainMustExec(t, db, `CREATE TABLE upper_val_tbl (id INT PRIMARY KEY, "VALUE" INT CHECK ("VALUE" > 0)) ENGINE = row`)
 	w7DomainMustExec(t, db, `CREATE DOMAIN conc_pos AS INT CHECK (VALUE > 0)`)
 
 	var wg sync.WaitGroup

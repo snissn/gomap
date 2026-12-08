@@ -5038,9 +5038,26 @@ func execAlterDocumentTableAddColumnWithDefault(
 			return getErr
 		}
 		if mat != nil {
-			rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-			if getErr != nil {
-				return getErr
+			if hasDefault {
+				jsonDoc, mErr := mat.MaterializeJSONInto(nil, rawDoc)
+				if mErr != nil {
+					return mErr
+				}
+				var docMap map[string]any
+				if err := json.Unmarshal(jsonDoc, &docMap); err == nil {
+					if docMap == nil {
+						docMap = make(map[string]any)
+					}
+					setNestedMap(docMap, colName, queryValueToGo(defaultVal))
+					if enc, encErr := json.Marshal(docMap); encErr == nil {
+						rawDoc = enc
+					}
+				}
+			} else {
+				rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+				if getErr != nil {
+					return getErr
+				}
 			}
 		} else if hasDefault && format == collections.DocumentFormatJSON {
 			var docMap map[string]any
