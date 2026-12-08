@@ -87,7 +87,7 @@ func TestPGWire_ExplainDMLExtendedProtocolDescribe(t *testing.T) {
 
 	// Verify row was not mutated.
 	check := c.simpleQuery(`SELECT v FROM items WHERE id = 1`)
-	if check.err != nil || len(check.rows) != 1 || check.rows[0][0] != "one" {
+	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "one" {
 		t.Fatalf("EXPLAIN UPDATE mutated row: rows=%v err=%v", check.rows, check.err)
 	}
 }
