@@ -2710,6 +2710,17 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 			advanceLocalCTESchema(scopeCTEs, cte, mgr)
 		}
 	}
+	if sub.recursive != nil && sub.recursive.term != nil {
+		termCTEs := make(map[string]*memTable, len(scopeCTEs)+1)
+		for k, v := range scopeCTEs {
+			termCTEs[k] = v
+		}
+		advanceLocalCTESchema(termCTEs, &CTEDef{Name: sub.recursive.name, Columns: sub.recursive.columns, Query: sub}, mgr)
+		tAliases, tCols := collectInnerScope(sub.recursive.term, mgr, termCTEs)
+		if selectRefsOuter(sub.recursive.term, outer, tAliases, tCols, mgr, termCTEs) {
+			return true
+		}
+	}
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, mgr, scopeCTEs) {
 		return true
 	}

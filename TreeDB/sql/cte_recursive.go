@@ -180,6 +180,9 @@ func (p *parser) parseRecursiveCTEBody(cte *CTEDef) (*SelectStmt, error) {
 	}
 	refs := scanRecursiveRefs(term, cte.Name)
 	plan := &recursiveCTEPlan{name: cte.Name, columns: cte.Columns, term: term, unionAll: unionAll, selfRef: refs.total() > 0}
+	if !plan.selfRef && (len(term.OrderBy) > 0 || term.Limit != nil || term.Offset != nil || term.Locking != nil) {
+		return nil, fmt.Errorf("%w: ORDER BY/LIMIT/OFFSET/FOR UPDATE on UNION in WITH RECURSIVE query %q", ErrUnsupportedSQL, cte.Name)
+	}
 	if plan.selfRef {
 		if err := validateRecursiveTerm(term, refs, cte.Name); err != nil {
 			return nil, err
@@ -229,8 +232,33 @@ func validateRecursiveTerm(term *SelectStmt, refs *recursiveRefScan, name string
 // appear. UNION (without ALL) discards rows already produced.
 func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
 	plan := stmt.recursive
+	if len(stmt.With) > 0 {
+		prevCTEs := make(map[string]*memTable, len(ec.ctes))
+		for k, v := range ec.ctes {
+			prevCTEs[k] = v
+		}
+		defer func() { ec.ctes = prevCTEs }()
+		for _, cte := range stmt.With {
+			mat, err := ec.evalSelect(cte.Query, outer)
+			if err != nil {
+				return nil, err
+			}
+			if len(cte.Columns) > 0 {
+				if len(cte.Columns) != len(mat.columns) {
+					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
+				}
+				renamed := newMemTable(cte.Columns)
+				renamed.rows = mat.rows
+				mat = renamed
+			} else {
+				mat = normalizeDerivedMemTable(mat, cte.Query)
+			}
+			ec.ctes[cte.Name] = mat
+		}
+	}
 	anchorStmt := *stmt
 	anchorStmt.recursive = nil
+	anchorStmt.With = nil
 	anchor, err := ec.evalSelect(&anchorStmt, outer)
 	if err != nil {
 		return nil, err
