@@ -4,6 +4,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
@@ -359,5 +360,142 @@ func TestDomainDDLW7_CloseReopenPersistence(t *testing.T) {
 	w7DomainMustExec(t, db2, `INSERT INTO tickets (id, st) VALUES (3, 'closed')`)
 	if got := w7DomainQueryInt(t, db2, `SELECT qty FROM tickets WHERE id = 3`); got != 1 {
 		t.Fatalf("reopened insert default qty = %d, want 1", got)
+	}
+}
+
+func TestDomainDDLW7_DocumentEngineOmittedDomainColumns(t *testing.T) {
+	db, cleanup := w7DomainOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7DomainMustExec(t, db, `CREATE DOMAIN doc_pos AS INT NOT NULL CHECK (VALUE > 0)`)
+	w7DomainMustExec(t, db, `CREATE DOMAIN doc_tag AS TEXT DEFAULT 'anon' NOT NULL CHECK (length(VALUE) > 0)`)
+	w7DomainMustExec(t, db, `CREATE TABLE doc_items (id INT, qty doc_pos, tag doc_tag) ENGINE = document`)
+
+	// Omitted doc_tag receives domain default 'anon'.
+	w7DomainMustExec(t, db, `INSERT INTO doc_items (id, qty) VALUES (1, 10)`)
+	if got := w7DomainQueryString(t, db, `SELECT tag FROM doc_items WHERE id = 1`); got != "anon" {
+		t.Fatalf("doc_items omitted default tag = %q, want anon", got)
+	}
+
+	// Explicit DEFAULT keyword resolves domain default.
+	w7DomainMustExec(t, db, `INSERT INTO doc_items (id, qty, tag) VALUES (2, 20, DEFAULT)`)
+	if got := w7DomainQueryString(t, db, `SELECT tag FROM doc_items WHERE id = 2`); got != "anon" {
+		t.Fatalf("doc_items explicit DEFAULT tag = %q, want anon", got)
+	}
+
+	// Omitted NOT NULL domain without default -> 23502.
+	_, err := db.Exec(`INSERT INTO doc_items (id, tag) VALUES (3, 'x')`)
+	w7DomainWantSQLState(t, err, "23502", "does not allow null values")
+
+	// Invalid explicit value -> 23514.
+	_, err = db.Exec(`INSERT INTO doc_items (id, qty, tag) VALUES (3, -1, 'x')`)
+	w7DomainWantSQLState(t, err, "23514", "doc_pos_check")
+}
+
+func TestDomainDDLW7_AlterTableAddColumnPopulatedTable(t *testing.T) {
+	db, cleanup := w7DomainOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w7DomainMustExec(t, db, `CREATE DOMAIN req_pos AS INT NOT NULL CHECK (VALUE > 0)`)
+	w7DomainMustExec(t, db, `CREATE DOMAIN chk_nn_dom AS INT CHECK (VALUE IS NOT NULL)`)
+	w7DomainMustExec(t, db, `CREATE DOMAIN def_qty AS INT DEFAULT 7 NOT NULL CHECK (VALUE > 0)`)
+
+	// Populated row table.
+	w7DomainMustExec(t, db, `CREATE TABLE pop_row (id INT PRIMARY KEY, name TEXT)`)
+	w7DomainMustExec(t, db, `INSERT INTO pop_row (id, name) VALUES (1, 'a'), (2, 'b')`)
+
+	_, err := db.Exec(`ALTER TABLE pop_row ADD COLUMN bad req_pos`)
+	w7DomainWantSQLState(t, err, "23502", "does not allow null values")
+	_, err = db.Exec(`ALTER TABLE pop_row ADD COLUMN bad2 chk_nn_dom`)
+	w7DomainWantSQLState(t, err, "23514", "violates check constraint")
+
+	w7DomainMustExec(t, db, `ALTER TABLE pop_row ADD COLUMN qty def_qty`)
+	if got := w7DomainQueryInt(t, db, `SELECT qty FROM pop_row WHERE id = 1`); got != 7 {
+		t.Fatalf("pop_row backfilled qty = %d, want 7", got)
+	}
+
+	// Populated document table.
+	w7DomainMustExec(t, db, `CREATE TABLE pop_doc (id INT, name TEXT) ENGINE = document`)
+	w7DomainMustExec(t, db, `INSERT INTO pop_doc (id, name) VALUES (1, 'a')`)
+	_, err = db.Exec(`ALTER TABLE pop_doc ADD COLUMN bad req_pos`)
+	w7DomainWantSQLState(t, err, "23502", "does not allow null values")
+	w7DomainMustExec(t, db, `ALTER TABLE pop_doc ADD COLUMN qty def_qty`)
+	if got := w7DomainQueryInt(t, db, `SELECT qty FROM pop_doc WHERE id = 1`); got != 7 {
+		t.Fatalf("pop_doc backfilled qty = %d, want 7", got)
+	}
+
+	// Transactional ALTER TABLE ADD COLUMN on populated row table.
+	mgr, nativeCleanup := openNativeSQLTestManager(t)
+	defer nativeCleanup()
+	ndb := tdbsql.OpenDB(mgr)
+	defer func() { _ = ndb.Close() }()
+
+	w7DomainMustExec(t, ndb, `CREATE DOMAIN tx_req_pos AS INT NOT NULL CHECK (VALUE > 0)`)
+	w7DomainMustExec(t, ndb, `CREATE DOMAIN tx_def_qty AS INT DEFAULT 9 NOT NULL CHECK (VALUE > 0)`)
+	w7DomainMustExec(t, ndb, `CREATE TABLE tx_pop (id INT PRIMARY KEY, name TEXT) ENGINE = row`)
+	w7DomainMustExec(t, ndb, `INSERT INTO tx_pop (id, name) VALUES (1, 'a')`)
+
+	tx, err := ndb.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	_, err = tx.Exec(`ALTER TABLE tx_pop ADD COLUMN bad tx_req_pos`)
+	w7DomainWantSQLState(t, err, "23502", "does not allow null values")
+	_ = tx.Rollback()
+
+	tx2, err := ndb.Begin()
+	if err != nil {
+		t.Fatalf("Begin2: %v", err)
+	}
+	if _, err := tx2.Exec(`ALTER TABLE tx_pop ADD COLUMN qty tx_def_qty`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 ALTER TABLE ADD COLUMN: %v", err)
+	}
+	var gotQty int
+	if err := tx2.QueryRow(`SELECT qty FROM tx_pop WHERE id = 1`).Scan(&gotQty); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 SELECT qty: %v", err)
+	}
+	if gotQty != 9 {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 backfilled qty = %d, want 9", gotQty)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("tx2 Commit: %v", err)
+	}
+}
+
+func TestDomainDDLW7_ConcurrentCheckEvalAndSharedCheckCache(t *testing.T) {
+	db, cleanup := w7DomainOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	// Table CHECK and domain CHECK share the exact same SQL string "VALUE > 0".
+	w7DomainMustExec(t, db, `CREATE TABLE upper_val_tbl (id INT PRIMARY KEY, "VALUE" INT CHECK ("VALUE" > 0))`)
+	w7DomainMustExec(t, db, `CREATE DOMAIN conc_pos AS INT CHECK (VALUE > 0)`)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 1; i <= 5; i++ {
+				var out int
+				if err := db.QueryRow(`SELECT CAST(? AS conc_pos)`, i).Scan(&out); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent domain check failed: %v", err)
+	}
+
+	w7DomainMustExec(t, db, `INSERT INTO upper_val_tbl (id, "VALUE") VALUES (1, 5)`)
+	if _, err := db.Exec(`INSERT INTO upper_val_tbl (id, "VALUE") VALUES (2, -1)`); err == nil {
+		t.Fatalf("expected table CHECK violation on upper_val_tbl")
 	}
 }

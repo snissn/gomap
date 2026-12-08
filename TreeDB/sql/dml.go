@@ -2457,6 +2457,7 @@ func prepareInsertDocsWithMgr(
 			docs[ri] = encoded
 		} else {
 			docMap := make(map[string]any, len(stmt.Columns))
+			providedCols := make(map[string]bool, len(stmt.Columns))
 			for ci, colName := range stmt.Columns {
 				if ci == idColIdx {
 					continue
@@ -2464,6 +2465,11 @@ func prepareInsertDocsWithMgr(
 				if ci >= len(row) {
 					setNestedMap(docMap, colName, nil)
 					continue
+				}
+				if isDefaultKeywordExpr(row[ci]) {
+					if ut, isDom := enumCols[colName]; isDom && ut.Kind == UserTypeDomain {
+						continue
+					}
 				}
 				v, err := evalDMLExprWithMgr(row[ci], params, mgr)
 				if err != nil {
@@ -2475,6 +2481,19 @@ func prepareInsertDocsWithMgr(
 					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
+				providedCols[colName] = true
+			}
+			for colName, ut := range enumCols {
+				if ut.Kind != UserTypeDomain || providedCols[colName] {
+					continue
+				}
+				v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+				if err != nil {
+					return nil, nil, err
+				}
+				if !v.IsNullOrMissing() {
+					setNestedMap(docMap, colName, queryValueToGo(v))
+				}
 			}
 			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
 				docMap["_id"] = string(ids[ri])

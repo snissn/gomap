@@ -4718,7 +4718,35 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if !colDef.Nullable {
 				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
-			return execAlterDocumentTableAddColumn(ctx, mgr, col, meta, stmt.Table, colDef.Name)
+			colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+			if uErr != nil {
+				return uErr
+			}
+			var domainDefault query.Value
+			hasDomainDefault := false
+			if isUserType && colUT.Kind == UserTypeDomain {
+				docNonEmpty := false
+				if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+					docNonEmpty = true
+					return false, nil
+				}); sErr != nil {
+					return sErr
+				}
+				if docNonEmpty {
+					dv, dErr := evalDomainDefaultQueryValueAndValidate(colUT, mgr)
+					if dErr != nil {
+						return dErr
+					}
+					if !dv.IsNullOrMissing() {
+						domainDefault = dv
+						hasDomainDefault = true
+					}
+				}
+			}
+			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, hasDomainDefault, domainDefault); err != nil {
+				return err
+			}
+			return addTableColumnUserType(ctx, mgr, stmt.Table, colDef)
 		}
 	}
 
@@ -4771,6 +4799,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
+	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+	if uErr != nil {
+		return uErr
+	}
+
 	// Build updated CollectionMeta with extended RowSchema.
 	oldCols := rowSchema.Columns
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
@@ -4781,6 +4814,16 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+	}
+	var domainBackfillRV collections.RowValue
+	hasDomainBackfill := false
+	if nonEmpty && isUserType && colUT.Kind == UserTypeDomain {
+		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], mgr)
+		if dErr != nil {
+			return dErr
+		}
+		domainBackfillRV = rv
+		hasDomainBackfill = true
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -4829,6 +4872,8 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				rowVals[len(oldCols)] = collections.RowString(idStr)
 			} else if colDef.AutoIncrement {
 				rowVals[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
+			} else if hasDomainBackfill {
+				rowVals[len(oldCols)] = domainBackfillRV
 			} else {
 				rowVals[len(oldCols)] = collections.RowNull()
 			}
@@ -4921,6 +4966,19 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
+	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, false, query.NullValue())
+}
+
+func execAlterDocumentTableAddColumnWithDefault(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	table string,
+	colName string,
+	hasDefault bool,
+	defaultVal query.Value,
+) error {
 	var existingDeclared []string
 	if meta.Options.DeclaredColumns != nil {
 		existingDeclared = *meta.Options.DeclaredColumns
@@ -4983,6 +5041,17 @@ func execAlterDocumentTableAddColumn(
 			rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
 			if getErr != nil {
 				return getErr
+			}
+		} else if hasDefault && format == collections.DocumentFormatJSON {
+			var docMap map[string]any
+			if json.Unmarshal(rawDoc, &docMap) == nil {
+				if docMap == nil {
+					docMap = make(map[string]any)
+				}
+				setNestedMap(docMap, colName, queryValueToGo(defaultVal))
+				if enc, encErr := json.Marshal(docMap); encErr == nil {
+					rawDoc = enc
+				}
 			}
 		}
 		savedIDs[i] = idBytes

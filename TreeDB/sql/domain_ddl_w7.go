@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -329,6 +330,28 @@ func normalizeDomainValueIdents(e Expr) {
 	}
 }
 
+var domainCheckExprASTCache sync.Map
+
+// parseDomainCheckExprCached parses a domain CHECK expression into an immutable
+// AST with VALUE identifiers normalized once before storing in the cache.
+func parseDomainCheckExprCached(exprSQL string) (Expr, error) {
+	if cached, ok := domainCheckExprASTCache.Load(exprSQL); ok {
+		return cached.(Expr), nil
+	}
+	p := &parser{lex: NewLexer(exprSQL)}
+	p.advance()
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, fmt.Errorf("treedb/sql: invalid domain CHECK expression %q: %w", exprSQL, err)
+	}
+	if p.cur.Kind != TokEOF {
+		return nil, fmt.Errorf("%w: unexpected trailing token %q in domain CHECK expression %q", ErrSyntax, p.cur.Raw, exprSQL)
+	}
+	normalizeDomainValueIdents(expr)
+	domainCheckExprASTCache.Store(exprSQL, expr)
+	return expr, nil
+}
+
 func domainCheckMemTable() *memTable {
 	return &memTable{
 		columns:  []string{"value"},
@@ -337,11 +360,10 @@ func domainCheckMemTable() *memTable {
 }
 
 func evalDomainCheckExpr(exprSQL string, v query.Value) (query.Value, error) {
-	expr, err := parseCheckExprCached(exprSQL)
+	expr, err := parseDomainCheckExprCached(exprSQL)
 	if err != nil {
 		return query.Value{}, err
 	}
-	normalizeDomainValueIdents(expr)
 	ce, err := compileMemExpr(expr, domainCheckMemTable(), nil)
 	if err != nil {
 		return query.Value{}, err
@@ -420,15 +442,10 @@ func ExecCreateDomain(ctx context.Context, mgr *collections.CollectionManager, s
 				cname = fmt.Sprintf("%s_check%d", shortName, i)
 			}
 		}
-		expr := cc.Expr
-		if expr == nil {
-			var pErr error
-			expr, pErr = parseCheckExprCached(cc.ExprSQL)
-			if pErr != nil {
-				return pErr
-			}
+		expr, pErr := parseDomainCheckExprCached(cc.ExprSQL)
+		if pErr != nil {
+			return pErr
 		}
-		normalizeDomainValueIdents(expr)
 		if _, err := compileMemExpr(expr, domainCheckMemTable(), nil); err != nil {
 			return err
 		}
@@ -684,6 +701,24 @@ func effectiveDomainDefaultExpr(ut *persistedUserType) string {
 		}
 	}
 	return ""
+}
+
+func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collections.CollectionManager) (query.Value, error) {
+	defSQL := effectiveDomainDefaultExpr(ut)
+	var v query.Value
+	if defSQL == "" {
+		v = query.NullValue()
+	} else {
+		expr, err := parseCheckExprCached(defSQL)
+		if err != nil {
+			return query.Value{}, err
+		}
+		v, err = evalDMLExprWithMgr(expr, nil, mgr)
+		if err != nil {
+			return query.Value{}, err
+		}
+	}
+	return evalDomainCastValue(v, ut, nil, 0)
 }
 
 func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
