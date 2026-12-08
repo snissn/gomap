@@ -726,9 +726,10 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		// and admits the matching decoder. It adds no typed-column builder;
 		// existing native materializer/asset-manager/root ownership is retained.
 		filepath.Clean(filepath.Join(collectionsDir, "native_vector_graph.go")): {},
-		// Remote HNSW pre-filter is a read-only typed-column image consumer
-		// (manifest, descriptor, dictionary, granule decode) with zero publication ownership.
-		filepath.Clean(filepath.Join(collectionsDir, "column_hnsw_remote_filter.go")): {},
+		// Remote HNSW pre-filter and quantized search are read-only typed-column image
+		// consumers (manifest, descriptor, dictionary, granule decode) with zero publication ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "column_hnsw_remote_filter.go")):    {},
+		filepath.Clean(filepath.Join(collectionsDir, "column_hnsw_remote_quantized.go")): {},
 	}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(collectionsDir, func(path string, d fs.DirEntry, walkErr error) error {
