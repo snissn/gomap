@@ -4,8 +4,6 @@ go 1.26
 
 replace github.com/hashicorp/raft => ./third_party/hashicorp_raft_v1.7.3
 
-replace github.com/minio/minlz => github.com/snissn/minlz v0.1.0-snissn.1
-
 require (
 	github.com/ajroetker/go-highway v0.0.12
 	github.com/akrylysov/pogreb v0.10.2
@@ -21,7 +19,7 @@ require (
 	github.com/klauspost/compress v1.20.5
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/mattn/go-sqlite3 v1.14.42
-	github.com/minio/minlz v0.1.0-snissn.1
+	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/snissn/compress v1.20.5-snissn.1
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2
@@ -116,3 +114,5 @@ require (
 	google.golang.org/protobuf v1.36.6 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/minio/minlz => github.com/snissn/minlz v0.1.0-snissn.1
