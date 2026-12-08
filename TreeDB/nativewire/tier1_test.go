@@ -3238,3 +3238,65 @@ func TestNativeWireRenameCollection(t *testing.T) {
 		t.Fatalf("IndexLookup app.dst got %d ids, want 2", len(idxIDs))
 	}
 }
+
+func TestNativeWireFindAndModifyDirectDocumentID(t *testing.T) {
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	}
+	for _, format := range formats {
+		t.Run(string(format), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			client, _, _ := serveCollectionPipe(t)
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			meta := collections.CollectionMeta{
+				Name:    "app.fam_id",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+			}
+			if _, err := client.CreateCollection(ctx, meta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			handle, err := client.OpenCollection(ctx, "app.fam_id")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			ref := CollectionHandleRef(handle)
+
+			ids := make([][]byte, 16)
+			docs := make([][]byte, 16)
+			for i := 0; i < 16; i++ {
+				id := fmt.Sprintf("u%02d", i)
+				ids[i] = []byte(id)
+				docs[i] = encodeWireTestDoc(t, format, fmt.Sprintf(`{"_id":%q,"tier1_seq":%d}`, id, i))
+			}
+			if _, err := client.InsertBatch(ctx, "app.fam_id", format, ids, docs, AckVisible); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			mut := collections.DocumentMutation{
+				Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "tier1_seq", Value: collections.FieldInt64(1)}},
+			}
+			res, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+				DocumentID:       []byte("u11"),
+				Mutation:         &mut,
+				ReturnNew:        true,
+				MaxScanDocuments: 1,
+			})
+			if err != nil || !res.Found {
+				t.Fatalf("FindAndModify(DocumentID=u11) = (%+v, %v), want Found=true", res, err)
+			}
+			m := decodeWireTestDocMap(t, format, res.Document)
+			if m["_id"] != "u11" {
+				t.Fatalf("got _id=%v want u11", m["_id"])
+			}
+			if got, ok := m["tier1_seq"].(float64); !ok || int64(got) != 12 {
+				t.Fatalf("got tier1_seq=%v (%T) want 12", m["tier1_seq"], m["tier1_seq"])
+			}
+		})
+	}
+}

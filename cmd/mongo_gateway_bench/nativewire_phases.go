@@ -777,18 +777,10 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 						break
 					}
 					ordinal := benchmarkDocumentOrdinal(i, 43, cfg.Documents)
-					var pred collections.FieldPredicate
-					if cfg.DocumentShape != documentShapeYCSB && cfg.SecondaryIndexes >= 1 {
-						pred = collections.FieldPredicate{Field: "email", Op: collections.FilterOpEq, Value: collections.FieldString(benchmarkEmail(ordinal))}
-					} else {
-						pred = collections.FieldPredicate{Field: "_id", Op: collections.FilterOpEq, Value: collections.FieldString(benchmarkIDForShape(cfg.DocumentShape, ordinal))}
-					}
 					req := collections.FindAndModifyRequest{
-						Filter: collections.DocumentFilter{
-							Predicates: []collections.FieldPredicate{pred},
-						},
-						Mutation:  &mut,
-						ReturnNew: true,
+						DocumentID: nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal),
+						Mutation:   &mut,
+						ReturnNew:  true,
 					}
 					begin := time.Now()
 					res, err := client.FindAndModify(ctx, ref, req)

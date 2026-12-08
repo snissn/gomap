@@ -21,6 +21,11 @@ type FindAndModifySort struct {
 // FindAndModifyRequest configures Collection.FindAndModify across template-v1,
 // BSON, and JSON collections.
 type FindAndModifyRequest struct {
+	// DocumentID optionally targets a single document directly by its
+	// collection primary key, bypassing index and collection scans. When
+	// non-empty, FindAndModify still enforces Filter (if non-empty) atomically
+	// before applying the remove, replacement, or mutation.
+	DocumentID       []byte
 	Filter           DocumentFilter
 	Sort             *FindAndModifySort
 	Remove           bool
@@ -114,6 +119,36 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	maxScan := req.MaxScanDocuments
 	if maxScan <= 0 {
 		maxScan = req.Filter.MaxScanDocuments
+	}
+
+	// Fast path: direct primary-key lookup when the caller specifies the exact
+	// collection DocumentID. Sort is a no-op over at most one candidate.
+	if len(req.DocumentID) > 0 {
+		var mat *StoredDocumentJSONMaterializer
+		var err error
+		if format == DocumentFormatTemplateV1 {
+			mat, err = c.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return FindAndModifyResult{}, err
+			}
+			defer func() { _ = mat.Close() }()
+		}
+		var jsonScratch []byte
+		res, matched, err := c.tryApplyFindAndModifyToID(req.DocumentID, format, req, compiledFilter, mat, &jsonScratch)
+		if err != nil {
+			return FindAndModifyResult{}, err
+		}
+		if matched {
+			return res, nil
+		}
+		if req.Upsert {
+			upsertReq := req
+			if len(upsertReq.UpsertID) == 0 {
+				upsertReq.UpsertID = req.DocumentID
+			}
+			return c.findAndModifyUpsert(format, upsertReq, compiledFilter, mat, &jsonScratch)
+		}
+		return FindAndModifyResult{}, nil
 	}
 
 	// Fast path: index-ordered ascending sort scan when a single-field

@@ -2322,9 +2322,16 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	var prebuilt []bson.D
 	var prebuiltRaw []bson.Raw
 	var prebuiltRawCommands []bson.Raw
+	var prebuiltNative [][]byte
 	extraIndexFields := effectiveDocExtraIndexFields(cfg)
 	if cfg.PrebuildDocuments {
-		if shouldPrebuildRawInsertCommands(cfg) {
+		if cfg.Target == "treedb" && (cfg.ClientMode == clientModeNativeWireInproc || cfg.ClientMode == clientModeNativeWireTCP) {
+			var err error
+			prebuiltNative, err = nativeWirePrebuildStoredDocuments(cfg, nil, nil)
+			if err != nil {
+				return nil, fmt.Errorf("prebuild nativewire documents: %w", err)
+			}
+		} else if shouldPrebuildRawInsertCommands(cfg) {
 			writeConcern := ""
 			if cfg.Target == "mongo" {
 				writeConcern = cfg.MongoWriteConcern
@@ -2390,9 +2397,10 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 			}
 			return phase, err
 		}
-		return runLoadPhaseWithPrebuiltCommands(ctx, cfg, target, coll, prebuilt, prebuiltRaw, prebuiltRawCommands)
+		return runLoadPhaseWithPrebuiltCommands(ctx, cfg, target, coll, prebuilt, prebuiltRaw, prebuiltRawCommands, prebuiltNative)
 	})
 	prebuilt = nil
+	prebuiltNative = nil
 	prebuiltRaw = nil
 	prebuiltRawCommands = nil
 	if err != nil {
@@ -4494,10 +4502,10 @@ func cfgHasAnySecondaryIndex(cfg config) bool {
 }
 
 func runLoadPhase(ctx context.Context, cfg config, target *benchTarget, coll *mongo.Collection, prebuilt []bson.D, prebuiltRaw []bson.Raw) (phaseResult, error) {
-	return runLoadPhaseWithPrebuiltCommands(ctx, cfg, target, coll, prebuilt, prebuiltRaw, nil)
+	return runLoadPhaseWithPrebuiltCommands(ctx, cfg, target, coll, prebuilt, prebuiltRaw, nil, nil)
 }
 
-func runLoadPhaseWithPrebuiltCommands(ctx context.Context, cfg config, target *benchTarget, coll *mongo.Collection, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltRawCommands []bson.Raw) (phaseResult, error) {
+func runLoadPhaseWithPrebuiltCommands(ctx context.Context, cfg config, target *benchTarget, coll *mongo.Collection, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltRawCommands []bson.Raw, prebuiltNative [][]byte) (phaseResult, error) {
 	if cfg.Target == "treedb" && cfg.ClientMode == clientModeRawWire {
 		return runTreeDBRawWireLoadPhase(ctx, cfg, target, prebuilt, prebuiltRaw)
 	}
@@ -4505,10 +4513,10 @@ func runLoadPhaseWithPrebuiltCommands(ctx context.Context, cfg config, target *b
 		return runTreeDBRawWireTCPLoadPhase(ctx, cfg, target, prebuilt, prebuiltRaw)
 	}
 	if cfg.Target == "treedb" && cfg.ClientMode == clientModeNativeWireInproc {
-		return runTreeDBNativeWireInprocLoadPhase(ctx, cfg, target, prebuilt, prebuiltRaw)
+		return runTreeDBNativeWireInprocLoadPhase(ctx, cfg, target, prebuilt, prebuiltRaw, prebuiltNative)
 	}
 	if cfg.Target == "treedb" && cfg.ClientMode == clientModeNativeWireTCP {
-		return runTreeDBNativeWireTCPLoadPhase(ctx, cfg, target, prebuilt, prebuiltRaw)
+		return runTreeDBNativeWireTCPLoadPhase(ctx, cfg, target, prebuilt, prebuiltRaw, prebuiltNative)
 	}
 	if cfg.ClientMode == clientModeDriverCommand {
 		return runDriverCommandLoadPhase(ctx, cfg, target.client.Database(cfg.Database), prebuilt, prebuiltRaw)
@@ -6518,16 +6526,19 @@ func runTreeDBRawWireTCPLoadPhase(ctx context.Context, cfg config, target *bench
 	})
 }
 
-func runTreeDBNativeWireInprocLoadPhase(ctx context.Context, cfg config, target *benchTarget, prebuilt []bson.D, prebuiltRaw []bson.Raw) (phaseResult, error) {
+func runTreeDBNativeWireInprocLoadPhase(ctx context.Context, cfg config, target *benchTarget, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltNative [][]byte) (phaseResult, error) {
 	if target == nil || target.nativeServer == nil {
 		return phaseResult{}, errors.New("native-wire-inproc client mode requires an in-process nativewire server")
 	}
 	if err := ensureNativeWireBenchmarkCollection(cfg, target); err != nil {
 		return phaseResult{}, err
 	}
-	prebuiltNative, err := nativeWirePrebuildStoredDocuments(cfg, prebuilt, prebuiltRaw)
-	if err != nil {
-		return phaseResult{}, err
+	if prebuiltNative == nil {
+		var err error
+		prebuiltNative, err = nativeWirePrebuildStoredDocuments(cfg, prebuilt, prebuiltRaw)
+		if err != nil {
+			return phaseResult{}, err
+		}
 	}
 	producers := effectiveLoadProducers(cfg.Documents, cfg.BatchSize, cfg.InsertProducers)
 	clients := make([]*nativewire.Client, producers)
@@ -6561,16 +6572,19 @@ func runTreeDBNativeWireInprocLoadPhase(ctx context.Context, cfg config, target 
 	})
 }
 
-func runTreeDBNativeWireTCPLoadPhase(ctx context.Context, cfg config, target *benchTarget, prebuilt []bson.D, prebuiltRaw []bson.Raw) (phaseResult, error) {
+func runTreeDBNativeWireTCPLoadPhase(ctx context.Context, cfg config, target *benchTarget, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltNative [][]byte) (phaseResult, error) {
 	if target == nil || target.nativeAddr == "" {
 		return phaseResult{}, errors.New("native-wire-tcp client mode requires a nativewire listener")
 	}
 	if err := ensureNativeWireBenchmarkCollection(cfg, target); err != nil {
 		return phaseResult{}, err
 	}
-	prebuiltNative, err := nativeWirePrebuildStoredDocuments(cfg, prebuilt, prebuiltRaw)
-	if err != nil {
-		return phaseResult{}, err
+	if prebuiltNative == nil {
+		var err error
+		prebuiltNative, err = nativeWirePrebuildStoredDocuments(cfg, prebuilt, prebuiltRaw)
+		if err != nil {
+			return phaseResult{}, err
+		}
 	}
 	producers := effectiveLoadProducers(cfg.Documents, cfg.BatchSize, cfg.InsertProducers)
 	clients := make([]*nativewire.Client, producers)
@@ -6892,12 +6906,50 @@ func nativeWirePrebuildStoredDocuments(cfg config, prebuilt []bson.D, prebuiltRa
 	}
 	extra := effectiveDocExtraIndexFields(cfg)
 	out := make([][]byte, cfg.Documents)
-	for i := range out {
-		doc, err := nativeWireStoredDocumentWithExtra(cfg.TreeDBDocumentFormat, cfg.DocumentShape, extra, i, prebuilt, prebuiltRaw, nil)
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 || cfg.Documents < 4096 {
+		workers = 1
+	}
+	if workers == 1 {
+		for i := range out {
+			doc, err := nativeWireStoredDocumentWithExtra(cfg.TreeDBDocumentFormat, cfg.DocumentShape, extra, i, prebuilt, prebuiltRaw, nil)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = doc
+		}
+		return out, nil
+	}
+	chunk := (cfg.Documents + workers - 1) / workers
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		lo := w * chunk
+		if lo >= cfg.Documents {
+			break
+		}
+		hi := lo + chunk
+		if hi > cfg.Documents {
+			hi = cfg.Documents
+		}
+		wg.Add(1)
+		go func(workerIdx, start, end int) {
+			defer wg.Done()
+			for i := start; i < end; i++ {
+				doc, err := nativeWireStoredDocumentWithExtra(cfg.TreeDBDocumentFormat, cfg.DocumentShape, extra, i, prebuilt, prebuiltRaw, nil)
+				if err != nil {
+					errs[workerIdx] = err
+					return
+				}
+				out[i] = doc
+			}
+		}(w, lo, hi)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		out[i] = doc
 	}
 	return out, nil
 }
@@ -6977,6 +7029,21 @@ func benchmarkBSONRawWithExtra(i int, shape string, extraIndexFields int, prebui
 	return bson.Raw(raw), nil
 }
 
+var nativeWireBenchmarkBio96 = strings.Repeat("x", 96)
+
+func appendTwoDigits(dst []byte, n int) []byte {
+	return append(dst, byte('0'+(n/10)%10), byte('0'+n%10))
+}
+
+func appendFourDigits(dst []byte, n int) []byte {
+	return append(dst,
+		byte('0'+(n/1000)%10),
+		byte('0'+(n/100)%10),
+		byte('0'+(n/10)%10),
+		byte('0'+n%10),
+	)
+}
+
 func nativeWireBenchmarkJSONDocument(i int, shape string, extraIndexFields int, prebuilt []bson.D) ([]byte, error) {
 	if prebuilt != nil {
 		return bson.MarshalExtJSON(prebuilt[i], false, false)
@@ -6989,27 +7056,45 @@ func nativeWireBenchmarkJSONDocument(i int, shape string, extraIndexFields int, 
 		return bson.MarshalExtJSON(bson.Raw(raw), false, false)
 	}
 	city := benchmarkCity(i)
-	var b strings.Builder
-	b.Grow(320 + extraIndexFields*28)
-	fmt.Fprintf(&b,
-		`{"_id":%q,"email":%q,"city":%q,"age":%d,"active":%t,"score":%.1f,"tags":[%q,%q],"profile":{"rank":%d,"bio":%q}`,
-		benchmarkID(i),
-		benchmarkEmail(i),
-		city,
-		int64(18+(i%67)),
-		i%2 == 0,
-		float64(i%1000)/10.0,
-		city,
-		fmt.Sprintf("bucket-%02d", i%32),
-		int32(i%1000),
-		strings.Repeat("x", 96),
-	)
+	buf := make([]byte, 0, 320+extraIndexFields*28)
+	buf = append(buf, `{"_id":"`...)
+	buf = append(buf, benchmarkID(i)...)
+	buf = append(buf, `","email":"`...)
+	buf = append(buf, benchmarkEmail(i)...)
+	buf = append(buf, `","city":"`...)
+	buf = append(buf, city...)
+	buf = append(buf, `","age":`...)
+	buf = strconv.AppendInt(buf, int64(18+(i%67)), 10)
+	if i%2 == 0 {
+		buf = append(buf, `,"active":true,"score":`...)
+	} else {
+		buf = append(buf, `,"active":false,"score":`...)
+	}
+	scoreTenths := i % 1000
+	buf = strconv.AppendInt(buf, int64(scoreTenths/10), 10)
+	buf = append(buf, '.')
+	buf = append(buf, byte('0'+scoreTenths%10))
+	buf = append(buf, `,"tags":["`...)
+	buf = append(buf, city...)
+	buf = append(buf, `","bucket-`...)
+	buf = appendTwoDigits(buf, i%32)
+	buf = append(buf, `"],"profile":{"rank":`...)
+	buf = strconv.AppendInt(buf, int64(i%1000), 10)
+	buf = append(buf, `,"bio":"`...)
+	buf = append(buf, nativeWireBenchmarkBio96...)
+	buf = append(buf, `"}`...)
 	for k := 0; k < extraIndexFields; k++ {
 		fieldIdx := 3 + k
-		fmt.Fprintf(&b, `,%q:%q`, extraSecondaryIndexFieldName(fieldIdx), fmt.Sprintf("v-%02d-%04d", fieldIdx, i%256))
+		buf = append(buf, `,"`...)
+		buf = append(buf, extraSecondaryIndexFieldName(fieldIdx)...)
+		buf = append(buf, `":"v-`...)
+		buf = appendTwoDigits(buf, fieldIdx)
+		buf = append(buf, '-')
+		buf = appendFourDigits(buf, i%256)
+		buf = append(buf, '"')
 	}
-	b.WriteByte('}')
-	return []byte(b.String()), nil
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 func rawWireDocuments(start, end int, shape string, prebuilt []bson.D, prebuiltRaw []bson.Raw) ([]wire.Document, error) {
