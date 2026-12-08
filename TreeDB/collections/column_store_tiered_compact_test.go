@@ -1267,6 +1267,83 @@ func TestL0BufferTransientCloseFlushDrainsDirectlyOnCheckpoint(t *testing.T) {
 	}
 }
 
+func TestL0BufferTransientCloseAndCheckpointFailureDoesNotRecurse(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() { _ = d.Close() }()
+
+	col := tieredCompactCreateCollection(t, mgr, "no_recurse_events", tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	ids, docs := tieredCompactMakeBatch(1, 3)
+	if res, err := col.InsertBatchColumnarBuffered(ids, docs); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	// Fail BOTH mgr.Close() (attempt 1) AND the first d.Checkpoint() retry
+	// (attempt 2), then succeed on the second d.Checkpoint() (attempt 3).
+	// Verify that failing inside tempMgr does NOT recurse into closeAndFlush().
+	var attempts atomic.Int32
+	restore := setTypedColumnL0BufferBeforeFlushTestHook(func() error {
+		n := attempts.Add(1)
+		if n <= 2 {
+			return fmt.Errorf("injected transient flush failure #%d", n)
+		}
+		return nil
+	})
+	defer restore()
+
+	if err := mgr.Close(); err == nil {
+		t.Fatal("expected mgr.Close() to fail on attempt 1")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("attempts after mgr.Close()=%d want 1", got)
+	}
+
+	// First d.Checkpoint() fails on attempt 2 and MUST return promptly with
+	// exactly 1 attempt (no recursive tempMgr teardown loop).
+	if err := d.Checkpoint(); err == nil {
+		t.Fatal("expected first d.Checkpoint() to fail on attempt 2")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("attempts after failing d.Checkpoint()=%d want 2 (no recursion)", got)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 3 {
+		t.Fatalf("BufferedRows after failing d.Checkpoint()=%d want 3", got)
+	}
+
+	// Second d.Checkpoint() succeeds on attempt 3 and drains all 3 rows.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("second d.Checkpoint() failed: %v", err)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("attempts after succeeding d.Checkpoint()=%d want 3", got)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows after succeeding d.Checkpoint()=%d want 0", got)
+	}
+	_ = d.Close()
+
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("no_recurse_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for _, id := range ids {
+		doc, getErr := reopenedCol.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+}
+
 func TestL0BufferRenameDropTargetRetiresBufferedDestination(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)

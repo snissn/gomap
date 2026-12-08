@@ -286,6 +286,7 @@ type typedColumnL0BufferKey struct {
 var (
 	typedColumnL0Buffers                   sync.Map // map[typedColumnL0BufferKey]*typedColumnL0BufferState
 	typedColumnBgWorkers                   sync.Map // map[*Collection]*BackgroundColumnCompactionController
+	typedColumnTempDrainManagers           sync.Map // map[*CollectionManager]struct{}
 	typedColumnL0BufferBeforeFlushHookMu   sync.RWMutex
 	typedColumnL0BufferBeforeFlushTestHook func() error
 )
@@ -508,6 +509,11 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 	if m == nil {
 		return nil
 	}
+	// Temporary drain managers created inside flushColumnarBufferLocked must
+	// never re-enter shared-buffer shutdown for other buffers on the same DB.
+	if _, isTemp := typedColumnTempDrainManagers.Load(m); isTemp {
+		return nil
+	}
 	var workers []*BackgroundColumnCompactionController
 	typedColumnBgWorkers.Range(func(key, value any) bool {
 		col, _ := key.(*Collection)
@@ -713,15 +719,23 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 			// Open a hook-free temporary unrestricted manager on state.db so
 			// DB.Checkpoint() can always drain retained rows even after the
 			// submitting manager closed following a transient flush failure.
+			// Register it in typedColumnTempDrainManagers so closing tempMgr
+			// cleans up only tempMgr's own resources without re-entering
+			// shared-buffer shutdown (preventing recursion on repeated errors).
 			tempMgr := newCollectionManager(state.db, collectionManagerOptions{
 				registerBackendHooks:    false,
 				skipChangeStreamRestore: true,
 			})
+			typedColumnTempDrainManagers.Store(tempMgr, struct{}{})
+			cleanupTemp := func() {
+				defer typedColumnTempDrainManagers.Delete(tempMgr)
+				_ = tempMgr.Close()
+			}
 			if tempCol, openErr := tempMgr.OpenCollection(state.name); openErr == nil {
 				flusher = tempCol
-				closeTempMgr = func() { _ = tempMgr.Close() }
+				closeTempMgr = cleanupTemp
 			} else {
-				_ = tempMgr.Close()
+				cleanupTemp()
 			}
 		}
 	}
