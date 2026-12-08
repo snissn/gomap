@@ -147,7 +147,7 @@ func (p *parser) parseMaintenance() (Stmt, error) {
 // "( name [arg] [, ...] )" and validates it for the given command.
 func (p *parser) parseMaintenanceOptions(stmt *MaintenanceStmt, cmd string) error {
 	p.advance() // consume (
-	onlyDBStats, full, parallel := false, false, false
+	onlyDBStats, skipDBStats, full, parallel, hasBufLimit := false, false, false, false, false
 	for {
 		if p.cur.Kind != TokIdent && p.cur.Kind != TokQuotedIdent && !isKeywordToken(p.cur.Kind) {
 			return fmt.Errorf("%w: expected %s option name, got %q at offset %d", ErrSyntax, cmd, p.cur.Raw, p.cur.Pos)
@@ -155,6 +155,9 @@ func (p *parser) parseMaintenanceOptions(stmt *MaintenanceStmt, cmd string) erro
 		name := p.cur.Raw
 		if p.cur.Kind != TokQuotedIdent {
 			name = strings.ToLower(name)
+		}
+		if name == "analyse" {
+			name = "analyze"
 		}
 		p.advance()
 		arg, hasArg := "", false
@@ -177,14 +180,20 @@ func (p *parser) parseMaintenanceOptions(stmt *MaintenanceStmt, cmd string) erro
 			if !hasArg {
 				return &maintenanceError{msg: fmt.Sprintf("%s requires a parameter", name), base: ErrSyntax}
 			}
-		case "parallel":
-			n, err := strconv.Atoi(arg)
-			if !hasArg || err != nil || n < 0 || n > 1024 {
-				return errors.New("parallel workers for vacuum must be between 0 and 1024")
+			if !isValidBufferUsageLimit(arg) {
+				return &SQLStateError{Code: "22023", Message: fmt.Sprintf("invalid value for parameter \"buffer_usage_limit\": %q", arg)}
 			}
-			parallel = true
+			hasBufLimit = true
+		case "parallel":
+			n, err := strconv.Atoi(strings.TrimSpace(arg))
+			if !hasArg || err != nil || n < 0 || n > 1024 {
+				return &SQLStateError{Code: "22023", Message: "parallel workers for vacuum must be between 0 and 1024"}
+			}
+			if n > 0 {
+				parallel = true
+			}
 		case "index_cleanup":
-			if arg != "auto" {
+			if !strings.EqualFold(strings.TrimSpace(arg), "auto") {
 				if _, err := maintenanceBool(name, arg, hasArg); err != nil {
 					return err
 				}
@@ -201,6 +210,8 @@ func (p *parser) parseMaintenanceOptions(stmt *MaintenanceStmt, cmd string) erro
 				full = b
 			case "only_database_stats":
 				onlyDBStats = b
+			case "skip_database_stats":
+				skipDBStats = b
 			}
 		}
 		if p.cur.Kind == TokComma {
@@ -213,12 +224,33 @@ func (p *parser) parseMaintenanceOptions(stmt *MaintenanceStmt, cmd string) erro
 		break
 	}
 	if full && parallel {
-		return errors.New("VACUUM FULL cannot be performed in parallel")
+		return &SQLStateError{Code: "0A000", Message: "VACUUM FULL cannot be performed in parallel"}
+	}
+	if full && hasBufLimit {
+		return &SQLStateError{Code: "0A000", Message: "BUFFER_USAGE_LIMIT cannot be specified for VACUUM FULL"}
+	}
+	if onlyDBStats && skipDBStats {
+		return &SQLStateError{Code: "0A000", Message: "ONLY_DATABASE_STATS cannot be specified with SKIP_DATABASE_STATS"}
 	}
 	if onlyDBStats && p.cur.Kind != TokEOF && p.cur.Kind != TokSemicolon {
-		return errors.New("ONLY_DATABASE_STATS cannot be specified with a list of tables")
+		return &SQLStateError{Code: "0A000", Message: "ONLY_DATABASE_STATS cannot be specified with a list of tables"}
 	}
 	return nil
+}
+
+func isValidBufferUsageLimit(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return false
+	}
+	for _, suf := range []string{"tb", "gb", "mb", "kb", "b"} {
+		if strings.HasSuffix(s, suf) {
+			s = strings.TrimSpace(strings.TrimSuffix(s, suf))
+			break
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return err == nil && n >= 0
 }
 
 // maintenanceOptionNames lists the PG17 utility options accepted per command.
@@ -233,13 +265,13 @@ func maintenanceBool(name, arg string, hasArg bool) (bool, error) {
 	if !hasArg {
 		return true, nil
 	}
-	switch arg {
-	case "true", "on", "1", "yes":
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "true", "t", "on", "1", "yes", "y":
 		return true, nil
-	case "false", "off", "0", "no":
+	case "false", "f", "off", "0", "no", "n":
 		return false, nil
 	}
-	return false, fmt.Errorf("%s requires a Boolean value", name)
+	return false, &SQLStateError{Code: "22023", Message: fmt.Sprintf("%s requires a Boolean value", name)}
 }
 
 // parseMaintenanceTargets parses an optional "table [ (col [, ...]) ] [, ...]" list.
@@ -310,7 +342,11 @@ func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, ar
 		if !found {
 			if stmt.Kind != MaintenanceCluster {
 				// PostgreSQL skips views with a WARNING for VACUUM/ANALYZE.
-				if _, isView, vErr := lookupView(ctx, c.connector.mgr, t.Table); vErr == nil && isView {
+				_, isView, vErr := lookupView(ctx, c.connector.mgr, t.Table)
+				if vErr != nil {
+					return nil, vErr
+				}
+				if isView {
 					continue
 				}
 			}
@@ -320,7 +356,7 @@ func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, ar
 			return nil, err
 		}
 		if stmt.Index != "" && !maintenanceHasIndex(meta, t.Table, stmt.Index) {
-			return nil, &maintenanceError{msg: fmt.Sprintf("index \"%s\" for table \"%s\" does not exist", stmt.Index, t.Table), base: collections.ErrIndexNotFound}
+			return nil, &SQLStateError{Code: "42704", Message: fmt.Sprintf("index \"%s\" for table \"%s\" does not exist", stmt.Index, t.Table)}
 		}
 	}
 	return driver.RowsAffected(0), nil
