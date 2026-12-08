@@ -86,6 +86,8 @@ type Connector struct {
 	colCacheMu     sync.Mutex
 	colCache       map[string]*cachedCollectionHandle
 	colCacheClosed bool
+
+	roles roleRegistry // CREATE/ALTER/DROP ROLE catalog (roles.go)
 }
 
 type cachedCollectionHandle struct {
@@ -1159,6 +1161,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	ctx = c.withSeqSession(ctx)
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
+	}
+	if rs, ok := stmt.(*RoleStmt); ok {
+		return c.execRoleStmt(ctx, rs, args)
 	}
 	if c.activeTx != nil {
 		return c.execDMLASTInTx(ctx, stmt, args)
