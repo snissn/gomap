@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -575,9 +576,10 @@ func rowValueToQueryValueForGenPatch(sc collections.RowColumnDef, rv collections
 }
 
 // recomputeGeneratedColsOnTuple recomputes every generated column in schema
-// directly on tuple (used by foreign-key referential actions) and validates
-// enum constraints when mgr is provided.
-func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema, tuple []query.Value) error {
+// directly on tuple (used by foreign-key referential actions), validates enum
+// constraints when mgr is provided, and rejects changes to a generated primary
+// key column when existingID is non-empty.
+func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema, existingID []byte, tuple []query.Value) error {
 	if !rowSchemaHasGeneratedCols(schema) {
 		return nil
 	}
@@ -601,6 +603,15 @@ func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.Collect
 		if ut, isEnum := enumCols[sc.Name]; isEnum {
 			if err := validateRowValueForEnum(ut, rv); err != nil {
 				return err
+			}
+		}
+		if sc.PrimaryKey && len(existingID) > 0 {
+			newID, idErr := rowValueToIDBytes(sc, rv)
+			if idErr != nil {
+				return idErr
+			}
+			if !bytes.Equal(newID, existingID) {
+				return fmt.Errorf("%w: referential action updating generated PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, sc.Name)
 			}
 		}
 		tuple[si] = rowValueToQueryValueForGenPatch(sc, rv)

@@ -3069,6 +3069,11 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
+		if hasDeclaredIDCol && pkSchemaIdx < 0 && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
+			genID := nextAutoRowID()
+			cells[idSchemaIdx] = collections.RowString(string(genID))
+			explicitID = genID
+		}
 		if rowSchemaHasGeneratedCols(schema) {
 			if err := evalGeneratedColsOnRowValues(stmt.Table, schema, cells); err != nil {
 				return nil, nil, err

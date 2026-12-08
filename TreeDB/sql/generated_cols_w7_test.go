@@ -617,4 +617,40 @@ func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
 	if got != 30 {
 		t.Fatalf("like_qual_dst g = %d, want 30", got)
 	}
+
+	// 5. FK ON UPDATE CASCADE that would change a child's generated PRIMARY KEY must fail closed.
+	w7GenColsExec(t, db, `CREATE TABLE fk_pk_parent (id INT PRIMARY KEY) ENGINE = row`)
+	w7GenColsExec(t, db, `
+		CREATE TABLE fk_pk_child (
+			pid INT NOT NULL REFERENCES fk_pk_parent(id) ON UPDATE CASCADE,
+			cid INT GENERATED ALWAYS AS (pid * 10) STORED PRIMARY KEY
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO fk_pk_parent (id) VALUES (3)`)
+	w7GenColsExec(t, db, `INSERT INTO fk_pk_child (pid) VALUES (3)`)
+	if _, err := db.ExecContext(ctx, `UPDATE fk_pk_parent SET id = 4 WHERE id = 3`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("FK cascade changing generated PK: want ErrUnsupportedSQL, got %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT cid FROM fk_pk_child WHERE cid = 30`).Scan(&got); err != nil {
+		t.Fatalf("select fk_pk_child after rejected cascade: %v", err)
+	}
+	if got != 30 {
+		t.Fatalf("fk_pk_child cid = %d, want 30", got)
+	}
+
+	// 6. Generated column referencing an omitted nullable declared _id sees the auto-assigned _id.
+	w7GenColsExec(t, db, `
+		CREATE TABLE gen_auto_id (
+			_id TEXT,
+			tag TEXT GENERATED ALWAYS AS ('id:' || _id) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO gen_auto_id DEFAULT VALUES`)
+	var autoID, tag string
+	if err := db.QueryRowContext(ctx, `SELECT _id, tag FROM gen_auto_id`).Scan(&autoID, &tag); err != nil {
+		t.Fatalf("select gen_auto_id: %v", err)
+	}
+	if autoID == "" || tag != "id:"+autoID {
+		t.Fatalf("gen_auto_id got (_id=%q, tag=%q), want non-empty _id with tag=\"id:\"+_id", autoID, tag)
+	}
 }
