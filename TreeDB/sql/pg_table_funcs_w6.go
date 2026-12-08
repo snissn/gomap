@@ -37,7 +37,7 @@ func isPGTableFunc(name string) bool {
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		return true
 	}
-	return false
+	return isW7JSONTableFunc(name)
 }
 
 func isRecordTableFunc(name string) bool {
@@ -55,7 +55,7 @@ func isW6OrdinalityTableFunc(name string) bool {
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		return true
 	}
-	return false
+	return isW7JSONTableFunc(name)
 }
 
 // parseTableFuncAliasAndCols parses the optional [AS] alias [(col [type], ...)]
@@ -604,11 +604,10 @@ func makeNullRecordRow(colCount int, withOrd bool, ord int64) []query.Value {
 }
 
 func newJSONTableFuncDecoder(fn string, arg query.Value) (*json.Decoder, error) {
-	raw, err := tableFuncArgText(fn, 0, arg)
+	rawBytes, err := jsonTableFuncInputBytes(fn, arg)
 	if err != nil {
 		return nil, err
 	}
-	rawBytes := []byte(raw)
 	if !json.Valid(rawBytes) {
 		return nil, pgTableFuncErr(sqlStateInvalidTextRepr, "invalid input syntax for type %s", jsonTypeNameForFunc(fn))
 	}

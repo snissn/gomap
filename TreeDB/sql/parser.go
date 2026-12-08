@@ -891,6 +891,11 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		wantMin, wantMax = 2, 3
 	case "JSON_TO_RECORD", "JSONB_TO_RECORD", "JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		wantMin, wantMax = 1, 1
+	case "JSON_ARRAY_ELEMENTS", "JSONB_ARRAY_ELEMENTS",
+		"JSON_ARRAY_ELEMENTS_TEXT", "JSONB_ARRAY_ELEMENTS_TEXT",
+		"JSON_EACH", "JSONB_EACH",
+		"JSON_EACH_TEXT", "JSONB_EACH_TEXT":
+		wantMin, wantMax = 1, 1
 	default:
 		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tableName)
 	}
@@ -918,7 +923,7 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		return nil, fmt.Errorf("%w: %s requires %d to %d arguments, got %d", ErrSyntax, strings.ToLower(upper), wantMin, wantMax, len(args))
 	}
 	tf := &TableFunc{Name: upper, Args: args}
-	if (upper == "UNNEST" || upper == "GENERATE_SERIES" || isW6OrdinalityTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
+	if (upper == "UNNEST" || upper == "GENERATE_SERIES" || isW6OrdinalityTableFunc(upper) || isW7JSONTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
 		p.advance()
 		p.advance()
 		tf.WithOrdinality = true
@@ -5670,7 +5675,7 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 // appendOnJoin attaches an ON-based join; later joins chain left-associatively
 // through ExtraJoins, which execMemJoin applies to the accumulated source.
 func appendOnJoin(stmt *SelectStmt, j *JoinClause) {
-	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil {
+	if j.IsRight || j.IsFull || j.Subquery != nil || j.TableFunc != nil || j.OnExpr != nil || stmt.Join != nil || j.Lateral {
 		stmt.HasExtended = true
 	}
 	if stmt.Join == nil {

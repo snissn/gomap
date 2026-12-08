@@ -396,14 +396,9 @@ func TestPGTableFuncsW6_CorrelatedAndMemBudget(t *testing.T) {
 		t.Fatalf("non-correlated lateral jsonb_to_record: got %v, want %v", got, want)
 	}
 
-	// Correlated arguments fail closed with ErrUnsupportedSQL.
+	// Non-LATERAL correlated arguments fail closed with ErrUnsupportedSQL.
 	for _, q := range []string{
-		`SELECT * FROM w6_tf_src t, LATERAL string_to_table(t.s, ',') AS u(v)`,
 		`SELECT * FROM w6_tf_src t, string_to_table((SELECT t.s), ',') AS u(v)`,
-		`SELECT * FROM w6_tf_src t, LATERAL regexp_split_to_table(t.s, ',') AS u(v)`,
-		`SELECT * FROM w6_tf_src t, LATERAL json_to_record(t.doc) AS j(k int)`,
-		`SELECT * FROM w6_tf_src t, LATERAL jsonb_to_record(t.doc) AS j(k int)`,
-		`SELECT * FROM w6_tf_src t, LATERAL jsonb_to_recordset(t.doc) AS j(k int)`,
 	} {
 		pgTableFuncsW6AssertUnsupported(t, db, q)
 	}
