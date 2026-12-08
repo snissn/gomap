@@ -578,7 +578,7 @@ func mapSQLColumnTypeWithMgr(mgr *collections.CollectionManager, col ColumnDef) 
 		return mappedSQLColumnType{}, lErr
 	}
 	if ok && (ut.Kind == UserTypeEnum || ut.Kind == UserTypeComposite) {
-		return mapSQLColumnType("TEXT")
+		return mapSQLColumnType(ColumnDef{Type: "TEXT"})
 	}
 	return mappedSQLColumnType{}, err
 }
