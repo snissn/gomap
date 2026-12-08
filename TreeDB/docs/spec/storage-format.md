@@ -6152,7 +6152,7 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | ASCII `"T3IX"` |
 | `4` | 4 | `version` | `uint32(1)` |
-| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon`; Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon`; Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
 | `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
 
 ### Contiguous Postings Section
@@ -6193,9 +6193,18 @@ occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
   - `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
   - `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
     `docIndex / 128`
-  - `numBlocks` block payloads. Each document in the block encodes `tf` (`uvarint`,
-    `>= 1`) followed by `tf` non-decreasing delta-encoded positions (`pos[0]` as
-    `uvarint`, `pos[k] - pos[k-1]` as `uvarint`).
+  - `numBlocks` block payloads. When `posBlockSkip` (`flags & (1<<4)`) is set
+    (enabled automatically by `TextV3Writer` whenever `StorePositions` is true),
+    each block with `blockDocs` documents (`1..128`) begins with
+    `numSub - 1` little-endian `uint32` sub-block byte offsets (where
+    `numSub = ceil(blockDocs / 16)`, i.e. `0..7` entries for 16-doc sub-blocks)
+    relative to the start of the block's document data, enabling O(1) jump to
+    sub-block `(docIndex % 128) / 16` before decoding at most 15 documents. When
+    `posBlockSkip` is clear, block payloads omit the sub-block offset header and
+    remain 100% readable for backward compatibility.
+  - Each document in the block encodes `tf` (`uvarint`, `>= 1`) followed by `tf`
+    non-decreasing delta-encoded positions (`pos[0]` as `uvarint`,
+    `pos[k] - pos[k-1]` as `uvarint`).
 
 ### Block-Indexed Front-Coded Lexicon Section
 
@@ -6221,10 +6230,19 @@ is enabled via `CompressLexicon`):
 - **Footer** (`[footerOff, footerOff+footerLen)`): fixed 72-byte header
   (`version uint32`, `flags uint32`, `docCount uint32`, `termCount uint32`,
   `postingsOff/Len uint64`, `positionsOff/Len uint64`, `lexiconOff/Len uint64`,
-  `lexiconBlockSize uint32`, `numLexiconBlocks uint32`) followed by
+  `lexiconBlockSize uint32`, `numLexiconBlocks uint32`), followed by
   `numLexiconBlocks` sparse index entries (`firstTermLen` uvarint + `firstTerm`,
   `blockOff` relative to `lexiconOff` uvarint, `blockLen` uvarint, `termCount`
-  uvarint).
+  uvarint), followed optionally when `footerHotTerms` (`flags & (1<<3)`) is set
+  by a ZSTD-compressed hot-term lexicon table (`compressedLen uint32` +
+  `compressedLen` ZSTD frame bytes). The decompressed hot-term table stores
+  `hotCount` (`uint32`, `<= termCount`) followed by `hotCount` strictly sorted
+  front-coded entries in the same field layout as a lexicon block
+  (`sharedPrefixLen`, `suffixLen`, `suffix`, `docFreq`, `postingsOff`,
+  `postingsLen`, plus `positionsOff`, `positionsLen` when `hasPositions` is set).
+  `OpenTextV3Reader` decodes the hot-term table once into memory (validating all
+  bounds fail-closed) so `LookupTerm` and `LookupTermsBatch` resolve hot terms
+  with 0 `ReadAt` calls and fall back to the sparse lexicon block index on miss.
 - **Trailer** (last 24 bytes):
   - `[0:8]` `footerOff` (`uint64`)
   - `[8:12]` `footerLen` (`uint32`)
