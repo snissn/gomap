@@ -214,7 +214,7 @@ func tryExecColumnarExplain(
 		if !handled {
 			return nil, false, nil
 		}
-		rowCount, emitErr := emitQueryReadyResult(plan, execRes.res, func([]query.Value) error { return nil })
+		rowCount, emitErr := emitQueryReadyResult(ctx, plan, execRes.res, maxMem, func([]query.Value) error { return nil })
 		if emitErr != nil {
 			return nil, true, emitErr
 		}

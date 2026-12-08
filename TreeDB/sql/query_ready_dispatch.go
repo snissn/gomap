@@ -91,6 +91,11 @@ func (h *cachedCollectionHandle) acquireQueryReadyPrepared(
 	ctx context.Context,
 	maxMemBytes int64,
 ) (*collections.QueryReadyColumnPreparedGeneration, func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
 	if h == nil || h.col == nil || !h.token.Available() {
 		return nil, nil, collections.ErrColumnQueryPlanUnsupported
 	}
@@ -867,7 +872,7 @@ func matchQueryReadySQLPlan(
 			outCols[i] = item.Alias
 			aliasExpr[item.Alias] = item.Expr
 		} else {
-			outCols[i] = qrdDefaultColName(item.Expr, i)
+			outCols[i] = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
 		}
 	}
 
@@ -1501,17 +1506,6 @@ func qrdDateDiffDivisor(unit string) (int64, bool) {
 	}
 }
 
-func qrdDefaultColName(e Expr, idx int) string {
-	switch x := e.(type) {
-	case *IdentExpr:
-		return x.Path()
-	case *FuncExpr:
-		return strings.ToLower(x.Name)
-	default:
-		return fmt.Sprintf("col%d", idx+1)
-	}
-}
-
 func qrdResolveOrderByCol(e Expr, items []SelectItem, outCols []string, normPath func(Expr) (string, bool)) int {
 	if id, ok := e.(*IdentExpr); ok && len(id.Parts) == 1 {
 		name := id.Parts[0]
@@ -1625,6 +1619,11 @@ func executeQueryReadySQLPlan(
 	schema qrdCollectionSchema,
 	maxMemBytes int64,
 ) (qrdExecResult, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return qrdExecResult{}, true, err
+		}
+	}
 	start := time.Now()
 	req := plan.req
 
@@ -1746,11 +1745,24 @@ func classifyQueryReadyResult(
 }
 
 func emitQueryReadyResult(
+	ctx context.Context,
 	plan *queryReadySQLPlan,
 	res collections.ColumnPhysicalQueryResult,
+	maxMemBytes int64,
 	emit func([]query.Value) error,
 ) (int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if maxMemBytes <= 0 {
+		maxMemBytes = query.DefaultMaxMemoryBytes
+	}
 	if plan.isScalarSumExpr {
+		if streamCellBytes > maxMemBytes {
+			return 0, query.ErrMemoryLimitExceeded
+		}
 		var row [1]query.Value
 		if len(res.Groups) == 0 {
 			row[0] = query.NullValue()
@@ -1781,8 +1793,33 @@ func emitQueryReadyResult(
 		ordered = ordered[:plan.limit]
 	}
 
+	// Enforce memory budget across materialized output rows (matching streamedRows).
+	var usedBytes int64
+	rowBaseBytes := int64(len(plan.outKinds)) * streamCellBytes
+	hasKeyCol := false
+	for _, kind := range plan.outKinds {
+		if kind == qrdColGroupKey {
+			hasKeyCol = true
+			break
+		}
+	}
+	for i := range ordered {
+		usedBytes += rowBaseBytes
+		if hasKeyCol {
+			usedBytes += int64(len(ordered[i].Key))
+		}
+		if usedBytes > maxMemBytes {
+			return 0, query.ErrMemoryLimitExceeded
+		}
+	}
+
 	rowBuf := make([]query.Value, len(plan.outKinds))
 	for i := range ordered {
+		if i&255 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return i, err
+			}
+		}
 		g := &ordered[i]
 		for ci, kind := range plan.outKinds {
 			switch kind {
@@ -1886,7 +1923,7 @@ func tryExecQueryReadySQL(
 		return nil, false, nil
 	}
 	sr := conn.acquireStreamedRows(plan.outCols, maxMem)
-	if _, err := emitQueryReadyResult(plan, execRes.res, sr.appendFn); err != nil {
+	if _, err := emitQueryReadyResult(ctx, plan, execRes.res, maxMem, sr.appendFn); err != nil {
 		_ = sr.Close()
 		return nil, true, err
 	}
@@ -1925,7 +1962,7 @@ func tryStreamQueryReadySQL(
 	if !handled {
 		return nil, false, nil
 	}
-	if _, err := emitQueryReadyResult(plan, execRes.res, emit); err != nil {
+	if _, err := emitQueryReadyResult(ctx, plan, execRes.res, maxMem, emit); err != nil {
 		return plan.outCols, true, err
 	}
 	return plan.outCols, true, nil

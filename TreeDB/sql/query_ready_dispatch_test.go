@@ -829,4 +829,77 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("expected ErrResultSizeExceeded with WithMaxResultBytes(1), got %v", err)
 		}
 	})
+
+	// 4. Default output column names match compiler defaultExprName (count(*), colN).
+	t.Run("DefaultOutputColumnNamesParity", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		rows, err := db.QueryContext(ctx, `SELECT COALESCE("commit.collection", ''), COUNT(*) FROM bluesky GROUP BY COALESCE("commit.collection", '')`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		cols, err := rows.Columns()
+		_ = rows.Close()
+		if err != nil {
+			t.Fatalf("Columns: %v", err)
+		}
+		wantCols := []string{"coalesce", "count(*)"}
+		if !reflect.DeepEqual(cols, wantCols) {
+			t.Fatalf("default cols = %v, want %v", cols, wantCols)
+		}
+
+		rows2, err := db.QueryContext(ctx, `SELECT COALESCE(did, ''), (MAX(time_us) - MIN(time_us)) FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' GROUP BY COALESCE(did, '') LIMIT 2`)
+		if err != nil {
+			t.Fatalf("span query: %v", err)
+		}
+		cols2, err := rows2.Columns()
+		_ = rows2.Close()
+		if err != nil {
+			t.Fatalf("Columns2: %v", err)
+		}
+		wantCols2 := []string{"coalesce", "col1"}
+		if !reflect.DeepEqual(cols2, wantCols2) {
+			t.Fatalf("default span cols = %v, want %v", cols2, wantCols2)
+		}
+	})
+
+	// 5. StreamSelect enforces MaxMemoryBytes on direct analytical streaming.
+	t.Run("StreamSelectMaxMemoryEnforced", func(t *testing.T) {
+		connector := tdbsql.NewConnector(fx.mgr, tdbsql.WithMaxMemoryBytes(32))
+		defer func() { _ = connector.Close() }()
+
+		stmt, err := tdbsql.ParseUncached(`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`)
+		if err != nil {
+			t.Fatalf("ParseUncached: %v", err)
+		}
+		_, handled, err := connector.StreamSelect(ctx, stmt.(*tdbsql.SelectStmt), nil, nil, func([]query.Value) error { return nil })
+		if !handled {
+			t.Fatalf("expected StreamSelect to handle query")
+		}
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on StreamSelect, got %v", err)
+		}
+	})
+
+	// 6. Cancelled context fails closed even when prepared generation is already cached.
+	t.Run("CanceledContextRespectsCancellation", func(t *testing.T) {
+		connector := tdbsql.NewConnector(fx.mgr)
+		db := stdsql.OpenDB(connector)
+		defer func() { _ = db.Close() }()
+
+		const q = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`
+		// Warm the QueryReady cache.
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("warm query: %v", err)
+		}
+		_ = rows.Close()
+
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := db.QueryContext(cctx, q); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on cached QueryReady path, got %v", err)
+		}
+	})
 }
