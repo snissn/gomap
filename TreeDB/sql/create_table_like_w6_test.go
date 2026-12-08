@@ -81,6 +81,9 @@ func TestCreateUnloggedAndTempTableW6(t *testing.T) {
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
+	// Force connection close on Conn.Close() so we can deterministically verify
+	// connection-scoped temp table cleanup instead of returning the conn to the pool.
+	db.SetMaxIdleConns(0)
 
 	// Parse-level check for Unlogged / Temporary flags.
 	parsed, err := tdbsql.Parse(`CREATE UNLOGGED TABLE u_parse (id INT PRIMARY KEY)`)
@@ -128,9 +131,14 @@ func TestCreateUnloggedAndTempTableW6(t *testing.T) {
 		t.Fatalf("conn.Close: %v", err)
 	}
 
-	// Temp tables must be cleaned up after session close.
-	if _, err := mgr.OpenCollection("tmp_like"); !errors.Is(err, collections.ErrCollectionNotFound) {
-		t.Fatalf("expected tmp_like to be dropped on session close, got err=%v", err)
+	// Temp tables must be cleaned up after session close, while UNLOGGED persists.
+	for _, tmpName := range []string{"tmp_empty", "tmp_like", "local_tmp_t", "local_temporary_t"} {
+		if _, err := mgr.OpenCollection(tmpName); !errors.Is(err, collections.ErrCollectionNotFound) {
+			t.Fatalf("expected %s to be dropped on session close, got err=%v", tmpName, err)
+		}
+	}
+	if _, err := mgr.OpenCollection("u_tbl"); err != nil {
+		t.Fatalf("expected UNLOGGED table u_tbl to persist after session close, got err=%v", err)
 	}
 }
 
