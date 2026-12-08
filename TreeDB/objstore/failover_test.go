@@ -281,3 +281,68 @@ func TestFailoverBackend_PrimaryTimeoutAndConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFailoverBackend_CachedRangeReaderAtDistinctETags(t *testing.T) {
+	primary := newFaultBackend()
+	fallback := newFaultBackend()
+	payload := make([]byte, 256<<10)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+	_ = primary.Put(context.Background(), "seg.tca", payload, "application/octet-stream")
+	_ = fallback.Put(context.Background(), "seg.tca", payload, "application/octet-stream")
+	primary.etags["seg.tca"] = `"express-etag-1"`
+	fallback.etags["seg.tca"] = `"standard-etag-2"`
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 8, 7, 10, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	fb, err := NewFailoverBackend(primary, fallback, FailoverOptions{
+		Cooldown:         5 * time.Second,
+		FailureThreshold: 1,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewFailoverBackend: %v", err)
+	}
+
+	reader, err := NewCachedRangeReaderAt(fb, "seg.tca", "abababababababababababababababababababababababababababababababab", int64(len(payload)), RangeReaderOptions{
+		BlockSize: 64 << 10,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+
+	// 1. Primary latches "express-etag-1" on block 0.
+	buf := make([]byte, 1024)
+	if n, err := reader.ReadAt(buf, 0); err != nil || n != len(buf) || !bytes.Equal(buf, payload[:1024]) {
+		t.Fatalf("primary block 0 ReadAt: n=%d err=%v", n, err)
+	}
+
+	// 2. Primary fails with 503; block 1 fails over to fallback (which has distinct ETag)
+	// and must NOT trigger ErrRemoteSnapshotStale ETag drift.
+	primary.setFail(errors.New("HTTP 503"))
+	if n, err := reader.ReadAt(buf, 64<<10); err != nil || n != len(buf) || !bytes.Equal(buf, payload[64<<10:(64<<10)+1024]) {
+		t.Fatalf("failover block 1 ReadAt: n=%d err=%v", n, err)
+	}
+
+	// 3. Primary recovers after cooldown; block 2 succeeds on primary without ETag conflict.
+	primary.setFail(nil)
+	advance(6 * time.Second)
+	if n, err := reader.ReadAt(buf, 128<<10); err != nil || n != len(buf) || !bytes.Equal(buf, payload[128<<10:(128<<10)+1024]) {
+		t.Fatalf("recovered block 2 ReadAt: n=%d err=%v", n, err)
+	}
+	if st := fb.Stats(); st.CircuitOpen {
+		t.Fatalf("expected circuit closed after primary recovery: %+v", st)
+	}
+}

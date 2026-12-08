@@ -132,6 +132,9 @@ func (f *FailoverBackend) Stats() FailoverStats {
 
 // Put forwards writes to the primary backend.
 func (f *FailoverBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return f.primary.Put(ctx, key, data, contentType)
 }
 
@@ -225,12 +228,12 @@ func (f *FailoverBackend) shouldFallback(outerCtx context.Context, err error, is
 // Get reads the full object from primary, failing over to fallback on primary
 // transient/AZ errors.
 func (f *FailoverBackend) Get(ctx context.Context, key string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
-		pctx, cancel := f.primaryContext(ctx)
-		data, err := f.primary.Get(pctx, key)
-		cancel()
-		useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+		data, useFallback, retErr := f.tryPrimaryGet(ctx, key, isProbe)
 		if !useFallback {
 			if retErr == nil {
 				f.primaryReads.Add(1)
@@ -242,15 +245,30 @@ func (f *FailoverBackend) Get(ctx context.Context, key string) ([]byte, error) {
 	return f.fallback.Get(ctx, key)
 }
 
+func (f *FailoverBackend) tryPrimaryGet(ctx context.Context, key string, isProbe bool) ([]byte, bool, error) {
+	pctx, cancel := f.primaryContext(ctx)
+	defer cancel()
+	probeHandled := false
+	defer func() {
+		if isProbe && !probeHandled {
+			f.releaseProbe(true)
+		}
+	}()
+	data, err := f.primary.Get(pctx, key)
+	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+	probeHandled = true
+	return data, useFallback, retErr
+}
+
 // GetRange reads a byte range from primary, failing over to fallback on primary
 // transient/AZ errors.
 func (f *FailoverBackend) GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
-		pctx, cancel := f.primaryContext(ctx)
-		data, err := f.primary.GetRange(pctx, key, offset, length)
-		cancel()
-		useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+		data, useFallback, retErr := f.tryPrimaryGetRange(ctx, key, offset, length, isProbe)
 		if !useFallback {
 			if retErr == nil {
 				f.primaryReads.Add(1)
@@ -262,17 +280,33 @@ func (f *FailoverBackend) GetRange(ctx context.Context, key string, offset, leng
 	return f.fallback.GetRange(ctx, key, offset, length)
 }
 
+func (f *FailoverBackend) tryPrimaryGetRange(ctx context.Context, key string, offset, length int64, isProbe bool) ([]byte, bool, error) {
+	pctx, cancel := f.primaryContext(ctx)
+	defer cancel()
+	probeHandled := false
+	defer func() {
+		if isProbe && !probeHandled {
+			f.releaseProbe(true)
+		}
+	}()
+	data, err := f.primary.GetRange(pctx, key, offset, length)
+	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+	probeHandled = true
+	return data, useFallback, retErr
+}
+
 // GetRangeVerified reads a verified byte range from primary, failing over to
 // fallback on primary transient/AZ errors. On failover, expectedSize is still
-// strictly verified while expectedETag is cleared because mirrored objects in
-// S3 Express and S3 Standard may carry distinct ETags for identical bytes.
+// strictly verified while expectedETag and the returned fallback ETag are
+// cleared because mirrored objects in S3 Express and S3 Standard may carry
+// distinct ETags for identical content-addressed bytes.
 func (f *FailoverBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
-		pctx, cancel := f.primaryContext(ctx)
-		resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
-		cancel()
-		useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+		resp, useFallback, retErr := f.tryPrimaryGetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag, isProbe)
 		if !useFallback {
 			if retErr == nil {
 				f.primaryReads.Add(1)
@@ -281,12 +315,48 @@ func (f *FailoverBackend) GetRangeVerified(ctx context.Context, key string, offs
 		}
 	}
 	f.fallbackReads.Add(1)
-	return readRangeVerifiedBackend(ctx, f.fallback, key, offset, length, expectedSize, "")
+	resp, err := readRangeVerifiedBackend(ctx, f.fallback, key, offset, length, expectedSize, "")
+	if err != nil {
+		return RangeResponse{}, err
+	}
+	// Never return fallback's ETag so CachedRangeReaderAt does not latch a
+	// fallback ETag that differs from primary (or reject failover after latching
+	// primary's ETag).
+	resp.ETag = ""
+	return resp, nil
+}
+
+func (f *FailoverBackend) tryPrimaryGetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string, isProbe bool) (RangeResponse, bool, error) {
+	pctx, cancel := f.primaryContext(ctx)
+	defer cancel()
+	probeHandled := false
+	defer func() {
+		if isProbe && !probeHandled {
+			f.releaseProbe(true)
+		}
+	}()
+	resp, err := readRangeVerifiedBackend(pctx, f.primary, key, offset, length, expectedSize, expectedETag)
+	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+	probeHandled = true
+	return resp, useFallback, retErr
 }
 
 func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset, length, expectedSize int64, expectedETag string) (RangeResponse, error) {
 	if vb, ok := b.(VerifiedRangeBackend); ok {
 		return vb.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	}
+	if offset < 0 || length <= 0 {
+		return RangeResponse{}, fmt.Errorf("%w: invalid range [%d,+%d)", ErrRemoteSnapshotStale, offset, length)
+	}
+	meta, err := b.Stat(ctx, key)
+	if err != nil {
+		return RangeResponse{}, err
+	}
+	if expectedSize > 0 && meta.Size != expectedSize {
+		return RangeResponse{}, fmt.Errorf("%w: size=%d want %d", ErrRemoteSnapshotStale, meta.Size, expectedSize)
+	}
+	if expectedETag != "" && meta.ETag != "" && meta.ETag != expectedETag {
+		return RangeResponse{}, fmt.Errorf("%w: etag=%q want %q", ErrRemoteSnapshotStale, meta.ETag, expectedETag)
 	}
 	data, err := b.GetRange(ctx, key, offset, length)
 	if err != nil {
@@ -297,19 +367,20 @@ func readRangeVerifiedBackend(ctx context.Context, b Backend, key string, offset
 	}
 	return RangeResponse{
 		Data:      data,
-		TotalSize: expectedSize,
+		TotalSize: meta.Size,
+		ETag:      meta.ETag,
 	}, nil
 }
 
 // Stat retrieves object metadata from primary, failing over to fallback on
 // primary transient/AZ errors.
 func (f *FailoverBackend) Stat(ctx context.Context, key string) (ObjectMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tryPrimary, isProbe := f.acquirePrimaryAttempt()
 	if tryPrimary {
-		pctx, cancel := f.primaryContext(ctx)
-		meta, err := f.primary.Stat(pctx, key)
-		cancel()
-		useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+		meta, useFallback, retErr := f.tryPrimaryStat(ctx, key, isProbe)
 		if !useFallback {
 			if retErr == nil {
 				f.primaryReads.Add(1)
@@ -319,4 +390,19 @@ func (f *FailoverBackend) Stat(ctx context.Context, key string) (ObjectMeta, err
 	}
 	f.fallbackReads.Add(1)
 	return f.fallback.Stat(ctx, key)
+}
+
+func (f *FailoverBackend) tryPrimaryStat(ctx context.Context, key string, isProbe bool) (ObjectMeta, bool, error) {
+	pctx, cancel := f.primaryContext(ctx)
+	defer cancel()
+	probeHandled := false
+	defer func() {
+		if isProbe && !probeHandled {
+			f.releaseProbe(true)
+		}
+	}()
+	meta, err := f.primary.Stat(pctx, key)
+	useFallback, retErr := f.shouldFallback(ctx, err, isProbe)
+	probeHandled = true
+	return meta, useFallback, retErr
 }
