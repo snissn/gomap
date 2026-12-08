@@ -88,37 +88,71 @@ func (d *jsonDuration) UnmarshalJSON(data []byte) error {
 }
 
 type clusterConfigFile struct {
-	DataDir               string                            `json:"data_dir"`
-	Profile               treedb.Profile                    `json:"profile,omitempty"`
-	MongoAddr             string                            `json:"mongo_addr,omitempty"`
-	NativeAddr            string                            `json:"native_addr,omitempty"`
-	MetricsAddr           string                            `json:"metrics_addr,omitempty"`
-	InMemoryTransport     bool                              `json:"in_memory_transport,omitempty"`
-	Shards                []mongogateway.ClusterShardConfig `json:"shards"`
-	Routes                map[string]string                 `json:"routes,omitempty"`
-	DatabaseGroups        map[string][]string               `json:"database_groups,omitempty"`
-	ReaperInterval        jsonDuration                      `json:"reaper_interval,omitempty"`
-	OrphanAbortAge        jsonDuration                      `json:"orphan_abort_age,omitempty"`
-	DisableReaper         bool                              `json:"disable_reaper,omitempty"`
-	LeaderElectionTimeout jsonDuration                      `json:"leader_election_timeout,omitempty"`
+	DataDir                            string                                    `json:"data_dir"`
+	Profile                            treedb.Profile                            `json:"profile,omitempty"`
+	MongoAddr                          string                                    `json:"mongo_addr,omitempty"`
+	NativeAddr                         string                                    `json:"native_addr,omitempty"`
+	MetricsAddr                        string                                    `json:"metrics_addr,omitempty"`
+	InMemoryTransport                  bool                                      `json:"in_memory_transport,omitempty"`
+	AllowEphemeralMultiReplicaRaftAddr bool                                      `json:"allow_ephemeral_multi_replica_raft_addr,omitempty"`
+	Shards                             []mongogateway.ClusterShardConfig         `json:"shards"`
+	Routes                             map[string]string                         `json:"routes,omitempty"`
+	DatabaseGroups                     map[string][]string                       `json:"database_groups,omitempty"`
+	ReaperInterval                     jsonDuration                              `json:"reaper_interval,omitempty"`
+	OrphanAbortAge                     jsonDuration                              `json:"orphan_abort_age,omitempty"`
+	DisableReaper                      bool                                      `json:"disable_reaper,omitempty"`
+	LeaderElectionTimeout              jsonDuration                              `json:"leader_election_timeout,omitempty"`
+	TLSCertFile                        string                                    `json:"tls_cert_file,omitempty"`
+	TLSKeyFile                         string                                    `json:"tls_key_file,omitempty"`
+	TLSCAFile                          string                                    `json:"tls_ca_file,omitempty"`
+	RequireClientCert                  bool                                      `json:"require_client_cert,omitempty"`
+	TLSMinVersion                      uint16                                    `json:"tls_min_version,omitempty"`
+	TLSHandshakeTimeout                jsonDuration                              `json:"tls_handshake_timeout,omitempty"`
+	AllowInsecureRemote                bool                                      `json:"allow_insecure_remote,omitempty"`
+	AuthenticationEnabled              bool                                      `json:"authentication_enabled,omitempty"`
+	BootstrapUsers                     []mongogateway.ClusterBootstrapUserConfig `json:"bootstrap_users,omitempty"`
 }
 
 func (f clusterConfigFile) toBootstrapConfig() mongogateway.ClusterBootstrapConfig {
 	return mongogateway.ClusterBootstrapConfig{
-		DataDir:               f.DataDir,
-		Profile:               f.Profile,
-		MongoAddr:             f.MongoAddr,
-		NativeAddr:            f.NativeAddr,
-		MetricsAddr:           f.MetricsAddr,
-		InMemoryTransport:     f.InMemoryTransport,
-		Shards:                f.Shards,
-		Routes:                f.Routes,
-		DatabaseGroups:        f.DatabaseGroups,
-		ReaperInterval:        time.Duration(f.ReaperInterval),
-		OrphanAbortAge:        time.Duration(f.OrphanAbortAge),
-		DisableReaper:         f.DisableReaper,
-		LeaderElectionTimeout: time.Duration(f.LeaderElectionTimeout),
+		DataDir:                            f.DataDir,
+		Profile:                            f.Profile,
+		MongoAddr:                          f.MongoAddr,
+		NativeAddr:                         f.NativeAddr,
+		MetricsAddr:                        f.MetricsAddr,
+		InMemoryTransport:                  f.InMemoryTransport,
+		AllowEphemeralMultiReplicaRaftAddr: f.AllowEphemeralMultiReplicaRaftAddr,
+		Shards:                             f.Shards,
+		Routes:                             f.Routes,
+		DatabaseGroups:                     f.DatabaseGroups,
+		ReaperInterval:                     time.Duration(f.ReaperInterval),
+		OrphanAbortAge:                     time.Duration(f.OrphanAbortAge),
+		DisableReaper:                      f.DisableReaper,
+		LeaderElectionTimeout:              time.Duration(f.LeaderElectionTimeout),
+		TLSCertFile:                        f.TLSCertFile,
+		TLSKeyFile:                         f.TLSKeyFile,
+		TLSCAFile:                          f.TLSCAFile,
+		RequireClientCert:                  f.RequireClientCert,
+		TLSMinVersion:                      f.TLSMinVersion,
+		TLSHandshakeTimeout:                time.Duration(f.TLSHandshakeTimeout),
+		AllowInsecureRemote:                f.AllowInsecureRemote,
+		AuthenticationEnabled:              f.AuthenticationEnabled,
+		BootstrapUsers:                     f.BootstrapUsers,
 	}
+}
+
+type bootstrapUserFlags []string
+
+func (b *bootstrapUserFlags) String() string {
+	if b == nil || len(*b) == 0 {
+		return ""
+	}
+	return "[redacted]"
+}
+
+func (b *bootstrapUserFlags) Set(value string) error {
+	*b = append(*b, value)
+	return nil
 }
 
 type versionOutput struct {
@@ -136,6 +170,8 @@ type validateOutput struct {
 	MongoAddr   string   `json:"mongo_addr,omitempty"`
 	NativeAddr  string   `json:"native_addr,omitempty"`
 	MetricsAddr string   `json:"metrics_addr,omitempty"`
+	TLSEnabled  bool     `json:"tls_enabled,omitempty"`
+	AuthEnabled bool     `json:"auth_enabled,omitempty"`
 	Shards      []string `json:"shards"`
 	RouteCount  int      `json:"route_count"`
 }
@@ -145,6 +181,8 @@ type readyEvent struct {
 	MongoAddr   string   `json:"mongo_addr,omitempty"`
 	NativeAddr  string   `json:"native_addr,omitempty"`
 	MetricsAddr string   `json:"metrics_addr,omitempty"`
+	TLSEnabled  bool     `json:"tls_enabled,omitempty"`
+	AuthEnabled bool     `json:"auth_enabled,omitempty"`
 	Shards      []string `json:"shards"`
 }
 
@@ -173,10 +211,19 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 	replicas := fs.Int("replicas", defaultReplicas, "number of Raft replicas per quickstart shard group")
 	routesFlag := fs.String("routes", "", "comma-separated db.coll=groupID route overrides")
 	inMemoryTransport := fs.Bool("in-memory-transport", false, "use in-memory Raft transport instead of TCP")
+	allowEphemeralMultiReplicaRaftAddr := fs.Bool("allow-ephemeral-multi-replica-raft-addr", false, "allow ephemeral/empty raft_addr on multi-replica TCP shards (non-production)")
 	reaperInterval := fs.Duration("reaper-interval", defaultReaperInterval, "2PC recovery reaper sweep interval")
 	orphanAbortAge := fs.Duration("orphan-abort-age", defaultOrphanAbortAge, "age threshold before reaping orphaned prepared 2PC transactions")
 	disableReaper := fs.Bool("disable-reaper", false, "disable background 2PC recovery reaper")
 	leaderElectionTimeout := fs.Duration("leader-election-timeout", defaultLeaderElectionTimeout, "timeout waiting for initial Raft shard leader election")
+	tlsCertFile := fs.String("tls-cert", "", "path to TLS server certificate PEM file for Mongo wire listener")
+	tlsKeyFile := fs.String("tls-key", "", "path to TLS server private key PEM file for Mongo wire listener")
+	tlsCAFile := fs.String("tls-ca", "", "optional path to TLS client CA bundle PEM file")
+	tlsRequireClientCert := fs.Bool("tls-require-client-cert", false, "require and verify TLS client certificate using -tls-ca")
+	allowInsecureRemote := fs.Bool("allow-insecure-remote", false, "allow plaintext Mongo wire listener on non-loopback address")
+	authEnabled := fs.Bool("auth", false, "enable SCRAM-SHA-256 authentication on Mongo wire listener")
+	var bootstrapUsersFlag bootstrapUserFlags
+	fs.Var(&bootstrapUsersFlag, "bootstrap-user", "bootstrap SCRAM-SHA-256 user as user:pass (default db admin) or db:user:pass (repeatable)")
 	pprofAddr := fs.String("pprof", "", "optional net/http/pprof listen address, e.g. 127.0.0.1:6060")
 
 	if err := fs.Parse(args); err != nil {
@@ -231,6 +278,34 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 		}
 		if explicit["in-memory-transport"] {
 			cfg.InMemoryTransport = *inMemoryTransport
+		}
+		if explicit["allow-ephemeral-multi-replica-raft-addr"] {
+			cfg.AllowEphemeralMultiReplicaRaftAddr = *allowEphemeralMultiReplicaRaftAddr
+		}
+		if explicit["tls-cert"] {
+			cfg.TLSCertFile = *tlsCertFile
+		}
+		if explicit["tls-key"] {
+			cfg.TLSKeyFile = *tlsKeyFile
+		}
+		if explicit["tls-ca"] {
+			cfg.TLSCAFile = *tlsCAFile
+		}
+		if explicit["tls-require-client-cert"] {
+			cfg.RequireClientCert = *tlsRequireClientCert
+		}
+		if explicit["allow-insecure-remote"] {
+			cfg.AllowInsecureRemote = *allowInsecureRemote
+		}
+		if explicit["auth"] {
+			cfg.AuthenticationEnabled = *authEnabled
+		}
+		if explicit["bootstrap-user"] {
+			parsedUsers, err := parseBootstrapUserFlags(bootstrapUsersFlag)
+			if err != nil {
+				return err
+			}
+			cfg.BootstrapUsers = append(cfg.BootstrapUsers, parsedUsers...)
 		}
 		if explicit["reaper-interval"] {
 			if *reaperInterval < 0 {
@@ -294,19 +369,31 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 		if err != nil {
 			return err
 		}
+		parsedUsers, err := parseBootstrapUserFlags(bootstrapUsersFlag)
+		if err != nil {
+			return err
+		}
 		cfg = mongogateway.ClusterBootstrapConfig{
-			DataDir:               *dataDir,
-			Profile:               treedb.Profile(*profile),
-			MongoAddr:             *mongoAddr,
-			NativeAddr:            *nativeAddr,
-			MetricsAddr:           *metricsAddr,
-			InMemoryTransport:     *inMemoryTransport,
-			Shards:                builtShards,
-			Routes:                parsedRoutes,
-			ReaperInterval:        *reaperInterval,
-			OrphanAbortAge:        *orphanAbortAge,
-			DisableReaper:         *disableReaper,
-			LeaderElectionTimeout: *leaderElectionTimeout,
+			DataDir:                            *dataDir,
+			Profile:                            treedb.Profile(*profile),
+			MongoAddr:                          *mongoAddr,
+			NativeAddr:                         *nativeAddr,
+			MetricsAddr:                        *metricsAddr,
+			InMemoryTransport:                  *inMemoryTransport,
+			AllowEphemeralMultiReplicaRaftAddr: *allowEphemeralMultiReplicaRaftAddr,
+			Shards:                             builtShards,
+			Routes:                             parsedRoutes,
+			ReaperInterval:                     *reaperInterval,
+			OrphanAbortAge:                     *orphanAbortAge,
+			DisableReaper:                      *disableReaper,
+			LeaderElectionTimeout:              *leaderElectionTimeout,
+			TLSCertFile:                        *tlsCertFile,
+			TLSKeyFile:                         *tlsKeyFile,
+			TLSCAFile:                          *tlsCAFile,
+			RequireClientCert:                  *tlsRequireClientCert,
+			AllowInsecureRemote:                *allowInsecureRemote,
+			AuthenticationEnabled:              *authEnabled,
+			BootstrapUsers:                     parsedUsers,
 		}
 	}
 
@@ -328,6 +415,8 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 			MongoAddr:   cfg.MongoAddr,
 			NativeAddr:  cfg.NativeAddr,
 			MetricsAddr: cfg.MetricsAddr,
+			TLSEnabled:  strings.TrimSpace(cfg.MongoAddr) != "" && strings.TrimSpace(cfg.TLSCertFile) != "",
+			AuthEnabled: cfg.AuthenticationEnabled,
 			Shards:      shardNames,
 			RouteCount:  len(cfg.Routes),
 		}
@@ -381,6 +470,8 @@ func runArgs(ctx context.Context, args []string, stdout, stderr io.Writer) (retE
 		MongoAddr:   srv.MongoAddr(),
 		NativeAddr:  srv.NativeAddr(),
 		MetricsAddr: srv.MetricsAddr(),
+		TLSEnabled:  srv.MongoAddr() != "" && strings.TrimSpace(cfg.TLSCertFile) != "",
+		AuthEnabled: cfg.AuthenticationEnabled,
 		Shards:      shardNames,
 	}
 	if err := writeJSONLine(stdout, ready); err != nil {
@@ -477,6 +568,44 @@ func parseRoutesFlag(raw string) (map[string]string, error) {
 		routes[ns] = groupID
 	}
 	return routes, nil
+}
+
+func parseBootstrapUserFlags(raw []string) ([]mongogateway.ClusterBootstrapUserConfig, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	users := make([]mongogateway.ClusterBootstrapUserConfig, 0, len(raw))
+	for i, entry := range raw {
+		parts := strings.SplitN(entry, ":", 3)
+		switch len(parts) {
+		case 2:
+			user := strings.TrimSpace(parts[0])
+			pass := parts[1]
+			if user == "" || pass == "" {
+				return nil, fmt.Errorf("invalid -bootstrap-user[%d]: username and password must be non-empty (expected user:pass or db:user:pass)", i)
+			}
+			users = append(users, mongogateway.ClusterBootstrapUserConfig{
+				Database: "admin",
+				Username: user,
+				Password: pass,
+			})
+		case 3:
+			db := strings.TrimSpace(parts[0])
+			user := strings.TrimSpace(parts[1])
+			pass := parts[2]
+			if db == "" || user == "" || pass == "" {
+				return nil, fmt.Errorf("invalid -bootstrap-user[%d]: database, username, and password must be non-empty (expected user:pass or db:user:pass)", i)
+			}
+			users = append(users, mongogateway.ClusterBootstrapUserConfig{
+				Database: db,
+				Username: user,
+				Password: pass,
+			})
+		default:
+			return nil, fmt.Errorf("invalid -bootstrap-user[%d]: missing separator (expected user:pass or db:user:pass)", i)
+		}
+	}
+	return users, nil
 }
 
 func vcsRevision() string {

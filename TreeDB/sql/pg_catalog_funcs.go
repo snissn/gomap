@@ -120,14 +120,11 @@ func pgCatalogArgAsBool(v query.Value) (bool, error) {
 	case query.KindBool:
 		return v.Bool, nil
 	case query.KindString:
-		switch strings.ToLower(strings.TrimSpace(v.AsString())) {
-		case "t", "true", "y", "yes", "on", "1":
-			return true, nil
-		case "f", "false", "n", "no", "off", "0":
-			return false, nil
-		default:
+		b, ok := query.ParsePGBool(v.AsString())
+		if !ok {
 			return false, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
 		}
+		return b, nil
 	default:
 		return false, fmt.Errorf("invalid input syntax for type boolean: got %s", v.Kind)
 	}
