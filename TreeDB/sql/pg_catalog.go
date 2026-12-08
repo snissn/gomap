@@ -924,8 +924,11 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 			}
 			for i, n := range names {
 				ci := catalogColumnInfo{name: n, oid: 25, typlen: -1, dataType: "text", udtName: "text"}
-				if tf.Name == "GENERATE_SERIES" || (tf.WithOrdinality && i == 1) {
+				if tf.Name == "GENERATE_SERIES" || (tf.WithOrdinality && i == len(names)-1) {
 					ci = catalogColumnInfo{name: n, oid: 20, typlen: 8, dataType: "bigint", udtName: "int8"}
+				} else if i < len(tf.ColumnDefs) {
+					ci = catalogMetaForPGTypeName(tf.ColumnDefs[i].Type)
+					ci.name = n
 				}
 				cols = append(cols, ci)
 			}

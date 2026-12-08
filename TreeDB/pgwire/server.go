@@ -3888,13 +3888,14 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
-		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE":
+		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
-		case "GETDATABASEENCODING":
+		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT":
 			return OIDText
 		case "CURRENT_SCHEMAS":
 			return OIDNameArray
-		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
+		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND", "RANDOM":
 			return OIDFloat8

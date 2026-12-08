@@ -1451,14 +1451,7 @@ func parsePGBoolBytes(data []byte) (bool, bool) {
 }
 
 func parsePGBool(s string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "t", "true", "y", "yes", "on", "1":
-		return true, true
-	case "f", "false", "n", "no", "off", "0":
-		return false, true
-	default:
-		return false, false
-	}
+	return query.ParsePGBool(s)
 }
 
 // decodePGByteaTextInto decodes PostgreSQL bytea text input directly into dst.
