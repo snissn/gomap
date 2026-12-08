@@ -351,6 +351,9 @@ func execUpdateCore(
 	if len(ids) == 0 {
 		return 0, stats, nil
 	}
+	if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
+		return 0, stats, err
+	}
 	if format == collections.DocumentFormatTemplateV1 && rowSchemaHasGeneratedCols(schema) {
 		affected, st, err := applyUpdateChunkWithGeneratedCols(ctx, mgr, col, format, ids, ops)
 		stats.add(st)
@@ -358,9 +361,6 @@ func execUpdateCore(
 			stats.ChunksExecuted++
 		}
 		return affected, stats, err
-	}
-	if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
-		return 0, stats, err
 	}
 
 	var totalAffected int64

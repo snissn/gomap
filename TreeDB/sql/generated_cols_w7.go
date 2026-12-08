@@ -676,7 +676,15 @@ func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.Collect
 				return fmt.Errorf("%w: referential action updating generated PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, sc.Name)
 			}
 		}
-		tuple[si] = rowValueToQueryValueForGenPatch(sc, rv)
+		qv := rowValueToQueryValueForGenPatch(sc, rv)
+		if sc.Type == collections.RowColJSON && sc.ArrayElementType == "" && !qv.IsNullOrMissing() && qv.Kind == query.KindString && len(qv.Bytes) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(qv.Bytes))
+			dec.UseNumber()
+			if decoded, dErr := decodeOrderedJSONValue(dec); dErr == nil {
+				qv = decoded
+			}
+		}
+		tuple[si] = qv
 	}
 	return nil
 }

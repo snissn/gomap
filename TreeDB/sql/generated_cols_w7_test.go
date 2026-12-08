@@ -791,4 +791,42 @@ func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
 	if got != 7 {
 		t.Fatalf("dom_def_tbl v = %d, want 7", got)
 	}
+
+	// 13. Increment UPDATE on a domain column in a table with generated columns enforces domain CHECK.
+	w7GenColsExec(t, db, `
+		CREATE TABLE dom_inc_gen (
+			id INT PRIMARY KEY,
+			a w7_gen_pos,
+			g INT GENERATED ALWAYS AS (a * 2) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO dom_inc_gen (id, a) VALUES (1, 2)`)
+	w7GenColsAssertErr(t, db, `UPDATE dom_inc_gen SET a = a - 3 WHERE a > 0`, "violates")
+	if err := db.QueryRowContext(ctx, `SELECT a FROM dom_inc_gen WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("select dom_inc_gen: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("dom_inc_gen a = %d, want 2", got)
+	}
+
+	// 14. FK ON UPDATE CASCADE recomputing a JSON generated column does not double-encode JSON.
+	w7GenColsExec(t, db, `CREATE TABLE fk_json_parent (id INT PRIMARY KEY) ENGINE = row`)
+	w7GenColsExec(t, db, `
+		CREATE TABLE fk_json_child (
+			cid INT PRIMARY KEY,
+			pid INT REFERENCES fk_json_parent(id) ON UPDATE CASCADE,
+			payload JSON NOT NULL,
+			copy_json JSON GENERATED ALWAYS AS (payload) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO fk_json_parent (id) VALUES (1)`)
+	w7GenColsExec(t, db, `INSERT INTO fk_json_child (cid, pid, payload) VALUES (1, 1, '{"k":42}')`)
+	w7GenColsExec(t, db, `UPDATE fk_json_parent SET id = 2 WHERE id = 1`)
+	var gotCopyJSON, gotK string
+	if err := db.QueryRowContext(ctx, `SELECT copy_json, copy_json->>'k' FROM fk_json_child WHERE cid = 1`).Scan(&gotCopyJSON, &gotK); err != nil {
+		t.Fatalf("select fk_json_child after cascade: %v", err)
+	}
+	if gotCopyJSON != `{"k":42}` || gotK != "42" {
+		t.Fatalf("fk_json_child (copy_json, ->>'k') = (%q, %q), want (%q, \"42\")", gotCopyJSON, gotK, `{"k":42}`)
+	}
 }
