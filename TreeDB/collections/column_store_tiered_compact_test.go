@@ -1,0 +1,682 @@
+package collections
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
+)
+
+func tieredCompactOpenDB(t *testing.T, dir string, fresh bool) (*backenddb.DB, *CollectionManager) {
+	t.Helper()
+	if fresh {
+		if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+			RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+		}); err != nil {
+			t.Fatalf("SaveFormatConfig(%s): %v", dir, err)
+		}
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	mgr := NewCollectionManager(d)
+	return d, mgr
+}
+
+func tieredCompactCreateCollection(t *testing.T, mgr *CollectionManager, name string, cfg *ColumnStoreConfig) *Collection {
+	t.Helper()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			ColumnStore: cfg,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", name, err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", name, err)
+	}
+	return col
+}
+
+func tieredCompactColumnStoreConfig(l0Buf *ColumnStoreL0BufferConfig) *ColumnStoreConfig {
+	return &ColumnStoreConfig{
+		Enabled:               true,
+		CompressionPolicy:     TieredMinLZToZSTD,
+		L0Buffer:              l0Buf,
+		AutoAggregateMetadata: true,
+		RetainedPayload:       ColumnRetainedPayloadNonColumn,
+		Columns: []ColumnStoreColumn{
+			{
+				Name:       "kind",
+				Path:       "kind",
+				ValueType:  ColumnStoreValueString,
+				Owner:      TypedStorageOwnerColumnPart,
+				Dictionary: true,
+			},
+			{
+				Name:       "service",
+				Path:       "service",
+				ValueType:  ColumnStoreValueString,
+				Owner:      TypedStorageOwnerColumnPart,
+				Dictionary: true,
+			},
+			{
+				Name:      "message",
+				Path:      "message",
+				ValueType: ColumnStoreValueString,
+				Owner:     TypedStorageOwnerColumnPart,
+			},
+			{
+				Name:      "time_us",
+				Path:      "time_us",
+				ValueType: ColumnStoreValueInt64,
+				Owner:     TypedStorageOwnerColumnPart,
+			},
+			{
+				Name:      "score",
+				Path:      "score",
+				ValueType: ColumnStoreValueInt64,
+				Owner:     TypedStorageOwnerColumnPart,
+			},
+		},
+		SortKey: []ColumnSortKey{
+			{Column: "kind"},
+			{Column: "time_us"},
+		},
+	}
+}
+
+func tieredCompactMakeBatch(startIdx, count int) ([][]byte, [][]byte) {
+	ids := make([][]byte, count)
+	docs := make([][]byte, count)
+	kinds := []string{"commit", "identity", "account", "event"}
+	services := []string{"api-gateway", "ingest-worker", "query-engine", "storage-compactor"}
+	for i := 0; i < count; i++ {
+		idx := startIdx + i
+		id := fmt.Sprintf("row-%06d", idx)
+		kind := kinds[idx%len(kinds)]
+		svc := services[(idx/3)%len(services)]
+		timeUS := int64(1735000000000000 + idx*1000)
+		score := int64((idx%100)+1) * 10
+		msg := fmt.Sprintf("service=%s kind=%s status=ok region=us-east-1 payload_marker=tiered_compact_compressible_segment_%02d seq=%d", svc, kind, idx%8, idx)
+		ids[i] = []byte(id)
+		docs[i] = []byte(fmt.Sprintf(
+			`{"_id":%q,"kind":%q,"service":%q,"message":%q,"time_us":%d,"score":%d}`,
+			id, kind, svc, msg, timeUS, score,
+		))
+	}
+	return ids, docs
+}
+
+func TestTieredCompactConfigNormalizationAndValidation(t *testing.T) {
+	cfg := tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{Enabled: true})
+	norm, err := normalizeColumnStoreConfig("events", cfg)
+	if err != nil {
+		t.Fatalf("normalizeColumnStoreConfig: %v", err)
+	}
+	if norm.CompressionPolicy != ColumnStoreTieredCompression {
+		t.Fatalf("CompressionPolicy=%q want %q", norm.CompressionPolicy, ColumnStoreTieredCompression)
+	}
+	if norm.TypedColumnCompression != TypedColumnCompressionMinLZ {
+		t.Fatalf("TypedColumnCompression=%q want %q", norm.TypedColumnCompression, TypedColumnCompressionMinLZ)
+	}
+	if norm.L0Buffer == nil || !norm.L0Buffer.Enabled {
+		t.Fatalf("expected enabled L0Buffer, got %+v", norm.L0Buffer)
+	}
+	if norm.L0Buffer.WriteBufferRows != DefaultColumnStoreWriteBufferRows || norm.L0Buffer.WriteBufferBytes != DefaultColumnStoreWriteBufferBytes {
+		t.Fatalf("unexpected L0Buffer defaults: %+v", norm.L0Buffer)
+	}
+	wantAggs := []string{"auto_count_by_kind", "auto_count_by_service"}
+	gotAggs := make([]string, 0, len(norm.AggregateMetadata))
+	for _, agg := range norm.AggregateMetadata {
+		gotAggs = append(gotAggs, agg.Name)
+	}
+	for _, want := range wantAggs {
+		if !slices.Contains(gotAggs, want) {
+			t.Fatalf("missing auto_aggregate_metadata %q in %v", want, gotAggs)
+		}
+	}
+	// Re-normalizing must be idempotent.
+	renorm, err := normalizeColumnStoreConfig("events", norm)
+	if err != nil {
+		t.Fatalf("re-normalizeColumnStoreConfig: %v", err)
+	}
+	if !columnStoreConfigEqual(norm, renorm) {
+		t.Fatalf("re-normalization was not idempotent")
+	}
+
+	// Invalid CompressionPolicy must fail closed.
+	badPolicy := tieredCompactColumnStoreConfig(nil)
+	badPolicy.CompressionPolicy = "invalid_policy"
+	if _, err := normalizeColumnStoreConfig("events", badPolicy); err == nil {
+		t.Fatal("expected invalid CompressionPolicy to fail normalization")
+	}
+
+	// Negative L0Buffer thresholds must fail closed.
+	badRows := tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{WriteBufferRows: -1})
+	if _, err := normalizeColumnStoreConfig("events", badRows); err == nil {
+		t.Fatal("expected negative WriteBufferRows to fail normalization")
+	}
+	badBytes := tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{WriteBufferBytes: -1})
+	if _, err := normalizeColumnStoreConfig("events", badBytes); err == nil {
+		t.Fatal("expected negative WriteBufferBytes to fail normalization")
+	}
+}
+
+func TestTieredCompactMinLZL0ToZSTDL1CodecAndSizeReduction(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = mgr.Close()
+			_ = d.Close()
+		}
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "tiered_events", tieredCompactColumnStoreConfig(nil))
+
+	// Insert 6 L0 batches (200 rows each = 1200 rows total).
+	const batchCount = 6
+	const batchRows = 200
+	const totalRows = batchCount * batchRows
+	var expectedSumScore int64
+	var expectedMinScore int64 = 1<<62 - 1
+	var expectedMaxScore int64 = -(1 << 62)
+	for b := 0; b < batchCount; b++ {
+		ids, docs := tieredCompactMakeBatch(b*batchRows+1, batchRows)
+		for i := 0; i < batchRows; i++ {
+			idx := b*batchRows + 1 + i
+			score := int64((idx%100)+1) * 10
+			expectedSumScore += score
+			if score < expectedMinScore {
+				expectedMinScore = score
+			}
+			if score > expectedMaxScore {
+				expectedMaxScore = score
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+
+	// Verify hot L0 parts are sealed on disk with MinLZ.
+	l0Parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectColumnStorePartMetadata(L0): %v", err)
+	}
+	if len(l0Parts) != batchCount {
+		t.Fatalf("L0 part count=%d want %d", len(l0Parts), batchCount)
+	}
+	var l0TotalBytes int64
+	for _, p := range l0Parts {
+		l0TotalBytes += p.TypedPartBytes
+		if len(p.ColumnCodecs) == 0 {
+			t.Fatalf("L0 gen=%d has no column codecs", p.Generation)
+		}
+		for colName, codec := range p.ColumnCodecs {
+			if codec != typedcolumn.CompressionMinLZ {
+				t.Fatalf("L0 gen=%d column %q codec=%v want MinLZ", p.Generation, colName, codec)
+			}
+		}
+	}
+
+	// Compact L0 -> L1 WITHOUT passing TypedColumnCompression explicitly:
+	// TieredMinLZToZSTD must automatically recompress merged L1 parts to ZSTD.
+	compactStats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		TargetMergedPartRows: totalRows,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	if !compactStats.Compacted || compactStats.RowsCompacted != totalRows {
+		t.Fatalf("unexpected compactStats: %+v", compactStats)
+	}
+	if compactStats.AggregateMetadataPublished == 0 {
+		t.Fatalf("expected AggregateMetadataPublished > 0 on compacted L1 part, got %+v", compactStats)
+	}
+
+	// Verify compacted L1 part on disk: ZSTD codec, measurable size reduction,
+	// full HasMinMax zone maps, and persisted auto_aggregate_metadata summaries.
+	l1Parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectColumnStorePartMetadata(L1): %v", err)
+	}
+	if len(l1Parts) != 1 {
+		t.Fatalf("L1 part count=%d want 1", len(l1Parts))
+	}
+	l1 := l1Parts[0]
+	if l1.Rows != totalRows {
+		t.Fatalf("L1 rows=%d want %d", l1.Rows, totalRows)
+	}
+	for colName, codec := range l1.ColumnCodecs {
+		if codec != typedcolumn.CompressionZSTD {
+			t.Fatalf("L1 gen=%d column %q codec=%v want ZSTD", l1.Generation, colName, codec)
+		}
+	}
+	if l1.TypedPartBytes >= l0TotalBytes {
+		t.Fatalf("expected ZSTD L1 part bytes (%d) < MinLZ L0 total bytes (%d)", l1.TypedPartBytes, l0TotalBytes)
+	}
+	if !l1.HasColumnStats || !l1.HasFullMinMax {
+		t.Fatalf("expected HasColumnStats=true and HasFullMinMax=true on compacted L1 part, got %+v", l1)
+	}
+	for _, wantAgg := range []string{"auto_count_by_kind", "auto_count_by_service"} {
+		if !slices.Contains(l1.AggregateMetadataNames, wantAgg) {
+			t.Fatalf("compacted L1 part missing persisted aggregate metadata %q (got %v)", wantAgg, l1.AggregateMetadataNames)
+		}
+	}
+
+	// Close and reopen DB to verify QueryReady metadata (HasMinMax + auto_aggregate_metadata)
+	// answers queries directly from persisted L1 parts without a rebuild pass.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+	closed = true
+
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("tiered_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+
+	reopenedParts, err := reopenedCol.InspectColumnStorePartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectColumnStorePartMetadata after reopen: %v", err)
+	}
+	if len(reopenedParts) != 1 || !reopenedParts[0].HasFullMinMax {
+		t.Fatalf("unexpected reopened L1 parts: %+v", reopenedParts)
+	}
+	for colName, codec := range reopenedParts[0].ColumnCodecs {
+		if codec != typedcolumn.CompressionZSTD {
+			t.Fatalf("reopened L1 column %q codec=%v want ZSTD", colName, codec)
+		}
+	}
+
+	// Metadata-direct aggregates from persisted ColumnStats / HasMinMax.
+	aggRes, err := reopenedCol.QueryColumnMetadataAggregates(context.Background(), []ColumnMetadataAggSpec{
+		{Op: ColumnMetadataAggCountStar},
+		{Op: ColumnMetadataAggSum, Column: "score"},
+		{Op: ColumnMetadataAggMin, Column: "score"},
+		{Op: ColumnMetadataAggMax, Column: "score"},
+	})
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates after reopen: %v", err)
+	}
+	if aggRes.PartsScanned != 1 || aggRes.RowsExamined != totalRows {
+		t.Fatalf("unexpected metadata agg counters: %+v", aggRes)
+	}
+	if !aggRes.Values[0].HasValue || aggRes.Values[0].Int64 != totalRows {
+		t.Fatalf("COUNT(*) got=%+v want %d", aggRes.Values[0], totalRows)
+	}
+	if !aggRes.Values[1].HasValue || aggRes.Values[1].Int64 != expectedSumScore {
+		t.Fatalf("SUM(score) got=%+v want %d", aggRes.Values[1], expectedSumScore)
+	}
+	if !aggRes.Values[2].HasValue || aggRes.Values[2].Int64 != expectedMinScore {
+		t.Fatalf("MIN(score) got=%+v want %d", aggRes.Values[2], expectedMinScore)
+	}
+	if !aggRes.Values[3].HasValue || aggRes.Values[3].Int64 != expectedMaxScore {
+		t.Fatalf("MAX(score) got=%+v want %d", aggRes.Values[3], expectedMaxScore)
+	}
+
+	// Physical query using persisted auto_aggregate_metadata directly after reopen.
+	groupRes, err := reopenedCol.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+		Kind:                  ColumnPhysicalQueryGroupCount,
+		GroupColumn:           "kind",
+		AggregateMetadataName: "auto_count_by_kind",
+	})
+	if err != nil {
+		t.Fatalf("RunColumnPhysicalQuery(auto_count_by_kind) after reopen: %v", err)
+	}
+	var totalGroupCount int
+	for _, g := range groupRes.Groups {
+		totalGroupCount += g.Count
+	}
+	if totalGroupCount != totalRows {
+		t.Fatalf("auto_count_by_kind sum=%d want %d (groups=%+v)", totalGroupCount, totalRows, groupRes.Groups)
+	}
+	if groupRes.Diagnostics.StorageSource != ColumnPhysicalQueryStorageSourceAggregateMetadata {
+		t.Fatalf("expected StorageSource=%q, got %q", ColumnPhysicalQueryStorageSourceAggregateMetadata, groupRes.Diagnostics.StorageSource)
+	}
+}
+
+func TestL0BufferMultiBatchFlushCheckpointCloseAndReopenDurability(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = mgr.Close()
+			_ = d.Close()
+		}
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "buffered_events", tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  20,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	// 4 small batches of 4 rows each (16 rows < 20): stays in L0 write buffer.
+	nextIdx := 1
+	for i := 0; i < 4; i++ {
+		ids, docs := tieredCompactMakeBatch(nextIdx, 4)
+		nextIdx += 4
+		res, err := col.InsertBatchColumnarBuffered(ids, docs)
+		if err != nil {
+			t.Fatalf("InsertBatchColumnarBuffered(%d): %v", i, err)
+		}
+		if res.Flushed {
+			t.Fatalf("batch %d flushed prematurely: %+v", i, res)
+		}
+	}
+	bufStats := col.ColumnarBufferStats()
+	if bufStats.BufferedRows != 16 || bufStats.TotalFlushes != 0 {
+		t.Fatalf("unexpected buffer stats before threshold: %+v", bufStats)
+	}
+
+	// 5th batch of 4 rows reaches WriteBufferRows=20 -> automatic single-part flush!
+	ids5, docs5 := tieredCompactMakeBatch(nextIdx, 4)
+	nextIdx += 4
+	res5, err := col.InsertBatchColumnarBuffered(ids5, docs5)
+	if err != nil {
+		t.Fatalf("InsertBatchColumnarBuffered(5): %v", err)
+	}
+	if !res5.Flushed || res5.FlushedRows != 20 {
+		t.Fatalf("expected threshold flush of 20 rows, got %+v", res5)
+	}
+
+	// Verify 5 small batches coalesced into 1 single L0 part on disk!
+	parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectColumnStorePartMetadata after threshold flush: %v", err)
+	}
+	if len(parts) != 1 || parts[0].Rows != 20 {
+		t.Fatalf("expected 1 coalesced L0 part with 20 rows, got %+v", parts)
+	}
+
+	// Buffer 6 more rows and verify read-snapshot boundary flushes them automatically.
+	ids6, docs6 := tieredCompactMakeBatch(nextIdx, 6)
+	nextIdx += 6
+	if res, err := col.InsertBatchColumnarBuffered(ids6, docs6); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered(6): res=%+v err=%v", res, err)
+	}
+	err = col.WithColumnarReadSnapshot(context.Background(), func() error {
+		doc, getErr := col.Get(ids6[len(ids6)-1])
+		if getErr != nil || len(doc) == 0 {
+			return fmt.Errorf("expected row %s visible in read snapshot: len=%d err=%v", ids6[len(ids6)-1], len(doc), getErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithColumnarReadSnapshot: %v", err)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("expected BufferedRows=0 after read snapshot flush, got %d", got)
+	}
+
+	// Buffer 6 more rows and verify DB.Checkpoint() flushes automatically via PendingDrain.
+	ids7, docs7 := tieredCompactMakeBatch(nextIdx, 6)
+	nextIdx += 6
+	if res, err := col.InsertBatchColumnarBuffered(ids7, docs7); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered(7): res=%+v err=%v", res, err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("d.Checkpoint(): %v", err)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("expected BufferedRows=0 after Checkpoint, got %d", got)
+	}
+
+	// Buffer 4 final rows and close manager + DB without manual flush -> Close
+	// hook must flush them durably before backend close completes.
+	ids8, docs8 := tieredCompactMakeBatch(nextIdx, 4)
+	nextIdx += 4
+	if res, err := col.InsertBatchColumnarBuffered(ids8, docs8); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered(8): res=%+v err=%v", res, err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close() with buffered L0 rows: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close() with buffered L0 rows: %v", err)
+	}
+	closed = true
+
+	// Reopen DB and verify all 36 rows survived durably!
+	totalRows := nextIdx - 1
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("buffered_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for i := 1; i <= totalRows; i++ {
+		id := []byte(fmt.Sprintf("row-%06d", i))
+		doc, err := reopenedCol.Get(id)
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), err)
+		}
+	}
+}
+
+func TestTieredCompactBackgroundL0ToL1AndEagerGCConcurrentReads(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = mgr.Close()
+			_ = d.Close()
+		}
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "bg_tiered_events", tieredCompactColumnStoreConfig(&ColumnStoreL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  10,
+		WriteBufferBytes: 1 << 20,
+	}))
+
+	// Seed 1 initial batch so readers always have valid rows to verify.
+	seedIDs, seedDocs := tieredCompactMakeBatch(1, 10)
+	if _, err := col.InsertBatchColumnarBuffered(seedIDs, seedDocs); err != nil {
+		t.Fatalf("seed InsertBatchColumnarBuffered: %v", err)
+	}
+
+	ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts: 3,
+		TargetMergedPartRows:    40,
+		PollInterval:            15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+	}
+	defer ctrl.Stop()
+
+	// Concurrent readers continuously perform point reads, metadata aggregates,
+	// and periodic snapshot pins while writers ingest and background compaction
+	// + eager ColumnAssetGC run concurrently.
+	readCtx, cancelReaders := context.WithCancel(context.Background())
+	var readerErrCount atomic.Int64
+	var firstReaderErrMu sync.Mutex
+	var firstReaderErr error
+	recordReaderErr := func(err error) {
+		if err == nil {
+			return
+		}
+		readerErrCount.Add(1)
+		firstReaderErrMu.Lock()
+		if firstReaderErr == nil {
+			firstReaderErr = err
+		}
+		firstReaderErrMu.Unlock()
+	}
+
+	var committedRows atomic.Int64
+	committedRows.Store(10)
+
+	var readerWG sync.WaitGroup
+	for r := 0; r < 3; r++ {
+		readerWG.Add(1)
+		go func(worker int) {
+			defer readerWG.Done()
+			iter := 0
+			for readCtx.Err() == nil {
+				iter++
+				maxID := int(committedRows.Load())
+				if maxID <= 0 {
+					continue
+				}
+				target := ((iter*7 + worker*3) % maxID) + 1
+				id := []byte(fmt.Sprintf("row-%06d", target))
+				doc, err := col.Get(id)
+				if err != nil {
+					recordReaderErr(fmt.Errorf("worker=%d Get(%s): %w", worker, id, err))
+					return
+				}
+				if len(doc) == 0 {
+					recordReaderErr(fmt.Errorf("worker=%d Get(%s): empty doc", worker, id))
+					return
+				}
+				if iter%5 == 0 {
+					// Hold a short snapshot pin to exercise deferred GC safety.
+					snap := d.AcquireSnapshot()
+					if snap != nil {
+						time.Sleep(5 * time.Millisecond)
+						_ = snap.Close()
+					}
+				}
+				if iter%7 == 0 {
+					if _, err := col.QueryColumnMetadataAggregates(context.Background(), []ColumnMetadataAggSpec{
+						{Op: ColumnMetadataAggCountStar},
+						{Op: ColumnMetadataAggMin, Column: "score"},
+						{Op: ColumnMetadataAggMax, Column: "score"},
+					}); err != nil {
+						recordReaderErr(fmt.Errorf("worker=%d QueryColumnMetadataAggregates: %w", worker, err))
+						return
+					}
+				}
+			}
+		}(r)
+	}
+
+	// Ingest 9 more batches of 10 rows (total 100 rows = 10 L0 parts).
+	const totalRows = 100
+	for b := 1; b < 10; b++ {
+		ids, docs := tieredCompactMakeBatch(b*10+1, 10)
+		res, err := col.InsertBatchColumnarBuffered(ids, docs)
+		if err != nil {
+			cancelReaders()
+			readerWG.Wait()
+			t.Fatalf("InsertBatchColumnarBuffered(%d): %v", b, err)
+		}
+		if !res.Flushed {
+			if _, err := col.FlushColumnarBuffer(); err != nil {
+				cancelReaders()
+				readerWG.Wait()
+				t.Fatalf("FlushColumnarBuffer(%d): %v", b, err)
+			}
+		}
+		committedRows.Store(int64((b + 1) * 10))
+		ctrl.Trigger()
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Stop readers so any snapshot pins release, then wait for background
+	// compaction + eager ColumnAssetGC to converge.
+	cancelReaders()
+	readerWG.Wait()
+	if readerErrCount.Load() > 0 {
+		t.Fatalf("concurrent readers observed %d errors; first=%v", readerErrCount.Load(), firstReaderErr)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		ctrl.Trigger()
+		st := ctrl.Stats()
+		if st.CompactionsPerformed >= 1 && (!rootpublication.StableRelativeNamespaceSupported() || st.SegmentsDeleted >= 1) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	bgStats := ctrl.Stats()
+	ctrl.Stop()
+	if bgStats.CompactionsPerformed == 0 || bgStats.RowsCompacted == 0 {
+		t.Fatalf("expected background compaction to run, got stats=%+v", bgStats)
+	}
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if bgStats.SegmentsDeleted == 0 || bgStats.BytesReclaimed == 0 {
+			t.Fatalf("expected eager ColumnAssetGC to reclaim superseded segments, got stats=%+v", bgStats)
+		}
+	}
+
+	// Verify compacted L1 parts use ZSTD and have full HasMinMax metadata.
+	parts, err := col.InspectColumnStorePartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectColumnStorePartMetadata: %v", err)
+	}
+	foundZSTD := false
+	totalPartRows := 0
+	for _, p := range parts {
+		totalPartRows += p.Rows
+		if !p.HasFullMinMax {
+			t.Fatalf("part gen=%d missing HasFullMinMax: %+v", p.Generation, p)
+		}
+		for _, codec := range p.ColumnCodecs {
+			if codec == typedcolumn.CompressionZSTD {
+				foundZSTD = true
+			}
+		}
+	}
+	if totalPartRows != totalRows {
+		t.Fatalf("total rows across parts=%d want %d", totalPartRows, totalRows)
+	}
+	if !foundZSTD {
+		t.Fatalf("expected at least one ZSTD compacted L1 part, got parts=%+v", parts)
+	}
+
+	// Close and reopen: verify zero data loss across all 100 rows.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+	closed = true
+
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("bg_tiered_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for i := 1; i <= totalRows; i++ {
+		id := []byte(fmt.Sprintf("row-%06d", i))
+		doc, err := reopenedCol.Get(id)
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), err)
+		}
+	}
+}
