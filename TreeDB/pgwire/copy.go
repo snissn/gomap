@@ -191,7 +191,7 @@ func parseCopyStatement(sqlStr string) (*copySpec, error) {
 				case "text":
 					spec.binary = false
 					spec.format = copyFormatText
-				case "json", "ndjson":
+				case "json", "ndjson", "jsonl":
 					spec.binary = false
 					spec.format = copyFormatJSON
 				case "csv":
