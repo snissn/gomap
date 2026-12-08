@@ -1,0 +1,4 @@
+{"engine": "hybrid", "groupby_p50_ms": 0.7, "groupby_p95_ms": 0.8, "groupby_route": "column_sidecar", "load_rows_s": 87665, "op": "multi_engine_hybrid", "point_p50_us": 14, "point_p95_us": 28, "rows": 64000}
+{"ann_p50_ms": 0.2, "ann_p95_ms": 0.2, "ann_route": "vector_filtered_ann", "dim": 128, "engine": "vector", "load_rows_s": 10994, "op": "multi_engine_vector", "recall_at_10": 0.36, "reindex_sec": 10.93, "rows": 50000}
+{"op": "pg17_htap", "engine": "postgresql_17.12 (Ubuntu 17.12-1.pgdg22.04+1)", "rows": 64000, "load_rows_s": 183808, "groupby_p50_ms": 8.1, "groupby_p95_ms": 8.5, "point_p50_us": 41.7, "point_p95_us": 54.1}
+{"op": "pg17_pgvector", "engine": "postgresql_17.12 (Ubuntu 17.12-1.pgdg22.04+1)+pgvector", "pgvector_available": true, "rows": 50000, "dim": 128, "load_rows_s": 12914, "reindex_sec": 12.57, "ann_p50_ms": 1.3, "ann_p95_ms": 1.8}
