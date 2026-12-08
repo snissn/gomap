@@ -2454,7 +2454,12 @@ func isSessionStatement(s string) bool {
 		return false
 	}
 	switch fields[0] {
-	case "SET", "RESET", "DISCARD", "DEALLOCATE":
+	case "SET":
+		if len(fields) >= 2 && fields[1] == "CONSTRAINTS" {
+			return false
+		}
+		return true
+	case "RESET", "DISCARD", "DEALLOCATE":
 		return true
 	case "SHOW":
 		return !(len(fields) >= 2 && fields[1] == "TABLES")
@@ -2544,6 +2549,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 	}
 	switch strings.ToUpper(fields[0]) {
 	case "SET":
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "CONSTRAINTS") {
+			return false, nil // Forward SET CONSTRAINTS to TreeDB/sql.
+		}
 		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
 			return true, fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
 		}

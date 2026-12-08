@@ -39,6 +39,24 @@ type RowColumnDef struct {
 	AutoIncrement bool          `json:"auto_increment,omitempty"`
 }
 
+// RowCheckConstraint declares a durable SQL CHECK (<expr>) constraint on a RowSchema.
+type RowCheckConstraint struct {
+	Name string `json:"name,omitempty"`
+	Expr string `json:"expr"`
+}
+
+// RowForeignKeyConstraint declares a durable SQL FOREIGN KEY constraint on a RowSchema.
+type RowForeignKeyConstraint struct {
+	Name              string   `json:"name,omitempty"`
+	Columns           []string `json:"columns"`
+	RefTable          string   `json:"ref_table"`
+	RefColumns        []string `json:"ref_columns"`
+	OnDelete          string   `json:"on_delete,omitempty"`
+	OnUpdate          string   `json:"on_update,omitempty"`
+	Deferrable        bool     `json:"deferrable,omitempty"`
+	InitiallyDeferred bool     `json:"initially_deferred,omitempty"`
+}
+
 // RowSchema defines an immutable, strict column schema for EngineRow and
 // EngineHybrid collections backed by native binary TD1D storage.
 type RowSchema struct {
@@ -48,7 +66,9 @@ type RowSchema struct {
 	// EncodeRowPrimaryKeyID. When true, InsertRowBatch and PatchRow enforce
 	// this invariant fail-closed so SQL/query planners may safely push
 	// PRIMARY KEY equality, range, and ORDER BY predicates directly to _id.
-	OrderedPrimaryKeyIDs bool `json:"ordered_primary_key_ids,omitempty"`
+	OrderedPrimaryKeyIDs bool                      `json:"ordered_primary_key_ids,omitempty"`
+	CheckConstraints     []RowCheckConstraint      `json:"check_constraints,omitempty"`
+	ForeignKeys          []RowForeignKeyConstraint `json:"foreign_keys,omitempty"`
 }
 
 const rowPKLowerHexDigits = "0123456789abcdef"
@@ -239,17 +259,93 @@ func ValidateRowSchema(schema *RowSchema) error {
 			return fmt.Errorf("collections: row_schema ordered_primary_key_ids unsupported on primary_key column %q of type %s", pkCol.Name, pkCol.Type)
 		}
 	}
+	if len(schema.CheckConstraints) > 0 || len(schema.ForeignKeys) > 0 {
+		seenConstraints := make(map[string]struct{}, len(schema.CheckConstraints)+len(schema.ForeignKeys))
+		for i, cc := range schema.CheckConstraints {
+			if strings.TrimSpace(cc.Expr) == "" {
+				return fmt.Errorf("collections: row_schema check_constraints[%d] expr cannot be empty", i)
+			}
+			if cc.Name != "" {
+				if _, dup := seenConstraints[cc.Name]; dup {
+					return fmt.Errorf("collections: row_schema duplicate constraint name %q", cc.Name)
+				}
+				seenConstraints[cc.Name] = struct{}{}
+			}
+		}
+		for i, fk := range schema.ForeignKeys {
+			if fk.Name != "" {
+				if _, dup := seenConstraints[fk.Name]; dup {
+					return fmt.Errorf("collections: row_schema duplicate constraint name %q", fk.Name)
+				}
+				seenConstraints[fk.Name] = struct{}{}
+			}
+			if len(fk.Columns) == 0 {
+				return fmt.Errorf("collections: row_schema foreign_keys[%d] requires at least one column", i)
+			}
+			if strings.TrimSpace(fk.RefTable) == "" {
+				return fmt.Errorf("collections: row_schema foreign_keys[%d] ref_table cannot be empty", i)
+			}
+			if len(fk.RefColumns) != len(fk.Columns) {
+				return fmt.Errorf("collections: row_schema foreign_keys[%d] ref_columns length %d does not match columns length %d", i, len(fk.RefColumns), len(fk.Columns))
+			}
+			seenFKCols := make(map[string]struct{}, len(fk.Columns))
+			for _, colName := range fk.Columns {
+				if _, ok := seen[colName]; !ok {
+					return fmt.Errorf("collections: row_schema foreign_keys[%d] references unknown column %q", i, colName)
+				}
+				if _, dup := seenFKCols[colName]; dup {
+					return fmt.Errorf("collections: row_schema foreign_keys[%d] duplicate column %q", i, colName)
+				}
+				seenFKCols[colName] = struct{}{}
+			}
+			for _, refCol := range fk.RefColumns {
+				if strings.TrimSpace(refCol) == "" {
+					return fmt.Errorf("collections: row_schema foreign_keys[%d] ref_columns cannot contain empty name", i)
+				}
+			}
+			if !isValidRowFKAction(fk.OnDelete) {
+				return fmt.Errorf("collections: row_schema foreign_keys[%d] unsupported on_delete action %q", i, fk.OnDelete)
+			}
+			if !isValidRowFKAction(fk.OnUpdate) {
+				return fmt.Errorf("collections: row_schema foreign_keys[%d] unsupported on_update action %q", i, fk.OnUpdate)
+			}
+			if fk.InitiallyDeferred && !fk.Deferrable {
+				return fmt.Errorf("collections: row_schema foreign_keys[%d] initially_deferred requires deferrable", i)
+			}
+		}
+	}
 	return nil
+}
+
+func isValidRowFKAction(action string) bool {
+	switch action {
+	case "", "NO ACTION", "RESTRICT", "CASCADE", "SET NULL":
+		return true
+	default:
+		return false
+	}
 }
 
 func copyRowSchema(s *RowSchema) *RowSchema {
 	if s == nil {
 		return nil
 	}
-	return &RowSchema{
+	out := &RowSchema{
 		Columns:              slices.Clone(s.Columns),
 		OrderedPrimaryKeyIDs: s.OrderedPrimaryKeyIDs,
 	}
+	if len(s.CheckConstraints) > 0 {
+		out.CheckConstraints = slices.Clone(s.CheckConstraints)
+	}
+	if len(s.ForeignKeys) > 0 {
+		out.ForeignKeys = make([]RowForeignKeyConstraint, len(s.ForeignKeys))
+		for i, fk := range s.ForeignKeys {
+			fk.Columns = slices.Clone(fk.Columns)
+			fk.RefColumns = slices.Clone(fk.RefColumns)
+			out.ForeignKeys[i] = fk
+		}
+	}
+	return out
 }
 
 func rowSchemaEqual(a, b *RowSchema) bool {
@@ -264,6 +360,30 @@ func rowSchemaEqual(a, b *RowSchema) bool {
 	}
 	for i := range a.Columns {
 		if a.Columns[i] != b.Columns[i] {
+			return false
+		}
+	}
+	if len(a.CheckConstraints) != len(b.CheckConstraints) {
+		return false
+	}
+	for i := range a.CheckConstraints {
+		if a.CheckConstraints[i] != b.CheckConstraints[i] {
+			return false
+		}
+	}
+	if len(a.ForeignKeys) != len(b.ForeignKeys) {
+		return false
+	}
+	for i := range a.ForeignKeys {
+		af, bf := a.ForeignKeys[i], b.ForeignKeys[i]
+		if af.Name != bf.Name ||
+			af.RefTable != bf.RefTable ||
+			af.OnDelete != bf.OnDelete ||
+			af.OnUpdate != bf.OnUpdate ||
+			af.Deferrable != bf.Deferrable ||
+			af.InitiallyDeferred != bf.InitiallyDeferred ||
+			!slices.Equal(af.Columns, bf.Columns) ||
+			!slices.Equal(af.RefColumns, bf.RefColumns) {
 			return false
 		}
 	}
@@ -319,7 +439,7 @@ func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
 		return nil, err
 	}
 	return &compiledRowSchema{
-		schema:         RowSchema{Columns: cols, OrderedPrimaryKeyIDs: schema.OrderedPrimaryKeyIDs},
+		schema:         *copyRowSchema(&RowSchema{Columns: cols, OrderedPrimaryKeyIDs: schema.OrderedPrimaryKeyIDs, CheckConstraints: schema.CheckConstraints, ForeignKeys: schema.ForeignKeys}),
 		sortedFields:   sortedFields,
 		sortedToCol:    sortedIdx,
 		colToSorted:    colToSorted,

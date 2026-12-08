@@ -617,10 +617,13 @@ func isASCIIAlpha(b byte) bool {
 // --- Connection ---
 
 type sqlSavepoint struct {
-	name               string
-	stagedTemplateJSON map[string]map[string][]byte
-	txDDLOpsLen        int
-	txTempTables       map[string]bool
+	name                    string
+	stagedTemplateJSON      map[string]map[string][]byte
+	txDDLOpsLen             int
+	txTempTables            map[string]bool
+	txConstraintMode        map[string]bool
+	txConstraintAllDeferred *bool
+	txDeferredFKChecksLen   int
 }
 
 type sqlConn struct {
@@ -629,10 +632,14 @@ type sqlConn struct {
 	activeTx                  *collections.Transaction
 	inReadOnlyTx              bool
 	txManagedByDriver         bool
+	inAutocommitConstraintTx  bool
 	stagedTemplateJSON        map[string]map[string][]byte
 	savepoints                []sqlSavepoint
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
+	txConstraintMode          map[string]bool
+	txConstraintAllDeferred   *bool
+	txDeferredFKChecks        []deferredFKCheck
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
@@ -990,6 +997,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
+		if c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
+			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
+				return c.execQueryASTInTx(ctx, stmt, args)
+			})
+		}
 		params, err := convertNamedValues(args)
 		if err != nil {
 			return nil, err
@@ -1004,6 +1016,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		if c.tableInvolvesConstraints(s.Table, true) {
+			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
+				return c.execQueryASTInTx(ctx, stmt, args)
+			})
 		}
 		params, err := convertNamedValues(args)
 		if err != nil {
@@ -1021,6 +1038,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		if c.tableInvolvesConstraints(s.Table, true) {
+			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
+				return c.execQueryASTInTx(ctx, stmt, args)
+			})
 		}
 		params, err := convertNamedValues(args)
 		if err != nil {
@@ -1150,7 +1172,15 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	}
 	defer c.releaseParamBuf()
 	switch s := stmt.(type) {
+	case *SetConstraintsStmt:
+		return c.execSetConstraints(ctx, s)
+
 	case *InsertStmt:
+		if c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
+			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
+				return c.execDMLASTInTx(ctx, stmt, args)
+			})
+		}
 		if len(s.Returning) > 0 {
 			rows, err := execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
 			if err != nil {
@@ -1169,6 +1199,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		if c.tableInvolvesConstraints(s.Table, true) {
+			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
+				return c.execDMLASTInTx(ctx, stmt, args)
+			})
+		}
 		if len(s.Returning) > 0 {
 			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
 			c.connector.recordUpdateStats(st)
@@ -1189,6 +1224,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		if c.tableInvolvesConstraints(s.Table, true) {
+			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
+				return c.execDMLASTInTx(ctx, stmt, args)
+			})
+		}
 		if len(s.Returning) > 0 {
 			rows, err := execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
 			if err != nil {
@@ -1323,7 +1363,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt, *SetConstraintsStmt:
 		return 0
 	default:
 		return -1

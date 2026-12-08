@@ -247,10 +247,14 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.activeTx = nil
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
+		c.inAutocommitConstraintTx = false
 		c.stagedTemplateJSON = nil
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txConstraintMode = nil
+		c.txConstraintAllDeferred = nil
+		c.txDeferredFKChecks = nil
 	}
 }
 
@@ -260,10 +264,14 @@ func (c *sqlConn) abortActiveTx() error {
 	if c.activeTx == nil {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
+		c.inAutocommitConstraintTx = false
 		c.stagedTemplateJSON = nil
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txConstraintMode = nil
+		c.txConstraintAllDeferred = nil
+		c.txDeferredFKChecks = nil
 		return nil
 	}
 	tx := c.activeTx
@@ -273,10 +281,14 @@ func (c *sqlConn) abortActiveTx() error {
 	c.activeTx = nil
 	c.inReadOnlyTx = false
 	c.txManagedByDriver = false
+	c.inAutocommitConstraintTx = false
 	c.stagedTemplateJSON = nil
 	c.savepoints = nil
 	c.txDDLOps = nil
 	c.txTempTables = nil
+	c.txConstraintMode = nil
+	c.txConstraintAllDeferred = nil
+	c.txDeferredFKChecks = nil
 	return tx.Abort()
 }
 
@@ -457,10 +469,13 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			return nil, err
 		}
 		c.savepoints = append(c.savepoints, sqlSavepoint{
-			name:               name,
-			stagedTemplateJSON: cloneStagedTemplateJSON(c.stagedTemplateJSON),
-			txDDLOpsLen:        len(c.txDDLOps),
-			txTempTables:       cloneStringBoolMap(c.txTempTables),
+			name:                    name,
+			stagedTemplateJSON:      cloneStagedTemplateJSON(c.stagedTemplateJSON),
+			txDDLOpsLen:             len(c.txDDLOps),
+			txTempTables:            cloneStringBoolMap(c.txTempTables),
+			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
+			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
+			txDeferredFKChecksLen:   len(c.txDeferredFKChecks),
 		})
 		return driver.RowsAffected(0), nil
 
@@ -475,6 +490,11 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 					c.txDDLOps = c.txDDLOps[:c.savepoints[i].txDDLOpsLen]
 				}
 				c.txTempTables = cloneStringBoolMap(c.savepoints[i].txTempTables)
+				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
+				c.txConstraintAllDeferred = cloneBoolPtr(c.savepoints[i].txConstraintAllDeferred)
+				if c.savepoints[i].txDeferredFKChecksLen <= len(c.txDeferredFKChecks) {
+					c.txDeferredFKChecks = c.txDeferredFKChecks[:c.savepoints[i].txDeferredFKChecksLen]
+				}
 				c.savepoints = c.savepoints[:i+1]
 				break
 			}
@@ -1027,6 +1047,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	}
 
 	switch s := stmt.(type) {
+	case *SetConstraintsStmt:
+		return c.execSetConstraints(ctx, s)
+
 	case *InsertStmt:
 		if len(s.Returning) > 0 {
 			rows, err := c.execInsertReturningInTx(ctx, s, params)
@@ -1058,7 +1081,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			copied.Rows = valuesToLiteralExprRows(selRows)
 			insStmt = &copied
 		}
-		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, params, selectColCount)
+		n, err := execInsertInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, params, selectColCount)
 		if err != nil {
 			return nil, err
 		}
@@ -1082,7 +1105,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
-		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
+		n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -1106,7 +1129,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
-		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
+		n, err := execDeleteInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -1277,18 +1300,43 @@ func (c *sqlConn) execInsertReturningInTx(
 		if err := precheckTxInsertIDs(ctx, c.activeTx, effectiveStmt.Table, ids); err != nil {
 			return nil, err
 		}
-		for i := range ids {
-			if err := ctx.Err(); err != nil {
-				rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
+			for _, rv := range rowValues {
+				if err := validateCheckConstraintsOnRowValues(effectiveStmt.Table, meta.Options.RowSchema, rv); err != nil {
+					return nil, err
+				}
+			}
+		}
+		runInsert := func() error {
+			for i := range ids {
+				if err := ctx.Err(); err != nil {
+					rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+					return err
+				}
+				if _, err := c.activeTx.Insert(effectiveStmt.Table, ids[i], docs[i]); err != nil {
+					rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+					return err
+				}
+				if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+					setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
+				}
+			}
+			if len(meta.Options.RowSchema.ForeignKeys) > 0 {
+				for _, rv := range rowValues {
+					tuple := rowValuesToQueryTuple(meta.Options.RowSchema, rv)
+					if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, effectiveStmt.Table, meta.Options.RowSchema, tuple); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if len(meta.Options.RowSchema.ForeignKeys) > 0 {
+			if err := c.withStmtSavepoint(runInsert); err != nil {
 				return nil, err
 			}
-			if _, err := c.activeTx.Insert(effectiveStmt.Table, ids[i], docs[i]); err != nil {
-				rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
-				return nil, err
-			}
-			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
-				setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
-			}
+		} else if err := runInsert(); err != nil {
+			return nil, err
 		}
 		return rows, nil
 	}
@@ -1510,20 +1558,79 @@ func (c *sqlConn) execUpdateReturningInTx(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for i, pu := range pending {
-		if pu.changed {
-			if _, err := c.activeTx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
-				rollbackUpdates(i)
+	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
+	var (
+		oldTuples [][]query.Value
+		newTuples [][]query.Value
+	)
+	if hasConstraints && meta.Options.RowSchema != nil {
+		schema := meta.Options.RowSchema
+		oldTuples = make([][]query.Value, len(pending))
+		newTuples = make([][]query.Value, len(pending))
+		for i, pu := range pending {
+			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, schema)
+			if err != nil {
 				return nil, err
 			}
-			if format == collections.DocumentFormatTemplateV1 {
-				if len(pu.newRawJSON) > 0 {
-					setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
-				} else {
-					deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
+			oldTuples[i] = ot
+			if pu.changed {
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.id, schema)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, nt); err != nil {
+					return nil, err
+				}
+				newTuples[i] = nt
+			} else {
+				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, ot); err != nil {
+					return nil, err
+				}
+				newTuples[i] = ot
+			}
+		}
+	}
+	runUpdate := func() error {
+		for i, pu := range pending {
+			if pu.changed {
+				if _, err := c.activeTx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+					rollbackUpdates(i)
+					return err
+				}
+				if format == collections.DocumentFormatTemplateV1 {
+					if len(pu.newRawJSON) > 0 {
+						setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+					} else {
+						deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
+					}
 				}
 			}
 		}
+		if hasConstraints && meta.Options.RowSchema != nil {
+			schema := meta.Options.RowSchema
+			var parentChanges []parentRowChange
+			for i := range pending {
+				if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, schema, newTuples[i]); err != nil {
+					return err
+				}
+				if pending[i].changed {
+					parentChanges = append(parentChanges, parentRowChange{oldTuple: oldTuples[i], newTuple: newTuples[i]})
+				}
+			}
+			if len(parentChanges) > 0 {
+				if err := c.enforceParentUpdateFKsInTx(ctx, c.activeTx, stmt.Table, schema, parentChanges, nil); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if hasConstraints {
+		if err := c.withStmtSavepoint(runUpdate); err != nil {
+			return nil, err
+		}
+	} else if err := runUpdate(); err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
@@ -1658,22 +1765,55 @@ func (c *sqlConn) execDeleteReturningInTx(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for i := range pending {
-		deleted, err := c.activeTx.Delete(stmt.Table, pending[i].id)
-		if err != nil {
-			rollbackDeletes(i)
+	hasConstraints := c.tableHasConstraintsInTx(c.activeTx, stmt.Table, true)
+	var deletedTuples [][]query.Value
+	if hasConstraints && meta.Options.RowSchema != nil && len(pending) > 0 {
+		schema := meta.Options.RowSchema
+		deletedTuples = make([][]query.Value, 0, len(pending))
+		for _, pd := range pending {
+			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, schema)
+			if err != nil {
+				return nil, err
+			}
+			deletedTuples = append(deletedTuples, dt)
+		}
+	}
+	runDelete := func() error {
+		var actualDeleted [][]query.Value
+		for i := range pending {
+			deleted, err := c.activeTx.Delete(stmt.Table, pending[i].id)
+			if err != nil {
+				rollbackDeletes(i)
+				return err
+			}
+			if deleted {
+				pending[i].deleted = true
+				deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pending[i].id)
+				if i < len(deletedTuples) {
+					actualDeleted = append(actualDeleted, deletedTuples[i])
+				}
+			}
+		}
+		if hasConstraints && meta.Options.RowSchema != nil && len(actualDeleted) > 0 {
+			if err := c.enforceParentDeleteFKsInTx(ctx, c.activeTx, stmt.Table, meta.Options.RowSchema, actualDeleted, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if hasConstraints {
+		if err := c.withStmtSavepoint(runDelete); err != nil {
 			return nil, err
 		}
-		if deleted {
-			pending[i].deleted = true
-			deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pending[i].id)
-		}
+	} else if err := runDelete(); err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
 
 func execInsertInTx(
 	ctx context.Context,
+	conn *sqlConn,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stagedTemplateJSON *map[string]map[string][]byte,
@@ -1685,7 +1825,7 @@ func execInsertInTx(
 		return 0, err
 	}
 	if stmt.OnConflict != nil {
-		return execInsertOnConflictInTx(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
+		return execInsertOnConflictInTx(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
 	}
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
@@ -1741,20 +1881,45 @@ func execInsertInTx(
 		if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
 			return 0, err
 		}
+		if len(meta.Options.RowSchema.CheckConstraints) > 0 {
+			for _, rv := range rowValues {
+				if err := validateCheckConstraintsOnRowValues(stmt.Table, meta.Options.RowSchema, rv); err != nil {
+					return 0, err
+				}
+			}
+		}
 		var inserted int64
-		for i := range ids {
-			if err := ctx.Err(); err != nil {
-				rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
+		runInsert := func() error {
+			for i := range ids {
+				if err := ctx.Err(); err != nil {
+					rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
+					return err
+				}
+				if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
+					rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
+					return err
+				}
+				if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
+				}
+				inserted++
+			}
+			if conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0 {
+				for _, rv := range rowValues {
+					tuple := rowValuesToQueryTuple(meta.Options.RowSchema, rv)
+					if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, tuple); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if conn != nil && len(meta.Options.RowSchema.ForeignKeys) > 0 {
+			if err := conn.withStmtSavepoint(runInsert); err != nil {
 				return 0, err
 			}
-			if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
-				rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
-				return 0, err
-			}
-			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
-				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
-			}
-			inserted++
+		} else if err := runInsert(); err != nil {
+			return 0, err
 		}
 		return inserted, nil
 	}
@@ -1911,6 +2076,7 @@ func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collecti
 
 func execUpdateInTx(
 	ctx context.Context,
+	conn *sqlConn,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stagedTemplateJSON *map[string]map[string][]byte,
@@ -1927,6 +2093,7 @@ func execUpdateInTx(
 	}
 	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
 	format := docFormatForTx(col, meta)
+	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 
 	var (
 		ids       [][]byte
@@ -1955,32 +2122,34 @@ func execUpdateInTx(
 		}
 
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
-			return 0, err
-		} else if ok {
-			var newRawJSON []byte
-			stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-			matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
-				repl, patchedJSON, chg, pErr := patchDocBytesForTx(col, format, current, stagedRaw, hasStagedRaw, singleOps)
-				if pErr == nil && chg {
-					newRawJSON = patchedJSON
-				}
-				return repl, chg, pErr
-			})
-			if err != nil {
+		if !hasConstraints {
+			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
-			}
-			if matched && changed && format == collections.DocumentFormatTemplateV1 {
-				if len(newRawJSON) > 0 {
-					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
-				} else {
-					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+			} else if ok {
+				var newRawJSON []byte
+				stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+				matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+					repl, patchedJSON, chg, pErr := patchDocBytesForTx(col, format, current, stagedRaw, hasStagedRaw, singleOps)
+					if pErr == nil && chg {
+						newRawJSON = patchedJSON
+					}
+					return repl, chg, pErr
+				})
+				if err != nil {
+					return 0, err
 				}
+				if matched && changed && format == collections.DocumentFormatTemplateV1 {
+					if len(newRawJSON) > 0 {
+						setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+					} else {
+						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+					}
+				}
+				if matched {
+					return 1, nil
+				}
+				return 0, nil
 			}
-			if matched {
-				return 1, nil
-			}
-			return 0, nil
 		}
 
 		// General WHERE: resolve matching _ids from the transaction's RYOW view.
@@ -2048,22 +2217,80 @@ func execUpdateInTx(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	var affected int64
-	for i, pu := range pending {
-		if pu.changed {
-			if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
-				rollbackUpdates(i)
+	var (
+		oldTuples [][]query.Value
+		newTuples [][]query.Value
+	)
+	if hasConstraints && meta.Options.RowSchema != nil {
+		schema := meta.Options.RowSchema
+		oldTuples = make([][]query.Value, len(pending))
+		newTuples = make([][]query.Value, len(pending))
+		for i, pu := range pending {
+			ot, err := extractSchemaTupleFromTxDoc(col, format, pu.original, pu.prevRawJSON, pu.hadPrevRaw, pu.id, schema)
+			if err != nil {
 				return 0, err
 			}
-			if format == collections.DocumentFormatTemplateV1 {
-				if len(pu.newRawJSON) > 0 {
-					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
-				} else {
-					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+			oldTuples[i] = ot
+			if pu.changed {
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.id, schema)
+				if err != nil {
+					return 0, err
+				}
+				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, nt); err != nil {
+					return 0, err
+				}
+				newTuples[i] = nt
+			} else {
+				if err := validateCheckConstraintsOnTuple(stmt.Table, schema, ot); err != nil {
+					return 0, err
+				}
+				newTuples[i] = ot
+			}
+		}
+	}
+	var affected int64
+	runUpdate := func() error {
+		for i, pu := range pending {
+			if pu.changed {
+				if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+					rollbackUpdates(i)
+					return err
+				}
+				if format == collections.DocumentFormatTemplateV1 {
+					if len(pu.newRawJSON) > 0 {
+						setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+					} else {
+						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+					}
+				}
+			}
+			affected++
+		}
+		if hasConstraints && meta.Options.RowSchema != nil {
+			schema := meta.Options.RowSchema
+			var parentChanges []parentRowChange
+			for i := range pending {
+				if err := conn.validateChildFKsOnTupleInTx(ctx, tx, stmt.Table, schema, newTuples[i]); err != nil {
+					return err
+				}
+				if pending[i].changed {
+					parentChanges = append(parentChanges, parentRowChange{oldTuple: oldTuples[i], newTuple: newTuples[i]})
+				}
+			}
+			if len(parentChanges) > 0 {
+				if err := conn.enforceParentUpdateFKsInTx(ctx, tx, stmt.Table, schema, parentChanges, nil); err != nil {
+					return err
 				}
 			}
 		}
-		affected++
+		return nil
+	}
+	if hasConstraints {
+		if err := conn.withStmtSavepoint(runUpdate); err != nil {
+			return 0, err
+		}
+	} else if err := runUpdate(); err != nil {
+		return 0, err
 	}
 	return affected, nil
 }
@@ -2126,6 +2353,7 @@ func patchDocBytesForTx(
 
 func execDeleteInTx(
 	ctx context.Context,
+	conn *sqlConn,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
 	stagedTemplateJSON *map[string]map[string][]byte,
@@ -2141,6 +2369,8 @@ func execDeleteInTx(
 		return 0, err
 	}
 	col := openCollectionOptionalInTx(mgr, tx, stmt.Table)
+	format := docFormatForTx(col, meta)
+	hasConstraints := conn != nil && conn.tableHasConstraintsInTx(tx, stmt.Table, true)
 
 	var ids [][]byte
 	if stmt.Using != nil {
@@ -2155,18 +2385,20 @@ func execDeleteInTx(
 		ids = joinRes.matchedIDs
 	} else {
 		// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-		if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
-			return 0, err
-		} else if ok {
-			deleted, err := tx.Delete(stmt.Table, pointID)
-			if err != nil {
+		if !hasConstraints {
+			if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 				return 0, err
+			} else if ok {
+				deleted, err := tx.Delete(stmt.Table, pointID)
+				if err != nil {
+					return 0, err
+				}
+				if deleted {
+					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+					return 1, nil
+				}
+				return 0, nil
 			}
-			if deleted {
-				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
-				return 1, nil
-			}
-			return 0, nil
 		}
 
 		ids, err = resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
@@ -2216,18 +2448,49 @@ func execDeleteInTx(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	var deletedTuples [][]query.Value
+	if hasConstraints && meta.Options.RowSchema != nil && len(pending) > 0 {
+		schema := meta.Options.RowSchema
+		deletedTuples = make([][]query.Value, 0, len(pending))
+		for _, pd := range pending {
+			dt, err := extractSchemaTupleFromTxDoc(col, format, pd.original, pd.prevRawJSON, pd.hadPrevRaw, pd.id, schema)
+			if err != nil {
+				return 0, err
+			}
+			deletedTuples = append(deletedTuples, dt)
+		}
+	}
 	var deletedCount int64
-	for i := range pending {
-		deleted, err := tx.Delete(stmt.Table, pending[i].id)
-		if err != nil {
-			rollbackDeletes(i)
+	runDelete := func() error {
+		var actualDeleted [][]query.Value
+		for i := range pending {
+			deleted, err := tx.Delete(stmt.Table, pending[i].id)
+			if err != nil {
+				rollbackDeletes(i)
+				return err
+			}
+			if deleted {
+				pending[i].deleted = true
+				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pending[i].id)
+				if i < len(deletedTuples) {
+					actualDeleted = append(actualDeleted, deletedTuples[i])
+				}
+				deletedCount++
+			}
+		}
+		if hasConstraints && meta.Options.RowSchema != nil && len(actualDeleted) > 0 {
+			if err := conn.enforceParentDeleteFKsInTx(ctx, tx, stmt.Table, meta.Options.RowSchema, actualDeleted, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if hasConstraints {
+		if err := conn.withStmtSavepoint(runDelete); err != nil {
 			return 0, err
 		}
-		if deleted {
-			pending[i].deleted = true
-			deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pending[i].id)
-			deletedCount++
-		}
+	} else if err := runDelete(); err != nil {
+		return 0, err
 	}
 	return deletedCount, nil
 }
