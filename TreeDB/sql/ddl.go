@@ -2752,7 +2752,8 @@ func inferCTASProjectionSchema(
 				return fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, tname, len(gsCols), len(colAliases))
 			}
 			gsTypes := make([]string, len(gsCols))
-			for i := range gsTypes {
+			gsTypes[0] = inferGenerateSeriesCTASTypeW7(tf)
+			for i := 1; i < len(gsTypes); i++ {
 				gsTypes[i] = "BIGINT"
 			}
 			tableName := ""

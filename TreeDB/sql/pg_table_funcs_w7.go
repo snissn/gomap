@@ -398,6 +398,80 @@ func loadPGTimeZoneW7(name string) (*time.Location, error) {
 	return nil, pgTableFuncErr(sqlStateInvalidParameter, "time zone %q not recognized", name)
 }
 
+// inferGenerateSeriesCTASTypeW7 infers the value column SQL type of
+// generate_series for CTAS / WITH NO DATA schema inference.
+func inferGenerateSeriesCTASTypeW7(tf *TableFunc) string {
+	if tf == nil || len(tf.Args) == 0 {
+		return "BIGINT"
+	}
+	if len(tf.Args) == 4 {
+		return "TIMESTAMPTZ"
+	}
+	hasTimestamp, hasTimestamptz, hasNumeric := false, false, false
+	for i, arg := range tf.Args {
+		if i == 2 && (hasTimestamp || hasTimestamptz) {
+			break
+		}
+		for {
+			if u, ok := arg.(*UnaryExpr); ok {
+				arg = u.Expr
+				continue
+			}
+			break
+		}
+		switch e := arg.(type) {
+		case *CastExpr:
+			u := strings.ToUpper(strings.TrimSpace(e.TargetType))
+			if isTimestamptzExprW7(e) {
+				hasTimestamptz = true
+			} else if u == "TIMESTAMP" || strings.HasPrefix(u, "TIMESTAMP(") || strings.Contains(u, "WITHOUT TIME ZONE") || u == "DATE" {
+				hasTimestamp = true
+			} else if strings.HasPrefix(u, "NUMERIC") || strings.HasPrefix(u, "DECIMAL") ||
+				strings.HasPrefix(u, "FLOAT") || u == "REAL" || strings.HasPrefix(u, "DOUBLE") {
+				hasNumeric = true
+			}
+		case *LiteralExpr:
+			switch e.Val.Kind {
+			case query.KindString, query.KindBytes:
+				if _, hasTZ, ok := query.ParsePGTimestampW7(string(e.Val.Bytes)); ok {
+					if hasTZ {
+						hasTimestamptz = true
+					} else {
+						hasTimestamp = true
+					}
+				} else if i < 2 {
+					hasTimestamp = true
+				}
+			case query.KindFloat64:
+				hasNumeric = true
+			}
+		}
+	}
+	switch {
+	case hasTimestamptz:
+		return "TIMESTAMPTZ"
+	case hasTimestamp:
+		return "TIMESTAMP"
+	case hasNumeric:
+		return "DOUBLE PRECISION"
+	default:
+		return "BIGINT"
+	}
+}
+
+func resolvePGWallClockW7(year int, month time.Month, day, hour, min, sec, nsec int, loc *time.Location) time.Time {
+	cand := time.Date(year, month, day, hour, min, sec, nsec, loc)
+	if cand.Year() == year && cand.Month() == month && cand.Day() == day &&
+		cand.Hour() == hour && cand.Minute() == min && cand.Second() == sec {
+		return cand
+	}
+	// Nonexistent wall-clock time in a spring-forward DST gap: Go shifted cand
+	// backward into the pre-transition offset, so resolve the target wall clock
+	// using that pre-transition UTC offset per PostgreSQL rules.
+	_, preOff := cand.Zone()
+	return time.Date(year, month, day, hour, min, sec, nsec, time.FixedZone("", preOff)).In(loc)
+}
+
 func addPGIntervalW7(t time.Time, iv query.PGIntervalW7) time.Time {
 	if iv.Months != 0 {
 		total := int64(t.Year())*12 + int64(t.Month()-1) + iv.Months
@@ -410,10 +484,11 @@ func addPGIntervalW7(t time.Time, iv query.PGIntervalW7) time.Time {
 		if day > maxDay {
 			day = maxDay
 		}
-		t = time.Date(int(y), time.Month(m+1), day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+		t = resolvePGWallClockW7(int(y), time.Month(m+1), day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 	}
 	if iv.Days != 0 {
-		t = t.AddDate(0, 0, int(iv.Days))
+		d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(iv.Days))
+		t = resolvePGWallClockW7(d.Year(), d.Month(), d.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 	}
 	if iv.Micros != 0 {
 		t = time.Unix(t.Unix()+iv.Micros/1_000_000, int64(t.Nanosecond())+(iv.Micros%1_000_000)*1000).In(t.Location())

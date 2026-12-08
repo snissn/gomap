@@ -110,6 +110,10 @@ func TestPGW7GenerateSeriesTimestampAndNumeric(t *testing.T) {
 			[][]string{{"2024-01-01 02:00:00+02"}, {"2024-01-02 02:00:00+02"}},
 		},
 		{
+			`SELECT * FROM generate_series('2024-03-09 02:30:00-05'::timestamptz, '2024-03-11 04:00:00-04'::timestamptz, '1 day'::interval, 'America/New_York')`,
+			[][]string{{"2024-03-09 02:30:00-05"}, {"2024-03-10 03:30:00-04"}, {"2024-03-11 03:30:00-04"}},
+		},
+		{
 			`SELECT * FROM generate_series('2024-01-05'::timestamp, '2024-01-01'::timestamp, '1 day'::interval)`,
 			nil,
 		},
@@ -254,6 +258,10 @@ func TestPGW7CastTargetsAndSQLStates(t *testing.T) {
 		{`'101'::varbit`, "101"},
 		{`'101'::varbit(5)`, "101"},
 		{`'101'::bit varying(5)`, "101"},
+		{`'10'::bit(4)`, "1000"},
+		{`'10101'::bit(4)`, "1010"},
+		{`'10101'::varbit(4)`, "1010"},
+		{`CAST(CAST('10101' AS VARBIT) AS VARBIT(4))`, "1010"},
 		{`''::varbit`, ""},
 		{`'xF'::varbit`, "1111"},
 		// inet / cidr (including abbreviated IPv4 CIDR)
@@ -298,21 +306,26 @@ func TestPGW7CastTargetsAndSQLStates(t *testing.T) {
 		w7TableCastsAssertSQLState(t, db, "SELECT "+expr, "22P02")
 	}
 
-	// Specific PG17 SQLSTATEs for bit/varbit length & money overflow.
-	w7TableCastsAssertSQLState(t, db, `SELECT '10'::bit(4)`, "22026")
-	w7TableCastsAssertSQLState(t, db, `SELECT '10101'::bit(4)`, "22026")
-	w7TableCastsAssertSQLState(t, db, `SELECT '10101'::varbit(4)`, "22001")
+	// Specific PG17 SQLSTATEs for money overflow and strict bit/varbit input checks.
 	w7TableCastsAssertSQLState(t, db, `SELECT '92233720368547758.08'::money`, "22003")
 
 	// pg_input_is_valid & pg_input_error_info for W7 types.
-	infoRows := w7TableCastsQueryRows(t, db, `SELECT pg_input_is_valid('08:00:2b:01:02:03', 'macaddr'), pg_input_is_valid('bad', 'macaddr'), pg_input_is_valid('1010', 'bit(4)'), pg_input_is_valid('10', 'bit(4)')`)
-	wantInfo := [][]string{{"true", "false", "true", "false"}}
+	infoRows := w7TableCastsQueryRows(t, db, `SELECT pg_input_is_valid('08:00:2b:01:02:03', 'macaddr'), pg_input_is_valid('bad', 'macaddr'), pg_input_is_valid('1010', 'bit(4)'), pg_input_is_valid('10', 'bit(4)'), pg_input_is_valid('10101', 'varbit(4)')`)
+	wantInfo := [][]string{{"true", "false", "true", "false", "false"}}
 	if !reflect.DeepEqual(infoRows, wantInfo) {
 		t.Fatalf("pg_input_is_valid W7: got %v, want %v", infoRows, wantInfo)
 	}
 	errInfo := w7TableCastsQueryRows(t, db, `SELECT sql_error_code FROM pg_input_error_info('bad', 'macaddr')`)
 	if !reflect.DeepEqual(errInfo, [][]string{{"22P02"}}) {
 		t.Fatalf("pg_input_error_info macaddr: got %v, want [[22P02]]", errInfo)
+	}
+	bitErrInfo := w7TableCastsQueryRows(t, db, `SELECT sql_error_code FROM pg_input_error_info('10', 'bit(4)')`)
+	if !reflect.DeepEqual(bitErrInfo, [][]string{{"22026"}}) {
+		t.Fatalf("pg_input_error_info bit(4): got %v, want [[22026]]", bitErrInfo)
+	}
+	varbitErrInfo := w7TableCastsQueryRows(t, db, `SELECT sql_error_code FROM pg_input_error_info('10101', 'varbit(4)')`)
+	if !reflect.DeepEqual(varbitErrInfo, [][]string{{"22001"}}) {
+		t.Fatalf("pg_input_error_info varbit(4): got %v, want [[22001]]", varbitErrInfo)
 	}
 }
 
@@ -368,5 +381,22 @@ func TestPGW7DDLColumnTypes(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SELECT w7_types_tbl:\ngot  %v\nwant %v", got, want)
+	}
+
+	// CTAS WITH NO DATA must infer TIMESTAMP / DOUBLE PRECISION for generate_series.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w7_ctas_ts AS SELECT * FROM generate_series('2024-01-01'::timestamp, '2024-01-03'::timestamp, '1 day'::interval) WITH NO DATA`); err != nil {
+		t.Fatalf("CTAS timestamp generate_series WITH NO DATA: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w7_ctas_ts VALUES ('2024-01-01 00:00:00')`); err != nil {
+		t.Fatalf("INSERT into w7_ctas_ts: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE w7_ctas_num AS SELECT * FROM generate_series(1.0, 3.0, 0.5) WITH NO DATA`); err != nil {
+		t.Fatalf("CTAS numeric generate_series WITH NO DATA: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO w7_ctas_num VALUES (1.5)`); err != nil {
+		t.Fatalf("INSERT into w7_ctas_num: %v", err)
+	}
+	if got := w7TableCastsQueryRows(t, db, `SELECT * FROM w7_ctas_num`); !reflect.DeepEqual(got, [][]string{{"1.5"}}) {
+		t.Fatalf("SELECT w7_ctas_num = %v, want [[1.5]]", got)
 	}
 }

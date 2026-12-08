@@ -168,11 +168,14 @@ func evalBitCastValue(v Value, target string, mods []int, arena *ByteArena) (Val
 		if err != nil {
 			return Value{}, err
 		}
-		if !isVar && len(bits) != width {
-			return Value{}, pgCastErr("22026", "bit string length %d does not match type bit(%d)", len(bits), width)
-		}
-		if isVar && width > 0 && len(bits) > width {
-			return Value{}, pgCastErr("22001", "bit string too long for type bit varying(%d)", width)
+		if !isVar {
+			if len(bits) > width {
+				bits = bits[:width]
+			} else if len(bits) < width {
+				bits += strings.Repeat("0", width-len(bits))
+			}
+		} else if width > 0 && len(bits) > width {
+			bits = bits[:width]
 		}
 		return scalarStringResult(bits, arena)
 	default:
@@ -261,6 +264,29 @@ func validRegTypeW7(s string) bool {
 	return validRegIdent(base, false)
 }
 
+// validatePGBitInputW7 applies strict PostgreSQL bit_in / varbit_in length
+// validation for pg_input_is_valid and pg_input_error_info.
+func validatePGBitInputW7(s, base string, mods []int) error {
+	bits, err := parsePGBitStringW7(s)
+	if err != nil {
+		return err
+	}
+	isVar := base == "VARBIT" || base == "BIT VARYING"
+	width := -1
+	if len(mods) == 1 {
+		width = mods[0]
+	} else if !isVar {
+		width = 1
+	}
+	if !isVar && len(bits) != width {
+		return pgCastErr("22026", "bit string length %d does not match type bit(%d)", len(bits), width)
+	}
+	if isVar && width > 0 && len(bits) > width {
+		return pgCastErr("22001", "bit string too long for type bit varying(%d)", width)
+	}
+	return nil
+}
+
 func pgInputCheckW7(sv Value, base string, mods []int) (Value, bool, error) {
 	switch base {
 	case "INET", "CIDR", "MACADDR", "MACADDR8", "REGCLASS", "REGTYPE", "MONEY":
@@ -273,14 +299,10 @@ func pgInputCheckW7(sv Value, base string, mods []int) (Value, bool, error) {
 		if len(mods) > 1 {
 			return Value{}, true, fmt.Errorf("type modifier is not allowed for type %s with %d modifiers", strings.ToLower(base), len(mods))
 		}
-		target := base
-		if len(mods) == 1 {
-			if mods[0] < 1 || mods[0] > maxBitTypmodW7 {
-				return Value{}, true, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxBitTypmodW7)
-			}
-			target = fmt.Sprintf("%s(%d)", base, mods[0])
+		if len(mods) == 1 && (mods[0] < 1 || mods[0] > maxBitTypmodW7) {
+			return Value{}, true, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxBitTypmodW7)
 		}
-		_, err := EvalCastValue(sv, target, nil)
+		err := validatePGBitInputW7(sv.AsStringUnsafe(), base, mods)
 		return BoolValue(err == nil), true, nil
 	}
 	return Value{}, false, nil
