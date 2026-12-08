@@ -14,7 +14,28 @@ import (
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
+
+// mongoTxnOKReply is the immutable pre-marshaled BSON document {ok: 1.0}.
+// Callers must never mutate the returned slice.
+var mongoTxnOKReply = func() wire.Document {
+	raw, err := bson.Marshal(bson.D{{Key: "ok", Value: 1.0}})
+	if err != nil {
+		panic("mongo_gateway: failed to pre-marshal ok reply: " + err.Error())
+	}
+	return wire.Document(raw)
+}()
+
+func cloneTxnReply(reply wire.Document) wire.Document {
+	if len(reply) == 0 {
+		return nil
+	}
+	if bytes.Equal(reply, mongoTxnOKReply) {
+		return mongoTxnOKReply
+	}
+	return append(wire.Document(nil), reply...)
+}
 
 const (
 	mongoTxnCodeInternalError        int32 = 1
@@ -107,6 +128,20 @@ type mongoActiveTxn struct {
 	abortDone  chan struct{}
 	abortReply wire.Document
 	abortErr   error
+}
+
+func ensureCommitDoneLocked(entry *mongoActiveTxn) <-chan struct{} {
+	if entry.commitDone == nil {
+		entry.commitDone = make(chan struct{})
+	}
+	return entry.commitDone
+}
+
+func ensureAbortDoneLocked(entry *mongoActiveTxn) <-chan struct{} {
+	if entry.abortDone == nil {
+		entry.abortDone = make(chan struct{})
+	}
+	return entry.abortDone
 }
 
 func (e *mongoActiveTxn) recordClusterPut(collection string, id, doc []byte) {
@@ -380,7 +415,11 @@ func (m *mongoTxnManager) recordSessionHighWaterLocked(sessKey mongoSessionKey, 
 		updatedAt:    now,
 		seq:          seq,
 	}
-	m.hwOrder = append(m.hwOrder, mongoTxnSessionOrderItem{key: sessKey, seq: seq})
+	if n := len(m.hwOrder); n > 0 && m.hwOrder[n-1].key == sessKey {
+		m.hwOrder[n-1].seq = seq
+	} else {
+		m.hwOrder = append(m.hwOrder, mongoTxnSessionOrderItem{key: sessKey, seq: seq})
+	}
 	for len(m.hwOrder) > 0 {
 		head := m.hwOrder[0]
 		cur, ok := m.sessionHighWater[head.key]
@@ -413,10 +452,7 @@ func (m *mongoTxnManager) recordCompletedWithRetryLocked(key mongoTxnKey, kind m
 	m.recordSessionHighWaterLocked(key.sessionKey(), key.txnNumber, now)
 	m.nextSeq++
 	seq := m.nextSeq
-	var stored wire.Document
-	if len(reply) > 0 {
-		stored = append(wire.Document(nil), reply...)
-	}
+	stored := cloneTxnReply(reply)
 	out := mongoTxnOutcome{
 		kind:            kind,
 		reply:           stored,
@@ -569,23 +605,79 @@ func isSupportedStandaloneTxnCommand(commandName string) bool {
 	}
 }
 
-// hasTransactionMarkersFast performs a zero-allocation check for
+// hasTransactionMarkersFast performs a single-pass zero-allocation check for
 // startTransaction or autocommit fields in a raw BSON command.
 func hasTransactionMarkersFast(command wire.Document) bool {
-	raw := bson.Raw(command)
-	return !raw.Lookup("startTransaction").IsZero() || !raw.Lookup("autocommit").IsZero()
+	if len(command) < 5 {
+		return false
+	}
+	rem := []byte(command[4 : len(command)-1])
+	for len(rem) > 0 {
+		elem, next, ok := bsoncore.ReadElement(rem)
+		if !ok {
+			break
+		}
+		key := elem.Key()
+		if key == "autocommit" || key == "startTransaction" {
+			return true
+		}
+		rem = next
+	}
+	return false
 }
 
-// parseMongoTxnHeader validates and parses transaction headers from command.
+// parseMongoTxnHeader validates and parses transaction headers from command in
+// a single zero-allocation pass over the raw BSON document.
 // Call only when hasTransactionMarkersFast(command) is true OR for
 // commitTransaction/abortTransaction.
 func parseMongoTxnHeader(command wire.Document, commandName string) (mongoTxnHeader, error) {
-	raw := bson.Raw(command)
-	var hdr mongoTxnHeader
+	var (
+		hdr           mongoTxnHeader
+		hasAutocommit bool
+		autocommitVal bsoncore.Value
+		hasStartTxn   bool
+		startTxnVal   bsoncore.Value
+		hasTxnNum     bool
+		txnNumVal     bsoncore.Value
+		hasLSID       bool
+		lsidVal       bsoncore.Value
+	)
 	hdr.hasTxnMarkers = true
 
-	autocommitVal := raw.Lookup("autocommit")
-	if autocommitVal.IsZero() {
+	if len(command) >= 5 {
+		rem := []byte(command[4 : len(command)-1])
+		for len(rem) > 0 {
+			elem, next, ok := bsoncore.ReadElement(rem)
+			if !ok {
+				break
+			}
+			switch elem.Key() {
+			case "autocommit":
+				if !hasAutocommit {
+					hasAutocommit = true
+					autocommitVal = elem.Value()
+				}
+			case "startTransaction":
+				if !hasStartTxn {
+					hasStartTxn = true
+					startTxnVal = elem.Value()
+				}
+			case "txnNumber":
+				if !hasTxnNum {
+					hasTxnNum = true
+					txnNumVal = elem.Value()
+				}
+			case "lsid":
+				if !hasLSID {
+					hasLSID = true
+					lsidVal = elem.Value()
+				}
+			}
+			rem = next
+		}
+	}
+
+	if !hasAutocommit {
 		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires autocommit: false", commandName)
 	}
 	ac, ok := autocommitVal.BooleanOK()
@@ -593,30 +685,32 @@ func parseMongoTxnHeader(command wire.Document, commandName string) (mongoTxnHea
 		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s requires autocommit to be boolean false", commandName)
 	}
 
-	if startVal := raw.Lookup("startTransaction"); !startVal.IsZero() {
-		st, ok := startVal.BooleanOK()
+	if hasStartTxn {
+		st, ok := startTxnVal.BooleanOK()
 		if !ok || !st {
 			return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s startTransaction must be boolean true", commandName)
 		}
 		hdr.startTransaction = true
 	}
 
-	txnVal := raw.Lookup("txnNumber")
-	if txnVal.IsZero() {
+	if !hasTxnNum {
 		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires txnNumber", commandName)
 	}
 	var txnNum int64
-	switch txnVal.Type {
-	case bson.TypeInt64:
-		txnNum, _ = txnVal.Int64OK()
-	case bson.TypeInt32:
-		v, _ := txnVal.Int32OK()
+	switch txnNumVal.Type {
+	case bsoncore.TypeInt64:
+		txnNum, _ = txnNumVal.Int64OK()
+	case bsoncore.TypeInt32:
+		v, _ := txnNumVal.Int32OK()
 		txnNum = int64(v)
 	default:
 		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s txnNumber must be an integer", commandName)
 	}
 
-	lsidDoc, ok := raw.Lookup("lsid").DocumentOK()
+	if !hasLSID {
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires lsid", commandName)
+	}
+	lsidDoc, ok := lsidVal.DocumentOK()
 	if !ok {
 		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires lsid", commandName)
 	}
@@ -664,7 +758,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			}
 			if existing, exists := mgr.active[hdr.key]; exists {
 				if existing.aborting {
-					doneCh := existing.abortDone
+					doneCh := ensureAbortDoneLocked(existing)
 					mgr.mu.Unlock()
 					abortMongoTxnEntries(expired, mgr.onTxnClosed)
 					select {
@@ -709,11 +803,11 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				}
 				if prevEntry := mgr.active[activeKey]; prevEntry != nil {
 					if prevEntry.committing || prevEntry.aborting {
-						var doneCh chan struct{}
+						var doneCh <-chan struct{}
 						if prevEntry.committing {
-							doneCh = prevEntry.commitDone
+							doneCh = ensureCommitDoneLocked(prevEntry)
 						} else {
-							doneCh = prevEntry.abortDone
+							doneCh = ensureAbortDoneLocked(prevEntry)
 						}
 						mgr.mu.Unlock()
 						abortMongoTxnEntries(expired, mgr.onTxnClosed)
@@ -804,11 +898,11 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				}
 				if prevEntry := mgr.active[activeKey]; prevEntry != nil {
 					if prevEntry.committing || prevEntry.aborting {
-						var doneCh chan struct{}
+						var doneCh <-chan struct{}
 						if prevEntry.committing {
-							doneCh = prevEntry.commitDone
+							doneCh = ensureCommitDoneLocked(prevEntry)
 						} else {
-							doneCh = prevEntry.abortDone
+							doneCh = ensureAbortDoneLocked(prevEntry)
 						}
 						mgr.mu.Unlock()
 						abortMongoTxnEntries(expired2, mgr.onTxnClosed)
@@ -869,7 +963,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			return nil, doc, err
 		}
 		if entry.committing {
-			doneCh := entry.commitDone
+			doneCh := ensureCommitDoneLocked(entry)
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 			select {
@@ -893,7 +987,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			return nil, doc, err
 		}
 		if entry.aborting {
-			doneCh := entry.abortDone
+			doneCh := ensureAbortDoneLocked(entry)
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 			select {
@@ -949,9 +1043,9 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 			switch out.kind {
 			case mongoTxnOutcomeCommitted:
 				if len(out.reply) > 0 {
-					return append(wire.Document(nil), out.reply...), nil
+					return cloneTxnReply(out.reply), nil
 				}
-				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+				return mongoTxnOKReply, nil
 			case mongoTxnOutcomeAmbiguous:
 				if out.multiShardRetry != nil && out.multiShardRetry.canRetryCommit() {
 					if provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
@@ -983,7 +1077,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
 	if entry.committing {
-		doneCh := entry.commitDone
+		doneCh := ensureCommitDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1000,7 +1094,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
 	if entry.aborting {
-		doneCh := entry.abortDone
+		doneCh := ensureAbortDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1011,7 +1105,6 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
 	entry.committing = true
-	entry.commitDone = make(chan struct{})
 	beforeCommit := mgr.onBeforeCommit
 	onCommit := mgr.onCommit
 	mgr.mu.Unlock()
@@ -1029,12 +1122,14 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		mgr.mu.Lock()
 		entry.commitKind = outcomeKind
 		if len(reply) > 0 {
-			entry.commitReply = append(wire.Document(nil), reply...)
+			entry.commitReply = cloneTxnReply(reply)
 		}
 		entry.commitErr = replyErr
 		mgr.recordCompletedWithRetryLocked(hdr.key, outcomeKind, storedReply, storedRetry, time.Now().UnixNano())
 		mgr.deleteActiveLocked(hdr.key)
-		close(entry.commitDone)
+		if entry.commitDone != nil {
+			close(entry.commitDone)
+		}
 		mgr.mu.Unlock()
 	}()
 
@@ -1190,11 +1285,8 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	}
 
 	outcomeKind = mongoTxnOutcomeCommitted
-	reply, replyErr = marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
-	if replyErr != nil {
-		return nil, replyErr
-	}
-	storedReply = reply
+	reply = mongoTxnOKReply
+	storedReply = mongoTxnOKReply
 	return reply, nil
 }
 
@@ -1271,7 +1363,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to abort")
 	}
 	if entry.committing {
-		doneCh := entry.commitDone
+		doneCh := ensureCommitDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1298,7 +1390,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		}
 	}
 	if entry.aborting {
-		doneCh := entry.abortDone
+		doneCh := ensureAbortDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1315,7 +1407,6 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 	}
 	entry.aborting = true
-	entry.abortDone = make(chan struct{})
 	beforeAbort := mgr.onBeforeAbort
 	mgr.mu.Unlock()
 	abortMongoTxnEntries(expired, mgr.onTxnClosed)
@@ -1327,12 +1418,14 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 	defer func() {
 		mgr.mu.Lock()
 		if len(reply) > 0 {
-			entry.abortReply = append(wire.Document(nil), reply...)
+			entry.abortReply = cloneTxnReply(reply)
 		}
 		entry.abortErr = replyErr
 		mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, reply, time.Now().UnixNano())
 		mgr.deleteActiveLocked(hdr.key)
-		close(entry.abortDone)
+		if entry.abortDone != nil {
+			close(entry.abortDone)
+		}
 		mgr.mu.Unlock()
 	}()
 
@@ -1347,10 +1440,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 	entry.mu.Unlock()
 	s.closeTransactionCursors(hdr.key)
 
-	reply, replyErr = marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
-	if replyErr != nil {
-		return nil, replyErr
-	}
+	reply = mongoTxnOKReply
 	return reply, nil
 }
 
@@ -1877,6 +1967,12 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, recordEntry *mon
 
 	var matchedTotal, modifiedTotal int32
 	var upserted []mongoUpdateUpserted
+	var getBuf [256]byte
+
+	col, openErr := s.openCollectionCached(colName)
+	if openErr != nil && !errors.Is(openErr, collections.ErrCollectionNotFound) {
+		return commandError(mongoTxnCodeInternalError, "InternalError", openErr.Error())
+	}
 
 	for i, rawUpdate := range rawUpdates {
 		item, err := parseMongoUpdateItem(i, rawUpdate)
@@ -1884,10 +1980,6 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, recordEntry *mon
 			return mongoUpdateParseCommandError(err)
 		}
 
-		col, openErr := s.openCollectionCached(colName)
-		if openErr != nil && !errors.Is(openErr, collections.ErrCollectionNotFound) {
-			return commandError(mongoTxnCodeInternalError, "InternalError", openErr.Error())
-		}
 		if col == nil {
 			if !item.upsert {
 				continue
@@ -1901,7 +1993,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, recordEntry *mon
 		format := txnCollectionDocFormat(col)
 
 		if item.exactID && len(item.key) > 0 {
-			stored, found, err := tx.GetInto(colName, item.key, nil)
+			stored, found, err := tx.GetInto(colName, item.key, getBuf[:0])
 			if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
 				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 			}
