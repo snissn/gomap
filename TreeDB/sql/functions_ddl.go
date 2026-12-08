@@ -471,7 +471,7 @@ func parseSQLFunctionBodyExpr(body, funcName string, args []FunctionArg) (Expr, 
 		return nil, err
 	}
 	sel, ok := parsed.(*SelectStmt)
-	if !ok || len(sel.With) > 0 || sel.Explain || sel.Distinct || sel.Values != nil ||
+	if !ok || len(sel.With) > 0 || sel.Explain || sel.Distinct || sel.Values != nil || sel.setOp != nil ||
 		sel.From.Name != "" || sel.From.Subquery != nil || sel.From.TableFunc != nil ||
 		sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 ||
 		sel.Where != nil || len(sel.GroupBy) > 0 || sel.Having != nil ||
@@ -912,6 +912,11 @@ func expandSelectStmtFuncs(snap *funcCatalogSnapshot, sel *SelectStmt) (*SelectS
 		return nil, false, err
 	} else if ch {
 		cp.Offset, changed = o, true
+	}
+	if so, ch, err := expandValuesSetOpFuncs(snap, sel.setOp); err != nil {
+		return nil, false, err
+	} else if ch {
+		cp.setOp, changed = so, true
 	}
 	if !changed {
 		return sel, false, nil

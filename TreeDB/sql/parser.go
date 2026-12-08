@@ -350,9 +350,17 @@ func (p *parser) parseStatement() (Stmt, error) {
 	case TokExplain:
 		stmt, err = p.parseExplain()
 	case TokSelect:
-		stmt, err = p.parseSelect()
+		var sel *SelectStmt
+		if sel, err = p.parseSelect(); err == nil {
+			stmt, err = p.parseSetOpTail(sel, false)
+		}
+	case TokValues:
+		stmt, err = p.parseValuesStmt()
 	case TokLParen:
-		stmt, err = p.parseParenthesizedSelect(0)
+		var sel *SelectStmt
+		if sel, err = p.parseParenthesizedSelect(0); err == nil {
+			stmt, err = p.parseSetOpTail(sel, true)
+		}
 	case TokInsert:
 		stmt, err = p.parseInsert()
 	case TokUpdate:
@@ -363,7 +371,10 @@ func (p *parser) parseStatement() (Stmt, error) {
 		stmt, err = p.parseSet()
 	default:
 		if p.isIdentWord("TABLE") {
-			stmt, err = p.parseTableShorthand()
+			var sel *SelectStmt
+			if sel, err = p.parseTableShorthand(); err == nil {
+				stmt, err = p.parseSetOpTail(sel, false)
+			}
 		} else if p.isIdentWord("REINDEX") {
 			stmt, err = p.parseReindex()
 		} else if p.isIdentWord("PREPARE") {
@@ -407,7 +418,7 @@ func (p *parser) parseExplain() (Stmt, error) {
 		return nil, err
 	}
 	var opts *ExplainOptions
-	if p.cur.Kind == TokLParen && !p.isPeekQueryStart() && p.peekToken().Kind != TokLParen {
+	if p.cur.Kind == TokLParen && !p.isPeekQueryStart() && !p.isPeekValuesQuery() && p.peekToken().Kind != TokLParen {
 		p.advance()
 		if p.cur.Kind == TokRParen {
 			return nil, fmt.Errorf("%w: EXPLAIN option list cannot be empty", ErrSyntax)
@@ -514,14 +525,22 @@ func (p *parser) parseExplain() (Stmt, error) {
 	var err error
 	switch p.cur.Kind {
 	case TokSelect:
-		sel, err = p.parseSelect()
+		if sel, err = p.parseSelect(); err == nil {
+			sel, err = p.parseSetOpTail(sel, false)
+		}
+	case TokValues:
+		sel, err = p.parseValuesStmt()
 	case TokWith:
 		sel, err = p.parseWithSelect()
 	case TokLParen:
-		sel, err = p.parseParenthesizedSelect(0)
+		if sel, err = p.parseParenthesizedSelect(0); err == nil {
+			sel, err = p.parseSetOpTail(sel, true)
+		}
 	default:
 		if p.isIdentWord("TABLE") {
-			sel, err = p.parseTableShorthand()
+			if sel, err = p.parseTableShorthand(); err == nil {
+				sel, err = p.parseSetOpTail(sel, false)
+			}
 		} else {
 			return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT, INSERT, UPDATE, and DELETE statements", ErrUnsupportedSQL)
 		}
@@ -574,8 +593,16 @@ func (p *parser) parseExplainBool() (bool, bool) {
 }
 
 func (p *parser) parseWithSelect() (*SelectStmt, error) {
-	if _, err := p.expect(TokWith); err != nil {
+	sel, mainParen, err := p.parseWithSelectNoSetOp()
+	if err != nil {
 		return nil, err
+	}
+	return p.parseSetOpTail(sel, mainParen)
+}
+
+func (p *parser) parseWithSelectNoSetOp() (*SelectStmt, bool, error) {
+	if _, err := p.expect(TokWith); err != nil {
+		return nil, false, err
 	}
 	recursive := p.cur.Kind == TokRecursive
 	if recursive {
@@ -586,22 +613,22 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	for {
 		name, err := p.expectIdent()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, dup := seen[name]; dup {
-			return nil, fmt.Errorf("%w: duplicate CTE name %q", ErrSyntax, name)
+			return nil, false, fmt.Errorf("%w: duplicate CTE name %q", ErrSyntax, name)
 		}
 		seen[name] = struct{}{}
 		cte := &CTEDef{Name: name}
 		if p.cur.Kind == TokLParen {
 			p.advance()
 			if p.cur.Kind == TokRParen {
-				return nil, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
+				return nil, false, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
 			}
 			for {
 				colName, err := p.expectIdent()
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				cte.Columns = append(cte.Columns, colName)
 				if p.cur.Kind != TokComma {
@@ -610,29 +637,29 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 				p.advance()
 			}
 			if _, err := p.expect(TokRParen); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 		if _, err := p.expect(TokAs); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, err := p.expect(TokLParen); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var sub *SelectStmt
 		if recursive {
 			sub, err = p.parseRecursiveCTEBody(cte)
 		} else {
-			sub, err = p.parseSubquerySelect()
+			sub, err = p.parseQueryWithSetOps()
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, err := p.expect(TokRParen); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if p.isIdentWord("SEARCH") || p.isIdentWord("CYCLE") {
-			return nil, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
+			return nil, false, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
 		}
 		cte.Query = sub
 		ctes = append(ctes, cte)
@@ -643,15 +670,19 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	}
 	var sel *SelectStmt
 	var err error
+	mainParen := false
 	if p.cur.Kind == TokLParen {
+		mainParen = true
 		sel, err = p.parseParenthesizedSelect(0)
+	} else if p.cur.Kind == TokValues {
+		sel, err = p.parseValuesSource()
 	} else if p.isIdentWord("TABLE") {
 		sel, err = p.parseTableShorthand()
 	} else {
 		sel, err = p.parseSelect()
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(sel.With) > 0 {
 		sel.With = append(ctes, sel.With...)
@@ -660,11 +691,11 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	}
 	sel.HasExtended = true
 	sel.NumParam = p.maxParamIdx
-	return sel, nil
+	return sel, mainParen, nil
 }
 
 func (p *parser) isQueryStart() bool {
-	return p.cur.Kind == TokSelect || p.cur.Kind == TokWith || p.isIdentWord("TABLE")
+	return p.cur.Kind == TokSelect || p.cur.Kind == TokWith || p.cur.Kind == TokValues || p.isIdentWord("TABLE")
 }
 
 func (p *parser) isPeekQueryStart() bool {
@@ -677,7 +708,11 @@ func (p *parser) parseSubquerySelect() (*SelectStmt, error) {
 		return p.parseParenthesizedSelect(0)
 	}
 	if p.cur.Kind == TokWith {
-		return p.parseWithSelect()
+		sel, _, err := p.parseWithSelectNoSetOp()
+		return sel, err
+	}
+	if p.cur.Kind == TokValues {
+		return p.parseValuesSource()
 	}
 	if p.isIdentWord("TABLE") {
 		return p.parseTableShorthand()
@@ -696,12 +731,16 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 	}
 	var inner *SelectStmt
 	var err error
+	innerParen := false
 	switch p.cur.Kind {
 	case TokSelect:
 		inner, err = p.parseSelect()
 	case TokWith:
 		inner, err = p.parseWithSelect()
+	case TokValues:
+		inner, err = p.parseValuesStmt()
 	case TokLParen:
+		innerParen = true
 		inner, err = p.parseParenthesizedSelect(depth + 1)
 	default:
 		if p.isIdentWord("TABLE") {
@@ -710,6 +749,10 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 			return nil, fmt.Errorf("%w: expected SELECT inside parenthesized query at offset %d", ErrSyntax, p.cur.Pos)
 		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	inner, err = p.parseSetOpTail(inner, innerParen)
 	if err != nil {
 		return nil, err
 	}
@@ -731,7 +774,7 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 	if len(orderBy) == 0 && limit == nil && offset == nil && locking == nil {
 		return inner, nil
 	}
-	if inner.Limit != nil || inner.Offset != nil || (len(inner.OrderBy) > 0 && len(orderBy) > 0) {
+	if inner.Values != nil || inner.setOp != nil || inner.Limit != nil || inner.Offset != nil || (len(inner.OrderBy) > 0 && len(orderBy) > 0) {
 		return &SelectStmt{
 			Select:      []SelectItem{{Star: true}},
 			From:        TableRef{Subquery: inner, Alias: "__paren_subq"},
@@ -1713,7 +1756,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	}
 	stmt := &InsertStmt{Table: table}
 
-	if p.cur.Kind == TokLParen && !p.isPeekQueryStart() {
+	if p.cur.Kind == TokLParen && !p.isPeekQueryStart() && !p.isPeekValuesQuery() {
 		p.advance()
 		for {
 			colIdent, err := p.parseIdentPath()
@@ -1732,7 +1775,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	}
 
 	if p.cur.Kind == TokSelect || p.cur.Kind == TokWith || p.isIdentWord("TABLE") {
-		sel, err := p.parseSubquerySelect()
+		sel, err := p.parseQueryWithSetOps()
 		if err != nil {
 			return nil, err
 		}
@@ -1750,13 +1793,13 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		stmt.NumParam = p.maxParamIdx
 		return stmt, nil
 	}
-	if p.cur.Kind == TokLParen && p.isPeekQueryStart() {
-		p.advance()
-		sel, err := p.parseSubquerySelect()
+	if p.cur.Kind == TokLParen && (p.isPeekQueryStart() || p.isPeekValuesQuery()) {
+		sel, err := p.parseParenthesizedSelect(0)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := p.expect(TokRParen); err != nil {
+		sel, err = p.parseSetOpTail(sel, true)
+		if err != nil {
 			return nil, err
 		}
 		stmt.Select = sel
@@ -1803,6 +1846,14 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			break
 		}
 		p.advance()
+	}
+	if p.isIdentWord("UNION") {
+		sel, err := p.parseInsertValuesUnion(stmt.Rows)
+		if err != nil {
+			return nil, err
+		}
+		stmt.Rows = nil
+		stmt.Select = sel
 	}
 	oc, err := p.parseOnConflictClause()
 	if err != nil {
@@ -2282,7 +2333,7 @@ func (p *parser) parseExists(negated bool) (Expr, error) {
 	if !p.isQueryStart() {
 		return nil, fmt.Errorf("%w: EXISTS requires a SELECT subquery at offset %d", ErrSyntax, p.cur.Pos)
 	}
-	sub, err := p.parseSubquerySelect()
+	sub, err := p.parseQueryWithSetOps()
 	if err != nil {
 		return nil, err
 	}
@@ -2393,7 +2444,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 			return nil, err
 		}
 		if closeTok == TokRParen && p.isQueryStart() {
-			sub, err := p.parseSubquerySelect()
+			sub, err := p.parseQueryWithSetOps()
 			if err != nil {
 				return nil, err
 			}
@@ -2802,7 +2853,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 	case TokLParen:
 		p.advance()
 		if p.isQueryStart() {
-			sub, err := p.parseSubquerySelect()
+			sub, err := p.parseQueryWithSetOps()
 			if err != nil {
 				return nil, err
 			}
@@ -3863,7 +3914,7 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 		return nil, fmt.Errorf("%w: CREATE VIEW requires a SELECT query at offset %d", ErrSyntax, p.cur.Pos)
 	}
 	startPos := p.cur.Pos
-	sub, err := p.parseSubquerySelect()
+	sub, err := p.parseQueryWithSetOps()
 	if err != nil {
 		return nil, err
 	}
@@ -4399,10 +4450,10 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 		var err error
 		if p.cur.Kind == TokLParen {
 			p.advance()
-			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
-				return nil, fmt.Errorf("%w: expected SELECT or WITH in CREATE TABLE ... AS (...), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith && p.cur.Kind != TokValues {
+				return nil, fmt.Errorf("%w: expected SELECT, WITH, or VALUES in CREATE TABLE ... AS (...), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 			}
-			sel, err = p.parseSubquerySelect()
+			sel, err = p.parseQueryWithSetOps()
 			if err != nil {
 				return nil, err
 			}
@@ -4410,10 +4461,10 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 				return nil, err
 			}
 		} else {
-			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
-				return nil, fmt.Errorf("%w: expected SELECT or WITH after AS in CREATE TABLE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith && p.cur.Kind != TokValues {
+				return nil, fmt.Errorf("%w: expected SELECT, WITH, or VALUES after AS in CREATE TABLE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 			}
-			sel, err = p.parseSubquerySelect()
+			sel, err = p.parseQueryWithSetOps()
 			if err != nil {
 				return nil, err
 			}
@@ -5717,17 +5768,19 @@ func (p *parser) parseGroupPrimary(ref *TableRef) error {
 func (p *parser) parseParenDerivedSource() (*SelectStmt, error) {
 	var sub *SelectStmt
 	var err error
+	wasParen := false
 	switch {
 	case p.cur.Kind == TokValues:
-		sub, err = p.parseValuesSource()
+		sub, err = p.parseValuesStmt()
 	case p.cur.Kind == TokLParen && p.parenWrapsValues():
 		// ((VALUES ...)): unwrap the extra parentheses.
+		wasParen = true
 		n := 0
 		for p.cur.Kind == TokLParen && n < maxParenthesizedSelectDepth {
 			p.advance()
 			n++
 		}
-		if sub, err = p.parseValuesSource(); err != nil {
+		if sub, err = p.parseValuesStmt(); err != nil {
 			return nil, err
 		}
 		for ; n > 0; n-- {
@@ -5736,10 +5789,15 @@ func (p *parser) parseParenDerivedSource() (*SelectStmt, error) {
 			}
 		}
 	case p.isQueryStart() || p.cur.Kind == TokLParen:
-		sub, err = p.parseSubquerySelect()
+		wasParen = p.cur.Kind == TokLParen
+		sub, err = p.parseQueryWithSetOps()
 	default:
 		return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
 	}
+	if err != nil {
+		return nil, err
+	}
+	sub, err = p.parseSetOpTail(sub, wasParen)
 	if err != nil {
 		return nil, err
 	}

@@ -134,6 +134,8 @@ type SelectStmt struct {
 	pkFast *pkSelectFastShape
 	// recursive is set on the non-recursive term of a WITH RECURSIVE CTE body.
 	recursive *recursiveCTEPlan
+	// setOp is set when a query is combined with UNION [ALL|DISTINCT].
+	setOp *valuesSetOp
 }
 
 func (*SelectStmt) stmtNode() {}
