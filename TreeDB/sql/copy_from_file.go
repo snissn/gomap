@@ -556,11 +556,31 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on partitioned parent table %q", spec.Table),
 		}
 	}
-	if meta := col.Meta(); meta.Options.RowSchema != nil &&
-		(len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0) {
+	meta := col.Meta()
+	if meta.Options.RowSchema != nil {
+		if len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0 {
+			return collections.IngestFilesResult{}, &SQLStateError{
+				Code:    "0A000",
+				Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with CHECK or FOREIGN KEY constraints", spec.Table),
+			}
+		}
+		for _, sc := range meta.Options.RowSchema.Columns {
+			if sc.ArrayElementType != "" {
+				return collections.IngestFilesResult{}, &SQLStateError{
+					Code:    "0A000",
+					Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with typed array column %q", spec.Table, sc.Name),
+				}
+			}
+		}
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, spec.Table)
+	if err != nil {
+		return collections.IngestFilesResult{}, err
+	}
+	if len(enumCols) > 0 {
 		return collections.IngestFilesResult{}, &SQLStateError{
 			Code:    "0A000",
-			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with CHECK or FOREIGN KEY constraints", spec.Table),
+			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with enum columns", spec.Table),
 		}
 	}
 	ingestOpts := collections.IngestFilesOptions{
@@ -570,8 +590,20 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 		BatchSize:    spec.BatchSize,
 		TSVColumns:   spec.Columns,
 		TSVHasHeader: spec.HasHeader,
+		LiteralPaths: true,
 	}
-	return col.IngestFiles(ctx, files, ingestOpts)
+	res, ingestErr := col.IngestFiles(ctx, files, ingestOpts)
+	if res.RowsInserted > 0 && meta.Options.RowSchema != nil {
+		dbID := mgr.BackendIdentity()
+		serialSeqMu.Lock()
+		for _, sc := range meta.Options.RowSchema.Columns {
+			if sc.AutoIncrement {
+				delete(serialSeqMap, serialSeqKey{dbID: dbID, table: spec.Table, column: sc.Name})
+			}
+		}
+		serialSeqMu.Unlock()
+	}
+	return res, ingestErr
 }
 
 func (c *sqlConn) execCopyFromFile(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {

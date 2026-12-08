@@ -304,3 +304,68 @@ func TestCopyFromFile_RejectsPartitionedParentTable(t *testing.T) {
 		t.Fatalf("part_events count=%d, want 0", cnt)
 	}
 }
+
+func TestCopyFromFile_ArrayEnumSerialAndBracketFilenames(t *testing.T) {
+	dataDir := t.TempDir()
+	bracketFile := filepath.Join(dataDir, "chunk[1].jsonl")
+	if err := os.WriteFile(bracketFile, []byte(`{"id":10,"label":"loaded"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+
+	// 1. Typed array column table rejected with SQLSTATE 0A000.
+	if _, err := db.Exec(`CREATE TABLE arr_tbl (id INT PRIMARY KEY, tags TEXT[])`); err != nil {
+		t.Fatalf("create arr_tbl: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`COPY arr_tbl FROM '%s' (FORMAT jsonl)`, filepath.Join(dataDir, "chunk*.jsonl"))); err == nil {
+		t.Fatal("expected error for COPY FROM file on typed array table, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for array table, got: %v", err)
+		}
+	}
+
+	// 2. Enum column table rejected with SQLSTATE 0A000.
+	if _, err := db.Exec(`CREATE TYPE status_enum AS ENUM ('open', 'closed')`); err != nil {
+		t.Fatalf("create enum: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE enum_tbl (id INT PRIMARY KEY, st status_enum)`); err != nil {
+		t.Fatalf("create enum_tbl: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`COPY enum_tbl FROM '%s' (FORMAT jsonl)`, filepath.Join(dataDir, "chunk*.jsonl"))); err == nil {
+		t.Fatal("expected error for COPY FROM file on enum table, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for enum table, got: %v", err)
+		}
+	}
+
+	// 3. SERIAL table + filename containing brackets (`chunk[1].jsonl` matched by `chunk*.jsonl`):
+	//    INSERT 1 -> COPY id=10 -> next INSERT must allocate id=11 (no collision!).
+	if _, err := db.Exec(`CREATE TABLE ser_tbl (id SERIAL PRIMARY KEY, label TEXT)`); err != nil {
+		t.Fatalf("create ser_tbl: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ser_tbl (label) VALUES ('first')`); err != nil {
+		t.Fatalf("seed serial insert: %v", err)
+	}
+	res, err := db.Exec(fmt.Sprintf(`COPY ser_tbl FROM '%s' (FORMAT jsonl)`, filepath.Join(dataDir, "chunk*.jsonl")))
+	if err != nil {
+		t.Fatalf("COPY ser_tbl from chunk[1].jsonl: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("COPY ser_tbl RowsAffected=%d, want 1", n)
+	}
+	if _, err := db.Exec(`INSERT INTO ser_tbl (label) VALUES ('after_copy')`); err != nil {
+		t.Fatalf("post-COPY SERIAL INSERT failed (counter not invalidated?): %v", err)
+	}
+	var maxID int64
+	if err := db.QueryRow(`SELECT MAX(id) FROM ser_tbl`).Scan(&maxID); err != nil {
+		t.Fatalf("select max(id): %v", err)
+	}
+	if maxID != 11 {
+		t.Fatalf("post-COPY SERIAL MAX(id) = %d, want 11", maxID)
+	}
+}

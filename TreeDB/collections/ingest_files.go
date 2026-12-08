@@ -82,6 +82,10 @@ type IngestFilesOptions struct {
 	TSVHasHeader bool
 	// DisablePreparedInsert forces fallback to InsertBatch instead of PrepareInsertBatchOwned.
 	DisablePreparedInsert bool
+	// LiteralPaths treats every entry in patterns as a literal file path without
+	// filepath.Glob expansion (use when callers have already expanded globs and
+	// filenames may contain glob metacharacters such as '[' or ']').
+	LiteralPaths bool
 }
 
 // IngestFilesResult summarizes a completed Collection.IngestFiles call.
@@ -140,6 +144,34 @@ func ExpandIngestFilePatterns(patterns []string) ([]string, error) {
 			return nil, fmt.Errorf("collections: ingest path %q is a directory", pat)
 		}
 		cleaned := filepath.Clean(pat)
+		if _, dup := seen[cleaned]; !dup {
+			seen[cleaned] = struct{}{}
+			files = append(files, cleaned)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func expandLiteralIngestFilePaths(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, errors.New("collections: ingest files requires at least one path")
+	}
+	seen := make(map[string]struct{}, len(paths))
+	files := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return nil, errors.New("collections: ingest files path cannot be empty")
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, fmt.Errorf("collections: stat %q: %w", p, err)
+		}
+		if fi.IsDir() {
+			return nil, fmt.Errorf("collections: ingest path %q is a directory", p)
+		}
+		cleaned := filepath.Clean(p)
 		if _, dup := seen[cleaned]; !dup {
 			seen[cleaned] = struct{}{}
 			files = append(files, cleaned)
@@ -258,7 +290,12 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	if err != nil {
 		return IngestFilesResult{}, err
 	}
-	files, err := ExpandIngestFilePatterns(patterns)
+	var files []string
+	if normOpts.LiteralPaths {
+		files, err = expandLiteralIngestFilePaths(patterns)
+	} else {
+		files, err = ExpandIngestFilePatterns(patterns)
+	}
 	if err != nil {
 		return IngestFilesResult{}, err
 	}
