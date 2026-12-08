@@ -1012,3 +1012,114 @@ func TestL0BufferNativeHandleSafePassthrough(t *testing.T) {
 		t.Fatal("expected error from unbacked nativeHandle InsertBatchColumnarBuffered, got nil")
 	}
 }
+
+func TestL0BufferRLSEnabledHandleBypassesSharedBuffer(t *testing.T) {
+	dir := t.TempDir()
+	d, unrestrictedMgr := tieredCompactOpenDB(t, dir, true)
+	rlsMgr := NewCollectionManager(d)
+	defer func() {
+		_ = rlsMgr.Close()
+		_ = unrestrictedMgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	colUnrestricted := tieredCompactCreateCollection(t, unrestrictedMgr, "rls_shared_events", cfg)
+
+	// Buffer a row via the unrestricted manager first so the shared L0 buffer
+	// is created and attached to colUnrestricted.
+	ids1, docs1 := tieredCompactMakeBatch(1, 2)
+	if res, err := colUnrestricted.InsertBatchColumnarBuffered(ids1, docs1); err != nil || res.Flushed {
+		t.Fatalf("unrestricted InsertBatchColumnarBuffered: res=%+v err=%v", res, err)
+	}
+
+	// Open the same collection on a second manager with RLS enabled.
+	colRLS, err := rlsMgr.OpenCollection("rls_shared_events")
+	if err != nil {
+		t.Fatalf("rlsMgr.OpenCollection: %v", err)
+	}
+	colRLS.SetRLSPolicy(RLSPolicy{Enabled: true})
+
+	// Writes via the RLS-enabled handle must bypass the shared buffer and fail
+	// closed with ErrRLSMissingPrincipal instead of deferring through colUnrestricted.
+	ids2, docs2 := tieredCompactMakeBatch(10, 2)
+	if _, err := colRLS.InsertBatchColumnarBuffered(ids2, docs2); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("colRLS InsertBatchColumnarBuffered err=%v want ErrRLSMissingPrincipal", err)
+	}
+
+	// Verify only the unrestricted manager's 2 rows flush and persist.
+	flushRes, err := colUnrestricted.FlushColumnarBuffer()
+	if err != nil {
+		t.Fatalf("colUnrestricted FlushColumnarBuffer: %v", err)
+	}
+	if !flushRes.Flushed || flushRes.FlushedRows != 2 {
+		t.Fatalf("unexpected flush stats: %+v", flushRes)
+	}
+	for _, id := range ids2 {
+		if doc, getErr := colUnrestricted.Get(id); getErr == nil && len(doc) > 0 {
+			t.Fatalf("rejected RLS row %s unexpectedly persisted", id)
+		}
+	}
+}
+
+func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+
+	for round := 0; round < 5; round++ {
+		col := tieredCompactCreateCollection(t, mgr, "race_drop_recreate_events", cfg)
+		idsOld, docsOld := tieredCompactMakeBatch(round*100+1, 4)
+		if res, err := col.InsertBatchColumnarBuffered(idsOld, docsOld); err != nil || res.Flushed {
+			t.Fatalf("round %d InsertBatchColumnarBuffered: res=%+v err=%v", round, res, err)
+		}
+
+		// Launch concurrent recreate attempt while DropCollection runs so any
+		// race between DropCollection's detach and CreateCollection is exercised under -race.
+		dropDone := make(chan error, 1)
+		go func() {
+			_, err := mgr.DropCollection("race_drop_recreate_events")
+			dropDone <- err
+		}()
+		if err := <-dropDone; err != nil {
+			t.Fatalf("round %d DropCollection: %v", round, err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("round %d Checkpoint after drop: %v", round, err)
+		}
+
+		colNew := tieredCompactCreateCollection(t, mgr, "race_drop_recreate_events", cfg)
+		idsNew, docsNew := tieredCompactMakeBatch(round*100+50, 3)
+		if res, err := colNew.InsertBatchColumnarBuffered(idsNew, docsNew); err != nil || res.Flushed {
+			t.Fatalf("round %d recreated InsertBatchColumnarBuffered: res=%+v err=%v", round, res, err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("round %d Checkpoint after recreate: %v", round, err)
+		}
+		for _, id := range idsNew {
+			doc, err := colNew.Get(id)
+			if err != nil || len(doc) == 0 {
+				t.Fatalf("round %d recreated row %s missing: len=%d err=%v", round, id, len(doc), err)
+			}
+		}
+		if doc, err := colNew.Get(idsOld[0]); err == nil && len(doc) > 0 {
+			t.Fatalf("round %d pre-drop row %s was resurrected", round, idsOld[0])
+		}
+		if _, err := mgr.DropCollection("race_drop_recreate_events"); err != nil {
+			t.Fatalf("round %d cleanup DropCollection: %v", round, err)
+		}
+	}
+}

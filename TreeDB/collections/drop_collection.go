@@ -344,6 +344,8 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 
 	releaseDomainMutationLocks()
 
+	detachedColumnarBuf := m.detachColumnarBufferForDrop(name)
+
 	// Release schemaMu before draining/stopping update combiners so workers
 	// waiting on lockCollectionSchemaRead can unblock, observe dropped=true,
 	// fail closed, and exit cleanly without deadlocking.
@@ -354,7 +356,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	for _, domain := range retiringDomains {
 		domain.stopUpdateCombiner()
 	}
-	m.retireColumnarBufferForDrop(name)
+	m.finishRetireColumnarBufferForDrop(name, detachedColumnarBuf)
 
 	return true, nil
 }

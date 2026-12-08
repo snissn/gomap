@@ -406,51 +406,62 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	return flushErr
 }
 
-// retireColumnarBufferForDrop discards any unsealed in-memory L0 columnar
-// buffer for a dropped collection, stops any attached background compaction
-// worker, and unregisters its checkpoint/close hooks so subsequent checkpoints
-// and same-name collection recreations start clean.
-func (m *CollectionManager) retireColumnarBufferForDrop(name string) {
+// detachColumnarBufferForDrop atomically removes the L0 columnar buffer for
+// (m.db, name) from typedColumnL0Buffers while the caller holds schemaMu so a
+// concurrent CreateCollection for the same name can never attach to a retiring
+// buffer. Call finishRetireColumnarBufferForDrop after releasing schemaMu.
+func (m *CollectionManager) detachColumnarBufferForDrop(name string) *typedColumnL0BufferState {
 	if m == nil || m.db == nil || name == "" {
-		return
+		return nil
 	}
-	var workers []*BackgroundColumnCompactionController
-	typedColumnBgWorkers.Range(func(key, value any) bool {
-		col, _ := key.(*Collection)
-		ctrl, _ := value.(*BackgroundColumnCompactionController)
-		if col != nil && ctrl != nil && col.db == m.db && col.currentMeta().Name == name {
-			workers = append(workers, ctrl)
-		}
-		return true
-	})
-	for _, ctrl := range workers {
-		ctrl.Stop()
-	}
-
 	key := typedColumnL0BufferKey{db: m.db, name: name}
-	raw, loaded := typedColumnL0Buffers.Load(key)
+	raw, loaded := typedColumnL0Buffers.LoadAndDelete(key)
 	if !loaded {
-		return
+		return nil
 	}
 	state := raw.(*typedColumnL0BufferState)
+	state.mu.Lock()
+	state.closed.Store(true)
+	state.mu.Unlock()
+	return state
+}
+
+// finishRetireColumnarBufferForDrop stops any background compaction workers
+// attached to (m.db, name), discards unsealed in-memory rows from the detached
+// buffer, and unregisters its checkpoint/close hooks after schemaMu is released.
+func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state *typedColumnL0BufferState) {
+	if m != nil && m.db != nil && name != "" {
+		var workers []*BackgroundColumnCompactionController
+		typedColumnBgWorkers.Range(func(key, value any) bool {
+			col, _ := key.(*Collection)
+			ctrl, _ := value.(*BackgroundColumnCompactionController)
+			if col != nil && ctrl != nil && col.db == m.db && col.currentMeta().Name == name {
+				workers = append(workers, ctrl)
+			}
+			return true
+		})
+		for _, ctrl := range workers {
+			ctrl.Stop()
+		}
+	}
+	if state == nil {
+		return
+	}
 	state.flushMu.Lock()
 	state.mu.Lock()
-	alreadyClosed := state.closed.Swap(true)
+	state.closed.Store(true)
 	state.batches = nil
 	state.bufferedRows = 0
 	state.bufferedBytes = 0
 	state.pendingRows.Store(0)
 	state.mu.Unlock()
-	typedColumnL0Buffers.CompareAndDelete(key, state)
 	state.flushMu.Unlock()
 
-	if !alreadyClosed {
-		if state.unregisterBarrier != nil {
-			state.unregisterBarrier()
-		}
-		if state.unregisterClose != nil {
-			state.unregisterClose()
-		}
+	if state.unregisterBarrier != nil {
+		state.unregisterBarrier()
+	}
+	if state.unregisterClose != nil {
+		state.unregisterClose()
 	}
 }
 
@@ -540,10 +551,11 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 		return TypedColumnL0BufferFlushStats{}, nil
 	}
 	cfg, enabled := typedColumnL0BufferConfigFor(c)
-	// Native collection handles (c.db == nil) and collections without L0Buffer
-	// enabled delegate directly to InsertBatch so no nil buffer state is ever
-	// dereferenced.
-	if !enabled || c.db == nil {
+	// Native collection handles (c.db == nil), RLS-enabled handles (which must
+	// enforce per-manager principal/tenant checks directly on the caller's
+	// handle), and collections without L0Buffer enabled delegate directly to
+	// InsertBatch.
+	if !enabled || c.db == nil || c.RLSEnabled() {
 		return c.insertBatchColumnarDirect(ids, documents)
 	}
 
