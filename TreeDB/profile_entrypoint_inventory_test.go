@@ -167,7 +167,8 @@ func TestDurabilityProfilePublicEntrypointInventory(t *testing.T) {
 	for _, name := range []string{"NewBatch", "NewBatchWithSize"} {
 		profileInventoryRequireBody(t, publicBodies, "(*DB)."+name, "newCommandWALPublicBatch")
 	}
-	for _, name := range []string{"Checkpoint", "Close"} {
+	profileInventoryRequireBody(t, publicBodies, "(*DB).Checkpoint", "db.checkpointContext(context.Background())")
+	for _, name := range []string{"checkpointContext", "Close"} {
 		profileInventoryRequireBody(t, publicBodies, "(*DB)."+name, "checkpointCachedForPublicCommandWAL")
 	}
 	profileInventoryRequireBody(t, batchBodies, "(*commandWALPublicBatch).SetWithMVCCInput", "b.setViewWithMVCCInput(key, value, false, false, input)")

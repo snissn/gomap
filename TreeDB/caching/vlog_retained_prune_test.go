@@ -339,3 +339,133 @@ func TestPruneRetainedValueLogsForMaintenanceContext_RespectsCancel(t *testing.T
 		t.Fatal("PruneRetainedValueLogsForMaintenanceContext ignored context cancellation")
 	}
 }
+
+func TestPruneRetainedValueLogsForMaintenanceContext_CancelDuringInlineScanDoesNotPoisonBgErr(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+		wantErr error
+	}{
+		{name: "canceled", timeout: false, wantErr: context.Canceled},
+		{name: "deadline_exceeded", timeout: true, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatalf("backend open: %v", err)
+			}
+
+			db, err := Open(dir, backend, Options{
+				FlushThreshold:           256 << 20,
+				DisableWAL:               true,
+				RelaxedSync:              true,
+				AllowUnsafe:              true,
+				MemtableShards:           1,
+				JournalLanes:             1,
+				ValueLogCompression:      1,
+				ValueLogPointerThreshold: 1,
+				ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+			})
+			if err != nil {
+				_ = backend.Close()
+				t.Fatalf("Open: %v", err)
+			}
+
+			// Seed at least one persisted key so the inline retained-prune scan
+			// enters the backend iterator and invokes testRetainedPruneScanHook.
+			if err := db.Set([]byte("seed"), []byte("value-in-vlog")); err != nil {
+				_ = db.Close()
+				t.Fatalf("Set seed: %v", err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				_ = db.Close()
+				t.Fatalf("Checkpoint seed: %v", err)
+			}
+
+			retainedPath := filepath.Join(dir, "value-l0-000001.log")
+			if err := os.WriteFile(retainedPath, []byte("retained"), 0o600); err != nil {
+				_ = db.Close()
+				t.Fatalf("seed retained path: %v", err)
+			}
+			db.markValueLogRetain(retainedPath)
+			l := &db.lanes[0]
+			l.vlogMu.Lock()
+			l.vlogClosedSizes = map[string]int64{retainedPath: 2 << 30}
+			l.vlogClosedBytes.Store(2 << 30)
+			l.vlogMu.Unlock()
+			db.valueLogRetainedClosedBytes.Store(2 << 30)
+
+			started := make(chan struct{}, 1)
+			db.testRetainedPruneScanHook = func(ctx context.Context, _ string) error {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return retainedPruneContextErr(ctx)
+			}
+
+			var (
+				ctx    context.Context
+				cancel context.CancelFunc
+			)
+			if tc.timeout {
+				ctx, cancel = context.WithTimeout(context.Background(), 40*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- db.PruneRetainedValueLogsForMaintenanceContext(ctx)
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				cancel()
+				<-errCh
+				_ = db.Close()
+				t.Fatal("timed out waiting for inline retained prune scan hook")
+			}
+
+			if !tc.timeout {
+				cancel()
+			}
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, tc.wantErr) {
+					_ = db.Close()
+					t.Fatalf("PruneRetainedValueLogsForMaintenanceContext err=%v want %v", err, tc.wantErr)
+				}
+			case <-time.After(2 * time.Second):
+				cancel()
+				<-errCh
+				_ = db.Close()
+				t.Fatal("timed out waiting for canceled inline retained prune to return")
+			}
+
+			db.testRetainedPruneScanHook = nil
+
+			if bgErr := db.backgroundError(); bgErr != nil {
+				_ = db.Close()
+				t.Fatalf("caller cancellation poisoned backgroundError: %v", bgErr)
+			}
+			if err := db.Set([]byte("after-cancel"), []byte("ok")); err != nil {
+				_ = db.Close()
+				t.Fatalf("Set after canceled prune: %v", err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				_ = db.Close()
+				t.Fatalf("Checkpoint after canceled prune: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("Close after canceled prune: %v", err)
+			}
+		})
+	}
+}

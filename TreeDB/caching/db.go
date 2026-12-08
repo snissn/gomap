@@ -6349,6 +6349,9 @@ func (db *DB) observeRetainedPruneAbortError(out *retainedValueLogPruneStats, er
 		out.AbortedScanBudget = true
 		return true
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
 	return false
 }
 
