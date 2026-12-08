@@ -3963,6 +3963,7 @@ type memAggSpec struct {
 	orderItems    []OrderByItem
 	distinct      bool
 	isExtendedAgg bool
+	argIsJSON     bool
 }
 
 type memOrderedAggItem struct {
@@ -3972,12 +3973,98 @@ type memOrderedAggItem struct {
 }
 
 type memExtAggState struct {
-	op       string
-	frac     float64
-	hasFrac  bool
-	fracNull bool
-	seenNull bool
-	items    []memOrderedAggItem
+	op            string
+	frac          float64
+	hasFrac       bool
+	fracNull      bool
+	seenNull      bool
+	distinctPairs map[uint64][][]query.Value
+	items         []memOrderedAggItem
+}
+
+func exprIsJSONTyped(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *CastExpr:
+		return n.TargetType == "JSON" || n.TargetType == "JSONB"
+	case *JSONPathExpr:
+		return !n.AsText
+	case *FuncExpr:
+		switch n.Name {
+		case "JSONB_SET", "JSONB_INSERT", "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_FIRST",
+			"JSONB_PATH_QUERY_ARRAY", "JSON_QUERY", "JSONB_AGG", "JSON_AGG",
+			"TO_JSON", "TO_JSONB", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
+			"JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "JSON_OBJECT", "JSONB_OBJECT",
+			"ROW_TO_JSON", "ARRAY_TO_JSON", "JSONB_STRIP_NULLS", "JSONB_PRETTY":
+			return true
+		case "COALESCE", "NULLIF":
+			for _, a := range n.Args {
+				if exprIsJSONTyped(a) {
+					return true
+				}
+			}
+		}
+	case *CaseExpr:
+		for _, w := range n.Whens {
+			if exprIsJSONTyped(w.Result) {
+				return true
+			}
+		}
+		return exprIsJSONTyped(n.Else)
+	}
+	return false
+}
+
+func decodeJSONAnyToQueryValue(v any) query.Value {
+	switch x := v.(type) {
+	case nil:
+		return query.NullValue()
+	case bool:
+		return query.BoolValue(x)
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return query.Int64Value(i)
+		}
+		if f, err := x.Float64(); err == nil {
+			return query.Float64Value(f)
+		}
+		return query.StringValue(x.String())
+	case float64:
+		return query.Float64Value(x)
+	case string:
+		return query.StringValue(x)
+	case []any:
+		elems := make([]query.Value, len(x))
+		for i, e := range x {
+			elems[i] = decodeJSONAnyToQueryValue(e)
+		}
+		return query.ArrayValue(elems)
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		elems := make([]query.Value, 0, len(keys)*2)
+		for _, k := range keys {
+			elems = append(elems, query.StringValue(k), decodeJSONAnyToQueryValue(x[k]))
+		}
+		return query.ObjectValue(elems)
+	default:
+		return query.StringValue(fmt.Sprint(x))
+	}
+}
+
+func decodeJSONStringToQueryValue(raw []byte) (query.Value, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return query.Value{}, err
+	}
+	return decodeJSONAnyToQueryValue(parsed), nil
 }
 
 func memAggValueToString(v query.Value) string {
@@ -4347,6 +4434,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 						return nil, err
 					}
 					spec.orderItems = n.OrderBy
+					if n.Name == "JSONB_AGG" || n.Name == "JSON_AGG" {
+						spec.argIsJSON = exprIsJSONTyped(n.Args[0])
+					}
 				case "STRING_AGG":
 					if len(n.Args) != 2 {
 						return nil, fmt.Errorf("%w: STRING_AGG requires 2 arguments", ErrSyntax)
@@ -4727,11 +4817,46 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				if err != nil {
 					return nil, nil, nil, err
 				}
+				if a.argIsJSON && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
+					decoded, err := decodeJSONStringToQueryValue(v.Bytes)
+					if err != nil {
+						return nil, nil, nil, fmt.Errorf("invalid input syntax for type json: %w", err)
+					}
+					v = decoded
+				}
 				if a.fn.Name == "STRING_AGG" && v.IsNullOrMissing() {
 					continue
 				}
+				var delim query.Value
+				if a.arg2Expr != nil {
+					delim, err = a.arg2Expr.eval(row)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+				}
 				if a.distinct {
-					if v.IsNullOrMissing() {
+					if a.fn.Name == "STRING_AGG" {
+						pair := []query.Value{v, delim}
+						h := query.HashValueTuple(pair)
+						if st.distinctPairs == nil {
+							st.distinctPairs = make(map[uint64][][]query.Value)
+						}
+						dup := false
+						for _, prev := range st.distinctPairs[h] {
+							if valueTuplesEqual(prev, pair) {
+								dup = true
+								break
+							}
+						}
+						if dup {
+							continue
+						}
+						inc := estimateValueBytes(v) + estimateValueBytes(delim) + 32
+						if err := ec.budget.addBytes(inc); err != nil {
+							return nil, nil, nil, err
+						}
+						st.distinctPairs[h] = append(st.distinctPairs[h], pair)
+					} else if v.IsNullOrMissing() {
 						if st.seenNull {
 							continue
 						}
@@ -4756,13 +4881,6 @@ func (ec *extendedExecCtx) execMemGroupBy(
 							return nil, nil, nil, err
 						}
 						gs.distinctSets[i][h] = append(gs.distinctSets[i][h], v)
-					}
-				}
-				var delim query.Value
-				if a.arg2Expr != nil {
-					delim, err = a.arg2Expr.eval(row)
-					if err != nil {
-						return nil, nil, nil, err
 					}
 				}
 				var keys []query.Value

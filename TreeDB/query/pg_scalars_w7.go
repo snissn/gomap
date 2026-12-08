@@ -377,12 +377,42 @@ func (ce *CompiledExpr) evalMakeInterval(tuple []Value, meta RowMeta, arena *Byt
 		}
 	}
 
-	totalMonths := years*12 + months
+	totalMonths, ok := checkedMulInt64W7(years, 12)
+	if ok {
+		totalMonths, ok = checkedAddInt64W7(totalMonths, months)
+	}
+	if !ok {
+		return Value{}, fmt.Errorf("make_interval: interval out of range")
+	}
 	outYears := totalMonths / 12
 	outMons := totalMonths % 12
-	totalDays := weeks*7 + days
-	secUS := int64(math.Round(secs * 1e6))
-	totalUS := hours*3_600_000_000 + mins*60_000_000 + secUS
+	totalDays, ok := checkedMulInt64W7(weeks, 7)
+	if ok {
+		totalDays, ok = checkedAddInt64W7(totalDays, days)
+	}
+	if !ok {
+		return Value{}, fmt.Errorf("make_interval: interval out of range")
+	}
+	usF := math.Round(secs * 1e6)
+	if math.IsNaN(usF) || math.IsInf(usF, 0) || usF <= float64(math.MinInt64) || usF >= 9223372036854775808.0 {
+		return Value{}, fmt.Errorf("make_interval: interval out of range")
+	}
+	secUS := int64(usF)
+	hourUS, ok := checkedMulInt64W7(hours, 3_600_000_000)
+	if !ok {
+		return Value{}, fmt.Errorf("make_interval: interval out of range")
+	}
+	minUS, ok := checkedMulInt64W7(mins, 60_000_000)
+	if !ok {
+		return Value{}, fmt.Errorf("make_interval: interval out of range")
+	}
+	totalUS, ok := checkedAddInt64W7(hourUS, minUS)
+	if ok {
+		totalUS, ok = checkedAddInt64W7(totalUS, secUS)
+	}
+	if !ok || totalUS == math.MinInt64 {
+		return Value{}, fmt.Errorf("make_interval: interval out of range")
+	}
 
 	var parts []string
 	if outYears != 0 {
@@ -430,6 +460,27 @@ func (ce *CompiledExpr) evalMakeInterval(tuple []Value, meta RowMeta, arena *Byt
 		}
 	}
 	return scalarStringResult(strings.Join(parts, " "), arena)
+}
+
+func checkedAddInt64W7(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func checkedMulInt64W7(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a == -1 && b == math.MinInt64 || b == -1 && a == math.MinInt64 {
+		return 0, false
+	}
+	res := a * b
+	if res/b != a {
+		return 0, false
+	}
+	return res, true
 }
 
 func (ce *CompiledExpr) evalRegexpCount(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {

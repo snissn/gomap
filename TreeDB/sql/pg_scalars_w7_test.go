@@ -147,6 +147,11 @@ func TestPgScalarsW7_MakeInterval(t *testing.T) {
 	w7ScalarsExpectNull(t, db, `SELECT make_interval(days => NULL)`)
 	w7ScalarsExpectErr(t, db, `SELECT make_interval(bogus => 1)`)
 	w7ScalarsExpectErr(t, db, `SELECT make_interval(days => 1, days => 2)`)
+	// Overflow checks on secs, hours, years, weeks.
+	w7ScalarsExpectErr(t, db, `SELECT make_interval(secs => 10000000000000)`)
+	w7ScalarsExpectErr(t, db, `SELECT make_interval(secs => -10000000000000)`)
+	w7ScalarsExpectErr(t, db, `SELECT make_interval(hours => 3000000000)`)
+	w7ScalarsExpectErr(t, db, `SELECT make_interval(years => 1000000000000000000)`)
 }
 
 func TestPgScalarsW7_RegexpCountAndUUID(t *testing.T) {
@@ -255,10 +260,19 @@ func TestPgScalarsW7_OrderedAggregates(t *testing.T) {
 		{`SELECT string_agg(name, ',' ORDER BY score ASC) FROM w7_items WHERE grp = 'b'`, `zoe`},
 		{`SELECT jsonb_agg(score ORDER BY id DESC) FROM w7_items WHERE grp = 'a'`, `[40,20,10,30]`},
 		{`SELECT json_agg(name ORDER BY score ASC) FROM w7_items WHERE grp = 'b'`, `[null,"zoe"]`},
+		// JSON-valued expressions are decoded instead of double-encoded, while plain text stays quoted.
+		{`SELECT jsonb_agg('[1,2]'::json) FROM w7_items WHERE id = 1`, `[[1,2]]`},
+		{`SELECT jsonb_agg(jsonb_set('{"a":1}'::jsonb, '{a}', '2')) FROM w7_items WHERE id = 1`, `[{"a":2}]`},
+		{`SELECT jsonb_agg('[1,2]') FROM w7_items WHERE id = 1`, `["[1,2]"]`},
 	}
 	for _, tc := range cases {
 		w7ScalarsExpectVal(t, db, tc.q, tc.want)
 	}
+
+	// STRING_AGG(DISTINCT val, delim) includes delimiter in distinctness comparison.
+	w7ScalarsExec(t, db, `CREATE TABLE w7_sagg_distinct (id INT PRIMARY KEY, v TEXT, d TEXT)`)
+	w7ScalarsExec(t, db, `INSERT INTO w7_sagg_distinct VALUES (1, 'a', ','), (2, 'a', ';'), (3, 'a', ',')`)
+	w7ScalarsExpectVal(t, db, `SELECT string_agg(DISTINCT v, d ORDER BY d ASC) FROM w7_sagg_distinct`, `a;a`)
 
 	// Empty input -> NULL for all ordered aggregates.
 	w7ScalarsExpectNull(t, db, `SELECT array_agg(name ORDER BY id) FROM w7_items WHERE grp = 'none'`)
