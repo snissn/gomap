@@ -241,6 +241,8 @@ func TestPGFTS_MatchOperator(t *testing.T) {
 		{`SELECT 'a:1 b:2 c:3 d:4'::tsvector @@ 'a <-> !(b <-> c) <-> d'::tsquery`, false},
 		{`SELECT 'a:1 b:2 c:3'::tsvector @@ '(a & (a <-> b)) <-> c'::tsquery`, true},
 		{`SELECT 'a:1 x:2 c:3'::tsvector @@ '(a & (a <-> b)) <-> c'::tsquery`, false},
+		{`SELECT 'a:1 b:2 c:2'::tsvector @@ '(a | (a <-> b)) <-> c'::tsquery`, false},
+		{`SELECT 'a:1 b:2 c:3'::tsvector @@ '(a | (a <-> b)) <-> c'::tsquery`, true},
 
 		// Prefix matching (:*) and weights (:A, :AB)
 		{`SELECT to_tsvector('supernova star') @@ to_tsquery('super:*')`, true},
@@ -250,6 +252,7 @@ func TestPGFTS_MatchOperator(t *testing.T) {
 		{`SELECT 'cat:1A dog:2B'::tsvector @@ 'cat:B'::tsquery`, false},
 		{`SELECT 'cat:1A,1B'::tsvector @@ 'cat:B'::tsquery`, false},
 		{`SELECT 'cat:1A,1B'::tsvector @@ 'cat:A'::tsquery`, true},
+		{`SELECT 'cat'::tsvector @@ 'cat:A'::tsquery`, true},
 		{`SELECT to_tsvector('simple', 'foo,bar') @@ to_tsquery('simple', 'foo,bar')`, true},
 		{`SELECT to_tsvector('simple', 'hello world') @@ to_tsquery('simple', '''hello world''')`, true},
 

@@ -885,7 +885,7 @@ func evalTSQueryMatch(q *tsQueryNode, vec tsVector) bool {
 			if (q.prefix && !strings.HasPrefix(lex.word, q.word)) || (!q.prefix && lex.word != q.word) {
 				break
 			}
-			if q.weight == 0 {
+			if q.weight == 0 || len(lex.pos) == 0 {
 				return true
 			}
 			for _, p := range lex.pos {
@@ -1105,31 +1105,51 @@ func evalTSPositions(q *tsQueryNode, vec tsVector) tsPosSet {
 		return tsPosSet{neg: true, negWidth: w, minEnd: uint16(minE), excl: spanEnds(ch.spans)}
 	case tsqOr:
 		l, r := evalTSPositions(q.left, vec), evalTSPositions(q.right, vec)
+		lw, rw := tsQueryNodeWidth(q.left), tsQueryNodeWidth(q.right)
+		maxW := lw
+		if rw > maxW {
+			maxW = rw
+		}
+		alignSpans := func(in []tsSpan) []tsSpan {
+			out := make([]tsSpan, 0, len(in))
+			for _, s := range in {
+				if end := int(s.start) + maxW; end <= maxTSVectorPos {
+					out = append(out, tsSpan{start: s.start, end: uint16(end)})
+				}
+			}
+			return out
+		}
 		switch {
 		case !l.neg && !r.neg:
 			all := make([]tsSpan, 0, len(l.spans)+len(r.spans))
-			all = append(all, l.spans...)
-			all = append(all, r.spans...)
+			all = append(all, alignSpans(l.spans)...)
+			all = append(all, alignSpans(r.spans)...)
 			return tsPosSet{spans: sortDedupSpans(all)}
 		case l.neg && r.neg:
-			w := l.negWidth
-			if r.negWidth > w {
-				w = r.negWidth
-			}
-			lExcl := shiftSortedU16(l.excl, w-l.negWidth, 1+w)
-			rExcl := shiftSortedU16(r.excl, w-r.negWidth, 1+w)
-			minE := int(l.minEnd) + (w - l.negWidth)
-			if rc := int(r.minEnd) + (w - r.negWidth); rc < minE {
+			lExcl := shiftSortedU16(l.excl, maxW-l.negWidth, 1+maxW)
+			rExcl := shiftSortedU16(r.excl, maxW-r.negWidth, 1+maxW)
+			minE := int(l.minEnd) + (maxW - l.negWidth)
+			if rc := int(r.minEnd) + (maxW - r.negWidth); rc < minE {
 				minE = rc
 			}
 			if minE > maxTSVectorPos+1 {
 				minE = maxTSVectorPos + 1
 			}
-			return tsPosSet{neg: true, negWidth: w, minEnd: uint16(minE), excl: combineSortedU16(lExcl, rExcl, 1)}
+			return tsPosSet{neg: true, negWidth: maxW, minEnd: uint16(minE), excl: combineSortedU16(lExcl, rExcl, 1)}
 		case l.neg:
-			return tsPosSet{neg: true, negWidth: l.negWidth, minEnd: l.minEnd, excl: combineSortedU16(l.excl, spanEnds(r.spans), 2)}
+			minE := int(l.minEnd) + (maxW - l.negWidth)
+			if minE > maxTSVectorPos+1 {
+				minE = maxTSVectorPos + 1
+			}
+			lExcl := shiftSortedU16(l.excl, maxW-l.negWidth, minE)
+			return tsPosSet{neg: true, negWidth: maxW, minEnd: uint16(minE), excl: combineSortedU16(lExcl, spanEnds(alignSpans(r.spans)), 2)}
 		default:
-			return tsPosSet{neg: true, negWidth: r.negWidth, minEnd: r.minEnd, excl: combineSortedU16(r.excl, spanEnds(l.spans), 2)}
+			minE := int(r.minEnd) + (maxW - r.negWidth)
+			if minE > maxTSVectorPos+1 {
+				minE = maxTSVectorPos + 1
+			}
+			rExcl := shiftSortedU16(r.excl, maxW-r.negWidth, minE)
+			return tsPosSet{neg: true, negWidth: maxW, minEnd: uint16(minE), excl: combineSortedU16(rExcl, spanEnds(alignSpans(l.spans)), 2)}
 		}
 	case tsqAnd:
 		l, r := evalTSPositions(q.left, vec), evalTSPositions(q.right, vec)
