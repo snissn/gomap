@@ -355,6 +355,9 @@ func (c *Connector) StreamSelectParams(
 		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
 		return nil, false, nil
 	}
+	if isPart, pErr := selectInvolvesPartitionedParent(c.mgr, sel); pErr != nil || isPart {
+		return nil, false, nil
+	}
 	if sel.NumParam >= 0 && len(params) != sel.NumParam {
 		return nil, false, nil
 	}
@@ -1013,7 +1016,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
-		if c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
+		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+			return nil, pErr
+		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1033,7 +1038,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
-		if c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
+		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+			return nil, pErr
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1055,7 +1062,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
-		if c.tableInvolvesConstraints(s.Table, true) {
+		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+			return nil, pErr
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1078,7 +1087,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return nil, err
 	}
 	defer c.releaseParamBuf()
-	if sel.HasExtended || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+	selIsPart, pErr := selectInvolvesPartitionedParent(c.connector.mgr, sel)
+	if pErr != nil {
+		return nil, pErr
+	}
+	if sel.HasExtended || selIsPart || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	}
 	col, colHandle, err := c.connector.acquireCollection(sel.From.Name)
@@ -1210,7 +1223,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return c.execSetConstraints(ctx, s)
 
 	case *InsertStmt:
-		if c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
+		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+			return nil, pErr
+		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
@@ -1233,7 +1248,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
-		if c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
+		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+			return nil, pErr
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})
@@ -1258,7 +1275,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
-		if c.tableInvolvesConstraints(s.Table, true) {
+		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
+			return nil, pErr
+		} else if isPart || c.tableInvolvesConstraints(s.Table, true) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})

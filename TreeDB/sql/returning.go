@@ -1340,6 +1340,11 @@ func execInsertReturning(
 		return nil, err
 	}
 	defer unlock()
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return nil, pErr
+	} else if isPart {
+		return execPartitionedInsertReturning(ctx, mgr, partMeta, stmt, selectColCount, params, qOpts)
+	}
 	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
 		return nil, err
 	} else if isView {
@@ -1658,6 +1663,11 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 	defer unlock()
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return nil, stats, pErr
+	} else if isPart {
+		return execPartitionedUpdateReturning(ctx, mgr, partMeta, stmt, params, qOpts, chunkSize)
+	}
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return nil, stats, err
@@ -1834,6 +1844,11 @@ func execDeleteReturning(
 		return nil, err
 	}
 	defer unlock()
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return nil, pErr
+	} else if isPart {
+		return execPartitionedDeleteReturning(ctx, mgr, partMeta, stmt, params, qOpts, chunkSize)
+	}
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return nil, err
