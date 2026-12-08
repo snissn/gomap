@@ -724,4 +724,51 @@ func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
 	w7GenColsExec(t, db, `CREATE TABLE enum_backfill (id INT PRIMARY KEY, s TEXT NOT NULL) ENGINE = row`)
 	w7GenColsExec(t, db, `INSERT INTO enum_backfill (id, s) VALUES (1, 'invalid')`)
 	w7GenColsAssertErr(t, db, `ALTER TABLE enum_backfill ADD COLUMN m w7_gen_mood GENERATED ALWAYS AS (s) STORED`, "invalid input value for enum")
+
+	// 10. JSON generated column copying another JSON column does not double-encode JSON.
+	w7GenColsExec(t, db, `
+		CREATE TABLE json_gen (
+			id INT PRIMARY KEY,
+			a JSON NOT NULL,
+			b JSON GENERATED ALWAYS AS (a) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO json_gen (id, a) VALUES (1, '{"x":1}')`)
+	var gotJSON string
+	if err := db.QueryRowContext(ctx, `SELECT CAST(b AS TEXT) FROM json_gen WHERE id = 1`).Scan(&gotJSON); err != nil {
+		t.Fatalf("select json_gen: %v", err)
+	}
+	if gotJSON != `{"x":1}` {
+		t.Fatalf("json_gen b = %q, want %q", gotJSON, `{"x":1}`)
+	}
+
+	// 11. Domain-typed generated columns skip domain default on INSERT/ADD COLUMN and validate domain CHECKs.
+	w7GenColsExec(t, db, `CREATE DOMAIN w7_gen_pos AS INT NOT NULL CHECK (VALUE > 0)`)
+	w7GenColsExec(t, db, `
+		CREATE TABLE dom_gen (
+			id INT PRIMARY KEY,
+			a INT NOT NULL,
+			g w7_gen_pos GENERATED ALWAYS AS (a * 2) STORED
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO dom_gen (id, a) VALUES (1, 5)`)
+	if err := db.QueryRowContext(ctx, `SELECT g FROM dom_gen WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("select dom_gen: %v", err)
+	}
+	if got != 10 {
+		t.Fatalf("dom_gen g = %d, want 10", got)
+	}
+	w7GenColsAssertErr(t, db, `INSERT INTO dom_gen (id, a) VALUES (2, -1)`, "violates")
+	w7GenColsAssertErr(t, db, `ALTER TABLE dom_gen ADD COLUMN g2 w7_gen_pos GENERATED ALWAYS AS (a - 10) STORED`, "violates")
+
+	// 12. Explicit DEFAULT on NOT NULL column with domain DEFAULT resolves the domain default.
+	w7GenColsExec(t, db, `CREATE DOMAIN w7_gen_def7 AS INT DEFAULT 7 NOT NULL`)
+	w7GenColsExec(t, db, `CREATE TABLE dom_def_tbl (id INT PRIMARY KEY, v w7_gen_def7) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO dom_def_tbl VALUES (1, DEFAULT)`)
+	if err := db.QueryRowContext(ctx, `SELECT v FROM dom_def_tbl WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("select dom_def_tbl: %v", err)
+	}
+	if got != 7 {
+		t.Fatalf("dom_def_tbl v = %d, want 7", got)
+	}
 }

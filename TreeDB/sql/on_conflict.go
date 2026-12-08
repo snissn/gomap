@@ -1239,11 +1239,13 @@ func execInsertOnConflictInTxWithTargetInner(
 					if colDef.GeneratedExpr == "" {
 						continue
 					}
-					if ut, isEnum := enumCols[colDef.Name]; isEnum {
-						if vErr := validateRowValueForEnum(ut, updatedRow[cIdx]); vErr != nil {
+					if ut, isUT := enumCols[colDef.Name]; isUT {
+						rv, vErr := validateGeneratedColUserType(ut, colDef, updatedRow[cIdx])
+						if vErr != nil {
 							rollbackStmt()
 							return 0, target, nil, vErr
 						}
+						updatedRow[cIdx] = rv
 					}
 					if colDef.PrimaryKey {
 						newID, idErr := rowValueToIDBytes(colDef, updatedRow[cIdx])

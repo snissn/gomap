@@ -665,7 +665,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
-	if nonEmpty && isUserType && colUT.Kind == UserTypeDomain {
+	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
 		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], c.connector.mgr)
 		if dErr != nil {
 			return nil, dErr
@@ -683,14 +683,6 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		if err != nil {
 			return nil, err
 		}
-		var backfillEnumUT *persistedUserType
-		if colDef.GeneratedExpr != "" {
-			if targetUT, isUserType, uErr := lookupUserTypeForColumnDef(c.connector.mgr, colDef); uErr != nil {
-				return nil, uErr
-			} else if isUserType && targetUT.Kind == UserTypeEnum {
-				backfillEnumUT = targetUT
-			}
-		}
 		newRows := make([][]collections.RowValue, len(oldRows))
 		for rIdx, oldRow := range oldRows {
 			rv := make([]collections.RowValue, len(newCols))
@@ -704,8 +696,10 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				if gErr != nil {
 					return nil, gErr
 				}
-				if backfillEnumUT != nil {
-					if vErr := validateRowValueForEnum(backfillEnumUT, gv); vErr != nil {
+				if isUserType {
+					var vErr error
+					gv, vErr = validateGeneratedColUserType(colUT, newCols[len(oldCols)], gv)
+					if vErr != nil {
 						return nil, vErr
 					}
 				}

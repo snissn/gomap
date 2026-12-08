@@ -3004,15 +3004,13 @@ func prepareInsertRowSchema(
 				if sc.AutoIncrement {
 					continue
 				}
+				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
+					continue
+				}
 				if !sc.Nullable {
 					return nil, nil, fmt.Errorf("treedb/sql: column %q is NOT NULL", sc.Name)
 				}
 				continue
-			}
-			if isDefaultKeywordExpr(expr) {
-				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
-					continue
-				}
 			}
 			rv, err := evalExprToRowValueWithMgr(expr, params, sc, mgr)
 			if err != nil {
@@ -3058,7 +3056,7 @@ func prepareInsertRowSchema(
 					cells[si] = collections.RowInt64(nextVal)
 				}
 				assigned[si] = true
-			} else if !assigned[si] {
+			} else if !assigned[si] && sc.GeneratedExpr == "" {
 				if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
 					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
 					if err != nil {
@@ -3082,10 +3080,12 @@ func prepareInsertRowSchema(
 				if sc.GeneratedExpr == "" {
 					continue
 				}
-				if ut, isEnum := enumCols[sc.Name]; isEnum {
-					if err := validateRowValueForEnum(ut, cells[si]); err != nil {
+				if ut, isUT := enumCols[sc.Name]; isUT {
+					rv, err := validateGeneratedColUserType(ut, sc, cells[si])
+					if err != nil {
 						return nil, nil, err
 					}
+					cells[si] = rv
 				}
 			}
 		}

@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -540,6 +541,33 @@ func evalGeneratedExprToRowValue(tbl *memTable, tuple []query.Value, sc collecti
 	return rv, nil
 }
 
+func rowValuesToQueryTupleForGenEval(schema *collections.RowSchema, cells []collections.RowValue) []query.Value {
+	tuple := rowValuesToQueryTuple(schema, cells)
+	for i, sc := range schema.Columns {
+		if sc.Type == collections.RowColJSON && sc.ArrayElementType == "" && !tuple[i].IsNullOrMissing() && tuple[i].Kind == query.KindString && len(tuple[i].Bytes) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(tuple[i].Bytes))
+			dec.UseNumber()
+			if decoded, err := decodeOrderedJSONValue(dec); err == nil {
+				tuple[i] = decoded
+			}
+		}
+	}
+	return tuple
+}
+
+func validateGeneratedColUserType(ut *persistedUserType, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
+	if ut == nil {
+		return rv, nil
+	}
+	if ut.Kind == UserTypeDomain {
+		return coerceRowValueForDomain(ut, sc, rv)
+	}
+	if err := validateRowValueForEnum(ut, rv); err != nil {
+		return collections.RowValue{}, err
+	}
+	return rv, nil
+}
+
 // evalGeneratedColsOnRowValues evaluates every generated column in schema
 // against cells and stores the computed values back into cells.
 func evalGeneratedColsOnRowValues(tableName string, schema *collections.RowSchema, cells []collections.RowValue) error {
@@ -547,7 +575,7 @@ func evalGeneratedColsOnRowValues(tableName string, schema *collections.RowSchem
 		return nil
 	}
 	tbl := buildMemTableForRowSchema(tableName, schema)
-	tuple := rowValuesToQueryTuple(schema, cells)
+	tuple := rowValuesToQueryTupleForGenEval(schema, cells)
 	for si, sc := range schema.Columns {
 		if sc.GeneratedExpr == "" {
 			continue
@@ -565,7 +593,7 @@ func evalGeneratedColsOnRowValues(tableName string, schema *collections.RowSchem
 // for an existing row during ALTER TABLE ADD COLUMN.
 func evalGeneratedColForBackfill(tableName string, schema *collections.RowSchema, colIdx int, cells []collections.RowValue) (collections.RowValue, error) {
 	tbl := buildMemTableForRowSchema(tableName, schema)
-	tuple := rowValuesToQueryTuple(schema, cells)
+	tuple := rowValuesToQueryTupleForGenEval(schema, cells)
 	return evalGeneratedExprToRowValue(tbl, tuple, schema.Columns[colIdx])
 }
 
@@ -633,8 +661,9 @@ func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.Collect
 		if err != nil {
 			return err
 		}
-		if ut, isEnum := enumCols[sc.Name]; isEnum {
-			if err := validateRowValueForEnum(ut, rv); err != nil {
+		if ut, isUT := enumCols[sc.Name]; isUT {
+			rv, err = validateGeneratedColUserType(ut, sc, rv)
+			if err != nil {
 				return err
 			}
 		}
@@ -671,8 +700,9 @@ func buildGeneratedColUpdateOps(ctx context.Context, mgr *collections.Collection
 		if err != nil {
 			return nil, err
 		}
-		if ut, isEnum := enumCols[sc.Name]; isEnum {
-			if err := validateRowValueForEnum(ut, rv); err != nil {
+		if ut, isUT := enumCols[sc.Name]; isUT {
+			rv, err = validateGeneratedColUserType(ut, sc, rv)
+			if err != nil {
 				return nil, err
 			}
 		}
