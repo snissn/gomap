@@ -3900,7 +3900,9 @@ func containsNonWindowAggregate(e Expr) bool {
 		return false
 	case *FuncExpr:
 		switch n.Name {
-		case "COUNT", "SUM", "AVG", "MIN", "MAX":
+		case "COUNT", "SUM", "AVG", "MIN", "MAX",
+			"ARRAY_AGG", "STRING_AGG", "JSONB_AGG", "JSON_AGG",
+			"PERCENTILE_CONT", "PERCENTILE_DISC":
 			return true
 		}
 		for _, a := range n.Args {
@@ -3960,10 +3962,231 @@ func containsNonWindowAggregate(e Expr) bool {
 }
 
 type memAggSpec struct {
-	name     string
-	fn       *FuncExpr
-	argExpr  *compiledMemExpr
-	distinct bool
+	name          string
+	fn            *FuncExpr
+	argExpr       *compiledMemExpr
+	arg2Expr      *compiledMemExpr
+	orderExprs    []*compiledMemExpr
+	orderItems    []OrderByItem
+	distinct      bool
+	isExtendedAgg bool
+	argIsJSON     bool
+}
+
+type memOrderedAggItem struct {
+	val   query.Value
+	delim query.Value
+	keys  []query.Value
+}
+
+type memExtAggState struct {
+	op            string
+	frac          float64
+	hasFrac       bool
+	fracNull      bool
+	seenNull      bool
+	distinctPairs map[uint64][][]query.Value
+	items         []memOrderedAggItem
+}
+
+func exprIsJSONTyped(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *CastExpr:
+		return n.TargetType == "JSON" || n.TargetType == "JSONB"
+	case *JSONPathExpr:
+		return !n.AsText
+	case *FuncExpr:
+		switch n.Name {
+		case "JSONB_SET", "JSONB_INSERT", "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_FIRST",
+			"JSONB_PATH_QUERY_ARRAY", "JSON_QUERY", "JSONB_AGG", "JSON_AGG",
+			"TO_JSON", "TO_JSONB", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
+			"JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "JSON_OBJECT", "JSONB_OBJECT",
+			"ROW_TO_JSON", "ARRAY_TO_JSON", "JSONB_STRIP_NULLS", "JSONB_PRETTY":
+			return true
+		case "COALESCE", "NULLIF":
+			for _, a := range n.Args {
+				if exprIsJSONTyped(a) {
+					return true
+				}
+			}
+		}
+	case *CaseExpr:
+		for _, w := range n.Whens {
+			if exprIsJSONTyped(w.Result) {
+				return true
+			}
+		}
+		return exprIsJSONTyped(n.Else)
+	}
+	return false
+}
+
+func decodeJSONAnyToQueryValue(v any) query.Value {
+	switch x := v.(type) {
+	case nil:
+		return query.NullValue()
+	case bool:
+		return query.BoolValue(x)
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return query.Int64Value(i)
+		}
+		if f, err := x.Float64(); err == nil {
+			return query.Float64Value(f)
+		}
+		return query.StringValue(x.String())
+	case float64:
+		return query.Float64Value(x)
+	case string:
+		return query.StringValue(x)
+	case []any:
+		elems := make([]query.Value, len(x))
+		for i, e := range x {
+			elems[i] = decodeJSONAnyToQueryValue(e)
+		}
+		return query.ArrayValue(elems)
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		elems := make([]query.Value, 0, len(keys)*2)
+		for _, k := range keys {
+			elems = append(elems, query.StringValue(k), decodeJSONAnyToQueryValue(x[k]))
+		}
+		return query.ObjectValue(elems)
+	default:
+		return query.StringValue(fmt.Sprint(x))
+	}
+}
+
+func decodeJSONStringToQueryValue(raw []byte) (query.Value, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return query.Value{}, err
+	}
+	return decodeJSONAnyToQueryValue(parsed), nil
+}
+
+func memAggValueToString(v query.Value) string {
+	switch v.Kind {
+	case query.KindString, query.KindBytes:
+		return v.AsString()
+	case query.KindInt64:
+		return strconv.FormatInt(v.I64, 10)
+	case query.KindUint64:
+		return strconv.FormatUint(v.U64, 10)
+	case query.KindFloat64:
+		return strconv.FormatFloat(v.F64, 'g', -1, 64)
+	case query.KindBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	default:
+		return v.AsString()
+	}
+}
+
+func finalizeMemExtAgg(st *memExtAggState, orderItems []OrderByItem) (query.Value, error) {
+	if st == nil || len(st.items) == 0 {
+		return query.NullValue(), nil
+	}
+	switch st.op {
+	case "ARRAY_AGG", "JSONB_AGG", "JSON_AGG":
+		if len(orderItems) > 0 {
+			sort.SliceStable(st.items, func(i, j int) bool {
+				ki, kj := st.items[i].keys, st.items[j].keys
+				for k, ob := range orderItems {
+					nullsLast := ob.NullsLast
+					if !ob.HasNullsOrder {
+						nullsLast = !ob.Desc
+					}
+					if cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast); cmp != 0 {
+						return cmp < 0
+					}
+				}
+				return false
+			})
+		}
+		elems := make([]query.Value, len(st.items))
+		for i, it := range st.items {
+			elems[i] = it.val
+		}
+		return query.ArrayValue(elems), nil
+
+	case "STRING_AGG":
+		if len(orderItems) > 0 {
+			sort.SliceStable(st.items, func(i, j int) bool {
+				ki, kj := st.items[i].keys, st.items[j].keys
+				for k, ob := range orderItems {
+					nullsLast := ob.NullsLast
+					if !ob.HasNullsOrder {
+						nullsLast = !ob.Desc
+					}
+					if cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast); cmp != 0 {
+						return cmp < 0
+					}
+				}
+				return false
+			})
+		}
+		var b strings.Builder
+		for i, it := range st.items {
+			if i > 0 && !it.delim.IsNullOrMissing() {
+				b.WriteString(memAggValueToString(it.delim))
+			}
+			b.WriteString(memAggValueToString(it.val))
+		}
+		return query.StringValue(b.String()), nil
+
+	case "PERCENTILE_CONT", "PERCENTILE_DISC":
+		if st.fracNull {
+			return query.NullValue(), nil
+		}
+		desc := len(orderItems) > 0 && orderItems[0].Desc
+		sort.SliceStable(st.items, func(i, j int) bool {
+			return query.CompareForSort(st.items[i].val, st.items[j].val, query.NullSemanticsSQL, desc, !desc) < 0
+		})
+		n := len(st.items)
+		if st.op == "PERCENTILE_DISC" {
+			if st.frac == 0 {
+				return st.items[0].val, nil
+			}
+			idx := int(math.Ceil(st.frac*float64(n))) - 1
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= n {
+				idx = n - 1
+			}
+			return st.items[idx].val, nil
+		}
+		// PERCENTILE_CONT linear interpolation.
+		nums := make([]float64, n)
+		for i, it := range st.items {
+			f, ok := it.val.AsFloat64()
+			if !ok {
+				return query.Value{}, fmt.Errorf("percentile_cont requires numeric ORDER BY values, got %s", it.val.Kind)
+			}
+			nums[i] = f
+		}
+		rn := st.frac * float64(n-1)
+		frn := int(math.Floor(rn))
+		crn := int(math.Ceil(rn))
+		if frn == crn {
+			return query.Float64Value(nums[frn]), nil
+		}
+		return query.Float64Value(nums[frn] + (rn-float64(frn))*(nums[crn]-nums[frn])), nil
+	default:
+		return query.NullValue(), nil
+	}
 }
 
 func (ec *extendedExecCtx) execMemGroupBy(
@@ -4197,6 +4420,73 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				})
 				aggCanon[ck] = aName
 				return &IdentExpr{Parts: []string{aName}}, nil
+			case "ARRAY_AGG", "STRING_AGG", "JSONB_AGG", "JSON_AGG", "PERCENTILE_CONT", "PERCENTILE_DISC":
+				ck := exprCanonicalKey(n)
+				if existing, ok := aggCanon[ck]; ok {
+					return &IdentExpr{Parts: []string{existing}}, nil
+				}
+				spec := memAggSpec{
+					fn:            n,
+					distinct:      n.Distinct,
+					isExtendedAgg: true,
+				}
+				switch n.Name {
+				case "ARRAY_AGG", "JSONB_AGG", "JSON_AGG":
+					if len(n.Args) != 1 {
+						return nil, fmt.Errorf("%w: %s requires 1 argument", ErrSyntax, n.Name)
+					}
+					var err error
+					spec.argExpr, err = compileMemExpr(n.Args[0], src, ec.params)
+					if err != nil {
+						return nil, err
+					}
+					spec.orderItems = n.OrderBy
+					if n.Name == "JSONB_AGG" || n.Name == "JSON_AGG" {
+						spec.argIsJSON = exprIsJSONTyped(n.Args[0])
+					}
+				case "STRING_AGG":
+					if len(n.Args) != 2 {
+						return nil, fmt.Errorf("%w: STRING_AGG requires 2 arguments", ErrSyntax)
+					}
+					var err error
+					spec.argExpr, err = compileMemExpr(n.Args[0], src, ec.params)
+					if err != nil {
+						return nil, err
+					}
+					spec.arg2Expr, err = compileMemExpr(n.Args[1], src, ec.params)
+					if err != nil {
+						return nil, err
+					}
+					spec.orderItems = n.OrderBy
+				case "PERCENTILE_CONT", "PERCENTILE_DISC":
+					if len(n.Args) != 1 {
+						return nil, fmt.Errorf("%w: %s requires 1 fraction argument", ErrSyntax, n.Name)
+					}
+					if len(n.WithinGroup) != 1 {
+						return nil, fmt.Errorf("%w: %s requires WITHIN GROUP (ORDER BY expr)", ErrSyntax, n.Name)
+					}
+					var err error
+					spec.argExpr, err = compileMemExpr(n.Args[0], src, ec.params)
+					if err != nil {
+						return nil, err
+					}
+					spec.orderItems = n.WithinGroup
+				}
+				if len(spec.orderItems) > 0 {
+					spec.orderExprs = make([]*compiledMemExpr, len(spec.orderItems))
+					for k, ob := range spec.orderItems {
+						oe, err := compileMemExpr(ob.Expr, src, ec.params)
+						if err != nil {
+							return nil, err
+						}
+						spec.orderExprs[k] = oe
+					}
+				}
+				aName := fmt.Sprintf("__agg_%d", len(aggs))
+				spec.name = aName
+				aggs = append(aggs, spec)
+				aggCanon[ck] = aName
+				return &IdentExpr{Parts: []string{aName}}, nil
 			default:
 				newArgs := make([]Expr, len(n.Args))
 				for i, a := range n.Args {
@@ -4406,17 +4696,22 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	type groupState struct {
 		keys         []query.Value
 		accs         []windowAggAcc
+		extAccs      []*memExtAggState
 		distinctSets []map[uint64][]query.Value
 	}
 	distinctAggCount := 0
+	extAggCount := 0
 	for _, a := range aggs {
 		if a.distinct {
 			distinctAggCount++
 		}
+		if a.isExtendedAgg {
+			extAggCount++
+		}
 	}
 	perGroupBaseBytes := int64(unsafe.Sizeof(groupState{})) +
 		int64(len(aggs))*int64(unsafe.Sizeof(windowAggAcc{})) +
-		int64(distinctAggCount)*64 + 32
+		int64(distinctAggCount)*64 + int64(extAggCount)*64 + 32
 	if distinctAggCount > 0 {
 		perGroupBaseBytes += int64(len(aggs)) * 8
 	}
@@ -4426,9 +4721,17 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			return nil, err
 		}
 		accs := make([]windowAggAcc, len(aggs))
+		var extAccs []*memExtAggState
 		var dSets []map[uint64][]query.Value
 		for i, a := range aggs {
-			accs[i] = windowAggAcc{op: a.fn.Name, star: a.fn.Star}
+			if a.isExtendedAgg {
+				if extAccs == nil {
+					extAccs = make([]*memExtAggState, len(aggs))
+				}
+				extAccs[i] = &memExtAggState{op: a.fn.Name}
+			} else {
+				accs[i] = windowAggAcc{op: a.fn.Name, star: a.fn.Star}
+			}
 			if a.distinct {
 				if dSets == nil {
 					dSets = make([]map[uint64][]query.Value, len(aggs))
@@ -4436,7 +4739,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				dSets[i] = make(map[uint64][]query.Value)
 			}
 		}
-		return &groupState{keys: keys, accs: accs, distinctSets: dSets}, nil
+		return &groupState{keys: keys, accs: accs, extAccs: extAccs, distinctSets: dSets}, nil
 	}
 
 	buckets := make(map[uint64][]*groupState)
@@ -4485,6 +4788,127 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		}
 
 		for i, a := range aggs {
+			if a.isExtendedAgg {
+				st := gs.extAccs[i]
+				if a.fn.Name == "PERCENTILE_CONT" || a.fn.Name == "PERCENTILE_DISC" {
+					if !st.hasFrac {
+						fv, err := a.argExpr.eval(row)
+						if err != nil {
+							return nil, nil, nil, err
+						}
+						st.hasFrac = true
+						if fv.IsNullOrMissing() {
+							st.fracNull = true
+						} else {
+							f, ok := fv.AsFloat64()
+							if !ok || math.IsNaN(f) || f < 0 || f > 1 {
+								return nil, nil, nil, fmt.Errorf("percentile value must be between 0 and 1")
+							}
+							st.frac = f
+						}
+					}
+					ov, err := a.orderExprs[0].eval(row)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+					if ov.IsNullOrMissing() {
+						continue
+					}
+					if err := ec.budget.addBytes(estimateValueBytes(ov) + 24); err != nil {
+						return nil, nil, nil, err
+					}
+					st.items = append(st.items, memOrderedAggItem{val: ov})
+					continue
+				}
+				v, err := a.argExpr.eval(row)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if a.argIsJSON && (v.Kind == query.KindString || v.Kind == query.KindBytes) {
+					decoded, err := decodeJSONStringToQueryValue(v.Bytes)
+					if err != nil {
+						return nil, nil, nil, fmt.Errorf("invalid input syntax for type json: %w", err)
+					}
+					v = decoded
+				}
+				if a.fn.Name == "STRING_AGG" && v.IsNullOrMissing() {
+					continue
+				}
+				var delim query.Value
+				if a.arg2Expr != nil {
+					delim, err = a.arg2Expr.eval(row)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+				}
+				if a.distinct {
+					if a.fn.Name == "STRING_AGG" {
+						pair := []query.Value{v, delim}
+						h := query.HashValueTuple(pair)
+						if st.distinctPairs == nil {
+							st.distinctPairs = make(map[uint64][][]query.Value)
+						}
+						dup := false
+						for _, prev := range st.distinctPairs[h] {
+							if valueTuplesEqual(prev, pair) {
+								dup = true
+								break
+							}
+						}
+						if dup {
+							continue
+						}
+						inc := estimateValueBytes(v) + estimateValueBytes(delim) + 32
+						if err := ec.budget.addBytes(inc); err != nil {
+							return nil, nil, nil, err
+						}
+						st.distinctPairs[h] = append(st.distinctPairs[h], pair)
+					} else if v.IsNullOrMissing() {
+						if st.seenNull {
+							continue
+						}
+						st.seenNull = true
+					} else {
+						h := query.HashValue(v)
+						dup := false
+						for _, prev := range gs.distinctSets[i][h] {
+							if query.ValuesEqualForGroup(prev, v, query.NullSemanticsSQL) {
+								dup = true
+								break
+							}
+						}
+						if dup {
+							continue
+						}
+						inc := estimateValueBytes(v)
+						if len(gs.distinctSets[i][h]) == 0 {
+							inc += 32
+						}
+						if err := ec.budget.addBytes(inc); err != nil {
+							return nil, nil, nil, err
+						}
+						gs.distinctSets[i][h] = append(gs.distinctSets[i][h], v)
+					}
+				}
+				var keys []query.Value
+				var keyBytes int64
+				if len(a.orderExprs) > 0 {
+					keys = make([]query.Value, len(a.orderExprs))
+					for k, oe := range a.orderExprs {
+						kv, err := oe.eval(row)
+						if err != nil {
+							return nil, nil, nil, err
+						}
+						keys[k] = kv
+						keyBytes += estimateValueBytes(kv)
+					}
+				}
+				if err := ec.budget.addBytes(estimateValueBytes(v) + estimateValueBytes(delim) + keyBytes + 32); err != nil {
+					return nil, nil, nil, err
+				}
+				st.items = append(st.items, memOrderedAggItem{val: v, delim: delim, keys: keys})
+				continue
+			}
 			if a.fn.Star {
 				gs.accs[i].add(query.Int64Value(1))
 				continue
@@ -4558,8 +4982,16 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	for _, gs := range groups {
 		row := make([]query.Value, len(outCols))
 		copy(row, gs.keys)
-		for i := range aggs {
-			row[len(grpKeyNames)+i] = gs.accs[i].result()
+		for i, a := range aggs {
+			if a.isExtendedAgg {
+				val, err := finalizeMemExtAgg(gs.extAccs[i], a.orderItems)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				row[len(grpKeyNames)+i] = val
+			} else {
+				row[len(grpKeyNames)+i] = gs.accs[i].result()
+			}
 		}
 		if err := ec.budget.addValues(row); err != nil {
 			return nil, nil, nil, err

@@ -2989,23 +2989,109 @@ func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 			fn.Distinct = true
 			p.advance()
 		}
+		var namedSlots [7]Expr
+		hasNamed := false
+		maxNamedSlot := -1
 		for {
 			if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
 				return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
 			}
-			arg, err := p.parseExpr()
-			if err != nil {
-				return nil, err
+			if name == "MAKE_INTERVAL" && (p.cur.Kind == TokIdent || isSoftIdentKeyword(p.cur.Kind)) && p.peekToken().Kind == TokFatArrow {
+				paramName := strings.ToLower(p.cur.Raw)
+				p.advance() // ident
+				p.advance() // =>
+				slot := -1
+				switch paramName {
+				case "years":
+					slot = 0
+				case "months":
+					slot = 1
+				case "weeks":
+					slot = 2
+				case "days":
+					slot = 3
+				case "hours":
+					slot = 4
+				case "mins":
+					slot = 5
+				case "secs":
+					slot = 6
+				default:
+					return nil, fmt.Errorf("%w: make_interval: unknown named argument %q", ErrSyntax, paramName)
+				}
+				if namedSlots[slot] != nil || slot < len(fn.Args) {
+					return nil, fmt.Errorf("%w: make_interval: argument %q specified more than once", ErrSyntax, paramName)
+				}
+				arg, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				namedSlots[slot] = arg
+				hasNamed = true
+				if slot > maxNamedSlot {
+					maxNamedSlot = slot
+				}
+			} else {
+				if hasNamed {
+					return nil, fmt.Errorf("%w: positional argument cannot follow named argument", ErrSyntax)
+				}
+				arg, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				fn.Args = append(fn.Args, arg)
 			}
-			fn.Args = append(fn.Args, arg)
 			if p.cur.Kind != TokComma {
 				break
 			}
 			p.advance()
 		}
+		if hasNamed {
+			total := maxNamedSlot + 1
+			if len(fn.Args) > total {
+				total = len(fn.Args)
+			}
+			merged := make([]Expr, total)
+			for i := 0; i < total; i++ {
+				if i < len(fn.Args) {
+					merged[i] = fn.Args[i]
+				} else if namedSlots[i] != nil {
+					merged[i] = namedSlots[i]
+				} else {
+					merged[i] = &LiteralExpr{Val: query.Int64Value(0)}
+				}
+			}
+			fn.Args = merged
+		}
+		if p.cur.Kind == TokOrder {
+			ord, err := p.parseOrderByClause()
+			if err != nil {
+				return nil, err
+			}
+			fn.OrderBy = ord
+		}
 	}
 	if _, err := p.expect(TokRParen); err != nil {
 		return nil, err
+	}
+	// Optional WITHIN GROUP (ORDER BY ...) for ordered-set aggregates.
+	if p.isIdentWord("WITHIN") && p.peekToken().Kind == TokGroup {
+		p.advance() // WITHIN
+		p.advance() // GROUP
+		if _, err := p.expect(TokLParen); err != nil {
+			return nil, err
+		}
+		if p.cur.Kind != TokOrder {
+			return nil, fmt.Errorf("%w: expected ORDER BY inside WITHIN GROUP (...) at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		ord, err := p.parseOrderByClause()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		fn.WithinGroup = ord
 	}
 	// Optional OVER (...) window specification.
 	if p.cur.Kind == TokOver {
@@ -5324,6 +5410,13 @@ func exprNeedsExtended(e Expr) bool {
 	case *JSONPathExpr:
 		return exprNeedsExtended(n.Target)
 	case *FuncExpr:
+		if len(n.OrderBy) > 0 || len(n.WithinGroup) > 0 {
+			return true
+		}
+		switch n.Name {
+		case "ARRAY_AGG", "STRING_AGG", "JSONB_AGG", "JSON_AGG", "PERCENTILE_CONT", "PERCENTILE_DISC":
+			return true
+		}
 		for _, a := range n.Args {
 			if exprNeedsExtended(a) {
 				return true

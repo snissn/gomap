@@ -341,6 +341,14 @@ const (
 	fnToUnixTimestamp
 	fnToHour
 	fnDateDiff
+	fnMakeDate
+	fnMakeTime
+	fnMakeTimestamp
+	fnMakeTimestamptz
+	fnMakeInterval
+	fnRegexpCount
+	fnGenRandomUUID
+	fnFormatType
 )
 
 type dateTruncUnit uint8
@@ -638,6 +646,22 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnToHour, true
 	case "DATE_DIFF", "DATEDIFF":
 		return fnDateDiff, true
+	case "MAKE_DATE":
+		return fnMakeDate, true
+	case "MAKE_TIME":
+		return fnMakeTime, true
+	case "MAKE_TIMESTAMP":
+		return fnMakeTimestamp, true
+	case "MAKE_TIMESTAMPTZ":
+		return fnMakeTimestamptz, true
+	case "MAKE_INTERVAL":
+		return fnMakeInterval, true
+	case "REGEXP_COUNT":
+		return fnRegexpCount, true
+	case "GEN_RANDOM_UUID":
+		return fnGenRandomUUID, true
+	case "FORMAT_TYPE":
+		return fnFormatType, true
 	default:
 		return 0, false
 	}
@@ -2770,6 +2794,10 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnToTSVector, fnToTSQuery, fnPlainToTSQuery, fnPhraseToTSQuery, fnWebsearchToTSQuery:
 		return ce.evalPGFTSFunc(tuple, meta, arena, semantics)
+
+	case fnMakeDate, fnMakeTime, fnMakeTimestamp, fnMakeTimestamptz, fnMakeInterval,
+		fnRegexpCount, fnGenRandomUUID, fnFormatType:
+		return ce.evalPGWave7Func(tuple, meta, arena, semantics)
 
 	case fnFromUnixTimestamp64Micro:
 		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)

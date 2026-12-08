@@ -2587,6 +2587,10 @@ func TestPGWave3_CodexRound38Regressions(t *testing.T) {
 		{`SELECT to_char('2019-12-30 00:00:00', 'IYYY-IW-ID')`, "2020-01-1"},
 		{`SELECT to_char('2006-10-19 00:00:00', 'IYY-IY-I')`, "006-06-6"},
 		{`SELECT to_char('2006-10-19 00:00:00', '"IYYY" YYYY')`, "IYYY 2006"},
+		{`SELECT to_char('2006-10-19 00:00:00', 'IYYY-IDDD')`, "2006-291"},
+		{`SELECT to_char('2006-10-19 00:00:00', 'YYYY-Q')`, "2006-4"},
+		{`SELECT to_char('2006-10-19 01:02:03', 'SSSS')`, "3723"},
+		{`SELECT to_char('2006-10-19 00:00:00', 'YYYY BC')`, "2006 AD"},
 	}
 	for _, tc := range cases {
 		var got string
@@ -2595,17 +2599,6 @@ func TestPGWave3_CodexRound38Regressions(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
-		}
-	}
-	for _, bad := range []string{
-		`SELECT to_char('2006-10-19 00:00:00', 'IYYY-IDDD')`,
-		`SELECT to_char('2006-10-19 00:00:00', 'YYYY-Q')`,
-		`SELECT to_char('2006-10-19 00:00:00', 'SSSS')`,
-		`SELECT to_char('2006-10-19 00:00:00', 'YYYY BC')`,
-	} {
-		var out any
-		if err := db.QueryRow(bad).Scan(&out); err == nil {
-			t.Fatalf("%s: expected error for unsupported format token, got %v", bad, out)
 		}
 	}
 }
@@ -2984,12 +2977,12 @@ func TestPGWave3_CodexRound43Regressions(t *testing.T) {
 	}
 
 	// Codex #4828359755: WW must be matched before single-char W in both to_date and to_char.
-	var badWW any
-	if err := db.QueryRow(`SELECT to_date('2024-12', 'YYYY-WW')`).Scan(&badWW); err == nil {
-		t.Fatalf("expected unsupported WW error for to_date('2024-12', 'YYYY-WW'), got %v", badWW)
+	var gotWW string
+	if err := db.QueryRow(`SELECT to_date('2024-12', 'YYYY-WW')`).Scan(&gotWW); err != nil || gotWW != "2024-03-18" {
+		t.Fatalf("to_date('2024-12', 'YYYY-WW') = (%q, %v), want (\"2024-03-18\", nil)", gotWW, err)
 	}
-	if err := db.QueryRow(`SELECT to_char(to_timestamp('2024-03-18 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), 'YYYY-WW')`).Scan(&badWW); err == nil {
-		t.Fatalf("expected unsupported WW error for to_char(..., 'YYYY-WW'), got %v", badWW)
+	if err := db.QueryRow(`SELECT to_char(to_timestamp('2024-03-18 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), 'YYYY-WW')`).Scan(&gotWW); err != nil || gotWW != "2024-12" {
+		t.Fatalf("to_char(..., 'YYYY-WW') = (%q, %v), want (\"2024-12\", nil)", gotWW, err)
 	}
 
 	// Codex #4828602671: CTAS WITH NO DATA over generate_series (primary, joined, default/alias, subquery alias).
