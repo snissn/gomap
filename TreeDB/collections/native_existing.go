@@ -2,6 +2,7 @@ package collections
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -350,7 +351,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 		}
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
-		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
+		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, c.nativeIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
 		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -365,7 +366,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 	defer unlockVector()
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	defer c.manager.exitChangeStreamCommit(csExclusive)
-	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, c.nativeIncarnation, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 	installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if installed && csCaptured && len(documents) > 0 {
 		c.emitInsertBatchChangeEvents(nil, ids, documents)
@@ -557,6 +558,9 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	}
 	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
 	g := tx.binding(c.name)
+	if c.nativeIncarnation != 0 && g.incarnation != c.nativeIncarnation {
+		return nil, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, c.name)
+	}
 	if normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
 		return nil, errors.New("collections: InsertBatchWithTemplateV1Encoder requires a template-v1 collection")
 	}

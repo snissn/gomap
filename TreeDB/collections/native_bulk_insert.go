@@ -1574,7 +1574,7 @@ func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinat
 			return false, isRetryableBulkCapacityRefusal(preErr, nil), preErr
 		}
 	}
-	_, retry, err = m.commitBulkInsertAttempt(coord, name, ids, documents, pre, 0, nil, false, nil, nil, nil, false, &releasePrepWaiter)
+	_, retry, err = m.commitBulkInsertAttempt(coord, name, 0, ids, documents, pre, 0, nil, false, nil, nil, nil, false, &releasePrepWaiter)
 	if err != nil && !retry && isRetryableBulkCapacityRefusal(err, nil) {
 		capacityRetry = true
 	}
@@ -1584,6 +1584,7 @@ func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinat
 func (m *NativeJSONManager) commitBulkInsertAttempt(
 	coord *collectionSchemaCoordinator,
 	name string,
+	expectedIncarnation uint64,
 	ids, documents [][]byte,
 	pre *nativeBulkInsertPreimage,
 	preElapsed time.Duration,
@@ -1647,8 +1648,8 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 				}
 			}
 		}
-		return finishNativeJSONInsertWithPreimage(tx, err, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+		return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 	}
 	tx, err := m.beginPreparedPooled(name)
-	return finishNativeJSONInsertWithPreimage(tx, err, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 }

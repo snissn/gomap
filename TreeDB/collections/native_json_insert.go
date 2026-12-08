@@ -2,6 +2,7 @@ package collections
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -53,12 +54,12 @@ func (m *NativeJSONManager) InsertBatch(name string, ids, documents [][]byte) er
 }
 
 func (m *NativeJSONManager) insertPrepared(name string, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) (bool, bool, error) {
-	return m.insertPreparedTrusted(name, ids, documents, stats, ordinaryOnly, projection, projected, journal, false)
+	return m.insertPreparedTrusted(name, 0, ids, documents, stats, ordinaryOnly, projection, projected, journal, false)
 }
 
-func (m *NativeJSONManager) insertPreparedTrusted(name string, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool) (bool, bool, error) {
+func (m *NativeJSONManager) insertPreparedTrusted(name string, expectedIncarnation uint64, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool) (bool, bool, error) {
 	tx, err := m.beginPreparedPooled(name)
-	return finishNativeJSONInsertWithPreimage(tx, err, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 }
 
 func finishNativeJSONInsert(tx *NativeJSONTxn, err error, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal) (recordStats, retry bool, resultErr error) {
@@ -66,10 +67,10 @@ func finishNativeJSONInsert(tx *NativeJSONTxn, err error, ids, documents [][]byt
 }
 
 func finishNativeJSONInsertWithJournal(tx *NativeJSONTxn, err error, ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal) (recordStats, retry bool, resultErr error) {
-	return finishNativeJSONInsertWithPreimage(tx, err, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, false)
+	return finishNativeJSONInsertWithPreimage(tx, err, 0, ids, documents, nil, 0, stats, ordinaryOnly, projection, projected, journal, false)
 }
 
-func finishNativeJSONInsertWithPreimage(tx *NativeJSONTxn, err error, ids, documents [][]byte, pre *nativeBulkInsertPreimage, preElapsed time.Duration, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool) (recordStats, retry bool, resultErr error) {
+func finishNativeJSONInsertWithPreimage(tx *NativeJSONTxn, err error, expectedIncarnation uint64, ids, documents [][]byte, pre *nativeBulkInsertPreimage, preElapsed time.Duration, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, trustedBSON bool) (recordStats, retry bool, resultErr error) {
 	var previous *nativeInsertProjectedRefusal
 	if projected != nil {
 		previous, *projected = *projected, nil
@@ -88,6 +89,9 @@ func finishNativeJSONInsertWithPreimage(tx *NativeJSONTxn, err error, ids, docum
 		}
 	}()
 	binding := &tx.bindings[0]
+	if expectedIncarnation != 0 && binding.incarnation != expectedIncarnation {
+		return false, false, fmt.Errorf("%w: collection %q was replaced", ErrCollectionNotFound, binding.name)
+	}
 	if previous != nil && (previous.pressure.Collection != binding.incarnation || previous.schema.Value() != binding.probe.collection.schema) {
 		return false, false, backenddb.ErrConcurrentModification
 	}
