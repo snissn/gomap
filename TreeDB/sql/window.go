@@ -1302,8 +1302,7 @@ func evalRangeFrameBound(
 		if ov.IsNullOrMissing() {
 			return 0, fmt.Errorf("%w: frame %s offset must not be null", ErrSyntax, which)
 		}
-		var ivYears, ivMonths int
-		var ivMillis int64
+		var iv windowInterval
 		switch ov.Kind {
 		case query.KindInt64:
 			if ov.I64 < 0 {
@@ -1320,7 +1319,7 @@ func evalRangeFrameBound(
 			}
 		case query.KindString:
 			var neg, ok bool
-			ivYears, ivMonths, ivMillis, neg, ok = parseWindowInterval(ov.AsString())
+			iv, neg, ok = parseWindowInterval(ov.AsString())
 			if !ok {
 				return 0, fmt.Errorf("%w: unsupported RANGE offset %q", ErrUnsupportedSQL, ov.AsString())
 			}
@@ -1346,13 +1345,7 @@ func evalRangeFrameBound(
 		// Handle RFC3339/SQL timestamp strings with interval offsets using the
 		// same chronological ordering that sorted part.
 		if partTS != nil && curVal.Kind == query.KindString && ov.Kind == query.KindString {
-			curT := partTS[part[pos]]
-			var targetT time.Time
-			if add {
-				targetT = addClampedMonths(curT, ivYears, ivMonths).Add(time.Duration(ivMillis) * time.Millisecond)
-			} else {
-				targetT = addClampedMonths(curT, -ivYears, -ivMonths).Add(-time.Duration(ivMillis) * time.Millisecond)
-			}
+			targetT := addWindowIntervalToTime(partTS[part[pos]], iv, add)
 			span := nonNullEnd - nonNullStart
 			idx := sort.Search(span, func(j int) bool {
 				c := partTS[part[nonNullStart+j]].Compare(targetT)
@@ -1367,7 +1360,7 @@ func evalRangeFrameBound(
 			return nonNullStart + idx, nil
 		}
 
-		targetVal, infDir, err := addSubRangeOffset(curVal, ov, add, ivYears, ivMonths, ivMillis)
+		targetVal, infDir, err := addSubRangeOffset(curVal, ov, add, iv)
 		if err != nil {
 			return 0, err
 		}
@@ -1405,25 +1398,11 @@ func evalRangeFrameBound(
 	}
 }
 
-func addSubRangeOffset(curVal, ov query.Value, add bool, ivYears, ivMonths int, ivMillis int64) (query.Value, int, error) {
+func addSubRangeOffset(curVal, ov query.Value, add bool, iv windowInterval) (query.Value, int, error) {
 	if curVal.Kind == query.KindDateTime && ov.Kind == query.KindString {
-		if ivYears == 0 && ivMonths == 0 {
-			if add {
-				if curVal.I64 > math.MaxInt64-ivMillis {
-					return query.Value{}, 1, nil
-				}
-				return query.DateTimeValue(curVal.I64 + ivMillis), 0, nil
-			}
-			if curVal.I64 < math.MinInt64+ivMillis {
-				return query.Value{}, -1, nil
-			}
-			return query.DateTimeValue(curVal.I64 - ivMillis), 0, nil
-		}
 		t := time.UnixMilli(curVal.I64).UTC()
-		if add {
-			return query.DateTimeValue(addClampedMonths(t, ivYears, ivMonths).UnixMilli() + ivMillis), 0, nil
-		}
-		return query.DateTimeValue(addClampedMonths(t, -ivYears, -ivMonths).UnixMilli() - ivMillis), 0, nil
+		resT := addWindowIntervalToTime(t, iv, add)
+		return query.DateTimeValue(resT.UnixMilli()), 0, nil
 	}
 	if curVal.Kind == query.KindInt64 && ov.Kind == query.KindInt64 {
 		if add {
@@ -1493,19 +1472,36 @@ func addSubRangeOffset(curVal, ov query.Value, add bool, ivYears, ivMonths int, 
 	return query.Value{}, 0, fmt.Errorf("%w: RANGE with offset PRECEDING/FOLLOWING is not supported for column type %s and offset type %s", ErrUnsupportedSQL, curVal.Kind.String(), ov.Kind.String())
 }
 
+type windowInterval struct {
+	years  int
+	months int
+	days   int64
+	micros int64 // normalized to (-86400e6, +86400e6) so time.Duration never overflows
+}
+
+const windowMicrosPerDay int64 = 86400 * 1_000_000
+
 // parseWindowInterval parses PostgreSQL-style interval strings (e.g. "1 day",
-// "2 hours 30 minutes", "01:30:00") into calendar years/months and milliseconds.
-func parseWindowInterval(s string) (years, months int, millis int64, neg bool, ok bool) {
+// "2 hours 30 minutes", "1 microsecond", "01:30:00") into calendar years/months,
+// whole days, and sub-day microseconds.
+func parseWindowInterval(s string) (iv windowInterval, neg bool, ok bool) {
 	fields := strings.Fields(strings.TrimSpace(s))
 	if len(fields) == 0 {
-		return 0, 0, 0, false, false
+		return windowInterval{}, false, false
 	}
-	var totalYears, totalMonths int
-	var totalMillis int64
+	addMicros := func(us float64) {
+		wholeDays := math.Trunc(us / float64(windowMicrosPerDay))
+		iv.days += int64(wholeDays)
+		iv.micros += int64(math.Round(us - wholeDays*float64(windowMicrosPerDay)))
+		if iv.micros >= windowMicrosPerDay || iv.micros <= -windowMicrosPerDay {
+			iv.days += iv.micros / windowMicrosPerDay
+			iv.micros %= windowMicrosPerDay
+		}
+	}
 	for i := 0; i < len(fields); {
 		tok := fields[i]
 		if strings.Contains(tok, ":") {
-			sign := int64(1)
+			sign := float64(1)
 			raw := tok
 			if strings.HasPrefix(raw, "-") {
 				sign = -1
@@ -1515,28 +1511,28 @@ func parseWindowInterval(s string) (years, months int, millis int64, neg bool, o
 			}
 			parts := strings.Split(raw, ":")
 			if len(parts) < 2 || len(parts) > 3 {
-				return 0, 0, 0, false, false
+				return windowInterval{}, false, false
 			}
 			h, err1 := strconv.ParseInt(parts[0], 10, 64)
 			m, err2 := strconv.ParseInt(parts[1], 10, 64)
 			if err1 != nil || err2 != nil || h < 0 || m < 0 {
-				return 0, 0, 0, false, false
+				return windowInterval{}, false, false
 			}
-			var secMs int64
+			var secF float64
 			if len(parts) == 3 {
-				secF, err3 := strconv.ParseFloat(parts[2], 64)
+				var err3 error
+				secF, err3 = strconv.ParseFloat(parts[2], 64)
 				if err3 != nil || secF < 0 || math.IsNaN(secF) || math.IsInf(secF, 0) {
-					return 0, 0, 0, false, false
+					return windowInterval{}, false, false
 				}
-				secMs = int64(math.Round(secF * 1000))
 			}
-			totalMillis += sign * ((h*3600+m*60)*1000 + secMs)
+			addMicros(sign * (float64(h*3600+m*60) + secF) * 1e6)
 			i++
 			continue
 		}
 		num, err := strconv.ParseFloat(tok, 64)
 		if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
-			return 0, 0, 0, false, false
+			return windowInterval{}, false, false
 		}
 		if i+1 >= len(fields) {
 			// Bare "0" is a valid zero interval.
@@ -1544,43 +1540,74 @@ func parseWindowInterval(s string) (years, months int, millis int64, neg bool, o
 				i++
 				continue
 			}
-			return 0, 0, 0, false, false
+			return windowInterval{}, false, false
 		}
 		unit := strings.ToLower(strings.TrimRight(fields[i+1], ","))
 		switch unit {
 		case "y", "yr", "yrs", "year", "years":
 			if num != math.Trunc(num) {
-				return 0, 0, 0, false, false
+				return windowInterval{}, false, false
 			}
-			totalYears += int(num)
+			iv.years += int(num)
 		case "mon", "mons", "month", "months":
 			if num != math.Trunc(num) {
-				return 0, 0, 0, false, false
+				return windowInterval{}, false, false
 			}
-			totalMonths += int(num)
+			iv.months += int(num)
 		case "w", "week", "weeks":
-			totalMillis += int64(math.Round(num * 7 * 24 * 3600 * 1000))
+			daysF := num * 7
+			whole := math.Trunc(daysF)
+			iv.days += int64(whole)
+			addMicros((daysF - whole) * float64(windowMicrosPerDay))
 		case "d", "day", "days":
-			totalMillis += int64(math.Round(num * 24 * 3600 * 1000))
+			whole := math.Trunc(num)
+			iv.days += int64(whole)
+			addMicros((num - whole) * float64(windowMicrosPerDay))
 		case "h", "hr", "hrs", "hour", "hours":
-			totalMillis += int64(math.Round(num * 3600 * 1000))
+			addMicros(num * 3600 * 1e6)
 		case "m", "min", "mins", "minute", "minutes":
-			totalMillis += int64(math.Round(num * 60 * 1000))
+			addMicros(num * 60 * 1e6)
 		case "s", "sec", "secs", "second", "seconds":
-			totalMillis += int64(math.Round(num * 1000))
+			addMicros(num * 1e6)
 		case "ms", "msec", "msecs", "millisecond", "milliseconds":
-			totalMillis += int64(math.Round(num))
+			addMicros(num * 1e3)
 		case "us", "usec", "usecs", "microsecond", "microseconds":
-			totalMillis += int64(math.Round(num / 1000))
+			addMicros(num)
 		default:
-			return 0, 0, 0, false, false
+			return windowInterval{}, false, false
 		}
 		i += 2
 	}
-	if totalYears < 0 || totalMonths < 0 || totalMillis < 0 {
-		return totalYears, totalMonths, totalMillis, true, true
+	if iv.years < 0 || iv.months < 0 || iv.days < 0 || iv.micros < 0 {
+		return iv, true, true
 	}
-	return totalYears, totalMonths, totalMillis, false, true
+	return iv, false, true
+}
+
+func addWindowIntervalToTime(t time.Time, iv windowInterval, add bool) time.Time {
+	sign := int64(1)
+	if !add {
+		sign = -1
+	}
+	out := addClampedMonths(t, int(sign)*iv.years, int(sign)*iv.months)
+	if iv.days != 0 {
+		remDays := sign * iv.days
+		for remDays > math.MaxInt32 {
+			out = out.AddDate(0, 0, math.MaxInt32)
+			remDays -= math.MaxInt32
+		}
+		for remDays < math.MinInt32 {
+			out = out.AddDate(0, 0, math.MinInt32)
+			remDays -= math.MinInt32
+		}
+		if remDays != 0 {
+			out = out.AddDate(0, 0, int(remDays))
+		}
+	}
+	if iv.micros != 0 {
+		out = out.Add(time.Duration(sign*iv.micros) * time.Microsecond)
+	}
+	return out
 }
 
 func parseWindowTimestamp(s string) (time.Time, bool) {

@@ -273,6 +273,70 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 			t.Fatalf("month row %d: got %d, want %d", i, gotMonth[i], wantMonth[i])
 		}
 	}
+
+	// Microsecond precision in interval offsets.
+	winFrameExec(t, db, `CREATE TABLE wf_ts_us (id INT PRIMARY KEY, ts TIMESTAMP, v INT)`)
+	winFrameExec(t, db, `INSERT INTO wf_ts_us (id, ts, v) VALUES (1, ?, 10)`, t0)
+	winFrameExec(t, db, `INSERT INTO wf_ts_us (id, ts, v) VALUES (2, ?, 20)`, t0.Add(1*time.Microsecond))
+	winFrameExec(t, db, `INSERT INTO wf_ts_us (id, ts, v) VALUES (3, ?, 30)`, t0.Add(3*time.Microsecond))
+
+	usRows, err := db.Query(`
+		SELECT id, SUM(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 microsecond' PRECEDING AND CURRENT ROW)
+		FROM wf_ts_us ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query microsecond range: %v", err)
+	}
+	defer func() { _ = usRows.Close() }()
+	wantUS := []int64{10, 30, 30}
+	var gotUS []int64
+	for usRows.Next() {
+		var id, s int64
+		if err := usRows.Scan(&id, &s); err != nil {
+			t.Fatalf("scan us: %v", err)
+		}
+		gotUS = append(gotUS, s)
+	}
+	if len(gotUS) != len(wantUS) {
+		t.Fatalf("us rows: got %v, want %v", gotUS, wantUS)
+	}
+	for i := range wantUS {
+		if gotUS[i] != wantUS[i] {
+			t.Fatalf("us row %d: got %d, want %d", i, gotUS[i], wantUS[i])
+		}
+	}
+
+	// Large day offset (> 292 years) must not overflow time.Duration.
+	winFrameExec(t, db, `CREATE TABLE wf_ts_bigdays (id INT PRIMARY KEY, ts TIMESTAMP, v INT)`)
+	winFrameExec(t, db, `INSERT INTO wf_ts_bigdays (id, ts, v) VALUES (1, ?, 10)`, time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC))
+	winFrameExec(t, db, `INSERT INTO wf_ts_bigdays (id, ts, v) VALUES (2, ?, 20)`, time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC))
+	winFrameExec(t, db, `INSERT INTO wf_ts_bigdays (id, ts, v) VALUES (3, ?, 30)`, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	bigRows, err := db.Query(`
+		SELECT id, SUM(v) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '110000 days' PRECEDING AND CURRENT ROW)
+		FROM wf_ts_bigdays ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query big days range: %v", err)
+	}
+	defer func() { _ = bigRows.Close() }()
+	wantBig := []int64{10, 30, 50}
+	var gotBig []int64
+	for bigRows.Next() {
+		var id, s int64
+		if err := bigRows.Scan(&id, &s); err != nil {
+			t.Fatalf("scan bigdays: %v", err)
+		}
+		gotBig = append(gotBig, s)
+	}
+	if len(gotBig) != len(wantBig) {
+		t.Fatalf("bigdays rows: got %v, want %v", gotBig, wantBig)
+	}
+	for i := range wantBig {
+		if gotBig[i] != wantBig[i] {
+			t.Fatalf("bigdays row %d: got %d, want %d", i, gotBig[i], wantBig[i])
+		}
+	}
 }
 
 func TestWindowFramesW6_GroupsMode(t *testing.T) {
