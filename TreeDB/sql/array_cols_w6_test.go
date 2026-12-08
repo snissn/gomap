@@ -400,6 +400,16 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("expected error attaching TEXT[] child to INT[] partitioned parent")
 	}
 
+	// CREATE TABLE ... (LIKE ...) preserves array element types.
+	arrayColsExec(t, db, `CREATE TABLE arr_like_copy (LIKE arr_copy) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_like_copy (id, nums, tags) VALUES (1, '{5,6}', '{"p","q"}')`)
+	if got := arrayColsQueryString(t, db, `SELECT nums FROM arr_like_copy WHERE id = 1`); got != "{5,6}" {
+		t.Fatalf("CREATE TABLE LIKE array col = %q, want {5,6}", got)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_like_copy (id, nums, tags) VALUES (2, '{not_int}', '{}')`); err == nil {
+		t.Fatalf("expected error inserting invalid INT[] literal into CREATE TABLE LIKE copy")
+	}
+
 	t.Run("check_and_on_conflict", func(t *testing.T) {
 		txDB, _, txCleanup := arrayColsOpenNativeTxDB(t)
 		defer txCleanup()

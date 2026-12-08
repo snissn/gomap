@@ -1581,6 +1581,9 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 			if err != nil {
 				return nil, err
 			}
+			if rc.ArrayElementType != "" {
+				typeName = rc.ArrayElementType + "[]"
+			}
 			cols = append(cols, ColumnDef{
 				Name:          rc.Name,
 				TypeName:      typeName,
