@@ -77,7 +77,7 @@ func TestGrantRevokeW5_ParseErrors(t *testing.T) {
 }
 
 func TestGrantRevokeW5_Exec(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
