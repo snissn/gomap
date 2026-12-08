@@ -506,4 +506,38 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 	if estCount != 3 {
 		t.Fatalf("ledger.EstimatedDocumentCount=%d want 3", estCount)
 	}
+
+	// 7. CountDocuments (aggregate $match+$group) and $limit: 1 aggregate on
+	// shard-2 must also use bounded planning / covering counts when
+	// MaxFindScanDocuments (2) < total docs (3).
+	cntDocs, err := ledger.CountDocuments(ctx, bson.D{})
+	if err != nil {
+		t.Fatalf("ledger.CountDocuments with MaxFindScanDocuments=2 on 3 docs: %v", err)
+	}
+	if cntDocs != 3 {
+		t.Fatalf("ledger.CountDocuments=%d want 3", cntDocs)
+	}
+	limAggCur, err := ledger.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$limit", Value: int32(1)}},
+	})
+	if err != nil {
+		t.Fatalf("ledger.Aggregate($limit=1) with MaxFindScanDocuments=2 on 3 docs: %v", err)
+	}
+	var limAggDocs []bson.M
+	if err := limAggCur.All(ctx, &limAggDocs); err != nil {
+		t.Fatalf("limAggCur.All: %v", err)
+	}
+	if len(limAggDocs) != 1 {
+		t.Fatalf("expected 1 doc from $limit=1 aggregate, got %d", len(limAggDocs))
+	}
+
+	// 8. Unsupported writeConcern (e.g. w: 2) on routed insert/update must be rejected.
+	wcErr := db.RunCommand(ctx, bson.D{
+		{Key: "insert", Value: "ledger"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "wc-bad"}}}},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(2)}}},
+	}).Err()
+	if wcErr == nil {
+		t.Fatalf("expected unsupported writeConcern w:2 on routed insert to be rejected, got nil")
+	}
 }

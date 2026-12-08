@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -45,19 +46,13 @@ func (s *Server) clusterRoutedCRUDProvider() (ClusterMultiShardTxnProvider, bool
 	return provider, ok
 }
 
-// rejectRoutedRetryableOrTxnWrite rejects stray transaction markers and
-// non-transactional retryable writes (txnNumber without transaction markers) on
-// the routed CRUD path, matching cluster_submitter.go so replayed mutations
-// cannot double-apply without durable retryable-write deduplication.
-func rejectRoutedRetryableOrTxnWrite(command wire.Document, commandName string) (wire.Document, bool, error) {
-	raw := bson.Raw(command)
-	if !raw.Lookup("startTransaction").IsZero() || !raw.Lookup("autocommit").IsZero() || !raw.Lookup("txnNumber").IsZero() {
-		doc, err := commandError(
-			commandCodeBadValue,
-			"BadValue",
-			fmt.Sprintf("Mongo gateway %s does not support transactions or retryable writes", commandName),
-		)
-		return doc, true, err
+// validateRoutedClusterWriteCommand validates writeConcern and rejects stray
+// transaction markers or non-transactional retryable writes (txnNumber) on the
+// routed CRUD path, matching cluster_submitter.go.
+func validateRoutedClusterWriteCommand(command wire.Document, commandName string) (wire.Document, bool, error) {
+	if _, err := parseClusterWriteConcern(command, commandName); err != nil {
+		doc, cmdErr := commandError(commandCodeBadValue, "BadValue", err.Error())
+		return doc, true, cmdErr
 	}
 	return nil, false, nil
 }
@@ -486,6 +481,82 @@ func (s *Server) clusterRoutedAggregateResponse(ctx context.Context, provider Cl
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 
+	if opener, ok := provider.(clusterShardCollectionOpener); ok {
+		col, err := opener.openRoutedShardCollection(ctx, groupID, colName)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return marshalCursorResponse(db, collection, bson.A{})
+		}
+		if err != nil {
+			return mongoClusterMutationCommandError(err)
+		}
+		plan := findPlan{}
+		consumed := 0
+		if len(stages) > 0 && stages[0].name == "$match" {
+			plan = stages[0].plan
+			consumed++
+		}
+		if len(stages) > consumed && stages[consumed].name == "$sort" {
+			plan.sort = stages[consumed].plan.sort
+			consumed++
+		}
+		if len(stages) > consumed && stages[consumed].name == "$skip" && stages[consumed].amount <= math.MaxInt32 {
+			plan.skip = int32(stages[consumed].amount)
+			consumed++
+		}
+		if len(stages) > consumed && stages[consumed].name == "$limit" && stages[consumed].amount <= math.MaxInt32 {
+			plan.limit = int32(stages[consumed].amount)
+			consumed++
+		}
+		plan = finalizeFindPlan(plan)
+		remStages := stages[consumed:]
+		if len(remStages) == 1 && (remStages[0].name == "$count" || remStages[0].name == "$group") && plan.sort.field == "" && len(plan.sort.terms) == 0 {
+			if n, handled, err := tryCoveringCount(ctx, col, plan.predicates, plan.orBranches, plan.norBranches, int(plan.skip), int(plan.limit), s.maxFindScanDocuments()); err != nil {
+				return readCommandError(ctx, err)
+			} else if handled {
+				var countDocs []wire.Document
+				if n > 0 {
+					var row bson.D
+					if remStages[0].name == "$group" {
+						row = bson.D{{Key: "_id", Value: int32(1)}, {Key: remStages[0].countField, Value: n}}
+					} else {
+						row = bson.D{{Key: remStages[0].countField, Value: n}}
+					}
+					docBytes, marshalErr := marshalDocument(row)
+					if marshalErr != nil {
+						return commandError(commandCodeBadValue, "BadValue", marshalErr.Error())
+					}
+					countDocs = []wire.Document{docBytes}
+				}
+				ns := db + "." + collection
+				cursorID, firstBatch, cursorErr := s.openCursor(ns, countDocs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
+				if cursorErr != nil {
+					return commandError(commandCodeBadValue, "BadValue", cursorErr.Error())
+				}
+				return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+			}
+		}
+		result, err := s.executeFindContext(ctx, col, plan)
+		if err != nil {
+			return readCommandError(ctx, err)
+		}
+		if ctx.Err() != nil {
+			return readCommandError(ctx, ctx.Err())
+		}
+		resultDocs, err := executeAggregateStages(ctx, result.docs, remStages)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if ctx.Err() != nil {
+			return readCommandError(ctx, ctx.Err())
+		}
+		ns := db + "." + collection
+		cursorID, firstBatch, err := s.openCursor(ns, resultDocs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+	}
+
 	var rows []multiShardOverlayDoc
 	exactHandled := false
 	if len(stages) > 0 && stages[0].name == "$match" {
@@ -544,7 +615,7 @@ func (s *Server) clusterRoutedInsertResponse(ctx context.Context, provider Clust
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if doc, rejected, err := rejectRoutedRetryableOrTxnWrite(command, "insert"); rejected {
+	if doc, rejected, err := validateRoutedClusterWriteCommand(command, "insert"); rejected {
 		return doc, err
 	}
 	collection, err := commandString(command, "insert")
@@ -645,7 +716,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if doc, rejected, err := rejectRoutedRetryableOrTxnWrite(command, "update"); rejected {
+	if doc, rejected, err := validateRoutedClusterWriteCommand(command, "update"); rejected {
 		return doc, err
 	}
 	collection, err := commandString(command, "update")
@@ -897,7 +968,7 @@ func (s *Server) clusterRoutedDeleteResponse(ctx context.Context, provider Clust
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if doc, rejected, err := rejectRoutedRetryableOrTxnWrite(command, "delete"); rejected {
+	if doc, rejected, err := validateRoutedClusterWriteCommand(command, "delete"); rejected {
 		return doc, err
 	}
 	collection, err := commandString(command, "delete")
