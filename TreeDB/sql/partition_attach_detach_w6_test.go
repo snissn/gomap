@@ -32,10 +32,10 @@ func w6PartAlterWantSQLState(t *testing.T, err error, wantCode, wantSubstr strin
 	if err == nil {
 		t.Fatalf("expected error (SQLSTATE %s, %q), got nil", wantCode, wantSubstr)
 	}
-	var sse *tdbsql.SQLStateError
+	var sse interface{ SQLState() string }
 	if wantCode != "" {
 		if !errors.As(err, &sse) {
-			t.Fatalf("expected SQLStateError %s, got %T: %v", wantCode, err, err)
+			t.Fatalf("expected SQLState %s, got %T: %v", wantCode, err, err)
 		}
 		if sse.SQLState() != wantCode {
 			t.Fatalf("SQLSTATE = %q, want %q (err=%v)", sse.SQLState(), wantCode, err)
