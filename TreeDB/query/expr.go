@@ -322,6 +322,10 @@ const (
 	fnQuoteLiteral
 	fnQuoteNullable
 	fnQuoteIdent
+	fnDateBin
+	fnPgSizeBytes
+	fnArrayFill
+	fnRegexpSubstr
 	fnFromUnixTimestamp64Micro
 	fnToUnixTimestamp
 	fnToHour
@@ -338,25 +342,17 @@ const (
 	dateUnitDay
 	dateUnitMonth
 	dateUnitYear
+	dateUnitMicrosecond
+	dateUnitMillisecond
+	dateUnitWeek
+	dateUnitQuarter
+	dateUnitDecade
+	dateUnitCentury
+	dateUnitMillennium
 )
 
 func parseDateTruncUnit(raw string) (dateTruncUnit, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "second":
-		return dateUnitSecond, true
-	case "minute":
-		return dateUnitMinute, true
-	case "hour":
-		return dateUnitHour, true
-	case "day":
-		return dateUnitDay, true
-	case "month":
-		return dateUnitMonth, true
-	case "year":
-		return dateUnitYear, true
-	default:
-		return dateUnitDynamic, false
-	}
+	return parseDateTruncUnitW6(strings.ToLower(strings.TrimSpace(raw)))
 }
 
 type extractFieldKind uint8
@@ -372,31 +368,23 @@ const (
 	extractFieldDOW
 	extractFieldDOY
 	extractFieldEpoch
+	extractFieldJulian
+	extractFieldMillennium
+	extractFieldCentury
+	extractFieldDecade
+	extractFieldISOYear
+	extractFieldISODOW
+	extractFieldQuarter
+	extractFieldWeek
+	extractFieldMilliseconds
+	extractFieldMicroseconds
+	extractFieldTimezone
+	extractFieldTimezoneHour
+	extractFieldTimezoneMinute
 )
 
 func parseExtractField(raw string) (extractFieldKind, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "year":
-		return extractFieldYear, true
-	case "month":
-		return extractFieldMonth, true
-	case "day":
-		return extractFieldDay, true
-	case "hour":
-		return extractFieldHour, true
-	case "minute":
-		return extractFieldMinute, true
-	case "second":
-		return extractFieldSecond, true
-	case "dow":
-		return extractFieldDOW, true
-	case "doy":
-		return extractFieldDOY, true
-	case "epoch":
-		return extractFieldEpoch, true
-	default:
-		return extractFieldDynamic, false
-	}
+	return parseExtractFieldW6(strings.ToLower(strings.TrimSpace(raw)))
 }
 
 func lookupFuncID(name string) (funcID, bool) {
@@ -607,6 +595,14 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnQuoteNullable, true
 	case "QUOTE_IDENT":
 		return fnQuoteIdent, true
+	case "DATE_BIN":
+		return fnDateBin, true
+	case "PG_SIZE_BYTES":
+		return fnPgSizeBytes, true
+	case "ARRAY_FILL":
+		return fnArrayFill, true
+	case "REGEXP_SUBSTR":
+		return fnRegexpSubstr, true
 	case "FROMUNIXTIMESTAMP64MICRO", "FROM_UNIX_TIMESTAMP64_MICRO":
 		return fnFromUnixTimestamp64Micro, true
 	case "TOUNIXTIMESTAMP", "TO_UNIX_TIMESTAMP":
@@ -2735,7 +2731,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert,
 		fnJsonbPathExists, fnJsonbPathMatch, fnJsonbPathQuery, fnJsonbPathQueryFirst, fnJsonbPathQueryArray,
 		fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe, fnBoolContext,
-		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent:
+		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent,
+		fnDateBin, fnPgSizeBytes, fnArrayFill, fnRegexpSubstr:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 
 	case fnFromUnixTimestamp64Micro:
@@ -5993,7 +5990,7 @@ func (ce *CompiledExpr) evalDateTrunc(tuple []Value, meta RowMeta, arena *ByteAr
 		return NullValue(), nil
 	}
 
-	if tv.Kind == KindString || tv.Kind == KindBytes {
+	if unit <= dateUnitYear && (tv.Kind == KindString || tv.Kind == KindBytes) {
 		b := tv.Bytes
 		if _, _, _, _, _, _, sep, ok := parseASCIIDateTimePrefix(b); ok {
 			if unit == dateUnitSecond && len(b) == 19 {
@@ -6053,9 +6050,12 @@ func (ce *CompiledExpr) evalDateTrunc(tuple []Value, meta RowMeta, arena *ByteAr
 		}
 	}
 
-	t, ok := parseTimestampValue(tv)
+	t, ok := parseTimestampValueW6(tv)
 	if !ok {
 		return NullValue(), nil
+	}
+	if unit > dateUnitYear {
+		return evalDateTruncExtendedW6(unit, t, arena)
 	}
 	var trunc time.Time
 	switch unit {
@@ -6105,7 +6105,7 @@ func extractFromTime(field extractFieldKind, t time.Time) Value {
 	case extractFieldEpoch:
 		return Int64Value(t.Unix())
 	default:
-		return NullValue()
+		return extractFromTimeW6(field, t)
 	}
 }
 
@@ -6189,7 +6189,7 @@ func (ce *CompiledExpr) evalExtract(tuple []Value, meta RowMeta, arena *ByteAren
 		}
 	}
 
-	t, ok := parseTimestampValue(tv)
+	t, ok := parseTimestampValueW6(tv)
 	if !ok {
 		return NullValue(), nil
 	}
