@@ -416,3 +416,90 @@ func TestIngestFiles_RowColBytesDecodesBase64JSON(t *testing.T) {
 	checkBytes(1, []byte("hi"))
 	checkBytes(2, []byte{0xff, 0xff})
 }
+
+func TestIngestFiles_TemplateV1WithRLS(t *testing.T) {
+	dataDir := t.TempDir()
+	jsonPath := filepath.Join(dataDir, "rls_docs.ndjson")
+	content := strings.Join([]string{
+		`{"_id":"d1","tenant_id":"acme","msg":"first"}`,
+		`{"_id":"d2","tenant_id":"acme","msg":"second"}`,
+	}, "\n") + "\n"
+	ingestFilesWritePlain(t, jsonPath, content)
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "rls_template_v1", CollectionOptions{
+		DocumentFormat: DocumentFormatTemplateV1,
+	})
+	mgr.SetCollectionRLSPolicy("rls_template_v1", RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+	})
+
+	ctx := WithPrincipal(context.Background(), Principal{TenantID: "acme"})
+	res, err := col.IngestFiles(ctx, []string{jsonPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatNDJSON,
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(TemplateV1 + RLS): %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+
+	// Verify both records are readable under the matching tenant principal.
+	for _, id := range []string{"d1", "d2"} {
+		if _, err := col.GetContext(ctx, []byte(id)); err != nil {
+			t.Fatalf("GetContext(%q): %v", id, err)
+		}
+	}
+}
+
+func TestIngestFiles_RowColFloat32VectorJSONAndTSV(t *testing.T) {
+	dataDir := t.TempDir()
+	jsonPath := filepath.Join(dataDir, "vecs.ndjson")
+	tsvPath := filepath.Join(dataDir, "vecs.tsv")
+	ingestFilesWritePlain(t, jsonPath, `{"id":1,"emb":[0.1,0.2,0.3]}`+"\n")
+	ingestFilesWritePlain(t, tsvPath, "2\t[0.4,0.5,0.6]\n")
+
+	mgr := ingestFilesOpenTestManager(t)
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "emb", Type: RowColFloat32Vector},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	col := ingestFilesCreateCollection(t, mgr, "vec_rows", opts)
+
+	res, err := col.IngestFiles(context.Background(), []string{jsonPath, tsvPath}, IngestFilesOptions{
+		Workers: 2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(RowColFloat32Vector): %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+
+	checkVec := func(id int64, want []float32) {
+		t.Helper()
+		pkBytes, err := EncodeRowPrimaryKeyID(schema.Columns[0], RowInt64(id))
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(%d): %v", id, err)
+		}
+		row, found, err := col.GetRow(pkBytes, nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(%d): found=%v err=%v", id, found, err)
+		}
+		if !reflect.DeepEqual(row[1].Float32Vector, want) {
+			t.Fatalf("doc %d emb = %v, want %v", id, row[1].Float32Vector, want)
+		}
+	}
+	checkVec(1, []float32{0.1, 0.2, 0.3})
+	checkVec(2, []float32{0.4, 0.5, 0.6})
+}

@@ -633,11 +633,26 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	w.batchBytes = 0
 
 	if w.docFormat == DocumentFormatTemplateV1 {
-		enc := &TemplateV1Encoder{}
+		rlsEnabled := w.col.RLSEnabled()
+		var enc *TemplateV1Encoder
+		if !rlsEnabled {
+			enc = &TemplateV1Encoder{}
+		}
 		encodedDocs := make([][]byte, 0, len(docs))
 		validIDs := make([][]byte, 0, len(ids))
 		for i, rawJSON := range docs {
-			encoded, err := enc.EncodeDocumentJSON(rawJSON)
+			var (
+				encoded []byte
+				err     error
+			)
+			if rlsEnabled {
+				// Use self-contained TD1I encoding when RLS is enabled so
+				// materializeRLSDoc can inspect each record independently
+				// without bare TD1H template references.
+				encoded, err = EncodeTemplateV1DocumentJSON(rawJSON)
+			} else {
+				encoded, err = enc.EncodeDocumentJSON(rawJSON)
+			}
 			if err != nil {
 				if w.opts.OnError == IngestFilesOnErrorIgnore {
 					w.rowsSkipped.Add(1)
@@ -1368,6 +1383,8 @@ func decodeIngestTextCell(raw []byte, sc RowColumnDef) (RowValue, error) {
 		cp := make([]byte, len(raw))
 		copy(cp, raw)
 		return RowJSON(cp), nil
+	case RowColFloat32Vector:
+		return decodeIngestFloat32Vector(raw, sc.Name)
 	default:
 		return RowValue{}, fmt.Errorf("column %q unsupported TSV column type %s", sc.Name, sc.Type)
 	}
@@ -1458,9 +1475,40 @@ func decodeIngestJSONCell(raw []byte, dt jsonparser.ValueType, sc RowColumnDef) 
 		cp := make([]byte, len(raw))
 		copy(cp, raw)
 		return RowJSON(cp), nil
+	case RowColFloat32Vector:
+		if dt != jsonparser.Array {
+			return RowValue{}, fmt.Errorf("column %q expects JSON array for float32_vector", sc.Name)
+		}
+		return decodeIngestFloat32Vector(raw, sc.Name)
 	default:
 		return RowValue{}, fmt.Errorf("column %q unsupported JSON column type %s", sc.Name, sc.Type)
 	}
+}
+
+func decodeIngestFloat32Vector(raw []byte, colName string) (RowValue, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return RowValue{}, fmt.Errorf("column %q invalid float32_vector %q (expected JSON array)", colName, string(raw))
+	}
+	var vals []float64
+	if err := json.Unmarshal(trimmed, &vals); err != nil {
+		return RowValue{}, fmt.Errorf("column %q invalid float32_vector: %w", colName, err)
+	}
+	if len(vals) == 0 {
+		return RowValue{}, fmt.Errorf("column %q float32_vector cannot be empty", colName)
+	}
+	vec := make([]float32, len(vals))
+	for i, f := range vals {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return RowValue{}, fmt.Errorf("column %q float32_vector element %d must be finite", colName, i)
+		}
+		f32 := float32(f)
+		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
+			return RowValue{}, fmt.Errorf("column %q float32_vector element %d overflows float32", colName, i)
+		}
+		vec[i] = f32
+	}
+	return RowFloat32Vector(vec), nil
 }
 
 func parseIngestBool(s string) (bool, bool) {
