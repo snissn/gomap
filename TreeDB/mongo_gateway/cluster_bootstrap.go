@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,24 +47,43 @@ type ClusterShardConfig struct {
 	Replicas []ClusterReplicaConfig `json:"replicas"`
 }
 
+// ClusterBootstrapUserConfig configures a SCRAM-SHA-256 user to upsert into
+// the cluster AuthCatalog before serving Mongo wire traffic.
+type ClusterBootstrapUserConfig struct {
+	Username string   `json:"username"`
+	Password string   `json:"password"`
+	Database string   `json:"database,omitempty"`
+	Roles    []string `json:"roles,omitempty"`
+}
+
 // ClusterBootstrapConfig configures an end-to-end multi-shard Raft TreeDB
 // cluster hosting Mongo wire, TDB1 nativewire, and HTTP health/metrics
 // endpoints backed by durable 2PC coordinator/participant WALs.
 type ClusterBootstrapConfig struct {
-	DataDir               string                                 `json:"data_dir"`
-	Profile               treedb.Profile                         `json:"profile,omitempty"`
-	MongoAddr             string                                 `json:"mongo_addr,omitempty"`
-	NativeAddr            string                                 `json:"native_addr,omitempty"`
-	MetricsAddr           string                                 `json:"metrics_addr,omitempty"`
-	InMemoryTransport     bool                                   `json:"in_memory_transport,omitempty"`
-	Shards                []ClusterShardConfig                   `json:"shards"`
-	Routes                map[string]string                      `json:"routes,omitempty"`
-	DatabaseGroups        map[string][]string                    `json:"database_groups,omitempty"`
-	ReaperInterval        time.Duration                          `json:"reaper_interval,omitempty"`
-	OrphanAbortAge        time.Duration                          `json:"orphan_abort_age,omitempty"`
-	DisableReaper         bool                                   `json:"disable_reaper,omitempty"`
-	LeaderElectionTimeout time.Duration                          `json:"leader_election_timeout,omitempty"`
-	OnReaperError         func(txnID, groupID string, err error) `json:"-"`
+	DataDir                            string                                 `json:"data_dir"`
+	Profile                            treedb.Profile                         `json:"profile,omitempty"`
+	MongoAddr                          string                                 `json:"mongo_addr,omitempty"`
+	NativeAddr                         string                                 `json:"native_addr,omitempty"`
+	MetricsAddr                        string                                 `json:"metrics_addr,omitempty"`
+	InMemoryTransport                  bool                                   `json:"in_memory_transport,omitempty"`
+	AllowEphemeralMultiReplicaRaftAddr bool                                   `json:"allow_ephemeral_multi_replica_raft_addr,omitempty"`
+	Shards                             []ClusterShardConfig                   `json:"shards"`
+	Routes                             map[string]string                      `json:"routes,omitempty"`
+	DatabaseGroups                     map[string][]string                    `json:"database_groups,omitempty"`
+	ReaperInterval                     time.Duration                          `json:"reaper_interval,omitempty"`
+	OrphanAbortAge                     time.Duration                          `json:"orphan_abort_age,omitempty"`
+	DisableReaper                      bool                                   `json:"disable_reaper,omitempty"`
+	LeaderElectionTimeout              time.Duration                          `json:"leader_election_timeout,omitempty"`
+	TLSCertFile                        string                                 `json:"tls_cert_file,omitempty"`
+	TLSKeyFile                         string                                 `json:"tls_key_file,omitempty"`
+	TLSCAFile                          string                                 `json:"tls_ca_file,omitempty"`
+	RequireClientCert                  bool                                   `json:"require_client_cert,omitempty"`
+	TLSMinVersion                      uint16                                 `json:"tls_min_version,omitempty"`
+	TLSHandshakeTimeout                time.Duration                          `json:"tls_handshake_timeout,omitempty"`
+	AllowInsecureRemote                bool                                   `json:"allow_insecure_remote,omitempty"`
+	AuthenticationEnabled              bool                                   `json:"authentication_enabled,omitempty"`
+	BootstrapUsers                     []ClusterBootstrapUserConfig           `json:"bootstrap_users,omitempty"`
+	OnReaperError                      func(txnID, groupID string, err error) `json:"-"`
 }
 
 // Validate checks cfg for structural, routing, and path-safety errors.
@@ -97,6 +118,7 @@ func (cfg ClusterBootstrapConfig) Validate() error {
 		if len(shard.Replicas) == 0 {
 			return fmt.Errorf("mongogateway: cluster bootstrap shard %q requires at least one replica", shard.GroupID)
 		}
+		requireStaticRaftAddr := len(shard.Replicas) > 1 && !cfg.InMemoryTransport && !cfg.AllowEphemeralMultiReplicaRaftAddr
 		nodeSet := make(map[string]struct{}, len(shard.Replicas))
 		for j, rep := range shard.Replicas {
 			if err := validateClusterPathSegment("replica node_id", rep.NodeID); err != nil {
@@ -106,6 +128,53 @@ func (cfg ClusterBootstrapConfig) Validate() error {
 				return fmt.Errorf("mongogateway: cluster bootstrap shard %q duplicate replica node_id %q", shard.GroupID, rep.NodeID)
 			}
 			nodeSet[rep.NodeID] = struct{}{}
+			if requireStaticRaftAddr {
+				if err := validateStaticRaftAddr(rep.RaftAddr); err != nil {
+					return fmt.Errorf("mongogateway: cluster bootstrap shard %q replica %q: %w", shard.GroupID, rep.NodeID, err)
+				}
+			}
+		}
+	}
+	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
+		return errors.New("mongogateway: cluster bootstrap TLSCertFile and TLSKeyFile must be supplied together")
+	}
+	if cfg.RequireClientCert && cfg.TLSCAFile == "" {
+		return errors.New("mongogateway: cluster bootstrap TLSCAFile is required when RequireClientCert is enabled")
+	}
+	if cfg.RequireClientCert && cfg.TLSCertFile == "" {
+		return errors.New("mongogateway: cluster bootstrap TLSCertFile and TLSKeyFile are required when RequireClientCert is enabled")
+	}
+	if cfg.TLSMinVersion != 0 && cfg.TLSMinVersion != tls.VersionTLS12 && cfg.TLSMinVersion != tls.VersionTLS13 {
+		return errors.New("mongogateway: cluster bootstrap TLSMinVersion must be TLS 1.2 or TLS 1.3")
+	}
+	if cfg.TLSHandshakeTimeout < 0 {
+		return fmt.Errorf("mongogateway: cluster bootstrap tls_handshake_timeout must be >= 0 (got %s)", cfg.TLSHandshakeTimeout)
+	}
+	if mongoAddr := strings.TrimSpace(cfg.MongoAddr); mongoAddr != "" && cfg.TLSCertFile == "" {
+		if !isLoopbackHostPort(mongoAddr) {
+			if cfg.AuthenticationEnabled {
+				return fmt.Errorf("mongogateway: cluster bootstrap refusing password authentication on plaintext non-loopback mongo_addr %q; configure TLS", mongoAddr)
+			}
+			if !cfg.AllowInsecureRemote {
+				return fmt.Errorf("mongogateway: cluster bootstrap refusing plaintext non-loopback mongo_addr %q; configure TLS or set allow_insecure_remote", mongoAddr)
+			}
+		}
+	}
+	for i, user := range cfg.BootstrapUsers {
+		if strings.TrimSpace(user.Username) == "" {
+			return fmt.Errorf("mongogateway: cluster bootstrap bootstrap_users[%d]: username must be non-empty", i)
+		}
+		if user.Password == "" {
+			return fmt.Errorf("mongogateway: cluster bootstrap bootstrap_users[%d]: password must be non-empty", i)
+		}
+		if len(user.Roles) > 0 {
+			grants, err := parseBootstrapUserRoles(user.Roles)
+			if err != nil {
+				return fmt.Errorf("mongogateway: cluster bootstrap bootstrap_users[%d]: %w", i, err)
+			}
+			if _, err := canonicalAuthRoles(grants); err != nil {
+				return fmt.Errorf("mongogateway: cluster bootstrap bootstrap_users[%d]: %w", i, err)
+			}
 		}
 	}
 	for routeKey, groupID := range cfg.Routes {
@@ -154,6 +223,60 @@ func validateClusterPathSegment(kind, value string) error {
 	return nil
 }
 
+func validateStaticRaftAddr(raw string) error {
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return errors.New("multi-replica TCP shard requires non-empty static raft_addr (or set in_memory_transport or allow_ephemeral_multi_replica_raft_addr)")
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid static raft_addr %q: %w", addr, err)
+	}
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("static raft_addr %q must specify a non-empty host", addr)
+	}
+	port = strings.TrimSpace(port)
+	if port == "" || port == "0" {
+		return fmt.Errorf("static raft_addr %q must specify a non-ephemeral port", addr)
+	}
+	if portNum, err := strconv.Atoi(port); err == nil {
+		if portNum <= 0 || portNum > 65535 {
+			return fmt.Errorf("static raft_addr %q port %d out of range [1, 65535]", addr, portNum)
+		}
+	}
+	return nil
+}
+
+func isLoopbackHostPort(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func parseBootstrapUserRoles(roles []string) ([]AuthRoleGrant, error) {
+	grants := make([]AuthRoleGrant, 0, len(roles))
+	for _, raw := range roles {
+		r := strings.TrimSpace(raw)
+		if r == "" {
+			return nil, errors.New("role must be non-empty")
+		}
+		grants = append(grants, AuthRoleGrant{Role: AuthRole(r)})
+	}
+	return grants, nil
+}
+
 func isWindowsReservedDeviceName(value string) bool {
 	base := value
 	if dot := strings.IndexByte(base, '.'); dot >= 0 {
@@ -185,6 +308,9 @@ type ClusterBootstrapStatus struct {
 	MongoAddr   string               `json:"mongo_addr,omitempty"`
 	NativeAddr  string               `json:"native_addr,omitempty"`
 	MetricsAddr string               `json:"metrics_addr,omitempty"`
+	TLSEnabled  bool                 `json:"tls_enabled"`
+	AuthEnabled bool                 `json:"auth_enabled"`
+	Transport   *TransportStatus     `json:"transport,omitempty"`
 	Shards      []ClusterShardStatus `json:"shards"`
 	TwoPC       TwoPCClusterMetrics  `json:"twopc"`
 }
@@ -214,6 +340,11 @@ type ClusterBootstrapServer struct {
 	shards     []*bootstrapShardResources
 	coordStore *raftcluster.TwoPCCoordinatorStore
 	submitter  *RaftMultiShardClusterSubmitter
+
+	authDB           *treedb.DB
+	transportStatus  TransportStatus
+	hasTransport     bool
+	transportMetrics *transportMetrics
 
 	mongoServer   *Server
 	mongoListener net.Listener
@@ -246,6 +377,26 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
+	}
+	tlsMinVersion := cfg.TLSMinVersion
+	if tlsMinVersion == 0 {
+		tlsMinVersion = tls.VersionTLS12
+	}
+	tlsHandshakeTimeout := cfg.TLSHandshakeTimeout
+	if tlsHandshakeTimeout == 0 {
+		tlsHandshakeTimeout = defaultTLSHandshakeTimeout
+	}
+	tlsConfig, transportStatus, err := loadStandaloneTLS(StandaloneOptions{
+		TLSCertFile:         cfg.TLSCertFile,
+		TLSKeyFile:          cfg.TLSKeyFile,
+		TLSCAFile:           cfg.TLSCAFile,
+		RequireClientCert:   cfg.RequireClientCert,
+		TLSMinVersion:       tlsMinVersion,
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		AllowInsecureRemote: cfg.AllowInsecureRemote,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mongogateway: cluster bootstrap load TLS: %w", err)
 	}
 	profile, _ := treedb.ParsePublicProfile(string(cfg.Profile), treedb.ProfileCommandWALDurable)
 	reaperInterval := cfg.ReaperInterval
@@ -558,6 +709,41 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 	mongoServer.DefaultCollectionOptions = collections.CollectionOptions{
 		DocumentFormat: collections.DocumentFormatBSON,
 	}
+	mongoServer.AuthenticationEnabled = cfg.AuthenticationEnabled
+	if cfg.AuthenticationEnabled {
+		authDir := filepath.Join(cfg.DataDir, "auth")
+		if err := os.MkdirAll(authDir, 0o755); err != nil {
+			return nil, fmt.Errorf("mongogateway: cluster bootstrap mkdir auth dir: %w", err)
+		}
+		authDB, err := treedb.Open(treedb.OptionsForSemantic(profile, authDir))
+		if err != nil {
+			return nil, fmt.Errorf("mongogateway: cluster bootstrap open auth db: %w", err)
+		}
+		s.authDB = authDB
+		catalog, err := NewAuthCatalog(authDB)
+		if err != nil {
+			return nil, fmt.Errorf("mongogateway: cluster bootstrap init auth catalog: %w", err)
+		}
+		for _, user := range cfg.BootstrapUsers {
+			authDBName := strings.TrimSpace(user.Database)
+			if authDBName == "" {
+				authDBName = "admin"
+			}
+			if err := catalog.UpsertPassword(authDBName, user.Username, []byte(user.Password)); err != nil {
+				return nil, fmt.Errorf("mongogateway: cluster bootstrap upsert user %q: %w", user.Username, err)
+			}
+			if len(user.Roles) > 0 {
+				grants, err := parseBootstrapUserRoles(user.Roles)
+				if err != nil {
+					return nil, fmt.Errorf("mongogateway: cluster bootstrap parse roles for user %q: %w", user.Username, err)
+				}
+				if err := catalog.SetUserRoles(authDBName, user.Username, grants); err != nil {
+					return nil, fmt.Errorf("mongogateway: cluster bootstrap set roles for user %q: %w", user.Username, err)
+				}
+			}
+		}
+		mongoServer.AuthCatalog = catalog
+	}
 	s.mongoServer = mongoServer
 
 	if strings.TrimSpace(cfg.MongoAddr) != "" {
@@ -565,8 +751,32 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 		if err != nil {
 			return nil, fmt.Errorf("mongogateway: cluster bootstrap listen mongo %q: %w", cfg.MongoAddr, err)
 		}
-		s.mongoListener = ln
+		loopback := isLoopbackListener(ln.Addr())
+		if cfg.AuthenticationEnabled && !loopback && cfg.TLSCertFile == "" {
+			_ = ln.Close()
+			return nil, fmt.Errorf("mongogateway: cluster bootstrap refusing password authentication on plaintext non-loopback listener %q; configure TLS", ln.Addr())
+		}
+		if !loopback && cfg.TLSCertFile == "" && !cfg.AllowInsecureRemote {
+			_ = ln.Close()
+			return nil, fmt.Errorf("mongogateway: cluster bootstrap refusing plaintext non-loopback listener %q; configure TLS or set allow_insecure_remote", ln.Addr())
+		}
+		if cfg.TLSCertFile != "" {
+			transportStatus.Mode, transportStatus.InsecureRemoteOverride = "tls", false
+		} else if loopback {
+			transportStatus.Mode, transportStatus.InsecureRemoteOverride = "plaintext-loopback", false
+		} else {
+			transportStatus.Mode, transportStatus.InsecureRemoteOverride = "plaintext-insecure-remote", true
+		}
+		s.transportStatus = transportStatus
+		s.hasTransport = true
+		s.transportMetrics = &transportMetrics{}
 		s.mongoAddr = ln.Addr().String()
+		if cfg.TLSCertFile != "" {
+			ln = newTLSHandshakeListener(ln, tlsConfig.Clone(), tlsHandshakeTimeout, s.transportMetrics)
+		} else {
+			ln = &countingListener{Listener: ln, metrics: s.transportMetrics}
+		}
+		s.mongoListener = ln
 		s.serveWG.Add(1)
 		go func(listener net.Listener) {
 			defer s.serveWG.Done()
@@ -693,6 +903,12 @@ func (s *ClusterBootstrapServer) Status(ctx context.Context) ClusterBootstrapSta
 	st.MongoAddr = s.mongoAddr
 	st.NativeAddr = s.nativeAddr
 	st.MetricsAddr = s.metricsAddr
+	st.TLSEnabled = s.hasTransport && s.cfg.TLSCertFile != ""
+	st.AuthEnabled = s.cfg.AuthenticationEnabled
+	if s.hasTransport {
+		ts := s.transportStatus
+		st.Transport = &ts
+	}
 
 	allHaveLeader := len(s.shards) > 0
 	st.Shards = make([]ClusterShardStatus, 0, len(s.shards))
@@ -953,6 +1169,11 @@ func (s *ClusterBootstrapServer) Close() error {
 		}
 		if s.coordStore != nil {
 			if err := s.coordStore.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if s.authDB != nil {
+			if err := s.authDB.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}

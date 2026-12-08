@@ -61,6 +61,7 @@ func TestRunArgs_ValidateQuickstartWithRoutes(t *testing.T) {
 		"-data-dir", dir,
 		"-shards", "3",
 		"-replicas", "2",
+		"-in-memory-transport",
 		"-routes", "app.accounts=shard-1,app.ledger=shard-2",
 		"-mongo-addr", "127.0.0.1:0",
 		"-native-addr", "127.0.0.1:0",
@@ -284,6 +285,31 @@ func TestRunArgs_InvalidInputs(t *testing.T) {
 			args:    []string{"-mode", "validate", "-config", trailingJSONPath},
 			wantErr: "unexpected trailing JSON value",
 		},
+		{
+			name:    "mismatched tls-cert without tls-key",
+			args:    []string{"-mode", "validate", "-tls-cert", "/tmp/server.crt"},
+			wantErr: "TLSCertFile and TLSKeyFile must be supplied together",
+		},
+		{
+			name:    "tls-require-client-cert without tls-ca",
+			args:    []string{"-mode", "validate", "-tls-cert", "/tmp/server.crt", "-tls-key", "/tmp/server.key", "-tls-require-client-cert"},
+			wantErr: "TLSCAFile is required when RequireClientCert is enabled",
+		},
+		{
+			name:    "plaintext non-loopback mongo-addr without allow-insecure-remote",
+			args:    []string{"-mode", "validate", "-mongo-addr", "0.0.0.0:27017"},
+			wantErr: "refusing plaintext non-loopback",
+		},
+		{
+			name:    "invalid bootstrap-user format",
+			args:    []string{"-mode", "validate", "-auth", "-bootstrap-user", "missingcolon"},
+			wantErr: "invalid -bootstrap-user",
+		},
+		{
+			name:    "multi-replica TCP without static raft_addr rejected",
+			args:    []string{"-mode", "validate", "-shards", "2", "-replicas", "2"},
+			wantErr: "multi-replica TCP shard requires non-empty static raft_addr",
+		},
 	}
 
 	for _, tc := range cases {
@@ -297,5 +323,92 @@ func TestRunArgs_InvalidInputs(t *testing.T) {
 				t.Fatalf("error=%q does not contain %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestRunArgs_ValidateTLSAuthAndStaticRaftAddr(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. CLI flags: -tls-cert/-tls-key + -auth + repeatable -bootstrap-user + -allow-ephemeral-multi-replica-raft-addr
+	var stdout, stderr bytes.Buffer
+	args := []string{
+		"-mode", "validate",
+		"-data-dir", dir,
+		"-shards", "2",
+		"-replicas", "3",
+		"-allow-ephemeral-multi-replica-raft-addr",
+		"-tls-cert", "/tmp/server.crt",
+		"-tls-key", "/tmp/server.key",
+		"-auth",
+		"-bootstrap-user", "alice:secret1",
+		"-bootstrap-user", "app:bob:secret2",
+	}
+	if err := runArgs(context.Background(), args, &stdout, &stderr); err != nil {
+		t.Fatalf("runArgs TLS+auth validate: %v (stderr=%s)", err, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "secret1") || strings.Contains(stdout.String(), "secret2") {
+		t.Fatalf("validate output leaked password: %s", stdout.String())
+	}
+	var out validateOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("decode validate JSON: %v", err)
+	}
+	if !out.Valid || !out.TLSEnabled || !out.AuthEnabled {
+		t.Fatalf("unexpected validate output: %+v", out)
+	}
+
+	// 2. JSON config with static multi-replica TCP raft_addr, TLS, and bootstrap_users.
+	cfgPath := filepath.Join(dir, "prod.json")
+	cfgJSON := `{
+  "data_dir": "` + filepath.ToSlash(filepath.Join(dir, "data")) + `",
+  "mongo_addr": "0.0.0.0:27017",
+  "tls_cert_file": "/tmp/server.crt",
+  "tls_key_file": "/tmp/server.key",
+  "tls_ca_file": "/tmp/ca.pem",
+  "require_client_cert": true,
+  "tls_handshake_timeout": "5s",
+  "authentication_enabled": true,
+  "bootstrap_users": [
+    {"username": "admin", "password": "pw1", "database": "admin"},
+    {"username": "reader", "password": "pw2", "roles": ["read"]}
+  ],
+  "shards": [
+    {
+      "group_id": "shard-1",
+      "replicas": [
+        {"node_id": "s1-n1", "raft_addr": "127.0.0.1:24101"},
+        {"node_id": "s1-n2", "raft_addr": "127.0.0.1:24102"},
+        {"node_id": "s1-n3", "raft_addr": "127.0.0.1:24103"}
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o644); err != nil {
+		t.Fatalf("write prod.json: %v", err)
+	}
+	loaded, err := loadClusterConfigFile(cfgPath)
+	if err != nil {
+		t.Fatalf("loadClusterConfigFile: %v", err)
+	}
+	if !loaded.AuthenticationEnabled || !loaded.RequireClientCert || loaded.TLSHandshakeTimeout != 5*time.Second || len(loaded.BootstrapUsers) != 2 {
+		t.Fatalf("unexpected loaded TLS/auth config: %+v", loaded)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := runArgs(context.Background(), []string{"-mode", "validate", "-config", cfgPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("runArgs(-config prod.json): %v (stderr=%s)", err, stderr.String())
+	}
+
+	// 3. Parse helper checks default database "admin" for user:pass and explicit db for db:user:pass.
+	parsed, err := parseBootstrapUserFlags([]string{"alice:pass1", "mydb:bob:pass:with:colons"})
+	if err != nil {
+		t.Fatalf("parseBootstrapUserFlags: %v", err)
+	}
+	if len(parsed) != 2 || parsed[0].Database != "admin" || parsed[0].Username != "alice" || parsed[0].Password != "pass1" {
+		t.Fatalf("unexpected parsed[0]: %+v", parsed)
+	}
+	if parsed[1].Database != "mydb" || parsed[1].Username != "bob" || parsed[1].Password != "pass:with:colons" {
+		t.Fatalf("unexpected parsed[1]: %+v", parsed[1])
 	}
 }

@@ -2,12 +2,22 @@ package mongogateway
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +27,8 @@ import (
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func sendMongoTCPCommand(t *testing.T, conn net.Conn, requestID int32, doc bson.D) wire.Document {
@@ -234,6 +246,104 @@ func TestClusterBootstrap_ConfigValidation(t *testing.T) {
 				cfg.Shards[0].Replicas[0].NodeID = "LPT1.txt"
 			},
 		},
+		{
+			name: "mismatched TLS cert without key",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSCertFile = "/tmp/cert.pem"
+			},
+		},
+		{
+			name: "mismatched TLS key without cert",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSKeyFile = "/tmp/key.pem"
+			},
+		},
+		{
+			name: "RequireClientCert without CA",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSCertFile = "/tmp/cert.pem"
+				cfg.TLSKeyFile = "/tmp/key.pem"
+				cfg.RequireClientCert = true
+			},
+		},
+		{
+			name: "RequireClientCert without cert and key",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSCAFile = "/tmp/ca.pem"
+				cfg.RequireClientCert = true
+			},
+		},
+		{
+			name: "invalid TLSMinVersion",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSMinVersion = tls.VersionTLS11
+			},
+		},
+		{
+			name: "negative TLSHandshakeTimeout",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.TLSHandshakeTimeout = -time.Second
+			},
+		},
+		{
+			name: "non-loopback plaintext MongoAddr without AllowInsecureRemote",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.MongoAddr = "0.0.0.0:27017"
+			},
+		},
+		{
+			name: "wildcard plaintext MongoAddr without AllowInsecureRemote",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.MongoAddr = ":27017"
+			},
+		},
+		{
+			name: "non-loopback plaintext MongoAddr with auth refused even with AllowInsecureRemote",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.MongoAddr = "0.0.0.0:27017"
+				cfg.AllowInsecureRemote = true
+				cfg.AuthenticationEnabled = true
+			},
+		},
+		{
+			name: "bootstrap user empty username",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.BootstrapUsers = []ClusterBootstrapUserConfig{{Username: " ", Password: "secret"}}
+			},
+		},
+		{
+			name: "bootstrap user empty password",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.BootstrapUsers = []ClusterBootstrapUserConfig{{Username: "alice", Password: ""}}
+			},
+		},
+		{
+			name: "multi-replica TCP shard without static RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1"},
+					{NodeID: "shard-a-n2"},
+				}
+			},
+		},
+		{
+			name: "multi-replica TCP shard with ephemeral port 0 RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1", RaftAddr: "127.0.0.1:24001"},
+					{NodeID: "shard-a-n2", RaftAddr: "127.0.0.1:0"},
+				}
+			},
+		},
+		{
+			name: "multi-replica TCP shard with missing host RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1", RaftAddr: ":24001"},
+					{NodeID: "shard-a-n2", RaftAddr: "127.0.0.1:24002"},
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -244,6 +354,59 @@ func TestClusterBootstrap_ConfigValidation(t *testing.T) {
 			tc.mutate(&cfg)
 			if err := cfg.Validate(); err == nil {
 				t.Fatalf("expected Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	allowedCases := []struct {
+		name   string
+		mutate func(cfg *ClusterBootstrapConfig)
+	}{
+		{
+			name: "multi-replica TCP with AllowEphemeralMultiReplicaRaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.AllowEphemeralMultiReplicaRaftAddr = true
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1"},
+					{NodeID: "shard-a-n2"},
+				}
+			},
+		},
+		{
+			name: "multi-replica TCP with static RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1", RaftAddr: "127.0.0.1:24101"},
+					{NodeID: "shard-a-n2", RaftAddr: "127.0.0.1:24102"},
+				}
+			},
+		},
+		{
+			name: "multi-replica InMemoryTransport without RaftAddr",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.InMemoryTransport = true
+				cfg.Shards[0].Replicas = []ClusterReplicaConfig{
+					{NodeID: "shard-a-n1"},
+					{NodeID: "shard-a-n2"},
+				}
+			},
+		},
+		{
+			name: "non-loopback plaintext with AllowInsecureRemote",
+			mutate: func(cfg *ClusterBootstrapConfig) {
+				cfg.MongoAddr = "0.0.0.0:27017"
+				cfg.AllowInsecureRemote = true
+			},
+		},
+	}
+	for _, tc := range allowedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			cfg.Shards = append([]ClusterShardConfig(nil), valid.Shards...)
+			cfg.Shards[0].Replicas = append([]ClusterReplicaConfig(nil), valid.Shards[0].Replicas...)
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("expected Validate() to allow %s, got: %v", tc.name, err)
 			}
 		})
 	}
@@ -706,4 +869,431 @@ func TestClusterBootstrap_CloseForceClosesMetricsServerOnShutdownTimeout(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("metricsServer.Serve did not exit after Close()")
 	}
+}
+
+func writeClusterTestSelfSignedCert(t *testing.T) (certPath, keyPath string, rootPool *x509.CertPool) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create self-signed certificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal ecdsa key: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "server.crt")
+	keyPath = filepath.Join(dir, "server.key")
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to add self-signed cert to pool")
+	}
+	return certPath, keyPath, pool
+}
+
+func TestClusterBootstrap_TLSAndSCRAMAuth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	certPath, keyPath, rootPool := writeClusterTestSelfSignedCert(t)
+	const secretPassword = "correct horse battery staple"
+
+	cluster, err := OpenClusterBootstrap(ctx, ClusterBootstrapConfig{
+		DataDir:               t.TempDir(),
+		Profile:               treedb.ProfileCommandWALDurable,
+		MongoAddr:             "127.0.0.1:0",
+		MetricsAddr:           "127.0.0.1:0",
+		InMemoryTransport:     true,
+		TLSCertFile:           certPath,
+		TLSKeyFile:            keyPath,
+		TLSMinVersion:         tls.VersionTLS12,
+		TLSHandshakeTimeout:   5 * time.Second,
+		AuthenticationEnabled: true,
+		BootstrapUsers: []ClusterBootstrapUserConfig{
+			{
+				Username: "alice",
+				Password: secretPassword,
+				Roles:    []string{"serverAdmin", "readWrite"},
+			},
+		},
+		Shards: []ClusterShardConfig{
+			{GroupID: "shard-1", Replicas: []ClusterReplicaConfig{{NodeID: "shard-1-n1"}}},
+		},
+		Routes: map[string]string{
+			"app.items": "shard-1",
+		},
+		DatabaseGroups: map[string][]string{
+			"app": {"shard-1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenClusterBootstrap: %v", err)
+	}
+	defer func() {
+		if cerr := cluster.Close(); cerr != nil {
+			t.Errorf("cluster.Close: %v", cerr)
+		}
+	}()
+
+	// Check /readyz reports TLS + Auth status and never leaks password/key material.
+	resp, err := http.Get("http://" + cluster.MetricsAddr() + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	readyBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /readyz body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /readyz status=%d want 200 body=%s", resp.StatusCode, string(readyBody))
+	}
+	if strings.Contains(string(readyBody), secretPassword) || strings.Contains(string(readyBody), "PRIVATE KEY") {
+		t.Fatalf("/readyz leaked sensitive material: %s", string(readyBody))
+	}
+	var readyStatus ClusterBootstrapStatus
+	if err := json.Unmarshal(readyBody, &readyStatus); err != nil {
+		t.Fatalf("decode /readyz JSON: %v", err)
+	}
+	if !readyStatus.Ready || !readyStatus.TLSEnabled || !readyStatus.AuthEnabled {
+		t.Fatalf("unexpected /readyz TLS/Auth status: %+v", readyStatus)
+	}
+	if readyStatus.Transport == nil || readyStatus.Transport.Mode != "tls" || readyStatus.Transport.TLSCertificateNotAfter.IsZero() {
+		t.Fatalf("unexpected /readyz transport status: %+v", readyStatus.Transport)
+	}
+
+	// 1. Unauthenticated TLS client must fail protected command.
+	unauthClient, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://" + cluster.MongoAddr()).
+		SetDirect(true).
+		SetTLSConfig(&tls.Config{RootCAs: rootPool, ServerName: "localhost"}).
+		SetServerSelectionTimeout(3 * time.Second))
+	if err != nil {
+		t.Fatalf("mongo.Connect (unauth): %v", err)
+	}
+	defer func() { _ = unauthClient.Disconnect(context.Background()) }()
+
+	opCtx, opCancel := context.WithTimeout(ctx, 5*time.Second)
+	_, unauthErr := unauthClient.Database("app").Collection("items").InsertOne(opCtx, bson.D{{Key: "_id", Value: "unauth-1"}})
+	opCancel()
+	if unauthErr == nil {
+		t.Fatal("expected unauthenticated insert to fail, got nil")
+	}
+
+	// 2. TLS + SCRAM-SHA-256 client with wrong password must fail authentication.
+	badAuthClient, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://" + cluster.MongoAddr()).
+		SetDirect(true).
+		SetTLSConfig(&tls.Config{RootCAs: rootPool, ServerName: "localhost"}).
+		SetAuth(options.Credential{
+			Username:      "alice",
+			Password:      "wrong-password",
+			AuthSource:    "admin",
+			AuthMechanism: "SCRAM-SHA-256",
+		}).
+		SetServerSelectionTimeout(2 * time.Second))
+	if err != nil {
+		t.Fatalf("mongo.Connect (bad auth): %v", err)
+	}
+	defer func() { _ = badAuthClient.Disconnect(context.Background()) }()
+
+	badPingCtx, badPingCancel := context.WithTimeout(ctx, 3*time.Second)
+	badPingErr := badAuthClient.Ping(badPingCtx, nil)
+	badPingCancel()
+	if badPingErr == nil {
+		t.Fatal("expected wrong-password SCRAM-SHA-256 Ping to fail, got nil")
+	}
+
+	// 3. Authenticated TLS + SCRAM-SHA-256 client with valid bootstrap credentials succeeds.
+	authClient, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://" + cluster.MongoAddr()).
+		SetDirect(true).
+		SetTLSConfig(&tls.Config{RootCAs: rootPool, ServerName: "localhost"}).
+		SetAuth(options.Credential{
+			Username:      "alice",
+			Password:      secretPassword,
+			AuthSource:    "admin",
+			AuthMechanism: "SCRAM-SHA-256",
+		}).
+		SetServerSelectionTimeout(3 * time.Second))
+	if err != nil {
+		t.Fatalf("mongo.Connect (auth): %v", err)
+	}
+	defer func() { _ = authClient.Disconnect(context.Background()) }()
+
+	pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = authClient.Ping(pingCtx, nil)
+	pingCancel()
+	if err != nil {
+		t.Fatalf("authenticated TLS SCRAM-SHA-256 Ping failed: %v", err)
+	}
+}
+
+func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	cluster, err := OpenClusterBootstrap(ctx, ClusterBootstrapConfig{
+		DataDir:           t.TempDir(),
+		Profile:           treedb.ProfileCommandWALDurable,
+		MongoAddr:         "127.0.0.1:0",
+		MetricsAddr:       "127.0.0.1:0",
+		InMemoryTransport: true,
+		ReaperInterval:    25 * time.Millisecond,
+		Shards: []ClusterShardConfig{
+			{
+				GroupID: "shard-1",
+				Replicas: []ClusterReplicaConfig{
+					{NodeID: "shard-1-n1"},
+					{NodeID: "shard-1-n2"},
+					{NodeID: "shard-1-n3"},
+				},
+			},
+			{
+				GroupID: "shard-2",
+				Replicas: []ClusterReplicaConfig{
+					{NodeID: "shard-2-n1"},
+					{NodeID: "shard-2-n2"},
+					{NodeID: "shard-2-n3"},
+				},
+			},
+		},
+		Routes: map[string]string{
+			"bank.accounts": "shard-1",
+			"bank.ledger":   "shard-2",
+		},
+		DatabaseGroups: map[string][]string{
+			"bank": {"shard-1", "shard-2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenClusterBootstrap: %v", err)
+	}
+	defer func() {
+		if cerr := cluster.Close(); cerr != nil {
+			t.Errorf("cluster.Close: %v", cerr)
+		}
+	}()
+
+	baseURL := "http://" + cluster.MetricsAddr()
+
+	findShardStatus := func(st ClusterBootstrapStatus, groupID string) (ClusterShardStatus, bool) {
+		for _, sh := range st.Shards {
+			if sh.GroupID == groupID {
+				return sh, true
+			}
+		}
+		return ClusterShardStatus{}, false
+	}
+
+	var initialStatus ClusterBootstrapStatus
+	httpGetJSON(t, baseURL+"/readyz", http.StatusOK, &initialStatus)
+	if !initialStatus.Ready {
+		t.Fatalf("initial /readyz not ready: %+v", initialStatus)
+	}
+	s1Initial, ok := findShardStatus(initialStatus, "shard-1")
+	if !ok || !s1Initial.HasLeader || s1Initial.LeaderNodeID == "" || s1Initial.ReplicaCount != 3 {
+		t.Fatalf("unexpected initial shard-1 status: %+v", s1Initial)
+	}
+	s2Initial, ok := findShardStatus(initialStatus, "shard-2")
+	if !ok || !s2Initial.HasLeader || s2Initial.LeaderNodeID == "" || s2Initial.ReplicaCount != 3 {
+		t.Fatalf("unexpected initial shard-2 status: %+v", s2Initial)
+	}
+
+	mongoConn, err := net.DialTimeout("tcp", cluster.MongoAddr(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial MongoAddr %s: %v", cluster.MongoAddr(), err)
+	}
+	defer func() { _ = mongoConn.Close() }()
+
+	lsid := testSessionDoc(0xF1)
+
+	// 1. Commit cross-shard 2PC txn #1 before failover.
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 1, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-pre"}, {Key: "bal", Value: int32(1000)}}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 2, bson.D{
+		{Key: "insert", Value: "ledger"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "ledg-pre"}, {Key: "delta", Value: int32(-100)}}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	// 2. Shut down the current Raft leader replica of shard-1 to trigger failover.
+	var killedLeader bool
+	for _, sh := range cluster.shards {
+		if sh.groupID != "shard-1" {
+			continue
+		}
+		for _, rep := range sh.replicas {
+			if string(rep.nodeID) == s1Initial.LeaderNodeID {
+				if err := rep.provider.Close(); err != nil {
+					t.Fatalf("close shard-1 leader %q: %v", rep.nodeID, err)
+				}
+				killedLeader = true
+				break
+			}
+		}
+	}
+	if !killedLeader {
+		t.Fatalf("failed to find shard-1 leader replica %q", s1Initial.LeaderNodeID)
+	}
+
+	// 3. Wait for /readyz to recover to HTTP 200 with a new shard-1 leader and higher term.
+	var recoveredStatus ClusterBootstrapStatus
+	failoverDeadline := time.Now().Add(15 * time.Second)
+	for {
+		resp, err := http.Get(baseURL + "/readyz")
+		if err == nil {
+			body, rerr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if rerr == nil && resp.StatusCode == http.StatusOK {
+				var st ClusterBootstrapStatus
+				if jerr := json.Unmarshal(body, &st); jerr == nil && st.Ready {
+					s1Now, ok := findShardStatus(st, "shard-1")
+					if ok && s1Now.HasLeader && s1Now.LeaderNodeID != "" && s1Now.LeaderNodeID != s1Initial.LeaderNodeID && s1Now.Term > s1Initial.Term {
+						recoveredStatus = st
+						break
+					}
+				}
+			}
+		}
+		if time.Now().After(failoverDeadline) {
+			t.Fatalf("timed out waiting for shard-1 failover from leader=%q term=%d (latest status=%+v)",
+				s1Initial.LeaderNodeID, s1Initial.Term, cluster.Status(ctx))
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	s1After, _ := findShardStatus(recoveredStatus, "shard-1")
+	if s1After.LeaderNodeID == s1Initial.LeaderNodeID || s1After.Term <= s1Initial.Term {
+		t.Fatalf("expected new shard-1 leader and higher term: before=%+v after=%+v", s1Initial, s1After)
+	}
+
+	// 4. Commit cross-shard 2PC txn #2 after leader failover.
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 4, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-post"}, {Key: "bal", Value: int32(2000)}}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 5, bson.D{
+		{Key: "insert", Value: "ledger"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "ledg-post"}, {Key: "delta", Value: int32(-250)}}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 6, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	// 5. Verify both pre-failover and post-failover 2PC txns are durably readable.
+	acctPreFind := sendMongoTCPCommand(t, mongoConn, 7, bson.D{
+		{Key: "find", Value: "accounts"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-pre"}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, acctPreFind)
+	if !strings.Contains(bson.Raw(acctPreFind).String(), "acct-pre") {
+		t.Fatalf("expected acct-pre in accounts find response, got %s", bson.Raw(acctPreFind).String())
+	}
+
+	acctPostFind := sendMongoTCPCommand(t, mongoConn, 8, bson.D{
+		{Key: "find", Value: "accounts"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-post"}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, acctPostFind)
+	if !strings.Contains(bson.Raw(acctPostFind).String(), "acct-post") {
+		t.Fatalf("expected acct-post in accounts find response, got %s", bson.Raw(acctPostFind).String())
+	}
+
+	ledgPreFind := sendMongoTCPCommand(t, mongoConn, 9, bson.D{
+		{Key: "find", Value: "ledger"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "ledg-pre"}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, ledgPreFind)
+	if !strings.Contains(bson.Raw(ledgPreFind).String(), "ledg-pre") {
+		t.Fatalf("expected ledg-pre in ledger find response, got %s", bson.Raw(ledgPreFind).String())
+	}
+
+	ledgPostFind := sendMongoTCPCommand(t, mongoConn, 10, bson.D{
+		{Key: "find", Value: "ledger"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "ledg-post"}}},
+		{Key: "$db", Value: "bank"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, ledgPostFind)
+	if !strings.Contains(bson.Raw(ledgPostFind).String(), "ledg-post") {
+		t.Fatalf("expected ledg-post in ledger find response, got %s", bson.Raw(ledgPostFind).String())
+	}
+
+	assertOK(t, sendMongoTCPCommand(t, mongoConn, 11, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "autocommit", Value: false},
+	}))
 }
