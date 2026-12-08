@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection
 }
 
 var alterTempSeq atomic.Uint64

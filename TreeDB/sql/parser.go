@@ -376,6 +376,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 			stmt, err = p.parseMaintenance()
 		} else if p.isIdentWord("GRANT") || p.isIdentWord("REVOKE") {
 			stmt, err = p.parseGrantRevoke()
+		} else if p.isIdentWord("COMMENT") {
+			stmt, err = p.parseCommentOn()
 		} else {
 			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
