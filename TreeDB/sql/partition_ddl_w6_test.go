@@ -104,8 +104,10 @@ func TestPartitionDDLW6_RangeAndInheritance(t *testing.T) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var name, eng, layout, docFmt string
+		var hasSidecars bool
+		var idxCount int64
+		if err := rows.Scan(&name, &eng, &layout, &docFmt, &hasSidecars, &idxCount); err != nil {
 			t.Fatalf("scan SHOW TABLES: %v", err)
 		}
 		if strings.HasPrefix(name, "_treedb_sql_") {
@@ -264,6 +266,14 @@ func TestPartitionDDLW6_ValidationAndFailClosed(t *testing.T) {
 	_, err = db.Exec(`CREATE TABLE c_remhi PARTITION OF phash FOR VALUES WITH (MODULUS 4, REMAINDER 4)`)
 	partDDLWantSQLState(t, err, "42P17", "remainder for hash partition must be less than modulus")
 
+	// Inherited CHECK constraints must be enforced on direct child writes.
+	partDDLMustExec(t, db, `CREATE TABLE checked_parent (k INT, amount INT CHECK (amount > 0)) PARTITION BY RANGE (k)`)
+	partDDLMustExec(t, db, `CREATE TABLE checked_child PARTITION OF checked_parent FOR VALUES FROM (0) TO (100)`)
+	partDDLMustExec(t, db, `INSERT INTO checked_child (k, amount) VALUES (10, 5)`)
+	if _, err := db.Exec(`INSERT INTO checked_child (k, amount) VALUES (10, -1)`); !errors.Is(err, tdbsql.ErrCheckViolation) {
+		t.Fatalf("expected ErrCheckViolation on inherited CHECK constraint, got %v", err)
+	}
+
 	// Fail closed (ErrUnsupportedSQL) on unsupported sub-clauses.
 	unsupported := []string{
 		`CREATE TABLE u_expr1 (a INT) PARTITION BY RANGE ((a + 1))`,
@@ -272,6 +282,7 @@ func TestPartitionDDLW6_ValidationAndFailClosed(t *testing.T) {
 		`CREATE TABLE u_colopts PARTITION OF prange (a NOT NULL) FOR VALUES FROM (0) TO (10)`,
 		`CREATE TABLE u_ctas PARTITION BY RANGE (a) AS SELECT 1 AS a`,
 		`CREATE TABLE u_expr_bound PARTITION OF prange FOR VALUES FROM (1 + 2) TO (10)`,
+		`CREATE TABLE u_doc_child PARTITION OF prange FOR VALUES FROM (0) TO (10) ENGINE = document`,
 	}
 	for _, q := range unsupported {
 		if _, err := db.Exec(q); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
@@ -279,14 +290,22 @@ func TestPartitionDDLW6_ValidationAndFailClosed(t *testing.T) {
 		}
 	}
 
-	// Fail closed inside an explicit transaction.
+	// Fail closed inside an explicit transaction (CREATE and DROP).
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
 	if _, err := tx.Exec(`CREATE TABLE tx_part (a INT) PARTITION BY RANGE (a)`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 		_ = tx.Rollback()
-		t.Fatalf("expected ErrTransactionsUnsupported in tx, got %v", err)
+		t.Fatalf("expected ErrTransactionsUnsupported on CREATE in tx, got %v", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE prange`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		_ = tx.Rollback()
+		t.Fatalf("expected ErrTransactionsUnsupported on DROP parent in tx, got %v", err)
+	}
+	if _, err := tx.Exec(`DROP TABLE checked_child`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		_ = tx.Rollback()
+		t.Fatalf("expected ErrTransactionsUnsupported on DROP child in tx, got %v", err)
 	}
 	_ = tx.Rollback()
 }

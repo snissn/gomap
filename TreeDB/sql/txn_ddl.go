@@ -313,6 +313,11 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	if err := checkNoIncomingForeignKeysInTx(c.connector.mgr, c.activeTx, stmt.Name, "drop"); err != nil {
 		return nil, err
 	}
+	if partMeta, ok, err := LookupTablePartitionMeta(c.connector.mgr, stmt.Name); err != nil {
+		return nil, err
+	} else if ok && partMeta != nil {
+		return nil, fmt.Errorf("%w: dropping a partitioned table or partition is not supported inside a transaction", ErrTransactionsUnsupported)
+	}
 	if err := c.activeTx.StageDropCollection(stmt.Name); err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
 			return driver.RowsAffected(0), nil

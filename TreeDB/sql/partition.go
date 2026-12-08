@@ -453,6 +453,13 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 	}
 	eff := *stmt
 	eff.Columns = inherited
+	if len(parentMeta.Options.RowSchema.CheckConstraints) > 0 {
+		checks := make([]CheckConstraintDef, len(parentMeta.Options.RowSchema.CheckConstraints))
+		for i, rc := range parentMeta.Options.RowSchema.CheckConstraints {
+			checks[i] = CheckConstraintDef{Name: rc.Name, ExprSQL: rc.Expr}
+		}
+		eff.Checks = checks
+	}
 	return &eff, nil
 }
 

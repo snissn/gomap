@@ -1190,8 +1190,8 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 			}
 		}
 
-		if stmt.PartitionBy != nil && cfg.RowSchema == nil {
-			return fmt.Errorf("%w: PARTITION BY requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+		if (stmt.PartitionBy != nil || stmt.PartitionOf != nil) && cfg.RowSchema == nil {
+			return fmt.Errorf("%w: partitioned table DDL requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
 		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
