@@ -43,6 +43,7 @@ const (
 type PartitionBoundDatum struct {
 	Kind      PartitionBoundKind `json:"kind"`
 	ValueType string             `json:"value_type,omitempty"` // "INT", "FLOAT", "STRING", "BOOL"
+	CastType  string             `json:"cast_type,omitempty"`  // optional explicit ::type cast
 	IntVal    int64              `json:"int_val,omitempty"`
 	FloatVal  float64            `json:"float_val,omitempty"`
 	StrVal    string             `json:"str_val,omitempty"`
@@ -308,9 +309,11 @@ func (p *parser) parsePartitionBoundDatum(allowMinMax bool) (PartitionBoundDatum
 
 	if p.cur.Kind == TokDoubleColon {
 		p.advance()
-		if _, _, err := p.parseSQLColumnType(); err != nil {
+		castType, _, err := p.parseSQLColumnType()
+		if err != nil {
 			return PartitionBoundDatum{}, err
 		}
+		d.CastType = castType
 	}
 	if p.cur.Kind != TokComma && p.cur.Kind != TokRParen {
 		return PartitionBoundDatum{}, fmt.Errorf("%w: non-literal expressions in partition bounds are not supported", ErrUnsupportedSQL)
@@ -613,6 +616,17 @@ func normalizeAndValidatePartitionBound(childName string, parentSpec *PartitionS
 func coercePartitionBoundDatum(d PartitionBoundDatum, colName string, colType collections.RowColumnType) (PartitionBoundDatum, error) {
 	if d.Kind != PartitionBoundValue {
 		return d, nil
+	}
+	if d.CastType != "" {
+		mc, err := mapSQLColumnType(ColumnDef{Name: colName, TypeName: d.CastType})
+		if err != nil || mc.isJSON || mc.isVector {
+			return PartitionBoundDatum{}, fmt.Errorf("%w: unsupported cast type %q in partition bound", ErrUnsupportedSQL, d.CastType)
+		}
+		d.CastType = ""
+		d, err = coercePartitionBoundDatum(d, colName, mc.rowType)
+		if err != nil {
+			return PartitionBoundDatum{}, err
+		}
 	}
 	switch colType {
 	case collections.RowColInt64, collections.RowColUint64:

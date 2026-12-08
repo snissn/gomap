@@ -163,8 +163,15 @@ func TestPartitionDDLW6_ListAndHashAndSubpartition(t *testing.T) {
 		t.Fatalf("unexpected subpartition metadata: %+v", subMeta)
 	}
 
+	// Explicit ::type casts in partition bounds must be evaluated before overlap checks.
+	partDDLMustExec(t, db, `CREATE TABLE items_cast_1 PARTITION OF items FOR VALUES IN ('01'::int)`)
+	_, err := db.Exec(`CREATE TABLE items_cast_dup PARTITION OF items FOR VALUES IN ('1')`)
+	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
+	_, err = db.Exec(`CREATE TABLE items_cast_bad PARTITION OF items FOR VALUES IN ('notanint'::int)`)
+	partDDLWantSQLState(t, err, "22P02", "invalid input syntax for type bigint")
+
 	// LIST overlap (value and NULL) and duplicate DEFAULT must fail.
-	_, err := db.Exec(`CREATE TABLE items_dup_val PARTITION OF items FOR VALUES IN ('b', 'd')`)
+	_, err = db.Exec(`CREATE TABLE items_dup_val PARTITION OF items FOR VALUES IN ('b', 'd')`)
 	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
 	_, err = db.Exec(`CREATE TABLE items_dup_null PARTITION OF items FOR VALUES IN (NULL)`)
 	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
