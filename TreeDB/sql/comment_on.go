@@ -314,7 +314,7 @@ func findIndexOwner(mgr *collections.CollectionManager, wantSchema, bareIndex st
 			if dot := strings.LastIndex(m.Name, "."); dot > 0 {
 				colSchema = m.Name[:dot]
 			}
-			if !strings.EqualFold(colSchema, wantSchema) {
+			if colSchema != wantSchema {
 				continue
 			}
 		}
