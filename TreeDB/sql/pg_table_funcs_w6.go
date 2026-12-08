@@ -7,6 +7,7 @@ import (
 	"io"
 	"regexp"
 	"regexp/syntax"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -14,11 +15,12 @@ import (
 )
 
 const (
-	pgTableFuncMaxRegexpPatternBytes = 64 * 1024
-	sqlStateDuplicateColumn          = "42701"
-	sqlStateInvalidRegexp            = "2201B"
-	sqlStateInvalidTextRepr          = "22P02"
-	sqlStateNumericOutOfRange        = "22003"
+	pgTableFuncMaxRegexpPatternBytes  = 64 * 1024
+	sqlStateDuplicateColumn           = "42701"
+	sqlStateInvalidRegexp             = "2201B"
+	sqlStateInvalidTextRepr           = "22P02"
+	sqlStateNumericOutOfRange         = "22003"
+	sqlStateStringDataRightTruncation = "22001"
 )
 
 func pgTableFuncErr(code, format string, a ...any) error {
@@ -336,6 +338,8 @@ func compilePGRegexpSplit(pat, flags string) (re, reNonZero *regexp.Regexp, need
 	}
 	if quoteLiteral {
 		pat = regexp.QuoteMeta(pat)
+	} else if !dotAll {
+		pat = pgRegexpExcludeNewlineFromNegatedClasses(pat)
 	}
 	var prefix strings.Builder
 	if caseInsensitive || multiLine || dotAll {
@@ -356,12 +360,12 @@ func compilePGRegexpSplit(pat, flags string) (re, reNonZero *regexp.Regexp, need
 	if err != nil {
 		return nil, nil, false, pgTableFuncErr(sqlStateInvalidRegexp, "invalid regular expression: %v", err)
 	}
-	re.Longest()
 	ast, err := syntax.Parse(fullPat, syntax.Perl)
 	if err != nil {
+		re.Longest()
 		return re, re, true, nil
 	}
-	hasBeginText := false
+	hasBeginText, hasNonGreedy, hasAlternate := false, false, false
 	var walk func(n *syntax.Regexp)
 	walk = func(n *syntax.Regexp) {
 		if n == nil {
@@ -373,22 +377,88 @@ func compilePGRegexpSplit(pat, flags string) (re, reNonZero *regexp.Regexp, need
 			n.Op, n.Sub, n.Rune = syntax.OpNoMatch, nil, nil
 		case syntax.OpBeginLine, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
 			needsFullContext = true
+		case syntax.OpAlternate:
+			hasAlternate = true
+		case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+			if (n.Flags & syntax.NonGreedy) != 0 {
+				hasNonGreedy = true
+			}
 		}
 		for _, sub := range n.Sub {
 			walk(sub)
 		}
 	}
 	walk(ast)
+	if hasNonGreedy && hasAlternate {
+		return nil, nil, false, fmt.Errorf("%w: regexp_split_to_table does not support combining alternation with non-greedy quantifiers", ErrUnsupportedSQL)
+	}
+	useLongest := !hasNonGreedy
+	if useLongest {
+		re.Longest()
+	}
 	if hasBeginText && !needsFullContext {
 		if reNonZero, err = regexp.Compile(ast.String()); err != nil {
 			needsFullContext, reNonZero = true, re
-		} else {
+		} else if useLongest {
 			reNonZero.Longest()
 		}
 	} else {
 		reNonZero = re
 	}
 	return re, reNonZero, needsFullContext, nil
+}
+
+func pgRegexpExcludeNewlineFromNegatedClasses(pat string) string {
+	var b strings.Builder
+	b.Grow(len(pat) + 8)
+	inClass := false
+	for i := 0; i < len(pat); i++ {
+		c := pat[i]
+		if c == '\\' && i+1 < len(pat) {
+			b.WriteByte(c)
+			b.WriteByte(pat[i+1])
+			i++
+			continue
+		}
+		if !inClass && c == '[' {
+			inClass = true
+			b.WriteByte('[')
+			if i+1 < len(pat) && pat[i+1] == '^' {
+				b.WriteByte('^')
+				i++
+				if i+1 < len(pat) && pat[i+1] == ']' {
+					b.WriteByte(']')
+					i++
+				}
+				b.WriteString(`\n`)
+			} else if i+1 < len(pat) && pat[i+1] == ']' {
+				b.WriteByte(']')
+				i++
+			}
+			continue
+		}
+		if inClass && c == '[' && i+1 < len(pat) && (pat[i+1] == ':' || pat[i+1] == '.' || pat[i+1] == '=') {
+			delim := pat[i+1]
+			b.WriteByte('[')
+			b.WriteByte(delim)
+			i += 2
+			for i < len(pat) {
+				b.WriteByte(pat[i])
+				if pat[i] == delim && i+1 < len(pat) && pat[i+1] == ']' {
+					i++
+					b.WriteByte(']')
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if inClass && c == ']' {
+			inClass = false
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func evalRegexpSplitToTable(args []query.Value, withOrd bool, budget *memBudget) ([][]query.Value, error) {
@@ -719,11 +789,27 @@ func convertJSONFieldValue(raw any, cd TableFuncColDef) (query.Value, error) {
 	default:
 		s = fmt.Sprint(v)
 	}
+	if err := checkJSONCharLength(s, cd.NormType); err != nil {
+		return query.Value{}, err
+	}
 	val, err := evalSQLCastValue(query.StringValue(s), cd.NormType)
 	if err != nil {
 		return query.Value{}, wrapJSONCastError(err)
 	}
 	return val, nil
+}
+
+func checkJSONCharLength(s, normType string) error {
+	if strings.HasPrefix(normType, "VARCHAR(") && strings.HasSuffix(normType, ")") {
+		if n, err := strconv.Atoi(normType[len("VARCHAR(") : len(normType)-1]); err == nil && utf8.RuneCountInString(s) > n {
+			return pgTableFuncErr(sqlStateStringDataRightTruncation, "value too long for type character varying(%d)", n)
+		}
+	} else if strings.HasPrefix(normType, "CHAR(") && strings.HasSuffix(normType, ")") {
+		if n, err := strconv.Atoi(normType[len("CHAR(") : len(normType)-1]); err == nil && utf8.RuneCountInString(strings.TrimRight(s, " ")) > n {
+			return pgTableFuncErr(sqlStateStringDataRightTruncation, "value too long for type character(%d)", n)
+		}
+	}
+	return nil
 }
 
 func wrapJSONCastError(err error) error {

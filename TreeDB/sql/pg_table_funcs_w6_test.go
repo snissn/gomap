@@ -154,6 +154,7 @@ func TestPGTableFuncsW6_RegexpSplitToTable(t *testing.T) {
 		{`SELECT * FROM regexp_split_to_table('a1b', '\d*')`, []string{"a", "b"}},
 		{`SELECT * FROM regexp_split_to_table('abc', '^')`, []string{"abc"}},
 		{`SELECT * FROM regexp_split_to_table('abX', 'a|ab')`, []string{"", "X"}},
+		{`SELECT * FROM regexp_split_to_table('aaX', 'a+?')`, []string{"", "", "X"}},
 		{`SELECT * FROM regexp_split_to_table(NULL, ',')`, nil},
 		{`SELECT * FROM regexp_split_to_table('a,b', NULL)`, nil},
 		{`SELECT * FROM regexp_split_to_table('a,b', ',', NULL)`, nil},
@@ -167,10 +168,14 @@ func TestPGTableFuncsW6_RegexpSplitToTable(t *testing.T) {
 		}
 	}
 
-	// Multiline anchor split with 'n' flag.
+	// Multiline anchor split with 'n' flag, and negated class excluding '\n' under 'n'/'p'.
 	got := pgTableFuncsW6Strings(t, db, `SELECT * FROM regexp_split_to_table($1, '^', 'n')`, "line1\nline2")
 	if want := []string{"line1\n", "line2"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("multiline ^: got %v, want %v", got, want)
+	}
+	got = pgTableFuncsW6Strings(t, db, `SELECT * FROM regexp_split_to_table($1, '[^a]+', 'n')`, "a\na")
+	if want := []string{"a\na"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("newline-sensitive negated class: got %v, want %v", got, want)
 	}
 
 	// Error cases.
@@ -179,6 +184,7 @@ func TestPGTableFuncsW6_RegexpSplitToTable(t *testing.T) {
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM regexp_split_to_table('a,b', '[invalid')`, "2201B", "invalid regular expression")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM regexp_split_to_table('a,b', ',') AS t(x text)`, "42601", "only allowed for functions returning")
 	pgTableFuncsW6AssertUnsupported(t, db, `SELECT * FROM regexp_split_to_table('a,b', ',', 'x')`)
+	pgTableFuncsW6AssertUnsupported(t, db, `SELECT * FROM regexp_split_to_table('abX', 'a+?|ab')`)
 }
 
 func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
@@ -268,10 +274,12 @@ func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{bad') AS x(a int)`, "22P02", "invalid input syntax for type json")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM jsonb_to_record('{bad') AS x(a int)`, "22P02", "invalid input syntax for type jsonb")
 
-	// Field conversion errors -> 22P02 / 22003.
+	// Field conversion errors -> 22P02 / 22003 / 22001.
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":"not_an_int"}') AS x(a int)`, "22P02", "invalid input syntax")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":true}') AS x(a int)`, "22P02", "invalid input syntax")
 	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"a":99999999999}') AS x(a int)`, "22003", "out of range")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"s":"abcdef"}') AS x(s varchar(3))`, "22001", "value too long for type character varying(3)")
+	pgTableFuncsW6AssertSQLState(t, db, `SELECT * FROM json_to_record('{"s":"abcd"}') AS x(s char(3))`, "22001", "value too long for type character(3)")
 
 	// Unsupported column type -> fail closed ErrUnsupportedSQL.
 	pgTableFuncsW6AssertUnsupported(t, db, `SELECT * FROM json_to_record('{"a":1}') AS x(a custom_unknown_type)`)
