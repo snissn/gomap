@@ -96,6 +96,12 @@ func TestNearPass_BooleanParsingAndPredicates(t *testing.T) {
 		{`SELECT bool '0'`, false},
 		{`SELECT 'TrUe'::text::boolean`, true},
 		{`SELECT '  OF '::text::boolean`, false},
+		{`SELECT 'true' IS TRUE`, true},
+		{`SELECT 'false' IS FALSE`, true},
+		{`SELECT 'of' IS FALSE`, true},
+		{`SELECT 'true' IS NOT FALSE`, true},
+		{`SELECT NULL IS UNKNOWN`, true},
+		{`SELECT 'true' IS NOT UNKNOWN`, true},
 	}
 	for _, tc := range validBools {
 		var got bool
@@ -110,6 +116,8 @@ func TestNearPass_BooleanParsingAndPredicates(t *testing.T) {
 	for _, bad := range []string{"test", "foo", "yeah", "nay", "o", "on_", "off_", "11", "000", ""} {
 		nearPassExpectErr(t, db, `SELECT bool '`+bad+`'`, `invalid input syntax for type boolean: "`+bad+`"`)
 	}
+	nearPassExpectErr(t, db, `SELECT 'notabool' IS TRUE`, `invalid input syntax for type boolean: "notabool"`)
+	nearPassExpectErr(t, db, `SELECT 'notabool' IS UNKNOWN`, `invalid input syntax for type boolean: "notabool"`)
 
 	// IS [NOT] TRUE / FALSE / UNKNOWN against a table with true, false, NULL.
 	if _, err := db.Exec(`CREATE TABLE np_bool3 (id BIGINT PRIMARY KEY, d TEXT, b BOOL)`); err != nil {
@@ -283,8 +291,8 @@ func TestNearPass_GCDLCMAndQuoteFuncs(t *testing.T) {
 	}{
 		{`SELECT gcd(0, 0)`, 0},
 		{`SELECT gcd(0, 6410818)`, 6410818},
-		{`SELECT gcd(61866666, 6410818)`, 2},
-		{`SELECT gcd(-61866666, 6410818)`, 2},
+		{`SELECT gcd(61866666, 6410818)`, 1466},
+		{`SELECT gcd(-61866666, 6410818)`, 1466},
 		{`SELECT gcd((-9223372036854775808)::int8, 1::int8)`, 1},
 		{`SELECT gcd((-9223372036854775808)::int8, 9223372036854775807::int8)`, 1},
 		{`SELECT gcd((-9223372036854775808)::int8, 4611686018427387904::int8)`, 4611686018427387904},
