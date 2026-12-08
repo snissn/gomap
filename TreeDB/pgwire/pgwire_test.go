@@ -1908,11 +1908,12 @@ func TestPGWire_SelectStarMatchesSQLProjection(t *testing.T) {
 			name:  "join_star",
 			query: `SELECT * FROM star_tbl a JOIN star_tbl b ON a.id = b.id`,
 			wantCols: []colDesc{
-				{Name: "_id", OID: OIDText, Format: FormatBinary},
-				{Name: "_doc", OID: OIDJSON, Format: FormatBinary},
+				{Name: "id", OID: OIDInt8, Format: FormatBinary},
+				{Name: "n", OID: OIDInt8, Format: FormatBinary},
+				{Name: "label", OID: OIDText, Format: FormatBinary},
 			},
-			wantCol: 1,
-			wantSub: `"alpha"`,
+			wantCol: 2,
+			wantSub: "alpha",
 		},
 	}
 	for _, tc := range cases {
