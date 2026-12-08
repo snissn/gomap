@@ -2331,6 +2331,24 @@ func (p *parser) parseComparison() (Expr, error) {
 			}
 			return &BinaryExpr{Op: op, Left: left, Right: right}, nil
 		}
+		if p.cur.Kind == TokTrue || p.cur.Kind == TokFalse {
+			want := p.cur.Kind == TokTrue
+			p.advance()
+			op := query.OpIsNotDistinctFrom
+			if negated {
+				op = query.OpIsDistinctFrom
+			}
+			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
+			return &BinaryExpr{Op: op, Left: coerced, Right: &LiteralExpr{Val: query.BoolValue(want)}}, nil
+		}
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Raw, "UNKNOWN") {
+			p.advance()
+			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
+			if negated {
+				return &UnaryExpr{Op: query.OpIsNotNull, Child: coerced}, nil
+			}
+			return &UnaryExpr{Op: query.OpIsNull, Child: coerced}, nil
+		}
 		if _, err := p.expect(TokNull); err != nil {
 			return nil, err
 		}

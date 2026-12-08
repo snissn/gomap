@@ -33,6 +33,29 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 			return false, fmt.Sprintf("value %q is out of range for type %s", s, shown), "", "22003", nil
 		}
 		return syntax("22P02")
+	case "INT2VECTOR":
+		pos := 0
+		for pos < len(s) {
+			for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\v' || s[pos] == '\f') {
+				pos++
+			}
+			if pos >= len(s) {
+				break
+			}
+			tokStart := pos
+			for pos < len(s) && !(s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\v' || s[pos] == '\f') {
+				pos++
+			}
+			tok := s[tokStart:pos]
+			if rangeErr, ok := pgParseInt2VectorElem(tok); !ok {
+				suffix := s[tokStart:]
+				if rangeErr {
+					return false, fmt.Sprintf("value %q is out of range for type smallint", suffix), "", "22003", nil
+				}
+				return false, fmt.Sprintf("invalid input syntax for type smallint: %q", suffix), "", "22P02", nil
+			}
+		}
+		return syntax("22P02")
 	case "FLOAT4", "REAL", "FLOAT8", "FLOAT", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
 		bits := 64
 		if base == "FLOAT4" || base == "REAL" {
@@ -76,6 +99,38 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 	default:
 		return syntax("22P02")
 	}
+}
+
+// pgParseInt2VectorElem validates a single int2vector token using PostgreSQL's
+// decimal-only signed 16-bit integer syntax (no 0x/0o/0b prefixes or '_'
+// separators). It checks signed decimal int16 overflow before rejecting
+// trailing non-digit characters (e.g., "50000x" reports rangeErr=true).
+func pgParseInt2VectorElem(tok string) (rangeErr bool, ok bool) {
+	if len(tok) == 0 {
+		return false, false
+	}
+	i := 0
+	if tok[i] == '+' || tok[i] == '-' {
+		i++
+	}
+	startDigits := i
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	if i == startDigits {
+		return false, false
+	}
+	_, err := strconv.ParseInt(tok[:i], 10, 16)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return true, false
+		}
+		return false, false
+	}
+	if i < len(tok) {
+		return false, false
+	}
+	return false, true
 }
 
 // pgHasPGIntSyntax reports whether s is a syntactically valid PostgreSQL
