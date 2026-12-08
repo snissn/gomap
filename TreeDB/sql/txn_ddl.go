@@ -501,40 +501,46 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}
 
 	// Document collection without strict RowSchema: update DeclaredColumns.
-	if meta.Options.RowSchema == nil {
-		if colDef.Name == "_id" {
-			return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
-		}
-		if colDef.AutoIncrement {
-			return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-		}
-		if !colDef.Nullable {
-			return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
-		}
-		var existingDeclared []string
-		if meta.Options.DeclaredColumns != nil {
-			existingDeclared = *meta.Options.DeclaredColumns
-		}
-		for _, existing := range existingDeclared {
-			if existing == colDef.Name {
-				return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
+	// Explicitly empty ENGINE = row tables promote to a strict RowSchema on first ADD COLUMN.
+	rowSchema := meta.Options.RowSchema
+	if rowSchema == nil {
+		if isExplicitZeroColumnTable(meta) && engine == collections.EngineRow {
+			rowSchema = &collections.RowSchema{}
+		} else {
+			if colDef.Name == "_id" {
+				return nil, fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 			}
+			if colDef.AutoIncrement {
+				return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
+			if !colDef.Nullable {
+				return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
+			var existingDeclared []string
+			if meta.Options.DeclaredColumns != nil {
+				existingDeclared = *meta.Options.DeclaredColumns
+			}
+			for _, existing := range existingDeclared {
+				if existing == colDef.Name {
+					return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
+				}
+			}
+			extended := make([]string, len(existingDeclared)+1)
+			copy(extended, existingDeclared)
+			extended[len(existingDeclared)] = colDef.Name
+			newMeta := meta
+			newMeta.Options.DeclaredColumns = &extended
+			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(0), nil
 		}
-		extended := make([]string, len(existingDeclared)+1)
-		copy(extended, existingDeclared)
-		extended[len(existingDeclared)] = colDef.Name
-		newMeta := meta
-		newMeta.Options.DeclaredColumns = &extended
-		if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
-			return nil, err
-		}
-		return driver.RowsAffected(0), nil
 	}
 
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
 		return nil, fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
 	}
-	for _, existing := range meta.Options.RowSchema.Columns {
+	for _, existing := range rowSchema.Columns {
 		if existing.Name == colDef.Name {
 			return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 		}
@@ -554,7 +560,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
-	oldCols := meta.Options.RowSchema.Columns
+	oldCols := rowSchema.Columns
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
 	copy(newCols, oldCols)
 	newCols[len(oldCols)] = collections.RowColumnDef{
@@ -565,9 +571,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
-		OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs,
-		CheckConstraints:     slices.Clone(meta.Options.RowSchema.CheckConstraints),
-		ForeignKeys:          slices.Clone(meta.Options.RowSchema.ForeignKeys),
+		OrderedPrimaryKeyIDs: rowSchema.OrderedPrimaryKeyIDs,
+		CheckConstraints:     slices.Clone(rowSchema.CheckConstraints),
+		ForeignKeys:          slices.Clone(rowSchema.ForeignKeys),
 	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
 		return nil, err
@@ -575,7 +581,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 
 	newMeta := meta
 	newMeta.Options.RowSchema = newSchema
-	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+	if meta.Options.DeclaredColumns != nil {
 		extended := append(append([]string(nil), (*meta.Options.DeclaredColumns)...), colDef.Name)
 		newMeta.Options.DeclaredColumns = &extended
 	}

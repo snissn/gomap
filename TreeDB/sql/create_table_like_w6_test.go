@@ -50,6 +50,18 @@ func TestCreateTableEmptyColumnListW6(t *testing.T) {
 	createTableLikeExec(t, db, `CREATE TABLE empty_t ()`)
 	createTableLikeExec(t, db, `CREATE TABLE IF NOT EXISTS empty_t ()`)
 	createTableLikeExec(t, db, `CREATE TABLE empty_row () ENGINE = row`)
+	createTableLikeExec(t, db, `ALTER TABLE empty_row ADD COLUMN a INT`)
+	if _, err := db.Exec(`INSERT INTO empty_row (a) VALUES ('not-an-int')`); err == nil {
+		t.Fatalf("expected INT type error on empty_row after ALTER TABLE ADD COLUMN a INT")
+	}
+	createTableLikeExec(t, db, `INSERT INTO empty_row (a) VALUES (42)`)
+	var gotRowA int
+	if err := db.QueryRow(`SELECT a FROM empty_row`).Scan(&gotRowA); err != nil {
+		t.Fatalf("SELECT a FROM empty_row: %v", err)
+	}
+	if gotRowA != 42 {
+		t.Fatalf("empty_row.a = %d, want 42", gotRowA)
+	}
 	createTableLikeExec(t, db, `CREATE TABLE empty_doc () ENGINE = document`)
 
 	// Zero-column table should exist, expose 0 columns on SELECT *, and reject unknown columns on INSERT.
