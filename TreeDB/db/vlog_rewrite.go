@@ -451,6 +451,8 @@ func valuelogBlockCodecFromDB(codec ValueLogBlockCodec) valuelog.BlockCodec {
 		return valuelog.BlockCodecLZ4
 	case ValueLogBlockZSTD:
 		return valuelog.BlockCodecZSTD
+	case ValueLogBlockMinLZ:
+		return valuelog.BlockCodecMinLZ
 	default:
 		return valuelog.BlockCodecSnappy
 	}
@@ -471,7 +473,7 @@ func leafPageBlockCodecFromOptionsWithZSTD(compressionMode ValueLogCompressionMo
 	}
 	switch compressionMode {
 	case ValueLogCompressionAuto:
-		if codec == valuelog.BlockCodecLZ4 || codec == valuelog.BlockCodecZSTD {
+		if codec == valuelog.BlockCodecLZ4 || codec == valuelog.BlockCodecZSTD || codec == valuelog.BlockCodecMinLZ {
 			return codec
 		}
 		if autoPolicy == ValueLogAutoThroughput {

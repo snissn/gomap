@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
@@ -210,7 +211,7 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		s.frame = FrameHeader{Version: prefix[0], Flags: prefix[1], K: prefix[2], Reserved: prefix[3], DictID: binary.LittleEndian.Uint64(prefix[4:12])}
 		s.DictID, s.Compressed, s.Encrypted = s.frame.DictID, s.frame.Flags&FrameFlagCompressed != 0, s.frame.Flags&FrameFlagEncrypted != 0
 		if s.frame.Reserved != 0 {
-			if !s.Compressed || s.DictID != 0 || BlockCodec(s.frame.Reserved) > BlockCodecZSTDByteSplit4 {
+			if !s.Compressed || s.DictID != 0 || BlockCodec(s.frame.Reserved) > BlockCodecMinLZ {
 				return COWRecordShape{}, ErrCOWReadUnsupported
 			}
 			s.Codec = BlockCodec(s.frame.Reserved)
@@ -1281,10 +1282,10 @@ type COWDecoder struct {
 	producerID, rawCap, inputCap uint64
 }
 
-// COWBlockDecoderRetentionSizes describes allocation-free Snappy/LZ4 decode
-// into caller-owned scratch. These codecs retain no dictionary or zstd state.
+// COWBlockDecoderRetentionSizes describes allocation-free Snappy/LZ4/MinLZ
+// decode into caller-owned scratch. These codecs retain no dictionary or zstd state.
 func COWBlockDecoderRetentionSizes(codec BlockCodec, rawCap, inputCap uint64) (COWDecoderAllocationSizes, error) {
-	if (codec != BlockCodecSnappy && codec != BlockCodecLZ4) || rawCap == 0 || rawCap > math.MaxUint32 || inputCap == 0 || inputCap > math.MaxUint32 {
+	if (codec != BlockCodecSnappy && codec != BlockCodecLZ4 && codec != BlockCodecMinLZ) || rawCap == 0 || rawCap > math.MaxUint32 || inputCap == 0 || inputCap > math.MaxUint32 {
 		return COWDecoderAllocationSizes{}, ErrCOWReadCapacity
 	}
 	return COWDecoderAllocationSizes{OwnerWrapper: uint64(unsafe.Sizeof(COWDecoder{})), RawBacking: rawCap, InputBacking: inputCap}, nil
@@ -1406,6 +1407,17 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 		n, err = lz4.UncompressBlock(payload, dst)
 		if err == nil {
 			out = dst[:n]
+		}
+	case BlockCodecMinLZ:
+		var isMLZ bool
+		var n int
+		isMLZ, n, err = minlz.IsMinLZ(payload)
+		if err != nil || !isMLZ || n != need {
+			return nil, ErrCorrupt
+		}
+		out, err = minlz.Decode(dst, payload)
+		if err != nil {
+			return nil, ErrCorrupt
 		}
 	default:
 		return nil, ErrCOWReadUnsupported

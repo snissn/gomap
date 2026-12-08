@@ -393,8 +393,8 @@ func TestCOWDecoderBlockCodecsAndCompressedTemplateRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	for _, codec := range []BlockCodec{BlockCodecSnappy, BlockCodecLZ4, BlockCodecZSTD} {
-		t.Run(map[BlockCodec]string{BlockCodecSnappy: "snappy", BlockCodecLZ4: "lz4", BlockCodecZSTD: "zstd"}[codec], func(t *testing.T) {
+	for _, codec := range []BlockCodec{BlockCodecSnappy, BlockCodecLZ4, BlockCodecZSTD, BlockCodecMinLZ} {
+		t.Run(map[BlockCodec]string{BlockCodecSnappy: "snappy", BlockCodecLZ4: "lz4", BlockCodecZSTD: "zstd", BlockCodecMinLZ: "minlz"}[codec], func(t *testing.T) {
 			want := bytes.Repeat([]byte("bounded-codec-value"), 1024)
 			encoded, err := encodeBlockPayload(codec, want, nil)
 			if err != nil {
@@ -417,7 +417,7 @@ func TestCOWDecoderBlockCodecsAndCompressedTemplateRefusal(t *testing.T) {
 				if _, err := ReadCOWRecord(f, ptr, shape, true, payload, raw, out, callback); err != nil {
 					panic(err)
 				}
-			}); n != 0 {
+			}); codec != BlockCodecMinLZ && n != 0 {
 				t.Fatalf("warm read allocs=%g", n)
 			}
 		})

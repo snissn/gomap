@@ -1,9 +1,11 @@
 package valuelog
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
@@ -19,6 +21,7 @@ const (
 	BlockCodecLZ4
 	BlockCodecZSTD
 	BlockCodecZSTDByteSplit4
+	BlockCodecMinLZ
 )
 
 // UnsupportedBlockCodecError reports an unknown per-frame block codec ID.
@@ -32,7 +35,7 @@ func (e UnsupportedBlockCodecError) Error() string {
 
 func normalizeBlockCodec(codec BlockCodec) BlockCodec {
 	switch codec {
-	case BlockCodecSnappy, BlockCodecLZ4, BlockCodecZSTD, BlockCodecZSTDByteSplit4:
+	case BlockCodecSnappy, BlockCodecLZ4, BlockCodecZSTD, BlockCodecZSTDByteSplit4, BlockCodecMinLZ:
 		return codec
 	default:
 		return BlockCodecSnappy
@@ -144,6 +147,24 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 		mode := detectByteSplit4Mode(raw)
 		rot1 := mode == byteSplit4Rot1
 		return encodeByteSplit4PayloadWithScratch(raw, dst, rot1, scratch)
+	case BlockCodecMinLZ:
+		need := minlz.MaxEncodedLen(len(raw))
+		if need < 0 {
+			return nil, errEncodedTooLarge
+		}
+		if cap(dst) < need {
+			dst = make([]byte, need)
+		} else {
+			dst = dst[:need]
+		}
+		out, err := minlz.Encode(dst, raw, minlz.LevelFastestSIMD)
+		if err != nil {
+			if errors.Is(err, minlz.ErrTooLarge) {
+				return nil, errEncodedTooLarge
+			}
+			return nil, err
+		}
+		return out, nil
 	default:
 		return nil, UnsupportedBlockCodecError{CodecID: uint8(codec)}
 	}
@@ -217,6 +238,25 @@ func decodeBlockPayload(codecID uint8, payload []byte, rawLen uint32, dst []byte
 		return out, nil
 	case BlockCodecZSTDByteSplit4:
 		return decodeByteSplit4Payload(payload, rawLen, dst)
+	case BlockCodecMinLZ:
+		need := int(rawLen)
+		isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
+		if err != nil || !isMLZ || decodedLen != need {
+			return nil, ErrCorrupt
+		}
+		if cap(dst) < need {
+			dst = make([]byte, need)
+		} else {
+			dst = dst[:need]
+		}
+		out, err := minlz.Decode(dst, payload)
+		if err != nil {
+			return nil, ErrCorrupt
+		}
+		if uint32(len(out)) != rawLen {
+			return nil, ErrCorrupt
+		}
+		return out, nil
 	default:
 		return nil, UnsupportedBlockCodecError{CodecID: codecID}
 	}

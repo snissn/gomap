@@ -44,6 +44,7 @@ const (
 	ValueLogBlockSnappy = db.ValueLogBlockSnappy
 	ValueLogBlockLZ4    = db.ValueLogBlockLZ4
 	ValueLogBlockZSTD   = db.ValueLogBlockZSTD
+	ValueLogBlockMinLZ  = db.ValueLogBlockMinLZ
 )
 
 type ValueLogAutoPolicy = db.ValueLogAutoPolicy

@@ -63,7 +63,7 @@ type FrameHeader struct {
 	K       uint8
 	// Reserved stores per-frame metadata:
 	//   - For compressed block frames (Flags&FrameFlagCompressed, DictID==0),
-	//     this holds the BlockCodec ID (Snappy, LZ4, or ZSTD).
+	//     this holds the BlockCodec ID (Snappy, LZ4, ZSTD, ZSTDByteSplit4, or MinLZ).
 	//   - For compressed dict frames (Flags&FrameFlagCompressed, DictID!=0),
 	//     0 selects ZSTD-dict and uint8(BlockCodecLZ4) selects LZ4-dict.
 	Reserved uint8

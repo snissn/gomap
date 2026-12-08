@@ -56,7 +56,7 @@ const (
 
 const vlogAutoCandidateCount = int(vlogAutoCandidateBlockZSTD) + 1
 
-const vlogBlockCodecCount = 3
+const vlogBlockCodecCount = 4
 
 const vlogBlockKBucketCount = 8
 
@@ -171,6 +171,8 @@ func normalizeVlogBlockCodec(v uint8) valuelog.BlockCodec {
 		return valuelog.BlockCodecLZ4
 	case 2:
 		return valuelog.BlockCodecZSTD
+	case 3:
+		return valuelog.BlockCodecMinLZ
 	default:
 		return valuelog.BlockCodecSnappy
 	}
@@ -182,6 +184,8 @@ func normalizeSelectorBlockCodec(codec valuelog.BlockCodec) valuelog.BlockCodec 
 		return valuelog.BlockCodecLZ4
 	case valuelog.BlockCodecZSTD:
 		return valuelog.BlockCodecZSTD
+	case valuelog.BlockCodecMinLZ:
+		return valuelog.BlockCodecMinLZ
 	default:
 		return valuelog.BlockCodecSnappy
 	}
@@ -193,6 +197,8 @@ func vlogBlockCodecIndex(codec valuelog.BlockCodec) int {
 		return 1
 	case valuelog.BlockCodecZSTD:
 		return 2
+	case valuelog.BlockCodecMinLZ:
+		return 3
 	default:
 		return 0
 	}
@@ -204,6 +210,8 @@ func vlogBlockCodecSuffix(idx int) string {
 		return "lz4"
 	case 2:
 		return "zstd"
+	case 3:
+		return "minlz"
 	default:
 		return "snappy"
 	}
@@ -1724,7 +1732,7 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 	}
 	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
 	case vlogCompressionDefault, vlogCompressionAuto:
-		if configured == valuelog.BlockCodecLZ4 || configured == valuelog.BlockCodecZSTD {
+		if configured == valuelog.BlockCodecLZ4 || configured == valuelog.BlockCodecZSTD || configured == valuelog.BlockCodecMinLZ {
 			return configured, false
 		}
 		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {

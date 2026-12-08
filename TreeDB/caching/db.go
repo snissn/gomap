@@ -9183,7 +9183,7 @@ type Options struct {
 	// 3=dict, 4=auto.
 	ValueLogCompression uint8
 	// ValueLogBlockCodec selects block codec when block compression is enabled:
-	// 0=snappy, 1=lz4.
+	// 0=snappy, 1=lz4, 2=zstd, 3=minlz.
 	ValueLogBlockCodec uint8
 	// ValueLogAllowOuterLeafZSTD opts live outer-leaf (leaf_vlog) writes into
 	// ZSTD / Dict-ZSTD when ValueLogBlockCodec is ZSTD.
