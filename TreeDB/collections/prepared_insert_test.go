@@ -1470,13 +1470,25 @@ func TestPreparedInsertRejectsUnsupportedStructuralShapesBeforeCommit(t *testing
 		deep += `{"nested":`
 	}
 	deep += `true` + strings.Repeat("}", preparedSemanticStreamMaxCursorDepth+1) + `}`
+	deepID := []byte("shape-deep")
+	preparedDeep, err := col.PrepareInsertBatchOwned([][]byte{deepID}, [][]byte{[]byte(deep)}, preparedInsertTestRequestLimit)
+	if err != nil {
+		t.Fatalf("deep valid JSON prepared error=%v, want collector handoff success", err)
+	}
+	if _, err := preparedDeep.Commit(); err != nil {
+		t.Fatalf("deep valid JSON commit error=%v", err)
+	}
+	if got, err := col.Get(deepID); err != nil || got == nil {
+		t.Fatalf("deep valid JSON Get=%s, err=%v", got, err)
+	}
+
 	wide := `{"row_id":2,"kind":"wide"`
 	for i := 0; i < preparedSemanticStreamMaxCursorDescriptors+1; i++ {
 		wide += fmt.Sprintf(`,"field_%d":%d`, i, i)
 	}
 	wide += `}`
 	oversize := `{"row_id":3,"kind":"oversize","extra":"` + strings.Repeat("x", preparedInsertMaxDocumentBytes) + `"}`
-	for i, document := range []string{deep, wide, oversize} {
+	for i, document := range []string{wide, oversize} {
 		id := []byte(fmt.Sprintf("shape-%d", i))
 		if _, err := col.PrepareInsertBatchOwned([][]byte{id}, [][]byte{[]byte(document)}, 32<<20); !errors.Is(err, ErrPreparedInsertResourceLimit) || errors.Is(err, ErrPreparedInsertIneligible) {
 			t.Errorf("shape %d prepared error=%v, want resource limit", i, err)
@@ -1952,5 +1964,126 @@ func TestWrapPreparedOrderedRootLimitErrorPreservesPostWALFailures(t *testing.T)
 	}
 	if got := wrapPreparedOrderedRootLimitError(intent, profileErr); !errors.Is(got, ErrPreparedInsertResourceLimit) {
 		t.Fatalf("unassigned intent profileErr=%v, want ErrPreparedInsertResourceLimit", got)
+	}
+}
+
+func TestPreparedInsertSemanticStreamDeepNestedJSONRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	defer func() { _ = d.Close() }()
+
+	col := createColumnRetainedSemanticStreamCollection(t, d, "deep_events")
+
+	const deepLevels = columnRetainedSemanticStreamV1JSONCursorMaxDepth + 32 // 1056 > 1024
+
+	// 1) >1,024-level nested JSON object within preparedInsertMaxDocumentBytes (128 KiB).
+	var deepObj strings.Builder
+	deepObj.WriteString(`{"row_id":1,"kind":"deep_obj","extra":`)
+	for range deepLevels {
+		deepObj.WriteString(`{"a":`)
+	}
+	deepObj.WriteString(`true`)
+	deepObj.WriteString(strings.Repeat(`}`, deepLevels))
+	deepObj.WriteString(`}`)
+	deepObjDoc := []byte(deepObj.String())
+	if len(deepObjDoc) > preparedInsertMaxDocumentBytes {
+		t.Fatalf("deepObjDoc=%d exceeds preparedInsertMaxDocumentBytes=%d", len(deepObjDoc), preparedInsertMaxDocumentBytes)
+	}
+
+	// 2) >1,024-level nested JSON array within preparedInsertMaxDocumentBytes (128 KiB).
+	var deepArr strings.Builder
+	deepArr.WriteString(`{"row_id":2,"kind":"deep_arr","extra":`)
+	deepArr.WriteString(strings.Repeat(`[`, deepLevels))
+	deepArr.WriteString(`42`)
+	deepArr.WriteString(strings.Repeat(`]`, deepLevels))
+	deepArr.WriteString(`}`)
+	deepArrDoc := []byte(deepArr.String())
+	if len(deepArrDoc) > preparedInsertMaxDocumentBytes {
+		t.Fatalf("deepArrDoc=%d exceeds preparedInsertMaxDocumentBytes=%d", len(deepArrDoc), preparedInsertMaxDocumentBytes)
+	}
+
+	// 3) Ordinary shallow document in the same prepared batch to verify cursor reuse
+	//    remains clean after fallback rows.
+	normalDoc := []byte(`{"row_id":3,"kind":"normal","extra":{"note":"ok"}}`)
+
+	ids := [][]byte{[]byte("deep-obj"), []byte("deep-arr"), []byte("normal-row")}
+	docs := [][]byte{deepObjDoc, deepArrDoc, normalDoc}
+
+	prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+	if err != nil {
+		t.Fatalf("PrepareInsertBatchOwned with >1024-depth valid JSON failed: %v", err)
+	}
+	if _, err := prepared.Commit(); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	// Also insert the same documents via ordinary InsertBatch on a sibling
+	// collection to verify exact byte-for-byte Collection.Get parity.
+	ordinaryCol := createColumnRetainedSemanticStreamCollection(t, d, "deep_events_ordinary")
+	if _, err := ordinaryCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("ordinary InsertBatch: %v", err)
+	}
+
+	for i, id := range ids {
+		got, err := col.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if !bytes.Equal(got, docs[i]) {
+			t.Fatalf("Get(%s) mismatch:\ngot  len=%d prefix=%q suffix=%q\nwant len=%d prefix=%q suffix=%q",
+				id,
+				len(got), string(got[:min(len(got), 80)]), string(got[max(0, len(got)-80):]),
+				len(docs[i]), string(docs[i][:min(len(docs[i]), 80)]), string(docs[i][max(0, len(docs[i])-80):]),
+			)
+		}
+		ordinaryGot, err := ordinaryCol.Get(id)
+		if err != nil {
+			t.Fatalf("ordinary Get(%s): %v", id, err)
+		}
+		if !bytes.Equal(got, ordinaryGot) {
+			t.Fatalf("Get(%s) parity mismatch vs ordinary InsertBatch: prepared len=%d ordinary len=%d", id, len(got), len(ordinaryGot))
+		}
+	}
+
+	// 4) Malformed >1,024-level JSON must still be rejected cleanly with no row visible.
+	malformedID := []byte("deep-malformed")
+	malformedDoc := append(append([]byte(nil), deepObjDoc[:len(deepObjDoc)-1]...), []byte(`,"bad":truX}`)...)
+	if _, err := col.PrepareInsertBatchOwned([][]byte{malformedID}, [][]byte{malformedDoc}, preparedInsertTestRequestLimit); err == nil {
+		t.Fatalf("PrepareInsertBatchOwned accepted malformed deep JSON")
+	}
+	if got, err := col.Get(malformedID); err != nil || got != nil {
+		t.Fatalf("malformed deep JSON became visible: got=%q err=%v", got, err)
+	}
+
+	// 5) Valid JSON exceeding encoding/json's 10,000-level decoder nesting bound
+	//    (still <128 KiB) must be rejected pre-commit so no unreadable row is published.
+	const decoderExceededLevels = 12000
+	var tooDeepArr strings.Builder
+	tooDeepArr.WriteString(`{"row_id":4,"kind":"too_deep_arr","extra":`)
+	tooDeepArr.WriteString(strings.Repeat(`[`, decoderExceededLevels))
+	tooDeepArr.WriteString(`1`)
+	tooDeepArr.WriteString(strings.Repeat(`]`, decoderExceededLevels))
+	tooDeepArr.WriteString(`}`)
+	tooDeepArrDoc := []byte(tooDeepArr.String())
+	if len(tooDeepArrDoc) > preparedInsertMaxDocumentBytes {
+		t.Fatalf("tooDeepArrDoc=%d exceeds preparedInsertMaxDocumentBytes=%d", len(tooDeepArrDoc), preparedInsertMaxDocumentBytes)
+	}
+	tooDeepID := []byte("too-deep-arr")
+	if _, err := col.PrepareInsertBatchOwned([][]byte{tooDeepID}, [][]byte{tooDeepArrDoc}, preparedInsertTestRequestLimit); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("12000-level nested array err=%v, want ErrPreparedInsertResourceLimit", err)
+	}
+	if got, err := col.Get(tooDeepID); err != nil || got != nil {
+		t.Fatalf("12000-level nested array became visible: got=%q err=%v", got, err)
+	}
+
+	// 6) Oversized >128 KiB document must still be rejected with ErrPreparedInsertResourceLimit.
+	oversizeID := []byte("oversize-doc")
+	oversizeDoc := []byte(`{"row_id":5,"kind":"oversize","extra":"` + strings.Repeat("x", preparedInsertMaxDocumentBytes) + `"}`)
+	if _, err := col.PrepareInsertBatchOwned([][]byte{oversizeID}, [][]byte{oversizeDoc}, preparedInsertTestRequestLimit); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("oversized doc err=%v, want ErrPreparedInsertResourceLimit", err)
+	}
+	if got, err := col.Get(oversizeID); err != nil || got != nil {
+		t.Fatalf("oversized doc became visible: got=%q err=%v", got, err)
 	}
 }

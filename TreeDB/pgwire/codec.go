@@ -151,6 +151,10 @@ func MapError(err error) *PGError {
 	if errors.As(err, &pgErr) {
 		return pgErr
 	}
+	var stateErr *tdbsql.SQLStateError
+	if errors.As(err, &stateErr) {
+		return &PGError{Code: stateErr.Code, Message: stateErr.Message}
+	}
 	if errors.Is(err, context.Canceled) {
 		return &PGError{Code: SQLStateQueryCanceled, Message: "canceling statement due to user request"}
 	}

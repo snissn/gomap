@@ -269,6 +269,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	// JOIN -> Lookup.
 	if c.stmt.Join != nil {
 		j := c.stmt.Join
+		if j.OnExpr != nil {
+			return plan, fmt.Errorf("%w: general JOIN ON conditions require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
+		}
 		localField, foreignField, err := c.resolveJoinOn(j.LeftField, j.RightField)
 		if err != nil {
 			return plan, err
