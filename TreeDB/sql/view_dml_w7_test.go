@@ -353,3 +353,56 @@ func TestW7ViewDMLNonUpdatableFailClosed(t *testing.T) {
 	_, err = db.Exec(`UPDATE v_dup_base SET v1 = 1, v2 = 2 WHERE id = 1`)
 	w7ViewDMLAssertNotUpdatable(t, err, "UPDATE duplicate base column")
 }
+
+func TestW7ViewDMLMultiTableAndCorrelatedExists(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	w7ViewDMLExec(t, db, `CREATE TABLE t_base (id INT PRIMARY KEY, val INT, secret INT) ENGINE = row`)
+	w7ViewDMLExec(t, db, `CREATE TABLE aux (id INT PRIMARY KEY, val INT) ENGINE = row`)
+	w7ViewDMLExec(t, db, `INSERT INTO t_base VALUES (1, 10, 999), (2, 20, 888)`)
+	w7ViewDMLExec(t, db, `INSERT INTO aux VALUES (1, 77)`)
+	w7ViewDMLExec(t, db, `CREATE VIEW v_proj AS SELECT id AS vid, val AS vv FROM t_base`)
+
+	// Unqualified 'val' is NOT exposed by v_proj (which renamed it to vv), so it must
+	// bind to aux.val rather than being shadowed by hidden base column t_base.val.
+	if n := w7ViewDMLExec(t, db, `UPDATE v_proj SET vv = val FROM aux WHERE v_proj.vid = aux.id`); n != 1 {
+		t.Fatalf("UPDATE ... FROM unqualified aux column: affected=%d, want 1", n)
+	}
+	var gotVal int64
+	if err := db.QueryRow(`SELECT val FROM t_base WHERE id = 1`).Scan(&gotVal); err != nil {
+		t.Fatalf("select val id=1: %v", err)
+	}
+	if gotVal != 77 {
+		t.Fatalf("t_base.val id=1 = %d, want 77 (from aux.val, not shadowed t_base.val)", gotVal)
+	}
+
+	// Hidden base column 'secret' (not in v_proj and not in aux) must fail closed.
+	_, err := db.Exec(`UPDATE v_proj SET vv = secret FROM aux WHERE v_proj.vid = aux.id`)
+	w7ViewDMLAssertNotUpdatable(t, err, "UPDATE ... FROM hidden base column")
+
+	// Correlated EXISTS referencing view alias/column (v_proj.vid) in UPDATE ... FROM.
+	if n := w7ViewDMLExec(t, db, `UPDATE v_proj SET vv = 123 FROM aux AS src WHERE v_proj.vid = src.id AND EXISTS (SELECT 1 FROM aux WHERE aux.id = v_proj.vid)`); n != 1 {
+		t.Fatalf("UPDATE ... FROM with correlated EXISTS: affected=%d, want 1", n)
+	}
+	if err := db.QueryRow(`SELECT val FROM t_base WHERE id = 1`).Scan(&gotVal); err != nil {
+		t.Fatalf("select val after EXISTS update: %v", err)
+	}
+	if gotVal != 123 {
+		t.Fatalf("t_base.val after EXISTS update = %d, want 123", gotVal)
+	}
+
+	// Single-table DELETE with correlated EXISTS referencing v_proj.vid.
+	if n := w7ViewDMLExec(t, db, `DELETE FROM v_proj WHERE EXISTS (SELECT 1 FROM aux WHERE aux.id = v_proj.vid)`); n != 1 {
+		t.Fatalf("DELETE with correlated EXISTS: affected=%d, want 1", n)
+	}
+	var remaining int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t_base`).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("remaining rows = %d, want 1", remaining)
+	}
+}

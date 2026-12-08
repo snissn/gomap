@@ -190,7 +190,7 @@ func resolveUpdatableViewSQL(
 
 	var rewrittenStepWhere Expr
 	if stepWhere != nil {
-		if rewrittenStepWhere, err = rewriteViewExpr(stepWhere, viewExprRewriteOpts{spec: innerSpec, op: op, viewName: viewName}); err != nil {
+		if rewrittenStepWhere, err = rewriteViewExpr(stepWhere, viewExprRewriteOpts{mgr: mgr, spec: innerSpec, op: op, viewName: viewName}); err != nil {
 			return nil, err
 		}
 	}
@@ -313,15 +313,104 @@ func combinePredicatesAnd(left, right Expr) Expr {
 	return &BinaryExpr{Op: query.OpAnd, Left: left, Right: right}
 }
 
+type extraSourceScope struct {
+	qual  string
+	cols  map[string]bool
+	known bool
+}
+
+func collectDMLExtraSources(mgr *collections.CollectionManager, from *TableRef, joins []*JoinClause) []extraSourceScope {
+	if from == nil {
+		return nil
+	}
+	sources := make([]extraSourceScope, 0, 1+len(joins))
+	addRef := func(ref TableRef) {
+		qual := ref.Alias
+		if qual == "" {
+			qual = ref.Name
+		}
+		cols, known := collectTableRefColumnsSeen(ref, mgr, nil, map[string]bool{})
+		sources = append(sources, extraSourceScope{qual: qual, cols: cols, known: known})
+	}
+	addRef(*from)
+	for _, j := range joins {
+		if j == nil {
+			continue
+		}
+		addRef(TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias, ColumnAliases: j.ColumnAliases})
+	}
+	return sources
+}
+
+func exprContainsSubquery(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *ExistsExpr, *SubqueryExpr, *InSubqueryExpr:
+		return true
+	case *BinaryExpr:
+		return exprContainsSubquery(n.Left) || exprContainsSubquery(n.Right)
+	case *UnaryExpr:
+		return exprContainsSubquery(n.Child)
+	case *InExpr:
+		if exprContainsSubquery(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprContainsSubquery(item) {
+				return true
+			}
+		}
+	case *BetweenExpr:
+		return exprContainsSubquery(n.Child) || exprContainsSubquery(n.Low) || exprContainsSubquery(n.High)
+	case *LikeExpr:
+		return exprContainsSubquery(n.Child) || exprContainsSubquery(n.Pattern)
+	case *JSONPathExpr:
+		return exprContainsSubquery(n.Target)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprContainsSubquery(a) {
+				return true
+			}
+		}
+	case *CastExpr:
+		return exprContainsSubquery(n.Expr)
+	case *ArrayExpr:
+		for _, el := range n.Elements {
+			if exprContainsSubquery(el) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return exprContainsSubquery(n.Target) || exprContainsSubquery(n.Index)
+	case *CaseExpr:
+		if exprContainsSubquery(n.Operand) || exprContainsSubquery(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprContainsSubquery(w.Cond) || exprContainsSubquery(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type viewExprRewriteOpts struct {
+	mgr             *collections.CollectionManager
 	spec            *updatableViewSpec
 	stripFrom       *TableRef
 	origTable       string
 	origAlias       string
 	rewrittenAlias  string
 	hasExtraSources bool
+	extraSources    []extraSourceScope
 	allowExcluded   bool
 	qualifyBase     string
+	inSubquery      bool
+	innerAliases    map[string]bool
+	innerCols       map[string]bool
 	op              string
 	viewName        string
 }
@@ -480,13 +569,23 @@ func rewriteViewExpr(e Expr, opts viewExprRewriteOpts) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &InSubqueryExpr{Child: c, Query: n.Query, Negated: n.Negated}, nil
+		q, err := rewriteCorrelatedSubquerySelect(n.Query, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &InSubqueryExpr{Child: c, Query: q, Negated: n.Negated}, nil
 	case *SubqueryExpr:
-		cp := *n
-		return &cp, nil
+		q, err := rewriteCorrelatedSubquerySelect(n.Query, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &SubqueryExpr{Query: q}, nil
 	case *ExistsExpr:
-		cp := *n
-		return &cp, nil
+		q, err := rewriteCorrelatedSubquerySelect(n.Query, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &ExistsExpr{Query: q, Negated: n.Negated}, nil
 	case *WindowExpr:
 		var fn *FuncExpr
 		if n.Func != nil {
@@ -518,6 +617,129 @@ func rewriteViewExpr(e Expr, opts viewExprRewriteOpts) (Expr, error) {
 	}
 }
 
+func rewriteCorrelatedSubquerySelect(sub *SelectStmt, opts viewExprRewriteOpts) (*SelectStmt, error) {
+	if sub == nil || opts.spec == nil {
+		return sub, nil
+	}
+	innerAliases, innerCols := collectInnerScope(sub, opts.mgr, nil)
+	mergedAliases := make(map[string]bool, len(opts.innerAliases)+len(innerAliases)+len(sub.With))
+	for k, v := range opts.innerAliases {
+		mergedAliases[k] = v
+	}
+	for k, v := range innerAliases {
+		mergedAliases[k] = v
+	}
+	for _, cte := range sub.With {
+		if cte != nil && cte.Name != "" {
+			mergedAliases[cte.Name] = true
+		}
+	}
+	var mergedCols map[string]bool
+	if innerCols != nil && (!opts.inSubquery || opts.innerCols != nil) {
+		mergedCols = make(map[string]bool, len(opts.innerCols)+len(innerCols))
+		for k, v := range opts.innerCols {
+			mergedCols[k] = v
+		}
+		for k, v := range innerCols {
+			mergedCols[k] = v
+		}
+	}
+
+	subOpts := opts
+	subOpts.inSubquery = true
+	subOpts.innerAliases = mergedAliases
+	subOpts.innerCols = mergedCols
+
+	cp := *sub
+	var err error
+	if cp.Where, err = rewriteViewExpr(sub.Where, subOpts); err != nil {
+		return nil, err
+	}
+	if cp.Having, err = rewriteViewExpr(sub.Having, subOpts); err != nil {
+		return nil, err
+	}
+	if len(sub.Select) > 0 {
+		items := make([]SelectItem, len(sub.Select))
+		for i, item := range sub.Select {
+			if item.Star {
+				items[i] = item
+				continue
+			}
+			rw, err := rewriteViewExpr(item.Expr, subOpts)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = SelectItem{Expr: rw, Alias: item.Alias}
+		}
+		cp.Select = items
+	}
+	if cp.GroupBy, err = rewriteViewExprSlice(sub.GroupBy, subOpts); err != nil {
+		return nil, err
+	}
+	if len(sub.OrderBy) > 0 {
+		obs := make([]OrderByItem, len(sub.OrderBy))
+		for i, ob := range sub.OrderBy {
+			rw, err := rewriteViewExpr(ob.Expr, subOpts)
+			if err != nil {
+				return nil, err
+			}
+			obs[i] = OrderByItem{Expr: rw, Desc: ob.Desc, NullsLast: ob.NullsLast, HasNullsOrder: ob.HasNullsOrder}
+		}
+		cp.OrderBy = obs
+	}
+	if sub.Join != nil && sub.Join.OnExpr != nil {
+		jc := *sub.Join
+		if jc.OnExpr, err = rewriteViewExpr(sub.Join.OnExpr, subOpts); err != nil {
+			return nil, err
+		}
+		cp.Join = &jc
+	}
+	if len(sub.ExtraJoins) > 0 {
+		ejs := make([]*JoinClause, len(sub.ExtraJoins))
+		for i, j := range sub.ExtraJoins {
+			if j == nil || j.OnExpr == nil {
+				ejs[i] = j
+				continue
+			}
+			jc := *j
+			if jc.OnExpr, err = rewriteViewExpr(j.OnExpr, subOpts); err != nil {
+				return nil, err
+			}
+			ejs[i] = &jc
+		}
+		cp.ExtraJoins = ejs
+	}
+	return &cp, nil
+}
+
+func resolveExtraSourceColumn(col string, opts viewExprRewriteOpts) (Expr, error) {
+	var matched []string
+	var unknownQuals []string
+	allKnown := true
+	for _, src := range opts.extraSources {
+		if src.known {
+			if src.cols[col] {
+				matched = append(matched, src.qual)
+			}
+		} else {
+			allKnown = false
+			if src.qual != "" {
+				unknownQuals = append(unknownQuals, src.qual)
+			}
+		}
+	}
+	if len(matched) == 1 && matched[0] != "" {
+		return &IdentExpr{Parts: []string{matched[0], col}}, nil
+	}
+	if len(matched) > 1 {
+		return nil, fmt.Errorf("%w: column reference %q is ambiguous", ErrSyntax, col)
+	}
+	if len(matched) == 0 && !allKnown && len(unknownQuals) == 1 && len(opts.extraSources) == 1 {
+		return &IdentExpr{Parts: []string{unknownQuals[0], col}}, nil
+	}
+	return nil, viewDMLError(opts.op, opts.viewName, fmt.Sprintf("column %q is not exposed by view", col))
+}
+
 func rewriteViewIdent(id *IdentExpr, opts viewExprRewriteOpts) (Expr, error) {
 	if len(id.Parts) == 0 {
 		return &IdentExpr{}, nil
@@ -539,10 +761,29 @@ func rewriteViewIdent(id *IdentExpr, opts viewExprRewriteOpts) (Expr, error) {
 	}
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
+		if opts.inSubquery {
+			if opts.innerCols == nil || opts.innerCols[col] {
+				return &IdentExpr{Parts: []string{col}}, nil
+			}
+			if baseCol, ok := opts.mapColumn(col); ok {
+				qual := opts.rewrittenAlias
+				if qual == "" && opts.spec != nil {
+					qual = opts.spec.baseTable
+				}
+				if qual != "" {
+					return &IdentExpr{Parts: []string{qual, baseCol}}, nil
+				}
+				return &IdentExpr{Parts: []string{baseCol}}, nil
+			}
+			if opts.hasExtraSources {
+				return resolveExtraSourceColumn(col, opts)
+			}
+			return &IdentExpr{Parts: []string{col}}, nil
+		}
 		baseCol, ok := opts.mapColumn(col)
 		if !ok {
 			if opts.hasExtraSources {
-				return &IdentExpr{Parts: []string{col}}, nil
+				return resolveExtraSourceColumn(col, opts)
 			}
 			return nil, viewDMLError(opts.op, opts.viewName, fmt.Sprintf("column %q is not exposed by view", col))
 		}
@@ -560,6 +801,9 @@ func rewriteViewIdent(id *IdentExpr, opts viewExprRewriteOpts) (Expr, error) {
 	}
 	qual, col := id.Parts[qualIdx], id.Parts[colIdx]
 
+	if opts.inSubquery && opts.innerAliases[qual] {
+		return &IdentExpr{Parts: append([]string(nil), id.Parts...)}, nil
+	}
 	if opts.allowExcluded && strings.EqualFold(qual, "excluded") {
 		baseCol, ok := opts.mapColumn(col)
 		if !ok {
@@ -574,6 +818,9 @@ func rewriteViewIdent(id *IdentExpr, opts viewExprRewriteOpts) (Expr, error) {
 		}
 		if opts.rewrittenAlias != "" {
 			return &IdentExpr{Parts: []string{opts.rewrittenAlias, baseCol}}, nil
+		}
+		if opts.inSubquery && opts.spec != nil {
+			return &IdentExpr{Parts: []string{opts.spec.baseTable, baseCol}}, nil
 		}
 		return &IdentExpr{Parts: []string{baseCol}}, nil
 	}
@@ -594,19 +841,22 @@ func expandViewStarReturning(spec *updatableViewSpec, rewrittenAlias string, has
 }
 
 func rewriteViewReturning(
+	mgr *collections.CollectionManager,
 	items []SelectItem,
 	spec *updatableViewSpec,
 	origTable, origAlias, rewrittenAlias string,
 	hasExtraSources bool,
+	extraSources []extraSourceScope,
 	op string,
 ) ([]SelectItem, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
 	exprOpts := viewExprRewriteOpts{
-		spec: spec, origTable: origTable, origAlias: origAlias,
+		mgr: mgr, spec: spec, origTable: origTable, origAlias: origAlias,
 		rewrittenAlias: rewrittenAlias, hasExtraSources: hasExtraSources,
-		op: op, viewName: spec.viewName,
+		extraSources: extraSources,
+		op:           op, viewName: spec.viewName,
 	}
 	out := make([]SelectItem, 0, len(items))
 	for _, item := range items {
@@ -709,7 +959,7 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 
 	if stmt.OnConflict != nil {
 		oc := *stmt.OnConflict
-		ocOpts := viewExprRewriteOpts{spec: spec, origTable: stmt.Table, allowExcluded: true, op: "INSERT", viewName: spec.viewName}
+		ocOpts := viewExprRewriteOpts{mgr: mgr, spec: spec, origTable: stmt.Table, allowExcluded: true, op: "INSERT", viewName: spec.viewName}
 		if len(oc.TargetColumns) > 0 {
 			tc := make([]string, len(oc.TargetColumns))
 			for i, col := range oc.TargetColumns {
@@ -745,7 +995,7 @@ func rewriteInsertForView(ctx context.Context, mgr *collections.CollectionManage
 		cp.OnConflict = &oc
 	}
 
-	if cp.Returning, err = rewriteViewReturning(stmt.Returning, spec, stmt.Table, "", "", false, "INSERT"); err != nil {
+	if cp.Returning, err = rewriteViewReturning(mgr, stmt.Returning, spec, stmt.Table, "", "", false, nil, "INSERT"); err != nil {
 		return nil, err
 	}
 	return &cp, nil
@@ -763,13 +1013,15 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 
 	hasExtra := stmt.From != nil
 	rewrittenAlias := stmt.Alias
-	if hasExtra && rewrittenAlias == "" {
+	if (hasExtra || exprContainsSubquery(stmt.Where)) && rewrittenAlias == "" {
 		rewrittenAlias = stmt.Table
 	}
+	extraSources := collectDMLExtraSources(mgr, stmt.From, stmt.FromJoins)
 	exprOpts := viewExprRewriteOpts{
-		spec: spec, origTable: stmt.Table, origAlias: stmt.Alias,
+		mgr: mgr, spec: spec, origTable: stmt.Table, origAlias: stmt.Alias,
 		rewrittenAlias: rewrittenAlias, hasExtraSources: hasExtra,
-		op: "UPDATE", viewName: spec.viewName,
+		extraSources: extraSources,
+		op:           "UPDATE", viewName: spec.viewName,
 	}
 
 	cp := *stmt
@@ -798,7 +1050,7 @@ func rewriteUpdateForView(ctx context.Context, mgr *collections.CollectionManage
 	if cp.Where, err = rewriteViewWhereCombined(spec, stmt.Where, exprOpts, hasExtra, rewrittenAlias, "UPDATE"); err != nil {
 		return nil, err
 	}
-	if cp.Returning, err = rewriteViewReturning(stmt.Returning, spec, stmt.Table, stmt.Alias, rewrittenAlias, hasExtra, "UPDATE"); err != nil {
+	if cp.Returning, err = rewriteViewReturning(mgr, stmt.Returning, spec, stmt.Table, stmt.Alias, rewrittenAlias, hasExtra, extraSources, "UPDATE"); err != nil {
 		return nil, err
 	}
 	return &cp, nil
@@ -816,13 +1068,15 @@ func rewriteDeleteForView(ctx context.Context, mgr *collections.CollectionManage
 
 	hasExtra := stmt.Using != nil
 	rewrittenAlias := stmt.Alias
-	if hasExtra && rewrittenAlias == "" {
+	if (hasExtra || exprContainsSubquery(stmt.Where)) && rewrittenAlias == "" {
 		rewrittenAlias = stmt.Table
 	}
+	extraSources := collectDMLExtraSources(mgr, stmt.Using, stmt.UsingJoins)
 	exprOpts := viewExprRewriteOpts{
-		spec: spec, origTable: stmt.Table, origAlias: stmt.Alias,
+		mgr: mgr, spec: spec, origTable: stmt.Table, origAlias: stmt.Alias,
 		rewrittenAlias: rewrittenAlias, hasExtraSources: hasExtra,
-		op: "DELETE", viewName: spec.viewName,
+		extraSources: extraSources,
+		op:           "DELETE", viewName: spec.viewName,
 	}
 
 	cp := *stmt
@@ -832,7 +1086,7 @@ func rewriteDeleteForView(ctx context.Context, mgr *collections.CollectionManage
 	if cp.Where, err = rewriteViewWhereCombined(spec, stmt.Where, exprOpts, hasExtra, rewrittenAlias, "DELETE"); err != nil {
 		return nil, err
 	}
-	if cp.Returning, err = rewriteViewReturning(stmt.Returning, spec, stmt.Table, stmt.Alias, rewrittenAlias, hasExtra, "DELETE"); err != nil {
+	if cp.Returning, err = rewriteViewReturning(mgr, stmt.Returning, spec, stmt.Table, stmt.Alias, rewrittenAlias, hasExtra, extraSources, "DELETE"); err != nil {
 		return nil, err
 	}
 	return &cp, nil
