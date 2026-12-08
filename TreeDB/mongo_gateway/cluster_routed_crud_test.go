@@ -496,4 +496,14 @@ func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrit
 	if len(limited) != 1 {
 		t.Fatalf("expected 1 doc from limit=1 find, got %d", len(limited))
 	}
+
+	// 6. Empty-filter count / EstimatedDocumentCount on shard-2 must use covering
+	// count and succeed even when MaxFindScanDocuments (2) < total docs (3).
+	estCount, err := ledger.EstimatedDocumentCount(ctx)
+	if err != nil {
+		t.Fatalf("ledger.EstimatedDocumentCount with MaxFindScanDocuments=2 on 3 docs: %v", err)
+	}
+	if estCount != 3 {
+		t.Fatalf("ledger.EstimatedDocumentCount=%d want 3", estCount)
+	}
 }

@@ -340,6 +340,27 @@ func (s *Server) clusterRoutedCountResponse(ctx context.Context, provider Cluste
 				baseDoc:   cloned,
 			}}
 		}
+	} else if opener, ok := provider.(clusterShardCollectionOpener); ok {
+		col, err := opener.openRoutedShardCollection(ctx, groupID, colName)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return marshalDocument(bson.D{{Key: "n", Value: int64(0)}, {Key: "ok", Value: 1.0}})
+		}
+		if err != nil {
+			return mongoClusterMutationCommandError(err)
+		}
+		if n, handled, err := tryCoveringCount(ctx, col, predicates, orBranches, norBranches, int(skip), int(limit), s.maxFindScanDocuments()); err != nil {
+			return readCommandError(ctx, err)
+		} else if handled {
+			return marshalDocument(bson.D{{Key: "n", Value: n}, {Key: "ok", Value: 1.0}})
+		}
+		result, err := s.executeFindContext(ctx, col, plan)
+		if err != nil {
+			return readCommandError(ctx, err)
+		}
+		if ctx.Err() != nil {
+			return readCommandError(ctx, ctx.Err())
+		}
+		return marshalDocument(bson.D{{Key: "n", Value: int64(len(result.docs))}, {Key: "ok", Value: 1.0}})
 	} else {
 		qp, ok := provider.(ClusterMultiShardQueryProvider)
 		if !ok {
