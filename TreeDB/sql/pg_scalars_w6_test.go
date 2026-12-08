@@ -94,6 +94,8 @@ func TestPgScalarsW6_DateBin(t *testing.T) {
 	for _, q := range []string{
 		`SELECT date_bin('1 month', '2020-02-11 15:44:17', '2001-01-01')`,
 		`SELECT date_bin('1 year', '2020-02-11 15:44:17', '2001-01-01')`,
+		`SELECT date_bin('0.05 years', '2020-02-11 15:44:17', '2001-01-01')`,
+		`SELECT date_bin('P0.05Y', '2020-02-11 15:44:17', '2001-01-01')`,
 		`SELECT date_bin('P1M', '2020-02-11 15:44:17', '2001-01-01')`,
 		`SELECT date_bin('0 seconds', '2020-02-11 15:44:17', '2001-01-01')`,
 		`SELECT date_bin('-5 minutes', '2020-02-11 15:44:17', '2001-01-01')`,

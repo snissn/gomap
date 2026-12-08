@@ -480,8 +480,29 @@ func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
 	return finalizeIntervalMicros(total, totalMonths.Sign() != 0, raw)
 }
 
+func roundRatHalfAwayFromZero(r *big.Rat) *big.Int {
+	num := new(big.Int).Set(r.Num())
+	den := r.Denom()
+	neg := num.Sign() < 0
+	if neg {
+		num.Neg(num)
+	}
+	twoNum := new(big.Int).Add(new(big.Int).Lsh(num, 1), den)
+	res := new(big.Int).Quo(twoNum, new(big.Int).Lsh(den, 1))
+	if neg {
+		res.Neg(res)
+	}
+	return res
+}
+
 func addCalendarMonthsW6(val *big.Rat, monthsPerUnit int64, totalMonths *big.Int, totalMicros *big.Rat) {
 	mRat := new(big.Rat).Mul(val, new(big.Rat).SetInt64(monthsPerUnit))
+	if monthsPerUnit > 1 {
+		// PG17 rounds fractional years/decades/centuries/millennia to whole months
+		// without spilling remainder into days.
+		totalMonths.Add(totalMonths, roundRatHalfAwayFromZero(mRat))
+		return
+	}
 	whole := new(big.Int).Quo(mRat.Num(), mRat.Denom())
 	totalMonths.Add(totalMonths, whole)
 	frac := new(big.Rat).Sub(mRat, new(big.Rat).SetInt(whole))
