@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedPartitionsCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -624,6 +624,13 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
+	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
+		if err := persistCreateTablePartitionMeta(ctx, mgr, stmt); err != nil {
+			_, _ = mgr.DropCollection(stmt.Name)
+			return err
+		}
+	}
+
 	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
 	if stmt.Temporary && tempOwnerOut != nil {
@@ -654,6 +661,16 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 			return err
 		} else if isView {
 			return fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
+		}
+		if tx != nil && (stmt.PartitionBy != nil || stmt.PartitionOf != nil) {
+			return fmt.Errorf("%w: partitioned table DDL is not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+		if stmt.PartitionOf != nil {
+			effStmt, err := preparePartitionOfStmt(mgr, stmt)
+			if err != nil {
+				return err
+			}
+			stmt = effStmt
 		}
 
 		// Resolve collection engine preset.
@@ -868,6 +885,9 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", pkColName)
+		}
+		if err := validatePartitionBySpec(stmt.PartitionBy, stmt.Columns, mappedCols, colIdxByName, hasPrimaryKey, pkColName); err != nil {
+			return err
 		}
 
 		buildRowSchema := func() *collections.RowSchema {
@@ -1170,6 +1190,9 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 			}
 		}
 
+		if stmt.PartitionBy != nil && cfg.RowSchema == nil {
+			return fmt.Errorf("%w: PARTITION BY requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
 		}
@@ -3394,6 +3417,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, stmt.Name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
