@@ -734,12 +734,12 @@ func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
 		) ENGINE = row
 	`)
 	w7GenColsExec(t, db, `INSERT INTO json_gen (id, a) VALUES (1, '{"x":1}')`)
-	var gotJSON string
-	if err := db.QueryRowContext(ctx, `SELECT CAST(b AS TEXT) FROM json_gen WHERE id = 1`).Scan(&gotJSON); err != nil {
+	var gotJSON, gotX string
+	if err := db.QueryRowContext(ctx, `SELECT b, b->>'x' FROM json_gen WHERE id = 1`).Scan(&gotJSON, &gotX); err != nil {
 		t.Fatalf("select json_gen: %v", err)
 	}
-	if gotJSON != `{"x":1}` {
-		t.Fatalf("json_gen b = %q, want %q", gotJSON, `{"x":1}`)
+	if gotJSON != `{"x":1}` || gotX != "1" {
+		t.Fatalf("json_gen (b, b->>'x') = (%q, %q), want (%q, \"1\")", gotJSON, gotX, `{"x":1}`)
 	}
 
 	// 11. Domain-typed generated columns skip domain default on INSERT/ADD COLUMN and validate domain CHECKs.
