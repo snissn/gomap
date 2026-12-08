@@ -1552,7 +1552,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			p.rows = rows
 			p.rowCancel = rowCancel
-			liveCols, err := c.resolveRowsCols(rows, ps.ast, nil, ps.paramOIDs)
+			liveCols, err := c.resolveRowsCols(rows, c.sqlPreparedTarget(ps.ast), nil, ps.paramOIDs)
 			if err != nil {
 				p.closeRows()
 				return c.failExtended(err)
@@ -1611,7 +1611,8 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		startedImplicit := false
-		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil && !(c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(ps.ast)) {
+		execAST := c.sqlPreparedTarget(ps.ast)
+		if c.tx == nil && isDMLAST(execAST) && c.implicitTx == nil && !(c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(execAST)) {
 			if err := c.ensureImplicitTx(); err != nil {
 				if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 					return c.failExtended(err)
