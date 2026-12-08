@@ -373,7 +373,7 @@ func ExecGrant(ctx context.Context, mgr *collections.CollectionManager, stmt *Gr
 	return execGrantWithTx(ctx, mgr, nil, stmt)
 }
 
-func execGrantWithTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Tx, stmt *GrantStmt) error {
+func execGrantWithTx(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, stmt *GrantStmt) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -424,7 +424,7 @@ func execGrantWithTx(ctx context.Context, mgr *collections.CollectionManager, tx
 	return nil
 }
 
-func grantValidateRelation(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Tx, name string, privs []GrantPrivilege) error {
+func grantValidateRelation(ctx context.Context, mgr *collections.CollectionManager, tx *collections.Transaction, name string, privs []GrantPrivilege) error {
 	notExist := fmt.Errorf("%w: relation %q does not exist", collections.ErrCollectionNotFound, name)
 	if isReservedInternalCollection(name) || collections.ValidateCollectionName(name) != nil {
 		return notExist
