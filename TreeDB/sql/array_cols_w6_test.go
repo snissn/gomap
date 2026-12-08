@@ -451,6 +451,15 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("expected error inserting invalid INT[] literal into CREATE TABLE LIKE copy")
 	}
 
+	// CREATE TABLE ... AS SELECT preserves declared array column types.
+	arrayColsExec(t, db, `CREATE TABLE arr_ctas_copy ENGINE = row AS SELECT id, nums, tags FROM arr_like_copy`)
+	if got := arrayColsQueryString(t, db, `SELECT nums FROM arr_ctas_copy WHERE id = 1`); got != "{5,6}" {
+		t.Fatalf("CTAS array col = %q, want {5,6}", got)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_ctas_copy (id, nums, tags) VALUES (2, '{not_int}', '{}')`); err == nil {
+		t.Fatalf("expected error inserting invalid INT[] literal into CTAS copy")
+	}
+
 	t.Run("check_and_on_conflict", func(t *testing.T) {
 		txDB, _, txCleanup := arrayColsOpenNativeTxDB(t)
 		defer txCleanup()

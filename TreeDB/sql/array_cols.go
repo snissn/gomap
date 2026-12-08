@@ -331,17 +331,12 @@ func validateJSONArrayLeaves(v query.Value) error {
 	}
 }
 
-// queryValueToRowValueForCol converts v to a RowValue for col, re-encoding
-// BYTEA[] KindBytes leaves into PG hex strings before JSON storage so row
-// rewrites (ALTER TABLE, ON CONFLICT, FK cascades) never base64-corrupt BYTEA[].
+// queryValueToRowValueForCol converts v to a RowValue for col, validating and
+// coercing array columns via evalArrayColRowValue so row rewrites (ALTER TABLE,
+// ON CONFLICT, FK ON UPDATE CASCADE) enforce element types and re-encode BYTEA[].
 func queryValueToRowValueForCol(v query.Value, col collections.RowColumnDef) (collections.RowValue, error) {
 	if col.Type == collections.RowColJSON && col.ArrayElementType != "" {
-		if v.IsNullOrMissing() {
-			return collections.RowNull(), nil
-		}
-		if strings.EqualFold(col.ArrayElementType, "BYTEA") {
-			v = encodeByteaArrayLeavesForJSON(v)
-		}
+		return evalArrayColRowValue(v, col)
 	}
 	return queryValueToRowValue(v, col.Type)
 }

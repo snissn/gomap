@@ -2177,6 +2177,11 @@ func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallb
 		return "TEXT", true
 	}
 	if otherType != "" {
+		if otherType == "JSON" {
+			if _, isArr := parseArrayColumnTypeName(fallbackType); isArr {
+				return fallbackType, false
+			}
+		}
 		return otherType, false
 	}
 	if hasFloat64 {
@@ -2843,7 +2848,11 @@ func inferCTASProjectionSchema(
 			}
 			for _, rc := range meta.Options.RowSchema.Columns {
 				sCols = append(sCols, rc.Name)
-				sTypes = append(sTypes, rowColTypeToCTASName(rc.Type))
+				colTypeName := rowColTypeToCTASName(rc.Type)
+				if rc.ArrayElementType != "" {
+					colTypeName = rc.ArrayElementType + "[]"
+				}
+				sTypes = append(sTypes, colTypeName)
 			}
 			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
