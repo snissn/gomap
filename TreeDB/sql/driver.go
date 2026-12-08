@@ -1178,6 +1178,12 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
+		var err error
+		s, err = rewriteInsertForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
@@ -1200,6 +1206,12 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
+		var err error
+		s, err = rewriteUpdateForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
@@ -1224,6 +1236,12 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
+		var err error
+		s, err = rewriteDeleteForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) {
@@ -1400,6 +1418,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return c.execSetConstraints(ctx, s)
 
 	case *InsertStmt:
+		s, err = rewriteInsertForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, s.OnConflict != nil) {
@@ -1425,6 +1448,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		s, err = rewriteUpdateForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
@@ -1452,6 +1480,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		s, err = rewriteDeleteForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 		if _, isPart, pErr := lookupPartitionedParent(c.connector.mgr, s.Table); pErr != nil {
 			return nil, pErr
 		} else if isPart || c.tableInvolvesConstraints(s.Table, true) {
