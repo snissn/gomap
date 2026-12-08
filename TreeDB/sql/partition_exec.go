@@ -178,17 +178,6 @@ func routeRowToPartition(parentMeta *TablePartitionMeta, keyDatums []PartitionBo
 
 // --- Partition Pruning ---
 
-func splitAndConjuncts(e Expr, out []Expr) []Expr {
-	if e == nil {
-		return out
-	}
-	if b, ok := e.(*BinaryExpr); ok && b.Op == query.OpAnd {
-		out = splitAndConjuncts(b.Left, out)
-		return splitAndConjuncts(b.Right, out)
-	}
-	return append(out, e)
-}
-
 func matchIdentColumn(e Expr, colName, tableName, tableAlias string) bool {
 	id, ok := e.(*IdentExpr)
 	if !ok {
@@ -248,7 +237,7 @@ func prunePartitions(
 		return parentMeta.Children
 	}
 	spec := parentMeta.Spec
-	conjuncts := splitAndConjuncts(where, nil)
+	conjuncts := splitAndConjuncts(where)
 	nCols := len(spec.Columns)
 
 	// Extract exact equality / IS NULL values per partition key column,
@@ -256,25 +245,24 @@ func prunePartitions(
 	eqVals := make([]PartitionBoundDatum, nCols)
 	hasEq := make([]bool, nCols)
 	var (
-		col0InVals    []PartitionBoundDatum
-		hasCol0In     bool
-		hasLo, hasHi  bool
-		loIncl, hiInc bool
-		loVal, hiVal  PartitionBoundDatum
-		col0IsNull    bool
+		col0InVals   []PartitionBoundDatum
+		hasCol0In    bool
+		hasLo, hasHi bool
+		hiInc        bool
+		loVal, hiVal PartitionBoundDatum
+		col0IsNull   bool
 	)
 
-	tightenLo := func(d PartitionBoundDatum, incl bool) {
+	tightenLo := func(d PartitionBoundDatum) {
 		if d.Kind == PartitionBoundNull {
 			return
 		}
 		if !hasLo {
-			hasLo, loVal, loIncl = true, d, incl
+			hasLo, loVal = true, d
 			return
 		}
-		c := comparePartitionDatum(d, loVal, colTypes[0])
-		if c > 0 || (c == 0 && !incl) {
-			loVal, loIncl = d, incl
+		if comparePartitionDatum(d, loVal, colTypes[0]) > 0 {
+			loVal = d
 		}
 	}
 	tightenHi := func(d PartitionBoundDatum, incl bool) {
@@ -339,16 +327,16 @@ func prunePartitions(
 				hasEq[matchedCol] = true
 				eqVals[matchedCol] = d
 				if matchedCol == 0 {
-					tightenLo(d, true)
+					tightenLo(d)
 					tightenHi(d, true)
 				}
 			case query.OpGte:
 				if matchedCol == 0 {
-					tightenLo(d, true)
+					tightenLo(d)
 				}
 			case query.OpGt:
 				if matchedCol == 0 {
-					tightenLo(d, false)
+					tightenLo(d)
 				}
 			case query.OpLte:
 				if matchedCol == 0 {
@@ -366,7 +354,7 @@ func prunePartitions(
 			lo, ok1 := evalConstPartitionDatum(e.Low, params, spec.Columns[0], colTypes[0])
 			hi, ok2 := evalConstPartitionDatum(e.High, params, spec.Columns[0], colTypes[0])
 			if ok1 && ok2 && lo.Kind != PartitionBoundNull && hi.Kind != PartitionBoundNull {
-				tightenLo(lo, true)
+				tightenLo(lo)
 				tightenHi(hi, true)
 			}
 		case *InExpr:
@@ -605,7 +593,7 @@ func appendAlignedMemTableRows(dst, src *memTable, budget *memBudget) error {
 				}
 			}
 		}
-		if err := budget.addRow(row); err != nil {
+		if err := budget.addValues(row); err != nil {
 			return err
 		}
 		dst.rows = append(dst.rows, row)
