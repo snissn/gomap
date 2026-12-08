@@ -229,6 +229,11 @@ func ExecUpdate(
 		if err != nil {
 			return 0, stats, err
 		}
+		for _, rowOps := range allOps {
+			if err := validateUpdateOpsEnumColumns(mgr, stmt.Table, rowOps); err != nil {
+				return 0, stats, err
+			}
+		}
 		if len(joinRes.matchedIDs) == 0 {
 			return 0, stats, nil
 		}
@@ -248,7 +253,7 @@ func ExecUpdate(
 	}
 
 	// Compile assignments into structured patch ops.
-	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
+	ops, err := compileUpdateOpsWithMgr(stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -416,6 +421,10 @@ type compiledUpdateOp struct {
 }
 
 func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
+	return compileUpdateOpsWithMgr(assignments, params, schema, nil, "")
+}
+
+func compileUpdateOpsWithMgr(assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	ops := make([]compiledUpdateOp, 0, len(assignments))
 	for _, a := range assignments {
 		if a.Column == "_id" {
@@ -542,7 +551,7 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 				op.Val = params[pe.Index].Val
 			}
 		} else {
-			v, err := evalDMLExpr(a.Value, params)
+			v, err := evalDMLExprWithMgr(a.Value, params, mgr)
 			if err != nil {
 				return nil, err
 			}
@@ -554,6 +563,9 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 			}
 		}
 		ops = append(ops, op)
+	}
+	if err := validateUpdateOpsEnumColumns(mgr, table, ops); err != nil {
+		return nil, err
 	}
 	return ops, nil
 }
@@ -1481,6 +1493,10 @@ func resolveMatchingIDs(
 }
 
 func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
+	return evalDMLExprWithMgr(e, params, nil)
+}
+
+func evalDMLExprWithMgr(e Expr, params []ParamValue, mgr *collections.CollectionManager) (query.Value, error) {
 	switch n := e.(type) {
 	case *LiteralExpr:
 		return n.Val, nil
@@ -1501,21 +1517,21 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return params[n.Index].Val, nil
 	case *UnaryExpr:
-		v, err := evalDMLExpr(n.Child, params)
+		v, err := evalDMLExprWithMgr(n.Child, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
 		return evalStaticUnaryValue(n.Op, v)
 	case *CastExpr:
-		v, err := evalDMLExpr(n.Expr, params)
+		v, err := evalDMLExprWithMgr(n.Expr, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
-		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+		return evalSQLCastExprValueWithMgr(n.Expr, v, n.TargetType, mgr)
 	case *ArrayExpr:
 		vals := make([]query.Value, len(n.Elements))
 		for i, elem := range n.Elements {
-			v, err := evalDMLExpr(elem, params)
+			v, err := evalDMLExprWithMgr(elem, params, mgr)
 			if err != nil {
 				return query.Value{}, err
 			}
@@ -1526,11 +1542,11 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 		}
 		return query.ArrayValue(vals), nil
 	case *SubscriptExpr:
-		arr, err := evalDMLExpr(n.Target, params)
+		arr, err := evalDMLExprWithMgr(n.Target, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
-		idx, err := evalDMLExpr(n.Index, params)
+		idx, err := evalDMLExprWithMgr(n.Index, params, mgr)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -2695,6 +2711,11 @@ func prepareInsertRowSchema(
 		}
 	}
 
+	enumCols, err := loadTableEnumColumns(mgr, stmt.Table)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	ids := make([][]byte, len(stmt.Rows))
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
@@ -2734,9 +2755,14 @@ func prepareInsertRowSchema(
 			if sc.AutoIncrement && isDefaultKeywordExpr(expr) {
 				continue
 			}
-			rv, err := evalExprToRowValue(expr, params, sc)
+			rv, err := evalExprToRowValueWithMgr(expr, params, sc, mgr)
 			if err != nil {
 				return nil, nil, err
+			}
+			if ut, isEnum := enumCols[sc.Name]; isEnum {
+				if err := validateRowValueForEnum(ut, rv); err != nil {
+					return nil, nil, err
+				}
 			}
 			cells[si] = rv
 			assigned[si] = true
@@ -2809,6 +2835,10 @@ func prepareInsertRowSchema(
 }
 
 func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColumnDef) (collections.RowValue, error) {
+	return evalExprToRowValueWithMgr(expr, params, col, nil)
+}
+
+func evalExprToRowValueWithMgr(expr Expr, params []ParamValue, col collections.RowColumnDef, mgr *collections.CollectionManager) (collections.RowValue, error) {
 	if pe, ok := expr.(*ParamExpr); ok {
 		if pe.Index < 0 || pe.Index >= len(params) {
 			return collections.RowValue{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
@@ -2826,7 +2856,7 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 			return collections.RowFloat32Vector(params[pe.Index].Vec), nil
 		}
 	}
-	v, err := evalDMLExpr(expr, params)
+	v, err := evalDMLExprWithMgr(expr, params, mgr)
 	if err != nil {
 		return collections.RowValue{}, err
 	}

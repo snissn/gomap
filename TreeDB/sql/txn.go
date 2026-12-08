@@ -1032,7 +1032,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, ErrReadOnlyTransaction
 	}
 	switch stmt.(type) {
-	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt:
+	case *TruncateTableStmt, *CreateViewStmt, *DropViewStmt, *CommentStmt, *CreateTypeStmt, *DropTypeStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -1445,13 +1445,18 @@ func (c *sqlConn) execUpdateReturningInTx(
 		if err != nil {
 			return nil, err
 		}
+		for _, rowOps := range perRowOps {
+			if err := validateUpdateOpsEnumColumns(c.connector.mgr, stmt.Table, rowOps); err != nil {
+				return nil, err
+			}
+		}
 		ids = joinRes.matchedIDs
 	} else {
 		if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 			return nil, err
 		}
 		var err error
-		singleOps, err = compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+		singleOps, err = compileUpdateOpsWithMgr(stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 		if err != nil {
 			return nil, err
 		}
@@ -2165,10 +2170,15 @@ func execUpdateInTx(
 		if err != nil {
 			return 0, err
 		}
+		for _, rowOps := range perRowOps {
+			if err := validateUpdateOpsEnumColumns(mgr, stmt.Table, rowOps); err != nil {
+				return 0, err
+			}
+		}
 		ids = joinRes.matchedIDs
 	} else {
 		var err error
-		singleOps, err = compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+		singleOps, err = compileUpdateOpsWithMgr(stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}

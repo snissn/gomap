@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedTypesCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -635,6 +635,10 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
+	if err := recordTableColumnUserTypes(ctx, mgr, stmt.Name, stmt.Columns); err != nil {
+		return err
+	}
+
 	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
 	if stmt.Temporary && tempOwnerOut != nil {
@@ -872,7 +876,7 @@ func buildCreateTableMetaWithTx(ctx context.Context, mgr *collections.Collection
 				return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
 			}
 			colIdxByName[col.Name] = i
-			mc, err := mapSQLColumnType(col)
+			mc, err := mapSQLColumnTypeWithMgr(mgr, col)
 			if err != nil {
 				return err
 			}
@@ -3468,6 +3472,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, stmt.Name)
+		_ = deleteTableColumnUserTypes(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
@@ -3510,6 +3515,7 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, name)
+		_ = deleteTableColumnUserTypes(ctx, mgr, name)
 	}
 	tempTableOwnerMu.Lock()
 	if tempTableOwners[key] == ownerToken {
@@ -4114,7 +4120,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnType(colDef)
+	mc, err := mapSQLColumnTypeWithMgr(mgr, colDef)
 	if err != nil {
 		return err
 	}
@@ -4346,6 +4352,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
+	}
+	if err := addTableColumnUserType(ctx, mgr, stmt.Table, colDef); err != nil {
+		return err
 	}
 	return nil
 }
@@ -5037,7 +5046,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
 				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
 			}
-			mc, mErr := mapSQLColumnType(ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
+			mc, mErr := mapSQLColumnTypeWithMgr(mgr, ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
 			if mErr != nil {
 				return mErr
 			}

@@ -1680,6 +1680,11 @@ func execUpdateReturning(
 		if err != nil {
 			return nil, stats, err
 		}
+		for _, rowOps := range allOps {
+			if err := validateUpdateOpsEnumColumns(mgr, stmt.Table, rowOps); err != nil {
+				return nil, stats, err
+			}
+		}
 		matchedIDs := make([][]byte, 0, len(joinRes.matchedIDs))
 		postDocs := make([][]byte, 0, len(joinRes.matchedIDs))
 		rowIndices := make([]int, 0, len(joinRes.matchedIDs))
@@ -1736,7 +1741,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
-	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
+	ops, err := compileUpdateOpsWithMgr(stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}

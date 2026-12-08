@@ -981,6 +981,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return c.queryPreparedCommand(ctx, stmt, args)
 	}
 	ctx = c.withSeqSession(ctx)
+	ctx = c.withTypeSession(ctx)
 	if c.activeTx != nil {
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
@@ -1168,6 +1169,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return c.execPreparedCommandResult(ctx, stmt, args)
 	}
 	ctx = c.withSeqSession(ctx)
+	ctx = c.withTypeSession(ctx)
 	if m, ok := stmt.(*MaintenanceStmt); ok {
 		return c.execMaintenance(ctx, m, args)
 	}
@@ -1350,6 +1352,18 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *CreateTypeStmt:
+		if err := ExecCreateType(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropTypeStmt:
+		if err := ExecDropType(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	default:
 		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, or TRUNCATE", ErrSyntax)
 	}
@@ -1385,7 +1399,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt, *CreateTypeStmt, *DropTypeStmt:
 		return 0
 	default:
 		return -1
