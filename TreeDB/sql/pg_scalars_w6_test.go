@@ -74,6 +74,10 @@ func TestPgScalarsW6_DateBin(t *testing.T) {
 		{`SELECT date_bin('9007199254740993 microseconds', '2255-06-05 23:47:34.740993', '1970-01-01 00:00:00')`, "2255-06-05 23:47:34.740993"},
 		// Extended year beyond int64 UnixMicro range (year 294276).
 		{`SELECT date_bin('15 minutes', '294276-12-31 23:44:17', '294276-12-31 00:00:00')`, "294276-12-31 23:30:00"},
+		// Fractional months normalize to 30-day increments (0.5 months -> 15 days).
+		{`SELECT date_bin('0.5 months', '2020-02-11 15:44:17', '2020-02-01')`, "2020-02-01 00:00:00"},
+		{`SELECT date_bin('0.5 months', '2020-02-20 15:44:17', '2020-02-01')`, "2020-02-16 00:00:00"},
+		{`SELECT date_bin('P0.5M', '2020-02-20 15:44:17', '2020-02-01')`, "2020-02-16 00:00:00"},
 	}
 	for _, tc := range cases {
 		pgScalarsW6ExpectVal(t, db, tc.q, tc.want)

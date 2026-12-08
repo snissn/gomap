@@ -366,7 +366,7 @@ func parsePGIntervalMicros(raw string) (int64, bool, error) {
 	}
 
 	total := new(big.Rat)
-	hasMonths := false
+	totalMonths := new(big.Int)
 	for i := 0; i < len(toks); i++ {
 		t := toks[i]
 		if pgIntervalClockRe.MatchString(t) {
@@ -397,10 +397,8 @@ func parsePGIntervalMicros(raw string) (int64, bool, error) {
 		if !ok {
 			return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 		}
-		if scale, isMon := pgIntervalUnitMicros(unit); isMon {
-			if val.Sign() != 0 {
-				hasMonths = true
-			}
+		if scale, monthsPerUnit := pgIntervalUnitScale(unit); monthsPerUnit > 0 {
+			addCalendarMonthsW6(val, monthsPerUnit, totalMonths, total)
 		} else {
 			val.Mul(val, new(big.Rat).SetInt64(scale))
 			total.Add(total, val)
@@ -408,8 +406,9 @@ func parsePGIntervalMicros(raw string) (int64, bool, error) {
 	}
 	if negateAll {
 		total.Neg(total)
+		totalMonths.Neg(totalMonths)
 	}
-	return finalizeIntervalMicros(total, hasMonths, raw)
+	return finalizeIntervalMicros(total, totalMonths.Sign() != 0, raw)
 }
 
 func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
@@ -425,8 +424,9 @@ func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
 	}
 	s = s[1:] // strip 'p'
 
-	inTime, hasMonths := false, false
+	inTime := false
 	total := new(big.Rat)
+	totalMonths := new(big.Int)
 	for i := 0; i < len(s); {
 		if s[i] == 't' {
 			inTime = true
@@ -451,10 +451,11 @@ func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
 		i++
 		var scale int64
 		switch {
-		case !inTime && (des == 'y' || des == 'm'):
-			if val.Sign() != 0 {
-				hasMonths = true
-			}
+		case !inTime && des == 'y':
+			addCalendarMonthsW6(val, 12, totalMonths, total)
+			continue
+		case !inTime && des == 'm':
+			addCalendarMonthsW6(val, 1, totalMonths, total)
 			continue
 		case !inTime && des == 'w':
 			scale = 7 * 86_400_000_000
@@ -474,8 +475,20 @@ func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
 	}
 	if neg {
 		total.Neg(total)
+		totalMonths.Neg(totalMonths)
 	}
-	return finalizeIntervalMicros(total, hasMonths, raw)
+	return finalizeIntervalMicros(total, totalMonths.Sign() != 0, raw)
+}
+
+func addCalendarMonthsW6(val *big.Rat, monthsPerUnit int64, totalMonths *big.Int, totalMicros *big.Rat) {
+	mRat := new(big.Rat).Mul(val, new(big.Rat).SetInt64(monthsPerUnit))
+	whole := new(big.Int).Quo(mRat.Num(), mRat.Denom())
+	totalMonths.Add(totalMonths, whole)
+	frac := new(big.Rat).Sub(mRat, new(big.Rat).SetInt(whole))
+	if frac.Sign() != 0 {
+		frac.Mul(frac, new(big.Rat).SetInt64(30*86_400_000_000))
+		totalMicros.Add(totalMicros, frac)
+	}
 }
 
 func parsePGClockMicros(tok string) (*big.Rat, error) {
@@ -512,24 +525,34 @@ func parsePGClockMicros(tok string) (*big.Rat, error) {
 	return total, nil
 }
 
-func pgIntervalUnitMicros(unit string) (int64, bool) {
+func pgIntervalUnitScale(unit string) (micros int64, months int64) {
 	switch unit {
 	case "us", "usec", "usecs", "microsecond", "microseconds":
-		return 1, false
+		return 1, 0
 	case "ms", "msec", "msecs", "millisecond", "milliseconds":
-		return 1_000, false
+		return 1_000, 0
 	case "s", "sec", "secs", "second", "seconds":
-		return 1_000_000, false
+		return 1_000_000, 0
 	case "m", "min", "mins", "minute", "minutes":
-		return 60_000_000, false
+		return 60_000_000, 0
 	case "h", "hr", "hrs", "hour", "hours":
-		return 3_600_000_000, false
+		return 3_600_000_000, 0
 	case "d", "day", "days":
-		return 86_400_000_000, false
+		return 86_400_000_000, 0
 	case "w", "week", "weeks":
-		return 7 * 86_400_000_000, false
+		return 7 * 86_400_000_000, 0
+	case "mon", "mons", "month", "months":
+		return 0, 1
+	case "y", "yr", "yrs", "year", "years":
+		return 0, 12
+	case "dec", "decs", "decade", "decades":
+		return 0, 120
+	case "c", "cent", "century", "centuries":
+		return 0, 1200
+	case "mil", "mils", "millennium", "millennia":
+		return 0, 12000
 	default:
-		return 0, true
+		return 0, 1
 	}
 }
 
