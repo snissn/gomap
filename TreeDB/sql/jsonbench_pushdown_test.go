@@ -255,8 +255,8 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				}
 
 				queries := []string{
-					`SELECT data.commit.collection AS event, count() AS count FROM bluesky GROUP BY event ORDER BY count DESC`,
-					`SELECT "commit.collection" AS event, COUNT(*) AS count FROM bluesky GROUP BY "commit.collection" ORDER BY count DESC`,
+					`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky GROUP BY event ORDER BY count DESC`,
+					`SELECT COALESCE("commit.collection", '') AS event, COUNT(*) AS count FROM bluesky GROUP BY COALESCE("commit.collection", '') ORDER BY count DESC`,
 				}
 				for _, q := range queries {
 					assertSQLUsesColumnSidecar(t, db, col, mgr, q)
@@ -309,8 +309,8 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				}
 
 				queries := []string{
-					`SELECT data.commit.collection AS event, count() AS count, uniqExact(data.did) AS users FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' GROUP BY event ORDER BY count DESC`,
-					`SELECT "commit.collection" AS event, COUNT(*) AS count, COUNT(DISTINCT did) AS users FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' GROUP BY "commit.collection" ORDER BY count DESC`,
+					`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count, uniqExact(COALESCE(data.did, '')) AS users FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' GROUP BY event ORDER BY count DESC`,
+					`SELECT COALESCE("commit.collection", '') AS event, COUNT(*) AS count, COUNT(DISTINCT COALESCE(did, '')) AS users FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' GROUP BY COALESCE("commit.collection", '') ORDER BY count DESC`,
 				}
 				for _, q := range queries {
 					assertSQLUsesColumnSidecar(t, db, col, mgr, q)
@@ -373,7 +373,8 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				queries := []string{
 					`SELECT data.commit.collection AS event, toHour(fromUnixTimestamp64Micro(data.time_us)) AS hour_of_day, count() AS count FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection IN ['app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like'] GROUP BY event, hour_of_day ORDER BY hour_of_day, event`,
 					`SELECT "commit.collection" AS event, EXTRACT(HOUR FROM fromUnixTimestamp64Micro(time_us)) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
-					`SELECT "commit.collection" AS event, ((time_us / 3600000000) % 24) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
+					`SELECT "commit.collection" AS event, (FLOOR(time_us / 3600000000) % 24) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
+					`SELECT "commit.collection" AS event, (intDiv(time_us, 3600000000) % 24) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day ORDER BY hour_of_day, event`,
 				}
 				for _, q := range queries {
 					assertSQLUsesColumnSidecar(t, db, col, mgr, q)
@@ -424,8 +425,8 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				}
 
 				queries := []string{
-					`SELECT data.did::String AS user_id, min(fromUnixTimestamp64Micro(data.time_us)) AS first_post_ts FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' GROUP BY user_id ORDER BY first_post_ts ASC LIMIT 3`,
-					`SELECT did AS user_id, MIN(time_us) AS first_post_ts FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' GROUP BY did ORDER BY first_post_ts ASC LIMIT 3`,
+					`SELECT data.did::String AS user_id, min(fromUnixTimestamp64Micro(data.time_us)) AS first_post_ts FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY first_post_ts ASC LIMIT 3`,
+					`SELECT COALESCE(did, '') AS user_id, MIN(time_us) AS first_post_ts FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' GROUP BY COALESCE(did, '') ORDER BY first_post_ts ASC LIMIT 3`,
 				}
 				for _, q := range queries {
 					assertSQLUsesColumnSidecar(t, db, col, mgr, q)
@@ -482,15 +483,15 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 					want []q5Row
 				}{
 					{
-						sql:  `SELECT did AS user_id, (MAX(time_us) - MIN(time_us)) AS activity_span FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' GROUP BY did ORDER BY activity_span DESC LIMIT 3`,
+						sql:  `SELECT COALESCE(did, '') AS user_id, (MAX(time_us) - MIN(time_us)) AS activity_span FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' GROUP BY COALESCE(did, '') ORDER BY activity_span DESC LIMIT 3`,
 						want: wantUS,
 					},
 					{
-						sql:  `SELECT data.did::String AS user_id, date_diff('microseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
+						sql:  `SELECT data.did::String AS user_id, date_diff('microseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
 						want: wantUS,
 					},
 					{
-						sql:  `SELECT data.did::String AS user_id, date_diff('milliseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
+						sql:  `SELECT data.did::String AS user_id, date_diff('milliseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
 						want: wantMS,
 					},
 				} {
@@ -534,9 +535,9 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 				want := physRes.Groups[0].Int64
 
 				queries := []string{
-					`SELECT SUM(((data.time_us / 1000000) % 86400) * ((data.time_us / 1000000) % 86400)) AS sum_sq FROM bluesky`,
-					`SELECT SUM(((time_us / 1000000) % 86400) * ((time_us / 1000000) % 86400)) AS sum_sq FROM bluesky`,
-					`SELECT SUM(POWER((time_us / 1000000) % 86400, 2)) AS sum_sq FROM bluesky`,
+					`SELECT SUM((intDiv(data.time_us, 1000000) % 86400) * (intDiv(data.time_us, 1000000) % 86400)) AS sum_sq FROM bluesky`,
+					`SELECT SUM((FLOOR(time_us / 1000000) % 86400) * (FLOOR(time_us / 1000000) % 86400)) AS sum_sq FROM bluesky`,
+					`SELECT SUM(POWER(toUnixTimestamp(fromUnixTimestamp64Micro(data.time_us)) % 86400, 2)) AS sum_sq FROM bluesky`,
 				}
 				for _, q := range queries {
 					assertSQLUsesColumnSidecar(t, db, col, mgr, q)
@@ -551,4 +552,144 @@ func TestSQLJSONBenchAllSixPushdownParity(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSQLJSONBenchPushdownReviewGuards(t *testing.T) {
+	mgr, col, cleanup := openJSONBenchBlueskyCollection(t, false)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+
+	// 1. Fractional '/' in hour-grouping MUST NOT route to RouteColumnSidecar (OpDiv is float64).
+	t.Run("FractionalDivHourDeclined", func(t *testing.T) {
+		const q = `SELECT "commit.collection" AS event, ((time_us / 3600000000) % 24) AS hour_of_day, COUNT(*) AS count FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" IN ('app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like') GROUP BY "commit.collection", hour_of_day`
+		stmt, err := tdbsql.ParseUncached(q)
+		if err != nil {
+			t.Fatalf("ParseUncached: %v", err)
+		}
+		cs, err := tdbsql.CompileSelect(col, mgr, stmt.(*tdbsql.SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("CompileSelect: %v", err)
+		}
+		if cs.Plan.Explain().Route == query.RouteColumnSidecar {
+			t.Fatalf("fractional '/' hour grouping must NOT route to %s", query.RouteColumnSidecar)
+		}
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("QueryContext: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		sawFractional := false
+		for rows.Next() {
+			var ev string
+			var hr float64
+			var cnt int64
+			if err := rows.Scan(&ev, &hr, &cnt); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if hr != float64(int64(hr)) {
+				sawFractional = true
+			}
+		}
+		if !sawFractional {
+			t.Fatalf("expected fractional hour_of_day values to be preserved")
+		}
+	})
+
+	// 2. Fractional '/' in second-of-day SUM MUST NOT route to RouteColumnSidecar.
+	t.Run("FractionalDivSecondOfDaySumDeclined", func(t *testing.T) {
+		const q = `SELECT SUM(((time_us / 1000000) % 86400) * ((time_us / 1000000) % 86400)) AS sum_sq FROM bluesky`
+		stmt, err := tdbsql.ParseUncached(q)
+		if err != nil {
+			t.Fatalf("ParseUncached: %v", err)
+		}
+		cs, err := tdbsql.CompileSelect(col, mgr, stmt.(*tdbsql.SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("CompileSelect: %v", err)
+		}
+		if cs.Plan.Explain().Route == query.RouteColumnSidecar {
+			t.Fatalf("fractional '/' second-of-day SUM must NOT route to %s", query.RouteColumnSidecar)
+		}
+	})
+
+	// 3. Bare nullable dictionary GROUP BY MUST NOT silently merge NULL into "".
+	t.Run("NullableGroupKeyPreservesNullOnShreddedCollection", func(t *testing.T) {
+		const q = `SELECT "commit.collection" AS event, COUNT(*) AS count FROM bluesky GROUP BY "commit.collection"`
+		stmt, err := tdbsql.ParseUncached(q)
+		if err != nil {
+			t.Fatalf("ParseUncached: %v", err)
+		}
+		cs, err := tdbsql.CompileSelect(col, mgr, stmt.(*tdbsql.SelectStmt), nil, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("CompileSelect: %v", err)
+		}
+		if cs.Plan.Explain().Route == query.RouteColumnSidecar {
+			t.Fatalf("bare nullable GROUP BY must NOT route to %s", query.RouteColumnSidecar)
+		}
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("QueryContext: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		sawNull := false
+		for rows.Next() {
+			var ev stdsql.NullString
+			var cnt int64
+			if err := rows.Scan(&ev, &cnt); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			if !ev.Valid {
+				sawNull = true
+				if cnt != 1 {
+					t.Fatalf("NULL group count=%d want 1", cnt)
+				}
+			}
+		}
+		if !sawNull {
+			t.Fatalf("expected NULL group key for identity event missing commit.collection")
+		}
+	})
+
+	// 4. Empty PostProject with [MIN, MAX] MUST NOT lower onto GroupInt64Span.
+	t.Run("EmptyPostProjectSpanDeclined", func(t *testing.T) {
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			Filter: query.And(
+				query.Eq(query.Field("kind"), query.Lit(query.StringValue("commit"))),
+				query.And(
+					query.Eq(query.Field("commit.operation"), query.Lit(query.StringValue("create"))),
+					query.And(
+						query.Eq(query.Field("commit.collection"), query.Lit(query.StringValue("app.bsky.feed.post"))),
+						query.Neq(query.Field("did"), query.Lit(query.StringValue(""))),
+					),
+				),
+			),
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "did", Expr: query.Field("did")}},
+				Aggs: []query.AggSpec{
+					{Name: "min_ts", Op: query.AggMin, Expr: query.Field("time_us")},
+					{Name: "max_ts", Op: query.AggMax, Expr: query.Field("time_us")},
+				},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if cp.Explain().Route == query.RouteColumnSidecar {
+			t.Fatalf("empty PostProject [MIN, MAX] must NOT lower to %s", query.RouteColumnSidecar)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) == 0 {
+			t.Fatalf("expected non-empty result")
+		}
+		for _, r := range res.Rows {
+			if r.Values[1].I64 <= 0 || r.Values[2].I64 < r.Values[1].I64 {
+				t.Fatalf("unexpected [did, min, max] row: %+v", r.Values)
+			}
+		}
+	})
 }

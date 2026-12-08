@@ -1296,7 +1296,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	predCols := make(map[string]struct{})
 	skipEmptyCols := make(map[string]struct{})
 	if plan.Filter != nil {
-		constraints, residual := extractConjunctiveConstraints(plan.Filter, cp.opts.Params)
+		constraints, residual := extractColumnSidecarConstraints(plan.Filter, cp.opts.Params)
 		if residual {
 			return false
 		}
@@ -1361,9 +1361,6 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			return true
 		}
 		if _, nonEmpty := skipEmptyCols[colName]; nonEmpty {
-			return true
-		}
-		if layout.RetainedPayload == collections.ColumnRetainedPayloadNonColumn || cp.col.HasPreparedQueryReadyColumnGeneration() {
 			return true
 		}
 		return false
@@ -1537,6 +1534,9 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				aggMap[countIdx] = 0
 				aggMap[distIdx] = 1
 			} else if minIdx >= 0 && maxIdx >= 0 {
+				if len(plan.PostProject) == 0 {
+					return false
+				}
 				minPath, okMin := unwrapColumnSidecarInt64Field(aggs[minIdx].Expr)
 				maxPath, okMax := unwrapColumnSidecarInt64Field(aggs[maxIdx].Expr)
 				if !okMin || !okMax || minPath != maxPath || isMetadataField(minPath) {
@@ -1550,7 +1550,9 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				maxName := cp.groupAggs[maxIdx].name
 				// Verify every reference to minName/maxName in Having/PostProject/OrderBy
 				// occurs exclusively inside a valid span expression (max - min or DATE_DIFF(unit, min, max)).
-				if !exprOnlyUsesSpanPair(plan.Having, minName, maxName) {
+				// Decline span lowering when PostProject is empty, since emitGroupedRows would expose
+				// the raw [MIN, MAX] aggregate tuple directly.
+				if len(plan.PostProject) == 0 || !exprOnlyUsesSpanPair(plan.Having, minName, maxName) {
 					return false
 				}
 				for _, pp := range plan.PostProject {
@@ -1752,16 +1754,73 @@ func unwrapColumnSidecarInt64Field(e *Expr) (path string, ok bool) {
 	return "", false
 }
 
+func extractColumnSidecarConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.Kind == ExprBinary {
+		if e.BinOp == OpAnd {
+			lc, lr := extractColumnSidecarConstraints(e.Left, params)
+			rc, rr := extractColumnSidecarConstraints(e.Right, params)
+			return append(lc, rc...), lr || rr
+		}
+		if e.BinOp == OpNeq {
+			if e.Left != nil && e.Left.Kind == ExprFieldRef && !isMetadataField(e.Left.Path) {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok && v.Kind == KindString && v.AsString() == "" {
+					return []fieldConstraint{{field: e.Left.Path, op: OpNeq, val: v}}, false
+				}
+			}
+			if e.Right != nil && e.Right.Kind == ExprFieldRef && !isMetadataField(e.Right.Path) {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok && v.Kind == KindString && v.AsString() == "" {
+					return []fieldConstraint{{field: e.Right.Path, op: OpNeq, val: v}}, false
+				}
+			}
+		}
+	}
+	return extractConjunctiveConstraints(e, params)
+}
+
 func exprIsInt64Literal(e *Expr, want int64) bool {
 	return e != nil && e.Kind == ExprLiteral && e.Lit.Kind == KindInt64 && e.Lit.I64 == want
+}
+
+func matchColumnSidecarWholeDiv(e *Expr, divisor int64) (path string, ok bool) {
+	if e == nil || e.Kind != ExprFunc {
+		return "", false
+	}
+	switch strings.ToUpper(e.FuncName) {
+	case "FLOOR":
+		if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Kind == ExprBinary && e.Args[0].BinOp == OpDiv &&
+			exprIsInt64Literal(e.Args[0].Right, divisor) &&
+			e.Args[0].Left != nil && e.Args[0].Left.Kind == ExprFieldRef {
+			return e.Args[0].Left.Path, true
+		}
+	case "DIV", "INTDIV":
+		if len(e.Args) == 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && exprIsInt64Literal(e.Args[1], divisor) {
+			return e.Args[0].Path, true
+		}
+	}
+	return "", false
+}
+
+func matchColumnSidecarMod(e *Expr, modulus int64) (*Expr, bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.Kind == ExprBinary && e.BinOp == OpMod && exprIsInt64Literal(e.Right, modulus) {
+		return e.Left, true
+	}
+	if e.Kind == ExprFunc && strings.EqualFold(e.FuncName, "MOD") && len(e.Args) == 2 && exprIsInt64Literal(e.Args[1], modulus) {
+		return e.Args[0], true
+	}
+	return nil, false
 }
 
 func matchColumnSidecarHourExpr(e *Expr) (path string, ok bool) {
 	if e == nil {
 		return "", false
 	}
-	switch e.Kind {
-	case ExprFunc:
+	if e.Kind == ExprFunc {
 		switch strings.ToUpper(e.FuncName) {
 		case "TOHOUR", "TO_HOUR":
 			if len(e.Args) == 1 {
@@ -1779,14 +1838,16 @@ func matchColumnSidecarHourExpr(e *Expr) (path string, ok bool) {
 				}
 			}
 		}
-	case ExprBinary:
-		// ((time_us / 3600000000) % 24)
-		if e.BinOp == OpMod && exprIsInt64Literal(e.Right, 24) &&
-			e.Left != nil && e.Left.Kind == ExprBinary && e.Left.BinOp == OpDiv &&
-			exprIsInt64Literal(e.Left.Right, 3_600_000_000) &&
-			e.Left.Left != nil && e.Left.Left.Kind == ExprFieldRef {
-			return e.Left.Left.Path, true
+	}
+	// Whole-hour integer division modulo 24: FLOOR(time_us / 3600000000) % 24 or intDiv(time_us, 3600000000) % 24.
+	// Deliberately rejects bare (time_us / 3600000000) % 24 because OpDiv is floating-point.
+	if lhs, ok := matchColumnSidecarMod(e, 24); ok {
+		if lhs != nil && lhs.Kind == ExprBinary && lhs.BinOp == OpAdd && exprIsInt64Literal(lhs.Right, 24) {
+			if inner, ok2 := matchColumnSidecarMod(lhs.Left, 24); ok2 {
+				return matchColumnSidecarWholeDiv(inner, 3_600_000_000)
+			}
 		}
+		return matchColumnSidecarWholeDiv(lhs, 3_600_000_000)
 	}
 	return "", false
 }
@@ -1795,17 +1856,30 @@ func matchColumnSidecarSecondOfDayExpr(e *Expr) (path string, ok bool) {
 	if e == nil {
 		return "", false
 	}
-	// Pattern 1: ((time_us / 1000000) % 86400)
-	if e.Kind == ExprBinary && e.BinOp == OpMod && exprIsInt64Literal(e.Right, 86400) {
-		left := e.Left
-		// Optional non-negative wrap: (((time_us / 1000000) % 86400) + 86400) % 86400
-		if left != nil && left.Kind == ExprBinary && left.BinOp == OpAdd && exprIsInt64Literal(left.Right, 86400) {
-			return matchColumnSidecarSecondOfDayExpr(left.Left)
-		}
-		if left != nil && left.Kind == ExprBinary && left.BinOp == OpDiv &&
-			exprIsInt64Literal(left.Right, 1_000_000) &&
-			left.Left != nil && left.Left.Kind == ExprFieldRef {
-			return left.Left.Path, true
+	lhs, ok := matchColumnSidecarMod(e, 86400)
+	if !ok || lhs == nil {
+		return "", false
+	}
+	// Optional non-negative wrap: (((whole_sec % 86400) + 86400) % 86400)
+	if lhs.Kind == ExprBinary && lhs.BinOp == OpAdd && exprIsInt64Literal(lhs.Right, 86400) {
+		return matchColumnSidecarSecondOfDayExpr(lhs.Left)
+	}
+	// Whole-second forms: FLOOR(time_us / 1000000), intDiv(time_us, 1000000), DIV(time_us, 1000000),
+	// or toUnixTimestamp(fromUnixTimestamp64Micro(time_us)).
+	// Deliberately rejects bare (time_us / 1000000) % 86400 because OpDiv is floating-point.
+	if p, ok := matchColumnSidecarWholeDiv(lhs, 1_000_000); ok {
+		return p, true
+	}
+	if lhs.Kind == ExprFunc {
+		switch strings.ToUpper(lhs.FuncName) {
+		case "TOUNIXTIMESTAMP", "TO_UNIX_TIMESTAMP":
+			if len(lhs.Args) == 1 && lhs.Args[0] != nil && lhs.Args[0].Kind == ExprFunc {
+				inner := strings.ToUpper(lhs.Args[0].FuncName)
+				if (inner == "FROMUNIXTIMESTAMP64MICRO" || inner == "FROM_UNIX_TIMESTAMP64_MICRO") &&
+					len(lhs.Args[0].Args) == 1 && lhs.Args[0].Args[0] != nil && lhs.Args[0].Args[0].Kind == ExprFieldRef {
+					return lhs.Args[0].Args[0].Path, true
+				}
+			}
 		}
 	}
 	return "", false

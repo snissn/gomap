@@ -306,6 +306,7 @@ const (
 	fnJsonbSet
 	fnJsonbInsert
 	fnFromUnixTimestamp64Micro
+	fnToUnixTimestamp
 	fnToHour
 	fnDateDiff
 )
@@ -477,7 +478,7 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnCos, true
 	case "TAN":
 		return fnTan, true
-	case "DIV":
+	case "DIV", "INTDIV":
 		return fnDiv, true
 	case "CONCAT_WS":
 		return fnConcatWS, true
@@ -557,6 +558,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJsonbInsert, true
 	case "FROMUNIXTIMESTAMP64MICRO", "FROM_UNIX_TIMESTAMP64_MICRO":
 		return fnFromUnixTimestamp64Micro, true
+	case "TOUNIXTIMESTAMP", "TO_UNIX_TIMESTAMP":
+		return fnToUnixTimestamp, true
 	case "TOHOUR", "TO_HOUR":
 		return fnToHour, true
 	case "DATE_DIFF", "DATEDIFF":
@@ -909,6 +912,10 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		case fnFromUnixTimestamp64Micro:
 			if len(args) != 1 {
 				return nil, fmt.Errorf("%w: FROMUNIXTIMESTAMP64MICRO requires 1 argument", ErrUnsupportedPlan)
+			}
+		case fnToUnixTimestamp:
+			if len(args) != 1 {
+				return nil, fmt.Errorf("%w: TOUNIXTIMESTAMP requires 1 argument", ErrUnsupportedPlan)
 			}
 		case fnToHour:
 			if len(args) != 1 {
@@ -2687,6 +2694,30 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		if iv, ok := scalarValueAsInt64(v); ok {
 			return Int64Value(iv), nil
+		}
+		return NullValue(), nil
+
+	case fnToUnixTimestamp:
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if v.Kind == KindInt64 {
+			if ce.args[0].kind == ExprFunc && ce.args[0].fn == fnFromUnixTimestamp64Micro {
+				const secUS = int64(1_000_000)
+				sec := v.I64 / secUS
+				if v.I64 < 0 && v.I64%secUS != 0 {
+					sec--
+				}
+				return Int64Value(sec), nil
+			}
+			return Int64Value(v.I64), nil
+		}
+		if t, ok := parseTimestampValue(v); ok {
+			return Int64Value(t.UTC().Unix()), nil
 		}
 		return NullValue(), nil
 
