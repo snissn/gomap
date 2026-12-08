@@ -791,7 +791,7 @@ func validateDomainIncOpsOnRows(ctx context.Context, mgr *collections.Collection
 	}
 	cp, err := query.Compile(col, mgr, query.QueryPlan{
 		CollectionName: table,
-		Filter:         query.In(query.Field("_id"), idVals),
+		Filter:         query.In(query.Field("_id"), idVals...),
 		PostProject:    postProj,
 	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
 	if err != nil {
