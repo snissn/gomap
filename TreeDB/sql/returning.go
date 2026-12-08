@@ -1284,6 +1284,10 @@ func preflightUpdateReturningBudget(
 	// Apply SET/INC/UNSET updates (both top-level and nested JSON/object paths)
 	// to staged rows so post-update values, sizes, and branch choices are
 	// reflected in preflight projection and budget before committing.
+	var genSchema *collections.RowSchema
+	if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+		genSchema = col.Meta().Options.RowSchema
+	}
 	docSlot, hasDoc := pre.colIndex["_doc"]
 	for _, row := range pre.rows {
 		for _, op := range ops {
@@ -1296,6 +1300,11 @@ func preflightUpdateReturningBudget(
 				if slot, ok := pre.colIndex[rootCol]; ok && slot >= 0 && slot < len(row) {
 					row[slot] = applyNestedUpdateOpToQueryValue(row[slot], strings.Split(op.Path[dot+1:], "."), op)
 				}
+			}
+		}
+		if genSchema != nil {
+			if err := recomputeGeneratedColsOnMemRow(ctx, mgr, tableName, genSchema, pre, row); err != nil {
+				return err
 			}
 		}
 		if hasDoc && docSlot >= 0 && docSlot < len(row) && len(ops) > 0 {

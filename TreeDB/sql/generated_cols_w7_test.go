@@ -287,9 +287,38 @@ func TestW7GenColsValidationAndRejections(t *testing.T) {
 		`CREATE TABLE bad_doc (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED) ENGINE = document`,
 		"strict row schema",
 	)
+	// Generated _id column is rejected fail-closed on CREATE TABLE and ALTER TABLE ADD COLUMN.
+	if _, err := db.ExecContext(context.Background(), `CREATE TABLE bad_gen_id (a TEXT NOT NULL, _id TEXT GENERATED ALWAYS AS (a) STORED) ENGINE = row`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("CREATE TABLE generated _id: want ErrUnsupportedSQL, got %v", err)
+	}
+	w7GenColsExec(t, db, `CREATE TABLE bad_gen_id_alter (a TEXT NOT NULL) ENGINE = row`)
+	if _, err := db.ExecContext(context.Background(), `ALTER TABLE bad_gen_id_alter ADD COLUMN _id TEXT GENERATED ALWAYS AS (a) STORED`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ALTER TABLE ADD COLUMN generated _id: want ErrUnsupportedSQL, got %v", err)
+	}
 	// NOT NULL generated column rejects NULL result.
 	w7GenColsExec(t, db, `CREATE TABLE nn_gen (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED NOT NULL) ENGINE = row`)
 	w7GenColsAssertErr(t, db, `INSERT INTO nn_gen (a) VALUES (NULL)`, "NOT NULL")
+
+	// UPDATE ... RETURNING projection error on a recomputed generated column must fail preflight with zero writes.
+	w7GenColsExec(t, db, `
+		CREATE TABLE preflight_gen (
+			id INT PRIMARY KEY,
+			s TEXT NOT NULL,
+			g TEXT GENERATED ALWAYS AS (s) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO preflight_gen (id, s) VALUES (1, '123')`)
+	var dummy int64
+	if err := db.QueryRowContext(context.Background(), `UPDATE preflight_gen SET s = 'not-an-int' WHERE id = 1 RETURNING CAST(g AS INT)`).Scan(&dummy); err == nil {
+		t.Fatalf("expected RETURNING CAST(g AS INT) error on recomputed non-numeric generated value, got nil")
+	}
+	var gotS, gotG string
+	if err := db.QueryRowContext(context.Background(), `SELECT s, g FROM preflight_gen WHERE id = 1`).Scan(&gotS, &gotG); err != nil {
+		t.Fatalf("select preflight_gen after failed update: %v", err)
+	}
+	if gotS != "123" || gotG != "123" {
+		t.Fatalf("preflight_gen mutated despite preflight error: got (%q, %q), want (\"123\", \"123\")", gotS, gotG)
+	}
 }
 
 func TestW7GenColsAlterTableAndLike(t *testing.T) {

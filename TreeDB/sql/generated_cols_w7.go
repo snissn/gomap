@@ -218,6 +218,9 @@ func validateGeneratedColumnDefs(tableName string, cols []ColumnDef) error {
 		if c.GeneratedExpr == "" {
 			continue
 		}
+		if c.Name == "_id" {
+			return fmt.Errorf("%w: generated column \"_id\" is not supported", ErrUnsupportedSQL)
+		}
 		if c.AutoIncrement {
 			return &SQLStateError{
 				Code:    sqlStateSyntaxError,
@@ -256,6 +259,9 @@ func validateRowSchemaGeneratedCols(tableName string, schema *collections.RowSch
 	for _, sc := range schema.Columns {
 		if sc.GeneratedExpr == "" {
 			continue
+		}
+		if sc.Name == "_id" {
+			return fmt.Errorf("%w: generated column \"_id\" is not supported", ErrUnsupportedSQL)
 		}
 		expr, err := parseGeneratedExprCached(sc.GeneratedExpr)
 		if err != nil {
@@ -572,6 +578,34 @@ func rowValueToQueryValueForGenPatch(sc collections.RowColumnDef, rv collections
 		return tuple[0]
 	}
 	return query.NullValue()
+}
+
+// recomputeGeneratedColsOnMemRow recomputes every generated column in schema
+// onto a preflight memTable row (used by preflightUpdateReturningBudget).
+func recomputeGeneratedColsOnMemRow(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema, pre *memTable, row []query.Value) error {
+	if !rowSchemaHasGeneratedCols(schema) {
+		return nil
+	}
+	tuple := make([]query.Value, len(schema.Columns))
+	for si, sc := range schema.Columns {
+		if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+			tuple[si] = row[slot]
+		} else {
+			tuple[si] = query.NullValue()
+		}
+	}
+	if err := recomputeGeneratedColsOnTuple(ctx, mgr, tableName, schema, nil, tuple); err != nil {
+		return err
+	}
+	for si, sc := range schema.Columns {
+		if sc.GeneratedExpr == "" {
+			continue
+		}
+		if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+			row[slot] = tuple[si]
+		}
+	}
+	return nil
 }
 
 // recomputeGeneratedColsOnTuple recomputes every generated column in schema
