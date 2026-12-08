@@ -88,7 +88,7 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 		return nil, CollectionInsertStats{}, nil
 	}
 
-	colDims, estRowBytes, err := c.validateTypedBulkInsertInputs(ids, retained == nil, columns)
+	colDims, vectorBytesPerRow, err := c.validateTypedBulkInsertInputs(ids, retained, columns)
 	if err != nil {
 		return nil, CollectionInsertStats{}, err
 	}
@@ -97,22 +97,12 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 	if batchSize <= 0 {
 		batchSize = DefaultTypedBulkInsertBatchSize
 	}
+	if batchSize > len(ids) {
+		batchSize = len(ids)
+	}
 	maxChunkBytes := opts.MaxChunkBytes
 	if maxChunkBytes <= 0 {
 		maxChunkBytes = DefaultTypedBulkInsertMaxChunkBytes
-	}
-	if estRowBytes < 64 {
-		estRowBytes = 64
-	}
-	maxRowsByBytes := maxChunkBytes / estRowBytes
-	if maxRowsByBytes < 1 {
-		maxRowsByBytes = 1
-	}
-	if batchSize > maxRowsByBytes {
-		batchSize = maxRowsByBytes
-	}
-	if batchSize > len(ids) {
-		batchSize = len(ids)
 	}
 
 	out := make([][]byte, 0, len(ids))
@@ -124,11 +114,8 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 		chunkRetainedBuf = make([][]byte, batchSize)
 	}
 
-	for start := 0; start < len(ids); start += batchSize {
-		end := start + batchSize
-		if end > len(ids) {
-			end = len(ids)
-		}
+	for start := 0; start < len(ids); {
+		end := planTypedBulkChunkEnd(start, ids, retained, columns, vectorBytesPerRow, batchSize, maxChunkBytes)
 		chunkIDs := ids[start:end]
 		var chunkRetained [][]byte
 		if retained != nil {
@@ -159,6 +146,7 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 		}
 		out = append(out, chunkOut...)
 		accumulateCollectionInsertStats(&aggStats, chunkStats)
+		start = end
 	}
 
 	if !opts.SkipFinalFlush {
@@ -169,9 +157,37 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 	return out, aggStats, nil
 }
 
-func (c *Collection) validateTypedBulkInsertInputs(ids [][]byte, autoRetained bool, columns []TypedColumnBatch) (colDims []int, estRowBytes int, err error) {
+func planTypedBulkChunkEnd(start int, ids, retained [][]byte, columns []TypedColumnBatch, vectorBytesPerRow, maxBatchRows, maxChunkBytes int) int {
+	limit := start + maxBatchRows
+	if limit > len(ids) {
+		limit = len(ids)
+	}
+	chunkBytes := 0
+	end := start
+	for end < limit {
+		rowBytes := 32 + len(ids[end]) + vectorBytesPerRow
+		if retained != nil {
+			rowBytes += len(retained[end])
+		} else {
+			rowBytes += len(ids[end]) + 10
+		}
+		for _, col := range columns {
+			if col.Strings != nil {
+				rowBytes += len(col.Strings[end]) + 4
+			}
+		}
+		if end > start && chunkBytes+rowBytes > maxChunkBytes {
+			break
+		}
+		chunkBytes += rowBytes
+		end++
+	}
+	return end
+}
+
+func (c *Collection) validateTypedBulkInsertInputs(ids, retained [][]byte, columns []TypedColumnBatch) (colDims []int, vectorBytesPerRow int, err error) {
 	meta := c.Meta()
-	schemaCols, err := typedBulkSchemaColumns(meta)
+	schemaCols, validateRetained, err := typedBulkSchemaColumns(meta)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -179,8 +195,8 @@ func (c *Collection) validateTypedBulkInsertInputs(ids [][]byte, autoRetained bo
 		return nil, 0, errors.New("collections: typed batch counts do not match schema")
 	}
 
+	autoRetained := retained == nil
 	seenIDs := make(map[string]struct{}, len(ids))
-	var idBytesTotal int
 	for _, id := range ids {
 		if len(id) == 0 {
 			return nil, 0, errors.New("collections: typed batch ID is empty")
@@ -192,9 +208,7 @@ func (c *Collection) validateTypedBulkInsertInputs(ids [][]byte, autoRetained bo
 			return nil, 0, ErrDuplicateDocumentID
 		}
 		seenIDs[string(id)] = struct{}{}
-		idBytesTotal += len(id) + 16
 	}
-	estRowBytes = idBytesTotal / len(ids)
 
 	colDims = make([]int, len(columns))
 	seenCols := make([]bool, len(schemaCols))
@@ -215,14 +229,11 @@ func (c *Collection) validateTypedBulkInsertInputs(ids [][]byte, autoRetained bo
 			if input.Float32Vectors != nil || input.Float32VectorsFlat != nil || len(input.Strings) != len(ids) {
 				return nil, 0, errors.New("collections: typed string carrier mismatch")
 			}
-			var strBytes int
 			for _, s := range input.Strings {
 				if !utf8.ValidString(s) {
 					return nil, 0, errors.New("collections: typed string is not UTF-8")
 				}
-				strBytes += len(s) + 4
 			}
-			estRowBytes += strBytes / len(ids)
 			continue
 		}
 
@@ -235,7 +246,7 @@ func (c *Collection) validateTypedBulkInsertInputs(ids [][]byte, autoRetained bo
 			return nil, 0, errors.New("collections: typed batch vector size overflow")
 		}
 		colDims[i] = dims
-		estRowBytes += dims * 4
+		vectorBytesPerRow += dims * 4
 
 		if useFlat {
 			if len(input.Float32VectorsFlat) != len(ids)*dims {
@@ -261,7 +272,12 @@ func (c *Collection) validateTypedBulkInsertInputs(ids [][]byte, autoRetained bo
 			}
 		}
 	}
-	return colDims, estRowBytes, nil
+	if retained != nil {
+		if err := validateRetained(ids, retained); err != nil {
+			return nil, 0, err
+		}
+	}
+	return colDims, vectorBytesPerRow, nil
 }
 
 type typedBulkSchemaColumn struct {

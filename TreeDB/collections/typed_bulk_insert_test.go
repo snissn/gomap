@@ -406,3 +406,144 @@ func TestBulkInsertFloat32Vectors_ConcurrentWritersRace(t *testing.T) {
 		}
 	}
 }
+
+func TestBulkInsertTypedBatch_RetainedJSONFailClosedAcrossChunks(t *testing.T) {
+	const (
+		dims = 8
+		n    = 10
+	)
+	cases := []struct {
+		name    string
+		badRow  func(id []byte) []byte
+		wantErr string
+	}{
+		{
+			name: "invalid_json_in_chunk_2",
+			badRow: func(id []byte) []byte {
+				return []byte(`{"id":` + fmt.Sprintf("%q", id) + `,"broken":`)
+			},
+			wantErr: "valid JSON object",
+		},
+		{
+			name: "mismatched_id_in_chunk_2",
+			badRow: func(_ []byte) []byte {
+				return []byte(`{"id":"wrong-id"}`)
+			},
+			wantErr: "want",
+		},
+		{
+			name: "declared_column_overlap_in_chunk_2",
+			badRow: func(id []byte) []byte {
+				return []byte(fmt.Sprintf(`{"id":%q,"embedding":[1,0,0,0,0,0,0,0]}`, id))
+			},
+			wantErr: "overlaps or duplicates declared path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, d, col, _ := openTypedBulkVectorTestCollection(t, dims, VectorMetricCosine)
+			defer d.Close()
+
+			ids, flat := makeDeterministicUnitVectorsFlat(n, dims)
+			retained := make([][]byte, n)
+			for i, id := range ids {
+				retained[i] = []byte(fmt.Sprintf(`{"id":%q,"meta":"ok"}`, id))
+			}
+			// Corrupt a row that sits in chunk 2 (BatchSize=4 -> chunk 1 is [0:4], chunk 2 is [4:8]).
+			retained[6] = tc.badRow(ids[6])
+
+			cols := []TypedColumnBatch{{Name: "embedding", Float32VectorsFlat: flat}}
+			_, _, err := col.BulkInsertTypedBatch(ids, retained, cols, TypedBulkInsertOptions{
+				BatchSize: 4,
+			})
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err=%q want substring %q", err.Error(), tc.wantErr)
+			}
+
+			// Fail closed: chunk 1 (ids[0..3]) must NOT have been committed.
+			for i := 0; i < 4; i++ {
+				raw, getErr := col.Get(ids[i])
+				if getErr != nil || raw != nil {
+					t.Fatalf("fail-closed violated: Get(ids[%d]) raw=%q err=%v want nil, nil", i, raw, getErr)
+				}
+			}
+		})
+	}
+}
+
+func TestBulkInsertTypedBatch_ChunkPlanningRespectsLargeRetainedPayload(t *testing.T) {
+	const (
+		dims = 8
+		n    = 10
+	)
+	ids, flat := makeDeterministicUnitVectorsFlat(n, dims)
+	retained := make([][]byte, n)
+	largeBlob := strings.Repeat("a", 16<<10) // 16 KiB per row
+	for i, id := range ids {
+		retained[i] = []byte(fmt.Sprintf(`{"id":%q,"blob":%q}`, id, largeBlob))
+	}
+	cols := []TypedColumnBatch{{Name: "embedding", Float32VectorsFlat: flat}}
+
+	// Verify chunk planner respects MaxChunkBytes (36 KiB fits 2 rows of ~16 KiB, not 3).
+	const maxChunkBytes = 36 << 10
+	var chunkSizes []int
+	for start := 0; start < n; {
+		end := planTypedBulkChunkEnd(start, ids, retained, cols, dims*4, 100, maxChunkBytes)
+		if end <= start {
+			t.Fatalf("planner made no progress at start=%d", start)
+		}
+		chunkSizes = append(chunkSizes, end-start)
+		start = end
+	}
+	if len(chunkSizes) < 5 {
+		t.Fatalf("expected >=5 chunks for 10x16KiB retained rows under 36KiB cap, got chunks=%v", chunkSizes)
+	}
+	for i, sz := range chunkSizes {
+		if sz > 2 {
+			t.Fatalf("chunk %d has %d rows (>2) under 36KiB cap; chunks=%v", i, sz, chunkSizes)
+		}
+	}
+
+	// Also verify end-to-end persistence and reopen with large retained payloads.
+	dir, d, col, _ := openTypedBulkVectorTestCollection(t, dims, VectorMetricCosine)
+	out, stats, err := col.BulkInsertTypedBatch(ids, retained, cols, TypedBulkInsertOptions{
+		BatchSize:     100,
+		MaxChunkBytes: maxChunkBytes,
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("BulkInsertTypedBatch: %v", err)
+	}
+	if len(out) != n || stats.Documents != n {
+		_ = d.Close()
+		t.Fatalf("out=%d stats.Documents=%d want %d", len(out), stats.Documents, n)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := openTypedBulkVectorTestDB(t, dir)
+	defer reopened.Close()
+	col2, err := NewCollectionManager(reopened).OpenCollection("vecs")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	raw, err := col2.Get(ids[n-1])
+	if err != nil {
+		t.Fatalf("Get(last): %v", err)
+	}
+	var doc struct {
+		ID   string `json:"id"`
+		Blob string `json:"blob"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if doc.ID != string(ids[n-1]) || len(doc.Blob) != len(largeBlob) {
+		t.Fatalf("reopened doc mismatch: id=%q blobLen=%d want %d", doc.ID, len(doc.Blob), len(largeBlob))
+	}
+}

@@ -735,13 +735,13 @@ func (c *Collection) reconstructTrustedTypedProjectionDocs(resultIDs, inputIDs, 
 	return docs
 }
 
-func typedBulkSchemaColumns(meta CollectionMeta) ([]typedBulkSchemaColumn, error) {
+func typedBulkSchemaColumns(meta CollectionMeta) ([]typedBulkSchemaColumn, func([][]byte, [][]byte) error, error) {
 	cfg := meta.Options.ColumnStore
 	if cfg == nil || len(cfg.Columns) == 0 {
-		return nil, errors.New("collections: typed batch counts do not match schema")
+		return nil, nil, errors.New("collections: typed batch counts do not match schema")
 	}
 	if err := validateTypedProjectionMeta(meta, &trustedFloat32Projection{columns: cfg.Columns, schemaHash: cfg.SchemaHash}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]typedBulkSchemaColumn, len(cfg.Columns))
 	for i, col := range cfg.Columns {
@@ -766,5 +766,15 @@ func typedBulkSchemaColumns(meta CollectionMeta) ([]typedBulkSchemaColumn, error
 			requireCosineNonZero: requireCosineNonZero,
 		}
 	}
-	return out, nil
+	validateRetained := func(ids, retained [][]byte) error {
+		p := &trustedFloat32Projection{
+			columns:      cfg.Columns,
+			schemaHash:   cfg.SchemaHash,
+			typedRows:    map[string][]columnDeclaredValue{},
+			retainedJSON: retained,
+		}
+		_, err := validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids, p, false)
+		return err
+	}
+	return out, validateRetained, nil
 }
