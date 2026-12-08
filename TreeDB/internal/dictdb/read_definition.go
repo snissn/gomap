@@ -244,7 +244,7 @@ func (s *Store) acquireDictionaryReadDefinition(id uint64, limits valuelog.COWRe
 		)
 		if shape.Compressed {
 			switch shape.Codec {
-			case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4:
+			case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecMinLZ:
 				decoder, err = valuelog.NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.RecordBytes, func(sizes valuelog.COWDecoderAllocationSizes) error {
 					var admitErr error
 					releaseDecoder, admitErr = admit(DictionaryReadAllocationSizes{

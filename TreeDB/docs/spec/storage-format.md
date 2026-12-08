@@ -2506,6 +2506,20 @@ bytes FramePayload
       plane length exceeds the remaining payload, any compressed plane
       decompresses to a length other than `elems`, or trailing bytes do not
       match `tail` exactly.
+  - `5`: MinLZ (`BlockCodecMinLZ`).
+    `FramePayload` is a single MinLZ block encoded at `minlz.LevelFastestSIMD`
+    (maximum raw block size `minlz.MaxBlockSize` = 8 MiB; larger raw frames fall
+    back to uncompressed storage).
+    - Given `rawLen = Offsets[K]`, an empty payload (`rawLen == 0`) requires an
+      empty `FramePayload`.
+    - Before allocating decode output or invoking `minlz.Decode`, readers must
+      validate the block header via `minlz.IsMinLZ(FramePayload)` and fail
+      closed with corruption if the header is invalid, if the payload is not a
+      MinLZ block (rejecting Snappy/S2 fallback frames), or if the claimed
+      decoded length does not equal `rawLen` exactly (preventing OOM DoS on
+      malformed headers).
+    - Readers must also fail closed if `minlz.Decode` returns an error or
+      produces a decoded length other than `rawLen`.
 - For compressed dictionary frames (`DictID!=0`), `Reserved` selects the
   dictionary codec:
   - `0`: Zstandard dictionary compression (default / backwards-compatible)

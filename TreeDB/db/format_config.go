@@ -676,6 +676,8 @@ func formatValueLogBlockCodec(codec ValueLogBlockCodec) string {
 		return "lz4"
 	case ValueLogBlockZSTD:
 		return "zstd"
+	case ValueLogBlockMinLZ:
+		return "minlz"
 	default:
 		return fmt.Sprintf("codec_%d", codec)
 	}
@@ -689,6 +691,8 @@ func parseValueLogBlockCodec(raw string) (ValueLogBlockCodec, bool) {
 		return ValueLogBlockLZ4, true
 	case "zstd":
 		return ValueLogBlockZSTD, true
+	case "minlz":
+		return ValueLogBlockMinLZ, true
 	default:
 		return 0, false
 	}

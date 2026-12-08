@@ -8,6 +8,8 @@ import (
 	"math/bits"
 	"testing"
 
+	"github.com/minio/minlz"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 )
 
@@ -213,4 +215,34 @@ func TestDecompressFrame_ByteSplit4(t *testing.T) {
 			t.Fatalf("decompressFrame unexpectedly succeeded when plane exceeded declared plane size")
 		}
 	})
+}
+
+func TestDecompressFrame_MinLZ(t *testing.T) {
+	vs := &vlogStore{}
+	raw := bytes.Repeat([]byte(`{"readonly":true,"codec":"minlz","val":"0123456789abcdef"}`), 128)
+	enc, err := minlz.Encode(nil, raw, minlz.LevelFastestSIMD)
+	if err != nil {
+		t.Fatalf("minlz.Encode: %v", err)
+	}
+	got, err := vs.decompressFrame(blockCodecMinLZ, 0, enc, uint32(len(raw)))
+	if err != nil {
+		t.Fatalf("decompressFrame(blockCodecMinLZ): %v", err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Fatalf("decoded mismatch: got %d bytes, want %d bytes", len(got), len(raw))
+	}
+
+	// Reject mismatched rawLen, non-MinLZ (Snappy) payload, and oversized header.
+	if _, err := vs.decompressFrame(blockCodecMinLZ, 0, enc, uint32(len(raw)-1)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("rawLen mismatch err = %v, want ErrCorrupt", err)
+	}
+	if _, err := vs.decompressFrame(blockCodecMinLZ, 0, s2.EncodeSnappy(nil, raw), uint32(len(raw))); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("snappy payload err = %v, want ErrCorrupt", err)
+	}
+	oversized := make([]byte, 1+binary.MaxVarintLen64+4)
+	oversized[0] = 0
+	n := binary.PutUvarint(oversized[1:], 1<<30)
+	if _, err := vs.decompressFrame(blockCodecMinLZ, 0, oversized[:1+n+4], 64); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("oversized header err = %v, want ErrCorrupt", err)
+	}
 }

@@ -52,11 +52,12 @@ const (
 	vlogAutoCandidateBlockSnappy
 	vlogAutoCandidateBlockLZ4
 	vlogAutoCandidateBlockZSTD
+	vlogAutoCandidateBlockMinLZ
 )
 
-const vlogAutoCandidateCount = int(vlogAutoCandidateBlockZSTD) + 1
+const vlogAutoCandidateCount = int(vlogAutoCandidateBlockMinLZ) + 1
 
-const vlogBlockCodecCount = 3
+const vlogBlockCodecCount = 4
 
 const vlogBlockKBucketCount = 8
 
@@ -80,10 +81,13 @@ const (
 )
 
 var (
-	vlogAutoCandidatesNoDict        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD}
-	vlogAutoCandidatesWithDict      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
-	vlogAutoCandidatesWithDictNoLZ4 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDict}
-	vlogSelectorBlockCodecs         = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD}
+	vlogAutoCandidatesNoDict                 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD}
+	vlogAutoCandidatesWithDict               = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
+	vlogAutoCandidatesWithDictNoLZ4          = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDict}
+	vlogAutoCandidatesNoDictWithMinLZ        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ}
+	vlogAutoCandidatesWithDictWithMinLZ      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
+	vlogAutoCandidatesWithDictNoLZ4WithMinLZ = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ, vlogAutoCandidateDict}
+	vlogSelectorBlockCodecs                  = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD}
 )
 
 var (
@@ -171,6 +175,8 @@ func normalizeVlogBlockCodec(v uint8) valuelog.BlockCodec {
 		return valuelog.BlockCodecLZ4
 	case 2:
 		return valuelog.BlockCodecZSTD
+	case 3:
+		return valuelog.BlockCodecMinLZ
 	default:
 		return valuelog.BlockCodecSnappy
 	}
@@ -182,6 +188,8 @@ func normalizeSelectorBlockCodec(codec valuelog.BlockCodec) valuelog.BlockCodec 
 		return valuelog.BlockCodecLZ4
 	case valuelog.BlockCodecZSTD:
 		return valuelog.BlockCodecZSTD
+	case valuelog.BlockCodecMinLZ:
+		return valuelog.BlockCodecMinLZ
 	default:
 		return valuelog.BlockCodecSnappy
 	}
@@ -193,6 +201,8 @@ func vlogBlockCodecIndex(codec valuelog.BlockCodec) int {
 		return 1
 	case valuelog.BlockCodecZSTD:
 		return 2
+	case valuelog.BlockCodecMinLZ:
+		return 3
 	default:
 		return 0
 	}
@@ -204,6 +214,8 @@ func vlogBlockCodecSuffix(idx int) string {
 		return "lz4"
 	case 2:
 		return "zstd"
+	case 3:
+		return "minlz"
 	default:
 		return "snappy"
 	}
@@ -350,7 +362,7 @@ func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandi
 	if unitPayloadBytes >= 1024 && c == vlogAutoCandidateBlockSnappy {
 		best := c
 		bestRatio := 1.0
-		for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
+		for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
 			m := s.metric(candidate)
 			if m.samples < 4 {
 				continue
@@ -400,7 +412,7 @@ func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable boo
 		return vlogAutoCandidateOff, false
 	}
 	bestBlock := s.metric(vlogAutoCandidateBlockSnappy)
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
+	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
 		block := s.metric(candidate)
 		if block.samples > bestBlock.samples ||
 			(block.samples == bestBlock.samples && (block.ratio < bestBlock.ratio || (block.ratio == bestBlock.ratio && block.throughput > bestBlock.throughput))) {
@@ -454,6 +466,8 @@ func (c vlogAutoCandidate) suffix() string {
 		return "block_lz4"
 	case vlogAutoCandidateBlockZSTD:
 		return "block_zstd"
+	case vlogAutoCandidateBlockMinLZ:
+		return "block_minlz"
 	default:
 		return "unknown"
 	}
@@ -465,6 +479,8 @@ func blockCandidateFromCodec(codec valuelog.BlockCodec) vlogAutoCandidate {
 		return vlogAutoCandidateBlockLZ4
 	case valuelog.BlockCodecZSTD:
 		return vlogAutoCandidateBlockZSTD
+	case valuelog.BlockCodecMinLZ:
+		return vlogAutoCandidateBlockMinLZ
 	default:
 		return vlogAutoCandidateBlockSnappy
 	}
@@ -493,6 +509,8 @@ func candidateWriteMode(c vlogAutoCandidate, seed valuelog.BlockCodec) (vlogComp
 		return vlogWriteBlock, valuelog.BlockCodecLZ4
 	case vlogAutoCandidateBlockZSTD:
 		return vlogWriteBlock, valuelog.BlockCodecZSTD
+	case vlogAutoCandidateBlockMinLZ:
+		return vlogWriteBlock, valuelog.BlockCodecMinLZ
 	case vlogAutoCandidateBlockSnappy:
 		return vlogWriteBlock, valuelog.BlockCodecSnappy
 	default:
@@ -843,6 +861,9 @@ func (s *vlogCompressionSelector) metric(c vlogAutoCandidate) vlogCandidateMetri
 		case vlogAutoCandidateBlockZSTD:
 			m.ratio = 0.89
 			m.throughput = 0.88
+		case vlogAutoCandidateBlockMinLZ:
+			m.ratio = 0.90
+			m.throughput = 0.96
 		default:
 			m.ratio = 0.93
 			m.throughput = 0.97
@@ -918,11 +939,21 @@ func (s *vlogCompressionSelector) candidateLikelyBeneficial(c vlogAutoCandidate)
 }
 
 func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlogAutoCandidate {
+	includeMinLZ := s != nil && s.seedCodec == valuelog.BlockCodecMinLZ
 	if dictAvailable {
 		if s.disableDictLZ4 {
+			if includeMinLZ {
+				return vlogAutoCandidatesWithDictNoLZ4WithMinLZ[:]
+			}
 			return vlogAutoCandidatesWithDictNoLZ4[:]
 		}
+		if includeMinLZ {
+			return vlogAutoCandidatesWithDictWithMinLZ[:]
+		}
 		return vlogAutoCandidatesWithDict[:]
+	}
+	if includeMinLZ {
+		return vlogAutoCandidatesNoDictWithMinLZ[:]
 	}
 	return vlogAutoCandidatesNoDict[:]
 }
@@ -1031,7 +1062,7 @@ func (s *vlogCompressionSelector) preferredExplorationCandidate(dictAvailable bo
 }
 
 func isBlockCandidate(c vlogAutoCandidate) bool {
-	return c == vlogAutoCandidateBlockSnappy || c == vlogAutoCandidateBlockLZ4 || c == vlogAutoCandidateBlockZSTD
+	return c == vlogAutoCandidateBlockSnappy || c == vlogAutoCandidateBlockLZ4 || c == vlogAutoCandidateBlockZSTD || c == vlogAutoCandidateBlockMinLZ
 }
 
 func (s *vlogCompressionSelector) skipExplorationCandidate(current vlogAutoCandidate, currentMetric vlogCandidateMetrics, candidate vlogAutoCandidate) bool {
@@ -1162,6 +1193,7 @@ func newVlogCompressionSelectorWithSeed(policy vlogAutoPolicy, holdBytes, probeB
 			vlogAutoCandidateBlockSnappy: {ratio: 0.93, throughput: 0.97},
 			vlogAutoCandidateBlockLZ4:    {ratio: 0.92, throughput: 0.95},
 			vlogAutoCandidateBlockZSTD:   {ratio: 0.89, throughput: 0.88},
+			vlogAutoCandidateBlockMinLZ:  {ratio: 0.90, throughput: 0.96},
 		},
 	}
 }
@@ -1284,9 +1316,12 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 	if currentMetric.samples < 4 || currentMetric.ratio > 0.25 {
 		return false
 	}
-	// Keep exploration on until every block codec has initial signal.
+	// Keep exploration on until every available block codec has initial signal.
 	if isBlockCandidate(current) {
-		for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
+		for _, candidate := range s.availableCandidates(false) {
+			if !isBlockCandidate(candidate) {
+				continue
+			}
 			if s.metric(candidate).samples == 0 {
 				return false
 			}
@@ -1431,7 +1466,7 @@ func (s *vlogCompressionSelector) blockObservedRatioWithSamples(codec valuelog.B
 	// Fall back to whichever block codec has the strongest signal.
 	best := vlogCandidateMetrics{}
 	bestSet := false
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
+	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
 		block := s.metric(candidate)
 		if block.samples == 0 {
 			continue
@@ -1480,14 +1515,14 @@ func (s *vlogCompressionSelector) allowDictSampling(writeMode vlogCompressionWri
 		return false
 	}
 	blockSamples := uint64(0)
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
+	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
 		blockSamples += s.metrics[candidate].samples
 	}
 	if blockSamples < 4 {
 		return false
 	}
 	bestRatio := 1.0
-	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
+	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
 		block := s.metrics[candidate]
 		if block.samples == 0 {
 			continue
@@ -1724,7 +1759,7 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 	}
 	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
 	case vlogCompressionDefault, vlogCompressionAuto:
-		if configured == valuelog.BlockCodecLZ4 || configured == valuelog.BlockCodecZSTD {
+		if configured == valuelog.BlockCodecLZ4 || configured == valuelog.BlockCodecZSTD || configured == valuelog.BlockCodecMinLZ {
 			return configured, false
 		}
 		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {

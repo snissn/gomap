@@ -345,10 +345,10 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 	// A generic decoder has a large admitted envelope: keep only the current
 	// producer here, retiring incompatible idle storage before new admission.
 	// Cut-local borrowed readers retain their original independent lifetimes.
-	blockOnly := shape.DictID == 0 && (shape.Codec == valuelog.BlockCodecSnappy || shape.Codec == valuelog.BlockCodecLZ4)
+	blockOnly := shape.DictID == 0 && isStatelessBlockCodec(shape.Codec)
 	if !blockOnly && w.snapshot == nil && w.basis == nil {
 		for i, c := range w.codecs {
-			if c != nil && !(c.id == 0 && (c.codec == valuelog.BlockCodecSnappy || c.codec == valuelog.BlockCodecLZ4)) && (c.id != shape.DictID || c.codec != shape.Codec) {
+			if c != nil && !(c.id == 0 && isStatelessBlockCodec(c.codec)) && (c.id != shape.DictID || c.codec != shape.Codec) {
 				w.codecs[i] = nil
 				c.close()
 			}
@@ -494,7 +494,7 @@ func (c *cowReadCodec) close() {
 
 func (c *cowReadCodec) reusableIdleBlockCodec() bool {
 	return c != nil && c.id == 0 && c.definition == nil &&
-		(c.codec == valuelog.BlockCodecSnappy || c.codec == valuelog.BlockCodecLZ4) &&
+		isStatelessBlockCodec(c.codec) &&
 		c.lease != nil && cap(c.input) <= 64<<10 && cap(c.raw) <= 64<<10
 }
 
@@ -659,7 +659,7 @@ func (w *cowReadWorkspace) read(ptr page.ValuePtr, leaf bool, dst []byte) ([]byt
 // retained cut pins f throughout; shared dictionary storage owns its definition
 // independently and never retains this cut or its borrowed result bytes.
 func (w *cowReadWorkspace) readWithInspection(f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, leaf bool, dst []byte) ([]byte, error) {
-	if w.basis != nil && shape.Compressed && (shape.DictID != 0 || (shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4)) {
+	if w.basis != nil && shape.Compressed && (shape.DictID != 0 || !isStatelessBlockCodec(shape.Codec)) {
 		return nil, valuelog.ErrCOWReadUnsupported
 	}
 	if shape.Compressed && shape.DictID == 0 && w.snapshot != nil {
@@ -839,7 +839,7 @@ func (w *cowReadWorkspace) appendPointer(ptr page.ValuePtr, dst []byte) (result 
 }
 
 func (w *cowReadWorkspace) appendWithInspection(f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, dst []byte) ([]byte, error) {
-	if w.basis != nil && shape.Compressed && (shape.DictID != 0 || (shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4)) {
+	if w.basis != nil && shape.Compressed && (shape.DictID != 0 || !isStatelessBlockCodec(shape.Codec)) {
 		return dst, valuelog.ErrCOWReadUnsupported
 	}
 	provider, dictionary := w.sharedDictionaryProvider(shape)
@@ -1014,11 +1014,18 @@ func (b *cowBackendBasis) readPhysicalPointCached(c *cowCache, w *cowReadWorkspa
 	return entry, err
 }
 
+func isStatelessBlockCodec(codec valuelog.BlockCodec) bool {
+	return codec == valuelog.BlockCodecSnappy ||
+		codec == valuelog.BlockCodecLZ4 ||
+		codec == valuelog.BlockCodecMinLZ
+}
+
 func isSupportedNativeBlockCodec(codec valuelog.BlockCodec) bool {
 	return codec == valuelog.BlockCodecSnappy ||
 		codec == valuelog.BlockCodecLZ4 ||
 		codec == valuelog.BlockCodecZSTD ||
-		codec == valuelog.BlockCodecZSTDByteSplit4
+		codec == valuelog.BlockCodecZSTDByteSplit4 ||
+		codec == valuelog.BlockCodecMinLZ
 }
 
 func readInspectedPhysicalLeaf(c *cowCache, w *cowReadWorkspace, ptr page.LeafLogPtr, dst []byte, native, localBlock bool, independent *cowCacheDictionaryRead, record *backenddb.PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error) {
@@ -1059,7 +1066,7 @@ func readInspectedPhysicalLeaf(c *cowCache, w *cowReadWorkspace, ptr page.LeafLo
 		_, shared := w.sharedDictionaryProvider(shape)
 		localDictionary = !shared
 	}
-	if shape.Compressed && !localDictionary && !(localBlock && shape.DictID == 0 && (shape.Codec == valuelog.BlockCodecSnappy || shape.Codec == valuelog.BlockCodecLZ4)) {
+	if shape.Compressed && !localDictionary && !(localBlock && shape.DictID == 0 && isStatelessBlockCodec(shape.Codec)) {
 		if native {
 			var laneMu *sync.Mutex
 			var slotReader **cowReadWorkspace

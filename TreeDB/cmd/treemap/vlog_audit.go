@@ -502,6 +502,10 @@ func groupedFrameModeName(h valuelog.FrameHeader) string {
 		return "grouped_block_lz4"
 	case valuelog.BlockCodecZSTD:
 		return "grouped_block_zstd"
+	case valuelog.BlockCodecZSTDByteSplit4:
+		return "grouped_block_zstd_bytesplit4"
+	case valuelog.BlockCodecMinLZ:
+		return "grouped_block_minlz"
 	case valuelog.BlockCodecNone:
 		return "grouped_block_none"
 	default:
