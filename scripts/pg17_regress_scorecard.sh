@@ -12,9 +12,9 @@ SCORECARD_JSON_OUT="${SCORECARD_JSON_OUT:-scorecard.json}"
 PREVIOUS_SCORECARD_JSON="${PREVIOUS_SCORECARD_JSON:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-write_scorecard_json() { # args: out_path top_errors_file
+write_scorecard_json() { # args: out_path error_counts_file
   local out_path="$1"
-  local top_errors_file="${2:-}"
+  local error_counts_file="${2:-}"
   [[ -z "$out_path" ]] && return 0
   if ! command -v python3 >/dev/null 2>&1; then
     echo "warning: python3 not found; skipping scorecard JSON emission" >&2
@@ -25,7 +25,7 @@ write_scorecard_json() { # args: out_path top_errors_file
   mkdir -p "$out_dir" || return 0
   local commit_sha="${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)}"
   local run_id="${GITHUB_RUN_ID:-}"
-  python3 - "$out_path" "$top_errors_file" \
+  python3 - "$out_path" "$error_counts_file" \
     "$PG_TAG" "$commit_sha" "$run_id" \
     "$TOTAL" "$MISSING" "$PASSED" "$RESULT_SETS" "$ERROR_LINES" "$SERVER_PANICS" <<'PYEOF'
 import datetime
@@ -34,7 +34,7 @@ import sys
 
 (
     out_path,
-    top_errors_file,
+    error_counts_file,
     pg_tag,
     commit_sha,
     run_id,
@@ -46,10 +46,11 @@ import sys
     server_panics,
 ) = sys.argv[1:12]
 
-top_errors = []
-if top_errors_file:
+all_errors = []
+error_counts = {}
+if error_counts_file:
     try:
-        with open(top_errors_file, "r", encoding="utf-8", errors="replace") as fh:
+        with open(error_counts_file, "r", encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:
@@ -61,9 +62,13 @@ if top_errors_file:
                     count = int(parts[0])
                 except ValueError:
                     continue
-                top_errors.append({"pattern": parts[1], "count": count})
+                pattern = parts[1]
+                error_counts[pattern] = error_counts.get(pattern, 0) + count
     except OSError:
         pass
+
+for pattern, count in sorted(error_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+    all_errors.append({"pattern": pattern, "count": count})
 
 payload = {
     "schema_version": 1,
@@ -79,7 +84,8 @@ payload = {
         "error_lines": int(error_lines),
         "server_panics": int(server_panics),
     },
-    "top_errors": top_errors,
+    "top_errors": all_errors[:20],
+    "error_counts": error_counts,
 }
 
 with open(out_path, "w", encoding="utf-8") as fh:
@@ -182,10 +188,17 @@ for label, key in rows:
     print(f"| {label} | {p_str} | {c_str} | {fmt_delta(c_val, p_val)} |")
 
 def error_map(doc):
+    counts = doc.get("error_counts")
+    if isinstance(counts, dict):
+        out = {}
+        for pat, cnt in counts.items():
+            if isinstance(pat, str) and pat and not isinstance(cnt, bool) and isinstance(cnt, int):
+                out[pat] = cnt
+        return out, True
     out = {}
     items = doc.get("top_errors")
     if not isinstance(items, list):
-        return out
+        return out, False
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -193,27 +206,40 @@ def error_map(doc):
         cnt = get_int(item, "count")
         if isinstance(pat, str) and pat and cnt is not None:
             out[pat] = cnt
-    return out
+    return out, False
 
-prev_errs = error_map(prev)
-curr_errs = error_map(curr)
-err_deltas = []
+prev_errs, prev_complete = error_map(prev)
+curr_errs, curr_complete = error_map(curr)
+exact_deltas = []
+unknown_deltas = []
 for pat in set(prev_errs) | set(curr_errs):
-    p_cnt = prev_errs.get(pat, 0)
-    c_cnt = curr_errs.get(pat, 0)
-    diff = c_cnt - p_cnt
-    if diff != 0:
-        err_deltas.append((pat, p_cnt, c_cnt, diff))
+    p_cnt = prev_errs.get(pat, 0 if prev_complete else None)
+    c_cnt = curr_errs.get(pat, 0 if curr_complete else None)
+    if p_cnt is not None and c_cnt is not None:
+        diff = c_cnt - p_cnt
+        if diff != 0:
+            exact_deltas.append((pat, p_cnt, c_cnt, diff))
+    else:
+        known = p_cnt if p_cnt is not None else (c_cnt or 0)
+        unknown_deltas.append((pat, p_cnt, c_cnt, known))
 
-err_deltas.sort(key=lambda item: (-abs(item[3]), item[0]))
-if err_deltas:
+exact_deltas.sort(key=lambda item: (-abs(item[3]), item[0]))
+unknown_deltas.sort(key=lambda item: (-item[3], item[0]))
+combined_deltas = [
+    (pat, str(p_cnt), str(c_cnt), fmt_delta(c_cnt, p_cnt))
+    for pat, p_cnt, c_cnt, _ in exact_deltas
+] + [
+    (pat, "n/a" if p_cnt is None else str(p_cnt), "n/a" if c_cnt is None else str(c_cnt), "n/a")
+    for pat, p_cnt, c_cnt, _ in unknown_deltas
+]
+if combined_deltas:
     print()
     print("#### Top error pattern deltas")
     print()
     print("| Error pattern | Previous | Current | Delta |")
     print("| --- | ---: | ---: | ---: |")
-    for pat, p_cnt, c_cnt, _ in err_deltas[:10]:
-        print(f"| {md_code_cell(pat)} | {p_cnt} | {c_cnt} | {fmt_delta(c_cnt, p_cnt)} |")
+    for pat, p_str, c_str, d_str in combined_deltas[:10]:
+        print(f"| {md_code_cell(pat)} | {p_str} | {c_str} | {d_str} |")
 PYEOF
 }
 
@@ -312,14 +338,14 @@ done < <(sed -n 's/^test: *//p' "$REG/parallel_schedule" | tr -s ' ' '\n' | grep
 LOG_PANICS=$(grep -Eic '(^|[^a-z])panic(:|ked| recovered)|fatal error:' "$SERVER_LOG" 2>/dev/null || true)
 [[ "$LOG_PANICS" -gt "$SERVER_PANICS" ]] && SERVER_PANICS="$LOG_PANICS"
 
-TOP_ERRORS_FILE="$WORK/top_errors.txt"
+ALL_ERRORS_FILE="$WORK/all_errors.txt"
 {
   cat "$WORK"/results/*.out 2>/dev/null | grep -E 'ERROR:' \
     | sed -E 's/^.*ERROR:[[:space:]]*//; s/"[^"]*"/"X"/g; s/[0-9]+/N/g' \
-    | sort | uniq -c | sort -rn | head -20
-} >"$TOP_ERRORS_FILE" || true
+    | sort | uniq -c | sort -rn
+} >"$ALL_ERRORS_FILE" || true
 
-write_scorecard_json "$SCORECARD_JSON_OUT" "$TOP_ERRORS_FILE" || true
+write_scorecard_json "$SCORECARD_JSON_OUT" "$ALL_ERRORS_FILE" || true
 
 report() {
   echo "## PG17 pg_regress scorecard ($PG_TAG)"
@@ -336,7 +362,7 @@ report() {
   echo "### Top 20 error patterns"
   echo
   echo '```'
-  cat "$TOP_ERRORS_FILE" 2>/dev/null || true
+  head -20 "$ALL_ERRORS_FILE" 2>/dev/null || true
   echo '```'
   if [[ -n "$PREVIOUS_SCORECARD_JSON" || "${GITHUB_ACTIONS:-}" == "true" ]]; then
     echo

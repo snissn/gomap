@@ -87,6 +87,86 @@ class TestPG17RegressScorecard(unittest.TestCase):
                     {"pattern": "unsupported | operator `foo`", "count": 7},
                 ],
             )
+            self.assertEqual(
+                doc["error_counts"],
+                {
+                    'syntax error at or near "X"': 42,
+                    "unsupported | operator `foo`": 7,
+                },
+            )
+
+    def test_write_json_persists_full_error_counts_beyond_top_20_and_diff_avoids_cutoff_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            prev_txt = td_path / "prev_errors.txt"
+            curr_txt = td_path / "curr_errors.txt"
+            # 22 distinct patterns: pattern_20 drops from 81 -> 80 (rank 20 -> 21),
+            # pattern_21 rises from 80 -> 81 (rank 21 -> 20).
+            prev_lines = [f"  {200 - i} pattern_{i:02d}" for i in range(1, 20)]
+            prev_lines.append("   81 pattern_20")
+            prev_lines.append("   80 pattern_21")
+            prev_lines.append("   10 pattern_22")
+            prev_txt.write_text("\n".join(prev_lines) + "\n", encoding="utf-8")
+
+            curr_lines = [f"  {200 - i} pattern_{i:02d}" for i in range(1, 20)]
+            curr_lines.append("   80 pattern_20")
+            curr_lines.append("   81 pattern_21")
+            curr_lines.append("   10 pattern_22")
+            curr_txt.write_text("\n".join(curr_lines) + "\n", encoding="utf-8")
+
+            prev_json = td_path / "prev.json"
+            curr_json = td_path / "curr.json"
+            self.assertEqual(run_script("--write-json", str(prev_json), str(prev_txt)).returncode, 0)
+            self.assertEqual(run_script("--write-json", str(curr_json), str(curr_txt)).returncode, 0)
+
+            prev_doc = json.loads(prev_json.read_text(encoding="utf-8"))
+            self.assertEqual(len(prev_doc["top_errors"]), 20)
+            self.assertEqual(len(prev_doc["error_counts"]), 22)
+            self.assertEqual(prev_doc["error_counts"]["pattern_21"], 80)
+
+            diff_res = run_script("--diff", str(prev_json), str(curr_json))
+            self.assertEqual(diff_res.returncode, 0, diff_res.stderr)
+            self.assertIn("| `pattern_20` | 81 | 80 | -1 |", diff_res.stdout)
+            self.assertIn("| `pattern_21` | 80 | 81 | +1 |", diff_res.stdout)
+            self.assertNotIn("-81", diff_res.stdout)
+            self.assertNotIn("+80", diff_res.stdout)
+
+    def test_diff_legacy_truncated_artifact_marks_missing_as_na(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            prev = td_path / "prev_legacy.json"
+            curr = td_path / "curr_legacy.json"
+            prev.write_text(
+                json.dumps(
+                    {
+                        "metrics": {"full_passes": 1, "select_result_sets": 10, "error_lines": 100, "server_panics": 0},
+                        "top_errors": [
+                            {"pattern": "shared_err", "count": 50},
+                            {"pattern": "dropped_out_of_top20", "count": 81},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            curr.write_text(
+                json.dumps(
+                    {
+                        "metrics": {"full_passes": 1, "select_result_sets": 10, "error_lines": 100, "server_panics": 0},
+                        "top_errors": [
+                            {"pattern": "shared_err", "count": 45},
+                            {"pattern": "entered_top20", "count": 80},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = run_script("--diff", str(prev), str(curr))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("| `shared_err` | 50 | 45 | -5 |", res.stdout)
+            self.assertIn("| `dropped_out_of_top20` | 81 | n/a | n/a |", res.stdout)
+            self.assertIn("| `entered_top20` | n/a | 80 | n/a |", res.stdout)
+            self.assertNotIn("-81", res.stdout)
+            self.assertNotIn("+80", res.stdout)
 
     def test_diff_renders_signed_deltas_and_top_error_deltas(self) -> None:
         with tempfile.TemporaryDirectory() as td:
