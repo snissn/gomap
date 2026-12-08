@@ -254,9 +254,13 @@ func (p *parser) parseSetOpTail(left *SelectStmt, leftParenthesized bool) (*Sele
 
 	var root SelectStmt
 	if left.setOp != nil || left.recursive != nil {
+		lhsCopy := *left
+		liftedWith := lhsCopy.With
+		lhsCopy.With = nil
 		root = SelectStmt{
+			With:        liftedWith,
 			Select:      []SelectItem{{Star: true}},
-			From:        TableRef{Subquery: left, Alias: "__setop_lhs"},
+			From:        TableRef{Subquery: &lhsCopy, Alias: "__setop_lhs"},
 			HasExtended: true,
 		}
 	} else {

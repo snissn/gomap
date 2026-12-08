@@ -3684,11 +3684,19 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in ORDER BY", ErrUnsupportedSQL)
 		}
 	}
+	if sub.setOp != nil {
+		for _, br := range sub.setOp.branches {
+			bAliases, bCols := collectInnerScope(br.rhs, ec.mgr, scopeCTEs)
+			if selectRefsOuter(br.rhs, outer, bAliases, bCols, ec.mgr, scopeCTEs) {
+				return nil, fmt.Errorf("%w: correlated EXISTS with UNION is not supported", ErrUnsupportedSQL)
+			}
+		}
+	}
 
 	// Uncorrelated EXISTS: evaluate once.
 	if !exprRefsOuter(sub.Where, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
 		evalSub := *sub
-		if evalSub.Limit == nil && evalSub.Offset == nil && len(evalSub.GroupBy) == 0 && evalSub.Having == nil {
+		if evalSub.setOp == nil && evalSub.Limit == nil && evalSub.Offset == nil && len(evalSub.GroupBy) == 0 && evalSub.Having == nil {
 			evalSub.Limit = &LiteralExpr{Val: query.Int64Value(1)}
 		}
 		tbl, err := ec.evalSelect(&evalSub, nil)
@@ -3703,6 +3711,9 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 	}
 
 	// Correlated EXISTS: only allow simple equality conjuncts (inner.fk = outer.pk).
+	if sub.setOp != nil {
+		return nil, fmt.Errorf("%w: correlated EXISTS with UNION is not supported", ErrUnsupportedSQL)
+	}
 	if len(sub.GroupBy) > 0 || sub.Having != nil || sub.Limit != nil || sub.Offset != nil {
 		return nil, fmt.Errorf("%w: correlated EXISTS with GROUP BY/HAVING/LIMIT/OFFSET is not supported", ErrUnsupportedSQL)
 	}

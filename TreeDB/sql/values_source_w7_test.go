@@ -375,3 +375,41 @@ func TestW7ValuesRegisteredFunctionsAndBodyRejection(t *testing.T) {
 		t.Fatalf("CREATE FUNCTION with UNION body: got %v, want ErrUnsupportedSQL", err)
 	}
 }
+
+func TestW7ValuesExistsUnionAndLiftedWith(t *testing.T) {
+	db := w7ValuesOpenDB(t)
+
+	// EXISTS over UNION with OFFSET must not truncate LHS before applying OFFSET.
+	w7ValuesAssertResult(t, db,
+		`SELECT EXISTS (VALUES (1), (2) UNION ALL VALUES (3) OFFSET 2)`,
+		nil,
+		[]string{"true"},
+	)
+	w7ValuesAssertResult(t, db,
+		`SELECT EXISTS (VALUES (1), (2) UNION ALL VALUES (3) OFFSET 3)`,
+		nil,
+		[]string{"false"},
+	)
+
+	// Correlated EXISTS with UNION must fail closed rather than rewriting only LHS.
+	for _, q := range []string{
+		`SELECT id FROM src WHERE EXISTS (SELECT 1 FROM dst WHERE dst.id = src.id UNION ALL SELECT 1)`,
+		`SELECT id FROM src WHERE EXISTS (SELECT 1 UNION ALL SELECT 1 FROM dst WHERE dst.id = src.id)`,
+	} {
+		rows, err := db.Query(q)
+		if err == nil {
+			_ = rows.Close()
+			t.Fatalf("expected ErrUnsupportedSQL for %q", q)
+		}
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("query %q: got %v, want ErrUnsupportedSQL", q, err)
+		}
+	}
+
+	// Outer WITH CTE must remain visible to RHS when LHS is a parenthesized setOp.
+	w7ValuesAssertResult(t, db,
+		`WITH c AS (VALUES (9)) (VALUES (1) UNION ALL VALUES (2)) UNION ALL SELECT * FROM c ORDER BY column1`,
+		[]string{"column1"},
+		[]string{"1", "2", "9"},
+	)
+}
