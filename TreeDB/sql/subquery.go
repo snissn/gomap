@@ -1843,6 +1843,9 @@ func (ec *extendedExecCtx) execMemJoin(
 	isRightPref := func(path string) bool {
 		return matchesTablePref(path, rightAlias, j.Table)
 	}
+	if j.OnExpr != nil {
+		return ec.execMemJoinOnExpr(left, right, j, buildJoinedMemTable, isLeftPref, isRightPref)
+	}
 
 	leftKeyPath := j.LeftField
 	rightKeyPath := j.RightField
@@ -2675,6 +2678,9 @@ func joinRefsOuter(j *JoinClause, outer *outerScope, innerAliases, innerCols map
 				return true
 			}
 		}
+	}
+	if j.OnExpr != nil && exprRefsOuter(j.OnExpr, outer, innerAliases, innerCols, mgr, ctes) {
+		return true
 	}
 	for _, f := range []string{j.LeftField, j.RightField} {
 		if f == "" {
