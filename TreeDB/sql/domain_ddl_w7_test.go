@@ -612,4 +612,24 @@ func TestDomainDDLW7_ReviewRegressions(t *testing.T) {
 	if gotRawBig != 9007199254740993 || gotRawV != 5 {
 		t.Fatalf("r_raw_doc got b=%d v=%d, want 9007199254740993, 5", gotRawBig, gotRawV)
 	}
+
+	// 8. ALTER TABLE ALTER COLUMN TYPE <domain> persists coerced value.
+	w7DomainMustExec(t, db, `CREATE TABLE r_alter_dom (id INT PRIMARY KEY, n DOUBLE PRECISION)`)
+	w7DomainMustExec(t, db, `INSERT INTO r_alter_dom (id, n) VALUES (1, 1.236)`)
+	w7DomainMustExec(t, db, `ALTER TABLE r_alter_dom ALTER COLUMN n TYPE r_num62`)
+	var gotAltN float64
+	if err := db.QueryRow(`SELECT n FROM r_alter_dom WHERE id = 1`).Scan(&gotAltN); err != nil {
+		t.Fatalf("SELECT n after ALTER COLUMN TYPE r_num62: %v", err)
+	}
+	if gotAltN != 1.24 {
+		t.Fatalf("after ALTER COLUMN TYPE r_num62 got %v, want 1.24", gotAltN)
+	}
+
+	// 9. Raw _doc INSERT with JSONB domain preserves structured objects/arrays (not "map[a:2]").
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_jb AS JSONB NOT NULL`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_jb_doc (id INT, payload r_jb) ENGINE = document`)
+	w7DomainMustExec(t, db, `INSERT INTO r_jb_doc (_id, _doc) VALUES ('j1', '{"id":1,"payload":{"a":2,"b":[1,2]}}')`)
+	if got := w7DomainQueryString(t, db, `SELECT payload->>'a' FROM r_jb_doc WHERE id = 1`); got != "2" {
+		t.Fatalf("JSONB domain payload->>'a' = %q, want 2", got)
+	}
 }

@@ -5843,7 +5843,13 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
 			}
 			if ut, ok := targetEnumByCol[c.def.Name]; ok {
-				if err := validateRowValueForEnum(ut, rv); err != nil {
+				if ut.Kind == UserTypeDomain {
+					var dErr error
+					rv, dErr = coerceRowValueForDomain(ut, c.def, rv)
+					if dErr != nil {
+						return dErr
+					}
+				} else if err := validateRowValueForEnum(ut, rv); err != nil {
 					return err
 				}
 			}

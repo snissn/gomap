@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -952,6 +953,23 @@ func goAnyToQueryValue(v any) query.Value {
 			return query.Float64Value(f)
 		}
 		return query.StringValue(x.String())
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		kv := make([]query.Value, 0, len(keys)*2)
+		for _, k := range keys {
+			kv = append(kv, query.StringValue(k), goAnyToQueryValue(x[k]))
+		}
+		return query.ObjectValue(kv)
+	case []any:
+		elems := make([]query.Value, len(x))
+		for i, el := range x {
+			elems[i] = goAnyToQueryValue(el)
+		}
+		return query.ArrayValue(elems)
 	default:
 		return query.StringValue(fmt.Sprintf("%v", v))
 	}
