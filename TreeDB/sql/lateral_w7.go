@@ -92,37 +92,6 @@ func jsonTableFuncInputBytes(fn string, arg query.Value) ([]byte, error) {
 	}
 }
 
-func queryValueToJSONAny(v query.Value) any {
-	switch v.Kind {
-	case query.KindNull, query.KindMissing:
-		return nil
-	case query.KindBool:
-		return v.Bool
-	case query.KindInt64:
-		return v.I64
-	case query.KindUint64:
-		return v.U64
-	case query.KindFloat64:
-		return v.F64
-	case query.KindString, query.KindBytes:
-		return string(v.Bytes)
-	case query.KindArray:
-		out := make([]any, len(v.Elems))
-		for i, e := range v.Elems {
-			out[i] = queryValueToJSONAny(e)
-		}
-		return out
-	case query.KindObject:
-		out := make(map[string]any, len(v.Elems)/2)
-		for i := 0; i+1 < len(v.Elems); i += 2 {
-			out[string(v.Elems[i].Bytes)] = queryValueToJSONAny(v.Elems[i+1])
-		}
-		return out
-	default:
-		return v.AsString()
-	}
-}
-
 func jsonRawToQueryValue(raw json.RawMessage, asText bool) (query.Value, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if asText {
