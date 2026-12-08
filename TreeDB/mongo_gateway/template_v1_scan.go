@@ -750,7 +750,7 @@ func extJSONScalarEqualsBSON(val extJSONVal, target bson.RawValue) bool {
 		return val.bsonType == bson.TypeString && val.strVal == s
 	case bson.TypeInt32:
 		n, _ := target.Int32OK()
-		if !val.isNum {
+		if !val.isNum || (!val.isInt && math.IsNaN(val.floatVal)) {
 			return false
 		}
 		if val.isInt {
@@ -759,7 +759,7 @@ func extJSONScalarEqualsBSON(val extJSONVal, target bson.RawValue) bool {
 		return cmpInt64Float64(int64(n), val.floatVal) == 0
 	case bson.TypeInt64:
 		n, _ := target.Int64OK()
-		if !val.isNum {
+		if !val.isNum || (!val.isInt && math.IsNaN(val.floatVal)) {
 			return false
 		}
 		if val.isInt {
@@ -768,7 +768,7 @@ func extJSONScalarEqualsBSON(val extJSONVal, target bson.RawValue) bool {
 		return cmpInt64Float64(n, val.floatVal) == 0
 	case bson.TypeDouble:
 		f, _ := target.DoubleOK()
-		if !val.isNum {
+		if !val.isNum || math.IsNaN(f) || (!val.isInt && math.IsNaN(val.floatVal)) {
 			return false
 		}
 		if val.isInt {
