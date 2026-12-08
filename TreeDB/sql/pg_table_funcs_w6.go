@@ -356,6 +356,7 @@ func compilePGRegexpSplit(pat, flags string) (re, reNonZero *regexp.Regexp, need
 	if err != nil {
 		return nil, nil, false, pgTableFuncErr(sqlStateInvalidRegexp, "invalid regular expression: %v", err)
 	}
+	re.Longest()
 	ast, err := syntax.Parse(fullPat, syntax.Perl)
 	if err != nil {
 		return re, re, true, nil
@@ -381,6 +382,8 @@ func compilePGRegexpSplit(pat, flags string) (re, reNonZero *regexp.Regexp, need
 	if hasBeginText && !needsFullContext {
 		if reNonZero, err = regexp.Compile(ast.String()); err != nil {
 			needsFullContext, reNonZero = true, re
+		} else {
+			reNonZero.Longest()
 		}
 	} else {
 		reNonZero = re
@@ -431,8 +434,21 @@ func evalRegexpSplitToTable(args []query.Value, withOrd bool, budget *memBudget)
 		return rows, nil
 	}
 	if needsFullContext {
+		maxMatches := -1
+		if budget != nil && budget.limit > 0 {
+			rem := budget.limit - budget.used
+			if rem < 0 {
+				rem = 0
+			}
+			minRowBytes := estimateRowBytes([]query.Value{query.StringValue("")})
+			if withOrd {
+				minRowBytes = estimateRowBytes([]query.Value{query.StringValue(""), query.Int64Value(1)})
+			}
+			maxRows := int(rem/minRowBytes) + 1
+			maxMatches = 2*maxRows + 3
+		}
 		prevEnd := 0
-		for _, m := range re.FindAllStringIndex(str, -1) {
+		for _, m := range re.FindAllStringIndex(str, maxMatches) {
 			if m[0] == m[1] {
 				if m[0] == len(str) {
 					break
@@ -622,17 +638,11 @@ func buildJSONRecordRow(obj map[string]any, colDefs []TableFuncColDef, withOrd b
 	}
 	row := make([]query.Value, n)
 	for i, cd := range colDefs {
-		var raw any
-		var ok bool
-		if cd.Quoted {
-			raw, ok = obj[cd.Name]
-		} else {
-			lower := strings.ToLower(cd.Name)
-			raw, ok = obj[lower]
-			if !ok && lower != cd.Name {
-				raw, ok = obj[cd.Name]
-			}
+		key := cd.Name
+		if !cd.Quoted {
+			key = strings.ToLower(cd.Name)
 		}
+		raw, ok := obj[key]
 		if !ok || raw == nil {
 			row[i] = query.NullValue()
 			continue

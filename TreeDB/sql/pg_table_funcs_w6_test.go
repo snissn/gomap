@@ -153,6 +153,7 @@ func TestPGTableFuncsW6_RegexpSplitToTable(t *testing.T) {
 		{`SELECT * FROM regexp_split_to_table('abc', '')`, []string{"a", "b", "c"}},
 		{`SELECT * FROM regexp_split_to_table('a1b', '\d*')`, []string{"a", "b"}},
 		{`SELECT * FROM regexp_split_to_table('abc', '^')`, []string{"abc"}},
+		{`SELECT * FROM regexp_split_to_table('abX', 'a|ab')`, []string{"", "X"}},
 		{`SELECT * FROM regexp_split_to_table(NULL, ',')`, nil},
 		{`SELECT * FROM regexp_split_to_table('a,b', NULL)`, nil},
 		{`SELECT * FROM regexp_split_to_table('a,b', ',', NULL)`, nil},
@@ -209,6 +210,14 @@ func TestPGTableFuncsW6_JSONToRecord(t *testing.T) {
 		{
 			`SELECT * FROM jsonb_to_record('{"a":1,"B":2}') AS x(a int, "B" int)`,
 			[]string{"1", "2"},
+		},
+		{
+			`SELECT * FROM json_to_record('{"A":42}') AS x(A int)`,
+			[]string{"<NULL>"},
+		},
+		{
+			`SELECT * FROM json_to_record('{"a":42}') AS x(A int)`,
+			[]string{"42"},
 		},
 		{
 			`SELECT * FROM jsonb_to_record('{"meta":{"k":1},"tag":"hi"}') AS x(meta jsonb, tag jsonb)`,
@@ -368,6 +377,7 @@ func TestPGTableFuncsW6_CorrelatedAndMemBudget(t *testing.T) {
 	defer func() { _ = tightDB.Close() }()
 
 	bigCSV := strings.Repeat("abcdef,", 200)
+	bigLines := strings.Repeat("abcdef\n", 200)
 	bigJSON := "[" + strings.Repeat(`{"a":1,"b":"abcdef"},`, 100) + `{"a":2,"b":"end"}]`
 	for _, tc := range []struct {
 		name string
@@ -376,6 +386,7 @@ func TestPGTableFuncsW6_CorrelatedAndMemBudget(t *testing.T) {
 	}{
 		{"string_to_table", `SELECT * FROM string_to_table($1, ',')`, bigCSV},
 		{"regexp_split_to_table", `SELECT * FROM regexp_split_to_table($1, ',')`, bigCSV},
+		{"regexp_split_to_table_multiline", `SELECT * FROM regexp_split_to_table($1, '^', 'n')`, bigLines},
 		{"jsonb_to_recordset", `SELECT * FROM jsonb_to_recordset($1) AS x(a int, b text)`, bigJSON},
 	} {
 		rows, err := tightDB.Query(tc.q, tc.arg)
