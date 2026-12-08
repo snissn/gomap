@@ -67,7 +67,8 @@ func TestMaintenanceW5_ParseForms(t *testing.T) {
 }
 
 func TestMaintenanceW5_ExecValidatedNoOps(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	// Non-WAL backend: command_wal_v2 rejects catalog index mutations.
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
@@ -78,7 +79,7 @@ func TestMaintenanceW5_ExecValidatedNoOps(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	mustExec(`CREATE TABLE mt (id INT PRIMARY KEY, a TEXT, b INT)`)
+	mustExec(`CREATE TABLE mt (id BIGINT PRIMARY KEY, a TEXT, b INT) ENGINE = row`)
 	mustExec(`CREATE INDEX mt_a ON mt (a)`)
 	mustExec(`INSERT INTO mt (id, a, b) VALUES (1, 'x', 10), (2, 'y', 20)`)
 	mustExec(`CREATE VIEW mv AS SELECT id FROM mt`)
@@ -117,11 +118,16 @@ func TestMaintenanceW5_ExecValidatedNoOps(t *testing.T) {
 }
 
 func TestMaintenanceW5_TransactionBlock(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
-	if _, err := db.Exec(`CREATE TABLE tt (id INT PRIMARY KEY, a TEXT)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE tt (id BIGINT PRIMARY KEY, a TEXT) ENGINE = row`); err != nil {
+		t.Fatal(err)
+	}
+	// Plain (template-v1 document) table: ANALYZE in a tx must validate via
+	// the catalog only, without pinning the collection into the tx.
+	if _, err := db.Exec(`CREATE TABLE tdoc (id BIGINT, a TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -129,7 +135,10 @@ func TestMaintenanceW5_TransactionBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{`ANALYZE tt`, `ANALYZE tt (a)`, `CHECKPOINT`, `CLUSTER tt`} {
+	for _, q := range []string{
+		`ANALYZE tt`, `ANALYZE tt (a)`, `ANALYZE tdoc`, `CHECKPOINT`, `CLUSTER tt`,
+		`CREATE TABLE tnew (id BIGINT PRIMARY KEY, c TEXT) ENGINE = row`, `ANALYZE tnew (c)`,
+	} {
 		if _, err := tx.Exec(q); err != nil {
 			t.Fatalf("in tx %s: %v", q, err)
 		}
@@ -139,12 +148,18 @@ func TestMaintenanceW5_TransactionBlock(t *testing.T) {
 		{`VACUUM (ANALYZE) tt`, "VACUUM cannot run inside a transaction block"},
 		{`CLUSTER`, "CLUSTER cannot run inside a transaction block"},
 		{`ANALYZE nope`, `relation "nope" does not exist`},
+		{`ANALYZE tnew (zz)`, `column "zz" of relation "tnew" does not exist`},
 	} {
 		if _, err := tx.Exec(tc.sql); err == nil || err.Error() != tc.want {
 			t.Fatalf("in tx %s: err=%v, want %q", tc.sql, err, tc.want)
 		}
 	}
-	_ = tx.Rollback()
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if _, err := db.Exec(`ANALYZE tnew`); err == nil || err.Error() != `relation "tnew" does not exist` {
+		t.Fatalf("ANALYZE rolled-back table: err=%v", err)
+	}
 
 	ro, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
 	if err != nil {

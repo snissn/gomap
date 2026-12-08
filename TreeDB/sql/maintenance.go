@@ -329,15 +329,17 @@ func (c *sqlConn) maintenanceTableMeta(name string) (collections.CollectionMeta,
 		return collections.CollectionMeta{}, false, nil
 	}
 	if c.activeTx != nil {
-		exists, err := c.activeTx.CollectionExistsInTx(name)
-		if err != nil || !exists {
-			return collections.CollectionMeta{}, false, err
+		// Consult only the tx's staged DDL overlay (catalog metadata); never
+		// pin the collection into the tx, which would open a document read
+		// view and reject schemas unsupported in multi-document transactions.
+		for _, st := range c.activeTx.StagedDDLCollections() {
+			if st.Name == name {
+				if st.StagedDropped {
+					return collections.CollectionMeta{}, false, nil
+				}
+				return st.Meta, true, nil
+			}
 		}
-		meta, err := c.activeTx.Meta(name)
-		if err != nil {
-			return collections.CollectionMeta{}, false, err
-		}
-		return meta, true, nil
 	}
 	col, err := c.connector.mgr.OpenCollection(name)
 	if err != nil {
