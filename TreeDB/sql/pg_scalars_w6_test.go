@@ -70,6 +70,10 @@ func TestPgScalarsW6_DateBin(t *testing.T) {
 		{`SELECT date_bin('1 day 2 hours', '2020-02-13 05:00:00', '2020-02-11 00:00:00')`, "2020-02-13 04:00:00"},
 		{`SELECT date_bin('00:30:00', '2020-02-11 15:44:17', '2020-02-11 00:00:00')`, "2020-02-11 15:30:00"},
 		{`SELECT date_bin('0 months 15 minutes', '2020-02-11 15:44:17', '2001-01-01')`, "2020-02-11 15:30:00"},
+		// Exact >2^53 microsecond stride (no float64 rounding).
+		{`SELECT date_bin('9007199254740993 microseconds', '2255-06-05 23:47:34.740993', '1970-01-01 00:00:00')`, "2255-06-05 23:47:34.740993"},
+		// Extended year beyond int64 UnixMicro range (year 294276).
+		{`SELECT date_bin('15 minutes', '294276-12-31 23:44:17', '294276-12-31 00:00:00')`, "294276-12-31 23:30:00"},
 	}
 	for _, tc := range cases {
 		pgScalarsW6ExpectVal(t, db, tc.q, tc.want)
@@ -171,6 +175,7 @@ func TestPgScalarsW6_ArrayFill(t *testing.T) {
 		`SELECT array_fill(1, ARRAY[2, 3], ARRAY[1])`,
 		`SELECT array_fill(1, ARRAY[2], ARRAY[2])`,
 		`SELECT array_fill(1, ARRAY[1000, 1000])`,
+		`SELECT array_fill(1, ARRAY[50000, 1, 1])`,
 		`SELECT array_fill(1)`,
 	} {
 		pgScalarsW6ExpectErr(t, db, q)

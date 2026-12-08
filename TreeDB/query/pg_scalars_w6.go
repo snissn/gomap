@@ -3,12 +3,11 @@ package query
 import (
 	"bytes"
 	"fmt"
-	"math"
 	"math/big"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -281,8 +280,8 @@ func (ce *CompiledExpr) evalDateBin(tuple []Value, meta RowMeta, arena *ByteAren
 		return Value{}, fmt.Errorf("date_bin: invalid input syntax for type timestamp: %q", vals[2].AsString())
 	}
 
-	srcUS := big.NewInt(srcT.UnixMicro())
-	origUS := big.NewInt(origT.UnixMicro())
+	srcUS := timeUnixMicroBig(srcT)
+	origUS := timeUnixMicroBig(origT)
 	strideBig := big.NewInt(strideUS)
 
 	diff := new(big.Int).Sub(srcUS, origUS)
@@ -291,18 +290,51 @@ func (ce *CompiledExpr) evalDateBin(tuple []Value, meta RowMeta, arena *ByteAren
 		rem.Add(rem, strideBig)
 	}
 	resUS := new(big.Int).Sub(srcUS, rem)
-	if !resUS.IsInt64() {
+
+	microPerSec := big.NewInt(1_000_000)
+	sec, remUS := new(big.Int), new(big.Int)
+	sec.QuoRem(resUS, microPerSec, remUS)
+	if remUS.Sign() < 0 {
+		remUS.Add(remUS, microPerSec)
+		sec.Sub(sec, big.NewInt(1))
+	}
+	if !sec.IsInt64() {
 		return Value{}, fmt.Errorf("date_bin: timestamp out of range")
 	}
-	return formatPGTimestampValue(time.UnixMicro(resUS.Int64()).In(srcT.Location()), arena)
+	return formatPGTimestampValue(time.Unix(sec.Int64(), remUS.Int64()*1000).In(srcT.Location()), arena)
 }
 
-func finalizeIntervalMicros(total float64, hasMonths bool, raw string) (int64, bool, error) {
-	rounded := math.Round(total)
-	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded < float64(math.MinInt64) || rounded >= float64(math.MaxInt64) {
+func timeUnixMicroBig(t time.Time) *big.Int {
+	us := new(big.Int).Mul(big.NewInt(t.Unix()), big.NewInt(1_000_000))
+	return us.Add(us, big.NewInt(int64(t.Nanosecond()/1000)))
+}
+
+func parseDecimalRatW6(s string) (*big.Rat, bool) {
+	if len(s) == 0 || len(s) > 128 {
+		return nil, false
+	}
+	if strings.HasSuffix(s, ".") {
+		s += "0"
+	}
+	return new(big.Rat).SetString(s)
+}
+
+func finalizeIntervalMicros(total *big.Rat, hasMonths bool, raw string) (int64, bool, error) {
+	num := new(big.Int).Set(total.Num())
+	den := total.Denom()
+	neg := num.Sign() < 0
+	if neg {
+		num.Neg(num)
+	}
+	twoNum := new(big.Int).Add(new(big.Int).Lsh(num, 1), den)
+	res := new(big.Int).Quo(twoNum, new(big.Int).Lsh(den, 1))
+	if neg {
+		res.Neg(res)
+	}
+	if !res.IsInt64() {
 		return 0, hasMonths, fmt.Errorf("interval out of range: %q", raw)
 	}
-	return int64(rounded), hasMonths, nil
+	return res.Int64(), hasMonths, nil
 }
 
 func parsePGIntervalMicros(raw string) (int64, bool, error) {
@@ -330,7 +362,7 @@ func parsePGIntervalMicros(raw string) (int64, bool, error) {
 		return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 	}
 
-	var total float64
+	total := new(big.Rat)
 	hasMonths := false
 	for i := 0; i < len(toks); i++ {
 		t := toks[i]
@@ -339,7 +371,7 @@ func parsePGIntervalMicros(raw string) (int64, bool, error) {
 			if err != nil {
 				return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 			}
-			total += us
+			total.Add(total, us)
 			continue
 		}
 		var numStr, unit string
@@ -358,20 +390,21 @@ func parsePGIntervalMicros(raw string) (int64, bool, error) {
 			}
 			numStr, unit = m[1], m[2]
 		}
-		val, err := strconv.ParseFloat(numStr, 64)
-		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		val, ok := parseDecimalRatW6(numStr)
+		if !ok {
 			return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 		}
-		if us, isMon := pgIntervalUnitToMicros(val, unit); isMon {
-			if val != 0 {
+		if scale, isMon := pgIntervalUnitMicros(unit); isMon {
+			if val.Sign() != 0 {
 				hasMonths = true
 			}
 		} else {
-			total += us
+			val.Mul(val, new(big.Rat).SetInt64(scale))
+			total.Add(total, val)
 		}
 	}
 	if negateAll {
-		total = -total
+		total.Neg(total)
 	}
 	return finalizeIntervalMicros(total, hasMonths, raw)
 }
@@ -380,17 +413,17 @@ func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
 	if !pgIntervalISORe.MatchString(lower) || !strings.ContainsAny(lower, "0123456789") {
 		return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 	}
-	sign := 1.0
+	neg := false
 	s := lower
 	if strings.HasPrefix(s, "-") {
-		sign, s = -1.0, s[1:]
+		neg, s = true, s[1:]
 	} else if strings.HasPrefix(s, "+") {
 		s = s[1:]
 	}
 	s = s[1:] // strip 'p'
 
 	inTime, hasMonths := false, false
-	var total float64
+	total := new(big.Rat)
 	for i := 0; i < len(s); {
 		if s[i] == 't' {
 			inTime = true
@@ -407,80 +440,91 @@ func parsePGISOIntervalMicros(lower, raw string) (int64, bool, error) {
 		if i >= len(s) || i == start {
 			return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 		}
-		val, err := strconv.ParseFloat(s[start:i], 64)
-		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		val, ok := parseDecimalRatW6(s[start:i])
+		if !ok {
 			return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 		}
 		des := s[i]
 		i++
+		var scale int64
 		switch {
 		case !inTime && (des == 'y' || des == 'm'):
-			if val != 0 {
+			if val.Sign() != 0 {
 				hasMonths = true
 			}
+			continue
 		case !inTime && des == 'w':
-			total += val * 7 * 86_400_000_000
+			scale = 7 * 86_400_000_000
 		case !inTime && des == 'd':
-			total += val * 86_400_000_000
+			scale = 86_400_000_000
 		case inTime && des == 'h':
-			total += val * 3_600_000_000
+			scale = 3_600_000_000
 		case inTime && des == 'm':
-			total += val * 60_000_000
+			scale = 60_000_000
 		case inTime && des == 's':
-			total += val * 1_000_000
+			scale = 1_000_000
 		default:
 			return 0, false, fmt.Errorf("invalid input syntax for type interval: %q", raw)
 		}
+		val.Mul(val, new(big.Rat).SetInt64(scale))
+		total.Add(total, val)
 	}
-	return finalizeIntervalMicros(total*sign, hasMonths, raw)
+	if neg {
+		total.Neg(total)
+	}
+	return finalizeIntervalMicros(total, hasMonths, raw)
 }
 
-func parsePGClockMicros(tok string) (float64, error) {
-	sign := 1.0
+func parsePGClockMicros(tok string) (*big.Rat, error) {
+	neg := false
 	if strings.HasPrefix(tok, "-") {
-		sign, tok = -1.0, tok[1:]
+		neg, tok = true, tok[1:]
 	} else if strings.HasPrefix(tok, "+") {
 		tok = tok[1:]
 	}
 	parts := strings.Split(tok, ":")
 	if len(parts) < 2 || len(parts) > 3 {
-		return 0, fmt.Errorf("invalid clock interval")
+		return nil, fmt.Errorf("invalid clock interval")
 	}
-	h, err := strconv.ParseFloat(parts[0], 64)
-	if err != nil || math.IsNaN(h) || math.IsInf(h, 0) {
-		return 0, fmt.Errorf("invalid hours")
+	h, ok := parseDecimalRatW6(parts[0])
+	if !ok {
+		return nil, fmt.Errorf("invalid hours")
 	}
-	m, err := strconv.ParseFloat(parts[1], 64)
-	if err != nil || math.IsNaN(m) || math.IsInf(m, 0) {
-		return 0, fmt.Errorf("invalid minutes")
+	m, ok := parseDecimalRatW6(parts[1])
+	if !ok {
+		return nil, fmt.Errorf("invalid minutes")
 	}
-	var secUS float64
+	total := new(big.Rat).Mul(h, new(big.Rat).SetInt64(3_600_000_000))
+	total.Add(total, m.Mul(m, new(big.Rat).SetInt64(60_000_000)))
 	if len(parts) == 3 {
-		sf, err := strconv.ParseFloat(parts[2], 64)
-		if err != nil || math.IsNaN(sf) || math.IsInf(sf, 0) {
-			return 0, fmt.Errorf("invalid seconds")
+		sf, ok := parseDecimalRatW6(parts[2])
+		if !ok {
+			return nil, fmt.Errorf("invalid seconds")
 		}
-		secUS = sf * 1_000_000
+		total.Add(total, sf.Mul(sf, new(big.Rat).SetInt64(1_000_000)))
 	}
-	return sign * (h*3_600_000_000 + m*60_000_000 + secUS), nil
+	if neg {
+		total.Neg(total)
+	}
+	return total, nil
 }
 
-func pgIntervalUnitToMicros(val float64, unit string) (float64, bool) {
+func pgIntervalUnitMicros(unit string) (int64, bool) {
 	switch unit {
 	case "us", "usec", "usecs", "microsecond", "microseconds":
-		return val, false
+		return 1, false
 	case "ms", "msec", "msecs", "millisecond", "milliseconds":
-		return val * 1_000, false
+		return 1_000, false
 	case "s", "sec", "secs", "second", "seconds":
-		return val * 1_000_000, false
+		return 1_000_000, false
 	case "m", "min", "mins", "minute", "minutes":
-		return val * 60_000_000, false
+		return 60_000_000, false
 	case "h", "hr", "hrs", "hour", "hours":
-		return val * 3_600_000_000, false
+		return 3_600_000_000, false
 	case "d", "day", "days":
-		return val * 86_400_000_000, false
+		return 86_400_000_000, false
 	case "w", "week", "weeks":
-		return val * 7 * 86_400_000_000, false
+		return 7 * 86_400_000_000, false
 	default:
 		return 0, true
 	}
@@ -613,7 +657,9 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 	}
 
 	hasZeroDim := len(dims) == 0
-	var totalElems int64 = 1
+	var prefix int64 = 1
+	var totalSlots int64
+	var totalHeaders int64
 	for _, d := range dims {
 		if d < 0 {
 			return Value{}, fmt.Errorf("dimension value cannot be negative")
@@ -623,10 +669,15 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 			continue
 		}
 		if !hasZeroDim {
-			if totalElems > maxArrayFillElems/d {
+			totalHeaders += prefix
+			if prefix > maxArrayFillElems/d {
 				return Value{}, fmt.Errorf("%w: array_fill result exceeds maximum element limit (%d)", ErrMemoryLimitExceeded, maxArrayFillElems)
 			}
-			totalElems *= d
+			prefix *= d
+			if totalSlots > maxArrayFillElems-prefix {
+				return Value{}, fmt.Errorf("%w: array_fill result exceeds maximum element limit (%d)", ErrMemoryLimitExceeded, maxArrayFillElems)
+			}
+			totalSlots += prefix
 		}
 	}
 
@@ -658,7 +709,8 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 		return ArrayValue([]Value{}), nil
 	}
 	if arena != nil {
-		if lim := arena.maxContiguousAlloc(); lim >= 0 && totalElems*32 > lim {
+		allocBytes := totalSlots*int64(unsafe.Sizeof(Value{})) + totalHeaders*int64(unsafe.Sizeof([]Value{}))
+		if lim := arena.maxContiguousAlloc(); lim >= 0 && allocBytes > lim {
 			return Value{}, fmt.Errorf("%w: array_fill allocation exceeds memory budget", ErrMemoryLimitExceeded)
 		}
 	}
