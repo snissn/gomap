@@ -1897,6 +1897,7 @@ func buildColumnVectorGraphAdjacencyV1WithFixedRowsAndWorkers(ctx context.Contex
 	// Offline construction knows its final node count; avoid growing and
 	// copying the node array while the graph and publication buffers coexist.
 	index.nodes = make([]vectorIndexNode, 0, len(rows))
+	index.nodeInvNorms = make([]float64, 0, len(rows))
 	index.constructionTrace = trace
 	index.decisionObserver = observer
 	index.layer0ConstructionPolicy = policy
