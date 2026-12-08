@@ -275,6 +275,16 @@ func TestNearPass_IntLiteralsAndRounding(t *testing.T) {
 	if err := db.QueryRow(`SELECT pg_input_is_valid(' 1 3  5 ', 'int2vector')`).Scan(&valid); err != nil || !valid {
 		t.Fatalf("pg_input_is_valid(' 1 3  5 ', 'int2vector') = (%v, %v), want true", valid, err)
 	}
+	for _, badVec := range []string{"0x10", "1_000"} {
+		if err := db.QueryRow(`SELECT pg_input_is_valid('` + badVec + `', 'int2vector')`).Scan(&valid); err != nil || valid {
+			t.Fatalf("pg_input_is_valid(%q, 'int2vector') = (%v, %v), want false", badVec, valid, err)
+		}
+	}
+	errInfoHex := nearPassQueryRows(t, db, `SELECT message, detail, hint, sql_error_code FROM pg_input_error_info('0x10', 'int2vector')`)
+	wantErrHex := [][]string{{`invalid input syntax for type smallint: "0x10"`, "<NULL>", "<NULL>", "22P02"}}
+	if !reflect.DeepEqual(errInfoHex, wantErrHex) {
+		t.Fatalf("pg_input_error_info('0x10', 'int2vector') = %v, want %v", errInfoHex, wantErrHex)
+	}
 	errInfo1 := nearPassQueryRows(t, db, `SELECT message, detail, hint, sql_error_code FROM pg_input_error_info('1 asdf', 'int2vector')`)
 	wantErr1 := [][]string{{`invalid input syntax for type smallint: "asdf"`, "<NULL>", "<NULL>", "22P02"}}
 	if !reflect.DeepEqual(errInfo1, wantErr1) {
@@ -351,6 +361,7 @@ func TestNearPass_GCDLCMAndQuoteFuncs(t *testing.T) {
 		{`SELECT quote_literal(e'\\')`, `E'\\'`},
 		{`SELECT quote_literal('\x00'::bytea)`, `E'\\x00'`},
 		{`SELECT quote_nullable('\xde00'::bytea)`, `E'\\xde00'`},
+		{`SELECT quote_literal('{"a":1}'::jsonb)`, `'{"a":1}'`},
 		{`SELECT quote_nullable(NULL)`, `NULL`},
 		{`SELECT quote_nullable('hi')`, `'hi'`},
 		{`SELECT quote_ident('mytab')`, `mytab`},

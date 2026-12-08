@@ -47,9 +47,9 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 				pos++
 			}
 			tok := s[tokStart:pos]
-			if _, rangeErr, ok := pgParsePGInt(tok, 16); !ok {
+			if rangeErr, ok := pgParseInt2VectorElem(tok); !ok {
 				suffix := s[tokStart:]
-				if rangeErr || pgInt2PrefixOverflows(tok) {
+				if rangeErr {
 					return false, fmt.Sprintf("value %q is out of range for type smallint", suffix), "", "22003", nil
 				}
 				return false, fmt.Sprintf("invalid input syntax for type smallint: %q", suffix), "", "22P02", nil
@@ -101,12 +101,13 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 	}
 }
 
-// pgInt2PrefixOverflows reports whether tok begins with a signed decimal digit
-// prefix that overflows int16 before any trailing non-digit characters (matching
-// PostgreSQL int2vectorin's range-before-trailing-junk error ordering).
-func pgInt2PrefixOverflows(tok string) bool {
+// pgParseInt2VectorElem validates a single int2vector token using PostgreSQL's
+// decimal-only signed 16-bit integer syntax (no 0x/0o/0b prefixes or '_'
+// separators). It checks signed decimal int16 overflow before rejecting
+// trailing non-digit characters (e.g., "50000x" reports rangeErr=true).
+func pgParseInt2VectorElem(tok string) (rangeErr bool, ok bool) {
 	if len(tok) == 0 {
-		return false
+		return false, false
 	}
 	i := 0
 	if tok[i] == '+' || tok[i] == '-' {
@@ -117,10 +118,19 @@ func pgInt2PrefixOverflows(tok string) bool {
 		i++
 	}
 	if i == startDigits {
-		return false
+		return false, false
 	}
 	_, err := strconv.ParseInt(tok[:i], 10, 16)
-	return errors.Is(err, strconv.ErrRange)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return true, false
+		}
+		return false, false
+	}
+	if i < len(tok) {
+		return false, false
+	}
+	return false, true
 }
 
 // pgHasPGIntSyntax reports whether s is a syntactically valid PostgreSQL

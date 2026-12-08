@@ -128,7 +128,7 @@ func pgInputCheck(sv Value, s, tname string) (Value, error) {
 		return BoolValue(pgIsValidPGInt(trimmed, 16)), nil
 	case "INT2VECTOR":
 		for _, tok := range strings.Fields(trimmed) {
-			if !pgIsValidPGInt(tok, 16) {
+			if _, ok := pgParseInt2VectorElem(tok); !ok {
 				return BoolValue(false), nil
 			}
 		}
@@ -5818,13 +5818,23 @@ func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *Byt
 		return NullValue(), nil
 	}
 	var raw string
-	if v.Kind == KindBytes {
+	switch v.Kind {
+	case KindBytes:
 		// Hex-encoded bytea (`\x` + 2*len) wrapped as `E'\\x...'` has exact length 2*len + 6.
 		if len(v.Bytes) > (maxScalarStringBytes-6)/2 {
 			return Value{}, fmt.Errorf("quoted string exceeds maximum size (%d bytes)", maxScalarStringBytes)
 		}
 		raw = `\x` + hex.EncodeToString(v.Bytes)
-	} else {
+	case KindObject:
+		jb, err := json.Marshal(ValueToAny(v))
+		if err != nil {
+			return Value{}, err
+		}
+		if len(jb) > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("quoted string exceeds maximum size (%d bytes)", maxScalarStringBytes)
+		}
+		raw = string(jb)
+	default:
 		rawBytes, err := FormatValueString(v, arena)
 		if err != nil {
 			return Value{}, err
