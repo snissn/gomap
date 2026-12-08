@@ -329,7 +329,7 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 		return isIdentArray(n)
 	case *CaseExpr:
 		for _, w := range n.Whens {
-			if exprProducesPGArray(w.Then, isIdentArray) {
+			if exprProducesPGArray(w.Result, isIdentArray) {
 				return true
 			}
 		}
