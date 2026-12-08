@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -107,6 +109,18 @@ func TestBulkInsertFloat32Vectors_DurabilityReopenAndSearch(t *testing.T) {
 	if stats.Documents != n {
 		_ = d.Close()
 		t.Fatalf("stats.Documents=%d want %d", stats.Documents, n)
+	}
+	if stats.ColumnPublishRows != n {
+		_ = d.Close()
+		t.Fatalf("stats.ColumnPublishRows=%d want %d", stats.ColumnPublishRows, n)
+	}
+	if stats.ColumnPublishTypedColumnBytes <= 0 {
+		_ = d.Close()
+		t.Fatalf("stats.ColumnPublishTypedColumnBytes=%d want >0", stats.ColumnPublishTypedColumnBytes)
+	}
+	if stats.ColumnPublishCommit <= 0 || stats.ColumnPublishCommitExclusiveTotal() <= 0 {
+		_ = d.Close()
+		t.Fatalf("expected positive commit timings: ColumnPublishCommit=%v exclusive=%v", stats.ColumnPublishCommit, stats.ColumnPublishCommitExclusiveTotal())
 	}
 
 	// Mutate caller buffers after return to verify ownership isolation.
@@ -714,5 +728,119 @@ func TestFlatVectorCarrierAdmissionAccounting(t *testing.T) {
 	bytesFlat := typedUpsertGroupInputBytes(ids, retained, flatCols)
 	if bytesFlat != bytesSliced || bytesFlat <= 0 {
 		t.Fatalf("typedUpsertGroupInputBytes mismatch: flat=%d sliced=%d", bytesFlat, bytesSliced)
+	}
+}
+
+func TestMergeCollectionInsertStats(t *testing.T) {
+	a := CollectionInsertStats{
+		Documents:                                     10,
+		Indexes:                                       2,
+		RetainedPayloadSemanticStreamWorkerCount:      4,
+		ColumnPublishBuildColumnDelta:                 1 * time.Millisecond,
+		ColumnPublishBuildSystemDelta:                 2 * time.Millisecond,
+		ColumnPublishCommit:                           10 * time.Millisecond,
+		ColumnPublishWriteLockWait:                    3 * time.Millisecond,
+		ColumnPublishPreflight:                        4 * time.Millisecond,
+		ColumnPublishCommandWALAppend:                 5 * time.Millisecond,
+		ColumnPublishOrderedRootApply:                 6 * time.Millisecond,
+		ColumnPublishSystemRootApply:                  7 * time.Millisecond,
+		ColumnPublishFinalize:                         8 * time.Millisecond,
+		ColumnPublishPostFinalize:                     9 * time.Millisecond,
+		ColumnPublishFinalizeCandidateDependencyBytes: 100,
+		ColumnPublishFinalizeCandidateOwnedBytes:      200,
+		ColumnPublishFinalizeAdmissionPendingBytes:    500,
+		ColumnPublishFinalizeAdmissionPendingCommits:  3,
+		ColumnPublishFinalizeHardAdmissionCount:       1,
+		ColumnPublishRows:                             10,
+		ColumnPublishTypedColumnBytes:                 4096,
+		ColumnPublishTypedColumnCount:                 1,
+		SecondaryRuns: []CollectionSecondaryRunStats{
+			{IndexName: "idx_a", Entries: 10, KeyBytes: 120, AlreadySorted: true, Build: time.Millisecond},
+		},
+	}
+	b := CollectionInsertStats{
+		Documents:                                     15,
+		Indexes:                                       2,
+		RetainedPayloadSemanticStreamWorkerCount:      8,
+		ColumnPublishBuildColumnDelta:                 2 * time.Millisecond,
+		ColumnPublishBuildSystemDelta:                 3 * time.Millisecond,
+		ColumnPublishCommit:                           12 * time.Millisecond,
+		ColumnPublishWriteLockWait:                    1 * time.Millisecond,
+		ColumnPublishPreflight:                        2 * time.Millisecond,
+		ColumnPublishCommandWALAppend:                 3 * time.Millisecond,
+		ColumnPublishOrderedRootApply:                 4 * time.Millisecond,
+		ColumnPublishSystemRootApply:                  5 * time.Millisecond,
+		ColumnPublishFinalize:                         6 * time.Millisecond,
+		ColumnPublishPostFinalize:                     7 * time.Millisecond,
+		ColumnPublishFinalizeCandidateDependencyBytes: 150,
+		ColumnPublishFinalizeCandidateOwnedBytes:      250,
+		ColumnPublishFinalizeAdmissionPendingBytes:    300,
+		ColumnPublishFinalizeAdmissionPendingCommits:  7,
+		ColumnPublishFinalizeHardAdmissionCount:       2,
+		ColumnPublishRows:                             15,
+		ColumnPublishTypedColumnBytes:                 6144,
+		ColumnPublishTypedColumnCount:                 1,
+		SecondaryRuns: []CollectionSecondaryRunStats{
+			{IndexName: "idx_a", Entries: 15, KeyBytes: 180, AlreadySorted: false, Build: 2 * time.Millisecond},
+			{IndexName: "idx_b", Entries: 5, KeyBytes: 50, AlreadySorted: true, Build: time.Millisecond},
+		},
+	}
+
+	var dst CollectionInsertStats
+	mergeCollectionInsertStats(&dst, a)
+	mergeCollectionInsertStats(&dst, b)
+
+	if dst.Documents != 25 || dst.ColumnPublishRows != 25 || dst.ColumnPublishTypedColumnBytes != 10240 || dst.ColumnPublishTypedColumnCount != 2 {
+		t.Fatalf("unexpected summed publish counts: docs=%d rows=%d bytes=%d count=%d", dst.Documents, dst.ColumnPublishRows, dst.ColumnPublishTypedColumnBytes, dst.ColumnPublishTypedColumnCount)
+	}
+	if dst.ColumnPublishCommit != 22*time.Millisecond {
+		t.Fatalf("ColumnPublishCommit=%v want 22ms", dst.ColumnPublishCommit)
+	}
+	wantExclusive := a.ColumnPublishCommitExclusiveTotal() + b.ColumnPublishCommitExclusiveTotal()
+	if dst.ColumnPublishCommitExclusiveTotal() != wantExclusive {
+		t.Fatalf("ColumnPublishCommitExclusiveTotal=%v want %v", dst.ColumnPublishCommitExclusiveTotal(), wantExclusive)
+	}
+	if dst.ColumnPublishFinalizeAdmissionPendingBytes != 500 || dst.ColumnPublishFinalizeAdmissionPendingCommits != 7 {
+		t.Fatalf("pending-admission maxima mismatch: bytes=%d commits=%d want 500, 7", dst.ColumnPublishFinalizeAdmissionPendingBytes, dst.ColumnPublishFinalizeAdmissionPendingCommits)
+	}
+	if dst.ColumnPublishFinalizeCandidateDependencyBytes != 250 || dst.ColumnPublishFinalizeCandidateOwnedBytes != 450 || dst.ColumnPublishFinalizeHardAdmissionCount != 3 {
+		t.Fatalf("candidate sums mismatch: dep=%d owned=%d hard=%d", dst.ColumnPublishFinalizeCandidateDependencyBytes, dst.ColumnPublishFinalizeCandidateOwnedBytes, dst.ColumnPublishFinalizeHardAdmissionCount)
+	}
+	if dst.RetainedPayloadSemanticStreamWorkerCount != 8 {
+		t.Fatalf("worker count max=%d want 8", dst.RetainedPayloadSemanticStreamWorkerCount)
+	}
+	if len(dst.SecondaryRuns) != 2 || dst.SecondaryRuns[0].Entries != 25 || dst.SecondaryRuns[0].AlreadySorted || dst.SecondaryRuns[1].IndexName != "idx_b" {
+		t.Fatalf("SecondaryRuns merge mismatch: %+v", dst.SecondaryRuns)
+	}
+
+	// Reflection guard: ensure every exported scalar/duration field of
+	// CollectionInsertStats is merged by mergeCollectionInsertStats.
+	var populated CollectionInsertStats
+	rv := reflect.ValueOf(&populated).Elem()
+	for i := 0; i < rv.NumField(); i++ {
+		f := rv.Field(i)
+		switch f.Kind() {
+		case reflect.Int, reflect.Int64:
+			f.SetInt(1)
+		case reflect.Uint64:
+			f.SetUint(1)
+		}
+	}
+	var merged CollectionInsertStats
+	mergeCollectionInsertStats(&merged, populated)
+	mv := reflect.ValueOf(merged)
+	rt := mv.Type()
+	for i := 0; i < mv.NumField(); i++ {
+		f := mv.Field(i)
+		switch f.Kind() {
+		case reflect.Int, reflect.Int64:
+			if f.Int() == 0 {
+				t.Fatalf("mergeCollectionInsertStats dropped field %s", rt.Field(i).Name)
+			}
+		case reflect.Uint64:
+			if f.Uint() == 0 {
+				t.Fatalf("mergeCollectionInsertStats dropped field %s", rt.Field(i).Name)
+			}
+		}
 	}
 }

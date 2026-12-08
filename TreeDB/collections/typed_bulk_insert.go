@@ -151,7 +151,7 @@ func (c *Collection) BulkInsertTypedBatch(ids, retained [][]byte, columns []Type
 			return out, aggStats, err
 		}
 		out = append(out, chunkOut...)
-		accumulateCollectionInsertStats(&aggStats, chunkStats)
+		mergeCollectionInsertStats(&aggStats, chunkStats)
 		start = end
 	}
 
@@ -365,20 +365,156 @@ func isSimpleJSONStringBytes(b []byte) bool {
 	return true
 }
 
-func accumulateCollectionInsertStats(dst *CollectionInsertStats, src CollectionInsertStats) {
+func mergeCollectionInsertStats(dst *CollectionInsertStats, src CollectionInsertStats) {
+	dst.HistoryExpiryRetries += src.HistoryExpiryRetries
 	dst.Documents += src.Documents
 	if src.Indexes > dst.Indexes {
 		dst.Indexes = src.Indexes
 	}
+	dst.Runs += src.Runs
+	dst.BufferedIndexedBatches += src.BufferedIndexedBatches
+	dst.BufferedIndexedBypassBatches += src.BufferedIndexedBypassBatches
+	dst.ValidationPreflightReused += src.ValidationPreflightReused
+	dst.ValidationPreflightRechecked += src.ValidationPreflightRechecked
 	dst.PrepareDocuments += src.PrepareDocuments
+	dst.IndexStateExtraction += src.IndexStateExtraction
 	dst.DuplicateDocumentPreflight += src.DuplicateDocumentPreflight
 	dst.RetainedPayloadPrepare += src.RetainedPayloadPrepare
 	dst.RetainedPayloadRows += src.RetainedPayloadRows
 	dst.RetainedPayloadDeclaredRows += src.RetainedPayloadDeclaredRows
-	dst.PrimaryRunBuild += src.PrimaryRunBuild
+	dst.RetainedPayloadSemanticStreamBlocks += src.RetainedPayloadSemanticStreamBlocks
+	if src.RetainedPayloadSemanticStreamWorkerCount > dst.RetainedPayloadSemanticStreamWorkerCount {
+		dst.RetainedPayloadSemanticStreamWorkerCount = src.RetainedPayloadSemanticStreamWorkerCount
+	}
+	dst.RetainedPayloadSemanticStreamDeclaredRowPrepare += src.RetainedPayloadSemanticStreamDeclaredRowPrepare
+	dst.RetainedPayloadSemanticStreamBlockPrepareWall += src.RetainedPayloadSemanticStreamBlockPrepareWall
+	dst.RetainedPayloadSemanticStreamBlockCollect += src.RetainedPayloadSemanticStreamBlockCollect
+	dst.RetainedPayloadSemanticStreamBlockEncoderSetup += src.RetainedPayloadSemanticStreamBlockEncoderSetup
+	dst.RetainedPayloadSemanticStreamBlockRawEncode += src.RetainedPayloadSemanticStreamBlockRawEncode
+	dst.RetainedPayloadSemanticStreamBlockStoredEncode += src.RetainedPayloadSemanticStreamBlockStoredEncode
+	dst.RetainedPayloadSemanticStreamBlockFinalize += src.RetainedPayloadSemanticStreamBlockFinalize
+	dst.RetainedPayloadSemanticStreamTableBuild += src.RetainedPayloadSemanticStreamTableBuild
+	dst.RetainedPayloadValueLogPointerize += src.RetainedPayloadValueLogPointerize
+	dst.RetainedPayloadValueLogValues += src.RetainedPayloadValueLogValues
+	dst.RetainedPayloadValueLogBytes += src.RetainedPayloadValueLogBytes
+	dst.RetainedStreamValueLogPointerize += src.RetainedStreamValueLogPointerize
+	dst.RetainedStreamValueLogValues += src.RetainedStreamValueLogValues
+	dst.RetainedStreamValueLogBytes += src.RetainedStreamValueLogBytes
+	dst.ColumnPublishBuildColumnDelta += src.ColumnPublishBuildColumnDelta
+	dst.ColumnPublishBuildSystemDelta += src.ColumnPublishBuildSystemDelta
+	dst.ColumnPublishCommit += src.ColumnPublishCommit
+	dst.ColumnPublishWriteLockWait += src.ColumnPublishWriteLockWait
+	dst.ColumnPublishPreflight += src.ColumnPublishPreflight
+	dst.ColumnPublishCommandWALAppend += src.ColumnPublishCommandWALAppend
+	dst.ColumnPublishOrderedRootApply += src.ColumnPublishOrderedRootApply
+	dst.ColumnPublishSystemRootApply += src.ColumnPublishSystemRootApply
+	dst.ColumnPublishFinalize += src.ColumnPublishFinalize
+	dst.ColumnPublishFinalizePrepareDurability += src.ColumnPublishFinalizePrepareDurability
+	dst.ColumnPublishFinalizeCandidateBuild += src.ColumnPublishFinalizeCandidateBuild
+	dst.ColumnPublishFinalizeCandidateVisibleBaseClone += src.ColumnPublishFinalizeCandidateVisibleBaseClone
+	dst.ColumnPublishFinalizeCandidateInheritedFilter += src.ColumnPublishFinalizeCandidateInheritedFilter
+	dst.ColumnPublishFinalizeCandidateFreshCapture += src.ColumnPublishFinalizeCandidateFreshCapture
+	dst.ColumnPublishFinalizeCandidateClosureAssemble += src.ColumnPublishFinalizeCandidateClosureAssemble
+	dst.ColumnPublishFinalizeCandidateVisibleClone += src.ColumnPublishFinalizeCandidateVisibleClone
+	dst.ColumnPublishFinalizeCandidateCOWPrepare += src.ColumnPublishFinalizeCandidateCOWPrepare
+	dst.ColumnPublishFinalizeCandidateOther += src.ColumnPublishFinalizeCandidateOther
+	dst.ColumnPublishFinalizeCandidateResourceWork.Add(src.ColumnPublishFinalizeCandidateResourceWork)
+	dst.ColumnPublishFinalizeCandidateDependencyBytes += src.ColumnPublishFinalizeCandidateDependencyBytes
+	dst.ColumnPublishFinalizeCandidateOwnedBytes += src.ColumnPublishFinalizeCandidateOwnedBytes
+	if src.ColumnPublishFinalizeAdmissionPendingBytes > dst.ColumnPublishFinalizeAdmissionPendingBytes {
+		dst.ColumnPublishFinalizeAdmissionPendingBytes = src.ColumnPublishFinalizeAdmissionPendingBytes
+	}
+	if src.ColumnPublishFinalizeAdmissionPendingCommits > dst.ColumnPublishFinalizeAdmissionPendingCommits {
+		dst.ColumnPublishFinalizeAdmissionPendingCommits = src.ColumnPublishFinalizeAdmissionPendingCommits
+	}
+	dst.ColumnPublishFinalizeHardAdmissionCount += src.ColumnPublishFinalizeHardAdmissionCount
+	dst.ColumnPublishFinalizeEnqueueActivation += src.ColumnPublishFinalizeEnqueueActivation
+	dst.ColumnPublishFinalizeAdmissionWait += src.ColumnPublishFinalizeAdmissionWait
+	dst.ColumnPublishFinalizeDurabilityWait += src.ColumnPublishFinalizeDurabilityWait
+	dst.ColumnPublishPostFinalize += src.ColumnPublishPostFinalize
 	dst.ColumnPublishDocumentExtraction += src.ColumnPublishDocumentExtraction
-	dst.ColumnPublishTypedColumnPreparation += src.ColumnPublishTypedColumnPreparation
-	dst.ColumnPublishAssetPreparation += src.ColumnPublishAssetPreparation
-	dst.ColumnPublishAssetAppend += src.ColumnPublishAssetAppend
 	dst.ColumnPublishValidatedFloat32ProjectionRows += src.ColumnPublishValidatedFloat32ProjectionRows
+	dst.ColumnPublishDeclaredColumnEncoding += src.ColumnPublishDeclaredColumnEncoding
+	dst.ColumnPublishAssetPreparation += src.ColumnPublishAssetPreparation
+	dst.ColumnPublishRowAssetPreparation += src.ColumnPublishRowAssetPreparation
+	dst.ColumnPublishTypedColumnPreparation += src.ColumnPublishTypedColumnPreparation
+	dst.ColumnPublishTypedColumnDictionaryBuild += src.ColumnPublishTypedColumnDictionaryBuild
+	dst.ColumnPublishTypedColumnRowMaterialization += src.ColumnPublishTypedColumnRowMaterialization
+	dst.ColumnPublishTypedColumnPartBuild += src.ColumnPublishTypedColumnPartBuild
+	dst.ColumnPublishTypedColumnImageBuild += src.ColumnPublishTypedColumnImageBuild
+	dst.ColumnPublishDictionaryPreparation += src.ColumnPublishDictionaryPreparation
+	dst.ColumnPublishInt64Preparation += src.ColumnPublishInt64Preparation
+	dst.ColumnPublishAggregateMetadataPrepare += src.ColumnPublishAggregateMetadataPrepare
+	dst.ColumnPublishRowSidecarSharedBuild += src.ColumnPublishRowSidecarSharedBuild
+	dst.ColumnPublishAssetAppend += src.ColumnPublishAssetAppend
+	dst.ColumnPublishAssetAppendOpen += src.ColumnPublishAssetAppendOpen
+	dst.ColumnPublishAssetAppendWrite += src.ColumnPublishAssetAppendWrite
+	dst.ColumnPublishAssetAppendClose += src.ColumnPublishAssetAppendClose
+	dst.ColumnPublishAssetAppendFileSync += src.ColumnPublishAssetAppendFileSync
+	dst.ColumnPublishAssetAppendFileClose += src.ColumnPublishAssetAppendFileClose
+	dst.ColumnPublishAssetAppendDirSync += src.ColumnPublishAssetAppendDirSync
+	dst.ColumnPublishAssetAppendCleanup += src.ColumnPublishAssetAppendCleanup
+	dst.ColumnPublishAssetAppenderCloseCount += src.ColumnPublishAssetAppenderCloseCount
+	dst.ColumnPublishAssetAppendFileSyncCount += src.ColumnPublishAssetAppendFileSyncCount
+	dst.ColumnPublishAssetSyncEpochCount += src.ColumnPublishAssetSyncEpochCount
+	dst.ColumnPublishSharedSegmentAppenderCloseCount += src.ColumnPublishSharedSegmentAppenderCloseCount
+	dst.ColumnPublishSharedSegmentAppendFileSyncCount += src.ColumnPublishSharedSegmentAppendFileSyncCount
+	dst.ColumnPublishSharedSegmentAppendSyncEpochCount += src.ColumnPublishSharedSegmentAppendSyncEpochCount
+	dst.ColumnPublishDirectViewSegmentAppenderCloseCount += src.ColumnPublishDirectViewSegmentAppenderCloseCount
+	dst.ColumnPublishDirectViewSegmentAppendFileSyncCount += src.ColumnPublishDirectViewSegmentAppendFileSyncCount
+	dst.ColumnPublishDirectViewSegmentAppendSyncEpochCount += src.ColumnPublishDirectViewSegmentAppendSyncEpochCount
+	dst.ColumnPublishManifestEncode += src.ColumnPublishManifestEncode
+	dst.ColumnPublishAssetClosureValidation += src.ColumnPublishAssetClosureValidation
+	dst.ColumnPublishRootDeltaConstruction += src.ColumnPublishRootDeltaConstruction
+	dst.ColumnPublishSystemDeltaConstruction += src.ColumnPublishSystemDeltaConstruction
+	dst.ColumnPublishRootDeltaMaterialization += src.ColumnPublishRootDeltaMaterialization
+	dst.ColumnPublishRows += src.ColumnPublishRows
+	dst.ColumnPublishPreparedAssets += src.ColumnPublishPreparedAssets
+	dst.ColumnPublishRowAssetBytes += src.ColumnPublishRowAssetBytes
+	dst.ColumnPublishRowAssetCount += src.ColumnPublishRowAssetCount
+	dst.ColumnPublishTypedColumnBytes += src.ColumnPublishTypedColumnBytes
+	dst.ColumnPublishTypedColumnCount += src.ColumnPublishTypedColumnCount
+	dst.ColumnPublishDictionaryBytes += src.ColumnPublishDictionaryBytes
+	dst.ColumnPublishDictionaryCount += src.ColumnPublishDictionaryCount
+	dst.ColumnPublishInt64Bytes += src.ColumnPublishInt64Bytes
+	dst.ColumnPublishInt64Count += src.ColumnPublishInt64Count
+	dst.ColumnPublishAggregateMetadataBytes += src.ColumnPublishAggregateMetadataBytes
+	dst.ColumnPublishAggregateMetadataCount += src.ColumnPublishAggregateMetadataCount
+	dst.ColumnPublishSharedAppendBytes += src.ColumnPublishSharedAppendBytes
+	dst.ColumnPublishSharedAppendCount += src.ColumnPublishSharedAppendCount
+	dst.ColumnPublishSharedSegmentAppendBytes += src.ColumnPublishSharedSegmentAppendBytes
+	dst.ColumnPublishSharedSegmentAppendCount += src.ColumnPublishSharedSegmentAppendCount
+	dst.ColumnPublishDirectViewSegmentAppendBytes += src.ColumnPublishDirectViewSegmentAppendBytes
+	dst.ColumnPublishDirectViewSegmentAppendCount += src.ColumnPublishDirectViewSegmentAppendCount
+	dst.ColumnPublishRequiredAssetBytes += src.ColumnPublishRequiredAssetBytes
+	dst.ColumnPublishManifestBytes += src.ColumnPublishManifestBytes
+	dst.ColumnPublishManifestMutationRecords += src.ColumnPublishManifestMutationRecords
+	dst.ColumnPublishManifestMutationBytes += src.ColumnPublishManifestMutationBytes
+	dst.UniqueIndexPreflight += src.UniqueIndexPreflight
+	dst.TemplateRunBuild += src.TemplateRunBuild
+	dst.PrimaryRunBuild += src.PrimaryRunBuild
+	dst.IndexStateRunBuild += src.IndexStateRunBuild
+	dst.SecondaryRunBuild += src.SecondaryRunBuild
+	dst.SourceReplacementPlan += src.SourceReplacementPlan
+	dst.Publish += src.Publish
+	dst.SecondaryEntries += src.SecondaryEntries
+	dst.SecondaryKeyBytes += src.SecondaryKeyBytes
+	dst.SecondarySortedRuns += src.SecondarySortedRuns
+	dst.SecondaryUnsortedRuns += src.SecondaryUnsortedRuns
+	for _, run := range src.SecondaryRuns {
+		merged := false
+		for i := range dst.SecondaryRuns {
+			if dst.SecondaryRuns[i].IndexName == run.IndexName {
+				dst.SecondaryRuns[i].Entries += run.Entries
+				dst.SecondaryRuns[i].KeyBytes += run.KeyBytes
+				dst.SecondaryRuns[i].AlreadySorted = dst.SecondaryRuns[i].AlreadySorted && run.AlreadySorted
+				dst.SecondaryRuns[i].Build += run.Build
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			dst.SecondaryRuns = append(dst.SecondaryRuns, run)
+		}
+	}
 }
