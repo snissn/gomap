@@ -1724,7 +1724,7 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TIMETZ", nil
-	case "INET", "CIDR", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "TSVECTOR", "TSQUERY", "REGCONFIG":
+	case "INET", "CIDR", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}

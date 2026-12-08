@@ -308,6 +308,11 @@ const (
 	fnRegexpInstr
 	fnJsonbSet
 	fnJsonbInsert
+	fnJsonbPathExists
+	fnJsonbPathMatch
+	fnJsonbPathQuery
+	fnJsonbPathQueryFirst
+	fnJsonbPathQueryArray
 	fnBoolEq
 	fnBoolNe
 	fnBoolLt
@@ -576,6 +581,16 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJsonbSet, true
 	case "JSONB_INSERT":
 		return fnJsonbInsert, true
+	case "JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ":
+		return fnJsonbPathExists, true
+	case "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ":
+		return fnJsonbPathMatch, true
+	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
+		return fnJsonbPathQuery, true
+	case "JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ":
+		return fnJsonbPathQueryFirst, true
+	case "JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
+		return fnJsonbPathQueryArray, true
 	case "BOOLEQ":
 		return fnBoolEq, true
 	case "BOOLNE":
@@ -2739,6 +2754,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnPgInputIsValid, fnFormat, fnWidthBucket, fnToChar, fnToDate, fnToTimestamp,
 		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert,
+		fnJsonbPathExists, fnJsonbPathMatch, fnJsonbPathQuery, fnJsonbPathQueryFirst, fnJsonbPathQueryArray,
 		fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe, fnBoolContext,
 		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
@@ -4356,6 +4372,8 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		return evalMoneyCastValue(v, arena)
 	case "INTERVAL":
 		return evalIntervalCastValue(v, arena)
+	case "JSONPATH":
+		return evalJSONPathCastValue(v, arena)
 	case "TSVECTOR":
 		return evalTSVectorCastValue(v, arena)
 	case "TSQUERY":

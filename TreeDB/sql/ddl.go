@@ -278,7 +278,7 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			colType: collections.ColumnStoreValueBool,
 		}, nil
 	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
-		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC",
+		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
 		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return mappedSQLColumnType{
 			rowType: collections.RowColString,
