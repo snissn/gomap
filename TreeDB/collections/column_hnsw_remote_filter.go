@@ -116,12 +116,15 @@ func extractRemoteDeclaredScalarFilter(
 	if filter == nil || catalog == nil {
 		return nil, false
 	}
+	if err := validateHybridScalarFilter(*filter); err != nil {
+		return nil, false
+	}
 	layout, err := ResolveTypedStorageLayout(catalog.meta)
 	if err != nil || !layout.Enabled {
 		return nil, false
 	}
 	var out []remoteHNSWDeclaredFilterSpec
-	if !appendRemoteDeclaredScalarFilterPredicates(filter, catalog, layout, &out) || len(out) == 0 {
+	if !appendRemoteDeclaredScalarFilterPredicates(filter, catalog, layout, 0, &out) || len(out) == 0 {
 		return nil, false
 	}
 	return out, true
@@ -131,17 +134,18 @@ func appendRemoteDeclaredScalarFilterPredicates(
 	filter *HybridScalarFilter,
 	catalog *collectionCatalog,
 	layout TypedStorageLayout,
+	depth int,
 	out *[]remoteHNSWDeclaredFilterSpec,
 ) bool {
 	if filter == nil {
 		return false
 	}
 	if len(filter.And) > 0 {
-		if filter.IndexName != "" || filter.Value != nil || filter.Range != nil {
+		if depth > 0 || filter.IndexName != "" || filter.Value != nil || filter.Range != nil {
 			return false
 		}
 		for i := range filter.And {
-			if !appendRemoteDeclaredScalarFilterPredicates(&filter.And[i], catalog, layout, out) {
+			if !appendRemoteDeclaredScalarFilterPredicates(&filter.And[i], catalog, layout, depth+1, out) {
 				return false
 			}
 		}
@@ -183,7 +187,10 @@ func appendRemoteDeclaredScalarFilterPredicates(
 		}
 		spec.isInt64 = true
 		spec.isRange = true
-		if !filter.Range.Lower.Unbounded && filter.Range.Lower.Value != nil {
+		if !filter.Range.Lower.Unbounded {
+			if filter.Range.Lower.Value == nil {
+				return false
+			}
 			v, ok := remoteDeclaredFilterInt64Value(filter.Range.Lower.Value)
 			if !ok {
 				return false
@@ -197,7 +204,10 @@ func appendRemoteDeclaredScalarFilterPredicates(
 				spec.lowerVal = v + 1
 			}
 		}
-		if !filter.Range.Upper.Unbounded && filter.Range.Upper.Value != nil {
+		if !filter.Range.Upper.Unbounded {
+			if filter.Range.Upper.Value == nil {
+				return false
+			}
 			v, ok := remoteDeclaredFilterInt64Value(filter.Range.Upper.Value)
 			if !ok {
 				return false
