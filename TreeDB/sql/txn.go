@@ -1600,7 +1600,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.id, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
 				if err != nil {
 					return nil, err
 				}
@@ -2309,7 +2309,7 @@ func execUpdateInTx(
 			}
 			oldTuples[i] = ot
 			if pu.changed {
-				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.id, schema)
+				nt, err := extractSchemaTupleFromTxDoc(col, format, pu.replacement, pu.newRawJSON, len(pu.newRawJSON) > 0, pu.newID, schema)
 				if err != nil {
 					return 0, err
 				}
@@ -2386,6 +2386,9 @@ func execUpdateInTx(
 			}
 		}
 		return nil
+	}
+	if touchesPK && conn == nil {
+		return 0, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
 	}
 	if hasConstraints || touchesPK {
 		if err := conn.withStmtSavepoint(runUpdate); err != nil {

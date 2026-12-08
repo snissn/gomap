@@ -202,6 +202,9 @@ func ExecUpdate(
 	}
 	meta := col.Meta()
 	schema := meta.Options.RowSchema
+	if updateAssignmentsTouchPrimaryKey(schema, stmt.Assignments) {
+		return 0, stats, fmt.Errorf("%w: updating PRIMARY KEY column requires a transactional connection", ErrUnsupportedSQL)
+	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	// Multi-table UPDATE ... FROM execution.
