@@ -14,12 +14,11 @@ import (
 
 // PostgreSQL SQLSTATE codes for generated column DDL and DML errors.
 const (
-	sqlStateGeneratedAlways     = "428C9"
-	sqlStateInvalidObjectDef    = "42P17"
-	sqlStateFeatureNotSupported = "0A000"
-	sqlStateGroupingError       = "42803"
-	sqlStateWindowingError      = "42P20"
-	sqlStateDependentObjects    = "2BP01"
+	sqlStateGeneratedAlways  = "428C9"
+	sqlStateInvalidObjectDef = "42P17"
+	sqlStateGroupingError    = "42803"
+	sqlStateWindowingError   = "42P20"
+	sqlStateDependentObjects = "2BP01"
 )
 
 var generatedExprASTCache sync.Map // map[string]Expr
