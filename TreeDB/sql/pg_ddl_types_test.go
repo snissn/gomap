@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -275,15 +274,12 @@ func TestTableShorthand(t *testing.T) {
 		defer rows.Close()
 		var names []string
 		for rows.Next() {
-			var id, docStr string
-			if err := rows.Scan(&id, &docStr); err != nil {
+			var id int64
+			var name string
+			if err := rows.Scan(&id, &name); err != nil {
 				t.Fatalf("%s scan: %v", q, err)
 			}
-			var doc map[string]any
-			if err := json.Unmarshal([]byte(docStr), &doc); err != nil {
-				t.Fatalf("%s unmarshal %q: %v", q, docStr, err)
-			}
-			names = append(names, doc["name"].(string))
+			names = append(names, name)
 		}
 		if len(names) != 2 || names[0] != "alice" || names[1] != "bob" {
 			t.Fatalf("%s got %v, want [alice bob]", q, names)
@@ -603,16 +599,13 @@ func TestTableShorthandInSubqueries(t *testing.T) {
 	if !rows2.Next() {
 		t.Fatalf("expected 1 row from TABLE t_sub ORDER BY id DESC LIMIT $1 OFFSET $2")
 	}
-	var idStr, docStr string
-	if err := rows2.Scan(&idStr, &docStr); err != nil {
+	var id int64
+	var name string
+	if err := rows2.Scan(&id, &name); err != nil {
 		t.Fatalf("Scan TABLE ORDER BY LIMIT OFFSET: %v", err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(docStr), &doc); err != nil {
-		t.Fatalf("Unmarshal %q: %v", docStr, err)
-	}
-	if doc["name"] != "a" {
-		t.Fatalf("TABLE ORDER BY id DESC LIMIT 1 OFFSET 1 got name=%v, want 'a'", doc["name"])
+	if name != "a" {
+		t.Fatalf("TABLE ORDER BY id DESC LIMIT 1 OFFSET 1 got name=%v, want 'a'", name)
 	}
 	if rows2.Next() {
 		t.Fatalf("expected only 1 row from LIMIT 1")

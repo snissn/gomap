@@ -165,6 +165,58 @@ func TestPGWire_ORMMigrationAndAppE2E(t *testing.T) {
 		mustExecOK(t, c1, `COMMIT`, 'I')
 		mustExecOK(t, c2, `COMMIT`, 'I')
 
+		// Zero-config GORM SELECT * expansion on RowSchema tables:
+		// Simple Query & Extended Query (Parse -> Describe -> Bind -> Execute) must return
+		// declared columns [id account_id amount status] with exact PG OIDs, not (_id, _doc).
+		wantCols := []string{"id", "account_id", "amount", "status"}
+		wantOIDs := []uint32{OIDInt8, OIDInt8, OIDInt8, OIDText}
+		mustExecOK(t, c1, `BEGIN`, 'T')
+		rStarSimple := mustExecOK(t, c1, `SELECT * FROM orders ORDER BY id LIMIT 1 FOR UPDATE`, 'T')
+		if len(rStarSimple.cols) != len(wantCols) {
+			t.Fatalf("simple SELECT * cols = %v, want %v", rStarSimple.cols, wantCols)
+		}
+		for i, wc := range wantCols {
+			if rStarSimple.cols[i].Name != wc {
+				t.Fatalf("simple SELECT * col[%d] = %q, want %q", i, rStarSimple.cols[i].Name, wc)
+			}
+			if rStarSimple.cols[i].OID != wantOIDs[i] {
+				t.Fatalf("simple SELECT * oid[%d] = %d, want %d", i, rStarSimple.cols[i].OID, wantOIDs[i])
+			}
+		}
+		mustRowsEq(t, "simple SELECT * FOR UPDATE", rStarSimple.rows, [][]string{{"10", "1", "50", "pending"}})
+
+		// Extended Query: Parse -> Describe('S') -> Bind -> Execute -> Sync.
+		c1.writeParse("gorm_select_star", `SELECT * FROM orders ORDER BY id LIMIT 1 FOR UPDATE`, nil)
+		c1.writeDescribe('S', "gorm_select_star")
+		c1.writeBind("gorm_portal", "gorm_select_star", nil, nil, nil)
+		c1.writeExecute("gorm_portal", 0)
+		c1.writeSync()
+		rStarExt := c1.readUntilReady(t)
+		if rStarExt.err != nil {
+			t.Fatalf("extended SELECT * FOR UPDATE error: %v", rStarExt.err)
+		}
+		if len(rStarExt.cols) != len(wantCols) {
+			t.Fatalf("extended SELECT * cols = %v, want %v", rStarExt.cols, wantCols)
+		}
+		for i, wc := range wantCols {
+			if rStarExt.cols[i].Name != wc {
+				t.Fatalf("extended SELECT * col[%d] = %q, want %q", i, rStarExt.cols[i].Name, wc)
+			}
+			if rStarExt.cols[i].OID != wantOIDs[i] {
+				t.Fatalf("extended SELECT * oid[%d] = %d, want %d", i, rStarExt.cols[i].OID, wantOIDs[i])
+			}
+		}
+		mustRowsEq(t, "extended SELECT * FOR UPDATE", rStarExt.rows, [][]string{{"10", "1", "50", "pending"}})
+		mustExecOK(t, c1, `COMMIT`, 'I')
+
+		// Schemaless document collection (RowSchema == nil) must still project (_id, _doc).
+		mustExecOK(t, c1, `CREATE TABLE schemaless_doc ENGINE = document`, 'I')
+		mustExecOK(t, c1, `INSERT INTO schemaless_doc (_id, _doc) VALUES ('d1', '{"k":"v"}')`, 'I')
+		rDocStar := mustExecOK(t, c1, `SELECT * FROM schemaless_doc`, 'I')
+		if len(rDocStar.cols) != 2 || rDocStar.cols[0].Name != "_id" || rDocStar.cols[1].Name != "_doc" {
+			t.Fatalf("schemaless SELECT * cols = %v, want [_id _doc]", rDocStar.cols)
+		}
+
 		// Delete audit log -> DELETE account cascades to orders 10 & 11 atomically.
 		mustExecOK(t, c1, `BEGIN`, 'T')
 		mustExecOK(t, c1, `DELETE FROM audit_logs WHERE account_id = 1`, 'T')
