@@ -148,7 +148,7 @@ func (cp *CompiledPlan) executeUnchecked(ctx context.Context) (*QueryResult, err
 // --- Route 1: Column Sidecar / Typed Storage Analytical Query ---
 
 func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
-	if len(cp.columnarFields) > 0 && !cp.col.HasPreparedQueryReadyColumnGeneration() && cp.columnReq.AggregateMetadataName == "" &&
+	if !cp.columnNullableGroup && len(cp.columnarFields) > 0 && !cp.col.HasPreparedQueryReadyColumnGeneration() && cp.columnReq.AggregateMetadataName == "" &&
 		(cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCount ||
 			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountDistinct ||
 			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountAndDistinct) {
@@ -170,22 +170,40 @@ func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionS
 	stats.FullDocsMaterialized = int64(res.Diagnostics.DocumentMaterializations)
 	stats.GroupsCreated = int64(len(res.Groups))
 
+	nKeys := len(cp.columnKeyKinds)
+	if cp.columnReq.Kind == collections.ColumnPhysicalQuerySumSecondOfDaySquare && nKeys == 0 {
+		stats.GroupsCreated = 1
+		if len(res.Groups) == 0 {
+			return cp.finalizeGroupedTuples(ctx, [][]Value{{NullValue()}}, stats)
+		}
+		return cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(res.Groups[0].Int64)}}, stats)
+	}
+
 	tuples := make([][]Value, len(res.Groups))
 	for i, g := range res.Groups {
-		tup := make([]Value, 1+len(cp.columnAggMap))
-		tup[0] = StringValue(g.Key)
+		tup := make([]Value, nKeys+len(cp.columnAggMap))
+		for ki, kk := range cp.columnKeyKinds {
+			switch kk {
+			case 0:
+				tup[ki] = StringValue(g.Key)
+			case 1:
+				tup[ki] = Int64Value(int64(g.Hour))
+			}
+		}
 		for ai, kind := range cp.columnAggMap {
 			switch kind {
 			case 0:
-				tup[1+ai] = Int64Value(int64(g.Count))
+				tup[nKeys+ai] = Int64Value(int64(g.Count))
 			case 1:
 				if cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountDistinct {
-					tup[1+ai] = Int64Value(int64(g.Count))
+					tup[nKeys+ai] = Int64Value(int64(g.Count))
 				} else {
-					tup[1+ai] = Int64Value(int64(g.DistinctCount))
+					tup[nKeys+ai] = Int64Value(int64(g.DistinctCount))
 				}
 			case 2:
-				tup[1+ai] = Int64Value(g.Int64)
+				tup[nKeys+ai] = Int64Value(g.Int64)
+			case 3:
+				tup[nKeys+ai] = Int64Value(0)
 			}
 		}
 		tuples[i] = tup

@@ -2304,10 +2304,14 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	switch p.cur.Kind {
 	case TokIn:
 		p.advance()
-		if _, err := p.expect(TokLParen); err != nil {
+		closeTok := TokRParen
+		if p.cur.Kind == TokLBracket {
+			p.advance()
+			closeTok = TokRBracket
+		} else if _, err := p.expect(TokLParen); err != nil {
 			return nil, err
 		}
-		if p.isQueryStart() {
+		if closeTok == TokRParen && p.isQueryStart() {
 			sub, err := p.parseSubquerySelect()
 			if err != nil {
 				return nil, err
@@ -2318,7 +2322,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 			return &InSubqueryExpr{Child: left, Query: sub, Negated: negated}, nil
 		}
 		var list []Expr
-		if p.cur.Kind != TokRParen {
+		if p.cur.Kind != closeTok {
 			for {
 				e, err := p.parseExpr()
 				if err != nil {
@@ -2331,7 +2335,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 				p.advance()
 			}
 		}
-		if _, err := p.expect(TokRParen); err != nil {
+		if _, err := p.expect(closeTok); err != nil {
 			return nil, err
 		}
 		return &InExpr{Child: left, List: list, Negated: negated}, nil
