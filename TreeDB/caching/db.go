@@ -10571,6 +10571,7 @@ type DB struct {
 	autoCheckpointCount                    atomic.Uint64
 	autoCheckpointLastReason               atomic.Uint32
 	autoCheckpointLastUnixNano             atomic.Int64
+	autoCheckpointDirtySinceUnixNano       atomic.Int64
 	autoCheckpointLastDurNanos             atomic.Int64
 	autoCheckpointLastWALBefore            atomic.Int64
 	autoCheckpointLastWALAfter             atomic.Int64
@@ -10579,9 +10580,10 @@ type DB struct {
 	autoCheckpointLastWALTrimmed           atomic.Int64
 	autoCheckpointLastWALBytes             atomic.Int64
 	autoCheckpointMaxWALBytes              atomic.Int64
-	// Immutable threshold captured by the actually started worker, not a later
+	// Immutable thresholds captured by the actually started worker, not a later
 	// StartAutoCheckpoint notification reconfiguration.
 	autoCheckpointWorkerMaxWALBytes atomic.Int64
+	autoCheckpointWorkerInterval    atomic.Int64
 	commandWALCleanupPending        atomic.Bool
 	commandWALCleanupActive         atomic.Bool
 	commandWALCleanupRequests       atomic.Uint64
@@ -14324,6 +14326,7 @@ func (db *DB) StartAutoCheckpoint(interval time.Duration, maxWALBytes int64, idl
 		return
 	}
 	db.autoCheckpointWorkerMaxWALBytes.Store(maxWALBytes)
+	db.autoCheckpointWorkerInterval.Store(int64(interval))
 	db.wg.Add(1)
 	go db.autoCheckpointLoop(interval, maxWALBytes, idleInterval)
 }
@@ -14887,6 +14890,9 @@ func (db *DB) noteWrite() {
 	now := time.Now().UnixNano()
 	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
 		db.lastForegroundWriteUnixNano.Store(now)
+	}
+	if db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
+		db.autoCheckpointDirtySinceUnixNano.CompareAndSwap(0, now)
 	}
 	if db.foregroundMaintenanceGraceState.Load() != 0 {
 		db.noteForegroundMaintenanceGraceActivity(now)
@@ -20528,6 +20534,7 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	effectiveBytes := db.effectiveWALBytes()
 	if effectiveBytes <= 0 {
+		db.autoCheckpointDirtySinceUnixNano.Store(0)
 		// A prior proof may have been temporarily unavailable even though no new
 		// WAL bytes arrived. The next existing worker event gets one retry; never
 		// spin or schedule a separate task for cleanup debt.
@@ -20535,6 +20542,20 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 		return
 	}
 	reclaimableBytes := db.reclaimableWALBytes()
+
+	// Avoid firing periodic interval checkpoints prematurely on a freshly dirty
+	// WAL right after an idle period (for example, a DB that sat clean for 29.5s
+	// before a new write burst started should not be interrupted 0.5s into the
+	// burst by the 30s ticker).
+	if mode == autoCheckpointModeInterval {
+		if interval := time.Duration(db.autoCheckpointWorkerInterval.Load()); interval > 0 {
+			if dirtySince := db.autoCheckpointDirtySinceUnixNano.Load(); dirtySince > 0 {
+				if age := time.Since(time.Unix(0, dirtySince)); age >= 0 && age < interval {
+					return
+				}
+			}
+		}
+	}
 
 	// Avoid thrashing the checkpoint path when workloads are mostly idle but
 	// produce tiny write bursts.
@@ -20596,6 +20617,12 @@ func (db *DB) maybeAutoCheckpoint(maxWALBytes int64, mode autoCheckpointMode) {
 	}
 	if mode == autoCheckpointModeSize && maxWALBytes > 0 {
 		db.autoCheckpointSizeArmed.CompareAndSwap(false, true)
+	}
+
+	if after <= 0 {
+		db.autoCheckpointDirtySinceUnixNano.Store(0)
+	} else {
+		db.autoCheckpointDirtySinceUnixNano.Store(time.Now().UnixNano())
 	}
 
 	db.autoCheckpointCount.Add(1)
@@ -26703,7 +26730,11 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 		return err
 	}
 	if db.cow != nil {
-		return db.checkpointCOWContext(ctx, automatic)
+		err := db.checkpointCOWContext(ctx, automatic)
+		if err == nil && db.effectiveWALBytes() <= 0 {
+			db.autoCheckpointDirtySinceUnixNano.Store(0)
+		}
+		return err
 	}
 	start := time.Now()
 	defer func() {

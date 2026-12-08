@@ -1342,3 +1342,46 @@ func TestCachingDB_AutoCheckpoint_IdleCooldownNeedsExistingEvent(t *testing.T) {
 		t.Fatal("next existing write event did not retry idle maintenance")
 	}
 }
+
+func TestCachingDB_AutoCheckpoint_IntervalRespectsDirtyAge(t *testing.T) {
+	db, err := Open(t.TempDir(), NewMockBackend(), Options{
+		FlushThreshold:           16 << 20,
+		ValueLogPointerThreshold: 16 << 20,
+		JournalLanes:             1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.testSkipVlogCheckpointKick = true
+
+	// Use a long interval so background ticks do not race with synchronous
+	// policy checks while verifying both premature refusal and aged firing.
+	const interval = 30 * time.Second
+	db.StartAutoCheckpoint(interval, 0, 0)
+
+	// Fresh write stamps autoCheckpointDirtySinceUnixNano; an immediate
+	// interval tick (simulating a DB that sat clean for 29.5s before a burst)
+	// must NOT trigger a premature mid-burst checkpoint.
+	if err := db.Set([]byte("k1"), bytes.Repeat([]byte("a"), 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if db.autoCheckpointDirtySinceUnixNano.Load() == 0 {
+		t.Fatal("expected first write to stamp autoCheckpointDirtySinceUnixNano")
+	}
+	db.maybeAutoCheckpoint(0, autoCheckpointModeInterval)
+	if got := db.autoCheckpointCount.Load(); got != 0 {
+		t.Fatalf("interval checkpoint fired prematurely on freshly dirty WAL: count=%d", got)
+	}
+
+	// Once dirty age reaches the configured interval, the interval tick must
+	// checkpoint and reset/advance autoCheckpointDirtySinceUnixNano.
+	db.autoCheckpointDirtySinceUnixNano.Store(time.Now().Add(-interval - time.Second).UnixNano())
+	db.maybeAutoCheckpoint(0, autoCheckpointModeInterval)
+	if got := db.autoCheckpointCount.Load(); got != 1 {
+		t.Fatalf("expected aged interval checkpoint to run: count=%d", got)
+	}
+	if reason := autoCheckpointMode(db.autoCheckpointLastReason.Load()); reason != autoCheckpointModeInterval {
+		t.Fatalf("unexpected auto checkpoint reason: got=%v want=%v", reason, autoCheckpointModeInterval)
+	}
+}
