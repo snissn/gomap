@@ -548,6 +548,14 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	if err != nil {
 		return collections.IngestFilesResult{}, err
 	}
+	if _, isPart, pErr := lookupPartitionedParent(mgr, spec.Table); pErr != nil {
+		return collections.IngestFilesResult{}, pErr
+	} else if isPart {
+		return collections.IngestFilesResult{}, &SQLStateError{
+			Code:    "0A000",
+			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on partitioned parent table %q", spec.Table),
+		}
+	}
 	if meta := col.Meta(); meta.Options.RowSchema != nil &&
 		(len(meta.Options.RowSchema.CheckConstraints) > 0 || len(meta.Options.RowSchema.ForeignKeys) > 0) {
 		return collections.IngestFilesResult{}, &SQLStateError{

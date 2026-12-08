@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1424,9 +1425,22 @@ func decodeIngestJSONCell(raw []byte, dt jsonparser.ValueType, sc RowColumnDef) 
 		}
 		return RowString(string(raw)), nil
 	case RowColBytes:
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		return RowBytes(cp), nil
+		if dt != jsonparser.String {
+			return RowValue{}, fmt.Errorf("column %q expects base64 JSON string for bytes", sc.Name)
+		}
+		unescaped := raw
+		if bytes.IndexByte(raw, '\\') >= 0 {
+			var err error
+			unescaped, err = jsonparser.Unescape(raw, nil)
+			if err != nil {
+				return RowValue{}, fmt.Errorf("column %q invalid JSON string: %w", sc.Name, err)
+			}
+		}
+		decoded, err := base64.StdEncoding.DecodeString(string(unescaped))
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid base64 bytes: %w", sc.Name, err)
+		}
+		return RowBytes(decoded), nil
 	case RowColJSON:
 		if dt == jsonparser.String {
 			// jsonparser.ObjectEach supplies raw JSON string contents with escapes

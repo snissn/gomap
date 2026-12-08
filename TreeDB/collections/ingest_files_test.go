@@ -364,3 +364,55 @@ func TestIngestFiles_RowColJSONPreservesEscapedStrings(t *testing.T) {
 	checkStringPayload(1, "a\nb")
 	checkStringPayload(2, "quote\"slash\\tab\t")
 }
+
+func TestIngestFiles_RowColBytesDecodesBase64JSON(t *testing.T) {
+	dataDir := t.TempDir()
+	jsonPath := filepath.Join(dataDir, "bytes.ndjson")
+	content := strings.Join([]string{
+		`{"id":1,"payload":"aGk="}`,
+		`{"id":2,"payload":"\/\/8="}`,
+	}, "\n") + "\n"
+	ingestFilesWritePlain(t, jsonPath, content)
+
+	mgr := ingestFilesOpenTestManager(t)
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "payload", Type: RowColBytes},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	col := ingestFilesCreateCollection(t, mgr, "bytes_b64_rows", opts)
+
+	res, err := col.IngestFiles(context.Background(), []string{jsonPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatNDJSON,
+		Workers: 2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+
+	checkBytes := func(id int64, want []byte) {
+		t.Helper()
+		pkBytes, err := EncodeRowPrimaryKeyID(schema.Columns[0], RowInt64(id))
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(%d): %v", id, err)
+		}
+		row, found, err := col.GetRow(pkBytes, nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(%d): found=%v err=%v", id, found, err)
+		}
+		if !bytes.Equal(row[1].Bytes, want) {
+			t.Fatalf("doc %d payload = %x (%q), want %x (%q)", id, row[1].Bytes, string(row[1].Bytes), want, string(want))
+		}
+	}
+	checkBytes(1, []byte("hi"))
+	checkBytes(2, []byte{0xff, 0xff})
+}

@@ -271,3 +271,36 @@ func TestCopyFromFile_RejectsCheckAndForeignKeyConstraints(t *testing.T) {
 		t.Fatalf("fk_tbl count=%d, want 0", fkCount)
 	}
 }
+
+func TestCopyFromFile_RejectsPartitionedParentTable(t *testing.T) {
+	dataDir := t.TempDir()
+	ndPath := filepath.Join(dataDir, "part_rows.ndjson")
+	if err := os.WriteFile(ndPath, []byte(`{"id":1,"bucket":10}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, _ := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	if _, err := db.Exec(`CREATE TABLE part_events (id INT PRIMARY KEY, bucket INT) PARTITION BY RANGE (id)`); err != nil {
+		t.Fatalf("create partitioned parent: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE part_events_p1 PARTITION OF part_events FOR VALUES FROM (0) TO (100)`); err != nil {
+		t.Fatalf("create partition child: %v", err)
+	}
+
+	if _, err := db.Exec(fmt.Sprintf(`COPY part_events FROM '%s' (FORMAT ndjson)`, ndPath)); err == nil {
+		t.Fatal("expected error for COPY FROM file on partitioned parent table, got nil")
+	} else {
+		var stErr *SQLStateError
+		if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+			t.Fatalf("expected SQLSTATE 0A000 for partitioned parent table, got: %v", err)
+		}
+	}
+
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM part_events`).Scan(&cnt); err != nil {
+		t.Fatalf("count part_events: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("part_events count=%d, want 0", cnt)
+	}
+}
