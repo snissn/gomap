@@ -151,6 +151,10 @@ func MapError(err error) *PGError {
 	if errors.As(err, &pgErr) {
 		return pgErr
 	}
+	var stateErr *tdbsql.SQLStateError
+	if errors.As(err, &stateErr) {
+		return &PGError{Code: stateErr.Code, Message: stateErr.Message}
+	}
 	if errors.Is(err, context.Canceled) {
 		return &PGError{Code: SQLStateQueryCanceled, Message: "canceling statement due to user request"}
 	}
@@ -165,6 +169,9 @@ func MapError(err error) *PGError {
 	}
 	if errors.Is(err, tdbsql.ErrNoActiveTransaction) {
 		return &PGError{Code: SQLStateNoActiveSQLTransaction, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrActiveSQLTransaction) {
+		return &PGError{Code: SQLStateActiveSQLTransaction, Message: err.Error()}
 	}
 	if errors.Is(err, collections.ErrSavepointNotFound) || errors.Is(err, tdbsql.ErrSavepointNotFound) {
 		return &PGError{Code: SQLStateInvalidSavepointSpec, Message: err.Error()}

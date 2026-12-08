@@ -334,8 +334,14 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot create index on reserved collection %q", stmt.Table)
 	}
+	if stmt.Concurrently {
+		return nil, fmt.Errorf("%w: CREATE INDEX CONCURRENTLY cannot run inside a transaction block", ErrUnsupportedSQL)
+	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
+		return nil, err
+	}
+	if stmt, err = c.withDefaultIndexNameInTx(stmt, meta); err != nil {
 		return nil, err
 	}
 	newMeta, alreadyExists, err := stageCreateIndexOnMeta(meta, stmt)
@@ -428,6 +434,9 @@ func (c *sqlConn) execDropIndexInTx(ctx context.Context, stmt *DropIndexStmt) (d
 	}
 	if stmt == nil {
 		return nil, fmt.Errorf("%w: nil DROP INDEX statement", ErrSyntax)
+	}
+	if stmt.Table == "" || len(stmt.ExtraNames) > 0 {
+		return c.execDropIndexByNameInTx(ctx, stmt)
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot drop index on reserved collection %q", stmt.Table)
