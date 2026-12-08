@@ -285,19 +285,24 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("CTE GROUP BY array col = %q, want %q", got, `{updated,"a,b"}`)
 	}
 
-	// CHECK constraint sees decoded native KindArray for array_length(a).
-	arrayColsExec(t, db, `CREATE TABLE arr_check (id INT PRIMARY KEY, a INT[], CHECK (array_length(a) = 2)) ENGINE = row`)
-	arrayColsExec(t, db, `INSERT INTO arr_check (id, a) VALUES (1, '{10,20}')`)
-	if _, err := db.ExecContext(ctx, `INSERT INTO arr_check (id, a) VALUES (2, '{10,20,30}')`); err == nil {
-		t.Fatalf("expected CHECK constraint failure for 3-element array")
-	}
+	t.Run("check_and_on_conflict", func(t *testing.T) {
+		txDB, _, txCleanup := arrayColsOpenNativeTxDB(t)
+		defer txCleanup()
 
-	// ON CONFLICT DO UPDATE must validate array target even when copying from a JSON column.
-	arrayColsExec(t, db, `CREATE TABLE arr_upsert (id INT PRIMARY KEY, a INT[], j JSON) ENGINE = row`)
-	arrayColsExec(t, db, `INSERT INTO arr_upsert (id, a, j) VALUES (1, '{1,2}', '{"not":"an array"}')`)
-	if _, err := db.ExecContext(ctx, `INSERT INTO arr_upsert (id, a, j) VALUES (1, '{3,4}', '{"not":"an array"}') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.j`); err == nil {
-		t.Fatalf("expected error assigning JSON object EXCLUDED.j to INT[] column in ON CONFLICT DO UPDATE")
-	}
+		// CHECK constraint sees decoded native KindArray for array_length(a).
+		arrayColsExec(t, txDB, `CREATE TABLE arr_check (id INT PRIMARY KEY, a INT[], CHECK (array_length(a) = 2)) ENGINE = row`)
+		arrayColsExec(t, txDB, `INSERT INTO arr_check (id, a) VALUES (1, '{10,20}')`)
+		if _, err := txDB.ExecContext(ctx, `INSERT INTO arr_check (id, a) VALUES (2, '{10,20,30}')`); err == nil {
+			t.Fatalf("expected CHECK constraint failure for 3-element array")
+		}
+
+		// ON CONFLICT DO UPDATE must validate array target even when copying from a JSON column.
+		arrayColsExec(t, txDB, `CREATE TABLE arr_upsert (id INT PRIMARY KEY, a INT[], j JSON) ENGINE = row`)
+		arrayColsExec(t, txDB, `INSERT INTO arr_upsert (id, a, j) VALUES (1, '{1,2}', '{"not":"an array"}')`)
+		if _, err := txDB.ExecContext(ctx, `INSERT INTO arr_upsert (id, a, j) VALUES (1, '{3,4}', '{"not":"an array"}') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.j`); err == nil {
+			t.Fatalf("expected error assigning JSON object EXCLUDED.j to INT[] column in ON CONFLICT DO UPDATE")
+		}
+	})
 }
 
 func TestArrayColsAlterTableAddColumnAndTx(t *testing.T) {
