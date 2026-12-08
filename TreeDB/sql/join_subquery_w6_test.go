@@ -85,37 +85,37 @@ func TestJoinSubqueryW6_JoinKindsAndValues(t *testing.T) {
 		{
 			name:     "inner_select",
 			q:        `SELECT a.id, a.name, s.val FROM js_a AS a INNER JOIN (SELECT id, val FROM js_b WHERE val >= 10) AS s ON a.id = s.id ORDER BY a.id`,
-			wantCols: []string{"id", "name", "val"},
+			wantCols: []string{"a.id", "a.name", "s.val"},
 			wantRows: [][]string{{"1", "a1", "10"}, {"2", "a2", "20"}},
 		},
 		{
 			name:     "bare_join_bare_alias_reversed_on",
 			q:        `SELECT a.id, s.val FROM js_a a JOIN (SELECT id, val FROM js_b) s ON s.id = a.id ORDER BY a.id`,
-			wantCols: []string{"id", "val"},
+			wantCols: []string{"a.id", "s.val"},
 			wantRows: [][]string{{"1", "10"}, {"2", "20"}},
 		},
 		{
 			name:     "left_outer_select",
 			q:        `SELECT a.id, s.val FROM js_a a LEFT OUTER JOIN (SELECT id, val FROM js_b) AS s ON a.id = s.id ORDER BY a.id`,
-			wantCols: []string{"id", "val"},
+			wantCols: []string{"a.id", "s.val"},
 			wantRows: [][]string{{"1", "10"}, {"2", "20"}, {"3", "<NULL>"}},
 		},
 		{
 			name:     "left_empty_subquery",
 			q:        `SELECT a.id, s.val FROM js_a a LEFT JOIN (SELECT id, val FROM js_b WHERE id = 999) AS s ON a.id = s.id ORDER BY a.id`,
-			wantCols: []string{"id", "val"},
+			wantCols: []string{"a.id", "s.val"},
 			wantRows: [][]string{{"1", "<NULL>"}, {"2", "<NULL>"}, {"3", "<NULL>"}},
 		},
 		{
 			name:     "right_select",
 			q:        `SELECT a.name, s.id, s.val FROM js_a a RIGHT JOIN (SELECT id, val FROM js_b) AS s ON a.id = s.id ORDER BY s.id`,
-			wantCols: []string{"name", "id", "val"},
+			wantCols: []string{"a.name", "s.id", "s.val"},
 			wantRows: [][]string{{"a1", "1", "10"}, {"a2", "2", "20"}, {"<NULL>", "4", "40"}},
 		},
 		{
 			name:     "full_outer_select",
 			q:        `SELECT a.id, s.id, s.val FROM js_a a FULL OUTER JOIN (SELECT id, val FROM js_b) AS s ON a.id = s.id ORDER BY COALESCE(a.id, s.id)`,
-			wantCols: []string{"id", "id", "val"},
+			wantCols: []string{"a.id", "s.id", "s.val"},
 			wantRows: [][]string{
 				{"1", "1", "10"},
 				{"2", "2", "20"},
@@ -126,25 +126,25 @@ func TestJoinSubqueryW6_JoinKindsAndValues(t *testing.T) {
 		{
 			name:     "cross_select",
 			q:        `SELECT a.id, s.k FROM js_a a CROSS JOIN (SELECT 100 AS k) AS s WHERE a.id <= 2 ORDER BY a.id`,
-			wantCols: []string{"id", "k"},
+			wantCols: []string{"a.id", "s.k"},
 			wantRows: [][]string{{"1", "100"}, {"2", "100"}},
 		},
 		{
 			name:     "inner_values_with_col_aliases",
 			q:        `SELECT a.id, v.label FROM js_a a JOIN (VALUES (1, 'one'), (4, 'four')) AS v(id, label) ON a.id = v.id ORDER BY a.id`,
-			wantCols: []string{"id", "label"},
+			wantCols: []string{"a.id", "v.label"},
 			wantRows: [][]string{{"1", "one"}},
 		},
 		{
 			name:     "left_values_bare_alias",
 			q:        `SELECT a.id, v.label FROM js_a a LEFT JOIN (VALUES (1, 'one'), (4, 'four')) v(id, label) ON a.id = v.id ORDER BY a.id`,
-			wantCols: []string{"id", "label"},
+			wantCols: []string{"a.id", "v.label"},
 			wantRows: [][]string{{"1", "one"}, {"2", "<NULL>"}, {"3", "<NULL>"}},
 		},
 		{
 			name:     "full_values_null_key",
 			q:        `SELECT a.id, v.id, v.label FROM js_a a FULL JOIN (VALUES (1, 'one'), (NULL, 'nil')) AS v(id, label) ON a.id = v.id ORDER BY a.id NULLS LAST, v.label`,
-			wantCols: []string{"id", "id", "label"},
+			wantCols: []string{"a.id", "v.id", "v.label"},
 			wantRows: [][]string{
 				{"1", "1", "one"},
 				{"2", "<NULL>", "<NULL>"},
@@ -155,13 +155,13 @@ func TestJoinSubqueryW6_JoinKindsAndValues(t *testing.T) {
 		{
 			name:     "values_partial_col_aliases",
 			q:        `SELECT a.id, v.k, v.column2 FROM js_a a JOIN (VALUES (2, 'two')) AS v(k) ON a.id = v.k`,
-			wantCols: []string{"id", "k", "column2"},
+			wantCols: []string{"a.id", "v.k", "v.column2"},
 			wantRows: [][]string{{"2", "2", "two"}},
 		},
 		{
 			name:     "select_col_aliases",
 			q:        `SELECT a.id, s.k, s.v FROM js_a a JOIN (SELECT id, val FROM js_b) AS s(k, v) ON a.id = s.k ORDER BY a.id`,
-			wantCols: []string{"id", "k", "v"},
+			wantCols: []string{"a.id", "s.k", "s.v"},
 			wantRows: [][]string{{"1", "1", "10"}, {"2", "2", "20"}},
 		},
 		{
@@ -173,7 +173,7 @@ func TestJoinSubqueryW6_JoinKindsAndValues(t *testing.T) {
 		{
 			name:     "qualified_star_values",
 			q:        `SELECT a.id, s.* FROM js_a a JOIN (VALUES (1, 'p'), (2, 'q')) AS s(k, lbl) ON a.id = s.k ORDER BY a.id`,
-			wantCols: []string{"id", "k", "lbl"},
+			wantCols: []string{"a.id", "k", "lbl"},
 			wantRows: [][]string{{"1", "1", "p"}, {"2", "2", "q"}},
 		},
 		{
@@ -185,38 +185,38 @@ func TestJoinSubqueryW6_JoinKindsAndValues(t *testing.T) {
 		{
 			name:     "chained_subquery_joins",
 			q:        `SELECT a.id, s1.val, s2.lbl FROM js_a a JOIN (SELECT id, val FROM js_b) AS s1 ON a.id = s1.id LEFT JOIN (VALUES (1, 'hit')) AS s2(id, lbl) ON s1.id = s2.id ORDER BY a.id`,
-			wantCols: []string{"id", "val", "lbl"},
+			wantCols: []string{"a.id", "s1.val", "s2.lbl"},
 			wantRows: [][]string{{"1", "10", "hit"}, {"2", "20", "<NULL>"}},
 		},
 		{
 			name:     "nested_subquery_join",
 			q:        `SELECT a.id, outer_s.lbl FROM js_a a JOIN (SELECT b.id, inner_s.lbl FROM js_b b JOIN (VALUES (2, 'nested')) AS inner_s(id, lbl) ON b.id = inner_s.id) AS outer_s ON a.id = outer_s.id`,
-			wantCols: []string{"id", "lbl"},
+			wantCols: []string{"a.id", "outer_s.lbl"},
 			wantRows: [][]string{{"2", "nested"}},
 		},
 		{
 			name:     "general_on_expr",
 			q:        `SELECT a.id, s.val FROM js_a a LEFT JOIN (SELECT id, val FROM js_b) AS s ON a.id = s.id AND s.val > 15 ORDER BY a.id`,
-			wantCols: []string{"id", "val"},
+			wantCols: []string{"a.id", "s.val"},
 			wantRows: [][]string{{"1", "<NULL>"}, {"2", "20"}, {"3", "<NULL>"}},
 		},
 		{
 			name:     "cte_and_aggregate_subquery",
 			q:        `WITH base AS (SELECT id, val FROM js_b) SELECT a.id, s.total FROM js_a a JOIN (SELECT id, SUM(val) AS total FROM base GROUP BY id) AS s ON a.id = s.id ORDER BY a.id`,
-			wantCols: []string{"id", "total"},
+			wantCols: []string{"a.id", "s.total"},
 			wantRows: [][]string{{"1", "10"}, {"2", "20"}},
 		},
 		{
 			name:     "parameterized_join_subquery",
 			q:        `SELECT a.id, s.val FROM js_a a JOIN (SELECT id, val FROM js_b WHERE val >= $1) AS s ON a.id = s.id WHERE a.id <= $2 ORDER BY a.id`,
 			args:     []any{15, 3},
-			wantCols: []string{"id", "val"},
+			wantCols: []string{"a.id", "s.val"},
 			wantRows: [][]string{{"2", "20"}},
 		},
 		{
 			name:     "non_correlated_lateral_join_subquery",
 			q:        `SELECT a.id, s.val FROM js_a a JOIN LATERAL (SELECT id, val FROM js_b) AS s ON a.id = s.id ORDER BY a.id`,
-			wantCols: []string{"id", "val"},
+			wantCols: []string{"a.id", "s.val"},
 			wantRows: [][]string{{"1", "10"}, {"2", "20"}},
 		},
 	}
