@@ -2883,6 +2883,8 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "DROP TABLE", false
 	case *tdbsql.CreateIndexStmt:
 		return false, "CREATE INDEX", false
+	case *tdbsql.CommentStmt:
+		return false, "COMMENT", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
