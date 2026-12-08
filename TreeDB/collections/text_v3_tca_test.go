@@ -2,14 +2,17 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type countingReaderAt struct {
@@ -863,5 +866,482 @@ func BenchmarkTextV3ReadAndScanPostings(b *testing.B) {
 		if sum == 0 {
 			b.Fatal("unexpected zero sum")
 		}
+	}
+}
+
+type delayedReaderAt struct {
+	ra          io.ReaderAt
+	delay       time.Duration
+	reads       atomic.Int64
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+}
+
+func (d *delayedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	d.reads.Add(1)
+	cur := d.inFlight.Add(1)
+	for {
+		prev := d.maxInFlight.Load()
+		if cur <= prev || d.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	time.Sleep(d.delay)
+	defer d.inFlight.Add(-1)
+	return d.ra.ReadAt(p, off)
+}
+
+func TestTextV3ZSTDRoundTripAndSizeReduction(t *testing.T) {
+	build := func(opts TextV3WriterOptions) []byte {
+		w := NewTextV3Writer(opts)
+		for docID := uint32(0); docID < 1200; docID++ {
+			line := fmt.Sprintf(
+				"service_alpha_%03d endpoint_v1_%03d error timeout connection reset retry payload_%04d common_a common_b common_c",
+				docID%300,
+				docID%400,
+				docID%600,
+			)
+			if err := w.AddDocument(docID, line); err != nil {
+				t.Fatalf("AddDocument(%d): %v", docID, err)
+			}
+		}
+		return buildTextV3Bytes(t, w)
+	}
+
+	rawBytes := build(TextV3WriterOptions{
+		Analyzer:       TextAnalyzerSplitByNonAlpha,
+		StorePositions: true,
+	})
+	zstdBytes := build(TextV3WriterOptions{
+		Analyzer:          TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		CompressPositions: true,
+	})
+
+	rRaw, err := OpenTextV3Reader(bytes.NewReader(rawBytes), int64(len(rawBytes)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(raw): %v", err)
+	}
+	rZ, err := OpenTextV3Reader(bytes.NewReader(zstdBytes), int64(len(zstdBytes)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(zstd): %v", err)
+	}
+
+	if rZ.lexBlockSize != textV3LexiconBlockSizeZSTD {
+		t.Fatalf("zstd lexBlockSize=%d want %d", rZ.lexBlockSize, textV3LexiconBlockSizeZSTD)
+	}
+	if rZ.lexiconLen >= rRaw.lexiconLen {
+		t.Fatalf("expected ZSTD lexicon reduction: zstd=%d raw=%d", rZ.lexiconLen, rRaw.lexiconLen)
+	}
+	if rZ.positionsLen >= rRaw.positionsLen {
+		t.Fatalf("expected ZSTD positions reduction: zstd=%d raw=%d", rZ.positionsLen, rRaw.positionsLen)
+	}
+	if len(zstdBytes) >= len(rawBytes) {
+		t.Fatalf("expected overall ZSTD size reduction: zstd=%d raw=%d", len(zstdBytes), len(rawBytes))
+	}
+
+	// Verify exact lexicon parity via ScanLexiconAll and ScanLexiconPrefix.
+	var rawTerms, zstdTerms []TextV3TermInfo
+	if err := rRaw.ScanLexiconAll(func(ti TextV3TermInfo) (bool, error) {
+		rawTerms = append(rawTerms, ti)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("raw ScanLexiconAll: %v", err)
+	}
+	if err := rZ.ScanLexiconAll(func(ti TextV3TermInfo) (bool, error) {
+		zstdTerms = append(zstdTerms, ti)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("zstd ScanLexiconAll: %v", err)
+	}
+	if len(rawTerms) != len(zstdTerms) {
+		t.Fatalf("term count mismatch: zstd=%d raw=%d", len(zstdTerms), len(rawTerms))
+	}
+	for i := range rawTerms {
+		if rawTerms[i].Term != zstdTerms[i].Term || rawTerms[i].DocFreq != zstdTerms[i].DocFreq {
+			t.Fatalf("term[%d] mismatch: zstd=%+v raw=%+v", i, zstdTerms[i], rawTerms[i])
+		}
+	}
+
+	// Verify postings + positions exact parity across both large (zstd-compressed)
+	// and small (raw codec=0) position payloads.
+	sampleTerms := []string{"common", "error", "timeout", "service", "payload", "007", "0001", "nonexistentterm"}
+	infosRaw, foundRaw, err := rRaw.LookupTermsBatch(sampleTerms)
+	if err != nil {
+		t.Fatalf("rRaw.LookupTermsBatch: %v", err)
+	}
+	infosZ, foundZ, err := rZ.LookupTermsBatch(sampleTerms)
+	if err != nil {
+		t.Fatalf("rZ.LookupTermsBatch: %v", err)
+	}
+	if !slices.Equal(foundRaw, foundZ) {
+		t.Fatalf("LookupTermsBatch found mismatch: zstd=%v raw=%v", foundZ, foundRaw)
+	}
+
+	var validRaw, validZ []TextV3TermInfo
+	for i := range sampleTerms {
+		if !foundRaw[i] {
+			continue
+		}
+		validRaw = append(validRaw, infosRaw[i])
+		validZ = append(validZ, infosZ[i])
+	}
+	pRaw, err := rRaw.ReadPostingsBatch(validRaw)
+	if err != nil {
+		t.Fatalf("rRaw.ReadPostingsBatch: %v", err)
+	}
+	pZ, err := rZ.ReadPostingsBatch(validZ)
+	if err != nil {
+		t.Fatalf("rZ.ReadPostingsBatch: %v", err)
+	}
+	posRaw, err := rRaw.ReadPositionsBatch(validRaw)
+	if err != nil {
+		t.Fatalf("rRaw.ReadPositionsBatch: %v", err)
+	}
+	posZ, err := rZ.ReadPositionsBatch(validZ)
+	if err != nil {
+		t.Fatalf("rZ.ReadPositionsBatch: %v", err)
+	}
+	for i := range validRaw {
+		for docIdx := 0; ; docIdx++ {
+			d1, ok1 := pRaw[i].Next()
+			d2, ok2 := pZ[i].Next()
+			if ok1 != ok2 || d1 != d2 {
+				t.Fatalf("term %q posting[%d]: zstd=(%d,%v) raw=(%d,%v)", validRaw[i].Term, docIdx, d2, ok2, d1, ok1)
+			}
+			if !ok1 {
+				break
+			}
+			l1, err1 := posRaw[i].SeekDoc(docIdx)
+			l2, err2 := posZ[i].SeekDoc(docIdx)
+			if err1 != nil || err2 != nil || !slices.Equal(l1, l2) {
+				t.Fatalf("term %q pos[%d]: zstd=(%v,%v) raw=(%v,%v)", validRaw[i].Term, docIdx, l2, err2, l1, err1)
+			}
+		}
+	}
+
+	// Verify custom LexiconBlockTerms and invalid LexiconBlockTerms validation.
+	customBytes := build(TextV3WriterOptions{
+		Analyzer:          TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		LexiconBlockTerms: 128,
+	})
+	rCustom, err := OpenTextV3Reader(bytes.NewReader(customBytes), int64(len(customBytes)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(custom): %v", err)
+	}
+	if rCustom.lexBlockSize != 128 {
+		t.Fatalf("custom lexBlockSize=%d want 128", rCustom.lexBlockSize)
+	}
+	wBad := NewTextV3Writer(TextV3WriterOptions{LexiconBlockTerms: 70000})
+	if _, err := wBad.WriteTo(&bytes.Buffer{}); err == nil {
+		t.Fatal("expected error for LexiconBlockTerms > 65535")
+	}
+
+	// Concurrent reads on ZSTD reader under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 15; iter++ {
+				in, fn, err := rZ.LookupTermsBatch([]string{"common", "error", "timeout", "connection"})
+				if err != nil {
+					t.Errorf("LookupTermsBatch: %v", err)
+					return
+				}
+				for _, ok := range fn {
+					if !ok {
+						t.Errorf("expected all terms found")
+						return
+					}
+				}
+				if _, err := rZ.ReadPostingsBatch(in); err != nil {
+					t.Errorf("ReadPostingsBatch: %v", err)
+					return
+				}
+				if _, err := rZ.ReadPositionsBatch(in); err != nil {
+					t.Errorf("ReadPositionsBatch: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestTextV3ZSTDCorruptFailClosed(t *testing.T) {
+	w := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:          TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		CompressPositions: true,
+	})
+	for docID := uint32(0); docID < 300; docID++ {
+		if err := w.AddDocument(docID, fmt.Sprintf("alpha beta gamma_%03d delta epsilon", docID%40)); err != nil {
+			t.Fatalf("AddDocument: %v", err)
+		}
+	}
+	valid := buildTextV3Bytes(t, w)
+	rValid, err := OpenTextV3Reader(bytes.NewReader(valid), int64(len(valid)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+	alphaInfo, ok, err := rValid.LookupTerm("alpha")
+	if err != nil || !ok {
+		t.Fatalf("LookupTerm(alpha): ok=%v err=%v", ok, err)
+	}
+	if valid[alphaInfo.PositionsOff] != textV3PosCodecZSTD {
+		t.Fatalf("expected alpha positions to use ZSTD codec tag, got %d", valid[alphaInfo.PositionsOff])
+	}
+
+	// 1. Corrupt ZSTD lexicon block -> LookupTerm & ScanLexiconAll fail closed.
+	corruptLex := append([]byte(nil), valid...)
+	corruptLex[rValid.lexiconOff+2] ^= 0xFF
+	rCorruptLex, err := OpenTextV3Reader(bytes.NewReader(corruptLex), int64(len(corruptLex)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(corruptLex): %v", err)
+	}
+	if _, _, err := rCorruptLex.LookupTerm("alpha"); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("LookupTerm on corrupt ZSTD lexicon err=%v want ErrTextV3Corrupt", err)
+	}
+	if err := rCorruptLex.ScanLexiconAll(func(TextV3TermInfo) (bool, error) { return true, nil }); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("ScanLexiconAll on corrupt ZSTD lexicon err=%v want ErrTextV3Corrupt", err)
+	}
+
+	// 2. Corrupt ZSTD positions payload -> ReadPositions & ReadPositionsBatch fail closed.
+	corruptPos := append([]byte(nil), valid...)
+	corruptPos[alphaInfo.PositionsOff+3] ^= 0xFF
+	rCorruptPos, err := OpenTextV3Reader(bytes.NewReader(corruptPos), int64(len(corruptPos)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(corruptPos): %v", err)
+	}
+	if _, err := rCorruptPos.ReadPositions(alphaInfo); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("ReadPositions on corrupt ZSTD positions err=%v want ErrTextV3Corrupt", err)
+	}
+	if _, err := rCorruptPos.ReadPositionsBatch([]TextV3TermInfo{alphaInfo}); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("ReadPositionsBatch on corrupt ZSTD positions err=%v want ErrTextV3Corrupt", err)
+	}
+
+	// 3. Unknown positions codec tag -> ReadPositions fails closed.
+	badCodec := append([]byte(nil), valid...)
+	badCodec[alphaInfo.PositionsOff] = 9
+	rBadCodec, err := OpenTextV3Reader(bytes.NewReader(badCodec), int64(len(badCodec)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(badCodec): %v", err)
+	}
+	if _, err := rBadCodec.ReadPositions(alphaInfo); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("ReadPositions on unknown codec tag err=%v want ErrTextV3Corrupt", err)
+	}
+
+	// 4. textV3FlagZSTDPositions without textV3FlagHasPositions -> OpenTextV3Reader fails closed.
+	wNoPos := NewTextV3Writer(TextV3WriterOptions{Analyzer: TextAnalyzerSplitByNonAlpha})
+	if err := wNoPos.AddDocument(0, "hello world"); err != nil {
+		t.Fatalf("AddDocument: %v", err)
+	}
+	noPosBytes := buildTextV3Bytes(t, wNoPos)
+	// Patch flags in both header and footer and recompute footer + trailer CRCs.
+	trailerOff := len(noPosBytes) - textV3TrailerSize
+	footerOff := int(binary.LittleEndian.Uint64(noPosBytes[trailerOff : trailerOff+8]))
+	footerLen := int(binary.LittleEndian.Uint32(noPosBytes[trailerOff+8 : trailerOff+12]))
+	binary.LittleEndian.PutUint32(noPosBytes[8:12], textV3FlagZSTDPositions)
+	binary.LittleEndian.PutUint32(noPosBytes[footerOff+4:footerOff+8], textV3FlagZSTDPositions)
+	fCRC := crc32.Checksum(noPosBytes[footerOff:footerOff+footerLen], textV3CRC32)
+	binary.LittleEndian.PutUint32(noPosBytes[trailerOff+12:trailerOff+16], fCRC)
+	var crcIn [20]byte
+	copy(crcIn[0:16], noPosBytes[trailerOff:trailerOff+16])
+	copy(crcIn[16:20], noPosBytes[trailerOff+20:trailerOff+24])
+	tCRC := crc32.Checksum(crcIn[:], textV3CRC32)
+	binary.LittleEndian.PutUint32(noPosBytes[trailerOff+16:trailerOff+20], tCRC)
+	if _, err := OpenTextV3Reader(bytes.NewReader(noPosBytes), int64(len(noPosBytes))); !errors.Is(err, ErrTextV3Corrupt) {
+		t.Fatalf("OpenTextV3Reader(zstdPositions without hasPositions) err=%v want ErrTextV3Corrupt", err)
+	}
+}
+
+func TestTextV3PositionsZSTDMaxDecodeCapFallback(t *testing.T) {
+	// Highly compressible payload >= 128 bytes.
+	raw := bytes.Repeat([]byte("abcd0123"), 64) // 512 bytes
+
+	// When len(raw) <= maxDecodeBytes, codec tag must be ZSTD (1).
+	enc, comp, err := textV3EncodePositionsPayload(nil, nil, raw, len(raw))
+	if err != nil {
+		t.Fatalf("textV3EncodePositionsPayload(<=cap): %v", err)
+	}
+	if len(enc) < 2 || enc[0] != textV3PosCodecZSTD {
+		t.Fatalf("expected ZSTD codec tag (%d) for len=%d <= cap, got tag=%d", textV3PosCodecZSTD, len(raw), enc[0])
+	}
+	dec, err := textV3ZSTDDecompress(nil, enc[1:])
+	if err != nil || !bytes.Equal(dec, raw) {
+		t.Fatalf("decompress mismatch: err=%v equal=%v", err, bytes.Equal(dec, raw))
+	}
+
+	// When len(raw) > maxDecodeBytes, must fall back to raw codec tag (0)
+	// so the reader's WithDecoderMaxMemory cap never rejects a valid asset.
+	encFallback, _, err := textV3EncodePositionsPayload(nil, comp, raw, len(raw)-1)
+	if err != nil {
+		t.Fatalf("textV3EncodePositionsPayload(>cap): %v", err)
+	}
+	if len(encFallback) != 1+len(raw) || encFallback[0] != textV3PosCodecRaw {
+		t.Fatalf("expected raw codec tag (%d) and len %d for len=%d > cap, got tag=%d len=%d",
+			textV3PosCodecRaw, 1+len(raw), len(raw), encFallback[0], len(encFallback))
+	}
+	if !bytes.Equal(encFallback[1:], raw) {
+		t.Fatal("raw fallback payload bytes mismatch")
+	}
+}
+
+func TestTextV3ParallelBatchReadsLatencyAndRace(t *testing.T) {
+	// Build an index with 6 target terms separated by >96 KiB of filler postings,
+	// positions, and lexicon blocks so batch reads cannot coalesce into a single
+	// ReadAt and must issue parallel disjoint ReadAt calls.
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("zstd=%v", compress), func(t *testing.T) {
+			w := NewTextV3Writer(TextV3WriterOptions{
+				Analyzer:          TextAnalyzerSplitByNonAlpha,
+				StorePositions:    true,
+				CompressLexicon:   compress,
+				CompressPositions: compress,
+				LexiconBlockTerms: 16,
+			})
+			targetTerms := []string{"aa_target", "ee_target", "ii_target", "mm_target", "qq_target", "uu_target"}
+			// Add enough unique high-entropy filler terms between targets so that
+			// even under ZSTD compression, the gap between adjacent target lexicon
+			// blocks, postings ranges, and positions ranges exceeds 64 KiB.
+			const numDocs = 2000
+			for docID := uint32(0); docID < numDocs; docID++ {
+				toks := make([]TextToken, 0, 24)
+				pos := 0
+				for _, tgt := range targetTerms {
+					if docID%4 == 0 {
+						toks = append(toks, TextToken{Term: tgt, Position: pos})
+						pos++
+					}
+				}
+				for b, prefix := range []string{"bb", "ff", "jj", "nn", "rr"} {
+					for k := 0; k < 4; k++ {
+						h := uint64(docID*4+uint32(k))*0x9e3779b97f4a7c15 ^ uint64(b+1)*0xbf58476d1ce4e5b9
+						term := fmt.Sprintf("%s_%016x_%06d", prefix, h, docID*4+uint32(k))
+						toks = append(toks, TextToken{Term: term, Position: pos})
+						pos++
+					}
+				}
+				if err := w.AddTokens(docID, toks); err != nil {
+					t.Fatalf("AddTokens(%d): %v", docID, err)
+				}
+			}
+			data := buildTextV3Bytes(t, w)
+
+			const perReadDelay = 10 * time.Millisecond
+			dra := &delayedReaderAt{
+				ra:    bytes.NewReader(data),
+				delay: perReadDelay,
+			}
+			r, err := OpenTextV3Reader(dra, int64(len(data)))
+			if err != nil {
+				t.Fatalf("OpenTextV3Reader: %v", err)
+			}
+			// Ensure lexicon is uncached so LookupTermsBatch exercises parallel ReadAt.
+			if r.cachedLexicon != nil {
+				t.Fatalf("expected uncached lexicon for >64KiB asset (lexiconLen=%d)", r.lexiconLen)
+			}
+
+			// 1. Parallel LookupTermsBatch
+			dra.reads.Store(0)
+			dra.maxInFlight.Store(0)
+			start := time.Now()
+			infos, found, err := r.LookupTermsBatch(targetTerms)
+			lexElapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("LookupTermsBatch: %v", err)
+			}
+			for i, ok := range found {
+				if !ok {
+					t.Fatalf("term %q not found", targetTerms[i])
+				}
+			}
+			if dra.reads.Load() < 2 {
+				t.Fatalf("expected >=2 disjoint lexicon ReadAt calls, got %d", dra.reads.Load())
+			}
+			if dra.maxInFlight.Load() < 2 {
+				t.Fatalf("expected parallel lexicon ReadAt (maxInFlight >= 2), got %d", dra.maxInFlight.Load())
+			}
+			t.Logf("zstd=%v LookupTermsBatch: reads=%d maxInFlight=%d elapsed=%v", compress, dra.reads.Load(), dra.maxInFlight.Load(), lexElapsed)
+
+			// 2. Parallel ReadPostingsBatch
+			dra.reads.Store(0)
+			dra.maxInFlight.Store(0)
+			start = time.Now()
+			pits, err := r.ReadPostingsBatch(infos)
+			postElapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("ReadPostingsBatch: %v", err)
+			}
+			if dra.reads.Load() < 2 {
+				t.Fatalf("expected >=2 disjoint postings ReadAt calls, got %d", dra.reads.Load())
+			}
+			if dra.maxInFlight.Load() < 2 {
+				t.Fatalf("expected parallel postings ReadAt (maxInFlight >= 2), got %d", dra.maxInFlight.Load())
+			}
+			for i, pit := range pits {
+				if pit.DocCount() != numDocs/4 {
+					t.Fatalf("term %q docCount=%d want %d", targetTerms[i], pit.DocCount(), numDocs/4)
+				}
+			}
+			t.Logf("zstd=%v ReadPostingsBatch: reads=%d maxInFlight=%d elapsed=%v", compress, dra.reads.Load(), dra.maxInFlight.Load(), postElapsed)
+
+			// 3. Parallel ReadPositionsBatch
+			dra.reads.Store(0)
+			dra.maxInFlight.Store(0)
+			start = time.Now()
+			posIters, err := r.ReadPositionsBatch(infos)
+			posElapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("ReadPositionsBatch: %v", err)
+			}
+			if dra.reads.Load() < 2 {
+				t.Fatalf("expected >=2 disjoint positions ReadAt calls, got %d", dra.reads.Load())
+			}
+			if dra.maxInFlight.Load() < 2 {
+				t.Fatalf("expected parallel positions ReadAt (maxInFlight >= 2), got %d", dra.maxInFlight.Load())
+			}
+			for i, posIt := range posIters {
+				p, err := posIt.SeekDoc(0)
+				if err != nil || len(p) != 1 || p[0] != uint32(i) {
+					t.Fatalf("term %q pos[0]=%v err=%v want [%d]", targetTerms[i], p, err, i)
+				}
+			}
+			t.Logf("zstd=%v ReadPositionsBatch: reads=%d maxInFlight=%d elapsed=%v", compress, dra.reads.Load(), dra.maxInFlight.Load(), posElapsed)
+
+			// 4. Concurrent callers under -race (with fast reader).
+			rFast, err := OpenTextV3Reader(bytes.NewReader(data), int64(len(data)))
+			if err != nil {
+				t.Fatalf("OpenTextV3Reader(fast): %v", err)
+			}
+			var wg sync.WaitGroup
+			for g := 0; g < 6; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for iter := 0; iter < 10; iter++ {
+						in, _, err := rFast.LookupTermsBatch(targetTerms)
+						if err != nil {
+							t.Errorf("LookupTermsBatch: %v", err)
+							return
+						}
+						if _, err := rFast.ReadPostingsBatch(in); err != nil {
+							t.Errorf("ReadPostingsBatch: %v", err)
+							return
+						}
+						if _, err := rFast.ReadPositionsBatch(in); err != nil {
+							t.Errorf("ReadPositionsBatch: %v", err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		})
 	}
 }

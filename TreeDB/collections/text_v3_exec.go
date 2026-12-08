@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const (
@@ -773,7 +774,84 @@ type textV3Plan struct {
 	exclude  *textV3Plan
 }
 
+type textV3CachedTerm struct {
+	info  TextV3TermInfo
+	found bool
+}
+
+func collectExactPlanTerms(expr TextV3Expr, hasPositions bool, out *[]string) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case textV3TermExpr:
+		if e.term != "" {
+			*out = append(*out, e.term)
+		}
+	case textV3PhraseExpr:
+		if e.slop < 0 || len(e.terms) == 0 {
+			return
+		}
+		if len(e.terms) > 1 && !hasPositions {
+			return
+		}
+		for _, t := range e.terms {
+			if t == "" {
+				return
+			}
+		}
+		*out = append(*out, e.terms...)
+	case textV3AndExpr:
+		for _, ch := range e.children {
+			collectExactPlanTerms(ch, hasPositions, out)
+		}
+	case textV3OrExpr:
+		for _, ch := range e.children {
+			collectExactPlanTerms(ch, hasPositions, out)
+		}
+	case textV3MinMatchExpr:
+		if e.minMatch <= 0 || e.minMatch > len(e.children) {
+			return
+		}
+		for _, ch := range e.children {
+			collectExactPlanTerms(ch, hasPositions, out)
+		}
+	case textV3NotExpr:
+		collectExactPlanTerms(e.include, hasPositions, out)
+		collectExactPlanTerms(e.exclude, hasPositions, out)
+	}
+}
+
 func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
+	if expr == nil {
+		return &textV3Plan{kind: textV3PlanEmpty}, nil
+	}
+	var cache map[string]textV3CachedTerm
+	var terms []string
+	collectExactPlanTerms(expr, r.HasPositions(), &terms)
+	if len(terms) >= 2 {
+		infos, found, err := r.LookupTermsBatch(terms)
+		if err != nil {
+			return nil, err
+		}
+		cache = make(map[string]textV3CachedTerm, len(terms))
+		for i, t := range terms {
+			cache[t] = textV3CachedTerm{info: infos[i], found: found[i]}
+		}
+	}
+	return r.planExprWithCache(expr, cache)
+}
+
+func (r *TextV3Reader) lookupTermCached(term string, cache map[string]textV3CachedTerm) (TextV3TermInfo, bool, error) {
+	if cache != nil {
+		if c, ok := cache[term]; ok {
+			return c.info, c.found, nil
+		}
+	}
+	return r.LookupTerm(term)
+}
+
+func (r *TextV3Reader) planExprWithCache(expr TextV3Expr, cache map[string]textV3CachedTerm) (*textV3Plan, error) {
 	if expr == nil {
 		return &textV3Plan{kind: textV3PlanEmpty}, nil
 	}
@@ -789,7 +867,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 		if e.term == "" {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
 		}
-		info, ok, err := r.LookupTerm(e.term)
+		info, ok, err := r.lookupTermCached(e.term, cache)
 		if err != nil {
 			return nil, err
 		}
@@ -803,7 +881,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
 		}
 		if len(e.children) == 1 {
-			return r.planExpr(e.children[0])
+			return r.planExprWithCache(e.children[0], cache)
 		}
 		// Plan cheap exact-term children first so a missing term short-circuits
 		// before any lexicon scan (Prefix/Regexp/Suffix/Infix) runs.
@@ -820,7 +898,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 		plans := make([]*textV3Plan, 0, len(e.children))
 		for _, group := range [2][]TextV3Expr{cheap, rest} {
 			for _, ch := range group {
-				p, err := r.planExpr(ch)
+				p, err := r.planExprWithCache(ch, cache)
 				if err != nil {
 					return nil, err
 				}
@@ -838,7 +916,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			}
 		}
 		if len(plans) == 0 {
-			return r.planExpr(TextV3MatchAll())
+			return r.planExprWithCache(TextV3MatchAll(), cache)
 		}
 		if len(plans) == 1 {
 			return plans[0], nil
@@ -857,14 +935,14 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
 		}
 		if len(e.children) == 1 {
-			return r.planExpr(e.children[0])
+			return r.planExprWithCache(e.children[0], cache)
 		}
 		plans := make([]*textV3Plan, 0, len(e.children))
 		var flatTerms []TextV3TermInfo
 		allTerms := true
 		var sumCost uint64
 		for _, ch := range e.children {
-			p, err := r.planExpr(ch)
+			p, err := r.planExprWithCache(ch, cache)
 			if err != nil {
 				return nil, err
 			}
@@ -909,14 +987,14 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 		}, nil
 
 	case textV3NotExpr:
-		inc, err := r.planExpr(e.include)
+		inc, err := r.planExprWithCache(e.include, cache)
 		if err != nil {
 			return nil, err
 		}
 		if inc.kind == textV3PlanEmpty {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
 		}
-		exc, err := r.planExpr(e.exclude)
+		exc, err := r.planExprWithCache(e.exclude, cache)
 		if err != nil {
 			return nil, err
 		}
@@ -935,22 +1013,22 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 
 	case textV3MinMatchExpr:
 		if e.minMatch <= 0 {
-			return r.planExpr(TextV3MatchAll())
+			return r.planExprWithCache(TextV3MatchAll(), cache)
 		}
 		if e.minMatch > len(e.children) {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
 		}
 		if e.minMatch == 1 {
-			return r.planExpr(TextV3Or(e.children...))
+			return r.planExprWithCache(TextV3Or(e.children...), cache)
 		}
 		if e.minMatch == len(e.children) {
-			return r.planExpr(TextV3And(e.children...))
+			return r.planExprWithCache(TextV3And(e.children...), cache)
 		}
 		plans := make([]*textV3Plan, 0, len(e.children))
 		matchAllCount := 0
 		var sumCost uint64
 		for _, ch := range e.children {
-			p, err := r.planExpr(ch)
+			p, err := r.planExprWithCache(ch, cache)
 			if err != nil {
 				return nil, err
 			}
@@ -966,7 +1044,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 		}
 		needed := e.minMatch - matchAllCount
 		if needed <= 0 {
-			return r.planExpr(TextV3MatchAll())
+			return r.planExprWithCache(TextV3MatchAll(), cache)
 		}
 		if needed > len(plans) {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
@@ -1001,7 +1079,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			return &textV3Plan{kind: textV3PlanEmpty}, nil
 		}
 		if len(e.terms) == 1 {
-			return r.planExpr(TextV3Term(e.terms[0]))
+			return r.planExprWithCache(TextV3Term(e.terms[0]), cache)
 		}
 		if !r.HasPositions() {
 			return nil, errors.New("collections: TextV3Phrase requires a text-v3 index built with StorePositions")
@@ -1012,7 +1090,7 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			if t == "" {
 				return &textV3Plan{kind: textV3PlanEmpty}, nil
 			}
-			info, ok, err := r.LookupTerm(t)
+			info, ok, err := r.lookupTermCached(t, cache)
 			if err != nil {
 				return nil, err
 			}
@@ -1213,23 +1291,45 @@ func extractSyntaxLiteralPrefix(re *syntax.Regexp) (string, bool) {
 	}
 }
 
-func (r *TextV3Reader) execPhraseDirect(plan *textV3Plan, onMatch func(docID uint32) bool) error {
-	k := len(plan.terms)
-	postings := make([]*TextV3PostingIter, k)
-	positions := make([]*TextV3PositionIter, k)
-	for i, info := range plan.terms {
-		pit, err := r.ReadPostings(info)
+func (r *TextV3Reader) readPhraseStreams(terms []TextV3TermInfo) ([]*TextV3PostingIter, []*TextV3PositionIter, error) {
+	k := len(terms)
+	if k == 0 {
+		return nil, nil, nil
+	}
+	if k == 1 {
+		pit, err := r.ReadPostings(terms[0])
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		postings[i] = pit
-		if k > 1 {
-			posIt, err := r.ReadPositions(info)
-			if err != nil {
-				return err
-			}
-			positions[i] = posIt
-		}
+		return []*TextV3PostingIter{pit}, make([]*TextV3PositionIter, 1), nil
+	}
+	var (
+		postings  []*TextV3PostingIter
+		positions []*TextV3PositionIter
+		postErr   error
+		posErr    error
+		wg        sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		positions, posErr = r.ReadPositionsBatch(terms)
+	}()
+	postings, postErr = r.ReadPostingsBatch(terms)
+	wg.Wait()
+	if postErr != nil {
+		return nil, nil, postErr
+	}
+	if posErr != nil {
+		return nil, nil, posErr
+	}
+	return postings, positions, nil
+}
+
+func (r *TextV3Reader) execPhraseDirect(plan *textV3Plan, onMatch func(docID uint32) bool) error {
+	postings, positions, err := r.readPhraseStreams(plan.terms)
+	if err != nil {
+		return err
 	}
 	return MatchPhrase(postings, positions, plan.slop, onMatch)
 }
@@ -1423,15 +1523,11 @@ func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3
 		return newTextV3OrHeapIter(iters), nil
 
 	case textV3PlanNot:
-		inc, err := r.materializePlan(plan.include, earlyExit)
+		iters, err := r.materializePlanSlice([]*textV3Plan{plan.include, plan.exclude}, earlyExit)
 		if err != nil {
 			return nil, err
 		}
-		exc, err := r.materializePlan(plan.exclude, earlyExit)
-		if err != nil {
-			return nil, err
-		}
-		return &textV3NotIter{include: inc, exclude: exc}, nil
+		return &textV3NotIter{include: iters[0], exclude: iters[1]}, nil
 
 	case textV3PlanMinMatch:
 		iters, err := r.materializePlanSlice(plan.children, earlyExit)
@@ -1441,20 +1537,9 @@ func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3
 		return newTextV3MinMatchIter(plan.minMatch, iters), nil
 
 	case textV3PlanPhrase:
-		k := len(plan.terms)
-		postings := make([]*TextV3PostingIter, k)
-		positions := make([]*TextV3PositionIter, k)
-		for i, info := range plan.terms {
-			pit, err := r.ReadPostings(info)
-			if err != nil {
-				return nil, err
-			}
-			postings[i] = pit
-			posIt, err := r.ReadPositions(info)
-			if err != nil {
-				return nil, err
-			}
-			positions[i] = posIt
+		postings, positions, err := r.readPhraseStreams(plan.terms)
+		if err != nil {
+			return nil, err
 		}
 		return newTextV3PhraseIter(postings, positions, plan.slop), nil
 
