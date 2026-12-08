@@ -1282,11 +1282,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(0), nil
 
 	case *DropIndexStmt:
-		if err := ExecDropIndex(ctx, c.connector.mgr, s); err != nil {
-			return nil, err
-		}
-		c.connector.invalidateCollection(s.Table)
-		return driver.RowsAffected(0), nil
+		return c.execDropIndexStmt(ctx, s)
 
 	case *ReindexStmt:
 		if err := ExecReindex(ctx, c.connector.mgr, s); err != nil {

@@ -504,7 +504,7 @@ func TestSQLDDLFailClosedNegativeCases(t *testing.T) {
 		// Unsupported DDL still returns ErrUnsupportedSQL.
 		for _, unsup := range []string{
 			`ALTER TABLE dup_tbl RENAME TO x`,
-			`DROP INDEX idx_missing`,
+			`DROP INDEX CONCURRENTLY idx_a, idx_b`,
 			`SHOW DATABASES`,
 		} {
 			if _, err := tdbsql.ParseUncached(unsup); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {

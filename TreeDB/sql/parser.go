@@ -3423,31 +3423,7 @@ func (p *parser) parseDrop() (Stmt, error) {
 		return stmt, nil
 	}
 	if p.isIdentWord("INDEX") {
-		p.advance() // consume INDEX
-		stmt := &DropIndexStmt{}
-		if p.isIdentWord("IF") {
-			p.advance()
-			if p.cur.Kind != TokExists {
-				return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
-			}
-			p.advance()
-			stmt.IfExists = true
-		}
-		name, err := p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-		stmt.Name = name
-		if p.cur.Kind != TokOn {
-			return nil, fmt.Errorf("%w: DROP INDEX requires ON table_name", ErrUnsupportedSQL)
-		}
-		p.advance() // consume ON
-		tbl, err := p.parseTableName()
-		if err != nil {
-			return nil, err
-		}
-		stmt.Table = tbl
-		return stmt, nil
+		return p.parseDropIndex()
 	}
 	if p.cur.Kind == TokView {
 		p.advance() // consume VIEW
@@ -4500,17 +4476,28 @@ func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt
 		Kind:   kind,
 		Unique: unique,
 	}
+	if p.isIdentWord("CONCURRENTLY") {
+		p.advance()
+		stmt.Concurrently = true
+	}
 	ine, err := p.parseIfNotExists()
 	if err != nil {
 		return nil, err
 	}
 	stmt.IfNotExists = ine
 
-	idxName, err := p.expectIdent()
-	if err != nil {
-		return nil, err
+	// PostgreSQL allows omitting the index name (CREATE INDEX ON t (...)); the
+	// executor then chooses the default <table>_<cols>_idx name. IF NOT EXISTS
+	// requires an explicit name, matching PostgreSQL's grammar.
+	if p.cur.Kind != TokOn {
+		idxName, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Name = idxName
+	} else if stmt.IfNotExists {
+		return nil, fmt.Errorf("%w: CREATE INDEX IF NOT EXISTS requires an index name at offset %d", ErrSyntax, p.cur.Pos)
 	}
-	stmt.Name = idxName
 
 	if _, err := p.expect(TokOn); err != nil {
 		return nil, err

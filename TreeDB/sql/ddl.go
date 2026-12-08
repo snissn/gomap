@@ -3446,6 +3446,9 @@ func execCreateIndexWithBarrier(ctx context.Context, mgr *collections.Collection
 		return err
 	}
 	meta := col.Meta()
+	if stmt, err = withDefaultIndexName(mgr, stmt, meta); err != nil {
+		return err
+	}
 
 	switch stmt.Kind {
 	case IndexKindBTree:
@@ -3828,6 +3831,9 @@ func fallbackStorageLayoutSummary(meta collections.CollectionMeta) collections.S
 
 // ExecDropIndex executes a parsed DROP INDEX [IF EXISTS] idx ON tbl statement.
 func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt *DropIndexStmt) error {
+	if stmt != nil && (stmt.Table == "" || len(stmt.ExtraNames) > 0) {
+		return fmt.Errorf("%w: DROP INDEX without ON table_name requires a database/sql connection rather than ExecDropIndex", ErrUnsupportedSQL)
+	}
 	return execDropIndexWithBarrier(ctx, mgr, stmt, true)
 }
 
