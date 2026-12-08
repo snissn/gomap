@@ -47,6 +47,30 @@ func errGeneratedExprRefGenerated(refCol string) error {
 	}
 }
 
+func errGeneratedExprNotImmutable(fn string) error {
+	return &SQLStateError{
+		Code:    sqlStateInvalidObjectDef,
+		Message: fmt.Sprintf("generation expression is not immutable (function %q)", fn),
+	}
+}
+
+func isVolatileGeneratedFuncName(upper string) bool {
+	switch upper {
+	case "RANDOM", "SETSEED", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
+		"NOW", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",
+		"LOCALTIME", "LOCALTIMESTAMP", "CLOCK_TIMESTAMP",
+		"STATEMENT_TIMESTAMP", "TRANSACTION_TIMESTAMP", "TIMEOFDAY",
+		"NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL",
+		"TXID_CURRENT", "PG_CURRENT_XACT_ID",
+		"CURRENT_USER", "SESSION_USER", "CURRENT_DATABASE",
+		"CURRENT_SCHEMA", "CURRENT_SCHEMAS", "CURRENT_SETTING",
+		"SET_CONFIG", "VERSION", "PG_BACKEND_PID":
+		return true
+	default:
+		return false
+	}
+}
+
 func errGeneratedExprSubquery() error {
 	return &SQLStateError{
 		Code:    sqlStateFeatureNotSupported,
@@ -339,8 +363,12 @@ func validateGeneratedExprAST(tableName, colName string, colByName map[string]in
 	case *JSONPathExpr:
 		return validateGeneratedExprAST(tableName, colName, colByName, genCols, n.Target)
 	case *FuncExpr:
-		if isAggregateFuncName(strings.ToUpper(n.Name)) {
+		upperFn := strings.ToUpper(n.Name)
+		if isAggregateFuncName(upperFn) {
 			return errGeneratedExprAggregate()
+		}
+		if isVolatileGeneratedFuncName(upperFn) {
+			return errGeneratedExprNotImmutable(n.Name)
 		}
 		for _, arg := range n.Args {
 			if err := validateGeneratedExprAST(tableName, colName, colByName, genCols, arg); err != nil {

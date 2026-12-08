@@ -1307,7 +1307,7 @@ func preflightUpdateReturningBudget(
 				return err
 			}
 		}
-		if hasDoc && docSlot >= 0 && docSlot < len(row) && len(ops) > 0 {
+		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
 			origKind := row[docSlot].Kind
 			var updatedDoc query.Value
 			if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
@@ -1329,6 +1329,20 @@ func preflightUpdateReturningBudget(
 			} else {
 				for _, op := range ops {
 					updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
+				}
+				if genSchema != nil {
+					for _, sc := range genSchema.Columns {
+						if sc.GeneratedExpr == "" {
+							continue
+						}
+						if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+							updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, []string{sc.Name}, compiledUpdateOp{
+								Path: sc.Name,
+								Kind: updateOpSet,
+								Val:  row[slot],
+							})
+						}
+					}
 				}
 			}
 			if origKind == query.KindObject {

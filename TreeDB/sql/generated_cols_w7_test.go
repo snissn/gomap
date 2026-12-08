@@ -268,6 +268,19 @@ func TestW7GenColsValidationAndRejections(t *testing.T) {
 		`CREATE TABLE bad_agg (a INT, b INT GENERATED ALWAYS AS (SUM(a)) STORED) ENGINE = row`,
 		"42803", "aggregate",
 	)
+	// Volatile / non-immutable functions in generation expression -> 42P17.
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_vol_rand (a INT, b FLOAT8 GENERATED ALWAYS AS (random()) STORED) ENGINE = row`,
+		"42P17", "not immutable",
+	)
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_vol_now (a INT, b TEXT GENERATED ALWAYS AS (CAST(now() AS TEXT)) STORED) ENGINE = row`,
+		"42P17", "not immutable",
+	)
+	w7GenColsAssertSQLState(t, db,
+		`CREATE TABLE bad_vol_uuid (a INT, b TEXT GENERATED ALWAYS AS (gen_random_uuid()) STORED) ENGINE = row`,
+		"42P17", "not immutable",
+	)
 	// VIRTUAL is unsupported; missing STORED is 42601.
 	w7GenColsAssertErr(t, db,
 		`CREATE TABLE bad_virt (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL) ENGINE = row`,
@@ -318,6 +331,16 @@ func TestW7GenColsValidationAndRejections(t *testing.T) {
 	}
 	if gotS != "123" || gotG != "123" {
 		t.Fatalf("preflight_gen mutated despite preflight error: got (%q, %q), want (\"123\", \"123\")", gotS, gotG)
+	}
+	// Dynamic JSON_EXTRACT(_doc, '$.g') in RETURNING also sees recomputed generated value during preflight.
+	if err := db.QueryRowContext(context.Background(), `UPDATE preflight_gen SET s = 'still-bad' WHERE id = 1 RETURNING CAST(JSON_EXTRACT(_doc, '$.g') AS INT)`).Scan(&dummy); err == nil {
+		t.Fatalf("expected RETURNING CAST(JSON_EXTRACT(_doc, '$.g') AS INT) preflight error, got nil")
+	}
+	if err := db.QueryRowContext(context.Background(), `SELECT s, g FROM preflight_gen WHERE id = 1`).Scan(&gotS, &gotG); err != nil {
+		t.Fatalf("select preflight_gen after failed _doc update: %v", err)
+	}
+	if gotS != "123" || gotG != "123" {
+		t.Fatalf("preflight_gen mutated despite _doc preflight error: got (%q, %q), want (\"123\", \"123\")", gotS, gotG)
 	}
 
 	// Multi-row UPDATE on non-WAL backend must validate/precompute generated columns for all rows before mutating any row.
