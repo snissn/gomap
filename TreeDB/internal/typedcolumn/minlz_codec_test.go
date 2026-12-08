@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -93,7 +94,7 @@ func TestMinLZGranuleRoundTripBufferReuseAndRace(t *testing.T) {
 					return
 				}
 				if !slices.Equal(got, expected[idx]) {
-					errCh <- err
+					errCh <- fmt.Errorf("worker %d: decoded granule %d values mismatch", id, idx)
 					return
 				}
 			}

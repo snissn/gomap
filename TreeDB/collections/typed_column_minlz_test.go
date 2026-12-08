@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -307,7 +308,7 @@ func TestTypedColumnAndSemanticStreamMinLZEndToEndReopenScanAndRace(t *testing.T
 					return
 				}
 				if len(got) == 0 {
-					errCh <- err
+					errCh <- fmt.Errorf("worker %d: Get(row %d) returned empty document", id, idx)
 					return
 				}
 			}
