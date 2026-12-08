@@ -246,3 +246,152 @@ func TestNativeBasisRefreshAfterUnflushedRenameAndCompactStorage(t *testing.T) {
 		t.Fatalf("Checkpoint #2: %v", err)
 	}
 }
+
+// Regression test for Codex P1 finding on PR #7011:
+// When skip-checkpoint CompactStorage packs leaf generations and moves the
+// physical root of a collection with an unflushed RenameCollection pending,
+// prepareNativeEnginePhysicalBasisRefresh must also rebind the pending catalog
+// root descriptor under the new collection name so a subsequent Checkpoint()
+// without any intervening writes to the renamed domain publishes the moved
+// root (and survives close + reopen).
+func TestNativeBasisRefreshAfterUnflushedRenameLeafPackAndCheckpointReopen(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.MaxWALBytes = -1
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open #1: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("NativeSemanticBackend #1: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+
+	const oldName = "rename_pack_src"
+	const newName = "rename_pack_dst"
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: oldName,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(oldName)
+	if err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Populate and overwrite across checkpoints so exhaustive CompactStorage
+	// packs leaf generations and moves the collection's primary physical root.
+	const numDocs = 128
+	for round := 0; round < 3; round++ {
+		ids := make([][]byte, numDocs)
+		docs := make([][]byte, numDocs)
+		for i := 0; i < numDocs; i++ {
+			id := fmt.Sprintf("doc-%04d", i)
+			ids[i] = []byte(id)
+			docs[i], _ = json.Marshal(map[string]any{
+				"_id":     id,
+				"round":   round,
+				"payload": fmt.Sprintf("r%d-item-%04d-padding-for-leaf-pages", round, i),
+			})
+		}
+		if round == 0 {
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				_ = mgr.Close()
+				_ = owner.Close()
+				t.Fatalf("InsertBatch round %d: %v", round, err)
+			}
+		} else {
+			for i := 0; i < numDocs; i++ {
+				if _, err := col.Replace(ids[i], docs[i]); err != nil {
+					_ = mgr.Close()
+					_ = owner.Close()
+					t.Fatalf("Replace round %d doc %d: %v", round, i, err)
+				}
+			}
+		}
+		if err := owner.Checkpoint(); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("Checkpoint round %d: %v", round, err)
+		}
+	}
+
+	// Rename without checkpointing, then run exhaustive CompactStorage to move
+	// physical roots via leaf-generation packing.
+	if err := mgr.RenameCollection(oldName, newName, false); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("RenameCollection: %v", err)
+	}
+	if _, err := owner.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+		Mode:          treedb.CompactStorageFull,
+		LeafPackForce: true,
+	}); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("CompactStorage(full, LeafPackForce) after unflushed rename: %v", err)
+	}
+
+	// Checkpoint WITHOUT any intervening writes to newName — must publish the
+	// rebound post-pack physical root rather than the stale pre-pack root.
+	if err := owner.Checkpoint(); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("Checkpoint after rename+CompactStorage (no intervening writes): %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		_ = owner.Close()
+		t.Fatalf("mgr.Close #1: %v", err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatalf("owner.Close #1: %v", err)
+	}
+
+	// Reopen and verify all renamed documents survive recovery cleanly.
+	owner2, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open #2: %v", err)
+	}
+	defer func() {
+		if err := owner2.Close(); err != nil {
+			t.Errorf("owner2.Close: %v", err)
+		}
+	}()
+	backend2, err := owner2.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend #2: %v", err)
+	}
+	mgr2 := NewCollectionManager(backend2)
+	defer func() {
+		if err := mgr2.Close(); err != nil {
+			t.Errorf("mgr2.Close: %v", err)
+		}
+	}()
+	reopened, err := mgr2.OpenCollection(newName)
+	if err != nil {
+		t.Fatalf("OpenCollection(%q) after reopen: %v", newName, err)
+	}
+	for _, id := range []string{"doc-0000", "doc-0063", "doc-0127"} {
+		raw, err := reopened.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("Get(%q) after reopen: %v", id, err)
+		}
+		if !bytes.Contains(raw, []byte(`"round":2`)) {
+			t.Fatalf("Get(%q) after reopen = %q, want round:2", id, raw)
+		}
+	}
+}

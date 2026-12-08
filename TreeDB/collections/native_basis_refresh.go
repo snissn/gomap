@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"errors"
+	"sort"
 	"strings"
 	"unsafe"
 
@@ -406,10 +407,6 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	p := next.preparation
 	defer p.sealPrivateBuilders(next)
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return base.maintenance.AdmitNativeBytes(n) }
-	if base.catalog != nil {
-		(nativeDomainLifetime{}).Retain(base.catalog)
-		next.catalog = base.catalog
-	}
 	p.names, err = cowbtree.NewOwnedMapBuilder(base.names, collections, nativeCollectionLifetime{}, admit)
 	if err != nil {
 		return next, err
@@ -422,6 +419,7 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	if err != nil {
 		return next, err
 	}
+	var renamedCatalogUpdates []memtable.COWMutation
 	base.collections.Scan(func(id uint64, c *nativeCollectionState) bool {
 		physicalName, persisted, e := s.collection(c)
 		if e != nil {
@@ -456,6 +454,7 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 		if err != nil {
 			return false
 		}
+		renamed := persisted && physicalName != c.schema.meta.Name
 		c.domains.Scan(func(name string, d *nativeDomainState) bool {
 			root, e := s.root(physicalName, persisted, d)
 			if e != nil {
@@ -471,6 +470,13 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 			// while the authenticated old catalog descriptor moves underneath it.
 			if baseRoot != 0 {
 				baseRoot = root
+				if renamed && root != d.catalogRoot {
+					renamedCatalogUpdates = append(renamedCatalogUpdates, memtable.COWMutation{
+						Key:   []byte(systemCollectionRootKey(c.schema.meta.Name + "/" + d.name)),
+						Value: encodeRootID(root),
+						Flags: node.FlagInline,
+					})
+				}
 			}
 			domain, err = newNativeDomainState(d.name, baseRoot, d.interpretation, d.storagePolicy, nil, admit)
 			if domain != nil {
@@ -536,6 +542,18 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	})
 	if err != nil {
 		return next, err
+	}
+	if len(renamedCatalogUpdates) > 0 {
+		sort.Slice(renamedCatalogUpdates, func(i, j int) bool {
+			return bytes.Compare(renamedCatalogUpdates[i].Key, renamedCatalogUpdates[j].Key) < 0
+		})
+		next.catalog, err = prepareNativeCatalogUpdate(base.catalog, renamedCatalogUpdates, base.maintenance)
+		if err != nil {
+			return next, err
+		}
+	} else if base.catalog != nil {
+		(nativeDomainLifetime{}).Retain(base.catalog)
+		next.catalog = base.catalog
 	}
 	next.names = p.names.Seal()
 	p.names = nil
