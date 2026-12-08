@@ -2692,6 +2692,7 @@ func (r *TextV3Reader) ReadPositionsBatchForDocIndices(infos []TextV3TermInfo, s
 				out[i] = &TextV3PositionIter{
 					docCount:        info.DocFreq,
 					hasSubBlockSkip: r.hasPosBlockSkip(),
+					unloaded:        true,
 					curBlock:        -1,
 					curInBlock:      -1,
 					curDocIndex:     -1,
@@ -3245,6 +3246,7 @@ type TextV3PositionIter struct {
 	blockOffsets    []int
 	hasSubBlockSkip bool
 
+	unloaded  bool
 	chunked   bool
 	numChunks int
 	chunks    []*textV3PosChunk
@@ -3357,6 +3359,9 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 			}
 		}
 	} else {
+		if it.unloaded || targetBlock < 0 || targetBlock+1 >= len(it.blockOffsets) {
+			return nil, fmt.Errorf("collections: positions for docIndex %d were not loaded", docIndexInTerm)
+		}
 		raw = it.raw
 		blockStart = it.blockOffsets[targetBlock]
 		blockEnd = it.blockOffsets[targetBlock+1]

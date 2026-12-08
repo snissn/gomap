@@ -636,3 +636,70 @@ func TestTextV3ChunkedMinLZPositionsCorruptAndGuards(t *testing.T) {
 		t.Fatalf("mismatched batch lengths should fail")
 	}
 }
+
+func TestTextV3EmptyDocIndicesUnloadedIteratorNoPanic(t *testing.T) {
+	modes := []struct {
+		name string
+		opts TextV3WriterOptions
+	}{
+		{"raw", TextV3WriterOptions{StorePositions: true}},
+		{"zstd", TextV3WriterOptions{StorePositions: true, CompressPositions: true}},
+		{"minlz", TextV3WriterOptions{StorePositions: true, CompressPositionsMinLZ: true}},
+		{"chunked_minlz", TextV3WriterOptions{StorePositions: true, CompressPositionsChunkedMinLZ: true}},
+	}
+
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			w := NewTextV3Writer(m.opts)
+			for d := 0; d < 64; d++ {
+				if err := w.AddTokens(uint32(d), makeTextV3Perf6Tokens([]string{"alpha", "beta", "alpha"})); err != nil {
+					t.Fatalf("AddTokens %d: %v", d, err)
+				}
+			}
+			var buf bytes.Buffer
+			if _, err := w.WriteTo(&buf); err != nil {
+				t.Fatalf("WriteTo: %v", err)
+			}
+			cra := &textV3Perf6CountingReaderAt{ra: bytes.NewReader(buf.Bytes())}
+			r, err := OpenTextV3Reader(cra, int64(buf.Len()))
+			if err != nil {
+				t.Fatalf("OpenTextV3Reader: %v", err)
+			}
+			info, ok, err := r.LookupTerm("alpha")
+			if err != nil || !ok {
+				t.Fatalf("LookupTerm alpha: ok=%v err=%v", ok, err)
+			}
+
+			cra.reset()
+			it, err := r.ReadPositionsForDocIndices(info, nil)
+			if err != nil {
+				t.Fatalf("ReadPositionsForDocIndices(nil): %v", err)
+			}
+			if cra.reads.Load() != 0 {
+				t.Fatalf("expected 0 ReadAt calls for empty docIndices, got %d", cra.reads.Load())
+			}
+			if _, err := it.SeekDoc(0); err == nil {
+				t.Fatalf("SeekDoc(0) on unloaded iterator should return error")
+			}
+			if pos, ok := it.NextPositions(); ok || pos != nil || it.Err() == nil {
+				t.Fatalf("NextPositions() on unloaded iterator: got pos=%v ok=%v err=%v, want nil/false/non-nil err", pos, ok, it.Err())
+			}
+
+			// Also verify ReadPositionsBatchForDocIndices with an empty slice.
+			cra.reset()
+			iters, err := r.ReadPositionsBatchForDocIndices([]TextV3TermInfo{info}, [][]int{{}})
+			if err != nil {
+				t.Fatalf("ReadPositionsBatchForDocIndices(empty): %v", err)
+			}
+			if cra.reads.Load() != 0 {
+				t.Fatalf("expected 0 ReadAt calls for batch empty docIndices, got %d", cra.reads.Load())
+			}
+			if _, err := iters[0].SeekDoc(0); err == nil {
+				t.Fatalf("batch SeekDoc(0) on unloaded iterator should return error")
+			}
+			if pos, ok := iters[0].NextPositions(); ok || pos != nil || iters[0].Err() == nil {
+				t.Fatalf("batch NextPositions() on unloaded iterator: got pos=%v ok=%v err=%v", pos, ok, iters[0].Err())
+			}
+		})
+	}
+}
