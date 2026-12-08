@@ -1,0 +1,756 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"sync"
+	"testing"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+type qrdFixture struct {
+	dir     string
+	mgr     *collections.CollectionManager
+	col     *collections.Collection
+	closeDB func() error
+}
+
+func qrdOpenBlueskyFixture(t *testing.T, withAggregateMetadata bool, multiPartBatches int) *qrdFixture {
+	t.Helper()
+	dir := t.TempDir()
+
+	openDB := func() (*collections.CollectionManager, func() error) {
+		opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+		opts.ValueLog.PointerThreshold = 128
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		d, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("qrd open db: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		return mgr, func() error {
+			err1 := mgr.Close()
+			err2 := closeDB()
+			if err1 != nil {
+				return err1
+			}
+			return err2
+		}
+	}
+
+	mgr, closeSetup := openDB()
+	aggMetaJSON := ``
+	if withAggregateMetadata {
+		aggMetaJSON = fmt.Sprintf(`,"aggregate_metadata":[
+			{"name":"event_count","group_column":"event","kind":%q},
+			{"name":"feed_event_hour_count","column":"time_us","group_column":"event","kind":%q,"predicates":[
+				{"column":"kind","value":"commit"},
+				{"column":"operation","value":"create"},
+				{"column":"event","kind":%q,"values":["app.bsky.feed.post","app.bsky.feed.repost","app.bsky.feed.like"]}
+			]}
+		]`, collections.ColumnAggregateCount, collections.ColumnAggregateGroupHourCount, collections.ColumnPhysicalQueryPredicateInList)
+	}
+	var colOpts collections.CollectionOptions
+	rawOpts := fmt.Sprintf(`{
+		"document_format":"json",
+		"column_store":{
+			"enabled":true,
+			"columns":[
+				{"name":"event","path":"commit.collection","value_type":"string","dictionary":true,"nullable":true,"owner":%q},
+				{"name":"did","path":"did","value_type":"string","dictionary":true,"nullable":true,"owner":%q},
+				{"name":"kind","path":"kind","value_type":"string","dictionary":true,"nullable":true,"owner":%q},
+				{"name":"operation","path":"commit.operation","value_type":"string","dictionary":true,"nullable":true,"owner":%q},
+				{"name":"time_us","path":"time_us","value_type":"int64","owner":%q}
+			],
+			"sort_key":[{"column":"time_us"}],
+			"retained_payload":%q,
+			"retained_payload_encoding":%q,
+			"reconstruction":%q%s
+		}
+	}`,
+		collections.TypedStorageOwnerColumnPart,
+		collections.TypedStorageOwnerColumnPart,
+		collections.TypedStorageOwnerColumnPart,
+		collections.TypedStorageOwnerColumnPart,
+		collections.TypedStorageOwnerColumnPart,
+		collections.ColumnRetainedPayloadNonColumn,
+		collections.ColumnRetainedPayloadEncodingSemanticStreamV1,
+		collections.ColumnReconstructionRetainedPayloadAndColumns,
+		aggMetaJSON,
+	)
+	if err := json.Unmarshal([]byte(rawOpts), &colOpts); err != nil {
+		_ = closeSetup()
+		t.Fatalf("qrd unmarshal options: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "bluesky",
+		Options: colOpts,
+	}); err != nil {
+		_ = closeSetup()
+		t.Fatalf("qrd CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bluesky")
+	if err != nil {
+		_ = closeSetup()
+		t.Fatalf("qrd OpenCollection: %v", err)
+	}
+
+	const baseUS int64 = 1725494400_000_000
+	const hourUS int64 = 3_600_000_000
+	const secUS int64 = 1_000_000
+
+	docs := []string{
+		fmt.Sprintf(`{"did":"did:plc:alpha","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"p1"}}}`, baseUS+1*hourUS+10*secUS),
+		fmt.Sprintf(`{"did":"did:plc:alpha","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"p2"}}}`, baseUS+3*hourUS+20*secUS),
+		fmt.Sprintf(`{"did":"did:plc:alpha","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"p3"}}}`, baseUS+5*hourUS+45*secUS),
+		fmt.Sprintf(`{"did":"did:plc:beta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"b1"}}}`, baseUS+0*hourUS+5*secUS),
+		fmt.Sprintf(`{"did":"did:plc:beta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"b2"}}}`, baseUS+10*hourUS+100*secUS),
+		fmt.Sprintf(`{"did":"did:plc:gamma","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"g1"}}}`, baseUS+2*hourUS+30*secUS),
+		fmt.Sprintf(`{"did":"did:plc:gamma","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"g2"}}}`, baseUS+8*hourUS+90*secUS),
+		fmt.Sprintf(`{"did":"did:plc:delta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"d1"}}}`, baseUS+4*hourUS+15*secUS),
+		fmt.Sprintf(`{"did":"did:plc:delta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"d2"}}}`, baseUS+4*hourUS+25*secUS),
+		fmt.Sprintf(`{"did":"did:plc:alpha","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.like","record":{"subject":"s1"}}}`, baseUS+1*hourUS+11*secUS),
+		fmt.Sprintf(`{"did":"did:plc:beta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.like","record":{"subject":"s2"}}}`, baseUS+1*hourUS+12*secUS),
+		fmt.Sprintf(`{"did":"did:plc:gamma","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.like","record":{"subject":"s3"}}}`, baseUS+23*hourUS+59*secUS),
+		fmt.Sprintf(`{"did":"did:plc:alpha","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.like","record":{"subject":"s4"}}}`, baseUS+23*hourUS+500*secUS),
+		fmt.Sprintf(`{"did":"did:plc:beta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.repost","record":{"subject":"r1"}}}`, baseUS+2*hourUS+7*secUS),
+		fmt.Sprintf(`{"did":"did:plc:delta","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.repost","record":{"subject":"r2"}}}`, baseUS+2*hourUS+8*secUS),
+		fmt.Sprintf(`{"did":"did:plc:epsilon","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.graph.follow","record":{"subject":"f1"}}}`, baseUS+6*hourUS+3*secUS),
+		fmt.Sprintf(`{"did":"did:plc:alpha","time_us":%d,"kind":"commit","commit":{"operation":"delete","collection":"app.bsky.feed.post"}}`, baseUS+12*hourUS+1*secUS),
+		fmt.Sprintf(`{"did":"did:plc:ident1","time_us":%d,"kind":"identity","identity":{"handle":"ident1.bsky.social"}}`, baseUS+7*hourUS+2*secUS),
+	}
+
+	if multiPartBatches <= 1 {
+		ids := make([][]byte, len(docs))
+		rawDocs := make([][]byte, len(docs))
+		for i, doc := range docs {
+			ids[i] = []byte(fmt.Sprintf("%020d", i+1))
+			rawDocs[i] = []byte(doc)
+		}
+		if _, err := col.InsertBatch(ids, rawDocs); err != nil {
+			_ = closeSetup()
+			t.Fatalf("qrd InsertBatch: %v", err)
+		}
+	} else {
+		// Insert initial batch plus additional disjoint future-timestamp batches
+		// to produce multiple typed-column parts for Top-K zone-map pruning tests.
+		ids := make([][]byte, len(docs))
+		rawDocs := make([][]byte, len(docs))
+		for i, doc := range docs {
+			ids[i] = []byte(fmt.Sprintf("%020d", i+1))
+			rawDocs[i] = []byte(doc)
+		}
+		if _, err := col.InsertBatch(ids, rawDocs); err != nil {
+			_ = closeSetup()
+			t.Fatalf("qrd InsertBatch(0): %v", err)
+		}
+		nextID := len(docs) + 1
+		for b := 1; b < multiPartBatches; b++ {
+			batchBase := baseUS + int64(b+2)*24*hourUS
+			bIDs := make([][]byte, 4)
+			bDocs := make([][]byte, 4)
+			for j := 0; j < 4; j++ {
+				bIDs[j] = []byte(fmt.Sprintf("%020d", nextID))
+				nextID++
+				bDocs[j] = []byte(fmt.Sprintf(
+					`{"did":"did:plc:later_%d_%d","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post","record":{"text":"late"}}}`,
+					b, j, batchBase+int64(j)*secUS,
+				))
+			}
+			if _, err := col.InsertBatch(bIDs, bDocs); err != nil {
+				_ = closeSetup()
+				t.Fatalf("qrd InsertBatch(%d): %v", b, err)
+			}
+		}
+	}
+
+	if err := closeSetup(); err != nil {
+		t.Fatalf("qrd close setup: %v", err)
+	}
+
+	reopenMgr, closeReopen := openDB()
+	reopenCol, err := reopenMgr.OpenCollection("bluesky")
+	if err != nil {
+		_ = closeReopen()
+		t.Fatalf("qrd reopen collection: %v", err)
+	}
+	f := &qrdFixture{
+		dir:     dir,
+		mgr:     reopenMgr,
+		col:     reopenCol,
+		closeDB: closeReopen,
+	}
+	t.Cleanup(func() {
+		if f.closeDB != nil {
+			_ = f.closeDB()
+		}
+	})
+	return f
+}
+
+func qrdExec(t *testing.T, conn *stdsql.Conn, sqlStr string) {
+	t.Helper()
+	if _, err := conn.ExecContext(context.Background(), sqlStr); err != nil {
+		t.Fatalf("qrdExec(%q): %v", sqlStr, err)
+	}
+}
+
+func TestQueryReadyDispatchParityAllSix(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withAggMeta bool
+		sessionMode string // "auto" or "off"
+	}{
+		{name: "no_meta_auto", withAggMeta: false, sessionMode: "auto"},
+		{name: "with_meta_auto", withAggMeta: true, sessionMode: "auto"},
+		{name: "with_meta_off", withAggMeta: true, sessionMode: "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := qrdOpenBlueskyFixture(t, tc.withAggMeta, 1)
+			connector := tdbsql.NewConnector(fx.mgr)
+			db := stdsql.OpenDB(connector)
+			defer func() { _ = db.Close() }()
+
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatalf("db.Conn: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+
+			qrdExec(t, conn, fmt.Sprintf("SET treedb.aggregate_metadata = '%s'", tc.sessionMode))
+
+			commitCreate := []collections.ColumnPhysicalQueryPredicate{
+				{Column: "kind", Value: "commit"},
+				{Column: "operation", Value: "create"},
+			}
+			feedCreate := append(append([]collections.ColumnPhysicalQueryPredicate(nil), commitCreate...), collections.ColumnPhysicalQueryPredicate{
+				Column: "event",
+				Kind:   collections.ColumnPhysicalQueryPredicateInList,
+				Values: []string{"app.bsky.feed.post", "app.bsky.feed.repost", "app.bsky.feed.like"},
+			})
+			postCreate := append(append([]collections.ColumnPhysicalQueryPredicate(nil), commitCreate...), collections.ColumnPhysicalQueryPredicate{
+				Column: "event",
+				Value:  "app.bsky.feed.post",
+			})
+
+			// Q1
+			t.Run("q1", func(t *testing.T) {
+				physRes, err := fx.col.RunColumnPhysicalQuery(collections.ColumnPhysicalQueryRequest{
+					Kind:        collections.ColumnPhysicalQueryGroupCount,
+					GroupColumn: "event",
+				})
+				if err != nil {
+					t.Fatalf("physical q1: %v", err)
+				}
+				want := make(map[string]int64, len(physRes.Groups))
+				for _, g := range physRes.Groups {
+					want[g.Key] = int64(g.Count)
+				}
+				const q = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`
+				rows, err := conn.QueryContext(ctx, q)
+				if err != nil {
+					t.Fatalf("sql q1: %v", err)
+				}
+				got := make(map[string]int64)
+				var prev int64 = 1<<62 - 1
+				for rows.Next() {
+					var ev string
+					var cnt int64
+					if err := rows.Scan(&ev, &cnt); err != nil {
+						_ = rows.Close()
+						t.Fatalf("scan q1: %v", err)
+					}
+					if cnt > prev {
+						_ = rows.Close()
+						t.Fatalf("q1 not ordered DESC: %d after %d", cnt, prev)
+					}
+					prev = cnt
+					got[ev] = cnt
+				}
+				_ = rows.Close()
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("q1 got=%v want=%v", got, want)
+				}
+			})
+
+			// Q2
+			t.Run("q2", func(t *testing.T) {
+				physRes, err := fx.col.RunColumnPhysicalQuery(collections.ColumnPhysicalQueryRequest{
+					Kind:           collections.ColumnPhysicalQueryGroupCountAndDistinct,
+					GroupColumn:    "event",
+					DistinctColumn: "did",
+					Predicates:     commitCreate,
+				})
+				if err != nil {
+					t.Fatalf("physical q2: %v", err)
+				}
+				type pair struct{ count, users int64 }
+				want := make(map[string]pair, len(physRes.Groups))
+				for _, g := range physRes.Groups {
+					want[g.Key] = pair{count: int64(g.Count), users: int64(g.DistinctCount)}
+				}
+				const q = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count, uniqExact(COALESCE(data.did, '')) AS users FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' GROUP BY event ORDER BY count DESC`
+				rows, err := conn.QueryContext(ctx, q)
+				if err != nil {
+					t.Fatalf("sql q2: %v", err)
+				}
+				got := make(map[string]pair)
+				for rows.Next() {
+					var ev string
+					var cnt, users int64
+					if err := rows.Scan(&ev, &cnt, &users); err != nil {
+						_ = rows.Close()
+						t.Fatalf("scan q2: %v", err)
+					}
+					got[ev] = pair{count: cnt, users: users}
+				}
+				_ = rows.Close()
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("q2 got=%v want=%v", got, want)
+				}
+			})
+
+			// Q3
+			t.Run("q3", func(t *testing.T) {
+				physRes, err := fx.col.RunColumnPhysicalQuery(collections.ColumnPhysicalQueryRequest{
+					Kind:        collections.ColumnPhysicalQueryGroupHourCount,
+					GroupColumn: "event",
+					ValueColumn: "time_us",
+					Predicates:  feedCreate,
+				})
+				if err != nil {
+					t.Fatalf("physical q3: %v", err)
+				}
+				type q3Row struct {
+					event string
+					hour  int64
+					count int64
+				}
+				want := make([]q3Row, 0, len(physRes.Groups))
+				for _, g := range physRes.Groups {
+					want = append(want, q3Row{event: g.Key, hour: int64(g.Hour), count: int64(g.Count)})
+				}
+				sort.Slice(want, func(i, j int) bool {
+					if want[i].hour != want[j].hour {
+						return want[i].hour < want[j].hour
+					}
+					return want[i].event < want[j].event
+				})
+				const q = `SELECT data.commit.collection AS event, toHour(fromUnixTimestamp64Micro(data.time_us)) AS hour_of_day, count() AS count FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection IN ['app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like'] GROUP BY event, hour_of_day ORDER BY hour_of_day, event`
+				rows, err := conn.QueryContext(ctx, q)
+				if err != nil {
+					t.Fatalf("sql q3: %v", err)
+				}
+				var got []q3Row
+				for rows.Next() {
+					var r q3Row
+					if err := rows.Scan(&r.event, &r.hour, &r.count); err != nil {
+						_ = rows.Close()
+						t.Fatalf("scan q3: %v", err)
+					}
+					got = append(got, r)
+				}
+				_ = rows.Close()
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("q3 got=%+v want=%+v", got, want)
+				}
+			})
+
+			// Q4 (dynamic Top-K MIN)
+			t.Run("q4", func(t *testing.T) {
+				physRes, err := fx.col.RunColumnPhysicalQuery(collections.ColumnPhysicalQueryRequest{
+					Kind:              collections.ColumnPhysicalQueryGroupMinInt64,
+					GroupColumn:       "did",
+					ValueColumn:       "time_us",
+					Predicates:        postCreate,
+					TopK:              3,
+					TopKOrder:         collections.ColumnPhysicalQueryTopKInt64Asc,
+					SkipEmptyGroupKey: true,
+				})
+				if err != nil {
+					t.Fatalf("physical q4: %v", err)
+				}
+				type q4Row struct {
+					userID string
+					ts     int64
+				}
+				want := make([]q4Row, 0, len(physRes.Groups))
+				for _, g := range physRes.Groups {
+					want = append(want, q4Row{userID: g.Key, ts: g.Int64})
+				}
+				const q = `SELECT data.did::String AS user_id, min(fromUnixTimestamp64Micro(data.time_us)) AS first_post_ts FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY first_post_ts ASC LIMIT 3`
+				rows, err := conn.QueryContext(ctx, q)
+				if err != nil {
+					t.Fatalf("sql q4: %v", err)
+				}
+				var got []q4Row
+				for rows.Next() {
+					var r q4Row
+					if err := rows.Scan(&r.userID, &r.ts); err != nil {
+						_ = rows.Close()
+						t.Fatalf("scan q4: %v", err)
+					}
+					got = append(got, r)
+				}
+				_ = rows.Close()
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("q4 got=%+v want=%+v", got, want)
+				}
+			})
+
+			// Q5 (span DESC LIMIT 3 in us & ms)
+			t.Run("q5", func(t *testing.T) {
+				physRes, err := fx.col.RunColumnPhysicalQuery(collections.ColumnPhysicalQueryRequest{
+					Kind:              collections.ColumnPhysicalQueryGroupInt64Span,
+					GroupColumn:       "did",
+					ValueColumn:       "time_us",
+					Predicates:        postCreate,
+					TopK:              3,
+					TopKOrder:         collections.ColumnPhysicalQueryTopKInt64Desc,
+					SkipEmptyGroupKey: true,
+				})
+				if err != nil {
+					t.Fatalf("physical q5: %v", err)
+				}
+				type q5Row struct {
+					userID string
+					span   int64
+				}
+				wantUS := make([]q5Row, 0, len(physRes.Groups))
+				wantMS := make([]q5Row, 0, len(physRes.Groups))
+				for _, g := range physRes.Groups {
+					wantUS = append(wantUS, q5Row{userID: g.Key, span: g.Int64})
+					wantMS = append(wantMS, q5Row{userID: g.Key, span: g.Int64 / 1000})
+				}
+				for _, v := range []struct {
+					q    string
+					want []q5Row
+				}{
+					{
+						q:    `SELECT COALESCE(did, '') AS user_id, (MAX(time_us) - MIN(time_us)) AS activity_span FROM bluesky WHERE kind = 'commit' AND "commit.operation" = 'create' AND "commit.collection" = 'app.bsky.feed.post' AND did != '' GROUP BY COALESCE(did, '') ORDER BY activity_span DESC LIMIT 3`,
+						want: wantUS,
+					},
+					{
+						q:    `SELECT data.did::String AS user_id, date_diff('milliseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
+						want: wantMS,
+					},
+				} {
+					rows, err := conn.QueryContext(ctx, v.q)
+					if err != nil {
+						t.Fatalf("sql q5: %v", err)
+					}
+					var got []q5Row
+					for rows.Next() {
+						var r q5Row
+						if err := rows.Scan(&r.userID, &r.span); err != nil {
+							_ = rows.Close()
+							t.Fatalf("scan q5: %v", err)
+						}
+						got = append(got, r)
+					}
+					_ = rows.Close()
+					if !reflect.DeepEqual(got, v.want) {
+						t.Fatalf("q5 got=%+v want=%+v", got, v.want)
+					}
+				}
+			})
+
+			// QExpr
+			t.Run("qexpr", func(t *testing.T) {
+				physRes, err := fx.col.RunColumnPhysicalQuery(collections.ColumnPhysicalQueryRequest{
+					Kind:        collections.ColumnPhysicalQuerySumSecondOfDaySquare,
+					ValueColumn: "time_us",
+				})
+				if err != nil {
+					t.Fatalf("physical qexpr: %v", err)
+				}
+				want := physRes.Groups[0].Int64
+				const q = `SELECT SUM((intDiv(data.time_us, 1000000) % 86400) * (intDiv(data.time_us, 1000000) % 86400)) AS sum_sq FROM bluesky AS data`
+				var got int64
+				if err := conn.QueryRowContext(ctx, q).Scan(&got); err != nil {
+					t.Fatalf("sql qexpr: %v", err)
+				}
+				if got != want {
+					t.Fatalf("qexpr got=%d want=%d", got, want)
+				}
+			})
+
+			// Verify Connector cached & reused QueryReadyColumnPreparedGeneration!
+			hits, misses := connector.QueryReadyCacheStats()
+			if misses != 1 {
+				t.Fatalf("expected exactly 1 QueryReady cache miss, got hits=%d misses=%d", hits, misses)
+			}
+			if hits < 3 {
+				t.Fatalf("expected >= 3 QueryReady cache hits across q1-q5+qexpr, got hits=%d misses=%d", hits, misses)
+			}
+		})
+	}
+}
+
+func TestQueryReadyStreamSelectParity(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, false, 1)
+	connector := tdbsql.NewConnector(fx.mgr)
+	defer func() { _ = connector.Close() }()
+
+	stmt, err := tdbsql.ParseUncached(`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`)
+	if err != nil {
+		t.Fatalf("ParseUncached: %v", err)
+	}
+	sel := stmt.(*tdbsql.SelectStmt)
+	var gotRows int
+	cols, handled, err := connector.StreamSelect(context.Background(), sel, nil, nil, func(row []query.Value) error {
+		if len(row) != 2 {
+			return fmt.Errorf("expected 2 cols, got %d", len(row))
+		}
+		gotRows++
+		return nil
+	})
+	if err != nil || !handled {
+		t.Fatalf("StreamSelect handled=%v err=%v", handled, err)
+	}
+	if !reflect.DeepEqual(cols, []string{"event", "count"}) {
+		t.Fatalf("StreamSelect cols=%v want [event count]", cols)
+	}
+	if gotRows == 0 {
+		t.Fatalf("StreamSelect returned 0 rows")
+	}
+	hits, misses := connector.QueryReadyCacheStats()
+	if misses != 1 || hits != 0 {
+		t.Fatalf("after 1st StreamSelect: hits=%d misses=%d want 0/1", hits, misses)
+	}
+	// Second call must hit the cached prepared generation.
+	_, handled, err = connector.StreamSelect(context.Background(), sel, nil, nil, func([]query.Value) error { return nil })
+	if err != nil || !handled {
+		t.Fatalf("2nd StreamSelect handled=%v err=%v", handled, err)
+	}
+	hits, misses = connector.QueryReadyCacheStats()
+	if hits != 1 || misses != 1 {
+		t.Fatalf("after 2nd StreamSelect: hits=%d misses=%d want 1/1", hits, misses)
+	}
+}
+
+func TestQueryReadySessionSettings(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, true, 1)
+	db := tdbsql.OpenDB(fx.mgr)
+	defer func() { _ = db.Close() }()
+
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	var val string
+	if err := conn.QueryRowContext(ctx, `SHOW treedb.aggregate_metadata`).Scan(&val); err != nil {
+		t.Fatalf("SHOW treedb.aggregate_metadata: %v", err)
+	}
+	if val != "auto" {
+		t.Fatalf("default treedb.aggregate_metadata = %q, want auto", val)
+	}
+
+	qrdExec(t, conn, `SET treedb.aggregate_metadata = 'off'`)
+	if err := conn.QueryRowContext(ctx, `SHOW treedb.aggregate_metadata`).Scan(&val); err != nil {
+		t.Fatalf("SHOW after SET off: %v", err)
+	}
+	if val != "off" {
+		t.Fatalf("after SET off: got %q, want off", val)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT current_setting('treedb.aggregate_metadata')`).Scan(&val); err != nil {
+		t.Fatalf("current_setting(treedb.aggregate_metadata): %v", err)
+	}
+	if val != "off" {
+		t.Fatalf("current_setting = %q, want off", val)
+	}
+
+	// Multi-statement batch SET + memory size suffix.
+	qrdExec(t, conn, `SET treedb.aggregate_metadata = 'auto'; SET max_memory_bytes = '128MB'`)
+	if err := conn.QueryRowContext(ctx, `SHOW max_memory_bytes`).Scan(&val); err != nil {
+		t.Fatalf("SHOW max_memory_bytes: %v", err)
+	}
+	if val != fmt.Sprintf("%d", 128<<20) {
+		t.Fatalf("SHOW max_memory_bytes = %q, want %d", val, 128<<20)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT current_setting('max_memory_bytes')`).Scan(&val); err != nil {
+		t.Fatalf("current_setting(max_memory_bytes): %v", err)
+	}
+	if val != fmt.Sprintf("%d", 128<<20) {
+		t.Fatalf("current_setting(max_memory_bytes) = %q, want %d", val, 128<<20)
+	}
+
+	// Numeric byte limit enforcement on streamedRows.
+	qrdExec(t, conn, `SET max_memory_bytes = 32`)
+	_, err = conn.QueryContext(ctx, `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event`)
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded with max_memory_bytes=32, got %v", err)
+	}
+
+	// RESET restores defaults.
+	qrdExec(t, conn, `RESET ALL`)
+	if err := conn.QueryRowContext(ctx, `SHOW treedb.aggregate_metadata`).Scan(&val); err != nil {
+		t.Fatalf("SHOW after RESET ALL: %v", err)
+	}
+	if val != "auto" {
+		t.Fatalf("after RESET ALL: got %q, want auto", val)
+	}
+	if err := conn.QueryRowContext(ctx, `SHOW max_memory_bytes`).Scan(&val); err != nil {
+		t.Fatalf("SHOW max_memory_bytes after RESET ALL: %v", err)
+	}
+	if val != fmt.Sprintf("%d", query.DefaultMaxMemoryBytes) {
+		t.Fatalf("after RESET ALL: max_memory_bytes = %q, want %d", val, query.DefaultMaxMemoryBytes)
+	}
+
+	// Invalid values fail closed.
+	if _, err := conn.ExecContext(ctx, `SET treedb.aggregate_metadata = 'invalid'`); err == nil {
+		t.Fatalf("expected error on invalid treedb.aggregate_metadata")
+	}
+	if _, err := conn.ExecContext(ctx, `SET max_memory_bytes = -10`); err == nil {
+		t.Fatalf("expected error on negative max_memory_bytes")
+	}
+}
+
+func TestQueryReadyCacheInvalidationCloseReopen(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, false, 1)
+	connector := tdbsql.NewConnector(fx.mgr)
+	db := stdsql.OpenDB(connector)
+	ctx := context.Background()
+
+	const q = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`
+
+	countPost := func(d *stdsql.DB) int64 {
+		t.Helper()
+		rows, err := d.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var ev string
+			var cnt int64
+			if err := rows.Scan(&ev, &cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			if ev == "app.bsky.feed.post" {
+				return cnt
+			}
+		}
+		return 0
+	}
+
+	before := countPost(db)
+	if before != 10 {
+		t.Fatalf("before post count = %d, want 10", before)
+	}
+	// Second query must hit cache.
+	if got := countPost(db); got != before {
+		t.Fatalf("2nd query post count = %d, want %d", got, before)
+	}
+	hits, misses := connector.QueryReadyCacheStats()
+	if hits != 1 || misses != 1 {
+		t.Fatalf("before mutation: hits=%d misses=%d want 1/1", hits, misses)
+	}
+
+	// Append 2 more post documents -> CollectionStateToken changes -> cache must invalidate!
+	const baseUS int64 = 1725494400_000_000
+	if _, err := fx.col.InsertBatch(
+		[][]byte{[]byte("00000000000000000101"), []byte("00000000000000000102")},
+		[][]byte{
+			[]byte(fmt.Sprintf(`{"did":"did:plc:new1","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`, baseUS+50_000_000)),
+			[]byte(fmt.Sprintf(`{"did":"did:plc:new2","time_us":%d,"kind":"commit","commit":{"operation":"create","collection":"app.bsky.feed.post"}}`, baseUS+60_000_000)),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch post-mutation: %v", err)
+	}
+
+	after := countPost(db)
+	if after != before+2 {
+		t.Fatalf("after InsertBatch post count = %d, want %d", after, before+2)
+	}
+	hits2, misses2 := connector.QueryReadyCacheStats()
+	if misses2 < 2 {
+		t.Fatalf("expected cache rebuild (misses >= 2) after token change, got hits=%d misses=%d", hits2, misses2)
+	}
+
+	// Close db (retires cached QueryReadyColumnPreparedGeneration) and reopen new Connector on same mgr.
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	db2 := tdbsql.OpenDB(fx.mgr)
+	defer func() { _ = db2.Close() }()
+	if got := countPost(db2); got != after {
+		t.Fatalf("after reopen post count = %d, want %d", got, after)
+	}
+}
+
+func TestQueryReadyConcurrentDispatchRace(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, false, 1)
+	connector := tdbsql.NewConnector(fx.mgr)
+	db := stdsql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+
+	queries := []string{
+		`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`,
+		`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count, uniqExact(COALESCE(data.did, '')) AS users FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' GROUP BY event ORDER BY count DESC`,
+		`SELECT data.commit.collection AS event, toHour(fromUnixTimestamp64Micro(data.time_us)) AS hour_of_day, count() AS count FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection IN ['app.bsky.feed.post', 'app.bsky.feed.repost', 'app.bsky.feed.like'] GROUP BY event, hour_of_day ORDER BY hour_of_day, event`,
+		`SELECT data.did::String AS user_id, min(fromUnixTimestamp64Micro(data.time_us)) AS first_post_ts FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY first_post_ts ASC LIMIT 3`,
+		`SELECT data.did::String AS user_id, date_diff('microseconds', min(fromUnixTimestamp64Micro(data.time_us)), max(fromUnixTimestamp64Micro(data.time_us))) AS activity_span FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection = 'app.bsky.feed.post' AND data.did != '' GROUP BY user_id ORDER BY activity_span DESC LIMIT 3`,
+		`SELECT SUM((intDiv(data.time_us, 1000000) % 86400) * (intDiv(data.time_us, 1000000) % 86400)) AS sum_sq FROM bluesky AS data`,
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8*len(queries))
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			ctx := context.Background()
+			for iter := 0; iter < 3; iter++ {
+				q := queries[(worker+iter)%len(queries)]
+				rows, err := db.QueryContext(ctx, q)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d query %q: %w", worker, q, err)
+					return
+				}
+				cols, _ := rows.Columns()
+				dest := make([]any, len(cols))
+				ptrs := make([]any, len(cols))
+				for i := range dest {
+					ptrs[i] = &dest[i]
+				}
+				for rows.Next() {
+					if err := rows.Scan(ptrs...); err != nil {
+						_ = rows.Close()
+						errCh <- err
+						return
+					}
+				}
+				if err := rows.Err(); err != nil {
+					_ = rows.Close()
+					errCh <- err
+					return
+				}
+				_ = rows.Close()
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent query error: %v", err)
+	}
+	hits, misses := connector.QueryReadyCacheStats()
+	if misses == 0 || hits == 0 {
+		t.Fatalf("expected cache reuse under concurrency, got hits=%d misses=%d", hits, misses)
+	}
+}
