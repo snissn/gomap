@@ -414,7 +414,7 @@ func inferGenerateSeriesCTASTypeW7(tf *TableFunc) string {
 		}
 		for {
 			if u, ok := arg.(*UnaryExpr); ok {
-				arg = u.Expr
+				arg = u.Child
 				continue
 			}
 			break
