@@ -6176,7 +6176,7 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | ASCII `"T3IX"` |
 | `4` | 4 | `version` | `uint32(1)` |
-| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon`; Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon` (mutually exclusive with `minlzLexicon`); Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`, mutually exclusive with `minlzPositions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`); Bit `5` (`0x20`): `minlzLexicon` (mutually exclusive with `zstdLexicon`); Bit `6` (`0x40`): `minlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
 | `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
 
 ### Contiguous Postings Section
@@ -6202,17 +6202,23 @@ Aligned 1:1 with the sorted terms and their 128-doc posting blocks. Each term
 occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
 (fetched in a single `ReadAt` or batched via `ReadPositionsBatch`):
 
-- When `zstdPositions` (`flags & (1<<2)`) is set, each term's slice begins with
-  a 1-byte codec tag:
+- When `zstdPositions` (`flags & (1<<2)`) or `minlzPositions` (`flags & (1<<6)`)
+  is set, each term's slice begins with a 1-byte codec tag:
   - `0` (`raw`): remaining bytes are the raw uncompressed position payload below
-    (used for payloads `< 128` bytes, payloads `> 256 MiB` exceeding the ZSTD
-    decode memory cap, or when ZSTD does not shrink the payload).
-  - `1` (`zstd`): remaining bytes are a standard ZSTD frame decompressing to the
-    position payload below (used for compressible payloads in
-    `[128 B, 256 MiB]`).
-  - Any other codec tag or corrupt ZSTD frame fails closed with `ErrTextV3Corrupt`.
-- When `zstdPositions` is clear, the slice is the raw uncompressed position
-  payload directly (100% backward-compatible with `flags=0/1`).
+    (used for payloads `< 128` bytes, payloads exceeding the codec decode/block
+    cap — `256 MiB` for ZSTD, `min(256 MiB, minlz.MaxBlockSize = 8 MiB)` for
+    MinLZ — or when compression does not shrink the payload).
+  - `1` (`zstd`, valid only when `zstdPositions` is set): remaining bytes are a
+    standard ZSTD frame decompressing to the position payload below (used for
+    compressible payloads in `[128 B, 256 MiB]`).
+  - `2` (`minlz`, valid only when `minlzPositions` is set): remaining bytes are
+    a MinLZ block (`minlz.Encode(..., minlz.LevelFastestSIMD)` / `minlz.Decode`)
+    validated with `minlz.IsMinLZ` and capped at `256 MiB` before allocation.
+  - Any other codec tag, codec mismatch against the header flag, or corrupt
+    compressed frame fails closed with `ErrTextV3Corrupt`.
+- When both `zstdPositions` and `minlzPositions` are clear, the slice is the raw
+  uncompressed position payload directly (100% backward-compatible with
+  `flags=0/1`).
 - Uncompressed position payload layout:
   - `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
   - `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
@@ -6234,7 +6240,7 @@ occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
 
 Sorted terms are grouped into blocks of up to `lexiconBlockSize` terms
 (`1..65535`, recorded in the footer; default `64`, or `256` when `zstdLexicon`
-is enabled via `CompressLexicon`):
+or `minlzLexicon` is enabled via `CompressLexicon` / `CompressLexiconMinLZ`):
 
 - Uncompressed lexicon block layout:
   - `count` (`uint16`, `1..lexiconBlockSize`)
@@ -6246,8 +6252,13 @@ is enabled via `CompressLexicon`):
 - When `zstdLexicon` (`flags & (1<<1)`) is set, each lexicon block stored on
   disk is a ZSTD-compressed frame of the above front-coded block (and
   `blockLen` in the footer is the compressed byte length); corrupt ZSTD frames
-  fail closed with `ErrTextV3Corrupt`. When `zstdLexicon` is clear, blocks are
-  stored uncompressed.
+  fail closed with `ErrTextV3Corrupt`.
+- When `minlzLexicon` (`flags & (1<<5)`) is set, each lexicon block stored on
+  disk is a MinLZ block (`minlz.Encode(..., minlz.LevelFastestSIMD)` /
+  `minlz.Decode`) validated with `minlz.IsMinLZ` and capped at `256 MiB` before
+  allocation; corrupt MinLZ payloads fail closed with `ErrTextV3Corrupt`.
+- When both `zstdLexicon` and `minlzLexicon` are clear, blocks are stored
+  uncompressed.
 
 ### Footer and Trailer (CRC32C)
 

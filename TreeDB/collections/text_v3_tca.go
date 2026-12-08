@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
@@ -23,7 +24,9 @@ const (
 	textV3FlagZSTDPositions        uint32 = 1 << 2
 	textV3FlagFooterHotTerms       uint32 = 1 << 3
 	textV3FlagPosBlockSkip         uint32 = 1 << 4
-	textV3FlagMask                 uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip
+	textV3FlagMinLZLexicon         uint32 = 1 << 5
+	textV3FlagMinLZPositions       uint32 = 1 << 6
+	textV3FlagMask                 uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip | textV3FlagMinLZLexicon | textV3FlagMinLZPositions
 	textV3HeaderSize                      = 16
 	textV3TrailerSize                     = 24
 	textV3LexiconBlockSize                = 64
@@ -39,6 +42,7 @@ const (
 	textV3PositionsZSTDMinBytes           = 128
 	textV3PosCodecRaw              byte   = 0
 	textV3PosCodecZSTD             byte   = 1
+	textV3PosCodecMinLZ            byte   = 2
 	textV3MaxParallelReads                = 8
 	textV3ZSTDMaxDecodeBytes              = 256 << 20
 )
@@ -124,6 +128,71 @@ func textV3EncodePositionsPayload(dst, compBuf, raw []byte, maxDecodeBytes int) 
 	return dst, compBuf, nil
 }
 
+func textV3MinLZCompress(dst, src []byte) ([]byte, error) {
+	maxLen := minlz.MaxEncodedLen(len(src))
+	if maxLen < 0 {
+		return nil, fmt.Errorf("minlz input size %d exceeds max block size %d", len(src), minlz.MaxBlockSize)
+	}
+	if cap(dst) < maxLen {
+		dst = make([]byte, maxLen)
+	} else {
+		dst = dst[:maxLen]
+	}
+	return minlz.Encode(dst, src, minlz.LevelFastestSIMD)
+}
+
+func textV3MinLZDecompress(dst, src []byte) ([]byte, error) {
+	isMLZ, decodedLen, err := minlz.IsMinLZ(src)
+	if err != nil {
+		return nil, err
+	}
+	if !isMLZ {
+		return nil, errors.New("payload is not valid minlz")
+	}
+	if decodedLen < 0 || decodedLen > textV3ZSTDMaxDecodeBytes {
+		return nil, fmt.Errorf("minlz decoded size %d exceeds decode cap %d", decodedLen, textV3ZSTDMaxDecodeBytes)
+	}
+	if cap(dst) < decodedLen {
+		dst = make([]byte, decodedLen)
+	} else {
+		dst = dst[:decodedLen]
+	}
+	out, err := minlz.Decode(dst, src)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) != decodedLen {
+		return nil, fmt.Errorf("minlz decoded size %d != header %d", len(out), decodedLen)
+	}
+	return out, nil
+}
+
+// textV3EncodePositionsPayloadMinLZ wraps a term's raw position payload with
+// the 1-byte codec tag (0=raw, 2=minlz). Payloads smaller than 128 bytes or
+// larger than min(maxDecodeBytes, minlz.MaxBlockSize) are stored with raw codec
+// tag 0 so the reader never rejects a valid asset.
+func textV3EncodePositionsPayloadMinLZ(dst, compBuf, raw []byte, maxDecodeBytes int) ([]byte, []byte, error) {
+	maxBlock := maxDecodeBytes
+	if minlz.MaxBlockSize < maxBlock {
+		maxBlock = minlz.MaxBlockSize
+	}
+	if len(raw) >= textV3PositionsZSTDMinBytes && len(raw) <= maxBlock {
+		var err error
+		compBuf, err = textV3MinLZCompress(compBuf[:0], raw)
+		if err != nil {
+			return nil, compBuf, err
+		}
+		if len(compBuf) < len(raw) {
+			dst = append(dst[:0], textV3PosCodecMinLZ)
+			dst = append(dst, compBuf...)
+			return dst, compBuf, nil
+		}
+	}
+	dst = append(dst[:0], textV3PosCodecRaw)
+	dst = append(dst, raw...)
+	return dst, compBuf, nil
+}
+
 func runParallelTextV3(n int, maxWorkers int, fn func(idx int)) {
 	if n <= 0 {
 		return
@@ -167,15 +236,26 @@ type TextV3WriterOptions struct {
 	// positions section aligned with the 128-doc posting blocks.
 	StorePositions bool
 	// CompressLexicon enables ZSTD compression for each front-coded lexicon
-	// block (sets header flag textV3FlagZSTDLexicon).
+	// block (sets header flag textV3FlagZSTDLexicon). Mutually exclusive with
+	// CompressLexiconMinLZ.
 	CompressLexicon bool
+	// CompressLexiconMinLZ enables MinLZ compression for each front-coded
+	// lexicon block (sets header flag textV3FlagMinLZLexicon). Mutually
+	// exclusive with CompressLexicon.
+	CompressLexiconMinLZ bool
 	// CompressPositions enables ZSTD compression for per-term contiguous
 	// position payloads of length >= 128 bytes (sets header flag
-	// textV3FlagZSTDPositions). Ignored when StorePositions is false.
+	// textV3FlagZSTDPositions). Ignored when StorePositions is false. Mutually
+	// exclusive with CompressPositionsMinLZ.
 	CompressPositions bool
+	// CompressPositionsMinLZ enables MinLZ compression for per-term contiguous
+	// position payloads of length >= 128 bytes (sets header flag
+	// textV3FlagMinLZPositions). Ignored when StorePositions is false. Mutually
+	// exclusive with CompressPositions.
+	CompressPositionsMinLZ bool
 	// LexiconBlockTerms configures the maximum number of terms per lexicon block
-	// (1..65535). When 0, defaults to 256 if CompressLexicon is true, or 64
-	// otherwise.
+	// (1..65535). When 0, defaults to 256 if CompressLexicon or
+	// CompressLexiconMinLZ is true, or 64 otherwise.
 	LexiconBlockTerms int
 	// FooterMinDocFreq embeds a ZSTD-compressed hot-term lexicon table inside
 	// the T3IX footer for terms with DocFreq >= FooterMinDocFreq (sets header
@@ -376,9 +456,15 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if w.opts.FooterMaxHotTerms < 0 {
 		return 0, fmt.Errorf("collections: invalid FooterMaxHotTerms %d (must be >= 0)", w.opts.FooterMaxHotTerms)
 	}
+	if w.opts.CompressLexicon && w.opts.CompressLexiconMinLZ {
+		return 0, errors.New("collections: CompressLexicon and CompressLexiconMinLZ are mutually exclusive")
+	}
+	if w.opts.CompressPositions && w.opts.CompressPositionsMinLZ {
+		return 0, errors.New("collections: CompressPositions and CompressPositionsMinLZ are mutually exclusive")
+	}
 	lexBlockSize := w.opts.LexiconBlockTerms
 	if lexBlockSize == 0 {
-		if w.opts.CompressLexicon {
+		if w.opts.CompressLexicon || w.opts.CompressLexiconMinLZ {
 			lexBlockSize = textV3LexiconBlockSizeZSTD
 		} else {
 			lexBlockSize = textV3LexiconBlockSize
@@ -409,10 +495,14 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		flags |= textV3FlagHasPositions | textV3FlagPosBlockSkip
 		if w.opts.CompressPositions {
 			flags |= textV3FlagZSTDPositions
+		} else if w.opts.CompressPositionsMinLZ {
+			flags |= textV3FlagMinLZPositions
 		}
 	}
 	if w.opts.CompressLexicon {
 		flags |= textV3FlagZSTDLexicon
+	} else if w.opts.CompressLexiconMinLZ {
+		flags |= textV3FlagMinLZLexicon
 	}
 	if hasHotTerms {
 		flags |= textV3FlagFooterHotTerms
@@ -567,11 +657,18 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			termBuf = append(termBuf, blockBuf...)
 
 			payload := termBuf
-			if w.opts.CompressPositions {
+			if w.opts.CompressPositions || w.opts.CompressPositionsMinLZ {
 				var err error
-				posOut, compBuf, err = textV3EncodePositionsPayload(posOut, compBuf, termBuf, textV3ZSTDMaxDecodeBytes)
-				if err != nil {
-					return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
+				if w.opts.CompressPositions {
+					posOut, compBuf, err = textV3EncodePositionsPayload(posOut, compBuf, termBuf, textV3ZSTDMaxDecodeBytes)
+					if err != nil {
+						return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
+					}
+				} else {
+					posOut, compBuf, err = textV3EncodePositionsPayloadMinLZ(posOut, compBuf, termBuf, textV3ZSTDMaxDecodeBytes)
+					if err != nil {
+						return int64(written), fmt.Errorf("collections: minlz compress positions for term %q: %w", term, err)
+					}
 				}
 				if uint64(len(posOut)) > uint64(^uint32(0)) {
 					return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
@@ -634,6 +731,16 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			compBuf, err = textV3ZSTDCompress(compBuf[:0], lexBuf)
 			if err != nil {
 				return int64(written), fmt.Errorf("collections: zstd compress lexicon block %d: %w", b, err)
+			}
+			outLex = compBuf
+		} else if w.opts.CompressLexiconMinLZ {
+			if len(lexBuf) > textV3ZSTDMaxDecodeBytes || len(lexBuf) > minlz.MaxBlockSize {
+				return int64(written), fmt.Errorf("collections: lexicon block %d uncompressed size %d exceeds MinLZ block cap", b, len(lexBuf))
+			}
+			var err error
+			compBuf, err = textV3MinLZCompress(compBuf[:0], lexBuf)
+			if err != nil {
+				return int64(written), fmt.Errorf("collections: minlz compress lexicon block %d: %w", b, err)
 			}
 			outLex = compBuf
 		}
@@ -918,6 +1025,15 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagZSTDPositions) != 0 {
 		return nil, fmt.Errorf("%w: zstd positions flag set without positions flag", ErrTextV3Corrupt)
 	}
+	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagMinLZPositions) != 0 {
+		return nil, fmt.Errorf("%w: minlz positions flag set without positions flag", ErrTextV3Corrupt)
+	}
+	if (fFlags&textV3FlagZSTDLexicon) != 0 && (fFlags&textV3FlagMinLZLexicon) != 0 {
+		return nil, fmt.Errorf("%w: zstd and minlz lexicon flags are mutually exclusive", ErrTextV3Corrupt)
+	}
+	if (fFlags&textV3FlagZSTDPositions) != 0 && (fFlags&textV3FlagMinLZPositions) != 0 {
+		return nil, fmt.Errorf("%w: zstd and minlz positions flags are mutually exclusive", ErrTextV3Corrupt)
+	}
 	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagPosBlockSkip) != 0 {
 		return nil, fmt.Errorf("%w: pos block skip flag set without positions flag", ErrTextV3Corrupt)
 	}
@@ -1143,8 +1259,24 @@ func (r *TextV3Reader) hasZSTDLexicon() bool {
 	return r != nil && (r.flags&textV3FlagZSTDLexicon) != 0
 }
 
+func (r *TextV3Reader) hasMinLZLexicon() bool {
+	return r != nil && (r.flags&textV3FlagMinLZLexicon) != 0
+}
+
+func (r *TextV3Reader) hasCompressedLexicon() bool {
+	return r != nil && (r.flags&(textV3FlagZSTDLexicon|textV3FlagMinLZLexicon)) != 0
+}
+
 func (r *TextV3Reader) hasZSTDPositions() bool {
 	return r != nil && (r.flags&textV3FlagZSTDPositions) != 0
+}
+
+func (r *TextV3Reader) hasMinLZPositions() bool {
+	return r != nil && (r.flags&textV3FlagMinLZPositions) != 0
+}
+
+func (r *TextV3Reader) hasCompressedPositions() bool {
+	return r != nil && (r.flags&(textV3FlagZSTDPositions|textV3FlagMinLZPositions)) != 0
 }
 
 func (r *TextV3Reader) hasPosBlockSkip() bool {
@@ -1289,7 +1421,7 @@ func (r *TextV3Reader) LookupTermsBatch(terms []string) ([]TextV3TermInfo, []boo
 	}
 
 	if r.cachedLexicon != nil {
-		if r.hasZSTDLexicon() && len(tasks) > 1 {
+		if r.hasCompressedLexicon() && len(tasks) > 1 {
 			taskErrs := make([]error, len(tasks))
 			runParallelTextV3(len(tasks), textV3MaxParallelReads, func(tIdx int) {
 				task := tasks[tIdx]
@@ -1623,6 +1755,12 @@ func (r *TextV3Reader) decodeLexiconBlock(buf []byte, expectedCount uint16, fn f
 		decoded, err := textV3ZSTDDecompress(nil, buf)
 		if err != nil {
 			return fmt.Errorf("%w: decompress lexicon block: %v", ErrTextV3Corrupt, err)
+		}
+		buf = decoded
+	} else if r.hasMinLZLexicon() {
+		decoded, err := textV3MinLZDecompress(nil, buf)
+		if err != nil {
+			return fmt.Errorf("%w: decompress minlz lexicon block: %v", ErrTextV3Corrupt, err)
 		}
 		buf = decoded
 	}
@@ -2236,7 +2374,7 @@ func (r *TextV3Reader) ReadPositions(info TextV3TermInfo) (*TextV3PositionIter, 
 	if err := r.validateTermInfoBounds(info); err != nil {
 		return nil, err
 	}
-	if info.PositionsLen == 0 || (!r.hasZSTDPositions() && info.PositionsLen < 4) {
+	if info.PositionsLen == 0 || (!r.hasCompressedPositions() && info.PositionsLen < 4) {
 		return nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, info.PositionsLen)
 	}
 
@@ -2276,7 +2414,7 @@ func (r *TextV3Reader) ReadPositionsBatch(infos []TextV3TermInfo) ([]*TextV3Posi
 		if err := r.validateTermInfoBounds(info); err != nil {
 			return nil, err
 		}
-		if info.PositionsLen == 0 || (!r.hasZSTDPositions() && info.PositionsLen < 4) {
+		if info.PositionsLen == 0 || (!r.hasCompressedPositions() && info.PositionsLen < 4) {
 			return nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, info.PositionsLen)
 		}
 		sorted = append(sorted, indexedTerm{origIdx: i, info: info})
@@ -2374,6 +2512,22 @@ func (r *TextV3Reader) parsePositionsIter(raw []byte, info TextV3TermInfo) (*Tex
 			raw = decoded
 		default:
 			return nil, fmt.Errorf("%w: unknown positions codec tag %d", ErrTextV3Corrupt, raw[0])
+		}
+	} else if r.hasMinLZPositions() {
+		if len(raw) < 1 {
+			return nil, fmt.Errorf("%w: positions slice missing codec tag", ErrTextV3Corrupt)
+		}
+		switch raw[0] {
+		case textV3PosCodecRaw:
+			raw = raw[1:]
+		case textV3PosCodecMinLZ:
+			decoded, err := textV3MinLZDecompress(nil, raw[1:])
+			if err != nil {
+				return nil, fmt.Errorf("%w: decompress minlz positions: %v", ErrTextV3Corrupt, err)
+			}
+			raw = decoded
+		default:
+			return nil, fmt.Errorf("%w: unknown minlz positions codec tag %d", ErrTextV3Corrupt, raw[0])
 		}
 	}
 	if len(raw) < 4 {
