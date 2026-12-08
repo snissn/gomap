@@ -334,7 +334,11 @@ func buildPGNamespaceTable(ctx context.Context, mgr *collections.CollectionManag
 		return nil, err
 	}
 	oids := buildCatalogOIDAllocator(cols, views)
-	for _, schema := range collectCatalogUserSchemas(cols, views) {
+	allSchemas, _, err := mergeCatalogUserSchemas(mgr, cols, views)
+	if err != nil {
+		return nil, err
+	}
+	for _, schema := range allSchemas {
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.Int64Value(oids.get("namespace", schema)),
 			query.StringValue(schema),
@@ -1391,11 +1395,19 @@ func buildInfoSchemaSchemata(ctx context.Context, mgr *collections.CollectionMan
 	if err != nil {
 		return nil, err
 	}
-	for _, schema := range collectCatalogUserSchemas(cols, views) {
+	allSchemas, owners, err := mergeCatalogUserSchemas(mgr, cols, views)
+	if err != nil {
+		return nil, err
+	}
+	for _, schema := range allSchemas {
+		owner := owners[schema]
+		if owner == "" {
+			owner = "treedb"
+		}
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.StringValue(dbName),
 			query.StringValue(schema),
-			query.StringValue("treedb"),
+			query.StringValue(owner),
 		})
 	}
 	return tbl, nil
