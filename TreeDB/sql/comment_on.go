@@ -288,21 +288,35 @@ func findIndexOwner(mgr *collections.CollectionManager, index string) (string, b
 	if err != nil {
 		return "", false, err
 	}
+	wantSchema, bareIndex := "", index
+	if dot := strings.LastIndex(index, "."); dot > 0 && dot+1 < len(index) {
+		wantSchema = index[:dot]
+		bareIndex = index[dot+1:]
+	}
 	var owners []string
 	for _, m := range metas {
 		if isReservedInternalCollection(m.Name) || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
 			continue
 		}
+		if wantSchema != "" {
+			colSchema := "public"
+			if dot := strings.LastIndex(m.Name, "."); dot > 0 {
+				colSchema = m.Name[:dot]
+			}
+			if !strings.EqualFold(colSchema, wantSchema) {
+				continue
+			}
+		}
 		matched := false
 		for _, idx := range m.Indexes {
-			if idx.Name == index {
+			if idx.Name == bareIndex {
 				matched = true
 				break
 			}
 		}
 		if !matched {
 			for _, idx := range m.VectorIndexes {
-				if idx.Name == index {
+				if idx.Name == bareIndex {
 					matched = true
 					break
 				}
@@ -310,7 +324,7 @@ func findIndexOwner(mgr *collections.CollectionManager, index string) (string, b
 		}
 		if !matched {
 			for _, idx := range m.TextIndexes {
-				if idx.Name == index {
+				if idx.Name == bareIndex {
 					matched = true
 					break
 				}
