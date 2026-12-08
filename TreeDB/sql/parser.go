@@ -3892,9 +3892,24 @@ func (p *parser) parseAlter() (Stmt, error) {
 		return nil, fmt.Errorf("%w: DDL statement ALTER %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	p.advance() // consume TABLE
+	ifExists := false
+	if p.isIdentWord("IF") {
+		p.advance()
+		if p.cur.Kind != TokExists {
+			return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		ifExists = true
+	}
 	tbl, err := p.parseTableName()
 	if err != nil {
 		return nil, err
+	}
+	if p.isIdentWord("ATTACH") || p.isIdentWord("DETACH") {
+		return p.parseAlterTablePartition(tbl, ifExists)
+	}
+	if ifExists {
+		return nil, fmt.Errorf("%w: ALTER TABLE IF EXISTS is only supported for ATTACH/DETACH PARTITION", ErrUnsupportedSQL)
 	}
 	if p.cur.Kind == TokDrop || p.cur.Kind == TokAlter {
 		return p.parseAlterTableActions(tbl)
