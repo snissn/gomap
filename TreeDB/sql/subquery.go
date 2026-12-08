@@ -1235,7 +1235,7 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
 	}
-	if tf.Name == "UNNEST" || tf.Name == "PG_INPUT_ERROR_INFO" {
+	if tf.Name == "UNNEST" || tf.Name == "PG_INPUT_ERROR_INFO" || tf.Name == "JSONB_PATH_QUERY" || tf.Name == "JSONB_PATH_QUERY_TZ" {
 		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}
 	if tf.Name != "GENERATE_SERIES" {

@@ -83,6 +83,24 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 			}
 		}
 		rows = [][]query.Value{row}
+	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
+		cols = tableFuncColumnNames(tf, alias, colAliases)
+		if len(colAliases) > len(cols) {
+			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, len(cols), len(colAliases))
+		}
+		vals, err := query.EvalJSONPathQueryRows(args, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range vals {
+			row := []query.Value{v}
+			if ec.budget != nil {
+				if err := ec.budget.addValues(row); err != nil {
+					return nil, err
+				}
+			}
+			rows = append(rows, row)
+		}
 	}
 	tbl := newMemTable(cols)
 	tbl.databaseName = emptyTbl.databaseName

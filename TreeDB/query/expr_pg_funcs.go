@@ -49,6 +49,16 @@ func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, false)
 	case fnJsonbInsert:
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, true)
+	case fnJsonbPathExists:
+		return ce.evalJsonbPathFunc(tuple, meta, arena, semantics, jpModeExists)
+	case fnJsonbPathMatch:
+		return ce.evalJsonbPathFunc(tuple, meta, arena, semantics, jpModeMatch)
+	case fnJsonbPathQuery:
+		return ce.evalJsonbPathFunc(tuple, meta, arena, semantics, jpModeQuery)
+	case fnJsonbPathQueryFirst:
+		return ce.evalJsonbPathFunc(tuple, meta, arena, semantics, jpModeQueryFirst)
+	case fnJsonbPathQueryArray:
+		return ce.evalJsonbPathFunc(tuple, meta, arena, semantics, jpModeQueryArray)
 	default:
 		return NullValue(), nil
 	}
@@ -132,6 +142,12 @@ func pgInputCheck(sv Value, s, tname string) (Value, error) {
 			return BoolValue(pgIsValidJSONB(sv.Bytes)), nil
 		}
 		return BoolValue(pgIsValidJSONB([]byte(s))), nil
+	case "JSONPATH":
+		ok, err := pgIsValidJSONPath(s)
+		if err != nil {
+			return Value{}, err
+		}
+		return BoolValue(ok), nil
 	case "TEXT", "STRING", "NAME":
 		return BoolValue(utf8.ValidString(s)), nil
 	case "VARCHAR", "CHARACTER VARYING":

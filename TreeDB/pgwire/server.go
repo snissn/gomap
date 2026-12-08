@@ -3874,9 +3874,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
-		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE":
+		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"JSONB_PATH_EXISTS", "JSONB_PATH_EXISTS_TZ", "JSONB_PATH_MATCH", "JSONB_PATH_MATCH_TZ":
 			return OIDBool
-		case "GETDATABASEENCODING":
+		case "GETDATABASEENCODING",
+			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ",
+			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
+			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ":
 			return OIDText
 		case "CURRENT_SCHEMAS":
 			return OIDNameArray
@@ -3921,7 +3925,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDBool
 		case "BYTEA", "BYTES":
 			return OIDBytea
-		case "TEXT", "STRING", "VARCHAR":
+		case "TEXT", "STRING", "VARCHAR", "JSONPATH":
 			return OIDText
 		}
 		return 0
