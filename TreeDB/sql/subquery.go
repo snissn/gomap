@@ -550,6 +550,13 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
+	qualStar := selectHasQualifiedStar(stmt)
+	var starSpans []starSourceSpan
+	if qualStar {
+		fromAlias, fromTable := starRefNames(stmt.From)
+		starSpans = append(starSpans, starSourceSpan{alias: fromAlias, table: fromTable, start: 0, end: len(src.columns)})
+	}
+
 	// 2b. Apply pre-JOIN UNNEST if present.
 	if stmt.Unnest != nil && !stmt.Unnest.AfterJoin {
 		src, err = ec.applyMemUnnest(src, stmt.Unnest)
@@ -599,7 +606,12 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				return jErr
 			}
 		}
+		rightStart := len(src.columns)
 		src, jErr = ec.execMemJoin(src, leftAlias, leftTable, rightTbl, rightAlias, j)
+		if qualStar && jErr == nil {
+			jAlias, jTable := starRefNames(TableRef{Name: j.Table, TableFunc: j.TableFunc, Alias: j.Alias})
+			starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + len(rightTbl.columns)})
+		}
 		return jErr
 	}
 	if stmt.Join != nil {
@@ -683,8 +695,16 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	// 5. Resolve subqueries in SELECT, GROUP BY, HAVING, ORDER BY.
-	selItems := make([]SelectItem, len(stmt.Select))
-	for i, item := range stmt.Select {
+	selectList := stmt.Select
+	var qualStarLabels map[int]string
+	if qualStar {
+		selectList, qualStarLabels, err = expandQualifiedStars(stmt.Select, starSpans, src, outer)
+		if err != nil {
+			return nil, err
+		}
+	}
+	selItems := make([]SelectItem, len(selectList))
+	for i, item := range selectList {
 		selItems[i] = item
 		if !item.Star && item.Expr != nil {
 			re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
@@ -746,7 +766,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
-	var expandedStarLabels map[int]string
+	expandedStarLabels := qualStarLabels
 	if hasAgg {
 		hasStar := false
 		for _, item := range selItems {
@@ -757,9 +777,13 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 		if hasStar {
 			expanded := make([]SelectItem, 0, len(selItems)+len(src.columns))
-			expandedStarLabels = make(map[int]string, len(src.columns))
-			for _, item := range selItems {
+			prevLabels := expandedStarLabels
+			expandedStarLabels = make(map[int]string, len(src.columns)+len(prevLabels))
+			for i, item := range selItems {
 				if !item.Star {
+					if lbl, ok := prevLabels[i]; ok {
+						expandedStarLabels[len(expanded)] = lbl
+					}
 					expanded = append(expanded, item)
 					continue
 				}
@@ -2337,6 +2361,14 @@ func collectOrderedSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Col
 	}
 	var out []string
 	for i, item := range sel.Select {
+		if q, isQual := starQualifier(item); isQual {
+			qCols, ok := qualifiedStarOrderedColumns(sel, q, mgr, scopeCTEs, seenViews)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, qCols...)
+			continue
+		}
 		if item.Star {
 			fromCols, ok := collectOrderedTableRefColumnsSeen(sel.From, mgr, scopeCTEs, seenViews)
 			if !ok {
@@ -2396,6 +2428,17 @@ func collectSelectOutputColumns(sel *SelectStmt, mgr *collections.CollectionMana
 func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
 	if sel == nil {
 		return nil, false
+	}
+	if selectHasQualifiedStar(sel) {
+		ordered, ok := collectOrderedSelectOutputColumnsSeen(sel, mgr, ctes, seenViews)
+		if !ok {
+			return nil, false
+		}
+		cols := make(map[string]bool, len(ordered))
+		for _, c := range ordered {
+			cols[c] = true
+		}
+		return cols, true
 	}
 	scopeCTEs := ctes
 	if len(sel.With) > 0 {

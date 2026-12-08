@@ -2089,9 +2089,11 @@ func inferCTASProjectionSchema(
 	}
 
 	var sources []ctasSourceSchema
+	var sourceNames [][2]string // {alias, tableName} per source, for qualified stars
 	sourceTypes := make(map[string]string)
 	addSource := func(alias, tableName string, sc ctasSourceSchema) {
 		sources = append(sources, sc)
+		sourceNames = append(sourceNames, [2]string{alias, tableName})
 		for i, col := range sc.cols {
 			t := ""
 			if i < len(sc.types) {
@@ -2383,6 +2385,30 @@ func inferCTASProjectionSchema(
 	var outCols []string
 	var outTypes []string
 	for i, item := range sel.Select {
+		if q, isQual := starQualifier(item); isQual {
+			matched := -1
+			for si, names := range sourceNames {
+				if sourceMatchesStarQualifier(q, names[0], names[1]) {
+					if matched >= 0 {
+						return nil, nil, fmt.Errorf("treedb/sql: table reference %q is ambiguous", q)
+					}
+					matched = si
+				}
+			}
+			if matched < 0 {
+				return nil, nil, missingFromClauseEntryError(q)
+			}
+			sc := sources[matched]
+			for j, c := range sc.cols {
+				outCols = append(outCols, c)
+				if j < len(sc.types) {
+					outTypes = append(outTypes, sc.types[j])
+				} else {
+					outTypes = append(outTypes, "")
+				}
+			}
+			continue
+		}
 		if item.Star {
 			if nativeStar {
 				outCols = append(outCols, "_id", "_doc")
