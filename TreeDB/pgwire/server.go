@@ -2915,6 +2915,8 @@ done:
 
 func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, hasCount bool) {
 	switch s := ast.(type) {
+	case *tdbsql.ExplainDMLStmt:
+		return true, "EXPLAIN", false
 	case *tdbsql.SelectStmt:
 		if s.Explain {
 			return true, "EXPLAIN", false
@@ -3006,6 +3008,8 @@ func (c *connHandler) sqlPreparedTarget(ast tdbsql.Stmt) tdbsql.Stmt {
 
 func astNumParams(ast tdbsql.Stmt) int {
 	switch s := ast.(type) {
+	case *tdbsql.ExplainDMLStmt:
+		return astNumParams(s.Target)
 	case *tdbsql.SelectStmt:
 		return s.NumParam
 	case *tdbsql.InsertStmt:
@@ -3434,6 +3438,8 @@ func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdb
 
 func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool, ctes map[string][]colDesc, seenViews map[string]bool) []colDesc {
 	switch s := ast.(type) {
+	case *tdbsql.ExplainDMLStmt:
+		return []colDesc{{Name: "QUERY PLAN", OID: OIDText}}
 	case *tdbsql.ShowTablesStmt:
 		return []colDesc{
 			{Name: "name", OID: OIDText},
@@ -4021,6 +4027,9 @@ func isFloatOID(oid uint32) bool {
 func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 	if ast == nil || c.srv.mgr == nil {
 		return nil, nil
+	}
+	if exp, ok := ast.(*tdbsql.ExplainDMLStmt); ok {
+		return c.inferParamOIDs(exp.Target)
 	}
 	nParams := astNumParams(ast)
 	if nParams == 0 {
