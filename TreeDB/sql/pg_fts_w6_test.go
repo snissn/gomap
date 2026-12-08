@@ -220,6 +220,15 @@ func TestPGFTS_MatchOperator(t *testing.T) {
 		{`SELECT to_tsvector('a fat cat sat on a mat') @@ to_tsquery('fat <-> !dog')`, true},
 		{`SELECT to_tsvector('a fat cat sat on a mat') @@ to_tsquery('fat <-> !cat')`, false},
 		{`SELECT 'a:1 b:1 c:2'::tsvector @@ 'a <0> b <-> c'::tsquery`, true},
+		// Right-grouped phrases and joined negated phrase operands
+		{`SELECT 'a:1 b:2 c:3'::tsvector @@ 'a <-> (b <-> c)'::tsquery`, true},
+		{`SELECT 'a:1 b:2 c:4'::tsvector @@ 'a <-> (b <-> c)'::tsquery`, false},
+		{`SELECT 'a:1 b:2 c:3 d:4'::tsvector @@ '(a <-> b) <-> (c <-> d)'::tsquery`, true},
+		{`SELECT 'a:1 b:2 c:3'::tsvector @@ '(!a <-> !b) <-> c'::tsquery`, false},
+		{`SELECT 'a:1 x:2 c:3'::tsvector @@ '(!a <-> !b) <-> c'::tsquery`, false},
+		{`SELECT 'x:1 y:2 c:3'::tsvector @@ '(!a <-> !b) <-> c'::tsquery`, true},
+		{`SELECT 'a:1 b:2 c:3'::tsvector @@ 'a <-> (!b <-> !c)'::tsquery`, false},
+		{`SELECT 'a:1 x:2 y:3'::tsvector @@ 'a <-> (!b <-> !c)'::tsquery`, true},
 
 		// Prefix matching (:*) and weights (:A, :AB)
 		{`SELECT to_tsvector('supernova star') @@ to_tsquery('super:*')`, true},
@@ -234,6 +243,9 @@ func TestPGFTS_MatchOperator(t *testing.T) {
 
 		// Implicit PG coercions (text @@ tsquery, tsvector @@ text, text @@ text)
 		{`SELECT 'The quick brown fox' @@ to_tsquery('quick <-> brown')`, true},
+		{`SELECT 'Cat:1'::text @@ to_tsquery('cat')`, true},
+		{`SELECT 'Cat:1'::tsvector @@ to_tsquery('cat')`, false},
+		{`SELECT to_tsvector('fat cat') @@ 'fat & '::text`, true},
 		{`SELECT to_tsvector('quick brown fox') @@ 'quick fox'`, true},
 		{`SELECT 'The quick brown fox' @@ 'quick fox'`, true},
 		{`SELECT 'The quick brown fox' @@ 'quick & fox'`, true},

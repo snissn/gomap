@@ -1105,6 +1105,14 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
+		if n.Op == query.OpTextSearchMatch {
+			if isExplicitTextFTSOperand(n.Left) {
+				l = query.Call("TO_TSVECTOR", l)
+			}
+			if isExplicitTextFTSOperand(n.Right) {
+				r = query.Call("PLAINTO_TSQUERY", r)
+			}
+		}
 		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
 
 	case *UnaryExpr:
@@ -2623,5 +2631,84 @@ func (c *selectCompiler) collectReferencedInputCols(e Expr, out map[string]bool)
 			c.collectReferencedInputCols(w.Result, out)
 		}
 		c.collectReferencedInputCols(n.Else, out)
+	}
+}
+
+func isExplicitFTSExpr(e Expr) bool {
+	switch n := e.(type) {
+	case *CastExpr:
+		base, _, err := parseSQLCastTarget(n.TargetType)
+		if err != nil {
+			return false
+		}
+		return base == "TSVECTOR" || base == "TSQUERY"
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY":
+			return true
+		}
+	}
+	return false
+}
+
+// isExplicitTextFTSOperand reports whether e is an explicitly text-typed SQL
+// expression (e.g. ::text/::varchar cast or non-FTS string function) that must
+// be coerced via to_tsvector/plainto_tsquery on @@ regardless of its content.
+func isExplicitTextFTSOperand(e Expr) bool {
+	switch n := e.(type) {
+	case *CastExpr:
+		base, _, err := parseSQLCastTarget(n.TargetType)
+		if err != nil {
+			return false
+		}
+		switch base {
+		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR", "NAME":
+			return true
+		}
+		return false
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY":
+			return false
+		case "COALESCE", "NULLIF":
+			hasText := false
+			for _, a := range n.Args {
+				if isExplicitFTSExpr(a) {
+					return false
+				}
+				if isExplicitTextFTSOperand(a) {
+					hasText = true
+				}
+			}
+			return hasText
+		default:
+			return true
+		}
+	case *BinaryExpr:
+		if n.Op == query.OpConcat {
+			return !isExplicitFTSExpr(n.Left) && !isExplicitFTSExpr(n.Right)
+		}
+		return false
+	case *CaseExpr:
+		hasText := false
+		for _, w := range n.Whens {
+			if isExplicitFTSExpr(w.Result) {
+				return false
+			}
+			if isExplicitTextFTSOperand(w.Result) {
+				hasText = true
+			}
+		}
+		if n.Else != nil {
+			if isExplicitFTSExpr(n.Else) {
+				return false
+			}
+			if isExplicitTextFTSOperand(n.Else) {
+				hasText = true
+			}
+		}
+		return hasText
+	default:
+		return false
 	}
 }

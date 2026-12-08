@@ -849,21 +849,88 @@ func evalTSQueryMatch(q *tsQueryNode, vec tsVector) bool {
 		return evalTSQueryMatch(q.left, vec) || evalTSQueryMatch(q.right, vec)
 	case tsqPhrase:
 		ps := evalTSPositions(q, vec)
-		return ps.neg || len(ps.pos) > 0
+		if !ps.neg {
+			return len(ps.spans) > 0
+		}
+		if int(ps.minEnd) > maxTSVectorPos {
+			return false
+		}
+		return len(ps.excl) < maxTSVectorPos-int(ps.minEnd)+1
 	default:
 		return false
 	}
 }
 
-type tsPosSet struct {
-	neg bool // if true, all positions >= 1 NOT in pos
-	pos []uint16
+type tsSpan struct {
+	start, end uint16
 }
 
-func (s tsPosSet) contains(p uint16) bool {
-	i := sort.Search(len(s.pos), func(k int) bool { return s.pos[k] >= p })
-	found := i < len(s.pos) && s.pos[i] == p
-	return found != s.neg
+type tsPosSet struct {
+	neg      bool     // if true, matches all spans of width negWidth ending at p >= minEnd where p not in excl
+	negWidth int      // span width (end - start) when neg == true
+	minEnd   uint16   // minimum valid end position when neg == true
+	excl     []uint16 // sorted, deduplicated excluded end positions when neg == true
+	spans    []tsSpan // sorted by (start, end), deduplicated when neg == false
+}
+
+func (s tsPosSet) isExcluded(endPos uint16) bool {
+	if endPos < s.minEnd {
+		return true
+	}
+	i := sort.Search(len(s.excl), func(k int) bool { return s.excl[k] >= endPos })
+	return i < len(s.excl) && s.excl[i] == endPos
+}
+
+func sortDedupSpans(in []tsSpan) []tsSpan {
+	if len(in) <= 1 {
+		return in
+	}
+	sort.Slice(in, func(i, j int) bool {
+		if in[i].start != in[j].start {
+			return in[i].start < in[j].start
+		}
+		return in[i].end < in[j].end
+	})
+	out := in[:0]
+	for _, s := range in {
+		if len(out) == 0 || out[len(out)-1] != s {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func spanEnds(spans []tsSpan) []uint16 {
+	if len(spans) == 0 {
+		return nil
+	}
+	ends := make([]uint16, len(spans))
+	for i, s := range spans {
+		ends[i] = s.end
+	}
+	sort.Slice(ends, func(i, j int) bool { return ends[i] < ends[j] })
+	out := ends[:0]
+	for _, e := range ends {
+		if len(out) == 0 || out[len(out)-1] != e {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func intersectSpans(a, b []tsSpan) []tsSpan {
+	var out []tsSpan
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		if a[i] == b[j] {
+			out = append(out, a[i])
+			i, j = i+1, j+1
+		} else if a[i].start < b[j].start || (a[i].start == b[j].start && a[i].end < b[j].end) {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
 }
 
 func combineSortedU16(a, b []uint16, mode uint8) []uint16 {
@@ -893,7 +960,7 @@ func combineSortedU16(a, b []uint16, mode uint8) []uint16 {
 func evalTSPositions(q *tsQueryNode, vec tsVector) tsPosSet {
 	switch q.kind {
 	case tsqWord:
-		var ps []uint16
+		var spans []tsSpan
 		idx := sort.Search(len(vec.lexemes), func(i int) bool { return vec.lexemes[i].word >= q.word })
 		for i := idx; i < len(vec.lexemes); i++ {
 			lex := vec.lexemes[i]
@@ -902,68 +969,143 @@ func evalTSPositions(q *tsQueryNode, vec tsVector) tsPosSet {
 			}
 			for _, p := range lex.pos {
 				if q.weight == 0 || q.weight&tsWeightBit(p.weight) != 0 {
-					ps = append(ps, p.pos)
+					spans = append(spans, tsSpan{start: p.pos, end: p.pos})
 				}
 			}
 		}
-		if len(ps) > 1 {
-			sort.Slice(ps, func(i, j int) bool { return ps[i] < ps[j] })
-			dedup := ps[:0]
-			for _, p := range ps {
-				if len(dedup) == 0 || dedup[len(dedup)-1] != p {
-					dedup = append(dedup, p)
-				}
-			}
-			ps = dedup
-		}
-		return tsPosSet{pos: ps}
+		return tsPosSet{spans: sortDedupSpans(spans)}
 	case tsqNot:
+		if q.left.kind == tsqNot {
+			return evalTSPositions(q.left.left, vec)
+		}
 		ch := evalTSPositions(q.left, vec)
-		return tsPosSet{neg: !ch.neg, pos: ch.pos}
+		if ch.neg {
+			return tsPosSet{}
+		}
+		w := 0
+		if len(ch.spans) > 0 {
+			w = int(ch.spans[0].end - ch.spans[0].start)
+			for _, s := range ch.spans[1:] {
+				if int(s.end-s.start) != w {
+					w = 0
+					break
+				}
+			}
+		}
+		return tsPosSet{neg: true, negWidth: w, minEnd: uint16(1 + w), excl: spanEnds(ch.spans)}
 	case tsqOr:
 		l, r := evalTSPositions(q.left, vec), evalTSPositions(q.right, vec)
 		switch {
 		case !l.neg && !r.neg:
-			return tsPosSet{pos: combineSortedU16(l.pos, r.pos, 0)}
+			all := make([]tsSpan, 0, len(l.spans)+len(r.spans))
+			all = append(all, l.spans...)
+			all = append(all, r.spans...)
+			return tsPosSet{spans: sortDedupSpans(all)}
 		case l.neg && r.neg:
-			return tsPosSet{neg: true, pos: combineSortedU16(l.pos, r.pos, 1)}
+			minE := l.minEnd
+			if r.minEnd < minE {
+				minE = r.minEnd
+			}
+			return tsPosSet{neg: true, negWidth: l.negWidth, minEnd: minE, excl: combineSortedU16(l.excl, r.excl, 1)}
 		case l.neg:
-			return tsPosSet{neg: true, pos: combineSortedU16(l.pos, r.pos, 2)}
+			return tsPosSet{neg: true, negWidth: l.negWidth, minEnd: l.minEnd, excl: combineSortedU16(l.excl, spanEnds(r.spans), 2)}
 		default:
-			return tsPosSet{neg: true, pos: combineSortedU16(r.pos, l.pos, 2)}
+			return tsPosSet{neg: true, negWidth: r.negWidth, minEnd: r.minEnd, excl: combineSortedU16(r.excl, spanEnds(l.spans), 2)}
 		}
 	case tsqAnd:
 		l, r := evalTSPositions(q.left, vec), evalTSPositions(q.right, vec)
 		switch {
 		case !l.neg && !r.neg:
-			return tsPosSet{pos: combineSortedU16(l.pos, r.pos, 1)}
+			return tsPosSet{spans: intersectSpans(l.spans, r.spans)}
 		case l.neg && r.neg:
-			return tsPosSet{neg: true, pos: combineSortedU16(l.pos, r.pos, 0)}
+			minE := l.minEnd
+			if r.minEnd > minE {
+				minE = r.minEnd
+			}
+			return tsPosSet{neg: true, negWidth: l.negWidth, minEnd: minE, excl: combineSortedU16(l.excl, r.excl, 0)}
 		case l.neg:
-			return tsPosSet{pos: combineSortedU16(r.pos, l.pos, 2)}
+			var out []tsSpan
+			for _, s := range r.spans {
+				if !l.isExcluded(s.end) {
+					out = append(out, s)
+				}
+			}
+			return tsPosSet{spans: out}
 		default:
-			return tsPosSet{pos: combineSortedU16(l.pos, r.pos, 2)}
+			var out []tsSpan
+			for _, s := range l.spans {
+				if !r.isExcluded(s.end) {
+					out = append(out, s)
+				}
+			}
+			return tsPosSet{spans: out}
 		}
 	case tsqPhrase:
 		l, r, d := evalTSPositions(q.left, vec), evalTSPositions(q.right, vec), q.dist
-		var out []uint16
 		switch {
-		case !l.neg:
-			for _, lp := range l.pos {
-				if t := int(lp) + d; t >= 1 && t <= maxTSVectorPos && r.contains(uint16(t)) {
-					out = append(out, uint16(t))
+		case !l.neg && !r.neg:
+			var out []tsSpan
+			for _, ls := range l.spans {
+				target := int(ls.end) + d
+				if target < 1 || target > maxTSVectorPos {
+					continue
+				}
+				t16 := uint16(target)
+				idx := sort.Search(len(r.spans), func(i int) bool { return r.spans[i].start >= t16 })
+				for i := idx; i < len(r.spans) && r.spans[i].start == t16; i++ {
+					out = append(out, tsSpan{start: ls.start, end: r.spans[i].end})
 				}
 			}
-			return tsPosSet{pos: out}
-		case !r.neg:
-			for _, rp := range r.pos {
-				if src := int(rp) - d; src >= 1 && l.contains(uint16(src)) {
-					out = append(out, rp)
+			return tsPosSet{spans: sortDedupSpans(out)}
+		case !l.neg && r.neg:
+			var out []tsSpan
+			for _, ls := range l.spans {
+				re := int(ls.end) + d + r.negWidth
+				if re >= int(r.minEnd) && re <= maxTSVectorPos && !r.isExcluded(uint16(re)) {
+					out = append(out, tsSpan{start: ls.start, end: uint16(re)})
 				}
 			}
-			return tsPosSet{pos: out}
+			return tsPosSet{spans: sortDedupSpans(out)}
+		case l.neg && !r.neg:
+			var out []tsSpan
+			for _, rs := range r.spans {
+				le := int(rs.start) - d
+				if le >= int(l.minEnd) && le <= maxTSVectorPos && !l.isExcluded(uint16(le)) {
+					out = append(out, tsSpan{start: uint16(le - l.negWidth), end: rs.end})
+				}
+			}
+			return tsPosSet{spans: sortDedupSpans(out)}
 		default:
-			return tsPosSet{neg: true}
+			w := l.negWidth + d + r.negWidth
+			shift := d + r.negWidth
+			minE := 1 + w
+			if cand := int(l.minEnd) + shift; cand > minE {
+				minE = cand
+			}
+			if int(r.minEnd) > minE {
+				minE = int(r.minEnd)
+			}
+			if minE > maxTSVectorPos+1 {
+				minE = maxTSVectorPos + 1
+			}
+			shiftedL := make([]uint16, 0, len(l.excl))
+			for _, le := range l.excl {
+				if re := int(le) + shift; re >= minE && re <= maxTSVectorPos {
+					shiftedL = append(shiftedL, uint16(re))
+				}
+			}
+			filteredR := make([]uint16, 0, len(r.excl))
+			for _, re := range r.excl {
+				if int(re) >= minE && int(re) <= maxTSVectorPos {
+					filteredR = append(filteredR, re)
+				}
+			}
+			return tsPosSet{
+				neg:      true,
+				negWidth: w,
+				minEnd:   uint16(minE),
+				excl:     combineSortedU16(shiftedL, filteredR, 0),
+			}
 		}
 	default:
 		return tsPosSet{}
