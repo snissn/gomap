@@ -160,7 +160,7 @@ func TestIndexDDLNamesW5_InTransaction(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	w5Exec(t, db, `CREATE TABLE t (a INT, b TEXT)`)
+	w5Exec(t, db, `CREATE TABLE t (id BIGINT PRIMARY KEY, a INT, b TEXT) ENGINE = row`)
 	w5Exec(t, db, `CREATE INDEX ON t (a)`)
 
 	tx, err := db.Begin()
