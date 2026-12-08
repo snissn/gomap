@@ -406,6 +406,54 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	return flushErr
 }
 
+// retireColumnarBufferForDrop discards any unsealed in-memory L0 columnar
+// buffer for a dropped collection, stops any attached background compaction
+// worker, and unregisters its checkpoint/close hooks so subsequent checkpoints
+// and same-name collection recreations start clean.
+func (m *CollectionManager) retireColumnarBufferForDrop(name string) {
+	if m == nil || m.db == nil || name == "" {
+		return
+	}
+	var workers []*BackgroundColumnCompactionController
+	typedColumnBgWorkers.Range(func(key, value any) bool {
+		col, _ := key.(*Collection)
+		ctrl, _ := value.(*BackgroundColumnCompactionController)
+		if col != nil && ctrl != nil && col.db == m.db && col.currentMeta().Name == name {
+			workers = append(workers, ctrl)
+		}
+		return true
+	})
+	for _, ctrl := range workers {
+		ctrl.Stop()
+	}
+
+	key := typedColumnL0BufferKey{db: m.db, name: name}
+	raw, loaded := typedColumnL0Buffers.Load(key)
+	if !loaded {
+		return
+	}
+	state := raw.(*typedColumnL0BufferState)
+	state.flushMu.Lock()
+	state.mu.Lock()
+	alreadyClosed := state.closed.Swap(true)
+	state.batches = nil
+	state.bufferedRows = 0
+	state.bufferedBytes = 0
+	state.pendingRows.Store(0)
+	state.mu.Unlock()
+	typedColumnL0Buffers.CompareAndDelete(key, state)
+	state.flushMu.Unlock()
+
+	if !alreadyClosed {
+		if state.unregisterBarrier != nil {
+			state.unregisterBarrier()
+		}
+		if state.unregisterClose != nil {
+			state.unregisterClose()
+		}
+	}
+}
+
 func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 	if m == nil {
 		return nil
@@ -492,24 +540,17 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 		return TypedColumnL0BufferFlushStats{}, nil
 	}
 	cfg, enabled := typedColumnL0BufferConfigFor(c)
-	if !enabled {
-		insertedIDs, err := c.InsertBatch(ids, documents)
-		if err != nil {
-			return TypedColumnL0BufferFlushStats{}, err
-		}
-		var totalBytes int64
-		for i := range documents {
-			totalBytes += int64(len(ids[i]) + len(documents[i]))
-		}
-		return TypedColumnL0BufferFlushStats{
-			Flushed:      true,
-			FlushedRows:  len(documents),
-			FlushedBytes: totalBytes,
-			InsertedIDs:  insertedIDs,
-		}, nil
+	// Native collection handles (c.db == nil) and collections without L0Buffer
+	// enabled delegate directly to InsertBatch so no nil buffer state is ever
+	// dereferenced.
+	if !enabled || c.db == nil {
+		return c.insertBatchColumnarDirect(ids, documents)
 	}
 
 	state := getTypedColumnL0BufferState(c, true)
+	if state == nil {
+		return c.insertBatchColumnarDirect(ids, documents)
+	}
 	var batchBytes int64
 	clonedIDs := make([][]byte, len(ids))
 	clonedDocs := make([][]byte, len(documents))
@@ -545,6 +586,23 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 		Flushed:       false,
 		BufferedRows:  curRows,
 		BufferedBytes: curBytes,
+	}, nil
+}
+
+func (c *Collection) insertBatchColumnarDirect(ids, documents [][]byte) (TypedColumnL0BufferFlushStats, error) {
+	insertedIDs, err := c.InsertBatch(ids, documents)
+	if err != nil {
+		return TypedColumnL0BufferFlushStats{}, err
+	}
+	var totalBytes int64
+	for i := range documents {
+		totalBytes += int64(len(ids[i]) + len(documents[i]))
+	}
+	return TypedColumnL0BufferFlushStats{
+		Flushed:      true,
+		FlushedRows:  len(documents),
+		FlushedBytes: totalBytes,
+		InsertedIDs:  insertedIDs,
 	}, nil
 }
 

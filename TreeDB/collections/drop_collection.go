@@ -354,6 +354,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	for _, domain := range retiringDomains {
 		domain.stopUpdateCombiner()
 	}
+	m.retireColumnarBufferForDrop(name)
 
 	return true, nil
 }

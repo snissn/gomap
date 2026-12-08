@@ -907,3 +907,108 @@ func TestL0BufferRetainsBatchOnTransientFlushError(t *testing.T) {
 		}
 	}
 }
+
+func TestL0BufferDropCheckpointRecreateLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	col := tieredCompactCreateCollection(t, mgr, "drop_recreate_events", cfg)
+
+	// Buffer rows below threshold so they sit in memory with registered hooks.
+	ids1, docs1 := tieredCompactMakeBatch(1, 5)
+	if res, err := col.InsertBatchColumnarBuffered(ids1, docs1); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered before drop: res=%+v err=%v", res, err)
+	}
+	if got := col.ColumnarBufferStats().BufferedRows; got != 5 {
+		t.Fatalf("BufferedRows before drop=%d want 5", got)
+	}
+
+	// Drop the collection: must retire buffer and unregister checkpoint/close hooks.
+	dropped, err := mgr.DropCollection("drop_recreate_events")
+	if err != nil || !dropped {
+		t.Fatalf("DropCollection: dropped=%v err=%v", dropped, err)
+	}
+
+	// Checkpoint must succeed without attempting to flush the dropped collection's stale buffer.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after DropCollection: %v", err)
+	}
+
+	// Recreate the same collection name and verify fresh buffering + flush + read work cleanly.
+	col2 := tieredCompactCreateCollection(t, mgr, "drop_recreate_events", cfg)
+	if got := col2.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows on recreated collection=%d want 0", got)
+	}
+	ids2, docs2 := tieredCompactMakeBatch(100, 4)
+	if res, err := col2.InsertBatchColumnarBuffered(ids2, docs2); err != nil || res.Flushed {
+		t.Fatalf("InsertBatchColumnarBuffered after recreate: res=%+v err=%v", res, err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after recreate: %v", err)
+	}
+	for _, id := range ids2 {
+		doc, getErr := col2.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) on recreated collection: len=%d err=%v", id, len(doc), getErr)
+		}
+	}
+	// Old pre-drop rows must not be resurrected.
+	if doc, getErr := col2.Get(ids1[0]); getErr == nil && len(doc) > 0 {
+		t.Fatalf("pre-drop row %s was resurrected on recreated collection", ids1[0])
+	}
+}
+
+func TestL0BufferNativeHandleSafePassthrough(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	col := tieredCompactCreateCollection(t, mgr, "native_guard_events", cfg)
+
+	// Simulate a native collection handle where c.db == nil: must never panic
+	// or dereference a nil buffer state on InsertBatchColumnarBuffered,
+	// FlushColumnarBuffer, ColumnarBufferStats, or WithColumnarReadSnapshot.
+	nativeHandle := &Collection{
+		name:    col.name,
+		manager: col.manager,
+		db:      nil,
+	}
+	nativeHandle.setMeta(col.currentMeta())
+
+	if stats, err := nativeHandle.FlushColumnarBuffer(); err != nil || stats.Flushed {
+		t.Fatalf("nativeHandle FlushColumnarBuffer: stats=%+v err=%v", stats, err)
+	}
+	if stats := nativeHandle.ColumnarBufferStats(); stats.BufferedRows != 0 {
+		t.Fatalf("nativeHandle ColumnarBufferStats=%+v want 0 buffered", stats)
+	}
+	called := false
+	if err := nativeHandle.WithColumnarReadSnapshot(context.Background(), func() error {
+		called = true
+		return nil
+	}); err != nil || !called {
+		t.Fatalf("nativeHandle WithColumnarReadSnapshot: called=%v err=%v", called, err)
+	}
+	ids, docs := tieredCompactMakeBatch(1, 2)
+	// Without a backing nativeJSON or db, InsertBatch returns errCollectionDBNil
+	// cleanly instead of panicking on a nil buffer state.
+	if _, err := nativeHandle.InsertBatchColumnarBuffered(ids, docs); err == nil {
+		t.Fatal("expected error from unbacked nativeHandle InsertBatchColumnarBuffered, got nil")
+	}
+}
