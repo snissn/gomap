@@ -182,6 +182,9 @@ func expandQualifiedStars(items []SelectItem, spans []starSourceSpan, src *memTa
 					expr = &IdentExpr{Parts: append(strings.Split(sp.alias, "."), colName)}
 				} else {
 					key := fmt.Sprintf("__src_slot_%d", colIdx)
+					for _, taken := src.colIndex[key]; taken; _, taken = src.colIndex[key] {
+						key = "_" + key
+					}
 					src.colIndex[key] = colIdx
 					expr = &IdentExpr{Parts: []string{key}}
 				}

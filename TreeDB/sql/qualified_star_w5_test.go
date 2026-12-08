@@ -99,12 +99,12 @@ func TestQualifiedStarW5_Expansion(t *testing.T) {
 		{`SELECT qs_a.* FROM public.qs_a ORDER BY id`, aCols, aRows},
 		{
 			`SELECT t1.*, t2.c FROM qs_a t1 JOIN qs_c t2 ON t1.id = t2.id ORDER BY t1.id`,
-			concat(aCols, []string{"c"}),
+			concat(aCols, []string{"t2.c"}),
 			[][]string{concat(aRows[0], []string{"p"}), concat(aRows[1], []string{"q"})},
 		},
 		{
 			`SELECT t2.*, t1.b FROM qs_a t1 JOIN qs_c t2 ON t1.id = t2.id ORDER BY t1.id`,
-			concat(cCols, []string{"b"}),
+			concat(cCols, []string{"t1.b"}),
 			[][]string{concat(cRows[0], []string{"x"}), concat(cRows[1], []string{"y"})},
 		},
 		{
