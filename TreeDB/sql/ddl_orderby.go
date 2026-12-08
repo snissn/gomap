@@ -287,19 +287,71 @@ func FormatShowCreateTable(meta collections.CollectionMeta) string {
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		for _, col := range meta.Options.RowSchema.Columns {
 			typeStr := formatSQLColumnTypeForShowCreate(col.Type, col.ArrayElementType)
-			if col.Type == collections.RowColFloat32Vector {
+			if col.AutoIncrement && col.Type == collections.RowColInt64 {
+				typeStr = "BIGSERIAL"
+			} else if col.Type == collections.RowColFloat32Vector {
 				if dim := vectorDimsByCol[col.Name]; dim > 0 {
 					typeStr = fmt.Sprintf("VECTOR(%d)", dim)
 				}
 			}
 			def := quoteShowCreateIdent(col.Name) + " " + typeStr
-			if !col.Nullable {
+			if !col.Nullable && !col.AutoIncrement {
 				def += " NOT NULL"
 			}
 			if col.PrimaryKey {
 				def += " PRIMARY KEY"
 			}
 			colDefs = append(colDefs, def)
+		}
+		for _, cc := range meta.Options.RowSchema.CheckConstraints {
+			var cb strings.Builder
+			if cc.Name != "" {
+				cb.WriteString("CONSTRAINT ")
+				cb.WriteString(quoteShowCreateIdent(cc.Name))
+				cb.WriteByte(' ')
+			}
+			cb.WriteString("CHECK (")
+			cb.WriteString(cc.Expr)
+			cb.WriteByte(')')
+			colDefs = append(colDefs, cb.String())
+		}
+		for _, fk := range meta.Options.RowSchema.ForeignKeys {
+			var fb strings.Builder
+			if fk.Name != "" {
+				fb.WriteString("CONSTRAINT ")
+				fb.WriteString(quoteShowCreateIdent(fk.Name))
+				fb.WriteByte(' ')
+			}
+			qCols := make([]string, len(fk.Columns))
+			for i, c := range fk.Columns {
+				qCols[i] = quoteShowCreateIdent(c)
+			}
+			qRefCols := make([]string, len(fk.RefColumns))
+			for i, c := range fk.RefColumns {
+				qRefCols[i] = quoteShowCreateIdent(c)
+			}
+			fb.WriteString("FOREIGN KEY (")
+			fb.WriteString(strings.Join(qCols, ", "))
+			fb.WriteString(") REFERENCES ")
+			fb.WriteString(quoteShowCreateTableName(fk.RefTable))
+			fb.WriteString(" (")
+			fb.WriteString(strings.Join(qRefCols, ", "))
+			fb.WriteByte(')')
+			if fk.OnDelete != "" {
+				fb.WriteString(" ON DELETE ")
+				fb.WriteString(fk.OnDelete)
+			}
+			if fk.OnUpdate != "" {
+				fb.WriteString(" ON UPDATE ")
+				fb.WriteString(fk.OnUpdate)
+			}
+			if fk.Deferrable {
+				fb.WriteString(" DEFERRABLE")
+				if fk.InitiallyDeferred {
+					fb.WriteString(" INITIALLY DEFERRED")
+				}
+			}
+			colDefs = append(colDefs, fb.String())
 		}
 	} else if layoutErr == nil && len(layout.Fields) > 0 {
 		for _, field := range layout.Fields {

@@ -349,3 +349,34 @@ func TestOrderBy_ShowCreateTableHybridVectorDims(t *testing.T) {
 		t.Fatalf("SHOW CREATE TABLE hybrid_vecs = (%q, %q), want VECTOR(3) and ORDER BY (id)", tbl, ddl)
 	}
 }
+
+func TestOrderBy_ShowCreateTableConstraintsAndSerial(t *testing.T) {
+	dir := t.TempDir()
+	_, db, closeFn := orderbyOpenDB(t, dir, true)
+	defer closeFn()
+
+	if _, err := db.Exec(`CREATE TABLE parents (id BIGSERIAL PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE parents: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE children (id BIGSERIAL PRIMARY KEY, parent_id BIGINT NOT NULL, score BIGINT NOT NULL, CONSTRAINT chk_score CHECK (score >= 0), CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parents (id) ON DELETE CASCADE) ENGINE = row ORDER BY (parent_id, id)`); err != nil {
+		t.Fatalf("CREATE TABLE children: %v", err)
+	}
+
+	var tbl, ddl string
+	if err := db.QueryRow(`SHOW CREATE TABLE children`).Scan(&tbl, &ddl); err != nil {
+		t.Fatalf("SHOW CREATE TABLE children: %v", err)
+	}
+	for _, want := range []string{
+		"id BIGSERIAL PRIMARY KEY",
+		"CONSTRAINT chk_score CHECK (",
+		"CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES parents (id) ON DELETE CASCADE",
+		"ORDER BY (parent_id, id)",
+	} {
+		if !strings.Contains(ddl, want) {
+			t.Fatalf("SHOW CREATE TABLE children = %q, missing %q", ddl, want)
+		}
+	}
+	if _, err := tdbsql.Parse(ddl); err != nil {
+		t.Fatalf("Parse(SHOW CREATE TABLE children %q): %v", ddl, err)
+	}
+}
