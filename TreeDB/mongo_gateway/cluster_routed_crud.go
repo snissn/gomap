@@ -93,7 +93,9 @@ type routedRetryableWriteKey struct {
 type routedRetryableWriteEntry struct {
 	fingerprint [32]byte
 	done        chan struct{}
+	inFlight    bool
 	completed   bool
+	attempt     uint64
 	reply       wire.Document
 }
 
@@ -226,6 +228,31 @@ func isRoutedRetryableReplyOK(reply wire.Document) bool {
 	return false
 }
 
+func isRoutedRetryableReplyAmbiguous(reply wire.Document, err error) bool {
+	if errors.Is(err, collections.ErrCommitAmbiguous) {
+		return true
+	}
+	if len(reply) == 0 {
+		return false
+	}
+	raw := bson.Raw(reply)
+	if labelsVal := raw.Lookup("errorLabels"); !labelsVal.IsZero() {
+		if arr, ok := labelsVal.ArrayOK(); ok {
+			if vals, vErr := arr.Values(); vErr == nil {
+				for _, v := range vals {
+					if s, ok := v.StringValueOK(); ok && s == "UnknownTransactionCommitResult" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if code, ok := strictBSONInt64(raw.Lookup("code")); ok && int32(code) == commandCodeShutdownInProgress {
+		return true
+	}
+	return false
+}
+
 func (s *Server) executeRoutedRetryableWrite(
 	ctx context.Context,
 	command wire.Document,
@@ -244,10 +271,10 @@ func (s *Server) executeRoutedRetryableWrite(
 		return fn("")
 	}
 	fp := computeRoutedRetryFingerprint(commandName, db, collection, command, sequences)
-	detTxnID := fmt.Sprintf("routed-retry:%x:%d:%t:%d:%x", key.sessionUUID, key.txnNumber, key.hasStmtID, key.stmtID, fp[:8])
 	cache := s.routedRetryCache()
 
 	cache.mu.Lock()
+	var entry *routedRetryableWriteEntry
 	if existing, ok := cache.entries[key]; ok {
 		if existing.completed {
 			fpMatch := existing.fingerprint == fp
@@ -258,50 +285,67 @@ func (s *Server) executeRoutedRetryableWrite(
 			}
 			return replyCopy, nil
 		}
-		done := existing.done
-		cache.mu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return readCommandError(ctx, ctx.Err())
-		}
-		cache.mu.Lock()
-		if existing.completed {
-			fpMatch := existing.fingerprint == fp
-			replyCopy := wire.Document(append([]byte(nil), existing.reply...))
+		if existing.inFlight {
+			done := existing.done
 			cache.mu.Unlock()
-			if !fpMatch {
-				return commandError(commandCodeBadValue, "BadValue", "retryable write (lsid, txnNumber) payload mismatch")
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return readCommandError(ctx, ctx.Err())
 			}
-			return replyCopy, nil
+			cache.mu.Lock()
+			if existing.completed {
+				fpMatch := existing.fingerprint == fp
+				replyCopy := wire.Document(append([]byte(nil), existing.reply...))
+				cache.mu.Unlock()
+				if !fpMatch {
+					return commandError(commandCodeBadValue, "BadValue", "retryable write (lsid, txnNumber) payload mismatch")
+				}
+				return replyCopy, nil
+			}
+			cache.mu.Unlock()
+			return commandError(mongoTxnCodeWriteConflict, "WriteConflict", "WriteConflict error: concurrent retryable write in progress")
 		}
-		cache.mu.Unlock()
-		return commandError(mongoTxnCodeWriteConflict, "WriteConflict", "WriteConflict error: concurrent retryable write in progress")
-	}
-
-	entry := &routedRetryableWriteEntry{
-		fingerprint: fp,
-		done:        make(chan struct{}),
-	}
-	cache.entries[key] = entry
-	cache.mu.Unlock()
-
-	reply, execErr := fn(detTxnID)
-
-	cache.mu.Lock()
-	if execErr == nil && isRoutedRetryableReplyOK(reply) {
-		entry.completed = true
-		entry.reply = wire.Document(append([]byte(nil), reply...))
+		if existing.fingerprint != fp {
+			cache.mu.Unlock()
+			return commandError(commandCodeBadValue, "BadValue", "retryable write (lsid, txnNumber) payload mismatch")
+		}
+		existing.inFlight = true
+		existing.done = make(chan struct{})
+		entry = existing
+	} else {
+		entry = &routedRetryableWriteEntry{
+			fingerprint: fp,
+			done:        make(chan struct{}),
+			inFlight:    true,
+		}
+		cache.entries[key] = entry
 		cache.order = append(cache.order, key)
 		for len(cache.entries) > maxRoutedRetryableWriteCacheEntries && len(cache.order) > 0 {
 			oldest := cache.order[0]
 			cache.order = cache.order[1:]
-			if e, exists := cache.entries[oldest]; exists && e.completed {
+			if e, exists := cache.entries[oldest]; exists && !e.inFlight {
 				delete(cache.entries, oldest)
 			}
 		}
-	} else {
-		delete(cache.entries, key)
+	}
+	attempt := entry.attempt
+	cache.mu.Unlock()
+
+	detTxnID := fmt.Sprintf("routed-retry:%x:%d:%t:%d:%x:a%d", key.sessionUUID, key.txnNumber, key.hasStmtID, key.stmtID, fp[:8], attempt)
+	reply, execErr := fn(detTxnID)
+
+	cache.mu.Lock()
+	entry.inFlight = false
+	if execErr == nil && isRoutedRetryableReplyOK(reply) {
+		entry.completed = true
+		entry.reply = wire.Document(append([]byte(nil), reply...))
+	} else if !isRoutedRetryableReplyAmbiguous(reply, execErr) {
+		// Definitive non-ambiguous failure (e.g. prepare abort / WriteConflict):
+		// advance attempt so the next retry allocates a fresh 2PC txnID instead
+		// of hitting ErrTwoPCAlreadyAborted. Ambiguous commits keep the same
+		// attempt so replay deduplicates via 2PC recovery.
+		entry.attempt++
 	}
 	close(entry.done)
 	cache.mu.Unlock()
