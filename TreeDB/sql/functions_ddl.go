@@ -786,6 +786,19 @@ func expandExprSliceFuncs(snap *funcCatalogSnapshot, exprs []Expr, depth int) ([
 	return mapSliceCOW(exprs, func(e Expr) (Expr, bool, error) { return expandExprFuncs(snap, e, depth) })
 }
 
+func expandTableFuncFuncs(snap *funcCatalogSnapshot, tf *TableFunc) (*TableFunc, bool, error) {
+	if tf == nil || len(tf.Args) == 0 {
+		return tf, false, nil
+	}
+	args, ch, err := expandExprSliceFuncs(snap, tf.Args, 0)
+	if err != nil || !ch {
+		return tf, false, err
+	}
+	cp := *tf
+	cp.Args = args
+	return &cp, true, nil
+}
+
 func expandJoinClauseFuncs(snap *funcCatalogSnapshot, j *JoinClause) (*JoinClause, bool, error) {
 	if j == nil {
 		return nil, false, nil
@@ -794,12 +807,16 @@ func expandJoinClauseFuncs(snap *funcCatalogSnapshot, j *JoinClause) (*JoinClaus
 	if err != nil {
 		return nil, false, err
 	}
+	tf, tfCh, err := expandTableFuncFuncs(snap, j.TableFunc)
+	if err != nil {
+		return nil, false, err
+	}
 	onExpr, onCh, err := expandExprFuncs(snap, j.OnExpr, 0)
-	if err != nil || (!subCh && !onCh) {
+	if err != nil || (!subCh && !tfCh && !onCh) {
 		return j, false, err
 	}
 	cp := *j
-	cp.Subquery, cp.OnExpr = sub, onExpr
+	cp.Subquery, cp.TableFunc, cp.OnExpr = sub, tf, onExpr
 	return &cp, true, nil
 }
 
@@ -841,6 +858,11 @@ func expandSelectStmtFuncs(snap *funcCatalogSnapshot, sel *SelectStmt) (*SelectS
 		return nil, false, err
 	} else if ch {
 		cp.From.Subquery, changed = sub, true
+	}
+	if tf, ch, err := expandTableFuncFuncs(snap, sel.From.TableFunc); err != nil {
+		return nil, false, err
+	} else if ch {
+		cp.From.TableFunc, changed = tf, true
 	}
 	if j, ch, err := expandJoinClauseFuncs(snap, sel.Join); err != nil {
 		return nil, false, err
@@ -1094,27 +1116,65 @@ func expandExprFuncs(snap *funcCatalogSnapshot, e Expr, depth int) (Expr, bool, 
 					if err != nil {
 						return nil, false, false, err
 					}
-					if entry.def.Strict {
-						for _, a := range args {
-							if lit, ok := a.(*LiteralExpr); ok && lit.Val.IsNullOrMissing() {
-								return &LiteralExpr{Val: query.NullValue()}, true, false, nil
+					refCounts := countFuncBodyParamRefs(entry.bodyExpr, entry.def.Name, entry.byName, len(args))
+					for i, a := range args {
+						if !exprHasVolatileFunc(snap, a) {
+							continue
+						}
+						strictChecks := 0
+						if entry.def.Strict {
+							if lit, ok := a.(*LiteralExpr); !ok || lit.Val.IsNullOrMissing() {
+								strictChecks = 1
 							}
 						}
+						unusedCheck := 0
+						if refCounts[i] == 0 && strictChecks == 0 {
+							unusedCheck = 1
+						}
+						if total := refCounts[i] + strictChecks + unusedCheck; total != 1 {
+							return nil, false, false, fmt.Errorf("%w: volatile argument expression cannot be evaluated %d times in SQL function %q", ErrUnsupportedSQL, total, entry.def.Name)
+						}
+					}
+					castArgs := make([]Expr, len(args))
+					var unusedCheckArgs []Expr
+					hasLitNull := false
+					for i, a := range args {
+						paramType := entry.argTypes[i]
+						if lit, ok := a.(*LiteralExpr); ok {
+							if lit.Val.IsNullOrMissing() {
+								hasLitNull = true
+								castArgs[i] = a
+							} else {
+								castVal, cerr := evalSQLCastValue(lit.Val, paramType)
+								if cerr != nil {
+									return nil, false, false, cerr
+								}
+								castArgs[i] = &LiteralExpr{Val: castVal}
+							}
+						} else {
+							castArgs[i] = &CastExpr{Expr: a, TargetType: paramType}
+							if refCounts[i] == 0 {
+								unusedCheckArgs = append(unusedCheckArgs, castArgs[i])
+							}
+						}
+					}
+					if entry.def.Strict && hasLitNull {
+						return &LiteralExpr{Val: query.NullValue()}, true, false, nil
 					}
 					subst, _, _ := transformExpr(entry.bodyExpr, func(be Expr) (Expr, bool, bool, error) {
 						switch b := be.(type) {
 						case *ParamExpr:
-							if b.Index >= 0 && b.Index < len(args) {
-								return args[b.Index], true, false, nil
+							if b.Index >= 0 && b.Index < len(castArgs) {
+								return castArgs[b.Index], true, false, nil
 							}
 						case *IdentExpr:
 							if len(b.Parts) == 1 {
-								if idx, ok := entry.byName[strings.ToLower(b.Parts[0])]; ok && idx < len(args) {
-									return args[idx], true, false, nil
+								if idx, ok := entry.byName[strings.ToLower(b.Parts[0])]; ok && idx < len(castArgs) {
+									return castArgs[idx], true, false, nil
 								}
 							} else if len(b.Parts) == 2 && strings.EqualFold(b.Parts[0], entry.def.Name) {
-								if idx, ok := entry.byName[strings.ToLower(b.Parts[1])]; ok && idx < len(args) {
-									return args[idx], true, false, nil
+								if idx, ok := entry.byName[strings.ToLower(b.Parts[1])]; ok && idx < len(castArgs) {
+									return castArgs[idx], true, false, nil
 								}
 							}
 						}
@@ -1125,9 +1185,9 @@ func expandExprFuncs(snap *funcCatalogSnapshot, e Expr, depth int) (Expr, bool, 
 						return nil, false, false, err
 					}
 					var result Expr = &CastExpr{Expr: expandedBody, TargetType: entry.def.ReturnType}
-					if entry.def.Strict && len(args) > 0 {
+					if entry.def.Strict && len(castArgs) > 0 {
 						var nullCond Expr
-						for _, a := range args {
+						for _, a := range castArgs {
 							if lit, ok := a.(*LiteralExpr); ok && !lit.Val.IsNullOrMissing() {
 								continue
 							}
@@ -1143,6 +1203,20 @@ func expandExprFuncs(snap *funcCatalogSnapshot, e Expr, depth int) (Expr, bool, 
 								Whens: []CaseWhen{{Cond: nullCond, Result: &LiteralExpr{Val: query.NullValue()}}},
 								Else:  result,
 							}
+						}
+					} else if len(unusedCheckArgs) > 0 {
+						var checkCond Expr
+						for _, a := range unusedCheckArgs {
+							chk := &UnaryExpr{Op: query.OpIsNull, Child: a}
+							if checkCond == nil {
+								checkCond = chk
+							} else {
+								checkCond = &BinaryExpr{Op: query.OpOr, Left: checkCond, Right: chk}
+							}
+						}
+						result = &CaseExpr{
+							Whens: []CaseWhen{{Cond: checkCond, Result: result}},
+							Else:  result,
 						}
 					}
 					return result, true, false, nil
@@ -1369,6 +1443,67 @@ func exprHasIdentOrSubquery(e Expr) bool {
 		case *IdentExpr, *SubqueryExpr, *InSubqueryExpr, *ExistsExpr, *WindowExpr:
 			found = true
 			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
+}
+
+func countFuncBodyParamRefs(body Expr, funcName string, byName map[string]int, numArgs int) []int {
+	counts := make([]int, numArgs)
+	_, _, _ = transformExpr(body, func(cur Expr) (Expr, bool, bool, error) {
+		switch b := cur.(type) {
+		case *ParamExpr:
+			if b.Index >= 0 && b.Index < numArgs {
+				counts[b.Index]++
+			}
+			return cur, false, false, nil
+		case *IdentExpr:
+			if len(b.Parts) == 1 {
+				if idx, ok := byName[strings.ToLower(b.Parts[0])]; ok && idx < numArgs {
+					counts[idx]++
+				}
+			} else if len(b.Parts) == 2 && strings.EqualFold(b.Parts[0], funcName) {
+				if idx, ok := byName[strings.ToLower(b.Parts[1])]; ok && idx < numArgs {
+					counts[idx]++
+				}
+			}
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return counts
+}
+
+func isVolatileBuiltinName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "NEXTVAL", "SETVAL", "CURRVAL", "LASTVAL",
+		"RANDOM", "GEN_RANDOM_UUID", "UUID_GENERATE_V4",
+		"CLOCK_TIMESTAMP", "TIMEOFDAY", "PG_SLEEP":
+		return true
+	}
+	return false
+}
+
+func exprHasVolatileFunc(snap *funcCatalogSnapshot, e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		if fn, ok := cur.(*FuncExpr); ok {
+			if isVolatileBuiltinName(fn.Name) {
+				found = true
+				return cur, false, false, nil
+			}
+			if snap != nil {
+				for _, c := range lookupFuncCandidates(snap, fn.Name, len(fn.Args)) {
+					if c.def.Volatility == "" || c.def.Volatility == "VOLATILE" {
+						found = true
+						return cur, false, false, nil
+					}
+				}
+			}
 		}
 		return cur, false, true, nil
 	})

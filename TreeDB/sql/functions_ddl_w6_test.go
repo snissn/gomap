@@ -328,3 +328,66 @@ func TestFunctionsDDL_W6_CloseReopenPersistence(t *testing.T) {
 	w6FuncsMustExec(t, db2, `DROP FUNCTION persist_add(int, int)`)
 	w6FuncsWantSQLState(t, db2, `DROP FUNCTION persist_add(int, int)`, "42883")
 }
+
+func TestFunctionsDDL_W6_CodexP2Regressions(t *testing.T) {
+	db, cleanup := w6FuncsOpenDB(t)
+	defer cleanup()
+
+	// 1. Volatile argument passed to multi-ref or STRICT function fails closed (never double-evaluated).
+	w6FuncsMustExec(t, db, `CREATE FUNCTION dup_val(x bigint) RETURNS bigint AS $$ SELECT x + x $$ LANGUAGE SQL`)
+	w6FuncsMustExec(t, db, `CREATE FUNCTION strict_id(x bigint) RETURNS bigint AS $$ SELECT x $$ LANGUAGE SQL STRICT`)
+	w6FuncsMustExec(t, db, `CREATE FUNCTION pass_once(x bigint) RETURNS bigint AS $$ SELECT x $$ LANGUAGE SQL`)
+
+	if _, err := db.Query(`SELECT dup_val(nextval('w6_funcs_seq'))`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("dup_val(nextval): want ErrUnsupportedSQL, got %v", err)
+	}
+	if _, err := db.Query(`SELECT strict_id(nextval('w6_funcs_seq'))`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("strict_id(nextval): want ErrUnsupportedSQL, got %v", err)
+	}
+	var seqVal int64
+	if err := db.QueryRow(`SELECT pass_once(nextval('w6_funcs_seq'))`).Scan(&seqVal); err != nil || seqVal != 1 {
+		t.Fatalf("pass_once(nextval) = (%d, %v), want (1, nil)", seqVal, err)
+	}
+
+	// 2. Enforce declared argument types even for unused parameters (literal and parameterized).
+	w6FuncsMustExec(t, db, `CREATE FUNCTION ignores_arg(x int) RETURNS int AS $$ SELECT 42 $$ LANGUAGE SQL`)
+	if _, err := db.Query(`SELECT ignores_arg('not-an-integer')`); err == nil {
+		t.Fatalf("ignores_arg('not-an-integer'): expected cast error, got nil")
+	}
+	if _, err := db.Query(`SELECT ignores_arg($1)`, "not-an-integer"); err == nil {
+		t.Fatalf("ignores_arg($1='not-an-integer'): expected cast error, got nil")
+	}
+	var ig int64
+	if err := db.QueryRow(`SELECT ignores_arg('123')`).Scan(&ig); err != nil || ig != 42 {
+		t.Fatalf("ignores_arg('123') = (%d, %v), want (42, nil)", ig, err)
+	}
+	if err := db.QueryRow(`SELECT ignores_arg($1)`, 7).Scan(&ig); err != nil || ig != 42 {
+		t.Fatalf("ignores_arg(7) = (%d, %v), want (42, nil)", ig, err)
+	}
+
+	// 3. Registered functions inside persisted views expand cleanly.
+	w6FuncsMustExec(t, db, `CREATE FUNCTION half_v(n int) RETURNS double precision AS $$ SELECT n / 2.0 $$ LANGUAGE SQL`)
+	w6FuncsMustExec(t, db, `CREATE VIEW v_half AS SELECT half_v(6) AS h`)
+	var hv float64
+	if err := db.QueryRow(`SELECT h FROM v_half`).Scan(&hv); err != nil || hv != 3.0 {
+		t.Fatalf("SELECT h FROM v_half = (%v, %v), want (3.0, nil)", hv, err)
+	}
+
+	// 4. Table-function arguments in FROM and JOIN expand registered functions.
+	rows, err := db.Query(`SELECT g FROM generate_series(1, half_v(6)::int) AS g ORDER BY g`)
+	if err != nil {
+		t.Fatalf("generate_series with user func: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []int64
+	for rows.Next() {
+		var x int64
+		if err := rows.Scan(&x); err != nil {
+			t.Fatalf("scan generate_series: %v", err)
+		}
+		got = append(got, x)
+	}
+	if len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
+		t.Fatalf("generate_series(1, half_v(6)::int) = %v, want [1 2 3]", got)
+	}
+}
