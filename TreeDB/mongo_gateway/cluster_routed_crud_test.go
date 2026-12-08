@@ -45,7 +45,7 @@ func openTestRoutedCRUDCluster(t *testing.T, ctx context.Context) (*ClusterBoots
 	})
 
 	uri := fmt.Sprintf("mongodb://%s/?directConnection=true", cluster.MongoAddr())
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetConnectTimeout(5 * time.Second).SetServerSelectionTimeout(5 * time.Second))
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetRetryWrites(false).SetConnectTimeout(5 * time.Second).SetServerSelectionTimeout(5 * time.Second))
 	if err != nil {
 		t.Fatalf("mongo.Connect(%s): %v", uri, err)
 	}
@@ -357,35 +357,25 @@ func TestClusterRoutedCRUD_TxnInteroperability(t *testing.T) {
 	}
 }
 
-func TestClusterRoutedCRUD_UpdateUpsertDuplicateCommitsPriorWritesAndLookupFailsClosed(t *testing.T) {
+func TestClusterRoutedCRUD_OrderedAndUnorderedUpdateErrorsLookupAndRetryableWrites(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	_, client := openTestRoutedCRUDCluster(t, ctx)
+	cluster, client := openTestRoutedCRUDCluster(t, ctx)
 	db := client.Database("app")
 	ledger := db.Collection("ledger")
 
-	if _, err := ledger.InsertOne(ctx, bson.D{
-		{Key: "_id", Value: "led-1"},
-		{Key: "status", Value: "open"},
-		{Key: "amount", Value: int32(100)},
+	if _, err := ledger.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "led-1"}, {Key: "status", Value: "open"}, {Key: "amount", Value: int32(100)}},
+		bson.D{{Key: "_id", Value: "led-2"}, {Key: "status", Value: "open"}, {Key: "amount", Value: int32(200)}},
+		bson.D{{Key: "_id", Value: "led-3"}, {Key: "status", Value: "open"}, {Key: "amount", Value: int32(300)}},
 	}); err != nil {
-		t.Fatalf("ledger.InsertOne: %v", err)
+		t.Fatalf("ledger.InsertMany: %v", err)
 	}
 
-	// P1 #1: Multi-entry update command where entry 0 modifies led-1 and entry 1
-	// is a non-_id upsert that collides on existing _id "led-1". Entry 0 must be
-	// durably committed before returning the duplicate-key writeError at index 1.
-	var updRes struct {
-		N           int32 `bson:"n"`
-		NModified   int32 `bson:"nModified"`
-		WriteErrors []struct {
-			Index int32  `bson:"index"`
-			Code  int32  `bson:"code"`
-			Msg   string `bson:"errmsg"`
-		} `bson:"writeErrors"`
-	}
-	if err := db.RunCommand(ctx, bson.D{
+	// 1. ordered: true — entry 0 succeeds, entry 1 fails at runtime ($inc on string),
+	// entry 2 must NOT run; entry 0 MUST be durably committed before returning writeErrors.
+	ordErr := db.RunCommand(ctx, bson.D{
 		{Key: "update", Value: "ledger"},
 		{Key: "ordered", Value: true},
 		{Key: "updates", Value: bson.A{
@@ -394,31 +384,69 @@ func TestClusterRoutedCRUD_UpdateUpsertDuplicateCommitsPriorWritesAndLookupFails
 				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "settled"}}}}},
 			},
 			bson.D{
-				{Key: "q", Value: bson.D{{Key: "status", Value: "never-matches"}}},
-				{Key: "u", Value: bson.D{{Key: "$setOnInsert", Value: bson.D{{Key: "_id", Value: "led-1"}, {Key: "amount", Value: int32(999)}}}}},
-				{Key: "upsert", Value: true},
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "status", Value: int32(1)}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-2"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "should-not-run"}}}}},
 			},
 		}},
-	}).Decode(&updRes); err != nil {
-		t.Fatalf("db.RunCommand(update ledger): %v", err)
+	}).Err()
+	var ordWriteExc mongo.WriteException
+	if !errors.As(ordErr, &ordWriteExc) || len(ordWriteExc.WriteErrors) != 1 || ordWriteExc.WriteErrors[0].Index != 1 {
+		t.Fatalf("ordered update expected WriteException with 1 error at index 1, got: %v", ordErr)
 	}
-	if updRes.N != 1 || updRes.NModified != 1 {
-		t.Fatalf("expected n=1 nModified=1, got %+v", updRes)
+	var got1, got2 bson.M
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-1"}}).Decode(&got1); err != nil {
+		t.Fatalf("FindOne(led-1): %v", err)
 	}
-	if len(updRes.WriteErrors) != 1 || updRes.WriteErrors[0].Index != 1 || updRes.WriteErrors[0].Code != commandCodeDuplicateKey {
-		t.Fatalf("expected 1 duplicate-key writeError at index 1, got %+v", updRes.WriteErrors)
+	if got1["status"] != "settled" {
+		t.Fatalf("ordered update entry 0 was not durably committed: %+v", got1)
+	}
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-2"}}).Decode(&got2); err != nil {
+		t.Fatalf("FindOne(led-2): %v", err)
+	}
+	if got2["status"] != "open" {
+		t.Fatalf("ordered update entry 2 should not have run: %+v", got2)
 	}
 
-	var after bson.M
-	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-1"}}).Decode(&after); err != nil {
-		t.Fatalf("ledger.FindOne(led-1) after partial update: %v", err)
+	// 2. ordered: false — entry 0 succeeds, entry 1 fails at runtime ($inc on string),
+	// entry 2 MUST still execute and commit alongside entry 0!
+	unordErr := db.RunCommand(ctx, bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "ordered", Value: false},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "note", Value: "u0"}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "status", Value: int32(1)}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-2"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "note", Value: "u2"}}}}},
+			},
+		}},
+	}).Err()
+	var unordWriteExc mongo.WriteException
+	if !errors.As(unordErr, &unordWriteExc) || len(unordWriteExc.WriteErrors) != 1 || unordWriteExc.WriteErrors[0].Index != 1 {
+		t.Fatalf("unordered update expected WriteException with 1 error at index 1, got: %v", unordErr)
 	}
-	if after["status"] != "settled" || after["amount"] != int32(100) {
-		t.Fatalf("prior update entry 0 was not durably committed: %+v", after)
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-1"}}).Decode(&got1); err != nil {
+		t.Fatalf("FindOne(led-1) after unordered: %v", err)
+	}
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-2"}}).Decode(&got2); err != nil {
+		t.Fatalf("FindOne(led-2) after unordered: %v", err)
+	}
+	if got1["note"] != "u0" || got2["note"] != "u2" {
+		t.Fatalf("unordered update did not commit both surviving entries: led-1=%+v led-2=%+v", got1, got2)
 	}
 
-	// P1 #2: Routed multi-shard aggregate with $lookup must fail closed with
-	// CommandNotSupported (115) rather than silently reading shard-1 local storage.
+	// 3. Routed multi-shard aggregate with $lookup must fail closed with
+	// CommandNotSupported (115).
 	_, lookupErr := ledger.Aggregate(ctx, mongo.Pipeline{
 		{{Key: "$lookup", Value: bson.D{
 			{Key: "from", Value: "accounts"},
@@ -433,5 +461,39 @@ func TestClusterRoutedCRUD_UpdateUpsertDuplicateCommitsPriorWritesAndLookupFails
 	var cmdErr mongo.CommandError
 	if !errors.As(lookupErr, &cmdErr) || cmdErr.Code != commandCodeCommandNotSupported {
 		t.Fatalf("expected CommandNotSupported (code %d) for routed $lookup, got: %v", commandCodeCommandNotSupported, lookupErr)
+	}
+
+	// 4. Retryable writes (txnNumber without transaction markers) must be rejected
+	// cleanly so replayed mutations cannot double-apply.
+	lsid := testSessionDoc(0xC7)
+	retryErr := db.RunCommand(ctx, bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "led-1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "amount", Value: int32(1)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+	}).Err()
+	if retryErr == nil {
+		t.Fatalf("expected retryable routed update with txnNumber to be rejected, got nil")
+	}
+
+	// 5. Routed find with limit: 1 on shard-2 must stop before MaxFindScanDocuments
+	// instead of scanning the entire collection and failing the scan cap.
+	prevMaxScan := cluster.MongoServer().MaxFindScanDocuments
+	cluster.MongoServer().MaxFindScanDocuments = 2
+	defer func() { cluster.MongoServer().MaxFindScanDocuments = prevMaxScan }()
+
+	cur, err := ledger.Find(ctx, bson.D{}, options.Find().SetLimit(1))
+	if err != nil {
+		t.Fatalf("ledger.Find(limit=1) with MaxFindScanDocuments=2 on 3 docs: %v", err)
+	}
+	var limited []bson.M
+	if err := cur.All(ctx, &limited); err != nil {
+		t.Fatalf("cur.All(limit=1): %v", err)
+	}
+	if len(limited) != 1 {
+		t.Fatalf("expected 1 doc from limit=1 find, got %d", len(limited))
 	}
 }
