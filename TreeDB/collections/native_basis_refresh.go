@@ -3,6 +3,8 @@ package collections
 import (
 	"bytes"
 	"errors"
+	"sort"
+	"strings"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -21,7 +23,9 @@ type nativeBasisRefreshScratch struct {
 	allocator                 backenddb.NativeSemanticAllocator
 	leaves                    backenddb.NativeMaintenanceLeafReader
 	beforeReader, afterReader backenddb.SnapshotRootReader
+	beforeSysRoot             uint64
 	beforeRoot, afterRoot     bool
+	hasPendingCatalog         bool
 	key                       [page.PageSize]byte
 	beforeKey, afterKey       [page.PageSize]byte
 	beforeLeaf, afterLeaf     [page.PageSize]byte
@@ -99,31 +103,150 @@ func (s *nativeBasisRefreshScratch) unchanged(prefix, collection string) (raw []
 	}
 	return current, currentFound, nil
 }
-func (s *nativeBasisRefreshScratch) collection(c *nativeCollectionState) error {
+func collectionHasPersistedDomain(c *nativeCollectionState) bool {
+	if c == nil || c.domains == nil {
+		return false
+	}
+	persisted := false
+	c.domains.Scan(func(_ string, d *nativeDomainState) bool {
+		if d != nil && (d.catalogRoot != 0 || d.baseRoot != 0) {
+			persisted = true
+			return false
+		}
+		return true
+	})
+	return persisted
+}
+
+func (s *nativeBasisRefreshScratch) findPersistedNameByIncarnation(incarnation uint64) (string, bool, error) {
+	if !s.beforeRoot || s.beforeSysRoot == 0 {
+		return "", false, nil
+	}
+	prefix := []byte(nativeCatalogIncarnationPrefix)
+	it, err := s.before.IteratorAtRoot(s.beforeSysRoot, prefix, prefixEnd(prefix))
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = it.Close() }()
+	var matched string
+	for ; it.Valid(); it.Next() {
+		raw := it.ValueCopy(nil)
+		id, err := nativeCatalogIdentityValue(raw, false)
+		if err != nil {
+			return "", false, err
+		}
+		if id != incarnation {
+			continue
+		}
+		k := string(it.KeyCopy(nil))
+		if !strings.HasPrefix(k, nativeCatalogIncarnationPrefix) {
+			return "", false, backenddb.ErrRootPublicationBasisMismatch
+		}
+		name := k[len(nativeCatalogIncarnationPrefix):]
+		if matched != "" && matched != name {
+			return "", false, backenddb.ErrRootPublicationBasisMismatch
+		}
+		matched = name
+	}
+	if err := it.Error(); err != nil {
+		return "", false, err
+	}
+	if matched == "" {
+		return "", false, nil
+	}
+	_, metaFound, err := s.unchanged(systemCollectionMetaPrefix, matched)
+	if err != nil {
+		return "", false, err
+	}
+	raw, idFound, err := s.unchanged(nativeCatalogIncarnationPrefix, matched)
+	if err != nil {
+		return "", false, err
+	}
+	if !metaFound || !idFound {
+		return "", false, backenddb.ErrRootPublicationBasisMismatch
+	}
+	id, err := nativeCatalogIdentityValue(raw, false)
+	if err != nil {
+		return "", false, err
+	}
+	if id != incarnation {
+		return "", false, backenddb.ErrRootPublicationBasisMismatch
+	}
+	return matched, true, nil
+}
+
+func (s *nativeBasisRefreshScratch) collection(c *nativeCollectionState) (string, bool, error) {
 	_, metadataFound, err := s.unchanged(systemCollectionMetaPrefix, c.schema.meta.Name)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	raw, identityFound, err := s.unchanged(nativeCatalogIncarnationPrefix, c.schema.meta.Name)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	if identityFound != metadataFound {
-		return backenddb.ErrRootPublicationBasisMismatch
+		return "", false, backenddb.ErrRootPublicationBasisMismatch
 	}
 	if identityFound {
 		id, err := nativeCatalogIdentityValue(raw, false)
 		if err != nil {
-			return err
+			return "", false, err
 		}
-		if id != c.incarnation {
-			return backenddb.ErrRootPublicationBasisMismatch
+		if id == c.incarnation {
+			return c.schema.meta.Name, true, nil
 		}
+		if !s.hasPendingCatalog {
+			return "", false, backenddb.ErrRootPublicationBasisMismatch
+		}
+		// An unflushed drop+recreate under the same name leaves the superseded
+		// incarnation in before/after while c is purely unsealed with a strictly
+		// newer incarnation. An unflushed rename over a dropped collection keeps
+		// c's persisted domains under its pre-rename physical name in before/after.
+		if !collectionHasPersistedDomain(c) {
+			if id > c.incarnation {
+				return "", false, backenddb.ErrRootPublicationBasisMismatch
+			}
+			return "", false, nil
+		}
+		physicalName, found, err := s.findPersistedNameByIncarnation(c.incarnation)
+		if err != nil {
+			return "", false, err
+		}
+		if !found {
+			return "", false, backenddb.ErrRootPublicationBasisMismatch
+		}
+		return physicalName, true, nil
 	}
-	return nil
+	if !collectionHasPersistedDomain(c) {
+		return "", false, nil
+	}
+	if !s.hasPendingCatalog {
+		return "", false, backenddb.ErrRootPublicationBasisMismatch
+	}
+	physicalName, found, err := s.findPersistedNameByIncarnation(c.incarnation)
+	if err != nil {
+		return "", false, err
+	}
+	if !found {
+		return "", false, backenddb.ErrRootPublicationBasisMismatch
+	}
+	return physicalName, true, nil
 }
-func (s *nativeBasisRefreshScratch) root(c *nativeCollectionState, d *nativeDomainState) (uint64, error) {
-	key, err := s.makeKey(systemCollectionRootOverlayPrefix, c.schema.meta.Name, d.name)
+
+func (s *nativeBasisRefreshScratch) root(physicalName string, persisted bool, d *nativeDomainState) (uint64, error) {
+	if !persisted {
+		if d.catalogRoot != 0 || d.baseRoot != 0 {
+			return 0, backenddb.ErrRootPublicationBasisMismatch
+		}
+		return 0, nil
+	}
+	if d.catalogRoot == 0 && d.baseRoot == 0 && s.hasPendingCatalog {
+		// Unflushed new or dropped+recreated domain under an existing persisted
+		// collection: before/after may still hold a superseded physical root for
+		// a dropped domain of the same name until the pending catalog flushes.
+		return 0, nil
+	}
+	key, err := s.makeKey(systemCollectionRootOverlayPrefix, physicalName, d.name)
 	if err != nil {
 		return 0, err
 	}
@@ -134,7 +257,7 @@ func (s *nativeBasisRefreshScratch) root(c *nativeCollectionState, d *nativeDoma
 			return 0, backenddb.ErrNativeSemanticUnsupported
 		}
 	}
-	key, err = s.makeKey(systemCollectionRootPrefix, c.schema.meta.Name, d.name)
+	key, err = s.makeKey(systemCollectionRootPrefix, physicalName, d.name)
 	if err != nil {
 		return 0, err
 	}
@@ -205,7 +328,14 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	if err != nil {
 		return nil, err
 	}
-	s := &nativeBasisRefreshScratch{before: before, after: after, allocator: base.maintenance, leaves: leaves}
+	s := &nativeBasisRefreshScratch{
+		before:            before,
+		after:             after,
+		allocator:         base.maintenance,
+		leaves:            leaves,
+		beforeSysRoot:     oldToken.SystemRootPageID,
+		hasPendingCatalog: base.catalog != nil && (base.catalog.pending != nil || base.catalog.captured != nil),
+	}
 	defer func() {
 		*s = nativeBasisRefreshScratch{}
 		s = nil
@@ -230,10 +360,13 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	}
 	collections, domains := 0, 0
 	base.collections.Scan(func(_ uint64, c *nativeCollectionState) bool {
-		if err = s.collection(c); err != nil {
+		var physicalName string
+		var persisted bool
+		physicalName, persisted, err = s.collection(c)
+		if err != nil {
 			return false
 		}
-		graph, e := s.leafPackGraphRefresh(c, leafPack)
+		graph, e := s.leafPackGraphRefreshAt(c, physicalName, persisted, leafPack)
 		if e != nil {
 			err = e
 			return false
@@ -241,7 +374,7 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 		touched := false
 		c.domains.Scan(func(_ string, d *nativeDomainState) bool {
 			var root uint64
-			root, err = s.root(c, d)
+			root, err = s.root(physicalName, persisted, d)
 			if err != nil {
 				return false
 			}
@@ -274,10 +407,6 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	p := next.preparation
 	defer p.sealPrivateBuilders(next)
 	admit := func(n uint64) (cowbtree.OwnedMapLease, error) { return base.maintenance.AdmitNativeBytes(n) }
-	if base.catalog != nil {
-		(nativeDomainLifetime{}).Retain(base.catalog)
-		next.catalog = base.catalog
-	}
 	p.names, err = cowbtree.NewOwnedMapBuilder(base.names, collections, nativeCollectionLifetime{}, admit)
 	if err != nil {
 		return next, err
@@ -290,15 +419,21 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	if err != nil {
 		return next, err
 	}
+	var renamedCatalogUpdates []memtable.COWMutation
 	base.collections.Scan(func(id uint64, c *nativeCollectionState) bool {
-		graph, e := s.leafPackGraphRefresh(c, leafPack)
+		physicalName, persisted, e := s.collection(c)
+		if e != nil {
+			err = e
+			return false
+		}
+		graph, e := s.leafPackGraphRefreshAt(c, physicalName, persisted, leafPack)
 		if e != nil {
 			err = e
 			return false
 		}
 		touched := 0
 		c.domains.Scan(func(_ string, d *nativeDomainState) bool {
-			root, e := s.root(c, d)
+			root, e := s.root(physicalName, persisted, d)
 			if e != nil {
 				err = e
 				return false
@@ -319,8 +454,9 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 		if err != nil {
 			return false
 		}
+		renamed := persisted && physicalName != c.schema.meta.Name
 		c.domains.Scan(func(name string, d *nativeDomainState) bool {
-			root, e := s.root(c, d)
+			root, e := s.root(physicalName, persisted, d)
 			if e != nil {
 				err = e
 				return false
@@ -334,6 +470,13 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 			// while the authenticated old catalog descriptor moves underneath it.
 			if baseRoot != 0 {
 				baseRoot = root
+				if renamed && root != d.catalogRoot {
+					renamedCatalogUpdates = append(renamedCatalogUpdates, memtable.COWMutation{
+						Key:   []byte(systemCollectionRootKey(c.schema.meta.Name + "/" + d.name)),
+						Value: encodeRootID(root),
+						Flags: node.FlagInline,
+					})
+				}
 			}
 			domain, err = newNativeDomainState(d.name, baseRoot, d.interpretation, d.storagePolicy, nil, admit)
 			if domain != nil {
@@ -399,6 +542,18 @@ func prepareNativeEnginePhysicalBasisRefresh(base *nativeEngineVersion, before, 
 	})
 	if err != nil {
 		return next, err
+	}
+	if len(renamedCatalogUpdates) > 0 {
+		sort.Slice(renamedCatalogUpdates, func(i, j int) bool {
+			return bytes.Compare(renamedCatalogUpdates[i].Key, renamedCatalogUpdates[j].Key) < 0
+		})
+		next.catalog, err = prepareNativeCatalogUpdate(base.catalog, renamedCatalogUpdates, base.maintenance)
+		if err != nil {
+			return next, err
+		}
+	} else if base.catalog != nil {
+		(nativeDomainLifetime{}).Retain(base.catalog)
+		next.catalog = base.catalog
 	}
 	next.names = p.names.Seal()
 	p.names = nil

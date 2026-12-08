@@ -272,3 +272,27 @@ func TestErrorCodeForConcurrentMutationConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestDurabilityUnavailableDiagnosticHelpers(t *testing.T) {
+	if !isRecoveryRequiredError(collections.ErrRecoveryRequired) {
+		t.Fatal("collections.ErrRecoveryRequired should be detected as recovery required")
+	}
+	if !isRecoveryRequiredError(backenddb.ErrRecoveryRequired) {
+		t.Fatal("backenddb.ErrRecoveryRequired should be detected as recovery required")
+	}
+	if !isRecoveryRequiredError(&documentservice.Error{Code: documentservice.CodeRecoveryRequired}) {
+		t.Fatal("documentservice.CodeRecoveryRequired should be detected as recovery required")
+	}
+	if isRecoveryRequiredError(collections.ErrDurabilityUnavailable) {
+		t.Fatal("collections.ErrDurabilityUnavailable should not be classified as recovery required")
+	}
+	if !hasProtocolErrorReason(protocolError(iwire.ErrDurabilityUnavailable, "explicit reason")) {
+		t.Fatal("protocolError with reason should report hasProtocolErrorReason=true")
+	}
+	if hasProtocolErrorReason(backenddb.ErrRecoveryRequired) {
+		t.Fatal("non-protocol error should report hasProtocolErrorReason=false")
+	}
+	if got := wireErrorMessage(iwire.ErrDurabilityUnavailable, backenddb.ErrRecoveryRequired); got != "durability unavailable" {
+		t.Fatalf("wireErrorMessage=%q want %q", got, "durability unavailable")
+	}
+}

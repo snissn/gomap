@@ -19,7 +19,14 @@ func (g nativeLeafPackGraphRefresh) touches(d *nativeDomainState) bool {
 }
 
 func (s *nativeBasisRefreshScratch) leafPackGraphRefresh(c *nativeCollectionState, qualified bool) (nativeLeafPackGraphRefresh, error) {
-	if !qualified {
+	if !qualified || c == nil || c.schema == nil || c.schema.meta == nil {
+		return nativeLeafPackGraphRefresh{}, nil
+	}
+	return s.leafPackGraphRefreshAt(c, c.schema.meta.Name, true, qualified)
+}
+
+func (s *nativeBasisRefreshScratch) leafPackGraphRefreshAt(c *nativeCollectionState, physicalName string, persisted bool, qualified bool) (nativeLeafPackGraphRefresh, error) {
+	if !qualified || !persisted {
 		return nativeLeafPackGraphRefresh{}, nil
 	}
 	primary, ok := c.domains.Get("primary")
@@ -30,7 +37,7 @@ func (s *nativeBasisRefreshScratch) leafPackGraphRefresh(c *nativeCollectionStat
 	if !ok {
 		return nativeLeafPackGraphRefresh{}, nil
 	}
-	root, err := s.root(c, manifest)
+	root, err := s.root(physicalName, persisted, manifest)
 	if err != nil {
 		return nativeLeafPackGraphRefresh{}, err
 	}

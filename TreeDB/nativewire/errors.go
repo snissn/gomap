@@ -322,6 +322,20 @@ func isMalformedProtocolError(err error) bool {
 	return ok && code == iwire.ErrMalformedFrame
 }
 
+func isRecoveryRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return documentservice.ErrorCodeOf(err) == documentservice.CodeRecoveryRequired ||
+		errors.Is(err, collections.ErrRecoveryRequired) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired)
+}
+
+func hasProtocolErrorReason(err error) bool {
+	var protocolErr *iwire.ProtocolError
+	return errors.As(err, &protocolErr) && protocolErr != nil && protocolErr.Reason != ""
+}
+
 func retryableError(err error, code iwire.ErrorCode) bool {
 	var cachedErr *cachedRetryError
 	if errors.As(err, &cachedErr) && cachedErr != nil {
@@ -330,9 +344,7 @@ func retryableError(err error, code iwire.ErrorCode) bool {
 	// Recovery-required means the handle must be reopened and reconciled before
 	// another mutation. It currently shares the durability-unavailable wire
 	// code, but must not inherit that code's ordinary pre-commit retry hint.
-	if documentservice.ErrorCodeOf(err) == documentservice.CodeRecoveryRequired ||
-		errors.Is(err, collections.ErrRecoveryRequired) ||
-		errors.Is(err, backenddb.ErrRecoveryRequired) {
+	if isRecoveryRequiredError(err) {
 		return false
 	}
 	switch code {
