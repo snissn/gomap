@@ -26,11 +26,17 @@ const (
 )
 
 type remoteHNSWDeclaredFilterSpec struct {
-	indexName string
-	colName   string
-	isInt64   bool
-	strVal    string
-	intVal    int64
+	indexName   string
+	colName     string
+	isInt64     bool
+	isRange     bool
+	strVal      string
+	intVal      int64
+	hasLower    bool
+	lowerVal    int64 // inclusive normalized bound
+	hasUpper    bool
+	upperVal    int64 // inclusive normalized bound
+	alwaysEmpty bool
 }
 
 type remoteTypedColumnPartInfo struct {
@@ -43,8 +49,13 @@ type remoteHNSWFilterCacheKey struct {
 	indexName   string
 	colName     string
 	isInt64     bool
+	isRange     bool
 	strVal      string
 	intVal      int64
+	hasLower    bool
+	lowerVal    int64
+	hasUpper    bool
+	upperVal    int64
 }
 
 type remoteHNSWCompiledFilter struct {
@@ -94,49 +105,132 @@ func remoteDeclaredFilterInt64Value(v any) (int64, bool) {
 	}
 }
 
-// extractRemoteDeclaredScalarEqualityFilter validates whether filter is a
-// single exact equality predicate on a declared typed-column sidecar (string or
-// int64) eligible for direct remote .tca bitset evaluation.
-func extractRemoteDeclaredScalarEqualityFilter(
+// extractRemoteDeclaredScalarFilter validates whether filter is one or more
+// AND-combined exact equality or int64 range predicates on declared
+// typed-column sidecars (string or int64) eligible for direct remote .tca
+// bitset evaluation.
+func extractRemoteDeclaredScalarFilter(
 	filter *HybridScalarFilter,
 	catalog *collectionCatalog,
-) (remoteHNSWDeclaredFilterSpec, bool) {
+) ([]remoteHNSWDeclaredFilterSpec, bool) {
 	if filter == nil || catalog == nil {
-		return remoteHNSWDeclaredFilterSpec{}, false
+		return nil, false
 	}
-	if filter.IndexName == "" || filter.Value == nil || filter.Range != nil || len(filter.And) != 0 {
-		return remoteHNSWDeclaredFilterSpec{}, false
+	if err := validateHybridScalarFilter(*filter); err != nil {
+		return nil, false
+	}
+	layout, err := ResolveTypedStorageLayout(catalog.meta)
+	if err != nil || !layout.Enabled {
+		return nil, false
+	}
+	var out []remoteHNSWDeclaredFilterSpec
+	if !appendRemoteDeclaredScalarFilterPredicates(filter, catalog, layout, 0, &out) || len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func appendRemoteDeclaredScalarFilterPredicates(
+	filter *HybridScalarFilter,
+	catalog *collectionCatalog,
+	layout TypedStorageLayout,
+	depth int,
+	out *[]remoteHNSWDeclaredFilterSpec,
+) bool {
+	if filter == nil {
+		return false
+	}
+	if len(filter.And) > 0 {
+		if depth > 0 || filter.IndexName != "" || filter.Value != nil || filter.Range != nil {
+			return false
+		}
+		for i := range filter.And {
+			if !appendRemoteDeclaredScalarFilterPredicates(&filter.And[i], catalog, layout, depth+1, out) {
+				return false
+			}
+		}
+		return true
+	}
+	if filter.IndexName == "" {
+		return false
 	}
 	idxDef, ok := findIndex(catalog.meta.Indexes, filter.IndexName)
 	if !ok || len(idxDef.Components) != 0 || idxDef.MultiKey || idxDef.PartialFilter != nil {
-		return remoteHNSWDeclaredFilterSpec{}, false
+		return false
 	}
 
 	var spec remoteHNSWDeclaredFilterSpec
 	spec.indexName = idxDef.Name
-	switch idxDef.ValueType {
-	case IndexValueString:
-		s, ok := filter.Value.(string)
-		if !ok {
-			return remoteHNSWDeclaredFilterSpec{}, false
+	switch {
+	case filter.Value != nil && filter.Range == nil:
+		switch idxDef.ValueType {
+		case IndexValueString:
+			s, ok := filter.Value.(string)
+			if !ok {
+				return false
+			}
+			spec.isInt64 = false
+			spec.strVal = s
+		case IndexValueInt64:
+			n, ok := remoteDeclaredFilterInt64Value(filter.Value)
+			if !ok {
+				return false
+			}
+			spec.isInt64 = true
+			spec.intVal = n
+		default:
+			return false
 		}
-		spec.isInt64 = false
-		spec.strVal = s
-	case IndexValueInt64:
-		n, ok := remoteDeclaredFilterInt64Value(filter.Value)
-		if !ok {
-			return remoteHNSWDeclaredFilterSpec{}, false
+	case filter.Value == nil && filter.Range != nil:
+		if idxDef.ValueType != IndexValueInt64 || filter.Range.Limit != 0 {
+			return false
 		}
 		spec.isInt64 = true
-		spec.intVal = n
+		spec.isRange = true
+		if !filter.Range.Lower.Unbounded {
+			if filter.Range.Lower.Value == nil {
+				return false
+			}
+			v, ok := remoteDeclaredFilterInt64Value(filter.Range.Lower.Value)
+			if !ok {
+				return false
+			}
+			spec.hasLower = true
+			if filter.Range.Lower.Inclusive {
+				spec.lowerVal = v
+			} else if v == math.MaxInt64 {
+				spec.alwaysEmpty = true
+			} else {
+				spec.lowerVal = v + 1
+			}
+		}
+		if !filter.Range.Upper.Unbounded {
+			if filter.Range.Upper.Value == nil {
+				return false
+			}
+			v, ok := remoteDeclaredFilterInt64Value(filter.Range.Upper.Value)
+			if !ok {
+				return false
+			}
+			spec.hasUpper = true
+			if filter.Range.Upper.Inclusive {
+				spec.upperVal = v
+			} else if v == math.MinInt64 {
+				spec.alwaysEmpty = true
+			} else {
+				spec.upperVal = v - 1
+			}
+		}
+		if !spec.hasLower && !spec.hasUpper {
+			return false
+		}
+		if spec.hasLower && spec.hasUpper && spec.lowerVal > spec.upperVal {
+			spec.alwaysEmpty = true
+		}
 	default:
-		return remoteHNSWDeclaredFilterSpec{}, false
+		return false
 	}
 
-	layout, err := ResolveTypedStorageLayout(catalog.meta)
-	if err != nil || !layout.Enabled {
-		return remoteHNSWDeclaredFilterSpec{}, false
-	}
 	wantType := "string"
 	if spec.isInt64 {
 		wantType = "int64"
@@ -146,55 +240,76 @@ func extractRemoteDeclaredScalarEqualityFilter(
 			continue
 		}
 		if string(f.ValueType) != wantType {
-			return remoteHNSWDeclaredFilterSpec{}, false
+			return false
 		}
 		colName := f.Name
 		if colName == "" {
 			colName = f.Path
 		}
 		spec.colName = colName
-		return spec, true
+		*out = append(*out, spec)
+		return true
 	}
-	return remoteHNSWDeclaredFilterSpec{}, false
+	return false
 }
 
 // findRemoteTypedColumnParts locates all base/compacted typed_column_part
 // assets in the manifest when there are no mutation/delete parts and no
-// sort-key reordering, returning them sorted deterministically by
-// (Generation, PartID). Returns ok=false for unsupported layouts so the caller
-// falls back cleanly.
+// sort-key reordering, returning them sorted deterministically by Generation.
+// It also reports singleGenVerified=true when the manifest proves a single
+// primary row_part (PartID=1) and single typed_column_part (PartID=2) at the
+// same generation, allowing ensureRowRefMappingLoaded to skip reading
+// SectionRowRefGeneration and SectionRowRefPartID (67% less RowRef wire).
 func findRemoteTypedColumnParts(
 	records []columnManifestRecord,
 	graph columnVectorGraphManifestSnapshot,
 	rootDir string,
-) ([]remoteTypedColumnPartInfo, bool) {
-	var parts []remoteTypedColumnPartInfo
+) ([]remoteTypedColumnPartInfo, bool, bool) {
+	var (
+		parts            []remoteTypedColumnPartInfo
+		rowPartCount     int
+		singleRowPartGen uint64
+		allRowPartsStdID = true
+	)
 	for _, rec := range records {
 		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
 			continue
 		}
 		part, err := decodeColumnManifestPartRecord(rec.value)
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		if part.Reason == string(ColumnPublishOperationDelete) || part.Reason == string(ColumnPublishOperationUpdate) {
-			return nil, false
+			return nil, false, false
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage {
+			if part.AssetRef.Generation > graph.BaseManifestGeneration {
+				return nil, false, false
+			}
+			rowPartCount++
+			if part.AssetRef.PartID != columnPhysicalRowAssetPartID {
+				allRowPartsStdID = false
+			}
+			if rowPartCount == 1 {
+				singleRowPartGen = part.AssetRef.Generation
+			}
+			continue
 		}
 		if part.AssetRef.Kind != ColumnAssetKindTCS1TypedColumnPart {
 			continue
 		}
 		if part.AssetRef.PartID != typedColumnPartAssetPartID {
-			return nil, false
+			return nil, false, false
 		}
 		if len(part.SortKey) != 0 {
-			return nil, false
+			return nil, false, false
 		}
 		if part.AssetRef.Generation > graph.BaseManifestGeneration {
-			return nil, false
+			return nil, false, false
 		}
 		tcaPath, err := columnAssetSegmentPath(rootDir, part.AssetRef)
 		if err != nil || tcaPath == "" {
-			return nil, false
+			return nil, false, false
 		}
 		parts = append(parts, remoteTypedColumnPartInfo{
 			part:    part,
@@ -202,17 +317,18 @@ func findRemoteTypedColumnParts(
 		})
 	}
 	if len(parts) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	slices.SortFunc(parts, func(a, b remoteTypedColumnPartInfo) int {
 		return cmp.Compare(a.part.AssetRef.Generation, b.part.AssetRef.Generation)
 	})
 	for i := 1; i < len(parts); i++ {
 		if parts[i].part.AssetRef.Generation == parts[i-1].part.AssetRef.Generation {
-			return nil, false
+			return nil, false, false
 		}
 	}
-	return parts, true
+	singleGenVerified := len(parts) == 1 && rowPartCount == 1 && allRowPartsStdID && singleRowPartGen == parts[0].part.AssetRef.Generation
+	return parts, singleGenVerified, true
 }
 
 func remoteTypedColumnPartsDigest(parts []remoteTypedColumnPartInfo) [32]byte {
@@ -254,6 +370,8 @@ func remoteTypedColumnPartsDigest(parts []remoteTypedColumnPartInfo) [32]byte {
 func (h *remoteHNSWPackHandle) ensureRowRefMappingLoaded(
 	ctx context.Context,
 	packReader io.ReaderAt,
+	singleGenVerified bool,
+	verifiedGen uint64,
 ) (remoteHNSWRowRefMapping, error) {
 	h.rowRefMu.Lock()
 	defer h.rowRefMu.Unlock()
@@ -282,10 +400,6 @@ func (h *remoteHNSWPackHandle) ensureRowRefMappingLoaded(
 		return remoteHNSWRowRefMapping{}, fmt.Errorf("collections: remote hnsw pack row-ref section shape mismatch rows=%d", rows)
 	}
 
-	genBuf := make([]byte, genSec.Length)
-	partBuf := make([]byte, partSec.Length)
-	rowIdxBuf := make([]byte, rowIdxSec.Length)
-
 	appendChunked := func(offsets, lengths *[]int64, dst *[][]byte, base int64, buf []byte) {
 		for pos := 0; pos < len(buf); pos += remoteHNSWSQ4ChunkBytes {
 			end := pos + remoteHNSWSQ4ChunkBytes
@@ -297,6 +411,50 @@ func (h *remoteHNSWPackHandle) ensureRowRefMappingLoaded(
 			*dst = append(*dst, buf[pos:end])
 		}
 	}
+
+	// Single-generation fast path: when the manifest proves a single primary
+	// row_part (PartID=1) and single typed_column_part (PartID=2) at verifiedGen
+	// with zero mutations/deletes, every pack ordinal belongs to verifiedGen and
+	// we only need SectionRowRefRowIndex (67% less RowRef wire: 8 MiB vs 24 MiB
+	// at 1M docs).
+	if singleGenVerified && verifiedGen > 0 {
+		rowIdxBuf := make([]byte, rowIdxSec.Length)
+		var offsets, lengths []int64
+		var dst [][]byte
+		appendChunked(&offsets, &lengths, &dst, h.baseOffset+int64(rowIdxSec.Offset), rowIdxBuf)
+		if err := readRemoteRanges(ctx, packReader, offsets, lengths, dst); err != nil {
+			return remoteHNSWRowRefMapping{}, fmt.Errorf("collections: remote hnsw pack row-ref index read: %w", err)
+		}
+		if got := internalcrc.Checksum(rowIdxBuf); got != rowIdxSec.Checksum {
+			return remoteHNSWRowRefMapping{}, fmt.Errorf("collections: remote hnsw pack row_ref_row_index checksum=%08x want %08x", got, rowIdxSec.Checksum)
+		}
+		rowIdxs := decodeInt64SliceLE(rowIdxBuf)
+		isIdentity := true
+		for ord := 0; ord < rows; ord++ {
+			if rowIdxs[ord] < 0 {
+				return remoteHNSWRowRefMapping{}, fmt.Errorf("collections: remote hnsw pack row_ref_row_index[%d]=%d negative", ord, rowIdxs[ord])
+			}
+			if rowIdxs[ord] != int64(ord) {
+				isIdentity = false
+			}
+		}
+		mapping := remoteHNSWRowRefMapping{
+			loaded:    true,
+			available: true,
+			identity:  isIdentity,
+			singleGen: verifiedGen,
+		}
+		if !isIdentity {
+			mapping.rowIdxs = rowIdxs
+		}
+		h.rowRef = mapping
+		return mapping, nil
+	}
+
+	genBuf := make([]byte, genSec.Length)
+	partBuf := make([]byte, partSec.Length)
+	rowIdxBuf := make([]byte, rowIdxSec.Length)
+
 	var offsets, lengths []int64
 	var dst [][]byte
 	appendChunked(&offsets, &lengths, &dst, h.baseOffset+int64(genSec.Offset), genBuf)
@@ -352,6 +510,9 @@ func (h *remoteHNSWPackHandle) ensureRowRefMappingLoaded(
 	}
 	if identity {
 		mapping.singleGen = uint64(firstGen)
+	} else if allSameGen {
+		mapping.singleGen = uint64(firstGen)
+		mapping.rowIdxs = rowIdxs
 	} else {
 		mapping.gens = gens
 		mapping.rowIdxs = rowIdxs
@@ -560,11 +721,32 @@ func scanRemoteTypedColumnPartMatches(
 		defScratch  []bool
 	)
 
+	matchesVal := func(v int64) bool {
+		if !spec.isRange {
+			return v == targetVal
+		}
+		if spec.hasLower && v < spec.lowerVal {
+			return false
+		}
+		if spec.hasUpper && v > spec.upperVal {
+			return false
+		}
+		return true
+	}
+
 	for _, block := range col.Blocks {
 		g := block.Granule
 		firstRow := block.Descriptor.FirstRow
-		if g.HasMinMax && (targetVal < g.Min || targetVal > g.Max) {
-			continue
+		if g.HasMinMax {
+			if !spec.isRange {
+				if targetVal < g.Min || targetVal > g.Max {
+					continue
+				}
+			} else {
+				if (spec.hasLower && g.Max < spec.lowerVal) || (spec.hasUpper && g.Min > spec.upperVal) {
+					continue
+				}
+			}
 		}
 		switch {
 		case !spec.isInt64 && g.Encoding == typedcolumn.EncodingLowCardinalityUint32:
@@ -600,7 +782,7 @@ func scanRemoteTypedColumnPartMatches(
 				if !spec.isInt64 && (v < 0 || v >= int64(col.Definition.Cardinality)) {
 					return nil, 0, true, fmt.Errorf("collections: remote typed_column_part %q code=%d out of cardinality=%d", spec.colName, v, col.Definition.Cardinality)
 				}
-				if v == targetVal {
+				if matchesVal(v) {
 					r := firstRow + i
 					rowMatches[r>>6] |= uint64(1) << (uint(r) & 63)
 					matchedRows++
@@ -616,7 +798,7 @@ func scanRemoteTypedColumnPartMatches(
 				return nil, 0, true, fmt.Errorf("collections: remote typed_column_part %q block rows [%d,+%d) outside row_count=%d", spec.colName, firstRow, len(vals), partRows)
 			}
 			for i, v := range vals {
-				if v == targetVal {
+				if matchesVal(v) {
 					r := firstRow + i
 					rowMatches[r>>6] |= uint64(1) << (uint(r) & 63)
 					matchedRows++
@@ -633,18 +815,99 @@ func scanRemoteTypedColumnPartMatches(
 	return rowMatches, partRows, true, nil
 }
 
-// resolveRemoteDeclaredScalarFilter evaluates a single exact equality predicate
-// directly across one or more remote typed_column_part .tca assets (reading
-// only manifest + descriptor + dictionary + target column data per part) and
-// caches the compiled HNSW ordinal bitset on the handle.
+// resolveRemoteDeclaredScalarFilters evaluates one or more AND-combined
+// equality/range predicates across remote typed_column_part .tca assets in
+// parallel and returns the intersected HNSW ordinal bitset.
+func (h *remoteHNSWPackHandle) resolveRemoteDeclaredScalarFilters(
+	ctx context.Context,
+	packReader io.ReaderAt,
+	specs []remoteHNSWDeclaredFilterSpec,
+	parts []remoteTypedColumnPartInfo,
+	singleGenVerified bool,
+) ([]uint64, int, bool, error) {
+	if len(specs) == 0 || len(parts) == 0 {
+		return nil, 0, false, nil
+	}
+	for _, s := range specs {
+		if s.alwaysEmpty {
+			return nil, 0, true, nil
+		}
+	}
+	if len(specs) == 1 {
+		return h.resolveRemoteDeclaredScalarFilter(ctx, packReader, specs[0], parts, singleGenVerified)
+	}
+
+	type childRes struct {
+		bitset   []uint64
+		count    int
+		eligible bool
+		err      error
+	}
+	results := make([]childRes, len(specs))
+	var wg sync.WaitGroup
+	wg.Add(len(specs))
+	for i := range specs {
+		go func(idx int) {
+			defer wg.Done()
+			bm, cnt, ok, err := h.resolveRemoteDeclaredScalarFilter(ctx, packReader, specs[idx], parts, singleGenVerified)
+			results[idx] = childRes{bitset: bm, count: cnt, eligible: ok, err: err}
+		}(i)
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if !r.eligible {
+			return nil, 0, false, nil
+		}
+		if r.err != nil {
+			return nil, 0, true, r.err
+		}
+	}
+	for _, r := range results {
+		if r.count == 0 || len(r.bitset) == 0 {
+			return nil, 0, true, nil
+		}
+	}
+
+	nWords := len(results[0].bitset)
+	for _, r := range results[1:] {
+		if len(r.bitset) < nWords {
+			nWords = len(r.bitset)
+		}
+	}
+	out := make([]uint64, nWords)
+	copy(out, results[0].bitset[:nWords])
+	for _, r := range results[1:] {
+		for w := 0; w < nWords; w++ {
+			out[w] &= r.bitset[w]
+		}
+	}
+	eligibleCount := 0
+	for _, w := range out {
+		eligibleCount += bits.OnesCount64(w)
+	}
+	if eligibleCount == 0 {
+		return nil, 0, true, nil
+	}
+	return out, eligibleCount, true, nil
+}
+
+// resolveRemoteDeclaredScalarFilter evaluates a single equality or int64 range
+// predicate directly across one or more remote typed_column_part .tca assets
+// (reading only manifest + descriptor + dictionary + target column data per
+// part) and caches the compiled HNSW ordinal bitset on the handle.
 func (h *remoteHNSWPackHandle) resolveRemoteDeclaredScalarFilter(
 	ctx context.Context,
 	packReader io.ReaderAt,
 	spec remoteHNSWDeclaredFilterSpec,
 	parts []remoteTypedColumnPartInfo,
+	singleGenVerified bool,
 ) ([]uint64, int, bool, error) {
 	if len(parts) == 0 {
 		return nil, 0, false, nil
+	}
+	if spec.alwaysEmpty {
+		return nil, 0, true, nil
 	}
 
 	cacheKey := remoteHNSWFilterCacheKey{
@@ -652,8 +915,13 @@ func (h *remoteHNSWPackHandle) resolveRemoteDeclaredScalarFilter(
 		indexName:   spec.indexName,
 		colName:     spec.colName,
 		isInt64:     spec.isInt64,
+		isRange:     spec.isRange,
 		strVal:      spec.strVal,
 		intVal:      spec.intVal,
+		hasLower:    spec.hasLower,
+		lowerVal:    spec.lowerVal,
+		hasUpper:    spec.hasUpper,
+		upperVal:    spec.upperVal,
 	}
 
 	h.filterMu.RLock()
@@ -666,6 +934,11 @@ func (h *remoteHNSWPackHandle) resolveRemoteDeclaredScalarFilter(
 	rows := h.header.Rows
 	if rows == 0 {
 		return nil, 0, true, nil
+	}
+
+	var verifiedGen uint64
+	if singleGenVerified && len(parts) == 1 {
+		verifiedGen = parts[0].part.AssetRef.Generation
 	}
 
 	// Overlap loading the pack's RowRef mapping with scanning the remote
@@ -684,7 +957,7 @@ func (h *remoteHNSWPackHandle) resolveRemoteDeclaredScalarFilter(
 	rowRefWG.Add(1)
 	go func() {
 		defer rowRefWG.Done()
-		rowRef, rowRefErr = h.ensureRowRefMappingLoaded(ctx, packReader)
+		rowRef, rowRefErr = h.ensureRowRefMappingLoaded(ctx, packReader, singleGenVerified, verifiedGen)
 	}()
 
 	var (
@@ -844,7 +1117,12 @@ func (h *remoteHNSWPackHandle) resolveRemoteDeclaredScalarFilter(
 			allowBitset = make([]uint64, (rows+63)>>6)
 		}
 		for ord := 0; ord < rows; ord++ {
-			gen := uint64(rowRef.gens[ord])
+			var gen uint64
+			if len(rowRef.gens) == 0 {
+				gen = rowRef.singleGen
+			} else {
+				gen = uint64(rowRef.gens[ord])
+			}
 			partRowCount, ok := partRowCounts[gen]
 			if !ok {
 				return nil, 0, false, nil
