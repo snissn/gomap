@@ -57,6 +57,11 @@ const (
 	TokRShift        // >>
 	TokCaret         // ^
 	TokAtAt          // @@
+	TokAtGt          // @>
+	TokLtAt          // <@
+	TokQPipe         // ?|
+	TokQAmp          // ?&
+	TokHashMinus     // #-
 
 	// Keywords
 	TokSelect
@@ -257,9 +262,17 @@ func (l *Lexer) Next() Token {
 		return Token{Kind: TokError, Raw: "unterminated quoted identifier", Pos: start}
 	}
 
-	// Positional parameter: ?
+	// Positional parameter (?) or JSONB key-existence operators (?, ?|, ?&).
 	if c == '?' {
 		l.pos++
+		if l.pos < n && s[l.pos] == '|' {
+			l.pos++
+			return Token{Kind: TokQPipe, Raw: s[start:l.pos], Pos: start}
+		}
+		if l.pos < n && s[l.pos] == '&' {
+			l.pos++
+			return Token{Kind: TokQAmp, Raw: s[start:l.pos], Pos: start}
+		}
 		return Token{Kind: TokParamQ, Raw: s[start:l.pos], Pos: start}
 	}
 
@@ -400,6 +413,10 @@ func (l *Lexer) Next() Token {
 		}
 		return Token{Kind: TokPipe, Raw: s[start:l.pos], Pos: start}
 	case '#':
+		if l.pos < n && s[l.pos] == '-' {
+			l.pos++
+			return Token{Kind: TokHashMinus, Raw: s[start:l.pos], Pos: start}
+		}
 		return Token{Kind: TokHash, Raw: s[start:l.pos], Pos: start}
 	case '^':
 		return Token{Kind: TokCaret, Raw: s[start:l.pos], Pos: start}
@@ -428,6 +445,10 @@ func (l *Lexer) Next() Token {
 			l.pos++
 			return Token{Kind: TokLShift, Raw: s[start:l.pos], Pos: start}
 		}
+		if l.pos < n && s[l.pos] == '@' {
+			l.pos++
+			return Token{Kind: TokLtAt, Raw: s[start:l.pos], Pos: start}
+		}
 		return Token{Kind: TokLt, Raw: s[start:l.pos], Pos: start}
 	case '>':
 		if l.pos < n && s[l.pos] == '=' {
@@ -443,6 +464,10 @@ func (l *Lexer) Next() Token {
 		if l.pos < n && s[l.pos] == '@' {
 			l.pos++
 			return Token{Kind: TokAtAt, Raw: s[start:l.pos], Pos: start}
+		}
+		if l.pos < n && s[l.pos] == '>' {
+			l.pos++
+			return Token{Kind: TokAtGt, Raw: s[start:l.pos], Pos: start}
 		}
 		return Token{Kind: TokError, Raw: "unexpected character '@'", Pos: start}
 	default:

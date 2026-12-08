@@ -3201,8 +3201,12 @@ func inferCTASExprType(
 			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
 			query.OpAnd, query.OpOr,
 			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
-			query.OpTextSearchMatch:
+			query.OpTextSearchMatch,
+			query.OpJSONBContains, query.OpJSONBContainedBy,
+			query.OpJSONBExists, query.OpJSONBExistsAny, query.OpJSONBExistsAll:
 			return "BOOL"
+		case query.OpJSONBDeletePath, query.OpJSONBConcat:
+			return "JSON"
 		case query.OpDiv, query.OpPow:
 			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
 			_ = inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)

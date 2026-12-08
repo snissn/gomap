@@ -2454,7 +2454,10 @@ func (p *parser) parseGenericOp() (Expr, error) {
 		p.cur.Kind == TokLShift || p.cur.Kind == TokRShift || p.cur.Kind == TokConcat ||
 		p.cur.Kind == TokTilde || p.cur.Kind == TokTildeStar ||
 		p.cur.Kind == TokBangTilde || p.cur.Kind == TokBangTildeStar ||
-		p.cur.Kind == TokAtAt {
+		p.cur.Kind == TokAtAt ||
+		p.cur.Kind == TokAtGt || p.cur.Kind == TokLtAt ||
+		p.cur.Kind == TokParamQ || p.cur.Kind == TokQPipe || p.cur.Kind == TokQAmp ||
+		p.cur.Kind == TokHashMinus {
 		var op query.BinaryOp
 		switch p.cur.Kind {
 		case TokAmp:
@@ -2479,6 +2482,18 @@ func (p *parser) parseGenericOp() (Expr, error) {
 			op = query.OpRegexNotIMatch
 		case TokAtAt:
 			op = query.OpTextSearchMatch
+		case TokAtGt:
+			op = query.OpJSONBContains
+		case TokLtAt:
+			op = query.OpJSONBContainedBy
+		case TokParamQ:
+			op = query.OpJSONBExists
+		case TokQPipe:
+			op = query.OpJSONBExistsAny
+		case TokQAmp:
+			op = query.OpJSONBExistsAll
+		case TokHashMinus:
+			op = query.OpJSONBDeletePath
 		}
 		p.advance()
 		right, err := p.parseAdditive()
