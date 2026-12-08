@@ -146,6 +146,7 @@ func TestPGFTS_Constructors(t *testing.T) {
 		{`SELECT to_tsquery('Fat & Cat')`, `'fat' & 'cat'`},
 		{`SELECT to_tsquery('english', 'the & fat & cat')`, `'fat' & 'cat'`},
 		{`SELECT to_tsquery('english', 'fat <-> and <-> cat')`, `'fat' <2> 'cat'`},
+		{`SELECT to_tsquery('english', 'fat <-> (the <-> and) <-> cat')`, `'fat' <3> 'cat'`},
 		{`SELECT to_tsquery('english', 'the:* & cat')`, `'the':* & 'cat'`},
 		{`SELECT to_tsquery('simple', 'the & cat')`, `'the' & 'cat'`},
 
@@ -229,6 +230,13 @@ func TestPGFTS_MatchOperator(t *testing.T) {
 		{`SELECT 'x:1 y:2 c:3'::tsvector @@ '(!a <-> !b) <-> c'::tsquery`, true},
 		{`SELECT 'a:1 b:2 c:3'::tsvector @@ 'a <-> (!b <-> !c)'::tsquery`, false},
 		{`SELECT 'a:1 x:2 y:3'::tsvector @@ 'a <-> (!b <-> !c)'::tsquery`, true},
+		// Negating negative position sets, structural negated phrase widths, and width-aligned AND
+		{`SELECT 'x:1 a:2'::tsvector @@ 'x <-> !(!a & !b)'::tsquery`, true},
+		{`SELECT 'x:1 z:2'::tsvector @@ 'x <-> !(!a & !b)'::tsquery`, false},
+		{`SELECT 'a:1 d:4'::tsvector @@ 'a <-> !(b <-> c) <-> d'::tsquery`, true},
+		{`SELECT 'a:1 b:2 c:3 d:4'::tsvector @@ 'a <-> !(b <-> c) <-> d'::tsquery`, false},
+		{`SELECT 'a:1 b:2 c:3'::tsvector @@ '(a & (a <-> b)) <-> c'::tsquery`, true},
+		{`SELECT 'a:1 x:2 c:3'::tsvector @@ '(a & (a <-> b)) <-> c'::tsquery`, false},
 
 		// Prefix matching (:*) and weights (:A, :AB)
 		{`SELECT to_tsvector('supernova star') @@ to_tsquery('super:*')`, true},
