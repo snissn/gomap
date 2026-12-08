@@ -585,8 +585,16 @@ func (p *parser) parseExplainBool() (bool, bool) {
 }
 
 func (p *parser) parseWithSelect() (*SelectStmt, error) {
-	if _, err := p.expect(TokWith); err != nil {
+	sel, mainParen, err := p.parseWithSelectNoSetOp()
+	if err != nil {
 		return nil, err
+	}
+	return p.parseSetOpTail(sel, mainParen)
+}
+
+func (p *parser) parseWithSelectNoSetOp() (*SelectStmt, bool, error) {
+	if _, err := p.expect(TokWith); err != nil {
+		return nil, false, err
 	}
 	recursive := p.cur.Kind == TokRecursive
 	if recursive {
@@ -597,22 +605,22 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	for {
 		name, err := p.expectIdent()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, dup := seen[name]; dup {
-			return nil, fmt.Errorf("%w: duplicate CTE name %q", ErrSyntax, name)
+			return nil, false, fmt.Errorf("%w: duplicate CTE name %q", ErrSyntax, name)
 		}
 		seen[name] = struct{}{}
 		cte := &CTEDef{Name: name}
 		if p.cur.Kind == TokLParen {
 			p.advance()
 			if p.cur.Kind == TokRParen {
-				return nil, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
+				return nil, false, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
 			}
 			for {
 				colName, err := p.expectIdent()
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				cte.Columns = append(cte.Columns, colName)
 				if p.cur.Kind != TokComma {
@@ -621,14 +629,14 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 				p.advance()
 			}
 			if _, err := p.expect(TokRParen); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 		if _, err := p.expect(TokAs); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, err := p.expect(TokLParen); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var sub *SelectStmt
 		if recursive {
@@ -637,13 +645,13 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 			sub, err = p.parseQueryWithSetOps()
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if _, err := p.expect(TokRParen); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if p.isIdentWord("SEARCH") || p.isIdentWord("CYCLE") {
-			return nil, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
+			return nil, false, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
 		}
 		cte.Query = sub
 		ctes = append(ctes, cte)
@@ -654,23 +662,19 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	}
 	var sel *SelectStmt
 	var err error
+	mainParen := false
 	if p.cur.Kind == TokLParen {
-		if sel, err = p.parseParenthesizedSelect(0); err == nil {
-			sel, err = p.parseSetOpTail(sel, true)
-		}
+		mainParen = true
+		sel, err = p.parseParenthesizedSelect(0)
 	} else if p.cur.Kind == TokValues {
-		sel, err = p.parseValuesStmt()
+		sel, err = p.parseValuesSource()
 	} else if p.isIdentWord("TABLE") {
-		if sel, err = p.parseTableShorthand(); err == nil {
-			sel, err = p.parseSetOpTail(sel, false)
-		}
+		sel, err = p.parseTableShorthand()
 	} else {
-		if sel, err = p.parseSelect(); err == nil {
-			sel, err = p.parseSetOpTail(sel, false)
-		}
+		sel, err = p.parseSelect()
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(sel.With) > 0 {
 		sel.With = append(ctes, sel.With...)
@@ -679,7 +683,7 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	}
 	sel.HasExtended = true
 	sel.NumParam = p.maxParamIdx
-	return sel, nil
+	return sel, mainParen, nil
 }
 
 func (p *parser) isQueryStart() bool {
@@ -696,7 +700,8 @@ func (p *parser) parseSubquerySelect() (*SelectStmt, error) {
 		return p.parseParenthesizedSelect(0)
 	}
 	if p.cur.Kind == TokWith {
-		return p.parseWithSelect()
+		sel, _, err := p.parseWithSelectNoSetOp()
+		return sel, err
 	}
 	if p.cur.Kind == TokValues {
 		return p.parseValuesSource()
