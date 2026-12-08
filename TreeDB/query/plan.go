@@ -76,22 +76,24 @@ const (
 
 // ExplainPlan exposes the collection engine, selected physical route, and index/predicate pushdowns.
 type ExplainPlan struct {
-	Engine           collections.CollectionEngine
-	Route            RouteKind
-	SelectedIndexes  []string
-	PushedPredicates []string
-	Notes            []string
+	Engine                collections.CollectionEngine
+	Route                 RouteKind
+	SelectedIndexes       []string
+	PushedPredicates      []string
+	Notes                 []string
+	AggregateMetadataName string
 }
 
 // ExecutionStats reports runtime execution counters for a completed query.
 type ExecutionStats struct {
-	Route                RouteKind
-	RowsExamined         int64
-	PrimaryDocsRead      int64
-	FullDocsMaterialized int64
-	IndexCandidates      int64
-	GroupsCreated        int64
-	MemoryBytesUsed      int64
+	Route                 RouteKind
+	RowsExamined          int64
+	PrimaryDocsRead       int64
+	FullDocsMaterialized  int64
+	IndexCandidates       int64
+	GroupsCreated         int64
+	MemoryBytesUsed       int64
+	AggregateMetadataUsed bool
 }
 
 // CollectionResolver opens foreign collections in the same database for Lookup joins.

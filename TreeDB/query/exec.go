@@ -170,6 +170,9 @@ func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionS
 	stats.PrimaryDocsRead = int64(res.Diagnostics.FallbackReads)
 	stats.FullDocsMaterialized = int64(res.Diagnostics.DocumentMaterializations)
 	stats.GroupsCreated = int64(len(res.Groups))
+	if res.Diagnostics.MetadataHits > 0 || res.Diagnostics.StorageSource == collections.ColumnPhysicalQueryStorageSourceAggregateMetadata {
+		stats.AggregateMetadataUsed = true
+	}
 
 	nKeys := len(cp.columnKeyKinds)
 	if cp.columnReq.Kind == collections.ColumnPhysicalQuerySumSecondOfDaySquare && nKeys == 0 {

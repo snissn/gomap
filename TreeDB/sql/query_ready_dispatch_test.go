@@ -1068,4 +1068,78 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("expected ErrMemoryLimitExceeded on inherited max_memory_bytes=1 StreamSelect fallback, got %v", err)
 		}
 	})
+
+	// 13. Transactions honor inherited WithSessionParamLookup max_memory_bytes.
+	t.Run("TransactionInheritsCtxMaxMemory", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		if _, err := fx.mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "qrd_tx_ctx_mem",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection qrd_tx_ctx_mem: %v", err)
+		}
+		qrdExec(t, conn, `INSERT INTO qrd_tx_ctx_mem (id, label) VALUES (1, 'alpha'), (2, 'beta')`)
+		qrdExec(t, conn, `BEGIN`)
+		defer func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }()
+
+		inheritedCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+			if key == "max_memory_bytes" {
+				return "1", true
+			}
+			return "", false
+		})
+		if _, err := conn.QueryContext(inheritedCtx, `SELECT id, label FROM qrd_tx_ctx_mem ORDER BY id`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on inherited-ctx tx SELECT, got %v", err)
+		}
+		if _, err := conn.QueryContext(inheritedCtx, `WITH x AS (SELECT id, label FROM qrd_tx_ctx_mem) SELECT * FROM x`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on inherited-ctx tx CTE SELECT, got %v", err)
+		}
+	})
+
+	// 14. Inherited treedb.max_memory_bytes is not shadowed when querying current_setting('max_memory_bytes').
+	t.Run("InheritedTreedbMaxMemoryAlias", func(t *testing.T) {
+		db := tdbsql.OpenDB(fx.mgr)
+		defer func() { _ = db.Close() }()
+
+		inheritedCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+			if key == "treedb.max_memory_bytes" {
+				return "4096", true
+			}
+			return "", false
+		})
+		var got string
+		if err := db.QueryRowContext(inheritedCtx, `SELECT current_setting('max_memory_bytes')`).Scan(&got); err != nil {
+			t.Fatalf("current_setting: %v", err)
+		}
+		if got != "4096" {
+			t.Fatalf("current_setting('max_memory_bytes') = %q, want 4096", got)
+		}
+	})
+
+	// 15. Generic RouteColumnSidecar fallback classifies AutoAggregateMetadata in EXPLAIN and EXPLAIN ANALYZE.
+	t.Run("GenericFallbackExplainClassifiesAutoAggregateMetadata", func(t *testing.T) {
+		fxMeta := qrdOpenBlueskyFixture(t, true, 1)
+		db := tdbsql.OpenDB(fxMeta.mgr)
+		defer func() { _ = db.Close() }()
+
+		for _, prefix := range []string{"EXPLAIN ", "EXPLAIN ANALYZE "} {
+			var engine, route, idxs, preds, notes string
+			q := prefix + `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC OFFSET 0`
+			if err := db.QueryRowContext(ctx, q).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+				t.Fatalf("%s failed: %v", prefix, err)
+			}
+			tel, ok := tdbsql.ParseColumnarExplainTelemetry(notes)
+			if !ok || tel.Path != tdbsql.ColumnarPathAutoAggregateMeta || tel.AggregateMetadataName != "event_count" {
+				t.Fatalf("%s expected AutoAggregateMetadata/event_count, got tel=%+v notes=%q", prefix, tel, notes)
+			}
+		}
+	})
 }

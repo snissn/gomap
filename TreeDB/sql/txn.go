@@ -1158,7 +1158,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
 				return err
 			}
-			n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOpts())
+			n, err := execUpdateInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return err
 			}
@@ -1201,7 +1201,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			if err := c.acquireTxDDLReadLock(ctx); err != nil {
 				return err
 			}
-			n, err := execDeleteInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOpts())
+			n, err := execDeleteInTx(ctx, c, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return err
 			}
@@ -1267,7 +1267,7 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 			}
 		} else {
 			col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, sel.From.Name)
-			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOpts())
+			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return 0, nil, err
 			}
@@ -1306,7 +1306,7 @@ func (c *sqlConn) execInsertReturningInTx(
 	if err := c.acquireTxDDLReadLock(ctx); err != nil {
 		return nil, err
 	}
-	budget := newMemBudget(c.effectiveQueryOpts())
+	budget := newMemBudget(c.effectiveQueryOptsWithCtx(ctx))
 	selectColCount := -1
 	effectiveStmt := stmt
 	if stmt.Select != nil {
@@ -1517,7 +1517,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 	}
 	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
-	qOpts := c.effectiveQueryOpts()
+	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
 
 	var (
@@ -1817,7 +1817,7 @@ func (c *sqlConn) execDeleteReturningInTx(
 	}
 	col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 	format := docFormatForTx(col, meta)
-	qOpts := c.effectiveQueryOpts()
+	qOpts := c.effectiveQueryOptsWithCtx(ctx)
 	budget := newMemBudget(qOpts)
 
 	var (
@@ -2953,14 +2953,14 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
 		}
-		cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, c.effectiveQueryOpts(), DatabaseNameFromContext(ctx))
+		cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, c.effectiveQueryOptsWithCtx(ctx), DatabaseNameFromContext(ctx))
 		if err != nil {
 			return nil, err
 		}
 		plan := cs.Plan.Explain()
 		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
 			start := time.Now()
-			txCS, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOpts())
+			txCS, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -2972,7 +2972,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		return newExplainRows(cs.Collection, plan), nil
 	}
-	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOpts())
+	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.effectiveQueryOptsWithCtx(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -2992,7 +2992,7 @@ func (c *sqlConn) execExtendedSelectInTx(
 			return nil, err
 		}
 	}
-	opts := c.effectiveQueryOpts()
+	opts := c.effectiveQueryOptsWithCtx(ctx)
 	return execExtendedSelectWithLoader(ctx, c.connector.mgr, sel, params, opts, func(
 		loadCtx context.Context,
 		col *collections.Collection,

@@ -175,11 +175,12 @@ func (cp *CompiledPlan) Explain() ExplainPlan {
 		return ExplainPlan{}
 	}
 	return ExplainPlan{
-		Engine:           cp.explain.Engine,
-		Route:            cp.explain.Route,
-		SelectedIndexes:  append([]string(nil), cp.explain.SelectedIndexes...),
-		PushedPredicates: append([]string(nil), cp.explain.PushedPredicates...),
-		Notes:            append([]string(nil), cp.explain.Notes...),
+		Engine:                cp.explain.Engine,
+		Route:                 cp.explain.Route,
+		SelectedIndexes:       append([]string(nil), cp.explain.SelectedIndexes...),
+		PushedPredicates:      append([]string(nil), cp.explain.PushedPredicates...),
+		Notes:                 append([]string(nil), cp.explain.Notes...),
+		AggregateMetadataName: cp.explain.AggregateMetadataName,
 	}
 }
 
@@ -1695,6 +1696,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	if !cp.opts.DisableAggregateMetadata && !cp.col.RLSEnabled() && len(layout.DerivedAccelerators) > 0 {
 		if aggMetaName := matchColumnAggregateMetadataName(meta, req); aggMetaName != "" {
 			req.AggregateMetadataName = aggMetaName
+			cp.explain.AggregateMetadataName = aggMetaName
 		}
 	}
 

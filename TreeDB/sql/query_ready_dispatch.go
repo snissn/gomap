@@ -302,7 +302,10 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 				return strconv.FormatInt(c.sessionMaxMemBytes, 10), true
 			}
 			if prev != nil {
-				if v, ok := prev(key); ok {
+				if v, ok := prev("max_memory_bytes"); ok {
+					return v, true
+				}
+				if v, ok := prev("treedb.max_memory_bytes"); ok {
 					return v, true
 				}
 			}

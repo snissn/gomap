@@ -152,9 +152,17 @@ func enrichStandardExplainPlan(
 	if stats != nil && stats.Route != "" {
 		route = stats.Route
 	}
+	path := classifyStandardExplainPath(route)
+	aggMetaName := ""
+	if route == query.RouteColumnSidecar &&
+		((hasAnalyze && stats != nil && stats.AggregateMetadataUsed) || (!hasAnalyze && plan.AggregateMetadataName != "")) {
+		path = ColumnarPathAutoAggregateMeta
+		aggMetaName = plan.AggregateMetadataName
+	}
 	t := ColumnarExplainTelemetry{
-		Path:                  classifyStandardExplainPath(route),
+		Path:                  path,
 		AggregateMetadataMode: aggMode.String(),
+		AggregateMetadataName: aggMetaName,
 		HasAnalyze:            hasAnalyze,
 		WallDuration:          elapsed,
 	}
