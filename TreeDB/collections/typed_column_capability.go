@@ -530,7 +530,7 @@ func typedColumnProductionEncodingMismatch(field TypedStorageField, def typedcol
 
 func validateTypedColumnProductionCompression(compression typedcolumn.Compression) error {
 	switch compression {
-	case typedcolumn.CompressionNone, typedcolumn.CompressionSnappy, typedcolumn.CompressionLZ4, typedcolumn.CompressionZSTD:
+	case typedcolumn.CompressionNone, typedcolumn.CompressionSnappy, typedcolumn.CompressionLZ4, typedcolumn.CompressionZSTD, typedcolumn.CompressionMinLZ:
 		return nil
 	case typedcolumn.CompressionZSTDDict:
 		return fmt.Errorf("%w: unsupported compression %s", errTypedColumnProductionLayoutUnsupported, compression)

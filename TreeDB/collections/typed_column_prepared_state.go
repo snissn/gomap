@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/columnlayout"
@@ -1514,6 +1515,31 @@ func decodeTypedColumnPreparedDictionarySectionBytes(section typedcolumn.ColumnP
 		}
 		if len(out) != rawBytes {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries zstd decoded length=%d want=%d", len(out), rawBytes)
+		}
+		return out, nil
+	case typedcolumn.CompressionMinLZ:
+		if rawBytes <= 0 {
+			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d is invalid", rawBytes)
+		}
+		if rawBytes > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
+			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d exceeds max=%d", rawBytes, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
+		}
+		isMLZ, decodedLen, err := minlz.IsMinLZ(stored)
+		if err != nil {
+			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decoded length: %w", err)
+		}
+		if !isMLZ {
+			return nil, errors.New("collections: typed-column prepared dictionaries payload is not valid minlz")
+		}
+		if decodedLen != rawBytes {
+			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decoded length=%d want=%d", decodedLen, rawBytes)
+		}
+		out, err := minlz.Decode(make([]byte, decodedLen), stored)
+		if err != nil {
+			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decode: %w", err)
+		}
+		if len(out) != rawBytes {
+			return nil, fmt.Errorf("collections: typed-column prepared dictionaries minlz decoded length=%d want=%d", len(out), rawBytes)
 		}
 		return out, nil
 	default:
