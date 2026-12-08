@@ -22,6 +22,7 @@ const reservedCommentsCollection = "_treedb_sql_comments"
 // name. A nil Comment (IS NULL) or an empty string removes the comment.
 type CommentStmt struct {
 	Kind    string
+	Schema  string
 	Table   string
 	Name    string
 	Comment *string
@@ -83,7 +84,7 @@ func (p *parser) parseCommentOn() (Stmt, error) {
 		case 1:
 			stmt.Name = parts[0]
 		case 2:
-			stmt.Name = parts[0] + "." + parts[1]
+			stmt.Schema, stmt.Name = parts[0], parts[1]
 		default:
 			return nil, fmt.Errorf("%w: improper qualified name for INDEX", ErrSyntax)
 		}
@@ -262,17 +263,18 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			}
 		}
 	case "INDEX":
-		owner, ok, err := findIndexOwner(mgr, name)
+		owner, ok, err := findIndexOwner(mgr, stmt.Schema, name)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return &pgUndefinedRelationError{name: name}
+			disp := name
+			if stmt.Schema != "" {
+				disp = stmt.Schema + "." + name
+			}
+			return &pgUndefinedRelationError{name: disp}
 		}
 		table = owner
-		if dot := strings.LastIndex(name, "."); dot > 0 && dot+1 < len(name) {
-			name = name[dot+1:]
-		}
 	case "CONSTRAINT":
 		tbl, err := isTable(table)
 		if err != nil {
@@ -297,15 +299,10 @@ func ExecComment(ctx context.Context, mgr *collections.CollectionManager, stmt *
 	return storeComment(ctx, mgr, commentTarget{Kind: stmt.Kind, Table: table, Name: name}, commentDocID(stmt.Kind, table, name), stmt.Comment)
 }
 
-func findIndexOwner(mgr *collections.CollectionManager, index string) (string, bool, error) {
+func findIndexOwner(mgr *collections.CollectionManager, wantSchema, bareIndex string) (string, bool, error) {
 	metas, err := mgr.ListCollections()
 	if err != nil {
 		return "", false, err
-	}
-	wantSchema, bareIndex := "", index
-	if dot := strings.LastIndex(index, "."); dot > 0 && dot+1 < len(index) {
-		wantSchema = index[:dot]
-		bareIndex = index[dot+1:]
 	}
 	var owners []string
 	for _, m := range metas {
@@ -322,10 +319,20 @@ func findIndexOwner(mgr *collections.CollectionManager, index string) (string, b
 			}
 		}
 		matched := false
-		for _, idx := range m.Indexes {
-			if idx.Name == bareIndex {
-				matched = true
-				break
+		if m.Options.RowSchema != nil && strings.EqualFold(bareIndex, bareTableQualifier(m.Name)+"_pkey") {
+			for _, def := range m.Options.RowSchema.Columns {
+				if def.PrimaryKey {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, idx := range m.Indexes {
+				if idx.Name == bareIndex {
+					matched = true
+					break
+				}
 			}
 		}
 		if !matched {
@@ -354,7 +361,11 @@ func findIndexOwner(mgr *collections.CollectionManager, index string) (string, b
 	case 1:
 		return owners[0], true, nil
 	default:
-		return "", false, fmt.Errorf("%w: index name %q is ambiguous (defined on tables %s)", ErrUnsupportedSQL, index, strings.Join(owners, ", "))
+		disp := bareIndex
+		if wantSchema != "" {
+			disp = wantSchema + "." + bareIndex
+		}
+		return "", false, fmt.Errorf("%w: index name %q is ambiguous (defined on tables %s)", ErrUnsupportedSQL, disp, strings.Join(owners, ", "))
 	}
 }
 
@@ -417,17 +428,12 @@ func lookupComment(mgr *collections.CollectionManager, kind, table, name string)
 		}
 		return "", false, err
 	}
-	if kind == "INDEX" {
-		if table == "" {
-			owner, ok, err := findIndexOwner(mgr, name)
-			if err != nil || !ok {
-				return "", false, err
-			}
-			table = owner
+	if kind == "INDEX" && table == "" {
+		owner, ok, err := findIndexOwner(mgr, "", name)
+		if err != nil || !ok {
+			return "", false, err
 		}
-		if dot := strings.LastIndex(name, "."); dot > 0 && dot+1 < len(name) {
-			name = name[dot+1:]
-		}
+		table = owner
 	}
 	raw, err := col.Get(commentDocID(kind, table, name))
 	if err != nil || len(raw) == 0 {
