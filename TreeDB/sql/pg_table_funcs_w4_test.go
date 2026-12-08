@@ -194,17 +194,9 @@ func TestPGTableFuncsW4_Lateral(t *testing.T) {
 		t.Fatalf("legacy unnest unreserved keyword col: got %v want %v", got, want)
 	}
 
-	// Correlated references fail closed.
+	// Non-LATERAL correlated table-function references fail closed.
 	for _, q := range []string{
-		`SELECT * FROM w4t a, LATERAL (SELECT a.v AS k) s`,
-		`SELECT * FROM w4t a CROSS JOIN LATERAL (SELECT 1 AS k WHERE a.id = 1) s`,
-		`SELECT * FROM w4t a, LATERAL unnest(ARRAY[a.v]) AS u(x)`,
-		`SELECT * FROM w4t a, LATERAL unnest((SELECT ARRAY[a.v])) AS u(x)`,
 		`SELECT * FROM w4t a, unnest((SELECT ARRAY[a.v])) AS u(x)`,
-		`SELECT * FROM w4t a, LATERAL pg_catalog.unnest(ARRAY[a.v]) AS u(x)`,
-		`SELECT * FROM w4t a, LATERAL (SELECT v AS k) s`,
-		`SELECT * FROM w4t a, LATERAL (SELECT (SELECT a.v) AS k) s`,
-		`SELECT * FROM w4t a, LATERAL (SELECT 1 AS k LIMIT a.id) s`,
 	} {
 		rows, err := db.Query(q)
 		if err == nil {

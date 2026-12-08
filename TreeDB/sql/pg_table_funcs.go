@@ -97,7 +97,11 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 		}
 	default:
 		var err error
-		cols, rows, err = ec.evalPGTableFuncW6(tf, alias, colAliases, args)
+		if isW7JSONTableFunc(tf.Name) {
+			cols, rows, err = ec.evalPGTableFuncW7(tf, alias, colAliases, args)
+		} else {
+			cols, rows, err = ec.evalPGTableFuncW6(tf, alias, colAliases, args)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -149,35 +153,6 @@ func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, out
 	return left
 }
 
-// lateralCheckJoin fails closed (ErrUnsupportedSQL) when the LATERAL item of
-// join j references any source to its left. Only non-correlated LATERAL is
-// supported.
-func (ec *extendedExecCtx) lateralCheckJoin(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) error {
-	left := ec.lateralLeftScope(stmt, j, outer, leftCols)
-	correlated := false
-	switch {
-	case j.Subquery != nil:
-		sub := j.Subquery
-		a, c, err := ec.resolveInnerScope(sub, left, ec.ctes)
-		if err != nil {
-			return err
-		}
-		correlated = selectRefsOuter(sub, left, a, c, ec.mgr, ec.ctes) ||
-			exprRefsOuter(sub.Limit, left, a, c, ec.mgr, ec.ctes) ||
-			exprRefsOuter(sub.Offset, left, a, c, ec.mgr, ec.ctes)
-	case j.TableFunc != nil:
-		for _, arg := range j.TableFunc.Args {
-			if exprRefsOuter(arg, left, map[string]bool{}, map[string]bool{}, ec.mgr, ec.ctes) {
-				correlated = true
-			}
-		}
-	}
-	if correlated {
-		return fmt.Errorf("%w: correlated LATERAL references to FROM items on its left are not supported", ErrUnsupportedSQL)
-	}
-	return nil
-}
-
 // tableFuncColumnNames returns the output column names of a table function.
 func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []string {
 	switch tf.Name {
@@ -197,6 +172,9 @@ func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []st
 		return generateSeriesColumnNamesW7(tf, alias, colAliases)
 	default:
 		if cols, ok := tableFuncW6ColumnNames(tf, alias, colAliases); ok {
+			return cols
+		}
+		if cols, ok := tableFuncW7ColumnNames(tf, alias, colAliases); ok {
 			return cols
 		}
 	}

@@ -358,9 +358,6 @@ func TestSQLJSONW6_FailClosedUnsupported(t *testing.T) {
 	db, cleanup := w6SQLJSONOpenDB(t)
 	defer cleanup()
 
-	w6SQLJSONExec(t, db, `CREATE TABLE sqljson_lat (id INT PRIMARY KEY, doc JSONB)`)
-	w6SQLJSONExec(t, db, `INSERT INTO sqljson_lat VALUES (1, '{"a":1}')`)
-
 	unsupported := []string{
 		`SELECT * FROM JSON_TABLE('{"a":[{"b":1}]}', '$' COLUMNS (NESTED PATH '$.a[*]' COLUMNS (b int PATH '$.b'))) AS jt`,
 		`SELECT * FROM JSON_TABLE('{"a":[{"b":1}]}', '$' COLUMNS (NESTED '$.a[*]' COLUMNS (b int PATH '$.b'))) AS jt`,
@@ -369,7 +366,6 @@ func TestSQLJSONW6_FailClosedUnsupported(t *testing.T) {
 		`SELECT JSON_VALUE('{"a":1}' FORMAT JSON ENCODING UTF8, '$.a')`,
 		`SELECT JSON_QUERY('{"a":1}', '$.a' RETURNING text FORMAT JSON ENCODING UTF8)`,
 		`SELECT * FROM JSON_TABLE('{"a":1}' FORMAT JSON ENCODING UTF8, '$' COLUMNS (a int PATH '$.a')) AS jt`,
-		`SELECT * FROM sqljson_lat, LATERAL JSON_TABLE(sqljson_lat.doc, '$' COLUMNS (a int PATH '$.a')) AS jt`,
 	}
 	for _, q := range unsupported {
 		rows, err := db.Query(q)

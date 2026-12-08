@@ -642,7 +642,21 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		var rightTbl *memTable
 		var jErr error
 		if j.Lateral || j.TableFunc != nil {
-			if jErr = ec.lateralCheckJoin(stmt, j, outer, src.columns); jErr != nil {
+			corr, leftScope, cErr := ec.lateralJoinIsCorrelated(stmt, j, outer, src.columns)
+			if cErr != nil {
+				return cErr
+			}
+			if corr {
+				if !j.Lateral {
+					return fmt.Errorf("%w: correlated LATERAL references to FROM items on its left are not supported", ErrUnsupportedSQL)
+				}
+				rightStart := len(src.columns)
+				var nRight int
+				src, nRight, jErr = ec.execLateralJoin(src, leftAlias, leftTable, j, rightAlias, outer, leftScope)
+				if qualStar && jErr == nil {
+					jAlias, jTable := starRefNames(TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias})
+					starSpans = append(starSpans, starSourceSpan{alias: jAlias, table: jTable, start: rightStart, end: rightStart + nRight})
+				}
 				return jErr
 			}
 		}

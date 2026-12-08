@@ -37,7 +37,7 @@ func isPGTableFunc(name string) bool {
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		return true
 	}
-	return false
+	return isW7JSONTableFunc(name)
 }
 
 func isRecordTableFunc(name string) bool {
@@ -55,7 +55,7 @@ func isW6OrdinalityTableFunc(name string) bool {
 		"JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
 		return true
 	}
-	return false
+	return isW7JSONTableFunc(name)
 }
 
 // parseTableFuncAliasAndCols parses the optional [AS] alias [(col [type], ...)]

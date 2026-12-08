@@ -261,21 +261,6 @@ func TestJoinSubqueryW6_FailClosedAndMemBudget(t *testing.T) {
 			wantErr: tdbsql.ErrSyntax,
 		},
 		{
-			name:    "correlated_lateral_select",
-			q:       `SELECT a.id, s.x FROM js_a a JOIN LATERAL (SELECT a.id AS x FROM js_b) AS s ON a.id = s.x`,
-			wantErr: tdbsql.ErrUnsupportedSQL,
-		},
-		{
-			name:    "correlated_lateral_where",
-			q:       `SELECT a.id, s.val FROM js_a a JOIN LATERAL (SELECT id, val FROM js_b WHERE js_b.id = a.id) AS s ON a.id = s.id`,
-			wantErr: tdbsql.ErrUnsupportedSQL,
-		},
-		{
-			name:    "correlated_lateral_values",
-			q:       `SELECT a.id, s.k FROM js_a a JOIN LATERAL (VALUES (a.id)) AS s(k) ON a.id = s.k`,
-			wantErr: tdbsql.ErrUnsupportedSQL,
-		},
-		{
 			name:    "rhs_parenthesized_join_group",
 			q:       `SELECT * FROM js_a a JOIN (js_b b1 JOIN js_b b2 ON b1.id = b2.id) ON a.id = b1.id`,
 			wantErr: tdbsql.ErrUnsupportedSQL,
