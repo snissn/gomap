@@ -69,7 +69,7 @@ func w7GenColsAssertErr(t *testing.T, db *stdsql.DB, query, wantSubstr string) {
 }
 
 func TestW7GenColsCreateInsertUpdateReturning(t *testing.T) {
-	db, _, cleanup := w7GenColsOpenRowDB(t)
+	db, _, cleanup := w7GenColsOpenNativeTxDB(t)
 	defer cleanup()
 
 	w7GenColsExec(t, db, `

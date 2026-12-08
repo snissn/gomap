@@ -433,7 +433,6 @@ func TestCreateTableLikeFailClosedW6(t *testing.T) {
 	unsupported := []string{
 		`CREATE TABLE fc_v (LIKE fc_view)`,
 		`CREATE TABLE fc_doc_like (LIKE fc_doc_src)`,
-		`CREATE TABLE fc_gen (LIKE fc_src INCLUDING GENERATED)`,
 		`CREATE TABLE fc_ident (LIKE fc_src INCLUDING IDENTITY)`,
 		`CREATE GLOBAL TEMP TABLE fc_global (id INT)`,
 	}
