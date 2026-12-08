@@ -1159,7 +1159,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
+		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, c.lookupColumnType)
 
 	case *UnaryExpr:
 		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
@@ -1846,6 +1846,171 @@ func isComparisonBinaryOp(op query.BinaryOp) bool {
 	default:
 		return false
 	}
+}
+
+type sqlColTypeLookup func(id *IdentExpr) (collections.RowColType, bool, bool)
+
+type sqlJSONBClass uint8
+
+const (
+	sqlJSONBUnknown sqlJSONBClass = iota
+	sqlJSONBYes
+	sqlJSONBNo
+)
+
+func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColType, bool, bool) {
+	if c == nil || id == nil {
+		return 0, false, false
+	}
+	var schema *collections.RowSchema
+	var colName string
+	if len(id.Parts) == 2 && c.isForeignPrefix(id.Parts[0]) {
+		schema = c.joinSchema
+		colName = id.Parts[1]
+	} else {
+		schema = c.meta.Options.RowSchema
+		colName = c.stripPrimaryPrefix(id.Path())
+	}
+	if schema == nil || colName == "" {
+		return 0, false, false
+	}
+	for _, col := range schema.Columns {
+		if col.Name == colName {
+			return col.Type, col.ArrayElementType != "", true
+		}
+	}
+	return 0, false, false
+}
+
+func classifySQLJSONBExpr(e Expr, lookupCol sqlColTypeLookup) sqlJSONBClass {
+	if e == nil {
+		return sqlJSONBUnknown
+	}
+	switch n := e.(type) {
+	case *CastExpr:
+		upper := strings.ToUpper(strings.TrimSpace(n.TargetType))
+		if upper == "JSONB" {
+			return sqlJSONBYes
+		}
+		return sqlJSONBNo
+	case *ArrayExpr:
+		return sqlJSONBNo
+	case *LiteralExpr:
+		switch n.Val.Kind {
+		case query.KindNull, query.KindMissing, query.KindString:
+			return sqlJSONBUnknown
+		default:
+			return sqlJSONBNo
+		}
+	case *ParamExpr:
+		return sqlJSONBUnknown
+	case *JSONPathExpr:
+		if n.AsText {
+			return sqlJSONBNo
+		}
+		return sqlJSONBYes
+	case *IdentExpr:
+		if lookupCol != nil {
+			if rowType, isArr, ok := lookupCol(n); ok {
+				if rowType == collections.RowColJSON && !isArr {
+					return sqlJSONBYes
+				}
+				return sqlJSONBNo
+			}
+		}
+		return sqlJSONBUnknown
+	case *BinaryExpr:
+		switch n.Op {
+		case query.OpJSONBDeletePath, query.OpJSONBConcat:
+			return sqlJSONBYes
+		case query.OpConcat:
+			if classifySQLJSONBExpr(n.Left, lookupCol) == sqlJSONBYes || classifySQLJSONBExpr(n.Right, lookupCol) == sqlJSONBYes {
+				return sqlJSONBYes
+			}
+			return sqlJSONBNo
+		default:
+			return sqlJSONBNo
+		}
+	case *UnaryExpr, *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr:
+		return sqlJSONBNo
+	case *CaseExpr:
+		hasYes := false
+		for _, w := range n.Whens {
+			c := classifySQLJSONBExpr(w.Result, lookupCol)
+			if c == sqlJSONBYes {
+				hasYes = true
+			} else if c == sqlJSONBNo {
+				return sqlJSONBNo
+			}
+		}
+		if n.Else != nil {
+			c := classifySQLJSONBExpr(n.Else, lookupCol)
+			if c == sqlJSONBYes {
+				hasYes = true
+			} else if c == sqlJSONBNo {
+				return sqlJSONBNo
+			}
+		}
+		if hasYes {
+			return sqlJSONBYes
+		}
+		return sqlJSONBUnknown
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "TO_JSONB", "JSONB_BUILD_OBJECT", "JSONB_BUILD_ARRAY", "JSONB_OBJECT",
+			"JSONB_SET", "JSONB_SET_LAX", "JSONB_INSERT", "JSONB_STRIP_NULLS",
+			"JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_FIRST_TZ",
+			"JSONB_PATH_QUERY_ARRAY", "JSONB_PATH_QUERY_ARRAY_TZ",
+			"JSONB_AGG", "JSONB_OBJECT_AGG", "JSON_QUERY", "JSON_OBJECT", "JSON_ARRAY":
+			return sqlJSONBYes
+		case "COALESCE", "NULLIF":
+			hasYes := false
+			for _, a := range n.Args {
+				c := classifySQLJSONBExpr(a, lookupCol)
+				if c == sqlJSONBYes {
+					hasYes = true
+				} else if c == sqlJSONBNo {
+					return sqlJSONBNo
+				}
+			}
+			if hasYes {
+				return sqlJSONBYes
+			}
+			return sqlJSONBUnknown
+		case "INT4RANGE", "INT8RANGE", "NUMRANGE", "TSRANGE", "TSTZRANGE", "DATERANGE",
+			"INT4MULTIRANGE", "INT8MULTIRANGE", "NUMMULTIRANGE", "TSMULTIRANGE", "TSTZMULTIRANGE", "DATEMULTIRANGE",
+			"POINT", "BOX", "CIRCLE", "POLYGON", "PATH", "LSEG", "LINE",
+			"STRING_TO_ARRAY", "ARRAY_AGG", "ARRAY_CAT", "ARRAY_APPEND", "ARRAY_PREPEND", "ARRAY_REMOVE", "ARRAY_REPLACE":
+			return sqlJSONBNo
+		default:
+			return sqlJSONBUnknown
+		}
+	default:
+		return sqlJSONBUnknown
+	}
+}
+
+func lowerSQLBinaryExprChecked(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.Expr, lookupCol sqlColTypeLookup) (*query.Expr, error) {
+	switch op {
+	case query.OpJSONBContains, query.OpJSONBContainedBy:
+		lc := classifySQLJSONBExpr(leftAST, lookupCol)
+		rc := classifySQLJSONBExpr(rightAST, lookupCol)
+		if lc == sqlJSONBNo || rc == sqlJSONBNo {
+			return nil, fmt.Errorf("%w: %s operator is only supported for JSONB operands", ErrUnsupportedSQL, op)
+		}
+		if lc == sqlJSONBUnknown && rc == sqlJSONBUnknown {
+			_, lLit := leftAST.(*LiteralExpr)
+			_, rLit := rightAST.(*LiteralExpr)
+			if lLit && rLit {
+				return nil, fmt.Errorf("%w: %s operator requires JSONB operands", ErrUnsupportedSQL, op)
+			}
+		}
+	case query.OpConcat:
+		if classifySQLJSONBExpr(leftAST, lookupCol) == sqlJSONBYes || classifySQLJSONBExpr(rightAST, lookupCol) == sqlJSONBYes {
+			op = query.OpJSONBConcat
+		}
+	}
+	return lowerSQLBinaryExpr(op, leftAST, rightAST, l, r), nil
 }
 
 func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.Expr) *query.Expr {

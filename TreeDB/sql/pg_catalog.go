@@ -784,7 +784,9 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 	case *BinaryExpr:
 		switch x.Op {
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
-			query.OpAnd, query.OpOr, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom:
+			query.OpAnd, query.OpOr, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
+			query.OpJSONBContains, query.OpJSONBContainedBy,
+			query.OpJSONBExists, query.OpJSONBExistsAny, query.OpJSONBExistsAll:
 			return boolMeta
 		case query.OpConcat:
 			return textMeta

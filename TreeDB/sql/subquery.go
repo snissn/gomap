@@ -5268,7 +5268,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
+		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, nil)
 	case *UnaryExpr:
 		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {

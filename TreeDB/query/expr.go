@@ -73,6 +73,13 @@ const (
 	OpRegexNotMatch
 	OpRegexNotIMatch
 	OpTextSearchMatch
+	OpJSONBContains
+	OpJSONBContainedBy
+	OpJSONBExists
+	OpJSONBExistsAny
+	OpJSONBExistsAll
+	OpJSONBDeletePath
+	OpJSONBConcat
 )
 
 // String returns the operator symbol.
@@ -132,6 +139,20 @@ func (op BinaryOp) String() string {
 		return "!~*"
 	case OpTextSearchMatch:
 		return "@@"
+	case OpJSONBContains:
+		return "@>"
+	case OpJSONBContainedBy:
+		return "<@"
+	case OpJSONBExists:
+		return "?"
+	case OpJSONBExistsAny:
+		return "?|"
+	case OpJSONBExistsAll:
+		return "?&"
+	case OpJSONBDeletePath:
+		return "#-"
+	case OpJSONBConcat:
+		return "||"
 	default:
 		return fmt.Sprintf("op(%d)", op)
 	}
@@ -1820,6 +1841,9 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 
 	case OpTextSearchMatch:
 		return evalTextSearchMatch(lv, rv, arena)
+
+	case OpJSONBContains, OpJSONBContainedBy, OpJSONBExists, OpJSONBExistsAny, OpJSONBExistsAll, OpJSONBDeletePath, OpJSONBConcat:
+		return evalJSONBBinaryOp(ce.binOp, lv, rv, arena)
 	}
 	return NullValue(), nil
 }
