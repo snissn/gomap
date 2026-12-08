@@ -893,7 +893,6 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		out := make([]collections.RowValue, len(plan))
 		for j, p := range plan {
 			v := r.Values[1+p.src]
-			typ := oldCols[p.src].Type
 			var rv collections.RowValue
 			var cErr error
 			switch {

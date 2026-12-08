@@ -5131,7 +5131,6 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		out := make([]collections.RowValue, len(plan))
 		for j, c := range plan {
 			v := vals[1+c.src]
-			typ := oldCols[c.src].Type
 			var rv collections.RowValue
 			var cErr error
 			switch {
