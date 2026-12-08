@@ -168,6 +168,20 @@ type collEntry struct {
 	vecOrdinalFilterCache map[string]*collections.VectorIndexOrdinalFilter
 }
 
+func (e *collEntry) vectorDefaultEfSearch() int {
+	if e != nil && e.col != nil && e.vectorIndexName != "" {
+		meta := e.col.Meta()
+		{
+			for _, vi := range meta.VectorIndexes {
+				if vi.Name == e.vectorIndexName && vi.EfSearch > 0 {
+					return vi.EfSearch
+				}
+			}
+		}
+	}
+	return 64
+}
+
 func (e *collEntry) closeVectorSearcherLocked() {
 	e.vecSearcherMu.Lock()
 	for _, s := range e.vecSearcherPool {
@@ -4934,15 +4948,11 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 								vecFastDone = true
 								return
 							}
-							sfEfSearch := 0
-							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > 0 {
+							sfEfSearch := entry.vectorDefaultEfSearch()
+							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > sfEfSearch {
 								sfEfSearch = vecRerankCand
 							}
-							exactMaxDocs := 8192
-							if (vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank || vecQueryMode == collections.VectorIndexQueryModeQuantizedOnly) &&
-								(vecQuantIdx == "scalar_u8" || strings.Contains(vecQuantIdx, "scalar_u8")) {
-								exactMaxDocs = 32768
-							}
+							exactMaxDocs := 32768
 							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
 								Query:                     vecSpec.Query,
 								TopK:                      vecSpec.TopK,
@@ -5044,8 +5054,15 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						if rerankForSearch < searchTopK {
 							rerankForSearch = searchTopK
 						}
-						if efSearch < rerankForSearch {
-							efSearch = rerankForSearch
+						efBase := efSearch
+						if efBase <= 0 {
+							efBase = entry.vectorDefaultEfSearch()
+						}
+						if efBase < rerankForSearch {
+							efBase = rerankForSearch
+						}
+						if efBase > efSearch {
+							efSearch = efBase
 						}
 					}
 					vResp, verr := searcher.Search(collections.VectorIndexSearcherSearchOptions{

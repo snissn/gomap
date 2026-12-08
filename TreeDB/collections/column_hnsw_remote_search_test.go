@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -12,19 +13,53 @@ import (
 	"sync/atomic"
 	"testing"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 )
 
 // countingRemoteBatchReader wraps an in-memory .tca segment file and tracks
-// byte reads, ReadRanges batch calls, and header-window reads.
+// byte reads, ReadRanges batch calls, header-window reads, and optional
+// section-specific byte reads (vectors, docIDHash).
 type countingRemoteBatchReader struct {
-	data        []byte
-	packOffset  int64
-	bytesRead   atomic.Int64
-	rangeReads  atomic.Int64
-	batchCalls  atomic.Int64
-	readAtCalls atomic.Int64
-	headerReads atomic.Int64
+	data               []byte
+	packOffset         int64
+	vecStart           int64
+	vecEnd             int64
+	docIDHashStart     int64
+	docIDHashEnd       int64
+	bytesRead          atomic.Int64
+	rangeReads         atomic.Int64
+	batchCalls         atomic.Int64
+	readAtCalls        atomic.Int64
+	headerReads        atomic.Int64
+	vecBytesRead       atomic.Int64
+	docIDHashBytesRead atomic.Int64
+}
+
+func (r *countingRemoteBatchReader) recordRange(off, length int64) {
+	if length <= 0 {
+		return
+	}
+	r.bytesRead.Add(length)
+	r.rangeReads.Add(1)
+	if off >= r.packOffset && off < r.packOffset+remoteHNSWHeaderPrefetchBytes {
+		r.headerReads.Add(1)
+	}
+	end := off + length
+	if r.vecEnd > r.vecStart {
+		lo := max(off, r.vecStart)
+		hi := min(end, r.vecEnd)
+		if hi > lo {
+			r.vecBytesRead.Add(hi - lo)
+		}
+	}
+	if r.docIDHashEnd > r.docIDHashStart {
+		lo := max(off, r.docIDHashStart)
+		hi := min(end, r.docIDHashEnd)
+		if hi > lo {
+			r.docIDHashBytesRead.Add(hi - lo)
+		}
+	}
 }
 
 func (r *countingRemoteBatchReader) ReadAt(p []byte, off int64) (int, error) {
@@ -33,11 +68,7 @@ func (r *countingRemoteBatchReader) ReadAt(p []byte, off int64) (int, error) {
 		return 0, io.EOF
 	}
 	n := copy(p, r.data[off:])
-	r.bytesRead.Add(int64(n))
-	r.rangeReads.Add(1)
-	if off >= r.packOffset && off < r.packOffset+remoteHNSWHeaderPrefetchBytes {
-		r.headerReads.Add(1)
-	}
+	r.recordRange(off, int64(n))
 	if n < len(p) {
 		return n, io.EOF
 	}
@@ -58,11 +89,7 @@ func (r *countingRemoteBatchReader) ReadRanges(ctx context.Context, offsets, len
 			return io.ErrUnexpectedEOF
 		}
 		copy(dst[i][:length], r.data[off:off+length])
-		r.bytesRead.Add(length)
-		r.rangeReads.Add(1)
-		if off >= r.packOffset && off < r.packOffset+remoteHNSWHeaderPrefetchBytes {
-			r.headerReads.Add(1)
-		}
+		r.recordRange(off, length)
 	}
 	return nil
 }
@@ -73,6 +100,8 @@ func (r *countingRemoteBatchReader) reset() {
 	r.batchCalls.Store(0)
 	r.readAtCalls.Store(0)
 	r.headerReads.Store(0)
+	r.vecBytesRead.Store(0)
+	r.docIDHashBytesRead.Store(0)
 }
 
 // countingRemoteReadAtOnlyReader implements only io.ReaderAt (no ReadRanges)
@@ -582,5 +611,561 @@ func TestRemoteDemandPagedHNSW_ConcurrentRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+type remoteHNSWSQ4FilterFixture struct {
+	col         *Collection
+	def         VectorIndexDefinition
+	ids         [][]byte
+	vecs        [][]float32
+	tenants     []string
+	localPack   *columnHNSWSearchPackPreparedView
+	packTracker *countingRemoteBatchReader
+	trackers    []*countingRemoteBatchReader
+	cleanup     func()
+}
+
+func (f *remoteHNSWSQ4FilterFixture) resetTrackers() {
+	for _, tr := range f.trackers {
+		tr.reset()
+	}
+}
+
+func (f *remoteHNSWSQ4FilterFixture) totalBytesRead() int64 {
+	var total int64
+	for _, tr := range f.trackers {
+		total += tr.bytesRead.Load()
+	}
+	return total
+}
+
+func buildRemoteHNSWSQ4FilterFixture(t *testing.T, totalRows, dims, tenantCount int) *remoteHNSWSQ4FilterFixture {
+	t.Helper()
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+
+	metaJSON := fmt.Sprintf(`{
+		"name": "docs",
+		"options": {
+			"document_format": "json",
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant", "path": "tenant", "value_type": "string", "owner": "typed_column_part", "dictionary": true},
+					{"name": "embedding", "path": "embedding", "value_type": "float32_vector", "owner": "typed_column_part", "vector_dims": %d}
+				]
+			}
+		},
+		"indexes": [
+			{"name": "idx_tenant", "field": "tenant", "value_type": "string"}
+		],
+		"vector_indexes": [
+			{
+				"name": "emb_idx",
+				"field": "embedding",
+				"dimensions": %d,
+				"metric": "cosine",
+				"m": 16,
+				"ef_construction": 100,
+				"ef_search": 64,
+				"encoding": "float32",
+				"strategy": "column_graph",
+				"quantized_indexes": [
+					{"name": "q_sq4", "codec": "sq4", "version": 1}
+				]
+			}
+		]
+	}`, dims, dims)
+	var meta CollectionMeta
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		_ = d.Close()
+		t.Fatalf("json.Unmarshal(CollectionMeta): %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	rng := rand.New(rand.NewSource(6842))
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	tenants := make([]string, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := make([]float32, dims)
+		var norm2 float64
+		for j := 0; j < dims; j++ {
+			val := float32(rng.NormFloat64())
+			v[j] = val
+			norm2 += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for j := 0; j < dims; j++ {
+			v[j] *= inv
+		}
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("doc-%05d", i))
+		tenants[i] = fmt.Sprintf("tenant-%d", i%tenantCount)
+		rawDoc, err := json.Marshal(map[string]any{
+			"id":        string(ids[i]),
+			"tenant":    tenants[i],
+			"seq":       i,
+			"embedding": v,
+		})
+		if err != nil {
+			_ = mgr.Close()
+			_ = d.Close()
+			t.Fatalf("json.Marshal doc %d: %v", i, err)
+		}
+		docs[i] = rawDoc
+	}
+
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex("emb_idx"); err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("AcquireSnapshot returned nil")
+	}
+	resolved, ok := col.resolveRemoteHNSWPackContextAtSnapshot("emb_idx", snap)
+	localPack, _, localOK := col.openOnlineBaseHNSWSearchPackAtSnapshot(resolved.def, snap)
+	_ = snap.Close()
+	if !ok || !localOK || localPack == nil {
+		if localPack != nil {
+			_ = localPack.Close()
+		}
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("failed to resolve remote HNSW pack context or local pack (ok=%v localOK=%v)", ok, localOK)
+	}
+
+	_, _, sq4Path, sq4OK := col.resolveRemoteSQ4AssetForQuery(resolved.def, resolved.state, "q_sq4")
+	if !sq4OK {
+		_ = localPack.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("resolveRemoteSQ4AssetForQuery failed")
+	}
+	typedParts, partsOK := findRemoteTypedColumnParts(resolved.records, resolved.graph, d.ColumnAssetRootDir())
+	if !partsOK {
+		_ = localPack.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("findRemoteTypedColumnParts failed")
+	}
+
+	// Register byte-counting remote readers for all unique .tca paths (pack, SQ4, typed column part).
+	byPath := make(map[string]*countingRemoteBatchReader)
+	var unregs []func() error
+	registerPath := func(p string) *countingRemoteBatchReader {
+		if existing, exists := byPath[p]; exists {
+			return existing
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", p, err)
+		}
+		tr := &countingRemoteBatchReader{data: raw}
+		byPath[p] = tr
+		unregs = append(unregs, remotecolumn.Register(p, int64(len(raw)), tr, nil))
+		return tr
+	}
+
+	packTracker := registerPath(resolved.path)
+	packTracker.packOffset = resolved.asset.Ref.Offset
+	if vecSec, err := columnHNSWSearchPackFindSection(localPack.Sections, columnHNSWSearchPackSectionNormalizedVectors, 0); err == nil {
+		packTracker.vecStart = resolved.asset.Ref.Offset + int64(vecSec.Offset)
+		packTracker.vecEnd = packTracker.vecStart + int64(vecSec.Length)
+	}
+	if hashSec, err := columnHNSWSearchPackFindSection(localPack.Sections, columnHNSWSearchPackSectionDocumentIDHash, 0); err == nil {
+		packTracker.docIDHashStart = resolved.asset.Ref.Offset + int64(hashSec.Offset)
+		packTracker.docIDHashEnd = packTracker.docIDHashStart + int64(hashSec.Length)
+	}
+	registerPath(sq4Path)
+	for _, p := range typedParts {
+		registerPath(p.tcaPath)
+	}
+
+	trackers := make([]*countingRemoteBatchReader, 0, len(byPath))
+	for _, tr := range byPath {
+		trackers = append(trackers, tr)
+	}
+
+	prevMinBytes := remoteDemandPagedHNSWMinBytes
+	remoteDemandPagedHNSWMinBytes = 1 << 10 // 1 KiB
+	clearRemoteHNSWPackCacheForTest()
+
+	cleanup := func() {
+		for _, unreg := range unregs {
+			_ = unreg()
+		}
+		remoteDemandPagedHNSWMinBytes = prevMinBytes
+		clearRemoteHNSWPackCacheForTest()
+		_ = localPack.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	return &remoteHNSWSQ4FilterFixture{
+		col:         col,
+		def:         resolved.def,
+		ids:         ids,
+		vecs:        vecs,
+		tenants:     tenants,
+		localPack:   localPack,
+		packTracker: packTracker,
+		trackers:    trackers,
+		cleanup:     cleanup,
+	}
+}
+
+func TestRemoteDemandPagedHNSW_SQ4QuantizedRerankAndOnly(t *testing.T) {
+	const (
+		totalRows = 4000
+		dims      = 64
+		tenants   = 10
+		topK      = 10
+		efSearch  = 64
+		rerankK   = 64
+	)
+	fix := buildRemoteHNSWSQ4FilterFixture(t, totalRows, dims, tenants)
+	t.Cleanup(fix.cleanup)
+
+	ctx := context.Background()
+	query := fix.vecs[42]
+	var localScratch columnVectorGraphNativeSearchScratch
+
+	// Exact ground truth for unfiltered search.
+	allOrds := make([]uint32, totalRows)
+	for i := 0; i < totalRows; i++ {
+		allOrds[i] = uint32(i)
+	}
+	localUnfilteredGT, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, allOrds, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local unfiltered exact ground truth: %v", err)
+	}
+
+	// (a) Unfiltered QuantizedOnly: 0 FP32 vector bytes read, 0 bytes on warm repeat.
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	qOnlyResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:            ctx,
+		IndexName:          fix.def.Name,
+		Query:              query,
+		TopK:               topK,
+		EfSearch:           efSearch,
+		QueryMode:          VectorIndexQueryModeQuantizedOnly,
+		QuantizedIndexName: "q_sq4",
+	})
+	if err != nil {
+		t.Fatalf("remote SQ4 QuantizedOnly search: %v", err)
+	}
+	if len(qOnlyResp.Results) != topK {
+		t.Fatalf("SQ4 QuantizedOnly len=%d want %d", len(qOnlyResp.Results), topK)
+	}
+	if qOnlyResp.Stats.QuantizedScorerActive != 1 || qOnlyResp.Stats.SearchRouteQuantizedOnly != 1 {
+		t.Fatalf("SQ4 QuantizedOnly expected quantized route stats, got %+v", qOnlyResp.Stats)
+	}
+	if got := fix.packTracker.vecBytesRead.Load(); got > 4<<10 {
+		t.Fatalf("SQ4 QuantizedOnly read %d FP32 vector bytes beyond initial 4 KiB header read", got)
+	}
+
+	fix.resetTrackers()
+	warmQOnlyResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:            ctx,
+		IndexName:          fix.def.Name,
+		Query:              query,
+		TopK:               topK,
+		EfSearch:           efSearch,
+		QueryMode:          VectorIndexQueryModeQuantizedOnly,
+		QuantizedIndexName: "q_sq4",
+	})
+	if err != nil {
+		t.Fatalf("remote SQ4 QuantizedOnly warm repeat: %v", err)
+	}
+	if len(warmQOnlyResp.Results) != topK {
+		t.Fatalf("warm SQ4 QuantizedOnly len=%d want %d", len(warmQOnlyResp.Results), topK)
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("warm repeat SQ4 QuantizedOnly read %d remote bytes, want 0", got)
+	}
+
+	// (b) Unfiltered QuantizedRerank: Recall@10 >= 0.95, <= rerankK FP32 vectors read, 0 bytes on warm repeat.
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	qRerankResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: rerankK,
+	})
+	if err != nil {
+		t.Fatalf("remote SQ4 QuantizedRerank search: %v", err)
+	}
+	if len(qRerankResp.Results) != topK {
+		t.Fatalf("SQ4 QuantizedRerank len=%d want %d", len(qRerankResp.Results), topK)
+	}
+	if recall := computeRemoteHNSWRecallAtK(qRerankResp.Results, localUnfilteredGT, topK); recall < 0.95 {
+		t.Fatalf("unfiltered SQ4 QuantizedRerank Recall@%d=%.3f < 0.95", topK, recall)
+	}
+	maxExpectedVecBytes := int64(rerankK)*int64(dims)*4 + 4<<10
+	if got := fix.packTracker.vecBytesRead.Load(); got == 0 || got > maxExpectedVecBytes {
+		t.Fatalf("unfiltered SQ4 QuantizedRerank read %d FP32 vector bytes, want in (0, %d]", got, maxExpectedVecBytes)
+	}
+
+	fix.resetTrackers()
+	warmQRerankResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: rerankK,
+	})
+	if err != nil {
+		t.Fatalf("remote SQ4 QuantizedRerank warm repeat: %v", err)
+	}
+	if len(warmQRerankResp.Results) != topK {
+		t.Fatalf("warm SQ4 QuantizedRerank len=%d want %d", len(warmQRerankResp.Results), topK)
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("warm repeat SQ4 QuantizedRerank read %d remote bytes, want 0", got)
+	}
+
+	// (c) 10%-filtered QuantizedRerank: Recall@10 >= 0.95, bounded FP32 vector reads, 0 bytes on warm repeat.
+	var tenantIDs [][]byte
+	tenantAllowed := make(map[string]struct{}, totalRows/tenants)
+	for i := 0; i < totalRows; i++ {
+		if fix.tenants[i] == "tenant-3" {
+			tenantIDs = append(tenantIDs, fix.ids[i])
+			tenantAllowed[string(fix.ids[i])] = struct{}{}
+		}
+	}
+	tenantAllowSet := NewSortedDocIDSet(tenantIDs)
+	eligOrds, _ := fix.localPack.resolveDocIDsInto(tenantAllowSet.IDs, nil, nil, nil, nil)
+	localFilteredGT, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, eligOrds, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local filtered exact ground truth: %v", err)
+	}
+
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	filtQRerankResp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: rerankK,
+	}, tenantAllowSet)
+	if err != nil {
+		t.Fatalf("remote 10%%-filtered SQ4 QuantizedRerank: %v", err)
+	}
+	if len(filtQRerankResp.Results) != topK {
+		t.Fatalf("10%%-filtered SQ4 QuantizedRerank len=%d want %d", len(filtQRerankResp.Results), topK)
+	}
+	for _, r := range filtQRerankResp.Results {
+		if _, ok := tenantAllowed[string(r.ID)]; !ok {
+			t.Fatalf("10%%-filtered SQ4 QuantizedRerank returned disallowed docID %q", r.ID)
+		}
+	}
+	if recall := computeRemoteHNSWRecallAtK(filtQRerankResp.Results, localFilteredGT, topK); recall < 0.95 {
+		t.Fatalf("10%%-filtered SQ4 QuantizedRerank Recall@%d=%.3f < 0.95", topK, recall)
+	}
+	// Effective ef in 10%-filtered search is scaled to max(ef*2, 128); rerankK is bounded by effective ef.
+	maxFilteredVecBytes := int64(filtQRerankResp.Stats.QuantizedRerankCandidates)*int64(dims)*4 + 4<<10
+	if got := fix.packTracker.vecBytesRead.Load(); got == 0 || got > maxFilteredVecBytes {
+		t.Fatalf("10%%-filtered SQ4 QuantizedRerank read %d FP32 vector bytes, want in (0, %d]", got, maxFilteredVecBytes)
+	}
+
+	fix.resetTrackers()
+	warmFiltQRerank, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: rerankK,
+	}, tenantAllowSet)
+	if err != nil {
+		t.Fatalf("warm repeat 10%%-filtered SQ4 QuantizedRerank: %v", err)
+	}
+	if len(warmFiltQRerank.Results) != topK {
+		t.Fatalf("warm repeat 10%%-filtered SQ4 QuantizedRerank len=%d want %d", len(warmFiltQRerank.Results), topK)
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("warm repeat 10%%-filtered SQ4 QuantizedRerank read %d remote bytes, want 0", got)
+	}
+}
+
+func TestRemoteDemandPagedHNSW_DeclaredScalarFilterColumnarBitset(t *testing.T) {
+	const (
+		totalRows = 4000
+		dims      = 64
+		tenants   = 10
+		topK      = 10
+		efSearch  = 64
+	)
+	fix := buildRemoteHNSWSQ4FilterFixture(t, totalRows, dims, tenants)
+	t.Cleanup(fix.cleanup)
+
+	ctx := context.Background()
+	query := fix.vecs[77]
+	var localScratch columnVectorGraphNativeSearchScratch
+
+	// Exact ground truth for tenant-0.
+	var tenant0IDs [][]byte
+	tenant0Allowed := make(map[string]struct{}, totalRows/tenants)
+	for i := 0; i < totalRows; i++ {
+		if fix.tenants[i] == "tenant-0" {
+			tenant0IDs = append(tenant0IDs, fix.ids[i])
+			tenant0Allowed[string(fix.ids[i])] = struct{}{}
+		}
+	}
+	tenant0Ords, _ := fix.localPack.resolveDocIDsInto(NewSortedDocIDSet(tenant0IDs).IDs, nil, nil, nil, nil)
+	localTenant0GT, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, tenant0Ords, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local tenant-0 exact ground truth: %v", err)
+	}
+
+	filter := &HybridScalarFilter{IndexName: "idx_tenant", Value: "tenant-0"}
+
+	// (a) Exact FP32 with DeclaredScalarFilter: only tenant-0 docs, Recall@10 >= 0.95,
+	// 0 bytes from DocumentIDHash, 0 remote bytes on warm repeat.
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	exactResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:              ctx,
+		IndexName:            fix.def.Name,
+		Query:                query,
+		TopK:                 topK,
+		EfSearch:             efSearch,
+		DeclaredScalarFilter: filter,
+	})
+	if err != nil {
+		t.Fatalf("remote exact DeclaredScalarFilter search: %v", err)
+	}
+	if len(exactResp.Results) != topK {
+		t.Fatalf("exact DeclaredScalarFilter len=%d want %d", len(exactResp.Results), topK)
+	}
+	for _, r := range exactResp.Results {
+		if _, ok := tenant0Allowed[string(r.ID)]; !ok {
+			t.Fatalf("exact DeclaredScalarFilter returned non-tenant-0 docID %q", r.ID)
+		}
+	}
+	if recall := computeRemoteHNSWRecallAtK(exactResp.Results, localTenant0GT, topK); recall < 0.95 {
+		t.Fatalf("exact DeclaredScalarFilter Recall@%d=%.3f < 0.95", topK, recall)
+	}
+	if got := fix.packTracker.docIDHashBytesRead.Load(); got != 0 {
+		t.Fatalf("exact DeclaredScalarFilter read %d bytes from DocumentIDHash, want 0", got)
+	}
+
+	fix.resetTrackers()
+	warmExactResp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:              ctx,
+		IndexName:            fix.def.Name,
+		Query:                query,
+		TopK:                 topK,
+		EfSearch:             efSearch,
+		DeclaredScalarFilter: filter,
+	})
+	if err != nil {
+		t.Fatalf("remote exact DeclaredScalarFilter warm repeat: %v", err)
+	}
+	if len(warmExactResp.Results) != topK {
+		t.Fatalf("warm exact DeclaredScalarFilter len=%d want %d", len(warmExactResp.Results), topK)
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("warm repeat exact DeclaredScalarFilter read %d remote bytes, want 0", got)
+	}
+
+	// (b) SQ4 QuantizedRerank with DeclaredScalarFilter: only tenant-0 docs,
+	// Recall@10 >= 0.95, 0 bytes from DocumentIDHash, 0 remote bytes on warm repeat.
+	clearRemoteHNSWPackCacheForTest()
+	fix.resetTrackers()
+	sq4Resp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      filter,
+	})
+	if err != nil {
+		t.Fatalf("remote SQ4 QuantizedRerank DeclaredScalarFilter search: %v", err)
+	}
+	if len(sq4Resp.Results) != topK {
+		t.Fatalf("SQ4 QuantizedRerank DeclaredScalarFilter len=%d want %d", len(sq4Resp.Results), topK)
+	}
+	for _, r := range sq4Resp.Results {
+		if _, ok := tenant0Allowed[string(r.ID)]; !ok {
+			t.Fatalf("SQ4 QuantizedRerank DeclaredScalarFilter returned non-tenant-0 docID %q", r.ID)
+		}
+	}
+	if recall := computeRemoteHNSWRecallAtK(sq4Resp.Results, localTenant0GT, topK); recall < 0.95 {
+		t.Fatalf("SQ4 QuantizedRerank DeclaredScalarFilter Recall@%d=%.3f < 0.95", topK, recall)
+	}
+	if got := fix.packTracker.docIDHashBytesRead.Load(); got != 0 {
+		t.Fatalf("SQ4 QuantizedRerank DeclaredScalarFilter read %d bytes from DocumentIDHash, want 0", got)
+	}
+
+	fix.resetTrackers()
+	warmSQ4Resp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:                   ctx,
+		IndexName:                 fix.def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "q_sq4",
+		QuantizedRerankCandidates: 64,
+		DeclaredScalarFilter:      filter,
+	})
+	if err != nil {
+		t.Fatalf("remote SQ4 QuantizedRerank DeclaredScalarFilter warm repeat: %v", err)
+	}
+	if len(warmSQ4Resp.Results) != topK {
+		t.Fatalf("warm SQ4 QuantizedRerank DeclaredScalarFilter len=%d want %d", len(warmSQ4Resp.Results), topK)
+	}
+	if got := fix.totalBytesRead(); got != 0 {
+		t.Fatalf("warm repeat SQ4 QuantizedRerank DeclaredScalarFilter read %d remote bytes, want 0", got)
 	}
 }
