@@ -31,7 +31,7 @@ func normalizeArrayElementType(base string) (string, bool) {
 		return "INT2", true
 	case "INT", "INTEGER", "INT4":
 		return "INT4", true
-	case "BIGINT", "INT8", "INT64", "UBIGINT", "UINT64", "UINT", "UINT32":
+	case "BIGINT", "INT8", "INT64":
 		return "INT8", true
 	case "OID":
 		return "OID", true
@@ -234,6 +234,82 @@ func validateRectangularArrayDims(v query.Value) ([]int, error) {
 	return dims, nil
 }
 
+func validateNativeArrayLeafKinds(v query.Value, elemType string) error {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindArray:
+		for _, elem := range v.Elems {
+			if err := validateNativeArrayLeafKinds(elem, elemType); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	upper := strings.ToUpper(strings.TrimSpace(elemType))
+	switch upper {
+	case "INT2", "INT4", "INT8", "OID", "FLOAT4", "FLOAT8", "NUMERIC":
+		switch v.Kind {
+		case query.KindInt64, query.KindUint64, query.KindFloat64, query.KindBool, query.KindString:
+			return nil
+		default:
+			return &arrayColStateError{
+				code: "22P02",
+				msg:  fmt.Sprintf("cannot cast array element of type %s to %s", v.Kind, upper),
+			}
+		}
+	case "BOOL":
+		switch v.Kind {
+		case query.KindBool, query.KindInt64, query.KindUint64, query.KindString:
+			return nil
+		default:
+			return &arrayColStateError{
+				code: "22P02",
+				msg:  fmt.Sprintf("cannot cast array element of type %s to %s", v.Kind, upper),
+			}
+		}
+	case "BYTEA":
+		switch v.Kind {
+		case query.KindBytes, query.KindString:
+			return nil
+		default:
+			return &arrayColStateError{
+				code: "22P02",
+				msg:  fmt.Sprintf("cannot cast array element of type %s to %s", v.Kind, upper),
+			}
+		}
+	default:
+		if v.Kind == query.KindObject {
+			return &arrayColStateError{
+				code: "22P02",
+				msg:  fmt.Sprintf("cannot cast array element of type %s to %s", v.Kind, upper),
+			}
+		}
+		return nil
+	}
+}
+
+func checkNoUnexpectedNullLeaves(orig, casted query.Value, elemType string) error {
+	if orig.IsNullOrMissing() {
+		return nil
+	}
+	if orig.Kind == query.KindArray && casted.Kind == query.KindArray && len(orig.Elems) == len(casted.Elems) {
+		for i := range orig.Elems {
+			if err := checkNoUnexpectedNullLeaves(orig.Elems[i], casted.Elems[i], elemType); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if casted.IsNullOrMissing() {
+		return &arrayColStateError{
+			code: "22P02",
+			msg:  fmt.Sprintf("cannot cast array element of type %s to %s", orig.Kind, strings.ToUpper(strings.TrimSpace(elemType))),
+		}
+	}
+	return nil
+}
+
 func validateJSONArrayLeaves(v query.Value) error {
 	switch v.Kind {
 	case query.KindMissing, query.KindNull:
@@ -285,6 +361,11 @@ func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collecti
 	if in.Kind == query.KindBytes {
 		in = query.StringValue(string(in.Bytes))
 	}
+	if in.Kind == query.KindArray {
+		if err := validateNativeArrayLeafKinds(in, col.ArrayElementType); err != nil {
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
+		}
+	}
 	target := arrayCastElementTarget(col.ArrayElementType) + "[]"
 	casted, err := query.EvalCastValue(in, target, nil)
 	if err != nil {
@@ -292,6 +373,11 @@ func evalArrayColRowValue(v query.Value, col collections.RowColumnDef) (collecti
 	}
 	if casted.Kind != query.KindArray {
 		return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires an array value", col.Name)
+	}
+	if in.Kind == query.KindArray {
+		if err := checkNoUnexpectedNullLeaves(in, casted, col.ArrayElementType); err != nil {
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid array value: %w", col.Name, err)
+		}
 	}
 	if _, err := validateRectangularArrayDims(casted); err != nil {
 		return collections.RowValue{}, err
@@ -396,6 +482,11 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 	switch n := e.(type) {
 	case *IdentExpr:
 		return isIdentArray(n)
+	case *CastExpr:
+		if _, isArr := parseArrayColumnTypeName(n.TargetType); isArr {
+			return exprProducesPGArray(n.Expr, isIdentArray)
+		}
+		return false
 	case *CaseExpr:
 		for _, w := range n.Whens {
 			if exprProducesPGArray(w.Result, isIdentArray) {
@@ -412,7 +503,15 @@ func exprProducesPGArray(e Expr, isIdentArray func(*IdentExpr) bool) bool {
 				}
 			}
 			return false
-		case "NULLIF", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "LEAD", "LAG":
+		case "LEAD", "LAG":
+			if len(n.Args) > 0 && exprProducesPGArray(n.Args[0], isIdentArray) {
+				return true
+			}
+			if len(n.Args) >= 3 && exprProducesPGArray(n.Args[2], isIdentArray) {
+				return true
+			}
+			return false
+		case "NULLIF", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
 			if len(n.Args) > 0 {
 				return exprProducesPGArray(n.Args[0], isIdentArray)
 			}

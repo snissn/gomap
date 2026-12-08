@@ -630,7 +630,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		plan.GroupBy.Aggs = c.aggs
 	}
 	plan.PostProject = postProject
-	if plan.Distinct && (len(c.asTextCols) > 0 || len(c.asPGArrayCols) > 0) {
+	if plan.Distinct && len(c.asTextCols) > 0 {
 		c.postDistinct = true
 		c.postLimit = plan.Limit
 		c.postOffset = plan.Offset

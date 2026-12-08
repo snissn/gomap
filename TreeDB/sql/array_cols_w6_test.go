@@ -216,6 +216,36 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 	if got := arrayColsQueryString(t, db, `SELECT MIN(i4) OVER () FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
 		t.Fatalf("SELECT MIN(i4) OVER () = %q, want {10,20,30}", got)
 	}
+	if got := arrayColsQueryString(t, db, `SELECT LAG(NULL, 1, i4) OVER (ORDER BY id) FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
+		t.Fatalf("SELECT LAG(NULL, 1, i4) = %q, want {10,20,30}", got)
+	}
+	if got := arrayColsQueryString(t, db, `SELECT i4::INT[] FROM arr_types WHERE id = 1`); got != "{10,20,30}" {
+		t.Fatalf("SELECT i4::INT[] = %q, want {10,20,30}", got)
+	}
+	if got := arrayColsQueryString(t, db, `WITH RECURSIVE c(a) AS (SELECT NULL UNION ALL SELECT i4 FROM arr_types WHERE id = 1) SELECT a FROM c WHERE a IS NOT NULL`); got != "{10,20,30}" {
+		t.Fatalf("WITH RECURSIVE UNION ALL array col = %q, want {10,20,30}", got)
+	}
+
+	// Derived SELECT DISTINCT + LIMIT/OFFSET over array column must deduplicate and paginate properly.
+	arrayColsExec(t, db, `CREATE TABLE arr_distinct (id INT PRIMARY KEY, a INT[]) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_distinct (id, a) VALUES (1, '{1}'), (2, '{1}'), (3, '{2}')`)
+	dRows, err := db.QueryContext(context.Background(), `SELECT * FROM (SELECT DISTINCT a FROM arr_distinct ORDER BY a LIMIT 1 OFFSET 1) s`)
+	if err != nil {
+		t.Fatalf("derived SELECT DISTINCT array: %v", err)
+	}
+	var gotDistinct []string
+	for dRows.Next() {
+		var v string
+		if err := dRows.Scan(&v); err != nil {
+			_ = dRows.Close()
+			t.Fatalf("Scan derived DISTINCT: %v", err)
+		}
+		gotDistinct = append(gotDistinct, v)
+	}
+	_ = dRows.Close()
+	if len(gotDistinct) != 1 || gotDistinct[0] != "{2}" {
+		t.Fatalf("derived SELECT DISTINCT LIMIT 1 OFFSET 1 = %v, want [{2}]", gotDistinct)
+	}
 
 	// CTE with CROSS JOIN UNNEST preserves PG array text formatting on the source array column.
 	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT i4 FROM arr_types WHERE id = 1) SELECT i4 FROM c CROSS JOIN UNNEST(i4) AS e LIMIT 1`); got != "{10,20,30}" {
@@ -568,6 +598,7 @@ func TestArrayColsFailClosed(t *testing.T) {
 		{`CREATE TABLE bad3 (a VECTOR[]) ENGINE = row`, true, "VECTOR[]"},
 		{`CREATE TABLE bad4 (a VECTOR(4)[]) ENGINE = row`, true, "VECTOR(4)[]"},
 		{`CREATE TABLE bad5 (a UNKNOWNTYPE[]) ENGINE = row`, true, "UNKNOWNTYPE[]"},
+		{`CREATE TABLE bad5b (a UBIGINT[]) ENGINE = row`, true, "UBIGINT[]"},
 		{`CREATE TABLE bad6 (a INT[0]) ENGINE = row`, false, "INT[0]"},
 		{`CREATE TABLE bad7 (a INT[-1]) ENGINE = row`, false, "INT[-1]"},
 		{`CREATE TABLE bad8 (a INT[abc]) ENGINE = row`, false, "INT[abc]"},
@@ -617,6 +648,7 @@ func TestArrayColsFailClosed(t *testing.T) {
 		`INSERT INTO strict_arr (id, a) VALUES (2, '{1,abc}')`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, ARRAY[[1],[2,3]])`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, ARRAY[ARRAY[1], 2])`,
+		`INSERT INTO strict_arr (id, a) VALUES (2, ARRAY['\xdeadbeef'::bytea])`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, 123)`,
 		`INSERT INTO strict_arr (id, a) VALUES (2, NULL)`,
 		`UPDATE strict_arr SET a = '{bad}' WHERE id = 1`,

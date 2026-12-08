@@ -305,7 +305,9 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 	}
 
 	result := newMemTable(cols)
-	result.asPGArrayCols = anchor.asPGArrayCols
+	if len(anchor.asPGArrayCols) > 0 {
+		result.asPGArrayCols = append([]bool(nil), anchor.asPGArrayCols...)
+	}
 	work, err := accept(anchor)
 	if err != nil {
 		return nil, err
@@ -322,6 +324,11 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 			return nil, err
 		}
 		result.rows = append(result.rows, rows...)
+		for i, isArr := range next.asPGArrayCols {
+			if isArr {
+				markAsPGArrayCol(&result.asPGArrayCols, i)
+			}
+		}
 		return result, nil
 	}
 
