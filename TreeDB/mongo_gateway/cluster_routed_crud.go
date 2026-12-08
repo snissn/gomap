@@ -362,6 +362,12 @@ func (s *Server) clusterRoutedAggregateResponse(ctx context.Context, provider Cl
 		return errDoc, err
 	}
 
+	for _, stage := range pipeline {
+		if !bson.Raw(stage).Lookup("$lookup").IsZero() {
+			return commandError(commandCodeCommandNotSupported, "CommandNotSupported", "Mongo gateway routed multi-shard aggregate does not support $lookup")
+		}
+	}
+
 	if aggregatePipelineNeedsQueryIR(pipeline) {
 		if opener, ok := provider.(clusterShardCollectionOpener); ok {
 			compiled, err := s.compileMongoAggregatePipeline(db, collection, colName, pipeline, cursorOwner)
@@ -577,7 +583,8 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-	if _, _, err := mongoCommandOrdered(command); err != nil {
+	ordered, _, err := mongoCommandOrdered(command)
+	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
 	if len(updates) > defaultMaxWriteBatchSize {
@@ -592,6 +599,7 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 	pending := make([]ClusterTxnWrite, 0, len(updates))
 	var matchedTotal, modifiedTotal int32
 	var upserted []mongoUpdateUpserted
+	var writeErrors []mongoWriteError
 
 	for i, upd := range updates {
 		item, err := parseMongoUpdateItem(i, upd)
@@ -728,7 +736,11 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 				}
 				if exists {
 					dupErr := fmt.Errorf("%w: E11000 duplicate key error collection: %s", collections.ErrDocumentExists, colName)
-					return marshalUpdateResponseWithWriteErrors(matchedTotal, modifiedTotal, upserted, []mongoWriteError{{index: i, err: dupErr}})
+					writeErrors = append(writeErrors, mongoWriteError{index: i, err: dupErr})
+					if ordered {
+						break
+					}
+					continue
 				}
 				pending = append(pending, ClusterTxnWrite{
 					Collection:           colName,
@@ -755,6 +767,9 @@ func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider Clust
 		}
 	}
 
+	if len(writeErrors) > 0 {
+		return marshalUpdateResponseWithWriteErrors(matchedTotal, modifiedTotal, upserted, writeErrors)
+	}
 	if len(upserted) > 0 {
 		return marshalUpdateResponse(matchedTotal, modifiedTotal, upserted)
 	}

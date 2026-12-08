@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -353,5 +354,84 @@ func TestClusterRoutedCRUD_TxnInteroperability(t *testing.T) {
 	}
 	if cnt != 2 {
 		t.Fatalf("ledger.CountDocuments=%d want 2", cnt)
+	}
+}
+
+func TestClusterRoutedCRUD_UpdateUpsertDuplicateCommitsPriorWritesAndLookupFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	_, client := openTestRoutedCRUDCluster(t, ctx)
+	db := client.Database("app")
+	ledger := db.Collection("ledger")
+
+	if _, err := ledger.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "led-1"},
+		{Key: "status", Value: "open"},
+		{Key: "amount", Value: int32(100)},
+	}); err != nil {
+		t.Fatalf("ledger.InsertOne: %v", err)
+	}
+
+	// P1 #1: Multi-entry update command where entry 0 modifies led-1 and entry 1
+	// is a non-_id upsert that collides on existing _id "led-1". Entry 0 must be
+	// durably committed before returning the duplicate-key writeError at index 1.
+	var updRes struct {
+		N           int32 `bson:"n"`
+		NModified   int32 `bson:"nModified"`
+		WriteErrors []struct {
+			Index int32  `bson:"index"`
+			Code  int32  `bson:"code"`
+			Msg   string `bson:"errmsg"`
+		} `bson:"writeErrors"`
+	}
+	if err := db.RunCommand(ctx, bson.D{
+		{Key: "update", Value: "ledger"},
+		{Key: "ordered", Value: true},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "led-1"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "settled"}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "status", Value: "never-matches"}}},
+				{Key: "u", Value: bson.D{{Key: "$setOnInsert", Value: bson.D{{Key: "_id", Value: "led-1"}, {Key: "amount", Value: int32(999)}}}}},
+				{Key: "upsert", Value: true},
+			},
+		}},
+	}).Decode(&updRes); err != nil {
+		t.Fatalf("db.RunCommand(update ledger): %v", err)
+	}
+	if updRes.N != 1 || updRes.NModified != 1 {
+		t.Fatalf("expected n=1 nModified=1, got %+v", updRes)
+	}
+	if len(updRes.WriteErrors) != 1 || updRes.WriteErrors[0].Index != 1 || updRes.WriteErrors[0].Code != commandCodeDuplicateKey {
+		t.Fatalf("expected 1 duplicate-key writeError at index 1, got %+v", updRes.WriteErrors)
+	}
+
+	var after bson.M
+	if err := ledger.FindOne(ctx, bson.D{{Key: "_id", Value: "led-1"}}).Decode(&after); err != nil {
+		t.Fatalf("ledger.FindOne(led-1) after partial update: %v", err)
+	}
+	if after["status"] != "settled" || after["amount"] != int32(100) {
+		t.Fatalf("prior update entry 0 was not durably committed: %+v", after)
+	}
+
+	// P1 #2: Routed multi-shard aggregate with $lookup must fail closed with
+	// CommandNotSupported (115) rather than silently reading shard-1 local storage.
+	_, lookupErr := ledger.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$lookup", Value: bson.D{
+			{Key: "from", Value: "accounts"},
+			{Key: "localField", Value: "account"},
+			{Key: "foreignField", Value: "_id"},
+			{Key: "as", Value: "acct"},
+		}}},
+	})
+	if lookupErr == nil {
+		t.Fatalf("expected routed aggregate $lookup to fail closed, got nil")
+	}
+	var cmdErr mongo.CommandError
+	if !errors.As(lookupErr, &cmdErr) || cmdErr.Code != commandCodeCommandNotSupported {
+		t.Fatalf("expected CommandNotSupported (code %d) for routed $lookup, got: %v", commandCodeCommandNotSupported, lookupErr)
 	}
 }
