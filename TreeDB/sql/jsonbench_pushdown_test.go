@@ -692,4 +692,33 @@ func TestSQLJSONBenchPushdownReviewGuards(t *testing.T) {
 			}
 		}
 	})
+
+	// 5. Microsecond timestamp units from fromUnixTimestamp64Micro must survive
+	// intermediate expressions (COALESCE, grouped MIN/MAX) when passed to
+	// toUnixTimestamp, toHour, and EXTRACT.
+	t.Run("MicroTimestampUnitsPreservedThroughIntermediateExprs", func(t *testing.T) {
+		var sec int64
+		if err := db.QueryRowContext(ctx, `SELECT toUnixTimestamp(COALESCE(fromUnixTimestamp64Micro(1500000), 0))`).Scan(&sec); err != nil {
+			t.Fatalf("COALESCE toUnixTimestamp: %v", err)
+		}
+		if sec != 1 {
+			t.Fatalf("toUnixTimestamp(COALESCE(fromUnixTimestamp64Micro(1500000), 0)) = %d, want 1", sec)
+		}
+
+		var hr int64
+		if err := db.QueryRowContext(ctx, `SELECT EXTRACT(HOUR FROM COALESCE(fromUnixTimestamp64Micro(7200000000), 0))`).Scan(&hr); err != nil {
+			t.Fatalf("COALESCE EXTRACT HOUR: %v", err)
+		}
+		if hr != 2 {
+			t.Fatalf("EXTRACT(HOUR FROM COALESCE(fromUnixTimestamp64Micro(7200000000), 0)) = %d, want 2", hr)
+		}
+
+		var minSec int64
+		if err := db.QueryRowContext(ctx, `SELECT toUnixTimestamp(MIN(fromUnixTimestamp64Micro(time_us))) FROM bluesky`).Scan(&minSec); err != nil {
+			t.Fatalf("MIN toUnixTimestamp: %v", err)
+		}
+		if minSec < 1_700_000_000 || minSec > 1_800_000_000 {
+			t.Fatalf("toUnixTimestamp(MIN(fromUnixTimestamp64Micro(time_us))) = %d, want Unix seconds (~1.725e9), not microseconds", minSec)
+		}
+	})
 }

@@ -64,18 +64,25 @@ func (k ValueKind) String() string {
 	}
 }
 
+// tsUnitMicro marks a KindInt64 Value created by fromUnixTimestamp64Micro so
+// downstream timestamp functions (toUnixTimestamp, EXTRACT, toHour, dateDiff)
+// preserve microsecond units through intermediate expressions such as COALESCE,
+// MIN/MAX, or CASE without changing Value size or KindInt64 ordering/equality.
+const tsUnitMicro uint8 = 1
+
 // Value is a value-typed, zero-boxing query scalar or composite value.
 // For KindString and KindBytes, Bytes may be borrowed from a document or arena.
 // For KindArray, Elems holds array elements.
 // For KindObject, Elems holds alternating key (KindString) and value pairs.
 type Value struct {
-	Kind  ValueKind
-	Bool  bool
-	I64   int64
-	U64   uint64
-	F64   float64
-	Bytes []byte
-	Elems []Value
+	Kind   ValueKind
+	Bool   bool
+	tsUnit uint8
+	I64    int64
+	U64    uint64
+	F64    float64
+	Bytes  []byte
+	Elems  []Value
 }
 
 // MissingValue returns a KindMissing Value.
@@ -89,6 +96,10 @@ func BoolValue(b bool) Value { return Value{Kind: KindBool, Bool: b} }
 
 // Int64Value returns a KindInt64 Value.
 func Int64Value(n int64) Value { return Value{Kind: KindInt64, I64: n} }
+
+// MicroTimestampValue returns a KindInt64 Value tagged with microsecond
+// timestamp units (as produced by fromUnixTimestamp64Micro).
+func MicroTimestampValue(us int64) Value { return Value{Kind: KindInt64, tsUnit: tsUnitMicro, I64: us} }
 
 // Uint64Value returns a KindUint64 Value.
 func Uint64Value(n uint64) Value { return Value{Kind: KindUint64, U64: n} }

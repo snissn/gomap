@@ -2693,7 +2693,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 		if iv, ok := scalarValueAsInt64(v); ok {
-			return Int64Value(iv), nil
+			return MicroTimestampValue(iv), nil
 		}
 		return NullValue(), nil
 
@@ -2706,7 +2706,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 		if v.Kind == KindInt64 {
-			if ce.args[0].kind == ExprFunc && ce.args[0].fn == fnFromUnixTimestamp64Micro {
+			if v.tsUnit == tsUnitMicro {
 				const secUS = int64(1_000_000)
 				sec := v.I64 / secUS
 				if v.I64 < 0 && v.I64%secUS != 0 {
@@ -5799,7 +5799,12 @@ func parseASCIIDateTimePrefix(b []byte) (year, month, day, hour, min, sec int, s
 
 func parseTimestampValue(v Value) (time.Time, bool) {
 	switch v.Kind {
-	case KindInt64, KindDateTime:
+	case KindInt64:
+		if v.tsUnit == tsUnitMicro {
+			return time.UnixMicro(v.I64).UTC(), true
+		}
+		return time.Unix(v.I64, 0).UTC(), true
+	case KindDateTime:
 		return time.Unix(v.I64, 0).UTC(), true
 	case KindUint64:
 		if v.U64 > math.MaxInt64 {
@@ -6065,7 +6070,7 @@ func (ce *CompiledExpr) evalExtract(tuple []Value, meta RowMeta, arena *ByteAren
 	}
 
 	if tv.Kind == KindInt64 {
-		if ce.args[1].kind == ExprFunc && ce.args[1].fn == fnFromUnixTimestamp64Micro {
+		if tv.tsUnit == tsUnitMicro {
 			if field == extractFieldEpoch {
 				return Float64Value(float64(tv.I64) / 1e6), nil
 			}
@@ -6132,7 +6137,7 @@ func (ce *CompiledExpr) evalToHour(tuple []Value, meta RowMeta, arena *ByteArena
 	if tv.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	if tv.Kind == KindInt64 {
+	if tv.Kind == KindInt64 && tv.tsUnit == tsUnitMicro {
 		const hourUS = int64(3_600_000_000)
 		hours := tv.I64 / hourUS
 		if tv.I64 < 0 && tv.I64%hourUS != 0 {
