@@ -341,6 +341,17 @@ func (db *DB) flushValueLogLaneForExternalRefFileIDs(l *lane, fileIDs []uint32, 
 	if !sync || db.relaxedSync {
 		return activeFileID, nil
 	}
+	if l.vlogDirSyncPending {
+		dir := db.valueLogDirForLane(l)
+		resource := durabilitycut.ResourceValueLog
+		if db.isLeafLogAppendLane(l) {
+			resource = durabilitycut.ResourceOuterLeaf
+		}
+		if err := db.syncValueLogDirStrict(dir, resource); err != nil {
+			return activeFileID, err
+		}
+		l.vlogDirSyncPending = false
+	}
 	if db.valueLogMaterializationSyncCoversFileIDMuHeld(l, w, activeFileID, fileIDs) {
 		return activeFileID, nil
 	}
@@ -407,7 +418,15 @@ func (a *cachingValueLogAppender) syncValueLogExternalRefSegment(fileID uint32) 
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	return a.db.syncRotatedValueLogFile(f)
+	if err := a.db.syncRotatedValueLogFile(f); err != nil {
+		return err
+	}
+	if l := a.db.valueLogLaneForFileID(fileID); l != nil {
+		l.vlogMu.Lock()
+		delete(l.vlogUnsyncedRotatedPaths, fileID)
+		l.vlogMu.Unlock()
+	}
+	return nil
 }
 
 func (db *DB) syncRotatedValueLogFile(f *os.File) error {
