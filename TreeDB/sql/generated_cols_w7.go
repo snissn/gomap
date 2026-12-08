@@ -581,7 +581,7 @@ func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.Collect
 	if !rowSchemaHasGeneratedCols(schema) {
 		return nil
 	}
-	var enumCols map[string]*UserTypeDef
+	var enumCols map[string]*persistedUserType
 	if mgr != nil {
 		var err error
 		enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, tableName)
@@ -609,7 +609,7 @@ func recomputeGeneratedColsOnTuple(ctx context.Context, mgr *collections.Collect
 }
 
 func buildGeneratedColUpdateOps(ctx context.Context, mgr *collections.CollectionManager, tableName string, schema *collections.RowSchema, tuple []query.Value) ([]compiledUpdateOp, error) {
-	var enumCols map[string]*UserTypeDef
+	var enumCols map[string]*persistedUserType
 	if mgr != nil {
 		var err error
 		enumCols, err = loadTableEnumColumnsCtx(ctx, mgr, tableName)
