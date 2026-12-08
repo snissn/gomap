@@ -1254,6 +1254,9 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 			}
 		}
 	}
+	if resp, handled, err := c.trySearchVectorIndexRemoteDemandPaged(opts.Context, opts, nil); handled {
+		return resp, err
+	}
 	if collectionSearchVectorIndexCanUseBufferedNoDocumentRoute(opts) {
 		response, err := c.searchVectorIndexPreparedNoDocumentOwned(opts)
 		if err == nil {
