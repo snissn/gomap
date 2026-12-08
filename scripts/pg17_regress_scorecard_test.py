@@ -251,6 +251,75 @@ class TestPG17RegressScorecard(unittest.TestCase):
             self.assertEqual(corrupt_res.returncode, 0)
             self.assertIn("could not be parsed; skipping delta", corrupt_res.stdout)
 
+    def test_write_json_emits_top_raw_diagnostics_and_render_raw(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            all_errors_txt = td_path / "all_errors.txt"
+            all_errors_txt.write_text(
+                '  5 unsupported plan: unsupported function "X"\n'
+                '  3 unsupported SQL: unsupported table function "X"\n'
+                '  4 unsupported SQL: unsupported cast target type "X"\n',
+                encoding="utf-8",
+            )
+            raw_errors_txt = td_path / "raw_errors.txt"
+            raw_lines = [
+                'ERROR:  unsupported plan: unsupported function "pg_typeof"',
+                'unsupported plan: unsupported function "pg_typeof"',
+                'unsupported plan: unsupported function "generate_subscripts"',
+                'unsupported SQL: unsupported window function nth_value()',
+                'function custom_fn(integer) does not exist',
+                'unsupported SQL: unsupported table function "jsonb_each"',
+                'unsupported SQL: unsupported table function "jsonb_each"',
+                'unsupported SQL: unsupported table function "regexp_matches"',
+                'unsupported SQL: unsupported cast target type "regclass"',
+                'unsupported SQL: unsupported cast target type "regclass"',
+                'unsupported SQL: unsupported cast type "interval" in partition bound',
+                'cannot cast type text to bytea',
+            ]
+            # Add >20 distinct raw functions to verify top-20 cap.
+            for i in range(1, 23):
+                raw_lines.append(f'unsupported plan: unsupported function "z_extra_fn_{i:02d}"')
+            raw_errors_txt.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+            out_json = td_path / "scorecard.json"
+            res = run_script("--write-json", str(out_json), str(all_errors_txt), str(raw_errors_txt))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+
+            self.assertEqual(len(doc["top_raw_functions"]), 20)
+            self.assertEqual(doc["top_raw_functions"][0], {"name": "pg_typeof", "count": 2})
+            func_names = {item["name"] for item in doc["top_raw_functions"]}
+            self.assertIn("custom_fn", func_names)
+            self.assertIn("generate_subscripts", func_names)
+            self.assertIn("nth_value", func_names)
+            self.assertNotIn("jsonb_each", func_names)
+
+            self.assertEqual(
+                doc["top_raw_table_functions"],
+                [
+                    {"name": "jsonb_each", "count": 2},
+                    {"name": "regexp_matches", "count": 1},
+                ],
+            )
+            self.assertEqual(
+                doc["top_raw_casts"],
+                [
+                    {"name": "regclass", "count": 2},
+                    {"name": "interval", "count": 1},
+                    {"name": "text -> bytea", "count": 1},
+                ],
+            )
+
+            md_res = run_script("--render-raw", str(out_json))
+            self.assertEqual(md_res.returncode, 0, md_res.stderr)
+            self.assertIn("### Top 20 raw unsupported functions", md_res.stdout)
+            self.assertIn("| `pg_typeof` | 2 |", md_res.stdout)
+            self.assertIn("### Top 20 raw unsupported table functions", md_res.stdout)
+            self.assertIn("| `jsonb_each` | 2 |", md_res.stdout)
+            self.assertIn("### Top 20 raw unsupported casts", md_res.stdout)
+            self.assertIn("| `regclass` | 2 |", md_res.stdout)
+            self.assertIn("| `text -> bytea` | 1 |", md_res.stdout)
+
     def test_workflow_preserves_workflow_dispatch_only_and_artifact_contract(self) -> None:
         raw = WORKFLOW.read_text(encoding="utf-8")
         # Extract the top-level `on:` block and verify only `workflow_dispatch` is configured.
