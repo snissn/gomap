@@ -373,6 +373,9 @@ type CreateIndexStmt struct {
 	Columns     []IndexColumnSpec
 	Options     []DDLOption
 	Where       Expr
+	// Concurrently records CREATE INDEX CONCURRENTLY. TreeDB builds indexes
+	// synchronously, so outside a transaction block it is a no-op.
+	Concurrently bool
 }
 
 func (*CreateIndexStmt) stmtNode() {}
@@ -382,11 +385,19 @@ type ShowTablesStmt struct{}
 
 func (*ShowTablesStmt) stmtNode() {}
 
-// DropIndexStmt represents DROP INDEX [IF EXISTS] name ON table.
+// DropIndexStmt represents DROP INDEX [IF EXISTS] name ON table, or the
+// PostgreSQL form DROP INDEX [CONCURRENTLY] [IF EXISTS] name [, ...]
+// [CASCADE | RESTRICT]. When Table is empty the owning table of each name is
+// resolved from the catalog at execution time.
 type DropIndexStmt struct {
 	Name     string
 	Table    string
 	IfExists bool
+	// ExtraNames holds the second and later names of a multi-name DROP INDEX
+	// (only valid when Table is empty).
+	ExtraNames   []string
+	Concurrently bool
+	Cascade      bool
 }
 
 func (*DropIndexStmt) stmtNode() {}

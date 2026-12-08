@@ -548,8 +548,8 @@ func TestSQLDDL_Extended(t *testing.T) {
 	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_name ON items`); err != nil {
 		t.Fatalf("DROP INDEX IF EXISTS missing: %v", err)
 	}
-	if _, err := db.Exec(`DROP INDEX idx_name`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("DROP INDEX without ON tbl err=%v, want ErrUnsupportedSQL", err)
+	if _, err := db.Exec(`DROP INDEX idx_name`); !errors.Is(err, collections.ErrIndexNotFound) {
+		t.Fatalf("DROP INDEX without ON tbl (missing) err=%v, want ErrIndexNotFound", err)
 	}
 
 	// 2. TRUNCATE TABLE (preserves schema + indexes, survives reopen).

@@ -94,7 +94,7 @@ func TestSQLFailClosedUnsupported(t *testing.T) {
 		{"window_range_frame", "SELECT SUM(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
 		{"window_in_where", "SELECT x FROM a WHERE ROW_NUMBER() OVER (ORDER BY x) = 1"},
 		{"ddl_alter_rename", "ALTER TABLE users RENAME TO people"},
-		{"ddl_drop_index_no_on", "DROP INDEX idx_users"},
+		{"ddl_drop_index_concurrently_cascade", "DROP INDEX CONCURRENTLY idx_users CASCADE"},
 		{"multi_statement_parse", "SELECT a FROM t; SELECT b FROM t"},
 		{"sql_begin_parse", "BEGIN"},
 	}
