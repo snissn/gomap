@@ -321,6 +321,12 @@ func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 	if pos < len(toks) {
 		return nil, fmt.Errorf("%w: unexpected trailing token %q in COPY", ErrSyntax, toks[pos].Raw)
 	}
+	if len(spec.Columns) > 0 && (spec.Format == collections.IngestFilesFormatJSON || spec.Format == collections.IngestFilesFormatNDJSON || spec.Format == collections.IngestFilesFormatJSONL) {
+		return nil, &SQLStateError{
+			Code:    "0A000",
+			Message: "treedb/sql: COPY FORMAT json does not support an explicit column list",
+		}
+	}
 	return spec, nil
 }
 
@@ -562,6 +568,17 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	files, err := ValidateCopyFromPattern(spec.Pattern, roots)
 	if err != nil {
 		return collections.IngestFilesResult{}, err
+	}
+	if len(spec.Columns) > 0 && spec.Format == collections.IngestFilesFormatAuto {
+		for _, f := range files {
+			lower := strings.TrimSuffix(strings.ToLower(f), ".gz")
+			if !strings.HasSuffix(lower, ".tsv") {
+				return collections.IngestFilesResult{}, &SQLStateError{
+					Code:    "0A000",
+					Message: "treedb/sql: COPY FORMAT json does not support an explicit column list",
+				}
+			}
+		}
 	}
 	col, err := mgr.OpenCollection(tableName)
 	if err != nil {

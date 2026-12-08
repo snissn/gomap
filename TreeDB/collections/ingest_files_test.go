@@ -503,3 +503,52 @@ func TestIngestFiles_RowColFloat32VectorJSONAndTSV(t *testing.T) {
 	checkVec(1, []float32{0.1, 0.2, 0.3})
 	checkVec(2, []float32{0.4, 0.5, 0.6})
 }
+
+func TestIngestFiles_RowSchemaJSONRejectsUnknownFields(t *testing.T) {
+	dataDir := t.TempDir()
+	jsonPath := filepath.Join(dataDir, "unknown_field.ndjson")
+	content := strings.Join([]string{
+		`{"id":1,"name":"ok"}`,
+		`{"id":2,"name":"typo","extra_col":123}`,
+		`{"_id":"ignored_synth","id":3,"name":"synth_ok"}`,
+	}, "\n") + "\n"
+	ingestFilesWritePlain(t, jsonPath, content)
+
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "name", Type: RowColString},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+
+	// ON_ERROR stop must reject unknown fields.
+	mgrStop := ingestFilesOpenTestManager(t)
+	colStop := ingestFilesCreateCollection(t, mgrStop, "unknown_stop", opts)
+	if _, err := colStop.IngestFiles(context.Background(), []string{jsonPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatNDJSON,
+		OnError: IngestFilesOnErrorStop,
+		Workers: 1,
+	}); err == nil {
+		t.Fatal("expected error for unknown RowSchema JSON field under ON_ERROR=stop, got nil")
+	}
+
+	// ON_ERROR ignore must skip the unknown-field row and insert the 2 valid rows.
+	mgrIgnore := ingestFilesOpenTestManager(t)
+	colIgnore := ingestFilesCreateCollection(t, mgrIgnore, "unknown_ignore", opts)
+	res, err := colIgnore.IngestFiles(context.Background(), []string{jsonPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatNDJSON,
+		OnError: IngestFilesOnErrorIgnore,
+		Workers: 2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(ON_ERROR=ignore): %v", err)
+	}
+	if res.RowsInserted != 2 || res.RowsSkipped != 1 {
+		t.Fatalf("got inserted=%d skipped=%d, want inserted=2 skipped=1", res.RowsInserted, res.RowsSkipped)
+	}
+}

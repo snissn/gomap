@@ -1347,7 +1347,11 @@ func (w *ingestWorkerState) parseJSONRowSchema(line []byte) ([]byte, []RowValue,
 		}
 		si, ok := m.colByName[keyStr]
 		if !ok {
-			return nil
+			if keyStr == "_id" {
+				return nil
+			}
+			parseErr = fmt.Errorf("unknown column %q in row schema", keyStr)
+			return parseErr
 		}
 		sc := m.schema.Columns[si]
 		if dataType == jsonparser.Null {

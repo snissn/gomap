@@ -479,4 +479,23 @@ func TestCopyFromFile_SearchPathMatViewAndTriggerGuards(t *testing.T) {
 			t.Fatalf("expected SQLSTATE 0A000 for trigger table, got: %v", err)
 		}
 	}
+
+	// 4. Explicit column list with JSON/NDJSON/JSONL (explicit or auto-detected) must fail closed with 0A000.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE collist_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create collist_tbl: %v", err)
+	}
+	for _, stmt := range []string{
+		fmt.Sprintf(`COPY collist_tbl (id) FROM '%s' (FORMAT json)`, ndPath),
+		fmt.Sprintf(`COPY collist_tbl (id) FROM '%s' (FORMAT ndjson)`, ndPath),
+		fmt.Sprintf(`COPY collist_tbl (id) FROM '%s'`, ndPath),
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected error for %q, got nil", stmt)
+		} else {
+			var stErr *SQLStateError
+			if !errors.As(err, &stErr) || stErr.Code != "0A000" {
+				t.Fatalf("expected SQLSTATE 0A000 for %q, got: %v", stmt, err)
+			}
+		}
+	}
 }
