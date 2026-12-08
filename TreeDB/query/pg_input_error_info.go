@@ -98,6 +98,24 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 		return false, "invalid input syntax for type " + shown, "", "22P02", nil
 	case "TSVECTOR", "TSQUERY":
 		return false, fmt.Sprintf("syntax error in %s: %q", shown, s), "", "42601", nil
+	case "INET", "CIDR", "MACADDR", "MACADDR8", "REGCLASS", "REGTYPE", "MONEY":
+		if _, cerr := EvalCastValue(StringValue(s), base, nil); cerr != nil {
+			var se *pgCastStateError
+			if errors.As(cerr, &se) {
+				return false, se.msg, "", se.code, nil
+			}
+			return false, cerr.Error(), "", "22P02", nil
+		}
+		return syntax("22P02")
+	case "BIT", "VARBIT", "BIT VARYING":
+		if cerr := validatePGBitInputW7(s, base, mods); cerr != nil {
+			var se *pgCastStateError
+			if errors.As(cerr, &se) {
+				return false, se.msg, "", se.code, nil
+			}
+			return false, cerr.Error(), "", "22P02", nil
+		}
+		return syntax("22P02")
 	default:
 		return syntax("22P02")
 	}

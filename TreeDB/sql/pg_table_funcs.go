@@ -40,16 +40,10 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 		if len(colAliases) > len(cols) {
 			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, len(cols), len(colAliases))
 		}
-		switch a := args[0]; {
-		case a.IsNullOrMissing():
-		case a.Kind == query.KindArray:
-			var err error
-			rows, err = appendUnnestRows(rows, a.Elems, tf.WithOrdinality, ec.budget)
-			if err != nil {
-				return nil, err
-			}
-		default:
-			return nil, fmt.Errorf("%w: unnest requires an array argument, got %s", ErrSyntax, a.Kind)
+		var err error
+		rows, err = evalUnnestW7(args, tf.WithOrdinality, ec.budget)
+		if err != nil {
+			return nil, err
 		}
 	case "PG_INPUT_ERROR_INFO":
 		cols = tableFuncColumnNames(tf, alias, colAliases)
@@ -198,14 +192,9 @@ func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []st
 		}
 		return cols
 	case "UNNEST":
-		cols := []string{tableFuncOutputColName(tf, alias, colAliases)}
-		if tf.WithOrdinality {
-			cols = append(cols, "ordinality")
-			if len(colAliases) > 1 && colAliases[1] != "" {
-				cols[1] = colAliases[1]
-			}
-		}
-		return cols
+		return unnestColumnNamesW7(tf, alias, colAliases)
+	case "GENERATE_SERIES":
+		return generateSeriesColumnNamesW7(tf, alias, colAliases)
 	default:
 		if cols, ok := tableFuncW6ColumnNames(tf, alias, colAliases); ok {
 			return cols

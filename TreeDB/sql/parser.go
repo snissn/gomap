@@ -835,11 +835,11 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	if upper == "JSON_TABLE" {
 		return p.parseJSONTable()
 	}
-	wantMin, wantMax := 2, 3
+	wantMin, wantMax := 2, 4
 	switch upper {
 	case "GENERATE_SERIES":
 	case "UNNEST":
-		wantMin, wantMax = 1, 1
+		wantMin, wantMax = 1, maxUnnestArgsW7
 	case "PG_INPUT_ERROR_INFO":
 		wantMin, wantMax = 2, 2
 	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
@@ -875,7 +875,7 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		return nil, fmt.Errorf("%w: %s requires %d to %d arguments, got %d", ErrSyntax, strings.ToLower(upper), wantMin, wantMax, len(args))
 	}
 	tf := &TableFunc{Name: upper, Args: args}
-	if (upper == "UNNEST" || isW6OrdinalityTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
+	if (upper == "UNNEST" || upper == "GENERATE_SERIES" || isW6OrdinalityTableFunc(upper)) && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
 		p.advance()
 		p.advance()
 		tf.WithOrdinality = true
@@ -3383,7 +3383,7 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
 		"JSON", "JSONB", "JSONPATH", "UUID", "BYTEA", "OID",
-		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC",
+		"INET", "CIDR", "MACADDR", "MACADDR8", "BIT", "VARBIT", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC",
 		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return true
 	default:
@@ -4980,6 +4980,9 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 	} else if upper == "CHARACTER" && p.isIdentWord("VARYING") {
 		p.advance()
 		upper = "VARCHAR"
+	} else if upper == "BIT" && p.isIdentWord("VARYING") {
+		p.advance()
+		upper = "VARBIT"
 	}
 
 	vecDims := 0
@@ -5019,7 +5022,7 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}
 			vecDims = n
-		case "VARCHAR", "CHAR":
+		case "VARCHAR", "CHAR", "BIT", "VARBIT":
 			if n <= 0 {
 				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
 			}

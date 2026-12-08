@@ -73,9 +73,6 @@ func TestPGTableFuncsW4_Unnest(t *testing.T) {
 	if _, err := db.Query(`SELECT * FROM unnest(5)`); err == nil {
 		t.Fatalf("unnest(5): expected error")
 	}
-	if _, err := db.Query(`SELECT * FROM unnest(ARRAY[1], ARRAY[2])`); err == nil {
-		t.Fatalf("multi-arg unnest: expected fail-closed error")
-	}
 	if _, err := db.Query(`SELECT * FROM unnest(ARRAY[1,2]) AS t(a, b, c)`); err == nil {
 		t.Fatalf("too many column aliases: expected error")
 	}
