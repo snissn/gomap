@@ -1408,6 +1408,7 @@ func lookupLikeSourceMeta(
 }
 
 func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClause) ([]ColumnDef, error) {
+	layout, layoutErr := collections.ResolveTypedStorageLayout(meta)
 	if meta.Options.RowSchema != nil {
 		vecDims := make(map[string]int)
 		if meta.Options.ColumnSidecars != nil {
@@ -1417,10 +1418,10 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 				}
 			}
 		}
-		if meta.Options.ColumnStore != nil {
-			for _, c := range meta.Options.ColumnStore.Columns {
-				if c.VectorDims > 0 {
-					vecDims[c.Name] = c.VectorDims
+		if layoutErr == nil && layout.Enabled {
+			for _, f := range layout.Fields {
+				if f.VectorDims > 0 && f.Name != "" {
+					vecDims[f.Name] = f.VectorDims
 				}
 			}
 		}
@@ -1441,16 +1442,30 @@ func likeColumnsFromMeta(meta collections.CollectionMeta, lc CreateTableLikeClau
 		}
 		return cols, nil
 	}
-	var typedCols []collections.ColumnStoreColumn
-	if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
-		typedCols = meta.Options.ColumnStore.Columns
-	} else if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
-		typedCols = meta.Options.ColumnSidecars.Columns
+	if layoutErr == nil && layout.Enabled && len(layout.Fields) > 0 {
+		cols := make([]ColumnDef, 0, len(layout.Fields))
+		for _, f := range layout.Fields {
+			name := f.Name
+			if name == "" {
+				name = f.Path
+			}
+			typeName, err := typedFieldValueTypeToSQLType(string(f.ValueType))
+			if err != nil {
+				return nil, err
+			}
+			cols = append(cols, ColumnDef{
+				Name:       name,
+				TypeName:   typeName,
+				VectorDims: f.VectorDims,
+				Nullable:   f.Nullable,
+			})
+		}
+		return cols, nil
 	}
-	if len(typedCols) > 0 {
-		cols := make([]ColumnDef, 0, len(typedCols))
-		for _, c := range typedCols {
-			typeName, err := columnStoreValueTypeToSQLType(c.ValueType)
+	if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
+		cols := make([]ColumnDef, 0, len(meta.Options.ColumnSidecars.Columns))
+		for _, c := range meta.Options.ColumnSidecars.Columns {
+			typeName, err := typedFieldValueTypeToSQLType(string(c.ValueType))
 			if err != nil {
 				return nil, err
 			}
@@ -1500,27 +1515,24 @@ func rowColumnTypeToSQLType(t collections.RowColumnType) (string, error) {
 	}
 }
 
-func columnStoreValueTypeToSQLType(t collections.ColumnStoreValueType) (string, error) {
+func typedFieldValueTypeToSQLType(t string) (string, error) {
 	switch t {
-	case collections.ColumnStoreValueBool:
+	case "bool":
 		return "BOOLEAN", nil
-	case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16,
-		collections.ColumnStoreValueInt32, collections.ColumnStoreValueInt64:
+	case "int8", "int16", "int32", "int64":
 		return "BIGINT", nil
-	case collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16,
-		collections.ColumnStoreValueUint32, collections.ColumnStoreValueUint64:
+	case "uint8", "uint16", "uint32", "uint64":
 		return "UBIGINT", nil
-	case collections.ColumnStoreValueFloat16, collections.ColumnStoreValueBFloat16,
-		collections.ColumnStoreValueFloat32, collections.ColumnStoreValueDouble:
+	case "float16", "bfloat16", "float32", "double":
 		return "DOUBLE PRECISION", nil
-	case collections.ColumnStoreValueString:
+	case "string":
 		return "TEXT", nil
-	case collections.ColumnStoreValueBytes:
+	case "bytes":
 		return "BYTEA", nil
-	case collections.ColumnStoreValueFloat32Vector:
+	case "float32_vector":
 		return "VECTOR", nil
 	default:
-		return "", fmt.Errorf("%w: CREATE TABLE ... LIKE unsupported source column store type %q", ErrUnsupportedSQL, t)
+		return "", fmt.Errorf("%w: CREATE TABLE ... LIKE unsupported source typed-storage column type %q", ErrUnsupportedSQL, t)
 	}
 }
 
