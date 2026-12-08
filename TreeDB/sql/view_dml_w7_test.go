@@ -394,9 +394,9 @@ func TestW7ViewDMLMultiTableAndCorrelatedExists(t *testing.T) {
 		t.Fatalf("t_base.val after EXISTS update = %d, want 123", gotVal)
 	}
 
-	// Single-table DELETE with correlated EXISTS referencing v_proj.vid.
-	if n := w7ViewDMLExec(t, db, `DELETE FROM v_proj WHERE EXISTS (SELECT 1 FROM aux WHERE aux.id = v_proj.vid)`); n != 1 {
-		t.Fatalf("DELETE with correlated EXISTS: affected=%d, want 1", n)
+	// Multi-table DELETE ... USING with correlated EXISTS referencing v_proj.vid.
+	if n := w7ViewDMLExec(t, db, `DELETE FROM v_proj USING aux AS src WHERE v_proj.vid = src.id AND EXISTS (SELECT 1 FROM aux WHERE aux.id = v_proj.vid)`); n != 1 {
+		t.Fatalf("DELETE ... USING with correlated EXISTS: affected=%d, want 1", n)
 	}
 	var remaining int64
 	if err := db.QueryRow(`SELECT COUNT(*) FROM t_base`).Scan(&remaining); err != nil {
