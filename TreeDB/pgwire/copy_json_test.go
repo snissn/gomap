@@ -585,6 +585,16 @@ func TestPGWire_CopyJSON_EscapedIDKeyPreserved(t *testing.T) {
 	if pgErr != nil || tag != "COPY 1" || state != 'I' {
 		t.Fatalf("duplicate _id ignore mode: tag=%q err=%v state=%q, want COPY 1", tag, pgErr, state)
 	}
+
+	// Literal backslash key "\u005fid" is distinct from "_id" (must not be double-unescaped).
+	literalKeyPayload := `{"\\u005fid":"other","_id":"k4","v":4}` + "\n"
+	tag, pgErr, state = runCopyIn(t, c, `COPY esc_id_json FROM STDIN (FORMAT json, ON_ERROR stop)`, []byte(literalKeyPayload))
+	if pgErr != nil || tag != "COPY 1" || state != 'I' {
+		t.Fatalf("literal backslash key with _id: tag=%q err=%v state=%q, want COPY 1", tag, pgErr, state)
+	}
+	if raw, err := col.Get([]byte("k4")); err != nil || len(raw) == 0 {
+		t.Fatalf("col.Get(k4): err=%v raw=%q", err, string(raw))
+	}
 }
 
 func TestPGWire_CopyJSON_TemplateV1EncoderErrorsAndPrefixDetail(t *testing.T) {

@@ -1179,13 +1179,8 @@ func extractCopyJSONExplicitID(line []byte) (id string, duplicate bool) {
 	seen := 0
 	var foundID string
 	_ = jsonparser.ObjectEach(line, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
-		keyStr := string(key)
-		if bytes.IndexByte(key, '\\') >= 0 {
-			if unescaped, err := jsonparser.Unescape(key, nil); err == nil {
-				keyStr = string(unescaped)
-			}
-		}
-		if keyStr != "_id" {
+		// jsonparser.ObjectEach already unescapes property names before invoking the callback.
+		if string(key) != "_id" {
 			return nil
 		}
 		seen++
