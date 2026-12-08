@@ -611,11 +611,8 @@ func parsePGSizeBytes(raw string) (int64, error) {
 	if s == "" || len(s) > 128 {
 		return 0, fmt.Errorf("invalid size: %q", raw)
 	}
-	i, neg := 0, false
-	if s[i] == '+' {
-		i++
-	} else if s[i] == '-' {
-		neg = true
+	i := 0
+	if s[i] == '+' || s[i] == '-' {
 		i++
 	}
 	intStart := i
@@ -635,6 +632,37 @@ func parsePGSizeBytes(raw string) (int64, error) {
 		return 0, fmt.Errorf("invalid size: %q", raw)
 	}
 
+	expHugePos, expHugeNeg := false, false
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		expNeg := false
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			expNeg = s[j] == '-'
+			j++
+		}
+		expDigStart := j
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j > expDigStart {
+			expVal := 0
+			for k := expDigStart; k < j; k++ {
+				if expVal < 1000 {
+					expVal = expVal*10 + int(s[k]-'0')
+				}
+			}
+			if expVal > 100 {
+				if expNeg {
+					expHugeNeg = true
+				} else {
+					expHugePos = true
+				}
+			}
+			i = j
+		}
+	}
+	numStr := s[:i]
+
 	var shift uint
 	switch strings.ToLower(strings.TrimSpace(s[i:])) {
 	case "", "b", "bytes":
@@ -653,23 +681,26 @@ func parsePGSizeBytes(raw string) (int64, error) {
 		return 0, fmt.Errorf("invalid size: %q", raw)
 	}
 
-	num, ok := new(big.Int).SetString(intPart+fracPart, 10)
+	nonZero := strings.ContainsAny(intPart, "123456789") || strings.ContainsAny(fracPart, "123456789")
+	if !nonZero || expHugeNeg {
+		return 0, nil
+	}
+	if expHugePos {
+		return 0, fmt.Errorf("size %q out of range for bigint", raw)
+	}
+
+	r, ok := parseDecimalRatW6(numStr)
 	if !ok {
 		return 0, fmt.Errorf("invalid size: %q", raw)
 	}
-	num.Lsh(num, shift)
-	if len(fracPart) > 0 {
-		den := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(len(fracPart))), nil)
-		twoNum := new(big.Int).Add(new(big.Int).Lsh(num, 1), den)
-		num.Quo(twoNum, new(big.Int).Lsh(den, 1))
+	if shift > 0 {
+		r.Mul(r, new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), shift)))
 	}
-	if neg {
-		num.Neg(num)
-	}
-	if !num.IsInt64() {
+	res := roundRatHalfAwayFromZero(r)
+	if !res.IsInt64() {
 		return 0, fmt.Errorf("size %q out of range for bigint", raw)
 	}
-	return num.Int64(), nil
+	return res.Int64(), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +717,9 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 	}
 	if fillVal.Kind == KindMissing {
 		fillVal = NullValue()
+	}
+	if fillVal.Kind == KindArray {
+		return Value{}, fmt.Errorf("could not find array type for data type array")
 	}
 
 	dimsVal, err := ce.args[1].Eval(tuple, meta, arena, semantics)
@@ -755,13 +789,35 @@ func (ce *CompiledExpr) evalArrayFill(tuple []Value, meta RowMeta, arena *ByteAr
 	if hasZeroDim {
 		return ArrayValue([]Value{}), nil
 	}
+	elemPayload := expandedScalarBytesW6(fillVal)
+	allocBytes := totalSlots*int64(unsafe.Sizeof(Value{})) + totalHeaders*int64(unsafe.Sizeof([]Value{}))
+	if elemPayload > 0 {
+		if prefix > int64(maxScalarStringBytes)/elemPayload || allocBytes > int64(maxScalarStringBytes)-prefix*elemPayload {
+			return Value{}, fmt.Errorf("%w: array_fill expanded payload exceeds maximum size", ErrMemoryLimitExceeded)
+		}
+		allocBytes += prefix * elemPayload
+	}
 	if arena != nil {
-		allocBytes := totalSlots*int64(unsafe.Sizeof(Value{})) + totalHeaders*int64(unsafe.Sizeof([]Value{}))
 		if lim := arena.maxContiguousAlloc(); lim >= 0 && allocBytes > lim {
 			return Value{}, fmt.Errorf("%w: array_fill allocation exceeds memory budget", ErrMemoryLimitExceeded)
 		}
 	}
 	return buildFilledArray(fillVal, dims), nil
+}
+
+func expandedScalarBytesW6(v Value) int64 {
+	switch v.Kind {
+	case KindString, KindBytes:
+		return int64(len(v.Bytes))
+	case KindArray, KindObject:
+		var total int64 = int64(len(v.Elems)) * int64(unsafe.Sizeof(Value{}))
+		for _, elem := range v.Elems {
+			total += expandedScalarBytesW6(elem)
+		}
+		return total
+	default:
+		return 0
+	}
 }
 
 func parsePGIntArray1D(v Value, label string, arena *ByteArena) ([]int64, error) {

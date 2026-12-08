@@ -132,6 +132,11 @@ func TestPgScalarsW6_PgSizeBytes(t *testing.T) {
 		{`SELECT pg_size_bytes('-1.5 bytes')`, "-2"},
 		{`SELECT pg_size_bytes('9223372036854775807')`, "9223372036854775807"},
 		{`SELECT pg_size_bytes('-9223372036854775808')`, "-9223372036854775808"},
+		{`SELECT pg_size_bytes('1e3')`, "1000"},
+		{`SELECT pg_size_bytes('1e3 kB')`, "1024000"},
+		{`SELECT pg_size_bytes('1.5E2 MB')`, "157286400"},
+		{`SELECT pg_size_bytes('1e-1 kB')`, "102"},
+		{`SELECT pg_size_bytes('0e999999')`, "0"},
 	}
 	for _, tc := range cases {
 		pgScalarsW6ExpectVal(t, db, tc.q, tc.want)
@@ -144,7 +149,8 @@ func TestPgScalarsW6_PgSizeBytes(t *testing.T) {
 		`SELECT pg_size_bytes('abc')`,
 		`SELECT pg_size_bytes('1 EB')`,
 		`SELECT pg_size_bytes('1 KiB')`,
-		`SELECT pg_size_bytes('1e3')`,
+		`SELECT pg_size_bytes('1e')`,
+		`SELECT pg_size_bytes('1e999999')`,
 		`SELECT pg_size_bytes('9223372036854775808')`,
 		`SELECT pg_size_bytes('1 kB', '2 kB')`,
 	} {
@@ -182,6 +188,7 @@ func TestPgScalarsW6_ArrayFill(t *testing.T) {
 		`SELECT array_fill(1, ARRAY[2], ARRAY[2])`,
 		`SELECT array_fill(1, ARRAY[1000, 1000])`,
 		`SELECT array_fill(1, ARRAY[50000, 1, 1])`,
+		`SELECT array_fill(array_fill(1, ARRAY[10]), ARRAY[10])`,
 		`SELECT array_fill(1)`,
 	} {
 		pgScalarsW6ExpectErr(t, db, q)
