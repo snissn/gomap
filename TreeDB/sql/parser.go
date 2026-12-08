@@ -831,6 +831,8 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 		wantMin, wantMax = 1, 1
 	case "PG_INPUT_ERROR_INFO":
 		wantMin, wantMax = 2, 2
+	case "JSONB_PATH_QUERY", "JSONB_PATH_QUERY_TZ":
+		wantMin, wantMax = 2, 4
 	case "STRING_TO_TABLE", "REGEXP_SPLIT_TO_TABLE":
 		wantMin, wantMax = 2, 3
 	case "JSON_TO_RECORD", "JSONB_TO_RECORD", "JSON_TO_RECORDSET", "JSONB_TO_RECORDSET":
@@ -3116,7 +3118,7 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "NUMERIC", "DECIMAL",
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
-		"JSON", "JSONB", "UUID", "BYTEA", "OID",
+		"JSON", "JSONB", "JSONPATH", "UUID", "BYTEA", "OID",
 		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
 		return true
 	default:
