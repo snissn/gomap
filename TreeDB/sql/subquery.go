@@ -434,6 +434,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
 	}
+	if stmt.recursive != nil {
+		return ec.evalRecursiveCTE(stmt, outer)
+	}
 	if stmt.Values != nil {
 		return ec.evalValuesList(stmt, outer)
 	}

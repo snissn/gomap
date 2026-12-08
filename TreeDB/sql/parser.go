@@ -314,7 +314,8 @@ func isBareAliasToken(k TokenKind) bool {
 }
 
 func (p *parser) isBareAlias() bool {
-	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING") && !p.isIdentWord("FOR")
+	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING") && !p.isIdentWord("FOR") &&
+		!p.isIdentWord("UNION") && !p.isIdentWord("INTERSECT") && !p.isIdentWord("EXCEPT")
 }
 
 func (p *parser) parseStatement() (Stmt, error) {
@@ -552,8 +553,9 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	if _, err := p.expect(TokWith); err != nil {
 		return nil, err
 	}
-	if p.cur.Kind == TokRecursive {
-		return nil, fmt.Errorf("%w: WITH RECURSIVE CTEs are not supported", ErrUnsupportedSQL)
+	recursive := p.cur.Kind == TokRecursive
+	if recursive {
+		p.advance()
 	}
 	var ctes []*CTEDef
 	seen := make(map[string]struct{}, 4)
@@ -593,12 +595,20 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 		if _, err := p.expect(TokLParen); err != nil {
 			return nil, err
 		}
-		sub, err := p.parseSubquerySelect()
+		var sub *SelectStmt
+		if recursive {
+			sub, err = p.parseRecursiveCTEBody(cte)
+		} else {
+			sub, err = p.parseSubquerySelect()
+		}
 		if err != nil {
 			return nil, err
 		}
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
+		}
+		if p.isIdentWord("SEARCH") || p.isIdentWord("CYCLE") {
+			return nil, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
 		}
 		cte.Query = sub
 		ctes = append(ctes, cte)

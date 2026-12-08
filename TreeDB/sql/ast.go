@@ -57,7 +57,9 @@ type Expr interface {
 	exprNode()
 }
 
-// CTEDef represents one non-recursive Common Table Expression in a WITH clause.
+// CTEDef represents one Common Table Expression in a WITH clause. For a
+// WITH RECURSIVE "anchor UNION [ALL] term" body, Query is the anchor and
+// carries the recursive plan (see recursiveCTEPlan).
 type CTEDef struct {
 	Name    string
 	Columns []string
@@ -130,6 +132,8 @@ type SelectStmt struct {
 	HasExtended bool // true when CTEs, literal SELECT, subqueries, windows, or RIGHT/FULL joins are used
 
 	pkFast *pkSelectFastShape
+	// recursive is set on the non-recursive term of a WITH RECURSIVE CTE body.
+	recursive *recursiveCTEPlan
 }
 
 func (*SelectStmt) stmtNode() {}
