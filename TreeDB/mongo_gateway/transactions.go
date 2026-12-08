@@ -130,6 +130,20 @@ type mongoActiveTxn struct {
 	abortErr   error
 }
 
+func ensureCommitDoneLocked(entry *mongoActiveTxn) <-chan struct{} {
+	if entry.commitDone == nil {
+		entry.commitDone = make(chan struct{})
+	}
+	return entry.commitDone
+}
+
+func ensureAbortDoneLocked(entry *mongoActiveTxn) <-chan struct{} {
+	if entry.abortDone == nil {
+		entry.abortDone = make(chan struct{})
+	}
+	return entry.abortDone
+}
+
 func (e *mongoActiveTxn) recordClusterPut(collection string, id, doc []byte) {
 	if e == nil {
 		return
@@ -744,7 +758,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			}
 			if existing, exists := mgr.active[hdr.key]; exists {
 				if existing.aborting {
-					doneCh := existing.abortDone
+					doneCh := ensureAbortDoneLocked(existing)
 					mgr.mu.Unlock()
 					abortMongoTxnEntries(expired, mgr.onTxnClosed)
 					select {
@@ -789,11 +803,11 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				}
 				if prevEntry := mgr.active[activeKey]; prevEntry != nil {
 					if prevEntry.committing || prevEntry.aborting {
-						var doneCh chan struct{}
+						var doneCh <-chan struct{}
 						if prevEntry.committing {
-							doneCh = prevEntry.commitDone
+							doneCh = ensureCommitDoneLocked(prevEntry)
 						} else {
-							doneCh = prevEntry.abortDone
+							doneCh = ensureAbortDoneLocked(prevEntry)
 						}
 						mgr.mu.Unlock()
 						abortMongoTxnEntries(expired, mgr.onTxnClosed)
@@ -884,11 +898,11 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				}
 				if prevEntry := mgr.active[activeKey]; prevEntry != nil {
 					if prevEntry.committing || prevEntry.aborting {
-						var doneCh chan struct{}
+						var doneCh <-chan struct{}
 						if prevEntry.committing {
-							doneCh = prevEntry.commitDone
+							doneCh = ensureCommitDoneLocked(prevEntry)
 						} else {
-							doneCh = prevEntry.abortDone
+							doneCh = ensureAbortDoneLocked(prevEntry)
 						}
 						mgr.mu.Unlock()
 						abortMongoTxnEntries(expired2, mgr.onTxnClosed)
@@ -949,7 +963,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			return nil, doc, err
 		}
 		if entry.committing {
-			doneCh := entry.commitDone
+			doneCh := ensureCommitDoneLocked(entry)
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 			select {
@@ -973,7 +987,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			return nil, doc, err
 		}
 		if entry.aborting {
-			doneCh := entry.abortDone
+			doneCh := ensureAbortDoneLocked(entry)
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 			select {
@@ -1063,10 +1077,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
 	if entry.committing {
-		if entry.commitDone == nil {
-			entry.commitDone = make(chan struct{})
-		}
-		doneCh := entry.commitDone
+		doneCh := ensureCommitDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1083,10 +1094,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
 	if entry.aborting {
-		if entry.abortDone == nil {
-			entry.abortDone = make(chan struct{})
-		}
-		doneCh := entry.abortDone
+		doneCh := ensureAbortDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1355,10 +1363,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to abort")
 	}
 	if entry.committing {
-		if entry.commitDone == nil {
-			entry.commitDone = make(chan struct{})
-		}
-		doneCh := entry.commitDone
+		doneCh := ensureCommitDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
@@ -1385,10 +1390,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		}
 	}
 	if entry.aborting {
-		if entry.abortDone == nil {
-			entry.abortDone = make(chan struct{})
-		}
-		doneCh := entry.abortDone
+		doneCh := ensureAbortDoneLocked(entry)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		select {
