@@ -305,6 +305,7 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 	}
 
 	result := newMemTable(cols)
+	result.asPGArrayCols = anchor.asPGArrayCols
 	work, err := accept(anchor)
 	if err != nil {
 		return nil, err
@@ -340,6 +341,7 @@ func (ec *extendedExecCtx) evalRecursiveCTE(stmt *SelectStmt, outer *outerScope)
 			return nil, fmt.Errorf("%w: WITH RECURSIVE query %q exceeded %d iterations", query.ErrMemoryLimitExceeded, plan.name, maxRecursiveCTEIterations)
 		}
 		wt := newMemTable(cols)
+		wt.asPGArrayCols = anchor.asPGArrayCols
 		wt.rows = work
 		ec.ctes[plan.name] = wt
 		next, err := ec.evalSelect(plan.term, outer)

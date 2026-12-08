@@ -1057,6 +1057,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 		}
+		if fField, ok := c.matchJoinField(n); ok && rowSchemaIsByteaArrayCol(c.joinSchema, fField) {
+			return query.Call("CAST", query.Field(c.joinAlias+"."+fField), query.Lit(query.StringValue("BYTEA[]"))), nil
+		}
 		path := c.stripPrimaryPrefix(n.Path())
 		if rowSchemaIsByteaArrayCol(c.meta.Options.RowSchema, path) {
 			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue("BYTEA[]"))), nil

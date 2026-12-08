@@ -2814,6 +2814,7 @@ func loadCollectionToMemTableInTx(
 			tbl.hidden = make([]bool, len(cols))
 			tbl.hidden[docColIdx] = true
 		}
+		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
 
 		var scanned int64
 		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
@@ -2838,6 +2839,13 @@ func loadCollectionToMemTableInTx(
 					}
 					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
 						return false, err
+					}
+					if meta.Options.RowSchema != nil {
+						for pi, path := range projPaths {
+							if rowSchemaIsByteaArrayCol(meta.Options.RowSchema, path) {
+								tuple[pi] = decodeByteaArrayLeavesFromJSON(tuple[pi])
+							}
+						}
 					}
 				} else {
 					if err := extractDocFieldsWithoutColForTx(docFmt, rec.Document, projPaths, meta.Options.RowSchema, tuple); err != nil {

@@ -1822,6 +1822,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			copy(outHidden[:nLeft], left.hidden)
 			copy(outHidden[nLeft:], right.hidden)
 		}
+		var outAsPGArrayCols []bool
+		if len(left.asPGArrayCols) > 0 || len(right.asPGArrayCols) > 0 {
+			outAsPGArrayCols = make([]bool, nLeft+nRight)
+			copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
+			copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
+		}
 		outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 		for k, v := range left.rootAliases {
 			outRoots[k] = v
@@ -1842,11 +1848,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			outRoots[j.Table] = true
 		}
 		return &memTable{
-			columns:     outCols,
-			hidden:      outHidden,
-			colIndex:    colIdx,
-			rootAliases: outRoots,
-			rows:        outRows,
+			columns:       outCols,
+			hidden:        outHidden,
+			asPGArrayCols: outAsPGArrayCols,
+			colIndex:      colIdx,
+			rootAliases:   outRoots,
+			rows:          outRows,
 		}
 	}
 
