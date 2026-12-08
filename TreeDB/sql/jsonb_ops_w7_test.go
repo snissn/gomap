@@ -180,8 +180,10 @@ func TestJSONBOpsW7_ExistsOperators(t *testing.T) {
 		{`SELECT '["a","b"]'::jsonb ?& ARRAY['a','c']`, true, false},
 		{`SELECT '{"a":1}'::jsonb ?& ARRAY[]::text[]`, true, true},
 		{`SELECT '123'::jsonb ?& '{}'`, true, true},
-		{`SELECT '{"a":1}'::jsonb ?& ARRAY['a', NULL]`, true, false},
-		{`SELECT '{"a":1}'::jsonb ?& '{a,NULL}'`, true, false},
+		{`SELECT '{"a":1}'::jsonb ?& ARRAY['a', NULL]`, true, true},
+		{`SELECT '{"a":1}'::jsonb ?& '{a,NULL}'`, true, true},
+		{`SELECT '{"a":1}'::jsonb ?& ARRAY['b', NULL]`, true, false},
+		{`SELECT '{"a":1}'::jsonb ?& ARRAY[NULL]::text[]`, true, true},
 
 		// SQL NULL propagation
 		{`SELECT '{"a":1}'::jsonb ? NULL`, false, false},
@@ -245,6 +247,8 @@ func TestJSONBOpsW7_DeletePathAndConcat(t *testing.T) {
 		{`SELECT '{"a":[1,2,3]}'::jsonb #- '{a,1}'`, true, `{"a":[1,3]}`},
 		{`SELECT '{"a":[1,2,3]}'::jsonb #- '{a,-1}'`, true, `{"a":[1,2]}`},
 		{`SELECT '{"a":1}'::jsonb #- '{missing}'`, true, `{"a":1}`},
+		{`SELECT '[1,2]'::jsonb #- '{99}'`, true, `[1,2]`},
+		{`SELECT '[1,2]'::jsonb #- '{-99}'`, true, `[1,2]`},
 		{`SELECT '{"a":1}'::jsonb #- '{}'`, true, `{"a":1}`},
 		{`SELECT '123'::jsonb #- '{a}'`, true, `123`},
 		{`SELECT '{"a":1}'::jsonb #- NULL`, false, ``},
@@ -271,10 +275,24 @@ func TestJSONBOpsW7_DeletePathAndConcat(t *testing.T) {
 		}
 	}
 
-	// NULL element inside #- path array must return an error (PG17).
-	var s stdsql.NullString
-	if err := db.QueryRow(`SELECT '{"a":1}'::jsonb #- ARRAY['a', NULL]`).Scan(&s); err == nil {
-		t.Fatalf("expected error for #- with NULL path element, got %q", s.String)
+	// NULL element inside #- path array and non-integer array indices must return an error (PG17).
+	for _, bad := range []string{
+		`SELECT '{"a":1}'::jsonb #- ARRAY['a', NULL]`,
+		`SELECT '[1,2]'::jsonb #- '{foo}'`,
+		`SELECT '{"a":[1,2]}'::jsonb #- '{a,bar}'`,
+	} {
+		var s stdsql.NullString
+		if err := db.QueryRow(bad).Scan(&s); err == nil {
+			t.Fatalf("expected error for %s, got %q", bad, s.String)
+		}
+	}
+
+	// Derived tables and CTEs must preserve JSONB column types for || concatenation.
+	if got := w7JSONBOpsQueryString(t, db, `SELECT j || '{"b":2}' FROM (SELECT '{"a":1}'::jsonb AS j) s`); !got.Valid || got.String != `{"a":1,"b":2}` {
+		t.Fatalf("derived table j || jsonb = (%v, %q), want {\"a\":1,\"b\":2}", got.Valid, got.String)
+	}
+	if got := w7JSONBOpsQueryString(t, db, `WITH c AS (SELECT '{"a":1}'::jsonb AS j) SELECT j || '{"b":2}' FROM c`); !got.Valid || got.String != `{"a":1,"b":2}` {
+		t.Fatalf("CTE j || jsonb = (%v, %q), want {\"a\":1,\"b\":2}", got.Valid, got.String)
 	}
 }
 
@@ -315,6 +333,9 @@ func TestJSONBOpsW7_TableQueriesAndFailClosed(t *testing.T) {
 	}
 	if got := w7JSONBOpsQueryBool(t, db, `SELECT (doc || '{"v":2}'::jsonb) @> '{"role":"admin","v":2}'::jsonb FROM w7_jsonb_items WHERE id = 1`); !got.Valid || !got.Bool {
 		t.Fatalf("doc || jsonb = %+v, want true", got)
+	}
+	if got := w7JSONBOpsQueryBool(t, db, `WITH c AS (SELECT doc FROM w7_jsonb_items WHERE id = 1) SELECT (doc || '{"v":2}') @> '{"role":"admin","v":2}'::jsonb FROM c`); !got.Valid || !got.Bool {
+		t.Fatalf("CTE table doc || jsonb = %+v, want true", got)
 	}
 	if got := w7JSONBOpsQueryString(t, db, `SELECT (doc ->> 'role') || '!' FROM w7_jsonb_items WHERE id = 1`); !got.Valid || got.String != "admin!" {
 		t.Fatalf("(doc ->> 'role') || '!' = (%v, %q), want \"admin!\"", got.Valid, got.String)

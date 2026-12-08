@@ -101,6 +101,7 @@ type memTable struct {
 	columns       []string
 	hidden        []bool          // optional per-column flag; hidden columns are omitted from SELECT *
 	asPGArrayCols []bool          // optional per-column flag; columns backed by SQL array types format in PG array text
+	asJSONBCols   []bool          // optional per-column flag; columns backed by JSONB expressions/columns
 	colIndex      map[string]int  // maps column names and alias.col names -> slot index
 	rootAliases   map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
 	databaseName  string
@@ -114,6 +115,38 @@ func (t *memTable) isHidden(colIdx int) bool {
 
 func (t *memTable) isPGArray(colIdx int) bool {
 	return colIdx >= 0 && colIdx < len(t.asPGArrayCols) && t.asPGArrayCols[colIdx]
+}
+
+func (t *memTable) isJSONB(colIdx int) bool {
+	return colIdx >= 0 && colIdx < len(t.asJSONBCols) && t.asJSONBCols[colIdx]
+}
+
+func (t *memTable) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
+	if t == nil || id == nil {
+		return "", false, false
+	}
+	slot, subPath, ok := t.resolvePath(id.Path())
+	if !ok || subPath != "" {
+		return "", false, false
+	}
+	if t.isJSONB(slot) {
+		return collections.RowColJSON, false, true
+	}
+	if t.isPGArray(slot) {
+		return collections.RowColJSON, true, true
+	}
+	return "", false, false
+}
+
+func markMemTableJSONBCols(tbl *memTable, schema *collections.RowSchema) {
+	if tbl == nil || schema == nil {
+		return
+	}
+	for i, cn := range tbl.columns {
+		if rowSchemaHasJSONBCol(schema, cn) {
+			markAsPGArrayCol(&tbl.asJSONBCols, i)
+		}
+	}
 }
 
 func newMemTable(cols []string) *memTable {
@@ -160,6 +193,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 		columns:       t.columns,
 		hidden:        t.hidden,
 		asPGArrayCols: t.asPGArrayCols,
+		asJSONBCols:   t.asJSONBCols,
 		colIndex:      idx,
 		rootAliases:   roots,
 		databaseName:  t.databaseName,
@@ -222,6 +256,7 @@ func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
 	out := newMemTable(cols)
 	out.hidden = tbl.hidden
 	out.asPGArrayCols = tbl.asPGArrayCols
+	out.asJSONBCols = tbl.asJSONBCols
 	out.rootAliases = tbl.rootAliases
 	out.rows = tbl.rows
 	return out
@@ -477,6 +512,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				}
 				renamed := newMemTable(cte.Columns)
 				renamed.asPGArrayCols = mat.asPGArrayCols
+				renamed.asJSONBCols = mat.asJSONBCols
 				renamed.rows = mat.rows
 				mat = renamed
 			} else {
@@ -905,6 +941,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	var outCols []string
 	var projExprs []*compiledMemExpr
 	var outAsPGArrayCols []bool
+	var outAsJSONBCols []bool
 	aliasToOutIdx := make(map[string]int, len(selItems))
 
 	for i, item := range selItems {
@@ -920,6 +957,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
 				if src.isPGArray(cIdx) {
 					markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+				}
+				if src.isJSONB(cIdx) {
+					markAsPGArrayCol(&outAsJSONBCols, outIdx)
 				}
 			}
 			continue
@@ -942,6 +982,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			return false
 		}) {
 			markAsPGArrayCol(&outAsPGArrayCols, outIdx)
+		} else if (ce.slotOnly && src.isJSONB(ce.slotIdx)) || classifySQLJSONBExpr(item.Expr, src.lookupColumnType) == sqlJSONBYes {
+			markAsPGArrayCol(&outAsJSONBCols, outIdx)
 		}
 		if item.Alias != "" {
 			aliasToOutIdx[item.Alias] = outIdx
@@ -1108,6 +1150,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 	out := newMemTable(outCols)
 	out.asPGArrayCols = outAsPGArrayCols
+	out.asJSONBCols = outAsJSONBCols
 	out.rows = projRows
 	return out, nil
 }
@@ -1164,6 +1207,7 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 		return nil, err
 	}
 	tbl.asPGArrayCols = cs.AsPGArrayCols
+	tbl.asJSONBCols = cs.AsJSONBCols
 	return tbl, nil
 }
 
@@ -1266,6 +1310,7 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 	out := newMemTable(newCols)
 	out.hidden = tbl.hidden
 	out.asPGArrayCols = tbl.asPGArrayCols
+	out.asJSONBCols = tbl.asJSONBCols
 	out.databaseName = tbl.databaseName
 	out.sessionLookup = tbl.sessionLookup
 	out.rows = tbl.rows
@@ -1547,10 +1592,16 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		outAsPGArrayCols = make([]bool, len(outCols))
 		copy(outAsPGArrayCols, src.asPGArrayCols)
 	}
+	var outAsJSONBCols []bool
+	if len(src.asJSONBCols) > 0 {
+		outAsJSONBCols = make([]bool, len(outCols))
+		copy(outAsJSONBCols, src.asJSONBCols)
+	}
 	return &memTable{
 		columns:       outCols,
 		hidden:        outHidden,
 		asPGArrayCols: outAsPGArrayCols,
+		asJSONBCols:   outAsJSONBCols,
 		colIndex:      outIdx,
 		rootAliases:   outRoots,
 		rows:          outRows,
@@ -1652,6 +1703,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			tbl.hidden[docColIdx] = true
 		}
 		markMemTablePGArrayCols(tbl, meta.Options.RowSchema)
+		markMemTableJSONBCols(tbl, meta.Options.RowSchema)
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))
@@ -1887,6 +1939,12 @@ func (ec *extendedExecCtx) execMemJoin(
 			copy(outAsPGArrayCols[:nLeft], left.asPGArrayCols)
 			copy(outAsPGArrayCols[nLeft:], right.asPGArrayCols)
 		}
+		var outAsJSONBCols []bool
+		if len(left.asJSONBCols) > 0 || len(right.asJSONBCols) > 0 {
+			outAsJSONBCols = make([]bool, nLeft+nRight)
+			copy(outAsJSONBCols[:nLeft], left.asJSONBCols)
+			copy(outAsJSONBCols[nLeft:], right.asJSONBCols)
+		}
 		outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
 		for k, v := range left.rootAliases {
 			outRoots[k] = v
@@ -1910,6 +1968,7 @@ func (ec *extendedExecCtx) execMemJoin(
 			columns:       outCols,
 			hidden:        outHidden,
 			asPGArrayCols: outAsPGArrayCols,
+			asJSONBCols:   outAsJSONBCols,
 			colIndex:      colIdx,
 			rootAliases:   outRoots,
 			rows:          outRows,
@@ -3767,6 +3826,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 					}
 					renamed := newMemTable(cte.Columns)
 					renamed.asPGArrayCols = mat.asPGArrayCols
+					renamed.asJSONBCols = mat.asJSONBCols
 					renamed.rows = mat.rows
 					mat = renamed
 				} else {
@@ -5268,7 +5328,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, nil)
+		var colLookup sqlColTypeLookup
+		if tbl != nil {
+			colLookup = tbl.lookupColumnType
+		}
+		return lowerSQLBinaryExprChecked(n.Op, n.Left, n.Right, l, r, colLookup)
 	case *UnaryExpr:
 		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {

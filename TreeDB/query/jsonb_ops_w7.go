@@ -68,7 +68,7 @@ func evalJSONBBinaryOp(op BinaryOp, lv, rv Value, arena *ByteArena) (Value, erro
 		}
 		for _, k := range keys {
 			if k.isNull {
-				return BoolValue(false), nil
+				continue
 			}
 			if _, ok := keySet[k.val]; !ok {
 				return BoolValue(false), nil
@@ -83,7 +83,10 @@ func evalJSONBBinaryOp(op BinaryOp, lv, rv Value, arena *ByteArena) (Value, erro
 		}
 		out := left
 		if len(path) > 0 {
-			out = jsonbDeletePath(left, path, 0)
+			out, err = jsonbDeletePath(left, path, 0)
+			if err != nil {
+				return Value{}, fmt.Errorf("jsonb operator #-: %w", err)
+			}
 		}
 		res, err := serializeJSONBNode(out, arena, budget)
 		if err != nil {
@@ -432,9 +435,9 @@ func parseJSONBExistsKeys(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 	return out, nil
 }
 
-func jsonbDeletePath(cur jsonbNode, path []string, depth int) jsonbNode {
+func jsonbDeletePath(cur jsonbNode, path []string, depth int) (jsonbNode, error) {
 	if len(path) == 0 || depth > maxJSONBDepth {
-		return cur
+		return cur, nil
 	}
 	switch cur.kind {
 	case jsonbObject:
@@ -446,7 +449,7 @@ func jsonbDeletePath(cur jsonbNode, path []string, depth int) jsonbNode {
 			}
 		}
 		if foundIdx < 0 {
-			return cur
+			return cur, nil
 		}
 		if len(path) == 1 {
 			newKeys := make([]string, 0, len(cur.keys)-1)
@@ -455,38 +458,44 @@ func jsonbDeletePath(cur jsonbNode, path []string, depth int) jsonbNode {
 			newKeys = append(newKeys, cur.keys[foundIdx+1:]...)
 			newVals = append(newVals, cur.vals[:foundIdx]...)
 			newVals = append(newVals, cur.vals[foundIdx+1:]...)
-			return jsonbNode{kind: jsonbObject, keys: newKeys, vals: newVals}
+			return jsonbNode{kind: jsonbObject, keys: newKeys, vals: newVals}, nil
 		}
-		updated := jsonbDeletePath(cur.vals[foundIdx], path[1:], depth+1)
+		updated, err := jsonbDeletePath(cur.vals[foundIdx], path[1:], depth+1)
+		if err != nil {
+			return jsonbNode{}, err
+		}
 		newVals := append([]jsonbNode(nil), cur.vals...)
 		newVals[foundIdx] = updated
-		return jsonbNode{kind: jsonbObject, keys: cur.keys, vals: newVals}
+		return jsonbNode{kind: jsonbObject, keys: cur.keys, vals: newVals}, nil
 
 	case jsonbArray:
 		idx64, err := strconv.ParseInt(strings.TrimSpace(path[0]), 10, 64)
 		if err != nil {
-			return cur
+			return jsonbNode{}, fmt.Errorf("invalid input syntax for type integer: %q", path[0])
 		}
 		if idx64 < 0 {
 			idx64 += int64(len(cur.elems))
 		}
 		if idx64 < 0 || idx64 >= int64(len(cur.elems)) {
-			return cur
+			return cur, nil
 		}
 		idx := int(idx64)
 		if len(path) == 1 {
 			newElems := make([]jsonbNode, 0, len(cur.elems)-1)
 			newElems = append(newElems, cur.elems[:idx]...)
 			newElems = append(newElems, cur.elems[idx+1:]...)
-			return jsonbNode{kind: jsonbArray, elems: newElems}
+			return jsonbNode{kind: jsonbArray, elems: newElems}, nil
 		}
-		updated := jsonbDeletePath(cur.elems[idx], path[1:], depth+1)
+		updated, err := jsonbDeletePath(cur.elems[idx], path[1:], depth+1)
+		if err != nil {
+			return jsonbNode{}, err
+		}
 		newElems := append([]jsonbNode(nil), cur.elems...)
 		newElems[idx] = updated
-		return jsonbNode{kind: jsonbArray, elems: newElems}
+		return jsonbNode{kind: jsonbArray, elems: newElems}, nil
 
 	default:
-		return cur
+		return cur, nil
 	}
 }
 

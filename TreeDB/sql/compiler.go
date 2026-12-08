@@ -41,6 +41,7 @@ type CompiledSelect struct {
 	JoinExtracts  []joinFieldExtract
 	AsTextCols    []bool
 	AsPGArrayCols []bool
+	AsJSONBCols   []bool
 	DocColIdx     int // >= 0 if SELECT * projects _doc that may need JSON materialization
 	DocFormat     collections.DocumentFormat
 	Collection    *collections.Collection
@@ -201,6 +202,7 @@ func compileSelectWithContext(
 		JoinExtracts:  c.joinExtracts,
 		AsTextCols:    c.asTextCols,
 		AsPGArrayCols: c.asPGArrayCols,
+		AsJSONBCols:   c.asJSONBCols,
 		DocColIdx:     c.docColIdx,
 		DocFormat:     docFmt,
 		Collection:    col,
@@ -242,6 +244,7 @@ type selectCompiler struct {
 	joinExtracts         []joinFieldExtract
 	asTextCols           []bool
 	asPGArrayCols        []bool
+	asJSONBCols          []bool
 	outColumns           []string
 	outColExprs          []*query.Expr
 	outColIsVecDist      []bool
@@ -469,6 +472,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					c.outColumns = append(c.outColumns, colName)
 					if rowSchemaHasArrayCol(c.joinSchema, fField) {
 						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+					} else if rowSchemaHasJSONBCol(c.joinSchema, fField) {
+						markAsPGArrayCol(&c.asJSONBCols, outIdx)
 					}
 					jExpr := query.Field(c.joinAlias + "." + fField)
 					c.outColExprs = append(c.outColExprs, jExpr)
@@ -505,6 +510,8 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		c.outColumns = append(c.outColumns, colName)
 		if isPGArrayOut || (qe != nil && qe.Kind == query.ExprFieldRef && rowSchemaHasArrayCol(c.meta.Options.RowSchema, qe.Path)) {
 			markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+		} else if classifySQLJSONBExpr(item.Expr, c.lookupColumnType) == sqlJSONBYes {
+			markAsPGArrayCol(&c.asJSONBCols, outIdx)
 		}
 		orderExpr := qe
 		isVecDist := exprContainsVectorDistance(item.Expr)
@@ -1123,7 +1130,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			if out == nil {
 				base := id.Path()
-				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
+				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || (base == "doc" && !c.hasRowSchemaColumn("doc")) || base == c.primaryAlias || base == c.primaryTable) {
 					out = query.Field(strings.Join(n.Path, "."))
 				} else {
 					base = c.stripPrimaryPrefix(base)
@@ -1857,6 +1864,30 @@ const (
 	sqlJSONBYes
 	sqlJSONBNo
 )
+
+func rowSchemaHasJSONBCol(schema *collections.RowSchema, colName string) bool {
+	if schema == nil || colName == "" {
+		return false
+	}
+	for _, col := range schema.Columns {
+		if col.Name == colName {
+			return col.Type == collections.RowColJSON && col.ArrayElementType == ""
+		}
+	}
+	return false
+}
+
+func (c *selectCompiler) hasRowSchemaColumn(colName string) bool {
+	if c == nil || c.meta.Options.RowSchema == nil || colName == "" {
+		return false
+	}
+	for _, col := range c.meta.Options.RowSchema.Columns {
+		if col.Name == colName {
+			return true
+		}
+	}
+	return false
+}
 
 func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 	if c == nil || id == nil {
