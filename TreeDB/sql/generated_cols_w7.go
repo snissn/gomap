@@ -677,12 +677,17 @@ func buildGeneratedColUpdateOps(ctx context.Context, mgr *collections.Collection
 			}
 		}
 		scCopy := sc
-		genOps = append(genOps, compiledUpdateOp{
+		op := compiledUpdateOp{
 			Path:   sc.Name,
 			Kind:   updateOpSet,
 			Val:    rowValueToQueryValueForGenPatch(sc, rv),
 			RowCol: &scCopy,
-		})
+		}
+		if sc.Type == collections.RowColFloat32Vector && !rv.IsNull {
+			op.IsVec = true
+			op.Vec = append([]float32(nil), rv.Float32Vector...)
+		}
+		genOps = append(genOps, op)
 	}
 	return genOps, nil
 }

@@ -1016,13 +1016,32 @@ func (c *sqlConn) execPartitionedInsertReturningInTx(
 
 // --- UPDATE Expansion & Cross-Partition Guard ---
 
-func updateTouchesPartitionKey(spec *PartitionSpec, assignments []Assignment) bool {
+func updateTouchesPartitionKey(spec *PartitionSpec, schema *collections.RowSchema, assignments []Assignment) bool {
 	if spec == nil {
 		return false
 	}
-	for _, a := range assignments {
+	var genKeyExprs []Expr
+	if schema != nil {
 		for _, k := range spec.Columns {
-			if a.Column == k {
+			if sc, ok := rowSchemaColumnByName(schema, k); ok && sc.GeneratedExpr != "" {
+				if expr, err := parseGeneratedExprCached(sc.GeneratedExpr); err == nil {
+					genKeyExprs = append(genKeyExprs, expr)
+				}
+			}
+		}
+	}
+	for _, a := range assignments {
+		top := a.Column
+		if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+			top = a.Column[:dot]
+		}
+		for _, k := range spec.Columns {
+			if a.Column == k || top == k {
+				return true
+			}
+		}
+		for _, expr := range genKeyExprs {
+			if exprReferencesColumn("", top, expr) {
 				return true
 			}
 		}
@@ -1061,7 +1080,17 @@ func preflightPartitionedUpdateNoMove(
 	staged map[string]map[string][]byte,
 	txLoadTable extendedTableLoader,
 ) error {
-	if !updateTouchesPartitionKey(partMeta.Spec, stmt.Assignments) {
+	var parentSchema *collections.RowSchema
+	if tx != nil {
+		if pm, pErr := tx.Meta(stmt.Table); pErr == nil {
+			parentSchema = pm.Options.RowSchema
+		}
+	} else if mgr != nil {
+		if pc, pErr := mgr.OpenCollection(stmt.Table); pErr == nil {
+			parentSchema = pc.Meta().Options.RowSchema
+		}
+	}
+	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
 		return nil
 	}
 	budget := newMemBudget(qOpts)

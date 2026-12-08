@@ -4883,6 +4883,14 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if err != nil {
 			return err
 		}
+		var backfillEnumUT *persistedUserType
+		if colDef.GeneratedExpr != "" {
+			if targetUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef); uErr != nil {
+				return uErr
+			} else if isUserType && targetUT.Kind == UserTypeEnum {
+				backfillEnumUT = targetUT
+			}
+		}
 		savedIDs = make([][]byte, len(res.Rows))
 		savedRows = make([][]collections.RowValue, len(res.Rows))
 		for rIdx, r := range res.Rows {
@@ -4904,6 +4912,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				gv, gErr := evalGeneratedColForBackfill(stmt.Table, newSchema, len(oldCols), rowVals)
 				if gErr != nil {
 					return gErr
+				}
+				if backfillEnumUT != nil {
+					if vErr := validateRowValueForEnum(backfillEnumUT, gv); vErr != nil {
+						return vErr
+					}
 				}
 				rowVals[len(oldCols)] = gv
 			} else if hasDomainBackfill {

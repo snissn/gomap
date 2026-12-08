@@ -682,4 +682,46 @@ func TestW7GenColsPartitionsFKEnumAndLikeRebind(t *testing.T) {
 	if autoID == "" || tag != "id:"+autoID {
 		t.Fatalf("gen_auto_id got (_id=%q, tag=%q), want non-empty _id with tag=\"id:\"+_id", autoID, tag)
 	}
+
+	// 7. Partitioned table keyed on a generated column rejects cross-partition UPDATE via preflight.
+	w7GenColsExec(t, db, `
+		CREATE TABLE part_gen_key (
+			v INT NOT NULL,
+			k INT GENERATED ALWAYS AS (v * 2) STORED NOT NULL
+		) PARTITION BY RANGE (k) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `CREATE TABLE part_gen_key_p1 PARTITION OF part_gen_key FOR VALUES FROM (0) TO (100)`)
+	w7GenColsExec(t, db, `CREATE TABLE part_gen_key_p2 PARTITION OF part_gen_key FOR VALUES FROM (100) TO (200)`)
+	w7GenColsExec(t, db, `INSERT INTO part_gen_key (v) VALUES (10)`)
+	if _, err := db.ExecContext(ctx, `UPDATE part_gen_key SET v = 60 WHERE v = 10`); err == nil {
+		t.Fatalf("expected cross-partition update on generated partition key to fail closed, got nil")
+	}
+	if err := db.QueryRowContext(ctx, `SELECT k FROM part_gen_key WHERE v = 10`).Scan(&got); err != nil {
+		t.Fatalf("select part_gen_key after rejected move: %v", err)
+	}
+	if got != 20 {
+		t.Fatalf("part_gen_key k = %d, want 20", got)
+	}
+
+	// 8. VECTOR column is preserved (not converted to NULL) when evaluated in generated expressions.
+	w7GenColsExec(t, db, `
+		CREATE TABLE vec_gen (
+			id INT PRIMARY KEY,
+			v VECTOR,
+			has_vec BOOL GENERATED ALWAYS AS (v IS NOT NULL) STORED NOT NULL
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO vec_gen (id, v) VALUES (1, ARRAY[1.0, 2.0])`)
+	var hasVec bool
+	if err := db.QueryRowContext(ctx, `SELECT has_vec FROM vec_gen WHERE id = 1`).Scan(&hasVec); err != nil {
+		t.Fatalf("select vec_gen: %v", err)
+	}
+	if !hasVec {
+		t.Fatalf("vec_gen has_vec = false, want true")
+	}
+
+	// 9. ALTER TABLE ADD COLUMN ... GENERATED with ENUM type validates backfilled rows before publishing.
+	w7GenColsExec(t, db, `CREATE TABLE enum_backfill (id INT PRIMARY KEY, s TEXT NOT NULL) ENGINE = row`)
+	w7GenColsExec(t, db, `INSERT INTO enum_backfill (id, s) VALUES (1, 'invalid')`)
+	w7GenColsAssertErr(t, db, `ALTER TABLE enum_backfill ADD COLUMN m w7_gen_mood GENERATED ALWAYS AS (s) STORED`, "invalid input value for enum")
 }
