@@ -34,10 +34,11 @@ const (
 // ProjectedColumnSidecarsConfig declares projected typed column parts and
 // aggregate metadata sidecars maintained alongside a row-primary collection.
 type ProjectedColumnSidecarsConfig struct {
-	Columns           []ColumnStoreColumn       `json:"columns,omitempty"`
-	SortKey           []ColumnSortKey           `json:"sort_key,omitempty"`
-	AggregateMetadata []ColumnAggregateMetadata `json:"aggregate_metadata,omitempty"`
-	ProfileSupport    ColumnStoreProfileSupport `json:"profile_support,omitempty"`
+	Columns            []ColumnStoreColumn       `json:"columns,omitempty"`
+	SortKey            []ColumnSortKey           `json:"sort_key,omitempty"`
+	ColumnStoreOrderBy []string                  `json:"column_store_order_by,omitempty"`
+	AggregateMetadata  []ColumnAggregateMetadata `json:"aggregate_metadata,omitempty"`
+	ProfileSupport     ColumnStoreProfileSupport `json:"profile_support,omitempty"`
 }
 
 func (c *ProjectedColumnSidecarsConfig) copy() *ProjectedColumnSidecarsConfig {
@@ -45,10 +46,11 @@ func (c *ProjectedColumnSidecarsConfig) copy() *ProjectedColumnSidecarsConfig {
 		return nil
 	}
 	return &ProjectedColumnSidecarsConfig{
-		Columns:           slices.Clone(c.Columns),
-		SortKey:           slices.Clone(c.SortKey),
-		AggregateMetadata: cloneColumnAggregateMetadata(c.AggregateMetadata),
-		ProfileSupport:    c.ProfileSupport,
+		Columns:            slices.Clone(c.Columns),
+		SortKey:            slices.Clone(c.SortKey),
+		ColumnStoreOrderBy: slices.Clone(c.ColumnStoreOrderBy),
+		AggregateMetadata:  cloneColumnAggregateMetadata(c.AggregateMetadata),
+		ProfileSupport:     c.ProfileSupport,
 	}
 }
 
@@ -59,6 +61,7 @@ func projectedColumnSidecarsConfigEqual(a, b *ProjectedColumnSidecarsConfig) boo
 	if a.ProfileSupport != b.ProfileSupport ||
 		len(a.Columns) != len(b.Columns) ||
 		len(a.SortKey) != len(b.SortKey) ||
+		!slices.Equal(a.ColumnStoreOrderBy, b.ColumnStoreOrderBy) ||
 		len(a.AggregateMetadata) != len(b.AggregateMetadata) {
 		return false
 	}
@@ -241,6 +244,9 @@ func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentForma
 		)
 		if meta.Options.ColumnSidecars.ProfileSupport != "" {
 			sidecarCfg.ProfileSupport = meta.Options.ColumnSidecars.ProfileSupport
+		}
+		if len(meta.Options.ColumnSidecars.ColumnStoreOrderBy) > 0 {
+			sidecarCfg.ColumnStoreOrderBy = slices.Clone(meta.Options.ColumnSidecars.ColumnStoreOrderBy)
 		}
 		meta.Options.ColumnStore = sidecarCfg
 		meta.Options.ColumnSidecars = nil

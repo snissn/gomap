@@ -11293,6 +11293,9 @@ func typedColumnAdapterPartMatchesZone(
 	if part == nil || part.Part == nil {
 		return true
 	}
+	if len(preds) > 0 && !EvalTypedColumnAdapterPartZoneMap(part, preds) {
+		return false
+	}
 	for _, pred := range preds {
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)

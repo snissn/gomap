@@ -740,7 +740,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 		// Resolve collection engine preset.
 		var engine collections.CollectionEngine
 		if stmt.HasEngine {
-			parsed, err := collections.ParseCollectionEngine(stmt.Engine)
+			parsed, err := parseSQLCreateTableEngine(stmt.Engine)
 			if err != nil {
 				return err
 			}
@@ -966,6 +966,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 			return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", pkColName)
 		}
 		if err := validatePartitionBySpec(stmt.PartitionBy, stmt.Columns, mappedCols, colIdxByName, hasPrimaryKey, pkColName); err != nil {
+			return err
+		}
+		if err := validateCreateTableOrderBy(stmt, engine, colIdxByName, mappedCols); err != nil {
 			return err
 		}
 
@@ -1343,6 +1346,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 		if err != nil {
 			return err
 		}
+		applyCreateTableOrderByOptions(&opts, stmt.OrderBy)
 		if (vectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1 ||
 			(engine == collections.EngineVector && cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn)) && opts.ColumnStore != nil {
 			opts.ColumnStore.RetainedPayload = collections.ColumnRetainedPayloadNonColumn

@@ -363,6 +363,7 @@ type CreateTableStmt struct {
 	ForeignKeys     []ForeignKeyConstraintDef
 	Engine          string
 	HasEngine       bool
+	OrderBy         []string
 	Options         []DDLOption
 	AsSelect        *SelectStmt
 	WithNoData      bool
