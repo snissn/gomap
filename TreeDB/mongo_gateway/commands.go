@@ -1422,7 +1422,16 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 			}
 		}
 	}
-	results, err := s.executeFindWithView(col, meta, view, plan)
+	var results findResultSet
+	if meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1 {
+		if fastResults, ok, fastErr := s.tryExecuteTemplateV1Find(col, meta, plan); ok || fastErr != nil {
+			results, err = fastResults, fastErr
+		} else {
+			results, err = s.executeFindWithView(col, meta, view, plan)
+		}
+	} else {
+		results, err = s.executeFindWithView(col, meta, view, plan)
+	}
 	if err != nil {
 		doc, err := commandError(commandCodeBadValue, "BadValue", err.Error())
 		return findResponsePayload{document: doc}, err
