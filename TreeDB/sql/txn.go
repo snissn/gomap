@@ -1060,6 +1060,10 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return c.execSetConstraints(ctx, s)
 
 	case *InsertStmt:
+		s, err = rewriteInsertForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
 		if len(s.Returning) > 0 {
 			rows, err := c.execInsertReturningInTx(ctx, s, params)
 			if err != nil {
@@ -1097,6 +1101,10 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		s, err = rewriteUpdateForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
 		if len(s.Returning) > 0 {
 			rows, err := c.execUpdateReturningInTx(ctx, s, params)
 			if err != nil {
@@ -1121,6 +1129,10 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		s, err = rewriteDeleteForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
 		if len(s.Returning) > 0 {
 			rows, err := c.execDeleteReturningInTx(ctx, s, params)
 			if err != nil {
@@ -2726,6 +2738,10 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err := c.refreshReadCommittedSnapshot(); err != nil {
 			return nil, err
 		}
+		s, err = rewriteInsertForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
 		return c.execInsertReturningInTx(ctx, s, params)
 	case *UpdateStmt:
 		if len(s.Returning) == 0 {
@@ -2744,6 +2760,10 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err := c.refreshReadCommittedSnapshot(); err != nil {
 			return nil, err
 		}
+		s, err = rewriteUpdateForView(ctx, c.connector.mgr, s)
+		if err != nil {
+			return nil, err
+		}
 		return c.execUpdateReturningInTx(ctx, s, params)
 	case *DeleteStmt:
 		if len(s.Returning) == 0 {
@@ -2760,6 +2780,10 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 			return nil, err
 		}
 		if err := c.refreshReadCommittedSnapshot(); err != nil {
+			return nil, err
+		}
+		s, err = rewriteDeleteForView(ctx, c.connector.mgr, s)
+		if err != nil {
 			return nil, err
 		}
 		return c.execDeleteReturningInTx(ctx, s, params)

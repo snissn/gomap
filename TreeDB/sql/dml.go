@@ -66,6 +66,11 @@ func execInsertWithQueryOpts(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	var vwErr error
+	stmt, vwErr = rewriteInsertForView(ctx, mgr, stmt)
+	if vwErr != nil {
+		return 0, vwErr
+	}
 	selectColCount := -1
 	if stmt.Select != nil {
 		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
@@ -208,6 +213,11 @@ func ExecUpdate(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
+	var vwErr error
+	stmt, vwErr = rewriteUpdateForView(ctx, mgr, stmt)
+	if vwErr != nil {
+		return 0, stats, vwErr
+	}
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
@@ -326,6 +336,11 @@ func ExecDelete(
 	}
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
+	}
+	var vwErr error
+	stmt, vwErr = rewriteDeleteForView(ctx, mgr, stmt)
+	if vwErr != nil {
+		return 0, vwErr
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
