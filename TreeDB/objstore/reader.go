@@ -24,8 +24,8 @@ const (
 	defaultMaxChunkBlocks          int64 = 16
 	defaultReadRangesMergeGapBytes int64 = 4 << 10
 	defaultReadRangesMaxSpanBytes  int64 = 64 << 10
-	defaultReadRangesMinWorkers          = 24
-	defaultReadRangesMaxWorkers          = 32
+	defaultReadRangesMinWorkers          = 48
+	defaultReadRangesMaxWorkers          = 64
 )
 
 // RangeReaderStats reports atomic counters for a CachedRangeReaderAt.
@@ -464,6 +464,7 @@ func (r *CachedRangeReaderAt) ReadRanges(ctx context.Context, offsets, lengths [
 
 	workers := r.prefetchConcurrency
 	if workers != 1 {
+		workers *= 2
 		if workers < defaultReadRangesMinWorkers {
 			workers = defaultReadRangesMinWorkers
 		}
