@@ -13,9 +13,10 @@ PREVIOUS_SCORECARD_JSON="${PREVIOUS_SCORECARD_JSON:-}"
 PG_DURABILITY="${PG_DURABILITY:-command-wal-durable}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-write_scorecard_json() { # args: out_path error_counts_file
+write_scorecard_json() { # args: out_path error_counts_file [raw_errors_file]
   local out_path="$1"
   local error_counts_file="${2:-}"
+  local raw_errors_file="${3:-}"
   [[ -z "$out_path" ]] && return 0
   if ! command -v python3 >/dev/null 2>&1; then
     echo "warning: python3 not found; skipping scorecard JSON emission" >&2
@@ -26,16 +27,18 @@ write_scorecard_json() { # args: out_path error_counts_file
   mkdir -p "$out_dir" || return 0
   local commit_sha="${GITHUB_SHA:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)}"
   local run_id="${GITHUB_RUN_ID:-}"
-  python3 - "$out_path" "$error_counts_file" \
+  python3 - "$out_path" "$error_counts_file" "$raw_errors_file" \
     "$PG_TAG" "$commit_sha" "$run_id" \
     "$TOTAL" "$MISSING" "$PASSED" "$RESULT_SETS" "$ERROR_LINES" "$SERVER_PANICS" <<'PYEOF'
 import datetime
 import json
+import re
 import sys
 
 (
     out_path,
     error_counts_file,
+    raw_errors_file,
     pg_tag,
     commit_sha,
     run_id,
@@ -45,7 +48,7 @@ import sys
     result_sets,
     error_lines,
     server_panics,
-) = sys.argv[1:12]
+) = sys.argv[1:13]
 
 all_errors = []
 error_counts = {}
@@ -71,6 +74,53 @@ if error_counts_file:
 for pattern, count in sorted(error_counts.items(), key=lambda kv: (-kv[1], kv[0])):
     all_errors.append({"pattern": pattern, "count": count})
 
+raw_functions = {}
+raw_table_functions = {}
+raw_casts = {}
+
+re_err_prefix = re.compile(r"^.*ERROR:\s*")
+re_table_func_quoted = re.compile(r'unsupported\s+table\s+function\s+"([^"]+)"', re.IGNORECASE)
+re_table_func_bare = re.compile(r'unsupported\s+table\s+function\s+([^\s(:"]+)', re.IGNORECASE)
+re_func_quoted = re.compile(r'unsupported(?:\s+(?:scalar|aggregate|window))?\s+function\s+"([^"]+)"', re.IGNORECASE)
+re_func_call = re.compile(r'unsupported\s+(?:scalar|aggregate|window)\s+function\s+([^\s(:"]+)\s*\(', re.IGNORECASE)
+re_func_missing = re.compile(r'\bfunction\s+([^\s(]+)\([^)]*\)\s+does not exist', re.IGNORECASE)
+re_cast_unsupported = re.compile(r'unsupported\s+cast\s+(?:target\s+)?type\s+"([^"]+)"', re.IGNORECASE)
+re_cast_cannot = re.compile(r'cannot\s+cast\s+type\s+(.+?)\s+to\s+([^\s;:,]+)', re.IGNORECASE)
+
+if raw_errors_file:
+    try:
+        with open(raw_errors_file, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = re_err_prefix.sub("", raw_line.strip())
+                if not line:
+                    continue
+                m = re_table_func_quoted.search(line) or re_table_func_bare.search(line)
+                if m:
+                    name = m.group(1)
+                    raw_table_functions[name] = raw_table_functions.get(name, 0) + 1
+                    continue
+                m = re_func_quoted.search(line) or re_func_call.search(line) or re_func_missing.search(line)
+                if m:
+                    name = m.group(1)
+                    raw_functions[name] = raw_functions.get(name, 0) + 1
+                m = re_cast_unsupported.search(line)
+                if m:
+                    name = m.group(1)
+                    raw_casts[name] = raw_casts.get(name, 0) + 1
+                else:
+                    m = re_cast_cannot.search(line)
+                    if m:
+                        name = f"{m.group(1).strip()} -> {m.group(2).strip()}"
+                        raw_casts[name] = raw_casts.get(name, 0) + 1
+    except OSError:
+        pass
+
+def top_named(counts, limit=20):
+    return [
+        {"name": name, "count": count}
+        for name, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    ]
+
 payload = {
     "schema_version": 1,
     "pg_tag": pg_tag,
@@ -87,11 +137,69 @@ payload = {
     },
     "top_errors": all_errors[:20],
     "error_counts": error_counts,
+    "top_raw_functions": top_named(raw_functions),
+    "top_raw_table_functions": top_named(raw_table_functions),
+    "top_raw_casts": top_named(raw_casts),
 }
 
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
     fh.write("\n")
+PYEOF
+}
+
+render_raw_diagnostics() { # args: scorecard_json
+  local json_path="${1:-}"
+  if [[ -z "$json_path" || ! -f "$json_path" ]]; then
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "warning: python3 not found; skipping raw diagnostics summary" >&2
+    return 0
+  fi
+  python3 - "$json_path" <<'PYEOF' || true
+import json
+import sys
+
+json_path = sys.argv[1]
+try:
+    with open(json_path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    if not isinstance(doc, dict):
+        sys.exit(0)
+except Exception as exc:
+    print(f"warning: failed to parse scorecard JSON for raw diagnostics: {exc}", file=sys.stderr)
+    sys.exit(0)
+
+def md_code_cell(text):
+    clean = " ".join(str(text).splitlines()).replace("|", "\\|")
+    if "`" in clean:
+        return f"`` {clean} ``"
+    return f"`{clean}`"
+
+sections = [
+    ("Top 20 raw unsupported functions", "Function", "top_raw_functions"),
+    ("Top 20 raw unsupported table functions", "Table function", "top_raw_table_functions"),
+    ("Top 20 raw unsupported casts", "Cast", "top_raw_casts"),
+]
+
+for heading, col_label, key in sections:
+    items = doc.get(key)
+    print()
+    print(f"### {heading}")
+    print()
+    if not isinstance(items, list) or not items:
+        print("_None._")
+        continue
+    print(f"| {col_label} | Count |")
+    print("| --- | ---: |")
+    for item in items[:20]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        count = item.get("count")
+        if isinstance(name, str) and name and not isinstance(count, bool) and isinstance(count, int):
+            print(f"| {md_code_cell(name)} | {count} |")
 PYEOF
 }
 
@@ -256,7 +364,12 @@ if [[ "${1:-}" == "--write-json" ]]; then
   RESULT_SETS="${RESULT_SETS:-0}"
   ERROR_LINES="${ERROR_LINES:-0}"
   SERVER_PANICS="${SERVER_PANICS:-0}"
-  write_scorecard_json "${2:-$SCORECARD_JSON_OUT}" "${3:-}"
+  write_scorecard_json "${2:-$SCORECARD_JSON_OUT}" "${3:-}" "${4:-}"
+  exit 0
+fi
+
+if [[ "${1:-}" == "--render-raw" ]]; then
+  render_raw_diagnostics "${2:-$SCORECARD_JSON_OUT}"
   exit 0
 fi
 
@@ -339,14 +452,19 @@ done < <(sed -n 's/^test: *//p' "$REG/parallel_schedule" | tr -s ' ' '\n' | grep
 LOG_PANICS=$(grep -Eic '(^|[^a-z])panic(:|ked| recovered)|fatal error:' "$SERVER_LOG" 2>/dev/null || true)
 [[ "$LOG_PANICS" -gt "$SERVER_PANICS" ]] && SERVER_PANICS="$LOG_PANICS"
 
-ALL_ERRORS_FILE="$WORK/all_errors.txt"
+RAW_ERRORS_FILE="$WORK/raw_errors.txt"
 {
   cat "$WORK"/results/*.out 2>/dev/null | grep -E 'ERROR:' \
-    | sed -E 's/^.*ERROR:[[:space:]]*//; s/"[^"]*"/"X"/g; s/[0-9]+/N/g' \
+    | sed -E 's/^.*ERROR:[[:space:]]*//'
+} >"$RAW_ERRORS_FILE" || true
+
+ALL_ERRORS_FILE="$WORK/all_errors.txt"
+{
+  sed -E 's/"[^"]*"/"X"/g; s/[0-9]+/N/g' "$RAW_ERRORS_FILE" 2>/dev/null \
     | sort | uniq -c | sort -rn
 } >"$ALL_ERRORS_FILE" || true
 
-write_scorecard_json "$SCORECARD_JSON_OUT" "$ALL_ERRORS_FILE" || true
+write_scorecard_json "$SCORECARD_JSON_OUT" "$ALL_ERRORS_FILE" "$RAW_ERRORS_FILE" || true
 
 report() {
   echo "## PG17 pg_regress scorecard ($PG_TAG)"
@@ -365,6 +483,7 @@ report() {
   echo '```'
   head -20 "$ALL_ERRORS_FILE" 2>/dev/null || true
   echo '```'
+  render_raw_diagnostics "$SCORECARD_JSON_OUT"
   if [[ -n "$PREVIOUS_SCORECARD_JSON" || "${GITHUB_ACTIONS:-}" == "true" ]]; then
     echo
     render_scorecard_diff "$PREVIOUS_SCORECARD_JSON" "$SCORECARD_JSON_OUT"
