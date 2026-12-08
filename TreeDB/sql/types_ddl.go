@@ -1095,11 +1095,16 @@ func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.Collecti
 	if err != nil || len(enumCols) == 0 {
 		return err
 	}
-	for _, op := range ops {
-		if ut, ok := enumCols[op.Path]; ok {
-			if _, err := evalUserTypeCastValue(op.Val, ut); err != nil {
+	for i := range ops {
+		if ops[i].Kind == updateOpInc {
+			continue
+		}
+		if ut, ok := enumCols[ops[i].Path]; ok {
+			coerced, err := evalUserTypeCastValue(ops[i].Val, ut)
+			if err != nil {
 				return err
 			}
+			ops[i].Val = coerced
 		}
 	}
 	return nil

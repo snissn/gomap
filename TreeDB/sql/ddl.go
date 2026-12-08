@@ -5043,8 +5043,10 @@ func execAlterDocumentTableAddColumnWithDefault(
 				if mErr != nil {
 					return mErr
 				}
+				dec := json.NewDecoder(bytes.NewReader(jsonDoc))
+				dec.UseNumber()
 				var docMap map[string]any
-				if err := json.Unmarshal(jsonDoc, &docMap); err == nil {
+				if err := dec.Decode(&docMap); err == nil {
 					if docMap == nil {
 						docMap = make(map[string]any)
 					}
@@ -5060,8 +5062,10 @@ func execAlterDocumentTableAddColumnWithDefault(
 				}
 			}
 		} else if hasDefault && format == collections.DocumentFormatJSON {
+			dec := json.NewDecoder(bytes.NewReader(rawDoc))
+			dec.UseNumber()
 			var docMap map[string]any
-			if json.Unmarshal(rawDoc, &docMap) == nil {
+			if dec.Decode(&docMap) == nil {
 				if docMap == nil {
 					docMap = make(map[string]any)
 				}

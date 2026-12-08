@@ -604,8 +604,12 @@ func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func
 			return query.Value{}, err
 		}
 	} else if !v.IsNullOrMissing() {
+		targetType := ut.BaseType
+		if norm, nErr := normalizeCastTargetType(ut.BaseType); nErr == nil {
+			targetType = norm
+		}
 		var err error
-		v, err = evalSQLCastValue(v, ut.BaseType)
+		v, err = evalSQLCastValue(v, targetType)
 		if err != nil {
 			return query.Value{}, err
 		}
@@ -701,6 +705,111 @@ func effectiveDomainDefaultExpr(ut *persistedUserType) string {
 		}
 	}
 	return ""
+}
+
+func hasEffectiveDomainDefault(enumCols map[string]*persistedUserType, colName string) bool {
+	ut, ok := enumCols[colName]
+	return ok && ut != nil && ut.Kind == UserTypeDomain && effectiveDomainDefaultExpr(ut) != ""
+}
+
+func applyIncToQueryValue(cur query.Value, op compiledUpdateOp) query.Value {
+	if cur.IsNullOrMissing() {
+		return query.NullValue()
+	}
+	if op.IsFloat {
+		var base float64
+		switch cur.Kind {
+		case query.KindFloat64:
+			base = cur.F64
+		case query.KindInt64:
+			base = float64(cur.I64)
+		case query.KindUint64:
+			base = float64(cur.U64)
+		default:
+			return cur
+		}
+		return query.Float64Value(base + op.DeltaF64)
+	}
+	if op.IsUint {
+		if cur.Kind == query.KindInt64 {
+			if op.DeltaNeg {
+				return query.Int64Value(cur.I64 - int64(op.DeltaU64))
+			}
+			return query.Int64Value(cur.I64 + int64(op.DeltaU64))
+		}
+		if cur.Kind == query.KindUint64 {
+			if op.DeltaNeg {
+				return query.Uint64Value(cur.U64 - op.DeltaU64)
+			}
+			return query.Uint64Value(cur.U64 + op.DeltaU64)
+		}
+		return cur
+	}
+	switch cur.Kind {
+	case query.KindInt64:
+		return query.Int64Value(cur.I64 + op.DeltaI64)
+	case query.KindUint64:
+		return query.Int64Value(int64(cur.U64) + op.DeltaI64)
+	case query.KindFloat64:
+		return query.Float64Value(cur.F64 + float64(op.DeltaI64))
+	default:
+		return cur
+	}
+}
+
+func validateDomainIncOpsOnRows(ctx context.Context, mgr *collections.CollectionManager, col *collections.Collection, table string, ids [][]byte, ops []compiledUpdateOp) error {
+	if mgr == nil || col == nil || len(ids) == 0 || len(ops) == 0 {
+		return nil
+	}
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
+	if err != nil || len(enumCols) == 0 {
+		return err
+	}
+	type incCheck struct {
+		op compiledUpdateOp
+		ut *persistedUserType
+	}
+	var checks []incCheck
+	for _, op := range ops {
+		if op.Kind != updateOpInc {
+			continue
+		}
+		if ut, ok := enumCols[op.Path]; ok && ut.Kind == UserTypeDomain {
+			checks = append(checks, incCheck{op: op, ut: ut})
+		}
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+	idVals := make([]query.Value, len(ids))
+	for i, id := range ids {
+		idVals[i] = query.StringValue(string(id))
+	}
+	postProj := make([]query.NamedExpr, len(checks))
+	for i, ck := range checks {
+		postProj[i] = query.NamedExpr{Name: ck.op.Path, Expr: query.Field(ck.op.Path)}
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: table,
+		Filter:         query.In(query.Field("_id"), idVals),
+		PostProject:    postProj,
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		return err
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range res.Rows {
+		for i, ck := range checks {
+			nextVal := applyIncToQueryValue(row.Values[i], ck.op)
+			if _, err := evalUserTypeCastValue(nextVal, ck.ut); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func evalDomainDefaultQueryValueAndValidate(ut *persistedUserType, mgr *collections.CollectionManager) (query.Value, error) {

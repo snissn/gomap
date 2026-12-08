@@ -1219,6 +1219,36 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 			cp.Names = names
 			return &cp, nil
 		}
+	case *CreateDomainStmt:
+		cp, ch := *s, false
+		next, err := qualifyCreateName(r.ctx, r.mgr, r.searchPath, s.Name)
+		if err != nil {
+			return nil, err
+		}
+		if next != s.Name {
+			cp.Name, ch = next, true
+		}
+		if nt := r.resolveType(s.BaseType); nt != s.BaseType {
+			cp.BaseType, ch = nt, true
+		}
+		if ch {
+			return &cp, nil
+		}
+	case *DropDomainStmt:
+		if names, ch, _ := mapSliceCOW(s.Names, func(n string) (string, bool, error) {
+			next := r.resolveType(n)
+			return next, next != n, nil
+		}); ch {
+			cp := *s
+			cp.Names = names
+			return &cp, nil
+		}
+	case *AlterTypeAddValueStmt:
+		if next := r.resolveType(s.Name); next != s.Name {
+			cp := *s
+			cp.Name = next
+			return &cp, nil
+		}
 	case *CreateFunctionStmt:
 		if s.Schema == "" {
 			schema, err := firstCreatableSchema(r.ctx, r.mgr, r.searchPath)

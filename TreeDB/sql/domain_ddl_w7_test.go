@@ -501,3 +501,66 @@ func TestDomainDDLW7_ConcurrentCheckEvalAndSharedCheckCache(t *testing.T) {
 		t.Fatalf("expected table CHECK violation on upper_val_tbl")
 	}
 }
+
+func TestDomainDDLW7_ReviewRegressions(t *testing.T) {
+	db, cleanup := w7DomainOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	// 1. 64-bit integer precision preserved during document-table ADD COLUMN domain backfill.
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_def_qty AS INT DEFAULT 7 NOT NULL CHECK (VALUE > 0)`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_doc_i64 (id INT, big BIGINT) ENGINE = document`)
+	w7DomainMustExec(t, db, `INSERT INTO r_doc_i64 (id, big) VALUES (1, 9007199254740993)`)
+	w7DomainMustExec(t, db, `ALTER TABLE r_doc_i64 ADD COLUMN qty r_def_qty`)
+	var gotBig int64
+	var gotQty int
+	if err := db.QueryRow(`SELECT big, qty FROM r_doc_i64 WHERE id = 1`).Scan(&gotBig, &gotQty); err != nil {
+		t.Fatalf("SELECT big, qty: %v", err)
+	}
+	if gotBig != 9007199254740993 || gotQty != 7 {
+		t.Fatalf("got big=%d qty=%d, want 9007199254740993, 7", gotBig, gotQty)
+	}
+
+	// 2 & 3. UPDATE SET v = v - 2 (updateOpInc) and coerced UPDATE SET v = '5' on integer domain.
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_pos AS INT NOT NULL CHECK (VALUE > 0)`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_inc (id INT PRIMARY KEY, v r_pos)`)
+	w7DomainMustExec(t, db, `INSERT INTO r_inc (id, v) VALUES (1, 3)`)
+	w7DomainMustExec(t, db, `UPDATE r_inc SET v = v - 2 WHERE id = 1`)
+	if got := w7DomainQueryInt(t, db, `SELECT v FROM r_inc WHERE id = 1`); got != 1 {
+		t.Fatalf("after v - 2: got %d, want 1", got)
+	}
+	_, err := db.Exec(`UPDATE r_inc SET v = v - 2 WHERE id = 1`)
+	w7DomainWantSQLState(t, err, "23514", "r_pos_check")
+	if got := w7DomainQueryInt(t, db, `SELECT v FROM r_inc WHERE id = 1`); got != 1 {
+		t.Fatalf("after failed v - 2: got %d, want 1", got)
+	}
+	w7DomainMustExec(t, db, `UPDATE r_inc SET v = '5' WHERE id = 1`)
+	if got := w7DomainQueryInt(t, db, `SELECT v FROM r_inc WHERE id = 1`); got != 5 {
+		t.Fatalf("after coerced UPDATE '5': got %d, want 5", got)
+	}
+
+	// 4. Built-in DATE / JSONB domain base type normalization.
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_date AS DATE NOT NULL`)
+	if got := w7DomainQueryString(t, db, `SELECT CAST('2025-01-15'::r_date AS TEXT)`); !strings.HasPrefix(got, "2025-01-15") {
+		t.Fatalf("r_date cast = %q, want 2025-01-15*", got)
+	}
+
+	// 5. search_path resolution for CREATE DOMAIN, ALTER TYPE, DROP DOMAIN.
+	w7DomainMustExec(t, db, `CREATE SCHEMA s_dom`)
+	w7DomainMustExec(t, db, `SET search_path TO s_dom`)
+	w7DomainMustExec(t, db, `CREATE TYPE sp_enum AS ENUM ('a')`)
+	w7DomainMustExec(t, db, `ALTER TYPE sp_enum ADD VALUE 'b'`)
+	w7DomainMustExec(t, db, `CREATE DOMAIN sp_dom AS sp_enum NOT NULL`)
+	if got := w7DomainQueryString(t, db, `SELECT 'b'::s_dom.sp_dom`); got != "b" {
+		t.Fatalf("s_dom.sp_dom cast = %q, want b", got)
+	}
+	w7DomainMustExec(t, db, `DROP DOMAIN sp_dom`)
+	w7DomainMustExec(t, db, `SET search_path TO public`)
+
+	// 6. Explicit column NOT NULL with domain DEFAULT allows omitting column in INSERT.
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_def_tag AS TEXT DEFAULT 'anon' NOT NULL`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_nn_def (id INT PRIMARY KEY, tag r_def_tag NOT NULL)`)
+	w7DomainMustExec(t, db, `INSERT INTO r_nn_def (id) VALUES (1)`)
+	if got := w7DomainQueryString(t, db, `SELECT tag FROM r_nn_def WHERE id = 1`); got != "anon" {
+		t.Fatalf("omitted NOT NULL column with domain default = %q, want anon", got)
+	}
+}

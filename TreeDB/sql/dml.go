@@ -332,6 +332,9 @@ func execUpdateCore(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return 0, stats, err
 	} else if ok {
+		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
+			return 0, stats, err
+		}
 		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
 		stats.add(st)
 		return affected, stats, err
@@ -344,6 +347,9 @@ func execUpdateCore(
 	}
 	if len(ids) == 0 {
 		return 0, stats, nil
+	}
+	if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
+		return 0, stats, err
 	}
 
 	var totalAffected int64
@@ -663,15 +669,17 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			}
 			op.Val = v
 		}
-		if rowCol != nil {
-			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
-				return nil, err
-			}
-		}
 		ops = append(ops, op)
 	}
 	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, ops); err != nil {
 		return nil, err
+	}
+	for _, op := range ops {
+		if op.Kind == updateOpSet && op.RowCol != nil {
+			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return ops, nil
 }
@@ -2906,15 +2914,14 @@ func prepareInsertRowSchema(
 		insertToSchema[ci] = si
 		provided[si] = true
 	}
-	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable && !sc.AutoIncrement {
-			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
-		}
-	}
-
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
+	}
+	for si, sc := range schema.Columns {
+		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && !hasEffectiveDomainDefault(enumCols, sc.Name) {
+			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
+		}
 	}
 
 	ids := make([][]byte, len(stmt.Rows))
@@ -2926,7 +2933,7 @@ func prepareInsertRowSchema(
 		}
 		for ci := len(row); ci < len(cols); ci++ {
 			si := insertToSchema[ci]
-			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement {
+			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
 				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
 			}
 		}
