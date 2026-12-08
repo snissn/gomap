@@ -362,6 +362,8 @@ func TestNearPass_GCDLCMAndQuoteFuncs(t *testing.T) {
 		{`SELECT quote_literal('\x00'::bytea)`, `E'\\x00'`},
 		{`SELECT quote_nullable('\xde00'::bytea)`, `E'\\xde00'`},
 		{`SELECT quote_literal('{"a":1}'::jsonb)`, `'{"a":1}'`},
+		{`SELECT quote_literal(JSON_EXTRACT('[{"a":1}]', '$'))`, `'[{"a":1}]'`},
+		{`SELECT quote_nullable(JSON_EXTRACT('[{"a":2}]', '$'))`, `'[{"a":2}]'`},
 		{`SELECT quote_nullable(NULL)`, `NULL`},
 		{`SELECT quote_nullable('hi')`, `'hi'`},
 		{`SELECT quote_ident('mytab')`, `mytab`},

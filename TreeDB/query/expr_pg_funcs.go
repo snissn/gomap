@@ -5800,6 +5800,23 @@ func (ce *CompiledExpr) evalLCM(tuple []Value, meta RowMeta, arena *ByteArena, s
 	return Int64Value(int64(lo)), nil
 }
 
+func pgValueContainsObject(v Value, depth int) bool {
+	if depth > maxArrayLiteralDepth {
+		return false
+	}
+	if v.Kind == KindObject {
+		return true
+	}
+	if v.Kind == KindArray {
+		for i := range v.Elems {
+			if pgValueContainsObject(v.Elems[i], depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics, nullable bool) (Value, error) {
 	if len(ce.args) != 1 {
 		if nullable {
@@ -5818,14 +5835,14 @@ func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *Byt
 		return NullValue(), nil
 	}
 	var raw string
-	switch v.Kind {
-	case KindBytes:
+	switch {
+	case v.Kind == KindBytes:
 		// Hex-encoded bytea (`\x` + 2*len) wrapped as `E'\\x...'` has exact length 2*len + 6.
 		if len(v.Bytes) > (maxScalarStringBytes-6)/2 {
 			return Value{}, fmt.Errorf("quoted string exceeds maximum size (%d bytes)", maxScalarStringBytes)
 		}
 		raw = `\x` + hex.EncodeToString(v.Bytes)
-	case KindObject:
+	case v.Kind == KindObject || (v.Kind == KindArray && pgValueContainsObject(v, 0)):
 		jb, err := json.Marshal(ValueToAny(v))
 		if err != nil {
 			return Value{}, err
