@@ -149,6 +149,10 @@ func execInsertLocked(ctx context.Context, mgr *collections.CollectionManager, s
 		return execInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
 
+	if affected, handled, err := tryExecBulkVectorInsert(ctx, mgr, col, meta, format, effectiveStmt, params, idColIdx, docColIdx); handled {
+		return affected, err
+	}
+
 	ids, docs, err := prepareInsertDocsWithMgr(ctx, mgr, effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
