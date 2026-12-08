@@ -108,7 +108,7 @@ func TestDateTruncScalar(t *testing.T) {
 		}
 		_, err := evalTestExpr(t, query.Call("DATE_TRUNC", query.Field("unit"), query.Field("ts")), slots, []query.Value{
 			query.StringValue("2013-07-14 12:34:56"),
-			query.StringValue("decade"),
+			query.StringValue("bogus_unit"),
 		})
 		if err == nil {
 			t.Fatalf("expected error for unknown dynamic unit")
@@ -169,7 +169,7 @@ func TestExtractScalar(t *testing.T) {
 				t.Fatalf("expected NULL, got (%v, %v)", got, err)
 			}
 		}
-		if _, err := query.CompileExpr(query.Call("EXTRACT", query.Lit(query.StringValue("century")), query.Field("ts")), func(string) int { return 0 }, nil); !errors.Is(err, query.ErrUnsupportedPlan) {
+		if _, err := query.CompileExpr(query.Call("EXTRACT", query.Lit(query.StringValue("bogus_field")), query.Field("ts")), func(string) int { return 0 }, nil); !errors.Is(err, query.ErrUnsupportedPlan) {
 			t.Fatalf("expected ErrUnsupportedPlan for unsupported field, got %v", err)
 		}
 		if _, err := evalTestExpr(t, query.Call("EXTRACT", query.Field("field"), query.Field("ts")), slots, []query.Value{

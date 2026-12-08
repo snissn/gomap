@@ -3,6 +3,7 @@ package sql_test
 import (
 	"database/sql"
 	"fmt"
+	"strconv"
 	"testing"
 
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
@@ -16,6 +17,9 @@ func pgScalarsW6QueryOne(t *testing.T, db *sql.DB, q string) (string, bool) {
 	}
 	if raw == nil {
 		return "", true
+	}
+	if f, ok := raw.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64), false
 	}
 	return fmt.Sprint(raw), false
 }
