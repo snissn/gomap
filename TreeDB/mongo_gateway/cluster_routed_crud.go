@@ -648,38 +648,28 @@ func (s *Server) clusterRoutedInsertResponse(ctx context.Context, provider Clust
 		return errDoc, err
 	}
 
-	pending := make([]ClusterTxnWrite, 0, len(docs))
-	seenIDs := make(map[string]struct{}, len(docs))
-	var writeErrors []mongoWriteError
-
+	type preparedRoutedInsert struct {
+		id      []byte
+		payload []byte
+	}
+	prepared := make([]preparedRoutedInsert, len(docs))
 	for i, doc := range docs {
 		id, payload, err := prepareInsertDocument(doc, collections.DocumentFormatBSON)
 		if err != nil {
-			if ordered {
-				if len(pending) > 0 {
-					res := commitRoutedCRUDWrites(ctx, provider, groupID, term, pending)
-					if res.err != nil {
-						return mapRoutedCRUDCommitError(res)
-					}
-				}
-				writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
-				return marshalInsertResponseWithWriteErrors(int32(len(pending)), writeErrors)
-			}
-			writeErrors = append(writeErrors, mongoWriteError{index: i, err: err})
-			continue
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
+		prepared[i] = preparedRoutedInsert{id: id, payload: payload}
+	}
 
-		idKey := string(id)
-		_, dupInBatch := seenIDs[idKey]
-		exists := dupInBatch
-		if !exists {
-			_, found, getErr := provider.GetShardDocument(ctx, groupID, colName, id)
-			if getErr != nil {
-				return mongoClusterMutationCommandError(getErr)
-			}
-			exists = found
+	var inserted int32
+	var writeErrors []mongoWriteError
+
+	for i, prep := range prepared {
+		_, found, getErr := provider.GetShardDocument(ctx, groupID, colName, prep.id)
+		if getErr != nil {
+			return mongoClusterMutationCommandError(getErr)
 		}
-		if exists {
+		if found {
 			dupErr := fmt.Errorf("%w: E11000 duplicate key error collection: %s", collections.ErrDocumentExists, colName)
 			writeErrors = append(writeErrors, mongoWriteError{index: i, err: dupErr})
 			if ordered {
@@ -688,29 +678,29 @@ func (s *Server) clusterRoutedInsertResponse(ctx context.Context, provider Clust
 			continue
 		}
 
-		seenIDs[idKey] = struct{}{}
-		pending = append(pending, ClusterTxnWrite{
+		res := commitRoutedCRUDWrites(ctx, provider, groupID, term, []ClusterTxnWrite{{
 			Collection:           colName,
-			DocumentID:           id,
-			Document:             payload,
+			DocumentID:           prep.id,
+			Document:             prep.payload,
 			Op:                   ClusterTxnWriteInsert,
 			HasExpectedPrev:      true,
 			ExpectedPrevFound:    false,
 			ExpectedPrevDocument: nil,
-		})
-	}
-
-	if len(pending) > 0 {
-		res := commitRoutedCRUDWrites(ctx, provider, groupID, term, pending)
+		}})
 		if res.err != nil {
-			if collections.IsDuplicateKeyError(res.err) && len(docs) == 1 {
-				return marshalInsertResponseWithWriteErrors(0, []mongoWriteError{{index: 0, err: res.err}})
+			if collections.IsDuplicateKeyError(res.err) {
+				writeErrors = append(writeErrors, mongoWriteError{index: i, err: res.err})
+				if ordered {
+					break
+				}
+				continue
 			}
 			return mapRoutedCRUDCommitError(res)
 		}
+		inserted++
 	}
 
-	return marshalInsertResponseWithWriteErrors(int32(len(pending)), writeErrors)
+	return marshalInsertResponseWithWriteErrors(inserted, writeErrors)
 }
 
 func (s *Server) clusterRoutedUpdateResponse(ctx context.Context, provider ClusterMultiShardTxnProvider, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
