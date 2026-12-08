@@ -514,7 +514,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					}
 				}
 			}
-			if !joinIsCTEOrView && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.ctes) {
+			selIsPart, pErr := selectInvolvesPartitionedParent(ec.mgr, stmt)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if !joinIsCTEOrView && !selIsPart && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.ctes) {
 				col, err := ec.mgr.OpenCollection(stmt.From.Name)
 				if err == nil {
 					meta := col.Meta()
@@ -564,7 +568,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 		src = subTbl.cloneWithAlias(stmt.From.Alias, "")
 	} else {
-		src, err = ec.loadTableSource(stmt.From.Name, stmt.From.Alias)
+		var pruneWhere Expr
+		if stmt.Join == nil && len(stmt.ExtraJoins) == 0 {
+			pruneWhere = stmt.Where
+		}
+		src, err = ec.loadTableSourceWithWhere(stmt.From.Name, stmt.From.Alias, pruneWhere)
 		if err != nil {
 			return nil, err
 		}
@@ -1400,6 +1408,10 @@ func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases
 }
 
 func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error) {
+	return ec.loadTableSourceWithWhere(name, alias, nil)
+}
+
+func (ec *extendedExecCtx) loadTableSourceWithWhere(name, alias string, where Expr) (*memTable, error) {
 	// 1. Check active CTEs first (standard SQL shadowing).
 	if cteTbl, ok := ec.ctes[name]; ok {
 		return cteTbl.cloneWithAlias(alias, name), nil
@@ -1408,6 +1420,11 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	// 2. Check real collections.
 	col, err := ec.mgr.OpenCollection(name)
 	if err == nil {
+		if partMeta, isPart, pErr := lookupPartitionedParent(ec.mgr, name); pErr != nil {
+			return nil, pErr
+		} else if isPart {
+			return ec.loadPartitionedTableSource(col, partMeta, name, alias, where)
+		}
 		if ec.loadTable != nil {
 			return ec.loadTable(ec.ctx, col, name, alias, ec.budget)
 		}

@@ -55,6 +55,7 @@ const (
 	TokLShift        // <<
 	TokRShift        // >>
 	TokCaret         // ^
+	TokAtAt          // @@
 
 	// Keywords
 	TokSelect
@@ -433,6 +434,12 @@ func (l *Lexer) Next() Token {
 			return Token{Kind: TokRShift, Raw: s[start:l.pos], Pos: start}
 		}
 		return Token{Kind: TokGt, Raw: s[start:l.pos], Pos: start}
+	case '@':
+		if l.pos < n && s[l.pos] == '@' {
+			l.pos++
+			return Token{Kind: TokAtAt, Raw: s[start:l.pos], Pos: start}
+		}
+		return Token{Kind: TokError, Raw: "unexpected character '@'", Pos: start}
 	default:
 		return Token{Kind: TokError, Raw: fmt.Sprintf("unexpected character %q", c), Pos: start}
 	}

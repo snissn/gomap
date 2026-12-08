@@ -167,6 +167,10 @@ func MapError(err error) *PGError {
 	if errors.As(err, &stateErr) {
 		return &PGError{Code: stateErr.Code, Message: stateErr.Message}
 	}
+	var stater interface{ SQLState() string }
+	if errors.As(err, &stater) {
+		return &PGError{Code: stater.SQLState(), Message: err.Error()}
+	}
 	if errors.Is(err, context.Canceled) {
 		return &PGError{Code: SQLStateQueryCanceled, Message: "canceling statement due to user request"}
 	}

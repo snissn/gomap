@@ -290,7 +290,8 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 			colType: collections.ColumnStoreValueBool,
 		}, nil
 	case "TEXT", "STRING", "VARCHAR", "CHAR", "NAME", "DATE", "TIMESTAMP", "TIMESTAMPTZ",
-		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH":
+		"INTERVAL", "INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH",
+		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return mappedSQLColumnType{
 			rowType: collections.RowColString,
 			colType: collections.ColumnStoreValueString,
@@ -3158,7 +3159,8 @@ func inferCTASExprType(
 		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
 			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
 			query.OpAnd, query.OpOr,
-			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch,
+			query.OpTextSearchMatch:
 			return "BOOL"
 		case query.OpDiv, query.OpPow:
 			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
@@ -5352,6 +5354,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if isPartitionAlterStmt(stmt) {
+		return execAlterTablePartition(ctx, mgr, stmt)
 	}
 	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
 		return err

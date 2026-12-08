@@ -2453,7 +2453,8 @@ func (p *parser) parseGenericOp() (Expr, error) {
 	for p.cur.Kind == TokAmp || p.cur.Kind == TokPipe || p.cur.Kind == TokHash ||
 		p.cur.Kind == TokLShift || p.cur.Kind == TokRShift || p.cur.Kind == TokConcat ||
 		p.cur.Kind == TokTilde || p.cur.Kind == TokTildeStar ||
-		p.cur.Kind == TokBangTilde || p.cur.Kind == TokBangTildeStar {
+		p.cur.Kind == TokBangTilde || p.cur.Kind == TokBangTildeStar ||
+		p.cur.Kind == TokAtAt {
 		var op query.BinaryOp
 		switch p.cur.Kind {
 		case TokAmp:
@@ -2476,6 +2477,8 @@ func (p *parser) parseGenericOp() (Expr, error) {
 			op = query.OpRegexNotMatch
 		case TokBangTildeStar:
 			op = query.OpRegexNotIMatch
+		case TokAtAt:
+			op = query.OpTextSearchMatch
 		}
 		p.advance()
 		right, err := p.parseAdditive()
@@ -3271,7 +3274,8 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
 		"JSON", "JSONB", "JSONPATH", "UUID", "BYTEA", "OID",
-		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
+		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC",
+		"TSVECTOR", "TSQUERY", "REGCONFIG":
 		return true
 	default:
 		return false
@@ -3892,9 +3896,24 @@ func (p *parser) parseAlter() (Stmt, error) {
 		return nil, fmt.Errorf("%w: DDL statement ALTER %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	p.advance() // consume TABLE
+	ifExists := false
+	if p.isIdentWord("IF") {
+		p.advance()
+		if p.cur.Kind != TokExists {
+			return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		ifExists = true
+	}
 	tbl, err := p.parseTableName()
 	if err != nil {
 		return nil, err
+	}
+	if p.isIdentWord("ATTACH") || p.isIdentWord("DETACH") {
+		return p.parseAlterTablePartition(tbl, ifExists)
+	}
+	if ifExists {
+		return nil, fmt.Errorf("%w: ALTER TABLE IF EXISTS is only supported for ATTACH/DETACH PARTITION", ErrUnsupportedSQL)
 	}
 	if p.cur.Kind == TokDrop || p.cur.Kind == TokAlter {
 		return p.parseAlterTableActions(tbl)

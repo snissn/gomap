@@ -72,6 +72,7 @@ const (
 	OpRegexIMatch
 	OpRegexNotMatch
 	OpRegexNotIMatch
+	OpTextSearchMatch
 )
 
 // String returns the operator symbol.
@@ -129,6 +130,8 @@ func (op BinaryOp) String() string {
 		return "!~"
 	case OpRegexNotIMatch:
 		return "!~*"
+	case OpTextSearchMatch:
+		return "@@"
 	default:
 		return fmt.Sprintf("op(%d)", op)
 	}
@@ -329,6 +332,11 @@ const (
 	fnPgSizeBytes
 	fnArrayFill
 	fnRegexpSubstr
+	fnToTSVector
+	fnToTSQuery
+	fnPlainToTSQuery
+	fnPhraseToTSQuery
+	fnWebsearchToTSQuery
 	fnFromUnixTimestamp64Micro
 	fnToUnixTimestamp
 	fnToHour
@@ -612,6 +620,16 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnArrayFill, true
 	case "REGEXP_SUBSTR":
 		return fnRegexpSubstr, true
+	case "TO_TSVECTOR":
+		return fnToTSVector, true
+	case "TO_TSQUERY":
+		return fnToTSQuery, true
+	case "PLAINTO_TSQUERY":
+		return fnPlainToTSQuery, true
+	case "PHRASETO_TSQUERY":
+		return fnPhraseToTSQuery, true
+	case "WEBSEARCH_TO_TSQUERY":
+		return fnWebsearchToTSQuery, true
 	case "FROMUNIXTIMESTAMP64MICRO", "FROM_UNIX_TIMESTAMP64_MICRO":
 		return fnFromUnixTimestamp64Micro, true
 	case "TOUNIXTIMESTAMP", "TO_UNIX_TIMESTAMP":
@@ -1799,6 +1817,9 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			matched = !matched
 		}
 		return BoolValue(matched), nil
+
+	case OpTextSearchMatch:
+		return evalTextSearchMatch(lv, rv, arena)
 	}
 	return NullValue(), nil
 }
@@ -2746,6 +2767,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnSQLJSONExists, fnSQLJSONValue, fnSQLJSONQuery:
 		return ce.evalSQLJSONFunc(tuple, meta, arena, semantics, ce.fn)
+
+	case fnToTSVector, fnToTSQuery, fnPlainToTSQuery, fnPhraseToTSQuery, fnWebsearchToTSQuery:
+		return ce.evalPGFTSFunc(tuple, meta, arena, semantics)
 
 	case fnFromUnixTimestamp64Micro:
 		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
@@ -4359,6 +4383,12 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		return evalIntervalCastValue(v, arena)
 	case "JSONPATH":
 		return evalJSONPathCastValue(v, arena)
+	case "TSVECTOR":
+		return evalTSVectorCastValue(v, arena)
+	case "TSQUERY":
+		return evalTSQueryCastValue(v, arena)
+	case "REGCONFIG":
+		return evalRegConfigCastValue(v, arena)
 	case "BOOL", "BOOLEAN":
 		switch v.Kind {
 		case KindBool:

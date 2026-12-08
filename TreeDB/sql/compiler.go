@@ -1767,7 +1767,7 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TIMETZ", nil
-	case "INET", "CIDR", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH":
+	case "INET", "CIDR", "MONEY", "REGCLASS", "REGTYPE", "REGPROC", "JSONPATH", "TSVECTOR", "TSQUERY", "REGCONFIG":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
@@ -1858,6 +1858,13 @@ func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.E
 		}
 		if isFixedCharCastExpr(rightAST) {
 			r = trimTrailingSpacesExpr(r)
+		}
+	} else if op == query.OpTextSearchMatch {
+		if isExplicitTextFTSOperand(leftAST) {
+			l = query.Call("TO_TSVECTOR", l)
+		}
+		if isExplicitTextFTSOperand(rightAST) {
+			r = query.Call("PLAINTO_TSQUERY", r)
 		}
 	}
 	return query.Bin(op, l, r)
@@ -2677,5 +2684,87 @@ func (c *selectCompiler) collectReferencedInputCols(e Expr, out map[string]bool)
 			c.collectReferencedInputCols(w.Result, out)
 		}
 		c.collectReferencedInputCols(n.Else, out)
+	}
+}
+
+func ftsCastBaseType(raw string) string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if lp := strings.IndexByte(upper, '('); lp >= 0 {
+		if rp := strings.IndexByte(upper[lp+1:], ')'); rp >= 0 {
+			upper = strings.TrimSpace(upper[:lp] + upper[lp+1+rp+1:])
+		}
+	}
+	return upper
+}
+
+func isExplicitFTSExpr(e Expr) bool {
+	switch n := e.(type) {
+	case *CastExpr:
+		base := ftsCastBaseType(n.TargetType)
+		return base == "TSVECTOR" || base == "TSQUERY"
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY":
+			return true
+		}
+	}
+	return false
+}
+
+// isExplicitTextFTSOperand reports whether e is an explicitly text-typed SQL
+// expression (e.g. ::text/::varchar cast or non-FTS string function) that must
+// be coerced via to_tsvector/plainto_tsquery on @@ regardless of its content.
+func isExplicitTextFTSOperand(e Expr) bool {
+	switch n := e.(type) {
+	case *CastExpr:
+		switch ftsCastBaseType(n.TargetType) {
+		case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER", "BPCHAR", "NAME":
+			return true
+		}
+		return false
+	case *FuncExpr:
+		switch strings.ToUpper(n.Name) {
+		case "TO_TSVECTOR", "TO_TSQUERY", "PLAINTO_TSQUERY", "PHRASETO_TSQUERY", "WEBSEARCH_TO_TSQUERY":
+			return false
+		case "COALESCE", "NULLIF":
+			hasText := false
+			for _, a := range n.Args {
+				if isExplicitFTSExpr(a) {
+					return false
+				}
+				if isExplicitTextFTSOperand(a) {
+					hasText = true
+				}
+			}
+			return hasText
+		default:
+			return true
+		}
+	case *BinaryExpr:
+		if n.Op == query.OpConcat {
+			return !isExplicitFTSExpr(n.Left) && !isExplicitFTSExpr(n.Right)
+		}
+		return false
+	case *CaseExpr:
+		hasText := false
+		for _, w := range n.Whens {
+			if isExplicitFTSExpr(w.Result) {
+				return false
+			}
+			if isExplicitTextFTSOperand(w.Result) {
+				hasText = true
+			}
+		}
+		if n.Else != nil {
+			if isExplicitFTSExpr(n.Else) {
+				return false
+			}
+			if isExplicitTextFTSOperand(n.Else) {
+				hasText = true
+			}
+		}
+		return hasText
+	default:
+		return false
 	}
 }
