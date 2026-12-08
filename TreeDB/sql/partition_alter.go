@@ -423,7 +423,7 @@ func validateAttachChildSchema(parentName string, parentMeta collections.Collect
 	parentCols := parentMeta.Options.RowSchema.Columns
 	childCols := childMeta.Options.RowSchema.Columns
 
-	childByName := make(map[string]collections.RowColDef, len(childCols))
+	childByName := make(map[string]collections.RowColumnDef, len(childCols))
 	for _, c := range childCols {
 		childByName[c.Name] = c
 	}
