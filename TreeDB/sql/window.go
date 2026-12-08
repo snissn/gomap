@@ -1360,6 +1360,41 @@ func evalRangeFrameBound(
 			return nonNullStart + idx, nil
 		}
 
+		// Preserve exact integer precision when combining integer/float RANGE keys
+		// and offsets (e.g. int64 > 2^53 with float64 0.0 or fractional offsets).
+		if curRat, okCur := numValueToBigRat(curVal); okCur {
+			if ovRat, okOv := numValueToBigRat(ov); okOv && (curVal.Kind == query.KindFloat64 || ov.Kind == query.KindFloat64) {
+				targetRat := new(big.Rat)
+				if add {
+					targetRat.Add(curRat, ovRat)
+				} else {
+					targetRat.Sub(curRat, ovRat)
+				}
+				span := nonNullEnd - nonNullStart
+				idx := sort.Search(span, func(j int) bool {
+					kv := orderKeys[part[nonNullStart+j]][0]
+					var c int
+					if kRat, ok := numValueToBigRat(kv); ok {
+						c = kRat.Cmp(targetRat)
+					} else if kv.Kind == query.KindFloat64 {
+						if math.IsInf(kv.F64, 1) || math.IsNaN(kv.F64) {
+							c = 1
+						} else if math.IsInf(kv.F64, -1) {
+							c = -1
+						}
+					}
+					if desc {
+						c = -c
+					}
+					if isEnd {
+						return c > 0
+					}
+					return c >= 0
+				})
+				return nonNullStart + idx, nil
+			}
+		}
+
 		targetVal, infDir, err := addSubRangeOffset(curVal, ov, add, iv)
 		if err != nil {
 			return 0, err
@@ -1395,6 +1430,22 @@ func evalRangeFrameBound(
 		return nonNullStart + idx, nil
 	default:
 		return 0, fmt.Errorf("%w: unsupported window frame bound", ErrUnsupportedSQL)
+	}
+}
+
+func numValueToBigRat(v query.Value) (*big.Rat, bool) {
+	switch v.Kind {
+	case query.KindInt64:
+		return new(big.Rat).SetInt64(v.I64), true
+	case query.KindUint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(v.U64)), true
+	case query.KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			return nil, false
+		}
+		return new(big.Rat).SetFloat64(v.F64), true
+	default:
+		return nil, false
 	}
 }
 

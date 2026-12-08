@@ -396,6 +396,43 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 			t.Fatalf("mixed row %d: got %d, want %d", i, gotMix[i], wantMix[i])
 		}
 	}
+
+	// Exact int64 precision (> 2^53) with float64 RANGE offset (0.0 and fractional).
+	winFrameExec(t, db, `CREATE TABLE wf_big_int (id INT PRIMARY KEY, k BIGINT)`)
+	winFrameExec(t, db, `INSERT INTO wf_big_int (id, k) VALUES (1, 9007199254740993), (2, 9007199254740994), (3, 9007199254740995)`)
+
+	bigIntRows, err := db.Query(`
+		SELECT
+			id,
+			COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 0.0 PRECEDING AND 0.0 FOLLOWING) AS eq_cnt,
+			COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 0.0 PRECEDING AND 1.5 FOLLOWING) AS frac_cnt
+		FROM wf_big_int
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query big int float range: %v", err)
+	}
+	defer func() { _ = bigIntRows.Close() }()
+	type bigIntRes struct {
+		id, eqCnt, fracCnt int64
+	}
+	wantBigInt := []bigIntRes{{1, 1, 2}, {2, 1, 2}, {3, 1, 1}}
+	var gotBigInt []bigIntRes
+	for bigIntRows.Next() {
+		var r bigIntRes
+		if err := bigIntRows.Scan(&r.id, &r.eqCnt, &r.fracCnt); err != nil {
+			t.Fatalf("scan big int: %v", err)
+		}
+		gotBigInt = append(gotBigInt, r)
+	}
+	if len(gotBigInt) != len(wantBigInt) {
+		t.Fatalf("big int rows: got %+v, want %+v", gotBigInt, wantBigInt)
+	}
+	for i := range wantBigInt {
+		if gotBigInt[i] != wantBigInt[i] {
+			t.Fatalf("big int row %d: got %+v, want %+v", i, gotBigInt[i], wantBigInt[i])
+		}
+	}
 }
 
 func TestWindowFramesW6_GroupsMode(t *testing.T) {
