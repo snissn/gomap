@@ -507,6 +507,7 @@ func (c *Connector) StreamSelectParams(
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle
 	}
+	qopts.MaxMemoryBytes = effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
 	if effectiveAggMetaModeFromCtx(ctx) == aggMetaOff {
 		qopts.DisableAggregateMetadata = true
 	}
@@ -806,6 +807,7 @@ type sqlConn struct {
 	lastOnConflictInserted    int64
 	lastOnConflictUpdated     int64
 	aggMetaMode               aggregateMetadataMode
+	aggMetaModeSet            bool
 	sessionMaxMemBytes        int64
 
 	paramBuf        []ParamValue
@@ -971,6 +973,7 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.txSavedSearchPathSet = false
 	c.txHasLocalSearchPath = false
 	c.aggMetaMode = aggMetaAuto
+	c.aggMetaModeSet = false
 	c.sessionMaxMemBytes = 0
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
@@ -1338,10 +1341,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if pErr != nil {
 		return nil, pErr
 	}
-	qopts := c.effectiveQueryOpts()
-	if c.effectiveAggMetaMode(ctx) == aggMetaOff {
-		qopts.DisableAggregateMetadata = true
-	}
+	qopts := c.effectiveQueryOptsWithCtx(ctx)
 	if sel.HasExtended || selIsPart || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, qopts)
 	}

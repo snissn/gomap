@@ -1008,4 +1008,64 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("expected ErrMemoryLimitExceeded on tx CTE SELECT, got %v", err)
 		}
 	})
+
+	// 11. Inherited WithSessionParamLookup("treedb.aggregate_metadata" = "off") is not shadowed by default sqlConn.
+	t.Run("InheritedSessionParamLookupAggregateMetadataOff", func(t *testing.T) {
+		fxMeta := qrdOpenBlueskyFixture(t, true, 1)
+		db := tdbsql.OpenDB(fxMeta.mgr)
+		defer func() { _ = db.Close() }()
+
+		inheritedCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+			if key == "treedb.aggregate_metadata" {
+				return "off", true
+			}
+			return "", false
+		})
+
+		var cur string
+		if err := db.QueryRowContext(inheritedCtx, `SELECT current_setting('treedb.aggregate_metadata')`).Scan(&cur); err != nil {
+			t.Fatalf("current_setting: %v", err)
+		}
+		if cur != "off" {
+			t.Fatalf("inherited current_setting('treedb.aggregate_metadata') = %q, want off", cur)
+		}
+
+		for _, q := range []string{
+			`EXPLAIN ANALYZE SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`,
+			`EXPLAIN ANALYZE SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC OFFSET 0`,
+		} {
+			var engine, route, idxs, preds, notes string
+			if err := db.QueryRowContext(inheritedCtx, q).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			tel, ok := tdbsql.ParseColumnarExplainTelemetry(notes)
+			if !ok || tel.AggregateMetadataMode != "off" || tel.RowsScanned <= 0 {
+				t.Fatalf("inherited aggregate_metadata=off not honored for %q: tel=%+v notes=%q", q, tel, notes)
+			}
+		}
+	})
+
+	// 12. StreamSelectParams honors inherited max_memory_bytes on generic fallback shapes (OFFSET 0).
+	t.Run("StreamSelectInheritedMaxMemoryFallback", func(t *testing.T) {
+		connector := tdbsql.NewConnector(fx.mgr)
+		defer func() { _ = connector.Close() }()
+
+		inheritedCtx := tdbsql.WithSessionParamLookup(ctx, func(key string) (string, bool) {
+			if key == "max_memory_bytes" {
+				return "1", true
+			}
+			return "", false
+		})
+		stmt, err := tdbsql.ParseUncached(`SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC OFFSET 0`)
+		if err != nil {
+			t.Fatalf("ParseUncached: %v", err)
+		}
+		_, handled, err := connector.StreamSelect(inheritedCtx, stmt.(*tdbsql.SelectStmt), nil, nil, func([]query.Value) error { return nil })
+		if !handled {
+			t.Fatalf("expected StreamSelect to handle OFFSET 0 fallback query")
+		}
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on inherited max_memory_bytes=1 StreamSelect fallback, got %v", err)
+		}
+	})
 }

@@ -220,15 +220,28 @@ func (c *sqlConn) effectiveQueryOpts() query.QueryOptions {
 	if c.sessionMaxMemBytes > 0 {
 		qopts.MaxMemoryBytes = c.sessionMaxMemBytes
 	}
-	if c.aggMetaMode == aggMetaOff {
+	if c.aggMetaModeSet && c.aggMetaMode == aggMetaOff {
+		qopts.DisableAggregateMetadata = true
+	}
+	return qopts
+}
+
+func (c *sqlConn) effectiveQueryOptsWithCtx(ctx context.Context) query.QueryOptions {
+	qopts := c.connector.cfg.queryOpts
+	if c.sessionMaxMemBytes > 0 {
+		qopts.MaxMemoryBytes = c.sessionMaxMemBytes
+	} else {
+		qopts.MaxMemoryBytes = effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
+	}
+	if c.effectiveAggMetaMode(ctx) == aggMetaOff {
 		qopts.DisableAggregateMetadata = true
 	}
 	return qopts
 }
 
 func (c *sqlConn) effectiveAggMetaMode(ctx context.Context) aggregateMetadataMode {
-	if c != nil && c.aggMetaMode == aggMetaOff {
-		return aggMetaOff
+	if c != nil && c.aggMetaModeSet {
+		return c.aggMetaMode
 	}
 	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
 		if raw, ok := lookup("treedb.aggregate_metadata"); ok {
@@ -275,9 +288,25 @@ func (c *sqlConn) withSessionSettings(ctx context.Context) context.Context {
 	return WithSessionParamLookup(ctx, func(key string) (string, bool) {
 		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "treedb.aggregate_metadata":
-			return c.aggMetaMode.String(), true
+			if c.aggMetaModeSet {
+				return c.aggMetaMode.String(), true
+			}
+			if prev != nil {
+				if v, ok := prev(key); ok {
+					return v, true
+				}
+			}
+			return aggMetaAuto.String(), true
 		case "max_memory_bytes", "treedb.max_memory_bytes":
-			mem := c.effectiveQueryOpts().MaxMemoryBytes
+			if c.sessionMaxMemBytes > 0 {
+				return strconv.FormatInt(c.sessionMaxMemBytes, 10), true
+			}
+			if prev != nil {
+				if v, ok := prev(key); ok {
+					return v, true
+				}
+			}
+			mem := c.connector.cfg.queryOpts.MaxMemoryBytes
 			if mem <= 0 {
 				mem = query.DefaultMaxMemoryBytes
 			}
@@ -479,14 +508,17 @@ func (c *sqlConn) execSessionSetting(cmd sqlSessionSettingCmd, args []driver.Nam
 	switch cmd.kind {
 	case sqlSessionSettingSetAggMeta:
 		c.aggMetaMode = cmd.aggMode
+		c.aggMetaModeSet = true
 	case sqlSessionSettingSetMaxMem:
 		c.sessionMaxMemBytes = cmd.memVal
 	case sqlSessionSettingResetAggMeta:
 		c.aggMetaMode = aggMetaAuto
+		c.aggMetaModeSet = false
 	case sqlSessionSettingResetMaxMem:
 		c.sessionMaxMemBytes = 0
 	case sqlSessionSettingResetAll:
 		c.aggMetaMode = aggMetaAuto
+		c.aggMetaModeSet = false
 		c.sessionMaxMemBytes = 0
 	}
 	return driver.RowsAffected(0), nil
