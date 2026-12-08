@@ -200,12 +200,12 @@ func TestW7ViewDMLReturningAndAliases(t *testing.T) {
 }
 
 func TestW7ViewDMLTransactionsAndRollback(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	w7ViewDMLExec(t, db, `CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT)`)
+	w7ViewDMLExec(t, db, `CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT) ENGINE = row`)
 	w7ViewDMLExec(t, db, `INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 200)`)
 	w7ViewDMLExec(t, db, `CREATE VIEW v_rich AS SELECT id AS aid, owner, balance FROM accounts WHERE balance >= 100`)
 
@@ -270,12 +270,12 @@ func TestW7ViewDMLTransactionsAndRollback(t *testing.T) {
 }
 
 func TestW7ViewDMLNestedViewsAndConstraints(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	mgr, cleanup := openNativeSQLTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	w7ViewDMLExec(t, db, `CREATE TABLE products (id INT PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN, price INT CHECK (price > 0))`)
+	w7ViewDMLExec(t, db, `CREATE TABLE products (id INT PRIMARY KEY, name TEXT NOT NULL, active BOOLEAN, price INT CHECK (price > 0)) ENGINE = row`)
 	w7ViewDMLExec(t, db, `INSERT INTO products VALUES (1, 'a', true, 10), (2, 'b', true, 50), (3, 'c', false, 60)`)
 	w7ViewDMLExec(t, db, `CREATE VIEW v1 AS SELECT id AS pid, name, price FROM products WHERE active = true`)
 	w7ViewDMLExec(t, db, `CREATE VIEW v2 AS SELECT pid AS id2, name AS n2, price FROM v1 WHERE price >= 20`)
