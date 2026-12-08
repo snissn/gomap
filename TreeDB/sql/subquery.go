@@ -1353,6 +1353,15 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	if !errors.Is(err, collections.ErrCollectionNotFound) {
 		return nil, err
 	}
+	if ec.loadTable != nil {
+		tbl, lErr := ec.loadTable(ec.ctx, nil, name, alias, ec.budget)
+		if lErr == nil {
+			return tbl, nil
+		}
+		if !errors.Is(lErr, collections.ErrCollectionNotFound) {
+			return nil, lErr
+		}
+	}
 
 	// 3. Check persisted SQL views in _treedb_sql_views.
 	viewSQL, found, vErr := lookupView(ec.ctx, ec.mgr, name)
