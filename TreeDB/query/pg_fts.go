@@ -84,9 +84,15 @@ type ftsToken struct {
 	pos  uint16
 }
 
-// tokenizeFTS splits text into lowercased alphanumeric tokens, tracking 1-based
-// positions (including stop words, matching PostgreSQL's position numbering).
 func tokenizeFTS(text string, cfg ftsConfig) []ftsToken {
+	toks, _ := tokenizeFTSDetailed(text, cfg, false)
+	return toks
+}
+
+// tokenizeFTSDetailed splits text into lowercased alphanumeric tokens, tracking
+// 1-based positions (including stop words, matching PostgreSQL's position
+// numbering) and returning both the retained tokens and the total token count.
+func tokenizeFTSDetailed(text string, cfg ftsConfig, keepStopWords bool) ([]ftsToken, int) {
 	var out []ftsToken
 	pos, start, inWord := 0, 0, false
 	emit := func(end int) {
@@ -100,7 +106,7 @@ func tokenizeFTS(text string, cfg ftsConfig) []ftsToken {
 			p = maxTSVectorPos
 		}
 		w := strings.ToLower(text[start:end])
-		if !isFTSStopWord(cfg, w) {
+		if keepStopWords || !isFTSStopWord(cfg, w) {
 			out = append(out, ftsToken{word: w, pos: uint16(p)})
 		}
 	}
@@ -114,7 +120,7 @@ func tokenizeFTS(text string, cfg ftsConfig) []ftsToken {
 		}
 	}
 	emit(len(text))
-	return out
+	return out, pos
 }
 
 // scanQuotedTSLexeme scans a single-quoted lexeme starting at src[i] == '\”.
@@ -175,6 +181,19 @@ func buildTSVector(text string, cfg ftsConfig) tsVector {
 	return normalizeTSVectorMap(byWord)
 }
 
+func tsWeightRank(w byte) uint8 {
+	switch w {
+	case 'A':
+		return 0
+	case 'B':
+		return 1
+	case 'C':
+		return 2
+	default:
+		return 3
+	}
+}
+
 func normalizeTSVectorMap(byWord map[string][]tsPos) tsVector {
 	if len(byWord) == 0 {
 		return tsVector{}
@@ -186,11 +205,11 @@ func normalizeTSVectorMap(byWord map[string][]tsPos) tsVector {
 				if ps[i].pos != ps[j].pos {
 					return ps[i].pos < ps[j].pos
 				}
-				return ps[i].weight < ps[j].weight
+				return tsWeightRank(ps[i].weight) < tsWeightRank(ps[j].weight)
 			})
 			dedup := ps[:0]
 			for _, p := range ps {
-				if len(dedup) == 0 || dedup[len(dedup)-1] != p {
+				if len(dedup) == 0 || dedup[len(dedup)-1].pos != p.pos {
 					dedup = append(dedup, p)
 				}
 			}
@@ -644,13 +663,43 @@ func normalizeTSQueryNode(n *tsQueryNode, cfg ftsConfig) (out *tsQueryNode, lead
 	}
 	switch n.kind {
 	case tsqWord:
-		w := strings.ToLower(n.word)
-		if isFTSStopWord(cfg, w) && !n.prefix {
-			return nil, 0, 0
+		toks, total := tokenizeFTSDetailed(n.word, cfg, n.prefix)
+		if len(toks) == 0 {
+			span := 0
+			if total > 1 {
+				span = total - 1
+				if span > maxTSVectorPos {
+					span = maxTSVectorPos
+				}
+			}
+			return nil, span, span
 		}
-		cp := *n
-		cp.word = w
-		return &cp, 0, 0
+		var root *tsQueryNode
+		var prevPos uint16
+		for i, tk := range toks {
+			leaf := &tsQueryNode{
+				kind:   tsqWord,
+				word:   tk.word,
+				prefix: n.prefix && i == len(toks)-1,
+				weight: n.weight,
+			}
+			if root == nil {
+				root = leaf
+			} else {
+				dist := int(tk.pos) - int(prevPos)
+				if dist < 1 {
+					dist = 1
+				}
+				root = &tsQueryNode{kind: tsqPhrase, dist: dist, left: root, right: leaf}
+			}
+			prevPos = tk.pos
+		}
+		lead := int(toks[0].pos) - 1
+		trail := total - int(toks[len(toks)-1].pos)
+		if trail < 0 {
+			trail = 0
+		}
+		return root, lead, trail
 	case tsqNot:
 		ch, lead, trail := normalizeTSQueryNode(n.left, cfg)
 		if ch != nil {

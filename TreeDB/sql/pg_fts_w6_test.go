@@ -66,6 +66,8 @@ func TestPGFTS_CastsAndColumnTypes(t *testing.T) {
 		{`'a:1,2 b:3'::tsvector`, `'a':1,2 'b':3`},
 		{`'b:3 a:2 a:1'::tsvector`, `'a':1,2 'b':3`},
 		{`'fat:1A,2B,3D cat:4'::tsvector`, `'cat':4 'fat':1A,2B,3`},
+		{`'cat:1A,1B'::tsvector`, `'cat':1A`},
+		{`'cat:1D,1A'::tsvector`, `'cat':1A`},
 		{`CAST('hello world' AS TSVECTOR)`, `'hello' 'world'`},
 		{`tsvector 'alpha:1 beta:2'`, `'alpha':1 'beta':2`},
 		{`''::tsvector`, ``},
@@ -149,6 +151,8 @@ func TestPGFTS_Constructors(t *testing.T) {
 		{`SELECT to_tsquery('english', 'fat <-> (the <-> and) <-> cat')`, `'fat' <3> 'cat'`},
 		{`SELECT to_tsquery('english', 'the:* & cat')`, `'the':* & 'cat'`},
 		{`SELECT to_tsquery('simple', 'the & cat')`, `'the' & 'cat'`},
+		{`SELECT to_tsquery('simple', 'foo,bar')`, `'foo' <-> 'bar'`},
+		{`SELECT to_tsquery('simple', '''hello world''')`, `'hello' <-> 'world'`},
 
 		// plainto_tsquery
 		{`SELECT plainto_tsquery('The Fat & Cats!')`, `'fat' & 'cats'`},
@@ -244,6 +248,10 @@ func TestPGFTS_MatchOperator(t *testing.T) {
 		{`SELECT to_tsvector('supernova star') @@ to_tsquery('supx:*')`, false},
 		{`SELECT 'cat:1A dog:2B'::tsvector @@ 'cat:A & dog:B'::tsquery`, true},
 		{`SELECT 'cat:1A dog:2B'::tsvector @@ 'cat:B'::tsquery`, false},
+		{`SELECT 'cat:1A,1B'::tsvector @@ 'cat:B'::tsquery`, false},
+		{`SELECT 'cat:1A,1B'::tsvector @@ 'cat:A'::tsquery`, true},
+		{`SELECT to_tsvector('simple', 'foo,bar') @@ to_tsquery('simple', 'foo,bar')`, true},
+		{`SELECT to_tsvector('simple', 'hello world') @@ to_tsquery('simple', '''hello world''')`, true},
 
 		// Empty tsquery never matches
 		{`SELECT to_tsvector('fat cat') @@ ''::tsquery`, false},
