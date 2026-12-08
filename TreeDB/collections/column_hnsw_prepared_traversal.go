@@ -264,7 +264,11 @@ func (p *columnHNSWPreparedQuantizedScorePlane) scoreOrdinals(ordinals []int, ds
 func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query []float32, opts columnHNSWPreparedTraversalOptions, scratch *columnVectorGraphNativeSearchScratch, scorePlane columnHNSWPreparedTraversalScorePlane) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	ctx := opts.Context
 	if ctx != nil {
-		if err := ctx.Err(); err != nil {
+		if ctx.Done() == nil {
+			// context.Background() / context.TODO() can never be cancelled;
+			// normalize to nil so the hot loop takes the zero-overhead fast path.
+			ctx = nil
+		} else if err := ctx.Err(); err != nil {
 			return nil, columnVectorGraphNativeSearchStats{}, err
 		}
 	}
@@ -463,6 +467,13 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 	selectedSeed := 0
 	rowCount64 := uint64(rowCount)
 	rowCountU32 := uint32(rowCount)
+	acornEnabled := hasDirectLayer0 &&
+		!admissionEnabled &&
+		scratch.hasAllowedOrdinals &&
+		len(scratch.allowedOrdinals) > 0 &&
+		len(scratch.tombstonedOrdinals) == 0 &&
+		len(scratch.tombstonedDocIDs) == 0 &&
+		rowCount64 <= math.MaxUint32
 	traversalSteps := 0
 	for {
 		if ctx != nil && traversalSteps&63 == 0 {
@@ -589,74 +600,101 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 			loopEdgeVisits += uint64(len(adjacency))
 		}
 		if rowIDScorePlane != nil {
-			scratch.scoreTileRowIDs = ensureColumnVectorGraphNativeUint32Scratch(scratch.scoreTileRowIDs, len(adjacency))
 			var tile []uint32
-			if ctx == nil && rowCount64 <= math.MaxUint32 {
-				tileBuf := scratch.scoreTileRowIDs[:len(adjacency)]
-				tileLen := 0
-				if useVisitBits {
-					for i, neighbor := range adjacency {
-						if neighbor >= rowCountU32 {
-							flushLayer0AdjacencyStats()
-							return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
-						}
-						wordIdx := neighbor >> 6
-						bit := uint64(1) << (neighbor & 63)
-						w := visitBits[wordIdx]
-						if w&bit != 0 {
-							continue
-						}
-						visitBits[wordIdx] = w | bit
-						tileBuf[tileLen] = neighbor
-						tileLen++
-					}
-				} else {
-					for i, neighbor := range adjacency {
-						if neighbor >= rowCountU32 {
-							flushLayer0AdjacencyStats()
-							return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
-						}
-						if visitMarks[neighbor] == visitEpoch {
-							continue
-						}
-						visitMarks[neighbor] = visitEpoch
-						tileBuf[tileLen] = neighbor
-						tileLen++
-					}
+			if acornEnabled {
+				var extraExp, extraElems uint64
+				var acornErr error
+				tile, extraExp, extraElems, acornErr = expandLayer0Acorn1Tile(
+					candidate.ordinal,
+					adjacency,
+					layer0Offsets,
+					layer0Neighbors,
+					scratch.allowedOrdinals,
+					rowCountU32,
+					useVisitBits,
+					visitBits,
+					visitMarks,
+					visitEpoch,
+					len(scratch.frontier) == 0 && len(scratch.top) < retainedCandidateLimit,
+					scratch,
+					countLoopEdges,
+					&loopEdgeVisits,
+				)
+				if acornErr != nil {
+					flushLayer0AdjacencyStats()
+					return nil, *stats, acornErr
 				}
-				tile = tileBuf[:tileLen]
+				layer0Expansions += extraExp
+				layer0AdjacencyElems += extraElems
 			} else {
-				tile = scratch.scoreTileRowIDs[:0]
-				for i, neighbor := range adjacency {
-					if ctx != nil && i&255 == 0 {
-						if err := ctx.Err(); err != nil {
-							flushLayer0AdjacencyStats()
-							return nil, *stats, err
-						}
-					}
-					if countLoopEdges && ctx != nil {
-						loopEdgeVisits++
-					}
-					if uint64(neighbor) >= rowCount64 {
-						flushLayer0AdjacencyStats()
-						return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
-					}
-					neighborOrdinal := int(neighbor)
+				scratch.scoreTileRowIDs = ensureColumnVectorGraphNativeUint32Scratch(scratch.scoreTileRowIDs, len(adjacency))
+				if ctx == nil && rowCount64 <= math.MaxUint32 {
+					tileBuf := scratch.scoreTileRowIDs[:len(adjacency)]
+					tileLen := 0
 					if useVisitBits {
-						wordIdx := neighbor >> 6
-						bit := uint64(1) << (neighbor & 63)
-						w := visitBits[wordIdx]
-						if w&bit != 0 {
-							continue
+						for i, neighbor := range adjacency {
+							if neighbor >= rowCountU32 {
+								flushLayer0AdjacencyStats()
+								return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+							}
+							wordIdx := neighbor >> 6
+							bit := uint64(1) << (neighbor & 63)
+							w := visitBits[wordIdx]
+							if w&bit != 0 {
+								continue
+							}
+							visitBits[wordIdx] = w | bit
+							tileBuf[tileLen] = neighbor
+							tileLen++
 						}
-						visitBits[wordIdx] = w | bit
 					} else {
-						if visitMarks[neighborOrdinal] == visitEpoch {
-							continue
+						for i, neighbor := range adjacency {
+							if neighbor >= rowCountU32 {
+								flushLayer0AdjacencyStats()
+								return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+							}
+							if visitMarks[neighbor] == visitEpoch {
+								continue
+							}
+							visitMarks[neighbor] = visitEpoch
+							tileBuf[tileLen] = neighbor
+							tileLen++
 						}
-						visitMarks[neighborOrdinal] = visitEpoch
 					}
-					tile = append(tile, neighbor)
+					tile = tileBuf[:tileLen]
+				} else {
+					tile = scratch.scoreTileRowIDs[:0]
+					for i, neighbor := range adjacency {
+						if ctx != nil && i&255 == 0 {
+							if err := ctx.Err(); err != nil {
+								flushLayer0AdjacencyStats()
+								return nil, *stats, err
+							}
+						}
+						if countLoopEdges && ctx != nil {
+							loopEdgeVisits++
+						}
+						if uint64(neighbor) >= rowCount64 {
+							flushLayer0AdjacencyStats()
+							return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+						}
+						neighborOrdinal := int(neighbor)
+						if useVisitBits {
+							wordIdx := neighbor >> 6
+							bit := uint64(1) << (neighbor & 63)
+							w := visitBits[wordIdx]
+							if w&bit != 0 {
+								continue
+							}
+							visitBits[wordIdx] = w | bit
+						} else {
+							if visitMarks[neighborOrdinal] == visitEpoch {
+								continue
+							}
+							visitMarks[neighborOrdinal] = visitEpoch
+						}
+						tile = append(tile, neighbor)
+					}
 				}
 			}
 			if len(tile) != 0 {
@@ -1146,4 +1184,132 @@ func columnHNSWSearchPackNextCandidateSeedBitsetWithContext(ctx context.Context,
 		}
 	}
 	return 0, false, nil
+}
+
+// expandLayer0Acorn1Tile performs predicate-aware 2-hop expansion (ACORN-1
+// style) on a direct layer-0 CSR slice during BitmapGatedHNSW traversal:
+//   - Unvisited allowed 1-hop neighbors are appended directly to tile.
+//   - Unvisited disallowed 1-hop neighbors are NOT scored; instead they are
+//     marked visited and their layer-0 adjacency lists are scanned for
+//     unvisited allowed 2-hop neighbors (prefetching 2 bridges ahead).
+//   - If no allowed 1-hop or 2-hop neighbors are found while the frontier is
+//     empty and scratch.top is under-filled, the disallowed 1-hop bridges are
+//     returned as a fallback so traversal never strands in a disallowed region.
+func expandLayer0Acorn1Tile(
+	candidateOrdinal int,
+	adjacency []uint32,
+	layer0Offsets []uint64,
+	layer0Neighbors []uint32,
+	allowBits []uint64,
+	rowCountU32 uint32,
+	useVisitBits bool,
+	visitBits []uint64,
+	visitMarks []uint16,
+	visitEpoch uint16,
+	frontierEmptyAndUnderfilled bool,
+	scratch *columnVectorGraphNativeSearchScratch,
+	countLoopEdges bool,
+	loopEdgeVisits *uint64,
+) ([]uint32, uint64, uint64, error) {
+	allowWords := uint32(len(allowBits))
+	tile := scratch.scoreTileRowIDs[:0]
+	var bridgeStack [64]uint32
+	bridges := bridgeStack[:0]
+
+	if useVisitBits {
+		for i, neighbor := range adjacency {
+			if neighbor >= rowCountU32 {
+				return nil, 0, 0, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidateOrdinal, i, neighbor, rowCountU32, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+			}
+			wordIdx := neighbor >> 6
+			bit := uint64(1) << (neighbor & 63)
+			w := visitBits[wordIdx]
+			if w&bit != 0 {
+				continue
+			}
+			visitBits[wordIdx] = w | bit
+			if wordIdx < allowWords && allowBits[wordIdx]&bit != 0 {
+				tile = append(tile, neighbor)
+			} else {
+				bridges = append(bridges, neighbor)
+			}
+		}
+	} else {
+		for i, neighbor := range adjacency {
+			if neighbor >= rowCountU32 {
+				return nil, 0, 0, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidateOrdinal, i, neighbor, rowCountU32, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+			}
+			if visitMarks[neighbor] == visitEpoch {
+				continue
+			}
+			visitMarks[neighbor] = visitEpoch
+			wordIdx := neighbor >> 6
+			if wordIdx < allowWords && allowBits[wordIdx]&(uint64(1)<<(neighbor&63)) != 0 {
+				tile = append(tile, neighbor)
+			} else {
+				bridges = append(bridges, neighbor)
+			}
+		}
+	}
+
+	var extraExpansions uint64
+	var extraAdjacencyElems uint64
+	numNeighbors := uint64(len(layer0Neighbors))
+	for bi, bridge := range bridges {
+		if bi+2 < len(bridges) {
+			nextStart := layer0Offsets[bridges[bi+2]]
+			if nextStart < numNeighbors {
+				vectorops.PrefetchT0(unsafe.Pointer(&layer0Neighbors[nextStart]))
+			}
+		}
+		bStart, bEnd := layer0Offsets[bridge], layer0Offsets[bridge+1]
+		if bEnd < bStart || bEnd > numNeighbors || bEnd > uint64(math.MaxInt) {
+			return nil, extraExpansions, extraAdjacencyElems, fmt.Errorf("collections: hnsw_search_pack_v1 adjacency ordinal=%d layer=0 bounds invalid", bridge)
+		}
+		bAdj := layer0Neighbors[bStart:bEnd]
+		extraExpansions++
+		extraAdjacencyElems += uint64(len(bAdj))
+		if countLoopEdges && loopEdgeVisits != nil {
+			*loopEdgeVisits += uint64(len(bAdj))
+		}
+		if useVisitBits {
+			for _, w := range bAdj {
+				wordIdx := w >> 6
+				bit := uint64(1) << (w & 63)
+				if wordIdx >= allowWords || allowBits[wordIdx]&bit == 0 {
+					continue
+				}
+				if w >= rowCountU32 {
+					return nil, extraExpansions, extraAdjacencyElems, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d 2-hop neighbor=%d outside row_count=%d: %w", bridge, w, rowCountU32, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+				}
+				vw := visitBits[wordIdx]
+				if vw&bit != 0 {
+					continue
+				}
+				visitBits[wordIdx] = vw | bit
+				tile = append(tile, w)
+			}
+		} else {
+			for _, w := range bAdj {
+				wordIdx := w >> 6
+				if wordIdx >= allowWords || allowBits[wordIdx]&(uint64(1)<<(w&63)) == 0 {
+					continue
+				}
+				if w >= rowCountU32 {
+					return nil, extraExpansions, extraAdjacencyElems, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d 2-hop neighbor=%d outside row_count=%d: %w", bridge, w, rowCountU32, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+				}
+				if visitMarks[w] == visitEpoch {
+					continue
+				}
+				visitMarks[w] = visitEpoch
+				tile = append(tile, w)
+			}
+		}
+	}
+
+	if len(tile) == 0 && frontierEmptyAndUnderfilled && len(bridges) > 0 {
+		tile = append(tile, bridges...)
+	}
+	scratch.scoreTileRowIDs = tile
+	return tile, extraExpansions, extraAdjacencyElems, nil
 }
