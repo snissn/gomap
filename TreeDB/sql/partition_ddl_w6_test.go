@@ -134,6 +134,12 @@ func TestPartitionDDLW6_MultiColRangeAndTypedLiterals(t *testing.T) {
 	_, err = db.Exec(`CREATE TABLE events_bad_to PARTITION OF events FOR VALUES FROM (2025, '2025-01-01') TO (2026)`)
 	partDDLWantSQLState(t, err, "42P17", "TO must specify exactly one value per partitioning column")
 
+	// Trailing datums after MINVALUE/MAXVALUE must not bypass empty-range checks.
+	_, err = db.Exec(`CREATE TABLE events_min_empty PARTITION OF events FOR VALUES FROM (MINVALUE, '2024-01-01') TO (MINVALUE, '2024-02-01')`)
+	partDDLWantSQLState(t, err, "42P17", "empty range bound")
+	_, err = db.Exec(`CREATE TABLE events_max_empty PARTITION OF events FOR VALUES FROM (MAXVALUE, '2024-01-01') TO (MAXVALUE, '2024-02-01')`)
+	partDDLWantSQLState(t, err, "42P17", "empty range bound")
+
 	pm := partDDLWantMeta(t, mgr, "events")
 	if len(pm.Children) != 2 {
 		t.Fatalf("expected 2 children, got %d", len(pm.Children))
@@ -174,6 +180,9 @@ func TestPartitionDDLW6_ListAndHashAndSubpartition(t *testing.T) {
 	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
 	if _, err := db.Exec(`CREATE TABLE items_typed_bad PARTITION OF items FOR VALUES IN (BOGUSTYPE '3')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("expected ErrUnsupportedSQL for unsupported typed literal prefix, got %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE items_cast_mod PARTITION OF items FOR VALUES IN ('abcdef'::varchar(3))`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for parameterized ::varchar(3) cast in partition bound, got %v", err)
 	}
 
 	// LIST overlap (value and NULL) and duplicate DEFAULT must fail.

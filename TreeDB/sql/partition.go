@@ -314,7 +314,7 @@ func (p *parser) parsePartitionBoundDatum(allowMinMax bool) (PartitionBoundDatum
 
 	for p.cur.Kind == TokDoubleColon {
 		p.advance()
-		castType, _, err := p.parseSQLColumnType()
+		castType, err := p.parseCastTypeName()
 		if err != nil {
 			return PartitionBoundDatum{}, err
 		}
@@ -761,6 +761,9 @@ func compareRangeTuples(a, b []PartitionBoundDatum, colTypes []collections.RowCo
 	for i := range colTypes {
 		if c := comparePartitionDatum(a[i], b[i], colTypes[i]); c != 0 {
 			return c
+		}
+		if a[i].Kind == PartitionBoundMinValue || a[i].Kind == PartitionBoundMaxValue {
+			return 0
 		}
 	}
 	return 0
