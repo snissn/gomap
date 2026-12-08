@@ -1232,6 +1232,11 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 	case opts.DisableExactFallback:
 		unsupportedFilterOption = "DisableExactFallback"
 	}
+	if unsupportedFilterOption == "DeclaredScalarFilter" && opts.FetchMultiplier == 0 && opts.ExactFilterMaxDocs == 0 && !opts.DisableExactFallback {
+		if resp, handled, err := c.trySearchVectorIndexRemoteDemandPaged(opts.Context, opts, nil); handled {
+			return resp, err
+		}
+	}
 	if unsupportedFilterOption != "" {
 		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index SearchVectorIndex does not support %s; use the supported typed ColumnGraph filtering route for declared scalar filters", ErrVectorIndexSearchUnavailable, unsupportedFilterOption)
 	}
