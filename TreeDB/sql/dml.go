@@ -332,6 +332,9 @@ func execUpdateCore(
 	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return 0, stats, err
 	} else if ok {
+		if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, [][]byte{pointID}, ops); err != nil {
+			return 0, stats, err
+		}
 		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
 		stats.add(st)
 		return affected, stats, err
@@ -344,6 +347,9 @@ func execUpdateCore(
 	}
 	if len(ids) == 0 {
 		return 0, stats, nil
+	}
+	if err := validateDomainIncOpsOnRows(ctx, mgr, col, stmt.Table, ids, ops); err != nil {
+		return 0, stats, err
 	}
 
 	var totalAffected int64
@@ -663,15 +669,17 @@ func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, para
 			}
 			op.Val = v
 		}
-		if rowCol != nil {
-			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
-				return nil, err
-			}
-		}
 		ops = append(ops, op)
 	}
 	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, ops); err != nil {
 		return nil, err
+	}
+	for _, op := range ops {
+		if op.Kind == updateOpSet && op.RowCol != nil {
+			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return ops, nil
 }
@@ -2440,14 +2448,25 @@ func prepareInsertDocsWithMgr(
 				return nil, nil, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
 			}
 			if len(enumCols) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.UseNumber()
 				var parsed map[string]any
-				if json.Unmarshal(raw, &parsed) == nil {
+				if dec.Decode(&parsed) == nil && parsed != nil {
+					modified := false
 					for colName, ut := range enumCols {
-						if val, present := parsed[colName]; present && val != nil {
-							s, ok := val.(string)
-							if !ok || !enumHasLabel(ut, s) {
-								return nil, nil, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, fmt.Sprintf("%v", val))
-							}
+						val, present := parsed[colName]
+						coerced, changed, err := coerceJSONDocUserTypeValue(ut, val, present, mgr)
+						if err != nil {
+							return nil, nil, err
+						}
+						if changed {
+							parsed[colName] = coerced
+							modified = true
+						}
+					}
+					if modified {
+						if enc, err := json.Marshal(parsed); err == nil {
+							raw = enc
 						}
 					}
 				}
@@ -2459,6 +2478,7 @@ func prepareInsertDocsWithMgr(
 			docs[ri] = encoded
 		} else {
 			docMap := make(map[string]any, len(stmt.Columns))
+			providedCols := make(map[string]bool, len(stmt.Columns))
 			for ci, colName := range stmt.Columns {
 				if ci == idColIdx {
 					continue
@@ -2466,6 +2486,11 @@ func prepareInsertDocsWithMgr(
 				if ci >= len(row) {
 					setNestedMap(docMap, colName, nil)
 					continue
+				}
+				if isDefaultKeywordExpr(row[ci]) {
+					if ut, isDom := enumCols[colName]; isDom && ut.Kind == UserTypeDomain {
+						continue
+					}
 				}
 				v, err := evalDMLExprWithMgr(row[ci], params, mgr)
 				if err != nil {
@@ -2477,6 +2502,19 @@ func prepareInsertDocsWithMgr(
 					}
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
+				providedCols[colName] = true
+			}
+			for colName, ut := range enumCols {
+				if ut.Kind != UserTypeDomain || providedCols[colName] {
+					continue
+				}
+				v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+				if err != nil {
+					return nil, nil, err
+				}
+				if !v.IsNullOrMissing() {
+					setNestedMap(docMap, colName, queryValueToGo(v))
+				}
 			}
 			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
 				docMap["_id"] = string(ids[ri])
@@ -2889,15 +2927,14 @@ func prepareInsertRowSchema(
 		insertToSchema[ci] = si
 		provided[si] = true
 	}
-	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable && !sc.AutoIncrement {
-			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
-		}
-	}
-
 	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
+	}
+	for si, sc := range schema.Columns {
+		if !provided[si] && !sc.Nullable && !sc.AutoIncrement && !hasEffectiveDomainDefault(enumCols, sc.Name) {
+			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
+		}
 	}
 
 	ids := make([][]byte, len(stmt.Rows))
@@ -2909,7 +2946,7 @@ func prepareInsertRowSchema(
 		}
 		for ci := len(row); ci < len(cols); ci++ {
 			si := insertToSchema[ci]
-			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement {
+			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement && !hasEffectiveDomainDefault(enumCols, schema.Columns[si].Name) {
 				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
 			}
 		}
@@ -2939,12 +2976,22 @@ func prepareInsertRowSchema(
 			if sc.AutoIncrement && isDefaultKeywordExpr(expr) {
 				continue
 			}
+			if isDefaultKeywordExpr(expr) {
+				if ut, isDom := enumCols[sc.Name]; isDom && ut.Kind == UserTypeDomain {
+					continue
+				}
+			}
 			rv, err := evalExprToRowValueWithMgr(expr, params, sc, mgr)
 			if err != nil {
 				return nil, nil, err
 			}
 			if ut, isEnum := enumCols[sc.Name]; isEnum {
-				if err := validateRowValueForEnum(ut, rv); err != nil {
+				if ut.Kind == UserTypeDomain {
+					rv, err = coerceRowValueForDomain(ut, sc, rv)
+					if err != nil {
+						return nil, nil, err
+					}
+				} else if err := validateRowValueForEnum(ut, rv); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -2978,6 +3025,15 @@ func prepareInsertRowSchema(
 					cells[si] = collections.RowInt64(nextVal)
 				}
 				assigned[si] = true
+			} else if !assigned[si] {
+				if ut, ok := enumCols[sc.Name]; ok && ut.Kind == UserTypeDomain {
+					rv, err := evalDomainDefaultAndValidate(ut, sc, mgr)
+					if err != nil {
+						return nil, nil, err
+					}
+					cells[si] = rv
+					assigned[si] = true
+				}
 			}
 		}
 		if idColIdx >= 0 && idColIdx < len(row) && hasDeclaredIDCol {

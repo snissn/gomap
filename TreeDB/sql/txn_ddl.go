@@ -520,9 +520,13 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	if strings.ContainsAny(colDef.Name, ".\\\x00") {
 		return nil, fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
 	}
-	mc, err := mapSQLColumnType(colDef)
+	mc, err := mapSQLColumnTypeWithMgr(c.connector.mgr, colDef)
 	if err != nil {
 		return nil, err
+	}
+	colUT, isUserType, uErr := lookupUserTypeForColumnDef(c.connector.mgr, colDef)
+	if uErr != nil {
+		return nil, uErr
 	}
 	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 		return nil, fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
@@ -562,6 +566,20 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 					return nil, fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 				}
 			}
+			if isUserType && colUT.Kind == UserTypeDomain {
+				docNonEmpty := false
+				if _, sErr := c.activeTx.Scan(stmt.Table, 1, func(_ collections.DocumentRecord) (bool, error) {
+					docNonEmpty = true
+					return false, nil
+				}); sErr != nil {
+					return nil, sErr
+				}
+				if docNonEmpty {
+					if _, dErr := evalDomainDefaultQueryValueAndValidate(colUT, c.connector.mgr); dErr != nil {
+						return nil, dErr
+					}
+				}
+			}
 			extended := make([]string, len(existingDeclared)+1)
 			copy(extended, existingDeclared)
 			extended[len(existingDeclared)] = colDef.Name
@@ -569,6 +587,20 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			newMeta.Options.DeclaredColumns = &extended
 			if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 				return nil, err
+			}
+			if isUserType {
+				if c.txTypeBindings == nil {
+					c.txTypeBindings = make(map[string]map[string]string)
+				}
+				if c.txTypeBindings[stmt.Table] == nil {
+					existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+					cp := make(map[string]string, len(existingBindings)+1)
+					for k, v := range existingBindings {
+						cp[k] = v
+					}
+					c.txTypeBindings[stmt.Table] = cp
+				}
+				c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
 			}
 			return driver.RowsAffected(0), nil
 		}
@@ -624,9 +656,20 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		newMeta.Options.DeclaredColumns = &extended
 	}
 
-	// If non-empty and the new column has a computed value (_id or SERIAL),
+	var domainBackfillRV collections.RowValue
+	hasDomainBackfill := false
+	if nonEmpty && isUserType && colUT.Kind == UserTypeDomain {
+		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], c.connector.mgr)
+		if dErr != nil {
+			return nil, dErr
+		}
+		domainBackfillRV = rv
+		hasDomainBackfill = true
+	}
+
+	// If non-empty and the new column has a computed value (_id, SERIAL, or domain default),
 	// materialize the updated rows into the tx write-set so RYOW sees them immediately.
-	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement) {
+	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || (hasDomainBackfill && !domainBackfillRV.IsNull)) {
 		col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 		format := docFormatForTx(col, meta)
 		ids, oldRows, err := extractRowSchemaValuesFromTx(ctx, col, c.activeTx, c.stagedTemplateJSON, stmt.Table, meta)
@@ -639,8 +682,10 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			copy(rv, oldRow)
 			if colDef.Name == "_id" {
 				rv[len(oldCols)] = collections.RowString(string(ids[rIdx]))
-			} else {
+			} else if colDef.AutoIncrement {
 				rv[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
+			} else {
+				rv[len(oldCols)] = domainBackfillRV
 			}
 			newRows[rIdx] = rv
 		}
@@ -666,6 +711,20 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 
 	if err := c.activeTx.StageAlterMeta(stmt.Table, newMeta); err != nil {
 		return nil, err
+	}
+	if isUserType {
+		if c.txTypeBindings == nil {
+			c.txTypeBindings = make(map[string]map[string]string)
+		}
+		if c.txTypeBindings[stmt.Table] == nil {
+			existingBindings, _ := loadTableColumnBindingsCtx(ctx, c.connector.mgr, stmt.Table)
+			cp := make(map[string]string, len(existingBindings)+1)
+			for k, v := range existingBindings {
+				cp[k] = v
+			}
+			c.txTypeBindings[stmt.Table] = cp
+		}
+		c.txTypeBindings[stmt.Table][colDef.Name] = colUT.Name
 	}
 	return driver.RowsAffected(0), nil
 }

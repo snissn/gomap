@@ -4718,7 +4718,35 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if !colDef.Nullable {
 				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
-			return execAlterDocumentTableAddColumn(ctx, mgr, col, meta, stmt.Table, colDef.Name)
+			colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+			if uErr != nil {
+				return uErr
+			}
+			var domainDefault query.Value
+			hasDomainDefault := false
+			if isUserType && colUT.Kind == UserTypeDomain {
+				docNonEmpty := false
+				if _, sErr := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+					docNonEmpty = true
+					return false, nil
+				}); sErr != nil {
+					return sErr
+				}
+				if docNonEmpty {
+					dv, dErr := evalDomainDefaultQueryValueAndValidate(colUT, mgr)
+					if dErr != nil {
+						return dErr
+					}
+					if !dv.IsNullOrMissing() {
+						domainDefault = dv
+						hasDomainDefault = true
+					}
+				}
+			}
+			if err := execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, stmt.Table, colDef.Name, hasDomainDefault, domainDefault); err != nil {
+				return err
+			}
+			return addTableColumnUserType(ctx, mgr, stmt.Table, colDef)
 		}
 	}
 
@@ -4771,6 +4799,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
+	colUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+	if uErr != nil {
+		return uErr
+	}
+
 	// Build updated CollectionMeta with extended RowSchema.
 	oldCols := rowSchema.Columns
 	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
@@ -4781,6 +4814,16 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+	}
+	var domainBackfillRV collections.RowValue
+	hasDomainBackfill := false
+	if nonEmpty && isUserType && colUT.Kind == UserTypeDomain {
+		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], mgr)
+		if dErr != nil {
+			return dErr
+		}
+		domainBackfillRV = rv
+		hasDomainBackfill = true
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -4829,6 +4872,8 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				rowVals[len(oldCols)] = collections.RowString(idStr)
 			} else if colDef.AutoIncrement {
 				rowVals[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
+			} else if hasDomainBackfill {
+				rowVals[len(oldCols)] = domainBackfillRV
 			} else {
 				rowVals[len(oldCols)] = collections.RowNull()
 			}
@@ -4921,6 +4966,19 @@ func execAlterDocumentTableAddColumn(
 	table string,
 	colName string,
 ) error {
+	return execAlterDocumentTableAddColumnWithDefault(ctx, mgr, col, meta, table, colName, false, query.NullValue())
+}
+
+func execAlterDocumentTableAddColumnWithDefault(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	table string,
+	colName string,
+	hasDefault bool,
+	defaultVal query.Value,
+) error {
 	var existingDeclared []string
 	if meta.Options.DeclaredColumns != nil {
 		existingDeclared = *meta.Options.DeclaredColumns
@@ -4980,9 +5038,41 @@ func execAlterDocumentTableAddColumn(
 			return getErr
 		}
 		if mat != nil {
-			rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
-			if getErr != nil {
-				return getErr
+			if hasDefault {
+				jsonDoc, mErr := mat.MaterializeJSONInto(nil, rawDoc)
+				if mErr != nil {
+					return mErr
+				}
+				dec := json.NewDecoder(bytes.NewReader(jsonDoc))
+				dec.UseNumber()
+				var docMap map[string]any
+				if err := dec.Decode(&docMap); err == nil {
+					if docMap == nil {
+						docMap = make(map[string]any)
+					}
+					setNestedMap(docMap, colName, queryValueToGo(defaultVal))
+					if enc, encErr := json.Marshal(docMap); encErr == nil {
+						rawDoc = enc
+					}
+				}
+			} else {
+				rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+				if getErr != nil {
+					return getErr
+				}
+			}
+		} else if hasDefault && format == collections.DocumentFormatJSON {
+			dec := json.NewDecoder(bytes.NewReader(rawDoc))
+			dec.UseNumber()
+			var docMap map[string]any
+			if dec.Decode(&docMap) == nil {
+				if docMap == nil {
+					docMap = make(map[string]any)
+				}
+				setNestedMap(docMap, colName, queryValueToGo(defaultVal))
+				if enc, encErr := json.Marshal(docMap); encErr == nil {
+					rawDoc = enc
+				}
 			}
 		}
 		savedIDs[i] = idBytes
@@ -5035,7 +5125,21 @@ func execAlterDocumentTableAddColumn(
 			if end > len(savedIDs) {
 				end = len(savedIDs)
 			}
-			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
+			if format == collections.DocumentFormatTemplateV1 && hasDefault {
+				var enc collections.TemplateV1Encoder
+				chunkDocs := savedDocs[start:end]
+				encoded := make([][]byte, len(chunkDocs))
+				for i, rawJSON := range chunkDocs {
+					b, encErr := enc.EncodeDocumentJSON(rawJSON)
+					if encErr != nil {
+						return encErr
+					}
+					encoded[i] = b
+				}
+				if _, err := tempCol.InsertBatchWithTemplateV1Encoder(savedIDs[start:end], encoded, &enc); err != nil {
+					return err
+				}
+			} else if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
 				return err
 			}
 		}
@@ -5637,7 +5741,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if isUserType {
 				retypedUserTypes[c.def.Name] = targetUT.Name
-				if targetUT.Kind == UserTypeEnum {
+				if targetUT.Kind == UserTypeEnum || targetUT.Kind == UserTypeDomain {
 					targetEnumByCol[c.def.Name] = targetUT
 				} else {
 					delete(targetEnumByCol, c.def.Name)
@@ -5739,7 +5843,13 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
 			}
 			if ut, ok := targetEnumByCol[c.def.Name]; ok {
-				if err := validateRowValueForEnum(ut, rv); err != nil {
+				if ut.Kind == UserTypeDomain {
+					var dErr error
+					rv, dErr = coerceRowValueForDomain(ut, c.def, rv)
+					if dErr != nil {
+						return dErr
+					}
+				} else if err := validateRowValueForEnum(ut, rv); err != nil {
 					return err
 				}
 			}

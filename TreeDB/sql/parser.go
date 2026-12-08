@@ -2429,6 +2429,9 @@ func (p *parser) parseComparison() (Expr, error) {
 		return &UnaryExpr{Op: query.OpIsNull, Child: left}, nil
 
 	case TokNot:
+		if p.peekToken().Kind == TokNull {
+			return left, nil
+		}
 		p.advance()
 		return p.parsePostfixPredicate(left, true)
 
@@ -2700,6 +2703,11 @@ func (p *parser) parsePostfixJSONTail(expr Expr) (Expr, error) {
 			return nil, err
 		}
 		expr = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
+		for p.isIdentWord("COLLATE") {
+			if _, err := p.parseCollateClause(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return expr, nil
 }
@@ -2714,15 +2722,15 @@ func (p *parser) parsePostfixCast() (Expr, error) {
 
 func (p *parser) parsePostfixCastTail(expr Expr) (Expr, error) {
 	for {
-		switch p.cur.Kind {
-		case TokDoubleColon:
+		switch {
+		case p.cur.Kind == TokDoubleColon:
 			p.advance()
 			typeName, err := p.parseCastTypeName()
 			if err != nil {
 				return nil, err
 			}
 			expr = &CastExpr{Expr: expr, TargetType: typeName}
-		case TokLBracket:
+		case p.cur.Kind == TokLBracket:
 			p.advance()
 			idxExpr, err := p.parseExpr()
 			if err != nil {
@@ -2732,6 +2740,10 @@ func (p *parser) parsePostfixCastTail(expr Expr) (Expr, error) {
 				return nil, err
 			}
 			expr = &SubscriptExpr{Target: expr, Index: idxExpr}
+		case p.isIdentWord("COLLATE"):
+			if _, err := p.parseCollateClause(); err != nil {
+				return nil, err
+			}
 		default:
 			return expr, nil
 		}
@@ -3861,6 +3873,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.isIdentWord("SCHEMA") {
 		return p.parseCreateSchema()
 	}
+	if p.isIdentWord("DOMAIN") {
+		return p.parseCreateDomain()
+	}
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleCreate)
 	}
@@ -4016,6 +4031,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	if p.isIdentWord("TYPE") {
 		return p.parseDropType()
 	}
+	if p.isIdentWord("DOMAIN") {
+		return p.parseDropDomain()
+	}
 	if p.isIdentWord("FUNCTION") {
 		return p.parseDropFunction()
 	}
@@ -4090,6 +4108,9 @@ func (p *parser) parseAlter() (Stmt, error) {
 	}
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleAlter)
+	}
+	if p.isIdentWord("TYPE") {
+		return p.parseAlterType()
 	}
 	if !p.isIdentWord("TABLE") {
 		if p.cur.Kind == TokEOF {
@@ -4299,6 +4320,11 @@ func (p *parser) parseAlterColumnType(act AlterTableAction) (AlterTableAction, e
 	typeName, dims, err := p.parseSQLColumnType()
 	if err != nil {
 		return act, err
+	}
+	if p.isIdentWord("COLLATE") {
+		if _, err := p.parseCollateClause(); err != nil {
+			return act, err
+		}
 	}
 	act.Kind, act.TypeName, act.VectorDims = AlterActionSetType, typeName, dims
 	if p.isIdentWord("USING") {
@@ -4603,6 +4629,12 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 	explicitNull := false
 	explicitNotNull := false
 	for {
+		if p.isIdentWord("COLLATE") {
+			if _, err := p.parseCollateClause(); err != nil {
+				return ColumnDef{}, err
+			}
+			continue
+		}
 		var constraintName string
 		if p.isIdentWord("CONSTRAINT") {
 			p.advance()
@@ -5262,6 +5294,11 @@ func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt
 			return nil, err
 		}
 		spec := IndexColumnSpec{Column: colPath}
+		if p.isIdentWord("COLLATE") {
+			if _, err := p.parseCollateClause(); err != nil {
+				return nil, err
+			}
+		}
 		if p.cur.Kind == TokAsc {
 			p.advance()
 		} else if p.cur.Kind == TokDesc {

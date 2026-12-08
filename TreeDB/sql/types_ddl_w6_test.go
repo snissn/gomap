@@ -189,7 +189,7 @@ func TestTypesDDLW6_FailClosedUnsupportedVariants(t *testing.T) {
 		`CREATE TYPE base_c (INPUT = base_in, OUTPUT = base_out)`,
 		`CREATE TYPE shell_only`,
 		`CREATE TYPE floatrange AS RANGE (subtype = float8)`,
-		`ALTER TYPE mood ADD VALUE 'angry'`,
+		`ALTER TYPE mood RENAME TO mood2`,
 	}
 	for _, q := range cases {
 		_, err := tdbsql.Parse(q)
