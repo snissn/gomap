@@ -3324,6 +3324,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.isIdentWord("TABLE") {
 		return p.parseCreateTable(false)
 	}
+	if p.isRoleDDLKeyword() {
+		return p.parseRoleDDL(RoleCreate)
+	}
 	if p.isIdentWord("TEMP") || p.isIdentWord("TEMPORARY") {
 		kw := strings.ToUpper(p.cur.Raw)
 		p.advance()
@@ -3467,6 +3470,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 		stmt.Name = name
 		return stmt, nil
 	}
+	if p.isRoleDDLKeyword() {
+		return p.parseRoleDDL(RoleDrop)
+	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
 	}
@@ -3529,6 +3535,9 @@ func (p *parser) parseReindex() (Stmt, error) {
 func (p *parser) parseAlter() (Stmt, error) {
 	if _, err := p.expect(TokAlter); err != nil {
 		return nil, err
+	}
+	if p.isRoleDDLKeyword() {
+		return p.parseRoleDDL(RoleAlter)
 	}
 	if !p.isIdentWord("TABLE") {
 		if p.cur.Kind == TokEOF {
