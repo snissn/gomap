@@ -372,6 +372,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 			stmt, err = p.parseExecute()
 		} else if p.isIdentWord("DEALLOCATE") {
 			stmt, err = p.parseDeallocate()
+		} else if p.isMaintenanceStart() {
+			stmt, err = p.parseMaintenance()
 		} else {
 			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}

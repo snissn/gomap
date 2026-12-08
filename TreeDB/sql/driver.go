@@ -1168,6 +1168,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return c.execPreparedCommandResult(ctx, stmt, args)
 	}
 	ctx = c.withSeqSession(ctx)
+	if m, ok := stmt.(*MaintenanceStmt); ok {
+		return c.execMaintenance(ctx, m, args)
+	}
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
