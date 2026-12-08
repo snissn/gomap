@@ -978,14 +978,14 @@ func TestClusterBootstrap_TLSAndSCRAMAuth(t *testing.T) {
 		AuthenticationEnabled: true,
 		BootstrapUsers: []ClusterBootstrapUserConfig{
 			{
-				Username: "alice",
-				Password: secretPassword,
-				Roles:    []string{"serverAdmin"},
-			},
-			{
 				Username: "reader",
 				Password: "reader-secret-password",
 				Roles:    []string{"read"},
+			},
+			{
+				Username: "alice",
+				Password: secretPassword,
+				Roles:    []string{"serverAdmin"},
 			},
 		},
 		Shards: []ClusterShardConfig{

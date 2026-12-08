@@ -732,6 +732,12 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 		if err != nil {
 			return nil, fmt.Errorf("mongogateway: cluster bootstrap init auth catalog: %w", err)
 		}
+		type pendingUserRoles struct {
+			authDB   string
+			username string
+			grants   []AuthRoleGrant
+		}
+		var adminRoles, nonAdminRoles []pendingUserRoles
 		for _, user := range cfg.BootstrapUsers {
 			authDBName := strings.TrimSpace(user.Database)
 			if authDBName == "" {
@@ -745,9 +751,22 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 				if err != nil {
 					return nil, fmt.Errorf("mongogateway: cluster bootstrap parse roles for user %q: %w", user.Username, err)
 				}
-				if err := catalog.SetUserRoles(authDBName, user.Username, grants); err != nil {
-					return nil, fmt.Errorf("mongogateway: cluster bootstrap set roles for user %q: %w", user.Username, err)
+				entry := pendingUserRoles{authDB: authDBName, username: user.Username, grants: grants}
+				if hasServerAdmin(grants) {
+					adminRoles = append(adminRoles, entry)
+				} else {
+					nonAdminRoles = append(nonAdminRoles, entry)
 				}
+			}
+		}
+		for _, entry := range adminRoles {
+			if err := catalog.SetUserRoles(entry.authDB, entry.username, entry.grants); err != nil {
+				return nil, fmt.Errorf("mongogateway: cluster bootstrap set roles for user %q: %w", entry.username, err)
+			}
+		}
+		for _, entry := range nonAdminRoles {
+			if err := catalog.SetUserRoles(entry.authDB, entry.username, entry.grants); err != nil {
+				return nil, fmt.Errorf("mongogateway: cluster bootstrap set roles for user %q: %w", entry.username, err)
 			}
 		}
 		mongoServer.AuthCatalog = catalog
