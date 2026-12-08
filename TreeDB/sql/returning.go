@@ -719,7 +719,12 @@ func projectReturningMemTable(
 		outIdx := len(outCols)
 		outCols = append(outCols, colName)
 		projExprs = append(projExprs, ce)
-		if ce.slotOnly && src.isPGArray(ce.slotIdx) {
+		if (ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(item.Expr, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
 			markAsPGArrayCol(&outAsPGArrayCols, outIdx)
 		}
 	}

@@ -286,9 +286,9 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("subscript/array_length = (%d, %d), want (20, 3)", elem, length)
 	}
 
-	// UPDATE with PG literal and ARRAY[...] + RETURNING.
+	// UPDATE with PG literal and ARRAY[...] + RETURNING (including CASE/COALESCE expressions).
 	if err := db.QueryRowContext(ctx,
-		`UPDATE arr_dml SET nums = '{99,100}', tags = ARRAY['updated', 'a,b'] WHERE id = 1 RETURNING nums, tags`,
+		`UPDATE arr_dml SET nums = '{99,100}', tags = ARRAY['updated', 'a,b'] WHERE id = 1 RETURNING CASE WHEN id = 1 THEN nums ELSE nums END, COALESCE(NULL, tags)`,
 	).Scan(&retNums, &retTags); err != nil {
 		t.Fatalf("UPDATE RETURNING: %v", err)
 	}
