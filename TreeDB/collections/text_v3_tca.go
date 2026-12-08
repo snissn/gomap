@@ -18,33 +18,38 @@ import (
 )
 
 const (
-	textV3FormatVersion            uint32 = 1
-	textV3FlagHasPositions         uint32 = 1 << 0
-	textV3FlagZSTDLexicon          uint32 = 1 << 1
-	textV3FlagZSTDPositions        uint32 = 1 << 2
-	textV3FlagFooterHotTerms       uint32 = 1 << 3
-	textV3FlagPosBlockSkip         uint32 = 1 << 4
-	textV3FlagMinLZLexicon         uint32 = 1 << 5
-	textV3FlagMinLZPositions       uint32 = 1 << 6
-	textV3FlagMask                 uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip | textV3FlagMinLZLexicon | textV3FlagMinLZPositions
-	textV3HeaderSize                      = 16
-	textV3TrailerSize                     = 24
-	textV3LexiconBlockSize                = 64
-	textV3LexiconBlockSizeZSTD            = 256
-	textV3PostingBlockMetaSize            = 9
-	textV3InitialTailReadBytes            = 64 << 10
-	textV3LexiconScanChunkBytes           = 8 << 20
-	textV3LexiconScanMaxPrefetch          = 4
-	textV3PosSubBlockSize                 = 16
-	textV3DefaultFooterMaxHotTerms        = 16384
-	textV3PostingsBatchMaxGap      uint64 = 64 << 10
-	textV3PostingsBatchMaxChunk    uint64 = 4 << 20
-	textV3PositionsZSTDMinBytes           = 128
-	textV3PosCodecRaw              byte   = 0
-	textV3PosCodecZSTD             byte   = 1
-	textV3PosCodecMinLZ            byte   = 2
-	textV3MaxParallelReads                = 8
-	textV3ZSTDMaxDecodeBytes              = 256 << 20
+	textV3FormatVersion             uint32 = 1
+	textV3FlagHasPositions          uint32 = 1 << 0
+	textV3FlagZSTDLexicon           uint32 = 1 << 1
+	textV3FlagZSTDPositions         uint32 = 1 << 2
+	textV3FlagFooterHotTerms        uint32 = 1 << 3
+	textV3FlagPosBlockSkip          uint32 = 1 << 4
+	textV3FlagMinLZLexicon          uint32 = 1 << 5
+	textV3FlagMinLZPositions        uint32 = 1 << 6
+	textV3FlagChunkedMinLZPositions uint32 = 1 << 7
+	textV3FlagMask                  uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip | textV3FlagMinLZLexicon | textV3FlagMinLZPositions | textV3FlagChunkedMinLZPositions
+	textV3HeaderSize                       = 16
+	textV3TrailerSize                      = 24
+	textV3LexiconBlockSize                 = 64
+	textV3LexiconBlockSizeZSTD             = 256
+	textV3PostingBlockMetaSize             = 9
+	textV3InitialTailReadBytes             = 64 << 10
+	textV3LexiconScanChunkBytes            = 8 << 20
+	textV3LexiconScanMaxPrefetch           = 4
+	textV3PosSubBlockSize                  = 16
+	textV3DefaultFooterMaxHotTerms         = 16384
+	textV3PostingsBatchMaxGap       uint64 = 64 << 10
+	textV3PostingsBatchMaxChunk     uint64 = 4 << 20
+	textV3PositionsZSTDMinBytes            = 128
+	textV3PosCodecRaw               byte   = 0
+	textV3PosCodecZSTD              byte   = 1
+	textV3PosCodecMinLZ             byte   = 2
+	textV3PosCodecChunkedMinLZ      byte   = 3
+	textV3PosChunkDocs                     = 4096
+	textV3PosChunkFullReadMaxBytes  uint64 = 256 << 10
+	textV3PosChunkGapBytes          uint64 = 64 << 10
+	textV3MaxParallelReads                 = 8
+	textV3ZSTDMaxDecodeBytes               = 256 << 20
 )
 
 var (
@@ -128,7 +133,7 @@ func textV3EncodePositionsPayload(dst, compBuf, raw []byte, maxDecodeBytes int) 
 	return dst, compBuf, nil
 }
 
-func textV3MinLZCompress(dst, src []byte) ([]byte, error) {
+func textV3MinLZCompressLevel(dst, src []byte, level int) ([]byte, error) {
 	maxLen := minlz.MaxEncodedLen(len(src))
 	if maxLen < 0 {
 		return nil, fmt.Errorf("minlz input size %d exceeds max block size %d", len(src), minlz.MaxBlockSize)
@@ -138,7 +143,11 @@ func textV3MinLZCompress(dst, src []byte) ([]byte, error) {
 	} else {
 		dst = dst[:maxLen]
 	}
-	return minlz.Encode(dst, src, minlz.LevelFastestSIMD)
+	return minlz.Encode(dst, src, level)
+}
+
+func textV3MinLZCompress(dst, src []byte) ([]byte, error) {
+	return textV3MinLZCompressLevel(dst, src, minlz.LevelFastestSIMD)
 }
 
 func textV3MinLZDecompress(dst, src []byte) ([]byte, error) {
@@ -179,6 +188,32 @@ func textV3EncodePositionsPayloadMinLZ(dst, compBuf, raw []byte, maxDecodeBytes 
 	if len(raw) >= textV3PositionsZSTDMinBytes && len(raw) <= maxBlock {
 		var err error
 		compBuf, err = textV3MinLZCompress(compBuf[:0], raw)
+		if err != nil {
+			return nil, compBuf, err
+		}
+		if len(compBuf) < len(raw) {
+			dst = append(dst[:0], textV3PosCodecMinLZ)
+			dst = append(dst, compBuf...)
+			return dst, compBuf, nil
+		}
+	}
+	dst = append(dst[:0], textV3PosCodecRaw)
+	dst = append(dst, raw...)
+	return dst, compBuf, nil
+}
+
+// textV3EncodePositionsChunkMinLZ wraps a single position chunk with its 1-byte
+// per-chunk codec tag (0=raw, 2=minlz using LevelBalancedSIMD). Chunks smaller
+// than 128 bytes, larger than min(maxDecodeBytes, minlz.MaxBlockSize), or
+// incompressible fall back to raw tag 0.
+func textV3EncodePositionsChunkMinLZ(dst, compBuf, raw []byte, maxDecodeBytes int) ([]byte, []byte, error) {
+	maxBlock := maxDecodeBytes
+	if minlz.MaxBlockSize < maxBlock {
+		maxBlock = minlz.MaxBlockSize
+	}
+	if len(raw) >= textV3PositionsZSTDMinBytes && len(raw) <= maxBlock {
+		var err error
+		compBuf, err = textV3MinLZCompressLevel(compBuf[:0], raw, minlz.LevelBalancedSIMD)
 		if err != nil {
 			return nil, compBuf, err
 		}
@@ -251,8 +286,15 @@ type TextV3WriterOptions struct {
 	// CompressPositionsMinLZ enables MinLZ compression for per-term contiguous
 	// position payloads of length >= 128 bytes (sets header flag
 	// textV3FlagMinLZPositions). Ignored when StorePositions is false. Mutually
-	// exclusive with CompressPositions.
+	// exclusive with CompressPositions and CompressPositionsChunkedMinLZ.
 	CompressPositionsMinLZ bool
+	// CompressPositionsChunkedMinLZ enables chunked MinLZ compression for
+	// per-term contiguous position payloads, splitting each term into 4096-doc
+	// chunks compressed independently with minlz.LevelBalancedSIMD (sets header
+	// flag textV3FlagChunkedMinLZPositions). Ignored when StorePositions is
+	// false. Mutually exclusive with CompressPositions and
+	// CompressPositionsMinLZ.
+	CompressPositionsChunkedMinLZ bool
 	// LexiconBlockTerms configures the maximum number of terms per lexicon block
 	// (1..65535). When 0, defaults to 256 if CompressLexicon or
 	// CompressLexiconMinLZ is true, or 64 otherwise.
@@ -459,8 +501,18 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if w.opts.CompressLexicon && w.opts.CompressLexiconMinLZ {
 		return 0, errors.New("collections: CompressLexicon and CompressLexiconMinLZ are mutually exclusive")
 	}
-	if w.opts.CompressPositions && w.opts.CompressPositionsMinLZ {
-		return 0, errors.New("collections: CompressPositions and CompressPositionsMinLZ are mutually exclusive")
+	posCompressModes := 0
+	if w.opts.CompressPositions {
+		posCompressModes++
+	}
+	if w.opts.CompressPositionsMinLZ {
+		posCompressModes++
+	}
+	if w.opts.CompressPositionsChunkedMinLZ {
+		posCompressModes++
+	}
+	if posCompressModes > 1 {
+		return 0, errors.New("collections: CompressPositions, CompressPositionsMinLZ, and CompressPositionsChunkedMinLZ are mutually exclusive")
 	}
 	lexBlockSize := w.opts.LexiconBlockTerms
 	if lexBlockSize == 0 {
@@ -497,6 +549,8 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			flags |= textV3FlagZSTDPositions
 		} else if w.opts.CompressPositionsMinLZ {
 			flags |= textV3FlagMinLZPositions
+		} else if w.opts.CompressPositionsChunkedMinLZ {
+			flags |= textV3FlagChunkedMinLZPositions
 		}
 	}
 	if w.opts.CompressLexicon {
@@ -596,19 +650,20 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if w.opts.StorePositions {
 		var posBlockLens []uint32
 		var posOut []byte
-		for i, term := range sortedTerms {
-			tb := w.terms[term]
-			docCount := len(tb.docIDs)
-			numBlocks := (docCount + textV3BlockSize - 1) / textV3BlockSize
+		var chunkOut []byte
+		var chunkPayloads []byte
+		var chunkEndOffsets []uint32
+
+		encodePosRange := func(tb *textV3TermBuilder, docStart, docEnd int, posCursor int) ([]byte, int, error) {
+			rangeDocs := docEnd - docStart
+			numBlocks := (rangeDocs + textV3BlockSize - 1) / textV3BlockSize
 			posBlockLens = posBlockLens[:0]
 			blockBuf = blockBuf[:0]
-
-			posCursor := 0
 			for b := 0; b < numBlocks; b++ {
-				start := b * textV3BlockSize
+				start := docStart + b*textV3BlockSize
 				end := start + textV3BlockSize
-				if end > docCount {
-					end = docCount
+				if end > docEnd {
+					end = docEnd
 				}
 				blockDocs := end - start
 				numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
@@ -644,10 +699,9 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 				}
 				posBlockLens = append(posBlockLens, uint32(len(blockBuf)-before))
 			}
-
 			totalLen := 4 + numBlocks*4 + len(blockBuf)
 			if uint64(totalLen) > uint64(^uint32(0)) {
-				return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
+				return nil, posCursor, errors.New("exceeds 4GiB")
 			}
 			termBuf = termBuf[:0]
 			termBuf = binary.LittleEndian.AppendUint32(termBuf, uint32(numBlocks))
@@ -655,25 +709,77 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 				termBuf = binary.LittleEndian.AppendUint32(termBuf, bl)
 			}
 			termBuf = append(termBuf, blockBuf...)
+			return termBuf, posCursor, nil
+		}
 
-			payload := termBuf
-			if w.opts.CompressPositions || w.opts.CompressPositionsMinLZ {
-				var err error
-				if w.opts.CompressPositions {
-					posOut, compBuf, err = textV3EncodePositionsPayload(posOut, compBuf, termBuf, textV3ZSTDMaxDecodeBytes)
-					if err != nil {
-						return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
+		for i, term := range sortedTerms {
+			tb := w.terms[term]
+			docCount := len(tb.docIDs)
+			var payload []byte
+
+			if w.opts.CompressPositionsChunkedMinLZ {
+				numChunks := (docCount + textV3PosChunkDocs - 1) / textV3PosChunkDocs
+				chunkEndOffsets = chunkEndOffsets[:0]
+				chunkPayloads = chunkPayloads[:0]
+				posCursor := 0
+				for c := 0; c < numChunks; c++ {
+					cStart := c * textV3PosChunkDocs
+					cEnd := cStart + textV3PosChunkDocs
+					if cEnd > docCount {
+						cEnd = docCount
 					}
-				} else {
-					posOut, compBuf, err = textV3EncodePositionsPayloadMinLZ(posOut, compBuf, termBuf, textV3ZSTDMaxDecodeBytes)
+					var rawChunk []byte
+					var err error
+					rawChunk, posCursor, err = encodePosRange(tb, cStart, cEnd, posCursor)
 					if err != nil {
-						return int64(written), fmt.Errorf("collections: minlz compress positions for term %q: %w", term, err)
+						return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
 					}
+					chunkOut, compBuf, err = textV3EncodePositionsChunkMinLZ(chunkOut, compBuf, rawChunk, textV3ZSTDMaxDecodeBytes)
+					if err != nil {
+						return int64(written), fmt.Errorf("collections: chunked minlz compress positions for term %q chunk %d: %w", term, c, err)
+					}
+					chunkPayloads = append(chunkPayloads, chunkOut...)
+					if uint64(len(chunkPayloads)) > uint64(^uint32(0)) {
+						return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
+					}
+					chunkEndOffsets = append(chunkEndOffsets, uint32(len(chunkPayloads)))
 				}
-				if uint64(len(posOut)) > uint64(^uint32(0)) {
+				totalLen := 1 + 4 + uint64(numChunks)*4 + uint64(len(chunkPayloads))
+				if totalLen > uint64(^uint32(0)) {
 					return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
 				}
+				posOut = posOut[:0]
+				posOut = append(posOut, textV3PosCodecChunkedMinLZ)
+				posOut = binary.LittleEndian.AppendUint32(posOut, uint32(numChunks))
+				for _, endOff := range chunkEndOffsets {
+					posOut = binary.LittleEndian.AppendUint32(posOut, endOff)
+				}
+				posOut = append(posOut, chunkPayloads...)
 				payload = posOut
+			} else {
+				var err error
+				rawTerm, _, err := encodePosRange(tb, 0, docCount, 0)
+				if err != nil {
+					return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
+				}
+				payload = rawTerm
+				if w.opts.CompressPositions || w.opts.CompressPositionsMinLZ {
+					if w.opts.CompressPositions {
+						posOut, compBuf, err = textV3EncodePositionsPayload(posOut, compBuf, rawTerm, textV3ZSTDMaxDecodeBytes)
+						if err != nil {
+							return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
+						}
+					} else {
+						posOut, compBuf, err = textV3EncodePositionsPayloadMinLZ(posOut, compBuf, rawTerm, textV3ZSTDMaxDecodeBytes)
+						if err != nil {
+							return int64(written), fmt.Errorf("collections: minlz compress positions for term %q: %w", term, err)
+						}
+					}
+					if uint64(len(posOut)) > uint64(^uint32(0)) {
+						return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
+					}
+					payload = posOut
+				}
 			}
 
 			termInfos[i].PositionsOff = written
@@ -1028,11 +1134,26 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagMinLZPositions) != 0 {
 		return nil, fmt.Errorf("%w: minlz positions flag set without positions flag", ErrTextV3Corrupt)
 	}
+	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagChunkedMinLZPositions) != 0 {
+		return nil, fmt.Errorf("%w: chunked minlz positions flag set without positions flag", ErrTextV3Corrupt)
+	}
 	if (fFlags&textV3FlagZSTDLexicon) != 0 && (fFlags&textV3FlagMinLZLexicon) != 0 {
 		return nil, fmt.Errorf("%w: zstd and minlz lexicon flags are mutually exclusive", ErrTextV3Corrupt)
 	}
-	if (fFlags&textV3FlagZSTDPositions) != 0 && (fFlags&textV3FlagMinLZPositions) != 0 {
-		return nil, fmt.Errorf("%w: zstd and minlz positions flags are mutually exclusive", ErrTextV3Corrupt)
+	{
+		posFlags := 0
+		if (fFlags & textV3FlagZSTDPositions) != 0 {
+			posFlags++
+		}
+		if (fFlags & textV3FlagMinLZPositions) != 0 {
+			posFlags++
+		}
+		if (fFlags & textV3FlagChunkedMinLZPositions) != 0 {
+			posFlags++
+		}
+		if posFlags > 1 {
+			return nil, fmt.Errorf("%w: zstd, minlz, and chunked minlz positions flags are mutually exclusive", ErrTextV3Corrupt)
+		}
 	}
 	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagPosBlockSkip) != 0 {
 		return nil, fmt.Errorf("%w: pos block skip flag set without positions flag", ErrTextV3Corrupt)
@@ -1275,8 +1396,12 @@ func (r *TextV3Reader) hasMinLZPositions() bool {
 	return r != nil && (r.flags&textV3FlagMinLZPositions) != 0
 }
 
+func (r *TextV3Reader) hasChunkedMinLZPositions() bool {
+	return r != nil && (r.flags&textV3FlagChunkedMinLZPositions) != 0
+}
+
 func (r *TextV3Reader) hasCompressedPositions() bool {
-	return r != nil && (r.flags&(textV3FlagZSTDPositions|textV3FlagMinLZPositions)) != 0
+	return r != nil && (r.flags&(textV3FlagZSTDPositions|textV3FlagMinLZPositions|textV3FlagChunkedMinLZPositions)) != 0
 }
 
 func (r *TextV3Reader) hasPosBlockSkip() bool {
@@ -2496,7 +2621,562 @@ func (r *TextV3Reader) ReadPositionsBatch(infos []TextV3TermInfo) ([]*TextV3Posi
 	return out, nil
 }
 
+// ReadPositionsForDocIndices fetches positions for info, reading and
+// decompressing only the 4096-doc chunks referenced by sortedDocIndices when
+// the asset uses chunked MinLZ positions. For non-chunked assets (raw, ZSTD,
+// or whole-MinLZ), it falls back to ReadPositions when sortedDocIndices is
+// non-empty.
+func (r *TextV3Reader) ReadPositionsForDocIndices(info TextV3TermInfo, sortedDocIndices []int) (*TextV3PositionIter, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: nil reader", ErrTextV3Corrupt)
+	}
+	if !r.HasPositions() {
+		return nil, errors.New("collections: text-v3 index was built without positions")
+	}
+	if info.DocFreq == 0 && info.PositionsLen == 0 {
+		if len(sortedDocIndices) > 0 {
+			return nil, fmt.Errorf("collections: position docIndex %d out of range [0, 0)", sortedDocIndices[0])
+		}
+		return &TextV3PositionIter{curBlock: -1, curInBlock: -1, curDocIndex: -1}, nil
+	}
+	iters, err := r.ReadPositionsBatchForDocIndices([]TextV3TermInfo{info}, [][]int{sortedDocIndices})
+	if err != nil {
+		return nil, err
+	}
+	return iters[0], nil
+}
+
+// ReadPositionsBatchForDocIndices fetches positions for multiple terms in
+// parallel. When the asset uses chunked MinLZ positions:
+//   - Terms with PositionsLen <= 256 KiB or >= 75% of chunks needed are fetched
+//     in 1 coalesced ReadAt, and only the chunks referenced by sortedDocIndices
+//     are decompressed.
+//   - Larger terms (> 256 KiB) needing < 75% of chunks fetch only their small
+//     chunk-offset header first, then coalesce and fetch only the needed chunk
+//     byte spans (within 64 KiB gap) in parallel, decompressing only those chunks.
+//
+// For non-chunked assets, it delegates to ReadPositionsBatch for terms with
+// non-empty sortedDocIndices.
+func (r *TextV3Reader) ReadPositionsBatchForDocIndices(infos []TextV3TermInfo, sortedDocIndices [][]int) ([]*TextV3PositionIter, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: nil reader", ErrTextV3Corrupt)
+	}
+	if !r.HasPositions() {
+		return nil, errors.New("collections: text-v3 index was built without positions")
+	}
+	if len(infos) == 0 {
+		return nil, nil
+	}
+	if sortedDocIndices != nil && len(sortedDocIndices) != len(infos) {
+		return nil, fmt.Errorf("collections: ReadPositionsBatchForDocIndices infos len %d != sortedDocIndices len %d", len(infos), len(sortedDocIndices))
+	}
+	if sortedDocIndices == nil {
+		return r.ReadPositionsBatch(infos)
+	}
+	if !r.hasChunkedMinLZPositions() {
+		// Backward-compatible path for raw / ZSTD / whole-MinLZ assets.
+		out := make([]*TextV3PositionIter, len(infos))
+		needInfos := make([]TextV3TermInfo, 0, len(infos))
+		needSlots := make([]int, 0, len(infos))
+		for i, info := range infos {
+			if info.DocFreq == 0 && info.PositionsLen == 0 {
+				if len(sortedDocIndices[i]) > 0 {
+					return nil, fmt.Errorf("collections: position docIndex %d out of range [0, 0)", sortedDocIndices[i][0])
+				}
+				continue
+			}
+			if err := r.validateTermInfoBounds(info); err != nil {
+				return nil, err
+			}
+			if len(sortedDocIndices[i]) == 0 {
+				out[i] = &TextV3PositionIter{
+					docCount:        info.DocFreq,
+					hasSubBlockSkip: r.hasPosBlockSkip(),
+					curBlock:        -1,
+					curInBlock:      -1,
+					curDocIndex:     -1,
+				}
+				continue
+			}
+			needInfos = append(needInfos, info)
+			needSlots = append(needSlots, i)
+		}
+		if len(needInfos) == 0 {
+			return out, nil
+		}
+		fetched, err := r.ReadPositionsBatch(needInfos)
+		if err != nil {
+			return nil, err
+		}
+		for j, slot := range needSlots {
+			out[slot] = fetched[j]
+		}
+		return out, nil
+	}
+
+	type termPlan struct {
+		origIdx         int
+		info            TextV3TermInfo
+		numChunks       int
+		neededChunks    []int
+		fullRead        bool
+		readOff         uint64
+		readLen         uint64
+		chunkEndOffsets []uint32
+		chunks          []*textV3PosChunk
+	}
+
+	out := make([]*TextV3PositionIter, len(infos))
+	plans := make([]termPlan, 0, len(infos))
+	for i, info := range infos {
+		if info.DocFreq == 0 && info.PositionsLen == 0 {
+			if len(sortedDocIndices[i]) > 0 {
+				return nil, fmt.Errorf("collections: position docIndex %d out of range [0, 0)", sortedDocIndices[i][0])
+			}
+			continue
+		}
+		if err := r.validateTermInfoBounds(info); err != nil {
+			return nil, err
+		}
+		numChunks := (int(info.DocFreq) + textV3PosChunkDocs - 1) / textV3PosChunkDocs
+		hdrLen := uint64(1) + 4 + uint64(numChunks)*4
+		if uint64(info.PositionsLen) <= hdrLen {
+			return nil, fmt.Errorf("%w: chunked positions slice too small (%d bytes for %d chunks)", ErrTextV3Corrupt, info.PositionsLen, numChunks)
+		}
+		needed, err := collectTextV3NeededChunks(sortedDocIndices[i], info.DocFreq)
+		if err != nil {
+			return nil, err
+		}
+		if len(needed) == 0 {
+			out[i] = &TextV3PositionIter{
+				chunked:         true,
+				numChunks:       numChunks,
+				docCount:        info.DocFreq,
+				hasSubBlockSkip: r.hasPosBlockSkip(),
+				chunks:          make([]*textV3PosChunk, numChunks),
+				curBlock:        -1,
+				curInBlock:      -1,
+				curDocIndex:     -1,
+			}
+			continue
+		}
+		useFull := uint64(info.PositionsLen) <= textV3PosChunkFullReadMaxBytes || len(needed)*4 >= numChunks*3
+		readLen := hdrLen
+		if useFull {
+			readLen = uint64(info.PositionsLen)
+		}
+		plans = append(plans, termPlan{
+			origIdx:      i,
+			info:         info,
+			numChunks:    numChunks,
+			neededChunks: needed,
+			fullRead:     useFull,
+			readOff:      info.PositionsOff,
+			readLen:      readLen,
+			chunks:       make([]*textV3PosChunk, numChunks),
+		})
+	}
+	if len(plans) == 0 {
+		return out, nil
+	}
+
+	// Phase 1: Coalesce and fetch full payloads (for small/dense terms) and
+	// compact chunk-offset headers (for large sparse terms) in parallel.
+	order := make([]int, len(plans))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		pi, pj := &plans[order[i]], &plans[order[j]]
+		if pi.readOff != pj.readOff {
+			return pi.readOff < pj.readOff
+		}
+		return pi.readLen < pj.readLen
+	})
+
+	type batchGroup struct {
+		off      uint64
+		end      uint64
+		startIdx int
+		endIdx   int
+	}
+	groups := make([]batchGroup, 0, len(order))
+	for gStart := 0; gStart < len(order); {
+		p0 := &plans[order[gStart]]
+		groupOff := p0.readOff
+		groupEnd := groupOff + p0.readLen
+		gEnd := gStart + 1
+		for gEnd < len(order) {
+			pn := &plans[order[gEnd]]
+			nextOff := pn.readOff
+			nextEnd := nextOff + pn.readLen
+			if nextOff > groupEnd && nextOff-groupEnd > textV3PosChunkGapBytes {
+				break
+			}
+			candEnd := groupEnd
+			if nextEnd > candEnd {
+				candEnd = nextEnd
+			}
+			if candEnd-groupOff > textV3PostingsBatchMaxChunk {
+				break
+			}
+			groupEnd = candEnd
+			gEnd++
+		}
+		groups = append(groups, batchGroup{off: groupOff, end: groupEnd, startIdx: gStart, endIdx: gEnd})
+		gStart = gEnd
+	}
+
+	hasSubBlockSkip := r.hasPosBlockSkip()
+	groupErrs := make([]error, len(groups))
+	runParallelTextV3(len(groups), textV3MaxParallelReads, func(g int) {
+		grp := groups[g]
+		buf := make([]byte, grp.end-grp.off)
+		if err := readFullAt(r.ra, buf, int64(grp.off)); err != nil {
+			groupErrs[g] = fmt.Errorf("%w: read chunked positions phase1: %v", ErrTextV3Corrupt, err)
+			return
+		}
+		for i := grp.startIdx; i < grp.endIdx; i++ {
+			p := &plans[order[i]]
+			relOff := p.readOff - grp.off
+			slice := buf[relOff : relOff+p.readLen]
+			endOffsets, err := parseTextV3PosChunkHeader(slice, p.info.DocFreq, p.info.PositionsLen)
+			if err != nil {
+				groupErrs[g] = err
+				return
+			}
+			if p.fullRead {
+				dataBase := 1 + 4 + p.numChunks*4
+				for _, c := range p.neededChunks {
+					cStart := 0
+					if c > 0 {
+						cStart = int(endOffsets[c-1])
+					}
+					cEnd := int(endOffsets[c])
+					ch, err := decodeTextV3PosChunk(slice[dataBase+cStart:dataBase+cEnd], textV3PosChunkDocCount(p.info.DocFreq, c), hasSubBlockSkip)
+					if err != nil {
+						groupErrs[g] = err
+						return
+					}
+					p.chunks[c] = ch
+				}
+			} else {
+				p.chunkEndOffsets = endOffsets
+			}
+		}
+	})
+	for _, err := range groupErrs {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Phase 2: For large sparse terms, coalesce only the needed chunk byte spans
+	// (within 64 KiB gap) across all sparse terms and fetch + decode in parallel.
+	type chunkSpan struct {
+		planIdx  int
+		chunkIdx int
+		absOff   uint64
+		absEnd   uint64
+	}
+	var spans []chunkSpan
+	for pi := range plans {
+		p := &plans[pi]
+		if p.fullRead {
+			continue
+		}
+		dataBase := p.info.PositionsOff + 1 + 4 + uint64(p.numChunks)*4
+		for _, c := range p.neededChunks {
+			var cStart uint64
+			if c > 0 {
+				cStart = uint64(p.chunkEndOffsets[c-1])
+			}
+			cEnd := uint64(p.chunkEndOffsets[c])
+			spans = append(spans, chunkSpan{
+				planIdx:  pi,
+				chunkIdx: c,
+				absOff:   dataBase + cStart,
+				absEnd:   dataBase + cEnd,
+			})
+		}
+	}
+	if len(spans) > 0 {
+		sort.Slice(spans, func(i, j int) bool {
+			if spans[i].absOff != spans[j].absOff {
+				return spans[i].absOff < spans[j].absOff
+			}
+			return spans[i].absEnd < spans[j].absEnd
+		})
+		spanGroups := make([]batchGroup, 0, len(spans))
+		for gStart := 0; gStart < len(spans); {
+			groupOff := spans[gStart].absOff
+			groupEnd := spans[gStart].absEnd
+			gEnd := gStart + 1
+			for gEnd < len(spans) {
+				nextOff := spans[gEnd].absOff
+				nextEnd := spans[gEnd].absEnd
+				if nextOff > groupEnd && nextOff-groupEnd > textV3PosChunkGapBytes {
+					break
+				}
+				candEnd := groupEnd
+				if nextEnd > candEnd {
+					candEnd = nextEnd
+				}
+				if candEnd-groupOff > textV3PostingsBatchMaxChunk {
+					break
+				}
+				groupEnd = candEnd
+				gEnd++
+			}
+			spanGroups = append(spanGroups, batchGroup{off: groupOff, end: groupEnd, startIdx: gStart, endIdx: gEnd})
+			gStart = gEnd
+		}
+		spanErrs := make([]error, len(spanGroups))
+		runParallelTextV3(len(spanGroups), textV3MaxParallelReads, func(g int) {
+			grp := spanGroups[g]
+			buf := make([]byte, grp.end-grp.off)
+			if err := readFullAt(r.ra, buf, int64(grp.off)); err != nil {
+				spanErrs[g] = fmt.Errorf("%w: read chunked positions phase2: %v", ErrTextV3Corrupt, err)
+				return
+			}
+			for i := grp.startIdx; i < grp.endIdx; i++ {
+				sp := spans[i]
+				p := &plans[sp.planIdx]
+				relOff := sp.absOff - grp.off
+				relEnd := sp.absEnd - grp.off
+				ch, err := decodeTextV3PosChunk(buf[relOff:relEnd], textV3PosChunkDocCount(p.info.DocFreq, sp.chunkIdx), hasSubBlockSkip)
+				if err != nil {
+					spanErrs[g] = err
+					return
+				}
+				p.chunks[sp.chunkIdx] = ch
+			}
+		})
+		for _, err := range spanErrs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	for pi := range plans {
+		p := &plans[pi]
+		out[p.origIdx] = &TextV3PositionIter{
+			chunked:         true,
+			numChunks:       p.numChunks,
+			docCount:        p.info.DocFreq,
+			hasSubBlockSkip: hasSubBlockSkip,
+			chunks:          p.chunks,
+			curBlock:        -1,
+			curInBlock:      -1,
+			curDocIndex:     -1,
+		}
+	}
+	return out, nil
+}
+
+func collectTextV3NeededChunks(docIndices []int, docFreq uint32) ([]int, error) {
+	if len(docIndices) == 0 {
+		return nil, nil
+	}
+	needed := make([]int, 0, min(len(docIndices), 64))
+	prevDoc := -1
+	prevChunk := -1
+	unsorted := false
+	for _, docIdx := range docIndices {
+		if docIdx < 0 || uint32(docIdx) >= docFreq {
+			return nil, fmt.Errorf("collections: position docIndex %d out of range [0, %d)", docIdx, docFreq)
+		}
+		if docIdx < prevDoc {
+			unsorted = true
+		}
+		prevDoc = docIdx
+		c := docIdx / textV3PosChunkDocs
+		if c != prevChunk {
+			needed = append(needed, c)
+			prevChunk = c
+		}
+	}
+	if unsorted && len(needed) > 1 {
+		sort.Ints(needed)
+		w := 1
+		for i := 1; i < len(needed); i++ {
+			if needed[i] != needed[w-1] {
+				needed[w] = needed[i]
+				w++
+			}
+		}
+		needed = needed[:w]
+	}
+	return needed, nil
+}
+
+func textV3PosChunkDocCount(docFreq uint32, chunkIdx int) uint32 {
+	rem := int(docFreq) - chunkIdx*textV3PosChunkDocs
+	if rem > textV3PosChunkDocs {
+		return textV3PosChunkDocs
+	}
+	if rem < 0 {
+		return 0
+	}
+	return uint32(rem)
+}
+
+func parseTextV3PosChunkHeader(hdr []byte, docFreq uint32, totalPosLen uint32) ([]uint32, error) {
+	expectedChunks := (int(docFreq) + textV3PosChunkDocs - 1) / textV3PosChunkDocs
+	if expectedChunks <= 0 {
+		return nil, fmt.Errorf("%w: chunked positions empty docFreq", ErrTextV3Corrupt)
+	}
+	hdrLen := uint64(1) + 4 + uint64(expectedChunks)*4
+	if uint64(len(hdr)) < hdrLen || uint64(totalPosLen) <= hdrLen {
+		return nil, fmt.Errorf("%w: chunked positions header truncated", ErrTextV3Corrupt)
+	}
+	if hdr[0] != textV3PosCodecChunkedMinLZ {
+		return nil, fmt.Errorf("%w: unknown chunked positions codec tag %d", ErrTextV3Corrupt, hdr[0])
+	}
+	numChunks := int(binary.LittleEndian.Uint32(hdr[1:5]))
+	if numChunks != expectedChunks {
+		return nil, fmt.Errorf("%w: chunked positions numChunks=%d want=%d", ErrTextV3Corrupt, numChunks, expectedChunks)
+	}
+	dataLen := uint64(totalPosLen) - hdrLen
+	endOffsets := make([]uint32, numChunks)
+	var prev uint32
+	for c := 0; c < numChunks; c++ {
+		off := binary.LittleEndian.Uint32(hdr[5+c*4 : 9+c*4])
+		if off <= prev || uint64(off) > dataLen {
+			return nil, fmt.Errorf("%w: chunked positions chunk %d end offset %d invalid (prev=%d dataLen=%d)", ErrTextV3Corrupt, c, off, prev, dataLen)
+		}
+		endOffsets[c] = off
+		prev = off
+	}
+	if uint64(prev) != dataLen {
+		return nil, fmt.Errorf("%w: chunked positions final end offset %d != dataLen %d", ErrTextV3Corrupt, prev, dataLen)
+	}
+	return endOffsets, nil
+}
+
+func decodeTextV3PosChunk(chunkBytes []byte, chunkDocs uint32, hasSubBlockSkip bool) (*textV3PosChunk, error) {
+	if len(chunkBytes) < 1 {
+		return nil, fmt.Errorf("%w: chunked position chunk missing codec tag", ErrTextV3Corrupt)
+	}
+	var raw []byte
+	switch chunkBytes[0] {
+	case textV3PosCodecRaw:
+		raw = chunkBytes[1:]
+	case textV3PosCodecMinLZ:
+		decoded, err := textV3MinLZDecompress(nil, chunkBytes[1:])
+		if err != nil {
+			return nil, fmt.Errorf("%w: decompress chunked minlz positions: %v", ErrTextV3Corrupt, err)
+		}
+		raw = decoded
+	default:
+		return nil, fmt.Errorf("%w: unknown chunked position chunk codec tag %d", ErrTextV3Corrupt, chunkBytes[0])
+	}
+	numBlocks, blockOffsets, err := parseTextV3PosRawBlocks(raw, chunkDocs, hasSubBlockSkip)
+	if err != nil {
+		return nil, err
+	}
+	return &textV3PosChunk{
+		raw:          raw,
+		numBlocks:    numBlocks,
+		docCount:     chunkDocs,
+		blockOffsets: blockOffsets,
+	}, nil
+}
+
+func parseTextV3PosRawBlocks(raw []byte, docCount uint32, hasSubBlockSkip bool) (int, []int, error) {
+	if len(raw) < 4 {
+		return 0, nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, len(raw))
+	}
+
+	numBlocks := int(binary.LittleEndian.Uint32(raw[0:4]))
+	expectedBlocks := (int(docCount) + textV3BlockSize - 1) / textV3BlockSize
+	if numBlocks <= 0 || numBlocks != expectedBlocks {
+		return 0, nil, fmt.Errorf("%w: positions numBlocks=%d want=%d", ErrTextV3Corrupt, numBlocks, expectedBlocks)
+	}
+	headerSize := 4 + uint64(numBlocks)*4
+	if headerSize > uint64(len(raw)) {
+		return 0, nil, fmt.Errorf("%w: positions block table truncated", ErrTextV3Corrupt)
+	}
+
+	blockOffsets := make([]int, numBlocks+1)
+	curOff := int(headerSize)
+	blockOffsets[0] = curOff
+	for b := 0; b < numBlocks; b++ {
+		bl := binary.LittleEndian.Uint32(raw[4+b*4 : 8+b*4])
+		if bl == 0 || uint64(curOff)+uint64(bl) > uint64(len(raw)) {
+			return 0, nil, fmt.Errorf("%w: positions block %d length out of bounds", ErrTextV3Corrupt, b)
+		}
+		curOff += int(bl)
+		blockOffsets[b+1] = curOff
+	}
+	if curOff != len(raw) {
+		return 0, nil, fmt.Errorf("%w: positions payload len mismatch", ErrTextV3Corrupt)
+	}
+
+	if hasSubBlockSkip {
+		for b := 0; b < numBlocks; b++ {
+			blockStart := blockOffsets[b]
+			blockEnd := blockOffsets[b+1]
+			blockDocs := textV3BlockSize
+			if b == numBlocks-1 {
+				rem := int(docCount) - b*textV3BlockSize
+				if rem < blockDocs {
+					blockDocs = rem
+				}
+			}
+			numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
+			subHeaderBytes := (numSub - 1) * 4
+			if blockStart+subHeaderBytes >= blockEnd {
+				return 0, nil, fmt.Errorf("%w: positions block %d sub-block header truncated", ErrTextV3Corrupt, b)
+			}
+			dataLen := uint64(blockEnd - (blockStart + subHeaderBytes))
+			var prevSub uint32
+			for s := 0; s < numSub-1; s++ {
+				subOff := binary.LittleEndian.Uint32(raw[blockStart+s*4 : blockStart+(s+1)*4])
+				if subOff == 0 || uint64(subOff) >= dataLen || (s > 0 && subOff <= prevSub) {
+					return 0, nil, fmt.Errorf("%w: positions block %d sub-block offset %d invalid", ErrTextV3Corrupt, b, s)
+				}
+				prevSub = subOff
+			}
+		}
+	}
+	return numBlocks, blockOffsets, nil
+}
+
 func (r *TextV3Reader) parsePositionsIter(raw []byte, info TextV3TermInfo) (*TextV3PositionIter, error) {
+	if r.hasChunkedMinLZPositions() {
+		endOffsets, err := parseTextV3PosChunkHeader(raw, info.DocFreq, uint32(len(raw)))
+		if err != nil {
+			return nil, err
+		}
+		numChunks := len(endOffsets)
+		dataBase := 1 + 4 + numChunks*4
+		hasSubBlockSkip := r.hasPosBlockSkip()
+		chunks := make([]*textV3PosChunk, numChunks)
+		for c := 0; c < numChunks; c++ {
+			cStart := 0
+			if c > 0 {
+				cStart = int(endOffsets[c-1])
+			}
+			cEnd := int(endOffsets[c])
+			ch, err := decodeTextV3PosChunk(raw[dataBase+cStart:dataBase+cEnd], textV3PosChunkDocCount(info.DocFreq, c), hasSubBlockSkip)
+			if err != nil {
+				return nil, err
+			}
+			chunks[c] = ch
+		}
+		return &TextV3PositionIter{
+			chunked:         true,
+			numChunks:       numChunks,
+			docCount:        info.DocFreq,
+			hasSubBlockSkip: hasSubBlockSkip,
+			chunks:          chunks,
+			curBlock:        -1,
+			curInBlock:      -1,
+			curDocIndex:     -1,
+		}, nil
+	}
 	if r.hasZSTDPositions() {
 		if len(raw) < 1 {
 			return nil, fmt.Errorf("%w: positions slice missing codec tag", ErrTextV3Corrupt)
@@ -2530,62 +3210,11 @@ func (r *TextV3Reader) parsePositionsIter(raw []byte, info TextV3TermInfo) (*Tex
 			return nil, fmt.Errorf("%w: unknown minlz positions codec tag %d", ErrTextV3Corrupt, raw[0])
 		}
 	}
-	if len(raw) < 4 {
-		return nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, len(raw))
-	}
-
-	numBlocks := int(binary.LittleEndian.Uint32(raw[0:4]))
-	expectedBlocks := (int(info.DocFreq) + textV3BlockSize - 1) / textV3BlockSize
-	if numBlocks <= 0 || numBlocks != expectedBlocks {
-		return nil, fmt.Errorf("%w: positions numBlocks=%d want=%d", ErrTextV3Corrupt, numBlocks, expectedBlocks)
-	}
-	headerSize := 4 + uint64(numBlocks)*4
-	if headerSize > uint64(len(raw)) {
-		return nil, fmt.Errorf("%w: positions block table truncated", ErrTextV3Corrupt)
-	}
-
-	blockOffsets := make([]int, numBlocks+1)
-	curOff := int(headerSize)
-	blockOffsets[0] = curOff
-	for b := 0; b < numBlocks; b++ {
-		bl := binary.LittleEndian.Uint32(raw[4+b*4 : 8+b*4])
-		if bl == 0 || uint64(curOff)+uint64(bl) > uint64(len(raw)) {
-			return nil, fmt.Errorf("%w: positions block %d length out of bounds", ErrTextV3Corrupt, b)
-		}
-		curOff += int(bl)
-		blockOffsets[b+1] = curOff
-	}
-	if curOff != len(raw) {
-		return nil, fmt.Errorf("%w: positions payload len mismatch", ErrTextV3Corrupt)
-	}
 
 	hasSubBlockSkip := r.hasPosBlockSkip()
-	if hasSubBlockSkip {
-		for b := 0; b < numBlocks; b++ {
-			blockStart := blockOffsets[b]
-			blockEnd := blockOffsets[b+1]
-			blockDocs := textV3BlockSize
-			if b == numBlocks-1 {
-				rem := int(info.DocFreq) - b*textV3BlockSize
-				if rem < blockDocs {
-					blockDocs = rem
-				}
-			}
-			numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
-			subHeaderBytes := (numSub - 1) * 4
-			if blockStart+subHeaderBytes >= blockEnd {
-				return nil, fmt.Errorf("%w: positions block %d sub-block header truncated", ErrTextV3Corrupt, b)
-			}
-			dataLen := uint64(blockEnd - (blockStart + subHeaderBytes))
-			var prevSub uint32
-			for s := 0; s < numSub-1; s++ {
-				subOff := binary.LittleEndian.Uint32(raw[blockStart+s*4 : blockStart+(s+1)*4])
-				if subOff == 0 || uint64(subOff) >= dataLen || (s > 0 && subOff <= prevSub) {
-					return nil, fmt.Errorf("%w: positions block %d sub-block offset %d invalid", ErrTextV3Corrupt, b, s)
-				}
-				prevSub = subOff
-			}
-		}
+	numBlocks, blockOffsets, err := parseTextV3PosRawBlocks(raw, info.DocFreq, hasSubBlockSkip)
+	if err != nil {
+		return nil, err
 	}
 
 	return &TextV3PositionIter{
@@ -2600,6 +3229,13 @@ func (r *TextV3Reader) parsePositionsIter(raw []byte, info TextV3TermInfo) (*Tex
 	}, nil
 }
 
+type textV3PosChunk struct {
+	raw          []byte
+	numBlocks    int
+	docCount     uint32
+	blockOffsets []int
+}
+
 // TextV3PositionIter iterates or seeks per-document token positions for a term,
 // aligned with the 128-doc posting blocks.
 type TextV3PositionIter struct {
@@ -2609,12 +3245,29 @@ type TextV3PositionIter struct {
 	blockOffsets    []int
 	hasSubBlockSkip bool
 
+	chunked   bool
+	numChunks int
+	chunks    []*textV3PosChunk
+
 	curBlock    int
 	curInBlock  int
 	curByteOff  int // byte offset right after curInBlock in curBlock
 	curDocIndex int
 	buf         []uint32
 	err         error
+}
+
+func (it *TextV3PositionIter) loadedChunkCount() int {
+	if it == nil || !it.chunked {
+		return 0
+	}
+	n := 0
+	for _, ch := range it.chunks {
+		if ch != nil {
+			n++
+		}
+	}
+	return n
 }
 
 // DocCount returns the total number of documents in this positions stream.
@@ -2682,18 +3335,43 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 		return it.buf, nil
 	}
 
-	blockStart := it.blockOffsets[targetBlock]
-	blockEnd := it.blockOffsets[targetBlock+1]
-	var off int
-	var startInBlock int
-	if it.hasSubBlockSkip {
-		blockDocs := textV3BlockSize
+	var raw []byte
+	var blockStart, blockEnd int
+	var blockDocs int
+	if it.chunked {
+		chunkIdx := docIndexInTerm / textV3PosChunkDocs
+		if chunkIdx < 0 || chunkIdx >= len(it.chunks) || it.chunks[chunkIdx] == nil {
+			return nil, fmt.Errorf("collections: position chunk %d for docIndex %d was not loaded", chunkIdx, docIndexInTerm)
+		}
+		ch := it.chunks[chunkIdx]
+		inChunkDoc := docIndexInTerm % textV3PosChunkDocs
+		localBlock := inChunkDoc / textV3BlockSize
+		raw = ch.raw
+		blockStart = ch.blockOffsets[localBlock]
+		blockEnd = ch.blockOffsets[localBlock+1]
+		blockDocs = textV3BlockSize
+		if localBlock == ch.numBlocks-1 {
+			rem := int(ch.docCount) - localBlock*textV3BlockSize
+			if rem < blockDocs {
+				blockDocs = rem
+			}
+		}
+	} else {
+		raw = it.raw
+		blockStart = it.blockOffsets[targetBlock]
+		blockEnd = it.blockOffsets[targetBlock+1]
+		blockDocs = textV3BlockSize
 		if targetBlock == it.numBlocks-1 {
 			rem := int(it.docCount) - targetBlock*textV3BlockSize
 			if rem < blockDocs {
 				blockDocs = rem
 			}
 		}
+	}
+
+	var off int
+	var startInBlock int
+	if it.hasSubBlockSkip {
 		numSub := (blockDocs + textV3PosSubBlockSize - 1) / textV3PosSubBlockSize
 		subHeaderBytes := (numSub - 1) * 4
 		dataStart := blockStart + subHeaderBytes
@@ -2705,7 +3383,7 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 			if targetSub == 0 {
 				off = dataStart
 			} else {
-				subRel := int(binary.LittleEndian.Uint32(it.raw[blockStart+(targetSub-1)*4 : blockStart+targetSub*4]))
+				subRel := int(binary.LittleEndian.Uint32(raw[blockStart+(targetSub-1)*4 : blockStart+targetSub*4]))
 				off = dataStart + subRel
 			}
 			startInBlock = targetSub * textV3PosSubBlockSize
@@ -2720,13 +3398,13 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 
 	// Skip entries [startInBlock, targetInBlock) without allocating.
 	for i := startInBlock; i < targetInBlock; i++ {
-		tf, n := binary.Uvarint(it.raw[off:blockEnd])
+		tf, n := binary.Uvarint(raw[off:blockEnd])
 		if n <= 0 || tf == 0 {
 			return nil, fmt.Errorf("%w: corrupt position tf in block %d", ErrTextV3Corrupt, targetBlock)
 		}
 		off += n
 		for p := uint64(0); p < tf; p++ {
-			_, pn := binary.Uvarint(it.raw[off:blockEnd])
+			_, pn := binary.Uvarint(raw[off:blockEnd])
 			if pn <= 0 {
 				return nil, fmt.Errorf("%w: corrupt position delta in block %d", ErrTextV3Corrupt, targetBlock)
 			}
@@ -2735,7 +3413,7 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 	}
 
 	// Decode targetInBlock.
-	tf, n := binary.Uvarint(it.raw[off:blockEnd])
+	tf, n := binary.Uvarint(raw[off:blockEnd])
 	if n <= 0 || tf == 0 || tf > uint64(blockEnd-off) {
 		return nil, fmt.Errorf("%w: corrupt position tf at doc %d", ErrTextV3Corrupt, docIndexInTerm)
 	}
@@ -2744,7 +3422,7 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 	it.buf = it.buf[:0]
 	var prev uint32
 	for p := uint64(0); p < tf; p++ {
-		v, pn := binary.Uvarint(it.raw[off:blockEnd])
+		v, pn := binary.Uvarint(raw[off:blockEnd])
 		if pn <= 0 || v > uint64(^uint32(0)) {
 			return nil, fmt.Errorf("%w: corrupt position delta at doc %d", ErrTextV3Corrupt, docIndexInTerm)
 		}

@@ -6181,7 +6181,7 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | ASCII `"T3IX"` |
 | `4` | 4 | `version` | `uint32(1)` |
-| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon` (mutually exclusive with `minlzLexicon`); Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`, mutually exclusive with `minlzPositions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`); Bit `5` (`0x20`): `minlzLexicon` (mutually exclusive with `zstdLexicon`); Bit `6` (`0x40`): `minlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon` (mutually exclusive with `minlzLexicon`); Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`, mutually exclusive with `minlzPositions` and `chunkedMinlzPositions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`); Bit `5` (`0x20`): `minlzLexicon` (mutually exclusive with `zstdLexicon`); Bit `6` (`0x40`): `minlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions` and `chunkedMinlzPositions`); Bit `7` (`0x80`): `chunkedMinlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions` and `minlzPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
 | `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
 
 ### Contiguous Postings Section
@@ -6221,9 +6221,29 @@ occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
     validated with `minlz.IsMinLZ` and capped at `256 MiB` before allocation.
   - Any other codec tag, codec mismatch against the header flag, or corrupt
     compressed frame fails closed with `ErrTextV3Corrupt`.
-- When both `zstdPositions` and `minlzPositions` are clear, the slice is the raw
-  uncompressed position payload directly (100% backward-compatible with
-  `flags=0/1`).
+- When `chunkedMinlzPositions` (`flags & (1<<7)`) is set, each term's slice is
+  split into independent `4096`-document chunks (`numChunks = ceil(docFreq / 4096)`,
+  each covering up to `32` contiguous 128-doc posting blocks) so sparse phrase
+  queries (`ReadPositionsForDocIndices` / `ReadPositionsBatchForDocIndices`) can
+  fetch and decompress only the referenced chunks:
+  - Byte `0`: outer codec tag `3` (`chunkedMinlz`).
+  - `numChunks` (`uint32` LE, must equal `ceil(docFreq / 4096)`).
+  - `chunkEndOffsets` (`numChunks` `uint32` LE entries): strictly increasing
+    cumulative byte end-offsets relative to the start of the chunk data area
+    (`1 + 4 + numChunks*4`), with `chunkEndOffsets[numChunks-1]` equal to the
+    remaining slice length.
+  - `numChunks` independently encoded chunk payloads. Each chunk begins with a
+    1-byte per-chunk codec tag (`0` = raw uncompressed chunk payload, used when
+    `< 128 B`, `> min(256 MiB, minlz.MaxBlockSize)`, or incompressible; `2` =
+    MinLZ block encoded with `minlz.LevelBalancedSIMD`, validated with
+    `minlz.IsMinLZ` and capped at `256 MiB` before allocation). Each decoded
+    chunk has the exact uncompressed position payload layout below for its
+    `chunkDocs` documents (`min(4096, docFreq - c*4096)`).
+  - Any unknown codec tag, invalid `numChunks` / `chunkEndOffsets`, or corrupt
+    MinLZ chunk fails closed with `ErrTextV3Corrupt`.
+- When `zstdPositions`, `minlzPositions`, and `chunkedMinlzPositions` are all
+  clear, the slice is the raw uncompressed position payload directly (100%
+  backward-compatible with `flags=0/1`).
 - Uncompressed position payload layout:
   - `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
   - `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
