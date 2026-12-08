@@ -148,7 +148,7 @@ each workload as scoped evidence from its linked benchmark, not as one combined
 benchmark suite.
 
 Latest persistent 3-tier deep benchmark HTML reports (updated in place on each
-deep-bench refresh, currently Sprint 32 `--tier large` `1MM` commit `8da93fe3a`
+deep-bench refresh, currently Sprint 33 `--tier large` `1MM` commit `f5bca615b`
 on bare-metal `host111` AMD Ryzen 7 9700X NVMe ext4, MongoDB `v9.0.8`):
 
 - [Relaxed WAL Deep Report (`command_wal_relaxed`)](docs/benchmarks/deep_report_relaxed.html)
@@ -243,39 +243,39 @@ retains its original commands, repeats and limitations.
 
 ### Indexed Collection Insert Workload
 
-Two secondary indexes, December 7 Sprint 32 `--tier large` deep benchmark
-refresh (`host111` AMD Ryzen 7 9700X NVMe ext4, commit `8da93fe3a`, `1,000,000`
+Two secondary indexes, December 7 Sprint 33 `--tier large` deep benchmark
+refresh (`host111` AMD Ryzen 7 9700X NVMe ext4, commit `f5bca615b`, `1,000,000`
 documents, batch size `16000`, `-count 1`, and `command_wal_relaxed` for
 TreeDB). `docs/sec` is the timed insert measurement for the value-log outer-leaf
 layout with default-on value-log compression (`#6419`); post-insert B/doc
-measures settled storage immediately after insert/checkpoint (`24.6`–`35.7`
+measures settled storage immediately after insert/checkpoint (`24.4`–`35.7`
 B/doc vs. SQLite `175.6`–`262.2` B/doc). Compacted B/doc uses
-`treedb_vlog_rewrite` for TreeDB (`21.5`–`28.4` B/doc; `22.0`–`29.2` B/doc
-after `leafgen_pack_gc`) and SQLite after `VACUUM`.
+`online_one_pass_maintenance` for TreeDB (`22.0`–`29.2` B/doc; `12.5` B/doc
+exhaustive compact on `template-v1`) and SQLite after `VACUUM`.
 
 | engine / format | layout | docs/sec | post-insert B/doc | compacted B/doc |
 | --- | --- | ---: | ---: | ---: |
-| TreeDB template-v1 | data and index outer leaves in value log | 1,607,976 | 24.6 | 21.5 |
-| TreeDB BSON | data and index outer leaves in value log | 1,798,561 | 25.2 | 22.0 |
-| TreeDB JSON | data and index outer leaves in value log | 1,603,335 | 35.7 | 28.4 |
-| SQLite native columns | WAL normal | 667,111 | 175.6 | 156.4 |
-| SQLite JSON | WAL normal | 587,199 | 262.2 | 231.4 |
+| TreeDB template-v1 | data and index outer leaves in value log | 1,264,862 | 24.4 | 22.0 |
+| TreeDB BSON | data and index outer leaves in value log | 1,514,463 | 29.6 | 22.8 |
+| TreeDB JSON | data and index outer leaves in value log | 1,318,044 | 35.7 | 29.2 |
+| SQLite native columns | WAL normal | 656,599 | 175.6 | 156.4 |
+| SQLite JSON | WAL normal | 582,072 | 262.2 | 231.4 |
 
 In the same `1,000,000`-doc refresh across `0`, `1`, and `2` secondary indexes,
-TreeDB reaches **`3,727,171`** docs/s (`JSON`), **`3,312,355`** (`template-v1`),
-and **`2,932,551`** (`BSON`) at `0` indexes in `relaxed` (`2.54x–3.23x` SQLite
-native), **`8,417,508`** docs/s (`JSON`), **`7,032,349`** (`template-v1`), and
-**`6,743,088`** (`BSON`) at `0` indexes in `no_wal_fast` (`5.82x–7.26x` SQLite
-native), and **`1,964,251`–`2,158,895`** docs/s at `0` indexes in `durable`
-(`2.67x–2.94x` SQLite `WAL FULL` native). At `2` indexes, `no_wal_fast` reaches
-`2,073,828` (`BSON`) and `2,011,263` (`template-v1`, `2.98x` SQLite native /
-`3.40x` SQLite JSON), and `command_wal_durable` reaches **`997,009`**
-(`template-v1`), **`985,222`** (`JSON`), and **`957,854`** (`BSON`, `2.13x–2.22x`
-SQLite `WAL FULL` native).
+TreeDB reaches **`3,474,635`** docs/s (`JSON`), **`3,104,626`** (`template-v1`),
+and **`2,832,059`** (`BSON`) at `0` indexes in `relaxed` (`2.43x–2.98x` SQLite
+native), **`7,830,854`** docs/s (`JSON`), **`7,112,376`** (`template-v1`), and
+**`6,816,633`** (`BSON`) at `0` indexes in `no_wal_fast` (`5.91x–6.78x` SQLite
+native), and **`1,052,853`–`1,093,613`** docs/s at `0` indexes in `durable`
+(`1.47x–1.52x` SQLite `WAL FULL` native). At `2` indexes, `no_wal_fast` reaches
+`2,012,882` (`template-v1`, `3.01x` SQLite native / `3.43x` SQLite JSON) and
+`1,951,600` (`BSON`), and `command_wal_durable` reaches **`1,132,888`**
+(`template-v1`, `2.56x` SQLite `WAL FULL` native), **`1,055,743`** (`BSON`),
+and **`766,871`** (`JSON`).
 
 Source:
-[December 7 Sprint 32 deep benchmark refresh](docs/benchmarks/s32_deep_bench_refresh_2026-12-07.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)
-(prior [Sprint 31 refresh](docs/benchmarks/s31_deep_bench_refresh_2026-12-06.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)).
+[December 7 Sprint 33 deep benchmark refresh](docs/benchmarks/s33_deep_bench_refresh_2026-12-07.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)
+(prior [Sprint 32 refresh](docs/benchmarks/s32_deep_bench_refresh_2026-12-07.md#1-indexed-collection-insert-workload-1000000-docs-batch-size-16000)).
 
 ### Collection Read And Lookup Workload
 
