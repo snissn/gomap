@@ -114,19 +114,23 @@ func buildDynamicTopKPartOrder(parts []queryReadyExecutionPart, valueCol string,
 type queryReadyDynamicTopKState struct {
 	isMin       bool
 	topK        int
+	domain      *queryReadyExecutionDomain
 	cutoff      atomic.Int64
 	hasFullK    atomic.Bool
 	mu          sync.Mutex
 	bestByGroup map[int]int64
-	valsScratch []int64
+	worstGroup  int
+	worstVal    int64
+	worstKey    string
 }
 
-func newQueryReadyDynamicTopKState(isMin bool, topK int) *queryReadyDynamicTopKState {
+func newQueryReadyDynamicTopKState(isMin bool, topK int, domain *queryReadyExecutionDomain) *queryReadyDynamicTopKState {
 	s := &queryReadyDynamicTopKState{
 		isMin:       isMin,
 		topK:        topK,
-		bestByGroup: make(map[int]int64, topK*2),
-		valsScratch: make([]int64, 0, topK*2),
+		domain:      domain,
+		bestByGroup: make(map[int]int64, topK+1),
+		worstGroup:  -1,
 	}
 	if isMin {
 		s.cutoff.Store(math.MaxInt64)
@@ -136,21 +140,51 @@ func newQueryReadyDynamicTopKState(isMin bool, topK int) *queryReadyDynamicTopKS
 	return s
 }
 
-// offer records a candidate (group, value) pair while keeping all groups whose
-// current best value is <= cutoff (for MIN) or >= cutoff (for MAX), preserving
-// exact tie-breaking for all groups tied at the Kth boundary.
+func (s *queryReadyDynamicTopKState) isBetter(valA int64, keyA string, valB int64, keyB string) bool {
+	if valA != valB {
+		if s.isMin {
+			return valA < valB
+		}
+		return valA > valB
+	}
+	return keyA < keyB
+}
+
+func (s *queryReadyDynamicTopKState) recomputeWorstLocked() {
+	first := true
+	var wg int
+	var wv int64
+	var wk string
+	for g, v := range s.bestByGroup {
+		k := s.domain.valueAt(g)
+		if first || s.isBetter(wv, wk, v, k) {
+			first = false
+			wg, wv, wk = g, v, k
+		}
+	}
+	s.worstGroup = wg
+	s.worstVal = wv
+	s.worstKey = wk
+	s.cutoff.Store(wv)
+	s.hasFullK.Store(true)
+}
+
+// offer records a candidate (group, value) pair while retaining strictly at most
+// topK distinct groups under the exact (value ASC/DESC, Key ASC) ordering.
+// Keeping at most topK entries bounds both memory and mutex work to O(topK)
+// even when all rows share the same value (high-cardinality ties at cutoff).
 func (s *queryReadyDynamicTopKState) offer(group int, val int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.hasFullK.Load() {
-		curCutoff := s.cutoff.Load()
+	full := s.hasFullK.Load()
+	if full {
 		if s.isMin {
-			if val > curCutoff {
+			if val > s.worstVal {
 				return
 			}
 		} else {
-			if val < curCutoff {
+			if val < s.worstVal {
 				return
 			}
 		}
@@ -167,36 +201,29 @@ func (s *queryReadyDynamicTopKState) offer(group int, val int64) {
 			}
 		}
 		s.bestByGroup[group] = val
-	} else {
-		s.bestByGroup[group] = val
-	}
-
-	if len(s.bestByGroup) < s.topK {
+		if full && group == s.worstGroup {
+			s.recomputeWorstLocked()
+		}
 		return
 	}
 
-	vals := s.valsScratch[:0]
-	for _, v := range s.bestByGroup {
-		vals = append(vals, v)
-	}
-	slices.Sort(vals)
-	var kth int64
-	if s.isMin {
-		kth = vals[s.topK-1]
-	} else {
-		kth = vals[len(vals)-s.topK]
-	}
-	s.valsScratch = vals
-
-	if !s.hasFullK.Load() || (s.isMin && kth < s.cutoff.Load()) || (!s.isMin && kth > s.cutoff.Load()) {
-		s.cutoff.Store(kth)
-		s.hasFullK.Store(true)
-		for g, v := range s.bestByGroup {
-			if (s.isMin && v > kth) || (!s.isMin && v < kth) {
-				delete(s.bestByGroup, g)
-			}
+	if !full {
+		s.bestByGroup[group] = val
+		if len(s.bestByGroup) == s.topK {
+			s.recomputeWorstLocked()
 		}
+		return
 	}
+
+	// Map already holds exactly topK distinct groups. For val == worstVal,
+	// only admit group if its key strictly precedes worstKey (Key ASC tie-break).
+	key := s.domain.valueAt(group)
+	if !s.isBetter(val, key, s.worstVal, s.worstKey) {
+		return
+	}
+	delete(s.bestByGroup, s.worstGroup)
+	s.bestByGroup[group] = val
+	s.recomputeWorstLocked()
 }
 
 func directRowAbsent(absent []byte, row int) bool {
@@ -262,7 +289,7 @@ func (r *QueryReadyOperator) runDirectTopKMinMax(stats QueryReadyExecutionStats)
 	}
 	isMin := r.request.Kind == QueryReadyOperatorGroupMinInt64
 	partOrder := buildDynamicTopKPartOrder(r.parts, r.request.ValueColumn, isMin)
-	state := newQueryReadyDynamicTopKState(isMin, r.request.TopK)
+	state := newQueryReadyDynamicTopKState(isMin, r.request.TopK, &r.groupDomain)
 
 	workers := min(runtime.GOMAXPROCS(0), len(partOrder))
 	if workers < 1 {

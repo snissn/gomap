@@ -244,4 +244,44 @@ func TestQueryReadyDynamicTopKMinMax_ParityTiesEdgesAndPruning(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("ConstantValueHighCardinalityTiesBounded", func(t *testing.T) {
+		const nGroups = 2000
+		rows := make([]dynamicTopKTestRow, nGroups)
+		for i := 0; i < nGroups; i++ {
+			// Reverse lexicographic insertion order so earlier groups are replaced by smaller keys.
+			rows[i] = dynamicTopKTestRow{
+				did:   fmt.Sprintf("did:plc:const_%05d", nGroups-1-i),
+				kind:  "commit",
+				op:    "create",
+				event: "app.bsky.feed.post",
+				ts:    1725500000000000,
+			}
+		}
+		reader := buildDynamicTopKBaseReader(t, [][]dynamicTopKTestRow{rows})
+		req := QueryReadyOperatorRequest{
+			Kind:              QueryReadyOperatorGroupMinInt64,
+			GroupColumn:       "did",
+			ValueColumn:       "time_us",
+			TopK:              5,
+			Order:             QueryReadyOrderInt64Asc,
+			SkipEmptyGroupKey: true,
+			Predicates:        queryReadyPostPredicates(),
+		}
+		op, err := PrepareQueryReadyOperator(reader, req)
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		res, err := op.Run()
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		want := referenceGroupMinMaxTopK([][]dynamicTopKTestRow{rows}, true, 5, true, true)
+		if !slices.Equal(res.Groups, want) {
+			t.Fatalf("constant-value ties mismatch:\ngot =%+v\nwant=%+v", res.Groups, want)
+		}
+		if res.Stats.GroupsConsidered > 5 {
+			t.Fatalf("expected bounded candidate retention <= TopK (5), got GroupsConsidered=%d", res.Stats.GroupsConsidered)
+		}
+	})
 }
