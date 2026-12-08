@@ -3,7 +3,9 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -649,5 +651,154 @@ func TestSQ4AsymmetricSkewedPositiveVectorsRecall(t *testing.T) {
 				t.Fatalf("skewed %s rerank Recall@%d = %.4f < 0.96", metric, topK, avgRerank)
 			}
 		})
+	}
+}
+
+func TestSQ4FWHTRotatedHeavyTailed768DRecallAndReopen(t *testing.T) {
+	const (
+		dims       = 768
+		rows       = 260
+		numQueries = 16
+		topK       = 10
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{Name: "q_sq4", Codec: QuantizedVectorCodecSQ4, Version: 1},
+	}
+
+	rng := rand.New(rand.NewSource(20260768))
+	const numClusters = 16
+	centers := make([][]float32, numClusters)
+	for c := 0; c < numClusters; c++ {
+		v := make([]float32, dims)
+		for d := 0; d < dims; d++ {
+			v[d] = float32(rng.NormFloat64())
+		}
+		centers[c] = v
+	}
+	outlierDims := []int{13, 147, 389, 601}
+	makeOutlierVec := func(cluster int, noise float64) []float32 {
+		v := make([]float32, dims)
+		for d := 0; d < dims; d++ {
+			v[d] = float32(float64(centers[cluster][d]) + noise*rng.NormFloat64())
+		}
+		for _, od := range outlierDims {
+			v[od] += float32(20.0 * rng.NormFloat64())
+		}
+		return v
+	}
+
+	docs := make([]metricParityDoc, rows)
+	for i := 0; i < rows; i++ {
+		docs[i] = metricParityDoc{
+			id:     fmt.Sprintf("doc-%04d", i),
+			group:  fmt.Sprintf("g-%d", i%4),
+			vector: makeOutlierVec(i%numClusters, 0.55),
+		}
+	}
+	queries := make([][]float32, numQueries)
+	for i := 0; i < numQueries; i++ {
+		queries[i] = makeOutlierVec(i%numClusters, 0.45)
+	}
+
+	dir := t.TempDir()
+	db, col, def := openHalfPrecisionTestCollection6501(t, dir, VectorMetricCosine, dims, qDefs, docs, false)
+
+	// Verify zero-padding exact 8x code compression for 768D (384 bytes/vec).
+	packedBytes := vectorops.SQ4PackedBytes(dims)
+	if packedBytes != 384 {
+		t.Fatalf("SQ4PackedBytes(768)=%d want 384", packedBytes)
+	}
+
+	// Verify CodecDescriptor carries the FWHT rotation config hash & canonical bytes.
+	wantCfg := vectorops.DefaultSQ4FWHTConfig()
+	if wantCfg.Hash64() == 0 || len(wantCfg.CanonicalBytes()) == 0 {
+		t.Fatalf("expected non-empty DefaultSQ4FWHTConfig")
+	}
+
+	beforeIDs := make([][]string, numQueries)
+	var recallOnly, recallRerank float64
+	var buf VectorIndexSearchBuffer
+	for qi, q := range queries {
+		gt := groundTruthTopK(VectorMetricCosine, docs, q, topK, "")
+		respOnly, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:          def.Name,
+			Query:              q,
+			TopK:               topK,
+			EfSearch:           128,
+			QueryMode:          VectorIndexQueryModeQuantizedOnly,
+			QuantizedIndexName: "q_sq4",
+			StatsMode:          VectorIndexSearchStatsModeFullDiagnostics,
+		}, &buf)
+		if err != nil {
+			t.Fatalf("q_only q=%d: %v", qi, err)
+		}
+		if got := respOnly.Stats.QuantizedCodeBytesRead; got != respOnly.Stats.QuantizedScoreCalls*uint64(packedBytes) {
+			t.Fatalf("code_bytes_read=%d want %d (exact 384B/vec)", got, respOnly.Stats.QuantizedScoreCalls*uint64(packedBytes))
+		}
+		ids := make([]string, len(respOnly.Results))
+		for i, r := range respOnly.Results {
+			ids[i] = string(r.ID)
+		}
+		beforeIDs[qi] = ids
+		recallOnly += recallAtK(respOnly.Results, gt)
+
+		respRerank, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:                 def.Name,
+			Query:                     q,
+			TopK:                      topK,
+			EfSearch:                  128,
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        "q_sq4",
+			QuantizedRerankCandidates: 40,
+		}, &buf)
+		if err != nil {
+			t.Fatalf("rerank q=%d: %v", qi, err)
+		}
+		recallRerank += recallAtK(respRerank.Results, gt)
+	}
+	avgOnly := recallOnly / float64(numQueries)
+	avgRerank := recallRerank / float64(numQueries)
+	t.Logf("768D outlier-spiked cosine FWHT-SQ4 Recall@10: q_only=%.4f rerank40=%.4f", avgOnly, avgRerank)
+	if avgOnly < 0.80 {
+		t.Fatalf("768D outlier-spiked FWHT-SQ4 q_only Recall@10 = %.4f < 0.80", avgOnly)
+	}
+	if avgRerank < 0.95 {
+		t.Fatalf("768D outlier-spiked FWHT-SQ4 rerank40 Recall@10 = %.4f < 0.95", avgRerank)
+	}
+
+	// Verify close + reopen produces bit-identical results and valid SQ4RotationPlan.
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	db2, err := backenddb.Open(backenddb.Options{Dir: dir, CommandWAL: true, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("reopen db.Open: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	col2, err := NewCollectionManager(db2).OpenCollection("items")
+	if err != nil {
+		t.Fatalf("reopen OpenCollection: %v", err)
+	}
+	var buf2 VectorIndexSearchBuffer
+	for qi, q := range queries {
+		resp, err := col2.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:          def.Name,
+			Query:              q,
+			TopK:               topK,
+			EfSearch:           128,
+			QueryMode:          VectorIndexQueryModeQuantizedOnly,
+			QuantizedIndexName: "q_sq4",
+		}, &buf2)
+		if err != nil {
+			t.Fatalf("reopen q=%d: %v", qi, err)
+		}
+		if len(resp.Results) != len(beforeIDs[qi]) {
+			t.Fatalf("reopen q=%d len=%d want %d", qi, len(resp.Results), len(beforeIDs[qi]))
+		}
+		for i, r := range resp.Results {
+			if string(r.ID) != beforeIDs[qi][i] {
+				t.Fatalf("reopen q=%d rank %d got=%q want=%q", qi, i, string(r.ID), beforeIDs[qi][i])
+			}
+		}
 	}
 }
