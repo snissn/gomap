@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"slices"
 	"strings"
@@ -241,5 +242,35 @@ func TestOrderBy_PhysicalPartSortingAndZoneMapPruning(t *testing.T) {
 	}
 	if cnt != 0 {
 		t.Fatalf("out-of-range count = %d, want 0", cnt)
+	}
+}
+
+func TestOrderBy_ShowCreateTableWithSearchPath(t *testing.T) {
+	dir := t.TempDir()
+	_, db, closeFn := orderbyOpenDB(t, dir, true)
+	defer closeFn()
+
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `CREATE SCHEMA tenant`); err != nil {
+		t.Fatalf("CREATE SCHEMA tenant: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `SET search_path TO tenant`); err != nil {
+		t.Fatalf("SET search_path: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE events (tenant_id BIGINT NOT NULL, ts BIGINT NOT NULL) ENGINE = column ORDER BY (tenant_id, ts)`); err != nil {
+		t.Fatalf("CREATE TABLE events: %v", err)
+	}
+	var tbl, ddl string
+	if err := conn.QueryRowContext(ctx, `SHOW CREATE TABLE events`).Scan(&tbl, &ddl); err != nil {
+		t.Fatalf("SHOW CREATE TABLE events with search_path: %v", err)
+	}
+	if !strings.Contains(ddl, "ORDER BY (tenant_id, ts)") {
+		t.Fatalf("SHOW CREATE TABLE events = (%q, %q), want ORDER BY (tenant_id, ts)", tbl, ddl)
 	}
 }
