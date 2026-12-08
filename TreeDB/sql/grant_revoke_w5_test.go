@@ -83,7 +83,7 @@ func TestGrantRevokeW5_Exec(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	for _, q := range []string{
-		`CREATE TABLE t (id INT PRIMARY KEY, a TEXT)`,
+		`CREATE TABLE t (id INT PRIMARY KEY, a TEXT) ENGINE = row`,
 		`CREATE VIEW v AS SELECT id FROM t`,
 		`INSERT INTO t (id, a) VALUES (1, 'x')`,
 	} {
