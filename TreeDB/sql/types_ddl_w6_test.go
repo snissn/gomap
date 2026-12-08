@@ -240,12 +240,22 @@ func TestTypesDDLW6_CloseReopenPersistence(t *testing.T) {
 	w6TypesMustExec(t, db2, `DROP TYPE priority, coord`)
 }
 
+func w6TypesOpenNativeDB(t *testing.T) (*stdsql.DB, func()) {
+	t.Helper()
+	mgr, cleanup := openNativeSQLTestManager(t)
+	db := tdbsql.OpenDB(mgr)
+	return db, func() {
+		_ = db.Close()
+		cleanup()
+	}
+}
+
 func TestTypesDDLW6_OnConflictEnumValidation(t *testing.T) {
-	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	db, cleanup := w6TypesOpenNativeDB(t)
 	defer cleanup()
 
 	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
-	w6TypesMustExec(t, db, `CREATE TABLE moods (id INT PRIMARY KEY, m mood)`)
+	w6TypesMustExec(t, db, `CREATE TABLE moods (id INT PRIMARY KEY, m mood) ENGINE = row`)
 	w6TypesMustExec(t, db, `INSERT INTO moods (id, m) VALUES (1, 'happy')`)
 
 	// ON CONFLICT DO UPDATE with invalid enum label -> 22P02.
@@ -265,7 +275,7 @@ func TestTypesDDLW6_OnConflictEnumValidation(t *testing.T) {
 }
 
 func TestTypesDDLW6_TransactionalCreateTableBindings(t *testing.T) {
-	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	db, cleanup := w6TypesOpenNativeDB(t)
 	defer cleanup()
 
 	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
@@ -274,7 +284,7 @@ func TestTypesDDLW6_TransactionalCreateTableBindings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	if _, err := tx.Exec(`CREATE TABLE tx_moods (id INT PRIMARY KEY, m mood)`); err != nil {
+	if _, err := tx.Exec(`CREATE TABLE tx_moods (id INT PRIMARY KEY, m mood) ENGINE = row`); err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("CREATE TABLE in tx: %v", err)
 	}
