@@ -49,6 +49,14 @@ func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, false)
 	case fnJsonbInsert:
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, true)
+	case fnDateBin:
+		return ce.evalDateBin(tuple, meta, arena, semantics)
+	case fnPgSizeBytes:
+		return ce.evalPgSizeBytes(tuple, meta, arena, semantics)
+	case fnArrayFill:
+		return ce.evalArrayFill(tuple, meta, arena, semantics)
+	case fnRegexpSubstr:
+		return ce.evalRegexpSubstr(tuple, meta, arena, semantics)
 	default:
 		return NullValue(), nil
 	}
