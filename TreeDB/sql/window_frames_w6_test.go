@@ -433,6 +433,66 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 			t.Fatalf("big int row %d: got %+v, want %+v", i, gotBigInt[i], wantBigInt[i])
 		}
 	}
+
+	// Mixed int64 + larger float64 keys: int64 overflow boundary (MaxInt64 + 1) must stay finite.
+	ovfRows, err := db.Query(`
+		WITH t(id, k) AS (
+			VALUES (1, 9223372036854775806), (2, 9223372036854775807), (3, 9223372036854777856.0)
+		)
+		SELECT id, COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+		FROM t ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query mixed int64/float64 overflow range: %v", err)
+	}
+	defer func() { _ = ovfRows.Close() }()
+	wantOvf := []int64{2, 2, 1}
+	var gotOvf []int64
+	for ovfRows.Next() {
+		var id, c int64
+		if err := ovfRows.Scan(&id, &c); err != nil {
+			t.Fatalf("scan ovf: %v", err)
+		}
+		gotOvf = append(gotOvf, c)
+	}
+	if len(gotOvf) != len(wantOvf) {
+		t.Fatalf("ovf rows: got %v, want %v", gotOvf, wantOvf)
+	}
+	for i := range wantOvf {
+		if gotOvf[i] != wantOvf[i] {
+			t.Fatalf("ovf row %d: got %d, want %d", i, gotOvf[i], wantOvf[i])
+		}
+	}
+
+	// Infinite float64 keys (±Infinity) stay in their own 0 PRECEDING..0 FOLLOWING frame.
+	infRows, err := db.Query(`
+		WITH t(id, k) AS (
+			VALUES (1, CAST('-Infinity' AS DOUBLE PRECISION)), (2, 10.0), (3, CAST('Infinity' AS DOUBLE PRECISION))
+		)
+		SELECT id, COUNT(*) OVER (ORDER BY k ASC RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING)
+		FROM t ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query infinite float64 range: %v", err)
+	}
+	defer func() { _ = infRows.Close() }()
+	wantInf := []int64{1, 1, 1}
+	var gotInf []int64
+	for infRows.Next() {
+		var id, c int64
+		if err := infRows.Scan(&id, &c); err != nil {
+			t.Fatalf("scan inf: %v", err)
+		}
+		gotInf = append(gotInf, c)
+	}
+	if len(gotInf) != len(wantInf) {
+		t.Fatalf("inf rows: got %v, want %v", gotInf, wantInf)
+	}
+	for i := range wantInf {
+		if gotInf[i] != wantInf[i] {
+			t.Fatalf("inf row %d: got %d, want %d", i, gotInf[i], wantInf[i])
+		}
+	}
 }
 
 func TestWindowFramesW6_GroupsMode(t *testing.T) {

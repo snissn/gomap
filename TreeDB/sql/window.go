@@ -1360,10 +1360,10 @@ func evalRangeFrameBound(
 			return nonNullStart + idx, nil
 		}
 
-		// Preserve exact integer precision when combining integer/float RANGE keys
-		// and offsets (e.g. int64 > 2^53 with float64 0.0 or fractional offsets).
+		// Preserve exact numeric precision and avoid integer-type overflow sentinels
+		// across all finite int64/uint64/float64 RANGE keys and offsets.
 		if curRat, okCur := numValueToBigRat(curVal); okCur {
-			if ovRat, okOv := numValueToBigRat(ov); okOv && (curVal.Kind == query.KindFloat64 || ov.Kind == query.KindFloat64) {
+			if ovRat, okOv := numValueToBigRat(ov); okOv {
 				targetRat := new(big.Rat)
 				if add {
 					targetRat.Add(curRat, ovRat)
@@ -1395,37 +1395,24 @@ func evalRangeFrameBound(
 			}
 		}
 
-		targetVal, infDir, err := addSubRangeOffset(curVal, ov, add, iv)
+		targetVal, err := addSubRangeOffset(curVal, ov, add, iv)
 		if err != nil {
 			return 0, err
 		}
 
-		cmpInOrder := func(k query.Value) int {
-			var c int
-			if infDir < 0 {
-				c = 1
-			} else if infDir > 0 {
-				c = -1
-			} else {
-				cmp, ok := query.CompareValues(k, targetVal, query.NullSemanticsSQL)
-				if !ok {
-					return 0
-				}
-				c = cmp
-			}
-			if desc {
-				c = -c
-			}
-			return c
-		}
-
 		span := nonNullEnd - nonNullStart
 		idx := sort.Search(span, func(j int) bool {
-			c := cmpInOrder(orderKeys[part[nonNullStart+j]][0])
-			if isEnd {
-				return c > 0
+			cmp, ok := query.CompareValues(orderKeys[part[nonNullStart+j]][0], targetVal, query.NullSemanticsSQL)
+			if !ok {
+				cmp = 0
 			}
-			return c >= 0
+			if desc {
+				cmp = -cmp
+			}
+			if isEnd {
+				return cmp > 0
+			}
+			return cmp >= 0
 		})
 		return nonNullStart + idx, nil
 	default:
@@ -1449,78 +1436,35 @@ func numValueToBigRat(v query.Value) (*big.Rat, bool) {
 	}
 }
 
-func addSubRangeOffset(curVal, ov query.Value, add bool, iv windowInterval) (query.Value, int, error) {
+func addSubRangeOffset(curVal, ov query.Value, add bool, iv windowInterval) (query.Value, error) {
 	if curVal.Kind == query.KindDateTime && ov.Kind == query.KindString {
 		t := time.UnixMilli(curVal.I64).UTC()
 		resT := addWindowIntervalToTime(t, iv, add)
-		return query.DateTimeValue(resT.UnixMilli()), 0, nil
-	}
-	if curVal.Kind == query.KindInt64 && ov.Kind == query.KindInt64 {
-		if add {
-			if curVal.I64 > math.MaxInt64-ov.I64 {
-				return query.Value{}, 1, nil
-			}
-			return query.Int64Value(curVal.I64 + ov.I64), 0, nil
-		}
-		if curVal.I64 < math.MinInt64+ov.I64 {
-			return query.Value{}, -1, nil
-		}
-		return query.Int64Value(curVal.I64 - ov.I64), 0, nil
+		return query.DateTimeValue(resT.UnixMilli()), nil
 	}
 	isNum := func(k query.ValueKind) bool {
 		return k == query.KindInt64 || k == query.KindUint64 || k == query.KindFloat64
 	}
 	if isNum(curVal.Kind) && isNum(ov.Kind) {
-		if curVal.Kind == query.KindFloat64 || ov.Kind == query.KindFloat64 {
-			cf, _ := curVal.AsFloat64()
-			of, _ := ov.AsFloat64()
-			f := cf - of
-			if add {
-				f = cf + of
-			}
-			if math.IsInf(f, 1) {
-				return query.Value{}, 1, nil
-			}
-			if math.IsInf(f, -1) {
-				return query.Value{}, -1, nil
-			}
-			return query.Float64Value(f), 0, nil
-		}
-		res := new(big.Int)
-		if curVal.Kind == query.KindUint64 {
-			res.SetUint64(curVal.U64)
-		} else {
-			res.SetInt64(curVal.I64)
-		}
-		off := new(big.Int)
-		if ov.Kind == query.KindUint64 {
-			off.SetUint64(ov.U64)
-		} else {
-			off.SetInt64(ov.I64)
-		}
+		// Non-finite float64 key or offset (±Inf / NaN): keep ±Inf as a real
+		// Float64Value so ±Inf == ±Inf remains in its own frame.
+		cf, _ := curVal.AsFloat64()
+		of, _ := ov.AsFloat64()
+		var f float64
 		if add {
-			res.Add(res, off)
+			f = cf + of
+			if math.IsNaN(f) && !math.IsNaN(cf) {
+				f = math.Inf(1) // -Inf + +Inf -> +Inf upper bound
+			}
 		} else {
-			res.Sub(res, off)
-		}
-		if curVal.Kind == query.KindUint64 {
-			if res.IsUint64() {
-				return query.Uint64Value(res.Uint64()), 0, nil
+			f = cf - of
+			if math.IsNaN(f) && !math.IsNaN(cf) {
+				f = math.Inf(-1) // +Inf - +Inf -> -Inf lower bound
 			}
-			if res.Sign() < 0 {
-				return query.Value{}, -1, nil
-			}
-			return query.Value{}, 1, nil
 		}
-		if res.IsInt64() {
-			return query.Int64Value(res.Int64()), 0, nil
-		}
-		if res.Sign() > 0 {
-			return query.Value{}, 1, nil
-		}
-		return query.Value{}, -1, nil
+		return query.Float64Value(f), nil
 	}
-	return query.Value{}, 0, fmt.Errorf("%w: RANGE with offset PRECEDING/FOLLOWING is not supported for column type %s and offset type %s", ErrUnsupportedSQL, curVal.Kind.String(), ov.Kind.String())
+	return query.Value{}, fmt.Errorf("%w: RANGE with offset PRECEDING/FOLLOWING is not supported for column type %s and offset type %s", ErrUnsupportedSQL, curVal.Kind.String(), ov.Kind.String())
 }
 
 type windowInterval struct {
