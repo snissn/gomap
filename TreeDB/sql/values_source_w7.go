@@ -448,3 +448,49 @@ func (ec *extendedExecCtx) evalValuesSetOp(stmt *SelectStmt, outer *outerScope) 
 		HasExtended: true,
 	}, outer)
 }
+
+func expandValuesSetOpFuncs(snap *funcCatalogSnapshot, so *valuesSetOp) (*valuesSetOp, bool, error) {
+	if so == nil {
+		return nil, false, nil
+	}
+	changed := false
+	cp := *so
+	if out, ch, err := mapSliceCOW(so.branches, func(br valuesSetOpBranch) (valuesSetOpBranch, bool, error) {
+		rhs, c, err := expandSelectStmtFuncs(snap, br.rhs)
+		if err != nil || !c {
+			return br, false, err
+		}
+		br.rhs = rhs
+		return br, true, nil
+	}); err != nil {
+		return nil, false, err
+	} else if ch {
+		cp.branches, changed = out, true
+	}
+	if out, ch, err := mapSliceCOW(so.orderBy, func(o OrderByItem) (OrderByItem, bool, error) {
+		ex, c, err := expandExprFuncs(snap, o.Expr, 0)
+		if err != nil || !c {
+			return o, false, err
+		}
+		o.Expr = ex
+		return o, true, nil
+	}); err != nil {
+		return nil, false, err
+	} else if ch {
+		cp.orderBy, changed = out, true
+	}
+	if l, ch, err := expandExprFuncs(snap, so.limit, 0); err != nil {
+		return nil, false, err
+	} else if ch {
+		cp.limit, changed = l, true
+	}
+	if o, ch, err := expandExprFuncs(snap, so.offset, 0); err != nil {
+		return nil, false, err
+	} else if ch {
+		cp.offset, changed = o, true
+	}
+	if !changed {
+		return so, false, nil
+	}
+	return &cp, true, nil
+}

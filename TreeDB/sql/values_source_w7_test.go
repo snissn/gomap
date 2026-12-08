@@ -352,3 +352,26 @@ func TestW7ValuesErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestW7ValuesRegisteredFunctionsAndBodyRejection(t *testing.T) {
+	db := w7ValuesOpenDB(t)
+
+	if _, err := db.Exec(`CREATE FUNCTION w7_inc(n INT) RETURNS INT AS $$ SELECT n + 1 $$ LANGUAGE SQL`); err != nil {
+		t.Fatalf("CREATE FUNCTION w7_inc: %v", err)
+	}
+	w7ValuesAssertResult(t, db,
+		`SELECT w7_inc(1) UNION ALL SELECT w7_inc(2) ORDER BY 1`,
+		nil,
+		[]string{"2", "3"},
+	)
+	w7ValuesAssertResult(t, db,
+		`VALUES (w7_inc(10)) UNION ALL VALUES (w7_inc(20)) ORDER BY w7_inc(column1) DESC LIMIT w7_inc(0)`,
+		[]string{"column1"},
+		[]string{"21"},
+	)
+
+	_, err := db.Exec(`CREATE FUNCTION w7_union_body() RETURNS INT AS $$ SELECT 1 UNION ALL SELECT 2 ORDER BY 1 DESC LIMIT 1 $$ LANGUAGE SQL`)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("CREATE FUNCTION with UNION body: got %v, want ErrUnsupportedSQL", err)
+	}
+}
