@@ -105,6 +105,18 @@ type remoteHNSWPackHandle struct {
 	adj0Cache     map[uint32][]uint32
 	upperAdjCache map[remoteHNSWUpperAdjKey][]uint32
 	docIDCache    map[uint32][]byte
+
+	// Cached SQ4 quantized score-plane assets (bulk-loaded once per name+ref).
+	sq4Mu    sync.Mutex
+	sq4Cache map[remoteHNSWSQ4CacheKey]*remoteHNSWSQ4CacheEntry
+
+	// Lazily loaded RowRef mapping for sound columnar DeclaredScalarFilter alignment.
+	rowRefMu sync.Mutex
+	rowRef   remoteHNSWRowRefMapping
+
+	// Bounded cache of compiled columnar DeclaredScalarFilter ordinal bitsets.
+	filterMu    sync.RWMutex
+	filterCache map[remoteHNSWFilterCacheKey]remoteHNSWCompiledFilter
 }
 
 func readRemoteAtExact(ctx context.Context, r io.ReaderAt, buf []byte, off int64) error {
@@ -238,13 +250,14 @@ func (c *Collection) hasActiveOnlineVectorOverlay(indexName string) bool {
 	return cur != nil && cur.hydrated && cur.HasOnlineOverlay()
 }
 
-// trySearchVectorIndexRemoteDemandPaged attempts to serve an exact unfiltered
-// or filtered column_graph search over a large remote hnsw_search_pack_v1
-// asset using demand-paged Range reads. It returns handled=false when the
-// request is not eligible (local asset, already cached in RAM, below min size,
-// encrypted, v4 topology-only, quantized, active online overlay, or non-loaded),
-// and returns handled=true with an error if an eligible remote pack fails
-// validation or I/O.
+// trySearchVectorIndexRemoteDemandPaged attempts to serve an exact or SQ4
+// quantized unfiltered, allow-set filtered, or declared-scalar filtered
+// column_graph search over a large remote hnsw_search_pack_v1 asset using
+// demand-paged Range reads. It returns handled=false when the request is not
+// eligible (local asset, already cached in RAM, below min size, encrypted, v4
+// topology-only, unsupported quantized codec, active online overlay, or
+// non-loaded), and returns handled=true with an error if an eligible remote
+// pack fails validation or I/O.
 func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	ctx context.Context,
 	opts VectorIndexSearchOptions,
@@ -263,10 +276,7 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	if err := ctx.Err(); err != nil {
 		return resp, false, nil
 	}
-	if opts.QueryMode != "" && opts.QueryMode != VectorIndexQueryModeExact {
-		return resp, false, nil
-	}
-	if opts.QuantizedIndexName != "" || opts.QuantizedRerankCandidates != 0 {
+	if allowSet != nil && opts.DeclaredScalarFilter != nil {
 		return resp, false, nil
 	}
 	statsMode, err := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
@@ -274,14 +284,23 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		return resp, false, nil
 	}
 	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
-	if err != nil || queryMode != columnVectorGraphNativeSearchQueryModeExact {
+	if err != nil {
+		return resp, false, nil
+	}
+	switch queryMode {
+	case columnVectorGraphNativeSearchQueryModeExact:
+	case columnVectorGraphNativeSearchQueryModeQuantizedOnly, columnVectorGraphNativeSearchQueryModeQuantizedRerank:
+		if opts.QuantizedIndexName == "" {
+			return resp, false, nil
+		}
+	default:
 		return resp, false, nil
 	}
 	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
 		return resp, false, nil
 	}
 	// Preserve the warm in-RAM full-pack fast path when already cached.
-	if c.hasCachedPreparedVectorSearch(opts, queryMode) {
+	if opts.DeclaredScalarFilter == nil && c.hasCachedPreparedVectorSearch(opts, queryMode) {
 		return resp, false, nil
 	}
 	if err := c.flushBufferedWrites(); err != nil {
@@ -304,13 +323,46 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	if snap == nil {
 		return resp, false, nil
 	}
-	def, status, graph, asset, path, ok := c.resolveRemoteHNSWPackAssetAtSnapshot(opts.IndexName, snap)
+	resolved, ok := c.resolveRemoteHNSWPackContextAtSnapshot(opts.IndexName, snap)
 	_ = snap.Close()
 	if !ok {
 		return resp, false, nil
 	}
+	def, status, graph, asset, path := resolved.def, resolved.status, resolved.graph, resolved.asset, resolved.path
 	if asset.AssetID == columnVectorIndexStateHNSWTopologyPackAssetID || asset.PhysicalEncoding == columnVectorIndexStateEncodingHNSWSearchPackV2 {
 		return resp, false, nil
+	}
+
+	var (
+		sq4Def  QuantizedVectorIndexDefinition
+		sq4Set  columnVectorGraphQuantizedAssetSet
+		sq4Path string
+	)
+	if queryMode.quantized() {
+		var sq4OK bool
+		sq4Def, sq4Set, sq4Path, sq4OK = c.resolveRemoteSQ4AssetForQuery(def, resolved.state, opts.QuantizedIndexName)
+		if !sq4OK {
+			return resp, false, nil
+		}
+	}
+
+	var (
+		hasDeclaredFilter  bool
+		declaredSpec       remoteHNSWDeclaredFilterSpec
+		declaredTypedParts []remoteTypedColumnPartInfo
+	)
+	if opts.DeclaredScalarFilter != nil {
+		var filterOK bool
+		declaredSpec, filterOK = extractRemoteDeclaredScalarEqualityFilter(opts.DeclaredScalarFilter, resolved.catalog)
+		if !filterOK {
+			return resp, false, nil
+		}
+		var partsOK bool
+		declaredTypedParts, partsOK = findRemoteTypedColumnParts(resolved.records, graph, c.db.ColumnAssetRootDir())
+		if !partsOK {
+			return resp, false, nil
+		}
+		hasDeclaredFilter = true
 	}
 
 	lease, acquired := remotecolumn.Acquire(path)
@@ -347,13 +399,13 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		return resp, true, err
 	}
 
-	// If filtered search is requested on a pack without DocumentIDHash, fall back
-	// cleanly to the standard path.
+	// If allowSet filtered search is requested on a pack without DocumentIDHash,
+	// fall back cleanly to the standard path.
 	if allowSet != nil && !handle.hasDocIDHash {
 		return VectorIndexSearchResponse{}, false, nil
 	}
 
-	// Validate query vector and metric.
+	// Validate query vector and metric before launching remote preloads.
 	if len(opts.Query) == 0 {
 		return resp, true, errors.New("collections: vector query cannot be empty")
 	}
@@ -365,10 +417,72 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		return resp, true, err
 	}
 
+	var (
+		sq4Asset              *remoteHNSWSQ4Asset
+		declaredBitset        []uint64
+		declaredEligibleCount int
+	)
+	if queryMode.quantized() && hasDeclaredFilter {
+		var (
+			sq4Eligible    bool
+			sq4Err         error
+			filterEligible bool
+			filterErr      error
+			preloadWG      sync.WaitGroup
+		)
+		preloadWG.Add(2)
+		go func() {
+			defer preloadWG.Done()
+			sq4Asset, sq4Eligible, sq4Err = handle.getOrLoadRemoteSQ4Asset(ctx, sq4Path, def, graph, sq4Def, sq4Set)
+		}()
+		go func() {
+			defer preloadWG.Done()
+			declaredBitset, declaredEligibleCount, filterEligible, filterErr = handle.resolveRemoteDeclaredScalarFilter(ctx, reader, declaredSpec, declaredTypedParts)
+		}()
+		preloadWG.Wait()
+		if !sq4Eligible || !filterEligible {
+			return VectorIndexSearchResponse{}, false, nil
+		}
+		if sq4Err != nil {
+			return resp, true, sq4Err
+		}
+		if filterErr != nil {
+			return resp, true, filterErr
+		}
+	} else {
+		if queryMode.quantized() {
+			var sq4Eligible bool
+			sq4Asset, sq4Eligible, err = handle.getOrLoadRemoteSQ4Asset(ctx, sq4Path, def, graph, sq4Def, sq4Set)
+			if !sq4Eligible {
+				return VectorIndexSearchResponse{}, false, nil
+			}
+			if err != nil {
+				return resp, true, err
+			}
+		}
+		if hasDeclaredFilter {
+			var filterEligible bool
+			declaredBitset, declaredEligibleCount, filterEligible, err = handle.resolveRemoteDeclaredScalarFilter(ctx, reader, declaredSpec, declaredTypedParts)
+			if !filterEligible {
+				return VectorIndexSearchResponse{}, false, nil
+			}
+			if err != nil {
+				return resp, true, err
+			}
+		}
+	}
+
 	if opts.TopK == 0 || handle.header.Rows == 0 {
 		resp.Stats.SearchRouteHNSWSearchPack = 1
 		resp.Stats.HNSWSearchPackActive = 1
-		if allowSet != nil {
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
+			resp.Stats.SearchRouteQuantizedOnly = 1
+			resp.Stats.QuantizedScorerActive = 1
+		} else if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+			resp.Stats.SearchRouteQuantizedRerank = 1
+			resp.Stats.QuantizedScorerActive = 1
+		}
+		if allowSet != nil || hasDeclaredFilter {
 			resp.Stats.FilteredRoute = FilteredVectorRouteExactBitmap
 			resp.Stats.FilteredTotalLiveVectors = uint64(handle.header.Rows)
 		}
@@ -379,10 +493,28 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		results []VectorIndexSearchResult
 		stats   VectorIndexSearchStats
 	)
-	if allowSet != nil {
-		results, stats, err = handle.searchFiltered(ctx, reader, normalizedQuery, opts, *allowSet)
+	if queryMode.quantized() {
+		sq4Scorer, sErr := prepareRemoteSQ4Scorer(sq4Asset, handle.header.Metric, handle.header.Dimensions, normalizedQuery)
+		if sErr != nil {
+			return resp, true, sErr
+		}
+		switch {
+		case hasDeclaredFilter:
+			results, stats, err = handle.searchFilteredBitsetSQ4(ctx, reader, &sq4Scorer, queryMode, normalizedQuery, opts, declaredBitset, declaredEligibleCount, nil)
+		case allowSet != nil:
+			results, stats, err = handle.searchFilteredSQ4(ctx, reader, &sq4Scorer, queryMode, normalizedQuery, opts, *allowSet)
+		default:
+			results, stats, err = handle.searchUnfilteredSQ4(ctx, reader, &sq4Scorer, queryMode, normalizedQuery, opts)
+		}
 	} else {
-		results, stats, err = handle.searchUnfiltered(ctx, reader, normalizedQuery, opts)
+		switch {
+		case hasDeclaredFilter:
+			results, stats, err = handle.searchFilteredBitsetExact(ctx, reader, normalizedQuery, opts, declaredBitset, declaredEligibleCount)
+		case allowSet != nil:
+			results, stats, err = handle.searchFiltered(ctx, reader, normalizedQuery, opts, *allowSet)
+		default:
+			results, stats, err = handle.searchUnfiltered(ctx, reader, normalizedQuery, opts)
+		}
 	}
 	if err != nil {
 		return resp, true, err
@@ -409,69 +541,95 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	return resp, true, nil
 }
 
-func (c *Collection) resolveRemoteHNSWPackAssetAtSnapshot(
+type remoteHNSWResolvedSnapshot struct {
+	def     VectorIndexDefinition
+	status  VectorIndexStatus
+	graph   columnVectorGraphManifestSnapshot
+	state   columnVectorIndexStateSnapshot
+	asset   columnVectorIndexStateAssetSnapshot
+	path    string
+	catalog *collectionCatalog
+	records []columnManifestRecord
+}
+
+func (c *Collection) resolveRemoteHNSWPackContextAtSnapshot(
 	indexName string,
 	snap *backenddb.Snapshot,
-) (VectorIndexDefinition, VectorIndexStatus, columnVectorGraphManifestSnapshot, columnVectorIndexStateAssetSnapshot, string, bool) {
-	var (
-		zeroDef    VectorIndexDefinition
-		zeroStatus VectorIndexStatus
-		zeroGraph  columnVectorGraphManifestSnapshot
-		zeroAsset  columnVectorIndexStateAssetSnapshot
-	)
+) (remoteHNSWResolvedSnapshot, bool) {
+	var zero remoteHNSWResolvedSnapshot
 	status, stErr := c.columnGraphVectorIndexStatusAtSnapshot(indexName, snap)
 	if stErr != nil || !status.Loaded || isOnlineVectorFailClosedReason(status.Reason) {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	catalog, err := c.catalogForSnapshot(snap)
 	if err != nil || catalog == nil {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, indexName)
 	if !ok || def.Strategy != VectorIndexStrategyColumnGraph {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	if _, err := normalizeVectorMetric(def.Metric); err != nil {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	rootID := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
 	if rootID == 0 {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	records, err := loadColumnManifestRecordsFromRoot(snap, rootID)
 	if err != nil {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	graphRec, ok := findColumnVectorGraphManifestRecord(records, def.Name)
 	if !ok {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	graph, err := decodeColumnVectorGraphManifestRecord(graphRec.value)
 	if err != nil || !columnVectorGraphDefinitionParametersMatch(&graph, &def) {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	stateRec, ok := findColumnVectorIndexStateRecord(records, def.Name)
 	if !ok {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	state, err := decodeColumnVectorIndexStateRecord(stateRec.value)
 	if err != nil {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	if state.BaseManifestGeneration != graph.BaseManifestGeneration ||
 		state.BaseManifestChecksum != graph.BaseManifestChecksum ||
 		state.BaseSchemaHash != graph.BaseSchemaHash {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	asset, found, err := findColumnHNSWSearchPackStateAsset(state)
 	if err != nil || !found {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
 	path, err := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref)
 	if err != nil || path == "" {
-		return zeroDef, zeroStatus, zeroGraph, zeroAsset, "", false
+		return zero, false
 	}
-	return def, status, graph, asset, path, true
+	return remoteHNSWResolvedSnapshot{
+		def:     def,
+		status:  status,
+		graph:   graph,
+		state:   state,
+		asset:   asset,
+		path:    path,
+		catalog: catalog,
+		records: records,
+	}, true
+}
+
+func (c *Collection) resolveRemoteHNSWPackAssetAtSnapshot(
+	indexName string,
+	snap *backenddb.Snapshot,
+) (VectorIndexDefinition, VectorIndexStatus, columnVectorGraphManifestSnapshot, columnVectorIndexStateAssetSnapshot, string, bool) {
+	resolved, ok := c.resolveRemoteHNSWPackContextAtSnapshot(indexName, snap)
+	if !ok {
+		return VectorIndexDefinition{}, VectorIndexStatus{}, columnVectorGraphManifestSnapshot{}, columnVectorIndexStateAssetSnapshot{}, "", false
+	}
+	return resolved.def, resolved.status, resolved.graph, resolved.asset, resolved.path, true
 }
 
 func (c *Collection) getOrOpenRemoteHNSWPackHandle(
@@ -862,6 +1020,8 @@ func openRemoteHNSWPackHandle(
 		adj0Cache:       make(map[uint32][]uint32),
 		upperAdjCache:   make(map[remoteHNSWUpperAdjKey][]uint32),
 		docIDCache:      make(map[uint32][]byte),
+		sq4Cache:        make(map[remoteHNSWSQ4CacheKey]*remoteHNSWSQ4CacheEntry),
+		filterCache:     make(map[remoteHNSWFilterCacheKey]remoteHNSWCompiledFilter),
 	}
 
 	if header.Rows == 0 {
@@ -1531,33 +1691,17 @@ func (h *remoteHNSWPackHandle) searchUnfiltered(
 	return out, stats, nil
 }
 
-func (h *remoteHNSWPackHandle) searchFiltered(
+func (h *remoteHNSWPackHandle) buildAllowBitsetFromDocIDHash(
 	ctx context.Context,
 	reader io.ReaderAt,
-	normalizedQuery []float32,
-	opts VectorIndexSearchOptions,
 	allowSet SortedDocIDSet,
-) ([]VectorIndexSearchResult, VectorIndexSearchStats, error) {
-	var stats VectorIndexSearchStats
-	stats.FilteredTotalLiveVectors = uint64(h.header.Rows)
-	if len(allowSet.IDs) == 0 {
-		stats.FilteredRoute = FilteredVectorRouteExactBitmap
-		return nil, stats, nil
-	}
-
-	// Step 3a: Tiny filter direct bypass (<= 256 allowed IDs) — ZERO graph traversal.
-	if len(allowSet.IDs) <= remoteHNSWTinyFilterMaxIDs {
-		return h.searchTinyFilterDirect(ctx, reader, normalizedQuery, opts, allowSet)
-	}
-
-	// Step 3b: General filter (> 256 allowed IDs) — lazily load docIDHash table
-	// once and build compact allowBitset in RAM.
+) ([]uint64, int, error) {
 	table, err := h.ensureDocIDHashLoaded(ctx, reader)
 	if err != nil {
-		return nil, stats, err
+		return nil, 0, err
 	}
 	if len(table) == 0 || (len(table)&(len(table)-1)) != 0 {
-		return nil, stats, errors.New("collections: remote hnsw document_id_hash table invalid")
+		return nil, 0, errors.New("collections: remote hnsw document_id_hash table invalid")
 	}
 
 	rows := h.header.Rows
@@ -1587,6 +1731,35 @@ func (h *remoteHNSWPackHandle) searchFiltered(
 			pos = (pos + 1) & mask
 		}
 	}
+	return allowBitset, eligibleCount, nil
+}
+
+func (h *remoteHNSWPackHandle) searchFiltered(
+	ctx context.Context,
+	reader io.ReaderAt,
+	normalizedQuery []float32,
+	opts VectorIndexSearchOptions,
+	allowSet SortedDocIDSet,
+) ([]VectorIndexSearchResult, VectorIndexSearchStats, error) {
+	var stats VectorIndexSearchStats
+	stats.FilteredTotalLiveVectors = uint64(h.header.Rows)
+	if len(allowSet.IDs) == 0 {
+		stats.FilteredRoute = FilteredVectorRouteExactBitmap
+		return nil, stats, nil
+	}
+
+	// Step 3a: Tiny filter direct bypass (<= 256 allowed IDs) — ZERO graph traversal.
+	if len(allowSet.IDs) <= remoteHNSWTinyFilterMaxIDs {
+		return h.searchTinyFilterDirect(ctx, reader, normalizedQuery, opts, allowSet)
+	}
+
+	// Step 3b: General filter (> 256 allowed IDs) — lazily load docIDHash table
+	// once and build compact allowBitset in RAM.
+	allowBitset, eligibleCount, err := h.buildAllowBitsetFromDocIDHash(ctx, reader, allowSet)
+	if err != nil {
+		return nil, stats, err
+	}
+	rows := h.header.Rows
 
 	stats.FilteredEligibleDocs = uint64(eligibleCount)
 	if eligibleCount == 0 {
@@ -1665,28 +1838,21 @@ func (h *remoteHNSWPackHandle) searchFiltered(
 	return out, stats, nil
 }
 
-// searchTinyFilterDirect handles filtered search with <= 256 allowed IDs by
-// probing 8-slot windows in SectionDocumentIDHash, verifying exact docIDs, and
-// scoring ONLY those exact vectors with zero HNSW graph traversal.
-func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
+// resolveTinyFilterOrdinals probes SectionDocumentIDHash for <= 256 allowed IDs
+// and verifies exact docID bytes, returning the verified ordinals and IDs.
+func (h *remoteHNSWPackHandle) resolveTinyFilterOrdinals(
 	ctx context.Context,
 	reader io.ReaderAt,
-	normalizedQuery []float32,
-	opts VectorIndexSearchOptions,
 	allowSet SortedDocIDSet,
-) ([]VectorIndexSearchResult, VectorIndexSearchStats, error) {
-	var stats VectorIndexSearchStats
-	stats.FilteredRoute = FilteredVectorRouteExactBitmap
-	stats.FilteredTotalLiveVectors = uint64(h.header.Rows)
-
+) ([]uint32, [][]byte, error) {
 	normalizedAllow := normalizeSortedDocIDSet(allowSet)
 	if len(normalizedAllow.IDs) == 0 {
-		return nil, stats, nil
+		return nil, nil, nil
 	}
 
 	tableCap := h.docIDHashSec.Count
 	if tableCap == 0 || (tableCap&(tableCap-1)) != 0 {
-		return nil, stats, errors.New("collections: remote hnsw document_id_hash capacity invalid")
+		return nil, nil, errors.New("collections: remote hnsw document_id_hash capacity invalid")
 	}
 	mask := tableCap - 1
 	rows := h.header.Rows
@@ -1711,7 +1877,7 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 				}
 				rawOrd := uint32(entry)
 				if rawOrd == 0 || uint64(rawOrd-1) >= uint64(rows) {
-					return nil, stats, fmt.Errorf("collections: remote hnsw_search_pack_v1 document_id_hash corrupt ordinal=%d outside rows=%d", uint64(rawOrd)-1, rows)
+					return nil, nil, fmt.Errorf("collections: remote hnsw_search_pack_v1 document_id_hash corrupt ordinal=%d outside rows=%d", uint64(rawOrd)-1, rows)
 				}
 				if (entry >> 32) == tag {
 					ord := rawOrd - 1
@@ -1772,7 +1938,7 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 				}
 			}
 			if err := readRemoteRanges(ctx, reader, offsets, lengths, dst); err != nil {
-				return nil, stats, fmt.Errorf("collections: remote hnsw tiny-filter hash probe read: %w", err)
+				return nil, nil, fmt.Errorf("collections: remote hnsw tiny-filter hash probe read: %w", err)
 			}
 
 			done := make([]bool, len(active))
@@ -1792,7 +1958,7 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 					}
 					rawOrd := uint32(entry)
 					if rawOrd == 0 || uint64(rawOrd-1) >= uint64(rows) {
-						return nil, stats, fmt.Errorf("collections: remote hnsw_search_pack_v1 document_id_hash corrupt ordinal=%d outside rows=%d", uint64(rawOrd)-1, rows)
+						return nil, nil, fmt.Errorf("collections: remote hnsw_search_pack_v1 document_id_hash corrupt ordinal=%d outside rows=%d", uint64(rawOrd)-1, rows)
 					}
 					if (entry >> 32) == ps.tag {
 						ord := rawOrd - 1
@@ -1822,13 +1988,13 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 	}
 
 	if len(candOrds) == 0 {
-		return nil, stats, nil
+		return nil, nil, nil
 	}
 
 	// Verify exact docIDBytes in 1 parallel offset read + 1 parallel bytes read.
 	docIDs, err := h.fetchDocIDs(ctx, reader, candOrds)
 	if err != nil {
-		return nil, stats, err
+		return nil, nil, err
 	}
 	verifiedOrds := make([]uint32, 0, len(candOrds))
 	verifiedIDs := make([][]byte, 0, len(candOrds))
@@ -1837,6 +2003,27 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 			verifiedOrds = append(verifiedOrds, ord)
 			verifiedIDs = append(verifiedIDs, docIDs[i])
 		}
+	}
+	return verifiedOrds, verifiedIDs, nil
+}
+
+// searchTinyFilterDirect handles filtered search with <= 256 allowed IDs by
+// probing 8-slot windows in SectionDocumentIDHash, verifying exact docIDs, and
+// scoring ONLY those exact vectors with zero HNSW graph traversal.
+func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
+	ctx context.Context,
+	reader io.ReaderAt,
+	normalizedQuery []float32,
+	opts VectorIndexSearchOptions,
+	allowSet SortedDocIDSet,
+) ([]VectorIndexSearchResult, VectorIndexSearchStats, error) {
+	var stats VectorIndexSearchStats
+	stats.FilteredRoute = FilteredVectorRouteExactBitmap
+	stats.FilteredTotalLiveVectors = uint64(h.header.Rows)
+
+	verifiedOrds, verifiedIDs, err := h.resolveTinyFilterOrdinals(ctx, reader, allowSet)
+	if err != nil {
+		return nil, stats, err
 	}
 	stats.FilteredEligibleDocs = uint64(len(verifiedOrds))
 	if len(verifiedOrds) == 0 {
