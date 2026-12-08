@@ -1003,6 +1003,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "docs/benchmarks/treedb_quicksilver_generic_20261004/RESULTS.json", classification: typedStorageLegacyCompatibility, matchingLines: 559, occurrences: 559},
 	{path: "TreeDB/query/exec_columnar_groupby_dict_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 10, occurrences: 10},
 	{path: "TreeDB/sql/pg_catalog.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 18},
+	{path: "TreeDB/sql/query_ready_dispatch.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "docs/benchmarks/treedb_jsonbench_canonical_contract.md", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
 }
 

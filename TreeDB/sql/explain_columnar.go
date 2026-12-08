@@ -268,7 +268,7 @@ func tryExecColumnarExplain(
 		partsPrun = partsTot
 	case plan.req.TopK > 0 && (plan.req.Kind == collections.ColumnPhysicalQueryGroupMinInt64 || plan.req.Kind == collections.ColumnPhysicalQueryGroupMaxInt64):
 		plannedPath = ColumnarPathTopKZoneMapPrune
-	case !schema.hasColumnStore && !col.HasPreparedQueryReadyColumnGeneration():
+	case !schema.hasColumnShredded && !col.HasPreparedQueryReadyColumnGeneration():
 		plannedPath = ColumnarPathColumnSidecar
 	}
 
