@@ -174,7 +174,7 @@ func (p *parser) parseSetSearchPath(local bool) (Stmt, error) {
 		return nil, fmt.Errorf("%w: expected TO or = after SET search_path, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	stmt := &SetSearchPathStmt{Local: local}
-	if p.cur.Kind == TokDefault {
+	if p.isIdentWord("DEFAULT") {
 		p.advance()
 		stmt.ResetToDefault = true
 		return stmt, nil
