@@ -1783,6 +1783,12 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 		}
 		values, err := collectColumnRetainedSemanticStreamV1JSONCursorDocument(cfg, retainedSkipTrie, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredPathTrie, declaredValuesDest, declaredStringInterner, jsonCursor)
 		if errors.Is(err, errColumnRetainedSemanticStreamV1JSONCursorDepth) || errors.Is(err, errColumnRetainedSemanticStreamV1JSONCursorScratch) {
+			if blockBudget > 0 && !json.Valid(documents[i]) {
+				if gjson.ValidBytes(documents[i]) {
+					return columnRetainedSemanticStreamV1PreparedBlock{}, nil, 0, fmt.Errorf("%w: retained JSON row %d exceeds decoder nesting limit: %v", ErrPreparedInsertResourceLimit, row, err)
+				}
+				return columnRetainedSemanticStreamV1PreparedBlock{}, nil, 0, fmt.Errorf("collections: semantic-stream-v1 retained row %d: collections: invalid JSON document for column retained payload: invalid JSON", row)
+			}
 			// Bounded cursor parse errors occur before retained emission, so this
 			// fallback cannot leave a partial stream behind. Hand deeper or wider
 			// valid documents within the batch byte/admission budget to the
