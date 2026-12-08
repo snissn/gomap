@@ -1860,7 +1860,7 @@ const (
 
 func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnType, bool, bool) {
 	if c == nil || id == nil {
-		return 0, false, false
+		return "", false, false
 	}
 	var schema *collections.RowSchema
 	var colName string
@@ -1872,14 +1872,14 @@ func (c *selectCompiler) lookupColumnType(id *IdentExpr) (collections.RowColumnT
 		colName = c.stripPrimaryPrefix(id.Path())
 	}
 	if schema == nil || colName == "" {
-		return 0, false, false
+		return "", false, false
 	}
 	for _, col := range schema.Columns {
 		if col.Name == colName {
 			return col.Type, col.ArrayElementType != "", true
 		}
 	}
-	return 0, false, false
+	return "", false, false
 }
 
 func classifySQLJSONBExpr(e Expr, lookupCol sqlColTypeLookup) sqlJSONBClass {
