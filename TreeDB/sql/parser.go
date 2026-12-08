@@ -191,6 +191,10 @@ type parser struct {
 	maxParamIdx  int
 	usedParamQ   bool
 	usedParamN   bool
+	// qualStarOK enables `qual.*` in parseIdentPath while parsing one SELECT
+	// list item; qualStar records the qualified-star IdentExpr it produced.
+	qualStarOK bool
+	qualStar   *IdentExpr
 }
 
 func (p *parser) advance() {
@@ -314,7 +318,8 @@ func isBareAliasToken(k TokenKind) bool {
 }
 
 func (p *parser) isBareAlias() bool {
-	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING") && !p.isIdentWord("FOR")
+	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING") && !p.isIdentWord("FOR") &&
+		!p.isIdentWord("UNION") && !p.isIdentWord("INTERSECT") && !p.isIdentWord("EXCEPT")
 }
 
 func (p *parser) parseStatement() (Stmt, error) {
@@ -361,6 +366,12 @@ func (p *parser) parseStatement() (Stmt, error) {
 			stmt, err = p.parseTableShorthand()
 		} else if p.isIdentWord("REINDEX") {
 			stmt, err = p.parseReindex()
+		} else if p.isIdentWord("PREPARE") {
+			stmt, err = p.parsePrepare()
+		} else if p.isIdentWord("EXECUTE") {
+			stmt, err = p.parseExecute()
+		} else if p.isIdentWord("DEALLOCATE") {
+			stmt, err = p.parseDeallocate()
 		} else {
 			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
@@ -552,8 +563,9 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	if _, err := p.expect(TokWith); err != nil {
 		return nil, err
 	}
-	if p.cur.Kind == TokRecursive {
-		return nil, fmt.Errorf("%w: WITH RECURSIVE CTEs are not supported", ErrUnsupportedSQL)
+	recursive := p.cur.Kind == TokRecursive
+	if recursive {
+		p.advance()
 	}
 	var ctes []*CTEDef
 	seen := make(map[string]struct{}, 4)
@@ -593,12 +605,20 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 		if _, err := p.expect(TokLParen); err != nil {
 			return nil, err
 		}
-		sub, err := p.parseSubquerySelect()
+		var sub *SelectStmt
+		if recursive {
+			sub, err = p.parseRecursiveCTEBody(cte)
+		} else {
+			sub, err = p.parseSubquerySelect()
+		}
 		if err != nil {
 			return nil, err
 		}
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
+		}
+		if p.isIdentWord("SEARCH") || p.isIdentWord("CYCLE") {
+			return nil, fmt.Errorf("%w: WITH RECURSIVE SEARCH/CYCLE clauses are not supported", ErrUnsupportedSQL)
 		}
 		cte.Query = sub
 		ctes = append(ctes, cte)
@@ -988,6 +1008,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		return nil, err
 	}
 	stmt := &SelectStmt{}
+	savedQualStarOK, savedQualStar := p.qualStarOK, p.qualStar
+	p.qualStarOK, p.qualStar = false, nil
+	defer func() { p.qualStarOK, p.qualStar = savedQualStarOK, savedQualStar }()
 
 	if p.cur.Kind == TokDistinct {
 		stmt.Distinct = true
@@ -1001,9 +1024,24 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			item.Star = true
 			p.advance()
 		} else {
+			p.qualStarOK, p.qualStar = true, nil
 			expr, err := p.parseExpr()
+			qualStar := p.qualStar
+			p.qualStarOK, p.qualStar = false, nil
 			if err != nil {
 				return nil, err
+			}
+			if qualStar != nil {
+				item, err = p.finishQualifiedStarItem(expr, qualStar)
+				if err != nil {
+					return nil, err
+				}
+				stmt.Select = append(stmt.Select, item)
+				if p.cur.Kind != TokComma {
+					break
+				}
+				p.advance()
+				continue
 			}
 			item.Expr = expr
 			if p.cur.Kind == TokAs {
@@ -1197,6 +1235,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 	} else {
 		stmt.HasExtended = true
 		for _, item := range stmt.Select {
+			if q, ok := starQualifier(item); ok {
+				return nil, missingFromClauseEntryError(q)
+			}
 			if item.Star {
 				return nil, fmt.Errorf("%w: SELECT * requires a FROM clause", ErrSyntax)
 			}
@@ -2761,6 +2802,11 @@ func (p *parser) parseIdentPath() (*IdentExpr, error) {
 	parts := []string{first}
 	for p.cur.Kind == TokDot {
 		p.advance()
+		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
+			p.advance()
+			p.qualStar = &IdentExpr{Parts: parts}
+			return p.qualStar, nil
+		}
 		seg, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -3448,31 +3494,7 @@ func (p *parser) parseDrop() (Stmt, error) {
 		return stmt, nil
 	}
 	if p.isIdentWord("INDEX") {
-		p.advance() // consume INDEX
-		stmt := &DropIndexStmt{}
-		if p.isIdentWord("IF") {
-			p.advance()
-			if p.cur.Kind != TokExists {
-				return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
-			}
-			p.advance()
-			stmt.IfExists = true
-		}
-		name, err := p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-		stmt.Name = name
-		if p.cur.Kind != TokOn {
-			return nil, fmt.Errorf("%w: DROP INDEX requires ON table_name", ErrUnsupportedSQL)
-		}
-		p.advance() // consume ON
-		tbl, err := p.parseTableName()
-		if err != nil {
-			return nil, err
-		}
-		stmt.Table = tbl
-		return stmt, nil
+		return p.parseDropIndex()
 	}
 	if p.cur.Kind == TokView {
 		p.advance() // consume VIEW
@@ -4531,17 +4553,28 @@ func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt
 		Kind:   kind,
 		Unique: unique,
 	}
+	if p.isIdentWord("CONCURRENTLY") {
+		p.advance()
+		stmt.Concurrently = true
+	}
 	ine, err := p.parseIfNotExists()
 	if err != nil {
 		return nil, err
 	}
 	stmt.IfNotExists = ine
 
-	idxName, err := p.expectIdent()
-	if err != nil {
-		return nil, err
+	// PostgreSQL allows omitting the index name (CREATE INDEX ON t (...)); the
+	// executor then chooses the default <table>_<cols>_idx name. IF NOT EXISTS
+	// requires an explicit name, matching PostgreSQL's grammar.
+	if p.cur.Kind != TokOn {
+		idxName, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Name = idxName
+	} else if stmt.IfNotExists {
+		return nil, fmt.Errorf("%w: CREATE INDEX IF NOT EXISTS requires an index name at offset %d", ErrSyntax, p.cur.Pos)
 	}
-	stmt.Name = idxName
 
 	if _, err := p.expect(TokOn); err != nil {
 		return nil, err
@@ -4855,6 +4888,9 @@ func exprNeedsExtended(e Expr) bool {
 
 func selectExprsNeedExtended(stmt *SelectStmt) bool {
 	for _, item := range stmt.Select {
+		if item.Star && item.Expr != nil {
+			return true // qualified star: expanded by the extended executor
+		}
 		if !item.Star && exprNeedsExtended(item.Expr) {
 			return true
 		}

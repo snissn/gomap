@@ -646,6 +646,7 @@ type sqlConn struct {
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
 	seqSess                   *seqSession
+	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -783,6 +784,7 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 
 func (c *sqlConn) Close() error {
 	c.seqSess = nil
+	c.prepared = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
@@ -797,6 +799,7 @@ func (c *sqlConn) Close() error {
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.seqSess = nil
+	c.prepared = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
@@ -973,6 +976,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if isPreparedCommandStmt(stmt) {
+		return c.queryPreparedCommand(ctx, stmt, args)
 	}
 	ctx = c.withSeqSession(ctx)
 	if c.activeTx != nil {
@@ -1158,6 +1164,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	if isPreparedCommandStmt(stmt) {
+		return c.execPreparedCommandResult(ctx, stmt, args)
+	}
 	ctx = c.withSeqSession(ctx)
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
@@ -1287,11 +1296,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(0), nil
 
 	case *DropIndexStmt:
-		if err := ExecDropIndex(ctx, c.connector.mgr, s); err != nil {
-			return nil, err
-		}
-		c.connector.invalidateCollection(s.Table)
-		return driver.RowsAffected(0), nil
+		return c.execDropIndexStmt(ctx, s)
 
 	case *ReindexStmt:
 		if err := ExecReindex(ctx, c.connector.mgr, s); err != nil {
