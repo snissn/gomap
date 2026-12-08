@@ -303,3 +303,143 @@ func TestSchemaDDLW7_CloseReopenPersistence(t *testing.T) {
 	w7SchemaMustExec(t, conn2, `DROP SCHEMA empty_persisted`)
 	w7SchemaMustExec(t, conn2, `DROP SCHEMA populated_persisted CASCADE`)
 }
+
+func TestSchemaDDLW7_RejectOutsideSearchPath(t *testing.T) {
+	db, cleanup := w7SchemaOpenDB(t, t.TempDir())
+	defer cleanup()
+	conn := w7SchemaOpenConn(t, db)
+
+	w7SchemaMustExec(t, conn, `CREATE SCHEMA s1`)
+	w7SchemaMustExec(t, conn, `CREATE TABLE public.pub_only (id INT PRIMARY KEY, v TEXT)`)
+	w7SchemaMustExec(t, conn, `INSERT INTO public.pub_only (id, v) VALUES (1, 'keep')`)
+	w7SchemaMustExec(t, conn, `CREATE TYPE public.pub_enum AS ENUM ('a', 'b')`)
+	w7SchemaMustExec(t, conn, `CREATE FUNCTION public.pub_fn() RETURNS INT AS $$ SELECT 42 $$ LANGUAGE SQL`)
+
+	// Exclude public from search_path.
+	w7SchemaMustExec(t, conn, `SET search_path TO s1`)
+
+	// Unqualified SELECT on public-only table fails with 42P01.
+	var dummy string
+	err := conn.QueryRowContext(context.Background(), `SELECT v FROM pub_only WHERE id = 1`).Scan(&dummy)
+	w7SchemaWantSQLState(t, err, "42P01", `does not exist`)
+
+	// DROP TABLE IF EXISTS pub_only must NOT touch public.pub_only.
+	w7SchemaMustExec(t, conn, `DROP TABLE IF EXISTS pub_only`)
+
+	// Unqualified user type in public is not visible when public is omitted.
+	if err := conn.QueryRowContext(context.Background(), `SELECT 'a'::pub_enum`).Scan(&dummy); err == nil {
+		t.Fatalf("expected cast to public.pub_enum to fail when public is not in search_path")
+	}
+
+	// Unqualified user function in public is not visible when public is omitted.
+	var fnVal int64
+	err = conn.QueryRowContext(context.Background(), `SELECT pub_fn()`).Scan(&fnVal)
+	w7SchemaWantSQLState(t, err, "42883", `does not exist`)
+
+	// Restore default search_path and confirm public.pub_only is intact.
+	w7SchemaMustExec(t, conn, `SET search_path TO DEFAULT`)
+	if got := w7SchemaQueryString(t, conn, `SELECT v FROM pub_only WHERE id = 1`); got != "keep" {
+		t.Fatalf("public.pub_only = %q, want keep", got)
+	}
+}
+
+func TestSchemaDDLW7_PersistedViewSearchPath(t *testing.T) {
+	dir := t.TempDir()
+	db1, cleanup1 := w7SchemaOpenDB(t, dir)
+	conn1 := w7SchemaOpenConn(t, db1)
+
+	w7SchemaMustExec(t, conn1, `CREATE SCHEMA s1`)
+	w7SchemaMustExec(t, conn1, `CREATE TABLE public.items (id INT PRIMARY KEY, src TEXT)`)
+	w7SchemaMustExec(t, conn1, `INSERT INTO public.items (id, src) VALUES (1, 'public')`)
+	w7SchemaMustExec(t, conn1, `CREATE TABLE s1.items (id INT PRIMARY KEY, src TEXT)`)
+	w7SchemaMustExec(t, conn1, `INSERT INTO s1.items (id, src) VALUES (1, 's1')`)
+
+	// Create view with unqualified reference to items while search_path = s1.
+	w7SchemaMustExec(t, conn1, `SET search_path TO s1`)
+	w7SchemaMustExec(t, conn1, `CREATE VIEW items_v AS SELECT src FROM items`)
+
+	// Switch back to public: querying s1.items_v must still read s1.items, not public.items.
+	w7SchemaMustExec(t, conn1, `SET search_path TO public`)
+	if got := w7SchemaQueryString(t, conn1, `SELECT src FROM s1.items_v`); got != "s1" {
+		t.Fatalf("s1.items_v under public search_path = %q, want s1", got)
+	}
+	_ = conn1.Close()
+	cleanup1()
+
+	// Reopen DB and verify persisted view search_path survives restart.
+	db2, cleanup2 := w7SchemaOpenDB(t, dir)
+	defer cleanup2()
+	conn2 := w7SchemaOpenConn(t, db2)
+	if got := w7SchemaQueryString(t, conn2, `SELECT src FROM s1.items_v`); got != "s1" {
+		t.Fatalf("s1.items_v after reopen = %q, want s1", got)
+	}
+}
+
+func TestSchemaDDLW7_SetLocalSearchPathSemantics(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	conn := w7SchemaOpenConn(t, db)
+
+	w7SchemaMustExec(t, conn, `CREATE SCHEMA s1`)
+	w7SchemaMustExec(t, conn, `CREATE SCHEMA s2`)
+
+	// Outside a transaction, SET LOCAL search_path is a no-op.
+	w7SchemaMustExec(t, conn, `SET LOCAL search_path TO s1`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "public" {
+		t.Fatalf("SET LOCAL outside tx: SHOW search_path = %q, want public", got)
+	}
+
+	// Inside a transaction, SET LOCAL applies until COMMIT/ROLLBACK and respects SAVEPOINT.
+	w7SchemaMustExec(t, conn, `BEGIN`)
+	w7SchemaMustExec(t, conn, `SET LOCAL search_path TO s1`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "s1" {
+		t.Fatalf("in tx after SET LOCAL s1: SHOW search_path = %q, want s1", got)
+	}
+	w7SchemaMustExec(t, conn, `SAVEPOINT sp1`)
+	w7SchemaMustExec(t, conn, `SET LOCAL search_path TO s2`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "s2" {
+		t.Fatalf("in tx after SAVEPOINT + SET LOCAL s2: SHOW search_path = %q, want s2", got)
+	}
+	w7SchemaMustExec(t, conn, `ROLLBACK TO SAVEPOINT sp1`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "s1" {
+		t.Fatalf("after ROLLBACK TO SAVEPOINT sp1: SHOW search_path = %q, want s1", got)
+	}
+	w7SchemaMustExec(t, conn, `COMMIT`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "public" {
+		t.Fatalf("after COMMIT: SHOW search_path = %q, want public", got)
+	}
+
+	// ROLLBACK also restores previous search_path.
+	w7SchemaMustExec(t, conn, `SET search_path TO s1`)
+	w7SchemaMustExec(t, conn, `BEGIN`)
+	w7SchemaMustExec(t, conn, `SET LOCAL search_path TO s2`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "s2" {
+		t.Fatalf("in tx2 after SET LOCAL s2: SHOW search_path = %q, want s2", got)
+	}
+	w7SchemaMustExec(t, conn, `ROLLBACK`)
+	if got := w7SchemaQueryString(t, conn, `SHOW search_path`); got != "s1" {
+		t.Fatalf("after ROLLBACK: SHOW search_path = %q, want s1", got)
+	}
+}
+
+func TestSchemaDDLW7_DropSchemaCascadeForeignKeys(t *testing.T) {
+	mgr, cleanup := openNativeSQLTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	conn := w7SchemaOpenConn(t, db)
+
+	w7SchemaMustExec(t, conn, `CREATE SCHEMA s_fk`)
+	// Alphabetically a_parent < z_child so naive alphabetical drop would fail on FK check.
+	w7SchemaMustExec(t, conn, `CREATE TABLE s_fk.a_parent (id INT PRIMARY KEY) ENGINE = row`)
+	w7SchemaMustExec(t, conn, `CREATE TABLE s_fk.z_child (id INT PRIMARY KEY, pid INT REFERENCES s_fk.a_parent(id)) ENGINE = row`)
+	w7SchemaMustExec(t, conn, `INSERT INTO s_fk.a_parent (id) VALUES (1)`)
+	w7SchemaMustExec(t, conn, `INSERT INTO s_fk.z_child (id, pid) VALUES (10, 1)`)
+
+	w7SchemaMustExec(t, conn, `DROP SCHEMA s_fk CASCADE`)
+	if n := w7SchemaQueryInt(t, conn, `SELECT COUNT(*) FROM pg_catalog.pg_namespace WHERE nspname = 's_fk'`); n != 0 {
+		t.Fatalf("s_fk still present in pg_namespace after CASCADE")
+	}
+}

@@ -518,10 +518,11 @@ func (*AlterTableStmt) stmtNode() {}
 
 // CreateViewStmt represents CREATE [OR REPLACE] VIEW name AS SELECT ...
 type CreateViewStmt struct {
-	Name      string
-	OrReplace bool
-	QuerySQL  string
-	Query     *SelectStmt
+	Name       string
+	OrReplace  bool
+	QuerySQL   string
+	Query      *SelectStmt
+	SearchPath []string
 }
 
 func (*CreateViewStmt) stmtNode() {}

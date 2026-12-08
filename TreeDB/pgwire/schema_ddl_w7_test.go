@@ -34,4 +34,38 @@ func TestPGWire_CreateDropSchemaAndSearchPathW7(t *testing.T) {
 
 	mustTag(`DROP SCHEMA app CASCADE`, "DROP SCHEMA")
 	mustTag(`DROP SCHEMA IF EXISTS app`, "DROP SCHEMA")
+
+	// Extended-protocol SET search_path and SHOW search_path must forward to SQL.
+	mustTag(`CREATE SCHEMA ext_app`, "CREATE SCHEMA")
+	mustTag(`CREATE TABLE ext_app.widgets (id INT PRIMARY KEY, label TEXT)`, "CREATE TABLE")
+	if res := c.simpleQuery(`INSERT INTO ext_app.widgets (id, label) VALUES (1, 'bolt')`); res.err != nil {
+		t.Fatalf("INSERT ext_app.widgets: %v", res.err)
+	}
+
+	c.writeParse("w7_set_sp", `SET search_path TO ext_app`, nil)
+	c.writeBind("", "w7_set_sp", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	if r := c.readUntilReady(t); r.err != nil || r.tag != "SET" {
+		t.Fatalf("extended SET search_path: tag=%q err=%v", r.tag, r.err)
+	}
+
+	c.writeParse("w7_show_sp", `SHOW search_path`, nil)
+	c.writeDescribe('S', "w7_show_sp")
+	c.writeBind("", "w7_show_sp", nil, nil, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if r := c.readUntilReady(t); r.err != nil || r.tag != "SHOW" || len(r.rows) != 1 || string(r.rows[0][0]) != "ext_app" {
+		t.Fatalf("extended SHOW search_path: %+v", r)
+	}
+
+	c.writeParse("w7_sel_sp", `SELECT label FROM widgets WHERE id = 1`, nil)
+	c.writeBind("", "w7_sel_sp", nil, nil, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+	if r := c.readUntilReady(t); r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != "bolt" {
+		t.Fatalf("extended SELECT under search_path: %+v", r)
+	}
+
+	mustTag(`DROP SCHEMA ext_app CASCADE`, "DROP SCHEMA")
 }

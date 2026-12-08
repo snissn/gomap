@@ -1630,6 +1630,9 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
+		if key, val, _, ok := parseSetSessionCmd(ps.rawSQL); ok && key == "search_path" {
+			c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(val), "default") && !strings.EqualFold(strings.TrimSpace(val), "public")
+		}
 		p.completed = true
 		if ps.tagHasCount {
 			n, _ := res.RowsAffected()
@@ -2462,11 +2465,17 @@ func isSessionStatement(s string) bool {
 		if len(fields) >= 2 && fields[1] == "CONSTRAINTS" {
 			return false
 		}
+		if key, _, _, ok := parseSetSessionCmd(s); ok && key == "search_path" {
+			return false
+		}
 		return true
 	case "RESET", "DISCARD", "DEALLOCATE":
 		return true
 	case "SHOW":
-		return !(len(fields) >= 2 && fields[1] == "TABLES")
+		if len(fields) >= 2 && (fields[1] == "TABLES" || strings.EqualFold(normalizeShowParam(fields), "search_path")) {
+			return false
+		}
+		return true
 	case "SELECT":
 		norm := normalizeNoSpaceLower(s)
 		switch norm {

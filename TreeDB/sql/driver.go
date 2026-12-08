@@ -759,6 +759,9 @@ type sqlSavepoint struct {
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
+	searchPath              []string
+	searchPathSet           bool
+	hasLocalSearchPath      bool
 }
 
 type sqlConn struct {
@@ -783,6 +786,9 @@ type sqlConn struct {
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
 	searchPath                []string                // session search_path (schema_ddl_w7.go)
 	searchPathSet             bool
+	txSavedSearchPath         []string
+	txSavedSearchPathSet      bool
+	txHasLocalSearchPath      bool
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -922,6 +928,9 @@ func (c *sqlConn) Close() error {
 	c.seqSess = nil
 	c.searchPath = nil
 	c.searchPathSet = false
+	c.txSavedSearchPath = nil
+	c.txSavedSearchPathSet = false
+	c.txHasLocalSearchPath = false
 	c.prepared = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
@@ -940,6 +949,9 @@ func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.prepared = nil
 	c.searchPath = nil
 	c.searchPathSet = false
+	c.txSavedSearchPath = nil
+	c.txSavedSearchPathSet = false
+	c.txHasLocalSearchPath = false
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn

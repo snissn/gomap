@@ -21,9 +21,11 @@ const (
 	reservedSchemasCollection = "_treedb_sql_schemas"
 
 	sqlStateDuplicateSchema       = "42P06"
+	sqlStateUndefinedTable        = "42P01"
 	sqlStateInvalidSchemaName     = "3F000"
 	sqlStateInsufficientPrivilege = "42501"
 	sqlStateDependentObjectsExist = "2BP01"
+	missingSearchPathSentinel     = "\x00missing_search_path\x00."
 )
 
 // CreateSchemaStmt represents CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role]
@@ -509,13 +511,8 @@ func ExecDropSchema(ctx context.Context, mgr *collections.CollectionManager, stm
 					return err
 				}
 			}
-			for _, t := range plan.objs.tables {
-				if err := ExecDropTable(ctx, mgr, &DropTableStmt{Name: t, IfExists: true}); err != nil {
-					return err
-				}
-				if onDropTable != nil {
-					onDropTable(t)
-				}
+			if err := dropSchemaTablesCascade(ctx, mgr, plan.objs.tables, onDropTable); err != nil {
+				return err
 			}
 			if len(plan.objs.types) > 0 {
 				if err := ExecDropType(ctx, mgr, &DropTypeStmt{Names: plan.objs.types, IfExists: true, Cascade: true}); err != nil {
@@ -565,6 +562,17 @@ func (c *sqlConn) hasCustomSearchPath() bool {
 }
 
 func (c *sqlConn) execSetSearchPath(_ context.Context, stmt *SetSearchPathStmt) (driver.Result, error) {
+	if stmt.Local {
+		if c.activeTx == nil {
+			// Outside an active transaction, SET LOCAL is a no-op per PostgreSQL semantics.
+			return driver.RowsAffected(0), nil
+		}
+		if !c.txHasLocalSearchPath {
+			c.txSavedSearchPath = append([]string(nil), c.searchPath...)
+			c.txSavedSearchPathSet = c.searchPathSet
+			c.txHasLocalSearchPath = true
+		}
+	}
 	if stmt.ResetToDefault {
 		c.searchPath, c.searchPathSet = nil, false
 		return driver.RowsAffected(0), nil
@@ -572,6 +580,104 @@ func (c *sqlConn) execSetSearchPath(_ context.Context, stmt *SetSearchPathStmt) 
 	c.searchPath = append([]string(nil), stmt.Schemas...)
 	c.searchPathSet = true
 	return driver.RowsAffected(0), nil
+}
+
+func (c *sqlConn) restoreLocalSearchPath() {
+	if !c.txHasLocalSearchPath {
+		return
+	}
+	c.searchPath = c.txSavedSearchPath
+	c.searchPathSet = c.txSavedSearchPathSet
+	c.txSavedSearchPath = nil
+	c.txSavedSearchPathSet = false
+	c.txHasLocalSearchPath = false
+}
+
+// dropSchemaTablesCascade drops all tables belonging to a schema in child-before-parent
+// foreign-key order (breaking any intra-schema FK cycles by dropping those constraints first).
+func dropSchemaTablesCascade(ctx context.Context, mgr *collections.CollectionManager, tables []string, onDropTable func(string)) error {
+	if len(tables) == 0 {
+		return nil
+	}
+	remaining := make(map[string]bool, len(tables))
+	order := append([]string(nil), tables...)
+	sort.Strings(order)
+	for _, t := range order {
+		remaining[t] = true
+	}
+	for len(remaining) > 0 {
+		progressed := false
+		for _, t := range order {
+			if !remaining[t] {
+				continue
+			}
+			refs, err := listReferencingFKsInTx(mgr, nil, t)
+			if err != nil {
+				return err
+			}
+			blockedByRemaining := false
+			for _, ref := range refs {
+				if ref.childTable != t && remaining[ref.childTable] {
+					blockedByRemaining = true
+					break
+				}
+			}
+			if blockedByRemaining {
+				continue
+			}
+			if err := ExecDropTable(ctx, mgr, &DropTableStmt{Name: t, IfExists: true}); err != nil {
+				return err
+			}
+			if onDropTable != nil {
+				onDropTable(t)
+			}
+			delete(remaining, t)
+			progressed = true
+		}
+		if !progressed {
+			// Intra-schema FK cycle: drop one referencing FK constraint between remaining
+			// tables so the cycle breaks cleanly.
+			broke := false
+			for _, t := range order {
+				if !remaining[t] {
+					continue
+				}
+				refs, err := listReferencingFKsInTx(mgr, nil, t)
+				if err != nil {
+					return err
+				}
+				for _, ref := range refs {
+					if ref.childTable != t && remaining[ref.childTable] && ref.fk.Name != "" {
+						alter := &AlterTableStmt{
+							Table: ref.childTable,
+							Actions: []AlterTableAction{{
+								Kind:           AlterActionDropConstraint,
+								ConstraintName: ref.fk.Name,
+								IfExists:       true,
+							}},
+						}
+						if err := ExecAlterTable(ctx, mgr, alter); err != nil {
+							return err
+						}
+						broke = true
+						break
+					}
+				}
+				if broke {
+					break
+				}
+			}
+			if !broke {
+				// External FK from outside the schema still blocks a table; let ExecDropTable report it.
+				for _, t := range order {
+					if remaining[t] {
+						return ExecDropTable(ctx, mgr, &DropTableStmt{Name: t, IfExists: true})
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type showSearchPathRows struct {
@@ -602,9 +708,11 @@ func (c *sqlConn) withSearchPathSession(ctx context.Context) context.Context {
 		}
 		if strings.HasPrefix(key, typeLookupPrefix) {
 			if rawName := key[len(typeLookupPrefix):]; !strings.Contains(rawName, ".") {
-				if ut, ok, err := lookupUserType(mgr, resolveExistingType(mgr, sp, rawName)); err == nil && ok {
-					if b, merr := json.Marshal(ut); merr == nil {
-						return string(b), true
+				if resolved, found := resolveExistingType(mgr, sp, rawName); found {
+					if ut, ok, err := lookupUserType(mgr, resolved); err == nil && ok {
+						if b, merr := json.Marshal(ut); merr == nil {
+							return string(b), true
+						}
 					}
 				}
 				return "", false
@@ -657,9 +765,18 @@ func qualifyCreateName(ctx context.Context, mgr *collections.CollectionManager, 
 	return schema + "." + name, nil
 }
 
-func resolveExistingRelation(ctx context.Context, mgr *collections.CollectionManager, searchPath []string, name string) string {
+func searchPathIncludesPublic(searchPath []string) bool {
+	for _, raw := range searchPath {
+		if expandSearchPathEntry(raw) == "public" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveExistingRelation(ctx context.Context, mgr *collections.CollectionManager, searchPath []string, name string) (string, bool) {
 	if name == "" || strings.Contains(name, ".") || normalizeVirtualCatalogName(name) != "" || isReservedInternalCollection(name) {
-		return name
+		return name, true
 	}
 	for _, raw := range searchPath {
 		s := expandSearchPathEntry(raw)
@@ -671,18 +788,18 @@ func resolveExistingRelation(ctx context.Context, mgr *collections.CollectionMan
 			cand = s + "." + name
 		}
 		if _, err := mgr.OpenCollection(cand); err == nil {
-			return cand
+			return cand, true
 		}
 		if _, isView, err := lookupView(ctx, mgr, cand); err == nil && isView {
-			return cand
+			return cand, true
 		}
 	}
-	return name
+	return name, false
 }
 
-func resolveExistingType(mgr *collections.CollectionManager, searchPath []string, rawName string) string {
+func resolveExistingType(mgr *collections.CollectionManager, searchPath []string, rawName string) (string, bool) {
 	if rawName == "" || strings.Contains(rawName, ".") {
-		return rawName
+		return rawName, true
 	}
 	for _, raw := range searchPath {
 		s := expandSearchPathEntry(raw)
@@ -694,15 +811,15 @@ func resolveExistingType(mgr *collections.CollectionManager, searchPath []string
 			cand = s + "." + rawName
 		}
 		if _, ok, err := lookupUserType(mgr, cand); err == nil && ok {
-			return cand
+			return cand, true
 		}
 	}
-	return rawName
+	return rawName, false
 }
 
-func resolveExistingFuncName(snap *funcCatalogSnapshot, searchPath []string, rawName string) string {
+func resolveExistingFuncName(snap *funcCatalogSnapshot, searchPath []string, rawName string) (string, bool) {
 	if snap == nil || len(snap.byKey) == 0 || rawName == "" || strings.Contains(rawName, ".") {
-		return rawName
+		return rawName, false
 	}
 	lower := strings.ToLower(rawName)
 	for _, raw := range searchPath {
@@ -716,19 +833,21 @@ func resolveExistingFuncName(snap *funcCatalogSnapshot, searchPath []string, raw
 		}
 		if len(snap.byKey[funcLookupKey(schema, lower)]) > 0 {
 			if schema == "" {
-				return rawName
+				return rawName, true
 			}
-			return schema + "." + rawName
+			return schema + "." + rawName, true
 		}
 	}
-	return rawName
+	return rawName, false
 }
 
 type searchPathResolver struct {
-	ctx        context.Context
-	mgr        *collections.CollectionManager
-	searchPath []string
-	funcSnap   *funcCatalogSnapshot
+	ctx          context.Context
+	mgr          *collections.CollectionManager
+	searchPath   []string
+	publicInPath bool
+	funcSnap     *funcCatalogSnapshot
+	err          error
 }
 
 func (c *sqlConn) resolveStmtSearchPath(ctx context.Context, stmt Stmt) (Stmt, error) {
@@ -736,12 +855,72 @@ func (c *sqlConn) resolveStmtSearchPath(ctx context.Context, stmt Stmt) (Stmt, e
 		return stmt, nil
 	}
 	snap, _ := loadFuncCatalog(c.connector.mgr)
-	r := &searchPathResolver{ctx: ctx, mgr: c.connector.mgr, searchPath: c.currentSearchPath(), funcSnap: snap}
-	return r.resolveStmt(stmt)
+	sp := c.currentSearchPath()
+	r := &searchPathResolver{
+		ctx:          ctx,
+		mgr:          c.connector.mgr,
+		searchPath:   sp,
+		publicInPath: searchPathIncludesPublic(sp),
+		funcSnap:     snap,
+	}
+	out, err := r.resolveStmt(stmt)
+	if err != nil {
+		return nil, err
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return out, nil
+}
+
+func resolveSelectWithSearchPath(ctx context.Context, mgr *collections.CollectionManager, searchPath []string, sel *SelectStmt) (*SelectStmt, error) {
+	if sel == nil || mgr == nil || len(searchPath) == 0 || (len(searchPath) == 1 && searchPath[0] == "public") {
+		return sel, nil
+	}
+	snap, _ := loadFuncCatalog(mgr)
+	r := &searchPathResolver{
+		ctx:          ctx,
+		mgr:          mgr,
+		searchPath:   searchPath,
+		publicInPath: searchPathIncludesPublic(searchPath),
+		funcSnap:     snap,
+	}
+	out, _ := r.resolveSelect(sel, nil)
+	if r.err != nil {
+		return nil, r.err
+	}
+	return out, nil
 }
 
 func (r *searchPathResolver) rel(name string) string {
-	return resolveExistingRelation(r.ctx, r.mgr, r.searchPath, name)
+	resolved, found := resolveExistingRelation(r.ctx, r.mgr, r.searchPath, name)
+	if !found && !r.publicInPath && name != "" && !strings.Contains(name, ".") {
+		if r.err == nil {
+			r.err = schemaErr(sqlStateUndefinedTable, "relation %q does not exist", name)
+		}
+	}
+	return resolved
+}
+
+func (r *searchPathResolver) relOptional(name string) string {
+	resolved, found := resolveExistingRelation(r.ctx, r.mgr, r.searchPath, name)
+	if !found && !r.publicInPath && name != "" && !strings.Contains(name, ".") {
+		return missingSearchPathSentinel + name
+	}
+	return resolved
+}
+
+func (r *searchPathResolver) resolveType(rawName string) string {
+	resolved, found := resolveExistingType(r.mgr, r.searchPath, rawName)
+	if found {
+		return resolved
+	}
+	if !r.publicInPath && rawName != "" && !strings.Contains(rawName, ".") {
+		if _, isPublicUserType, _ := lookupUserType(r.mgr, rawName); isPublicUserType {
+			return missingSearchPathSentinel + rawName
+		}
+	}
+	return rawName
 }
 
 func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
@@ -828,7 +1007,7 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 		}
 		if cols, c, _ := mapSliceCOW(s.Columns, func(col ColumnDef) (ColumnDef, bool, error) {
 			colCh := false
-			if nt := resolveExistingType(r.mgr, r.searchPath, col.TypeName); nt != col.TypeName {
+			if nt := r.resolveType(col.TypeName); nt != col.TypeName {
 				col.TypeName, colCh = nt, true
 			}
 			if fks, fkCh, _ := mapSliceCOW(col.ForeignKeys, func(fk ForeignKeyConstraintDef) (ForeignKeyConstraintDef, bool, error) {
@@ -876,28 +1055,37 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 			return &cp, nil
 		}
 	case *DropTableStmt:
-		if n := r.rel(s.Name); n != s.Name {
+		var n string
+		if s.IfExists {
+			n = r.relOptional(s.Name)
+		} else {
+			n = r.rel(s.Name)
+		}
+		if n != s.Name {
 			cp := *s
 			cp.Name = n
 			return &cp, nil
 		}
 	case *CreateViewStmt:
-		cp, ch := *s, false
+		cp := *s
 		next, err := qualifyCreateName(r.ctx, r.mgr, r.searchPath, s.Name)
 		if err != nil {
 			return nil, err
 		}
-		if next != s.Name {
-			cp.Name, ch = next, true
-		}
+		cp.Name = next
+		cp.SearchPath = append([]string(nil), r.searchPath...)
 		if sub, c := r.resolveSelect(s.Query, nil); c {
-			cp.Query, ch = sub, true
+			cp.Query = sub
 		}
-		if ch {
-			return &cp, nil
-		}
+		return &cp, nil
 	case *DropViewStmt:
-		if n := r.rel(s.Name); n != s.Name {
+		var n string
+		if s.IfExists {
+			n = r.relOptional(s.Name)
+		} else {
+			n = r.rel(s.Name)
+		}
+		if n != s.Name {
 			cp := *s
 			cp.Name = n
 			return &cp, nil
@@ -913,14 +1101,20 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 		if n := r.rel(s.Table); n != s.Table {
 			cp.Table, ch = n, true
 		}
-		if nt := resolveExistingType(r.mgr, r.searchPath, s.Column.TypeName); nt != s.Column.TypeName {
+		if nt := r.resolveType(s.Column.TypeName); nt != s.Column.TypeName {
 			cp.Column.TypeName, ch = nt, true
 		}
 		if ch {
 			return &cp, nil
 		}
 	case *AlterTableStmt:
-		if n := r.rel(s.Table); n != s.Table {
+		var n string
+		if s.IfExists {
+			n = r.relOptional(s.Table)
+		} else {
+			n = r.rel(s.Table)
+		}
+		if n != s.Table {
 			cp := *s
 			cp.Table = n
 			return &cp, nil
@@ -947,7 +1141,7 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 			cp.Name, ch = next, true
 		}
 		if fields, c, _ := mapSliceCOW(s.Fields, func(f CompositeFieldDef) (CompositeFieldDef, bool, error) {
-			if nt := resolveExistingType(r.mgr, r.searchPath, f.TypeName); nt != f.TypeName {
+			if nt := r.resolveType(f.TypeName); nt != f.TypeName {
 				f.TypeName = nt
 				return f, true, nil
 			}
@@ -960,7 +1154,7 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 		}
 	case *DropTypeStmt:
 		if names, ch, _ := mapSliceCOW(s.Names, func(n string) (string, bool, error) {
-			next := resolveExistingType(r.mgr, r.searchPath, n)
+			next := r.resolveType(n)
 			return next, next != n, nil
 		}); ch {
 			cp := *s
@@ -984,8 +1178,15 @@ func (r *searchPathResolver) resolveStmt(stmt Stmt) (Stmt, error) {
 			if t.Schema != "" {
 				return t, false, nil
 			}
-			if res := resolveExistingFuncName(r.funcSnap, r.searchPath, t.Name); strings.Contains(res, ".") {
-				t.Schema = res[:strings.IndexByte(res, '.')]
+			if res, found := resolveExistingFuncName(r.funcSnap, r.searchPath, t.Name); found {
+				if dot := strings.IndexByte(res, '.'); dot > 0 {
+					t.Schema = res[:dot]
+					return t, true, nil
+				}
+				return t, false, nil
+			}
+			if !r.publicInPath {
+				t.Schema = missingSearchPathSentinel
 				return t, true, nil
 			}
 			return t, false, nil
@@ -1130,7 +1331,12 @@ func (r *searchPathResolver) resolveExpr(expr Expr, ctes map[string]bool) (Expr,
 	switch e := expr.(type) {
 	case *FuncExpr:
 		args, ch := r.resolveExprSlice(e.Args, ctes)
-		nextName := resolveExistingFuncName(r.funcSnap, r.searchPath, e.Name)
+		nextName, found := resolveExistingFuncName(r.funcSnap, r.searchPath, e.Name)
+		if !found && !r.publicInPath && !strings.Contains(e.Name, ".") && r.funcSnap != nil && len(r.funcSnap.byKey[funcLookupKey("", strings.ToLower(e.Name))]) > 0 {
+			if r.err == nil {
+				r.err = schemaErr(sqlStateUndefinedFunction, "function %s does not exist", e.Name)
+			}
+		}
 		if !ch && nextName == e.Name {
 			return expr, false
 		}
@@ -1139,7 +1345,7 @@ func (r *searchPathResolver) resolveExpr(expr Expr, ctes map[string]bool) (Expr,
 		return &cp, true
 	case *CastExpr:
 		child, ch := r.resolveExpr(e.Expr, ctes)
-		nextType := resolveExistingType(r.mgr, r.searchPath, e.TargetType)
+		nextType := r.resolveType(e.TargetType)
 		if !ch && nextType == e.TargetType {
 			return expr, false
 		}

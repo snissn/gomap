@@ -256,6 +256,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
+		c.restoreLocalSearchPath()
 	}
 }
 
@@ -274,6 +275,7 @@ func (c *sqlConn) abortActiveTx() error {
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
+		c.restoreLocalSearchPath()
 		return nil
 	}
 	tx := c.activeTx
@@ -292,6 +294,7 @@ func (c *sqlConn) abortActiveTx() error {
 	c.txConstraintMode = nil
 	c.txConstraintAllDeferred = nil
 	c.txDeferredFKChecks = nil
+	c.restoreLocalSearchPath()
 	return tx.Abort()
 }
 
@@ -480,6 +483,9 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
 			txDeferredFKChecksLen:   len(c.txDeferredFKChecks),
+			searchPath:              append([]string(nil), c.searchPath...),
+			searchPathSet:           c.searchPathSet,
+			hasLocalSearchPath:      c.txHasLocalSearchPath,
 		})
 		return driver.RowsAffected(0), nil
 
@@ -500,6 +506,9 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 				if c.savepoints[i].txDeferredFKChecksLen <= len(c.txDeferredFKChecks) {
 					c.txDeferredFKChecks = c.txDeferredFKChecks[:c.savepoints[i].txDeferredFKChecksLen]
 				}
+				c.searchPath = append([]string(nil), c.savepoints[i].searchPath...)
+				c.searchPathSet = c.savepoints[i].searchPathSet
+				c.txHasLocalSearchPath = c.savepoints[i].hasLocalSearchPath
 				c.savepoints = c.savepoints[:i+1]
 				break
 			}
