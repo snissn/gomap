@@ -184,6 +184,15 @@ func TestPartitionDDLW6_ListAndHashAndSubpartition(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE items_cast_mod PARTITION OF items FOR VALUES IN ('abcdef'::varchar(3))`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("expected ErrUnsupportedSQL for parameterized ::varchar(3) cast in partition bound, got %v", err)
 	}
+	if _, err := db.Exec(`CREATE TABLE items_cast_char PARTITION OF items FOR VALUES IN ('abcdef'::char)`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for ::char cast in partition bound, got %v", err)
+	}
+
+	// UINT64 partition keys must preserve the full unsigned 64-bit domain.
+	partDDLMustExec(t, db, `CREATE TABLE utab (u UINT64) PARTITION BY LIST (u)`)
+	partDDLMustExec(t, db, `CREATE TABLE utab_max PARTITION OF utab FOR VALUES IN ('18446744073709551615')`)
+	_, err = db.Exec(`CREATE TABLE utab_max_dup PARTITION OF utab FOR VALUES IN (18446744073709551615)`)
+	partDDLWantSQLState(t, err, "42P17", "would overlap partition")
 
 	// LIST overlap (value and NULL) and duplicate DEFAULT must fail.
 	_, err = db.Exec(`CREATE TABLE items_dup_val PARTITION OF items FOR VALUES IN ('b', 'd')`)

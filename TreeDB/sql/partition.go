@@ -42,9 +42,10 @@ const (
 // PartitionBoundDatum holds one literal or special bound datum.
 type PartitionBoundDatum struct {
 	Kind      PartitionBoundKind `json:"kind"`
-	ValueType string             `json:"value_type,omitempty"` // "INT", "FLOAT", "STRING", "BOOL"
+	ValueType string             `json:"value_type,omitempty"` // "INT", "UINT", "FLOAT", "STRING", "BOOL"
 	CastTypes []string           `json:"cast_types,omitempty"` // optional typed-literal prefix / ::type casts
 	IntVal    int64              `json:"int_val,omitempty"`
+	UintVal   uint64             `json:"uint_val,omitempty"`
 	FloatVal  float64            `json:"float_val,omitempty"`
 	StrVal    string             `json:"str_val,omitempty"`
 	BoolVal   bool               `json:"bool_val,omitempty"`
@@ -271,12 +272,19 @@ func (p *parser) parsePartitionBoundDatum(allowMinMax bool) (PartitionBoundDatum
 		if neg {
 			raw = "-" + raw
 		}
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			p.advance()
+			d = PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "INT", IntVal: v}
+		} else if !neg {
+			u, uerr := strconv.ParseUint(raw, 10, 64)
+			if uerr != nil {
+				return PartitionBoundDatum{}, fmt.Errorf("%w: invalid integer literal %q in partition bound", ErrSyntax, raw)
+			}
+			p.advance()
+			d = PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "UINT", UintVal: u}
+		} else {
 			return PartitionBoundDatum{}, fmt.Errorf("%w: invalid integer literal %q in partition bound", ErrSyntax, raw)
 		}
-		p.advance()
-		d = PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "INT", IntVal: v}
 	case p.cur.Kind == TokFloat:
 		raw := p.cur.Raw
 		if neg {
@@ -657,6 +665,10 @@ func coercePartitionBoundDatum(d PartitionBoundDatum, colName string, colType co
 		casts := d.CastTypes
 		d.CastTypes = nil
 		for _, ct := range casts {
+			upperCT := strings.ToUpper(strings.TrimSpace(ct))
+			if upperCT == "CHAR" || upperCT == "CHARACTER" || upperCT == "BPCHAR" {
+				return PartitionBoundDatum{}, fmt.Errorf("%w: unsupported cast type %q in partition bound", ErrUnsupportedSQL, ct)
+			}
 			mc, err := mapSQLColumnType(ColumnDef{Name: colName, TypeName: ct})
 			if err != nil || mc.isJSON || mc.isVector {
 				return PartitionBoundDatum{}, fmt.Errorf("%w: unsupported cast type %q in partition bound", ErrUnsupportedSQL, ct)
@@ -668,29 +680,49 @@ func coercePartitionBoundDatum(d PartitionBoundDatum, colName string, colType co
 		}
 	}
 	switch colType {
-	case collections.RowColInt64, collections.RowColUint64:
-		var v int64
-		if d.ValueType == "INT" {
-			v = d.IntVal
-		} else if d.ValueType == "STRING" {
-			parsed, err := strconv.ParseInt(strings.TrimSpace(d.StrVal), 10, 64)
+	case collections.RowColInt64:
+		switch d.ValueType {
+		case "INT":
+			return d, nil
+		case "UINT":
+			return PartitionBoundDatum{}, partErr("22003", "value %d is out of range for column %q", d.UintVal, colName)
+		case "STRING":
+			v, err := strconv.ParseInt(strings.TrimSpace(d.StrVal), 10, 64)
 			if err != nil {
 				return PartitionBoundDatum{}, partErr("22P02", "invalid input syntax for type bigint: %q", d.StrVal)
 			}
-			v = parsed
-		} else {
-			return PartitionBoundDatum{}, partErr("42804", "specified value cannot be cast to type bigint for column %q", colName)
+			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "INT", IntVal: v}, nil
 		}
-		if colType == collections.RowColUint64 && v < 0 {
-			return PartitionBoundDatum{}, partErr("22003", "value %d is out of range for column %q", v, colName)
+		return PartitionBoundDatum{}, partErr("42804", "specified value cannot be cast to type bigint for column %q", colName)
+	case collections.RowColUint64:
+		switch d.ValueType {
+		case "UINT":
+			return d, nil
+		case "INT":
+			if d.IntVal < 0 {
+				return PartitionBoundDatum{}, partErr("22003", "value %d is out of range for column %q", d.IntVal, colName)
+			}
+			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "UINT", UintVal: uint64(d.IntVal)}, nil
+		case "STRING":
+			s := strings.TrimSpace(d.StrVal)
+			if strings.HasPrefix(s, "-") {
+				return PartitionBoundDatum{}, partErr("22003", "value %q is out of range for column %q", s, colName)
+			}
+			u, err := strconv.ParseUint(s, 10, 64)
+			if err != nil {
+				return PartitionBoundDatum{}, partErr("22P02", "invalid input syntax for type uint64: %q", d.StrVal)
+			}
+			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "UINT", UintVal: u}, nil
 		}
-		return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "INT", IntVal: v}, nil
+		return PartitionBoundDatum{}, partErr("42804", "specified value cannot be cast to type uint64 for column %q", colName)
 	case collections.RowColFloat64:
 		switch d.ValueType {
 		case "FLOAT":
 			return d, nil
 		case "INT":
 			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "FLOAT", FloatVal: float64(d.IntVal)}, nil
+		case "UINT":
+			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "FLOAT", FloatVal: float64(d.UintVal)}, nil
 		case "STRING":
 			f, err := strconv.ParseFloat(strings.TrimSpace(d.StrVal), 64)
 			if err != nil {
@@ -719,6 +751,8 @@ func coercePartitionBoundDatum(d PartitionBoundDatum, colName string, colType co
 			return d, nil
 		case "INT":
 			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "STRING", StrVal: strconv.FormatInt(d.IntVal, 10)}, nil
+		case "UINT":
+			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "STRING", StrVal: strconv.FormatUint(d.UintVal, 10)}, nil
 		case "FLOAT":
 			return PartitionBoundDatum{Kind: PartitionBoundValue, ValueType: "STRING", StrVal: strconv.FormatFloat(d.FloatVal, 'g', -1, 64)}, nil
 		case "BOOL":
@@ -740,8 +774,10 @@ func comparePartitionDatum(a, b PartitionBoundDatum, colType collections.RowColu
 		return 1
 	}
 	switch colType {
-	case collections.RowColInt64, collections.RowColUint64:
+	case collections.RowColInt64:
 		return cmp.Compare(a.IntVal, b.IntVal)
+	case collections.RowColUint64:
+		return cmp.Compare(a.UintVal, b.UintVal)
 	case collections.RowColFloat64:
 		return cmp.Compare(a.FloatVal, b.FloatVal)
 	case collections.RowColBool:
