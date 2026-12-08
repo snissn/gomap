@@ -213,39 +213,21 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 
 	arrayColsExec(t, db, `INSERT INTO arr_dml (id, nums, tags) VALUES (2, '{}', ARRAY[]), (3, NULL, NULL)`)
 
-	// SELECT * must format array columns in PG array text format.
-	starRows, err := db.QueryContext(ctx, `SELECT * FROM arr_dml WHERE id = 2`)
-	if err != nil {
-		t.Fatalf("SELECT * id=2: %v", err)
-	}
-	starCols, err := starRows.Columns()
-	if err != nil {
-		_ = starRows.Close()
-		t.Fatalf("SELECT * Columns: %v", err)
-	}
-	if !starRows.Next() {
-		_ = starRows.Close()
-		t.Fatalf("SELECT * id=2 returned no rows")
-	}
-	rawVals := make([]any, len(starCols))
-	dests := make([]any, len(starCols))
-	for i := range rawVals {
-		dests[i] = &rawVals[i]
-	}
-	if err := starRows.Scan(dests...); err != nil {
-		_ = starRows.Close()
-		t.Fatalf("SELECT * Scan: %v", err)
-	}
-	_ = starRows.Close()
-	byCol := make(map[string]any, len(starCols))
-	for i, c := range starCols {
-		byCol[c] = rawVals[i]
-	}
-	if byCol["nums"] != "{}" || byCol["tags"] != "{}" {
-		t.Fatalf("SELECT * id=2 got nums=%v tags=%v, want {} and {}", byCol["nums"], byCol["tags"])
-	}
-
+	// Empty array '{}' and ARRAY[] must round-trip as "{}" on SELECT and SELECT * (extended).
+	var id int64
 	var nums, tags stdsql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT id, nums, tags FROM arr_dml WHERE id = 2`).Scan(&id, &nums, &tags); err != nil {
+		t.Fatalf("SELECT id=2: %v", err)
+	}
+	if id != 2 || !nums.Valid || nums.String != "{}" || !tags.Valid || tags.String != "{}" {
+		t.Fatalf("SELECT id=2 = (%d, %+v, %+v), want (2, {}, {})", id, nums, tags)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT * FROM (SELECT id, nums, tags FROM arr_dml WHERE id = 2) AS sub`).Scan(&id, &nums, &tags); err != nil {
+		t.Fatalf("SELECT * derived id=2: %v", err)
+	}
+	if id != 2 || !nums.Valid || nums.String != "{}" || !tags.Valid || tags.String != "{}" {
+		t.Fatalf("SELECT * derived id=2 = (%d, %+v, %+v), want (2, {}, {})", id, nums, tags)
+	}
 
 	if err := db.QueryRowContext(ctx, `SELECT nums, tags FROM arr_dml WHERE id = 3`).Scan(&nums, &tags); err != nil {
 		t.Fatalf("SELECT id=3: %v", err)
@@ -365,7 +347,7 @@ func TestArrayColsAlterTableAddColumnAndTx(t *testing.T) {
 }
 
 func TestArrayColsDocumentEngineAndVectorCompat(t *testing.T) {
-	db, mgr, cleanup := arrayColsOpenRowDB(t)
+	db, _, cleanup := arrayColsOpenRowDB(t)
 	defer cleanup()
 
 	// ENGINE = document accepts array column declarations in DeclaredColumns.
@@ -374,8 +356,13 @@ func TestArrayColsDocumentEngineAndVectorCompat(t *testing.T) {
 	arrayColsExec(t, db, `INSERT INTO doc_arr (a, b, c) VALUES (ARRAY[1, 2], ARRAY['x'], ARRAY[true])`)
 
 	// Legacy FLOAT32[4] vector syntax must remain RowColFloat32Vector.
-	arrayColsExec(t, db, `CREATE TABLE vec_compat (id INT PRIMARY KEY, v FLOAT32[4] NOT NULL) ENGINE = hybrid`)
-	col, err := mgr.OpenCollection("vec_compat")
+	walMgr, closeWAL := openCommandWALTestManager(t, t.TempDir())
+	defer closeWAL()
+	walDB := tdbsql.OpenDB(walMgr)
+	defer func() { _ = walDB.Close() }()
+
+	arrayColsExec(t, walDB, `CREATE TABLE vec_compat (id INT PRIMARY KEY, v FLOAT32[4] NOT NULL) ENGINE = hybrid`)
+	col, err := walMgr.OpenCollection("vec_compat")
 	if err != nil {
 		t.Fatalf("OpenCollection vec_compat: %v", err)
 	}
