@@ -824,6 +824,9 @@ func bareTableQualifier(tableName string) string {
 func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	bare := bareTableQualifier(tableName)
 	upper := strings.ToUpper(bare)
+	if upper == "JSON_TABLE" {
+		return p.parseJSONTable()
+	}
 	wantMin, wantMax := 2, 3
 	switch upper {
 	case "GENERATE_SERIES":
@@ -2924,6 +2927,10 @@ func (p *parser) parseFuncCall() (Expr, error) {
 func (p *parser) parseFuncCallWithName(name string) (Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
+	}
+	switch name {
+	case "JSON_EXISTS", "JSON_VALUE", "JSON_QUERY":
+		return p.parseSQLJSONExpr(name)
 	}
 	if name == "EXTRACT" && p.peekToken().Kind == TokFrom {
 		var field string

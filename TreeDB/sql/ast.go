@@ -164,6 +164,8 @@ type TableFunc struct {
 	// ColumnDefs holds typed columns from AS alias(col type, ...) for
 	// record-returning table functions such as json[b]_to_record[set].
 	ColumnDefs []TableFuncColDef
+	// JSONTable holds the parsed specification for FROM JSON_TABLE(...).
+	JSONTable *JSONTableSpec
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
