@@ -390,7 +390,7 @@ func exprReferencesColumn(tableName, targetCol string, e Expr) bool {
 		if len(n.Parts) == 1 {
 			return n.Parts[0] == targetCol
 		}
-		if len(n.Parts) == 2 && n.Parts[0] == tableName {
+		if len(n.Parts) == 2 && (tableName == "" || n.Parts[0] == tableName) {
 			return n.Parts[1] == targetCol
 		}
 		return false

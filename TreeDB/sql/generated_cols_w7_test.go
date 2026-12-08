@@ -405,6 +405,48 @@ func TestW7GenColsTxAndOnConflict(t *testing.T) {
 	if net != 240 || doubled != 500 {
 		t.Fatalf("after upsert got (%d, %d), want (240, 500)", net, doubled)
 	}
+
+	// Generated PRIMARY KEY: ON CONFLICT DO UPDATE changing PK input must fail closed (ErrUnsupportedSQL).
+	w7GenColsExec(t, db, `
+		CREATE TABLE gen_pk_upsert (
+			a INT NOT NULL,
+			id INT GENERATED ALWAYS AS (a * 2) STORED PRIMARY KEY
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO gen_pk_upsert (a) VALUES (1)`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO gen_pk_upsert (a) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 3`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("upsert changing generated PK: want ErrUnsupportedSQL, got %v", err)
+	}
+	var gotA, gotID int64
+	if err := db.QueryRowContext(ctx, `SELECT a, id FROM gen_pk_upsert WHERE id = 2`).Scan(&gotA, &gotID); err != nil {
+		t.Fatalf("select after rejected PK upsert: %v", err)
+	}
+	if gotA != 1 || gotID != 2 {
+		t.Fatalf("row after rejected PK upsert = (%d, %d), want (1, 2)", gotA, gotID)
+	}
+
+	// Generated PRIMARY KEY with table-qualified column reference: UPDATE must rekey cleanly.
+	w7GenColsExec(t, db, `
+		CREATE TABLE gen_pk_qual (
+			a INT NOT NULL,
+			id INT GENERATED ALWAYS AS (gen_pk_qual.a * 2) STORED PRIMARY KEY
+		) ENGINE = row
+	`)
+	w7GenColsExec(t, db, `INSERT INTO gen_pk_qual (a) VALUES (1)`)
+	w7GenColsExec(t, db, `UPDATE gen_pk_qual SET a = 3 WHERE id = 2`)
+	if err := db.QueryRowContext(ctx, `SELECT a, id FROM gen_pk_qual WHERE id = 6`).Scan(&gotA, &gotID); err != nil {
+		t.Fatalf("select rekeyed id=6: %v", err)
+	}
+	if gotA != 3 || gotID != 6 {
+		t.Fatalf("rekeyed row = (%d, %d), want (3, 6)", gotA, gotID)
+	}
+	var oldCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gen_pk_qual WHERE id = 2`).Scan(&oldCount); err != nil {
+		t.Fatalf("count old id=2: %v", err)
+	}
+	if oldCount != 0 {
+		t.Fatalf("expected old PK id=2 to be relocated, got count=%d", oldCount)
+	}
 }
 
 func TestW7GenColsReopenPersistence(t *testing.T) {

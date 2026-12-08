@@ -1235,6 +1235,19 @@ func execInsertOnConflictInTxWithTargetInner(
 					rollbackStmt()
 					return 0, target, nil, err
 				}
+				for cIdx, colDef := range schema.Columns {
+					if colDef.PrimaryKey && colDef.GeneratedExpr != "" {
+						newID, idErr := rowValueToIDBytes(colDef, updatedRow[cIdx])
+						if idErr != nil {
+							rollbackStmt()
+							return 0, target, nil, idErr
+						}
+						if !bytes.Equal(newID, conflictID) {
+							rollbackStmt()
+							return 0, target, nil, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, colDef.Name)
+						}
+					}
+				}
 			}
 			if err := validateCheckConstraintsOnRowValues(stmt.Table, schema, updatedRow); err != nil {
 				rollbackStmt()
