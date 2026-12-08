@@ -198,8 +198,8 @@ func TestParseExplainOptionsErrors(t *testing.T) {
 			wantErr: tdbsql.ErrUnsupportedSQL,
 		},
 		{
-			name:    "non_select_after_options",
-			sql:     `EXPLAIN (COSTS OFF) INSERT INTO items (id) VALUES (1)`,
+			name:    "non_dml_or_select_after_options",
+			sql:     `EXPLAIN (COSTS OFF) CREATE TABLE items (id INT)`,
 			wantErr: tdbsql.ErrUnsupportedSQL,
 		},
 	}

@@ -435,10 +435,10 @@ func (p *parser) parseExplain() (Stmt, error) {
 					return nil, fmt.Errorf("%w: expected FORMAT value (TEXT, JSON, XML, YAML), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 				}
 				switch formatVal {
-				case "TEXT":
+				case "TEXT", "JSON":
 					opts.Format = formatVal
-				case "JSON", "XML", "YAML":
-					return nil, fmt.Errorf("%w: EXPLAIN FORMAT %s is not supported (only TEXT is supported)", ErrUnsupportedSQL, formatVal)
+				case "XML", "YAML":
+					return nil, fmt.Errorf("%w: EXPLAIN FORMAT %s is not supported (only TEXT and JSON are supported)", ErrUnsupportedSQL, formatVal)
 				default:
 					return nil, fmt.Errorf("%w: unsupported EXPLAIN FORMAT %q", ErrSyntax, formatVal)
 				}
@@ -502,6 +502,14 @@ func (p *parser) parseExplain() (Stmt, error) {
 		}
 	}
 
+	switch p.cur.Kind {
+	case TokInsert, TokUpdate, TokDelete:
+		return p.parseExplainDML(opts)
+	}
+	if opts != nil && opts.Format == "JSON" {
+		return nil, fmt.Errorf("%w: EXPLAIN FORMAT JSON is not supported (only TEXT is supported)", ErrUnsupportedSQL)
+	}
+
 	var sel *SelectStmt
 	var err error
 	switch p.cur.Kind {
@@ -515,7 +523,7 @@ func (p *parser) parseExplain() (Stmt, error) {
 		if p.isIdentWord("TABLE") {
 			sel, err = p.parseTableShorthand()
 		} else {
-			return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
+			return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT, INSERT, UPDATE, and DELETE statements", ErrUnsupportedSQL)
 		}
 	}
 	if err != nil {

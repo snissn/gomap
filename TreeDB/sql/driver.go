@@ -1146,6 +1146,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	} else {
 		stmt = resolved
 	}
+	if expDML, ok := stmt.(*ExplainDMLStmt); ok {
+		return c.execExplainDML(ctx, expDML, args)
+	}
 	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
 		return nil, err
 	} else {
@@ -1620,6 +1623,8 @@ func (s *sqlStmt) Close() error { return nil }
 
 func stmtNumParams(ast Stmt) int {
 	switch n := ast.(type) {
+	case *ExplainDMLStmt:
+		return stmtNumParams(n.Target)
 	case *SelectStmt:
 		return n.NumParam
 	case *InsertStmt:
