@@ -1170,7 +1170,9 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	var qErr error
 	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
-		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) ||
+		isPartitionedParentTable(c.connector.mgr, sel.From.Name) ||
+		(sel.Join != nil && isPartitionedParentTable(c.connector.mgr, sel.Join.Table)) {
 		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
 		if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {
@@ -1210,6 +1212,9 @@ func (c *sqlConn) execInsertReturningInTx(
 		return nil, ErrReadOnlyTransaction
 	}
 	if stmt.OnConflict != nil {
+		if isPartitionedParentTable(c.connector.mgr, stmt.Table) {
+			return nil, fmt.Errorf("%w: INSERT ... ON CONFLICT on partitioned table %q is not supported", ErrUnsupportedSQL, stmt.Table)
+		}
 		return c.execInsertOnConflictReturningInTx(ctx, stmt, params)
 	}
 	if err := validateReturningItems(stmt.Returning); err != nil {
@@ -1234,6 +1239,11 @@ func (c *sqlConn) execInsertReturningInTx(
 		copied.Select = nil
 		copied.Rows = valuesToLiteralExprRows(selRows)
 		effectiveStmt = &copied
+	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, effectiveStmt.Table); pErr != nil {
+		return nil, pErr
+	} else if isPart {
+		return c.execPartitionedInsertReturningInTx(ctx, partMeta, effectiveStmt, selectColCount, params)
 	}
 	meta, err := c.activeTx.Meta(effectiveStmt.Table)
 	if err != nil {
@@ -1415,6 +1425,11 @@ func (c *sqlConn) execUpdateReturningInTx(
 	}
 	if err := c.acquireTxDDLReadLock(ctx); err != nil {
 		return nil, err
+	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, stmt.Table); pErr != nil {
+		return nil, pErr
+	} else if isPart {
+		return c.execPartitionedUpdateReturningInTx(ctx, partMeta, stmt, params)
 	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
@@ -1706,6 +1721,11 @@ func (c *sqlConn) execDeleteReturningInTx(
 	if err := c.acquireTxDDLReadLock(ctx); err != nil {
 		return nil, err
 	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(c.connector.mgr, stmt.Table); pErr != nil {
+		return nil, pErr
+	} else if isPart {
+		return c.execPartitionedDeleteReturningInTx(ctx, partMeta, stmt, params)
+	}
 	meta, err := c.activeTx.Meta(stmt.Table)
 	if err != nil {
 		return nil, err
@@ -1874,6 +1894,11 @@ func execInsertInTx(
 ) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return 0, pErr
+	} else if isPart {
+		return execPartitionedInsertInTx(ctx, conn, mgr, tx, stagedTemplateJSON, partMeta, stmt, params, selectColCount)
 	}
 	if stmt.OnConflict != nil {
 		return execInsertOnConflictInTx(ctx, conn, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
@@ -2137,6 +2162,11 @@ func execUpdateInTx(
 ) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return 0, pErr
+	} else if isPart {
+		return execPartitionedUpdateInTx(ctx, conn, mgr, tx, stagedTemplateJSON, partMeta, stmt, params, qOpts)
 	}
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
@@ -2469,6 +2499,11 @@ func execDeleteInTx(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return 0, pErr
+	} else if isPart {
+		return execPartitionedDeleteInTx(ctx, conn, mgr, tx, stagedTemplateJSON, partMeta, stmt, params, qOpts)
+	}
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
 		return 0, err
@@ -2727,7 +2762,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	}
 	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
 		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
-		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) ||
+		isPartitionedParentTable(c.connector.mgr, sel.From.Name) ||
+		(sel.Join != nil && isPartitionedParentTable(c.connector.mgr, sel.Join.Table)) {
 		return c.execExtendedSelectInTx(ctx, sel, params)
 	}
 	if _, metaErr := c.activeTx.Meta(sel.From.Name); metaErr != nil {

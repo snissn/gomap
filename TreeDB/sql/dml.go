@@ -86,6 +86,11 @@ func execInsertWithQueryOpts(
 		return 0, err
 	}
 	defer unlock()
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return 0, pErr
+	} else if isPart {
+		return execPartitionedInsert(ctx, mgr, partMeta, stmt, selectColCount, params)
+	}
 	return execInsertLocked(ctx, mgr, stmt, selectColCount, params, defaultFormat, qOpts)
 }
 
@@ -207,6 +212,11 @@ func ExecUpdate(
 		return 0, stats, err
 	}
 	defer unlock()
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return 0, stats, pErr
+	} else if isPart {
+		return execPartitionedUpdate(ctx, mgr, partMeta, stmt, params, qOpts, chunkSize)
+	}
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return 0, stats, err
@@ -316,6 +326,11 @@ func ExecDelete(
 		return 0, err
 	}
 	defer unlock()
+	if partMeta, isPart, pErr := lookupPartitionedParent(mgr, stmt.Table); pErr != nil {
+		return 0, pErr
+	} else if isPart {
+		return execPartitionedDelete(ctx, mgr, partMeta, stmt, params, qOpts, chunkSize)
+	}
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return 0, err
@@ -3000,7 +3015,7 @@ func materializeSelectWithCols(
 	if sel.Explain {
 		return nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
 	}
-	if sel.HasExtended {
+	if sel.HasExtended || isPartitionedParentTable(mgr, sel.From.Name) || (sel.Join != nil && isPartitionedParentTable(mgr, sel.Join.Table)) {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
 			return nil, nil, err

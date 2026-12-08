@@ -352,7 +352,8 @@ func (c *Connector) StreamSelectParams(
 	}
 	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil ||
-		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) || selectUsesRegisteredFunc(c.mgr, sel) {
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) || selectUsesRegisteredFunc(c.mgr, sel) ||
+		isPartitionedParentTable(c.mgr, sel.From.Name) {
 		return nil, false, nil
 	}
 	if sel.NumParam >= 0 && len(params) != sel.NumParam {
@@ -1075,7 +1076,8 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return nil, err
 	}
 	defer c.releaseParamBuf()
-	if sel.HasExtended || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+	if sel.HasExtended || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) || (sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) ||
+		isPartitionedParentTable(c.connector.mgr, sel.From.Name) || (sel.Join != nil && isPartitionedParentTable(c.connector.mgr, sel.Join.Table)) {
 		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	}
 	col, colHandle, err := c.connector.acquireCollection(sel.From.Name)
