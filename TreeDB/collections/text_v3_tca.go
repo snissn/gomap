@@ -35,7 +35,7 @@ const (
 	textV3PosCodecRaw           byte   = 0
 	textV3PosCodecZSTD          byte   = 1
 	textV3MaxParallelReads             = 8
-	textV3ZSTDMaxDecodedBytes          = 256 << 20
+	textV3ZSTDMaxDecodeBytes           = 256 << 20
 )
 
 var (
@@ -63,7 +63,7 @@ var (
 		New: func() any {
 			dec, err := zstd.NewReader(nil,
 				zstd.WithDecoderConcurrency(1),
-				zstd.WithDecoderMaxMemory(textV3ZSTDMaxDecodedBytes),
+				zstd.WithDecoderMaxMemory(textV3ZSTDMaxDecodeBytes),
 			)
 			if err != nil {
 				return err
@@ -96,6 +96,28 @@ func textV3ZSTDDecompress(dst, src []byte) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// textV3EncodePositionsPayload wraps a term's raw position payload with the
+// 1-byte codec tag (0=raw, 1=zstd). Payloads smaller than 128 bytes or larger
+// than maxDecodeBytes (the reader's ZSTD WithDecoderMaxMemory cap) are stored
+// with raw codec tag 0 so the reader never rejects a valid asset.
+func textV3EncodePositionsPayload(dst, compBuf, raw []byte, maxDecodeBytes int) ([]byte, []byte, error) {
+	if len(raw) >= textV3PositionsZSTDMinBytes && len(raw) <= maxDecodeBytes {
+		var err error
+		compBuf, err = textV3ZSTDCompress(compBuf[:0], raw)
+		if err != nil {
+			return nil, compBuf, err
+		}
+		if len(compBuf) < len(raw) {
+			dst = append(dst[:0], textV3PosCodecZSTD)
+			dst = append(dst, compBuf...)
+			return dst, compBuf, nil
+		}
+	}
+	dst = append(dst[:0], textV3PosCodecRaw)
+	dst = append(dst, raw...)
+	return dst, compBuf, nil
 }
 
 func runParallelTextV3(n int, maxWorkers int, fn func(idx int)) {
@@ -502,21 +524,9 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			payload := termBuf
 			if w.opts.CompressPositions {
 				var err error
-				if len(termBuf) >= textV3PositionsZSTDMinBytes {
-					compBuf, err = textV3ZSTDCompress(compBuf[:0], termBuf)
-					if err != nil {
-						return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
-					}
-					if len(compBuf) < len(termBuf) {
-						posOut = append(posOut[:0], textV3PosCodecZSTD)
-						posOut = append(posOut, compBuf...)
-					} else {
-						posOut = append(posOut[:0], textV3PosCodecRaw)
-						posOut = append(posOut, termBuf...)
-					}
-				} else {
-					posOut = append(posOut[:0], textV3PosCodecRaw)
-					posOut = append(posOut, termBuf...)
+				posOut, compBuf, err = textV3EncodePositionsPayload(posOut, compBuf, termBuf, textV3ZSTDMaxDecodeBytes)
+				if err != nil {
+					return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
 				}
 				if uint64(len(posOut)) > uint64(^uint32(0)) {
 					return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
@@ -572,6 +582,9 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		}
 		outLex := lexBuf
 		if w.opts.CompressLexicon {
+			if len(lexBuf) > textV3ZSTDMaxDecodeBytes {
+				return int64(written), fmt.Errorf("collections: lexicon block %d uncompressed size %d exceeds ZSTD decode cap %d", b, len(lexBuf), textV3ZSTDMaxDecodeBytes)
+			}
 			var err error
 			compBuf, err = textV3ZSTDCompress(compBuf[:0], lexBuf)
 			if err != nil {

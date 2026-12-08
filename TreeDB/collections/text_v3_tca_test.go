@@ -1160,6 +1160,38 @@ func TestTextV3ZSTDCorruptFailClosed(t *testing.T) {
 	}
 }
 
+func TestTextV3PositionsZSTDMaxDecodeCapFallback(t *testing.T) {
+	// Highly compressible payload >= 128 bytes.
+	raw := bytes.Repeat([]byte("abcd0123"), 64) // 512 bytes
+
+	// When len(raw) <= maxDecodeBytes, codec tag must be ZSTD (1).
+	enc, comp, err := textV3EncodePositionsPayload(nil, nil, raw, len(raw))
+	if err != nil {
+		t.Fatalf("textV3EncodePositionsPayload(<=cap): %v", err)
+	}
+	if len(enc) < 2 || enc[0] != textV3PosCodecZSTD {
+		t.Fatalf("expected ZSTD codec tag (%d) for len=%d <= cap, got tag=%d", textV3PosCodecZSTD, len(raw), enc[0])
+	}
+	dec, err := textV3ZSTDDecompress(nil, enc[1:])
+	if err != nil || !bytes.Equal(dec, raw) {
+		t.Fatalf("decompress mismatch: err=%v equal=%v", err, bytes.Equal(dec, raw))
+	}
+
+	// When len(raw) > maxDecodeBytes, must fall back to raw codec tag (0)
+	// so the reader's WithDecoderMaxMemory cap never rejects a valid asset.
+	encFallback, _, err := textV3EncodePositionsPayload(nil, comp, raw, len(raw)-1)
+	if err != nil {
+		t.Fatalf("textV3EncodePositionsPayload(>cap): %v", err)
+	}
+	if len(encFallback) != 1+len(raw) || encFallback[0] != textV3PosCodecRaw {
+		t.Fatalf("expected raw codec tag (%d) and len %d for len=%d > cap, got tag=%d len=%d",
+			textV3PosCodecRaw, 1+len(raw), len(raw), encFallback[0], len(encFallback))
+	}
+	if !bytes.Equal(encFallback[1:], raw) {
+		t.Fatal("raw fallback payload bytes mismatch")
+	}
+}
+
 func TestTextV3ParallelBatchReadsLatencyAndRace(t *testing.T) {
 	// Build an index with 6 target terms separated by >96 KiB of filler postings,
 	// positions, and lexicon blocks so batch reads cannot coalesce into a single

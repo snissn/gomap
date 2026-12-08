@@ -6167,9 +6167,11 @@ occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
 - When `zstdPositions` (`flags & (1<<2)`) is set, each term's slice begins with
   a 1-byte codec tag:
   - `0` (`raw`): remaining bytes are the raw uncompressed position payload below
-    (used for payloads `< 128` bytes or when ZSTD does not shrink the payload).
+    (used for payloads `< 128` bytes, payloads `> 256 MiB` exceeding the ZSTD
+    decode memory cap, or when ZSTD does not shrink the payload).
   - `1` (`zstd`): remaining bytes are a standard ZSTD frame decompressing to the
-    position payload below (used for compressible payloads `>= 128` bytes).
+    position payload below (used for compressible payloads in
+    `[128 B, 256 MiB]`).
   - Any other codec tag or corrupt ZSTD frame fails closed with `ErrTextV3Corrupt`.
 - When `zstdPositions` is clear, the slice is the raw uncompressed position
   payload directly (100% backward-compatible with `flags=0/1`).
