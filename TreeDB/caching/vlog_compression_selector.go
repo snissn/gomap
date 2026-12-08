@@ -1316,9 +1316,12 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 	if currentMetric.samples < 4 || currentMetric.ratio > 0.25 {
 		return false
 	}
-	// Keep exploration on until every block codec has initial signal.
+	// Keep exploration on until every available block codec has initial signal.
 	if isBlockCandidate(current) {
-		for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
+		for _, candidate := range s.availableCandidates(false) {
+			if !isBlockCandidate(candidate) {
+				continue
+			}
 			if s.metric(candidate).samples == 0 {
 				return false
 			}
