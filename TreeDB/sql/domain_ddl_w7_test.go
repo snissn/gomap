@@ -578,4 +578,33 @@ func TestDomainDDLW7_ReviewRegressions(t *testing.T) {
 	if got := w7DomainQueryString(t, db, `SELECT tag FROM r_nn_def WHERE id = 1`); got != "anon" {
 		t.Fatalf("omitted NOT NULL column with domain default = %q, want anon", got)
 	}
+
+	// 7. Coerced domain values (REAL, VARCHAR(3), NUMERIC(6,2)) propagated on INSERT & raw _doc INSERT.
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_real AS REAL`)
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_v3 AS VARCHAR(3)`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_coerce (id INT PRIMARY KEY, f r_real, s r_v3)`)
+	w7DomainMustExec(t, db, `INSERT INTO r_coerce (id, f, s) VALUES (1, 1.123456789, 'abc')`)
+	var gotF float64
+	if err := db.QueryRow(`SELECT f FROM r_coerce WHERE id = 1`).Scan(&gotF); err != nil {
+		t.Fatalf("SELECT f: %v", err)
+	}
+	if gotF != float64(float32(1.123456789)) {
+		t.Fatalf("REAL domain INSERT got %.10f, want %.10f", gotF, float64(float32(1.123456789)))
+	}
+	if _, err := db.Exec(`INSERT INTO r_coerce (id, f, s) VALUES (2, 1.0, 'abcd')`); err == nil {
+		t.Fatalf("expected VARCHAR(3) domain length violation for 'abcd'")
+	}
+
+	// Raw _doc INSERT preserves 64-bit integer precision and persists coerced domain values.
+	w7DomainMustExec(t, db, `CREATE DOMAIN r_big AS BIGINT NOT NULL CHECK (VALUE > 9007199254740992)`)
+	w7DomainMustExec(t, db, `CREATE TABLE r_raw_doc (id INT, b r_big, v r_pos) ENGINE = document`)
+	w7DomainMustExec(t, db, `INSERT INTO r_raw_doc (_id, _doc) VALUES ('k1', '{"id":1,"b":9007199254740993,"v":"5"}')`)
+	var gotRawBig int64
+	var gotRawV int
+	if err := db.QueryRow(`SELECT b, v FROM r_raw_doc WHERE id = 1`).Scan(&gotRawBig, &gotRawV); err != nil {
+		t.Fatalf("SELECT b, v from r_raw_doc: %v", err)
+	}
+	if gotRawBig != 9007199254740993 || gotRawV != 5 {
+		t.Fatalf("r_raw_doc got b=%d v=%d, want 9007199254740993, 5", gotRawBig, gotRawV)
+	}
 }

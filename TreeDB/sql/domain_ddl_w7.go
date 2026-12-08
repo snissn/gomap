@@ -34,6 +34,7 @@ type persistedDomainCheck struct {
 type CreateDomainStmt struct {
 	Name        string
 	BaseType    string
+	StorageType string
 	VectorDims  int
 	NotNull     bool
 	HasNull     bool
@@ -108,14 +109,29 @@ func (p *parser) parseCreateDomain() (Stmt, error) {
 	if p.cur.Kind == TokAs {
 		p.advance()
 	}
-	baseType, vecDims, err := p.parseSQLColumnType()
+	typeStart := p.cur.Pos
+	storageType, vecDims, err := p.parseSQLColumnType()
 	if err != nil {
 		return nil, err
 	}
+	typeEnd := len(p.lex.src)
+	if p.cur.Kind != TokEOF {
+		typeEnd = p.cur.Pos
+	}
+	baseType := storageType
+	rawType := strings.TrimSpace(p.lex.src[typeStart:typeEnd])
+	if vecDims == 0 && strings.ContainsRune(rawType, '(') {
+		tp := &parser{lex: NewLexer(rawType)}
+		tp.advance()
+		if ct, cErr := tp.parseCastTypeName(); cErr == nil && tp.cur.Kind == TokEOF {
+			baseType = ct
+		}
+	}
 	stmt := &CreateDomainStmt{
-		Name:       name,
-		BaseType:   baseType,
-		VectorDims: vecDims,
+		Name:        name,
+		BaseType:    baseType,
+		StorageType: storageType,
+		VectorDims:  vecDims,
 	}
 	for {
 		if p.cur.Kind == TokEOF || p.cur.Kind == TokSemicolon {
@@ -407,8 +423,11 @@ func ExecCreateDomain(ctx context.Context, mgr *collections.CollectionManager, s
 		return typeErr(sqlStateDuplicateObject, "type %q already exists", name)
 	}
 
-	storageType := stmt.BaseType
-	if _, err := mapSQLColumnType(ColumnDef{TypeName: stmt.BaseType, VectorDims: stmt.VectorDims}); err != nil {
+	storageType := stmt.StorageType
+	if storageType == "" {
+		storageType = stmt.BaseType
+	}
+	if _, err := mapSQLColumnType(ColumnDef{TypeName: storageType, VectorDims: stmt.VectorDims}); err != nil {
 		baseName := normalizeUserTypeName(stmt.BaseType)
 		rawBase, gErr := col.Get([]byte("type:" + baseName))
 		if gErr != nil {
@@ -685,17 +704,28 @@ func domainStorageColumnDef(ut *persistedUserType) collections.RowColumnDef {
 }
 
 func validateRowValueForDomain(ut *persistedUserType, rv collections.RowValue) error {
+	_, err := coerceRowValueForDomain(ut, domainStorageColumnDef(ut), rv)
+	return err
+}
+
+func coerceRowValueForDomain(ut *persistedUserType, sc collections.RowColumnDef, rv collections.RowValue) (collections.RowValue, error) {
 	if ut == nil || ut.Kind != UserTypeDomain {
-		return nil
+		return rv, nil
 	}
 	var qv query.Value
 	if rv.IsNull {
 		qv = query.NullValue()
 	} else {
-		qv = rowValueToQueryValue(domainStorageColumnDef(ut), rv)
+		qv = rowValueToQueryValue(sc, rv)
 	}
-	_, err := evalDomainCastValue(qv, ut, nil, 0)
-	return err
+	coerced, err := evalDomainCastValue(qv, ut, nil, 0)
+	if err != nil {
+		return collections.RowValue{}, err
+	}
+	if coerced.IsNullOrMissing() {
+		return collections.RowNull(), nil
+	}
+	return queryValueToRowValueForCol(coerced, sc)
 }
 
 func effectiveDomainDefaultExpr(ut *persistedUserType) string {
@@ -847,37 +877,54 @@ func evalDomainDefaultAndValidate(ut *persistedUserType, sc collections.RowColum
 	if err != nil {
 		return collections.RowValue{}, err
 	}
-	if err := validateRowValueForDomain(ut, rv); err != nil {
+	rv, err = coerceRowValueForDomain(ut, sc, rv)
+	if err != nil {
 		return collections.RowValue{}, err
 	}
 	return rv, nil
 }
 
-func validateJSONDocUserTypeValue(ut *persistedUserType, val any, present bool) error {
+func coerceJSONDocUserTypeValue(ut *persistedUserType, val any, present bool, mgr *collections.CollectionManager) (any, bool, error) {
 	if ut == nil {
-		return nil
+		return val, false, nil
 	}
 	if ut.Kind == UserTypeEnum {
 		if !present || val == nil {
-			return nil
+			return val, false, nil
 		}
 		s, ok := val.(string)
 		if !ok || !enumHasLabel(ut, s) {
-			return typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, fmt.Sprintf("%v", val))
+			return nil, false, typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, fmt.Sprintf("%v", val))
 		}
-		return nil
+		return val, false, nil
 	}
 	if ut.Kind == UserTypeDomain {
+		if !present {
+			v, err := evalDomainDefaultQueryValueAndValidate(ut, mgr)
+			if err != nil {
+				return nil, false, err
+			}
+			if v.IsNullOrMissing() {
+				return nil, false, nil
+			}
+			return queryValueToGo(v), true, nil
+		}
 		var qv query.Value
-		if !present || val == nil {
+		if val == nil {
 			qv = query.NullValue()
 		} else {
 			qv = goAnyToQueryValue(val)
 		}
-		_, err := evalDomainCastValue(qv, ut, nil, 0)
-		return err
+		coerced, err := evalDomainCastValue(qv, ut, nil, 0)
+		if err != nil {
+			return nil, false, err
+		}
+		if coerced.IsNullOrMissing() {
+			return nil, false, nil
+		}
+		return queryValueToGo(coerced), true, nil
 	}
-	return nil
+	return val, false, nil
 }
 
 func goAnyToQueryValue(v any) query.Value {

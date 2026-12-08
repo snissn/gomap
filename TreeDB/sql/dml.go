@@ -2448,12 +2448,25 @@ func prepareInsertDocsWithMgr(
 				return nil, nil, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
 			}
 			if len(enumCols) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.UseNumber()
 				var parsed map[string]any
-				if json.Unmarshal(raw, &parsed) == nil {
+				if dec.Decode(&parsed) == nil && parsed != nil {
+					modified := false
 					for colName, ut := range enumCols {
 						val, present := parsed[colName]
-						if err := validateJSONDocUserTypeValue(ut, val, present); err != nil {
+						coerced, changed, err := coerceJSONDocUserTypeValue(ut, val, present, mgr)
+						if err != nil {
 							return nil, nil, err
+						}
+						if changed {
+							parsed[colName] = coerced
+							modified = true
+						}
+					}
+					if modified {
+						if enc, err := json.Marshal(parsed); err == nil {
+							raw = enc
 						}
 					}
 				}
@@ -2973,7 +2986,12 @@ func prepareInsertRowSchema(
 				return nil, nil, err
 			}
 			if ut, isEnum := enumCols[sc.Name]; isEnum {
-				if err := validateRowValueForEnum(ut, rv); err != nil {
+				if ut.Kind == UserTypeDomain {
+					rv, err = coerceRowValueForDomain(ut, sc, rv)
+					if err != nil {
+						return nil, nil, err
+					}
+				} else if err := validateRowValueForEnum(ut, rv); err != nil {
 					return nil, nil, err
 				}
 			}
