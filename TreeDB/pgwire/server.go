@@ -3399,38 +3399,45 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 					}
 					return name != "" && strings.ToLower(name) == qual
 				}
+				appendFilteredJoins := func() {
+					if qual == "" {
+						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+						return
+					}
+					for _, j := range append([]*tdbsql.JoinClause{s.Join}, s.ExtraJoins...) {
+						if j == nil {
+							continue
+						}
+						jName := j.Table
+						if jName == "" && j.TableFunc != nil {
+							jName = strings.ToLower(j.TableFunc.Name)
+						}
+						if matchesQual(j.Alias, jName) {
+							cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews)...)
+						}
+					}
+				}
 				if s.From.TableFunc != nil {
 					tfName := strings.ToLower(s.From.TableFunc.Name)
 					if matchesQual(s.From.Alias, tfName) {
 						cols = append(cols, describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
 					}
-					if qual == "" {
-						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
-					} else {
-						for _, j := range append([]*tdbsql.JoinClause{s.Join}, s.ExtraJoins...) {
-							if j == nil {
-								continue
-							}
-							jName := j.Table
-							if jName == "" && j.TableFunc != nil {
-								jName = strings.ToLower(j.TableFunc.Name)
-							}
-							if matchesQual(j.Alias, jName) {
-								cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews)...)
-							}
-						}
-					}
+					appendFilteredJoins()
 					continue
 				}
 				if s.From.Subquery != nil {
-					cols = append(cols, applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)...)
-					cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+					if matchesQual(s.From.Alias, "") {
+						cols = append(cols, applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)...)
+					}
+					appendFilteredJoins()
 					continue
 				}
 				if extended {
 					if starCols, ok := c.describeNamedStarCols(s.From.Name, paramOIDs, ctes, seenViews); ok {
-						cols = append(cols, starCols...)
-						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+						if matchesQual(s.From.Alias, s.From.Name) {
+							cols = append(cols, starCols...)
+						}
+						appendFilteredJoins()
 						continue
 					}
 				}

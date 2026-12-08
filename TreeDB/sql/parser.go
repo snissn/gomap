@@ -191,6 +191,10 @@ type parser struct {
 	maxParamIdx  int
 	usedParamQ   bool
 	usedParamN   bool
+	// qualStarOK enables `qual.*` in parseIdentPath while parsing one SELECT
+	// list item; qualStar records the qualified-star IdentExpr it produced.
+	qualStarOK bool
+	qualStar   *IdentExpr
 }
 
 func (p *parser) advance() {
@@ -998,6 +1002,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		return nil, err
 	}
 	stmt := &SelectStmt{}
+	savedQualStarOK, savedQualStar := p.qualStarOK, p.qualStar
+	p.qualStarOK, p.qualStar = false, nil
+	defer func() { p.qualStarOK, p.qualStar = savedQualStarOK, savedQualStar }()
 
 	if p.cur.Kind == TokDistinct {
 		stmt.Distinct = true
@@ -1011,9 +1018,24 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			item.Star = true
 			p.advance()
 		} else {
+			p.qualStarOK, p.qualStar = true, nil
 			expr, err := p.parseExpr()
+			qualStar := p.qualStar
+			p.qualStarOK, p.qualStar = false, nil
 			if err != nil {
 				return nil, err
+			}
+			if qualStar != nil {
+				item, err = p.finishQualifiedStarItem(expr, qualStar)
+				if err != nil {
+					return nil, err
+				}
+				stmt.Select = append(stmt.Select, item)
+				if p.cur.Kind != TokComma {
+					break
+				}
+				p.advance()
+				continue
 			}
 			item.Expr = expr
 			if p.cur.Kind == TokAs {
@@ -1207,6 +1229,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 	} else {
 		stmt.HasExtended = true
 		for _, item := range stmt.Select {
+			if q, ok := starQualifier(item); ok {
+				return nil, missingFromClauseEntryError(q)
+			}
 			if item.Star {
 				return nil, fmt.Errorf("%w: SELECT * requires a FROM clause", ErrSyntax)
 			}
@@ -2771,6 +2796,11 @@ func (p *parser) parseIdentPath() (*IdentExpr, error) {
 	parts := []string{first}
 	for p.cur.Kind == TokDot {
 		p.advance()
+		if p.cur.Kind == TokStar && p.qualStarOK && p.qualStar == nil {
+			p.advance()
+			p.qualStar = &IdentExpr{Parts: parts}
+			return p.qualStar, nil
+		}
 		seg, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -4852,6 +4882,9 @@ func exprNeedsExtended(e Expr) bool {
 
 func selectExprsNeedExtended(stmt *SelectStmt) bool {
 	for _, item := range stmt.Select {
+		if item.Star && item.Expr != nil {
+			return true // qualified star: expanded by the extended executor
+		}
 		if !item.Star && exprNeedsExtended(item.Expr) {
 			return true
 		}
