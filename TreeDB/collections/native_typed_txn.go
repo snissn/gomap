@@ -497,6 +497,15 @@ func nativeTypedBatchStageCapacity(meta CollectionMeta, ids, retained [][]byte, 
 				return
 			}
 		}
+		if len(input.Float32VectorsFlat) > 0 {
+			n, e := nativeTypedCheckedMul(uint64(len(input.Float32VectorsFlat)), 4)
+			if e != nil {
+				return 0, 0, e
+			}
+			if err = nativeTypedCheckedAdd(&owned, memtable.COWAllocationCharge(n)); err != nil {
+				return
+			}
+		}
 	}
 	for _, id := range deleted {
 		if err = nativeTypedCheckedAdd(&owned, memtable.COWAllocationCharge(uint64(len(id)))); err != nil {

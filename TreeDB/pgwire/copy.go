@@ -3,9 +3,12 @@ package pgwire
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	stdsql "database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -14,16 +17,24 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
-	copyInitialCap    = 2000
-	copyTxBatchRows   = 256
-	copyTxBatchParams = 8192
+	copyInitialCap           = 2000
+	copyTxBatchRows          = 256
+	copyTxBatchParams        = 8192
+	copyJSONDefaultBatchSize = 256000
+	copyJSONMaxBatchSize     = 1000000
+	copyJSONMaxBatchBytes    = 64 << 20 // 64 MiB
+	copyJSONMaxLineBytes     = 16 << 20 // 16 MiB
+	copyJSONReadChunkBytes   = 64 << 10 // 64 KiB
 )
+
+var copyJSONIDNeedle = []byte(`"_id"`)
 
 // copyMaxAtomicRows bounds the number of rows staged in memory for a single
 // atomic COPY ... FROM STDIN import before publication. Rows are never
@@ -33,10 +44,30 @@ var copyMaxAtomicRows = 100000
 
 var pgCopyBinarySignature = []byte("PGCOPY\n\xff\r\n\x00")
 
+type copyFormat uint8
+
+const (
+	copyFormatText copyFormat = iota
+	copyFormatBinary
+	copyFormatJSON
+)
+
+type copyOnError uint8
+
+const (
+	copyOnErrorStop copyOnError = iota
+	copyOnErrorIgnore
+)
+
 type copySpec struct {
-	table   string
-	columns []string
-	binary  bool
+	table        string
+	columns      []string
+	binary       bool
+	format       copyFormat
+	onError      copyOnError
+	hasOnError   bool
+	batchSize    int
+	hasBatchSize bool
 }
 
 func isCopyStatement(sqlStr string) bool {
@@ -57,6 +88,7 @@ func isCopyStatement(sqlStr string) bool {
 // parseCopyStatement parses:
 //
 //	COPY table [(col1, col2, ...)] FROM STDIN [WITH] [(FORMAT binary|text)]
+//	COPY table FROM STDIN [WITH] (FORMAT json|ndjson [, ON_ERROR ignore|stop] [, BATCH_SIZE n])
 //	COPY table [(col1, col2, ...)] FROM STDIN [BINARY]
 //
 // Fails closed with 0A000 on COPY ... TO STDOUT or FORMAT csv.
@@ -134,15 +166,20 @@ func parseCopyStatement(sqlStr string) (*copySpec, error) {
 		pos++
 	}
 
-	// Options: either parenthesized `(FORMAT binary)` or legacy `BINARY` / `CSV`
+	// Options: either parenthesized `(FORMAT binary|text|json|ndjson, ...)` or legacy `BINARY` / `CSV`
 	if pos < len(toks) && toks[pos].Kind == tdbsql.TokLParen {
 		pos++
+		seenOpts := make(map[string]struct{}, 3)
 		for pos < len(toks) && toks[pos].Kind != tdbsql.TokRParen {
 			optName := strings.ToUpper(unquoteToken(toks[pos].Raw))
+			if _, dup := seenOpts[optName]; dup {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("COPY option %q specified more than once", optName)}
+			}
+			seenOpts[optName] = struct{}{}
 			pos++
 			switch optName {
 			case "FORMAT":
-				if pos >= len(toks) {
+				if pos >= len(toks) || toks[pos].Kind == tdbsql.TokComma || toks[pos].Kind == tdbsql.TokRParen {
 					return nil, &PGError{Code: SQLStateSyntaxError, Message: "COPY FORMAT option missing value"}
 				}
 				fmtVal := strings.ToLower(unquoteToken(toks[pos].Raw))
@@ -150,18 +187,63 @@ func parseCopyStatement(sqlStr string) (*copySpec, error) {
 				switch fmtVal {
 				case "binary":
 					spec.binary = true
+					spec.format = copyFormatBinary
 				case "text":
 					spec.binary = false
+					spec.format = copyFormatText
+				case "json", "ndjson", "jsonl":
+					spec.binary = false
+					spec.format = copyFormatJSON
 				case "csv":
 					return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY FORMAT csv is not supported"}
 				default:
 					return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("COPY format %q not recognized", fmtVal)}
 				}
+			case "ON_ERROR":
+				if pos >= len(toks) || toks[pos].Kind == tdbsql.TokComma || toks[pos].Kind == tdbsql.TokRParen {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "COPY ON_ERROR option missing value"}
+				}
+				errVal := strings.ToLower(unquoteToken(toks[pos].Raw))
+				pos++
+				switch errVal {
+				case "stop":
+					spec.onError = copyOnErrorStop
+					spec.hasOnError = true
+				case "ignore":
+					spec.onError = copyOnErrorIgnore
+					spec.hasOnError = true
+				default:
+					return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("COPY ON_ERROR %q not recognized", errVal)}
+				}
+			case "BATCH_SIZE":
+				if pos >= len(toks) || toks[pos].Kind == tdbsql.TokComma || toks[pos].Kind == tdbsql.TokRParen {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "COPY BATCH_SIZE option missing value"}
+				}
+				rawVal := unquoteToken(toks[pos].Raw)
+				pos++
+				if (rawVal == "-" || rawVal == "+") && pos < len(toks) && toks[pos].Kind != tdbsql.TokComma && toks[pos].Kind != tdbsql.TokRParen {
+					rawVal += unquoteToken(toks[pos].Raw)
+					pos++
+				}
+				n, err := strconv.Atoi(rawVal)
+				if err != nil {
+					return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("COPY BATCH_SIZE %q is not a valid integer", rawVal)}
+				}
+				if n <= 0 || n > copyJSONMaxBatchSize {
+					return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("COPY BATCH_SIZE must be between 1 and %d, got %d", copyJSONMaxBatchSize, n)}
+				}
+				spec.batchSize = n
+				spec.hasBatchSize = true
 			default:
 				return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("COPY option %q is not supported", optName)}
 			}
 			if pos < len(toks) && toks[pos].Kind == tdbsql.TokComma {
 				pos++
+				if pos < len(toks) && toks[pos].Kind == tdbsql.TokRParen {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "COPY options trailing comma"}
+				}
+			} else if pos < len(toks) && toks[pos].Kind != tdbsql.TokRParen {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("COPY options expected ',' or ')', got %q", toks[pos].Raw)}
 			}
 		}
 		if pos >= len(toks) || toks[pos].Kind != tdbsql.TokRParen {
@@ -175,6 +257,7 @@ func parseCopyStatement(sqlStr string) (*copySpec, error) {
 			switch word {
 			case "BINARY":
 				spec.binary = true
+				spec.format = copyFormatBinary
 			case "CSV":
 				return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY FORMAT csv is not supported"}
 			default:
@@ -185,6 +268,18 @@ func parseCopyStatement(sqlStr string) (*copySpec, error) {
 
 	if pos < len(toks) {
 		return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("unexpected token %q in COPY", toks[pos].Raw)}
+	}
+	if spec.format == copyFormatJSON {
+		if len(spec.columns) > 0 {
+			return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY FORMAT json does not support an explicit column list"}
+		}
+	} else {
+		if spec.hasOnError {
+			return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY ON_ERROR is only supported with FORMAT json"}
+		}
+		if spec.hasBatchSize {
+			return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY BATCH_SIZE is only supported with FORMAT json"}
+		}
 	}
 	return spec, nil
 }
@@ -241,7 +336,33 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 	schema := meta.Options.RowSchema
 
 	var count int64
-	if schema != nil {
+	if spec.format == copyFormatJSON {
+		if c.tx != nil {
+			return 0, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: "COPY FORMAT json cannot run inside an explicit transaction block",
+			}
+		}
+		if c.implicitTx != nil {
+			return 0, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: "COPY FORMAT json cannot run inside an implicit transaction from earlier extended-protocol DML; send Sync to finish the pipeline before retrying",
+			}
+		}
+		if schema != nil {
+			return 0, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: "COPY FORMAT json requires a document collection",
+			}
+		}
+		if col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON {
+			return 0, &PGError{
+				Code:    SQLStateFeatureNotSupported,
+				Message: "COPY FORMAT json is not supported for BSON collections",
+			}
+		}
+		count, err = c.handleCopyJSON(ctx, col, spec)
+	} else if schema != nil {
 		count, err = c.handleCopyRowSchema(ctx, tx, col, schema, spec, extended)
 	} else {
 		count, err = c.handleCopyDocument(ctx, tx, col, spec, extended)
@@ -736,6 +857,351 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, tx *stdsql.Tx, col
 		}
 	}
 	return int64(len(docs)), nil
+}
+
+func trimCopyJSONLine(line []byte) []byte {
+	start := 0
+	for start < len(line) && (line[start] == ' ' || line[start] == '\t' || line[start] == '\r') {
+		start++
+	}
+	end := len(line)
+	for end > start && (line[end-1] == ' ' || line[end-1] == '\t' || line[end-1] == '\r') {
+		end--
+	}
+	return line[start:end]
+}
+
+// handleCopyJSON streams newline-delimited JSON objects from COPY ... FROM STDIN
+// (FORMAT json|ndjson) directly into col.InsertBatchContext in bounded chunks
+// without per-row map[string]any unmarshal/remarshal.
+func (c *connHandler) handleCopyJSON(ctx context.Context, col *collections.Collection, spec *copySpec) (int64, error) {
+	if err := c.wc.writeCopyInResponse(0, []int16{FormatText}); err != nil {
+		return 0, err
+	}
+	if err := c.wc.flush(); err != nil {
+		return 0, err
+	}
+
+	batchSize := spec.batchSize
+	if batchSize <= 0 {
+		batchSize = copyJSONDefaultBatchSize
+	}
+	maxLineBytes := copyJSONMaxLineBytes
+	if c.srv.cfg.MaxFrameBytes > 0 && c.srv.cfg.MaxFrameBytes < maxLineBytes {
+		maxLineBytes = c.srv.cfg.MaxFrameBytes
+	}
+	initCap := batchSize
+	if initCap > copyInitialCap {
+		initCap = copyInitialCap
+	}
+
+	var prefixBytes [8]byte
+	if _, err := rand.Read(prefixBytes[:]); err != nil {
+		return 0, MapError(err)
+	}
+	var idPrefix [16]byte
+	hex.Encode(idPrefix[:], prefixBytes[:])
+
+	stream, stopCancel := newCopyDataReader(ctx, c.wc, c.nc)
+	defer stopCancel()
+
+	docFormat := col.StorageLayoutSummary().DocumentFormat
+	ids := make([][]byte, 0, initCap)
+	docs := make([][]byte, 0, initCap)
+	lineNums := make([]int64, 0, initCap)
+	var encodedDocs [][]byte
+	var idArena []byte
+	var docArena []byte
+	var batchBytes int
+	var totalInserted int64
+	var seq uint64
+	var lineNum int64
+
+	annotateCommittedPrefix := func(err error) error {
+		if err == nil || totalInserted == 0 {
+			return err
+		}
+		var pgErr *PGError
+		if errors.As(err, &pgErr) && pgErr != nil {
+			return &PGError{
+				Code:    pgErr.Code,
+				Message: fmt.Sprintf("%s (committed %d rows in earlier batches)", pgErr.Message, totalInserted),
+			}
+		}
+		return fmt.Errorf("%w (committed %d rows in earlier batches)", err, totalInserted)
+	}
+
+	appendGeneratedID := func() []byte {
+		seq++
+		var seqBytes [8]byte
+		binary.BigEndian.PutUint64(seqBytes[:], seq)
+		var seqHex [16]byte
+		hex.Encode(seqHex[:], seqBytes[:])
+		start := len(idArena)
+		idArena = append(idArena, idPrefix[:]...)
+		idArena = append(idArena, seqHex[:]...)
+		return idArena[start:len(idArena):len(idArena)]
+	}
+
+	resetBatch := func() {
+		ids = ids[:0]
+		docs = docs[:0]
+		lineNums = lineNums[:0]
+		if cap(docArena) > copyJSONMaxBatchBytes*2 {
+			docArena = nil
+		} else {
+			docArena = docArena[:0]
+		}
+		if cap(idArena) > copyJSONMaxBatchBytes {
+			idArena = nil
+		} else {
+			idArena = idArena[:0]
+		}
+		batchBytes = 0
+	}
+
+	flushBatch := func() error {
+		if len(docs) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return MapError(err)
+		}
+		if err := c.srv.mgr.ValidateCollectionIncarnation(col); err != nil {
+			return MapError(err)
+		}
+		insertedInBatch := 0
+		if docFormat == collections.DocumentFormatTemplateV1 {
+			var enc collections.TemplateV1Encoder
+			if cap(encodedDocs) < len(docs) {
+				encodedDocs = make([][]byte, 0, len(docs))
+			} else {
+				encodedDocs = encodedDocs[:0]
+			}
+			validIDs := ids[:0]
+			for i, rawJSON := range docs {
+				b, encErr := enc.EncodeDocumentJSON(rawJSON)
+				if encErr != nil {
+					if spec.onError == copyOnErrorIgnore {
+						continue
+					}
+					return &PGError{
+						Code:    SQLStateInvalidTextRepr,
+						Message: fmt.Sprintf("COPY FORMAT json invalid template-v1 document on line %d: %v", lineNums[i], encErr),
+					}
+				}
+				encodedDocs = append(encodedDocs, b)
+				validIDs = append(validIDs, ids[i])
+			}
+			if len(encodedDocs) == 0 {
+				clear(encodedDocs)
+				encodedDocs = encodedDocs[:0]
+				resetBatch()
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				clear(encodedDocs)
+				encodedDocs = encodedDocs[:0]
+				return MapError(err)
+			}
+			if err := c.srv.mgr.ValidateCollectionIncarnation(col); err != nil {
+				clear(encodedDocs)
+				encodedDocs = encodedDocs[:0]
+				return MapError(err)
+			}
+			if col.RLSEnabled() {
+				if _, err := col.InsertBatchContext(ctx, validIDs, encodedDocs); err != nil {
+					clear(encodedDocs)
+					encodedDocs = encodedDocs[:0]
+					return MapError(err)
+				}
+			} else {
+				if _, err := col.InsertBatchWithTemplateV1Encoder(validIDs, encodedDocs, &enc); err != nil {
+					clear(encodedDocs)
+					encodedDocs = encodedDocs[:0]
+					return MapError(err)
+				}
+			}
+			insertedInBatch = len(encodedDocs)
+			clear(encodedDocs)
+			encodedDocs = encodedDocs[:0]
+		} else {
+			if _, err := col.InsertBatchContext(ctx, ids, docs); err != nil {
+				return MapError(err)
+			}
+			insertedInBatch = len(docs)
+		}
+		totalInserted += int64(insertedInBatch)
+		resetBatch()
+		return nil
+	}
+
+	processLine := func(rawLine []byte) error {
+		lineNum++
+		line := trimCopyJSONLine(rawLine)
+		if len(line) == 0 {
+			return nil
+		}
+		if line[0] != '{' || !json.Valid(line) {
+			if spec.onError == copyOnErrorIgnore {
+				return nil
+			}
+			return &PGError{
+				Code:    SQLStateInvalidTextRepr,
+				Message: fmt.Sprintf("COPY FORMAT json invalid JSON object on line %d", lineNum),
+			}
+		}
+		var id []byte
+		if bytes.Contains(line, copyJSONIDNeedle) || bytes.IndexByte(line, '\\') >= 0 {
+			explicitID, dupID := extractCopyJSONExplicitID(line)
+			if dupID {
+				if spec.onError == copyOnErrorIgnore {
+					return nil
+				}
+				return &PGError{
+					Code:    SQLStateInvalidTextRepr,
+					Message: fmt.Sprintf("COPY FORMAT json duplicate top-level _id on line %d", lineNum),
+				}
+			}
+			if len(explicitID) > 0 {
+				start := len(idArena)
+				idArena = append(idArena, explicitID...)
+				id = idArena[start:len(idArena):len(idArena)]
+			}
+		}
+		if len(id) == 0 {
+			id = appendGeneratedID()
+		}
+		start := len(docArena)
+		docArena = append(docArena, line...)
+		docs = append(docs, docArena[start:len(docArena):len(docArena)])
+		ids = append(ids, id)
+		lineNums = append(lineNums, lineNum)
+		batchBytes += len(line)
+		if len(docs) >= batchSize || batchBytes >= copyJSONMaxBatchBytes {
+			return flushBatch()
+		}
+		return nil
+	}
+
+	chunk := make([]byte, copyJSONReadChunkBytes)
+	var carry []byte
+	var streamErr error
+
+	for {
+		n, readErr := stream.Read(chunk)
+		if n > 0 {
+			data := chunk[:n]
+			for len(data) > 0 {
+				nl := bytes.IndexByte(data, '\n')
+				if nl < 0 {
+					if len(carry)+len(data) > maxLineBytes {
+						streamErr = &PGError{
+							Code:    SQLStateProgramLimitExceeded,
+							Message: fmt.Sprintf("COPY FORMAT json line exceeds maximum size (%d bytes)", maxLineBytes),
+						}
+						break
+					}
+					carry = append(carry, data...)
+					break
+				}
+				seg := data[:nl]
+				data = data[nl+1:]
+				if len(carry) > 0 {
+					if len(carry)+len(seg) > maxLineBytes {
+						streamErr = &PGError{
+							Code:    SQLStateProgramLimitExceeded,
+							Message: fmt.Sprintf("COPY FORMAT json line exceeds maximum size (%d bytes)", maxLineBytes),
+						}
+						break
+					}
+					carry = append(carry, seg...)
+					if err := processLine(carry); err != nil {
+						streamErr = err
+						break
+					}
+					carry = carry[:0]
+				} else {
+					if len(seg) > maxLineBytes {
+						streamErr = &PGError{
+							Code:    SQLStateProgramLimitExceeded,
+							Message: fmt.Sprintf("COPY FORMAT json line exceeds maximum size (%d bytes)", maxLineBytes),
+						}
+						break
+					}
+					if err := processLine(seg); err != nil {
+						streamErr = err
+						break
+					}
+				}
+			}
+			if streamErr != nil {
+				break
+			}
+		}
+		if readErr == io.EOF {
+			if stream.done && len(carry) > 0 {
+				if err := processLine(carry); err != nil {
+					streamErr = err
+				}
+				carry = carry[:0]
+			}
+			break
+		}
+		if readErr != nil {
+			streamErr = wrapCopyReadErr(readErr, "COPY FORMAT json read failed")
+			break
+		}
+	}
+
+	if streamErr != nil {
+		if !stream.done {
+			c.discardTrailingCopy = true
+		}
+		return 0, annotateCommittedPrefix(streamErr)
+	}
+	if err := stream.waitDone(); err != nil {
+		return 0, annotateCommittedPrefix(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, annotateCommittedPrefix(MapError(err))
+	}
+	if err := flushBatch(); err != nil {
+		return 0, annotateCommittedPrefix(err)
+	}
+	return totalInserted, nil
+}
+
+// extractCopyJSONExplicitID inspects top-level object keys to extract a single
+// string "_id" field (including escaped key forms like "\u005fid") and rejects
+// duplicate top-level "_id" fields so storage key and document payload never diverge.
+func extractCopyJSONExplicitID(line []byte) (id string, duplicate bool) {
+	seen := 0
+	var foundID string
+	_ = jsonparser.ObjectEach(line, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+		// jsonparser.ObjectEach already unescapes property names before invoking the callback.
+		if string(key) != "_id" {
+			return nil
+		}
+		seen++
+		if seen > 1 {
+			return errors.New("duplicate _id")
+		}
+		if dataType == jsonparser.String && len(value) > 0 {
+			if bytes.IndexByte(value, '\\') >= 0 {
+				if unescaped, err := jsonparser.Unescape(value, nil); err == nil {
+					foundID = string(unescaped)
+				}
+			} else {
+				foundID = string(value)
+			}
+		}
+		return nil
+	})
+	if seen > 1 {
+		return "", true
+	}
+	return foundID, false
 }
 
 // copyDataReader presents a contiguous io.Reader over a sequence of PG CopyData ('d')

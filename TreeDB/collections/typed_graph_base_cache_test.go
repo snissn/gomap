@@ -260,7 +260,7 @@ func TestTypedGraphLegacyScalarU8ReaderAttachmentBackingBound(t *testing.T) {
 		}
 	}
 	if reflect.TypeFor[*columnVectorGraphPhysicalRowReader]().Size() == 8 {
-		if got, want := reflect.TypeFor[columnVectorGraphQuantizedAssetLoadStatus]().Size(), uintptr(344); got != want {
+		if got, want := reflect.TypeFor[columnVectorGraphQuantizedAssetLoadStatus]().Size(), uintptr(352); got != want {
 			t.Fatalf("quantized status size=%d want=%d; update reader attachment bound", got, want)
 		}
 	}

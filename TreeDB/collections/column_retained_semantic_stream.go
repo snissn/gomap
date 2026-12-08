@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -61,13 +62,14 @@ const minColumnRetainedSemanticStreamV1DecodeCacheRowsPerBlock = 512
 var (
 	// Side-root retained blocks are stored either as a decoded semantic-stream
 	// block (`crss1blk\0`) or as a compressed stored-block wrapper
-	// (`crss1zst\0`, `crss1lz4\0`, or `crss1snp\0`).
+	// (`crss1zst\0`, `crss1lz4\0`, `crss1snp\0`, or `crss1mlz\0`).
 	// The wrapper payload is: magic, uvarint decoded crss1blk byte length, and
 	// the compressed payload containing that complete raw crss1blk block.
 	columnRetainedSemanticStreamV1BlockMagic       = []byte("crss1blk\x00")
 	columnRetainedSemanticStreamV1BlockZSTDMagic   = []byte("crss1zst\x00")
 	columnRetainedSemanticStreamV1BlockLZ4Magic    = []byte("crss1lz4\x00")
 	columnRetainedSemanticStreamV1BlockSnappyMagic = []byte("crss1snp\x00")
+	columnRetainedSemanticStreamV1BlockMinLZMagic  = []byte("crss1mlz\x00")
 	columnRetainedSemanticStreamV1LocatorMagic     = []byte("crss1loc\x00")
 	columnRetainedSemanticStreamV2LocatorMagic     = []byte("crss2loc\x00")
 )
@@ -2834,7 +2836,7 @@ func newColumnRetainedSemanticStreamV1StoredBlockEncoderConstruction(localScratc
 
 func resolveColumnRetainedSemanticStreamV1BlockCodec(compression ColumnStoreTypedColumnCompression) ColumnStoreTypedColumnCompression {
 	switch compression {
-	case ColumnStoreTypedColumnCompressionNone, ColumnStoreTypedColumnCompressionLZ4, ColumnStoreTypedColumnCompressionSnappy, ColumnStoreTypedColumnCompressionZSTD:
+	case ColumnStoreTypedColumnCompressionNone, ColumnStoreTypedColumnCompressionLZ4, ColumnStoreTypedColumnCompressionSnappy, ColumnStoreTypedColumnCompressionZSTD, TypedColumnCompressionMinLZ:
 		return compression
 	default:
 		return ColumnStoreTypedColumnCompressionZSTD
@@ -3103,6 +3105,28 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) encodeWithRawLimitBud
 			return raw, nil
 		}
 		return buf[:headerLen+len(compressed)], nil
+	case TypedColumnCompressionMinLZ:
+		maximumCompressed := minlz.MaxEncodedLen(len(raw))
+		if maximumCompressed < 0 {
+			return raw, nil
+		}
+		if outputBudget > 0 {
+			wrapperMaximum := len(columnRetainedSemanticStreamV1BlockMinLZMagic) + binary.MaxVarintLen64 + maximumCompressed
+			peak := int64(cap(raw)) + int64(maximumCompressed) + 64<<10 + int64(wrapperMaximum)
+			if peak > outputBudget {
+				return nil, fmt.Errorf("%w: retained block output peak %d exceeds encoding budget %d", ErrPreparedInsertResourceLimit, peak, outputBudget)
+			}
+		}
+		var rawLengthHeader [binary.MaxVarintLen64]byte
+		headerLen := len(columnRetainedSemanticStreamV1BlockMinLZMagic) + binary.PutUvarint(rawLengthHeader[:], uint64(len(raw)))
+		buf := make([]byte, headerLen+maximumCompressed)
+		copy(buf, columnRetainedSemanticStreamV1BlockMinLZMagic)
+		copy(buf[len(columnRetainedSemanticStreamV1BlockMinLZMagic):], rawLengthHeader[:headerLen-len(columnRetainedSemanticStreamV1BlockMinLZMagic)])
+		compressed, err := minlz.Encode(buf[headerLen:], raw, minlz.LevelFastestSIMD)
+		if err != nil || headerLen+len(compressed) >= len(raw) {
+			return raw, nil
+		}
+		return buf[:headerLen+len(compressed)], nil
 	}
 	if e.enc == nil {
 		return nil, errors.New("collections: semantic-stream-v1 retained block zstd encoder is closed")
@@ -3145,6 +3169,8 @@ func columnRetainedSemanticStreamV1CompressedBlockMagic(block []byte) ([]byte, b
 		return columnRetainedSemanticStreamV1BlockLZ4Magic, true
 	case bytes.HasPrefix(block, columnRetainedSemanticStreamV1BlockSnappyMagic):
 		return columnRetainedSemanticStreamV1BlockSnappyMagic, true
+	case bytes.HasPrefix(block, columnRetainedSemanticStreamV1BlockMinLZMagic):
+		return columnRetainedSemanticStreamV1BlockMinLZMagic, true
 	default:
 		return nil, false
 	}
@@ -3212,6 +3238,30 @@ func decodeColumnRetainedSemanticStreamV1StoredBlockInto(block []byte, scratch [
 		raw, err = s2.Decode(dst, block[off:])
 		if err != nil {
 			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy payload: %w", err)
+		}
+	case bytes.Equal(magic, columnRetainedSemanticStreamV1BlockMinLZMagic):
+		isMLZ, decodedLen, err := minlz.IsMinLZ(block[off:])
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block minlz length: %w", err)
+		}
+		if !isMLZ {
+			return nil, false, errors.New("collections: semantic-stream-v1 retained block minlz payload is not valid minlz")
+		}
+		if decodedLen != int(rawBytes) {
+			return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block minlz decoded length=%d want=%d", decodedLen, rawBytes)
+		}
+		var dst []byte
+		if cap(scratch) >= int(rawBytes) {
+			dst = scratch[:int(rawBytes)]
+		} else {
+			dst = make([]byte, int(rawBytes))
+		}
+		raw, err = minlz.Decode(dst, block[off:])
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block minlz payload: %w", err)
+		}
+		if len(raw) != int(rawBytes) {
+			return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block minlz decoded length=%d want=%d", len(raw), rawBytes)
 		}
 	default:
 		dec, err := getColumnRetainedSemanticStreamV1ZSTDDecoder()

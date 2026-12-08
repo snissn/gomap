@@ -1025,7 +1025,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		if len(args) != s.NumParam {
 			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
 		}
-		if c.tableInvolvesConstraints(s.Table, true) {
+		if c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
 			return c.execAutocommitQueryInConstraintTx(ctx, func() (driver.Rows, error) {
 				return c.execQueryASTInTx(ctx, stmt, args)
 			})
@@ -1219,7 +1219,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
-		if c.tableInvolvesConstraints(s.Table, true) {
+		if c.tableInvolvesConstraints(s.Table, true) || c.updateTouchesTablePrimaryKey(s.Table, s.Assignments) {
 			return c.execAutocommitInConstraintTx(ctx, func() (driver.Result, error) {
 				return c.execDMLASTInTx(ctx, stmt, args)
 			})

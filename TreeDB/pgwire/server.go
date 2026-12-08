@@ -2476,6 +2476,16 @@ func isSessionStatement(s string) bool {
 	return false
 }
 
+func normalizeShowParam(fields []string) string {
+	if len(fields) == 4 && strings.EqualFold(fields[1], "TRANSACTION") && strings.EqualFold(fields[2], "ISOLATION") && strings.EqualFold(fields[3], "LEVEL") {
+		return "transaction_isolation"
+	}
+	if len(fields) == 3 && strings.EqualFold(fields[1], "TIME") && strings.EqualFold(fields[2], "ZONE") {
+		return "timezone"
+	}
+	return strings.ToLower(unquoteToken(fields[1]))
+}
+
 func describeSessionStatement(s string) ([]colDesc, bool) {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
@@ -2484,7 +2494,7 @@ func describeSessionStatement(s string) ([]colDesc, bool) {
 	switch strings.ToUpper(fields[0]) {
 	case "SHOW":
 		if len(fields) >= 2 && !strings.EqualFold(fields[1], "TABLES") {
-			return []colDesc{{Name: strings.ToLower(fields[1]), OID: OIDText}}, true
+			return []colDesc{{Name: normalizeShowParam(fields), OID: OIDText}}, true
 		}
 	case "SELECT":
 		switch normalizeNoSpaceLower(s) {
@@ -2579,7 +2589,7 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		if len(fields) < 2 {
 			return true, &PGError{Code: SQLStateSyntaxError, Message: "SHOW requires a parameter name"}
 		}
-		param := strings.ToLower(unquoteToken(fields[1]))
+		param := normalizeShowParam(fields)
 		val, ok := c.lookupSessionParam(param)
 		if !ok {
 			return true, &PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("unrecognized configuration parameter %q", param)}
@@ -3424,7 +3434,7 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		}
 		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews)
 		scope.paramOIDs = paramOIDs
-		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil
+		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil || (s.Join != nil && (s.Join.Subquery != nil || s.Join.TableFunc != nil))
 		if !extended {
 			if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
 				extended = true
@@ -3874,13 +3884,14 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
-		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE":
+		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE",
+			"BOOLEQ", "BOOLNE", "BOOLLT", "BOOLGT", "BOOLLE", "BOOLGE":
 			return OIDBool
-		case "GETDATABASEENCODING":
+		case "GETDATABASEENCODING", "QUOTE_LITERAL", "QUOTE_NULLABLE", "QUOTE_IDENT":
 			return OIDText
 		case "CURRENT_SCHEMAS":
 			return OIDNameArray
-		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL":
+		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR", "NEXTVAL", "CURRVAL", "LASTVAL", "SETVAL", "GCD", "LCM":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND", "RANDOM":
 			return OIDFloat8

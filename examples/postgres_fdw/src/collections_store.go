@@ -768,9 +768,21 @@ func resolveVectorQueryModeOptions(
 	}
 	if rerank <= 0 {
 		if isOneBitQuantCodec(qIdx) {
-			rerank = topK * 12
-			if rerank < 128 {
-				rerank = 128
+			if spec.VectorDim >= 512 {
+				rerank = topK * 16
+				if rerank < 160 {
+					rerank = 160
+				}
+			} else {
+				rerank = topK * 12
+				if rerank < 128 {
+					rerank = 128
+				}
+			}
+		} else if spec.VectorDim >= 512 {
+			rerank = topK * 8
+			if rerank < 96 {
+				rerank = 96
 			}
 		} else {
 			rerank = topK * 4

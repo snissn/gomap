@@ -487,6 +487,10 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 }
 
 func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	return c.searchVectorIndexFilteredUncheckedWithPrepared(ctx, opts, allowSet, nil)
+}
+
+func (c *Collection) searchVectorIndexFilteredUncheckedWithPrepared(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet, preparedFilter *PreparedVectorOrdinalFilter) (VectorIndexSearchResponse, error) {
 	if c == nil {
 		return VectorIndexSearchResponse{}, errCollectionNil
 	}
@@ -563,7 +567,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		}
 		if queryMode.quantized() || columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
 			if prepared, _, acquireStats, pErr := c.acquireCollectionVectorIndexPreparedSearch(opts); pErr == nil {
-				resp, fErr := prepared.SearchFiltered(ctx, opts, allowSet)
+				resp, fErr := prepared.searchFiltered(ctx, opts, allowSet, preparedFilter)
 				acquireStats.apply(&resp.Stats)
 				if fErr == nil {
 					return resp, nil
@@ -579,9 +583,16 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 					return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, sErr
 				}
 				defer func() { _ = searcher.Close() }()
-				filter, fErr := searcher.CompileOrdinalFilter(allowSet)
-				if fErr != nil {
-					return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, fErr
+				var filter *VectorIndexOrdinalFilter
+				if preparedFilter != nil && searcher.reader != nil && searcher.reader.hnswSearchPack != nil {
+					compiled := preparedFilter.resolveForPack(searcher.reader.hnswSearchPack, nil)
+					filter = &compiled.filter
+				} else {
+					var fErr error
+					filter, fErr = searcher.CompileOrdinalFilter(allowSet)
+					if fErr != nil {
+						return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, fErr
+					}
 				}
 				return searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
 					Query:                     opts.Query,
@@ -834,7 +845,9 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 
 	eligibleDeltaCount := 0
 	if onlineSnap != nil && onlineSnap.delta != nil && onlineSnap.delta.liveCount > 0 && len(allowSet.IDs) > 0 {
-		allowSet = normalizeSortedDocIDSet(allowSet)
+		if preparedFilter == nil {
+			allowSet = normalizeSortedDocIDSet(allowSet)
+		}
 		for slot := 0; slot < onlineSnap.delta.count; slot++ {
 			if onlineSnap.delta.IsSlotDead(slot) {
 				continue
@@ -846,7 +859,8 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 	}
 
 	// Resolve allowSet to eligible base ordinals in O(|allowSet|) via the pack's
-	// lazily-cached pointer-free docID hash index.
+	// lazily-cached pointer-free docID hash index (or reuse a generation-matched
+	// PreparedVectorOrdinalFilter snapshot with zero per-query hashing).
 	var eligibleBaseOrdinals []uint32
 	var allowBitmap []uint64
 	excludedDocIDs := onlineSnap.baseExcludedDocIDs()
@@ -855,7 +869,13 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		if onlineSnap == nil {
 			totalLive = pack.Header.Rows
 		}
-		eligibleBaseOrdinals, allowBitmap = pack.resolveDocIDsInto(allowSet.IDs, onlineSnap.TombstoneBitset(), excludedDocIDs, nil, nil)
+		if preparedFilter != nil {
+			compiled := preparedFilter.resolveForPack(pack, onlineSnap)
+			eligibleBaseOrdinals = compiled.filter.ordinals
+			allowBitmap = compiled.filter.bitmap
+		} else {
+			eligibleBaseOrdinals, allowBitmap = pack.resolveDocIDsInto(allowSet.IDs, onlineSnap.TombstoneBitset(), excludedDocIDs, nil, nil)
+		}
 	}
 
 	M := len(eligibleBaseOrdinals) + eligibleDeltaCount
@@ -1375,6 +1395,10 @@ func compileOrdinalFilterForPack(pack *columnHNSWSearchPackPreparedView, allowSe
 // prepared search state and shared mapped quantized score planes, avoiding
 // per-query searcher opens and asset CRC32 re-certification.
 func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	return p.searchFiltered(ctx, opts, allowSet, nil)
+}
+
+func (p *collectionVectorIndexPreparedSearch) searchFiltered(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet, preparedFilter *PreparedVectorOrdinalFilter) (VectorIndexSearchResponse, error) {
 	if p == nil {
 		return VectorIndexSearchResponse{}, errors.New("collections: nil collection vector index prepared search")
 	}
@@ -1391,7 +1415,7 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 		return resp, errColumnHNSWSearchPackPreparedViewClosed
 	}
 	if !queryMode.quantized() && p.searcher == nil && p.pack != nil {
-		return p.searchFilteredExactPackLocked(ctx, opts, allowSet, resp)
+		return p.searchFilteredExactPackLocked(ctx, opts, allowSet, preparedFilter, resp)
 	}
 	if p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil {
 		p.mu.RUnlock()
@@ -1401,13 +1425,18 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 	var reader *columnVectorGraphPhysicalRowReader
 	readerIndex := -1
 	if queryMode.quantized() {
-		var checkoutStats VectorIndexSearchStats
-		var checkoutErr error
-		reader, readerIndex, checkoutStats, checkoutErr = p.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, queryMode)
-		if checkoutErr != nil {
-			p.mu.RUnlock()
-			resp.Stats = checkoutStats
-			return resp, checkoutErr
+		statsMode, smErr := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
+		if smErr == nil && canSharePrimaryQuantizedReaderForFiltered(p.primaryQuantizedReader, queryMode, statsMode, opts.QuantizedIndexName) {
+			reader = p.primaryQuantizedReader
+		} else {
+			var checkoutStats VectorIndexSearchStats
+			var checkoutErr error
+			reader, readerIndex, checkoutStats, checkoutErr = p.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, queryMode)
+			if checkoutErr != nil {
+				p.mu.RUnlock()
+				resp.Stats = checkoutStats
+				return resp, checkoutErr
+			}
 		}
 	} else {
 		reader = p.searcher.reader
@@ -1443,21 +1472,28 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 		filteredVectorSearchScratchPool.Put(pooled)
 	}()
 
-	var filter VectorIndexOrdinalFilter
-	filter.rowCount = pack.Header.Rows
-	filter.baseManifestGen = pack.Header.BaseManifestGeneration
-	filter.baseManifestChecksum = pack.Header.BaseManifestChecksum
-	filter.membershipDigest = pack.Header.MembershipDigest
-	if len(allowSet.IDs) > 0 && pack.Header.Rows > 0 {
-		words := (pack.Header.Rows + 63) >> 6
-		if cap(pooled.bitmap) < words {
-			pooled.bitmap = make([]uint64, words)
-		} else {
-			pooled.bitmap = pooled.bitmap[:words]
+	var filterPtr *VectorIndexOrdinalFilter
+	var ephemeralFilter VectorIndexOrdinalFilter
+	if preparedFilter != nil {
+		compiled := preparedFilter.resolveForPack(pack, nil)
+		filterPtr = &compiled.filter
+	} else {
+		ephemeralFilter.rowCount = pack.Header.Rows
+		ephemeralFilter.baseManifestGen = pack.Header.BaseManifestGeneration
+		ephemeralFilter.baseManifestChecksum = pack.Header.BaseManifestChecksum
+		ephemeralFilter.membershipDigest = pack.Header.MembershipDigest
+		if len(allowSet.IDs) > 0 && pack.Header.Rows > 0 {
+			words := (pack.Header.Rows + 63) >> 6
+			if cap(pooled.bitmap) < words {
+				pooled.bitmap = make([]uint64, words)
+			} else {
+				pooled.bitmap = pooled.bitmap[:words]
+			}
+			pooled.ordinals, pooled.bitmap = pack.resolveDocIDsInto(allowSet.IDs, nil, nil, pooled.ordinals[:0], pooled.bitmap)
+			ephemeralFilter.ordinals = pooled.ordinals
+			ephemeralFilter.bitmap = pooled.bitmap
 		}
-		pooled.ordinals, pooled.bitmap = pack.resolveDocIDsInto(allowSet.IDs, nil, nil, pooled.ordinals[:0], pooled.bitmap)
-		filter.ordinals = pooled.ordinals
-		filter.bitmap = pooled.bitmap
+		filterPtr = &ephemeralFilter
 	}
 
 	var docView *CollectionReadView
@@ -1484,7 +1520,7 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 			StatsMode:                 opts.StatsMode,
 			scoreBatchMode:            opts.scoreBatchMode,
 		},
-		&filter,
+		filterPtr,
 		&pooled.searchScratch,
 		func() (*CollectionReadView, error) {
 			if docView == nil {
@@ -1505,6 +1541,7 @@ func (p *collectionVectorIndexPreparedSearch) searchFilteredExactPackLocked(
 	ctx context.Context,
 	opts VectorIndexSearchOptions,
 	allowSet SortedDocIDSet,
+	preparedFilter *PreparedVectorOrdinalFilter,
 	resp VectorIndexSearchResponse,
 ) (VectorIndexSearchResponse, error) {
 	defer p.mu.RUnlock()
@@ -1588,7 +1625,11 @@ func (p *collectionVectorIndexPreparedSearch) searchFilteredExactPackLocked(
 	rowCount := pack.Header.Rows
 	var eligibleOrdinals []uint32
 	var allowBitmap []uint64
-	if len(allowSet.IDs) > 0 && rowCount > 0 {
+	if preparedFilter != nil {
+		compiled := preparedFilter.resolveForPack(pack, nil)
+		eligibleOrdinals = compiled.filter.ordinals
+		allowBitmap = compiled.filter.bitmap
+	} else if len(allowSet.IDs) > 0 && rowCount > 0 {
 		words := (rowCount + 63) >> 6
 		if cap(pooled.bitmap) < words {
 			pooled.bitmap = make([]uint64, words)

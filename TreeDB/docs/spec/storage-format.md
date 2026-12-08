@@ -1732,24 +1732,29 @@ or, when compression is enabled, smaller than the raw block, and the raw block
 is within the implementation compression limit:
 
 ```text
-bytes[9]  Magic = "crss1zst\0" | "crss1lz4\0" | "crss1snp\0"
+bytes[9]  Magic = "crss1zst\0" | "crss1lz4\0" | "crss1snp\0" | "crss1mlz\0"
 uvarint   DecodedRawBlockByteLength
 bytes     Compressed payload for the complete raw "crss1blk\0" block:
             - "crss1zst\0": standard ZSTD frame
             - "crss1lz4\0": raw LZ4 block (`lz4.CompressBlock` / `lz4.UncompressBlock`)
             - "crss1snp\0": Snappy block (`snappy.Encode` / `snappy.Decode`)
+            - "crss1mlz\0": MinLZ block (`minlz.Encode(..., minlz.LevelFastestSIMD)` / `minlz.Decode`)
 ```
 
 Stored-block codec selection follows `ColumnStoreConfig.TypedColumnSectionCompression`
 (defaulting to ZSTD `crss1zst\0`; explicit `lz4` selects `crss1lz4\0`, `snappy`
-selects `crss1snp\0`, and `none` stores raw `crss1blk\0`). If the compressed
-wrapper is not strictly smaller than the raw block (or the raw block exceeds the
-compression limit), encoders fall back to storing the raw `crss1blk\0` block.
+selects `crss1snp\0`, `minlz` selects `crss1mlz\0`, and `none` stores raw `crss1blk\0`).
+If the compressed wrapper is not strictly smaller than the raw block (or the raw block
+exceeds the compression limit), encoders fall back to storing the raw `crss1blk\0` block.
 
-Decoders must accept raw `crss1blk\0` blocks and all three compressed wrappers
-(`crss1zst\0`, `crss1lz4\0`, and `crss1snp\0`). Every compressed wrapper decodes
-to one complete raw `crss1blk\0` block, and the decoded byte length must exactly
-match `DecodedRawBlockByteLength`.
+Decoders must accept raw `crss1blk\0` blocks and all four compressed wrappers
+(`crss1zst\0`, `crss1lz4\0`, `crss1snp\0`, and `crss1mlz\0`). Every compressed wrapper
+decodes to one complete raw `crss1blk\0` block, and the decoded byte length must exactly
+match `DecodedRawBlockByteLength`. For `crss1mlz\0`, decoders must pre-validate the
+compressed payload via `minlz.IsMinLZ(payload)` before allocating decode output and fail
+closed if the header is invalid, if the payload is not a MinLZ block (rejecting Snappy/S2
+fallback frames), or if the claimed decoded length does not equal
+`DecodedRawBlockByteLength` (preventing OOM DoS on malformed headers).
 
 ## 3.3 Collection Text Index Root Payloads
 
@@ -3347,7 +3352,10 @@ unnormalized for `InnerProduct` and `L2`); declared `fp8_e4m3` v1 score planes
 for `Cosine`, raw unnormalized for `InnerProduct` and `L2`); declared `sq4` v1
 score planes use `packed_uint4_vector` over `raw_packed_uint4_vector` (plus
 `float32` / `raw_float32` per-vector `sq4_min` and `sq4_scale` side columns for
-asymmetric `[min, max]` reconstruction `min + scale * q`, `q in [0..15]`) with asset IDs
+FWHT-rotated asymmetric `[min, max]` reconstruction `min + scale * q`,
+`q in [0..15]`, using exact-dimension 2-round orthogonal rotation
+`dc_preserving_perm_fwht2_exact_v1`, seed `0x7371346677687401`, config-hashed in column
+paths and `CodecDescriptor`) with asset IDs
 `quantized/<name>/sq4/codes` (8× smaller codes than FP32, unit-normalized for
 `Cosine`, raw unnormalized for `InnerProduct` and `L2`). The vector-index-state checksum
 includes the control record, but the record's base checksum excludes
@@ -3991,12 +3999,25 @@ control-plane state, not a sidecar hint. Current normalized fields are:
   use under relaxed durability modes.
 - `typed_column_compression`: declared typed-column block compression policy.
   Current production default is `lz4`; `none` is an explicit isolation policy,
-  and unsupported codecs fail closed during metadata normalization.
+  `snappy` and `minlz` are opt-in codecs, and unsupported codecs fail closed
+  during metadata normalization. Durable typed-column granule/section/stats
+  compression wire codes (`typedcolumn.Compression`, `uint8`) are:
+  - `0`: `none` (uncompressed)
+  - `1`: `snappy`
+  - `2`: `lz4`
+  - `3`: `zstd`
+  - `4`: `zstd_dict` (deferred)
+  - `5`: `minlz` (`minlz.Encode(..., minlz.LevelFastestSIMD)`, retained only
+    when strictly smaller than raw; decoders must pre-validate
+    `minlz.IsMinLZ(payload)` and exact `decodedLen == rawBytes` before
+    allocating decode output and invoking `minlz.Decode`, failing closed on
+    invalid/non-MinLZ/mismatched-length payloads).
 - `typed_column_section_compression`: whole-image section compression policy for
   eligible `tcs1_typed_column_part` sections. Empty/default selects `zstd` when
   `typed_column_compression` is also defaulted; otherwise it follows the
-  explicit typed-column compression policy. Current production default is
-  `zstd`; unsupported section codecs fail closed.
+  explicit typed-column compression policy (`none`, `snappy`, `lz4`, `minlz`, or
+  `zstd`). Current production default is `zstd`; unsupported section codecs fail
+  closed.
 - `locator`: current default strategy is `side-index`.
 - `schema_hash`: normalized hash of stable column schema/config fields used for
   cache identity invalidation. Manifest generation and recovery LSN are not
@@ -4214,7 +4235,10 @@ ids `quantized/<name>/fp8_e4m3/codes` with `byte_vector` / `raw_fixed_bytes`
 plus a per-vector `fp8_scale` (`float32` / `raw_float32`) side column, and
 `sq4` v1 assets use asset ids `quantized/<name>/sq4/codes` with
 `packed_uint4_vector` / `raw_packed_uint4_vector` plus per-vector `sq4_min` and
-`sq4_scale` (`float32` / `raw_float32`) side columns. Query modes that select quantized assets fail closed
+`sq4_scale` (`float32` / `raw_float32`) side columns storing FWHT-rotated
+(`dc_preserving_perm_fwht2_exact_v1`) asymmetric 4-bit codes with the rotation config
+hash embedded in the typed-column schema identity so unrotated/mismatched assets
+fail closed. Query modes that select quantized assets fail closed
 when matching state is absent or stale. Old
 adjacency-source refs are `#1989-quarantined` compatibility. Current graph
 manifests may still contain row graph refs and legacy layer-source trailer refs
@@ -6152,7 +6176,7 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | ASCII `"T3IX"` |
 | `4` | 4 | `version` | `uint32(1)` |
-| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon`; Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon`; Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
 | `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
 
 ### Contiguous Postings Section
@@ -6193,9 +6217,18 @@ occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
   - `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
   - `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
     `docIndex / 128`
-  - `numBlocks` block payloads. Each document in the block encodes `tf` (`uvarint`,
-    `>= 1`) followed by `tf` non-decreasing delta-encoded positions (`pos[0]` as
-    `uvarint`, `pos[k] - pos[k-1]` as `uvarint`).
+  - `numBlocks` block payloads. When `posBlockSkip` (`flags & (1<<4)`) is set
+    (enabled automatically by `TextV3Writer` whenever `StorePositions` is true),
+    each block with `blockDocs` documents (`1..128`) begins with
+    `numSub - 1` little-endian `uint32` sub-block byte offsets (where
+    `numSub = ceil(blockDocs / 16)`, i.e. `0..7` entries for 16-doc sub-blocks)
+    relative to the start of the block's document data, enabling O(1) jump to
+    sub-block `(docIndex % 128) / 16` before decoding at most 15 documents. When
+    `posBlockSkip` is clear, block payloads omit the sub-block offset header and
+    remain 100% readable for backward compatibility.
+  - Each document in the block encodes `tf` (`uvarint`, `>= 1`) followed by `tf`
+    non-decreasing delta-encoded positions (`pos[0]` as `uvarint`,
+    `pos[k] - pos[k-1]` as `uvarint`).
 
 ### Block-Indexed Front-Coded Lexicon Section
 
@@ -6221,10 +6254,19 @@ is enabled via `CompressLexicon`):
 - **Footer** (`[footerOff, footerOff+footerLen)`): fixed 72-byte header
   (`version uint32`, `flags uint32`, `docCount uint32`, `termCount uint32`,
   `postingsOff/Len uint64`, `positionsOff/Len uint64`, `lexiconOff/Len uint64`,
-  `lexiconBlockSize uint32`, `numLexiconBlocks uint32`) followed by
+  `lexiconBlockSize uint32`, `numLexiconBlocks uint32`), followed by
   `numLexiconBlocks` sparse index entries (`firstTermLen` uvarint + `firstTerm`,
   `blockOff` relative to `lexiconOff` uvarint, `blockLen` uvarint, `termCount`
-  uvarint).
+  uvarint), followed optionally when `footerHotTerms` (`flags & (1<<3)`) is set
+  by a ZSTD-compressed hot-term lexicon table (`compressedLen uint32` +
+  `compressedLen` ZSTD frame bytes). The decompressed hot-term table stores
+  `hotCount` (`uint32`, `<= termCount`) followed by `hotCount` strictly sorted
+  front-coded entries in the same field layout as a lexicon block
+  (`sharedPrefixLen`, `suffixLen`, `suffix`, `docFreq`, `postingsOff`,
+  `postingsLen`, plus `positionsOff`, `positionsLen` when `hasPositions` is set).
+  `OpenTextV3Reader` decodes the hot-term table once into memory (validating all
+  bounds fail-closed) so `LookupTerm` and `LookupTermsBatch` resolve hot terms
+  with 0 `ReadAt` calls and fall back to the sparse lexicon block index on miss.
 - **Trailer** (last 24 bytes):
   - `[0:8]` `footerOff` (`uint64`)
   - `[8:12]` `footerLen` (`uint32`)

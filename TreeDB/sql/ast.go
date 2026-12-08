@@ -145,13 +145,25 @@ type SelectItem struct {
 	Alias string
 }
 
+// TableFuncColDef represents one typed column in a table function column
+// definition list: AS alias(col1 type1, col2 type2).
+type TableFuncColDef struct {
+	Name     string
+	Type     string
+	NormType string
+	Quoted   bool
+}
+
 // TableFunc represents a table-valued function in a FROM or JOIN clause
 // (e.g. generate_series(start, stop [, step])).
 type TableFunc struct {
 	Name string // normalized uppercase (e.g. "GENERATE_SERIES")
 	Args []Expr
-	// WithOrdinality adds a trailing 1-based "ordinality" column (UNNEST only).
+	// WithOrdinality adds a trailing 1-based "ordinality" column.
 	WithOrdinality bool
+	// ColumnDefs holds typed columns from AS alias(col type, ...) for
+	// record-returning table functions such as json[b]_to_record[set].
+	ColumnDefs []TableFuncColDef
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued

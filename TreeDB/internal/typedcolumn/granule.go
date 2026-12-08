@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/colsimd"
@@ -193,6 +194,7 @@ const (
 	CompressionLZ4
 	CompressionZSTD
 	CompressionZSTDDict
+	CompressionMinLZ
 )
 
 func (c Compression) String() string {
@@ -207,6 +209,8 @@ func (c Compression) String() string {
 		return "zstd"
 	case CompressionZSTDDict:
 		return "zstd_dict"
+	case CompressionMinLZ:
+		return "minlz"
 	default:
 		return fmt.Sprintf("compression_%d", c)
 	}
@@ -1138,6 +1142,32 @@ func decodeZstdPayload(label string, payload []byte, rawBytes int, dst []byte) (
 	return out, nil
 }
 
+func decodeMinLZPayload(label string, payload []byte, rawBytes int, dst []byte) ([]byte, error) {
+	isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
+	if err != nil {
+		return nil, fmt.Errorf("typedcolumn: %s minlz decoded length: %w", label, err)
+	}
+	if !isMLZ {
+		return nil, fmt.Errorf("typedcolumn: %s minlz payload is not valid minlz", label)
+	}
+	if decodedLen != rawBytes {
+		return nil, fmt.Errorf("typedcolumn: %s minlz decoded length=%d want=%d", label, decodedLen, rawBytes)
+	}
+	if cap(dst) < decodedLen {
+		dst = make([]byte, decodedLen)
+	} else {
+		dst = dst[:decodedLen]
+	}
+	out, err := minlz.Decode(dst, payload)
+	if err != nil {
+		return nil, fmt.Errorf("typedcolumn: %s minlz decode: %w", label, err)
+	}
+	if len(out) != rawBytes {
+		return nil, fmt.Errorf("typedcolumn: %s minlz decoded length=%d want=%d", label, len(out), rawBytes)
+	}
+	return out, nil
+}
+
 func admitCompressionInto(dst []byte, raw []byte, encoding Encoding, compression Compression) (CompressionSelection, error) {
 	report := CodecReport{
 		Encoding:             encoding,
@@ -1217,6 +1247,43 @@ func admitCompressionInto(dst []byte, raw []byte, encoding Encoding, compression
 		report.CompressionKept = true
 		report.StoredBytes = len(out)
 		return CompressionSelection{Payload: out, Actual: CompressionZSTD, Scratch: out, Report: report}, nil
+	case CompressionMinLZ:
+		need := minlz.MaxEncodedLen(len(raw))
+		if need < 0 {
+			report.ActualCompression = CompressionNone
+			report.CompressionAttempted = true
+			report.CompressionFallbackReason = "not_smaller"
+			report.StoredBytes = len(raw)
+			return CompressionSelection{Payload: raw, Actual: CompressionNone, Scratch: dst[:0], Report: report}, nil
+		}
+		if cap(dst) < need {
+			dst = make([]byte, need)
+		} else {
+			dst = dst[:need]
+		}
+		start := time.Now()
+		out, err := minlz.Encode(dst, raw, minlz.LevelFastestSIMD)
+		report.CompressionNanos = time.Since(start).Nanoseconds()
+		report.CompressionAttempted = true
+		if err != nil {
+			if errors.Is(err, minlz.ErrTooLarge) {
+				report.ActualCompression = CompressionNone
+				report.CompressionFallbackReason = "not_smaller"
+				report.StoredBytes = len(raw)
+				return CompressionSelection{Payload: raw, Actual: CompressionNone, Scratch: dst[:0], Report: report}, nil
+			}
+			return CompressionSelection{}, err
+		}
+		if len(out) >= len(raw) {
+			report.ActualCompression = CompressionNone
+			report.CompressionFallbackReason = "not_smaller"
+			report.StoredBytes = len(raw)
+			return CompressionSelection{Payload: raw, Actual: CompressionNone, Scratch: dst[:0], Report: report}, nil
+		}
+		report.ActualCompression = CompressionMinLZ
+		report.CompressionKept = true
+		report.StoredBytes = len(out)
+		return CompressionSelection{Payload: out, Actual: CompressionMinLZ, Scratch: out, Report: report}, nil
 	default:
 		return CompressionSelection{}, fmt.Errorf("typedcolumn: unsupported compression %s", compression)
 	}
@@ -1292,6 +1359,13 @@ func (r *GranuleReader) decompressPayload(g EncodedGranule) ([]byte, error) {
 			r.raw = r.raw[:0]
 		}
 		out, err := decodeZstdPayload("granule", g.Payload, g.RawBytes, r.raw)
+		if err != nil {
+			return nil, err
+		}
+		r.raw = out
+		return out, nil
+	case CompressionMinLZ:
+		out, err := decodeMinLZPayload("granule", g.Payload, g.RawBytes, r.raw)
 		if err != nil {
 			return nil, err
 		}
@@ -1422,6 +1496,11 @@ func maxGranuleStoredPayloadBytes(compression Compression, maxRaw int) (int, err
 	case CompressionLZ4:
 		return lz4.CompressBlockBound(maxRaw), nil
 	case CompressionZSTD:
+		return maxRaw, nil
+	case CompressionMinLZ:
+		if bound := minlz.MaxEncodedLen(maxRaw); bound >= 0 {
+			return bound, nil
+		}
 		return maxRaw, nil
 	default:
 		return 0, fmt.Errorf("typedcolumn: unsupported compression %s", compression)
