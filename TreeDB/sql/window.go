@@ -1377,9 +1377,9 @@ func evalRangeFrameBound(
 					if kRat, ok := numValueToBigRat(kv); ok {
 						c = kRat.Cmp(targetRat)
 					} else if kv.Kind == query.KindFloat64 {
-						if math.IsInf(kv.F64, 1) || math.IsNaN(kv.F64) {
+						if math.IsInf(kv.F64, 1) {
 							c = 1
-						} else if math.IsInf(kv.F64, -1) {
+						} else if math.IsInf(kv.F64, -1) || math.IsNaN(kv.F64) {
 							c = -1
 						}
 					}

@@ -499,6 +499,39 @@ func TestWindowFramesW6_RangePeerGroupsAndOffsets(t *testing.T) {
 			t.Fatalf("inf row %d: got %d, want %d", i, gotInf[i], wantInf[i])
 		}
 	}
+
+	// NaN keys sort below finite numbers in query.CompareValues; finite RANGE search must match.
+	nanRows, err := db.Query(`
+		SELECT
+			id,
+			COUNT(*) OVER (
+				ORDER BY CASE id WHEN 1 THEN CAST('NaN' AS DOUBLE PRECISION) WHEN 2 THEN 1.0 ELSE 2.0 END ASC
+				RANGE BETWEEN 0 PRECEDING AND 0 FOLLOWING
+			)
+		FROM wf_big_int
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query NaN float64 range: %v", err)
+	}
+	defer func() { _ = nanRows.Close() }()
+	wantNaN := []int64{1, 1, 1}
+	var gotNaN []int64
+	for nanRows.Next() {
+		var id, c int64
+		if err := nanRows.Scan(&id, &c); err != nil {
+			t.Fatalf("scan nan: %v", err)
+		}
+		gotNaN = append(gotNaN, c)
+	}
+	if len(gotNaN) != len(wantNaN) {
+		t.Fatalf("nan rows: got %v, want %v", gotNaN, wantNaN)
+	}
+	for i := range wantNaN {
+		if gotNaN[i] != wantNaN[i] {
+			t.Fatalf("nan row %d: got %d, want %d", i, gotNaN[i], wantNaN[i])
+		}
+	}
 }
 
 func TestWindowFramesW6_GroupsMode(t *testing.T) {
