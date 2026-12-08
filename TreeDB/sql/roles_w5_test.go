@@ -20,23 +20,16 @@ func w5RoleErr(t *testing.T, db *stdsql.DB, q, wantCode, wantMsg string) {
 	}
 }
 
-func rolesW5Exec(t *testing.T, db *stdsql.DB, q string) {
-	t.Helper()
-	if _, err := db.Exec(q); err != nil {
-		t.Fatalf("%s: %v", q, err)
-	}
-}
-
 func TestRolesW5_CreateAlterDrop(t *testing.T) {
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	rolesW5Exec(t, db, `CREATE ROLE regress_r1`)
-	rolesW5Exec(t, db, `CREATE USER regress_u1 WITH PASSWORD 'secret' CREATEDB CONNECTION LIMIT -1 VALID UNTIL 'infinity'`)
-	rolesW5Exec(t, db, `CREATE GROUP regress_g1`)
-	rolesW5Exec(t, db, `CREATE ROLE "Regress_Mixed" NOLOGIN SUPERUSER NOINHERIT REPLICATION BYPASSRLS SYSID 42`)
+	w5Exec(t, db, `CREATE ROLE regress_r1`)
+	w5Exec(t, db, `CREATE USER regress_u1 WITH PASSWORD 'secret' CREATEDB CONNECTION LIMIT -1 VALID UNTIL 'infinity'`)
+	w5Exec(t, db, `CREATE GROUP regress_g1`)
+	w5Exec(t, db, `CREATE ROLE "Regress_Mixed" NOLOGIN SUPERUSER NOINHERIT REPLICATION BYPASSRLS SYSID 42`)
 
 	w5RoleErr(t, db, `CREATE ROLE regress_r1`, "42710", `role "regress_r1" already exists`)
 	w5RoleErr(t, db, `CREATE USER REGRESS_R1`, "42710", `role "regress_r1" already exists`)
@@ -47,33 +40,33 @@ func TestRolesW5_CreateAlterDrop(t *testing.T) {
 	w5RoleErr(t, db, `CREATE ROLE regress_x LOGIN NOLOGIN`, "42601", `conflicting or redundant options`)
 	w5RoleErr(t, db, `CREATE ROLE regress_x CONNECTION LIMIT -2`, "22023", `invalid connection limit: -2`)
 
-	rolesW5Exec(t, db, `ALTER ROLE regress_r1 WITH LOGIN PASSWORD NULL`)
-	rolesW5Exec(t, db, `ALTER USER regress_u1 NOCREATEDB`)
-	rolesW5Exec(t, db, `ALTER ROLE regress_r1`)
+	w5Exec(t, db, `ALTER ROLE regress_r1 WITH LOGIN PASSWORD NULL`)
+	w5Exec(t, db, `ALTER USER regress_u1 NOCREATEDB`)
+	w5Exec(t, db, `ALTER ROLE regress_r1`)
 	w5RoleErr(t, db, `ALTER ROLE regress_missing LOGIN`, "42704", `role "regress_missing" does not exist`)
 
-	rolesW5Exec(t, db, `ALTER ROLE regress_r1 RENAME TO regress_r2`)
+	w5Exec(t, db, `ALTER ROLE regress_r1 RENAME TO regress_r2`)
 	w5RoleErr(t, db, `ALTER ROLE regress_r1 RENAME TO regress_r3`, "42704", `role "regress_r1" does not exist`)
 	w5RoleErr(t, db, `ALTER ROLE regress_r2 RENAME TO regress_u1`, "42710", `role "regress_u1" already exists`)
 	w5RoleErr(t, db, `ALTER ROLE regress_r2 RENAME TO pg_x`, "42939", `role name "pg_x" is reserved`)
-	rolesW5Exec(t, db, `ALTER GROUP regress_g1 RENAME TO regress_g2`)
+	w5Exec(t, db, `ALTER GROUP regress_g1 RENAME TO regress_g2`)
 
 	// A failing multi-name DROP must not drop anything.
 	w5RoleErr(t, db, `DROP ROLE regress_r2, regress_missing`, "42704", `role "regress_missing" does not exist`)
 	w5RoleErr(t, db, `CREATE ROLE regress_r2`, "42710", `role "regress_r2" already exists`)
 	w5RoleErr(t, db, `DROP ROLE regress_r2, regress_r2`, "42704", `role "regress_r2" does not exist`)
 
-	rolesW5Exec(t, db, `DROP ROLE IF EXISTS regress_r2, regress_missing, "Regress_Mixed"`)
-	rolesW5Exec(t, db, `DROP USER regress_u1`)
-	rolesW5Exec(t, db, `DROP GROUP IF EXISTS regress_g2`)
+	w5Exec(t, db, `DROP ROLE IF EXISTS regress_r2, regress_missing, "Regress_Mixed"`)
+	w5Exec(t, db, `DROP USER regress_u1`)
+	w5Exec(t, db, `DROP GROUP IF EXISTS regress_g2`)
 	w5RoleErr(t, db, `DROP ROLE regress_u1`, "42704", `role "regress_u1" does not exist`)
 	w5RoleErr(t, db, `DROP ROLE regress_mixed`, "42704", `role "regress_mixed" does not exist`)
-	rolesW5Exec(t, db, `CREATE ROLE regress_r2`) // name reusable after drop
+	w5Exec(t, db, `CREATE ROLE regress_r2`) // name reusable after drop
 
 	// A new connector starts with an empty, independent role registry.
 	db2 := tdbsql.OpenDB(mgr)
 	defer func() { _ = db2.Close() }()
-	rolesW5Exec(t, db2, `CREATE ROLE regress_r2`)
+	w5Exec(t, db2, `CREATE ROLE regress_r2`)
 }
 
 func TestRolesW5_FailClosed(t *testing.T) {
@@ -81,7 +74,7 @@ func TestRolesW5_FailClosed(t *testing.T) {
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
-	rolesW5Exec(t, db, `CREATE ROLE regress_fc`)
+	w5Exec(t, db, `CREATE ROLE regress_fc`)
 
 	unsupported := []string{
 		`CREATE ROLE regress_a IN ROLE regress_fc`,
@@ -126,7 +119,7 @@ func TestRolesW5_FailClosed(t *testing.T) {
 		t.Fatalf("CREATE ROLE in tx: want ErrUnsupportedSQL, got %v", err)
 	}
 	_ = tx.Rollback()
-	rolesW5Exec(t, db, `CREATE ROLE regress_tx`)
+	w5Exec(t, db, `CREATE ROLE regress_tx`)
 }
 
 func TestRolesW5_ParseOptions(t *testing.T) {
