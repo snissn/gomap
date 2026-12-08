@@ -3069,7 +3069,7 @@ func prepareInsertRowSchema(
 				}
 			}
 		}
-		if hasDeclaredIDCol && pkSchemaIdx < 0 && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
+		if hasDeclaredIDCol && pkSchemaIdx < 0 && !assigned[idSchemaIdx] && cells[idSchemaIdx].IsNull && schema.Columns[idSchemaIdx].GeneratedExpr == "" {
 			genID := nextAutoRowID()
 			cells[idSchemaIdx] = collections.RowString(string(genID))
 			explicitID = genID
