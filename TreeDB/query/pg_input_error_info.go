@@ -34,12 +34,25 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 		}
 		return syntax("22P02")
 	case "INT2VECTOR":
-		for _, tok := range strings.Fields(trimmed) {
+		pos := 0
+		for pos < len(s) {
+			for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\v' || s[pos] == '\f') {
+				pos++
+			}
+			if pos >= len(s) {
+				break
+			}
+			tokStart := pos
+			for pos < len(s) && !(s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\v' || s[pos] == '\f') {
+				pos++
+			}
+			tok := s[tokStart:pos]
 			if _, rangeErr, ok := pgParsePGInt(tok, 16); !ok {
-				if rangeErr {
-					return false, fmt.Sprintf("value %q is out of range for type smallint", tok), "", "22003", nil
+				suffix := s[tokStart:]
+				if rangeErr || pgInt2PrefixOverflows(tok) {
+					return false, fmt.Sprintf("value %q is out of range for type smallint", suffix), "", "22003", nil
 				}
-				return false, fmt.Sprintf("invalid input syntax for type smallint: %q", tok), "", "22P02", nil
+				return false, fmt.Sprintf("invalid input syntax for type smallint: %q", suffix), "", "22P02", nil
 			}
 		}
 		return syntax("22P02")
@@ -86,6 +99,28 @@ func PgInputErrorInfo(s, tname string) (valid bool, msg, detail, code string, er
 	default:
 		return syntax("22P02")
 	}
+}
+
+// pgInt2PrefixOverflows reports whether tok begins with a signed decimal digit
+// prefix that overflows int16 before any trailing non-digit characters (matching
+// PostgreSQL int2vectorin's range-before-trailing-junk error ordering).
+func pgInt2PrefixOverflows(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	i := 0
+	if tok[i] == '+' || tok[i] == '-' {
+		i++
+	}
+	startDigits := i
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	if i == startDigits {
+		return false
+	}
+	_, err := strconv.ParseInt(tok[:i], 10, 16)
+	return errors.Is(err, strconv.ErrRange)
 }
 
 // pgHasPGIntSyntax reports whether s is a syntactically valid PostgreSQL

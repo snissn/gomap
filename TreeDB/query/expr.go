@@ -311,6 +311,7 @@ const (
 	fnBoolGt
 	fnBoolLe
 	fnBoolGe
+	fnBoolContext
 	fnGCD
 	fnLCM
 	fnQuoteLiteral
@@ -579,6 +580,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnBoolLe, true
 	case "BOOLGE":
 		return fnBoolGe, true
+	case "__PG_BOOL_CTX":
+		return fnBoolContext, true
 	case "GCD":
 		return fnGCD, true
 	case "LCM":
@@ -2715,7 +2718,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnPgInputIsValid, fnFormat, fnWidthBucket, fnToChar, fnToDate, fnToTimestamp,
 		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert,
-		fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe,
+		fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe, fnBoolContext,
 		fnGCD, fnLCM, fnQuoteLiteral, fnQuoteNullable, fnQuoteIdent:
 		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 

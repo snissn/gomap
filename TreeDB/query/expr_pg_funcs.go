@@ -53,6 +53,8 @@ func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalJsonbModify(tuple, meta, arena, semantics, true)
 	case fnBoolEq, fnBoolNe, fnBoolLt, fnBoolGt, fnBoolLe, fnBoolGe:
 		return ce.evalBoolCmpFunc(tuple, meta, arena, semantics)
+	case fnBoolContext:
+		return ce.evalBoolContext(tuple, meta, arena, semantics)
 	case fnGCD:
 		return ce.evalGCD(tuple, meta, arena, semantics)
 	case fnLCM:
@@ -5630,6 +5632,39 @@ func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInse
 	}
 }
 
+func pgBoolArg(v Value) (bool, error) {
+	switch v.Kind {
+	case KindBool:
+		return v.Bool, nil
+	case KindString:
+		b, ok := ParsePGBool(v.AsStringUnsafe())
+		if !ok {
+			return false, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
+		}
+		return b, nil
+	default:
+		return false, fmt.Errorf("argument must be type boolean, not type %s", v.Kind)
+	}
+}
+
+func (ce *CompiledExpr) evalBoolContext(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 1 {
+		return Value{}, fmt.Errorf("boolean predicate requires 1 argument")
+	}
+	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if v.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	b, err := pgBoolArg(v)
+	if err != nil {
+		return Value{}, err
+	}
+	return BoolValue(b), nil
+}
+
 func (ce *CompiledExpr) evalBoolCmpFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
 	if len(ce.args) != 2 {
 		return Value{}, fmt.Errorf("boolean comparison function requires 2 arguments")
@@ -5645,23 +5680,28 @@ func (ce *CompiledExpr) evalBoolCmpFunc(tuple []Value, meta RowMeta, arena *Byte
 	if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	if lv.Kind != KindBool || rv.Kind != KindBool {
-		return Value{}, fmt.Errorf("boolean comparison function requires boolean arguments")
+	lb, err := pgBoolArg(lv)
+	if err != nil {
+		return Value{}, err
+	}
+	rb, err := pgBoolArg(rv)
+	if err != nil {
+		return Value{}, err
 	}
 	var res bool
 	switch ce.fn {
 	case fnBoolEq:
-		res = lv.Bool == rv.Bool
+		res = lb == rb
 	case fnBoolNe:
-		res = lv.Bool != rv.Bool
+		res = lb != rb
 	case fnBoolLt:
-		res = !lv.Bool && rv.Bool
+		res = !lb && rb
 	case fnBoolGt:
-		res = lv.Bool && !rv.Bool
+		res = lb && !rb
 	case fnBoolLe:
-		res = !lv.Bool || rv.Bool
+		res = !lb || rb
 	case fnBoolGe:
-		res = lv.Bool || !rv.Bool
+		res = lb || !rb
 	}
 	return BoolValue(res), nil
 }
@@ -5779,6 +5819,10 @@ func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *Byt
 	}
 	var raw string
 	if v.Kind == KindBytes {
+		// Hex-encoded bytea (`\x` + 2*len) wrapped as `E'\\x...'` has exact length 2*len + 6.
+		if len(v.Bytes) > (maxScalarStringBytes-6)/2 {
+			return Value{}, fmt.Errorf("quoted string exceeds maximum size (%d bytes)", maxScalarStringBytes)
+		}
 		raw = `\x` + hex.EncodeToString(v.Bytes)
 	} else {
 		rawBytes, err := FormatValueString(v, arena)
@@ -5788,8 +5832,24 @@ func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *Byt
 		raw = string(rawBytes)
 	}
 	hasBackslash := strings.IndexByte(raw, '\\') >= 0
+	expandedLen := len(raw) + 2
+	if hasBackslash {
+		expandedLen++ // leading 'E'
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\'' || (hasBackslash && c == '\\') {
+			expandedLen++
+		}
+		if expandedLen > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("quoted string exceeds maximum size (%d bytes)", maxScalarStringBytes)
+		}
+	}
+	if expandedLen > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("quoted string exceeds maximum size (%d bytes)", maxScalarStringBytes)
+	}
 	var b strings.Builder
-	b.Grow(len(raw) + 4)
+	b.Grow(expandedLen)
 	if hasBackslash {
 		b.WriteByte('E')
 	}
@@ -5824,22 +5884,28 @@ func (ce *CompiledExpr) evalQuoteIdent(tuple []Value, meta RowMeta, arena *ByteA
 	if v.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	var raw string
-	var rawBytes []byte
-	if v.Kind == KindBytes {
-		raw = `\x` + hex.EncodeToString(v.Bytes)
-	} else {
-		rawBytes, err = FormatValueString(v, arena)
-		if err != nil {
-			return Value{}, err
-		}
-		raw = string(rawBytes)
+	if v.Kind != KindString {
+		return Value{}, fmt.Errorf("function quote_ident(%s) does not exist", v.Kind)
 	}
+	rawBytes := v.Bytes
+	raw := string(rawBytes)
 	if !pgNeedsIdentQuoting(raw) {
 		return StringBytesValue(rawBytes), nil
 	}
+	expandedLen := len(raw) + 2
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '"' {
+			expandedLen++
+			if expandedLen > maxScalarStringBytes {
+				return Value{}, fmt.Errorf("quoted identifier exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+		}
+	}
+	if expandedLen > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("quoted identifier exceeds maximum size (%d bytes)", maxScalarStringBytes)
+	}
 	var b strings.Builder
-	b.Grow(len(raw) + 4)
+	b.Grow(expandedLen)
 	b.WriteByte('"')
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]

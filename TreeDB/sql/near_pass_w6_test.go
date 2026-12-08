@@ -118,6 +118,8 @@ func TestNearPass_BooleanParsingAndPredicates(t *testing.T) {
 	}
 	nearPassExpectErr(t, db, `SELECT 'notabool' IS TRUE`, `invalid input syntax for type boolean: "notabool"`)
 	nearPassExpectErr(t, db, `SELECT 'notabool' IS UNKNOWN`, `invalid input syntax for type boolean: "notabool"`)
+	nearPassExpectErr(t, db, `SELECT 1 IS TRUE`, `argument must be type boolean`)
+	nearPassExpectErr(t, db, `SELECT ARRAY[1] IS UNKNOWN`, `argument must be type boolean`)
 
 	// IS [NOT] TRUE / FALSE / UNKNOWN against a table with true, false, NULL.
 	if _, err := db.Exec(`CREATE TABLE np_bool3 (id BIGINT PRIMARY KEY, d TEXT, b BOOL)`); err != nil {
@@ -163,6 +165,8 @@ func TestNearPass_BooleanParsingAndPredicates(t *testing.T) {
 		{`SELECT boolgt(bool 'true', bool 'false')`, true},
 		{`SELECT boolle(bool 'true', bool 'true')`, true},
 		{`SELECT boolge(bool 'false', bool 'true')`, false},
+		{`SELECT booleq('true', 'true')`, true},
+		{`SELECT boollt('false', true)`, true},
 	}
 	for _, tc := range cmpCases {
 		var gotB bool
@@ -177,7 +181,8 @@ func TestNearPass_BooleanParsingAndPredicates(t *testing.T) {
 	if err := db.QueryRow(`SELECT booleq(true, NULL)`).Scan(&nullBool); err != nil || nullBool.Valid {
 		t.Fatalf("booleq(true, NULL) = (%v, %v), want NULL", nullBool, err)
 	}
-	nearPassExpectErr(t, db, `SELECT booleq(1, 1)`, `boolean comparison function requires boolean arguments`)
+	nearPassExpectErr(t, db, `SELECT booleq(1, 1)`, `argument must be type boolean`)
+	nearPassExpectErr(t, db, `SELECT booleq('notabool', true)`, `invalid input syntax for type boolean: "notabool"`)
 }
 
 func TestNearPass_IntLiteralsAndRounding(t *testing.T) {
@@ -280,6 +285,16 @@ func TestNearPass_IntLiteralsAndRounding(t *testing.T) {
 	if !reflect.DeepEqual(errInfo2, wantErr2) {
 		t.Fatalf("pg_input_error_info('50000', 'int2vector') = %v, want %v", errInfo2, wantErr2)
 	}
+	errInfo3 := nearPassQueryRows(t, db, `SELECT message, detail, hint, sql_error_code FROM pg_input_error_info('1 asdf 2 ', 'int2vector')`)
+	wantErr3 := [][]string{{`invalid input syntax for type smallint: "asdf 2 "`, "<NULL>", "<NULL>", "22P02"}}
+	if !reflect.DeepEqual(errInfo3, wantErr3) {
+		t.Fatalf("pg_input_error_info('1 asdf 2 ', 'int2vector') = %v, want %v", errInfo3, wantErr3)
+	}
+	errInfo4 := nearPassQueryRows(t, db, `SELECT message, detail, hint, sql_error_code FROM pg_input_error_info('50000x', 'int2vector')`)
+	wantErr4 := [][]string{{`value "50000x" is out of range for type smallint`, "<NULL>", "<NULL>", "22003"}}
+	if !reflect.DeepEqual(errInfo4, wantErr4) {
+		t.Fatalf("pg_input_error_info('50000x', 'int2vector') = %v, want %v", errInfo4, wantErr4)
+	}
 }
 
 func TestNearPass_GCDLCMAndQuoteFuncs(t *testing.T) {
@@ -359,4 +374,5 @@ func TestNearPass_GCDLCMAndQuoteFuncs(t *testing.T) {
 	if err := db.QueryRow(`SELECT quote_ident(NULL)`).Scan(&nullStr); err != nil || nullStr.Valid {
 		t.Fatalf("quote_ident(NULL) = (%v, %v), want NULL", nullStr, err)
 	}
+	nearPassExpectErr(t, db, `SELECT quote_ident(42)`, `function quote_ident`)
 }

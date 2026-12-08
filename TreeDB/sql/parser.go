@@ -2290,12 +2290,12 @@ func (p *parser) parseComparison() (Expr, error) {
 			if negated {
 				op = query.OpIsDistinctFrom
 			}
-			coerced := &CastExpr{Expr: left, TargetType: "BOOL"}
+			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
 			return &BinaryExpr{Op: op, Left: coerced, Right: &LiteralExpr{Val: query.BoolValue(want)}}, nil
 		}
 		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Raw, "UNKNOWN") {
 			p.advance()
-			coerced := &CastExpr{Expr: left, TargetType: "BOOL"}
+			coerced := &FuncExpr{Name: "__PG_BOOL_CTX", Args: []Expr{left}}
 			if negated {
 				return &UnaryExpr{Op: query.OpIsNotNull, Child: coerced}, nil
 			}
