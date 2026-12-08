@@ -334,6 +334,8 @@ func TestNearPass_GCDLCMAndQuoteFuncs(t *testing.T) {
 		{`SELECT quote_literal('')`, `''`},
 		{`SELECT quote_literal('abc''')`, `'abc'''`},
 		{`SELECT quote_literal(e'\\')`, `E'\\'`},
+		{`SELECT quote_literal('\x00'::bytea)`, `E'\\x00'`},
+		{`SELECT quote_nullable('\xde00'::bytea)`, `E'\\xde00'`},
 		{`SELECT quote_nullable(NULL)`, `NULL`},
 		{`SELECT quote_nullable('hi')`, `'hi'`},
 		{`SELECT quote_ident('mytab')`, `mytab`},

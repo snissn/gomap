@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -5776,11 +5777,16 @@ func (ce *CompiledExpr) evalQuoteLiteral(tuple []Value, meta RowMeta, arena *Byt
 		}
 		return NullValue(), nil
 	}
-	rawBytes, err := FormatValueString(v, arena)
-	if err != nil {
-		return Value{}, err
+	var raw string
+	if v.Kind == KindBytes {
+		raw = `\x` + hex.EncodeToString(v.Bytes)
+	} else {
+		rawBytes, err := FormatValueString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		raw = string(rawBytes)
 	}
-	raw := string(rawBytes)
 	hasBackslash := strings.IndexByte(raw, '\\') >= 0
 	var b strings.Builder
 	b.Grow(len(raw) + 4)
@@ -5818,11 +5824,17 @@ func (ce *CompiledExpr) evalQuoteIdent(tuple []Value, meta RowMeta, arena *ByteA
 	if v.IsNullOrMissing() {
 		return NullValue(), nil
 	}
-	rawBytes, err := FormatValueString(v, arena)
-	if err != nil {
-		return Value{}, err
+	var raw string
+	var rawBytes []byte
+	if v.Kind == KindBytes {
+		raw = `\x` + hex.EncodeToString(v.Bytes)
+	} else {
+		rawBytes, err = FormatValueString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		raw = string(rawBytes)
 	}
-	raw := string(rawBytes)
 	if !pgNeedsIdentQuoting(raw) {
 		return StringBytesValue(rawBytes), nil
 	}
