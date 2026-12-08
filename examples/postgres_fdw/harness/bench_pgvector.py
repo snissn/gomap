@@ -587,7 +587,7 @@ def assert_rows_equal(qname: str, pg_rows, tdb_rows, float_cols=(), rel_tol: flo
 def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int,
                          m: int, ef_c: int, ef_s: int, rerank: int,
                          codecs: list, metric: str = "cosine", vector_rep: str = "",
-                         reset_tdb_cmd: str = ""):
+                         reset_tdb_cmd: str = "", skip_pg_hnsw: bool = False):
     """Run pgvector once and benchmark each TreeDB quantized codec in its own isolated backend."""
     if len(codecs) > 1 and not reset_tdb_cmd:
         raise ValueError(
@@ -597,11 +597,16 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
         )
     pg_opclass, pg_op, tdb_metric = METRIC_SPEC[metric]
     eff_rep = vector_rep if metric == "cosine" else ""
-    print(f"\n=== Matrix 3C Codec Pareto Sweep: {n_rows:,} x {dims}D metric={metric} codecs={','.join(codecs)} rep={eff_rep or 'legacy'} ===", flush=True)
-    vecs, cats, centers = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
+    use_streaming = (n_rows * dims) > 15_000_000
+    print(f"\n=== Matrix 3C Codec Pareto Sweep: {n_rows:,} x {dims}D metric={metric} codecs={','.join(codecs)} rep={eff_rep or 'legacy'} stream={use_streaming} ===", flush=True)
+    centers = gen_cluster_centers(dims, n_cats=10, seed=42)
     queries = gen_queries(centers, dims, n_queries=n_queries, seed=999)
-    truth_unf = [exact_topk(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
-    truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric=metric) for q in queries]
+    vecs = cats = None
+    truth_unf = truth_flt = None
+    if not use_streaming:
+        vecs, cats, _ = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
+        truth_unf = [exact_topk(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
+        truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric=metric) for q in queries]
 
     c = Connection(dsn)
     try:
@@ -614,30 +619,50 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
         c.query(f"CREATE TABLE {pg_tbl} (id bigint PRIMARY KEY, cat text NOT NULL, emb vector({dims}) NOT NULL)")
         batch = 5000
         t0 = time.perf_counter()
-        for s_off in range(0, n_rows, batch):
-            lines = [f"{i+1}\t{cats[i]}\t[{','.join(f'{x:.5f}' for x in vecs[i])}]\n" for i in range(s_off, min(s_off + batch, n_rows))]
-            copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
+        if use_streaming:
+            for s_off, vc, cc in iter_vector_chunks(centers, n_rows, dims, chunk_size=batch, n_cats=10, seed=42):
+                lines = [
+                    f"{s_off+j+1}\t{cc[j]}\t[" + ",".join(f"{x:.5f}" for x in vc[j]) + "]\n"
+                    for j in range(len(vc))
+                ]
+                copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
+        else:
+            for s_off in range(0, n_rows, batch):
+                lines = [f"{i+1}\t{cats[i]}\t[{','.join(f'{x:.5f}' for x in vecs[i])}]\n" for i in range(s_off, min(s_off + batch, n_rows))]
+                copy_text(c, f"COPY {pg_tbl} FROM STDIN", "".join(lines).encode())
         pg_load_s = time.perf_counter() - t0
-        t1 = time.perf_counter()
-        c.query(f"CREATE INDEX {pg_tbl}_hnsw ON {pg_tbl} USING hnsw (emb {pg_opclass}) WITH (m = {m}, ef_construction = {ef_c})")
-        c.query(f"CREATE INDEX {pg_tbl}_cat ON {pg_tbl} (cat)")
-        c.query(f"VACUUM ANALYZE {pg_tbl}")
-        pg_build_s = time.perf_counter() - t1
-        _, _, sz_rows = c.query(f"SELECT pg_total_relation_size('{pg_tbl}'::regclass)")
-        pg_disk_mib = int(sz_rows[0][0]) / (1024 * 1024)
+        if use_streaming:
+            c.query("SET enable_indexscan = off")
+            c.query("SET enable_bitmapscan = off")
+            truth_unf = [{row_id for _, row_id in pg_exact_topk_scored(c, pg_tbl, pg_op, q, k=10, filter_cat=None)} for q in queries]
+            truth_flt = [{row_id for _, row_id in pg_exact_topk_scored(c, pg_tbl, pg_op, q, k=10, filter_cat="c0")} for q in queries]
+            c.query("RESET enable_indexscan")
+            c.query("RESET enable_bitmapscan")
+        pg_build_s = 0.0
+        pg_disk_mib = 0.0
+        pg_unf = None
+        pg_flt = None
+        if not skip_pg_hnsw:
+            t1 = time.perf_counter()
+            c.query(f"CREATE INDEX {pg_tbl}_hnsw ON {pg_tbl} USING hnsw (emb {pg_opclass}) WITH (m = {m}, ef_construction = {ef_c})")
+            c.query(f"CREATE INDEX {pg_tbl}_cat ON {pg_tbl} (cat)")
+            c.query(f"VACUUM ANALYZE {pg_tbl}")
+            pg_build_s = time.perf_counter() - t1
+            _, _, sz_rows = c.query(f"SELECT pg_total_relation_size('{pg_tbl}'::regclass)")
+            pg_disk_mib = int(sz_rows[0][0]) / (1024 * 1024)
 
-        pg_sql_unf = [f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} ORDER BY d LIMIT 10" for q in queries]
-        pg_sql_flt = [f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
-        pg_unf = run_queries_1c(c, pg_sql_unf, truth_unf, (f"SET hnsw.ef_search = {ef_s}",))
-        pg_unf.update(run_queries_4c(dsn, pg_sql_unf, (f"SET hnsw.ef_search = {ef_s}",)))
-        pg_flt = run_queries_1c(c, pg_sql_flt, truth_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order"))
-        pg_flt.update(run_queries_4c(dsn, pg_sql_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order")))
-        print(
-            f"  pgvector HNSW           | build={pg_build_s:.2f}s disk={pg_disk_mib:.1f} MiB | "
-            f"UNF p50={pg_unf['p50_ms']}ms ({pg_unf['qps_4c']} 4c, rec={pg_unf['recall_avg']}) | "
-            f"FLT10% p50={pg_flt['p50_ms']}ms ({pg_flt['qps_4c']} 4c, rec={pg_flt['recall_avg']})",
-            flush=True,
-        )
+            pg_sql_unf = [f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} ORDER BY d LIMIT 10" for q in queries]
+            pg_sql_flt = [f"SELECT id, emb {pg_op} '[{','.join(f'{x:.5f}' for x in q)}]'::vector AS d FROM {pg_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
+            pg_unf = run_queries_1c(c, pg_sql_unf, truth_unf, (f"SET hnsw.ef_search = {ef_s}",))
+            pg_unf.update(run_queries_4c(dsn, pg_sql_unf, (f"SET hnsw.ef_search = {ef_s}",)))
+            pg_flt = run_queries_1c(c, pg_sql_flt, truth_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order"))
+            pg_flt.update(run_queries_4c(dsn, pg_sql_flt, (f"SET hnsw.ef_search = {ef_s}", "SET hnsw.iterative_scan = relaxed_order")))
+            print(
+                f"  pgvector HNSW           | build={pg_build_s:.2f}s disk={pg_disk_mib:.1f} MiB | "
+                f"UNF p50={pg_unf['p50_ms']}ms ({pg_unf['qps_4c']} 4c, rec={pg_unf['recall_avg']}) | "
+                f"FLT10% p50={pg_flt['p50_ms']}ms ({pg_flt['qps_4c']} 4c, rec={pg_flt['recall_avg']})",
+                flush=True,
+            )
 
         codec_results = {}
         for codec in codecs:
@@ -654,17 +679,26 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
             tdb_store = f"cs_{codec[:10]}_{n_rows}_{dims}_{secrets.token_hex(3)}"
             c.query(f"DROP FOREIGN TABLE IF EXISTS {tdb_tbl}")
             rep_opt = f", vector_representation '{eff_rep}'" if eff_rep else ""
+            rerank_opt = f", vector_rerank_candidates '{rerank}'" if rerank > 0 else ""
             c.query(
                 f"CREATE FOREIGN TABLE {tdb_tbl} (id bigint NOT NULL, cat text NOT NULL, emb float4[] NOT NULL) "
                 f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'vector', pk 'id', indexes 'cat', "
                 f"vector_col 'emb', vector_dim '{dims}', metric '{tdb_metric}', "
                 f"vector_m '{m}', vector_ef_construction '{ef_c}', "
-                f"vector_quant '{codec}', vector_rerank_candidates '{max(rerank, 128) if codec in ('rabitq_1bit', 'rabitq_1bit_fastscan', 'brq_1bit') else rerank}'{rep_opt})"
+                f"vector_quant '{codec}'{rerank_opt}{rep_opt})"
             )
             t0 = time.perf_counter()
-            for s_off in range(0, n_rows, batch):
-                lines = [f"{i+1}\t{cats[i]}\t{{{','.join(f'{x:.5f}' for x in vecs[i])}}}\n" for i in range(s_off, min(s_off + batch, n_rows))]
-                copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
+            if use_streaming:
+                for s_off, vc, cc in iter_vector_chunks(centers, n_rows, dims, chunk_size=batch, n_cats=10, seed=42):
+                    lines = [
+                        f"{s_off+j+1}\t{cc[j]}\t{{" + ",".join(f"{x:.5f}" for x in vc[j]) + "}\n"
+                        for j in range(len(vc))
+                    ]
+                    copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
+            else:
+                for s_off in range(0, n_rows, batch):
+                    lines = [f"{i+1}\t{cats[i]}\t{{{','.join(f'{x:.5f}' for x in vecs[i])}}}\n" for i in range(s_off, min(s_off + batch, n_rows))]
+                    copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
             tdb_load_s = time.perf_counter() - t0
             t1 = time.perf_counter()
             c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
@@ -676,9 +710,9 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
             tdb_sql_flt = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
 
             modes = {}
-            eff_codec_rerank = max(rerank, 128) if codec in ("rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit") else rerank
+            eff_codec_rerank = effective_rerank_candidates(rerank, codec, dims, top_k=10)
             for mode_name, setup in [
-                ("rerank", ("SET treedb_ipc.vector_query_mode = 'quantized_rerank'", f"SET treedb_ipc.vector_quant_index = '{codec}'", f"SET treedb_ipc.vector_rerank_candidates = {eff_codec_rerank}")),
+                ("rerank", ("SET treedb_ipc.vector_query_mode = 'quantized_rerank'", f"SET treedb_ipc.vector_quant_index = '{codec}'", f"SET treedb_ipc.vector_rerank_candidates = {rerank if rerank > 0 else 0}")),
                 ("q_only", ("SET treedb_ipc.vector_query_mode = 'quantized_only'", f"SET treedb_ipc.vector_quant_index = '{codec}'")),
             ]:
                 u = run_queries_1c(c, tdb_sql_unf, truth_unf, setup)
@@ -852,7 +886,7 @@ def main():
                     args.dsn, Path(args.tdb_dir), n_rows, dims, n_q,
                     args.m, args.ef_construction, args.ef_search, args.rerank,
                     codecs=sweep_codecs, metric=metric, vector_rep=args.vector_representation,
-                    reset_tdb_cmd=args.reset_tdb_cmd,
+                    reset_tdb_cmd=args.reset_tdb_cmd, skip_pg_hnsw=args.skip_pg_hnsw,
                 ))
     elif args.hybrid_bench:
         hr, hd = args.hybrid_bench.strip().lower().split("x")
