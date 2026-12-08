@@ -66,7 +66,7 @@ func parseCheckExprCached(exprSQL string) (Expr, error) {
 
 // validateCheckExprAST validates that a CHECK expression contains no parameters,
 // subqueries, aggregates, or window functions, and that every column reference
-// resolves to a declared column of tableName (or _id).
+// resolves to a declared column of tableName.
 func validateCheckExprAST(tableName string, colByName map[string]int, e Expr) error {
 	if e == nil {
 		return fmt.Errorf("%w: CHECK constraint expression cannot be empty", ErrSyntax)
@@ -79,9 +79,6 @@ func validateCheckExprAST(tableName string, colByName map[string]int, e Expr) er
 	case *IdentExpr:
 		if len(n.Parts) == 1 {
 			col := n.Parts[0]
-			if col == "_id" {
-				return nil
-			}
 			if _, ok := colByName[col]; !ok {
 				return fmt.Errorf("treedb/sql: CHECK constraint on table %q references unknown column %q", tableName, col)
 			}
@@ -89,9 +86,6 @@ func validateCheckExprAST(tableName string, colByName map[string]int, e Expr) er
 		}
 		if len(n.Parts) == 2 && n.Parts[0] == tableName {
 			col := n.Parts[1]
-			if col == "_id" {
-				return nil
-			}
 			if _, ok := colByName[col]; !ok {
 				return fmt.Errorf("treedb/sql: CHECK constraint on table %q references unknown column %q", tableName, col)
 			}
@@ -774,6 +768,43 @@ func listReferencingFKsInTx(mgr *collections.CollectionManager, tx *collections.
 	return out, nil
 }
 
+// checkNoIncomingForeignKeysInTx rejects DROP TABLE / TRUNCATE TABLE when any
+// other live table declares a FOREIGN KEY referencing targetTable.
+// Self-referencing foreign keys (childTable == targetTable) are ignored.
+func checkNoIncomingForeignKeysInTx(mgr *collections.CollectionManager, tx *collections.Transaction, targetTable, op string) error {
+	refs, err := listReferencingFKsInTx(mgr, tx, targetTable)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if ref.childTable == targetTable {
+			continue
+		}
+		return fmt.Errorf("%w %q: cannot %s table %q because table %q references it", ErrForeignKeyViolation, ref.fk.Name, op, targetTable, ref.childTable)
+	}
+	return nil
+}
+
+// checkColumnNotReferencedByIncomingFKInTx rejects dropping colName from
+// targetTable when another live table declares a FOREIGN KEY referencing it.
+func checkColumnNotReferencedByIncomingFKInTx(mgr *collections.CollectionManager, tx *collections.Transaction, targetTable, colName string) error {
+	refs, err := listReferencingFKsInTx(mgr, tx, targetTable)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if ref.childTable == targetTable {
+			continue
+		}
+		for _, rc := range ref.fk.RefColumns {
+			if rc == colName {
+				return fmt.Errorf("%w %q: cannot drop column %q of table %q because table %q references it", ErrForeignKeyViolation, ref.fk.Name, colName, targetTable, ref.childTable)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *sqlConn) isFKDeferred(fk collections.RowForeignKeyConstraint) bool {
 	if !fk.Deferrable || c.inAutocommitConstraintTx {
 		return false
@@ -1119,6 +1150,11 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
+			if vtbl := visited[ref.childTable]; vtbl != nil {
+				if _, seen := vtbl[string(rec.ID)]; seen {
+					return true, nil
+				}
+			}
 			stagedRaw, hasStaged := lookupStagedTemplateJSON(c.stagedTemplateJSON, ref.childTable, rec.ID)
 			tuple, err := extractSchemaTupleFromTxDoc(childCol, childFmt, rec.Document, stagedRaw, hasStaged, rec.ID, childSchema)
 			if err != nil {
@@ -1157,8 +1193,15 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 		case "RESTRICT":
 			return fmt.Errorf("%w %q on table %q: key is still referenced from table %q", ErrForeignKeyViolation, ref.fk.Name, parentTable, ref.childTable)
 		case "CASCADE":
+			if visited[ref.childTable] == nil {
+				visited[ref.childTable] = make(map[string]struct{}, len(matches))
+			}
 			var childChanges []parentRowChange
 			for _, m := range matches {
+				if _, seen := visited[ref.childTable][string(m.id)]; seen {
+					continue
+				}
+				visited[ref.childTable][string(m.id)] = struct{}{}
 				newTuple := slices.Clone(m.tuple)
 				for idx, colName := range ref.fk.Columns {
 					for ci, sc := range childSchema.Columns {
@@ -1191,8 +1234,15 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 				}
 			}
 		case "SET NULL":
+			if visited[ref.childTable] == nil {
+				visited[ref.childTable] = make(map[string]struct{}, len(matches))
+			}
 			var childChanges []parentRowChange
 			for _, m := range matches {
+				if _, seen := visited[ref.childTable][string(m.id)]; seen {
+					continue
+				}
+				visited[ref.childTable][string(m.id)] = struct{}{}
 				newTuple := slices.Clone(m.tuple)
 				for _, colName := range ref.fk.Columns {
 					for ci, sc := range childSchema.Columns {
@@ -1304,28 +1354,30 @@ func (c *sqlConn) execSetConstraints(ctx context.Context, stmt *SetConstraintsSt
 		return driver.RowsAffected(0), nil
 	}
 	if stmt.All {
-		v := stmt.Deferred
-		c.txConstraintAllDeferred = &v
-		c.txConstraintMode = nil
 		if !stmt.Deferred {
 			if err := c.validateDeferredFKChecksInTx(ctx, c.activeTx, nil); err != nil {
 				return nil, err
 			}
 		}
+		v := stmt.Deferred
+		c.txConstraintAllDeferred = &v
+		c.txConstraintMode = nil
 		return driver.RowsAffected(0), nil
-	}
-	if c.txConstraintMode == nil {
-		c.txConstraintMode = make(map[string]bool, len(stmt.Names))
 	}
 	filterNames := make(map[string]bool, len(stmt.Names))
 	for _, name := range stmt.Names {
-		c.txConstraintMode[name] = stmt.Deferred
 		filterNames[name] = true
 	}
 	if !stmt.Deferred {
 		if err := c.validateDeferredFKChecksInTx(ctx, c.activeTx, filterNames); err != nil {
 			return nil, err
 		}
+	}
+	if c.txConstraintMode == nil {
+		c.txConstraintMode = make(map[string]bool, len(stmt.Names))
+	}
+	for _, name := range stmt.Names {
+		c.txConstraintMode[name] = stmt.Deferred
 	}
 	return driver.RowsAffected(0), nil
 }

@@ -310,6 +310,9 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 		}
 		return nil, fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Name)
 	}
+	if err := checkNoIncomingForeignKeysInTx(c.connector.mgr, c.activeTx, stmt.Name, "drop"); err != nil {
+		return nil, err
+	}
 	if err := c.activeTx.StageDropCollection(stmt.Name); err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
 			return driver.RowsAffected(0), nil
@@ -751,6 +754,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if colPlan.def.PrimaryKey || colPlan.def.Name == "_id" {
 				return nil, fmt.Errorf("%w: cannot drop primary key column %q", ErrUnsupportedSQL, colPlan.def.Name)
 			}
+			if err := checkColumnNotReferencedByIncomingFKInTx(c.connector.mgr, c.activeTx, stmt.Table, colPlan.def.Name); err != nil {
+				return nil, err
+			}
 			if tix := alterTextIndexOnColumn(meta, colPlan.def.Name); tix != "" {
 				return nil, fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, colPlan.def.Name, tix)
 			}
@@ -824,8 +830,23 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 	}
 
 	newCols := make([]collections.RowColumnDef, len(plan))
+	newColByName := make(map[string]int, len(plan))
+	hasRetyped := false
 	for i, p := range plan {
 		newCols[i] = p.def
+		newColByName[p.def.Name] = i
+		if p.retyped {
+			hasRetyped = true
+		}
+	}
+	for _, cc := range newChecks {
+		expr, err := parseCheckExprCached(cc.Expr)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateCheckExprAST(stmt.Table, newColByName, expr); err != nil {
+			return nil, err
+		}
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -881,8 +902,12 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		newRows[rIdx] = out
 	}
 
-	if len(addedChecks) > 0 {
-		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: addedChecks}
+	checksToValidate := addedChecks
+	if hasRetyped {
+		checksToValidate = newChecks
+	}
+	if len(checksToValidate) > 0 {
+		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: checksToValidate}
 		for _, rv := range newRows {
 			if err := validateCheckConstraintsOnRowValues(stmt.Table, checkSchema, rv); err != nil {
 				return nil, err
@@ -890,11 +915,50 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 		}
 	}
 	if len(addedFKs) > 0 {
-		fkSchema := &collections.RowSchema{Columns: newCols, ForeignKeys: addedFKs}
-		for _, rv := range newRows {
-			tuple := rowValuesToQueryTuple(fkSchema, rv)
-			if err := c.validateChildFKsOnTupleInTx(ctx, c.activeTx, stmt.Table, fkSchema, tuple); err != nil {
-				return nil, err
+		// Validate existing rows immediately (even for DEFERRABLE INITIALLY DEFERRED FKs).
+		// For self-referencing FKs, validate against newRows directly so column rewrites
+		// in the same ALTER TABLE statement are reflected.
+		var selfTuples [][]query.Value
+		for _, fk := range addedFKs {
+			if fk.RefTable == stmt.Table {
+				if selfTuples == nil {
+					selfTuples = make([][]query.Value, len(newRows))
+					for i, rv := range newRows {
+						selfTuples[i] = rowValuesToQueryTuple(newSchema, rv)
+					}
+				}
+				for _, tuple := range selfTuples {
+					vals, hasNull := extractColsFromTuple(newSchema, tuple, fk.Columns)
+					if hasNull {
+						continue
+					}
+					matched := false
+					for _, rt := range selfTuples {
+						rVals, rNull := extractColsFromTuple(newSchema, rt, fk.RefColumns)
+						if !rNull && tuplesMatchOnCols(rVals, vals) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						return nil, fmt.Errorf("%w %q on table %q: key is not present in table %q", ErrForeignKeyViolation, fk.Name, stmt.Table, fk.RefTable)
+					}
+				}
+				continue
+			}
+			for _, rv := range newRows {
+				tuple := rowValuesToQueryTuple(newSchema, rv)
+				vals, hasNull := extractColsFromTuple(newSchema, tuple, fk.Columns)
+				if hasNull {
+					continue
+				}
+				exists, err := txParentRowExists(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, fk.RefTable, fk.RefColumns, vals)
+				if err != nil {
+					return nil, err
+				}
+				if !exists {
+					return nil, fmt.Errorf("%w %q on table %q: key is not present in table %q", ErrForeignKeyViolation, fk.Name, stmt.Table, fk.RefTable)
+				}
 			}
 		}
 	}

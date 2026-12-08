@@ -3350,6 +3350,9 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 		return err
 	}
 	defer unlock()
+	if err := checkNoIncomingForeignKeysInTx(mgr, nil, stmt.Name, "drop"); err != nil {
+		return err
+	}
 	dropped, err := mgr.DropCollection(stmt.Name)
 	if err != nil {
 		return err
@@ -3908,6 +3911,9 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 	defer unlock()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
+		return err
+	}
+	if err := checkNoIncomingForeignKeysInTx(mgr, nil, stmt.Table, "truncate"); err != nil {
 		return err
 	}
 	const chunkSize = 1024
@@ -4874,6 +4880,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.PrimaryKey || c.def.Name == "_id" {
 				return fmt.Errorf("%w: cannot drop primary key column %q", ErrUnsupportedSQL, c.def.Name)
 			}
+			if err := checkColumnNotReferencedByIncomingFKInTx(mgr, nil, stmt.Table, c.def.Name); err != nil {
+				return err
+			}
 			if tix := alterTextIndexOnColumn(meta, c.def.Name); tix != "" {
 				return fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix)
 			}
@@ -4951,8 +4960,23 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 
 	newCols := make([]collections.RowColumnDef, len(plan))
+	newColByName := make(map[string]int, len(plan))
+	hasRetyped := false
 	for i, c := range plan {
 		newCols[i] = c.def
+		newColByName[c.def.Name] = i
+		if c.retyped {
+			hasRetyped = true
+		}
+	}
+	for _, cc := range newChecks {
+		expr, err := parseCheckExprCached(cc.Expr)
+		if err != nil {
+			return err
+		}
+		if err := validateCheckExprAST(stmt.Table, newColByName, expr); err != nil {
+			return err
+		}
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -4995,8 +5019,12 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		newRows[r] = out
 	}
 
-	if len(addedChecks) > 0 {
-		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: addedChecks}
+	checksToValidate := addedChecks
+	if hasRetyped {
+		checksToValidate = newChecks
+	}
+	if len(checksToValidate) > 0 {
+		checkSchema := &collections.RowSchema{Columns: newCols, CheckConstraints: checksToValidate}
 		for _, rv := range newRows {
 			if err := validateCheckConstraintsOnRowValues(stmt.Table, checkSchema, rv); err != nil {
 				return err
