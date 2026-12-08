@@ -636,12 +636,12 @@ type qrdColumnInfo struct {
 }
 
 type qrdCollectionSchema struct {
-	byPath          map[string]qrdColumnInfo
-	aggregates      []collections.ColumnAggregateMetadata
-	hasMutations    bool
-	totalParts      int
-	hasColumnStore  bool
-	hasTypedStorage bool
+	byPath            map[string]qrdColumnInfo
+	aggregates        []collections.ColumnAggregateMetadata
+	hasMutations      bool
+	totalParts        int
+	hasColumnShredded bool
+	hasTypedStorage   bool
 }
 
 func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionSchema, bool) {
@@ -671,7 +671,7 @@ func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionS
 	}
 
 	if cs := meta.Options.ColumnStore; cs != nil && cs.Enabled {
-		schema.hasColumnStore = true
+		schema.hasColumnShredded = true
 		schema.hasTypedStorage = true
 		schema.hasMutations = cs.PhysicalMutationParts > 0
 		for _, c := range cs.Columns {
