@@ -2701,23 +2701,43 @@ func (db *DB) Print() error {
 // before a WAL-free root is captured. Command-WAL managers close their staged
 // command prefix before the checkpoint seals roots and cleanup metadata.
 func (db *DB) Checkpoint() (err error) {
+	return db.checkpointContext(context.Background())
+}
+
+func (db *DB) checkpointContext(ctx context.Context) (err error) {
 	start := time.Now()
 	defer func() {
 		db.observePublicCheckpoint(start, err)
 	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := db.beginPublicOperation(); err != nil {
 		return err
 	}
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
-		return db.checkpointCachedForPublicCommandWAL()
+		return db.checkpointCachedForPublicCommandWALContext(ctx)
 	}
 	return db.backend.CheckpointAndConvergeCommandWAL()
 }
 
 func (db *DB) checkpointCachedForPublicCommandWAL() error {
+	return db.checkpointCachedForPublicCommandWALContext(context.Background())
+}
+
+func (db *DB) checkpointCachedForPublicCommandWALContext(ctx context.Context) error {
 	if db == nil || db.cached == nil {
 		return ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if db.commandWALCached && db.backend != nil {
 		if err := db.cached.CheckpointDeferringCommandWALCleanup(); err != nil {
@@ -2733,7 +2753,7 @@ func (db *DB) checkpointCachedForPublicCommandWAL() error {
 			return err
 		}
 	} else {
-		if err := db.cached.Checkpoint(); err != nil {
+		if err := db.cached.CheckpointContext(ctx); err != nil {
 			return err
 		}
 	}
@@ -2907,7 +2927,12 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
 	}
 
 	if (rewrote || hasUnref) && !tdb.bgVac.deferredVectorBuildClosed.Load() {
-		tdb.cached.PruneRetainedValueLogsForMaintenance()
+		if err := tdb.cached.PruneRetainedValueLogsForMaintenanceContext(ctx); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil
+			}
+			return err
+		}
 		ran, gcErr := tdb.cached.RunBackendMaintenanceIfCOWIdle(func() error {
 			_, err := tdb.backend.ValueLogGC(ctx, db.ValueLogGCOptions{DryRun: false})
 			return err

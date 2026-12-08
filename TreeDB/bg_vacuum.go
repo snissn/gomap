@@ -775,8 +775,12 @@ func (w *bgIndexVacuumWorker) runOnceContext(ctx context.Context, db *DB) {
 	if db == nil || db.backend == nil {
 		return
 	}
-
-	w.runMu.Lock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := lockFullScanMaintenanceContext(ctx, &w.runMu); err != nil {
+		return
+	}
 	defer w.runMu.Unlock()
 	_ = w.runOnceContextLocked(ctx, db, false)
 }

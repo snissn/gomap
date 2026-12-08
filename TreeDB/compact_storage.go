@@ -104,7 +104,7 @@ func (db *DB) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions
 	if db.backend == nil {
 		return out, ErrClosed
 	}
-	if err := db.applyCachedCompactStorageOptions(&opts, false); err != nil {
+	if err := db.applyCachedCompactStorageOptions(ctx, &opts, false); err != nil {
 		return out, err
 	}
 	return db.backend.CompactStoragePlan(ctx, treedbdb.CompactStorageOptions(opts))
@@ -148,7 +148,7 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	success := false
 	defer func() { finishMaintenance(success) }()
 
-	if err := db.applyCachedCompactStorageOptions(&opts, true); err != nil {
+	if err := db.applyCachedCompactStorageOptions(ctx, &opts, true); err != nil {
 		return out, err
 	}
 	finishValueLogFence := func() {}
@@ -158,7 +158,10 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 		if err != nil {
 			return out, err
 		}
-		db.cached.PruneRetainedValueLogsForMaintenance()
+		if err := db.cached.PruneRetainedValueLogsForMaintenanceContext(ctx); err != nil {
+			finishValueLogFence()
+			return out, err
+		}
 		if err := db.backend.RefreshValueLogSet(); err != nil {
 			finishValueLogFence()
 			return out, err
@@ -214,12 +217,12 @@ func (db *DB) CompactStorageLeafPageLogOwnerClassification(lifecycle CompactStor
 	return db.backend.CompactStorageLeafPageLogOwnerClassification(lifecycle)
 }
 
-func (db *DB) applyCachedCompactStorageOptions(opts *CompactStorageOptions, checkpoint bool) error {
+func (db *DB) applyCachedCompactStorageOptions(ctx context.Context, opts *CompactStorageOptions, checkpoint bool) error {
 	if db == nil || db.cached == nil || opts == nil {
 		return nil
 	}
 	if checkpoint {
-		if err := db.Checkpoint(); err != nil {
+		if err := db.checkpointContext(ctx); err != nil {
 			return err
 		}
 	}
