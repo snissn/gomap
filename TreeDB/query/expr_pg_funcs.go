@@ -75,6 +75,14 @@ func (ce *CompiledExpr) evalPGWave3Func(tuple []Value, meta RowMeta, arena *Byte
 		return ce.evalQuoteLiteral(tuple, meta, arena, semantics, true)
 	case fnQuoteIdent:
 		return ce.evalQuoteIdent(tuple, meta, arena, semantics)
+	case fnDateBin:
+		return ce.evalDateBin(tuple, meta, arena, semantics)
+	case fnPgSizeBytes:
+		return ce.evalPgSizeBytes(tuple, meta, arena, semantics)
+	case fnArrayFill:
+		return ce.evalArrayFill(tuple, meta, arena, semantics)
+	case fnRegexpSubstr:
+		return ce.evalRegexpSubstr(tuple, meta, arena, semantics)
 	default:
 		return NullValue(), nil
 	}

@@ -1416,6 +1416,11 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	if !ok {
 		return nil, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
+	if expanded, expErr := expandUserFunctionsInStmt(ec.ctx, ec.mgr, viewSel); expErr != nil {
+		return nil, expErr
+	} else if expSel, ok := expanded.(*SelectStmt); ok {
+		viewSel = expSel
+	}
 	// Evaluate persisted view in an isolated CTE namespace so caller CTEs cannot
 	// shadow tables referenced by the view definition, while retaining shared
 	// memory accounting and cycle detection.
