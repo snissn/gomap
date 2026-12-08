@@ -934,9 +934,15 @@ func TestQueryReadyEncodedFusedParallelGroupedInt64Parity(t *testing.T) {
 				t.Fatalf("kind=%s attempt=%d groups=%+v want %+v", request.Kind, attempt, got.Groups, want.Groups)
 			}
 			wantFused := runtime.GOMAXPROCS(0) > 1
+			dynamicPruned := parallel.usesDynamicTopKMinMaxPushdown()
+			rowsOK := got.Stats.RowsScanned == want.Stats.RowsScanned && got.Stats.RowsMatched == want.Stats.RowsMatched && got.Stats.DecodedBytes == want.Stats.DecodedBytes
+			if dynamicPruned {
+				rowsOK = got.Stats.RowsScanned > 0 && got.Stats.RowsScanned <= want.Stats.RowsScanned &&
+					got.Stats.RowsMatched <= want.Stats.RowsMatched &&
+					got.Stats.DecodedBytes <= want.Stats.DecodedBytes
+			}
 			if (got.Stats.FusedPredicateReductionExecutions == 1) != wantFused || (wantFused && got.Stats.FusedPredicateReductionWorkers <= 1) ||
-				got.Stats.RowsScanned != want.Stats.RowsScanned || got.Stats.RowsMatched != want.Stats.RowsMatched ||
-				got.Stats.DecodedBytes != want.Stats.DecodedBytes ||
+				!rowsOK ||
 				got.Stats.EncodedBaseDeltaExecutions != want.Stats.EncodedBaseDeltaExecutions ||
 				got.Stats.ScratchBytes <= 0 ||
 				got.Stats.DocumentMaterializations != 0 || got.Stats.LegacyScanFallbacks != 0 || got.Stats.PrecomputedAnswers != 0 {
@@ -1075,7 +1081,7 @@ func TestQueryReadyDirectParallelEdgeCasesAndAtomicFallbackParity(t *testing.T) 
 			if !slices.Equal(firstGroups, second.Groups) {
 				t.Fatalf("repeat run mismatch: first=%+v second=%+v", firstGroups, second.Groups)
 			}
-			if first.Stats.CodeTranslations != second.Stats.CodeTranslations || first.Stats.RowsMatched != second.Stats.RowsMatched {
+			if !op.usesDynamicTopKMinMaxPushdown() && (first.Stats.CodeTranslations != second.Stats.CodeTranslations || first.Stats.RowsMatched != second.Stats.RowsMatched) {
 				t.Fatalf("repeat stats mismatch: first=%+v second=%+v", first.Stats, second.Stats)
 			}
 			// Compare against sequential direct path by disabling parallel route via GOMAXPROCS(1).
@@ -1093,7 +1099,7 @@ func TestQueryReadyDirectParallelEdgeCasesAndAtomicFallbackParity(t *testing.T) 
 			if !slices.Equal(firstGroups, seqRes.Groups) {
 				t.Fatalf("parallel vs sequential mismatch:\nparallel=%+v\nsequential=%+v", firstGroups, seqRes.Groups)
 			}
-			if first.Stats.RowsMatched != seqRes.Stats.RowsMatched || first.Stats.CodeTranslations != seqRes.Stats.CodeTranslations {
+			if !op.usesDynamicTopKMinMaxPushdown() && (first.Stats.RowsMatched != seqRes.Stats.RowsMatched || first.Stats.CodeTranslations != seqRes.Stats.CodeTranslations) {
 				t.Fatalf("parallel vs sequential stats mismatch: par=(matched=%d tr=%d) seq=(matched=%d tr=%d)",
 					first.Stats.RowsMatched, first.Stats.CodeTranslations, seqRes.Stats.RowsMatched, seqRes.Stats.CodeTranslations)
 			}
@@ -1161,7 +1167,7 @@ func TestQueryReadyEncodedDirectParallelHighCardinalityMatchesSequential(t *test
 			if !slices.Equal(firstGroups, second.Groups) {
 				t.Fatalf("repeat run mismatch: first=%+v second=%+v", firstGroups, second.Groups)
 			}
-			if first.Stats.GroupsConsidered != second.Stats.GroupsConsidered || first.Stats.RowsMatched != second.Stats.RowsMatched || first.Stats.CodeTranslations != second.Stats.CodeTranslations {
+			if !op.usesDynamicTopKMinMaxPushdown() && (first.Stats.GroupsConsidered != second.Stats.GroupsConsidered || first.Stats.RowsMatched != second.Stats.RowsMatched || first.Stats.CodeTranslations != second.Stats.CodeTranslations) {
 				t.Fatalf("repeat stats mismatch: first=%+v second=%+v", first.Stats, second.Stats)
 			}
 			prev := runtime.GOMAXPROCS(1)
@@ -1178,7 +1184,7 @@ func TestQueryReadyEncodedDirectParallelHighCardinalityMatchesSequential(t *test
 			if !slices.Equal(firstGroups, seqRes.Groups) {
 				t.Fatalf("parallel vs sequential mismatch:\nparallel=%+v\nsequential=%+v", firstGroups, seqRes.Groups)
 			}
-			if first.Stats.GroupsConsidered != seqRes.Stats.GroupsConsidered || first.Stats.RowsMatched != seqRes.Stats.RowsMatched || first.Stats.CodeTranslations != seqRes.Stats.CodeTranslations {
+			if !op.usesDynamicTopKMinMaxPushdown() && (first.Stats.GroupsConsidered != seqRes.Stats.GroupsConsidered || first.Stats.RowsMatched != seqRes.Stats.RowsMatched || first.Stats.CodeTranslations != seqRes.Stats.CodeTranslations) {
 				t.Fatalf("parallel vs sequential stats mismatch: par=(considered=%d matched=%d tr=%d) seq=(considered=%d matched=%d tr=%d)",
 					first.Stats.GroupsConsidered, first.Stats.RowsMatched, first.Stats.CodeTranslations,
 					seqRes.Stats.GroupsConsidered, seqRes.Stats.RowsMatched, seqRes.Stats.CodeTranslations)

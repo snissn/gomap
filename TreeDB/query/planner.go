@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -47,7 +48,9 @@ type CompiledPlan struct {
 
 	// Route-specific lowered requests.
 	columnReq                 *collections.ColumnPhysicalQueryRequest
-	columnAggMap              []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
+	columnKeyKinds            []int // per GroupBy key: 0=Key(string), 1=Hour(int64)
+	columnAggMap              []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64, 3=zero for span min slot)
+	columnNullableGroup       bool  // true if any group/distinct key column is Nullable:true
 	columnarFields            []string
 	coveringReq               *collections.CoveringIndexQueryRequest
 	coveringPlan              *coveringLoweringInfo
@@ -1286,25 +1289,14 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		}
 	}
 
-	// Must have exactly 1 group key referencing a dictionary-encoded string column.
-	if len(plan.GroupBy.Keys) != 1 || plan.GroupBy.Keys[0].Expr == nil || plan.GroupBy.Keys[0].Expr.Kind != ExprFieldRef ||
-		isMetadataField(plan.GroupBy.Keys[0].Expr.Path) {
-		return false
-	}
-	gkField, ok := fieldByPath[plan.GroupBy.Keys[0].Expr.Path]
-	if !ok || !gkField.Dictionary || gkField.ValueType != "string" || gkField.Nullable {
-		return false
-	}
-	groupColName := gkField.Name
-	if groupColName == "" {
-		groupColName = gkField.Path
-	}
-
-	// Check predicates: nil, or AND of string equality / IN on declared dictionary string columns.
+	// Check predicates: nil, or AND of string equality / IN on declared dictionary string columns
+	// (plus optional `groupCol != ''` which maps to SkipEmptyGroupKey).
 	var colPreds []collections.ColumnPhysicalQueryPredicate
 	var pushed []string
+	predCols := make(map[string]struct{})
+	skipEmptyCols := make(map[string]struct{})
 	if plan.Filter != nil {
-		constraints, residual := extractConjunctiveConstraints(plan.Filter, cp.opts.Params)
+		constraints, residual := extractColumnSidecarConstraints(plan.Filter, cp.opts.Params)
 		if residual {
 			return false
 		}
@@ -1318,10 +1310,16 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			if colName == "" {
 				colName = f.Path
 			}
+			if !c.isIn && c.op == OpNeq && c.val.Kind == KindString && c.val.AsString() == "" {
+				skipEmptyCols[colName] = struct{}{}
+				pushed = append(pushed, fmt.Sprintf("%s != \"\"", colName))
+				continue
+			}
 			if _, dup := seenCol[colName]; dup {
 				return false
 			}
 			seenCol[colName] = struct{}{}
+			predCols[colName] = struct{}{}
 			if c.isIn {
 				if len(c.inVals) == 0 || len(c.inVals) > 64 {
 					return false
@@ -1352,128 +1350,731 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		}
 	}
 
-	// Match supported aggregate shapes.
+	allowNullableStringCol := func(f collections.TypedStorageField, colName string, coalescedEmpty bool) bool {
+		if !f.Nullable {
+			return true
+		}
+		if coalescedEmpty {
+			return true
+		}
+		if _, constrained := predCols[colName]; constrained {
+			return true
+		}
+		if _, nonEmpty := skipEmptyCols[colName]; nonEmpty {
+			return true
+		}
+		return false
+	}
+
 	req := collections.ColumnPhysicalQueryRequest{
-		GroupColumn: groupColName,
-		Predicates:  colPreds,
+		Predicates: colPreds,
 	}
 	aggs := plan.GroupBy.Aggs
-	aggMap := make([]int, len(aggs)) // 0=Count, 1=DistinctCount, 2=Int64
+	aggMap := make([]int, len(aggs)) // 0=Count, 1=DistinctCount, 2=Int64, 3=Zero(span min slot)
+	var keyKinds []int
+	nullableGroup := false
+	spanMinName := ""
+	spanMaxName := ""
 
-	switch len(aggs) {
+	switch len(plan.GroupBy.Keys) {
+	case 0:
+		// Global int64 expression sum (qexpr: SUM(second_of_day * second_of_day)).
+		if len(colPreds) != 0 || len(skipEmptyCols) != 0 || len(aggs) != 1 || aggs[0].Op != AggSum {
+			return false
+		}
+		colPath, ok := matchColumnSidecarSecondOfDaySquareExpr(aggs[0].Expr)
+		if !ok || isMetadataField(colPath) {
+			return false
+		}
+		vf, ok := fieldByPath[colPath]
+		if !ok || vf.ValueType != "int64" || vf.Nullable {
+			return false
+		}
+		valColName := vf.Name
+		if valColName == "" {
+			valColName = vf.Path
+		}
+		req.Kind = collections.ColumnPhysicalQuerySumSecondOfDaySquare
+		req.ValueColumn = valColName
+		aggMap[0] = 2
+
 	case 1:
-		a := aggs[0]
-		switch a.Op {
-		case AggCountStar:
-			req.Kind = collections.ColumnPhysicalQueryGroupCount
-			aggMap[0] = 0
-		case AggCountDistinct:
-			if a.Expr == nil || a.Expr.Kind != ExprFieldRef || isMetadataField(a.Expr.Path) {
+		gkPath, coalescedEmpty, ok := unwrapColumnSidecarStringField(plan.GroupBy.Keys[0].Expr)
+		if !ok || isMetadataField(gkPath) {
+			return false
+		}
+		gkField, ok := fieldByPath[gkPath]
+		if !ok || !gkField.Dictionary || gkField.ValueType != "string" {
+			return false
+		}
+		groupColName := gkField.Name
+		if groupColName == "" {
+			groupColName = gkField.Path
+		}
+		if !allowNullableStringCol(gkField, groupColName, coalescedEmpty) {
+			return false
+		}
+		if gkField.Nullable {
+			nullableGroup = true
+		}
+		// Any != '' filter must only target the group column.
+		for sc := range skipEmptyCols {
+			if sc != groupColName {
 				return false
 			}
-			df, ok := fieldByPath[a.Expr.Path]
-			if !ok || !df.Dictionary || df.ValueType != "string" || df.Nullable {
-				return false
-			}
-			req.Kind = collections.ColumnPhysicalQueryGroupCountDistinct
-			req.DistinctColumn = df.Name
-			if req.DistinctColumn == "" {
-				req.DistinctColumn = df.Path
-			}
-			if req.DistinctColumn == groupColName {
-				return false
-			}
-			aggMap[0] = 1
-		case AggMin, AggMax, AggSum:
-			if a.Expr == nil || a.Expr.Kind != ExprFieldRef || isMetadataField(a.Expr.Path) {
-				return false
-			}
-			vf, ok := fieldByPath[a.Expr.Path]
-			if !ok || vf.ValueType != "int64" || vf.Nullable {
-				return false
-			}
+			req.SkipEmptyGroupKey = true
+		}
+		req.GroupColumn = groupColName
+		keyKinds = []int{0}
+
+		switch len(aggs) {
+		case 1:
+			a := aggs[0]
 			switch a.Op {
-			case AggMin:
-				req.Kind = collections.ColumnPhysicalQueryGroupMinInt64
-			case AggMax:
-				req.Kind = collections.ColumnPhysicalQueryGroupMaxInt64
-			case AggSum:
-				req.Kind = collections.ColumnPhysicalQueryGroupSumInt64
+			case AggCountStar:
+				req.Kind = collections.ColumnPhysicalQueryGroupCount
+				aggMap[0] = 0
+			case AggCountDistinct:
+				dPath, dCoalesced, ok := unwrapColumnSidecarStringField(a.Expr)
+				if !ok || isMetadataField(dPath) {
+					return false
+				}
+				df, ok := fieldByPath[dPath]
+				if !ok || !df.Dictionary || df.ValueType != "string" {
+					return false
+				}
+				distColName := df.Name
+				if distColName == "" {
+					distColName = df.Path
+				}
+				if !allowNullableStringCol(df, distColName, dCoalesced) {
+					return false
+				}
+				if df.Nullable {
+					nullableGroup = true
+				}
+				req.Kind = collections.ColumnPhysicalQueryGroupCountDistinct
+				req.DistinctColumn = distColName
+				if req.DistinctColumn == groupColName {
+					return false
+				}
+				aggMap[0] = 1
+			case AggMin, AggMax, AggSum:
+				var vPath string
+				var ok bool
+				if a.Op == AggMin || a.Op == AggMax {
+					vPath, ok = unwrapColumnSidecarInt64Field(a.Expr)
+				} else if a.Expr != nil && a.Expr.Kind == ExprFieldRef {
+					vPath, ok = a.Expr.Path, true
+				}
+				if !ok || isMetadataField(vPath) {
+					return false
+				}
+				vf, ok := fieldByPath[vPath]
+				if !ok || vf.ValueType != "int64" || vf.Nullable {
+					return false
+				}
+				switch a.Op {
+				case AggMin:
+					req.Kind = collections.ColumnPhysicalQueryGroupMinInt64
+				case AggMax:
+					req.Kind = collections.ColumnPhysicalQueryGroupMaxInt64
+				case AggSum:
+					req.Kind = collections.ColumnPhysicalQueryGroupSumInt64
+				}
+				req.ValueColumn = vf.Name
+				if req.ValueColumn == "" {
+					req.ValueColumn = vf.Path
+				}
+				aggMap[0] = 2
+			default:
+				return false
 			}
-			req.ValueColumn = vf.Name
-			if req.ValueColumn == "" {
-				req.ValueColumn = vf.Path
+		case 2:
+			// Shape 2a: CountStar + CountDistinct in either order.
+			countIdx, distIdx := -1, -1
+			// Shape 2b: Min(col) + Max(col) span in either order.
+			minIdx, maxIdx := -1, -1
+			for i, a := range aggs {
+				switch a.Op {
+				case AggCountStar:
+					countIdx = i
+				case AggCountDistinct:
+					distIdx = i
+				case AggMin:
+					minIdx = i
+				case AggMax:
+					maxIdx = i
+				}
 			}
-			aggMap[0] = 2
+			if countIdx >= 0 && distIdx >= 0 {
+				dPath, dCoalesced, ok := unwrapColumnSidecarStringField(aggs[distIdx].Expr)
+				if !ok || isMetadataField(dPath) {
+					return false
+				}
+				df, ok := fieldByPath[dPath]
+				if !ok || !df.Dictionary || df.ValueType != "string" {
+					return false
+				}
+				distColName := df.Name
+				if distColName == "" {
+					distColName = df.Path
+				}
+				if !allowNullableStringCol(df, distColName, dCoalesced) {
+					return false
+				}
+				if df.Nullable {
+					nullableGroup = true
+				}
+				req.Kind = collections.ColumnPhysicalQueryGroupCountAndDistinct
+				req.DistinctColumn = distColName
+				if req.DistinctColumn == groupColName {
+					return false
+				}
+				aggMap[countIdx] = 0
+				aggMap[distIdx] = 1
+			} else if minIdx >= 0 && maxIdx >= 0 {
+				if len(plan.PostProject) == 0 {
+					return false
+				}
+				minPath, okMin := unwrapColumnSidecarInt64Field(aggs[minIdx].Expr)
+				maxPath, okMax := unwrapColumnSidecarInt64Field(aggs[maxIdx].Expr)
+				if !okMin || !okMax || minPath != maxPath || isMetadataField(minPath) {
+					return false
+				}
+				vf, ok := fieldByPath[minPath]
+				if !ok || vf.ValueType != "int64" || vf.Nullable {
+					return false
+				}
+				minName := cp.groupAggs[minIdx].name
+				maxName := cp.groupAggs[maxIdx].name
+				// Verify every reference to minName/maxName in Having/PostProject/OrderBy
+				// occurs exclusively inside a valid span expression (max - min or DATE_DIFF(unit, min, max)).
+				// Decline span lowering when PostProject is empty, since emitGroupedRows would expose
+				// the raw [MIN, MAX] aggregate tuple directly.
+				if len(plan.PostProject) == 0 || !exprOnlyUsesSpanPair(plan.Having, minName, maxName) {
+					return false
+				}
+				for _, pp := range plan.PostProject {
+					if !exprOnlyUsesSpanPair(pp.Expr, minName, maxName) {
+						return false
+					}
+				}
+				for _, ob := range plan.OrderBy {
+					if ob.Field == minName || ob.Field == maxName {
+						return false
+					}
+					if !exprOnlyUsesSpanPair(ob.Expr, minName, maxName) {
+						return false
+					}
+				}
+				req.Kind = collections.ColumnPhysicalQueryGroupInt64Span
+				req.ValueColumn = vf.Name
+				if req.ValueColumn == "" {
+					req.ValueColumn = vf.Path
+				}
+				aggMap[maxIdx] = 2
+				aggMap[minIdx] = 3
+				spanMinName = minName
+				spanMaxName = maxName
+			} else {
+				return false
+			}
 		default:
 			return false
 		}
+
 	case 2:
-		// Support CountStar + CountDistinct in either order.
-		var countIdx, distIdx = -1, -1
-		for i, a := range aggs {
-			if a.Op == AggCountStar {
-				countIdx = i
-			} else if a.Op == AggCountDistinct && a.Expr != nil && a.Expr.Kind == ExprFieldRef && !isMetadataField(a.Expr.Path) {
-				distIdx = i
+		// Grouped hour-of-day count (q3): one dictionary string column + one UTC hour-of-day expression on int64 column.
+		if len(aggs) != 1 || aggs[0].Op != AggCountStar {
+			return false
+		}
+		strIdx, hourIdx := -1, -1
+		var gkPath, hourPath string
+		var coalescedEmpty bool
+		for i, k := range plan.GroupBy.Keys {
+			if hp, ok := matchColumnSidecarHourExpr(k.Expr); ok && !isMetadataField(hp) {
+				if hourIdx >= 0 {
+					return false
+				}
+				hourIdx = i
+				hourPath = hp
+			} else if sp, ce, ok := unwrapColumnSidecarStringField(k.Expr); ok && !isMetadataField(sp) {
+				if strIdx >= 0 {
+					return false
+				}
+				strIdx = i
+				gkPath = sp
+				coalescedEmpty = ce
+			} else {
+				return false
 			}
 		}
-		if countIdx < 0 || distIdx < 0 {
+		if strIdx < 0 || hourIdx < 0 {
 			return false
 		}
-		df, ok := fieldByPath[aggs[distIdx].Expr.Path]
-		if !ok || !df.Dictionary || df.ValueType != "string" || df.Nullable {
+		gkField, ok := fieldByPath[gkPath]
+		if !ok || !gkField.Dictionary || gkField.ValueType != "string" {
 			return false
 		}
-		req.Kind = collections.ColumnPhysicalQueryGroupCountAndDistinct
-		req.DistinctColumn = df.Name
-		if req.DistinctColumn == "" {
-			req.DistinctColumn = df.Path
+		groupColName := gkField.Name
+		if groupColName == "" {
+			groupColName = gkField.Path
 		}
-		if req.DistinctColumn == groupColName {
+		if !allowNullableStringCol(gkField, groupColName, coalescedEmpty) {
 			return false
 		}
-		aggMap[countIdx] = 0
-		aggMap[distIdx] = 1
+		if gkField.Nullable {
+			nullableGroup = true
+		}
+		for sc := range skipEmptyCols {
+			if sc != groupColName {
+				return false
+			}
+			req.SkipEmptyGroupKey = true
+		}
+		vf, ok := fieldByPath[hourPath]
+		if !ok || vf.ValueType != "int64" || vf.Nullable {
+			return false
+		}
+		valColName := vf.Name
+		if valColName == "" {
+			valColName = vf.Path
+		}
+		req.Kind = collections.ColumnPhysicalQueryGroupHourCount
+		req.GroupColumn = groupColName
+		req.ValueColumn = valColName
+		keyKinds = make([]int, 2)
+		keyKinds[strIdx] = 0
+		keyKinds[hourIdx] = 1
+		aggMap[0] = 0
+
 	default:
 		return false
 	}
 
-	// Optional TopK pushdown for Min/Max/Sum int64 when no Having and Offset == 0.
-	if (req.Kind == collections.ColumnPhysicalQueryGroupMinInt64 || req.Kind == collections.ColumnPhysicalQueryGroupMaxInt64 || req.Kind == collections.ColumnPhysicalQueryGroupSumInt64) &&
-		plan.Having == nil && plan.Offset == 0 && plan.Limit > 0 && len(plan.OrderBy) == 1 {
+	// Optional TopK pushdown for Min/Max/Sum/Span int64 when no Having and Offset == 0.
+	if plan.Having == nil && plan.Offset == 0 && plan.Limit > 0 && len(plan.OrderBy) == 1 {
 		ob := plan.OrderBy[0]
-		aggName := cp.groupAggs[0].name
-		shadowed := false
-		if ob.Field == aggName {
-			for i, p := range cp.postProject {
-				if p.name == aggName {
-					raw := plan.PostProject[i].Expr
-					if raw == nil || raw.Kind != ExprFieldRef || raw.Path != aggName {
-						shadowed = true
+		switch req.Kind {
+		case collections.ColumnPhysicalQueryGroupMinInt64, collections.ColumnPhysicalQueryGroupMaxInt64, collections.ColumnPhysicalQueryGroupSumInt64:
+			aggName := cp.groupAggs[0].name
+			shadowed := false
+			if ob.Field == aggName {
+				for i, p := range cp.postProject {
+					if p.name == aggName {
+						raw := plan.PostProject[i].Expr
+						if raw == nil || raw.Kind != ExprFieldRef || raw.Path != aggName {
+							shadowed = true
+						}
+						break
 					}
-					break
 				}
 			}
-		}
-		if !shadowed && (ob.Field == aggName || (ob.Expr != nil && ob.Expr.Kind == ExprFieldRef && ob.Expr.Path == aggName)) {
-			req.TopK = plan.Limit
-			if ob.Desc {
-				req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Desc
-			} else {
-				req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Asc
+			if !shadowed && (ob.Field == aggName || (ob.Expr != nil && ob.Expr.Kind == ExprFieldRef && ob.Expr.Path == aggName)) {
+				req.TopK = plan.Limit
+				if ob.Desc {
+					req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Desc
+				} else {
+					req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Asc
+				}
+			}
+		case collections.ColumnPhysicalQueryGroupInt64Span:
+			if matchColumnSidecarSpanExpr(ob.Expr, spanMinName, spanMaxName) {
+				req.TopK = plan.Limit
+				if ob.Desc {
+					req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Desc
+				} else {
+					req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Asc
+				}
 			}
 		}
 	}
 
+	// Automatically attach declared AggregateMetadata when available and RLS is disabled.
+	if !cp.col.RLSEnabled() && len(layout.DerivedAccelerators) > 0 {
+		if aggMetaName := matchColumnAggregateMetadataName(meta, req); aggMetaName != "" {
+			req.AggregateMetadataName = aggMetaName
+		}
+	}
+
 	cp.columnReq = &req
+	cp.columnKeyKinds = keyKinds
 	cp.columnAggMap = aggMap
+	cp.columnNullableGroup = nullableGroup
 	if colFields, ok := cp.resolveColumnarFields(meta); ok {
 		cp.columnarFields = colFields
 	}
 	cp.explain.Route = RouteColumnSidecar
 	cp.explain.PushedPredicates = pushed
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.RunColumnAnalyticalQuery (%s)", req.Kind))
+	return true
+}
+
+func unwrapColumnSidecarStringField(e *Expr) (path string, coalescedEmpty bool, ok bool) {
+	if e == nil {
+		return "", false, false
+	}
+	switch e.Kind {
+	case ExprFieldRef:
+		return e.Path, false, true
+	case ExprFunc:
+		switch strings.ToUpper(e.FuncName) {
+		case "CAST":
+			if len(e.Args) == 2 && e.Args[1] != nil && e.Args[1].Kind == ExprLiteral &&
+				e.Args[1].Lit.Kind == KindString && strings.EqualFold(e.Args[1].Lit.AsString(), "TEXT") {
+				return unwrapColumnSidecarStringField(e.Args[0])
+			}
+		case "COALESCE":
+			if len(e.Args) == 2 && e.Args[1] != nil && e.Args[1].Kind == ExprLiteral &&
+				e.Args[1].Lit.Kind == KindString && e.Args[1].Lit.AsString() == "" {
+				p, _, ok := unwrapColumnSidecarStringField(e.Args[0])
+				return p, true, ok
+			}
+		}
+	}
+	return "", false, false
+}
+
+func unwrapColumnSidecarInt64Field(e *Expr) (path string, ok bool) {
+	if e == nil {
+		return "", false
+	}
+	switch e.Kind {
+	case ExprFieldRef:
+		return e.Path, true
+	case ExprFunc:
+		switch strings.ToUpper(e.FuncName) {
+		case "FROMUNIXTIMESTAMP64MICRO", "FROM_UNIX_TIMESTAMP64_MICRO":
+			if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef {
+				return e.Args[0].Path, true
+			}
+		}
+	}
+	return "", false
+}
+
+func extractColumnSidecarConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.Kind == ExprBinary {
+		if e.BinOp == OpAnd {
+			lc, lr := extractColumnSidecarConstraints(e.Left, params)
+			rc, rr := extractColumnSidecarConstraints(e.Right, params)
+			return append(lc, rc...), lr || rr
+		}
+		if e.BinOp == OpNeq {
+			if e.Left != nil && e.Left.Kind == ExprFieldRef && !isMetadataField(e.Left.Path) {
+				if v, ok := resolveLiteralOrParam(e.Right, params); ok && v.Kind == KindString && v.AsString() == "" {
+					return []fieldConstraint{{field: e.Left.Path, op: OpNeq, val: v}}, false
+				}
+			}
+			if e.Right != nil && e.Right.Kind == ExprFieldRef && !isMetadataField(e.Right.Path) {
+				if v, ok := resolveLiteralOrParam(e.Left, params); ok && v.Kind == KindString && v.AsString() == "" {
+					return []fieldConstraint{{field: e.Right.Path, op: OpNeq, val: v}}, false
+				}
+			}
+		}
+	}
+	return extractConjunctiveConstraints(e, params)
+}
+
+func exprIsInt64Literal(e *Expr, want int64) bool {
+	return e != nil && e.Kind == ExprLiteral && e.Lit.Kind == KindInt64 && e.Lit.I64 == want
+}
+
+func matchColumnSidecarWholeDiv(e *Expr, divisor int64) (path string, ok bool) {
+	if e == nil || e.Kind != ExprFunc {
+		return "", false
+	}
+	switch strings.ToUpper(e.FuncName) {
+	case "FLOOR":
+		if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Kind == ExprBinary && e.Args[0].BinOp == OpDiv &&
+			exprIsInt64Literal(e.Args[0].Right, divisor) &&
+			e.Args[0].Left != nil && e.Args[0].Left.Kind == ExprFieldRef {
+			return e.Args[0].Left.Path, true
+		}
+	case "DIV", "INTDIV":
+		if len(e.Args) == 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && exprIsInt64Literal(e.Args[1], divisor) {
+			return e.Args[0].Path, true
+		}
+	}
+	return "", false
+}
+
+func matchColumnSidecarMod(e *Expr, modulus int64) (*Expr, bool) {
+	if e == nil {
+		return nil, false
+	}
+	if e.Kind == ExprBinary && e.BinOp == OpMod && exprIsInt64Literal(e.Right, modulus) {
+		return e.Left, true
+	}
+	if e.Kind == ExprFunc && strings.EqualFold(e.FuncName, "MOD") && len(e.Args) == 2 && exprIsInt64Literal(e.Args[1], modulus) {
+		return e.Args[0], true
+	}
+	return nil, false
+}
+
+func matchColumnSidecarHourExpr(e *Expr) (path string, ok bool) {
+	if e == nil {
+		return "", false
+	}
+	if e.Kind == ExprFunc {
+		switch strings.ToUpper(e.FuncName) {
+		case "TOHOUR", "TO_HOUR":
+			if len(e.Args) == 1 && e.Args[0] != nil && e.Args[0].Kind == ExprFunc {
+				fn := strings.ToUpper(e.Args[0].FuncName)
+				if (fn == "FROMUNIXTIMESTAMP64MICRO" || fn == "FROM_UNIX_TIMESTAMP64_MICRO") &&
+					len(e.Args[0].Args) == 1 && e.Args[0].Args[0] != nil && e.Args[0].Args[0].Kind == ExprFieldRef {
+					return e.Args[0].Args[0].Path, true
+				}
+			}
+		case "EXTRACT":
+			if len(e.Args) == 2 && e.Args[0] != nil && e.Args[0].Kind == ExprLiteral &&
+				e.Args[0].Lit.Kind == KindString && strings.EqualFold(strings.TrimSpace(e.Args[0].Lit.AsString()), "hour") {
+				if e.Args[1] != nil && e.Args[1].Kind == ExprFunc {
+					fn := strings.ToUpper(e.Args[1].FuncName)
+					if (fn == "FROMUNIXTIMESTAMP64MICRO" || fn == "FROM_UNIX_TIMESTAMP64_MICRO") &&
+						len(e.Args[1].Args) == 1 && e.Args[1].Args[0] != nil && e.Args[1].Args[0].Kind == ExprFieldRef {
+						return e.Args[1].Args[0].Path, true
+					}
+				}
+			}
+		}
+	}
+	// Whole-hour integer division modulo 24: FLOOR(time_us / 3600000000) % 24 or intDiv(time_us, 3600000000) % 24.
+	// Deliberately rejects bare (time_us / 3600000000) % 24 because OpDiv is floating-point.
+	if lhs, ok := matchColumnSidecarMod(e, 24); ok {
+		if lhs != nil && lhs.Kind == ExprBinary && lhs.BinOp == OpAdd && exprIsInt64Literal(lhs.Right, 24) {
+			if inner, ok2 := matchColumnSidecarMod(lhs.Left, 24); ok2 {
+				return matchColumnSidecarWholeDiv(inner, 3_600_000_000)
+			}
+		}
+		return matchColumnSidecarWholeDiv(lhs, 3_600_000_000)
+	}
+	return "", false
+}
+
+func matchColumnSidecarSecondOfDayExpr(e *Expr) (path string, ok bool) {
+	if e == nil {
+		return "", false
+	}
+	lhs, ok := matchColumnSidecarMod(e, 86400)
+	if !ok || lhs == nil {
+		return "", false
+	}
+	// Optional non-negative wrap: (((whole_sec % 86400) + 86400) % 86400)
+	if lhs.Kind == ExprBinary && lhs.BinOp == OpAdd && exprIsInt64Literal(lhs.Right, 86400) {
+		return matchColumnSidecarSecondOfDayExpr(lhs.Left)
+	}
+	// Whole-second forms: FLOOR(time_us / 1000000), intDiv(time_us, 1000000), DIV(time_us, 1000000),
+	// or toUnixTimestamp(fromUnixTimestamp64Micro(time_us)).
+	// Deliberately rejects bare (time_us / 1000000) % 86400 because OpDiv is floating-point.
+	if p, ok := matchColumnSidecarWholeDiv(lhs, 1_000_000); ok {
+		return p, true
+	}
+	if lhs.Kind == ExprFunc {
+		switch strings.ToUpper(lhs.FuncName) {
+		case "TOUNIXTIMESTAMP", "TO_UNIX_TIMESTAMP":
+			if len(lhs.Args) == 1 && lhs.Args[0] != nil && lhs.Args[0].Kind == ExprFunc {
+				inner := strings.ToUpper(lhs.Args[0].FuncName)
+				if (inner == "FROMUNIXTIMESTAMP64MICRO" || inner == "FROM_UNIX_TIMESTAMP64_MICRO") &&
+					len(lhs.Args[0].Args) == 1 && lhs.Args[0].Args[0] != nil && lhs.Args[0].Args[0].Kind == ExprFieldRef {
+					return lhs.Args[0].Args[0].Path, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func matchColumnSidecarSecondOfDaySquareExpr(e *Expr) (path string, ok bool) {
+	if e == nil {
+		return "", false
+	}
+	switch e.Kind {
+	case ExprBinary:
+		if e.BinOp == OpMul {
+			p1, ok1 := matchColumnSidecarSecondOfDayExpr(e.Left)
+			p2, ok2 := matchColumnSidecarSecondOfDayExpr(e.Right)
+			if ok1 && ok2 && p1 == p2 {
+				return p1, true
+			}
+		}
+	case ExprFunc:
+		switch strings.ToUpper(e.FuncName) {
+		case "POWER", "POW":
+			if len(e.Args) == 2 && (exprIsInt64Literal(e.Args[1], 2) ||
+				(e.Args[1] != nil && e.Args[1].Kind == ExprLiteral && e.Args[1].Lit.Kind == KindFloat64 && e.Args[1].Lit.F64 == 2.0)) {
+				return matchColumnSidecarSecondOfDayExpr(e.Args[0])
+			}
+		}
+	}
+	return "", false
+}
+
+func matchColumnSidecarSpanExpr(e *Expr, minName, maxName string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprBinary && e.BinOp == OpSub &&
+		e.Left != nil && e.Left.Kind == ExprFieldRef && e.Left.Path == maxName &&
+		e.Right != nil && e.Right.Kind == ExprFieldRef && e.Right.Path == minName {
+		return true
+	}
+	if e.Kind == ExprFunc {
+		fn := strings.ToUpper(e.FuncName)
+		if (fn == "DATE_DIFF" || fn == "DATEDIFF") && len(e.Args) == 3 &&
+			e.Args[0] != nil && e.Args[0].Kind == ExprLiteral && e.Args[0].Lit.Kind == KindString &&
+			e.Args[1] != nil && e.Args[1].Kind == ExprFieldRef && e.Args[1].Path == minName &&
+			e.Args[2] != nil && e.Args[2].Kind == ExprFieldRef && e.Args[2].Path == maxName {
+			switch strings.ToLower(strings.TrimSpace(e.Args[0].Lit.AsString())) {
+			case "microsecond", "microseconds", "us",
+				"millisecond", "milliseconds", "ms",
+				"second", "seconds", "s",
+				"minute", "minutes",
+				"hour", "hours",
+				"day", "days":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprOnlyUsesSpanPair(e *Expr, minName, maxName string) bool {
+	if e == nil {
+		return true
+	}
+	if matchColumnSidecarSpanExpr(e, minName, maxName) {
+		return true
+	}
+	switch e.Kind {
+	case ExprLiteral:
+		return true
+	case ExprFieldRef:
+		return e.Path != minName && e.Path != maxName
+	case ExprBinary:
+		return exprOnlyUsesSpanPair(e.Left, minName, maxName) && exprOnlyUsesSpanPair(e.Right, minName, maxName)
+	case ExprUnary, ExprInList, ExprLike, ExprRegex:
+		return exprOnlyUsesSpanPair(e.Child, minName, maxName)
+	case ExprFunc:
+		for _, a := range e.Args {
+			if !exprOnlyUsesSpanPair(a, minName, maxName) {
+				return false
+			}
+		}
+		return true
+	default:
+		// Fail closed on any other expression kind so MIN/MAX references cannot
+		// bypass the span-only check.
+		return false
+	}
+}
+
+func matchColumnAggregateMetadataName(meta collections.CollectionMeta, req collections.ColumnPhysicalQueryRequest) string {
+	var aggregates []collections.ColumnAggregateMetadata
+	if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.AggregateMetadata) > 0 {
+		aggregates = meta.Options.ColumnSidecars.AggregateMetadata
+	} else {
+		raw, err := json.Marshal(meta.Options)
+		if err != nil {
+			return ""
+		}
+		var env struct {
+			Typed struct {
+				AggregateMetadata []collections.ColumnAggregateMetadata `json:"aggregate_metadata"`
+			} `json:"column_store"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			return ""
+		}
+		aggregates = env.Typed.AggregateMetadata
+	}
+	if len(aggregates) == 0 {
+		return ""
+	}
+	for _, agg := range aggregates {
+		if agg.Name == "" || agg.GroupColumn != req.GroupColumn || agg.Column != req.ValueColumn {
+			continue
+		}
+		kindMatch := false
+		switch req.Kind {
+		case collections.ColumnPhysicalQueryGroupCount:
+			kindMatch = agg.Kind == collections.ColumnAggregateCount
+		case collections.ColumnPhysicalQueryGroupHourCount:
+			kindMatch = agg.Kind == collections.ColumnAggregateGroupHourCount
+		case collections.ColumnPhysicalQueryGroupMinInt64:
+			kindMatch = agg.Kind == collections.ColumnAggregateMin
+		case collections.ColumnPhysicalQueryGroupMaxInt64:
+			kindMatch = agg.Kind == collections.ColumnAggregateMax
+		case collections.ColumnPhysicalQueryGroupInt64Span:
+			kindMatch = agg.Kind == collections.ColumnAggregateMin || agg.Kind == collections.ColumnAggregateMax
+		}
+		if !kindMatch {
+			continue
+		}
+		if columnSidecarPredicatesEqual(agg.Predicates, req.Predicates) {
+			return agg.Name
+		}
+	}
+	return ""
+}
+
+func columnSidecarPredicatesEqual(a, b []collections.ColumnPhysicalQueryPredicate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	used := make([]bool, len(b))
+	for _, pa := range a {
+		ka := pa.Kind
+		if ka == "" {
+			ka = collections.ColumnPhysicalQueryPredicateEqual
+		}
+		matched := false
+		for j, pb := range b {
+			if used[j] || pa.Column != pb.Column {
+				continue
+			}
+			kb := pb.Kind
+			if kb == "" {
+				kb = collections.ColumnPhysicalQueryPredicateEqual
+			}
+			if ka != kb {
+				continue
+			}
+			if ka == collections.ColumnPhysicalQueryPredicateEqual {
+				if pa.Value != pb.Value {
+					continue
+				}
+			} else {
+				if len(pa.Values) != len(pb.Values) {
+					continue
+				}
+				setA := make(map[string]struct{}, len(pa.Values))
+				for _, v := range pa.Values {
+					setA[v] = struct{}{}
+				}
+				same := true
+				for _, v := range pb.Values {
+					if _, ok := setA[v]; !ok {
+						same = false
+						break
+					}
+				}
+				if !same {
+					continue
+				}
+			}
+			used[j] = true
+			matched = true
+			break
+		}
+		if !matched {
+			return false
+		}
+	}
 	return true
 }
 

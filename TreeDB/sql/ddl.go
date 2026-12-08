@@ -385,8 +385,17 @@ func parseDDLVectorQuantizationOption(opt DDLOption) ([]collections.QuantizedVec
 		case "brq_1bit":
 			name = "brq_1bit"
 			codec = "brq_1bit"
+		case "fp8_e4m3", "fp8":
+			name = "fp8_e4m3"
+			codec = "fp8_e4m3"
+		case "sq4":
+			name = "sq4"
+			codec = "sq4"
+		case "rabitq_1bit_fastscan", "fastscan", "rabitq_fastscan":
+			name = "rabitq_1bit_fastscan"
+			codec = "rabitq_1bit_fastscan"
 		default:
-			return nil, fmt.Errorf("treedb/sql: unsupported vector quantization codec %q (expected none, scalar_u8, float16, bfloat16, rabitq_1bit, or brq_1bit)", part)
+			return nil, fmt.Errorf("treedb/sql: unsupported vector quantization codec %q (expected none, scalar_u8, fp8_e4m3, sq4, float16, bfloat16, rabitq_1bit, rabitq_1bit_fastscan, or brq_1bit)", part)
 		}
 		if _, dup := seen[name]; dup {
 			continue
@@ -4696,6 +4705,7 @@ func ExecReindex(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			}
 		}
 		if len(meta.VectorIndexes) > 0 {
+			_ = col.AdvanceColumnAssetDurableFallback(ctx)
 			_, _ = col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
 		}
 		return nil
@@ -4707,6 +4717,7 @@ func ExecReindex(ctx context.Context, mgr *collections.CollectionManager, stmt *
 			if err := rebuildVectorIndexWithRetry(ctx, col, vi.Name); err != nil {
 				return fmt.Errorf("treedb/sql: REINDEX INDEX %q ON %q: %w", stmt.Name, stmt.Table, err)
 			}
+			_ = col.AdvanceColumnAssetDurableFallback(ctx)
 			_, _ = col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
 			return nil
 		}

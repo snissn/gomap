@@ -420,7 +420,9 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 	case QueryReadyOperatorGroupHourCount:
 		runner.hourCounts = make([]int, groups*24)
 	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64:
-		runner.int64Values, runner.seenBits = make([]int64, groups), make([]uint64, (groups+63)/64)
+		if !runner.canRunDirectTopKMinMax() || !runner.canRunDirect() {
+			runner.int64Values, runner.seenBits = make([]int64, groups), make([]uint64, (groups+63)/64)
+		}
 	case QueryReadyOperatorGroupInt64Span:
 		runner.int64Values, runner.int64Max, runner.seenBits = make([]int64, groups), make([]int64, groups), make([]uint64, (groups+63)/64)
 	case QueryReadyOperatorSumSecondOfDaySquare:
@@ -437,7 +439,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 	if runner.usesBoundedTopKShape() && request.TopK < resultCapacity {
 		resultCapacity = request.TopK
 	}
-	if len(request.Predicates) == 3 && (request.Kind == QueryReadyOperatorGroupMinInt64 || request.Kind == QueryReadyOperatorGroupMaxInt64 || request.Kind == QueryReadyOperatorGroupInt64Span) {
+	if !(runner.canRunDirectTopKMinMax() && runner.canRunDirect()) && len(request.Predicates) == 3 && (request.Kind == QueryReadyOperatorGroupMinInt64 || request.Kind == QueryReadyOperatorGroupMaxInt64 || request.Kind == QueryReadyOperatorGroupInt64Span) {
 		workers := min(runtime.GOMAXPROCS(0), len(runner.parts))
 		if workers > 1 {
 			seenWords := (groups + 63) / 64
@@ -1204,6 +1206,9 @@ func (r *QueryReadyOperator) canRunDirect() bool {
 }
 
 func (r *QueryReadyOperator) runDirect(stats QueryReadyExecutionStats) (QueryReadyOperatorResult, error) {
+	if result, handled := r.runDirectTopKMinMax(stats); handled {
+		return result.result, result.err
+	}
 	if result, handled := r.runDirectFusedParallel(stats); handled {
 		return result.result, result.err
 	}
