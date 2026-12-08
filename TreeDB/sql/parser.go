@@ -3668,6 +3668,9 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if p.isIdentWord("TYPE") {
 		return p.parseCreateType()
 	}
+	if p.isIdentWord("SCHEMA") {
+		return p.parseCreateSchema()
+	}
 	if p.isRoleDDLKeyword() {
 		return p.parseRoleDDL(RoleCreate)
 	}
@@ -3822,6 +3825,9 @@ func (p *parser) parseDrop() (Stmt, error) {
 	}
 	if p.isIdentWord("FUNCTION") {
 		return p.parseDropFunction()
+	}
+	if p.isIdentWord("SCHEMA") {
+		return p.parseDropSchema()
 	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
@@ -4113,6 +4119,10 @@ func (p *parser) parseShow() (Stmt, error) {
 	if p.isIdentWord("TABLES") {
 		p.advance()
 		return &ShowTablesStmt{}, nil
+	}
+	if p.isIdentWord("SEARCH_PATH") {
+		p.advance()
+		return &ShowSearchPathStmt{}, nil
 	}
 	if p.cur.Kind == TokEOF {
 		return nil, fmt.Errorf("%w: unexpected EOF after SHOW", ErrSyntax)
@@ -4471,8 +4481,18 @@ func (p *parser) parseSet() (Stmt, error) {
 	if _, err := p.expect(TokSet); err != nil {
 		return nil, err
 	}
+	local := false
+	if p.isIdentWord("SESSION") {
+		p.advance()
+	} else if p.isIdentWord("LOCAL") {
+		local = true
+		p.advance()
+	}
+	if p.isIdentWord("SEARCH_PATH") {
+		return p.parseSetSearchPath(local)
+	}
 	if !p.isIdentWord("CONSTRAINTS") {
-		return nil, fmt.Errorf("%w: SET %s is not supported (only SET CONSTRAINTS is supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		return nil, fmt.Errorf("%w: SET %s is not supported (only SET CONSTRAINTS and SET search_path are supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	p.advance() // CONSTRAINTS
 	stmt := &SetConstraintsStmt{}

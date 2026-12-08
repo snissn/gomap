@@ -781,6 +781,8 @@ type sqlConn struct {
 	tempTables                map[string]uint64
 	seqSess                   *seqSession
 	prepared                  map[string]*PrepareStmt // SQL-level PREPARE registry (prepare_stmt.go)
+	searchPath                []string                // session search_path (schema_ddl_w7.go)
+	searchPathSet             bool
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -918,6 +920,8 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 
 func (c *sqlConn) Close() error {
 	c.seqSess = nil
+	c.searchPath = nil
+	c.searchPathSet = false
 	c.prepared = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
@@ -934,6 +938,8 @@ func (c *sqlConn) Close() error {
 func (c *sqlConn) ResetSession(ctx context.Context) error {
 	c.seqSess = nil
 	c.prepared = nil
+	c.searchPath = nil
+	c.searchPathSet = false
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
@@ -1114,8 +1120,20 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if isPreparedCommandStmt(stmt) {
 		return c.queryPreparedCommand(ctx, stmt, args)
 	}
+	if _, ok := stmt.(*ShowSearchPathStmt); ok {
+		if len(args) != 0 {
+			return nil, fmt.Errorf("%w: SHOW search_path takes no arguments, got %d", ErrSyntax, len(args))
+		}
+		return &showSearchPathRows{val: c.formatSearchPath()}, nil
+	}
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
+	ctx = c.withSearchPathSession(ctx)
+	if resolved, err := c.resolveStmtSearchPath(ctx, stmt); err != nil {
+		return nil, err
+	} else {
+		stmt = resolved
+	}
 	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
 		return nil, err
 	} else {
@@ -1320,8 +1338,15 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	if isPreparedCommandStmt(stmt) {
 		return c.execPreparedCommandResult(ctx, stmt, args)
 	}
+	if sp, ok := stmt.(*SetSearchPathStmt); ok {
+		if len(args) != 0 {
+			return nil, fmt.Errorf("%w: SET search_path takes no arguments, got %d", ErrSyntax, len(args))
+		}
+		return c.execSetSearchPath(ctx, sp)
+	}
 	ctx = c.withSeqSession(ctx)
 	ctx = c.withTypeSession(ctx)
+	ctx = c.withSearchPathSession(ctx)
 	if m, ok := stmt.(*MaintenanceStmt); ok {
 		return c.execMaintenance(ctx, m, args)
 	}
@@ -1333,6 +1358,11 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	}
 	if g, ok := stmt.(*GrantStmt); ok {
 		return c.execGrant(ctx, g, args) // validated no-op, also inside transactions
+	}
+	if resolved, err := c.resolveStmtSearchPath(ctx, stmt); err != nil {
+		return nil, err
+	} else {
+		stmt = resolved
 	}
 	if expanded, err := expandUserFunctionsInStmt(ctx, c.connector.mgr, stmt); err != nil {
 		return nil, err
@@ -1539,6 +1569,21 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *CreateSchemaStmt:
+		if err := ExecCreateSchema(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropSchemaStmt:
+		if err := ExecDropSchema(ctx, c.connector.mgr, s, func(tbl string) {
+			c.connector.invalidateCollection(tbl)
+			c.untrackTempTable(tbl)
+		}); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	default:
 		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, or TRUNCATE", ErrSyntax)
 	}
@@ -1574,7 +1619,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *CreateFunctionStmt, *DropFunctionStmt, *CreateTypeStmt, *DropTypeStmt, *CreateSchemaStmt, *DropSchemaStmt, *SetSearchPathStmt, *ShowSearchPathStmt, *ShowTablesStmt, *SetConstraintsStmt, *CommentStmt:
 		return 0
 	default:
 		return -1

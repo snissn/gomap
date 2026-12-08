@@ -610,11 +610,12 @@ type connHandler struct {
 	skipUntilSync       bool
 	discardTrailingCopy bool
 
-	params           map[string]string
-	session          map[string]string
-	localSessionUndo []localSessionUndoEntry
-	dbName           string
-	dbCtx            context.Context
+	params              map[string]string
+	session             map[string]string
+	hasCustomSearchPath bool
+	localSessionUndo    []localSessionUndoEntry
+	dbName              string
+	dbCtx               context.Context
 
 	stmts          map[string]*preparedStmt
 	portals        map[string]*portal
@@ -1507,7 +1508,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
 		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
 		// goroutine registration, and driver.Value/Rows.Scan boxing.
-		if p.rows == nil && c.tx == nil && c.implicitTx == nil && maxRows == 0 && c.srv.connector != nil && ps.streamSel != nil && len(p.cols) > 0 {
+		if p.rows == nil && c.tx == nil && c.implicitTx == nil && !c.hasCustomSearchPath && maxRows == 0 && c.srv.connector != nil && ps.streamSel != nil && len(p.cols) > 0 {
 			c.ensureStreamCallbacks()
 			c.streamPortal = p
 			c.streamRows = 0
@@ -2570,6 +2571,10 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		}
 		// Record simple SET [SESSION|LOCAL] key = val / SET key TO val.
 		if key, val, isLocal, ok := parseSetSessionCmd(s); ok {
+			if key == "search_path" && c.srv.mgr != nil && c.sqlConn != nil {
+				c.hasCustomSearchPath = !strings.EqualFold(strings.TrimSpace(val), "default") && !strings.EqualFold(strings.TrimSpace(val), "public")
+				return false, nil // Forward SET search_path to TreeDB/sql.
+			}
 			if isLocal {
 				if c.tx != nil && c.txState == 'T' {
 					c.setLocalSessionParam(key, val)
@@ -2585,6 +2590,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 	case "SHOW":
 		if len(fields) >= 2 && strings.EqualFold(fields[1], "TABLES") {
 			return false, nil // Forward SHOW TABLES to TreeDB/sql.
+		}
+		if len(fields) >= 2 && strings.EqualFold(normalizeShowParam(fields), "search_path") && c.srv.mgr != nil && c.sqlConn != nil {
+			return false, nil // Forward SHOW search_path to TreeDB/sql.
 		}
 		if len(fields) < 2 {
 			return true, &PGError{Code: SQLStateSyntaxError, Message: "SHOW requires a parameter name"}
@@ -2940,6 +2948,14 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE FUNCTION", false
 	case *tdbsql.DropFunctionStmt:
 		return false, "DROP FUNCTION", false
+	case *tdbsql.CreateSchemaStmt:
+		return false, "CREATE SCHEMA", false
+	case *tdbsql.DropSchemaStmt:
+		return false, "DROP SCHEMA", false
+	case *tdbsql.SetSearchPathStmt:
+		return false, "SET", false
+	case *tdbsql.ShowSearchPathStmt:
+		return true, "SHOW", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
