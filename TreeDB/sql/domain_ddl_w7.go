@@ -624,14 +624,19 @@ func evalDomainCastValue(v query.Value, ut *persistedUserType, lookupParent func
 			return query.Value{}, err
 		}
 	} else if !v.IsNullOrMissing() {
-		targetType := ut.BaseType
-		if norm, nErr := normalizeCastTargetType(ut.BaseType); nErr == nil {
-			targetType = norm
-		}
-		var err error
-		v, err = evalSQLCastValue(v, targetType)
-		if err != nil {
-			return query.Value{}, err
+		upperBase := strings.ToUpper(strings.TrimSpace(ut.BaseType))
+		if (upperBase == "JSON" || upperBase == "JSONB") && (v.Kind == query.KindObject || v.Kind == query.KindArray) {
+			// Already a structured JSON object/array; preserve it rather than stringifying via TEXT cast.
+		} else {
+			targetType := ut.BaseType
+			if norm, nErr := normalizeCastTargetType(ut.BaseType); nErr == nil {
+				targetType = norm
+			}
+			var err error
+			v, err = evalSQLCastValue(v, targetType)
+			if err != nil {
+				return query.Value{}, err
+			}
 		}
 	} else {
 		v = query.NullValue()
