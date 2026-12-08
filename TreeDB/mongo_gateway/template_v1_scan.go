@@ -474,6 +474,9 @@ func matchExtJSONPredicatePositive(doc []byte, pred findPredicate) (bool, error)
 
 func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate, allowArrayTraverse bool) (bool, error) {
 	switch pred.op {
+	case findPredicateExists:
+		want, _ := pred.values[0].BooleanOK()
+		return want, nil
 	case findPredicateSize:
 		if val.bsonType != bson.TypeArray {
 			return false, nil
@@ -492,7 +495,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate, allow
 		if (uint32(1)<<uint(val.bsonType))&mask != 0 {
 			return true, nil
 		}
-		if allowArrayTraverse && val.bsonType == bson.TypeArray {
+		if val.bsonType == bson.TypeArray {
 			matched := false
 			_, _ = jsonparser.ArrayEach(val.raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 				if matched {
@@ -566,7 +569,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate, allow
 				}
 				return
 			}
-			if elDT != jsonparser.Object {
+			if elDT != jsonparser.Object || parseExtJSONValue(elRaw, elDT).bsonType != bson.TypeEmbeddedDocument {
 				return
 			}
 			m, err := matchExtJSONPlan(elRaw, em.docPlan)
@@ -724,8 +727,10 @@ func extJSONValMatchesMod(val extJSONVal, div, rem int64) bool {
 		if math.IsNaN(val.floatVal) || math.IsInf(val.floatVal, 0) {
 			return false
 		}
+		const minInt64Float = -9223372036854775808.0 // -2^63 (exact in float64)
+		const maxInt64Float = 9223372036854775808.0  //  2^63 (exact in float64; exclusive upper bound)
 		trunc := math.Trunc(val.floatVal)
-		if trunc < math.MinInt64 || trunc > math.MaxInt64 {
+		if trunc < minInt64Float || trunc >= maxInt64Float {
 			return false
 		}
 		iv = int64(trunc)
