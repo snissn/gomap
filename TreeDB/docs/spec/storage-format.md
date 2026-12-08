@@ -6138,7 +6138,7 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | ASCII `"T3IX"` |
 | `4` | 4 | `version` | `uint32(1)` |
-| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; all other bits reserved (must be `0`) |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon`; Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`); all other bits reserved (must be `0`, unknown bits fail closed) |
 | `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
 
 ### Contiguous Postings Section
@@ -6162,25 +6162,43 @@ single `ReadAt`), containing 128-doc blocks:
 
 Aligned 1:1 with the sorted terms and their 128-doc posting blocks. Each term
 occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
-(fetched in a single `ReadAt`):
+(fetched in a single `ReadAt` or batched via `ReadPositionsBatch`):
 
-- `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
-- `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
-  `docIndex / 128`
-- `numBlocks` block payloads. Each document in the block encodes `tf` (`uvarint`,
-  `>= 1`) followed by `tf` non-decreasing delta-encoded positions (`pos[0]` as
-  `uvarint`, `pos[k] - pos[k-1]` as `uvarint`).
+- When `zstdPositions` (`flags & (1<<2)`) is set, each term's slice begins with
+  a 1-byte codec tag:
+  - `0` (`raw`): remaining bytes are the raw uncompressed position payload below
+    (used for payloads `< 128` bytes or when ZSTD does not shrink the payload).
+  - `1` (`zstd`): remaining bytes are a standard ZSTD frame decompressing to the
+    position payload below (used for compressible payloads `>= 128` bytes).
+  - Any other codec tag or corrupt ZSTD frame fails closed with `ErrTextV3Corrupt`.
+- When `zstdPositions` is clear, the slice is the raw uncompressed position
+  payload directly (100% backward-compatible with `flags=0/1`).
+- Uncompressed position payload layout:
+  - `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
+  - `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
+    `docIndex / 128`
+  - `numBlocks` block payloads. Each document in the block encodes `tf` (`uvarint`,
+    `>= 1`) followed by `tf` non-decreasing delta-encoded positions (`pos[0]` as
+    `uvarint`, `pos[k] - pos[k-1]` as `uvarint`).
 
 ### Block-Indexed Front-Coded Lexicon Section
 
-Sorted terms are grouped into blocks of up to `lexiconBlockSize = 64` terms:
+Sorted terms are grouped into blocks of up to `lexiconBlockSize` terms
+(`1..65535`, recorded in the footer; default `64`, or `256` when `zstdLexicon`
+is enabled via `CompressLexicon`):
 
-- `count` (`uint16`, `1..64`)
-- `count` front-coded entries:
-  - `sharedPrefixLen` (`uvarint`, `0` for entry `0`), `suffixLen` (`uvarint`),
-    `suffix` bytes
-  - `docFreq` (`uvarint`), `postingsOff` (`uvarint`), `postingsLen` (`uvarint`)
-  - If `hasPositions`: `positionsOff` (`uvarint`), `positionsLen` (`uvarint`)
+- Uncompressed lexicon block layout:
+  - `count` (`uint16`, `1..lexiconBlockSize`)
+  - `count` front-coded entries:
+    - `sharedPrefixLen` (`uvarint`, `0` for entry `0`), `suffixLen` (`uvarint`),
+      `suffix` bytes
+    - `docFreq` (`uvarint`), `postingsOff` (`uvarint`), `postingsLen` (`uvarint`)
+    - If `hasPositions`: `positionsOff` (`uvarint`), `positionsLen` (`uvarint`)
+- When `zstdLexicon` (`flags & (1<<1)`) is set, each lexicon block stored on
+  disk is a ZSTD-compressed frame of the above front-coded block (and
+  `blockLen` in the footer is the compressed byte length); corrupt ZSTD frames
+  fail closed with `ErrTextV3Corrupt`. When `zstdLexicon` is clear, blocks are
+  stored uncompressed.
 
 ### Footer and Trailer (CRC32C)
 

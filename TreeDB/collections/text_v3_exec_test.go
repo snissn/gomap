@@ -6,11 +6,13 @@ import (
 	"io"
 	"math/rand"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type textV3CountingReaderAt struct {
@@ -940,6 +942,186 @@ func BenchmarkTextV3ExecGroupBy(b *testing.B) {
 		}
 		if len(counts) != 6 {
 			b.Fatal("unexpected bucket count")
+		}
+	}
+}
+
+func TestTextV3Exec_ZSTDParityAndParallelPhrase(t *testing.T) {
+	corpus := buildTextV3SynthCorpus(t, 4, 300) // 1,200 docs
+
+	// Rebuild identical documents with ZSTD lexicon + ZSTD positions enabled.
+	wZ := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:          TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		CompressPositions: true,
+	})
+	for _, d := range corpus.docs {
+		if err := wZ.AddDocument(d.docID, d.body); err != nil {
+			t.Fatalf("AddDocument(%d): %v", d.docID, err)
+		}
+	}
+	zData := buildTextV3Bytes(t, wZ)
+	rZ, err := OpenTextV3Reader(bytes.NewReader(zData), int64(len(zData)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(zstd): %v", err)
+	}
+
+	exprs := []struct {
+		name string
+		expr TextV3Expr
+	}{
+		{"term", TextV3Term("error")},
+		{"and_3", TextV3And(TextV3Term("error"), TextV3Term("timeout"), TextV3Term("connection"))},
+		{"or_4", TextV3Or(TextV3Term("payment"), TextV3Term("checkout"), TextV3Term("deadlock"), TextV3Term("overflow"))},
+		{"not", TextV3Not(TextV3Term("error"), TextV3Term("warning"))},
+		{"min_match", TextV3MinMatch(2, TextV3Term("error"), TextV3Term("timeout"), TextV3Term("connection"), TextV3Term("retry"))},
+		{"phrase_exact", TextV3Phrase([]string{"connection", "reset", "retry"}, 0)},
+		{"phrase_slop", TextV3Phrase([]string{"connection", "reset"}, 2)},
+		{"phrase_repeat", TextV3Phrase([]string{"error", "error", "timeout"}, 0)},
+		{"prefix", TextV3Prefix("timeout")},
+		{"regexp", TextV3Regexp("http[s]?_50[023]")},
+		{"suffix", TextV3Suffix("tion")},
+		{"infix", TextV3Infix("connect")},
+		{"and_phrase_not", TextV3And(TextV3Phrase([]string{"database", "transaction", "deadlock"}, 0), TextV3Not(TextV3MatchAll(), TextV3Term("warning")))},
+	}
+
+	for _, tc := range exprs {
+		t.Run(tc.name, func(t *testing.T) {
+			wantCnt, err := corpus.reader.Count(tc.expr)
+			if err != nil {
+				t.Fatalf("raw Count: %v", err)
+			}
+			gotCnt, err := rZ.Count(tc.expr)
+			if err != nil {
+				t.Fatalf("zstd Count: %v", err)
+			}
+			if gotCnt != wantCnt {
+				t.Fatalf("Count mismatch: zstd=%d raw=%d", gotCnt, wantCnt)
+			}
+
+			var wantDocs, gotDocs []uint32
+			if err := corpus.reader.ForEach(tc.expr, TextV3ExecOptions{MinDoc: 100, MaxDoc: 1100}, func(docID uint32) bool {
+				wantDocs = append(wantDocs, docID)
+				return true
+			}); err != nil {
+				t.Fatalf("raw ForEach: %v", err)
+			}
+			if err := rZ.ForEach(tc.expr, TextV3ExecOptions{MinDoc: 100, MaxDoc: 1100}, func(docID uint32) bool {
+				gotDocs = append(gotDocs, docID)
+				return true
+			}); err != nil {
+				t.Fatalf("zstd ForEach: %v", err)
+			}
+			if !slices.Equal(gotDocs, wantDocs) {
+				t.Fatalf("ForEach mismatch: len(zstd)=%d len(raw)=%d", len(gotDocs), len(wantDocs))
+			}
+		})
+	}
+
+	// Verify 4-term Phrase and multi-term AND/OR/NOT/MinMatch execute parallel
+	// ReadAt calls across widely-separated terms (disjoint lexicon, postings,
+	// and positions ranges).
+	wPar := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:          TextAnalyzerSplitByNonAlpha,
+		StorePositions:    true,
+		CompressLexicon:   true,
+		CompressPositions: true,
+		LexiconBlockTerms: 16,
+	})
+	phraseTerms := []string{"aa_tok", "gg_tok", "mm_tok", "tt_tok"}
+	const numDocs = 2000
+	for docID := uint32(0); docID < numDocs; docID++ {
+		toks := make([]TextToken, 0, 24)
+		pos := 0
+		if docID%4 == 0 {
+			for _, pt := range phraseTerms {
+				toks = append(toks, TextToken{Term: pt, Position: pos})
+				pos++
+			}
+		} else if docID%4 == 1 {
+			// Reverse order: matches AND, not Phrase.
+			for i := len(phraseTerms) - 1; i >= 0; i-- {
+				toks = append(toks, TextToken{Term: phraseTerms[i], Position: pos})
+				pos++
+			}
+		}
+		for b, prefix := range []string{"bb", "hh", "nn"} {
+			for k := 0; k < 4; k++ {
+				h := uint64(docID*4+uint32(k))*0x9e3779b97f4a7c15 ^ uint64(b+1)*0xbf58476d1ce4e5b9
+				term := fmt.Sprintf("%s_%016x_%06d", prefix, h, docID*4+uint32(k))
+				toks = append(toks, TextToken{Term: term, Position: pos})
+				pos++
+			}
+		}
+		if err := wPar.AddTokens(docID, toks); err != nil {
+			t.Fatalf("AddTokens(%d): %v", docID, err)
+		}
+	}
+	parData := buildTextV3Bytes(t, wPar)
+
+	dra := &delayedReaderAt{
+		ra:    bytes.NewReader(parData),
+		delay: 10 * time.Millisecond,
+	}
+	rPar, err := OpenTextV3Reader(dra, int64(len(parData)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(par): %v", err)
+	}
+
+	// Phrase Count (direct path: LookupTermsBatch + concurrent ReadPostingsBatch & ReadPositionsBatch).
+	dra.reads.Store(0)
+	dra.maxInFlight.Store(0)
+	start := time.Now()
+	cnt, err := rPar.Count(TextV3Phrase(phraseTerms, 0))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Count(phrase): %v", err)
+	}
+	if cnt != numDocs/4 {
+		t.Fatalf("Count(phrase)=%d want %d", cnt, numDocs/4)
+	}
+	if dra.maxInFlight.Load() < 2 {
+		t.Fatalf("expected parallel ReadAt for 4-term phrase, maxInFlight=%d reads=%d", dra.maxInFlight.Load(), dra.reads.Load())
+	}
+	t.Logf("4-term phrase Count: reads=%d maxInFlight=%d elapsed=%v", dra.reads.Load(), dra.maxInFlight.Load(), elapsed)
+
+	// Phrase via textV3PhraseIter (MinDoc > 0 bypasses direct path).
+	dra.reads.Store(0)
+	dra.maxInFlight.Store(0)
+	cntSub, err := rPar.CountWithOptions(TextV3Phrase(phraseTerms, 0), TextV3ExecOptions{MinDoc: 4})
+	if err != nil {
+		t.Fatalf("CountWithOptions(phrase): %v", err)
+	}
+	if cntSub != numDocs/4-1 {
+		t.Fatalf("CountWithOptions(phrase)=%d want %d", cntSub, numDocs/4-1)
+	}
+	if dra.maxInFlight.Load() < 2 {
+		t.Fatalf("expected parallel ReadAt for phrase iter, maxInFlight=%d", dra.maxInFlight.Load())
+	}
+
+	// Multi-term AND, OR, NOT, MinMatch all exercise parallel reads.
+	for _, tc := range []struct {
+		name string
+		expr TextV3Expr
+		want uint64
+	}{
+		{"and", TextV3And(TextV3Term("aa_tok"), TextV3Term("gg_tok"), TextV3Term("mm_tok"), TextV3Term("tt_tok")), numDocs / 2},
+		{"or", TextV3Or(TextV3Term("aa_tok"), TextV3Term("tt_tok")), numDocs / 2},
+		{"not", TextV3Not(TextV3Term("aa_tok"), TextV3Term("tt_tok")), 0},
+		{"minmatch", TextV3MinMatch(2, TextV3Term("aa_tok"), TextV3Term("gg_tok"), TextV3Term("tt_tok")), numDocs / 2},
+	} {
+		dra.reads.Store(0)
+		dra.maxInFlight.Store(0)
+		got, err := rPar.Count(tc.expr)
+		if err != nil {
+			t.Fatalf("Count(%s): %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("Count(%s)=%d want %d", tc.name, got, tc.want)
+		}
+		if dra.maxInFlight.Load() < 2 {
+			t.Fatalf("expected parallel ReadAt for %s, maxInFlight=%d reads=%d", tc.name, dra.maxInFlight.Load(), dra.reads.Load())
 		}
 	}
 }

@@ -10,20 +10,32 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/snissn/compress/zstd"
 )
 
 const (
 	textV3FormatVersion         uint32 = 1
 	textV3FlagHasPositions      uint32 = 1 << 0
-	textV3FlagMask              uint32 = textV3FlagHasPositions
+	textV3FlagZSTDLexicon       uint32 = 1 << 1
+	textV3FlagZSTDPositions     uint32 = 1 << 2
+	textV3FlagMask              uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions
 	textV3HeaderSize                   = 16
 	textV3TrailerSize                  = 24
 	textV3LexiconBlockSize             = 64
+	textV3LexiconBlockSizeZSTD         = 256
 	textV3PostingBlockMetaSize         = 9
 	textV3InitialTailReadBytes         = 64 << 10
 	textV3LexiconScanChunkBytes        = 4 << 20
 	textV3PostingsBatchMaxGap   uint64 = 64 << 10
 	textV3PostingsBatchMaxChunk uint64 = 4 << 20
+	textV3PositionsZSTDMinBytes        = 128
+	textV3PosCodecRaw           byte   = 0
+	textV3PosCodecZSTD          byte   = 1
+	textV3MaxParallelReads             = 8
+	textV3ZSTDMaxDecodedBytes          = 256 << 20
 )
 
 var (
@@ -33,7 +45,90 @@ var (
 	// ErrTextV3Corrupt reports that a text-v3 columnar inverted-index asset failed
 	// magic, version, bounds, or checksum validation.
 	ErrTextV3Corrupt = errors.New("collections: corrupt text-v3 index")
+
+	textV3ZSTDEncPool = sync.Pool{
+		New: func() any {
+			enc, err := zstd.NewWriter(nil,
+				zstd.WithEncoderLevel(zstd.SpeedDefault),
+				zstd.WithEncoderConcurrency(1),
+			)
+			if err != nil {
+				return err
+			}
+			return enc
+		},
+	}
+
+	textV3ZSTDDecPool = sync.Pool{
+		New: func() any {
+			dec, err := zstd.NewReader(nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxMemory(textV3ZSTDMaxDecodedBytes),
+			)
+			if err != nil {
+				return err
+			}
+			return dec
+		},
+	}
 )
+
+func textV3ZSTDCompress(dst, src []byte) ([]byte, error) {
+	v := textV3ZSTDEncPool.Get()
+	if err, ok := v.(error); ok {
+		return nil, err
+	}
+	enc := v.(*zstd.Encoder)
+	out := enc.EncodeAll(src, dst)
+	textV3ZSTDEncPool.Put(enc)
+	return out, nil
+}
+
+func textV3ZSTDDecompress(dst, src []byte) ([]byte, error) {
+	v := textV3ZSTDDecPool.Get()
+	if err, ok := v.(error); ok {
+		return nil, err
+	}
+	dec := v.(*zstd.Decoder)
+	out, err := dec.DecodeAll(src, dst)
+	textV3ZSTDDecPool.Put(dec)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func runParallelTextV3(n int, maxWorkers int, fn func(idx int)) {
+	if n <= 0 {
+		return
+	}
+	if n == 1 || maxWorkers <= 1 {
+		for i := 0; i < n; i++ {
+			fn(i)
+		}
+		return
+	}
+	workers := n
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= n {
+					return
+				}
+				fn(idx)
+			}
+		}()
+	}
+	wg.Wait()
+}
 
 // TextV3WriterOptions configures a TextV3Writer.
 type TextV3WriterOptions struct {
@@ -45,6 +140,17 @@ type TextV3WriterOptions struct {
 	// StorePositions records per-document token positions in a contiguous
 	// positions section aligned with the 128-doc posting blocks.
 	StorePositions bool
+	// CompressLexicon enables ZSTD compression for each front-coded lexicon
+	// block (sets header flag textV3FlagZSTDLexicon).
+	CompressLexicon bool
+	// CompressPositions enables ZSTD compression for per-term contiguous
+	// position payloads of length >= 128 bytes (sets header flag
+	// textV3FlagZSTDPositions). Ignored when StorePositions is false.
+	CompressPositions bool
+	// LexiconBlockTerms configures the maximum number of terms per lexicon block
+	// (1..65535). When 0, defaults to 256 if CompressLexicon is true, or 64
+	// otherwise.
+	LexiconBlockTerms int
 }
 
 type textV3TermBuilder struct {
@@ -229,6 +335,18 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		return 0, errors.New("collections: nil io.Writer")
 	}
 
+	if w.opts.LexiconBlockTerms < 0 || w.opts.LexiconBlockTerms > 65535 {
+		return 0, fmt.Errorf("collections: invalid LexiconBlockTerms %d (must be 0..65535)", w.opts.LexiconBlockTerms)
+	}
+	lexBlockSize := w.opts.LexiconBlockTerms
+	if lexBlockSize == 0 {
+		if w.opts.CompressLexicon {
+			lexBlockSize = textV3LexiconBlockSizeZSTD
+		} else {
+			lexBlockSize = textV3LexiconBlockSize
+		}
+	}
+
 	bw := bufio.NewWriterSize(out, 64<<10)
 	var written uint64
 	writeBytes := func(p []byte) error {
@@ -241,6 +359,12 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	var flags uint32
 	if w.opts.StorePositions {
 		flags |= textV3FlagHasPositions
+		if w.opts.CompressPositions {
+			flags |= textV3FlagZSTDPositions
+		}
+	}
+	if w.opts.CompressLexicon {
+		flags |= textV3FlagZSTDLexicon
 	}
 	var hdr [textV3HeaderSize]byte
 	copy(hdr[0:4], textV3Magic[:])
@@ -327,8 +451,10 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 
 	// 3. Contiguous Positions Section (optional, aligned to 128-doc blocks)
 	positionsSectionOff := written
+	var compBuf []byte
 	if w.opts.StorePositions {
 		var posBlockLens []uint32
+		var posOut []byte
 		for i, term := range sortedTerms {
 			tb := w.terms[term]
 			docCount := len(tb.docIDs)
@@ -373,9 +499,34 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			}
 			termBuf = append(termBuf, blockBuf...)
 
+			payload := termBuf
+			if w.opts.CompressPositions {
+				var err error
+				if len(termBuf) >= textV3PositionsZSTDMinBytes {
+					compBuf, err = textV3ZSTDCompress(compBuf[:0], termBuf)
+					if err != nil {
+						return int64(written), fmt.Errorf("collections: zstd compress positions for term %q: %w", term, err)
+					}
+					if len(compBuf) < len(termBuf) {
+						posOut = append(posOut[:0], textV3PosCodecZSTD)
+						posOut = append(posOut, compBuf...)
+					} else {
+						posOut = append(posOut[:0], textV3PosCodecRaw)
+						posOut = append(posOut, termBuf...)
+					}
+				} else {
+					posOut = append(posOut[:0], textV3PosCodecRaw)
+					posOut = append(posOut, termBuf...)
+				}
+				if uint64(len(posOut)) > uint64(^uint32(0)) {
+					return int64(written), fmt.Errorf("collections: positions for term %q exceed 4GiB", term)
+				}
+				payload = posOut
+			}
+
 			termInfos[i].PositionsOff = written
-			termInfos[i].PositionsLen = uint32(len(termBuf))
-			if err := writeBytes(termBuf); err != nil {
+			termInfos[i].PositionsLen = uint32(len(payload))
+			if err := writeBytes(payload); err != nil {
 				return int64(written), err
 			}
 		}
@@ -384,13 +535,13 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 
 	// 4. Block-Indexed Front-Coded Sorted Lexicon
 	lexiconSectionOff := written
-	numLexBlocks := (len(termInfos) + textV3LexiconBlockSize - 1) / textV3LexiconBlockSize
+	numLexBlocks := (len(termInfos) + lexBlockSize - 1) / lexBlockSize
 	lexBlockMetas := make([]textV3LexBlockMeta, 0, numLexBlocks)
 	var lexBuf []byte
 
 	for b := 0; b < numLexBlocks; b++ {
-		start := b * textV3LexiconBlockSize
-		end := start + textV3LexiconBlockSize
+		start := b * lexBlockSize
+		end := start + lexBlockSize
 		if end > len(termInfos) {
 			end = len(termInfos)
 		}
@@ -419,16 +570,25 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			}
 			prevTerm = info.Term
 		}
-		if uint64(len(lexBuf)) > uint64(^uint32(0)) {
+		outLex := lexBuf
+		if w.opts.CompressLexicon {
+			var err error
+			compBuf, err = textV3ZSTDCompress(compBuf[:0], lexBuf)
+			if err != nil {
+				return int64(written), fmt.Errorf("collections: zstd compress lexicon block %d: %w", b, err)
+			}
+			outLex = compBuf
+		}
+		if uint64(len(outLex)) > uint64(^uint32(0)) {
 			return int64(written), errors.New("collections: lexicon block exceeds 4GiB")
 		}
-		if err := writeBytes(lexBuf); err != nil {
+		if err := writeBytes(outLex); err != nil {
 			return int64(written), err
 		}
 		lexBlockMetas = append(lexBlockMetas, textV3LexBlockMeta{
 			firstTerm: termInfos[start].Term,
 			blockOff:  blockOff,
-			blockLen:  uint32(len(lexBuf)),
+			blockLen:  uint32(len(outLex)),
 			termCount: uint16(count),
 		})
 	}
@@ -447,7 +607,7 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	footerBuf = binary.LittleEndian.AppendUint64(footerBuf, positionsSectionLen)
 	footerBuf = binary.LittleEndian.AppendUint64(footerBuf, lexiconSectionOff)
 	footerBuf = binary.LittleEndian.AppendUint64(footerBuf, lexiconSectionLen)
-	footerBuf = binary.LittleEndian.AppendUint32(footerBuf, textV3LexiconBlockSize)
+	footerBuf = binary.LittleEndian.AppendUint32(footerBuf, uint32(lexBlockSize))
 	footerBuf = binary.LittleEndian.AppendUint32(footerBuf, uint32(len(lexBlockMetas)))
 	for _, lm := range lexBlockMetas {
 		footerBuf = binary.AppendUvarint(footerBuf, uint64(len(lm.firstTerm)))
@@ -635,6 +795,9 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 	if (fFlags&textV3FlagHasPositions) == 0 && positionsLen != 0 {
 		return nil, fmt.Errorf("%w: non-empty positions section without positions flag", ErrTextV3Corrupt)
 	}
+	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagZSTDPositions) != 0 {
+		return nil, fmt.Errorf("%w: zstd positions flag set without positions flag", ErrTextV3Corrupt)
+	}
 	if lexiconOff != positionsOff+positionsLen || lexiconLen > footerOff-lexiconOff || lexiconOff+lexiconLen != footerOff {
 		return nil, fmt.Errorf("%w: invalid lexicon section bounds", ErrTextV3Corrupt)
 	}
@@ -747,6 +910,14 @@ func (r *TextV3Reader) HasPositions() bool {
 	return (r.flags & textV3FlagHasPositions) != 0
 }
 
+func (r *TextV3Reader) hasZSTDLexicon() bool {
+	return r != nil && (r.flags&textV3FlagZSTDLexicon) != 0
+}
+
+func (r *TextV3Reader) hasZSTDPositions() bool {
+	return r != nil && (r.flags&textV3FlagZSTDPositions) != 0
+}
+
 // LookupTerm looks up exact term metadata in the block-indexed front-coded lexicon.
 // Performs 0 Range GETs if the lexicon fit in the footer tail read, or at most
 // 1 Range GET otherwise.
@@ -784,6 +955,181 @@ func (r *TextV3Reader) LookupTerm(term string) (TextV3TermInfo, bool, error) {
 		return TextV3TermInfo{}, false, err
 	}
 	return found, ok, nil
+}
+
+// LookupTermsBatch looks up exact term metadata for multiple terms in one batch.
+// When the lexicon is not cached in memory, distinct target lexicon blocks are
+// coalesced (gaps <= 64 KiB, chunks <= 4 MiB) and fetched concurrently with
+// bounded concurrency (up to 8 parallel ReadAt calls). Returns parallel slices
+// (infos, found) in the exact order of terms.
+func (r *TextV3Reader) LookupTermsBatch(terms []string) ([]TextV3TermInfo, []bool, error) {
+	if len(terms) == 0 {
+		return nil, nil, nil
+	}
+	infos := make([]TextV3TermInfo, len(terms))
+	found := make([]bool, len(terms))
+	if r == nil || len(r.lexBlocks) == 0 {
+		return infos, found, nil
+	}
+	if len(terms) == 1 {
+		if terms[0] == "" {
+			return infos, found, nil
+		}
+		info, ok, err := r.LookupTerm(terms[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		infos[0] = info
+		found[0] = ok
+		return infos, found, nil
+	}
+
+	type termReq struct {
+		blockIdx int
+		origIdx  int
+		term     string
+	}
+	reqs := make([]termReq, 0, len(terms))
+	for i, term := range terms {
+		if term == "" {
+			continue
+		}
+		idx := sort.Search(len(r.lexBlocks), func(j int) bool {
+			return r.lexBlocks[j].firstTerm > term
+		}) - 1
+		if idx < 0 {
+			continue
+		}
+		reqs = append(reqs, termReq{blockIdx: idx, origIdx: i, term: term})
+	}
+	if len(reqs) == 0 {
+		return infos, found, nil
+	}
+
+	sort.Slice(reqs, func(i, j int) bool {
+		if reqs[i].blockIdx != reqs[j].blockIdx {
+			return reqs[i].blockIdx < reqs[j].blockIdx
+		}
+		return reqs[i].term < reqs[j].term
+	})
+
+	type blockTask struct {
+		blockIdx int
+		reqStart int
+		reqEnd   int
+	}
+	tasks := make([]blockTask, 0, len(reqs))
+	for i := 0; i < len(reqs); {
+		j := i + 1
+		for j < len(reqs) && reqs[j].blockIdx == reqs[i].blockIdx {
+			j++
+		}
+		tasks = append(tasks, blockTask{blockIdx: reqs[i].blockIdx, reqStart: i, reqEnd: j})
+		i = j
+	}
+
+	matchBlock := func(task blockTask, blockBytes []byte) error {
+		ri := task.reqStart
+		return r.decodeLexiconBlock(blockBytes, r.lexBlocks[task.blockIdx].termCount, func(info TextV3TermInfo) (bool, error) {
+			for ri < task.reqEnd && reqs[ri].term < info.Term {
+				ri++
+			}
+			for ri < task.reqEnd && reqs[ri].term == info.Term {
+				infos[reqs[ri].origIdx] = info
+				found[reqs[ri].origIdx] = true
+				ri++
+			}
+			return ri < task.reqEnd, nil
+		})
+	}
+
+	if r.cachedLexicon != nil {
+		if r.hasZSTDLexicon() && len(tasks) > 1 {
+			taskErrs := make([]error, len(tasks))
+			runParallelTextV3(len(tasks), textV3MaxParallelReads, func(tIdx int) {
+				task := tasks[tIdx]
+				lm := r.lexBlocks[task.blockIdx]
+				taskErrs[tIdx] = matchBlock(task, r.cachedLexicon[lm.blockOff:lm.blockOff+uint64(lm.blockLen)])
+			})
+			for _, err := range taskErrs {
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+			return infos, found, nil
+		}
+		for _, task := range tasks {
+			lm := r.lexBlocks[task.blockIdx]
+			if err := matchBlock(task, r.cachedLexicon[lm.blockOff:lm.blockOff+uint64(lm.blockLen)]); err != nil {
+				return nil, nil, err
+			}
+		}
+		return infos, found, nil
+	}
+
+	// Coalesce nearby lexicon blocks and fetch disjoint chunks concurrently.
+	type blockGroup struct {
+		off      uint64
+		end      uint64
+		startIdx int
+		endIdx   int
+	}
+	groups := make([]blockGroup, 0, len(tasks))
+	for gStart := 0; gStart < len(tasks); {
+		lm0 := r.lexBlocks[tasks[gStart].blockIdx]
+		groupOff := lm0.blockOff
+		groupEnd := groupOff + uint64(lm0.blockLen)
+		gEnd := gStart + 1
+		for gEnd < len(tasks) {
+			lmN := r.lexBlocks[tasks[gEnd].blockIdx]
+			nextOff := lmN.blockOff
+			nextEnd := nextOff + uint64(lmN.blockLen)
+			if nextOff > groupEnd && nextOff-groupEnd > textV3PostingsBatchMaxGap {
+				break
+			}
+			candEnd := groupEnd
+			if nextEnd > candEnd {
+				candEnd = nextEnd
+			}
+			if candEnd-groupOff > textV3PostingsBatchMaxChunk {
+				break
+			}
+			groupEnd = candEnd
+			gEnd++
+		}
+		groups = append(groups, blockGroup{
+			off:      groupOff,
+			end:      groupEnd,
+			startIdx: gStart,
+			endIdx:   gEnd,
+		})
+		gStart = gEnd
+	}
+
+	groupErrs := make([]error, len(groups))
+	runParallelTextV3(len(groups), textV3MaxParallelReads, func(g int) {
+		grp := groups[g]
+		buf := make([]byte, grp.end-grp.off)
+		if err := readFullAt(r.ra, buf, int64(r.lexiconOff+grp.off)); err != nil {
+			groupErrs[g] = fmt.Errorf("%w: read lexicon batch: %v", ErrTextV3Corrupt, err)
+			return
+		}
+		for tIdx := grp.startIdx; tIdx < grp.endIdx; tIdx++ {
+			task := tasks[tIdx]
+			lm := r.lexBlocks[task.blockIdx]
+			relOff := lm.blockOff - grp.off
+			if err := matchBlock(task, buf[relOff:relOff+uint64(lm.blockLen)]); err != nil {
+				groupErrs[g] = err
+				return
+			}
+		}
+	})
+	for _, err := range groupErrs {
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return infos, found, nil
 }
 
 // ScanLexiconPrefix invokes fn in sorted order for every term starting with prefix.
@@ -948,6 +1294,13 @@ func (r *TextV3Reader) readLexiconBlockBytes(blockIdx int) ([]byte, error) {
 }
 
 func (r *TextV3Reader) decodeLexiconBlock(buf []byte, expectedCount uint16, fn func(TextV3TermInfo) (bool, error)) error {
+	if r.hasZSTDLexicon() {
+		decoded, err := textV3ZSTDDecompress(nil, buf)
+		if err != nil {
+			return fmt.Errorf("%w: decompress lexicon block: %v", ErrTextV3Corrupt, err)
+		}
+		buf = decoded
+	}
 	if len(buf) < 2 {
 		return fmt.Errorf("%w: truncated lexicon block", ErrTextV3Corrupt)
 	}
@@ -1070,7 +1423,8 @@ func (r *TextV3Reader) ReadPostings(info TextV3TermInfo) (*TextV3PostingIter, er
 
 // ReadPostingsBatch fetches postings for multiple terms by coalescing nearby
 // byte ranges (gaps <= 64 KiB, chunks <= 4 MiB) into a minimal number of ReadAt
-// calls and returns iterators in the exact original infos order.
+// calls, fetching disjoint chunks concurrently (bounded concurrency up to 8),
+// and returning iterators in the exact original infos order.
 func (r *TextV3Reader) ReadPostingsBatch(infos []TextV3TermInfo) ([]*TextV3PostingIter, error) {
 	if r == nil {
 		return nil, fmt.Errorf("%w: nil reader", ErrTextV3Corrupt)
@@ -1109,6 +1463,13 @@ func (r *TextV3Reader) ReadPostingsBatch(infos []TextV3TermInfo) ([]*TextV3Posti
 		return sorted[i].info.PostingsLen < sorted[j].info.PostingsLen
 	})
 
+	type batchGroup struct {
+		off      uint64
+		end      uint64
+		startIdx int
+		endIdx   int
+	}
+	groups := make([]batchGroup, 0, len(sorted))
 	for gStart := 0; gStart < len(sorted); {
 		groupOff := sorted[gStart].info.PostingsOff
 		groupEnd := groupOff + uint64(sorted[gStart].info.PostingsLen)
@@ -1130,23 +1491,39 @@ func (r *TextV3Reader) ReadPostingsBatch(infos []TextV3TermInfo) ([]*TextV3Posti
 			groupEnd = candEnd
 			gEnd++
 		}
+		groups = append(groups, batchGroup{
+			off:      groupOff,
+			end:      groupEnd,
+			startIdx: gStart,
+			endIdx:   gEnd,
+		})
+		gStart = gEnd
+	}
 
-		buf := make([]byte, groupEnd-groupOff)
-		if err := readFullAt(r.ra, buf, int64(groupOff)); err != nil {
-			return nil, fmt.Errorf("%w: read postings batch: %v", ErrTextV3Corrupt, err)
+	groupErrs := make([]error, len(groups))
+	runParallelTextV3(len(groups), textV3MaxParallelReads, func(g int) {
+		grp := groups[g]
+		buf := make([]byte, grp.end-grp.off)
+		if err := readFullAt(r.ra, buf, int64(grp.off)); err != nil {
+			groupErrs[g] = fmt.Errorf("%w: read postings batch: %v", ErrTextV3Corrupt, err)
+			return
 		}
-
-		for i := gStart; i < gEnd; i++ {
+		for i := grp.startIdx; i < grp.endIdx; i++ {
 			item := sorted[i]
-			relOff := item.info.PostingsOff - groupOff
+			relOff := item.info.PostingsOff - grp.off
 			slice := buf[relOff : relOff+uint64(item.info.PostingsLen)]
 			it, err := r.parsePostingsIter(slice, item.info)
 			if err != nil {
-				return nil, err
+				groupErrs[g] = err
+				return
 			}
 			out[item.origIdx] = it
 		}
-		gStart = gEnd
+	})
+	for _, err := range groupErrs {
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return out, nil
@@ -1473,13 +1850,148 @@ func (r *TextV3Reader) ReadPositions(info TextV3TermInfo) (*TextV3PositionIter, 
 	if err := r.validateTermInfoBounds(info); err != nil {
 		return nil, err
 	}
-	if info.PositionsLen < 4 {
+	if info.PositionsLen == 0 || (!r.hasZSTDPositions() && info.PositionsLen < 4) {
 		return nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, info.PositionsLen)
 	}
 
 	raw := make([]byte, info.PositionsLen)
 	if err := readFullAt(r.ra, raw, int64(info.PositionsOff)); err != nil {
 		return nil, fmt.Errorf("%w: read positions: %v", ErrTextV3Corrupt, err)
+	}
+	return r.parsePositionsIter(raw, info)
+}
+
+// ReadPositionsBatch fetches positions for multiple terms by coalescing nearby
+// byte ranges (gaps <= 64 KiB, chunks <= 4 MiB) into a minimal number of ReadAt
+// calls, fetching disjoint chunks concurrently (bounded concurrency up to 8),
+// and returning iterators in the exact original infos order.
+func (r *TextV3Reader) ReadPositionsBatch(infos []TextV3TermInfo) ([]*TextV3PositionIter, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: nil reader", ErrTextV3Corrupt)
+	}
+	if !r.HasPositions() {
+		return nil, errors.New("collections: text-v3 index was built without positions")
+	}
+	if len(infos) == 0 {
+		return nil, nil
+	}
+
+	type indexedTerm struct {
+		origIdx int
+		info    TextV3TermInfo
+	}
+
+	out := make([]*TextV3PositionIter, len(infos))
+	sorted := make([]indexedTerm, 0, len(infos))
+	for i, info := range infos {
+		if info.DocFreq == 0 && info.PositionsLen == 0 {
+			continue
+		}
+		if err := r.validateTermInfoBounds(info); err != nil {
+			return nil, err
+		}
+		if info.PositionsLen == 0 || (!r.hasZSTDPositions() && info.PositionsLen < 4) {
+			return nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, info.PositionsLen)
+		}
+		sorted = append(sorted, indexedTerm{origIdx: i, info: info})
+	}
+	if len(sorted) == 0 {
+		return out, nil
+	}
+
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].info.PositionsOff != sorted[j].info.PositionsOff {
+			return sorted[i].info.PositionsOff < sorted[j].info.PositionsOff
+		}
+		return sorted[i].info.PositionsLen < sorted[j].info.PositionsLen
+	})
+
+	type batchGroup struct {
+		off      uint64
+		end      uint64
+		startIdx int
+		endIdx   int
+	}
+	groups := make([]batchGroup, 0, len(sorted))
+	for gStart := 0; gStart < len(sorted); {
+		groupOff := sorted[gStart].info.PositionsOff
+		groupEnd := groupOff + uint64(sorted[gStart].info.PositionsLen)
+		gEnd := gStart + 1
+
+		for gEnd < len(sorted) {
+			nextOff := sorted[gEnd].info.PositionsOff
+			nextEnd := nextOff + uint64(sorted[gEnd].info.PositionsLen)
+			if nextOff > groupEnd && nextOff-groupEnd > textV3PostingsBatchMaxGap {
+				break
+			}
+			candEnd := groupEnd
+			if nextEnd > candEnd {
+				candEnd = nextEnd
+			}
+			if candEnd-groupOff > textV3PostingsBatchMaxChunk {
+				break
+			}
+			groupEnd = candEnd
+			gEnd++
+		}
+		groups = append(groups, batchGroup{
+			off:      groupOff,
+			end:      groupEnd,
+			startIdx: gStart,
+			endIdx:   gEnd,
+		})
+		gStart = gEnd
+	}
+
+	groupErrs := make([]error, len(groups))
+	runParallelTextV3(len(groups), textV3MaxParallelReads, func(g int) {
+		grp := groups[g]
+		buf := make([]byte, grp.end-grp.off)
+		if err := readFullAt(r.ra, buf, int64(grp.off)); err != nil {
+			groupErrs[g] = fmt.Errorf("%w: read positions batch: %v", ErrTextV3Corrupt, err)
+			return
+		}
+		for i := grp.startIdx; i < grp.endIdx; i++ {
+			item := sorted[i]
+			relOff := item.info.PositionsOff - grp.off
+			slice := buf[relOff : relOff+uint64(item.info.PositionsLen)]
+			it, err := r.parsePositionsIter(slice, item.info)
+			if err != nil {
+				groupErrs[g] = err
+				return
+			}
+			out[item.origIdx] = it
+		}
+	})
+	for _, err := range groupErrs {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return out, nil
+}
+
+func (r *TextV3Reader) parsePositionsIter(raw []byte, info TextV3TermInfo) (*TextV3PositionIter, error) {
+	if r.hasZSTDPositions() {
+		if len(raw) < 1 {
+			return nil, fmt.Errorf("%w: positions slice missing codec tag", ErrTextV3Corrupt)
+		}
+		switch raw[0] {
+		case textV3PosCodecRaw:
+			raw = raw[1:]
+		case textV3PosCodecZSTD:
+			decoded, err := textV3ZSTDDecompress(nil, raw[1:])
+			if err != nil {
+				return nil, fmt.Errorf("%w: decompress positions: %v", ErrTextV3Corrupt, err)
+			}
+			raw = decoded
+		default:
+			return nil, fmt.Errorf("%w: unknown positions codec tag %d", ErrTextV3Corrupt, raw[0])
+		}
+	}
+	if len(raw) < 4 {
+		return nil, fmt.Errorf("%w: positions slice too small (%d bytes)", ErrTextV3Corrupt, len(raw))
 	}
 
 	numBlocks := int(binary.LittleEndian.Uint32(raw[0:4]))
