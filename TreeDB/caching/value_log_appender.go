@@ -351,6 +351,9 @@ func (db *DB) flushValueLogLaneForExternalRefFileIDs(l *lane, fileIDs []uint32, 
 			return activeFileID, err
 		}
 		l.vlogDirSyncPending = false
+		if len(l.vlogUnsyncedRotatedPaths) == 0 {
+			l.vlogDeferredRotationSyncPending.Store(false)
+		}
 	}
 	if db.valueLogMaterializationSyncCoversFileIDMuHeld(l, w, activeFileID, fileIDs) {
 		return activeFileID, nil
@@ -424,6 +427,9 @@ func (a *cachingValueLogAppender) syncValueLogExternalRefSegment(fileID uint32) 
 	if l := a.db.valueLogLaneForFileID(fileID); l != nil {
 		l.vlogMu.Lock()
 		delete(l.vlogUnsyncedRotatedPaths, fileID)
+		if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
+			l.vlogDeferredRotationSyncPending.Store(false)
+		}
 		l.vlogMu.Unlock()
 	}
 	return nil

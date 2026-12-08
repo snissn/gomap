@@ -2588,12 +2588,12 @@ func (db *DB) hasDirtyValueLogLanes() bool {
 		return false
 	}
 	for i := range db.lanes {
-		if db.lanes[i].vlogDirty.Load() || db.lanes[i].vlogSyncPending.Load() {
+		if db.lanes[i].vlogDirty.Load() || db.lanes[i].vlogSyncPending.Load() || db.lanes[i].vlogDeferredRotationSyncPending.Load() {
 			return true
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if l.vlogDirty.Load() || l.vlogSyncPending.Load() {
+		if l.vlogDirty.Load() || l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load() {
 			return true
 		}
 	}
@@ -2765,6 +2765,9 @@ func (db *DB) syncDeferredRotatedValueLogMuHeld(l *lane, syncPath valueLogSyncPa
 		}
 		l.vlogDirSyncPending = false
 	}
+	if len(l.vlogUnsyncedRotatedPaths) == 0 && !l.vlogDirSyncPending {
+		l.vlogDeferredRotationSyncPending.Store(false)
+	}
 	return nil
 }
 
@@ -2774,7 +2777,7 @@ func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) er
 	}
 	actualSync := sync && !db.relaxedSync
 	flushLane := func(l *lane) error {
-		if !l.vlogDirty.Load() && !(actualSync && l.vlogSyncPending.Load()) {
+		if !l.vlogDirty.Load() && !(actualSync && (l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load())) {
 			return nil
 		}
 		waitStart := time.Now()
@@ -2782,8 +2785,9 @@ func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) er
 		waited := time.Since(waitStart)
 		w := l.vlog
 		var err error
+		syncDeferred := actualSync && (l.vlogDeferredRotationSyncPending.Load() || len(l.vlogUnsyncedRotatedPaths) > 0 || l.vlogDirSyncPending)
 		syncBoundary := actualSync && l.vlogSyncPending.Load()
-		if syncBoundary {
+		if syncDeferred {
 			err = db.syncDeferredRotatedValueLogMuHeld(l, syncPath)
 		}
 		if err == nil && w != nil {
@@ -2791,7 +2795,7 @@ func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) er
 				start := time.Now()
 				err = w.Sync()
 				db.observeValueLogSync(syncPath, waited, time.Since(start), err)
-			} else {
+			} else if l.vlogDirty.Load() {
 				err = w.Flush()
 			}
 		}
@@ -30684,6 +30688,9 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		}
 		if deferredRotationDirSync {
 			l.vlogDirSyncPending = true
+		}
+		if len(l.vlogUnsyncedRotatedPaths) > 0 || l.vlogDirSyncPending {
+			l.vlogDeferredRotationSyncPending.Store(true)
 		}
 		l.vlogSyncPending.Store(true)
 	}
