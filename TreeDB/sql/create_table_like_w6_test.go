@@ -375,6 +375,22 @@ func TestCreateTableLikeCompositionAndTxW6(t *testing.T) {
 		t.Fatalf("tx_idx_dst copied index collided with staged index name: %#v", txDstMeta.Indexes)
 	}
 	createTableLikeExec(t, db, `DROP INDEX tx_idx_dst_a_idx`)
+
+	// IF NOT EXISTS must be a no-op when dst already exists even if the LIKE source was dropped
+	// (both autocommit and inside a transaction).
+	createTableLikeExec(t, db, `CREATE TABLE ine_src (id INT PRIMARY KEY) ENGINE = row`)
+	createTableLikeExec(t, db, `CREATE TABLE ine_dst (LIKE ine_src) ENGINE = row`)
+	createTableLikeExec(t, db, `DROP TABLE ine_src`)
+	createTableLikeExec(t, db, `CREATE TABLE IF NOT EXISTS ine_dst (LIKE ine_src) ENGINE = row`)
+
+	txINE, err := db.Begin()
+	if err != nil {
+		t.Fatalf("db.Begin ine: %v", err)
+	}
+	createTableLikeExecTx(t, txINE, `CREATE TABLE IF NOT EXISTS ine_dst (LIKE ine_src) ENGINE = row`)
+	if err := txINE.Commit(); err != nil {
+		t.Fatalf("txINE.Commit: %v", err)
+	}
 }
 
 func TestCreateTableLikeColumnEngineDeclaredOrderW6(t *testing.T) {

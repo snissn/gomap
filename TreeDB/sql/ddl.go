@@ -588,6 +588,19 @@ func execCreateTableWithCreated(ctx context.Context, mgr *collections.Collection
 }
 
 func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool, allowDocDeclaredID bool) error {
+	// For CREATE TABLE IF NOT EXISTS ... (LIKE ...), short-circuit before
+	// expanding LIKE sources if the destination table already exists (e.g.
+	// when the original LIKE source has since been dropped).
+	if stmt.IfNotExists && len(stmt.Likes) > 0 {
+		exists, err := tableExists(mgr, stmt.Name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+	}
+
 	meta, engine, err := buildCreateTableMeta(ctx, mgr, stmt, allowDocDeclaredID)
 	if err != nil {
 		return err
