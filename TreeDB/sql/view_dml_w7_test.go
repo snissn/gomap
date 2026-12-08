@@ -405,4 +405,18 @@ func TestW7ViewDMLMultiTableAndCorrelatedExists(t *testing.T) {
 	if remaining != 1 {
 		t.Fatalf("remaining rows = %d, want 1", remaining)
 	}
+
+	// A view whose own WHERE clause contains a subquery (e.g. correlated NOT EXISTS)
+	// must fail closed with ErrUnsupportedSQL / SQLSTATE 55000 rather than deleting invisible rows.
+	w7ViewDMLExec(t, db, `CREATE VIEW vf_subq AS SELECT b.id AS vid, b.val AS vv FROM t_base AS b WHERE NOT EXISTS (SELECT 1 FROM aux WHERE aux.id = b.id)`)
+	_, err = db.Exec(`DELETE FROM vf_subq USING aux WHERE aux.id = 1`)
+	w7ViewDMLAssertNotUpdatable(t, err, "DELETE from view with subquery in view WHERE")
+	_, err = db.Exec(`UPDATE vf_subq SET vv = 555`)
+	w7ViewDMLAssertNotUpdatable(t, err, "UPDATE view with subquery in view WHERE")
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t_base`).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining after rejected subquery view DML: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("remaining rows after rejected subquery view DML = %d, want 1", remaining)
+	}
 }

@@ -133,6 +133,9 @@ func resolveUpdatableViewSQL(
 		if exprHasAggOrWindow(sel.Where) {
 			return nil, viewDMLError(op, viewName, "view WHERE clause cannot contain aggregates or window functions")
 		}
+		if exprContainsSubquery(sel.Where) {
+			return nil, viewDMLError(op, viewName, "views containing subqueries in WHERE are not automatically updatable")
+		}
 		if stepWhere, err = rewriteViewExpr(sel.Where, viewExprRewriteOpts{stripFrom: &sel.From, op: op, viewName: viewName}); err != nil {
 			return nil, err
 		}
