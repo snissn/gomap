@@ -725,7 +725,7 @@ func decodeStatsCompression(code uint16) (Compression, error) {
 	}
 	compression := Compression(code)
 	switch compression {
-	case CompressionNone, CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionZSTDDict:
+	case CompressionNone, CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionZSTDDict, CompressionMinLZ:
 		return compression, nil
 	default:
 		return 0, fmt.Errorf("typedcolumn: unknown column stats envelope compression=%d", code)

@@ -1732,24 +1732,29 @@ or, when compression is enabled, smaller than the raw block, and the raw block
 is within the implementation compression limit:
 
 ```text
-bytes[9]  Magic = "crss1zst\0" | "crss1lz4\0" | "crss1snp\0"
+bytes[9]  Magic = "crss1zst\0" | "crss1lz4\0" | "crss1snp\0" | "crss1mlz\0"
 uvarint   DecodedRawBlockByteLength
 bytes     Compressed payload for the complete raw "crss1blk\0" block:
             - "crss1zst\0": standard ZSTD frame
             - "crss1lz4\0": raw LZ4 block (`lz4.CompressBlock` / `lz4.UncompressBlock`)
             - "crss1snp\0": Snappy block (`snappy.Encode` / `snappy.Decode`)
+            - "crss1mlz\0": MinLZ block (`minlz.Encode(..., minlz.LevelFastestSIMD)` / `minlz.Decode`)
 ```
 
 Stored-block codec selection follows `ColumnStoreConfig.TypedColumnSectionCompression`
 (defaulting to ZSTD `crss1zst\0`; explicit `lz4` selects `crss1lz4\0`, `snappy`
-selects `crss1snp\0`, and `none` stores raw `crss1blk\0`). If the compressed
-wrapper is not strictly smaller than the raw block (or the raw block exceeds the
-compression limit), encoders fall back to storing the raw `crss1blk\0` block.
+selects `crss1snp\0`, `minlz` selects `crss1mlz\0`, and `none` stores raw `crss1blk\0`).
+If the compressed wrapper is not strictly smaller than the raw block (or the raw block
+exceeds the compression limit), encoders fall back to storing the raw `crss1blk\0` block.
 
-Decoders must accept raw `crss1blk\0` blocks and all three compressed wrappers
-(`crss1zst\0`, `crss1lz4\0`, and `crss1snp\0`). Every compressed wrapper decodes
-to one complete raw `crss1blk\0` block, and the decoded byte length must exactly
-match `DecodedRawBlockByteLength`.
+Decoders must accept raw `crss1blk\0` blocks and all four compressed wrappers
+(`crss1zst\0`, `crss1lz4\0`, `crss1snp\0`, and `crss1mlz\0`). Every compressed wrapper
+decodes to one complete raw `crss1blk\0` block, and the decoded byte length must exactly
+match `DecodedRawBlockByteLength`. For `crss1mlz\0`, decoders must pre-validate the
+compressed payload via `minlz.IsMinLZ(payload)` before allocating decode output and fail
+closed if the header is invalid, if the payload is not a MinLZ block (rejecting Snappy/S2
+fallback frames), or if the claimed decoded length does not equal
+`DecodedRawBlockByteLength` (preventing OOM DoS on malformed headers).
 
 ## 3.3 Collection Text Index Root Payloads
 
@@ -3991,12 +3996,25 @@ control-plane state, not a sidecar hint. Current normalized fields are:
   use under relaxed durability modes.
 - `typed_column_compression`: declared typed-column block compression policy.
   Current production default is `lz4`; `none` is an explicit isolation policy,
-  and unsupported codecs fail closed during metadata normalization.
+  `snappy` and `minlz` are opt-in codecs, and unsupported codecs fail closed
+  during metadata normalization. Durable typed-column granule/section/stats
+  compression wire codes (`typedcolumn.Compression`, `uint8`) are:
+  - `0`: `none` (uncompressed)
+  - `1`: `snappy`
+  - `2`: `lz4`
+  - `3`: `zstd`
+  - `4`: `zstd_dict` (deferred)
+  - `5`: `minlz` (`minlz.Encode(..., minlz.LevelFastestSIMD)`, retained only
+    when strictly smaller than raw; decoders must pre-validate
+    `minlz.IsMinLZ(payload)` and exact `decodedLen == rawBytes` before
+    allocating decode output and invoking `minlz.Decode`, failing closed on
+    invalid/non-MinLZ/mismatched-length payloads).
 - `typed_column_section_compression`: whole-image section compression policy for
   eligible `tcs1_typed_column_part` sections. Empty/default selects `zstd` when
   `typed_column_compression` is also defaulted; otherwise it follows the
-  explicit typed-column compression policy. Current production default is
-  `zstd`; unsupported section codecs fail closed.
+  explicit typed-column compression policy (`none`, `snappy`, `lz4`, `minlz`, or
+  `zstd`). Current production default is `zstd`; unsupported section codecs fail
+  closed.
 - `locator`: current default strategy is `side-index`.
 - `schema_hash`: normalized hash of stable column schema/config fields used for
   cache identity invalidation. Manifest generation and recovery LSN are not

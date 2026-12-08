@@ -715,6 +715,7 @@ func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *te
 		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
 		{name: "lz4", compression: ColumnStoreTypedColumnCompressionLZ4, wantMagic: columnRetainedSemanticStreamV1BlockLZ4Magic},
 		{name: "snappy", compression: ColumnStoreTypedColumnCompressionSnappy, wantMagic: columnRetainedSemanticStreamV1BlockSnappyMagic},
+		{name: "minlz", compression: TypedColumnCompressionMinLZ, wantMagic: columnRetainedSemanticStreamV1BlockMinLZMagic},
 		{name: "none", compression: ColumnStoreTypedColumnCompressionNone, wantMagic: columnRetainedSemanticStreamV1BlockMagic},
 	}
 
