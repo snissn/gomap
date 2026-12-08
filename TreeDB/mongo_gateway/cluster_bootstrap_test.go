@@ -980,7 +980,12 @@ func TestClusterBootstrap_TLSAndSCRAMAuth(t *testing.T) {
 			{
 				Username: "alice",
 				Password: secretPassword,
-				Roles:    []string{"serverAdmin", "readWrite"},
+				Roles:    []string{"serverAdmin"},
+			},
+			{
+				Username: "reader",
+				Password: "reader-secret-password",
+				Roles:    []string{"read"},
 			},
 		},
 		Shards: []ClusterShardConfig{
@@ -1093,6 +1098,76 @@ func TestClusterBootstrap_TLSAndSCRAMAuth(t *testing.T) {
 	pingCancel()
 	if err != nil {
 		t.Fatalf("authenticated TLS SCRAM-SHA-256 Ping failed: %v", err)
+	}
+
+	// 4. Authorized serverAdmin (alice) executes a real transactional insert + find over TLS + SCRAM-SHA-256.
+	writeCtx, writeCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer writeCancel()
+	sess, err := authClient.StartSession()
+	if err != nil {
+		t.Fatalf("authClient.StartSession: %v", err)
+	}
+	defer sess.EndSession(context.Background())
+
+	_, err = sess.WithTransaction(writeCtx, func(sc context.Context) (any, error) {
+		_, err := authClient.Database("app").Collection("items").InsertOne(sc, bson.D{{Key: "_id", Value: "auth-1"}, {Key: "v", Value: int32(42)}})
+		return nil, err
+	})
+	if err != nil {
+		t.Fatalf("authenticated TLS SCRAM-SHA-256 WithTransaction InsertOne failed: %v", err)
+	}
+
+	var got bson.M
+	_, err = sess.WithTransaction(writeCtx, func(sc context.Context) (any, error) {
+		return nil, authClient.Database("app").Collection("items").FindOne(sc, bson.D{{Key: "_id", Value: "auth-1"}}).Decode(&got)
+	})
+	if err != nil {
+		t.Fatalf("authenticated TLS SCRAM-SHA-256 WithTransaction FindOne failed: %v", err)
+	}
+	if got["_id"] != "auth-1" {
+		t.Fatalf("WithTransaction FindOne got %+v, want _id=auth-1", got)
+	}
+
+	// 5. Low-privilege read-only user (reader) can read via WithTransaction, but is rejected with Unauthorized on write.
+	readerClient, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://" + cluster.MongoAddr()).
+		SetDirect(true).
+		SetTLSConfig(&tls.Config{RootCAs: rootPool, ServerName: "localhost"}).
+		SetAuth(options.Credential{
+			Username:      "reader",
+			Password:      "reader-secret-password",
+			AuthSource:    "admin",
+			AuthMechanism: "SCRAM-SHA-256",
+		}).
+		SetServerSelectionTimeout(3 * time.Second))
+	if err != nil {
+		t.Fatalf("mongo.Connect (reader): %v", err)
+	}
+	defer func() { _ = readerClient.Disconnect(context.Background()) }()
+
+	readerSess, err := readerClient.StartSession()
+	if err != nil {
+		t.Fatalf("readerClient.StartSession: %v", err)
+	}
+	defer readerSess.EndSession(context.Background())
+
+	var readerGot bson.M
+	_, err = readerSess.WithTransaction(writeCtx, func(sc context.Context) (any, error) {
+		return nil, readerClient.Database("app").Collection("items").FindOne(sc, bson.D{{Key: "_id", Value: "auth-1"}}).Decode(&readerGot)
+	})
+	if err != nil {
+		t.Fatalf("reader TLS SCRAM-SHA-256 FindOne failed: %v", err)
+	}
+	if readerGot["_id"] != "auth-1" {
+		t.Fatalf("reader FindOne got %+v, want _id=auth-1", readerGot)
+	}
+
+	_, readerWriteErr := readerSess.WithTransaction(writeCtx, func(sc context.Context) (any, error) {
+		_, err := readerClient.Database("app").Collection("items").InsertOne(sc, bson.D{{Key: "_id", Value: "reader-denied"}})
+		return nil, err
+	})
+	if readerWriteErr == nil || !strings.Contains(readerWriteErr.Error(), "Unauthorized") {
+		t.Fatalf("expected reader write to fail with Unauthorized, got: %v", readerWriteErr)
 	}
 }
 
