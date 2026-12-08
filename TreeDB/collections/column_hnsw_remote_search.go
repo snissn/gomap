@@ -26,19 +26,23 @@ type remoteColumnBatchRangeReader interface {
 }
 
 // remoteDemandPagedHNSWMinBytes is the minimum hnsw_search_pack_v1 byte length
-// required before activating demand-paged remote HNSW traversal. Overridable
-// in package tests.
-var remoteDemandPagedHNSWMinBytes int64 = 8 << 20 // 8 MiB
+// required before activating demand-paged remote HNSW traversal. Packs below
+// 64 MiB are served faster via eager parallel prefetch; packs >= 64 MiB use
+// demand-paged wavefront HNSW. Overridable in package tests.
+var remoteDemandPagedHNSWMinBytes int64 = 64 << 20 // 64 MiB
 
 const (
-	remoteHNSWHeaderPrefetchBytes = 4096
-	remoteHNSWFallbackConcurrency = 16
-	remoteHNSWTinyFilterMaxIDs    = 256
-	remoteHNSWHashProbeWindow     = 8
-	remoteHNSWWavefrontWidth      = 8
-	remoteHNSWMaxCachedVectors    = 32768
-	remoteHNSWMaxCachedAdj0       = 32768
-	remoteHNSWMaxCachedHandles    = 64
+	remoteHNSWHeaderPrefetchBytes       = 4096
+	remoteHNSWFallbackConcurrency       = 16
+	remoteHNSWTinyFilterMaxIDs          = 256
+	remoteHNSWHashProbeWindow           = 8
+	remoteHNSWWavefrontWidth            = 8
+	remoteHNSWMaxFilteredWavefrontWidth = 64
+	remoteHNSWMaxCachedVectors          = 32768
+	remoteHNSWMaxCachedAdj0             = 32768
+	remoteHNSWMaxCachedUpperAdj         = 16384
+	remoteHNSWMaxCachedDocIDs           = 65536
+	remoteHNSWMaxCachedHandles          = 64
 )
 
 type remoteHNSWPackCacheKey struct {
@@ -52,6 +56,11 @@ type remoteHNSWPackCacheEntry struct {
 	handle   *remoteHNSWPackHandle
 	eligible bool
 	err      error
+}
+
+type remoteHNSWUpperAdjKey struct {
+	layer uint16
+	ord   uint32
 }
 
 var (
@@ -81,19 +90,21 @@ type remoteHNSWPackHandle struct {
 	docIDHashSec    columnHNSWSearchPackSection
 	hasDocIDHash    bool
 
-	// Pre-fetched immutable graph metadata (Step 2).
-	upperAdjOffsets   [][]uint64 // indexed by layer [1..AdjacencyLayerCount-1]
-	upperAdjNeighbors [][]uint32 // indexed by layer [1..AdjacencyLayerCount-1]
-	layer0Offsets     []uint64   // length rows+1
+	// Pre-fetched immutable layer-0 offsets (Step 2). Upper layers (L >= 1)
+	// are demand-paged on hop to avoid eagerly downloading tens of MiB of
+	// sparse offset arrays.
+	layer0Offsets []uint64 // length rows+1
 
 	// Lazily loaded docIDHash table for general filtered search (> 256 IDs).
 	docIDHashMu sync.Mutex
 	docIDHash   []uint64
 
-	// Bounded per-ordinal vector and layer-0 adjacency caches.
-	cacheMu   sync.RWMutex
-	vecCache  map[uint32][]float32
-	adj0Cache map[uint32][]uint32
+	// Bounded per-ordinal vector, adjacency, and docID caches.
+	cacheMu       sync.RWMutex
+	vecCache      map[uint32][]float32
+	adj0Cache     map[uint32][]uint32
+	upperAdjCache map[remoteHNSWUpperAdjKey][]uint32
+	docIDCache    map[uint32][]byte
 }
 
 func readRemoteAtExact(ctx context.Context, r io.ReaderAt, buf []byte, off int64) error {
@@ -209,12 +220,31 @@ func (c *Collection) hasCachedPreparedVectorSearch(opts VectorIndexSearchOptions
 	return hit
 }
 
+func (c *Collection) hasActiveOnlineVectorOverlay(indexName string) bool {
+	if c == nil {
+		return false
+	}
+	cs := c.getOnlineVectorCollectionState()
+	if cs == nil {
+		return false
+	}
+	cs.mu.RLock()
+	st := cs.indexes[indexName]
+	cs.mu.RUnlock()
+	if st == nil {
+		return false
+	}
+	cur := st.snapshot.Load()
+	return cur != nil && cur.hydrated && cur.HasOnlineOverlay()
+}
+
 // trySearchVectorIndexRemoteDemandPaged attempts to serve an exact unfiltered
 // or filtered column_graph search over a large remote hnsw_search_pack_v1
 // asset using demand-paged Range reads. It returns handled=false when the
 // request is not eligible (local asset, already cached in RAM, below min size,
-// encrypted, v4 topology-only, quantized, or non-loaded), and returns
-// handled=true with an error if an eligible remote pack fails validation or I/O.
+// encrypted, v4 topology-only, quantized, active online overlay, or non-loaded),
+// and returns handled=true with an error if an eligible remote pack fails
+// validation or I/O.
 func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	ctx context.Context,
 	opts VectorIndexSearchOptions,
@@ -254,6 +284,21 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	if c.hasCachedPreparedVectorSearch(opts, queryMode) {
 		return resp, false, nil
 	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return resp, true, err
+	}
+	if c.hasActiveOnlineVectorOverlay(opts.IndexName) {
+		return resp, false, nil
+	}
+
+	var beforeDocTok CollectionStateToken
+	if opts.IncludeDocuments {
+		var tokErr error
+		beforeDocTok, tokErr = c.CaptureStateToken()
+		if tokErr != nil {
+			return resp, true, tokErr
+		}
+	}
 
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -262,9 +307,6 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	def, status, graph, asset, path, ok := c.resolveRemoteHNSWPackAssetAtSnapshot(opts.IndexName, snap)
 	_ = snap.Close()
 	if !ok {
-		return resp, false, nil
-	}
-	if asset.Ref.Length < remoteDemandPagedHNSWMinBytes {
 		return resp, false, nil
 	}
 	if asset.AssetID == columnVectorIndexStateHNSWTopologyPackAssetID || asset.PhysicalEncoding == columnVectorIndexStateEncodingHNSWSearchPackV2 {
@@ -289,8 +331,15 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 		Status:    status,
 	}
 
+	if asset.Ref.Offset < 0 || asset.Ref.Length <= 0 || (lease.Size() > 0 && asset.Ref.Offset > lease.Size()-asset.Ref.Length) {
+		return resp, true, fmt.Errorf("collections: remote hnsw_search_pack_v1 asset range [%d,+%d) exceeds remote size=%d", asset.Ref.Offset, asset.Ref.Length, lease.Size())
+	}
+	if asset.Ref.Length < remoteDemandPagedHNSWMinBytes {
+		return VectorIndexSearchResponse{}, false, nil
+	}
+
 	preloadDocIDHash := allowSet != nil && len(allowSet.IDs) > remoteHNSWTinyFilterMaxIDs
-	handle, eligible, err := c.getOrOpenRemoteHNSWPackHandle(ctx, reader, path, def, graph, asset, preloadDocIDHash)
+	handle, eligible, err := c.getOrOpenRemoteHNSWPackHandle(ctx, path, def, graph, asset, preloadDocIDHash)
 	if !eligible {
 		return VectorIndexSearchResponse{}, false, nil
 	}
@@ -342,6 +391,13 @@ func (c *Collection) trySearchVectorIndexRemoteDemandPaged(
 	if opts.IncludeDocuments && len(results) > 0 {
 		if err := c.populateFilteredVectorResultDocuments(ctx, nil, results, opts.DocumentFetchOptions); err != nil {
 			return resp, true, err
+		}
+		afterDocTok, tokErr := c.CaptureStateToken()
+		if tokErr != nil {
+			return resp, true, tokErr
+		}
+		if !beforeDocTok.Available() || !afterDocTok.Available() || beforeDocTok != afterDocTok {
+			return resp, true, ErrVectorIndexSnapshotMismatch
 		}
 	}
 
@@ -420,7 +476,6 @@ func (c *Collection) resolveRemoteHNSWPackAssetAtSnapshot(
 
 func (c *Collection) getOrOpenRemoteHNSWPackHandle(
 	ctx context.Context,
-	reader io.ReaderAt,
 	path string,
 	def VectorIndexDefinition,
 	graph columnVectorGraphManifestSnapshot,
@@ -434,52 +489,70 @@ func (c *Collection) getOrOpenRemoteHNSWPackHandle(
 	}
 
 	remoteHNSWPackCacheMu.Lock()
-	if entry, ok := remoteHNSWPackCache[key]; ok {
-		remoteHNSWPackCacheMu.Unlock()
-		select {
-		case <-entry.ready:
-			return entry.handle, entry.eligible, entry.err
-		case <-ctx.Done():
-			return nil, true, ctx.Err()
+	entry, ok := remoteHNSWPackCache[key]
+	if !ok {
+		if len(remoteHNSWPackCache) >= remoteHNSWMaxCachedHandles {
+			clear(remoteHNSWPackCache)
 		}
+		entry = &remoteHNSWPackCacheEntry{ready: make(chan struct{})}
+		remoteHNSWPackCache[key] = entry
+		openCtx := context.WithoutCancel(ctx)
+		go func() {
+			var (
+				handle   *remoteHNSWPackHandle
+				eligible bool
+				err      error
+			)
+			lease, acquired := remotecolumn.Acquire(path)
+			if !acquired || lease.Reader() == nil {
+				if lease != nil {
+					_ = lease.Release()
+				}
+				eligible = false
+			} else {
+				defer func() { _ = lease.Release() }()
+				handle, eligible, err = openRemoteHNSWPackHandle(openCtx, lease.Reader(), lease.Size(), path, def, graph, asset, preloadDocIDHash)
+			}
+			entry.handle = handle
+			entry.eligible = eligible
+			entry.err = err
+			// Delete failed or ineligible entries BEFORE closing entry.ready
+			// so newcomers never observe a stale failed entry.
+			if err != nil || !eligible {
+				remoteHNSWPackCacheMu.Lock()
+				if remoteHNSWPackCache[key] == entry {
+					delete(remoteHNSWPackCache, key)
+				}
+				remoteHNSWPackCacheMu.Unlock()
+			}
+			close(entry.ready)
+		}()
 	}
-	if len(remoteHNSWPackCache) >= remoteHNSWMaxCachedHandles {
-		clear(remoteHNSWPackCache)
-	}
-	entry := &remoteHNSWPackCacheEntry{ready: make(chan struct{})}
-	remoteHNSWPackCache[key] = entry
 	remoteHNSWPackCacheMu.Unlock()
 
-	handle, eligible, err := openRemoteHNSWPackHandle(ctx, reader, path, def, graph, asset, preloadDocIDHash)
-	entry.handle = handle
-	entry.eligible = eligible
-	entry.err = err
-	close(entry.ready)
-
-	if err != nil || !eligible {
-		remoteHNSWPackCacheMu.Lock()
-		if remoteHNSWPackCache[key] == entry {
-			delete(remoteHNSWPackCache, key)
-		}
-		remoteHNSWPackCacheMu.Unlock()
+	select {
+	case <-entry.ready:
+		return entry.handle, entry.eligible, entry.err
+	case <-ctx.Done():
+		return nil, true, ctx.Err()
 	}
-	return handle, eligible, err
 }
 
 // openRemoteHNSWPackHandle performs Step 1 (4 KiB Header + Section Directory
-// Range GET + CRC32 validation) and Step 2 (1 parallel burst for upper layers
-// + layer-0 offsets + optional docIDHash).
+// Range GET + CRC32 validation) and Step 2 (1 parallel burst for layer-0
+// offsets + optional docIDHash). Upper layers (L >= 1) are demand-paged on hop.
 func openRemoteHNSWPackHandle(
 	ctx context.Context,
 	reader io.ReaderAt,
+	remoteSize int64,
 	path string,
 	def VectorIndexDefinition,
 	graph columnVectorGraphManifestSnapshot,
 	asset columnVectorIndexStateAssetSnapshot,
 	preloadDocIDHash bool,
 ) (*remoteHNSWPackHandle, bool, error) {
-	if asset.Ref.Length <= 0 {
-		return nil, false, nil
+	if asset.Ref.Offset < 0 || asset.Ref.Length <= 0 || (remoteSize > 0 && asset.Ref.Offset > remoteSize-asset.Ref.Length) {
+		return nil, true, fmt.Errorf("collections: remote hnsw_search_pack_v1 asset range [%d,+%d) exceeds remote size=%d", asset.Ref.Offset, asset.Ref.Length, remoteSize)
 	}
 
 	// Step 1: Read first min(4096, asset.Ref.Length) bytes.
@@ -559,6 +632,13 @@ func openRemoteHNSWPackHandle(
 	decodedMetric, err := columnHNSWSearchPackMetricDecode(hnswPackU16(initBuf, columnHNSWSearchPackHeaderMetricOffset))
 	if err != nil {
 		return nil, true, err
+	}
+	wantMetric, err := normalizeVectorMetric(def.Metric)
+	if err != nil {
+		return nil, true, err
+	}
+	if decodedMetric != wantMetric {
+		return nil, true, fmt.Errorf("collections: remote hnsw_search_pack_v1 metric=%q want %q", decodedMetric, wantMetric)
 	}
 	if encoding := hnswPackU16(initBuf, columnHNSWSearchPackHeaderEncodingOffset); encoding != columnHNSWSearchPackEncodingFloat32 {
 		return nil, true, fmt.Errorf("collections: remote hnsw_search_pack_v1 encoding=%d want float32", encoding)
@@ -780,43 +860,27 @@ func openRemoteHNSWPackHandle(
 		hasDocIDHash:    hasDocIDHash,
 		vecCache:        make(map[uint32][]float32),
 		adj0Cache:       make(map[uint32][]uint32),
+		upperAdjCache:   make(map[remoteHNSWUpperAdjKey][]uint32),
+		docIDCache:      make(map[uint32][]byte),
 	}
 
 	if header.Rows == 0 {
 		return handle, true, nil
 	}
 
-	// Step 2: Prefetch layer-0 offsets + upper layers (L >= 1) + optional
-	// docIDHash in ONE parallel ReadRanges burst.
+	// Step 2: Prefetch ONLY layer-0 offsets + optional docIDHash in ONE
+	// parallel ReadRanges burst. Upper layers (L >= 1) are demand-paged per hop.
 	type prefetchItem struct {
-		kind  string
-		layer int
-		sec   columnHNSWSearchPackSection
-		buf   []byte
+		kind string
+		sec  columnHNSWSearchPackSection
+		buf  []byte
 	}
-	var items []prefetchItem
+	items := make([]prefetchItem, 0, 2)
 	items = append(items, prefetchItem{
-		kind:  "adj_off_0",
-		layer: 0,
-		sec:   adjOffsetSecs[0],
-		buf:   make([]byte, adjOffsetSecs[0].Length),
+		kind: "adj_off_0",
+		sec:  adjOffsetSecs[0],
+		buf:  make([]byte, adjOffsetSecs[0].Length),
 	})
-	for layer := 1; layer < header.AdjacencyLayerCount; layer++ {
-		items = append(items, prefetchItem{
-			kind:  "adj_off",
-			layer: layer,
-			sec:   adjOffsetSecs[layer],
-			buf:   make([]byte, adjOffsetSecs[layer].Length),
-		})
-		if adjNeighborSecs[layer].Length > 0 {
-			items = append(items, prefetchItem{
-				kind:  "adj_nbr",
-				layer: layer,
-				sec:   adjNeighborSecs[layer],
-				buf:   make([]byte, adjNeighborSecs[layer].Length),
-			})
-		}
-	}
 	if preloadDocIDHash && hasDocIDHash && docIDHashSec.Length > 0 {
 		items = append(items, prefetchItem{
 			kind: "docid_hash",
@@ -837,8 +901,6 @@ func openRemoteHNSWPackHandle(
 		return nil, true, fmt.Errorf("collections: remote hnsw pack metadata prefetch: %w", err)
 	}
 
-	handle.upperAdjOffsets = make([][]uint64, header.AdjacencyLayerCount)
-	handle.upperAdjNeighbors = make([][]uint32, header.AdjacencyLayerCount)
 	for _, item := range items {
 		if got := internalcrc.Checksum(item.buf); got != item.sec.Checksum {
 			return nil, true, fmt.Errorf("collections: remote hnsw_search_pack_v1 section %s[%d] checksum=%08x want %08x", item.sec.Kind, item.sec.Index, got, item.sec.Checksum)
@@ -846,10 +908,6 @@ func openRemoteHNSWPackHandle(
 		switch item.kind {
 		case "adj_off_0":
 			handle.layer0Offsets = decodeUint64SliceLE(item.buf)
-		case "adj_off":
-			handle.upperAdjOffsets[item.layer] = decodeUint64SliceLE(item.buf)
-		case "adj_nbr":
-			handle.upperAdjNeighbors[item.layer] = decodeUint32SliceLE(item.buf)
 		case "docid_hash":
 			table := decodeUint64SliceLE(item.buf)
 			if err := validateColumnHNSWSearchPackDocIDHashWithContext(ctx, rows64, table); err != nil {
@@ -866,11 +924,6 @@ func openRemoteHNSWPackHandle(
 	for i := 1; i < len(handle.layer0Offsets); i++ {
 		if handle.layer0Offsets[i] < handle.layer0Offsets[i-1] {
 			return nil, true, fmt.Errorf("collections: remote hnsw_search_pack_v1 layer-0 offsets not monotonic at row=%d", i-1)
-		}
-	}
-	for layer := 1; layer < header.AdjacencyLayerCount; layer++ {
-		if err := validateColumnHNSWSearchPackAdjacency(layer, rows64, handle.upperAdjOffsets[layer], handle.upperAdjNeighbors[layer]); err != nil {
-			return nil, true, err
 		}
 	}
 
@@ -1009,6 +1062,57 @@ func (h *remoteHNSWPackHandle) fetchVectors(ctx context.Context, reader io.Reade
 	return out, nil
 }
 
+func (h *remoteHNSWPackHandle) fetchUpperLayerNeighbors(ctx context.Context, reader io.ReaderAt, layer int, ord uint32) ([]uint32, error) {
+	if layer < 1 || layer >= len(h.adjOffsetSecs) || int(ord) >= h.header.Rows {
+		return nil, fmt.Errorf("collections: remote hnsw upper layer=%d ordinal=%d out of bounds", layer, ord)
+	}
+	key := remoteHNSWUpperAdjKey{layer: uint16(layer), ord: ord}
+	h.cacheMu.RLock()
+	if nbrs, ok := h.upperAdjCache[key]; ok {
+		h.cacheMu.RUnlock()
+		return nbrs, nil
+	}
+	h.cacheMu.RUnlock()
+
+	offSec := h.adjOffsetSecs[layer]
+	nbrSec := h.adjNeighborSecs[layer]
+	var offBuf [16]byte
+	offPos := h.baseOffset + int64(offSec.Offset) + int64(ord)*8
+	if err := readRemoteRanges(ctx, reader, []int64{offPos}, []int64{16}, [][]byte{offBuf[:]}); err != nil {
+		return nil, fmt.Errorf("collections: remote hnsw upper layer=%d offset read: %w", layer, err)
+	}
+	start := binary.LittleEndian.Uint64(offBuf[:8])
+	end := binary.LittleEndian.Uint64(offBuf[8:16])
+	if end < start || end > nbrSec.Count {
+		return nil, fmt.Errorf("collections: remote hnsw upper layer=%d ordinal=%d invalid bounds [%d,%d)", layer, ord, start, end)
+	}
+
+	var nbrs []uint32
+	if end > start {
+		byteLen := int64(end-start) * 4
+		buf := make([]byte, byteLen)
+		nbrPos := h.baseOffset + int64(nbrSec.Offset) + int64(start)*4
+		if err := readRemoteRanges(ctx, reader, []int64{nbrPos}, []int64{byteLen}, [][]byte{buf}); err != nil {
+			return nil, fmt.Errorf("collections: remote hnsw upper layer=%d neighbors read: %w", layer, err)
+		}
+		nbrs = decodeUint32SliceLE(buf)
+		rowsU32 := uint32(h.header.Rows)
+		for _, u := range nbrs {
+			if u >= rowsU32 {
+				return nil, fmt.Errorf("collections: remote hnsw upper layer=%d neighbor=%d outside rows=%d", layer, u, rowsU32)
+			}
+		}
+	}
+
+	h.cacheMu.Lock()
+	if len(h.upperAdjCache) >= remoteHNSWMaxCachedUpperAdj {
+		clear(h.upperAdjCache)
+	}
+	h.upperAdjCache[key] = nbrs
+	h.cacheMu.Unlock()
+	return nbrs, nil
+}
+
 func (h *remoteHNSWPackHandle) fetchLayer0Neighbors(ctx context.Context, reader io.ReaderAt, ords []uint32) ([][]uint32, error) {
 	out := make([][]uint32, len(ords))
 	if len(ords) == 0 {
@@ -1093,15 +1197,39 @@ func (h *remoteHNSWPackHandle) fetchDocIDs(ctx context.Context, reader io.Reader
 	if len(ords) == 0 {
 		return nil, nil
 	}
-	offBase := h.baseOffset + int64(h.docIDOffsetsSec.Offset)
-	offsets := make([]int64, len(ords))
-	lengths := make([]int64, len(ords))
-	offDst := make([][]byte, len(ords))
-	slab := make([]byte, len(ords)*16)
+	out := make([][]byte, len(ords))
+	var missPositions []int
+	var uniqueMissing []uint32
+	seenMissing := make(map[uint32]int)
+
+	h.cacheMu.RLock()
 	for i, ord := range ords {
 		if int(ord) >= h.header.Rows {
+			h.cacheMu.RUnlock()
 			return nil, fmt.Errorf("collections: remote hnsw docID ordinal=%d outside rows=%d", ord, h.header.Rows)
 		}
+		if cached, ok := h.docIDCache[ord]; ok {
+			out[i] = append([]byte(nil), cached...)
+			continue
+		}
+		missPositions = append(missPositions, i)
+		if _, exists := seenMissing[ord]; !exists {
+			seenMissing[ord] = len(uniqueMissing)
+			uniqueMissing = append(uniqueMissing, ord)
+		}
+	}
+	h.cacheMu.RUnlock()
+
+	if len(uniqueMissing) == 0 {
+		return out, nil
+	}
+
+	offBase := h.baseOffset + int64(h.docIDOffsetsSec.Offset)
+	offsets := make([]int64, len(uniqueMissing))
+	lengths := make([]int64, len(uniqueMissing))
+	offDst := make([][]byte, len(uniqueMissing))
+	slab := make([]byte, len(uniqueMissing)*16)
+	for i, ord := range uniqueMissing {
 		offsets[i] = offBase + int64(ord)*8
 		lengths[i] = 16
 		offDst[i] = slab[i*16 : (i+1)*16]
@@ -1111,14 +1239,14 @@ func (h *remoteHNSWPackHandle) fetchDocIDs(ctx context.Context, reader io.Reader
 	}
 
 	bytesBase := h.baseOffset + int64(h.docIDBytesSec.Offset)
-	byteOffsets := make([]int64, len(ords))
-	byteLengths := make([]int64, len(ords))
-	idDst := make([][]byte, len(ords))
-	for i := range ords {
+	byteOffsets := make([]int64, len(uniqueMissing))
+	byteLengths := make([]int64, len(uniqueMissing))
+	idDst := make([][]byte, len(uniqueMissing))
+	for i, ord := range uniqueMissing {
 		start := binary.LittleEndian.Uint64(offDst[i][:8])
 		end := binary.LittleEndian.Uint64(offDst[i][8:16])
 		if end < start || end > h.docIDBytesSec.Length {
-			return nil, fmt.Errorf("collections: remote hnsw docID ordinal=%d invalid bounds [%d,%d)", ords[i], start, end)
+			return nil, fmt.Errorf("collections: remote hnsw docID ordinal=%d invalid bounds [%d,%d)", ord, start, end)
 		}
 		byteOffsets[i] = bytesBase + int64(start)
 		byteLengths[i] = int64(end - start)
@@ -1127,7 +1255,21 @@ func (h *remoteHNSWPackHandle) fetchDocIDs(ctx context.Context, reader io.Reader
 	if err := readRemoteRanges(ctx, reader, byteOffsets, byteLengths, idDst); err != nil {
 		return nil, fmt.Errorf("collections: remote hnsw docID bytes read: %w", err)
 	}
-	return idDst, nil
+
+	h.cacheMu.Lock()
+	if len(h.docIDCache)+len(uniqueMissing) > remoteHNSWMaxCachedDocIDs {
+		clear(h.docIDCache)
+	}
+	for i, ord := range uniqueMissing {
+		h.docIDCache[ord] = idDst[i]
+	}
+	h.cacheMu.Unlock()
+
+	for _, pos := range missPositions {
+		ord := ords[pos]
+		out[pos] = append([]byte(nil), idDst[seenMissing[ord]]...)
+	}
+	return out, nil
 }
 
 type remoteHNSWCandidate struct {
@@ -1177,6 +1319,7 @@ func (h *remoteHNSWPackHandle) searchWavefront(
 	reader io.ReaderAt,
 	normalizedQuery []float32,
 	ef int,
+	waveWidth int,
 	allowBitset []uint64,
 ) ([]remoteHNSWCandidate, VectorIndexSearchStats, error) {
 	var stats VectorIndexSearchStats
@@ -1187,6 +1330,9 @@ func (h *remoteHNSWPackHandle) searchWavefront(
 	if ef > rows {
 		ef = rows
 	}
+	if waveWidth < remoteHNSWWavefrontWidth {
+		waveWidth = remoteHNSWWavefrontWidth
+	}
 
 	curr := uint32(h.header.EntryOrdinal)
 	entryVecs, err := h.fetchVectors(ctx, reader, []uint32{curr})
@@ -1196,19 +1342,19 @@ func (h *remoteHNSWPackHandle) searchWavefront(
 	currScore := scoreRemoteHNSWVector(h.header.Metric, normalizedQuery, entryVecs[0])
 	stats.VisitedNodes++
 
-	// Upper layers (maxLayer -> 1): greedy descent.
+	// Upper layers (maxLayer -> 1): demand-paged greedy descent.
 	for layer := h.header.MaxLayer; layer >= 1; layer-- {
-		offsets := h.upperAdjOffsets[layer]
-		neighbors := h.upperAdjNeighbors[layer]
 		for {
 			if err := ctx.Err(); err != nil {
 				return nil, stats, err
 			}
-			start, end := offsets[curr], offsets[curr+1]
-			if start >= end {
+			nbrs, err := h.fetchUpperLayerNeighbors(ctx, reader, layer, curr)
+			if err != nil {
+				return nil, stats, err
+			}
+			if len(nbrs) == 0 {
 				break
 			}
-			nbrs := neighbors[start:end]
 			stats.Edges += uint64(len(nbrs))
 			stats.VisitedEdges += uint64(len(nbrs))
 
@@ -1249,15 +1395,15 @@ func (h *remoteHNSWPackHandle) searchWavefront(
 		heap.Push(&results, entryCand)
 	}
 
-	waveOrds := make([]uint32, 0, remoteHNSWWavefrontWidth)
-	unvisited := make([]uint32, 0, remoteHNSWWavefrontWidth*h.header.M*2)
+	waveOrds := make([]uint32, 0, waveWidth)
+	unvisited := make([]uint32, 0, waveWidth*h.header.M*2)
 
 	for len(candidates) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
 		}
 		waveOrds = waveOrds[:0]
-		for len(waveOrds) < remoteHNSWWavefrontWidth && len(candidates) > 0 {
+		for len(waveOrds) < waveWidth && len(candidates) > 0 {
 			if len(results) >= ef && !remoteCandidateBetter(candidates[0], results[0]) {
 				break
 			}
@@ -1356,7 +1502,7 @@ func (h *remoteHNSWPackHandle) searchUnfiltered(
 	if ef < opts.TopK {
 		ef = opts.TopK
 	}
-	candidates, stats, err := h.searchWavefront(ctx, reader, normalizedQuery, ef, nil)
+	candidates, stats, err := h.searchWavefront(ctx, reader, normalizedQuery, ef, remoteHNSWWavefrontWidth, nil)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -1455,11 +1601,27 @@ func (h *remoteHNSWPackHandle) searchFiltered(
 	if ef < opts.TopK {
 		ef = opts.TopK
 	}
+	selectivity := float64(eligibleCount) / float64(rows)
+	if selectivity <= filteredVectorBitmapGatedMaxSelect {
+		ef = min(max(ef*2, 128), 512)
+	}
 	if ef > rows {
 		ef = rows
 	}
 
-	candidates, waveStats, err := h.searchWavefront(ctx, reader, normalizedQuery, ef, allowBitset)
+	waveWidth := remoteHNSWWavefrontWidth
+	if selectivity > 0 {
+		adaptive := int(float64(remoteHNSWWavefrontWidth) / selectivity)
+		if adaptive < remoteHNSWWavefrontWidth {
+			adaptive = remoteHNSWWavefrontWidth
+		}
+		if adaptive > remoteHNSWMaxFilteredWavefrontWidth {
+			adaptive = remoteHNSWMaxFilteredWavefrontWidth
+		}
+		waveWidth = adaptive
+	}
+
+	candidates, waveStats, err := h.searchWavefront(ctx, reader, normalizedQuery, ef, waveWidth, allowBitset)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -1547,13 +1709,15 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 				if entry == 0 {
 					break
 				}
+				rawOrd := uint32(entry)
+				if rawOrd == 0 || uint64(rawOrd-1) >= uint64(rows) {
+					return nil, stats, fmt.Errorf("collections: remote hnsw_search_pack_v1 document_id_hash corrupt ordinal=%d outside rows=%d", uint64(rawOrd)-1, rows)
+				}
 				if (entry >> 32) == tag {
-					ord := uint32(entry) - 1
-					if int(ord) < rows {
-						if _, dup := seenCand[ord]; !dup {
-							seenCand[ord] = struct{}{}
-							candOrds = append(candOrds, ord)
-						}
+					ord := rawOrd - 1
+					if _, dup := seenCand[ord]; !dup {
+						seenCand[ord] = struct{}{}
+						candOrds = append(candOrds, ord)
 					}
 				}
 				pos = (pos + 1) & mask
@@ -1626,13 +1790,15 @@ func (h *remoteHNSWPackHandle) searchTinyFilterDirect(
 						done[ref.probeIdx] = true
 						break
 					}
+					rawOrd := uint32(entry)
+					if rawOrd == 0 || uint64(rawOrd-1) >= uint64(rows) {
+						return nil, stats, fmt.Errorf("collections: remote hnsw_search_pack_v1 document_id_hash corrupt ordinal=%d outside rows=%d", uint64(rawOrd)-1, rows)
+					}
 					if (entry >> 32) == ps.tag {
-						ord := uint32(entry) - 1
-						if int(ord) < rows {
-							if _, dup := seenCand[ord]; !dup {
-								seenCand[ord] = struct{}{}
-								candOrds = append(candOrds, ord)
-							}
+						ord := rawOrd - 1
+						if _, dup := seenCand[ord]; !dup {
+							seenCand[ord] = struct{}{}
+							candOrds = append(candOrds, ord)
 						}
 					}
 				}

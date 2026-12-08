@@ -327,7 +327,25 @@ func TestRemoteDemandPagedHNSW_UnfilteredAndFilteredParity(t *testing.T) {
 		t.Fatalf("cold filtered read %d / %d bytes (%.1f%%) >= 70%% of pack size", coldBytesRead, packSize, ratio*100)
 	}
 
-	// Second warm query on the same collection must issue 0 additional header/metadata reads.
+	// Second warm query on the same collection must issue 0 additional header/metadata reads,
+	// and repeating the exact same query must issue 0 remote reads (vectors + adj + docIDs all cached).
+	tracker.reset()
+	warmSameResp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: fix.def.Name,
+		Query:     query,
+		TopK:      topK,
+		EfSearch:  32,
+	}, tenantAllowSet)
+	if err != nil {
+		t.Fatalf("remote warm repeat filtered search: %v", err)
+	}
+	if len(warmSameResp.Results) != topK {
+		t.Fatalf("warm repeat filtered len=%d want %d", len(warmSameResp.Results), topK)
+	}
+	if got := tracker.bytesRead.Load(); got != 0 {
+		t.Fatalf("warm repeat query read %d bytes, want 0 (full cache hit)", got)
+	}
+
 	tracker.reset()
 	warmResp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
 		IndexName: fix.def.Name,
@@ -449,6 +467,28 @@ func TestRemoteDemandPagedHNSW_CorruptHeaderFailsClosed(t *testing.T) {
 		})
 		if err == nil {
 			t.Fatalf("expected corrupt directory CRC to fail closed, got nil error")
+		}
+	})
+
+	t.Run("truncated_remote_asset", func(t *testing.T) {
+		truncatedSize := fix.packAsset.Ref.Offset + fix.packAsset.Ref.Length - 64
+		if truncatedSize <= 0 {
+			truncatedSize = 1
+		}
+		tracker := &countingRemoteBatchReader{data: fix.packBytes[:truncatedSize], packOffset: fix.packAsset.Ref.Offset}
+		unreg := remotecolumn.Register(fix.packPath, truncatedSize, tracker, nil)
+		defer func() { _ = unreg() }()
+		clearRemoteHNSWPackCacheForTest()
+
+		_, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+			Context:   ctx,
+			IndexName: fix.def.Name,
+			Query:     fix.vecs[0],
+			TopK:      5,
+			EfSearch:  32,
+		})
+		if err == nil {
+			t.Fatalf("expected truncated remote asset to fail closed, got nil error")
 		}
 	})
 }
