@@ -4902,6 +4902,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	var usings []Expr
 	dropIdx := map[string]bool{}
 	var droppedSerial []string
+	var droppedUserTypeCols []string
+	retypedUserTypes := map[string]string{}
+	targetEnumByCol := map[string]*persistedUserType{}
 	for _, act := range stmt.Actions {
 		switch act.Kind {
 		case AlterActionAddCheck:
@@ -5021,6 +5024,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.AutoIncrement {
 				droppedSerial = append(droppedSerial, c.def.Name)
 			}
+			droppedUserTypeCols = append(droppedUserTypeCols, c.def.Name)
+			delete(retypedUserTypes, c.def.Name)
+			delete(targetEnumByCol, c.def.Name)
 			plan = append(plan[:i], plan[i+1:]...)
 		case AlterActionSetDefault:
 			return fmt.Errorf("%w: ALTER COLUMN SET DEFAULT is not supported (column defaults are not persisted)", ErrUnsupportedSQL)
@@ -5046,9 +5052,25 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if len(alterIndexesOnColumn(meta, c.def.Name)) > 0 {
 				return fmt.Errorf("%w: cannot change type of indexed column %q (drop the index first)", ErrUnsupportedSQL, c.def.Name)
 			}
-			mc, mErr := mapSQLColumnTypeWithMgr(mgr, ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims})
+			colDef := ColumnDef{Name: c.def.Name, TypeName: act.TypeName, VectorDims: act.VectorDims}
+			mc, mErr := mapSQLColumnTypeWithMgr(mgr, colDef)
 			if mErr != nil {
 				return mErr
+			}
+			targetUT, isUserType, uErr := lookupUserTypeForColumnDef(mgr, colDef)
+			if uErr != nil {
+				return uErr
+			}
+			if isUserType {
+				retypedUserTypes[c.def.Name] = targetUT.Name
+				if targetUT.Kind == UserTypeEnum {
+					targetEnumByCol[c.def.Name] = targetUT
+				} else {
+					delete(targetEnumByCol, c.def.Name)
+				}
+			} else {
+				retypedUserTypes[c.def.Name] = ""
+				delete(targetEnumByCol, c.def.Name)
 			}
 			if mc.isVector || c.def.Type == collections.RowColFloat32Vector {
 				return fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
@@ -5139,6 +5161,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
+			}
+			if ut, ok := targetEnumByCol[c.def.Name]; ok {
+				if err := validateRowValueForEnum(ut, rv); err != nil {
+					return err
+				}
 			}
 			out[j] = rv
 		}
@@ -5236,6 +5263,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	for _, name := range droppedSerial {
 		initColumnSerialSequence(mgr, stmt.Table, name, 0)
+	}
+	if err := updateTableColumnUserTypesAfterAlter(ctx, mgr, stmt.Table, droppedUserTypeCols, retypedUserTypes); err != nil {
+		return err
 	}
 	return nil
 }

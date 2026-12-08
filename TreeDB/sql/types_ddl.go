@@ -21,6 +21,7 @@ import (
 const (
 	reservedTypesCollection = "_treedb_sql_types"
 	typeLookupPrefix        = "\x00pgtype\x00"
+	typeTxColLookupPrefix   = "\x00pgtype_txcol\x00"
 
 	typeSQLStateInvalidTextRepresentation = "22P02"
 	typeSQLStateDuplicateColumn           = "42701"
@@ -397,7 +398,12 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked && unlock != nil {
+			unlock()
+		}
+	}()
 
 	col, err := mgr.OpenCollection(reservedTypesCollection)
 	if err != nil {
@@ -474,8 +480,8 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 		}
 	}
 
-	var updatedBindings []*persistedTableTypeBindings
 	var deleteBindingTables []string
+	tableColsToDrop := make(map[string][]string)
 	for _, b := range allBindings {
 		exists, tErr := tableExists(mgr, b.Table)
 		if tErr != nil {
@@ -485,36 +491,52 @@ func ExecDropType(ctx context.Context, mgr *collections.CollectionManager, stmt 
 			deleteBindingTables = append(deleteBindingTables, b.Table)
 			continue
 		}
-		changed := false
 		for colName, typeName := range b.Columns {
 			if _, dropping := dropSet[typeName]; dropping {
 				if !stmt.Cascade {
 					return typeErr(typeSQLStateDependentObjects, "cannot drop type %s because other objects depend on it", typeName)
 				}
-				delete(b.Columns, colName)
-				changed = true
+				tableColsToDrop[b.Table] = append(tableColsToDrop[b.Table], colName)
 			}
 		}
-		if changed {
-			if len(b.Columns) == 0 {
-				deleteBindingTables = append(deleteBindingTables, b.Table)
-			} else {
-				updatedBindings = append(updatedBindings, b)
+	}
+
+	if len(tableColsToDrop) > 0 {
+		// Release the types catalog lock before invoking ALTER TABLE DROP COLUMN
+		// (which acquires the DDL barrier lock and updates _treedb_sql_types).
+		locked = false
+		unlock()
+		for tbl, colNames := range tableColsToDrop {
+			actions := make([]AlterTableAction, len(colNames))
+			for i, colName := range colNames {
+				actions[i] = AlterTableAction{
+					Kind:     AlterActionDropColumn,
+					Column:   colName,
+					IfExists: true,
+					Cascade:  true,
+				}
 			}
+			if err := ExecAlterTable(ctx, mgr, &AlterTableStmt{Table: tbl, Actions: actions}); err != nil {
+				return err
+			}
+		}
+		var lErr error
+		unlock, lErr = acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+		if lErr != nil {
+			return lErr
+		}
+		locked = true
+		col, err = mgr.OpenCollection(reservedTypesCollection)
+		if err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				return nil
+			}
+			return err
 		}
 	}
 
 	for _, tbl := range deleteBindingTables {
 		if err := col.Delete([]byte("col:" + tbl)); err != nil {
-			return err
-		}
-	}
-	for _, b := range updatedBindings {
-		payload, err := json.Marshal(b)
-		if err != nil {
-			return err
-		}
-		if err := putTypesDoc(col, []byte("col:"+b.Table), payload); err != nil {
 			return err
 		}
 	}
@@ -621,9 +643,149 @@ func deleteTableColumnUserTypes(ctx context.Context, mgr *collections.Collection
 	return col.Delete([]byte("col:" + tableName))
 }
 
+func lookupUserTypeForColumnDef(mgr *collections.CollectionManager, col ColumnDef) (*persistedUserType, bool, error) {
+	if _, err := mapSQLColumnType(col); err == nil {
+		return nil, false, nil
+	}
+	return lookupUserType(mgr, col.TypeName)
+}
+
+func collectColumnUserTypes(mgr *collections.CollectionManager, cols []ColumnDef) (map[string]string, error) {
+	if mgr == nil || len(cols) == 0 {
+		return nil, nil
+	}
+	var bindings map[string]string
+	for _, col := range cols {
+		ut, ok, err := lookupUserTypeForColumnDef(mgr, col)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if bindings == nil {
+				bindings = make(map[string]string)
+			}
+			bindings[col.Name] = ut.Name
+		}
+	}
+	return bindings, nil
+}
+
+func cloneTxTypeBindings(src map[string]map[string]string) map[string]map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]map[string]string, len(src))
+	for tbl, cols := range src {
+		if cols == nil {
+			dst[tbl] = nil
+			continue
+		}
+		cp := make(map[string]string, len(cols))
+		for k, v := range cols {
+			cp[k] = v
+		}
+		dst[tbl] = cp
+	}
+	return dst
+}
+
+func persistTableColumnBindingsMap(ctx context.Context, mgr *collections.CollectionManager, tableName string, bindings map[string]string) error {
+	if mgr == nil || tableName == "" {
+		return nil
+	}
+	if len(bindings) == 0 {
+		return deleteTableColumnUserTypes(ctx, mgr, tableName)
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := openOrCreateTypesCollection(mgr)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(persistedTableTypeBindings{Table: tableName, Columns: bindings})
+	if err != nil {
+		return err
+	}
+	return putTypesDoc(col, []byte("col:"+tableName), payload)
+}
+
+func updateTableColumnUserTypesAfterAlter(ctx context.Context, mgr *collections.CollectionManager, tableName string, dropped []string, retyped map[string]string) error {
+	if mgr == nil || tableName == "" || (len(dropped) == 0 && len(retyped) == 0) {
+		return nil
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, reservedTypesCollection)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	col, err := mgr.OpenCollection(reservedTypesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			hasNew := false
+			for _, tn := range retyped {
+				if tn != "" {
+					hasNew = true
+					break
+				}
+			}
+			if !hasNew {
+				return nil
+			}
+			col, err = openOrCreateTypesCollection(mgr)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	id := []byte("col:" + tableName)
+	b := persistedTableTypeBindings{Table: tableName, Columns: make(map[string]string)}
+	if raw, err := col.Get(id); err != nil {
+		return err
+	} else if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &b)
+		if b.Columns == nil {
+			b.Columns = make(map[string]string)
+		}
+	}
+	for _, colName := range dropped {
+		delete(b.Columns, colName)
+	}
+	for colName, typeName := range retyped {
+		if typeName == "" {
+			delete(b.Columns, colName)
+		} else {
+			b.Columns[colName] = typeName
+		}
+	}
+	if len(b.Columns) == 0 {
+		return col.Delete(id)
+	}
+	payload, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return putTypesDoc(col, id, payload)
+}
+
 func loadTableEnumColumns(mgr *collections.CollectionManager, tableName string) (map[string]*persistedUserType, error) {
+	return loadTableEnumColumnsCtx(context.Background(), mgr, tableName)
+}
+
+func loadTableEnumColumnsCtx(ctx context.Context, mgr *collections.CollectionManager, tableName string) (map[string]*persistedUserType, error) {
 	if mgr == nil || tableName == "" {
 		return nil, nil
+	}
+	var colMap map[string]string
+	if lookup := SessionParamLookupFromContext(ctx); lookup != nil {
+		if raw, ok := lookup(typeTxColLookupPrefix + tableName); ok {
+			if raw == "" {
+				return nil, nil
+			}
+			_ = json.Unmarshal([]byte(raw), &colMap)
+		}
 	}
 	col, err := mgr.OpenCollection(reservedTypesCollection)
 	if err != nil {
@@ -632,16 +794,19 @@ func loadTableEnumColumns(mgr *collections.CollectionManager, tableName string) 
 		}
 		return nil, err
 	}
-	raw, err := col.Get([]byte("col:" + tableName))
-	if err != nil || len(raw) == 0 {
-		return nil, err
-	}
-	var b persistedTableTypeBindings
-	if json.Unmarshal(raw, &b) != nil || len(b.Columns) == 0 {
-		return nil, nil
+	if colMap == nil {
+		raw, err := col.Get([]byte("col:" + tableName))
+		if err != nil || len(raw) == 0 {
+			return nil, err
+		}
+		var b persistedTableTypeBindings
+		if json.Unmarshal(raw, &b) != nil || len(b.Columns) == 0 {
+			return nil, nil
+		}
+		colMap = b.Columns
 	}
 	var out map[string]*persistedUserType
-	for colName, typeName := range b.Columns {
+	for colName, typeName := range colMap {
 		tRaw, err := col.Get([]byte("type:" + typeName))
 		if err != nil {
 			return nil, err
@@ -678,6 +843,19 @@ func (c *sqlConn) withTypeSession(ctx context.Context) context.Context {
 				return "", false
 			}
 			return string(b), true
+		}
+		if strings.HasPrefix(key, typeTxColLookupPrefix) && c.activeTx != nil && c.txTypeBindings != nil {
+			tbl := key[len(typeTxColLookupPrefix):]
+			if cols, ok := c.txTypeBindings[tbl]; ok {
+				if len(cols) == 0 {
+					return "", true
+				}
+				b, err := json.Marshal(cols)
+				if err != nil {
+					return "", false
+				}
+				return string(b), true
+			}
 		}
 		if prev != nil {
 			return prev(key)
@@ -759,11 +937,11 @@ func validateRowValueForEnum(ut *persistedUserType, rv collections.RowValue) err
 	return typeErr(typeSQLStateInvalidTextRepresentation, "invalid input value for enum %s: %q", ut.Name, rv.String)
 }
 
-func validateUpdateOpsEnumColumns(mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) error {
+func validateUpdateOpsEnumColumns(ctx context.Context, mgr *collections.CollectionManager, table string, ops []compiledUpdateOp) error {
 	if mgr == nil || table == "" || len(ops) == 0 {
 		return nil
 	}
-	enumCols, err := loadTableEnumColumns(mgr, table)
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, table)
 	if err != nil || len(enumCols) == 0 {
 		return err
 	}

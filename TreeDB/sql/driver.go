@@ -623,6 +623,7 @@ type sqlSavepoint struct {
 	stagedTemplateJSON      map[string]map[string][]byte
 	txDDLOpsLen             int
 	txTempTables            map[string]bool
+	txTypeBindings          map[string]map[string]string
 	txConstraintMode        map[string]bool
 	txConstraintAllDeferred *bool
 	txDeferredFKChecksLen   int
@@ -639,6 +640,7 @@ type sqlConn struct {
 	savepoints                []sqlSavepoint
 	txDDLOps                  []txDDLOp
 	txTempTables              map[string]bool
+	txTypeBindings            map[string]map[string]string
 	txConstraintMode          map[string]bool
 	txConstraintAllDeferred   *bool
 	txDeferredFKChecks        []deferredFKCheck

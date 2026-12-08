@@ -1132,6 +1132,11 @@ func execInsertOnConflictInTxWithTargetInner(
 		)
 		if meta.Options.RowSchema != nil {
 			schema := meta.Options.RowSchema
+			enumCols, eLoadErr := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
+			if eLoadErr != nil {
+				rollbackStmt()
+				return 0, target, nil, eLoadErr
+			}
 			updatedRow := make([]collections.RowValue, len(schema.Columns))
 			for cIdx, colDef := range schema.Columns {
 				curVal, ok := existingFields[colDef.Name]
@@ -1174,14 +1179,20 @@ func execInsertOnConflictInTxWithTargetInner(
 							rv = copied
 						}
 					} else {
-						rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
+						rv, rErr = evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef, mgr)
 					}
 				} else {
-					rv, rErr = evalExprToRowValue(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef)
+					rv, rErr = evalExprToRowValueWithMgr(&LiteralExpr{Val: evaluatedVals[aIdx]}, nil, colDef, mgr)
 				}
 				if rErr != nil {
 					rollbackStmt()
 					return 0, target, nil, rErr
+				}
+				if ut, isEnum := enumCols[colDef.Name]; isEnum {
+					if vErr := validateRowValueForEnum(ut, rv); vErr != nil {
+						rollbackStmt()
+						return 0, target, nil, vErr
+					}
 				}
 				if colDef.PrimaryKey {
 					newID, idErr := rowValueToIDBytes(colDef, rv)

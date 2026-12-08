@@ -230,7 +230,7 @@ func ExecUpdate(
 			return 0, stats, err
 		}
 		for _, rowOps := range allOps {
-			if err := validateUpdateOpsEnumColumns(mgr, stmt.Table, rowOps); err != nil {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
 				return 0, stats, err
 			}
 		}
@@ -253,7 +253,7 @@ func ExecUpdate(
 	}
 
 	// Compile assignments into structured patch ops.
-	ops, err := compileUpdateOpsWithMgr(stmt.Assignments, params, schema, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -421,10 +421,10 @@ type compiledUpdateOp struct {
 }
 
 func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
-	return compileUpdateOpsWithMgr(assignments, params, schema, nil, "")
+	return compileUpdateOpsWithMgr(context.Background(), assignments, params, schema, nil, "")
 }
 
-func compileUpdateOpsWithMgr(assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
+func compileUpdateOpsWithMgr(ctx context.Context, assignments []Assignment, params []ParamValue, schema *collections.RowSchema, mgr *collections.CollectionManager, table string) ([]compiledUpdateOp, error) {
 	ops := make([]compiledUpdateOp, 0, len(assignments))
 	for _, a := range assignments {
 		if a.Column == "_id" {
@@ -564,7 +564,7 @@ func compileUpdateOpsWithMgr(assignments []Assignment, params []ParamValue, sche
 		}
 		ops = append(ops, op)
 	}
-	if err := validateUpdateOpsEnumColumns(mgr, table, ops); err != nil {
+	if err := validateUpdateOpsEnumColumns(ctx, mgr, table, ops); err != nil {
 		return nil, err
 	}
 	return ops, nil
@@ -2711,7 +2711,7 @@ func prepareInsertRowSchema(
 		}
 	}
 
-	enumCols, err := loadTableEnumColumns(mgr, stmt.Table)
+	enumCols, err := loadTableEnumColumnsCtx(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, nil, err
 	}

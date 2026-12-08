@@ -1681,7 +1681,7 @@ func execUpdateReturning(
 			return nil, stats, err
 		}
 		for _, rowOps := range allOps {
-			if err := validateUpdateOpsEnumColumns(mgr, stmt.Table, rowOps); err != nil {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
 				return nil, stats, err
 			}
 		}
@@ -1741,7 +1741,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
-	ops, err := compileUpdateOpsWithMgr(stmt.Assignments, params, schema, mgr, stmt.Table)
+	ops, err := compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, schema, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}

@@ -184,6 +184,14 @@ func (c *sqlConn) execCreateTableInTx(ctx context.Context, stmt *CreateTableStmt
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		return nil, err
 	}
+	colBindings, err := collectColumnUserTypes(c.connector.mgr, stmt.Columns)
+	if err != nil {
+		return nil, err
+	}
+	if c.txTypeBindings == nil {
+		c.txTypeBindings = make(map[string]map[string]string)
+	}
+	c.txTypeBindings[stmt.Name] = colBindings
 	if stmt.Temporary {
 		if c.txTempTables == nil {
 			c.txTempTables = make(map[string]bool)
@@ -267,6 +275,14 @@ func (c *sqlConn) execCreateTableAsSelectInTx(ctx context.Context, stmt *CreateT
 	if err := c.activeTx.StageCreateCollection(meta); err != nil {
 		return nil, err
 	}
+	colBindings, err := collectColumnUserTypes(c.connector.mgr, stmt.Columns)
+	if err != nil {
+		return nil, err
+	}
+	if c.txTypeBindings == nil {
+		c.txTypeBindings = make(map[string]map[string]string)
+	}
+	c.txTypeBindings[stmt.Name] = colBindings
 	if stmt.Temporary {
 		if c.txTempTables == nil {
 			c.txTempTables = make(map[string]bool)
@@ -321,6 +337,10 @@ func (c *sqlConn) execDropTableInTx(ctx context.Context, stmt *DropTableStmt) (d
 	}
 	delete(c.stagedTemplateJSON, stmt.Name)
 	delete(c.txTempTables, stmt.Name)
+	if c.txTypeBindings == nil {
+		c.txTypeBindings = make(map[string]map[string]string)
+	}
+	c.txTypeBindings[stmt.Name] = nil
 	return driver.RowsAffected(0), nil
 }
 
@@ -1118,6 +1138,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	}
 	ddlOps := c.txDDLOps
 	tempTables := c.txTempTables
+	typeBindings := c.txTypeBindings
 	stagedTemplateJSON := c.stagedTemplateJSON
 	unlockRead := c.detachTxDDLUnlock()
 	c.clearActiveTx(tx)
@@ -1138,7 +1159,7 @@ func (c *sqlConn) commitActiveTx(ctx context.Context, tx *collections.Transactio
 	// Release shared DDL read lock before acquiring exclusive DDL barrier lock
 	// so concurrent transactions can never deadlock on lock upgrade.
 	releaseTxDDLUnlock(unlockRead)
-	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, stagedTemplateJSON)
+	return c.commitActiveTxWithDDL(ctx, tx, ddlOps, tempTables, typeBindings, stagedTemplateJSON)
 }
 
 func (c *sqlConn) commitActiveTxWithDDL(
@@ -1146,6 +1167,7 @@ func (c *sqlConn) commitActiveTxWithDDL(
 	tx *collections.Transaction,
 	ddlOps []txDDLOp,
 	tempTables map[string]bool,
+	typeBindings map[string]map[string]string,
 	stagedTemplateJSON map[string]map[string][]byte,
 ) error {
 	mgr := c.connector.mgr
@@ -1391,11 +1413,22 @@ func (c *sqlConn) commitActiveTxWithDDL(
 		}
 		if dropped {
 			resetTableSerialSequences(mgr, st.Name)
+			_ = deleteTableColumnUserTypes(ctx, mgr, st.Name)
 			tempTableOwnerMu.Lock()
 			delete(tempTableOwners, makeTableLockKey(mgr, st.Name))
 			tempTableOwnerMu.Unlock()
 		}
 		c.untrackTempTable(st.Name)
+	}
+
+	for tbl, cols := range typeBindings {
+		if droppedSet[tbl] || len(cols) == 0 {
+			_ = deleteTableColumnUserTypes(ctx, mgr, tbl)
+			continue
+		}
+		if err := persistTableColumnBindingsMap(ctx, mgr, tbl, cols); err != nil {
+			return err
+		}
 	}
 
 	return nil

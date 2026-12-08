@@ -252,6 +252,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txTypeBindings = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
@@ -269,6 +270,7 @@ func (c *sqlConn) abortActiveTx() error {
 		c.savepoints = nil
 		c.txDDLOps = nil
 		c.txTempTables = nil
+		c.txTypeBindings = nil
 		c.txConstraintMode = nil
 		c.txConstraintAllDeferred = nil
 		c.txDeferredFKChecks = nil
@@ -286,6 +288,7 @@ func (c *sqlConn) abortActiveTx() error {
 	c.savepoints = nil
 	c.txDDLOps = nil
 	c.txTempTables = nil
+	c.txTypeBindings = nil
 	c.txConstraintMode = nil
 	c.txConstraintAllDeferred = nil
 	c.txDeferredFKChecks = nil
@@ -473,6 +476,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 			stagedTemplateJSON:      cloneStagedTemplateJSON(c.stagedTemplateJSON),
 			txDDLOpsLen:             len(c.txDDLOps),
 			txTempTables:            cloneStringBoolMap(c.txTempTables),
+			txTypeBindings:          cloneTxTypeBindings(c.txTypeBindings),
 			txConstraintMode:        cloneStringBoolMap(c.txConstraintMode),
 			txConstraintAllDeferred: cloneBoolPtr(c.txConstraintAllDeferred),
 			txDeferredFKChecksLen:   len(c.txDeferredFKChecks),
@@ -490,6 +494,7 @@ func (c *sqlConn) execSQLSavepointControl(ctx context.Context, kind sqlTxnContro
 					c.txDDLOps = c.txDDLOps[:c.savepoints[i].txDDLOpsLen]
 				}
 				c.txTempTables = cloneStringBoolMap(c.savepoints[i].txTempTables)
+				c.txTypeBindings = cloneTxTypeBindings(c.savepoints[i].txTypeBindings)
 				c.txConstraintMode = cloneStringBoolMap(c.savepoints[i].txConstraintMode)
 				c.txConstraintAllDeferred = cloneBoolPtr(c.savepoints[i].txConstraintAllDeferred)
 				if c.savepoints[i].txDeferredFKChecksLen <= len(c.txDeferredFKChecks) {
@@ -1446,7 +1451,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			return nil, err
 		}
 		for _, rowOps := range perRowOps {
-			if err := validateUpdateOpsEnumColumns(c.connector.mgr, stmt.Table, rowOps); err != nil {
+			if err := validateUpdateOpsEnumColumns(ctx, c.connector.mgr, stmt.Table, rowOps); err != nil {
 				return nil, err
 			}
 		}
@@ -1456,7 +1461,7 @@ func (c *sqlConn) execUpdateReturningInTx(
 			return nil, err
 		}
 		var err error
-		singleOps, err = compileUpdateOpsWithMgr(stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
+		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, c.connector.mgr, stmt.Table)
 		if err != nil {
 			return nil, err
 		}
@@ -2171,14 +2176,14 @@ func execUpdateInTx(
 			return 0, err
 		}
 		for _, rowOps := range perRowOps {
-			if err := validateUpdateOpsEnumColumns(mgr, stmt.Table, rowOps); err != nil {
+			if err := validateUpdateOpsEnumColumns(ctx, mgr, stmt.Table, rowOps); err != nil {
 				return 0, err
 			}
 		}
 		ids = joinRes.matchedIDs
 	} else {
 		var err error
-		singleOps, err = compileUpdateOpsWithMgr(stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
+		singleOps, err = compileUpdateOpsWithMgr(ctx, stmt.Assignments, params, meta.Options.RowSchema, mgr, stmt.Table)
 		if err != nil {
 			return 0, err
 		}

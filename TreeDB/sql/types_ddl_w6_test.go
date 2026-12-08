@@ -161,7 +161,7 @@ func TestTypesDDLW6_CompositeAndDropType(t *testing.T) {
 	_, err = db.Exec(`DROP TYPE item_spec`)
 	w6TypesWantSQLState(t, err, "2BP01", `cannot drop type item_spec`)
 
-	// DROP TYPE CASCADE succeeds and drops dependent composite type too.
+	// DROP TYPE CASCADE succeeds, drops dependent composite type, and drops dependent table column.
 	w6TypesMustExec(t, db, `DROP TYPE color CASCADE`)
 	var dummy string
 	if err := db.QueryRow(`SELECT 'red'::color`).Scan(&dummy); err == nil {
@@ -169,6 +169,13 @@ func TestTypesDDLW6_CompositeAndDropType(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT '(a,1,red)'::item_spec`).Scan(&dummy); err == nil {
 		t.Fatalf("expected error casting to cascade-dropped type item_spec")
+	}
+	if _, err := db.Exec(`INSERT INTO inventory (id, spec) VALUES (2, 'unrestricted')`); err == nil {
+		t.Fatalf("expected INSERT into cascade-dropped column inventory.spec to fail")
+	}
+	// Remaining primary key column still exists.
+	if got := w6TypesQueryString(t, db, `SELECT CAST(id AS TEXT) FROM inventory WHERE id = 1`); got != "1" {
+		t.Fatalf("remaining id = %q, want 1", got)
 	}
 
 	// Multi-name DROP TYPE.
@@ -231,4 +238,92 @@ func TestTypesDDLW6_CloseReopenPersistence(t *testing.T) {
 	w6TypesMustExec(t, db2, `DROP TABLE tasks`)
 	w6TypesMustExec(t, db2, `DROP TABLE tasks2`)
 	w6TypesMustExec(t, db2, `DROP TYPE priority, coord`)
+}
+
+func TestTypesDDLW6_OnConflictEnumValidation(t *testing.T) {
+	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
+	w6TypesMustExec(t, db, `CREATE TABLE moods (id INT PRIMARY KEY, m mood)`)
+	w6TypesMustExec(t, db, `INSERT INTO moods (id, m) VALUES (1, 'happy')`)
+
+	// ON CONFLICT DO UPDATE with invalid enum label -> 22P02.
+	_, err := db.Exec(`INSERT INTO moods (id, m) VALUES (1, 'ok') ON CONFLICT (id) DO UPDATE SET m = 'furious'`)
+	w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "furious"`)
+
+	// Existing row must remain unchanged after rejected upsert.
+	if got := w6TypesQueryString(t, db, `SELECT m FROM moods WHERE id = 1`); got != "happy" {
+		t.Fatalf("after rejected upsert m = %q, want happy", got)
+	}
+
+	// Valid ON CONFLICT DO UPDATE succeeds.
+	w6TypesMustExec(t, db, `INSERT INTO moods (id, m) VALUES (1, 'sad') ON CONFLICT (id) DO UPDATE SET m = EXCLUDED.m`)
+	if got := w6TypesQueryString(t, db, `SELECT m FROM moods WHERE id = 1`); got != "sad" {
+		t.Fatalf("after valid upsert m = %q, want sad", got)
+	}
+}
+
+func TestTypesDDLW6_TransactionalCreateTableBindings(t *testing.T) {
+	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TABLE tx_moods (id INT PRIMARY KEY, m mood)`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("CREATE TABLE in tx: %v", err)
+	}
+	// Enum validation works inside the transaction before COMMIT.
+	if _, err := tx.Exec(`INSERT INTO tx_moods (id, m) VALUES (1, 'invalid')`); err == nil {
+		_ = tx.Rollback()
+		t.Fatalf("expected invalid enum INSERT in tx to fail")
+	} else {
+		w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "invalid"`)
+	}
+	if _, err := tx.Exec(`INSERT INTO tx_moods (id, m) VALUES (1, 'happy')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("valid INSERT in tx: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	// After COMMIT, enum validation and DROP TYPE RESTRICT dependency checks work.
+	_, err = db.Exec(`INSERT INTO tx_moods (id, m) VALUES (2, 'bad')`)
+	w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "bad"`)
+	_, err = db.Exec(`DROP TYPE mood RESTRICT`)
+	w6TypesWantSQLState(t, err, "2BP01", `cannot drop type mood`)
+}
+
+func TestTypesDDLW6_AlterColumnTypeUserType(t *testing.T) {
+	db, cleanup := w6TypesOpenDB(t, t.TempDir())
+	defer cleanup()
+
+	w6TypesMustExec(t, db, `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')`)
+	w6TypesMustExec(t, db, `CREATE TABLE notes (id INT PRIMARY KEY, body TEXT)`)
+	w6TypesMustExec(t, db, `INSERT INTO notes (id, body) VALUES (1, 'happy'), (2, 'bad_label')`)
+
+	// Altering TEXT -> mood fails if existing rows contain an invalid label.
+	_, err := db.Exec(`ALTER TABLE notes ALTER COLUMN body TYPE mood`)
+	w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "bad_label"`)
+
+	// Fix invalid row, then ALTER COLUMN TYPE mood succeeds.
+	w6TypesMustExec(t, db, `UPDATE notes SET body = 'ok' WHERE id = 2`)
+	w6TypesMustExec(t, db, `ALTER TABLE notes ALTER COLUMN body TYPE mood`)
+
+	// Enum is now enforced on INSERT and blocks DROP TYPE RESTRICT.
+	_, err = db.Exec(`INSERT INTO notes (id, body) VALUES (3, 'invalid')`)
+	w6TypesWantSQLState(t, err, "22P02", `invalid input value for enum mood: "invalid"`)
+	_, err = db.Exec(`DROP TYPE mood RESTRICT`)
+	w6TypesWantSQLState(t, err, "2BP01", `cannot drop type mood`)
+
+	// Altering mood -> TEXT clears the binding so arbitrary text and DROP TYPE succeed.
+	w6TypesMustExec(t, db, `ALTER TABLE notes ALTER COLUMN body TYPE TEXT`)
+	w6TypesMustExec(t, db, `INSERT INTO notes (id, body) VALUES (3, 'anything')`)
+	w6TypesMustExec(t, db, `DROP TYPE mood RESTRICT`)
 }
