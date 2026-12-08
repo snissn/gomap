@@ -1,0 +1,257 @@
+{"check": "rollback, RYW, pinned cut, write conflict, secondary, mixed-heap, savepoint, trigger-abort, multirow-abort, sort-elim, omit_payload, multipage-oneshot, batched-update-delete, agg-pushdown", "ok": true, "conflict": "ERROR:  TreeDB: treedb: concurrent modification", "mixed": "ERROR:  cannot commit TreeDB writes in a transaction with a PostgreSQL XID", "check_v2": true}
+{"op": "C-frame-calibration", "network": "tcp", "rep": 0, "ops": 1000, "trips": 1, "nodelay": 1, "elapsed_ns": 20942503, "send_calls": 1000, "recv_calls": 1000, "wait_calls": 1000, "send_ns": 6730350, "recv_ns": 821587, "wait_ns": 13129390}
+{"op": "C-frame-calibration", "network": "tcp", "rep": 0, "ops": 1000, "trips": 3, "nodelay": 1, "elapsed_ns": 76284486, "send_calls": 3000, "recv_calls": 3000, "wait_calls": 3000, "send_ns": 24684959, "recv_ns": 2805440, "wait_ns": 47860621}
+{"op": "C-frame-calibration", "network": "tcp", "rep": 1, "ops": 1000, "trips": 3, "nodelay": 1, "elapsed_ns": 46685379, "send_calls": 3000, "recv_calls": 3000, "wait_calls": 3000, "send_ns": 14692318, "recv_ns": 1899868, "wait_ns": 29538369}
+{"op": "C-frame-calibration", "network": "tcp", "rep": 1, "ops": 1000, "trips": 1, "nodelay": 1, "elapsed_ns": 15094711, "send_calls": 1000, "recv_calls": 1000, "wait_calls": 1000, "send_ns": 5058109, "recv_ns": 662120, "wait_ns": 9185337}
+{"op": "C-frame-calibration", "network": "tcp", "rep": 2, "ops": 1000, "trips": 1, "nodelay": 1, "elapsed_ns": 16064613, "send_calls": 1000, "recv_calls": 1000, "wait_calls": 1000, "send_ns": 5248685, "recv_ns": 669632, "wait_ns": 9948342}
+{"op": "C-frame-calibration", "network": "tcp", "rep": 2, "ops": 1000, "trips": 3, "nodelay": 1, "elapsed_ns": 58013107, "send_calls": 3000, "recv_calls": 3000, "wait_calls": 3000, "send_ns": 21027862, "recv_ns": 2206226, "wait_ns": 34106524}
+{"op": "COPY", "table": "heap_t", "rows": 64000, "payload_bytes": 128, "per_commit": 2000, "rows_s": 186170, "growth": [[20000, 201936], [40000, 155226], [60000, 208586], [64000, 200046]]}
+{"op": "COPY", "table": "ipc_t", "rows": 64000, "payload_bytes": 128, "per_commit": 2000, "rows_s": 167851, "growth": [[20000, 150183], [40000, 182509], [60000, 171794], [64000, 180909]]}
+{"op": "disk_footprint", "table": "ipc_t", "rows": 64000, "payload_bytes": 128, "bytes": 92568065}
+{"op": "COPY", "table": "pgwire_t", "rows": 64000, "payload_bytes": 128, "per_commit": 2000, "rows_s": 170248, "growth": [[20000, 160764], [40000, 158463], [60000, 197467], [64000, 166576]]}
+{"op": "disk_footprint", "table": "pgwire_t", "engine": "treedb_pgwire", "rows": 64000, "payload_bytes": 128, "bytes": 54855292, "disk_mib": 52.31, "wal_excluded_bytes": 262768, "wal_excluded_disk_mib": 0.25}
+{"op": "point", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 28989, "p50_us": 26.5, "p95_us": 35.7, "p99_us": 55.4}
+{"op": "point", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 19678, "p50_us": 43.5, "p95_us": 51.5, "p99_us": 57.3}
+{"op": "point", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 29574, "p50_us": 26.0, "p95_us": 38.2, "p99_us": 57.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 33733, "p50_us": 21.8, "p95_us": 32.9, "p99_us": 50.7}
+{"op": "point", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 19884, "p50_us": 42.1, "p95_us": 54.2, "p99_us": 61.4}
+{"op": "hot", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 31240, "p50_us": 25.5, "p95_us": 28.9, "p99_us": 34.0}
+{"op": "hot", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 16781, "p50_us": 45.7, "p95_us": 69.4, "p99_us": 100.6}
+{"op": "hot", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 30125, "p50_us": 25.4, "p95_us": 36.8, "p99_us": 46.8, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 21955, "p50_us": 37.2, "p95_us": 52.6, "p99_us": 74.7}
+{"op": "range8", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 16564, "p50_us": 52.5, "p95_us": 62.6, "p99_us": 74.6}
+{"op": "range8", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 21881, "p50_us": 38.4, "p95_us": 46.8, "p99_us": 55.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 22669, "p50_us": 37.0, "p95_us": 42.3, "p99_us": 46.1}
+{"op": "range8", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 19272, "p50_us": 43.9, "p95_us": 53.4, "p99_us": 62.7}
+{"op": "range128", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 11334, "p50_us": 75.8, "p95_us": 109.5, "p99_us": 130.8}
+{"op": "range128", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 6697, "p50_us": 134.0, "p95_us": 179.8, "p99_us": 212.0}
+{"op": "range128", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 6623, "p50_us": 147.8, "p95_us": 165.6, "p99_us": 170.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range128", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 12724, "p50_us": 69.7, "p95_us": 82.5, "p99_us": 98.9}
+{"op": "range128", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 10962, "p50_us": 80.9, "p95_us": 95.9, "p99_us": 114.0}
+{"op": "secondary", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 18856, "p50_us": 41.8, "p95_us": 59.2, "p99_us": 73.6}
+{"op": "secondary", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 16668, "p50_us": 50.7, "p95_us": 64.4, "p99_us": 79.2}
+{"op": "secondary", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 13128, "p50_us": 58.6, "p95_us": 102.7, "p99_us": 198.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 17235, "p50_us": 54.3, "p95_us": 59.1, "p99_us": 64.2}
+{"op": "secondary", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 18330, "p50_us": 44.1, "p95_us": 55.8, "p99_us": 101.5}
+{"op": "secondary_keyonly", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 17322, "p50_us": 48.8, "p95_us": 59.8, "p99_us": 74.3}
+{"op": "secondary_keyonly", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 16520, "p50_us": 49.2, "p95_us": 71.6, "p99_us": 79.7}
+{"op": "secondary_keyonly", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 15455, "p50_us": 56.4, "p95_us": 65.1, "p99_us": 70.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary_keyonly", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 22017, "p50_us": 37.2, "p95_us": 44.8, "p99_us": 54.5}
+{"op": "secondary_keyonly", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 250, "qps": 18337, "p50_us": 49.2, "p95_us": 57.4, "p99_us": 66.8}
+{"op": "update", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 166, "qps": 282, "p50_us": 3204.0, "p95_us": 6171.7, "p99_us": 7933.6}
+{"op": "update", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 166, "qps": 301, "p50_us": 3279.0, "p95_us": 3438.1, "p99_us": 3530.6}
+{"op": "update", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 0, "n": 166, "qps": 305, "p50_us": 3226.1, "p95_us": 3449.5, "p99_us": 3637.1, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 82757, "p50_us": 37.1, "p95_us": 52.0, "p99_us": 62.2}
+{"op": "point", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 50030, "p50_us": 66.3, "p95_us": 90.5, "p99_us": 108.6}
+{"op": "point", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 81589, "p50_us": 37.9, "p95_us": 56.4, "p99_us": 66.3, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 101584, "p50_us": 28.8, "p95_us": 38.3, "p99_us": 44.4}
+{"op": "point", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 57166, "p50_us": 57.9, "p95_us": 72.1, "p99_us": 80.0}
+{"op": "hot", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 88455, "p50_us": 35.4, "p95_us": 45.1, "p99_us": 51.5}
+{"op": "hot", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 52681, "p50_us": 63.6, "p95_us": 80.5, "p99_us": 91.3}
+{"op": "hot", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 4000, "qps": 80572, "p50_us": 38.2, "p95_us": 57.3, "p99_us": 65.8, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 71073, "p50_us": 45.2, "p95_us": 60.7, "p99_us": 67.3}
+{"op": "range8", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 38217, "p50_us": 88.7, "p95_us": 119.4, "p99_us": 139.8}
+{"op": "range8", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 51150, "p50_us": 57.5, "p95_us": 103.1, "p99_us": 176.0, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 60247, "p50_us": 45.4, "p95_us": 62.6, "p99_us": 68.3}
+{"op": "range8", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 52892, "p50_us": 62.1, "p95_us": 76.9, "p99_us": 86.8}
+{"op": "range128", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 30523, "p50_us": 112.8, "p95_us": 150.9, "p99_us": 180.8}
+{"op": "range128", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 20072, "p50_us": 176.5, "p95_us": 238.5, "p99_us": 267.6}
+{"op": "range128", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 28241, "p50_us": 120.6, "p95_us": 181.1, "p99_us": 216.0, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range128", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 35786, "p50_us": 93.5, "p95_us": 111.6, "p99_us": 119.8}
+{"op": "range128", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 31428, "p50_us": 112.1, "p95_us": 133.8, "p99_us": 145.5}
+{"op": "secondary", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 64144, "p50_us": 45.9, "p95_us": 62.1, "p99_us": 69.0}
+{"op": "secondary", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 34491, "p50_us": 96.5, "p95_us": 131.5, "p99_us": 177.0}
+{"op": "secondary", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 34526, "p50_us": 87.9, "p95_us": 148.6, "p99_us": 240.5, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 50510, "p50_us": 58.7, "p95_us": 89.2, "p99_us": 106.9}
+{"op": "secondary", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 45721, "p50_us": 70.6, "p95_us": 95.5, "p99_us": 115.2}
+{"op": "secondary_keyonly", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 56140, "p50_us": 53.3, "p95_us": 72.8, "p99_us": 105.0}
+{"op": "secondary_keyonly", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 33254, "p50_us": 94.8, "p95_us": 135.8, "p99_us": 185.0}
+{"op": "secondary_keyonly", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 28985, "p50_us": 97.5, "p95_us": 170.0, "p99_us": 561.9, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary_keyonly", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 51455, "p50_us": 60.0, "p95_us": 81.5, "p99_us": 111.7}
+{"op": "secondary_keyonly", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 1000, "qps": 40318, "p50_us": 67.5, "p95_us": 121.9, "p99_us": 233.8}
+{"op": "update", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 664, "qps": 611, "p50_us": 6244.0, "p95_us": 6599.4, "p99_us": 15083.1}
+{"op": "update", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 664, "qps": 636, "p50_us": 6220.9, "p95_us": 6522.3, "p99_us": 6786.8}
+{"op": "update", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "n": 664, "qps": 631, "p50_us": 6232.9, "p95_us": 6728.6, "p99_us": 7932.4, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "mixed_rw", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 0, "read_qps": 1872, "write_qps": 312, "read_p50_us": 96.6, "write_p50_us": 3173.8}
+{"op": "mixed_rw", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 0, "read_qps": 1813, "write_qps": 302, "read_p50_us": 168.7, "write_p50_us": 3288.9}
+{"op": "mixed_rw", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 0, "read_qps": 1842, "write_qps": 307, "read_p50_us": 121.9, "write_p50_us": 3234.9, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 17945, "p50_us": 46.7, "p95_us": 57.4, "p99_us": 69.0}
+{"op": "point", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 35096, "p50_us": 21.7, "p95_us": 29.6, "p99_us": 33.9}
+{"op": "point", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 31513, "p50_us": 25.6, "p95_us": 30.7, "p99_us": 33.5, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 18994, "p50_us": 44.6, "p95_us": 56.4, "p99_us": 70.7}
+{"op": "point", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 24029, "p50_us": 33.5, "p95_us": 46.7, "p99_us": 51.5}
+{"op": "hot", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 31580, "p50_us": 25.1, "p95_us": 30.2, "p99_us": 36.0, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "hot", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 18663, "p50_us": 44.8, "p95_us": 55.4, "p99_us": 66.9}
+{"op": "hot", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 29205, "p50_us": 26.5, "p95_us": 35.3, "p99_us": 43.7}
+{"op": "range8", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 15755, "p50_us": 53.6, "p95_us": 69.2, "p99_us": 84.6}
+{"op": "range8", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 15064, "p50_us": 48.2, "p95_us": 101.5, "p99_us": 136.3}
+{"op": "range8", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 13592, "p50_us": 53.6, "p95_us": 92.1, "p99_us": 118.9, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 11750, "p50_us": 65.9, "p95_us": 123.4, "p99_us": 140.6}
+{"op": "range8", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 22638, "p50_us": 37.1, "p95_us": 44.8, "p99_us": 49.8}
+{"op": "range128", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 10354, "p50_us": 84.4, "p95_us": 112.8, "p99_us": 145.9}
+{"op": "range128", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 11909, "p50_us": 69.9, "p95_us": 97.2, "p99_us": 116.8}
+{"op": "range128", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 8696, "p50_us": 99.6, "p95_us": 142.1, "p99_us": 180.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range128", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 6454, "p50_us": 134.0, "p95_us": 205.8, "p99_us": 246.1}
+{"op": "range128", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 11298, "p50_us": 79.9, "p95_us": 96.2, "p99_us": 103.1}
+{"op": "secondary", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 16916, "p50_us": 48.1, "p95_us": 67.2, "p99_us": 114.4}
+{"op": "secondary", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 18299, "p50_us": 39.5, "p95_us": 81.1, "p99_us": 111.7}
+{"op": "secondary", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 13137, "p50_us": 62.6, "p95_us": 97.0, "p99_us": 119.4, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 13546, "p50_us": 61.6, "p95_us": 79.5, "p99_us": 87.2}
+{"op": "secondary", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 22595, "p50_us": 36.8, "p95_us": 43.8, "p99_us": 49.0}
+{"op": "secondary_keyonly", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 16492, "p50_us": 51.8, "p95_us": 62.1, "p99_us": 69.3}
+{"op": "secondary_keyonly", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 21893, "p50_us": 36.9, "p95_us": 47.7, "p99_us": 51.7}
+{"op": "secondary_keyonly", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 13706, "p50_us": 62.4, "p95_us": 76.0, "p99_us": 83.7, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary_keyonly", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 15422, "p50_us": 55.5, "p95_us": 70.8, "p99_us": 81.5}
+{"op": "secondary_keyonly", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 250, "qps": 21947, "p50_us": 37.8, "p95_us": 46.5, "p99_us": 57.1}
+{"op": "update", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 166, "qps": 300, "p50_us": 3302.6, "p95_us": 3476.2, "p99_us": 3637.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "update", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 166, "qps": 301, "p50_us": 3272.9, "p95_us": 3619.9, "p99_us": 3770.9}
+{"op": "update", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 1, "n": 166, "qps": 306, "p50_us": 3235.9, "p95_us": 3501.2, "p99_us": 3553.9}
+{"op": "point", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 58402, "p50_us": 57.4, "p95_us": 71.4, "p99_us": 79.0}
+{"op": "point", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 109057, "p50_us": 27.1, "p95_us": 35.0, "p99_us": 41.0}
+{"op": "point", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 82620, "p50_us": 37.5, "p95_us": 55.1, "p99_us": 64.7, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 54138, "p50_us": 61.5, "p95_us": 78.3, "p99_us": 90.8}
+{"op": "point", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 93225, "p50_us": 33.1, "p95_us": 44.5, "p99_us": 53.2}
+{"op": "hot", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 81599, "p50_us": 36.7, "p95_us": 53.8, "p99_us": 62.7, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "hot", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 54104, "p50_us": 61.8, "p95_us": 78.2, "p99_us": 87.4}
+{"op": "hot", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 4000, "qps": 86583, "p50_us": 33.6, "p95_us": 42.8, "p99_us": 47.8}
+{"op": "range8", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 53492, "p50_us": 61.8, "p95_us": 77.0, "p99_us": 88.3}
+{"op": "range8", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 65681, "p50_us": 46.5, "p95_us": 58.9, "p99_us": 69.5}
+{"op": "range8", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 56409, "p50_us": 55.7, "p95_us": 82.7, "p99_us": 97.7, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 38985, "p50_us": 86.7, "p95_us": 113.7, "p99_us": 133.6}
+{"op": "range8", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 64063, "p50_us": 45.1, "p95_us": 60.1, "p99_us": 69.7}
+{"op": "range128", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 30958, "p50_us": 112.8, "p95_us": 136.1, "p99_us": 145.0}
+{"op": "range128", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 33835, "p50_us": 99.9, "p95_us": 115.9, "p99_us": 132.4}
+{"op": "range128", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 26937, "p50_us": 118.8, "p95_us": 198.9, "p99_us": 248.7, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range128", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 19600, "p50_us": 184.0, "p95_us": 244.3, "p99_us": 271.0}
+{"op": "range128", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 32538, "p50_us": 105.5, "p95_us": 132.8, "p99_us": 142.0}
+{"op": "secondary", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 54081, "p50_us": 60.0, "p95_us": 76.6, "p99_us": 85.8}
+{"op": "secondary", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 60226, "p50_us": 48.2, "p95_us": 63.0, "p99_us": 71.4}
+{"op": "secondary", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 36056, "p50_us": 86.6, "p95_us": 165.5, "p99_us": 232.6, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 37554, "p50_us": 89.8, "p95_us": 116.0, "p99_us": 136.4}
+{"op": "secondary", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 66852, "p50_us": 46.1, "p95_us": 62.7, "p99_us": 73.2}
+{"op": "secondary_keyonly", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 52956, "p50_us": 62.0, "p95_us": 78.6, "p99_us": 88.5}
+{"op": "secondary_keyonly", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 61331, "p50_us": 51.9, "p95_us": 65.2, "p99_us": 75.8}
+{"op": "secondary_keyonly", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 34486, "p50_us": 90.7, "p95_us": 170.9, "p99_us": 228.1, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary_keyonly", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 42333, "p50_us": 80.6, "p95_us": 103.4, "p99_us": 114.5}
+{"op": "secondary_keyonly", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 1000, "qps": 64450, "p50_us": 48.2, "p95_us": 62.0, "p99_us": 69.0}
+{"op": "update", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 664, "qps": 643, "p50_us": 6381.8, "p95_us": 7281.1, "p99_us": 7972.4, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "update", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 664, "qps": 610, "p50_us": 6518.8, "p95_us": 6839.9, "p99_us": 8243.5}
+{"op": "update", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "n": 664, "qps": 612, "p50_us": 6496.1, "p95_us": 6775.5, "p99_us": 6880.1}
+{"op": "mixed_rw", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 1, "read_qps": 1741, "write_qps": 290, "read_p50_us": 135.5, "write_p50_us": 3429.1, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "mixed_rw", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 1, "read_qps": 1658, "write_qps": 276, "read_p50_us": 168.3, "write_p50_us": 3500.4}
+{"op": "mixed_rw", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 1, "read_qps": 1763, "write_qps": 294, "read_p50_us": 91.1, "write_p50_us": 3361.5}
+{"op": "point", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 27287, "p50_us": 28.1, "p95_us": 41.5, "p99_us": 49.4}
+{"op": "point", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 19324, "p50_us": 44.7, "p95_us": 52.1, "p99_us": 59.2}
+{"op": "point", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 24962, "p50_us": 34.8, "p95_us": 38.3, "p99_us": 42.9, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 35971, "p50_us": 21.7, "p95_us": 25.4, "p99_us": 29.2}
+{"op": "point", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 18963, "p50_us": 45.1, "p95_us": 51.2, "p99_us": 57.6}
+{"op": "hot", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 30590, "p50_us": 26.1, "p95_us": 30.3, "p99_us": 36.4}
+{"op": "hot", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 19229, "p50_us": 44.3, "p95_us": 51.9, "p99_us": 57.9}
+{"op": "hot", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 27256, "p50_us": 25.8, "p95_us": 38.8, "p99_us": 42.0, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 22470, "p50_us": 37.4, "p95_us": 46.0, "p99_us": 50.5}
+{"op": "range8", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 14287, "p50_us": 59.5, "p95_us": 74.0, "p99_us": 80.7}
+{"op": "range8", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 17923, "p50_us": 50.7, "p95_us": 57.0, "p99_us": 59.1, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 22453, "p50_us": 37.1, "p95_us": 43.1, "p99_us": 57.7}
+{"op": "range8", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 16830, "p50_us": 50.0, "p95_us": 56.1, "p99_us": 72.4}
+{"op": "range128", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 11328, "p50_us": 79.3, "p95_us": 92.0, "p99_us": 117.1}
+{"op": "range128", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 7092, "p50_us": 132.9, "p95_us": 141.2, "p99_us": 147.6}
+{"op": "range128", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 8149, "p50_us": 105.5, "p95_us": 174.2, "p99_us": 250.5, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range128", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 12951, "p50_us": 68.7, "p95_us": 77.2, "p99_us": 107.0}
+{"op": "range128", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 11228, "p50_us": 81.0, "p95_us": 86.5, "p99_us": 97.7}
+{"op": "secondary", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 23104, "p50_us": 36.8, "p95_us": 42.9, "p99_us": 47.5}
+{"op": "secondary", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 13630, "p50_us": 60.4, "p95_us": 78.5, "p99_us": 89.7}
+{"op": "secondary", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 14292, "p50_us": 61.4, "p95_us": 73.0, "p99_us": 96.3, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 21441, "p50_us": 39.0, "p95_us": 42.8, "p99_us": 49.4}
+{"op": "secondary", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 17246, "p50_us": 48.3, "p95_us": 55.4, "p99_us": 59.5}
+{"op": "secondary_keyonly", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 23129, "p50_us": 36.6, "p95_us": 43.1, "p99_us": 47.7}
+{"op": "secondary_keyonly", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 16047, "p50_us": 54.9, "p95_us": 60.3, "p99_us": 65.7}
+{"op": "secondary_keyonly", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 14759, "p50_us": 58.4, "p95_us": 77.7, "p99_us": 86.5, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary_keyonly", "table": "sql_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 22036, "p50_us": 37.2, "p95_us": 44.8, "p99_us": 62.3}
+{"op": "secondary_keyonly", "table": "ipc_echo", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 250, "qps": 17807, "p50_us": 47.6, "p95_us": 54.5, "p99_us": 57.9}
+{"op": "update", "table": "heap_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 166, "qps": 293, "p50_us": 3363.4, "p95_us": 3585.2, "p99_us": 3713.2}
+{"op": "update", "table": "ipc_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 166, "qps": 287, "p50_us": 3465.0, "p95_us": 3705.9, "p99_us": 3832.7}
+{"op": "update", "table": "pgwire_t", "clients": 1, "payload_bytes": 128, "rep": 2, "n": 166, "qps": 298, "p50_us": 3345.6, "p95_us": 3500.5, "p99_us": 3580.4, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 89011, "p50_us": 34.2, "p95_us": 46.2, "p99_us": 54.0}
+{"op": "point", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 48131, "p50_us": 68.8, "p95_us": 89.5, "p99_us": 102.3}
+{"op": "point", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 81508, "p50_us": 37.7, "p95_us": 55.7, "p99_us": 64.8, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "point", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 92230, "p50_us": 30.9, "p95_us": 42.2, "p99_us": 52.5}
+{"op": "point", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 58163, "p50_us": 57.1, "p95_us": 71.1, "p99_us": 79.0}
+{"op": "hot", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 90697, "p50_us": 32.7, "p95_us": 44.9, "p99_us": 52.2}
+{"op": "hot", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 52238, "p50_us": 63.7, "p95_us": 80.0, "p99_us": 90.2}
+{"op": "hot", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 4000, "qps": 82497, "p50_us": 37.1, "p95_us": 55.4, "p99_us": 65.7, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 59825, "p50_us": 50.3, "p95_us": 68.9, "p99_us": 78.4}
+{"op": "range8", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 36952, "p50_us": 91.9, "p95_us": 119.7, "p99_us": 141.1}
+{"op": "range8", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 54472, "p50_us": 58.3, "p95_us": 87.3, "p99_us": 103.2, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range8", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 58470, "p50_us": 53.6, "p95_us": 67.0, "p99_us": 74.2}
+{"op": "range8", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 48867, "p50_us": 65.2, "p95_us": 83.8, "p99_us": 96.9}
+{"op": "range128", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 32106, "p50_us": 102.4, "p95_us": 127.2, "p99_us": 143.4}
+{"op": "range128", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 19360, "p50_us": 184.1, "p95_us": 247.6, "p99_us": 277.7}
+{"op": "range128", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 23336, "p50_us": 148.5, "p95_us": 219.3, "p99_us": 265.2, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "range128", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 32906, "p50_us": 100.4, "p95_us": 117.6, "p99_us": 125.8}
+{"op": "range128", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 29625, "p50_us": 116.0, "p95_us": 140.9, "p99_us": 156.9}
+{"op": "secondary", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 64946, "p50_us": 47.2, "p95_us": 60.7, "p99_us": 68.4}
+{"op": "secondary", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 37881, "p50_us": 90.0, "p95_us": 117.8, "p99_us": 127.6}
+{"op": "secondary", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 38339, "p50_us": 81.2, "p95_us": 127.3, "p99_us": 158.3, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 54728, "p50_us": 56.3, "p95_us": 66.3, "p99_us": 71.9}
+{"op": "secondary", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 52043, "p50_us": 61.6, "p95_us": 76.3, "p99_us": 85.3}
+{"op": "secondary_keyonly", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 71239, "p50_us": 44.5, "p95_us": 57.7, "p99_us": 65.9}
+{"op": "secondary_keyonly", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 40495, "p50_us": 83.3, "p95_us": 108.7, "p99_us": 120.0}
+{"op": "secondary_keyonly", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 38000, "p50_us": 87.4, "p95_us": 131.0, "p99_us": 177.8, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "secondary_keyonly", "table": "sql_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 63405, "p50_us": 48.2, "p95_us": 59.1, "p99_us": 63.5}
+{"op": "secondary_keyonly", "table": "ipc_echo", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 1000, "qps": 53823, "p50_us": 60.4, "p95_us": 74.7, "p99_us": 85.6}
+{"op": "update", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 664, "qps": 608, "p50_us": 6517.5, "p95_us": 6805.5, "p99_us": 8036.5}
+{"op": "update", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 664, "qps": 603, "p50_us": 6524.8, "p95_us": 6839.4, "p99_us": 8395.6}
+{"op": "update", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "n": 664, "qps": 603, "p50_us": 6582.5, "p95_us": 6964.7, "p99_us": 9722.9, "retries": 0, "engine": "treedb_pgwire"}
+{"op": "mixed_rw", "table": "heap_t", "clients": 4, "payload_bytes": 128, "rep": 2, "read_qps": 1868, "write_qps": 311, "read_p50_us": 111.5, "write_p50_us": 3162.9}
+{"op": "mixed_rw", "table": "ipc_t", "clients": 4, "payload_bytes": 128, "rep": 2, "read_qps": 1768, "write_qps": 295, "read_p50_us": 171.9, "write_p50_us": 3355.4}
+{"op": "mixed_rw", "table": "pgwire_t", "clients": 4, "payload_bytes": 128, "rep": 2, "read_qps": 1472, "write_qps": 245, "read_p50_us": 144.0, "write_p50_us": 3349.0, "retries": 0, "engine": "treedb_pgwire"}
+{"check": "4 attributed process kills, fsynced ack oracle, uncommitted writes absent", "ok": true}
+{"check": "explicit durable commit with deliberately lost acknowledgement", "ok": true, "reply": "ERROR:  TreeDB: IPC connection lost (commit outcome unknown if commit was in flight)"}
+{"check": "in-flight cancellation discarded connection and staged insert; same backend reused", "ok": true}
+{"engine":"treedb_native_sql","growth":[[20000,166212],[40000,192928],[60000,222328],[64000,194324]],"op":"LOAD_BATCH_INSERT","payload_bytes":128,"per_commit":2000,"rows":64000,"rows_s":191310,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":1000,"op":"point","p50_us":3.2,"p95_us":3.9,"p99_us":6.1,"payload_bytes":128,"qps":294551,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":1000,"op":"hot","p50_us":2.6,"p95_us":3.2,"p99_us":4.8,"payload_bytes":128,"qps":355889,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"range8","p50_us":12.2,"p95_us":15.3,"p99_us":21.7,"payload_bytes":128,"qps":80558,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"range128","p50_us":127.2,"p95_us":147.5,"p99_us":155.3,"payload_bytes":128,"qps":8030,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"secondary","p50_us":25.9,"p95_us":36,"p99_us":55.9,"payload_bytes":128,"qps":36050,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"secondary_keyonly","p50_us":24.1,"p95_us":33.5,"p99_us":39.9,"payload_bytes":128,"qps":39206,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":166,"op":"update","p50_us":3060.7,"p95_us":3326.7,"p99_us":3396.3,"payload_bytes":128,"qps":323,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":4000,"op":"point","p50_us":5.1,"p95_us":11.1,"p99_us":54.7,"payload_bytes":128,"qps":547985,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":4000,"op":"hot","p50_us":4.9,"p95_us":13.7,"p99_us":66.7,"payload_bytes":128,"qps":517015,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"range8","p50_us":18.4,"p95_us":63.6,"p99_us":316.4,"payload_bytes":128,"qps":120680,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"range128","p50_us":137.1,"p95_us":153.8,"p99_us":160.3,"payload_bytes":128,"qps":29747,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"secondary","p50_us":32.1,"p95_us":42.9,"p99_us":98.4,"payload_bytes":128,"qps":112969,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"secondary_keyonly","p50_us":33.1,"p95_us":79.1,"p99_us":384.3,"payload_bytes":128,"qps":76307,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":664,"op":"update","p50_us":6080.6,"p95_us":6323.9,"p99_us":7206.8,"payload_bytes":128,"qps":698,"rep":0,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","op":"mixed_rw","payload_bytes":128,"read_p50_us":153.7,"read_p95_us":299.1,"read_p99_us":319.1,"read_qps":1928,"rep":0,"retries":0,"rows":64000,"table":"native_t","write_p50_us":3106.2,"write_p95_us":3246.7,"write_p99_us":3330.5,"write_qps":321}
+{"clients":1,"engine":"treedb_native_sql","n":1000,"op":"point","p50_us":3.3,"p95_us":4.4,"p99_us":8.4,"payload_bytes":128,"qps":278629,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":1000,"op":"hot","p50_us":2.6,"p95_us":3.3,"p99_us":4.9,"payload_bytes":128,"qps":343645,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"range8","p50_us":13.4,"p95_us":16.3,"p99_us":21.4,"payload_bytes":128,"qps":73847,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"range128","p50_us":139,"p95_us":164.4,"p99_us":174.9,"payload_bytes":128,"qps":7317,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"secondary","p50_us":26.1,"p95_us":38.6,"p99_us":43.7,"payload_bytes":128,"qps":35887,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"secondary_keyonly","p50_us":24.7,"p95_us":35.9,"p99_us":39.8,"payload_bytes":128,"qps":37781,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":166,"op":"update","p50_us":3127.2,"p95_us":3352.8,"p99_us":3419.3,"payload_bytes":128,"qps":314,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":4000,"op":"point","p50_us":4.3,"p95_us":7.4,"p99_us":14.2,"payload_bytes":128,"qps":418773,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":4000,"op":"hot","p50_us":4,"p95_us":8.4,"p99_us":27,"payload_bytes":128,"qps":749739,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"range8","p50_us":11.3,"p95_us":15.8,"p99_us":18,"payload_bytes":128,"qps":317067,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"range128","p50_us":74.2,"p95_us":80.3,"p99_us":99.3,"payload_bytes":128,"qps":52355,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"secondary","p50_us":34.9,"p95_us":67.8,"p99_us":154.6,"payload_bytes":128,"qps":70746,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"secondary_keyonly","p50_us":31.9,"p95_us":57.2,"p99_us":173.1,"payload_bytes":128,"qps":101802,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":664,"op":"update","p50_us":6132,"p95_us":6455.5,"p99_us":7464.4,"payload_bytes":128,"qps":696,"rep":1,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","op":"mixed_rw","payload_bytes":128,"read_p50_us":76.6,"read_p95_us":165.4,"read_p99_us":189.1,"read_qps":1935,"rep":1,"retries":0,"rows":64000,"table":"native_t","write_p50_us":3074.3,"write_p95_us":3346,"write_p99_us":3412.1,"write_qps":322}
+{"clients":1,"engine":"treedb_native_sql","n":1000,"op":"point","p50_us":3.2,"p95_us":4,"p99_us":9.2,"payload_bytes":128,"qps":283309,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":1000,"op":"hot","p50_us":2.6,"p95_us":3.3,"p99_us":7.8,"payload_bytes":128,"qps":342954,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"range8","p50_us":8.9,"p95_us":13.1,"p99_us":17.8,"payload_bytes":128,"qps":105857,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"range128","p50_us":73.4,"p95_us":84.4,"p99_us":93.5,"payload_bytes":128,"qps":13391,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"secondary","p50_us":26.7,"p95_us":62.1,"p99_us":97.1,"payload_bytes":128,"qps":27980,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":250,"op":"secondary_keyonly","p50_us":25.9,"p95_us":47.7,"p99_us":71.5,"payload_bytes":128,"qps":34372,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":1,"engine":"treedb_native_sql","n":166,"op":"update","p50_us":3099.8,"p95_us":3487.8,"p99_us":4548.3,"payload_bytes":128,"qps":317,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":4000,"op":"point","p50_us":4.9,"p95_us":8.8,"p99_us":11.9,"payload_bytes":128,"qps":667903,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":4000,"op":"hot","p50_us":3.7,"p95_us":9.4,"p99_us":42.8,"payload_bytes":128,"qps":718627,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"range8","p50_us":11.4,"p95_us":16,"p99_us":22.6,"payload_bytes":128,"qps":299348,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"range128","p50_us":73,"p95_us":81.7,"p99_us":89,"payload_bytes":128,"qps":53328,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"secondary","p50_us":41,"p95_us":74.9,"p99_us":349.9,"payload_bytes":128,"qps":62417,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":1000,"op":"secondary_keyonly","p50_us":31.3,"p95_us":44.3,"p99_us":122.9,"payload_bytes":128,"qps":111102,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","n":664,"op":"update","p50_us":6128.5,"p95_us":6416.7,"p99_us":7106,"payload_bytes":128,"qps":676,"rep":2,"retries":0,"rows":64000,"table":"native_t"}
+{"clients":4,"engine":"treedb_native_sql","op":"mixed_rw","payload_bytes":128,"read_p50_us":76.9,"read_p95_us":95.6,"read_p99_us":147.5,"read_qps":1973,"rep":2,"retries":0,"rows":64000,"table":"native_t","write_p50_us":3041.5,"write_p95_us":3218.8,"write_p99_us":3253.4,"write_qps":329}
+{"bytes":54855292,"disk_mib":52.31,"engine":"treedb_native_sql","op":"disk_footprint","payload_bytes":128,"post_checkpoint_bytes":20977276,"post_checkpoint_disk_mib":20.01,"rows":64000,"table":"native_t","wal_excluded_bytes":16777840,"wal_excluded_disk_mib":16}
