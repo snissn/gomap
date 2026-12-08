@@ -1128,6 +1128,9 @@ func expandExprFuncs(snap *funcCatalogSnapshot, e Expr, depth int) (Expr, bool, 
 					if entry.def.Strict && len(args) > 0 {
 						var nullCond Expr
 						for _, a := range args {
+							if lit, ok := a.(*LiteralExpr); ok && !lit.Val.IsNullOrMissing() {
+								continue
+							}
 							chk := &UnaryExpr{Op: query.OpIsNull, Child: a}
 							if nullCond == nil {
 								nullCond = chk
@@ -1135,9 +1138,11 @@ func expandExprFuncs(snap *funcCatalogSnapshot, e Expr, depth int) (Expr, bool, 
 								nullCond = &BinaryExpr{Op: query.OpOr, Left: nullCond, Right: chk}
 							}
 						}
-						result = &CaseExpr{
-							Whens: []CaseWhen{{Cond: nullCond, Result: &LiteralExpr{Val: query.NullValue()}}},
-							Else:  result,
+						if nullCond != nil {
+							result = &CaseExpr{
+								Whens: []CaseWhen{{Cond: nullCond, Result: &LiteralExpr{Val: query.NullValue()}}},
+								Else:  result,
+							}
 						}
 					}
 					return result, true, false, nil
@@ -1352,4 +1357,20 @@ func transformExpr(e Expr, pre func(Expr) (Expr, bool, bool, error)) (Expr, bool
 	default:
 		return e, false, nil
 	}
+}
+
+func exprHasIdentOrSubquery(e Expr) bool {
+	found := false
+	_, _, _ = transformExpr(e, func(cur Expr) (Expr, bool, bool, error) {
+		if found {
+			return cur, false, false, nil
+		}
+		switch cur.(type) {
+		case *IdentExpr, *SubqueryExpr, *InSubqueryExpr, *ExistsExpr, *WindowExpr:
+			found = true
+			return cur, false, false, nil
+		}
+		return cur, false, true, nil
+	})
+	return found
 }

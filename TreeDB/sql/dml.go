@@ -1535,6 +1535,15 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return query.EvalArraySubscript(arr, idx)
+	case *BinaryExpr, *CaseExpr, *FuncExpr, *InExpr, *BetweenExpr, *LikeExpr:
+		if exprHasIdentOrSubquery(e) {
+			return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
+		}
+		ce, err := compileMemExpr(e, &memTable{}, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return ce.eval(nil)
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 	}

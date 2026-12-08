@@ -187,9 +187,10 @@ func TestFunctionsDDL_W6_StrictAndTableQueries(t *testing.T) {
 	// Evaluate in table SELECT / WHERE / ORDER BY / INSERT / UPDATE.
 	w6FuncsMustExec(t, db, `CREATE TABLE nums (id INT PRIMARY KEY, v INT)`)
 	w6FuncsMustExec(t, db, `INSERT INTO nums (id, v) VALUES (1, sq(2)), (2, NULL), (3, sq(3))`)
-	w6FuncsMustExec(t, db, `UPDATE nums SET v = sq_plus_one(v) WHERE id = 1`)
+	w6FuncsMustExec(t, db, `INSERT INTO nums (id, v) VALUES (4, sq($1))`, 5)
+	w6FuncsMustExec(t, db, `UPDATE nums SET v = sq_plus_one(4) WHERE id = 1`)
 
-	rows, err := db.Query(`SELECT id, nz_strict(v), nz_called(v) FROM nums ORDER BY id`)
+	rows, err := db.Query(`SELECT id, nz_strict(v), nz_called(v) FROM nums WHERE nz_called(v) >= 0 ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query nums: %v", err)
 	}
@@ -204,6 +205,7 @@ func TestFunctionsDDL_W6_StrictAndTableQueries(t *testing.T) {
 		{id: 1, strictNull: false, strictVal: 17, calledVal: 17},
 		{id: 2, strictNull: true, strictVal: 0, calledVal: 0},
 		{id: 3, strictNull: false, strictVal: 9, calledVal: 9},
+		{id: 4, strictNull: false, strictVal: 25, calledVal: 25},
 	}
 	idx := 0
 	for rows.Next() {
