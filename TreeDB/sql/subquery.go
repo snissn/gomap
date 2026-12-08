@@ -3992,6 +3992,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 
 	// Compile GROUP BY key expressions (resolving positional GROUP BY 1..N and SELECT aliases first).
 	grpExprs := make([]*compiledMemExpr, len(groupBy))
+	grpKeyIsArray := make([]bool, len(groupBy))
 	grpKeyNames := make([]string, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	grpSlotToName := make(map[int]string, len(groupBy))
@@ -4032,6 +4033,14 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			return nil, nil, nil, err
 		}
 		grpExprs[i] = ce
+		if (ce != nil && ce.slotOnly && src.isPGArray(ce.slotIdx)) || exprProducesPGArray(ge, func(id *IdentExpr) bool {
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok && subPath == "" {
+				return src.isPGArray(slot)
+			}
+			return false
+		}) {
+			grpKeyIsArray[i] = true
+		}
 		kName := fmt.Sprintf("__grp_%d", i)
 		grpKeyNames[i] = kName
 		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
@@ -4521,8 +4530,8 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		outCols = append(outCols, a.name)
 	}
 	grpTbl := newMemTable(outCols)
-	for i, ge := range grpExprs {
-		if ge != nil && ge.slotOnly && src.isPGArray(ge.slotIdx) {
+	for i, isArr := range grpKeyIsArray {
+		if isArr {
 			markAsPGArrayCol(&grpTbl.asPGArrayCols, i)
 		}
 	}

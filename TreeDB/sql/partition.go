@@ -487,7 +487,9 @@ func preparePartitionOfStmt(mgr *collections.CollectionManager, stmt *CreateTabl
 	inherited := make([]ColumnDef, len(parentMeta.Options.RowSchema.Columns))
 	for i, c := range parentMeta.Options.RowSchema.Columns {
 		tname := rowColTypeToSQL[c.Type]
-		if tname == "" {
+		if c.ArrayElementType != "" {
+			tname = c.ArrayElementType + "[]"
+		} else if tname == "" {
 			tname = "TEXT"
 		}
 		inherited[i] = ColumnDef{Name: c.Name, TypeName: tname, VectorDims: vecDimsByCol[c.Name], Nullable: c.Nullable, PrimaryKey: c.PrimaryKey, AutoIncrement: c.AutoIncrement}

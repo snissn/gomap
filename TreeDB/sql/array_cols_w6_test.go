@@ -377,9 +377,27 @@ func TestArrayColsInsertUpdateReturningAndSubscript(t *testing.T) {
 		t.Fatalf("UPDATE FROM RETURNING = (%q, %q), want ({7,8}, {updated,\"a,b\"})", updTargetNums, updFromTags)
 	}
 
-	// Extended GROUP BY (via CTE) preserves PG array formatting on grouped array key.
+	// Extended GROUP BY (via CTE) preserves PG array formatting on grouped array key and expression keys.
 	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT tags FROM arr_copy) SELECT tags FROM c GROUP BY tags`); got != `{updated,"a,b"}` {
 		t.Fatalf("CTE GROUP BY array col = %q, want %q", got, `{updated,"a,b"}`)
+	}
+	if got := arrayColsQueryString(t, db, `WITH c AS (SELECT tags FROM arr_copy) SELECT COALESCE(tags, tags) FROM c GROUP BY COALESCE(tags, tags)`); got != `{updated,"a,b"}` {
+		t.Fatalf("CTE GROUP BY COALESCE(array) = %q, want %q", got, `{updated,"a,b"}`)
+	}
+
+	// Partitioned parent with array columns preserves ArrayElementType on child partitions and rejects mismatched ATTACH.
+	arrayColsExec(t, db, `CREATE TABLE arr_part_parent (id INT, a INT[]) PARTITION BY RANGE (id) ENGINE = row`)
+	arrayColsExec(t, db, `CREATE TABLE arr_part_child PARTITION OF arr_part_parent FOR VALUES FROM (0) TO (100)`)
+	arrayColsExec(t, db, `INSERT INTO arr_part_child (id, a) VALUES (1, '{1,2}')`)
+	if got := arrayColsQueryString(t, db, `SELECT a FROM arr_part_child WHERE id = 1`); got != "{1,2}" {
+		t.Fatalf("partition child array col = %q, want {1,2}", got)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO arr_part_child (id, a) VALUES (2, '{not_int}')`); err == nil {
+		t.Fatalf("expected error inserting invalid INT[] literal into inherited partition child")
+	}
+	arrayColsExec(t, db, `CREATE TABLE arr_part_bad_attach (id INT, a TEXT[]) ENGINE = row`)
+	if _, err := db.ExecContext(ctx, `ALTER TABLE arr_part_parent ATTACH PARTITION arr_part_bad_attach FOR VALUES FROM (100) TO (200)`); err == nil {
+		t.Fatalf("expected error attaching TEXT[] child to INT[] partitioned parent")
 	}
 
 	t.Run("check_and_on_conflict", func(t *testing.T) {
