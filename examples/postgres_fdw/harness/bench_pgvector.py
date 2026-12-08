@@ -289,7 +289,9 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
     pg_opclass, pg_op, tdb_metric = METRIC_SPEC[metric]
     eff_rep = vector_rep if metric == "cosine" else ""
     rep_tag = f", rep={eff_rep}" if eff_rep else ""
-    print(f"\n=== Matrix 3C: {n_rows:,} x {dims}D metric={metric} quant={vector_quant}{rep_tag} (M={m}, ef_c={ef_c}, ef_s={ef_s}, rerank={rerank}, Q={n_queries}) ===", flush=True)
+    q_first = vector_quant.split(",")[0].strip().lower() if vector_quant else ""
+    eff_rerank = max(rerank, 128) if q_first in ("rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit") else rerank
+    print(f"\n=== Matrix 3C: {n_rows:,} x {dims}D metric={metric} quant={vector_quant}{rep_tag} (M={m}, ef_c={ef_c}, ef_s={ef_s}, rerank={eff_rerank}, Q={n_queries}) ===", flush=True)
     t_gen = time.perf_counter()
     vecs, cats, centers = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
     queries = gen_queries(centers, dims, n_queries=n_queries, seed=999)
@@ -358,7 +360,7 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'vector', pk 'id', indexes 'cat', "
             f"vector_col 'emb', vector_dim '{dims}', metric '{tdb_metric}', "
             f"vector_m '{m}', vector_ef_construction '{ef_c}', "
-            f"vector_quant '{vector_quant}', vector_rerank_candidates '{rerank}'"
+            f"vector_quant '{vector_quant}', vector_rerank_candidates '{eff_rerank}'"
             + (f", vector_representation '{eff_rep}'" if eff_rep else "")
             + ")"
         )
@@ -392,7 +394,7 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             modes[f"{q_primary}+rerank"] = (
                 "SET treedb_ipc.vector_query_mode = 'quantized_rerank'",
                 f"SET treedb_ipc.vector_quant_index = '{q_primary}'",
-                f"SET treedb_ipc.vector_rerank_candidates = {rerank}",
+                f"SET treedb_ipc.vector_rerank_candidates = {eff_rerank}",
             )
             modes[f"{q_primary}_only"] = (
                 "SET treedb_ipc.vector_query_mode = 'quantized_only'",
@@ -459,7 +461,8 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             "m": m,
             "ef_construction": ef_c,
             "ef_search": ef_s,
-            "rerank": rerank,
+            "rerank": eff_rerank,
+            "requested_rerank": rerank,
             "pgvector": {
                 "load_s": round(pg_load_s, 3),
                 "build_s": round(pg_build_s, 3),
@@ -577,7 +580,7 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
                 f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'vector', pk 'id', indexes 'cat', "
                 f"vector_col 'emb', vector_dim '{dims}', metric '{tdb_metric}', "
                 f"vector_m '{m}', vector_ef_construction '{ef_c}', "
-                f"vector_quant '{codec}', vector_rerank_candidates '{rerank}'{rep_opt})"
+                f"vector_quant '{codec}', vector_rerank_candidates '{max(rerank, 128) if codec in ('rabitq_1bit', 'rabitq_1bit_fastscan', 'brq_1bit') else rerank}'{rep_opt})"
             )
             t0 = time.perf_counter()
             for s_off in range(0, n_rows, batch):
@@ -594,8 +597,9 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
             tdb_sql_flt = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
 
             modes = {}
+            eff_codec_rerank = max(rerank, 128) if codec in ("rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit") else rerank
             for mode_name, setup in [
-                ("rerank", ("SET treedb_ipc.vector_query_mode = 'quantized_rerank'", f"SET treedb_ipc.vector_quant_index = '{codec}'", f"SET treedb_ipc.vector_rerank_candidates = {rerank}")),
+                ("rerank", ("SET treedb_ipc.vector_query_mode = 'quantized_rerank'", f"SET treedb_ipc.vector_quant_index = '{codec}'", f"SET treedb_ipc.vector_rerank_candidates = {eff_codec_rerank}")),
                 ("q_only", ("SET treedb_ipc.vector_query_mode = 'quantized_only'", f"SET treedb_ipc.vector_quant_index = '{codec}'")),
             ]:
                 u = run_queries_1c(c, tdb_sql_unf, truth_unf, setup)
@@ -614,6 +618,8 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
                 "build_s": round(tdb_build_s, 3),
                 "disk_mib": round(tdb_disk_mib, 2),
                 "disk_breakdown": disk_bd,
+                "rerank": eff_codec_rerank,
+                "requested_rerank": rerank,
                 "modes": modes,
             }
 

@@ -374,6 +374,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 			stmt, err = p.parseDeallocate()
 		} else if p.isMaintenanceStart() {
 			stmt, err = p.parseMaintenance()
+		} else if p.isIdentWord("GRANT") || p.isIdentWord("REVOKE") {
+			stmt, err = p.parseGrantRevoke()
 		} else if p.isIdentWord("COMMENT") {
 			stmt, err = p.parseCommentOn()
 		} else {

@@ -694,6 +694,15 @@ func parseVectorQuantOpt(raw string) ([]collections.QuantizedVectorIndexDefiniti
 	return defs, strings.Join(names, ","), nil
 }
 
+func isOneBitQuantCodec(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit":
+		return true
+	default:
+		return false
+	}
+}
+
 func resolveVectorQueryModeOptions(
 	spec fdwTableSpec,
 	runtimeMode string,
@@ -758,9 +767,16 @@ func resolveVectorQueryModeOptions(
 		rerank = int(spec.VectorRerankCandidates)
 	}
 	if rerank <= 0 {
-		rerank = topK * 4
-		if rerank < 64 {
-			rerank = 64
+		if isOneBitQuantCodec(qIdx) {
+			rerank = topK * 12
+			if rerank < 128 {
+				rerank = 128
+			}
+		} else {
+			rerank = topK * 4
+			if rerank < 64 {
+				rerank = 64
+			}
 		}
 	}
 	if rerank < topK {
@@ -5573,8 +5589,15 @@ func rebuildEntryVectorIndexLocked(ctx context.Context, entry *collEntry) error 
 	}
 	// Advance durable fallback root and reclaim superseded pre-rebuild column asset
 	// (.tca) segments after RebuildVectorIndex so stale COPY parts do not linger on disk.
+	// Retry on ErrColumnAssetGCPlanStale when a concurrent cached-DB flush advances
+	// commit_seq during GC reachability planning.
 	_ = entry.col.AdvanceColumnAssetDurableFallback(ctx)
-	_, _ = entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+	for attempt := 0; attempt < 4; attempt++ {
+		_, gcErr := entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		if gcErr == nil || !errors.Is(gcErr, collections.ErrColumnAssetGCPlanStale) {
+			break
+		}
+	}
 	entry.prewarmVectorSearchersLocked()
 	return nil
 }

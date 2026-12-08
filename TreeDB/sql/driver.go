@@ -1177,6 +1177,9 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	if rs, ok := stmt.(*RoleStmt); ok {
 		return c.execRoleStmt(ctx, rs, args)
 	}
+	if g, ok := stmt.(*GrantStmt); ok {
+		return c.execGrant(ctx, g, args) // validated no-op, also inside transactions
+	}
 	if c.activeTx != nil {
 		return c.execDMLASTInTx(ctx, stmt, args)
 	}
