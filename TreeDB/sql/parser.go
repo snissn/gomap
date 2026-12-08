@@ -3975,7 +3975,11 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	stmt.Name = name
 
 	hasColList := false
-	if p.cur.Kind == TokLParen {
+	if p.cur.Kind == TokPartition {
+		if err := p.parseCreateTableLeadingPartition(stmt); err != nil {
+			return nil, err
+		}
+	} else if p.cur.Kind == TokLParen {
 		hasColList = true
 		stmt.HasColumnList = true
 		p.advance()
@@ -4079,10 +4083,19 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 			hasWith = true
 			continue
 		}
+		if p.cur.Kind == TokPartition {
+			if err := p.parseCreateTablePartitionBy(stmt); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		break
 	}
 
 	if p.cur.Kind == TokAs {
+		if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
+			return nil, fmt.Errorf("%w: CREATE TABLE ... AS SELECT does not support partitioning", ErrUnsupportedSQL)
+		}
 		p.advance() // consume AS
 		if hasColList {
 			return nil, fmt.Errorf("%w: CREATE TABLE ... AS SELECT does not support typed column definitions", ErrSyntax)

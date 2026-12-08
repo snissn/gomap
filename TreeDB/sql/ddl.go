@@ -25,7 +25,7 @@ const (
 )
 
 func isReservedInternalCollection(name string) bool {
-	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection
+	return name == reservedViewsCollection || name == reservedSequencesCollection || name == reservedCommentsCollection || name == reservedFunctionsCollection || name == reservedPartitionsCollection
 }
 
 var alterTempSeq atomic.Uint64
@@ -648,6 +648,13 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 		}
 	}
 
+	if stmt.PartitionBy != nil || stmt.PartitionOf != nil {
+		if err := persistCreateTablePartitionMeta(ctx, mgr, stmt); err != nil {
+			_, _ = mgr.DropCollection(stmt.Name)
+			return err
+		}
+	}
+
 	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
 	if stmt.Temporary && tempOwnerOut != nil {
@@ -689,6 +696,16 @@ func buildCreateTableMetaWithTxAndCatalog(
 			return err
 		} else if isView {
 			return fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
+		}
+		if tx != nil && (stmt.PartitionBy != nil || stmt.PartitionOf != nil) {
+			return fmt.Errorf("%w: partitioned table DDL is not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+		if stmt.PartitionOf != nil {
+			effStmt, err := preparePartitionOfStmt(mgr, stmt)
+			if err != nil {
+				return err
+			}
+			stmt = effStmt
 		}
 
 		var (
@@ -931,6 +948,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 
 		if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", pkColName)
+		}
+		if err := validatePartitionBySpec(stmt.PartitionBy, stmt.Columns, mappedCols, colIdxByName, hasPrimaryKey, pkColName); err != nil {
+			return err
 		}
 
 		buildRowSchema := func() *collections.RowSchema {
@@ -1277,6 +1297,9 @@ func buildCreateTableMetaWithTxAndCatalog(
 			}
 		}
 
+		if (stmt.PartitionBy != nil || stmt.PartitionOf != nil) && cfg.RowSchema == nil {
+			return fmt.Errorf("%w: partitioned table DDL requires a strict row schema (ENGINE = row or hybrid)", ErrUnsupportedSQL)
+		}
 		if err := resolveCreateTableConstraints(mgr, tx, stmt, cfg.RowSchema); err != nil {
 			return err
 		}
@@ -3917,6 +3940,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, stmt.Name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, stmt.Name)
 		tempTableOwnerMu.Lock()
 		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
@@ -3959,6 +3983,7 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	if dropped {
 		resetTableSerialSequences(mgr, name)
+		cleanupDroppedTablePartitionMeta(ctx, mgr, name)
 	}
 	tempTableOwnerMu.Lock()
 	if tempTableOwners[key] == ownerToken {
@@ -4555,6 +4580,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
 	}
 	colDef := stmt.Column
 	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
@@ -5302,6 +5330,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 	}
 	if isReservedInternalCollection(stmt.Table) {
 		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	if err := rejectAlterOnPartitionedTable(mgr, stmt.Table); err != nil {
+		return err
 	}
 	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {

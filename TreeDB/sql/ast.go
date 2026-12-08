@@ -362,6 +362,8 @@ type CreateTableStmt struct {
 	Options         []DDLOption
 	AsSelect        *SelectStmt
 	WithNoData      bool
+	PartitionBy     *PartitionSpec
+	PartitionOf     *PartitionOfSpec
 	NumParam        int
 }
 
