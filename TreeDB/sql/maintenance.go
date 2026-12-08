@@ -282,6 +282,10 @@ func (p *parser) parseMaintenanceTargets(stmt *MaintenanceStmt) (Stmt, error) {
 }
 
 // execMaintenance validates a maintenance statement and executes it as a no-op.
+// ErrActiveSQLTransaction is returned when a statement (such as VACUUM or bare
+// CLUSTER) cannot run inside an active transaction block (SQLSTATE 25001).
+var ErrActiveSQLTransaction = errors.New("treedb/sql: active sql transaction")
+
 func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, args []driver.NamedValue) (driver.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -292,9 +296,9 @@ func (c *sqlConn) execMaintenance(ctx context.Context, stmt *MaintenanceStmt, ar
 	inTxBlock := c.activeTx != nil || c.inReadOnlyTx
 	switch {
 	case stmt.Kind == MaintenanceVacuum && inTxBlock:
-		return nil, &maintenanceError{msg: "VACUUM cannot run inside a transaction block"}
+		return nil, &maintenanceError{msg: "VACUUM cannot run inside a transaction block", base: ErrActiveSQLTransaction}
 	case stmt.Kind == MaintenanceCluster && inTxBlock && len(stmt.Targets) == 0:
-		return nil, &maintenanceError{msg: "CLUSTER cannot run inside a transaction block"}
+		return nil, &maintenanceError{msg: "CLUSTER cannot run inside a transaction block", base: ErrActiveSQLTransaction}
 	case stmt.Kind == MaintenanceCluster && c.inReadOnlyTx:
 		return nil, &maintenanceError{msg: "cannot execute CLUSTER in a read-only transaction", base: ErrReadOnlyTransaction}
 	}
