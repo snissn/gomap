@@ -593,8 +593,8 @@ func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v que
 				return query.Uint64Value(uint64(v.I64))
 			}
 		case collections.RowColJSON:
-			if strings.EqualFold(col.ArrayElementType, "BYTEA") {
-				return decodeByteaArrayLeavesFromJSON(v)
+			if col.ArrayElementType != "" {
+				return decodeStoredArrayLeaves(col.ArrayElementType, v)
 			}
 		case collections.RowColFloat64:
 			switch v.Kind {
@@ -2842,9 +2842,7 @@ func loadCollectionToMemTableInTx(
 					}
 					if meta.Options.RowSchema != nil {
 						for pi, path := range projPaths {
-							if rowSchemaIsByteaArrayCol(meta.Options.RowSchema, path) {
-								tuple[pi] = decodeByteaArrayLeavesFromJSON(tuple[pi])
-							}
+							tuple[pi] = coerceRowSchemaQueryValue(meta.Options.RowSchema, path, tuple[pi])
 						}
 					}
 				} else {

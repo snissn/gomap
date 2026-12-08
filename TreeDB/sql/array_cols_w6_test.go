@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -154,6 +155,30 @@ func TestArrayColsCreateTableAndSelectPGFormat(t *testing.T) {
 	}
 	if byteaLen != 4 {
 		t.Fatalf("octet_length(bin[1]) = %d, want 4", byteaLen)
+	}
+
+	// Foreign BYTEA[] projected through a native lookup join inside a CTE must also decode to raw bytes.
+	arrayColsExec(t, db, `CREATE TABLE arr_join_l (id INT PRIMARY KEY) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_join_l (id) VALUES (1)`)
+	if err := db.QueryRowContext(context.Background(), `
+		WITH c AS (SELECT r.bin FROM arr_join_l l JOIN arr_types r ON l.id = r.id)
+		SELECT octet_length(bin[1]) FROM c
+	`).Scan(&byteaLen); err != nil {
+		t.Fatalf("CTE lookup join octet_length(bin[1]): %v", err)
+	}
+	if byteaLen != 4 {
+		t.Fatalf("CTE lookup join octet_length(bin[1]) = %d, want 4", byteaLen)
+	}
+
+	// FLOAT8[] integral-looking numbers must remain float64 on read (no int64 overflow on * 100).
+	arrayColsExec(t, db, `CREATE TABLE arr_float_arith (id INT PRIMARY KEY, f FLOAT8[]) ENGINE = row`)
+	arrayColsExec(t, db, `INSERT INTO arr_float_arith (id, f) VALUES (1, '{1000000000000000000}')`)
+	var scaled float64
+	if err := db.QueryRowContext(context.Background(), `SELECT f[1] * 100 FROM arr_float_arith WHERE id = 1`).Scan(&scaled); err != nil {
+		t.Fatalf("SELECT f[1] * 100: %v", err)
+	}
+	if scaled != 1e20 {
+		t.Fatalf("f[1] * 100 = %g, want 1e20", scaled)
 	}
 
 	// GROUP BY on array column still formats in PG array text format.
@@ -489,5 +514,56 @@ func TestArrayColsFailClosed(t *testing.T) {
 	arrayColsExec(t, db, `INSERT INTO plain_json (id, j) VALUES (1, ARRAY[1, 2, 3])`)
 	if got := arrayColsQueryString(t, db, `SELECT j FROM plain_json WHERE id = 1`); !strings.HasPrefix(got, "[") {
 		t.Fatalf("plain JSON column = %q, want JSON array [...]", got)
+	}
+}
+
+func TestArrayColsReopenPersistence(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Session 1: create table with typed array columns and insert rows.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 1: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+
+		arrayColsExec(t, db, `CREATE TABLE persist_arr (id INT PRIMARY KEY, nums INT[], bin BYTEA[], f FLOAT8[]) ENGINE = row`)
+		arrayColsExec(t, db, `INSERT INTO persist_arr (id, nums, bin, f) VALUES (1, '{10,20}', ARRAY['\xdeadbeef'::bytea], '{1000000000000000000}')`)
+
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	// Session 2: reopen and verify array_element_type metadata, PG formatting, BYTEA[] decoding, and FLOAT8[] arithmetic survive restart.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 2: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = db.Close()
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		var nums, bin string
+		var binLen int64
+		var scaled float64
+		if err := db.QueryRowContext(ctx, `SELECT nums, bin, octet_length(bin[1]), f[1] * 100 FROM persist_arr WHERE id = 1`).Scan(&nums, &bin, &binLen, &scaled); err != nil {
+			t.Fatalf("post-reopen SELECT: %v", err)
+		}
+		if nums != "{10,20}" || bin != `{"\\xdeadbeef"}` || binLen != 4 || scaled != 1e20 {
+			t.Fatalf("post-reopen got (%q, %q, %d, %g), want ({10,20}, {\"\\\\xdeadbeef\"}, 4, 1e20)", nums, bin, binLen, scaled)
+		}
+		// Reject invalid array literal after reopen to prove ArrayElementType metadata persisted.
+		if _, err := db.ExecContext(ctx, `INSERT INTO persist_arr (id, nums, bin, f) VALUES (2, '{not_int}', '{}', '{}')`); err == nil {
+			t.Fatalf("expected invalid INT[] literal error after reopen")
+		}
 	}
 }

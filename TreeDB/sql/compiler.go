@@ -442,25 +442,27 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		// compares only visible SQL columns rather than the hidden joined object.
 		if c.joinAlias != "" && !c.hasAgg && !c.stmt.Distinct {
 			if fField, ok := c.matchJoinField(item.Expr); ok {
-				c.recordJoinField(fField)
-				srcIdx := ensureJoinObjCol()
-				outIdx := len(c.outColumns)
-				c.outColumns = append(c.outColumns, colName)
-				if rowSchemaHasArrayCol(c.joinSchema, fField) {
-					markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+				if _, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); !needsDecode {
+					c.recordJoinField(fField)
+					srcIdx := ensureJoinObjCol()
+					outIdx := len(c.outColumns)
+					c.outColumns = append(c.outColumns, colName)
+					if rowSchemaHasArrayCol(c.joinSchema, fField) {
+						markAsPGArrayCol(&c.asPGArrayCols, outIdx)
+					}
+					jExpr := query.Field(c.joinAlias + "." + fField)
+					c.outColExprs = append(c.outColExprs, jExpr)
+					c.outColIsVecDist = append(c.outColIsVecDist, false)
+					c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+						OutColIdx:    outIdx,
+						SourceColIdx: srcIdx,
+						Field:        fField,
+					})
+					if item.Alias != "" {
+						c.registerSelectAlias(item.Alias, jExpr, false)
+					}
+					continue
 				}
-				jExpr := query.Field(c.joinAlias + "." + fField)
-				c.outColExprs = append(c.outColExprs, jExpr)
-				c.outColIsVecDist = append(c.outColIsVecDist, false)
-				c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
-					OutColIdx:    outIdx,
-					SourceColIdx: srcIdx,
-					Field:        fField,
-				})
-				if item.Alias != "" {
-					c.registerSelectAlias(item.Alias, jExpr, false)
-				}
-				continue
 			}
 		}
 
@@ -1057,12 +1059,14 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				}
 			}
 		}
-		if fField, ok := c.matchJoinField(n); ok && rowSchemaIsByteaArrayCol(c.joinSchema, fField) {
-			return query.Call("CAST", query.Field(c.joinAlias+"."+fField), query.Lit(query.StringValue("BYTEA[]"))), nil
+		if fField, ok := c.matchJoinField(n); ok {
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.joinSchema, fField); needsDecode {
+				return query.Call("CAST", query.Field(c.joinAlias+"."+fField), query.Lit(query.StringValue(castTarget))), nil
+			}
 		}
 		path := c.stripPrimaryPrefix(n.Path())
-		if rowSchemaIsByteaArrayCol(c.meta.Options.RowSchema, path) {
-			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue("BYTEA[]"))), nil
+		if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(c.meta.Options.RowSchema, path); needsDecode {
+			return query.Call("CAST", query.Field(path), query.Lit(query.StringValue(castTarget))), nil
 		}
 		return query.Field(path), nil
 

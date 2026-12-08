@@ -1563,8 +1563,8 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		for _, cn := range schemaColNames {
 			cols = append(cols, cn)
 			expr := query.Field(cn)
-			if rowSchemaIsByteaArrayCol(meta.Options.RowSchema, cn) {
-				expr = query.Call("CAST", expr, query.Lit(query.StringValue("BYTEA[]")))
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
+				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
 			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
 		}

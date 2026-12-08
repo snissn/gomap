@@ -123,6 +123,51 @@ func decodeByteaArrayLeavesFromJSON(v query.Value) query.Value {
 	}
 }
 
+// decodeFloatArrayLeavesFromJSON recursively restores KindFloat64 on integral
+// numeric leaves stored in FLOAT4[]/FLOAT8[]/NUMERIC[] JSON arrays so values
+// like 1000000000000000000 do not stay KindInt64 and overflow int64 arithmetic.
+func decodeFloatArrayLeavesFromJSON(v query.Value, asFloat32 bool) query.Value {
+	switch v.Kind {
+	case query.KindArray:
+		out := make([]query.Value, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = decodeFloatArrayLeavesFromJSON(e, asFloat32)
+		}
+		return query.ArrayValue(out)
+	case query.KindInt64:
+		if asFloat32 {
+			return query.Float64Value(float64(float32(v.I64)))
+		}
+		return query.Float64Value(float64(v.I64))
+	case query.KindUint64:
+		if asFloat32 {
+			return query.Float64Value(float64(float32(v.U64)))
+		}
+		return query.Float64Value(float64(v.U64))
+	default:
+		return v
+	}
+}
+
+// decodeStoredArrayLeaves restores element ValueKinds (KindBytes for BYTEA[],
+// KindFloat64 for FLOAT4[]/FLOAT8[]/NUMERIC[]) when reading stored JSON array
+// payloads back into query.Value.
+func decodeStoredArrayLeaves(elemType string, v query.Value) query.Value {
+	if v.IsNullOrMissing() {
+		return v
+	}
+	switch strings.ToUpper(strings.TrimSpace(elemType)) {
+	case "BYTEA":
+		return decodeByteaArrayLeavesFromJSON(v)
+	case "FLOAT4":
+		return decodeFloatArrayLeavesFromJSON(v, true)
+	case "FLOAT8", "NUMERIC":
+		return decodeFloatArrayLeavesFromJSON(v, false)
+	default:
+		return v
+	}
+}
+
 func validateJSONArrayLeaves(v query.Value) error {
 	switch v.Kind {
 	case query.KindMissing, query.KindNull:
@@ -211,16 +256,27 @@ func rowSchemaHasArrayCol(schema *collections.RowSchema, colName string) bool {
 	return false
 }
 
-func rowSchemaIsByteaArrayCol(schema *collections.RowSchema, colName string) bool {
+func rowSchemaArrayReadDecodeTarget(schema *collections.RowSchema, colName string) (string, bool) {
 	if schema == nil || colName == "" {
-		return false
+		return "", false
 	}
 	for _, c := range schema.Columns {
-		if c.Name == colName {
-			return strings.EqualFold(c.ArrayElementType, "BYTEA")
+		if c.Name != colName {
+			continue
 		}
+		switch strings.ToUpper(strings.TrimSpace(c.ArrayElementType)) {
+		case "BYTEA":
+			return "BYTEA[]", true
+		case "FLOAT4":
+			return "FLOAT4[]", true
+		case "FLOAT8":
+			return "FLOAT8[]", true
+		case "NUMERIC":
+			return "NUMERIC[]", true
+		}
+		return "", false
 	}
-	return false
+	return "", false
 }
 
 func markAsPGArrayCol(flags *[]bool, idx int) {

@@ -85,8 +85,8 @@ func rowValueToQueryValue(col collections.RowColumnDef, rv collections.RowValue)
 			dec := json.NewDecoder(bytes.NewReader(rv.Bytes))
 			dec.UseNumber()
 			if v, err := decodeOrderedJSONValue(dec); err == nil {
-				if strings.EqualFold(col.ArrayElementType, "BYTEA") {
-					v = decodeByteaArrayLeavesFromJSON(v)
+				if col.ArrayElementType != "" {
+					v = decodeStoredArrayLeaves(col.ArrayElementType, v)
 				}
 				return v
 			}
@@ -423,8 +423,8 @@ func loadReturningMemTableByIDs(
 			cols = append(cols, cn)
 			hidden = append(hidden, false)
 			expr := query.Field(cn)
-			if rowSchemaIsByteaArrayCol(meta.Options.RowSchema, cn) {
-				expr = query.Call("CAST", expr, query.Lit(query.StringValue("BYTEA[]")))
+			if castTarget, needsDecode := rowSchemaArrayReadDecodeTarget(meta.Options.RowSchema, cn); needsDecode {
+				expr = query.Call("CAST", expr, query.Lit(query.StringValue(castTarget)))
 			}
 			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: expr})
 		}

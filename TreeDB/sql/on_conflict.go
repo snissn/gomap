@@ -1392,9 +1392,9 @@ func decodeDocToFieldMap(
 	// query.KindBytes so RowSchema rebuilds and expressions preserve exact bytes.
 	if schema != nil {
 		for _, colDef := range schema.Columns {
-			if colDef.Type == collections.RowColJSON && strings.EqualFold(colDef.ArrayElementType, "BYTEA") {
+			if colDef.Type == collections.RowColJSON && colDef.ArrayElementType != "" {
 				if v, ok := fields[colDef.Name]; ok {
-					fields[colDef.Name] = decodeByteaArrayLeavesFromJSON(v)
+					fields[colDef.Name] = decodeStoredArrayLeaves(colDef.ArrayElementType, v)
 				}
 				continue
 			}
