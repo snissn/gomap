@@ -63,6 +63,9 @@ type standaloneOperationJournalOutcome struct {
 }
 
 func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome) (wire.Document, error) {
+	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
+		return s.clusterRoutedInsertResponse(ctx, provider, command, sequences)
+	}
 	if s.clusterSubmitterConfigured() {
 		return s.clusterInsertResponse(ctx, command, sequences)
 	}
@@ -1129,8 +1132,10 @@ func (s *Server) findMsgResponseInto(ctx context.Context, dst []byte, command wi
 			return msg, false, err
 		}
 	}
-	if msg, handled, err := s.tryFastEqualityFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
-		return msg, err == nil, err
+	if !s.clusterMultiShardTxnSupported() {
+		if msg, handled, err := s.tryFastEqualityFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
+			return msg, err == nil, err
+		}
 	}
 	payload, err := s.findResponsePayload(ctx, command, cursorOwner)
 	if err != nil {
@@ -1161,6 +1166,10 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 		return findResponsePayload{document: doc}, err
 	}
 	if doc, rejected, err := rejectTransactionalCommand(command, "find"); rejected {
+		return findResponsePayload{document: doc}, err
+	}
+	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
+		doc, err := s.clusterRoutedFindResponse(ctx, provider, command, cursorOwner)
 		return findResponsePayload{document: doc}, err
 	}
 	if s.Collections == nil {
@@ -1621,6 +1630,9 @@ func (s *Server) updateResponse(ctx context.Context, command wire.Document, sequ
 }
 
 func (s *Server) updateResponseWithJournal(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome) (wire.Document, error) {
+	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
+		return s.clusterRoutedUpdateResponse(ctx, provider, command, sequences)
+	}
 	if s.clusterSubmitterConfigured() {
 		return s.clusterUpdateResponse(ctx, command, sequences)
 	}
@@ -5176,6 +5188,9 @@ func mongoBSONSetUpdateFields(updateDoc wire.Document) ([]collections.BSONSetFie
 }
 
 func (s *Server) deleteResponse(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
+		return s.clusterRoutedDeleteResponse(ctx, provider, command, sequences)
+	}
 	if s.clusterSubmitterConfigured() {
 		return s.clusterDeleteResponse(ctx, command, sequences)
 	}
