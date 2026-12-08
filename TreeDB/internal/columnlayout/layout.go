@@ -1085,7 +1085,7 @@ func (c Capabilities) validateDescriptor(op Operation) Capability {
 		return Unsupported(op, ReasonUnsupportedEncoding, fmt.Sprintf("encoding=%s", desc.Encoding))
 	}
 	switch desc.Compression {
-	case typedcolumn.CompressionNone, typedcolumn.CompressionSnappy, typedcolumn.CompressionLZ4:
+	case typedcolumn.CompressionNone, typedcolumn.CompressionSnappy, typedcolumn.CompressionLZ4, typedcolumn.CompressionMinLZ:
 	default:
 		return Unsupported(op, ReasonUnsupportedCompression, fmt.Sprintf("compression=%s", desc.Compression))
 	}
