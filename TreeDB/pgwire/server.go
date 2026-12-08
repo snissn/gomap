@@ -2916,6 +2916,8 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 			return false, "DEALLOCATE ALL", false
 		}
 		return false, "DEALLOCATE", false
+	case *tdbsql.MaintenanceStmt:
+		return false, s.Kind.CommandTag(), false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
@@ -2934,6 +2936,8 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE TABLE", false
 	case "DROP":
 		return false, "DROP TABLE", false
+	case "GRANT", "REVOKE":
+		return false, firstKeywordUpper(rawSQL), false
 	default:
 		return false, "OK", false
 	}

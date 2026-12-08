@@ -170,6 +170,9 @@ func MapError(err error) *PGError {
 	if errors.Is(err, tdbsql.ErrNoActiveTransaction) {
 		return &PGError{Code: SQLStateNoActiveSQLTransaction, Message: err.Error()}
 	}
+	if errors.Is(err, tdbsql.ErrActiveSQLTransaction) {
+		return &PGError{Code: SQLStateActiveSQLTransaction, Message: err.Error()}
+	}
 	if errors.Is(err, collections.ErrSavepointNotFound) || errors.Is(err, tdbsql.ErrSavepointNotFound) {
 		return &PGError{Code: SQLStateInvalidSavepointSpec, Message: err.Error()}
 	}

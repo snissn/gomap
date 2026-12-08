@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 var (
@@ -219,7 +219,7 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 			_ = f.Close()
 			return nil, fmt.Errorf("%w: invalid envelope at offset %d: %v", ErrTwoPCCorruptLog, validOffset, unmarshalErr)
 		}
-		if crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
+		if crc.Checksum(env.Payload) != env.CRC32 {
 			if atEOF {
 				if truncErr := f.Truncate(validOffset); truncErr != nil {
 					_ = f.Close()
@@ -332,7 +332,7 @@ func appendChecksummedJSONLWithSync(
 	env := twoPCLogEnvelope{
 		Op:      op,
 		Payload: payloadBytes,
-		CRC32:   crc32.ChecksumIEEE(payloadBytes),
+		CRC32:   crc.Checksum(payloadBytes),
 	}
 	line, err := json.Marshal(env)
 	if err != nil {

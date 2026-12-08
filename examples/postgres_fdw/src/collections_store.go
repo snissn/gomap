@@ -168,6 +168,20 @@ type collEntry struct {
 	vecOrdinalFilterCache map[string]*collections.VectorIndexOrdinalFilter
 }
 
+func (e *collEntry) vectorDefaultEfSearch() int {
+	if e != nil && e.col != nil && e.vectorIndexName != "" {
+		meta := e.col.Meta()
+		{
+			for _, vi := range meta.VectorIndexes {
+				if vi.Name == e.vectorIndexName && vi.EfSearch > 0 {
+					return vi.EfSearch
+				}
+			}
+		}
+	}
+	return 64
+}
+
 func (e *collEntry) closeVectorSearcherLocked() {
 	e.vecSearcherMu.Lock()
 	for _, s := range e.vecSearcherPool {
@@ -680,6 +694,15 @@ func parseVectorQuantOpt(raw string) ([]collections.QuantizedVectorIndexDefiniti
 	return defs, strings.Join(names, ","), nil
 }
 
+func isOneBitQuantCodec(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "rabitq_1bit", "rabitq_1bit_fastscan", "brq_1bit":
+		return true
+	default:
+		return false
+	}
+}
+
 func resolveVectorQueryModeOptions(
 	spec fdwTableSpec,
 	runtimeMode string,
@@ -744,9 +767,16 @@ func resolveVectorQueryModeOptions(
 		rerank = int(spec.VectorRerankCandidates)
 	}
 	if rerank <= 0 {
-		rerank = topK * 4
-		if rerank < 64 {
-			rerank = 64
+		if isOneBitQuantCodec(qIdx) {
+			rerank = topK * 12
+			if rerank < 128 {
+				rerank = 128
+			}
+		} else {
+			rerank = topK * 4
+			if rerank < 64 {
+				rerank = 64
+			}
 		}
 	}
 	if rerank < topK {
@@ -4934,15 +4964,11 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 								vecFastDone = true
 								return
 							}
-							sfEfSearch := 0
-							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > 0 {
+							sfEfSearch := entry.vectorDefaultEfSearch()
+							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > sfEfSearch {
 								sfEfSearch = vecRerankCand
 							}
-							exactMaxDocs := 8192
-							if (vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank || vecQueryMode == collections.VectorIndexQueryModeQuantizedOnly) &&
-								(vecQuantIdx == "scalar_u8" || strings.Contains(vecQuantIdx, "scalar_u8")) {
-								exactMaxDocs = 32768
-							}
+							exactMaxDocs := 32768
 							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
 								Query:                     vecSpec.Query,
 								TopK:                      vecSpec.TopK,
@@ -5044,8 +5070,15 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						if rerankForSearch < searchTopK {
 							rerankForSearch = searchTopK
 						}
-						if efSearch < rerankForSearch {
-							efSearch = rerankForSearch
+						efBase := efSearch
+						if efBase <= 0 {
+							efBase = entry.vectorDefaultEfSearch()
+						}
+						if efBase < rerankForSearch {
+							efBase = rerankForSearch
+						}
+						if efBase > efSearch {
+							efSearch = efBase
 						}
 					}
 					vResp, verr := searcher.Search(collections.VectorIndexSearcherSearchOptions{
@@ -5556,8 +5589,15 @@ func rebuildEntryVectorIndexLocked(ctx context.Context, entry *collEntry) error 
 	}
 	// Advance durable fallback root and reclaim superseded pre-rebuild column asset
 	// (.tca) segments after RebuildVectorIndex so stale COPY parts do not linger on disk.
+	// Retry on ErrColumnAssetGCPlanStale when a concurrent cached-DB flush advances
+	// commit_seq during GC reachability planning.
 	_ = entry.col.AdvanceColumnAssetDurableFallback(ctx)
-	_, _ = entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+	for attempt := 0; attempt < 4; attempt++ {
+		_, gcErr := entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		if gcErr == nil || !errors.Is(gcErr, collections.ErrColumnAssetGCPlanStale) {
+			break
+		}
+	}
 	entry.prewarmVectorSearchersLocked()
 	return nil
 }
