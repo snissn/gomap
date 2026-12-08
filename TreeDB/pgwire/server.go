@@ -2930,6 +2930,10 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, s.Kind.CommandTag(), false
 	case *tdbsql.CommentStmt:
 		return false, "COMMENT", false
+	case *tdbsql.CreateFunctionStmt:
+		return false, "CREATE FUNCTION", false
+	case *tdbsql.DropFunctionStmt:
+		return false, "DROP FUNCTION", false
 	}
 	switch firstKeywordUpper(rawSQL) {
 	case "SELECT", "TABLE":
