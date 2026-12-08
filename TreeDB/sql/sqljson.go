@@ -42,13 +42,60 @@ func isRawJSONType(raw string) bool {
 	return u == "JSON" || u == "JSONB"
 }
 
+func isNullLiteralExpr(e Expr) bool {
+	lit, ok := e.(*LiteralExpr)
+	return ok && lit.Val.IsNullOrMissing()
+}
+
 func isSQLJSONTypedExpr(e Expr) bool {
 	switch n := e.(type) {
 	case *CastExpr:
 		return isRawJSONType(n.TargetType)
+	case *CaseExpr:
+		hasJSON := false
+		for _, w := range n.Whens {
+			if isNullLiteralExpr(w.Result) {
+				continue
+			}
+			if !isSQLJSONTypedExpr(w.Result) {
+				return false
+			}
+			hasJSON = true
+		}
+		if n.Else != nil && !isNullLiteralExpr(n.Else) {
+			if !isSQLJSONTypedExpr(n.Else) {
+				return false
+			}
+			hasJSON = true
+		}
+		return hasJSON
 	case *FuncExpr:
 		switch n.Name {
-		case "JSON_QUERY", "JSONB_BUILD_OBJECT", "JSON_BUILD_OBJECT",
+		case "JSON_QUERY", "JSON_VALUE":
+			if len(n.Args) >= 3 {
+				if lit, ok := n.Args[2].(*LiteralExpr); ok {
+					var cfg query.SQLJSONConfig
+					if err := json.Unmarshal([]byte(lit.Val.AsString()), &cfg); err == nil {
+						return cfg.RetIsJSON
+					}
+				}
+			}
+			return n.Name == "JSON_QUERY"
+		case "COALESCE":
+			hasJSON := false
+			for _, a := range n.Args {
+				if isNullLiteralExpr(a) {
+					continue
+				}
+				if !isSQLJSONTypedExpr(a) {
+					return false
+				}
+				hasJSON = true
+			}
+			return hasJSON
+		case "NULLIF":
+			return len(n.Args) >= 1 && isSQLJSONTypedExpr(n.Args[0])
+		case "JSONB_BUILD_OBJECT", "JSON_BUILD_OBJECT",
 			"JSONB_BUILD_ARRAY", "JSON_BUILD_ARRAY", "TO_JSON", "TO_JSONB",
 			"JSONB_PATH_QUERY", "JSONB_PATH_QUERY_FIRST", "JSONB_PATH_QUERY_ARRAY",
 			"JSONB_SET", "JSONB_INSERT":

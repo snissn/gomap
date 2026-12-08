@@ -382,3 +382,43 @@ func TestSQLJSONW6_FailClosedUnsupported(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLJSONW6_OnEmptyDefaultErrorAndPassingTypes(t *testing.T) {
+	db, cleanup := w6SQLJSONOpenDB(t)
+	defer cleanup()
+
+	// Failing ON EMPTY default must route through ON ERROR (JSON_VALUE, JSON_QUERY, JSON_TABLE).
+	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE('{}', '$.missing' RETURNING int DEFAULT 'bad' ON EMPTY DEFAULT 42 ON ERROR)`); !got.Valid || got.Int64 != 42 {
+		t.Fatalf("JSON_VALUE failing ON EMPTY default -> ON ERROR = %+v, want 42", got)
+	}
+	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE('{}', '$.missing' RETURNING int DEFAULT 'bad' ON EMPTY NULL ON ERROR)`); got.Valid {
+		t.Fatalf("JSON_VALUE failing ON EMPTY default -> NULL ON ERROR = %+v, want NULL", got)
+	}
+	if got := w6SQLJSONQueryString(t, db, `SELECT JSON_QUERY('{}', '$.missing' DEFAULT 'not json' ON EMPTY EMPTY OBJECT ON ERROR)`); !got.Valid || got.String != `{}` {
+		t.Fatalf("JSON_QUERY failing ON EMPTY default -> EMPTY OBJECT ON ERROR = %+v, want {}", got)
+	}
+	gotJT := w6SQLJSONQueryRows(t, db, `SELECT x FROM JSON_TABLE('[{}]', '$[*]' COLUMNS (x int PATH '$.missing' DEFAULT 'bad' ON EMPTY DEFAULT 99 ON ERROR)) AS jt`)
+	if !reflect.DeepEqual(gotJT, [][]string{{"99"}}) {
+		t.Fatalf("JSON_TABLE failing ON EMPTY default -> ON ERROR = %v, want [[99]]", gotJT)
+	}
+	// ERROR ON EMPTY itself must still error even if DEFAULT ... ON ERROR is set.
+	var ni stdsql.NullInt64
+	if err := db.QueryRow(`SELECT JSON_VALUE('{}', '$.missing' RETURNING int ERROR ON EMPTY DEFAULT 42 ON ERROR)`).Scan(&ni); err == nil {
+		t.Fatalf("expected ERROR ON EMPTY to raise error even with DEFAULT ON ERROR, got %+v", ni)
+	}
+
+	// PASSING JSON-typed CASE / COALESCE expressions must be parsed as JSON, while
+	// JSON_QUERY(... RETURNING text OMIT QUOTES) must be passed as a JSON string.
+	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE('{}', '$x.a' PASSING (CASE WHEN true THEN '{"a":7}'::jsonb ELSE '{}'::jsonb END) AS x RETURNING int)`); !got.Valid || got.Int64 != 7 {
+		t.Fatalf("PASSING CASE jsonb = %+v, want 7", got)
+	}
+	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE('{}', '$x.a' PASSING COALESCE(NULL, '{"a":9}'::jsonb) AS x RETURNING int)`); !got.Valid || got.Int64 != 9 {
+		t.Fatalf("PASSING COALESCE jsonb = %+v, want 9", got)
+	}
+	if got := w6SQLJSONQueryString(t, db, `SELECT JSON_VALUE('{}', '$s' PASSING JSON_QUERY('"hello"', '$' RETURNING text OMIT QUOTES) AS s)`); !got.Valid || got.String != "hello" {
+		t.Fatalf("PASSING JSON_QUERY RETURNING text OMIT QUOTES = %+v, want hello", got)
+	}
+	if got := w6SQLJSONQueryInt64(t, db, `SELECT JSON_VALUE('{}', '$x.a' PASSING JSON_QUERY('{"a":11}', '$') AS x RETURNING int)`); !got.Valid || got.Int64 != 11 {
+		t.Fatalf("PASSING JSON_QUERY default jsonb = %+v, want 11", got)
+	}
+}

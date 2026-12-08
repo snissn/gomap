@@ -167,7 +167,17 @@ func sqlJSONEvalValueNode(
 		return sqlJSONApplyBehavior(cfg.OnError, err, cfg.RetType, cfg.RetIsJSON, evalErrDef, arena, budget)
 	}
 	if len(res) == 0 {
-		return sqlJSONApplyBehavior(cfg.OnEmpty, errors.New("no SQL/JSON item"), cfg.RetType, cfg.RetIsJSON, evalEmptyDef, arena, budget)
+		if cfg.OnEmpty == SQLJSONBehError {
+			return Value{}, errors.New("no SQL/JSON item")
+		}
+		v, empErr := sqlJSONApplyBehavior(cfg.OnEmpty, errors.New("no SQL/JSON item"), cfg.RetType, cfg.RetIsJSON, evalEmptyDef, arena, budget)
+		if empErr != nil {
+			if errors.Is(empErr, ErrUnsupportedPlan) {
+				return Value{}, empErr
+			}
+			return sqlJSONApplyBehavior(cfg.OnError, empErr, cfg.RetType, cfg.RetIsJSON, evalErrDef, arena, budget)
+		}
+		return v, nil
 	}
 	if len(res) > 1 {
 		return sqlJSONApplyBehavior(cfg.OnError, errors.New("JSON path expression in JSON_VALUE should return singleton scalar item"), cfg.RetType, cfg.RetIsJSON, evalErrDef, arena, budget)
@@ -218,7 +228,17 @@ func sqlJSONEvalQueryNode(
 		return sqlJSONApplyBehavior(cfg.OnError, err, cfg.RetType, cfg.RetIsJSON, evalErrDef, arena, budget)
 	}
 	if len(res) == 0 {
-		return sqlJSONApplyBehavior(cfg.OnEmpty, errors.New("no SQL/JSON item"), cfg.RetType, cfg.RetIsJSON, evalEmptyDef, arena, budget)
+		if cfg.OnEmpty == SQLJSONBehError {
+			return Value{}, errors.New("no SQL/JSON item")
+		}
+		v, empErr := sqlJSONApplyBehavior(cfg.OnEmpty, errors.New("no SQL/JSON item"), cfg.RetType, cfg.RetIsJSON, evalEmptyDef, arena, budget)
+		if empErr != nil {
+			if errors.Is(empErr, ErrUnsupportedPlan) {
+				return Value{}, empErr
+			}
+			return sqlJSONApplyBehavior(cfg.OnError, empErr, cfg.RetType, cfg.RetIsJSON, evalErrDef, arena, budget)
+		}
+		return v, nil
 	}
 	var item jsonbNode
 	switch cfg.Wrapper {
