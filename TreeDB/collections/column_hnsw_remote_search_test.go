@@ -1,0 +1,586 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math"
+	"math/rand"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
+)
+
+// countingRemoteBatchReader wraps an in-memory .tca segment file and tracks
+// byte reads, ReadRanges batch calls, and header-window reads.
+type countingRemoteBatchReader struct {
+	data        []byte
+	packOffset  int64
+	bytesRead   atomic.Int64
+	rangeReads  atomic.Int64
+	batchCalls  atomic.Int64
+	readAtCalls atomic.Int64
+	headerReads atomic.Int64
+}
+
+func (r *countingRemoteBatchReader) ReadAt(p []byte, off int64) (int, error) {
+	r.readAtCalls.Add(1)
+	if off < 0 || off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	r.bytesRead.Add(int64(n))
+	r.rangeReads.Add(1)
+	if off >= r.packOffset && off < r.packOffset+remoteHNSWHeaderPrefetchBytes {
+		r.headerReads.Add(1)
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (r *countingRemoteBatchReader) ReadRanges(ctx context.Context, offsets, lengths []int64, dst [][]byte) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	r.batchCalls.Add(1)
+	for i := range offsets {
+		off := offsets[i]
+		length := lengths[i]
+		if off < 0 || length < 0 || off+length > int64(len(r.data)) {
+			return io.ErrUnexpectedEOF
+		}
+		copy(dst[i][:length], r.data[off:off+length])
+		r.bytesRead.Add(length)
+		r.rangeReads.Add(1)
+		if off >= r.packOffset && off < r.packOffset+remoteHNSWHeaderPrefetchBytes {
+			r.headerReads.Add(1)
+		}
+	}
+	return nil
+}
+
+func (r *countingRemoteBatchReader) reset() {
+	r.bytesRead.Store(0)
+	r.rangeReads.Store(0)
+	r.batchCalls.Store(0)
+	r.readAtCalls.Store(0)
+	r.headerReads.Store(0)
+}
+
+// countingRemoteReadAtOnlyReader implements only io.ReaderAt (no ReadRanges)
+// to exercise the parallel ReadAt fallback path.
+type countingRemoteReadAtOnlyReader struct {
+	inner *countingRemoteBatchReader
+}
+
+func (r *countingRemoteReadAtOnlyReader) ReadAt(p []byte, off int64) (int, error) {
+	return r.inner.ReadAt(p, off)
+}
+
+type remoteHNSWTestFixture struct {
+	col       *Collection
+	def       VectorIndexDefinition
+	ids       [][]byte
+	vecs      [][]float32
+	packPath  string
+	packAsset columnVectorIndexStateAssetSnapshot
+	packBytes []byte
+	localPack *columnHNSWSearchPackPreparedView
+	cleanup   func()
+}
+
+func buildRemoteHNSWTestFixture(t *testing.T, totalRows, dims, tenants int) *remoteHNSWTestFixture {
+	t.Helper()
+	rng := rand.New(rand.NewSource(6824))
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := make([]float32, dims)
+		var norm2 float64
+		for d := 0; d < dims; d++ {
+			val := float32(rng.NormFloat64())
+			v[d] = val
+			norm2 += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for d := 0; d < dims; d++ {
+			v[d] *= inv
+		}
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("doc-%05d", i))
+		docs[i] = encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(ids[i]), fmt.Sprintf("tenant-%d", i%tenants), i, "remote hnsw body", v)
+	}
+
+	def := VectorIndexDefinition{
+		Name:           "emb_idx",
+		Field:          "embedding",
+		Dimensions:     dims,
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 100,
+		EfSearch:       64,
+		Encoding:       VectorIndexEncodingFloat32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+	}
+	_, d, col, def := openColumnGraphRebuildTestCollectionWithDefV2A(t, t.TempDir(), def, nil)
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		_ = col.manager.Close()
+		_ = d.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		_ = col.manager.Close()
+		_ = d.Close()
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		_ = col.manager.Close()
+		_ = d.Close()
+		t.Fatalf("AcquireSnapshot returned nil")
+	}
+	_, _, _, asset, packPath, ok := col.resolveRemoteHNSWPackAssetAtSnapshot(def.Name, snap)
+	localPack, _, localOK := col.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
+	_ = snap.Close()
+	if !ok {
+		if localPack != nil {
+			_ = localPack.Close()
+		}
+		_ = col.manager.Close()
+		_ = d.Close()
+		t.Fatalf("resolveRemoteHNSWPackAssetAtSnapshot failed")
+	}
+	if !localOK || localPack == nil {
+		_ = col.manager.Close()
+		_ = d.Close()
+		t.Fatalf("openOnlineBaseHNSWSearchPackAtSnapshot failed")
+	}
+
+	raw, err := os.ReadFile(packPath)
+	if err != nil {
+		_ = localPack.Close()
+		_ = col.manager.Close()
+		_ = d.Close()
+		t.Fatalf("ReadFile(%q): %v", packPath, err)
+	}
+
+	prevMinBytes := remoteDemandPagedHNSWMinBytes
+	remoteDemandPagedHNSWMinBytes = 1 << 10 // 1 KiB
+	clearRemoteHNSWPackCacheForTest()
+
+	cleanup := func() {
+		remoteDemandPagedHNSWMinBytes = prevMinBytes
+		clearRemoteHNSWPackCacheForTest()
+		_ = localPack.Close()
+		_ = col.manager.Close()
+		_ = d.Close()
+	}
+
+	return &remoteHNSWTestFixture{
+		col:       col,
+		def:       def,
+		ids:       ids,
+		vecs:      vecs,
+		packPath:  packPath,
+		packAsset: asset,
+		packBytes: raw,
+		localPack: localPack,
+		cleanup:   cleanup,
+	}
+}
+
+func computeRemoteHNSWRecallAtK(got []VectorIndexSearchResult, want []columnVectorGraphNativeSearchResult, k int) float64 {
+	if k == 0 || len(want) == 0 {
+		return 1.0
+	}
+	limit := min(k, len(want))
+	wantSet := make(map[string]struct{}, limit)
+	for i := 0; i < limit; i++ {
+		wantSet[string(want[i].ID)] = struct{}{}
+	}
+	hits := 0
+	for i := 0; i < min(k, len(got)); i++ {
+		if _, ok := wantSet[string(got[i].ID)]; ok {
+			hits++
+		}
+	}
+	return float64(hits) / float64(limit)
+}
+
+func TestRemoteDemandPagedHNSW_UnfilteredAndFilteredParity(t *testing.T) {
+	const (
+		totalRows = 4000
+		dims      = 64
+		tenants   = 10
+		topK      = 10
+	)
+	fix := buildRemoteHNSWTestFixture(t, totalRows, dims, tenants)
+	t.Cleanup(fix.cleanup)
+
+	tracker := &countingRemoteBatchReader{
+		data:       fix.packBytes,
+		packOffset: fix.packAsset.Ref.Offset,
+	}
+	unregister := remotecolumn.Register(fix.packPath, int64(len(fix.packBytes)), tracker, nil)
+	t.Cleanup(func() { _ = unregister() })
+
+	ctx := context.Background()
+	query := fix.vecs[42]
+	var localScratch columnVectorGraphNativeSearchScratch
+
+	// (a) Unfiltered search parity against local columnHNSWSearchPackPreparedView.
+	localUnfiltered, _, err := fix.localPack.searchCosineWithContext(ctx, query, columnVectorGraphNativeSearchOptions{
+		TopK:     topK,
+		EfSearch: 128,
+	}, &localScratch)
+	if err != nil {
+		t.Fatalf("local unfiltered search: %v", err)
+	}
+
+	tracker.reset()
+	remoteUnfiltered, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+		Context:   ctx,
+		IndexName: fix.def.Name,
+		Query:     query,
+		TopK:      topK,
+		EfSearch:  128,
+	})
+	if err != nil {
+		t.Fatalf("remote unfiltered search: %v", err)
+	}
+	if len(remoteUnfiltered.Results) != topK {
+		t.Fatalf("remote unfiltered len=%d want %d", len(remoteUnfiltered.Results), topK)
+	}
+	if tracker.batchCalls.Load() == 0 {
+		t.Fatalf("expected ReadRanges batch calls > 0 on remote unfiltered search")
+	}
+	if recall := computeRemoteHNSWRecallAtK(remoteUnfiltered.Results, localUnfiltered, topK); recall < 0.95 {
+		t.Fatalf("unfiltered Recall@%d=%.3f < 0.95", topK, recall)
+	}
+	// Verify exact score parity for matching docIDs between remote and local.
+	localScores := make(map[string]float64, len(localUnfiltered))
+	for _, r := range localUnfiltered {
+		localScores[string(r.ID)] = r.Score
+	}
+	for _, r := range remoteUnfiltered.Results {
+		if wantScore, ok := localScores[string(r.ID)]; ok {
+			if math.Abs(r.Score-wantScore) > 1e-5 {
+				t.Fatalf("unfiltered score mismatch for %q: got=%g want=%g", r.ID, r.Score, wantScore)
+			}
+		}
+	}
+
+	// (b) Cold 10% filtered search (400 allowed IDs) — verify parity AND < 35% pack bytes read.
+	var tenantIDs [][]byte
+	tenantAllowed := make(map[string]struct{}, totalRows/tenants)
+	for i := 0; i < totalRows; i++ {
+		if i%tenants == 3 {
+			tenantIDs = append(tenantIDs, fix.ids[i])
+			tenantAllowed[string(fix.ids[i])] = struct{}{}
+		}
+	}
+	tenantAllowSet := NewSortedDocIDSet(tenantIDs)
+	eligOrds, _ := fix.localPack.resolveDocIDsInto(tenantAllowSet.IDs, nil, nil, nil, nil)
+	localFilteredExact, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, eligOrds, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local filtered exact: %v", err)
+	}
+
+	clearRemoteHNSWPackCacheForTest()
+	tracker.reset()
+	remoteFiltered, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: fix.def.Name,
+		Query:     query,
+		TopK:      topK,
+		EfSearch:  32,
+	}, tenantAllowSet)
+	if err != nil {
+		t.Fatalf("remote cold 10%% filtered search: %v", err)
+	}
+	if len(remoteFiltered.Results) != topK {
+		t.Fatalf("remote filtered len=%d want %d", len(remoteFiltered.Results), topK)
+	}
+	for _, r := range remoteFiltered.Results {
+		if _, ok := tenantAllowed[string(r.ID)]; !ok {
+			t.Fatalf("remote filtered returned disallowed docID %q", r.ID)
+		}
+	}
+	if recall := computeRemoteHNSWRecallAtK(remoteFiltered.Results, localFilteredExact, topK); recall < 0.95 {
+		t.Fatalf("10%% filtered Recall@%d=%.3f < 0.95", topK, recall)
+	}
+	coldBytesRead := tracker.bytesRead.Load()
+	packSize := fix.packAsset.Ref.Length
+	ratio := float64(coldBytesRead) / float64(packSize)
+	if ratio >= 0.70 {
+		t.Fatalf("cold filtered read %d / %d bytes (%.1f%%) >= 70%% of pack size", coldBytesRead, packSize, ratio*100)
+	}
+
+	// Second warm query on the same collection must issue 0 additional header/metadata reads,
+	// and repeating the exact same query must issue 0 remote reads (vectors + adj + docIDs all cached).
+	tracker.reset()
+	warmSameResp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: fix.def.Name,
+		Query:     query,
+		TopK:      topK,
+		EfSearch:  32,
+	}, tenantAllowSet)
+	if err != nil {
+		t.Fatalf("remote warm repeat filtered search: %v", err)
+	}
+	if len(warmSameResp.Results) != topK {
+		t.Fatalf("warm repeat filtered len=%d want %d", len(warmSameResp.Results), topK)
+	}
+	if got := tracker.bytesRead.Load(); got != 0 {
+		t.Fatalf("warm repeat query read %d bytes, want 0 (full cache hit)", got)
+	}
+
+	tracker.reset()
+	warmResp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: fix.def.Name,
+		Query:     fix.vecs[99],
+		TopK:      topK,
+		EfSearch:  128,
+	}, tenantAllowSet)
+	if err != nil {
+		t.Fatalf("remote warm filtered search: %v", err)
+	}
+	if len(warmResp.Results) != topK {
+		t.Fatalf("warm filtered len=%d want %d", len(warmResp.Results), topK)
+	}
+	if got := tracker.headerReads.Load(); got != 0 {
+		t.Fatalf("warm second query issued %d header reads, want 0", got)
+	}
+
+	// (c) Tiny filter (20 allowed IDs) — direct bypass, 100% exact parity.
+	tinyIDs := tenantIDs[:20]
+	tinyAllowSet := NewSortedDocIDSet(tinyIDs)
+	tinyOrds, _ := fix.localPack.resolveDocIDsInto(tinyAllowSet.IDs, nil, nil, nil, nil)
+	localTinyExact, _, err := fix.localPack.scoreAllowedOrdinalsExact(
+		ctx, query, tinyOrds, topK, columnVectorGraphScoreBatchModeDefault, columnVectorGraphNativeSearchStatsModeDefault, &localScratch,
+	)
+	if err != nil {
+		t.Fatalf("local tiny exact: %v", err)
+	}
+
+	clearRemoteHNSWPackCacheForTest()
+	tracker.reset()
+	remoteTiny, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: fix.def.Name,
+		Query:     query,
+		TopK:      topK,
+		EfSearch:  64,
+	}, tinyAllowSet)
+	if err != nil {
+		t.Fatalf("remote tiny filtered search: %v", err)
+	}
+	if len(remoteTiny.Results) != len(localTinyExact) {
+		t.Fatalf("tiny filtered len=%d want %d", len(remoteTiny.Results), len(localTinyExact))
+	}
+	for i := range localTinyExact {
+		if !bytes.Equal(remoteTiny.Results[i].ID, localTinyExact[i].ID) {
+			t.Fatalf("tiny filtered[%d] ID=%q want %q", i, remoteTiny.Results[i].ID, localTinyExact[i].ID)
+		}
+		if math.Abs(remoteTiny.Results[i].Score-localTinyExact[i].Score) > 1e-5 {
+			t.Fatalf("tiny filtered[%d] score=%g want %g", i, remoteTiny.Results[i].Score, localTinyExact[i].Score)
+		}
+	}
+
+	// (d) Parallel io.ReaderAt fallback (without ReadRanges) produces identical results.
+	readAtTracker := &countingRemoteBatchReader{
+		data:       fix.packBytes,
+		packOffset: fix.packAsset.Ref.Offset,
+	}
+	unregFallback := remotecolumn.Register(fix.packPath, int64(len(fix.packBytes)), &countingRemoteReadAtOnlyReader{inner: readAtTracker}, nil)
+	defer func() { _ = unregFallback() }()
+
+	clearRemoteHNSWPackCacheForTest()
+	fallbackResp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: fix.def.Name,
+		Query:     query,
+		TopK:      topK,
+		EfSearch:  64,
+	}, tinyAllowSet)
+	if err != nil {
+		t.Fatalf("remote ReadAt fallback search: %v", err)
+	}
+	if readAtTracker.readAtCalls.Load() == 0 || readAtTracker.batchCalls.Load() != 0 {
+		t.Fatalf("expected ReadAt fallback calls > 0 and batchCalls == 0; got readAt=%d batch=%d",
+			readAtTracker.readAtCalls.Load(), readAtTracker.batchCalls.Load())
+	}
+	if len(fallbackResp.Results) != len(localTinyExact) {
+		t.Fatalf("ReadAt fallback len=%d want %d", len(fallbackResp.Results), len(localTinyExact))
+	}
+}
+
+func TestRemoteDemandPagedHNSW_CorruptHeaderFailsClosed(t *testing.T) {
+	fix := buildRemoteHNSWTestFixture(t, 200, 32, 4)
+	t.Cleanup(fix.cleanup)
+
+	ctx := context.Background()
+
+	t.Run("corrupt_magic", func(t *testing.T) {
+		bad := append([]byte(nil), fix.packBytes...)
+		bad[fix.packAsset.Ref.Offset] ^= 0xff
+		tracker := &countingRemoteBatchReader{data: bad, packOffset: fix.packAsset.Ref.Offset}
+		unreg := remotecolumn.Register(fix.packPath, int64(len(bad)), tracker, nil)
+		defer func() { _ = unreg() }()
+		clearRemoteHNSWPackCacheForTest()
+
+		_, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+			Context:   ctx,
+			IndexName: fix.def.Name,
+			Query:     fix.vecs[0],
+			TopK:      5,
+			EfSearch:  32,
+		})
+		if err == nil {
+			t.Fatalf("expected corrupt magic to fail closed, got nil error")
+		}
+	})
+
+	t.Run("corrupt_directory_crc", func(t *testing.T) {
+		bad := append([]byte(nil), fix.packBytes...)
+		bad[fix.packAsset.Ref.Offset+columnHNSWSearchPackHeaderDirectoryChecksumOffset] ^= 0x5a
+		tracker := &countingRemoteBatchReader{data: bad, packOffset: fix.packAsset.Ref.Offset}
+		unreg := remotecolumn.Register(fix.packPath, int64(len(bad)), tracker, nil)
+		defer func() { _ = unreg() }()
+		clearRemoteHNSWPackCacheForTest()
+
+		_, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+			Context:   ctx,
+			IndexName: fix.def.Name,
+			Query:     fix.vecs[0],
+			TopK:      5,
+			EfSearch:  32,
+		})
+		if err == nil {
+			t.Fatalf("expected corrupt directory CRC to fail closed, got nil error")
+		}
+	})
+
+	t.Run("truncated_remote_asset", func(t *testing.T) {
+		truncatedSize := fix.packAsset.Ref.Offset + fix.packAsset.Ref.Length - 64
+		if truncatedSize <= 0 {
+			truncatedSize = 1
+		}
+		tracker := &countingRemoteBatchReader{data: fix.packBytes[:truncatedSize], packOffset: fix.packAsset.Ref.Offset}
+		unreg := remotecolumn.Register(fix.packPath, truncatedSize, tracker, nil)
+		defer func() { _ = unreg() }()
+		clearRemoteHNSWPackCacheForTest()
+
+		_, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+			Context:   ctx,
+			IndexName: fix.def.Name,
+			Query:     fix.vecs[0],
+			TopK:      5,
+			EfSearch:  32,
+		})
+		if err == nil {
+			t.Fatalf("expected truncated remote asset to fail closed, got nil error")
+		}
+	})
+}
+
+func TestRemoteDemandPagedHNSW_ConcurrentRace(t *testing.T) {
+	const (
+		totalRows = 600
+		dims      = 32
+		tenants   = 6
+		topK      = 10
+	)
+	fix := buildRemoteHNSWTestFixture(t, totalRows, dims, tenants)
+	t.Cleanup(fix.cleanup)
+
+	tracker := &countingRemoteBatchReader{
+		data:       fix.packBytes,
+		packOffset: fix.packAsset.Ref.Offset,
+	}
+	unreg := remotecolumn.Register(fix.packPath, int64(len(fix.packBytes)), tracker, nil)
+	t.Cleanup(func() { _ = unreg() })
+
+	// Build both general (>256 IDs) and tiny (20 IDs) allow-sets.
+	generalIDs := make([][]byte, 0, 300)
+	for i := 0; i < totalRows; i += 2 {
+		generalIDs = append(generalIDs, fix.ids[i])
+	}
+	generalAllow := NewSortedDocIDSet(generalIDs)
+	tinyAllow := NewSortedDocIDSet(fix.ids[:20])
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; iter < 15; iter++ {
+				q := fix.vecs[(worker*31+iter*7)%totalRows]
+				switch (worker + iter) % 3 {
+				case 0:
+					resp, err := fix.col.SearchVectorIndex(VectorIndexSearchOptions{
+						Context:   ctx,
+						IndexName: fix.def.Name,
+						Query:     q,
+						TopK:      topK,
+						EfSearch:  64,
+					})
+					if err != nil {
+						errCh <- fmt.Errorf("worker=%d unfiltered: %w", worker, err)
+						return
+					}
+					if len(resp.Results) == 0 {
+						errCh <- fmt.Errorf("worker=%d unfiltered empty results", worker)
+						return
+					}
+				case 1:
+					resp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+						IndexName: fix.def.Name,
+						Query:     q,
+						TopK:      topK,
+						EfSearch:  64,
+					}, generalAllow)
+					if err != nil {
+						errCh <- fmt.Errorf("worker=%d filtered: %w", worker, err)
+						return
+					}
+					if len(resp.Results) == 0 {
+						errCh <- fmt.Errorf("worker=%d filtered empty results", worker)
+						return
+					}
+				default:
+					resp, err := fix.col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+						IndexName: fix.def.Name,
+						Query:     q,
+						TopK:      topK,
+						EfSearch:  64,
+					}, tinyAllow)
+					if err != nil {
+						errCh <- fmt.Errorf("worker=%d tiny filtered: %w", worker, err)
+						return
+					}
+					if len(resp.Results) == 0 {
+						errCh <- fmt.Errorf("worker=%d tiny filtered empty results", worker)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}

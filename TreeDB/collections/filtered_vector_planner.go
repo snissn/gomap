@@ -556,6 +556,11 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		def = onlineSnap.def
 		hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
 	} else if status.Loaded {
+		if !queryMode.quantized() && columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
+			if resp, handled, rErr := c.trySearchVectorIndexRemoteDemandPaged(ctx, opts, &allowSet); handled {
+				return resp, rErr
+			}
+		}
 		if queryMode.quantized() || columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
 			if prepared, _, acquireStats, pErr := c.acquireCollectionVectorIndexPreparedSearch(opts); pErr == nil {
 				resp, fErr := prepared.SearchFiltered(ctx, opts, allowSet)
