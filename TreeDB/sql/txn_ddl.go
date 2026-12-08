@@ -341,7 +341,7 @@ func (c *sqlConn) execCreateIndexInTx(ctx context.Context, stmt *CreateIndexStmt
 	if err != nil {
 		return nil, err
 	}
-	if stmt, err = withDefaultIndexName(c.connector.mgr, stmt, meta); err != nil {
+	if stmt, err = c.withDefaultIndexNameInTx(stmt, meta); err != nil {
 		return nil, err
 	}
 	newMeta, alreadyExists, err := stageCreateIndexOnMeta(meta, stmt)

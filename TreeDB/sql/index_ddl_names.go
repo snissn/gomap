@@ -194,6 +194,25 @@ func withDefaultIndexName(mgr *collections.CollectionManager, stmt *CreateIndexS
 	if err != nil {
 		return nil, err
 	}
+	return withDefaultIndexNameFromMetas(metas, stmt, target), nil
+}
+
+// withDefaultIndexNameInTx is like withDefaultIndexName but builds the taken
+// relation/index name set from the transaction's full staged catalog overlay so
+// unnamed indexes created on different tables in the same transaction never
+// collide.
+func (c *sqlConn) withDefaultIndexNameInTx(stmt *CreateIndexStmt, target collections.CollectionMeta) (*CreateIndexStmt, error) {
+	if stmt == nil || stmt.Name != "" {
+		return stmt, nil
+	}
+	metas, err := c.txIndexCatalogMetas()
+	if err != nil {
+		return nil, err
+	}
+	return withDefaultIndexNameFromMetas(metas, stmt, target), nil
+}
+
+func withDefaultIndexNameFromMetas(metas []collections.CollectionMeta, stmt *CreateIndexStmt, target collections.CollectionMeta) *CreateIndexStmt {
 	taken := make(map[string]struct{}, len(metas)*2)
 	for _, m := range metas {
 		if isReservedInternalCollection(m.Name) {
@@ -207,7 +226,58 @@ func withDefaultIndexName(mgr *collections.CollectionManager, stmt *CreateIndexS
 		_, ok := taken[n]
 		return ok
 	})
-	return &cp, nil
+	return &cp
+}
+
+// txIndexCatalogMetas returns the transaction's catalog view: committed tables
+// overlaid with staged CREATE/DROP/ALTER TABLE DDL (removing dropped tables)
+// and any staged index DDL operations.
+func (c *sqlConn) txIndexCatalogMetas() ([]collections.CollectionMeta, error) {
+	committed, err := c.connector.mgr.ListCollections()
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]collections.CollectionMeta, len(committed))
+	order := make([]string, 0, len(committed))
+	for _, m := range committed {
+		byName[m.Name] = m
+		order = append(order, m.Name)
+	}
+	dropped := make(map[string]struct{})
+	if c.activeTx != nil {
+		for _, st := range c.activeTx.StagedDDLCollections() {
+			if st.StagedDropped {
+				delete(byName, st.Name)
+				dropped[st.Name] = struct{}{}
+				continue
+			}
+			delete(dropped, st.Name)
+			if _, exists := byName[st.Name]; !exists {
+				order = append(order, st.Name)
+			}
+			byName[st.Name] = st.Meta
+		}
+		for _, op := range c.txDDLOps {
+			if _, isDropped := dropped[op.table]; isDropped {
+				continue
+			}
+			meta, err := c.activeTx.Meta(op.table)
+			if err != nil {
+				continue
+			}
+			if _, exists := byName[op.table]; !exists {
+				order = append(order, op.table)
+			}
+			byName[op.table] = meta
+		}
+	}
+	metas := make([]collections.CollectionMeta, 0, len(byName))
+	for _, name := range order {
+		if m, ok := byName[name]; ok {
+			metas = append(metas, m)
+		}
+	}
+	return metas, nil
 }
 
 func metaHasIndexNamed(meta collections.CollectionMeta, name string) bool {
@@ -303,31 +373,15 @@ func (c *sqlConn) execDropIndexStmt(ctx context.Context, s *DropIndexStmt) (driv
 }
 
 // execDropIndexByNameInTx resolves a table-less DROP INDEX against the
-// transaction's view of the catalog (committed tables plus tables touched by
-// staged index DDL) and stages each drop.
+// transaction's view of the catalog (committed tables overlaid with staged
+// CREATE/DROP/ALTER TABLE and index DDL) and stages each drop.
 func (c *sqlConn) execDropIndexByNameInTx(ctx context.Context, stmt *DropIndexStmt) (driver.Result, error) {
 	if stmt.Concurrently {
 		return nil, fmt.Errorf("%w: DROP INDEX CONCURRENTLY cannot run inside a transaction block", ErrUnsupportedSQL)
 	}
-	metas, err := c.connector.mgr.ListCollections()
+	metas, err := c.txIndexCatalogMetas()
 	if err != nil {
 		return nil, err
-	}
-	pos := make(map[string]int, len(metas))
-	for i, m := range metas {
-		pos[m.Name] = i
-	}
-	for _, op := range c.txDDLOps {
-		meta, err := c.activeTx.Meta(op.table)
-		if err != nil {
-			continue
-		}
-		if i, ok := pos[op.table]; ok {
-			metas[i] = meta
-		} else {
-			pos[op.table] = len(metas)
-			metas = append(metas, meta)
-		}
 	}
 	targets, err := resolveDropIndexTargets(stmt, metas)
 	if err != nil {
