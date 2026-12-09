@@ -36,7 +36,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		}
 	})
 
-	t.Run("large-compressible-batch-emits-v3-and-roundtrips", func(t *testing.T) {
+	t.Run("large-compressible-batch-emits-v4-and-roundtrips", func(t *testing.T) {
 		docs := make([]CollectionDocument, 256)
 		for i := range docs {
 			docs[i] = CollectionDocument{
@@ -55,26 +55,55 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		if err != nil {
 			t.Fatalf("Encode compressed: %v", err)
 		}
-		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionS2 {
-			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionS2)
+		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionZstd {
+			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionZstd)
 		}
 		if len(comp)*2 >= len(raw) {
 			t.Fatalf("expected >=2x compression on compressible batch: raw=%d comp=%d", len(raw), len(comp))
 		}
 		if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
-			t.Fatalf("validate V3 payload: %v", err)
+			t.Fatalf("validate V4 payload: %v", err)
 		}
 		decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
 		if err != nil {
-			t.Fatalf("Decode V3 payload: %v", err)
+			t.Fatalf("Decode V4 payload: %v", err)
 		}
 		if decoded.Collection != "docs" || len(decoded.Documents) != len(docs) {
 			t.Fatalf("decoded mismatch: col=%q count=%d", decoded.Collection, len(decoded.Documents))
 		}
 		for i := range docs {
 			if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) || !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
-				t.Fatalf("doc %d mismatch after V3 decode", i)
+				t.Fatalf("doc %d mismatch after V4 decode", i)
 			}
+		}
+
+		// Also verify legacy V3 S2 payload remains readable and validates cleanly.
+		s2Block := s2.Encode(nil, raw)
+		v3 := make([]byte, collectionBatchS2HeaderSize+len(s2Block))
+		binary.LittleEndian.PutUint16(v3[0:2], collectionBatchPayloadVersionS2)
+		binary.LittleEndian.PutUint32(v3[2:6], uint32(len(raw)))
+		copy(v3[collectionBatchS2HeaderSize:], s2Block)
+		if err := validateCollectionInsertBatchByIDPayload(v3); err != nil {
+			t.Fatalf("validate legacy V3 S2 payload: %v", err)
+		}
+		decodedV3, err := DecodeCollectionInsertBatchByIDPayload(v3)
+		if err != nil {
+			t.Fatalf("Decode legacy V3 S2 payload: %v", err)
+		}
+		if decodedV3.Collection != "docs" || len(decodedV3.Documents) != len(docs) {
+			t.Fatalf("decoded V3 mismatch: col=%q count=%d", decodedV3.Collection, len(decodedV3.Documents))
+		}
+
+		// Verify corrupt / length-mismatch V4 Zstd payloads are rejected.
+		badV4 := append([]byte(nil), comp...)
+		binary.LittleEndian.PutUint32(badV4[2:6], uint32(len(raw)+1))
+		if err := validateCollectionInsertBatchByIDPayload(badV4); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("V4 length mismatch err=%v want ErrCorrupt", err)
+		}
+		corruptV4 := append([]byte(nil), comp...)
+		corruptV4[len(corruptV4)-1] ^= 0xff
+		if err := validateCollectionInsertBatchByIDPayload(corruptV4); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("V4 corrupt frame err=%v want ErrCorrupt", err)
 		}
 
 		// Also verify buffer-reusing To variant matches identically (both
@@ -87,7 +116,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		if !bytes.Equal(compTo, comp) {
 			t.Fatalf("EncodeCompressedTo output differs from EncodeCompressed")
 		}
-		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+s2.MaxEncodedLen(len(raw))+64)
+		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+len(raw)+64)
 		compDirect, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(directBuf, "docs", docs)
 		if err != nil {
 			t.Fatalf("EncodeCompressedTo direct: %v", err)
@@ -245,8 +274,8 @@ func makeTestS2CommandStreamFrame(t *testing.T, lsn uint64) []byte {
 	if err != nil {
 		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
 	}
-	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionS2 {
-		t.Fatalf("expected V3 S2 payload")
+	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
+		t.Fatalf("expected V4 Zstd payload")
 	}
 	frame, err := EncodeCommandFrameV2(CommandEnvelope{
 		LSN:             lsn,
@@ -331,7 +360,7 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 		wantOffsets := make([]int64, 0, 24)
 		var firstBatchBytes int
 		for i := uint64(1); i <= 24; i++ {
-			docs := make([]CollectionDocument, 1024)
+			docs := make([]CollectionDocument, 2500)
 			for j := range docs {
 				docs[j] = CollectionDocument{
 					ID: []byte(fmt.Sprintf("doc-%04d-%06d", i, j)),
@@ -345,8 +374,8 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
 			}
-			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionS2 {
-				t.Fatalf("expected V3 S2 payload")
+			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
+				t.Fatalf("expected V4 Zstd payload")
 			}
 			frame, err := EncodeCommandFrameV2(CommandEnvelope{
 				LSN:             i,

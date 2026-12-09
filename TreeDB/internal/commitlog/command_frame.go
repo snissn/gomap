@@ -43,12 +43,13 @@ const (
 	collectionBatchPayloadVersionRaw = uint16(1)
 	// Note: uint16(2) is reserved by colocated vector mutation V2 envelopes
 	// (command_colocated_vector_mutation_v1.go).
-	collectionBatchPayloadVersionS2  = uint16(3)
-	collectionBatchS2HeaderSize      = 2 + 4
-	collectionBatchS2MinBytes        = 16 << 10
-	collectionBatchS2MaxDecodedBytes = defaultMaxSegmentSize
-	collectionBatchS2RingMaxCap      = 8 << 20
-	collectionBatchS2PoolMaxCap      = 32 << 20
+	collectionBatchPayloadVersionS2   = uint16(3)
+	collectionBatchPayloadVersionZstd = uint16(4)
+	collectionBatchS2HeaderSize       = 2 + 4
+	collectionBatchS2MinBytes         = 16 << 10
+	collectionBatchS2MaxDecodedBytes  = defaultMaxSegmentSize
+	collectionBatchS2RingMaxCap       = 8 << 20
+	collectionBatchS2PoolMaxCap       = 32 << 20
 
 	collectionRebuildVectorIndexPayloadVersion      = uint16(1)
 	collectionRebuildVectorIndexVersionEnd          = 2
@@ -3187,12 +3188,8 @@ func EncodeCollectionInsertBatchByIDPayloadTo(dst []byte, collection string, doc
 	return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
 }
 
-// EncodeCollectionInsertBatchByIDPayloadCompressed encodes a canonical
-// CollectionInsertBatchByIDV1 payload and compresses large multi-document
-// batches (>=16 KiB) with S2 (payload version 3) when compression saves at
-// least 12.5%. Small or incompressible batches emit exact version-1 raw bytes.
 // CollectionInsertBatchByIDCompressionWorkspaceBytes returns the peak transient
-// workspace bytes (raw scratch + S2 compression output buffer) required by
+// workspace bytes (raw scratch + compression output buffer) required by
 // EncodeCollectionInsertBatchByIDPayloadCompressed for a batch of docCount
 // documents with canonical version-1 payload size rawPayloadBytes.
 func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayloadBytes uint64) uint64 {
@@ -3206,13 +3203,34 @@ func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayload
 	return rawPayloadBytes + uint64(maxComp)
 }
 
+var collectionBatchZstdEncPool = sync.Pool{
+	New: func() any {
+		enc, _ := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(false),
+		)
+		return enc
+	},
+}
+
+var collectionBatchZstdDecPool = sync.Pool{
+	New: func() any {
+		dec, _ := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(collectionBatchS2MaxDecodedBytes),
+		)
+		return dec
+	},
+}
+
 func EncodeCollectionInsertBatchByIDPayloadCompressed(collection string, docs []CollectionDocument) ([]byte, error) {
 	return EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, collection, docs)
 }
 
 // EncodeCollectionInsertBatchByIDPayloadCompressedTo encodes a canonical
-// CollectionInsertBatchByIDV1 payload into dst, using S2 payload version 3 for
-// large compressible multi-document batches (>=16 KiB, >=12.5% reduction).
+// CollectionInsertBatchByIDV1 payload into dst, using Zstd payload version 4
+// for large compressible multi-document batches (>=16 KiB, >=12.5% reduction).
 func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
 	if len(docs) < 2 {
 		return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
@@ -3237,26 +3255,28 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 	raw := encodeCollectionInsertBatchRawTo((*rawBuf)[:0], collection, ordered, total)
 	*rawBuf = raw
 
-	maxComp := s2.MaxEncodedLen(total)
-	if maxComp <= 0 {
+	enc, _ := collectionBatchZstdEncPool.Get().(*zstd.Encoder)
+	if enc == nil {
 		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
 	}
-	if cap(dst) >= collectionBatchS2HeaderSize+maxComp {
-		out := dst[:collectionBatchS2HeaderSize+maxComp]
-		comp := s2.Encode(out[collectionBatchS2HeaderSize:], raw)
-		outLen := collectionBatchS2HeaderSize + len(comp)
-		if outLen <= total-total/8 {
-			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionS2)
+	defer collectionBatchZstdEncPool.Put(enc)
+
+	if cap(dst) >= collectionBatchS2HeaderSize+total {
+		out := dst[:collectionBatchS2HeaderSize]
+		out = enc.EncodeAll(raw, out)
+		if len(out) <= total-total/8 {
+			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionZstd)
 			binary.LittleEndian.PutUint32(out[2:6], uint32(total))
-			return out[:outLen], nil
+			return out, nil
 		}
 		out = dst[:total]
 		copy(out, raw)
 		return out, nil
 	}
-	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
+
+	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, total)
 	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
-	comp := s2.Encode((*compBuf)[:maxComp], raw)
+	comp := enc.EncodeAll(raw, (*compBuf)[:0])
 	*compBuf = comp
 
 	outLen := collectionBatchS2HeaderSize + len(comp)
@@ -3267,7 +3287,7 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 		} else {
 			out = make([]byte, outLen)
 		}
-		binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionS2)
+		binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionZstd)
 		binary.LittleEndian.PutUint32(out[2:6], uint32(total))
 		copy(out[collectionBatchS2HeaderSize:], comp)
 		return out, nil
@@ -3322,13 +3342,17 @@ func encodeCollectionInsertBatchRawTo(dst []byte, collection string, ordered []C
 	return payload
 }
 
-// decompressCollectionBatchPayloadIfS2Borrowed unpacks a version-3
-// S2-compressed CollectionInsertBatchByIDV1 payload into a pooled scratch
-// buffer. When buf is non-nil, the caller must release it via
+// decompressCollectionBatchPayloadIfS2Borrowed unpacks a version-3 (S2) or
+// version-4 (Zstd) compressed CollectionInsertBatchByIDV1 payload into a pooled
+// scratch buffer. When buf is non-nil, the caller must release it via
 // releaseCollectionBatchScratch(&collectionBatchRawScratchPool, buf) after
-// reading from raw. Non-version-3 payloads are returned unchanged with buf == nil.
+// reading from raw. Uncompressed payloads are returned unchanged with buf == nil.
 func decompressCollectionBatchPayloadIfS2Borrowed(payload []byte) (raw []byte, buf *[]byte, err error) {
-	if len(payload) < 2 || binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionS2 {
+	if len(payload) < 2 {
+		return payload, nil, nil
+	}
+	ver := binary.LittleEndian.Uint16(payload[0:2])
+	if ver != collectionBatchPayloadVersionS2 && ver != collectionBatchPayloadVersionZstd {
 		return payload, nil, nil
 	}
 	if len(payload) < collectionBatchS2HeaderSize {
@@ -3341,12 +3365,29 @@ func decompressCollectionBatchPayloadIfS2Borrowed(payload []byte) (raw []byte, b
 	if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
 		return nil, nil, ErrRecordTooLarge
 	}
-	decodedLen, err := s2.DecodedLen(payload[collectionBatchS2HeaderSize:])
-	if err != nil || decodedLen != int(rawLen) {
-		return nil, nil, ErrCorrupt
-	}
 	scratch := acquireCollectionBatchScratch(&collectionBatchRawScratchPool, int(rawLen))
-	raw, err = s2.Decode((*scratch)[:int(rawLen)], payload[collectionBatchS2HeaderSize:])
+	if ver == collectionBatchPayloadVersionZstd {
+		zstdBody := payload[collectionBatchS2HeaderSize:]
+		var hdr zstd.Header
+		if err := hdr.Decode(zstdBody); err != nil || (hdr.HasFCS && hdr.FrameContentSize != uint64(rawLen)) {
+			releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+			return nil, nil, ErrCorrupt
+		}
+		dec, _ := collectionBatchZstdDecPool.Get().(*zstd.Decoder)
+		if dec == nil {
+			releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+			return nil, nil, ErrCorrupt
+		}
+		raw, err = dec.DecodeAll(zstdBody, (*scratch)[:0])
+		collectionBatchZstdDecPool.Put(dec)
+	} else {
+		decodedLen, decErr := s2.DecodedLen(payload[collectionBatchS2HeaderSize:])
+		if decErr != nil || decodedLen != int(rawLen) {
+			releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+			return nil, nil, ErrCorrupt
+		}
+		raw, err = s2.Decode((*scratch)[:int(rawLen)], payload[collectionBatchS2HeaderSize:])
+	}
 	if err != nil || len(raw) != int(rawLen) {
 		releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
 		return nil, nil, ErrCorrupt

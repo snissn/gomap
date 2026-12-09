@@ -76,7 +76,7 @@ func TestCollectionCommandWALS2BatchReplayDurableAndRelaxed(t *testing.T) {
 				_ = d.Close()
 				t.Fatalf("InsertBatch: %v", err)
 			}
-			// Verify the WAL segment on disk contains a version-3 S2-compressed
+			// Verify the WAL segment on disk contains a version-4 Zstd-compressed
 			// CollectionInsertBatchByID frame before closing.
 			if tc.durability == backenddb.DurabilityWALOnRelaxed {
 				if err := d.FlushCommandWAL(false); err != nil {
@@ -90,7 +90,7 @@ func TestCollectionCommandWALS2BatchReplayDurableAndRelaxed(t *testing.T) {
 				_ = d.Close()
 				t.Fatalf("ReadDir(wal): %v", err)
 			}
-			wantVersion := uint16(3)
+			wantVersion := uint16(4)
 			if tc.durability == backenddb.DurabilityWALOnRelaxed {
 				wantVersion = 1
 			}
