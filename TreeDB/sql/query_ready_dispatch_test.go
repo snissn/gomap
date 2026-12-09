@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1213,6 +1214,47 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 		err := db.QueryRowContext(ctx, `EXPLAIN ANALYZE SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`).Scan(&engine, &route, &idxs, &preds, &notes)
 		if !errors.Is(err, query.ErrResultSizeExceeded) {
 			t.Fatalf("expected ErrResultSizeExceeded on EXPLAIN ANALYZE with WithMaxResultBytes(1), got %v", err)
+		}
+	})
+
+	// 20. WithMaxScanDocs(large) still routes onto QueryReadyColumnGeneration,
+	// while WithMaxScanDocs(small) falls back and enforces ErrMaxScanDocsExceeded.
+	t.Run("MaxScanDocsLargeVsSmall", func(t *testing.T) {
+		connector := tdbsql.NewConnector(fx.mgr, tdbsql.WithMaxMemoryBytes(1<<30), tdbsql.WithMaxScanDocs(1<<40))
+		dbLarge := stdsql.OpenDB(connector)
+		defer func() { _ = dbLarge.Close() }()
+
+		q1 := `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC, event ASC`
+		var engine, route, idxs, preds, notes string
+		if err := dbLarge.QueryRowContext(ctx, "EXPLAIN ANALYZE "+q1).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+			t.Fatalf("EXPLAIN ANALYZE with large MaxScanDocs: %v", err)
+		}
+		if !strings.Contains(notes, "QueryReadyColumnGeneration") {
+			t.Fatalf("expected QueryReadyColumnGeneration route with WithMaxScanDocs(1<<40), got notes=%q", notes)
+		}
+		rows, err := dbLarge.QueryContext(ctx, q1)
+		if err != nil {
+			t.Fatalf("SELECT q1 with large MaxScanDocs: %v", err)
+		}
+		rows.Close()
+		hits, misses := connector.QueryReadyCacheStats()
+		if hits+misses == 0 {
+			t.Fatalf("expected QueryReady cache activity with WithMaxScanDocs(1<<40), got hits=%d misses=%d", hits, misses)
+		}
+
+		// Tight cap smaller than collection row count must fall back and fail closed
+		// with ErrScanLimitExceeded on either eager or deferred error paths.
+		dbSmall := tdbsql.OpenDB(fx.mgr, tdbsql.WithMaxScanDocs(2))
+		defer func() { _ = dbSmall.Close() }()
+		r2, err := dbSmall.QueryContext(ctx, q1)
+		if err == nil {
+			for r2.Next() {
+			}
+			err = r2.Err()
+			_ = r2.Close()
+		}
+		if !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("expected ErrScanLimitExceeded with WithMaxScanDocs(2), got %v", err)
 		}
 	})
 }

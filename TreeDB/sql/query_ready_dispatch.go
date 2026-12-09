@@ -1985,6 +1985,40 @@ func cmpInt64(a, b int64) int {
 	return 0
 }
 
+// qrdAllowsMaxScanDocs reports whether a matched QueryReadyColumnGeneration
+// plan can safely run without violating qopts.MaxScanDocs, using only O(1)
+// cached stats or O(parts) manifest metadata (never an unbounded primary-key
+// scan). Callers like JSONBench raise MaxScanDocs (e.g. WithMaxScanDocs(1<<40))
+// for large tables; when the manifest row upper bound fits within MaxScanDocs,
+// QueryReady execution cannot exceed the cap. When rows > maxScanDocs (or row
+// count is unavailable without scanning), we fall back to the generic executor
+// so ErrScanLimitExceeded semantics are preserved.
+func qrdAllowsMaxScanDocs(
+	ctx context.Context,
+	col *collections.Collection,
+	colHandle *cachedCollectionHandle,
+	schema qrdCollectionSchema,
+	maxScanDocs int64,
+) bool {
+	if maxScanDocs <= 0 {
+		return true
+	}
+	if col == nil {
+		return false
+	}
+	if st, ok := colHandle.cachedQueryReadyStats(); ok && st.Rows > 0 {
+		return st.Rows <= maxScanDocs
+	}
+	if !schema.hasColumnShredded {
+		return false
+	}
+	n, err := col.ColumnManifestRowUpperBound(ctx)
+	if err != nil {
+		return false
+	}
+	return n <= maxScanDocs
+}
+
 // tryExecQueryReadySQL attempts to execute a non-EXPLAIN SELECT directly on the
 // parallel QueryReadyColumnGeneration (or AutoAggregateMetadata) fast path.
 func tryExecQueryReadySQL(
@@ -1996,12 +2030,15 @@ func tryExecQueryReadySQL(
 	params []ParamValue,
 	qopts query.QueryOptions,
 ) (driver.Rows, bool, error) {
-	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 || qopts.MaxResultBytes > 0 {
+	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxResultBytes > 0 {
 		return nil, false, nil
 	}
 	aggMode := conn.effectiveAggMetaMode(ctx)
 	plan, schema, ok := matchQueryReadySQLPlan(col, sel, params, aggMode)
 	if !ok {
+		return nil, false, nil
+	}
+	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
 	maxMem := effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
@@ -2010,6 +2047,9 @@ func tryExecQueryReadySQL(
 		return nil, true, err
 	}
 	if !handled {
+		return nil, false, nil
+	}
+	if qopts.MaxScanDocs > 0 && int64(execRes.res.Diagnostics.RowsScanned) > qopts.MaxScanDocs {
 		return nil, false, nil
 	}
 	sr := conn.acquireStreamedRows(plan.outCols, maxMem)
@@ -2033,12 +2073,15 @@ func tryStreamQueryReadySQL(
 	validateCols func(cols []string, schema *collections.RowSchema) bool,
 	emit func(row []query.Value) error,
 ) ([]string, bool, error) {
-	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 || qopts.MaxResultBytes > 0 {
+	if sel == nil || sel.Explain || sel.Join != nil || qopts.MaxResultBytes > 0 {
 		return nil, false, nil
 	}
 	aggMode := effectiveAggMetaModeFromCtx(ctx)
 	plan, schema, ok := matchQueryReadySQLPlan(col, sel, params, aggMode)
 	if !ok {
+		return nil, false, nil
+	}
+	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
 	if validateCols != nil && !validateCols(plan.outCols, col.Meta().Options.RowSchema) {
@@ -2050,6 +2093,9 @@ func tryStreamQueryReadySQL(
 		return plan.outCols, true, err
 	}
 	if !handled {
+		return nil, false, nil
+	}
+	if qopts.MaxScanDocs > 0 && int64(execRes.res.Diagnostics.RowsScanned) > qopts.MaxScanDocs {
 		return nil, false, nil
 	}
 	if _, err := emitQueryReadyResult(ctx, plan, execRes.res, maxMem, emit); err != nil {

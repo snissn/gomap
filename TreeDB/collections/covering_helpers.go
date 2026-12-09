@@ -60,6 +60,39 @@ func (c *Collection) EstimatedDocumentCount() (int64, error) {
 	return c.estimatedDocumentCount(nil)
 }
 
+// ColumnManifestRowUpperBound returns an O(parts) upper bound on live rows
+// from the collection's typed-column manifest metadata without scanning the
+// primary key B+Tree. Context cancellation is respected before reading.
+func (c *Collection) ColumnManifestRowUpperBound(ctx context.Context) (int64, error) {
+	if c == nil {
+		return 0, errCollectionNil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if c.manager != nil && c.manager.isClosing() {
+		return 0, backenddb.ErrClosed
+	}
+	if c.nativeJSON != nil {
+		if c.nativeJSON.db == nil || c.nativeJSON.db.IsClosing() {
+			return 0, backenddb.ErrClosed
+		}
+	} else {
+		if c.db == nil {
+			return 0, errCollectionDBNil
+		}
+		if c.db.IsClosing() {
+			return 0, backenddb.ErrClosed
+		}
+		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
+			return 0, backenddb.ErrClosed
+		}
+	}
+	return c.countOmitPrimaryKeyIndexRows(ctx)
+}
+
 func countColumnManifestRootRows(snap *backenddb.Snapshot, baseRoot uint64) (int64, error) {
 	if snap == nil || baseRoot == 0 {
 		return 0, nil
