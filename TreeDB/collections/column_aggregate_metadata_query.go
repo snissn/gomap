@@ -149,7 +149,7 @@ func (r *columnAggregateMetadataRunner) run(view columnPhysicalScanSnapshotView,
 	if req.TopK > 0 {
 		r.appendTopKGroups(req)
 	} else {
-		r.appendAllGroups()
+		r.appendAllGroups(req.SkipEmptyGroupKey)
 	}
 	shapeNanos := time.Since(shapeStart).Nanoseconds()
 
@@ -218,8 +218,11 @@ func (r *columnAggregateMetadataRunner) nextGeneration() uint32 {
 	return r.runGeneration
 }
 
-func (r *columnAggregateMetadataRunner) appendAllGroups() {
+func (r *columnAggregateMetadataRunner) appendAllGroups(skipEmpty bool) {
 	for _, code := range r.touchedCodes {
+		if skipEmpty && r.groupKeys[code] == "" {
+			continue
+		}
 		r.resultGroups = append(r.resultGroups, r.groupForCode(code))
 	}
 	if r.kind == ColumnPhysicalQueryGroupHourCount {

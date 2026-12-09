@@ -1257,4 +1257,92 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("expected ErrScanLimitExceeded with WithMaxScanDocs(2), got %v", err)
 		}
 	})
+
+	// 21. SkipEmptyGroupKey (col != '') without LIMIT/TopK must still execute on
+	// QueryReadyColumnGeneration (and AutoAggregateMetadata) and exclude empty keys.
+	t.Run("SkipEmptyGroupKeyWithoutTopK", func(t *testing.T) {
+		fxMeta := qrdOpenBlueskyFixture(t, true, 1)
+		connector := tdbsql.NewConnector(fxMeta.mgr, tdbsql.WithMaxMemoryBytes(1<<30), tdbsql.WithMaxScanDocs(1<<40))
+		db := stdsql.OpenDB(connector)
+		defer func() { _ = db.Close() }()
+
+		q2 := `SELECT data.commit.collection AS event, count() AS count, count(DISTINCT COALESCE(data.did, '')) AS users FROM bluesky AS data WHERE data.kind = 'commit' AND data.commit.operation = 'create' AND data.commit.collection != '' GROUP BY event ORDER BY count DESC, event ASC`
+		var engine, route, idxs, preds, notes string
+		if err := db.QueryRowContext(ctx, "EXPLAIN ANALYZE "+q2).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+			t.Fatalf("EXPLAIN ANALYZE q2: %v", err)
+		}
+		if !strings.Contains(notes, "QueryReadyColumnGeneration") {
+			t.Fatalf("q2 expected QueryReadyColumnGeneration, got notes=%q", notes)
+		}
+		rows, err := db.QueryContext(ctx, q2)
+		if err != nil {
+			t.Fatalf("SELECT q2: %v", err)
+		}
+		q2Count := 0
+		for rows.Next() {
+			var ev string
+			var cnt, users int64
+			if err := rows.Scan(&ev, &cnt, &users); err != nil {
+				_ = rows.Close()
+				t.Fatalf("scan q2: %v", err)
+			}
+			if ev == "" {
+				_ = rows.Close()
+				t.Fatalf("q2 returned empty event despite data.commit.collection != ''")
+			}
+			q2Count++
+		}
+		_ = rows.Close()
+		if q2Count == 0 {
+			t.Fatalf("q2 returned 0 rows")
+		}
+		hits, misses := connector.QueryReadyCacheStats()
+		if hits+misses == 0 {
+			t.Fatalf("q2 did not use QueryReady cache: hits=%d misses=%d", hits, misses)
+		}
+
+		// Verify q1 with event != '' excludes empty group on both auto_aggregate_metadata and off.
+		q1NonEmpty := `SELECT data.commit.collection AS event, count() AS count FROM bluesky AS data WHERE data.commit.collection != '' GROUP BY event ORDER BY count DESC, event ASC`
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("db.Conn: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		var autoRows, offRows [][2]any
+		for _, mode := range []string{"auto", "off"} {
+			if _, err := conn.ExecContext(ctx, "SET treedb.aggregate_metadata = '"+mode+"'"); err != nil {
+				t.Fatalf("SET aggregate_metadata=%s: %v", mode, err)
+			}
+			r, err := conn.QueryContext(ctx, q1NonEmpty)
+			if err != nil {
+				t.Fatalf("q1 non-empty (%s): %v", mode, err)
+			}
+			var got [][2]any
+			for r.Next() {
+				var ev string
+				var cnt int64
+				if err := r.Scan(&ev, &cnt); err != nil {
+					_ = r.Close()
+					t.Fatalf("scan q1 (%s): %v", mode, err)
+				}
+				if ev == "" {
+					_ = r.Close()
+					t.Fatalf("q1 (%s) returned empty event despite != ''", mode)
+				}
+				got = append(got, [2]any{ev, cnt})
+			}
+			_ = r.Close()
+			if len(got) == 0 {
+				t.Fatalf("q1 (%s) returned 0 rows", mode)
+			}
+			if mode == "auto" {
+				autoRows = got
+			} else {
+				offRows = got
+			}
+		}
+		if !reflect.DeepEqual(autoRows, offRows) {
+			t.Fatalf("q1 non-empty mismatch between auto=%v and off=%v", autoRows, offRows)
+		}
+	})
 }

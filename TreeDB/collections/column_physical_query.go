@@ -357,8 +357,8 @@ func validateColumnPhysicalTopKRequest(req ColumnPhysicalQueryRequest) error {
 		if req.TopKOrder != "" {
 			return fmt.Errorf("%w: physical column query top-K order requires a positive limit", ErrColumnQueryPlanUnsupported)
 		}
-		if req.SkipEmptyGroupKey {
-			return fmt.Errorf("%w: physical column query skip-empty group key requires a positive top-K limit", ErrColumnQueryPlanUnsupported)
+		if req.SkipEmptyGroupKey && req.GroupColumn == "" {
+			return fmt.Errorf("%w: physical column query skip-empty group key requires a group column", ErrColumnQueryPlanUnsupported)
 		}
 		return nil
 	}
@@ -2454,6 +2454,14 @@ func finalizeColumnPhysicalQueryResultGroups(req ColumnPhysicalQueryRequest, res
 		result.Diagnostics.TopKLimit = req.TopK
 		result.Diagnostics.TopKOrder = string(req.TopKOrder)
 		result.Diagnostics.TopKCandidates = candidates
+	} else if req.SkipEmptyGroupKey && len(result.Groups) > 0 {
+		out := result.Groups[:0]
+		for _, g := range result.Groups {
+			if g.Key != "" {
+				out = append(out, g)
+			}
+		}
+		result.Groups = out
 	}
 	result.Diagnostics.ResultGroups = len(result.Groups)
 }
