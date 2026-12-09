@@ -85,12 +85,11 @@ func decodeTextV3DocBlock(src []byte, docCount int, prevMaxDoc uint32, isFirstBl
 		off := 0
 		var cur uint32
 		for i := 0; i < docCount; i++ {
-			v, n := binary.Uvarint(payload[off:])
-			if n <= 0 || v > uint64(^uint32(0)) {
+			d, nextOff := readUvarint32(payload, off)
+			if nextOff < 0 {
 				return fmt.Errorf("%w: corrupt uvarint delta in posting block", ErrTextV3Corrupt)
 			}
-			off += n
-			d := uint32(v)
+			off = nextOff
 			if i == 0 {
 				if uint64(base)+uint64(d) > uint64(^uint32(0)) {
 					return fmt.Errorf("%w: docID overflow in posting block", ErrTextV3Corrupt)
@@ -210,4 +209,28 @@ func growBytesZeroed(b []byte, n int) []byte {
 	out := make([]byte, oldLen+n, newCap)
 	copy(out, b)
 	return out
+}
+
+// readUvarint32 decodes an unsigned varint fitting in uint32 at buf[off].
+// Returns (value, nextOff) on success, or (0, -1) if truncated, malformed,
+// or overflowing uint32. The 1-byte fast path (< 0x80) is kept small so Go
+// inlines it into hot doc-block and position decoding loops.
+func readUvarint32(buf []byte, off int) (uint32, int) {
+	if uint(off) < uint(len(buf)) {
+		if b := buf[off]; b < 0x80 {
+			return uint32(b), off + 1
+		}
+	}
+	return readUvarint32Slow(buf, off)
+}
+
+func readUvarint32Slow(buf []byte, off int) (uint32, int) {
+	if off < 0 || off >= len(buf) {
+		return 0, -1
+	}
+	v, n := binary.Uvarint(buf[off:])
+	if n <= 0 || v > uint64(^uint32(0)) {
+		return 0, -1
+	}
+	return uint32(v), off + n
 }

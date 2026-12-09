@@ -3251,6 +3251,8 @@ type TextV3PositionIter struct {
 	numChunks int
 	chunks    []*textV3PosChunk
 
+	curRaw      []byte
+	curBlockEnd int
 	curBlock    int
 	curInBlock  int
 	curByteOff  int // byte offset right after curInBlock in curBlock
@@ -3293,6 +3295,8 @@ func (it *TextV3PositionIter) Reset() {
 	if it == nil {
 		return
 	}
+	it.curRaw = nil
+	it.curBlockEnd = 0
 	it.curBlock = -1
 	it.curInBlock = -1
 	it.curByteOff = 0
@@ -3330,12 +3334,49 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 		return nil, fmt.Errorf("collections: position docIndex %d out of range [0, %d)", docIndexInTerm, it.docCount)
 	}
 
+	if it.curBlock >= 0 {
+		if docIndexInTerm == it.curDocIndex {
+			return it.buf, nil
+		}
+		// Sequential shortcut: immediately following doc in the same already-resolved
+		// block skips chunk/block/sub-block lookup completely and decodes straight
+		// from it.curByteOff.
+		if docIndexInTerm == it.curDocIndex+1 && it.curInBlock+1 < textV3BlockSize {
+			blockSlice := it.curRaw[:it.curBlockEnd]
+			off := it.curByteOff
+			tf, nextOff := readUvarint32(blockSlice, off)
+			if nextOff < 0 || tf == 0 || uint64(tf) > uint64(it.curBlockEnd-nextOff) {
+				return nil, fmt.Errorf("%w: corrupt position tf at doc %d", ErrTextV3Corrupt, docIndexInTerm)
+			}
+			off = nextOff
+			buf := it.buf[:0]
+			var prev uint32
+			for p := uint32(0); p < tf; p++ {
+				v, pn := readUvarint32(blockSlice, off)
+				if pn < 0 {
+					return nil, fmt.Errorf("%w: corrupt position delta at doc %d", ErrTextV3Corrupt, docIndexInTerm)
+				}
+				off = pn
+				if p == 0 {
+					prev = v
+				} else {
+					if uint64(prev)+uint64(v) > uint64(^uint32(0)) {
+						return nil, fmt.Errorf("%w: position overflow at doc %d", ErrTextV3Corrupt, docIndexInTerm)
+					}
+					prev += v
+				}
+				buf = append(buf, prev)
+			}
+			it.buf = buf
+			it.curInBlock++
+			it.curByteOff = off
+			it.curDocIndex = docIndexInTerm
+			return buf, nil
+		}
+	}
+
 	targetBlock := docIndexInTerm / textV3BlockSize
 	targetInBlock := docIndexInTerm % textV3BlockSize
-
-	if targetBlock == it.curBlock && targetInBlock == it.curInBlock {
-		return it.buf, nil
-	}
 
 	var raw []byte
 	var blockStart, blockEnd int
@@ -3401,53 +3442,61 @@ func (it *TextV3PositionIter) SeekDoc(docIndexInTerm int) ([]uint32, error) {
 		startInBlock = 0
 	}
 
+	blockSlice := raw[:blockEnd]
 	// Skip entries [startInBlock, targetInBlock) without allocating.
 	for i := startInBlock; i < targetInBlock; i++ {
-		tf, n := binary.Uvarint(raw[off:blockEnd])
-		if n <= 0 || tf == 0 {
+		tf, nextOff := readUvarint32(blockSlice, off)
+		if nextOff < 0 || tf == 0 || uint64(tf) > uint64(blockEnd-nextOff) {
 			return nil, fmt.Errorf("%w: corrupt position tf in block %d", ErrTextV3Corrupt, targetBlock)
 		}
-		off += n
-		for p := uint64(0); p < tf; p++ {
-			_, pn := binary.Uvarint(raw[off:blockEnd])
-			if pn <= 0 {
+		off = nextOff
+		for p := uint32(0); p < tf; p++ {
+			if off < blockEnd && blockSlice[off] < 0x80 {
+				off++
+				continue
+			}
+			_, pn := readUvarint32Slow(blockSlice, off)
+			if pn < 0 {
 				return nil, fmt.Errorf("%w: corrupt position delta in block %d", ErrTextV3Corrupt, targetBlock)
 			}
-			off += pn
+			off = pn
 		}
 	}
 
 	// Decode targetInBlock.
-	tf, n := binary.Uvarint(raw[off:blockEnd])
-	if n <= 0 || tf == 0 || tf > uint64(blockEnd-off) {
+	tf, nextOff := readUvarint32(blockSlice, off)
+	if nextOff < 0 || tf == 0 || uint64(tf) > uint64(blockEnd-nextOff) {
 		return nil, fmt.Errorf("%w: corrupt position tf at doc %d", ErrTextV3Corrupt, docIndexInTerm)
 	}
-	off += n
+	off = nextOff
 
-	it.buf = it.buf[:0]
+	buf := it.buf[:0]
 	var prev uint32
-	for p := uint64(0); p < tf; p++ {
-		v, pn := binary.Uvarint(raw[off:blockEnd])
-		if pn <= 0 || v > uint64(^uint32(0)) {
+	for p := uint32(0); p < tf; p++ {
+		v, pn := readUvarint32(blockSlice, off)
+		if pn < 0 {
 			return nil, fmt.Errorf("%w: corrupt position delta at doc %d", ErrTextV3Corrupt, docIndexInTerm)
 		}
-		off += pn
+		off = pn
 		if p == 0 {
-			prev = uint32(v)
+			prev = v
 		} else {
-			if uint64(prev)+v > uint64(^uint32(0)) {
+			if uint64(prev)+uint64(v) > uint64(^uint32(0)) {
 				return nil, fmt.Errorf("%w: position overflow at doc %d", ErrTextV3Corrupt, docIndexInTerm)
 			}
-			prev += uint32(v)
+			prev += v
 		}
-		it.buf = append(it.buf, prev)
+		buf = append(buf, prev)
 	}
 
+	it.buf = buf
+	it.curRaw = raw
+	it.curBlockEnd = blockEnd
 	it.curBlock = targetBlock
 	it.curInBlock = targetInBlock
 	it.curByteOff = off
 	it.curDocIndex = docIndexInTerm
-	return it.buf, nil
+	return buf, nil
 }
 
 func readFullAt(ra io.ReaderAt, buf []byte, off int64) error {
