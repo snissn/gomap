@@ -210,6 +210,44 @@ const (
 // ("minlz") for typed columns and semantic-stream-v1 retained payload blocks.
 const TypedColumnCompressionMinLZ = "minlz"
 
+// TypedColumnCompressionZSTD selects ZSTD typed-column compression used on
+// compacted L1+ parts under tiered compression.
+const TypedColumnCompressionZSTD = "zstd"
+
+// TypedColumnCompressionPolicy selects a tiered hot/cold compression strategy
+// for typed-column L0 ingest vs L0->L1 compaction.
+type TypedColumnCompressionPolicy string
+
+const (
+	// TypedColumnCompressionPolicyDefault preserves explicit or default
+	// single-tier TypedColumnCompression behavior.
+	TypedColumnCompressionPolicyDefault TypedColumnCompressionPolicy = ""
+	// TypedColumnTieredCompression / TieredMinLZToZSTD seals hot L0 parts with
+	// MinLZ (fast SIMD ingest) and recompresses compacted L1+ parts with ZSTD
+	// (smallest on-disk footprint and fastest cold reads).
+	TypedColumnTieredCompression TypedColumnCompressionPolicy = "tiered_minlz_to_zstd"
+	TieredMinLZToZSTD            TypedColumnCompressionPolicy = TypedColumnTieredCompression
+)
+
+const (
+	// DefaultTypedColumnWriteBufferRows is the default row threshold for the
+	// opt-in multi-batch in-memory L0 columnar write buffer (1M rows).
+	DefaultTypedColumnWriteBufferRows = 1 << 20
+	// DefaultTypedColumnWriteBufferBytes is the default byte threshold for the
+	// opt-in multi-batch in-memory L0 columnar write buffer (64 MiB).
+	DefaultTypedColumnWriteBufferBytes int64 = 64 << 20
+)
+
+// TypedColumnL0BufferConfig configures an opt-in multi-batch in-memory L0
+// columnar write buffer that coalesces multiple small insert batches into
+// larger L0 .tca parts before sealing while preserving full CommandWAL +
+// value_vlog durability on flush/checkpoint/close.
+type TypedColumnL0BufferConfig struct {
+	Enabled          bool  `json:"enabled,omitempty"`
+	WriteBufferRows  int   `json:"write_buffer_rows,omitempty"`
+	WriteBufferBytes int64 `json:"write_buffer_bytes,omitempty"`
+}
+
 // ColumnAssetReadIntegrity controls hot physical column asset read validation.
 // It does not change durability, manifest/header/schema validation, or the
 // checksum fields written into typed column asset refs.
@@ -254,6 +292,9 @@ type ColumnStoreConfig struct {
 	ProfileSupport                         ColumnStoreProfileSupport         `json:"profile_support,omitempty"`
 	TypedColumnCompression                 ColumnStoreTypedColumnCompression `json:"typed_column_compression,omitempty"`
 	TypedColumnSectionCompression          ColumnStoreTypedColumnCompression `json:"typed_column_section_compression,omitempty"`
+	CompressionPolicy                      TypedColumnCompressionPolicy      `json:"compression_policy,omitempty"`
+	L0Buffer                               *TypedColumnL0BufferConfig        `json:"l0_buffer,omitempty"`
+	AutoAggregateMetadata                  bool                              `json:"auto_aggregate_metadata,omitempty"`
 	Locator                                *ColumnLocatorConfig              `json:"locator,omitempty"`
 	ControlRootStoragePolicy               RootStoragePolicy                 `json:"control_root_storage_policy,omitempty"`
 	SchemaHash                             uint64                            `json:"schema_hash,omitempty"`
@@ -535,7 +576,30 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	if out.ProfileSupport == "" {
 		out.ProfileSupport = ColumnStoreProfileDurableOnly
 	}
+	switch out.CompressionPolicy {
+	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression:
+	default:
+		return nil, fmt.Errorf("collections: unsupported typed-column compression policy %q", out.CompressionPolicy)
+	}
+	if out.L0Buffer != nil {
+		if out.L0Buffer.WriteBufferRows < 0 {
+			return nil, fmt.Errorf("collections: typed-column l0_buffer write_buffer_rows=%d must be non-negative", out.L0Buffer.WriteBufferRows)
+		}
+		if out.L0Buffer.WriteBufferBytes < 0 {
+			return nil, fmt.Errorf("collections: typed-column l0_buffer write_buffer_bytes=%d must be non-negative", out.L0Buffer.WriteBufferBytes)
+		}
+		if out.L0Buffer.WriteBufferRows > 0 || out.L0Buffer.WriteBufferBytes > 0 {
+			out.L0Buffer.Enabled = true
+		}
+		if out.L0Buffer.Enabled && out.L0Buffer.WriteBufferRows == 0 && out.L0Buffer.WriteBufferBytes == 0 {
+			out.L0Buffer.WriteBufferRows = DefaultTypedColumnWriteBufferRows
+			out.L0Buffer.WriteBufferBytes = DefaultTypedColumnWriteBufferBytes
+		}
+	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
+	if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
+		out.TypedColumnCompression = TypedColumnCompressionMinLZ
+	}
 	typedColumnCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
 	if err != nil {
 		return nil, err
@@ -578,6 +642,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		} else if sk.Direction == ColumnSortDescending {
 			sk.Desc = true
 		}
+	}
+	if out.AutoAggregateMetadata {
+		appendTypedColumnAutoAggregateMetadata(&out)
 	}
 	if err := validateColumnStoreConfig(collection, out); err != nil {
 		return nil, err
@@ -1352,6 +1419,9 @@ func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
 		cfg.ProfileSupport == "" &&
 		cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionDefault &&
 		cfg.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionDefault &&
+		cfg.CompressionPolicy == TypedColumnCompressionPolicyDefault &&
+		cfg.L0Buffer == nil &&
+		!cfg.AutoAggregateMetadata &&
 		cfg.Locator == nil &&
 		cfg.ControlRootStoragePolicy == "" &&
 		cfg.SchemaHash == 0
@@ -1388,6 +1458,10 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 	if cfg.Locator != nil {
 		locator := *cfg.Locator
 		out.Locator = &locator
+	}
+	if cfg.L0Buffer != nil {
+		l0Buf := *cfg.L0Buffer
+		out.L0Buffer = &l0Buf
 	}
 	return out
 }
@@ -1476,6 +1550,9 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		a.ProfileSupport != b.ProfileSupport ||
 		a.TypedColumnCompression != b.TypedColumnCompression ||
 		a.TypedColumnSectionCompression != b.TypedColumnSectionCompression ||
+		a.CompressionPolicy != b.CompressionPolicy ||
+		a.AutoAggregateMetadata != b.AutoAggregateMetadata ||
+		!typedColumnL0BufferConfigEqual(a.L0Buffer, b.L0Buffer) ||
 		a.SchemaHash != b.SchemaHash ||
 		!columnAssetManagerConfigEqual(a.AssetManager, b.AssetManager) ||
 		!columnManifestRootDescriptorEqual(a.ManifestRoot, b.ManifestRoot) ||
@@ -1533,6 +1610,13 @@ func columnLocatorConfigEqual(a, b *ColumnLocatorConfig) bool {
 	return *a == *b
 }
 
+func typedColumnL0BufferConfigEqual(a, b *TypedColumnL0BufferConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 	if cfg == nil {
 		return 0
@@ -1544,6 +1628,17 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 	writeHashString(&d, string(cfg.ControlRootStoragePolicy))
 	writeHashString(&d, string(cfg.TypedColumnCompression))
 	writeHashString(&d, string(cfg.TypedColumnSectionCompression))
+	if cfg.CompressionPolicy != TypedColumnCompressionPolicyDefault {
+		writeHashString(&d, string(cfg.CompressionPolicy))
+	}
+	if cfg.AutoAggregateMetadata {
+		writeHashBool(&d, true)
+	}
+	if cfg.L0Buffer != nil && cfg.L0Buffer.Enabled {
+		writeHashBool(&d, true)
+		writeHashUint64(&d, uint64(cfg.L0Buffer.WriteBufferRows))
+		writeHashUint64(&d, uint64(cfg.L0Buffer.WriteBufferBytes))
+	}
 	if cfg.ManifestRoot != nil {
 		writeHashString(&d, cfg.ManifestRoot.Name)
 		writeHashString(&d, string(cfg.ManifestRoot.StoragePolicy))

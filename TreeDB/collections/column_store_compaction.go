@@ -132,6 +132,9 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	if err := c.db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
+	if _, err := c.FlushColumnarBuffer(); err != nil {
+		return stats, err
+	}
 	unlock := c.lockMutation()
 	stats, err := c.columnStoreCompact(ctx, opts)
 	unlock.Unlock()
@@ -228,6 +231,10 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	}
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
+
+	if opts.TypedColumnCompression == "" && state.cfg.CompressionPolicy == TypedColumnTieredCompression {
+		opts.TypedColumnCompression = TypedColumnCompressionZSTD
+	}
 
 	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
 		windows, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForState(state, opts)

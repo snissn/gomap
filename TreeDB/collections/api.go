@@ -2216,6 +2216,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	if m == nil {
 		return nil
 	}
+	columnarFlushErr := m.flushAllColumnarBuffersForClose()
 	m.closing.Store(true)
 	txnManagerRowLocks.Delete(m)
 	m.closeChangeStreams()
@@ -2249,7 +2250,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	queryReadyErr := m.closeCollectionQueryReadyGenerationCaches()
 	cacheErr := m.closeCollectionVectorIndexPreparedSearchCaches()
 	flushErr := m.FlushAll()
-	return errors.Join(nativeFlushErr, queryReadyErr, cacheErr, flushErr)
+	return errors.Join(columnarFlushErr, nativeFlushErr, queryReadyErr, cacheErr, flushErr)
 }
 
 func (m *CollectionManager) isClosing() bool {
