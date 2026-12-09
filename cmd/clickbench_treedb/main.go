@@ -24,6 +24,7 @@ type runConfig struct {
 	DataPatterns  string
 	DBDir         string
 	Engine        string
+	HybridColumns string
 	Profile       string
 	Compression   string
 	Workers       int
@@ -52,20 +53,25 @@ type queryResult struct {
 }
 
 type benchReport struct {
-	GeneratedAt       string        `json:"generated_at"`
-	DBDir             string        `json:"db_dir"`
-	Profile           string        `json:"profile"`
-	Compression       string        `json:"compression"`
-	RowsInserted      int64         `json:"rows_inserted,omitempty"`
-	RowsSkipped       int64         `json:"rows_skipped,omitempty"`
-	FilesProcessed    int           `json:"files_processed,omitempty"`
-	LoadSeconds       float64       `json:"load_seconds,omitempty"`
-	CheckpointSeconds float64       `json:"checkpoint_seconds,omitempty"`
-	DiskTotalBytes    int64         `json:"disk_total_bytes"`
-	DiskWALExclBytes  int64         `json:"disk_wal_excl_bytes"`
-	QueriesPassed     int           `json:"queries_passed"`
-	QueriesFailed     int           `json:"queries_failed"`
-	Queries           []queryResult `json:"queries"`
+	GeneratedAt            string        `json:"generated_at"`
+	DBDir                  string        `json:"db_dir"`
+	Engine                 string        `json:"engine,omitempty"`
+	HybridColumns          []string      `json:"hybrid_columns,omitempty"`
+	Profile                string        `json:"profile"`
+	Compression            string        `json:"compression"`
+	EffectiveWorkers       int           `json:"effective_workers,omitempty"`
+	EffectiveBatchSize     int           `json:"effective_batch_size,omitempty"`
+	EffectiveTargetBatchMB int           `json:"effective_target_batch_mb,omitempty"`
+	RowsInserted           int64         `json:"rows_inserted,omitempty"`
+	RowsSkipped            int64         `json:"rows_skipped,omitempty"`
+	FilesProcessed         int           `json:"files_processed,omitempty"`
+	LoadSeconds            float64       `json:"load_seconds,omitempty"`
+	CheckpointSeconds      float64       `json:"checkpoint_seconds,omitempty"`
+	DiskTotalBytes         int64         `json:"disk_total_bytes"`
+	DiskWALExclBytes       int64         `json:"disk_wal_excl_bytes"`
+	QueriesPassed          int           `json:"queries_passed"`
+	QueriesFailed          int           `json:"queries_failed"`
+	Queries                []queryResult `json:"queries"`
 }
 
 func main() {
@@ -73,6 +79,7 @@ func main() {
 	flag.StringVar(&cfg.DataPatterns, "data", "", "Comma-separated paths or globs to ClickBench hits TSV/JSON files (e.g. hits.tsv.gz or hits_*.tsv.gz)")
 	flag.StringVar(&cfg.DBDir, "db-dir", "/tmp/clickbench_treedb", "TreeDB database directory")
 	flag.StringVar(&cfg.Engine, "engine", "row", "Table engine: row, column, column_shredded, or hybrid")
+	flag.StringVar(&cfg.HybridColumns, "hybrid-columns", "auto", "Projected sidecar columns for -engine hybrid: 'auto' (all ClickBench query-referenced columns), 'all', or comma-separated column names")
 	flag.StringVar(&cfg.Profile, "profile", "fast", "TreeDB profile: fast or durable")
 	flag.StringVar(&cfg.Compression, "compression", "minlz", "Value-log compression: minlz, zstd, or auto")
 	flag.IntVar(&cfg.Workers, "workers", runtime.GOMAXPROCS(0), "Parallel IngestFiles workers")
@@ -153,13 +160,87 @@ func openClickBenchBackend(cfg runConfig) (*treedb.DB, *collections.CollectionMa
 	return nil, mgr, sqlDB, cleanup, nil
 }
 
+// effectiveIngestConfig bounds Workers, BatchSize, and TargetBatchMB for wide
+// column and hybrid tables proportionally to the projected column count so peak
+// RSS stays bounded (<= 8-12 GiB on 29-32 GiB hosts) instead of multiplying
+// 16 workers x 256k rows x 105 columns into >24 GiB of in-flight buffers.
+func effectiveIngestConfig(cfg runConfig, columnCount int) (workers, batchSize, targetBatchMB int) {
+	workers = cfg.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	batchSize = cfg.BatchSize
+	if batchSize <= 0 {
+		batchSize = 256000
+	}
+	targetBatchMB = cfg.TargetBatchMB
+	if targetBatchMB <= 0 {
+		targetBatchMB = 64
+	}
+
+	eng := strings.ToLower(strings.TrimSpace(cfg.Engine))
+	switch eng {
+	case "column", "column_shredded", "hybrid":
+	default:
+		return workers, batchSize, targetBatchMB
+	}
+
+	cols := columnCount
+	if cols <= 0 {
+		cols = len(clickbenchColumnNames)
+	}
+	effectiveCols := cols
+	if eng == "hybrid" {
+		// Hybrid tables maintain both the 105-column RowSchema ingest buffers
+		// and `cols` typed column sidecars.
+		effectiveCols = cols + 16
+	}
+
+	maxBatchSize := 680_000 / effectiveCols
+	if maxBatchSize < 4096 {
+		maxBatchSize = 4096
+	}
+	if maxBatchSize > 32768 {
+		maxBatchSize = 32768
+	}
+
+	maxTargetBatchMB := (32 * 16) / effectiveCols
+	if maxTargetBatchMB < 8 {
+		maxTargetBatchMB = 8
+	}
+	if maxTargetBatchMB > 16 {
+		maxTargetBatchMB = 16
+	}
+
+	maxWorkers := 6
+	if effectiveCols >= 32 {
+		maxWorkers = 4
+	}
+
+	if workers > maxWorkers {
+		workers = maxWorkers
+	}
+	if batchSize > maxBatchSize {
+		batchSize = maxBatchSize
+	}
+	if targetBatchMB > maxTargetBatchMB {
+		targetBatchMB = maxTargetBatchMB
+	}
+	return workers, batchSize, targetBatchMB
+}
+
 func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
-	if eng := strings.ToLower(strings.TrimSpace(cfg.Engine)); (eng == "column" || eng == "column_shredded" || eng == "hybrid") && strings.EqualFold(strings.TrimSpace(cfg.Profile), "fast") {
+	eng := strings.ToLower(strings.TrimSpace(cfg.Engine))
+	if eng == "" {
+		eng = "row"
+	}
+	if (eng == "column" || eng == "column_shredded" || eng == "hybrid") && strings.EqualFold(strings.TrimSpace(cfg.Profile), "fast") {
 		cfg.Profile = "durable"
 	}
 	rep := benchReport{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		DBDir:       cfg.DBDir,
+		Engine:      eng,
 		Profile:     cfg.Profile,
 		Compression: cfg.Compression,
 	}
@@ -176,9 +257,20 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		if strings.TrimSpace(cfg.DataPatterns) == "" {
 			return rep, fmt.Errorf("-data is required unless -skip-load is set")
 		}
-		ddl, ddlErr := clickbenchCreateTableDDL(cfg.Engine)
+		ddl, ddlErr := clickbenchCreateTableDDL(cfg.Engine, cfg.HybridColumns)
 		if ddlErr != nil {
 			return rep, ddlErr
+		}
+		projectedColCount := len(clickbenchColumnNames)
+		if eng == "hybrid" {
+			hybridCols, colErr := resolveHybridColumns(cfg.HybridColumns)
+			if colErr != nil {
+				return rep, colErr
+			}
+			if len(hybridCols) > 0 {
+				rep.HybridColumns = hybridCols
+				projectedColCount = len(hybridCols)
+			}
 		}
 		if _, err := sqlDB.ExecContext(ctx, ddl); err != nil {
 			return rep, fmt.Errorf("create hits table: %w", err)
@@ -194,13 +286,17 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 				patterns = append(patterns, s)
 			}
 		}
+		workers, batchSize, targetBatchMB := effectiveIngestConfig(cfg, projectedColCount)
+		rep.EffectiveWorkers = workers
+		rep.EffectiveBatchSize = batchSize
+		rep.EffectiveTargetBatchMB = targetBatchMB
 		t0 := time.Now()
 		res, err := col.IngestFiles(ctx, patterns, collections.IngestFilesOptions{
 			Format:           collections.IngestFilesFormatAuto,
 			OnError:          collections.IngestFilesOnErrorStop,
-			Workers:          cfg.Workers,
-			BatchSize:        cfg.BatchSize,
-			TargetBatchBytes: int64(cfg.TargetBatchMB) << 20,
+			Workers:          workers,
+			BatchSize:        batchSize,
+			TargetBatchBytes: int64(targetBatchMB) << 20,
 			TSVColumns:       clickbenchColumnNames,
 			TSVHasHeader:     false,
 		})
@@ -211,7 +307,7 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		rep.RowsSkipped = res.RowsSkipped
 		rep.FilesProcessed = res.FilesProcessed
 		rep.LoadSeconds = time.Since(t0).Seconds()
-		if eng := strings.ToLower(strings.TrimSpace(cfg.Engine)); eng == "column" || eng == "column_shredded" || eng == "hybrid" {
+		if eng == "column" || eng == "column_shredded" || eng == "hybrid" {
 			prep, prepErr := col.PrepareQueryReadyColumnGeneration(ctx, collections.QueryReadyColumnPreparationOptions{})
 			if prepErr == nil && prep != nil {
 				_ = prep.Close()
