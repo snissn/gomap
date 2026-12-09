@@ -571,7 +571,11 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 			return err
 		}
 	}
-	return db.vacuumCOWCheckpointBasis(automatic)
+	if err := db.vacuumCOWCheckpointBasis(automatic); err != nil {
+		return err
+	}
+	db.persistValueLogRIDWatermark()
+	return nil
 }
 
 // rotateCOWCheckpointFrontier consumes the caller's exclusive writeMu fence

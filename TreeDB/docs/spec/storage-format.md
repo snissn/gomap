@@ -113,7 +113,52 @@ A TreeDB deployment uses:
   `value_vlog/` lane `SystemValueLogLaneID`), committed either directly
   via `ApplySystemOps` or piggybacked atomically onto user-root commits via
   `StageSystemOps` (activating only after `index.db` sync whenever command-WAL
-  durability is enabled).
+  durability is enabled),
+- an advisory, rebuildable per-segment value-log RID watermark cache
+  `vlog_rid_watermark.json` in the DB root directory (alongside `format.json`
+  and `vlog_health.json`, never inside `value_vlog/`, `leaf_vlog/`, or `wal/`).
+
+### Value-Log RID Watermark Cache (`vlog_rid_watermark.json`)
+
+To avoid scanning every byte of every `value_vlog` and `leaf_vlog` segment on
+clean reopen just to seed the cached-mode RID allocator (`nextRID`),
+`TreeDB/caching` atomically persists an advisory JSON cache at
+`<db-root>/vlog_rid_watermark.json` via temp-file + `fsync` + rename at the end
+of `Checkpoint()` and clean `Close()`. Because the file is purely advisory and
+rebuildable, write failures are ignored and never fail `Checkpoint()` or
+`Close()`.
+
+Schema (`version: 1`):
+
+```json
+{
+  "version": 1,
+  "max_rid": 12345,
+  "segments": {
+    "1": {
+      "rel_path": "value_vlog/value-l0-000001.log",
+      "size": 67108864,
+      "mtime_ns": 1796853209123456789,
+      "max_rid": 12345
+    }
+  }
+}
+```
+
+- `segments` is keyed by the decimal `uint32` encoded value-log `fileID`
+  (`(lane, seq)`).
+- Snapshot ordering: persistence stats all non-empty `value_vlog`/`leaf_vlog`
+  segments *before* reading `nextRID`, guaranteeing that every record already
+  reflected in a segment's `(size, mtime_ns)` had already reserved its RID from
+  `nextRID` prior to the write.
+- Validation and scan fallback on `Open()`: a segment reuses its cached
+  `max_rid` without reading segment bytes only when `version == 1`,
+  `seg.lane != SystemValueLogLaneID`, `entry.max_rid > 0`, and
+  `(rel_path, size, mtime_ns)` matches the on-disk segment exactly. Any missing,
+  corrupt, version-mismatched, modified, newly created, or system-lane
+  (`SystemValueLogLaneID`, lane `254`, whose records may carry explicit or
+  independent system-allocator RIDs) segment is scanned directly, and
+  `maxExistingRID = max(cached_max, scanned_max)`.
 
 ### Vector-partition manifests (`vector_partitions/`)
 
