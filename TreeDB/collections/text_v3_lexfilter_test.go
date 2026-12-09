@@ -181,6 +181,9 @@ func TestTextV3ExtractSyntaxRequiredLiterals(t *testing.T) {
 		{"a{0,3}b", []string{"b"}},
 		{"a+b", []string{"a", "b"}},
 		{"^.*nnec.*$", []string{"nnec"}},
+		{".\uFFFD", nil},
+		{"foo\uFFFDbar", []string{"foo", "bar"}},
+		{"\uFFFD", nil},
 	}
 	for _, tc := range cases {
 		syn, err := syntax.Parse(tc.pattern, syntax.Perl)
@@ -389,6 +392,53 @@ func TestTextV3LexFilterByteReduction(t *testing.T) {
 	wantDocs := oracleDocIDs(oracle, func(s string) bool { return strings.Contains(s, "nnec") })
 	if !slices.Equal(gotDocs, wantDocs) {
 		t.Fatalf("Execute(Q27) mismatch: got %v want %v", gotDocs, wantDocs)
+	}
+}
+
+func TestTextV3LexFilterMalformedUTF8Regexp(t *testing.T) {
+	for _, withFilter := range []bool{false, true} {
+		name := "unfiltered"
+		if withFilter {
+			name = "filtered"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := NewTextV3Writer(TextV3WriterOptions{
+				BuildLexiconBlockFilter: withFilter,
+			})
+			if err := w.AddTokens(0, []TextToken{{Term: "a\xff", Position: 0}}); err != nil {
+				t.Fatalf("AddTokens(0): %v", err)
+			}
+			if err := w.AddTokens(1, []TextToken{{Term: "foo\xffbar", Position: 0}}); err != nil {
+				t.Fatalf("AddTokens(1): %v", err)
+			}
+			if err := w.AddTokens(2, []TextToken{{Term: "hello", Position: 0}}); err != nil {
+				t.Fatalf("AddTokens(2): %v", err)
+			}
+			var buf bytes.Buffer
+			if _, err := w.WriteTo(&buf); err != nil {
+				t.Fatalf("WriteTo: %v", err)
+			}
+			r, err := OpenTextV3Reader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+			if err != nil {
+				t.Fatalf("OpenTextV3Reader: %v", err)
+			}
+
+			got, err := collectTextV3Docs(r, TextV3Regexp(".\uFFFD"))
+			if err != nil {
+				t.Fatalf("ForEach(.\\uFFFD): %v", err)
+			}
+			if !slices.Equal(got, []uint32{0}) {
+				t.Fatalf("TextV3Regexp(.\\uFFFD) = %v, want [0]", got)
+			}
+
+			got2, err := collectTextV3Docs(r, TextV3Regexp("foo\uFFFDbar"))
+			if err != nil {
+				t.Fatalf("ForEach(foo\\uFFFDbar): %v", err)
+			}
+			if !slices.Equal(got2, []uint32{1}) {
+				t.Fatalf("TextV3Regexp(foo\\uFFFDbar) = %v, want [1]", got2)
+			}
+		})
 	}
 }
 

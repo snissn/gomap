@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/minio/minlz"
 )
@@ -223,7 +225,7 @@ func extractExactSyntaxLiteral(re *syntax.Regexp) (string, bool) {
 	case syntax.OpEmptyMatch:
 		return "", true
 	case syntax.OpLiteral:
-		if re.Flags&syntax.FoldCase != 0 {
+		if re.Flags&syntax.FoldCase != 0 || slices.Contains(re.Rune, utf8.RuneError) {
 			return "", false
 		}
 		return string(re.Rune), true
@@ -256,7 +258,22 @@ func appendSyntaxRequiredLiterals(dst []string, re *syntax.Regexp) []string {
 		if re.Flags&syntax.FoldCase != 0 || len(re.Rune) == 0 {
 			return dst
 		}
-		return append(dst, string(re.Rune))
+		// Treat utf8.RuneError (U+FFFD) as a non-literal break because Go's
+		// regexp engine matches U+FFFD against arbitrary invalid UTF-8 bytes
+		// rather than only the 3-byte UTF-8 encoding of U+FFFD.
+		segStart := 0
+		for i, r := range re.Rune {
+			if r == utf8.RuneError {
+				if i > segStart {
+					dst = append(dst, string(re.Rune[segStart:i]))
+				}
+				segStart = i + 1
+			}
+		}
+		if segStart < len(re.Rune) {
+			dst = append(dst, string(re.Rune[segStart:]))
+		}
+		return dst
 	case syntax.OpCapture:
 		if len(re.Sub) != 1 {
 			return dst

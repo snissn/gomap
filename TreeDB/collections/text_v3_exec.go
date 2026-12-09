@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -2708,6 +2709,9 @@ func extractSyntaxLiteralPrefix(re *syntax.Regexp) (string, bool) {
 	case syntax.OpLiteral:
 		if re.Flags&syntax.FoldCase != 0 {
 			return "", false
+		}
+		if idx := slices.Index(re.Rune, utf8.RuneError); idx >= 0 {
+			return string(re.Rune[:idx]), false
 		}
 		return string(re.Rune), true
 	case syntax.OpCapture:
