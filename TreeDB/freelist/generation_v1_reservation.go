@@ -296,10 +296,10 @@ type tailInterval struct {
 }
 
 type ReservationLedger struct {
-	mu            sync.Mutex
-	owners        map[uint64]CandidateIDV1
-	candidates    map[CandidateIDV1]*reservation
-	burnedTails   []reservationInterval
+	mu          sync.Mutex
+	owners      map[uint64]CandidateIDV1
+	candidates  map[CandidateIDV1]*reservation
+	burnedTails []reservationInterval
 	// activeTails stores all tailReserved candidate intervals in strictly
 	// ascending start order. Intervals are pairwise disjoint and non-empty.
 	activeTails   []tailInterval
