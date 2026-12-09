@@ -6242,6 +6242,8 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 +--------------------------------------------------+
 | Block-Indexed Front-Coded Lexicon Section        |  [lexiconOff, lexiconOff+lexiconLen)
 +--------------------------------------------------+
+| Per-Lexicon-Block Filter Section (optional)      |  [lexFilterOff, lexFilterOff+lexFilterLen)
++--------------------------------------------------+
 | Footer (variable, CRC32C-protected)              |  [footerOff, footerOff+footerLen)
 +--------------------------------------------------+
 | Fixed Trailer (24 B, CRC32C-protected)           |  [size-24, size)
@@ -6254,7 +6256,7 @@ B+Tree keys. All multi-byte fixed-width integers are little-endian.
 | --- | --- | --- | --- |
 | `0` | 4 | `magic` | ASCII `"T3IX"` |
 | `4` | 4 | `version` | `uint32(1)` |
-| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon` (mutually exclusive with `minlzLexicon`); Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`, mutually exclusive with `minlzPositions`, `chunkedMinlzPositions`, and `bitPack256Positions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`, mutually exclusive with `bitPack256Positions`); Bit `5` (`0x20`): `minlzLexicon` (mutually exclusive with `zstdLexicon`); Bit `6` (`0x40`): `minlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions`, `chunkedMinlzPositions`, and `bitPack256Positions`); Bit `7` (`0x80`): `chunkedMinlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions`, `minlzPositions`, and `bitPack256Positions`); Bit `9` (`0x200`): `bitPack256Positions` (requires `hasPositions`, mutually exclusive with `zstdPositions`, `minlzPositions`, `chunkedMinlzPositions`, and `posBlockSkip`); all other bits reserved (must be `0`, unknown bits fail closed) |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; Bit `1` (`0x2`): `zstdLexicon` (mutually exclusive with `minlzLexicon`); Bit `2` (`0x4`): `zstdPositions` (requires `hasPositions`, mutually exclusive with `minlzPositions`, `chunkedMinlzPositions`, and `bitPack256Positions`); Bit `3` (`0x8`): `footerHotTerms`; Bit `4` (`0x10`): `posBlockSkip` (requires `hasPositions`, mutually exclusive with `bitPack256Positions`); Bit `5` (`0x20`): `minlzLexicon` (mutually exclusive with `zstdLexicon`); Bit `6` (`0x40`): `minlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions`, `chunkedMinlzPositions`, and `bitPack256Positions`); Bit `7` (`0x80`): `chunkedMinlzPositions` (requires `hasPositions`, mutually exclusive with `zstdPositions`, `minlzPositions`, and `bitPack256Positions`); Bit `8` (`0x100`): `lexBlockFilter` (per-lexicon-block charmask + bigram/trigram bloom filter section); Bit `9` (`0x200`): `bitPack256Positions` (requires `hasPositions`, mutually exclusive with `zstdPositions`, `minlzPositions`, `chunkedMinlzPositions`, and `posBlockSkip`); all other bits reserved (must be `0`, unknown bits fail closed) |
 | `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
 
 ### Contiguous Postings Section
@@ -6384,6 +6386,35 @@ or `minlzLexicon` is enabled via `CompressLexicon` / `CompressLexiconMinLZ`):
 - When both `zstdLexicon` and `minlzLexicon` are clear, blocks are stored
   uncompressed.
 
+### Per-Lexicon-Block Filter Section (when `lexBlockFilter` is set)
+
+When `lexBlockFilter` (`flags & (1<<8)`) is set (enabled via
+`TextV3WriterOptions.BuildLexiconBlockFilter` when `numLexiconBlocks > 0`), an
+optional filter section occupies `[lexFilterOff, lexFilterOff+lexFilterLen)`
+immediately after the lexicon section (`lexFilterOff == lexiconOff+lexiconLen`
+and `lexFilterOff+lexFilterLen == footerOff`; empty-lexicon assets have
+`lexFilterLen == 0`):
+
+- 5-byte section header:
+  - Byte `0`: `codec` (`0` = raw uncompressed fallback for payloads `< 128 B`,
+    `> min(256 MiB, minlz.MaxBlockSize)`, or incompressible; `2` = MinLZ block
+    encoded with `minlz.LevelFastestSIMD`).
+  - Bytes `1..4`: `rawLen` (`uint32` LE, must equal `numLexiconBlocks * 24` and
+    be `<= 256 MiB` before allocation).
+- Payload: raw or MinLZ-compressed array of `numLexiconBlocks` fixed 24-byte
+  (192-bit) entries in ascending lexicon block order:
+  - Bytes `0..7` (`uint64` LE `charMask`): bits `0..25` for ASCII `'a'..'z'`,
+    bits `26..35` for `'0'..'9'`, bits `36..39` for `'-'`, `'_'`, `'.'`, `'/'`,
+    and bit `40` as a catch-all bit for all other byte values.
+  - Bytes `8..15` (`uint64` LE `bigramBloom`): 2 hash bits per 2-byte window
+    `t[i:i+2]` across all terms in the block.
+  - Bytes `16..23` (`uint64` LE `trigramBloom`): 2 hash bits per 3-byte window
+    `t[i:i+3]` across all terms in the block.
+- `TextV3Reader` lazily loads and decodes the filter array once on first
+  filtered scan (`ScanLexiconFiltered`, used by `TextV3Infix`, `TextV3Suffix`,
+  and `TextV3Regexp`) via `sync.Once`, failing closed with `ErrTextV3Corrupt`
+  on any unknown codec, size mismatch, or corrupt MinLZ payload.
+
 ### Footer and Trailer (CRC32C)
 
 - **Footer** (`[footerOff, footerOff+footerLen)`): fixed 72-byte header
@@ -6394,7 +6425,9 @@ or `minlzLexicon` is enabled via `CompressLexicon` / `CompressLexiconMinLZ`):
   `blockOff` relative to `lexiconOff` uvarint, `blockLen` uvarint, `termCount`
   uvarint), followed optionally when `footerHotTerms` (`flags & (1<<3)`) is set
   by a ZSTD-compressed hot-term lexicon table (`compressedLen uint32` +
-  `compressedLen` ZSTD frame bytes). The decompressed hot-term table stores
+  `compressedLen` ZSTD frame bytes), followed optionally when `lexBlockFilter`
+  (`flags & (1<<8)`) is set by `(lexFilterOff uint64 LE, lexFilterLen uint64 LE)`.
+  The decompressed hot-term table stores
   `hotCount` (`uint32`, `<= termCount`) followed by `hotCount` strictly sorted
   front-coded entries in the same field layout as a lexicon block
   (`sharedPrefixLen`, `suffixLen`, `suffix`, `docFreq`, `postingsOff`,

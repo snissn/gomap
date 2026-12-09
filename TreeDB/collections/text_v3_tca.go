@@ -27,8 +27,9 @@ const (
 	textV3FlagMinLZLexicon          uint32 = 1 << 5
 	textV3FlagMinLZPositions        uint32 = 1 << 6
 	textV3FlagChunkedMinLZPositions uint32 = 1 << 7
+	textV3FlagLexBlockFilter        uint32 = 1 << 8
 	textV3FlagBitPack256Positions   uint32 = 1 << 9
-	textV3FlagMask                  uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip | textV3FlagMinLZLexicon | textV3FlagMinLZPositions | textV3FlagChunkedMinLZPositions | textV3FlagBitPack256Positions
+	textV3FlagMask                  uint32 = textV3FlagHasPositions | textV3FlagZSTDLexicon | textV3FlagZSTDPositions | textV3FlagFooterHotTerms | textV3FlagPosBlockSkip | textV3FlagMinLZLexicon | textV3FlagMinLZPositions | textV3FlagChunkedMinLZPositions | textV3FlagLexBlockFilter | textV3FlagBitPack256Positions
 	textV3HeaderSize                       = 16
 	textV3TrailerSize                      = 24
 	textV3LexiconBlockSize                 = 64
@@ -317,6 +318,11 @@ type TextV3WriterOptions struct {
 	// table when FooterMinDocFreq > 0 (keeping the highest-DocFreq terms first).
 	// When 0, defaults to 16384.
 	FooterMaxHotTerms int
+	// BuildLexiconBlockFilter writes a compact 24-byte-per-block character-mask
+	// and bigram/trigram bloom filter section (sets header flag
+	// textV3FlagLexBlockFilter when at least one lexicon block exists) so infix,
+	// suffix, and regexp lexicon scans can skip non-matching blocks.
+	BuildLexiconBlockFilter bool
 }
 
 type textV3TermBuilder struct {
@@ -578,6 +584,10 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if hasHotTerms {
 		flags |= textV3FlagFooterHotTerms
 	}
+	hasLexFilter := w.opts.BuildLexiconBlockFilter && len(w.terms) > 0
+	if hasLexFilter {
+		flags |= textV3FlagLexBlockFilter
+	}
 	var hdr [textV3HeaderSize]byte
 	copy(hdr[0:4], textV3Magic[:])
 	binary.LittleEndian.PutUint32(hdr[4:8], textV3FormatVersion)
@@ -822,6 +832,10 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	lexiconSectionOff := written
 	numLexBlocks := (len(termInfos) + lexBlockSize - 1) / lexBlockSize
 	lexBlockMetas := make([]textV3LexBlockMeta, 0, numLexBlocks)
+	var lexBlockFilters []textV3LexBlockFilter
+	if hasLexFilter {
+		lexBlockFilters = make([]textV3LexBlockFilter, 0, numLexBlocks)
+	}
 	var lexBuf []byte
 
 	for b := 0; b < numLexBlocks; b++ {
@@ -835,9 +849,13 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		lexBuf = lexBuf[:0]
 		lexBuf = binary.LittleEndian.AppendUint16(lexBuf, uint16(count))
 
+		var blkFilter textV3LexBlockFilter
 		var prevTerm string
 		for j := start; j < end; j++ {
 			info := termInfos[j]
+			if hasLexFilter {
+				blkFilter.addTerm(info.Term)
+			}
 			shared := 0
 			if j > start {
 				shared = commonPrefixLen(prevTerm, info.Term)
@@ -889,8 +907,25 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			blockLen:  uint32(len(outLex)),
 			termCount: uint16(count),
 		})
+		if hasLexFilter {
+			lexBlockFilters = append(lexBlockFilters, blkFilter)
+		}
 	}
 	lexiconSectionLen := written - lexiconSectionOff
+
+	// 4b. Optional Per-Lexicon-Block Filter Section
+	lexFilterSectionOff := written
+	var lexFilterSectionLen uint64
+	if hasLexFilter {
+		filterBytes, err := encodeTextV3LexBlockFilters(lexBlockFilters)
+		if err != nil {
+			return int64(written), err
+		}
+		if err := writeBytes(filterBytes); err != nil {
+			return int64(written), err
+		}
+		lexFilterSectionLen = written - lexFilterSectionOff
+	}
 
 	// 5. Footer
 	footerOff := written
@@ -973,6 +1008,10 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		footerBuf = binary.LittleEndian.AppendUint32(footerBuf, uint32(len(compBuf)))
 		footerBuf = append(footerBuf, compBuf...)
 	}
+	if hasLexFilter {
+		footerBuf = binary.LittleEndian.AppendUint64(footerBuf, lexFilterSectionOff)
+		footerBuf = binary.LittleEndian.AppendUint64(footerBuf, lexFilterSectionLen)
+	}
 	if uint64(len(footerBuf)) > uint64(^uint32(0)) {
 		return int64(written), errors.New("collections: text-v3 footer exceeds 4GiB")
 	}
@@ -1038,6 +1077,13 @@ type TextV3Reader struct {
 	// cachedLexicon is populated when the entire lexicon section fit inside the
 	// initial tail read buffer, enabling 0-Range-GET LookupTerm calls.
 	cachedLexicon []byte
+	// Optional per-lexicon-block filter section metadata and lazy decoded cache.
+	lexFilterOff     uint64
+	lexFilterLen     uint64
+	cachedLexFilter  []byte
+	lexFilterOnce    sync.Once
+	lexFilters       []textV3LexBlockFilter
+	lexFilterLoadErr error
 }
 
 // OpenTextV3Reader validates the header, trailer, and CRC32C-protected footer
@@ -1194,7 +1240,10 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 	if (fFlags&textV3FlagHasPositions) == 0 && (fFlags&textV3FlagPosBlockSkip) != 0 {
 		return nil, fmt.Errorf("%w: pos block skip flag set without positions flag", ErrTextV3Corrupt)
 	}
-	if lexiconOff != positionsOff+positionsLen || lexiconLen > footerOff-lexiconOff || lexiconOff+lexiconLen != footerOff {
+	if lexiconOff != positionsOff+positionsLen || lexiconLen > footerOff-lexiconOff {
+		return nil, fmt.Errorf("%w: invalid lexicon section bounds", ErrTextV3Corrupt)
+	}
+	if (fFlags&textV3FlagLexBlockFilter) == 0 && lexiconOff+lexiconLen != footerOff {
 		return nil, fmt.Errorf("%w: invalid lexicon section bounds", ErrTextV3Corrupt)
 	}
 	if lexBlockSize == 0 || lexBlockSize > 65535 {
@@ -1354,6 +1403,25 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 			return nil, fmt.Errorf("%w: trailing bytes in footer hot-term table", ErrTextV3Corrupt)
 		}
 	}
+	var lexFilterOff, lexFilterLen uint64
+	if (fFlags & textV3FlagLexBlockFilter) != 0 {
+		if len(footerBuf)-off < 16 {
+			return nil, fmt.Errorf("%w: truncated footer lex-filter bounds", ErrTextV3Corrupt)
+		}
+		lexFilterOff = binary.LittleEndian.Uint64(footerBuf[off : off+8])
+		lexFilterLen = binary.LittleEndian.Uint64(footerBuf[off+8 : off+16])
+		off += 16
+		if lexFilterOff != lexiconOff+lexiconLen || lexFilterLen > footerOff-lexFilterOff || lexFilterOff+lexFilterLen != footerOff {
+			return nil, fmt.Errorf("%w: invalid lex-filter section bounds", ErrTextV3Corrupt)
+		}
+		if numLexBlocks == 0 {
+			if lexFilterLen != 0 {
+				return nil, fmt.Errorf("%w: non-empty lex-filter section for empty lexicon", ErrTextV3Corrupt)
+			}
+		} else if lexFilterLen < textV3LexFilterHeaderBytes {
+			return nil, fmt.Errorf("%w: truncated lex-filter section (%d bytes)", ErrTextV3Corrupt, lexFilterLen)
+		}
+	}
 
 	if off != len(footerBuf) {
 		return nil, fmt.Errorf("%w: trailing bytes in footer", ErrTextV3Corrupt)
@@ -1368,23 +1436,32 @@ func OpenTextV3Reader(ra io.ReaderAt, size int64) (*TextV3Reader, error) {
 		cachedLex = make([]byte, lexiconLen)
 		copy(cachedLex, tailBuf[rel:rel+lexiconLen])
 	}
+	var cachedLexFilter []byte
+	if lexFilterLen > 0 && lexFilterOff >= tailOff {
+		rel := lexFilterOff - tailOff
+		cachedLexFilter = make([]byte, lexFilterLen)
+		copy(cachedLexFilter, tailBuf[rel:rel+lexFilterLen])
+	}
 
 	return &TextV3Reader{
-		ra:            ra,
-		size:          usize,
-		flags:         fFlags,
-		docCount:      docCount,
-		termCount:     termCount,
-		postingsOff:   postingsOff,
-		postingsLen:   postingsLen,
-		positionsOff:  positionsOff,
-		positionsLen:  positionsLen,
-		lexiconOff:    lexiconOff,
-		lexiconLen:    lexiconLen,
-		lexBlockSize:  lexBlockSize,
-		lexBlocks:     lexBlocks,
-		hotTerms:      hotTerms,
-		cachedLexicon: cachedLex,
+		ra:              ra,
+		size:            usize,
+		flags:           fFlags,
+		docCount:        docCount,
+		termCount:       termCount,
+		postingsOff:     postingsOff,
+		postingsLen:     postingsLen,
+		positionsOff:    positionsOff,
+		positionsLen:    positionsLen,
+		lexiconOff:      lexiconOff,
+		lexiconLen:      lexiconLen,
+		lexBlockSize:    lexBlockSize,
+		lexBlocks:       lexBlocks,
+		hotTerms:        hotTerms,
+		cachedLexicon:   cachedLex,
+		lexFilterOff:    lexFilterOff,
+		lexFilterLen:    lexFilterLen,
+		cachedLexFilter: cachedLexFilter,
 	}, nil
 }
 
@@ -1678,6 +1755,28 @@ func (r *TextV3Reader) LookupTermsBatch(terms []string) ([]TextV3TermInfo, []boo
 	return infos, found, nil
 }
 
+func (r *TextV3Reader) lexiconPrefixBlockRange(prefix string) (startBlock, endBlock int, ok bool) {
+	// Start at the last block whose firstTerm <= prefix (or block 0 if block 0
+	// already starts with prefix).
+	startBlock = sort.Search(len(r.lexBlocks), func(i int) bool {
+		return r.lexBlocks[i].firstTerm > prefix
+	}) - 1
+	if startBlock < 0 {
+		if !strings.HasPrefix(r.lexBlocks[0].firstTerm, prefix) && r.lexBlocks[0].firstTerm > prefix {
+			return 0, 0, false
+		}
+		startBlock = 0
+	}
+
+	// End at the first block after startBlock whose firstTerm is strictly past
+	// the prefix range.
+	endBlock = startBlock + 1 + sort.Search(len(r.lexBlocks)-(startBlock+1), func(i int) bool {
+		ft := r.lexBlocks[startBlock+1+i].firstTerm
+		return ft > prefix && !strings.HasPrefix(ft, prefix)
+	})
+	return startBlock, endBlock, true
+}
+
 // ScanLexiconPrefix invokes fn in sorted order for every term starting with prefix.
 // Contiguous matching lexicon blocks are fetched in coalesced chunks (up to 8 MiB
 // per ReadAt, prefetching up to 4 chunks concurrently when spanning multiple
@@ -1693,24 +1792,10 @@ func (r *TextV3Reader) ScanLexiconPrefix(prefix string, fn func(TextV3TermInfo) 
 		return r.ScanLexiconAll(fn)
 	}
 
-	// Start at the last block whose firstTerm <= prefix (or block 0 if block 0
-	// already starts with prefix).
-	startBlock := sort.Search(len(r.lexBlocks), func(i int) bool {
-		return r.lexBlocks[i].firstTerm > prefix
-	}) - 1
-	if startBlock < 0 {
-		if !strings.HasPrefix(r.lexBlocks[0].firstTerm, prefix) && r.lexBlocks[0].firstTerm > prefix {
-			return nil
-		}
-		startBlock = 0
+	startBlock, endBlock, ok := r.lexiconPrefixBlockRange(prefix)
+	if !ok {
+		return nil
 	}
-
-	// End at the first block after startBlock whose firstTerm is strictly past
-	// the prefix range.
-	endBlock := startBlock + 1 + sort.Search(len(r.lexBlocks)-(startBlock+1), func(i int) bool {
-		ft := r.lexBlocks[startBlock+1+i].firstTerm
-		return ft > prefix && !strings.HasPrefix(ft, prefix)
-	})
 
 	return r.scanLexiconBlockRange(startBlock, endBlock, textV3LexiconScanChunkBytes, func(b int, blockBytes []byte) (bool, error) {
 		stop := false
