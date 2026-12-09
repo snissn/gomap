@@ -568,6 +568,13 @@ func (c *Collection) checkColumnarBufferWriteOpen() error {
 		if err := c.db.CheckStorageMaintenanceReady(); err != nil {
 			return err
 		}
+		meta := c.currentMeta()
+		if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
+			return err
+		}
+		if err := requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationInsert); err != nil {
+			return err
+		}
 	}
 	if c.manager != nil && c.manager.isClosing() {
 		return backenddb.ErrClosed

@@ -1453,6 +1453,52 @@ func TestL0BufferRejectsReadOnlyDB(t *testing.T) {
 	}
 }
 
+func TestL0BufferRejectsUnsupportedDurabilityMode(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	cfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
+	col := tieredCompactCreateCollection(t, mgr, "relaxed_durability_buf_events", cfg)
+	seedIDs, seedDocs := tieredCompactMakeBatch(1, 2)
+	if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+
+	relaxedDB, err := backenddb.Open(backenddb.Options{
+		Dir:                    dir,
+		Durability:             backenddb.DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open(DurabilityWALOnRelaxed): %v", err)
+	}
+	defer func() { _ = relaxedDB.Close() }()
+	relaxedMgr := NewCollectionManager(relaxedDB)
+	defer func() { _ = relaxedMgr.Close() }()
+	relaxedCol, err := relaxedMgr.OpenCollection("relaxed_durability_buf_events")
+	if err != nil {
+		t.Fatalf("OpenCollection on relaxed DB: %v", err)
+	}
+
+	ids, docs := tieredCompactMakeBatch(10, 3)
+	if _, err := relaxedCol.InsertBatchColumnarBuffered(ids, docs); !errors.Is(err, backenddb.ErrCommandWALRejected) {
+		t.Fatalf("InsertBatchColumnarBuffered on relaxed DB err=%v want ErrCommandWALRejected", err)
+	}
+	if got := relaxedCol.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows on relaxed DB=%d want 0", got)
+	}
+}
+
 func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)
