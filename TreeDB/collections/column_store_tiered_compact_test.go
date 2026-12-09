@@ -1408,6 +1408,51 @@ func TestL0BufferRenameDropTargetRetiresBufferedDestination(t *testing.T) {
 	}
 }
 
+func TestL0BufferRejectsReadOnlyDB(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  100,
+		WriteBufferBytes: 1 << 20,
+	})
+	col := tieredCompactCreateCollection(t, mgr, "readonly_buf_events", cfg)
+	seedIDs, seedDocs := tieredCompactMakeBatch(1, 2)
+	if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+		t.Fatalf("seed InsertBatch: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+
+	roDB, err := backenddb.Open(backenddb.Options{
+		Dir:                    dir,
+		ReadOnly:               true,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open(ReadOnly): %v", err)
+	}
+	defer func() { _ = roDB.Close() }()
+	roMgr := NewCollectionManager(roDB)
+	defer func() { _ = roMgr.Close() }()
+	roCol, err := roMgr.OpenCollection("readonly_buf_events")
+	if err != nil {
+		t.Fatalf("OpenCollection on ReadOnly DB: %v", err)
+	}
+
+	ids, docs := tieredCompactMakeBatch(10, 3)
+	if _, err := roCol.InsertBatchColumnarBuffered(ids, docs); !errors.Is(err, backenddb.ErrReadOnly) {
+		t.Fatalf("InsertBatchColumnarBuffered on ReadOnly DB err=%v want ErrReadOnly", err)
+	}
+	if got := roCol.ColumnarBufferStats().BufferedRows; got != 0 {
+		t.Fatalf("BufferedRows on ReadOnly DB=%d want 0", got)
+	}
+}
+
 func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)

@@ -564,6 +564,11 @@ func (c *Collection) checkColumnarBufferWriteOpen() error {
 	if err := c.ensureWriteDomainOpen(); err != nil {
 		return err
 	}
+	if c.db != nil {
+		if err := c.db.CheckStorageMaintenanceReady(); err != nil {
+			return err
+		}
+	}
 	if c.manager != nil && c.manager.isClosing() {
 		return backenddb.ErrClosed
 	}
