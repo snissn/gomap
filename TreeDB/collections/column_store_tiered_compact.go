@@ -1168,7 +1168,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 			return
 		}
 		cycle.CompactStats = compactStats
-		if compactStats.Compacted && len(compactStats.SupersededRefs) > 0 {
+		if !ctrl.cfg.DisableEagerGC && compactStats.Compacted && len(compactStats.SupersededRefs) > 0 {
 			ctrl.appendPendingSupersededRefs(compactStats.SupersededRefs)
 		}
 	}
@@ -1192,7 +1192,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 }
 
 func (ctrl *BackgroundColumnCompactionController) appendPendingSupersededRefs(refs []ColumnAssetRef) {
-	if len(refs) == 0 {
+	if ctrl.cfg.DisableEagerGC || len(refs) == 0 {
 		return
 	}
 	ctrl.mu.Lock()

@@ -1556,3 +1556,57 @@ func TestL0BufferConcurrentDropAndRecreateDetachesAtomically(t *testing.T) {
 		}
 	}
 }
+
+func TestTieredCompactDisableEagerGCDoesNotAccumulatePendingRefs(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "bg_no_eager_gc_events", tieredCompactTypedStorageConfig(nil))
+
+	ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts: 2,
+		TargetMergedPartRows:    40,
+		PollInterval:            10 * time.Millisecond,
+		DisableEagerGC:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+	}
+	defer ctrl.Stop()
+
+	// Trigger multiple background compaction cycles with DisableEagerGC enabled.
+	nextID := 1
+	for cycleTarget := uint64(1); cycleTarget <= 2; cycleTarget++ {
+		for batch := 0; batch < 2; batch++ {
+			ids, docs := tieredCompactMakeBatch(nextID, 6)
+			nextID += len(ids)
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("cycle %d batch %d InsertBatch: %v", cycleTarget, batch, err)
+			}
+		}
+		ctrl.Trigger()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st := ctrl.Stats()
+			if st.CompactionsPerformed >= cycleTarget {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st := ctrl.Stats()
+		if st.CompactionsPerformed < cycleTarget {
+			t.Fatalf("cycle %d: CompactionsPerformed=%d want >= %d (lastErr=%v)", cycleTarget, st.CompactionsPerformed, cycleTarget, st.LastError)
+		}
+		if st.PendingSupersededRefs != 0 {
+			t.Fatalf("cycle %d: PendingSupersededRefs=%d want 0 when DisableEagerGC is true", cycleTarget, st.PendingSupersededRefs)
+		}
+		if st.GCRuns != 0 {
+			t.Fatalf("cycle %d: GCRuns=%d want 0 when DisableEagerGC is true", cycleTarget, st.GCRuns)
+		}
+	}
+}
