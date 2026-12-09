@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1607,6 +1608,126 @@ func TestTieredCompactDisableEagerGCDoesNotAccumulatePendingRefs(t *testing.T) {
 		}
 		if st.GCRuns != 0 {
 			t.Fatalf("cycle %d: GCRuns=%d want 0 when DisableEagerGC is true", cycleTarget, st.GCRuns)
+		}
+	}
+}
+
+func TestTieredCompactSinglePassReclaimsSupersededL0Segments(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = mgr.Close()
+			_ = d.Close()
+		}
+	}()
+
+	col := tieredCompactCreateCollection(t, mgr, "single_pass_gc_events", tieredCompactTypedStorageConfig(nil))
+
+	const batchCount = 4
+	const batchRows = 200
+	const totalRows = batchCount * batchRows
+	for b := 0; b < batchCount; b++ {
+		ids, docs := tieredCompactMakeBatch(b*batchRows+1, batchRows)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), col.Meta().Options.ColumnStore.AssetManager.Namespace)
+	if err != nil {
+		t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+	}
+	totalSegmentBytes := func() int64 {
+		entries, readErr := os.ReadDir(ns.SegmentDir)
+		if readErr != nil {
+			t.Fatalf("ReadDir(%s): %v", ns.SegmentDir, readErr)
+		}
+		var sum int64
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil {
+				t.Fatalf("Info(%s): %v", entry.Name(), infoErr)
+			}
+			sum += info.Size()
+		}
+		return sum
+	}
+
+	ctx := context.Background()
+	compactStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		TargetMergedPartRows: totalRows,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	if !compactStats.Compacted || len(compactStats.SupersededRefs) == 0 {
+		t.Fatalf("expected compacted L0->L1 with superseded refs, got %+v", compactStats)
+	}
+	bytesBeforeGC := totalSegmentBytes()
+
+	// Single-pass eager reclamation must advance the durable fallback root slot
+	// and delete superseded L0 segments without requiring a second write/GC cycle.
+	gcStats, remaining, err := col.reclaimSupersededColumnAssetsEager(ctx, compactStats.SupersededRefs)
+	if err != nil {
+		t.Fatalf("reclaimSupersededColumnAssetsEager: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining superseded candidates after single-pass reclaim, got %d (%+v)", len(remaining), remaining)
+	}
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if gcStats.SegmentsDeleted < 1 || gcStats.BytesDeleted <= 0 {
+			t.Fatalf("expected single-pass reclaim to delete superseded L0 segments, got %+v", gcStats)
+		}
+		if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown != 0 || gcStats.Plan.Segments.Missing != 0 {
+			t.Fatalf("post-reclaim GC plan not clean: %+v", gcStats.Plan.Segments)
+		}
+		bytesAfterGC := totalSegmentBytes()
+		if bytesAfterGC >= bytesBeforeGC {
+			t.Fatalf("expected on-disk column asset bytes to drop after single-pass reclaim: before=%d after=%d", bytesBeforeGC, bytesAfterGC)
+		}
+		for _, ref := range compactStats.SupersededRefs {
+			segPath, pathErr := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+			if pathErr != nil {
+				t.Fatalf("columnAssetSegmentPath(%+v): %v", ref, pathErr)
+			}
+			if _, statErr := os.Stat(segPath); !os.IsNotExist(statErr) {
+				t.Fatalf("superseded L0 segment %s still exists after single-pass reclaim (statErr=%v)", segPath, statErr)
+			}
+		}
+	}
+
+	// Reopen and verify all rows remain intact.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+	closed = true
+
+	reopenedDB, reopenedMgr := tieredCompactOpenDB(t, dir, false)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("single_pass_gc_events")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	for i := 1; i <= totalRows; i += 37 {
+		id := []byte(fmt.Sprintf("row-%06d", i))
+		doc, getErr := reopenedCol.Get(id)
+		if getErr != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after reopen: len=%d err=%v", id, len(doc), getErr)
 		}
 	}
 }

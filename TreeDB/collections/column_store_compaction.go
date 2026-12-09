@@ -721,12 +721,16 @@ func cleanupColumnPreparedAssets(rootDir string, assets []ColumnPreparedAsset) e
 			// truncating potentially live refs from the winning manifest.
 			continue
 		}
+		if target.truncateTo == 0 {
+			target.remove = true
+		}
 		if target.remove {
 			if err := os.Remove(target.path); err != nil && !os.IsNotExist(err) {
 				cleanupErrs = append(cleanupErrs, err)
 				lock.Unlock()
 				continue
 			}
+			clearColumnAssetSegmentDirSyncKnown(target.path)
 		} else if err := os.Truncate(target.path, target.truncateTo); err != nil && !os.IsNotExist(err) {
 			cleanupErrs = append(cleanupErrs, err)
 			lock.Unlock()

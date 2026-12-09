@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
@@ -41,7 +42,7 @@ func TestQueryReadyBuildProducesDeterministicCompleteAssetSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open-file descriptor: %v", err)
 	}
-	if descriptor.Path == "" || descriptor.Offset <= 0 || descriptor.Length != second.Asset.Ref.Length || descriptor.Identity != identity || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
+	if descriptor.Path == "" || descriptor.Offset < 0 || descriptor.Length != second.Asset.Ref.Length || descriptor.Identity != identity || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
 		t.Fatalf("incomplete nonzero-range descriptor: %+v", descriptor)
 	}
 	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
@@ -544,5 +545,72 @@ func BenchmarkQueryReadyBuildExistingManagerHandoff(b *testing.B) {
 			b.ReportMetric(float64(sample.AssetPreparationTime.Nanoseconds()), "asset-prepare-ns/op")
 			b.ReportMetric(float64(sample.ManagerRegistrationTime.Nanoseconds()), "register-ns/op")
 		})
+	}
+}
+
+func TestQueryReadyBuildFreshSegmentPinnedAgainstConcurrentGCBeforeRegister(t *testing.T) {
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("exact relative namespace deletion unsupported on this platform")
+	}
+	_, col, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+	defer closeFn()
+
+	image := queryReadyBuildImage(t, 17, []int64{1, 2}, []int64{10, 20})
+	identity := typedcolumn.QueryReadyBaseIdentity{Generation: 17, SchemaHash: sha256.Sum256([]byte(col.Meta().Name))}
+	parts := []typedcolumn.QueryReadyBasePartInput{{SourceGeneration: 17, Image: image}}
+
+	coordinator, err := newQueryReadyBuildCoordinator(col, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gcCalled bool
+	var gcStats ColumnAssetGCStats
+	var gcErr error
+	coordinator.beforeRegister = func() {
+		gcCalled = true
+		gcStats, gcErr = col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{})
+	}
+
+	prepared, err := coordinator.prepare(context.Background(), queryReadyBuildRequest{
+		Kind:     queryReadyBuildBase,
+		Identity: identity,
+		Parts:    parts,
+	})
+	if err != nil {
+		t.Fatalf("prepare with concurrent ColumnAssetGC in beforeRegister: %v", err)
+	}
+	if !gcCalled {
+		_ = prepared.Abort()
+		t.Fatal("expected beforeRegister hook to run ColumnAssetGC")
+	}
+	if gcErr != nil {
+		_ = prepared.Abort()
+		t.Fatalf("ColumnAssetGC in beforeRegister failed: %v", gcErr)
+	}
+	if gcStats.SegmentsDeleted != 0 {
+		_ = prepared.Abort()
+		t.Fatalf("ColumnAssetGC deleted pinned fresh QRBG segment before registration: %+v", gcStats)
+	}
+	if _, err := os.Stat(prepared.AssetPath); err != nil {
+		_ = prepared.Abort()
+		t.Fatalf("fresh QRBG segment %s missing after concurrent GC before registration: %v", prepared.AssetPath, err)
+	}
+
+	// Abort must cleanly unlink the dedicated QRBG segment once released.
+	if err := prepared.Abort(); err != nil {
+		t.Fatalf("prepared.Abort: %v", err)
+	}
+	if _, err := os.Stat(prepared.AssetPath); !os.IsNotExist(err) {
+		t.Fatalf("QRBG segment %s still exists after Abort (err=%v)", prepared.AssetPath, err)
+	}
+
+	// Subsequent GC must see a clean, complete plan with no lingering pins or unknown segments.
+	postGC, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{})
+	if err != nil {
+		t.Fatalf("post-Abort ColumnAssetGC: %v", err)
+	}
+	if !postGC.Plan.Complete || postGC.Plan.Segments.Unknown != 0 || postGC.Plan.Segments.Missing != 0 {
+		t.Fatalf("post-Abort GC plan not clean: %+v", postGC.Plan.Segments)
 	}
 }

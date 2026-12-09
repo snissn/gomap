@@ -551,6 +551,7 @@ type Collection struct {
 
 	queryReadyGenerationMu            sync.Mutex
 	queryReadyGenerationEntry         *collectionQueryReadyGenerationCacheEntry
+	queryReadyPreparedLifetimes       map[*queryReadyColumnPreparedLifetime]struct{}
 	queryReadyGenerationHits          uint64
 	queryReadyGenerationBuilds        uint64
 	queryReadyGenerationInvalidations uint64

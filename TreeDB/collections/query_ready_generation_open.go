@@ -244,7 +244,38 @@ func (c *Collection) hasCollectionQueryReadyGenerationCache() bool {
 	}
 	c.queryReadyGenerationMu.Lock()
 	defer c.queryReadyGenerationMu.Unlock()
-	return c.queryReadyGenerationEntry != nil
+	return c.queryReadyGenerationEntry != nil || len(c.queryReadyPreparedLifetimes) > 0
+}
+
+func (c *Collection) registerPreparedQueryReadyLifetime(l *queryReadyColumnPreparedLifetime) error {
+	if c == nil || l == nil {
+		return nil
+	}
+	c.queryReadyGenerationMu.Lock()
+	if c.queryReadyPreparedLifetimes == nil {
+		c.queryReadyPreparedLifetimes = make(map[*queryReadyColumnPreparedLifetime]struct{})
+	}
+	c.queryReadyPreparedLifetimes[l] = struct{}{}
+	c.queryReadyGenerationMu.Unlock()
+	if c.manager != nil && !c.manager.registerCollectionHandleIfOpen(c) {
+		c.queryReadyGenerationMu.Lock()
+		delete(c.queryReadyPreparedLifetimes, l)
+		c.queryReadyGenerationMu.Unlock()
+		return backenddb.ErrClosed
+	}
+	return nil
+}
+
+func (c *Collection) unregisterPreparedQueryReadyLifetime(l *queryReadyColumnPreparedLifetime) {
+	if c == nil || l == nil {
+		return
+	}
+	c.queryReadyGenerationMu.Lock()
+	delete(c.queryReadyPreparedLifetimes, l)
+	c.queryReadyGenerationMu.Unlock()
+	if c.manager != nil && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionVectorIndexPreparedSearchCacheEntries() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
+		c.manager.unregisterCollectionHandle(c)
+	}
 }
 
 func (c *Collection) closeCollectionQueryReadyGenerationCache() error {
@@ -262,12 +293,23 @@ func (c *Collection) closeCollectionQueryReadyGenerationCache() error {
 		}
 		c.queryReadyGenerationInvalidations++
 	}
+	var lifetimes []*queryReadyColumnPreparedLifetime
+	if len(c.queryReadyPreparedLifetimes) > 0 {
+		lifetimes = make([]*queryReadyColumnPreparedLifetime, 0, len(c.queryReadyPreparedLifetimes))
+		for l := range c.queryReadyPreparedLifetimes {
+			lifetimes = append(lifetimes, l)
+		}
+		c.queryReadyPreparedLifetimes = nil
+	}
 	c.queryReadyGenerationMu.Unlock()
 	var err error
 	if cache != nil {
 		err = cache.Close()
 	}
 	err = errors.Join(err, c.closeQueryReadyAutoCache())
+	for _, l := range lifetimes {
+		err = errors.Join(err, l.retireOwner())
+	}
 	if c.manager != nil && (entry == nil || cache != nil) && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionVectorIndexPreparedSearchCacheEntries() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
 		c.manager.unregisterCollectionHandle(c)
 	}

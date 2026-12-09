@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -1353,4 +1355,64 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("q1 non-empty mismatch between auto=%v and off=%v", autoRows, offRows)
 		}
 	})
+}
+
+func TestQueryReadySQLCloseReclaimsDiskAcrossRepeatedRuns(t *testing.T) {
+	fx := qrdOpenBlueskyFixture(t, false, 1)
+
+	columnAssetsBytes := func() int64 {
+		var sum int64
+		err := filepath.WalkDir(fx.dir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".tca") {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			sum += info.Size()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WalkDir(%s): %v", fx.dir, err)
+		}
+		return sum
+	}
+
+	baseline := columnAssetsBytes()
+	const q1 = `SELECT COALESCE(data.commit.collection, '') AS event, count() AS count FROM bluesky AS data GROUP BY event ORDER BY count DESC`
+
+	for run := 0; run < 3; run++ {
+		db := tdbsql.OpenDB(fx.mgr)
+		rows, err := db.QueryContext(context.Background(), q1)
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("run %d query: %v", run, err)
+		}
+		var count int
+		for rows.Next() {
+			var ev string
+			var cnt int64
+			if err := rows.Scan(&ev, &cnt); err != nil {
+				_ = rows.Close()
+				_ = db.Close()
+				t.Fatalf("run %d scan: %v", run, err)
+			}
+			count++
+		}
+		_ = rows.Close()
+		if count == 0 {
+			_ = db.Close()
+			t.Fatalf("run %d returned 0 rows", run)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("run %d db.Close: %v", run, err)
+		}
+		if after := columnAssetsBytes(); after != baseline {
+			t.Fatalf("run %d column_assets bytes=%d want baseline=%d (QRBG disk leak after sql.DB.Close)", run, after, baseline)
+		}
+	}
 }
