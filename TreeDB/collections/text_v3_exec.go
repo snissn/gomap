@@ -2575,7 +2575,7 @@ func (r *TextV3Reader) planExprWithCache(expr TextV3Expr, cache map[string]textV
 		if err != nil {
 			return nil, fmt.Errorf("collections: invalid TextV3Regexp %q: %w", e.pattern, err)
 		}
-		litPrefix, exact := regexpLiteralPrefix(e.pattern)
+		litPrefix, exact, reqLits := regexpLiteralPrefixAndRequired(e.pattern)
 		if exact && re.MatchString(litPrefix) {
 			if litPrefix == "" {
 				return &textV3Plan{kind: textV3PlanEmpty}, nil
@@ -2596,7 +2596,9 @@ func (r *TextV3Reader) planExprWithCache(expr TextV3Expr, cache map[string]textV
 			}
 			return true, nil
 		}
-		if litPrefix != "" {
+		if r.hasLexBlockFilter() && !buildTextV3LexBlockQueryFilter(reqLits).isZero() {
+			err = r.ScanLexiconFiltered(litPrefix, reqLits, scanFn)
+		} else if litPrefix != "" {
 			err = r.ScanLexiconPrefix(litPrefix, scanFn)
 		} else {
 			err = r.ScanLexiconAll(scanFn)
@@ -2608,12 +2610,18 @@ func (r *TextV3Reader) planExprWithCache(expr TextV3Expr, cache map[string]textV
 
 	case textV3SuffixExpr:
 		var matched []TextV3TermInfo
-		err := r.ScanLexiconAll(func(info TextV3TermInfo) (bool, error) {
+		scanFn := func(info TextV3TermInfo) (bool, error) {
 			if strings.HasSuffix(info.Term, e.suffix) {
 				matched = append(matched, info)
 			}
 			return true, nil
-		})
+		}
+		var err error
+		if r.hasLexBlockFilter() && e.suffix != "" {
+			err = r.ScanLexiconFiltered("", []string{e.suffix}, scanFn)
+		} else {
+			err = r.ScanLexiconAll(scanFn)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2621,12 +2629,18 @@ func (r *TextV3Reader) planExprWithCache(expr TextV3Expr, cache map[string]textV
 
 	case textV3InfixExpr:
 		var matched []TextV3TermInfo
-		err := r.ScanLexiconAll(func(info TextV3TermInfo) (bool, error) {
+		scanFn := func(info TextV3TermInfo) (bool, error) {
 			if strings.Contains(info.Term, e.substr) {
 				matched = append(matched, info)
 			}
 			return true, nil
-		})
+		}
+		var err error
+		if r.hasLexBlockFilter() && e.substr != "" {
+			err = r.ScanLexiconFiltered("", []string{e.substr}, scanFn)
+		} else {
+			err = r.ScanLexiconAll(scanFn)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2669,6 +2683,17 @@ func regexpLiteralPrefix(pattern string) (prefix string, exact bool) {
 	}
 	syn = syn.Simplify()
 	return extractSyntaxLiteralPrefix(syn)
+}
+
+func regexpLiteralPrefixAndRequired(pattern string) (prefix string, exact bool, required []string) {
+	syn, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return "", false, nil
+	}
+	syn = syn.Simplify()
+	prefix, exact = extractSyntaxLiteralPrefix(syn)
+	required = extractSyntaxRequiredLiterals(syn)
+	return prefix, exact, required
 }
 
 func extractSyntaxLiteralPrefix(re *syntax.Regexp) (string, bool) {
