@@ -730,6 +730,8 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		// consumers (manifest, descriptor, dictionary, granule decode) with zero publication ownership.
 		filepath.Clean(filepath.Join(collectionsDir, "column_hnsw_remote_filter.go")):    {},
 		filepath.Clean(filepath.Join(collectionsDir, "column_hnsw_remote_quantized.go")): {},
+		// #7006 tiered L0->L1 column-store compaction (codec selection on merged parts).
+		filepath.Clean(filepath.Join(collectionsDir, "column_store_tiered_compact.go")): {},
 	}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(collectionsDir, func(path string, d fs.DirEntry, walkErr error) error {
