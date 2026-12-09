@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -760,7 +761,7 @@ func TestIngestFiles_RejectsNonRegularFIFO(t *testing.T) {
 func TestIngestFiles_LargeBatchPreparedAndPipelinedSeal(t *testing.T) {
 	dir := t.TempDir()
 	dbDir := filepath.Join(dir, "db")
-	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityWALOnRelaxed})
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -814,7 +815,7 @@ func TestIngestFiles_LargeBatchPreparedAndPipelinedSeal(t *testing.T) {
 		t.Fatalf("close db: %v", err)
 	}
 
-	d2, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityWALOnRelaxed})
+	d2, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
@@ -822,6 +823,123 @@ func TestIngestFiles_LargeBatchPreparedAndPipelinedSeal(t *testing.T) {
 	mgr2 := NewCollectionManager(d2)
 	defer func() { _ = mgr2.Close() }()
 	col2, err := mgr2.OpenCollection("large_prep")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+	cnt, err := col2.EstimatedDocumentCount()
+	if err != nil {
+		t.Fatalf("count after reopen: %v", err)
+	}
+	if cnt != totalRows {
+		t.Fatalf("post-reopen count=%d, want %d", cnt, totalRows)
+	}
+}
+
+func TestIngestFiles_PrebuiltColumnStoreParallelAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatalf("mkdir dbDir: %v", err)
+	}
+	enableColumnRetainedPlacementCommandWAL(t, dbDir)
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	meta := &CollectionMeta{
+		Name: "events_col",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				AssetManager: &ColumnAssetManagerConfig{
+					Namespace: "events_col",
+				},
+				Columns: []ColumnStoreColumn{
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString},
+					{Name: "seq", Path: "seq", ValueType: ColumnStoreValueInt64},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events_col")
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("open collection: %v", err)
+	}
+	if !col.canPrebuildIngestColumnBatch(col.Meta()) {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("expected canPrebuildIngestColumnBatch=true for semantic-stream-v1 column store")
+	}
+
+	const (
+		numFiles    = 4
+		rowsPerFile = 400
+		totalRows   = numFiles * rowsPerFile
+	)
+	for f := 0; f < numFiles; f++ {
+		var sb strings.Builder
+		for r := 0; r < rowsPerFile; r++ {
+			fmt.Fprintf(&sb, "{\"kind\":\"k%d\",\"seq\":%d,\"payload\":\"row-%d-%d\"}\n", r%5, f*rowsPerFile+r, f, r)
+		}
+		sb.WriteString("{not valid json\n")
+		p := filepath.Join(dir, fmt.Sprintf("col_%02d.ndjson", f))
+		if err := os.WriteFile(p, []byte(sb.String()), 0644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	res, err := col.IngestFiles(context.Background(), []string{filepath.Join(dir, "col_*.ndjson")}, IngestFilesOptions{
+		Format:    IngestFilesFormatNDJSON,
+		OnError:   IngestFilesOnErrorIgnore,
+		Workers:   4,
+		BatchSize: 250,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != totalRows || res.RowsSkipped != numFiles || res.FilesProcessed != numFiles {
+		t.Fatalf("got %+v, want rows=%d skipped=%d files=%d", res, totalRows, numFiles, numFiles)
+	}
+
+	// Duplicate explicit _id inside a single prebuilt batch must be rejected.
+	dupPath := filepath.Join(dir, "dup.ndjson")
+	if err := os.WriteFile(dupPath, []byte("{\"_id\":\"dup1\",\"kind\":\"a\",\"seq\":1}\n{\"_id\":\"dup1\",\"kind\":\"b\",\"seq\":2}\n"), 0644); err != nil {
+		t.Fatalf("write dup file: %v", err)
+	}
+	if _, err := col.IngestFiles(context.Background(), []string{dupPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatNDJSON,
+		Workers:   1,
+		BatchSize: 10,
+	}); !errors.Is(err, ErrDuplicateDocumentID) {
+		t.Fatalf("expected ErrDuplicateDocumentID for duplicate _id in prebuilt batch, got: %v", err)
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("close mgr: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	d2, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	mgr2 := NewCollectionManager(d2)
+	defer func() { _ = mgr2.Close() }()
+	col2, err := mgr2.OpenCollection("events_col")
 	if err != nil {
 		t.Fatalf("reopen collection: %v", err)
 	}

@@ -262,6 +262,7 @@ type ingestBatchKind uint8
 const (
 	ingestBatchRawDoc ingestBatchKind = iota
 	ingestBatchPrepared
+	ingestBatchPrebuiltColumn
 	ingestBatchTemplateV1
 	ingestBatchRowSchema
 )
@@ -272,6 +273,7 @@ type ingestCommitBatch struct {
 	docs        [][]byte
 	rows        [][]RowValue
 	prepared    *PreparedInsertBatch
+	prebuilt    *ingestPrebuiltColumnBatch
 	templateEnc *TemplateV1Encoder
 	bytes       int64
 }
@@ -371,7 +373,24 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	}
 	close(fileCh)
 
-	commitCh := make(chan ingestCommitBatch, workerCount*2)
+	canPrebuildColumn := schema == nil &&
+		docFormat == DocumentFormatJSON &&
+		!normOpts.DisablePreparedInsert &&
+		!c.RLSEnabled() &&
+		c.canPrebuildIngestColumnBatch(meta)
+
+	commitChCap := workerCount * 2
+	if canPrebuildColumn {
+		// Prebuilt column batches carry retained + typed buffers; keep enough
+		// depth to keep the committer saturated without unbounded memory growth.
+		if commitChCap > 4 {
+			commitChCap = 4
+		}
+		if commitChCap < 2 {
+			commitChCap = 2
+		}
+	}
+	commitCh := make(chan ingestCommitBatch, commitChCap)
 	sealCh := make(chan PreparedInsertSealReceipt, workerCount*2)
 
 	var (
@@ -382,11 +401,17 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		preparedIneligible atomic.Bool
 	)
 
-	canTryPrepared := schema == nil &&
+	canTryPrepared := !canPrebuildColumn &&
+		schema == nil &&
 		docFormat == DocumentFormatJSON &&
 		!normOpts.DisablePreparedInsert &&
 		!c.RLSEnabled() &&
 		normOpts.BatchSize <= preparedInsertMaxRows
+
+	prebuildInnerWorkers := runtime.GOMAXPROCS(0) / workerCount
+	if prebuildInnerWorkers < 1 {
+		prebuildInnerWorkers = 1
+	}
 
 	// Start async seal-waiter goroutine so CommitWithSealReceipt() can overlap
 	// subsequent prepared commits with physical sealing while still guaranteeing
@@ -403,6 +428,25 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			}
 		}
 	}()
+
+	var (
+		releaseCh chan *ingestPrebuiltColumnBatch
+		releaseWG sync.WaitGroup
+		releaseFn func(*ingestPrebuiltColumnBatch)
+	)
+	if canPrebuildColumn {
+		releaseCh = make(chan *ingestPrebuiltColumnBatch, 8)
+		releaseWG.Add(1)
+		go func() {
+			defer releaseWG.Done()
+			for pb := range releaseCh {
+				pb.release()
+			}
+		}()
+		releaseFn = func(pb *ingestPrebuiltColumnBatch) {
+			releaseCh <- pb
+		}
+	}
 
 	// Start single committer goroutine.
 	var commitWG sync.WaitGroup
@@ -457,10 +501,29 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				if batch.prepared != nil {
 					batch.prepared.Abandon()
 				}
+				if batch.prebuilt != nil {
+					batch.prebuilt.release()
+				}
 				continue
 			}
 
 			switch batch.kind {
+			case ingestBatchPrebuiltColumn:
+				if err := flushPendingRaw(); err != nil {
+					batch.prebuilt.release()
+					recordErr(err)
+					continue
+				}
+				nInserted, receipt, err := c.commitIngestPrebuiltColumnBatch(workerCtx, batch.prebuilt, releaseFn)
+				if err != nil {
+					recordErr(err)
+					continue
+				}
+				rowsInserted.Add(nInserted)
+				if !receipt.sealed {
+					sealCh <- receipt
+				}
+
 			case ingestBatchPrepared:
 				if err := flushPendingRaw(); err != nil {
 					batch.prepared.Abandon()
@@ -564,17 +627,19 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		go func(workerID uint32) {
 			defer workerWG.Done()
 			st := &ingestWorkerState{
-				col:                c,
-				schema:             schema,
-				rowMapping:         rowMapping,
-				docFormat:          docFormat,
-				opts:               normOpts,
-				canTryPrepared:     canTryPrepared,
-				preparedIneligible: &preparedIneligible,
-				runPrefix:          runPrefix,
-				workerID:           workerID,
-				commitCh:           commitCh,
-				rowsSkipped:        &rowsSkipped,
+				col:                  c,
+				schema:               schema,
+				rowMapping:           rowMapping,
+				docFormat:            docFormat,
+				opts:                 normOpts,
+				canPrebuildColumn:    canPrebuildColumn,
+				prebuildInnerWorkers: prebuildInnerWorkers,
+				canTryPrepared:       canTryPrepared,
+				preparedIneligible:   &preparedIneligible,
+				runPrefix:            runPrefix,
+				workerID:             workerID,
+				commitCh:             commitCh,
+				rowsSkipped:          &rowsSkipped,
 			}
 			for path := range fileCh {
 				if workerCtx.Err() != nil {
@@ -602,6 +667,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	commitWG.Wait()
 	close(sealCh)
 	sealWG.Wait()
+	if releaseCh != nil {
+		close(releaseCh)
+		releaseWG.Wait()
+	}
 
 	res := IngestFilesResult{
 		FilesProcessed: int(filesProcessed.Load()),
@@ -620,18 +689,20 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 }
 
 type ingestWorkerState struct {
-	col                *Collection
-	schema             *RowSchema
-	rowMapping         *ingestRowSchemaMapping
-	docFormat          DocumentFormat
-	opts               IngestFilesOptions
-	canTryPrepared     bool
-	preparedIneligible *atomic.Bool
-	runPrefix          [8]byte
-	workerID           uint32
-	seq                uint64
-	commitCh           chan<- ingestCommitBatch
-	rowsSkipped        *atomic.Int64
+	col                  *Collection
+	schema               *RowSchema
+	rowMapping           *ingestRowSchemaMapping
+	docFormat            DocumentFormat
+	opts                 IngestFilesOptions
+	canPrebuildColumn    bool
+	prebuildInnerWorkers int
+	canTryPrepared       bool
+	preparedIneligible   *atomic.Bool
+	runPrefix            [8]byte
+	workerID             uint32
+	seq                  uint64
+	commitCh             chan<- ingestCommitBatch
+	rowsSkipped          *atomic.Int64
 
 	// Accumulated batch across file boundaries.
 	ids        [][]byte
@@ -678,6 +749,9 @@ func (w *ingestWorkerState) sendBatch(ctx context.Context, b ingestCommitBatch) 
 	case <-ctx.Done():
 		if b.prepared != nil {
 			b.prepared.Abandon()
+		}
+		if b.prebuilt != nil {
+			b.prebuilt.release()
 		}
 		return ctx.Err()
 	}
@@ -751,6 +825,27 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 			templateEnc: enc,
 			bytes:       batchBytes,
 		})
+	}
+
+	if w.canPrebuildColumn && !w.preparedIneligible.Load() {
+		prebuilt, err := w.col.prepareIngestColumnBatch(ids, docs, w.prebuildInnerWorkers)
+		if err == nil {
+			return w.sendBatch(ctx, ingestCommitBatch{
+				kind:     ingestBatchPrebuiltColumn,
+				prebuilt: prebuilt,
+				bytes:    batchBytes,
+			})
+		}
+		if errors.Is(err, ErrPreparedInsertIneligible) {
+			w.preparedIneligible.Store(true)
+			return w.sendBatch(ctx, ingestCommitBatch{
+				kind:  ingestBatchRawDoc,
+				ids:   ids,
+				docs:  docs,
+				bytes: batchBytes,
+			})
+		}
+		return err
 	}
 
 	if w.canTryPrepared && !w.preparedIneligible.Load() && len(ids) <= preparedInsertMaxRows {
