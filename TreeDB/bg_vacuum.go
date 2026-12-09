@@ -803,6 +803,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		}
 		return nil
 	}
+	deferredActive := !force && w.deferredVectorBuildActive(now, db)
 	if !force && db.backend.BulkIngestActive() {
 		w.backlogConsecutiveSkips.Store(0)
 		w.foregroundConsecutiveSkips.Store(0)
@@ -811,7 +812,7 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		w.finishRun(now, "")
 		return nil
 	}
-	if !force && w.deferredVectorBuildActive(now, db) {
+	if deferredActive {
 		w.backlogConsecutiveSkips.Store(0)
 		w.foregroundConsecutiveSkips.Store(0)
 		w.deferredVectorBuildSkips.Add(1)
