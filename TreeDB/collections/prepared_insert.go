@@ -47,7 +47,7 @@ func wrapPreparedOrderedRootLimitError(intent *backenddb.CommandWALIntent, err e
 	return err
 }
 
-const preparedInsertMaxRows = 16 << 10
+const preparedInsertMaxRows = 256 << 10
 const preparedInsertMaxDocumentBytes = 128 << 10
 
 // A prepared primary key must fit both a leaf entry and two separators in a

@@ -1371,7 +1371,8 @@ func TestPreparedInsertNearRowLimitHighEntropy(t *testing.T) {
 	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
 	defer func() { _ = d.Close() }()
 	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
-	ids, documents := make([][]byte, preparedInsertMaxRows), make([][]byte, preparedInsertMaxRows)
+	const highEntropyTestRows = 16 << 10
+	ids, documents := make([][]byte, highEntropyTestRows), make([][]byte, highEntropyTestRows)
 	for row := range documents {
 		ids[row] = []byte(fmt.Sprintf("entropy-%05d", row))
 		var document strings.Builder
@@ -1397,7 +1398,7 @@ func TestPreparedInsertNearRowLimitHighEntropy(t *testing.T) {
 	if _, err := prepared.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range []int{0, preparedInsertMaxRows / 2, preparedInsertMaxRows - 1} {
+	for _, row := range []int{0, highEntropyTestRows / 2, highEntropyTestRows - 1} {
 		got, err := col.Get(ids[row])
 		if err != nil {
 			t.Fatalf("near-limit row %d Get: %v", row, err)

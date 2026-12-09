@@ -756,3 +756,80 @@ func TestIngestFiles_RejectsNonRegularFIFO(t *testing.T) {
 		})
 	}
 }
+
+func TestIngestFiles_LargeBatchPreparedAndPipelinedSeal(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityWALOnRelaxed})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "large_prep",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("large_prep")
+	if err != nil {
+		_ = mgr.Close()
+		_ = d.Close()
+		t.Fatalf("open collection: %v", err)
+	}
+
+	const (
+		numFiles    = 4
+		rowsPerFile = 5000 // 20,000 rows total (> old 16,384 preparedInsertMaxRows)
+		totalRows   = numFiles * rowsPerFile
+	)
+	for f := 0; f < numFiles; f++ {
+		var sb strings.Builder
+		for r := 0; r < rowsPerFile; r++ {
+			fmt.Fprintf(&sb, "{\"f\":%d,\"r\":%d,\"msg\":\"hello-%d-%d\"}\n", f, r, f, r)
+		}
+		p := filepath.Join(dir, fmt.Sprintf("part_%02d.ndjson", f))
+		if err := os.WriteFile(p, []byte(sb.String()), 0644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	res, err := col.IngestFiles(context.Background(), []string{filepath.Join(dir, "part_*.ndjson")}, IngestFilesOptions{
+		Format:    IngestFilesFormatNDJSON,
+		Workers:   4,
+		BatchSize: 20_000,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != totalRows || res.FilesProcessed != numFiles {
+		t.Fatalf("got %+v, want rows=%d files=%d", res, totalRows, numFiles)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("close mgr: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	d2, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityWALOnRelaxed})
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	mgr2 := NewCollectionManager(d2)
+	defer func() { _ = mgr2.Close() }()
+	col2, err := mgr2.OpenCollection("large_prep")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+	cnt, err := col2.EstimatedDocumentCount()
+	if err != nil {
+		t.Fatalf("count after reopen: %v", err)
+	}
+	if cnt != totalRows {
+		t.Fatalf("post-reopen count=%d, want %d", cnt, totalRows)
+	}
+}
