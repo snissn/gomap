@@ -555,3 +555,40 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 		t.Fatalf("eligible workspace=%d want %d", got, want)
 	}
 }
+
+func TestCollectionInsertBatchByIDCompressedAbove64MiB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 66 MiB batch compression test in -short mode")
+	}
+	// Collection.IngestFiles defaults to TargetBatchBytes=64 MiB; with per-doc
+	// framing headers (~8 bytes/doc), the canonical version-1 raw payload is
+	// ~65-68 MiB and must still compress with Zstd instead of falling back to
+	// uncompressed raw payloads.
+	const docSize = 4096
+	const docCount = (66 << 20) / docSize
+	docBody := bytes.Repeat([]byte(`{"kind":"commit","collection":"app.bsky.feed.post","text":"hello world"}`), docSize/72+1)[:docSize]
+	docs := make([]CollectionDocument, docCount)
+	for i := range docs {
+		docs[i] = CollectionDocument{
+			ID:       []byte(fmt.Sprintf("doc-%08d", i)),
+			Document: docBody,
+		}
+	}
+	encoded, err := EncodeCollectionInsertBatchByIDPayloadCompressed("bluesky", docs)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(encoded[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("payload version=%d want %d (Zstd)", got, collectionBatchPayloadVersionZstd)
+	}
+	if len(encoded) >= (66<<20)/4 {
+		t.Fatalf("expected strong Zstd compression for 66 MiB batch, got %d bytes", len(encoded))
+	}
+	decoded, err := DecodeCollectionInsertBatchByIDPayload(encoded)
+	if err != nil {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload: %v", err)
+	}
+	if decoded.Collection != "bluesky" || len(decoded.Documents) != docCount {
+		t.Fatalf("decoded col=%q docs=%d want bluesky/%d", decoded.Collection, len(decoded.Documents), docCount)
+	}
+}
