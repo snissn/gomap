@@ -39,6 +39,14 @@ type Config struct {
 	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
 	SQLOptions []tdbsql.Option
 
+	// AllowCopyFromFile enables server-side `COPY <table> FROM '<path_or_glob>'`.
+	// Disabled (fail-closed) by default for untrusted remote connections.
+	AllowCopyFromFile bool
+
+	// CopyFromRoots restricts `COPY <table> FROM '<path_or_glob>'` to files whose
+	// symlink-resolved canonical paths reside within one of these directories.
+	CopyFromRoots []string
+
 	// DB optionally overrides the *sql.DB used by the server (e.g., for testing
 	// custom drivers or mock transaction semantics). When set, Server.Close does
 	// not close DB.
@@ -86,11 +94,15 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else if mgr != nil {
-		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+1)
+		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+3)
 		if cfg.DefaultFormat != "" {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
 		}
 		opts = append(opts, cfg.SQLOptions...)
+		// Apply server-level COPY FROM security guardrails last so cfg.SQLOptions
+		// cannot relax AllowCopyFromFile or CopyFromRoots.
+		opts = append(opts, tdbsql.WithAllowCopyFromFile(cfg.AllowCopyFromFile))
+		opts = append(opts, tdbsql.WithCopyFromRoots(cfg.CopyFromRoots))
 		connector = tdbsql.NewConnector(mgr, opts...)
 		db = stdsql.OpenDB(connector)
 		ownsDB = true
@@ -1021,12 +1033,20 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		return ErrInFailedTxn, nil
 	}
 
-	// COPY ... FROM STDIN
+	// COPY ... FROM STDIN / COPY ... FROM '<path_or_glob>'
 	if isCopyStatement(stmt) {
 		if c.tx != nil {
 			c.txHasExecutedQuery = true
 		}
-		n, err := c.handleCopy(ctx, stmt, false)
+		var (
+			n   int64
+			err error
+		)
+		if isCopyFromFileQuery(stmt) {
+			n, err = c.handleCopyFromFile(ctx, stmt)
+		} else {
+			n, err = c.handleCopy(ctx, stmt, false)
+		}
 		if err != nil {
 			return err, nil
 		}
@@ -1469,13 +1489,28 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
+		if p.completed {
+			if err := c.wc.writeCommandCompleteCount("COPY ", 0); err != nil {
+				return err
+			}
+			return c.wc.flush()
+		}
 		if c.tx != nil {
 			c.txHasExecutedQuery = true
 		}
-		n, err := c.handleCopy(ctx, ps.rawSQL, true)
+		var (
+			n   int64
+			err error
+		)
+		if isCopyFromFileQuery(ps.rawSQL) {
+			n, err = c.handleCopyFromFile(ctx, ps.rawSQL)
+		} else {
+			n, err = c.handleCopy(ctx, ps.rawSQL, true)
+		}
 		if err != nil {
 			return c.failExtended(err)
 		}
+		p.completed = true
 		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
 			return err
 		}

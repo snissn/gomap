@@ -30,10 +30,12 @@ func init() {
 type Option func(*connectorConfig)
 
 type connectorConfig struct {
-	queryOpts     query.QueryOptions
-	dmlChunkSize  int
-	defaultFormat collections.DocumentFormat
-	parseCache    *ParseCache
+	queryOpts         query.QueryOptions
+	dmlChunkSize      int
+	defaultFormat     collections.DocumentFormat
+	parseCache        *ParseCache
+	allowCopyFromFile bool
+	copyFromRoots     []string
 }
 
 // WithMaxMemoryBytes sets the per-query memory budget (defaults to 64 MiB).
@@ -1173,6 +1175,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			return nil, err
 		}
 		return c.execSessionSetting(sessCmd, args)
+	}
+	if IsCopyFromFileStatement(queryStr) {
+		return c.execCopyFromFile(ctx, queryStr, args)
 	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {

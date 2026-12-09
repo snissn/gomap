@@ -1,0 +1,1690 @@
+package collections
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/buger/jsonparser"
+	"github.com/snissn/compress/gzip"
+)
+
+// IngestFilesFormat identifies the input record format for Collection.IngestFiles.
+type IngestFilesFormat string
+
+const (
+	IngestFilesFormatAuto   IngestFilesFormat = ""
+	IngestFilesFormatJSON   IngestFilesFormat = "json"
+	IngestFilesFormatNDJSON IngestFilesFormat = "ndjson"
+	IngestFilesFormatJSONL  IngestFilesFormat = "jsonl"
+	IngestFilesFormatTSV    IngestFilesFormat = "tsv"
+)
+
+// IngestFilesOnError controls behavior when malformed records are encountered.
+type IngestFilesOnError string
+
+const (
+	IngestFilesOnErrorStop   IngestFilesOnError = "stop"
+	IngestFilesOnErrorIgnore IngestFilesOnError = "ignore"
+)
+
+const (
+	defaultIngestFilesBatchSize        = 256_000
+	defaultIngestFilesTargetBatchBytes = 64 << 20 // 64 MiB
+	defaultIngestFilesMaxLineBytes     = 16 << 20 // 16 MiB
+	defaultIngestFilesReadBufBytes     = 256 << 10
+	defaultIngestFilesPreparedMaxOwned = 256 << 20 // 256 MiB
+)
+
+var ingestFilesIDNeedle = []byte(`"_id"`)
+
+// IngestFilesOptions configures Collection.IngestFiles.
+type IngestFilesOptions struct {
+	// Format overrides per-file extension detection ("", "json", "ndjson", "jsonl", "tsv").
+	Format IngestFilesFormat
+	// OnError controls malformed record handling ("stop" [default] or "ignore").
+	OnError IngestFilesOnError
+	// Workers sets parallel file reader/decompressor/parser/preparer concurrency.
+	// Defaults to runtime.GOMAXPROCS(0) (at least 1).
+	Workers int
+	// BatchSize sets target row count per commit batch (default 256_000).
+	BatchSize int
+	// TargetBatchBytes sets soft byte threshold per commit batch (default 64 MiB).
+	TargetBatchBytes int64
+	// MaxLineBytes bounds the maximum line length in bytes (default 16 MiB).
+	MaxLineBytes int
+	// TSVColumns optionally supplies explicit column names for TSV files.
+	// If empty for a RowSchema collection, the RowSchema column order is used.
+	// If empty for a document collection, the first non-empty line of each TSV
+	// file is treated as a header row of column names.
+	TSVColumns []string
+	// TSVHasHeader treats the first non-empty line of each TSV file as a header
+	// row (skipped when TSVColumns is provided, or used as column names when empty).
+	TSVHasHeader bool
+	// DisablePreparedInsert forces fallback to InsertBatch instead of PrepareInsertBatchOwned.
+	DisablePreparedInsert bool
+	// LiteralPaths treats every entry in patterns as a literal file path without
+	// filepath.Glob expansion (use when callers have already expanded globs and
+	// filenames may contain glob metacharacters such as '[' or ']').
+	LiteralPaths bool
+}
+
+// IngestFilesResult summarizes a completed Collection.IngestFiles call.
+type IngestFilesResult struct {
+	FilesProcessed int
+	RowsInserted   int64
+	RowsSkipped    int64
+	BytesRead      int64
+	WallDuration   time.Duration
+}
+
+// ExpandIngestFilePatterns expands literal paths and filepath.Glob patterns
+// into a deduplicated, deterministically sorted slice of regular file paths.
+func ExpandIngestFilePatterns(patterns []string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, errors.New("collections: ingest files requires at least one path or glob pattern")
+	}
+	seen := make(map[string]struct{}, len(patterns))
+	files := make([]string, 0, len(patterns))
+	for _, raw := range patterns {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			return nil, errors.New("collections: ingest files pattern cannot be empty")
+		}
+		if hasIngestGlobMeta(pat) {
+			matches, err := filepath.Glob(pat)
+			if err != nil {
+				return nil, fmt.Errorf("collections: invalid glob pattern %q: %w", pat, err)
+			}
+			matchedRegular := 0
+			for _, m := range matches {
+				fi, statErr := os.Stat(m)
+				if statErr != nil {
+					return nil, fmt.Errorf("collections: stat %q: %w", m, statErr)
+				}
+				if fi.IsDir() {
+					continue
+				}
+				if !fi.Mode().IsRegular() {
+					return nil, fmt.Errorf("collections: ingest path %q is not a regular file", m)
+				}
+				matchedRegular++
+				cleaned := filepath.Clean(m)
+				if _, dup := seen[cleaned]; !dup {
+					seen[cleaned] = struct{}{}
+					files = append(files, cleaned)
+				}
+			}
+			if matchedRegular == 0 {
+				return nil, fmt.Errorf("collections: ingest files pattern %q matched no files", pat)
+			}
+			continue
+		}
+		fi, err := os.Stat(pat)
+		if err != nil {
+			return nil, fmt.Errorf("collections: stat %q: %w", pat, err)
+		}
+		if fi.IsDir() {
+			return nil, fmt.Errorf("collections: ingest path %q is a directory", pat)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("collections: ingest path %q is not a regular file", pat)
+		}
+		cleaned := filepath.Clean(pat)
+		if _, dup := seen[cleaned]; !dup {
+			seen[cleaned] = struct{}{}
+			files = append(files, cleaned)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func expandLiteralIngestFilePaths(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, errors.New("collections: ingest files requires at least one path")
+	}
+	seen := make(map[string]struct{}, len(paths))
+	files := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			return nil, errors.New("collections: ingest files path cannot be empty")
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, fmt.Errorf("collections: stat %q: %w", p, err)
+		}
+		if fi.IsDir() {
+			return nil, fmt.Errorf("collections: ingest path %q is a directory", p)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("collections: ingest path %q is not a regular file", p)
+		}
+		cleaned := filepath.Clean(p)
+		if _, dup := seen[cleaned]; !dup {
+			seen[cleaned] = struct{}{}
+			files = append(files, cleaned)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func hasIngestGlobMeta(path string) bool {
+	return strings.ContainsAny(path, "*?[")
+}
+
+func normalizeIngestFilesOptions(opts IngestFilesOptions) (IngestFilesOptions, error) {
+	opts.Format = IngestFilesFormat(strings.ToLower(strings.TrimSpace(string(opts.Format))))
+	switch opts.Format {
+	case IngestFilesFormatAuto, IngestFilesFormatJSON, IngestFilesFormatNDJSON, IngestFilesFormatJSONL, IngestFilesFormatTSV:
+	default:
+		return opts, fmt.Errorf("collections: unsupported ingest format %q", opts.Format)
+	}
+	opts.OnError = IngestFilesOnError(strings.ToLower(strings.TrimSpace(string(opts.OnError))))
+	switch opts.OnError {
+	case "":
+		opts.OnError = IngestFilesOnErrorStop
+	case IngestFilesOnErrorStop, IngestFilesOnErrorIgnore:
+	default:
+		return opts, fmt.Errorf("collections: unsupported ingest on_error mode %q", opts.OnError)
+	}
+	if opts.Workers <= 0 {
+		opts.Workers = runtime.GOMAXPROCS(0)
+	}
+	if opts.Workers < 1 {
+		opts.Workers = 1
+	}
+	if opts.BatchSize <= 0 {
+		opts.BatchSize = defaultIngestFilesBatchSize
+	}
+	if opts.TargetBatchBytes <= 0 {
+		opts.TargetBatchBytes = defaultIngestFilesTargetBatchBytes
+	}
+	if opts.MaxLineBytes <= 0 {
+		opts.MaxLineBytes = defaultIngestFilesMaxLineBytes
+	}
+	return opts, nil
+}
+
+func detectIngestFileFormat(path string, override IngestFilesFormat) (format IngestFilesFormat, isGzip bool) {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".gz") {
+		isGzip = true
+		lower = strings.TrimSuffix(lower, ".gz")
+	}
+	if override != IngestFilesFormatAuto {
+		return override, isGzip
+	}
+	switch {
+	case strings.HasSuffix(lower, ".tsv"):
+		return IngestFilesFormatTSV, isGzip
+	case strings.HasSuffix(lower, ".json"), strings.HasSuffix(lower, ".ndjson"), strings.HasSuffix(lower, ".jsonl"):
+		return IngestFilesFormatNDJSON, isGzip
+	default:
+		return IngestFilesFormatNDJSON, isGzip
+	}
+}
+
+type ingestBatchKind uint8
+
+const (
+	ingestBatchRawDoc ingestBatchKind = iota
+	ingestBatchPrepared
+	ingestBatchTemplateV1
+	ingestBatchRowSchema
+)
+
+type ingestCommitBatch struct {
+	kind        ingestBatchKind
+	ids         [][]byte
+	docs        [][]byte
+	rows        [][]RowValue
+	prepared    *PreparedInsertBatch
+	templateEnc *TemplateV1Encoder
+	bytes       int64
+}
+
+type ingestCountingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (cr *ingestCountingReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	cr.n += int64(n)
+	return n, err
+}
+
+// IngestFiles reads, decompresses, parses, and ingests one or more files or
+// glob patterns in parallel into the collection.
+//
+// Files are expanded via filepath.Glob and sorted deterministically. Workers
+// accumulate full-sized batches across small file boundaries without premature
+// per-file flushes, prepare batches concurrently via PrepareInsertBatchOwned
+// when eligible (falling back cleanly to InsertBatchContext), and commit rows
+// while honoring ctx cancellation and OnError ("stop" or "ignore").
+func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts IngestFilesOptions) (IngestFilesResult, error) {
+	start := time.Now()
+	if c == nil {
+		return IngestFilesResult{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return IngestFilesResult{}, err
+	}
+	normOpts, err := normalizeIngestFilesOptions(opts)
+	if err != nil {
+		return IngestFilesResult{}, err
+	}
+	var files []string
+	if normOpts.LiteralPaths {
+		files, err = expandLiteralIngestFilePaths(patterns)
+	} else {
+		files, err = ExpandIngestFilePatterns(patterns)
+	}
+	if err != nil {
+		return IngestFilesResult{}, err
+	}
+
+	meta := c.Meta()
+	schema := meta.Options.RowSchema
+	docFormat := c.StorageLayoutSummary().DocumentFormat
+	if schema == nil && docFormat == DocumentFormatBSON {
+		return IngestFilesResult{}, errors.New("collections: IngestFiles is not supported for BSON collections")
+	}
+
+	var rowMapping *ingestRowSchemaMapping
+	if schema != nil {
+		rowMapping, err = buildIngestRowSchemaMapping(schema, normOpts.TSVColumns)
+		if err != nil {
+			return IngestFilesResult{}, err
+		}
+	}
+
+	var runPrefix [8]byte
+	if _, err := rand.Read(runPrefix[:]); err != nil {
+		return IngestFilesResult{}, fmt.Errorf("collections: generate ingest id prefix: %w", err)
+	}
+
+	workerCount := normOpts.Workers
+	if workerCount > len(files) {
+		workerCount = len(files)
+	}
+	if workerCount < 1 {
+		workerCount = 1
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		firstErrOnce sync.Once
+		firstErr     error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		firstErrOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	fileCh := make(chan string, len(files))
+	for _, f := range files {
+		fileCh <- f
+	}
+	close(fileCh)
+
+	commitCh := make(chan ingestCommitBatch, workerCount*2)
+
+	var (
+		filesProcessed     atomic.Int64
+		rowsSkipped        atomic.Int64
+		bytesRead          atomic.Int64
+		rowsInserted       atomic.Int64
+		preparedIneligible atomic.Bool
+	)
+
+	canTryPrepared := schema == nil &&
+		docFormat == DocumentFormatJSON &&
+		!normOpts.DisablePreparedInsert &&
+		!c.RLSEnabled() &&
+		normOpts.BatchSize <= preparedInsertMaxRows
+
+	// Start single committer goroutine.
+	var commitWG sync.WaitGroup
+	commitWG.Add(1)
+	go func() {
+		defer commitWG.Done()
+		var (
+			pendingRawIDs   [][]byte
+			pendingRawDocs  [][]byte
+			pendingRawBytes int64
+			pendingRowIDs   [][]byte
+			pendingRows     [][]RowValue
+			pendingRowBytes int64
+		)
+
+		flushPendingRaw := func() error {
+			if len(pendingRawDocs) == 0 {
+				return nil
+			}
+			if err := workerCtx.Err(); err != nil {
+				return err
+			}
+			if _, err := c.InsertBatchContext(workerCtx, pendingRawIDs, pendingRawDocs); err != nil {
+				return err
+			}
+			rowsInserted.Add(int64(len(pendingRawDocs)))
+			pendingRawIDs = nil
+			pendingRawDocs = nil
+			pendingRawBytes = 0
+			return nil
+		}
+
+		flushPendingRows := func() error {
+			if len(pendingRows) == 0 {
+				return nil
+			}
+			if err := workerCtx.Err(); err != nil {
+				return err
+			}
+			if _, err := c.InsertRowBatchContext(workerCtx, pendingRowIDs, pendingRows); err != nil {
+				return err
+			}
+			rowsInserted.Add(int64(len(pendingRows)))
+			pendingRowIDs = nil
+			pendingRows = nil
+			pendingRowBytes = 0
+			return nil
+		}
+
+		for batch := range commitCh {
+			if workerCtx.Err() != nil {
+				if batch.prepared != nil {
+					batch.prepared.Abandon()
+				}
+				continue
+			}
+
+			switch batch.kind {
+			case ingestBatchPrepared:
+				if err := flushPendingRaw(); err != nil {
+					batch.prepared.Abandon()
+					recordErr(err)
+					continue
+				}
+				resIDs, err := c.CommitPreparedInsertBatch(batch.prepared)
+				if err != nil {
+					batch.prepared.Abandon()
+					recordErr(err)
+					continue
+				}
+				rowsInserted.Add(int64(len(resIDs)))
+
+			case ingestBatchTemplateV1:
+				if err := flushPendingRaw(); err != nil {
+					recordErr(err)
+					continue
+				}
+				if c.RLSEnabled() {
+					if _, err := c.InsertBatchContext(workerCtx, batch.ids, batch.docs); err != nil {
+						recordErr(err)
+						continue
+					}
+				} else {
+					if _, err := c.InsertBatchWithTemplateV1Encoder(batch.ids, batch.docs, batch.templateEnc); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+				rowsInserted.Add(int64(len(batch.docs)))
+
+			case ingestBatchRawDoc:
+				// Coalesce small raw batches across workers to avoid tiny commits.
+				if len(pendingRawDocs) == 0 && (len(batch.docs) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
+					if _, err := c.InsertBatchContext(workerCtx, batch.ids, batch.docs); err != nil {
+						recordErr(err)
+						continue
+					}
+					rowsInserted.Add(int64(len(batch.docs)))
+					continue
+				}
+				if len(pendingRawDocs) > 0 && (len(pendingRawDocs)+len(batch.docs) > normOpts.BatchSize || pendingRawBytes+batch.bytes > normOpts.TargetBatchBytes) {
+					if err := flushPendingRaw(); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+				pendingRawIDs = append(pendingRawIDs, batch.ids...)
+				pendingRawDocs = append(pendingRawDocs, batch.docs...)
+				pendingRawBytes += batch.bytes
+				if len(pendingRawDocs) >= normOpts.BatchSize || pendingRawBytes >= normOpts.TargetBatchBytes {
+					if err := flushPendingRaw(); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+
+			case ingestBatchRowSchema:
+				if len(pendingRows) == 0 && (len(batch.rows) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
+					if _, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows); err != nil {
+						recordErr(err)
+						continue
+					}
+					rowsInserted.Add(int64(len(batch.rows)))
+					continue
+				}
+				if len(pendingRows) > 0 && (len(pendingRows)+len(batch.rows) > normOpts.BatchSize || pendingRowBytes+batch.bytes > normOpts.TargetBatchBytes) {
+					if err := flushPendingRows(); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+				pendingRowIDs = append(pendingRowIDs, batch.ids...)
+				pendingRows = append(pendingRows, batch.rows...)
+				pendingRowBytes += batch.bytes
+				if len(pendingRows) >= normOpts.BatchSize || pendingRowBytes >= normOpts.TargetBatchBytes {
+					if err := flushPendingRows(); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+			}
+		}
+
+		if workerCtx.Err() == nil {
+			if err := flushPendingRaw(); err != nil {
+				recordErr(err)
+			}
+			if err := flushPendingRows(); err != nil {
+				recordErr(err)
+			}
+		}
+	}()
+
+	// Launch parallel worker pool.
+	var workerWG sync.WaitGroup
+	for w := 0; w < workerCount; w++ {
+		workerWG.Add(1)
+		go func(workerID uint32) {
+			defer workerWG.Done()
+			st := &ingestWorkerState{
+				col:                c,
+				schema:             schema,
+				rowMapping:         rowMapping,
+				docFormat:          docFormat,
+				opts:               normOpts,
+				canTryPrepared:     canTryPrepared,
+				preparedIneligible: &preparedIneligible,
+				runPrefix:          runPrefix,
+				workerID:           workerID,
+				commitCh:           commitCh,
+				rowsSkipped:        &rowsSkipped,
+			}
+			for path := range fileCh {
+				if workerCtx.Err() != nil {
+					return
+				}
+				nRead, fileErr := st.processFile(workerCtx, path)
+				bytesRead.Add(nRead)
+				if fileErr != nil {
+					recordErr(fileErr)
+					return
+				}
+				filesProcessed.Add(1)
+			}
+			if workerCtx.Err() != nil {
+				return
+			}
+			if err := st.flush(workerCtx); err != nil {
+				recordErr(err)
+			}
+		}(uint32(w))
+	}
+
+	workerWG.Wait()
+	close(commitCh)
+	commitWG.Wait()
+
+	res := IngestFilesResult{
+		FilesProcessed: int(filesProcessed.Load()),
+		RowsInserted:   rowsInserted.Load(),
+		RowsSkipped:    rowsSkipped.Load(),
+		BytesRead:      bytesRead.Load(),
+		WallDuration:   time.Since(start),
+	}
+	if firstErr != nil {
+		return res, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+type ingestWorkerState struct {
+	col                *Collection
+	schema             *RowSchema
+	rowMapping         *ingestRowSchemaMapping
+	docFormat          DocumentFormat
+	opts               IngestFilesOptions
+	canTryPrepared     bool
+	preparedIneligible *atomic.Bool
+	runPrefix          [8]byte
+	workerID           uint32
+	seq                uint64
+	commitCh           chan<- ingestCommitBatch
+	rowsSkipped        *atomic.Int64
+
+	// Accumulated batch across file boundaries.
+	ids        [][]byte
+	docs       [][]byte
+	rows       [][]RowValue
+	batchBytes int64
+}
+
+func (w *ingestWorkerState) nextGeneratedID() []byte {
+	w.seq++
+	var raw [20]byte
+	copy(raw[0:8], w.runPrefix[:])
+	binary.BigEndian.PutUint32(raw[8:12], w.workerID)
+	binary.BigEndian.PutUint64(raw[12:20], w.seq)
+	out := make([]byte, 40)
+	hex.Encode(out, raw[:])
+	return out
+}
+
+func (w *ingestWorkerState) appendDoc(ctx context.Context, id, doc []byte) error {
+	w.ids = append(w.ids, id)
+	w.docs = append(w.docs, doc)
+	w.batchBytes += int64(len(id) + len(doc))
+	if len(w.docs) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+		return w.flush(ctx)
+	}
+	return nil
+}
+
+func (w *ingestWorkerState) appendRow(ctx context.Context, id []byte, row []RowValue, approxBytes int64) error {
+	w.ids = append(w.ids, id)
+	w.rows = append(w.rows, row)
+	w.batchBytes += int64(len(id)) + approxBytes
+	if len(w.rows) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+		return w.flush(ctx)
+	}
+	return nil
+}
+
+func (w *ingestWorkerState) sendBatch(ctx context.Context, b ingestCommitBatch) error {
+	select {
+	case w.commitCh <- b:
+		return nil
+	case <-ctx.Done():
+		if b.prepared != nil {
+			b.prepared.Abandon()
+		}
+		return ctx.Err()
+	}
+}
+
+func (w *ingestWorkerState) flush(ctx context.Context) error {
+	if w.schema != nil {
+		if len(w.rows) == 0 {
+			return nil
+		}
+		b := ingestCommitBatch{
+			kind:  ingestBatchRowSchema,
+			ids:   w.ids,
+			rows:  w.rows,
+			bytes: w.batchBytes,
+		}
+		w.ids = nil
+		w.rows = nil
+		w.batchBytes = 0
+		return w.sendBatch(ctx, b)
+	}
+
+	if len(w.docs) == 0 {
+		return nil
+	}
+	ids := w.ids
+	docs := w.docs
+	batchBytes := w.batchBytes
+	w.ids = nil
+	w.docs = nil
+	w.batchBytes = 0
+
+	if w.docFormat == DocumentFormatTemplateV1 {
+		rlsEnabled := w.col.RLSEnabled()
+		var enc *TemplateV1Encoder
+		if !rlsEnabled {
+			enc = &TemplateV1Encoder{}
+		}
+		encodedDocs := make([][]byte, 0, len(docs))
+		validIDs := make([][]byte, 0, len(ids))
+		for i, rawJSON := range docs {
+			var (
+				encoded []byte
+				err     error
+			)
+			if rlsEnabled {
+				// Use self-contained TD1I encoding when RLS is enabled so
+				// materializeRLSDoc can inspect each record independently
+				// without bare TD1H template references.
+				encoded, err = EncodeTemplateV1DocumentJSON(rawJSON)
+			} else {
+				encoded, err = enc.EncodeDocumentJSON(rawJSON)
+			}
+			if err != nil {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: encode template-v1 document: %w", err)
+			}
+			encodedDocs = append(encodedDocs, encoded)
+			validIDs = append(validIDs, ids[i])
+		}
+		if len(encodedDocs) == 0 {
+			return nil
+		}
+		return w.sendBatch(ctx, ingestCommitBatch{
+			kind:        ingestBatchTemplateV1,
+			ids:         validIDs,
+			docs:        encodedDocs,
+			templateEnc: enc,
+			bytes:       batchBytes,
+		})
+	}
+
+	if w.canTryPrepared && !w.preparedIneligible.Load() && len(ids) <= preparedInsertMaxRows {
+		// Trim unused outer slice slots to satisfy PrepareInsertBatchOwned ownership contract.
+		exactIDs := make([][]byte, len(ids))
+		copy(exactIDs, ids)
+		exactDocs := make([][]byte, len(docs))
+		copy(exactDocs, docs)
+
+		prepared, err := w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, defaultIngestFilesPreparedMaxOwned)
+		if err == nil {
+			return w.sendBatch(ctx, ingestCommitBatch{
+				kind:     ingestBatchPrepared,
+				prepared: prepared,
+				bytes:    batchBytes,
+			})
+		}
+		if errors.Is(err, ErrPreparedInsertIneligible) {
+			w.preparedIneligible.Store(true)
+			return w.sendBatch(ctx, ingestCommitBatch{
+				kind:  ingestBatchRawDoc,
+				ids:   exactIDs,
+				docs:  exactDocs,
+				bytes: batchBytes,
+			})
+		}
+		if errors.Is(err, ErrPreparedInsertResourceLimit) {
+			return w.sendBatch(ctx, ingestCommitBatch{
+				kind:  ingestBatchRawDoc,
+				ids:   exactIDs,
+				docs:  exactDocs,
+				bytes: batchBytes,
+			})
+		}
+		return err
+	}
+
+	return w.sendBatch(ctx, ingestCommitBatch{
+		kind:  ingestBatchRawDoc,
+		ids:   ids,
+		docs:  docs,
+		bytes: batchBytes,
+	})
+}
+
+func (w *ingestWorkerState) processFile(ctx context.Context, path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, fmt.Errorf("collections: open %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	cr := &ingestCountingReader{r: f}
+	var reader io.Reader = cr
+
+	format, isGzip := detectIngestFileFormat(path, w.opts.Format)
+	if isGzip {
+		gz, gzErr := gzip.NewReader(cr)
+		if gzErr != nil {
+			return cr.n, fmt.Errorf("collections: open gzip %q: %w", path, gzErr)
+		}
+		defer func() { _ = gz.Close() }()
+		reader = gz
+	}
+
+	br := bufio.NewReaderSize(reader, defaultIngestFilesReadBufBytes)
+	switch format {
+	case IngestFilesFormatTSV:
+		err = w.processTSVStream(ctx, path, br)
+	default:
+		err = w.processJSONStream(ctx, path, br)
+	}
+	return cr.n, err
+}
+
+func (w *ingestWorkerState) processJSONStream(ctx context.Context, path string, br *bufio.Reader) error {
+	var lineNum int64
+	var lineBuf []byte
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rawLine, eof, err := readIngestLine(br, lineBuf[:0], w.opts.MaxLineBytes)
+		if err != nil {
+			return fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, err)
+		}
+		lineBuf = rawLine
+		if len(rawLine) == 0 && eof {
+			return nil
+		}
+		lineNum++
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			if eof {
+				return nil
+			}
+			continue
+		}
+		if line[0] != '{' || !json.Valid(line) {
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				w.rowsSkipped.Add(1)
+				if eof {
+					return nil
+				}
+				continue
+			}
+			return fmt.Errorf("collections: %s:%d: invalid JSON object", path, lineNum)
+		}
+
+		if w.schema != nil {
+			id, row, parseErr := w.parseJSONRowSchema(line)
+			if parseErr != nil {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					if eof {
+						return nil
+					}
+					continue
+				}
+				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
+			}
+			if err := w.appendRow(ctx, id, row, int64(len(line))); err != nil {
+				return err
+			}
+		} else {
+			var id []byte
+			if bytes.Contains(line, ingestFilesIDNeedle) || bytes.IndexByte(line, '\\') >= 0 {
+				explicitID, dupID := extractIngestJSONExplicitID(line)
+				if dupID {
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						w.rowsSkipped.Add(1)
+						if eof {
+							return nil
+						}
+						continue
+					}
+					return fmt.Errorf("collections: %s:%d: duplicate top-level _id", path, lineNum)
+				}
+				if len(explicitID) > 0 {
+					id = make([]byte, len(explicitID))
+					copy(id, explicitID)
+				}
+			}
+			if len(id) == 0 {
+				id = w.nextGeneratedID()
+			}
+			docCopy := make([]byte, len(line))
+			copy(docCopy, line)
+			if err := w.appendDoc(ctx, id, docCopy); err != nil {
+				return err
+			}
+		}
+		if eof {
+			return nil
+		}
+	}
+}
+
+func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, br *bufio.Reader) error {
+	var (
+		lineNum    int64
+		lineBuf    []byte
+		docCols    []string
+		headerDone bool
+		fields     []ingestTSVField
+	)
+	if w.schema == nil && len(w.opts.TSVColumns) > 0 {
+		docCols = w.opts.TSVColumns
+		headerDone = !w.opts.TSVHasHeader
+	} else if w.schema != nil {
+		headerDone = !w.opts.TSVHasHeader
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rawLine, eof, err := readIngestLine(br, lineBuf[:0], w.opts.MaxLineBytes)
+		if err != nil {
+			return fmt.Errorf("collections: read %q line %d: %w", path, lineNum+1, err)
+		}
+		lineBuf = rawLine
+		if len(rawLine) == 0 && eof {
+			return nil
+		}
+		lineNum++
+		line := trimIngestLineEnding(rawLine)
+		if len(line) == 0 && !headerDone {
+			if eof {
+				return nil
+			}
+			continue
+		}
+
+		maxFields := 0
+		if headerDone {
+			if w.schema != nil {
+				maxFields = len(w.rowMapping.tsvToSchemaIdx) + 1
+			} else if len(docCols) > 0 {
+				maxFields = len(docCols) + 1
+			}
+		}
+		fields = splitIngestTSVLineBounded(fields[:0], line, maxFields)
+		if !headerDone {
+			headerDone = true
+			if w.schema == nil && len(docCols) == 0 {
+				docCols = make([]string, len(fields))
+				for i, f := range fields {
+					name := strings.TrimSpace(string(f.data))
+					if name == "" {
+						return fmt.Errorf("collections: %s:%d: empty TSV header column at index %d", path, lineNum, i)
+					}
+					docCols[i] = name
+				}
+			}
+			if eof {
+				return nil
+			}
+			continue
+		}
+
+		if w.schema != nil {
+			id, row, parseErr := w.parseTSVRowSchema(fields)
+			if parseErr != nil {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					if eof {
+						return nil
+					}
+					continue
+				}
+				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, parseErr)
+			}
+			if err := w.appendRow(ctx, id, row, int64(len(line))); err != nil {
+				return err
+			}
+		} else {
+			if len(fields) != len(docCols) {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					if eof {
+						return nil
+					}
+					continue
+				}
+				return fmt.Errorf("collections: %s:%d: TSV expected %d columns, got %d", path, lineNum, len(docCols), len(fields))
+			}
+			id, docBytes, encErr := w.encodeTSVDocument(docCols, fields)
+			if encErr != nil {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					w.rowsSkipped.Add(1)
+					if eof {
+						return nil
+					}
+					continue
+				}
+				return fmt.Errorf("collections: %s:%d: %w", path, lineNum, encErr)
+			}
+			if err := w.appendDoc(ctx, id, docBytes); err != nil {
+				return err
+			}
+		}
+		if eof {
+			return nil
+		}
+	}
+}
+
+func (w *ingestWorkerState) encodeTSVDocument(cols []string, fields []ingestTSVField) ([]byte, []byte, error) {
+	var id []byte
+	buf := make([]byte, 0, 128)
+	buf = append(buf, '{')
+	wroteAny := false
+	for i, colName := range cols {
+		f := fields[i]
+		if colName == "_id" {
+			if f.isNull || len(f.data) == 0 {
+				return nil, nil, errors.New("TSV _id column cannot be NULL or empty")
+			}
+			id = make([]byte, len(f.data))
+			copy(id, f.data)
+		}
+		if wroteAny {
+			buf = append(buf, ',')
+		}
+		wroteAny = true
+		buf = appendIngestJSONString(buf, colName)
+		buf = append(buf, ':')
+		if f.isNull {
+			buf = append(buf, "null"...)
+		} else {
+			buf = appendIngestJSONStringBytes(buf, f.data)
+		}
+	}
+	buf = append(buf, '}')
+	if len(id) == 0 {
+		id = w.nextGeneratedID()
+	}
+	out := make([]byte, len(buf))
+	copy(out, buf)
+	return id, out, nil
+}
+
+func appendIngestJSONString(dst []byte, s string) []byte {
+	return appendIngestJSONStringBytes(dst, []byte(s))
+}
+
+func appendIngestJSONStringBytes(dst, b []byte) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c < 0x20 || c == '"' || c == '\\' {
+			dst = append(dst, b[start:i]...)
+			switch c {
+			case '"':
+				dst = append(dst, '\\', '"')
+			case '\\':
+				dst = append(dst, '\\', '\\')
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				const hexChars = "0123456789abcdef"
+				dst = append(dst, '\\', 'u', '0', '0', hexChars[c>>4], hexChars[c&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRune(b[i:])
+			if r == utf8.RuneError && size == 1 {
+				dst = append(dst, b[start:i]...)
+				dst = append(dst, `\ufffd`...)
+				i++
+				start = i
+				continue
+			}
+			i += size
+			continue
+		}
+		i++
+	}
+	dst = append(dst, b[start:]...)
+	dst = append(dst, '"')
+	return dst
+}
+
+// readIngestLine reads a single '\n'-terminated line from br into dst,
+// bounding line length at maxBytes.
+func readIngestLine(br *bufio.Reader, dst []byte, maxBytes int) ([]byte, bool, error) {
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(dst)+len(frag) > maxBytes {
+				return nil, false, fmt.Errorf("line exceeds max length (%d bytes)", maxBytes)
+			}
+			dst = append(dst, frag...)
+		}
+		if err == nil {
+			return dst, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return dst, true, nil
+		}
+		return nil, false, err
+	}
+}
+
+func trimIngestLineEnding(line []byte) []byte {
+	n := len(line)
+	if n > 0 && line[n-1] == '\n' {
+		n--
+	}
+	if n > 0 && line[n-1] == '\r' {
+		n--
+	}
+	return line[:n]
+}
+
+// extractIngestJSONExplicitID extracts a top-level "_id" string/scalar value
+// from a valid JSON object line, reporting duplicate top-level "_id" keys.
+func extractIngestJSONExplicitID(line []byte) (id []byte, duplicate bool) {
+	seen := false
+	_ = jsonparser.ObjectEach(line, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+		if string(key) != "_id" {
+			return nil
+		}
+		if seen {
+			duplicate = true
+			return errors.New("duplicate _id")
+		}
+		seen = true
+		switch dataType {
+		case jsonparser.String:
+			if bytes.IndexByte(value, '\\') >= 0 {
+				if unescaped, err := jsonparser.Unescape(value, nil); err == nil {
+					id = unescaped
+					return nil
+				}
+			}
+			id = value
+		case jsonparser.Number, jsonparser.Boolean:
+			id = value
+		}
+		return nil
+	})
+	if duplicate {
+		return nil, true
+	}
+	return id, false
+}
+
+type ingestTSVField struct {
+	data   []byte
+	isNull bool
+}
+
+func splitIngestTSVLineBounded(dst []ingestTSVField, line []byte, maxFields int) []ingestTSVField {
+	start := 0
+	for i := 0; i <= len(line); i++ {
+		if i == len(line) || line[i] == '\t' {
+			raw := line[start:i]
+			if len(raw) == 2 && raw[0] == '\\' && raw[1] == 'N' {
+				dst = append(dst, ingestTSVField{isNull: true})
+			} else {
+				dst = append(dst, ingestTSVField{data: unescapeIngestTSV(raw)})
+			}
+			if maxFields > 0 && len(dst) >= maxFields {
+				return dst
+			}
+			start = i + 1
+		}
+	}
+	return dst
+}
+
+func unescapeIngestTSV(raw []byte) []byte {
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return raw
+	}
+	out := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			out = append(out, raw[i])
+			continue
+		}
+		i++
+		switch raw[i] {
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'v':
+			out = append(out, '\v')
+		case '\\':
+			out = append(out, '\\')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			val := int(raw[i] - '0')
+			for digits := 1; digits < 3 && i+1 < len(raw); digits++ {
+				next := raw[i+1]
+				if next < '0' || next > '7' {
+					break
+				}
+				i++
+				val = (val << 3) | int(next-'0')
+			}
+			out = append(out, byte(val))
+		case 'x':
+			if i+1 < len(raw) {
+				if hi, ok := ingestHexDigitValue(raw[i+1]); ok {
+					i++
+					val := hi
+					if i+1 < len(raw) {
+						if lo, ok := ingestHexDigitValue(raw[i+1]); ok {
+							i++
+							val = (val << 4) | lo
+						}
+					}
+					out = append(out, val)
+					continue
+				}
+			}
+			out = append(out, 'x')
+		default:
+			out = append(out, raw[i])
+		}
+	}
+	return out
+}
+
+func ingestHexDigitValue(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// decodeIngestPGByteaText decodes PostgreSQL bytea text input (hex `\x...` or
+// escape/plain format) after COPY-text TSV unescaping.
+func decodeIngestPGByteaText(data []byte) ([]byte, error) {
+	if len(data) >= 2 && data[0] == '\\' && (data[1] == 'x' || data[1] == 'X') {
+		hexPart := data[2:]
+		if len(hexPart)%2 != 0 {
+			return nil, fmt.Errorf("invalid hexadecimal data: odd number of digits")
+		}
+		out := make([]byte, hex.DecodedLen(len(hexPart)))
+		if _, err := hex.Decode(out, hexPart); err != nil {
+			return nil, fmt.Errorf("invalid hexadecimal data: %w", err)
+		}
+		return out, nil
+	}
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			out = append(out, data[i])
+			continue
+		}
+		if i+1 >= len(data) {
+			return nil, fmt.Errorf("invalid bytea escape sequence at end of input")
+		}
+		if data[i+1] == '\\' {
+			out = append(out, '\\')
+			i++
+			continue
+		}
+		if i+3 < len(data) && isIngestOctal(data[i+1]) && isIngestOctal(data[i+2]) && isIngestOctal(data[i+3]) {
+			v := (data[i+1]-'0')*64 + (data[i+2]-'0')*8 + (data[i+3] - '0')
+			out = append(out, v)
+			i += 3
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out, nil
+}
+
+func isIngestOctal(b byte) bool {
+	return b >= '0' && b <= '7'
+}
+
+// --- RowSchema support ---
+
+type ingestRowSchemaMapping struct {
+	schema         *RowSchema
+	colByName      map[string]int
+	tsvToSchemaIdx []int
+	tsvIDIdx       int
+	pkSchemaIdx    int
+	idSchemaIdx    int
+}
+
+func buildIngestRowSchemaMapping(schema *RowSchema, explicitCols []string) (*ingestRowSchemaMapping, error) {
+	m := &ingestRowSchemaMapping{
+		schema:      schema,
+		colByName:   make(map[string]int, len(schema.Columns)),
+		tsvIDIdx:    -1,
+		pkSchemaIdx: -1,
+		idSchemaIdx: -1,
+	}
+	for i, sc := range schema.Columns {
+		m.colByName[sc.Name] = i
+		if sc.PrimaryKey {
+			m.pkSchemaIdx = i
+		}
+		if sc.Name == "_id" {
+			m.idSchemaIdx = i
+		}
+	}
+	if len(explicitCols) == 0 {
+		m.tsvToSchemaIdx = make([]int, len(schema.Columns))
+		for i := range schema.Columns {
+			m.tsvToSchemaIdx[i] = i
+		}
+		return m, nil
+	}
+	seen := make(map[string]struct{}, len(explicitCols))
+	provided := make([]bool, len(schema.Columns))
+	m.tsvToSchemaIdx = make([]int, len(explicitCols))
+	for ci, name := range explicitCols {
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("collections: duplicate column %q in ingest column list", name)
+		}
+		seen[name] = struct{}{}
+		if si, ok := m.colByName[name]; ok {
+			m.tsvToSchemaIdx[ci] = si
+			provided[si] = true
+		} else if name == "_id" && m.idSchemaIdx < 0 {
+			m.tsvToSchemaIdx[ci] = -1
+			m.tsvIDIdx = ci
+		} else {
+			return nil, fmt.Errorf("collections: unknown column %q in row schema", name)
+		}
+	}
+	for si, sc := range schema.Columns {
+		if !provided[si] && !sc.Nullable {
+			return nil, fmt.Errorf("collections: missing required NOT NULL column %q", sc.Name)
+		}
+	}
+	return m, nil
+}
+
+func (w *ingestWorkerState) deriveRowSchemaID(explicitID []byte, row []RowValue) ([]byte, error) {
+	m := w.rowMapping
+	if m.pkSchemaIdx >= 0 {
+		pkCol := m.schema.Columns[m.pkSchemaIdx]
+		v := row[m.pkSchemaIdx]
+		if v.IsNull {
+			return nil, fmt.Errorf("primary key column %q cannot be NULL", pkCol.Name)
+		}
+		if m.schema.OrderedPrimaryKeyIDs || pkCol.Name != "_id" {
+			return EncodeRowPrimaryKeyID(pkCol, v)
+		}
+		if v.String != "" {
+			return []byte(v.String), nil
+		}
+	}
+	if len(explicitID) > 0 {
+		out := make([]byte, len(explicitID))
+		copy(out, explicitID)
+		return out, nil
+	}
+	if m.idSchemaIdx >= 0 && !row[m.idSchemaIdx].IsNull {
+		v := row[m.idSchemaIdx]
+		if v.String != "" {
+			return []byte(v.String), nil
+		}
+	}
+	return w.nextGeneratedID(), nil
+}
+
+func (w *ingestWorkerState) parseTSVRowSchema(fields []ingestTSVField) ([]byte, []RowValue, error) {
+	m := w.rowMapping
+	if len(fields) != len(m.tsvToSchemaIdx) {
+		return nil, nil, fmt.Errorf("TSV expected %d columns, got %d", len(m.tsvToSchemaIdx), len(fields))
+	}
+	row := make([]RowValue, len(m.schema.Columns))
+	for i := range row {
+		row[i] = RowNull()
+	}
+	var explicitID []byte
+	for ci, f := range fields {
+		si := m.tsvToSchemaIdx[ci]
+		if si < 0 {
+			if ci == m.tsvIDIdx {
+				if f.isNull || len(f.data) == 0 {
+					return nil, nil, errors.New("_id cannot be NULL or empty")
+				}
+				explicitID = f.data
+			}
+			continue
+		}
+		sc := m.schema.Columns[si]
+		if f.isNull {
+			if !sc.Nullable {
+				return nil, nil, fmt.Errorf("column %q is NOT NULL", sc.Name)
+			}
+			row[si] = RowNull()
+			continue
+		}
+		rv, err := decodeIngestTextCell(f.data, sc)
+		if err != nil {
+			return nil, nil, err
+		}
+		row[si] = rv
+	}
+	id, err := w.deriveRowSchemaID(explicitID, row)
+	if err != nil {
+		return nil, nil, err
+	}
+	return id, row, nil
+}
+
+func (w *ingestWorkerState) parseJSONRowSchema(line []byte) ([]byte, []RowValue, error) {
+	m := w.rowMapping
+	row := make([]RowValue, len(m.schema.Columns))
+	for i := range row {
+		row[i] = RowNull()
+	}
+	var (
+		explicitID []byte
+		seenID     bool
+		parseErr   error
+	)
+	_ = jsonparser.ObjectEach(line, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+		keyStr := string(key)
+		if keyStr == "_id" {
+			if seenID {
+				parseErr = errors.New("duplicate top-level _id")
+				return parseErr
+			}
+			seenID = true
+			if dataType == jsonparser.String {
+				if bytes.IndexByte(value, '\\') >= 0 {
+					if u, err := jsonparser.Unescape(value, nil); err == nil {
+						explicitID = u
+					} else {
+						explicitID = value
+					}
+				} else {
+					explicitID = value
+				}
+			} else if dataType == jsonparser.Number || dataType == jsonparser.Boolean {
+				explicitID = value
+			}
+		}
+		si, ok := m.colByName[keyStr]
+		if !ok {
+			if keyStr == "_id" {
+				return nil
+			}
+			parseErr = fmt.Errorf("unknown column %q in row schema", keyStr)
+			return parseErr
+		}
+		sc := m.schema.Columns[si]
+		if dataType == jsonparser.Null {
+			if !sc.Nullable {
+				parseErr = fmt.Errorf("column %q is NOT NULL", sc.Name)
+				return parseErr
+			}
+			row[si] = RowNull()
+			return nil
+		}
+		rv, err := decodeIngestJSONCell(value, dataType, sc)
+		if err != nil {
+			parseErr = err
+			return err
+		}
+		row[si] = rv
+		return nil
+	})
+	if parseErr != nil {
+		return nil, nil, parseErr
+	}
+	for si, sc := range m.schema.Columns {
+		if row[si].IsNull && !sc.Nullable {
+			return nil, nil, fmt.Errorf("missing required NOT NULL column %q", sc.Name)
+		}
+	}
+	id, err := w.deriveRowSchemaID(explicitID, row)
+	if err != nil {
+		return nil, nil, err
+	}
+	return id, row, nil
+}
+
+func decodeIngestTextCell(raw []byte, sc RowColumnDef) (RowValue, error) {
+	switch sc.Type {
+	case RowColInt64:
+		v, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid int64 %q", sc.Name, string(raw))
+		}
+		return RowInt64(v), nil
+	case RowColUint64:
+		v, err := strconv.ParseUint(string(raw), 10, 64)
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid uint64 %q", sc.Name, string(raw))
+		}
+		return RowUint64(v), nil
+	case RowColFloat64:
+		v, err := strconv.ParseFloat(string(raw), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return RowValue{}, fmt.Errorf("column %q invalid float64 %q", sc.Name, string(raw))
+		}
+		return RowFloat64(v), nil
+	case RowColBool:
+		b, ok := parseIngestBool(string(raw))
+		if !ok {
+			return RowValue{}, fmt.Errorf("column %q invalid bool %q", sc.Name, string(raw))
+		}
+		return RowBool(b), nil
+	case RowColString:
+		return RowString(string(raw)), nil
+	case RowColBytes:
+		decoded, err := decodeIngestPGByteaText(raw)
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid bytea: %w", sc.Name, err)
+		}
+		return RowBytes(decoded), nil
+	case RowColJSON:
+		if !json.Valid(raw) {
+			return RowValue{}, fmt.Errorf("column %q invalid JSON %q", sc.Name, string(raw))
+		}
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		return RowJSON(cp), nil
+	case RowColFloat32Vector:
+		return decodeIngestFloat32Vector(raw, sc.Name)
+	default:
+		return RowValue{}, fmt.Errorf("column %q unsupported TSV column type %s", sc.Name, sc.Type)
+	}
+}
+
+func decodeIngestJSONCell(raw []byte, dt jsonparser.ValueType, sc RowColumnDef) (RowValue, error) {
+	switch sc.Type {
+	case RowColInt64:
+		if dt != jsonparser.Number && dt != jsonparser.String {
+			return RowValue{}, fmt.Errorf("column %q expects int64", sc.Name)
+		}
+		v, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid int64 %q", sc.Name, string(raw))
+		}
+		return RowInt64(v), nil
+	case RowColUint64:
+		if dt != jsonparser.Number && dt != jsonparser.String {
+			return RowValue{}, fmt.Errorf("column %q expects uint64", sc.Name)
+		}
+		v, err := strconv.ParseUint(string(raw), 10, 64)
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid uint64 %q", sc.Name, string(raw))
+		}
+		return RowUint64(v), nil
+	case RowColFloat64:
+		if dt != jsonparser.Number && dt != jsonparser.String {
+			return RowValue{}, fmt.Errorf("column %q expects float64", sc.Name)
+		}
+		v, err := strconv.ParseFloat(string(raw), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return RowValue{}, fmt.Errorf("column %q invalid float64 %q", sc.Name, string(raw))
+		}
+		return RowFloat64(v), nil
+	case RowColBool:
+		if dt == jsonparser.Boolean {
+			return RowBool(bytes.Equal(raw, []byte("true"))), nil
+		}
+		if dt == jsonparser.String {
+			if b, ok := parseIngestBool(string(raw)); ok {
+				return RowBool(b), nil
+			}
+		}
+		return RowValue{}, fmt.Errorf("column %q invalid bool %q", sc.Name, string(raw))
+	case RowColString:
+		if dt == jsonparser.String {
+			if bytes.IndexByte(raw, '\\') >= 0 {
+				u, err := jsonparser.Unescape(raw, nil)
+				if err != nil {
+					return RowValue{}, fmt.Errorf("column %q invalid JSON string: %w", sc.Name, err)
+				}
+				return RowString(string(u)), nil
+			}
+			return RowString(string(raw)), nil
+		}
+		return RowString(string(raw)), nil
+	case RowColBytes:
+		if dt != jsonparser.String {
+			return RowValue{}, fmt.Errorf("column %q expects base64 JSON string for bytes", sc.Name)
+		}
+		unescaped := raw
+		if bytes.IndexByte(raw, '\\') >= 0 {
+			var err error
+			unescaped, err = jsonparser.Unescape(raw, nil)
+			if err != nil {
+				return RowValue{}, fmt.Errorf("column %q invalid JSON string: %w", sc.Name, err)
+			}
+		}
+		decoded, err := base64.StdEncoding.DecodeString(string(unescaped))
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid base64 bytes: %w", sc.Name, err)
+		}
+		return RowBytes(decoded), nil
+	case RowColJSON:
+		if dt == jsonparser.String {
+			// jsonparser.ObjectEach supplies raw JSON string contents with escapes
+			// intact (without surrounding quotes). Wrap directly in quotes to
+			// avoid double-escaping sequences like \n or \".
+			quoted := make([]byte, len(raw)+2)
+			quoted[0] = '"'
+			copy(quoted[1:], raw)
+			quoted[len(raw)+1] = '"'
+			if !json.Valid(quoted) {
+				return RowValue{}, fmt.Errorf("column %q invalid JSON string", sc.Name)
+			}
+			return RowJSON(quoted), nil
+		}
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		return RowJSON(cp), nil
+	case RowColFloat32Vector:
+		if dt != jsonparser.Array {
+			return RowValue{}, fmt.Errorf("column %q expects JSON array for float32_vector", sc.Name)
+		}
+		return decodeIngestFloat32Vector(raw, sc.Name)
+	default:
+		return RowValue{}, fmt.Errorf("column %q unsupported JSON column type %s", sc.Name, sc.Type)
+	}
+}
+
+func decodeIngestFloat32Vector(raw []byte, colName string) (RowValue, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' || !json.Valid(trimmed) {
+		return RowValue{}, fmt.Errorf("column %q invalid float32_vector %q (expected JSON array)", colName, string(raw))
+	}
+	var (
+		vec     []float32
+		elemErr error
+		elemIdx int
+	)
+	_, arrErr := jsonparser.ArrayEach(trimmed, func(value []byte, dataType jsonparser.ValueType, _ int, err error) {
+		if elemErr != nil {
+			return
+		}
+		if err != nil {
+			elemErr = fmt.Errorf("column %q invalid float32_vector element %d: %w", colName, elemIdx, err)
+			return
+		}
+		if dataType != jsonparser.Number {
+			elemErr = fmt.Errorf("column %q float32_vector element %d must be a number, got %s", colName, elemIdx, dataType.String())
+			return
+		}
+		f, parseErr := strconv.ParseFloat(string(value), 64)
+		if parseErr != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			elemErr = fmt.Errorf("column %q float32_vector element %d must be finite", colName, elemIdx)
+			return
+		}
+		f32 := float32(f)
+		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
+			elemErr = fmt.Errorf("column %q float32_vector element %d overflows float32", colName, elemIdx)
+			return
+		}
+		vec = append(vec, f32)
+		elemIdx++
+	})
+	if elemErr != nil {
+		return RowValue{}, elemErr
+	}
+	if arrErr != nil {
+		return RowValue{}, fmt.Errorf("column %q invalid float32_vector: %w", colName, arrErr)
+	}
+	if len(vec) == 0 {
+		return RowValue{}, fmt.Errorf("column %q float32_vector cannot be empty", colName)
+	}
+	return RowFloat32Vector(vec), nil
+}
+
+func parseIngestBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "t", "true", "y", "yes", "on", "1":
+		return true, true
+	case "f", "false", "n", "no", "off", "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
