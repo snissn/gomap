@@ -384,7 +384,7 @@ func TestPreparedInsertLateRootPointProfileAdmitsSequential16K(t *testing.T) {
 	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
 	defer func() { _ = d.Close() }()
 	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
-	const rows = preparedInsertMaxRows
+	const rows = 16 << 10
 	ids, documents := make([][]byte, rows), make([][]byte, rows)
 	for i := range ids {
 		ids[i] = []byte(fmt.Sprintf("%08d", i))
