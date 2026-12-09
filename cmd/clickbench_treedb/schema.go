@@ -5,16 +5,128 @@ import (
 	"strings"
 )
 
-func clickbenchCreateTableDDL(engine string) (string, error) {
+func clickbenchCreateTableDDL(engine, hybridColumns string) (string, error) {
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	switch eng {
 	case "", "row":
 		return clickbenchCreateTableSQL, nil
-	case "column", "column_shredded", "hybrid":
+	case "column", "column_shredded":
 		return strings.Replace(clickbenchCreateTableSQL, ") ORDER BY (CounterID, EventDate, UserID)", ") ENGINE = "+eng+" ORDER BY (CounterID, EventDate, UserID)", 1), nil
+	case "hybrid":
+		cols, err := resolveHybridColumns(hybridColumns)
+		if err != nil {
+			return "", err
+		}
+		clause := ") ENGINE = hybrid"
+		if len(cols) > 0 {
+			clause += " WITH (columns = '" + strings.Join(cols, ",") + "')"
+		}
+		clause += " ORDER BY (CounterID, EventDate, UserID)"
+		return strings.Replace(clickbenchCreateTableSQL, ") ORDER BY (CounterID, EventDate, UserID)", clause, 1), nil
 	default:
 		return "", fmt.Errorf("unsupported -engine %q (want row, column, column_shredded, or hybrid)", engine)
 	}
+}
+
+// clickbenchQueryReferencedColumns scans all 43 official ClickBench queries
+// (Q0-Q42) and returns the exact subset of hits table columns referenced by
+// any query, in schema order.
+func clickbenchQueryReferencedColumns() []string {
+	known := make(map[string]struct{}, len(clickbenchColumnNames))
+	for _, name := range clickbenchColumnNames {
+		known[name] = struct{}{}
+	}
+	referenced := make(map[string]struct{}, 32)
+	for _, q := range clickbenchQueries {
+		inQuote := false
+		start := -1
+		for i := 0; i <= len(q); i++ {
+			var ch byte
+			if i < len(q) {
+				ch = q[i]
+			}
+			if inQuote {
+				if ch == '\'' {
+					if i+1 < len(q) && q[i+1] == '\'' {
+						i++
+						continue
+					}
+					inQuote = false
+				}
+				continue
+			}
+			if ch == '\'' {
+				if start >= 0 {
+					tok := q[start:i]
+					if _, ok := known[tok]; ok {
+						referenced[tok] = struct{}{}
+					}
+					start = -1
+				}
+				inQuote = true
+				continue
+			}
+			isIdent := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+			if isIdent {
+				if start < 0 {
+					start = i
+				}
+			} else if start >= 0 {
+				tok := q[start:i]
+				if _, ok := known[tok]; ok {
+					referenced[tok] = struct{}{}
+				}
+				start = -1
+			}
+		}
+	}
+	out := make([]string, 0, len(referenced))
+	for _, name := range clickbenchColumnNames {
+		if _, ok := referenced[name]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// resolveHybridColumns resolves -hybrid-columns into a validated list of
+// canonical ClickBench column names. "auto" (or empty) selects all columns
+// referenced across Q0-Q42; "all" returns nil so ENGINE = hybrid projects all
+// 105 columns without a WITH (columns = ...) filter.
+func resolveHybridColumns(spec string) ([]string, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" || strings.EqualFold(s, "auto") {
+		return clickbenchQueryReferencedColumns(), nil
+	}
+	if strings.EqualFold(s, "all") {
+		return nil, nil
+	}
+	canonical := make(map[string]string, len(clickbenchColumnNames))
+	for _, name := range clickbenchColumnNames {
+		canonical[strings.ToLower(name)] = name
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		col := strings.TrimSpace(p)
+		if col == "" {
+			return nil, fmt.Errorf("invalid -hybrid-columns %q: empty column name", spec)
+		}
+		canon, ok := canonical[strings.ToLower(col)]
+		if !ok {
+			return nil, fmt.Errorf("invalid -hybrid-columns %q: unknown column %q", spec, col)
+		}
+		if _, dup := seen[canon]; dup {
+			return nil, fmt.Errorf("invalid -hybrid-columns %q: duplicate column %q", spec, canon)
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("invalid -hybrid-columns %q: no columns specified", spec)
+	}
+	return out, nil
 }
 
 // clickbenchCreateTableSQL creates the official 105-column ClickBench hits
