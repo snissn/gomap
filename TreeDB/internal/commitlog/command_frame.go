@@ -47,7 +47,7 @@ const (
 	collectionBatchPayloadVersionZstd = uint16(4)
 	collectionBatchS2HeaderSize       = 2 + 4
 	collectionBatchS2MinBytes         = 16 << 10
-	collectionBatchS2MaxDecodedBytes  = defaultMaxSegmentSize
+	collectionBatchS2MaxDecodedBytes  = 128 << 20
 	collectionBatchS2RingMaxCap       = 8 << 20
 	collectionBatchS2PoolMaxCap       = 32 << 20
 

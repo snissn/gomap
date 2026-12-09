@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -553,5 +554,82 @@ func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
 	want := raw + uint64(s2.MaxEncodedLen(int(raw)))
 	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != want {
 		t.Fatalf("eligible workspace=%d want %d", got, want)
+	}
+}
+
+func TestCollectionInsertBatchByIDCompressedAbove64MiB(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 66 MiB batch compression test in -short mode")
+	}
+	// Collection.IngestFiles defaults to TargetBatchBytes=64 MiB; with per-doc
+	// framing headers (~8 bytes/doc), the canonical version-1 raw payload is
+	// ~65-68 MiB and must still compress with Zstd instead of falling back to
+	// uncompressed raw payloads.
+	const docSize = 4096
+	const docCount = (66 << 20) / docSize
+	docBody := bytes.Repeat([]byte(`{"kind":"commit","collection":"app.bsky.feed.post","text":"hello world"}`), docSize/72+1)[:docSize]
+	docs := make([]CollectionDocument, docCount)
+	for i := range docs {
+		docs[i] = CollectionDocument{
+			ID:       []byte(fmt.Sprintf("doc-%08d", i)),
+			Document: docBody,
+		}
+	}
+	encoded, err := EncodeCollectionInsertBatchByIDPayloadCompressed("bluesky", docs)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(encoded[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("payload version=%d want %d (Zstd)", got, collectionBatchPayloadVersionZstd)
+	}
+	if len(encoded) >= (66<<20)/4 {
+		t.Fatalf("expected strong Zstd compression for 66 MiB batch, got %d bytes", len(encoded))
+	}
+	decoded, err := DecodeCollectionInsertBatchByIDPayload(encoded)
+	if err != nil {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload: %v", err)
+	}
+	if decoded.Collection != "bluesky" || len(decoded.Documents) != docCount {
+		t.Fatalf("decoded col=%q docs=%d want bluesky/%d", decoded.Collection, len(decoded.Documents), docCount)
+	}
+
+	// Verify on-disk Command WAL persistence and reopen recovery scan for >64 MiB batches.
+	walPath := filepath.Join(t.TempDir(), "commit-l0-000001.log")
+	w, err := NewWriter(walPath)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.AppendCommand(CommandEnvelope{
+		Version:         CommandFrameVersionV2,
+		LSN:             1,
+		DurabilityClass: CommandDurabilityDurable,
+		Kind:            CommandKindCollectionInsertBatchByID,
+		Scope:           CommandScopeCollection,
+		PayloadFormat:   PayloadFormatCollectionInsertBatchByIDV1,
+		Payload:         encoded,
+	}); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendCommand: %v", err)
+	}
+	if err := w.Sync(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	replayed, err := ScanCommandFrameSegments([]string{walPath}, Options{})
+	if err != nil {
+		t.Fatalf("ScanCommandFrameSegments: %v", err)
+	}
+	if len(replayed) != 1 || replayed[0].LSN != 1 {
+		t.Fatalf("replayed envelopes=%d want 1 with LSN=1", len(replayed))
+	}
+	replayedBatch, err := DecodeCollectionInsertBatchByIDPayload(replayed[0].Payload)
+	if err != nil {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(replayed): %v", err)
+	}
+	if replayedBatch.Collection != "bluesky" || len(replayedBatch.Documents) != docCount {
+		t.Fatalf("replayed col=%q docs=%d want bluesky/%d", replayedBatch.Collection, len(replayedBatch.Documents), docCount)
 	}
 }
