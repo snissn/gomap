@@ -16132,6 +16132,12 @@ func (c *Collection) insertBatchNoIndex(
 						}
 						return overlappedTypedImage
 					}(),
+					preparedRowAsset: func() *preparedColumnRowAssetImage {
+						if execOpts.prebuilt != nil {
+							return execOpts.prebuilt.preparedRowAsset
+						}
+						return nil
+					}(),
 					meta:              c.currentMeta(),
 					catalog:           catalog,
 					baseCommitSeq:     baseCommitSeq,

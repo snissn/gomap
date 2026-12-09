@@ -1471,97 +1471,167 @@ func convertJSONBytes(raw any) ([]byte, error) {
 	return out, nil
 }
 
+type preparedColumnRowAssetImage struct {
+	collection     string
+	namespace      string
+	operation      ColumnPublishOperation
+	schemaHash     uint64
+	payload        []byte
+	identityOffset int
+	summary        columnPhysicalAssetSummary
+}
+
+func encodePreparedColumnRowAssetImage(input columnPhysicalAssetEncodeInput) (*preparedColumnRowAssetImage, error) {
+	for i := range input.Rows {
+		if input.Rows[i].Preserved != nil {
+			return nil, errors.New("collections: prepared column row asset does not support metadata-only rows")
+		}
+	}
+	input.Generation = 1
+	input.PartID = 1
+	input.AppliedCommandLSN = 0
+	payload, identityOffset, summary, err := encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input, columnDeclaredRowsSource(input.Rows))
+	if err != nil {
+		return nil, err
+	}
+	if identityOffset < 0 || identityOffset+24 > len(payload) {
+		return nil, errors.New("collections: prepared column row asset invalid identity offset")
+	}
+	return &preparedColumnRowAssetImage{
+		collection:     input.Collection,
+		namespace:      input.Namespace,
+		operation:      input.Operation,
+		schemaHash:     input.SchemaHash,
+		payload:        payload,
+		identityOffset: identityOffset,
+		summary:        summary,
+	}, nil
+}
+
+func (p *preparedColumnRowAssetImage) matches(collection, namespace string, operation ColumnPublishOperation, schemaHash uint64, rowCount, columnCount int) bool {
+	if p == nil {
+		return false
+	}
+	return p.collection == collection &&
+		p.namespace == namespace &&
+		p.operation == operation &&
+		p.schemaHash == schemaHash &&
+		p.summary.RowCount == rowCount &&
+		p.summary.ColumnCount == columnCount
+}
+
+func (p *preparedColumnRowAssetImage) finalize(generation, partID, appliedCommandLSN uint64) ([]byte, columnPhysicalAssetSummary, error) {
+	if p == nil || len(p.payload) == 0 {
+		return nil, columnPhysicalAssetSummary{}, errors.New("collections: prepared column row asset is empty")
+	}
+	if generation == 0 || partID == 0 {
+		return nil, columnPhysicalAssetSummary{}, errors.New("collections: prepared column row asset missing generation or part_id")
+	}
+	if p.identityOffset < 0 || p.identityOffset+24 > len(p.payload) {
+		return nil, columnPhysicalAssetSummary{}, errors.New("collections: prepared column row asset invalid identity offset")
+	}
+	binary.BigEndian.PutUint64(p.payload[p.identityOffset:p.identityOffset+8], generation)
+	binary.BigEndian.PutUint64(p.payload[p.identityOffset+8:p.identityOffset+16], partID)
+	binary.BigEndian.PutUint64(p.payload[p.identityOffset+16:p.identityOffset+24], appliedCommandLSN)
+	return p.payload, p.summary, nil
+}
+
 func encodeColumnPhysicalAsset(input columnPhysicalAssetEncodeInput) ([]byte, columnPhysicalAssetSummary, error) {
 	return encodeColumnPhysicalAssetFromSource(input, columnDeclaredRowsSource(input.Rows))
 }
 
 func encodeColumnPhysicalAssetFromSource(input columnPhysicalAssetEncodeInput, rows columnDeclaredRowSource) ([]byte, columnPhysicalAssetSummary, error) {
+	payload, _, summary, err := encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input, rows)
+	return payload, summary, err
+}
+
+func encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input columnPhysicalAssetEncodeInput, rows columnDeclaredRowSource) ([]byte, int, columnPhysicalAssetSummary, error) {
 	if input.Collection == "" || input.Namespace == "" || input.Generation == 0 || input.PartID == 0 {
-		return nil, columnPhysicalAssetSummary{}, errors.New("collections: column physical asset missing collection, namespace, generation, or part_id")
+		return nil, 0, columnPhysicalAssetSummary{}, errors.New("collections: column physical asset missing collection, namespace, generation, or part_id")
 	}
 	if rows == nil {
-		return nil, columnPhysicalAssetSummary{}, errors.New("collections: column physical asset missing row source")
+		return nil, 0, columnPhysicalAssetSummary{}, errors.New("collections: column physical asset missing row source")
 	}
 	if !isSupportedColumnPhysicalAssetOperation(input.Operation) {
-		return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: unsupported column physical asset operation %q", input.Operation)
+		return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: unsupported column physical asset operation %q", input.Operation)
 	}
 	rowCount := rows.Len()
 	metadataOnly := false
 	if rowCount < 0 {
-		return nil, columnPhysicalAssetSummary{}, errors.New("collections: column physical asset negative row count")
+		return nil, 0, columnPhysicalAssetSummary{}, errors.New("collections: column physical asset negative row count")
 	}
 	for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 		row, err := rows.Row(rowIdx)
 		if err != nil {
-			return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d]: %w", rowIdx, err)
+			return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d]: %w", rowIdx, err)
 		}
 		if rowIdx == 0 {
 			metadataOnly = row.Preserved != nil
 		}
 		if (row.Preserved != nil) != metadataOnly {
-			return nil, columnPhysicalAssetSummary{}, errors.New("collections: mixed metadata and ordinary physical rows")
+			return nil, 0, columnPhysicalAssetSummary{}, errors.New("collections: mixed metadata and ordinary physical rows")
 		}
 		if metadataOnly {
 			if input.Operation != ColumnPublishOperationUpdate || row.Deleted {
-				return nil, columnPhysicalAssetSummary{}, errors.New("collections: metadata rows require update operation")
+				return nil, 0, columnPhysicalAssetSummary{}, errors.New("collections: metadata rows require update operation")
 			}
 			if err := validateColumnPreservedRow(row.ID, *row.Preserved, input.Generation, input.AppliedCommandLSN); err != nil {
-				return nil, columnPhysicalAssetSummary{}, err
+				return nil, 0, columnPhysicalAssetSummary{}, err
 			}
 		}
 		switch input.Operation {
 		case ColumnPublishOperationInsert, ColumnPublishOperationUpdate:
 			if row.Deleted {
-				return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset %s row[%d] is marked deleted", input.Operation, rowIdx)
+				return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset %s row[%d] is marked deleted", input.Operation, rowIdx)
 			}
 			if len(row.Values) != len(input.Columns) {
-				return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(input.Columns))
+				return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(input.Columns))
 			}
 			for colIdx, value := range row.Values {
 				if metadataOnly && !columnMetadataStoredColumn(input.Columns[colIdx]) {
 					continue
 				}
 				if !value.Present && !value.Null {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] absent value is not null", rowIdx, colIdx)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] absent value is not null", rowIdx, colIdx)
 				}
 				if value.Type != input.Columns[colIdx].ValueType {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] type=%q want %q", rowIdx, colIdx, value.Type, input.Columns[colIdx].ValueType)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] type=%q want %q", rowIdx, colIdx, value.Type, input.Columns[colIdx].ValueType)
 				}
 				if !value.Present && !input.Columns[colIdx].Nullable {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] is absent but column is not nullable", rowIdx, colIdx)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] is absent but column is not nullable", rowIdx, colIdx)
 				}
 				if value.Null && !input.Columns[colIdx].Nullable {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] is null but column is not nullable", rowIdx, colIdx)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d] is null but column is not nullable", rowIdx, colIdx)
 				}
 				if !value.Null && value.Present {
 					if err := validateColumnDeclaredPhysicalValueShape(input.Columns[colIdx], value); err != nil {
-						return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d]: %w", rowIdx, colIdx, err)
+						return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d] column[%d]: %w", rowIdx, colIdx, err)
 					}
 				}
 			}
 		case ColumnPublishOperationDelete:
 			if !row.Deleted {
-				return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset delete row[%d] is not marked deleted", rowIdx)
+				return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset delete row[%d] is not marked deleted", rowIdx)
 			}
 			if len(row.Values) != 0 {
-				return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset delete row[%d] values=%d want 0", rowIdx, len(row.Values))
+				return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset delete row[%d] values=%d want 0", rowIdx, len(row.Values))
 			}
 		default:
-			return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: unsupported column physical asset operation %q", input.Operation)
+			return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: unsupported column physical asset operation %q", input.Operation)
 		}
 	}
 	var b bytes.Buffer
 	denseIDBase, useDenseIDRows, err := columnPhysicalAssetDenseBigEndianUint64RangeBaseFromSource(input, rows)
 	if err != nil {
-		return nil, columnPhysicalAssetSummary{}, err
+		return nil, 0, columnPhysicalAssetSummary{}, err
 	}
 	fixedIDWidth, useFixedIDRows, err := columnPhysicalAssetFixedIDRowEncodingWidthFromSource(input, rows)
 	if err != nil {
-		return nil, columnPhysicalAssetSummary{}, err
+		return nil, 0, columnPhysicalAssetSummary{}, err
 	}
 	version, err := columnPhysicalAssetVersionForColumns(input.Columns)
 	if err != nil {
-		return nil, columnPhysicalAssetSummary{}, err
+		return nil, 0, columnPhysicalAssetSummary{}, err
 	}
 	if metadataOnly {
 		version = columnPhysicalAssetVersionV9
@@ -1575,6 +1645,7 @@ func encodeColumnPhysicalAssetFromSource(input columnPhysicalAssetEncodeInput, r
 	writeManifestUint16(&b, version)
 	writeManifestString(&b, input.Collection)
 	writeManifestString(&b, input.Namespace)
+	identityOffset := b.Len()
 	writeManifestUint64(&b, input.Generation)
 	writeManifestUint64(&b, input.PartID)
 	writeManifestUint64(&b, input.AppliedCommandLSN)
@@ -1600,7 +1671,7 @@ func encodeColumnPhysicalAssetFromSource(input columnPhysicalAssetEncodeInput, r
 		writeManifestString(&b, columnPhysicalAssetRowEncodingDenseIDRange)
 		writeManifestUint64(&b, denseIDBase)
 		payload := b.Bytes()
-		return payload, columnPhysicalAssetSummary{
+		return payload, identityOffset, columnPhysicalAssetSummary{
 			RowCount:     rowCount,
 			ColumnCount:  len(input.Columns),
 			PayloadBytes: int64(len(payload)),
@@ -1612,12 +1683,12 @@ func encodeColumnPhysicalAssetFromSource(input columnPhysicalAssetEncodeInput, r
 		for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 			row, err := rows.Row(rowIdx)
 			if err != nil {
-				return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d]: %w", rowIdx, err)
+				return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d]: %w", rowIdx, err)
 			}
 			_, _ = b.Write(row.ID)
 		}
 		payload := b.Bytes()
-		return payload, columnPhysicalAssetSummary{
+		return payload, identityOffset, columnPhysicalAssetSummary{
 			RowCount:     rowCount,
 			ColumnCount:  len(input.Columns),
 			PayloadBytes: int64(len(payload)),
@@ -1626,7 +1697,7 @@ func encodeColumnPhysicalAssetFromSource(input columnPhysicalAssetEncodeInput, r
 	for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 		row, err := rows.Row(rowIdx)
 		if err != nil {
-			return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d]: %w", rowIdx, err)
+			return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row[%d]: %w", rowIdx, err)
 		}
 		writeManifestBytes(&b, row.ID)
 		writeManifestBool(&b, row.Deleted)
@@ -1681,25 +1752,25 @@ func encodeColumnPhysicalAssetFromSource(input columnPhysicalAssetEncodeInput, r
 				writeManifestUint16(&b, value.BFloat16)
 			case ColumnStoreValueFloat32Vector:
 				if err := writeManifestFloat32SliceWithEncoding(&b, value.Float32Vector, col.FixedWidthEncoding); err != nil {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row value column[%d] float32_vector: %w", colIdx, err)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row value column[%d] float32_vector: %w", colIdx, err)
 				}
 			case ColumnStoreValueUint8Vector, ColumnStoreValueInt8Vector, ColumnStoreValueUint16Vector, ColumnStoreValueInt16Vector, ColumnStoreValueUint32Vector, ColumnStoreValueInt32Vector, ColumnStoreValueUint64Vector, ColumnStoreValueInt64Vector, ColumnStoreValueFloat16Vector, ColumnStoreValueBFloat16Vector, ColumnStoreValueFloat64Vector:
 				writeManifestBytes(&b, value.DenseNumericVector)
 			case ColumnStoreValueUint32List:
 				if err := writeManifestUint32SliceWithEncoding(&b, value.Uint32List, col.FixedWidthEncoding); err != nil {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row value column[%d] uint32_list: %w", colIdx, err)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row value column[%d] uint32_list: %w", colIdx, err)
 				}
 			case ColumnStoreValueAdjacencyList:
 				if err := writeManifestUint32SliceWithEncoding(&b, value.AdjacencyList, col.FixedWidthEncoding); err != nil {
-					return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row value column[%d] adjacency_list: %w", colIdx, err)
+					return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: column physical asset row value column[%d] adjacency_list: %w", colIdx, err)
 				}
 			default:
-				return nil, columnPhysicalAssetSummary{}, fmt.Errorf("collections: unsupported column physical value type %q", value.Type)
+				return nil, 0, columnPhysicalAssetSummary{}, fmt.Errorf("collections: unsupported column physical value type %q", value.Type)
 			}
 		}
 	}
 	payload := b.Bytes()
-	return payload, columnPhysicalAssetSummary{
+	return payload, identityOffset, columnPhysicalAssetSummary{
 		RowCount:     rowCount,
 		ColumnCount:  len(input.Columns),
 		PayloadBytes: int64(len(payload)),

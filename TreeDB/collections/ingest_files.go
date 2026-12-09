@@ -49,7 +49,7 @@ const (
 
 const (
 	defaultIngestFilesBatchSize        = 256_000
-	defaultIngestFilesTargetBatchBytes = 64 << 20 // 64 MiB
+	defaultIngestFilesTargetBatchBytes = 96 << 20 // 96 MiB
 	defaultIngestFilesMaxLineBytes     = 16 << 20 // 16 MiB
 	defaultIngestFilesReadBufBytes     = 256 << 10
 	defaultIngestFilesPreparedMaxOwned = 512 << 20 // 512 MiB
@@ -71,7 +71,7 @@ type IngestFilesOptions struct {
 	Workers int
 	// BatchSize sets target row count per commit batch (default 256_000).
 	BatchSize int
-	// TargetBatchBytes sets soft byte threshold per commit batch (default 64 MiB).
+	// TargetBatchBytes sets soft byte threshold per commit batch (default 96 MiB).
 	TargetBatchBytes int64
 	// MaxLineBytes bounds the maximum line length in bytes (default 16 MiB).
 	MaxLineBytes int
