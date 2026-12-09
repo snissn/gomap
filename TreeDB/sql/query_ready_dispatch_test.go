@@ -1242,17 +1242,19 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 			t.Fatalf("expected QueryReady cache activity with WithMaxScanDocs(1<<40), got hits=%d misses=%d", hits, misses)
 		}
 
-		// Tight cap smaller than collection row count must fall back and fail closed.
+		// Tight cap smaller than collection row count must fall back and fail closed
+		// with ErrScanLimitExceeded on either eager or deferred error paths.
 		dbSmall := tdbsql.OpenDB(fx.mgr, tdbsql.WithMaxScanDocs(2))
 		defer func() { _ = dbSmall.Close() }()
-		if r2, err := dbSmall.QueryContext(ctx, q1); err == nil {
+		r2, err := dbSmall.QueryContext(ctx, q1)
+		if err == nil {
 			for r2.Next() {
 			}
 			err = r2.Err()
 			_ = r2.Close()
-			if err == nil {
-				t.Fatalf("expected scan limit error with WithMaxScanDocs(2), got nil")
-			}
+		}
+		if !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("expected ErrScanLimitExceeded with WithMaxScanDocs(2), got %v", err)
 		}
 	})
 }

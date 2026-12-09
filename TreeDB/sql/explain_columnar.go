@@ -194,7 +194,7 @@ func tryExecColumnarExplain(
 	params []ParamValue,
 	qopts query.QueryOptions,
 ) (driver.Rows, bool, error) {
-	if sel == nil || !sel.Explain || sel.Join != nil || !qrdAllowsMaxScanDocs(col, colHandle, qopts.MaxScanDocs) {
+	if sel == nil || !sel.Explain || sel.Join != nil {
 		return nil, false, nil
 	}
 	if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze && qopts.MaxResultBytes > 0 {
@@ -203,6 +203,9 @@ func tryExecColumnarExplain(
 	aggMode := conn.effectiveAggMetaMode(ctx)
 	plan, schema, ok := matchQueryReadySQLPlan(col, sel, params, aggMode)
 	if !ok {
+		return nil, false, nil
+	}
+	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
 	if err := validateExplainOptions(sel.ExplainOpts); err != nil {
