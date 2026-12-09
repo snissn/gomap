@@ -1384,10 +1384,13 @@ func (j *CommandJournal) TryActiveBytes() (int64, bool) {
 
 // CanShareFixedWriter reads tracked writer health for scheduling. Reserve
 // consumption, cleanup and error promotion belong to actual admission.
+// Production bulk_pressure_stream successors promoted from a persistent fixed
+// container remain eligible for shared captured-prefix group commit.
 func (j *CommandJournal) CanShareFixedWriter() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return !j.closing && !j.closed && j.writer != nil && j.writer.f != nil && j.writer.fixed != nil &&
+	return !j.closing && !j.closed && j.writer != nil && j.writer.f != nil &&
+		(j.writer.fixed != nil || j.writer.containerSelection.bulkStream) &&
 		j.fileSync.err() == nil && j.fixedAheadErr == nil && j.writer.commandBufferError() == nil &&
 		(j.pendingStableSuccessor == nil || !j.pendingStableSuccessor.failStop)
 }
@@ -1404,6 +1407,21 @@ func (j *CommandJournal) HasFixedWriter() (bool, error) {
 		return false, errors.New("commitlog: command journal is closed")
 	}
 	return j.writer.fixed != nil, nil
+}
+
+// HasDurablePrefixWriter reports whether the live journal's active segment is
+// eligible for durable command-WAL prefix completion (a fixed container or a
+// production bulk_pressure_stream successor promoted from one).
+func (j *CommandJournal) HasDurablePrefixWriter() (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.stableRotationFailStopErrorLocked(); err != nil {
+		return false, err
+	}
+	if j.closed || j.writer == nil || j.writer.f == nil {
+		return false, errors.New("commitlog: command journal is closed")
+	}
+	return j.writer.fixed != nil || j.writer.containerSelection.bulkStream, nil
 }
 
 func (j *CommandJournal) WriterBufferStats() WriterBufferStats {

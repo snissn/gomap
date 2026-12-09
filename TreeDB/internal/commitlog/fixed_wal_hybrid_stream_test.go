@@ -121,6 +121,15 @@ func TestProductionHybridFixedToStreamRotationAndReopen(t *testing.T) {
 			if j.writer.fixed != nil || j.writer.containerSelection.reason != "bulk_pressure_stream" {
 				t.Fatalf("post-pressure container=%+v fixed=%v; want bulk_pressure_stream", j.writer.containerSelection, j.writer.fixed != nil)
 			}
+			if !j.CanShareFixedWriter() {
+				t.Fatalf("bulk_pressure_stream lost CanShareFixedWriter eligibility")
+			}
+			if ok, err := j.HasDurablePrefixWriter(); err != nil || !ok {
+				t.Fatalf("HasDurablePrefixWriter=(%v, %v); want (true, nil)", ok, err)
+			}
+			if fixed, err := j.HasFixedWriter(); err != nil || fixed {
+				t.Fatalf("HasFixedWriter=(%v, %v); want (false, nil)", fixed, err)
+			}
 			if err := heldFixed.Sync(); err != nil {
 				t.Fatalf("sync held fixed capture after stream rotation: %v", err)
 			}
