@@ -1624,6 +1624,48 @@ func TestBackgroundIndexVacuumDisabledIntervalStartsNoWorker(t *testing.T) {
 	}
 }
 
+func TestBackgroundIndexVacuumDefersDuringBulkIngest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
+	}
+	d := openBackgroundVacuumTestDB(t, Options{BackgroundIndexVacuumInterval: -1})
+	seedBackgroundVacuumUserPages(t, d, 64)
+	d.bgVac.spanRatioPPM = 1
+	d.bgVac.freelistReclaimablePages = ^uint64(0)
+	d.bgVac.collectionRootPages = ^uint64(0)
+
+	var vacuumCalls atomic.Int32
+	restore := setBackgroundIndexVacuumRunHookForTest(func(*DB, context.Context) (backenddb.VacuumOnlineStats, error) {
+		vacuumCalls.Add(1)
+		return backenddb.VacuumOnlineStats{AttemptID: 1, WorkCompleted: true}, nil
+	})
+	defer restore()
+
+	release := d.backend.BeginBulkIngest()
+	if !d.backend.BulkIngestActive() {
+		t.Fatal("expected BulkIngestActive=true while scope is held")
+	}
+	d.bgVac.runOnce(d)
+	if vacuumCalls.Load() != 0 {
+		t.Fatalf("expected background vacuum skipped during bulk ingest, got %d calls", vacuumCalls.Load())
+	}
+	st := d.bgVac.Stats()
+	if st.BulkIngestSkips != 1 || st.LastOutcome != backgroundIndexVacuumOutcomeBulkIngestSkip {
+		t.Fatalf("got BulkIngestSkips=%d LastOutcome=%q want 1 / %q", st.BulkIngestSkips, st.LastOutcome, backgroundIndexVacuumOutcomeBulkIngestSkip)
+	}
+
+	// Idempotent release restores normal background vacuum behavior.
+	release()
+	release()
+	if d.backend.BulkIngestActive() {
+		t.Fatal("expected BulkIngestActive=false after release")
+	}
+	d.bgVac.runOnce(d)
+	if vacuumCalls.Load() != 1 {
+		t.Fatalf("expected background vacuum to run after bulk ingest release, got %d calls", vacuumCalls.Load())
+	}
+}
+
 func TestBackgroundIndexVacuumErrorOutcomes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum not supported on windows")

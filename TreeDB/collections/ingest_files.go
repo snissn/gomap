@@ -302,6 +302,9 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	if c == nil {
 		return IngestFilesResult{}, errCollectionNil
 	}
+	if c.db != nil {
+		defer c.db.BeginBulkIngest()()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

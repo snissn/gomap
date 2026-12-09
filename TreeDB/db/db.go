@@ -127,6 +127,7 @@ type snapshotView struct {
 type DB struct {
 	privateCOWOwner                   *transactionowner.Owner
 	nativeSemanticActive              atomic.Bool
+	bulkIngestActive                  atomic.Int32
 	legacyCommandProducers            uint64 // commandWALRawBarrierMu
 	semanticUnownedInFlight           uint64 // commandWALRawBarrierMu
 	nativeSemanticBridge              NativeSemanticBridge

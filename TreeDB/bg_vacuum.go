@@ -47,6 +47,7 @@ const (
 	backgroundIndexVacuumOutcomeBacklogSkip                        = "backlog_skip"
 	backgroundIndexVacuumOutcomeForegroundSkip                     = "foreground_skip"
 	backgroundIndexVacuumOutcomeDeferredVectorBuildSkip            = "deferred_vector_build_skip"
+	backgroundIndexVacuumOutcomeBulkIngestSkip                     = "bulk_ingest_skip"
 	backgroundIndexVacuumOutcomeUnchanged                          = "unchanged"
 	backgroundIndexVacuumOutcomeNoDebt                             = "no_debt"
 	backgroundIndexVacuumOutcomeRetry                              = "retry"
@@ -153,6 +154,7 @@ type bgIndexVacuumWorker struct {
 	// not assert that a physical vacuum is required after the epoch ends.
 	deferredVectorBuildDebt    atomic.Bool
 	deferredVectorBuildSkips   atomic.Uint64
+	bulkIngestSkips            atomic.Uint64
 	deferredVectorBuildDebtSet atomic.Uint64
 	deferredVectorBuildExpired atomic.Uint64
 
@@ -801,6 +803,14 @@ func (w *bgIndexVacuumWorker) runOnceContextLocked(ctx context.Context, db *DB, 
 		}
 		return nil
 	}
+	if !force && db.backend.BulkIngestActive() {
+		w.backlogConsecutiveSkips.Store(0)
+		w.foregroundConsecutiveSkips.Store(0)
+		w.bulkIngestSkips.Add(1)
+		w.lastOutcome.Store(backgroundIndexVacuumOutcomeBulkIngestSkip)
+		w.finishRun(now, "")
+		return nil
+	}
 	if !force && w.deferredVectorBuildActive(now, db) {
 		w.backlogConsecutiveSkips.Store(0)
 		w.foregroundConsecutiveSkips.Store(0)
@@ -1126,6 +1136,7 @@ type bgIndexVacuumStats struct {
 	DeferredVectorBuildActive  bool
 	DeferredVectorBuildDebt    bool
 	DeferredVectorBuildSkips   uint64
+	BulkIngestSkips            uint64
 	DeferredVectorBuildDebtSet uint64
 	DeferredVectorBuildExpired uint64
 
@@ -1183,6 +1194,7 @@ func (w *bgIndexVacuumWorker) Stats() bgIndexVacuumStats {
 		ForegroundForcedRuns:         w.foregroundForcedRuns.Load(),
 		DeferredVectorBuildDebt:      w.deferredVectorBuildDebt.Load(),
 		DeferredVectorBuildSkips:     w.deferredVectorBuildSkips.Load(),
+		BulkIngestSkips:              w.bulkIngestSkips.Load(),
 		DeferredVectorBuildDebtSet:   w.deferredVectorBuildDebtSet.Load(),
 		DeferredVectorBuildExpired:   w.deferredVectorBuildExpired.Load(),
 		LastRunUnix:                  w.lastRunUnix.Load(),
@@ -1269,6 +1281,7 @@ func bgIndexVacuumStatsInto(out map[string]string, w *bgIndexVacuumWorker, phase
 	out["treedb.bg_vacuum.deferred_vector_build.active"] = fmt.Sprintf("%t", stats.DeferredVectorBuildActive)
 	out["treedb.bg_vacuum.deferred_vector_build.debt"] = fmt.Sprintf("%t", stats.DeferredVectorBuildDebt)
 	out["treedb.bg_vacuum.deferred_vector_build.skips_total"] = fmt.Sprintf("%d", stats.DeferredVectorBuildSkips)
+	out["treedb.bg_vacuum.bulk_ingest_skips_total"] = fmt.Sprintf("%d", stats.BulkIngestSkips)
 	out["treedb.bg_vacuum.deferred_vector_build.debt_coalesced_total"] = fmt.Sprintf("%d", stats.DeferredVectorBuildDebtSet)
 	out["treedb.bg_vacuum.deferred_vector_build.expired_total"] = fmt.Sprintf("%d", stats.DeferredVectorBuildExpired)
 	out["treedb.bg_vacuum.last_run_unix"] = fmt.Sprintf("%d", stats.LastRunUnix)
