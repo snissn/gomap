@@ -345,6 +345,21 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		}
 	}
 
+	var colTypes map[string]ColumnStoreValueType
+	if schema == nil && meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
+		colTypes = make(map[string]ColumnStoreValueType, len(meta.Options.ColumnStore.Columns)*2)
+		for _, col := range meta.Options.ColumnStore.Columns {
+			if col.Name != "" {
+				colTypes[col.Name] = col.ValueType
+				colTypes[strings.ToLower(col.Name)] = col.ValueType
+			}
+			if col.Path != "" {
+				colTypes[col.Path] = col.ValueType
+				colTypes[strings.ToLower(col.Path)] = col.ValueType
+			}
+		}
+	}
+
 	var runPrefix [8]byte
 	if _, err := rand.Read(runPrefix[:]); err != nil {
 		return IngestFilesResult{}, fmt.Errorf("collections: generate ingest id prefix: %w", err)
@@ -638,6 +653,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				col:                  c,
 				schema:               schema,
 				rowMapping:           rowMapping,
+				tsvColTypes:          colTypes,
 				docFormat:            docFormat,
 				opts:                 normOpts,
 				canPrebuildColumn:    canPrebuildColumn,
@@ -700,6 +716,7 @@ type ingestWorkerState struct {
 	col                  *Collection
 	schema               *RowSchema
 	rowMapping           *ingestRowSchemaMapping
+	tsvColTypes          map[string]ColumnStoreValueType
 	docFormat            DocumentFormat
 	opts                 IngestFilesOptions
 	canPrebuildColumn    bool
@@ -1203,7 +1220,45 @@ func (w *ingestWorkerState) encodeTSVDocument(cols []string, fields []ingestTSVF
 		if f.isNull {
 			buf = append(buf, "null"...)
 		} else {
-			buf = appendIngestJSONStringBytes(buf, f.data)
+			var vt ColumnStoreValueType
+			if len(w.tsvColTypes) > 0 {
+				var ok bool
+				vt, ok = w.tsvColTypes[colName]
+				if !ok {
+					vt = w.tsvColTypes[strings.ToLower(colName)]
+				}
+			}
+			switch vt {
+			case ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64:
+				v, err := strconv.ParseInt(strings.TrimSpace(string(f.data)), 10, 64)
+				if err != nil {
+					return nil, nil, fmt.Errorf("TSV column %q invalid int64 %q: %w", colName, string(f.data), err)
+				}
+				buf = strconv.AppendInt(buf, v, 10)
+			case ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64:
+				v, err := strconv.ParseUint(strings.TrimSpace(string(f.data)), 10, 64)
+				if err != nil {
+					return nil, nil, fmt.Errorf("TSV column %q invalid uint64 %q: %w", colName, string(f.data), err)
+				}
+				buf = strconv.AppendUint(buf, v, 10)
+			case ColumnStoreValueFloat32, ColumnStoreValueDouble:
+				v, err := strconv.ParseFloat(strings.TrimSpace(string(f.data)), 64)
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, nil, fmt.Errorf("TSV column %q invalid float %q", colName, string(f.data))
+				}
+				buf = strconv.AppendFloat(buf, v, 'g', -1, 64)
+			case ColumnStoreValueBool:
+				switch strings.ToLower(strings.TrimSpace(string(f.data))) {
+				case "true", "t", "1", "yes", "y":
+					buf = append(buf, "true"...)
+				case "false", "f", "0", "no", "n":
+					buf = append(buf, "false"...)
+				default:
+					return nil, nil, fmt.Errorf("TSV column %q invalid bool %q", colName, string(f.data))
+				}
+			default:
+				buf = appendIngestJSONStringBytes(buf, f.data)
+			}
 		}
 	}
 	buf = append(buf, '}')

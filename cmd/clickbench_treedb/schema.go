@@ -1,5 +1,22 @@
 package main
 
+import (
+	"fmt"
+	"strings"
+)
+
+func clickbenchCreateTableDDL(engine string) (string, error) {
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	switch eng {
+	case "", "row":
+		return clickbenchCreateTableSQL, nil
+	case "column", "column_shredded", "hybrid":
+		return strings.Replace(clickbenchCreateTableSQL, ") ORDER BY (CounterID, EventDate, UserID)", ") ENGINE = "+eng+" ORDER BY (CounterID, EventDate, UserID)", 1), nil
+	default:
+		return "", fmt.Errorf("unsupported -engine %q (want row, column, column_shredded, or hybrid)", engine)
+	}
+}
+
 // clickbenchCreateTableSQL creates the official 105-column ClickBench hits
 // table with ORDER BY (CounterID, EventDate, UserID) clustering so zone-map
 // and prefix pruning accelerate selective analytical queries (Q36-Q42, Q20).
