@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 
 	"github.com/snissn/gomap/TreeDB/page"
@@ -288,17 +289,150 @@ type reservationInterval struct {
 	count uint64
 }
 
+type tailInterval struct {
+	start     uint64
+	count     uint64
+	candidate CandidateIDV1
+}
+
 type ReservationLedger struct {
-	mu          sync.Mutex
-	owners      map[uint64]CandidateIDV1
-	candidates  map[CandidateIDV1]*reservation
-	burnedTails []reservationInterval
+	mu            sync.Mutex
+	owners        map[uint64]CandidateIDV1
+	candidates    map[CandidateIDV1]*reservation
+	burnedTails   []reservationInterval
+	// activeTails stores all tailReserved candidate intervals in strictly
+	// ascending start order. Intervals are pairwise disjoint and non-empty.
+	activeTails   []tailInterval
+	maxOwnerID    uint64
+	maxOwnerDirty bool
 	// Placement hint only; free bits and atomic claims remain authority.
 	nextReuseChunk uint64
 }
 
 func NewReservationLedger() *ReservationLedger {
 	return &ReservationLedger{owners: map[uint64]CandidateIDV1{}, candidates: map[CandidateIDV1]*reservation{}}
+}
+
+func (l *ReservationLedger) setOwnerLocked(id uint64, candidate CandidateIDV1) {
+	l.owners[id] = candidate
+	if !l.maxOwnerDirty && (len(l.owners) == 1 || id > l.maxOwnerID) {
+		l.maxOwnerID = id
+	}
+}
+
+func (l *ReservationLedger) deleteOwnerLocked(id uint64) {
+	delete(l.owners, id)
+	if len(l.owners) == 0 {
+		l.maxOwnerID = 0
+		l.maxOwnerDirty = false
+	} else if !l.maxOwnerDirty && id == l.maxOwnerID {
+		l.maxOwnerDirty = true
+	}
+}
+
+func (l *ReservationLedger) addActiveTailLocked(start, count uint64, candidate CandidateIDV1) {
+	if count == 0 {
+		return
+	}
+	entry := tailInterval{start: start, count: count, candidate: candidate}
+	n := len(l.activeTails)
+	if n == 0 || start > l.activeTails[n-1].start {
+		l.activeTails = append(l.activeTails, entry)
+		return
+	}
+	idx := sort.Search(n, func(i int) bool { return l.activeTails[i].start >= start })
+	l.activeTails = append(l.activeTails, tailInterval{})
+	copy(l.activeTails[idx+1:], l.activeTails[idx:])
+	l.activeTails[idx] = entry
+}
+
+func (l *ReservationLedger) removeActiveTailLocked(start uint64) {
+	n := len(l.activeTails)
+	if n == 0 {
+		return
+	}
+	if l.activeTails[n-1].start == start {
+		l.activeTails = l.activeTails[:n-1]
+		return
+	}
+	idx := sort.Search(n, func(i int) bool { return l.activeTails[i].start >= start })
+	if idx < n && l.activeTails[idx].start == start {
+		copy(l.activeTails[idx:], l.activeTails[idx+1:])
+		l.activeTails = l.activeTails[:n-1]
+	}
+}
+
+func (l *ReservationLedger) supersedeActiveTailLocked(start uint64, next CandidateIDV1) {
+	n := len(l.activeTails)
+	idx := sort.Search(n, func(i int) bool { return l.activeTails[i].start >= start })
+	if idx < n && l.activeTails[idx].start == start {
+		l.activeTails[idx].candidate = next
+	}
+}
+
+func (l *ReservationLedger) findActiveTailLocked(id uint64) (tailInterval, bool) {
+	n := len(l.activeTails)
+	if n == 0 {
+		return tailInterval{}, false
+	}
+	if id < l.activeTails[0].start {
+		return tailInterval{}, false
+	}
+	last := l.activeTails[n-1]
+	if id >= last.start {
+		if id-last.start < last.count {
+			return last, true
+		}
+		return tailInterval{}, false
+	}
+	// Find first index with start > id; the candidate interval is idx-1.
+	idx := sort.Search(n, func(i int) bool { return l.activeTails[i].start > id })
+	if idx == 0 {
+		return tailInterval{}, false
+	}
+	cand := l.activeTails[idx-1]
+	if id >= cand.start && id-cand.start < cand.count {
+		return cand, true
+	}
+	return tailInterval{}, false
+}
+
+func (l *ReservationLedger) findBurnedTailLocked(id uint64) (reservationInterval, bool) {
+	for _, burned := range l.burnedTails {
+		if id >= burned.start && id-burned.start < burned.count {
+			return burned, true
+		}
+	}
+	return reservationInterval{}, false
+}
+
+func (l *ReservationLedger) highestReservedEndLocked() uint64 {
+	var highest uint64
+	if len(l.owners) > 0 {
+		if l.maxOwnerDirty {
+			var maxID uint64
+			for id := range l.owners {
+				if id > maxID {
+					maxID = id
+				}
+			}
+			l.maxOwnerID = maxID
+			l.maxOwnerDirty = false
+		}
+		if l.maxOwnerID == ^uint64(0) {
+			highest = ^uint64(0)
+		} else {
+			highest = max(highest, l.maxOwnerID+1)
+		}
+	}
+	for _, burned := range l.burnedTails {
+		highest = max(highest, reservationIntervalEndSaturated(burned))
+	}
+	if n := len(l.activeTails); n > 0 {
+		last := l.activeTails[n-1]
+		highest = max(highest, reservationIntervalEndSaturated(reservationInterval{start: last.start, count: last.count}))
+	}
+	return highest
 }
 
 func (l *ReservationLedger) Reserved(id uint64) bool {
@@ -311,15 +445,11 @@ func (l *ReservationLedger) reservedLocked(id uint64) bool {
 	if _, ok := l.owners[id]; ok {
 		return true
 	}
-	for _, burned := range l.burnedTails {
-		if id >= burned.start && id-burned.start < burned.count {
-			return true
-		}
+	if _, ok := l.findBurnedTailLocked(id); ok {
+		return true
 	}
-	for _, candidate := range l.candidates {
-		if candidate.tailReserved && id >= candidate.tailStart && id-candidate.tailStart < candidate.tailCount {
-			return true
-		}
+	if _, ok := l.findActiveTailLocked(id); ok {
+		return true
 	}
 	return false
 }
@@ -328,15 +458,11 @@ func (l *ReservationLedger) reservedByOtherLocked(candidate CandidateIDV1, id ui
 	if owner, ok := l.owners[id]; ok && owner != candidate {
 		return true
 	}
-	for _, burned := range l.burnedTails {
-		if id >= burned.start && id-burned.start < burned.count {
-			return true
-		}
+	if _, ok := l.findBurnedTailLocked(id); ok {
+		return true
 	}
-	for idCandidate, reservation := range l.candidates {
-		if idCandidate != candidate && reservation.tailReserved && id >= reservation.tailStart && id-reservation.tailStart < reservation.tailCount {
-			return true
-		}
+	if tail, ok := l.findActiveTailLocked(id); ok && tail.candidate != candidate {
+		return true
 	}
 	return false
 }
@@ -357,7 +483,7 @@ func (l *ReservationLedger) reserve(candidate CandidateIDV1, ids []uint64) error
 	}
 	r := &reservation{state: CandidatePreVisible, ids: append([]uint64(nil), ids...)}
 	for _, id := range ids {
-		l.owners[id] = candidate
+		l.setOwnerLocked(id, candidate)
 	}
 	l.candidates[candidate] = r
 	return nil
@@ -368,10 +494,41 @@ func (l *ReservationLedger) firstConflictingOwnerLocked(start, count uint64) (ui
 		return 0, false, false
 	}
 	end := start + count
-	for id := start; id < end; id++ {
-		if l.reservedLocked(id) {
+	best := end
+	hasConflict := false
+	for _, burned := range l.burnedTails {
+		if burned.count == 0 {
+			continue
+		}
+		if burned.start < start {
+			if start-burned.start < burned.count {
+				return start, true, true
+			}
+		} else if burned.start < best {
+			best = burned.start
+			hasConflict = true
+		}
+	}
+	if n := len(l.activeTails); n > 0 {
+		idx := sort.Search(n, func(i int) bool { return l.activeTails[i].start > start })
+		if idx > 0 {
+			prev := l.activeTails[idx-1]
+			if start-prev.start < prev.count {
+				return start, true, true
+			}
+		}
+		if idx < n && l.activeTails[idx].start < best {
+			best = l.activeTails[idx].start
+			hasConflict = true
+		}
+	}
+	for id := start; id < best; id++ {
+		if _, ok := l.owners[id]; ok {
 			return id, true, true
 		}
+	}
+	if hasConflict {
+		return best, true, true
 	}
 	return 0, false, true
 }
@@ -452,7 +609,7 @@ func (l *ReservationLedger) reserveTail(candidate CandidateIDV1, minimumStart, s
 	}
 	for _, id := range dataIDs {
 		if owner, exists := l.owners[id]; !exists {
-			l.owners[id] = candidate
+			l.setOwnerLocked(id, candidate)
 			r.ids = append(r.ids, id)
 		} else if owner != candidate || l.reservedByOtherLocked(candidate, id) {
 			return 0, 0, ErrPageReserved
@@ -461,6 +618,7 @@ func (l *ReservationLedger) reserveTail(candidate CandidateIDV1, minimumStart, s
 	r.tailReserved = true
 	r.tailStart = start
 	r.tailCount = count
+	l.addActiveTailLocked(start, count, candidate)
 	for _, extent := range baseExtents {
 		if extent.Kind == ReservationAbandonedAppend {
 			r.abandonedCoverage = append(r.abandonedCoverage, reservationInterval{start: extent.StartPageID, count: uint64(extent.Count)})
@@ -486,13 +644,29 @@ func (l *ReservationLedger) markTailWriteAttempted(candidate CandidateIDV1) erro
 func (l *ReservationLedger) firstUnreservedAtOrAfter(start uint64) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for id := start; ; id++ {
-		if !l.reservedLocked(id) {
-			return id, true
+	for id := start; ; {
+		if _, ok := l.owners[id]; ok {
+			if id == ^uint64(0) {
+				return 0, false
+			}
+			id++
+			continue
 		}
-		if id == ^uint64(0) {
-			return 0, false
+		if tail, ok := l.findActiveTailLocked(id); ok {
+			if tail.count > ^uint64(0)-tail.start {
+				return 0, false
+			}
+			id = tail.start + tail.count
+			continue
 		}
+		if burned, ok := l.findBurnedTailLocked(id); ok {
+			if burned.count > ^uint64(0)-burned.start {
+				return 0, false
+			}
+			id = burned.start + burned.count
+			continue
+		}
+		return id, true
 	}
 }
 
@@ -541,7 +715,10 @@ func (l *ReservationLedger) Supersede(old, next CandidateIDV1) error {
 	l.candidates[next] = r
 	delete(l.candidates, old)
 	for _, id := range r.ids {
-		l.owners[id] = next
+		l.setOwnerLocked(id, next)
+	}
+	if r.tailReserved {
+		l.supersedeActiveTailLocked(r.tailStart, next)
 	}
 	return nil
 }
@@ -560,7 +737,10 @@ func (l *ReservationLedger) release(candidate CandidateIDV1, preVisibleOnly bool
 		return fmt.Errorf("candidate %x attempted metadata writes; use Fail", candidate)
 	}
 	for _, id := range r.ids {
-		delete(l.owners, id)
+		l.deleteOwnerLocked(id)
+	}
+	if r.tailReserved {
+		l.removeActiveTailLocked(r.tailStart)
 	}
 	delete(l.candidates, candidate)
 	return nil
@@ -578,10 +758,13 @@ func (l *ReservationLedger) Fail(c CandidateIDV1) error {
 		return fmt.Errorf("candidate %x is visible", c)
 	}
 	for _, id := range r.ids {
-		delete(l.owners, id)
+		l.deleteOwnerLocked(id)
 	}
-	if r.tailReserved && r.tailWriteAttempted && !r.reusedMetadata {
-		l.burnedTails = append(l.burnedTails, reservationInterval{start: r.tailStart, count: r.tailCount})
+	if r.tailReserved {
+		l.removeActiveTailLocked(r.tailStart)
+		if r.tailWriteAttempted && !r.reusedMetadata {
+			l.burnedTails = append(l.burnedTails, reservationInterval{start: r.tailStart, count: r.tailCount})
+		}
 	}
 	delete(l.candidates, c)
 	return nil
@@ -602,10 +785,13 @@ func (l *ReservationLedger) RollbackPreVisible(c CandidateIDV1) error {
 		return fmt.Errorf("candidate %x is visible", c)
 	}
 	for _, id := range r.ids {
-		delete(l.owners, id)
+		l.deleteOwnerLocked(id)
 	}
-	if r.tailReserved && r.tailWriteAttempted && !r.reusedMetadata {
-		l.burnedTails = append(l.burnedTails, reservationInterval{start: r.tailStart, count: r.tailCount})
+	if r.tailReserved {
+		l.removeActiveTailLocked(r.tailStart)
+		if r.tailWriteAttempted && !r.reusedMetadata {
+			l.burnedTails = append(l.burnedTails, reservationInterval{start: r.tailStart, count: r.tailCount})
+		}
 	}
 	delete(l.candidates, c)
 	return nil
@@ -638,7 +824,10 @@ func (l *ReservationLedger) PublishBatch(candidates []CandidateIDV1) error {
 	for _, candidate := range candidates {
 		r := l.candidates[candidate]
 		for _, id := range r.ids {
-			delete(l.owners, id)
+			l.deleteOwnerLocked(id)
+		}
+		if r.tailReserved {
+			l.removeActiveTailLocked(r.tailStart)
 		}
 		if len(r.abandonedCoverage) != 0 {
 			kept := l.burnedTails[:0]
