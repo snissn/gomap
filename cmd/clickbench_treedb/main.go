@@ -23,6 +23,7 @@ import (
 type runConfig struct {
 	DataPatterns  string
 	DBDir         string
+	Engine        string
 	Profile       string
 	Compression   string
 	Workers       int
@@ -71,6 +72,7 @@ func main() {
 	var cfg runConfig
 	flag.StringVar(&cfg.DataPatterns, "data", "", "Comma-separated paths or globs to ClickBench hits TSV/JSON files (e.g. hits.tsv.gz or hits_*.tsv.gz)")
 	flag.StringVar(&cfg.DBDir, "db-dir", "/tmp/clickbench_treedb", "TreeDB database directory")
+	flag.StringVar(&cfg.Engine, "engine", "row", "Table engine: row, column, column_shredded, or hybrid")
 	flag.StringVar(&cfg.Profile, "profile", "fast", "TreeDB profile: fast or durable")
 	flag.StringVar(&cfg.Compression, "compression", "minlz", "Value-log compression: minlz, zstd, or auto")
 	flag.IntVar(&cfg.Workers, "workers", runtime.GOMAXPROCS(0), "Parallel IngestFiles workers")
@@ -152,6 +154,9 @@ func openClickBenchBackend(cfg runConfig) (*treedb.DB, *collections.CollectionMa
 }
 
 func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
+	if eng := strings.ToLower(strings.TrimSpace(cfg.Engine)); (eng == "column" || eng == "column_shredded" || eng == "hybrid") && strings.EqualFold(strings.TrimSpace(cfg.Profile), "fast") {
+		cfg.Profile = "durable"
+	}
 	rep := benchReport{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		DBDir:       cfg.DBDir,
@@ -171,7 +176,11 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		if strings.TrimSpace(cfg.DataPatterns) == "" {
 			return rep, fmt.Errorf("-data is required unless -skip-load is set")
 		}
-		if _, err := sqlDB.ExecContext(ctx, clickbenchCreateTableSQL); err != nil {
+		ddl, ddlErr := clickbenchCreateTableDDL(cfg.Engine)
+		if ddlErr != nil {
+			return rep, ddlErr
+		}
+		if _, err := sqlDB.ExecContext(ctx, ddl); err != nil {
 			return rep, fmt.Errorf("create hits table: %w", err)
 		}
 		col, err := mgr.OpenCollection("hits")
@@ -202,6 +211,12 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		rep.RowsSkipped = res.RowsSkipped
 		rep.FilesProcessed = res.FilesProcessed
 		rep.LoadSeconds = time.Since(t0).Seconds()
+		if eng := strings.ToLower(strings.TrimSpace(cfg.Engine)); eng == "column" || eng == "column_shredded" || eng == "hybrid" {
+			prep, prepErr := col.PrepareQueryReadyColumnGeneration(ctx, collections.QueryReadyColumnPreparationOptions{})
+			if prepErr == nil && prep != nil {
+				_ = prep.Close()
+			}
+		}
 	}
 
 	totalBytes, walExclBytes, err := dirSizeBytes(cfg.DBDir)

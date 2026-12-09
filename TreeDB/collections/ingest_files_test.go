@@ -969,3 +969,65 @@ func TestIngestFiles_PrebuiltColumnStoreParallelAndReopen(t *testing.T) {
 		t.Fatalf("post-reopen count=%d, want %d", cnt, totalRows+1)
 	}
 }
+
+func TestIngestFiles_TSVTypedColumnStore(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "db")
+	if err := os.MkdirAll(dbDir, 0o755); err != nil {
+		t.Fatalf("mkdir dbDir: %v", err)
+	}
+	enableColumnRetainedPlacementCommandWAL(t, dbDir)
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "tsv_typed_col",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				AssetManager:            &ColumnAssetManagerConfig{Namespace: "tsv_typed_col"},
+				Columns: []ColumnStoreColumn{
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString},
+					{Name: "seq", Path: "seq", ValueType: ColumnStoreValueInt64},
+					{Name: "small", Path: "small", ValueType: ColumnStoreValueInt8},
+					{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble},
+					{Name: "active", Path: "active", ValueType: ColumnStoreValueBool},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tsv_typed_col")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+
+	tsvPath := filepath.Join(dir, "rows.tsv")
+	tsvData := "a\t42\t127\t3.5\ttrue\nb\t-7\t-128\t0.25\t0\nc\tnotanint\t1\t1.0\ttrue\nd\t99\t128\t1.0\ttrue\n"
+	if err := os.WriteFile(tsvPath, []byte(tsvData), 0o644); err != nil {
+		t.Fatalf("write tsv: %v", err)
+	}
+	res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+		Format:     IngestFilesFormatTSV,
+		OnError:    IngestFilesOnErrorIgnore,
+		TSVColumns: []string{"kind", "seq", "small", "score", "active"},
+		Workers:    1,
+		BatchSize:  16,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles TSV typed column store: %v", err)
+	}
+	if res.RowsInserted != 2 || res.RowsSkipped != 2 {
+		t.Fatalf("got %+v, want rows=2 skipped=2", res)
+	}
+}

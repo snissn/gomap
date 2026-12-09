@@ -750,8 +750,9 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_retained_payload_audit_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 29, occurrences: 30},
 	{path: "TreeDB/collections/column_retained_semantic_stream.go", classification: typedStorageLegacyCompatibility, matchingLines: 43, occurrences: 47},
 	{path: "TreeDB/collections/column_retained_semantic_stream_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 19, occurrences: 19},
+	{path: "TreeDB/collections/ingest_files.go", classification: typedStorageLegacyCompatibility, matchingLines: 17, occurrences: 26},
 	{path: "TreeDB/collections/ingest_files_prebuilt.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
-	{path: "TreeDB/collections/ingest_files_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 7},
+	{path: "TreeDB/collections/ingest_files_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 15, occurrences: 17},
 	// Prepared inserts use the existing public schema configuration and
 	// compatibility error vocabulary; they introduce no new storage owner.
 	{path: "TreeDB/collections/prepared_insert.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 14},
