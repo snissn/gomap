@@ -1284,6 +1284,10 @@ func preflightUpdateReturningBudget(
 	// Apply SET/INC/UNSET updates (both top-level and nested JSON/object paths)
 	// to staged rows so post-update values, sizes, and branch choices are
 	// reflected in preflight projection and budget before committing.
+	var genSchema *collections.RowSchema
+	if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+		genSchema = col.Meta().Options.RowSchema
+	}
 	docSlot, hasDoc := pre.colIndex["_doc"]
 	for _, row := range pre.rows {
 		for _, op := range ops {
@@ -1298,7 +1302,12 @@ func preflightUpdateReturningBudget(
 				}
 			}
 		}
-		if hasDoc && docSlot >= 0 && docSlot < len(row) && len(ops) > 0 {
+		if genSchema != nil {
+			if err := recomputeGeneratedColsOnMemRow(ctx, mgr, tableName, genSchema, pre, row); err != nil {
+				return err
+			}
+		}
+		if hasDoc && docSlot >= 0 && docSlot < len(row) && (len(ops) > 0 || genSchema != nil) {
 			origKind := row[docSlot].Kind
 			var updatedDoc query.Value
 			if (origKind == query.KindBytes || origKind == query.KindString) && len(row[docSlot].Bytes) > 0 && row[docSlot].Bytes[0] == '{' {
@@ -1320,6 +1329,20 @@ func preflightUpdateReturningBudget(
 			} else {
 				for _, op := range ops {
 					updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, strings.Split(op.Path, "."), op)
+				}
+				if genSchema != nil {
+					for _, sc := range genSchema.Columns {
+						if sc.GeneratedExpr == "" {
+							continue
+						}
+						if slot, ok := pre.colIndex[sc.Name]; ok && slot >= 0 && slot < len(row) {
+							updatedDoc = applyNestedUpdateOpToQueryValue(updatedDoc, []string{sc.Name}, compiledUpdateOp{
+								Path: sc.Name,
+								Kind: updateOpSet,
+								Val:  row[slot],
+							})
+						}
+					}
 				}
 			}
 			if origKind == query.KindObject {
@@ -1518,6 +1541,8 @@ func execInsertReturning(
 }
 
 func applyUpdateChunkReturningIDs(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	ids [][]byte,
@@ -1526,6 +1551,9 @@ func applyUpdateChunkReturningIDs(
 	var stats UpdateStats
 	switch format {
 	case collections.DocumentFormatTemplateV1:
+		if col != nil && rowSchemaHasGeneratedCols(col.Meta().Options.RowSchema) {
+			return applyUpdateChunkReturningIDsWithGeneratedCols(ctx, mgr, col, format, ids, ops)
+		}
 		var items []collections.TemplateV1PatchBatchItem
 		var matchedIDs [][]byte
 		if hasIncOp(ops) {
@@ -1745,7 +1773,7 @@ func execUpdateReturning(
 			if !found {
 				continue
 			}
-			repl, _, changed, err := patchDocBytesForTx(col, format, cur, nil, false, allOps[i])
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, col, schema, stmt.Table, id, format, cur, nil, false, allOps[i])
 			if err != nil {
 				return nil, stats, err
 			}
@@ -1773,7 +1801,7 @@ func execUpdateReturning(
 			if err := ctx.Err(); err != nil {
 				return nil, stats, err
 			}
-			_, st, err := applyUpdateSingle(col, format, id, rowOpsList[i])
+			_, st, err := applyUpdateSingle(ctx, mgr, col, format, id, rowOpsList[i])
 			stats.add(st)
 			if err != nil {
 				return nil, stats, err
@@ -1797,7 +1825,7 @@ func execUpdateReturning(
 		if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, [][]byte{pointID}, ops, stmt.Returning, params, qOpts); err != nil {
 			return nil, stats, err
 		}
-		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
+		affected, st, err := applyUpdateSingle(ctx, mgr, col, format, pointID, ops)
 		stats.add(st)
 		if err != nil {
 			return nil, stats, err
@@ -1831,7 +1859,7 @@ func execUpdateReturning(
 		if end > len(ids) {
 			end = len(ids)
 		}
-		matched, st, err := applyUpdateChunkReturningIDs(col, format, ids[start:end], ops)
+		matched, st, err := applyUpdateChunkReturningIDs(ctx, mgr, col, format, ids[start:end], ops)
 		stats.add(st)
 		stats.ChunksExecuted++
 		if err != nil {

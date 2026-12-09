@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -867,6 +868,9 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 		cols = append(cols, "_id")
 	}
 	for _, c := range schema.Columns {
+		if c.GeneratedExpr != "" {
+			continue
+		}
 		cols = append(cols, c.Name)
 	}
 	qRows := make([][]query.Value, len(rowValues))
@@ -876,6 +880,9 @@ func buildChildLiteralInsertStmt(parentMeta collections.CollectionMeta, orig *In
 			qr = append(qr, query.BytesValue(ids[ri]))
 		}
 		for ci, c := range schema.Columns {
+			if c.GeneratedExpr != "" {
+				continue
+			}
 			if c.Type == collections.RowColJSON && c.ArrayElementType == "" && !rvRow[ci].IsNull {
 				qr = append(qr, query.StringValue(string(rvRow[ci].Bytes)))
 			} else {
@@ -1010,13 +1017,32 @@ func (c *sqlConn) execPartitionedInsertReturningInTx(
 
 // --- UPDATE Expansion & Cross-Partition Guard ---
 
-func updateTouchesPartitionKey(spec *PartitionSpec, assignments []Assignment) bool {
+func updateTouchesPartitionKey(spec *PartitionSpec, schema *collections.RowSchema, assignments []Assignment) bool {
 	if spec == nil {
 		return false
 	}
-	for _, a := range assignments {
+	var genKeyExprs []Expr
+	if schema != nil {
 		for _, k := range spec.Columns {
-			if a.Column == k {
+			if sc, ok := rowSchemaColumnByName(schema, k); ok && sc.GeneratedExpr != "" {
+				if expr, err := parseGeneratedExprCached(sc.GeneratedExpr); err == nil {
+					genKeyExprs = append(genKeyExprs, expr)
+				}
+			}
+		}
+	}
+	for _, a := range assignments {
+		top := a.Column
+		if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+			top = a.Column[:dot]
+		}
+		for _, k := range spec.Columns {
+			if a.Column == k || top == k {
+				return true
+			}
+		}
+		for _, expr := range genKeyExprs {
+			if exprReferencesColumn("", top, expr) {
 				return true
 			}
 		}
@@ -1055,7 +1081,17 @@ func preflightPartitionedUpdateNoMove(
 	staged map[string]map[string][]byte,
 	txLoadTable extendedTableLoader,
 ) error {
-	if !updateTouchesPartitionKey(partMeta.Spec, stmt.Assignments) {
+	var parentSchema *collections.RowSchema
+	if tx != nil {
+		if pm, pErr := tx.Meta(stmt.Table); pErr == nil {
+			parentSchema = pm.Options.RowSchema
+		}
+	} else if mgr != nil {
+		if pc, pErr := mgr.OpenCollection(stmt.Table); pErr == nil {
+			parentSchema = pc.Meta().Options.RowSchema
+		}
+	}
+	if !updateTouchesPartitionKey(partMeta.Spec, parentSchema, stmt.Assignments) {
 		return nil
 	}
 	budget := newMemBudget(qOpts)
@@ -1159,7 +1195,7 @@ func preflightPartitionedUpdateNoMove(
 					stagedRaw, hasStaged = m[string(id)]
 				}
 			}
-			repl, _, changed, err := patchDocBytesForTx(childCol, format, cur, stagedRaw, hasStaged, ops)
+			repl, _, changed, err := patchDocBytesWithGeneratedCols(ctx, mgr, childCol, childCol.Meta().Options.RowSchema, child.Name, id, format, cur, stagedRaw, hasStaged, ops)
 			if err != nil {
 				return err
 			}

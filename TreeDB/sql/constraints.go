@@ -494,6 +494,12 @@ func rowValuesToQueryTuple(schema *collections.RowSchema, rv []collections.RowVa
 			} else {
 				tuple[i] = query.StringValue(v.String)
 			}
+		case collections.RowColFloat32Vector:
+			elems := make([]query.Value, len(v.Float32Vector))
+			for j, f := range v.Float32Vector {
+				elems[j] = query.Float64Value(float64(f))
+			}
+			tuple[i] = query.ArrayValue(elems)
 		default:
 			tuple[i] = query.NullValue()
 		}
@@ -1097,6 +1103,9 @@ func (c *sqlConn) enforceParentDeleteFKsInTx(
 						}
 					}
 				}
+				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
+					return err
+				}
 				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
@@ -1249,6 +1258,9 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 						}
 					}
 				}
+				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
+					return err
+				}
 				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
 					return err
 				}
@@ -1286,6 +1298,9 @@ func (c *sqlConn) enforceParentUpdateFKsInTx(
 							break
 						}
 					}
+				}
+				if err := recomputeGeneratedColsOnTuple(ctx, c.connector.mgr, ref.childTable, childSchema, m.id, newTuple); err != nil {
+					return err
 				}
 				if err := validateCheckConstraintsOnTuple(ref.childTable, childSchema, newTuple); err != nil {
 					return err

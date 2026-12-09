@@ -554,6 +554,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 			if colDef.AutoIncrement {
 				return nil, fmt.Errorf("treedb/sql: SERIAL/auto-increment constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
+			if colDef.GeneratedExpr != "" {
+				return nil, fmt.Errorf("treedb/sql: GENERATED ALWAYS AS (...) STORED column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+			}
 			if !colDef.Nullable {
 				return nil, fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 			}
@@ -625,7 +628,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 	}); err != nil {
 		return nil, err
 	}
-	if !colDef.Nullable && !colDef.AutoIncrement && nonEmpty {
+	if !colDef.Nullable && !colDef.AutoIncrement && colDef.GeneratedExpr == "" && nonEmpty {
 		return nil, fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
 	}
 
@@ -638,6 +641,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		Nullable:         colDef.Nullable,
 		AutoIncrement:    colDef.AutoIncrement,
 		ArrayElementType: mc.arrayElemType,
+		GeneratedExpr:    colDef.GeneratedExpr,
 	}
 	newSchema := &collections.RowSchema{
 		Columns:              newCols,
@@ -646,6 +650,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		ForeignKeys:          slices.Clone(rowSchema.ForeignKeys),
 	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
+		return nil, err
+	}
+	if err := validateRowSchemaGeneratedCols(stmt.Table, newSchema); err != nil {
 		return nil, err
 	}
 
@@ -658,7 +665,7 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 
 	var domainBackfillRV collections.RowValue
 	hasDomainBackfill := false
-	if nonEmpty && isUserType && colUT.Kind == UserTypeDomain {
+	if nonEmpty && colDef.GeneratedExpr == "" && isUserType && colUT.Kind == UserTypeDomain {
 		rv, dErr := evalDomainDefaultAndValidate(colUT, newCols[len(oldCols)], c.connector.mgr)
 		if dErr != nil {
 			return nil, dErr
@@ -667,9 +674,9 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 		hasDomainBackfill = true
 	}
 
-	// If non-empty and the new column has a computed value (_id, SERIAL, or domain default),
+	// If non-empty and the new column has a computed value (_id, SERIAL, generated, or domain default),
 	// materialize the updated rows into the tx write-set so RYOW sees them immediately.
-	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || (hasDomainBackfill && !domainBackfillRV.IsNull)) {
+	if nonEmpty && (colDef.Name == "_id" || colDef.AutoIncrement || colDef.GeneratedExpr != "" || (hasDomainBackfill && !domainBackfillRV.IsNull)) {
 		col := openCollectionOptionalInTx(c.connector.mgr, c.activeTx, stmt.Table)
 		format := docFormatForTx(col, meta)
 		ids, oldRows, err := extractRowSchemaValuesFromTx(ctx, col, c.activeTx, c.stagedTemplateJSON, stmt.Table, meta)
@@ -684,6 +691,19 @@ func (c *sqlConn) execAlterTableAddColumnInTx(ctx context.Context, stmt *AlterTa
 				rv[len(oldCols)] = collections.RowString(string(ids[rIdx]))
 			} else if colDef.AutoIncrement {
 				rv[len(oldCols)] = collections.RowInt64(int64(rIdx + 1))
+			} else if colDef.GeneratedExpr != "" {
+				gv, gErr := evalGeneratedColForBackfill(stmt.Table, newSchema, len(oldCols), rv)
+				if gErr != nil {
+					return nil, gErr
+				}
+				if isUserType {
+					var vErr error
+					gv, vErr = validateGeneratedColUserType(colUT, newCols[len(oldCols)], gv)
+					if vErr != nil {
+						return nil, vErr
+					}
+				}
+				rv[len(oldCols)] = gv
 			} else {
 				rv[len(oldCols)] = domainBackfillRV
 			}
@@ -872,6 +892,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			if colPlan.def.PrimaryKey || colPlan.def.Name == "_id" {
 				return nil, fmt.Errorf("%w: cannot drop primary key column %q", ErrUnsupportedSQL, colPlan.def.Name)
 			}
+			if err := checkAlterDropColumnGeneratedDeps(stmt.Table, plan, colPlan.def.Name); err != nil {
+				return nil, err
+			}
 			if err := checkColumnNotReferencedByIncomingFKInTx(c.connector.mgr, c.activeTx, stmt.Table, colPlan.def.Name); err != nil {
 				return nil, err
 			}
@@ -886,8 +909,14 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			plan = append(plan[:i], plan[i+1:]...)
 		case AlterActionSetDefault:
+			if colPlan.def.GeneratedExpr != "" {
+				return nil, errGeneratedAlterDefault(colPlan.def.Name)
+			}
 			return nil, fmt.Errorf("%w: ALTER COLUMN SET DEFAULT is not supported (column defaults are not persisted)", ErrUnsupportedSQL)
 		case AlterActionDropDefault:
+			if colPlan.def.GeneratedExpr != "" {
+				return nil, errGeneratedAlterDefault(colPlan.def.Name)
+			}
 		case AlterActionSetNotNull:
 			colPlan.def.Nullable = false
 		case AlterActionDropNotNull:
@@ -896,6 +925,9 @@ func (c *sqlConn) execAlterTableInTx(ctx context.Context, stmt *AlterTableStmt) 
 			}
 			colPlan.def.Nullable = true
 		case AlterActionSetType:
+			if err := checkAlterColumnTypeGeneratedDeps(stmt.Table, plan, colPlan.def.Name); err != nil {
+				return nil, err
+			}
 			if colPlan.def.PrimaryKey || colPlan.def.Name == "_id" {
 				return nil, fmt.Errorf("%w: cannot change the type of primary key column %q", ErrUnsupportedSQL, colPlan.def.Name)
 			}
