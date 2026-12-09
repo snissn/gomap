@@ -302,6 +302,11 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	if c == nil {
 		return IngestFilesResult{}, errCollectionNil
 	}
+	if bulkDB := c.db; bulkDB != nil {
+		defer bulkDB.BeginBulkIngest()()
+	} else if c.nativeJSON != nil && c.nativeJSON.db != nil {
+		defer c.nativeJSON.db.BeginBulkIngest()()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
