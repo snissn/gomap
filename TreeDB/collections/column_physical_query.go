@@ -357,8 +357,8 @@ func validateColumnPhysicalTopKRequest(req ColumnPhysicalQueryRequest) error {
 		if req.TopKOrder != "" {
 			return fmt.Errorf("%w: physical column query top-K order requires a positive limit", ErrColumnQueryPlanUnsupported)
 		}
-		if req.SkipEmptyGroupKey {
-			return fmt.Errorf("%w: physical column query skip-empty group key requires a positive top-K limit", ErrColumnQueryPlanUnsupported)
+		if req.SkipEmptyGroupKey && req.GroupColumn == "" {
+			return fmt.Errorf("%w: physical column query skip-empty group key requires a group column", ErrColumnQueryPlanUnsupported)
 		}
 		return nil
 	}
@@ -709,11 +709,13 @@ func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, e
 	}
 	if r.dictCount != nil {
 		result := r.dictCount.run(r.view, r.req)
+		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
 	}
 	if r.dictDistinct != nil {
 		result := r.dictDistinct.run(r.view, r.req)
+		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
 	}
@@ -733,6 +735,7 @@ func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, e
 	}
 	if r.dictHour != nil {
 		result := r.dictHour.run(r.view, r.req)
+		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
 	}
@@ -1163,6 +1166,9 @@ func (c *Collection) runColumnPhysicalQueryInSnapshotView(view columnPhysicalSca
 		return result, err
 	}
 	if result, ok, err := c.runColumnPhysicalQueryDictionaryCodesInSnapshotView(view, req); ok {
+		if err == nil {
+			finalizeColumnPhysicalQueryResultGroups(req, &result)
+		}
 		return result, err
 	}
 	if result, ok, err := c.runColumnPhysicalQueryInt64ValuesInSnapshotView(view, req); ok {
@@ -1172,6 +1178,9 @@ func (c *Collection) runColumnPhysicalQueryInSnapshotView(view columnPhysicalSca
 		return result, err
 	}
 	if result, ok, err := c.runColumnPhysicalQueryDictionaryHourInSnapshotView(view, req); ok {
+		if err == nil {
+			finalizeColumnPhysicalQueryResultGroups(req, &result)
+		}
 		return result, err
 	}
 	if columnPhysicalQueryHasPredicates(req) {
@@ -2454,6 +2463,14 @@ func finalizeColumnPhysicalQueryResultGroups(req ColumnPhysicalQueryRequest, res
 		result.Diagnostics.TopKLimit = req.TopK
 		result.Diagnostics.TopKOrder = string(req.TopKOrder)
 		result.Diagnostics.TopKCandidates = candidates
+	} else if req.SkipEmptyGroupKey && len(result.Groups) > 0 {
+		out := result.Groups[:0]
+		for _, g := range result.Groups {
+			if g.Key != "" {
+				out = append(out, g)
+			}
+		}
+		result.Groups = out
 	}
 	result.Diagnostics.ResultGroups = len(result.Groups)
 }

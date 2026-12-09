@@ -3168,10 +3168,15 @@ func floorUnixSeconds(micros int64) int64 {
 
 func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyExecutionStats) error {
 	groupsConsidered := 0
+	skipEmpty := r.request.SkipEmptyGroupKey
+	emptyGlobal := r.groupDomain.emptyGlobal
 	switch r.request.Kind {
 	case QueryReadyOperatorGroupCount:
 		for group, count := range r.counts {
 			if count != 0 {
+				if skipEmpty && group == emptyGlobal {
+					continue
+				}
 				r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Count: count})
 			}
 		}
@@ -3179,6 +3184,9 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 		cardinality := r.distinctDomain.len()
 		for group, count := range r.counts {
 			if count == 0 {
+				continue
+			}
+			if skipEmpty && group == emptyGlobal {
 				continue
 			}
 			var distinct int
@@ -3201,6 +3209,9 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 		}
 	case QueryReadyOperatorGroupHourCount:
 		for group := 0; group < r.groupDomain.len(); group++ {
+			if skipEmpty && group == emptyGlobal {
+				continue
+			}
 			key := r.groupDomain.valueAt(group)
 			for hour := 0; hour < 24; hour++ {
 				if count := r.hourCounts[group*24+hour]; count != 0 {
