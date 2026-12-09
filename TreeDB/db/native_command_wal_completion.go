@@ -216,9 +216,9 @@ func (db *DB) nativeJournalFixedWriter() (bool, error) {
 		return false, db.commandWALJournalUnavailableError()
 	}
 	if db.commandJournalPool != nil {
-		return db.commandJournalPool.HasFixedWriter()
+		return db.commandJournalPool.HasDurablePrefixWriter()
 	}
-	return db.commandJournal.HasFixedWriter()
+	return db.commandJournal.HasDurablePrefixWriter()
 }
 
 // checkNativeJournalOwner checks an already active cache owner under teardownMu.

@@ -232,6 +232,9 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64) error {
 		return nil
 	}
 	current := w.fixed
+	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(current, fixedWALPressureRotation, incoming) {
+		return nil
+	}
 	occupiedPhysical := current.physical
 	if buffered := w.ActiveBytes() - current.logical; buffered > 0 {
 		delta := buffered
@@ -417,6 +420,10 @@ func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
 func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedWALAheadReserve, error) {
 	slot := j.fixedAhead
 	if slot == nil {
+		return nil, nil
+	}
+	if plan.bulkStream || plan.capacity <= 0 {
+		j.cancelFixedWALAheadLocked()
 		return nil, nil
 	}
 	if slot.cancelled || slot.claimed || slot.done || slot.reason != j.writer.fixedRotationReason ||

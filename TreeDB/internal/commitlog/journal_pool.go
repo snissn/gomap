@@ -2183,6 +2183,24 @@ func (p *CommandJournalPool) HasFixedWriter() (bool, error) {
 	return true, nil
 }
 
+// HasDurablePrefixWriter reports whether every lane in the pool is eligible
+// for durable command-WAL prefix completion.
+func (p *CommandJournalPool) HasDurablePrefixWriter() (bool, error) {
+	if p == nil || len(p.lanes) == 0 {
+		return false, errors.New("commitlog: command journal pool is closed")
+	}
+	for _, lane := range p.lanes {
+		ok, err := lane.HasDurablePrefixWriter()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // WriterBufferStats aggregates writer buffer statistics across all lanes.
 func (p *CommandJournalPool) WriterBufferStats() WriterBufferStats {
 	if p == nil || len(p.lanes) == 0 {

@@ -945,7 +945,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 		return preInstall, err
 	}
 	var preparedParent *os.File
-	if created && w.fixedBudget > 0 {
+	if created && w.fixedBudget > 0 && !plan.bulkStream {
 		preparedParent, err = rootpublication.OpenStableParent(filepath.Dir(path))
 		if err != nil {
 			return preInstall, errors.Join(err, file.Close())

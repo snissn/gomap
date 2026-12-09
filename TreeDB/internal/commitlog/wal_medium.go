@@ -10,6 +10,7 @@ type walContainerSelection struct {
 	filesystemType uint64
 	memory         bool
 	ext4Stream     bool
+	bulkStream     bool
 }
 
 func walContainerName(fixed bool) string {
@@ -37,6 +38,27 @@ func selectWALContainer(file *os.File, capacity int64, production, preferExt4Str
 	kind, err := walFilesystemType(file)
 	ext4Stream := preferExt4Stream && err == nil && walIsExt4Mount(file, kind)
 	return productionWALContainer(capacity, FixedWALCreationSupported(), kind, err, ext4Stream)
+}
+
+func bulkStreamWALContainer(file *os.File) walContainerSelection {
+	kind, err := walFilesystemType(file)
+	if err == nil && walMemoryFilesystem(kind) {
+		return walContainerSelection{
+			fixed:          false,
+			reason:         "memory_filesystem",
+			filesystemType: kind,
+			memory:         true,
+		}
+	}
+	selected := walContainerSelection{
+		fixed:      false,
+		reason:     "bulk_pressure_stream",
+		bulkStream: true,
+	}
+	if err == nil {
+		selected.filesystemType = kind
+	}
+	return selected
 }
 
 func productionWALContainer(capacity int64, supported bool, kind uint64, probeErr error, ext4Stream bool) walContainerSelection {
