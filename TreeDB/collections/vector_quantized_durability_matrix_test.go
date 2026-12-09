@@ -776,3 +776,124 @@ func TestVectorQuantizedConcurrentMutateSearchCompact6502(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchVectorIndexWithBufferQuantizedConcurrentCacheClose7046(t *testing.T) {
+	const (
+		dims        = 64
+		initialRows = 64
+		topK        = 8
+		efSearch    = 32
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{
+			Name:    "q_scalar_u8",
+			Codec:   QuantizedVectorCodecScalarU8,
+			Version: 1,
+			ScalarU8Calibration: &ScalarU8CalibrationConfig{
+				Mode:     ScalarU8CalibrationModePerGranuleAlpha,
+				Grouping: ScalarU8CalibrationGroupingStorageLayoutGranule,
+				AlphaPolicy: ScalarU8AlphaPolicy{
+					Name: ScalarU8AlphaPolicyMaxAbs,
+				},
+			},
+		},
+	}
+
+	rng := rand.New(rand.NewSource(7046))
+	dir := t.TempDir()
+	db, mgr, col, def := openDurabilityMatrixCollection6502(t, dir, VectorMetricCosine, dims, 2048, qDefs)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	centers := make([][]float32, 4)
+	for c := range centers {
+		centers[c] = makeUnitCenter6502(rng, dims, c*16, c*16+16)
+	}
+	initIDs := make([][]byte, initialRows)
+	initPayloads := make([][]byte, initialRows)
+	for i := 0; i < initialRows; i++ {
+		initIDs[i] = []byte(fmt.Sprintf("doc-%04d", i))
+		vec := makeShiftedClusterVector6502(rng, centers[i%len(centers)], 1.0+rng.Float64(), 0.1)
+		initPayloads[i] = marshalDurabilityDoc6502(t, "init", vec)
+	}
+	if _, err := col.InsertBatch(initIDs, initPayloads); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	queryVec := makeShiftedClusterVector6502(rng, centers[0], 2.0, 0.05)
+
+	var (
+		stopFlag atomic.Bool
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		stopFlag.Store(true)
+	}
+
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(reader int) {
+			defer wg.Done()
+			var buf VectorIndexSearchBuffer
+			for step := 0; !stopFlag.Load() && step < 250; step++ {
+				mode := VectorIndexQueryModeQuantizedOnly
+				rerank := 0
+				if step%2 == 1 {
+					mode = VectorIndexQueryModeQuantizedRerank
+					rerank = 16
+				}
+				resp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+					IndexName:                 def.Name,
+					Query:                     queryVec,
+					TopK:                      topK,
+					EfSearch:                  efSearch,
+					QueryMode:                 mode,
+					QuantizedIndexName:        qDefs[0].Name,
+					QuantizedRerankCandidates: rerank,
+				}, &buf)
+				if err != nil {
+					recordErr(fmt.Errorf("reader %d step %d mode=%s: %w", reader, step, mode, err))
+					return
+				}
+				if len(resp.Results) == 0 || len(resp.Results) > topK {
+					recordErr(fmt.Errorf("reader %d step %d unexpected len=%d", reader, step, len(resp.Results)))
+					return
+				}
+			}
+		}(r)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40 && !stopFlag.Load(); i++ {
+			if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+				recordErr(fmt.Errorf("CloseVectorIndexPreparedSearchCache iter %d: %w", i, err))
+				return
+			}
+		}
+		stopFlag.Store(true)
+	}()
+
+	wg.Wait()
+	if firstErr != nil {
+		t.Fatalf("concurrent quantized search + cache close failed: %v", firstErr)
+	}
+	if err := col.CloseVectorIndexPreparedSearchCache(); err != nil {
+		t.Fatalf("final CloseVectorIndexPreparedSearchCache: %v", err)
+	}
+	if snap := col.collectionVectorIndexPreparedSearchCacheSnapshot(); snap.Entries != 0 || snap.ActiveHandles != 0 {
+		t.Fatalf("cache snapshot after final close=%+v want zero entries and handles", snap)
+	}
+}
