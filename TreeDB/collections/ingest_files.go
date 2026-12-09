@@ -390,13 +390,15 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 	// Start async seal-waiter goroutine so CommitWithSealReceipt() can overlap
 	// subsequent prepared commits with physical sealing while still guaranteeing
-	// every committed batch is sealed before IngestFiles returns.
+	// every accepted commit finishes physical sealing before IngestFiles returns,
+	// even if a later worker error cancels workerCtx.
+	sealCtx := context.WithoutCancel(ctx)
 	var sealWG sync.WaitGroup
 	sealWG.Add(1)
 	go func() {
 		defer sealWG.Done()
 		for receipt := range sealCh {
-			if err := receipt.Wait(workerCtx); err != nil {
+			if err := receipt.Wait(sealCtx); err != nil {
 				recordErr(err)
 			}
 		}
