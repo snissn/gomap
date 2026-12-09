@@ -154,6 +154,9 @@ func openClickBenchBackend(cfg runConfig) (*treedb.DB, *collections.CollectionMa
 }
 
 func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
+	if eng := strings.ToLower(strings.TrimSpace(cfg.Engine)); (eng == "column" || eng == "column_shredded" || eng == "hybrid") && strings.EqualFold(strings.TrimSpace(cfg.Profile), "fast") {
+		cfg.Profile = "durable"
+	}
 	rep := benchReport{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		DBDir:       cfg.DBDir,

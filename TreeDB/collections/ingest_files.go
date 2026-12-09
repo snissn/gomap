@@ -347,15 +347,14 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 	var colTypes map[string]ColumnStoreValueType
 	if schema == nil && meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
-		colTypes = make(map[string]ColumnStoreValueType, len(meta.Options.ColumnStore.Columns)*2)
+		colTypes = make(map[string]ColumnStoreValueType, len(meta.Options.ColumnStore.Columns))
 		for _, col := range meta.Options.ColumnStore.Columns {
-			if col.Name != "" {
-				colTypes[col.Name] = col.ValueType
-				colTypes[strings.ToLower(col.Name)] = col.ValueType
+			srcPath := col.Path
+			if srcPath == "" {
+				srcPath = col.Name
 			}
-			if col.Path != "" {
-				colTypes[col.Path] = col.ValueType
-				colTypes[strings.ToLower(col.Path)] = col.ValueType
+			if srcPath != "" {
+				colTypes[srcPath] = col.ValueType
 			}
 		}
 	}
@@ -1222,11 +1221,7 @@ func (w *ingestWorkerState) encodeTSVDocument(cols []string, fields []ingestTSVF
 		} else {
 			var vt ColumnStoreValueType
 			if len(w.tsvColTypes) > 0 {
-				var ok bool
-				vt, ok = w.tsvColTypes[colName]
-				if !ok {
-					vt = w.tsvColTypes[strings.ToLower(colName)]
-				}
+				vt = w.tsvColTypes[colName]
 			}
 			switch vt {
 			case ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64:
