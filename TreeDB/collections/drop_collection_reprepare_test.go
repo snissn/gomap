@@ -271,3 +271,167 @@ func TestNativeJSONTxn_PrePublicationCommitNativeCOWCapacityWrappedAsMutationNot
 		t.Fatalf("pre-publication ErrCOWCapacity must not be marked ambiguous/accepted, got %v", err)
 	}
 }
+
+func TestNativeDropCollection_TransientCOWCapacityRetriesAndSucceeds(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer func() {
+		if err := owner.Close(); err != nil {
+			t.Errorf("close treedb: %v", err)
+		}
+	}()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() {
+		if err := mgr.Close(); err != nil {
+			t.Errorf("close mgr: %v", err)
+		}
+	}()
+
+	meta := &CollectionMeta{
+		Name:    "app.transient_cow_drop",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	capture, err := backend.CaptureNativeSemanticState()
+	if err != nil {
+		t.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	budget, ok := capture.NativeAllocator().(*memtable.COWBudget)
+	if !ok {
+		_ = capture.Close()
+		t.Fatalf("unexpected native allocator type %T", capture.NativeAllocator())
+	}
+	if err := capture.Close(); err != nil {
+		t.Fatalf("capture.Close: %v", err)
+	}
+
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	if err := blocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes); err != nil {
+		blocker.Close()
+		t.Fatalf("Resize blocker: %v", err)
+	}
+
+	var releaseWG sync.WaitGroup
+	releaseWG.Add(1)
+	go func() {
+		defer releaseWG.Done()
+		time.Sleep(10 * time.Millisecond)
+		blocker.Close()
+	}()
+
+	dropped, err := mgr.DropCollection(meta.Name)
+	releaseWG.Wait()
+	if err != nil {
+		t.Fatalf("DropCollection under transient COW pressure failed: %v", err)
+	}
+	if !dropped {
+		t.Fatalf("DropCollection returned dropped=false, want true")
+	}
+
+	droppedAgain, err := mgr.DropCollection(meta.Name)
+	if err != nil || droppedAgain {
+		t.Fatalf("second DropCollection=(%v, %v), want (false, nil)", droppedAgain, err)
+	}
+}
+
+func TestNativeDropCollection_ExhaustedCOWCapacityWrappedAsMutationNotAccepted(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer func() {
+		if err := owner.Close(); err != nil {
+			t.Errorf("close treedb: %v", err)
+		}
+	}()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() {
+		if err := mgr.Close(); err != nil {
+			t.Errorf("close mgr: %v", err)
+		}
+	}()
+
+	meta := &CollectionMeta{
+		Name:    "app.exhausted_cow_drop",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	capture, err := backend.CaptureNativeSemanticState()
+	if err != nil {
+		t.Fatalf("CaptureNativeSemanticState: %v", err)
+	}
+	budget, ok := capture.NativeAllocator().(*memtable.COWBudget)
+	if !ok {
+		_ = capture.Close()
+		t.Fatalf("unexpected native allocator type %T", capture.NativeAllocator())
+	}
+	if err := capture.Close(); err != nil {
+		t.Fatalf("capture.Close: %v", err)
+	}
+
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	if err := blocker.Resize(budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes); err != nil {
+		blocker.Close()
+		t.Fatalf("Resize blocker: %v", err)
+	}
+
+	dropped, err := mgr.DropCollection(meta.Name)
+	blocker.Close()
+	if dropped {
+		t.Fatalf("DropCollection under exhausted COW budget returned dropped=true")
+	}
+	if err == nil {
+		t.Fatalf("expected ErrCOWCapacity under exhausted COW budget, got nil")
+	}
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		t.Fatalf("expected errors.Is(err, memtable.ErrCOWCapacity), got %v", err)
+	}
+	if !errors.Is(err, ErrMutationNotAccepted) {
+		t.Fatalf("exhausted pre-publication DropCollection ErrCOWCapacity must wrap ErrMutationNotAccepted, got %v", err)
+	}
+	if errors.Is(err, ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(err) {
+		t.Fatalf("exhausted pre-publication DropCollection must not be marked ambiguous/accepted, got %v", err)
+	}
+
+	// Once capacity is restored, the collection must still exist and drop cleanly.
+	dropped, err = mgr.DropCollection(meta.Name)
+	if err != nil || !dropped {
+		t.Fatalf("DropCollection after capacity release=(%v, %v), want (true, nil)", dropped, err)
+	}
+}

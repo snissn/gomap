@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -476,51 +477,89 @@ func (p *nativeJSONDropPlan) close() error {
 	return nil
 }
 
+func isPrePublicationNativeCOWCapacity(err error) bool {
+	return err != nil &&
+		errors.Is(err, memtable.ErrCOWCapacity) &&
+		!errors.Is(err, ErrCommitAmbiguous) &&
+		!backenddb.CommitPublicationAccepted(err)
+}
+
 // DropCollection removes a collection from the native COW catalog state and
 // persists the tombstones through the native publication pipeline.
 func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr error) {
 	if m == nil || m.db == nil {
 		return false, backenddb.ErrClosed
 	}
-	if err := m.db.PrepareNativeProducer(); err != nil {
-		return false, err
-	}
 	if collectionDBSchemaCoordinatorForDB(m.db) == nil {
 		return false, backenddb.ErrClosed
 	}
 
 	const maxAttempts = 8
+	var lastCapacityErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		dropped, retry, err := m.dropCollectionOnce(name)
+		if attempt > 0 && lastCapacityErr != nil {
+			if joinErr := m.db.JoinNativeSemanticCleanup(); joinErr != nil && !errors.Is(joinErr, backenddb.ErrNativeSemanticUnsupported) {
+				return false, errors.Join(lastCapacityErr, joinErr)
+			}
+			time.Sleep(time.Millisecond << min(attempt-1, 4))
+		}
+		if err := m.db.PrepareNativeProducer(); err != nil {
+			if isPrePublicationNativeCOWCapacity(err) {
+				lastCapacityErr = err
+				continue
+			}
+			return false, err
+		}
+		dropped, retry, capacityRetry, err := m.dropCollectionOnce(name)
 		if err == nil {
 			return dropped, nil
+		}
+		if capacityRetry {
+			lastCapacityErr = err
+			continue
 		}
 		if !retry {
 			return dropped, err
 		}
+		lastCapacityErr = nil
+	}
+	if lastCapacityErr != nil {
+		if !errors.Is(lastCapacityErr, ErrMutationNotAccepted) {
+			lastCapacityErr = mutationNotAcceptedError(lastCapacityErr)
+		}
+		return false, lastCapacityErr
 	}
 	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry bool, resultErr error) {
+func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, capacityRetry bool, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
-		return false, false, backenddb.ErrClosed
+		return false, false, false, backenddb.ErrClosed
 	}
 	coord.nativeCreateMu.Lock()
 	defer coord.nativeCreateMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	joinCleanup := func(cleanupErr error) {
+		if cleanupErr == nil {
+			return
+		}
+		retry = false
+		capacityRetry = false
+		resultErr = errors.Join(resultErr, cleanupErr)
+	}
+
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
-		return false, false, err
+		return false, false, isPrePublicationNativeCOWCapacity(err), err
 	}
-	defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
+	defer func() { joinCleanup(capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
-		return false, false, backenddb.ErrNativeSemanticUnsupported
+		return false, false, false, backenddb.ErrNativeSemanticUnsupported
 	}
 	if base == nil {
 		base, err = importNativeJSONCatalog(capture)
@@ -528,21 +567,21 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry bool
 			defer func() {
 				record := base.Release()
 				base = nil
-				resultErr = errors.Join(resultErr, finishPrivateNative(record))
+				joinCleanup(finishPrivateNative(record))
 			}()
 		}
 		if err != nil {
-			return false, false, err
+			return false, false, isPrePublicationNativeCOWCapacity(err), err
 		}
 	}
 	existing, found := base.names.Get(name)
 	if !found || existing == nil {
-		return false, false, nil
+		return false, false, false, nil
 	}
 
 	counter, err := nativeCatalogIdentityRecord(base.nextIncarnation, true)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	rootNames := collectionRootNames(*existing.schema.meta)
 	effects := make([]memtable.COWMutation, 0, 4+2*len(rootNames))
@@ -589,7 +628,7 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry bool
 		bootstrap:       base,
 		opening:         capture,
 	}
-	defer func() { resultErr = errors.Join(resultErr, plan.close()) }()
+	defer func() { joinCleanup(plan.close()) }()
 
 	native := &backenddb.NativePreparedPublication{
 		Basis:         basis,
@@ -603,11 +642,14 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry bool
 		[]byte(name),
 	)
 	if err != nil {
-		return false, false, errors.Join(err, cancelPrivateNativePublication(native))
+		cancelErr := cancelPrivateNativePublication(native)
+		return false, false, cancelErr == nil && isPrePublicationNativeCOWCapacity(err), errors.Join(err, cancelErr)
 	}
 	result, err := m.db.WriteNativePublication(native, intent, false)
+	var cancelErr error
 	if !result.Consumed {
-		err = errors.Join(err, cancelPrivateNativePublication(native))
+		cancelErr = cancelPrivateNativePublication(native)
+		err = errors.Join(err, cancelErr)
 	}
 	if err == nil || result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
 		if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
@@ -616,15 +658,22 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry bool
 	}
 	if err != nil {
 		if result.Assigned || result.LogicalInstalled {
-			return result.LogicalInstalled, false, commitAmbiguousError("native collection drop completion", err)
+			return result.LogicalInstalled, false, false, commitAmbiguousError("native collection drop completion", err)
 		}
-		if !result.Uncertain && !result.WALCompleted && !result.WALStable && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
-			return false, true, err
+		prePublication := cancelErr == nil &&
+			result.AssignedLSN == 0 &&
+			!result.Uncertain && !result.WALCompleted && !result.WALStable &&
+			!backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous)
+		if prePublication && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
+			return false, true, false, err
 		}
-		return false, false, err
+		if prePublication && errors.Is(err, memtable.ErrCOWCapacity) {
+			return false, false, true, err
+		}
+		return false, false, false, err
 	}
 	m.openCache.Delete(name)
-	return true, false, nil
+	return true, false, false, nil
 }
 
 func replayCatalogDropCollectionCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
