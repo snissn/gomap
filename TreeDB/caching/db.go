@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/mvccadmission"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
-	"io"
 	"math"
 	"math/bits"
 	"os"
@@ -9953,6 +9952,7 @@ type DB struct {
 
 	// Config
 	dir                                               string
+	rootDir                                           string
 	valueLogDir                                       string
 	leafLogDir                                        string
 	flushThreshold                                    int64
@@ -13386,10 +13386,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	segments, _ := listNonEmptySplitLogSegments(walDir, valueLogDir, leafLogDir)
 	reserveLeafLogLane := opts.IndexOuterLeavesInValueLog
 	// Cached value-log RIDs remain globally unique across reopen/rewrite cycles.
-	// Scan every non-empty segment: exact-RID command-WAL recovery may append an
-	// older missing RID into a newer segment, so the physical tail is no longer
-	// guaranteed to carry the allocator high-watermark.
-	maxExistingRID, err := maxValueLogRIDFromSegments(segments)
+	// Use the per-segment RID watermark cache when segment (rel_path, size, mtime)
+	// matches the last clean Checkpoint/Close snapshot; scan any uncached or
+	// modified segments (including exact-RID command-WAL recovery appends).
+	maxExistingRID, err := maxValueLogRIDFromSegmentsWithCache(dir, segments)
 	if err != nil {
 		return nil, err
 	}
@@ -13888,6 +13888,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	db := &DB{
 		ownedCloseGuard:                            nil,
 		dir:                                        walDir,
+		rootDir:                                    dir,
 		valueLogDir:                                valueLogDir,
 		leafLogDir:                                 leafLogDir,
 		backend:                                    backend,
@@ -27459,6 +27460,7 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 	db.maybeKickVlogGenerationMaintenanceAfterCheckpoint(automatic)
 	db.scheduleRetainedValueLogPrune()
 	db.trimRetainedArenasAfterFlush(true)
+	db.persistValueLogRIDWatermark()
 	recordCheckpointStageSince(&db.checkpointStagePostMaintenance, postMaintenanceStart)
 
 	return nil
@@ -28170,6 +28172,10 @@ func (db *DB) Close() error {
 	}
 	if removed {
 		db.syncDirBestEffort(db.dir, durabilitycut.ResourceCommandWAL)
+	}
+	db.waitForRetainedValueLogPrune()
+	if len(errs) == 0 {
+		db.persistValueLogRIDWatermark()
 	}
 	if db.journalOwner != nil {
 		if err := db.journalOwner.Close(); err != nil {
@@ -41141,14 +41147,18 @@ func (b *Batch) commandWALMaterializedRIDFitsCurrentValueLogSegment(l *lane, eli
 }
 
 type logSegmentInfo struct {
-	path     string
-	size     int64
-	seq      int
-	lane     int
-	valueLog bool
+	path            string
+	size            int64
+	modTimeUnixNano int64
+	seq             int
+	lane            int
+	valueLog        bool
 }
 
 func listNonEmptyLogSegments(walDir string) (segments []logSegmentInfo, nonEmptyBytes int64) {
+	if walDir == "" {
+		return nil, 0
+	}
 	entries, err := os.ReadDir(walDir)
 	if err != nil {
 		return nil, 0
@@ -41168,7 +41178,14 @@ func listNonEmptyLogSegments(walDir string) (segments []logSegmentInfo, nonEmpty
 			continue
 		}
 		path := filepath.Join(walDir, name)
-		segments = append(segments, logSegmentInfo{path: path, size: info.Size(), seq: seq, lane: lane, valueLog: valueLog})
+		segments = append(segments, logSegmentInfo{
+			path:            path,
+			size:            info.Size(),
+			modTimeUnixNano: info.ModTime().UnixNano(),
+			seq:             seq,
+			lane:            lane,
+			valueLog:        valueLog,
+		})
 		if info.Size() > 0 {
 			nonEmptyBytes += info.Size()
 		}
@@ -41236,42 +41253,7 @@ func listNonEmptySplitLogSegments(walDir, valueLogDir, leafLogDir string) (segme
 }
 
 func maxValueLogRIDFromSegments(segments []logSegmentInfo) (uint64, error) {
-	var maxRID uint64
-	for _, seg := range segments {
-		if !seg.valueLog || seg.size <= 0 || seg.lane < 0 || seg.seq < 0 {
-			continue
-		}
-		fileID, err := valuelog.EncodeFileID(uint32(seg.lane), uint32(seg.seq))
-		if err != nil {
-			return 0, err
-		}
-		reader, err := valuelog.NewReader(seg.path, fileID)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return 0, err
-		}
-		reader.DisableValueDecode()
-		for {
-			rid, _, err := reader.ReadNextMeta()
-			if err == nil {
-				if rid > maxRID {
-					maxRID = rid
-				}
-				continue
-			}
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break
-			}
-			_ = reader.Close()
-			return 0, err
-		}
-		if err := reader.Close(); err != nil {
-			return 0, err
-		}
-	}
-	return maxRID, nil
+	return maxValueLogRIDFromSegmentsWithCache("", segments)
 }
 
 func tailValueLogSegmentsByLane(segments []logSegmentInfo) []logSegmentInfo {
