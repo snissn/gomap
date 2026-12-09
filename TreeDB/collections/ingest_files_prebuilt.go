@@ -27,6 +27,7 @@ type ingestPrebuiltColumnBatch struct {
 	retained           columnRetainedPayloadStorageDocuments
 	typedBatch         *typedColumnAdapterPreparedBatch
 	preparedTypedImage *preparedTypedColumnPartImage
+	preparedRowAsset   *preparedColumnRowAssetImage
 	walPayload         []byte
 	walPayloadLease    *commandWALPayloadBufLease
 	walDurability      backenddb.DurabilityMode
@@ -55,6 +56,7 @@ func (p *ingestPrebuiltColumnBatch) release() {
 	p.retained = columnRetainedPayloadStorageDocuments{}
 	p.typedBatch = nil
 	p.preparedTypedImage = nil
+	p.preparedRowAsset = nil
 	p.walPayload = nil
 	p.meta = CollectionMeta{}
 }
@@ -160,47 +162,63 @@ func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorker
 
 	var typedBatch *typedColumnAdapterPreparedBatch
 	var preparedTypedImage *preparedTypedColumnPartImage
+	var preparedRowAsset *preparedColumnRowAssetImage
 	typedBatchOwned := false
+	retainedOwned := false
 	defer func() {
 		if !typedBatchOwned {
 			typedBatch.release()
 		}
-	}()
-	if columnStoreHasTypedColumnPartOwners(*cfg) && retained.declaredRowsReady && len(retained.declaredRows) == len(entries) {
-		typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
-		if err != nil {
+		if !retainedOwned {
 			if retained.semanticStreamBlocks != nil {
 				resetCollectionRunTable(retained.semanticStreamBlocks)
 			}
 			if len(retained.declaredValueSlabs) > 0 {
 				releaseColumnDeclaredValueSlabs(retained.declaredValueSlabs)
 			}
-			return nil, err
 		}
-		preparedTypedImage, err = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
-		if err != nil {
-			if retained.semanticStreamBlocks != nil {
-				resetCollectionRunTable(retained.semanticStreamBlocks)
+	}()
+	if retained.declaredRowsReady && len(retained.declaredRows) == len(entries) {
+		if columnStoreHasTypedColumnPartOwners(*cfg) {
+			typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
+			if err != nil {
+				return nil, err
 			}
-			if len(retained.declaredValueSlabs) > 0 {
-				releaseColumnDeclaredValueSlabs(retained.declaredValueSlabs)
+			preparedTypedImage, err = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+			if err != nil {
+				return nil, err
 			}
-			return nil, err
+		}
+		if cfg.AssetManager.Namespace != "" {
+			rowAssetConfig := columnStoreRowAssetConfig(*cfg)
+			rowAssetRows, releaseRows, projErr := projectColumnDeclaredRowsForColumnsPooled(cfg.Columns, rowAssetConfig.Columns, retained.declaredRows)
+			if projErr != nil {
+				return nil, projErr
+			}
+			preparedRowAsset, err = encodePreparedColumnRowAssetImage(columnPhysicalAssetEncodeInput{
+				Collection: meta.Name,
+				Namespace:  cfg.AssetManager.Namespace,
+				Operation:  ColumnPublishOperationInsert,
+				SchemaHash: cfg.SchemaHash,
+				Columns:    rowAssetConfig.Columns,
+				Rows:       rowAssetRows,
+			})
+			if releaseRows != nil {
+				releaseRows()
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	walRes := waitWAL()
 	if walRes.err != nil {
-		if retained.semanticStreamBlocks != nil {
-			resetCollectionRunTable(retained.semanticStreamBlocks)
-		}
-		if len(retained.declaredValueSlabs) > 0 {
-			releaseColumnDeclaredValueSlabs(retained.declaredValueSlabs)
-		}
 		return nil, walRes.err
 	}
 
 	typedBatchOwned = true
+	retainedOwned = true
 	return &ingestPrebuiltColumnBatch{
 		meta:               preparedInsertSchemaMeta(meta),
 		ids:                ids,
@@ -209,6 +227,7 @@ func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorker
 		retained:           retained,
 		typedBatch:         typedBatch,
 		preparedTypedImage: preparedTypedImage,
+		preparedRowAsset:   preparedRowAsset,
 		walPayload:         walRes.payload,
 		walPayloadLease:    walRes.lease,
 		walDurability:      walRes.durability,

@@ -47,6 +47,7 @@ type columnWritePublishInput struct {
 	preparedInsert       bool
 	preparedTypedBatch   *typedColumnAdapterPreparedBatch
 	preparedTypedImage   *preparedTypedColumnPartImage
+	preparedRowAsset     *preparedColumnRowAssetImage
 	allowCompactionZSTD  bool
 	metadataOnly         bool
 	candidateAdmission   *typedGraphFoldAssetAdmission
@@ -1953,11 +1954,44 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 	prepareRowAsset := func() (rowAssetPrepareResult, error) {
 		start := time.Now()
 		rowAssetConfig := columnStoreRowAssetConfig(hookInput.ColumnStore)
+		projectRows := func() ([]columnDeclaredRow, func(), error) {
+			return projectColumnDeclaredRowsForColumnsPooled(hookInput.ColumnStore.Columns, rowAssetConfig.Columns, rows)
+		}
+		if rowSource == nil && !input.metadataOnly && input.preparedRowAsset != nil &&
+			input.preparedRowAsset.matches(
+				hookInput.Collection,
+				rowAssetConfig.AssetManager.Namespace,
+				hookInput.Operation,
+				rowAssetConfig.SchemaHash,
+				len(rows),
+				len(rowAssetConfig.Columns),
+			) {
+			encoded, summary, err := input.preparedRowAsset.finalize(generation, rowPartID, hookInput.AppliedCommandLSN)
+			if err != nil {
+				return rowAssetPrepareResult{}, err
+			}
+			var rowAssetRows []columnDeclaredRow
+			var releaseRows func()
+			if len(rowAssetConfig.Columns) > 0 || len(rowAssetConfig.AggregateMetadata) > 0 {
+				rowAssetRows, releaseRows, err = projectRows()
+				if err != nil {
+					return rowAssetPrepareResult{}, err
+				}
+			}
+			return rowAssetPrepareResult{
+				config:      rowAssetConfig,
+				rows:        rowAssetRows,
+				releaseRows: releaseRows,
+				encoded:     encoded,
+				summary:     summary,
+				duration:    time.Since(start),
+			}, nil
+		}
 		rowAssetRows := rows
 		var releaseRows func()
 		var err error
 		if rowSource == nil {
-			rowAssetRows, releaseRows, err = projectColumnDeclaredRowsForColumnsPooled(hookInput.ColumnStore.Columns, rowAssetConfig.Columns, rows)
+			rowAssetRows, releaseRows, err = projectRows()
 			if err != nil {
 				return rowAssetPrepareResult{}, err
 			}

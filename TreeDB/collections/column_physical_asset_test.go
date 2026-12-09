@@ -415,6 +415,176 @@ func TestColumnPhysicalAssetZeroColumnProjectionAliasesIDs3067(t *testing.T) {
 	}
 }
 
+func TestPreparedColumnRowAssetImageFinalizeMatchesEncode(t *testing.T) {
+	cfgZeroCol := testColumnPhysicalRowReaderFixedIDConfigV7(t)
+	typedCols := []ColumnStoreColumn{
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true},
+		{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64},
+		{Name: "flag", Path: "flag", ValueType: ColumnStoreValueBool, Nullable: true},
+	}
+
+	cases := []struct {
+		name       string
+		collection string
+		namespace  string
+		operation  ColumnPublishOperation
+		schemaHash uint64
+		columns    []ColumnStoreColumn
+		rows       []columnDeclaredRow
+	}{
+		{
+			name:       "dense_uint64_v8",
+			collection: "events",
+			namespace:  cfgZeroCol.AssetManager.Namespace,
+			operation:  ColumnPublishOperationInsert,
+			schemaHash: cfgZeroCol.SchemaHash,
+			columns:    nil,
+			rows: []columnDeclaredRow{
+				{ID: columnPhysicalAssetBigEndianUint64ID(100)},
+				{ID: columnPhysicalAssetBigEndianUint64ID(101)},
+				{ID: columnPhysicalAssetBigEndianUint64ID(102)},
+			},
+		},
+		{
+			name:       "fixed_id_v7",
+			collection: "events",
+			namespace:  cfgZeroCol.AssetManager.Namespace,
+			operation:  ColumnPublishOperationInsert,
+			schemaHash: cfgZeroCol.SchemaHash,
+			columns:    nil,
+			rows: []columnDeclaredRow{
+				{ID: []byte("0000000000000001")},
+				{ID: []byte("0000000000000005")},
+				{ID: []byte("0000000000000009")},
+			},
+		},
+		{
+			name:       "variable_id_zero_col",
+			collection: "events_var",
+			namespace:  "ns-var",
+			operation:  ColumnPublishOperationInsert,
+			schemaHash: 0x123456789abcdef0,
+			columns:    nil,
+			rows: []columnDeclaredRow{
+				{ID: []byte("a")},
+				{ID: []byte("bb")},
+				{ID: []byte("ccc")},
+			},
+		},
+		{
+			name:       "ordinary_with_columns",
+			collection: "posts",
+			namespace:  "ns-posts",
+			operation:  ColumnPublishOperationInsert,
+			schemaHash: 0xfedcba9876543210,
+			columns:    typedCols,
+			rows: []columnDeclaredRow{
+				{
+					ID: []byte("doc-1"),
+					Values: []columnDeclaredValue{
+						{Type: ColumnStoreValueString, Present: true, String: "like"},
+						{Type: ColumnStoreValueInt64, Present: true, Int64: 1700000001},
+						{Type: ColumnStoreValueBool, Present: true, Bool: true},
+					},
+				},
+				{
+					ID: []byte("doc-2"),
+					Values: []columnDeclaredValue{
+						{Type: ColumnStoreValueString, Present: true, String: "post"},
+						{Type: ColumnStoreValueInt64, Present: true, Int64: 1700000002},
+						{Type: ColumnStoreValueBool, Present: true, Null: true},
+					},
+				},
+			},
+		},
+	}
+
+	identities := [][3]uint64{
+		{7, 3, 101},
+		{42, 99, 123456789},
+		{1, 1, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseInput := columnPhysicalAssetEncodeInput{
+				Collection: tc.collection,
+				Namespace:  tc.namespace,
+				Operation:  tc.operation,
+				SchemaHash: tc.schemaHash,
+				Columns:    tc.columns,
+				Rows:       tc.rows,
+			}
+			prepared, err := encodePreparedColumnRowAssetImage(baseInput)
+			if err != nil {
+				t.Fatalf("encodePreparedColumnRowAssetImage: %v", err)
+			}
+			if !prepared.matches(tc.collection, tc.namespace, tc.operation, tc.schemaHash, len(tc.rows), len(tc.columns)) {
+				t.Fatalf("prepared.matches returned false for identical metadata")
+			}
+			if prepared.matches(tc.collection+"_other", tc.namespace, tc.operation, tc.schemaHash, len(tc.rows), len(tc.columns)) {
+				t.Fatalf("prepared.matches accepted mismatched collection")
+			}
+			if prepared.matches(tc.collection, tc.namespace+"_other", tc.operation, tc.schemaHash, len(tc.rows), len(tc.columns)) {
+				t.Fatalf("prepared.matches accepted mismatched namespace")
+			}
+			if prepared.matches(tc.collection, tc.namespace, ColumnPublishOperationDelete, tc.schemaHash, len(tc.rows), len(tc.columns)) {
+				t.Fatalf("prepared.matches accepted mismatched operation")
+			}
+			if prepared.matches(tc.collection, tc.namespace, tc.operation, tc.schemaHash+1, len(tc.rows), len(tc.columns)) {
+				t.Fatalf("prepared.matches accepted mismatched schemaHash")
+			}
+			if prepared.matches(tc.collection, tc.namespace, tc.operation, tc.schemaHash, len(tc.rows)+1, len(tc.columns)) {
+				t.Fatalf("prepared.matches accepted mismatched rowCount")
+			}
+			if prepared.matches(tc.collection, tc.namespace, tc.operation, tc.schemaHash, len(tc.rows), len(tc.columns)+1) {
+				t.Fatalf("prepared.matches accepted mismatched columnCount")
+			}
+			if _, _, err := prepared.finalize(0, 1, 0); err == nil {
+				t.Fatalf("finalize accepted generation=0")
+			}
+			if _, _, err := prepared.finalize(1, 0, 0); err == nil {
+				t.Fatalf("finalize accepted partID=0")
+			}
+
+			for _, id := range identities {
+				gotBytes, gotSummary, err := prepared.finalize(id[0], id[1], id[2])
+				if err != nil {
+					t.Fatalf("finalize(%v): %v", id, err)
+				}
+				directInput := baseInput
+				directInput.Generation = id[0]
+				directInput.PartID = id[1]
+				directInput.AppliedCommandLSN = id[2]
+				wantBytes, wantSummary, err := encodeColumnPhysicalAsset(directInput)
+				if err != nil {
+					t.Fatalf("encodeColumnPhysicalAsset(%v): %v", id, err)
+				}
+				if gotSummary != wantSummary {
+					t.Fatalf("identity=%v summary=%+v want %+v", id, gotSummary, wantSummary)
+				}
+				if !bytes.Equal(gotBytes, wantBytes) {
+					t.Fatalf("identity=%v finalized bytes differ from direct encode (got=%d want=%d)", id, len(gotBytes), len(wantBytes))
+				}
+			}
+		})
+	}
+
+	// Metadata-only rows depend on Generation/AppliedCommandLSN validation and
+	// must be rejected by encodePreparedColumnRowAssetImage.
+	if _, err := encodePreparedColumnRowAssetImage(columnPhysicalAssetEncodeInput{
+		Collection: "meta",
+		Namespace:  "ns-meta",
+		Operation:  ColumnPublishOperationUpdate,
+		SchemaHash: 1,
+		Rows: []columnDeclaredRow{
+			{ID: []byte("m1"), Preserved: &columnRowCoordinates{}},
+		},
+	}); err == nil {
+		t.Fatalf("encodePreparedColumnRowAssetImage accepted metadata-only row")
+	}
+}
+
 func TestColumnPhysicalAssetVectorValueTypesRoundTrip(t *testing.T) {
 	cfg := &ColumnStoreConfig{
 		Enabled: true,
