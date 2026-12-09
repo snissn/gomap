@@ -194,7 +194,7 @@ func tryExecColumnarExplain(
 	params []ParamValue,
 	qopts query.QueryOptions,
 ) (driver.Rows, bool, error) {
-	if sel == nil || !sel.Explain || sel.Join != nil || qopts.MaxScanDocs > 0 {
+	if sel == nil || !sel.Explain || sel.Join != nil || !qrdAllowsMaxScanDocs(col, colHandle, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
 	if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze && qopts.MaxResultBytes > 0 {
@@ -228,6 +228,9 @@ func tryExecColumnarExplain(
 			return nil, true, err
 		}
 		if !handled {
+			return nil, false, nil
+		}
+		if qopts.MaxScanDocs > 0 && int64(execRes.res.Diagnostics.RowsScanned) > qopts.MaxScanDocs {
 			return nil, false, nil
 		}
 		rowCount, emitErr := emitQueryReadyResult(ctx, plan, execRes.res, maxMem, func([]query.Value) error { return nil })
