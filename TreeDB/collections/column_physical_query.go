@@ -709,11 +709,13 @@ func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, e
 	}
 	if r.dictCount != nil {
 		result := r.dictCount.run(r.view, r.req)
+		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
 	}
 	if r.dictDistinct != nil {
 		result := r.dictDistinct.run(r.view, r.req)
+		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
 	}
@@ -733,6 +735,7 @@ func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, e
 	}
 	if r.dictHour != nil {
 		result := r.dictHour.run(r.view, r.req)
+		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
 	}
@@ -1163,6 +1166,9 @@ func (c *Collection) runColumnPhysicalQueryInSnapshotView(view columnPhysicalSca
 		return result, err
 	}
 	if result, ok, err := c.runColumnPhysicalQueryDictionaryCodesInSnapshotView(view, req); ok {
+		if err == nil {
+			finalizeColumnPhysicalQueryResultGroups(req, &result)
+		}
 		return result, err
 	}
 	if result, ok, err := c.runColumnPhysicalQueryInt64ValuesInSnapshotView(view, req); ok {
@@ -1172,6 +1178,9 @@ func (c *Collection) runColumnPhysicalQueryInSnapshotView(view columnPhysicalSca
 		return result, err
 	}
 	if result, ok, err := c.runColumnPhysicalQueryDictionaryHourInSnapshotView(view, req); ok {
+		if err == nil {
+			finalizeColumnPhysicalQueryResultGroups(req, &result)
+		}
 		return result, err
 	}
 	if columnPhysicalQueryHasPredicates(req) {

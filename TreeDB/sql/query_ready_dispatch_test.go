@@ -1262,6 +1262,14 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 	// QueryReadyColumnGeneration (and AutoAggregateMetadata) and exclude empty keys.
 	t.Run("SkipEmptyGroupKeyWithoutTopK", func(t *testing.T) {
 		fxMeta := qrdOpenBlueskyFixture(t, true, 1)
+		// Seed a commit/create row with an empty commit.collection so q2 exercises
+		// the group == emptyGlobal skip path when TopK == 0.
+		if _, err := fxMeta.col.InsertBatch(
+			[][]byte{[]byte("empty_event_commit_create")},
+			[][]byte{[]byte(`{"kind":"commit","commit":{"operation":"create","collection":""},"did":"did:plc:empty_ev","time_us":1700000099000000}`)},
+		); err != nil {
+			t.Fatalf("insert empty-event commit row: %v", err)
+		}
 		connector := tdbsql.NewConnector(fxMeta.mgr, tdbsql.WithMaxMemoryBytes(1<<30), tdbsql.WithMaxScanDocs(1<<40))
 		db := stdsql.OpenDB(connector)
 		defer func() { _ = db.Close() }()
