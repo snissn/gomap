@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/atomicfile"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
@@ -88,7 +89,10 @@ func maxValueLogRIDFromSegmentsWithCacheStats(dir string, segments []logSegmentI
 		if err != nil {
 			return 0, scanned, err
 		}
-		if hasCache && seg.modTimeUnixNano != 0 {
+		// System value-log segments (SystemValueLogLaneID) can carry explicit
+		// or system-allocator RIDs independent of caching.DB.nextRID, so never
+		// satisfy them from the watermark cache.
+		if hasCache && seg.modTimeUnixNano != 0 && seg.lane != int(backenddb.SystemValueLogLaneID) {
 			if entry, ok := cache.Segments[fileID]; ok &&
 				entry.MaxRID > 0 &&
 				entry.Size == seg.size &&
@@ -165,6 +169,13 @@ func (db *DB) persistValueLogRIDWatermark() {
 	entries := make(map[uint32]valueLogRIDWatermarkEntry, len(segments))
 	for _, seg := range segments {
 		if !seg.valueLog || seg.size <= 0 || seg.lane < 0 || seg.seq < 0 || seg.modTimeUnixNano == 0 {
+			continue
+		}
+		// Skip system value-log segments: AppendRawSystemValueLog accepts
+		// explicit RIDs (e.g., dictionary IDs) or uses systemVLogNextRID
+		// independently of caching.DB.nextRID. Leaving them uncached forces
+		// Open() to scan these small metadata segments for their exact max RID.
+		if seg.lane == int(backenddb.SystemValueLogLaneID) {
 			continue
 		}
 		fileID, err := valuelog.EncodeFileID(uint32(seg.lane), uint32(seg.seq))

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
 
@@ -395,5 +396,89 @@ func TestValueLogRIDWatermarkCache_ExactRIDRecoveryNeverCollides(t *testing.T) {
 	}
 	if maxRID != 600 {
 		t.Fatalf("exact-RID higher append maxRID=%d want 600", maxRID)
+	}
+}
+
+func TestValueLogRIDWatermarkCache_SystemLaneNeverUnderReported(t *testing.T) {
+	// Not t.Parallel(): asserts global valueLogRIDWatermarkScannedSegments delta.
+	dir := t.TempDir()
+	backend := NewMockBackend()
+	opts := Options{
+		FlushThreshold:           1 << 20,
+		ValueLogPointerThreshold: 1,
+		ForceValueLogPointers:    true,
+		JournalLanes:             1,
+	}
+
+	db, err := Open(dir, backend, opts)
+	if err != nil {
+		t.Fatalf("Open(1): %v", err)
+	}
+	val := bytes.Repeat([]byte("v"), 512)
+	for i := 0; i < 4; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("k-%02d", i)), val); err != nil {
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Simulate an AppendRawSystemValueLog write on SystemValueLogLaneID (lane 254)
+	// with an explicit high RID (e.g. checksum-derived dictionary ID) far above
+	// caching.DB.nextRID.
+	const highSystemRID uint64 = 1<<40 + 42
+	sysSegPath := writeRIDValueLogSegment(t, filepath.Join(dir, "value_vlog"), int(backenddb.SystemValueLogLaneID), 1, highSystemRID)
+	sysFileID, err := valuelog.EncodeFileID(backenddb.SystemValueLogLaneID, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Watermark file must NOT cache the system-lane segment.
+	wf, ok := loadValueLogRIDWatermark(dir)
+	if !ok {
+		t.Fatalf("expected valid watermark file after Close")
+	}
+	if _, cached := wf.Segments[sysFileID]; cached {
+		t.Fatalf("system-lane segment (fileID=%d) must not be cached in watermark", sysFileID)
+	}
+
+	// Clean reopen must scan ONLY the system-lane segment (not user segments)
+	// and observe highSystemRID.
+	scannedBefore := valueLogRIDWatermarkScannedSegments.Load()
+	db2, err := Open(dir, backend, opts)
+	if err != nil {
+		t.Fatalf("Open(2): %v", err)
+	}
+	defer func() {
+		if err := db2.Close(); err != nil {
+			t.Fatalf("Close(2): %v", err)
+		}
+	}()
+	scannedDelta := valueLogRIDWatermarkScannedSegments.Load() - scannedBefore
+	if scannedDelta != 1 {
+		t.Fatalf("reopen scanned %d segments, want 1 (only system-lane segment)", scannedDelta)
+	}
+	if got := db2.nextRID.Load(); got < highSystemRID {
+		t.Fatalf("reopened nextRID=%d < highSystemRID=%d", got, highSystemRID)
+	}
+
+	// Even if a stale/external watermark file explicitly includes the system-lane
+	// segment with a lower max_rid, Open() must ignore the cached entry and scan it.
+	sysSeg := makeLogSegmentInfo(t, sysSegPath, int(backenddb.SystemValueLogLaneID), 1)
+	writeTestWatermarkFile(t, dir, 10, []logSegmentInfo{sysSeg})
+	gotMax, scanned, err := maxValueLogRIDFromSegmentsWithCacheStats(dir, []logSegmentInfo{sysSeg})
+	if err != nil {
+		t.Fatalf("maxValueLogRIDFromSegmentsWithCacheStats: %v", err)
+	}
+	if scanned != 1 {
+		t.Fatalf("explicitly cached system-lane segment scanned=%d want 1", scanned)
+	}
+	if gotMax != highSystemRID {
+		t.Fatalf("explicitly cached system-lane segment maxRID=%d want %d", gotMax, highSystemRID)
 	}
 }
