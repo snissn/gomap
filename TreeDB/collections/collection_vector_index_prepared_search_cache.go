@@ -188,6 +188,20 @@ func (c *Collection) WarmVectorIndexPreparedSearch(opts VectorIndexSearchOptions
 }
 
 func (c *Collection) acquireCollectionVectorIndexPreparedSearch(opts VectorIndexSearchOptions) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
+	return c.acquireCollectionVectorIndexPreparedSearchWithPin(opts, false)
+}
+
+// acquireCollectionVectorIndexPreparedSearchPinned acquires the prepared search
+// entry while holding prepared.mu.RLock() so a concurrent cache replacement or
+// CloseVectorIndexPreparedSearchCache cannot close the returned state before
+// the caller enters SearchWithBuffer/SearchQuantizedWithBuffer. On a nil error,
+// the caller owns prepared.mu.RLock() and must release it (for example via
+// searchWithBufferLocked or searchQuantizedWithBufferLocked).
+func (c *Collection) acquireCollectionVectorIndexPreparedSearchPinned(opts VectorIndexSearchOptions) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
+	return c.acquireCollectionVectorIndexPreparedSearchWithPin(opts, true)
+}
+
+func (c *Collection) acquireCollectionVectorIndexPreparedSearchWithPin(opts VectorIndexSearchOptions, pin bool) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
 	var response VectorIndexSearchResponse
 	var acquireStats collectionVectorIndexPreparedSearchAcquireStats
 	if err := ValidateIndexName(opts.IndexName); err != nil {
@@ -201,12 +215,16 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearch(opts VectorIndex
 		return nil, response, acquireStats, err
 	}
 	slot := collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, queryMode)
-	return c.acquireCollectionVectorIndexPreparedSearchSlot(opts, slot, nil)
+	return c.acquireCollectionVectorIndexPreparedSearchSlotWithPin(opts, slot, nil, pin)
 }
 
 // The internal captured-base builder acquires its storage barrier only after
 // winning this singleflight. Callers must not hold that barrier while waiting.
 func (c *Collection) acquireCollectionVectorIndexPreparedSearchSlot(opts VectorIndexSearchOptions, slot collectionVectorIndexPreparedSearchCacheSlot, build func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error)) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
+	return c.acquireCollectionVectorIndexPreparedSearchSlotWithPin(opts, slot, build, false)
+}
+
+func (c *Collection) acquireCollectionVectorIndexPreparedSearchSlotWithPin(opts VectorIndexSearchOptions, slot collectionVectorIndexPreparedSearchCacheSlot, build func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error), pin bool) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
 	var response VectorIndexSearchResponse
 	var acquireStats collectionVectorIndexPreparedSearchAcquireStats
 	if c == nil {
@@ -223,10 +241,14 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchSlot(opts VectorI
 		return nil, response, acquireStats, backenddb.ErrClosed
 	}
 
-	return c.acquireCollectionVectorIndexPreparedSearchAtIdentity(opts, slot, build, c.db, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{})
+	return c.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts, slot, build, c.db, commitSeq, systemRoot, nativeColumnGraphPreparedIdentity{}, pin)
 }
 
 func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts VectorIndexSearchOptions, slot collectionVectorIndexPreparedSearchCacheSlot, build func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error), database *backenddb.DB, commitSeq, systemRoot uint64, identity nativeColumnGraphPreparedIdentity) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
+	return c.acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts, slot, build, database, commitSeq, systemRoot, identity, false)
+}
+
+func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentityWithPin(opts VectorIndexSearchOptions, slot collectionVectorIndexPreparedSearchCacheSlot, build func() (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, error), database *backenddb.DB, commitSeq, systemRoot uint64, identity nativeColumnGraphPreparedIdentity, pin bool) (*collectionVectorIndexPreparedSearch, VectorIndexSearchResponse, collectionVectorIndexPreparedSearchAcquireStats, error) {
 	var response VectorIndexSearchResponse
 	var acquireStats collectionVectorIndexPreparedSearchAcquireStats
 	if database == nil || database.IsClosing() || (c.manager != nil && c.manager.isClosing()) {
@@ -243,12 +265,25 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 		c.vectorBufferedSearchMu.RLock()
 		if entry := c.vectorBufferedSearch[slot]; entry != nil && !entry.building && entry.err == nil && entry.nativeIdentity == identity && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
 			prepared := entry.prepared
+			if pin && prepared != nil {
+				prepared.mu.RLock()
+			}
 			c.vectorBufferedSearchMu.RUnlock()
 			if prepared != nil {
-				if hitResp, ok := prepared.readyAndResponseForSearch(); ok {
+				var hitResp VectorIndexSearchResponse
+				var ok bool
+				if pin {
+					hitResp, ok = prepared.readyAndResponseForSearchLocked()
+				} else {
+					hitResp, ok = prepared.readyAndResponseForSearch()
+				}
+				if ok {
 					c.vectorBufferedSearchHits.Add(1)
 					acquireStats.HNSWSearchPackCacheHits++
 					return prepared, hitResp, acquireStats, nil
+				}
+				if pin {
+					prepared.mu.RUnlock()
 				}
 			}
 			c.invalidateCollectionVectorIndexPreparedSearch(slot, prepared)
@@ -294,12 +329,25 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 				return nil, response, acquireStats, err
 			}
 			prepared := entry.prepared
+			if pin && prepared != nil {
+				prepared.mu.RLock()
+			}
 			c.vectorBufferedSearchHits.Add(1)
 			acquireStats.HNSWSearchPackCacheHits++
 			c.vectorBufferedSearchMu.Unlock()
 			if prepared != nil {
-				if hitResp, ok := prepared.readyAndResponseForSearch(); ok {
+				var hitResp VectorIndexSearchResponse
+				var ok bool
+				if pin {
+					hitResp, ok = prepared.readyAndResponseForSearchLocked()
+				} else {
+					hitResp, ok = prepared.readyAndResponseForSearch()
+				}
+				if ok {
 					return prepared, hitResp, acquireStats, nil
+				}
+				if pin {
+					prepared.mu.RUnlock()
 				}
 			}
 			c.invalidateCollectionVectorIndexPreparedSearch(slot, prepared)
@@ -358,6 +406,7 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 			buildErr = backenddb.ErrClosed
 		}
 		stored := false
+		pinned := false
 		c.vectorBufferedSearchMu.Lock()
 		closing := buildErr == nil && ((c.manager != nil && c.manager.isClosing()) || database.IsClosing())
 		if closing {
@@ -371,6 +420,10 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 				c.vectorBufferedSearchErrors++
 			} else {
 				stored = true
+				if pin && prepared != nil {
+					prepared.mu.RLock()
+					pinned = true
+				}
 			}
 		}
 		close(entry.ready)
@@ -384,7 +437,19 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 			}
 		}
 		if buildErr != nil {
+			if pinned {
+				prepared.mu.RUnlock()
+			}
 			return nil, buildResponse, acquireStats, buildErr
+		}
+		if pin && !pinned {
+			if !identity.native {
+				commitSeq, systemRoot = dbCommitSeqAndSystemRoot(database)
+			}
+			if (!identity.native && (commitSeq == 0 || systemRoot == 0)) || database.IsClosing() || (c.manager != nil && c.manager.isClosing()) {
+				return nil, buildResponse, acquireStats, backenddb.ErrClosed
+			}
+			continue
 		}
 		return prepared, buildResponse, acquireStats, nil
 	}
@@ -855,13 +920,14 @@ func (p *collectionVectorIndexPreparedSearch) readyAndResponseForSearch() (Vecto
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if !p.readyForCurrentSearchLocked() {
+	return p.readyAndResponseForSearchLocked()
+}
+
+func (p *collectionVectorIndexPreparedSearch) readyAndResponseForSearchLocked() (VectorIndexSearchResponse, bool) {
+	if p == nil || !p.readyForCurrentSearchLocked() {
 		return VectorIndexSearchResponse{}, false
 	}
-	response := p.response
-	response.Stats = VectorIndexSearchStats{}
-	response.Results = nil
-	return response, true
+	return p.responseForSearchLocked(), true
 }
 
 func (p *collectionVectorIndexPreparedSearch) responseForSearch() VectorIndexSearchResponse {
@@ -870,6 +936,13 @@ func (p *collectionVectorIndexPreparedSearch) responseForSearch() VectorIndexSea
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	return p.responseForSearchLocked()
+}
+
+func (p *collectionVectorIndexPreparedSearch) responseForSearchLocked() VectorIndexSearchResponse {
+	if p == nil {
+		return VectorIndexSearchResponse{}
+	}
 	response := p.response
 	response.Stats = VectorIndexSearchStats{}
 	response.Results = nil
@@ -926,19 +999,27 @@ func (p *collectionVectorIndexPreparedSearch) SearchOwnedNoDocuments(opts Vector
 }
 
 func (p *collectionVectorIndexPreparedSearch) SearchWithBuffer(opts VectorIndexSearchOptions, statsMode columnVectorGraphNativeSearchStatsMode, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, error) {
-	previousResults := buffer.results
-	buffer.resetView()
 	if p == nil {
+		previousResults := buffer.results
+		buffer.resetView()
 		clear(previousResults)
 		return VectorIndexSearchResponse{}, errors.New("collections: nil collection vector index prepared search")
 	}
+	p.mu.RLock()
+	return p.searchWithBufferLocked(opts, statsMode, buffer)
+}
+
+// searchWithBufferLocked executes SearchWithBuffer assuming the caller already
+// holds p.mu.RLock() and releases p.mu.RLock() before returning.
+func (p *collectionVectorIndexPreparedSearch) searchWithBufferLocked(opts VectorIndexSearchOptions, statsMode columnVectorGraphNativeSearchStatsMode, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, error) {
+	defer p.mu.RUnlock()
+	previousResults := buffer.results
+	buffer.resetView()
 	endForegroundRead := noCollectionForegroundReadEnd
 	if p.collection != nil && p.collection.db != nil {
 		endForegroundRead = p.collection.db.BeginForegroundRead()
 	}
 	defer endForegroundRead()
-	p.mu.RLock()
-	defer p.mu.RUnlock()
 	response := p.response
 	response.Stats = VectorIndexSearchStats{}
 	response.Results = nil
@@ -981,12 +1062,26 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 	if buffer == nil {
 		return VectorIndexSearchResponse{}, errors.New("collections: nil vector index search buffer")
 	}
-	previousResults := buffer.results
-	buffer.resetView()
 	if p == nil {
+		previousResults := buffer.results
+		buffer.resetView()
 		clear(previousResults)
 		return VectorIndexSearchResponse{}, errors.New("collections: nil collection vector index prepared quantized search")
 	}
+	p.mu.RLock()
+	return p.searchQuantizedWithBufferLocked(opts, buffer)
+}
+
+// searchQuantizedWithBufferLocked executes SearchQuantizedWithBuffer assuming
+// the caller already holds p.mu.RLock() and releases p.mu.RLock() before
+// returning.
+func (p *collectionVectorIndexPreparedSearch) searchQuantizedWithBufferLocked(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, error) {
+	defer p.mu.RUnlock()
+	if buffer == nil {
+		return VectorIndexSearchResponse{}, errors.New("collections: nil vector index search buffer")
+	}
+	previousResults := buffer.results
+	buffer.resetView()
 	endForegroundRead := noCollectionForegroundReadEnd
 	if p.collection != nil && p.collection.db != nil {
 		endForegroundRead = p.collection.db.BeginForegroundRead()
@@ -996,21 +1091,18 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 	statsMode, statsModeErr := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
 	if statsModeErr != nil {
 		clear(previousResults)
-		return p.responseForSearch(), statsModeErr
+		return p.responseForSearchLocked(), statsModeErr
 	}
-	p.mu.RLock()
 	response := p.response
 	response.Stats = VectorIndexSearchStats{}
 	response.Results = nil
 	if p.closed || p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil || p.primaryQuantizedReader == nil {
-		p.mu.RUnlock()
 		clear(previousResults)
 		response.Stats = collectionVectorIndexPreparedQuantizedValidationStats(nil, p.routeStats, opts.QuantizedIndexName, queryMode)
 		response.Stats.QuantizedAssetUnavailable = 1
 		response.Stats.QuantizedAssetClosed = 1
 		return response, fmt.Errorf("%w: vector index %q collection buffered quantized prepared state is closed", ErrVectorIndexSearchUnavailable, p.indexName)
 	}
-	defer p.mu.RUnlock()
 	if p.searchStartedForTest != nil {
 		p.searchStartedForTest()
 	}

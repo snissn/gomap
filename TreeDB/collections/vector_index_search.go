@@ -1563,7 +1563,7 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 	}
 	slot := collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, queryMode)
 	if queryMode.quantized() {
-		prepared, response, acquireStats, err := c.acquireCollectionVectorIndexPreparedSearch(opts)
+		prepared, response, acquireStats, err := c.acquireCollectionVectorIndexPreparedSearchPinned(opts)
 		if err != nil {
 			if errors.Is(err, ErrVectorIndexSearchUnavailable) && response.Status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
 				if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr == nil && onlineSnap != nil {
@@ -1588,7 +1588,7 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 			acquireStats.apply(&response.Stats)
 			return response, err
 		}
-		response, err = prepared.SearchQuantizedWithBuffer(opts, buffer)
+		response, err = prepared.searchQuantizedWithBufferLocked(opts, buffer)
 		acquireStats.apply(&response.Stats)
 		var healthyQuantizedRoute bool
 		// Keep quantized_only on its narrow hot-path guardrail; quantized_rerank
@@ -1614,13 +1614,13 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 	var lastResponse VectorIndexSearchResponse
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		prepared, response, acquireStats, err := c.acquireCollectionVectorIndexPreparedSearch(opts)
+		prepared, response, acquireStats, err := c.acquireCollectionVectorIndexPreparedSearchPinned(opts)
 		if err != nil {
 			buffer.Reset()
 			acquireStats.apply(&response.Stats)
 			return response, err
 		}
-		response, err = prepared.SearchWithBuffer(opts, statsMode, buffer)
+		response, err = prepared.searchWithBufferLocked(opts, statsMode, buffer)
 		acquireStats.apply(&response.Stats)
 		healthyPackRoute := vectorIndexSearchStatsAreBufferedNoDocumentPackRoute(response.Stats)
 		if err == nil && healthyPackRoute {
