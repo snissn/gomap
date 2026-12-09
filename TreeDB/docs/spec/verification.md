@@ -806,11 +806,11 @@ scalar type uses ordinary insertion), and
 validation), and `TestPreparedInsertThreeAggregateSpecsRemainEligible`
 (the JSONBench five-column, three-metadata-spec target stays on the prepared
 path without assigning a part identity).
-`TestPreparedInsertNearRowLimitHighEntropy`,
+`TestPreparedInsertNearRowLimitHighEntropy` (fixed 16,384-row high-entropy fixture within the 10 MiB source-slot budget),
 `TestPreparedInsertRejectsTypedPrebuildWithoutCredit`, and
 `TestPreparedInsertLongIDsRejectCommitReserveBeforeWAL` exercise bounded
-admission at real batch cardinality and assert resource rejection before LSN
-assignment. The stream quota tests cover rare-path growth and compressed/raw
+admission and assert resource rejection before LSN
+assignment (`TestIngestFiles_LargeBatchPreparedAndPipelinedSeal` additionally exercises prepared batches above 16K rows with pipelined seal receipts). The stream quota tests cover rare-path growth and compressed/raw
 block capacity. These focused tests establish the checked limits; the strict
 incremental-byte envelope still requires the encoder and typed/aggregate
 allocation-site audit described in the prepared-insert memory gate.

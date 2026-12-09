@@ -52,7 +52,7 @@ const (
 	defaultIngestFilesTargetBatchBytes = 64 << 20 // 64 MiB
 	defaultIngestFilesMaxLineBytes     = 16 << 20 // 16 MiB
 	defaultIngestFilesReadBufBytes     = 256 << 10
-	defaultIngestFilesPreparedMaxOwned = 256 << 20 // 256 MiB
+	defaultIngestFilesPreparedMaxOwned = 512 << 20 // 512 MiB
 )
 
 var ingestFilesIDNeedle = []byte(`"_id"`)
@@ -82,6 +82,9 @@ type IngestFilesOptions struct {
 	TSVHasHeader bool
 	// DisablePreparedInsert forces fallback to InsertBatch instead of PrepareInsertBatchOwned.
 	DisablePreparedInsert bool
+	// PreparedMaxOwnedBytes overrides the per-batch memory budget passed to
+	// PrepareInsertBatchOwned (default max(512 MiB, 4*TargetBatchBytes)).
+	PreparedMaxOwnedBytes int64
 	// LiteralPaths treats every entry in patterns as a literal file path without
 	// filepath.Glob expansion (use when callers have already expanded globs and
 	// filenames may contain glob metacharacters such as '[' or ']').
@@ -223,6 +226,15 @@ func normalizeIngestFilesOptions(opts IngestFilesOptions) (IngestFilesOptions, e
 	if opts.MaxLineBytes <= 0 {
 		opts.MaxLineBytes = defaultIngestFilesMaxLineBytes
 	}
+	if opts.PreparedMaxOwnedBytes <= 0 {
+		budget := int64(defaultIngestFilesPreparedMaxOwned)
+		if opts.TargetBatchBytes > 0 && opts.TargetBatchBytes <= math.MaxInt64/4 {
+			if scaled := opts.TargetBatchBytes * 4; scaled > budget {
+				budget = scaled
+			}
+		}
+		opts.PreparedMaxOwnedBytes = budget
+	}
 	return opts, nil
 }
 
@@ -360,6 +372,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	close(fileCh)
 
 	commitCh := make(chan ingestCommitBatch, workerCount*2)
+	sealCh := make(chan PreparedInsertSealReceipt, workerCount*2)
 
 	var (
 		filesProcessed     atomic.Int64
@@ -374,6 +387,22 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		!normOpts.DisablePreparedInsert &&
 		!c.RLSEnabled() &&
 		normOpts.BatchSize <= preparedInsertMaxRows
+
+	// Start async seal-waiter goroutine so CommitWithSealReceipt() can overlap
+	// subsequent prepared commits with physical sealing while still guaranteeing
+	// every accepted commit finishes physical sealing before IngestFiles returns,
+	// even if a later worker error cancels workerCtx.
+	sealCtx := context.WithoutCancel(ctx)
+	var sealWG sync.WaitGroup
+	sealWG.Add(1)
+	go func() {
+		defer sealWG.Done()
+		for receipt := range sealCh {
+			if err := receipt.Wait(sealCtx); err != nil {
+				recordErr(err)
+			}
+		}
+	}()
 
 	// Start single committer goroutine.
 	var commitWG sync.WaitGroup
@@ -438,13 +467,14 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					recordErr(err)
 					continue
 				}
-				resIDs, err := c.CommitPreparedInsertBatch(batch.prepared)
+				resIDs, receipt, err := batch.prepared.CommitWithSealReceipt()
 				if err != nil {
 					batch.prepared.Abandon()
 					recordErr(err)
 					continue
 				}
 				rowsInserted.Add(int64(len(resIDs)))
+				sealCh <- receipt
 
 			case ingestBatchTemplateV1:
 				if err := flushPendingRaw(); err != nil {
@@ -570,6 +600,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	workerWG.Wait()
 	close(commitCh)
 	commitWG.Wait()
+	close(sealCh)
+	sealWG.Wait()
 
 	res := IngestFilesResult{
 		FilesProcessed: int(filesProcessed.Load()),
@@ -728,7 +760,7 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		exactDocs := make([][]byte, len(docs))
 		copy(exactDocs, docs)
 
-		prepared, err := w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, defaultIngestFilesPreparedMaxOwned)
+		prepared, err := w.col.PrepareInsertBatchOwned(exactIDs, exactDocs, w.opts.PreparedMaxOwnedBytes)
 		if err == nil {
 			return w.sendBatch(ctx, ingestCommitBatch{
 				kind:     ingestBatchPrepared,

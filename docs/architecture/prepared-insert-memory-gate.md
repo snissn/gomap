@@ -20,8 +20,8 @@ witness require it.
 
 ## Source and preparation envelope
 
-`PrepareInsertBatchOwned` admits at most 16,384 rows, 1,024 bytes per ID, and
-128 KiB per document. The lane supports at most five Int64/String paths of at
+`PrepareInsertBatchOwned` admits at most 262,144 rows (`256 << 10`), 1,024 bytes per ID, and
+128 KiB per document (subject to the caller's `maxOwnedBytes` budget). The lane supports at most five Int64/String paths of at
 most 1,024 bytes, a 512-byte asset namespace, and three validated aggregate
 metadata specs. It charges outer ID/document slices, element capacities,
 prepared runs, declared rows, semantic blocks, typed backing, and a 32 KiB
