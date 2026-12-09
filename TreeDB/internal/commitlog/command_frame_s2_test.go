@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -590,5 +591,45 @@ func TestCollectionInsertBatchByIDCompressedAbove64MiB(t *testing.T) {
 	}
 	if decoded.Collection != "bluesky" || len(decoded.Documents) != docCount {
 		t.Fatalf("decoded col=%q docs=%d want bluesky/%d", decoded.Collection, len(decoded.Documents), docCount)
+	}
+
+	// Verify on-disk Command WAL persistence and reopen recovery scan for >64 MiB batches.
+	walPath := filepath.Join(t.TempDir(), "commit-l0-000001.log")
+	w, err := NewWriter(walPath)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	if err := w.AppendCommand(CommandEnvelope{
+		Version:         CommandFrameVersionV2,
+		LSN:             1,
+		DurabilityClass: CommandDurabilityDurable,
+		Kind:            CommandKindCollectionInsertBatchByID,
+		Scope:           CommandScopeCollection,
+		PayloadFormat:   PayloadFormatCollectionInsertBatchByIDV1,
+		Payload:         encoded,
+	}); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendCommand: %v", err)
+	}
+	if err := w.Sync(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	replayed, err := ScanCommandFrameSegments([]string{walPath}, Options{})
+	if err != nil {
+		t.Fatalf("ScanCommandFrameSegments: %v", err)
+	}
+	if len(replayed) != 1 || replayed[0].LSN != 1 {
+		t.Fatalf("replayed envelopes=%d want 1 with LSN=1", len(replayed))
+	}
+	replayedBatch, err := DecodeCollectionInsertBatchByIDPayload(replayed[0].Payload)
+	if err != nil {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(replayed): %v", err)
+	}
+	if replayedBatch.Collection != "bluesky" || len(replayedBatch.Documents) != docCount {
+		t.Fatalf("replayed col=%q docs=%d want bluesky/%d", replayedBatch.Collection, len(replayedBatch.Documents), docCount)
 	}
 }

@@ -4107,18 +4107,18 @@ bytes Document[DocumentLen]
 
 // Version 3 (legacy S2-compressed, retained for read compatibility; version 2 is
 // reserved by colocated vector mutation envelopes):
-u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 64 MiB)
+u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
 bytes S2Block[...]  // S2 block decoding to an exact version-1 payload (non-recursive)
 
 // Version 4 (Zstd-compressed, emitted for large multi-document insert batches >=16 KiB
 // when compression reduces total payload size by at least 12.5%):
-u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 64 MiB)
+u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
 bytes ZstdFrame[...] // Zstd frame decoding to an exact version-1 payload (non-recursive)
 ```
 
 Decoders and validators reject version-3 and version-4 payloads whose
 `UncompressedLen` is below the 10-byte version-1 header minimum or exceeds
-`64 MiB`, whose decoded length does not match `UncompressedLen`, whose compressed
+`128 MiB`, whose decoded length does not match `UncompressedLen`, whose compressed
 block/frame fails to decode, or whose decoded body does not begin with
 `Version == 1`.
 
