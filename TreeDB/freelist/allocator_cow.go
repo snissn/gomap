@@ -109,21 +109,7 @@ func (a *Allocator) cowPrepareProfileLockedV1() COWPrepareProfileV1 {
 		profile.LedgerOwners = uint64(len(ledger.owners))
 		profile.LedgerCandidates = uint64(len(ledger.candidates))
 		profile.LedgerBurnedTailRanges = uint64(len(ledger.burnedTails))
-		for id := range ledger.owners {
-			if id == ^uint64(0) {
-				profile.LedgerHighestReservedEnd = ^uint64(0)
-			} else {
-				profile.LedgerHighestReservedEnd = max(profile.LedgerHighestReservedEnd, id+1)
-			}
-		}
-		for _, burned := range ledger.burnedTails {
-			profile.LedgerHighestReservedEnd = max(profile.LedgerHighestReservedEnd, reservationIntervalEndSaturated(burned))
-		}
-		for _, reservation := range ledger.candidates {
-			if reservation != nil && reservation.tailReserved {
-				profile.LedgerHighestReservedEnd = max(profile.LedgerHighestReservedEnd, reservationIntervalEndSaturated(reservationInterval{start: reservation.tailStart, count: reservation.tailCount}))
-			}
-		}
+		profile.LedgerHighestReservedEnd = ledger.highestReservedEndLocked()
 		ledger.mu.Unlock()
 	}
 	return profile

@@ -1,6 +1,9 @@
 package freelist
 
-import "maps"
+import (
+	"maps"
+	"sort"
+)
 
 // detachMetadataSiblings is called immediately after successful metadata
 // mutation copied the selected path. Other dirty branches still need isolation.
@@ -80,9 +83,17 @@ func (t *FreelistTxn) reusableChunkRun(chunk *stateChunk) (start, count uint64) 
 	for _, burned := range t.ledger.burnedTails {
 		clearReservedChunkRange(&free, base, burned.start, burned.count)
 	}
-	for _, candidate := range t.ledger.candidates {
-		if candidate.tailReserved {
-			clearReservedChunkRange(&free, base, candidate.tailStart, candidate.tailCount)
+	if tails := t.ledger.activeTails; len(tails) > 0 {
+		idx := sort.Search(len(tails), func(i int) bool { return tails[i].start > base })
+		if idx > 0 {
+			idx--
+		}
+		for ; idx < len(tails); idx++ {
+			tail := tails[idx]
+			if tail.start >= base && tail.start-base >= freelistChunkSize {
+				break
+			}
+			clearReservedChunkRange(&free, base, tail.start, tail.count)
 		}
 	}
 	var run, runStart uint64
@@ -166,11 +177,12 @@ func (l *ReservationLedger) claimReusedMetadata(candidate CandidateIDV1, start, 
 	}
 	for _, allocation := range data {
 		if _, exists := l.owners[allocation.id]; !exists {
-			l.owners[allocation.id] = candidate
+			l.setOwnerLocked(allocation.id, candidate)
 			r.ids = append(r.ids, allocation.id)
 		}
 	}
 	r.tailReserved, r.reusedMetadata, r.tailStart, r.tailCount = true, true, start, count
+	l.addActiveTailLocked(start, count, candidate)
 	for _, extent := range abandoned {
 		if extent.Kind == ReservationAbandonedAppend {
 			r.abandonedCoverage = append(r.abandonedCoverage, reservationInterval{start: extent.StartPageID, count: uint64(extent.Count)})
