@@ -671,29 +671,42 @@ func writeColumnAssetStreamToManager(rootDir string, cfg ColumnStoreConfig, kind
 // file for one non-authoritative or standalone streamed asset (such as QRBG),
 // ensuring it never shares a segment with authoritative parts and can always
 // be cleanly unlinked on Close/Abort or reclaimed as an unreferenced whole
-// segment by ColumnAssetGC after a crash.
-func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, error) {
+// segment by ColumnAssetGC after a crash. When registry is non-nil and stable
+// namespace creation is supported, it holds a construction identity pin from
+// segment creation until the caller invokes the returned releasePin func
+// (after prepared-asset registration or cleanup).
+func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, func(), error) {
 	if cfg.AssetManager == nil {
-		return ColumnAssetRef{}, errors.New("collections: column physical asset write requires asset manager")
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires asset manager")
 	}
 	if cfg.AssetManager.Kind != ColumnAssetManagerValueLogShaped {
-		return ColumnAssetRef{}, fmt.Errorf("collections: unsupported column asset manager %q", cfg.AssetManager.Kind)
+		return ColumnAssetRef{}, nil, fmt.Errorf("collections: unsupported column asset manager %q", cfg.AssetManager.Kind)
 	}
 	if !cfg.AssetManager.IsolatedNamespace {
-		return ColumnAssetRef{}, errors.New("collections: column physical asset write requires isolated namespace")
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires isolated namespace")
 	}
 	if writeFn == nil {
-		return ColumnAssetRef{}, errors.New("collections: column physical asset stream writer is nil")
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset stream writer is nil")
 	}
 	if generation == 0 || partID == 0 {
-		return ColumnAssetRef{}, errors.New("collections: column physical asset write requires generation and part_id")
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset write requires generation and part_id")
 	}
 	namespace, err := columnAssetManagerNamespaceForRoot(rootDir, cfg.AssetManager.Namespace)
 	if err != nil {
-		return ColumnAssetRef{}, err
+		return ColumnAssetRef{}, nil, err
 	}
-	if err := ensureColumnAssetManagerNamespace(namespace); err != nil {
-		return ColumnAssetRef{}, err
+	useStablePin := registry != nil && rootpublication.StableNamespaceCreationSupported()
+	var stableParent *os.File
+	if useStablePin {
+		stableParent, err = ensureStableColumnAssetManagerNamespace(namespace, registry)
+		if err != nil {
+			return ColumnAssetRef{}, nil, err
+		}
+		defer func() { _ = stableParent.Close() }()
+	} else {
+		if err := ensureColumnAssetManagerNamespace(namespace); err != nil {
+			return ColumnAssetRef{}, nil, err
+		}
 	}
 	cleanSegmentDir := filepath.Clean(namespace.SegmentDir)
 	allocatorIndex := columnAssetSegmentAllocationLockIndex(cleanSegmentDir)
@@ -701,15 +714,28 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 	allocatorCache := &columnAssetSegmentAllocationCaches[allocatorIndex]
 
 	var (
-		fileID    uint32
-		assetPath string
-		file      *os.File
+		fileID          uint32
+		assetPath       string
+		file            *os.File
+		childIdentity   rootpublication.StableIdentity
+		observed        bool
+		constructionPin *rootpublication.IdentityPin
 	)
+	releasePin := func() {
+		if constructionPin != nil {
+			constructionPin.Release()
+			constructionPin = nil
+		}
+		if observed {
+			_ = registry.Unobserve(childIdentity)
+			observed = false
+		}
+	}
 	allocatorLock.Lock()
 	fileID, err = nextColumnAssetSegmentFileIDCached(namespace, cleanSegmentDir, allocatorCache)
 	if err != nil {
 		allocatorLock.Unlock()
-		return ColumnAssetRef{}, err
+		return ColumnAssetRef{}, nil, err
 	}
 	for {
 		ref := ColumnAssetRef{
@@ -722,26 +748,58 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 		assetPath, err = columnAssetSegmentPath(rootDir, ref)
 		if err != nil {
 			allocatorLock.Unlock()
-			return ColumnAssetRef{}, err
+			return ColumnAssetRef{}, nil, err
 		}
 		if _, _, isRemote := remotecolumn.Lookup(assetPath); !isRemote {
-			file, err = os.OpenFile(assetPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+			if useStablePin {
+				file, err = rootpublication.OpenStableChildFile(stableParent, filepath.Base(assetPath), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+			} else {
+				file, err = os.OpenFile(assetPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+			}
 			if err == nil {
 				advanceColumnAssetSegmentFileIDCache(cleanSegmentDir, allocatorCache, fileID)
 				break
 			}
 			if !errors.Is(err, os.ErrExist) {
 				allocatorLock.Unlock()
-				return ColumnAssetRef{}, err
+				return ColumnAssetRef{}, nil, err
 			}
 		}
 		fileID, err = resetColumnAssetSegmentFileIDCache(namespace, cleanSegmentDir, allocatorCache)
 		if err != nil {
 			allocatorLock.Unlock()
-			return ColumnAssetRef{}, err
+			return ColumnAssetRef{}, nil, err
 		}
 	}
 	allocatorLock.Unlock()
+
+	if useStablePin {
+		childIdentity, err = rootpublication.StableIdentityFromFile(file)
+		if err != nil {
+			_ = file.Close()
+			_ = os.Remove(assetPath)
+			return ColumnAssetRef{}, nil, err
+		}
+		if err := registry.Observe(childIdentity); err != nil {
+			_ = file.Close()
+			_ = os.Remove(assetPath)
+			return ColumnAssetRef{}, nil, err
+		}
+		observed = true
+		constructionPin, err = registry.PinWithFrontier(childIdentity, math.MaxUint64)
+		if err != nil {
+			_ = file.Close()
+			_ = os.Remove(assetPath)
+			releasePin()
+			return ColumnAssetRef{}, nil, err
+		}
+		if err := rootpublication.ValidateStableChildLink(stableParent, file, filepath.Base(assetPath)); err != nil {
+			_ = file.Close()
+			_ = os.Remove(assetPath)
+			releasePin()
+			return ColumnAssetRef{}, nil, err
+		}
+	}
 
 	ref := ColumnAssetRef{
 		Kind:       kind,
@@ -756,18 +814,23 @@ func writeColumnAssetStreamToFreshSegment(rootDir string, cfg ColumnStoreConfig,
 	if err := durabilitycut.EmitNamespace(durabilitycut.NamespaceCreate, durabilitycut.ResourceAuxiliary, namespace.SegmentDir, "", assetPath); err != nil {
 		_ = file.Close()
 		_ = os.Remove(assetPath)
-		return ColumnAssetRef{}, err
+		releasePin()
+		return ColumnAssetRef{}, nil, err
 	}
 	clearColumnAssetSegmentDirSyncKnown(assetPath)
 	ref, _, err = writeColumnAssetStreamToOpenedSegment(rootDir, cfg, namespace, assetPath, file, true, true, ref, writeFn)
-	return ref, err
+	if err != nil {
+		releasePin()
+		return ColumnAssetRef{}, nil, err
+	}
+	return ref, releasePin, nil
 }
 
-func writeColumnAssetToFreshSegment(rootDir string, cfg ColumnStoreConfig, payload []byte, kind ColumnAssetKind, generation, partID uint64) (ColumnAssetRef, error) {
+func writeColumnAssetToFreshSegment(rootDir string, cfg ColumnStoreConfig, registry *rootpublication.IdentityPinRegistry, payload []byte, kind ColumnAssetKind, generation, partID uint64) (ColumnAssetRef, func(), error) {
 	if len(payload) == 0 {
-		return ColumnAssetRef{}, errors.New("collections: column physical asset payload is empty")
+		return ColumnAssetRef{}, nil, errors.New("collections: column physical asset payload is empty")
 	}
-	return writeColumnAssetStreamToFreshSegment(rootDir, cfg, kind, generation, partID, func(rw ColumnAssetStreamReadWriter) (int64, error) {
+	return writeColumnAssetStreamToFreshSegment(rootDir, cfg, registry, kind, generation, partID, func(rw ColumnAssetStreamReadWriter) (int64, error) {
 		n, err := rw.WriteAt(payload, 0)
 		if err != nil {
 			return 0, err

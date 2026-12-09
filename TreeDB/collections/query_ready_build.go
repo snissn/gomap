@@ -277,6 +277,13 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 	var streamedRef ColumnAssetRef
 	var streamedToManager bool
 	var streamedCleanupAsset ColumnPreparedAsset
+	var releaseConstructionPin func()
+	defer func() {
+		if releaseConstructionPin != nil {
+			releaseConstructionPin()
+			releaseConstructionPin = nil
+		}
+	}()
 	cleanup := true
 	defer func() {
 		if retErr != nil && cleanup && streamedToManager {
@@ -300,9 +307,10 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 				return nil, errors.New("collections: query-ready build requires existing column asset manager")
 			}
 			prepareStarted := time.Now()
-			streamedRef, err = writeColumnAssetStreamToFreshSegment(
+			streamedRef, releaseConstructionPin, err = writeColumnAssetStreamToFreshSegment(
 				c.collection.db.ColumnAssetRootDir(),
 				*meta.Options.ColumnStore,
+				c.collection.db.StableResourceIdentityPinRegistry(),
 				kind,
 				request.Identity.Generation,
 				partID,
@@ -394,7 +402,7 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 		}
 		prepareStarted := time.Now()
 		var err error
-		ref, err = writeColumnAssetToFreshSegment(c.collection.db.ColumnAssetRootDir(), *meta.Options.ColumnStore, payload, kind, request.Identity.Generation, partID)
+		ref, releaseConstructionPin, err = writeColumnAssetToFreshSegment(c.collection.db.ColumnAssetRootDir(), *meta.Options.ColumnStore, c.collection.db.StableResourceIdentityPinRegistry(), payload, kind, request.Identity.Generation, partID)
 		stats.AssetPreparationTime = time.Since(prepareStarted)
 		if err != nil {
 			return nil, err

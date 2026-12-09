@@ -707,9 +707,10 @@ func TestPrepareQueryReadyColumnGenerationReclaimsDiskAcrossRepeatedRuns(t *test
 		baselineBytes := segmentDirTotalBytes(t, ns.SegmentDir)
 
 		// Simulate a crashed previous run leaving an unreferenced QRBG segment on disk.
-		orphanRef, err := writeColumnAssetToFreshSegment(
+		orphanRef, _, err := writeColumnAssetToFreshSegment(
 			d.ColumnAssetRootDir(),
 			*collection.Meta().Options.ColumnStore,
+			nil,
 			[]byte("orphaned-qrbg-payload-from-crashed-run"),
 			ColumnAssetKindQueryReadyBase,
 			999,
