@@ -663,4 +663,46 @@ func TestIngestFiles_TSVOctalHexAndByteaDecoding(t *testing.T) {
 	if ignRes.RowsInserted != 1 || ignRes.RowsSkipped != 1 {
 		t.Fatalf("got inserted=%d skipped=%d, want inserted=1 skipped=1", ignRes.RowsInserted, ignRes.RowsSkipped)
 	}
+
+	// Single-column TSV must preserve empty-string data lines (`first\n\nthird\n` -> 3 rows).
+	singleSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "v", Type: RowColString},
+		},
+	}
+	singleOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: singleSchema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine(single): %v", err)
+	}
+	mgrSingle := ingestFilesOpenTestManager(t)
+	colSingle := ingestFilesCreateCollection(t, mgrSingle, "single_col_tsv", singleOpts)
+	singlePath := filepath.Join(dataDir, "single.tsv")
+	ingestFilesWritePlain(t, singlePath, "first\n\nthird\n")
+	singleRes, err := colSingle.IngestFiles(context.Background(), []string{singlePath}, IngestFilesOptions{
+		Format:  IngestFilesFormatTSV,
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(single-column TSV): %v", err)
+	}
+	if singleRes.RowsInserted != 3 {
+		t.Fatalf("single-column TSV RowsInserted=%d, want 3", singleRes.RowsInserted)
+	}
+	recs, _, err := colSingle.ScanDocuments(100)
+	if err != nil {
+		t.Fatalf("ScanDocuments(single_col_tsv): %v", err)
+	}
+	var gotVals []string
+	for _, rec := range recs {
+		row, found, err := colSingle.GetRow(rec.ID, nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(%q): found=%v err=%v", string(rec.ID), found, err)
+		}
+		gotVals = append(gotVals, row[0].String)
+	}
+	sort.Strings(gotVals)
+	wantVals := []string{"", "first", "third"}
+	if !reflect.DeepEqual(gotVals, wantVals) {
+		t.Fatalf("single-column TSV values = %q, want %q", gotVals, wantVals)
+	}
 }

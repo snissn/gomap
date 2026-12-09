@@ -906,7 +906,7 @@ func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, b
 		}
 		lineNum++
 		line := trimIngestLineEnding(rawLine)
-		if len(line) == 0 {
+		if len(line) == 0 && !headerDone {
 			if eof {
 				return nil
 			}
