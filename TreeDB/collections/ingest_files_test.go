@@ -502,6 +502,38 @@ func TestIngestFiles_RowColFloat32VectorJSONAndTSV(t *testing.T) {
 	}
 	checkVec(1, []float32{0.1, 0.2, 0.3})
 	checkVec(2, []float32{0.4, 0.5, 0.6})
+
+	// Null vector elements must be rejected under ON_ERROR=stop and skipped under ON_ERROR=ignore (both JSON & TSV).
+	nullJSON := filepath.Join(dataDir, "null_vec.ndjson")
+	nullTSV := filepath.Join(dataDir, "null_vec.tsv")
+	ingestFilesWritePlain(t, nullJSON, "{\"id\":10,\"emb\":[0.1,0.2]}\n{\"id\":11,\"emb\":[0.1,null]}\n")
+	ingestFilesWritePlain(t, nullTSV, "12\t[0.3,null]\n13\t[0.3,0.4]\n")
+
+	if _, err := col.IngestFiles(context.Background(), []string{nullJSON}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorStop,
+		Workers: 1,
+	}); err == nil {
+		t.Fatal("expected error for JSON vector with null element under ON_ERROR=stop, got nil")
+	}
+	if _, err := col.IngestFiles(context.Background(), []string{nullTSV}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorStop,
+		Workers: 1,
+	}); err == nil {
+		t.Fatal("expected error for TSV vector with null element under ON_ERROR=stop, got nil")
+	}
+
+	mgrIgn := ingestFilesOpenTestManager(t)
+	colIgn := ingestFilesCreateCollection(t, mgrIgn, "vec_null_ignore", opts)
+	ignRes, err := colIgn.IngestFiles(context.Background(), []string{nullJSON, nullTSV}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorIgnore,
+		Workers: 2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(null vec ON_ERROR=ignore): %v", err)
+	}
+	if ignRes.RowsInserted != 2 || ignRes.RowsSkipped != 2 {
+		t.Fatalf("got inserted=%d skipped=%d, want inserted=2 skipped=2", ignRes.RowsInserted, ignRes.RowsSkipped)
+	}
 }
 
 func TestIngestFiles_RowSchemaJSONRejectsUnknownFields(t *testing.T) {

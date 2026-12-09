@@ -1537,26 +1537,47 @@ func decodeIngestJSONCell(raw []byte, dt jsonparser.ValueType, sc RowColumnDef) 
 
 func decodeIngestFloat32Vector(raw []byte, colName string) (RowValue, error) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' || !json.Valid(trimmed) {
 		return RowValue{}, fmt.Errorf("column %q invalid float32_vector %q (expected JSON array)", colName, string(raw))
 	}
-	var vals []float64
-	if err := json.Unmarshal(trimmed, &vals); err != nil {
-		return RowValue{}, fmt.Errorf("column %q invalid float32_vector: %w", colName, err)
-	}
-	if len(vals) == 0 {
-		return RowValue{}, fmt.Errorf("column %q float32_vector cannot be empty", colName)
-	}
-	vec := make([]float32, len(vals))
-	for i, f := range vals {
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return RowValue{}, fmt.Errorf("column %q float32_vector element %d must be finite", colName, i)
+	var (
+		vec     []float32
+		elemErr error
+		elemIdx int
+	)
+	_, arrErr := jsonparser.ArrayEach(trimmed, func(value []byte, dataType jsonparser.ValueType, _ int, err error) {
+		if elemErr != nil {
+			return
+		}
+		if err != nil {
+			elemErr = fmt.Errorf("column %q invalid float32_vector element %d: %w", colName, elemIdx, err)
+			return
+		}
+		if dataType != jsonparser.Number {
+			elemErr = fmt.Errorf("column %q float32_vector element %d must be a number, got %s", colName, elemIdx, dataType.String())
+			return
+		}
+		f, parseErr := strconv.ParseFloat(string(value), 64)
+		if parseErr != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			elemErr = fmt.Errorf("column %q float32_vector element %d must be finite", colName, elemIdx)
+			return
 		}
 		f32 := float32(f)
 		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
-			return RowValue{}, fmt.Errorf("column %q float32_vector element %d overflows float32", colName, i)
+			elemErr = fmt.Errorf("column %q float32_vector element %d overflows float32", colName, elemIdx)
+			return
 		}
-		vec[i] = f32
+		vec = append(vec, f32)
+		elemIdx++
+	})
+	if elemErr != nil {
+		return RowValue{}, elemErr
+	}
+	if arrErr != nil {
+		return RowValue{}, fmt.Errorf("column %q invalid float32_vector: %w", colName, arrErr)
+	}
+	if len(vec) == 0 {
+		return RowValue{}, fmt.Errorf("column %q float32_vector cannot be empty", colName)
 	}
 	return RowFloat32Vector(vec), nil
 }
