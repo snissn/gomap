@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
@@ -27,7 +28,7 @@ func TestPrepareQueryReadyColumnGenerationRoutesJSONBenchAfterReopen(t *testing.
 	}
 	defer func() { _ = prepared.Close() }()
 	files := prepared.Files()
-	if files.Base.Path == "" || files.Base.Offset <= 0 || files.Base.Length <= 0 || files.Base.Generation == 0 || files.Base.Kind != QueryReadyColumnGenerationBase {
+	if files.Base.Path == "" || files.Base.Offset < 0 || files.Base.Length <= 0 || files.Base.Generation == 0 || files.Base.Kind != QueryReadyColumnGenerationBase {
 		t.Fatalf("invalid exact base descriptor: %+v", files.Base)
 	}
 	info, err := os.Stat(files.Base.Path)
@@ -190,12 +191,12 @@ func TestPrepareQueryReadyColumnGenerationCancellationAndLifetime(t *testing.T) 
 	if _, err := collection.PrepareQueryReadyColumnPhysicalQuery(files, ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupCount, GroupColumn: "collection"}); err == nil {
 		t.Fatal("prepared file set remained acquirable after owner close")
 	}
-	info, err := os.Stat(files.Base.Path)
-	if err != nil {
+	if info, err := os.Stat(files.Base.Path); err == nil {
+		if info.Size() != files.Base.Offset {
+			t.Fatalf("prepared tail retained after final lease: size=%d want %d", info.Size(), files.Base.Offset)
+		}
+	} else if !os.IsNotExist(err) {
 		t.Fatal(err)
-	}
-	if info.Size() != files.Base.Offset {
-		t.Fatalf("prepared tail retained after final lease: size=%d want %d", info.Size(), files.Base.Offset)
 	}
 }
 
@@ -558,4 +559,185 @@ func TestPrepareQueryReadyColumnGenerationBoundedMultiWorkerInspection(t *testin
 			t.Fatalf("MaxWorkers=%d SourceParts=%d, want %d", workers, stats.SourceParts, len(batches))
 		}
 	}
+}
+
+func TestPrepareQueryReadyColumnGenerationReclaimsDiskAcrossRepeatedRuns(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+
+	segmentDirTotalBytes := func(t *testing.T, segmentDir string) int64 {
+		t.Helper()
+		entries, err := os.ReadDir(segmentDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", segmentDir, err)
+		}
+		var sum int64
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				t.Fatalf("Info(%s): %v", entry.Name(), err)
+			}
+			sum += info.Size()
+		}
+		return sum
+	}
+
+	t.Run("repeated_prepare_and_close_does_not_grow_disk", func(t *testing.T) {
+		d, collection, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+		defer closeFn()
+		ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), collection.Meta().Options.ColumnStore.AssetManager.Namespace)
+		if err != nil {
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		baselineBytes := segmentDirTotalBytes(t, ns.SegmentDir)
+
+		for run := 0; run < 3; run++ {
+			prepared, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
+				MaxWorkers: 1, MaxInFlightBytes: 64 << 20,
+			})
+			if err != nil {
+				t.Fatalf("run %d PrepareQueryReadyColumnGeneration: %v", run, err)
+			}
+			basePath := prepared.Files().Base.Path
+			if _, err := os.Stat(basePath); err != nil {
+				t.Fatalf("run %d QRBG file %s missing before close: %v", run, basePath, err)
+			}
+			if err := prepared.Close(); err != nil {
+				t.Fatalf("run %d prepared.Close: %v", run, err)
+			}
+			if _, err := os.Stat(basePath); !os.IsNotExist(err) {
+				t.Fatalf("run %d QRBG file %s still exists after Close (err=%v)", run, basePath, err)
+			}
+			afterBytes := segmentDirTotalBytes(t, ns.SegmentDir)
+			if afterBytes != baselineBytes {
+				t.Fatalf("run %d segment bytes=%d want baseline=%d (disk leak)", run, afterBytes, baselineBytes)
+			}
+		}
+	})
+
+	t.Run("overlapping_out_of_order_close_reclaims_both", func(t *testing.T) {
+		d, collection, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+		defer closeFn()
+		ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), collection.Meta().Options.ColumnStore.AssetManager.Namespace)
+		if err != nil {
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		baselineBytes := segmentDirTotalBytes(t, ns.SegmentDir)
+
+		p1, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			t.Fatalf("Prepare(p1): %v", err)
+		}
+		p2, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			_ = p1.Close()
+			t.Fatalf("Prepare(p2): %v", err)
+		}
+		path1, path2 := p1.Files().Base.Path, p2.Files().Base.Path
+		if path1 == path2 {
+			t.Fatalf("expected overlapping preparations to use distinct dedicated segments, both used %s", path1)
+		}
+		// Close p1 before p2: both dedicated segments must unlink cleanly.
+		if err := p1.Close(); err != nil {
+			t.Fatalf("p1.Close: %v", err)
+		}
+		if _, err := os.Stat(path1); !os.IsNotExist(err) {
+			t.Fatalf("p1 QRBG file %s still exists after Close (err=%v)", path1, err)
+		}
+		if err := p2.Close(); err != nil {
+			t.Fatalf("p2.Close: %v", err)
+		}
+		if _, err := os.Stat(path2); !os.IsNotExist(err) {
+			t.Fatalf("p2 QRBG file %s still exists after Close (err=%v)", path2, err)
+		}
+		if afterBytes := segmentDirTotalBytes(t, ns.SegmentDir); afterBytes != baselineBytes {
+			t.Fatalf("segment bytes=%d want baseline=%d after out-of-order close", afterBytes, baselineBytes)
+		}
+	})
+
+	t.Run("collection_manager_close_reclaims_unclosed_prepared_generation", func(t *testing.T) {
+		d, collection, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+		ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), collection.Meta().Options.ColumnStore.AssetManager.Namespace)
+		if err != nil {
+			closeFn()
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		baselineBytes := segmentDirTotalBytes(t, ns.SegmentDir)
+
+		prepared, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			closeFn()
+			t.Fatalf("PrepareQueryReadyColumnGeneration: %v", err)
+		}
+		basePath := prepared.Files().Base.Path
+		if _, err := os.Stat(basePath); err != nil {
+			closeFn()
+			t.Fatalf("QRBG file %s missing before manager close: %v", basePath, err)
+		}
+
+		// Close CollectionManager + DB WITHOUT explicitly calling prepared.Close().
+		closeFn()
+
+		if _, err := os.Stat(basePath); !os.IsNotExist(err) {
+			t.Fatalf("unclosed QRBG file %s still exists after CollectionManager.Close (err=%v)", basePath, err)
+		}
+		if afterBytes := segmentDirTotalBytes(t, ns.SegmentDir); afterBytes != baselineBytes {
+			t.Fatalf("segment bytes=%d want baseline=%d after manager close", afterBytes, baselineBytes)
+		}
+		// Late prepared.Close() after manager close must remain idempotent.
+		if err := prepared.Close(); err != nil {
+			t.Fatalf("late prepared.Close after manager close: %v", err)
+		}
+	})
+
+	t.Run("column_asset_gc_reclaims_orphaned_qrbg_segment_after_crash", func(t *testing.T) {
+		if !rootpublication.StableRelativeNamespaceSupported() {
+			t.Skip("exact relative namespace deletion unsupported on this platform")
+		}
+		d, collection, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, columnPhysicalJSONBenchParityEventsP0())
+		defer closeFn()
+		ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), collection.Meta().Options.ColumnStore.AssetManager.Namespace)
+		if err != nil {
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		baselineBytes := segmentDirTotalBytes(t, ns.SegmentDir)
+
+		// Simulate a crashed previous run leaving an unreferenced QRBG segment on disk.
+		orphanRef, err := writeColumnAssetToFreshSegment(
+			d.ColumnAssetRootDir(),
+			*collection.Meta().Options.ColumnStore,
+			[]byte("orphaned-qrbg-payload-from-crashed-run"),
+			ColumnAssetKindQueryReadyBase,
+			999,
+			queryReadyBaseAssetPartID,
+		)
+		if err != nil {
+			t.Fatalf("writeColumnAssetToFreshSegment: %v", err)
+		}
+		orphanPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), orphanRef)
+		if err != nil {
+			t.Fatalf("columnAssetSegmentPath: %v", err)
+		}
+		if _, err := os.Stat(orphanPath); err != nil {
+			t.Fatalf("orphan QRBG segment missing: %v", err)
+		}
+
+		gcStats, err := collection.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC: %v", err)
+		}
+		if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown != 0 || gcStats.SegmentsDeleted < 1 {
+			t.Fatalf("expected ColumnAssetGC to reclaim orphaned QRBG segment cleanly, got %+v", gcStats)
+		}
+		if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+			t.Fatalf("orphaned QRBG segment %s still exists after ColumnAssetGC (err=%v)", orphanPath, err)
+		}
+		if afterBytes := segmentDirTotalBytes(t, ns.SegmentDir); afterBytes != baselineBytes {
+			t.Fatalf("segment bytes=%d want baseline=%d after ColumnAssetGC", afterBytes, baselineBytes)
+		}
+	})
 }

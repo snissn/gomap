@@ -1418,6 +1418,11 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 	// are eligible for immediate reclamation rather than waiting on a future write.
 	if c.db != nil && c.db.CommandWALEnabled() {
 		_ = c.db.CheckpointAndConvergeCommandWAL()
+		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
+				return ColumnAssetGCStats{}, allCandidates, err
+			}
+		}
 	}
 
 	if !rootpublication.StableRelativeNamespaceSupported() {
@@ -1432,6 +1437,17 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 		SegmentDetails: true,
 		CandidateRefs:  allCandidates,
 	})
+	if errors.Is(err, ErrColumnAssetReachabilityIncomplete) && len(allCandidates) > 0 &&
+		gcStats.Plan.Sources.PinnedRefs == 0 &&
+		!c.columnAssetReachabilityOlderSnapshotPinned(gcStats.Plan.PlanCommitSeq) {
+		// After durable fallback advances and no older snapshot predates the
+		// compacted manifest, unreferenced whole segments (including evacuated
+		// shared segments with untracked dead prefixes) are reclaimable without
+		// injecting partial CandidateRefs ranges.
+		gcStats, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			SegmentDetails: true,
+		})
+	}
 	if err != nil {
 		if errors.Is(err, ErrColumnAssetGCPlanStale) || errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
 			// Concurrent writer or reader changed the frontier; retry next cycle.

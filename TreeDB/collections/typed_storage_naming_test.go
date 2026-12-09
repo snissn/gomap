@@ -614,7 +614,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/typed_graph_work_epoch_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/collections/column_asset_lifecycle.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/collections/column_asset_lifecycle_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
-	{path: "TreeDB/collections/column_asset_manager.go", classification: typedStorageLegacyCompatibility, matchingLines: 34, occurrences: 55},
+	{path: "TreeDB/collections/column_asset_manager.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 58},
 	{path: "TreeDB/collections/column_asset_stream_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
 	{path: "TreeDB/collections/column_asset_mappedresource_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 12, occurrences: 12},
 	{path: "TreeDB/collections/column_asset_persistent_orphan_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 12, occurrences: 13},
@@ -808,7 +808,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/query_ready_generation_open.go", classification: typedStorageLegacyCompatibility, matchingLines: 10, occurrences: 10},
 	{path: "TreeDB/collections/query_ready_generation_open_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 19, occurrences: 19},
 	{path: "TreeDB/collections/query_ready_preparation.go", classification: typedStorageLegacyCompatibility, matchingLines: 5, occurrences: 5},
-	{path: "TreeDB/collections/query_ready_preparation_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
+	{path: "TreeDB/collections/query_ready_preparation_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 7, occurrences: 7},
 	{path: "TreeDB/collections/column_vector_graph_quantized_asset_test.go", classification: typedStorageLegacyDerived, matchingLines: 12, occurrences: 14},
 	{path: "TreeDB/collections/column_vector_graph_brq_quantized_asset_test.go", classification: typedStorageLegacyDerived, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/collections/column_vector_graph_quantized_bench_test.go", classification: typedStorageLegacyDerived, matchingLines: 3, occurrences: 6},
@@ -968,7 +968,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/docs/guides/document-ingestion.md", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	// Tiered MinLZ->ZSTD compaction and L0 columnar write buffer reference retained public schema/compaction compatibility types.
 	{path: "TreeDB/collections/column_store_tiered_compact.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 26},
-	{path: "TreeDB/collections/column_store_tiered_compact_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 25, occurrences: 26},
+	{path: "TreeDB/collections/column_store_tiered_compact_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 28, occurrences: 30},
 	// Validated float32 projection scalar/text index tests configure typed-column vector ownership via the retained public schema types.
 	{path: "TreeDB/collections/validated_float32_projection_scalar_index_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 7},
 	// JSONL migration API and CLI tests sanitize/preserve typed-storage metadata via the compatibility-retained CollectionOptions field and schema types.

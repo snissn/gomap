@@ -203,20 +203,32 @@ func TestQueryReadyBuildStreamingCancelDuringFinalLoadCleansUpAsset(t *testing.T
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	segPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), ColumnAssetRef{
-		Kind:       ColumnAssetKindQueryReadyBase,
-		Namespace:  col.Meta().Options.ColumnStore.AssetManager.Namespace,
-		Generation: identity.Generation,
-		PartID:     queryReadyBaseAssetPartID,
-		FileID:     columnAssetM12ASegmentFileID,
-	})
+	ns, err := columnAssetManagerNamespaceForRoot(d.ColumnAssetRootDir(), col.Meta().Options.ColumnStore.AssetManager.Namespace)
 	if err != nil {
-		t.Fatalf("columnAssetSegmentPath: %v", err)
+		t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
 	}
-	var beforeSize int64
-	if info, statErr := os.Stat(segPath); statErr == nil {
-		beforeSize = info.Size()
+	snapshotSegmentSizes := func() map[string]int64 {
+		sizes := make(map[string]int64)
+		entries, readErr := os.ReadDir(ns.SegmentDir)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				return sizes
+			}
+			t.Fatalf("ReadDir(%s): %v", ns.SegmentDir, readErr)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil {
+				t.Fatalf("Info(%s): %v", entry.Name(), infoErr)
+			}
+			sizes[entry.Name()] = info.Size()
+		}
+		return sizes
 	}
+	beforeSizes := snapshotSegmentSizes()
 	_, err = coordinator.prepare(ctx, queryReadyBuildRequest{
 		Kind:              queryReadyBuildBase,
 		Identity:          identity,
@@ -232,11 +244,13 @@ func TestQueryReadyBuildStreamingCancelDuringFinalLoadCleansUpAsset(t *testing.T
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if info, statErr := os.Stat(segPath); statErr == nil {
-		if info.Size() != beforeSize {
-			t.Fatalf("streamed asset was not cleaned up on post-stream cancel: size=%d want %d", info.Size(), beforeSize)
+	afterSizes := snapshotSegmentSizes()
+	if len(afterSizes) != len(beforeSizes) {
+		t.Fatalf("streamed asset segment left behind on post-stream cancel: before=%v after=%v", beforeSizes, afterSizes)
+	}
+	for name, size := range afterSizes {
+		if beforeSizes[name] != size {
+			t.Fatalf("streamed asset segment %s changed on post-stream cancel: size=%d want %d", name, size, beforeSizes[name])
 		}
-	} else if !os.IsNotExist(statErr) {
-		t.Fatalf("stat segment: %v", statErr)
 	}
 }

@@ -248,6 +248,9 @@ func (l *queryReadyColumnPreparedLifetime) finishCleanup() error {
 	} else if prepared != nil {
 		cleanupErr = prepared.Abort()
 	}
+	if l.collection != nil {
+		l.collection.unregisterPreparedQueryReadyLifetime(l)
+	}
 	l.mu.Lock()
 	l.closeErr = errors.Join(l.closeErr, cleanupErr)
 	err := l.closeErr
@@ -387,6 +390,10 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	stats.OpenDomainsConstructed = openStats.DomainsConstructed
 	stats.TotalTime = time.Since(started)
 	lifetime := &queryReadyColumnPreparedLifetime{collection: c, identity: identity, files: selectedFiles, prepared: prepared, refs: 1}
+	if err := c.registerPreparedQueryReadyLifetime(lifetime); err != nil {
+		retireErr := c.retireCollectionQueryReadyGenerationCache(identity, selectedFiles)
+		return nil, errors.Join(err, retireErr)
+	}
 	files.lifetime = lifetime
 	cleanup = false
 	return &QueryReadyColumnPreparedGeneration{files: files, stats: stats, identity: identity, lifetime: lifetime}, nil

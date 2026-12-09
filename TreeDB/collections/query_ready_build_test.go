@@ -41,7 +41,7 @@ func TestQueryReadyBuildProducesDeterministicCompleteAssetSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open-file descriptor: %v", err)
 	}
-	if descriptor.Path == "" || descriptor.Offset <= 0 || descriptor.Length != second.Asset.Ref.Length || descriptor.Identity != identity || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
+	if descriptor.Path == "" || descriptor.Offset < 0 || descriptor.Length != second.Asset.Ref.Length || descriptor.Identity != identity || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
 		t.Fatalf("incomplete nonzero-range descriptor: %+v", descriptor)
 	}
 	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
