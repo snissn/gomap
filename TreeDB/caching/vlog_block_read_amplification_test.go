@@ -230,6 +230,47 @@ func TestValueLogBlockRawLimitEligibility(t *testing.T) {
 			t.Fatalf("preferLeafPageBlockCodec(value, zstd)=(%v,%t) want (%v,false)", codec, ok, valuelog.BlockCodecZSTD)
 		}
 	})
+	t.Run("retained_bson_detection", func(t *testing.T) {
+		validDoc := []byte{
+			0x11, 0x00, 0x00, 0x00, // len = 17
+			0x02, 'a', 0x00, // string field "a"
+			0x05, 0x00, 0x00, 0x00, 't', 'e', 's', 't', 0x00,
+			0x00, // document terminator
+		}
+		emptyDoc := []byte{0x05, 0x00, 0x00, 0x00, 0x00}
+		wrongLen := append([]byte(nil), validDoc...)
+		wrongLen[0] = 0x99
+		badType := append([]byte(nil), validDoc...)
+		badType[4] = 0x7e
+		noTrailingNul := append([]byte(nil), validDoc...)
+		noTrailingNul[len(noTrailingNul)-1] = 0x01
+		noKeyNul := []byte{0x09, 0x00, 0x00, 0x00, 0x02, 'a', 'b', 'c', 0x00}
+
+		if !valueLogPayloadLooksRetainedJSONLike(validDoc) {
+			t.Fatal("expected valid BSON document to be recognized as retained document payload")
+		}
+		if !valueLogPayloadLooksRetainedJSONLike(emptyDoc) {
+			t.Fatal("expected empty BSON document to be recognized as retained document payload")
+		}
+		for _, tc := range []struct {
+			name string
+			val  []byte
+		}{
+			{name: "wrong_len", val: wrongLen},
+			{name: "bad_type", val: badType},
+			{name: "no_trailing_nul", val: noTrailingNul},
+			{name: "no_key_nul", val: noKeyNul},
+			{name: "short_binary", val: []byte{0x01, 0x02, 0x03}},
+		} {
+			if valueLogPayloadLooksRetainedJSONLike(tc.val) {
+				t.Fatalf("unexpected retained-document match for %s", tc.name)
+			}
+		}
+		recs := []valuelog.Record{{Value: validDoc}, {Value: validDoc}, {Value: validDoc}}
+		if !valueLogRecordsLookRetainedJSONLike(recs) {
+			t.Fatal("expected BSON record batch to match valueLogRecordsLookRetainedJSONLike")
+		}
+	})
 }
 
 type vlogHandoffPolicyWriter struct {

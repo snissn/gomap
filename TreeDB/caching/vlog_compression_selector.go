@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"strconv"
 	"sync"
@@ -1982,7 +1983,29 @@ func valueLogRecordsLookRetainedJSONLike(records []valuelog.Record) bool {
 	return checked > 0
 }
 
+func valueLogPayloadLooksBSONDocument(value []byte) bool {
+	n := len(value)
+	if n < 5 || value[n-1] != 0 {
+		return false
+	}
+	if int(binary.LittleEndian.Uint32(value[:4])) != n {
+		return false
+	}
+	if n == 5 {
+		return true
+	}
+	elemType := value[4]
+	if !((elemType >= 0x01 && elemType <= 0x13) || elemType == 0x7f || elemType == 0xff) {
+		return false
+	}
+	// Require a NUL-terminated element key before the trailing document NUL.
+	return bytes.IndexByte(value[5:n-1], 0) >= 0
+}
+
 func valueLogPayloadLooksRetainedJSONLike(value []byte) bool {
+	if valueLogPayloadLooksBSONDocument(value) {
+		return true
+	}
 	for i, b := range value {
 		switch b {
 		case ' ', '\n', '\r', '\t':
