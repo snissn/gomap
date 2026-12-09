@@ -13653,6 +13653,7 @@ type insertBatchExecutionOptions struct {
 	trustedFloat32Projection *trustedFloat32Projection
 	trustedRowSchema         bool
 	prepared                 *PreparedInsertBatch
+	prebuilt                 *ingestPrebuiltColumnBatch
 	templateEncoder          *TemplateV1Encoder
 	rawCommandDocuments      [][]byte
 	learnedTemplates         []templateV1LearnedTemplate
@@ -13682,7 +13683,7 @@ func (c *Collection) insertBatchWithCommandWALIntent(ids, documents [][]byte, tr
 
 func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents [][]byte, trustedValidBSON bool, templateEncoder *TemplateV1Encoder, commandWALIntent *backenddb.CommandWALIntent, execOpts insertBatchExecutionOptions) (resultIDs [][]byte, resultErr error) {
 	if c != nil && c.nativeJSON != nil {
-		if trustedValidBSON || commandWALIntent != nil || execOpts.trustedFloat32Projection != nil || execOpts.prepared != nil || execOpts.splitInsert != nil || execOpts.insertStats != nil {
+		if trustedValidBSON || commandWALIntent != nil || execOpts.trustedFloat32Projection != nil || execOpts.prepared != nil || execOpts.prebuilt != nil || execOpts.splitInsert != nil || execOpts.insertStats != nil {
 			return nil, backenddb.ErrNativeSemanticUnsupported
 		}
 		if templateEncoder != nil {
@@ -14308,6 +14309,10 @@ func (c *Collection) insertBatchOnceWithLockState(
 	if prepared := execOpts.prepared; prepared != nil && !sameCollectionMeta(preparedInsertSchemaMeta(meta), prepared.meta) {
 		closePlanningSnapshot()
 		return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", prepared.meta.Name)
+	}
+	if prebuilt := execOpts.prebuilt; prebuilt != nil && !sameCollectionMeta(preparedInsertSchemaMeta(meta), prebuilt.meta) {
+		closePlanningSnapshot()
+		return nil, errIngestPrebuiltSchemaChanged
 	}
 	if err := validateTrustedFloat32ProjectionMeta(meta, execOpts.trustedFloat32Projection); err != nil {
 		closePlanningSnapshot()
@@ -15552,6 +15557,10 @@ func (c *Collection) insertBatchNoIndex(
 		_ = snap.Close()
 		return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", prepared.meta.Name)
 	}
+	if prebuilt := execOpts.prebuilt; prebuilt != nil && !sameCollectionMeta(preparedInsertSchemaMeta(c.currentMeta()), prebuilt.meta) {
+		_ = snap.Close()
+		return nil, errIngestPrebuiltSchemaChanged
+	}
 	resultIDs, err := cloneBatchDocumentIDs(ids)
 	if err != nil {
 		_ = snap.Close()
@@ -15562,6 +15571,8 @@ func (c *Collection) insertBatchNoIndex(
 	var presortedIDs [][]byte
 	if prepared := execOpts.prepared; prepared != nil {
 		entries = prepared.entries
+	} else if prebuilt := execOpts.prebuilt; prebuilt != nil {
+		entries = prebuilt.entries
 	} else {
 		entriesPoolRef, entries = acquireNoIndexBatchEntries(len(documents))
 		defer releaseNoIndexBatchEntries(entriesPoolRef)
@@ -15629,6 +15640,7 @@ func (c *Collection) insertBatchNoIndex(
 		overlappedTypedBatch.release()
 	}()
 	overlappedTypedPrepEligible := execOpts.prepared == nil &&
+		execOpts.prebuilt == nil &&
 		execOpts.trustedFloat32Projection == nil &&
 		len(entries) > 0 &&
 		runtime.GOMAXPROCS(0) > 1 &&
@@ -15730,6 +15742,13 @@ func (c *Collection) insertBatchNoIndex(
 			retainedSemanticStreamBlocks = prepared.semanticStreamBlocks
 			retainedDeclaredRows = prepared.declaredRows
 			retainedDeclaredRowsReady = prepared.declaredRowsReady
+		} else if execOpts.prebuilt != nil {
+			prepared = execOpts.prebuilt.retained
+			retainedDocuments = prepared.documents
+			retainedTemplateRecords = prepared.templateRecords
+			retainedSemanticStreamBlocks = prepared.semanticStreamBlocks
+			retainedDeclaredRows = prepared.declaredRows
+			retainedDeclaredRowsReady = prepared.declaredRowsReady
 		} else if projection := execOpts.trustedFloat32Projection; projection != nil && projection.retainedJSON != nil {
 			retainedByID, err := validateTrustedFloat32ProjectionRetainedJSON(ids, projection)
 			if err != nil {
@@ -15763,6 +15782,8 @@ func (c *Collection) insertBatchNoIndex(
 		stats.RetainedPayloadPrepare = time.Since(phaseStart)
 		if execOpts.prepared != nil {
 			stats.RetainedPayloadPrepare = execOpts.prepared.prepareElapsed
+		} else if execOpts.prebuilt != nil {
+			stats.RetainedPayloadPrepare = execOpts.prebuilt.prepareElapsed
 		}
 		stats.RetainedPayloadRows = len(entries)
 		if retainedDeclaredRowsReady {
@@ -15945,7 +15966,7 @@ func (c *Collection) insertBatchNoIndex(
 			return nil, err
 		}
 		streamPublishTable := retainedSemanticStreamBlocks
-		if execOpts.prepared == nil {
+		if execOpts.prepared == nil && execOpts.prebuilt == nil {
 			retainedSemanticStreamTables = append(retainedSemanticStreamTables, retainedSemanticStreamBlocks)
 		}
 		phaseStart := time.Now()
@@ -16096,11 +16117,17 @@ func (c *Collection) insertBatchNoIndex(
 						if execOpts.prepared != nil {
 							return execOpts.prepared.typedBatch
 						}
+						if execOpts.prebuilt != nil {
+							return execOpts.prebuilt.typedBatch
+						}
 						return overlappedTypedBatch
 					}(),
 					preparedTypedImage: func() *preparedTypedColumnPartImage {
 						if execOpts.prepared != nil {
 							return execOpts.prepared.preparedTypedImage
+						}
+						if execOpts.prebuilt != nil {
+							return execOpts.prebuilt.preparedTypedImage
 						}
 						return overlappedTypedImage
 					}(),

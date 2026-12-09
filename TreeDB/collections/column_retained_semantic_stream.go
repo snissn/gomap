@@ -1311,6 +1311,10 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cf
 }
 
 func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocator(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool, alloc columnRetainedSemanticStreamBlockIDAllocator) (columnRetainedPayloadStorageDocuments, error) {
+	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocatorAndWorkers(cfg, ids, documents, maxOwnedBytes, localScratch, 0, alloc)
+}
+
+func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocatorAndWorkers(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool, maxWorkers int, alloc columnRetainedSemanticStreamBlockIDAllocator) (columnRetainedPayloadStorageDocuments, error) {
 	blockBudgets, err := columnRetainedSemanticStreamV1BlockBudgets(ids, documents, maxOwnedBytes, localScratch)
 	if err != nil {
 		return columnRetainedPayloadStorageDocuments{}, err
@@ -1357,6 +1361,9 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWit
 	retainedSkipTrie := columnRetainedSemanticStreamV1RetainedSkipTrieForConfig(cfg)
 	blockCount := (len(documents) + columnRetainedSemanticStreamV1BlockRows - 1) / columnRetainedSemanticStreamV1BlockRows
 	workers := columnRetainedSemanticStreamV1PrepareWorkers(blockCount)
+	if maxWorkers > 0 && workers > maxWorkers {
+		workers = maxWorkers
+	}
 	if localScratch {
 		workers = 1
 	}
