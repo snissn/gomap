@@ -645,30 +645,61 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	}
 	res, ingestErr := col.IngestFiles(ctx, files, ingestOpts)
 	if res.RowsInserted > 0 && meta.Options.RowSchema != nil {
-		// Monotonically advance any cached SERIAL counters rather than deleting
-		// keys from serialSeqMap, avoiding races with concurrent nextSerialValue.
-		dbID := mgr.BackendIdentity()
-		for _, sc := range meta.Options.RowSchema.Columns {
-			if !sc.AutoIncrement {
-				continue
-			}
-			maxVal, maxErr := seedSerialColumnMax(ctx, mgr, col, tableName, sc.Name)
-			if maxErr != nil {
-				continue
-			}
-			key := serialSeqKey{dbID: dbID, table: tableName, column: sc.Name}
-			serialSeqMu.Lock()
-			if cur, exists := serialSeqMap[key]; !exists || maxVal > cur {
-				serialSeqMap[key] = maxVal
-				_ = savePersistedSerialValue(mgr, tableName, sc.Name, maxVal)
-			}
-			serialSeqMu.Unlock()
-		}
+		reconcileCopySerialHighwater(ctx, mgr, col, tableName, meta.Options.RowSchema)
 	}
 	if ingestErr != nil && res.RowsInserted > 0 {
 		return res, fmt.Errorf("%w (committed %d rows in earlier batches)", ingestErr, res.RowsInserted)
 	}
 	return res, ingestErr
+}
+
+// reconcileCopySerialHighwater monotonically advances cached and persisted
+// SERIAL counters after COPY commits rows. Uses context.WithoutCancel so rows
+// committed before caller cancellation still advance the highwater, and folds
+// in loadPersistedSerialValue so a cache miss after restart never regresses
+// below a previously persisted sequence value.
+func reconcileCopySerialHighwater(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	tableName string,
+	schema *collections.RowSchema,
+) {
+	if mgr == nil || col == nil || schema == nil {
+		return
+	}
+	repairCtx := context.WithoutCancel(ctx)
+	dbID := mgr.BackendIdentity()
+	for _, sc := range schema.Columns {
+		if !sc.AutoIncrement {
+			continue
+		}
+		persisted, _, pErr := loadPersistedSerialValue(mgr, tableName, sc.Name)
+		if pErr != nil {
+			continue
+		}
+		maxVal, maxErr := seedSerialColumnMax(repairCtx, mgr, col, tableName, sc.Name)
+		if maxErr != nil {
+			continue
+		}
+		highwater := maxVal
+		if persisted > highwater {
+			highwater = persisted
+		}
+		key := serialSeqKey{dbID: dbID, table: tableName, column: sc.Name}
+		serialSeqMu.Lock()
+		if cur, exists := serialSeqMap[key]; exists && cur > highwater {
+			highwater = cur
+		}
+		if highwater > persisted {
+			if err := savePersistedSerialValue(mgr, tableName, sc.Name, highwater); err != nil {
+				serialSeqMu.Unlock()
+				continue
+			}
+		}
+		serialSeqMap[key] = highwater
+		serialSeqMu.Unlock()
+	}
 }
 
 func (c *sqlConn) execCopyFromFile(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {

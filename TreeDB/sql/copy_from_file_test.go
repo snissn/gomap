@@ -505,3 +505,68 @@ func TestCopyFromFile_SearchPathMatViewAndTriggerGuards(t *testing.T) {
 		t.Fatalf(`"a""b" count=%d, want 1`, qCnt)
 	}
 }
+
+func TestCopyFromFile_SerialHighwaterPreservedOnCacheMissAndCancel(t *testing.T) {
+	dataDir := t.TempDir()
+	db, mgr := ingestFilesOpenSQLDB(t, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+
+	if _, err := db.Exec(`CREATE TABLE ser_hw (id SERIAL PRIMARY KEY, label TEXT)`); err != nil {
+		t.Fatalf("create ser_hw: %v", err)
+	}
+	// Seed persisted SERIAL highwater at 10 via normal INSERT + explicit highwater persistence.
+	if _, err := db.Exec(`INSERT INTO ser_hw (label) VALUES ('init')`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+	if err := savePersistedSerialValue(mgr, "ser_hw", "id", 10); err != nil {
+		t.Fatalf("savePersistedSerialValue: %v", err)
+	}
+	// Evict in-memory cache entry to simulate a cold cache miss after restart.
+	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: "ser_hw", column: "id"}
+	serialSeqMu.Lock()
+	delete(serialSeqMap, key)
+	serialSeqMu.Unlock()
+
+	// COPY a smaller ID (id=3) on a cache miss: persisted highwater (10) MUST be preserved!
+	smallPath := filepath.Join(dataDir, "small.ndjson")
+	if err := os.WriteFile(smallPath, []byte(`{"id":3,"label":"small"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`COPY ser_hw FROM '%s' (FORMAT ndjson)`, smallPath)); err != nil {
+		t.Fatalf("COPY smaller id: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ser_hw (label) VALUES ('after_small')`); err != nil {
+		t.Fatalf("insert after small COPY: %v", err)
+	}
+	var maxID int64
+	if err := db.QueryRow(`SELECT MAX(id) FROM ser_hw`).Scan(&maxID); err != nil {
+		t.Fatalf("select max(id): %v", err)
+	}
+	if maxID != 11 {
+		t.Fatalf("after cache-miss small COPY, MAX(id) = %d, want 11 (persisted highwater 10 preserved)", maxID)
+	}
+
+	// Cancelled ctx during SERIAL reconciliation must still advance highwater past committed id=25.
+	col, err := mgr.OpenCollection("ser_hw")
+	if err != nil {
+		t.Fatalf("OpenCollection(ser_hw): %v", err)
+	}
+	bigPath := filepath.Join(dataDir, "big.ndjson")
+	if err := os.WriteFile(bigPath, []byte(`{"id":25,"label":"big"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.IngestFiles(context.Background(), []string{bigPath}, collections.IngestFilesOptions{Format: collections.IngestFilesFormatNDJSON, Workers: 1}); err != nil {
+		t.Fatalf("direct IngestFiles(id=25): %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reconcileCopySerialHighwater(canceledCtx, mgr, col, "ser_hw", col.Meta().Options.RowSchema)
+	if _, err := db.Exec(`INSERT INTO ser_hw (label) VALUES ('after_cancel_reconcile')`); err != nil {
+		t.Fatalf("insert after canceled-ctx reconcile: %v", err)
+	}
+	if err := db.QueryRow(`SELECT MAX(id) FROM ser_hw`).Scan(&maxID); err != nil {
+		t.Fatalf("select max(id) after cancel reconcile: %v", err)
+	}
+	if maxID != 26 {
+		t.Fatalf("after canceled-ctx reconcile, MAX(id) = %d, want 26", maxID)
+	}
+}
