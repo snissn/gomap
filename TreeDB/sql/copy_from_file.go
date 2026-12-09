@@ -645,14 +645,28 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	}
 	res, ingestErr := col.IngestFiles(ctx, files, ingestOpts)
 	if res.RowsInserted > 0 && meta.Options.RowSchema != nil {
+		// Monotonically advance any cached SERIAL counters rather than deleting
+		// keys from serialSeqMap, avoiding races with concurrent nextSerialValue.
 		dbID := mgr.BackendIdentity()
-		serialSeqMu.Lock()
 		for _, sc := range meta.Options.RowSchema.Columns {
-			if sc.AutoIncrement {
-				delete(serialSeqMap, serialSeqKey{dbID: dbID, table: tableName, column: sc.Name})
+			if !sc.AutoIncrement {
+				continue
 			}
+			maxVal, maxErr := seedSerialColumnMax(ctx, mgr, col, tableName, sc.Name)
+			if maxErr != nil {
+				continue
+			}
+			key := serialSeqKey{dbID: dbID, table: tableName, column: sc.Name}
+			serialSeqMu.Lock()
+			if cur, exists := serialSeqMap[key]; !exists || maxVal > cur {
+				serialSeqMap[key] = maxVal
+				_ = savePersistedSerialValue(mgr, tableName, sc.Name, maxVal)
+			}
+			serialSeqMu.Unlock()
 		}
-		serialSeqMu.Unlock()
+	}
+	if ingestErr != nil && res.RowsInserted > 0 {
+		return res, fmt.Errorf("%w (committed %d rows in earlier batches)", ingestErr, res.RowsInserted)
 	}
 	return res, ingestErr
 }

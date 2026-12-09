@@ -165,8 +165,7 @@ func expandLiteralIngestFilePaths(paths []string) ([]string, error) {
 	}
 	seen := make(map[string]struct{}, len(paths))
 	files := make([]string, 0, len(paths))
-	for _, raw := range paths {
-		p := strings.TrimSpace(raw)
+	for _, p := range paths {
 		if p == "" {
 			return nil, errors.New("collections: ingest files path cannot be empty")
 		}
@@ -441,6 +440,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				}
 				resIDs, err := c.CommitPreparedInsertBatch(batch.prepared)
 				if err != nil {
+					batch.prepared.Abandon()
 					recordErr(err)
 					continue
 				}
@@ -913,7 +913,15 @@ func (w *ingestWorkerState) processTSVStream(ctx context.Context, path string, b
 			continue
 		}
 
-		fields = splitIngestTSVLine(fields[:0], line)
+		maxFields := 0
+		if headerDone {
+			if w.schema != nil {
+				maxFields = len(w.rowMapping.tsvToSchemaIdx) + 1
+			} else if len(docCols) > 0 {
+				maxFields = len(docCols) + 1
+			}
+		}
+		fields = splitIngestTSVLineBounded(fields[:0], line, maxFields)
 		if !headerDone {
 			headerDone = true
 			if w.schema == nil && len(docCols) == 0 {
@@ -1140,7 +1148,7 @@ type ingestTSVField struct {
 	isNull bool
 }
 
-func splitIngestTSVLine(dst []ingestTSVField, line []byte) []ingestTSVField {
+func splitIngestTSVLineBounded(dst []ingestTSVField, line []byte, maxFields int) []ingestTSVField {
 	start := 0
 	for i := 0; i <= len(line); i++ {
 		if i == len(line) || line[i] == '\t' {
@@ -1149,6 +1157,9 @@ func splitIngestTSVLine(dst []ingestTSVField, line []byte) []ingestTSVField {
 				dst = append(dst, ingestTSVField{isNull: true})
 			} else {
 				dst = append(dst, ingestTSVField{data: unescapeIngestTSV(raw)})
+			}
+			if maxFields > 0 && len(dst) >= maxFields {
+				return dst
 			}
 			start = i + 1
 		}

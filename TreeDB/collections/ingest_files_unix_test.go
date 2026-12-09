@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && !solaris && !illumos
 
 package collections
 

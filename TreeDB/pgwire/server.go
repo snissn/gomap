@@ -98,13 +98,11 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 		if cfg.DefaultFormat != "" {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
 		}
-		if cfg.AllowCopyFromFile {
-			opts = append(opts, tdbsql.WithAllowCopyFromFile(true))
-		}
-		if len(cfg.CopyFromRoots) > 0 {
-			opts = append(opts, tdbsql.WithCopyFromRoots(cfg.CopyFromRoots))
-		}
 		opts = append(opts, cfg.SQLOptions...)
+		// Apply server-level COPY FROM security guardrails last so cfg.SQLOptions
+		// cannot relax AllowCopyFromFile or CopyFromRoots.
+		opts = append(opts, tdbsql.WithAllowCopyFromFile(cfg.AllowCopyFromFile))
+		opts = append(opts, tdbsql.WithCopyFromRoots(cfg.CopyFromRoots))
 		connector = tdbsql.NewConnector(mgr, opts...)
 		db = stdsql.OpenDB(connector)
 		ownsDB = true
@@ -1491,6 +1489,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
+		if p.completed {
+			if err := c.wc.writeCommandCompleteCount("COPY ", 0); err != nil {
+				return err
+			}
+			return c.wc.flush()
+		}
 		if c.tx != nil {
 			c.txHasExecutedQuery = true
 		}
@@ -1506,6 +1510,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
+		p.completed = true
 		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
 			return err
 		}

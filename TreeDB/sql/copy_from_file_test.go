@@ -100,20 +100,21 @@ func TestCopyFromFile_FailClosedAndRootTraversalSecurity(t *testing.T) {
 		t.Fatalf("allowed COPY RowsAffected=%d, want 1", n)
 	}
 
-	// ../ traversal to existing outside file rejected.
-	traversalPath := filepath.Join(allowedDir, "..", "outside", "secret.ndjson")
+	// Literal ../ traversal (without filepath.Join cleaning) to existing outside file rejected.
+	sep := string(filepath.Separator)
+	traversalPath := allowedDir + sep + ".." + sep + "outside" + sep + "secret.ndjson"
 	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, traversalPath)); !errors.Is(err, ErrCopyFromPathDenied) {
 		t.Fatalf("expected ErrCopyFromPathDenied for ../ traversal, got: %v", err)
 	}
 
-	// ../ traversal to non-existent file outside root still rejected as ErrCopyFromPathDenied.
-	missingTraversal := filepath.Join(allowedDir, "..", "outside", "does_not_exist.ndjson")
+	// Literal ../ traversal to non-existent file outside root still rejected as ErrCopyFromPathDenied.
+	missingTraversal := allowedDir + sep + ".." + sep + "outside" + sep + "does_not_exist.ndjson"
 	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, missingTraversal)); !errors.Is(err, ErrCopyFromPathDenied) {
 		t.Fatalf("expected ErrCopyFromPathDenied for missing ../ traversal, got: %v", err)
 	}
 
-	// ../ glob traversal outside root rejected.
-	globTraversal := filepath.Join(allowedDir, "..", "outside", "*.ndjson")
+	// Literal ../ glob traversal outside root rejected.
+	globTraversal := allowedDir + sep + ".." + sep + "outside" + sep + "*.ndjson"
 	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_tbl FROM '%s' (FORMAT ndjson)`, globTraversal)); !errors.Is(err, ErrCopyFromPathDenied) {
 		t.Fatalf("expected ErrCopyFromPathDenied for glob ../ traversal, got: %v", err)
 	}
@@ -160,34 +161,20 @@ func TestCopyFromFile_GlobMultiFormatOnErrorAndWorkerParity(t *testing.T) {
 			t.Fatalf("expected ON_ERROR stop failure for workers=%d", workers)
 		}
 
-		// ON_ERROR ignore on b1.json.gz + b2.ndjson + b3.tsv.
-		r1, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT json, ON_ERROR ignore, WORKERS %d, BATCH_SIZE 16)`,
-			filepath.Join(dataDir, "b1.json.gz"), workers))
+		// Single multi-file glob COPY matching b1.json.gz + b2.ndjson + b3.tsv so Workers=4 runs concurrently.
+		rAll, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (ON_ERROR ignore, WORKERS %d, BATCH_SIZE 16)`,
+			filepath.Join(dataDir, "b*"), workers))
 		if err != nil {
-			t.Fatalf("copy b1 (w=%d): %v", workers, err)
+			t.Fatalf("copy b* (w=%d): %v", workers, err)
 		}
-		n1, _ := r1.RowsAffected()
-
-		r2, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT ndjson, ON_ERROR stop, WORKERS %d, BATCH_SIZE 16)`,
-			filepath.Join(dataDir, "b2.ndjson"), workers))
-		if err != nil {
-			t.Fatalf("copy b2 (w=%d): %v", workers, err)
-		}
-		n2, _ := r2.RowsAffected()
-
-		r3, err := db.Exec(fmt.Sprintf(`COPY items FROM '%s' (FORMAT tsv, ON_ERROR stop, WORKERS %d, BATCH_SIZE 16)`,
-			filepath.Join(dataDir, "b3.tsv"), workers))
-		if err != nil {
-			t.Fatalf("copy b3 (w=%d): %v", workers, err)
-		}
-		n3, _ := r3.RowsAffected()
+		nAll, _ := rAll.RowsAffected()
 
 		var count int64
 		if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
 			t.Fatalf("count: %v", err)
 		}
-		if count != n1+n2+n3 || count != 100 {
-			t.Fatalf("workers=%d count=%d (n1=%d n2=%d n3=%d), want 100", workers, count, n1, n2, n3)
+		if count != nAll || count != 100 {
+			t.Fatalf("workers=%d count=%d (nAll=%d), want 100", workers, count, nAll)
 		}
 
 		rows, err := db.QueryContext(context.Background(), `SELECT id, kind, score FROM items ORDER BY id`)
