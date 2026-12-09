@@ -270,6 +270,9 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			if len(hybridCols) > 0 {
 				rep.HybridColumns = hybridCols
 				projectedColCount = len(hybridCols)
+			} else {
+				rep.HybridColumns = append([]string(nil), clickbenchColumnNames...)
+				projectedColCount = len(clickbenchColumnNames)
 			}
 		}
 		if _, err := sqlDB.ExecContext(ctx, ddl); err != nil {
@@ -311,6 +314,33 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			prep, prepErr := col.PrepareQueryReadyColumnGeneration(ctx, collections.QueryReadyColumnPreparationOptions{})
 			if prepErr == nil && prep != nil {
 				_ = prep.Close()
+			}
+		}
+	} else {
+		col, err := mgr.OpenCollection("hits")
+		if err != nil {
+			return rep, fmt.Errorf("open hits collection: %w", err)
+		}
+		summary := col.StorageLayoutSummary()
+		if summary.Engine != "" {
+			rep.Engine = string(summary.Engine)
+		}
+		if summary.Engine == collections.EngineHybrid {
+			meta := col.Meta()
+			var cols []collections.ColumnStoreColumn
+			if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
+				cols = meta.Options.ColumnSidecars.Columns
+			} else if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
+				cols = meta.Options.ColumnStore.Columns
+			}
+			if len(cols) > 0 {
+				names := make([]string, 0, len(cols))
+				for _, c := range cols {
+					if c.Name != "" {
+						names = append(names, c.Name)
+					}
+				}
+				rep.HybridColumns = names
 			}
 		}
 	}

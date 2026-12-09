@@ -320,4 +320,54 @@ func TestClickBenchHarnessSmoke43QueriesHybrid(t *testing.T) {
 	if rep.QueriesPassed != len(clickbenchQueries) || rep.QueriesFailed != 0 {
 		t.Fatalf("expected all %d ClickBench hybrid queries to pass, got passed=%d failed=%d", len(clickbenchQueries), rep.QueriesPassed, rep.QueriesFailed)
 	}
+
+	// Verify -skip-load inspects the stored collection metadata rather than
+	// defaulting rep.Engine to "row" and omitting HybridColumns.
+	skipRep, err := runClickBench(context.Background(), runConfig{
+		DBDir:       filepath.Join(dir, "db"),
+		Profile:     "durable",
+		Compression: "minlz",
+		MaxMemoryGB: 2,
+		SkipLoad:    true,
+		Queries:     "0,1",
+		Tries:       1,
+	})
+	if err != nil {
+		t.Fatalf("runClickBench(skip-load): %v", err)
+	}
+	if skipRep.Engine != "hybrid" {
+		t.Fatalf("skip-load Engine=%q want hybrid", skipRep.Engine)
+	}
+	if len(skipRep.HybridColumns) != 25 {
+		t.Fatalf("skip-load HybridColumns len=%d want 25 (%v)", len(skipRep.HybridColumns), skipRep.HybridColumns)
+	}
+	if skipRep.EffectiveWorkers != 0 || skipRep.EffectiveBatchSize != 0 || skipRep.EffectiveTargetBatchMB != 0 {
+		t.Fatalf("skip-load should omit effective ingest fields, got workers=%d batch=%d mb=%d",
+			skipRep.EffectiveWorkers, skipRep.EffectiveBatchSize, skipRep.EffectiveTargetBatchMB)
+	}
+	if skipRep.QueriesPassed != 2 || skipRep.QueriesFailed != 0 {
+		t.Fatalf("skip-load expected 2/2 queries passed, got passed=%d failed=%d", skipRep.QueriesPassed, skipRep.QueriesFailed)
+	}
+
+	// Verify -hybrid-columns all expands HybridColumns to all 105 columns.
+	allRep, err := runClickBench(context.Background(), runConfig{
+		DataPatterns:  filepath.Join(dir, "hits_*.tsv.gz"),
+		DBDir:         filepath.Join(dir, "db_all"),
+		Engine:        "hybrid",
+		HybridColumns: "all",
+		Profile:       "fast",
+		Compression:   "minlz",
+		Workers:       2,
+		BatchSize:     64,
+		TargetBatchMB: 8,
+		MaxMemoryGB:   2,
+		Queries:       "0",
+		Tries:         1,
+	})
+	if err != nil {
+		t.Fatalf("runClickBench(hybrid all): %v", err)
+	}
+	if len(allRep.HybridColumns) != len(clickbenchColumnNames) {
+		t.Fatalf("hybrid all HybridColumns len=%d want %d", len(allRep.HybridColumns), len(clickbenchColumnNames))
+	}
 }
