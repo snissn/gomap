@@ -124,6 +124,9 @@ func ExpandIngestFilePatterns(patterns []string) ([]string, error) {
 				if fi.IsDir() {
 					continue
 				}
+				if !fi.Mode().IsRegular() {
+					return nil, fmt.Errorf("collections: ingest path %q is not a regular file", m)
+				}
 				matchedRegular++
 				cleaned := filepath.Clean(m)
 				if _, dup := seen[cleaned]; !dup {
@@ -142,6 +145,9 @@ func ExpandIngestFilePatterns(patterns []string) ([]string, error) {
 		}
 		if fi.IsDir() {
 			return nil, fmt.Errorf("collections: ingest path %q is a directory", pat)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("collections: ingest path %q is not a regular file", pat)
 		}
 		cleaned := filepath.Clean(pat)
 		if _, dup := seen[cleaned]; !dup {
@@ -170,6 +176,9 @@ func expandLiteralIngestFilePaths(paths []string) ([]string, error) {
 		}
 		if fi.IsDir() {
 			return nil, fmt.Errorf("collections: ingest path %q is a directory", p)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("collections: ingest path %q is not a regular file", p)
 		}
 		cleaned := filepath.Clean(p)
 		if _, dup := seen[cleaned]; !dup {
