@@ -55,7 +55,10 @@ const (
 	defaultIngestFilesPreparedMaxOwned = 512 << 20 // 512 MiB
 )
 
-var ingestFilesIDNeedle = []byte(`"_id"`)
+var (
+	ingestFilesIDNeedle            = []byte(`"_id"`)
+	ingestFilesUnicodeEscapeNeedle = []byte(`\u`)
+)
 
 // IngestFilesOptions configures Collection.IngestFiles.
 type IngestFilesOptions struct {
@@ -841,13 +844,64 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				bytes:    batchBytes,
 			})
 		}
+		if !errors.Is(err, ErrPreparedInsertIneligible) && w.opts.OnError == IngestFilesOnErrorIgnore {
+			// Deferred JSON validation fallback: filter out malformed JSON rows
+			// in this batch and retry prebuilding the valid subset.
+			validIDs := make([][]byte, 0, len(ids))
+			validDocs := make([][]byte, 0, len(docs))
+			var validBytes int64
+			skipped := int64(0)
+			for i, doc := range docs {
+				if len(doc) == 0 || doc[0] != '{' || !json.Valid(doc) {
+					skipped++
+					continue
+				}
+				validIDs = append(validIDs, ids[i])
+				validDocs = append(validDocs, doc)
+				validBytes += int64(len(ids[i]) + len(doc))
+			}
+			if skipped > 0 {
+				w.rowsSkipped.Add(skipped)
+				if len(validDocs) == 0 {
+					return nil
+				}
+				prebuilt, err = w.col.prepareIngestColumnBatch(validIDs, validDocs, w.prebuildInnerWorkers)
+				if err == nil {
+					return w.sendBatch(ctx, ingestCommitBatch{
+						kind:     ingestBatchPrebuiltColumn,
+						prebuilt: prebuilt,
+						bytes:    validBytes,
+					})
+				}
+				ids, docs, batchBytes = validIDs, validDocs, validBytes
+			}
+		}
 		if errors.Is(err, ErrPreparedInsertIneligible) {
 			w.preparedIneligible.Store(true)
+			// Validate any rows that bypassed upfront json.Valid before falling back.
+			validIDs := make([][]byte, 0, len(ids))
+			validDocs := make([][]byte, 0, len(docs))
+			var validBytes int64
+			for i, doc := range docs {
+				if len(doc) == 0 || doc[0] != '{' || !json.Valid(doc) {
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: invalid JSON object in fallback batch")
+				}
+				validIDs = append(validIDs, ids[i])
+				validDocs = append(validDocs, doc)
+				validBytes += int64(len(ids[i]) + len(doc))
+			}
+			if len(validDocs) == 0 {
+				return nil
+			}
 			return w.sendBatch(ctx, ingestCommitBatch{
 				kind:  ingestBatchRawDoc,
-				ids:   ids,
-				docs:  docs,
-				bytes: batchBytes,
+				ids:   validIDs,
+				docs:  validDocs,
+				bytes: validBytes,
 			})
 		}
 		return err
@@ -949,7 +1003,14 @@ func (w *ingestWorkerState) processJSONStream(ctx context.Context, path string, 
 			}
 			continue
 		}
-		if line[0] != '{' || !json.Valid(line) {
+		deferJSONValid := w.schema == nil && w.canPrebuildColumn && !w.preparedIneligible.Load()
+		var invalidObj bool
+		if deferJSONValid {
+			invalidObj = line[0] != '{' || line[len(line)-1] != '}'
+		} else {
+			invalidObj = line[0] != '{' || !json.Valid(line)
+		}
+		if invalidObj {
 			if w.opts.OnError == IngestFilesOnErrorIgnore {
 				w.rowsSkipped.Add(1)
 				if eof {
@@ -977,7 +1038,7 @@ func (w *ingestWorkerState) processJSONStream(ctx context.Context, path string, 
 			}
 		} else {
 			var id []byte
-			if bytes.Contains(line, ingestFilesIDNeedle) || bytes.IndexByte(line, '\\') >= 0 {
+			if bytes.Contains(line, ingestFilesIDNeedle) || bytes.Contains(line, ingestFilesUnicodeEscapeNeedle) {
 				explicitID, dupID := extractIngestJSONExplicitID(line)
 				if dupID {
 					if w.opts.OnError == IngestFilesOnErrorIgnore {

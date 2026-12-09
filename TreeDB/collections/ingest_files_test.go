@@ -893,6 +893,7 @@ func TestIngestFiles_PrebuiltColumnStoreParallelAndReopen(t *testing.T) {
 			fmt.Fprintf(&sb, "{\"kind\":\"k%d\",\"seq\":%d,\"payload\":\"row-%d-%d\"}\n", r%5, f*rowsPerFile+r, f, r)
 		}
 		sb.WriteString("{not valid json\n")
+		sb.WriteString("{\"kind\":\"bad\", }\n")
 		p := filepath.Join(dir, fmt.Sprintf("col_%02d.ndjson", f))
 		if err := os.WriteFile(p, []byte(sb.String()), 0644); err != nil {
 			t.Fatalf("write %s: %v", p, err)
@@ -908,8 +909,25 @@ func TestIngestFiles_PrebuiltColumnStoreParallelAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IngestFiles: %v", err)
 	}
-	if res.RowsInserted != totalRows || res.RowsSkipped != numFiles || res.FilesProcessed != numFiles {
-		t.Fatalf("got %+v, want rows=%d skipped=%d files=%d", res, totalRows, numFiles, numFiles)
+	if res.RowsInserted != totalRows || res.RowsSkipped != 2*numFiles || res.FilesProcessed != numFiles {
+		t.Fatalf("got %+v, want rows=%d skipped=%d files=%d", res, totalRows, 2*numFiles, numFiles)
+	}
+
+	// Escaped unicode _id (\u005fid) must still be extracted cleanly.
+	escPath := filepath.Join(dir, "esc.ndjson")
+	if err := os.WriteFile(escPath, []byte("{\"\\u005fid\":\"esc1\",\"kind\":\"k0\",\"seq\":9999}\n"), 0644); err != nil {
+		t.Fatalf("write esc file: %v", err)
+	}
+	escRes, err := col.IngestFiles(context.Background(), []string{escPath}, IngestFilesOptions{
+		Format:    IngestFilesFormatNDJSON,
+		Workers:   1,
+		BatchSize: 10,
+	})
+	if err != nil || escRes.RowsInserted != 1 {
+		t.Fatalf("escaped _id ingest: res=%+v err=%v", escRes, err)
+	}
+	if doc, err := col.Get([]byte("esc1")); err != nil || len(doc) == 0 {
+		t.Fatalf("Get(esc1) len=%d err=%v", len(doc), err)
 	}
 
 	// Duplicate explicit _id inside a single prebuilt batch must be rejected.
@@ -947,7 +965,7 @@ func TestIngestFiles_PrebuiltColumnStoreParallelAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("count after reopen: %v", err)
 	}
-	if cnt != totalRows {
-		t.Fatalf("post-reopen count=%d, want %d", cnt, totalRows)
+	if cnt != totalRows+1 {
+		t.Fatalf("post-reopen count=%d, want %d", cnt, totalRows+1)
 	}
 }
