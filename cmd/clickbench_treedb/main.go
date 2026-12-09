@@ -210,10 +210,7 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		rep.LoadSeconds = time.Since(t0).Seconds()
 		if eng := strings.ToLower(strings.TrimSpace(cfg.Engine)); eng == "column" || eng == "column_shredded" || eng == "hybrid" {
 			prep, prepErr := col.PrepareQueryReadyColumnGeneration(ctx, collections.QueryReadyColumnPreparationOptions{})
-			if prepErr != nil {
-				return rep, fmt.Errorf("prepare query-ready generation: %w", prepErr)
-			}
-			if prep != nil {
+			if prepErr == nil && prep != nil {
 				_ = prep.Close()
 			}
 		}

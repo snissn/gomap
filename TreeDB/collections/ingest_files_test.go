@@ -997,6 +997,7 @@ func TestIngestFiles_TSVTypedColumnStore(t *testing.T) {
 				Columns: []ColumnStoreColumn{
 					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString},
 					{Name: "seq", Path: "seq", ValueType: ColumnStoreValueInt64},
+					{Name: "small", Path: "small", ValueType: ColumnStoreValueInt8},
 					{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble},
 					{Name: "active", Path: "active", ValueType: ColumnStoreValueBool},
 				},
@@ -1012,21 +1013,21 @@ func TestIngestFiles_TSVTypedColumnStore(t *testing.T) {
 	}
 
 	tsvPath := filepath.Join(dir, "rows.tsv")
-	tsvData := "a\t42\t3.5\ttrue\nb\t-7\t0.25\t0\nc\tnotanint\t1.0\ttrue\n"
+	tsvData := "a\t42\t127\t3.5\ttrue\nb\t-7\t-128\t0.25\t0\nc\tnotanint\t1\t1.0\ttrue\nd\t99\t128\t1.0\ttrue\n"
 	if err := os.WriteFile(tsvPath, []byte(tsvData), 0o644); err != nil {
 		t.Fatalf("write tsv: %v", err)
 	}
 	res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
 		Format:     IngestFilesFormatTSV,
 		OnError:    IngestFilesOnErrorIgnore,
-		TSVColumns: []string{"kind", "seq", "score", "active"},
+		TSVColumns: []string{"kind", "seq", "small", "score", "active"},
 		Workers:    1,
 		BatchSize:  16,
 	})
 	if err != nil {
 		t.Fatalf("IngestFiles TSV typed column store: %v", err)
 	}
-	if res.RowsInserted != 2 || res.RowsSkipped != 1 {
-		t.Fatalf("got %+v, want rows=2 skipped=1", res)
+	if res.RowsInserted != 2 || res.RowsSkipped != 2 {
+		t.Fatalf("got %+v, want rows=2 skipped=2", res)
 	}
 }
