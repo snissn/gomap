@@ -584,3 +584,83 @@ func TestIngestFiles_RowSchemaJSONRejectsUnknownFields(t *testing.T) {
 		t.Fatalf("got inserted=%d skipped=%d, want inserted=2 skipped=1", res.RowsInserted, res.RowsSkipped)
 	}
 }
+
+func TestIngestFiles_TSVOctalHexAndByteaDecoding(t *testing.T) {
+	dataDir := t.TempDir()
+	tsvPath := filepath.Join(dataDir, "escapes.tsv")
+	// Row 1: TEXT `\101\x42` -> "AB", BYTEA `\\x6869` -> "hi"
+	// Row 2: TEXT `hello` -> "hello", BYTEA `\\000\\377` -> {0x00, 0xff}
+	content := "1\t\\101\\x42\t\\\\x6869\n2\thello\t\\\\000\\\\377\n"
+	ingestFilesWritePlain(t, tsvPath, content)
+
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "txt", Type: RowColString},
+			{Name: "bin", Type: RowColBytes},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatalf("CollectionOptionsForEngine: %v", err)
+	}
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "tsv_escapes", opts)
+
+	res, err := col.IngestFiles(context.Background(), []string{tsvPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatTSV,
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(TSV escapes): %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+
+	checkRow := func(id int64, wantTxt string, wantBin []byte) {
+		t.Helper()
+		pk, err := EncodeRowPrimaryKeyID(schema.Columns[0], RowInt64(id))
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID(%d): %v", id, err)
+		}
+		row, found, err := col.GetRow(pk, nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(%d): found=%v err=%v", id, found, err)
+		}
+		if row[1].String != wantTxt {
+			t.Fatalf("row %d txt = %q, want %q", id, row[1].String, wantTxt)
+		}
+		if !bytes.Equal(row[2].Bytes, wantBin) {
+			t.Fatalf("row %d bin = %x (%q), want %x (%q)", id, row[2].Bytes, string(row[2].Bytes), wantBin, string(wantBin))
+		}
+	}
+	checkRow(1, "AB", []byte("hi"))
+	checkRow(2, "hello", []byte{0x00, 0xff})
+
+	// Invalid bytea (`\\xzz`) must fail under ON_ERROR=stop and be skipped under ON_ERROR=ignore.
+	badPath := filepath.Join(dataDir, "bad_bytea.tsv")
+	ingestFilesWritePlain(t, badPath, "3\tok\t\\\\xzz\n4\tgood\t\\\\x6f6b\n")
+	if _, err := col.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatTSV,
+		OnError: IngestFilesOnErrorStop,
+		Workers: 1,
+	}); err == nil {
+		t.Fatal("expected error for invalid TSV bytea under ON_ERROR=stop, got nil")
+	}
+
+	mgrIgn := ingestFilesOpenTestManager(t)
+	colIgn := ingestFilesCreateCollection(t, mgrIgn, "tsv_bad_bytea_ign", opts)
+	ignRes, err := colIgn.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatTSV,
+		OnError: IngestFilesOnErrorIgnore,
+		Workers: 1,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(bad bytea ON_ERROR=ignore): %v", err)
+	}
+	if ignRes.RowsInserted != 1 || ignRes.RowsSkipped != 1 {
+		t.Fatalf("got inserted=%d skipped=%d, want inserted=1 skipped=1", ignRes.RowsInserted, ignRes.RowsSkipped)
+	}
+}

@@ -1193,11 +1193,94 @@ func unescapeIngestTSV(raw []byte) []byte {
 			out = append(out, '\v')
 		case '\\':
 			out = append(out, '\\')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			val := int(raw[i] - '0')
+			for digits := 1; digits < 3 && i+1 < len(raw); digits++ {
+				next := raw[i+1]
+				if next < '0' || next > '7' {
+					break
+				}
+				i++
+				val = (val << 3) | int(next-'0')
+			}
+			out = append(out, byte(val))
+		case 'x':
+			if i+1 < len(raw) {
+				if hi, ok := ingestHexDigitValue(raw[i+1]); ok {
+					i++
+					val := hi
+					if i+1 < len(raw) {
+						if lo, ok := ingestHexDigitValue(raw[i+1]); ok {
+							i++
+							val = (val << 4) | lo
+						}
+					}
+					out = append(out, val)
+					continue
+				}
+			}
+			out = append(out, 'x')
 		default:
 			out = append(out, raw[i])
 		}
 	}
 	return out
+}
+
+func ingestHexDigitValue(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// decodeIngestPGByteaText decodes PostgreSQL bytea text input (hex `\x...` or
+// escape/plain format) after COPY-text TSV unescaping.
+func decodeIngestPGByteaText(data []byte) ([]byte, error) {
+	if len(data) >= 2 && data[0] == '\\' && (data[1] == 'x' || data[1] == 'X') {
+		hexPart := data[2:]
+		if len(hexPart)%2 != 0 {
+			return nil, fmt.Errorf("invalid hexadecimal data: odd number of digits")
+		}
+		out := make([]byte, hex.DecodedLen(len(hexPart)))
+		if _, err := hex.Decode(out, hexPart); err != nil {
+			return nil, fmt.Errorf("invalid hexadecimal data: %w", err)
+		}
+		return out, nil
+	}
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			out = append(out, data[i])
+			continue
+		}
+		if i+1 >= len(data) {
+			return nil, fmt.Errorf("invalid bytea escape sequence at end of input")
+		}
+		if data[i+1] == '\\' {
+			out = append(out, '\\')
+			i++
+			continue
+		}
+		if i+3 < len(data) && isIngestOctal(data[i+1]) && isIngestOctal(data[i+2]) && isIngestOctal(data[i+3]) {
+			v := (data[i+1]-'0')*64 + (data[i+2]-'0')*8 + (data[i+3] - '0')
+			out = append(out, v)
+			i += 3
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out, nil
+}
+
+func isIngestOctal(b byte) bool {
+	return b >= '0' && b <= '7'
 }
 
 // --- RowSchema support ---
@@ -1434,9 +1517,11 @@ func decodeIngestTextCell(raw []byte, sc RowColumnDef) (RowValue, error) {
 	case RowColString:
 		return RowString(string(raw)), nil
 	case RowColBytes:
-		cp := make([]byte, len(raw))
-		copy(cp, raw)
-		return RowBytes(cp), nil
+		decoded, err := decodeIngestPGByteaText(raw)
+		if err != nil {
+			return RowValue{}, fmt.Errorf("column %q invalid bytea: %w", sc.Name, err)
+		}
+		return RowBytes(decoded), nil
 	case RowColJSON:
 		if !json.Valid(raw) {
 			return RowValue{}, fmt.Errorf("column %q invalid JSON %q", sc.Name, string(raw))
