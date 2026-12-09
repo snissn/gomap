@@ -498,4 +498,23 @@ func TestCopyFromFile_SearchPathMatViewAndTriggerGuards(t *testing.T) {
 			}
 		}
 	}
+
+	// 5. Quoted identifier with escaped double-quotes (`"a""b"` -> `a"b`).
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE "a""b" (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create quoted table: %v", err)
+	}
+	resQ, err := conn.ExecContext(ctx, fmt.Sprintf(`COPY "a""b" FROM '%s' (FORMAT ndjson)`, ndPath))
+	if err != nil {
+		t.Fatalf(`COPY "a""b" failed: %v`, err)
+	}
+	if n, _ := resQ.RowsAffected(); n != 1 {
+		t.Fatalf(`COPY "a""b" RowsAffected=%d, want 1`, n)
+	}
+	var qCnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM "a""b"`).Scan(&qCnt); err != nil {
+		t.Fatalf(`count "a""b": %v`, err)
+	}
+	if qCnt != 1 {
+		t.Fatalf(`"a""b" count=%d, want 1`, qCnt)
+	}
 }

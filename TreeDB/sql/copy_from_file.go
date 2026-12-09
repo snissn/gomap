@@ -370,19 +370,20 @@ func isCopyIdentStart(b byte) bool {
 }
 
 func unquoteCopyToken(tok Token) string {
-	s := tok.Raw
-	if len(s) >= 2 {
-		if s[0] == '\'' && s[len(s)-1] == '\'' {
-			return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+	switch tok.Kind {
+	case TokQuotedIdent:
+		if tok.Quote != 0 {
+			return unescapeSQLQuote(tok.Raw, tok.Quote)
 		}
-		if s[0] == '"' && s[len(s)-1] == '"' {
-			return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
+		return tok.Raw
+	case TokString:
+		if decoded, err := decodeSQLStringToken(tok); err == nil {
+			return decoded
 		}
-		if s[0] == '`' && s[len(s)-1] == '`' {
-			return strings.ReplaceAll(s[1:len(s)-1], "``", "`")
-		}
+		return tok.Raw
+	default:
+		return tok.Raw
 	}
-	return s
 }
 
 // ValidateCopyFromPattern validates pattern against roots (when non-empty) and
