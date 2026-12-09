@@ -115,6 +115,8 @@ func TestClickBenchHarnessSmoke43Queries(t *testing.T) {
 	for _, q := range rep.Queries {
 		if q.Status != "ok" {
 			t.Logf("  FAIL %s: %s (sql=%s)", q.Name, q.Error, q.SQL)
+		} else if len(q.Explain) == 0 {
+			t.Errorf("  %s: expected non-empty EXPLAIN output", q.Name)
 		}
 	}
 	if rep.QueriesPassed != len(clickbenchQueries) || rep.QueriesFailed != 0 {

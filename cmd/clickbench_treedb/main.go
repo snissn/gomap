@@ -228,9 +228,15 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			SQL:   qSQL,
 		}
 		if cfg.Explain {
-			if expLines, expErr := runExplain(ctx, sqlDB, qSQL); expErr == nil {
-				qr.Explain = expLines
+			expLines, expErr := runExplain(ctx, sqlDB, qSQL)
+			if expErr != nil {
+				qr.Status = "error"
+				qr.Error = fmt.Sprintf("explain: %v", expErr)
+				rep.QueriesFailed++
+				rep.Queries = append(rep.Queries, qr)
+				continue
 			}
+			qr.Explain = expLines
 		}
 		times := make([]float64, 0, tries)
 		var qErr error
@@ -273,13 +279,25 @@ func runExplain(ctx context.Context, db *stdsql.DB, q string) ([]string, error) 
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
 	var lines []string
 	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
+		if err := rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
-		lines = append(lines, line)
+		parts := make([]string, len(cols))
+		for i, col := range cols {
+			parts[i] = fmt.Sprintf("%s=%v", col, vals[i])
+		}
+		lines = append(lines, strings.Join(parts, " | "))
 	}
 	return lines, rows.Err()
 }
