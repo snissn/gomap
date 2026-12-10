@@ -1603,9 +1603,9 @@ func TestChooseValueLogLeafBlockCodec_HonorsZSTDAndAutoPolicy(t *testing.T) {
 	}
 	db.leafLog = lane{id: leafLogLaneID}
 
-	// Block ZSTD is preserved without requiring AllowOuterLeafZSTD opt-in.
-	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); ok || got != valuelog.BlockCodecZSTD {
-		t.Fatalf("block zstd without opt-in: codec=%v ok=%t want (zstd, false)", got, ok)
+	// Block ZSTD downgrades live outer-leaf writes to LZ4 without AllowOuterLeafZSTD opt-in.
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("block zstd without opt-in: codec=%v ok=%t want (lz4, true)", got, ok)
 	}
 
 	// With AllowOuterLeafZSTD opt-in, ZSTD is preserved for block and dict modes.

@@ -1675,6 +1675,11 @@ type CommandAppendOptions struct {
 	// TrustedPayload promises that env.Payload was constructed by the matching
 	// canonical commitlog encoder so redundant payload re-decoding can be skipped.
 	TrustedPayload bool
+	// TrustedNoExternalRIDs promises (when paired with TrustedPayload) that a
+	// CommandKindRawKVBatch payload contains no RawKVOpSetRID or
+	// RawKVOpSetMaterializedRID operations, allowing encode preflight to skip
+	// full-payload validation and external-ref fence scans.
+	TrustedNoExternalRIDs bool
 	// RequireNoImplicitBarrier instructs CommandJournalPool to sync all prior
 	// lanes and emit this durable frame directly under exclusive appendRW lock
 	// so no extra implicit DurablePrefixBarrier LSN is allocated.
@@ -1800,6 +1805,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 	}
 	immutableHooks := opts.ImmutableHooks
 	trustedPayload := opts.TrustedPayload
+	trustedNoExternalRIDs := opts.TrustedNoExternalRIDs
 	var prePlan commandFrameV2Encoding
 	var preSize int
 	var hasPrePlan bool
@@ -1814,7 +1820,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 			probe.Payload = payload
 			env.Payload = payload
 		}
-		if prepared, err := prepareCommandFrameV2EncodingWithTrust(probe, trustedPayload); err == nil {
+		if prepared, err := prepareCommandFrameV2EncodingWithTrustOptions(probe, trustedPayload, trustedNoExternalRIDs); err == nil {
 			if opts.HasPayloadCRC {
 				prepared.payloadCRC = opts.PayloadCRC
 				prepared.hasPayloadCRC = true
@@ -1856,7 +1862,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 	prepareFrame := func() error {
 		if v2 {
 			var err error
-			plan, err = prepareCommandFrameV2EncodingWithTrust(probe, trustedPayload)
+			plan, err = prepareCommandFrameV2EncodingWithTrustOptions(probe, trustedPayload, trustedNoExternalRIDs)
 			if err != nil {
 				return err
 			}

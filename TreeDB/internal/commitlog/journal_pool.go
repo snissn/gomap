@@ -1277,7 +1277,7 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 		probe.Payload = payload
 		writeEnv.Payload = payload
 	}
-	if _, err := prepareCommandFrameV2EncodingWithTrust(probe, opts.TrustedPayload); err != nil {
+	if _, err := prepareCommandFrameV2EncodingWithTrustOptions(probe, opts.TrustedPayload, opts.TrustedNoExternalRIDs); err != nil {
 		return 0, false, err
 	}
 
@@ -1386,7 +1386,7 @@ func (p *CommandJournalPool) appendExplicitDurableBarrier(
 	}
 	probe := writeEnv
 	probe.LSN = 1
-	if _, err := prepareCommandFrameV2EncodingWithTrust(probe, opts.TrustedPayload); err != nil {
+	if _, err := prepareCommandFrameV2EncodingWithTrustOptions(probe, opts.TrustedPayload, opts.TrustedNoExternalRIDs); err != nil {
 		return 0, false, err
 	}
 	for {

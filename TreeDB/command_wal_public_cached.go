@@ -141,9 +141,9 @@ func (tdb *DB) appendPublicRawKVCommandPayloadPreparedRequest(prepare func() ([]
 	}
 	result, err := tdb.appendAndRegisterPublicCommandWALCapture(0, &preparedBytes, sync, pendingBookkeeping, groupWait, groupWaitObserved, func(capturedDurable bool) (uint64, error) {
 		if !measured {
-			return tdb.backend.AppendRawKVBatchPayloadCommandWALTrustedPreparedWithMode(preparePayload, publicRawKVCommandWALAppendMode(sync, capturedDurable))
+			return tdb.backend.AppendRawKVBatchPayloadCommandWALTrustedNoRIDsPreparedWithMode(preparePayload, publicRawKVCommandWALAppendMode(sync, capturedDurable))
 		}
-		lsn, requestTiming, appendErr := tdb.backend.AppendRawKVBatchPayloadCommandWALTrustedPreparedMeasuredWithMode(preparePayload, publicRawKVCommandWALAppendMode(sync, capturedDurable))
+		lsn, requestTiming, appendErr := tdb.backend.AppendRawKVBatchPayloadCommandWALTrustedNoRIDsPreparedMeasuredWithMode(preparePayload, publicRawKVCommandWALAppendMode(sync, capturedDurable))
 		requestTiming.PostAppendPendingLSNBookkeepingObserved = true
 		timing = requestTiming
 		return lsn, appendErr
@@ -936,7 +936,7 @@ func (b *commandWALPublicBatch) setViewWithMVCCInput(key, value []byte, retainRe
 		}
 	}
 	oldLen, oldCount := b.payload.Len(), b.payload.Count()
-	if b.payload.EntryRevisionsEnabled() && b.knownZeroValue(value) {
+	if b.payload.EntryRevisionsEnabled() && len(value) > 0 && value[0] == 0 && b.knownZeroValue(value) {
 		keyView, valueView, err = b.payload.AppendSetKnownZeroValue(key, value)
 	} else {
 		keyView, valueView, err = b.payload.AppendSet(key, value)

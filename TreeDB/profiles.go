@@ -525,6 +525,7 @@ func applyNoWALFastProfile(opts *Options) {
 func applyCommandWALDurableProfile(opts *Options) {
 	applyUnsafeFastLayoutProfile(opts)
 	applyBlockZSTDVLogCompressionProfile(opts)
+	opts.ValueLog.AllowOuterLeafZSTD = true
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityDurable

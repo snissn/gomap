@@ -232,6 +232,7 @@ type RawKVBatchPayloadBuilder struct {
 	payloadValueViews      bool
 	zeroSetValueViewGlobal bool
 	entryRevisions         bool
+	hasExternalRIDs        bool
 	revisionOffsets        []uint32
 	revisionOffsetInline   [rawKVRevisionOffsetInlineCap]uint32
 }
@@ -293,6 +294,7 @@ func (b *RawKVBatchPayloadBuilder) ResetWithHint(opHint, byteHint int) error {
 	b.payloadValueViews = false
 	b.zeroSetValueViewGlobal = false
 	b.entryRevisions = false
+	b.hasExternalRIDs = false
 	if b.revisionOffsets != nil {
 		b.revisionOffsets = b.revisionOffsets[:0]
 	}
@@ -351,6 +353,12 @@ func (b *RawKVBatchPayloadBuilder) resetRevisionOffsetsForHint() {
 		return
 	}
 	b.revisionOffsets = b.revisionOffsetInline[:0]
+}
+
+// HasExternalRIDs reports whether any RawKVOpSetRID or RawKVOpSetMaterializedRID
+// operation has been appended since the last ResetWithHint.
+func (b *RawKVBatchPayloadBuilder) HasExternalRIDs() bool {
+	return b != nil && b.hasExternalRIDs
 }
 
 // EntryRevisionsEnabled reports whether the builder is emitting revision-aware
@@ -794,8 +802,10 @@ func (b *RawKVBatchPayloadBuilder) Append(op RawKVOperation) (keyView, valueView
 	}
 	valueLen := len(op.Value)
 	if op.Op == RawKVOpSetRID {
+		b.hasExternalRIDs = true
 		valueLen = 8
 	} else if op.Op == RawKVOpSetMaterializedRID {
+		b.hasExternalRIDs = true
 		valueLen += 8
 	}
 	if commandFrameIntExceedsUint32(len(op.Key)) || commandFrameIntExceedsUint32(valueLen) {

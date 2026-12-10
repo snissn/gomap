@@ -175,7 +175,11 @@ func prepareCommandFrameV2EncodingTrusted(env CommandEnvelope) (commandFrameV2En
 }
 
 func prepareCommandFrameV2EncodingWithTrust(env CommandEnvelope, trustedPayload bool) (commandFrameV2Encoding, error) {
-	env, preconditions, err := prepareCommandFrameV2ForEncodeWithTrust(env, trustedPayload)
+	return prepareCommandFrameV2EncodingWithTrustOptions(env, trustedPayload, false)
+}
+
+func prepareCommandFrameV2EncodingWithTrustOptions(env CommandEnvelope, trustedPayload, trustedNoExternalRIDs bool) (commandFrameV2Encoding, error) {
+	env, preconditions, err := prepareCommandFrameV2ForEncodeWithTrustOptions(env, trustedPayload, trustedNoExternalRIDs)
 	if err != nil {
 		return commandFrameV2Encoding{}, err
 	}
@@ -255,6 +259,10 @@ func prepareCommandFrameV2ForEncode(env CommandEnvelope) (CommandEnvelope, []Com
 }
 
 func prepareCommandFrameV2ForEncodeWithTrust(env CommandEnvelope, trustedPayload bool) (CommandEnvelope, []CommandExtension, error) {
+	return prepareCommandFrameV2ForEncodeWithTrustOptions(env, trustedPayload, false)
+}
+
+func prepareCommandFrameV2ForEncodeWithTrustOptions(env CommandEnvelope, trustedPayload, trustedNoExternalRIDs bool) (CommandEnvelope, []CommandExtension, error) {
 	if !validCommandDurabilityClass(env.DurabilityClass) {
 		return CommandEnvelope{}, nil, ErrCorrupt
 	}
@@ -280,15 +288,16 @@ func prepareCommandFrameV2ForEncodeWithTrust(env CommandEnvelope, trustedPayload
 	if err := validateExternalRefs(env.ExternalRefs); err != nil {
 		return CommandEnvelope{}, nil, err
 	}
+	trustRawKVNoRIDs := trustedPayload && trustedNoExternalRIDs && env.Kind == CommandKindRawKVBatch && len(env.Payload) > 0
 	skipPayloadValidation := trustedPayload &&
 		len(env.Payload) > 0 &&
-		env.Kind != CommandKindRawKVBatch
+		(env.Kind != CommandKindRawKVBatch || trustedNoExternalRIDs)
 	if !skipPayloadValidation {
 		if err := validateCommandEnvelopePayloadV2(env); err != nil {
 			return CommandEnvelope{}, nil, err
 		}
 	}
-	preconditions, err := canonicalCommandPreconditionsV2(env)
+	preconditions, err := canonicalCommandPreconditionsV2WithTrust(env, trustRawKVNoRIDs)
 	if err != nil {
 		return CommandEnvelope{}, nil, err
 	}
@@ -537,7 +546,22 @@ func validateCommandEnvelopePayloadV2(env CommandEnvelope) error {
 }
 
 func canonicalCommandPreconditionsV2(env CommandEnvelope) ([]CommandExtension, error) {
+	return canonicalCommandPreconditionsV2WithTrust(env, false)
+}
+
+func canonicalCommandPreconditionsV2WithTrust(env CommandEnvelope, trustedNoExternalRIDs bool) ([]CommandExtension, error) {
 	if env.Kind != CommandKindRawKVBatch {
+		return append([]CommandExtension(nil), env.Preconditions...), nil
+	}
+	if trustedNoExternalRIDs {
+		for i := range env.Preconditions {
+			if env.Preconditions[i].Type == CommandExtensionExternalRefFenceV1 {
+				return nil, ErrCorrupt
+			}
+		}
+		if len(env.Preconditions) == 0 {
+			return nil, nil
+		}
 		return append([]CommandExtension(nil), env.Preconditions...), nil
 	}
 	fence, err := ExternalRefFenceV1FromRawKVPayload(env.Payload)

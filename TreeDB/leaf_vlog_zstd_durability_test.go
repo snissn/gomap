@@ -34,7 +34,7 @@ func leafVlogZSTDOptions(mode, dir string) treedb.Options {
 	if mode == "explicit_block_zstd" {
 		opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
-		opts.ValueLog.AllowOuterLeafZSTD = false
+		opts.ValueLog.AllowOuterLeafZSTD = true
 	}
 	return opts
 }

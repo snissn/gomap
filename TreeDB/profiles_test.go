@@ -309,6 +309,9 @@ func TestApplyProfile_WALOnFastKeepsWALOn(t *testing.T) {
 	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for wal_on_fast profile, got %v", opts.ValueLog.BlockCodec)
 	}
+	if opts.ValueLog.AllowOuterLeafZSTD {
+		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for wal_on_fast profile so live leaf_vlog flushes use fast LZ4")
+	}
 	if opts.ValueLog.AutoPolicy != ValueLogAutoBalanced {
 		t.Fatalf("expected ValueLog.AutoPolicy=ValueLogAutoBalanced for wal_on_fast profile, got %v", opts.ValueLog.AutoPolicy)
 	}
