@@ -3,6 +3,7 @@ package collections
 import (
 	"bufio"
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -25,10 +26,12 @@ import (
 )
 
 const (
-	globalSortMaxSpillBuckets = 256
-	globalSortMaxSamplesTotal = 262144
-	globalSortSpillBufBytes   = 64 << 10
-	globalSortMaxWorkers      = 4
+	globalSortMaxSpillBuckets               = 256
+	globalSortMaxSamplesTotal               = 262144
+	globalSortSpillBufBytes                 = 64 << 10
+	globalSortMaxWorkers                    = 4
+	defaultGlobalSortMergeMemoryBudgetBytes = 512 << 20
+	globalSortExternalRunChunkRows          = 2048
 )
 
 type globalSortKeyAtom struct {
@@ -1133,45 +1136,574 @@ func (w *globalSortSpillBucketWriter) close() error {
 	return err
 }
 
-func loadGlobalSortSpillBucket(path string, cols []ColumnStoreColumn, rowHint int) (*compactSortBucket, error) {
+func (b *compactSortBucket) estimatedBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	total := int64(len(b.idArena)) + int64(len(b.idOffsets))*8
+	for i := range b.cols {
+		c := &b.cols[i]
+		total += int64(len(c.flags))
+		total += int64(len(c.i64)) * 8
+		total += int64(len(c.u64)) * 8
+		total += int64(len(c.f64)) * 8
+		total += int64(len(c.f32)) * 4
+		total += int64(len(c.bools))
+		total += int64(len(c.codes)) * 4
+		for _, s := range c.dict {
+			total += int64(len(s)) + 16
+		}
+		if c.dictMap != nil {
+			total += int64(len(c.dictMap)) * 48
+		}
+		total += int64(len(c.fallback)) * 256
+	}
+	return total
+}
+
+func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
+	id := src.idAt(rowIdx)
+	b.idArena = append(b.idArena, id...)
+	b.idOffsets = append(b.idOffsets, len(b.idArena))
+	baseRows := b.rows
+	for ci := range b.cols {
+		dstCol := &b.cols[ci]
+		srcCol := &src.cols[ci]
+		vt := dstCol.spec.ValueType
+		if !dstCol.isCompactScalar() {
+			dstCol.fallback = append(dstCol.fallback, srcCol.fallback[rowIdx])
+			continue
+		}
+		if srcCol.flags != nil && srcCol.flags[rowIdx] != compactFlagPresent {
+			dstCol.ensureFlags(baseRows)
+			dstCol.flags = append(dstCol.flags, srcCol.flags[rowIdx])
+			switch vt {
+			case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+				dstCol.i64 = append(dstCol.i64, 0)
+			case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+				dstCol.u64 = append(dstCol.u64, 0)
+			case ColumnStoreValueDouble:
+				dstCol.f64 = append(dstCol.f64, 0)
+			case ColumnStoreValueFloat32:
+				dstCol.f32 = append(dstCol.f32, 0)
+			case ColumnStoreValueBool:
+				dstCol.bools = append(dstCol.bools, false)
+			case ColumnStoreValueString:
+				dstCol.codes = append(dstCol.codes, 0)
+			}
+			continue
+		}
+		if dstCol.flags != nil {
+			dstCol.flags = append(dstCol.flags, compactFlagPresent)
+		}
+		switch vt {
+		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+			dstCol.i64 = append(dstCol.i64, srcCol.i64[rowIdx])
+		case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+			dstCol.u64 = append(dstCol.u64, srcCol.u64[rowIdx])
+		case ColumnStoreValueDouble:
+			dstCol.f64 = append(dstCol.f64, srcCol.f64[rowIdx])
+		case ColumnStoreValueFloat32:
+			dstCol.f32 = append(dstCol.f32, srcCol.f32[rowIdx])
+		case ColumnStoreValueBool:
+			dstCol.bools = append(dstCol.bools, srcCol.bools[rowIdx])
+		case ColumnStoreValueString:
+			s := srcCol.dict[srcCol.codes[rowIdx]]
+			if dstCol.dictMap == nil {
+				dstCol.dictMap = make(map[string]uint32)
+			}
+			code, ok := dstCol.dictMap[s]
+			if !ok {
+				code = uint32(len(dstCol.dict))
+				dstCol.dict = append(dstCol.dict, s)
+				dstCol.dictMap[s] = code
+			}
+			dstCol.codes = append(dstCol.codes, code)
+		}
+	}
+	b.rows++
+}
+
+func sortCompactBucketOrder(
+	bucket *compactSortBucket,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+) ([]int, error) {
+	order := make([]int, bucket.rows)
+	for i := range order {
+		order[i] = i
+	}
+	keys := make([][]globalSortKeyAtom, bucket.rows)
+	for i := 0; i < bucket.rows; i++ {
+		k := make([]globalSortKeyAtom, len(sortColIdxInAll))
+		for si, cIdx := range sortColIdxInAll {
+			atom, err := bucket.cols[cIdx].sortAtomAt(i)
+			if err != nil {
+				return nil, err
+			}
+			k[si] = atom
+		}
+		keys[i] = k
+	}
+	sort.Slice(order, func(i, j int) bool {
+		cmp := compareGlobalSortKey(keys[order[i]], keys[order[j]], sortDirs)
+		if cmp != 0 {
+			return cmp < 0
+		}
+		return bytes.Compare(bucket.idAt(order[i]), bucket.idAt(order[j])) < 0
+	})
+	return order, nil
+}
+
+func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order []int) []byte {
+	dst = dst[:0]
+	n := len(order)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(n))
+	for _, r := range order {
+		id := bucket.idAt(r)
+		dst = appendUvarint(dst, uint64(len(id)))
+		dst = append(dst, id...)
+	}
+
+	var localDict []string
+	localDictMap := make(map[string]uint32)
+	for ci := range bucket.cols {
+		col := &bucket.cols[ci]
+		vt := col.spec.ValueType
+		if vt == ColumnStoreValueString {
+			localDict = localDict[:0]
+			clear(localDictMap)
+			flags := make([]uint8, n)
+			codes := make([]uint32, n)
+			allPresent := true
+			for i, r := range order {
+				if col.flags != nil && col.flags[r] != compactFlagPresent {
+					flags[i] = col.flags[r]
+					allPresent = false
+					continue
+				}
+				flags[i] = compactFlagPresent
+				s := col.dict[col.codes[r]]
+				code, ok := localDictMap[s]
+				if !ok {
+					code = uint32(len(localDict))
+					localDict = append(localDict, s)
+					localDictMap[s] = code
+				}
+				codes[i] = code
+			}
+			if allPresent {
+				dst = append(dst, 0)
+			} else {
+				dst = append(dst, 1)
+				dst = append(dst, flags...)
+			}
+			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(localDict)))
+			for _, s := range localDict {
+				dst = appendUvarint(dst, uint64(len(s)))
+				dst = append(dst, s...)
+			}
+			for i := 0; i < n; i++ {
+				if allPresent || flags[i] == compactFlagPresent {
+					dst = appendUvarint(dst, uint64(codes[i]))
+				}
+			}
+			continue
+		}
+		if col.flags == nil {
+			switch vt {
+			case ColumnStoreValueInt64:
+				dst = append(dst, 0)
+				for _, r := range order {
+					dst = binary.LittleEndian.AppendUint64(dst, uint64(col.i64[r]))
+				}
+				continue
+			case ColumnStoreValueBool:
+				dst = append(dst, 0)
+				for _, r := range order {
+					if col.bools[r] {
+						dst = append(dst, 1)
+					} else {
+						dst = append(dst, 0)
+					}
+				}
+				continue
+			}
+		}
+		dst = append(dst, 2)
+		for _, r := range order {
+			dst = encodeDeclaredValueBinary(dst, col.valueAt(r))
+		}
+	}
+	return dst
+}
+
+func writeSortedExternalRunFile(
+	path string,
+	bucket *compactSortBucket,
+	order []int,
+	chunkRows int,
+) error {
+	if chunkRows <= 0 {
+		chunkRows = globalSortExternalRunChunkRows
+	}
+	fh, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
+	var rawBuf []byte
+	var compBuf []byte
+	var hdr [4]byte
+	for start := 0; start < len(order); start += chunkRows {
+		end := start + chunkRows
+		if end > len(order) {
+			end = len(order)
+		}
+		rawBuf = encodeCompactBucketSpillChunk(rawBuf, bucket, order[start:end])
+		maxComp := s2.MaxEncodedLen(len(rawBuf))
+		if cap(compBuf) < maxComp {
+			compBuf = make([]byte, maxComp)
+		}
+		comp := s2.Encode(compBuf[:maxComp], rawBuf)
+		binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp)))
+		if _, err := bw.Write(hdr[:]); err != nil {
+			_ = fh.Close()
+			return err
+		}
+		if _, err := bw.Write(comp); err != nil {
+			_ = fh.Close()
+			return err
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		_ = fh.Close()
+		return err
+	}
+	return fh.Close()
+}
+
+type globalSortSpillStream struct {
+	file    *os.File
+	br      *bufio.Reader
+	hdr     [4]byte
+	compBuf []byte
+	rawBuf  []byte
+}
+
+func openGlobalSortSpillStream(path string) (*globalSortSpillStream, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
-	br := bufio.NewReaderSize(f, globalSortSpillBufBytes)
-	bucket := newCompactSortBucket(cols, rowHint)
-	var hdr [4]byte
-	var compBuf []byte
-	var rawBuf []byte
+	return &globalSortSpillStream{
+		file: f,
+		br:   bufio.NewReaderSize(f, globalSortSpillBufBytes),
+	}, nil
+}
+
+func (s *globalSortSpillStream) nextChunk() ([]byte, bool, error) {
+	_, err := io.ReadFull(s.br, s.hdr[:])
+	if errors.Is(err, io.EOF) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	compLen := int(binary.LittleEndian.Uint32(s.hdr[:]))
+	if cap(s.compBuf) < compLen {
+		s.compBuf = make([]byte, compLen)
+	} else {
+		s.compBuf = s.compBuf[:compLen]
+	}
+	if _, err := io.ReadFull(s.br, s.compBuf); err != nil {
+		return nil, false, err
+	}
+	decoded, err := s2.Decode(s.rawBuf, s.compBuf)
+	if err != nil {
+		return nil, false, fmt.Errorf("collections: global sort-merge decompress spill chunk: %w", err)
+	}
+	s.rawBuf = decoded[:0]
+	return decoded, true, nil
+}
+
+func (s *globalSortSpillStream) close() error {
+	if s == nil || s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file = nil
+	return err
+}
+
+type externalRunCursor struct {
+	path   string
+	stream *globalSortSpillStream
+	cols   []ColumnStoreColumn
+	chunk  *compactSortBucket
+	pos    int
+	curKey []globalSortKeyAtom
+}
+
+func (rc *externalRunCursor) advance(sortColIdxInAll []int) (bool, error) {
+	rc.pos++
+	for rc.chunk == nil || rc.pos >= rc.chunk.rows {
+		raw, ok, err := rc.stream.nextChunk()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			_ = rc.stream.close()
+			_ = os.Remove(rc.path)
+			rc.chunk = nil
+			return false, nil
+		}
+		b := newCompactSortBucket(rc.cols, 0)
+		if err := decodeGlobalSortSpillChunkIntoBucket(raw, b); err != nil {
+			return false, err
+		}
+		b.sealDictionaries()
+		rc.chunk = b
+		rc.pos = 0
+	}
+	if len(rc.curKey) != len(sortColIdxInAll) {
+		rc.curKey = make([]globalSortKeyAtom, len(sortColIdxInAll))
+	}
+	for si, cIdx := range sortColIdxInAll {
+		atom, err := rc.chunk.cols[cIdx].sortAtomAt(rc.pos)
+		if err != nil {
+			return false, err
+		}
+		rc.curKey[si] = atom
+	}
+	return true, nil
+}
+
+func (rc *externalRunCursor) closeAndRemove() {
+	if rc == nil {
+		return
+	}
+	if rc.stream != nil {
+		_ = rc.stream.close()
+	}
+	if rc.path != "" {
+		_ = os.Remove(rc.path)
+	}
+}
+
+type externalRunMergeHeap struct {
+	cursors  []*externalRunCursor
+	sortDirs []ColumnSortDirection
+}
+
+func (h *externalRunMergeHeap) Len() int { return len(h.cursors) }
+func (h *externalRunMergeHeap) Less(i, j int) bool {
+	cmp := compareGlobalSortKey(h.cursors[i].curKey, h.cursors[j].curKey, h.sortDirs)
+	if cmp != 0 {
+		return cmp < 0
+	}
+	return bytes.Compare(h.cursors[i].chunk.idAt(h.cursors[i].pos), h.cursors[j].chunk.idAt(h.cursors[j].pos)) < 0
+}
+func (h *externalRunMergeHeap) Swap(i, j int) {
+	h.cursors[i], h.cursors[j] = h.cursors[j], h.cursors[i]
+}
+func (h *externalRunMergeHeap) Push(x any) { h.cursors = append(h.cursors, x.(*externalRunCursor)) }
+func (h *externalRunMergeHeap) Pop() any {
+	old := h.cursors
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	h.cursors = old[:n-1]
+	return item
+}
+
+func processSpillBucketBounded(
+	ctx context.Context,
+	bucketPath string,
+	spillDir string,
+	bucketIdx int,
+	cols []ColumnStoreColumn,
+	rowAssetIdx []int,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+	targetRows int,
+	splitThreshold int,
+	memBudget int64,
+	emitPart func(*compactBucketRowView) error,
+) error {
+	stream, err := openGlobalSortSpillStream(bucketPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = stream.close()
+		_ = os.Remove(bucketPath)
+	}()
+
+	var runPaths []string
+	defer func() {
+		for _, p := range runPaths {
+			_ = os.Remove(p)
+		}
+	}()
+
+	runChunkRows := targetRows / 4
+	if runChunkRows < 64 {
+		runChunkRows = 64
+	}
+	if runChunkRows > globalSortExternalRunChunkRows {
+		runChunkRows = globalSortExternalRunChunkRows
+	}
+
+	curBucket := newCompactSortBucket(cols, 0)
+	flushRun := func() error {
+		if curBucket.rows == 0 {
+			return nil
+		}
+		curBucket.sealDictionaries()
+		order, err := sortCompactBucketOrder(curBucket, sortColIdxInAll, sortDirs)
+		if err != nil {
+			return err
+		}
+		runPath := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d_run_%04d.spill", bucketIdx, len(runPaths)))
+		if err := writeSortedExternalRunFile(runPath, curBucket, order, runChunkRows); err != nil {
+			return err
+		}
+		runPaths = append(runPaths, runPath)
+		curBucket = newCompactSortBucket(cols, 0)
+		return nil
+	}
+
 	for {
-		_, err := io.ReadFull(br, hdr[:])
-		if errors.Is(err, io.EOF) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		raw, ok, err := stream.nextChunk()
+		if err != nil {
+			return err
+		}
+		if !ok {
 			break
 		}
-		if err != nil {
-			return nil, err
+		if err := decodeGlobalSortSpillChunkIntoBucket(raw, curBucket); err != nil {
+			return err
 		}
-		compLen := int(binary.LittleEndian.Uint32(hdr[:]))
-		if cap(compBuf) < compLen {
-			compBuf = make([]byte, compLen)
-		} else {
-			compBuf = compBuf[:compLen]
-		}
-		if _, err := io.ReadFull(br, compBuf); err != nil {
-			return nil, err
-		}
-		decoded, err := s2.Decode(rawBuf, compBuf)
-		if err != nil {
-			return nil, fmt.Errorf("collections: global sort-merge decompress spill chunk: %w", err)
-		}
-		rawBuf = decoded[:0]
-		if err := decodeGlobalSortSpillChunkIntoBucket(decoded, bucket); err != nil {
-			return nil, err
+		if curBucket.estimatedBytes() >= memBudget {
+			if err := flushRun(); err != nil {
+				return err
+			}
 		}
 	}
-	bucket.sealDictionaries()
-	return bucket, nil
+	_ = stream.close()
+	_ = os.Remove(bucketPath)
+
+	// Fast path: entire bucket stayed within memBudget in memory (zero external runs).
+	if len(runPaths) == 0 {
+		if curBucket.rows == 0 {
+			return nil
+		}
+		curBucket.sealDictionaries()
+		if curBucket.rows > splitThreshold {
+			order, err := sortCompactBucketOrder(curBucket, sortColIdxInAll, sortDirs)
+			if err != nil {
+				return err
+			}
+			for start := 0; start < len(order); start += targetRows {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				end := start + targetRows
+				if end > len(order) {
+					end = len(order)
+				}
+				if err := emitPart(&compactBucketRowView{
+					bucket:      curBucket,
+					order:       order[start:end],
+					rowAssetIdx: rowAssetIdx,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return emitPart(&compactBucketRowView{
+			bucket:      curBucket,
+			rowAssetIdx: rowAssetIdx,
+		})
+	}
+
+	// Spill any trailing rows as the final sorted run before K-way merge.
+	if curBucket.rows > 0 {
+		if err := flushRun(); err != nil {
+			return err
+		}
+	}
+	curBucket = nil
+
+	// Single external run: stream chunks directly into bounded L1 parts.
+	// Multiple external runs: streaming K-way min-heap merge into bounded L1 parts.
+	cursors := make([]*externalRunCursor, 0, len(runPaths))
+	defer func() {
+		for _, rc := range cursors {
+			rc.closeAndRemove()
+		}
+	}()
+	h := &externalRunMergeHeap{sortDirs: sortDirs}
+	for _, rp := range runPaths {
+		rs, err := openGlobalSortSpillStream(rp)
+		if err != nil {
+			return err
+		}
+		rc := &externalRunCursor{
+			path:   rp,
+			stream: rs,
+			cols:   cols,
+			pos:    -1,
+		}
+		cursors = append(cursors, rc)
+		hasRow, err := rc.advance(sortColIdxInAll)
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			heap.Push(h, rc)
+		}
+	}
+
+	outBucket := newCompactSortBucket(cols, 0)
+	emitOut := func() error {
+		if outBucket.rows == 0 {
+			return nil
+		}
+		outBucket.sealDictionaries()
+		err := emitPart(&compactBucketRowView{
+			bucket:      outBucket,
+			rowAssetIdx: rowAssetIdx,
+		})
+		outBucket = newCompactSortBucket(cols, 0)
+		return err
+	}
+
+	for h.Len() > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rc := heap.Pop(h).(*externalRunCursor)
+		outBucket.appendRowFrom(rc.chunk, rc.pos)
+		hasMore, err := rc.advance(sortColIdxInAll)
+		if err != nil {
+			return err
+		}
+		if hasMore {
+			heap.Push(h, rc)
+		}
+		if outBucket.rows >= targetRows || (outBucket.rows > 0 && outBucket.estimatedBytes() >= memBudget) {
+			if err := emitOut(); err != nil {
+				return err
+			}
+		}
+	}
+	return emitOut()
 }
 
 func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
@@ -1487,6 +2019,100 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if splitThreshold < targetRows+1 {
 		splitThreshold = targetRows + 1
 	}
+	memBudget := opts.GlobalSortMergeMemoryBudgetBytes
+	if memBudget <= 0 {
+		memBudget = defaultGlobalSortMergeMemoryBudgetBytes
+	}
+
+	emitPart := func(rowView *compactBucketRowView) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		partRows := rowView.Len()
+		if partRows == 0 {
+			return nil
+		}
+		targetGen := state.manifest.Generation + 1 + uint64(len(waveItems))
+		prepCfg := state.cfg.copy()
+		prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
+		prepCfg.ActiveManifest = &prevIdentity
+		allowCompactionZSTD := false
+		if opts.TypedColumnCompression != "" {
+			if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+				allowCompactionZSTD = true
+			} else {
+				prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+			}
+		}
+		prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, rowView)
+		if err != nil {
+			return err
+		}
+		if prepared.stableResourcesRequired || prepared.stableResources != nil {
+			if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
+				if prepared.stableResources != nil {
+					prepared.stableResources.Release()
+					prepared.stableResources = nil
+				}
+				if !prepared.stableResourcesRequired {
+					err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
+				}
+				return err
+			}
+		}
+
+		var locWin columnPrimaryRowLocatorWaveWindow
+		if !omitPK {
+			locatorDocs := make([]columnWriteDocument, partRows)
+			for i := 0; i < partRows; i++ {
+				locatorDocs[i].ID = bytes.Clone(rowView.bucket.idAt(rowView.rawRow(i)))
+			}
+			locWin = columnPrimaryRowLocatorWaveWindow{
+				generation:        targetGen,
+				appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+			}
+			if allowRange {
+				winPlan := ColumnPublishPlan{
+					Operation:             ColumnPublishOperationInsert,
+					AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+					UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
+					Rows:                  partRows,
+				}
+				if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRange(winPlan, locatorDocs); ok &&
+					!columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey, waveLocators) {
+					canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, allGenSet)
+					if err != nil {
+						if prepared.stableResources != nil {
+							prepared.stableResources.Release()
+							prepared.stableResources = nil
+						}
+						if !prepared.stableResourcesRequired {
+							err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
+						}
+						return err
+					}
+					if canEmit {
+						locWin.hasRange = true
+						locWin.rangeValue = r
+						locWin.firstKey = bytes.Clone(firstKey)
+						locWin.lastKey = bytes.Clone(lastKey)
+						locatorDocs = nil
+					}
+				}
+			}
+			if !locWin.hasRange {
+				locWin.documents = locatorDocs
+			}
+			waveLocators = append(waveLocators, locWin)
+		}
+
+		waveItems = append(waveItems, wavePreparedItem{
+			prepared: prepared,
+			rows:     partRows,
+			locator:  locWin,
+		})
+		return nil
+	}
 
 	for b := 0; b < bucketCount; b++ {
 		if err := ctx.Err(); err != nil {
@@ -1497,148 +2123,22 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			_ = os.Remove(w.path)
 			continue
 		}
-		bucket, err := loadGlobalSortSpillBucket(w.path, state.cfg.Columns, w.rows)
-		_ = os.Remove(w.path)
-		if err != nil {
+		if err := processSpillBucketBounded(
+			ctx,
+			w.path,
+			spillDir,
+			b,
+			state.cfg.Columns,
+			rowAssetIdx,
+			sortColIdxInAll,
+			sortDirs,
+			targetRows,
+			splitThreshold,
+			memBudget,
+			emitPart,
+		); err != nil {
 			return stats, true, cleanupWave(err)
 		}
-		if bucket.rows == 0 {
-			continue
-		}
-
-		var subOrders [][]int
-		if bucket.rows > splitThreshold {
-			order := make([]int, bucket.rows)
-			for i := range order {
-				order[i] = i
-			}
-			// Sort within oversized bucket by composite sort key so sub-chunks
-			// maintain non-overlapping sort-key ranges.
-			keys := make([][]globalSortKeyAtom, bucket.rows)
-			for i := 0; i < bucket.rows; i++ {
-				k := make([]globalSortKeyAtom, len(sortColIdxInAll))
-				for si, cIdx := range sortColIdxInAll {
-					atom, aErr := bucket.cols[cIdx].sortAtomAt(i)
-					if aErr != nil {
-						return stats, true, cleanupWave(aErr)
-					}
-					k[si] = atom
-				}
-				keys[i] = k
-			}
-			sort.Slice(order, func(i, j int) bool {
-				cmp := compareGlobalSortKey(keys[order[i]], keys[order[j]], sortDirs)
-				if cmp != 0 {
-					return cmp < 0
-				}
-				return bytes.Compare(bucket.idAt(order[i]), bucket.idAt(order[j])) < 0
-			})
-			keys = nil
-			for start := 0; start < len(order); start += targetRows {
-				end := start + targetRows
-				if end > len(order) {
-					end = len(order)
-				}
-				subOrders = append(subOrders, order[start:end])
-			}
-		} else {
-			subOrders = [][]int{nil}
-		}
-
-		for _, ord := range subOrders {
-			if err := ctx.Err(); err != nil {
-				return stats, true, cleanupWave(err)
-			}
-			rowView := &compactBucketRowView{
-				bucket:      bucket,
-				order:       ord,
-				rowAssetIdx: rowAssetIdx,
-			}
-			partRows := rowView.Len()
-			if partRows == 0 {
-				continue
-			}
-			targetGen := state.manifest.Generation + 1 + uint64(len(waveItems))
-			prepCfg := state.cfg.copy()
-			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
-			prepCfg.ActiveManifest = &prevIdentity
-			allowCompactionZSTD := false
-			if opts.TypedColumnCompression != "" {
-				if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-					allowCompactionZSTD = true
-				} else {
-					prepCfg.TypedColumnCompression = opts.TypedColumnCompression
-				}
-			}
-			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, rowView)
-			if err != nil {
-				return stats, true, cleanupWave(err)
-			}
-			if prepared.stableResourcesRequired || prepared.stableResources != nil {
-				if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
-					if prepared.stableResources != nil {
-						prepared.stableResources.Release()
-						prepared.stableResources = nil
-					}
-					if !prepared.stableResourcesRequired {
-						err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
-					}
-					return stats, true, cleanupWave(err)
-				}
-			}
-
-			var locWin columnPrimaryRowLocatorWaveWindow
-			if !omitPK {
-				locatorDocs := make([]columnWriteDocument, partRows)
-				for i := 0; i < partRows; i++ {
-					locatorDocs[i].ID = bytes.Clone(bucket.idAt(rowView.rawRow(i)))
-				}
-				locWin = columnPrimaryRowLocatorWaveWindow{
-					generation:        targetGen,
-					appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-				}
-				if allowRange {
-					winPlan := ColumnPublishPlan{
-						Operation:             ColumnPublishOperationInsert,
-						AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-						UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
-						Rows:                  partRows,
-					}
-					if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRange(winPlan, locatorDocs); ok &&
-						!columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey, waveLocators) {
-						canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, allGenSet)
-						if err != nil {
-							if prepared.stableResources != nil {
-								prepared.stableResources.Release()
-								prepared.stableResources = nil
-							}
-							if !prepared.stableResourcesRequired {
-								err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
-							}
-							return stats, true, cleanupWave(err)
-						}
-						if canEmit {
-							locWin.hasRange = true
-							locWin.rangeValue = r
-							locWin.firstKey = bytes.Clone(firstKey)
-							locWin.lastKey = bytes.Clone(lastKey)
-							locatorDocs = nil
-						}
-					}
-				}
-				if !locWin.hasRange {
-					locWin.documents = locatorDocs
-				}
-				waveLocators = append(waveLocators, locWin)
-			}
-
-			waveItems = append(waveItems, wavePreparedItem{
-				prepared: prepared,
-				rows:     partRows,
-				locator:  locWin,
-			})
-		}
-		bucket = nil
 		if bucketCount > 4 {
 			runtime.GC()
 		}

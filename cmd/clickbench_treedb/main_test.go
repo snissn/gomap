@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -605,12 +606,28 @@ func TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity(t *testing.T) {
 			}
 		}
 		if !reflect.DeepEqual(hRows, cRows) {
-			// Check whether tie-breaking on equal ORDER BY keys caused permutation (e.g. Q15/Q16/Q18/Q24/Q26/Q30-Q35).
 			if len(hRows) != len(cRows) {
 				t.Fatalf("Q%d row count mismatch:\nhybrid=%d\ncolumn=%d", idx, len(hRows), len(cRows))
 			}
-			// For deterministic single-row / unique-key queries (Q0-Q7, Q19, Q20, Q29), require exact match.
-			if idx <= 7 || idx == 19 || idx == 20 || idx == 29 {
+			// Q7 orders only by COUNT(*) DESC, so equal-count groups (e.g.
+			// AdvEngineID 1, 2, 3 all with count=60) may appear in any order;
+			// compare exact sorted multisets.
+			if idx == 7 {
+				sortRows := func(rows [][]string) []string {
+					out := make([]string, len(rows))
+					for i, r := range rows {
+						out[i] = strings.Join(r, "\x00")
+					}
+					sort.Strings(out)
+					return out
+				}
+				if !reflect.DeepEqual(sortRows(hRows), sortRows(cRows)) {
+					t.Fatalf("Q7 multiset mismatch:\nhybrid=%v\ncolumn=%v", hRows, cRows)
+				}
+				continue
+			}
+			// For deterministic single-row / unique-key queries (Q0-Q6, Q19, Q20, Q29), require exact match.
+			if idx <= 6 || idx == 19 || idx == 20 || idx == 29 {
 				t.Fatalf("Q%d result mismatch:\nhybrid=%v\ncolumn=%v", idx, hRows, cRows)
 			}
 		}

@@ -280,3 +280,114 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 		})
 	}
 }
+
+func TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	d := openGlobalSortCompactTestDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Payload", Path: "Payload", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	meta := &CollectionMeta{
+		Name: "skewed_hits",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				Columns:                 cols,
+				SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("skewed_hits")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert 10 batches where EVERY row shares identical CounterID=62 and
+	// EventDate="2013-07-14", forcing splitter collapse into 1 skewed bucket,
+	// while UserID spans [1..600] unsorted across batches.
+	const numBatches = 10
+	const rowsPerBatch = 60
+	wantUsers := make([]int64, 0, numBatches*rowsPerBatch)
+	seq := 0
+	for b := 0; b < numBatches; b++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		for i := 0; i < rowsPerBatch; i++ {
+			uid := int64((i*numBatches + b) + 1)
+			wantUsers = append(wantUsers, uid)
+			ids[i] = []byte(fmt.Sprintf("sk-%06d", seq))
+			docs[i] = []byte(fmt.Sprintf(`{"CounterID":62,"EventDate":"2013-07-14","UserID":%d,"Payload":"payload-value-%04d-xxxxxxxxxxxxxxxx"}`, uid, seq))
+			seq++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", b, err)
+		}
+	}
+
+	// Enforce a tight 16 KiB memory budget so Phase 3 MUST spill multiple
+	// bounded external sorted runs and stream K-way merge them into disjoint L1 parts.
+	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:             true,
+		GlobalSortMerge:                  true,
+		TargetMergedPartRows:             150,
+		GlobalSortMergeMemoryBudgetBytes: 16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(skewed + tight budget): %v", err)
+	}
+	if !cStats.Compacted || cStats.RowsCompacted != len(wantUsers) {
+		t.Fatalf("unexpected compact stats: %+v", cStats)
+	}
+	if cStats.PartsAfter < 4 {
+		t.Fatalf("expected >= 4 bounded L1 parts, got %d", cStats.PartsAfter)
+	}
+
+	// Verify exact row parity AND that selective UserID predicate prunes parts!
+	var gotUsers []int64
+	_, err = col.ScanProjectedColumnsParallel(ctx, []string{"UserID"}, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+		gotUsers = append(gotUsers, batch.Columns[0].Int64s...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("full scan: %v", err)
+	}
+	sort.Slice(wantUsers, func(i, j int) bool { return wantUsers[i] < wantUsers[j] })
+	sort.Slice(gotUsers, func(i, j int) bool { return gotUsers[i] < gotUsers[j] })
+	if len(gotUsers) != len(wantUsers) {
+		t.Fatalf("len=%d want %d", len(gotUsers), len(wantUsers))
+	}
+	for i := range wantUsers {
+		if gotUsers[i] != wantUsers[i] {
+			t.Fatalf("user[%d]=%d want %d", i, gotUsers[i], wantUsers[i])
+		}
+	}
+
+	pruneStats, err := col.ScanProjectedColumnsParallel(ctx, []string{"UserID"}, ColumnarBatchScanOptions{
+		Workers: 2,
+		ZonePredicates: []ColumnZonePredicate{
+			{Column: "UserID", Op: ColumnZoneOpEq, IntVal: 42},
+		},
+	}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+	if err != nil {
+		t.Fatalf("selective scan: %v", err)
+	}
+	if pruneStats.PartsPruned == 0 {
+		t.Fatalf("expected PartsPruned > 0 on UserID=42 across externally merged L1 parts, got scanned=%d pruned=%d", pruneStats.PartsScanned, pruneStats.PartsPruned)
+	}
+}
