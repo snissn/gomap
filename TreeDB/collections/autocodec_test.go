@@ -172,12 +172,8 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 	}
 }
 
-func TestAutoCodecCompressionPolicyNormalizationAndDefaultInvariance(t *testing.T) {
-	if TypedColumnCompressionPolicyAuto != "auto" {
-		t.Fatalf("TypedColumnCompressionPolicyAuto=%q want %q", TypedColumnCompressionPolicyAuto, "auto")
-	}
-
-	// Default policy must stay unchanged (lz4/zstd) with invariant SchemaHash.
+func TestAutoCodecColumnStorePolicyFailClosedAndDefaultsUnchanged(t *testing.T) {
+	// Default policy must stay unchanged (lz4/zstd).
 	defaultCfg := testColumnStoreConfig(nil)
 	defaultNorm, err := normalizeColumnStoreConfig("events", defaultCfg)
 	if err != nil {
@@ -193,31 +189,11 @@ func TestAutoCodecCompressionPolicyNormalizationAndDefaultInvariance(t *testing.
 		t.Fatalf("default TypedColumnSectionCompression=%q want %q", defaultNorm.TypedColumnSectionCompression, ColumnStoreTypedColumnCompressionZSTD)
 	}
 
-	// Explicit "auto" policy normalizes cleanly, is idempotent, and distinguishes SchemaHash.
+	// ColumnStoreConfig must fail closed on "auto" until the column block writer
+	// is wired to invoke EncodeAutoBlock.
 	autoCfg := testColumnStoreConfig(nil)
-	autoCfg.CompressionPolicy = TypedColumnCompressionPolicyAuto
-	autoNorm, err := normalizeColumnStoreConfig("events", autoCfg)
-	if err != nil {
-		t.Fatalf("normalizeColumnStoreConfig(auto): %v", err)
-	}
-	if autoNorm.CompressionPolicy != TypedColumnCompressionPolicyAuto {
-		t.Fatalf("auto CompressionPolicy=%q want %q", autoNorm.CompressionPolicy, TypedColumnCompressionPolicyAuto)
-	}
-	if autoNorm.SchemaHash == defaultNorm.SchemaHash {
-		t.Fatalf("auto policy SchemaHash=%x should differ from default=%x", autoNorm.SchemaHash, defaultNorm.SchemaHash)
-	}
-	renorm, err := normalizeColumnStoreConfig("events", autoNorm)
-	if err != nil {
-		t.Fatalf("re-normalizeColumnStoreConfig(auto): %v", err)
-	}
-	if !columnStoreConfigEqual(autoNorm, renorm) {
-		t.Fatalf("auto policy re-normalization was not idempotent")
-	}
-
-	// Invalid policy still fails closed.
-	badCfg := testColumnStoreConfig(nil)
-	badCfg.CompressionPolicy = TypedColumnCompressionPolicy("auto_bogus")
-	if _, err := normalizeColumnStoreConfig("events", badCfg); err == nil {
-		t.Fatal("expected unsupported CompressionPolicy to fail closed")
+	autoCfg.CompressionPolicy = TypedColumnCompressionPolicy("auto")
+	if _, err := normalizeColumnStoreConfig("events", autoCfg); err == nil {
+		t.Fatal("expected CompressionPolicy=\"auto\" to fail closed until block-writer integration lands")
 	}
 }

@@ -227,10 +227,6 @@ const (
 	// (smallest on-disk footprint and fastest cold reads).
 	TypedColumnTieredCompression TypedColumnCompressionPolicy = "tiered_minlz_to_zstd"
 	TieredMinLZToZSTD            TypedColumnCompressionPolicy = TypedColumnTieredCompression
-	// TypedColumnCompressionPolicyAuto selects per-block AutoCodec admission
-	// (Raw / MinLZ / ZSTD) for catalog-level columnar policies and external
-	// split consumers.
-	TypedColumnCompressionPolicyAuto TypedColumnCompressionPolicy = "auto"
 )
 
 const (
@@ -581,7 +577,7 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		out.ProfileSupport = ColumnStoreProfileDurableOnly
 	}
 	switch out.CompressionPolicy {
-	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression, TypedColumnCompressionPolicyAuto:
+	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression:
 	default:
 		return nil, fmt.Errorf("collections: unsupported typed-column compression policy %q", out.CompressionPolicy)
 	}
