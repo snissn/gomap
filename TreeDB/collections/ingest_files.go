@@ -32,11 +32,12 @@ import (
 type IngestFilesFormat string
 
 const (
-	IngestFilesFormatAuto   IngestFilesFormat = ""
-	IngestFilesFormatJSON   IngestFilesFormat = "json"
-	IngestFilesFormatNDJSON IngestFilesFormat = "ndjson"
-	IngestFilesFormatJSONL  IngestFilesFormat = "jsonl"
-	IngestFilesFormatTSV    IngestFilesFormat = "tsv"
+	IngestFilesFormatAuto    IngestFilesFormat = ""
+	IngestFilesFormatJSON    IngestFilesFormat = "json"
+	IngestFilesFormatNDJSON  IngestFilesFormat = "ndjson"
+	IngestFilesFormatJSONL   IngestFilesFormat = "jsonl"
+	IngestFilesFormatTSV     IngestFilesFormat = "tsv"
+	IngestFilesFormatParquet IngestFilesFormat = "parquet"
 )
 
 // IngestFilesOnError controls behavior when malformed records are encountered.
@@ -62,7 +63,7 @@ var (
 
 // IngestFilesOptions configures Collection.IngestFiles.
 type IngestFilesOptions struct {
-	// Format overrides per-file extension detection ("", "json", "ndjson", "jsonl", "tsv").
+	// Format overrides per-file extension detection ("", "json", "ndjson", "jsonl", "tsv", "parquet").
 	Format IngestFilesFormat
 	// OnError controls malformed record handling ("stop" [default] or "ignore").
 	OnError IngestFilesOnError
@@ -83,6 +84,10 @@ type IngestFilesOptions struct {
 	// TSVHasHeader treats the first non-empty line of each TSV file as a header
 	// row (skipped when TSVColumns is provided, or used as column names when empty).
 	TSVHasHeader bool
+	// ParquetColumns optionally supplies a projection list of top-level column
+	// names for Parquet files. When empty, all columns are read; when set, only
+	// the named top-level columns are projected from Parquet row groups.
+	ParquetColumns []string
 	// DisablePreparedInsert forces fallback to InsertBatch instead of PrepareInsertBatchOwned.
 	DisablePreparedInsert bool
 	// PreparedMaxOwnedBytes overrides the per-batch memory budget passed to
@@ -202,7 +207,7 @@ func hasIngestGlobMeta(path string) bool {
 func normalizeIngestFilesOptions(opts IngestFilesOptions) (IngestFilesOptions, error) {
 	opts.Format = IngestFilesFormat(strings.ToLower(strings.TrimSpace(string(opts.Format))))
 	switch opts.Format {
-	case IngestFilesFormatAuto, IngestFilesFormatJSON, IngestFilesFormatNDJSON, IngestFilesFormatJSONL, IngestFilesFormatTSV:
+	case IngestFilesFormatAuto, IngestFilesFormatJSON, IngestFilesFormatNDJSON, IngestFilesFormatJSONL, IngestFilesFormatTSV, IngestFilesFormatParquet:
 	default:
 		return opts, fmt.Errorf("collections: unsupported ingest format %q", opts.Format)
 	}
@@ -242,7 +247,13 @@ func normalizeIngestFilesOptions(opts IngestFilesOptions) (IngestFilesOptions, e
 }
 
 func detectIngestFileFormat(path string, override IngestFilesFormat) (format IngestFilesFormat, isGzip bool) {
+	if override == IngestFilesFormatParquet {
+		return IngestFilesFormatParquet, false
+	}
 	lower := strings.ToLower(path)
+	if override == IngestFilesFormatAuto && strings.HasSuffix(lower, ".parquet") {
+		return IngestFilesFormatParquet, false
+	}
 	if strings.HasSuffix(lower, ".gz") {
 		isGzip = true
 		lower = strings.TrimSuffix(lower, ".gz")
@@ -364,12 +375,17 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		return IngestFilesResult{}, fmt.Errorf("collections: generate ingest id prefix: %w", err)
 	}
 
-	workerCount := normOpts.Workers
-	if workerCount > len(files) {
-		workerCount = len(files)
+	hasParquet := false
+	for _, f := range files {
+		if fmtKind, _ := detectIngestFileFormat(f, normOpts.Format); fmtKind == IngestFilesFormatParquet {
+			hasParquet = true
+			break
+		}
 	}
-	if workerCount < 1 {
-		workerCount = 1
+	if hasParquet && schema != nil && len(normOpts.ParquetColumns) > 0 {
+		if _, err := buildIngestRowSchemaMapping(schema, normOpts.ParquetColumns); err != nil {
+			return IngestFilesResult{}, err
+		}
 	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -389,11 +405,169 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		})
 	}
 
-	fileCh := make(chan string, len(files))
-	for _, f := range files {
-		fileCh <- f
+	var (
+		filesProcessed     atomic.Int64
+		rowsSkipped        atomic.Int64
+		bytesRead          atomic.Int64
+		rowsInserted       atomic.Int64
+		preparedIneligible atomic.Bool
+	)
+
+	var (
+		taskCh           chan ingestTask
+		workerCount      int
+		feederWG         sync.WaitGroup
+		openedParquetMu  sync.Mutex
+		openedParquetAll []*ingestParquetFileState
+	)
+	closeAllOpenedParquet := func() {
+		openedParquetMu.Lock()
+		all := openedParquetAll
+		openedParquetAll = nil
+		openedParquetMu.Unlock()
+		for _, fs := range all {
+			fs.closeFile()
+		}
 	}
-	close(fileCh)
+	defer closeAllOpenedParquet()
+
+	if !hasParquet {
+		workerCount = normOpts.Workers
+		if workerCount > len(files) {
+			workerCount = len(files)
+		}
+		if workerCount < 1 {
+			workerCount = 1
+		}
+		taskCh = make(chan ingestTask, len(files))
+		for _, f := range files {
+			taskCh <- ingestTask{path: f}
+		}
+		close(taskCh)
+	} else if len(files) <= ingestParquetMaxOpenFiles {
+		tasks := make([]ingestTask, 0, len(files))
+		for _, f := range files {
+			if fmtKind, _ := detectIngestFileFormat(f, normOpts.Format); fmtKind != IngestFilesFormatParquet {
+				tasks = append(tasks, ingestTask{path: f})
+				continue
+			}
+			fs, openErr := openIngestParquetFile(f, schema, rowMapping, colTypes, normOpts, nil)
+			if openErr != nil {
+				if normOpts.OnError == IngestFilesOnErrorIgnore {
+					rowsSkipped.Add(1)
+					continue
+				}
+				return IngestFilesResult{
+					FilesProcessed: int(filesProcessed.Load()),
+					RowsInserted:   rowsInserted.Load(),
+					RowsSkipped:    rowsSkipped.Load(),
+					BytesRead:      bytesRead.Load(),
+					WallDuration:   time.Since(start),
+				}, openErr
+			}
+			if fs == nil {
+				// File skipped under OnError=ignore due to missing required columns.
+				continue
+			}
+			if fs.skippedRows > 0 {
+				rowsSkipped.Add(fs.skippedRows)
+				fs.closeFile()
+				continue
+			}
+			numRG := len(fs.rowGroups)
+			if numRG == 0 {
+				fs.closeFile()
+				filesProcessed.Add(1)
+				bytesRead.Add(fs.fileSize)
+				continue
+			}
+			openedParquetAll = append(openedParquetAll, fs)
+			for rgIdx := 0; rgIdx < numRG; rgIdx++ {
+				tasks = append(tasks, ingestTask{
+					parquetFile: fs,
+					rowGroupIdx: rgIdx,
+				})
+			}
+		}
+		workerCount = normOpts.Workers
+		if workerCount > len(tasks) {
+			workerCount = len(tasks)
+		}
+		if workerCount < 1 {
+			workerCount = 1
+		}
+		taskCh = make(chan ingestTask, len(tasks))
+		for _, t := range tasks {
+			taskCh <- t
+		}
+		close(taskCh)
+	} else {
+		workerCount = normOpts.Workers
+		if workerCount < 1 {
+			workerCount = 1
+		}
+		taskCh = make(chan ingestTask, workerCount*2)
+		openSem := make(chan struct{}, ingestParquetMaxOpenFiles)
+		feederWG.Add(1)
+		go func() {
+			defer feederWG.Done()
+			defer close(taskCh)
+			for _, f := range files {
+				if workerCtx.Err() != nil {
+					return
+				}
+				if fmtKind, _ := detectIngestFileFormat(f, normOpts.Format); fmtKind != IngestFilesFormatParquet {
+					select {
+					case taskCh <- ingestTask{path: f}:
+					case <-workerCtx.Done():
+						return
+					}
+					continue
+				}
+				select {
+				case openSem <- struct{}{}:
+				case <-workerCtx.Done():
+					return
+				}
+				fs, openErr := openIngestParquetFile(f, schema, rowMapping, colTypes, normOpts, openSem)
+				if openErr != nil {
+					<-openSem
+					if normOpts.OnError == IngestFilesOnErrorIgnore {
+						rowsSkipped.Add(1)
+						continue
+					}
+					recordErr(openErr)
+					return
+				}
+				if fs == nil {
+					<-openSem
+					continue
+				}
+				if fs.skippedRows > 0 {
+					rowsSkipped.Add(fs.skippedRows)
+					fs.closeFile()
+					continue
+				}
+				numRG := len(fs.rowGroups)
+				if numRG == 0 {
+					fs.closeFile()
+					filesProcessed.Add(1)
+					bytesRead.Add(fs.fileSize)
+					continue
+				}
+				openedParquetMu.Lock()
+				openedParquetAll = append(openedParquetAll, fs)
+				openedParquetMu.Unlock()
+				for rgIdx := 0; rgIdx < numRG; rgIdx++ {
+					select {
+					case taskCh <- ingestTask{parquetFile: fs, rowGroupIdx: rgIdx}:
+					case <-workerCtx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	canPrebuildColumn := schema == nil &&
 		docFormat == DocumentFormatJSON &&
@@ -414,14 +588,6 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	}
 	commitCh := make(chan ingestCommitBatch, commitChCap)
 	sealCh := make(chan PreparedInsertSealReceipt, workerCount*2)
-
-	var (
-		filesProcessed     atomic.Int64
-		rowsSkipped        atomic.Int64
-		bytesRead          atomic.Int64
-		rowsInserted       atomic.Int64
-		preparedIneligible atomic.Bool
-	)
 
 	canTryPrepared := !canPrebuildColumn &&
 		schema == nil &&
@@ -664,11 +830,24 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				commitCh:             commitCh,
 				rowsSkipped:          &rowsSkipped,
 			}
-			for path := range fileCh {
+			for task := range taskCh {
 				if workerCtx.Err() != nil {
 					return
 				}
-				nRead, fileErr := st.processFile(workerCtx, path)
+				if task.parquetFile != nil {
+					rgErr := st.processParquetRowGroup(workerCtx, task.parquetFile, task.rowGroupIdx)
+					if rgErr != nil {
+						recordErr(rgErr)
+						return
+					}
+					if task.parquetFile.remainingRowGroups.Add(-1) == 0 {
+						task.parquetFile.closeFile()
+						filesProcessed.Add(1)
+						bytesRead.Add(task.parquetFile.fileSize)
+					}
+					continue
+				}
+				nRead, fileErr := st.processFile(workerCtx, task.path)
 				bytesRead.Add(nRead)
 				if fileErr != nil {
 					recordErr(fileErr)
@@ -686,6 +865,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	}
 
 	workerWG.Wait()
+	feederWG.Wait()
+	closeAllOpenedParquet()
 	close(commitCh)
 	commitWG.Wait()
 	close(sealCh)

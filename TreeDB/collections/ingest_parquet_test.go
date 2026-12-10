@@ -1,0 +1,976 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/deprecated"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+)
+
+type parquetTestNestedMeta struct {
+	Host   string `parquet:"host"`
+	Region string `parquet:"region,optional"`
+}
+
+type parquetTestRichRow struct {
+	ID         string                 `parquet:"_id"`
+	RowNum     int64                  `parquet:"row_num"`
+	SmallInt   int32                  `parquet:"small_int"`
+	UnsignedID uint64                 `parquet:"unsigned_id"`
+	Score      *float64               `parquet:"score,optional"`
+	Ratio      float32                `parquet:"ratio"`
+	Active     bool                   `parquet:"active"`
+	Service    string                 `parquet:"service"`
+	Note       *string                `parquet:"note,optional"`
+	RawBytes   []byte                 `parquet:"raw_bytes"`
+	UTF8Bytes  []byte                 `parquet:"utf8_bytes"`
+	TSMillis   int64                  `parquet:"ts_millis,timestamp(millisecond)"`
+	TSMicros   int64                  `parquet:"ts_micros,timestamp(microsecond)"`
+	TSNanos    int64                  `parquet:"ts_nanos,timestamp(nanosecond)"`
+	EventDate  int32                  `parquet:"event_date,date"`
+	ReqUUID    [16]byte               `parquet:"req_uuid,uuid"`
+	Amount     int64                  `parquet:"amount,decimal(2:10)"`
+	Tags       []string               `parquet:"tags,list"`
+	Labels     []string               `parquet:"labels"`
+	Attrs      map[string]string      `parquet:"attrs"`
+	Meta       *parquetTestNestedMeta `parquet:"meta,optional"`
+}
+
+func writeParquetRichFile(t *testing.T, path string, groups [][]parquetTestRichRow) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	w := parquet.NewGenericWriter[parquetTestRichRow](f)
+	for gi, rows := range groups {
+		if _, err := w.Write(rows); err != nil {
+			t.Fatalf("write row group %d: %v", gi, err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatalf("flush row group %d: %v", gi, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close parquet writer: %v", err)
+	}
+}
+
+func strPtr(s string) *string   { return &s }
+func f64Ptr(v float64) *float64 { return &v }
+func makeTestUUID(b byte) [16]byte {
+	var u [16]byte
+	for i := range u {
+		u[i] = byte(i + int(b))
+	}
+	return u
+}
+
+func TestIngestFiles_ParquetDetectFormatNeverGzip(t *testing.T) {
+	cases := []struct {
+		path     string
+		override IngestFilesFormat
+		wantFmt  IngestFilesFormat
+		wantGz   bool
+	}{
+		{"data/events.parquet", IngestFilesFormatAuto, IngestFilesFormatParquet, false},
+		{"data/EVENTS.PARQUET", IngestFilesFormatAuto, IngestFilesFormatParquet, false},
+		{"data/events.dat", IngestFilesFormatParquet, IngestFilesFormatParquet, false},
+		{"data/events.parquet.gz", IngestFilesFormatParquet, IngestFilesFormatParquet, false},
+		// Auto mode must NOT strip .gz to treat .parquet.gz as Parquet.
+		{"data/events.parquet.gz", IngestFilesFormatAuto, IngestFilesFormatNDJSON, true},
+		{"data/events.tsv.gz", IngestFilesFormatAuto, IngestFilesFormatTSV, true},
+	}
+	for _, tc := range cases {
+		gotFmt, gotGz := detectIngestFileFormat(tc.path, tc.override)
+		if gotFmt != tc.wantFmt || gotGz != tc.wantGz {
+			t.Errorf("detectIngestFileFormat(%q, %q) = (%q, %v), want (%q, %v)",
+				tc.path, tc.override, gotFmt, gotGz, tc.wantFmt, tc.wantGz)
+		}
+	}
+}
+
+func TestIngestFiles_ParquetTypesAndNestingParity(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "rich_multi_rg.parquet")
+
+	baseTime := time.Date(2026, 6, 15, 12, 34, 56, 123456789, time.UTC)
+	dayEpoch := int32(time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC).Unix() / 86400)
+	u0 := makeTestUUID(0x10)
+	u1 := makeTestUUID(0x20)
+	u2 := makeTestUUID(0x30)
+	u3 := makeTestUUID(0x40)
+
+	rawNonUTF8 := []byte{0x00, 0xFF, 0x01, 0xFE, 0x80}
+	rawUTF8Looking := []byte("plain_ascii_bytes")
+
+	groups := [][]parquetTestRichRow{
+		{
+			{
+				ID:         "doc-0",
+				RowNum:     100,
+				SmallInt:   -7,
+				UnsignedID: 9001,
+				Score:      f64Ptr(98.5),
+				Ratio:      0.25,
+				Active:     true,
+				Service:    "auth\"svc\nline",
+				Note:       strPtr("first note"),
+				RawBytes:   rawNonUTF8,
+				UTF8Bytes:  rawUTF8Looking,
+				TSMillis:   baseTime.UnixMilli(),
+				TSMicros:   baseTime.UnixMicro(),
+				TSNanos:    baseTime.UnixNano(),
+				EventDate:  dayEpoch,
+				ReqUUID:    u0,
+				Amount:     12345, // 123.45
+				Tags:       []string{"prod", "us-east"},
+				Labels:     []string{"v1", "canary"},
+				Attrs:      map[string]string{"env": "prod", "method": "POST"},
+				Meta:       &parquetTestNestedMeta{Host: "node-1", Region: "us-east-1"},
+			},
+			{
+				ID:         "doc-1",
+				RowNum:     200,
+				SmallInt:   42,
+				UnsignedID: 9002,
+				Score:      f64Ptr(math.NaN()),
+				Ratio:      float32(math.Inf(1)),
+				Active:     false,
+				Service:    "billing",
+				Note:       nil,
+				RawBytes:   []byte{0xDE, 0xAD},
+				UTF8Bytes:  []byte("ok"),
+				TSMillis:   baseTime.Add(time.Second).UnixMilli(),
+				TSMicros:   baseTime.Add(time.Second).UnixMicro(),
+				TSNanos:    baseTime.Add(time.Second).UnixNano(),
+				EventDate:  dayEpoch + 1,
+				ReqUUID:    u1,
+				Amount:     -50, // -0.50
+				Tags:       []string{},
+				Labels:     nil,
+				Attrs:      map[string]string{},
+				Meta:       nil,
+			},
+		},
+		{
+			{
+				ID:         "doc-2",
+				RowNum:     300,
+				SmallInt:   0,
+				UnsignedID: 9003,
+				Score:      f64Ptr(math.Inf(-1)),
+				Ratio:      -1.5,
+				Active:     true,
+				Service:    "search",
+				Note:       strPtr("third"),
+				RawBytes:   []byte{0x01, 0x02, 0x03},
+				UTF8Bytes:  []byte("hello"),
+				TSMillis:   baseTime.Add(2 * time.Second).UnixMilli(),
+				TSMicros:   baseTime.Add(2 * time.Second).UnixMicro(),
+				TSNanos:    baseTime.Add(2 * time.Second).UnixNano(),
+				EventDate:  dayEpoch + 2,
+				ReqUUID:    u2,
+				Amount:     0, // 0.00
+				Tags:       []string{"alpha"},
+				Labels:     []string{"blue"},
+				Attrs:      map[string]string{"k1": "v1"},
+				Meta:       &parquetTestNestedMeta{Host: "node-2"},
+			},
+			{
+				ID:         "doc-3",
+				RowNum:     400,
+				SmallInt:   12,
+				UnsignedID: 9004,
+				Score:      nil,
+				Ratio:      3.5,
+				Active:     false,
+				Service:    "ingest",
+				Note:       nil,
+				RawBytes:   []byte{},
+				UTF8Bytes:  []byte{},
+				TSMillis:   baseTime.Add(3 * time.Second).UnixMilli(),
+				TSMicros:   baseTime.Add(3 * time.Second).UnixMicro(),
+				TSNanos:    baseTime.Add(3 * time.Second).UnixNano(),
+				EventDate:  dayEpoch + 3,
+				ReqUUID:    u3,
+				Amount:     5, // 0.05
+				Tags:       nil,
+				Labels:     []string{"green"},
+				Attrs:      nil,
+				Meta:       &parquetTestNestedMeta{Host: "node-3", Region: "eu-west-1"},
+			},
+		},
+	}
+	writeParquetRichFile(t, pqPath, groups)
+
+	// 1. ColumnStore (ENGINE = column) + reopen durability check.
+	t.Run("ColumnStore_AndReopen", func(t *testing.T) {
+		dbDir := t.TempDir()
+		enableColumnRetainedPlacementCommandWAL(t, dbDir)
+		openMgr := func() (*backenddb.DB, *CollectionManager) {
+			d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			return d, NewCollectionManager(d)
+		}
+		d1, mgr1 := openMgr()
+		colOpts := CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				Columns: []ColumnStoreColumn{
+					{Name: "row_num", Path: "row_num", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "service", Path: "service", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "ts_nanos", Path: "ts_nanos", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		}
+		col1 := ingestFilesCreateCollection(t, mgr1, "rich_col", colOpts)
+		res, err := col1.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Workers:   2,
+			BatchSize: 2,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(ColumnStore): %v", err)
+		}
+		if res.FilesProcessed != 1 || res.RowsInserted != 4 || res.RowsSkipped != 0 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if err := mgr1.Close(); err != nil {
+			t.Fatalf("mgr1.Close: %v", err)
+		}
+		if err := d1.Close(); err != nil {
+			t.Fatalf("d1.Close: %v", err)
+		}
+
+		// Reopen and verify every field of doc-0 and doc-1!
+		d2, mgr2 := openMgr()
+		defer func() {
+			_ = mgr2.Close()
+			_ = d2.Close()
+		}()
+		col2, err := mgr2.OpenCollection("rich_col")
+		if err != nil {
+			t.Fatalf("OpenCollection after reopen: %v", err)
+		}
+		rawDoc0, err := col2.Get([]byte("doc-0"))
+		if err != nil {
+			t.Fatalf("Get(doc-0): %v", err)
+		}
+		var doc0 map[string]any
+		dec := json.NewDecoder(bytes.NewReader(rawDoc0))
+		dec.UseNumber()
+		if err := dec.Decode(&doc0); err != nil {
+			t.Fatalf("decode doc-0 JSON %s: %v", string(rawDoc0), err)
+		}
+		if doc0["service"] != "auth\"svc\nline" {
+			t.Fatalf("doc-0 service = %q", doc0["service"])
+		}
+		if doc0["event_date"] != "2026-06-15" {
+			t.Fatalf("doc-0 event_date = %v, want 2026-06-15", doc0["event_date"])
+		}
+		if doc0["ts_nanos"].(json.Number).String() != fmt.Sprintf("%d", baseTime.UnixNano()) {
+			t.Fatalf("doc-0 ts_nanos = %v, want %d", doc0["ts_nanos"], baseTime.UnixNano())
+		}
+		if doc0["ts_millis"] != baseTime.Truncate(time.Millisecond).Format(time.RFC3339Nano) {
+			t.Fatalf("doc-0 ts_millis = %v, want %s", doc0["ts_millis"], baseTime.Truncate(time.Millisecond).Format(time.RFC3339Nano))
+		}
+		// Raw binary columns (non-UTF8 and UTF8-looking) without STRING logical type MUST be base64 encoded in JSON.
+		if got, want := doc0["raw_bytes"], base64.StdEncoding.EncodeToString(rawNonUTF8); got != want {
+			t.Fatalf("doc-0 raw_bytes = %v, want base64 %q", got, want)
+		}
+		if got, want := doc0["utf8_bytes"], base64.StdEncoding.EncodeToString(rawUTF8Looking); got != want {
+			t.Fatalf("doc-0 utf8_bytes = %v, want base64 %q", got, want)
+		}
+		if doc0["req_uuid"] != "10111213-1415-1617-1819-1a1b1c1d1e1f" {
+			t.Fatalf("doc-0 req_uuid = %v", doc0["req_uuid"])
+		}
+		if doc0["amount"].(json.Number).String() != "123.45" {
+			t.Fatalf("doc-0 amount = %v, want 123.45", doc0["amount"])
+		}
+		attrs0, ok := doc0["attrs"].(map[string]any)
+		if !ok || attrs0["env"] != "prod" || attrs0["method"] != "POST" {
+			t.Fatalf("doc-0 attrs = %#v", doc0["attrs"])
+		}
+		if !reflect.DeepEqual(doc0["tags"], []any{"prod", "us-east"}) {
+			t.Fatalf("doc-0 tags = %#v", doc0["tags"])
+		}
+		if !reflect.DeepEqual(doc0["labels"], []any{"v1", "canary"}) {
+			t.Fatalf("doc-0 labels = %#v", doc0["labels"])
+		}
+		meta0, ok := doc0["meta"].(map[string]any)
+		if !ok || meta0["host"] != "node-1" || meta0["region"] != "us-east-1" {
+			t.Fatalf("doc-0 meta = %#v", doc0["meta"])
+		}
+
+		// doc-1 has NaN score and +Inf ratio -> both MUST map safely to null in JSON.
+		rawDoc1, err := col2.Get([]byte("doc-1"))
+		if err != nil {
+			t.Fatalf("Get(doc-1): %v", err)
+		}
+		var doc1 map[string]any
+		if err := json.Unmarshal(rawDoc1, &doc1); err != nil {
+			t.Fatalf("unmarshal doc-1: %v", err)
+		}
+		if doc1["score"] != nil || doc1["ratio"] != nil || doc1["note"] != nil || doc1["meta"] != nil {
+			t.Fatalf("doc-1 expected nulls for NaN/Inf/nil fields: score=%v ratio=%v note=%v meta=%v",
+				doc1["score"], doc1["ratio"], doc1["note"], doc1["meta"])
+		}
+		if doc1["amount"] != -0.5 {
+			t.Fatalf("doc-1 amount = %v, want -0.5", doc1["amount"])
+		}
+	})
+
+	// 1b. ColumnStore with explicit typed ColumnStoreValueBytes column.
+	t.Run("ColumnStore_TypedBytesColumn", func(t *testing.T) {
+		dbDir := t.TempDir()
+		enableColumnRetainedPlacementCommandWAL(t, dbDir)
+		d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		t.Cleanup(func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		})
+		colOpts := CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				Columns: []ColumnStoreColumn{
+					{Name: "row_num", Path: "row_num", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "raw_bytes", Path: "raw_bytes", ValueType: ColumnStoreValueBytes, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		}
+		col := ingestFilesCreateCollection(t, mgr, "typed_bytes_col", colOpts)
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Workers: 2})
+		if err != nil {
+			t.Fatalf("IngestFiles(ColumnStoreValueBytes): %v", err)
+		}
+		if res.RowsInserted != 4 {
+			t.Fatalf("RowsInserted=%d, want 4", res.RowsInserted)
+		}
+		gotDoc, err := col.Get([]byte("doc-0"))
+		if err != nil {
+			t.Fatalf("Get(doc-0): %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(gotDoc, &m); err != nil {
+			t.Fatalf("unmarshal %s: %v", string(gotDoc), err)
+		}
+		wantByteArr := []any{float64(0), float64(255), float64(1), float64(254), float64(128)}
+		if !reflect.DeepEqual(m["raw_bytes"], wantByteArr) {
+			t.Fatalf("doc-0 raw_bytes = %#v, want %#v", m["raw_bytes"], wantByteArr)
+		}
+	})
+
+	// 2. EngineRow & EngineHybrid direct []RowValue fast path (zero JSON roundtrip, raw RowColBytes).
+	for _, eng := range []CollectionEngine{EngineRow, EngineHybrid} {
+		t.Run(string(eng), func(t *testing.T) {
+			dbDir := t.TempDir()
+			if eng == EngineHybrid {
+				enableColumnRetainedPlacementCommandWAL(t, dbDir)
+			}
+			d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			t.Cleanup(func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			})
+			schema := &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "_id", Type: RowColString, PrimaryKey: true},
+					{Name: "row_num", Type: RowColInt64},
+					{Name: "small_int", Type: RowColInt64},
+					{Name: "unsigned_id", Type: RowColUint64},
+					{Name: "score", Type: RowColFloat64, Nullable: true},
+					{Name: "ratio", Type: RowColFloat64, Nullable: true},
+					{Name: "active", Type: RowColBool},
+					{Name: "service", Type: RowColString},
+					{Name: "note", Type: RowColString, Nullable: true},
+					{Name: "raw_bytes", Type: RowColBytes},
+					{Name: "utf8_bytes", Type: RowColBytes},
+					{Name: "ts_millis", Type: RowColString},
+					{Name: "ts_micros", Type: RowColInt64},
+					{Name: "ts_nanos", Type: RowColInt64},
+					{Name: "event_date", Type: RowColString},
+					{Name: "req_uuid", Type: RowColString},
+					{Name: "amount", Type: RowColFloat64},
+					{Name: "tags", Type: RowColJSON, Nullable: true},
+					{Name: "labels", Type: RowColJSON, Nullable: true},
+					{Name: "attrs", Type: RowColJSON, Nullable: true},
+					{Name: "meta", Type: RowColJSON, Nullable: true},
+				},
+			}
+			preset := EnginePresetConfig{RowSchema: schema}
+			if eng == EngineHybrid {
+				preset.Columns = []ColumnStoreColumn{
+					{Name: "row_num", Path: "row_num", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "service", Path: "service", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				}
+			}
+			colOpts, err := CollectionOptionsForEngine(eng, preset)
+			if err != nil {
+				t.Fatalf("CollectionOptionsForEngine(%s): %v", eng, err)
+			}
+			col := ingestFilesCreateCollection(t, mgr, "rich_"+string(eng), colOpts)
+			res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+				Format:  IngestFilesFormatParquet,
+				Workers: 2,
+			})
+			if err != nil {
+				t.Fatalf("IngestFiles(%s): %v", eng, err)
+			}
+			if res.FilesProcessed != 1 || res.RowsInserted != 4 {
+				t.Fatalf("%s unexpected result: %+v", eng, res)
+			}
+			row0, found0, err := col.GetRow([]byte("doc-0"), nil)
+			if err != nil || !found0 {
+				t.Fatalf("GetRow(doc-0): found=%v err=%v", found0, err)
+			}
+			if !bytes.Equal(row0[9].Bytes, rawNonUTF8) {
+				t.Fatalf("%s raw_bytes = %x, want %x", eng, row0[9].Bytes, rawNonUTF8)
+			}
+			if !bytes.Equal(row0[10].Bytes, rawUTF8Looking) {
+				t.Fatalf("%s utf8_bytes = %q, want %q", eng, row0[10].Bytes, rawUTF8Looking)
+			}
+			if row0[11].String != baseTime.Truncate(time.Millisecond).Format(time.RFC3339Nano) {
+				t.Fatalf("%s ts_millis = %q", eng, row0[11].String)
+			}
+			if row0[12].Int64 != baseTime.UnixMicro() || row0[13].Int64 != baseTime.UnixNano() {
+				t.Fatalf("%s ts_micros=%d ts_nanos=%d", eng, row0[12].Int64, row0[13].Int64)
+			}
+			if row0[14].String != "2026-06-15" {
+				t.Fatalf("%s event_date = %q", eng, row0[14].String)
+			}
+			if row0[15].String != "10111213-1415-1617-1819-1a1b1c1d1e1f" {
+				t.Fatalf("%s req_uuid = %q", eng, row0[15].String)
+			}
+			if row0[16].Float64 != 123.45 {
+				t.Fatalf("%s amount = %v, want 123.45", eng, row0[16].Float64)
+			}
+			if !strings.Contains(string(row0[19].Bytes), `"env":"prod"`) {
+				t.Fatalf("%s attrs JSON = %s", eng, string(row0[19].Bytes))
+			}
+
+			// Verify NaN/Inf mapped cleanly to NULL in nullable float64 columns on doc-1.
+			row1, found1, err := col.GetRow([]byte("doc-1"), nil)
+			if err != nil || !found1 {
+				t.Fatalf("GetRow(doc-1): found=%v err=%v", found1, err)
+			}
+			if !row1[4].IsNull || !row1[5].IsNull {
+				t.Fatalf("%s doc-1 expected NULL for NaN/Inf, got score=%+v ratio=%+v", eng, row1[4], row1[5])
+			}
+		})
+	}
+}
+
+func TestIngestFiles_ParquetInt96AndFixedDecimal(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "legacy.parquet")
+
+	schema := parquet.NewSchema("legacy", parquet.Group{
+		"_id":   parquet.String(),
+		"ts96":  parquet.Leaf(parquet.Int96Type),
+		"price": parquet.Decimal(4, 18, parquet.FixedLenByteArrayType(9)),
+	})
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewWriter(f, schema)
+	// 2026-01-02T03:04:05.000000123Z -> Julian day 2461043 (2026-01-02 - 1970-01-01 = 20455 days + 2440588)
+	wantTime := time.Date(2026, 1, 2, 3, 4, 5, 123, time.UTC)
+	days := wantTime.Unix() / 86400
+	nanosOfDay := uint64((wantTime.Unix()%86400)*1_000_000_000 + int64(wantTime.Nanosecond()))
+	i96 := deprecated.Int96{
+		uint32(nanosOfDay),
+		uint32(nanosOfDay >> 32),
+		uint32(2440588 + days),
+	}
+	// FixedLenByteArray(9) big-endian two's complement for -123456789 (scale 4 => -12345.6789).
+	// -123456789 in 72-bit two's complement:
+	negVal := int64(-123456789)
+	decBytes := []byte{0xff, byte(negVal >> 56), byte(negVal >> 48), byte(negVal >> 40), byte(negVal >> 32), byte(negVal >> 24), byte(negVal >> 16), byte(negVal >> 8), byte(negVal)}
+
+	// parquet.Group orders fields alphabetically: "_id" (0), "price" (1), "ts96" (2).
+	row := parquet.Row{
+		parquet.ValueOf("legacy-1").Level(0, 0, 0),
+		parquet.FixedLenByteArrayValue(decBytes).Level(0, 0, 1),
+		parquet.Int96Value(i96).Level(0, 0, 2),
+	}
+	if _, err := w.WriteRows([]parquet.Row{row}); err != nil {
+		t.Fatalf("WriteRows: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	_ = f.Close()
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "legacy_col", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("IngestFiles: %v", err)
+	}
+	if res.RowsInserted != 1 {
+		t.Fatalf("RowsInserted=%d, want 1", res.RowsInserted)
+	}
+	gotRaw, err := col.Get([]byte("legacy-1"))
+	if err != nil {
+		t.Fatalf("Get(legacy-1): %v", err)
+	}
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(gotRaw))
+	dec.UseNumber()
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("decode %s: %v", string(gotRaw), err)
+	}
+	if got["ts96"] != wantTime.Format(time.RFC3339Nano) {
+		t.Fatalf("ts96 = %v, want %s", got["ts96"], wantTime.Format(time.RFC3339Nano))
+	}
+	if got["price"].(json.Number).String() != "-12345.6789" {
+		t.Fatalf("price = %v, want -12345.6789", got["price"])
+	}
+}
+
+type parquetWideRow struct {
+	ID      string            `parquet:"_id"`
+	TS      int64             `parquet:"ts"`
+	Service string            `parquet:"service"`
+	Status  int32             `parquet:"status"`
+	Body    string            `parquet:"body"`
+	Extra1  string            `parquet:"extra1"`
+	Extra2  int64             `parquet:"extra2"`
+	Attrs   map[string]string `parquet:"attrs"`
+}
+
+func TestIngestFiles_ParquetColumnProjection(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "wide.parquet")
+
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[parquetWideRow](f)
+	rows := make([]parquetWideRow, 200)
+	for i := range rows {
+		rows[i] = parquetWideRow{
+			ID:      fmt.Sprintf("w-%03d", i),
+			TS:      int64(1700000000 + i),
+			Service: fmt.Sprintf("svc-%d", i%5),
+			Status:  200,
+			Body:    strings.Repeat("x", 512),
+			Extra1:  "should-not-be-read",
+			Extra2:  999999,
+			Attrs:   map[string]string{"skip": "me"},
+		}
+	}
+	if _, err := w.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "proj_col", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		ParquetColumns: []string{"_id", "ts", "service"},
+		Workers:        2,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(projection): %v", err)
+	}
+	if res.RowsInserted != 200 {
+		t.Fatalf("RowsInserted=%d, want 200", res.RowsInserted)
+	}
+	raw, err := col.Get([]byte("w-007"))
+	if err != nil {
+		t.Fatalf("Get(w-007): %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected exactly 3 projected keys, got %v", got)
+	}
+	if got["service"] != "svc-2" || int64(got["ts"].(float64)) != 1700000007 {
+		t.Fatalf("unexpected projected values: %v", got)
+	}
+	if _, hasBody := got["body"]; hasBody {
+		t.Fatalf("unprojected column 'body' leaked into document: %v", got)
+	}
+
+	// Missing requested column fails under OnError=stop.
+	colStop := ingestFilesCreateCollection(t, mgr, "proj_stop", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	if _, err := colStop.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		ParquetColumns: []string{"ts", "does_not_exist"},
+		OnError:        IngestFilesOnErrorStop,
+	}); err == nil {
+		t.Fatal("expected error for missing projected column under OnError=stop")
+	}
+}
+
+func TestIngestFiles_ParquetMultiRowGroupParallelAndCorrupt(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "multi8.parquet")
+
+	type simpleRow struct {
+		ID      string `parquet:"_id"`
+		GroupID int32  `parquet:"group_id"`
+		Val     int64  `parquet:"val"`
+		Service string `parquet:"service"`
+	}
+
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[simpleRow](f)
+	const numGroups = 8
+	const rowsPerGroup = 250
+	for g := 0; g < numGroups; g++ {
+		batch := make([]simpleRow, rowsPerGroup)
+		for i := 0; i < rowsPerGroup; i++ {
+			idNum := g*rowsPerGroup + i
+			batch[i] = simpleRow{
+				ID:      fmt.Sprintf("r-%05d", idNum),
+				GroupID: int32(g),
+				Val:     int64(idNum * 10),
+				Service: fmt.Sprintf("svc-%d", g%4),
+			}
+		}
+		if _, err := w.Write(batch); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	fi, err := os.Stat(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 1 file with 8 row groups scales across Workers=4 under -race and matches Workers=1.
+	mgr1 := ingestFilesOpenTestManager(t)
+	col1 := ingestFilesCreateCollection(t, mgr1, "par1", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res1, err := col1.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Workers: 1, BatchSize: 128})
+	if err != nil {
+		t.Fatalf("IngestFiles(Workers=1): %v", err)
+	}
+
+	mgr4 := ingestFilesOpenTestManager(t)
+	col4 := ingestFilesCreateCollection(t, mgr4, "par4", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res4, err := col4.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Workers: 4, BatchSize: 128})
+	if err != nil {
+		t.Fatalf("IngestFiles(Workers=4): %v", err)
+	}
+
+	wantRows := int64(numGroups * rowsPerGroup)
+	for _, r := range []IngestFilesResult{res1, res4} {
+		if r.FilesProcessed != 1 || r.RowsInserted != wantRows || r.BytesRead != fi.Size() {
+			t.Fatalf("unexpected result: %+v (want files=1 rows=%d bytes=%d)", r, wantRows, fi.Size())
+		}
+	}
+	docs1 := ingestFilesReadAllDocs(t, col1)
+	docs4 := ingestFilesReadAllDocs(t, col4)
+	if !reflect.DeepEqual(docs1, docs4) {
+		t.Fatalf("Workers=1 (%d docs) vs Workers=4 (%d docs) mismatch", len(docs1), len(docs4))
+	}
+
+	// Corrupt Parquet file alongside valid file: stop vs ignore.
+	corruptPath := filepath.Join(dataDir, "z_corrupt.parquet")
+	if err := os.WriteFile(corruptPath, []byte("not-a-valid-parquet-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgrStop := ingestFilesOpenTestManager(t)
+	colStop := ingestFilesCreateCollection(t, mgrStop, "corrupt_stop", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	if _, err := colStop.IngestFiles(context.Background(), []string{filepath.Join(dataDir, "*.parquet")}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorStop,
+		Workers: 4,
+	}); err == nil {
+		t.Fatal("expected error on corrupt parquet file under OnError=stop")
+	}
+
+	mgrIgn := ingestFilesOpenTestManager(t)
+	colIgn := ingestFilesCreateCollection(t, mgrIgn, "corrupt_ign", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	resIgn, err := colIgn.IngestFiles(context.Background(), []string{filepath.Join(dataDir, "*.parquet")}, IngestFilesOptions{
+		OnError: IngestFilesOnErrorIgnore,
+		Workers: 4,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(corrupt OnError=ignore): %v", err)
+	}
+	if resIgn.RowsInserted != wantRows || resIgn.FilesProcessed != 1 || resIgn.RowsSkipped < 1 {
+		t.Fatalf("unexpected OnError=ignore result: %+v", resIgn)
+	}
+}
+
+func TestIngestFiles_ParquetRowSchemaUnknownColumnOnError(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "extra.parquet")
+
+	type extraRow struct {
+		ID    int64  `parquet:"id"`
+		Name  string `parquet:"name"`
+		Extra string `parquet:"extra"`
+	}
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[extraRow](f)
+	if _, err := w.Write([]extraRow{{ID: 1, Name: "a", Extra: "x"}, {ID: 2, Name: "b", Extra: "y"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "name", Type: RowColString},
+		},
+		OrderedPrimaryKeyIDs: true,
+	}
+	opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgrStop := ingestFilesOpenTestManager(t)
+	colStop := ingestFilesCreateCollection(t, mgrStop, "row_stop", opts)
+	if _, err := colStop.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{OnError: IngestFilesOnErrorStop}); err == nil {
+		t.Fatal("expected error for unknown Parquet column on RowSchema under OnError=stop")
+	}
+
+	mgrIgn := ingestFilesOpenTestManager(t)
+	colIgn := ingestFilesCreateCollection(t, mgrIgn, "row_ign", opts)
+	res, err := colIgn.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{OnError: IngestFilesOnErrorIgnore})
+	if err != nil {
+		t.Fatalf("IngestFiles(OnError=ignore): %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+}
+
+type parquetOTelBenchRow struct {
+	Timestamp          int64             `parquet:"timestamp,timestamp(nanosecond)"`
+	TraceID            string            `parquet:"trace_id"`
+	SpanID             string            `parquet:"span_id"`
+	ServiceName        string            `parquet:"service_name"`
+	SeverityText       string            `parquet:"severity_text"`
+	SeverityNumber     int32             `parquet:"severity_number"`
+	Body               string            `parquet:"body"`
+	DurationMS         float64           `parquet:"duration_ms"`
+	StatusCode         int32             `parquet:"status_code"`
+	LogAttributes      map[string]string `parquet:"log_attributes"`
+	ResourceAttributes map[string]string `parquet:"resource_attributes"`
+}
+
+func walExcludedDirBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(dir, path)
+		lower := strings.ToLower(rel)
+		if strings.Contains(lower, "wal") || strings.HasSuffix(lower, ".wal") || strings.HasSuffix(lower, ".log") {
+			return nil
+		}
+		if fi, statErr := d.Info(); statErr == nil {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func BenchmarkIngestFiles_Parquet(b *testing.B) {
+	const totalRows = 100_000
+	const numRowGroups = 8
+	const rowsPerGroup = totalRows / numRowGroups
+
+	dataDir := b.TempDir()
+	pqPath := filepath.Join(dataDir, "otel_100k.parquet")
+
+	f, err := os.Create(pqPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[parquetOTelBenchRow](f)
+	services := []string{"api-gateway", "auth-service", "billing", "search-engine", "checkout", "inventory", "metrics", "edge-proxy"}
+	severities := []string{"INFO", "INFO", "INFO", "WARN", "ERROR"}
+	baseNS := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+
+	batch := make([]parquetOTelBenchRow, rowsPerGroup)
+	for g := 0; g < numRowGroups; g++ {
+		for i := 0; i < rowsPerGroup; i++ {
+			idx := g*rowsPerGroup + i
+			svc := services[idx%len(services)]
+			sev := severities[idx%len(severities)]
+			batch[i] = parquetOTelBenchRow{
+				Timestamp:      baseNS + int64(idx)*1_000_000,
+				TraceID:        fmt.Sprintf("%032x", idx+1),
+				SpanID:         fmt.Sprintf("%016x", (idx%65536)+1),
+				ServiceName:    svc,
+				SeverityText:   sev,
+				SeverityNumber: int32(9 + (idx % 4)),
+				Body:           fmt.Sprintf("handled HTTP request path=/v1/items/%d status=200", idx%1000),
+				DurationMS:     float64(idx%500) * 0.35,
+				StatusCode:     int32(200 + (idx%5)*100),
+				LogAttributes: map[string]string{
+					"http.method": "GET",
+					"http.route":  "/v1/items/:id",
+					"user.tier":   "pro",
+				},
+				ResourceAttributes: map[string]string{
+					"cloud.region": "us-east-1",
+					"k8s.pod.name": fmt.Sprintf("%s-pod-%d", svc, idx%16),
+				},
+			}
+		}
+		if _, err := w.Write(batch); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	_ = f.Close()
+
+	fi, err := os.Stat(pqPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	fileSize := fi.Size()
+
+	colOpts := CollectionOptions{
+		DocumentFormat: DocumentFormatJSON,
+		ColumnStore: &ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			Columns: []ColumnStoreColumn{
+				{Name: "timestamp", Path: "timestamp", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "service_name", Path: "service_name", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "severity_text", Path: "severity_text", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "status_code", Path: "status_code", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			},
+		},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(fileSize)
+
+	var lastDiskBytes int64
+	var totalDur time.Duration
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		dbDir := b.TempDir()
+		if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+			RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+		}); err != nil {
+			b.Fatal(err)
+		}
+		d, err := backenddb.Open(backenddb.Options{
+			Dir:        dbDir,
+			Durability: backenddb.DurabilityDurable,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "otel_logs", Options: colOpts}); err != nil {
+			b.Fatal(err)
+		}
+		col, err := mgr.OpenCollection("otel_logs")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !col.canPrebuildIngestColumnBatch(col.Meta()) {
+			b.Fatalf("expected canPrebuildIngestColumnBatch=true for BenchmarkIngestFiles_Parquet")
+		}
+
+		b.StartTimer()
+		t0 := time.Now()
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: runtime.GOMAXPROCS(0),
+		})
+		elapsed := time.Since(t0)
+		b.StopTimer()
+
+		if err != nil {
+			b.Fatalf("IngestFiles: %v", err)
+		}
+		if res.RowsInserted != totalRows {
+			b.Fatalf("RowsInserted=%d, want %d", res.RowsInserted, totalRows)
+		}
+		totalDur += elapsed
+		if err := mgr.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			b.Fatal(err)
+		}
+		lastDiskBytes = walExcludedDirBytes(dbDir)
+	}
+	if totalDur > 0 {
+		rowsPerSec := float64(int64(b.N)*totalRows) / totalDur.Seconds()
+		b.ReportMetric(rowsPerSec, "rows/s")
+	}
+	b.ReportMetric(float64(lastDiskBytes), "disk_bytes_no_wal")
+	b.ReportMetric(float64(fileSize), "parquet_bytes")
+}

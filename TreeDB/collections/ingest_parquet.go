@@ -1,0 +1,1828 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"os"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/format"
+)
+
+const (
+	ingestParquetMaxOpenFiles  = 64
+	ingestParquetReadBatchRows = 256
+	ingestParquetDocArenaSize  = 2 << 20 // 2 MiB contiguous JSON slab per worker
+	ingestParquetIDArenaSize   = 64 << 10
+	ingestParquetRowArenaElems = 8192
+)
+
+type ingestTask struct {
+	path        string
+	parquetFile *ingestParquetFileState
+	rowGroupIdx int
+}
+
+type ingestParquetFileState struct {
+	path               string
+	osFile             *os.File
+	fileSize           int64
+	pqFile             *parquet.File
+	rowGroups          []parquet.RowGroup
+	plan               *ingestParquetPlan
+	remainingRowGroups atomic.Int32
+	skippedRows        int64
+	openSem            chan struct{}
+	closeOnce          sync.Once
+}
+
+func (fs *ingestParquetFileState) closeFile() {
+	if fs == nil {
+		return
+	}
+	fs.closeOnce.Do(func() {
+		if fs.osFile != nil {
+			_ = fs.osFile.Close()
+			fs.osFile = nil
+		}
+		if fs.openSem != nil {
+			<-fs.openSem
+		}
+	})
+}
+
+type parquetNodeKind uint8
+
+const (
+	pqNodeLeaf parquetNodeKind = iota
+	pqNodeGroup
+	pqNodeList
+	pqNodeMap
+)
+
+type parquetLeafLogical uint8
+
+const (
+	pqLogNone parquetLeafLogical = iota
+	pqLogString
+	pqLogJSON
+	pqLogUUID
+	pqLogDate
+	pqLogTimestamp
+	pqLogTime
+	pqLogDecimal
+	pqLogSignedInt
+	pqLogUnsignedInt
+	pqLogFloat16
+	pqLogNull
+)
+
+type parquetTSUnit uint8
+
+const (
+	pqTSMillis parquetTSUnit = iota
+	pqTSMicros
+	pqTSNanos
+)
+
+type parquetNode struct {
+	name      string
+	quotedKey []byte
+	kind      parquetNodeKind
+
+	// Dremel definition/repetition thresholds.
+	defLevel int // minimum defLevel for this node to be non-null
+	repLevel int
+
+	// Contiguous descendant leaf slot range [firstSlot, lastSlot] (inclusive).
+	// firstSlot < 0 if node has zero leaf descendants.
+	firstSlot int
+	lastSlot  int
+
+	// Leaf fields (valid when kind == pqNodeLeaf).
+	leafIdx      int
+	slotIdx      int
+	physKind     parquet.Kind
+	logical      parquetLeafLogical
+	tsUnit       parquetTSUnit
+	decScale     int32
+	decPrecision int32
+	intBitWidth  int8
+	colStoreType ColumnStoreValueType
+
+	// Group fields (valid when kind == pqNodeGroup).
+	children []*parquetNode
+
+	// List fields (valid when kind == pqNodeList).
+	elemRepLevel    int // repetition level delimiting consecutive elements
+	elemRepDefLevel int // minimum defLevel for list to be non-empty
+	elem            *parquetNode
+
+	// Map fields (valid when kind == pqNodeMap).
+	entryRepLevel    int // repetition level delimiting consecutive map entries
+	entryRepDefLevel int // minimum defLevel for map to be non-empty
+	mapKey           *parquetNode
+	mapVal           *parquetNode
+}
+
+type ingestParquetPlan struct {
+	topNodes             []*parquetNode
+	projectedLeafIndices []int
+	leafIndexToSlot      []int
+	totalFileLeaves      int
+	isProjectedSubset    bool
+	idTopIdx             int   // index into topNodes for "_id", or -1
+	rowSchemaSlots       []int // parallel to topNodes when schema != nil (-1 for synthetic "_id")
+	numSchemaCols        int
+}
+
+type projectedParquetRowGroup struct {
+	base    parquet.RowGroup
+	columns []parquet.ColumnChunk
+}
+
+func (g *projectedParquetRowGroup) NumRows() int64                      { return g.base.NumRows() }
+func (g *projectedParquetRowGroup) ColumnChunks() []parquet.ColumnChunk { return g.columns }
+func (g *projectedParquetRowGroup) Schema() *parquet.Schema             { return g.base.Schema() }
+func (g *projectedParquetRowGroup) SortingColumns() []parquet.SortingColumn {
+	return g.base.SortingColumns()
+}
+func (g *projectedParquetRowGroup) Rows() parquet.Rows {
+	return parquet.NewRowGroupRowReader(g)
+}
+
+func openIngestParquetFile(
+	path string,
+	schema *RowSchema,
+	rowMapping *ingestRowSchemaMapping,
+	colTypes map[string]ColumnStoreValueType,
+	opts IngestFilesOptions,
+	openSem chan struct{},
+) (*ingestParquetFileState, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("collections: open parquet %q: %w", path, err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("collections: stat parquet %q: %w", path, err)
+	}
+	size := fi.Size()
+	// Use ReadModeSync so parquet-go does not spawn per-column background
+	// prefetch goroutines on top of our row-group worker pool.
+	pf, err := parquet.OpenFile(f, size, parquet.FileReadMode(parquet.ReadModeSync))
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("collections: open parquet %q: %w", path, err)
+	}
+
+	plan, skipAll, err := buildIngestParquetPlan(path, pf, schema, rowMapping, colTypes, opts)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if skipAll {
+		skipped := pf.NumRows()
+		if skipped <= 0 {
+			skipped = 1
+		}
+		fs := &ingestParquetFileState{
+			path:        path,
+			osFile:      f,
+			fileSize:    size,
+			skippedRows: skipped,
+			openSem:     openSem,
+		}
+		return fs, nil
+	}
+
+	rgs := pf.RowGroups()
+	fs := &ingestParquetFileState{
+		path:      path,
+		osFile:    f,
+		fileSize:  size,
+		pqFile:    pf,
+		rowGroups: rgs,
+		plan:      plan,
+		openSem:   openSem,
+	}
+	fs.remainingRowGroups.Store(int32(len(rgs)))
+	return fs, nil
+}
+
+func buildIngestParquetPlan(
+	path string,
+	pf *parquet.File,
+	schema *RowSchema,
+	rowMapping *ingestRowSchemaMapping,
+	colTypes map[string]ColumnStoreValueType,
+	opts IngestFilesOptions,
+) (*ingestParquetPlan, bool, error) {
+	root := pf.Root()
+	if root == nil {
+		return nil, false, fmt.Errorf("collections: parquet %q has nil root schema", path)
+	}
+	topCols := root.Columns()
+	totalLeaves := countParquetLeaves(root)
+
+	topByName := make(map[string]*parquet.Column, len(topCols))
+	for _, tc := range topCols {
+		topByName[tc.Name()] = tc
+	}
+
+	var selected []*parquet.Column
+	if len(opts.ParquetColumns) > 0 {
+		seen := make(map[string]struct{}, len(opts.ParquetColumns))
+		selected = make([]*parquet.Column, 0, len(opts.ParquetColumns))
+		for _, colName := range opts.ParquetColumns {
+			if _, dup := seen[colName]; dup {
+				return nil, false, fmt.Errorf("collections: duplicate column %q in parquet column list", colName)
+			}
+			seen[colName] = struct{}{}
+			tc, ok := topByName[colName]
+			if !ok {
+				if opts.OnError == IngestFilesOnErrorIgnore {
+					if schema != nil && rowMapping != nil {
+						if si, inSchema := rowMapping.colByName[colName]; inSchema && !schema.Columns[si].Nullable {
+							return nil, true, nil
+						}
+					}
+					continue
+				}
+				return nil, false, fmt.Errorf("collections: %s: parquet column %q not found in file schema", path, colName)
+			}
+			selected = append(selected, tc)
+		}
+		if len(selected) == 0 && pf.NumRows() > 0 {
+			if opts.OnError == IngestFilesOnErrorIgnore {
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf("collections: %s: none of the requested parquet columns exist in file schema", path)
+		}
+	} else {
+		selected = make([]*parquet.Column, 0, len(topCols))
+		for _, tc := range topCols {
+			if schema != nil && rowMapping != nil {
+				name := tc.Name()
+				if _, ok := rowMapping.colByName[name]; !ok && name != "_id" {
+					if opts.OnError == IngestFilesOnErrorIgnore {
+						continue
+					}
+					return nil, false, fmt.Errorf("collections: %s: unknown column %q in row schema", path, name)
+				}
+			}
+			selected = append(selected, tc)
+		}
+	}
+
+	// Verify required NOT NULL RowSchema columns are present in the selected Parquet columns.
+	if schema != nil && rowMapping != nil {
+		present := make([]bool, len(schema.Columns))
+		for _, tc := range selected {
+			if si, ok := rowMapping.colByName[tc.Name()]; ok {
+				present[si] = true
+			}
+		}
+		for si, sc := range schema.Columns {
+			if !present[si] && !sc.Nullable {
+				if opts.OnError == IngestFilesOnErrorIgnore {
+					return nil, true, nil
+				}
+				return nil, false, fmt.Errorf("collections: %s: missing required NOT NULL column %q", path, sc.Name)
+			}
+		}
+	}
+
+	// Sort selected columns in file leaf order so leaf indices are strictly ascending,
+	// matching parquet.RowGroup.ColumnChunks() order for zero-overhead projection.
+	sort.Slice(selected, func(i, j int) bool {
+		return firstParquetLeafIndex(selected[i]) < firstParquetLeafIndex(selected[j])
+	})
+
+	plan := &ingestParquetPlan{
+		topNodes:        make([]*parquetNode, 0, len(selected)),
+		leafIndexToSlot: make([]int, totalLeaves),
+		totalFileLeaves: totalLeaves,
+		idTopIdx:        -1,
+	}
+	for i := range plan.leafIndexToSlot {
+		plan.leafIndexToSlot[i] = -1
+	}
+	if schema != nil {
+		plan.numSchemaCols = len(schema.Columns)
+		plan.rowSchemaSlots = make([]int, 0, len(selected))
+	}
+
+	for _, tc := range selected {
+		var csType ColumnStoreValueType
+		if schema == nil && len(colTypes) > 0 {
+			csType = colTypes[tc.Name()]
+		}
+		node := compileParquetNode(tc, true, csType, plan)
+		idx := len(plan.topNodes)
+		plan.topNodes = append(plan.topNodes, node)
+		if tc.Name() == "_id" {
+			plan.idTopIdx = idx
+		}
+		if schema != nil && rowMapping != nil {
+			if si, ok := rowMapping.colByName[tc.Name()]; ok {
+				plan.rowSchemaSlots = append(plan.rowSchemaSlots, si)
+			} else {
+				plan.rowSchemaSlots = append(plan.rowSchemaSlots, -1)
+			}
+		}
+	}
+
+	plan.isProjectedSubset = len(plan.projectedLeafIndices) < totalLeaves
+	return plan, false, nil
+}
+
+func countParquetLeaves(col *parquet.Column) int {
+	if col.Leaf() {
+		return 1
+	}
+	n := 0
+	for _, ch := range col.Columns() {
+		n += countParquetLeaves(ch)
+	}
+	return n
+}
+
+func firstParquetLeafIndex(col *parquet.Column) int {
+	if col.Leaf() {
+		return col.Index()
+	}
+	for _, ch := range col.Columns() {
+		if idx := firstParquetLeafIndex(ch); idx >= 0 {
+			return idx
+		}
+	}
+	return math.MaxInt
+}
+
+func makeQuotedJSONKey(name string) []byte {
+	b := appendIngestJSONString(make([]byte, 0, len(name)+3), name)
+	return append(b, ':')
+}
+
+func compileParquetNode(col *parquet.Column, allowRepeatedWrap bool, topColStoreType ColumnStoreValueType, plan *ingestParquetPlan) *parquetNode {
+	// Handle bare repeated field (not wrapped in a LIST logical type).
+	if allowRepeatedWrap && col.Repeated() {
+		elem := compileParquetNode(col, false, "", plan)
+		n := &parquetNode{
+			name:            col.Name(),
+			quotedKey:       makeQuotedJSONKey(col.Name()),
+			kind:            pqNodeList,
+			defLevel:        col.MaxDefinitionLevel() - 1,
+			repLevel:        col.MaxRepetitionLevel() - 1,
+			firstSlot:       elem.firstSlot,
+			lastSlot:        elem.lastSlot,
+			elemRepLevel:    col.MaxRepetitionLevel(),
+			elemRepDefLevel: col.MaxDefinitionLevel(),
+			elem:            elem,
+		}
+		return n
+	}
+
+	if col.Leaf() {
+		slot := len(plan.projectedLeafIndices)
+		leafIdx := col.Index()
+		plan.projectedLeafIndices = append(plan.projectedLeafIndices, leafIdx)
+		if leafIdx >= 0 && leafIdx < len(plan.leafIndexToSlot) {
+			plan.leafIndexToSlot[leafIdx] = slot
+		}
+		n := &parquetNode{
+			name:         col.Name(),
+			quotedKey:    makeQuotedJSONKey(col.Name()),
+			kind:         pqNodeLeaf,
+			defLevel:     col.MaxDefinitionLevel(),
+			repLevel:     col.MaxRepetitionLevel(),
+			firstSlot:    slot,
+			lastSlot:     slot,
+			leafIdx:      leafIdx,
+			slotIdx:      slot,
+			physKind:     col.Type().Kind(),
+			colStoreType: topColStoreType,
+		}
+		classifyParquetLeafType(col.Type(), n)
+		return n
+	}
+
+	// Non-leaf node: check MAP, LIST, or general GROUP.
+	var lt format.LogicalTypeValue
+	if t := col.Type(); t != nil {
+		if l := t.LogicalType(); l != nil {
+			lt = l.Value
+		}
+	}
+
+	switch lt.(type) {
+	case *format.MapType:
+		if children := col.Columns(); len(children) == 1 && children[0].Repeated() {
+			kv := children[0]
+			kvChildren := kv.Columns()
+			if len(kvChildren) >= 1 {
+				keyNode := compileParquetNode(kvChildren[0], true, "", plan)
+				var valNode *parquetNode
+				if len(kvChildren) >= 2 {
+					valNode = compileParquetNode(kvChildren[1], true, "", plan)
+				}
+				firstSlot, lastSlot := keyNode.firstSlot, keyNode.lastSlot
+				if valNode != nil && valNode.firstSlot >= 0 {
+					if firstSlot < 0 || valNode.firstSlot < firstSlot {
+						firstSlot = valNode.firstSlot
+					}
+					if valNode.lastSlot > lastSlot {
+						lastSlot = valNode.lastSlot
+					}
+				}
+				return &parquetNode{
+					name:             col.Name(),
+					quotedKey:        makeQuotedJSONKey(col.Name()),
+					kind:             pqNodeMap,
+					defLevel:         col.MaxDefinitionLevel(),
+					repLevel:         col.MaxRepetitionLevel(),
+					firstSlot:        firstSlot,
+					lastSlot:         lastSlot,
+					entryRepLevel:    kv.MaxRepetitionLevel(),
+					entryRepDefLevel: kv.MaxDefinitionLevel(),
+					mapKey:           keyNode,
+					mapVal:           valNode,
+				}
+			}
+		}
+
+	case *format.ListType:
+		if children := col.Columns(); len(children) == 1 && children[0].Repeated() {
+			rep := children[0]
+			var elemCol *parquet.Column
+			if rep.Leaf() {
+				elemCol = rep
+			} else if repChildren := rep.Columns(); len(repChildren) == 1 && rep.Name() != "array" && rep.Name() != col.Name()+"_tuple" {
+				// Standard 3-level Parquet LIST: outer -> repeated group (list) -> element.
+				elemCol = repChildren[0]
+			} else {
+				// 2-level Parquet LIST where the repeated group itself is the element struct.
+				elemCol = rep
+			}
+			elemNode := compileParquetNode(elemCol, elemCol != rep, "", plan)
+			return &parquetNode{
+				name:            col.Name(),
+				quotedKey:       makeQuotedJSONKey(col.Name()),
+				kind:            pqNodeList,
+				defLevel:        col.MaxDefinitionLevel(),
+				repLevel:        col.MaxRepetitionLevel(),
+				firstSlot:       elemNode.firstSlot,
+				lastSlot:        elemNode.lastSlot,
+				elemRepLevel:    rep.MaxRepetitionLevel(),
+				elemRepDefLevel: rep.MaxDefinitionLevel(),
+				elem:            elemNode,
+			}
+		}
+	}
+
+	// Regular GROUP (struct / object).
+	children := col.Columns()
+	compiledChildren := make([]*parquetNode, 0, len(children))
+	firstSlot, lastSlot := -1, -1
+	for _, ch := range children {
+		cn := compileParquetNode(ch, true, "", plan)
+		compiledChildren = append(compiledChildren, cn)
+		if cn.firstSlot >= 0 {
+			if firstSlot < 0 || cn.firstSlot < firstSlot {
+				firstSlot = cn.firstSlot
+			}
+			if cn.lastSlot > lastSlot {
+				lastSlot = cn.lastSlot
+			}
+		}
+	}
+	return &parquetNode{
+		name:      col.Name(),
+		quotedKey: makeQuotedJSONKey(col.Name()),
+		kind:      pqNodeGroup,
+		defLevel:  col.MaxDefinitionLevel(),
+		repLevel:  col.MaxRepetitionLevel(),
+		firstSlot: firstSlot,
+		lastSlot:  lastSlot,
+		children:  compiledChildren,
+	}
+}
+
+func classifyParquetLeafType(typ parquet.Type, n *parquetNode) {
+	if typ == nil {
+		return
+	}
+	lt := typ.LogicalType()
+	if lt == nil || lt.Value == nil {
+		return
+	}
+	switch v := lt.Value.(type) {
+	case *format.StringType, *format.EnumType:
+		n.logical = pqLogString
+	case *format.JsonType:
+		n.logical = pqLogJSON
+	case *format.UUIDType:
+		n.logical = pqLogUUID
+	case *format.DateType:
+		n.logical = pqLogDate
+	case *format.TimestampType:
+		n.logical = pqLogTimestamp
+		switch v.Unit.Value.(type) {
+		case *format.MilliSeconds:
+			n.tsUnit = pqTSMillis
+		case *format.MicroSeconds:
+			n.tsUnit = pqTSMicros
+		case *format.NanoSeconds:
+			n.tsUnit = pqTSNanos
+		default:
+			n.tsUnit = pqTSMicros
+		}
+	case *format.TimeType:
+		n.logical = pqLogTime
+		switch v.Unit.Value.(type) {
+		case *format.MilliSeconds:
+			n.tsUnit = pqTSMillis
+		case *format.MicroSeconds:
+			n.tsUnit = pqTSMicros
+		case *format.NanoSeconds:
+			n.tsUnit = pqTSNanos
+		default:
+			n.tsUnit = pqTSMicros
+		}
+	case *format.DecimalType:
+		n.logical = pqLogDecimal
+		n.decScale = v.Scale
+		n.decPrecision = v.Precision
+	case *format.IntType:
+		n.intBitWidth = v.BitWidth
+		if v.IsSigned {
+			n.logical = pqLogSignedInt
+		} else {
+			n.logical = pqLogUnsignedInt
+		}
+	case *format.Float16Type:
+		n.logical = pqLogFloat16
+	case *format.NullType:
+		n.logical = pqLogNull
+	}
+}
+
+func (w *ingestWorkerState) nextGeneratedIDFromArena(arena *[]byte) []byte {
+	w.seq++
+	var raw [20]byte
+	copy(raw[0:8], w.runPrefix[:])
+	binary.BigEndian.PutUint32(raw[8:12], w.workerID)
+	binary.BigEndian.PutUint64(raw[12:20], w.seq)
+	a := *arena
+	if cap(a)-len(a) < 40 {
+		a = make([]byte, 0, ingestParquetIDArenaSize)
+	}
+	start := len(a)
+	a = a[:start+40]
+	hex.Encode(a[start:start+40], raw[:])
+	*arena = a
+	return a[start : start+40 : start+40]
+}
+
+func copyBytesIntoArena(arena *[]byte, slabSize int, src []byte) []byte {
+	n := len(src)
+	a := *arena
+	if cap(a)-len(a) < n {
+		sz := slabSize
+		if n > sz {
+			sz = n
+		}
+		a = make([]byte, 0, sz)
+	}
+	start := len(a)
+	a = append(a, src...)
+	*arena = a
+	return a[start : start+n : start+n]
+}
+
+func allocRowSliceFromArena(arena *[]RowValue, numCols int) []RowValue {
+	a := *arena
+	if cap(a)-len(a) < numCols {
+		sz := ingestParquetRowArenaElems
+		if numCols > sz {
+			sz = numCols
+		}
+		a = make([]RowValue, 0, sz)
+	}
+	start := len(a)
+	end := start + numCols
+	a = a[:end]
+	for i := start; i < end; i++ {
+		a[i] = RowNull()
+	}
+	*arena = a
+	return a[start:end:end]
+}
+
+func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *ingestParquetFileState, rgIdx int) error {
+	rg := fs.rowGroups[rgIdx]
+	plan := fs.plan
+	numLeaves := len(plan.projectedLeafIndices)
+	if rg.NumRows() == 0 {
+		return nil
+	}
+	if numLeaves == 0 {
+		if w.opts.OnError == IngestFilesOnErrorIgnore {
+			w.rowsSkipped.Add(rg.NumRows())
+			return nil
+		}
+		return fmt.Errorf("collections: parquet %q row group %d has no projected leaf columns", fs.path, rgIdx)
+	}
+
+	var rows parquet.Rows
+	if plan.isProjectedSubset {
+		allChunks := rg.ColumnChunks()
+		projChunks := make([]parquet.ColumnChunk, numLeaves)
+		for i, origIdx := range plan.projectedLeafIndices {
+			if origIdx < 0 || origIdx >= len(allChunks) {
+				return fmt.Errorf("collections: parquet %q row group %d column index %d out of range (%d)", fs.path, rgIdx, origIdx, len(allChunks))
+			}
+			projChunks[i] = allChunks[origIdx]
+		}
+		rows = parquet.NewRowGroupRowReader(&projectedParquetRowGroup{
+			base:    rg,
+			columns: projChunks,
+		})
+	} else {
+		rows = rg.Rows()
+	}
+	defer func() { _ = rows.Close() }()
+
+	rowBuf := make([]parquet.Row, ingestParquetReadBatchRows)
+	slots := make([][]parquet.Value, numLeaves)
+	pos := make([]int, numLeaves)
+	leafToSlot := plan.leafIndexToSlot
+
+	var (
+		jsonScratch = make([]byte, 0, 4096)
+		idScratch   = make([]byte, 0, 128)
+		docArena    []byte
+		idArena     []byte
+		rowArena    []RowValue
+		rowsRead    int64
+	)
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n, readErr := rows.ReadRows(rowBuf)
+		for rIdx := 0; rIdx < n; rIdx++ {
+			rowsRead++
+			row := rowBuf[rIdx]
+			for i := range slots {
+				slots[i] = nil
+				pos[i] = 0
+			}
+			for i := 0; i < len(row); {
+				origCol := row[i].Column()
+				j := i + 1
+				for j < len(row) && row[j].Column() == origCol {
+					j++
+				}
+				if origCol >= 0 && origCol < len(leafToSlot) {
+					if slot := leafToSlot[origCol]; slot >= 0 {
+						slots[slot] = row[i:j]
+					}
+				}
+				i = j
+			}
+
+			if w.schema != nil {
+				rowVals := allocRowSliceFromArena(&rowArena, plan.numSchemaCols)
+				id, approxBytes, convErr := w.decodeParquetRowSchema(plan, slots, pos, rowVals, &jsonScratch, &idScratch, &idArena)
+				if convErr != nil {
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
+				}
+				if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
+					return err
+				}
+			} else {
+				id, doc, encErr := w.encodeParquetJSONDoc(plan, slots, pos, &jsonScratch, &idScratch, &docArena, &idArena)
+				if encErr != nil {
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, encErr)
+				}
+				if err := w.appendDoc(ctx, id, doc); err != nil {
+					return err
+				}
+			}
+		}
+
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil
+			}
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				remaining := rg.NumRows() - rowsRead
+				if remaining < 1 {
+					remaining = 1
+				}
+				w.rowsSkipped.Add(remaining)
+				return nil
+			}
+			return fmt.Errorf("collections: read parquet %q row group %d: %w", fs.path, rgIdx, readErr)
+		}
+	}
+}
+
+// --- Direct RowSchema Fast Path (ENGINE = row / ENGINE = hybrid) ---
+
+func (w *ingestWorkerState) decodeParquetRowSchema(
+	plan *ingestParquetPlan,
+	slots [][]parquet.Value,
+	pos []int,
+	rowVals []RowValue,
+	jsonScratch *[]byte,
+	idScratch *[]byte,
+	idArena *[]byte,
+) ([]byte, int64, error) {
+	m := w.rowMapping
+	var (
+		explicitID  []byte
+		approxBytes int64
+	)
+
+	for ti, node := range plan.topNodes {
+		si := plan.rowSchemaSlots[ti]
+		isIDCol := ti == plan.idTopIdx
+
+		if isIDCol && si < 0 {
+			// Synthetic _id column not declared in RowSchema.
+			idBytes, hasID, err := extractParquetIDValue(node, slots, pos, (*idScratch)[:0])
+			if err != nil {
+				return nil, 0, err
+			}
+			if hasID {
+				*idScratch = idBytes
+				explicitID = idBytes
+			}
+			continue
+		}
+
+		sc := m.schema.Columns[si]
+		rv, valBytes, err := decodeParquetNodeToRowValue(node, sc, slots, pos, jsonScratch)
+		if err != nil {
+			return nil, 0, err
+		}
+		if rv.IsNull && !sc.Nullable {
+			return nil, 0, fmt.Errorf("column %q is NOT NULL", sc.Name)
+		}
+		rowVals[si] = rv
+		approxBytes += valBytes
+
+		if isIDCol && !rv.IsNull {
+			switch sc.Type {
+			case RowColString:
+				if rv.String != "" {
+					explicitID = []byte(rv.String)
+				}
+			case RowColInt64:
+				*idScratch = strconv.AppendInt((*idScratch)[:0], rv.Int64, 10)
+				explicitID = *idScratch
+			case RowColUint64:
+				*idScratch = strconv.AppendUint((*idScratch)[:0], rv.Uint64, 10)
+				explicitID = *idScratch
+			case RowColBytes:
+				if len(rv.Bytes) > 0 {
+					explicitID = rv.Bytes
+				}
+			}
+		}
+	}
+
+	for si, sc := range m.schema.Columns {
+		if rowVals[si].IsNull && !sc.Nullable {
+			return nil, 0, fmt.Errorf("missing required NOT NULL column %q", sc.Name)
+		}
+	}
+
+	id, err := w.deriveParquetRowSchemaID(explicitID, rowVals, idArena)
+	if err != nil {
+		return nil, 0, err
+	}
+	return id, approxBytes, nil
+}
+
+func (w *ingestWorkerState) deriveParquetRowSchemaID(explicitID []byte, row []RowValue, idArena *[]byte) ([]byte, error) {
+	m := w.rowMapping
+	if m.pkSchemaIdx >= 0 {
+		pkCol := m.schema.Columns[m.pkSchemaIdx]
+		v := row[m.pkSchemaIdx]
+		if v.IsNull {
+			return nil, fmt.Errorf("primary key column %q cannot be NULL", pkCol.Name)
+		}
+		if m.schema.OrderedPrimaryKeyIDs || pkCol.Name != "_id" {
+			return EncodeRowPrimaryKeyID(pkCol, v)
+		}
+		if v.String != "" {
+			return copyBytesIntoArena(idArena, ingestParquetIDArenaSize, []byte(v.String)), nil
+		}
+	}
+	if len(explicitID) > 0 {
+		return copyBytesIntoArena(idArena, ingestParquetIDArenaSize, explicitID), nil
+	}
+	if m.idSchemaIdx >= 0 && !row[m.idSchemaIdx].IsNull {
+		v := row[m.idSchemaIdx]
+		if v.String != "" {
+			return copyBytesIntoArena(idArena, ingestParquetIDArenaSize, []byte(v.String)), nil
+		}
+	}
+	return w.nextGeneratedIDFromArena(idArena), nil
+}
+
+func decodeParquetNodeToRowValue(
+	n *parquetNode,
+	sc RowColumnDef,
+	slots [][]parquet.Value,
+	pos []int,
+	jsonScratch *[]byte,
+) (RowValue, int64, error) {
+	if n.firstSlot < 0 {
+		return RowNull(), 0, nil
+	}
+	s0 := slots[n.firstSlot]
+	p0 := pos[n.firstSlot]
+	if p0 >= len(s0) {
+		return RowNull(), 0, nil
+	}
+	v0 := s0[p0]
+	if v0.DefinitionLevel() < n.defLevel {
+		advanceParquetNullSubtree(n, pos)
+		return RowNull(), 0, nil
+	}
+
+	if n.kind == pqNodeLeaf {
+		pos[n.slotIdx]++
+		if v0.IsNull() {
+			return RowNull(), 0, nil
+		}
+		return decodeParquetLeafToRowValue(n, v0, sc, jsonScratch)
+	}
+
+	// Non-leaf node (GROUP, LIST, MAP).
+	if sc.Type == RowColFloat32Vector && n.kind == pqNodeList && n.elem != nil && n.elem.kind == pqNodeLeaf {
+		return decodeParquetListToFloat32Vector(n, sc.Name, slots, pos)
+	}
+
+	buf := appendParquetNodeJSON((*jsonScratch)[:0], n, slots, pos)
+	*jsonScratch = buf
+	switch sc.Type {
+	case RowColJSON:
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		return RowJSON(cp), int64(len(cp)), nil
+	case RowColString:
+		s := string(buf)
+		return RowString(s), int64(len(s)), nil
+	case RowColBytes:
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		return RowBytes(cp), int64(len(cp)), nil
+	default:
+		return RowValue{}, 0, fmt.Errorf("column %q of type %s cannot accept nested parquet column", sc.Name, sc.Type)
+	}
+}
+
+func decodeParquetListToFloat32Vector(n *parquetNode, colName string, slots [][]parquet.Value, pos []int) (RowValue, int64, error) {
+	s0 := slots[n.firstSlot]
+	if pos[n.firstSlot] >= len(s0) || s0[pos[n.firstSlot]].DefinitionLevel() < n.elemRepDefLevel {
+		advanceParquetNullSubtree(n, pos)
+		return RowValue{}, 0, fmt.Errorf("column %q float32_vector cannot be empty", colName)
+	}
+	var vec []float32
+	for {
+		elemPos := pos[n.elem.slotIdx]
+		if elemPos >= len(slots[n.elem.slotIdx]) {
+			break
+		}
+		ev := slots[n.elem.slotIdx][elemPos]
+		pos[n.elem.slotIdx]++
+		if ev.IsNull() || ev.DefinitionLevel() < n.elem.defLevel {
+			return RowValue{}, 0, fmt.Errorf("column %q float32_vector element cannot be NULL", colName)
+		}
+		var f float64
+		switch n.elem.physKind {
+		case parquet.Float:
+			f = float64(ev.Float())
+		case parquet.Double:
+			f = ev.Double()
+		case parquet.Int32:
+			f = float64(ev.Int32())
+		case parquet.Int64:
+			f = float64(ev.Int64())
+		default:
+			return RowValue{}, 0, fmt.Errorf("column %q float32_vector unsupported element kind %v", colName, n.elem.physKind)
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return RowValue{}, 0, fmt.Errorf("column %q float32_vector element must be finite", colName)
+		}
+		f32 := float32(f)
+		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
+			return RowValue{}, 0, fmt.Errorf("column %q float32_vector element overflows float32", colName)
+		}
+		vec = append(vec, f32)
+		if pos[n.firstSlot] >= len(s0) || s0[pos[n.firstSlot]].RepetitionLevel() != n.elemRepLevel {
+			break
+		}
+	}
+	if len(vec) == 0 {
+		return RowValue{}, 0, fmt.Errorf("column %q float32_vector cannot be empty", colName)
+	}
+	return RowFloat32Vector(vec), int64(len(vec) * 4), nil
+}
+
+func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDef, scratch *[]byte) (RowValue, int64, error) {
+	if n.logical == pqLogNull {
+		return RowNull(), 0, nil
+	}
+	switch sc.Type {
+	case RowColBool:
+		switch n.physKind {
+		case parquet.Boolean:
+			return RowBool(v.Boolean()), 1, nil
+		case parquet.Int32:
+			return RowBool(v.Int32() != 0), 1, nil
+		case parquet.Int64:
+			return RowBool(v.Int64() != 0), 1, nil
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			if b, ok := parseIngestBool(string(v.ByteArray())); ok {
+				return RowBool(b), 1, nil
+			}
+			return RowValue{}, 0, fmt.Errorf("column %q invalid bool %q", sc.Name, string(v.ByteArray()))
+		default:
+			return RowValue{}, 0, fmt.Errorf("column %q expects bool, got parquet %v", sc.Name, n.physKind)
+		}
+
+	case RowColInt64:
+		switch n.physKind {
+		case parquet.Int32:
+			if n.logical == pqLogUnsignedInt {
+				return RowInt64(int64(uint32(v.Int32()))), 8, nil
+			}
+			return RowInt64(int64(v.Int32())), 8, nil
+		case parquet.Int64:
+			if n.logical == pqLogUnsignedInt {
+				u := v.Uint64()
+				if u > math.MaxInt64 {
+					return RowValue{}, 0, fmt.Errorf("column %q uint64 %d overflows int64", sc.Name, u)
+				}
+				return RowInt64(int64(u)), 8, nil
+			}
+			return RowInt64(v.Int64()), 8, nil
+		case parquet.Int96:
+			return RowInt64(parquetInt96ToTime(v.Int96()).UnixNano()), 8, nil
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			if n.logical == pqLogDecimal && n.decScale == 0 {
+				buf := appendParquetDecimalBytes((*scratch)[:0], v.ByteArray(), 0)
+				*scratch = buf
+				parsed, err := strconv.ParseInt(string(buf), 10, 64)
+				if err != nil {
+					return RowValue{}, 0, fmt.Errorf("column %q invalid int64 decimal: %w", sc.Name, err)
+				}
+				return RowInt64(parsed), 8, nil
+			}
+			parsed, err := strconv.ParseInt(string(v.ByteArray()), 10, 64)
+			if err != nil {
+				return RowValue{}, 0, fmt.Errorf("column %q invalid int64 %q", sc.Name, string(v.ByteArray()))
+			}
+			return RowInt64(parsed), 8, nil
+		default:
+			return RowValue{}, 0, fmt.Errorf("column %q expects int64, got parquet %v", sc.Name, n.physKind)
+		}
+
+	case RowColUint64:
+		switch n.physKind {
+		case parquet.Int32:
+			if n.logical == pqLogUnsignedInt {
+				return RowUint64(uint64(uint32(v.Int32()))), 8, nil
+			}
+			i := v.Int32()
+			if i < 0 {
+				return RowValue{}, 0, fmt.Errorf("column %q negative int32 %d for uint64", sc.Name, i)
+			}
+			return RowUint64(uint64(i)), 8, nil
+		case parquet.Int64:
+			if n.logical == pqLogUnsignedInt {
+				return RowUint64(v.Uint64()), 8, nil
+			}
+			i := v.Int64()
+			if i < 0 {
+				return RowValue{}, 0, fmt.Errorf("column %q negative int64 %d for uint64", sc.Name, i)
+			}
+			return RowUint64(uint64(i)), 8, nil
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			parsed, err := strconv.ParseUint(string(v.ByteArray()), 10, 64)
+			if err != nil {
+				return RowValue{}, 0, fmt.Errorf("column %q invalid uint64 %q", sc.Name, string(v.ByteArray()))
+			}
+			return RowUint64(parsed), 8, nil
+		default:
+			return RowValue{}, 0, fmt.Errorf("column %q expects uint64, got parquet %v", sc.Name, n.physKind)
+		}
+
+	case RowColFloat64:
+		var f float64
+		switch n.physKind {
+		case parquet.Float:
+			f = float64(v.Float())
+		case parquet.Double:
+			f = v.Double()
+		case parquet.Int32:
+			if n.logical == pqLogDecimal {
+				buf := appendParquetDecimalInt64((*scratch)[:0], int64(v.Int32()), n.decScale)
+				*scratch = buf
+				parsed, err := strconv.ParseFloat(string(buf), 64)
+				if err != nil {
+					return RowValue{}, 0, fmt.Errorf("column %q invalid decimal float64: %w", sc.Name, err)
+				}
+				f = parsed
+			} else if n.logical == pqLogUnsignedInt {
+				f = float64(uint32(v.Int32()))
+			} else {
+				f = float64(v.Int32())
+			}
+		case parquet.Int64:
+			if n.logical == pqLogDecimal {
+				buf := appendParquetDecimalInt64((*scratch)[:0], v.Int64(), n.decScale)
+				*scratch = buf
+				parsed, err := strconv.ParseFloat(string(buf), 64)
+				if err != nil {
+					return RowValue{}, 0, fmt.Errorf("column %q invalid decimal float64: %w", sc.Name, err)
+				}
+				f = parsed
+			} else if n.logical == pqLogUnsignedInt {
+				f = float64(v.Uint64())
+			} else {
+				f = float64(v.Int64())
+			}
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			if n.logical == pqLogFloat16 {
+				f = float64(decodeParquetFloat16(v.ByteArray()))
+			} else if n.logical == pqLogDecimal {
+				buf := appendParquetDecimalBytes((*scratch)[:0], v.ByteArray(), n.decScale)
+				*scratch = buf
+				parsed, err := strconv.ParseFloat(string(buf), 64)
+				if err != nil {
+					return RowValue{}, 0, fmt.Errorf("column %q invalid decimal float64: %w", sc.Name, err)
+				}
+				f = parsed
+			} else {
+				parsed, err := strconv.ParseFloat(string(v.ByteArray()), 64)
+				if err != nil {
+					return RowValue{}, 0, fmt.Errorf("column %q invalid float64 %q", sc.Name, string(v.ByteArray()))
+				}
+				f = parsed
+			}
+		default:
+			return RowValue{}, 0, fmt.Errorf("column %q expects float64, got parquet %v", sc.Name, n.physKind)
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			if sc.Nullable {
+				return RowNull(), 0, nil
+			}
+			return RowValue{}, 0, fmt.Errorf("column %q non-finite float64 in NOT NULL column", sc.Name)
+		}
+		return RowFloat64(f), 8, nil
+
+	case RowColBytes:
+		switch n.physKind {
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			raw := v.ByteArray()
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			return RowBytes(cp), int64(len(cp)), nil
+		default:
+			return RowValue{}, 0, fmt.Errorf("column %q expects bytes, got parquet %v", sc.Name, n.physKind)
+		}
+
+	case RowColString:
+		buf := appendParquetLeafAsPlainString((*scratch)[:0], n, v)
+		*scratch = buf
+		s := string(buf)
+		return RowString(s), int64(len(s)), nil
+
+	case RowColJSON:
+		if (n.physKind == parquet.ByteArray || n.physKind == parquet.FixedLenByteArray) &&
+			(n.logical == pqLogJSON || n.logical == pqLogString) {
+			raw := bytes.TrimSpace(v.ByteArray())
+			if len(raw) > 0 && json.Valid(raw) {
+				cp := make([]byte, len(raw))
+				copy(cp, raw)
+				return RowJSON(cp), int64(len(cp)), nil
+			}
+			if n.logical == pqLogJSON {
+				return RowValue{}, 0, fmt.Errorf("column %q invalid JSON value", sc.Name)
+			}
+		}
+		buf := appendParquetLeafJSON((*scratch)[:0], n, v)
+		*scratch = buf
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		return RowJSON(cp), int64(len(cp)), nil
+
+	case RowColFloat32Vector:
+		if n.physKind == parquet.ByteArray || n.physKind == parquet.FixedLenByteArray {
+			rv, err := decodeIngestFloat32Vector(v.ByteArray(), sc.Name)
+			if err != nil {
+				return RowValue{}, 0, err
+			}
+			return rv, int64(len(rv.Float32Vector) * 4), nil
+		}
+		return RowValue{}, 0, fmt.Errorf("column %q expects float32_vector, got parquet %v", sc.Name, n.physKind)
+
+	default:
+		return RowValue{}, 0, fmt.Errorf("column %q unsupported row schema type %s", sc.Name, sc.Type)
+	}
+}
+
+// --- Direct JSON Fast Path (ENGINE = column / schemaless / TemplateV1) ---
+
+func (w *ingestWorkerState) encodeParquetJSONDoc(
+	plan *ingestParquetPlan,
+	slots [][]parquet.Value,
+	pos []int,
+	jsonScratch *[]byte,
+	idScratch *[]byte,
+	docArena *[]byte,
+	idArena *[]byte,
+) ([]byte, []byte, error) {
+	buf := (*jsonScratch)[:0]
+	buf = append(buf, '{')
+	var explicitID []byte
+
+	for ti, node := range plan.topNodes {
+		if ti > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, node.quotedKey...)
+		if ti == plan.idTopIdx && node.kind == pqNodeLeaf && node.slotIdx >= 0 {
+			s := slots[node.slotIdx]
+			p := pos[node.slotIdx]
+			if p < len(s) {
+				v := s[p]
+				if !v.IsNull() && v.DefinitionLevel() >= node.defLevel {
+					idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+					if len(idBytes) > 0 {
+						*idScratch = idBytes
+						explicitID = idBytes
+					}
+				}
+			}
+		}
+		buf = appendParquetNodeJSON(buf, node, slots, pos)
+	}
+	buf = append(buf, '}')
+	*jsonScratch = buf
+
+	var id []byte
+	if len(explicitID) > 0 {
+		id = copyBytesIntoArena(idArena, ingestParquetIDArenaSize, explicitID)
+	} else {
+		id = w.nextGeneratedIDFromArena(idArena)
+	}
+	doc := copyBytesIntoArena(docArena, ingestParquetDocArenaSize, buf)
+	return id, doc, nil
+}
+
+func extractParquetIDValue(node *parquetNode, slots [][]parquet.Value, pos []int, dst []byte) ([]byte, bool, error) {
+	if node.firstSlot < 0 {
+		return dst, false, nil
+	}
+	s0 := slots[node.firstSlot]
+	p0 := pos[node.firstSlot]
+	if p0 >= len(s0) {
+		return dst, false, nil
+	}
+	v0 := s0[p0]
+	if v0.DefinitionLevel() < node.defLevel {
+		advanceParquetNullSubtree(node, pos)
+		return dst, false, nil
+	}
+	if node.kind != pqNodeLeaf {
+		// Advance cursors for nested _id (unsupported as scalar ID).
+		_ = appendParquetNodeJSON(nil, node, slots, pos)
+		return dst, false, errors.New("_id column must be a scalar type")
+	}
+	pos[node.slotIdx]++
+	if v0.IsNull() {
+		return dst, false, nil
+	}
+	dst = appendParquetLeafAsPlainString(dst, node, v0)
+	if len(dst) == 0 {
+		return dst, false, nil
+	}
+	return dst, true, nil
+}
+
+func advanceParquetNullSubtree(n *parquetNode, pos []int) {
+	if n.firstSlot < 0 {
+		return
+	}
+	for s := n.firstSlot; s <= n.lastSlot; s++ {
+		pos[s]++
+	}
+}
+
+func appendParquetNodeJSON(dst []byte, n *parquetNode, slots [][]parquet.Value, pos []int) []byte {
+	if n.firstSlot < 0 {
+		if n.kind == pqNodeGroup {
+			return append(dst, '{', '}')
+		}
+		return append(dst, "null"...)
+	}
+	s0 := slots[n.firstSlot]
+	p0 := pos[n.firstSlot]
+	if p0 >= len(s0) {
+		return append(dst, "null"...)
+	}
+	v0 := s0[p0]
+	if v0.DefinitionLevel() < n.defLevel {
+		advanceParquetNullSubtree(n, pos)
+		return append(dst, "null"...)
+	}
+
+	switch n.kind {
+	case pqNodeLeaf:
+		pos[n.slotIdx]++
+		if v0.IsNull() {
+			return append(dst, "null"...)
+		}
+		return appendParquetLeafJSON(dst, n, v0)
+
+	case pqNodeGroup:
+		dst = append(dst, '{')
+		for i, ch := range n.children {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, ch.quotedKey...)
+			dst = appendParquetNodeJSON(dst, ch, slots, pos)
+		}
+		return append(dst, '}')
+
+	case pqNodeList:
+		if v0.DefinitionLevel() < n.elemRepDefLevel {
+			advanceParquetNullSubtree(n, pos)
+			return append(dst, '[', ']')
+		}
+		dst = append(dst, '[')
+		first := true
+		for {
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = appendParquetNodeJSON(dst, n.elem, slots, pos)
+			if pos[n.firstSlot] >= len(s0) || s0[pos[n.firstSlot]].RepetitionLevel() != n.elemRepLevel {
+				break
+			}
+		}
+		return append(dst, ']')
+
+	case pqNodeMap:
+		if v0.DefinitionLevel() < n.entryRepDefLevel {
+			advanceParquetNullSubtree(n, pos)
+			return append(dst, '{', '}')
+		}
+		dst = append(dst, '{')
+		first := true
+		for {
+			if !first {
+				dst = append(dst, ',')
+			}
+			first = false
+			dst = appendParquetMapKeyJSON(dst, n.mapKey, slots, pos)
+			dst = append(dst, ':')
+			if n.mapVal != nil {
+				dst = appendParquetNodeJSON(dst, n.mapVal, slots, pos)
+			} else {
+				dst = append(dst, "null"...)
+			}
+			if pos[n.firstSlot] >= len(s0) || s0[pos[n.firstSlot]].RepetitionLevel() != n.entryRepLevel {
+				break
+			}
+		}
+		return append(dst, '}')
+
+	default:
+		return append(dst, "null"...)
+	}
+}
+
+func appendParquetMapKeyJSON(dst []byte, keyNode *parquetNode, slots [][]parquet.Value, pos []int) []byte {
+	if keyNode == nil || keyNode.firstSlot < 0 {
+		return append(dst, `""`...)
+	}
+	s := slots[keyNode.firstSlot]
+	p := pos[keyNode.firstSlot]
+	if p >= len(s) {
+		return append(dst, `""`...)
+	}
+	v := s[p]
+	if v.DefinitionLevel() < keyNode.defLevel {
+		advanceParquetNullSubtree(keyNode, pos)
+		return append(dst, `""`...)
+	}
+	if keyNode.kind != pqNodeLeaf {
+		var tmp []byte
+		tmp = appendParquetNodeJSON(tmp, keyNode, slots, pos)
+		return appendIngestJSONStringBytes(dst, tmp)
+	}
+	pos[keyNode.slotIdx]++
+	if v.IsNull() {
+		return append(dst, `""`...)
+	}
+	if (keyNode.physKind == parquet.ByteArray || keyNode.physKind == parquet.FixedLenByteArray) &&
+		(keyNode.logical == pqLogString || keyNode.logical == pqLogJSON) {
+		return appendIngestJSONStringBytes(dst, v.ByteArray())
+	}
+	var stackBuf [64]byte
+	keyStr := appendParquetLeafAsPlainString(stackBuf[:0], keyNode, v)
+	return appendIngestJSONStringBytes(dst, keyStr)
+}
+
+func isNumericColumnStoreType(vt ColumnStoreValueType) bool {
+	switch vt {
+	case ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64,
+		ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64:
+		return true
+	default:
+		return false
+	}
+}
+
+func appendParquetLeafJSON(dst []byte, n *parquetNode, v parquet.Value) []byte {
+	if n.logical == pqLogNull {
+		return append(dst, "null"...)
+	}
+	switch n.physKind {
+	case parquet.Boolean:
+		if v.Boolean() {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+
+	case parquet.Int32:
+		i32 := v.Int32()
+		switch n.logical {
+		case pqLogDate:
+			if isNumericColumnStoreType(n.colStoreType) {
+				return strconv.AppendInt(dst, int64(i32), 10)
+			}
+			t := time.Unix(int64(i32)*86400, 0).UTC()
+			dst = append(dst, '"')
+			dst = t.AppendFormat(dst, "2006-01-02")
+			return append(dst, '"')
+		case pqLogTime:
+			if isNumericColumnStoreType(n.colStoreType) {
+				return strconv.AppendInt(dst, int64(i32), 10)
+			}
+			dst = append(dst, '"')
+			dst = appendParquetTimeOfDay(dst, int64(i32), n.tsUnit)
+			return append(dst, '"')
+		case pqLogDecimal:
+			if n.colStoreType == ColumnStoreValueString {
+				dst = append(dst, '"')
+				dst = appendParquetDecimalInt64(dst, int64(i32), n.decScale)
+				return append(dst, '"')
+			}
+			return appendParquetDecimalInt64(dst, int64(i32), n.decScale)
+		case pqLogUnsignedInt:
+			return strconv.AppendUint(dst, uint64(uint32(i32)), 10)
+		default:
+			return strconv.AppendInt(dst, int64(i32), 10)
+		}
+
+	case parquet.Int64:
+		i64 := v.Int64()
+		switch n.logical {
+		case pqLogTimestamp:
+			if isNumericColumnStoreType(n.colStoreType) {
+				return strconv.AppendInt(dst, i64, 10)
+			}
+			t := parquetTimestampToTime(i64, n.tsUnit)
+			dst = append(dst, '"')
+			dst = t.AppendFormat(dst, time.RFC3339Nano)
+			return append(dst, '"')
+		case pqLogTime:
+			if isNumericColumnStoreType(n.colStoreType) {
+				return strconv.AppendInt(dst, i64, 10)
+			}
+			dst = append(dst, '"')
+			dst = appendParquetTimeOfDay(dst, i64, n.tsUnit)
+			return append(dst, '"')
+		case pqLogDecimal:
+			if n.colStoreType == ColumnStoreValueString {
+				dst = append(dst, '"')
+				dst = appendParquetDecimalInt64(dst, i64, n.decScale)
+				return append(dst, '"')
+			}
+			return appendParquetDecimalInt64(dst, i64, n.decScale)
+		case pqLogUnsignedInt:
+			return strconv.AppendUint(dst, v.Uint64(), 10)
+		default:
+			return strconv.AppendInt(dst, i64, 10)
+		}
+
+	case parquet.Int96:
+		t := parquetInt96ToTime(v.Int96())
+		if isNumericColumnStoreType(n.colStoreType) {
+			return strconv.AppendInt(dst, t.UnixNano(), 10)
+		}
+		dst = append(dst, '"')
+		dst = t.AppendFormat(dst, time.RFC3339Nano)
+		return append(dst, '"')
+
+	case parquet.Float:
+		f := float64(v.Float())
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return append(dst, "null"...)
+		}
+		return strconv.AppendFloat(dst, f, 'g', -1, 32)
+
+	case parquet.Double:
+		f := v.Double()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return append(dst, "null"...)
+		}
+		return strconv.AppendFloat(dst, f, 'g', -1, 64)
+
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		raw := v.ByteArray()
+		// When targeting a ColumnStore typed bytes column (ColumnStoreValueBytes),
+		// ColumnStore's JSON extractor expects a JSON byte array [b0, b1, ...].
+		if n.colStoreType == ColumnStoreValueBytes {
+			return appendParquetJSONByteArray(dst, raw)
+		}
+		switch n.logical {
+		case pqLogString:
+			return appendIngestJSONStringBytes(dst, raw)
+		case pqLogJSON:
+			if n.colStoreType == ColumnStoreValueString {
+				return appendIngestJSONStringBytes(dst, raw)
+			}
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && json.Valid(trimmed) {
+				return append(dst, trimmed...)
+			}
+			return appendIngestJSONStringBytes(dst, raw)
+		case pqLogUUID:
+			if len(raw) == 16 {
+				var ubuf [36]byte
+				formatParquetUUID(&ubuf, raw)
+				dst = append(dst, '"')
+				dst = append(dst, ubuf[:]...)
+				return append(dst, '"')
+			}
+			return appendParquetBase64JSONString(dst, raw)
+		case pqLogDecimal:
+			if n.colStoreType == ColumnStoreValueString {
+				dst = append(dst, '"')
+				dst = appendParquetDecimalBytes(dst, raw, n.decScale)
+				return append(dst, '"')
+			}
+			return appendParquetDecimalBytes(dst, raw, n.decScale)
+		case pqLogFloat16:
+			f := float64(decodeParquetFloat16(raw))
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return append(dst, "null"...)
+			}
+			return strconv.AppendFloat(dst, f, 'g', -1, 32)
+		default:
+			// Raw binary BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY:
+			// If declared as ColumnStoreValueString and valid UTF-8, emit as string;
+			// otherwise always base64-encode as a JSON string regardless of UTF-8 validity.
+			if n.colStoreType == ColumnStoreValueString && utf8.Valid(raw) {
+				return appendIngestJSONStringBytes(dst, raw)
+			}
+			return appendParquetBase64JSONString(dst, raw)
+		}
+
+	default:
+		return append(dst, "null"...)
+	}
+}
+
+func appendParquetLeafAsPlainString(dst []byte, n *parquetNode, v parquet.Value) []byte {
+	switch n.physKind {
+	case parquet.Boolean:
+		if v.Boolean() {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case parquet.Int32:
+		i32 := v.Int32()
+		switch n.logical {
+		case pqLogDate:
+			return time.Unix(int64(i32)*86400, 0).UTC().AppendFormat(dst, "2006-01-02")
+		case pqLogTime:
+			return appendParquetTimeOfDay(dst, int64(i32), n.tsUnit)
+		case pqLogDecimal:
+			return appendParquetDecimalInt64(dst, int64(i32), n.decScale)
+		case pqLogUnsignedInt:
+			return strconv.AppendUint(dst, uint64(uint32(i32)), 10)
+		default:
+			return strconv.AppendInt(dst, int64(i32), 10)
+		}
+	case parquet.Int64:
+		i64 := v.Int64()
+		switch n.logical {
+		case pqLogTimestamp:
+			return parquetTimestampToTime(i64, n.tsUnit).AppendFormat(dst, time.RFC3339Nano)
+		case pqLogTime:
+			return appendParquetTimeOfDay(dst, i64, n.tsUnit)
+		case pqLogDecimal:
+			return appendParquetDecimalInt64(dst, i64, n.decScale)
+		case pqLogUnsignedInt:
+			return strconv.AppendUint(dst, v.Uint64(), 10)
+		default:
+			return strconv.AppendInt(dst, i64, 10)
+		}
+	case parquet.Int96:
+		return parquetInt96ToTime(v.Int96()).AppendFormat(dst, time.RFC3339Nano)
+	case parquet.Float:
+		return strconv.AppendFloat(dst, float64(v.Float()), 'g', -1, 32)
+	case parquet.Double:
+		return strconv.AppendFloat(dst, v.Double(), 'g', -1, 64)
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		raw := v.ByteArray()
+		switch n.logical {
+		case pqLogUUID:
+			if len(raw) == 16 {
+				var ubuf [36]byte
+				formatParquetUUID(&ubuf, raw)
+				return append(dst, ubuf[:]...)
+			}
+			return appendParquetBase64Raw(dst, raw)
+		case pqLogDecimal:
+			return appendParquetDecimalBytes(dst, raw, n.decScale)
+		case pqLogFloat16:
+			return strconv.AppendFloat(dst, float64(decodeParquetFloat16(raw)), 'g', -1, 32)
+		case pqLogString, pqLogJSON:
+			return append(dst, raw...)
+		default:
+			if utf8.Valid(raw) {
+				return append(dst, raw...)
+			}
+			return appendParquetBase64Raw(dst, raw)
+		}
+	default:
+		return dst
+	}
+}
+
+func appendParquetBase64JSONString(dst, raw []byte) []byte {
+	encLen := base64.StdEncoding.EncodedLen(len(raw))
+	dst = append(dst, '"')
+	start := len(dst)
+	if cap(dst)-start < encLen+1 {
+		grown := make([]byte, start+encLen, start+encLen+16)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+encLen]
+	}
+	base64.StdEncoding.Encode(dst[start:start+encLen], raw)
+	return append(dst, '"')
+}
+
+func appendParquetBase64Raw(dst, raw []byte) []byte {
+	encLen := base64.StdEncoding.EncodedLen(len(raw))
+	start := len(dst)
+	if cap(dst)-start < encLen {
+		grown := make([]byte, start+encLen, start+encLen+16)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+encLen]
+	}
+	base64.StdEncoding.Encode(dst[start:start+encLen], raw)
+	return dst
+}
+
+func appendParquetJSONByteArray(dst, raw []byte) []byte {
+	dst = append(dst, '[')
+	for i, b := range raw {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = strconv.AppendUint(dst, uint64(b), 10)
+	}
+	return append(dst, ']')
+}
+
+func parquetTimestampToTime(raw int64, unit parquetTSUnit) time.Time {
+	switch unit {
+	case pqTSMillis:
+		return time.UnixMilli(raw).UTC()
+	case pqTSNanos:
+		return time.Unix(0, raw).UTC()
+	default:
+		return time.UnixMicro(raw).UTC()
+	}
+}
+
+func parquetInt96ToTime(i96 deprecated.Int96) time.Time {
+	nanosOfDay := uint64(i96[0]) | (uint64(i96[1]) << 32)
+	julianDay := int64(i96[2])
+	const julianUnixEpoch = 2440588
+	sec := (julianDay - julianUnixEpoch) * 86400
+	sec += int64(nanosOfDay / 1_000_000_000)
+	nsec := int64(nanosOfDay % 1_000_000_000)
+	return time.Unix(sec, nsec).UTC()
+}
+
+func appendParquetTimeOfDay(dst []byte, raw int64, unit parquetTSUnit) []byte {
+	var totalNanos int64
+	switch unit {
+	case pqTSMillis:
+		totalNanos = raw * 1_000_000
+	case pqTSMicros:
+		totalNanos = raw * 1_000
+	default:
+		totalNanos = raw
+	}
+	if totalNanos < 0 {
+		totalNanos = 0
+	}
+	hours := totalNanos / int64(time.Hour)
+	rem := totalNanos % int64(time.Hour)
+	mins := rem / int64(time.Minute)
+	rem %= int64(time.Minute)
+	secs := rem / int64(time.Second)
+	nanos := rem % int64(time.Second)
+
+	dst = appendTwoDigits(dst, int(hours))
+	dst = append(dst, ':')
+	dst = appendTwoDigits(dst, int(mins))
+	dst = append(dst, ':')
+	dst = appendTwoDigits(dst, int(secs))
+	if nanos > 0 {
+		var frac [9]byte
+		v := nanos
+		for i := 8; i >= 0; i-- {
+			frac[i] = byte('0' + v%10)
+			v /= 10
+		}
+		end := 9
+		for end > 0 && frac[end-1] == '0' {
+			end--
+		}
+		dst = append(dst, '.')
+		dst = append(dst, frac[:end]...)
+	}
+	return dst
+}
+
+func appendTwoDigits(dst []byte, v int) []byte {
+	if v < 0 {
+		v = 0
+	}
+	if v < 10 {
+		return append(dst, '0', byte('0'+v))
+	}
+	return strconv.AppendInt(dst, int64(v), 10)
+}
+
+func formatParquetUUID(out *[36]byte, raw []byte) {
+	const hexDigits = "0123456789abcdef"
+	pos := 0
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			out[pos] = '-'
+			pos++
+		}
+		b := raw[i]
+		out[pos] = hexDigits[b>>4]
+		out[pos+1] = hexDigits[b&0x0f]
+		pos += 2
+	}
+}
+
+func appendParquetDecimalInt64(dst []byte, unscaled int64, scale int32) []byte {
+	var mag uint64
+	if unscaled < 0 {
+		dst = append(dst, '-')
+		mag = uint64(-unscaled)
+	} else {
+		mag = uint64(unscaled)
+	}
+	var tmp [24]byte
+	digits := strconv.AppendUint(tmp[:0], mag, 10)
+	return appendDecimalDigits(dst, digits, scale)
+}
+
+func appendParquetDecimalBytes(dst, raw []byte, scale int32) []byte {
+	if len(raw) == 0 {
+		return append(dst, '0')
+	}
+	neg := (raw[0] & 0x80) != 0
+	if len(raw) <= 8 {
+		var u uint64
+		if neg {
+			u = ^uint64(0)
+		}
+		for _, b := range raw {
+			u = (u << 8) | uint64(b)
+		}
+		return appendParquetDecimalInt64(dst, int64(u), scale)
+	}
+	var bi big.Int
+	if neg {
+		dst = append(dst, '-')
+		// Two's complement magnitude: invert bytes and add 1.
+		inv := make([]byte, len(raw))
+		carry := uint16(1)
+		for i := len(raw) - 1; i >= 0; i-- {
+			sum := uint16(^raw[i]) + carry
+			inv[i] = byte(sum)
+			carry = sum >> 8
+		}
+		bi.SetBytes(inv)
+	} else {
+		bi.SetBytes(raw)
+	}
+	digits := bi.Append(nil, 10)
+	return appendDecimalDigits(dst, digits, scale)
+}
+
+func appendDecimalDigits(dst, digits []byte, scale int32) []byte {
+	if scale <= 0 {
+		dst = append(dst, digits...)
+		for i := int32(0); i < -scale; i++ {
+			dst = append(dst, '0')
+		}
+		return dst
+	}
+	sc := int(scale)
+	if sc >= len(digits) {
+		dst = append(dst, '0', '.')
+		for i := 0; i < sc-len(digits); i++ {
+			dst = append(dst, '0')
+		}
+		return append(dst, digits...)
+	}
+	split := len(digits) - sc
+	dst = append(dst, digits[:split]...)
+	dst = append(dst, '.')
+	return append(dst, digits[split:]...)
+}
+
+func decodeParquetFloat16(b []byte) float32 {
+	if len(b) < 2 {
+		return 0
+	}
+	bits := binary.LittleEndian.Uint16(b)
+	sign := uint32(bits>>15) << 31
+	exp := uint32((bits >> 10) & 0x1f)
+	frac := uint32(bits & 0x3ff)
+	switch exp {
+	case 0:
+		if frac == 0 {
+			return math.Float32frombits(sign)
+		}
+		f := float32(math.Ldexp(float64(frac)/1024.0, -14))
+		if sign != 0 {
+			return -f
+		}
+		return f
+	case 0x1f:
+		if frac == 0 {
+			return math.Float32frombits(sign | (0xff << 23))
+		}
+		return math.Float32frombits(sign | (0xff << 23) | (frac << 13) | 1)
+	default:
+		return math.Float32frombits(sign | ((exp + 112) << 23) | (frac << 13))
+	}
+}

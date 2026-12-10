@@ -113,7 +113,7 @@ func IsCopyFromFileStatement(sqlStr string) bool {
 // ParseCopyFromFileStatement parses:
 //
 //	COPY <table> [(col1, col2, ...)] FROM '<path_or_glob>' [WITH]
-//	  [(FORMAT json|ndjson|jsonl|tsv, ON_ERROR stop|ignore, WORKERS N, BATCH_SIZE M, HEADER [true|false])]
+//	  [(FORMAT json|ndjson|jsonl|tsv|parquet, ON_ERROR stop|ignore, WORKERS N, BATCH_SIZE M, HEADER [true|false])]
 func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 	lex := NewLexer(sqlStr)
 	var toks []Token
@@ -248,8 +248,10 @@ func ParseCopyFromFileStatement(sqlStr string) (*CopyFromFileSpec, error) {
 					spec.Format = collections.IngestFilesFormatJSONL
 				case "tsv":
 					spec.Format = collections.IngestFilesFormatTSV
+				case "parquet":
+					spec.Format = collections.IngestFilesFormatParquet
 				default:
-					return nil, &SQLStateError{Code: "22023", Message: fmt.Sprintf("treedb/sql: COPY FORMAT %q not supported (expected json, ndjson, jsonl, or tsv)", val)}
+					return nil, &SQLStateError{Code: "22023", Message: fmt.Sprintf("treedb/sql: COPY FORMAT %q not supported (expected json, ndjson, jsonl, tsv, or parquet)", val)}
 				}
 
 			case "ON_ERROR":
@@ -570,14 +572,23 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	if err != nil {
 		return collections.IngestFilesResult{}, err
 	}
-	if len(spec.Columns) > 0 && spec.Format == collections.IngestFilesFormatAuto {
-		for _, f := range files {
-			lower := strings.TrimSuffix(strings.ToLower(f), ".gz")
-			if !strings.HasSuffix(lower, ".tsv") {
-				return collections.IngestFilesResult{}, &SQLStateError{
-					Code:    "0A000",
-					Message: "treedb/sql: COPY FORMAT json does not support an explicit column list",
-				}
+	hasTSV := false
+	hasParquet := false
+	for _, f := range files {
+		lower := strings.ToLower(f)
+		// Never strip .gz for .parquet: Parquet files are self-contained containers.
+		isParquet := strings.HasSuffix(lower, ".parquet")
+		isTSV := !isParquet && strings.HasSuffix(strings.TrimSuffix(lower, ".gz"), ".tsv")
+		if isParquet {
+			hasParquet = true
+		}
+		if isTSV {
+			hasTSV = true
+		}
+		if len(spec.Columns) > 0 && spec.Format == collections.IngestFilesFormatAuto && !isTSV && !isParquet {
+			return collections.IngestFilesResult{}, &SQLStateError{
+				Code:    "0A000",
+				Message: "treedb/sql: COPY FORMAT json does not support an explicit column list",
 			}
 		}
 	}
@@ -634,14 +645,36 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with enum columns", tableName),
 		}
 	}
+	if len(spec.Columns) > 0 {
+		if err := validateCopyFromFileColumns(tableName, meta, spec.Columns); err != nil {
+			return collections.IngestFilesResult{}, err
+		}
+	}
+	var tsvCols, parquetCols []string
+	if len(spec.Columns) > 0 {
+		switch spec.Format {
+		case collections.IngestFilesFormatParquet:
+			parquetCols = spec.Columns
+		case collections.IngestFilesFormatTSV:
+			tsvCols = spec.Columns
+		case collections.IngestFilesFormatAuto:
+			if hasParquet {
+				parquetCols = spec.Columns
+			}
+			if hasTSV {
+				tsvCols = spec.Columns
+			}
+		}
+	}
 	ingestOpts := collections.IngestFilesOptions{
-		Format:       spec.Format,
-		OnError:      spec.OnError,
-		Workers:      spec.Workers,
-		BatchSize:    spec.BatchSize,
-		TSVColumns:   spec.Columns,
-		TSVHasHeader: spec.HasHeader,
-		LiteralPaths: true,
+		Format:         spec.Format,
+		OnError:        spec.OnError,
+		Workers:        spec.Workers,
+		BatchSize:      spec.BatchSize,
+		TSVColumns:     tsvCols,
+		TSVHasHeader:   spec.HasHeader,
+		ParquetColumns: parquetCols,
+		LiteralPaths:   true,
 	}
 	res, ingestErr := col.IngestFiles(ctx, files, ingestOpts)
 	if res.RowsInserted > 0 && meta.Options.RowSchema != nil {
@@ -651,6 +684,88 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 		return res, fmt.Errorf("%w (committed %d rows in earlier batches)", ingestErr, res.RowsInserted)
 	}
 	return res, ingestErr
+}
+
+func validateCopyFromFileColumns(tableName string, meta collections.CollectionMeta, cols []string) error {
+	seen := make(map[string]struct{}, len(cols))
+	for _, colName := range cols {
+		if _, dup := seen[colName]; dup {
+			return &SQLStateError{
+				Code:    "42701",
+				Message: fmt.Sprintf("treedb/sql: duplicate column %q in COPY column list for table %q", colName, tableName),
+			}
+		}
+		seen[colName] = struct{}{}
+	}
+
+	if schema := meta.Options.RowSchema; schema != nil {
+		colIdx := make(map[string]int, len(schema.Columns))
+		for i, sc := range schema.Columns {
+			colIdx[sc.Name] = i
+		}
+		provided := make([]bool, len(schema.Columns))
+		for _, colName := range cols {
+			if si, ok := colIdx[colName]; ok {
+				provided[si] = true
+			} else if colName != "_id" {
+				return &SQLStateError{
+					Code:    "42703",
+					Message: fmt.Sprintf("treedb/sql: unknown column %q in table %q", colName, tableName),
+				}
+			}
+		}
+		for si, sc := range schema.Columns {
+			if !provided[si] && !sc.Nullable {
+				return &SQLStateError{
+					Code:    "23502",
+					Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in table %q", sc.Name, tableName),
+				}
+			}
+		}
+		return nil
+	}
+
+	if cs := meta.Options.ColumnStore; cs != nil && len(cs.Columns) > 0 {
+		allowed := make(map[string]struct{}, len(cs.Columns)+1)
+		allowed["_id"] = struct{}{}
+		for _, c := range cs.Columns {
+			if c.Name != "" {
+				allowed[c.Name] = struct{}{}
+			}
+			if c.Path != "" {
+				allowed[c.Path] = struct{}{}
+			}
+		}
+		if meta.Options.DeclaredColumns != nil {
+			for _, dc := range *meta.Options.DeclaredColumns {
+				if dc != "" {
+					allowed[dc] = struct{}{}
+				}
+			}
+		}
+		for _, colName := range cols {
+			if _, ok := allowed[colName]; !ok {
+				return &SQLStateError{
+					Code:    "42703",
+					Message: fmt.Sprintf("treedb/sql: unknown column %q in table %q", colName, tableName),
+				}
+			}
+		}
+		for _, c := range cs.Columns {
+			if c.Nullable {
+				continue
+			}
+			_, byName := seen[c.Name]
+			_, byPath := seen[c.Path]
+			if !byName && !byPath {
+				return &SQLStateError{
+					Code:    "23502",
+					Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in table %q", c.Name, tableName),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // reconcileCopySerialHighwater monotonically advances cached and persisted
