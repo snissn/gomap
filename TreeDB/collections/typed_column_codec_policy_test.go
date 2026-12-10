@@ -1,12 +1,14 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
@@ -691,4 +693,333 @@ func TestTypedColumnBenchmarkPolicyEnvEmptyDoesNotRequireProfile1952(t *testing.
 	if err := applyTypedColumnBenchmarkPolicyFromEnv(ColumnStoreConfig{}, &opts); err != nil {
 		t.Fatalf("empty env policy: %v", err)
 	}
+}
+
+func TestTypedColumnProductionCompressionPolicyCompactionZSTDUpgradesSectionCompression(t *testing.T) {
+	t.Run("compaction_zstd_upgrades_non_none_sections", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			sectionConf ColumnStoreTypedColumnCompression
+			wantSection typedcolumn.Compression
+		}{
+			{name: "default_empty", sectionConf: "", wantSection: typedcolumn.CompressionZSTD},
+			{name: "minlz", sectionConf: TypedColumnCompressionMinLZ, wantSection: typedcolumn.CompressionZSTD},
+			{name: "lz4", sectionConf: ColumnStoreTypedColumnCompressionLZ4, wantSection: typedcolumn.CompressionZSTD},
+			{name: "snappy", sectionConf: ColumnStoreTypedColumnCompressionSnappy, wantSection: typedcolumn.CompressionZSTD},
+			{name: "zstd", sectionConf: TypedColumnCompressionZSTD, wantSection: typedcolumn.CompressionZSTD},
+			{name: "explicit_none", sectionConf: ColumnStoreTypedColumnCompressionNone, wantSection: typedcolumn.CompressionNone},
+			{name: "explicit_off", sectionConf: ColumnStoreTypedColumnCompression("off"), wantSection: typedcolumn.CompressionNone},
+			{name: "explicit_compression_off", sectionConf: ColumnStoreTypedColumnCompression("compression_off"), wantSection: typedcolumn.CompressionNone},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := ColumnStoreConfig{
+					AssetManager:                  &ColumnAssetManagerConfig{Namespace: "test"},
+					TypedColumnCompression:        TypedColumnCompressionMinLZ,
+					TypedColumnSectionCompression: tc.sectionConf,
+				}
+				var opts typedColumnAdapterOptions
+				if err := applyTypedColumnProductionCompressionPolicy(cfg, true, &opts); err != nil {
+					t.Fatalf("applyTypedColumnProductionCompressionPolicy: %v", err)
+				}
+				if !opts.DefaultCompressionSet || opts.DefaultCompression != typedcolumn.CompressionZSTD {
+					t.Fatalf("DefaultCompression=(%s, set=%v) want zstd", opts.DefaultCompression, opts.DefaultCompressionSet)
+				}
+				if !opts.SectionCompressionSet || opts.SectionCompression != tc.wantSection {
+					t.Fatalf("SectionCompression=(%s, set=%v) want %s", opts.SectionCompression, opts.SectionCompressionSet, tc.wantSection)
+				}
+
+				pubOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, 7160, nil, nil, true)
+				if err != nil {
+					t.Fatalf("typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD: %v", err)
+				}
+				if pubOpts.DefaultCompression != typedcolumn.CompressionZSTD || pubOpts.SectionCompression != tc.wantSection {
+					t.Fatalf("pubOpts=(default=%s, section=%s) want (zstd, %s)", pubOpts.DefaultCompression, pubOpts.SectionCompression, tc.wantSection)
+				}
+			})
+		}
+	})
+
+	t.Run("non_compaction_preserves_configured_sections", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			blockConf   ColumnStoreTypedColumnCompression
+			sectionConf ColumnStoreTypedColumnCompression
+			wantBlock   typedcolumn.Compression
+			wantSection typedcolumn.Compression
+		}{
+			{name: "minlz", blockConf: TypedColumnCompressionMinLZ, sectionConf: TypedColumnCompressionMinLZ, wantBlock: typedcolumn.CompressionMinLZ, wantSection: typedcolumn.CompressionMinLZ},
+			{name: "lz4_snappy", blockConf: ColumnStoreTypedColumnCompressionLZ4, sectionConf: ColumnStoreTypedColumnCompressionSnappy, wantBlock: typedcolumn.CompressionLZ4, wantSection: typedcolumn.CompressionSnappy},
+			{name: "none", blockConf: ColumnStoreTypedColumnCompressionNone, sectionConf: ColumnStoreTypedColumnCompressionNone, wantBlock: typedcolumn.CompressionNone, wantSection: typedcolumn.CompressionNone},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := ColumnStoreConfig{
+					TypedColumnCompression:        tc.blockConf,
+					TypedColumnSectionCompression: tc.sectionConf,
+				}
+				var opts typedColumnAdapterOptions
+				if err := applyTypedColumnProductionCompressionPolicy(cfg, false, &opts); err != nil {
+					t.Fatalf("applyTypedColumnProductionCompressionPolicy: %v", err)
+				}
+				if opts.DefaultCompression != tc.wantBlock || opts.SectionCompression != tc.wantSection {
+					t.Fatalf("got (default=%s, section=%s) want (%s, %s)", opts.DefaultCompression, opts.SectionCompression, tc.wantBlock, tc.wantSection)
+				}
+			})
+		}
+	})
+
+	t.Run("compaction_zstd_rejects_invalid_section_compression", func(t *testing.T) {
+		for _, raw := range []ColumnStoreTypedColumnCompression{"zstd_dict", "bogus"} {
+			var opts typedColumnAdapterOptions
+			err := applyTypedColumnProductionCompressionPolicy(ColumnStoreConfig{
+				TypedColumnCompression:        TypedColumnCompressionMinLZ,
+				TypedColumnSectionCompression: raw,
+			}, true, &opts)
+			if !errors.Is(err, errTypedColumnProductionLayoutUnsupported) {
+				t.Fatalf("section=%q err=%v want errTypedColumnProductionLayoutUnsupported", raw, err)
+			}
+		}
+	})
+}
+
+func TestTypedColumnCompactZSTDUpgradesOver8MiBDictionarySectionFromMinLZ(t *testing.T) {
+	d := openTypedColumnInt64ScanDB(t)
+	defer func() { _ = d.Close() }()
+
+	cfg := testColumnStoreConfig(nil)
+	cfg.Columns = []ColumnStoreColumn{
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	cfg.SortKey = []ColumnSortKey{{Column: "time_us"}}
+	cfg.AggregateMetadata = nil
+	cfg.TypedColumnCompression = TypedColumnCompressionMinLZ
+	cfg.TypedColumnSectionCompression = TypedColumnCompressionMinLZ
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_dict_zstd", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events_dict_zstd")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert two 9,000-row batches with unique ~512-byte dictionary strings:
+	// each individual batch has part_dictionaries < 8 MiB (compresses with MinLZ),
+	// while the merged 18,000-row part exceeds minlz.MaxBlockSize (8 MiB).
+	const (
+		batches     = 2
+		rowsPerPart = 9000
+		totalRows   = batches * rowsPerPart
+	)
+	valuePad := strings.Repeat("did-plc-zstd-compaction-dictionary-segment/", 11)
+	expectedDocs := make(map[int]string, 4)
+	for b := 0; b < batches; b++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			rowIdx := b*rowsPerPart + i
+			id := fmt.Sprintf("row-%06d", rowIdx)
+			did := fmt.Sprintf("did:plc:%08d:%s", rowIdx, valuePad)
+			doc := fmt.Sprintf(`{"time_us":%d,"did":%q}`, int64(1732200000000000+rowIdx), did)
+			ids[i] = []byte(id)
+			docs[i] = []byte(doc)
+			if rowIdx == 0 || rowIdx == rowsPerPart-1 || rowIdx == rowsPerPart || rowIdx == totalRows-1 {
+				expectedDocs[rowIdx] = doc
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+
+	preAccounting, err := col.ColumnStorePhysicalAccounting(nil, ColumnStorePhysicalAccountingOptions{DetailedSections: true, ReadIntegrity: ColumnAssetReadIntegrityVerify})
+	if err != nil {
+		t.Fatalf("pre-compaction accounting: %v", err)
+	}
+	if len(preAccounting.TypedColumnParts) != batches {
+		t.Fatalf("pre-compaction typed parts=%d want %d", len(preAccounting.TypedColumnParts), batches)
+	}
+	for _, part := range preAccounting.TypedColumnParts {
+		foundDict := false
+		for _, sec := range part.Image.SerializedSections {
+			if sec.Kind != string(typedcolumn.ColumnPartImageSectionDictionaries) {
+				continue
+			}
+			foundDict = true
+			if sec.RawBytes >= minlz.MaxBlockSize {
+				t.Fatalf("pre-compaction part_dictionaries raw=%d want < %d", sec.RawBytes, minlz.MaxBlockSize)
+			}
+			if sec.Compression != typedcolumn.CompressionMinLZ.String() {
+				t.Fatalf("pre-compaction part_dictionaries compression=%q want minlz (section=%+v)", sec.Compression, sec)
+			}
+		}
+		if !foundDict {
+			t.Fatalf("pre-compaction part missing part_dictionaries section")
+		}
+	}
+
+	stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:   true,
+		TargetMergedPartRows:   totalRows + 1024,
+		TypedColumnCompression: TypedColumnCompressionZSTD,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(zstd): %v", err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != totalRows {
+		t.Fatalf("compact stats=%+v want Compacted=true RowsCompacted=%d", stats, totalRows)
+	}
+
+	postAccounting, err := col.ColumnStorePhysicalAccounting(nil, ColumnStorePhysicalAccountingOptions{DetailedSections: true, ReadIntegrity: ColumnAssetReadIntegrityVerify})
+	if err != nil {
+		t.Fatalf("post-compaction accounting: %v", err)
+	}
+	if len(postAccounting.TypedColumnParts) != 1 {
+		t.Fatalf("post-compaction typed parts=%d want 1", len(postAccounting.TypedColumnParts))
+	}
+	foundDict := false
+	for _, sec := range postAccounting.TypedColumnParts[0].Image.SerializedSections {
+		if sec.Kind != string(typedcolumn.ColumnPartImageSectionDictionaries) {
+			continue
+		}
+		foundDict = true
+		if sec.RawBytes <= minlz.MaxBlockSize {
+			t.Fatalf("merged part_dictionaries raw=%d want > minlz.MaxBlockSize (%d)", sec.RawBytes, minlz.MaxBlockSize)
+		}
+		if sec.Compression != typedcolumn.CompressionZSTD.String() {
+			t.Fatalf("merged part_dictionaries compression=%q want zstd (section=%+v)", sec.Compression, sec)
+		}
+		if sec.StoredBytes <= 0 || sec.StoredBytes >= sec.RawBytes/2 {
+			t.Fatalf("merged part_dictionaries stored=%d raw=%d want material zstd shrinkage", sec.StoredBytes, sec.RawBytes)
+		}
+	}
+	if !foundDict {
+		t.Fatalf("post-compaction merged part missing part_dictionaries section")
+	}
+
+	for rowIdx, wantDoc := range expectedDocs {
+		got, err := col.Get([]byte(fmt.Sprintf("row-%06d", rowIdx)))
+		if err != nil {
+			t.Fatalf("Get(row-%06d): %v", rowIdx, err)
+		}
+		if string(got) != wantDoc {
+			t.Fatalf("Get(row-%06d)=%s want %s", rowIdx, got, wantDoc)
+		}
+	}
+}
+
+func TestTypedColumnCompactZSTDPreservesExplicitNoneSectionCompression(t *testing.T) {
+	d := openTypedColumnInt64ScanDB(t)
+	defer func() { _ = d.Close() }()
+
+	cfg := testColumnStoreConfig(nil)
+	cfg.Columns = []ColumnStoreColumn{
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	cfg.SortKey = nil
+	cfg.AggregateMetadata = nil
+	cfg.TypedColumnCompression = TypedColumnCompressionMinLZ
+	cfg.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionNone
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_none_sections", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events_none_sections")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const (
+		batches     = 2
+		rowsPerPart = 2048
+		totalRows   = batches * rowsPerPart
+	)
+	valuePad := strings.Repeat("compressible-dictionary-entry/", 8)
+	for b := 0; b < batches; b++ {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			rowIdx := b*rowsPerPart + i
+			ids[i] = []byte(fmt.Sprintf("row-%04d", rowIdx))
+			docs[i] = []byte(fmt.Sprintf(`{"time_us":%d,"did":"did:plc:%04d:%s"}`, int64(7+rowIdx%4), rowIdx%128, valuePad))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", b, err)
+		}
+	}
+
+	assertZSTDColumnsNoneSections := func(label string) {
+		t.Helper()
+		accounting, err := col.ColumnStorePhysicalAccounting(nil, ColumnStorePhysicalAccountingOptions{DetailedSections: true, ReadIntegrity: ColumnAssetReadIntegrityVerify})
+		if err != nil {
+			t.Fatalf("%s accounting: %v", label, err)
+		}
+		if len(accounting.TypedColumnParts) != 1 {
+			t.Fatalf("%s typed parts=%d want 1", label, len(accounting.TypedColumnParts))
+		}
+		sawZSTDColumn := false
+		sawDictSection := false
+		sawPruningSection := false
+		for _, sec := range accounting.TypedColumnParts[0].Image.SerializedSections {
+			switch sec.Kind {
+			case string(typedcolumn.ColumnPartImageSectionColumnData):
+				if sec.Compression == typedcolumn.CompressionZSTD.String() {
+					sawZSTDColumn = true
+				}
+			case string(typedcolumn.ColumnPartImageSectionDictionaries):
+				sawDictSection = true
+				if sec.Compression != typedcolumn.CompressionNone.String() {
+					t.Fatalf("%s part_dictionaries compression=%q want none when explicitly disabled", label, sec.Compression)
+				}
+			case string(typedcolumn.ColumnPartImageSectionRowLocators):
+				if sec.Compression != typedcolumn.CompressionNone.String() {
+					t.Fatalf("%s row_locators compression=%q want none when explicitly disabled", label, sec.Compression)
+				}
+			case string(typedcolumn.ColumnPartImageSectionPruningMetadata):
+				sawPruningSection = true
+				if sec.Compression != typedcolumn.CompressionNone.String() {
+					t.Fatalf("%s column_pruning compression=%q want none when explicitly disabled", label, sec.Compression)
+				}
+			}
+		}
+		if !sawZSTDColumn {
+			t.Fatalf("%s expected at least one ZSTD-compressed column_data section", label)
+		}
+		if !sawDictSection {
+			t.Fatalf("%s expected part_dictionaries section", label)
+		}
+		if !sawPruningSection {
+			t.Fatalf("%s expected column_pruning section", label)
+		}
+	}
+
+	stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:   true,
+		TargetMergedPartRows:   totalRows + 1024,
+		TypedColumnCompression: TypedColumnCompressionZSTD,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(zstd insert-only): %v", err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != totalRows {
+		t.Fatalf("insert-only compact stats=%+v want Compacted=true RowsCompacted=%d", stats, totalRows)
+	}
+	assertZSTDColumnsNoneSections("insert-only")
+
+	forceStats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		Force:                  true,
+		TypedColumnCompression: TypedColumnCompressionZSTD,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(zstd force): %v", err)
+	}
+	if !forceStats.Compacted || forceStats.RowsCompacted != totalRows {
+		t.Fatalf("force compact stats=%+v want Compacted=true RowsCompacted=%d", forceStats, totalRows)
+	}
+	assertZSTDColumnsNoneSections("force")
 }
