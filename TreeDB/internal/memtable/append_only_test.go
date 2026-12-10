@@ -403,7 +403,7 @@ func TestAppendOnlySortedRunsFrozenLookupsIteratorDuplicatesAndTombstones(t *tes
 	if got := len(m.sortedRuns); got != 3 {
 		t.Fatalf("sorted run count=%d want=3", got)
 	}
-	if got := len(m.latest) + len(m.latest64); got != 0 {
+	if got := m.latest.len() + len(m.latest64); got != 0 {
 		t.Fatalf("hash latest index len=%d want 0 before fallback", got)
 	}
 
@@ -459,7 +459,7 @@ func TestAppendOnlySortedRunsFallbackBuildsHashIndexAfterRunCap(t *testing.T) {
 	m.mu.RLock()
 	runCount := len(m.sortedRuns)
 	latestDirty := m.latestDirty
-	latestLen := len(m.latest) + len(m.latest64)
+	latestLen := m.latest.len() + len(m.latest64)
 	count := m.count
 	m.mu.RUnlock()
 	if runCount != 0 {
@@ -684,7 +684,7 @@ func TestAppendOnlyGetUsesSortedRunsAfterOrderBreak(t *testing.T) {
 			ordered := m.ordered
 			dirty := m.latestDirty
 			runCount := len(m.sortedRuns)
-			latestSize := len(m.latest) + len(m.latest64)
+			latestSize := m.latest.len() + len(m.latest64)
 			m.mu.RUnlock()
 			if ordered {
 				t.Fatalf("expected memtable to become unordered")
@@ -708,7 +708,7 @@ func TestAppendOnlyGetUsesSortedRunsAfterOrderBreak(t *testing.T) {
 			m.mu.RLock()
 			dirty = m.latestDirty
 			runCount = len(m.sortedRuns)
-			latestSize = len(m.latest) + len(m.latest64)
+			latestSize = m.latest.len() + len(m.latest64)
 			m.mu.RUnlock()
 			if dirty {
 				t.Fatalf("expected duplicate write to keep sorted-run index clean")
@@ -728,7 +728,7 @@ func TestAppendOnlyGetUsesSortedRunsAfterOrderBreak(t *testing.T) {
 			m.mu.RLock()
 			dirty = m.latestDirty
 			runCount = len(m.sortedRuns)
-			latestSize = len(m.latest) + len(m.latest64)
+			latestSize = m.latest.len() + len(m.latest64)
 			m.mu.RUnlock()
 			if dirty {
 				t.Fatalf("expected delete to keep sorted-run index clean")
@@ -792,7 +792,7 @@ func benchmarkAppendOnlyGetOrderedVsReverseScan(b *testing.B, count int) {
 	reverse.mu.Lock()
 	reverse.ordered = false
 	reverse.latestDirty = true
-	clear(reverse.latest)
+	reverse.latest.clear()
 	clear(reverse.latest64)
 	reverse.mu.Unlock()
 
