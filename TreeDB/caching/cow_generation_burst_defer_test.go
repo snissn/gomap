@@ -422,7 +422,7 @@ func TestCOWGenerationBurstDefer_FlushSignalOverHalfCancelsDeferralAndDrainsImme
 	})
 }
 
-func TestCOWGenerationBurstDefer_NeverDefersUnsafeStatesOrNonDurableProfiles(t *testing.T) {
+func TestCOWGenerationBurstDefer_NeverDefersUnsafeStates(t *testing.T) {
 	t.Run("blocked_allocation_never_defers", func(t *testing.T) {
 		cache, backend := nativeDurableBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
 		if err := cache.Set([]byte("k-blocked"), []byte("v-blocked")); err != nil {
@@ -528,41 +528,6 @@ func TestCOWGenerationBurstDefer_NeverDefersUnsafeStatesOrNonDurableProfiles(t *
 		cache.flushMu.Unlock()
 		if ok || delay != 0 {
 			t.Fatalf("contended flushMu must not defer: ok=%v delay=%v", ok, delay)
-		}
-	})
-
-	t.Run("relaxed_sync_never_defers", func(t *testing.T) {
-		cache, backend := nativeRelaxedBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
-		if !cache.externalCommandWAL || !cache.relaxedSync {
-			t.Fatalf("expected command_wal_relaxed flags (externalCommandWAL=true, relaxedSync=true), got externalCommandWAL=%v relaxedSync=%v",
-				cache.externalCommandWAL, cache.relaxedSync)
-		}
-		if err := cache.Set([]byte("k-relaxed"), []byte("v-relaxed")); err != nil {
-			t.Fatal(err)
-		}
-		if err := cache.rolloverCOWForFlush(); err != nil {
-			t.Fatal(err)
-		}
-		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
-		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); ok || delay != 0 {
-			t.Fatalf("relaxedSync profile must never defer: ok=%v delay=%v", ok, delay)
-		}
-
-		var drainCount atomic.Int32
-		cache.testBeforeCheckpointFrontierDrain = func() {
-			drainCount.Add(1)
-		}
-		var state cowGenerationPressureLoopState
-		defer state.stop()
-		state.onFlushSignal(cache)
-		if state.burstDeferred || drainCount.Load() != 1 {
-			t.Fatalf("expected immediate drain in relaxedSync: burstDeferred=%v drains=%d", state.burstDeferred, drainCount.Load())
-		}
-		if got, err := backend.Get([]byte("k-relaxed")); err != nil || string(got) != "v-relaxed" {
-			t.Fatalf("backend k-relaxed=%q err=%v", got, err)
-		}
-		if err := cache.Close(); err != nil {
-			t.Fatalf("checked Close: %v", err)
 		}
 	})
 
@@ -812,6 +777,220 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 			t.Fatalf("expected immediate drain on >=50%% signal, got count=%d", got)
 		}
 		if got, err := backend.Get(lastKey); err != nil || string(got) != "v-nowal-cancel-2" {
+			t.Fatalf("backend %s=%q err=%v", lastKey, got, err)
+		}
+		if err := cache.Close(); err != nil {
+			t.Fatalf("checked Close: %v", err)
+		}
+	})
+}
+
+func TestCOWGenerationBurstDefer_RelaxedDefersThenDrainsViaAutoCheckpointLoop(t *testing.T) {
+	t.Run("defers_active_burst_then_drains_when_quiet", func(t *testing.T) {
+		cache, backend := nativeRelaxedBridgeFixtureWithLimits(t, cowGenBurstDeferTestLimits())
+		if !cache.externalCommandWAL || !cache.relaxedSync {
+			t.Fatalf("expected command_wal_relaxed flags (externalCommandWAL=true, relaxedSync=true), got externalCommandWAL=%v relaxedSync=%v",
+				cache.externalCommandWAL, cache.relaxedSync)
+		}
+
+		if err := cache.Set([]byte("k-relaxed-burst"), []byte("v-relaxed-burst")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.rolloverCOWForFlush(); err != nil {
+			t.Fatalf("rolloverCOWForFlush: %v", err)
+		}
+		before := cache.cow.prefix.LogicalFrontiers()
+		through := rootpublication.SealedPrefix{LogicalSequence: before.V, CanonicalLSN: before.C}
+
+		var drainCount atomic.Int32
+		var firstDrainUnixNano atomic.Int64
+		cache.testBeforeCheckpointFrontierDrain = func() {
+			firstDrainUnixNano.CompareAndSwap(0, time.Now().UnixNano())
+			drainCount.Add(1)
+		}
+		deferredCh := make(chan struct{}, 4)
+		cache.testOnCOWGenerationBurstDeferred = func() {
+			select {
+			case deferredCh <- struct{}{}:
+			default:
+			}
+		}
+
+		const quietSlack = 25 * time.Millisecond
+		minQuietWindow := cowGenerationDurableBurstQuietWindow - quietSlack
+
+		firstWrite := time.Now()
+		cache.lastForegroundWriteUnixNano.Store(firstWrite.UnixNano())
+		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); !ok || delay <= 0 {
+			t.Fatalf("expected command_wal_relaxed burst deferral during active burst: ok=%v delay=%v", ok, delay)
+		}
+
+		cache.StartAutoCheckpoint(0, 1<<40, 0)
+		if !cache.autoCheckpointOn.Load() || cache.cowPressureDrainOn.Load() {
+			t.Fatalf("expected autoCheckpointLoop active without cowPressureDrainLoop: auto=%v drain=%v",
+				cache.autoCheckpointOn.Load(), cache.cowPressureDrainOn.Load())
+		}
+		cache.nativeGenerationFlushCh <- struct{}{}
+
+		select {
+		case <-deferredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("autoCheckpointLoop did not arm burst deferral on initial low-pressure signal")
+		}
+
+		time.Sleep(60 * time.Millisecond)
+		applicableWrite := firstWrite
+		if drainCount.Load() > 0 {
+			drainAt := time.Unix(0, firstDrainUnixNano.Load())
+			if elapsed := drainAt.Sub(firstWrite); elapsed < minQuietWindow {
+				t.Fatalf("command_wal_relaxed generation flush drained during active burst: elapsed=%v want>=%v",
+					elapsed, minQuietWindow)
+			}
+		} else {
+			if val, err := backend.Get([]byte("k-relaxed-burst")); err == nil && val != nil && drainCount.Load() == 0 {
+				t.Fatalf("backend unexpectedly published k-relaxed-burst=%q while burst was still active", val)
+			}
+			// Refresh foreground write timestamp while still inside the first
+			// quiet window to prove the quiet window slides with continued burst
+			// activity, then stop writing and verify prompt drain once quiet.
+			secondWrite := time.Now()
+			cache.lastForegroundWriteUnixNano.Store(secondWrite.UnixNano())
+			storedAt := time.Now()
+			if drainCount.Load() == 0 && storedAt.Sub(firstWrite) < minQuietWindow {
+				applicableWrite = secondWrite
+			}
+			time.Sleep(100 * time.Millisecond)
+			if drainCount.Load() > 0 {
+				drainAt := time.Unix(0, firstDrainUnixNano.Load())
+				if elapsed := drainAt.Sub(applicableWrite); elapsed < minQuietWindow {
+					t.Fatalf("command_wal_relaxed generation flush drained before quiet window elapsed: elapsed=%v want>=%v",
+						elapsed, minQuietWindow)
+				}
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := cache.cow.prefix.WaitAccepted(ctx, through); err != nil {
+			t.Fatalf("deferred command_wal_relaxed generation flush did not drain once quiet: %v", err)
+		}
+		if drainCount.Load() == 0 {
+			t.Fatal("expected generation pressure drain to run after quiet window")
+		}
+		drainAt := time.Unix(0, firstDrainUnixNano.Load())
+		elapsedSinceLastWrite := drainAt.Sub(applicableWrite)
+		if elapsedSinceLastWrite < minQuietWindow {
+			t.Fatalf("drained too early after last write: elapsed=%v want>=%v",
+				elapsedSinceLastWrite, minQuietWindow)
+		}
+		if elapsedSinceLastWrite > 1500*time.Millisecond {
+			t.Fatalf("drained too slowly after quiet window: elapsed=%v", elapsedSinceLastWrite)
+		}
+		if got, err := backend.Get([]byte("k-relaxed-burst")); err != nil || string(got) != "v-relaxed-burst" {
+			t.Fatalf("backend k-relaxed-burst=%q err=%v", got, err)
+		}
+		if err := cache.Close(); err != nil {
+			t.Fatalf("checked Close: %v", err)
+		}
+	})
+
+	t.Run("pressure_signal_over_half_cancels_deferral_and_drains_immediately", func(t *testing.T) {
+		limits := cowGenBurstDeferTestLimits()
+		limits.MaxSources = 8
+		limits.MaxGenerations = 64
+		cache, backend := nativeRelaxedBridgeFixtureWithLimits(t, limits)
+		if !cache.externalCommandWAL || !cache.relaxedSync {
+			t.Fatalf("expected command_wal_relaxed flags (externalCommandWAL=true, relaxedSync=true), got externalCommandWAL=%v relaxedSync=%v",
+				cache.externalCommandWAL, cache.relaxedSync)
+		}
+
+		if err := cache.Set([]byte("k-relaxed-cancel"), []byte("v-relaxed-cancel")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.rolloverCOWForFlush(); err != nil {
+			t.Fatalf("rolloverCOWForFlush: %v", err)
+		}
+
+		var drainCount atomic.Int32
+		entered := make(chan struct{}, 2)
+		cache.testBeforeCheckpointFrontierDrain = func() {
+			drainCount.Add(1)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+		}
+		deferredCh := make(chan struct{}, 4)
+		cache.testOnCOWGenerationBurstDeferred = func() {
+			select {
+			case deferredCh <- struct{}{}:
+			default:
+			}
+		}
+
+		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+		cache.StartAutoCheckpoint(0, 1<<40, 0)
+		if !cache.autoCheckpointOn.Load() || cache.cowPressureDrainOn.Load() {
+			t.Fatalf("expected autoCheckpointLoop active without cowPressureDrainLoop: auto=%v drain=%v",
+				cache.autoCheckpointOn.Load(), cache.cowPressureDrainOn.Load())
+		}
+		cache.nativeGenerationFlushCh <- struct{}{}
+
+		// Deterministically wait for autoCheckpointLoop to process the initial
+		// low-pressure signal and arm burstDeferred before raising pressure.
+		select {
+		case <-entered:
+			t.Fatal("initial low-pressure command_wal_relaxed signal drained instead of deferring")
+		case <-deferredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("autoCheckpointLoop did not arm burst deferral on initial low-pressure signal")
+		}
+		if got := drainCount.Load(); got != 0 {
+			t.Fatalf("expected 0 drains while deferred, got %d", got)
+		}
+
+		// Push Sources >= MaxSources/2 and send a fresh flush signal while
+		// foreground writes remain active so onFlushSignal cancels deferral
+		// immediately instead of waiting for the quiet window.
+		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+		var lastKey []byte
+		for i := 0; cache.cow.budget.Stats().Sources < limits.MaxSources/2 && i < 16; i++ {
+			lastKey = []byte(fmt.Sprintf("k-relaxed-cancel-%d", i+2))
+			if err := cache.Set(lastKey, []byte("v-relaxed-cancel-2")); err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.rolloverCOWForFlush(); err != nil {
+				t.Fatalf("rollover %d: %v", i+2, err)
+			}
+		}
+		if got := cache.cow.budget.Stats().Sources; got < limits.MaxSources/2 {
+			t.Fatalf("expected Sources >= %d, got %d", limits.MaxSources/2, got)
+		}
+		before := cache.cow.prefix.LogicalFrontiers()
+		through := rootpublication.SealedPrefix{LogicalSequence: before.V, CanonicalLSN: before.C}
+
+		signalAt := time.Now()
+		cache.lastForegroundWriteUnixNano.Store(signalAt.UnixNano())
+		cache.nativeGenerationFlushCh <- struct{}{}
+
+		select {
+		case <-entered:
+		case <-time.After(180 * time.Millisecond):
+			t.Fatalf("autoCheckpointLoop did not cancel burst deferral immediately after >=50%% signal")
+		}
+		if elapsed := time.Since(signalAt); elapsed >= cowGenerationDurableBurstQuietWindow {
+			t.Fatalf("autoCheckpointLoop waited for full quiet window (%v) instead of cancelling deferral", elapsed)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := cache.cow.prefix.WaitAccepted(ctx, through); err != nil {
+			t.Fatalf("WaitAccepted: %v", err)
+		}
+		if got := drainCount.Load(); got == 0 {
+			t.Fatalf("expected immediate drain on >=50%% signal, got count=%d", got)
+		}
+		if got, err := backend.Get(lastKey); err != nil || string(got) != "v-relaxed-cancel-2" {
 			t.Fatalf("backend %s=%q err=%v", lastKey, got, err)
 		}
 		if err := cache.Close(); err != nil {
