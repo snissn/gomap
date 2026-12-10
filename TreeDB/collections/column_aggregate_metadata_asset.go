@@ -350,6 +350,163 @@ func decodeColumnAggregateMetadataAsset(raw []byte, ref ColumnAssetRef, cfg Colu
 	return asset, nil
 }
 
+// decodeColumnAggregateMetadataAssetInto validates a TCAM aggregate metadata
+// asset header, identity, and predicate coverage, then streams its entries into
+// acc without allocating an intermediate entry slice, closure, or per-entry
+// strings. If an error occurs mid-stream (e.g. invalid entry count or trailing
+// bytes), acc may have already observed earlier entries, so callers must
+// discard accumulator state on any non-nil error.
+// The returned planMismatch boolean is true only when the asset decoded cleanly
+// but its columns or predicates do not match req/aggregate (not a decode miss).
+func decodeColumnAggregateMetadataAssetInto(
+	raw []byte,
+	ref ColumnAssetRef,
+	cfg ColumnStoreConfig,
+	collection string,
+	aggregate ColumnAggregateMetadata,
+	req ColumnPhysicalQueryRequest,
+	acc *columnPhysicalQueryMetadataAccumulator,
+) (int, int, bool, error) {
+	if err := columnAggregateMetadataCountsFit(raw); err != nil {
+		return 0, 0, false, err
+	}
+	cur := manifestCursor{raw: raw}
+	if magic := cur.u32(); magic != columnAggregateMetadataAssetMagic {
+		return 0, 0, false, fmt.Errorf("collections: bad aggregate metadata asset magic=0x%08x", magic)
+	}
+	version := cur.u16()
+	if version == 0 || version > columnAggregateMetadataAssetVersion {
+		return 0, 0, false, fmt.Errorf("collections: unsupported aggregate metadata asset version=%d", version)
+	}
+	collectionBytes := cur.stringBytes()
+	namespaceBytes := cur.stringBytes()
+	generation := cur.u64()
+	partID := cur.u64()
+	appliedCommandLSN := cur.u64()
+	schemaHash := cur.u64()
+	aggregateNameBytes := cur.stringBytes()
+	groupColumnBytes := cur.stringBytes()
+	valueColumnBytes := cur.stringBytes()
+	var rawPredicates []ColumnPhysicalQueryPredicate
+	if version >= 2 {
+		predicateCount := cur.u64()
+		if err := cur.err; err != nil {
+			return 0, 0, false, err
+		}
+		if predicateCount > uint64(maxCollectionInt) {
+			return 0, 0, false, errors.New("collections: aggregate metadata asset predicate count overflows int")
+		}
+		if predicateCount > 0 {
+			rawPredicates = make([]ColumnPhysicalQueryPredicate, 0, int(predicateCount))
+			for i := 0; i < int(predicateCount); i++ {
+				column := cur.string()
+				kind := ColumnPhysicalQueryPredicateKind(cur.string())
+				valueCount := cur.u64()
+				if err := cur.err; err != nil {
+					return 0, 0, false, err
+				}
+				if valueCount == 0 || valueCount > uint64(columnPhysicalQueryMaxPredicateValues) {
+					return 0, 0, false, errors.New("collections: aggregate metadata asset predicate value count is zero or too large")
+				}
+				values := make([]string, int(valueCount))
+				for valueIdx := range values {
+					values[valueIdx] = cur.string()
+				}
+				if err := cur.err; err != nil {
+					return 0, 0, false, err
+				}
+				predicate := ColumnPhysicalQueryPredicate{Column: column, Kind: kind}
+				if kind == ColumnPhysicalQueryPredicateInList {
+					predicate.Values = values
+				} else {
+					if valueCount != 1 {
+						return 0, 0, false, errors.New("collections: aggregate metadata asset equality predicate has multiple values")
+					}
+					predicate.Value = values[0]
+				}
+				rawPredicates = append(rawPredicates, predicate)
+			}
+		}
+	}
+	rows := cur.u64()
+	entryCount := cur.u64()
+	if err := cur.err; err != nil {
+		return 0, 0, false, err
+	}
+	if rows > uint64(maxCollectionInt) || entryCount > uint64(maxCollectionInt) {
+		return 0, 0, false, errors.New("collections: aggregate metadata asset counts overflow int")
+	}
+
+	// Validate header, asset identity, column match, and predicate coverage before
+	// streaming entries into the caller's accumulator.
+	if ref.Kind != ColumnAssetKindTCS1AggregateMetadata {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset ref kind=%q want %q", ref.Kind, ColumnAssetKindTCS1AggregateMetadata)
+	}
+	if string(collectionBytes) != collection {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset collection=%q want %q", string(collectionBytes), collection)
+	}
+	if cfg.AssetManager == nil {
+		return 0, 0, false, errors.New("collections: aggregate metadata asset requires column asset manager")
+	}
+	if string(namespaceBytes) != cfg.AssetManager.Namespace {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset namespace=%q want %q", string(namespaceBytes), cfg.AssetManager.Namespace)
+	}
+	if generation != ref.Generation || partID != ref.PartID {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset generation/part mismatch generation=%d/%d part=%d/%d", generation, ref.Generation, partID, ref.PartID)
+	}
+	if schemaHash != cfg.SchemaHash {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset schema_hash=%d want %d", schemaHash, cfg.SchemaHash)
+	}
+	if appliedCommandLSN > cfg.RecoveryAuthoritativeAppliedCommandLSN {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset applied_command_lsn=%d is newer than recovery applied_command_lsn=%d", appliedCommandLSN, cfg.RecoveryAuthoritativeAppliedCommandLSN)
+	}
+	if string(aggregateNameBytes) != aggregate.Name {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset name=%q want %q", string(aggregateNameBytes), aggregate.Name)
+	}
+	predicateCoverage, err := columnAggregateMetadataCanonicalPredicates(cfg, rawPredicates)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("collections: aggregate metadata asset predicate coverage is invalid: %w", err)
+	}
+	if string(groupColumnBytes) != req.GroupColumn || string(valueColumnBytes) != req.ValueColumn {
+		return 0, 0, true, fmt.Errorf("%w: aggregate metadata %q columns %s/%s do not match query %s/%s", ErrColumnQueryPlanUnsupported, aggregate.Name, string(groupColumnBytes), string(valueColumnBytes), req.GroupColumn, req.ValueColumn)
+	}
+	if !columnPhysicalQueryPredicatesExactEqual(predicateCoverage, aggregate.Predicates) {
+		return 0, 0, true, fmt.Errorf("%w: aggregate metadata %q predicate coverage does not match declared metadata", ErrColumnQueryPlanUnsupported, aggregate.Name)
+	}
+
+	// Fast-path entry validation and streaming.
+	entries := int(entryCount)
+	if acc != nil && entries > 0 {
+		acc.ensureCapacity(entries)
+	}
+	for i := 0; i < entries; i++ {
+		groupBytes := cur.stringBytes()
+		hour := uint64(0)
+		if version >= 4 {
+			hour = cur.u64()
+		}
+		count := cur.u64()
+		minVal := int64(cur.u64())
+		maxVal := int64(cur.u64())
+		if err := cur.err; err != nil {
+			return 0, 0, false, err
+		}
+		if count == 0 || count > uint64(maxCollectionInt) {
+			return 0, 0, false, errors.New("collections: aggregate metadata asset entry count overflows int or is zero")
+		}
+		if hour >= 24 {
+			return 0, 0, false, errors.New("collections: aggregate metadata asset entry hour is outside [0, 23]")
+		}
+		if acc != nil {
+			acc.addDecoded(groupBytes, int(hour), int(count), minVal, maxVal)
+		}
+	}
+	if cur.pos != len(raw) {
+		return 0, 0, false, errors.New("collections: trailing bytes in aggregate metadata asset")
+	}
+	return int(rows), entries, false, nil
+}
+
 // buildColumnAggregateMetadataAsset supports the current insert-only metadata
 // shape: every non-deleted row must have present, non-null string group values
 // and any required int64 aggregate values. Rows counts the full input row set,

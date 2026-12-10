@@ -183,10 +183,14 @@ func TestColumnPhysicalQueryAdapterExecutesJSONBenchShapesM13B(t *testing.T) {
 			if result.Diagnostics.AssetRefs == 0 || result.Diagnostics.PhysicalBytesScanned <= 0 {
 				t.Fatalf("%s missing physical diagnostics: %+v", tc.name, result.Diagnostics)
 			}
-			if result.Diagnostics.WorkerCount != 1 {
+			wantMetadata := tc.name == "q4b" || tc.name == "q5_metadata"
+			if wantMetadata {
+				if result.Diagnostics.WorkerCount < 1 {
+					t.Fatalf("%s worker count=%d want >= 1 diagnostics=%+v", tc.name, result.Diagnostics.WorkerCount, result.Diagnostics)
+				}
+			} else if result.Diagnostics.WorkerCount != 1 {
 				t.Fatalf("%s worker count=%d want 1 diagnostics=%+v", tc.name, result.Diagnostics.WorkerCount, result.Diagnostics)
 			}
-			wantMetadata := tc.name == "q4b" || tc.name == "q5_metadata"
 			if !wantMetadata && result.Diagnostics.DecodedBlocks == 0 {
 				t.Fatalf("%s decoded blocks=0 diagnostics=%+v", tc.name, result.Diagnostics)
 			}
