@@ -3029,6 +3029,17 @@ func applyValueLogGroupedFrameCacheOptions(vm *valuelog.Manager, opts ValueLogOp
 	}
 }
 
+// ShareValueLogGroupedFrameCacheBudget attaches dst to this DB's value-log
+// manager grouped-frame cache budget and configuration so layered readers
+// (such as caching.DB.valueLogReader) enforce a single combined heap budget
+// instead of duplicating cache retention.
+func (db *DB) ShareValueLogGroupedFrameCacheBudget(dst *valuelog.Manager) {
+	if db == nil || dst == nil || db.valueLogManager == nil {
+		return
+	}
+	dst.ShareGroupedFrameCacheBudget(db.valueLogManager)
+}
+
 func resolveInlineThresholdAndAdaptive(opts Options) (*adaptive.Controller, int) {
 	inlineThreshold := page.DefaultInlineThreshold
 	adaptiveCtrl := adaptive.New()

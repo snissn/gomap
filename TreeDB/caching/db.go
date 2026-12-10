@@ -13699,6 +13699,11 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	reader.SetDisableReadChecksum(opts.DisableReadChecksum)
 	reader.SetCurrentWritableMmapEnabled(opts.ValueLogCurrentWritableMmap)
 	reader.SetMultiCurrentWritableLane(valuelog.ReservedLeafLogLaneID, opts.IndexOuterLeavesInValueLog)
+	if sharer, ok := backend.(interface {
+		ShareValueLogGroupedFrameCacheBudget(*valuelog.Manager)
+	}); ok {
+		sharer.ShareValueLogGroupedFrameCacheBudget(reader)
+	}
 	valueLogReader := reader
 	debugFlushPointers := envBool(envDebugFlushPointers)
 	debugFlushTiming := envBool(envDebugFlushTiming)
@@ -27677,6 +27682,9 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 	db.maybeKickVlogGenerationMaintenanceAfterCheckpoint(automatic)
 	db.scheduleRetainedValueLogPrune()
 	db.trimRetainedArenasAfterFlush(true)
+	if db.valueLogReader != nil {
+		db.valueLogReader.ClearGroupedFrameCache()
+	}
 	db.persistValueLogRIDWatermark()
 	recordCheckpointStageSince(&db.checkpointStagePostMaintenance, postMaintenanceStart)
 
