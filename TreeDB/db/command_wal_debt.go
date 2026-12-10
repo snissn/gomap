@@ -17,10 +17,11 @@ import (
 // relaxed command frame depends until a later durable command/barrier covers
 // its LSN. Entries are ordered by the command-journal serialization boundary.
 type CommandWALDependencyDebt struct {
-	mu                 sync.Mutex
-	entries            []commandWALDependencyDebtEntry
-	capturePins        int
-	deferredReleaseLSN uint64
+	mu                          sync.Mutex
+	entries                     []commandWALDependencyDebtEntry
+	capturePins                 int
+	deferredReleaseLSN          uint64
+	testObserveRotationFileSync func(token *rootpublication.StableResourceToken)
 }
 
 func (debt *CommandWALDependencyDebt) entryCountThrough(lsn uint64) uint64 {
@@ -171,7 +172,11 @@ func (debt *CommandWALDependencyDebt) rotationFileViewThrough(lsn uint64) ([]*ro
 				return nil, fmt.Errorf("%w: command-WAL identity has conflicting immutable registration", rootpublication.ErrResourceConflict)
 			}
 			left, right := existing.Frontier(), token.Frontier()
-			if right.Bytes > left.Bytes || (right.Bytes == left.Bytes && right.MaxLSN > left.MaxLSN) {
+			if right.Bytes > left.Bytes ||
+				(right.Bytes == left.Bytes && right.MaxLSN > left.MaxLSN) ||
+				(right.Bytes == left.Bytes && right.MaxLSN == left.MaxLSN &&
+					existing.Reachability() != rootpublication.ReachabilityCommandWALRotated &&
+					token.Reachability() == rootpublication.ReachabilityCommandWALRotated) {
 				byIdentity[identity] = token
 			}
 			continue
@@ -194,13 +199,35 @@ func (debt *CommandWALDependencyDebt) rotationFileViewThrough(lsn uint64) ([]*ro
 	return view, nil
 }
 
+func isCoveredRotatedWALToken(token *rootpublication.StableResourceToken, skipCoveredThroughLSN uint64) bool {
+	if skipCoveredThroughLSN == 0 || token == nil {
+		return false
+	}
+	if token.Reachability() != rootpublication.ReachabilityCommandWALRotated {
+		return false
+	}
+	maxLSN := token.Frontier().MaxLSN
+	return maxLSN > 0 && maxLSN <= skipCoveredThroughLSN
+}
+
 func (debt *CommandWALDependencyDebt) syncRotationFilesThrough(root, walDir string, lsn uint64, sealed commitlog.SealedRotationDebt) error {
+	return debt.syncRotationFilesThroughWithCoveredSkip(root, walDir, lsn, sealed, 0)
+}
+
+func (debt *CommandWALDependencyDebt) syncRotationFilesThroughWithCoveredSkip(root, walDir string, lsn uint64, sealed commitlog.SealedRotationDebt, skipCoveredThroughLSN uint64) error {
+	if skipCoveredThroughLSN >= lsn {
+		return nil
+	}
 	tokens, err := debt.rotationFileViewThrough(lsn)
 	if err != nil {
 		return err
 	}
+	firstTokenSynced := false
 	for index, token := range tokens {
-		if index == 1 {
+		if isCoveredRotatedWALToken(token, skipCoveredThroughLSN) {
+			continue
+		}
+		if index == 1 && firstTokenSynced {
 			covered, err := sealed.Covers(tokens[0], token)
 			if err != nil {
 				return err
@@ -210,10 +237,19 @@ func (debt *CommandWALDependencyDebt) syncRotationFilesThrough(root, walDir stri
 			}
 		}
 		if !durabilitycut.Enabled() {
+			if debt.testObserveRotationFileSync != nil {
+				debt.testObserveRotationFileSync(token)
+			}
 			if err := token.SyncThrough(); err != nil {
 				return err
 			}
+			if index == 0 {
+				firstTokenSynced = true
+			}
 			continue
+		}
+		if debt.testObserveRotationFileSync != nil {
+			debt.testObserveRotationFileSync(token)
 		}
 		path := filepath.Join(walDir, filepath.Base(token.DiagnosticPath()))
 		if err := token.SyncThroughWithFileSyncObserver(func(file *os.File) error {
@@ -222,6 +258,9 @@ func (debt *CommandWALDependencyDebt) syncRotationFilesThrough(root, walDir stri
 			return durabilitycut.EmitStablePath(durabilitycut.AfterDependencyFileSync, durabilitycut.ResourceCommandWAL, root, path, file)
 		}); err != nil {
 			return err
+		}
+		if index == 0 {
+			firstTokenSynced = true
 		}
 	}
 	return nil
@@ -247,8 +286,27 @@ func (debt *CommandWALDependencyDebt) hasPendingRotationNamespacesThrough(lsn ui
 }
 
 func (debt *CommandWALDependencyDebt) stabilizeRotationNamespacesThrough(root, walDir string, lsn uint64) error {
-	if debt == nil {
+	return debt.stabilizeRotationNamespacesThroughWithCoveredSkip(root, walDir, lsn, 0)
+}
+
+func (debt *CommandWALDependencyDebt) stabilizeRotationNamespacesThroughWithCoveredSkip(root, walDir string, lsn uint64, skipCoveredThroughLSN uint64) error {
+	if debt == nil || skipCoveredThroughLSN >= lsn {
 		return nil
+	}
+	var coveredIdentities map[rootpublication.StableIdentity]struct{}
+	if skipCoveredThroughLSN > 0 {
+		view, err := debt.rotationFileViewThrough(lsn)
+		if err != nil {
+			return err
+		}
+		for _, token := range view {
+			if isCoveredRotatedWALToken(token, skipCoveredThroughLSN) {
+				if coveredIdentities == nil {
+					coveredIdentities = make(map[rootpublication.StableIdentity]struct{}, len(view))
+				}
+				coveredIdentities[token.Identity()] = struct{}{}
+			}
+		}
 	}
 	debt.mu.Lock()
 	var tokens []*rootpublication.StableResourceToken
@@ -262,6 +320,9 @@ func (debt *CommandWALDependencyDebt) stabilizeRotationNamespacesThrough(root, w
 	compact := tokens[:0]
 	for _, token := range tokens {
 		if token != nil {
+			if _, covered := coveredIdentities[token.Identity()]; covered {
+				continue
+			}
 			compact = append(compact, token)
 		}
 	}

@@ -249,6 +249,8 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 	if db == nil || db.cow == nil {
 		return backenddb.NativeProducerObservation{}, ErrCOWUnsupported
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	c := db.cow
 	limits := c.budget.Limits()
 	if projected == nil {
@@ -497,6 +499,8 @@ func (tx *nativeConditionalTxn) CommitNative(native *backenddb.NativePreparedPub
 	if err = tx.ensureOpen(); err != nil {
 		return result, err
 	}
+	tx.db.beginForegroundWrite()
+	defer tx.db.endForegroundWrite()
 	defer func() {
 		tx.db.observeConditionalTxnCommit(len(tx.reads), err)
 		// Queue private native edges/custody before withdrawing the ORIGINAL

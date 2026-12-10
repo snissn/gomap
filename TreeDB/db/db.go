@@ -3327,7 +3327,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		}
 	}
 
-	segments, err := listRecoverySegments(opts.Dir)
+	segments, err := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL)
 	if err != nil {
 		return nil, err
 	}
@@ -5570,6 +5570,55 @@ func (db *DB) PrepareCommandWALCoveredPrefixCleanup() (bool, error) {
 	}
 }
 
+// durableRootAppliedCommandLSN returns the minimum AppliedCommandLSN across all
+// non-empty recovery-selectable on-disk durable root slots under
+// durablePublishMu (matching command_wal_cleanup_proof.go). Using the minimum
+// across every recovery-selectable slot ensures any skipped relaxed WAL segment
+// is covered by both durable roots and remains eligible for deferred cleanup
+// even if crash recovery trims a torn frame at or below this frontier. It fails
+// closed to 0 whenever durable-root publication is pending, ambiguous, or
+// inconsistent so callers fall back to full barriers.
+func (db *DB) durableRootAppliedCommandLSN() uint64 {
+	if db == nil {
+		return 0
+	}
+	db.durablePublishMu.Lock()
+	defer db.durablePublishMu.Unlock()
+	if db.durableRoot.pending != nil || len(db.durableRoot.ambiguous) != 0 || db.durableRoot.slot > 1 {
+		return 0
+	}
+	selectedCommit := db.durableRoot.slotCommit[db.durableRoot.slot]
+	if selectedCommit == 0 ||
+		db.durableRoot.record.CommitSeq != selectedCommit ||
+		db.durableRoot.slotRecord[db.durableRoot.slot] != db.durableRoot.record ||
+		db.durableRoot.slotMeta[db.durableRoot.slot] != db.durableRoot.meta {
+		return 0
+	}
+	var (
+		rootCount      int
+		cleanupThrough uint64
+	)
+	for slot := uint64(0); slot < 2; slot++ {
+		commitSeq := db.durableRoot.slotCommit[slot]
+		if commitSeq == 0 {
+			continue
+		}
+		record := db.durableRoot.slotRecord[slot]
+		meta := db.durableRoot.slotMeta[slot]
+		if record.CommitSeq != commitSeq || meta.CommitSeq != commitSeq {
+			return 0
+		}
+		if rootCount == 0 || record.AppliedCommandLSN < cleanupThrough {
+			cleanupThrough = record.AppliedCommandLSN
+		}
+		rootCount++
+	}
+	if rootCount == 0 {
+		return 0
+	}
+	return cleanupThrough
+}
+
 func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool, error) {
 	if db.closing.Load() {
 		return false, ErrClosed
@@ -5621,7 +5670,16 @@ func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool,
 		return false, nil
 	}
 	unlockCommandWALPublish := db.commandWALRawPublishMu.Unlock
-	rotated, advanced, err := db.closeCommandWALCheckpointPrefix(sealed)
+	var (
+		rotated, advanced bool
+		err               error
+	)
+	if automatic && db.durability == DurabilityWALOnRelaxed {
+		durableAppliedLSN := db.durableRootAppliedCommandLSN()
+		rotated, advanced, err = db.closeCommandWALCheckpointPrefixWithMode(sealed, durableAppliedLSN, true, true)
+	} else {
+		rotated, advanced, err = db.closeCommandWALCheckpointPrefix(sealed)
+	}
 	unlockCommandWALPublish()
 	if err != nil {
 		return false, err
@@ -5846,6 +5904,10 @@ func (db *DB) closeCommandWALCheckpointPrefix(sealed commitlog.SealedRotationDeb
 }
 
 func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync bool) (rotated, advanced bool, err error) {
+	return db.closeCommandWALCheckpointPrefixWithMode(sealed, durableAppliedLSN, deferCoveredRelaxedRotationSync, false)
+}
+
+func (db *DB) closeCommandWALCheckpointPrefixWithMode(sealed commitlog.SealedRotationDebt, durableAppliedLSN uint64, deferCoveredRelaxedRotationSync, requireDurableAnchor bool) (rotated, advanced bool, err error) {
 	if db == nil || !db.commandWAL || db.commandJournal == nil {
 		return false, false, nil
 	}
@@ -5868,30 +5930,58 @@ func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog
 		!durabilitycut.Enabled() &&
 		!db.testFailCommandWALFlush.Load() &&
 		durableAppliedLSN >= frontier
-	skipCoveredRotationFiles := deferCoveredRelaxedRotationSync &&
+	skipActiveSync := coveredByDurableRoot && !requireDurableAnchor
+	var skipCoveredRotationThroughLSN uint64
+	if deferCoveredRelaxedRotationSync &&
 		db.durability == DurabilityWALOnRelaxed &&
-		coveredByDurableRoot
+		!durabilitycut.Enabled() &&
+		!db.testFailCommandWALFlush.Load() &&
+		durableAppliedLSN > 0 {
+		if requireDurableAnchor {
+			// Deferred cleanup may not unlink skipped segments before a crash
+			// (or may decline due to pins/stale proof). Only skip rotated
+			// relaxed segments on single-lane journals when a later segment in
+			// the same lane with firstLSN <= durableAppliedLSN+1 remains synced
+			// (either an uncovered rotated segment or the active segment
+			// containing frontier) to provide a durable upper-bound recovery
+			// proof.
+			if db.commandJournalPool == nil && frontier > 1 {
+				skipCoveredRotationThroughLSN = durableAppliedLSN
+				if frontier-1 < skipCoveredRotationThroughLSN {
+					skipCoveredRotationThroughLSN = frontier - 1
+				}
+			}
+		} else if durableAppliedLSN >= frontier {
+			skipCoveredRotationThroughLSN = durableAppliedLSN
+		} else if db.commandJournalPool == nil {
+			skipCoveredRotationThroughLSN = durableAppliedLSN
+		}
+	}
 	if advanced {
-		// On relaxed immediate-retirement checkpoints whose durable root already
-		// covers every command frame through frontier, skip fsyncing closed
-		// rotated WAL segments (and their rotation namespaces) that the
-		// immediately following cleanup pass is about to unlink, while still
-		// syncing any non-WAL resource dependencies. Direct callers that retain
-		// WAL segments (such as CheckpointWithoutCommandWALCleanup / PITR) keep
-		// full rotation file barriers.
-		if err := db.syncCommandWALDependenciesWithRotationMode(frontier, nil, sealed, skipCoveredRotationFiles, skipCoveredRotationFiles); err != nil {
+		// On relaxed immediate-retirement / automatic-cleanup checkpoints whose
+		// durable root already covers command frames through durableAppliedLSN,
+		// skip fsyncing closed rotated WAL segments (and their rotation
+		// namespaces) whose max LSN <= skipCoveredRotationThroughLSN even if
+		// concurrent writes advanced frontier > durableAppliedLSN, while still
+		// syncing all non-WAL resource dependencies, rotated segments above
+		// skipCoveredRotationThroughLSN (including any required durable anchor),
+		// and the active segment whenever !skipActiveSync. Direct callers that
+		// retain WAL segments (such as CheckpointWithoutCommandWALCleanup /
+		// PITR) keep full rotation file barriers.
+		if err := db.syncCommandWALDependenciesWithRotationMode(frontier, nil, sealed, skipCoveredRotationThroughLSN >= frontier, skipCoveredRotationThroughLSN); err != nil {
 			return false, false, err
 		}
 	}
 	if db.CommandWALActiveBytes() > 0 {
 		// When relaxed mode's active WAL segment is already 100% covered by the
-		// durable root that just crossed WaitThrough, rotate without fsyncing the
+		// durable root that just crossed WaitThrough and immediate cleanup does
+		// not need it as a durable anchor, rotate without fsyncing the
 		// superseded segment right before cleanup unlinks it.
-		if err := db.RotateCommandWALActiveSegment(!coveredByDurableRoot); err != nil {
+		if err := db.RotateCommandWALActiveSegment(!skipActiveSync); err != nil {
 			return false, false, err
 		}
 		rotated = true
-	} else if advanced && !coveredByDurableRoot {
+	} else if advanced && !skipActiveSync {
 		// Automatic rotations retain exact stable handles in dependency debt.
 		// Sync the current (possibly empty) active target as the final journal
 		// boundary after those older exact handles have crossed their barriers.

@@ -285,9 +285,28 @@ The fixed consequences are:
   (with `durabilitycut` and flush-failpoint hooks inactive), teardown also skips
   fsyncing already-closed rotated WAL segments and their rotation namespaces in
   `syncCommandWALDependenciesWithRotationMode` while still syncing all non-WAL
-  resource dependencies; direct `CheckpointWithoutCommandWALCleanup()` callers
-  that retain closed WAL segments on disk (such as `ExportPITRBackup`) and all
-  `command_wal_durable` checkpoints preserve full rotated-segment file barriers.
+  resource dependencies. Similarly, automatic deferred-cleanup prefix
+  preparation (`PrepareCommandWALCoveredPrefixCleanup()` under
+  `command_wal_relaxed` on single-lane journals, with `durabilitycut` and
+  flush-failpoint hooks inactive) obtains `durableAppliedLSN` as the minimum
+  `AppliedCommandLSN` across all non-empty recovery-selectable on-disk durable
+  root slots under `durablePublishMu` (failing closed to `0` on pending,
+  ambiguous, or inconsistent durable-root state) and calls
+  `closeCommandWALCheckpointPrefixWithMode(..., deferCoveredRelaxedRotationSync=true, requireDurableAnchor=true)`:
+  it skips fsyncing closed rotated WAL segments and their rotation namespaces
+  whose `MaxLSN <= min(durableAppliedLSN, frontier - 1)` even when concurrent
+  post-frontier writes advance `frontier > durableAppliedLSN`, while preserving
+  all non-WAL dependency barriers and always syncing at least one later
+  same-lane segment (either an uncovered closed rotated segment or the
+  non-empty active segment containing `frontier`, never skipping active-segment
+  sync when `requireDurableAnchor` is set) whose valid first frame has
+  `firstLSN <= durableAppliedLSN + 1` so recovery has a durable upper-bound
+  coverage proof if a crash occurs before deferred cleanup unlinks the skipped
+  segments (see [recovery](recovery.md)). Multi-lane journals, direct
+  `CheckpointWithoutCommandWALCleanup()` callers that retain closed WAL segments
+  on disk (such as `ExportPITRBackup`), `durabilitycut`, flush-failpoint hooks,
+  and all `command_wal_durable` checkpoints preserve full rotated-segment file
+  barriers.
   If any concurrent post-frontier write advances
   `frontier > durableAppliedLSN` (or under `durabilitycut`, active test hooks,
   automatic checkpoints, column compactions, or direct cache-level durable

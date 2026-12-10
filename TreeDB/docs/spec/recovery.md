@@ -699,15 +699,56 @@ path, not a collection-specific recovery path:
 | Outcome | Recovery behavior |
 |---|---|
 | `CompleteValid` | validate external refs and replay, or skip only by durable `AppliedLSN` |
-| `CompleteCorrupt` | fail closed; a complete bad checksum/digest/closure is not a tail |
-| `TerminalIncompleteTail` | ignore only if terminal active segment and no later non-cleaned segment exists |
-| `NonTerminalShortRead` | fail closed |
+| `CompleteCorrupt` | fail closed; a complete bad checksum/digest/closure is not a tail (except proven-covered relaxed non-active segments under the strict upper-bound repair rule below) |
+| `TerminalIncompleteTail` | ignore only if terminal active segment and no later non-cleaned segment exists (or proven-covered relaxed non-active segment under the strict upper-bound repair rule below) |
+| `NonTerminalShortRead` | fail closed (except proven-covered relaxed non-active segments under the strict upper-bound repair rule below) |
 | `UnsupportedVersion` | fail closed; durable acknowledged writes may be present |
 | `UnsupportedSkippableRecord` | skip only when record feature bits and cleanup metadata permit |
 | `MissingSegment` | fail closed unless durable cleanup metadata covers the segment/range |
 | `DuplicateLSN` | fail closed |
 | `MaliciousLength` | fail closed before allocation |
 | `MixedVersionSegment` | fail closed unless an explicit migration reader supports both versions |
+
+#### Covered relaxed non-active tail repair (`readCommandWALV2PhysicalFramesWithRepair`)
+
+Under `command_wal_relaxed`, automatic covered-prefix preparation
+(`PrepareCommandWALCoveredPrefixCleanup`) may skip fsyncing closed rotated
+relaxed WAL segments covered by all recovery-selectable durable root slots while
+always syncing a later same-lane anchor segment whose valid first frame has
+`firstLSN <= durableAppliedLSN + 1` (see
+[write path and durability](write-path-and-durability.md) and
+[storage format](storage-format.md)). Because a power loss can occur before
+deferred cleanup unlinks those unsynced covered segments (or if cleanup declines
+due to pins or stale proof), segment enumeration
+(`listRecoverySegmentsWithOptions`) defers torn/corrupt `LogicalFileSize` errors
+on command-WAL segments to V2 recovery rather than failing before `AppliedLSN`
+is inspected.
+
+Non-terminal short reads, incomplete frames, and corrupt trailing bytes in a
+non-active segment still **fail closed** unless every one of the following
+strict proof requirements holds:
+
+1. **Relaxed provenance and applied-LSN bound**: `appliedLSN > 0`, every
+   complete frame decoded prior to the damage in that segment has
+   `CommandDurabilityRelaxed` and `LSN <= appliedLSN`, and any inspectable
+   terminal-tail or incomplete-frame envelope also has
+   `CommandDurabilityRelaxed` and `LSN <= appliedLSN`. A damaged non-active
+   segment with zero decoded frames is eligible only when opening in the
+   `command_wal_relaxed` profile.
+2. **Strict same-lane upper-bound coverage proof**: A later segment in the
+   **same lane** (`seq > candidate.seq`) MUST have a valid complete decoded
+   first frame with `firstLSN <= appliedLSN + 1` (and strictly greater than any
+   complete frame decoded in the damaged segment), monotonically proving every
+   byte in the earlier segment is at or below `appliedLSN`. An empty successor
+   segment or a later segment starting at `> appliedLSN + 1` provides no upper
+   bound for unidentified trailing bytes and **fails closed**.
+3. **Read-only safety and durable repair**: On `ReadOnly` open, any required
+   covered-tail repair returns `ErrRecoveryRequired` without mutating storage.
+   On writable open, `repairCommandWALV2CoveredRelaxedTails` truncates each
+   proven-covered damaged segment to its validated `CompleteEnd` (or directly
+   to `0` bytes when `CompleteEnd == 0` and a fixed-WAL container header or
+   reserve is torn), syncs each repaired file, and syncs the WAL directory
+   before journal open and covered-segment cleanup continue.
 
 Read-only open must scan command WAL gates and committed typed frames. If
 complete unapplied command WAL exists, read-only open fails with

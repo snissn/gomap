@@ -1461,10 +1461,10 @@ func (db *DB) syncCommandWALDependenciesWithSealedDebt(lsn uint64, extra *rootpu
 }
 
 func (db *DB) syncCommandWALDependenciesWithOptions(lsn uint64, extra *rootpublication.StableResourceSet, sealed commitlog.SealedRotationDebt, deferRotationNamespaces bool) error {
-	return db.syncCommandWALDependenciesWithRotationMode(lsn, extra, sealed, deferRotationNamespaces, false)
+	return db.syncCommandWALDependenciesWithRotationMode(lsn, extra, sealed, deferRotationNamespaces, 0)
 }
 
-func (db *DB) syncCommandWALDependenciesWithRotationMode(lsn uint64, extra *rootpublication.StableResourceSet, sealed commitlog.SealedRotationDebt, deferRotationNamespaces, skipCoveredRotationFiles bool) error {
+func (db *DB) syncCommandWALDependenciesWithRotationMode(lsn uint64, extra *rootpublication.StableResourceSet, sealed commitlog.SealedRotationDebt, deferRotationNamespaces bool, skipCoveredRotationThroughLSN uint64) error {
 	if db == nil || lsn == 0 {
 		return nil
 	}
@@ -1488,8 +1488,8 @@ func (db *DB) syncCommandWALDependenciesWithRotationMode(lsn uint64, extra *root
 	}); err != nil {
 		return err
 	}
-	if !skipCoveredRotationFiles {
-		if err := db.commandWALDebt.syncRotationFilesThrough(db.dir, db.commandWALDir, lsn, sealed); err != nil {
+	if skipCoveredRotationThroughLSN < lsn {
+		if err := db.commandWALDebt.syncRotationFilesThroughWithCoveredSkip(db.dir, db.commandWALDir, lsn, sealed, skipCoveredRotationThroughLSN); err != nil {
 			db.commandWALDebt.noteRetryThrough(lsn)
 			return err
 		}
@@ -1498,8 +1498,8 @@ func (db *DB) syncCommandWALDependenciesWithRotationMode(lsn uint64, extra *root
 		db.commandWALDebt.noteRetryThrough(lsn)
 		return err
 	}
-	if !deferRotationNamespaces && !skipCoveredRotationFiles {
-		if err := db.commandWALDebt.stabilizeRotationNamespacesThrough(db.dir, db.commandWALDir, lsn); err != nil {
+	if !deferRotationNamespaces && skipCoveredRotationThroughLSN < lsn {
+		if err := db.commandWALDebt.stabilizeRotationNamespacesThroughWithCoveredSkip(db.dir, db.commandWALDir, lsn, skipCoveredRotationThroughLSN); err != nil {
 			db.commandWALDebt.noteRetryThrough(lsn)
 			return err
 		}

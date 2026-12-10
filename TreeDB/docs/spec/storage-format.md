@@ -5727,8 +5727,25 @@ following rules:
    segments immediately before unlinking them, while keeping non-WAL dependency
    barriers intact), overlap closed-segment pre-scan with
    `RefreshCommandWALCheckpointFallback()`, and remove covered command-WAL
-   segments immediately with a WAL directory sync before returning. No
-   on-disk format or command frame encoding changes.
+   segments immediately with a WAL directory sync before returning. Automatic
+   deferred-cleanup prefix preparation (`PrepareCommandWALCoveredPrefixCleanup()`
+   under `command_wal_relaxed` on single-lane journals, with `durabilitycut` and
+   flush-failpoint hooks inactive) reads `durableAppliedLSN` as the minimum
+   `AppliedCommandLSN` across all non-empty recovery-selectable on-disk durable
+   root slots under `durablePublishMu` (failing closed to `0` whenever root
+   publication is pending, ambiguous, or inconsistent) and skips fsyncing closed
+   rotated WAL segments and their rotation namespaces whose
+   `MaxLSN <= min(durableAppliedLSN, frontier - 1)` even when concurrent
+   post-frontier writes advance `frontier > durableAppliedLSN`, while preserving
+   all non-WAL dependency barriers and always syncing at least one later
+   same-lane segment (an uncovered rotated segment or the non-empty active
+   segment containing `frontier`) whose valid first frame has
+   `firstLSN <= durableAppliedLSN + 1` as a durable recovery upper-bound anchor
+   (see [recovery](recovery.md) and
+   [write path and durability](write-path-and-durability.md)). Multi-lane
+   journals, `command_wal_durable`, `CheckpointWithoutCommandWALCleanup()`, and
+   `durabilitycut` retain full rotated-segment sync barriers. No on-disk format
+   or command frame encoding changes.
 
 ### `SystemRootPageID` dictionary and template garbage collection
 

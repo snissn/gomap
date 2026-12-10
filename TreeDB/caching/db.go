@@ -10285,6 +10285,8 @@ type DB struct {
 	flushApplyCoordinatorHardOverloadFallbacks                   atomic.Uint64
 	lastForegroundWriteUnixNano                                  atomic.Int64
 	_                                                            [56]byte
+	activeForegroundWrites                                       atomic.Int64
+	_                                                            [56]byte
 	lastForegroundReadUnixNano                                   atomic.Int64
 	_                                                            [56]byte
 	foregroundReadStampStripes                                   [foregroundReadStampStripeCount]foregroundReadStampStripe
@@ -15088,6 +15090,18 @@ func (db *DB) noteForegroundMaintenanceGraceActivity(now int64) {
 	db.foregroundMaintenanceGraceMu.RLock()
 	db.noteForegroundMaintenanceGraceActivityLocked(now)
 	db.foregroundMaintenanceGraceMu.RUnlock()
+}
+
+func (db *DB) beginForegroundWrite() {
+	if db != nil {
+		db.activeForegroundWrites.Add(1)
+	}
+}
+
+func (db *DB) endForegroundWrite() {
+	if db != nil {
+		db.activeForegroundWrites.Add(-1)
+	}
 }
 
 func (db *DB) noteWrite() {
@@ -20856,6 +20870,13 @@ func (db *DB) autoCheckpointLoop(interval time.Duration, maxWALBytes int64, idle
 				resetTimer(idleTimer, idleInterval)
 			}
 		case <-idleCh:
+			// Defer idle checkpoints while a checkpoint or any foreground
+			// writer/producer (including stalled COW pressure relief) is active,
+			// re-arming the timer so genuine idleness afterward still fires.
+			if db.checkpointing.Load() || db.activeForegroundWrites.Load() > 0 {
+				resetTimer(idleTimer, idleInterval)
+				continue
+			}
 			// Notifications coalesce WAL growth, so small actual writes can be
 			// newer than the event that armed this timer. Recheck on every
 			// expiry and wait only for the remaining quiet interval.
@@ -28336,6 +28357,8 @@ func (db *DB) Close() error {
 	return errors.Join(errs...)
 }
 func (db *DB) Set(key, value []byte) error {
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	key = normalizeRawKVPointKey(key)
 	value = normalizeRawKVValue(value)
 	if db.cow != nil {
@@ -28348,6 +28371,8 @@ func (db *DB) Set(key, value []byte) error {
 }
 
 func (db *DB) SetSync(key, value []byte) error {
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	key = normalizeRawKVPointKey(key)
 	value = normalizeRawKVValue(value)
 	if db.cow != nil {
@@ -28391,6 +28416,8 @@ func (db *DB) SetAfterCommandWALAppendWithRevision(key, value []byte, appendComm
 	if appendCommand == nil {
 		return fmt.Errorf("cachingdb: missing command wal append callback")
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
@@ -28413,6 +28440,8 @@ func (db *DB) setAfterCommandWALAppendWithMVCCInput(key, value []byte, input mvc
 	if appendCommand == nil {
 		return fmt.Errorf("cachingdb: missing command wal append callback")
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
@@ -28439,6 +28468,8 @@ func (db *DB) update(key []byte, fn backenddb.UpdateFunc, syncWrite bool) error 
 	if fn == nil {
 		return backenddb.ErrNilUpdateFunc
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
 
 	for {
@@ -28915,6 +28946,8 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 }
 
 func (db *DB) Delete(key []byte) error {
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	key = normalizeRawKVPointKey(key)
 	if db.cow != nil {
 		return db.cowPoint(key, nil, false, false)
@@ -29083,6 +29116,8 @@ func (db *DB) deleteRange(start, end []byte, appendCommand func() error) (err er
 	if appendCommand != nil && !db.externalCommandWAL {
 		return fmt.Errorf("cachingdb: command wal range deletes require external command wal cached mode")
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
 	commandWALAppended := false
 	appendCommandBeforeVisibility := func() error {
@@ -29776,6 +29811,8 @@ func (db *DB) deleteRange(start, end []byte, appendCommand func() error) (err er
 }
 
 func (db *DB) DeleteSync(key []byte) error {
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	key = normalizeRawKVPointKey(key)
 	if db.cow != nil {
 		return db.cowPoint(key, nil, false, true)
@@ -29812,6 +29849,8 @@ func (db *DB) DeleteAfterCommandWALAppendWithRevision(key []byte, appendCommand 
 	if appendCommand == nil {
 		return fmt.Errorf("cachingdb: missing command wal append callback")
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
@@ -29828,6 +29867,8 @@ func (db *DB) DeleteAfterCommandWALAppendWithPreparedRevision(key []byte, append
 	if appendCommand == nil {
 		return fmt.Errorf("cachingdb: missing command wal append callback")
 	}
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
@@ -39473,6 +39514,8 @@ func (b *Batch) WriteAfterCommandWALAppend(sync bool, appendCommand func() error
 	if !b.db.externalCommandWAL {
 		return fmt.Errorf("cachingdb: command wal batch writes require external command wal cached mode")
 	}
+	b.db.beginForegroundWrite()
+	defer b.db.endForegroundWrite()
 	b.db.waitForCheckpointForWrite()
 	if b.backend != nil {
 		return fmt.Errorf("cachingdb: command wal batch writes require cached memtable path")
@@ -39517,6 +39560,8 @@ func (b *Batch) WriteAfterCommandWALAppendWithPreparedRevision(sync bool, append
 			return err
 		}
 	}
+	b.db.beginForegroundWrite()
+	defer b.db.endForegroundWrite()
 	b.db.waitForCheckpointForWrite()
 	if b.backend != nil {
 		return fmt.Errorf("cachingdb: command wal batch writes require cached memtable path")
@@ -39560,6 +39605,8 @@ func (b *Batch) WriteAfterCommandWALAppendMeasured(sync bool, appendCommand func
 		return timing, fmt.Errorf("cachingdb: command wal batch writes require external command wal cached mode")
 	}
 
+	b.db.beginForegroundWrite()
+	defer b.db.endForegroundWrite()
 	checkpointStart := time.Now()
 	b.db.waitForCheckpointForWrite()
 	phaseStart := time.Now()
@@ -39621,6 +39668,8 @@ func (b *Batch) WriteAfterCommandWALAppendWithPreparedRevisionMeasured(sync bool
 		return timing, fmt.Errorf("cachingdb: command wal batch writes require external command wal cached mode")
 	}
 
+	b.db.beginForegroundWrite()
+	defer b.db.endForegroundWrite()
 	checkpointStart := time.Now()
 	b.db.waitForCheckpointForWrite()
 	phaseStart := time.Now()
@@ -39669,6 +39718,8 @@ func (b *Batch) write(sync bool) error {
 	if b.closed {
 		return ErrBatchClosed
 	}
+	b.db.beginForegroundWrite()
+	defer b.db.endForegroundWrite()
 	b.db.waitForCheckpointForWrite()
 	if b.db.cow != nil {
 		if b.hasDeleteRanges || b.backend != nil {
