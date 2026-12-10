@@ -736,4 +736,48 @@ func TestFixedWALDirectMmapPointEncode_ZeroPendingAndParity(t *testing.T) {
 	if err != nil || len(ops3) != 1 || ops3[0].Op != RawKVOpSet || string(ops3[0].Key) != "durable-point-key" || string(ops3[0].Value) != "durable-val" || ops3[0].Revision != 103 {
 		t.Fatalf("decoded frame 3=%+v err=%v", ops3, err)
 	}
+
+	// Simulate a crash mid-direct-encode: witness prefix + frame bytes written
+	// at pos == relaxedFrontier, before extentCRC / headerCRC / footer / frontier
+	// are completed. Both mmap and buffered loaders must discard the tail cleanly.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	st, _, err := loadFixedWAL(f)
+	if err != nil || st == nil {
+		_ = f.Close()
+		t.Fatalf("loadFixedWAL: err=%v st=%+v", err, st)
+	}
+	var partialWitness [fixedWALWitnessSize]byte
+	copy(partialWitness[:], fixedWALExtentMagic[:])
+	copy(partialWitness[8:24], st.identity[:])
+	binary.LittleEndian.PutUint64(partialWitness[24:32], uint64(st.physical))
+	if _, err := f.WriteAt(partialWitness[:], st.physical); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt partial witness: %v", err)
+	}
+	if _, err := f.WriteAt([]byte("partial-direct-mmap-frame-payload"), st.physical+fixedWALWitnessSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt partial frame: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, buffered := range []bool{false, true} {
+		var restore func()
+		if buffered {
+			restore = durabilitycut.Install(func(durabilitycut.Event) error { return nil })
+		}
+		recovered, err := ScanCommandFramesV2(path, Options{})
+		if restore != nil {
+			restore()
+		}
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 mid-direct-encode(buffered=%v): %v", buffered, err)
+		}
+		if len(recovered) != 3 {
+			t.Fatalf("recovered=%d want 3 (buffered=%v)", len(recovered), buffered)
+		}
+	}
 }

@@ -1770,12 +1770,9 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 		state.relaxedFrontier = state.physical
 	}
 	image := state.mmap[state.physical:end]
-	seg := image[fixedWALWitnessSize : fixedWALWitnessSize+int(total)]
-	frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(seg[segmentHeaderSize:segmentHeaderSize], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
-	binary.LittleEndian.PutUint32(seg[:4], uint32(len(frame)))
-	binary.LittleEndian.PutUint32(seg[4:8], crc.Checksum(frame))
-	extentCRC := crc.Checksum(seg)
-
+	// Establish the non-zero extent witness prefix BEFORE writing any frame
+	// bytes into shared memory so a crash during encoding never leaves
+	// non-zero payload bytes after an all-zero witness probe.
 	header := image[:fixedWALWitnessSize]
 	copy(header, fixedWALExtentMagic[:])
 	copy(header[8:24], state.identity[:])
@@ -1785,8 +1782,15 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 	binary.LittleEndian.PutUint64(header[48:56], uint64(end))
 	binary.LittleEndian.PutUint64(header[56:64], lsn)
 	binary.LittleEndian.PutUint64(header[64:72], lsn)
+	clear(header[72:96])
+
+	seg := image[fixedWALWitnessSize : fixedWALWitnessSize+int(total)]
+	frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(seg[segmentHeaderSize:segmentHeaderSize], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
+	binary.LittleEndian.PutUint32(seg[:4], uint32(len(frame)))
+	binary.LittleEndian.PutUint32(seg[4:8], crc.Checksum(frame))
+	extentCRC := crc.Checksum(seg)
+
 	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
-	clear(header[76:92])
 	binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
 
 	padStart := fixedWALWitnessSize + int(total)
