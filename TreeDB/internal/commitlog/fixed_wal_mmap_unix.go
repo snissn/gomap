@@ -29,7 +29,9 @@ func mapFixedWALWritable(file *os.File, capacity int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = unix.Madvise(mapped, unix.MADV_WILLNEED)
+	// Hint sequential access without MADV_WILLNEED so large rotated segments do
+	// not synchronously fault all 8-32 MiB before the first append.
+	_ = unix.Madvise(mapped, unix.MADV_SEQUENTIAL)
 	return mapped, nil
 }
 
