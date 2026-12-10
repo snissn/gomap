@@ -6,6 +6,8 @@ import "os"
 
 const fixedWALRelaxedFrontierOffset = 40
 
+func fixedWALWritableMmapArchSupported() bool { return false }
+
 func mapFixedWALWritable(*os.File, int64) ([]byte, error) {
 	return nil, nil
 }

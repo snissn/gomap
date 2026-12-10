@@ -258,6 +258,7 @@ type fixedWAL struct {
 	identity                    [16]byte
 	capacity, physical, logical int64
 	relaxedFrontier             int64
+	dirtyRelaxedTail            bool
 	mmap                        []byte
 	pending                     []byte
 	pendingLogical              int64
@@ -287,6 +288,28 @@ func (state *fixedWAL) closeMmap() {
 	}
 	unmapFixedWAL(state.mmap)
 	state.mmap = nil
+}
+
+// clearDirtyRelaxedTail zeroes an interrupted unacknowledged relaxed tail in
+// [state.physical : state.capacity] backwards from capacity down to physical
+// and syncs the file before a resumed writer may append further extents.
+func (state *fixedWAL) clearDirtyRelaxedTail(file *os.File) error {
+	if state == nil || !state.dirtyRelaxedTail || file == nil {
+		return nil
+	}
+	for end := state.capacity; end > state.physical; {
+		size := min(int64(len(fixedWALZeroBlock)), end-state.physical)
+		off := end - size
+		if err := writeFixedAt(file, fixedWALZeroBlock[:size], off); err != nil {
+			return err
+		}
+		end = off
+	}
+	if err := syncWALData(file); err != nil {
+		return err
+	}
+	state.dirtyRelaxedTail = false
+	return nil
 }
 
 func isRelaxedFixedWALFrame(frame []byte) bool {
@@ -757,6 +780,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		uncommittedTail := state.relaxedFrontier > 0 && pos == state.relaxedFrontier
 		if !validFixedWALWitness(probe[:], fixedWALExtentMagic, state.identity, pos) {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, fmt.Errorf("%w: fixed WAL start at %d", ErrCorrupt, pos)
@@ -769,6 +793,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		remaining := capacity - pos
 		if remaining < 2*fixedWALWitnessSize || length <= 0 || length > remaining-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
@@ -776,12 +801,14 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		footerOffset := fixedWALAlign(pos + fixedWALWitnessSize + length)
 		if footerOffset > capacity-fixedWALWitnessSize {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
 		}
 		if start != state.logical || length <= 0 || end != fixedWALAlign(pos+fixedWALWitnessSize+length)+fixedWALWitnessSize || end > capacity || end < pos {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
@@ -837,6 +864,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 			// unchanged V2 frame, CRC, identity, and order have validated.
 			if !bytes.Equal(footer[:], expected[:]) {
 				if uncommittedTail {
+					state.dirtyRelaxedTail = true
 					break
 				}
 				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
@@ -850,6 +878,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 			state.validatedFrames = frames
 		} else {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			dataComplete := crc.Checksum(payload) == wantExtentCRC
@@ -892,6 +921,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		}
 		if !allZeroBytes(padding[:paddingBytes]) {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
@@ -921,6 +951,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		uncommittedTail := state.relaxedFrontier > 0 && pos == state.relaxedFrontier
 		if !validFixedWALWitness(probe, fixedWALExtentMagic, state.identity, pos) {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, fmt.Errorf("%w: fixed WAL start at %d", ErrCorrupt, pos)
@@ -931,6 +962,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		remaining := capacity - pos
 		if remaining < 2*fixedWALWitnessSize || length <= 0 || length > remaining-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
@@ -938,12 +970,14 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		footerOffset := fixedWALAlign(pos + fixedWALWitnessSize + length)
 		if footerOffset > capacity-fixedWALWitnessSize {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
 		}
 		if start != state.logical || length <= 0 || end != fixedWALAlign(pos+fixedWALWitnessSize+length)+fixedWALWitnessSize || end > capacity || end < pos {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
@@ -962,6 +996,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		if frameErr == nil && extentCRC == wantExtentCRC {
 			if !bytes.Equal(footer, expected[:]) {
 				if uncommittedTail {
+					state.dirtyRelaxedTail = true
 					break
 				}
 				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
@@ -975,6 +1010,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 			state.validatedFrames = frames
 		} else {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			dataComplete := crc.Checksum(payload) == wantExtentCRC
@@ -1014,6 +1050,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		}
 		if !allZeroBytes(padding) {
 			if uncommittedTail {
+				state.dirtyRelaxedTail = true
 				break
 			}
 			return nil, nil, ErrCorrupt
@@ -1530,7 +1567,7 @@ func TruncateLogicalFile(file **os.File, offset int64) error {
 	if logical != offset {
 		return ErrCorrupt
 	}
-	if offset == state.logical {
+	if offset == state.logical && !state.dirtyRelaxedTail {
 		return nil // The validated reserve is already empty.
 	}
 	if !FixedWALCreationSupported() {

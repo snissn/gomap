@@ -391,6 +391,12 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		_ = f.Close()
 		return nil, errors.New("commitlog: encrypted writes are not supported on fixed-container WAL segments")
 	}
+	if state != nil && state.dirtyRelaxedTail {
+		if err := state.clearDirtyRelaxedTail(f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	selection := existingWALContainer(f, state, opts.productionMediumPolicy && opts.preferExt4Stream)
 	if state == nil {
 		info, e := f.Stat()

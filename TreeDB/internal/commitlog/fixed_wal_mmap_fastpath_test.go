@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 )
 
 func TestLoadFixedWALMapped_ParityAndCorruptionChecks(t *testing.T) {
@@ -369,5 +370,193 @@ func TestFixedWALAtomicMmapRelaxed_BulkStreamReturnsToFixedOnPointBurst(t *testi
 	j.mu.Unlock()
 	if !returnedToFixedMmap {
 		t.Fatalf("expected 64+ consecutive point writes on bulkStream to rotate back to MAP_SHARED fixedWAL")
+	}
+}
+
+// TestFixedWALAtomicMmapRelaxedRepairsDiscardedTailBeforeResume verifies that
+// after an interrupted relaxed MAP_SHARED write leaves partial non-zero bytes
+// beyond relaxedFrontier (including a zero-heavy payload followed by non-zero
+// suffix bytes, or an all-zero probe with non-zero tail bytes), both
+// NewWriterWithOptions and TruncateLogicalFile(offset == state.logical) clear
+// the discarded tail before allowing smaller subsequent appends, and both the
+// mmap and buffered loaders reopen cleanly without "occupied bytes after gap".
+func TestFixedWALAtomicMmapRelaxedRepairsDiscardedTailBeforeResume(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() {
+		t.Skip("fixed WAL writable mmap unsupported on this platform")
+	}
+
+	injectDirtyTail := func(t *testing.T, zeroProbe bool) (string, int64, int64) {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "commit-l0-000001.log")
+		w, err := NewWriterWithOptions(path, Options{})
+		if err != nil {
+			t.Fatalf("NewWriterWithOptions: %v", err)
+		}
+		if w.fixed == nil || len(w.fixed.mmap) == 0 {
+			_ = w.Close()
+			t.Skip("fixed WAL writable mmap not active")
+		}
+		if err := w.AppendCommandV2(CommandEnvelope{
+			Version:         CommandFrameVersionV2,
+			Kind:            CommandKindRawKVBatch,
+			Scope:           CommandScopeRawKV,
+			DurabilityClass: CommandDurabilityRelaxed,
+			LSN:             1,
+			PayloadFormat:   PayloadFormatRawKVBatchV2,
+			Payload:         []byte("committed-frame-1"),
+		}); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommandV2(1): %v", err)
+		}
+		if err := w.Flush(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Flush(1): %v", err)
+		}
+		frontier := w.fixed.physical
+		logical := w.fixed.logical
+		identity := w.fixed.identity
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		if !zeroProbe {
+			// Write a valid extent header for a large (4096-byte) interrupted
+			// extent whose payload starts with zeros and has non-zero bytes
+			// further into the reserve.
+			const largeLen = 4096
+			end := fixedWALAlign(frontier+fixedWALWitnessSize+largeLen) + fixedWALWitnessSize
+			var hdr [fixedWALWitnessSize]byte
+			copy(hdr[:], fixedWALExtentMagic[:])
+			copy(hdr[8:24], identity[:])
+			binary.LittleEndian.PutUint64(hdr[24:32], uint64(frontier))
+			binary.LittleEndian.PutUint64(hdr[32:40], uint64(logical))
+			binary.LittleEndian.PutUint64(hdr[40:48], uint64(largeLen))
+			binary.LittleEndian.PutUint64(hdr[48:56], uint64(end))
+			binary.LittleEndian.PutUint64(hdr[56:64], 2)
+			binary.LittleEndian.PutUint64(hdr[64:72], 2)
+			binary.LittleEndian.PutUint32(hdr[72:76], 0xdeadbeef)
+			binary.LittleEndian.PutUint32(hdr[92:96], crc.Checksum(hdr[:92]))
+			if _, err := f.WriteAt(hdr[:], frontier); err != nil {
+				_ = f.Close()
+				t.Fatalf("WriteAt header: %v", err)
+			}
+		}
+		// Leave zeros in [frontier+96 : frontier+2048] and non-zero bytes at
+		// frontier+2048 so a smaller subsequent append would otherwise leave a
+		// zero gap before the stale non-zero bytes.
+		if _, err := f.WriteAt([]byte("stale-tail-bytes"), frontier+2048); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt stale tail: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close dirty file: %v", err)
+		}
+		return path, frontier, logical
+	}
+
+	for _, tc := range []struct {
+		name      string
+		zeroProbe bool
+		useTrunc  bool
+	}{
+		{name: "resume_writer_valid_header_zero_heavy_tail", zeroProbe: false, useTrunc: false},
+		{name: "truncate_logical_valid_header_zero_heavy_tail", zeroProbe: false, useTrunc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, frontier, logical := injectDirtyTail(t, tc.zeroProbe)
+
+			// Verify both mmap and buffered loaders flag dirtyRelaxedTail.
+			for _, buffered := range []bool{false, true} {
+				var restore func()
+				if buffered {
+					restore = durabilitycut.Install(func(durabilitycut.Event) error { return nil })
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					if restore != nil {
+						restore()
+					}
+					t.Fatalf("Open(buffered=%v): %v", buffered, err)
+				}
+				st, _, err := loadFixedWAL(f)
+				_ = f.Close()
+				if restore != nil {
+					restore()
+				}
+				if err != nil {
+					t.Fatalf("loadFixedWAL(buffered=%v): %v", buffered, err)
+				}
+				if st == nil || st.physical != frontier || st.logical != logical || !st.dirtyRelaxedTail {
+					t.Fatalf("loadFixedWAL(buffered=%v) got state=%+v want physical=%d logical=%d dirtyRelaxedTail=true", buffered, st, frontier, logical)
+				}
+			}
+
+			if tc.useTrunc {
+				f, err := os.OpenFile(path, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatalf("OpenFile for truncate: %v", err)
+				}
+				if err := TruncateLogicalFile(&f, logical); err != nil {
+					_ = f.Close()
+					t.Fatalf("TruncateLogicalFile(%d): %v", logical, err)
+				}
+				st, _, err := loadFixedWAL(f)
+				_ = f.Close()
+				if err != nil {
+					t.Fatalf("loadFixedWAL after TruncateLogicalFile: %v", err)
+				}
+				if st == nil || st.dirtyRelaxedTail {
+					t.Fatalf("expected TruncateLogicalFile to clear dirtyRelaxedTail, got %+v", st)
+				}
+			}
+
+			// Resume writing with a smaller subsequent frame, sync, and reopen
+			// via both mmap and buffered loaders.
+			w, err := NewWriterWithOptions(path, Options{})
+			if err != nil {
+				t.Fatalf("resume NewWriterWithOptions: %v", err)
+			}
+			if err := w.AppendCommandV2(CommandEnvelope{
+				Version:         CommandFrameVersionV2,
+				Kind:            CommandKindRawKVBatch,
+				Scope:           CommandScopeRawKV,
+				DurabilityClass: CommandDurabilityDurable,
+				LSN:             2,
+				PayloadFormat:   PayloadFormatRawKVBatchV2,
+				Payload:         []byte("small"),
+			}); err != nil {
+				_ = w.Close()
+				t.Fatalf("AppendCommandV2(2): %v", err)
+			}
+			if err := w.Sync(); err != nil {
+				_ = w.Close()
+				t.Fatalf("Sync(2): %v", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close resumed writer: %v", err)
+			}
+
+			for _, buffered := range []bool{false, true} {
+				var restore func()
+				if buffered {
+					restore = durabilitycut.Install(func(durabilitycut.Event) error { return nil })
+				}
+				frames, err := ScanCommandFramesV2(path, Options{})
+				if restore != nil {
+					restore()
+				}
+				if err != nil {
+					t.Fatalf("ScanCommandFramesV2 after resume(buffered=%v): %v", buffered, err)
+				}
+				if len(frames) != 2 || frames[0].LSN != 1 || frames[1].LSN != 2 || string(frames[1].Payload) != "small" {
+					t.Fatalf("unexpected frames after resume(buffered=%v): %+v", buffered, frames)
+				}
+			}
+		})
 	}
 }
