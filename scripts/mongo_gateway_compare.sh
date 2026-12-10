@@ -631,6 +631,12 @@ docker_du_bytes() {
   echo $((kib * 1024))
 }
 
+quiesce_filesystem() {
+  if command -v sync >/dev/null 2>&1; then
+    sync
+  fi
+}
+
 reset_mongo_data_dir() {
   local dir=$1
   mkdir -p "$dir"
@@ -794,6 +800,7 @@ stop_mongo_container() {
     fi
   done
   ACTIVE_CONTAINERS=("${next_containers[@]:-}")
+  quiesce_filesystem
 }
 
 wait_for_mongo() {
@@ -879,6 +886,8 @@ run_target() {
   if [[ -n "$CELL_TIMEOUT" && "$CELL_TIMEOUT" != "0" ]] && command -v timeout >/dev/null 2>&1; then
     cmd_prefix=(timeout --kill-after=15s "$CELL_TIMEOUT")
   fi
+
+  quiesce_filesystem
 
   ${cmd_prefix[@]+"${cmd_prefix[@]}"} "$BENCH_BIN" \
     -target "$target" \
@@ -1392,6 +1401,7 @@ for docs in $DOCS_LIST; do
       fi
       if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
         rm -rf "$tree_data"
+        quiesce_filesystem
       fi
     done
 
@@ -1443,6 +1453,7 @@ for docs in $DOCS_LIST; do
         if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" && -d "$mongo_cell_data" ]]; then
           reset_mongo_data_dir "$mongo_cell_data"
           rm -rf "$mongo_cell_data"
+          quiesce_filesystem
         fi
       else
         mongo_physical=0
@@ -1532,6 +1543,7 @@ for docs in $DOCS_LIST; do
         fi
         if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
           rm -rf "$tree_data"
+          quiesce_filesystem
         fi
       done
       TIER1_PHASES="$saved_tier1_phases"
@@ -1584,6 +1596,7 @@ for docs in $DOCS_LIST; do
           if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" && -d "$mongo_cell_data" ]]; then
             reset_mongo_data_dir "$mongo_cell_data"
             rm -rf "$mongo_cell_data"
+            quiesce_filesystem
           fi
         else
           mongo_physical=0
