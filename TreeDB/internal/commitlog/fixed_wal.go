@@ -1095,7 +1095,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		copy(footer, header)
 		copy(footer, fixedWALEndMagic[:])
 		binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
-		w.observeWriteSyscalls(1, uint64(imageSize), 0, nil)
+		w.observeWriteSyscalls(0, uint64(imageSize), 0, nil)
 		state.logical += int64(len(frame))
 		state.physical = end
 		state.lastLSN = lsn

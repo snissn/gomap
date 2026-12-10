@@ -44,6 +44,14 @@ func TestFixedWALMmapFastPath_LifecycleAndRecovery(t *testing.T) {
 		_ = w.Close()
 		t.Fatalf("Sync: %v", err)
 	}
+	if got := w.writeSyscalls.Load(); got != 0 {
+		_ = w.Close()
+		t.Fatalf("expected MAP_SHARED mmap writes to record 0 write syscalls, got %d", got)
+	}
+	if got := w.writeBytes.Load(); got == 0 {
+		_ = w.Close()
+		t.Fatalf("expected MAP_SHARED mmap writes to record non-zero write bytes")
+	}
 
 	// Rotate to a second fixed segment and assert mmap stays active on the new segment.
 	path2 := filepath.Join(dir, CommandSegmentName(0, 2))
