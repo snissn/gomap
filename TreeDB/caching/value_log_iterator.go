@@ -11,10 +11,30 @@ import (
 
 const valueLogIteratorMaxScratchBytes = 64 << 10
 
-var valueLogIteratorPool = sync.Pool{
+var valueLogIteratorKeyScratchPool = sync.Pool{
 	New: func() any {
-		return &valueLogIterator{}
+		b := make([]byte, 0, 128)
+		return &b
 	},
+}
+
+func getValueLogIteratorKeyScratch() *[]byte {
+	box := valueLogIteratorKeyScratchPool.Get().(*[]byte)
+	*box = (*box)[:0]
+	return box
+}
+
+func putValueLogIteratorKeyScratch(box *[]byte) {
+	if box == nil {
+		return
+	}
+	b := *box
+	if cap(b) == 0 || cap(b) > valueLogIteratorMaxScratchBytes {
+		*box = nil
+		return
+	}
+	*box = b[:0]
+	valueLogIteratorKeyScratchPool.Put(box)
 }
 
 type valueLogIterator struct {
@@ -22,44 +42,33 @@ type valueLogIterator struct {
 	db   *DB
 	read func(key []byte, ptr page.ValuePtr) ([]byte, error)
 
-	cached       bool
-	cachedValue  []byte
-	cachedPtr    page.ValuePtr
-	cachedHasPtr bool
-	keyScratch   []byte
-	err          error
-	pooled       bool
-	closed       bool
+	cached        bool
+	cachedValue   []byte
+	cachedPtr     page.ValuePtr
+	cachedHasPtr  bool
+	keyScratchBox *[]byte
+	err           error
+	closed        bool
 }
 
 func newValueLogIterator(iter iterator.UnsafeIterator, read func(key []byte, ptr page.ValuePtr) ([]byte, error)) iterator.UnsafeIterator {
 	if iter == nil || read == nil {
 		return iter
 	}
-	it := valueLogIteratorPool.Get().(*valueLogIterator)
-	keyScratch := it.keyScratch[:0]
-	*it = valueLogIterator{
-		iter:       iter,
-		read:       read,
-		keyScratch: keyScratch,
-		pooled:     true,
+	return &valueLogIterator{
+		iter: iter,
+		read: read,
 	}
-	return it
 }
 
 func newDBValueLogIterator(iter iterator.UnsafeIterator, db *DB) iterator.UnsafeIterator {
 	if iter == nil || db == nil {
 		return iter
 	}
-	it := valueLogIteratorPool.Get().(*valueLogIterator)
-	keyScratch := it.keyScratch[:0]
-	*it = valueLogIterator{
-		iter:       iter,
-		db:         db,
-		keyScratch: keyScratch,
-		pooled:     true,
+	return &valueLogIterator{
+		iter: iter,
+		db:   db,
 	}
-	return it
 }
 
 func (it *valueLogIterator) Valid() bool {
@@ -145,23 +154,22 @@ func (it *valueLogIterator) Close() error {
 		return nil
 	}
 	it.closed = true
-	wasPooled := it.pooled
 	var closeErr error
 	if it.iter != nil {
 		closeErr = it.iter.Close()
+		it.iter = nil
 	}
 	readErr := it.err
-	var keyScratch []byte
-	if cap(it.keyScratch) > 0 && cap(it.keyScratch) <= valueLogIteratorMaxScratchBytes {
-		keyScratch = it.keyScratch[:0]
+	if it.keyScratchBox != nil {
+		box := it.keyScratchBox
+		it.keyScratchBox = nil
+		putValueLogIteratorKeyScratch(box)
 	}
-	*it = valueLogIterator{
-		keyScratch: keyScratch,
-		closed:     true,
-	}
-	if wasPooled {
-		valueLogIteratorPool.Put(it)
-	}
+	it.db = nil
+	it.read = nil
+	it.cachedValue = nil
+	it.cached = false
+	it.cachedHasPtr = false
 	if closeErr == nil {
 		return readErr
 	}
@@ -199,12 +207,16 @@ func (it *valueLogIterator) loadValue() {
 	it.cachedPtr = ptr
 	unsafeKey := it.iter.UnsafeKey()
 	// Keep a stable key view for the read callback without per-entry allocation.
-	it.keyScratch = append(it.keyScratch[:0], unsafeKey...)
+	if it.keyScratchBox == nil {
+		it.keyScratchBox = getValueLogIteratorKeyScratch()
+	}
+	keyScratch := append((*it.keyScratchBox)[:0], unsafeKey...)
+	*it.keyScratchBox = keyScratch
 	var err error
 	if it.read != nil {
-		val, err = it.read(it.keyScratch, ptr)
+		val, err = it.read(keyScratch, ptr)
 	} else {
-		val, err = it.db.readValueLog(it.keyScratch, ptr)
+		val, err = it.db.readValueLog(keyScratch, ptr)
 	}
 	if err != nil {
 		it.err = err

@@ -343,11 +343,12 @@ func TestPrefixScanIterator_AllocsPerRun(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	})
-	// Steady-state Prefix Scan with 4 queued memtables + real backend tree should
-	// allocate only the outer foregroundTrackedIterator + backend DBIterator/Snapshot
-	// (~3-5 allocs per 100-key scan, vs ~40+ before pooling).
-	if allocs > 6 {
-		t.Fatalf("Prefix Scan with 4 queued memtables allocated %.1f allocs/run (want <= 6)", allocs)
+	// Steady-state Prefix Scan with 4 queued memtables + real backend tree pools
+	// detached backing slices (sources, merge heap, value-log key scratch) while
+	// keeping iterator handles unpooled for double-Close safety (~7-12 allocs per
+	// 100-key scan, vs ~40+ before).
+	if allocs > 14 {
+		t.Fatalf("Prefix Scan with 4 queued memtables allocated %.1f allocs/run (want <= 14)", allocs)
 	}
 }
 

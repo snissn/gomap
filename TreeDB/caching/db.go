@@ -42393,12 +42393,6 @@ func (b *Batch) GetByteSize() (int, error) {
 	return b.size, nil
 }
 
-var singleSourceIteratorPool = sync.Pool{
-	New: func() any {
-		return &singleSourceIterator{}
-	},
-}
-
 // singleSourceIterator wraps a single UnsafeIterator to satisfy merging.Iterator,
 // skipping tombstones.
 type singleSourceIterator struct {
@@ -42407,18 +42401,15 @@ type singleSourceIterator struct {
 	start   []byte
 	end     []byte
 	reverse bool
-	pooled  bool
 	closed  bool
 }
 
 func newSingleSourceIterator(iter iterator.UnsafeIterator, start, end []byte, reverse bool) merging.Iterator {
-	it := singleSourceIteratorPool.Get().(*singleSourceIterator)
-	*it = singleSourceIterator{
+	it := &singleSourceIterator{
 		iter:    iter,
 		start:   start,
 		end:     end,
 		reverse: reverse,
-		pooled:  true,
 	}
 	// Iterator is already sought to start by the caller
 	it.advance()
@@ -42496,15 +42487,12 @@ func (it *singleSourceIterator) Close() error {
 		return nil
 	}
 	it.closed = true
-	wasPooled := it.pooled
 	var err error
 	if it.iter != nil {
 		err = it.iter.Close()
+		it.iter = nil
 	}
-	*it = singleSourceIterator{closed: true}
-	if wasPooled {
-		singleSourceIteratorPool.Put(it)
-	}
+	it.valid = false
 	return err
 }
 func (it *singleSourceIterator) Error() error             { return it.iter.Error() }

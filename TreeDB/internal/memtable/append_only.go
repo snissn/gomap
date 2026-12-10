@@ -93,11 +93,6 @@ var appendOnlyValueArenaPoolAdmissionDropTotal atomic.Uint64
 var appendOnlyValueArenaPoolAdmissionDropBytesTotal atomic.Uint64
 var appendOnlyIteratorPool sync.Pool
 var appendOnlyIteratorPtrPool sync.Pool
-var appendOnlyIteratorStructPool = sync.Pool{
-	New: func() any {
-		return &appendOnlyIterator{}
-	},
-}
 var appendOnlySortItemPool sync.Pool
 
 type appendOnlySortItem struct {
@@ -2917,21 +2912,16 @@ func (m *AppendOnly) buildMutableSortedIteratorEntriesLocked() []appendOnlyEntry
 	return entries
 }
 
-func acquireAppendOnlyIterator() *appendOnlyIterator {
-	it := appendOnlyIteratorStructPool.Get().(*appendOnlyIterator)
-	*it = appendOnlyIterator{pooled: true}
-	return it
-}
-
 func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 	m.mu.RLock()
 	if m.ordered {
 		entries := m.entries[:m.count]
-		it := acquireAppendOnlyIterator()
-		it.entries = entries
-		it.start = start
-		it.end = end
-		it.mu = &m.mu
+		it := &appendOnlyIterator{
+			entries: entries,
+			start:   start,
+			end:     end,
+			mu:      &m.mu,
+		}
 		if start != nil {
 			it.Seek(start)
 		} else {
@@ -2949,12 +2939,13 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 		snapshotPtrs := m.buildSortedLatestSnapshotLocked()
 		m.acquireIteratorLeaseLocked()
 		m.mu.Unlock()
-		it := acquireAppendOnlyIterator()
-		it.entryPtrs = snapshotPtrs
-		it.start = start
-		it.end = end
-		it.leaseOwner = m
-		it.leaseHeld = true
+		it := &appendOnlyIterator{
+			entryPtrs:  snapshotPtrs,
+			start:      start,
+			end:        end,
+			leaseOwner: m,
+			leaseHeld:  true,
+		}
 		if start != nil {
 			it.Seek(start)
 		} else {
@@ -2965,11 +2956,12 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 	entries := m.buildMutableSortedIteratorEntriesLocked()
 	m.mu.Unlock()
 
-	it := acquireAppendOnlyIterator()
-	it.entries = entries
-	it.start = start
-	it.end = end
-	it.pooledEntries = true
+	it := &appendOnlyIterator{
+		entries:       entries,
+		start:         start,
+		end:           end,
+		pooledEntries: true,
+	}
 	if start != nil {
 		it.Seek(start)
 	} else {
@@ -2982,12 +2974,13 @@ func (m *AppendOnly) NewReverseIterator(start, end []byte) iterator.UnsafeIterat
 	m.mu.RLock()
 	if m.ordered {
 		entries := m.entries[:m.count]
-		it := acquireAppendOnlyIterator()
-		it.entries = entries
-		it.start = start
-		it.end = end
-		it.mu = &m.mu
-		it.reverse = true
+		it := &appendOnlyIterator{
+			entries: entries,
+			start:   start,
+			end:     end,
+			mu:      &m.mu,
+			reverse: true,
+		}
 		it.seekToReverseEnd(end)
 		return it
 	}
@@ -3001,25 +2994,27 @@ func (m *AppendOnly) NewReverseIterator(start, end []byte) iterator.UnsafeIterat
 		snapshotPtrs := m.buildSortedLatestSnapshotLocked()
 		m.acquireIteratorLeaseLocked()
 		m.mu.Unlock()
-		it := acquireAppendOnlyIterator()
-		it.entryPtrs = snapshotPtrs
-		it.start = start
-		it.end = end
-		it.leaseOwner = m
-		it.leaseHeld = true
-		it.reverse = true
+		it := &appendOnlyIterator{
+			entryPtrs:  snapshotPtrs,
+			start:      start,
+			end:        end,
+			leaseOwner: m,
+			leaseHeld:  true,
+			reverse:    true,
+		}
 		it.seekToReverseEnd(end)
 		return it
 	}
 	entries := m.buildMutableSortedIteratorEntriesLocked()
 	m.mu.Unlock()
 
-	it := acquireAppendOnlyIterator()
-	it.entries = entries
-	it.start = start
-	it.end = end
-	it.pooledEntries = true
-	it.reverse = true
+	it := &appendOnlyIterator{
+		entries:       entries,
+		start:         start,
+		end:           end,
+		pooledEntries: true,
+		reverse:       true,
+	}
 	it.seekToReverseEnd(end)
 	return it
 }
@@ -3038,7 +3033,6 @@ type appendOnlyIterator struct {
 	leaseOwner      *AppendOnly
 	leaseHeld       bool
 	reverse         bool
-	pooled          bool
 	closed          bool
 }
 
@@ -3235,7 +3229,7 @@ func (it *appendOnlyIterator) Close() error {
 	if it == nil || it.closed {
 		return nil
 	}
-	wasPooled := it.pooled
+	it.closed = true
 	if it.mu != nil {
 		it.mu.RUnlock()
 		it.mu = nil
@@ -3252,10 +3246,11 @@ func (it *appendOnlyIterator) Close() error {
 		it.leaseOwner.releaseIteratorLease()
 		it.leaseHeld = false
 	}
-	*it = appendOnlyIterator{closed: true}
-	if wasPooled {
-		appendOnlyIteratorStructPool.Put(it)
-	}
+	it.leaseOwner = nil
+	it.entries = nil
+	it.entryPtrs = nil
+	it.cur = nil
+	it.curKey = nil
 	return nil
 }
 

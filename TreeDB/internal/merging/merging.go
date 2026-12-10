@@ -12,10 +12,35 @@ import (
 
 const mergingIteratorMaxPooledHeapCap = 64
 
-var mergingIteratorPool = sync.Pool{
+var mergingHeapPool = sync.Pool{
 	New: func() any {
-		return &MergingIterator{}
+		h := make(iteratorHeap, 0, 8)
+		return &h
 	},
+}
+
+func getMergingHeap(minCap int) (*iteratorHeap, iteratorHeap) {
+	box := mergingHeapPool.Get().(*iteratorHeap)
+	h := (*box)[:0]
+	if cap(h) < minCap {
+		h = make(iteratorHeap, 0, minCap)
+		*box = h
+	}
+	return box, h
+}
+
+func putMergingHeap(box *iteratorHeap, h iteratorHeap) {
+	if box == nil {
+		return
+	}
+	if cap(h) == 0 || cap(h) > mergingIteratorMaxPooledHeapCap {
+		*box = nil
+		return
+	}
+	full := h[:cap(h)]
+	clear(full)
+	*box = full[:0]
+	mergingHeapPool.Put(box)
 }
 
 // Iterator represents a generic iterator that yields key-value pairs.
@@ -189,11 +214,11 @@ func (h *iteratorHeap) down(i0, n int) bool {
 type MergingIterator struct {
 	sources        []IteratorSource
 	h              iteratorHeap
+	hBox           *iteratorHeap
 	cur            heapItem
 	hasCur         bool
 	valid          bool
 	forwardAligned bool
-	pooled         bool
 	closed         bool
 	err            error
 	start          []byte
@@ -236,18 +261,14 @@ func NewMergingIterator(sources []IteratorSource, start, end []byte) Iterator {
 	// Optimization for the common two-source case
 	if len(sources) == 2 {
 		// Assume sources[0] has higher priority (lower number)
-		return newPooledTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
+		return NewTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
 	}
 
-	mi := mergingIteratorPool.Get().(*MergingIterator)
-	h := mi.h[:0]
-	if cap(h) < len(sources) {
-		h = make(iteratorHeap, 0, len(sources))
-	}
-	*mi = MergingIterator{
+	hBox, h := getMergingHeap(len(sources))
+	mi := &MergingIterator{
 		sources: sources,
 		h:       h,
-		pooled:  true,
+		hBox:    hBox,
 		start:   start,
 		end:     end,
 	}
@@ -530,7 +551,6 @@ func (mi *MergingIterator) Close() error {
 		return nil
 	}
 	mi.closed = true
-	wasPooled := mi.pooled
 	var firstErr error
 	for _, src := range mi.sources {
 		if src.Iter != nil {
@@ -539,19 +559,19 @@ func (mi *MergingIterator) Close() error {
 			}
 		}
 	}
-	var h iteratorHeap
-	if wasPooled && cap(mi.h) > 0 && cap(mi.h) <= mergingIteratorMaxPooledHeapCap {
-		full := mi.h[:cap(mi.h)]
-		clear(full)
-		h = full[:0]
+	if mi.hBox != nil {
+		hBox := mi.hBox
+		h := mi.h
+		mi.hBox = nil
+		mi.h = nil
+		putMergingHeap(hBox, h)
+	} else {
+		mi.h = nil
 	}
-	*mi = MergingIterator{
-		h:      h,
-		closed: true,
-	}
-	if wasPooled {
-		mergingIteratorPool.Put(mi)
-	}
+	mi.sources = nil
+	mi.cur = heapItem{}
+	mi.hasCur = false
+	mi.valid = false
 	return firstErr
 }
 

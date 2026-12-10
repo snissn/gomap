@@ -2,17 +2,10 @@ package merging
 
 import (
 	"bytes"
-	"sync"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/page"
 )
-
-var twoWayMergerPool = sync.Pool{
-	New: func() any {
-		return &TwoWayMerger{}
-	},
-}
 
 // TwoWayMerger implements MergingIterator for two sources (Memtable and Disk).
 // It avoids heap overhead for the common case.
@@ -26,7 +19,6 @@ type TwoWayMerger struct {
 
 	valid          bool
 	forwardAligned bool
-	pooled         bool
 	closed         bool
 	err            error
 	start          []byte
@@ -41,19 +33,6 @@ func NewTwoWayMerger(src1, src2 iterator.UnsafeIterator, start, end []byte) *Two
 		end:   end,
 	}
 	m.advance() // Position at first element
-	return m
-}
-
-func newPooledTwoWayMerger(src1, src2 iterator.UnsafeIterator, start, end []byte) *TwoWayMerger {
-	m := twoWayMergerPool.Get().(*TwoWayMerger)
-	*m = TwoWayMerger{
-		src1:   src1,
-		src2:   src2,
-		pooled: true,
-		start:  start,
-		end:    end,
-	}
-	m.advance()
 	return m
 }
 
@@ -271,22 +250,21 @@ func (m *TwoWayMerger) Close() error {
 		return nil
 	}
 	m.closed = true
-	wasPooled := m.pooled
 	var firstErr error
 	if m.src1 != nil {
 		if err := m.src1.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		m.src1 = nil
 	}
 	if m.src2 != nil {
 		if err := m.src2.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		m.src2 = nil
 	}
-	*m = TwoWayMerger{closed: true}
-	if wasPooled {
-		twoWayMergerPool.Put(m)
-	}
+	m.cur = nil
+	m.valid = false
 	return firstErr
 }
 

@@ -9,16 +9,35 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-var reverseMergingIteratorPool = sync.Pool{
+var reverseMergingHeapPool = sync.Pool{
 	New: func() any {
-		return &ReverseMergingIterator{}
+		h := make(reverseIteratorHeap, 0, 8)
+		return &h
 	},
 }
 
-var reverseTwoWayMergerPool = sync.Pool{
-	New: func() any {
-		return &ReverseTwoWayMerger{}
-	},
+func getReverseMergingHeap(minCap int) (*reverseIteratorHeap, reverseIteratorHeap) {
+	box := reverseMergingHeapPool.Get().(*reverseIteratorHeap)
+	h := (*box)[:0]
+	if cap(h) < minCap {
+		h = make(reverseIteratorHeap, 0, minCap)
+		*box = h
+	}
+	return box, h
+}
+
+func putReverseMergingHeap(box *reverseIteratorHeap, h reverseIteratorHeap) {
+	if box == nil {
+		return
+	}
+	if cap(h) == 0 || cap(h) > mergingIteratorMaxPooledHeapCap {
+		*box = nil
+		return
+	}
+	full := h[:cap(h)]
+	clear(full)
+	*box = full[:0]
+	reverseMergingHeapPool.Put(box)
 }
 
 type reverseHeapItem struct {
@@ -103,10 +122,10 @@ func (h *reverseIteratorHeap) down(i0, n int) bool {
 type ReverseMergingIterator struct {
 	sources []IteratorSource
 	h       reverseIteratorHeap
+	hBox    *reverseIteratorHeap
 	cur     reverseHeapItem
 	hasCur  bool
 	valid   bool
-	pooled  bool
 	closed  bool
 	err     error
 	start   []byte
@@ -134,18 +153,14 @@ func NewReverseMergingIteratorWithFixedHeap(sources []IteratorSource, start, end
 func NewReverseMergingIterator(sources []IteratorSource, start, end []byte) Iterator {
 	if len(sources) == 2 {
 		// Assume sources[0] has higher priority (lower number).
-		return newPooledReverseTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
+		return NewReverseTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
 	}
 
-	mi := reverseMergingIteratorPool.Get().(*ReverseMergingIterator)
-	h := mi.h[:0]
-	if cap(h) < len(sources) {
-		h = make(reverseIteratorHeap, 0, len(sources))
-	}
-	*mi = ReverseMergingIterator{
+	hBox, h := getReverseMergingHeap(len(sources))
+	mi := &ReverseMergingIterator{
 		sources: sources,
 		h:       h,
-		pooled:  true,
+		hBox:    hBox,
 		start:   start,
 		end:     end,
 	}
@@ -359,7 +374,6 @@ func (mi *ReverseMergingIterator) Close() error {
 		return nil
 	}
 	mi.closed = true
-	wasPooled := mi.pooled
 	var firstErr error
 	for _, src := range mi.sources {
 		if src.Iter != nil {
@@ -368,19 +382,19 @@ func (mi *ReverseMergingIterator) Close() error {
 			}
 		}
 	}
-	var h reverseIteratorHeap
-	if wasPooled && cap(mi.h) > 0 && cap(mi.h) <= mergingIteratorMaxPooledHeapCap {
-		full := mi.h[:cap(mi.h)]
-		clear(full)
-		h = full[:0]
+	if mi.hBox != nil {
+		hBox := mi.hBox
+		h := mi.h
+		mi.hBox = nil
+		mi.h = nil
+		putReverseMergingHeap(hBox, h)
+	} else {
+		mi.h = nil
 	}
-	*mi = ReverseMergingIterator{
-		h:      h,
-		closed: true,
-	}
-	if wasPooled {
-		reverseMergingIteratorPool.Put(mi)
-	}
+	mi.sources = nil
+	mi.cur = reverseHeapItem{}
+	mi.hasCur = false
+	mi.valid = false
 	return firstErr
 }
 
@@ -392,7 +406,6 @@ type ReverseTwoWayMerger struct {
 	src2   iterator.UnsafeIterator
 	cur    iterator.UnsafeIterator
 	valid  bool
-	pooled bool
 	closed bool
 	err    error
 	start  []byte
@@ -405,19 +418,6 @@ func NewReverseTwoWayMerger(src1, src2 iterator.UnsafeIterator, start, end []byt
 		src2:  src2,
 		start: start,
 		end:   end,
-	}
-	m.advance()
-	return m
-}
-
-func newPooledReverseTwoWayMerger(src1, src2 iterator.UnsafeIterator, start, end []byte) *ReverseTwoWayMerger {
-	m := reverseTwoWayMergerPool.Get().(*ReverseTwoWayMerger)
-	*m = ReverseTwoWayMerger{
-		src1:   src1,
-		src2:   src2,
-		pooled: true,
-		start:  start,
-		end:    end,
 	}
 	m.advance()
 	return m
@@ -594,22 +594,21 @@ func (m *ReverseTwoWayMerger) Close() error {
 		return nil
 	}
 	m.closed = true
-	wasPooled := m.pooled
 	var firstErr error
 	if m.src1 != nil {
 		if err := m.src1.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		m.src1 = nil
 	}
 	if m.src2 != nil {
 		if err := m.src2.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		m.src2 = nil
 	}
-	*m = ReverseTwoWayMerger{closed: true}
-	if wasPooled {
-		reverseTwoWayMergerPool.Put(m)
-	}
+	m.cur = nil
+	m.valid = false
 	return firstErr
 }
 
