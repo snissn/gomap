@@ -17,10 +17,15 @@ import (
 	"github.com/snissn/gomap/TreeDB/tree"
 )
 
+const nativeOrderedRootMaxLeafLanes = 4
+
+func nativeOrderedRootLeafLaneLimit() int {
+	return min(max(1, runtime.GOMAXPROCS(0)), nativeOrderedRootMaxLeafLanes)
+}
+
 type nativeLeafLaneSlotPool struct {
-	mu   sync.Mutex
-	used []bool
-	rr   uint64
+	mu    sync.Mutex
+	inUse []int
 }
 
 var nativeOrderedRootLeafLaneSlots nativeLeafLaneSlotPool
@@ -31,20 +36,26 @@ func (p *nativeLeafLaneSlotPool) acquire(maxSlots int) (laneIdx int, tracked boo
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.used) < maxSlots {
-		grown := make([]bool, maxSlots)
-		copy(grown, p.used)
-		p.used = grown
+	if len(p.inUse) < maxSlots {
+		grown := make([]int, maxSlots)
+		copy(grown, p.inUse)
+		p.inUse = grown
 	}
-	for i := 0; i < maxSlots; i++ {
-		if !p.used[i] {
-			p.used[i] = true
-			return i, true
+	bestIdx := 0
+	bestCount := p.inUse[0]
+	if bestCount > 0 {
+		for i := 1; i < maxSlots; i++ {
+			if p.inUse[i] < bestCount {
+				bestIdx = i
+				bestCount = p.inUse[i]
+				if bestCount == 0 {
+					break
+				}
+			}
 		}
 	}
-	slot := int(p.rr % uint64(maxSlots))
-	p.rr++
-	return slot, false
+	p.inUse[bestIdx]++
+	return bestIdx, true
 }
 
 func (p *nativeLeafLaneSlotPool) release(laneIdx int, tracked bool) {
@@ -52,8 +63,8 @@ func (p *nativeLeafLaneSlotPool) release(laneIdx int, tracked bool) {
 		return
 	}
 	p.mu.Lock()
-	if laneIdx < len(p.used) {
-		p.used[laneIdx] = false
+	if laneIdx < len(p.inUse) && p.inUse[laneIdx] > 0 {
+		p.inUse[laneIdx]--
 	}
 	p.mu.Unlock()
 }
@@ -217,7 +228,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRoot
 		}
 	}
 	if opts.outerLeavesInValueLog {
-		laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(max(1, runtime.GOMAXPROCS(0)))
+		laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(nativeOrderedRootLeafLaneLimit())
 		defer nativeOrderedRootLeafLaneSlots.release(laneIdx, tracked)
 		opts.leafPageLog = selectNativeOrderedRootLeafPageLog(db, opts.leafPageLog, laneIdx, true)
 	}
@@ -294,7 +305,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		// builds avoids 4 KiB memmoves and slab churn while keeping dependency
 		// cuts and leaf-generation record-length accounting intact.
 		if concurrent {
-			laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(max(1, runtime.GOMAXPROCS(0)))
+			laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(nativeOrderedRootLeafLaneLimit())
 			defer nativeOrderedRootLeafLaneSlots.release(laneIdx, tracked)
 			leafPageLog = selectNativeOrderedRootLeafPageLog(db, opts.leafPageLog, laneIdx, true)
 		} else if hintLog, ok := opts.leafPageLog.(*leafPageLogWithRecordLengthHints); ok && db.nativeSemanticActive.Load() {

@@ -602,3 +602,525 @@ func TestBuildNativeOrderedRootConcurrentErrorUnwinding7054(t *testing.T) {
 		t.Fatalf("verify subsequent build: %v", err)
 	}
 }
+
+type parallel7071LaneTrackingWrapper struct {
+	*leafPageLogLaneGroup
+	mu       sync.Mutex
+	lanesHit map[int]int
+}
+
+func (w *parallel7071LaneTrackingWrapper) LeafPageLogLane(workerIndex int) (LeafPageLog, bool) {
+	w.mu.Lock()
+	if w.lanesHit == nil {
+		w.lanesHit = make(map[int]int)
+	}
+	w.lanesHit[workerIndex]++
+	w.mu.Unlock()
+	return w.leafPageLogLaneGroup.LeafPageLogLane(workerIndex)
+}
+
+func (w *parallel7071LaneTrackingWrapper) resetAndSnapshotHits() map[int]int {
+	w.mu.Lock()
+	snap := w.lanesHit
+	w.lanesHit = make(map[int]int)
+	w.mu.Unlock()
+	return snap
+}
+
+func TestNativeOrderedRootLeafLaneLimitAndPool7071(t *testing.T) {
+	t.Run("limit-clamped-by-gomaxprocs", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		cases := []struct {
+			procs int
+			want  int
+		}{
+			{procs: 1, want: 1},
+			{procs: 2, want: 2},
+			{procs: 4, want: 4},
+			{procs: 8, want: nativeOrderedRootMaxLeafLanes},
+			{procs: 16, want: nativeOrderedRootMaxLeafLanes},
+		}
+		for _, tc := range cases {
+			runtime.GOMAXPROCS(tc.procs)
+			if got := nativeOrderedRootLeafLaneLimit(); got != tc.want {
+				t.Fatalf("GOMAXPROCS(%d): nativeOrderedRootLeafLaneLimit()=%d want %d", tc.procs, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("pool-concurrent-balanced-distribution", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(16)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		limit := nativeOrderedRootLeafLaneLimit()
+		if limit != nativeOrderedRootMaxLeafLanes {
+			t.Fatalf("limit=%d want %d", limit, nativeOrderedRootMaxLeafLanes)
+		}
+
+		const workers = 16
+		var pool nativeLeafLaneSlotPool
+		if idx, tracked := pool.acquire(1); idx != 0 || tracked {
+			t.Fatalf("acquire(1)=(%d,%v) want (0,false)", idx, tracked)
+		}
+		if idx, tracked := pool.acquire(0); idx != 0 || tracked {
+			t.Fatalf("acquire(0)=(%d,%v) want (0,false)", idx, tracked)
+		}
+
+		start := make(chan struct{})
+		acquired := make(chan struct{}, workers)
+		release := make(chan struct{})
+		chosen := make([]int, workers)
+		trackedFlags := make([]bool, workers)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				laneIdx, tracked := pool.acquire(nativeOrderedRootLeafLaneLimit())
+				chosen[id] = laneIdx
+				trackedFlags[id] = tracked
+				acquired <- struct{}{}
+				<-release
+				pool.release(laneIdx, tracked)
+			}(w)
+		}
+
+		close(start)
+		for i := 0; i < workers; i++ {
+			<-acquired
+		}
+
+		lanesHit := make(map[int]int)
+		for w := 0; w < workers; w++ {
+			if !trackedFlags[w] {
+				close(release)
+				wg.Wait()
+				t.Fatalf("worker %d tracked=false want true", w)
+			}
+			lane := chosen[w]
+			if lane < 0 || lane >= nativeOrderedRootMaxLeafLanes {
+				close(release)
+				wg.Wait()
+				t.Fatalf("worker %d acquired out-of-range lane %d (limit=%d)", w, lane, nativeOrderedRootMaxLeafLanes)
+			}
+			lanesHit[lane]++
+		}
+		if len(lanesHit) != nativeOrderedRootMaxLeafLanes {
+			close(release)
+			wg.Wait()
+			t.Fatalf("len(lanesHit)=%d want %d (hits=%v)", len(lanesHit), nativeOrderedRootMaxLeafLanes, lanesHit)
+		}
+		wantPerLane := workers / nativeOrderedRootMaxLeafLanes
+		for lane := 0; lane < nativeOrderedRootMaxLeafLanes; lane++ {
+			if lanesHit[lane] != wantPerLane {
+				close(release)
+				wg.Wait()
+				t.Fatalf("lane %d count=%d want %d (hits=%v)", lane, lanesHit[lane], wantPerLane, lanesHit)
+			}
+		}
+
+		close(release)
+		wg.Wait()
+
+		// Defensive releases must clamp cleanly at 0 without underflowing or panicking.
+		pool.release(0, true)
+		pool.release(-1, true)
+		pool.release(nativeOrderedRootMaxLeafLanes+5, true)
+		pool.release(0, false)
+
+		pool.mu.Lock()
+		for i, c := range pool.inUse {
+			if c != 0 {
+				pool.mu.Unlock()
+				t.Fatalf("pool.inUse[%d]=%d after all releases, want 0", i, c)
+			}
+		}
+		pool.mu.Unlock()
+	})
+
+	t.Run("pool-concurrent-churn-race", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(16)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		const (
+			workers = 16
+			iters   = 200
+		)
+		var pool nativeLeafLaneSlotPool
+		var mu sync.Mutex
+		lanesHit := make(map[int]int)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				localHits := make(map[int]int, nativeOrderedRootMaxLeafLanes)
+				for i := 0; i < iters; i++ {
+					laneIdx, tracked := pool.acquire(nativeOrderedRootLeafLaneLimit())
+					if !tracked || laneIdx < 0 || laneIdx >= nativeOrderedRootMaxLeafLanes {
+						t.Errorf("invalid acquire result (%d, %v)", laneIdx, tracked)
+					}
+					localHits[laneIdx]++
+					runtime.Gosched()
+					pool.release(laneIdx, tracked)
+				}
+				mu.Lock()
+				for lane, count := range localHits {
+					lanesHit[lane] += count
+				}
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+
+		if len(lanesHit) == 0 || len(lanesHit) > nativeOrderedRootMaxLeafLanes {
+			t.Fatalf("len(lanesHit)=%d want in [1,%d] (hits=%v)", len(lanesHit), nativeOrderedRootMaxLeafLanes, lanesHit)
+		}
+		total := 0
+		for lane, count := range lanesHit {
+			if lane < 0 || lane >= nativeOrderedRootMaxLeafLanes {
+				t.Fatalf("lane %d out of range [0,%d)", lane, nativeOrderedRootMaxLeafLanes)
+			}
+			total += count
+		}
+		if total != workers*iters {
+			t.Fatalf("total acquires=%d want %d", total, workers*iters)
+		}
+		pool.mu.Lock()
+		for i, c := range pool.inUse {
+			if c != 0 {
+				pool.mu.Unlock()
+				t.Fatalf("pool.inUse[%d]=%d after churn, want 0", i, c)
+			}
+		}
+		pool.mu.Unlock()
+	})
+}
+
+func TestBuildNativeOrderedRootLeafLaneCap7071(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(16)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	dir := t.TempDir()
+	openOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+	}
+	database, err := Open(openOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{Compression: ValueLogCompressionOff})
+	if err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	database.SetLeafPageLog(leafLog)
+
+	laneGroup, ok := database.leafPageLog.(*leafPageLogLaneGroup)
+	if !ok {
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("expected *leafPageLogLaneGroup, got %T", database.leafPageLog)
+	}
+	tracker := &parallel7071LaneTrackingWrapper{leafPageLogLaneGroup: laneGroup}
+	database.setLeafPageLogRaw(tracker)
+
+	const workers = 16
+	const rowsPerDomain = 64
+
+	// Phase 1: 16 concurrent BuildNativeOrderedRootColdScan workers overlapping
+	// while holding their acquired leaf-log lanes.
+	coldRoots := make([]uint64, workers)
+	group1, err := database.BeginRootPublicationBuildGroup()
+	if err != nil {
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if !group1.SupportsConcurrentNativeOrderedRootBuilds() {
+		_ = group1.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatal("expected concurrent native ordered root builds to be supported")
+	}
+
+	entered := make(chan struct{}, workers)
+	release := make(chan struct{})
+	coldErrs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(domainIdx int) {
+			defer wg.Done()
+			root, buildErr := group1.BuildNativeOrderedRootColdScan(OrderedRootColdScanPublishInput{
+				EntryCount:      rowsPerDomain,
+				ImmutableSlices: true,
+				Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
+					entered <- struct{}{}
+					<-release
+					for i := 0; i < rowsPerDomain; i++ {
+						k := []byte(fmt.Sprintf("p7071-d%02d-k%04d", domainIdx, i))
+						v := []byte(fmt.Sprintf("cold-%02d-%04d", domainIdx, i))
+						if err := emit(k, v, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i+1)); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			})
+			if buildErr != nil {
+				coldErrs[domainIdx] = buildErr
+				return
+			}
+			coldRoots[domainIdx] = root
+		}(w)
+	}
+	for i := 0; i < workers; i++ {
+		<-entered
+	}
+	close(release)
+	wg.Wait()
+
+	for w, buildErr := range coldErrs {
+		if buildErr != nil {
+			_ = group1.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatalf("cold scan worker %d: %v", w, buildErr)
+		}
+	}
+
+	coldHits := tracker.resetAndSnapshotHits()
+	if len(coldHits) != nativeOrderedRootMaxLeafLanes {
+		_ = group1.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("cold scan len(lanesHit)=%d want %d (hits=%v)", len(coldHits), nativeOrderedRootMaxLeafLanes, coldHits)
+	}
+	wantPerLane := workers / nativeOrderedRootMaxLeafLanes
+	for lane, count := range coldHits {
+		if lane < 0 || lane >= nativeOrderedRootMaxLeafLanes {
+			_ = group1.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatalf("cold scan selected out-of-range lane %d (hits=%v)", lane, coldHits)
+		}
+		if count != wantPerLane {
+			_ = group1.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatalf("cold scan lane %d count=%d want %d (hits=%v)", lane, count, wantPerLane, coldHits)
+		}
+	}
+	laneGroup.mu.RLock()
+	openedColdLanes := len(laneGroup.lanes)
+	laneGroup.mu.RUnlock()
+	if openedColdLanes > nativeOrderedRootMaxLeafLanes {
+		_ = group1.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("cold scan opened %d physical leaf lanes, want <= %d", openedColdLanes, nativeOrderedRootMaxLeafLanes)
+	}
+
+	sysDelta1 := batch.New(nil, 64)
+	for d, r := range coldRoots {
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], r)
+		if err := sysDelta1.Set([]byte(fmt.Sprintf("collections/roots/parallel7071/d%02d", d)), raw[:]); err != nil {
+			_ = sysDelta1.Close()
+			_ = group1.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := group1.BuildNativeSystemDelta(sysDelta1); err != nil {
+		_ = sysDelta1.Close()
+		_ = group1.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("system delta cold: %v", err)
+	}
+	_ = sysDelta1.Close()
+	finalBatch1 := database.NewPhysicalBatch().(*Batch)
+	if err := finalBatch1.SetRootPublicationBuildGroup(group1, true); err != nil {
+		_ = finalBatch1.Close()
+		_ = group1.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if err := finalBatch1.WriteSync(); err != nil {
+		_ = finalBatch1.Close()
+		_ = group1.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("publish cold group: %v", err)
+	}
+	_ = finalBatch1.Close()
+	if err := group1.Close(); err != nil {
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("close cold group: %v", err)
+	}
+
+	// Phase 2: 16 concurrent BuildNativeOrderedRoot warm-delta builds.
+	warmRoots := make([]uint64, workers)
+	group2, err := database.BeginRootPublicationBuildGroup()
+	if err != nil {
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	startWarm := make(chan struct{})
+	warmErrs := make([]error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(domainIdx int) {
+			defer wg.Done()
+			b := batch.NewRetainingLargeEntries(nil, int(^uint(0)>>1))
+			defer b.Close()
+			for i := 0; i < 16; i++ {
+				k := []byte(fmt.Sprintf("p7071-d%02d-k%04d", domainIdx, i))
+				v := []byte(fmt.Sprintf("warm-%02d-%04d", domainIdx, i))
+				if err := b.Set(k, v); err != nil {
+					warmErrs[domainIdx] = err
+					return
+				}
+			}
+			<-startWarm
+			root, buildErr := group2.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+				BaseRoot: coldRoots[domainIdx],
+				Delta:    b,
+			})
+			if buildErr != nil {
+				warmErrs[domainIdx] = buildErr
+				return
+			}
+			warmRoots[domainIdx] = root
+		}(w)
+	}
+	close(startWarm)
+	wg.Wait()
+
+	for w, buildErr := range warmErrs {
+		if buildErr != nil {
+			_ = group2.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatalf("warm delta worker %d: %v", w, buildErr)
+		}
+	}
+
+	warmHits := tracker.resetAndSnapshotHits()
+	if len(warmHits) == 0 || len(warmHits) > nativeOrderedRootMaxLeafLanes {
+		_ = group2.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("warm delta len(lanesHit)=%d want in [1,%d] (hits=%v)", len(warmHits), nativeOrderedRootMaxLeafLanes, warmHits)
+	}
+	warmTotal := 0
+	for lane, count := range warmHits {
+		if lane < 0 || lane >= nativeOrderedRootMaxLeafLanes {
+			_ = group2.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatalf("warm delta selected out-of-range lane %d (hits=%v)", lane, warmHits)
+		}
+		warmTotal += count
+	}
+	if warmTotal != workers {
+		_ = group2.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("warm delta total lane hits=%d want %d (hits=%v)", warmTotal, workers, warmHits)
+	}
+	laneGroup.mu.RLock()
+	openedWarmLanes := len(laneGroup.lanes)
+	laneGroup.mu.RUnlock()
+	if openedWarmLanes > nativeOrderedRootMaxLeafLanes {
+		_ = group2.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("warm delta opened %d physical leaf lanes, want <= %d", openedWarmLanes, nativeOrderedRootMaxLeafLanes)
+	}
+
+	sysDelta2 := batch.New(nil, 64)
+	for d, r := range warmRoots {
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], r)
+		if err := sysDelta2.Set([]byte(fmt.Sprintf("collections/roots/parallel7071/d%02d", d)), raw[:]); err != nil {
+			_ = sysDelta2.Close()
+			_ = group2.Close()
+			_ = leafLog.Close()
+			_ = database.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := group2.BuildNativeSystemDelta(sysDelta2); err != nil {
+		_ = sysDelta2.Close()
+		_ = group2.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("system delta warm: %v", err)
+	}
+	_ = sysDelta2.Close()
+	finalBatch2 := database.NewPhysicalBatch().(*Batch)
+	if err := finalBatch2.SetRootPublicationBuildGroup(group2, true); err != nil {
+		_ = finalBatch2.Close()
+		_ = group2.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if err := finalBatch2.WriteSync(); err != nil {
+		_ = finalBatch2.Close()
+		_ = group2.Close()
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("publish warm group: %v", err)
+	}
+	_ = finalBatch2.Close()
+	if err := group2.Close(); err != nil {
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("close warm group: %v", err)
+	}
+
+	if err := leafLog.Close(); err != nil {
+		_ = database.Close()
+		t.Fatalf("close leafLog: %v", err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	reopened, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	snap := reopened.AcquireSnapshot()
+	defer snap.Close()
+	idx := reopened.idx.Load()
+	for d := 0; d < workers; d++ {
+		tr := tree.New(idx.pager, newValueReader(reopened.valueLogManager), warmRoots[d])
+		gotVal, err := tr.Get([]byte(fmt.Sprintf("p7071-d%02d-k%04d", d, 0)))
+		wantVal := []byte(fmt.Sprintf("warm-%02d-%04d", d, 0))
+		if err != nil || !bytes.Equal(gotVal, wantVal) {
+			t.Fatalf("reopened domain %d warm key got=%q err=%v want=%q", d, gotVal, err, wantVal)
+		}
+		gotCold, err := tr.Get([]byte(fmt.Sprintf("p7071-d%02d-k%04d", d, rowsPerDomain-1)))
+		wantCold := []byte(fmt.Sprintf("cold-%02d-%04d", d, rowsPerDomain-1))
+		if err != nil || !bytes.Equal(gotCold, wantCold) {
+			t.Fatalf("reopened domain %d cold key got=%q err=%v want=%q", d, gotCold, err, wantCold)
+		}
+	}
+}
