@@ -20562,11 +20562,19 @@ const (
 	// cowGenerationDurableBurstQuietWindow paces opportunistic durable COW
 	// generation drains during active Command WAL write bursts while all COW
 	// budgets retain >50% headroom, avoiding ext4 fsync/fdatasync contention.
-	cowGenerationDurableBurstQuietWindow = 250 * time.Millisecond
-	cowGenerationDurableBurstMinDelay    = 10 * time.Millisecond
+	// Only large-generation/standalone-sized budgets (>=128 MiB generation and
+	// >=1 GiB total) defer; tight-generation configs retain prompt progress.
+	cowGenerationDurableBurstQuietWindow        = 250 * time.Millisecond
+	cowGenerationDurableBurstMinDelay           = 10 * time.Millisecond
+	cowGenerationDurableBurstMinGenerationBytes = 128 << 20
+	cowGenerationDurableBurstMinTotalBytes      = 1 << 30
 )
 
 func cowGenerationDurableBurstPressureAllowsDeferral(observed cowNativePressureState, limits memtable.COWLimits, maintenanceReserved uint64) bool {
+	if limits.MaxGenerationBytes < cowGenerationDurableBurstMinGenerationBytes ||
+		limits.MaxTotalBytes < cowGenerationDurableBurstMinTotalBytes {
+		return false
+	}
 	if observed.softBytesPressure(limits) {
 		return false
 	}

@@ -16,9 +16,9 @@ import (
 func cowGenBurstDeferTestLimits() memtable.COWLimits {
 	limits := memtable.DefaultCOWLimits()
 	limits.MaxInFlightBytes = 8 << 20
-	limits.MaxTotalBytes = 32 << 20
-	limits.MaxRetiredBytes = 32 << 20
-	limits.MaxGenerationBytes = 4 << 20
+	limits.MaxTotalBytes = 1 << 30
+	limits.MaxRetiredBytes = 1 << 30
+	limits.MaxGenerationBytes = 128 << 20
 	limits.MaxSources = 32
 	limits.MaxGenerations = 64
 	return limits
@@ -125,6 +125,18 @@ func TestCOWGenerationBurstDefer_PressureThresholds(t *testing.T) {
 			name: "zero_sources_limit_nonreservation_pressure",
 			mutate: func(_ *cowNativePressureState, l *memtable.COWLimits, _ *uint64) {
 				l.MaxSources = 0
+			},
+		},
+		{
+			name: "small_generation_limit_below_min",
+			mutate: func(_ *cowNativePressureState, l *memtable.COWLimits, _ *uint64) {
+				l.MaxGenerationBytes = 64 << 20
+			},
+		},
+		{
+			name: "small_total_limit_below_min",
+			mutate: func(_ *cowNativePressureState, l *memtable.COWLimits, _ *uint64) {
+				l.MaxTotalBytes = 512 << 20
 			},
 		},
 	}
