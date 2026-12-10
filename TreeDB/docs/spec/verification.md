@@ -5541,6 +5541,7 @@ power-loss guarantees for OPFS.
 - `TreeDB/collections/column_split_tca_test.go`
   (`TestColumnSplit_AllSixTypesRoundTripAndBounds`,
   `TestColumnSplit_EmptySplitRoundTrip`,
+  `TestColumnSplit_RepeatedFinishPreservesDictIDs`,
   `TestColumnSplit_Int64ExtremeValuesAndBucketBaseSafety`,
   `TestColumnSplit_RLEGroupByParityWithTextV3`,
   `TestColumnSplit_ZoneMapTighteningAndMonotonicSlices`,
@@ -5550,7 +5551,8 @@ power-loss guarantees for OPFS.
   `BenchmarkColumnSplitAutoCodec`):
   verifies round-trip parity across all 6 typed-column encodings (`Int64`,
   `Uint8`, `DictString` 1/2/4-byte IDs, `String`, `Bytes`, `StringMap`) routed
-  through shared `AutoCodec`, `BaseBucket` overflow/negative-timestamp safety
+  through shared `AutoCodec`, idempotent repeated `Finish`/`WriteTo` dictionary
+  serialization, `BaseBucket` overflow/negative-timestamp safety
   for bucketized `Int64` RLE runs, zero-`ReadAt` `TextV3Reader.GroupByCountRLE`
   / `GroupByCountRLEPair` parity, zero-`ReadAt` zone-map tightening and
   monotonic slice construction, 2-of-16 lazy column projection byte-counting
@@ -5562,12 +5564,16 @@ power-loss guarantees for OPFS.
   (`TestParquetSplitBuilder_EndToEndOTel16Col`,
   `TestParquetSplitBuilder_AutoInferredSchemaAndTimePruning`,
   `TestParquetSplitBuilder_ValidationErrors`,
-  `TestParquetSplitBuilder_Int96RepresentabilityAndBounds`, and
-  `BenchmarkBuildSplitSetFromParquet`):
+  `TestParquetSplitBuilder_Int96RepresentabilityAndBounds`,
+  `TestParquetSplitBuilder_UnsignedIntBounds`,
+  `TestParquetSplitBuilder_StreamingWithinSplitClusteredSortColdBlockRowsAndCustomMeta`,
+  and `BenchmarkBuildSplitSetFromParquet`):
   verifies end-to-end parallel Parquet ingestion with `SkipPageIndex` /
-  `SkipBloomFilters`, multi-key split sorting, hot `cols.tcs` + cold
-  `extra.tcs` + `text_v3.tca` generation, SHA-256 asset upload and atomic
-  `splitset.json` publication, `OpenSplitSet` (`DisableDataCache=true`) with
-  `PruneSplits`, `TextV3` phrase/infix/RLE group-by queries, cold row
-  materialization, auto-inferred schemas, and `INT96` nanosecond range
-  representability checks.
+  `SkipBloomFilters`, multi-key global `SortKeys` and bounded-RAM streaming
+  per-split `WithinSplitSortKeys` (`BucketDiv` clustering), hot `cols.tcs` +
+  cold `extra.tcs` (`ColdBlockRows`) + `text_v3.tca` generation, `CustomMeta`
+  propagation, SHA-256 asset upload and atomic `splitset.json` publication,
+  `OpenSplitSet` (`DisableDataCache=true`) with `PruneSplits`, `TextV3`
+  phrase/infix/RLE group-by queries, cold row materialization, auto-inferred
+  schemas, unsigned integer overflow checks (`UINT64` > `MaxInt64`), and `INT96`
+  nanosecond range representability checks.

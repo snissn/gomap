@@ -276,6 +276,58 @@ func TestColumnSplit_EmptySplitRoundTrip(t *testing.T) {
 	}
 }
 
+type failingWriter struct{}
+
+func (failingWriter) Write(p []byte) (int, error) {
+	return 0, errors.New("simulated output write error")
+}
+
+func TestColumnSplit_RepeatedFinishPreservesDictIDs(t *testing.T) {
+	w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema: []ColumnSplitColumnSpec{
+			{Name: "svc", Type: ColumnSplitDictString, BuildRLE: true, BuildPartitionRanges: true},
+		},
+		BlockRows: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter: %v", err)
+	}
+	want := []string{"z", "a", "m", "a", "z"}
+	if err := w.AppendDictString(0, want); err != nil {
+		t.Fatalf("AppendDictString: %v", err)
+	}
+
+	// Simulate an aborted write attempt first.
+	if _, err := w.Finish(failingWriter{}); err == nil {
+		t.Fatalf("expected error from failingWriter")
+	}
+
+	var firstBuf, secondBuf bytes.Buffer
+	if _, err := w.Finish(&firstBuf); err != nil {
+		t.Fatalf("first Finish: %v", err)
+	}
+	if _, err := w.Finish(&secondBuf); err != nil {
+		t.Fatalf("second Finish: %v", err)
+	}
+	if !bytes.Equal(firstBuf.Bytes(), secondBuf.Bytes()) {
+		t.Fatalf("repeated Finish produced non-identical bytes (%d vs %d)", firstBuf.Len(), secondBuf.Len())
+	}
+
+	for attempt, data := range [][]byte{firstBuf.Bytes(), secondBuf.Bytes()} {
+		r, err := OpenColumnSplitReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatalf("attempt %d OpenColumnSplitReader: %v", attempt, err)
+		}
+		sess := r.NewSession()
+		for i, wv := range want {
+			got, err := sess.String("svc", uint32(i))
+			if err != nil || got != wv {
+				t.Fatalf("attempt %d row %d got=%q err=%v want=%q", attempt, i, got, err, wv)
+			}
+		}
+	}
+}
+
 func TestColumnSplit_Int64ExtremeValuesAndBucketBaseSafety(t *testing.T) {
 	// Test negative timestamps and near-MaxInt64 timestamps with BucketDiv so
 	// BaseBucket prevents uint32 overflow and negative truncation.

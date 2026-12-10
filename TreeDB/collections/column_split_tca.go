@@ -907,9 +907,9 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 				remap[e.oldID] = uint32(newID)
 			}
 
-			remappedIDs := cb.dictIDs
-			for j := range remappedIDs {
-				remappedIDs[j] = remap[remappedIDs[j]]
+			remappedIDs := make([]uint32, len(cb.dictIDs))
+			for j, oldID := range cb.dictIDs {
+				remappedIDs[j] = remap[oldID]
 			}
 
 			var idWidth uint8 = 1

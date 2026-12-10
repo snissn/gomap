@@ -6591,11 +6591,17 @@ fail-closed via `DecodeAutoBlock` (enforcing `DefaultAutoCodecMaxDecodeBytes`):
 `TreeDB/objstore/parquet_split_builder.go` ingests `.parquet` glob patterns in
 parallel (projecting only requested columns, inferring the `ColumnSplit` schema
 automatically when `ParquetSplitBuildOptions.Schema` is omitted), applies
-multi-key `SortKeys` ordering, partitions rows into immutable splits, emits
-content-addressed SHA-256 assets (`cols.tcs`, optional cold `extra.tcs` for
-`ColdColumns`, and optional `text_v3.tca` for `TextIndexColumn` in identical
-sorted docID order) to any `objstore.Backend`, populates `SplitDescriptor`
-pruning metadata (`MinTimestamp`, `MaxTimestamp`, `Services`), and atomically
-publishes `<prefix>/splitset.json` via `PublishSplitSetManifest`.
+optional global `SortKeys` and/or per-split `WithinSplitSortKeys` (supporting
+`BucketDiv` int64 floor-bucket clustering such as 1-minute buckets), partitions
+rows into immutable splits, emits content-addressed SHA-256 assets (`cols.tcs`,
+optional cold `extra.tcs` for `ColdColumns` with optional `ColdBlockRows`, and
+optional `text_v3.tca` for `TextIndexColumn` in identical sorted docID order) to
+any `objstore.Backend`, populates `SplitDescriptor` pruning metadata
+(`MinTimestamp`, `MaxTimestamp`, `Services`, and optional `CustomMeta`), and
+atomically publishes `<prefix>/splitset.json` via `PublishSplitSetManifest`.
+When `SortKeys` is empty, `BuildSplitSetFromParquet` runs in bounded-RAM
+streaming mode—scanning lightweight row-group metadata up front, partitioning
+contiguous row slices across splits, and keeping at most `Concurrency` splits
+resident in memory at a time while applying `WithinSplitSortKeys` per split.
 
 

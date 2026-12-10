@@ -43,6 +43,10 @@ const (
 type ParquetSplitSortKey struct {
 	Column string
 	Desc   bool
+	// BucketDiv, when > 0 on a ColumnSplitInt64 column, compares floor-divided
+	// buckets floorDiv(v, BucketDiv) instead of raw int64 values (for example
+	// 60e9 for minute-bucket clustering).
+	BucketDiv int64
 }
 
 // ParquetSplitBuildOptions configures BuildSplitSetFromParquet.
@@ -61,13 +65,21 @@ type ParquetSplitBuildOptions struct {
 	// single split is emitted.
 	TargetRowsPerSplit int
 
-	// BlockRows configures the ColumnSplit block size in rows (default 4096).
+	// BlockRows configures the ColumnSplit block size in rows for cols.tcs
+	// (default 4096).
 	BlockRows int
+	// ColdBlockRows optionally overrides the ColumnSplit block size in rows for
+	// extra.tcs when ColdColumns is non-empty (defaults to BlockRows).
+	ColdBlockRows int
 
-	// SortKeys specifies the multi-key ordering applied across rows before
-	// slicing into splits (so each split is sorted by SortKeys and achieves
-	// tight timestamp/partition pruning bounds).
+	// SortKeys specifies the global multi-key ordering applied across all input
+	// rows before slicing into splits. When empty, input Parquet file/row-group
+	// order is preserved and splits are built in bounded-RAM streaming mode.
 	SortKeys []ParquetSplitSortKey
+	// WithinSplitSortKeys specifies a per-split multi-key ordering applied
+	// independently inside each split after partitioning (compatible with both
+	// global SortKeys and bounded-RAM streaming mode when SortKeys is empty).
+	WithinSplitSortKeys []ParquetSplitSortKey
 
 	// TimestampColumn names an int64/timestamp column whose per-split
 	// [MinTimestamp, MaxTimestamp] populates SplitDescriptor for split pruning.
@@ -93,7 +105,12 @@ type ParquetSplitBuildOptions struct {
 	// (default collections.AutoCodecBalanced).
 	AutoCodecProfile collections.AutoCodecProfile
 
-	// Concurrency bounds parallel Parquet ingest, split build, and upload work.
+	// CustomMeta optionally supplies extra key/value metadata merged into every
+	// emitted SplitDescriptor.CustomMeta (caller map is never mutated).
+	CustomMeta map[string]string
+
+	// Concurrency bounds parallel Parquet ingest, split build, and upload work
+	// (and in streaming mode bounds the number of splits resident in RAM).
 	// Defaults to runtime.GOMAXPROCS(0) when <= 0.
 	Concurrency int
 }
@@ -215,16 +232,13 @@ func BuildSplitSetFromParquetWithStats(
 	}
 
 	// Validate options against resolved schema.
-	sortSpecs := make([]resolvedSortKey, len(opts.SortKeys))
-	for i, sk := range opts.SortKeys {
-		idx, ok := colByName[sk.Column]
-		if !ok {
-			return nil, nil, fmt.Errorf("objstore: SortKey column %q not found in schema", sk.Column)
-		}
-		if schema[idx].Type == collections.ColumnSplitStringMap {
-			return nil, nil, fmt.Errorf("objstore: SortKey column %q cannot have type string_map", sk.Column)
-		}
-		sortSpecs[i] = resolvedSortKey{colIdx: idx, colType: schema[idx].Type, desc: sk.Desc}
+	sortSpecs, err := resolveParquetSortKeys("SortKey", opts.SortKeys, schema, colByName)
+	if err != nil {
+		return nil, nil, err
+	}
+	withinSortSpecs, err := resolveParquetSortKeys("WithinSplitSortKey", opts.WithinSplitSortKeys, schema, colByName)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	tsColIdx := -1
@@ -309,133 +323,234 @@ func BuildSplitSetFromParquetWithStats(
 		}
 	}
 
-	// Stream all Parquet files and row groups in parallel into typed columnar chunks.
-	table, err := readParquetFilesToColumnarTable(ctx, paths, schema, concurrency)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	stats := &ParquetSplitBuildStats{
 		InputFiles:        len(paths),
 		InputParquetBytes: totalParquetBytes,
-		TotalRows:         uint64(table.rowCount),
 	}
 
-	if table.rowCount == 0 {
-		published, err := PublishSplitSetManifest(ctx, backend, prefix, &SplitSetManifest{
-			SetID:  opts.SetID,
-			Splits: []SplitDescriptor{},
-		})
+	var (
+		descriptors []SplitDescriptor
+		splitStats  []ParquetSplitBuildStats
+		totalRows   int64
+	)
+
+	if len(sortSpecs) == 0 {
+		// Bounded-RAM streaming mode: scan lightweight row-group metadata only,
+		// partition into NumSplits contiguous ranges, and build/upload at most
+		// `concurrency` splits resident in RAM at any time.
+		rgMetas, scannedRows, err := scanParquetRowGroupMeta(ctx, paths, schema)
 		if err != nil {
 			return nil, nil, err
 		}
-		return published, stats, nil
-	}
-
-	// Build global permutation order using SortKeys.
-	order := make([]int, table.rowCount)
-	for i := range order {
-		order[i] = i
-	}
-	if len(sortSpecs) > 0 {
-		sort.Slice(order, func(i, j int) bool {
-			ri, rj := order[i], order[j]
-			for _, sk := range sortSpecs {
-				cmp := compareTableValues(table, sk.colIdx, sk.colType, ri, rj)
-				if cmp != 0 {
-					if sk.desc {
-						return cmp > 0
-					}
-					return cmp < 0
-				}
+		totalRows = scannedRows
+		stats.TotalRows = uint64(totalRows)
+		if totalRows == 0 {
+			published, err := PublishSplitSetManifest(ctx, backend, prefix, &SplitSetManifest{
+				SetID:  opts.SetID,
+				Splits: []SplitDescriptor{},
+			})
+			if err != nil {
+				return nil, nil, err
 			}
-			return ri < rj
-		})
-	}
-
-	numSplits := computeNumSplits(table.rowCount, opts.NumSplits, opts.TargetRowsPerSplit)
-	stats.NumSplits = numSplits
-
-	type splitTask struct {
-		splitIdx int
-		start    int
-		end      int
-	}
-	tasks := make([]splitTask, numSplits)
-	baseRows := table.rowCount / numSplits
-	remRows := table.rowCount % numSplits
-	cursor := 0
-	for s := 0; s < numSplits; s++ {
-		sz := baseRows
-		if s < remRows {
-			sz++
+			return published, stats, nil
 		}
-		tasks[s] = splitTask{splitIdx: s, start: cursor, end: cursor + sz}
-		cursor += sz
-	}
 
-	descriptors := make([]SplitDescriptor, numSplits)
-	splitStats := make([]ParquetSplitBuildStats, numSplits)
+		numSplits := computeNumSplits(totalRows, opts.NumSplits, opts.TargetRowsPerSplit)
+		stats.NumSplits = numSplits
+		splitPlans := planStreamingSplitSlices(rgMetas, totalRows, numSplits)
 
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var (
-		nextTask atomic.Int64
-		errOnce  sync.Once
-		firstErr error
-		wg       sync.WaitGroup
-	)
+		descriptors = make([]SplitDescriptor, numSplits)
+		splitStats = make([]ParquetSplitBuildStats, numSplits)
 
-	workers := min(concurrency, numSplits)
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go func() {
-			defer wg.Done()
-			for {
-				if runCtx.Err() != nil {
-					return
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var (
+			nextSplit atomic.Int64
+			errOnce   sync.Once
+			firstErr  error
+			wg        sync.WaitGroup
+		)
+		workers := min(concurrency, numSplits)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if runCtx.Err() != nil {
+						return
+					}
+					sIdx := int(nextSplit.Add(1) - 1)
+					if sIdx >= numSplits {
+						return
+					}
+					splitTable, err := readStreamingSplitTable(runCtx, splitPlans[sIdx], schema)
+					if err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancel()
+						})
+						return
+					}
+					rowOrder := make([]int, splitTable.rowCount)
+					for i := range rowOrder {
+						rowOrder[i] = i
+					}
+					if len(withinSortSpecs) > 0 {
+						sortRowOrder(rowOrder, splitTable, withinSortSpecs)
+					}
+					desc, ss, err := buildAndUploadOneSplit(
+						runCtx,
+						backend,
+						prefix,
+						sIdx,
+						rowOrder,
+						splitTable,
+						schema,
+						hotSchema,
+						hotOrigIdx,
+						coldSchema,
+						coldOrigIdx,
+						tsColIdx,
+						partColIdx,
+						textColIdx,
+						opts,
+					)
+					if err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancel()
+						})
+						return
+					}
+					descriptors[sIdx] = desc
+					splitStats[sIdx] = ss
 				}
-				idx := int(nextTask.Add(1) - 1)
-				if idx >= len(tasks) {
-					return
-				}
-				tk := tasks[idx]
-				desc, ss, err := buildAndUploadOneSplit(
-					runCtx,
-					backend,
-					prefix,
-					tk.splitIdx,
-					order[tk.start:tk.end],
-					table,
-					schema,
-					hotSchema,
-					hotOrigIdx,
-					coldSchema,
-					coldOrigIdx,
-					tsColIdx,
-					partColIdx,
-					textColIdx,
-					opts,
-				)
-				if err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
-					return
-				}
-				descriptors[tk.splitIdx] = desc
-				splitStats[tk.splitIdx] = ss
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, nil, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		// Global sort mode: stream all Parquet files/row groups into memory,
+		// sort globally by SortKeys, partition into splits, and optionally apply
+		// WithinSplitSortKeys independently inside each split.
+		table, err := readParquetFilesToColumnarTable(ctx, paths, schema, concurrency)
+		if err != nil {
+			return nil, nil, err
+		}
+		totalRows = int64(table.rowCount)
+		stats.TotalRows = uint64(totalRows)
+
+		if table.rowCount == 0 {
+			published, err := PublishSplitSetManifest(ctx, backend, prefix, &SplitSetManifest{
+				SetID:  opts.SetID,
+				Splits: []SplitDescriptor{},
+			})
+			if err != nil {
+				return nil, nil, err
 			}
-		}()
-	}
-	wg.Wait()
+			return published, stats, nil
+		}
 
-	if firstErr != nil {
-		return nil, nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		order := make([]int, table.rowCount)
+		for i := range order {
+			order[i] = i
+		}
+		sortRowOrder(order, table, sortSpecs)
+
+		numSplits := computeNumSplits(totalRows, opts.NumSplits, opts.TargetRowsPerSplit)
+		stats.NumSplits = numSplits
+
+		type splitTask struct {
+			splitIdx int
+			start    int
+			end      int
+		}
+		tasks := make([]splitTask, numSplits)
+		baseRows := table.rowCount / numSplits
+		remRows := table.rowCount % numSplits
+		cursor := 0
+		for s := 0; s < numSplits; s++ {
+			sz := baseRows
+			if s < remRows {
+				sz++
+			}
+			tasks[s] = splitTask{splitIdx: s, start: cursor, end: cursor + sz}
+			cursor += sz
+		}
+
+		descriptors = make([]SplitDescriptor, numSplits)
+		splitStats = make([]ParquetSplitBuildStats, numSplits)
+
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var (
+			nextTask atomic.Int64
+			errOnce  sync.Once
+			firstErr error
+			wg       sync.WaitGroup
+		)
+
+		workers := min(concurrency, numSplits)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if runCtx.Err() != nil {
+						return
+					}
+					idx := int(nextTask.Add(1) - 1)
+					if idx >= len(tasks) {
+						return
+					}
+					tk := tasks[idx]
+					rowOrder := order[tk.start:tk.end]
+					if len(withinSortSpecs) > 0 {
+						rowOrder = slices.Clone(rowOrder)
+						sortRowOrder(rowOrder, table, withinSortSpecs)
+					}
+					desc, ss, err := buildAndUploadOneSplit(
+						runCtx,
+						backend,
+						prefix,
+						tk.splitIdx,
+						rowOrder,
+						table,
+						schema,
+						hotSchema,
+						hotOrigIdx,
+						coldSchema,
+						coldOrigIdx,
+						tsColIdx,
+						partColIdx,
+						textColIdx,
+						opts,
+					)
+					if err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancel()
+						})
+						return
+					}
+					descriptors[tk.splitIdx] = desc
+					splitStats[tk.splitIdx] = ss
+				}
+			}()
+		}
+		wg.Wait()
+
+		if firstErr != nil {
+			return nil, nil, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	for _, ss := range splitStats {
@@ -452,7 +567,7 @@ func BuildSplitSetFromParquetWithStats(
 
 	manifest := &SplitSetManifest{
 		SetID:      opts.SetID,
-		TotalRows:  uint64(table.rowCount),
+		TotalRows:  uint64(totalRows),
 		TotalBytes: stats.TotalAssetBytes,
 		Splits:     descriptors,
 	}
@@ -463,15 +578,66 @@ func BuildSplitSetFromParquetWithStats(
 	return published, stats, nil
 }
 
-func computeNumSplits(totalRows, numSplits, targetRowsPerSplit int) int {
+func resolveParquetSortKeys(
+	label string,
+	keys []ParquetSplitSortKey,
+	schema []collections.ColumnSplitColumnSpec,
+	colByName map[string]int,
+) ([]resolvedSortKey, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	out := make([]resolvedSortKey, len(keys))
+	for i, sk := range keys {
+		idx, ok := colByName[sk.Column]
+		if !ok {
+			return nil, fmt.Errorf("objstore: %s column %q not found in schema", label, sk.Column)
+		}
+		if schema[idx].Type == collections.ColumnSplitStringMap {
+			return nil, fmt.Errorf("objstore: %s column %q cannot have type string_map", label, sk.Column)
+		}
+		if sk.BucketDiv < 0 {
+			return nil, fmt.Errorf("objstore: %s column %q has negative BucketDiv %d", label, sk.Column, sk.BucketDiv)
+		}
+		if sk.BucketDiv > 0 && schema[idx].Type != collections.ColumnSplitInt64 {
+			return nil, fmt.Errorf("objstore: %s column %q BucketDiv requires int64, got %s", label, sk.Column, schema[idx].Type)
+		}
+		out[i] = resolvedSortKey{
+			colIdx:    idx,
+			colType:   schema[idx].Type,
+			desc:      sk.Desc,
+			bucketDiv: sk.BucketDiv,
+		}
+	}
+	return out, nil
+}
+
+func sortRowOrder(order []int, table *parquetColumnarTable, specs []resolvedSortKey) {
+	sort.Slice(order, func(i, j int) bool {
+		ri, rj := order[i], order[j]
+		for _, sk := range specs {
+			cmp := compareTableValues(table, sk.colIdx, sk.colType, sk.bucketDiv, ri, rj)
+			if cmp != 0 {
+				if sk.desc {
+					return cmp > 0
+				}
+				return cmp < 0
+			}
+		}
+		return ri < rj
+	})
+}
+
+func computeNumSplits(totalRows int64, numSplits, targetRowsPerSplit int) int {
 	if totalRows <= 0 {
 		return 0
 	}
-	n := 1
+	n := int64(1)
 	if numSplits > 0 {
-		n = numSplits
+		n = int64(numSplits)
 	} else if targetRowsPerSplit > 0 {
-		n = (totalRows + targetRowsPerSplit - 1) / targetRowsPerSplit
+		t := int64(targetRowsPerSplit)
+		n = (totalRows + t - 1) / t
 	}
 	if n < 1 {
 		n = 1
@@ -479,7 +645,7 @@ func computeNumSplits(totalRows, numSplits, targetRowsPerSplit int) int {
 	if n > totalRows {
 		n = totalRows
 	}
-	return n
+	return int(n)
 }
 
 func buildAndUploadOneSplit(
@@ -532,7 +698,11 @@ func buildAndUploadOneSplit(
 
 	// 2. Build optional cold ColumnSplit asset ("extra.tcs").
 	if len(coldSchema) > 0 {
-		coldBuf, coldStats, err := buildColumnSplitAssetBytes(coldSchema, coldOrigIdx, rowOrder, table, opts.BlockRows, opts.AutoCodecProfile)
+		coldBlockRows := opts.ColdBlockRows
+		if coldBlockRows <= 0 {
+			coldBlockRows = opts.BlockRows
+		}
+		coldBuf, coldStats, err := buildColumnSplitAssetBytes(coldSchema, coldOrigIdx, rowOrder, table, coldBlockRows, opts.AutoCodecProfile)
 		if err != nil {
 			return desc, ss, fmt.Errorf("objstore: build %s %s: %w", splitID, ColdColumnSplitAssetName, err)
 		}
@@ -608,6 +778,12 @@ func buildAndUploadOneSplit(
 	}
 
 	_ = fullSchema
+	customMeta := make(map[string]string, 2+len(opts.CustomMeta))
+	customMeta["format"] = "columnsplit-v1"
+	customMeta["autocodec_profile"] = opts.AutoCodecProfile.String()
+	for k, v := range opts.CustomMeta {
+		customMeta[k] = v
+	}
 	desc = SplitDescriptor{
 		SplitID:      splitID,
 		Prefix:       splitRelPrefix,
@@ -617,10 +793,7 @@ func buildAndUploadOneSplit(
 		Services:     services,
 		TotalBytes:   ss.TotalAssetBytes,
 		Assets:       assets,
-		CustomMeta: map[string]string{
-			"format":            "columnsplit-v1",
-			"autocodec_profile": opts.AutoCodecProfile.String(),
-		},
+		CustomMeta:   customMeta,
 	}
 	return desc, ss, nil
 }
@@ -908,9 +1081,10 @@ func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOpt
 // --- Parallel Parquet Columnar Ingest ---
 
 type resolvedSortKey struct {
-	colIdx  int
-	colType collections.ColumnSplitType
-	desc    bool
+	colIdx    int
+	colType   collections.ColumnSplitType
+	desc      bool
+	bucketDiv int64
 }
 
 type parquetColumnBuf struct {
@@ -945,11 +1119,24 @@ func newParquetColumnarTable(schema []collections.ColumnSplitColumnSpec, capRows
 	return &parquetColumnarTable{cols: cols}
 }
 
-func compareTableValues(t *parquetColumnarTable, colIdx int, colType collections.ColumnSplitType, ri, rj int) int {
+func parquetFloorDiv64(v, d int64) int64 {
+	q := v / d
+	r := v % d
+	if r < 0 {
+		q--
+	}
+	return q
+}
+
+func compareTableValues(t *parquetColumnarTable, colIdx int, colType collections.ColumnSplitType, bucketDiv int64, ri, rj int) int {
 	c := &t.cols[colIdx]
 	switch colType {
 	case collections.ColumnSplitInt64:
 		a, b := c.i64Vals[ri], c.i64Vals[rj]
+		if bucketDiv > 0 {
+			a = parquetFloorDiv64(a, bucketDiv)
+			b = parquetFloorDiv64(b, bucketDiv)
+		}
 		if a < b {
 			return -1
 		}
@@ -1365,6 +1552,200 @@ func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan) *pqSplitNode
 	}
 }
 
+type pqStreamRGMeta struct {
+	filePath string
+	rgIdx    int
+	globalLo int64
+	globalHi int64
+	numRows  int
+}
+
+type pqStreamSplitSlice struct {
+	filePath string
+	rgIdx    int
+	skipRows int
+	takeRows int
+}
+
+type pqStreamSplitPlan struct {
+	totalRows int
+	slices    []pqStreamSplitSlice
+}
+
+func scanParquetRowGroupMeta(
+	ctx context.Context,
+	paths []string,
+	schema []collections.ColumnSplitColumnSpec,
+) ([]pqStreamRGMeta, int64, error) {
+	var (
+		metas     []pqStreamRGMeta
+		totalRows int64
+	)
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, 0, fmt.Errorf("objstore: open parquet %q: %w", p, err)
+		}
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("objstore: stat parquet %q: %w", p, err)
+		}
+		pf, err := parquet.OpenFile(
+			f,
+			st.Size(),
+			parquet.FileReadMode(parquet.ReadModeSync),
+			parquet.SkipPageIndex(true),
+			parquet.SkipBloomFilters(true),
+		)
+		if err != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("objstore: open parquet %q: %w", p, err)
+		}
+		// Validate every file conforms to the target schema up front.
+		if _, err := buildPQSplitFilePlan(p, pf, schema); err != nil {
+			_ = f.Close()
+			return nil, 0, err
+		}
+		rgs := pf.RowGroups()
+		for rgi, rg := range rgs {
+			n := rg.NumRows()
+			if n < 0 || n > int64(math.MaxInt) {
+				_ = f.Close()
+				return nil, 0, fmt.Errorf("objstore: parquet %q row group %d has invalid row count %d", p, rgi, n)
+			}
+			if n == 0 {
+				continue
+			}
+			metas = append(metas, pqStreamRGMeta{
+				filePath: p,
+				rgIdx:    rgi,
+				globalLo: totalRows,
+				globalHi: totalRows + n,
+				numRows:  int(n),
+			})
+			totalRows += n
+		}
+		_ = f.Close()
+	}
+	return metas, totalRows, nil
+}
+
+func planStreamingSplitSlices(metas []pqStreamRGMeta, totalRows int64, numSplits int) []pqStreamSplitPlan {
+	plans := make([]pqStreamSplitPlan, numSplits)
+	baseRows := totalRows / int64(numSplits)
+	remRows := totalRows % int64(numSplits)
+
+	cursor := int64(0)
+	mIdx := 0
+	for s := 0; s < numSplits; s++ {
+		sz := baseRows
+		if int64(s) < remRows {
+			sz++
+		}
+		splitLo := cursor
+		splitHi := cursor + sz
+		cursor = splitHi
+
+		for mIdx < len(metas) && metas[mIdx].globalHi <= splitLo {
+			mIdx++
+		}
+		var slicesOut []pqStreamSplitSlice
+		for j := mIdx; j < len(metas) && metas[j].globalLo < splitHi; j++ {
+			m := metas[j]
+			ovLo := max(splitLo, m.globalLo)
+			ovHi := min(splitHi, m.globalHi)
+			if ovHi > ovLo {
+				slicesOut = append(slicesOut, pqStreamSplitSlice{
+					filePath: m.filePath,
+					rgIdx:    m.rgIdx,
+					skipRows: int(ovLo - m.globalLo),
+					takeRows: int(ovHi - ovLo),
+				})
+			}
+		}
+		plans[s] = pqStreamSplitPlan{
+			totalRows: int(sz),
+			slices:    slicesOut,
+		}
+	}
+	return plans
+}
+
+func readStreamingSplitTable(
+	ctx context.Context,
+	plan pqStreamSplitPlan,
+	schema []collections.ColumnSplitColumnSpec,
+) (*parquetColumnarTable, error) {
+	if uint64(plan.totalRows) > uint64(math.MaxUint32) {
+		return nil, fmt.Errorf("objstore: split row count %d exceeds uint32 ColumnSplit limit", plan.totalRows)
+	}
+	merged := newParquetColumnarTable(schema, plan.totalRows)
+	if plan.totalRows == 0 || len(plan.slices) == 0 {
+		return merged, nil
+	}
+
+	// Group consecutive slices from the same Parquet file so each file is opened
+	// at most once per split and closed immediately when its slices finish.
+	for i := 0; i < len(plan.slices); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p := plan.slices[i].filePath
+		j := i + 1
+		for j < len(plan.slices) && plan.slices[j].filePath == p {
+			j++
+		}
+
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, fmt.Errorf("objstore: open parquet %q: %w", p, err)
+		}
+		st, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("objstore: stat parquet %q: %w", p, err)
+		}
+		pf, err := parquet.OpenFile(
+			f,
+			st.Size(),
+			parquet.FileReadMode(parquet.ReadModeSync),
+			parquet.SkipPageIndex(true),
+			parquet.SkipBloomFilters(true),
+		)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("objstore: open parquet %q: %w", p, err)
+		}
+		filePlan, err := buildPQSplitFilePlan(p, pf, schema)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		rgs := pf.RowGroups()
+		for k := i; k < j; k++ {
+			sl := plan.slices[k]
+			if sl.rgIdx < 0 || sl.rgIdx >= len(rgs) {
+				_ = f.Close()
+				return nil, fmt.Errorf("objstore: parquet %q row group %d out of range (%d)", p, sl.rgIdx, len(rgs))
+			}
+			if err := readParquetRowGroupInto(ctx, p, rgs[sl.rgIdx], filePlan, schema, sl.skipRows, sl.takeRows, merged); err != nil {
+				_ = f.Close()
+				return nil, err
+			}
+		}
+		_ = f.Close()
+		i = j
+	}
+	if merged.rowCount != plan.totalRows {
+		return nil, fmt.Errorf("objstore: streaming split read %d rows, expected %d", merged.rowCount, plan.totalRows)
+	}
+	return merged, nil
+}
+
 func readParquetRowGroupChunk(
 	ctx context.Context,
 	path string,
@@ -1377,10 +1758,34 @@ func readParquetRowGroupChunk(
 		return nil, fmt.Errorf("objstore: parquet %q row group has invalid row count %d", path, rawNumRows)
 	}
 	numRows := int(rawNumRows)
-	numLeaves := len(plan.projectedLeafIndices)
 	tbl := newParquetColumnarTable(schema, numRows)
-	if numRows == 0 || numLeaves == 0 {
-		return tbl, nil
+	if err := readParquetRowGroupInto(ctx, path, rg, plan, schema, 0, numRows, tbl); err != nil {
+		return nil, err
+	}
+	return tbl, nil
+}
+
+func readParquetRowGroupInto(
+	ctx context.Context,
+	path string,
+	rg parquet.RowGroup,
+	plan *pqSplitFilePlan,
+	schema []collections.ColumnSplitColumnSpec,
+	skipRows int,
+	takeRows int,
+	tbl *parquetColumnarTable,
+) error {
+	rawNumRows := rg.NumRows()
+	if rawNumRows < 0 || rawNumRows > int64(math.MaxInt) {
+		return fmt.Errorf("objstore: parquet %q row group has invalid row count %d", path, rawNumRows)
+	}
+	numRows := int(rawNumRows)
+	if skipRows < 0 || takeRows < 0 || skipRows+takeRows > numRows {
+		return fmt.Errorf("objstore: parquet %q row group slice [%d, %d) out of range [0, %d)", path, skipRows, skipRows+takeRows, numRows)
+	}
+	numLeaves := len(plan.projectedLeafIndices)
+	if takeRows == 0 || numLeaves == 0 {
+		return nil
 	}
 
 	var rows parquet.Rows
@@ -1389,7 +1794,7 @@ func readParquetRowGroupChunk(
 		projChunks := make([]parquet.ColumnChunk, numLeaves)
 		for i, origIdx := range plan.projectedLeafIndices {
 			if origIdx < 0 || origIdx >= len(allChunks) {
-				return nil, fmt.Errorf("objstore: parquet %q column index %d out of range (%d)", path, origIdx, len(allChunks))
+				return fmt.Errorf("objstore: parquet %q column index %d out of range (%d)", path, origIdx, len(allChunks))
 			}
 			projChunks[i] = allChunks[origIdx]
 		}
@@ -1407,12 +1812,21 @@ func readParquetRowGroupChunk(
 	pos := make([]int, numLeaves)
 	leafToSlot := plan.leafIndexToSlot
 
+	seenRows := 0
+	taken := 0
+	endRow := skipRows + takeRows
+
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		n, readErr := rows.ReadRows(rowBuf)
 		for rIdx := 0; rIdx < n; rIdx++ {
+			curRow := seenRows
+			seenRows++
+			if curRow < skipRows || curRow >= endRow {
+				continue
+			}
 			row := rowBuf[rIdx]
 			for i := range slots {
 				slots[i] = nil
@@ -1435,20 +1849,27 @@ func readParquetRowGroupChunk(
 			for ci, spec := range schema {
 				node := plan.nodes[ci]
 				if err := appendPQNodeToColumn(node, spec, slots, pos, &tbl.cols[ci]); err != nil {
-					return nil, fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
+					return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
 				}
 			}
 			tbl.rowCount++
+			taken++
+		}
+
+		// When taking a strict prefix/middle slice of a row group, stop as soon
+		// as all requested rows have been decoded.
+		if taken == takeRows && endRow < numRows {
+			return nil
 		}
 
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
-				if tbl.rowCount != numRows {
-					return nil, fmt.Errorf("objstore: parquet %q row group truncated: read %d rows, expected %d", path, tbl.rowCount, numRows)
+				if taken != takeRows || (endRow == numRows && seenRows != numRows) {
+					return fmt.Errorf("objstore: parquet %q row group truncated: read %d rows, expected %d", path, seenRows, numRows)
 				}
-				return tbl, nil
+				return nil
 			}
-			return nil, fmt.Errorf("objstore: read parquet %q: %w", path, readErr)
+			return fmt.Errorf("objstore: read parquet %q: %w", path, readErr)
 		}
 	}
 }
@@ -1521,6 +1942,13 @@ func decodePQInt64(n *pqSplitNode, slots [][]parquet.Value, pos []int) (int64, e
 	}
 	switch n.physKind {
 	case parquet.Int64:
+		if n.isUnsignedInt {
+			u := v.Uint64()
+			if u > math.MaxInt64 {
+				return 0, fmt.Errorf("uint64 value %d overflows int64", u)
+			}
+			return int64(u), nil
+		}
 		iv := v.Int64()
 		switch n.tsUnit {
 		case pqSplitTSMillis:
@@ -1611,6 +2039,13 @@ func decodePQUint8(n *pqSplitNode, slots [][]parquet.Value, pos []int) (uint8, e
 		}
 		return uint8(iv), nil
 	case parquet.Int64:
+		if n.isUnsignedInt {
+			u := v.Uint64()
+			if u > 255 {
+				return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+			}
+			return uint8(u), nil
+		}
 		iv := v.Int64()
 		if iv < 0 || iv > 255 {
 			return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)

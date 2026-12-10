@@ -3,6 +3,7 @@ package objstore_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -597,6 +598,234 @@ func TestParquetSplitBuilder_Int96RepresentabilityAndBounds(t *testing.T) {
 	})
 	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "int96-underflow", []string{underflowPath}, objstore.ParquetSplitBuildOptions{}); err == nil {
 		t.Fatalf("expected error for INT96 timestamp underflowing int64 nanoseconds")
+	}
+}
+
+type unsignedIntParquetRow struct {
+	U32 uint32 `parquet:"u32"`
+	U64 uint64 `parquet:"u64"`
+}
+
+func TestParquetSplitBuilder_UnsignedIntBounds(t *testing.T) {
+	ctx := context.Background()
+	writeFile := func(dir, name string, rows []unsignedIntParquetRow) string {
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create %s: %v", p, err)
+		}
+		w := parquet.NewGenericWriter[unsignedIntParquetRow](f)
+		if _, err := w.Write(rows); err != nil {
+			_ = f.Close()
+			t.Fatalf("write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("close writer: %v", err)
+		}
+		_ = f.Close()
+		return p
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// 1. UINT32 > math.MaxInt32 and UINT64 == math.MaxInt64 round-trip cleanly as positive int64.
+	okPath := writeFile(t.TempDir(), "ok.parquet", []unsignedIntParquetRow{
+		{U32: 3_000_000_000, U64: math.MaxInt64},
+		{U32: math.MaxUint32, U64: 0},
+	})
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "uint-ok", []string{okPath}, objstore.ParquetSplitBuildOptions{}); err != nil {
+		t.Fatalf("valid unsigned ints failed: %v", err)
+	}
+	h, err := objstore.OpenSplitSet(ctx, "", fsBackend, "uint-ok", objstore.SplitSetOpenOptions{
+		OpenSplits:  true,
+		OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenSplitSet: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	cr, err := objstore.OpenSplitColumnSplit(h.Splits()[0], "")
+	if err != nil {
+		t.Fatalf("OpenSplitColumnSplit: %v", err)
+	}
+	sess := cr.NewSession()
+	if got, err := sess.Int64("u32", 0); err != nil || got != 3_000_000_000 {
+		t.Fatalf("u32[0]=%d err=%v want 3000000000", got, err)
+	}
+	if got, err := sess.Int64("u32", 1); err != nil || got != int64(math.MaxUint32) {
+		t.Fatalf("u32[1]=%d err=%v want %d", got, err, int64(math.MaxUint32))
+	}
+	if got, err := sess.Int64("u64", 0); err != nil || got != math.MaxInt64 {
+		t.Fatalf("u64[0]=%d err=%v want %d", got, err, int64(math.MaxInt64))
+	}
+
+	// 2. UINT64 > math.MaxInt64 (math.MaxUint64) MUST fail closed with overflow error.
+	badPath := writeFile(t.TempDir(), "overflow.parquet", []unsignedIntParquetRow{
+		{U32: 1, U64: math.MaxUint64},
+	})
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "uint-overflow", []string{badPath}, objstore.ParquetSplitBuildOptions{}); err == nil {
+		t.Fatalf("expected error for UINT64 value exceeding math.MaxInt64")
+	}
+}
+
+func TestParquetSplitBuilder_StreamingWithinSplitClusteredSortColdBlockRowsAndCustomMeta(t *testing.T) {
+	ctx := context.Background()
+	pqDir := t.TempDir()
+	// 3 chronological files x 2 row groups x 150 rows = 900 rows (strictly monotonic timestamps across files).
+	allRows, pattern := generateOTelParquetDataset(t, pqDir, 3, 2, 150)
+	if len(allRows) != 900 {
+		t.Fatalf("generated %d rows, want 900", len(allRows))
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	const minuteNS = int64(60_000_000_000)
+	callerMeta := map[string]string{"cluster_order": "perf8", "env": "test"}
+
+	// Validation: negative BucketDiv and BucketDiv on non-Int64 must fail cleanly.
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "bad-div1", []string{pattern}, objstore.ParquetSplitBuildOptions{
+		WithinSplitSortKeys: []objstore.ParquetSplitSortKey{{Column: "Timestamp", BucketDiv: -1}},
+	}); err == nil {
+		t.Fatalf("expected error for negative BucketDiv")
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "bad-div2", []string{pattern}, objstore.ParquetSplitBuildOptions{
+		WithinSplitSortKeys: []objstore.ParquetSplitSortKey{{Column: "ServiceName", BucketDiv: minuteNS}},
+	}); err == nil {
+		t.Fatalf("expected error for BucketDiv on non-Int64 column")
+	}
+
+	schema := []collections.ColumnSplitColumnSpec{
+		{Name: "Timestamp", Type: collections.ColumnSplitInt64, BucketDiv: minuteNS},
+		{Name: "ServiceName", Type: collections.ColumnSplitDictString, BuildRLE: true, BuildPartitionRanges: true, PartitionKeyColumn: "Timestamp"},
+		{Name: "SeverityText", Type: collections.ColumnSplitDictString, BuildRLE: true},
+		{Name: "ScopeName", Type: collections.ColumnSplitDictString},
+		{Name: "Body", Type: collections.ColumnSplitString},
+		{Name: "ResourceAttributes", Type: collections.ColumnSplitStringMap},
+		{Name: "LogAttributes", Type: collections.ColumnSplitStringMap},
+	}
+
+	// Empty SortKeys triggers bounded-RAM streaming mode while WithinSplitSortKeys
+	// applies Perf8's exact 5-key clustered order independently inside each split.
+	manifest, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "streaming-perf8", []string{pattern}, objstore.ParquetSplitBuildOptions{
+		Schema:        schema,
+		NumSplits:     4,
+		BlockRows:     128,
+		ColdBlockRows: 256,
+		WithinSplitSortKeys: []objstore.ParquetSplitSortKey{
+			{Column: "ServiceName", Desc: false},
+			{Column: "Timestamp", Desc: true, BucketDiv: minuteNS},
+			{Column: "SeverityText", Desc: false},
+			{Column: "ScopeName", Desc: false},
+			{Column: "Timestamp", Desc: true},
+		},
+		TimestampColumn: "Timestamp",
+		PartitionColumn: "ServiceName",
+		ColdColumns:     []string{"ResourceAttributes", "LogAttributes"},
+		CustomMeta:      callerMeta,
+		Concurrency:     2,
+	})
+	if err != nil {
+		t.Fatalf("streaming BuildSplitSetFromParquet: %v", err)
+	}
+	if len(callerMeta) != 2 {
+		t.Fatalf("caller CustomMeta map was mutated: %v", callerMeta)
+	}
+	if len(manifest.Splits) != 4 || manifest.TotalRows != uint64(len(allRows)) {
+		t.Fatalf("unexpected splits=%d totalRows=%d", len(manifest.Splits), manifest.TotalRows)
+	}
+
+	// Because SortKeys was empty and input files are chronological, split timestamp
+	// bounds stay non-overlapping / non-decreasing across splits.
+	for i := 1; i < len(manifest.Splits); i++ {
+		if manifest.Splits[i].MinTimestamp < manifest.Splits[i-1].MaxTimestamp {
+			t.Fatalf("split %d MinTS %d < prev split MaxTS %d", i, manifest.Splits[i].MinTimestamp, manifest.Splits[i-1].MaxTimestamp)
+		}
+	}
+
+	h, err := objstore.OpenSplitSet(ctx, "", fsBackend, "streaming-perf8", objstore.SplitSetOpenOptions{
+		OpenSplits:  true,
+		OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenSplitSet: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	floorDiv := func(v, d int64) int64 {
+		q := v / d
+		if v%d < 0 {
+			q--
+		}
+		return q
+	}
+
+	var totalVerified uint64
+	for _, entry := range h.Splits() {
+		cm := entry.Descriptor.CustomMeta
+		if cm["cluster_order"] != "perf8" || cm["env"] != "test" || cm["format"] != "columnsplit-v1" {
+			t.Fatalf("split %s CustomMeta mismatch: %v", entry.Descriptor.SplitID, cm)
+		}
+		hotR, err := objstore.OpenSplitColumnSplit(entry, objstore.ColumnSplitAssetName)
+		if err != nil {
+			t.Fatalf("open hot: %v", err)
+		}
+		coldR, err := objstore.OpenSplitColumnSplit(entry, objstore.ColdColumnSplitAssetName)
+		if err != nil {
+			t.Fatalf("open cold: %v", err)
+		}
+		if hotR.BlockRows() != 128 {
+			t.Fatalf("hot BlockRows=%d want 128", hotR.BlockRows())
+		}
+		if coldR.BlockRows() != 256 {
+			t.Fatalf("cold ColdBlockRows=%d want 256", coldR.BlockRows())
+		}
+
+		// Verify exact 5-key clustered order inside each split and contiguous ServiceName runs.
+		sess := hotR.NewSession()
+		var (
+			prevSvc   string
+			prevMin   int64
+			prevSev   string
+			prevScope string
+			prevTS    int64
+		)
+		for d := uint32(0); d < hotR.RowCount(); d++ {
+			svc, _ := sess.String("ServiceName", d)
+			ts, _ := sess.Int64("Timestamp", d)
+			sev, _ := sess.String("SeverityText", d)
+			scope, _ := sess.String("ScopeName", d)
+			minB := floorDiv(ts, minuteNS)
+			if d > 0 {
+				ordered := true
+				switch {
+				case svc != prevSvc:
+					ordered = svc > prevSvc
+				case minB != prevMin:
+					ordered = minB < prevMin
+				case sev != prevSev:
+					ordered = sev > prevSev
+				case scope != prevScope:
+					ordered = scope > prevScope
+				default:
+					ordered = ts <= prevTS
+				}
+				if !ordered {
+					t.Fatalf("split %s doc %d violates WithinSplitSortKeys order", entry.Descriptor.SplitID, d)
+				}
+			}
+			prevSvc, prevMin, prevSev, prevScope, prevTS = svc, minB, sev, scope, ts
+		}
+		totalVerified += uint64(hotR.RowCount())
+	}
+	if totalVerified != uint64(len(allRows)) {
+		t.Fatalf("verified %d rows across splits, want %d", totalVerified, len(allRows))
 	}
 }
 
