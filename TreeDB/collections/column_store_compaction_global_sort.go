@@ -1923,7 +1923,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
 	if n == 0 {
 		return prepared, nil
 	}
-	if len(cfg.AggregateMetadata) > 0 {
+	if len(cfg.AggregateMetadata) > 0 || len(view.rowAssetIdx) > 0 {
 		rows, slabs := view.materializeDeclaredRows()
 		defer releaseColumnDeclaredValueSlabs(slabs)
 		return c.prepareColumnStoreCompactionAssetsWithConfig(state, cfg, allowCompactionZSTD, rows)
@@ -1979,6 +1979,11 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 ) (ColumnStoreCompactStats, bool, error) {
 	stats := initialStats
 	if !columnStoreHasTypedColumnPartOwners(state.cfg) {
+		return stats, false, nil
+	}
+	// Decline unencrypted disk-spill global sort-merge when column-asset
+	// encryption at rest is enabled so plaintext rows are never spilled to disk.
+	if columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil {
 		return stats, false, nil
 	}
 	typedFields := columnStoreTypedColumnPartFields(state.cfg)
@@ -2465,6 +2470,13 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		baseRootIDs[locatorRootName] = locatorBaseRoot
 	}
 	preflight := c.columnStoreCompactionRootDescriptorPreflight(state, rootNames, baseRootIDs)
+	if err := ctx.Err(); err != nil {
+		_ = deltaIter.Close()
+		if locatorIter != nil {
+			_ = locatorIter.Close()
+		}
+		return stats, true, cleanupWave(err)
+	}
 	publishResources := mergedStableResources
 	mergedStableResources = nil
 	orderedInputs := []backenddb.StorageMaintenanceRootDeltaPublishInput{{

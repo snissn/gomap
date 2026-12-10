@@ -609,10 +609,10 @@ func TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity(t *testing.T) {
 			if len(hRows) != len(cRows) {
 				t.Fatalf("Q%d row count mismatch:\nhybrid=%d\ncolumn=%d", idx, len(hRows), len(cRows))
 			}
-			// Q7 orders only by COUNT(*) DESC, so equal-count groups (e.g.
-			// AdvEngineID 1, 2, 3 all with count=60) may appear in any order;
+			// Q7 and Q8 order by aggregate count/distinct DESC with tied counts
+			// across all returned groups (< LIMIT), so group order may vary;
 			// compare exact sorted multisets.
-			if idx == 7 {
+			if idx == 7 || idx == 8 {
 				sortRows := func(rows [][]string) []string {
 					out := make([]string, len(rows))
 					for i, r := range rows {
@@ -622,7 +622,7 @@ func TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity(t *testing.T) {
 					return out
 				}
 				if !reflect.DeepEqual(sortRows(hRows), sortRows(cRows)) {
-					t.Fatalf("Q7 multiset mismatch:\nhybrid=%v\ncolumn=%v", hRows, cRows)
+					t.Fatalf("Q%d multiset mismatch:\nhybrid=%v\ncolumn=%v", idx, hRows, cRows)
 				}
 				continue
 			}

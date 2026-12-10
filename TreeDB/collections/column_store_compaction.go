@@ -37,7 +37,8 @@ type ColumnStoreCompactOptions struct {
 	TypedColumnCompression ColumnStoreTypedColumnCompression
 	// GlobalSortMerge globally re-partitions and sort-merges insert-only
 	// generations according to the collection's declared SortKey so output L1
-	// parts have disjoint, tightly bounded sort-key zone maps. Requires
+	// parts have tightly bounded sort-key zone maps (adjacent parts may share a
+	// boundary key when equal keys exceed TargetMergedPartRows). Requires
 	// MergeInsertOnlyParts and a non-empty typed-column SortKey; otherwise it
 	// falls back to standard insert-only window merging.
 	GlobalSortMerge bool

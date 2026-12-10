@@ -424,9 +424,15 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		rep.PartsAfterCompact = cStats.PartsAfter
 		if cfg.Progress {
 			_, postWALExcl, _ := dirSizeBytes(cfg.DBDir)
-			fmt.Printf("COMPACT_DONE: compacted=%v elapsed=%.2fs parts=%d->%d target_rows=%d disk_wal_excl=%.2f->%.2f GiB\n",
-				cStats.Compacted, rep.CompactionSeconds, cStats.PartsBefore, cStats.PartsAfter, targetRows,
-				float64(preWALExcl)/(1024*1024*1024), float64(postWALExcl)/(1024*1024*1024))
+			if cStats.Compacted && cStats.PartsBefore == 0 && cStats.PartsAfter == 0 {
+				fmt.Printf("COMPACT_DONE: compacted=%v mode=window_fallback elapsed=%.2fs target_rows=%d disk_wal_excl=%.2f->%.2f GiB\n",
+					cStats.Compacted, rep.CompactionSeconds, targetRows,
+					float64(preWALExcl)/(1024*1024*1024), float64(postWALExcl)/(1024*1024*1024))
+			} else {
+				fmt.Printf("COMPACT_DONE: compacted=%v elapsed=%.2fs parts=%d->%d target_rows=%d disk_wal_excl=%.2f->%.2f GiB\n",
+					cStats.Compacted, rep.CompactionSeconds, cStats.PartsBefore, cStats.PartsAfter, targetRows,
+					float64(preWALExcl)/(1024*1024*1024), float64(postWALExcl)/(1024*1024*1024))
+			}
 		}
 	}
 

@@ -5639,10 +5639,12 @@ power-loss guarantees for OPFS.
   (`TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity`,
   `TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget`,
   `TestCompactSortBucketIncrementalEstimatedBytes`):
-  verifies bounded-memory 3-phase global sort-merged L0→L1 compaction (with and
-  without primary-key index), multi-pass capped fan-in external run merges under
-  tight memory budgets, incremental bucket byte accounting, disjoint sort-key
-  zone maps (`PartsPruned > 0`), and post-GC reopen durability.
+  verifies 3-phase global sort-merged L0→L1 compaction (with and without
+  primary-key index), execution of multi-pass capped fan-in intermediate run
+  merges under a tight staging budget, parity of incremental vs recomputed
+  bucket byte estimates, selective sort-key predicate pruning (`PartsPruned > 0`),
+  and full row parity across clean reopen after `AdvanceColumnAssetDurableFallback`
+  + `ColumnAssetGC`.
 - `cmd/clickbench_treedb/main_test.go`
   (`TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity`):
   verifies 43/43 ClickBench query execution and parity for `-engine column` with

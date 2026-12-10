@@ -11,7 +11,11 @@ func recordColumnarScanStats(stats *ExecutionStats, scanStats collections.Column
 	if stats == nil {
 		return
 	}
-	stats.PartsTotal += scanStats.PartsScanned + scanStats.PartsPruned
+	if scanStats.PartsTotal > 0 {
+		stats.PartsTotal += scanStats.PartsTotal
+	} else {
+		stats.PartsTotal += scanStats.PartsScanned + scanStats.PartsPruned
+	}
 	stats.PartsPruned += scanStats.PartsPruned
 }
 
@@ -87,7 +91,7 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 		} else if v.IsString {
 			tup[i] = StringValue(v.String)
 		} else if v.IsFloat {
-			if cp.opts.ExactIntSumString && i < len(cp.groupAggs) && cp.groupAggs[i].op == AggSum {
+			if i < len(cp.groupAggs) && cp.groupAggs[i].op == AggSum {
 				return nil, false, nil
 			}
 			tup[i] = Float64Value(v.Float64)
