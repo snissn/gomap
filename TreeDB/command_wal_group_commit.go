@@ -358,10 +358,12 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedByt
 		publication.assignedLSN = lsn
 		if lsn != 0 {
 			publication.ticket = publicCommandWALFastRelaxedAppendedTicket
-			start := time.Now()
-			tdb.recordPublicCommandWALPendingLSN(lsn)
 			if pendingBookkeeping != nil {
+				start := time.Now()
+				tdb.recordPublicCommandWALPendingLSN(lsn)
 				*pendingBookkeeping += time.Since(start)
+			} else {
+				tdb.recordPublicCommandWALPendingLSN(lsn)
 			}
 		}
 		leasePending = false

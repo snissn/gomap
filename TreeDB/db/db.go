@@ -744,6 +744,7 @@ type DB struct {
 	// gap merely by syncing an empty or newly-created successor segment.
 	commandWALSessionAppliedLSN uint64
 	commandWALDebt              CommandWALDependencyDebt
+	commandWALAfterAppendHook   func(uint64, []*commitlog.CommandJournalStableRotation) error
 	// publicationPoisoned is set after an outcome-ambiguous root/meta publish or
 	// after bounded pre-meta retry exhaustion leaves a prepared COW candidate.
 	// It is intentionally cleared only by close/reopen.
@@ -3462,6 +3463,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			}
 			db.commandJournal = journal
 		}
+		db.commandWALAfterAppendHook = db.recordCommandWALStableRotations
 		db.commandWALSessionAppliedLSN = db.meta.AppliedCommandLSN
 		// replayCommandWALIntoBackend records the physically classified durable
 		// frontier. A recovered durable root may advance AppliedCommandLSN beyond
