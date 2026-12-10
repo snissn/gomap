@@ -2727,7 +2727,7 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	emptyMeta := RowMeta{}
 
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -2826,6 +2826,7 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
+	recordColumnarScanStats(stats, scanStats)
 
 	// Check if any non-empty partitions exist.
 	var totalRows int64
