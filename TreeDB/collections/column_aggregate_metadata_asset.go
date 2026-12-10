@@ -23,13 +23,18 @@ const (
 
 	tcamV5PayloadEnvelopeSize         = 1 + 4 + 4 // codec(u8) + uncompressedLen(u32) + compressedLen(u32)
 	tcamV5MinCompressBytes            = 512
-	tcamV5ChunkSize                   = 4 << 20   // 4 MiB (<= minlz.MaxBlockSize = 8 MiB)
+	tcamV5DefaultMinLZChunkSize       = 4 << 20   // 4 MiB (<= minlz.MaxBlockSize = 8 MiB)
 	maxTCAMV5UncompressedPayloadBytes = 256 << 20 // 256 MiB
 	tcamV5MinBytesPerEntry            = 5         // 1B groupIdx + 1B hour + 1B count + 1B min + 1B maxDelta
 
 	tcamV5ScratchMaxPooledDecompBytes = 4 << 20
 	tcamV5ScratchMaxPooledStrings     = 65536
 )
+
+// tcamV5MinLZChunkSize controls the maximum uncompressed chunk size for TCAM v5
+// MinLZ framing. Production uses 4 MiB; non-parallel tests may override it
+// temporarily to exercise multi-chunk on-disk payloads without >8 MiB fixtures.
+var tcamV5MinLZChunkSize = tcamV5DefaultMinLZChunkSize
 
 type tcamV5DecodeScratch struct {
 	decomp  []byte
@@ -286,10 +291,14 @@ func compressTCAMV5PayloadMinLZ(raw []byte) ([]byte, bool, error) {
 	if maxWorthwhile <= 4 {
 		return nil, false, nil
 	}
+	chunkSize := tcamV5MinLZChunkSize
+	if chunkSize <= 0 || chunkSize > minlz.MaxBlockSize {
+		chunkSize = tcamV5DefaultMinLZChunkSize
+	}
 	framed := make([]byte, 0, maxWorthwhile)
 	var chunkBuf []byte
-	for off := 0; off < len(raw); off += tcamV5ChunkSize {
-		end := off + tcamV5ChunkSize
+	for off := 0; off < len(raw); off += chunkSize {
+		end := off + chunkSize
 		if end > len(raw) {
 			end = len(raw)
 		}

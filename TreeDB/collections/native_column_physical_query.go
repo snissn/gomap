@@ -231,8 +231,13 @@ func nativeColumnPhysicalWorkspace(view columnPhysicalScanSnapshotView, req Colu
 		if err := addRef(rollup.AssetRef); err != nil {
 			return 0, err
 		}
-		// The original metadata decoder bounds each entry by at least 32 bytes.
-		if err := nativeTypedCheckedAdd(&metadataSlots, uint64(rollup.AssetRef.Length)/32); err != nil {
+		// TCAM v5 compact entries require at least 5 uncompressed bytes, and
+		// MinLZ-compressed consolidated rollups can expand up to CoveredRows.
+		estSlots := uint64(rollup.AssetRef.Length) / tcamV5MinBytesPerEntry
+		if rollup.CoveredRows > estSlots {
+			estSlots = rollup.CoveredRows
+		}
+		if err := nativeTypedCheckedAdd(&metadataSlots, estSlots); err != nil {
 			return 0, err
 		}
 	}

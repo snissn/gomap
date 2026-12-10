@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/minio/minlz"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -899,6 +900,276 @@ func TestColumnAggregateMetadataV5RoundTripAndCompression(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func tcamV57101CountMinLZChunks(tb testing.TB, compPayload []byte) int {
+	tb.Helper()
+	chunks := 0
+	for pos := 0; pos < len(compPayload); {
+		if len(compPayload)-pos < 4 {
+			tb.Fatalf("truncated TCAM v5 minlz chunk header at pos=%d len=%d", pos, len(compPayload))
+		}
+		cLen := int(binary.BigEndian.Uint32(compPayload[pos:]))
+		pos += 4
+		if cLen <= 0 || cLen > len(compPayload)-pos {
+			tb.Fatalf("invalid TCAM v5 minlz chunk length=%d at pos=%d remaining=%d", cLen, pos, len(compPayload)-pos)
+		}
+		pos += cLen
+		chunks++
+	}
+	return chunks
+}
+
+func tcamV57101InspectOnDiskAssets(
+	t *testing.T,
+	d *backenddb.DB,
+	col *Collection,
+	wantCount int,
+	wantCodec uint8,
+	minChunks int,
+	maxChunks int,
+) {
+	t.Helper()
+	refs := aggregateMetadataRefs1786(columnManifestAssetRefsForCollectionM12A(t, d, col))
+	if len(refs) != wantCount {
+		t.Fatalf("on-disk aggregate metadata refs=%d want %d", len(refs), wantCount)
+	}
+	colCfg := *col.Meta().Options.ColumnStore
+	cache, err := newColumnPhysicalAssetReadCacheWithIntegrity(d.ColumnAssetRootDir(), colCfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+	}
+	defer func() { _ = cache.close() }()
+
+	for i, ref := range refs {
+		raw, err := cache.read(ref, nil)
+		if err != nil {
+			t.Fatalf("read on-disk TCAM asset[%d] ref=%+v: %v", i, ref, err)
+		}
+		version, codec, uncompLen, compLen, payloadOff := tcamV57101ParseEnvelopeOffset(t, raw)
+		if version != 5 {
+			t.Fatalf("asset[%d] version=%d want 5", i, version)
+		}
+		if codec != wantCodec {
+			t.Fatalf("asset[%d] codec=%d want %d (uncomp=%d comp=%d)", i, codec, wantCodec, uncompLen, compLen)
+		}
+		if wantCodec == tcamV5CodecRaw {
+			if uncompLen != compLen {
+				t.Fatalf("asset[%d] raw codec uncomp=%d != comp=%d", i, uncompLen, compLen)
+			}
+			continue
+		}
+		if compLen >= uncompLen {
+			t.Fatalf("asset[%d] compressed codec comp=%d >= uncomp=%d", i, compLen, uncompLen)
+		}
+		chunks := tcamV57101CountMinLZChunks(t, raw[payloadOff:payloadOff+int(compLen)])
+		if chunks < minChunks || (maxChunks > 0 && chunks > maxChunks) {
+			t.Fatalf("asset[%d] minlz chunk count=%d outside [%d, %d] (uncomp=%d comp=%d)", i, chunks, minChunks, maxChunks, uncompLen, compLen)
+		}
+	}
+}
+
+func tcamV57101AssertAggregateMetadataDiagnostics(t *testing.T, label string, diag ColumnPhysicalQueryDiagnostics, wantRows int) {
+	t.Helper()
+	if diag.StorageSource != ColumnPhysicalQueryStorageSourceAggregateMetadata || diag.FallbackReason != ColumnPhysicalQueryFallbackNone {
+		t.Fatalf("%s: StorageSource=%q FallbackReason=%q want (%q, %q)", label, diag.StorageSource, diag.FallbackReason, ColumnPhysicalQueryStorageSourceAggregateMetadata, ColumnPhysicalQueryFallbackNone)
+	}
+	assertAggregateMetadataTypedColumnDiagnostics1786(t, diag, wantRows)
+}
+
+func tcamV57101RunDiskReopenCase(
+	t *testing.T,
+	rowCount int,
+	didCardinality int,
+	wantCodec uint8,
+	minChunks int,
+	maxChunks int,
+	overrideChunkSize int,
+) {
+	t.Helper()
+	prevChunkSize := tcamV5MinLZChunkSize
+	if overrideChunkSize > 0 {
+		tcamV5MinLZChunkSize = overrideChunkSize
+		defer func() { tcamV5MinLZChunkSize = prevChunkSize }()
+	}
+
+	d := openTypedColumnInt64ScanDB(t)
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = d.Close()
+		}
+	}()
+
+	cfg := testColumnStoreConfig(nil)
+	cfg.Columns = []ColumnStoreColumn{
+		{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "collection", Path: "collection", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+	}
+	cfg.SortKey = nil
+	cfg.AggregateMetadata = []ColumnAggregateMetadata{
+		{Name: "did_count", Kind: ColumnAggregateCount, GroupColumn: "did"},
+		{Name: "min_time_us", Kind: ColumnAggregateMin, GroupColumn: "did", Column: "time_us"},
+		{Name: "max_time_us", Kind: ColumnAggregateMax, GroupColumn: "did", Column: "time_us"},
+		{Name: "did_hour_count", Kind: ColumnAggregateGroupHourCount, GroupColumn: "did", Column: "time_us"},
+	}
+
+	col := createAggregateMetadataCollection1786(t, d, cfg)
+	collectionName := col.Meta().Name
+
+	const baseTimeUS = int64(1_735_689_600_000_000)
+	collectionsList := []string{
+		"app.bsky.feed.post",
+		"app.bsky.feed.like",
+		"app.bsky.feed.repost",
+		"app.bsky.graph.follow",
+	}
+	ids := make([][]byte, rowCount)
+	docs := make([][]byte, rowCount)
+	for i := 0; i < rowCount; i++ {
+		ids[i] = []byte(fmt.Sprintf("evt_%06d", i))
+		didIdx := i % didCardinality
+		hour := ((i / didCardinality) + (didIdx % 5)) % 24
+		ts := baseTimeUS + int64(hour)*columnPhysicalQueryHourUS + int64(i*137)
+		coll := collectionsList[i%len(collectionsList)]
+		did := fmt.Sprintf("did:plc:tcamv5reopen%012d", didIdx)
+		docs[i] = []byte(fmt.Sprintf(`{"did":"%s","time_us":%d,"kind":"commit","collection":"%s"}`, did, ts, coll))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	tcamV57101InspectOnDiskAssets(t, d, col, len(cfg.AggregateMetadata), wantCodec, minChunks, maxChunks)
+
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	dir := d.Dir()
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close before reopen: %v", err)
+	}
+	dbClosed = true
+
+	// Restore default chunk size before reopen so decoding proves independence
+	// from encoder chunk-size configuration.
+	tcamV5MinLZChunkSize = prevChunkSize
+
+	reopened, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("reopen DB: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reopenedCol, err := NewCollectionManager(reopened).OpenCollection(collectionName)
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+
+	tcamV57101InspectOnDiskAssets(t, reopened, reopenedCol, len(cfg.AggregateMetadata), wantCodec, minChunks, maxChunks)
+
+	queries := []struct {
+		name string
+		req  ColumnPhysicalQueryRequest
+	}{
+		{
+			name: "count",
+			req: ColumnPhysicalQueryRequest{
+				Kind:                  ColumnPhysicalQueryGroupCount,
+				GroupColumn:           "did",
+				AggregateMetadataName: "did_count",
+			},
+		},
+		{
+			name: "min",
+			req: ColumnPhysicalQueryRequest{
+				Kind:                  ColumnPhysicalQueryGroupMinInt64,
+				GroupColumn:           "did",
+				ValueColumn:           "time_us",
+				AggregateMetadataName: "min_time_us",
+			},
+		},
+		{
+			name: "max",
+			req: ColumnPhysicalQueryRequest{
+				Kind:                  ColumnPhysicalQueryGroupMaxInt64,
+				GroupColumn:           "did",
+				ValueColumn:           "time_us",
+				AggregateMetadataName: "max_time_us",
+			},
+		},
+		{
+			name: "span",
+			req: ColumnPhysicalQueryRequest{
+				Kind:                  ColumnPhysicalQueryGroupInt64Span,
+				GroupColumn:           "did",
+				ValueColumn:           "time_us",
+				AggregateMetadataName: "min_time_us",
+			},
+		},
+		{
+			name: "group_hour_count",
+			req: ColumnPhysicalQueryRequest{
+				Kind:                  ColumnPhysicalQueryGroupHourCount,
+				GroupColumn:           "did",
+				ValueColumn:           "time_us",
+				AggregateMetadataName: "did_hour_count",
+			},
+		},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			scanReq := tc.req
+			scanReq.AggregateMetadataName = ""
+			scanRes, err := reopenedCol.RunColumnPhysicalQuery(scanReq)
+			if err != nil {
+				t.Fatalf("baseline scan RunColumnPhysicalQuery(%s): %v", tc.name, err)
+			}
+			if scanRes.Diagnostics.StorageSource == ColumnPhysicalQueryStorageSourceAggregateMetadata || scanRes.Diagnostics.RowsScanned != rowCount {
+				t.Fatalf("baseline scan diagnostics=%+v want full scan over %d rows", scanRes.Diagnostics, rowCount)
+			}
+
+			metaRes, err := reopenedCol.RunColumnPhysicalQuery(tc.req)
+			if err != nil {
+				t.Fatalf("reopened metadata RunColumnPhysicalQuery(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(metaRes.Groups, scanRes.Groups) {
+				t.Fatalf("reopened RunColumnPhysicalQuery(%s) groups mismatch: got %d groups want %d groups", tc.name, len(metaRes.Groups), len(scanRes.Groups))
+			}
+			tcamV57101AssertAggregateMetadataDiagnostics(t, "reopened direct "+tc.name, metaRes.Diagnostics, rowCount)
+
+			runner, err := reopenedCol.PrepareColumnPhysicalQuery(tc.req)
+			if err != nil {
+				t.Fatalf("reopened PrepareColumnPhysicalQuery(%s): %v", tc.name, err)
+			}
+			defer func() { _ = runner.Close() }()
+			for run := 0; run < 2; run++ {
+				prepRes, err := runner.Run()
+				if err != nil {
+					t.Fatalf("reopened prepared Run(%s, run=%d): %v", tc.name, run, err)
+				}
+				if !reflect.DeepEqual(prepRes.Groups, scanRes.Groups) {
+					t.Fatalf("reopened prepared Run(%s, run=%d) groups mismatch: got %d groups want %d groups", tc.name, run, len(prepRes.Groups), len(scanRes.Groups))
+				}
+				tcamV57101AssertAggregateMetadataDiagnostics(t, fmt.Sprintf("reopened prepared %s run %d", tc.name, run), prepRes.Diagnostics, rowCount)
+			}
+		})
+	}
+}
+
+func TestColumnAggregateMetadataV5DiskReopenRawCompressedAndMultiChunk(t *testing.T) {
+	t.Run("raw_codec0", func(t *testing.T) {
+		tcamV57101RunDiskReopenCase(t, 16, 4, tcamV5CodecRaw, 0, 0, 0)
+	})
+
+	t.Run("compressed_single_chunk_codec1", func(t *testing.T) {
+		tcamV57101RunDiskReopenCase(t, 750, 500, tcamV5CodecMinLZChunked, 1, 1, 0)
+	})
+
+	t.Run("compressed_multi_chunk_codec1", func(t *testing.T) {
+		tcamV57101RunDiskReopenCase(t, 1200, 1000, tcamV5CodecMinLZChunked, 3, 0, 4096)
 	})
 }
 
