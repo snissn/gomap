@@ -86,11 +86,7 @@ func TestFixedPendingV2CanonicalOwnership(t *testing.T) {
 				t.Fatal(err)
 			}
 			actual, err := io.ReadAll(&fixedWALStream{file: w.f, state: state})
-			wantSyscalls := uint64(1)
-			if len(w.fixed.mmap) > 0 {
-				wantSyscalls = 0
-			}
-			if err != nil || !bytes.Equal(actual, want) || w.writeSyscalls.Load() != wantSyscalls || len(state.extents) != 1 {
+			if err != nil || !bytes.Equal(actual, want) || w.writeSyscalls.Load() != 1 || len(state.extents) != 1 {
 				t.Fatal("fixed encoding, physical write count or reopen changed", err)
 			}
 		})

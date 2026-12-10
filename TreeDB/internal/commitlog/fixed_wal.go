@@ -257,7 +257,6 @@ type fixedWALValidatedFrame struct {
 type fixedWAL struct {
 	identity                    [16]byte
 	capacity, physical, logical int64
-	mmap                        []byte
 	pending                     []byte
 	pendingLogical              int64
 	pendingPhysical             int64
@@ -269,23 +268,6 @@ type fixedWAL struct {
 	incomplete                  map[int64]*CommandWALIncompleteFrame
 	extents                     []fixedWALExtent         // Read/repair index populated by loadFixedWAL.
 	validatedFrames             []fixedWALValidatedFrame // Validated frame summaries populated by loadFixedWAL.
-}
-
-func (state *fixedWAL) tryMapWritable(file *os.File) {
-	if state == nil || state.mmap != nil || file == nil || state.capacity <= 0 {
-		return
-	}
-	if mapped, err := mapFixedWALWritable(file, state.capacity); err == nil && len(mapped) >= int(state.capacity) {
-		state.mmap = mapped
-	}
-}
-
-func (state *fixedWAL) closeMmap() {
-	if state == nil || len(state.mmap) == 0 {
-		return
-	}
-	unmapFixedWAL(state.mmap)
-	state.mmap = nil
 }
 
 func fixedWALAlign(n int64) int64 { return (n + fixedWALAlignment - 1) &^ (fixedWALAlignment - 1) }
@@ -1071,36 +1053,6 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		frameCRC = crc.Checksum(frame)
 	}
 	imageSize := int(end - state.physical)
-	if len(state.mmap) >= int(end) {
-		image := state.mmap[state.physical:end]
-		header := image[:fixedWALWitnessSize]
-		copy(header, fixedWALExtentMagic[:])
-		copy(header[8:24], state.identity[:])
-		binary.LittleEndian.PutUint64(header[24:32], uint64(state.physical))
-		binary.LittleEndian.PutUint64(header[32:40], uint64(state.logical))
-		binary.LittleEndian.PutUint64(header[40:48], uint64(len(frame)))
-		binary.LittleEndian.PutUint64(header[48:56], uint64(end))
-		binary.LittleEndian.PutUint64(header[56:64], lsn)
-		binary.LittleEndian.PutUint64(header[64:72], lsn)
-		binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-		clear(header[76:92]) // Reserved witness bytes stay canonical.
-		binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
-		copy(image[fixedWALWitnessSize:], frame)
-		padStart := fixedWALWitnessSize + len(frame)
-		footerStart := len(image) - fixedWALWitnessSize
-		if padStart < footerStart {
-			clear(image[padStart:footerStart]) // Alignment padding stays canonical zero.
-		}
-		footer := image[footerStart:]
-		copy(footer, header)
-		copy(footer, fixedWALEndMagic[:])
-		binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
-		w.observeWriteSyscalls(0, uint64(imageSize), 0, nil)
-		state.logical += int64(len(frame))
-		state.physical = end
-		state.lastLSN = lsn
-		return nil
-	}
 	if fixedWALSupportsPwritev && len(frame) >= 4096 {
 		var header [fixedWALWitnessSize]byte
 		copy(header[:], fixedWALExtentMagic[:])

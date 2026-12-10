@@ -460,9 +460,6 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	w.cipher = opts.Cipher
 	w.laneID = opts.LaneID
 	w.segmentID = opts.SegmentID
-	if w.fixed != nil {
-		w.fixed.tryMapWritable(w.f)
-	}
 	return w, nil
 }
 
@@ -986,13 +983,9 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 		}
 	}
 	old, oldFixed := w.f, w.fixed
-	oldFixed.closeMmap()
 	transferFixedWALPendingBuf(state, oldFixed)
 	w.f = file
 	w.fixed = state
-	if w.fixed != nil {
-		w.fixed.tryMapWritable(w.f)
-	}
 	w.containerSelection = selection
 	w.fileSink.file = file
 	w.resetBufioForContainer()
@@ -2641,11 +2634,6 @@ func (w *Writer) Close() error {
 	if w == nil || w.f == nil {
 		return nil
 	}
-	defer func() {
-		if w.fixed != nil {
-			w.fixed.closeMmap()
-		}
-	}()
 	if w.enc != nil {
 		w.enc.Close()
 		w.enc = nil

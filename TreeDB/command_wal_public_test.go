@@ -1456,9 +1456,6 @@ func TestPublicCommandWALWriteThenDirtyWriteSyncDurabilityLedger(t *testing.T) {
 
 			after := db.Stats()
 			for key, want := range publicCommandWALDurableShapeExpectedCounters("write_then_dirty_write_sync", tc.forcedPointers, DurabilityWALOnRelaxed) {
-				if key == "treedb.command_wal.write.syscalls_total" && after["treedb.command_wal.writer.container"] == "fixed" {
-					want = 0
-				}
 				requirePublicStatDelta(t, before, after, key, want)
 			}
 			if err := db.Close(); err != nil {
@@ -4382,9 +4379,6 @@ func benchmarkPublicCommandWALDurableShape(b *testing.B, forcedPointers bool, sh
 	after := db.Stats()
 	for key, want := range perIteration {
 		expected := want * uint64(b.N)
-		if key == "treedb.command_wal.write.syscalls_total" && after["treedb.command_wal.writer.container"] == "fixed" {
-			expected = 0
-		}
 		if key == "treedb.command_wal.file_sync.calls_total" {
 			// Each durable rotation also stabilizes its closed predecessor.
 			// Keep the production segment target and charge those actual syncs;

@@ -142,10 +142,6 @@ func TestCommandWALRuntimeStatsExposeAppendPaths(t *testing.T) {
 	}
 
 	stats := db.Stats()
-	wantWriteSyscalls := uint64(3)
-	if stats["treedb.command_wal.writer.container"] == "fixed" {
-		wantWriteSyscalls = 0
-	}
 	for key, want := range map[string]uint64{
 		"treedb.command_wal.append.count_total":            3,
 		"treedb.command_wal.append.point.count_total":      1,
@@ -158,7 +154,7 @@ func TestCommandWALRuntimeStatsExposeAppendPaths(t *testing.T) {
 		"treedb.command_wal.flush.payload.count_total":     1,
 		"treedb.command_wal.sync.entry_scan.count_total":   1,
 		"treedb.command_wal.sync.barrier.count_total":      0,
-		"treedb.command_wal.write.syscalls_total":          wantWriteSyscalls,
+		"treedb.command_wal.write.syscalls_total":          3,
 		"treedb.command_wal.write.errors_total":            0,
 		"treedb.command_wal.file_sync.calls_total":         1,
 		"treedb.command_wal.file_sync.errors_total":        0,
