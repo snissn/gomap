@@ -781,3 +781,59 @@ func TestFixedWALDirectMmapPointEncode_ZeroPendingAndParity(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadFixedWALMapped_PreSizesSlicesFromRelaxedFrontier verifies that
+// loadFixedWALMapped pre-sizes extents and validatedFrames from the header
+// relaxedFrontier on the first extent, avoiding repeated growslice churn
+// during cleanup scans of fixed WAL segments with many extents.
+func TestLoadFixedWALMapped_PreSizesSlicesFromRelaxedFrontier(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() {
+		t.Skip("fixed WAL writable mmap unsupported on this platform")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "commit-l0-000001.log")
+	w, err := NewFixedWriterWithCapacity(path, 512<<10)
+	if err != nil {
+		t.Fatalf("NewFixedWriterWithCapacity: %v", err)
+	}
+	const count = 400
+	env := fixedWALLifecycleFrame(t, 128)
+	env.DurabilityClass = CommandDurabilityRelaxed
+	for lsn := uint64(1); lsn <= count; lsn++ {
+		env.LSN = lsn
+		if err := w.AppendCommandV2(env); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommandV2(%d): %v", lsn, err)
+		}
+		if err := w.Flush(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Flush(%d): %v", lsn, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	allocs := testing.AllocsPerRun(20, func() {
+		st, _, err := loadFixedWAL(f)
+		if err != nil {
+			t.Fatalf("loadFixedWAL: %v", err)
+		}
+		if st == nil || len(st.extents) != count || len(st.validatedFrames) != count {
+			t.Fatalf("unexpected loaded state: extents=%d validated=%d want %d", len(st.extents), len(st.validatedFrames), count)
+		}
+	})
+	t.Logf("loadFixedWAL(400 extents) allocs/op=%.1f", allocs)
+	// Without pre-sizing, 400 appends trigger ~10 growslice allocations each
+	// for extents and validatedFrames (~25+ allocs/op). With pre-sizing, total
+	// allocs/op stays bounded under 12.
+	if allocs > 12 {
+		t.Fatalf("loadFixedWAL allocs/op=%.1f exceeds pre-sized budget 12", allocs)
+	}
+}

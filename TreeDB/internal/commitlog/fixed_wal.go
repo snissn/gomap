@@ -884,6 +884,16 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		copy(expected[:], fixedWALEndMagic[:])
 		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
+		if len(state.extents) == 0 && state.relaxedFrontier > fixedWALHeaderSize && end > pos {
+			est := int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
+			if est < 64 {
+				est = 64
+			} else if est > 8192 {
+				est = 8192
+			}
+			state.extents = make([]fixedWALExtent, 0, est)
+			state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
+		}
 		first, last, extentCRC, frames, frameErr := validateFixedWALFramesWithSummary(payload, start, state.validatedFrames)
 		if frameErr == nil && extentCRC == wantExtentCRC {
 			// Narrow C reconstructs redundant framing only after the entire
@@ -1018,6 +1028,16 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		copy(expected[:], fixedWALEndMagic[:])
 		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
+		if len(state.extents) == 0 && state.relaxedFrontier > fixedWALHeaderSize && end > pos {
+			est := int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
+			if est < 64 {
+				est = 64
+			} else if est > 8192 {
+				est = 8192
+			}
+			state.extents = make([]fixedWALExtent, 0, est)
+			state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
+		}
 		first, last, extentCRC, frames, frameErr := validateFixedWALFramesWithSummary(payload, start, state.validatedFrames)
 		if frameErr == nil && extentCRC == wantExtentCRC {
 			if !bytes.Equal(footer, expected[:]) {
