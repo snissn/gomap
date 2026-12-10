@@ -13,11 +13,14 @@ import (
 )
 
 const (
-	defaultPublicCommandWALGroupDelay        = 200 * time.Microsecond
-	defaultPublicCommandWALGroupPeerDelay    = 3500 * time.Microsecond
-	defaultPublicCommandWALGroupPeerMaxDelay = 6 * time.Millisecond
-	defaultPublicCommandWALGroupMaxCommits   = 64
-	defaultPublicCommandWALGroupMaxBytes     = 32 << 20
+	defaultPublicCommandWALGroupDelay            = 200 * time.Microsecond
+	defaultPublicCommandWALGroupPeerDelay        = 3500 * time.Microsecond
+	defaultPublicCommandWALGroupPeerMaxDelay     = 6 * time.Millisecond
+	defaultPublicCommandWALGroupBulkMinBytes     = 64 << 10
+	defaultPublicCommandWALGroupBulkPeerDelay    = 10 * time.Millisecond
+	defaultPublicCommandWALGroupBulkPeerMaxDelay = 20 * time.Millisecond
+	defaultPublicCommandWALGroupMaxCommits       = 64
+	defaultPublicCommandWALGroupMaxBytes         = 32 << 20
 )
 
 type publicCommandWALGroupCommit struct {
@@ -47,6 +50,9 @@ type publicCommandWALGroupCommit struct {
 	delay                    time.Duration
 	peerDelay                time.Duration
 	peerMaxDelay             time.Duration
+	bulkPeerMinBytes         int
+	bulkPeerDelay            time.Duration
+	bulkPeerMaxDelay         time.Duration
 	maxCommits               int
 	maxBytes                 int
 	testBeforeSync           func(groupSize int)
@@ -852,7 +858,34 @@ type publicCommandWALCapturedGroup struct {
 	err                     error
 }
 
+func (group *publicCommandWALGroupCommit) bulkPeerWaitActiveLocked() bool {
+	hasPeerOverride := group.peerDelay > 0 || group.peerMaxDelay > 0
+	hasBulkOverride := group.bulkPeerMinBytes > 0 || group.bulkPeerDelay > 0 || group.bulkPeerMaxDelay > 0
+	if hasPeerOverride && !hasBulkOverride {
+		return false
+	}
+	bulkMinBytes := group.bulkPeerMinBytes
+	if bulkMinBytes <= 0 {
+		bulkMinBytes = defaultPublicCommandWALGroupBulkMinBytes
+	}
+	return group.pendingBytes >= bulkMinBytes
+}
+
 func (group *publicCommandWALGroupCommit) peerWaitLimitsLocked() (peerDelay, peerMaxDelay time.Duration) {
+	if group.bulkPeerWaitActiveLocked() {
+		peerDelay = group.bulkPeerDelay
+		if peerDelay <= 0 {
+			peerDelay = defaultPublicCommandWALGroupBulkPeerDelay
+		}
+		peerMaxDelay = group.bulkPeerMaxDelay
+		if peerMaxDelay <= 0 {
+			peerMaxDelay = defaultPublicCommandWALGroupBulkPeerMaxDelay
+		}
+		if peerMaxDelay < peerDelay {
+			peerMaxDelay = peerDelay
+		}
+		return peerDelay, peerMaxDelay
+	}
 	peerDelay = group.peerDelay
 	if peerDelay <= 0 {
 		peerDelay = defaultPublicCommandWALGroupPeerDelay
@@ -903,8 +936,8 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	var delay time.Duration
 	var waitingPeer bool
 	var observedCount int
-	var peerDelay time.Duration
-	var capDeadline time.Time
+	var observedBulk bool
+	var waitStart time.Time
 	if !immediate {
 		delay = time.Until(group.pendingDeadline)
 		if !group.pendingTriggered &&
@@ -921,8 +954,8 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 			// to 0) so staggered producers share one fdatasync instead of
 			// fracturing into tiny waves when serial commit work exceeds the
 			// 200us idle delay or a prior fdatasync expired pendingDeadline.
-			var peerMaxDelay time.Duration
-			peerDelay, peerMaxDelay = group.peerWaitLimitsLocked()
+			observedBulk = group.bulkPeerWaitActiveLocked()
+			peerDelay, peerMaxDelay := group.peerWaitLimitsLocked()
 			if delay < peerDelay {
 				delay = peerDelay
 			}
@@ -931,7 +964,7 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 			}
 			waitingPeer = true
 			observedCount = group.pendingCount
-			capDeadline = time.Now().Add(peerMaxDelay)
+			waitStart = time.Now()
 		} else if delay <= 0 && group.pendingCount == 1 && !group.pendingTriggered &&
 			tdb.cached != nil && tdb.cached.COWMode() &&
 			group.durableIntents.Load() > 0 &&
@@ -1019,19 +1052,31 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 						!group.pendingSealed &&
 						group.pendingCount < group.maxCommits &&
 						group.pendingBytes < group.maxBytes &&
-						group.durableIntents.Load() > 0 &&
-						group.pendingCount > observedCount &&
-						!group.pendingLastJoin.IsZero() {
-						now := time.Now()
-						target := group.pendingLastJoin.Add(peerDelay)
-						if target.After(capDeadline) {
-							target = capDeadline
+						group.durableIntents.Load() > 0 {
+						bulkActive := group.bulkPeerWaitActiveLocked()
+						peerDelay, peerMaxDelay := group.peerWaitLimitsLocked()
+						capDeadline := waitStart.Add(peerMaxDelay)
+						var target time.Time
+						if group.pendingCount > observedCount && !group.pendingLastJoin.IsZero() {
+							target = group.pendingLastJoin.Add(peerDelay)
 						}
-						if nextDelay := target.Sub(now); nextDelay > 0 {
-							observedCount = group.pendingCount
-							timer.Reset(nextDelay)
-							group.mu.Unlock()
-							continue
+						if bulkActive && !observedBulk {
+							bulkTarget := waitStart.Add(peerDelay)
+							if target.IsZero() || bulkTarget.After(target) {
+								target = bulkTarget
+							}
+						}
+						if !target.IsZero() {
+							if target.After(capDeadline) {
+								target = capDeadline
+							}
+							if nextDelay := target.Sub(time.Now()); nextDelay > 0 {
+								observedCount = group.pendingCount
+								observedBulk = bulkActive
+								timer.Reset(nextDelay)
+								group.mu.Unlock()
+								continue
+							}
 						}
 					}
 					if !group.pendingTriggered {
