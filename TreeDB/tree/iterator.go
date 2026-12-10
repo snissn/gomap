@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/node"
@@ -40,6 +41,7 @@ type iteratorReusableBuffers struct {
 	prefetchKeyScratch []byte
 	ptrScratch         []byte
 	leafRefScratch     []byte
+	nodeKeyScratch     []byte
 	keyScratch         []byte
 }
 
@@ -453,6 +455,7 @@ func (it *Iterator) captureReusableBuffers() iteratorReusableBuffers {
 		prefetchKeyScratch: it.prefetchKeyScratch,
 		ptrScratch:         it.ptrScratch,
 		leafRefScratch:     it.leafRefScratch,
+		nodeKeyScratch:     it.nodeKeyScratch,
 		keyScratch:         it.leafState.keyScratch,
 	}
 }
@@ -468,6 +471,7 @@ func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 	buf.prefetchKeyScratch = retainSliceCap(it.prefetchKeyScratch, iteratorPoolMaxScratchBytes)
 	buf.ptrScratch = retainSliceCap(it.ptrScratch, iteratorPoolMaxScratchBytes)
 	buf.leafRefScratch = retainSliceCap(it.leafRefScratch, page.PageSize)
+	buf.nodeKeyScratch = retainSliceCap(it.nodeKeyScratch, iteratorPoolMaxScratchBytes)
 	buf.keyScratch = retainSliceCap(it.leafState.keyScratch, iteratorPoolMaxScratchBytes)
 	return buf
 }
@@ -484,6 +488,7 @@ func (it *Iterator) installReusableBuffers(buf iteratorReusableBuffers) {
 	it.prefetchKeyScratch = buf.prefetchKeyScratch[:0]
 	it.ptrScratch = buf.ptrScratch[:0]
 	it.leafRefScratch = buf.leafRefScratch[:0]
+	it.nodeKeyScratch = buf.nodeKeyScratch[:0]
 	it.leafState.keyScratch = buf.keyScratch[:0]
 }
 
@@ -691,6 +696,11 @@ func (it *Iterator) seek(key []byte) {
 }
 
 func (it *Iterator) resetStack() {
+	if !it.owned {
+		for i := range it.stack {
+			it.reclaimNodeKeyScratch(&it.stack[i].Node)
+		}
+	}
 	if it.owned {
 		it.stack = it.ownedStack[:0]
 	} else {
@@ -1074,6 +1084,9 @@ func (it *Iterator) Close() error {
 		*it = Iterator{}
 		return nil
 	}
+	for i := range it.stack {
+		it.reclaimNodeKeyScratch(&it.stack[i].Node)
+	}
 	buf := it.trimReusableBuffers()
 	*it = Iterator{}
 	it.installReusableBuffers(buf)
@@ -1081,10 +1094,33 @@ func (it *Iterator) Close() error {
 	return nil
 }
 
+func sliceOverlapsBacking(a, b []byte) bool {
+	if len(a) == 0 || cap(b) == 0 {
+		return false
+	}
+	bFull := b[:cap(b)]
+	aStart := uintptr(unsafe.Pointer(&a[0]))
+	aEnd := aStart + uintptr(len(a))
+	bStart := uintptr(unsafe.Pointer(&bFull[0]))
+	bEnd := bStart + uintptr(len(bFull))
+	return aStart < bEnd && bStart < aEnd
+}
+
+func (it *Iterator) preserveAliasedSeekKey(key []byte) []byte {
+	if it == nil || it.owned || len(key) == 0 {
+		return key
+	}
+	if sliceOverlapsBacking(key, it.nodeKeyScratch) || sliceOverlapsBacking(key, it.currKey) {
+		return append([]byte(nil), key...)
+	}
+	return key
+}
+
 func (it *Iterator) Seek(key []byte) {
 	if it.emptyDomain {
 		return
 	}
+	key = it.preserveAliasedSeekKey(key)
 	if it.reverse {
 		it.seekReverse(key)
 		return
@@ -1182,6 +1218,29 @@ func (it *Iterator) Domain() (start, end []byte) {
 	return it.start, it.end
 }
 
+func (it *Iterator) attachNodeKeyScratch(n *node.Node) {
+	if it == nil || n == nil {
+		return
+	}
+	if it.owned {
+		n.SetFixedKeyScratch(it.nodeKeyScratch)
+		return
+	}
+	if cap(it.nodeKeyScratch) == 0 {
+		it.nodeKeyScratch = make([]byte, 0, 256)
+	}
+	n.SetKeyScratch(it.nodeKeyScratch)
+}
+
+func (it *Iterator) reclaimNodeKeyScratch(n *node.Node) {
+	if it == nil || it.owned || n == nil {
+		return
+	}
+	if s := n.TakeKeyScratch(); cap(s) > cap(it.nodeKeyScratch) {
+		it.nodeKeyScratch = s[:0]
+	}
+}
+
 func (it *Iterator) loadNode(pageID uint64) (node.Node, error) {
 	return it.loadNodeRef(page.PageChildRef(pageID))
 }
@@ -1243,6 +1302,7 @@ func (it *Iterator) loadNodeRef(ref page.ChildRef) (node.Node, error) {
 		} else {
 			it.leafRefScratch = it.leafRefScratch[:0]
 		}
+		it.attachNodeKeyScratch(&n)
 		return n, nil
 	}
 	if ref.Kind == page.ChildRefLeafLog && it.vlogAppender != nil {
@@ -1260,11 +1320,12 @@ func (it *Iterator) loadNodeRef(ref page.ChildRef) (node.Node, error) {
 			return node.Node{}, err
 		}
 		it.leafRefScratch = data[:0]
+		it.attachNodeKeyScratch(&n)
 		return n, nil
 	}
 	n, err := it.tree.loadChildRefView(ref, it.verifyAlways, true)
-	if err == nil && it.owned {
-		n.SetFixedKeyScratch(it.nodeKeyScratch)
+	if err == nil {
+		it.attachNodeKeyScratch(&n)
 	}
 	return n, err
 }
