@@ -1381,6 +1381,97 @@ func readAtWithDictCipherToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC b
 		return nil, false, ErrCorrupt
 	}
 	start := int64(ptr.Offset - 4)
+	if hint := page.ValuePtrRecordLength(ptr); hint > uint32(headerWithoutCRC) && (verifyCRC || !page.ValuePtrIsGrouped(ptr)) {
+		hintValueLen := hint - uint32(headerWithoutCRC)
+		if !recordSizeExceedsMax(hintValueLen) {
+			totalLen := HeaderSize + int(hintValueLen)
+			recScratch := getScratch(totalLen)
+			rec := recScratch[:totalLen]
+			if _, err := f.ReadAt(rec, start); err == nil {
+				header := rec[:HeaderSize]
+				crcVal := binary.LittleEndian.Uint32(header[0:4])
+				version := header[4]
+				if version != Version {
+					putScratch(recScratch)
+					return nil, false, ErrCorrupt
+				}
+				flags := header[5]
+				valueLen := binary.LittleEndian.Uint32(header[16:20])
+				if recordSizeExceedsMax(valueLen) {
+					putScratch(recScratch)
+					return nil, false, ErrRecordTooLarge
+				}
+				expectedLen := uint32(headerWithoutCRC) + valueLen
+				if expectedLen != hint {
+					putScratch(recScratch)
+					return nil, false, ErrCorrupt
+				}
+				if verifyCRC {
+					if crc.Checksum(rec[4:]) != crcVal {
+						putScratch(recScratch)
+						return nil, false, ErrCorrupt
+					}
+				}
+				payload := rec[HeaderSize:]
+				if flags&recordFlagGrouped == 0 && !page.ValuePtrIsGrouped(ptr) {
+					if templateLookup != nil && templ.IsEncodedPayload(payload) {
+						decoded, err := templ.DecodePayloadAppend(nil, payload, func(id uint64) (templ.TemplateDef, error) {
+							return resolveTemplateDef(id, templateLookup, templateCache)
+						}, templateOpts)
+						putScratch(recScratch)
+						if err != nil {
+							return nil, false, err
+						}
+						decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), decoded, nil)
+						if err != nil {
+							return nil, false, err
+						}
+						return decoded, false, nil
+					}
+					val, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), payload, dst)
+					if err != nil {
+						putScratch(recScratch)
+						return nil, false, err
+					}
+					if compactDecoded {
+						if compactUsedDst || !sliceAliasesBytes(payload, val) {
+							putScratch(recScratch)
+						}
+						return val, compactUsedDst, nil
+					}
+					if dst != nil && cap(dst) >= len(payload) {
+						out := dst[:len(payload)]
+						copy(out, payload)
+						putScratch(recScratch)
+						return out, true, nil
+					}
+					out := make([]byte, len(payload))
+					copy(out, payload)
+					putScratch(recScratch)
+					return out, false, nil
+				}
+				val, usedDst, err := decodeRecordWithCipherToScratch((*[HeaderSize]byte)(header), payload, ptr, false, dictLookup, templateLookup, templateCache, templateOpts, fc, dst, getScratch, putScratch)
+				if err != nil {
+					putScratch(recScratch)
+					return nil, false, err
+				}
+				val, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), val, dst)
+				if err != nil {
+					putScratch(recScratch)
+					return nil, false, err
+				}
+				finalUsedDst := usedDst
+				if compactDecoded {
+					finalUsedDst = compactUsedDst
+				}
+				if finalUsedDst || !sliceAliasesBytes(payload, val) {
+					putScratch(recScratch)
+				}
+				return val, finalUsedDst, nil
+			}
+			putScratch(recScratch)
+		}
+	}
 	header := getHeaderScratch()
 	defer putHeaderScratch(header)
 	if _, err := f.ReadAt(header[:], start); err != nil {
