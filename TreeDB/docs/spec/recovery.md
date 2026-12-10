@@ -733,8 +733,8 @@ strict proof requirements holds:
    `CommandDurabilityRelaxed` and `LSN <= appliedLSN`, and any inspectable
    terminal-tail or incomplete-frame envelope also has
    `CommandDurabilityRelaxed` and `LSN <= appliedLSN`. A damaged non-active
-   segment with zero decoded frames is eligible only when opening with
-   `DurabilityWALOnRelaxed`.
+   segment with zero decoded frames is eligible only when opening in the
+   `command_wal_relaxed` profile.
 2. **Strict same-lane upper-bound coverage proof**: A later segment in the
    **same lane** (`seq > candidate.seq`) MUST have a valid complete decoded
    first frame with `firstLSN <= appliedLSN + 1` (and strictly greater than any
