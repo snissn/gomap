@@ -324,6 +324,21 @@ func (d *DB) Checkpoint() error { return d.DB.Checkpoint() }
 
 func (d *DB) VacuumIndexOnline(ctx context.Context) error { return d.DB.VacuumIndexOnline(ctx) }
 
+func (d *DB) CompactStorage(ctx context.Context) error {
+	if d == nil || d.DB == nil {
+		return kvstore.ErrUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := d.DB.CompactStorage(ctx, treedb.CompactStorageOptions{
+		Mode: treedb.CompactStorageFull,
+	})
+	return err
+}
+
+var _ kvstore.Compactor = (*DB)(nil)
+
 func (d *DB) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	it, err := d.DB.Iterator(start, end)
 	if err != nil {

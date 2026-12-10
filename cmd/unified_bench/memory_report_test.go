@@ -1,0 +1,285 @@
+package main
+
+import (
+	"context"
+	"math"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snissn/gomap/kvstore"
+)
+
+func memReportWriteSampleKeys(t *testing.T, db kvstore.DB, n int) {
+	t.Helper()
+	val := []byte(strings.Repeat("v", 128))
+	for i := 0; i < n; i++ {
+		k := []byte("memreport-key-" + strings.Repeat("0", 4) + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)%10)) + string(rune('0'+i%10)))
+		if err := db.Set(k, val); err != nil {
+			t.Fatalf("set %d on %s: %v", i, db.Name(), err)
+		}
+	}
+}
+
+func TestMemReport_CompactorDispatch(t *testing.T) {
+	engines := []struct {
+		name    string
+		factory func(string) (kvstore.DB, error)
+	}{
+		{name: "treedb", factory: NewTreeDB},
+		{name: "pebble", factory: NewPebble},
+		{name: "leveldb", factory: NewLevelDB},
+	}
+
+	for _, tc := range engines {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := tc.factory(dir)
+			if err != nil {
+				t.Fatalf("open %s: %v", tc.name, err)
+			}
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Errorf("close %s: %v", tc.name, err)
+				}
+			}()
+
+			compactor, ok := db.(kvstore.Compactor)
+			if !ok {
+				t.Fatalf("%s (%T) does not implement kvstore.Compactor", tc.name, db)
+			}
+			memReportWriteSampleKeys(t, db, 64)
+			if err := compactor.CompactStorage(context.Background()); err != nil {
+				t.Fatalf("CompactStorage on %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestMemReport_ParseProcStatusKB(t *testing.T) {
+	sample := []byte("Name:\tunified-bench\nVmPeak:\t  512000 kB\nVmHWM:\t   98304 kB\nVmRSS:\t   65536 kB\nThreads:\t8\n")
+
+	rss, ok, err := parseProcStatusKB(sample, "VmRSS:")
+	if err != nil || !ok {
+		t.Fatalf("parseProcStatusKB VmRSS: ok=%v err=%v", ok, err)
+	}
+	if want := uint64(65536) * 1024; rss != want {
+		t.Fatalf("VmRSS = %d, want %d", rss, want)
+	}
+
+	hwm, ok, err := parseProcStatusKB(sample, "VmHWM:")
+	if err != nil || !ok {
+		t.Fatalf("parseProcStatusKB VmHWM: ok=%v err=%v", ok, err)
+	}
+	if want := uint64(98304) * 1024; hwm != want {
+		t.Fatalf("VmHWM = %d, want %d", hwm, want)
+	}
+
+	if _, ok, err := parseProcStatusKB(sample, "VmMissing:"); err == nil || ok {
+		t.Fatalf("expected error for missing field, got ok=%v err=%v", ok, err)
+	}
+
+	if _, ok, err := parseProcStatusKB([]byte("VmRSS:\n"), "VmRSS:"); err == nil || ok {
+		t.Fatalf("expected error for malformed line, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMemReport_PeakRSSPlatformSupport(t *testing.T) {
+	peak, ok, err := peakRSSBytes()
+	switch runtime.GOOS {
+	case "linux", "darwin":
+		if err != nil {
+			t.Fatalf("peakRSSBytes on %s: %v", runtime.GOOS, err)
+		}
+		if !ok || peak == 0 {
+			t.Fatalf("peakRSSBytes on %s = (%d, %v), want positive bytes", runtime.GOOS, peak, ok)
+		}
+	default:
+		if err != nil || ok || peak != 0 {
+			t.Fatalf("peakRSSBytes on %s = (%d, %v, %v), want (0, false, nil)", runtime.GOOS, peak, ok, err)
+		}
+	}
+}
+
+func TestMemReport_ComputeTestAllocMetrics(t *testing.T) {
+	before := runtime.MemStats{TotalAlloc: 1000, Mallocs: 10}
+	after := runtime.MemStats{TotalAlloc: 5000, Mallocs: 30}
+
+	got := computeTestAllocMetrics(before, after, 100)
+	if got.TotalAllocBytes != 4000 || got.Mallocs != 20 || got.Ops != 100 {
+		t.Fatalf("unexpected raw deltas: %+v", got)
+	}
+	if got.BytesPerOp != 40.0 || got.AllocsPerOp != 0.2 {
+		t.Fatalf("unexpected per-op metrics: B/op=%v allocs/op=%v", got.BytesPerOp, got.AllocsPerOp)
+	}
+
+	zeroOps := computeTestAllocMetrics(before, after, 0)
+	if zeroOps.BytesPerOp != 0 || zeroOps.AllocsPerOp != 0 {
+		t.Fatalf("expected zero per-op metrics when ops=0, got %+v", zeroOps)
+	}
+}
+
+func TestMemReport_BuildIsolatedChildArgs(t *testing.T) {
+	parent := []string{
+		"-dbs", "treedb,pebble",
+		"-exclude-dbs=leveldb",
+		"-keys", "50000",
+		"-profile", "fast",
+		"-isolate-db-processes",
+		"-compact-after-run",
+		"-progress=true",
+		"-format", "markdown",
+		"-test", "batch_write,random_read",
+	}
+
+	got := buildIsolatedChildArgs(parent, "pebble", "/tmp/pebble.json", 20000)
+	want := []string{
+		"-profile", "fast",
+		"-compact-after-run",
+		"-test", "batch_write,random_read",
+		"-dbs=pebble",
+		"-keys=20000",
+		"-isolate-db-processes=false",
+		"-progress=false",
+		"-isolated-result-json=/tmp/pebble.json",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("buildIsolatedChildArgs mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestMemReport_IsolatedJSONRoundTripAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "treedb.json")
+	pathB := filepath.Join(dir, "pebble.json")
+
+	runA := BenchRun{
+		Config: BenchConfig{Keys: 1000, CompactAfterRun: true},
+		Instances: []*DBInstance{
+			{Name: "treedb", Wrapper: &stubBenchDB{name: "TreeDB"}, Dir: "/tmp/t"},
+		},
+		TestOrder:    []string{"batch_write", "random_read"},
+		DisplayNames: map[string]string{"batch_write": "Batch Write", "random_read": "Random Read"},
+		Results: map[string]map[string]float64{
+			"batch_write": {"TreeDB": 120000},
+			"random_read": {"TreeDB": 250000},
+		},
+		DiskUsage: map[string]dirDiskUsage{
+			"TreeDB": {TotalBytes: 2 << 20, TotalFiles: 5},
+		},
+		CompactionReport: map[string]dbCompactionReport{
+			"TreeDB": {Supported: true, BeforeBytes: 4 << 20, AfterBytes: 2 << 20, CompactMs: 12.5},
+		},
+		MemoryUsage: map[string]dbMemoryReport{
+			"TreeDB": {HeapAllocBytes: 10 << 20, HeapInuseBytes: 16 << 20, LiveRSSBytes: 32 << 20, LiveRSSValid: true, PeakRSSBytes: 48 << 20, PeakRSSValid: true, Isolated: true},
+		},
+		TestAllocs: map[string]map[string]testAllocMetrics{
+			"batch_write": {"TreeDB": {TotalAllocBytes: 100000, Mallocs: 1000, Ops: 1000, BytesPerOp: 100, AllocsPerOp: 1.0}},
+			"random_read": {"TreeDB": {TotalAllocBytes: 64000, Mallocs: 500, Ops: 1000, BytesPerOp: 64, AllocsPerOp: 0.5}},
+		},
+	}
+
+	runB := BenchRun{
+		Config: BenchConfig{Keys: 1000, CompactAfterRun: true},
+		Instances: []*DBInstance{
+			{Name: "pebble", Wrapper: &stubBenchDB{name: "Pebble"}, Dir: "/tmp/p"},
+		},
+		TestOrder:    []string{"batch_write", "random_read"},
+		DisplayNames: map[string]string{"batch_write": "Batch Write", "random_read": "Random Read"},
+		Results: map[string]map[string]float64{
+			"batch_write": {"Pebble": 95000},
+			"random_read": {"Pebble": math.NaN()},
+		},
+		DiskUsage: map[string]dirDiskUsage{
+			"Pebble": {TotalBytes: 3 << 20, TotalFiles: 4},
+		},
+		CompactionReport: map[string]dbCompactionReport{
+			"Pebble": {Supported: true, BeforeBytes: 5 << 20, AfterBytes: 3 << 20, CompactMs: 9.2},
+		},
+		MemoryUsage: map[string]dbMemoryReport{
+			"Pebble": {HeapAllocBytes: 12 << 20, HeapInuseBytes: 18 << 20, PeakRSSBytes: 40 << 20, PeakRSSValid: true, Isolated: true},
+		},
+		TestAllocs: map[string]map[string]testAllocMetrics{
+			"batch_write": {"Pebble": {TotalAllocBytes: 200000, Mallocs: 2000, Ops: 1000, BytesPerOp: 200, AllocsPerOp: 2.0}},
+		},
+	}
+
+	if err := writeIsolatedBenchRunJSON(pathA, runA); err != nil {
+		t.Fatalf("write runA: %v", err)
+	}
+	if err := writeIsolatedBenchRunJSON(pathB, runB); err != nil {
+		t.Fatalf("write runB: %v", err)
+	}
+
+	pA, err := readIsolatedBenchRunJSON(pathA)
+	if err != nil {
+		t.Fatalf("read runA: %v", err)
+	}
+	pB, err := readIsolatedBenchRunJSON(pathB)
+	if err != nil {
+		t.Fatalf("read runB: %v", err)
+	}
+
+	merged := mergeIsolatedBenchRuns(BenchConfig{Keys: 1000, CompactAfterRun: true}, []isolatedBenchRunPayload{pA, pB})
+	if len(merged.Instances) != 2 {
+		t.Fatalf("merged instances = %d, want 2", len(merged.Instances))
+	}
+	if merged.Results["batch_write"]["TreeDB"] != 120000 || merged.Results["batch_write"]["Pebble"] != 95000 {
+		t.Fatalf("unexpected merged batch_write results: %+v", merged.Results["batch_write"])
+	}
+	if !math.IsNaN(merged.Results["random_read"]["Pebble"]) {
+		t.Fatalf("expected Pebble random_read to preserve NaN, got %v", merged.Results["random_read"]["Pebble"])
+	}
+	if len(merged.CompactionReport) != 2 || len(merged.MemoryUsage) != 2 {
+		t.Fatalf("expected 2 compaction & memory reports, got compact=%d mem=%d", len(merged.CompactionReport), len(merged.MemoryUsage))
+	}
+	if merged.TestAllocs["batch_write"]["Pebble"].BytesPerOp != 200 {
+		t.Fatalf("unexpected merged Pebble B/op: %+v", merged.TestAllocs["batch_write"]["Pebble"])
+	}
+
+	md := renderMarkdownSingle(merged)
+	for _, section := range []string{
+		"## Compaction & Disk Summary",
+		"## Memory Usage Summary",
+		"## Per-Test Allocations (B/op, allocs/op)",
+	} {
+		if !strings.Contains(md, section) {
+			t.Fatalf("markdown output missing section %q:\n%s", section, md)
+		}
+	}
+}
+
+func TestMemReport_RunBenchmarkPopulatesTelemetryAndCompaction(t *testing.T) {
+	cfg := BenchConfig{
+		Keys:            200,
+		ValueSize:       64,
+		BatchSize:       100,
+		ReadWorkers:     1,
+		RangeQueries:    10,
+		RangeSpan:       10,
+		ValuePattern:    "zero",
+		DBsArg:          "pebble",
+		TestsArg:        "batch_write,random_read",
+		SeedUsed:        1,
+		CompactAfterRun: true,
+	}
+	run, err := runBenchmark(cfg)
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+	if rep, ok := run.CompactionReport["Pebble"]; !ok || !rep.Supported || rep.BeforeBytes == 0 || rep.AfterBytes == 0 {
+		t.Fatalf("unexpected Pebble CompactionReport: ok=%v rep=%+v", ok, rep)
+	}
+	if mem, ok := run.MemoryUsage["Pebble"]; !ok || mem.HeapAllocBytes == 0 || !mem.Isolated {
+		t.Fatalf("unexpected Pebble MemoryUsage: ok=%v mem=%+v", ok, mem)
+	}
+	if alloc, ok := run.TestAllocs["batch_write"]["Pebble"]; !ok || alloc.Ops != 200 || alloc.TotalAllocBytes == 0 {
+		t.Fatalf("unexpected Pebble batch_write TestAllocs: ok=%v alloc=%+v", ok, alloc)
+	}
+	if est := estimateTestOpCount("full_scan", cfg, 10000, 100*time.Millisecond, nil, "Pebble"); est != 1000 {
+		t.Fatalf("estimateTestOpCount(full_scan) = %d, want 1000", est)
+	}
+}
