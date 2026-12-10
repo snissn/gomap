@@ -645,3 +645,139 @@ func TestFixedWALAtomicMmapRelaxedReconcilesStaleFrontierBeforeAppend(t *testing
 		t.Fatalf("unexpected frames: %+v", frames)
 	}
 }
+
+// TestFixedWALDirectMmapPointEncode_ZeroPendingAndParity verifies that relaxed
+// point Set/Delete commands encode directly into MAP_SHARED fixed-WAL extents
+// without allocating w.fixed.pending, while producing identical decodable V2
+// frames and keeping durable point writes on the pwrite path.
+func TestFixedWALDirectMmapPointEncode_ZeroPendingAndParity(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() {
+		t.Skip("fixed WAL writable mmap unsupported on this platform")
+	}
+	dir := t.TempDir()
+	j, err := openFixedTestCommandJournal(dir, CommandJournalOptions{})
+	if err != nil {
+		t.Fatalf("openFixedTestCommandJournal: %v", err)
+	}
+	defer j.Close()
+
+	j.mu.Lock()
+	hasMmap := j.writer != nil && j.writer.fixed != nil && len(j.writer.fixed.mmap) > 0
+	j.mu.Unlock()
+	if !hasMmap {
+		t.Fatalf("expected writable MAP_SHARED fixedWAL to be active")
+	}
+
+	key1 := []byte("arbitrary-general-key-alpha-12345")
+	val1 := bytes.Repeat([]byte("a"), 193)
+	key2 := []byte("arbitrary-general-key-beta-67890")
+
+	beforeStats := j.WriterDurabilityStats()
+	lsn1, flushed1, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpSet, key1, val1, 101, true, false, nil, nil)
+	if err != nil || !flushed1 || lsn1 != 1 {
+		t.Fatalf("relaxed Set: lsn=%d flushed=%v err=%v", lsn1, flushed1, err)
+	}
+	lsn2, flushed2, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpDelete, key2, nil, 102, true, false, nil, nil)
+	if err != nil || !flushed2 || lsn2 != 2 {
+		t.Fatalf("relaxed Delete: lsn=%d flushed=%v err=%v", lsn2, flushed2, err)
+	}
+
+	j.mu.Lock()
+	pendingCap := cap(j.writer.fixed.pending)
+	pendingLen := len(j.writer.fixed.pending)
+	frontier := j.writer.fixed.relaxedFrontier
+	physical := j.writer.fixed.physical
+	j.mu.Unlock()
+	if pendingCap != 0 || pendingLen != 0 {
+		t.Fatalf("direct mmap point encode should not allocate w.fixed.pending: len=%d cap=%d", pendingLen, pendingCap)
+	}
+	if frontier != physical || frontier <= fixedWALHeaderSize {
+		t.Fatalf("relaxedFrontier=%d physical=%d want equal > %d", frontier, physical, fixedWALHeaderSize)
+	}
+	afterRelaxed := j.WriterDurabilityStats()
+	if afterRelaxed.WriteSyscalls != beforeStats.WriteSyscalls {
+		t.Fatalf("relaxed direct mmap write syscalls delta=%d, want 0", afterRelaxed.WriteSyscalls-beforeStats.WriteSyscalls)
+	}
+	if afterRelaxed.WriteBytes <= beforeStats.WriteBytes {
+		t.Fatalf("expected positive write bytes accounting: before=%d after=%d", beforeStats.WriteBytes, afterRelaxed.WriteBytes)
+	}
+
+	// Durable point write must still use pwrite (1 syscall).
+	lsn3, flushed3, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityDurable, 0, RawKVOpSet, []byte("durable-point-key"), []byte("durable-val"), 103, true, true, nil, nil)
+	if err != nil || !flushed3 || lsn3 != 3 {
+		t.Fatalf("durable Set: lsn=%d flushed=%v err=%v", lsn3, flushed3, err)
+	}
+	afterDurable := j.WriterDurabilityStats()
+	if got := afterDurable.WriteSyscalls - afterRelaxed.WriteSyscalls; got != 1 {
+		t.Fatalf("durable point write syscalls delta=%d, want 1", got)
+	}
+
+	path := j.Path()
+	if err := j.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	frames, err := ScanCommandFramesV2(path, Options{})
+	if err != nil {
+		t.Fatalf("ScanCommandFramesV2: %v", err)
+	}
+	if len(frames) != 3 {
+		t.Fatalf("frame count=%d, want 3", len(frames))
+	}
+	ops1, err := DecodeRawKVBatchPayload(frames[0].Payload)
+	if err != nil || len(ops1) != 1 || ops1[0].Op != RawKVOpSet || !bytes.Equal(ops1[0].Key, key1) || !bytes.Equal(ops1[0].Value, val1) || ops1[0].Revision != 101 {
+		t.Fatalf("decoded frame 1=%+v err=%v", ops1, err)
+	}
+	ops2, err := DecodeRawKVBatchPayload(frames[1].Payload)
+	if err != nil || len(ops2) != 1 || ops2[0].Op != RawKVOpDelete || !bytes.Equal(ops2[0].Key, key2) || ops2[0].Revision != 102 {
+		t.Fatalf("decoded frame 2=%+v err=%v", ops2, err)
+	}
+	ops3, err := DecodeRawKVBatchPayload(frames[2].Payload)
+	if err != nil || len(ops3) != 1 || ops3[0].Op != RawKVOpSet || string(ops3[0].Key) != "durable-point-key" || string(ops3[0].Value) != "durable-val" || ops3[0].Revision != 103 {
+		t.Fatalf("decoded frame 3=%+v err=%v", ops3, err)
+	}
+
+	// Simulate a crash mid-direct-encode: witness prefix + frame bytes written
+	// at pos == relaxedFrontier, before extentCRC / headerCRC / footer / frontier
+	// are completed. Both mmap and buffered loaders must discard the tail cleanly.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	st, _, err := loadFixedWAL(f)
+	if err != nil || st == nil {
+		_ = f.Close()
+		t.Fatalf("loadFixedWAL: err=%v st=%+v", err, st)
+	}
+	var partialWitness [fixedWALWitnessSize]byte
+	copy(partialWitness[:], fixedWALExtentMagic[:])
+	copy(partialWitness[8:24], st.identity[:])
+	binary.LittleEndian.PutUint64(partialWitness[24:32], uint64(st.physical))
+	if _, err := f.WriteAt(partialWitness[:], st.physical); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt partial witness: %v", err)
+	}
+	if _, err := f.WriteAt([]byte("partial-direct-mmap-frame-payload"), st.physical+fixedWALWitnessSize); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt partial frame: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, buffered := range []bool{false, true} {
+		var restore func()
+		if buffered {
+			restore = durabilitycut.Install(func(durabilitycut.Event) error { return nil })
+		}
+		recovered, err := ScanCommandFramesV2(path, Options{})
+		if restore != nil {
+			restore()
+		}
+		if err != nil {
+			t.Fatalf("ScanCommandFramesV2 mid-direct-encode(buffered=%v): %v", buffered, err)
+		}
+		if len(recovered) != 3 {
+			t.Fatalf("recovered=%d want 3 (buffered=%v)", len(recovered), buffered)
+		}
+	}
+}
