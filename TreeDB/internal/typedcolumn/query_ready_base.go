@@ -939,7 +939,53 @@ func (p *QueryReadyBaseStreamingPlan) EmitToReadWriterAt(rw interface {
 	}, nil
 }
 
-func validateRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartDescriptor) (bool, error) {
+func validatePrimaryKeyColumnMatchesRowLocators(desc ColumnPartDescriptor, columns map[string]ColumnPartColumn, expectedIDAt func(partRow int) int64) error {
+	if len(desc.LogicalPrimaryKey) != 1 {
+		return fmt.Errorf("typedcolumn: row locator validation requires one logical primary key column, got %d", len(desc.LogicalPrimaryKey))
+	}
+	primaryColumnName := desc.LogicalPrimaryKey[0]
+	column, ok := columns[primaryColumnName]
+	if !ok {
+		return fmt.Errorf("typedcolumn: row locator validation missing primary key column %s", primaryColumnName)
+	}
+	if column.Definition.Type != ColumnTypeInt64 {
+		return fmt.Errorf("typedcolumn: row locator validation primary key column %s type=%s want int64", primaryColumnName, column.Definition.Type)
+	}
+	var reader GranuleReader
+	var scratch []int64
+	coveredRows := 0
+	for blockIndex, block := range column.Blocks {
+		values, err := reader.DecodeInt64Into(scratch[:0], block.Granule)
+		if err != nil {
+			return fmt.Errorf("typedcolumn: decode primary key column %s block %d: %w", primaryColumnName, blockIndex, err)
+		}
+		scratch = values
+		if len(values) != block.Descriptor.RowCount {
+			return fmt.Errorf("typedcolumn: primary key column %s block %d decoded rows=%d want %d", primaryColumnName, blockIndex, len(values), block.Descriptor.RowCount)
+		}
+		for rowOffset, primaryID := range values {
+			partRow := block.Descriptor.FirstRow + rowOffset
+			if partRow < 0 || partRow >= desc.RowCount {
+				return fmt.Errorf("typedcolumn: primary key column %s part row=%d outside rows=%d", primaryColumnName, partRow, desc.RowCount)
+			}
+			wantID := expectedIDAt(partRow)
+			if primaryID != wantID {
+				return fmt.Errorf("typedcolumn: row locator primary id %d points to part row %d want %d", wantID, partRow, primaryID)
+			}
+		}
+		coveredRows += len(values)
+	}
+	if coveredRows != desc.RowCount {
+		return fmt.Errorf("typedcolumn: primary key column %s covered %d rows want %d", primaryColumnName, coveredRows, desc.RowCount)
+	}
+	return nil
+}
+
+func validateRowLocatorForDensePartLocal(image ColumnPartImage, decoded *ColumnPart) (bool, error) {
+	if decoded == nil {
+		return false, nil
+	}
+	desc := decoded.Descriptor
 	sections := image.sectionsByKind(ColumnPartImageSectionRowLocators)
 	if len(sections) != 1 {
 		return false, nil
@@ -1007,6 +1053,11 @@ func validateRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartD
 		if rowCount > 0 && base != 0 {
 			return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", base, rowCount)
 		}
+		if err := validatePrimaryKeyColumnMatchesRowLocators(desc, decoded.Columns, func(partRow int) int64 {
+			return base + int64(partRow)
+		}); err != nil {
+			return true, err
+		}
 		return true, nil
 	case EncodingRowLocatorRuns:
 		data, err := image.rowLocatorSectionBytes(section)
@@ -1028,6 +1079,22 @@ func validateRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartD
 			if hi >= int64(desc.RowCount) {
 				return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", hi, desc.RowCount)
 			}
+		}
+		runIdx := 0
+		if err := validatePrimaryKeyColumnMatchesRowLocators(desc, decoded.Columns, func(partRow int) int64 {
+			partRowU64 := uint64(partRow)
+			if runIdx < len(runs) && (partRowU64 < runs[runIdx].partRowStart || partRowU64 >= runs[runIdx].partRowStart+runs[runIdx].rowCount) {
+				if runIdx+1 < len(runs) && partRowU64 >= runs[runIdx+1].partRowStart && partRowU64 < runs[runIdx+1].partRowStart+runs[runIdx+1].rowCount {
+					runIdx++
+				} else {
+					runIdx = sort.Search(len(runs), func(i int) bool {
+						return runs[i].partRowStart+runs[i].rowCount > partRowU64
+					})
+				}
+			}
+			return runs[runIdx].basePrimaryID + int64(partRowU64-runs[runIdx].partRowStart)
+		}); err != nil {
+			return true, err
 		}
 		return true, nil
 	case EncodingRowLocatorCompact:
@@ -1055,6 +1122,11 @@ func validateRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartD
 			}
 			seen[word] |= bit
 		}
+		if err := validatePrimaryKeyColumnMatchesRowLocators(desc, decoded.Columns, func(partRow int) int64 {
+			return int64(binary.LittleEndian.Uint64(data[rowLocatorCompactHeaderBytes+partRow*rowLocatorCompactEntryBytes:]))
+		}); err != nil {
+			return true, err
+		}
 		return true, nil
 	default:
 		return false, nil
@@ -1077,7 +1149,7 @@ func inspectQueryReadyBasePart(identity QueryReadyBaseIdentity, input QueryReady
 		if err := validateQueryReadyPrimaryIDMetadata(input.PrimaryIDMode, input.PrimaryIDBase, int64(decoded.Descriptor.RowCount)); err != nil {
 			return ColumnPartImage{}, nil, 0, err
 		}
-		handled, fastErr := validateRowLocatorForDensePartLocal(parsed, decoded.Descriptor)
+		handled, fastErr := validateRowLocatorForDensePartLocal(parsed, decoded)
 		if fastErr != nil {
 			return ColumnPartImage{}, nil, 0, fastErr
 		}
@@ -1133,7 +1205,7 @@ func prepareQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Q
 			if err := validateQueryReadyPrimaryIDMetadata(input.PrimaryIDMode, input.PrimaryIDBase, int64(decoded.Descriptor.RowCount)); err != nil {
 				return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] primary IDs: %w", i, err)
 			}
-			handled, fastErr := validateRowLocatorForDensePartLocal(parsed, decoded.Descriptor)
+			handled, fastErr := validateRowLocatorForDensePartLocal(parsed, decoded)
 			if fastErr != nil {
 				return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] primary IDs: %w", i, fastErr)
 			}

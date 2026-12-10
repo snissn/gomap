@@ -644,19 +644,20 @@ func TestQueryReadyBase_DensePartLocalFastValidationRunsAndCompact(t *testing.T)
 			t.Fatalf("encoding=%s want %s", sec.Encoding, EncodingRowLocatorRuns)
 		}
 
-		handled, err := validateRowLocatorForDensePartLocal(image, part.Descriptor)
+		handled, err := validateRowLocatorForDensePartLocal(image, part)
 		if !handled || err != nil {
 			t.Fatalf("validateRowLocatorForDensePartLocal=(%v,%v) want (true,nil)", handled, err)
 		}
-		// Verify O(R) allocation behavior (no map[int64]RowLocator materialization).
+		// Verify bounded allocation behavior (no map[int64]RowLocator materialization:
+		// only reusable single-granule primary-key scratch + O(R) runs slice).
 		allocs := testing.AllocsPerRun(50, func() {
-			h, e := validateRowLocatorForDensePartLocal(image, part.Descriptor)
+			h, e := validateRowLocatorForDensePartLocal(image, part)
 			if !h || e != nil {
 				t.Fatalf("unexpected (%v,%v)", h, e)
 			}
 		})
-		if allocs > 8 {
-			t.Fatalf("validateRowLocatorForDensePartLocal(runs) allocs=%v want <=8 (must not materialize row locator map)", allocs)
+		if allocs > 16 {
+			t.Fatalf("validateRowLocatorForDensePartLocal(runs) allocs=%v want <=16 (must not materialize row locator map)", allocs)
 		}
 
 		// Verify end-to-end QueryReadyBaseGeneration build + streaming planner accept it.
@@ -676,6 +677,30 @@ func TestQueryReadyBase_DensePartLocalFastValidationRunsAndCompact(t *testing.T)
 		}
 		if err := planner.Add(input); err != nil {
 			t.Fatalf("streaming planner Add(runs): %v", err)
+		}
+
+		// Swapping two runs' primary-ID bases keeps a valid [0,N) bijection in the
+		// row_locators section, but disagrees with the primary-key column and must fail closed.
+		swappedRuns := cloneColumnPartImageBytes(image)
+		p := swappedRuns.Bytes[sec.Offset : sec.Offset+sec.Length]
+		base0 := binary.LittleEndian.Uint64(p[32+16 : 32+24])
+		base1 := binary.LittleEndian.Uint64(p[32+24+16 : 32+24+24])
+		binary.LittleEndian.PutUint64(p[32+16:32+24], base1)
+		binary.LittleEndian.PutUint64(p[32+24+16:32+24+24], base0)
+		swappedInput := QueryReadyBasePartInput{
+			SourceGeneration: 713,
+			Image:            swappedRuns,
+			PrimaryIDMode:    QueryReadyPrimaryIDDensePartLocal,
+		}
+		if _, err := BuildQueryReadyBaseGeneration(identity, []QueryReadyBasePartInput{swappedInput}); err == nil || !strings.Contains(err.Error(), "points to part row") {
+			t.Fatalf("BuildQueryReadyBaseGeneration swapped runs err=%v want primary-key correspondence error", err)
+		}
+		planner2, err := NewQueryReadyBaseStreamingPlanner(identity, 1)
+		if err != nil {
+			t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+		}
+		if err := planner2.Add(swappedInput); err == nil || !strings.Contains(err.Error(), "points to part row") {
+			t.Fatalf("streaming planner Add swapped runs err=%v want primary-key correspondence error", err)
 		}
 
 		// Out-of-range run must fail closed with "dense part-local ID".
@@ -722,7 +747,7 @@ func TestQueryReadyBase_DensePartLocalFastValidationRunsAndCompact(t *testing.T)
 		if sec.Encoding != EncodingRowLocatorRuns || sec.Compression != CompressionZSTD {
 			t.Fatalf("section=%+v want runs+zstd", sec)
 		}
-		handled, err := validateRowLocatorForDensePartLocal(image, part.Descriptor)
+		handled, err := validateRowLocatorForDensePartLocal(image, part)
 		if !handled || err != nil {
 			t.Fatalf("validateRowLocatorForDensePartLocal(compressed runs)=(%v,%v)", handled, err)
 		}
@@ -745,7 +770,7 @@ func TestQueryReadyBase_DensePartLocalFastValidationRunsAndCompact(t *testing.T)
 		if sec.Encoding != EncodingRowLocatorCompact {
 			t.Fatalf("encoding=%s want %s", sec.Encoding, EncodingRowLocatorCompact)
 		}
-		handled, err := validateRowLocatorForDensePartLocal(image, part.Descriptor)
+		handled, err := validateRowLocatorForDensePartLocal(image, part)
 		if !handled || err != nil {
 			t.Fatalf("validateRowLocatorForDensePartLocal(compact)=(%v,%v)", handled, err)
 		}
@@ -758,7 +783,8 @@ func TestQueryReadyBase_DensePartLocalFastValidationRunsAndCompact(t *testing.T)
 			t.Fatalf("BuildQueryReadyBaseGeneration(compact): %v", err)
 		}
 
-		// Corrupt compact payload to contain an out-of-range ID and a duplicate ID.
+		// Corrupt compact payload: out-of-range ID, duplicate ID, and swapped
+		// valid-permutation IDs (must fail primary-key correspondence check).
 		uncompImg, err := BuildColumnPartImage(part, ColumnPartImageOptions{})
 		if err != nil {
 			t.Fatalf("BuildColumnPartImage uncompressed compact: %v", err)
@@ -766,14 +792,33 @@ func TestQueryReadyBase_DensePartLocalFastValidationRunsAndCompact(t *testing.T)
 		uncompSec := mustValidationSection(t, uncompImg, ColumnPartImageSectionRowLocators)
 		badRange := cloneColumnPartImageBytes(uncompImg)
 		binary.LittleEndian.PutUint64(badRange.Bytes[uncompSec.Offset+24:uncompSec.Offset+32], uint64(totalRows))
-		if handled, err := validateRowLocatorForDensePartLocal(badRange, part.Descriptor); !handled || err == nil || !strings.Contains(err.Error(), "dense part-local ID") {
+		if handled, err := validateRowLocatorForDensePartLocal(badRange, part); !handled || err == nil || !strings.Contains(err.Error(), "dense part-local ID") {
 			t.Fatalf("out-of-range compact=(%v,%v) want dense part-local ID error", handled, err)
 		}
 		dupImg := cloneColumnPartImageBytes(uncompImg)
 		firstID := binary.LittleEndian.Uint64(dupImg.Bytes[uncompSec.Offset+24 : uncompSec.Offset+32])
 		binary.LittleEndian.PutUint64(dupImg.Bytes[uncompSec.Offset+32:uncompSec.Offset+40], firstID)
-		if handled, err := validateRowLocatorForDensePartLocal(dupImg, part.Descriptor); !handled || err == nil || !strings.Contains(err.Error(), "duplicate compact row locator") {
+		if handled, err := validateRowLocatorForDensePartLocal(dupImg, part); !handled || err == nil || !strings.Contains(err.Error(), "duplicate compact row locator") {
 			t.Fatalf("duplicate compact=(%v,%v) want duplicate error", handled, err)
+		}
+		swappedCompact := cloneColumnPartImageBytes(uncompImg)
+		secondID := binary.LittleEndian.Uint64(swappedCompact.Bytes[uncompSec.Offset+32 : uncompSec.Offset+40])
+		binary.LittleEndian.PutUint64(swappedCompact.Bytes[uncompSec.Offset+24:uncompSec.Offset+32], secondID)
+		binary.LittleEndian.PutUint64(swappedCompact.Bytes[uncompSec.Offset+32:uncompSec.Offset+40], firstID)
+		swappedInput := QueryReadyBasePartInput{
+			SourceGeneration: 714,
+			Image:            swappedCompact,
+			PrimaryIDMode:    QueryReadyPrimaryIDDensePartLocal,
+		}
+		if _, err := BuildQueryReadyBaseGeneration(identity, []QueryReadyBasePartInput{swappedInput}); err == nil || !strings.Contains(err.Error(), "points to part row") {
+			t.Fatalf("BuildQueryReadyBaseGeneration swapped compact err=%v want primary-key correspondence error", err)
+		}
+		planner, err := NewQueryReadyBaseStreamingPlanner(identity, 1)
+		if err != nil {
+			t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+		}
+		if err := planner.Add(swappedInput); err == nil || !strings.Contains(err.Error(), "points to part row") {
+			t.Fatalf("streaming planner Add swapped compact err=%v want primary-key correspondence error", err)
 		}
 	})
 }
