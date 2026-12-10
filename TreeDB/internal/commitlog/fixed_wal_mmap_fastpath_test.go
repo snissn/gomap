@@ -389,23 +389,18 @@ func TestFixedWALAtomicMmapRelaxedRepairsDiscardedTailBeforeResume(t *testing.T)
 		t.Helper()
 		dir := t.TempDir()
 		path := filepath.Join(dir, "commit-l0-000001.log")
-		w, err := NewWriterWithOptions(path, Options{})
+		w, err := NewFixedWriterWithCapacity(path, 256<<10)
 		if err != nil {
-			t.Fatalf("NewWriterWithOptions: %v", err)
+			t.Fatalf("NewFixedWriterWithCapacity: %v", err)
 		}
 		if w.fixed == nil || len(w.fixed.mmap) == 0 {
 			_ = w.Close()
-			t.Skip("fixed WAL writable mmap not active")
+			t.Fatalf("expected fixed WAL writable mmap to be active")
 		}
-		if err := w.AppendCommandV2(CommandEnvelope{
-			Version:         CommandFrameVersionV2,
-			Kind:            CommandKindRawKVBatch,
-			Scope:           CommandScopeRawKV,
-			DurabilityClass: CommandDurabilityRelaxed,
-			LSN:             1,
-			PayloadFormat:   PayloadFormatRawKVBatchV2,
-			Payload:         []byte("committed-frame-1"),
-		}); err != nil {
+		env1 := fixedWALLifecycleFrame(t, 64)
+		env1.DurabilityClass = CommandDurabilityRelaxed
+		env1.LSN = 1
+		if err := w.AppendCommandV2(env1); err != nil {
 			_ = w.Close()
 			t.Fatalf("AppendCommandV2(1): %v", err)
 		}
@@ -521,15 +516,10 @@ func TestFixedWALAtomicMmapRelaxedRepairsDiscardedTailBeforeResume(t *testing.T)
 			if err != nil {
 				t.Fatalf("resume NewWriterWithOptions: %v", err)
 			}
-			if err := w.AppendCommandV2(CommandEnvelope{
-				Version:         CommandFrameVersionV2,
-				Kind:            CommandKindRawKVBatch,
-				Scope:           CommandScopeRawKV,
-				DurabilityClass: CommandDurabilityDurable,
-				LSN:             2,
-				PayloadFormat:   PayloadFormatRawKVBatchV2,
-				Payload:         []byte("small"),
-			}); err != nil {
+			env2 := fixedWALLifecycleFrame(t, 32)
+			env2.DurabilityClass = CommandDurabilityDurable
+			env2.LSN = 2
+			if err := w.AppendCommandV2(env2); err != nil {
 				_ = w.Close()
 				t.Fatalf("AppendCommandV2(2): %v", err)
 			}
@@ -553,7 +543,7 @@ func TestFixedWALAtomicMmapRelaxedRepairsDiscardedTailBeforeResume(t *testing.T)
 				if err != nil {
 					t.Fatalf("ScanCommandFramesV2 after resume(buffered=%v): %v", buffered, err)
 				}
-				if len(frames) != 2 || frames[0].LSN != 1 || frames[1].LSN != 2 || string(frames[1].Payload) != "small" {
+				if len(frames) != 2 || frames[0].LSN != 1 || frames[1].LSN != 2 || !bytes.Equal(frames[1].Payload, env2.Payload) {
 					t.Fatalf("unexpected frames after resume(buffered=%v): %+v", buffered, frames)
 				}
 			}
@@ -573,24 +563,19 @@ func TestFixedWALAtomicMmapRelaxedReconcilesStaleFrontierBeforeAppend(t *testing
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "commit-l0-000001.log")
-	w, err := NewWriterWithOptions(path, Options{})
+	w, err := NewFixedWriterWithCapacity(path, 256<<10)
 	if err != nil {
-		t.Fatalf("NewWriterWithOptions: %v", err)
+		t.Fatalf("NewFixedWriterWithCapacity: %v", err)
 	}
 	if w.fixed == nil || len(w.fixed.mmap) == 0 {
 		_ = w.Close()
-		t.Skip("fixed WAL writable mmap not active")
+		t.Fatalf("expected fixed WAL writable mmap to be active")
 	}
 	for lsn := uint64(1); lsn <= 2; lsn++ {
-		if err := w.AppendCommandV2(CommandEnvelope{
-			Version:         CommandFrameVersionV2,
-			Kind:            CommandKindRawKVBatch,
-			Scope:           CommandScopeRawKV,
-			DurabilityClass: CommandDurabilityRelaxed,
-			LSN:             lsn,
-			PayloadFormat:   PayloadFormatRawKVBatchV2,
-			Payload:         []byte("frame"),
-		}); err != nil {
+		env := fixedWALLifecycleFrame(t, 64)
+		env.DurabilityClass = CommandDurabilityRelaxed
+		env.LSN = lsn
+		if err := w.AppendCommandV2(env); err != nil {
 			_ = w.Close()
 			t.Fatalf("AppendCommandV2(%d): %v", lsn, err)
 		}
@@ -602,7 +587,19 @@ func TestFixedWALAtomicMmapRelaxedReconcilesStaleFrontierBeforeAppend(t *testing
 	// Restore the header relaxedFrontier back to the end of frame 1 (non-zero
 	// but stale compared to frame 2's end) to simulate a crash right before
 	// storeFixedWALRelaxedFrontier for frame 2.
-	frame1End := w.fixed.extents[0].end
+	frame1End := int64(0)
+	if f, err := os.Open(path); err == nil {
+		st, _, loadErr := loadFixedWAL(f)
+		_ = f.Close()
+		if loadErr != nil || st == nil || len(st.extents) < 2 {
+			_ = w.Close()
+			t.Fatalf("loadFixedWAL extents: err=%v st=%+v", loadErr, st)
+		}
+		frame1End = st.extents[0].end
+	} else {
+		_ = w.Close()
+		t.Fatalf("Open: %v", err)
+	}
 	frame2End := w.fixed.physical
 	if frame1End <= fixedWALHeaderSize || frame2End <= frame1End {
 		_ = w.Close()
