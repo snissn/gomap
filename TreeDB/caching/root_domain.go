@@ -123,6 +123,18 @@ func memtableEntryWithRevision(mt memtable.Table, key []byte) (val []byte, ptr p
 	return val, ptr, flags, page.LegacyEntryRevision, found
 }
 
+func memtableEntryWithRevisionHash(mt memtable.Table, key []byte, keyHash uint64, hasHash bool) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool) {
+	if mt == nil {
+		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
+	}
+	if hasHash {
+		if ao, ok := mt.(*memtable.AppendOnly); ok {
+			return ao.GetEntryWithRevisionHash(key, keyHash)
+		}
+	}
+	return memtableEntryWithRevision(mt, key)
+}
+
 var (
 	errStalePublishedRootGeneration = errors.New("caching: stale published root generation")
 	errInvalidPublishedRootSet      = errors.New("caching: invalid published root set")
@@ -1024,13 +1036,27 @@ func rootDomainIteratorPublishedRef(set *publishedRootSet) publishedRootRef {
 }
 
 func rootDomainSnapshotFromCachedSnapshot(s *Snapshot, key []byte) rootDomainSnapshot {
+	snap, _, _ := rootDomainSnapshotFromCachedSnapshotWithHash(s, key)
+	return snap
+}
+
+func rootDomainSnapshotFromCachedSnapshotWithHash(s *Snapshot, key []byte) (rootDomainSnapshot, uint64, bool) {
 	if s == nil {
-		return rootDomainSnapshot{}
+		return rootDomainSnapshot{}, 0, false
 	}
 	s.ensureCOWDomains()
 	shardIdx := 0
+	var keyHash uint64
+	hasHash := false
 	if s.db != nil {
-		shardIdx = s.db.shardIndex(key)
+		shardIdx, keyHash, hasHash = s.db.shardIndexAndKeyHash(key)
+	}
+	return rootDomainSnapshotFromCachedSnapshotWithShard(s, shardIdx), keyHash, hasHash
+}
+
+func rootDomainSnapshotFromCachedSnapshotWithShard(s *Snapshot, shardIdx int) rootDomainSnapshot {
+	if s == nil {
+		return rootDomainSnapshot{}
 	}
 	var snap rootDomainSnapshot
 	if shardIdx >= 0 && shardIdx < len(s.rootPointShards) {
@@ -1057,21 +1083,28 @@ func rootDomainIteratorSnapshotFromCachedSnapshot(s *Snapshot) rootDomainSnapsho
 }
 
 func livePointRootDomainSnapshot(view *memtableView, db *DB, key []byte) (rootDomainSnapshot, bool) {
+	snap, ok, _, _ := livePointRootDomainSnapshotWithHash(view, db, key)
+	return snap, ok
+}
+
+func livePointRootDomainSnapshotWithHash(view *memtableView, db *DB, key []byte) (rootDomainSnapshot, bool, uint64, bool) {
 	if view == nil {
-		return rootDomainSnapshot{}, false
+		return rootDomainSnapshot{}, false, 0, false
 	}
 	shardCount := len(view.rootPointShards)
 	if shardCount == 0 {
-		return rootDomainSnapshot{}, false
+		return rootDomainSnapshot{}, false, 0, false
 	}
 	shardIdx := 0
+	var keyHash uint64
+	hasHash := false
 	if shardCount > 1 && db != nil {
-		shardIdx = db.shardIndex(key)
+		shardIdx, keyHash, hasHash = db.shardIndexAndKeyHash(key)
 	}
 	if shardIdx >= 0 && shardIdx < len(view.rootPointShards) {
-		return view.rootPointShards[shardIdx], true
+		return view.rootPointShards[shardIdx], true, keyHash, hasHash
 	}
-	return rootDomainSnapshot{}, false
+	return rootDomainSnapshot{}, false, keyHash, hasHash
 }
 
 func liveIteratorRootDomainSnapshot(view *memtableView) (rootDomainSnapshot, bool) {
@@ -1118,12 +1151,14 @@ func (db *DB) rawPointRootDomainEntryWithRevision(key []byte) (val []byte, ptr p
 	defer db.mu.RUnlock()
 
 	shardIdx := 0
+	var keyHash uint64
+	hasHash := false
 	if len(db.mutableShards) > 1 {
-		shardIdx = db.shardIndex(key)
+		shardIdx, keyHash, hasHash = db.shardIndexAndKeyHash(key)
 	}
 	if shardIdx >= 0 && shardIdx < len(db.mutableShards) {
 		if mt := db.mutableShards[shardIdx].mem; mt != nil {
-			if val, ptr, flags, revision, found = memtableEntryWithRevision(mt, key); found {
+			if val, ptr, flags, revision, found = memtableEntryWithRevisionHash(mt, key, keyHash, hasHash); found {
 				return val, ptr, flags, revision, true
 			}
 		}
@@ -1136,7 +1171,7 @@ func (db *DB) rawPointRootDomainEntryWithRevision(key []byte) (val []byte, ptr p
 		if len(db.queueShardIDs) > idx && int(db.queueShardIDs[idx]) != shardIdx {
 			continue
 		}
-		if val, ptr, flags, revision, found = memtableEntryWithRevision(mt, key); found {
+		if val, ptr, flags, revision, found = memtableEntryWithRevisionHash(mt, key, keyHash, hasHash); found {
 			return val, ptr, flags, revision, true
 		}
 	}
@@ -1188,28 +1223,47 @@ func (s *rootDomainState) sealMutable(next memtable.Table) {
 }
 
 func (s rootDomainSnapshot) getEntry(key []byte) (val []byte, ptr page.ValuePtr, flags byte, found bool) {
-	val, ptr, flags, _, found, _ = s.getEntryWithRevisionSource(key)
+	val, ptr, flags, _, found, _ = s.getEntryWithRevisionSourceHash(key, 0, false)
+	return val, ptr, flags, found
+}
+
+func (s rootDomainSnapshot) getEntryWithHash(key []byte, keyHash uint64, hasHash bool) (val []byte, ptr page.ValuePtr, flags byte, found bool) {
+	val, ptr, flags, _, found, _ = s.getEntryWithRevisionSourceHash(key, keyHash, hasHash)
 	return val, ptr, flags, found
 }
 
 func (s rootDomainSnapshot) getEntryWithSource(key []byte) (val []byte, ptr page.ValuePtr, flags byte, found bool, source rootDomainEntrySource) {
-	val, ptr, flags, _, found, source = s.getEntryWithRevisionSource(key)
+	val, ptr, flags, _, found, source = s.getEntryWithRevisionSourceHash(key, 0, false)
+	return val, ptr, flags, found, source
+}
+
+func (s rootDomainSnapshot) getEntryWithSourceHash(key []byte, keyHash uint64, hasHash bool) (val []byte, ptr page.ValuePtr, flags byte, found bool, source rootDomainEntrySource) {
+	val, ptr, flags, _, found, source = s.getEntryWithRevisionSourceHash(key, keyHash, hasHash)
 	return val, ptr, flags, found, source
 }
 
 func (s rootDomainSnapshot) getEntryWithRevision(key []byte) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool) {
-	val, ptr, flags, revision, found, _ = s.getEntryWithRevisionSource(key)
+	val, ptr, flags, revision, found, _ = s.getEntryWithRevisionSourceHash(key, 0, false)
+	return val, ptr, flags, revision, found
+}
+
+func (s rootDomainSnapshot) getEntryWithRevisionHash(key []byte, keyHash uint64, hasHash bool) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool) {
+	val, ptr, flags, revision, found, _ = s.getEntryWithRevisionSourceHash(key, keyHash, hasHash)
 	return val, ptr, flags, revision, found
 }
 
 func (s rootDomainSnapshot) getEntryWithRevisionSource(key []byte) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool, source rootDomainEntrySource) {
+	return s.getEntryWithRevisionSourceHash(key, 0, false)
+}
+
+func (s rootDomainSnapshot) getEntryWithRevisionSourceHash(key []byte, keyHash uint64, hasHash bool) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool, source rootDomainEntrySource) {
 	if s.mutable != nil {
-		if val, ptr, flags, revision, found = memtableEntryWithRevision(s.mutable, key); found {
+		if val, ptr, flags, revision, found = memtableEntryWithRevisionHash(s.mutable, key, keyHash, hasHash); found {
 			return val, ptr, flags, revision, true, rootDomainEntrySourceCached
 		}
 	}
 	for idx := len(s.immutables) - 1; idx >= 0; idx-- {
-		if val, ptr, flags, revision, found = memtableEntryWithRevision(s.immutables[idx], key); found {
+		if val, ptr, flags, revision, found = memtableEntryWithRevisionHash(s.immutables[idx], key, keyHash, hasHash); found {
 			return val, ptr, flags, revision, true, rootDomainEntrySourceCached
 		}
 	}
@@ -1240,6 +1294,34 @@ type sortedPointProbePreference interface {
 }
 
 func probeRootDomainTablePointRefs(mt memtable.Table, refs []getManyProbeRef, out []rootDomainProbeResult) {
+	if ao, ok := mt.(*memtable.AppendOnly); ok {
+		for refIdx := 0; refIdx < len(refs); refIdx++ {
+			if out[refIdx].found {
+				continue
+			}
+			var (
+				val   []byte
+				ptr   page.ValuePtr
+				flags byte
+				found bool
+			)
+			if refs[refIdx].hasKeyHash {
+				val, ptr, flags, found = ao.GetEntryWithHash(refs[refIdx].key, refs[refIdx].keyHash)
+			} else {
+				val, ptr, flags, found = ao.GetEntry(refs[refIdx].key)
+			}
+			if !found {
+				continue
+			}
+			out[refIdx] = rootDomainProbeResult{
+				val:   val,
+				ptr:   ptr,
+				flags: flags,
+				found: true,
+			}
+		}
+		return
+	}
 	for refIdx := 0; refIdx < len(refs); refIdx++ {
 		if out[refIdx].found {
 			continue
