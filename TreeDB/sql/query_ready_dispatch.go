@@ -637,6 +637,7 @@ type qrdColumnInfo struct {
 
 type qrdCollectionSchema struct {
 	byPath            map[string]qrdColumnInfo
+	columnCount       int
 	aggregates        []collections.ColumnAggregateMetadata
 	hasMutations      bool
 	totalParts        int
@@ -647,6 +648,7 @@ type qrdCollectionSchema struct {
 func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionSchema, bool) {
 	var schema qrdCollectionSchema
 	schema.byPath = make(map[string]qrdColumnInfo)
+	seenCols := make(map[string]struct{})
 
 	addCol := func(name, path, vt string, dict, nullable bool) {
 		if name == "" {
@@ -654,6 +656,12 @@ func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionS
 		}
 		if path == "" {
 			path = name
+		}
+		if name != "" {
+			if _, seen := seenCols[name]; !seen {
+				seenCols[name] = struct{}{}
+				schema.columnCount++
+			}
 		}
 		info := qrdColumnInfo{
 			name:       name,
@@ -2041,6 +2049,9 @@ func tryExecQueryReadySQL(
 	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
+	if qrdShouldSkipColdWideQRBG(plan, schema, col, colHandle) {
+		return nil, false, nil
+	}
 	maxMem := effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
 	execRes, handled, err := executeQueryReadySQLPlan(ctx, col, colHandle, plan, schema, maxMem)
 	if err != nil {
@@ -2084,6 +2095,9 @@ func tryStreamQueryReadySQL(
 	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
+	if qrdShouldSkipColdWideQRBG(plan, schema, col, colHandle) {
+		return nil, false, nil
+	}
 	if validateCols != nil && !validateCols(plan.outCols, col.Meta().Options.RowSchema) {
 		return nil, false, nil
 	}
@@ -2102,4 +2116,35 @@ func tryStreamQueryReadySQL(
 		return plan.outCols, true, err
 	}
 	return plan.outCols, true, nil
+}
+
+func qrdShouldSkipColdWideQRBG(
+	plan *queryReadySQLPlan,
+	schema qrdCollectionSchema,
+	col *collections.Collection,
+	colHandle *cachedCollectionHandle,
+) bool {
+	if schema.columnCount < 12 {
+		return false
+	}
+	if plan != nil && plan.aggMetaMode == aggMetaAuto && plan.matchedAggMeta != "" && !schema.hasMutations {
+		return false
+	}
+	if col.HasPreparedQueryReadyColumnGeneration() {
+		return false
+	}
+	if colHandle != nil && colHandle.hasPreparedQRBG() {
+		return false
+	}
+	return true
+}
+
+func (h *cachedCollectionHandle) hasPreparedQRBG() bool {
+	if h == nil {
+		return false
+	}
+	h.qrMu.Lock()
+	ok := h.qrPrepared != nil
+	h.qrMu.Unlock()
+	return ok
 }

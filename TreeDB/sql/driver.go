@@ -507,6 +507,7 @@ func (c *Connector) StreamSelectParams(
 	}
 	qopts := c.cfg.queryOpts
 	qopts.OmitRowID = true
+	qopts.SkipOrderByDocIDTieBreak = true
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle
 	}
@@ -1372,6 +1373,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 	}
 	qopts.OmitRowID = true
+	qopts.SkipOrderByDocIDTieBreak = true
 	if colHandle != nil {
 		qopts.VectorOrdinalFilterCache = colHandle
 	}

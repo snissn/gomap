@@ -1083,3 +1083,18 @@ func (t *arenaGroupTable) addAggSumUint(st *aggState, v uint64) error {
 	ex.sumBig.Add(ex.sumBig, new(big.Int).SetUint64(v))
 	return nil
 }
+
+func (t *arenaGroupTable) releaseMemory() {
+	if t == nil {
+		return
+	}
+	if t.sharedMem != nil && t.accountedBytes > 0 {
+		t.sharedMem.Add(-t.accountedBytes)
+		t.accountedBytes = 0
+	}
+	t.buckets = nil
+	t.entries = nil
+	t.aggs = nil
+	t.aggExtras = nil
+	t.extraBytes = 0
+}

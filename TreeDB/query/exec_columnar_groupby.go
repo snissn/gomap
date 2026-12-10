@@ -847,9 +847,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, bool, error) {
-	if maxScan > 0 {
-		return nil, false, nil
-	}
+
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	if cp.filterExpr != nil && !hasFastFilter {
@@ -862,8 +860,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	}
 	workerStates := make([]*workerPairState, workers)
 	var (
-		scanCount   int64
-		scanMu      sync.Mutex
+		scanCount   atomic.Int64
 		usedMem     atomic.Int64
 		fallbackHit bool
 		fallbackMu  sync.Mutex
@@ -917,9 +914,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				}
 			}
 		}
-		scanMu.Lock()
-		scanCount += visCount
-		scanMu.Unlock()
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
+		}
 
 		if hasFastFilter && len(matched) == 0 {
 			return nil
@@ -1137,7 +1134,11 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 	}
 
-	stats.RowsExamined = scanCount
+	totalScanned := scanCount.Load()
+	if maxScan > 0 && totalScanned > maxScan {
+		return nil, true, ErrScanLimitExceeded
+	}
+	stats.RowsExamined = totalScanned
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	stats.GroupsCreated = int64(len(finalTbl.entries))

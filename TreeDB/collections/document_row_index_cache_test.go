@@ -304,17 +304,21 @@ func TestColumnAssetRowIndexCacheBoundedExactKeyResidency(t *testing.T) {
 		t.Fatalf("old direct collision before=%+v after=%+v", before, afterCollision)
 	}
 
-	for partID := uint64(2); partID < columnAssetVerifiedChecksumCacheSlots; partID++ {
+	for filled, partID := 2, uint64(2); filled < columnAssetVerifiedChecksumCacheSlots; partID++ {
+		if partID == 15758 {
+			continue
+		}
 		key := base
 		key.partID = partID
 		storeColumnAssetRowIndex(key, &columnAssetVerifiedRowIndex{version: 6, offsets: []int{int(partID)}})
+		filled++
 	}
 	full := workstats.Read().RowIndexCache
 	if full.Entries != before.Entries+columnAssetVerifiedChecksumCacheSlots || len(columnAssetVerifiedChecksumCache.entriesByKey) != columnAssetVerifiedChecksumCacheSlots {
 		t.Fatalf("full cache before=%+v after=%+v indexed=%d", before, full, len(columnAssetVerifiedChecksumCache.entriesByKey))
 	}
 	overflow := base
-	overflow.partID = columnAssetVerifiedChecksumCacheSlots
+	overflow.partID = columnAssetVerifiedChecksumCacheSlots + 1
 	storeColumnAssetRowIndex(overflow, &columnAssetVerifiedRowIndex{version: 6, offsets: []int{int(overflow.partID)}})
 	afterOverflow := workstats.Read().RowIndexCache
 	if afterOverflow.Entries != full.Entries || afterOverflow.Evictions != full.Evictions+1 || len(columnAssetVerifiedChecksumCache.entriesByKey) != columnAssetVerifiedChecksumCacheSlots {
@@ -359,12 +363,13 @@ func TestColumnAssetRowIndexCacheConcurrentOwnership(t *testing.T) {
 func TestColumnAssetVerifiedChecksumCacheConcurrentReplacement(t *testing.T) {
 	resetColumnAssetVerifiedChecksumCacheForTest(t)
 	identity := columnAssetVerifiedChecksumFileIdentity{valid: true, dev: 1, ino: 2, size: 3, modTimeUnixNano: 4}
+	perWorker := columnAssetVerifiedChecksumCacheSlots/8 + 256
 	var wg sync.WaitGroup
 	for worker := range 8 {
 		wg.Go(func() {
 			root := fmt.Sprint(worker)
-			for i := range 1024 {
-				ref := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "memo", Generation: 1, PartID: uint64(worker*1024 + i), FileID: 1, Length: 3, Checksum: 5}
+			for i := range perWorker {
+				ref := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "memo", Generation: 1, PartID: uint64(worker*perWorker + i), FileID: 1, Length: 3, Checksum: 5}
 				columnAssetVerifiedChecksumCacheStore(root, ref, identity)
 				_ = columnAssetVerifiedChecksumCacheContains(root, ref, identity)
 			}

@@ -1213,6 +1213,33 @@ insert-only, post-base insert, and mutated collections via aggregate metadata
 `ScanBorrowedDocumentsParallel` + `RowFieldProjector` fallback when full
 retained document payloads are available.
 
+- **Projected typed-column scan integrity and sorted doc-ID projection**:
+  `Collection.ScanProjectedColumnsParallel` (including its mutation-visibility
+  asset cache) defaults an omitted `ReadIntegrity` to
+  `ColumnAssetReadIntegrityCachedVerify`, while
+  `Collection.QueryColumnMetadataAggregates` and late-materialized top-N
+  columnar scans use fixed `ColumnAssetReadIntegrityCachedVerify`. `CachedVerify`
+  caches verified segment checksums across up to `65536` `(root, asset ref,
+  file identity)` slots under a shared `sync.RWMutex` read lock and skips
+  re-hashing unchanged segments whose file identity `(dev, ino, size, mtime)`
+  matches a prior verification in the current process. Callers of
+  `ScanProjectedColumnsParallel` requiring per-read re-hashing against silent
+  in-place bit-rot can pass `ColumnAssetReadIntegrityVerify` explicitly. When
+  `IncludeDocIDs` is set on sorted `typed_column_part` collections, insert-only
+  manifests (`MutationParts == 0`) map physical document IDs into sorted part
+  row order via `RowLocators` (`LocatePrimaryID`), while mutated sorted
+  manifests remain fail-closed (`ErrColumnQueryPlanUnsupported`).
+- **SQL cold wide-table QRBG dispatch policy**: `tryExecQueryReadySQL` and
+  `tryStreamQueryReadySQL` skip on-the-fly cold `QRBG` preparation when a
+  collection declares at least `12` distinct columns (`schema.columnCount >= 12`),
+  unless a prepared query-ready generation is already cached or a matching
+  `AutoAggregateMetadata` rollup applies (`!schema.hasMutations`). Skipped
+  queries fall back transparently to the generic columnar SQL executor.
+- **Order-by document-ID tie-breaking under `OmitRowID`**:
+  `query.QueryOptions.OmitRowID` suppresses `Row.ID` in materialized results
+  without altering `ORDER BY` tie-breaking unless callers (such as `TreeDB/sql`)
+  also set `query.QueryOptions.SkipOrderByDocIDTieBreak`.
+
 
 ### Online incremental vector serving and L2 / InnerProduct metrics (#6057)
 
