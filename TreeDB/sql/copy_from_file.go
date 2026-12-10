@@ -648,18 +648,17 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	targetsParquet := spec.Format == collections.IngestFilesFormatParquet || (spec.Format == collections.IngestFilesFormatAuto && hasParquet)
 	var tsvCols, parquetCols []string
 	if len(spec.Columns) > 0 {
-		resolvedParquetCols, colErr := validateCopyFromFileColumns(tableName, meta, spec.Columns, targetsParquet)
-		if colErr != nil {
+		if colErr := validateCopyFromFileColumns(tableName, meta, spec.Columns, targetsParquet); colErr != nil {
 			return collections.IngestFilesResult{}, colErr
 		}
 		switch spec.Format {
 		case collections.IngestFilesFormatParquet:
-			parquetCols = resolvedParquetCols
+			parquetCols = spec.Columns
 		case collections.IngestFilesFormatTSV:
 			tsvCols = spec.Columns
 		case collections.IngestFilesFormatAuto:
 			if hasParquet {
-				parquetCols = resolvedParquetCols
+				parquetCols = spec.Columns
 			}
 			if hasTSV {
 				tsvCols = spec.Columns
@@ -686,11 +685,11 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	return res, ingestErr
 }
 
-func validateCopyFromFileColumns(tableName string, meta collections.CollectionMeta, cols []string, targetsParquet bool) ([]string, error) {
+func validateCopyFromFileColumns(tableName string, meta collections.CollectionMeta, cols []string, targetsParquet bool) error {
 	seen := make(map[string]struct{}, len(cols))
 	for _, colName := range cols {
 		if _, dup := seen[colName]; dup {
-			return nil, &SQLStateError{
+			return &SQLStateError{
 				Code:    "42701",
 				Message: fmt.Sprintf("treedb/sql: duplicate column %q in COPY column list for table %q", colName, tableName),
 			}
@@ -708,7 +707,7 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 			if si, ok := colIdx[colName]; ok {
 				provided[si] = true
 			} else if colName != "_id" {
-				return nil, &SQLStateError{
+				return &SQLStateError{
 					Code:    "42703",
 					Message: fmt.Sprintf("treedb/sql: unknown column %q in table %q", colName, tableName),
 				}
@@ -716,19 +715,19 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 		}
 		for si, sc := range schema.Columns {
 			if !provided[si] && !sc.Nullable {
-				return nil, &SQLStateError{
+				return &SQLStateError{
 					Code:    "23502",
 					Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in table %q", sc.Name, tableName),
 				}
 			}
 		}
-		return cols, nil
+		return nil
 	}
 
 	// Preserve existing TSV admission for document collections with typed-column
 	// sidecars (which may include extra JSON fields outside the sidecar schema).
 	if !targetsParquet {
-		return cols, nil
+		return nil
 	}
 
 	if cs := meta.Options.ColumnStore; cs != nil && len(cs.Columns) > 0 {
@@ -753,11 +752,10 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 				}
 			}
 		}
-		resolved := make([]string, 0, len(cols))
 		seenResolved := make(map[string]struct{}, len(cols))
 		for _, colName := range cols {
 			if _, ok := allowed[colName]; !ok {
-				return nil, &SQLStateError{
+				return &SQLStateError{
 					Code:    "42703",
 					Message: fmt.Sprintf("treedb/sql: unknown column %q in table %q", colName, tableName),
 				}
@@ -767,30 +765,31 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 				mapped = p
 			}
 			if _, dup := seenResolved[mapped]; dup {
-				return nil, &SQLStateError{
+				return &SQLStateError{
 					Code:    "42701",
 					Message: fmt.Sprintf("treedb/sql: duplicate column %q in COPY column list for table %q", colName, tableName),
 				}
 			}
 			seenResolved[mapped] = struct{}{}
-			resolved = append(resolved, mapped)
 		}
 		for _, c := range cs.Columns {
 			if c.Nullable {
 				continue
 			}
-			_, byName := seen[c.Name]
-			_, byPath := seen[c.Path]
-			if !byName && !byPath {
-				return nil, &SQLStateError{
+			srcPath := c.Path
+			if srcPath == "" {
+				srcPath = c.Name
+			}
+			if _, ok := seenResolved[srcPath]; !ok {
+				return &SQLStateError{
 					Code:    "23502",
 					Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in table %q", c.Name, tableName),
 				}
 			}
 		}
-		return resolved, nil
+		return nil
 	}
-	return cols, nil
+	return nil
 }
 
 // reconcileCopySerialHighwater monotonically advances cached and persisted

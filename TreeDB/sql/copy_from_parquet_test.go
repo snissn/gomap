@@ -684,3 +684,116 @@ func TestCopyFromParquet_NestedDeclaredColumnNameProjection(t *testing.T) {
 		t.Fatalf("expected unprojected meta.tag to be NULL, got %d non-null rows", nonNullTags)
 	}
 }
+
+func TestCopyFromParquet_NoDoubleMappingDeclaredColumnPaths(t *testing.T) {
+	dataDir := t.TempDir()
+	onlyCPath := filepath.Join(dataDir, "only_c.parquet")
+	withBPath := filepath.Join(dataDir, "with_b.parquet")
+
+	type onlyCRow struct {
+		ID string `parquet:"_id"`
+		C  int64  `parquet:"c"`
+	}
+	type withBRow struct {
+		ID string `parquet:"_id"`
+		B  int64  `parquet:"b"`
+	}
+
+	writeOnlyC := func() {
+		f, err := os.Create(onlyCPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[onlyCRow](f)
+		if _, err := w.Write([]onlyCRow{{ID: "r1", C: 999}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+	writeWithB := func() {
+		f, err := os.Create(withBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[withBRow](f)
+		if _, err := w.Write([]withBRow{{ID: "r2", B: 42}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+	writeOnlyC()
+	writeWithB()
+
+	dbDir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	conn := NewConnector(mgr, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	db := stdsql.OpenDB(conn)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+
+	// Column 'a' maps to path 'b', and column 'b' maps to path 'c'.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "chain_map",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled:         true,
+				RetainedPayload: collections.ColumnRetainedPayloadFull,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "a", Path: "b", ValueType: collections.ColumnStoreValueInt64},
+					{Name: "b", Path: "c", ValueType: collections.ColumnStoreValueInt64, Nullable: true},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(chain_map): %v", err)
+	}
+
+	// File has only 'c': COPY chain_map (a) must fail with missing column (must not double-map a -> b -> c).
+	if _, err := db.Exec(fmt.Sprintf(`COPY chain_map (_id, a) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(onlyCPath))); err == nil || !strings.Contains(err.Error(), "not found in file schema") {
+		t.Fatalf("expected missing-column error when file lacks path 'b' for column 'a', got %v", err)
+	}
+
+	// File has 'b': COPY chain_map (a) must succeed and populate path 'b'.
+	res, err := db.Exec(fmt.Sprintf(`COPY chain_map (_id, a) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(withBPath)))
+	if err != nil {
+		t.Fatalf("COPY chain_map (_id, a) from with_b.parquet: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("RowsAffected=%d, want 1", n)
+	}
+	col, err := mgr.OpenCollection("chain_map")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := col.Get([]byte("r2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["b"] != float64(42) {
+		t.Fatalf("doc[r2].b = %v, want 42 (doc=%s)", doc["b"], string(raw))
+	}
+}

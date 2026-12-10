@@ -756,9 +756,9 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	// Parallel Parquet ingest and SQL COPY FROM Parquet consume retained public
 	// typed-column value-type and schema configuration identifiers only.
 	{path: "TreeDB/collections/ingest_parquet.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 22},
-	{path: "TreeDB/collections/ingest_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 32, occurrences: 39},
+	{path: "TreeDB/collections/ingest_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 35, occurrences: 43},
 	{path: "TreeDB/sql/copy_from_file.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
-	{path: "TreeDB/sql/copy_from_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},
+	{path: "TreeDB/sql/copy_from_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 8, occurrences: 10},
 	// Prepared inserts use the existing public schema configuration and
 	// compatibility error vocabulary; they introduce no new storage owner.
 	{path: "TreeDB/collections/prepared_insert.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 14},

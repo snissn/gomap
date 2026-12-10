@@ -17,9 +17,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/format"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
@@ -1758,6 +1760,637 @@ func TestIngestFiles_ParquetEmptyFileMissingRequiredColumnOnErrorIgnore(t *testi
 	}
 }
 
+func TestIngestFiles_ParquetRowArenaRotationAndBoundedMemory(t *testing.T) {
+	// 1. Direct arena checks: rotation detaches backing storage, adapts slab cap
+	// to actual batch element count, and discardLast clears retained references.
+	arena := newParquetRowArena(2, 1000)
+	r1 := arena.alloc(2)
+	r1[0] = RowString("k1")
+	p1 := make([]byte, 64*1024)
+	wp1 := weak.Make(&p1[0])
+	r1[1] = RowBytes(p1)
+	p1 = nil
+
+	r2 := arena.alloc(2)
+	r2[0] = RowString("k2")
+	r2[1] = RowBytes(make([]byte, 1024))
+
+	// Simulate a failing row that is discarded before appendRow.
+	rBad := arena.alloc(2)
+	rBad[0] = RowString("bad")
+	pBad := make([]byte, 64*1024)
+	wpBad := weak.Make(&pBad[0])
+	rBad[1] = RowBytes(pBad)
+	pBad = nil
+	arena.discardLast(2)
+	if rBad[0].String != "" || rBad[1].Bytes != nil {
+		t.Fatalf("discardLast did not clear references in dropped row slice: %+v", rBad)
+	}
+	rBad = nil
+	if len(arena.buf) != 4 || arena.batchElems != 4 {
+		t.Fatalf("after discardLast len=%d batchElems=%d, want 4/4", len(arena.buf), arena.batchElems)
+	}
+	runtime.GC()
+	runtime.GC()
+	if wpBad.Value() != nil {
+		t.Fatal("discardLast failed to release reference to skipped row payload")
+	}
+
+	b1Ptr := reflect.ValueOf(r1).Pointer()
+	r1 = nil
+	r2 = nil
+	arena.rotateAfterFlush()
+	if arena.buf != nil {
+		t.Fatal("rotateAfterFlush must detach arena backing slice")
+	}
+	if arena.nextInitialCap != 4 {
+		t.Fatalf("nextInitialCap = %d, want 4 (adapted to previous batch)", arena.nextInitialCap)
+	}
+
+	r3 := arena.alloc(2)
+	if cap(arena.buf) != 4 {
+		t.Fatalf("second batch slab cap = %d, want 4", cap(arena.buf))
+	}
+	if reflect.ValueOf(r3).Pointer() == b1Ptr {
+		t.Fatal("second batch reused first batch backing array")
+	}
+	runtime.GC()
+	runtime.GC()
+	runtime.KeepAlive(&arena)
+	runtime.KeepAlive(r3)
+	if wp1.Value() != nil {
+		t.Fatal("rotateAfterFlush failed to release flushed batch payload from arena")
+	}
+
+	// 2. End-to-end processParquetRowGroup with large BYTEA payloads and small
+	// TargetBatchBytes: verify every flushed batch owns a disjoint []RowValue
+	// backing array and no payload is corrupted or aliased across batches.
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "large_blobs.parquet")
+
+	type blobRow struct {
+		ID      string `parquet:"_id"`
+		Payload []byte `parquet:"payload"`
+	}
+	const (
+		numRows   = 12
+		blobBytes = 256 * 1024
+	)
+	expectedPayloads := make(map[string][]byte, numRows)
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[blobRow](f)
+	batch := make([]blobRow, numRows)
+	for i := 0; i < numRows; i++ {
+		id := fmt.Sprintf("blob-%02d", i)
+		payload := bytes.Repeat([]byte{byte(0x20 + i), byte(0x80 + i)}, blobBytes/2)
+		expectedPayloads[id] = payload
+		batch[i] = blobRow{ID: id, Payload: payload}
+	}
+	if _, err := w.Write(batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	rowSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "_id", Type: RowColString, PrimaryKey: true},
+			{Name: "payload", Type: RowColBytes},
+		},
+	}
+	colOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: rowSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "blob_arena_direct", colOpts)
+	rowMapping, err := buildIngestRowSchemaMapping(col.Meta().Options.RowSchema, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts := IngestFilesOptions{
+		Format:           IngestFilesFormatParquet,
+		OnError:          IngestFilesOnErrorStop,
+		BatchSize:        1000,
+		TargetBatchBytes: 512 * 1024, // 2 rows * 256 KiB -> flushes every 2 rows
+	}
+	fs, err := openIngestParquetFile(pqPath, col.Meta(), col.Meta().Options.RowSchema, rowMapping, opts, nil)
+	if err != nil {
+		t.Fatalf("openIngestParquetFile: %v", err)
+	}
+	defer fs.closeFile()
+
+	var skipped atomic.Int64
+	commitCh := make(chan ingestCommitBatch, numRows)
+	ws := &ingestWorkerState{
+		col:         col,
+		schema:      col.Meta().Options.RowSchema,
+		rowMapping:  rowMapping,
+		opts:        opts,
+		commitCh:    commitCh,
+		rowsSkipped: &skipped,
+	}
+	if err := ws.processParquetRowGroup(context.Background(), fs, 0); err != nil {
+		t.Fatalf("processParquetRowGroup: %v", err)
+	}
+	if err := ws.flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	close(commitCh)
+
+	var batches []ingestCommitBatch
+	for b := range commitCh {
+		batches = append(batches, b)
+	}
+	if len(batches) != 6 {
+		t.Fatalf("flushed %d batches, want 6 (TargetBatchBytes=512KiB with 12x256KiB rows)", len(batches))
+	}
+
+	// Ensure no row slice in batch i shares backing storage with any row slice in batch j != i.
+	seenPtrs := make(map[uintptr]int, numRows)
+	var totalRows int
+	for bi, b := range batches {
+		if len(b.rows) != 2 {
+			t.Fatalf("batch %d has %d rows, want 2", bi, len(b.rows))
+		}
+		for ri, row := range b.rows {
+			totalRows++
+			for ci := range row {
+				ptr := reflect.ValueOf(row[ci:]).Pointer()
+				if prevBatch, dup := seenPtrs[ptr]; dup && prevBatch != bi {
+					t.Fatalf("batch %d row %d col %d shares RowValue backing pointer with batch %d", bi, ri, ci, prevBatch)
+				}
+				seenPtrs[ptr] = bi
+			}
+			id := row[0].String
+			want := expectedPayloads[id]
+			if want == nil || !bytes.Equal(row[1].Bytes, want) {
+				t.Fatalf("batch %d row %d (%q) payload corrupted or mismatched", bi, ri, id)
+			}
+		}
+	}
+	if totalRows != numRows {
+		t.Fatalf("total emitted rows = %d, want %d", totalRows, numRows)
+	}
+
+	// 3. Full IngestFiles round-trip check under TargetBatchBytes bound (using
+	// page-sized payloads for raw backenddb.Open without external value log).
+	pqSmallPath := filepath.Join(dataDir, "small_blobs.parquet")
+	const smallBlobBytes = 1024
+	expectedSmall := make(map[string][]byte, numRows)
+	sf, err := os.Create(pqSmallPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := parquet.NewGenericWriter[blobRow](sf)
+	smallBatch := make([]blobRow, numRows)
+	for i := 0; i < numRows; i++ {
+		id := fmt.Sprintf("sblob-%02d", i)
+		payload := bytes.Repeat([]byte{byte(0x40 + i), byte(0x90 + i)}, smallBlobBytes/2)
+		expectedSmall[id] = payload
+		smallBatch[i] = blobRow{ID: id, Payload: payload}
+	}
+	if _, err := sw.Write(smallBatch); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = sf.Close()
+
+	colFull := ingestFilesCreateCollection(t, mgr, "blob_arena_full", colOpts)
+	res, err := colFull.IngestFiles(context.Background(), []string{pqSmallPath}, IngestFilesOptions{
+		Format:           IngestFilesFormatParquet,
+		Workers:          2,
+		BatchSize:        1000,
+		TargetBatchBytes: 2 * smallBlobBytes,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(blobs): %v", err)
+	}
+	if res.RowsInserted != numRows {
+		t.Fatalf("RowsInserted=%d, want %d", res.RowsInserted, numRows)
+	}
+	for id, want := range expectedSmall {
+		got, found, err := colFull.GetRow([]byte(id), nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(%q): found=%v err=%v", id, found, err)
+		}
+		if !bytes.Equal(got[1].Bytes, want) {
+			t.Fatalf("GetRow(%q) payload mismatch", id)
+		}
+	}
+}
+
+type badDecimalTestType struct {
+	parquet.Type
+	lt *format.LogicalType
+}
+
+func (b badDecimalTestType) LogicalType() *format.LogicalType { return b.lt }
+
+type shortLeafTestRows struct {
+	base     parquet.Rows
+	rowCount int
+	dropCol  int
+}
+
+func (r *shortLeafTestRows) ReadRows(rows []parquet.Row) (int, error) {
+	n, err := r.base.ReadRows(rows)
+	for i := 0; i < n; i++ {
+		r.rowCount++
+		if r.rowCount == 2 {
+			filtered := make(parquet.Row, 0, len(rows[i]))
+			for _, v := range rows[i] {
+				if v.Column() == r.dropCol {
+					continue
+				}
+				filtered = append(filtered, v)
+			}
+			rows[i] = filtered
+		}
+	}
+	return n, err
+}
+
+func (r *shortLeafTestRows) Schema() *parquet.Schema        { return r.base.Schema() }
+func (r *shortLeafTestRows) SeekToRow(rowIndex int64) error { return r.base.SeekToRow(rowIndex) }
+func (r *shortLeafTestRows) Close() error                   { return r.base.Close() }
+
+type shortLeafTestRowGroup struct {
+	parquet.RowGroup
+	dropCol int
+}
+
+func (g *shortLeafTestRowGroup) Rows() parquet.Rows {
+	return &shortLeafTestRows{base: g.RowGroup.Rows(), dropCol: g.dropCol}
+}
+
+func TestIngestFiles_ParquetEdgeCasesHardening(t *testing.T) {
+	t.Run("DottedRowSchemaProjection", func(t *testing.T) {
+		dataDir := t.TempDir()
+		pqPath := filepath.Join(dataDir, "row_dotted.parquet")
+		type nestedMeta struct {
+			TS     int64  `parquet:"ts"`
+			Secret string `parquet:"secret"`
+		}
+		type rowRec struct {
+			ID   string     `parquet:"_id"`
+			Meta nestedMeta `parquet:"meta"`
+		}
+		f, err := os.Create(pqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[rowRec](f)
+		if _, err := w.Write([]rowRec{{ID: "r1", Meta: nestedMeta{TS: 123, Secret: "hidden"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		colOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "_id", Type: RowColString, PrimaryKey: true},
+					{Name: "meta", Type: RowColJSON},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := ingestFilesOpenTestManager(t)
+		col := ingestFilesCreateCollection(t, mgr, "dotted_row_proj", colOpts)
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:         IngestFilesFormatParquet,
+			ParquetColumns: []string{"_id", "meta.ts"},
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(dotted RowSchema projection): %v", err)
+		}
+		if res.RowsInserted != 1 {
+			t.Fatalf("RowsInserted=%d, want 1", res.RowsInserted)
+		}
+		vals, found, err := col.GetRow([]byte("r1"), nil)
+		if err != nil || !found {
+			t.Fatalf("GetRow(r1): found=%v err=%v", found, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(vals[1].Bytes, &m); err != nil {
+			t.Fatalf("unmarshal meta JSON %s: %v", string(vals[1].Bytes), err)
+		}
+		if m["ts"] != float64(123) {
+			t.Fatalf("meta.ts = %v, want 123 (meta=%s)", m["ts"], string(vals[1].Bytes))
+		}
+		if _, hasSecret := m["secret"]; hasSecret {
+			t.Fatalf("unprojected meta.secret leaked into row JSON: %s", string(vals[1].Bytes))
+		}
+	})
+
+	t.Run("ExactTopLevelDottedColumnName", func(t *testing.T) {
+		dataDir := t.TempDir()
+		pqPath := filepath.Join(dataDir, "top_dot.parquet")
+		schema := parquet.NewSchema("top_dot", parquet.Group{
+			"_id":          parquet.String(),
+			"service.name": parquet.String(),
+			"other":        parquet.String(),
+		})
+		f, err := os.Create(pqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewWriter(f, schema)
+		// Alphabetical order: "_id" (0), "other" (1), "service.name" (2).
+		row := parquet.Row{
+			parquet.ValueOf("d1").Level(0, 0, 0),
+			parquet.ValueOf("skip").Level(0, 0, 1),
+			parquet.ValueOf("auth-api").Level(0, 0, 2),
+		}
+		if _, err := w.WriteRows([]parquet.Row{row}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		mgr := ingestFilesOpenTestManager(t)
+		col := ingestFilesCreateCollection(t, mgr, "top_dot_col", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:         IngestFilesFormatParquet,
+			ParquetColumns: []string{"_id", "service.name"},
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(top-level dotted name): %v", err)
+		}
+		if res.RowsInserted != 1 {
+			t.Fatalf("RowsInserted=%d, want 1", res.RowsInserted)
+		}
+		raw, err := col.Get([]byte("d1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc["service.name"] != "auth-api" {
+			t.Fatalf("doc[service.name] = %v, want auth-api (doc=%s)", doc["service.name"], string(raw))
+		}
+		if _, hasOther := doc["other"]; hasOther {
+			t.Fatalf("unprojected field 'other' present: %s", string(raw))
+		}
+	})
+
+	t.Run("DefaultProjectionMissingRequiredDeclaredColumn", func(t *testing.T) {
+		dataDir := t.TempDir()
+		pqPath := filepath.Join(dataDir, "missing_decl.parquet")
+		type partialRow struct {
+			ID    string `parquet:"_id"`
+			Extra string `parquet:"extra"`
+		}
+		f, err := os.Create(pqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[partialRow](f)
+		if _, err := w.Write([]partialRow{{ID: "p1", Extra: "x"}, {ID: "p2", Extra: "y"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		openCol := func(t *testing.T, name string) *Collection {
+			t.Helper()
+			dbDir := t.TempDir()
+			enableColumnRetainedPlacementCommandWAL(t, dbDir)
+			d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewCollectionManager(d)
+			t.Cleanup(func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			})
+			return ingestFilesCreateCollection(t, mgr, name, CollectionOptions{
+				DocumentFormat: DocumentFormatJSON,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled:                 true,
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+					Columns: []ColumnStoreColumn{
+						{Name: "count", Path: "count", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					},
+				},
+			})
+		}
+
+		colStop := openCol(t, "def_miss_stop")
+		if _, err := colStop.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			OnError: IngestFilesOnErrorStop,
+		}); err == nil {
+			t.Fatal("expected error for missing required declared column under default projection + OnError=stop")
+		}
+
+		colIgn := openCol(t, "def_miss_ign")
+		res, err := colIgn.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			OnError: IngestFilesOnErrorIgnore,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(default projection missing declared, ignore): %v", err)
+		}
+		if res.RowsInserted != 0 || res.RowsSkipped != 2 || res.FilesProcessed != 0 || res.BytesRead != 0 {
+			t.Fatalf("got %+v, want inserted=0 skipped=2 files=0 bytes=0", res)
+		}
+	})
+
+	t.Run("ListOfStructLeafProjection", func(t *testing.T) {
+		dataDir := t.TempDir()
+		pqPath := filepath.Join(dataDir, "list_struct.parquet")
+		type evItem struct {
+			TS   int64  `parquet:"ts"`
+			Body string `parquet:"body"`
+		}
+		type listRec struct {
+			ID     string   `parquet:"_id"`
+			Events []evItem `parquet:"events,list"`
+		}
+		f, err := os.Create(pqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[listRec](f)
+		if _, err := w.Write([]listRec{{
+			ID:     "l1",
+			Events: []evItem{{TS: 10, Body: "secret-a"}, {TS: 20, Body: "secret-b"}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		mgr := ingestFilesOpenTestManager(t)
+		col := ingestFilesCreateCollection(t, mgr, "list_proj", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:         IngestFilesFormatParquet,
+			ParquetColumns: []string{"_id", "events.list.element.ts"},
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(list struct leaf projection): %v", err)
+		}
+		if res.RowsInserted != 1 {
+			t.Fatalf("RowsInserted=%d, want 1", res.RowsInserted)
+		}
+		raw, err := col.Get([]byte("l1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		evs, ok := doc["events"].([]any)
+		if !ok || len(evs) != 2 {
+			t.Fatalf("events = %#v, want 2 items (doc=%s)", doc["events"], string(raw))
+		}
+		for i, item := range evs {
+			m := item.(map[string]any)
+			if _, hasBody := m["body"]; hasBody {
+				t.Fatalf("events[%d] leaked unprojected 'body': %s", i, string(raw))
+			}
+			wantTS := float64((i + 1) * 10)
+			if m["ts"] != wantTS {
+				t.Fatalf("events[%d].ts = %v, want %v", i, m["ts"], wantTS)
+			}
+		}
+	})
+
+	t.Run("ShortLeafMissingMarkerAndPartialReadFlag", func(t *testing.T) {
+		dataDir := t.TempDir()
+		pqPath := filepath.Join(dataDir, "short_leaf.parquet")
+		type optRow struct {
+			ID   string  `parquet:"_id"`
+			Note *string `parquet:"note,optional"`
+		}
+		f, err := os.Create(pqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[optRow](f)
+		n1 := "first"
+		if _, err := w.Write([]optRow{{ID: "s1", Note: &n1}, {ID: "s2", Note: nil}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		mgr := ingestFilesOpenTestManager(t)
+		col := ingestFilesCreateCollection(t, mgr, "short_leaf_col", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+
+		// Under OnError=stop, missing leaf marker on row 2 must error.
+		fsStop, err := openIngestParquetFile(pqPath, col.Meta(), nil, nil, IngestFilesOptions{Format: IngestFilesFormatParquet, OnError: IngestFilesOnErrorStop}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fsStop.closeFile()
+		fsStop.rowGroups[0] = &shortLeafTestRowGroup{RowGroup: fsStop.rowGroups[0], dropCol: 1}
+		var stopSkipped atomic.Int64
+		wsStop := &ingestWorkerState{
+			col:         col,
+			opts:        IngestFilesOptions{Format: IngestFilesFormatParquet, OnError: IngestFilesOnErrorStop, BatchSize: 16, TargetBatchBytes: defaultIngestFilesTargetBatchBytes},
+			commitCh:    make(chan ingestCommitBatch, 4),
+			rowsSkipped: &stopSkipped,
+		}
+		if err := wsStop.processParquetRowGroup(context.Background(), fsStop, 0); err == nil || !strings.Contains(err.Error(), "missing value") {
+			t.Fatalf("expected missing leaf value error under OnError=stop, got %v", err)
+		}
+
+		// Under OnError=ignore, row 2 is skipped and fs.partialRead is set (preventing FilesProcessed/BytesRead increment).
+		fsIgn, err := openIngestParquetFile(pqPath, col.Meta(), nil, nil, IngestFilesOptions{Format: IngestFilesFormatParquet, OnError: IngestFilesOnErrorIgnore}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fsIgn.closeFile()
+		fsIgn.rowGroups[0] = &shortLeafTestRowGroup{RowGroup: fsIgn.rowGroups[0], dropCol: 1}
+		var ignSkipped atomic.Int64
+		ignCh := make(chan ingestCommitBatch, 4)
+		wsIgn := &ingestWorkerState{
+			col:         col,
+			opts:        IngestFilesOptions{Format: IngestFilesFormatParquet, OnError: IngestFilesOnErrorIgnore, BatchSize: 16, TargetBatchBytes: defaultIngestFilesTargetBatchBytes},
+			commitCh:    ignCh,
+			rowsSkipped: &ignSkipped,
+		}
+		if err := wsIgn.processParquetRowGroup(context.Background(), fsIgn, 0); err != nil {
+			t.Fatalf("processParquetRowGroup(short leaf, ignore): %v", err)
+		}
+		if err := wsIgn.flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		close(ignCh)
+		var emitted int
+		for b := range ignCh {
+			emitted += len(b.docs)
+		}
+		if emitted != 1 || ignSkipped.Load() != 1 || !fsIgn.partialRead.Load() {
+			t.Fatalf("short leaf ignore got emitted=%d skipped=%d partialRead=%v, want 1/1/true", emitted, ignSkipped.Load(), fsIgn.partialRead.Load())
+		}
+	})
+
+	t.Run("InvalidDecimalAnnotationRejected", func(t *testing.T) {
+		badCases := []struct {
+			name      string
+			precision int32
+			scale     int32
+		}{
+			{"precision_zero", 0, 0},
+			{"negative_scale", 10, -1},
+			{"scale_gt_precision", 10, 11},
+			{"huge_scale_dos", 10, 1 << 30},
+			{"precision_exceeds_max", maxParquetDecimalPrecision + 1, maxParquetDecimalPrecision + 1},
+		}
+		for _, tc := range badCases {
+			n := &parquetNode{fullPath: "amount", physKind: parquet.FixedLenByteArray}
+			typ := badDecimalTestType{
+				Type: parquet.FixedLenByteArrayType(16),
+				lt:   &format.LogicalType{Value: &format.DecimalType{Precision: tc.precision, Scale: tc.scale}},
+			}
+			if err := classifyParquetLeafType(typ, n); err == nil {
+				t.Fatalf("%s: expected error for DECIMAL(precision=%d, scale=%d)", tc.name, tc.precision, tc.scale)
+			}
+		}
+		// Valid DECIMAL(10, 2) and DECIMAL(76, 38) remain accepted.
+		for _, tc := range []struct{ p, s int32 }{{10, 2}, {76, 38}} {
+			n := &parquetNode{fullPath: "amount", physKind: parquet.FixedLenByteArray}
+			typ := badDecimalTestType{
+				Type: parquet.FixedLenByteArrayType(32),
+				lt:   &format.LogicalType{Value: &format.DecimalType{Precision: tc.p, Scale: tc.s}},
+			}
+			if err := classifyParquetLeafType(typ, n); err != nil {
+				t.Fatalf("DECIMAL(%d,%d) unexpectedly rejected: %v", tc.p, tc.s, err)
+			}
+		}
+	})
+}
+
 type parquetOTelBenchRow struct {
 	Timestamp          int64             `parquet:"timestamp,timestamp(nanosecond)"`
 	TraceID            string            `parquet:"trace_id"`
@@ -1773,14 +2406,20 @@ type parquetOTelBenchRow struct {
 }
 
 func walExcludedDirBytes(dir string) int64 {
+	walDir := filepath.Clean(backenddb.WALDirPath(dir))
 	var total int64
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return nil
 		}
-		rel, _ := filepath.Rel(dir, path)
-		lower := strings.ToLower(rel)
-		if strings.Contains(lower, "wal") || strings.HasSuffix(lower, ".wal") || strings.HasSuffix(lower, ".log") {
+		clean := filepath.Clean(path)
+		if d.IsDir() {
+			if clean == walDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".wal") {
 			return nil
 		}
 		if fi, statErr := d.Info(); statErr == nil {

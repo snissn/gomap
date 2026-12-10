@@ -32,6 +32,7 @@ const (
 	ingestParquetDocArenaSize  = 2 << 20 // 2 MiB contiguous JSON slab per worker
 	ingestParquetIDArenaSize   = 64 << 10
 	ingestParquetRowArenaElems = 8192
+	maxParquetDecimalPrecision = 76 // DECIMAL256 max precision (bounds formatted decimal width)
 )
 
 type ingestTask struct {
@@ -117,6 +118,7 @@ type ingestParquetFileState struct {
 	rowGroups          []parquet.RowGroup
 	plan               *ingestParquetPlan
 	remainingRowGroups atomic.Int32
+	partialRead        atomic.Bool
 	skipFile           bool
 	skippedRows        int64
 	openSem            chan struct{}
@@ -319,6 +321,45 @@ func addParquetProjectionPath(root *parquetProjectionNode, parts []string) {
 	}
 }
 
+func validateParquetRowSchemaColumns(schema *RowSchema, cols []string) error {
+	if schema == nil || len(cols) == 0 {
+		return nil
+	}
+	colByName := make(map[string]int, len(schema.Columns))
+	for i, sc := range schema.Columns {
+		colByName[sc.Name] = i
+	}
+	seenRaw := make(map[string]struct{}, len(cols))
+	provided := make([]bool, len(schema.Columns))
+	for _, colName := range cols {
+		if _, dup := seenRaw[colName]; dup {
+			return fmt.Errorf("collections: duplicate column %q in parquet column list", colName)
+		}
+		seenRaw[colName] = struct{}{}
+		if si, ok := colByName[colName]; ok {
+			provided[si] = true
+			continue
+		}
+		if colName == "_id" {
+			continue
+		}
+		if dot := strings.IndexByte(colName, '.'); dot > 0 {
+			top := colName[:dot]
+			if si, ok := colByName[top]; ok {
+				provided[si] = true
+				continue
+			}
+		}
+		return fmt.Errorf("collections: unknown column %q in row schema", colName)
+	}
+	for si, sc := range schema.Columns {
+		if !provided[si] && !sc.Nullable {
+			return fmt.Errorf("collections: missing required NOT NULL column %q in parquet column list", sc.Name)
+		}
+	}
+	return nil
+}
+
 func lookupParquetColumnPath(root *parquet.Column, parts []string) *parquet.Column {
 	cur := root
 	for _, seg := range parts {
@@ -440,18 +481,37 @@ func buildIngestParquetPlan(
 			}
 			seenReq[rawColName] = struct{}{}
 
+			// Resolve declared column name -> source path at most once (never
+			// re-mapping an already-resolved path).
 			resolvedPath := rawColName
-			if _, ok := topByName[resolvedPath]; !ok && !strings.Contains(resolvedPath, ".") && declared != nil {
-				if mapped, hasMap := declared.nameToPath[resolvedPath]; hasMap {
+			if declared != nil {
+				if mapped, hasMap := declared.nameToPath[rawColName]; hasMap {
 					resolvedPath = mapped
 				}
 			}
-			parts := strings.Split(resolvedPath, ".")
-			targetCol := lookupParquetColumnPath(root, parts)
+			// Prefer exact top-level column names (including names containing dots)
+			// before interpreting '.' as a nested group path separator.
+			var (
+				parts     []string
+				targetCol *parquet.Column
+			)
+			if tc, ok := topByName[resolvedPath]; ok {
+				targetCol = tc
+				parts = []string{resolvedPath}
+			} else {
+				parts = strings.Split(resolvedPath, ".")
+				targetCol = lookupParquetColumnPath(root, parts)
+			}
 			if targetCol == nil {
 				if opts.OnError == IngestFilesOnErrorIgnore {
 					if schema != nil && rowMapping != nil {
-						if si, inSchema := rowMapping.colByName[rawColName]; inSchema && !schema.Columns[si].Nullable {
+						destName := rawColName
+						if _, inSchema := rowMapping.colByName[destName]; !inSchema {
+							if dot := strings.IndexByte(destName, '.'); dot > 0 {
+								destName = destName[:dot]
+							}
+						}
+						if si, inSchema := rowMapping.colByName[destName]; inSchema && !schema.Columns[si].Nullable {
 							return nil, true, nil
 						}
 					}
@@ -490,6 +550,23 @@ func buildIngestParquetPlan(
 				}
 			}
 			selected = append(selected, tc)
+		}
+		if declared != nil {
+			for _, dc := range declared.byPath {
+				if dc.nullable {
+					continue
+				}
+				if _, ok := topByName[dc.path]; ok {
+					continue
+				}
+				if lookupParquetColumnPath(root, strings.Split(dc.path, ".")) != nil {
+					continue
+				}
+				if opts.OnError == IngestFilesOnErrorIgnore {
+					return nil, true, nil
+				}
+				return nil, false, fmt.Errorf("collections: %s: missing required NOT NULL column %q", path, dc.path)
+			}
 		}
 	}
 
@@ -536,7 +613,13 @@ func buildIngestParquetPlan(
 		if projRoot != nil {
 			childProj = projRoot.children[tc.Name()]
 		}
-		node := compileParquetNode(tc, true, "", declared, childProj, plan)
+		node, compErr := compileParquetNode(tc, true, "", declared, childProj, plan)
+		if compErr != nil {
+			if opts.OnError == IngestFilesOnErrorIgnore {
+				return nil, true, nil
+			}
+			return nil, false, fmt.Errorf("collections: %s: %w", path, compErr)
+		}
 		idx := len(plan.topNodes)
 		plan.topNodes = append(plan.topNodes, node)
 		if tc.Name() == "_id" {
@@ -590,10 +673,16 @@ func compileParquetNode(
 	declared *ingestParquetDeclaredSchema,
 	proj *parquetProjectionNode,
 	plan *ingestParquetPlan,
-) *parquetNode {
+) (*parquetNode, error) {
 	// Handle bare repeated field (not wrapped in a LIST logical type).
 	if allowRepeatedWrap && col.Repeated() {
-		elem := compileParquetNode(col, false, "", nil, nil, plan)
+		elem, err := compileParquetNode(col, false, pathPrefix, nil, proj, plan)
+		if err != nil {
+			return nil, err
+		}
+		if proj != nil && !proj.all && elem.firstSlot < 0 {
+			return nil, fmt.Errorf("parquet projection on repeated field %q matched no leaf columns", col.Name())
+		}
 		n := &parquetNode{
 			name:            col.Name(),
 			quotedKey:       makeQuotedJSONKey(col.Name()),
@@ -606,7 +695,7 @@ func compileParquetNode(
 			elemRepDefLevel: col.MaxDefinitionLevel(),
 			elem:            elem,
 		}
-		return n
+		return n, nil
 	}
 
 	fullPath := col.Name()
@@ -649,8 +738,10 @@ func compileParquetNode(
 			colStoreNullable: nullable,
 			requiresNonNull:  reqNonNull,
 		}
-		classifyParquetLeafType(col.Type(), n)
-		return n
+		if err := classifyParquetLeafType(col.Type(), n); err != nil {
+			return nil, err
+		}
+		return n, nil
 	}
 
 	// Non-leaf node: check MAP, LIST, or general GROUP.
@@ -667,10 +758,42 @@ func compileParquetNode(
 			kv := children[0]
 			kvChildren := kv.Columns()
 			if len(kvChildren) >= 1 {
-				keyNode := compileParquetNode(kvChildren[0], true, "", nil, nil, plan)
+				var valProj *parquetProjectionNode
+				if proj != nil && !proj.all {
+					kvProj, ok := proj.children[kv.Name()]
+					if !ok {
+						return nil, fmt.Errorf("parquet projection on map %q did not match map entries", fullPath)
+					}
+					if !kvProj.all {
+						if len(kvChildren) < 2 {
+							if _, okKey := kvProj.children[kvChildren[0].Name()]; !okKey {
+								return nil, fmt.Errorf("parquet projection on map %q did not match key", fullPath)
+							}
+						} else {
+							vp, okVal := kvProj.children[kvChildren[1].Name()]
+							if okVal {
+								valProj = vp
+							} else if _, okKey := kvProj.children[kvChildren[0].Name()]; okKey {
+								return nil, fmt.Errorf("parquet key-only projection on map %q is not supported", fullPath)
+							} else {
+								return nil, fmt.Errorf("parquet projection on map %q did not match value", fullPath)
+							}
+						}
+					}
+				}
+				keyNode, err := compileParquetNode(kvChildren[0], true, "", nil, nil, plan)
+				if err != nil {
+					return nil, err
+				}
 				var valNode *parquetNode
 				if len(kvChildren) >= 2 {
-					valNode = compileParquetNode(kvChildren[1], true, "", nil, nil, plan)
+					valNode, err = compileParquetNode(kvChildren[1], true, "", nil, valProj, plan)
+					if err != nil {
+						return nil, err
+					}
+					if valProj != nil && !valProj.all && valNode.firstSlot < 0 {
+						return nil, fmt.Errorf("parquet projection on map %q matched no value leaf columns", fullPath)
+					}
 				}
 				firstSlot, lastSlot := keyNode.firstSlot, keyNode.lastSlot
 				if valNode != nil && valNode.firstSlot >= 0 {
@@ -694,7 +817,7 @@ func compileParquetNode(
 					entryRepDefLevel: kv.MaxDefinitionLevel(),
 					mapKey:           keyNode,
 					mapVal:           valNode,
-				}
+				}, nil
 			}
 		}
 
@@ -711,7 +834,31 @@ func compileParquetNode(
 				// 2-level Parquet LIST where the repeated group itself is the element struct.
 				elemCol = rep
 			}
-			elemNode := compileParquetNode(elemCol, elemCol != rep, "", nil, nil, plan)
+			var elemProj *parquetProjectionNode
+			if proj != nil && !proj.all {
+				repProj, ok := proj.children[rep.Name()]
+				if !ok {
+					return nil, fmt.Errorf("parquet projection on list %q did not match repeated group %q", fullPath, rep.Name())
+				}
+				if !repProj.all {
+					if elemCol == rep {
+						elemProj = repProj
+					} else {
+						var okElem bool
+						elemProj, okElem = repProj.children[elemCol.Name()]
+						if !okElem {
+							return nil, fmt.Errorf("parquet projection on list %q did not match element %q", fullPath, elemCol.Name())
+						}
+					}
+				}
+			}
+			elemNode, err := compileParquetNode(elemCol, elemCol != rep, "", nil, elemProj, plan)
+			if err != nil {
+				return nil, err
+			}
+			if elemProj != nil && !elemProj.all && elemNode.firstSlot < 0 {
+				return nil, fmt.Errorf("parquet projection on list %q matched no leaf columns", fullPath)
+			}
 			return &parquetNode{
 				name:            col.Name(),
 				quotedKey:       makeQuotedJSONKey(col.Name()),
@@ -724,7 +871,7 @@ func compileParquetNode(
 				elemRepLevel:    rep.MaxRepetitionLevel(),
 				elemRepDefLevel: rep.MaxDefinitionLevel(),
 				elem:            elemNode,
-			}
+			}, nil
 		}
 	}
 
@@ -743,7 +890,10 @@ func compileParquetNode(
 				continue
 			}
 		}
-		cn := compileParquetNode(ch, true, fullPath, declared, childProj, plan)
+		cn, err := compileParquetNode(ch, true, fullPath, declared, childProj, plan)
+		if err != nil {
+			return nil, err
+		}
 		compiledChildren = append(compiledChildren, cn)
 		if cn.requiresNonNull {
 			reqNonNull = true
@@ -768,16 +918,16 @@ func compileParquetNode(
 		fullPath:        fullPath,
 		requiresNonNull: reqNonNull,
 		children:        compiledChildren,
-	}
+	}, nil
 }
 
-func classifyParquetLeafType(typ parquet.Type, n *parquetNode) {
+func classifyParquetLeafType(typ parquet.Type, n *parquetNode) error {
 	if typ == nil {
-		return
+		return nil
 	}
 	lt := typ.LogicalType()
 	if lt == nil || lt.Value == nil {
-		return
+		return nil
 	}
 	switch v := lt.Value.(type) {
 	case *format.StringType, *format.EnumType:
@@ -813,6 +963,9 @@ func classifyParquetLeafType(typ parquet.Type, n *parquetNode) {
 			n.tsUnit = pqTSMicros
 		}
 	case *format.DecimalType:
+		if v.Precision < 1 || v.Precision > maxParquetDecimalPrecision || v.Scale < 0 || v.Scale > v.Precision {
+			return fmt.Errorf("column %q has invalid DECIMAL(precision=%d, scale=%d) annotation", n.fullPath, v.Precision, v.Scale)
+		}
 		n.logical = pqLogDecimal
 		n.decScale = v.Scale
 		n.decPrecision = v.Precision
@@ -828,6 +981,7 @@ func classifyParquetLeafType(typ parquet.Type, n *parquetNode) {
 	case *format.NullType:
 		n.logical = pqLogNull
 	}
+	return nil
 }
 
 func (w *ingestWorkerState) nextGeneratedIDFromArena(arena *[]byte) []byte {
@@ -863,23 +1017,83 @@ func copyBytesIntoArena(arena *[]byte, slabSize int, src []byte) []byte {
 	return a[start : start+n : start+n]
 }
 
-func allocRowSliceFromArena(arena *[]RowValue, numCols int) []RowValue {
-	a := *arena
-	if cap(a)-len(a) < numCols {
-		sz := ingestParquetRowArenaElems
-		if numCols > sz {
+type parquetRowArena struct {
+	buf             []RowValue
+	batchElems      int
+	nextInitialCap  int
+	maxElemsPerSlab int
+}
+
+func newParquetRowArena(numCols, batchSize int) parquetRowArena {
+	maxSlab := ingestParquetRowArenaElems
+	if batchSize > 0 && numCols > 0 && batchSize <= maxSlab/numCols {
+		maxSlab = batchSize * numCols
+	}
+	if numCols > maxSlab {
+		maxSlab = numCols
+	}
+	initCap := numCols * 16
+	if initCap < 64 {
+		initCap = 64
+	}
+	if initCap > maxSlab {
+		initCap = maxSlab
+	}
+	if initCap < numCols {
+		initCap = numCols
+	}
+	return parquetRowArena{
+		nextInitialCap:  initCap,
+		maxElemsPerSlab: maxSlab,
+	}
+}
+
+func (a *parquetRowArena) alloc(numCols int) []RowValue {
+	if cap(a.buf)-len(a.buf) < numCols {
+		var sz int
+		if a.buf == nil {
+			sz = a.nextInitialCap
+		} else {
+			sz = cap(a.buf) * 2
+		}
+		if sz > a.maxElemsPerSlab {
+			sz = a.maxElemsPerSlab
+		}
+		if sz < numCols {
 			sz = numCols
 		}
-		a = make([]RowValue, 0, sz)
+		a.buf = make([]RowValue, 0, sz)
 	}
-	start := len(a)
+	start := len(a.buf)
 	end := start + numCols
-	a = a[:end]
+	a.buf = a.buf[:end]
 	for i := start; i < end; i++ {
-		a[i] = RowNull()
+		a.buf[i] = RowNull()
 	}
-	*arena = a
-	return a[start:end:end]
+	a.batchElems += numCols
+	return a.buf[start:end:end]
+}
+
+func (a *parquetRowArena) discardLast(numCols int) {
+	if numCols <= 0 || len(a.buf) < numCols {
+		return
+	}
+	start := len(a.buf) - numCols
+	clear(a.buf[start:])
+	a.buf = a.buf[:start]
+	a.batchElems -= numCols
+}
+
+func (a *parquetRowArena) rotateAfterFlush() {
+	if a.batchElems > 0 {
+		next := a.batchElems
+		if next > a.maxElemsPerSlab {
+			next = a.maxElemsPerSlab
+		}
+		a.nextInitialCap = next
+	}
+	a.buf = nil
+	a.batchElems = 0
 }
 
 func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *ingestParquetFileState, rgIdx int) error {
@@ -891,6 +1105,7 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 	}
 	if numLeaves == 0 {
 		if w.opts.OnError == IngestFilesOnErrorIgnore {
+			fs.partialRead.Store(true)
 			w.rowsSkipped.Add(rg.NumRows())
 			return nil
 		}
@@ -926,9 +1141,12 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 		idScratch   = make([]byte, 0, 128)
 		docArena    []byte
 		idArena     []byte
-		rowArena    []RowValue
+		rowArena    parquetRowArena
 		rowsRead    int64
 	)
+	if w.schema != nil {
+		rowArena = newParquetRowArena(plan.numSchemaCols, w.opts.BatchSize)
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -956,10 +1174,29 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 				i = j
 			}
 
+			// Every projected leaf must supply at least one Dremel value/null marker
+			// per row; a missing slot indicates a short/truncated column chunk.
+			missingLeaf := -1
+			for s := range slots {
+				if len(slots[s]) == 0 {
+					missingLeaf = s
+					break
+				}
+			}
+			if missingLeaf >= 0 {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					fs.partialRead.Store(true)
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: truncated parquet %q row group %d row %d: missing value for projected leaf %d", fs.path, rgIdx, rowsRead, plan.projectedLeafIndices[missingLeaf])
+			}
+
 			if w.schema != nil {
-				rowVals := allocRowSliceFromArena(&rowArena, plan.numSchemaCols)
+				rowVals := rowArena.alloc(plan.numSchemaCols)
 				id, approxBytes, convErr := w.decodeParquetRowSchema(plan, slots, pos, rowVals, &jsonScratch, &idScratch, &idArena)
 				if convErr != nil {
+					rowArena.discardLast(plan.numSchemaCols)
 					if w.opts.OnError == IngestFilesOnErrorIgnore {
 						w.rowsSkipped.Add(1)
 						continue
@@ -968,6 +1205,9 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 				}
 				if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
 					return err
+				}
+				if len(w.rows) == 0 {
+					rowArena.rotateAfterFlush()
 				}
 			} else {
 				id, doc, encErr := w.encodeParquetJSONDoc(plan, slots, pos, &jsonScratch, &idScratch, &docArena, &idArena)
@@ -988,6 +1228,7 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 			if errors.Is(readErr, io.EOF) {
 				if rowsRead < rg.NumRows() {
 					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						fs.partialRead.Store(true)
 						w.rowsSkipped.Add(rg.NumRows() - rowsRead)
 						return nil
 					}
@@ -996,6 +1237,7 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 				return nil
 			}
 			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				fs.partialRead.Store(true)
 				remaining := rg.NumRows() - rowsRead
 				if remaining < 1 {
 					remaining = 1

@@ -383,7 +383,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		}
 	}
 	if hasParquet && schema != nil && len(normOpts.ParquetColumns) > 0 {
-		if _, err := buildIngestRowSchemaMapping(schema, normOpts.ParquetColumns); err != nil {
+		if err := validateParquetRowSchemaColumns(schema, normOpts.ParquetColumns); err != nil {
 			return IngestFilesResult{}, err
 		}
 	}
@@ -863,8 +863,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					}
 					if task.parquetFile.remainingRowGroups.Add(-1) == 0 {
 						task.parquetFile.closeFile()
-						filesProcessed.Add(1)
-						bytesRead.Add(task.parquetFile.fileSize)
+						if !task.parquetFile.partialRead.Load() {
+							filesProcessed.Add(1)
+							bytesRead.Add(task.parquetFile.fileSize)
+						}
 					}
 					continue
 				}
