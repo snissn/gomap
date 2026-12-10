@@ -1594,21 +1594,38 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 		if compOff < int64(meta.PayloadStart) || compLen <= 0 || compEnd > assetRef.Ref.Length {
 			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: column physical asset fixed id block[%d] range [%d,%d) outside len=%d", blockIdx, compOff, compEnd, assetRef.Ref.Length)
 		}
-		var compBytes []byte
-		if len(prefix) > 0 && compEnd <= int64(len(prefix)) {
-			compBytes = prefix[compOff:compEnd]
-		} else {
-			compBytes, err = v.rowAssetReadCache.readRange(assetRef.Ref, compOff, compLen)
+		cacheKey := columnPhysicalFixedIDBlockCacheKey{
+			generation:        entry.header.Generation,
+			partID:            entry.header.PartID,
+			appliedCommandLSN: entry.header.AppliedCommandLSN,
+			schemaHash:        entry.header.SchemaHash,
+			operation:         entry.header.Operation,
+			fileID:            assetRef.Ref.FileID,
+			refOffset:         assetRef.Ref.Offset,
+			refLength:         assetRef.Ref.Length,
+			refChecksum:       assetRef.Ref.Checksum,
+			blockIdx:          blockIdx,
+			compStart:         compOff,
+			compLen:           compLen,
+		}
+		decoded, hit := scratch.fixedIDBlockCache.lookup(cacheKey, expectedBytes)
+		if !hit {
+			var compBytes []byte
+			if len(prefix) > 0 && compEnd <= int64(len(prefix)) {
+				compBytes = prefix[compOff:compEnd]
+			} else {
+				compBytes, err = v.rowAssetReadCache.readRange(assetRef.Ref, compOff, compLen)
+				if err != nil {
+					return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block read generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+				}
+			}
+			decoded, err = scratch.fixedIDBlockCache.decode(cacheKey, compBytes, expectedBytes)
 			if err != nil {
-				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block read generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block decode generation=%d part_id=%d block=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, blockIdx, err)
 			}
 		}
-		decoded, err := decompressColumnPhysicalFixedIDBlockZSTDReuse(&scratch.Bytes, compBytes, expectedBytes)
-		if err != nil {
-			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block decode generation=%d part_id=%d block=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, blockIdx, err)
-		}
 		idStart := inBlock * meta.IDWidth
-		idBytes = decoded[idStart : idStart+meta.IDWidth]
+		idBytes = decoded[idStart : idStart+meta.IDWidth : idStart+meta.IDWidth]
 	default:
 		return columnPhysicalVisibleRow{}, false, nil
 	}
@@ -1742,6 +1759,10 @@ func (v *CollectionReadView) loadPointRowBlock(view columnPhysicalScanSnapshotVi
 		fixedIDWidth:  rowIndex.fixedIDWidth,
 		denseIDBase:   rowIndex.denseIDBase,
 		fixedIDBlocks: rowIndex.fixedIDBlocks,
+		refFileID:     assetRef.Ref.FileID,
+		refOffset:     assetRef.Ref.Offset,
+		refLength:     assetRef.Ref.Length,
+		refChecksum:   assetRef.Ref.Checksum,
 		residentBytes: int64(len(raw)) + int64(len(rowIndex.fixedIDBlocks.BlockEndOffsets))*8,
 	}
 	if v.pointRowBlocks == nil {

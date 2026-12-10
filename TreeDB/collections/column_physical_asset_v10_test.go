@@ -234,6 +234,21 @@ func TestColumnPhysicalAssetFixedIDBlocksZSTDV10_SequentialHexRoundTrip(t *testi
 				t.Fatalf("FetchBatch: %v", err)
 			}
 
+			// Sequential FetchRow loop across all 4 blocks must decompress each block once.
+			var seqScratch columnPhysicalRowReaderScratch
+			for _, ord := range []int{0, 1, 2, 100, 8191, 8192, 8193, 16383, 16384, 16385, 24575, 24576, 24577, rowCount - 1} {
+				row, err := reader.FetchRow(ord, &seqScratch)
+				if err != nil {
+					t.Fatalf("sequential FetchRow(%d): %v", ord, err)
+				}
+				if !bytes.Equal(row.ID, rows[ord].ID) {
+					t.Fatalf("sequential FetchRow(%d) id=%q want %q", ord, row.ID, rows[ord].ID)
+				}
+			}
+			if seqScratch.fixedIDBlockCache.decodes != 4 {
+				t.Fatalf("sequential FetchRow across 4 blocks decoded %d blocks, want 4", seqScratch.fixedIDBlockCache.decodes)
+			}
+
 			// 5. Payload byte accounting parity.
 			acct, err := columnStoreRowAssetPayloadAccounting(encoded, ref, "events", *cfg, tc.operation, false)
 			if err != nil {
@@ -466,6 +481,26 @@ func TestColumnPhysicalAssetFixedIDBlocksZSTDV10_RemotePointReadBlockGranular(t 
 	}
 	if tracker.bytes.Load() >= int64(len(encoded))/4 {
 		t.Fatalf("cached-header remote point read fetched %d bytes, expected single block << full asset %d", tracker.bytes.Load(), len(encoded))
+	}
+
+	// Consecutive remote point read in the same block must reuse decoded block cache (0 reads, 0 decodes).
+	decodesBefore := scratch.fixedIDBlockCache.decodes
+	rowIdx3 := 3*columnPhysicalAssetFixedIDBlockRows + 456
+	got3, handled3, err := rv.fetchRemotePointRowUnresolved(view, assetRef, DocumentRowRef{
+		DocumentID:        rows[rowIdx3].ID,
+		Generation:        21,
+		PartID:            1,
+		RowIndex:          rowIdx3,
+		AppliedCommandLSN: 900,
+	}, &scratch, &stats)
+	if err != nil || !handled3 {
+		t.Fatalf("same-block remote point read: handled=%v err=%v", handled3, err)
+	}
+	if !bytes.Equal(got3.ID, rows[rowIdx3].ID) || got3.RowIndex != rowIdx3 {
+		t.Fatalf("same-block remote point row mismatch: got id=%q rowIdx=%d", got3.ID, got3.RowIndex)
+	}
+	if tracker.reads.Load() != 1 || scratch.fixedIDBlockCache.decodes != decodesBefore {
+		t.Fatalf("same-block remote point read issued reads=%d (want 1) decodes=%d (want %d)", tracker.reads.Load(), scratch.fixedIDBlockCache.decodes, decodesBefore)
 	}
 
 	// Large-directory remote asset (> 4 KiB BlockEndOffsets directory): verify exact directory fetch + block read.

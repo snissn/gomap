@@ -50,11 +50,57 @@ type columnPhysicalRowReaderStats struct {
 	SegmentFileCacheMisses uint64
 }
 
+type columnPhysicalFixedIDBlockCacheKey struct {
+	generation        uint64
+	partID            uint64
+	appliedCommandLSN uint64
+	schemaHash        uint64
+	operation         ColumnPublishOperation
+	fileID            uint32
+	refOffset         int64
+	refLength         int64
+	refChecksum       uint32
+	rawPtr            uintptr
+	blockIdx          int
+	compStart         int64
+	compLen           int64
+}
+
+type columnPhysicalFixedIDBlockCache struct {
+	valid   bool
+	key     columnPhysicalFixedIDBlockCacheKey
+	buf     []byte
+	data    []byte
+	decodes uint64
+}
+
+func (c *columnPhysicalFixedIDBlockCache) lookup(key columnPhysicalFixedIDBlockCacheKey, expectedBytes int) ([]byte, bool) {
+	if c == nil || !c.valid || c.key != key || len(c.data) != expectedBytes {
+		return nil, false
+	}
+	return c.data, true
+}
+
+func (c *columnPhysicalFixedIDBlockCache) decode(key columnPhysicalFixedIDBlockCacheKey, compressed []byte, expectedBytes int) ([]byte, error) {
+	decoded, err := decompressColumnPhysicalFixedIDBlockZSTDReuse(&c.buf, compressed, expectedBytes)
+	if err != nil {
+		c.valid = false
+		c.data = nil
+		return nil, err
+	}
+	c.key = key
+	c.data = decoded
+	c.valid = true
+	c.decodes++
+	return decoded, nil
+}
+
 type columnPhysicalRowReaderScratch struct {
-	Values        []columnDeclaredValue
-	Float32Values []float32
-	Uint32Values  []uint32
-	Bytes         []byte
+	Values            []columnDeclaredValue
+	Float32Values     []float32
+	Uint32Values      []uint32
+	Bytes             []byte
+	fixedIDBlockCache columnPhysicalFixedIDBlockCache
 }
 
 // columnPhysicalRowReader is a bounded, row-oriented physical column reader.
@@ -106,6 +152,10 @@ type columnPhysicalRowReaderBlock struct {
 	fixedIDWidth  int
 	denseIDBase   uint64
 	fixedIDBlocks columnPhysicalAssetFixedIDBlocksMeta
+	refFileID     uint32
+	refOffset     int64
+	refLength     int64
+	refChecksum   uint32
 	residentBytes int64
 }
 
@@ -451,6 +501,10 @@ func (r *columnPhysicalRowReader) loadBlock(rowRange columnPhysicalRowReaderRang
 		fixedIDWidth:  rowIndex.fixedIDWidth,
 		denseIDBase:   rowIndex.denseIDBase,
 		fixedIDBlocks: rowIndex.fixedIDBlocks,
+		refFileID:     rowRange.ref.FileID,
+		refOffset:     rowRange.ref.Offset,
+		refLength:     rowRange.ref.Length,
+		refChecksum:   rowRange.ref.Checksum,
 	}
 	block.residentBytes = int64(len(block.raw)) + int64(len(block.rowOffsets))*int64(strconv.IntSize/8) + int64(len(block.fixedIDBlocks.BlockEndOffsets))*8
 	if err := r.evictBlocksForInsert(); err != nil {
@@ -672,9 +726,31 @@ func (r *columnPhysicalRowReader) decodeFixedIDBlocksZSTDRowFromBlock(block *col
 	scratch.Values = scratch.Values[:0]
 	scratch.Float32Values = scratch.Float32Values[:0]
 	scratch.Uint32Values = scratch.Uint32Values[:0]
-	decoded, err := decompressColumnPhysicalFixedIDBlockZSTDReuse(&scratch.Bytes, block.raw[compStart:compEnd], expectedBytes)
-	if err != nil {
-		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed id block[%d] row[%d]: %w", blockIdx, rowIndex, err)
+	var rawPtr uintptr
+	if len(block.raw) > 0 {
+		rawPtr = uintptr(unsafe.Pointer(unsafe.SliceData(block.raw)))
+	}
+	cacheKey := columnPhysicalFixedIDBlockCacheKey{
+		generation:        block.header.Generation,
+		partID:            block.header.PartID,
+		appliedCommandLSN: block.header.AppliedCommandLSN,
+		schemaHash:        block.header.SchemaHash,
+		operation:         block.header.Operation,
+		fileID:            block.refFileID,
+		refOffset:         block.refOffset,
+		refLength:         block.refLength,
+		refChecksum:       block.refChecksum,
+		rawPtr:            rawPtr,
+		blockIdx:          blockIdx,
+		compStart:         int64(compStart),
+		compLen:           int64(compEnd - compStart),
+	}
+	decoded, hit := scratch.fixedIDBlockCache.lookup(cacheKey, expectedBytes)
+	if !hit {
+		decoded, err = scratch.fixedIDBlockCache.decode(cacheKey, block.raw[compStart:compEnd], expectedBytes)
+		if err != nil {
+			return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed id block[%d] row[%d]: %w", blockIdx, rowIndex, err)
+		}
 	}
 	idStart := inBlock * meta.IDWidth
 	return columnPhysicalRowReaderRow{
@@ -684,7 +760,7 @@ func (r *columnPhysicalRowReader) decodeFixedIDBlocksZSTDRowFromBlock(block *col
 		Operation:         block.header.Operation,
 		Ordinal:           ordinal,
 		RowIndex:          rowIndex,
-		ID:                decoded[idStart : idStart+meta.IDWidth],
+		ID:                decoded[idStart : idStart+meta.IDWidth : idStart+meta.IDWidth],
 		Values:            scratch.Values,
 		Deleted:           block.header.Operation == ColumnPublishOperationDelete,
 	}, nil
