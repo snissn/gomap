@@ -303,6 +303,23 @@ func (cr *ingestCountingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// beginBackgroundIndexVacuumDeferral defers automatic background index.db
+// auto-vacuum on the collection's underlying backend DB (legacy or native) and
+// returns an idempotent release function. Explicit/forced VacuumIndexOnline is
+// unaffected.
+func (c *Collection) beginBackgroundIndexVacuumDeferral() func() {
+	if c == nil {
+		return func() {}
+	}
+	if c.db != nil {
+		return c.db.BeginBulkIngest()
+	}
+	if c.nativeJSON != nil && c.nativeJSON.db != nil {
+		return c.nativeJSON.db.BeginBulkIngest()
+	}
+	return func() {}
+}
+
 // IngestFiles reads, decompresses, parses, and ingests one or more files or
 // glob patterns in parallel into the collection.
 //
@@ -316,11 +333,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	if c == nil {
 		return IngestFilesResult{}, errCollectionNil
 	}
-	if bulkDB := c.db; bulkDB != nil {
-		defer bulkDB.BeginBulkIngest()()
-	} else if c.nativeJSON != nil && c.nativeJSON.db != nil {
-		defer c.nativeJSON.db.BeginBulkIngest()()
-	}
+	defer c.beginBackgroundIndexVacuumDeferral()()
 	if ctx == nil {
 		ctx = context.Background()
 	}

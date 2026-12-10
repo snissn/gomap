@@ -124,6 +124,9 @@ func (c *Collection) columnAssetRewriteWithOptions(ctx context.Context, opts col
 }
 
 func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRewriteOptions) (ColumnAssetRewriteStats, error) {
+	if !opts.DryRun {
+		defer c.beginBackgroundIndexVacuumDeferral()()
+	}
 	planOpts, err := c.columnAssetLifecycleAugmentReachabilityOptions(ColumnAssetReachabilityOptions{
 		Detailed:                         opts.Detailed,
 		SegmentDetails:                   true,

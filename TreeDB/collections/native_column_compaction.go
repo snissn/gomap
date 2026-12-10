@@ -35,6 +35,7 @@ func (c *Collection) nativeColumnStoreCompact(ctx context.Context, options Colum
 	if !nativeTypedMeta(c.currentMeta()) || options.MergeInsertOnlyParts {
 		return ColumnStoreCompactStats{}, backenddb.ErrNativeSemanticUnsupported
 	}
+	defer c.beginBackgroundIndexVacuumDeferral()()
 	operation := &nativeColumnCompaction{collection: c, ctx: ctx, options: options}
 	err := c.nativeJSON.db.CompactNativeColumnStore(ctx, operation)
 	if err != nil {

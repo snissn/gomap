@@ -132,6 +132,7 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	if err := c.db.CheckStorageMaintenanceReady(); err != nil {
 		return stats, err
 	}
+	defer c.beginBackgroundIndexVacuumDeferral()()
 	if _, err := c.FlushColumnarBuffer(); err != nil {
 		return stats, err
 	}
