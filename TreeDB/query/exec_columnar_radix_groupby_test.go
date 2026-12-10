@@ -1040,6 +1040,97 @@ func TestColumnarRadixGroupBy_CancellationLimitsAndSpillCleanup(t *testing.T) {
 	})
 }
 
+func TestColumnarRadixGroupBy_DensePairKeyWithCountOnlyInputs(t *testing.T) {
+	// Regression for Codex P1: unfiltered, non-null pair-key batch with
+	// COUNT(col) (both int64 and string count-only columns) alongside two
+	// value-bearing aggregates (SUM, AVG) must select value-bearing inputs by
+	// needVal/valPos rather than indexing aggInputs[0..1].
+	rows := make([]map[string]any, 400)
+	for i := range rows {
+		rows[i] = map[string]any{
+			"WatchID":         int64(1 + (i % 10)),
+			"ClientIP":        int64(100 + (i % 5)),
+			"UserID":          int64(9000 + i),
+			"URL":             fmt.Sprintf("https://dense.example.org/%d", i%17),
+			"IsRefresh":       int64(i % 2),
+			"ResolutionWidth": int64(800 + (i%4)*200),
+		}
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "WatchID", Expr: Field("WatchID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Name: "cnt_user", Op: AggCount, Expr: Field("UserID")},
+				{Name: "cnt_url", Op: AggCount, Expr: Field("URL")},
+				{Name: "sum_refresh", Op: AggSum, Expr: Field("IsRefresh")},
+				{Name: "avg_width", Op: AggAvg, Expr: Field("ResolutionWidth")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("WatchID")},
+			{Expr: Field("ClientIP")},
+		},
+	}
+	opts := QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4}
+	got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, opts, false)
+	want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, plan, opts, true)
+	if !tel.usedRadix {
+		t.Fatalf("expected radix path to activate")
+	}
+	assertRowsExactMatch(t, "dense_pair_with_count_only_inputs", got, want, true)
+}
+
+func TestColumnarRadixSpillStore_WriterBufferBudgetAccounting(t *testing.T) {
+	// Regression for Codex P2: spill-writer buffers must be sized within
+	// maxMemBytes and charged to liveMemBytes until SealForRead releases them.
+	const maxMem = int64(256 * 1024)
+	numParts, _ := chooseRadixPartitionLayout(4, maxMem)
+	store := newRadixSpillStore(numParts, maxMem, "")
+	defer store.Close()
+
+	if int64(numParts)*int64(store.spillWriterBufBytes) > maxMem/4 {
+		t.Fatalf("total writer buffers %d exceed maxMem/4 (%d)", int64(numParts)*int64(store.spillWriterBufBytes), maxMem/4)
+	}
+
+	payload := make([]byte, 2048)
+	for round := 0; round < 60; round++ {
+		for p := 0; p < numParts; p++ {
+			if err := store.AppendChunk(p, payload, 32); err != nil {
+				t.Fatalf("AppendChunk(%d): %v", p, err)
+			}
+			if live := store.LiveMemBytes(); live > maxMem/2 {
+				t.Fatalf("round %d part %d: LiveMemBytes=%d exceeded spillTrigger (%d)", round, p, live, maxMem/2)
+			}
+		}
+	}
+	if store.spilledParts.Load() != int64(numParts) {
+		t.Fatalf("expected all %d partitions spilled, got %d", numParts, store.spilledParts.Load())
+	}
+	wantWriterMem := int64(numParts) * int64(store.spillWriterBufBytes)
+	if gotLive := store.LiveMemBytes(); gotLive != wantWriterMem {
+		t.Fatalf("LiveMemBytes before SealForRead = %d, want exact active writer buffers %d", gotLive, wantWriterMem)
+	}
+	if err := store.SealForRead(); err != nil {
+		t.Fatalf("SealForRead: %v", err)
+	}
+	if gotLive := store.LiveMemBytes(); gotLive != 0 {
+		t.Fatalf("LiveMemBytes after SealForRead = %d, want 0", gotLive)
+	}
+	dir := store.SpillDir()
+	store.Close()
+	if dir != "" {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("spill dir leaked after Close: %s (err=%v)", dir, err)
+		}
+	}
+}
+
 func BenchmarkColumnarRadixGroupBy_Q32_And_Q18(b *testing.B) {
 	const numRows = 200000
 	rows := make([]map[string]any, numRows)

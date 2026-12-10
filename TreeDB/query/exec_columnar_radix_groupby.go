@@ -2460,36 +2460,56 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 			}
 		}
-		if allDense && plan.valInputCount == 2 && !plan.aggInputs[0].isFloat && !plan.aggInputs[1].isFloat {
-			// Exact Q32 dense hot path: (WatchID, ClientIP, IsRefresh, ResolutionWidth) = 33 B/row.
-			k0s := c0.Int64s
-			k1s := c1.Int64s
-			v0s := batch.Columns[plan.aggInputs[0].colSlot].Int64s
-			v1s := batch.Columns[plan.aggInputs[1].colSlot].Int64s
-			for r := 0; r < batch.Rows; r++ {
-				if r&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
+		if allDense && plan.valInputCount == 2 {
+			// Locate the exact two value-bearing int64 agg inputs (skipping any
+			// COUNT(col)-only inputs so valPos 0/1 match updateAggs).
+			v0Slot, v1Slot := -1, -1
+			for _, inp := range plan.aggInputs {
+				if !inp.needVal {
+					continue
 				}
-				k0 := k0s[r]
-				k1 := k1s[r]
-				h := radixHashInt64Pair(k0, k1, 0, 0)
-				partIdx := int(h >> shift)
-				b := append(w.bufs[partIdx], 0)
-				b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-				b = binary.LittleEndian.AppendUint64(b, uint64(k1))
-				b = binary.LittleEndian.AppendUint64(b, uint64(v0s[r]))
-				b = binary.LittleEndian.AppendUint64(b, uint64(v1s[r]))
-				w.bufs[partIdx] = b
-				w.counts[partIdx]++
-				if len(b) >= bufLimit {
-					if err := w.flushPart(partIdx, store); err != nil {
-						return err
-					}
+				if inp.isFloat {
+					v0Slot, v1Slot = -1, -1
+					break
+				}
+				switch inp.valPos {
+				case 0:
+					v0Slot = inp.colSlot
+				case 1:
+					v1Slot = inp.colSlot
 				}
 			}
-			return nil
+			if v0Slot >= 0 && v1Slot >= 0 {
+				// Exact Q32 dense hot path: (WatchID, ClientIP, IsRefresh, ResolutionWidth) = 33 B/row.
+				k0s := c0.Int64s
+				k1s := c1.Int64s
+				v0s := batch.Columns[v0Slot].Int64s
+				v1s := batch.Columns[v1Slot].Int64s
+				for r := 0; r < batch.Rows; r++ {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					k0 := k0s[r]
+					k1 := k1s[r]
+					h := radixHashInt64Pair(k0, k1, 0, 0)
+					partIdx := int(h >> shift)
+					b := append(w.bufs[partIdx], 0)
+					b = binary.LittleEndian.AppendUint64(b, uint64(k0))
+					b = binary.LittleEndian.AppendUint64(b, uint64(k1))
+					b = binary.LittleEndian.AppendUint64(b, uint64(v0s[r]))
+					b = binary.LittleEndian.AppendUint64(b, uint64(v1s[r]))
+					w.bufs[partIdx] = b
+					w.counts[partIdx]++
+					if len(b) >= bufLimit {
+						if err := w.flushPart(partIdx, store); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}
 		}
 	}
 

@@ -52,11 +52,12 @@ type radixPartition struct {
 	totalBytes     int64
 	rowCount       int64
 
-	spilled   bool
-	spillPath string
-	spillFile *os.File
-	spillBuf  *bufio.Writer
-	diskBytes int64
+	spilled       bool
+	spillPath     string
+	spillFile     *os.File
+	spillBuf      *bufio.Writer
+	spillBufBytes int64
+	diskBytes     int64
 }
 
 // radixSpillStore manages P hash-disjoint partitions of packed binary tuples
@@ -65,10 +66,12 @@ type radixPartition struct {
 // In-memory chunks and on-disk spill files share the exact same tuple encoding:
 // each spilled chunk is framed on disk as [uint32 LE byteLen][chunkBytes...].
 type radixSpillStore struct {
-	numParts     int
-	parts        []radixPartition
-	maxMemBytes  int64
-	spillTrigger int64
+	numParts            int
+	parts               []radixPartition
+	maxMemBytes         int64
+	spillTrigger        int64
+	spillWriterBufBytes int
+	spillReaderBufBytes int
 
 	liveMemBytes atomic.Int64
 	spillMu      sync.Mutex
@@ -123,18 +126,34 @@ func newRadixSpillStore(numParts int, maxMemBytes int64, parentDir string) *radi
 		numParts = radixMinPartitions
 	}
 	var trigger int64
+	writerBuf := radixSpillIOBufBytes
+	readerBuf := radixSpillIOBufBytes
 	if maxMemBytes > 0 {
 		trigger = maxMemBytes / 2
 		if trigger < 16*1024 {
 			trigger = 16 * 1024
 		}
+		// Bound total spill-writer buffer RAM across all numParts partitions to
+		// <= maxMemBytes/4 so spilling stays strictly inside the memory budget.
+		perPartWriter := int(maxMemBytes / int64(numParts*4))
+		if perPartWriter < writerBuf {
+			writerBuf = perPartWriter
+		}
+		if writerBuf < 1024 {
+			writerBuf = 0 // direct unbuffered writes for ultra-tight budgets
+		}
+		if rCap := int(maxMemBytes / 8); rCap < readerBuf {
+			readerBuf = max(rCap, 4096)
+		}
 	}
 	return &radixSpillStore{
-		numParts:     numParts,
-		parts:        make([]radixPartition, numParts),
-		maxMemBytes:  maxMemBytes,
-		spillTrigger: trigger,
-		parentDir:    parentDir,
+		numParts:            numParts,
+		parts:               make([]radixPartition, numParts),
+		maxMemBytes:         maxMemBytes,
+		spillTrigger:        trigger,
+		spillWriterBufBytes: writerBuf,
+		spillReaderBufBytes: readerBuf,
+		parentDir:           parentDir,
 	}
 }
 
@@ -159,8 +178,9 @@ func (s *radixSpillStore) ensureSpillDirLocked() (string, error) {
 	return dir, nil
 }
 
-// writeFramedChunkLocked writes one length-prefixed chunk to p.spillBuf.
-// Caller must hold p.mu and ensure p.spillBuf != nil.
+// writeFramedChunkLocked writes one length-prefixed chunk to p.spillBuf (or
+// directly to p.spillFile when writer buffering is disabled under tiny budgets).
+// Caller must hold p.mu and ensure p.spillFile != nil.
 func writeFramedChunkLocked(p *radixPartition, data []byte) error {
 	if len(data) == 0 {
 		return nil
@@ -170,10 +190,19 @@ func writeFramedChunkLocked(p *radixPartition, data []byte) error {
 	}
 	var hdr [4]byte
 	binary.LittleEndian.PutUint32(hdr[:], uint32(len(data)))
-	if _, err := p.spillBuf.Write(hdr[:]); err != nil {
+	if p.spillBuf != nil {
+		if _, err := p.spillBuf.Write(hdr[:]); err != nil {
+			return err
+		}
+		if _, err := p.spillBuf.Write(data); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := p.spillFile.Write(hdr[:]); err != nil {
 		return err
 	}
-	if _, err := p.spillBuf.Write(data); err != nil {
+	if _, err := p.spillFile.Write(data); err != nil {
 		return err
 	}
 	return nil
@@ -295,7 +324,11 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 		}
 		p.spillPath = path
 		p.spillFile = f
-		p.spillBuf = bufio.NewWriterSize(f, radixSpillIOBufBytes)
+		if s.spillWriterBufBytes > 0 {
+			p.spillBuf = bufio.NewWriterSize(f, s.spillWriterBufBytes)
+			p.spillBufBytes = int64(s.spillWriterBufBytes)
+			s.liveMemBytes.Add(p.spillBufBytes)
+		}
 		p.spilled = true
 		s.spilledParts.Add(1)
 	}
@@ -325,14 +358,18 @@ func (s *radixSpillStore) SealForRead() error {
 		p := &s.parts[i]
 		p.mu.Lock()
 		if p.spillBuf != nil {
-			if err := p.spillBuf.Flush(); err != nil {
+			flushErr := p.spillBuf.Flush()
+			p.spillBuf = nil
+			if p.spillBufBytes > 0 {
+				s.liveMemBytes.Add(-p.spillBufBytes)
+				p.spillBufBytes = 0
+			}
+			if flushErr != nil {
 				_ = p.spillFile.Close()
-				p.spillBuf = nil
 				p.spillFile = nil
 				p.mu.Unlock()
-				return fmt.Errorf("query: flush spill partition %d: %w", i, err)
+				return fmt.Errorf("query: flush spill partition %d: %w", i, flushErr)
 			}
-			p.spillBuf = nil
 		}
 		if p.spillFile != nil {
 			if err := p.spillFile.Close(); err != nil {
@@ -409,7 +446,7 @@ func (s *radixSpillStore) ForEachChunk(partIdx int, scratchBuf *[]byte, fn func(
 	}
 	defer func() { _ = f.Close() }()
 
-	br := bufio.NewReaderSize(f, radixSpillIOBufBytes)
+	br := bufio.NewReaderSize(f, s.spillReaderBufBytes)
 	var hdr [4]byte
 	for {
 		_, err := io.ReadFull(br, hdr[:])
@@ -452,6 +489,10 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 	p.chunks = nil
 	spillPath := p.spillPath
 	p.spillPath = ""
+	if p.spillBufBytes > 0 {
+		s.liveMemBytes.Add(-p.spillBufBytes)
+		p.spillBufBytes = 0
+	}
 	if p.spillFile != nil {
 		_ = p.spillFile.Close()
 		p.spillFile = nil
@@ -473,6 +514,10 @@ func (s *radixSpillStore) Close() {
 	for i := range s.parts {
 		p := &s.parts[i]
 		p.mu.Lock()
+		if p.spillBufBytes > 0 {
+			s.liveMemBytes.Add(-p.spillBufBytes)
+			p.spillBufBytes = 0
+		}
 		if p.spillFile != nil {
 			_ = p.spillFile.Close()
 			p.spillFile = nil
