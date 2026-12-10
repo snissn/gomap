@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -3297,6 +3298,7 @@ func (db *DB) setCompactStorageLeafPageLog(writer *rewriteWriter) {
 			}
 		}
 	case *leafPageLogLaneGroup:
+		cur.mu.RLock()
 		changed := false
 		lanes := make([]LeafPageLog, len(cur.lanes))
 		for i, lane := range cur.lanes {
@@ -3307,10 +3309,20 @@ func (db *DB) setCompactStorageLeafPageLog(writer *rewriteWriter) {
 				lanes[i] = lane
 			}
 		}
+		var nextGroup *leafPageLogLaneGroup
 		if changed {
-			cp := *cur
-			cp.lanes = lanes
-			db.leafPageLog = &cp
+			laneLocks := append([]*sync.Mutex(nil), cur.laneLocks...)
+			nextGroup = &leafPageLogLaneGroup{
+				lanes:     lanes,
+				laneLocks: laneLocks,
+				cloner:    cur.cloner,
+				seqAlloc:  cur.seqAlloc,
+				ridAlloc:  cur.ridAlloc,
+			}
+		}
+		cur.mu.RUnlock()
+		if nextGroup != nil {
+			db.leafPageLog = nextGroup
 			if idx := db.idx.Load(); idx != nil && idx.zipper != nil {
 				idx.zipper.SetLeafPageLog(db.leafPageLog)
 			}
