@@ -1738,6 +1738,82 @@ func (w *Writer) appendFixedRawKVPointCommandV2Direct(class CommandDurabilityCla
 	return nil
 }
 
+// tryAppendFixedRawKVPointCommandV2DirectMmap encodes a relaxed V2 raw-KV point
+// command directly into the writable MAP_SHARED fixed-WAL extent (bypassing
+// w.fixed.pending and the subsequent flush copy) and atomically publishes
+// relaxedFrontier. Returns handled=false when preconditions are not met so the
+// caller falls back to the standard pending-buffer + flush path.
+func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabilityClass, lsn, baseAppliedLSN uint64, op RawKVOp, key, value []byte, revision uint64, valueLen, payloadLen, size int) (handled bool, err error) {
+	if class != CommandDurabilityRelaxed || lsn == 0 || w == nil || w.cipher != nil || w.fixed == nil || w.commandBufferError() != nil {
+		return false, nil
+	}
+	state := w.fixed
+	if len(state.pending) != 0 || w.pendingBatchRecs != 0 || len(w.commandBuf) != 0 || (w.bw != nil && w.bw.Buffered() != 0) {
+		return false, nil
+	}
+	if state.lastLSN != 0 && lsn <= state.lastLSN {
+		return false, nil
+	}
+	if err := w.commandFrameSizeError(size); err != nil {
+		return true, err
+	}
+	if size > int(^uint(0)>>1)-segmentHeaderSize {
+		return true, ErrRecordTooLarge
+	}
+	total := int64(segmentHeaderSize) + int64(size)
+	end, err := fixedWALExtentEnd(state.physical, total)
+	if err != nil || end > state.capacity || int64(len(state.mmap)) < end {
+		return false, nil
+	}
+	if state.relaxedFrontier != state.physical {
+		storeFixedWALRelaxedFrontier(state.mmap, state.physical)
+		state.relaxedFrontier = state.physical
+	}
+	image := state.mmap[state.physical:end]
+	seg := image[fixedWALWitnessSize : fixedWALWitnessSize+int(total)]
+	frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(seg[segmentHeaderSize:segmentHeaderSize], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
+	binary.LittleEndian.PutUint32(seg[:4], uint32(len(frame)))
+	binary.LittleEndian.PutUint32(seg[4:8], crc.Checksum(frame))
+	extentCRC := crc.Checksum(seg)
+
+	header := image[:fixedWALWitnessSize]
+	copy(header, fixedWALExtentMagic[:])
+	copy(header[8:24], state.identity[:])
+	binary.LittleEndian.PutUint64(header[24:32], uint64(state.physical))
+	binary.LittleEndian.PutUint64(header[32:40], uint64(state.logical))
+	binary.LittleEndian.PutUint64(header[40:48], uint64(total))
+	binary.LittleEndian.PutUint64(header[48:56], uint64(end))
+	binary.LittleEndian.PutUint64(header[56:64], lsn)
+	binary.LittleEndian.PutUint64(header[64:72], lsn)
+	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
+	clear(header[76:92])
+	binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
+
+	padStart := fixedWALWitnessSize + int(total)
+	footerStart := len(image) - fixedWALWitnessSize
+	if padStart < footerStart {
+		clear(image[padStart:footerStart])
+	}
+	footer := image[footerStart:]
+	copy(footer, header)
+	copy(footer, fixedWALEndMagic[:])
+	binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
+
+	storeFixedWALRelaxedFrontier(state.mmap, end)
+	state.relaxedFrontier = end
+	state.mmapDirty = true
+	if total > state.maxIncoming {
+		state.maxIncoming = total
+	}
+	state.logical += total
+	state.physical = end
+	state.lastLSN = lsn
+	w.size += total
+	w.cleanEmptySynced = false
+	w.observeWriteSyscalls(0, uint64(len(image)), 0, nil)
+	return true, nil
+}
+
 func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op RawKVOperation) error {
 	if op.Op == RawKVOpSetMaterializedRID {
 		return ErrCommandWALUnsupportedVersion

@@ -2025,31 +2025,50 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 	if err != nil {
 		return 0, false, err
 	}
-	if err := j.writer.appendRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size); err != nil {
-		if j.sharedOwner {
-			j.fileSync.recordFailure(err)
-			return lsn, false, err
+	flushedDirectly := false
+	if flush && !sync && !observe && class == CommandDurabilityRelaxed {
+		flushedDirectly, err = j.writer.tryAppendFixedRawKVPointCommandV2DirectMmap(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
+		if err != nil {
+			if j.sharedOwner {
+				j.fileSync.recordFailure(err)
+				return lsn, false, err
+			}
+			if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
+				return 0, false, errors.Join(err, rollbackErr)
+			}
+			return 0, false, err
 		}
-		if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
-			return 0, false, errors.Join(err, rollbackErr)
+	}
+	if !flushedDirectly {
+		if err := j.writer.appendRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size); err != nil {
+			if j.sharedOwner {
+				j.fileSync.recordFailure(err)
+				return lsn, false, err
+			}
+			if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
+				return 0, false, errors.Join(err, rollbackErr)
+			}
+			return 0, false, err
 		}
-		return 0, false, err
 	}
 	j.recordAppendedLSNLocked(lsn)
 	if afterAppend != nil {
 		rotations, err := j.takePendingStableRotationsLocked()
 		if err != nil {
-			return lsn, false, err
+			return lsn, flushedDirectly, err
 		}
 		if err := afterAppend(lsn, rotations); err != nil {
-			return lsn, false, err
+			return lsn, flushedDirectly, err
 		}
 	}
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
-		return lsn, false, err
+		return lsn, flushedDirectly, err
 	}
 	if !flush {
 		return lsn, false, nil
+	}
+	if flushedDirectly {
+		return lsn, true, nil
 	}
 	if err := j.flushDirectCommandWALLocked(sync, observe); err != nil {
 		return lsn, true, err
