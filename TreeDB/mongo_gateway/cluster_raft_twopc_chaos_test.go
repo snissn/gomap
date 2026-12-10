@@ -30,6 +30,28 @@ func raftMultiShardChaosTimeout() time.Duration {
 	return 45 * time.Second
 }
 
+// chaosMultiShardRaftConfig returns a HashiCorp Raft configuration with enough
+// coordination headroom for synchronous raftboltdb fsyncs and 6 concurrent
+// multi-shard nodes on contended CI runners (matching chaosRaftConfig in
+// TreeDB/nativewire/raft_failover_snapshot_pitr_chaos_test.go).
+func chaosMultiShardRaftConfig(id raftcluster.NodeID) *hraft.Config {
+	cfg := hraft.DefaultConfig()
+	cfg.LocalID = hraft.ServerID(id)
+	if runtime.GOOS == "windows" {
+		cfg.HeartbeatTimeout = 2 * time.Second
+		cfg.ElectionTimeout = 2 * time.Second
+		cfg.LeaderLeaseTimeout = 1 * time.Second
+	} else {
+		cfg.HeartbeatTimeout = 1 * time.Second
+		cfg.ElectionTimeout = 1 * time.Second
+		cfg.LeaderLeaseTimeout = 500 * time.Millisecond
+	}
+	cfg.CommitTimeout = 10 * time.Millisecond
+	cfg.TrailingLogs = 32
+	cfg.LogOutput = io.Discard
+	return cfg
+}
+
 type chaosRaftReplicaNode struct {
 	id        raftcluster.NodeID
 	dir       string
@@ -112,14 +134,7 @@ func openChaosRaftGroupCluster(t *testing.T, groupID string) *chaosRaftGroupClus
 			_ = database.Close()
 			t.Fatalf("raftfsm.Open %s: %v", id, err)
 		}
-		raftCfg := hraft.DefaultConfig()
-		raftCfg.LocalID = hraft.ServerID(id)
-		raftCfg.HeartbeatTimeout = 150 * time.Millisecond
-		raftCfg.ElectionTimeout = 150 * time.Millisecond
-		raftCfg.LeaderLeaseTimeout = 100 * time.Millisecond
-		raftCfg.CommitTimeout = 10 * time.Millisecond
-		raftCfg.TrailingLogs = 32
-		raftCfg.LogOutput = io.Discard
+		raftCfg := chaosMultiShardRaftConfig(id)
 		provider, err := raftcluster.OpenHashicorpRaftProvider(raftcluster.HashicorpRaftProviderOptions{
 			Cluster:      cfg,
 			Applier:      fsm,
@@ -234,11 +249,31 @@ func (c *chaosRaftGroupCluster) waitForLeader(t *testing.T, ctx context.Context,
 	}
 	for time.Now().Before(deadline) {
 		for _, n := range c.nodes {
-			if n.id == exclude || n.provider == nil {
+			if n.id == exclude || n.provider == nil || n.fsm == nil {
 				continue
 			}
 			status, err := n.provider.ClusterAdmissionStatus(ctx)
-			if err == nil && status.Leader {
+			if err != nil || !status.Leader || status.Unavailable {
+				continue
+			}
+			if _, ok, verErr := n.fsm.CurrentCatalogVersion(ctx); verErr != nil || !ok {
+				continue
+			}
+			// Require at least one non-excluded peer to observe this leader so
+			// initial election heartbeats have established quorum before test
+			// commands are submitted.
+			peerAck := false
+			for _, peer := range c.nodes {
+				if peer.id == n.id || peer.id == exclude || peer.provider == nil {
+					continue
+				}
+				pst, perr := peer.provider.ClusterAdmissionStatus(ctx)
+				if perr == nil && !pst.Leader && pst.LeaderHint == n.id {
+					peerAck = true
+					break
+				}
+			}
+			if peerAck {
 				return n
 			}
 		}
@@ -1906,5 +1941,22 @@ func TestRaftMultiShardChangeStream_OpenGroupChangeStreamWaitsForReadIndexBarrie
 
 	if readIndexCalls.Load() < 1 {
 		t.Fatalf("expected OpenGroupChangeStream to invoke leader ReadIndex barrier, got %d calls", readIndexCalls.Load())
+	}
+}
+
+func TestChaosMultiShardRaftConfigHeadroom(t *testing.T) {
+	cfg := chaosMultiShardRaftConfig("shard-a-n1")
+	if err := hraft.ValidateConfig(cfg); err != nil {
+		t.Fatalf("ValidateConfig: %v", err)
+	}
+	minHeartbeat := time.Second
+	minLease := 500 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		minHeartbeat = 2 * time.Second
+		minLease = time.Second
+	}
+	if cfg.HeartbeatTimeout < minHeartbeat || cfg.ElectionTimeout < minHeartbeat || cfg.LeaderLeaseTimeout < minLease {
+		t.Fatalf("chaosMultiShardRaftConfig timeouts too tight for CI fsyncs: heartbeat=%v election=%v lease=%v (want >= %v / %v / %v)",
+			cfg.HeartbeatTimeout, cfg.ElectionTimeout, cfg.LeaderLeaseTimeout, minHeartbeat, minHeartbeat, minLease)
 	}
 }
