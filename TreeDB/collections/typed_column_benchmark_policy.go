@@ -63,6 +63,9 @@ func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCom
 	if err != nil {
 		return err
 	}
+	if allowCompactionZSTD && sectionCompression != typedcolumn.CompressionNone {
+		sectionCompression = typedcolumn.CompressionZSTD
+	}
 	opts.DefaultCompression = compression
 	opts.DefaultCompressionSet = true
 	opts.DefaultCompressionOnlySupported = true
