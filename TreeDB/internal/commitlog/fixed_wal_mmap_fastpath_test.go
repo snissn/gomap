@@ -655,7 +655,6 @@ func TestFixedWALDirectMmapPointEncode_ZeroPendingAndParity(t *testing.T) {
 		t.Skip("fixed WAL writable mmap unsupported on this platform")
 	}
 	dir := t.TempDir()
-<<<<<<< HEAD
 	j, err := openFixedTestCommandJournal(dir, CommandJournalOptions{})
 	if err != nil {
 		t.Fatalf("openFixedTestCommandJournal: %v", err)
