@@ -187,6 +187,88 @@ lookup routing to a single leaf page (no leaf scanning).
 Leaf pages may still contain inline values or `ValuePtr` entries using the
 existing placement rules.
 
+## Evaluator Configuration & Benchmarking Guide
+
+`treedb.OptionsFor(profile, dir)` targets server-scale databases (64 MiB flush
+threshold, 256 MiB command-WAL segment target, `IndexOuterLeavesInValueLog = true`,
+and `LeafPrefixCompression = true`). When evaluating TreeDB on small (<100k-key),
+CLI, or memory-constrained workloads, choose the constructor, layout, and
+post-load measurement path that matches the workload:
+
+### `OptionsFor` vs `OptionsForEmbedded`
+
+| Constructor | Intended workload | Key sizing differences |
+| --- | --- | --- |
+| `treedb.OptionsFor(profile, dir)` | Server-scale / sustained throughput workloads | Default 64 MiB `FlushThreshold`, 256 MiB command-WAL segment target (`WALMaxSegmentBytes` / `CommandWALSegmentTargetBytes`), server cache ceilings |
+| `treedb.OptionsForEmbedded(profile, dir)` | Embedded, CLI, and small-DB workloads (<100k keys or memory-constrained hosts) | Applies `ApplyEmbeddedSizing`: 4 MiB `FlushThreshold`, 2 `MemtableShards`, 1 `JournalLanes`, 256 KiB `ChunkSize`, 1 MiB WAL segment targets, `FlushBuildConcurrency = 1`, `ValueLog.Generational.Policy = ValueLogGenerationOff`, and 256-entry leaf/grouped-frame read caches |
+
+All sizing fields set by `OptionsForEmbedded` remain caller-overridable after construction.
+
+### Durability Profiles & Outer-Leaf Codecs
+
+All canonical production profiles verify value-log checksums (`ValueLog.ReadIntegrity = IntegrityVerify`):
+
+| Canonical profile | `unified-bench` preset / legacy Go alias | Ordinary ACK / WAL contract | Value-log & outer-leaf (`leaf_vlog/`) codec defaults |
+| --- | --- | --- | --- |
+| `ProfileCommandWALDurable` | benchmark preset `durable` (legacy alias `ProfileDurable`) | Command WAL enabled; durable ordinary ACKs (`DurabilityDurable`) | `ValueLogCompressionBlock` + `ValueLogBlockZSTD` with `ValueLog.AllowOuterLeafZSTD = true` (ZSTD for both `value_vlog/` and live `leaf_vlog/` flushes) |
+| `ProfileCommandWALRelaxed` | benchmark preset `wal_on_fast` (legacy alias `ProfileWALOnFast`) | Command WAL enabled; relaxed ordinary ACKs (`DurabilityWALOnRelaxed`), durable `*Sync` | `ValueLogCompressionBlock` + `ValueLogBlockZSTD` with `ValueLog.AllowOuterLeafZSTD = false`: live `leaf_vlog/` flushes use fast LZ4, while `CompactStorage` repacks outer leaves with ZSTD. Set `opts.ValueLog.AllowOuterLeafZSTD = true` to opt live outer-leaf flushes into ZSTD immediately. |
+| `ProfileNoWALFast` | benchmark preset `fast` (legacy alias `ProfileFast`) | No command WAL (`DurabilityWALOffRelaxed`); volatile ordinary ACKs, durable `*Sync` / `Checkpoint` / clean `Close` | `ValueLogCompressionBlock` + `ValueLogBlockLZ4` (`CurrentWritableMmap = true`) |
+
+### Layout & Compression Knobs
+
+Override these fields on `treedb.Options` after calling `OptionsFor` or `OptionsForEmbedded` (before `Open`):
+
+- `IndexOuterLeavesInValueLog`: Enabled (`true`) by default in profiles so 4 KiB
+  B+Tree leaf pages are stored compressed under `leaf_vlog/` rather than in
+  `index.db`. Set `opts.IndexOuterLeavesInValueLog = false` to keep leaf pages
+  inline in memory-mapped `index.db` for lower point-read and scan latency on
+  small or hot datasets (this also allows `IndexInternalBaseDelta` to remain enabled).
+- `ValueLog.Compression` & `ValueLog.BlockCodec`: Control value-log compression
+  mode (`ValueLogCompressionOff`, `ValueLogCompressionBlock`,
+  `ValueLogCompressionDict`, `ValueLogCompressionAuto`) and block codec
+  (`ValueLogBlockSnappy`, `ValueLogBlockLZ4`, `ValueLogBlockZSTD`). Combine
+  with `ValueLog.AllowOuterLeafZSTD` when tuning live outer-leaf compression
+  ratio vs write throughput.
+- `LeafPrefixCompression` & `IndexColumnarLeaves`: Both default to `true` in
+  profiles to improve leaf key density on hierarchical/prefixed keys. For
+  incompressible fixed-width random keys where lookup latency matters more than
+  index size, test with `opts.LeafPrefixCompression = false`.
+
+### Post-Load Storage Compaction & Quiescent Memory Measurement
+
+Before measuring settled on-disk footprint or quiescent heap/RSS after a bulk
+load or delete/churn phase, publish a sealed root and run full storage compaction:
+
+```go
+opts := treedb.OptionsForEmbedded(treedb.ProfileCommandWALRelaxed, dir)
+// Optional: keep leaf pages inline in mmap'd index.db for small/hot datasets:
+// opts.IndexOuterLeavesInValueLog = false
+
+db, err := treedb.Open(opts)
+if err != nil {
+	return err
+}
+defer db.Close()
+
+// ... load / benchmark workload ...
+
+if err := db.Checkpoint(); err != nil {
+	return err
+}
+if _, err := db.CompactStorage(ctx, treedb.CompactStorageOptions{
+	Mode: treedb.CompactStorageFull,
+}); err != nil {
+	return err
+}
+```
+
+- Use `CompactStorageFull` for production-policy disk footprint measurements
+  (or `CompactStorageExhaustive` for byte-minimized VACUUM-equivalent claims).
+- For quiescent memory and peak RSS comparisons across engines, run each engine
+  in its own process and trigger `runtime.GC()` after checkpointing/compacting
+  so allocations and RSS from other engines do not contaminate the numbers (see
+  `cmd/unified_bench` `-isolate-db-processes` and `-compact-after-run`).
+
 ## Collection Vector Search
 
 Collections can store caller-generated float32 embeddings in JSON document
