@@ -354,7 +354,7 @@ func TestCopyFromParquet_ColumnProjectionAndValidation(t *testing.T) {
 		t.Fatalf("expected 0 non-null unprojected body rows, got %d", nonNullBodies)
 	}
 
-	// ColumnStore validation: unknown column and missing NOT NULL column must be rejected!
+	// Typed-column validation: unknown column and missing NOT NULL column must be rejected!
 	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts, service, bogus) FROM '%s' (FORMAT parquet)`, pqPath)); err == nil {
 		t.Fatal("expected error for unknown column in COPY column list on ENGINE = column")
 	}

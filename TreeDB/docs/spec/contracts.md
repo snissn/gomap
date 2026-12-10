@@ -1342,6 +1342,6 @@ are immediately searchable without an offline rebuild cycle:
   [(FORMAT parquet, ON_ERROR stop|ignore, WORKERS N, BATCH_SIZE M)]` supports
   explicit `FORMAT parquet` and `.parquet` auto-detection across `ENGINE = row`,
   `ENGINE = hybrid`, and `ENGINE = column` tables, validates explicit column
-  lists against `RowSchema` and `ColumnStore.Columns`, and preserves the
+  lists against `RowSchema` and declared typed-column schemas, and preserves the
   fail-closed `ErrCopyFromFileDisabled` and `ErrCopyFromPathDenied` gates.
 

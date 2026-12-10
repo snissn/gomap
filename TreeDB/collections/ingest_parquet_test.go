@@ -222,8 +222,8 @@ func TestIngestFiles_ParquetTypesAndNestingParity(t *testing.T) {
 	}
 	writeParquetRichFile(t, pqPath, groups)
 
-	// 1. ColumnStore (ENGINE = column) + reopen durability check.
-	t.Run("ColumnStore_AndReopen", func(t *testing.T) {
+	// 1. Typed-column storage (ENGINE = column) + reopen durability check.
+	t.Run("TypedColumn_AndReopen", func(t *testing.T) {
 		dbDir := t.TempDir()
 		enableColumnRetainedPlacementCommandWAL(t, dbDir)
 		openMgr := func() (*backenddb.DB, *CollectionManager) {
@@ -254,7 +254,7 @@ func TestIngestFiles_ParquetTypesAndNestingParity(t *testing.T) {
 			BatchSize: 2,
 		})
 		if err != nil {
-			t.Fatalf("IngestFiles(ColumnStore): %v", err)
+			t.Fatalf("IngestFiles(typed-column): %v", err)
 		}
 		if res.FilesProcessed != 1 || res.RowsInserted != 4 || res.RowsSkipped != 0 {
 			t.Fatalf("unexpected result: %+v", res)
@@ -344,8 +344,8 @@ func TestIngestFiles_ParquetTypesAndNestingParity(t *testing.T) {
 		}
 	})
 
-	// 1b. ColumnStore with explicit typed ColumnStoreValueBytes column.
-	t.Run("ColumnStore_TypedBytesColumn", func(t *testing.T) {
+	// 1b. Typed-column storage with an explicit typed bytes column.
+	t.Run("TypedColumn_TypedBytesColumn", func(t *testing.T) {
 		dbDir := t.TempDir()
 		enableColumnRetainedPlacementCommandWAL(t, dbDir)
 		d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
@@ -373,7 +373,7 @@ func TestIngestFiles_ParquetTypesAndNestingParity(t *testing.T) {
 		col := ingestFilesCreateCollection(t, mgr, "typed_bytes_col", colOpts)
 		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Workers: 2})
 		if err != nil {
-			t.Fatalf("IngestFiles(ColumnStoreValueBytes): %v", err)
+			t.Fatalf("IngestFiles(typed bytes): %v", err)
 		}
 		if res.RowsInserted != 4 {
 			t.Fatalf("RowsInserted=%d, want 4", res.RowsInserted)
@@ -796,6 +796,204 @@ func TestIngestFiles_ParquetRowSchemaUnknownColumnOnError(t *testing.T) {
 	}
 	if res.RowsInserted != 2 {
 		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+}
+
+func TestIngestFiles_ParquetDecimalToIntegerRowSchema(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "decimals.parquet")
+
+	type decRow struct {
+		ID    string `parquet:"_id"`
+		Dec32 int32  `parquet:"dec32,decimal(2:9)"`
+		Dec64 int64  `parquet:"dec64,decimal(2:12)"`
+	}
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[decRow](f)
+	if _, err := w.Write([]decRow{
+		{ID: "exact-pos", Dec32: 12300, Dec64: 45600}, // 123.00, 456.00 -> valid int64 & uint64
+		{ID: "exact-zero", Dec32: 0, Dec64: 0},        // 0.00, 0.00 -> valid int64 & uint64
+		{ID: "exact-neg", Dec32: -4500, Dec64: -7800}, // -45.00, -78.00 -> valid int64, invalid uint64
+		{ID: "frac-32", Dec32: 12345, Dec64: 100},     // 123.45 -> invalid int64 & uint64
+		{ID: "frac-64", Dec32: 100, Dec64: 12345},     // 123.45 -> invalid int64 & uint64
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// 1. RowColInt64 target: exact values scale cleanly; fractional values fail on stop & skip on ignore.
+	intSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "_id", Type: RowColString, PrimaryKey: true},
+			{Name: "dec32", Type: RowColInt64},
+			{Name: "dec64", Type: RowColInt64},
+		},
+	}
+	intOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: intSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgrStop := ingestFilesOpenTestManager(t)
+	colStop := ingestFilesCreateCollection(t, mgrStop, "dec_int_stop", intOpts)
+	if _, err := colStop.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		OnError: IngestFilesOnErrorStop,
+	}); err == nil {
+		t.Fatal("expected error for fractional DECIMAL into RowColInt64 under OnError=stop")
+	}
+
+	mgrIgn := ingestFilesOpenTestManager(t)
+	colIgn := ingestFilesCreateCollection(t, mgrIgn, "dec_int_ign", intOpts)
+	resInt, err := colIgn.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		OnError: IngestFilesOnErrorIgnore,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(decimal int64 ignore): %v", err)
+	}
+	if resInt.RowsInserted != 3 || resInt.RowsSkipped != 2 {
+		t.Fatalf("int64 decimal got inserted=%d skipped=%d, want 3/2", resInt.RowsInserted, resInt.RowsSkipped)
+	}
+	rowPos, found, err := colIgn.GetRow([]byte("exact-pos"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(exact-pos): found=%v err=%v", found, err)
+	}
+	if rowPos[1].Int64 != 123 || rowPos[2].Int64 != 456 {
+		t.Fatalf("exact-pos got (%d, %d), want (123, 456)", rowPos[1].Int64, rowPos[2].Int64)
+	}
+	rowNeg, found, err := colIgn.GetRow([]byte("exact-neg"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(exact-neg): found=%v err=%v", found, err)
+	}
+	if rowNeg[1].Int64 != -45 || rowNeg[2].Int64 != -78 {
+		t.Fatalf("exact-neg got (%d, %d), want (-45, -78)", rowNeg[1].Int64, rowNeg[2].Int64)
+	}
+
+	// 2. RowColUint64 target: exact non-negative values scale cleanly; negative & fractional rejected/skipped.
+	uintSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "_id", Type: RowColString, PrimaryKey: true},
+			{Name: "dec32", Type: RowColUint64},
+			{Name: "dec64", Type: RowColUint64},
+		},
+	}
+	uintOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: uintSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrU := ingestFilesOpenTestManager(t)
+	colU := ingestFilesCreateCollection(t, mgrU, "dec_uint_ign", uintOpts)
+	resU, err := colU.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		OnError: IngestFilesOnErrorIgnore,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(decimal uint64 ignore): %v", err)
+	}
+	if resU.RowsInserted != 2 || resU.RowsSkipped != 3 {
+		t.Fatalf("uint64 decimal got inserted=%d skipped=%d, want 2/3", resU.RowsInserted, resU.RowsSkipped)
+	}
+	rowU, found, err := colU.GetRow([]byte("exact-pos"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(uint exact-pos): found=%v err=%v", found, err)
+	}
+	if rowU[1].Uint64 != 123 || rowU[2].Uint64 != 456 {
+		t.Fatalf("uint exact-pos got (%d, %d), want (123, 456)", rowU[1].Uint64, rowU[2].Uint64)
+	}
+}
+
+func TestIngestFiles_ParquetNestedColumnTypesPropagation(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "nested_declared.parquet")
+
+	type nestedMeta struct {
+		TS  int64  `parquet:"ts,timestamp(nanosecond)"`
+		Raw []byte `parquet:"raw"`
+	}
+	type nestedRow struct {
+		ID   string     `parquet:"_id"`
+		Meta nestedMeta `parquet:"meta"`
+	}
+	baseNS := time.Date(2026, 8, 1, 9, 30, 0, 123456789, time.UTC).UnixNano()
+	rawPayload := []byte{0x00, 0xFF, 0x2A}
+
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[nestedRow](f)
+	if _, err := w.Write([]nestedRow{
+		{ID: "n-1", Meta: nestedMeta{TS: baseNS, Raw: rawPayload}},
+		{ID: "n-2", Meta: nestedMeta{TS: baseNS + 1000, Raw: []byte{0x01, 0x02}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	dbDir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dbDir)
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+
+	colOpts := CollectionOptions{
+		DocumentFormat: DocumentFormatJSON,
+		ColumnStore: &ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			Columns: []ColumnStoreColumn{
+				{Name: "meta_ts", Path: "meta.ts", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "meta_raw", Path: "meta.raw", ValueType: ColumnStoreValueBytes, Owner: TypedStorageOwnerColumnPart},
+			},
+		},
+	}
+	col := ingestFilesCreateCollection(t, mgr, "nested_typed_col", colOpts)
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("IngestFiles(nested declared paths): %v", err)
+	}
+	if res.RowsInserted != 2 {
+		t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+	}
+
+	gotRaw, err := col.Get([]byte("n-1"))
+	if err != nil {
+		t.Fatalf("Get(n-1): %v", err)
+	}
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(gotRaw))
+	dec.UseNumber()
+	if err := dec.Decode(&got); err != nil {
+		t.Fatalf("decode %s: %v", string(gotRaw), err)
+	}
+	metaObj, ok := got["meta"].(map[string]any)
+	if !ok {
+		t.Fatalf("meta = %#v, want object", got["meta"])
+	}
+	if metaObj["ts"].(json.Number).String() != fmt.Sprintf("%d", baseNS) {
+		t.Fatalf("meta.ts = %v, want %d", metaObj["ts"], baseNS)
+	}
+	wantBytes := []any{json.Number("0"), json.Number("255"), json.Number("42")}
+	if !reflect.DeepEqual(metaObj["raw"], wantBytes) {
+		t.Fatalf("meta.raw = %#v, want %#v", metaObj["raw"], wantBytes)
 	}
 }
 
