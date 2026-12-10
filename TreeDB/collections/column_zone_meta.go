@@ -1,14 +1,25 @@
 package collections
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/minio/minlz"
+	"github.com/snissn/compress/s2"
+	"github.com/snissn/compress/zstd"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
+	"github.com/snissn/lz4/v4"
 )
 
 // ColumnMetadataAggOp identifies an aggregate answerable directly from
@@ -309,9 +320,13 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	resolvedCols := make([]string, len(specs))
 	resolvedIsString := make([]bool, len(specs))
 	resolvedNullable := make([]bool, len(specs))
+	specStringIdx := make([]int, len(specs))
+	for i := range specStringIdx {
+		specStringIdx[i] = -1
+	}
 	needIntStats := false
 	var stringCols []string
-	stringColsSeen := make(map[string]struct{})
+	stringColsIdx := make(map[string]int)
 	for i, sp := range specs {
 		if sp.Op == ColumnMetadataAggCountStar {
 			continue
@@ -333,10 +348,13 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		if f.ValueType == ColumnStoreValueString && f.Dictionary &&
 			(sp.Op == ColumnMetadataAggMin || sp.Op == ColumnMetadataAggMax) {
 			resolvedIsString[i] = true
-			if _, seen := stringColsSeen[name]; !seen {
-				stringColsSeen[name] = struct{}{}
+			idx, seen := stringColsIdx[name]
+			if !seen {
+				idx = len(stringCols)
+				stringColsIdx[name] = idx
 				stringCols = append(stringCols, name)
 			}
+			specStringIdx[i] = idx
 			continue
 		}
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: column %q (type=%s) unsupported for metadata aggregate op %d", ErrColumnQueryPlanUnsupported, sp.Column, f.ValueType, sp.Op)
@@ -350,12 +368,29 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
 	}
 
-	rc, err := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
-	if err != nil {
-		return ColumnMetadataAggResult{}, err
+	type metaPartTask struct {
+		typedRef columnManifestAssetRefForScan
 	}
-	rc.returnViews = true
-	defer func() { _ = rc.close() }()
+	tasks := make([]metaPartTask, 0, len(view.AssetRefs))
+	for _, physical := range view.AssetRefs {
+		if physical.Reason == ColumnPublishOperationDelete {
+			continue
+		}
+		typedRef, ok := refsByGeneration[physical.Ref.Generation]
+		if !ok {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing typed_column_part for generation %d", ErrColumnQueryPlanUnsupported, physical.Ref.Generation)
+		}
+		tasks = append(tasks, metaPartTask{typedRef: typedRef})
+	}
+	if len(tasks) == 0 {
+		out := make([]ColumnMetadataAggValue, len(specs))
+		for i, sp := range specs {
+			if sp.Op == ColumnMetadataAggCountStar || sp.Op == ColumnMetadataAggCount {
+				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: 0}
+			}
+		}
+		return ColumnMetadataAggResult{Values: out}, nil
+	}
 
 	type aggAcc struct {
 		count  int64
@@ -367,130 +402,382 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		maxVal int64
 		maxStr string
 	}
-	accs := make([]aggAcc, len(specs))
-	for i, sp := range specs {
-		switch sp.Op {
-		case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
-			accs[i].sumBig = new(big.Int)
+	makeAccs := func() []aggAcc {
+		a := make([]aggAcc, len(specs))
+		for i, sp := range specs {
+			switch sp.Op {
+			case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
+				a[i].sumBig = new(big.Int)
+			}
+		}
+		return a
+	}
+
+	workers := 1
+	if len(tasks) > 1 && (len(stringCols) > 0 || len(tasks) >= 8) {
+		workers = runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(tasks) {
+			workers = len(tasks)
 		}
 	}
 
+	type workerResult struct {
+		accs         []aggAcc
+		totalRows    int64
+		partsScanned int64
+	}
+	results := make([]workerResult, workers)
+	cacheable := len(stringCols) > 0 && view.ColumnAssetRootDir != ""
+
+	var (
+		nextTask   atomic.Int64
+		firstErr   error
+		errOnce    sync.Once
+		cancelFlag atomic.Bool
+	)
+	setErr := func(e error) {
+		if e != nil {
+			errOnce.Do(func() {
+				firstErr = e
+				cancelFlag.Store(true)
+			})
+		}
+	}
+
+	runWorker := func(workerID int) {
+		rc, err := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
+		if err != nil {
+			setErr(err)
+			return
+		}
+		rc.returnViews = true
+		defer func() { _ = rc.close() }()
+
+		var ws columnMetaWorkerScratch
+		defer ws.close()
+
+		localAccs := makeAccs()
+		var localRows int64
+		var localParts int64
+		var rawScratch []byte
+		partStrVals := make([]columnMetaStringMinMax, len(stringCols))
+		var missedCols []string
+		var missedIdx map[string]int
+		var missedVals []columnMetaStringMinMax
+		if len(stringCols) > 0 {
+			missedCols = make([]string, 0, len(stringCols))
+			missedIdx = make(map[string]int, len(stringCols))
+			missedVals = make([]columnMetaStringMinMax, len(stringCols))
+		}
+
+		for {
+			if cancelFlag.Load() || ctx.Err() != nil {
+				if ctx.Err() != nil {
+					setErr(ctx.Err())
+				}
+				return
+			}
+			taskIdx := int(nextTask.Add(1) - 1)
+			if taskIdx >= len(tasks) {
+				break
+			}
+			ref := tasks[taskIdx].typedRef.Ref
+			raw, err := rc.read(ref, rawScratch)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			rawScratch = raw
+
+			partCacheable := cacheable && ref.Checksum != 0 && ref.Length > 0
+			allStringHits := len(stringCols) > 0 && partCacheable
+			cachedRows := 0
+			if len(stringCols) > 0 {
+				missedCols = missedCols[:0]
+				if partCacheable {
+					baseKey := columnMetaStringMinMaxCacheKey{
+						rootDir:    view.ColumnAssetRootDir,
+						namespace:  ref.Namespace,
+						fileID:     ref.FileID,
+						offset:     ref.Offset,
+						length:     ref.Length,
+						checksum:   ref.Checksum,
+						partID:     ref.PartID,
+						generation: ref.Generation,
+					}
+					for si, colName := range stringCols {
+						baseKey.column = colName
+						if cv, ok := globalColumnMetaStringMinMaxCache.get(baseKey); ok {
+							partStrVals[si] = columnMetaStringMinMax{
+								found:    cv.found,
+								hasValue: cv.hasValue,
+								minStr:   cv.minStr,
+								maxStr:   cv.maxStr,
+							}
+							cachedRows = cv.rows
+						} else {
+							allStringHits = false
+							missedCols = append(missedCols, colName)
+						}
+					}
+				} else {
+					allStringHits = false
+					missedCols = append(missedCols, stringCols...)
+				}
+			}
+
+			var rowCount int
+			var metaSummary typedColumnAdapterMetadataPartSummary
+			if needIntStats {
+				metaSummary, err = typedColumnAdapterParseMetadataSummary(raw, true, nil)
+				if err != nil {
+					setErr(err)
+					return
+				}
+				rowCount = metaSummary.Rows
+			}
+
+			if len(stringCols) > 0 {
+				if allStringHits {
+					if !needIntStats {
+						rowCount = cachedRows
+					}
+				} else {
+					image, err := typedcolumn.ParseColumnPartImage(raw)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					if !needIntStats {
+						rowCount = image.Rows
+					}
+					if rowCount > 0 {
+						clear(missedIdx)
+						for mi, colName := range missedCols {
+							missedIdx[colName] = mi
+						}
+						subOut := missedVals[:len(missedCols)]
+						if err := extractColumnPartStringDictMinMax(image, raw, missedIdx, subOut, &ws); err != nil {
+							setErr(fmt.Errorf("%w: string dictionary metadata decode: %v", ErrColumnQueryPlanUnsupported, err))
+							return
+						}
+						for mi, colName := range missedCols {
+							si := stringColsIdx[colName]
+							partStrVals[si] = subOut[mi]
+							if partCacheable {
+								globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
+									rootDir:    view.ColumnAssetRootDir,
+									namespace:  ref.Namespace,
+									fileID:     ref.FileID,
+									offset:     ref.Offset,
+									length:     ref.Length,
+									checksum:   ref.Checksum,
+									partID:     ref.PartID,
+									generation: ref.Generation,
+									column:     colName,
+								}, columnMetaStringMinMaxCacheVal{
+									rows:     rowCount,
+									found:    subOut[mi].found,
+									hasValue: subOut[mi].hasValue,
+									minStr:   subOut[mi].minStr,
+									maxStr:   subOut[mi].maxStr,
+								})
+							}
+						}
+					} else {
+						for _, colName := range missedCols {
+							si := stringColsIdx[colName]
+							partStrVals[si] = columnMetaStringMinMax{}
+							if partCacheable {
+								globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
+									rootDir:    view.ColumnAssetRootDir,
+									namespace:  ref.Namespace,
+									fileID:     ref.FileID,
+									offset:     ref.Offset,
+									length:     ref.Length,
+									checksum:   ref.Checksum,
+									partID:     ref.PartID,
+									generation: ref.Generation,
+									column:     colName,
+								}, columnMetaStringMinMaxCacheVal{rows: 0})
+							}
+						}
+					}
+				}
+			} else if !needIntStats {
+				image, err := typedcolumn.ParseColumnPartImage(raw)
+				if err != nil {
+					setErr(err)
+					return
+				}
+				rowCount = image.Rows
+			}
+
+			localRows += int64(rowCount)
+			localParts++
+
+			for i, sp := range specs {
+				if sp.Op == ColumnMetadataAggCountStar {
+					localAccs[i].count += int64(rowCount)
+					continue
+				}
+				if resolvedIsString[i] {
+					if rowCount == 0 {
+						continue
+					}
+					sv := partStrVals[specStringIdx[i]]
+					if !sv.hasValue {
+						if !resolvedNullable[i] {
+							setErr(fmt.Errorf("%w: missing string dictionary values for non-null column %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+							return
+						}
+						continue
+					}
+					if sp.Op == ColumnMetadataAggMin {
+						if !localAccs[i].hasMin || sv.minStr < localAccs[i].minStr {
+							localAccs[i].minStr = sv.minStr
+							localAccs[i].hasMin = true
+						}
+					} else {
+						if !localAccs[i].hasMax || sv.maxStr > localAccs[i].maxStr {
+							localAccs[i].maxStr = sv.maxStr
+							localAccs[i].hasMax = true
+						}
+					}
+					continue
+				}
+				if !metaSummary.HasIntStats {
+					setErr(fmt.Errorf("%w: missing column stats section", ErrColumnQueryPlanUnsupported))
+					return
+				}
+				st, ok := metaSummary.IntStats[resolvedCols[i]]
+				if !ok {
+					setErr(fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+					return
+				}
+				switch sp.Op {
+				case ColumnMetadataAggCount:
+					localAccs[i].count += int64(st.ValueCount)
+				case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
+					if !st.SumValid && !st.HasSum128 {
+						setErr(fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+						return
+					}
+					if st.ValueCount > 0 && (sp.Op == ColumnMetadataAggSumAddConst || sp.Op == ColumnMetadataAggSumSubConst || sp.Op == ColumnMetadataAggSumMulConst) {
+						if !st.HasMinMax {
+							setErr(fmt.Errorf("%w: missing min/max stats for affine sum on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+							return
+						}
+						var overflows bool
+						switch sp.Op {
+						case ColumnMetadataAggSumAddConst:
+							overflows = addInt64Overflows(st.Min, sp.Const) || addInt64Overflows(st.Max, sp.Const)
+						case ColumnMetadataAggSumSubConst:
+							overflows = subInt64Overflows(st.Min, sp.Const) || subInt64Overflows(st.Max, sp.Const)
+						case ColumnMetadataAggSumMulConst:
+							overflows = mulInt64Overflows(st.Min, sp.Const) || mulInt64Overflows(st.Max, sp.Const)
+						}
+						if overflows {
+							setErr(fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+							return
+						}
+					}
+					localAccs[i].count += int64(st.ValueCount)
+					if st.SumValid {
+						localAccs[i].sumBig.Add(localAccs[i].sumBig, big.NewInt(st.Sum))
+					} else {
+						bigIntAddSignedInt128(localAccs[i].sumBig, st.Sum128Lo, st.Sum128Hi)
+					}
+				case ColumnMetadataAggMin:
+					if st.ValueCount > 0 {
+						if !st.HasMinMax {
+							setErr(fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+							return
+						}
+						if !localAccs[i].hasMin || st.Min < localAccs[i].minVal {
+							localAccs[i].minVal = st.Min
+							localAccs[i].hasMin = true
+						}
+					}
+				case ColumnMetadataAggMax:
+					if st.ValueCount > 0 {
+						if !st.HasMinMax {
+							setErr(fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i]))
+							return
+						}
+						if !localAccs[i].hasMax || st.Max > localAccs[i].maxVal {
+							localAccs[i].maxVal = st.Max
+							localAccs[i].hasMax = true
+						}
+					}
+				}
+			}
+		}
+
+		results[workerID] = workerResult{
+			accs:         localAccs,
+			totalRows:    localRows,
+			partsScanned: localParts,
+		}
+	}
+
+	if workers == 1 {
+		runWorker(0)
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(id int) {
+				defer wg.Done()
+				runWorker(id)
+			}(w)
+		}
+		wg.Wait()
+	}
+	if firstErr != nil {
+		return ColumnMetadataAggResult{}, firstErr
+	}
+
+	accs := makeAccs()
 	var totalRows int64
 	var partsScanned int64
-	var rawScratch []byte
-	for _, physical := range view.AssetRefs {
-		if physical.Reason == ColumnPublishOperationDelete {
+	for w := 0; w < workers; w++ {
+		wr := results[w]
+		totalRows += wr.totalRows
+		partsScanned += wr.partsScanned
+		if len(wr.accs) == 0 {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return ColumnMetadataAggResult{}, err
-		}
-		typedRef, ok := refsByGeneration[physical.Ref.Generation]
-		if !ok {
-			return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing typed_column_part for generation %d", ErrColumnQueryPlanUnsupported, physical.Ref.Generation)
-		}
-		raw, err := rc.read(typedRef.Ref, rawScratch)
-		if err != nil {
-			return ColumnMetadataAggResult{}, err
-		}
-		rawScratch = raw
-
-		metaSummary, err := typedColumnAdapterParseMetadataSummary(raw, needIntStats, stringCols)
-		if err != nil {
-			return ColumnMetadataAggResult{}, err
-		}
-		rowCount := metaSummary.Rows
-
-		totalRows += int64(rowCount)
-		partsScanned++
-
 		for i, sp := range specs {
-			if sp.Op == ColumnMetadataAggCountStar {
-				accs[i].count += int64(rowCount)
-				continue
+			la := wr.accs[i]
+			accs[i].count += la.count
+			if accs[i].sumBig != nil && la.sumBig != nil {
+				accs[i].sumBig.Add(accs[i].sumBig, la.sumBig)
 			}
-			if resolvedIsString[i] {
-				if rowCount == 0 {
-					continue
-				}
-				vals := metaSummary.StringDicts[resolvedCols[i]]
-				if len(vals) == 0 {
-					if !resolvedNullable[i] {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing string dictionary values for non-null column %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
-					}
-					continue
-				}
-				if sp.Op == ColumnMetadataAggMin {
-					for _, s := range vals {
-						if !accs[i].hasMin || s < accs[i].minStr {
-							accs[i].minStr = s
-							accs[i].hasMin = true
-						}
+			if sp.Op == ColumnMetadataAggMin && la.hasMin {
+				if resolvedIsString[i] {
+					if !accs[i].hasMin || la.minStr < accs[i].minStr {
+						accs[i].minStr = la.minStr
+						accs[i].hasMin = true
 					}
 				} else {
-					for _, s := range vals {
-						if !accs[i].hasMax || s > accs[i].maxStr {
-							accs[i].maxStr = s
-							accs[i].hasMax = true
-						}
-					}
-				}
-				continue
-			}
-			if !metaSummary.HasIntStats {
-				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing column stats section", ErrColumnQueryPlanUnsupported)
-			}
-			st, ok := metaSummary.IntStats[resolvedCols[i]]
-			if !ok {
-				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
-			}
-			switch sp.Op {
-			case ColumnMetadataAggCount:
-				accs[i].count += int64(st.ValueCount)
-			case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
-				if !st.SumValid && !st.HasSum128 {
-					return ColumnMetadataAggResult{}, fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
-				}
-				if st.ValueCount > 0 && (sp.Op == ColumnMetadataAggSumAddConst || sp.Op == ColumnMetadataAggSumSubConst || sp.Op == ColumnMetadataAggSumMulConst) {
-					if !st.HasMinMax {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for affine sum on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
-					}
-					var overflows bool
-					switch sp.Op {
-					case ColumnMetadataAggSumAddConst:
-						overflows = addInt64Overflows(st.Min, sp.Const) || addInt64Overflows(st.Max, sp.Const)
-					case ColumnMetadataAggSumSubConst:
-						overflows = subInt64Overflows(st.Min, sp.Const) || subInt64Overflows(st.Max, sp.Const)
-					case ColumnMetadataAggSumMulConst:
-						overflows = mulInt64Overflows(st.Min, sp.Const) || mulInt64Overflows(st.Max, sp.Const)
-					}
-					if overflows {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
-					}
-				}
-				accs[i].count += int64(st.ValueCount)
-				if st.SumValid {
-					accs[i].sumBig.Add(accs[i].sumBig, big.NewInt(st.Sum))
-				} else {
-					bigIntAddSignedInt128(accs[i].sumBig, st.Sum128Lo, st.Sum128Hi)
-				}
-			case ColumnMetadataAggMin:
-				if st.ValueCount > 0 {
-					if !st.HasMinMax {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
-					}
-					if !accs[i].hasMin || st.Min < accs[i].minVal {
-						accs[i].minVal = st.Min
+					if !accs[i].hasMin || la.minVal < accs[i].minVal {
+						accs[i].minVal = la.minVal
 						accs[i].hasMin = true
 					}
 				}
-			case ColumnMetadataAggMax:
-				if st.ValueCount > 0 {
-					if !st.HasMinMax {
-						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+			} else if sp.Op == ColumnMetadataAggMax && la.hasMax {
+				if resolvedIsString[i] {
+					if !accs[i].hasMax || la.maxStr > accs[i].maxStr {
+						accs[i].maxStr = la.maxStr
+						accs[i].hasMax = true
 					}
-					if !accs[i].hasMax || st.Max > accs[i].maxVal {
-						accs[i].maxVal = st.Max
+				} else {
+					if !accs[i].hasMax || la.maxVal > accs[i].maxVal {
+						accs[i].maxVal = la.maxVal
 						accs[i].hasMax = true
 					}
 				}
@@ -628,4 +915,729 @@ func matchWildcardRunes(s, p []rune) bool {
 		pi++
 	}
 	return pi == len(p)
+}
+
+const (
+	columnMetaDictDenseMagic          uint32 = 0x54434944 // "DICT", little-endian
+	columnMetaDictDenseVersion        uint16 = 1
+	columnMetaMaxDictSectionRawBytes         = 256 << 20
+	columnMetaMaxDictStringBytes             = 1 << 20
+	columnMetaDictStreamBufBytes             = 64 << 10
+	columnMetaDictScratchMaxKeepBytes        = 16 << 20
+	columnMetaStringCacheMaxEntries          = 4096
+	columnMetaStringCacheMaxValBytes         = 4096
+)
+
+type columnMetaStringMinMax struct {
+	found    bool
+	hasValue bool
+	minStr   string
+	maxStr   string
+}
+
+type columnMetaStringMinMaxCacheKey struct {
+	rootDir    string
+	namespace  string
+	fileID     uint32
+	offset     int64
+	length     int64
+	checksum   uint32
+	partID     uint64
+	generation uint64
+	column     string
+}
+
+type columnMetaStringMinMaxCacheVal struct {
+	rows     int
+	found    bool
+	hasValue bool
+	minStr   string
+	maxStr   string
+}
+
+type columnMetaStringMinMaxCache struct {
+	mu      sync.RWMutex
+	entries map[columnMetaStringMinMaxCacheKey]columnMetaStringMinMaxCacheVal
+	ring    []columnMetaStringMinMaxCacheKey
+	ringPos int
+}
+
+var globalColumnMetaStringMinMaxCache columnMetaStringMinMaxCache
+
+func (c *columnMetaStringMinMaxCache) get(key columnMetaStringMinMaxCacheKey) (columnMetaStringMinMaxCacheVal, bool) {
+	c.mu.RLock()
+	v, ok := c.entries[key]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+func (c *columnMetaStringMinMaxCache) put(key columnMetaStringMinMaxCacheKey, val columnMetaStringMinMaxCacheVal) {
+	if len(val.minStr)+len(val.maxStr) > columnMetaStringCacheMaxValBytes {
+		return
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[columnMetaStringMinMaxCacheKey]columnMetaStringMinMaxCacheVal, 256)
+	}
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = val
+		c.mu.Unlock()
+		return
+	}
+	if len(c.ring) < columnMetaStringCacheMaxEntries {
+		c.ring = append(c.ring, key)
+	} else {
+		evict := c.ring[c.ringPos]
+		delete(c.entries, evict)
+		c.ring[c.ringPos] = key
+		c.ringPos++
+		if c.ringPos >= len(c.ring) {
+			c.ringPos = 0
+		}
+	}
+	c.entries[key] = val
+	c.mu.Unlock()
+}
+
+func (c *columnMetaStringMinMaxCache) reset() {
+	c.mu.Lock()
+	c.entries = nil
+	c.ring = nil
+	c.ringPos = 0
+	c.mu.Unlock()
+}
+
+type columnMetaZSTDStreamState struct {
+	dec *zstd.Decoder
+	br  *bufio.Reader
+}
+
+var columnMetaZSTDStreamPool = sync.Pool{}
+
+func getColumnMetaZSTDStreamState() (*columnMetaZSTDStreamState, error) {
+	if v := columnMetaZSTDStreamPool.Get(); v != nil {
+		return v.(*columnMetaZSTDStreamState), nil
+	}
+	dec, err := zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxWindow(columnMetaMaxDictSectionRawBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &columnMetaZSTDStreamState{
+		dec: dec,
+		br:  bufio.NewReaderSize(nil, columnMetaDictStreamBufBytes),
+	}, nil
+}
+
+func putColumnMetaZSTDStreamState(st *columnMetaZSTDStreamState) {
+	if st == nil {
+		return
+	}
+	_ = st.dec.Reset(nil)
+	st.br.Reset(nil)
+	columnMetaZSTDStreamPool.Put(st)
+}
+
+type columnMetaWorkerScratch struct {
+	zstdState   *columnMetaZSTDStreamState
+	bytesR      bytes.Reader
+	dictScratch []byte
+	nameBuf     []byte
+	strBuf      []byte
+	minBuf      []byte
+	maxBuf      []byte
+}
+
+func (ws *columnMetaWorkerScratch) close() {
+	if ws == nil {
+		return
+	}
+	if ws.zstdState != nil {
+		putColumnMetaZSTDStreamState(ws.zstdState)
+		ws.zstdState = nil
+	}
+	ws.dictScratch = nil
+	ws.nameBuf = nil
+	ws.strBuf = nil
+	ws.minBuf = nil
+	ws.maxBuf = nil
+}
+
+// extractColumnPartStringDictMinMax reads ONLY the requested columns' dictionary
+// vocabularies from a typed_column_part image and computes exact byte-order
+// MIN/MAX without decoding column descriptors, full dictionary slices, or
+// trailing compressed dictionary columns.
+func extractColumnPartStringDictMinMax(
+	image typedcolumn.ColumnPartImage,
+	raw []byte,
+	wantIdx map[string]int,
+	out []columnMetaStringMinMax,
+	ws *columnMetaWorkerScratch,
+) error {
+	for i := range out {
+		out[i] = columnMetaStringMinMax{}
+	}
+	if len(wantIdx) == 0 {
+		return nil
+	}
+	if image.Rows < 0 || image.ManifestBytes <= 0 || image.ManifestBytes > len(raw) {
+		return fmt.Errorf("invalid column part image header rows=%d manifest_bytes=%d raw_len=%d", image.Rows, image.ManifestBytes, len(raw))
+	}
+	var sec typedcolumn.ColumnPartImageSection
+	dictSecCount := 0
+	for _, s := range image.Sections {
+		if s.Kind == typedcolumn.ColumnPartImageSectionDictionaries {
+			sec = s
+			dictSecCount++
+		}
+	}
+	if dictSecCount == 0 {
+		return nil
+	}
+	if dictSecCount != 1 {
+		return fmt.Errorf("image has %d dictionary sections, want 1", dictSecCount)
+	}
+	if sec.Offset < 0 || sec.Length < 0 || sec.Offset > len(raw) || sec.Length > len(raw)-sec.Offset {
+		return fmt.Errorf("dictionary section out of bounds offset=%d length=%d raw_len=%d", sec.Offset, sec.Length, len(raw))
+	}
+	if sec.Encoding != 0 && sec.Encoding != typedcolumn.EncodingDictionaryDense {
+		return fmt.Errorf("dictionaries encoding=%s is unsupported", sec.Encoding)
+	}
+	rawBytes := sec.RawBytes
+	if rawBytes == 0 && sec.Compression == typedcolumn.CompressionNone {
+		rawBytes = sec.Length
+	}
+	if rawBytes <= 0 || rawBytes > columnMetaMaxDictSectionRawBytes {
+		return fmt.Errorf("dictionaries raw bytes=%d invalid or exceeds max=%d", rawBytes, columnMetaMaxDictSectionRawBytes)
+	}
+	payload := raw[sec.Offset : sec.Offset+sec.Length]
+
+	switch sec.Compression {
+	case typedcolumn.CompressionNone:
+		if len(payload) != rawBytes {
+			return fmt.Errorf("dictionaries section bytes=%d want raw bytes=%d", len(payload), rawBytes)
+		}
+		return scanColumnMetaDictBytes(payload, sec.Encoding, wantIdx, out)
+	case typedcolumn.CompressionZSTD:
+		return scanColumnMetaDictZSTDStream(payload, rawBytes, sec.Encoding, wantIdx, out, ws)
+	case typedcolumn.CompressionMinLZ:
+		isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
+		if err != nil {
+			return fmt.Errorf("dictionaries minlz decoded length: %w", err)
+		}
+		if !isMLZ {
+			return fmt.Errorf("dictionaries minlz payload is not valid minlz")
+		}
+		if decodedLen != rawBytes {
+			return fmt.Errorf("dictionaries minlz decoded length=%d want=%d", decodedLen, rawBytes)
+		}
+		dst := ws.allocDictScratch(rawBytes)
+		decoded, err := minlz.Decode(dst, payload)
+		if err != nil {
+			ws.trimDictScratch()
+			return fmt.Errorf("dictionaries minlz decode: %w", err)
+		}
+		if len(decoded) != rawBytes {
+			ws.trimDictScratch()
+			return fmt.Errorf("dictionaries minlz decoded length=%d want=%d", len(decoded), rawBytes)
+		}
+		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out)
+		ws.trimDictScratch()
+		return err
+	case typedcolumn.CompressionSnappy:
+		decodedLen, err := s2.DecodedLen(payload)
+		if err != nil {
+			return fmt.Errorf("dictionaries snappy decoded length: %w", err)
+		}
+		if decodedLen != rawBytes {
+			return fmt.Errorf("dictionaries snappy decoded length=%d want=%d", decodedLen, rawBytes)
+		}
+		dst := ws.allocDictScratch(rawBytes)
+		decoded, err := s2.Decode(dst, payload)
+		if err != nil {
+			ws.trimDictScratch()
+			return fmt.Errorf("dictionaries snappy decode: %w", err)
+		}
+		if len(decoded) != rawBytes {
+			ws.trimDictScratch()
+			return fmt.Errorf("dictionaries snappy decoded length=%d want=%d", len(decoded), rawBytes)
+		}
+		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out)
+		ws.trimDictScratch()
+		return err
+	case typedcolumn.CompressionLZ4:
+		dst := ws.allocDictScratch(rawBytes)
+		n, err := lz4.UncompressBlock(payload, dst)
+		if err != nil {
+			ws.trimDictScratch()
+			return fmt.Errorf("dictionaries lz4 decode: %w", err)
+		}
+		if n != rawBytes {
+			ws.trimDictScratch()
+			return fmt.Errorf("dictionaries lz4 decoded length=%d want=%d", n, rawBytes)
+		}
+		err = scanColumnMetaDictBytes(dst[:n], sec.Encoding, wantIdx, out)
+		ws.trimDictScratch()
+		return err
+	default:
+		return fmt.Errorf("dictionaries compression=%s is unsupported", sec.Compression)
+	}
+}
+
+func (ws *columnMetaWorkerScratch) allocDictScratch(n int) []byte {
+	if cap(ws.dictScratch) < n {
+		ws.dictScratch = make([]byte, n)
+	} else {
+		ws.dictScratch = ws.dictScratch[:n]
+	}
+	return ws.dictScratch
+}
+
+func (ws *columnMetaWorkerScratch) trimDictScratch() {
+	if cap(ws.dictScratch) > columnMetaDictScratchMaxKeepBytes {
+		ws.dictScratch = nil
+	}
+}
+
+func scanColumnMetaDictBytes(
+	data []byte,
+	encoding typedcolumn.Encoding,
+	wantIdx map[string]int,
+	out []columnMetaStringMinMax,
+) error {
+	off := 0
+	isDense := encoding == typedcolumn.EncodingDictionaryDense
+	if isDense {
+		if len(data) < 12 {
+			return fmt.Errorf("truncated dense dictionary header")
+		}
+		magic := binary.LittleEndian.Uint32(data[0:4])
+		if magic != columnMetaDictDenseMagic {
+			return fmt.Errorf("invalid dense dictionary magic 0x%x", magic)
+		}
+		version := binary.LittleEndian.Uint16(data[4:6])
+		if version != columnMetaDictDenseVersion {
+			return fmt.Errorf("unsupported dense dictionary version %d", version)
+		}
+		reserved := binary.LittleEndian.Uint16(data[6:8])
+		if reserved != 0 {
+			return fmt.Errorf("dense dictionary reserved=%d want 0", reserved)
+		}
+		off = 8
+	}
+	if len(data)-off < 4 {
+		return fmt.Errorf("truncated dictionary count")
+	}
+	count := binary.LittleEndian.Uint32(data[off : off+4])
+	off += 4
+	if uint64(count)*8 > uint64(len(data)-off) {
+		return fmt.Errorf("dictionary count=%d exceeds remaining bytes=%d", count, len(data)-off)
+	}
+
+	remaining := len(wantIdx)
+	entryMinBytes := uint64(12)
+	if isDense {
+		entryMinBytes = 4
+	}
+	for idx := uint32(0); idx < count && remaining > 0; idx++ {
+		if len(data)-off < 4 {
+			return fmt.Errorf("truncated dictionary column name length")
+		}
+		nameLen := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		if uint64(nameLen) > columnMetaMaxDictStringBytes || uint64(nameLen) > uint64(len(data)-off) {
+			return fmt.Errorf("invalid dictionary column name length=%d", nameLen)
+		}
+		nameBytes := data[off : off+int(nameLen)]
+		off += int(nameLen)
+
+		if len(data)-off < 4 {
+			return fmt.Errorf("truncated dictionary entry count")
+		}
+		entryCount := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		if uint64(entryCount)*entryMinBytes > uint64(len(data)-off) {
+			return fmt.Errorf("dictionary entry count=%d exceeds remaining bytes=%d", entryCount, len(data)-off)
+		}
+
+		colIdx, wanted := wantIdx[string(nameBytes)]
+		if !wanted {
+			if isDense {
+				for j := uint32(0); j < entryCount; j++ {
+					if len(data)-off < 4 {
+						return fmt.Errorf("truncated dense dictionary string length")
+					}
+					sLen := binary.LittleEndian.Uint32(data[off : off+4])
+					off += 4
+					if uint64(sLen) > uint64(len(data)-off) {
+						return fmt.Errorf("truncated dense dictionary string payload")
+					}
+					off += int(sLen)
+				}
+			} else {
+				for j := uint32(0); j < entryCount; j++ {
+					if len(data)-off < 12 {
+						return fmt.Errorf("truncated raw dictionary entry")
+					}
+					off += 8 // int64 code
+					sLen := binary.LittleEndian.Uint32(data[off : off+4])
+					off += 4
+					if uint64(sLen) > uint64(len(data)-off) {
+						return fmt.Errorf("truncated raw dictionary string payload")
+					}
+					off += int(sLen)
+				}
+			}
+			continue
+		}
+
+		if out[colIdx].found {
+			return fmt.Errorf("duplicate dictionary column %q", string(nameBytes))
+		}
+		out[colIdx].found = true
+		remaining--
+
+		var hasVal bool
+		var minB, maxB []byte
+		if isDense {
+			for j := uint32(0); j < entryCount; j++ {
+				if len(data)-off < 4 {
+					return fmt.Errorf("truncated dense dictionary string length")
+				}
+				sLen := binary.LittleEndian.Uint32(data[off : off+4])
+				off += 4
+				if uint64(sLen) > uint64(len(data)-off) {
+					return fmt.Errorf("truncated dense dictionary string payload")
+				}
+				s := data[off : off+int(sLen)]
+				off += int(sLen)
+				if !hasVal {
+					minB, maxB, hasVal = s, s, true
+				} else if bytes.Compare(s, minB) < 0 {
+					minB = s
+				} else if bytes.Compare(s, maxB) > 0 {
+					maxB = s
+				}
+			}
+		} else {
+			for j := uint32(0); j < entryCount; j++ {
+				if len(data)-off < 12 {
+					return fmt.Errorf("truncated raw dictionary entry")
+				}
+				code := int64(binary.LittleEndian.Uint64(data[off : off+8]))
+				if code < 0 {
+					return fmt.Errorf("negative dictionary code %d", code)
+				}
+				off += 8
+				sLen := binary.LittleEndian.Uint32(data[off : off+4])
+				off += 4
+				if uint64(sLen) > uint64(len(data)-off) {
+					return fmt.Errorf("truncated raw dictionary string payload")
+				}
+				s := data[off : off+int(sLen)]
+				off += int(sLen)
+				if !hasVal {
+					minB, maxB, hasVal = s, s, true
+				} else if bytes.Compare(s, minB) < 0 {
+					minB = s
+				} else if bytes.Compare(s, maxB) > 0 {
+					maxB = s
+				}
+			}
+		}
+		if hasVal {
+			out[colIdx].hasValue = true
+			out[colIdx].minStr = string(minB)
+			out[colIdx].maxStr = string(maxB)
+		}
+	}
+
+	if remaining > 0 && off != len(data) {
+		return fmt.Errorf("trailing %d bytes in dictionary section", len(data)-off)
+	}
+	return nil
+}
+
+type columnMetaDictStreamCursor struct {
+	br  *bufio.Reader
+	rem int
+	hdr [12]byte
+}
+
+func (c *columnMetaDictStreamCursor) readFull(dst []byte) error {
+	if len(dst) > c.rem {
+		return fmt.Errorf("dictionary stream truncated: need %d bytes, rem %d", len(dst), c.rem)
+	}
+	if _, err := io.ReadFull(c.br, dst); err != nil {
+		return err
+	}
+	c.rem -= len(dst)
+	return nil
+}
+
+func (c *columnMetaDictStreamCursor) readU32() (uint32, error) {
+	if err := c.readFull(c.hdr[:4]); err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(c.hdr[:4]), nil
+}
+
+func (c *columnMetaDictStreamCursor) readI64U32() (int64, uint32, error) {
+	if err := c.readFull(c.hdr[:12]); err != nil {
+		return 0, 0, err
+	}
+	code := int64(binary.LittleEndian.Uint64(c.hdr[:8]))
+	sLen := binary.LittleEndian.Uint32(c.hdr[8:12])
+	return code, sLen, nil
+}
+
+func (c *columnMetaDictStreamCursor) discard(n int) error {
+	if n < 0 || n > c.rem {
+		return fmt.Errorf("dictionary stream discard %d exceeds rem %d", n, c.rem)
+	}
+	if n == 0 {
+		return nil
+	}
+	skipped, err := c.br.Discard(n)
+	c.rem -= skipped
+	if err != nil {
+		return err
+	}
+	if skipped != n {
+		return fmt.Errorf("dictionary stream short discard %d want %d", skipped, n)
+	}
+	return nil
+}
+
+func (c *columnMetaDictStreamCursor) readBuf(buf *[]byte, n int) ([]byte, error) {
+	if n < 0 || n > c.rem {
+		return nil, fmt.Errorf("dictionary stream string length %d exceeds rem %d", n, c.rem)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if cap(*buf) < n {
+		*buf = make([]byte, n)
+	} else {
+		*buf = (*buf)[:n]
+	}
+	if err := c.readFull(*buf); err != nil {
+		return nil, err
+	}
+	return *buf, nil
+}
+
+func scanColumnMetaDictZSTDStream(
+	payload []byte,
+	rawBytes int,
+	encoding typedcolumn.Encoding,
+	wantIdx map[string]int,
+	out []columnMetaStringMinMax,
+	ws *columnMetaWorkerScratch,
+) error {
+	if ws.zstdState == nil {
+		st, err := getColumnMetaZSTDStreamState()
+		if err != nil {
+			return fmt.Errorf("dictionaries zstd reader: %w", err)
+		}
+		ws.zstdState = st
+	}
+	zstdDec := ws.zstdState.dec
+	br := ws.zstdState.br
+	ws.bytesR.Reset(payload)
+	if err := zstdDec.Reset(&ws.bytesR); err != nil {
+		return fmt.Errorf("dictionaries zstd reset: %w", err)
+	}
+	defer func() {
+		_ = zstdDec.Reset(nil)
+		br.Reset(nil)
+	}()
+
+	lr := io.LimitReader(zstdDec, int64(rawBytes))
+	br.Reset(lr)
+
+	cur := columnMetaDictStreamCursor{br: br, rem: rawBytes}
+	isDense := encoding == typedcolumn.EncodingDictionaryDense
+	if isDense {
+		if err := cur.readFull(cur.hdr[:8]); err != nil {
+			return fmt.Errorf("truncated dense dictionary header: %w", err)
+		}
+		magic := binary.LittleEndian.Uint32(cur.hdr[0:4])
+		if magic != columnMetaDictDenseMagic {
+			return fmt.Errorf("invalid dense dictionary magic 0x%x", magic)
+		}
+		version := binary.LittleEndian.Uint16(cur.hdr[4:6])
+		if version != columnMetaDictDenseVersion {
+			return fmt.Errorf("unsupported dense dictionary version %d", version)
+		}
+		reserved := binary.LittleEndian.Uint16(cur.hdr[6:8])
+		if reserved != 0 {
+			return fmt.Errorf("dense dictionary reserved=%d want 0", reserved)
+		}
+	}
+	count, err := cur.readU32()
+	if err != nil {
+		return fmt.Errorf("truncated dictionary count: %w", err)
+	}
+	if uint64(count)*8 > uint64(cur.rem) {
+		return fmt.Errorf("dictionary count=%d exceeds remaining bytes=%d", count, cur.rem)
+	}
+
+	remaining := len(wantIdx)
+	entryMinBytes := uint64(12)
+	if isDense {
+		entryMinBytes = 4
+	}
+	peekMax := br.Size() / 2
+
+	for idx := uint32(0); idx < count && remaining > 0; idx++ {
+		nameLen, err := cur.readU32()
+		if err != nil {
+			return fmt.Errorf("truncated dictionary column name length: %w", err)
+		}
+		if uint64(nameLen) > columnMetaMaxDictStringBytes || uint64(nameLen) > uint64(cur.rem) {
+			return fmt.Errorf("invalid dictionary column name length=%d", nameLen)
+		}
+		nameBytes, err := cur.readBuf(&ws.nameBuf, int(nameLen))
+		if err != nil {
+			return fmt.Errorf("truncated dictionary column name: %w", err)
+		}
+		entryCount, err := cur.readU32()
+		if err != nil {
+			return fmt.Errorf("truncated dictionary entry count: %w", err)
+		}
+		if uint64(entryCount)*entryMinBytes > uint64(cur.rem) {
+			return fmt.Errorf("dictionary entry count=%d exceeds remaining bytes=%d", entryCount, cur.rem)
+		}
+
+		colIdx, wanted := wantIdx[string(nameBytes)]
+		if !wanted {
+			if isDense {
+				for j := uint32(0); j < entryCount; j++ {
+					sLen, err := cur.readU32()
+					if err != nil {
+						return fmt.Errorf("truncated dense dictionary string length: %w", err)
+					}
+					if uint64(sLen) > uint64(cur.rem) {
+						return fmt.Errorf("truncated dense dictionary string payload length=%d rem=%d", sLen, cur.rem)
+					}
+					if err := cur.discard(int(sLen)); err != nil {
+						return fmt.Errorf("truncated dense dictionary string payload: %w", err)
+					}
+				}
+			} else {
+				for j := uint32(0); j < entryCount; j++ {
+					_, sLen, err := cur.readI64U32()
+					if err != nil {
+						return fmt.Errorf("truncated raw dictionary entry: %w", err)
+					}
+					if uint64(sLen) > uint64(cur.rem) {
+						return fmt.Errorf("truncated raw dictionary string payload length=%d rem=%d", sLen, cur.rem)
+					}
+					if err := cur.discard(int(sLen)); err != nil {
+						return fmt.Errorf("truncated raw dictionary string payload: %w", err)
+					}
+				}
+			}
+			continue
+		}
+
+		if out[colIdx].found {
+			return fmt.Errorf("duplicate dictionary column %q", string(nameBytes))
+		}
+		out[colIdx].found = true
+		remaining--
+
+		var hasVal bool
+		ws.minBuf = ws.minBuf[:0]
+		ws.maxBuf = ws.maxBuf[:0]
+
+		for j := uint32(0); j < entryCount; j++ {
+			var sLen uint32
+			if isDense {
+				sLen, err = cur.readU32()
+				if err != nil {
+					return fmt.Errorf("truncated dense dictionary string length: %w", err)
+				}
+			} else {
+				var code int64
+				code, sLen, err = cur.readI64U32()
+				if err != nil {
+					return fmt.Errorf("truncated raw dictionary entry: %w", err)
+				}
+				if code < 0 {
+					return fmt.Errorf("negative dictionary code %d", code)
+				}
+			}
+			n := int(sLen)
+			if uint64(sLen) > uint64(cur.rem) {
+				return fmt.Errorf("truncated dictionary string payload length=%d rem=%d", sLen, cur.rem)
+			}
+			if n == 0 {
+				if !hasVal {
+					ws.minBuf = ws.minBuf[:0]
+					ws.maxBuf = ws.maxBuf[:0]
+					hasVal = true
+				} else if len(ws.minBuf) > 0 {
+					ws.minBuf = ws.minBuf[:0]
+				}
+				continue
+			}
+			if n <= peekMax {
+				s, err := cur.br.Peek(n)
+				if err != nil {
+					return fmt.Errorf("truncated dictionary string payload: %w", err)
+				}
+				if !hasVal {
+					ws.minBuf = append(ws.minBuf[:0], s...)
+					ws.maxBuf = append(ws.maxBuf[:0], s...)
+					hasVal = true
+				} else if bytes.Compare(s, ws.minBuf) < 0 {
+					ws.minBuf = append(ws.minBuf[:0], s...)
+				} else if bytes.Compare(s, ws.maxBuf) > 0 {
+					ws.maxBuf = append(ws.maxBuf[:0], s...)
+				}
+				if err := cur.discard(n); err != nil {
+					return err
+				}
+				continue
+			}
+			s, err := cur.readBuf(&ws.strBuf, n)
+			if err != nil {
+				return fmt.Errorf("truncated dictionary string payload: %w", err)
+			}
+			if !hasVal {
+				ws.minBuf = append(ws.minBuf[:0], s...)
+				ws.maxBuf = append(ws.maxBuf[:0], s...)
+				hasVal = true
+			} else if bytes.Compare(s, ws.minBuf) < 0 {
+				ws.minBuf = append(ws.minBuf[:0], s...)
+			} else if bytes.Compare(s, ws.maxBuf) > 0 {
+				ws.maxBuf = append(ws.maxBuf[:0], s...)
+			}
+		}
+		if hasVal {
+			out[colIdx].hasValue = true
+			out[colIdx].minStr = string(ws.minBuf)
+			out[colIdx].maxStr = string(ws.maxBuf)
+		}
+	}
+
+	if remaining > 0 {
+		if cur.rem != 0 {
+			return fmt.Errorf("trailing %d bytes in zstd dictionary section", cur.rem)
+		}
+		var extra [1]byte
+		n, err := zstdDec.Read(extra[:])
+		if n > 0 {
+			return fmt.Errorf("zstd dictionary decoded length exceeds raw bytes=%d", rawBytes)
+		}
+		if err != nil && err != io.EOF {
+			return fmt.Errorf("zstd dictionary frame verification: %w", err)
+		}
+	}
+	return nil
 }
