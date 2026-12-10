@@ -829,6 +829,9 @@ func TestBuildNativeOrderedRootLeafLaneCap7071(t *testing.T) {
 		_ = database.Close()
 		t.Fatalf("expected *leafPageLogLaneGroup, got %T", database.leafPageLog)
 	}
+	defer func() {
+		_ = laneGroup.CloseSelectedLanes()
+	}()
 	tracker := &parallel7071LaneTrackingWrapper{leafPageLogLaneGroup: laneGroup}
 	database.setLeafPageLogRaw(tracker)
 
@@ -1094,6 +1097,11 @@ func TestBuildNativeOrderedRootLeafLaneCap7071(t *testing.T) {
 		t.Fatalf("close warm group: %v", err)
 	}
 
+	if err := laneGroup.CloseSelectedLanes(); err != nil {
+		_ = leafLog.Close()
+		_ = database.Close()
+		t.Fatalf("close selected leaf lanes: %v", err)
+	}
 	if err := leafLog.Close(); err != nil {
 		_ = database.Close()
 		t.Fatalf("close leafLog: %v", err)

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -3609,13 +3610,9 @@ func validateDurableDependencyContent(file *os.File, entry rootpublication.Depen
 				obligation.Digest != durableColumnLogicalObligationDigestV1(obligation) {
 				return fmt.Errorf("%w: invalid column logical obligation", rootpublication.ErrResourceConflict)
 			}
-			hash := crc.NewIEEE()
-			if _, err := io.CopyN(hash, io.NewSectionReader(file, obligation.Offset, obligation.Length), obligation.Length); err != nil {
-				return fmt.Errorf("read column logical obligation: %w", err)
-			}
-			if hash.Sum32() != obligation.Checksum {
-				return fmt.Errorf("%w: column logical obligation checksum mismatch", rootpublication.ErrResourceConflict)
-			}
+		}
+		if err := validateColumnLogicalObligationChecksums(file, entry.LogicalObligations); err != nil {
+			return err
 		}
 	case rootpublication.ResourceOuterLeafPack:
 		fileID, err := strconv.ParseUint(entry.ResourceID, 10, 32)
@@ -3869,4 +3866,90 @@ func sortedDurableResourceFileIDs(references map[uint32]struct{}, scratch []uint
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+const columnObligationVerifyBufBytes = 256 << 10
+
+func verifyColumnLogicalObligationChecksum(file *os.File, obligation rootpublication.StableLogicalObligation, buf []byte) error {
+	hash := crc.NewIEEE()
+	remaining := obligation.Length
+	offset := obligation.Offset
+	for remaining > 0 {
+		chunk := len(buf)
+		if int64(chunk) > remaining {
+			chunk = int(remaining)
+		}
+		n, err := file.ReadAt(buf[:chunk], offset)
+		if n > 0 {
+			_, _ = hash.Write(buf[:n])
+			offset += int64(n)
+			remaining -= int64(n)
+		}
+		if err != nil {
+			if err == io.EOF && remaining == 0 {
+				break
+			}
+			return fmt.Errorf("read column logical obligation: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("read column logical obligation: %w", io.ErrUnexpectedEOF)
+		}
+	}
+	if hash.Sum32() != obligation.Checksum {
+		return fmt.Errorf("%w: column logical obligation checksum mismatch", rootpublication.ErrResourceConflict)
+	}
+	return nil
+}
+
+func validateColumnLogicalObligationChecksums(file *os.File, obligations []rootpublication.StableLogicalObligation) error {
+	if len(obligations) == 0 {
+		return nil
+	}
+	if len(obligations) == 1 {
+		bufSize := columnObligationVerifyBufBytes
+		if obligations[0].Length < int64(bufSize) {
+			bufSize = int(obligations[0].Length)
+		}
+		return verifyColumnLogicalObligationChecksum(file, obligations[0], make([]byte, bufSize))
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > len(obligations) {
+		workers = len(obligations)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	var (
+		nextIdx  atomic.Int64
+		failed   atomic.Bool
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, columnObligationVerifyBufBytes)
+			for !failed.Load() {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(obligations) {
+					return
+				}
+				if err := verifyColumnLogicalObligationChecksum(file, obligations[i], buf); err != nil {
+					if failed.CompareAndSwap(false, true) {
+						errMu.Lock()
+						firstErr = err
+						errMu.Unlock()
+					}
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
