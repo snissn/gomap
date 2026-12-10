@@ -177,3 +177,175 @@ func BenchmarkSnapshotPoolGetPutParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestSnapshotLazyReadStripesAllocationAndUpgrade(t *testing.T) {
+	t.Logf("unsafe.Sizeof(Snapshot{}) = %d", unsafe.Sizeof(Snapshot{}))
+	if got := unsafe.Sizeof(Snapshot{}); got > 1024 {
+		t.Fatalf("unsafe.Sizeof(Snapshot{}) = %d, want <= 1024", got)
+	}
+
+	d, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Fatalf("DB.Close: %v", err)
+		}
+	}()
+
+	key := []byte("snapshot-lazy-stripe-key")
+	val := []byte("snapshot-lazy-stripe-value")
+	if err := d.SetSync(key, val); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	// Single-reader snapshot must stay unstriped and allocate only 1 object.
+	buf := make([]byte, 0, len(val))
+	allocs := testing.AllocsPerRun(200, func() {
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		if snap.readStripes.Load() != nil {
+			t.Fatal("fresh snapshot unexpectedly allocated readStripes")
+		}
+		var getErr error
+		buf, getErr = snap.GetAppend(key, buf[:0])
+		if getErr != nil {
+			t.Fatalf("GetAppend: %v", getErr)
+		}
+		if snap.readStripes.Load() != nil {
+			t.Fatal("single-reader snapshot unexpectedly upgraded to readStripes")
+		}
+		if err := snap.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+	if allocs > 1.0 {
+		t.Fatalf("AcquireSnapshot+GetAppend+Close allocs/run = %v, want <= 1.0", allocs)
+	}
+
+	// Concurrent readers must lazily upgrade to readStripes and preserve
+	// closed-state invariants after Close.
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	tok1, err := snap.beginRead()
+	if err != nil {
+		t.Fatalf("beginRead 1: %v", err)
+	}
+	if tok1 != -1 || snap.readStripes.Load() != nil {
+		t.Fatalf("first reader upgraded prematurely: tok1=%d stripes=%p", tok1, snap.readStripes.Load())
+	}
+	tok2, err := snap.beginRead()
+	if err != nil {
+		t.Fatalf("beginRead 2: %v", err)
+	}
+	if snap.readStripes.Load() == nil {
+		t.Fatal("second concurrent reader did not lazily upgrade readStripes")
+	}
+	tok3, err := snap.beginRead()
+	if err != nil {
+		t.Fatalf("beginRead 3: %v", err)
+	}
+	if tok3 < 0 {
+		t.Fatalf("third reader after upgrade used unstriped token %d", tok3)
+	}
+	snap.endRead(tok3)
+	snap.endRead(tok2)
+	snap.endRead(tok1)
+	if err := snap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := snap.readStateSummary(); got != snapshotReadClosedBit {
+		t.Fatalf("readStateSummary after striped Close = %#x, want %#x", got, snapshotReadClosedBit)
+	}
+	if _, err := snap.GetAppend(key, buf[:0]); !errors.Is(err, ErrClosed) {
+		t.Fatalf("GetAppend after Close = %v, want ErrClosed", err)
+	}
+}
+
+func BenchmarkAcquireSnapshotGetAppendClose(b *testing.B) {
+	d, err := Open(Options{Dir: b.TempDir()})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const numKeys = 1024
+	keys := make([][]byte, numKeys)
+	val := make([]byte, 128)
+	for i := range val {
+		val[i] = byte(i)
+	}
+	for i := 0; i < numKeys; i++ {
+		k := []byte(fmt.Sprintf("bench-snap-key-%06d", i))
+		keys[i] = k
+		if err := d.Set(k, val); err != nil {
+			b.Fatalf("Set: %v", err)
+		}
+	}
+
+	buf := make([]byte, 0, len(val))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := d.AcquireSnapshot()
+		if snap == nil {
+			b.Fatal("AcquireSnapshot returned nil")
+		}
+		buf, err = snap.GetAppend(keys[i&(numKeys-1)], buf[:0])
+		if err != nil {
+			b.Fatalf("GetAppend: %v", err)
+		}
+		if err := snap.Close(); err != nil {
+			b.Fatalf("Close: %v", err)
+		}
+	}
+}
+
+func BenchmarkAcquireSnapshotGetAppendCloseParallel(b *testing.B) {
+	d, err := Open(Options{Dir: b.TempDir()})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const numKeys = 1024
+	keys := make([][]byte, numKeys)
+	val := make([]byte, 128)
+	for i := range val {
+		val[i] = byte(i)
+	}
+	for i := 0; i < numKeys; i++ {
+		k := []byte(fmt.Sprintf("bench-snap-par-key-%06d", i))
+		keys[i] = k
+		if err := d.Set(k, val); err != nil {
+			b.Fatalf("Set: %v", err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, 0, len(val))
+		idx := 0
+		for pb.Next() {
+			snap := d.AcquireSnapshot()
+			if snap == nil {
+				b.Fatal("AcquireSnapshot returned nil")
+			}
+			var getErr error
+			buf, getErr = snap.GetAppend(keys[idx&(numKeys-1)], buf[:0])
+			if getErr != nil {
+				b.Fatalf("GetAppend: %v", getErr)
+			}
+			if err := snap.Close(); err != nil {
+				b.Fatalf("Close: %v", err)
+			}
+			idx++
+		}
+	})
+}

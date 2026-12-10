@@ -1866,64 +1866,72 @@ type Options struct {
 // the pointer and any later method call remains invalid even after subsequent
 // snapshots are acquired.
 type Snapshot struct {
-	// A failed historical rebind retains both exact original root operands.
-	primaryRebindRoot      primaryStateRootV5
-	primaryRebindErr       error
-	primaryRoot            *primaryStateRootV5
-	primaryOwner           *primaryArenaOwnerV5
-	primaryFailedNext      *Snapshot
-	generationFailedNext   *Snapshot
-	indexWrapperBorrowed   bool
-	primaryFailure         primaryCleanupFailureV5
-	primaryMetadata        *retainedalloc.Enrollment
-	primaryRelease         primaryarena.ReleaseQueue
+	readState   atomic.Uint64
+	readStripes atomic.Pointer[snapshotReadStripes]
+	iteratorMu  sync.Mutex
+	closed      atomic.Bool
+	finalized   atomic.Bool
+
+	indexWrapperBorrowed          bool
+	vlogWrapperBorrowed           bool
+	vlogPinned                    bool
+	foregroundReadMarked          bool
+	stableIndexCapture            bool
+	stableIndexCaptureTransferred bool
+	cleanupCompletionAdopted      bool
+	cleanupFinished               bool
+
 	db                     *DB
 	idx                    *indexGen
 	state                  *DBState
 	vlogManager            *valuelog.Manager
-	vlogWrapperBorrowed    bool
-	vlogPinned             bool
 	systemRootPublishEpoch uint64
-	leafGenerationIDs      []uint64
+	registryID             int64
+	// registryShardHint is used to route reader registrations to a stable fast
+	// registry shard for this snapshot object across operations.
+	registryShardHint int
+	generation        atomic.Uint64
+	treePager         *pager.Pager
+	treeRoot          uint64
+	reader            valueReader
+	tree              tree.Tree
+
+	leafGenerationPinSet *leafGenerationPinSet
+	leafGenerationIDs    []uint64
 	// leafGenerationPinnedIDs mirrors the generation IDs retained by this
 	// snapshot for stats/debugging. Release follows leafGenerationPinSet or
 	// leafGenerationRefs when those optimized paths are present.
 	leafGenerationPinnedIDs []uint64
 	leafGenerationRefs      []*leafGenerationPinRef
-	leafGenerationPinSet    *leafGenerationPinSet
-	registryID              int64
-	reader                  valueReader
-	tree                    tree.Tree
-	rootTreesMu             sync.Mutex
+
+	rootTreesMu sync.Mutex
+	rootTrees   []snapshotRootTree
 	// The first alternate root shares this Snapshot's lifetime and admission.
 	// Independently retained exported handles remain single-use; only overflow
 	// roots need separate cache backing storage.
-	rootTreeFirst        [1]snapshotRootTree
-	rootTrees            []snapshotRootTree
-	closed               atomic.Bool
-	generation           atomic.Uint64
-	finalized            atomic.Bool
-	readStripes          [snapshotReadStripeCount]snapshotReadStripe
-	iteratorMu           sync.Mutex
-	iterators            map[*snapshotBoundIterator]struct{}
-	foregroundReadMarked bool
-	foregroundReadEnd    func()
-	treePager            *pager.Pager
-	treeRoot             uint64
-	// registryShardHint is used to route reader registrations to a stable fast
-	// registry shard for this snapshot object across operations.
-	registryShardHint             int
-	stableIndexCapture            bool
-	stableIndexCaptureTransferred bool
-	stableIndexCaptureCounter     *atomic.Int64
+	rootTreeFirst [1]snapshotRootTree
+
+	iterators         map[*snapshotBoundIterator]struct{}
+	foregroundReadEnd func()
+
+	stableIndexCaptureCounter *atomic.Int64
 	// The one transferred capture callback shares this actual finalizer; nil
 	// Close does not imply its retained state or metadata can be disposed.
 	stablePagerCompletion *stablePagerOwnedOperations
 	// The original finalizer owns this private consumer through actual cleanup.
-	cleanupCompletion        SnapshotCleanupCompletion
-	cleanupCompletionAdopted bool
-	cleanupFinished          bool
-	cleanupErr               error
+	cleanupCompletion SnapshotCleanupCompletion
+	cleanupErr        error
+
+	// A failed historical rebind retains both exact original root operands.
+	primaryRoot          *primaryStateRootV5
+	primaryOwner         *primaryArenaOwnerV5
+	primaryFailedNext    *Snapshot
+	generationFailedNext *Snapshot
+	primaryMetadata      *retainedalloc.Enrollment
+	primaryRelease       primaryarena.ReleaseQueue
+	primaryRebindRoot    primaryStateRootV5
+	primaryRebindErr     error
+	primaryFailure       primaryCleanupFailureV5
 }
 
 type snapshotRootTree struct {
@@ -2223,15 +2231,11 @@ func (db *DB) captureSnapshotForReadWithValueLogPublicationLockHeld(snap *Snapsh
 	}
 	snap.tree.SetNegativeFilter(view.negativeFilter)
 	// The private synchronous reader cannot publish an iterator or Snapshot
-	// alias. Exported captures still serialize initialization with Close.
-	if !oneShot {
-		snap.iteratorMu.Lock()
-	}
+	// alias, and exported captures from acquireSnapshotWithValueLogPublicationLockHeld
+	// are freshly allocated and not yet published. Plain atomic stores avoid
+	// unnecessary mutex acquisition before publication.
 	snap.closed.Store(false)
 	snap.resetReadStripes()
-	if !oneShot {
-		snap.iteratorMu.Unlock()
-	}
 	return true
 }
 
@@ -2574,9 +2578,9 @@ func (s *Snapshot) closeRead(oneShot bool) error {
 	s.markReadStripesClosed()
 	if !oneShot {
 		s.invalidateBoundIteratorsLocked()
-		s.iteratorMu.Unlock()
+		return s.finalizeCloseReadLocked(false)
 	}
-	return s.finalizeCloseRead(oneShot)
+	return s.finalizeCloseReadLocked(true)
 }
 
 func (s *Snapshot) finalizeCloseIfUnreferenced() error {
@@ -2587,6 +2591,10 @@ func (s *Snapshot) finalizeCloseRead(oneShot bool) error {
 	if !oneShot {
 		s.iteratorMu.Lock()
 	}
+	return s.finalizeCloseReadLocked(oneShot)
+}
+
+func (s *Snapshot) finalizeCloseReadLocked(oneShot bool) error {
 	if len(s.iterators) != 0 || !s.allReadStripesClosedAndZero() || !s.finalized.CompareAndSwap(false, true) {
 		if !oneShot {
 			s.iteratorMu.Unlock()
