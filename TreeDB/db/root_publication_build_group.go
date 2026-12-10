@@ -81,21 +81,22 @@ type RootPublicationBuildGroup struct {
 	negativeCoverage             *negativeRootCoverage
 	mu                           sync.Mutex
 
-	db                *DB
-	coordinator       *rootpublication.Coordinator
-	builder           *rootpublication.BuilderToken
-	idx               *indexGen
-	tracker           *allocTracker
-	registryID        int64
-	registered        bool
-	capturedBasis     *Snapshot
-	captureLease      *StableResourceCaptureLease
-	snapshotAdmit     func(SnapshotAllocationSizes) error
-	snapshotAdopt     func(*Snapshot) error
-	snapshotCancel    func() error
-	snapshotReceipt   *Snapshot
-	physicalSeal      rootpublication.PhysicalSealReceipt
-	acceptedPrefixCut rootpublication.AcceptedCut
+	db                  *DB
+	coordinator         *rootpublication.Coordinator
+	builder             *rootpublication.BuilderToken
+	idx                 *indexGen
+	tracker             *allocTracker
+	registryID          int64
+	registered          bool
+	capturedBasis       *Snapshot
+	capturedBasisStripe int
+	captureLease        *StableResourceCaptureLease
+	snapshotAdmit       func(SnapshotAllocationSizes) error
+	snapshotAdopt       func(*Snapshot) error
+	snapshotCancel      func() error
+	snapshotReceipt     *Snapshot
+	physicalSeal        rootpublication.PhysicalSealReceipt
+	acceptedPrefixCut   rootpublication.AcceptedCut
 
 	retrySnapshotAdmission bool
 
@@ -183,13 +184,15 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		return nil, err
 	}
 	if basis != nil {
-		if err := basis.beginRead(); err != nil {
+		basisStripe, err := basis.beginRead()
+		if err != nil {
 			if group.teardownLocked {
 				db.teardownMu.RUnlock()
 			}
 			return nil, err
 		}
 		group.capturedBasis = basis
+		group.capturedBasisStripe = basisStripe
 	}
 
 	defer func() {
@@ -875,7 +878,7 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 		// and failed original constructors before caller serialization is released.
 		group.cleanupErr = group.retainFailureLocked(primaryErr)
 		if group.capturedBasis != nil {
-			group.capturedBasis.endRead()
+			group.capturedBasis.endRead(group.capturedBasisStripe)
 			group.capturedBasis = nil
 		}
 		group.releaseBuildLocksLocked()
@@ -889,7 +892,7 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 			group.closed = true
 			group.cleanupErr = group.retainFailureLocked(err)
 			if group.capturedBasis != nil {
-				group.capturedBasis.endRead()
+				group.capturedBasis.endRead(group.capturedBasisStripe)
 				group.capturedBasis = nil
 			}
 			group.releaseBuildLocksLocked()
@@ -898,7 +901,7 @@ func (group *RootPublicationBuildGroup) cleanupLocked(abandon bool) error {
 		group.nativeResources = nil
 	}
 	if group.capturedBasis != nil {
-		group.capturedBasis.endRead()
+		group.capturedBasis.endRead(group.capturedBasisStripe)
 		group.capturedBasis = nil
 	}
 	group.closed = true

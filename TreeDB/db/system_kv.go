@@ -347,10 +347,11 @@ func (s *Snapshot) GetSystemEntryExactWithFixedScratchAndLeafReader(key, keyScra
 	if s == nil {
 		return node.LeafEntry{}, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if s.state == nil || s.state.SystemRootPageID == 0 {
 		return node.LeafEntry{}, tree.ErrKeyNotFound
 	}

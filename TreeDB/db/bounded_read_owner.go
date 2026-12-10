@@ -52,10 +52,11 @@ func (s *Snapshot) PinnedValueLogSegment(fileID uint32) (*valuelog.File, rootpub
 	if s == nil {
 		return nil, rootpublication.StableIdentity{}, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, rootpublication.StableIdentity{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.pinnedValueLogSegment(fileID)
 }
 
@@ -66,10 +67,11 @@ func (s *Snapshot) InspectPinnedCOWLeafRecord(ptr page.ValuePtr, limits valuelog
 	if s == nil {
 		return nil, rootpublication.StableIdentity{}, valuelog.COWRecordShape{}, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, rootpublication.StableIdentity{}, valuelog.COWRecordShape{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	f, identity, err := s.pinnedValueLogSegment(ptr.FileID)
 	if err != nil {
 		return nil, rootpublication.StableIdentity{}, valuelog.COWRecordShape{}, err
@@ -97,10 +99,11 @@ type PinnedCOWLeafRead struct {
 // verified page materialization. The registered handle and stable identity
 // come from that same captured Set. The Set cannot detach within this scope.
 func (s *Snapshot) WithPinnedCOWLeafRecord(ptr page.LeafLogPtr, limits valuelog.COWReadLimits, read func(PinnedCOWLeafRead) ([]byte, error)) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, fmt.Errorf("COW physical leaf pinned-file ptr=%+v: %w", ptr.ValuePtr(), err)
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	record, err := s.inspectPinnedCOWLeafRecord(ptr, limits)
 	if err != nil {
 		return nil, err
@@ -158,10 +161,11 @@ func (s *Snapshot) CopyVerifiedCOWLeafCached(
 	if cap(dst) < page.PageSize {
 		return nil, false, nil
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	cache := s.reader.leafPageCache
 	if cache == nil {
 		return nil, false, nil
@@ -239,10 +243,11 @@ func (s *Snapshot) pinnedValueLogSegment(fileID uint32) (*valuelog.File, rootpub
 // return no hit; this operation never allocates or admits a cache entry. The
 // original tree caller remains responsible for page validation after copying.
 func (s *Snapshot) CopyVerifiedCachedLeafPage(ptr page.LeafLogPtr, inspected *os.File, identity rootpublication.StableIdentity, dst []byte) ([]byte, bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if err := s.checkInspectedLeafFile(ptr, inspected, identity); err != nil {
 		return nil, false, err
 	}
@@ -254,10 +259,11 @@ func (s *Snapshot) CopyVerifiedCachedLeafPage(ptr page.LeafLogPtr, inspected *os
 // must inspect under its original limits and check its dictionary capability
 // before calling. An uncredited page is a miss, even for canonical limits.
 func (s *Snapshot) CopyVerifiedCachedLeafPageWithCOWPolicy(ptr page.LeafLogPtr, inspected *os.File, identity rootpublication.StableIdentity, dst []byte, limits valuelog.COWReadLimits) ([]byte, bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if err := s.checkInspectedLeafFile(ptr, inspected, identity); err != nil {
 		return nil, false, err
 	}
@@ -288,10 +294,11 @@ func copyVerifiedCachedLeafPageWithState(cache *leafPageReadCache, ptr page.Leaf
 // through this snapshot's exact inspected file. It can upgrade only an existing
 // byte-identical decoded page; misses never allocate or populate the cache.
 func (s *Snapshot) MarkCachedLeafRecordVerified(ptr page.LeafLogPtr, inspected *os.File, identity rootpublication.StableIdentity, verifiedPage []byte) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if err := s.checkInspectedLeafFile(ptr, inspected, identity); err != nil {
 		return err
 	}
@@ -306,10 +313,11 @@ func (s *Snapshot) MarkCachedLeafRecordVerified(ptr page.LeafLogPtr, inspected *
 // admission; this method never allocates page backing or retains a new owner.
 // Record verification does not establish the decoded page's own checksum.
 func (s *Snapshot) StoreVerifiedCachedLeafPage(ptr page.LeafLogPtr, inspected *os.File, identity rootpublication.StableIdentity, verifiedPage []byte) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if err := s.checkInspectedLeafFile(ptr, inspected, identity); err != nil {
 		return err
 	}
@@ -330,14 +338,15 @@ func (s *Snapshot) StoreVerifiedCachedLeafPage(ptr page.LeafLogPtr, inspected *o
 // The cache copies the page and never retains the caller's scratch or file.
 // Record verification does not establish the decoded page's own checksum.
 func (s *Snapshot) AdmitVerifiedCachedLeafPage(ptr page.LeafLogPtr, inspected *os.File, identity rootpublication.StableIdentity, verifiedPage []byte) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if err := s.checkInspectedLeafFile(ptr, inspected, identity); err != nil {
 		return err
 	}
-	_, err := admitVerifiedCachedLeafPage(s.reader.leafPageCache, ptr, verifiedPage, false, valuelog.COWReadLimits{})
+	_, err = admitVerifiedCachedLeafPage(s.reader.leafPageCache, ptr, verifiedPage, false, valuelog.COWReadLimits{})
 	return err
 }
 
@@ -347,14 +356,15 @@ func (s *Snapshot) AdmitVerifiedCachedLeafPage(ptr page.LeafLogPtr, inspected *o
 // decoder, snapshot or file is retained. Miss probation and lock contention may
 // decline either admission or credit without failing the completed read.
 func (s *Snapshot) AdmitVerifiedCachedLeafPageWithCOWPolicy(ptr page.LeafLogPtr, inspected *os.File, identity rootpublication.StableIdentity, verifiedPage []byte, limits valuelog.COWReadLimits) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if err := s.checkInspectedLeafFile(ptr, inspected, identity); err != nil {
 		return err
 	}
-	_, err := admitVerifiedCachedLeafPage(s.reader.leafPageCache, ptr, verifiedPage, true, limits)
+	_, err = admitVerifiedCachedLeafPage(s.reader.leafPageCache, ptr, verifiedPage, true, limits)
 	return err
 }
 
@@ -396,10 +406,11 @@ func (s *Snapshot) PinValueLogReadFiles(dst []*rootpublication.IdentityPin) erro
 	if s == nil {
 		return ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if s.state == nil || s.state.ValueLogSet == nil {
 		if len(dst) == 0 {
 			return nil
@@ -447,10 +458,11 @@ func (s *Snapshot) OwnedPointerProjectionIterator(start, end []byte, readLeaf fu
 	if s == nil {
 		return nil, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	it := s.tree.OwnedPointerProjectionIterator(start, end, readLeaf)
 	if err := it.Error(); err != nil {
 		_ = it.Close()
@@ -465,10 +477,11 @@ func (s *Snapshot) OwnedReversePointerProjectionIterator(start, end []byte, read
 	if s == nil {
 		return nil, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	it := s.tree.OwnedReversePointerProjectionIterator(start, end, readLeaf)
 	if err := it.Error(); err != nil {
 		_ = it.Close()
@@ -484,10 +497,11 @@ func (s *Snapshot) GetEntryExactWithFixedScratch(key, keyScratch, leafScratch []
 	if s == nil {
 		return node.LeafEntry{}, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.GetEntryWithFixedScratch(key, keyScratch, leafScratch, readLeaf)
 }
 
@@ -506,19 +520,21 @@ func (s *Snapshot) GetEntryExactWithPinnedCOWLeafCached(key, keyScratch, leafScr
 		if s == nil {
 			return node.LeafEntry{}, ErrClosed
 		}
-		if err := s.beginRead(); err != nil {
+		readStripe, err := s.beginRead()
+		if err != nil {
 			return node.LeafEntry{}, err
 		}
-		defer s.endRead()
+		defer s.endRead(readStripe)
 		return s.tree.GetEntryWithFixedScratchLeafCache(key, keyScratch, leafScratch, cache, nil)
 	}
 	if s == nil {
 		return node.LeafEntry{}, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.GetEntryWithFixedScratchLeafProofCached(key, keyScratch, leafScratch, cache, func(ptr page.LeafLogPtr, dst []byte) ([]byte, tree.LeafLogPageReadState, error) {
 		record, err := s.inspectPinnedCOWLeafRecord(ptr, limits)
 		if err != nil {
@@ -538,10 +554,11 @@ func (s *Snapshot) WithPinnedCOWPointRead(
 	if s == nil {
 		return ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if readLeaf == nil {
 		return fn(func(key, keyScratch, leafScratch []byte, cache *tree.FixedScratchLeafCache) (node.LeafEntry, error) {
 			return s.tree.GetEntryWithFixedScratchLeafCache(key, keyScratch, leafScratch, cache, nil)
@@ -566,10 +583,11 @@ func (s *Snapshot) OwnedUserRootEmpty() (bool, error) {
 	if s == nil {
 		return false, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.OwnedUserRootEmpty()
 }
 
@@ -579,9 +597,10 @@ func (s *Snapshot) SeekGEEntryWithFixedScratch(start, end, keyScratch, leafScrat
 	if s == nil {
 		return node.LeafEntry{}, false, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.SeekGEWithFixedScratch(start, end, keyScratch, leafScratch, scratch, readLeaf)
 }

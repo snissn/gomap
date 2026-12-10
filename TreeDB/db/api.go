@@ -897,10 +897,11 @@ func (s *Snapshot) ReverseIterate(start, end []byte, fn func(key, value []byte) 
 }
 
 func (s *Snapshot) iterate(start, end []byte, reverse bool, fn func(key, value []byte) error) (err error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	s.endRead()
+	s.endRead(readStripe)
 	if fn == nil {
 		return errors.New("treedb: snapshot iterate nil callback")
 	}

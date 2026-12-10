@@ -56,8 +56,10 @@ func TestOriginalDATAOnlySnapshotLateManagerFailureRetainedByDB(t *testing.T) {
 				t.Fatal("fixture has no original physical value-log file")
 			}
 			registry := d.valueLogIdentityPins
+			var readStripe int
 			if activeRead {
-				if err = s.beginRead(); err != nil {
+				readStripe, err = s.beginRead()
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -82,7 +84,7 @@ func TestOriginalDATAOnlySnapshotLateManagerFailureRetainedByDB(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				s.endRead()
+				s.endRead(readStripe)
 				s.iteratorMu.Lock()
 				err = s.cleanupErr
 				s.iteratorMu.Unlock()

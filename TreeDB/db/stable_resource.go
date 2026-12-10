@@ -302,10 +302,11 @@ func (snapshot *Snapshot) NewStableValueLogPhysicalResourceToken(
 	if snapshot == nil || constructor == nil {
 		return nil, fmt.Errorf("%w: stable value-log snapshot unavailable", rootpublication.ErrUnresolvedResource)
 	}
-	if err := snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer snapshot.endRead()
+	defer snapshot.endRead(readStripe)
 	if !snapshot.stableIndexCapture || snapshot.vlogManager == nil {
 		return nil, fmt.Errorf("%w: stable value-log manager unavailable", rootpublication.ErrUnresolvedResource)
 	}
@@ -320,10 +321,11 @@ func (snapshot *Snapshot) StableValueLogRecordLength(ptr page.ValuePtr) (uint32,
 	if snapshot == nil {
 		return 0, fmt.Errorf("%w: stable value-log snapshot unavailable", rootpublication.ErrUnresolvedResource)
 	}
-	if err := snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		return 0, err
 	}
-	defer snapshot.endRead()
+	defer snapshot.endRead(readStripe)
 	if !snapshot.stableIndexCapture || snapshot.state == nil || snapshot.state.ValueLogSet == nil {
 		return 0, fmt.Errorf("%w: stable value-log generation unavailable", rootpublication.ErrUnresolvedResource)
 	}
@@ -354,10 +356,11 @@ func (snapshot *Snapshot) newStablePagerResourceToken(spec rootpublication.Stabl
 	if snapshot == nil || constructor == nil {
 		return nil, fmt.Errorf("%w: stable index snapshot unavailable", rootpublication.ErrUnresolvedResource)
 	}
-	if err := snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer snapshot.endRead()
+	defer snapshot.endRead(readStripe)
 	if !snapshot.stableIndexCapture || snapshot.idx == nil || snapshot.idx.pager == nil || snapshot.db == nil {
 		return nil, fmt.Errorf("%w: stable index generation unavailable", rootpublication.ErrUnresolvedResource)
 	}
@@ -392,7 +395,6 @@ func (snapshot *Snapshot) newStablePagerResourceToken(spec rootpublication.Stabl
 		return nil, rootpublication.ErrNamespacePersistenceUnsupported
 	}
 	var namespace *rootpublication.StableNamespaceToken
-	var err error
 	if spec.MetadataOwner == nil || (snapshot.idx.primary != nil && spec.MetadataOwner == snapshot.idx.primary.MetadataOwner()) {
 		namespace, err = snapshot.idx.stablePagerNamespaceToken(snapshot.db.dir, name, p)
 	} else {
@@ -499,10 +501,11 @@ func (snapshot *Snapshot) CaptureStableIndexFileResource() (*rootpublication.Sta
 	if snapshot == nil {
 		return nil, fmt.Errorf("%w: stable index generation unavailable", rootpublication.ErrUnresolvedResource)
 	}
-	if err := snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer snapshot.endRead()
+	defer snapshot.endRead(readStripe)
 	return snapshot.NewStableIndexResourceToken(rootpublication.StableResourceSpec{
 		Kind:          rootpublication.ResourceIndex,
 		LogicalLane:   "db/index",
@@ -517,10 +520,11 @@ func (snapshot *Snapshot) captureOwnedStableIndexFileResource() (*rootpublicatio
 	if snapshot == nil {
 		return nil, fmt.Errorf("%w: stable index generation unavailable", rootpublication.ErrUnresolvedResource)
 	}
-	if err := snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer snapshot.endRead()
+	defer snapshot.endRead(readStripe)
 	metadata := snapshot.db.valueLogIdentityPins.MetadataOwner()
 	if snapshot.idx != nil && snapshot.idx.primary != nil {
 		metadata = snapshot.idx.primary.MetadataOwner()
@@ -654,10 +658,11 @@ func (snapshot *Snapshot) captureStablePrimaryIndexResource() (*rootpublication.
 	if snapshot == nil {
 		return nil, ErrClosed
 	}
-	if err := snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer snapshot.endRead()
+	defer snapshot.endRead(readStripe)
 	if snapshot.idx == nil || snapshot.idx.primary == nil {
 		return nil, rootpublication.ErrResourceOwnership
 	}

@@ -43,10 +43,11 @@ func (s *Snapshot) treeAtRoot(rootID uint64) (*tree.Tree, error) {
 }
 
 func (s *Snapshot) ReaderAtRoot(rootID uint64) (SnapshotRootReader, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return SnapshotRootReader{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if err != nil {
 		return SnapshotRootReader{}, err
@@ -54,37 +55,37 @@ func (s *Snapshot) ReaderAtRoot(rootID uint64) (SnapshotRootReader, error) {
 	return SnapshotRootReader{owner: s, tree: *tr, ok: true}, nil
 }
 
-func (r *SnapshotRootReader) beginRead() error {
+func (r *SnapshotRootReader) beginRead() (int, error) {
 	if r == nil || !r.ok || r.owner == nil {
-		return ErrClosed
+		return 0, ErrClosed
 	}
-	if err := r.owner.beginRead(); err != nil {
-		return err
-	}
-	return nil
+	return r.owner.beginRead()
 }
 
 func (r *SnapshotRootReader) GetAppend(key, dst []byte) ([]byte, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return dst, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.tree.GetAppend(key, dst)
 }
 
 func (r *SnapshotRootReader) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.tree.GetManyView(keys, fn)
 }
 
 func (s *Snapshot) GetEntryAtRoot(rootID uint64, key []byte) (node.LeafEntry, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if err != nil {
 		return node.LeafEntry{}, err
@@ -93,10 +94,11 @@ func (s *Snapshot) GetEntryAtRoot(rootID uint64, key []byte) (node.LeafEntry, er
 }
 
 func (s *Snapshot) GetAtRoot(rootID uint64, key []byte) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if err != nil {
 		return nil, err
@@ -105,10 +107,11 @@ func (s *Snapshot) GetAtRoot(rootID uint64, key []byte) ([]byte, error) {
 }
 
 func (s *Snapshot) GetAppendAtRoot(rootID uint64, key, dst []byte) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return dst, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if err != nil {
 		return dst, err
@@ -117,10 +120,11 @@ func (s *Snapshot) GetAppendAtRoot(rootID uint64, key, dst []byte) ([]byte, erro
 }
 
 func (s *Snapshot) GetManyViewAtRoot(rootID uint64, keys [][]byte, fn GetManyViewFunc) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if err != nil {
 		return err
@@ -129,10 +133,11 @@ func (s *Snapshot) GetManyViewAtRoot(rootID uint64, keys [][]byte, fn GetManyVie
 }
 
 func (s *Snapshot) GetUnsafeAtRoot(rootID uint64, key []byte) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if err != nil {
 		return nil, err
@@ -176,10 +181,11 @@ func (s *Snapshot) ReverseIteratorAtRootWithOptions(rootID uint64, start, end []
 }
 
 func (s *Snapshot) HasManyAtRoot(rootID uint64, keys [][]byte) ([]bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	out := make([]bool, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -195,10 +201,11 @@ func (s *Snapshot) HasManyAtRoot(rootID uint64, keys [][]byte) ([]bool, error) {
 }
 
 func (s *Snapshot) HasAnySortedAtRoot(rootID uint64, keys [][]byte) (bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if len(keys) == 0 {
 		return false, nil
 	}
@@ -217,10 +224,11 @@ func (s *Snapshot) HasAnySortedAtRoot(rootID uint64, keys [][]byte) (bool, error
 }
 
 func (s *Snapshot) HasPrefixesAtRoot(rootID uint64, prefixes [][]byte) ([]bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	out := make([]bool, len(prefixes))
 	if len(prefixes) == 0 {
 		return out, nil
@@ -243,10 +251,11 @@ func (s *Snapshot) HasPrefixesAtRoot(rootID uint64, prefixes [][]byte) ([]bool, 
 // maxPartitions contiguous, non-empty key ranges by inspecting internal routing
 // pages only.
 func (s *Snapshot) PartitionRootKeyRanges(rootID uint64, start, end []byte, maxPartitions int) ([]tree.KeyRange, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	tr, err := s.treeAtRoot(rootID)
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return nil, nil

@@ -29,7 +29,8 @@ func TestPrimaryMetadataCaptureFinalizesAfterLastRead(t *testing.T) {
 	if err = s.AdoptPrimaryMetadataEnrollment(e); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err = s.Close(); err != nil {
@@ -41,7 +42,7 @@ func TestPrimaryMetadataCaptureFinalizesAfterLastRead(t *testing.T) {
 	if err = d.Set([]byte("key"), []byte("new")); err != nil {
 		t.Fatal(err)
 	}
-	s.endRead()
+	s.endRead(readStripe)
 	if budget.Stats().ExternalBytes != 0 {
 		t.Fatal("last read did not settle exact queue/governor")
 	}
@@ -115,7 +116,8 @@ func TestPrimarySnapshotPhysicalOwnerSurvivesDBCloseAndLastRead(t *testing.T) {
 			if err = s.AdoptPrimaryMetadataEnrollment(e); err != nil {
 				t.Fatal(err)
 			}
-			if err = s.beginRead(); err != nil {
+			readStripe, err := s.beginRead()
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err = d.Close(); err != nil {
@@ -130,7 +132,7 @@ func TestPrimarySnapshotPhysicalOwnerSurvivesDBCloseAndLastRead(t *testing.T) {
 			if a.MetadataOwner().PhysicalClosed() {
 				t.Fatal("snapshot close stole active read physical owner")
 			}
-			s.endRead()
+			s.endRead(readStripe)
 			if !a.MetadataOwner().PhysicalClosed() || owner.refs != 0 || s.primaryOwner != nil || s.primaryRoot != nil || budget.Stats().ExternalBytes != 0 {
 				t.Fatal("last read did not finish physical owner and governor")
 			}

@@ -2160,7 +2160,7 @@ func (db *DB) acquireDurableCandidateStableIndexSnapshotV1(idx *indexGen, closeT
 	snapshot.db = db
 	snapshot.idx = idx
 	snapshot.closed.Store(false)
-	snapshot.readState.Store(0)
+	snapshot.resetReadStripes()
 	db.durableCandidateIndexCaptures.Add(1)
 	snapshot.stableIndexCapture = true
 	snapshot.stableIndexCaptureCounter = &db.durableCandidateIndexCaptures

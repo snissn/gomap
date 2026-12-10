@@ -41,7 +41,8 @@ func TestSnapshotCleanupCompletionSharesOriginalFinalReader(t *testing.T) {
 	if err = s.AdoptSnapshotCleanupCompletion(&snapshotCleanupReceipt{}); !errors.Is(err, rootpublication.ErrResourceOwnership) {
 		t.Fatal("duplicate consumer accepted")
 	}
-	if err = s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err = s.Close(); err != nil {
@@ -53,7 +54,7 @@ func TestSnapshotCleanupCompletionSharesOriginalFinalReader(t *testing.T) {
 	if calls != 0 {
 		t.Fatal("Close request reported actual completion")
 	}
-	s.endRead()
+	s.endRead(readStripe)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.calls != 1 || r.err != nil || !r.scrubbed {

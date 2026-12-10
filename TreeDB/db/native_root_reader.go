@@ -13,10 +13,11 @@ import (
 // serializes use with its enclosing read scope, and keeps this reader at a
 // stable address until the iterator is closed. It adds no snapshot/root owner.
 func (r *SnapshotRootReader) OwnedPointerProjectionIterator(start, end []byte, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)) (iterator.UnsafeIterator, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	it := r.tree.OwnedPointerProjectionIterator(start, end, readLeaf)
 	if err := it.Error(); err != nil {
 		_ = it.Close()
@@ -30,10 +31,11 @@ func (r *SnapshotRootReader) OwnedPointerProjectionIterator(start, end []byte, r
 // admits its header and raw-size callback before this call; the callback admits
 // each missing layout before allocation. Successful users Close then Reset.
 func (r *SnapshotRootReader) OwnedPointerProjectionIteratorWithWorkspace(start, end []byte, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error), storage *tree.OwnedPointerProjectionWorkspace, admitStorage func(uint64) error) (iterator.UnsafeIterator, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	it, err := r.tree.OwnedPointerProjectionIteratorWithWorkspace(start, end, readLeaf, storage, admitStorage)
 	if err != nil {
 		return nil, err
@@ -52,10 +54,11 @@ func (r *SnapshotRootReader) OwnedPointerProjectionIteratorWithWorkspace(start, 
 // entry uses finish. The root must belong to that captured snapshot's closure;
 // this method does not discover or validate a current catalog root.
 func (s *Snapshot) NativeReaderAtRoot(rootID uint64) (SnapshotRootReader, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return SnapshotRootReader{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if rootID == 0 {
 		return SnapshotRootReader{}, tree.ErrKeyNotFound
 	}
@@ -73,10 +76,11 @@ func (s *Snapshot) NativeReaderAtRoot(rootID uint64) (SnapshotRootReader, error)
 // captured snapshot and caller-admitted fixed scratch. Those owners must remain
 // live until the entry is consumed; scratch cannot be reused concurrently.
 func (r *SnapshotRootReader) GetEntryExactWithFixedScratch(key, keyScratch, leafScratch []byte, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)) (node.LeafEntry, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.tree.GetEntryWithFixedScratch(key, keyScratch, leafScratch, readLeaf)
 }
 
@@ -90,10 +94,11 @@ func (r *SnapshotRootReader) GetEntryExactWithPinnedCOWLeafCached(
 	limits valuelog.COWReadLimits,
 	readLeaf func(page.LeafLogPtr, []byte, PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error),
 ) (node.LeafEntry, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	if readLeaf == nil {
 		return r.tree.GetEntryWithFixedScratchLeafCache(key, keyScratch, leafScratch, cache, nil)
 	}
@@ -125,10 +130,11 @@ func (s *Snapshot) GetEntryExactAtRootWithPinnedCOWLeafView(
 	readLeaf func(page.LeafLogPtr, []byte, PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error),
 	consume func(node.LeafEntry) error,
 ) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if rootID == 0 {
 		return tree.ErrKeyNotFound
 	}
@@ -154,10 +160,11 @@ func (r *SnapshotRootReader) GetEntryExactWithPinnedCOWLeafView(
 	readLeaf func(page.LeafLogPtr, []byte, PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error),
 	consume func(node.LeafEntry) error,
 ) error {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.owner.getEntryExactWithPinnedCOWLeafViewLocked(&r.tree, key, keyScratch, leafScratch, nil, limits, checkShape, readLeaf, consume)
 }
 
@@ -219,10 +226,11 @@ func (r *SnapshotRootReader) WithPinnedCOWPointRead(
 	readLeaf func(page.LeafLogPtr, []byte, PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error),
 	fn func(read func(key, keyScratch, leafScratch []byte, cache *tree.FixedScratchLeafCache) (node.LeafEntry, error)) error,
 ) error {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	if fn == nil {
 		return nil
 	}
@@ -253,10 +261,11 @@ func (r *SnapshotRootReader) WithPinnedCOWPointReadView(
 	readLeaf func(page.LeafLogPtr, []byte, PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error),
 	fn func(read func(key, keyScratch, leafScratch []byte, consume func(node.LeafEntry) error) error) error,
 ) error {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	if fn == nil {
 		return nil
 	}
@@ -310,28 +319,31 @@ func (r *SnapshotRootReader) WithPinnedCOWPointReadView(
 // SeekGEEntryWithFixedScratch includes physical tombstones, leaving suppression
 // to the captured native merge. Returned bytes borrow the snapshot and scratch.
 func (r *SnapshotRootReader) SeekGEEntryWithFixedScratch(start, end, keyScratch, leafScratch []byte, scratch *tree.OwnedSuccessorScratch, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)) (node.LeafEntry, bool, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, false, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.tree.SeekGEWithFixedScratch(start, end, keyScratch, leafScratch, scratch, readLeaf)
 }
 
 // OwnedRootEmpty checks only this captured root, without constructing an iterator.
 func (r *SnapshotRootReader) OwnedRootEmpty() (bool, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return false, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.tree.OwnedUserRootEmpty()
 }
 
 // SeekLTEntryWithFixedScratch is the DATA predecessor counterpart of SeekGE.
 // Results borrow this exact snapshot and the same exclusively admitted scratch.
 func (r *SnapshotRootReader) SeekLTEntryWithFixedScratch(start, end, keyScratch, leafScratch []byte, scratch *tree.OwnedSuccessorScratch, readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)) (node.LeafEntry, bool, error) {
-	if err := r.beginRead(); err != nil {
+	readStripe, err := r.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, false, err
 	}
-	defer r.owner.endRead()
+	defer r.owner.endRead(readStripe)
 	return r.tree.SeekLTWithFixedScratch(start, end, keyScratch, leafScratch, scratch, readLeaf)
 }

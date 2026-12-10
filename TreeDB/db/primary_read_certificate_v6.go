@@ -13,10 +13,11 @@ func (s *Snapshot) PrimaryReadRootCertificateV6() (*primaryarena.ReadRootCertifi
 	if s == nil {
 		return nil, ErrClosed
 	}
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	root := s.primaryRoot
 	if root == nil || !root.arena.CapsuleFormatV6() {
 		return nil, nil
