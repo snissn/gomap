@@ -27188,6 +27188,17 @@ func (db *DB) Checkpoint() error {
 	return db.checkpointContext(context.Background(), false)
 }
 
+func (db *DB) clearValueLogGroupedFrameCache() {
+	if db == nil {
+		return
+	}
+	db.valueLogReaderMu.RLock()
+	if reader := db.valueLogReader; reader != nil {
+		reader.ClearGroupedFrameCache()
+	}
+	db.valueLogReaderMu.RUnlock()
+}
+
 // CheckpointDeferringCommandWALCleanup runs the same durable checkpoint boundary
 // as Checkpoint, but skips the premature pre-fallback command-WAL cleanup pass
 // when the public owner is about to run fallback convergence and authoritative
@@ -27201,8 +27212,8 @@ func (db *DB) CheckpointDeferringCommandWALCleanup() error {
 	}
 	if db.cow != nil {
 		err := db.checkpointCOWContextDeferringCommandWALCleanup(context.Background())
-		if err == nil && db.valueLogReader != nil {
-			db.valueLogReader.ClearGroupedFrameCache()
+		if err == nil {
+			db.clearValueLogGroupedFrameCache()
 		}
 		return err
 	}
@@ -27369,8 +27380,8 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr err
 		return err
 	}
 	defer func() {
-		if retErr == nil && db.valueLogReader != nil {
-			db.valueLogReader.ClearGroupedFrameCache()
+		if retErr == nil {
+			db.clearValueLogGroupedFrameCache()
 		}
 	}()
 	if db.cow != nil {
