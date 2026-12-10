@@ -1516,3 +1516,88 @@ func TestSQLDDLVectorMetricQuantizationAndExplainIntrospection(t *testing.T) {
 		t.Fatalf("EXPLAIN idx_l2_csv notes=%q", notes)
 	}
 }
+
+func TestSQLHybridAndColumnScalarOwnerColumnarScan(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	cases := []struct {
+		name   string
+		table  string
+		ddl    string
+		engine collections.CollectionEngine
+	}{
+		{
+			name:  "hybrid",
+			table: "hits_hybrid_colpart",
+			ddl: `CREATE TABLE hits_hybrid_colpart (
+				AdvEngineID SMALLINT NOT NULL,
+				ResolutionWidth SMALLINT NOT NULL,
+				UserID BIGINT NOT NULL,
+				URL TEXT NOT NULL,
+				Extra TEXT NOT NULL
+			) ENGINE = hybrid WITH (columns = 'AdvEngineID,ResolutionWidth,UserID')`,
+			engine: collections.EngineHybrid,
+		},
+		{
+			name:  "column",
+			table: "hits_column_colpart",
+			ddl: `CREATE TABLE hits_column_colpart (
+				AdvEngineID SMALLINT NOT NULL,
+				ResolutionWidth SMALLINT NOT NULL,
+				UserID BIGINT NOT NULL
+			) ENGINE = column`,
+			engine: collections.EngineColumn,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.Exec(tc.ddl); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			col, err := mgr.OpenCollection(tc.table)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", tc.table, err)
+			}
+			layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+			if err != nil {
+				t.Fatalf("ResolveTypedStorageLayout: %v", err)
+			}
+			if !layout.Enabled || len(layout.Fields) != 3 {
+				t.Fatalf("unexpected layout: enabled=%v fields=%d", layout.Enabled, len(layout.Fields))
+			}
+			for _, f := range layout.Fields {
+				if f.Owner != collections.TypedStorageOwnerColumnPart {
+					t.Fatalf("field %q owner=%q, want %q", f.Name, f.Owner, collections.TypedStorageOwnerColumnPart)
+				}
+			}
+			if tc.engine == collections.EngineHybrid {
+				if _, err := db.Exec(`INSERT INTO ` + tc.table + ` (AdvEngineID, ResolutionWidth, UserID, URL, Extra) VALUES (1, 1920, 42, 'https://a', 'x'), (0, 1280, 99, 'https://b', 'y')`); err != nil {
+					t.Fatalf("INSERT: %v", err)
+				}
+			} else {
+				if _, err := db.Exec(`INSERT INTO ` + tc.table + ` (AdvEngineID, ResolutionWidth, UserID) VALUES (1, 1920, 42), (0, 1280, 99)`); err != nil {
+					t.Fatalf("INSERT: %v", err)
+				}
+			}
+			var eng, route, idxs, preds, notes string
+			if err := db.QueryRow(`EXPLAIN SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM `+tc.table+` WHERE AdvEngineID <> 0`).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+				t.Fatalf("EXPLAIN: %v", err)
+			}
+			if eng != string(tc.engine) || route != string(query.RouteColumnarScan) {
+				t.Fatalf("EXPLAIN got engine=%q route=%q (notes=%q), want %q / %q", eng, route, notes, tc.engine, query.RouteColumnarScan)
+			}
+			var sumAdv, cnt int64
+			var avgRes float64
+			if err := db.QueryRow(`SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM `+tc.table+` WHERE AdvEngineID <> 0`).Scan(&sumAdv, &cnt, &avgRes); err != nil {
+				t.Fatalf("SELECT: %v", err)
+			}
+			if sumAdv != 1 || cnt != 1 || avgRes != 1920 {
+				t.Fatalf("SELECT got (%d, %d, %v), want (1, 1, 1920)", sumAdv, cnt, avgRes)
+			}
+		})
+	}
+}

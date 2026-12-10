@@ -35,6 +35,8 @@ type runConfig struct {
 	Queries       string
 	Tries         int
 	Explain       bool
+	Progress      bool
+	QueryTimeout  time.Duration
 	OutPath       string
 }
 
@@ -90,6 +92,8 @@ func main() {
 	flag.StringVar(&cfg.Queries, "queries", "all", "Comma-separated query indices (0-42) or 'all'")
 	flag.IntVar(&cfg.Tries, "tries", 3, "Number of timed executions per query")
 	flag.BoolVar(&cfg.Explain, "explain", false, "Capture EXPLAIN output for each query")
+	flag.BoolVar(&cfg.Progress, "progress", false, "Print live open and per-query progress to stdout")
+	flag.DurationVar(&cfg.QueryTimeout, "query-timeout", 0, "Optional per-query execution timeout (e.g. 30s)")
 	flag.StringVar(&cfg.OutPath, "out", "", "Optional path to write JSON benchmark report")
 	flag.Parse()
 
@@ -247,9 +251,13 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 	if err := os.MkdirAll(cfg.DBDir, 0o755); err != nil {
 		return rep, fmt.Errorf("mkdir db-dir: %w", err)
 	}
+	tOpen := time.Now()
 	_, mgr, sqlDB, cleanup, err := openClickBenchBackend(cfg)
 	if err != nil {
 		return rep, err
+	}
+	if cfg.Progress {
+		fmt.Printf("OPEN_ELAPSED: %.3fs\n", time.Since(tOpen).Seconds())
 	}
 	defer func() { _ = cleanup() }()
 
@@ -310,12 +318,7 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		rep.RowsSkipped = res.RowsSkipped
 		rep.FilesProcessed = res.FilesProcessed
 		rep.LoadSeconds = time.Since(t0).Seconds()
-		if eng == "column" || eng == "column_shredded" || eng == "hybrid" {
-			prep, prepErr := col.PrepareQueryReadyColumnGeneration(ctx, collections.QueryReadyColumnPreparationOptions{})
-			if prepErr == nil && prep != nil {
-				_ = prep.Close()
-			}
-		}
+
 	} else {
 		col, err := mgr.OpenCollection("hits")
 		if err != nil {
@@ -384,7 +387,15 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		var rowCount int
 		for attempt := 0; attempt < tries; attempt++ {
 			t0 := time.Now()
-			n, err := execCountRows(ctx, sqlDB, qSQL)
+			qctx := ctx
+			var cancel context.CancelFunc
+			if cfg.QueryTimeout > 0 {
+				qctx, cancel = context.WithTimeout(ctx, cfg.QueryTimeout)
+			}
+			n, err := execCountRows(qctx, sqlDB, qSQL)
+			if cancel != nil {
+				cancel()
+			}
 			elapsed := time.Since(t0).Seconds()
 			if err != nil {
 				qErr = err
@@ -409,6 +420,16 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			rep.QueriesPassed++
 		}
 		rep.Queries = append(rep.Queries, qr)
+		if cfg.Progress {
+			expSummary := ""
+			if len(qr.Explain) > 0 {
+				expSummary = strings.Join(qr.Explain, " ; ")
+				if len(expSummary) > 160 {
+					expSummary = expSummary[:160] + "..."
+				}
+			}
+			fmt.Printf("[%s] status=%s best=%.3fs rows=%d err=%q explain=%s\n", qr.Name, qr.Status, qr.BestSec, qr.ResultRows, qr.Error, expSummary)
+		}
 	}
 
 	return rep, nil
