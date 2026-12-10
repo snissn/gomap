@@ -1032,6 +1032,10 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var workerBuf *commitlog.CleanupReadBuffer
+			if s.closedStreamBuffer != nil {
+				workerBuf = new(commitlog.CleanupReadBuffer)
+			}
 			for {
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(cmdSegments) {
@@ -1040,10 +1044,11 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 				seg := cmdSegments[idx]
 				active := seg.seq == activeByLane[seg.lane]
 				local := commandWALCleanupScan{
-					maxSegmentBytes: s.maxSegmentBytes,
-					options:         s.options,
-					capturedJournal: s.capturedJournal,
-					cipher:          s.cipher,
+					maxSegmentBytes:    s.maxSegmentBytes,
+					options:            s.options,
+					capturedJournal:    s.capturedJournal,
+					closedStreamBuffer: workerBuf,
+					cipher:             s.cipher,
 				}
 				if s.options.seenLSNs != nil {
 					local.options.seenLSNs = make(map[uint64]struct{})
