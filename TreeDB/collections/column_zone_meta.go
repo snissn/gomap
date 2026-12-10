@@ -198,6 +198,9 @@ func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) (int, error
 		defer closeView()
 	}
 	if err != nil {
+		if errors.Is(err, errColumnPhysicalNoActiveManifest) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	if !view.ColumnStoreEnabled {
