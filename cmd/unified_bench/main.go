@@ -42,7 +42,7 @@ import (
 
 var (
 	numKeys                   = flag.Int("keys", 100000, "Number of keys")
-	keyShapeArg               = flag.String("key-shape", "be8", "Key generation shape for non-dataset 8-byte workloads (be8|be8_prefix4)")
+	keyShapeArg               = flag.String("key-shape", defaultBenchKeyShapeName, "Key generation shape for non-dataset workloads (varlen_mixed|varlen_wide|hex32|be8|be8_prefix4)")
 	valSize                   = flag.Int("valsize", 128, "Value size in bytes")
 	valPattern                = flag.String("val-pattern", "zero", "Value pattern for write tests (zero|repeat|repeat_tail64|ultra_compressible_repeat|highly_compressible_notail|half_repeat_half_random|medium_compressible_sparse|celestia_height_prefix_fill|random)")
 	valPoolSize               = flag.Int("val-pool-size", 0, "Number of distinct values to cycle through for -val-pattern (0=auto)")
@@ -397,21 +397,142 @@ type batchDeleteRangeReport struct {
 	Refill               bool    `json:"refill"`
 }
 
+const (
+	defaultBenchKeyShapeName = "varlen_mixed"
+	maxBenchKeyBytes         = 192
+	lowerHexDigits           = "0123456789abcdef"
+	hex32FixedPrefix         = "0000000000000001"
+)
+
+var (
+	varlenMixedNamespaces = [8]string{
+		"kv/a",
+		"acct/prod",
+		"orders/2026/us",
+		"telemetry/metrics/v2",
+		"users/profiles/active",
+		"events/audit/stream/v1",
+		"sessions/auth",
+		"idx/secondary/tenant",
+	}
+	varlenMixedTails = [8]string{
+		"",
+		"/v1",
+		"/meta",
+		"/payload/raw",
+		"/idx/pk/01",
+		"/attr/extended/v2",
+		"/blob",
+		"/record/summary/json",
+	}
+	varlenWideNamespaces = [8]string{
+		"tenant/prod/kv-core/shard-001",
+		"org/enterprise-001/accounts/billing/ledger/v3",
+		"commerce/orders/2026/us-west-2/fulfillment/primary/items",
+		"observability/telemetry/metrics/cluster-prod-04/node-metrics/v2",
+		"identity/users/profiles/region-eu-central-1/active/directory/records",
+		"platform/events/audit/stream/v1/compliance/partition-0007/immutable-log",
+		"security/sessions/auth/oauth2/refresh-tokens/edge-gateway/prod-ap-south-1",
+		"catalog/idx/secondary/tenant-isolation/composite/partitioned/documents/v4",
+	}
+	varlenWideTails = [8]string{
+		"",
+		"/rev/00001/meta",
+		"/envelope/headers/content-type/application-json",
+		"/payload/raw/chunk-0000/checksum-sha256",
+		"/idx/pk/01/composite/secondary-lookup/ref-00042",
+		"/attr/extended/v2/schema-normalized/field-group-alpha/snapshot",
+		"/blob/segment/0000/inline-preview",
+		"/record/summary/json/v2/denormalized/projection/warehouse-sync-ready",
+	}
+)
+
 type benchKeyShape uint8
 
 const (
-	benchKeyShapeBE8 benchKeyShape = iota
+	benchKeyShapeVarlenMixed benchKeyShape = iota
+	benchKeyShapeVarlenWide
+	benchKeyShapeHex32
+	benchKeyShapeBE8
 	benchKeyShapeBE8Prefix4
 )
 
 func parseBenchKeyShape(s string) (benchKeyShape, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "be8":
+	case "", defaultBenchKeyShapeName:
+		return benchKeyShapeVarlenMixed, nil
+	case "varlen_wide":
+		return benchKeyShapeVarlenWide, nil
+	case "hex32":
+		return benchKeyShapeHex32, nil
+	case "be8":
 		return benchKeyShapeBE8, nil
 	case "be8_prefix4":
 		return benchKeyShapeBE8Prefix4, nil
 	default:
-		return 0, fmt.Errorf("unsupported -key-shape=%q (expected be8|be8_prefix4)", s)
+		return 0, fmt.Errorf("unsupported -key-shape=%q (expected varlen_mixed|varlen_wide|hex32|be8|be8_prefix4)", s)
+	}
+}
+
+func appendHex13(dst []byte, v uint64) []byte {
+	return append(dst,
+		lowerHexDigits[(v>>48)&0xf],
+		lowerHexDigits[(v>>44)&0xf],
+		lowerHexDigits[(v>>40)&0xf],
+		lowerHexDigits[(v>>36)&0xf],
+		lowerHexDigits[(v>>32)&0xf],
+		lowerHexDigits[(v>>28)&0xf],
+		lowerHexDigits[(v>>24)&0xf],
+		lowerHexDigits[(v>>20)&0xf],
+		lowerHexDigits[(v>>16)&0xf],
+		lowerHexDigits[(v>>12)&0xf],
+		lowerHexDigits[(v>>8)&0xf],
+		lowerHexDigits[(v>>4)&0xf],
+		lowerHexDigits[v&0xf],
+	)
+}
+
+func appendHex3(dst []byte, v uint64) []byte {
+	return append(dst,
+		lowerHexDigits[(v>>8)&0xf],
+		lowerHexDigits[(v>>4)&0xf],
+		lowerHexDigits[v&0xf],
+	)
+}
+
+func appendHex16(dst []byte, v uint64) []byte {
+	return append(dst,
+		lowerHexDigits[(v>>60)&0xf],
+		lowerHexDigits[(v>>56)&0xf],
+		lowerHexDigits[(v>>52)&0xf],
+		lowerHexDigits[(v>>48)&0xf],
+		lowerHexDigits[(v>>44)&0xf],
+		lowerHexDigits[(v>>40)&0xf],
+		lowerHexDigits[(v>>36)&0xf],
+		lowerHexDigits[(v>>32)&0xf],
+		lowerHexDigits[(v>>28)&0xf],
+		lowerHexDigits[(v>>24)&0xf],
+		lowerHexDigits[(v>>20)&0xf],
+		lowerHexDigits[(v>>16)&0xf],
+		lowerHexDigits[(v>>12)&0xf],
+		lowerHexDigits[(v>>8)&0xf],
+		lowerHexDigits[(v>>4)&0xf],
+		lowerHexDigits[v&0xf],
+	)
+}
+
+func (s benchKeyShape) maxEncodedLen() int {
+	switch s {
+	case benchKeyShapeVarlenMixed:
+		return 64
+	case benchKeyShapeVarlenWide:
+		return 160
+	case benchKeyShapeHex32:
+		return 32
+	case benchKeyShapeBE8, benchKeyShapeBE8Prefix4:
+		return 8
+	default:
+		return maxBenchKeyBytes
 	}
 }
 
@@ -426,17 +547,50 @@ func resolveReadWorkers(workers int) int {
 	return workers
 }
 
-func (s benchKeyShape) encode(dst []byte, key uint64) {
+func (s benchKeyShape) appendEncode(dst []byte, key uint64) []byte {
 	switch s {
+	case benchKeyShapeVarlenMixed:
+		bucket := key >> 12
+		dst = appendHex13(dst, bucket)
+		dst = append(dst, '/')
+		dst = append(dst, varlenMixedNamespaces[bucket&7]...)
+		dst = append(dst, '/')
+		dst = appendHex3(dst, key&0xfff)
+		return append(dst, varlenMixedTails[key&7]...)
+	case benchKeyShapeVarlenWide:
+		bucket := key >> 12
+		dst = appendHex13(dst, bucket)
+		dst = append(dst, '/')
+		dst = append(dst, varlenWideNamespaces[bucket&7]...)
+		dst = append(dst, '/')
+		dst = appendHex3(dst, key&0xfff)
+		return append(dst, varlenWideTails[key&7]...)
+	case benchKeyShapeHex32:
+		dst = append(dst, hex32FixedPrefix...)
+		return appendHex16(dst, key)
 	case benchKeyShapeBE8:
-		binary.BigEndian.PutUint64(dst, key)
+		return binary.BigEndian.AppendUint64(dst, key)
 	case benchKeyShapeBE8Prefix4:
 		// A fixed 4-byte high prefix plus a variable low u32 key space.
-		dst[0], dst[1], dst[2], dst[3] = 0, 0, 0, 1
-		binary.BigEndian.PutUint32(dst[4:], uint32(key))
+		dst = append(dst, 0, 0, 0, 1)
+		return binary.BigEndian.AppendUint32(dst, uint32(key))
 	default:
-		binary.BigEndian.PutUint64(dst, key)
+		return benchKeyShapeVarlenMixed.appendEncode(dst, key)
 	}
+}
+
+type packedBenchKeys struct {
+	data []byte
+	ends []int
+}
+
+func (p packedBenchKeys) at(idx int) []byte {
+	start := 0
+	if idx > 0 {
+		start = p.ends[idx-1]
+	}
+	end := p.ends[idx]
+	return p.data[start:end:end]
 }
 
 func (s benchKeyShape) validate(maxKey uint64) error {
@@ -2479,7 +2633,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	defer installAllocsProfileRate(cfg)()
 	keyShapeName := strings.ToLower(strings.TrimSpace(cfg.KeyShape))
 	if keyShapeName == "" {
-		keyShapeName = "be8"
+		keyShapeName = defaultBenchKeyShapeName
 	}
 	keyShape, keyShapeErr := parseBenchKeyShape(keyShapeName)
 	if keyShapeErr != nil {
@@ -2640,8 +2794,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	prefixScanBase := 0
 	expectedFullScanCount := -1
 	checkPrefixCounts := false
-	encodeKey := func(dst []byte, key uint64) {
-		keyShape.encode(dst, key)
+	encodeKey := func(dst []byte, key uint64) []byte {
+		return keyShape.appendEncode(dst, key)
 	}
 	runBatchWrite := func(db kvstore.DB, steady bool) (float64, error) {
 		batcher, ok := db.(kvstore.Batcher)
@@ -2661,13 +2815,17 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		// Keep the precomputed-key optimization bounded so very large runs do
 		// not retain a huge contiguous key buffer for the whole benchmark.
 		const maxPrecomputedKeyBytes = 128 << 20 // 128 MiB
-		precomputeKeys := total > 0 && total <= maxPrecomputedKeyBytes/8
-		var keyBytes []byte
+		maxKeyBytes := keyShape.maxEncodedLen()
+		precomputeKeys := total > 0 && total <= maxPrecomputedKeyBytes/(maxKeyBytes+8)
+		var keyPack packedBenchKeys
 		if precomputeKeys {
-			keyBytes = make([]byte, total*8)
+			data := make([]byte, 0, total*maxKeyBytes)
+			ends := make([]int, total)
 			for j := 0; j < total; j++ {
-				encodeKey(keyBytes[j*8:(j+1)*8], uint64(j+cfg.Keys))
+				data = encodeKey(data, uint64(j+cfg.Keys))
+				ends[j] = len(data)
 			}
+			keyPack = packedBenchKeys{data: data, ends: ends}
 		}
 		type batcherWithSize interface {
 			NewBatchWithSize(size int) (kvstore.Batch, error)
@@ -2757,12 +2915,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				warmupBase = math.MaxUint64
 			}
 			warmupKeys = clampWarmupKeyCount(keyShape, warmupBase, warmupKeys)
-			var warmupKeyBytes []byte
+			var warmupKeyPack packedBenchKeys
 			if precomputeKeys && warmupKeys > 0 {
-				warmupKeyBytes = make([]byte, warmupKeys*8)
+				data := make([]byte, 0, warmupKeys*maxKeyBytes)
+				ends := make([]int, warmupKeys)
 				for j := 0; j < warmupKeys; j++ {
-					encodeKey(warmupKeyBytes[j*8:(j+1)*8], uint64(j)+warmupBase)
+					data = encodeKey(data, uint64(j)+warmupBase)
+					ends[j] = len(data)
 				}
+				warmupKeyPack = packedBenchKeys{data: data, ends: ends}
 			}
 			for i := 0; i < warmupKeys; i += cfg.BatchSize {
 				if batch == nil {
@@ -2788,7 +2949,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if setView != nil {
 					if precomputeKeys {
 						for j := i; j < end; j++ {
-							keyView := warmupKeyBytes[j*8 : (j+1)*8]
+							keyView := warmupKeyPack.at(j)
 							value := values[valPos%len(values)]
 							valPos++
 							if err := setView(keyView, value); err != nil {
@@ -2797,12 +2958,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 					} else {
 						// SetView is zero-copy: keep keys in a stable owned slab until commit.
-						need := (end - i) * 8
-						keysView := make([]byte, need)
+						keysView := make([]byte, 0, (end-i)*maxKeyBytes)
 						for j := i; j < end; j++ {
-							off := (j - i) * 8
-							keyView := keysView[off : off+8]
-							encodeKey(keyView, uint64(j)+warmupBase)
+							startOff := len(keysView)
+							keysView = encodeKey(keysView, uint64(j)+warmupBase)
+							keyView := keysView[startOff:len(keysView):len(keysView)]
 							value := values[valPos%len(values)]
 							valPos++
 							if err := setView(keyView, value); err != nil {
@@ -2811,14 +2971,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 					}
 				} else {
+					var key [maxBenchKeyBytes]byte
 					for j := i; j < end; j++ {
 						var keyView []byte
 						if precomputeKeys {
-							keyView = warmupKeyBytes[j*8 : (j+1)*8]
+							keyView = warmupKeyPack.at(j)
 						} else {
-							var key [8]byte
-							encodeKey(key[:], uint64(j)+warmupBase)
-							keyView = key[:]
+							keyView = encodeKey(key[:0], uint64(j)+warmupBase)
 						}
 						value := values[valPos%len(values)]
 						valPos++
@@ -2875,7 +3034,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if steady && pc == nil && cfg.BatchWriteSteadyCheckpointBytes > 0 {
 			pc = &periodicCheckpoint{everyBytes: cfg.BatchWriteSteadyCheckpointBytes}
 		}
-		perOpBytes := int64(8 + cfg.ValueSize)
 		for i := 0; i < total; i += cfg.BatchSize {
 			if i&8191 == 0 {
 				if err := guard.Checkpoint(); err != nil {
@@ -2902,12 +3060,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if end > total {
 				end = total
 			}
+			var batchKeyBytes int64
 			if setView != nil {
 				if precomputeKeys {
 					// batch_write uses immutable values from a prebuilt pool and
 					// precomputed immutable keys.
 					for j := i; j < end; j++ {
-						keyView := keyBytes[j*8 : (j+1)*8]
+						keyView := keyPack.at(j)
+						batchKeyBytes += int64(len(keyView))
 						value := values[valPos%len(values)]
 						valPos++
 						if err := setView(keyView, value); err != nil {
@@ -2917,12 +3077,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				} else {
 					// Keep the zero-copy SetView path for large key counts by using
 					// one owned key slab per batch (stable beyond Commit()).
-					need := (end - i) * 8
-					keysView := make([]byte, need)
+					keysView := make([]byte, 0, (end-i)*maxKeyBytes)
 					for j := i; j < end; j++ {
-						off := (j - i) * 8
-						keyView := keysView[off : off+8]
-						encodeKey(keyView, uint64(j+cfg.Keys))
+						startOff := len(keysView)
+						keysView = encodeKey(keysView, uint64(j+cfg.Keys))
+						keyView := keysView[startOff:len(keysView):len(keysView)]
+						batchKeyBytes += int64(len(keyView))
 						value := values[valPos%len(values)]
 						valPos++
 						if err := setView(keyView, value); err != nil {
@@ -2931,15 +3091,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 				}
 			} else {
+				var key [maxBenchKeyBytes]byte
 				for j := i; j < end; j++ {
 					var keyView []byte
 					if precomputeKeys {
-						keyView = keyBytes[j*8 : (j+1)*8]
+						keyView = keyPack.at(j)
 					} else {
-						var key [8]byte
-						encodeKey(key[:], uint64(j+cfg.Keys))
-						keyView = key[:]
+						keyView = encodeKey(key[:0], uint64(j+cfg.Keys))
 					}
+					batchKeyBytes += int64(len(keyView))
 					value := values[valPos%len(values)]
 					valPos++
 					if err := batch.Set(keyView, value); err != nil {
@@ -2956,7 +3116,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 				batch = nil
 			}
-			if err := pc.Add(db, end-i, int64(end-i)*perOpBytes); err != nil {
+			if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
 				return 0, fmt.Errorf("%s checkpoint: %w", testLabel, err)
 			}
 		}
@@ -3003,7 +3163,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if len(values) == 0 {
 			return errors.New("batch_delete_range: empty value pool")
 		}
-		var k [8]byte
+		var k [maxBenchKeyBytes]byte
 		valPos := 0
 		for i := 0; i < cfg.Keys; i += cfg.BatchSize {
 			if i&8191 == 0 {
@@ -3020,10 +3180,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				end = cfg.Keys
 			}
 			for j := i; j < end; j++ {
-				encodeKey(k[:], uint64(j))
+				key := encodeKey(k[:0], uint64(j))
 				value := values[valPos%len(values)]
 				valPos++
-				if err := batch.Set(k[:], value); err != nil {
+				if err := batch.Set(key, value); err != nil {
 					_ = batch.Close()
 					return fmt.Errorf("load set: %w", err)
 				}
@@ -3048,10 +3208,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if !ok {
 			return fmt.Errorf("validation requires RangeScanner")
 		}
-		var startBuf, endBuf [8]byte
-		encodeKey(startBuf[:], 0)
-		encodeKey(endBuf[:], uint64(cfg.Keys))
-		iter, err := rs.Iterator(startBuf[:], endBuf[:])
+		var startBuf, endBuf [maxBenchKeyBytes]byte
+		startKey := encodeKey(startBuf[:0], 0)
+		endKey := encodeKey(endBuf[:0], uint64(cfg.Keys))
+		iter, err := rs.Iterator(startKey, endKey)
 		if err != nil {
 			return fmt.Errorf("validation iterator: %w", err)
 		}
@@ -3145,7 +3305,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		mode := batchDeleteRangeMode(db)
 		pc := newPeriodicCheckpoint(cfg)
-		var startBuf, endBuf [8]byte
+		var startBuf, endBuf [maxBenchKeyBytes]byte
 		start := time.Now()
 		deletedRanges := 0
 		for r := 0; r < rangeCount; {
@@ -3171,9 +3331,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if endIdx > cfg.Keys {
 					endIdx = cfg.Keys
 				}
-				encodeKey(startBuf[:], uint64(startIdx))
-				encodeKey(endBuf[:], uint64(endIdx))
-				if err := deleter.DeleteRange(startBuf[:], endBuf[:]); err != nil {
+				startKey := encodeKey(startBuf[:0], uint64(startIdx))
+				endKey := encodeKey(endBuf[:0], uint64(endIdx))
+				if err := deleter.DeleteRange(startKey, endKey); err != nil {
 					_ = batch.Close()
 					return 0, fmt.Errorf("batch_delete_range: delete range [%d,%d): %w", startIdx, endIdx, err)
 				}
@@ -3306,20 +3466,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8 + cfg.ValueSize)
-			var k [8]byte
+			var k [maxBenchKeyBytes]byte
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				encodeKey(k[:], uint64(i))
+				key := encodeKey(k[:0], uint64(i))
 				value := values[i%len(values)]
-				if err := db.Set(k[:], value); err != nil {
+				if err := db.Set(key, value); err != nil {
 					return 0, fmt.Errorf("sequential_write: %w", err)
 				}
-				if err := pc.Add(db, 1, perOpBytes); err != nil {
+				if err := pc.Add(db, 1, int64(len(key)+cfg.ValueSize)); err != nil {
 					return 0, fmt.Errorf("sequential_write checkpoint: %w", err)
 				}
 			}
@@ -3332,20 +3491,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8 + cfg.ValueSize)
-			var k [8]byte
+			var k [maxBenchKeyBytes]byte
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				encodeKey(k[:], uint64(rng.Intn(cfg.Keys*10))) // Use a larger range for randomness
+				key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys*10))) // Use a larger range for randomness
 				value := values[i%len(values)]
-				if err := db.Set(k[:], value); err != nil {
+				if err := db.Set(key, value); err != nil {
 					return 0, fmt.Errorf("random_write: %w", err)
 				}
-				if err := pc.Add(db, 1, perOpBytes); err != nil {
+				if err := pc.Add(db, 1, int64(len(key)+cfg.ValueSize)); err != nil {
 					return 0, fmt.Errorf("random_write checkpoint: %w", err)
 				}
 			}
@@ -3358,19 +3516,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				val := make([]byte, cfg.ValueSize)
 				rng := rand.New(rand.NewSource(cfg.SeedUsed))
 				pc := newPeriodicCheckpoint(cfg)
-				perOpBytes := int64(8 + len(val))
-				var k [8]byte
+				var k [maxBenchKeyBytes]byte
 				for i := 0; i < cfg.Keys; i++ {
 					if i&8191 == 0 {
 						if err := guard.Checkpoint(); err != nil {
 							return 0, err
 						}
 					}
-					encodeKey(k[:], uint64(rng.Intn(cfg.Keys*10)))
-					if err := db.Set(k[:], val); err != nil {
+					key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys*10)))
+					if err := db.Set(key, val); err != nil {
 						return 0, fmt.Errorf("random_write_parallel: %w", err)
 					}
-					if err := pc.Add(db, 1, perOpBytes); err != nil {
+					if err := pc.Add(db, 1, int64(len(key)+len(val))); err != nil {
 						return 0, fmt.Errorf("random_write_parallel checkpoint: %w", err)
 					}
 				}
@@ -3387,7 +3544,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			start := time.Now()
 			val := make([]byte, cfg.ValueSize)
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8 + len(val))
 			var pcMu sync.Mutex
 
 			var stop atomic.Bool
@@ -3403,7 +3559,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				wg.Add(1)
 				go func(n int, rng *rand.Rand) {
 					defer wg.Done()
-					var k [8]byte
+					var k [maxBenchKeyBytes]byte
 					for i := 0; i < n; i++ {
 						if stop.Load() {
 							return
@@ -3419,8 +3575,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 								return
 							}
 						}
-						encodeKey(k[:], uint64(rng.Intn(total*10)))
-						if err := db.Set(k[:], val); err != nil {
+						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+						if err := db.Set(key, val); err != nil {
 							if stop.CompareAndSwap(false, true) {
 								select {
 								case errCh <- fmt.Errorf("random_write_parallel: %w", err):
@@ -3431,7 +3587,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 						if pc != nil {
 							pcMu.Lock()
-							err := pc.Add(db, 1, perOpBytes)
+							err := pc.Add(db, 1, int64(len(key)+len(val)))
 							pcMu.Unlock()
 							if err != nil {
 								if stop.CompareAndSwap(false, true) {
@@ -3517,21 +3673,21 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 
-			const keySize = 8
-			allKeys := make([]byte, total*keySize)
+			allKeysData := make([]byte, 0, total*keyShape.maxEncodedLen())
+			allKeysEnds := make([]int, total)
 			for i := 0; i < total; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				offset := i * keySize
-				encodeKey(allKeys[offset:offset+keySize], uint64(rng.Intn(total*10))) // Spread out to cause random I/O
+				allKeysData = encodeKey(allKeysData, uint64(rng.Intn(total*10))) // Spread out to cause random I/O
+				allKeysEnds[i] = len(allKeysData)
 			}
+			allKeys := packedBenchKeys{data: allKeysData, ends: allKeysEnds}
 			// Reset timer to exclude setup
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8 + cfg.ValueSize)
 			valPos := 0
 
 			for i := 0; i < total; i += batchSize {
@@ -3549,9 +3705,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if end > total {
 					end = total
 				}
+				var batchKeyBytes int64
 				for j := i; j < end; j++ {
-					offset := j * keySize
-					key := allKeys[offset : offset+keySize]
+					key := allKeys.at(j)
+					batchKeyBytes += int64(len(key))
 					value := values[valPos%len(values)]
 					valPos++
 					if err := batch.Set(key, value); err != nil {
@@ -3566,7 +3723,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := batch.Close(); err != nil {
 					return 0, fmt.Errorf("batch_random: close: %w", err)
 				}
-				if err := pc.Add(db, end-i, int64(end-i)*perOpBytes); err != nil {
+				if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
 					return 0, fmt.Errorf("batch_random checkpoint: %w", err)
 				}
 			}
@@ -3580,21 +3737,21 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 
-			const keySize = 8
-			allKeys := make([]byte, total*keySize)
+			allKeysData := make([]byte, 0, total*keyShape.maxEncodedLen())
+			allKeysEnds := make([]int, total)
 			for i := 0; i < total; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				offset := i * keySize
-				encodeKey(allKeys[offset:offset+keySize], uint64(rng.Intn(total)))
+				allKeysData = encodeKey(allKeysData, uint64(rng.Intn(total)))
+				allKeysEnds[i] = len(allKeysData)
 			}
+			allKeys := packedBenchKeys{data: allKeysData, ends: allKeysEnds}
 			// Reset timer to exclude setup
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -3611,9 +3768,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if end > total {
 					end = total
 				}
+				var batchKeyBytes int64
 				for j := i; j < end; j++ {
-					offset := j * keySize
-					key := allKeys[offset : offset+keySize]
+					key := allKeys.at(j)
+					batchKeyBytes += int64(len(key))
 					if err := batch.Delete(key); err != nil {
 						_ = batch.Close()
 						return 0, fmt.Errorf("batch_delete: delete: %w", err)
@@ -3626,7 +3784,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := batch.Close(); err != nil {
 					return 0, fmt.Errorf("batch_delete: close: %w", err)
 				}
-				if err := pc.Add(db, end-i, int64(end-i)*perOpBytes); err != nil {
+				if err := pc.Add(db, end-i, batchKeyBytes); err != nil {
 					return 0, fmt.Errorf("batch_delete checkpoint: %w", err)
 				}
 			}
@@ -3646,10 +3804,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8 + cfg.ValueSize)
 			total := cfg.Keys
 			batchSize := 100 // Pathological: small enough to hurt if not buffered, sequential to trigger streaming
-			var k [8]byte
+			var k [maxBenchKeyBytes]byte
 			valPos := 0
 
 			for i := 0; i < total; i += batchSize {
@@ -3667,11 +3824,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if end > total {
 					end = total
 				}
+				var batchKeyBytes int64
 				for j := i; j < end; j++ {
-					encodeKey(k[:], uint64(j)) // Sequential
+					key := encodeKey(k[:0], uint64(j)) // Sequential
+					batchKeyBytes += int64(len(key))
 					value := values[valPos%len(values)]
 					valPos++
-					if err := batch.Set(k[:], value); err != nil {
+					if err := batch.Set(key, value); err != nil {
 						_ = batch.Close()
 						return 0, fmt.Errorf("batch_small_seq: set: %w", err)
 					}
@@ -3683,7 +3842,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := batch.Close(); err != nil {
 					return 0, fmt.Errorf("batch_small_seq: close: %w", err)
 				}
-				if err := pc.Add(db, end-i, int64(end-i)*perOpBytes); err != nil {
+				if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
 					return 0, fmt.Errorf("batch_small_seq checkpoint: %w", err)
 				}
 			}
@@ -3696,7 +3855,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				return 0, fmt.Errorf("update_fork_choice values: %w", err)
 			}
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8 + cfg.ValueSize)
 			total := cfg.Keys
 			batchSize := cfg.BatchSize
 			if batchSize <= 0 {
@@ -3708,7 +3866,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					total = maxSyncOps
 				}
 			}
-			var k [8]byte
+			var k [maxBenchKeyBytes]byte
 			valPos := 0
 
 			for i := 0; i < total; i += batchSize {
@@ -3723,16 +3881,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					end = total
 				}
 
+				var batchKeyBytes int64
 				if batcher, ok := db.(kvstore.Batcher); ok {
 					batch, err := batcher.NewBatch()
 					if err != nil {
 						return 0, fmt.Errorf("update_fork_choice: new batch: %w", err)
 					}
 					for j := i; j < end; j++ {
-						encodeKey(k[:], uint64(rng.Intn(total*10)))
+						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+						batchKeyBytes += int64(len(key))
 						value := values[valPos%len(values)]
 						valPos++
-						if err := batch.Set(k[:], value); err != nil {
+						if err := batch.Set(key, value); err != nil {
 							_ = batch.Close()
 							return 0, fmt.Errorf("update_fork_choice: set: %w", err)
 						}
@@ -3746,25 +3906,27 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 				} else if syncer, ok := db.(kvstore.Syncer); ok {
 					for j := i; j < end; j++ {
-						encodeKey(k[:], uint64(rng.Intn(total*10)))
+						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+						batchKeyBytes += int64(len(key))
 						value := values[valPos%len(values)]
 						valPos++
-						if err := syncer.SetSync(k[:], value); err != nil {
+						if err := syncer.SetSync(key, value); err != nil {
 							return 0, fmt.Errorf("update_fork_choice: set sync: %w", err)
 						}
 					}
 				} else {
 					for j := i; j < end; j++ {
-						encodeKey(k[:], uint64(rng.Intn(total*10)))
+						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+						batchKeyBytes += int64(len(key))
 						value := values[valPos%len(values)]
 						valPos++
-						if err := db.Set(k[:], value); err != nil {
+						if err := db.Set(key, value); err != nil {
 							return 0, fmt.Errorf("update_fork_choice: set: %w", err)
 						}
 					}
 				}
 
-				if err := pc.Add(db, end-i, int64(end-i)*perOpBytes); err != nil {
+				if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
 					return 0, fmt.Errorf("update_fork_choice checkpoint: %w", err)
 				}
 			}
@@ -3875,17 +4037,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		"random_delete": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			perOpBytes := int64(8)
-			var k [8]byte
+			var k [maxBenchKeyBytes]byte
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				encodeKey(k[:], uint64(rng.Intn(cfg.Keys)))
-				_ = db.Delete(k[:])
-				if err := pc.Add(db, 1, perOpBytes); err != nil {
+				key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys)))
+				_ = db.Delete(key)
+				if err := pc.Add(db, 1, int64(len(key))); err != nil {
 					return 0, fmt.Errorf("random_delete checkpoint: %w", err)
 				}
 			}
@@ -3893,7 +4054,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		},
 		"random_read": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			start := time.Now()
-			var k [8]byte
+			var k [maxBenchKeyBytes]byte
 			appendGetter, hasAppendGetter := db.(interface {
 				GetAppend(key, dst []byte) ([]byte, error)
 			})
@@ -3904,10 +4065,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return 0, err
 					}
 				}
-				encodeKey(k[:], uint64(rng.Intn(cfg.Keys)))
+				key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys)))
 				if hasAppendGetter {
 					var err error
-					buf, err = appendGetter.GetAppend(k[:], buf[:0])
+					buf, err = appendGetter.GetAppend(key, buf[:0])
 					if cfg.ReadRequireHit {
 						if err != nil {
 							return 0, fmt.Errorf("random_read: miss: %w", err)
@@ -3917,7 +4078,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 					}
 				} else {
-					val, err := db.Get(k[:])
+					val, err := db.Get(key)
 					if cfg.ReadRequireHit {
 						if err != nil {
 							return 0, fmt.Errorf("random_read: miss: %w", err)
@@ -3982,7 +4143,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if closeSnapshot != nil {
 					defer func() { _ = closeSnapshot() }()
 				}
-				var k [8]byte
+				var k [maxBenchKeyBytes]byte
 				buf := make([]byte, 0, cfg.ValueSize)
 				for i := 0; i < cfg.Keys; i++ {
 					if stop != nil && stop.Load() {
@@ -3993,10 +4154,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							return err
 						}
 					}
-					encodeKey(k[:], uint64(workerRng.Intn(cfg.Keys)))
+					key := encodeKey(k[:0], uint64(workerRng.Intn(cfg.Keys)))
 					if workerAppendGetter != nil {
 						var err error
-						buf, err = workerAppendGetter.GetAppend(k[:], buf[:0])
+						buf, err = workerAppendGetter.GetAppend(key, buf[:0])
 						if cfg.ReadRequireHit {
 							if err != nil {
 								return err
@@ -4006,7 +4167,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							}
 						}
 					} else {
-						val, err := getter.Get(k[:])
+						val, err := getter.Get(key)
 						if cfg.ReadRequireHit {
 							if err != nil {
 								return err
@@ -4102,7 +4263,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var snapshotCloseNanos atomic.Uint64
 
 			runWorker := func(workerRng *rand.Rand, stop *atomic.Bool) error {
-				var k [8]byte
+				var k [maxBenchKeyBytes]byte
 				buf := make([]byte, 0, cfg.ValueSize)
 				for i := 0; i < cfg.Keys; i++ {
 					if stop != nil && stop.Load() {
@@ -4113,7 +4274,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							return err
 						}
 					}
-					encodeKey(k[:], uint64(workerRng.Intn(cfg.Keys)))
+					key := encodeKey(k[:0], uint64(workerRng.Intn(cfg.Keys)))
 
 					acquireStarted := time.Now()
 					snap, err := snapshotter.AcquireReadSnapshot()
@@ -4122,7 +4283,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 					snapshotAcquireCalls.Add(1)
 					snapshotAcquireNanos.Add(uint64(time.Since(acquireStarted)))
-					nextBuf, getErr := snap.GetAppend(k[:], buf[:0])
+					nextBuf, getErr := snap.GetAppend(key, buf[:0])
 					closeStarted := time.Now()
 					closeErr := snap.Close()
 					snapshotCloseCalls.Add(1)
@@ -4205,10 +4366,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				batchSize = 1
 			}
 			keys := make([][]byte, batchSize)
-			keyBuf := make([]byte, batchSize*8)
-			for i := 0; i < batchSize; i++ {
-				keys[i] = keyBuf[i*8 : (i+1)*8]
-			}
+			keyBuf := make([]byte, 0, batchSize*keyShape.maxEncodedLen())
 			mgv, hasManyView := db.(kvstore.MultiGetterView)
 			mg, hasMany := db.(kvstore.MultiGetter)
 			nextGuard := 0
@@ -4223,8 +4381,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if remaining := cfg.Keys - i; remaining < n {
 					n = remaining
 				}
+				keyBuf = keyBuf[:0]
 				for j := 0; j < n; j++ {
-					encodeKey(keys[j], uint64(rng.Intn(cfg.Keys)))
+					startOff := len(keyBuf)
+					keyBuf = encodeKey(keyBuf, uint64(rng.Intn(cfg.Keys)))
+					keys[j] = keyBuf[startOff:len(keyBuf):len(keyBuf)]
 				}
 				if hasManyView {
 					var seen atomic.Int64
@@ -4414,13 +4575,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					endIdx = maxKey
 				}
 
-				var startKeyBuf [8]byte
-				encodeKey(startKeyBuf[:], uint64(startIdx))
-				startKey := startKeyBuf[:]
+				var startKeyBuf [maxBenchKeyBytes]byte
+				startKey := encodeKey(startKeyBuf[:0], uint64(startIdx))
 
-				var endKeyBuf [8]byte
-				encodeKey(endKeyBuf[:], uint64(endIdx))
-				endKey := endKeyBuf[:]
+				var endKeyBuf [maxBenchKeyBytes]byte
+				endKey := encodeKey(endKeyBuf[:0], uint64(endIdx))
 
 				buildStart := time.Now()
 				iter, err := rs.Iterator(startKey, endKey)
@@ -4510,13 +4669,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					endIdx = maxKey
 				}
 
-				var startKeyBuf [8]byte
-				encodeKey(startKeyBuf[:], uint64(startIdx))
-				startKey := startKeyBuf[:]
+				var startKeyBuf [maxBenchKeyBytes]byte
+				startKey := encodeKey(startKeyBuf[:0], uint64(startIdx))
 
-				var endKeyBuf [8]byte
-				encodeKey(endKeyBuf[:], uint64(endIdx))
-				endKey := endKeyBuf[:]
+				var endKeyBuf [maxBenchKeyBytes]byte
+				endKey := encodeKey(endKeyBuf[:0], uint64(endIdx))
 
 				iter, err := rs.Iterator(startKey, endKey)
 				if err != nil {
@@ -4657,12 +4814,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if err != nil {
 			return BenchRun{}, fmt.Errorf("preload values: %w", err)
 		}
-		var k [8]byte
+		var k [maxBenchKeyBytes]byte
 		for _, inst := range instances {
 			for i := 0; i < cfg.Keys; i++ {
-				encodeKey(k[:], uint64(i))
+				key := encodeKey(k[:0], uint64(i))
 				value := values[i%len(values)]
-				if err := inst.Wrapper.Set(k[:], value); err != nil {
+				if err := inst.Wrapper.Set(key, value); err != nil {
 					return BenchRun{}, fmt.Errorf("preload/%s: %w", inst.Wrapper.Name(), err)
 				}
 			}

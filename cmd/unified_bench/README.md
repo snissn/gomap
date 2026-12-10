@@ -338,6 +338,12 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
     `docs/TREEDB_DOWNSTREAM_VALIDATION.md`.
 - `-test` (`all` or CSV): see list above
 - `-keys` number of keys (default 100000)
+- `-key-shape` deterministic, strictly lexicographically order-preserving key generation shape for non-dataset workloads (default `varlen_mixed`):
+  - `varlen_mixed` (**default**): semi-realistic hierarchical varying-length keys (~22–60 bytes) of the form `<13-hex bucket>/<namespace>/<3-hex low12><tail>` with shared prefixes across 4096-key buckets and varying-length tails across consecutive keys
+  - `varlen_wide`: longer varying-length hierarchical keys (~47–160 bytes) with the same order-preserving bucket/namespace/tail structure to stress longer key comparisons and B+Tree fanout
+  - `hex32`: fixed 32-byte ASCII lowercase hex keys (16-char fixed prefix + 16-char big-endian hex key)
+  - `be8`: legacy fixed 8-byte big-endian `uint64` keys (explicit opt-in)
+  - `be8_prefix4`: legacy fixed 8-byte keys with 4-byte prefix (`0,0,0,1`) + big-endian `uint32` (explicit opt-in)
 - `-keycounts` comma-separated key counts to sweep over (overrides `-keys`)
 - `-keyscale` generate keycounts by scale: `log10` or `doubling` (uses `-keys-min` / `-keys-max`)
 - `-valsize` value size in bytes (default 128)
