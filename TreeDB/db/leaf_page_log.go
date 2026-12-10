@@ -888,7 +888,13 @@ func (l *leafPageLogWithRecordLengthHints) LeafPageLogLane(workerIndex int) (Lea
 	if !ok || lane == nil {
 		return nil, false
 	}
-	return wrapLeafPageLogWithRecordLengthHints(l.db, lane), true
+	wrapped := wrapLeafPageLogWithRecordLengthHints(l.db, lane)
+	if l.skipReadCache {
+		if hintLog, ok := wrapped.(*leafPageLogWithRecordLengthHints); ok {
+			return hintLog.withoutReadCache(), true
+		}
+	}
+	return wrapped, true
 }
 
 func (l *leafPageLogWithRecordLengthHints) LeafPageLogLaneAny(workerIndex int) (any, bool) {
