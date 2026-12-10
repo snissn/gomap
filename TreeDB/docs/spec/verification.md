@@ -1743,6 +1743,16 @@ Coverage:
 - `TreeDB/db/compact_storage_audit_test.go`
   - shared-walk call counts, snapshot-basis revalidation, structural reuse,
     grouped pointer accounting, and legacy planner parity
+- `TreeDB/db/leaf_page_read_cache_evict_7153_test.go`
+  - stale segment eviction without backing-page fragmentation, full backing
+    release on `CompactStorage`, and write-side cache skip for compact
+    leaf-page logs
+- `TreeDB/internal/valuelog/grouped_frame_cache_budget_7153_test.go`
+  - shared grouped-frame cache budget deduplication across layered managers and
+    immediate zombie segment cache eviction blocking re-admission
+- `TreeDB/caching/grouped_frame_cache_share_7153_test.go`
+  - `caching.DB` shared backend grouped-frame cache budget propagation and
+    post-`Checkpoint` cache clearing
 - `TreeDB/compact_storage_test.go`
   - `TestCompactStorageFullPacksLeafGenerationDebtOffline`
   - `TestCompactStorageCachedDeletesZeroByteValueLogFiles`

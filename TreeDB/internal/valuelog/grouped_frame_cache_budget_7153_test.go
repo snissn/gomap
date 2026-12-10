@@ -8,16 +8,16 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-func heapCache7153WriteGroupedSegment(t *testing.T, dir string, lane, seq uint32, frames int) (uint32, string, []page.ValuePtr) {
-	t.Helper()
+func heapCache7153WriteGroupedSegment(tb testing.TB, dir string, lane, seq uint32, frames int) (uint32, string, []page.ValuePtr) {
+	tb.Helper()
 	fileID, err := EncodeFileID(lane, seq)
 	if err != nil {
-		t.Fatalf("EncodeFileID: %v", err)
+		tb.Fatalf("EncodeFileID: %v", err)
 	}
 	path := filepath.Join(dir, "value-l"+string(rune('0'+lane))+"-00000"+string(rune('0'+seq))+".log")
 	w, err := NewWriter(path, fileID)
 	if err != nil {
-		t.Fatalf("NewWriter: %v", err)
+		tb.Fatalf("NewWriter: %v", err)
 	}
 	w.SetBlockCompression(BlockCodecSnappy, true)
 	var ptrs []page.ValuePtr
@@ -33,16 +33,16 @@ func heapCache7153WriteGroupedSegment(t *testing.T, dir string, lane, seq uint32
 		framePtrs, stats, err := w.AppendFrameWithStats(0, nil, recs)
 		if err != nil {
 			_ = w.Close()
-			t.Fatalf("AppendFrameWithStats: %v", err)
+			tb.Fatalf("AppendFrameWithStats: %v", err)
 		}
 		if !stats.Kept {
 			_ = w.Close()
-			t.Fatalf("expected compressed grouped frame to be kept, got stats=%+v", stats)
+			tb.Fatalf("expected compressed grouped frame to be kept, got stats=%+v", stats)
 		}
 		ptrs = append(ptrs, framePtrs[0])
 	}
 	if err := w.Close(); err != nil {
-		t.Fatalf("Writer.Close: %v", err)
+		tb.Fatalf("Writer.Close: %v", err)
 	}
 	return fileID, path, ptrs
 }
@@ -170,7 +170,7 @@ func TestHeapCache7153_MarkZombieDropsGroupedFrameCacheAndBlocksReadmission(t *t
 
 func BenchmarkHeapCache7153_ClearGroupedFrameCache(b *testing.B) {
 	dir := b.TempDir()
-	fileID, path, ptrs := heapCache7153WriteGroupedSegment(&testing.T{}, dir, 0, 1, 8)
+	fileID, path, ptrs := heapCache7153WriteGroupedSegment(b, dir, 0, 1, 8)
 	mgr, err := NewManager(dir)
 	if err != nil {
 		b.Fatalf("NewManager: %v", err)

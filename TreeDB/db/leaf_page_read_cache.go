@@ -1494,10 +1494,10 @@ func (c *leafPageReadCache) evictMatching(match func(fileID uint32) bool) uint64
 				slot.pageChecksumVerified.Store(false)
 				slot.copiedPageChecksumVerified.Store(false)
 				slot.recent.Store(false)
-				if cap(slot.data) >= page.PageSize {
-					slot.data = nil
-					c.backingBytes.Add(^uint64(page.PageSize - 1))
-				}
+				// Keep slot.data backing intact during partial file-ID eviction
+				// so subsequent refills reuse the existing 64-page slab instead
+				// of fragmenting slabs and allocating fresh backing pages. Full
+				// slab release is handled by clearAndReleaseBacking().
 				c.entries.Add(^uint64(0))
 				c.evictions.Add(1)
 				evicted++
@@ -1509,12 +1509,6 @@ func (c *leafPageReadCache) evictMatching(match func(fileID uint32) bool) uint64
 			bucket.resetReadMissCandidateLocked()
 		}
 		bucket.mu.Unlock()
-	}
-	if evicted > 0 && c.entries.Load() == 0 {
-		c.slabMu.Lock()
-		c.slab = nil
-		c.slabPos = 0
-		c.slabMu.Unlock()
 	}
 	return evicted
 }

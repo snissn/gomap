@@ -13689,21 +13689,21 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	readerPendingOwnership := true
+	defer func() {
+		if readerPendingOwnership && reader != nil {
+			_ = reader.Close()
+		}
+	}()
 	if frameCipher != nil {
 		reader.SetCipher(frameCipher)
 	}
 	if err := reader.AddScanDir(leafLogDir); err != nil {
-		_ = reader.Close()
 		return nil, err
 	}
 	reader.SetDisableReadChecksum(opts.DisableReadChecksum)
 	reader.SetCurrentWritableMmapEnabled(opts.ValueLogCurrentWritableMmap)
 	reader.SetMultiCurrentWritableLane(valuelog.ReservedLeafLogLaneID, opts.IndexOuterLeavesInValueLog)
-	if sharer, ok := backend.(interface {
-		ShareValueLogGroupedFrameCacheBudget(*valuelog.Manager)
-	}); ok {
-		sharer.ShareValueLogGroupedFrameCacheBudget(reader)
-	}
 	valueLogReader := reader
 	debugFlushPointers := envBool(envDebugFlushPointers)
 	debugFlushTiming := envBool(envDebugFlushTiming)
@@ -14274,6 +14274,12 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 	indexerPendingOwnership = false
 	cowPendingOwnership = false
 	templateEnginePendingOwnership = false
+	readerPendingOwnership = false
+	if sharer, ok := backend.(interface {
+		ShareValueLogGroupedFrameCacheBudget(*valuelog.Manager)
+	}); ok && db.valueLogReader != nil {
+		sharer.ShareValueLogGroupedFrameCacheBudget(db.valueLogReader)
+	}
 	return db, nil
 }
 
@@ -26994,7 +27000,11 @@ func (db *DB) CheckpointDeferringCommandWALCleanup() error {
 		return errDBClosing
 	}
 	if db.cow != nil {
-		return db.checkpointCOWContextDeferringCommandWALCleanup(context.Background())
+		err := db.checkpointCOWContextDeferringCommandWALCleanup(context.Background())
+		if err == nil && db.valueLogReader != nil {
+			db.valueLogReader.ClearGroupedFrameCache()
+		}
+		return err
 	}
 	return db.checkpointContext(context.Background(), false)
 }
@@ -27148,7 +27158,7 @@ func (db *DB) runPendingCommandWALCleanup() {
 	db.commandWALCleanupCompletions.Add(1)
 }
 
-func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
+func (db *DB) checkpointContext(ctx context.Context, automatic bool) (retErr error) {
 	if db == nil {
 		return nil
 	}
@@ -27158,6 +27168,11 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	defer func() {
+		if retErr == nil && db.valueLogReader != nil {
+			db.valueLogReader.ClearGroupedFrameCache()
+		}
+	}()
 	if db.cow != nil {
 		err := db.checkpointCOWContext(ctx, automatic)
 		if err == nil && db.effectiveWALBytes() <= 0 {
@@ -27682,9 +27697,6 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 	db.maybeKickVlogGenerationMaintenanceAfterCheckpoint(automatic)
 	db.scheduleRetainedValueLogPrune()
 	db.trimRetainedArenasAfterFlush(true)
-	if db.valueLogReader != nil {
-		db.valueLogReader.ClearGroupedFrameCache()
-	}
 	db.persistValueLogRIDWatermark()
 	recordCheckpointStageSince(&db.checkpointStagePostMaintenance, postMaintenanceStart)
 

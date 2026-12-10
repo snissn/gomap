@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/page"
@@ -13,7 +14,7 @@ func heapCache7153MakeLeafPage(seed byte) []byte {
 	return bytes.Repeat([]byte{seed}, page.PageSize)
 }
 
-func TestHeapCache7153_LeafPageReadCacheEvictFileIDsReleasesBacking(t *testing.T) {
+func TestHeapCache7153_LeafPageReadCacheEvictFileIDsReusesBackingWithoutSlabFragmentation(t *testing.T) {
 	cache := newLeafPageReadCache(64)
 	if cache == nil {
 		t.Fatal("newLeafPageReadCache returned nil")
@@ -35,8 +36,8 @@ func TestHeapCache7153_LeafPageReadCacheEvictFileIDsReleasesBacking(t *testing.T
 		t.Fatalf("evictFileIDs(fileA)=%d, want 8", evictedA)
 	}
 	mid := cache.stats()
-	if mid.Entries != 8 || mid.BackingBytes != 8*page.PageSize {
-		t.Fatalf("after evict(fileA): entries=%d backing=%d, want 8/%d", mid.Entries, mid.BackingBytes, 8*page.PageSize)
+	if mid.Entries != 8 || mid.BackingBytes != 16*page.PageSize {
+		t.Fatalf("after evict(fileA): entries=%d backing=%d, want 8/%d (backing retained for reuse)", mid.Entries, mid.BackingBytes, 16*page.PageSize)
 	}
 	if _, ok := cache.get(page.LeafLogPtr{FileID: fileA, Offset: page.PageSize}); ok {
 		t.Fatal("expected evicted fileA entry to miss")
@@ -45,20 +46,50 @@ func TestHeapCache7153_LeafPageReadCacheEvictFileIDsReleasesBacking(t *testing.T
 		t.Fatal("expected retained fileB entry to hit")
 	}
 
-	evictedB := cache.evictFileID(fileB)
-	if evictedB != 8 {
-		t.Fatalf("evictFileID(fileB)=%d, want 8", evictedB)
+	// Regression: 10 partial-eviction/refill rounds on a 1,024-slot (4 MiB)
+	// cache retaining one file while evicting/refilling another must reuse
+	// existing slot backing instead of pinning fresh 64-page slabs per round.
+	const slots = 1024
+	const maxBacking = uint64(slots * page.PageSize)
+	large := newLeafPageReadCache(slots)
+	pageBytes := heapCache7153MakeLeafPage(0x42)
+
+	runtime.GC()
+	runtime.GC()
+	var baseMS runtime.MemStats
+	runtime.ReadMemStats(&baseMS)
+
+	const retainedFile uint32 = 1
+	// Populate half the cache with a retained file so slabs stay live.
+	for i := 0; i < slots/2; i++ {
+		large.store(page.LeafLogPtr{FileID: retainedFile, Offset: uint64((i + 1) * page.PageSize)}, pageBytes)
 	}
-	after := cache.stats()
-	if after.Entries != 0 || after.BackingBytes != 0 {
-		t.Fatalf("after evict(fileB): entries=%d backing=%d, want 0/0", after.Entries, after.BackingBytes)
+	for round := 0; round < 10; round++ {
+		transientFile := uint32(10 + round)
+		for i := 0; i < slots/2; i++ {
+			large.store(page.LeafLogPtr{FileID: transientFile, Offset: uint64((i + 1) * page.PageSize)}, pageBytes)
+		}
+		large.evictFileIDs(map[uint32]struct{}{transientFile: {}})
 	}
-	cache.slabMu.Lock()
-	slabNil := cache.slab == nil
-	cache.slabMu.Unlock()
-	if !slabNil {
-		t.Fatal("expected backing slab to be released when all entries are evicted")
+
+	st := large.stats()
+	if st.BackingBytes > maxBacking {
+		t.Fatalf("partial eviction/refill BackingBytes=%d exceeded cache capacity %d", st.BackingBytes, maxBacking)
 	}
+	runtime.GC()
+	runtime.GC()
+	var afterMS runtime.MemStats
+	runtime.ReadMemStats(&afterMS)
+	var delta uint64
+	if afterMS.HeapAlloc > baseMS.HeapAlloc {
+		delta = afterMS.HeapAlloc - baseMS.HeapAlloc
+	}
+	// 4 MiB cache backing + slot metadata must stay well below 12 MiB (prior
+	// slab-fragmenting implementation retained ~37 MiB across 10 rounds).
+	if delta > 12<<20 {
+		t.Fatalf("10 partial eviction/refill rounds retained %d bytes (> 12 MiB); slab fragmentation detected", delta)
+	}
+	runtime.KeepAlive(large)
 }
 
 func TestHeapCache7153_LeafPageReadCacheClearAndReleaseBacking(t *testing.T) {
