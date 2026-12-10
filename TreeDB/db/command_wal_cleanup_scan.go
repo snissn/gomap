@@ -104,6 +104,7 @@ type preScannedClosedWALEntry struct {
 	file         *os.File
 	info         os.FileInfo
 	identity     rootpublication.StableIdentity
+	fixed        bool
 	logicalSize  int64
 	scannedBytes int64
 	frames       uint64
@@ -119,11 +120,12 @@ type preScannedClosedWALEntry struct {
 // validation of already-closed command-WAL segments started before checkpoint
 // fallback convergence so WAL scanning overlaps with fallback index.db fsyncs.
 // Every pre-scanned segment is strictly revalidated by identity, stat, and
-// inventory under WithCleanupScanSnapshot before any deletion decision uses it.
+// inventory under WithCleanupScanSnapshot(s) before any deletion decision uses it.
 type CommandWALClosedSegmentPreScan struct {
 	done         chan struct{}
 	closeOnce    sync.Once
 	fixed        bool
+	pool         bool
 	seenLSNFloor uint64
 	entries      []preScannedClosedWALEntry
 	usable       bool
@@ -156,9 +158,12 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 		return nil
 	}
 	db.teardownMu.RLock()
-	if db.closing.Load() || db.commandJournal == nil || db.commandJournalPool != nil || db.commandWALPoisonedError() != nil {
+	if db.closing.Load() || db.commandJournal == nil || db.commandWALPoisonedError() != nil {
 		db.teardownMu.RUnlock()
 		return nil
+	}
+	if db.commandJournalPool != nil {
+		return db.startCommandWALClosedSegmentPoolPreScanLocked()
 	}
 	journal := db.commandJournal
 	snapshot, err := journal.CaptureCleanupSnapshot()
@@ -217,6 +222,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 					file:     file,
 					info:     info,
 					identity: identity,
+					fixed:    fixed,
 				})
 			}
 			return nil
@@ -309,6 +315,182 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 	return pre
 }
 
+func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedSegmentPreScan {
+	pool := db.commandJournalPool
+	snapshots, err := pool.CaptureCleanupSnapshots()
+	if err != nil || len(snapshots) == 0 {
+		db.teardownMu.RUnlock()
+		return nil
+	}
+	hasClosedCandidate := false
+	for _, snap := range snapshots {
+		if snap.PendingStableRotation != 0 || snap.PendingSuccessor {
+			db.teardownMu.RUnlock()
+			return nil
+		}
+		if snap.SegmentSeq > 1 {
+			hasClosedCandidate = true
+		}
+	}
+	if !hasClosedCandidate {
+		db.teardownMu.RUnlock()
+		return nil
+	}
+	db.durablePublishMu.Lock()
+	var seenLSNFloor uint64
+	if db.durableRoot.slot <= 1 {
+		seenLSNFloor = db.durableRoot.slotRecord[db.durableRoot.slot].AppliedCommandLSN
+	}
+	db.durablePublishMu.Unlock()
+	walDir := resolveStorageLayout(db.dir).walDir
+	maxSegmentBytes := db.walMaxSegmentBytes
+	pre := &CommandWALClosedSegmentPreScan{
+		done:         make(chan struct{}),
+		pool:         true,
+		seenLSNFloor: seenLSNFloor,
+	}
+	go func() {
+		defer db.teardownMu.RUnlock()
+		defer close(pre.done)
+		var staged []preScannedClosedWALEntry
+		stageErr := pool.WithCleanupScanSnapshots(snapshots, func(current []commitlog.CommandJournalCleanupSnapshot) error {
+			segments, err := listSegments(walDir, true)
+			if err != nil {
+				return err
+			}
+			activeByLane := commandWALActiveSeqByLane(segments)
+			activeIDByLane := make(map[int]rootpublication.StableIdentity, len(current))
+			for _, snap := range current {
+				activeIDByLane[snap.Lane] = snap.ActiveIdentity
+			}
+			var closed []logSegment
+			for _, seg := range segments {
+				if seg.valueLog || !isCommandWALLaneSegment(seg) || seg.seq == activeByLane[seg.lane] {
+					continue
+				}
+				closed = append(closed, seg)
+			}
+			if len(closed) == 0 {
+				return nil
+			}
+			if room, err := commandWALCleanupHasDescriptorHeadroom(walDir); err != nil || !room {
+				return err
+			}
+			wanted := min(len(closed), maxOpenClosedWALCleanupSegments)
+			staged = make([]preScannedClosedWALEntry, 0, wanted)
+			for _, seg := range closed[:wanted] {
+				file, err := os.Open(seg.path)
+				if err != nil {
+					return err
+				}
+				info, statErr := file.Stat()
+				identity, idErr := rootpublication.StableIdentityFromFile(file)
+				fixed, fmtErr := commitlog.HasFixedWALMagic(file)
+				if err := errors.Join(statErr, idErr, fmtErr); err != nil {
+					_ = file.Close()
+					return err
+				}
+				if !info.Mode().IsRegular() {
+					_ = file.Close()
+					return errors.New("pre-scan segment not regular")
+				}
+				if activeID, ok := activeIDByLane[seg.lane]; ok && rootpublication.SamePhysicalIdentity(identity, activeID) {
+					_ = file.Close()
+					return errors.New("pre-scan segment matches active identity")
+				}
+				staged = append(staged, preScannedClosedWALEntry{
+					segment:  seg,
+					file:     file,
+					info:     info,
+					identity: identity,
+					fixed:    fixed,
+				})
+			}
+			return nil
+		})
+		if stageErr != nil || len(staged) == 0 {
+			for i := range staged {
+				if staged[i].file != nil {
+					_ = staged[i].file.Close()
+					staged[i].file = nil
+				}
+			}
+			return
+		}
+		scanOne := func(entry *preScannedClosedWALEntry) {
+			var readBuffer *commitlog.CleanupReadBuffer
+			if !entry.fixed {
+				readBuffer = new(commitlog.CleanupReadBuffer)
+			}
+			r, err := readBuffer.Open(entry.file, commitlog.Options{
+				MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
+				Cipher:         db.frameCipher,
+				LaneID:         uint32(entry.segment.lane),
+				SegmentID:      uint32(entry.segment.seq),
+			})
+			if err != nil {
+				entry.err = err
+				return
+			}
+			defer r.Close()
+			logicalSize, fixed := r.FixedLogicalSize()
+			if !fixed {
+				logicalSize = entry.info.Size()
+			}
+			localSeen := make(map[uint64]struct{})
+			res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
+				seenLSNs:          localSeen,
+				seenLSNAppliedLSN: pre.seenLSNFloor,
+				maxWorkers:        max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged)),
+			})
+			if err != nil {
+				entry.err = err
+				return
+			}
+			entry.logicalSize = logicalSize
+			entry.scannedBytes = res.scannedBytes
+			entry.frames = res.frames
+			entry.minLSN = res.minLSN
+			entry.maxLSN = res.maxLSN
+			entry.typed = res.typed
+			entry.emptyFixed = res.emptyFixed
+			if len(localSeen) > 0 {
+				entry.extraLSNs = make([]uint64, 0, len(localSeen))
+				for lsn := range localSeen {
+					entry.extraLSNs = append(entry.extraLSNs, lsn)
+				}
+			}
+		}
+		if len(staged) == 1 {
+			scanOne(&staged[0])
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(len(staged))
+			for i := range staged {
+				go func(idx int) {
+					defer wg.Done()
+					scanOne(&staged[idx])
+				}(i)
+			}
+			wg.Wait()
+		}
+		for i := range staged {
+			if staged[i].err != nil {
+				for j := range staged {
+					if staged[j].file != nil {
+						_ = staged[j].file.Close()
+						staged[j].file = nil
+					}
+				}
+				return
+			}
+		}
+		pre.entries = staged
+		pre.usable = true
+	}()
+	return pre
+}
+
 func (db *DB) scanCommandWALCleanupProof(proof durableWALCleanupProofV1, scanSealedPrefix bool) ([]commandWALSegmentCleanupDecision, error) {
 	return db.scanCommandWALCleanupProofWithPreScan(proof, scanSealedPrefix, nil)
 }
@@ -316,7 +498,7 @@ func (db *DB) scanCommandWALCleanupProof(proof durableWALCleanupProofV1, scanSea
 func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProofV1, scanSealedPrefix bool, preScan *CommandWALClosedSegmentPreScan) ([]commandWALSegmentCleanupDecision, error) {
 	if preScan != nil && !durabilitycut.Enabled() && db.testCommandWALCleanupHooks == nil {
 		<-preScan.done
-		if preScan.usable && len(preScan.entries) > 0 && proof.cleanupThrough >= preScan.seenLSNFloor && proof.journal.FixedContainer == preScan.fixed {
+		if preScan.usable && len(preScan.entries) > 0 && proof.cleanupThrough >= preScan.seenLSNFloor && ((proof.journalPool != nil) == preScan.pool) && (preScan.pool || proof.journal.FixedContainer == preScan.fixed) {
 			if decisions, ok, err := db.finishCommandWALCleanupPreScan(proof, preScan); ok {
 				return decisions, err
 			}
@@ -622,6 +804,9 @@ func (db *DB) hasClosedNonActiveCommandWALSegment(proof durableWALCleanupProofV1
 }
 
 func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, preScan *CommandWALClosedSegmentPreScan) ([]commandWALSegmentCleanupDecision, bool, error) {
+	if preScan.pool {
+		return db.finishCommandWALCleanupPoolPreScan(proof, preScan)
+	}
 	dir := resolveStorageLayout(db.dir).walDir
 	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, nil, &proof.journal)
 	scan.cipher = db.frameCipher
@@ -692,6 +877,125 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 			var expected *rootpublication.StableIdentity
 			if active {
 				expected = &current.ActiveIdentity
+			}
+			if openErr := scan.scanSegment(seg, active, expected); openErr != nil {
+				scan.hardErr = errors.Join(scan.hardErr, openErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		decisions, finishErr := scan.finish(err)
+		return decisions, true, finishErr
+	}
+	if !usedPreScan {
+		return nil, false, nil
+	}
+	decisions, finishErr := scan.finish(nil)
+	return decisions, true, finishErr
+}
+
+func (db *DB) finishCommandWALCleanupPoolPreScan(proof durableWALCleanupProofV1, preScan *CommandWALClosedSegmentPreScan) ([]commandWALSegmentCleanupDecision, bool, error) {
+	dir := resolveStorageLayout(db.dir).walDir
+	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, nil, &proof.journal)
+	scan.cipher = db.frameCipher
+	usedPreScan := false
+	err := proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(current []commitlog.CommandJournalCleanupSnapshot) error {
+		segments, invErr := listSegments(dir, true)
+		if invErr != nil {
+			return nil
+		}
+		activeByLane := commandWALActiveSeqByLane(segments)
+		activeIDByLane := make(map[int]rootpublication.StableIdentity, len(current))
+		for _, snap := range current {
+			activeIDByLane[snap.Lane] = snap.ActiveIdentity
+		}
+		cmdSegments := make([]logSegment, 0, len(segments))
+		closedByPath := make(map[string]logSegment, len(segments))
+		for _, seg := range segments {
+			if seg.valueLog || !isCommandWALLaneSegment(seg) {
+				continue
+			}
+			cmdSegments = append(cmdSegments, seg)
+			if seg.seq != activeByLane[seg.lane] {
+				closedByPath[seg.path] = seg
+			}
+		}
+		preByPath := make(map[string]*preScannedClosedWALEntry, len(preScan.entries))
+		for i := range preScan.entries {
+			entry := &preScan.entries[i]
+			if entry.file == nil {
+				return nil
+			}
+			if _, ok := closedByPath[entry.segment.path]; !ok {
+				return nil
+			}
+			linked, statErr := os.Lstat(entry.segment.path)
+			if statErr != nil || !linked.Mode().IsRegular() || !os.SameFile(entry.info, linked) ||
+				linked.Size() != entry.info.Size() || !linked.ModTime().Equal(entry.info.ModTime()) {
+				return nil
+			}
+			if activeID, ok := activeIDByLane[entry.segment.lane]; ok && rootpublication.SamePhysicalIdentity(entry.identity, activeID) {
+				return nil
+			}
+			preByPath[entry.segment.path] = entry
+		}
+		usedPreScan = true
+		scan.decisions = make([]commandWALSegmentCleanupDecision, 0, len(cmdSegments))
+		var remaining []logSegment
+		for _, seg := range cmdSegments {
+			entry, ok := preByPath[seg.path]
+			if !ok {
+				remaining = append(remaining, seg)
+				continue
+			}
+			for _, lsn := range entry.extraLSNs {
+				if (scan.options.seenLSNAppliedLSN == 0 || lsn > scan.options.seenLSNAppliedLSN) &&
+					(scan.options.seenLSNMax == 0 || lsn <= scan.options.seenLSNMax) {
+					if _, dup := scan.options.seenLSNs[lsn]; dup {
+						scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
+					} else {
+						scan.options.seenLSNs[lsn] = struct{}{}
+					}
+				}
+			}
+			if !entry.typed && !entry.emptyFixed {
+				continue
+			}
+			decision := commandWALSegmentCleanupDecision{
+				Path: entry.segment.path, Size: entry.info.Size(), LogicalSize: entry.logicalSize,
+				ScannedBytes: entry.scannedBytes, Frames: entry.frames, MinLSN: entry.minLSN, MaxLSN: entry.maxLSN,
+				Active: false, identity: entry.identity, lane: entry.segment.lane, seq: entry.segment.seq, generationKnown: true,
+			}
+			decision.Covered = entry.maxLSN <= scan.options.seenLSNAppliedLSN
+			if decision.Covered {
+				protected := false
+				for j := range proof.journalSnapshots {
+					if decision.protectedByCapture(&proof.journalSnapshots[j]) {
+						protected = true
+						break
+					}
+				}
+				if protected {
+					decision.Active = true
+				} else {
+					decision.file = entry.file
+					entry.file = nil
+				}
+			}
+			scan.decisions = append(scan.decisions, decision)
+		}
+		if len(remaining) > 1 {
+			scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
+		}
+		for _, seg := range remaining {
+			active := seg.seq == activeByLane[seg.lane]
+			var expected *rootpublication.StableIdentity
+			if active {
+				if activeID, ok := activeIDByLane[seg.lane]; ok {
+					idCopy := activeID
+					expected = &idCopy
+				}
 			}
 			if openErr := scan.scanSegment(seg, active, expected); openErr != nil {
 				scan.hardErr = errors.Join(scan.hardErr, openErr)
