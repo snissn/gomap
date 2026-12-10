@@ -367,12 +367,37 @@ func TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitR
 			OrderBy: []query.OrderBySpec{{Field: "amount", Desc: true}},
 			Limit:   10,
 		}
-		// OmitRowID: true omits Row.ID and skips doc-ID decode.
-		omitCP, err := query.Compile(colCol, mgr, plan, query.QueryOptions{
+		// OmitRowID: true with SkipOrderByDocIDTieBreak: false must preserve
+		// identical row values (including doc-ID tie-breaking) while omitting Row.ID.
+		omitPreserveTieCP, err := query.Compile(colCol, mgr, plan, query.QueryOptions{
 			NullSemantics: query.NullSemanticsSQL,
 			OmitRowID:     true,
 			MaxScanDocs:   1 << 40,
 			Workers:       4,
+		})
+		if err != nil {
+			t.Fatalf("compile omitPreserveTie: %v", err)
+		}
+		omitPreserveTieRes, err := omitPreserveTieCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec omitPreserveTie: %v", err)
+		}
+		if len(omitPreserveTieRes.Rows) != 10 {
+			t.Fatalf("omitPreserveTie rows=%d want 10", len(omitPreserveTieRes.Rows))
+		}
+		for i, r := range omitPreserveTieRes.Rows {
+			if len(r.ID) != 0 {
+				t.Fatalf("row %d: expected empty Row.ID with OmitRowID=true, got %q", i, r.ID)
+			}
+		}
+
+		// OmitRowID: true + SkipOrderByDocIDTieBreak: true (SQL path) omits Row.ID and skips doc-ID decode.
+		omitCP, err := query.Compile(colCol, mgr, plan, query.QueryOptions{
+			NullSemantics:            query.NullSemanticsSQL,
+			OmitRowID:                true,
+			SkipOrderByDocIDTieBreak: true,
+			MaxScanDocs:              1 << 40,
+			Workers:                  4,
 		})
 		if err != nil {
 			t.Fatalf("compile omit: %v", err)
@@ -390,7 +415,7 @@ func TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitR
 			}
 		}
 
-		// OmitRowID: false populates Row.ID.
+		// OmitRowID: false populates Row.ID and matches omitPreserveTieRes values exactly.
 		keepCP, err := query.Compile(colCol, mgr, plan, query.QueryOptions{
 			NullSemantics: query.NullSemanticsSQL,
 			OmitRowID:     false,
@@ -411,14 +436,79 @@ func TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitR
 			if len(r.ID) == 0 {
 				t.Fatalf("row %d: expected non-empty Row.ID with OmitRowID=false", i)
 			}
+			if !reflect.DeepEqual(omitPreserveTieRes.Rows[i].Values, r.Values) {
+				t.Fatalf("row %d tie-break mismatch with OmitRowID=true: got=%+v want=%+v",
+					i, omitPreserveTieRes.Rows[i].Values, r.Values)
+			}
+		}
+
+		// Explicit tie-break regression: ID "z" inserted before ID "a" with identical sort key.
+		// OmitRowID=true without SkipOrderByDocIDTieBreak must return the exact same row ("a") as OmitRowID=false.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "tie_cols", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection tie_cols: %v", err)
+		}
+		tieCol, err := mgr.OpenCollection("tie_cols")
+		if err != nil {
+			t.Fatalf("OpenCollection tie_cols: %v", err)
+		}
+		if _, err := tieCol.InsertBatch(
+			[][]byte{[]byte("z"), []byte("a")},
+			[][]byte{
+				[]byte(`{"user_id":1,"nullable_uid":1,"bucket":0,"kind":"click","amount":100}`),
+				[]byte(`{"user_id":2,"nullable_uid":2,"bucket":0,"kind":"click","amount":100}`),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch tie_cols: %v", err)
+		}
+		tiePlan := query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "user_id", Expr: query.Field("user_id")},
+				{Name: "amount", Expr: query.Field("amount")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "amount", Desc: true}},
+			Limit:   1,
+		}
+		tieKeepCP, err := query.Compile(tieCol, mgr, tiePlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			OmitRowID:     false,
+			Workers:       1,
+		})
+		if err != nil {
+			t.Fatalf("compile tieKeep: %v", err)
+		}
+		tieKeepRes, err := tieKeepCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec tieKeep: %v", err)
+		}
+		tieOmitCP, err := query.Compile(tieCol, mgr, tiePlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			OmitRowID:     true,
+			Workers:       1,
+		})
+		if err != nil {
+			t.Fatalf("compile tieOmit: %v", err)
+		}
+		tieOmitRes, err := tieOmitCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec tieOmit: %v", err)
+		}
+		if len(tieKeepRes.Rows) != 1 || len(tieOmitRes.Rows) != 1 {
+			t.Fatalf("tie rows keep=%d omit=%d want 1", len(tieKeepRes.Rows), len(tieOmitRes.Rows))
+		}
+		if !reflect.DeepEqual(tieOmitRes.Rows[0].Values, tieKeepRes.Rows[0].Values) || tieOmitRes.Rows[0].Values[0].I64 != 2 {
+			t.Fatalf("OmitRowID=true changed ORDER BY tie winner: got=%+v want=%+v (user_id=2)", tieOmitRes.Rows[0].Values, tieKeepRes.Rows[0].Values)
+		}
+		if len(tieOmitRes.Rows[0].ID) != 0 {
+			t.Fatalf("expected empty Row.ID on tieOmit, got %q", tieOmitRes.Rows[0].ID)
 		}
 
 		// Fast filter with !canEarlyStop (ORDER BY + LIMIT) must still enforce small MaxScanDocs.
 		smallCP, err := query.Compile(colCol, mgr, plan, query.QueryOptions{
-			NullSemantics: query.NullSemanticsSQL,
-			OmitRowID:     true,
-			MaxScanDocs:   10,
-			Workers:       4,
+			NullSemantics:            query.NullSemanticsSQL,
+			OmitRowID:                true,
+			SkipOrderByDocIDTieBreak: true,
+			MaxScanDocs:              10,
+			Workers:                  4,
 		})
 		if err != nil {
 			t.Fatalf("compile small: %v", err)

@@ -682,9 +682,10 @@ func (cp *CompiledPlan) execColumnarRows(
 
 	emptyMeta := RowMeta{}
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	includeDocIDs := !cp.opts.OmitRowID || (len(cp.orderBy) > 0 && !cp.opts.SkipOrderByDocIDTieBreak)
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
-		IncludeDocIDs:  !cp.opts.OmitRowID,
+		IncludeDocIDs:  includeDocIDs,
 		ZonePredicates: zonePreds,
 		TopKBound:      topKBound,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {

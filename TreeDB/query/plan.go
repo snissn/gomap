@@ -43,6 +43,10 @@ type QueryOptions struct {
 	// OmitRowID skips copying Row.ID into materialized QueryResult rows when
 	// callers (such as TreeDB/sql) only consume Row.Values.
 	OmitRowID bool
+	// SkipOrderByDocIDTieBreak allows columnar scans with ORDER BY to omit
+	// decoding physical document IDs when OmitRowID is true and the caller
+	// (such as SQL) does not depend on hidden document-ID tie-breaking.
+	SkipOrderByDocIDTieBreak bool
 	// VectorOrdinalFilterCache optionally caches compiled PreparedVectorOrdinalFilter
 	// instances across repeated filtered vector ANN queries.
 	VectorOrdinalFilterCache VectorOrdinalFilterCache
