@@ -14,9 +14,9 @@ import (
 
 func TestIterator_ReusesNodeKeyScratchAcrossLeaves_7096(t *testing.T) {
 	const (
-		leafCount      = 24
-		keysPerLeaf    = 20
-		totalKeyCount  = leafCount * keysPerLeaf
+		leafCount     = 24
+		keysPerLeaf   = 20
+		totalKeyCount = leafCount * keysPerLeaf
 	)
 
 	p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 65536)
