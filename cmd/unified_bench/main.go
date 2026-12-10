@@ -5454,11 +5454,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	treedbStats := make(map[string]map[string]string)
 	diskUsage := make(map[string]dirDiskUsage)
 	compactionReport := make(map[string]dbCompactionReport)
-	memoryUsage := make(map[string]dbMemoryReport)
-	isolatedMem := len(instances) == 1
+	memoryUsage := captureEndOfRunMemoryUsage(instances, captureProcessMemoryReport)
 	for i, inst := range instances {
 		wrapperName := inst.Wrapper.Name()
-		memoryUsage[wrapperName] = captureProcessMemoryReport(isolatedMem)
 		sp, hasStatsProvider := inst.Wrapper.(kvstore.StatsProvider)
 		var statsSnapshot map[string]string
 		if hasStatsProvider {

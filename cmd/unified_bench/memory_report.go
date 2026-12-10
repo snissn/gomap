@@ -168,6 +168,25 @@ func captureProcessMemoryReport(isolated bool) dbMemoryReport {
 	}
 }
 
+func captureEndOfRunMemoryUsage(instances []*DBInstance, capture func(isolated bool) dbMemoryReport) map[string]dbMemoryReport {
+	memoryUsage := make(map[string]dbMemoryReport, len(instances))
+	if len(instances) == 0 || capture == nil {
+		return memoryUsage
+	}
+	isolatedMem := len(instances) == 1
+	// Capture process-wide memory once before closing any DB instance so all
+	// shared-process rows reflect the exact same end-of-run process state
+	// regardless of DB iteration order.
+	snapshot := capture(isolatedMem)
+	for _, inst := range instances {
+		if inst == nil || inst.Wrapper == nil {
+			continue
+		}
+		memoryUsage[inst.Wrapper.Name()] = snapshot
+	}
+	return memoryUsage
+}
+
 func orderedReportDBNames[T any](instances []*DBInstance, m map[string]T) []string {
 	ordered := make([]string, 0, len(m))
 	seen := make(map[string]struct{}, len(m))

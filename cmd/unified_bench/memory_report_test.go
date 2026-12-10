@@ -383,3 +383,69 @@ func TestMemReport_RunBenchmarkPopulatesTelemetryAndCompaction(t *testing.T) {
 		}
 	}
 }
+
+func TestMemReport_SharedProcessMemoryCapturedBeforeClose(t *testing.T) {
+	closed := false
+	captureCalls := 0
+	instances := []*DBInstance{
+		{Name: "leveldb", Wrapper: &stubBenchDB{name: "LevelDB"}},
+		{Name: "pebble", Wrapper: &stubBenchDB{name: "Pebble"}},
+	}
+
+	got := captureEndOfRunMemoryUsage(instances, func(isolated bool) dbMemoryReport {
+		captureCalls++
+		if isolated {
+			t.Fatalf("expected isolated=false for multi-DB shared process")
+		}
+		if closed {
+			t.Fatalf("memory snapshot captured after Close()")
+		}
+		return dbMemoryReport{
+			HeapAllocBytes: 42 << 20,
+			HeapInuseBytes: 64 << 20,
+			Isolated:       isolated,
+		}
+	})
+	closed = true
+
+	if captureCalls != 1 {
+		t.Fatalf("captureCalls = %d, want 1", captureCalls)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d memory entries, want 2", len(got))
+	}
+	if got["LevelDB"] != got["Pebble"] {
+		t.Fatalf("shared-process snapshots differ across DBs: leveldb=%+v pebble=%+v", got["LevelDB"], got["Pebble"])
+	}
+	if got["LevelDB"].Isolated || got["LevelDB"].HeapAllocBytes != 42<<20 {
+		t.Fatalf("unexpected shared-process snapshot: %+v", got["LevelDB"])
+	}
+
+	// End-to-end check: multi-DB non-isolated runBenchmark produces identical
+	// shared-process snapshots for all DBs.
+	multiCfg := BenchConfig{
+		Keys:         100,
+		ValueSize:    64,
+		BatchSize:    50,
+		ReadWorkers:  1,
+		RangeQueries: 5,
+		RangeSpan:    5,
+		ValuePattern: "zero",
+		DBsArg:       "leveldb,pebble",
+		TestsArg:     "batch_write",
+		SeedUsed:     1,
+	}
+	run, err := runBenchmark(multiCfg)
+	if err != nil {
+		t.Fatalf("multi-DB runBenchmark: %v", err)
+	}
+	if len(run.MemoryUsage) != 2 {
+		t.Fatalf("multi-DB MemoryUsage count = %d, want 2", len(run.MemoryUsage))
+	}
+	if run.MemoryUsage["LevelDB"] != run.MemoryUsage["Pebble"] {
+		t.Fatalf("multi-DB shared MemoryUsage mismatch: leveldb=%+v pebble=%+v", run.MemoryUsage["LevelDB"], run.MemoryUsage["Pebble"])
+	}
+	if run.MemoryUsage["LevelDB"].Isolated {
+		t.Fatalf("expected Isolated=false for multi-DB non-isolated run, got %+v", run.MemoryUsage["LevelDB"])
+	}
+}
