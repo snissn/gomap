@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -2095,14 +2096,14 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 		k = valuelog.MaxFrameK
 	case db != nil && paused && db.disableJournal:
 		k = valuelog.MaxFrameK
-	case db != nil && normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff:
-		// Explicit compression-off mode should still coalesce records into grouped
-		// uncompressed frames (bounded below by the durable byte target or live
-		// leaf-log cap) instead of falling back to small default raw K=8/16.
-		k = valuelog.MaxFrameK
 	case db != nil:
 		if cur := int(db.valueLogDictCurrentK.Load()); cur > 1 {
 			k = cur
+		} else if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff {
+			// Explicit compression-off mode should still coalesce records into grouped
+			// uncompressed frames (bounded below by the durable byte target or live
+			// leaf-log cap) instead of falling back to small default raw K=8/16.
+			k = valuelog.MaxFrameK
 		} else {
 			k = 8
 			if db.disableJournal && db.forceValueLogPointers {
@@ -2129,6 +2130,24 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 		}
 		if k > maxK {
 			k = maxK
+		}
+	}
+	if limits.MaxRecordSize > 0 && maxPayloadBytes > 0 {
+		// Bound raw grouping so HeaderSize + FrameHeaderSize + 4 + k*(12 + maxPayloadBytes)
+		// (plus any encryption envelope overhead) never exceeds limits.MaxRecordSize.
+		const frameOverhead = int64(valuelog.HeaderSize + valuelog.FrameHeaderSize + 4)
+		var encOverhead int64
+		if db != nil && db.frameCipher != nil {
+			encOverhead = 64
+		}
+		perRecord := int64(maxPayloadBytes) + 12
+		avail := limits.MaxRecordSize - frameOverhead - encOverhead
+		maxKByRecordSize := int(avail / perRecord)
+		if maxKByRecordSize < 1 {
+			maxKByRecordSize = 1
+		}
+		if k > maxKByRecordSize {
+			k = maxKByRecordSize
 		}
 	}
 	return db.clampLiveLeafLogFrameK(l, k)

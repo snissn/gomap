@@ -12,6 +12,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
 
@@ -91,6 +92,33 @@ func TestVlogCompressionOff_ChooseRawWriteK_UsesGroupedFrames(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_current_k_override_is_respected", func(t *testing.T) {
+		db := &DB{
+			valueLogCompressionMode: uint8(vlogCompressionOff),
+			disableJournal:          true,
+		}
+		db.valueLogDictCurrentK.Store(2)
+		if got := db.chooseValueLogRawWriteK(&lane{}, 256, 256, false, false); got != 2 {
+			t.Fatalf("explicit valueLogDictCurrentK raw K=%d, want 2", got)
+		}
+	})
+
+	t.Run("large_values_clamped_to_max_record_size", func(t *testing.T) {
+		db := &DB{
+			valueLogCompressionMode: uint8(vlogCompressionOff),
+			disableJournal:          true,
+		}
+		const valSize = 1 << 20
+		got := db.chooseValueLogRawWriteK(&lane{}, 128, valSize, false, false)
+		if got <= 1 {
+			t.Fatalf("expected grouped raw K > 1 for 1MiB values, got %d", got)
+		}
+		encoded := int64(valuelog.HeaderSize+valuelog.FrameHeaderSize+4) + int64(got)*(int64(valSize)+12)
+		if limits.MaxRecordSize > 0 && encoded > limits.MaxRecordSize {
+			t.Fatalf("raw K=%d produces %dB frame > MaxRecordSize=%d", got, encoded, limits.MaxRecordSize)
+		}
+	})
+
 	t.Run("external_command_wal_respects_byte_target", func(t *testing.T) {
 		db := &DB{
 			valueLogCompressionMode:  uint8(vlogCompressionOff),
@@ -102,6 +130,69 @@ func TestVlogCompressionOff_ChooseRawWriteK_UsesGroupedFrames(t *testing.T) {
 			t.Fatalf("command-wal non-leaf raw K=%d, want 16", got)
 		}
 	})
+}
+
+func TestVlogCompressionOff_LargeBatchRespectsMaxRecordSize(t *testing.T) {
+	dir := t.TempDir()
+	fileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("encode file id: %v", err)
+	}
+	path := valuelog.SegmentPath(dir, fileID)
+	writer, err := valuelog.NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("new writer: %v", err)
+	}
+	defer writer.Close()
+
+	db := &DB{
+		closeCh:                 make(chan struct{}),
+		valueLogCompressionMode: uint8(vlogCompressionOff),
+		disableJournal:          true,
+		lanes:                   []lane{{id: 0, vlog: writer}},
+	}
+
+	const (
+		numRecords = 128
+		valSize    = 1 << 20
+	)
+	// Reuse two distinct 1 MiB payloads so the test keeps memory footprint small
+	// while still exceeding limits.MaxRecordSize (64 MiB) across 128 records.
+	payloadA := bytes.Repeat([]byte("A"), valSize)
+	payloadB := bytes.Repeat([]byte("B"), valSize)
+	records := make([]valuelog.Record, numRecords)
+	for i := range records {
+		v := payloadA
+		if i%2 == 1 {
+			v = payloadB
+		}
+		records[i] = valuelog.Record{RID: uint64(i + 1), Value: v}
+	}
+
+	ptrs, err := db.appendValueLog(&db.lanes[0], 0, nil, records, journalDurabilityFlush)
+	if err != nil {
+		t.Fatalf("appendValueLog(128x1MiB) failed: %v", err)
+	}
+	defer putValueLogPtrs(ptrs)
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	mgr, err := valuelog.NewManager(dir)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	defer mgr.Close()
+
+	for _, idx := range []int{0, 62, 63, 64, numRecords - 1} {
+		got, err := mgr.ReadAppend(ptrs[idx], nil)
+		if err != nil {
+			t.Fatalf("read record %d: %v", idx, err)
+		}
+		if !bytes.Equal(got, records[idx].Value) {
+			t.Fatalf("record %d payload mismatch: got len=%d want len=%d", idx, len(got), len(records[idx].Value))
+		}
+	}
 }
 
 func TestVlogCompressionOff_GroupedFrames_ReopenGCCompactVerify(t *testing.T) {
