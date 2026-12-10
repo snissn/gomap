@@ -49,13 +49,17 @@ func (s *Snapshot) endRead(idx int) {
 
 func (s *Snapshot) resetReadStripes() {
 	for i := range s.readStripes {
-		s.readStripes[i].state.Store(0)
+		if s.readStripes[i].state.Load() != 0 {
+			s.readStripes[i].state.Store(0)
+		}
 	}
 }
 
 func (s *Snapshot) markReadStripesClosed() {
 	for i := range s.readStripes {
-		s.readStripes[i].state.Or(snapshotReadClosedBit)
+		if s.readStripes[i].state.Load()&snapshotReadClosedBit == 0 {
+			s.readStripes[i].state.Or(snapshotReadClosedBit)
+		}
 	}
 }
 

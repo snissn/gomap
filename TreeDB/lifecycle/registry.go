@@ -55,9 +55,16 @@ type ReaderRegistry struct {
 	min   uint64
 	dirty bool
 
+	// Separate mutex/fallback metadata from lock-free fast shards to avoid false
+	// sharing with fastShards[0].
+	_ [64]byte
+
 	// fast shards keep common steady-state registrations lock-free and distributed
 	// across multiple counters.
-	fastShards    [fastReaderShardCount]readerRegistryShard
+	fastShards [fastReaderShardCount]readerRegistryShard
+
+	// Separate nextFastShard from fastShards[fastReaderShardCount-1].
+	_             [64]byte
 	nextFastShard atomic.Uint64
 }
 
@@ -112,8 +119,41 @@ func (r *ReaderRegistry) registerWithHint(seq uint64, hint int, purpose pinPurpo
 		return id, hint, nil
 	}
 
-	r.mu.Lock()
+	// Probe a bounded neighbor window lock-free before touching r.mu so parallel
+	// readers sharing a sequence stay lock-free when their hinted shard is
+	// momentarily empty, without collapsing all traffic onto a single shard.
+	const lockFreeProbeWindow = 4
+	for i := 1; i < lockFreeProbeWindow; i++ {
+		idx := (hint + i) & fastReaderShardMask
+		if id := r.tryJoinFastForPurpose(seq, idx, purpose); id != 0 {
+			return id, idx, nil
+		}
+	}
+
+	// If r.mu is currently held (e.g. by another claimer or a MinPinnedSeq scan),
+	// scan the remaining shards lock-free before blocking: joining any active
+	// matching cohort is linearizable and cannot lower either minimum.
+	if !r.mu.TryLock() {
+		for i := lockFreeProbeWindow; i < fastReaderShardCount; i++ {
+			idx := (hint + i) & fastReaderShardMask
+			if id := r.tryJoinFastForPurpose(seq, idx, purpose); id != 0 {
+				return id, idx, nil
+			}
+		}
+		r.mu.Lock()
+	}
 	defer r.mu.Unlock()
+
+	// For ordinary growable reader pins, prefer claiming the hinted shard when it
+	// is empty so parallel readers spread across multiple shards instead of
+	// collapsing onto a single active shard. Bounded (fastOnly) and page-retention
+	// pins continue to coalesce onto existing cohorts first to preserve full
+	// FastReaderShardCount distinct-cohort capacity.
+	if purpose == readerPin && !fastOnly {
+		if id := r.tryClaimFastForPurpose(seq, hint, purpose); id != 0 {
+			return id, hint, nil
+		}
+	}
 
 	for i := 0; i < fastReaderShardCount; i++ {
 		idx := (hint + i) & fastReaderShardMask
@@ -272,23 +312,27 @@ func (r *ReaderRegistry) tryJoinFast(seq uint64, shard int) int64 {
 }
 
 func (r *ReaderRegistry) tryJoinFastForPurpose(seq uint64, shard int, purpose pinPurpose) int64 {
-	if r.fastShards[shard].seq.Load() != seq || pinPurpose(r.fastShards[shard].purpose.Load()) != purpose {
+	s := &r.fastShards[shard]
+	c := s.count.Load()
+	if c <= 0 || c >= math.MaxInt32 {
+		return 0
+	}
+	if s.seq.Load() != seq || pinPurpose(s.purpose.Load()) != purpose {
 		return 0
 	}
 
 	for {
-		c := r.fastShards[shard].count.Load()
+		if s.count.CompareAndSwap(c, c+1) {
+			if s.seq.Load() == seq && pinPurpose(s.purpose.Load()) == purpose {
+				return makeFastHandle(shard)
+			}
+			s.count.Add(-1)
+			return 0
+		}
+		c = s.count.Load()
 		if c <= 0 || c >= math.MaxInt32 {
 			return 0
 		}
-		if !r.fastShards[shard].count.CompareAndSwap(c, c+1) {
-			continue
-		}
-		if r.fastShards[shard].seq.Load() == seq && pinPurpose(r.fastShards[shard].purpose.Load()) == purpose {
-			return makeFastHandle(shard)
-		}
-		r.fastShards[shard].count.Add(-1)
-		return 0
 	}
 }
 

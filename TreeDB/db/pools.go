@@ -367,10 +367,10 @@ func NewSnapshotPool() *SnapshotPool {
 
 func (p *SnapshotPool) Get() *Snapshot {
 	s := &Snapshot{registryShardHint: snapshotShardHintUnset}
-	s.iteratorMu.Lock()
-	s.generation.Add(1)
+	// Newly allocated and not yet published: plain atomic stores avoid
+	// unnecessary mutex lock/unlock and RMW traffic on every snapshot capture.
+	s.generation.Store(1)
 	s.closed.Store(true)
-	s.iteratorMu.Unlock()
 	return s
 }
 
@@ -388,7 +388,9 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 	s.treePager = nil
 	s.treeRoot = 0
 	if !oneShot {
-		clear(s.rootTrees)
+		if len(s.rootTrees) > 0 {
+			clear(s.rootTrees)
+		}
 		s.rootTrees = nil
 		// Overflow may have moved the active cache away from its first inline
 		// entry. Only a populated entry carries an alias that still needs scrubbing.
@@ -397,8 +399,10 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 		}
 		// The private one-shot pool never caches an alternate-root reader,
 		// historical rebind, or iterator. Its entries keep these fields empty.
-		s.primaryRebindRoot = primaryStateRootV5{}
-		s.primaryRebindErr = nil
+		if s.primaryRebindRoot != (primaryStateRootV5{}) || s.primaryRebindErr != nil {
+			s.primaryRebindRoot = primaryStateRootV5{}
+			s.primaryRebindErr = nil
+		}
 	}
 	s.db = nil
 	s.idx = nil
@@ -414,16 +418,23 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 	s.leafGenerationPinSet = nil
 	s.reader = valueReader{}
 	s.registryID = 0
-	if !oneShot {
-		s.iteratorMu.Lock()
-		clear(s.iterators)
-	}
-	s.markReadStripesClosed()
-	s.closed.Store(true)
 	if oneShot {
+		s.markReadStripesClosed()
+		s.closed.Store(true)
 		s.finalized.Store(false)
+		return
 	}
-	if !oneShot {
+	// finalizeCloseRead already verified under iteratorMu that closed==true,
+	// len(iterators)==0, all read stripes have snapshotReadClosedBit set, and
+	// finalized==true. Skip redundant mutex acquisition and 16 atomic ORs on
+	// finalized snapshots while preserving full cleanup for direct Put callers.
+	if !s.finalized.Load() {
+		s.iteratorMu.Lock()
+		if len(s.iterators) > 0 {
+			clear(s.iterators)
+		}
+		s.markReadStripesClosed()
+		s.closed.Store(true)
 		s.iteratorMu.Unlock()
 	}
 	// Do not make the exported handle reusable. See SnapshotPool's contract.

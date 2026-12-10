@@ -334,3 +334,122 @@ func TestReaderRegistry_EmptyShardClaimSerializesWithMinScan(t *testing.T) {
 		t.Fatalf("min pinned seq=%d want %d", min, newSeq)
 	}
 }
+
+func TestReaderRegistry_ConcurrentSharedSeqSpreadsAndMinPinnedSeq(t *testing.T) {
+	const (
+		seq        = uint64(77)
+		goroutines = 16
+		iters      = 2000
+	)
+	reg := NewReaderRegistry()
+	anchor := mustRegisterReader(t, reg, seq)
+	defer func() {
+		reg.Unregister(anchor)
+		if got := reg.MinPinnedSeq(); got != math.MaxUint64 {
+			t.Fatalf("min pinned seq after full drain = %d, want MaxUint64", got)
+		}
+	}()
+
+	var seenShards [fastReaderShardCount]bool
+	var seenMu sync.Mutex
+	var wg sync.WaitGroup
+	stopMin := make(chan struct{})
+	minErr := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stopMin:
+				return
+			default:
+				if got := reg.MinPinnedSeq(); got != seq {
+					select {
+					case minErr <- errUnexpectedMin{got: got, want: seq}:
+					default:
+					}
+					return
+				}
+				if got := reg.MinReaderPinnedSeq(); got != seq {
+					select {
+					case minErr <- errUnexpectedMin{got: got, want: seq}:
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func(g int) {
+			defer wg.Done()
+			var local [fastReaderShardCount]bool
+			for i := 0; i < iters; i++ {
+				hint := (g*7 + i) & fastReaderShardMask
+				id, shard, err := reg.RegisterWithHint(seq, hint)
+				if err != nil {
+					t.Errorf("RegisterWithHint: %v", err)
+					return
+				}
+				if !isFastHandle(id) {
+					t.Errorf("expected fast handle, got %d", id)
+					reg.Unregister(id)
+					return
+				}
+				if shard >= 0 && shard < fastReaderShardCount {
+					local[shard] = true
+				}
+				reg.Unregister(id)
+			}
+			seenMu.Lock()
+			for i, ok := range local {
+				if ok {
+					seenShards[i] = true
+				}
+			}
+			seenMu.Unlock()
+		}(g)
+	}
+	wg.Wait()
+	close(stopMin)
+	select {
+	case err := <-minErr:
+		t.Fatal(err)
+	default:
+	}
+
+	activeShards := 0
+	for _, ok := range seenShards {
+		if ok {
+			activeShards++
+		}
+	}
+	if activeShards < 2 {
+		t.Fatalf("expected shared-seq parallel readers to spread across >=2 shards, got %d", activeShards)
+	}
+}
+
+type errUnexpectedMin struct {
+	got, want uint64
+}
+
+func (e errUnexpectedMin) Error() string {
+	return "unexpected min pinned seq"
+}
+
+func BenchmarkReaderRegistryRegisterUnregisterParallel(b *testing.B) {
+	reg := NewReaderRegistry()
+	const seq = uint64(42)
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		hint := 0
+		for pb.Next() {
+			id, _, err := reg.RegisterWithHint(seq, hint)
+			if err != nil {
+				b.Fatalf("RegisterWithHint: %v", err)
+			}
+			reg.Unregister(id)
+			hint = (hint + 1) & fastReaderShardMask
+		}
+	})
+}
