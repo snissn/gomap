@@ -9471,10 +9471,14 @@ type memtableViewDeferredInfo struct {
 
 type memtableViewLifecycleTelemetry struct {
 	retainTotal  atomic.Uint64
+	_            [56]byte
 	releaseTotal atomic.Uint64
+	_            [56]byte
 
 	leasesInFlight    atomic.Int64
+	_                 [56]byte
 	leasesInFlightMax atomic.Int64
+	_                 [56]byte
 
 	deferredViewsCurrent     atomic.Int64
 	deferredViewsMax         atomic.Int64
@@ -9652,6 +9656,7 @@ type DB struct {
 	mutableShards                 []memShard
 	mutableShardMask              uint64
 	mutableBytes                  atomic.Int64
+	mutableDirtySeq               atomic.Uint64
 	mutableThreshold              atomic.Int64
 	mutableThresholdEffective     atomic.Int64
 	mutableThresholdEffectiveBase atomic.Int64
@@ -11048,14 +11053,25 @@ type memShard struct {
 	mem                        memtable.Table
 	rng                        keyRange
 	bytes                      int64
+	hasEntries                 bool
 	stats                      memtableStats
 	appendOnlyDirectValueArena appendOnlyDirectValueArena
+}
+
+func (db *DB) noteMutableShardWrittenLocked(shard *memShard) {
+	if db == nil || shard == nil || shard.hasEntries {
+		return
+	}
+	shard.hasEntries = true
+	db.mutableDirtySeq.Add(1)
 }
 
 // memtableView is an immutable snapshot of the in-memory layers.
 // It is published via atomic.Pointer and treated as read-only by readers.
 type memtableView struct {
 	mutables                 []memtable.Table
+	mutablesInitiallyEmpty   bool
+	mutablesEmptyAtSeq       uint64
 	queue                    []memtable.Table
 	queueShardIDs            []uint16
 	queueRanges              []keyRange
@@ -11068,10 +11084,13 @@ type memtableView struct {
 	rootIterator             rootDomainSnapshot
 	rootIteratorRanges       []keyRange
 	publishedRoots           *publishedRootSet
+	_                        [56]byte
 	refs                     atomic.Int64
+	_                        [56]byte
 	retiredMems              []memtable.Table
 	deferredRetiredMemtables atomic.Int64
 	deferredRetiredBytes     atomic.Int64
+	_                        [56]byte
 	// readerRefs coalesces tracked external readers for this immutable view.
 	// The first reader registers the view in DB.retainedMemtableViews under
 	// retiredMemtablesMu; overlapping readers only bump this atomic and avoid
@@ -11286,12 +11305,12 @@ func (db *DB) releaseMemtableViewRef(view *memtableView, leaseRelease bool, read
 	if leaseRelease {
 		db.noteMemtableViewRelease()
 	}
-	if readerRelease {
-		defer db.unregisterMemtableViewReader(view)
-	}
 	if refs := view.refs.Add(-1); refs != 0 {
 		if refs > 0 && view.deferredRetiredMemtables.Load() > 0 {
 			db.noteMemtableViewDeferredEnter(view, view.deferredRetiredMemtables.Load(), view.deferredRetiredBytes.Load())
+		}
+		if readerRelease {
+			db.unregisterMemtableViewReader(view)
 		}
 		return
 	}
@@ -11309,6 +11328,9 @@ func (db *DB) releaseMemtableViewRef(view *memtableView, leaseRelease bool, read
 	view.retiredMems = nil
 	reclaim = append(reclaim, db.releaseDeferredRetiredMemtablesForReleasedView(view)...)
 	db.recycleMemtables(reclaim)
+	if readerRelease {
+		db.unregisterMemtableViewReader(view)
+	}
 }
 
 func (db *DB) releaseAbandonedMemtableViewReader(view *memtableView) {
@@ -12574,11 +12596,21 @@ func mutableMemtableCapacityForMode(capacity int, mode memtable.Mode) int {
 func (db *DB) publishMemtablesLocked() {
 	view := &memtableView{}
 	if len(db.mutableShards) > 0 {
+		seqBefore := db.mutableDirtySeq.Load()
+		allEmpty := true
 		mutables := make([]memtable.Table, len(db.mutableShards))
 		for i := range db.mutableShards {
-			mutables[i] = db.mutableShards[i].mem
+			mt := db.mutableShards[i].mem
+			mutables[i] = mt
+			if allEmpty && mt != nil && mt.Len() != 0 {
+				allEmpty = false
+			}
 		}
 		view.mutables = mutables
+		if allEmpty {
+			view.mutablesEmptyAtSeq = seqBefore
+			view.mutablesInitiallyEmpty = true
+		}
 	}
 	if len(db.queue) > 0 {
 		q := make([]memtable.Table, len(db.queue))
@@ -12907,6 +12939,7 @@ func (db *DB) resetMutableShardsLocked(nextMode memtable.Mode, reuse bool) error
 		}
 		shard.rng = keyRange{}
 		shard.bytes = 0
+		shard.hasEntries = false
 		shard.mu.Unlock()
 	}
 	db.resetRootDomainStatesLocked()
@@ -16264,20 +16297,36 @@ type opMergeItem struct {
 	key      []byte
 }
 
+func opMergeItemLess(a, b opMergeItem) bool {
+	if cmp := bytes.Compare(a.key, b.key); cmp != 0 {
+		return cmp < 0
+	}
+	return a.priority < b.priority
+}
+
 type opMergeHeap []opMergeItem
 
 func (h opMergeHeap) Len() int { return len(h) }
 
 func (h opMergeHeap) Less(i, j int) bool {
-	cmp := bytes.Compare(h[i].key, h[j].key)
-	if cmp != 0 {
-		return cmp < 0
-	}
-	return h[i].priority < h[j].priority
+	return opMergeItemLess(h[i], h[j])
 }
 
 func (h opMergeHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
+}
+
+func (h *opMergeHeap) init() {
+	n := len(*h)
+	for i := n/2 - 1; i >= 0; i-- {
+		h.down(i, n)
+	}
+}
+
+func (h *opMergeHeap) fix(i int) {
+	if !h.down(i, len(*h)) {
+		h.up(i)
+	}
 }
 
 func (h *opMergeHeap) push(x opMergeItem) {
@@ -16291,10 +16340,17 @@ func (h *opMergeHeap) pop() opMergeItem {
 	if n == 0 {
 		return opMergeItem{}
 	}
-	old.Swap(0, n-1)
-	h.down(0, n-1)
-	x := old[n-1]
-	*h = old[:n-1]
+	x := old[0]
+	last := n - 1
+	if last > 0 {
+		old[0] = old[last]
+		old[last] = opMergeItem{}
+		*h = old[:last]
+		h.down(0, last)
+	} else {
+		old[0] = opMergeItem{}
+		*h = old[:0]
+	}
 	return x
 }
 
@@ -16306,34 +16362,43 @@ func (h opMergeHeap) peek() *opMergeItem {
 }
 
 func (h *opMergeHeap) up(j int) {
-	for {
+	s := *h
+	item := s[j]
+	for j > 0 {
 		i := (j - 1) / 2
-		if i == j || !h.Less(j, i) {
+		if !opMergeItemLess(item, s[i]) {
 			break
 		}
-		h.Swap(i, j)
+		s[j] = s[i]
 		j = i
 	}
+	s[j] = item
 }
 
 func (h *opMergeHeap) down(i0, n int) bool {
+	s := *h
 	i := i0
+	item := s[i]
 	for {
 		j1 := 2*i + 1
 		if j1 >= n || j1 < 0 {
 			break
 		}
 		j := j1
-		if j2 := j1 + 1; j2 < n && h.Less(j2, j1) {
+		if j2 := j1 + 1; j2 < n && opMergeItemLess(s[j2], s[j1]) {
 			j = j2
 		}
-		if !h.Less(j, i) {
+		if !opMergeItemLess(s[j], item) {
 			break
 		}
-		h.Swap(i, j)
+		s[i] = s[j]
 		i = j
 	}
-	return i > i0
+	if i == i0 {
+		return false
+	}
+	s[i] = item
+	return true
 }
 
 func buildOpRuns(mem memtable.Table, chunkCap int) ([][]batch.Entry, int, error) {
@@ -28736,6 +28801,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	newBytes := shard.mem.Size()
 	delta := newBytes - shard.bytes
 	shard.bytes = newBytes
+	db.noteMutableShardWrittenLocked(shard)
 	db.mutableBytes.Add(delta)
 	admission.Commit()
 	shard.mu.Unlock()
@@ -28920,6 +28986,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 	newBytes := shard.mem.Size()
 	delta := newBytes - shard.bytes
 	shard.bytes = newBytes
+	db.noteMutableShardWrittenLocked(shard)
 	db.mutableBytes.Add(delta)
 	admission.Commit()
 	shard.mu.Unlock()
@@ -29182,6 +29249,7 @@ func (db *DB) deleteRange(start, end []byte, appendCommand func() error) (err er
 				newBytes := shard.mem.Size()
 				delta := newBytes - shard.bytes
 				shard.bytes = newBytes
+				db.noteMutableShardWrittenLocked(shard)
 				db.mutableBytes.Add(delta)
 				shard.mu.Unlock()
 				db.noteWriteKey(key)
@@ -29714,6 +29782,7 @@ func (db *DB) deleteRange(start, end []byte, appendCommand func() error) (err er
 			newBytes := shard.mem.Size()
 			delta := newBytes - shard.bytes
 			shard.bytes = newBytes
+			db.noteMutableShardWrittenLocked(shard)
 			db.mutableBytes.Add(delta)
 			shard.mu.Unlock()
 			if db.mutableBytes.Load() > db.mutableFlushThreshold() {
@@ -29950,6 +30019,7 @@ func (db *DB) deleteDirect(key []byte, sync bool) error {
 	newBytes := shard.mem.Size()
 	delta := newBytes - shard.bytes
 	shard.bytes = newBytes
+	db.noteMutableShardWrittenLocked(shard)
 	db.mutableBytes.Add(delta)
 	admission.Commit()
 	shard.mu.Unlock()
@@ -30036,6 +30106,7 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 	newBytes := shard.mem.Size()
 	delta := newBytes - shard.bytes
 	shard.bytes = newBytes
+	db.noteMutableShardWrittenLocked(shard)
 	db.mutableBytes.Add(delta)
 	admission.Commit()
 	shard.mu.Unlock()
@@ -30156,6 +30227,7 @@ func (db *DB) rotateMemtableLockedWithCapacity(triggerFlush bool, newCapacity in
 		db.promoteRootDomainMutableLocked(i, sealed, mt)
 		shard.rng = keyRange{}
 		shard.bytes = 0
+		shard.hasEntries = false
 		if debugRotate {
 			db.debugMemtableRotatef(
 				"event=shard path=with_capacity shard=%d lane=%d old_mode=%s old_len=%d old_size=%d old_bytes=%d new_mode=%s new_capacity=%d queue_len=%d queue_backlog_bytes=%d",
@@ -30394,6 +30466,7 @@ func (db *DB) rotateMutableShardsWithEmptyReuseLocked(newCapacity int, triggerFl
 		db.promoteRootDomainMutableLocked(i, sealed, mt)
 		shard.rng = keyRange{}
 		shard.bytes = 0
+		shard.hasEntries = false
 		if debugRotate {
 			db.debugMemtableRotatef(
 				"event=shard path=mutable_shards shard=%d lane=%d old_mode=%s old_len=%d old_size=%d old_bytes=%d new_mode=%s new_capacity=%d queue_len=%d queue_backlog_bytes=%d",
@@ -38157,6 +38230,7 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 		newBytes := shard.mem.Size()
 		delta := newBytes - shard.bytes
 		shard.bytes = newBytes
+		b.db.noteMutableShardWrittenLocked(shard)
 		b.db.mutableBytes.Add(delta)
 		shard.mu.Unlock()
 	}
@@ -40301,6 +40375,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		admission.Commit()
 		// Account it before releasing the shard/public publication authority.
 		newBytes := shard.mem.Size()
+		b.db.noteMutableShardWrittenLocked(shard)
 		b.db.mutableBytes.Add(newBytes - shard.bytes)
 		shard.bytes = newBytes
 		finalizeStableViewValueLease()
@@ -40994,6 +41069,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			newBytes := shard.mem.Size()
 			delta := newBytes - shard.bytes
 			shard.bytes = newBytes
+			b.db.noteMutableShardWrittenLocked(shard)
 			b.db.mutableBytes.Add(delta)
 			shard.mu.Unlock()
 		}
@@ -41166,6 +41242,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				newBytes := shard.mem.Size()
 				delta := newBytes - shard.bytes
 				shard.bytes = newBytes
+				b.db.noteMutableShardWrittenLocked(shard)
 				b.db.mutableBytes.Add(delta)
 				shard.mu.Unlock()
 			}
