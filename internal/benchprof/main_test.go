@@ -317,6 +317,54 @@ func TestParseScanOpsResultsJSON(t *testing.T) {
 	}
 }
 
+func TestLoadKeyShapeMetadata(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "benchprof_results.json")
+	payload := benchprofResultsFile{
+		Runs: []benchprofResultsRun{
+			{
+				Keys:     20000,
+				KeyShape: "varlen_mixed",
+				Results: map[string]map[string]float64{
+					"full_scan":   {"TreeDB": 1000},
+					"prefix_scan": {"TreeDB": 1200},
+				},
+			},
+			{
+				Keys:     40000,
+				KeyShape: "varlen_mixed",
+			},
+		},
+	}
+	js, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(path, js, 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	got, err := loadKeyShapeMetadata(dir)
+	if err != nil {
+		t.Fatalf("loadKeyShapeMetadata: %v", err)
+	}
+	if got != "varlen_mixed" {
+		t.Fatalf("key shape = %q, want %q", got, "varlen_mixed")
+	}
+
+	rep, err := buildReport(config{profilesDir: dir})
+	if err != nil {
+		t.Fatalf("buildReport: %v", err)
+	}
+	if rep.KeyShape != "varlen_mixed" {
+		t.Fatalf("report.KeyShape = %q, want %q", rep.KeyShape, "varlen_mixed")
+	}
+	md := renderMarkdown(rep)
+	if !strings.Contains(md, "- key shape: `varlen_mixed`") {
+		t.Fatalf("markdown missing key shape metadata:\n%s", md)
+	}
+}
+
 func TestLoadTreeDBStatsMetadata(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "benchprof_results.json")

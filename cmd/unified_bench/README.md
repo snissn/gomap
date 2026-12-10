@@ -304,7 +304,7 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - Any `GetMany`/`Get` error fails the test.
 - Missing keys are not treated as benchmark-fatal by default (adapter/API contract). Use `-read-require-hit` to fail fast on misses and validate value lengths.
 
-`batch_delete_range` loads dense sortable 8-byte keys before timing, excludes that load/checkpoint phase from delete timing, then commits configured DeleteRange calls in batches. The main result table reports DeleteRange calls/sec; the `Batch DeleteRange Metrics` section and `benchprof_results.json` also report affected keys/sec, loaded key count, range width, ranges per batch, value size, validation status, and whether each adapter path is native or fallback. TreeDB and Pebble are reported as `native`; LevelDB is `fallback_iterator_delete` because it expands each range into iterator-driven point deletes and should not be treated as native range-delete parity. Because this workload deletes the dense `[0, keys)` keyspace, it is opt-in and is not part of the default `-test all` order; run `-test batch_delete_range` or `-test all,batch_delete_range` when you want it.
+`batch_delete_range` loads dense sortable keys using the configured `-key-shape` (default `varlen_mixed`) before timing, excludes that load/checkpoint phase from delete timing, then commits configured DeleteRange calls in batches. The main result table reports DeleteRange calls/sec; the `Batch DeleteRange Metrics` section and `benchprof_results.json` also report affected keys/sec, loaded key count, range width, ranges per batch, value size, validation status, and whether each adapter path is native or fallback. TreeDB and Pebble are reported as `native`; LevelDB is `fallback_iterator_delete` because it expands each range into iterator-driven point deletes and should not be treated as native range-delete parity. Because this workload deletes the dense `[0, keys)` keyspace, it is opt-in and is not part of the default `-test all` order; run `-test batch_delete_range` or `-test all,batch_delete_range` when you want it.
 
 ## Common flags
 
@@ -338,6 +338,12 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
     `docs/TREEDB_DOWNSTREAM_VALIDATION.md`.
 - `-test` (`all` or CSV): see list above
 - `-keys` number of keys (default 100000)
+- `-key-shape` deterministic, strictly lexicographically order-preserving key generation shape for non-dataset workloads (default `varlen_mixed`):
+  - `varlen_mixed` (**default**): semi-realistic hierarchical varying-length keys (~22–60 bytes) of the form `<13-hex bucket>/<namespace>/<3-hex low12><tail>` with shared prefixes across 4096-key buckets and varying-length tails across consecutive keys
+  - `varlen_wide`: longer varying-length hierarchical keys (~47–160 bytes) with the same order-preserving bucket/namespace/tail structure to stress longer key comparisons and B+Tree fanout
+  - `hex32`: fixed 32-byte ASCII lowercase hex keys (16-char fixed prefix + 16-char big-endian hex key)
+  - `be8`: legacy fixed 8-byte big-endian `uint64` keys (explicit opt-in)
+  - `be8_prefix4`: legacy fixed 8-byte keys with 4-byte prefix (`0,0,0,1`) + big-endian `uint32` (explicit opt-in)
 - `-keycounts` comma-separated key counts to sweep over (overrides `-keys`)
 - `-keyscale` generate keycounts by scale: `log10` or `doubling` (uses `-keys-min` / `-keys-max`)
 - `-valsize` value size in bytes (default 128)

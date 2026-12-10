@@ -2469,6 +2469,203 @@ func TestRunBenchmark_CompressionVariantsAutoMatrix_Smoke(t *testing.T) {
 	}
 }
 
+func TestParseBenchKeyShape(t *testing.T) {
+	cases := []struct {
+		in   string
+		want benchKeyShape
+	}{
+		{"", benchKeyShapeVarlenMixed},
+		{"   ", benchKeyShapeVarlenMixed},
+		{"varlen_mixed", benchKeyShapeVarlenMixed},
+		{"VARLEN_MIXED", benchKeyShapeVarlenMixed},
+		{"varlen_wide", benchKeyShapeVarlenWide},
+		{"hex32", benchKeyShapeHex32},
+		{"be8", benchKeyShapeBE8},
+		{"be8_prefix4", benchKeyShapeBE8Prefix4},
+	}
+	for _, tc := range cases {
+		got, err := parseBenchKeyShape(tc.in)
+		if err != nil {
+			t.Fatalf("parseBenchKeyShape(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseBenchKeyShape(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+	if _, err := parseBenchKeyShape("unknown_shape"); err == nil || !strings.Contains(err.Error(), "unsupported -key-shape") {
+		t.Fatalf("expected unsupported -key-shape error, got %v", err)
+	}
+}
+
+func TestBenchKeyShape_OrderAndLengthInvariants(t *testing.T) {
+	shapes := []struct {
+		name     string
+		shape    benchKeyShape
+		fixedLen int // 0 means variable length
+		minLen   int
+		maxLen   int
+		maxKey   uint64
+	}{
+		{"varlen_mixed", benchKeyShapeVarlenMixed, 0, 20, 64, math.MaxUint64},
+		{"varlen_wide", benchKeyShapeVarlenWide, 0, 47, 160, math.MaxUint64},
+		{"hex32", benchKeyShapeHex32, 32, 32, 32, math.MaxUint64},
+		{"be8", benchKeyShapeBE8, 8, 8, 8, math.MaxUint64},
+		{"be8_prefix4", benchKeyShapeBE8Prefix4, 8, 8, 8, math.MaxUint32},
+	}
+
+	for _, sc := range shapes {
+		t.Run(sc.name, func(t *testing.T) {
+			if sc.shape.maxEncodedLen() > maxBenchKeyBytes {
+				t.Fatalf("%s maxEncodedLen %d > maxBenchKeyBytes %d", sc.name, sc.shape.maxEncodedLen(), maxBenchKeyBytes)
+			}
+
+			// Build strictly ascending test keys spanning multiple 4096-key buckets,
+			// bucket boundaries, and high uint64 values.
+			keys := make([]uint64, 0, 12_000)
+			for k := uint64(0); k < 9_000; k++ {
+				keys = append(keys, k)
+			}
+			for bucket := uint64(3); bucket <= 16; bucket++ {
+				base := bucket << 12
+				keys = append(keys, base, base+1, base+7, base+4094, base+4095)
+			}
+			if sc.maxKey == math.MaxUint64 {
+				keys = append(keys,
+					(uint64(1)<<32)-1,
+					uint64(1)<<32,
+					(uint64(1)<<48)-1,
+					uint64(1)<<48,
+					math.MaxUint64-2,
+					math.MaxUint64-1,
+					math.MaxUint64,
+				)
+			} else {
+				keys = append(keys, sc.maxKey-2, sc.maxKey-1, sc.maxKey)
+			}
+
+			var prev []byte
+			var buf [maxBenchKeyBytes]byte
+			lengths := make(map[int]struct{})
+			minSeen := math.MaxInt
+			maxSeen := 0
+
+			for i, k := range keys {
+				if i > 0 && k <= keys[i-1] {
+					t.Fatalf("test fixture keys not strictly ascending at %d: %d <= %d", i, k, keys[i-1])
+				}
+				enc := sc.shape.appendEncode(buf[:0], k)
+				if len(enc) > sc.shape.maxEncodedLen() {
+					t.Fatalf("%s key %d len=%d exceeds maxEncodedLen=%d", sc.name, k, len(enc), sc.shape.maxEncodedLen())
+				}
+				if len(enc) < sc.minLen || len(enc) > sc.maxLen {
+					t.Fatalf("%s key %d len=%d outside [%d,%d]: %q", sc.name, k, len(enc), sc.minLen, sc.maxLen, enc)
+				}
+				if sc.fixedLen > 0 && len(enc) != sc.fixedLen {
+					t.Fatalf("%s key %d len=%d want fixed %d", sc.name, k, len(enc), sc.fixedLen)
+				}
+				if sc.shape == benchKeyShapeHex32 {
+					for _, b := range enc {
+						if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+							t.Fatalf("hex32 key %d contains non-lowercase-hex byte %q: %q", k, b, enc)
+						}
+					}
+				}
+				if sc.shape == benchKeyShapeBE8Prefix4 {
+					if enc[0] != 0 || enc[1] != 0 || enc[2] != 0 || enc[3] != 1 {
+						t.Fatalf("be8_prefix4 key %d unexpected prefix %x", k, enc[:4])
+					}
+				}
+				if prev != nil && bytes.Compare(prev, enc) >= 0 {
+					t.Fatalf("%s order violation: enc(%d)=%q >= enc(%d)=%q", sc.name, keys[i-1], prev, k, enc)
+				}
+				prev = append(prev[:0], enc...)
+				lengths[len(enc)] = struct{}{}
+				if len(enc) < minSeen {
+					minSeen = len(enc)
+				}
+				if len(enc) > maxSeen {
+					maxSeen = len(enc)
+				}
+			}
+
+			if sc.fixedLen == 0 {
+				if len(lengths) < 4 {
+					t.Fatalf("%s expected varying key lengths, got only %d distinct lengths (min=%d max=%d)", sc.name, len(lengths), minSeen, maxSeen)
+				}
+				// Verify keys in the same 4096-key bucket share the "<13-hex>/<ns>/" prefix.
+				var b1, b2 [maxBenchKeyBytes]byte
+				k1 := sc.shape.appendEncode(b1[:0], 4096)
+				k2 := sc.shape.appendEncode(b2[:0], 4096+4095)
+				lastSlash1 := bytes.LastIndexByte(k1[:len(k1)-len(varlenWideTails[0])], '/')
+				if lastSlash1 <= 14 {
+					t.Fatalf("%s expected hierarchical prefix in %q", sc.name, k1)
+				}
+				prefix := k1[:14] // "<13-hex>/"
+				if !bytes.HasPrefix(k2, prefix) {
+					t.Fatalf("%s expected shared bucket prefix %q between %q and %q", sc.name, prefix, k1, k2)
+				}
+			}
+
+			// Verify zero allocations on hot-path stack buffer reuse.
+			var allocBuf [maxBenchKeyBytes]byte
+			var sink int
+			allocs := testing.AllocsPerRun(200, func() {
+				out := sc.shape.appendEncode(allocBuf[:0], 123456)
+				sink += len(out)
+			})
+			if allocs != 0 {
+				t.Fatalf("%s appendEncode allocated %.2f allocs/op, want 0 (sink=%d)", sc.name, allocs, sink)
+			}
+		})
+	}
+}
+
+func TestRunBenchmark_KeyShapesEndToEnd(t *testing.T) {
+	cases := []struct {
+		name           string
+		keyShape       string
+		wantConfigName string
+	}{
+		{"default_varlen_mixed", "", "varlen_mixed"},
+		{"varlen_wide", "varlen_wide", "varlen_wide"},
+		{"hex32", "hex32", "hex32"},
+		{"be8", "be8", "be8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run, err := runBenchmark(BenchConfig{
+				Keys:                      1_000,
+				KeyShape:                  tc.keyShape,
+				ValueSize:                 32,
+				BatchSize:                 100,
+				ReadRequireHit:            true,
+				RangeQueries:              25,
+				RangeSpan:                 20,
+				BatchDeleteRangeWidth:     50,
+				BatchDeleteRangesPerBatch: 10,
+				BatchDeleteRangeValidate:  true,
+				DBsArg:                    "treedb",
+				TestsArg:                  "sequential_write,batch_write,random_read,random_read_batch,full_scan,prefix_scan,batch_delete_range",
+				KeepDir:                   false,
+				Progress:                  false,
+				SeedUsed:                  1,
+			})
+			if err != nil {
+				t.Fatalf("runBenchmark(%s): %v", tc.name, err)
+			}
+			if run.Config.KeyShape != tc.wantConfigName {
+				t.Fatalf("Config.KeyShape = %q, want %q", run.Config.KeyShape, tc.wantConfigName)
+			}
+			for _, testName := range []string{"sequential_write", "batch_write", "random_read", "random_read_batch", "full_scan", "prefix_scan", "batch_delete_range"} {
+				v := run.Results[testName]["TreeDB"]
+				if math.IsNaN(v) || v <= 0 {
+					t.Fatalf("%s: expected %s > 0, got %v", tc.name, testName, v)
+				}
+			}
+		})
+	}
+}
+
 func TestRunBenchmark_KeyShapePrefix4(t *testing.T) {
 	run, err := runBenchmark(BenchConfig{
 		Keys:         2_000,
