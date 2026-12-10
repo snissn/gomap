@@ -2,7 +2,9 @@ package db
 
 import (
 	"errors"
+	"sync"
 
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/tree"
 )
@@ -17,6 +19,10 @@ type unsafeAppendBatchReader interface {
 
 type unsafeToReader interface {
 	ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]byte, bool, error)
+}
+
+type unsafeToWindowReader interface {
+	ReadUnsafeToWithWindow(ptr page.ValuePtr, dst []byte, win *valuelog.ReadAheadWindow) ([]byte, bool, error)
 }
 
 type readChecksumCapability interface {
@@ -99,8 +105,17 @@ func (r valueReader) ReadChecksumEnabled() bool {
 }
 
 func (r valueReader) ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]byte, bool, error) {
+	return r.ReadUnsafeToWithWindow(ptr, dst, nil)
+}
+
+func (r valueReader) ReadUnsafeToWithWindow(ptr page.ValuePtr, dst []byte, win *valuelog.ReadAheadWindow) ([]byte, bool, error) {
 	if r.vlogs == nil {
 		return nil, false, errors.New("treedb: missing value-log reader")
+	}
+	if win != nil {
+		if toer, ok := r.vlogs.(unsafeToWindowReader); ok {
+			return toer.ReadUnsafeToWithWindow(ptr, dst, win)
+		}
 	}
 	if toer, ok := r.vlogs.(unsafeToReader); ok {
 		return toer.ReadUnsafeTo(ptr, dst)
@@ -118,6 +133,10 @@ func (r valueReader) ReadLeafLogPageUnsafeTo(ptr page.LeafLogPtr, dst []byte) ([
 }
 
 func (r valueReader) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, tree.LeafLogPageReadState, error) {
+	return r.ReadLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, nil)
+}
+
+func (r valueReader) ReadLeafLogPageUnsafeToWithStateAndWindow(ptr page.LeafLogPtr, dst []byte, win *valuelog.ReadAheadWindow) ([]byte, bool, tree.LeafLogPageReadState, error) {
 	if r.vlogs == nil {
 		return nil, false, tree.LeafLogPageReadState{}, errors.New("treedb: missing value-log reader")
 	}
@@ -126,7 +145,7 @@ func (r valueReader) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst [
 			return val, usedDst, tree.LeafLogPageReadState{RecordChecksumVerified: state.RecordChecksumVerified, CacheEntryPresent: state.CacheEntryPresent, PageChecksumVerified: state.PageChecksumVerified}, nil
 		}
 	}
-	val, usedDst, err := r.ReadUnsafeTo(ptr.ValuePtr(), dst)
+	val, usedDst, err := r.ReadUnsafeToWithWindow(ptr.ValuePtr(), dst, win)
 	if err != nil {
 		return nil, false, tree.LeafLogPageReadState{}, err
 	}
@@ -136,6 +155,37 @@ func (r valueReader) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst [
 		cacheEntryPresent = r.leafPageCache.storeReadMiss(ptr, val, recordChecksumVerified)
 	}
 	return val, usedDst, tree.LeafLogPageReadState{RecordChecksumVerified: recordChecksumVerified, CacheEntryPresent: cacheEntryPresent}, nil
+}
+
+type leafLogReadAheadSession struct {
+	reader valueReader
+	win    valuelog.ReadAheadWindow
+}
+
+var leafLogReadAheadSessionPool = sync.Pool{
+	New: func() any {
+		return &leafLogReadAheadSession{}
+	},
+}
+
+func (r valueReader) NewLeafLogReadAheadSession() tree.LeafLogReadAheadSession {
+	s := leafLogReadAheadSessionPool.Get().(*leafLogReadAheadSession)
+	s.reader = r
+	s.win.Reset()
+	return s
+}
+
+func (s *leafLogReadAheadSession) ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, tree.LeafLogPageReadState, error) {
+	return s.reader.ReadLeafLogPageUnsafeToWithStateAndWindow(ptr, dst, &s.win)
+}
+
+func (s *leafLogReadAheadSession) Close() {
+	if s == nil {
+		return
+	}
+	s.reader = valueReader{}
+	s.win.Reset()
+	leafLogReadAheadSessionPool.Put(s)
 }
 
 // readLeafLogPagesUncheckedBatch resolves a one-pass run of outer leaves while

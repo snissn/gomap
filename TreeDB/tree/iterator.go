@@ -383,6 +383,7 @@ type Iterator struct {
 	ptrOK             bool
 	ptrScratch        []byte
 	leafRefScratch    []byte
+	leafSession       LeafLogReadAheadSession
 	vlogAppender      vlogUnsafeAppender
 	vlogBatcher       vlogUnsafeBatchAppender
 	vlogKeyReader     vlogUnsafeKeyReader
@@ -1080,6 +1081,10 @@ func (it *Iterator) Close() error {
 	if it == nil || it.tree == nil {
 		return nil
 	}
+	if it.leafSession != nil {
+		it.leafSession.Close()
+		it.leafSession = nil
+	}
 	if it.owned {
 		*it = Iterator{}
 		return nil
@@ -1280,7 +1285,12 @@ func (it *Iterator) loadNodeRef(ref page.ChildRef) (node.Node, error) {
 			state   LeafLogPageReadState
 			err     error
 		)
-		if it.tree.leafLogToState != nil {
+		if it.tree.leafLogReadAhead != nil {
+			if it.leafSession == nil {
+				it.leafSession = it.tree.leafLogReadAhead.NewLeafLogReadAheadSession()
+			}
+			data, usedDst, state, err = it.leafSession.ReadLeafLogPageUnsafeToWithState(ptr, it.leafRefScratch[:0])
+		} else if it.tree.leafLogToState != nil {
 			data, usedDst, state, err = it.tree.leafLogToState.ReadLeafLogPageUnsafeToWithState(ptr, it.leafRefScratch[:0])
 		} else {
 			data, usedDst, err = it.tree.leafLogToReader.ReadLeafLogPageUnsafeTo(ptr, it.leafRefScratch[:0])
