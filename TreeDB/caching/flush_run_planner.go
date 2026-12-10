@@ -332,18 +332,34 @@ type stableOpMergeItem struct {
 	key      []byte
 }
 
+func stableOpMergeItemLess(a, b stableOpMergeItem) bool {
+	if cmp := bytes.Compare(a.key, b.key); cmp != 0 {
+		return cmp < 0
+	}
+	return a.priority < b.priority
+}
+
 type stableOpMergeHeap []stableOpMergeItem
 
 func (h stableOpMergeHeap) Less(i, j int) bool {
-	cmp := bytes.Compare(h[i].key, h[j].key)
-	if cmp != 0 {
-		return cmp < 0
-	}
-	return h[i].priority < h[j].priority
+	return stableOpMergeItemLess(h[i], h[j])
 }
 
 func (h stableOpMergeHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
+}
+
+func (h *stableOpMergeHeap) init() {
+	n := len(*h)
+	for i := n/2 - 1; i >= 0; i-- {
+		h.down(i, n)
+	}
+}
+
+func (h *stableOpMergeHeap) fix(i int) {
+	if !h.down(i, len(*h)) {
+		h.up(i)
+	}
 }
 
 func (h *stableOpMergeHeap) push(x stableOpMergeItem) {
@@ -357,10 +373,17 @@ func (h *stableOpMergeHeap) pop() stableOpMergeItem {
 	if n == 0 {
 		return stableOpMergeItem{}
 	}
-	old.Swap(0, n-1)
-	h.down(0, n-1)
-	x := old[n-1]
-	*h = old[:n-1]
+	x := old[0]
+	last := n - 1
+	if last > 0 {
+		old[0] = old[last]
+		old[last] = stableOpMergeItem{}
+		*h = old[:last]
+		h.down(0, last)
+	} else {
+		old[0] = stableOpMergeItem{}
+		*h = old[:0]
+	}
 	return x
 }
 
@@ -372,34 +395,43 @@ func (h stableOpMergeHeap) peek() *stableOpMergeItem {
 }
 
 func (h *stableOpMergeHeap) up(j int) {
-	for {
+	s := *h
+	item := s[j]
+	for j > 0 {
 		i := (j - 1) / 2
-		if i == j || !h.Less(j, i) {
+		if !stableOpMergeItemLess(item, s[i]) {
 			break
 		}
-		h.Swap(i, j)
+		s[j] = s[i]
 		j = i
 	}
+	s[j] = item
 }
 
 func (h *stableOpMergeHeap) down(i0, n int) bool {
+	s := *h
 	i := i0
+	item := s[i]
 	for {
 		j1 := 2*i + 1
 		if j1 >= n || j1 < 0 {
 			break
 		}
 		j := j1
-		if j2 := j1 + 1; j2 < n && h.Less(j2, j1) {
+		if j2 := j1 + 1; j2 < n && stableOpMergeItemLess(s[j2], s[j1]) {
 			j = j2
 		}
-		if !h.Less(j, i) {
+		if !stableOpMergeItemLess(s[j], item) {
 			break
 		}
-		h.Swap(i, j)
+		s[i] = s[j]
 		i = j
 	}
-	return i > i0
+	if i == i0 {
+		return false
+	}
+	s[i] = item
+	return true
 }
 
 func mergeCanonicalUnitRuns(unitRuns [][][]batch.Entry, out *canonicalFlushRun, emit func(batch.Entry) error) error {
@@ -418,29 +450,59 @@ func mergeCanonicalUnitRuns(unitRuns [][][]batch.Entry, out *canonicalFlushRun, 
 			heap = append(heap, opMergeItem{iter: it, priority: priority, key: it.Key()})
 		}
 	}
-	for i := len(heap)/2 - 1; i >= 0; i-- {
-		(&heap).down(i, len(heap))
-	}
+	(&heap).init()
 
 	plannedDeletes := 0
 	plannedPointOps := 0
-	for len(heap) > 0 {
-		top := heap.pop()
-		currentKey := top.key
-
-		for len(heap) > 0 {
-			next := heap.peek()
-			if next != nil && bytes.Equal(next.key, currentKey) {
-				shadowed := heap.pop()
-				out.shadowedPointOps++
-				shadowed.iter.Next()
-				if shadowed.iter.Valid() {
-					shadowed.key = shadowed.iter.Key()
-					heap.push(shadowed)
+	for len(heap) > 1 {
+		topKey := heap[0].key
+		hasShadow := bytes.Equal(heap[1].key, topKey) || (len(heap) > 2 && bytes.Equal(heap[2].key, topKey))
+		if !hasShadow {
+			entry := heap[0].iter.Entry()
+			if emit != nil {
+				if err := emit(entry); err != nil {
+					return err
 				}
-				continue
 			}
-			break
+			plannedPointOps++
+			if entry.Type == batch.OpDelete {
+				plannedDeletes++
+			}
+			heap[0].iter.Next()
+			if heap[0].iter.Valid() {
+				heap[0].key = heap[0].iter.Key()
+				(&heap).down(0, len(heap))
+			} else {
+				last := len(heap) - 1
+				heap[0] = heap[last]
+				heap[last] = opMergeItem{}
+				heap = heap[:last]
+				if len(heap) > 1 {
+					(&heap).down(0, len(heap))
+				}
+			}
+			continue
+		}
+
+		top := (&heap).pop()
+		currentKey := top.key
+		for len(heap) > 0 && bytes.Equal(heap[0].key, currentKey) {
+			out.shadowedPointOps++
+			heap[0].iter.Next()
+			if heap[0].iter.Valid() {
+				heap[0].key = heap[0].iter.Key()
+				if len(heap) > 1 {
+					(&heap).down(0, len(heap))
+				}
+			} else {
+				last := len(heap) - 1
+				heap[0] = heap[last]
+				heap[last] = opMergeItem{}
+				heap = heap[:last]
+				if len(heap) > 1 {
+					(&heap).down(0, len(heap))
+				}
+			}
 		}
 
 		entry := top.iter.Entry()
@@ -457,7 +519,26 @@ func mergeCanonicalUnitRuns(unitRuns [][][]batch.Entry, out *canonicalFlushRun, 
 		top.iter.Next()
 		if top.iter.Valid() {
 			top.key = top.iter.Key()
-			heap.push(top)
+			(&heap).push(top)
+		}
+	}
+	if len(heap) == 1 {
+		it := heap[0].iter
+		for {
+			entry := it.Entry()
+			if emit != nil {
+				if err := emit(entry); err != nil {
+					return err
+				}
+			}
+			plannedPointOps++
+			if entry.Type == batch.OpDelete {
+				plannedDeletes++
+			}
+			it.Next()
+			if !it.Valid() {
+				break
+			}
 		}
 	}
 	out.plannedPointOps = plannedPointOps
@@ -529,29 +610,66 @@ func mergeCanonicalStableIteratorUnits(units []flushUnit, out *canonicalFlushRun
 }
 
 func mergeCanonicalStableIteratorHeap(heap stableOpMergeHeap, out *canonicalFlushRun, emit func(batch.Entry) error) error {
-	for i := len(heap)/2 - 1; i >= 0; i-- {
-		(&heap).down(i, len(heap))
+	if len(heap) == 0 {
+		return nil
 	}
+	(&heap).init()
 
 	plannedDeletes := 0
 	plannedPointOps := 0
-	for len(heap) > 0 {
-		top := heap.pop()
-		currentKey := top.key
-
-		for len(heap) > 0 {
-			next := heap.peek()
-			if next != nil && bytes.Equal(next.key, currentKey) {
-				shadowed := heap.pop()
-				out.shadowedPointOps++
-				shadowed.iter.Next()
-				if shadowed.iter.Valid() {
-					shadowed.key = shadowed.iter.Key()
-					heap.push(shadowed)
+	for len(heap) > 1 {
+		// In a min-heap ordered by (key, priority), any shadowed duplicate of
+		// heap[0].key must appear at child index 1 or 2 first. When neither
+		// child matches, emit and advance heap[0] in place with a single
+		// sift-down instead of pop + push.
+		topKey := heap[0].key
+		hasShadow := bytes.Equal(heap[1].key, topKey) || (len(heap) > 2 && bytes.Equal(heap[2].key, topKey))
+		if !hasShadow {
+			entry := heap[0].iter.Entry()
+			if emit != nil {
+				if err := emit(entry); err != nil {
+					return err
 				}
-				continue
 			}
-			break
+			plannedPointOps++
+			if entry.Type == batch.OpDelete {
+				plannedDeletes++
+			}
+			heap[0].iter.Next()
+			if heap[0].iter.Valid() {
+				heap[0].key = heap[0].iter.Key()
+				(&heap).down(0, len(heap))
+			} else {
+				last := len(heap) - 1
+				heap[0] = heap[last]
+				heap[last] = stableOpMergeItem{}
+				heap = heap[:last]
+				if len(heap) > 1 {
+					(&heap).down(0, len(heap))
+				}
+			}
+			continue
+		}
+
+		top := (&heap).pop()
+		currentKey := top.key
+		for len(heap) > 0 && bytes.Equal(heap[0].key, currentKey) {
+			out.shadowedPointOps++
+			heap[0].iter.Next()
+			if heap[0].iter.Valid() {
+				heap[0].key = heap[0].iter.Key()
+				if len(heap) > 1 {
+					(&heap).down(0, len(heap))
+				}
+			} else {
+				last := len(heap) - 1
+				heap[0] = heap[last]
+				heap[last] = stableOpMergeItem{}
+				heap = heap[:last]
+				if len(heap) > 1 {
+					(&heap).down(0, len(heap))
+				}
+			}
 		}
 
 		entry := top.iter.Entry()
@@ -568,7 +686,27 @@ func mergeCanonicalStableIteratorHeap(heap stableOpMergeHeap, out *canonicalFlus
 		top.iter.Next()
 		if top.iter.Valid() {
 			top.key = top.iter.Key()
-			heap.push(top)
+			(&heap).push(top)
+		}
+	}
+	if len(heap) == 1 {
+		it := heap[0].iter
+		for {
+			entry := it.Entry()
+			if emit != nil {
+				if err := emit(entry); err != nil {
+					return err
+				}
+			}
+			plannedPointOps++
+			if entry.Type == batch.OpDelete {
+				plannedDeletes++
+			}
+			it.Next()
+			if !it.Valid() {
+				break
+			}
+			_ = it.Key()
 		}
 	}
 	out.plannedPointOps = plannedPointOps

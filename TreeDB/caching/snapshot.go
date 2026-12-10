@@ -85,12 +85,18 @@ func getSnapshot() *Snapshot {
 	return snap
 }
 
-// newActiveCOWSnapshot initializes an active exported Snapshot handle directly
+// newActiveSnapshot initializes an active exported Snapshot handle directly
 // without acquiring iteratorMu twice on the unshared freshly allocated struct.
-func newActiveCOWSnapshot() *Snapshot {
+func newActiveSnapshot() *Snapshot {
 	snap := &Snapshot{}
 	snap.generation.Store(1)
 	return snap
+}
+
+// newActiveCOWSnapshot initializes an active exported Snapshot handle directly
+// without acquiring iteratorMu twice on the unshared freshly allocated struct.
+func newActiveCOWSnapshot() *Snapshot {
+	return newActiveSnapshot()
 }
 
 func activateSnapshot(snap *Snapshot) *Snapshot {
@@ -122,10 +128,12 @@ func putSnapshot(snap *Snapshot) {
 	snap.rootSystem = rootDomainSnapshot{}
 	snap.rootIterator = rootDomainSnapshot{}
 	snap.publishedRoots = nil
-	snap.iteratorMu.Lock()
-	clear(snap.iterators)
-	snap.closed.Store(true)
-	snap.iteratorMu.Unlock()
+	if len(snap.iterators) != 0 || !snap.closed.Load() {
+		snap.iteratorMu.Lock()
+		clear(snap.iterators)
+		snap.closed.Store(true)
+		snap.iteratorMu.Unlock()
+	}
 	// Do not make the exported handle reusable. A stale alias must remain closed.
 }
 
@@ -158,16 +166,18 @@ func snapshotRootDomainStaticBlocksBackendFastPath(snap rootDomainSnapshot) bool
 	return len(snap.immutables) != 0 || rootDomainSnapshotHasPublishedState(snap)
 }
 
-func memtableViewAllowsBackendSnapshotFastPath(view *memtableView) bool {
+func (db *DB) memtableViewAllowsBackendSnapshotFastPath(view *memtableView) bool {
 	if view == nil {
 		return false
 	}
 	if len(view.queue) != 0 || view.publishedRoots != nil {
 		return false
 	}
-	for _, mt := range view.mutables {
-		if mt != nil && mt.Len() != 0 {
-			return false
+	if db == nil || db.mutableBytes.Load() != 0 || !view.mutablesInitiallyEmpty || db.mutableDirtySeq.Load() != view.mutablesEmptyAtSeq {
+		for _, mt := range view.mutables {
+			if mt != nil && mt.Len() != 0 {
+				return false
+			}
 		}
 	}
 	pointSnapshots := view.rootSnapshotShards
@@ -181,6 +191,10 @@ func memtableViewAllowsBackendSnapshotFastPath(view *memtableView) bool {
 	}
 	return !snapshotRootDomainBlocksBackendFastPath(view.rootSystem) &&
 		!snapshotRootDomainBlocksBackendFastPath(view.rootIterator)
+}
+
+func memtableViewAllowsBackendSnapshotFastPath(view *memtableView) bool {
+	return (*DB)(nil).memtableViewAllowsBackendSnapshotFastPath(view)
 }
 
 func (db *DB) backendReadValueLogCleanForSnapshotFastPath() bool {
@@ -205,8 +219,11 @@ func (db *DB) AcquireBackendSnapshotFastPath() *backenddb.Snapshot {
 	if !db.backendReadValueLogCleanForSnapshotFastPath() {
 		return nil
 	}
+	if cur := db.memtables.Load(); cur == nil || len(cur.queue) != 0 || cur.publishedRoots != nil {
+		return nil
+	}
 	view := db.retainMemtableViewUntracked()
-	if !memtableViewAllowsBackendSnapshotFastPath(view) {
+	if !db.memtableViewAllowsBackendSnapshotFastPath(view) {
 		db.releaseUntrackedMemtableView(view)
 		return nil
 	}
@@ -248,17 +265,17 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 		if state, ok := backendSnap.StateToken(); ok {
 			backendRootID = state.RootPageID
 		}
-		snap := getSnapshot()
+		snap := newActiveSnapshot()
 		snap.db = db
 		snap.backend = backendSnap
 		snap.backendRootID = backendRootID
 		snap.backendFallback = backendSnapshotLookup{db: db, snapshot: backendSnap, rootID: backendRootID}
-		return activateSnapshot(snap)
+		return snap
 	}
 
 	view := db.retainMemtableView()
 	needsRotate := db.mutableBytes.Load() > 0
-	if !needsRotate && view != nil {
+	if !needsRotate && view != nil && !(view.mutablesInitiallyEmpty && db.mutableDirtySeq.Load() == view.mutablesEmptyAtSeq) {
 		for _, mt := range view.mutables {
 			if mt != nil && mt.Len() != 0 {
 				needsRotate = true
@@ -350,7 +367,7 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 	if state, ok := backendSnap.StateToken(); ok {
 		backendRootID = state.RootPageID
 	}
-	snap := getSnapshot()
+	snap := newActiveSnapshot()
 	snap.db = db
 	snap.view = view
 	snap.backend = backendSnap
@@ -364,7 +381,7 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 	if snap.publishedRoots == nil {
 		db.rootPublishStats.backendFallbacks.Add(1)
 	}
-	return activateSnapshot(snap)
+	return snap
 }
 
 func (s *Snapshot) Pager() *pager.Pager {
@@ -410,9 +427,16 @@ func (s *Snapshot) Close() error {
 		return nil
 	}
 	s.readState.Or(snapshotReadClosedBit)
-	s.invalidateBoundIteratorsLocked()
+	if len(s.iterators) != 0 || s.cowIterators != nil {
+		s.invalidateBoundIteratorsLocked()
+	}
+	shouldFinalize := len(s.iterators) == 0 && s.cowIteratorCount == 0 &&
+		s.readState.Load() == snapshotReadClosedBit && s.finalized.CompareAndSwap(false, true)
 	s.iteratorMu.Unlock()
-	return s.finalizeCloseIfUnreferenced()
+	if !shouldFinalize {
+		return nil
+	}
+	return s.finalizeClosed()
 }
 
 func (s *Snapshot) finalizeCloseIfUnreferenced() error {
@@ -422,6 +446,10 @@ func (s *Snapshot) finalizeCloseIfUnreferenced() error {
 		return nil
 	}
 	s.iteratorMu.Unlock()
+	return s.finalizeClosed()
+}
+
+func (s *Snapshot) finalizeClosed() error {
 	var err error
 	if s.cowCut != nil {
 		s.cowDomainsLazy.Store(false)
