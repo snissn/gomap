@@ -121,3 +121,76 @@ func TestIterator_ReusesNodeKeyScratchAcrossLeaves_7096(t *testing.T) {
 		t.Fatalf("AllocsPerRun = %.1f across %d prefix-compressed leaves, want <= 4", allocs, leafCount)
 	}
 }
+
+func TestIterator_SeekBorrowedUnsafeKeyLongPrefix_7096(t *testing.T) {
+	p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 65536)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer p.Close()
+
+	rootID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("pager.Alloc: %v", err)
+	}
+	data, err := p.Get(rootID)
+	if err != nil {
+		t.Fatalf("pager.Get: %v", err)
+	}
+
+	prefix := bytes.Repeat([]byte("p"), 150)
+	keys := make([][]byte, 10)
+	b := node.NewBuilderWithOptions(data, page.PageTypeLeaf, node.BuilderOptions{
+		LeafPrefixCompression: true,
+	})
+	b.SetPageID(rootID)
+	for i := range keys {
+		keys[i] = append(append([]byte(nil), prefix...), []byte(fmt.Sprintf("/%04d", i))...)
+		if err := b.AddLeafEntry(keys[i], keys[i], node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry(%d): %v", i, err)
+		}
+	}
+	b.Finish()
+
+	tr := tree.New(p, nil, rootID)
+
+	// Forward iterator: advance to /0007 and Seek(it.UnsafeKey()).
+	it := tr.Iterator(nil, nil)
+	defer it.Close()
+	for i := 0; i < 7; i++ {
+		if !it.Valid() {
+			t.Fatalf("forward iter invalid at %d", i)
+		}
+		it.Next()
+	}
+	if !it.Valid() || !bytes.Equal(it.UnsafeKey(), keys[7]) {
+		t.Fatalf("before Seek: got %q, want %q", it.UnsafeKey(), keys[7])
+	}
+	it.Seek(it.UnsafeKey())
+	if err := it.Error(); err != nil {
+		t.Fatalf("forward Seek error: %v", err)
+	}
+	if !it.Valid() || !bytes.Equal(it.UnsafeKey(), keys[7]) {
+		t.Fatalf("after forward Seek(UnsafeKey): got %q, want %q", it.UnsafeKey(), keys[7])
+	}
+
+	// Reverse iterator: advance to /0007 and Seek(it.UnsafeKey()).
+	rit := tr.ReverseIterator(nil, nil)
+	defer rit.Close()
+	for i := 9; i > 7; i-- {
+		if !rit.Valid() {
+			t.Fatalf("reverse iter invalid at %d", i)
+		}
+		rit.Next()
+	}
+	if !rit.Valid() || !bytes.Equal(rit.UnsafeKey(), keys[7]) {
+		t.Fatalf("before reverse Seek: got %q, want %q", rit.UnsafeKey(), keys[7])
+	}
+	rit.Seek(rit.UnsafeKey())
+	if err := rit.Error(); err != nil {
+		t.Fatalf("reverse Seek error: %v", err)
+	}
+	if !rit.Valid() || !bytes.Equal(rit.UnsafeKey(), keys[7]) {
+		t.Fatalf("after reverse Seek(UnsafeKey): got %q, want %q", rit.UnsafeKey(), keys[7])
+	}
+}

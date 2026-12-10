@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/node"
@@ -1093,10 +1094,33 @@ func (it *Iterator) Close() error {
 	return nil
 }
 
+func sliceOverlapsBacking(a, b []byte) bool {
+	if len(a) == 0 || cap(b) == 0 {
+		return false
+	}
+	bFull := b[:cap(b)]
+	aStart := uintptr(unsafe.Pointer(&a[0]))
+	aEnd := aStart + uintptr(len(a))
+	bStart := uintptr(unsafe.Pointer(&bFull[0]))
+	bEnd := bStart + uintptr(len(bFull))
+	return aStart < bEnd && bStart < aEnd
+}
+
+func (it *Iterator) preserveAliasedSeekKey(key []byte) []byte {
+	if it == nil || it.owned || len(key) == 0 {
+		return key
+	}
+	if sliceOverlapsBacking(key, it.nodeKeyScratch) || sliceOverlapsBacking(key, it.currKey) {
+		return append([]byte(nil), key...)
+	}
+	return key
+}
+
 func (it *Iterator) Seek(key []byte) {
 	if it.emptyDomain {
 		return
 	}
+	key = it.preserveAliasedSeekKey(key)
 	if it.reverse {
 		it.seekReverse(key)
 		return
