@@ -601,38 +601,57 @@ func (w *Writer) writev(parts [][]byte) error {
 	return err
 }
 
-func (w *Writer) deferOrCloseFixedMmap(state *fixedWAL, syncCurrent bool) error {
-	if state == nil || len(state.mmap) == 0 {
+type fixedWALPendingMmapSync struct {
+	done chan struct{}
+	err  error
+}
+
+func (p *fixedWALPendingMmapSync) wait() error {
+	if p == nil {
 		return nil
+	}
+	<-p.done
+	return p.err
+}
+
+func (w *Writer) deferOrCloseFixedMmap(state *fixedWAL, syncCurrent bool) (*fixedWALPendingMmapSync, error) {
+	if state == nil || len(state.mmap) == 0 {
+		return nil, nil
 	}
 	if !state.mmapDirty || !fixedWALNeedsMsyncBeforeBarrier() {
 		state.closeMmap()
-		return nil
+		return nil, nil
 	}
 	if syncCurrent {
+		if err := w.waitPendingMmapSync(); err != nil {
+			return nil, err
+		}
 		if err := state.syncMappedIfDirty(); err != nil {
-			return err
+			return nil, err
 		}
 		state.closeMmap()
-		return nil
+		return nil, nil
 	}
 	mapped, end := state.detachMmapForAsyncSync()
 	if len(mapped) == 0 {
-		return nil
+		return nil, nil
 	}
+	pending := &fixedWALPendingMmapSync{done: make(chan struct{})}
 	msyncFn := fixedWALMsyncFn
 	w.pendingMmapSyncWG.Add(1)
 	go func() {
 		defer w.pendingMmapSyncWG.Done()
+		defer close(pending.done)
 		err := msyncFn(mapped, end)
 		unmapFixedWAL(mapped)
 		if err != nil {
+			pending.err = err
 			w.pendingMmapSyncMu.Lock()
 			w.pendingMmapSyncErr = errors.Join(w.pendingMmapSyncErr, err)
 			w.pendingMmapSyncMu.Unlock()
 		}
 	}()
-	return nil
+	return pending, nil
 }
 
 func (w *Writer) waitPendingMmapSync() error {
@@ -1057,7 +1076,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	}
 	old, oldFixed := w.f, w.fixed
 	if oldFixed != nil {
-		if err := w.deferOrCloseFixedMmap(oldFixed, syncCurrent); err != nil {
+		if _, err := w.deferOrCloseFixedMmap(oldFixed, syncCurrent); err != nil {
 			return preInstall, errors.Join(err, file.Close())
 		}
 	}
