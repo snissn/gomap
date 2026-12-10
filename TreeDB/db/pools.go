@@ -418,9 +418,11 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 		s.iteratorMu.Lock()
 		clear(s.iterators)
 	}
-	s.readState.Store(snapshotReadClosedBit)
+	s.markReadStripesClosed()
 	s.closed.Store(true)
-	s.finalized.Store(false)
+	if oneShot {
+		s.finalized.Store(false)
+	}
 	if !oneShot {
 		s.iteratorMu.Unlock()
 	}

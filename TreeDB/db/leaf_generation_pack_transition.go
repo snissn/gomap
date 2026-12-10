@@ -83,14 +83,16 @@ func (t LeafGenerationPackTransition) Validate(before, after *Snapshot) error {
 		t.after.MaxEntryRevision != t.before.MaxEntryRevision {
 		return ErrRootPublicationBasisMismatch
 	}
-	if err := before.beginRead(); err != nil {
+	beforeStripe, err := before.beginRead()
+	if err != nil {
 		return ErrRootPublicationBasisMismatch
 	}
-	defer before.endRead()
-	if err := after.beginRead(); err != nil {
+	defer before.endRead(beforeStripe)
+	afterStripe, err := after.beginRead()
+	if err != nil {
 		return ErrRootPublicationBasisMismatch
 	}
-	defer after.endRead()
+	defer after.endRead(afterStripe)
 	if before.db != t.db || after.db != t.db || before.idx != t.idx || after.idx != t.idx {
 		return ErrRootPublicationBasisMismatch
 	}

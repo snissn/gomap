@@ -577,7 +577,8 @@ func (f *primaryBorrowedCohortFixture) retention(tb testing.TB) map[string]int64
 		if value, err := loan.snapshot.Get(f.keys[0]); err != nil || !bytes.Equal(value, f.value) {
 			return fmt.Errorf("held old cohort read: %w", err)
 		}
-		if err := loan.snapshot.beginRead(); err != nil {
+		readStripe, err := loan.snapshot.beginRead()
+		if err != nil {
 			return err
 		}
 		if err := loan.snapshot.Close(); err != nil {
@@ -597,7 +598,7 @@ func (f *primaryBorrowedCohortFixture) retention(tb testing.TB) map[string]int64
 			}
 		}
 		start := time.Now()
-		loan.snapshot.endRead()
+		loan.snapshot.endRead(readStripe)
 		cost["last-reader-cleanup-ns"] = time.Since(start).Nanoseconds()
 		// The descriptor scope is still a real governor/physical callback edge.
 		cost["scope-after-reader-governor-bytes"] = int64(f.budget.Stats().ExternalBytes)
@@ -760,7 +761,8 @@ func TestPrimaryBorrowedCohortRebuildFailureReleasesPrivateManifests(t *testing.
 		if value, err := loan.snapshot.Get(f.keys[0]); err != nil || !bytes.Equal(value, f.value) {
 			return fmt.Errorf("refused rebuild changed original reader: %w", err)
 		}
-		if err := loan.snapshot.beginRead(); err != nil {
+		readStripe, err := loan.snapshot.beginRead()
+		if err != nil {
 			return err
 		}
 		if err := loan.snapshot.Close(); err != nil {
@@ -777,7 +779,7 @@ func TestPrimaryBorrowedCohortRebuildFailureReleasesPrivateManifests(t *testing.
 				return err
 			}
 		}
-		loan.snapshot.endRead()
+		loan.snapshot.endRead(readStripe)
 		for _, token := range tokens {
 			if err := f.verifyOriginalCohortToken(token, originalFiles[token]); err != nil {
 				return err

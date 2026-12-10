@@ -132,7 +132,7 @@ func TestCOWFixedScratchPointKeepsOneReadPinAcrossClose(t *testing.T) {
 		defer close(done)
 		var keyScratch, leafScratch [page.PageSize]byte
 		readLeaf := func(_ page.LeafLogPtr, dst []byte, record PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error) {
-			entered <- s.readState.Load() &^ snapshotReadClosedBit
+			entered <- s.readStateSummary() &^ snapshotReadClosedBit
 			<-resume
 			data, err := record.ReadPage(make([]byte, record.Shape().RecordBytes), nil, dst, nil)
 			return data, tree.LeafLogPageReadState{}, err
@@ -159,7 +159,7 @@ func TestCOWFixedScratchPointKeepsOneReadPinAcrossClose(t *testing.T) {
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.readState.Load(); got != snapshotReadClosedBit|1 || s.finalized.Load() || d.stableIndexCaptures.Load() != 1 {
+	if got := s.readStateSummary(); got != snapshotReadClosedBit|1 || s.finalized.Load() || d.stableIndexCaptures.Load() != 1 {
 		t.Fatalf("close released the admitted reader: read state=%x finalized=%t captures=%d", got, s.finalized.Load(), d.stableIndexCaptures.Load())
 	}
 	var keyScratch, leafScratch [page.PageSize]byte
@@ -171,7 +171,7 @@ func TestCOWFixedScratchPointKeepsOneReadPinAcrossClose(t *testing.T) {
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	if got := s.readState.Load(); got != snapshotReadClosedBit || !s.cleanupFinished || s.cleanupErr != nil || d.stableIndexCaptures.Load() != 0 {
+	if got := s.readStateSummary(); got != snapshotReadClosedBit || !s.cleanupFinished || s.cleanupErr != nil || d.stableIndexCaptures.Load() != 0 {
 		t.Fatalf("read did not finalize the closed capture: read state=%x finished=%t cleanup=%v captures=%d", got, s.cleanupFinished, s.cleanupErr, d.stableIndexCaptures.Load())
 	}
 }

@@ -1902,7 +1902,7 @@ type Snapshot struct {
 	closed               atomic.Bool
 	generation           atomic.Uint64
 	finalized            atomic.Bool
-	readState            atomic.Uint64
+	readStripes          [snapshotReadStripeCount]snapshotReadStripe
 	iteratorMu           sync.Mutex
 	iterators            map[*snapshotBoundIterator]struct{}
 	foregroundReadMarked bool
@@ -1945,10 +1945,11 @@ func registryHintFromSnapshot(s *Snapshot) int {
 }
 
 func (s *Snapshot) Pager() *pager.Pager {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	if s.idx == nil {
 		return nil
 	}
@@ -1956,19 +1957,21 @@ func (s *Snapshot) Pager() *pager.Pager {
 }
 
 func (s *Snapshot) State() *DBState {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return cloneDBState(s.state)
 }
 
 // StateToken returns the immutable scalar state pinned by the snapshot.
 func (s *Snapshot) StateToken() (StateToken, bool) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return StateToken{}, false
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return stateTokenFromState(s.state)
 }
 
@@ -2224,7 +2227,7 @@ func (db *DB) captureSnapshotForReadWithValueLogPublicationLockHeld(snap *Snapsh
 		snap.iteratorMu.Lock()
 	}
 	snap.closed.Store(false)
-	snap.readState.Store(0)
+	snap.resetReadStripes()
 	if !oneShot {
 		snap.iteratorMu.Unlock()
 	}
@@ -2447,7 +2450,7 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 	snap.tree.SetNegativeFilter(view.negativeFilter)
 	snap.iteratorMu.Lock()
 	snap.closed.Store(false)
-	snap.readState.Store(0)
+	snap.resetReadStripes()
 	snap.iteratorMu.Unlock()
 	return snap, nil
 }
@@ -2567,7 +2570,7 @@ func (s *Snapshot) closeRead(oneShot bool) error {
 		}
 		return nil
 	}
-	s.readState.Or(snapshotReadClosedBit)
+	s.markReadStripesClosed()
 	if !oneShot {
 		s.invalidateBoundIteratorsLocked()
 		s.iteratorMu.Unlock()
@@ -2583,7 +2586,7 @@ func (s *Snapshot) finalizeCloseRead(oneShot bool) error {
 	if !oneShot {
 		s.iteratorMu.Lock()
 	}
-	if len(s.iterators) != 0 || s.readState.Load() != snapshotReadClosedBit || !s.finalized.CompareAndSwap(false, true) {
+	if len(s.iterators) != 0 || !s.allReadStripesClosedAndZero() || !s.finalized.CompareAndSwap(false, true) {
 		if !oneShot {
 			s.iteratorMu.Unlock()
 		}
@@ -6034,30 +6037,33 @@ func (db *DB) Prune() {
 
 // Get returns value from snapshot.
 func (s *Snapshot) Get(key []byte) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.Get(normalizeRawKVPointKey(key))
 }
 
 // GetAppend appends the value for key to dst and returns the grown slice.
 // If key is not found, it returns dst and tree.ErrKeyNotFound.
 func (s *Snapshot) GetAppend(key, dst []byte) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return dst, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.GetAppend(normalizeRawKVPointKey(key), dst)
 }
 
 // GetVersionedAppend appends the value for key to dst and returns the native
 // entry revision stored with the visible leaf entry.
 func (s *Snapshot) GetVersionedAppend(key, dst []byte) ([]byte, page.EntryRevision, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return dst, page.LegacyEntryRevision, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.GetVersionedAppend(normalizeRawKVPointKey(key), dst)
 }
 
@@ -6082,10 +6088,11 @@ func (s *Snapshot) GetVersioned(key []byte) ([]byte, page.EntryRevision, error) 
 // GetManyView calls fn once for each key with a read-only value view.
 // Values are valid until fn returns and must be copied before retaining.
 func (s *Snapshot) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	keys = normalizeRawKVPointKeys(keys)
 	return s.tree.GetManyView(keys, fn)
 }
@@ -6093,43 +6100,48 @@ func (s *Snapshot) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 // GetUnsafe returns a zero-copy view of the value from the snapshot.
 // The slice is valid until the snapshot is closed.
 func (s *Snapshot) GetUnsafe(key []byte) ([]byte, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.GetUnsafe(normalizeRawKVPointKey(key))
 }
 
 func (s *Snapshot) Has(key []byte) (bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return false, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.Has(normalizeRawKVPointKey(key))
 }
 
 func (s *Snapshot) HasMany(keys [][]byte) ([]bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.HasMany(normalizeRawKVPointKeys(keys))
 }
 
 func (s *Snapshot) HasPrefixes(prefixes [][]byte) ([]bool, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return nil, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.HasPrefixes(prefixes)
 }
 
 // GetEntry returns the persisted leaf entry for key.
 func (s *Snapshot) GetEntry(key []byte) (node.LeafEntry, error) {
-	if err := s.beginRead(); err != nil {
+	readStripe, err := s.beginRead()
+	if err != nil {
 		return node.LeafEntry{}, err
 	}
-	defer s.endRead()
+	defer s.endRead(readStripe)
 	return s.tree.GetEntry(normalizeRawKVPointKey(key))
 }
 

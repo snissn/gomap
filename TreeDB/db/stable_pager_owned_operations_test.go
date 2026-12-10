@@ -30,17 +30,18 @@ func TestOwnedPagerOperationWaitsForActualSnapshotFinalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		t.Fatal(err)
 	}
 	token.Release()
 	if got := db.stableIndexCaptures.Load(); got != 1 {
 		t.Fatalf("capture released before last actual reader: count=%d", got)
 	}
-	if snapshot.primaryRoot == nil || snapshot.readState.Load() != snapshotReadClosedBit+1 {
+	if snapshot.primaryRoot == nil || snapshot.readStateSummary() != snapshotReadClosedBit+1 {
 		t.Fatal("retained Snapshot state lost")
 	}
-	snapshot.endRead()
+	snapshot.endRead(readStripe)
 	if snapshot.treePager != nil || snapshot.treeRoot != 0 || len(snapshot.rootTrees) != 0 {
 		t.Fatal("actual completed capture retained tree/pager aliases after refund")
 	}
@@ -115,12 +116,13 @@ func TestOwnedPagerOperationFinalReaderAndExportedHandleRace(t *testing.T) {
 			t.Fatal(err)
 		}
 		operations := snapshot.stablePagerCompletion
-		if err = snapshot.beginRead(); err != nil {
+		readStripe, err := snapshot.beginRead()
+		if err != nil {
 			t.Fatal(err)
 		}
 		gate, releaseDone, readDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		go func() { <-gate; token.Release(); close(releaseDone) }()
-		go func() { <-gate; snapshot.endRead(); close(readDone) }()
+		go func() { <-gate; snapshot.endRead(readStripe); close(readDone) }()
 		close(gate)
 		<-releaseDone
 		<-readDone
@@ -303,7 +305,8 @@ func TestOwnedPagerLegacyChildUsesSuppliedOwnerUntilActualCompletion(t *testing.
 	if operations == nil || operations.MetadataOwner() != &metadata {
 		t.Fatal("supplied owner not bound")
 	}
-	if err = snapshot.beginRead(); err != nil {
+	readStripe, err := snapshot.beginRead()
+	if err != nil {
 		t.Fatal(err)
 	}
 	token.Release()
@@ -313,7 +316,7 @@ func TestOwnedPagerLegacyChildUsesSuppliedOwnerUntilActualCompletion(t *testing.
 	if err = snapshot.Close(); err != nil {
 		t.Fatal(err)
 	}
-	snapshot.endRead()
+	snapshot.endRead(readStripe)
 	if metadata.Bytes() != baseline || d.stableIndexCaptures.Load() != 0 {
 		t.Fatalf("completed capture leaked: bytes=%d count=%d", metadata.Bytes(), d.stableIndexCaptures.Load())
 	}
