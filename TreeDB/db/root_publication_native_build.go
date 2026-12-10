@@ -3,8 +3,11 @@ package db
 import (
 	"context"
 	"errors"
+	"runtime"
+	"sync"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
+	"github.com/snissn/gomap/TreeDB/internal/adaptive"
 	"github.com/snissn/gomap/TreeDB/internal/bulk"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
@@ -13,6 +16,87 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/tree"
 )
+
+type nativeLeafLaneSlotPool struct {
+	mu   sync.Mutex
+	used []bool
+	rr   uint64
+}
+
+var nativeOrderedRootLeafLaneSlots nativeLeafLaneSlotPool
+
+func (p *nativeLeafLaneSlotPool) acquire(maxSlots int) (laneIdx int, tracked bool) {
+	if maxSlots <= 1 {
+		return 0, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.used) < maxSlots {
+		grown := make([]bool, maxSlots)
+		copy(grown, p.used)
+		p.used = grown
+	}
+	for i := 0; i < maxSlots; i++ {
+		if !p.used[i] {
+			p.used[i] = true
+			return i, true
+		}
+	}
+	slot := int(p.rr % uint64(maxSlots))
+	p.rr++
+	return slot, false
+}
+
+func (p *nativeLeafLaneSlotPool) release(laneIdx int, tracked bool) {
+	if !tracked || laneIdx < 0 {
+		return
+	}
+	p.mu.Lock()
+	if laneIdx < len(p.used) {
+		p.used[laneIdx] = false
+	}
+	p.mu.Unlock()
+}
+
+func leafPageLogSupportsConcurrentNativeOrderedRootBuilds(log bulk.LeafPageAppender) bool {
+	if log == nil {
+		return false
+	}
+	concurrent, ok := log.(LeafPageConcurrentAppendLog)
+	if !ok || !concurrent.ConcurrentLeafPageAppends() {
+		return false
+	}
+	if _, hasRecLen := log.(leafPageLogRecordLengthProvider); hasRecLen {
+		return false
+	}
+	if wrapped, ok := log.(*leafPageLogWithRecordLengthHints); ok {
+		if wrapped.inner == nil {
+			return false
+		}
+		if _, hasRecLen := wrapped.inner.(leafPageLogRecordLengthProvider); hasRecLen {
+			return false
+		}
+	}
+	return true
+}
+
+func selectNativeOrderedRootLeafPageLog(db *DB, base bulk.LeafPageAppender, workerIndex int, skipReadCache bool) bulk.LeafPageAppender {
+	if base == nil {
+		return nil
+	}
+	selected := base
+	if provider, ok := selected.(LeafPageLogLaneProvider); ok {
+		if lane, ok := provider.LeafPageLogLane(workerIndex); ok && lane != nil {
+			selected = lane
+		}
+	}
+	if skipReadCache && db != nil && db.nativeSemanticActive.Load() {
+		if hintLog, ok := selected.(*leafPageLogWithRecordLengthHints); ok {
+			selected = hintLog.withoutReadCache()
+		}
+	}
+	return selected
+}
 
 // MarkNativeSemanticBuildRecoveryRequired fences the original backend before
 // abandoning a failed materialization of an already installed logical plan.
@@ -30,35 +114,173 @@ func (db *DB) MarkNativeSemanticRecoveryRequired() {
 	db.MarkCommandWALRecoveryRequired()
 }
 
+// SupportsConcurrentNativeOrderedRootBuilds reports whether independent
+// non-system native ordered root builds in this group may execute concurrently
+// across worker goroutines.
+func (group *RootPublicationBuildGroup) SupportsConcurrentNativeOrderedRootBuilds() bool {
+	if group == nil {
+		return false
+	}
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	return group.supportsConcurrentNativeOrderedRootBuildsLocked()
+}
+
+func (group *RootPublicationBuildGroup) supportsConcurrentNativeOrderedRootBuildsLocked() bool {
+	if group == nil || group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil {
+		return false
+	}
+	if durabilitycut.Enabled() {
+		return false
+	}
+	if group.db.indexOuterLeavesInValueLog {
+		return leafPageLogSupportsConcurrentNativeOrderedRootBuilds(group.db.leafPageLog)
+	}
+	if group.db.leafPageLog != nil && !leafPageLogSupportsConcurrentNativeOrderedRootBuilds(group.db.leafPageLog) {
+		return false
+	}
+	return true
+}
+
+func (group *RootPublicationBuildGroup) supportsConcurrentNativeOrderedRootBuildsForOptionsLocked(opts orderedRootPublishOptions) bool {
+	if durabilitycut.Enabled() {
+		return false
+	}
+	if opts.outerLeavesInValueLog {
+		return leafPageLogSupportsConcurrentNativeOrderedRootBuilds(opts.leafPageLog)
+	}
+	return true
+}
+
+func (group *RootPublicationBuildGroup) markFailed() {
+	if group == nil {
+		return
+	}
+	group.mu.Lock()
+	group.failed = true
+	group.mu.Unlock()
+}
+
+func (group *RootPublicationBuildGroup) pinValueLogSegmentConcurrent(fileID uint32) error {
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil {
+		return ErrNativeSemanticUnsupported
+	}
+	group.pinValueLogSegmentLocked(fileID)
+	return nil
+}
+
 // BuildNativeOrderedRoot builds a captured native projection within the SAME
 // physical build group as raw effects. Input owns its immutable base root and
 // bounded delta; this never samples a live collection catalog or publishes.
 func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRootDeltaBatchPublishInput) (uint64, error) {
+	if group == nil {
+		return 0, errors.New("invalid captured native root build")
+	}
+	group.mu.Lock()
+	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil || input.Delta == nil {
+		group.mu.Unlock()
+		return 0, errors.New("invalid captured native root build")
+	}
+	opts, err := group.db.orderedRootPublishOptionsForPolicy(input.StoragePolicy)
+	if err != nil {
+		group.mu.Unlock()
+		return 0, err
+	}
+	if !group.supportsConcurrentNativeOrderedRootBuildsForOptionsLocked(opts) {
+		defer group.mu.Unlock()
+		return group.buildNativeOrderedRootLocked(input, false)
+	}
+	// Pin submitted pointers before releasing group.mu and starting fallible
+	// physical construction. Oversized values promoted below are pinned inside
+	// appendNativeValueLogValuesConcurrent's protect callback.
+	if input.Delta.HasValueLogPointers() {
+		for _, entry := range input.Delta.OrderedEntries() {
+			if entry.Type == batchpkg.OpPut && entry.IsPtr && page.IsValueLogFileID(entry.ValuePtr.FileID) {
+				group.pinValueLogSegmentLocked(entry.ValuePtr.FileID)
+			}
+		}
+	}
+	group.pinBatchValueLogSegmentsLocked(input.Delta)
+	db := group.db
+	idx := group.idx
+	tracker := group.tracker
+	baseSeq := group.baseSeq
+	collectRefDelta := db.shouldCollectValueLogRefDelta(baseSeq)
+	group.mu.Unlock()
+
+	if !input.Delta.IsEmpty() {
+		if err := promoteOversizedNativeDeltaEntriesWithAppender(db, input.Delta, input.CheckInlineThreshold, group.appendNativeValueLogValuesConcurrent); err != nil {
+			group.markFailed()
+			return 0, err
+		}
+	}
+	if opts.outerLeavesInValueLog {
+		laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(max(1, runtime.GOMAXPROCS(0)))
+		defer nativeOrderedRootLeafLaneSlots.release(laneIdx, tracked)
+		opts.leafPageLog = selectNativeOrderedRootLeafPageLog(db, opts.leafPageLog, laneIdx, true)
+	}
+	// Native roots use the existing ordered-root DATA builder. PRIMARY private
+	// construction belongs only to the group's raw user-root path.
+	root, retired, metrics, result, err := db.publishOrderedRootDeltaBatchWithAllocatorResult(idx, input.BaseRoot, input.Delta, opts, tracker, tracker, input.IncludeDeletedOnColdBuild, collectRefDelta)
+	if err != nil {
+		group.markFailed()
+		return 0, err
+	}
+	delta, err := db.buildAppliedOrderedRootDeltaBatchValueLogRefDeltaWithOuterLeaves(idx, baseSeq, input, orderedRootDeltaBatchGroupApplyResult{rootID: root, retired: retired, metrics: metrics, applyResult: result}, opts.outerLeavesInValueLog)
+	if err != nil {
+		group.markFailed()
+		return 0, err
+	}
+
 	group.mu.Lock()
 	defer group.mu.Unlock()
-	return group.buildNativeOrderedRootLocked(input, false)
+	if group.closed || group.failed {
+		releaseValueLogRefDelta(delta)
+		return 0, errors.New("invalid captured native root build")
+	}
+	group.commitNativeOrderedRootLocked(input, root, retired, metrics, delta, collectRefDelta)
+	return root, nil
 }
 
 // BuildNativeOrderedRootColdScan builds a cold (BaseRoot == 0) native ordered
 // root directly from a push-based sorted entry scan, avoiding intermediate
 // batch.Batch materialization.
 func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input OrderedRootColdScanPublishInput) (uint64, error) {
+	if group == nil {
+		return 0, errors.New("invalid captured native root cold build")
+	}
 	group.mu.Lock()
-	defer group.mu.Unlock()
-	if group == nil || group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil || input.Scan == nil {
+	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil || input.Scan == nil {
+		group.mu.Unlock()
 		return 0, errors.New("invalid captured native root cold build")
 	}
 	if input.EntryCount <= 0 {
+		group.mu.Unlock()
 		return 0, nil
 	}
 	opts, err := group.db.orderedRootPublishOptionsForPolicy(input.StoragePolicy)
 	if err != nil {
+		group.mu.Unlock()
 		return 0, err
 	}
 	if opts.outerLeavesInValueLog && opts.leafPageLog == nil {
+		group.mu.Unlock()
 		return 0, errors.New("ordered root value-log leaf storage requires a leaf page log")
 	}
-	group.db.observeOrderedRootSpanNativeEligibility(group.db.orderedRootSpanNativeEligibility(orderedRootSpanNativeEligibilityRequest{
+	db := group.db
+	idx := group.idx
+	tracker := group.tracker
+	baseSeq := group.baseSeq
+	concurrent := group.supportsConcurrentNativeOrderedRootBuildsForOptionsLocked(opts)
+	if concurrent {
+		group.mu.Unlock()
+	} else {
+		defer group.mu.Unlock()
+	}
+
+	db.observeOrderedRootSpanNativeEligibility(db.orderedRootSpanNativeEligibility(orderedRootSpanNativeEligibilityRequest{
 		Route:          OrderedRootSpanNativeRouteOverlayColdBuild,
 		Context:        "ordered-root cold scan build",
 		DeltaOps:       input.EntryCount,
@@ -71,13 +293,17 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		// cache copies. Skipping write-side cache population during cold native
 		// builds avoids 4 KiB memmoves and slab churn while keeping dependency
 		// cuts and leaf-generation record-length accounting intact.
-		if hintLog, ok := opts.leafPageLog.(*leafPageLogWithRecordLengthHints); ok && group.db.nativeSemanticActive.Load() {
+		if concurrent {
+			laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(max(1, runtime.GOMAXPROCS(0)))
+			defer nativeOrderedRootLeafLaneSlots.release(laneIdx, tracked)
+			leafPageLog = selectNativeOrderedRootLeafPageLog(db, opts.leafPageLog, laneIdx, true)
+		} else if hintLog, ok := opts.leafPageLog.(*leafPageLogWithRecordLengthHints); ok && db.nativeSemanticActive.Load() {
 			leafPageLog = hintLog.withoutReadCache()
 		} else {
 			leafPageLog = opts.leafPageLog
 		}
 	}
-	collectRefDelta := opts.outerLeavesInValueLog || group.db.shouldCollectValueLogRefDelta(group.baseSeq)
+	collectRefDelta := opts.outerLeavesInValueLog || db.shouldCollectValueLogRefDelta(baseSeq)
 	var refDelta *valueLogRefDelta
 	if collectRefDelta {
 		refDelta = newValueLogRefDelta()
@@ -85,8 +311,18 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		refDelta.outerLeafDependencyReuse = opts.outerLeavesInValueLog
 		refDelta.requiresCandidateProjection = false
 	}
-	baseInlineThreshold := group.db.InlineThreshold()
-	hasDomainInlineThresholds := len(group.db.valueLogDomainThresholds) > 0
+	appendValues := group.appendNativeValueLogValuesLocked
+	pinSegment := func(fileID uint32) error {
+		group.pinValueLogSegmentLocked(fileID)
+		return nil
+	}
+	if concurrent {
+		appendValues = group.appendNativeValueLogValuesConcurrent
+		pinSegment = group.pinValueLogSegmentConcurrent
+	}
+	baseInlineThreshold := db.InlineThreshold()
+	domainInlineThresholds := db.valueLogDomainThresholds
+	hasDomainInlineThresholds := len(domainInlineThresholds) > 0
 	const maxInlineBase = page.PageSize - node.NodeHeaderSize - node.DirectoryEntrySize - 7 - page.EntryRevisionSize
 	const (
 		coldScanVlogBatchMaxRecords = 2048
@@ -142,7 +378,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						return true
 					}
 					if len(cur.vlogVals) > 0 {
-						ptrs, appendErr := group.appendNativeValueLogValuesLocked(cur.vlogVals)
+						ptrs, appendErr := appendValues(cur.vlogVals)
 						if appendErr != nil {
 							producerErr = appendErr
 							return false
@@ -191,7 +427,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						if !page.IsValueLogFileID(ptr.FileID) {
 							return ErrNativeSemanticUnsupported
 						}
-						group.pinValueLogSegmentLocked(ptr.FileID)
+						if pinErr := pinSegment(ptr.FileID); pinErr != nil {
+							return pinErr
+						}
 						if refDelta != nil {
 							refDelta.add(ptr.FileID, 1)
 						}
@@ -217,7 +455,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 					threshold := max(0, maxInlineBase-len(key))
 					inlineLimit := baseInlineThreshold
 					if hasDomainInlineThresholds {
-						inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, key, group.db.valueLogDomainThresholds)
+						inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, key, domainInlineThresholds)
 					}
 					if inlineLimit < threshold {
 						threshold = inlineLimit
@@ -324,7 +562,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 			var ptrs []page.ValuePtr
 			if len(pendingVlogVals) > 0 {
 				var appendErr error
-				ptrs, appendErr = group.appendNativeValueLogValuesLocked(pendingVlogVals)
+				ptrs, appendErr = appendValues(pendingVlogVals)
 				if appendErr != nil {
 					clear(pending)
 					clear(pendingVlogVals)
@@ -376,7 +614,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 				if !page.IsValueLogFileID(ptr.FileID) {
 					return ErrNativeSemanticUnsupported
 				}
-				group.pinValueLogSegmentLocked(ptr.FileID)
+				if pinErr := pinSegment(ptr.FileID); pinErr != nil {
+					return pinErr
+				}
 				if refDelta != nil {
 					refDelta.add(ptr.FileID, 1)
 				}
@@ -401,7 +641,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 			if input.CheckInlineThreshold {
 				inlineLimit := baseInlineThreshold
 				if hasDomainInlineThresholds {
-					inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, key, group.db.valueLogDomainThresholds)
+					inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, key, domainInlineThresholds)
 				}
 				if inlineLimit < threshold {
 					threshold = inlineLimit
@@ -411,7 +651,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 				if len(pending) == 0 && len(val) >= coldScanVlogBatchMaxBytes {
 					var single [1][]byte
 					single[0] = val
-					ptrs, appendErr := group.appendNativeValueLogValuesLocked(single[:])
+					ptrs, appendErr := appendValues(single[:])
 					if appendErr != nil {
 						return appendErr
 					}
@@ -428,7 +668,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 					if len(val) >= coldScanVlogBatchMaxBytes {
 						var single [1][]byte
 						single[0] = val
-						ptrs, appendErr := group.appendNativeValueLogValuesLocked(single[:])
+						ptrs, appendErr := appendValues(single[:])
 						if appendErr != nil {
 							return appendErr
 						}
@@ -472,7 +712,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 			return scanErr
 		}
 		return flushPending()
-	}, group.tracker, group.idx.pager, bulk.BuildOptions{
+	}, tracker, idx.pager, bulk.BuildOptions{
 		LeafPrefixCompression:     opts.leafPrefixCompression,
 		LeafColumnar:              opts.leafColumnar,
 		PackedValuePtr:            opts.packedValuePtr,
@@ -483,10 +723,18 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		LeafPageLog:               leafPageLog,
 		MaxOutputPages:            opts.maxOutputPages,
 	})
+	if concurrent {
+		group.mu.Lock()
+		defer group.mu.Unlock()
+	}
 	if err != nil {
 		releaseValueLogRefDelta(refDelta)
 		group.failed = true
 		return 0, err
+	}
+	if group.closed || group.failed {
+		releaseValueLogRefDelta(refDelta)
+		return 0, errors.New("invalid captured native root cold build")
 	}
 	group.nativeRootTransitions = append(group.nativeRootTransitions, nativeOrderedRootTransition{
 		base: 0,
@@ -508,6 +756,10 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 }
 
 func (group *RootPublicationBuildGroup) promoteOversizedNativeDeltaEntriesLocked(delta *batchpkg.Batch, checkInlineThreshold bool) error {
+	return promoteOversizedNativeDeltaEntriesWithAppender(group.db, delta, checkInlineThreshold, group.appendNativeValueLogValuesLocked)
+}
+
+func promoteOversizedNativeDeltaEntriesWithAppender(db *DB, delta *batchpkg.Batch, checkInlineThreshold bool, appendValues func([][]byte) ([]page.ValuePtr, error)) error {
 	if delta == nil || delta.IsEmpty() {
 		return nil
 	}
@@ -516,8 +768,9 @@ func (group *RootPublicationBuildGroup) promoteOversizedNativeDeltaEntriesLocked
 		vlogBatchMaxRecs  = 2048
 		vlogBatchMaxBytes = 2 << 20
 	)
-	baseInlineThreshold := group.db.InlineThreshold()
-	hasDomainInlineThresholds := len(group.db.valueLogDomainThresholds) > 0
+	baseInlineThreshold := db.InlineThreshold()
+	domainInlineThresholds := db.valueLogDomainThresholds
+	hasDomainInlineThresholds := len(domainInlineThresholds) > 0
 	entries := delta.OrderedEntries()
 	var (
 		vals       [][]byte
@@ -528,7 +781,7 @@ func (group *RootPublicationBuildGroup) promoteOversizedNativeDeltaEntriesLocked
 		if len(vals) == 0 {
 			return nil
 		}
-		ptrs, err := group.appendNativeValueLogValuesLocked(vals)
+		ptrs, err := appendValues(vals)
 		if err != nil {
 			return err
 		}
@@ -550,7 +803,7 @@ func (group *RootPublicationBuildGroup) promoteOversizedNativeDeltaEntriesLocked
 		if checkInlineThreshold {
 			inlineLimit := baseInlineThreshold
 			if hasDomainInlineThresholds {
-				inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, entry.Key, group.db.valueLogDomainThresholds)
+				inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, entry.Key, domainInlineThresholds)
 			}
 			if inlineLimit < threshold {
 				threshold = inlineLimit
@@ -569,6 +822,61 @@ func (group *RootPublicationBuildGroup) promoteOversizedNativeDeltaEntriesLocked
 		batchBytes += len(entry.Value)
 	}
 	return flush()
+}
+
+func (group *RootPublicationBuildGroup) commitNativeOrderedRootLocked(input OrderedRootDeltaBatchPublishInput, root uint64, retired []uint64, metrics adaptive.Metrics, delta *valueLogRefDelta, collectRefDelta bool) {
+	chained := false
+	if input.BaseRoot != 0 {
+		for i := range group.nativeRootTransitions {
+			if group.nativeRootTransitions[i].next == input.BaseRoot {
+				group.nativeRootTransitions[i].next = root
+				chained = true
+				break
+			}
+		}
+	}
+	if !chained {
+		group.nativeRootTransitions = append(group.nativeRootTransitions, nativeOrderedRootTransition{
+			base: input.BaseRoot,
+			next: root,
+		})
+	}
+	if delta != nil {
+		delta.requiresCandidateProjection = false
+	} else if collectRefDelta {
+		group.vlogRefDeltaUncovered = true
+	}
+	group.mergeValueLogRefDeltaLocked(delta)
+	releaseValueLogRefDelta(delta)
+	group.recordNativeOrderedRootOutputLocked(input.BaseRoot, root, retired, metrics)
+}
+
+func (group *RootPublicationBuildGroup) recordNativeOrderedRootOutputLocked(baseRoot, root uint64, retired []uint64, metrics adaptive.Metrics) {
+	// Replace superseded outputs in-place. A fifth distinct current output
+	// evicts only the oldest READ capability; original construction is unchanged.
+	if root != baseRoot {
+		count := int(group.nativeBuiltRootCount)
+		for i := 0; i < count; i++ {
+			if group.nativeBuiltRoots[i] != baseRoot {
+				continue
+			}
+			copy(group.nativeBuiltRoots[i:count-1], group.nativeBuiltRoots[i+1:count])
+			count--
+			group.nativeBuiltRoots[count] = 0
+			break
+		}
+		if root != 0 {
+			if count == len(group.nativeBuiltRoots) {
+				copy(group.nativeBuiltRoots[:count-1], group.nativeBuiltRoots[1:count])
+				count--
+			}
+			group.nativeBuiltRoots[count] = root
+			count++
+		}
+		group.nativeBuiltRootCount = uint8(count)
+	}
+	group.retired = append(group.retired, retired...)
+	mergeOrderedRootPublishMetrics(&group.metrics, metrics)
 }
 
 func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input OrderedRootDeltaBatchPublishInput, systemRoot bool) (uint64, error) {
@@ -624,90 +932,46 @@ func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input Order
 		return 0, err
 	}
 	if !systemRoot {
-		chained := false
-		if input.BaseRoot != 0 {
-			for i := range group.nativeRootTransitions {
-				if group.nativeRootTransitions[i].next == input.BaseRoot {
-					group.nativeRootTransitions[i].next = root
-					chained = true
-					break
-				}
-			}
+		group.commitNativeOrderedRootLocked(input, root, retired, metrics, delta, collectRefDelta)
+		return root, nil
+	}
+	baseRoots := make([]uint64, len(group.nativeRootTransitions))
+	newRoots := make([]uint64, len(group.nativeRootTransitions))
+	for i, transition := range group.nativeRootTransitions {
+		baseRoots[i] = transition.base
+		newRoots[i] = transition.next
+	}
+	transitionsChanged := orderedRootTransitionsChanged(baseRoots, newRoots)
+	covered := false
+	if group.currentRoot == group.baseRoot {
+		if !mayChangeDescriptors && !transitionsChanged {
+			covered = true
+		} else if baseDescriptorErr == nil && orderedRootCollectionDescriptorTransitionsCoveredByDelta(
+			baseDescriptorEntries,
+			input.Delta,
+			group.currentRoot,
+			input.BaseRoot,
+			root,
+			baseRoots,
+			newRoots,
+		) {
+			covered = true
 		}
-		if !chained {
-			group.nativeRootTransitions = append(group.nativeRootTransitions, nativeOrderedRootTransition{
-				base: input.BaseRoot,
-				next: root,
-			})
-		}
-		if delta != nil {
-			delta.requiresCandidateProjection = false
-		} else if collectRefDelta {
+	}
+	if delta == nil {
+		if collectRefDelta {
 			group.vlogRefDeltaUncovered = true
 		}
+	} else if covered {
+		delta.requiresCandidateProjection = false
+		group.nativeRootTransitions = group.nativeRootTransitions[:0]
 	} else {
-		baseRoots := make([]uint64, len(group.nativeRootTransitions))
-		newRoots := make([]uint64, len(group.nativeRootTransitions))
-		for i, transition := range group.nativeRootTransitions {
-			baseRoots[i] = transition.base
-			newRoots[i] = transition.next
-		}
-		transitionsChanged := orderedRootTransitionsChanged(baseRoots, newRoots)
-		covered := false
-		if group.currentRoot == group.baseRoot {
-			if !mayChangeDescriptors && !transitionsChanged {
-				covered = true
-			} else if baseDescriptorErr == nil && orderedRootCollectionDescriptorTransitionsCoveredByDelta(
-				baseDescriptorEntries,
-				input.Delta,
-				group.currentRoot,
-				input.BaseRoot,
-				root,
-				baseRoots,
-				newRoots,
-			) {
-				covered = true
-			}
-		}
-		if delta == nil {
-			if collectRefDelta {
-				group.vlogRefDeltaUncovered = true
-			}
-		} else if covered {
-			delta.requiresCandidateProjection = false
-			group.nativeRootTransitions = group.nativeRootTransitions[:0]
-		} else {
-			delta.requiresCandidateProjection = true
-			group.vlogRefDeltaUncovered = true
-		}
+		delta.requiresCandidateProjection = true
+		group.vlogRefDeltaUncovered = true
 	}
 	group.mergeValueLogRefDeltaLocked(delta)
 	releaseValueLogRefDelta(delta)
-	// Replace superseded outputs in-place. A fifth distinct current output
-	// evicts only the oldest READ capability; original construction is unchanged.
-	if root != input.BaseRoot {
-		count := int(group.nativeBuiltRootCount)
-		for i := 0; i < count; i++ {
-			if group.nativeBuiltRoots[i] != input.BaseRoot {
-				continue
-			}
-			copy(group.nativeBuiltRoots[i:count-1], group.nativeBuiltRoots[i+1:count])
-			count--
-			group.nativeBuiltRoots[count] = 0
-			break
-		}
-		if root != 0 {
-			if count == len(group.nativeBuiltRoots) {
-				copy(group.nativeBuiltRoots[:count-1], group.nativeBuiltRoots[1:count])
-				count--
-			}
-			group.nativeBuiltRoots[count] = root
-			count++
-		}
-		group.nativeBuiltRootCount = uint8(count)
-	}
-	group.retired = append(group.retired, retired...)
-	mergeOrderedRootPublishMetrics(&group.metrics, metrics)
+	group.recordNativeOrderedRootOutputLocked(input.BaseRoot, root, retired, metrics)
 	return root, nil
 }
 
@@ -806,9 +1070,47 @@ func (group *RootPublicationBuildGroup) AppendNativeValueLogValues(values [][]by
 	if group == nil {
 		return nil, ErrNativeSemanticUnsupported
 	}
+	return group.appendNativeValueLogValuesConcurrent(values)
+}
+
+func (group *RootPublicationBuildGroup) appendNativeValueLogValuesConcurrent(values [][]byte) ([]page.ValuePtr, error) {
 	group.mu.Lock()
-	defer group.mu.Unlock()
-	return group.appendNativeValueLogValuesLocked(values)
+	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil {
+		group.mu.Unlock()
+		return nil, ErrNativeSemanticUnsupported
+	}
+	db := group.db
+	group.mu.Unlock()
+
+	ptrs, err := db.appendValueLogValuesWithProtect(values, func(ptrs []page.ValuePtr) error {
+		if len(ptrs) != len(values) {
+			return errors.New("native physical value append returned an invalid pointer count")
+		}
+		for _, ptr := range ptrs {
+			if !page.IsValueLogFileID(ptr.FileID) {
+				return errors.New("native physical value append returned an invalid value-log pointer")
+			}
+		}
+		group.mu.Lock()
+		defer group.mu.Unlock()
+		if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil {
+			return ErrNativeSemanticUnsupported
+		}
+		var lastPinnedFileID uint32
+		for _, ptr := range ptrs {
+			if ptr.FileID == lastPinnedFileID {
+				continue
+			}
+			group.pinValueLogSegmentLocked(ptr.FileID)
+			lastPinnedFileID = ptr.FileID
+		}
+		return nil
+	})
+	if err != nil {
+		group.markFailed()
+		return nil, err
+	}
+	return ptrs, nil
 }
 
 func (group *RootPublicationBuildGroup) appendNativeValueLogValuesLocked(values [][]byte) ([]page.ValuePtr, error) {

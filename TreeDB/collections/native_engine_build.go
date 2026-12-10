@@ -5,7 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/batch"
@@ -390,17 +393,64 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 			return b.failure
 		}
 	}
-	for i, work := range b.domains {
+	eligible := make([]int, 0, len(b.domains))
+	for i := range b.domains {
 		if b.hasTypedCollection(b.built[i].collection) && nativeTypedPhysicalDomain(b.built[i].name) {
 			continue
 		}
-		root, err := work.materializeWithDelta(group, b.sharedDelta, b.sharedDeltaEntries)
-		if err != nil {
-			b.failure = fmt.Errorf("native materialize domain index=%d collection=%d: %w", i, b.built[i].collection, err)
-			return b.failure
+		eligible = append(eligible, i)
+	}
+	workers := 1
+	if len(eligible) > 1 {
+		if concurrentBuilder, ok := group.(nativeConcurrentOrderedRootBuilder); ok && concurrentBuilder.SupportsConcurrentNativeOrderedRootBuilds() {
+			workers = min(len(eligible), max(1, runtime.GOMAXPROCS(0)))
 		}
-		b.built[i].root = root
-		binary.BigEndian.PutUint64(b.built[i].rootValue[:], root)
+	}
+	if workers <= 1 {
+		for _, i := range eligible {
+			root, err := b.domains[i].materializeWithDelta(group, b.sharedDelta, b.sharedDeltaEntries)
+			if err != nil {
+				b.failure = fmt.Errorf("native materialize domain index=%d collection=%d: %w", i, b.built[i].collection, err)
+				return b.failure
+			}
+			b.built[i].root = root
+			binary.BigEndian.PutUint64(b.built[i].rootValue[:], root)
+		}
+	} else {
+		errs := make([]error, len(eligible))
+		var next atomic.Int64
+		var failed atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(next.Add(1) - 1)
+					if pos >= len(eligible) || failed.Load() {
+						return
+					}
+					idx := eligible[pos]
+					// Parallel workers never share b.sharedDelta (each domain uses its
+					// own pre-admitted work.delta) and write strictly to disjoint slots.
+					root, err := b.domains[idx].materialize(group)
+					if err != nil {
+						errs[pos] = fmt.Errorf("native materialize domain index=%d collection=%d: %w", idx, b.built[idx].collection, err)
+						failed.Store(true)
+						return
+					}
+					b.built[idx].root = root
+					binary.BigEndian.PutUint64(b.built[idx].rootValue[:], root)
+				}
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				b.failure = err
+				return b.failure
+			}
+		}
 	}
 	if b.sharedDelta != nil {
 		b.sharedDelta.CloseWithoutPooling()
