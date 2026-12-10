@@ -2900,11 +2900,10 @@ func (db *DB) AppendCommandWALPayload(kind commitlog.CommandKind, scope commitlo
 		payloadFormat: payloadFormat,
 		payload:       payload,
 	}
-	unlockCommandWALPublish, err := db.LockCommandWALPublishWithBarriers()
-	if err != nil {
+	if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
 		return 0, err
 	}
-	defer unlockCommandWALPublish()
+	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
 	return db.appendCommandWALIntent(&intent, sync)
 }
 
@@ -2920,11 +2919,10 @@ func (db *DB) AppendRawKVSingleCommandWAL(op commitlog.RawKVOperation, sync bool
 	if db.durability == DurabilityWALOffRelaxed {
 		return 0, fmt.Errorf("%w: WAL-off durability is incompatible with command WAL", ErrCommandWALUnsupported)
 	}
-	unlockCommandWALPublish, err := db.LockCommandWALPublishWithBarriers()
-	if err != nil {
+	if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
 		return 0, err
 	}
-	defer unlockCommandWALPublish()
+	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
 	if op.Op == commitlog.RawKVOpSetRID || op.Op == commitlog.RawKVOpSetMaterializedRID {
 		return 0, fmt.Errorf("%w: public single-op command WAL cannot carry RID-bearing operations", ErrCommandWALUnsupported)
 	}
@@ -2990,11 +2988,10 @@ func (db *DB) AppendRawKVPointCommandWALTrustedWithPreparedRevisionAndMode(op co
 	if assignRevision == nil {
 		return 0, fmt.Errorf("%w: missing command wal revision allocator", ErrCommandWALRejected)
 	}
-	unlockCommandWALPublish, err := db.LockCommandWALPublishWithBarriers()
-	if err != nil {
+	if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
 		return 0, err
 	}
-	defer unlockCommandWALPublish()
+	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
 	if db.closing.Load() {
 		return 0, ErrClosed
 	}
@@ -3021,11 +3018,10 @@ func (db *DB) appendRawKVPointCommandWALTrustedWithRevision(op commitlog.RawKVOp
 	if op == commitlog.RawKVOpSetMaterializedRID {
 		return 0, fmt.Errorf("%w: point command WAL cannot carry a materialized RID", ErrCommandWALUnsupported)
 	}
-	unlockCommandWALPublish, err := db.LockCommandWALPublishWithBarriers()
-	if err != nil {
+	if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
 		return 0, err
 	}
-	defer unlockCommandWALPublish()
+	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
 	if db.closing.Load() {
 		return 0, ErrClosed
 	}
@@ -3082,15 +3078,9 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 			return db.syncCommandWALDependenciesThrough(^uint64(0), nil)
 		}
 	}
-	afterAppend := func(lsn uint64, rotations []*commitlog.CommandJournalStableRotation) error {
-		rotationFiles := commandWALStableRotationTokens(rotations)
-		if err := db.commandWALDebt.add(lsn, rotationFiles); err != nil {
-			for _, token := range rotationFiles {
-				token.Release()
-			}
-			return err
-		}
-		return nil
+	afterAppend := db.commandWALAfterAppendHook
+	if afterAppend == nil {
+		afterAppend = db.recordCommandWALStableRotations
 	}
 	var lsn uint64
 	var flushAttempted bool
@@ -3136,6 +3126,17 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 	}
 	db.observeCommandWALAccepted(lsn)
 	return lsn, nil
+}
+
+func (db *DB) recordCommandWALStableRotations(lsn uint64, rotations []*commitlog.CommandJournalStableRotation) error {
+	rotationFiles := commandWALStableRotationTokens(rotations)
+	if err := db.commandWALDebt.add(lsn, rotationFiles); err != nil {
+		for _, token := range rotationFiles {
+			token.Release()
+		}
+		return err
+	}
+	return nil
 }
 
 // AppendRawKVBatchPayloadCommandWAL appends a prebuilt RawKVBatch payload as a
