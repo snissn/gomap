@@ -1313,10 +1313,10 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 				}
 				currRef = childRef
 			} else {
-				if routeCacheFast && currRef.Kind == page.ChildRefPage {
+				if routeCacheFast && isBE8 && currRef.Kind == page.ChildRefPage {
 					if entry := buildInternalRouteEntry(currRef.Page, &n); entry != nil {
 						t.pager.PutInternalRoute(currRef.Page, entry)
-						if isBE8 && len(entry.KeysBE8) > 0 {
+						if len(entry.KeysBE8) > 0 {
 							currRef = page.PageChildRef(searchInternalRouteBE8(entry.KeysBE8, entry.Children, targetBE8))
 							continue
 						}

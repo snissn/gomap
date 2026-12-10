@@ -24,6 +24,14 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 	if err != nil {
 		return nil
 	}
+	// Verify eligibility before allocating routing slices so non-8-byte
+	// internal pages incur zero heap allocations.
+	for i := 0; i < count; i++ {
+		k, _, err := n.GetInternalEntryView(uint16(i))
+		if err != nil || len(k) != 8 {
+			return nil
+		}
+	}
 	keys := make([]uint64, count)
 	children := make([]uint64, count)
 	for i := 0; i < count; i++ {

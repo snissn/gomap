@@ -66,6 +66,14 @@ func TestInternalRouteCache_NonBE8Fallback(t *testing.T) {
 	if entry := buildInternalRouteEntry(7, n); entry != nil {
 		t.Fatalf("expected nil route entry for non-8-byte keys, got %+v", entry)
 	}
+	allocs := testing.AllocsPerRun(20, func() {
+		if entry := buildInternalRouteEntry(7, n); entry != nil {
+			t.Fatalf("unexpected non-nil entry")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("buildInternalRouteEntry on non-8-byte node allocated %.1f times, want 0", allocs)
+	}
 }
 
 func TestInternalRouteCache_TreeLookupAndInvalidation(t *testing.T) {
