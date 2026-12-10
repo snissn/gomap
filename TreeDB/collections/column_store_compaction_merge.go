@@ -570,10 +570,11 @@ func (c *Collection) materializeInsertOnlySingleAssetRows(
 	assetRef := view.AssetRefs[assetIdx]
 	ref := assetRef.Ref
 
-	// Fast path: V7/V8 encoded-ID physical assets (dense_id_range / fixed_id)
-	// carry zero inline row columns, so all columns come from typed_column_part.
-	// Bypass per-row visitor dispatch and materialize IDs + typed columns in
-	// L2-cache-friendly tiles directly into pre-zeroed value slabs.
+	// Fast path: V7/V8/V10 encoded-ID physical assets (dense_id_range /
+	// fixed_id / fixed_id_blocks_zstd) carry zero inline row columns, so all
+	// columns come from typed_column_part. Bypass per-row visitor dispatch and
+	// materialize IDs + typed columns in L2-cache-friendly tiles directly into
+	// pre-zeroed value slabs.
 	if expectedRowCols == 0 && (numCols == 0 || hasTypedOwners) && view.Config.Enabled && view.Config.ActiveManifest != nil {
 		raw, err := readCache.read(ref, rawScratch)
 		if err != nil {
@@ -610,6 +611,19 @@ func (c *Collection) materializeInsertOnlySingleAssetRows(
 					off := i * 8
 					binary.BigEndian.PutUint64(idArena[off:off+8], baseID+uint64(i))
 					assetRows[i].ID = idArena[off : off+8 : off+8]
+				}
+			} else if meta.IsFixedIDBlocksZSTD {
+				idWidth := meta.IDWidth
+				idArena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(ctx, raw, meta.FixedIDBlocks)
+				if err != nil {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, physBytes, rawScratch, ctx.Err()
+					}
+					return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+				}
+				for i := 0; i < meta.RowCount; i++ {
+					off := i * idWidth
+					assetRows[i].ID = idArena[off : off+idWidth : off+idWidth]
 				}
 			} else {
 				idWidth := meta.IDWidth

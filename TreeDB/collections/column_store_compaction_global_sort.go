@@ -2864,6 +2864,20 @@ func (c *Collection) partitionInsertOnlyPartsToSpill(
 									binary.BigEndian.PutUint64(idArena[off:off+8], baseID+uint64(i))
 									rowIDs[i] = idArena[off : off+8 : off+8]
 								}
+							} else if meta.IsFixedIDBlocksZSTD {
+								idWidth := meta.IDWidth
+								idArena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(workCtx, raw, meta.FixedIDBlocks)
+								if err != nil {
+									if workCtx.Err() != nil {
+										return
+									}
+									setErr(fmt.Errorf("collections: global sort-merge decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err))
+									return
+								}
+								for i := 0; i < rowCount; i++ {
+									off := i * idWidth
+									rowIDs[i] = idArena[off : off+idWidth : off+idWidth]
+								}
 							} else {
 								idWidth := meta.IDWidth
 								idArena := make([]byte, rowCount*idWidth)

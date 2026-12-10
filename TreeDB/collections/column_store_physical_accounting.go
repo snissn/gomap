@@ -543,7 +543,7 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 			Type:   string(col.ValueType),
 		}
 	}
-	if version == columnPhysicalAssetVersionV7 || version == columnPhysicalAssetVersionV8 {
+	if isColumnPhysicalAssetEncodedIDVersion(version) {
 		rowEncodingHeaderStart := cur.pos
 		rowEncoding := cur.string()
 		if header.ColumnCount != 0 {
@@ -555,6 +555,10 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 		}
 		switch rowEncoding {
 		case columnPhysicalAssetRowEncodingFixedID:
+			if version == columnPhysicalAssetVersionV10 {
+				cur.err = validateColumnPhysicalAssetEncodedIDVersionEncoding(version, rowEncoding)
+				break
+			}
 			idWidth := cur.u64()
 			if cur.err != nil {
 				return ColumnStoreRowAssetByteAccounting{}, cur.err
@@ -578,6 +582,10 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 			if version < columnPhysicalAssetVersionV8 {
 				return ColumnStoreRowAssetByteAccounting{}, fmt.Errorf("column physical asset row encoding %q requires version >= %d", rowEncoding, columnPhysicalAssetVersionV8)
 			}
+			if version == columnPhysicalAssetVersionV10 {
+				cur.err = validateColumnPhysicalAssetEncodedIDVersionEncoding(version, rowEncoding)
+				break
+			}
 			baseID := cur.u64()
 			if cur.err != nil {
 				return ColumnStoreRowAssetByteAccounting{}, cur.err
@@ -587,6 +595,18 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 			}
 			out.RowEncodingHeaderBytes = int64(cur.pos - rowEncodingHeaderStart)
 			out.RowIDValueBytes = addColumnStorePhysicalAccountingBytes(out.RowIDValueBytes, int64(header.RowCount)*8)
+			if deleted {
+				out.DeletedRows = header.RowCount
+			}
+		case columnPhysicalAssetRowEncodingFixedIDBlocksZSTD:
+			headerBytes, storedBytes, valueBytes, err := accountColumnPhysicalAssetFixedIDBlocksZSTD(&cur, raw, version, header, rowEncodingHeaderStart)
+			if err != nil {
+				cur.err = err
+				break
+			}
+			out.RowEncodingHeaderBytes = headerBytes
+			out.RowIDStoredBytes = storedBytes
+			out.RowIDValueBytes = valueBytes
 			if deleted {
 				out.DeletedRows = header.RowCount
 			}

@@ -105,6 +105,7 @@ type columnPhysicalRowReaderBlock struct {
 	fixedIDStart  int
 	fixedIDWidth  int
 	denseIDBase   uint64
+	fixedIDBlocks columnPhysicalAssetFixedIDBlocksMeta
 	residentBytes int64
 }
 
@@ -112,18 +113,19 @@ func (b *columnPhysicalRowReaderBlock) rowCount() int {
 	if b == nil {
 		return 0
 	}
-	if b.version == columnPhysicalAssetVersionV7 || b.version == columnPhysicalAssetVersionV8 {
+	if isColumnPhysicalAssetEncodedIDVersion(b.version) {
 		return b.header.RowCount
 	}
 	return len(b.rowOffsets)
 }
 
 type columnPhysicalAssetReaderRowIndex struct {
-	offsets      []int
-	rowEncoding  string
-	fixedIDStart int
-	fixedIDWidth int
-	denseIDBase  uint64
+	offsets       []int
+	rowEncoding   string
+	fixedIDStart  int
+	fixedIDWidth  int
+	denseIDBase   uint64
+	fixedIDBlocks columnPhysicalAssetFixedIDBlocksMeta
 }
 
 type columnPhysicalRowReaderRow struct {
@@ -439,17 +441,18 @@ func (r *columnPhysicalRowReader) loadBlock(rowRange columnPhysicalRowReaderRang
 		return nil, fmt.Errorf("collections: physical column row reader index generation=%d part_id=%d: %w", rowRange.ref.Generation, rowRange.ref.PartID, err)
 	}
 	block := &columnPhysicalRowReaderBlock{
-		assetOrdinal: assetOrdinal,
-		raw:          raw,
-		version:      version,
-		header:       header,
-		rowOffsets:   rowIndex.offsets,
-		rowEncoding:  rowIndex.rowEncoding,
-		fixedIDStart: rowIndex.fixedIDStart,
-		fixedIDWidth: rowIndex.fixedIDWidth,
-		denseIDBase:  rowIndex.denseIDBase,
+		assetOrdinal:  assetOrdinal,
+		raw:           raw,
+		version:       version,
+		header:        header,
+		rowOffsets:    rowIndex.offsets,
+		rowEncoding:   rowIndex.rowEncoding,
+		fixedIDStart:  rowIndex.fixedIDStart,
+		fixedIDWidth:  rowIndex.fixedIDWidth,
+		denseIDBase:   rowIndex.denseIDBase,
+		fixedIDBlocks: rowIndex.fixedIDBlocks,
 	}
-	block.residentBytes = int64(len(block.raw)) + int64(len(block.rowOffsets))*int64(strconv.IntSize/8)
+	block.residentBytes = int64(len(block.raw)) + int64(len(block.rowOffsets))*int64(strconv.IntSize/8) + int64(len(block.fixedIDBlocks.BlockEndOffsets))*8
 	if err := r.evictBlocksForInsert(); err != nil {
 		return nil, err
 	}
@@ -510,12 +513,14 @@ func cloneColumnPhysicalAssetScanHeader(header columnPhysicalAssetScanHeader) co
 }
 
 func (r *columnPhysicalRowReader) decodeRowFromBlock(block *columnPhysicalRowReaderBlock, ordinal, rowIndex int, scratch *columnPhysicalRowReaderScratch) (columnPhysicalRowReaderRow, error) {
-	if block.version == columnPhysicalAssetVersionV7 || block.version == columnPhysicalAssetVersionV8 {
+	if isColumnPhysicalAssetEncodedIDVersion(block.version) {
 		switch block.rowEncoding {
 		case columnPhysicalAssetRowEncodingFixedID:
 			return r.decodeFixedIDRowFromBlock(block, ordinal, rowIndex, scratch)
 		case columnPhysicalAssetRowEncodingDenseIDRange:
 			return r.decodeDenseIDRangeRowFromBlock(block, ordinal, rowIndex, scratch)
+		case columnPhysicalAssetRowEncodingFixedIDBlocksZSTD:
+			return r.decodeFixedIDBlocksZSTDRowFromBlock(block, ordinal, rowIndex, scratch)
 		default:
 			return columnPhysicalRowReaderRow{}, fmt.Errorf("unsupported column physical asset row encoding %q", block.rowEncoding)
 		}
@@ -636,6 +641,55 @@ func (r *columnPhysicalRowReader) decodeDenseIDRangeRowFromBlock(block *columnPh
 	}, nil
 }
 
+func (r *columnPhysicalRowReader) decodeFixedIDBlocksZSTDRowFromBlock(block *columnPhysicalRowReaderBlock, ordinal, rowIndex int, scratch *columnPhysicalRowReaderScratch) (columnPhysicalRowReaderRow, error) {
+	if block.header.Operation != ColumnPublishOperationInsert && block.header.Operation != ColumnPublishOperationUpdate && block.header.Operation != ColumnPublishOperationDelete {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("unsupported column physical asset operation %q", block.header.Operation)
+	}
+	if block.header.ColumnCount != 0 {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset row encoding %q requires zero columns", columnPhysicalAssetRowEncodingFixedIDBlocksZSTD)
+	}
+	if block.version < columnPhysicalAssetVersionV10 {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset row encoding %q requires version >= %d", columnPhysicalAssetRowEncodingFixedIDBlocksZSTD, columnPhysicalAssetVersionV10)
+	}
+	meta := block.fixedIDBlocks
+	if rowIndex < 0 || rowIndex >= block.header.RowCount || meta.BlockRows <= 0 || meta.IDWidth <= 0 {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed id block row[%d] outside row_count=%d", rowIndex, block.header.RowCount)
+	}
+	blockIdx := rowIndex / meta.BlockRows
+	inBlock := rowIndex % meta.BlockRows
+	startOff, endOff, _, blkRows, expectedBytes, err := meta.blockRange(blockIdx)
+	if err != nil {
+		return columnPhysicalRowReaderRow{}, err
+	}
+	if inBlock < 0 || inBlock >= blkRows {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed id block[%d] row[%d] outside block rows=%d", blockIdx, rowIndex, blkRows)
+	}
+	compStart := meta.PayloadStart + int(startOff)
+	compEnd := meta.PayloadStart + int(endOff)
+	if compStart < meta.PayloadStart || compStart >= compEnd || compEnd > len(block.raw) {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed id block[%d] range [%d,%d) outside len=%d", blockIdx, compStart, compEnd, len(block.raw))
+	}
+	scratch.Values = scratch.Values[:0]
+	scratch.Float32Values = scratch.Float32Values[:0]
+	scratch.Uint32Values = scratch.Uint32Values[:0]
+	decoded, err := decompressColumnPhysicalFixedIDBlockZSTDReuse(&scratch.Bytes, block.raw[compStart:compEnd], expectedBytes)
+	if err != nil {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed id block[%d] row[%d]: %w", blockIdx, rowIndex, err)
+	}
+	idStart := inBlock * meta.IDWidth
+	return columnPhysicalRowReaderRow{
+		Generation:        block.header.Generation,
+		PartID:            block.header.PartID,
+		AppliedCommandLSN: block.header.AppliedCommandLSN,
+		Operation:         block.header.Operation,
+		Ordinal:           ordinal,
+		RowIndex:          rowIndex,
+		ID:                decoded[idStart : idStart+meta.IDWidth],
+		Values:            scratch.Values,
+		Deleted:           block.header.Operation == ColumnPublishOperationDelete,
+	}, nil
+}
+
 // The caller has parsed and validated the header against its captured schema.
 // Only a successful checksum-verified read of this exact ref can reuse structural offsets.
 func (c *columnPhysicalAssetReadCache) indexRows(raw []byte, ref ColumnAssetRef, version uint16, rowsOffset int, header columnPhysicalAssetScanHeader, cfg *ColumnStoreConfig) (columnPhysicalAssetReaderRowIndex, error) {
@@ -666,8 +720,8 @@ func indexColumnPhysicalAssetReaderRows(raw []byte, version uint16, rowsOffset i
 	if rowsOffset < 0 || rowsOffset > len(raw) {
 		return columnPhysicalAssetReaderRowIndex{}, fmt.Errorf("column physical asset invalid rows offset=%d len=%d", rowsOffset, len(raw))
 	}
-	if version == columnPhysicalAssetVersionV7 || version == columnPhysicalAssetVersionV8 {
-		return indexColumnPhysicalAssetReaderFixedIDRows(raw, rowsOffset, header)
+	if isColumnPhysicalAssetEncodedIDVersion(version) {
+		return indexColumnPhysicalAssetReaderFixedIDRows(raw, version, rowsOffset, header)
 	}
 	offsets := make([]int, header.RowCount)
 	cur := manifestCursor{raw: raw, pos: rowsOffset}
@@ -704,9 +758,15 @@ func indexColumnPhysicalAssetReaderRows(raw []byte, version uint16, rowsOffset i
 	return columnPhysicalAssetReaderRowIndex{offsets: offsets}, nil
 }
 
-func indexColumnPhysicalAssetReaderFixedIDRows(raw []byte, rowsOffset int, header columnPhysicalAssetScanHeader) (columnPhysicalAssetReaderRowIndex, error) {
+func indexColumnPhysicalAssetReaderFixedIDRows(raw []byte, version uint16, rowsOffset int, header columnPhysicalAssetScanHeader) (columnPhysicalAssetReaderRowIndex, error) {
 	cur := manifestCursor{raw: raw, pos: rowsOffset}
 	rowEncoding := cur.string()
+	if cur.err != nil {
+		return columnPhysicalAssetReaderRowIndex{}, cur.err
+	}
+	if err := validateColumnPhysicalAssetEncodedIDVersionEncoding(version, rowEncoding); err != nil {
+		return columnPhysicalAssetReaderRowIndex{}, err
+	}
 	if header.ColumnCount != 0 {
 		return columnPhysicalAssetReaderRowIndex{}, fmt.Errorf("column physical asset row encoding %q requires zero columns", rowEncoding)
 	}
@@ -757,6 +817,16 @@ func indexColumnPhysicalAssetReaderFixedIDRows(raw []byte, rowsOffset int, heade
 			rowEncoding:  rowEncoding,
 			fixedIDWidth: 8,
 			denseIDBase:  baseID,
+		}, nil
+	case columnPhysicalAssetRowEncodingFixedIDBlocksZSTD:
+		meta, _, err := parseColumnPhysicalAssetFixedIDBlocksMeta(&cur, header.RowCount, int64(len(raw)))
+		if err != nil {
+			return columnPhysicalAssetReaderRowIndex{}, err
+		}
+		return columnPhysicalAssetReaderRowIndex{
+			rowEncoding:   rowEncoding,
+			fixedIDWidth:  meta.IDWidth,
+			fixedIDBlocks: meta,
 		}, nil
 	default:
 		return columnPhysicalAssetReaderRowIndex{}, fmt.Errorf("unsupported column physical asset row encoding %q", rowEncoding)

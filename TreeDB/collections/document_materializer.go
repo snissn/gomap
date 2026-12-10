@@ -1432,7 +1432,7 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 			}
 			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch header generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
 		}
-		if version != columnPhysicalAssetVersionV7 && version != columnPhysicalAssetVersionV8 {
+		if !isColumnPhysicalAssetEncodedIDVersion(version) {
 			return columnPhysicalVisibleRow{}, false, nil
 		}
 		if header.ColumnCount != 0 {
@@ -1448,6 +1448,9 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 				return columnPhysicalVisibleRow{}, false, nil
 			}
 			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, cur.err)
+		}
+		if err := validateColumnPhysicalAssetEncodedIDVersionEncoding(version, rowEncoding); err != nil {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch %w", err)
 		}
 		built := &remotePointRowHeaderEntry{
 			version:     version,
@@ -1477,9 +1480,6 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 			built.fixedIDStart = fixedStart
 			built.fixedIDWidth = int(idWidth64)
 		case columnPhysicalAssetRowEncodingDenseIDRange:
-			if version < columnPhysicalAssetVersionV8 {
-				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch row encoding %q requires version >= %d", rowEncoding, columnPhysicalAssetVersionV8)
-			}
 			baseID := cur.u64()
 			if cur.err != nil {
 				if prefixLen < assetRef.Ref.Length {
@@ -1495,6 +1495,30 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 			}
 			built.fixedIDWidth = 8
 			built.denseIDBase = baseID
+		case columnPhysicalAssetRowEncodingFixedIDBlocksZSTD:
+			dirStart := cur.pos
+			meta, truncatedPrefix, err := parseColumnPhysicalAssetFixedIDBlocksMeta(&cur, header.RowCount, assetRef.Ref.Length)
+			if err != nil {
+				if truncatedPrefix && prefixLen < assetRef.Ref.Length {
+					if meta.PayloadStart > int(prefixLen) && int64(meta.PayloadStart) <= assetRef.Ref.Length && meta.PayloadStart <= remotePointRowHeaderMaxDirectoryBytes {
+						prefix, err = v.rowAssetReadCache.readRange(assetRef.Ref, 0, int64(meta.PayloadStart))
+						if err != nil {
+							return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch directory read generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+						}
+						dirCur := manifestCursor{raw: prefix, pos: dirStart}
+						meta, _, err = parseColumnPhysicalAssetFixedIDBlocksMeta(&dirCur, header.RowCount, assetRef.Ref.Length)
+						if err != nil {
+							return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+						}
+					} else {
+						return columnPhysicalVisibleRow{}, false, nil
+					}
+				} else {
+					return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+				}
+			}
+			built.fixedIDWidth = meta.IDWidth
+			built.fixedIDBlocks = meta
 		default:
 			return columnPhysicalVisibleRow{}, false, nil
 		}
@@ -1550,6 +1574,41 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 			}
 		}
 		scratch.Bytes = scratch.Bytes[:0]
+	case columnPhysicalAssetRowEncodingFixedIDBlocksZSTD:
+		meta := entry.fixedIDBlocks
+		if meta.BlockRows <= 0 || meta.IDWidth <= 0 {
+			return columnPhysicalVisibleRow{}, true, errors.New("collections: column physical asset fixed id blocks metadata invalid")
+		}
+		blockIdx := ref.RowIndex / meta.BlockRows
+		inBlock := ref.RowIndex % meta.BlockRows
+		startOff, endOff, _, blkRows, expectedBytes, err := meta.blockRange(blockIdx)
+		if err != nil {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+		}
+		if inBlock < 0 || inBlock >= blkRows {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch row[%d] outside block[%d] rows=%d", ref.RowIndex, blockIdx, blkRows)
+		}
+		compOff := int64(meta.PayloadStart) + startOff
+		compLen := endOff - startOff
+		compEnd := compOff + compLen
+		if compOff < int64(meta.PayloadStart) || compLen <= 0 || compEnd > assetRef.Ref.Length {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: column physical asset fixed id block[%d] range [%d,%d) outside len=%d", blockIdx, compOff, compEnd, assetRef.Ref.Length)
+		}
+		var compBytes []byte
+		if len(prefix) > 0 && compEnd <= int64(len(prefix)) {
+			compBytes = prefix[compOff:compEnd]
+		} else {
+			compBytes, err = v.rowAssetReadCache.readRange(assetRef.Ref, compOff, compLen)
+			if err != nil {
+				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block read generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+			}
+		}
+		decoded, err := decompressColumnPhysicalFixedIDBlockZSTDReuse(&scratch.Bytes, compBytes, expectedBytes)
+		if err != nil {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch block decode generation=%d part_id=%d block=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, blockIdx, err)
+		}
+		idStart := inBlock * meta.IDWidth
+		idBytes = decoded[idStart : idStart+meta.IDWidth]
 	default:
 		return columnPhysicalVisibleRow{}, false, nil
 	}
@@ -1682,7 +1741,8 @@ func (v *CollectionReadView) loadPointRowBlock(view columnPhysicalScanSnapshotVi
 		fixedIDStart:  rowIndex.fixedIDStart,
 		fixedIDWidth:  rowIndex.fixedIDWidth,
 		denseIDBase:   rowIndex.denseIDBase,
-		residentBytes: int64(len(raw)),
+		fixedIDBlocks: rowIndex.fixedIDBlocks,
+		residentBytes: int64(len(raw)) + int64(len(rowIndex.fixedIDBlocks.BlockEndOffsets))*8,
 	}
 	if v.pointRowBlocks == nil {
 		v.pointRowBlocks = make(map[documentRowPartKey]*columnPhysicalRowReaderBlock)
