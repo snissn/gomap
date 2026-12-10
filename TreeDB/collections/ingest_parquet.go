@@ -18,7 +18,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
@@ -1659,12 +1658,9 @@ func appendParquetLeafJSON(dst []byte, n *parquetNode, v parquet.Value) []byte {
 			}
 			return strconv.AppendFloat(dst, f, 'g', -1, 32)
 		default:
-			// Raw binary BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY:
-			// If declared as a typed string column and valid UTF-8, emit as string;
-			// otherwise always base64-encode as a JSON string regardless of UTF-8 validity.
-			if n.colStoreType == ColumnStoreValueString && utf8.Valid(raw) {
-				return appendIngestJSONStringBytes(dst, raw)
-			}
+			// Raw binary BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY without a string
+			// logical annotation always uses injective base64 encoding as a JSON
+			// string regardless of UTF-8 validity (consistent with _id derivation).
 			return appendParquetBase64JSONString(dst, raw)
 		}
 
@@ -1731,9 +1727,9 @@ func appendParquetLeafAsPlainString(dst []byte, n *parquetNode, v parquet.Value)
 		case pqLogString, pqLogJSON:
 			return append(dst, raw...)
 		default:
-			if utf8.Valid(raw) {
-				return append(dst, raw...)
-			}
+			// Always base64-encode unannotated raw binary values so distinct
+			// byte sequences (e.g. 0xff vs "/w==") never collide and always match
+			// appendParquetLeafJSON.
 			return appendParquetBase64Raw(dst, raw)
 		}
 	default:

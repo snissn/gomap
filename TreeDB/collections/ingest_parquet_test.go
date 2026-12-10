@@ -1214,6 +1214,122 @@ func TestIngestFiles_ParquetFloat32VectorLogicalConversions(t *testing.T) {
 	}
 }
 
+func TestIngestFiles_ParquetRawBinaryIDInjectiveBase64(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "raw_bin_ids.parquet")
+
+	type binIDRow struct {
+		ID  []byte `parquet:"_id"`
+		Tag string `parquet:"tag"`
+	}
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[binIDRow](f)
+	if _, err := w.Write([]binIDRow{
+		{ID: []byte{0xff}, Tag: "raw-byte"},
+		{ID: []byte("/w=="), Tag: "ascii-b64"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	wantKeyRaw := base64.StdEncoding.EncodeToString([]byte{0xff})     // "/w=="
+	wantKeyASCII := base64.StdEncoding.EncodeToString([]byte("/w==")) // "L3c9PQ=="
+	if wantKeyRaw != "/w==" || wantKeyASCII != "L3c9PQ==" {
+		t.Fatalf("unexpected base64 expectations: %q %q", wantKeyRaw, wantKeyASCII)
+	}
+
+	// Verify both schemaless JSON and typed-column collections ingest without duplicate-ID collision.
+	t.Run("DocumentJSON", func(t *testing.T) {
+		mgr := ingestFilesOpenTestManager(t)
+		col := ingestFilesCreateCollection(t, mgr, "bin_id_doc", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Format: IngestFilesFormatParquet})
+		if err != nil {
+			t.Fatalf("IngestFiles(DocumentJSON): %v", err)
+		}
+		if res.RowsInserted != 2 || res.RowsSkipped != 0 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		for _, tc := range []struct {
+			key string
+			tag string
+		}{
+			{wantKeyRaw, "raw-byte"},
+			{wantKeyASCII, "ascii-b64"},
+		} {
+			rawDoc, err := col.Get([]byte(tc.key))
+			if err != nil {
+				t.Fatalf("Get(%q): %v", tc.key, err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(rawDoc, &got); err != nil {
+				t.Fatalf("unmarshal %s: %v", string(rawDoc), err)
+			}
+			if got["_id"] != tc.key || got["tag"] != tc.tag {
+				t.Fatalf("doc[%q] = %#v, want _id=%q tag=%q", tc.key, got, tc.key, tc.tag)
+			}
+		}
+	})
+
+	t.Run("TypedColumn", func(t *testing.T) {
+		dbDir := t.TempDir()
+		enableColumnRetainedPlacementCommandWAL(t, dbDir)
+		d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		t.Cleanup(func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		})
+		colOpts := CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				Columns: []ColumnStoreColumn{
+					{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				},
+			},
+		}
+		col := ingestFilesCreateCollection(t, mgr, "bin_id_col", colOpts)
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Format: IngestFilesFormatParquet})
+		if err != nil {
+			t.Fatalf("IngestFiles(TypedColumn): %v", err)
+		}
+		if res.RowsInserted != 2 || res.RowsSkipped != 0 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		for _, tc := range []struct {
+			key string
+			tag string
+		}{
+			{wantKeyRaw, "raw-byte"},
+			{wantKeyASCII, "ascii-b64"},
+		} {
+			rawDoc, err := col.Get([]byte(tc.key))
+			if err != nil {
+				t.Fatalf("Get(%q): %v", tc.key, err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(rawDoc, &got); err != nil {
+				t.Fatalf("unmarshal %s: %v", string(rawDoc), err)
+			}
+			if got["_id"] != tc.key || got["tag"] != tc.tag {
+				t.Fatalf("doc[%q] = %#v, want _id=%q tag=%q", tc.key, got, tc.key, tc.tag)
+			}
+		}
+	})
+}
+
 type parquetOTelBenchRow struct {
 	Timestamp          int64             `parquet:"timestamp,timestamp(nanosecond)"`
 	TraceID            string            `parquet:"trace_id"`
