@@ -5398,8 +5398,12 @@ pre-alpha format version is separate from the inner command frame version.
 Intact stream segments remain readable; no migration is performed.
 
 The 4096-byte container header starts with `TDBWAL\x03\x00`, a random 16-byte
-segment identity, physical capacity, and a CRC32C. Reserved header bytes and
-unused capacity are initialized to zero. Creation writes every reserved byte,
+segment identity, physical capacity, and a CRC32C. Bytes `[40:48]` store an
+optional 8-byte little-endian `relaxedFrontier` physical offset (`0` for
+pwrite-only segments, or an aligned offset in `[4096, capacity]` atomically
+published after each `MAP_SHARED` relaxed extent write). All other reserved
+header bytes (`[36:40]` and `[48:4096]`) and unused capacity are initialized to
+zero. Creation writes every reserved byte,
 fully syncs a private `.wal-initialize-*` file, and atomically publishes the
 complete container over the still-empty canonical segment before appending
 frames. Supported Unix publication uses retained-parent rename and directory
