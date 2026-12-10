@@ -342,4 +342,14 @@ func TestCountDocuments_CachedLiveDocCountAppliesLimitBeforeMaxScan(t *testing.T
 	}); err == nil {
 		t.Fatalf("CountDocuments(Limit=0,MaxScan=2): expected scan limit error, got nil")
 	}
+
+	// Closing the DB must fail closed with ErrClosed even when liveDocCount was warmed.
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close DB: %v", err)
+	}
+	if _, err := col.CountDocuments(ctx, collections.DocumentFilter{}, collections.CountOptions{
+		Limit: 1,
+	}); err == nil {
+		t.Fatalf("CountDocuments(Limit=1) after DB close: expected error, got nil")
+	}
 }

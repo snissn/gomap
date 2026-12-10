@@ -371,7 +371,7 @@ func TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitR
 			},
 		}
 		dzCP, err := query.Compile(dzCol, mgr, dzPlan, query.QueryOptions{
-			NullSemantics: query.NullSemanticsSQL,
+			NullSemantics: query.NullSemanticsMongo,
 			Workers:       1,
 			MaxScanDocs:   1,
 		})

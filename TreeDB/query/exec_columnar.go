@@ -1142,6 +1142,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 ) ([]Row, bool, error) {
 	const (
 		numShards          = 64
+		shardInitBytes     = 128
 		distinctEntryBytes = 24
 		maxShardFlushBatch = 256
 	)
@@ -1163,9 +1164,6 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		shardMu     [numShards]sync.Mutex
 		shards      [numShards]map[int64]struct{}
 	)
-	for i := range shards {
-		shards[i] = make(map[int64]struct{}, 64)
-	}
 	workerBufs := make([][numShards][]int64, workers)
 	flushShard := func(s uint64, buf []int64) error {
 		if len(buf) == 0 {
@@ -1173,14 +1171,24 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		}
 		shardMu[s].Lock()
 		m := shards[s]
+		var deltaBytes int64
+		if m == nil {
+			if distinctMem.Add(shardInitBytes) > maxMem && maxMem > 0 {
+				distinctMem.Add(-shardInitBytes)
+				shardMu[s].Unlock()
+				return ErrMemoryLimitExceeded
+			}
+			m = make(map[int64]struct{})
+			shards[s] = m
+		}
 		before := len(m)
 		for _, v := range buf {
 			m[v] = struct{}{}
 		}
-		added := int64(len(m) - before)
+		deltaBytes = int64(len(m)-before) * distinctEntryBytes
 		shardMu[s].Unlock()
-		if added > 0 {
-			if distinctMem.Add(added*distinctEntryBytes) > maxMem && maxMem > 0 {
+		if deltaBytes > 0 {
+			if distinctMem.Add(deltaBytes) > maxMem && maxMem > 0 {
 				return ErrMemoryLimitExceeded
 			}
 		}

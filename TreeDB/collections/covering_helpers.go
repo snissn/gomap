@@ -195,6 +195,31 @@ func (c *Collection) countOmitPrimaryKeyIndexRows(ctx context.Context) (int64, e
 	return countColumnManifestRootRows(snap, catalog.rootID(rootName))
 }
 
+func (c *Collection) checkOpenForCount() error {
+	if c == nil {
+		return errCollectionNil
+	}
+	if c.manager != nil && c.manager.isClosing() {
+		return backenddb.ErrClosed
+	}
+	if c.nativeJSON != nil {
+		if c.nativeJSON.db == nil || c.nativeJSON.db.IsClosing() {
+			return backenddb.ErrClosed
+		}
+	} else {
+		if c.db == nil {
+			return errCollectionDBNil
+		}
+		if c.db.IsClosing() {
+			return backenddb.ErrClosed
+		}
+		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
+			return backenddb.ErrClosed
+		}
+	}
+	return nil
+}
+
 func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) {
 	if c == nil {
 		return 0, errCollectionNil
@@ -204,23 +229,8 @@ func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) 
 			return 0, err
 		}
 	}
-	if c.manager != nil && c.manager.isClosing() {
-		return 0, backenddb.ErrClosed
-	}
-	if c.nativeJSON != nil {
-		if c.nativeJSON.db == nil || c.nativeJSON.db.IsClosing() {
-			return 0, backenddb.ErrClosed
-		}
-	} else {
-		if c.db == nil {
-			return 0, errCollectionDBNil
-		}
-		if c.db.IsClosing() {
-			return 0, backenddb.ErrClosed
-		}
-		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
-			return 0, backenddb.ErrClosed
-		}
+	if err := c.checkOpenForCount(); err != nil {
+		return 0, err
 	}
 	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
 		return c.countOmitPrimaryKeyIndexRows(ctx)
@@ -323,6 +333,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			return CountResult{Count: count, Covering: true}, nil
 		}
 		if coord := c.collectionSchemaCoordinator(); coord != nil {
+			if err := c.checkOpenForCount(); err != nil {
+				return CountResult{}, err
+			}
 			if encoded := coord.liveDocCount.val.Load(); encoded > 0 {
 				count := encoded - 1
 				if opts.Limit > 0 && count > opts.Limit {
