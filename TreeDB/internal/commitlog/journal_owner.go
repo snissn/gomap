@@ -232,6 +232,7 @@ type CommandJournal struct {
 	fixedAheadWorkers           int
 	fixedAheadGeneration        uint64
 	fixedAheadErr               error
+	bulkStreamSmallPointStreak  int
 	pendingCheckpointReserveSeq uint64
 	syncPins                    int
 	syncCond                    *sync.Cond
@@ -687,7 +688,20 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 
 	physicalFits := j.writer.fixedFitsAppend(total)
 	logicalCrossing := j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || total > j.segmentTargetBytes-activeBytes)
-	if !logicalCrossing && physicalFits {
+	returnToFixed := false
+	if j.writer.fixed == nil && j.writer.containerSelection.bulkStream && !observe && j.writer.fixedBudget > 0 && FixedWALCreationSupported() {
+		if total < fixedWALBulkStreamMinIncoming {
+			j.bulkStreamSmallPointStreak++
+			if j.bulkStreamSmallPointStreak >= 64 && activeBytes > 0 {
+				returnToFixed = true
+			}
+		} else {
+			j.bulkStreamSmallPointStreak = 0
+		}
+	} else {
+		j.bulkStreamSmallPointStreak = 0
+	}
+	if !logicalCrossing && physicalFits && !returnToFixed {
 		if j.segmentTargetBytes <= 0 || activeBytes+total < j.segmentTargetBytes {
 			if err := j.maybeStartFixedWALAheadLocked(total, relaxed); err != nil {
 				return j.writer.poisonCommandBuffer(err)
@@ -695,6 +709,7 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 		}
 		return nil
 	}
+	j.bulkStreamSmallPointStreak = 0
 	if err := j.requireNoPendingStableRotationLocked(); err != nil {
 		return err
 	}
@@ -703,7 +718,9 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 	previousIncoming, previousReason := j.writer.fixedIncomingBytes, j.writer.fixedRotationReason
 	j.writer.fixedIncomingBytes = total
 	j.writer.fixedRotationReason = fixedWALLogicalRotation
-	if !physicalFits {
+	if returnToFixed {
+		j.writer.fixedRotationReason = fixedWALForcedRotation
+	} else if !physicalFits {
 		j.writer.fixedRotationReason = fixedWALPressureRotation
 	}
 	defer func() { j.writer.fixedIncomingBytes = previousIncoming; j.writer.fixedRotationReason = previousReason }()
@@ -1255,6 +1272,13 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 		closedToken.Release()
 		return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
 	}
+	if j.writer.fixed != nil {
+		if err := j.writer.fixed.syncMappedIfDirty(); err != nil {
+			activeToken.Release()
+			closedToken.Release()
+			return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
+		}
+	}
 	closedBytes := j.writer.ActiveBytes()
 	old := j.writer.f
 	if err := j.writer.closeRotatedResource(old); err != nil {
@@ -1272,12 +1296,16 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	j.writer.writtenFileBytes = activeInfo.Size()
 	j.writer.writebackHintOffset = activeInfo.Size()
 	oldFixed := j.writer.fixed
+	oldFixed.closeMmap()
 	transferFixedWALPendingBuf(state, oldFixed)
 	if state == nil && oldFixed != nil && len(oldFixed.pending) == 0 {
 		releaseFixedWALPendingBuf(oldFixed.pending)
 		oldFixed.pending = nil
 	}
 	j.writer.fixed = state
+	if j.writer.fixed != nil {
+		j.writer.fixed.tryMapWritable(j.writer.f)
+	}
 	j.writer.containerSelection = selection
 	j.writer.resetBufioForContainer()
 	if state != nil {

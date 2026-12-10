@@ -334,7 +334,11 @@ func TestCommitGroupAtCommandWALSingletonUsesPointFrame(t *testing.T) {
 	requireMVCCStatDelta(t, before, afterPoint, "treedb.command_wal.append.point.count_total", 1)
 	requireMVCCStatDelta(t, before, afterPoint, "treedb.command_wal.append.payload.count_total", 0)
 	requireMVCCStatDelta(t, before, afterPoint, "treedb.command_wal.flush.count_total", 1)
-	requireMVCCStatDelta(t, before, afterPoint, "treedb.command_wal.write.syscalls_total", 1)
+	wantPointSyscalls := uint64(1)
+	if afterPoint["treedb.command_wal.writer.container"] == "fixed" {
+		wantPointSyscalls = 0
+	}
+	requireMVCCStatDelta(t, before, afterPoint, "treedb.command_wal.write.syscalls_total", wantPointSyscalls)
 	requireMVCCStatDelta(t, before, afterPoint, "treedb.command_wal.file_sync.calls_total", 0)
 	requireMVCCStatDelta(t, before, afterPoint, "treedb.public.batch.write.calls_total", 0)
 
@@ -349,7 +353,11 @@ func TestCommitGroupAtCommandWALSingletonUsesPointFrame(t *testing.T) {
 	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.command_wal.append.point.count_total", 0)
 	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.command_wal.append.payload.count_total", 1)
 	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.command_wal.flush.count_total", 1)
-	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.command_wal.write.syscalls_total", 1)
+	wantBatchSyscalls := uint64(1)
+	if afterBatch["treedb.command_wal.writer.container"] == "fixed" {
+		wantBatchSyscalls = 0
+	}
+	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.command_wal.write.syscalls_total", wantBatchSyscalls)
 	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.command_wal.file_sync.calls_total", 0)
 	requireMVCCStatDelta(t, afterPoint, afterBatch, "treedb.public.batch.write.calls_total", 1)
 }

@@ -391,6 +391,12 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		_ = f.Close()
 		return nil, errors.New("commitlog: encrypted writes are not supported on fixed-container WAL segments")
 	}
+	if state != nil && state.dirtyRelaxedTail {
+		if err := state.clearDirtyRelaxedTail(f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	selection := existingWALContainer(f, state, opts.productionMediumPolicy && opts.preferExt4Stream)
 	if state == nil {
 		info, e := f.Stat()
@@ -460,6 +466,14 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	w.cipher = opts.Cipher
 	w.laneID = opts.LaneID
 	w.segmentID = opts.SegmentID
+	if w.fixed != nil {
+		w.fixed.tryMapWritable(w.f)
+		if w.fixed.relaxedFrontier != 0 && w.fixed.relaxedFrontier != w.fixed.physical && len(w.fixed.mmap) >= fixedWALHeaderSize {
+			storeFixedWALRelaxedFrontier(w.fixed.mmap, w.fixed.physical)
+			w.fixed.relaxedFrontier = w.fixed.physical
+			w.fixed.mmapDirty = true
+		}
+	}
 	return w, nil
 }
 
@@ -587,6 +601,11 @@ func (w *Writer) writev(parts [][]byte) error {
 func (w *Writer) syncFile() error {
 	if w == nil || w.f == nil {
 		return nil
+	}
+	if w.fixed != nil {
+		if err := w.fixed.syncMappedIfDirty(); err != nil {
+			return err
+		}
 	}
 	return w.syncPinnedFileThrough(w.f, w.syncFn, w.segmentSeq, uint64(w.StableBytes()))
 }
@@ -968,6 +987,9 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 	// next Sync/CaptureSync or rotation via dirSyncPending.
 	syncPreparedParent := preparedParent == nil || (!syncCurrent && (observe || w.fixedRotationReason != fixedWALForcedRotation))
 	state, size, selection, err := w.prepareFixedSuccessorAheadWithParentSync(&file, preparedParent, plan, preparedAhead, syncPreparedParent)
+	if err == nil && state != nil && state.dirtyRelaxedTail {
+		err = state.clearDirtyRelaxedTail(file)
+	}
 	if err != nil {
 		// Keep ownership of the old descriptor; the failed candidate is never the
 		// writer's authoritative file, and is closed even after partial reserve I/O.
@@ -983,9 +1005,23 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 		}
 	}
 	old, oldFixed := w.f, w.fixed
+	if oldFixed != nil {
+		if err := oldFixed.syncMappedIfDirty(); err != nil {
+			return preInstall, errors.Join(err, file.Close())
+		}
+		oldFixed.closeMmap()
+	}
 	transferFixedWALPendingBuf(state, oldFixed)
 	w.f = file
 	w.fixed = state
+	if w.fixed != nil {
+		w.fixed.tryMapWritable(w.f)
+		if w.fixed.relaxedFrontier != 0 && w.fixed.relaxedFrontier != w.fixed.physical && len(w.fixed.mmap) >= fixedWALHeaderSize {
+			storeFixedWALRelaxedFrontier(w.fixed.mmap, w.fixed.physical)
+			w.fixed.relaxedFrontier = w.fixed.physical
+			w.fixed.mmapDirty = true
+		}
+	}
 	w.containerSelection = selection
 	w.fileSink.file = file
 	w.resetBufioForContainer()
@@ -2631,7 +2667,15 @@ func (w *Writer) Sync() error {
 }
 
 func (w *Writer) Close() error {
-	if w == nil || w.f == nil {
+	if w == nil {
+		return nil
+	}
+	defer func() {
+		if w.fixed != nil {
+			w.fixed.closeMmap()
+		}
+	}()
+	if w.f == nil {
 		return nil
 	}
 	if w.enc != nil {

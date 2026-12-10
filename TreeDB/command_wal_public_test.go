@@ -975,7 +975,13 @@ func TestPublicCommandWALBatchWriteSyncExternalRefOrderingPhaseStats(t *testing.
 	requirePublicStatDelta(t, before, stats, "treedb.command_wal.sync.count_total", 1)
 	// This forced coordinator route drains the participant and its terminal
 	// barrier as two writes, then shares one physical synchronization.
-	requirePublicStatDelta(t, before, stats, "treedb.command_wal.write.syscalls_total", 2)
+	// On fixed containers, the relaxed participant uses MAP_SHARED mmap (0 write
+	// syscalls) and only the durable terminal barrier issues a pwrite syscall.
+	wantWriteSyscalls := uint64(2)
+	if stats["treedb.command_wal.writer.container"] == "fixed" {
+		wantWriteSyscalls = 1
+	}
+	requirePublicStatDelta(t, before, stats, "treedb.command_wal.write.syscalls_total", wantWriteSyscalls)
 	requirePublicStatDelta(t, before, stats, "treedb.command_wal.file_sync.calls_total", 1)
 	requirePublicStatDelta(t, before, stats, "treedb.cache.value_log.sync.calls_total", 0)
 	requirePublicStatDelta(t, before, stats, "treedb.cache.value_log.sync.materialization.calls_total", 0)
@@ -1297,6 +1303,11 @@ func TestPublicCommandWALStateShapedDurabilityLedger(t *testing.T) {
 	}
 	after := db.Stats()
 
+	wantWriteSyscalls := uint64(3)
+	if after["treedb.command_wal.writer.container"] == "fixed" {
+		// 1 relaxed write (0 syscalls via MAP_SHARED) + 2 durable writes (2 pwrite syscalls).
+		wantWriteSyscalls = 2
+	}
 	for key, want := range map[string]uint64{
 		"treedb.command_wal.append.count_total":            3,
 		"treedb.command_wal.append.point.count_total":      2,
@@ -1307,7 +1318,7 @@ func TestPublicCommandWALStateShapedDurabilityLedger(t *testing.T) {
 		"treedb.command_wal.sync.point.count_total":        0,
 		"treedb.command_wal.sync.entry_scan.count_total":   0,
 		"treedb.command_wal.sync.barrier.count_total":      2,
-		"treedb.command_wal.write.syscalls_total":          3,
+		"treedb.command_wal.write.syscalls_total":          wantWriteSyscalls,
 		"treedb.command_wal.write.errors_total":            0,
 		"treedb.command_wal.file_sync.calls_total":         2,
 		"treedb.command_wal.file_sync.errors_total":        0,
@@ -1365,6 +1376,11 @@ func TestPublicCommandWALPointerEmptyWriteSyncSweepsPriorUnsyncedWrite(t *testin
 		t.Fatalf("empty Close: %v", err)
 	}
 	after := db.Stats()
+	wantEmptySyncWriteSyscalls := uint64(2)
+	if after["treedb.command_wal.writer.container"] == "fixed" {
+		// 1 relaxed write (0 syscalls via MAP_SHARED) + 1 durable barrier (1 pwrite syscall).
+		wantEmptySyncWriteSyscalls = 1
+	}
 	for key, wantDelta := range map[string]uint64{
 		// The relaxed mutation and the explicit durable-prefix barrier are
 		// distinct V2 frames.
@@ -1372,7 +1388,7 @@ func TestPublicCommandWALPointerEmptyWriteSyncSweepsPriorUnsyncedWrite(t *testin
 		"treedb.command_wal.flush.count_total":        2,
 		"treedb.command_wal.sync.count_total":         1,
 		"treedb.command_wal.sync.barrier.count_total": 1,
-		"treedb.command_wal.write.syscalls_total":     2,
+		"treedb.command_wal.write.syscalls_total":     wantEmptySyncWriteSyscalls,
 		"treedb.command_wal.file_sync.calls_total":    1,
 		"treedb.cache.value_log.sync.calls_total":     0,
 		// Durable-prefix publication syncs the pinned value-log resource
@@ -1456,6 +1472,9 @@ func TestPublicCommandWALWriteThenDirtyWriteSyncDurabilityLedger(t *testing.T) {
 
 			after := db.Stats()
 			for key, want := range publicCommandWALDurableShapeExpectedCounters("write_then_dirty_write_sync", tc.forcedPointers, DurabilityWALOnRelaxed) {
+				if key == "treedb.command_wal.write.syscalls_total" && after["treedb.command_wal.writer.container"] == "fixed" {
+					want = 1
+				}
 				requirePublicStatDelta(t, before, after, key, want)
 			}
 			if err := db.Close(); err != nil {
