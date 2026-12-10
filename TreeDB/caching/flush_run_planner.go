@@ -611,6 +611,8 @@ func mergeCanonicalStableIteratorUnits(units []flushUnit, out *canonicalFlushRun
 
 func mergeCanonicalStableIteratorHeap(heap stableOpMergeHeap, out *canonicalFlushRun, emit func(batch.Entry) error) error {
 	if len(heap) == 0 {
+		out.plannedPointOps = 0
+		out.deletePointOps = 0
 		return nil
 	}
 	(&heap).init()

@@ -12939,6 +12939,7 @@ func (db *DB) resetMutableShardsLocked(nextMode memtable.Mode, reuse bool) error
 		}
 		shard.rng = keyRange{}
 		shard.bytes = 0
+		shard.hasEntries = false
 		shard.mu.Unlock()
 	}
 	db.resetRootDomainStatesLocked()

@@ -381,3 +381,46 @@ func TestSnapshotMutableDirtySeqTracksEmptyAndNonEmptyShards(t *testing.T) {
 		t.Fatalf("post-rotation mutableDirtySeq=%d != mutablesEmptyAtSeq=%d", db.mutableDirtySeq.Load(), viewAfter.mutablesEmptyAtSeq)
 	}
 }
+
+func TestSnapshotMutableDirtySeqResetsOnDeleteRangeClear(t *testing.T) {
+	db := openTestCachingDBWithBackend(t, Options{
+		AllowUnsafe:    true,
+		DisableWAL:     true,
+		FlushThreshold: 1 << 20,
+		MemtableShards: 1,
+		MemtableMode:   "append_only",
+	})
+
+	if err := db.Set([]byte("k"), []byte("v")); err != nil {
+		t.Fatalf("Set(k, v): %v", err)
+	}
+	if err := db.DeleteRange(nil, nil); err != nil {
+		t.Fatalf("DeleteRange(nil, nil): %v", err)
+	}
+	// After DeleteRange(nil, nil) clears the mutable shards via resetMutableShardsLocked,
+	// writing a zero-byte key/value pair must advance mutableDirtySeq so AcquireSnapshot
+	// rotates and observes it.
+	if err := db.Set(nil, nil); err != nil {
+		t.Fatalf("Set(nil, nil): %v", err)
+	}
+	hasDB, err := db.Has(nil)
+	if err != nil {
+		t.Fatalf("db.Has(nil): %v", err)
+	}
+	if !hasDB {
+		t.Fatalf("db.Has(nil)=false want=true")
+	}
+
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	hasSnap, err := snap.Has(nil)
+	if err != nil {
+		t.Fatalf("snap.Has(nil): %v", err)
+	}
+	if !hasSnap {
+		t.Fatalf("snap.Has(nil)=false want=true after DeleteRange(nil, nil) + Set(nil, nil)")
+	}
+}
