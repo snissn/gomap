@@ -325,11 +325,11 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if coord := c.collectionSchemaCoordinator(); coord != nil {
 			if encoded := coord.liveDocCount.val.Load(); encoded > 0 {
 				count := encoded - 1
-				if maxScan > 0 && count > int64(maxScan) {
-					return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
-				}
 				if opts.Limit > 0 && count > opts.Limit {
 					count = opts.Limit
+				}
+				if maxScan > 0 && count > int64(maxScan) {
+					return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
 				}
 				return CountResult{Count: count, Covering: true}, nil
 			}

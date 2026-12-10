@@ -286,3 +286,60 @@ func TestScanProjectedColumnsParallel_SelectiveDictionaryModesAndValuesByCode(t 
 		t.Fatalf("click count=%d sum=%d want count=%d sum=%d", gotClickCount, gotClickSum, wantClickCount, wantClickSum)
 	}
 }
+
+func TestCountDocuments_CachedLiveDocCountAppliesLimitBeforeMaxScan(t *testing.T) {
+	ctx := context.Background()
+	optsDB := treedb.Options{Dir: t.TempDir()}
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(optsDB)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cnt_limit"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("cnt_limit")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a"), []byte("b"), []byte("c")},
+		[][]byte{[]byte(`{"x":1}`), []byte(`{"x":2}`), []byte(`{"x":3}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Warm liveDocCount cache with an unbounded count.
+	warmRes, err := col.CountDocuments(ctx, collections.DocumentFilter{}, collections.CountOptions{})
+	if err != nil || warmRes.Count != 3 {
+		t.Fatalf("warm CountDocuments=%+v err=%v want 3", warmRes, err)
+	}
+
+	// Limit=1, MaxScanDocuments=1 must succeed with Count=1 (matching early-stop scan).
+	res, err := col.CountDocuments(ctx, collections.DocumentFilter{}, collections.CountOptions{
+		Limit:            1,
+		MaxScanDocuments: 1,
+	})
+	if err != nil || res.Count != 1 {
+		t.Fatalf("CountDocuments(Limit=1,MaxScan=1)=%+v err=%v want count=1, nil", res, err)
+	}
+
+	// Limit=2, MaxScanDocuments=1 must still fail with max scan limit exceeded.
+	if _, err := col.CountDocuments(ctx, collections.DocumentFilter{}, collections.CountOptions{
+		Limit:            2,
+		MaxScanDocuments: 1,
+	}); err == nil {
+		t.Fatalf("CountDocuments(Limit=2,MaxScan=1): expected scan limit error, got nil")
+	}
+
+	// Unbounded Limit=0, MaxScanDocuments=2 on 3 docs must fail with max scan limit exceeded.
+	if _, err := col.CountDocuments(ctx, collections.DocumentFilter{}, collections.CountOptions{
+		MaxScanDocuments: 2,
+	}); err == nil {
+		t.Fatalf("CountDocuments(Limit=0,MaxScan=2): expected scan limit error, got nil")
+	}
+}
