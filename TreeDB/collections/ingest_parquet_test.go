@@ -1095,6 +1095,125 @@ func TestIngestFiles_ParquetOpenRegistryReleasesCompletedFiles(t *testing.T) {
 	}
 }
 
+func TestIngestFiles_ParquetFloat32VectorLogicalConversions(t *testing.T) {
+	dataDir := t.TempDir()
+
+	// 1. LIST<DECIMAL(10,2)> and LIST<UINT64> (with value > MaxInt64) into RowColFloat32Vector.
+	pqPath := filepath.Join(dataDir, "vec_logical.parquet")
+	vecSchema := parquet.NewSchema("vec_logical", parquet.Group{
+		"_id":    parquet.String(),
+		"decvec": parquet.List(parquet.Decimal(2, 10, parquet.Int64Type)),
+		"u64vec": parquet.List(parquet.Uint(64)),
+	})
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewWriter(f, vecSchema)
+	highU64 := uint64(1) << 63
+	// parquet.Group alphabetical order: "_id" (0), "decvec" (1), "u64vec" (2).
+	// For 3-level List(required leaf): list is Required (D=0), repeated group (R=1, D=1), leaf is Required (R=1, D=1).
+	row := parquet.Row{
+		parquet.ValueOf("v-1").Level(0, 0, 0),
+		parquet.Int64Value(12345).Level(0, 1, 1), // 123.45
+		parquet.Int64Value(-250).Level(1, 1, 1),  // -2.50
+		parquet.Int64Value(int64(highU64)).Level(0, 1, 2),
+		parquet.Int64Value(42).Level(1, 1, 2),
+	}
+	if _, err := w.WriteRows([]parquet.Row{row}); err != nil {
+		t.Fatalf("WriteRows(vec_logical): %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close(vec_logical): %v", err)
+	}
+	_ = f.Close()
+
+	rowSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "_id", Type: RowColString, PrimaryKey: true},
+			{Name: "decvec", Type: RowColFloat32Vector},
+			{Name: "u64vec", Type: RowColFloat32Vector},
+		},
+	}
+	colOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: rowSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "vec_logical_col", colOpts)
+	res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{Format: IngestFilesFormatParquet})
+	if err != nil {
+		t.Fatalf("IngestFiles(vec_logical): %v", err)
+	}
+	if res.RowsInserted != 1 {
+		t.Fatalf("RowsInserted=%d, want 1", res.RowsInserted)
+	}
+	gotRow, found, err := col.GetRow([]byte("v-1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(v-1): found=%v err=%v", found, err)
+	}
+	wantDec := []float32{float32(123.45), float32(-2.50)}
+	if !reflect.DeepEqual(gotRow[1].Float32Vector, wantDec) {
+		t.Fatalf("decvec = %v, want %v", gotRow[1].Float32Vector, wantDec)
+	}
+	wantU64 := []float32{float32(highU64), float32(42)}
+	if !reflect.DeepEqual(gotRow[2].Float32Vector, wantU64) || gotRow[2].Float32Vector[0] <= 0 {
+		t.Fatalf("u64vec = %v, want %v (positive)", gotRow[2].Float32Vector, wantU64)
+	}
+
+	// 2. Unsupported logical types (TIMESTAMP, DATE, STRING) in LIST targeting RowColFloat32Vector must fail under stop & skip under ignore.
+	badPath := filepath.Join(dataDir, "vec_bad_logical.parquet")
+	badSchema := parquet.NewSchema("vec_bad", parquet.Group{
+		"_id":   parquet.String(),
+		"tsvec": parquet.List(parquet.Timestamp(parquet.Nanosecond)),
+	})
+	bf, err := os.Create(badPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw := parquet.NewWriter(bf, badSchema)
+	badRow := parquet.Row{
+		parquet.ValueOf("bad-1").Level(0, 0, 0),
+		parquet.Int64Value(1700000000000000000).Level(0, 1, 1),
+	}
+	if _, err := bw.WriteRows([]parquet.Row{badRow}); err != nil {
+		t.Fatalf("WriteRows(vec_bad): %v", err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("Close(vec_bad): %v", err)
+	}
+	_ = bf.Close()
+
+	badRowSchema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "_id", Type: RowColString, PrimaryKey: true},
+			{Name: "tsvec", Type: RowColFloat32Vector},
+		},
+	}
+	badOpts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: badRowSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	colStop := ingestFilesCreateCollection(t, mgr, "vec_bad_stop", badOpts)
+	if _, err := colStop.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		OnError: IngestFilesOnErrorStop,
+	}); err == nil {
+		t.Fatal("expected error for LIST<TIMESTAMP> targeting RowColFloat32Vector under OnError=stop")
+	}
+	colIgn := ingestFilesCreateCollection(t, mgr, "vec_bad_ign", badOpts)
+	resIgn, err := colIgn.IngestFiles(context.Background(), []string{badPath}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		OnError: IngestFilesOnErrorIgnore,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(vec_bad ignore): %v", err)
+	}
+	if resIgn.RowsInserted != 0 || resIgn.RowsSkipped != 1 {
+		t.Fatalf("vec_bad ignore got inserted=%d skipped=%d, want 0/1", resIgn.RowsInserted, resIgn.RowsSkipped)
+	}
+}
+
 type parquetOTelBenchRow struct {
 	Timestamp          int64             `parquet:"timestamp,timestamp(nanosecond)"`
 	TraceID            string            `parquet:"trace_id"`

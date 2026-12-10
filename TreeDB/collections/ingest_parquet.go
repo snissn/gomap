@@ -979,7 +979,7 @@ func decodeParquetNodeToRowValue(
 
 	// Non-leaf node (GROUP, LIST, MAP).
 	if sc.Type == RowColFloat32Vector && n.kind == pqNodeList && n.elem != nil && n.elem.kind == pqNodeLeaf {
-		return decodeParquetListToFloat32Vector(n, sc.Name, slots, pos)
+		return decodeParquetListToFloat32Vector(n, sc.Name, slots, pos, jsonScratch)
 	}
 
 	buf := appendParquetNodeJSON((*jsonScratch)[:0], n, slots, pos)
@@ -1001,7 +1001,82 @@ func decodeParquetNodeToRowValue(
 	}
 }
 
-func decodeParquetListToFloat32Vector(n *parquetNode, colName string, slots [][]parquet.Value, pos []int) (RowValue, int64, error) {
+func decodeParquetLeafToFloat64(n *parquetNode, v parquet.Value, colName string, allowStringParse bool, scratch *[]byte) (float64, error) {
+	switch n.physKind {
+	case parquet.Float:
+		if n.logical != pqLogNone {
+			return 0, fmt.Errorf("column %q unsupported float logical type", colName)
+		}
+		return float64(v.Float()), nil
+	case parquet.Double:
+		if n.logical != pqLogNone {
+			return 0, fmt.Errorf("column %q unsupported double logical type", colName)
+		}
+		return v.Double(), nil
+	case parquet.Int32:
+		switch n.logical {
+		case pqLogDecimal:
+			buf := appendParquetDecimalInt64((*scratch)[:0], int64(v.Int32()), n.decScale)
+			*scratch = buf
+			parsed, err := strconv.ParseFloat(string(buf), 64)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid decimal float64: %w", colName, err)
+			}
+			return parsed, nil
+		case pqLogUnsignedInt:
+			return float64(uint32(v.Int32())), nil
+		case pqLogSignedInt, pqLogNone:
+			return float64(v.Int32()), nil
+		default:
+			return 0, fmt.Errorf("column %q unsupported int32 logical type for numeric float conversion", colName)
+		}
+	case parquet.Int64:
+		switch n.logical {
+		case pqLogDecimal:
+			buf := appendParquetDecimalInt64((*scratch)[:0], v.Int64(), n.decScale)
+			*scratch = buf
+			parsed, err := strconv.ParseFloat(string(buf), 64)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid decimal float64: %w", colName, err)
+			}
+			return parsed, nil
+		case pqLogUnsignedInt:
+			return float64(v.Uint64()), nil
+		case pqLogSignedInt, pqLogNone:
+			return float64(v.Int64()), nil
+		default:
+			return 0, fmt.Errorf("column %q unsupported int64 logical type for numeric float conversion", colName)
+		}
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		switch n.logical {
+		case pqLogFloat16:
+			return float64(decodeParquetFloat16(v.ByteArray())), nil
+		case pqLogDecimal:
+			buf := appendParquetDecimalBytes((*scratch)[:0], v.ByteArray(), n.decScale)
+			*scratch = buf
+			parsed, err := strconv.ParseFloat(string(buf), 64)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid decimal float64: %w", colName, err)
+			}
+			return parsed, nil
+		case pqLogString, pqLogNone:
+			if allowStringParse {
+				parsed, err := strconv.ParseFloat(string(v.ByteArray()), 64)
+				if err != nil {
+					return 0, fmt.Errorf("column %q invalid float64 %q", colName, string(v.ByteArray()))
+				}
+				return parsed, nil
+			}
+			return 0, fmt.Errorf("column %q unsupported binary/string element for float32_vector", colName)
+		default:
+			return 0, fmt.Errorf("column %q unsupported byte-array logical type for numeric float conversion", colName)
+		}
+	default:
+		return 0, fmt.Errorf("column %q expects numeric float, got parquet %v", colName, n.physKind)
+	}
+}
+
+func decodeParquetListToFloat32Vector(n *parquetNode, colName string, slots [][]parquet.Value, pos []int, scratch *[]byte) (RowValue, int64, error) {
 	s0 := slots[n.firstSlot]
 	if pos[n.firstSlot] >= len(s0) || s0[pos[n.firstSlot]].DefinitionLevel() < n.elemRepDefLevel {
 		advanceParquetNullSubtree(n, pos)
@@ -1018,18 +1093,9 @@ func decodeParquetListToFloat32Vector(n *parquetNode, colName string, slots [][]
 		if ev.IsNull() || ev.DefinitionLevel() < n.elem.defLevel {
 			return RowValue{}, 0, fmt.Errorf("column %q float32_vector element cannot be NULL", colName)
 		}
-		var f float64
-		switch n.elem.physKind {
-		case parquet.Float:
-			f = float64(ev.Float())
-		case parquet.Double:
-			f = ev.Double()
-		case parquet.Int32:
-			f = float64(ev.Int32())
-		case parquet.Int64:
-			f = float64(ev.Int64())
-		default:
-			return RowValue{}, 0, fmt.Errorf("column %q float32_vector unsupported element kind %v", colName, n.elem.physKind)
+		f, err := decodeParquetLeafToFloat64(n.elem, ev, colName, false, scratch)
+		if err != nil {
+			return RowValue{}, 0, err
 		}
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return RowValue{}, 0, fmt.Errorf("column %q float32_vector element must be finite", colName)
@@ -1176,60 +1242,9 @@ func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDe
 		}
 
 	case RowColFloat64:
-		var f float64
-		switch n.physKind {
-		case parquet.Float:
-			f = float64(v.Float())
-		case parquet.Double:
-			f = v.Double()
-		case parquet.Int32:
-			if n.logical == pqLogDecimal {
-				buf := appendParquetDecimalInt64((*scratch)[:0], int64(v.Int32()), n.decScale)
-				*scratch = buf
-				parsed, err := strconv.ParseFloat(string(buf), 64)
-				if err != nil {
-					return RowValue{}, 0, fmt.Errorf("column %q invalid decimal float64: %w", sc.Name, err)
-				}
-				f = parsed
-			} else if n.logical == pqLogUnsignedInt {
-				f = float64(uint32(v.Int32()))
-			} else {
-				f = float64(v.Int32())
-			}
-		case parquet.Int64:
-			if n.logical == pqLogDecimal {
-				buf := appendParquetDecimalInt64((*scratch)[:0], v.Int64(), n.decScale)
-				*scratch = buf
-				parsed, err := strconv.ParseFloat(string(buf), 64)
-				if err != nil {
-					return RowValue{}, 0, fmt.Errorf("column %q invalid decimal float64: %w", sc.Name, err)
-				}
-				f = parsed
-			} else if n.logical == pqLogUnsignedInt {
-				f = float64(v.Uint64())
-			} else {
-				f = float64(v.Int64())
-			}
-		case parquet.ByteArray, parquet.FixedLenByteArray:
-			if n.logical == pqLogFloat16 {
-				f = float64(decodeParquetFloat16(v.ByteArray()))
-			} else if n.logical == pqLogDecimal {
-				buf := appendParquetDecimalBytes((*scratch)[:0], v.ByteArray(), n.decScale)
-				*scratch = buf
-				parsed, err := strconv.ParseFloat(string(buf), 64)
-				if err != nil {
-					return RowValue{}, 0, fmt.Errorf("column %q invalid decimal float64: %w", sc.Name, err)
-				}
-				f = parsed
-			} else {
-				parsed, err := strconv.ParseFloat(string(v.ByteArray()), 64)
-				if err != nil {
-					return RowValue{}, 0, fmt.Errorf("column %q invalid float64 %q", sc.Name, string(v.ByteArray()))
-				}
-				f = parsed
-			}
-		default:
-			return RowValue{}, 0, fmt.Errorf("column %q expects float64, got parquet %v", sc.Name, n.physKind)
+		f, err := decodeParquetLeafToFloat64(n, v, sc.Name, true, scratch)
+		if err != nil {
+			return RowValue{}, 0, err
 		}
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			if sc.Nullable {
