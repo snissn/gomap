@@ -210,3 +210,139 @@ func TestColumnarMetadataAggs_Q3OverflowAvgAndQ6DateMinMaxAndPruningStats(t *tes
 		t.Fatalf("Q36 expected PartsPruned >= 2 (CounterID=10, CounterID=99, and 2013-07-16..31), got %d", q36Res.Stats.PartsPruned)
 	}
 }
+
+func TestColumnarMetadataAggs_Q6NullsEmptyUTF8TimestampsAndNonDictFallback(t *testing.T) {
+	ctx := context.Background()
+	optsDB := treedb.Options{Dir: t.TempDir()}
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(optsDB)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"typed_column_section_compression": "zstd",
+			"columns": [
+				{"name": "EventDate", "path": "EventDate", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "EventTime", "path": "EventTime", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "AllNullStr", "path": "AllNullStr", "value_type": "string", "nullable": true, "dictionary": true, "owner": "typed_column_part"},
+				{"name": "EmptyCol", "path": "EmptyCol", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "UTF8Col", "path": "UTF8Col", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "NonDictStr", "path": "NonDictStr", "value_type": "string", "dictionary": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "q6_edges", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("q6_edges")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	batches := [][]string{
+		{
+			`{"EventDate":"2013-07-10","EventTime":"2013-07-10 08:15:00","AllNullStr":null,"EmptyCol":"b","UTF8Col":"β","NonDictStr":"mid"}`,
+			`{"EventDate":"2013-07-01","EventTime":"2013-07-01 00:00:01","AllNullStr":null,"EmptyCol":"","UTF8Col":"ASCII","NonDictStr":"aaa"}`,
+		},
+		{
+			`{"EventDate":"2013-07-31","EventTime":"2013-07-31 23:59:59","AllNullStr":null,"EmptyCol":"z","UTF8Col":"🚀","NonDictStr":"zzz"}`,
+			`{"EventDate":"2013-07-15","EventTime":"2013-07-15 12:00:00","AllNullStr":null,"EmptyCol":"m","UTF8Col":"α","NonDictStr":"mmm"}`,
+		},
+	}
+	seq := 0
+	for pIdx, docsStr := range batches {
+		ids := make([][]byte, len(docsStr))
+		docs := make([][]byte, len(docsStr))
+		for i, s := range docsStr {
+			ids[i] = []byte(fmt.Sprintf("p%d-r%02d", pIdx, seq))
+			docs[i] = []byte(s)
+			seq++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", pIdx, err)
+		}
+	}
+
+	// 1. Dictionary-backed string / DATE / TIMESTAMP / empty-string / all-null / UTF-8 metadata fast path.
+	metaPlan := query.QueryPlan{
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "min_d", Op: query.AggMin, Expr: query.Field("EventDate")},
+				{Name: "max_d", Op: query.AggMax, Expr: query.Field("EventDate")},
+				{Name: "min_t", Op: query.AggMin, Expr: query.Field("EventTime")},
+				{Name: "max_t", Op: query.AggMax, Expr: query.Field("EventTime")},
+				{Name: "min_null", Op: query.AggMin, Expr: query.Field("AllNullStr")},
+				{Name: "max_null", Op: query.AggMax, Expr: query.Field("AllNullStr")},
+				{Name: "min_emp", Op: query.AggMin, Expr: query.Field("EmptyCol")},
+				{Name: "max_emp", Op: query.AggMax, Expr: query.Field("EmptyCol")},
+				{Name: "min_u8", Op: query.AggMin, Expr: query.Field("UTF8Col")},
+				{Name: "max_u8", Op: query.AggMax, Expr: query.Field("UTF8Col")},
+			},
+		},
+	}
+	cp, err := query.Compile(col, nil, metaPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile metaPlan: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute metaPlan: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("rows=%d want 1", len(res.Rows))
+	}
+	v := res.Rows[0].Values
+	if v[0].AsString() != "2013-07-01" || v[1].AsString() != "2013-07-31" {
+		t.Fatalf("EventDate got (%q, %q)", v[0].AsString(), v[1].AsString())
+	}
+	if v[2].AsString() != "2013-07-01 00:00:01" || v[3].AsString() != "2013-07-31 23:59:59" {
+		t.Fatalf("EventTime got (%q, %q)", v[2].AsString(), v[3].AsString())
+	}
+	if v[4].Kind != query.KindNull || v[5].Kind != query.KindNull {
+		t.Fatalf("AllNullStr expected NULL, got (%+v, %+v)", v[4], v[5])
+	}
+	if v[6].Kind != query.KindString || v[6].AsString() != "" || v[7].AsString() != "z" {
+		t.Fatalf("EmptyCol got (%+v, %+v) want (\"\", \"z\")", v[6], v[7])
+	}
+	if v[8].AsString() != "ASCII" || v[9].AsString() != "🚀" {
+		t.Fatalf("UTF8Col got (%q, %q) want (\"ASCII\", \"🚀\")", v[8].AsString(), v[9].AsString())
+	}
+	if res.Stats.PartsTotal != 2 || res.Stats.PartsPruned != 2 || res.Stats.PrimaryDocsRead != 0 {
+		t.Fatalf("expected metadata fast path stats, got %+v", res.Stats)
+	}
+
+	// 2. Non-dictionary string column cleanly falls back to columnar scan with exact parity.
+	nonDictPlan := query.QueryPlan{
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "min_nd", Op: query.AggMin, Expr: query.Field("NonDictStr")},
+				{Name: "max_nd", Op: query.AggMax, Expr: query.Field("NonDictStr")},
+			},
+		},
+	}
+	ndCP, err := query.Compile(col, nil, nonDictPlan, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile nonDictPlan: %v", err)
+	}
+	ndRes, err := ndCP.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute nonDictPlan: %v", err)
+	}
+	if len(ndRes.Rows) != 1 || ndRes.Rows[0].Values[0].AsString() != "aaa" || ndRes.Rows[0].Values[1].AsString() != "zzz" {
+		t.Fatalf("NonDictStr got %+v want (aaa, zzz)", ndRes.Rows)
+	}
+}

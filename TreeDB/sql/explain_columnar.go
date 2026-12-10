@@ -218,6 +218,9 @@ func tryExecColumnarExplain(
 	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
+	if qrdShouldSkipColdWideQRBG(plan, schema, col, colHandle) {
+		return nil, false, nil
+	}
 	if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 		return nil, true, err
 	}
