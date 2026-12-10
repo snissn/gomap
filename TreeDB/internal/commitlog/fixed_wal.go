@@ -888,8 +888,8 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 			est := int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
 			if est < 64 {
 				est = 64
-			} else if est > 1<<18 {
-				est = 1 << 18
+			} else if est > 8192 {
+				est = 8192
 			}
 			state.extents = make([]fixedWALExtent, 0, est)
 			state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
@@ -1032,8 +1032,8 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 			est := int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
 			if est < 64 {
 				est = 64
-			} else if est > 1<<18 {
-				est = 1 << 18
+			} else if est > 8192 {
+				est = 8192
 			}
 			state.extents = make([]fixedWALExtent, 0, est)
 			state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
