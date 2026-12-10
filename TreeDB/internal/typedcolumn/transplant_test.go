@@ -732,6 +732,9 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		filepath.Clean(filepath.Join(collectionsDir, "column_hnsw_remote_quantized.go")): {},
 		// #7006 tiered L0->L1 typed-storage compaction (codec selection on merged parts).
 		filepath.Clean(filepath.Join(collectionsDir, "column_store_tiered_compact.go")): {},
+		// #7050 shared AutoCodec block admission public facade (Raw/MinLZ/ZSTD)
+		// without typed-column publication or recovery ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "autocodec.go")): {},
 	}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(collectionsDir, func(path string, d fs.DirEntry, walkErr error) error {

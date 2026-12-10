@@ -27,11 +27,16 @@ type nativeOrderedRootColdScanner interface {
 	BuildNativeOrderedRootColdScan(backenddb.OrderedRootColdScanPublishInput) (uint64, error)
 }
 
+type nativeConcurrentOrderedRootBuilder interface {
+	SupportsConcurrentNativeOrderedRootBuilds() bool
+}
+
 type nativeSystemRootBuilder interface {
 	BuildNativeSystemDelta(*batch.Batch) error
 }
 
 var _ nativeOrderedRootBuilder = (*backenddb.RootPublicationBuildGroup)(nil)
+var _ nativeConcurrentOrderedRootBuilder = (*backenddb.RootPublicationBuildGroup)(nil)
 
 // nativeDomainBuild owns one captured descriptor edge and bounded temporary
 // batch/source scratch. Its enclosing original build Work adopts it before any

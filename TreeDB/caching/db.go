@@ -20572,9 +20572,111 @@ func (db *DB) maintainCOWGenerationPressure() (retry bool, allocation *cowGenera
 	return false, nil
 }
 
+const (
+	// cowGenerationDurableBurstQuietWindow paces opportunistic durable COW
+	// generation drains during active Command WAL write bursts while all COW
+	// budgets retain >50% headroom, avoiding ext4 fsync/fdatasync contention.
+	// Only large-generation/standalone-sized budgets (>=128 MiB generation and
+	// >=1 GiB total) defer; tight-generation configs retain prompt progress.
+	cowGenerationDurableBurstQuietWindow        = 250 * time.Millisecond
+	cowGenerationDurableBurstMinDelay           = 10 * time.Millisecond
+	cowGenerationDurableBurstMinGenerationBytes = 128 << 20
+	cowGenerationDurableBurstMinTotalBytes      = 1 << 30
+)
+
+func cowGenerationDurableBurstPressureAllowsDeferral(observed cowNativePressureState, limits memtable.COWLimits, maintenanceReserved uint64) bool {
+	if limits.MaxGenerationBytes < cowGenerationDurableBurstMinGenerationBytes ||
+		limits.MaxTotalBytes < cowGenerationDurableBurstMinTotalBytes {
+		return false
+	}
+	if observed.softBytesPressure(limits) {
+		return false
+	}
+	if limits.MaxTotalBytes > 0 && observed.stats.TotalBytes >= limits.MaxTotalBytes/2 {
+		return false
+	}
+	if limits.MaxRetiredBytes > 0 {
+		retiredUsed, retiredOK := observed.retiredUsed()
+		if !retiredOK || retiredUsed >= limits.MaxRetiredBytes/2 {
+			return false
+		}
+	}
+	if limits.MaxInFlightBytes > 0 {
+		// newCOWCacheMode reserves half of MaxInFlightBytes up front for
+		// c.maintenance (matching cowCache.canAdmitPhysicalSpillSlot).
+		// Measure producer in-flight usage against the remaining usable
+		// in-flight capacity so normal startup stays deferrable while producer
+		// reservations crossing 50% still cancel deferral immediately.
+		if maintenanceReserved >= limits.MaxInFlightBytes {
+			return false
+		}
+		usableInFlight := limits.MaxInFlightBytes - maintenanceReserved
+		if observed.stats.ReservedBytes > maintenanceReserved && observed.stats.ReservedBytes-maintenanceReserved >= usableInFlight/2 {
+			return false
+		}
+	}
+	if limits.MaxSources > 0 && observed.stats.Sources >= limits.MaxSources/2 {
+		return false
+	}
+	if limits.MaxGenerations > 0 && observed.stats.Generations >= limits.MaxGenerations/2 {
+		return false
+	}
+	if observed.semantic.ConstructionBytes != 0 {
+		return false
+	}
+	if observed.semantic.MaxSources != 0 && (observed.semantic.MaxSources < 0 || observed.semantic.Sources >= observed.semantic.MaxSources/2) {
+		return false
+	}
+	remaining := observed
+	remaining.semantic.GenerationUnderPressure = false
+	return !remaining.nonReservationPressure(limits)
+}
+
+func cowGenerationDurableBurstDeferRemaining(db *DB) (time.Duration, bool) {
+	if db == nil || db.cow == nil || db.cow.budget == nil || db.closing.Load() {
+		return 0, false
+	}
+	if !db.externalCommandWAL || db.relaxedSync {
+		return 0, false
+	}
+	if db.cow.refreshRequired.Load() {
+		return 0, false
+	}
+	last := db.lastForegroundWriteUnixNano.Load()
+	if last <= 0 {
+		return 0, false
+	}
+	since := time.Since(time.Unix(0, last))
+	if since < 0 || since >= cowGenerationDurableBurstQuietWindow {
+		return 0, false
+	}
+	if !db.flushMu.TryLock() {
+		return 0, false
+	}
+	hasHandoff := db.cow.handoff != nil
+	db.flushMu.Unlock()
+	if hasHandoff {
+		return 0, false
+	}
+	observed, err := db.cow.nativeProducerPressureState()
+	if err != nil {
+		return 0, false
+	}
+	var maintenanceReserved uint64
+	if db.cow.maintenance != nil {
+		maintenanceReserved = db.cow.maintenance.Limits().MaxInFlightBytes
+	}
+	if !cowGenerationDurableBurstPressureAllowsDeferral(observed, db.cow.budget.Limits(), maintenanceReserved) {
+		return 0, false
+	}
+	remaining := max(cowGenerationDurableBurstMinDelay, cowGenerationDurableBurstQuietWindow-since)
+	return remaining, true
+}
+
 type cowGenerationPressureLoopState struct {
 	timer                   *time.Timer
 	retryCh                 <-chan time.Time
+	burstDeferred           bool
 	blockedAllocation       bool
 	blockedBasisRefresh     bool
 	blockedThrough          rootpublication.SealedPrefix
@@ -20584,19 +20686,41 @@ type cowGenerationPressureLoopState struct {
 	quietRetryDelay         time.Duration
 }
 
-func (s *cowGenerationPressureLoopState) stop() {
+func (s *cowGenerationPressureLoopState) stopTimer() {
 	if s.timer != nil {
-		s.timer.Stop()
+		if !s.timer.Stop() {
+			select {
+			case <-s.timer.C:
+			default:
+			}
+		}
 	}
+	s.retryCh = nil
+	s.burstDeferred = false
+}
+
+func (s *cowGenerationPressureLoopState) stop() {
+	s.stopTimer()
+}
+
+func (s *cowGenerationPressureLoopState) armTimer(delay time.Duration, burstDeferred bool) {
+	if s.timer == nil {
+		s.timer = time.NewTimer(delay)
+	} else {
+		if !s.timer.Stop() {
+			select {
+			case <-s.timer.C:
+			default:
+			}
+		}
+		s.timer.Reset(delay)
+	}
+	s.retryCh = s.timer.C
+	s.burstDeferred = burstDeferred
 }
 
 func (s *cowGenerationPressureLoopState) armRetry() {
-	if s.timer == nil {
-		s.timer = time.NewTimer(cowGenerationPressureRetryDelay)
-	} else {
-		s.timer.Reset(cowGenerationPressureRetryDelay)
-	}
-	s.retryCh = s.timer.C
+	s.armTimer(cowGenerationPressureRetryDelay, false)
 }
 
 // maintain drives one generation-pressure drain attempt, tracking temporary
@@ -20638,6 +20762,9 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 			s.armRetry()
 			return
 		}
+	} else if delay, deferBurst := cowGenerationDurableBurstDeferRemaining(db); deferBurst {
+		s.armTimer(delay, true)
+		return
 	}
 	retry, allocation := db.maintainCOWGenerationPressure()
 	if allocation != nil {
@@ -20661,13 +20788,18 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 }
 
 func (s *cowGenerationPressureLoopState) onFlushSignal(db *DB) {
-	if s.retryCh == nil {
-		s.maintain(db)
+	if s.retryCh != nil {
+		if !s.burstDeferred {
+			return
+		}
+		s.stopTimer()
 	}
+	s.maintain(db)
 }
 
 func (s *cowGenerationPressureLoopState) onRetryTimer(db *DB) {
 	s.retryCh = nil
+	s.burstDeferred = false
 	s.maintain(db)
 }
 
