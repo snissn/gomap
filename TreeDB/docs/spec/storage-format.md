@@ -3055,10 +3055,50 @@ empty `ValueColumn`; `min`/`max` metadata still requires a value column. Version
 4 adds an `Hour` field to each entry for `group-hour-count` metadata. Each
 version 4 entry stores `Group`, `Hour`, `Count`, `Min`, and `Max`; grouped
 count entries use `Hour=0`, populate `Count`, and leave `Min`/`Max` at zero.
-Grouped-hour count entries populate `Group`, `Hour`, and `Count`. Readers only
-accept an asset when collection, namespace, generation, part id, schema hash,
-aggregate name, predicate coverage, group column, value column where required,
-and aggregate kind match the requested physical query.
+Grouped-hour count entries populate `Group`, `Hour`, and `Count`.
+
+Version 5 preserves the exact uncompressed header through `Rows (u64)` and
+`EntryCount (u64)` so count bounds and identity/schema/predicate checks execute
+before touching or decompressing payload bytes, followed by a framed compact
+payload envelope:
+
+```text
+u8       PayloadCodec     (0 = raw_v5_compact, 1 = minlz_v5_chunked)
+u32      UncompressedLen  (big-endian; 0 < UncompressedLen <= 256 MiB, EntryCount <= UncompressedLen/5)
+u32      CompressedLen    (big-endian; exact remaining byte count)
+bytes    PayloadBytes     (CompressedLen bytes)
+```
+
+When `PayloadCodec == 0`, `PayloadBytes` is the raw compact payload
+(`CompressedLen == UncompressedLen`). When `PayloadCodec == 1`, `PayloadBytes`
+is a sequence of framed MinLZ chunks until `CompressedLen` is consumed: each
+chunk is a big-endian `u32` `chunkCompressedLen` followed by `chunkCompressedLen`
+bytes encoded with `minlz.LevelFastestSIMD`. Encoders emit chunks of at most
+`4 MiB` uncompressed (`<= minlz.MaxBlockSize = 8 MiB`) and compress adaptively
+only when `UncompressedLen >= 512` bytes and total framed compressed bytes are
+strictly less than `UncompressedLen * 9 / 10`. Decoders validate every chunk
+with `minlz.IsMinLZ`, enforce `0 < decodedLen <= minlz.MaxBlockSize`, and
+require the exact sum of decoded chunk lengths to equal `UncompressedLen`
+before allocating the decode buffer.
+
+The uncompressed version 5 payload (`UncompressedLen` bytes) contains:
+
+```text
+uvarint  StringCount              (<= EntryCount; 0 iff EntryCount == 0)
+strings  StringCount entries      each: uvarint(byteLen) + UTF-8 bytes
+entries  EntryCount entries       each:
+           uvarint(groupIdx)      (< StringCount)
+           u8(hour)               (< 24)
+           uvarint(count)         (> 0)
+           svarint64(min)         (zigzag-encoded)
+           svarint64(maxDelta)    (zigzag-encoded; max = int64(uint64(min) + uint64(maxDelta)))
+```
+
+Trailing bytes in either the outer envelope or the uncompressed payload fail
+closed. Readers remain backward-compatible with `TCAM` versions 1 through 4 and
+only accept an asset when collection, namespace, generation, part id, schema
+hash, aggregate name, predicate coverage, group column, value column where
+required, and aggregate kind match the requested physical query.
 
 Typed-column part descriptor column type codes are currently:
 
