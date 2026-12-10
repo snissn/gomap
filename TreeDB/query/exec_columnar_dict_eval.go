@@ -1,0 +1,2163 @@
+package query
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"math/bits"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+// clickBenchURLHostPattern is the exact ClickBench Q28 host-extraction regex.
+const clickBenchURLHostPattern = `^https?://(?:www\.)?([^/]+)/.*$`
+
+// isClickBenchURLHostRegexp reports whether (pat, replBytes) matches the exact
+// Q28 URL-host extraction regex with capture group 1 replacement (`\1`,
+// translated by translateSQLRegexpRepl to `${1}`).
+func isClickBenchURLHostRegexp(pat string, replBytes []byte) bool {
+	return pat == clickBenchURLHostPattern && len(replBytes) == 4 &&
+		replBytes[0] == '$' && replBytes[1] == '{' && replBytes[2] == '1' && replBytes[3] == '}'
+}
+
+// extractURLHostBytes implements the exact byte-for-byte semantics of:
+//
+//	regexp.MustCompile(`^https?://(?:www\.)?([^/]+)/.*$`).ReplaceAll(src, []byte(`${1}`))
+//
+// returning (hostSubslice, true) when src matches, or (nil, false) when src
+// does not match (in which case REGEXP_REPLACE returns src unchanged).
+//
+// Edge-case invariants preserved identically to Go's RE2 engine:
+//   - Anchored at start (^) and end ($) of input without (?m) or (?s).
+//   - Scheme must be exact lowercase "http://" or "https://".
+//   - Mandatory '/' after non-empty host: "http://example.com" (no '/') and
+//     "http:///path" (empty host) do not match.
+//   - Greedy optional "(?:www\.)?" backtracks when stripping "www." would leave
+//     an empty host: "http://www./path" matches with host "www.", while
+//     "http://www.a/path" matches with host "a".
+//   - Negated class [^/] matches '\n', whereas '.' in ".*$" does NOT match
+//     '\n': "http://a\nb/c" matches with host "a\nb", while "http://a/b\nc"
+//     does not match.
+//   - UTF-8 and arbitrary non-ASCII bytes are preserved byte-for-byte.
+func extractURLHostBytes(src []byte) ([]byte, bool) {
+	// Shortest possible match is "http://a/" (9 bytes).
+	if len(src) < 9 {
+		return nil, false
+	}
+	if src[0] != 'h' || src[1] != 't' || src[2] != 't' || src[3] != 'p' {
+		return nil, false
+	}
+	pos := 4
+	if src[pos] == 's' {
+		pos++
+	}
+	if pos+3 >= len(src) || src[pos] != ':' || src[pos+1] != '/' || src[pos+2] != '/' {
+		return nil, false
+	}
+	pos += 3
+
+	// Find the first '/' after scheme://. Because [^/]+ cannot cross '/',
+	// the literal '/' in ([^/]+)/ must match this first '/'.
+	relSlash := bytes.IndexByte(src[pos:], '/')
+	if relSlash <= 0 {
+		return nil, false
+	}
+	slashPos := pos + relSlash
+
+	// RE2 '.' without (?s) matches every rune except '\n', and '$' without (?m)
+	// matches only end-of-text. Any '\n' after the first '/' prevents a match.
+	if bytes.IndexByte(src[slashPos+1:], '\n') >= 0 {
+		return nil, false
+	}
+
+	// Optional greedy "(?:www\.)?": only strip "www." when at least one byte
+	// remains before '/' so ([^/]+) still matches non-empty.
+	if relSlash > 4 && src[pos] == 'w' && src[pos+1] == 'w' && src[pos+2] == 'w' && src[pos+3] == '.' {
+		pos += 4
+	}
+	return src[pos:slashPos], true
+}
+
+// evalFastURLHostRegexpReplace evaluates REGEXP_REPLACE for the compiled Q28
+// URL-host specialization while honoring ByteArena memory limits identically
+// to replaceAllRegexpBounded.
+func evalFastURLHostRegexpReplace(src []byte, arena *ByteArena) (Value, error) {
+	host, matched := extractURLHostBytes(src)
+	if !matched {
+		return StringBytesValue(src), nil
+	}
+	if arena != nil {
+		out, err := arena.CopyBytes(host)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringBytesValue(out), nil
+	}
+	return StringBytesValue(bytes.Clone(host)), nil
+}
+
+// ============================================================================
+// Dictionary Column Access Helpers (supports both DictBytes and Dict slices)
+// ============================================================================
+
+func isDictStringColumn(col *collections.ProjectedColumnSlice, rows int) bool {
+	return col.Kind == collections.ProjectedColumnString &&
+		(col.DictBytes != nil || col.Dict != nil) &&
+		len(col.DictCodes) == rows
+}
+
+func dictColumnLen(col *collections.ProjectedColumnSlice) int {
+	if col.DictBytes != nil {
+		return len(col.DictBytes)
+	}
+	return len(col.Dict)
+}
+
+func dictColumnBytesAt(col *collections.ProjectedColumnSlice, code int) []byte {
+	if col.DictBytes != nil {
+		return col.DictBytes[code]
+	}
+	return []byte(col.Dict[code])
+}
+
+func dictColumnRuneLenAt(col *collections.ProjectedColumnSlice, code int) int64 {
+	if col.DictBytes != nil {
+		return int64(utf8.RuneCount(col.DictBytes[code]))
+	}
+	return int64(utf8.RuneCountInString(col.Dict[code]))
+}
+
+func evalDictLikeEntry(b []byte, p *columnarFastPred) bool {
+	var m bool
+	if p.caseInsensitive {
+		m = matchSQLLike(b, p.likePattern, true)
+	} else {
+		switch p.likeFast {
+		case likeFastMatchAll:
+			m = true
+		case likeFastExact:
+			m = bytes.Equal(b, p.likeNeedle)
+		case likeFastPrefix:
+			m = bytes.HasPrefix(b, p.likeNeedle)
+		case likeFastSuffix:
+			m = bytes.HasSuffix(b, p.likeNeedle)
+		case likeFastContains:
+			m = bytes.Contains(b, p.likeNeedle)
+		default:
+			m = matchSQLLike(b, p.likePattern, false)
+		}
+	}
+	if p.negated {
+		m = !m
+	}
+	return m
+}
+
+// buildDictPredLUT evaluates a single dictionary string predicate once per
+// unique dictionary entry in col, writing 0/1 match flags into lut and
+// returning the number of matching dictionary entries.
+func buildDictPredLUT(col *collections.ProjectedColumnSlice, p *columnarFastPred, lut []uint8) int {
+	dictLen := dictColumnLen(col)
+	if dictLen == 0 {
+		return 0
+	}
+	// Contiguous-arena SIMD fast paths when DictBytes + DictArena + DictOffsets are present.
+	if col.DictBytes != nil && col.DictArena != nil && len(col.DictOffsets) == dictLen+1 {
+		if p.kind == colPredDictLike && !p.caseInsensitive {
+			if p.likeFast == likeFastContains {
+				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
+				return countNonZeroBytes(lut[:dictLen])
+			}
+			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
+				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
+					return matchSQLLike(b, p.likePattern, false)
+				}, lut)
+				return countNonZeroBytes(lut[:dictLen])
+			}
+		}
+		if p.kind == colPredDictMultiLike {
+			evalDictMultiLikeContiguous(col.DictArena, col.DictOffsets, p.acNeedles, p.ac, p.negated, lut)
+			return countNonZeroBytes(lut[:dictLen])
+		}
+	}
+
+	hits := 0
+	if col.DictBytes != nil {
+		for code, b := range col.DictBytes {
+			var m bool
+			switch p.kind {
+			case colPredDictEq:
+				m = bytes.Equal(b, p.strVal)
+			case colPredDictNeq:
+				m = !bytes.Equal(b, p.strVal)
+			case colPredDictIn:
+				_, m = p.strSet[string(b)]
+				if p.negated {
+					m = !m
+				}
+			case colPredDictMultiLike:
+				for _, needle := range p.acNeedles {
+					if bytes.Contains(b, needle) {
+						m = true
+						break
+					}
+				}
+				if p.negated {
+					m = !m
+				}
+			case colPredDictLike:
+				m = evalDictLikeEntry(b, p)
+			}
+			if m {
+				lut[code] = 1
+				hits++
+			} else {
+				lut[code] = 0
+			}
+		}
+		return hits
+	}
+
+	// Dict ([]string) fallback when DictBytes is absent.
+	strVal := string(p.strVal)
+	for code, s := range col.Dict {
+		var m bool
+		switch p.kind {
+		case colPredDictEq:
+			m = s == strVal
+		case colPredDictNeq:
+			m = s != strVal
+		case colPredDictIn:
+			_, m = p.strSet[s]
+			if p.negated {
+				m = !m
+			}
+		case colPredDictMultiLike:
+			b := []byte(s)
+			for _, needle := range p.acNeedles {
+				if bytes.Contains(b, needle) {
+					m = true
+					break
+				}
+			}
+			if p.negated {
+				m = !m
+			}
+		case colPredDictLike:
+			m = evalDictLikeEntry([]byte(s), p)
+		}
+		if m {
+			lut[code] = 1
+			hits++
+		} else {
+			lut[code] = 0
+		}
+	}
+	return hits
+}
+
+func countNonZeroBytes(b []byte) int {
+	if bytes.IndexByte(b, 1) < 0 {
+		return 0
+	}
+	n := 0
+	for _, v := range b {
+		if v != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func isDictPredKind(k columnarFastPredKind) bool {
+	return k == colPredDictLike || k == colPredDictMultiLike || k == colPredDictEq || k == colPredDictNeq || k == colPredDictIn
+}
+
+func validateDictFilterBatch(batch *collections.ProjectedColumnBatch, preds []columnarFastPred, semantics NullSemantics) bool {
+	n := batch.Rows
+	for i := range preds {
+		p := &preds[i]
+		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
+			return false
+		}
+		col := &batch.Columns[p.slotIdx]
+		if (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
+			return false
+		}
+		if isDictPredKind(p.kind) {
+			if !isDictStringColumn(col, n) {
+				return false
+			}
+		} else {
+			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// buildAllDictPredLUTs builds dictionary LUTs for all string predicates in preds.
+// Returns (luts, bestOrder, impossible). If impossible is true, at least one
+// conjunct matched 0 dictionary entries so zero rows in batch can match.
+func buildAllDictPredLUTs(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	lutScratch *[]uint8,
+) (luts [][]uint8, order []int, impossible bool) {
+	luts = make([][]uint8, len(preds))
+	var stackOrder [8]int
+	if len(preds) <= len(stackOrder) {
+		order = stackOrder[:len(preds)]
+	} else {
+		order = make([]int, len(preds))
+	}
+	for i := range preds {
+		order[i] = i
+	}
+
+	bestDictIdx := -1
+	bestDictRatio := 2.0
+	for i := range preds {
+		p := &preds[i]
+		if !isDictPredKind(p.kind) {
+			continue
+		}
+		col := &batch.Columns[p.slotIdx]
+		dLen := dictColumnLen(col)
+		if dLen == 0 {
+			return nil, nil, true
+		}
+		var lut []uint8
+		if len(preds) == 1 && lutScratch != nil {
+			if cap(*lutScratch) < dLen {
+				*lutScratch = make([]uint8, dLen)
+			} else {
+				*lutScratch = (*lutScratch)[:dLen]
+			}
+			lut = *lutScratch
+		} else {
+			lut = make([]uint8, dLen)
+		}
+		hits := buildDictPredLUT(col, p, lut)
+		if hits == 0 {
+			return nil, nil, true
+		}
+		luts[i] = lut
+		if len(preds) > 1 {
+			ratio := float64(hits) / float64(dLen)
+			if ratio < bestDictRatio {
+				bestDictRatio = ratio
+				bestDictIdx = i
+			}
+		}
+	}
+
+	// If a multi-predicate conjunction contains a selective dictionary predicate
+	// (especially when preds[0] is a loose predicate like `SearchPhrase <> ''`),
+	// seed the row mask from the most selective dictionary predicate first.
+	if len(preds) > 1 && bestDictIdx > 0 {
+		// Prefer promoting bestDictIdx when preds[0] is also a dict predicate (and less selective)
+		// or when bestDictIdx matches <= 25% of dictionary entries.
+		if isDictPredKind(preds[0].kind) || bestDictRatio <= 0.25 {
+			order[0], order[bestDictIdx] = order[bestDictIdx], order[0]
+		}
+	}
+	return luts, order, false
+}
+
+// evalColumnarDictFilterMask evaluates preds directly over batch's typed slices
+// and per-part dictionary LUTs (supporting both DictBytes and Dict), with
+// zero-match short-circuiting and selectivity-ordered seeding.
+func evalColumnarDictFilterMask(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	dstRows []int,
+	lutScratch *[]uint8,
+	semantics NullSemantics,
+) ([]int, bool) {
+	n := batch.Rows
+	if n == 0 {
+		return dstRows[:0], true
+	}
+	if !validateDictFilterBatch(batch, preds, semantics) {
+		return nil, false
+	}
+	luts, order, impossible := buildAllDictPredLUTs(batch, preds, lutScratch)
+	if impossible {
+		return dstRows[:0], true
+	}
+
+	out := dstRows[:0]
+	vis := batch.Visible
+	p0Idx := order[0]
+	p0 := &preds[p0Idx]
+	col0 := &batch.Columns[p0.slotIdx]
+	nullable0 := col0.Valid != nil || col0.Missing != nil
+
+	switch p0.kind {
+	case colPredIntEq:
+		v, vals := p0.intVal, col0.Int64s
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] == v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] == v {
+					out = append(out, r)
+				}
+			}
+		}
+	case colPredIntNeq:
+		v, vals := p0.intVal, col0.Int64s
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] != v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] != v {
+					out = append(out, r)
+				}
+			}
+		}
+	case colPredIntLt:
+		v, vals := p0.intVal, col0.Int64s
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] < v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] < v {
+					out = append(out, r)
+				}
+			}
+		}
+	case colPredIntLte:
+		v, vals := p0.intVal, col0.Int64s
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] <= v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] <= v {
+					out = append(out, r)
+				}
+			}
+		}
+	case colPredIntGt:
+		v, vals := p0.intVal, col0.Int64s
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] > v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] > v {
+					out = append(out, r)
+				}
+			}
+		}
+	case colPredIntGte:
+		v, vals := p0.intVal, col0.Int64s
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] >= v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] >= v {
+					out = append(out, r)
+				}
+			}
+		}
+	case colPredIntIn:
+		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
+		for r := 0; r < n; r++ {
+			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+				continue
+			}
+			_, ok := set[vals[r]]
+			if ok != neg {
+				out = append(out, r)
+			}
+		}
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		codes, lut := col0.DictCodes, luts[p0Idx]
+		uLutLen := uint64(len(lut))
+		if !nullable0 && vis == nil {
+			for r, c := range codes {
+				if uint64(c) < uLutLen && lut[c] != 0 {
+					out = append(out, r)
+				}
+			}
+		} else if !nullable0 {
+			for r := 0; r < n; r++ {
+				if !vis[r] {
+					continue
+				}
+				c := codes[r]
+				if uint64(c) < uLutLen && lut[c] != 0 {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
+					continue
+				}
+				c := codes[r]
+				if uint64(c) < uLutLen && lut[c] != 0 {
+					out = append(out, r)
+				}
+			}
+		}
+	}
+
+	// Refine surviving rows by remaining conjuncts in-place.
+	for oi := 1; oi < len(order) && len(out) > 0; oi++ {
+		pi := order[oi]
+		p := &preds[pi]
+		col := &batch.Columns[p.slotIdx]
+		nullable := col.Valid != nil || col.Missing != nil
+		w := 0
+		switch p.kind {
+		case colPredIntEq:
+			v, vals := p.intVal, col.Int64s
+			for _, r := range out {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] == v {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredIntNeq:
+			v, vals := p.intVal, col.Int64s
+			for _, r := range out {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] != v {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredIntLt:
+			v, vals := p.intVal, col.Int64s
+			for _, r := range out {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] < v {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredIntLte:
+			v, vals := p.intVal, col.Int64s
+			for _, r := range out {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] <= v {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredIntGt:
+			v, vals := p.intVal, col.Int64s
+			for _, r := range out {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] > v {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredIntGte:
+			v, vals := p.intVal, col.Int64s
+			for _, r := range out {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] >= v {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredIntIn:
+			set, neg, vals := p.intSet, p.negated, col.Int64s
+			for _, r := range out {
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
+				_, ok := set[vals[r]]
+				if ok != neg {
+					out[w] = r
+					w++
+				}
+			}
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+			codes, lut := col.DictCodes, luts[pi]
+			uLutLen := uint64(len(lut))
+			if !nullable {
+				for _, r := range out {
+					c := codes[r]
+					if uint64(c) < uLutLen && lut[c] != 0 {
+						out[w] = r
+						w++
+					}
+				}
+			} else {
+				for _, r := range out {
+					if columnarRowIsNullOrMissing(col, r) {
+						continue
+					}
+					c := codes[r]
+					if uint64(c) < uLutLen && lut[c] != 0 {
+						out[w] = r
+						w++
+					}
+				}
+			}
+		}
+		out = out[:w]
+	}
+
+	return out, true
+}
+
+// countColumnarDictFilterMatches counts rows matching preds without allocating
+// a matched-row index slice for single-predicate filters (e.g. Q1, Q20).
+func countColumnarDictFilterMatches(
+	batch *collections.ProjectedColumnBatch,
+	preds []columnarFastPred,
+	selScratch *[]int,
+	lutScratch *[]uint8,
+	semantics NullSemantics,
+) (int64, bool) {
+	n := batch.Rows
+	if n == 0 {
+		return 0, true
+	}
+	if len(preds) == 1 {
+		if !validateDictFilterBatch(batch, preds, semantics) {
+			return 0, false
+		}
+		p0 := &preds[0]
+		col0 := &batch.Columns[p0.slotIdx]
+		vis := batch.Visible
+		nullable0 := col0.Valid != nil || col0.Missing != nil
+		if isDictPredKind(p0.kind) {
+			dLen := dictColumnLen(col0)
+			if dLen == 0 {
+				return 0, true
+			}
+			var lut []uint8
+			if lutScratch != nil {
+				if cap(*lutScratch) < dLen {
+					*lutScratch = make([]uint8, dLen)
+				} else {
+					*lutScratch = (*lutScratch)[:dLen]
+				}
+				lut = *lutScratch
+			} else {
+				lut = make([]uint8, dLen)
+			}
+			if buildDictPredLUT(col0, p0, lut) == 0 {
+				return 0, true
+			}
+			codes := col0.DictCodes
+			uLutLen := uint64(len(lut))
+			var cnt int64
+			if !nullable0 && vis == nil {
+				for _, c := range codes {
+					if uint64(c) < uLutLen {
+						cnt += int64(lut[c])
+					}
+				}
+				return cnt, true
+			}
+			if !nullable0 {
+				for r := 0; r < n; r++ {
+					if vis[r] {
+						if c := codes[r]; uint64(c) < uLutLen {
+							cnt += int64(lut[c])
+						}
+					}
+				}
+				return cnt, true
+			}
+			for r := 0; r < n; r++ {
+				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
+					continue
+				}
+				if c := codes[r]; uint64(c) < uLutLen {
+					cnt += int64(lut[c])
+				}
+			}
+			return cnt, true
+		}
+		// Single int64 predicate count without row-index staging.
+		vals := col0.Int64s
+		var cnt int64
+		switch p0.kind {
+		case colPredIntEq:
+			v := p0.intVal
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] == v {
+					cnt++
+				}
+			}
+			return cnt, true
+		case colPredIntNeq:
+			v := p0.intVal
+			if !nullable0 && vis == nil {
+				for _, x := range vals {
+					if x != v {
+						cnt++
+					}
+				}
+				return cnt, true
+			}
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] != v {
+					cnt++
+				}
+			}
+			return cnt, true
+		case colPredIntLt:
+			v := p0.intVal
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] < v {
+					cnt++
+				}
+			}
+			return cnt, true
+		case colPredIntLte:
+			v := p0.intVal
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] <= v {
+					cnt++
+				}
+			}
+			return cnt, true
+		case colPredIntGt:
+			v := p0.intVal
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] > v {
+					cnt++
+				}
+			}
+			return cnt, true
+		case colPredIntGte:
+			v := p0.intVal
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && (!nullable0 || !columnarRowIsNullOrMissing(col0, r)) && vals[r] >= v {
+					cnt++
+				}
+			}
+			return cnt, true
+		case colPredIntIn:
+			set, neg := p0.intSet, p0.negated
+			for r := 0; r < n; r++ {
+				if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
+					continue
+				}
+				_, ok := set[vals[r]]
+				if ok != neg {
+					cnt++
+				}
+			}
+			return cnt, true
+		}
+	}
+
+	var buf []int
+	if selScratch != nil {
+		buf = (*selScratch)[:0]
+	}
+	matched, ok := evalColumnarDictFilterMask(batch, preds, buf, lutScratch, semantics)
+	if !ok {
+		return 0, false
+	}
+	if selScratch != nil {
+		*selScratch = matched[:0]
+	}
+	return int64(len(matched)), true
+}
+
+// ============================================================================
+// Per-Part Dictionary-Level length(col) & REGEXP_REPLACE Group-By (Q27, Q28)
+// ============================================================================
+
+type dictEvalKeyKind uint8
+
+const (
+	dictEvalKeyGlobal dictEvalKeyKind = iota
+	dictEvalKeyField
+	dictEvalKeyRegexpReplace
+)
+
+type dictEvalAggKind uint8
+
+const (
+	dictEvalAggCountStar dictEvalAggKind = iota
+	dictEvalAggLength
+	dictEvalAggSameDictField
+	dictEvalAggInt64Field
+)
+
+type dictEvalAggSpec struct {
+	op      AggOp
+	kind    dictEvalAggKind
+	colSlot int // -1 for CountStar
+}
+
+type columnarDictEvalPlan struct {
+	keyKind     dictEvalKeyKind
+	keySlot     int           // -1 for global
+	keyExpr     *CompiledExpr // non-nil for dictEvalKeyRegexpReplace
+	aggs        []dictEvalAggSpec
+	sameColOnly bool // true when key is a dict col and every agg depends only on keySlot or COUNT(*)
+	hasLenAgg   bool
+}
+
+// extractDirectLengthSlot recognizes `LENGTH(Field(slot))` on a top-level slot.
+func extractDirectLengthSlot(ce *CompiledExpr) (int, bool) {
+	if ce == nil || ce.kind != ExprFunc || ce.fn != fnLength || len(ce.args) != 1 {
+		return -1, false
+	}
+	arg := ce.args[0]
+	if arg == nil || arg.kind != ExprFieldRef || arg.slotIdx < 0 || len(arg.subPath) != 0 {
+		return -1, false
+	}
+	return arg.slotIdx, true
+}
+
+// extractDirectConstRegexpReplace recognizes `REGEXP_REPLACE(Field(slot), constPat, constRepl)`.
+func extractDirectConstRegexpReplace(ce *CompiledExpr) (int, bool) {
+	if ce == nil || ce.kind != ExprFunc || ce.fn != fnRegexpReplace || len(ce.args) != 3 {
+		return -1, false
+	}
+	if ce.re == nil || !ce.hasConstRepl {
+		return -1, false
+	}
+	arg := ce.args[0]
+	if arg == nil || arg.kind != ExprFieldRef || arg.slotIdx < 0 || len(arg.subPath) != 0 {
+		return -1, false
+	}
+	return arg.slotIdx, true
+}
+
+// compileColumnarDictEvalPlan compiles a dictionary-level evaluation plan for
+// queries with length(dictCol) aggregates (e.g. Q27) and/or REGEXP_REPLACE(dictCol, ...)
+// group keys (e.g. Q28). Returns (plan, false) for queries that don't use any
+// dictionary-eval features so existing fast paths run unchanged.
+func (cp *CompiledPlan) compileColumnarDictEvalPlan() (columnarDictEvalPlan, bool) {
+	if len(cp.preProject) != 0 || len(cp.groupAggs) == 0 || len(cp.groupKeys) > 1 {
+		return columnarDictEvalPlan{}, false
+	}
+	var p columnarDictEvalPlan
+	p.keySlot = -1
+	usesDictFeature := false
+
+	if len(cp.groupKeys) == 0 {
+		p.keyKind = dictEvalKeyGlobal
+	} else {
+		ke := cp.groupKeys[0].expr
+		if ke == nil {
+			return columnarDictEvalPlan{}, false
+		}
+		if ke.kind == ExprFieldRef && ke.slotIdx >= 0 && len(ke.subPath) == 0 {
+			p.keyKind = dictEvalKeyField
+			p.keySlot = ke.slotIdx
+		} else if slot, ok := extractDirectConstRegexpReplace(ke); ok {
+			p.keyKind = dictEvalKeyRegexpReplace
+			p.keySlot = slot
+			p.keyExpr = ke
+			usesDictFeature = true
+		} else {
+			return columnarDictEvalPlan{}, false
+		}
+	}
+
+	p.aggs = make([]dictEvalAggSpec, len(cp.groupAggs))
+	p.sameColOnly = p.keySlot >= 0
+	for i, a := range cp.groupAggs {
+		switch a.op {
+		case AggCountStar:
+			p.aggs[i] = dictEvalAggSpec{op: AggCountStar, kind: dictEvalAggCountStar, colSlot: -1}
+		case AggCount, AggSum, AggAvg, AggMin, AggMax:
+			if slot, ok := extractDirectLengthSlot(a.expr); ok {
+				p.aggs[i] = dictEvalAggSpec{op: a.op, kind: dictEvalAggLength, colSlot: slot}
+				p.hasLenAgg = true
+				usesDictFeature = true
+				if slot != p.keySlot {
+					p.sameColOnly = false
+				}
+				continue
+			}
+			if a.expr != nil && a.expr.kind == ExprFieldRef && a.expr.slotIdx >= 0 && len(a.expr.subPath) == 0 {
+				slot := a.expr.slotIdx
+				if slot == p.keySlot && (a.op == AggCount || a.op == AggMin || a.op == AggMax) {
+					p.aggs[i] = dictEvalAggSpec{op: a.op, kind: dictEvalAggSameDictField, colSlot: slot}
+					continue
+				}
+				// Plain int64 field agg (e.g. mixed with length(dictCol) agg).
+				p.aggs[i] = dictEvalAggSpec{op: a.op, kind: dictEvalAggInt64Field, colSlot: slot}
+				p.sameColOnly = false
+				continue
+			}
+			return columnarDictEvalPlan{}, false
+		default:
+			return columnarDictEvalPlan{}, false
+		}
+	}
+
+	// Only activate this plan when at least one dictionary-eval feature is used
+	// (REGEXP_REPLACE key, length(col) agg, or same-column string MIN/MAX on a dict key).
+	if !usesDictFeature {
+		hasSameDictAgg := false
+		if p.keyKind == dictEvalKeyField {
+			for _, a := range p.aggs {
+				if a.kind == dictEvalAggSameDictField {
+					hasSameDictAgg = true
+					break
+				}
+			}
+		}
+		if !hasSameDictAgg {
+			return columnarDictEvalPlan{}, false
+		}
+	}
+	return p, true
+}
+
+// accumulateColumnarDictEvalPart dispatches batch to the appropriate
+// dictionary-level evaluation path for plan. Returns (true, err) if handled,
+// or (false, nil) to fall back to generic row evaluation.
+func accumulateColumnarDictEvalPart(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	if batch.Rows == 0 || (filtered && len(matched) == 0) {
+		return true, nil
+	}
+	switch plan.keyKind {
+	case dictEvalKeyGlobal:
+		return accumulateGlobalDictLenPart(ctx, batch, plan, filtered, matched, tbl)
+	case dictEvalKeyRegexpReplace:
+		if !plan.sameColOnly {
+			return false, nil
+		}
+		return accumulateSameDictColPart(ctx, batch, plan, filtered, matched, tbl, scratch)
+	case dictEvalKeyField:
+		if plan.keySlot < 0 || plan.keySlot >= len(batch.Columns) {
+			return false, nil
+		}
+		keyCol := &batch.Columns[plan.keySlot]
+		if keyCol.Kind == collections.ProjectedColumnString && isDictStringColumn(keyCol, batch.Rows) {
+			if plan.sameColOnly {
+				return accumulateSameDictColPart(ctx, batch, plan, filtered, matched, tbl, scratch)
+			}
+			return accumulateDictKeyDictLenPart(ctx, batch, plan, filtered, matched, tbl, scratch)
+		}
+		if keyCol.Kind == collections.ProjectedColumnInt64 && len(keyCol.Int64s) == batch.Rows {
+			return accumulateInt64KeyDictLenPart(ctx, batch, plan, filtered, matched, tbl, scratch)
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+// accumulateSameDictColPart executes GROUP BY col or GROUP BY REGEXP_REPLACE(col, ...)
+// when every aggregate depends only on col (e.g. ClickBench Q28:
+// REGEXP_REPLACE(Referer, ...) AS k, AVG(length(Referer)), COUNT(*), MIN(Referer)).
+//
+// Row loop does only codeCounts[code]++ (zero regex, zero utf8.RuneCount, zero
+// string hashing, zero tuple materialization); expressions and group-table updates
+// run ONCE per unique active dictionary entry per part.
+func accumulateSameDictColPart(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	if plan.keySlot < 0 || plan.keySlot >= len(batch.Columns) {
+		return false, nil
+	}
+	keyCol := &batch.Columns[plan.keySlot]
+	if !isDictStringColumn(keyCol, batch.Rows) {
+		return false, nil
+	}
+	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
+		return false, nil
+	}
+	dictLen := dictColumnLen(keyCol)
+	if tbl.maxMemBytes > 0 && int64(dictLen)*8 > tbl.maxMemBytes/2 {
+		return false, nil
+	}
+
+	codeCounts := make([]int64, dictLen)
+	codes := keyCol.DictCodes
+	uDict := uint64(dictLen)
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var nullRows int64
+
+	if filtered {
+		if !keyNullable {
+			for _, r := range matched {
+				c := codes[r]
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		} else {
+			for _, r := range matched {
+				if columnarRowIsNullOrMissing(keyCol, r) {
+					nullRows++
+					continue
+				}
+				c := codes[r]
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		}
+	} else {
+		vis := batch.Visible
+		if !keyNullable && vis == nil {
+			for _, c := range codes {
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		} else {
+			for r := 0; r < batch.Rows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+					nullRows++
+					continue
+				}
+				c := codes[r]
+				if uint64(c) < uDict {
+					codeCounts[c]++
+				} else {
+					nullRows++
+				}
+			}
+		}
+	}
+
+	numAggs := len(plan.aggs)
+	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
+	isFastURLHost := isRegexp && plan.keyExpr.fastURLHostExtract
+
+	for ci, cnt := range codeCounts {
+		if cnt == 0 {
+			continue
+		}
+		if ci&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return true, err
+			}
+		}
+		rawBytes := dictColumnBytesAt(keyCol, ci)
+
+		var keyVal Value
+		if isFastURLHost {
+			if host, ok := extractURLHostBytes(rawBytes); ok {
+				keyVal = StringBytesValue(host)
+			} else {
+				keyVal = StringBytesValue(rawBytes)
+			}
+		} else if isRegexp {
+			out, err := replaceAllRegexpBounded(plan.keyExpr.re, plan.keyExpr.reMode, rawBytes, plan.keyExpr.replBytes, &scratch.RowArena)
+			if err != nil {
+				scratch.RowArena.Reset()
+				return true, err
+			}
+			keyVal = StringBytesValue(out)
+		} else {
+			keyVal = StringBytesValue(rawBytes)
+		}
+
+		scratch.GroupKeys[0] = keyVal
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			scratch.RowArena.Reset()
+			return true, err
+		}
+
+		var runeLen int64
+		if plan.hasLenAgg {
+			runeLen = dictColumnRuneLenAt(keyCol, ci)
+		}
+
+		aggBase := entryIdx * numAggs
+		for ai, a := range plan.aggs {
+			st := &tbl.aggs[aggBase+ai]
+			switch a.kind {
+			case dictEvalAggCountStar:
+				st.count += cnt
+			case dictEvalAggSameDictField:
+				switch a.op {
+				case AggCount:
+					st.count += cnt
+				case AggMin, AggMax:
+					if err := tbl.updateAggState(st, StringBytesValue(rawBytes)); err != nil {
+						scratch.RowArena.Reset()
+						return true, err
+					}
+				}
+			case dictEvalAggLength:
+				switch a.op {
+				case AggCount:
+					st.count += cnt
+				case AggSum, AggAvg:
+					hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+					acc := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
+					if err := acc.applyToArenaState(tbl, st, a.op); err != nil {
+						scratch.RowArena.Reset()
+						return true, err
+					}
+				case AggMin, AggMax:
+					if err := tbl.updateAggState(st, Int64Value(runeLen)); err != nil {
+						scratch.RowArena.Reset()
+						return true, err
+					}
+				}
+			}
+		}
+		scratch.RowArena.Reset()
+		if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+			if err := tbl.commitMemory(); err != nil {
+				return true, err
+			}
+		}
+	}
+
+	if nullRows > 0 {
+		scratch.GroupKeys[0] = NullValue()
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		for ai, a := range plan.aggs {
+			if a.kind == dictEvalAggCountStar {
+				tbl.aggs[aggBase+ai].count += nullRows
+			}
+		}
+		if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+			if err := tbl.commitMemory(); err != nil {
+				return true, err
+			}
+		}
+	}
+	return true, nil
+}
+
+// prepareDictLenCaches validates all aggregate columns in plan against batch
+// and allocates lazy []int64 rune-length caches (initialized to -1) for each
+// length(dictCol) aggregate.
+func prepareDictLenCaches(
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	maxMem int64,
+) ([][]int64, bool) {
+	n := batch.Rows
+	caches := make([][]int64, len(plan.aggs))
+	var totalBytes int64
+	// Share a single cache slice when multiple aggregates reference the same dict slot.
+	bySlot := make(map[int][]int64, len(plan.aggs))
+	for i, a := range plan.aggs {
+		switch a.kind {
+		case dictEvalAggCountStar:
+			continue
+		case dictEvalAggLength:
+			if a.colSlot < 0 || a.colSlot >= len(batch.Columns) {
+				return nil, false
+			}
+			col := &batch.Columns[a.colSlot]
+			if !isDictStringColumn(col, n) {
+				return nil, false
+			}
+			if existing, ok := bySlot[a.colSlot]; ok {
+				caches[i] = existing
+				continue
+			}
+			dLen := dictColumnLen(col)
+			totalBytes += int64(dLen) * 8
+			if maxMem > 0 && totalBytes > maxMem/2 {
+				return nil, false
+			}
+			c := make([]int64, dLen)
+			for j := range c {
+				c[j] = -1
+			}
+			bySlot[a.colSlot] = c
+			caches[i] = c
+		case dictEvalAggInt64Field:
+			if a.colSlot < 0 || a.colSlot >= len(batch.Columns) {
+				return nil, false
+			}
+			col := &batch.Columns[a.colSlot]
+			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
+				return nil, false
+			}
+		default:
+			return nil, false
+		}
+	}
+	return caches, true
+}
+
+func updateDictLenAggsRow(
+	batch *collections.ProjectedColumnBatch,
+	aggs []dictEvalAggSpec,
+	lenCaches [][]int64,
+	dst []fastIntAggAccum,
+	r int,
+) {
+	for ai, a := range aggs {
+		acc := &dst[ai]
+		switch a.kind {
+		case dictEvalAggCountStar:
+			acc.count++
+		case dictEvalAggLength:
+			col := &batch.Columns[a.colSlot]
+			if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+				continue
+			}
+			c := col.DictCodes[r]
+			cache := lenCaches[ai]
+			if uint64(c) >= uint64(len(cache)) {
+				continue
+			}
+			if a.op == AggCount {
+				acc.count++
+				continue
+			}
+			v := cache[c]
+			if v < 0 {
+				v = dictColumnRuneLenAt(col, int(c))
+				cache[c] = v
+			}
+			switch a.op {
+			case AggSum, AggAvg:
+				acc.addInt(v)
+			case AggMin:
+				if acc.count == 0 || v < acc.ext {
+					acc.ext = v
+				}
+				acc.count++
+			case AggMax:
+				if acc.count == 0 || v > acc.ext {
+					acc.ext = v
+				}
+				acc.count++
+			}
+		case dictEvalAggInt64Field:
+			col := &batch.Columns[a.colSlot]
+			if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+				continue
+			}
+			switch a.op {
+			case AggCount:
+				acc.count++
+			case AggSum, AggAvg:
+				acc.addInt(col.Int64s[r])
+			case AggMin:
+				v := col.Int64s[r]
+				if acc.count == 0 || v < acc.ext {
+					acc.ext = v
+				}
+				acc.count++
+			case AggMax:
+				v := col.Int64s[r]
+				if acc.count == 0 || v > acc.ext {
+					acc.ext = v
+				}
+				acc.count++
+			}
+		}
+	}
+}
+
+// accumulateGlobalDictLenPart executes unfiltered or fast-filtered global
+// aggregates involving length(dictCol) (e.g. SELECT AVG(length(URL)) FROM hits).
+func accumulateGlobalDictLenPart(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+) (bool, error) {
+	lenCaches, ok := prepareDictLenCaches(batch, plan, tbl.maxMemBytes)
+	if !ok {
+		return false, nil
+	}
+	numAggs := len(plan.aggs)
+	partAggs := make([]fastIntAggAccum, numAggs)
+	var rowsSeen int64
+
+	if filtered {
+		rowsSeen = int64(len(matched))
+		for i, r := range matched {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			updateDictLenAggsRow(batch, plan.aggs, lenCaches, partAggs, r)
+		}
+	} else {
+		vis := batch.Visible
+		for r := 0; r < batch.Rows; r++ {
+			if r&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			rowsSeen++
+			updateDictLenAggsRow(batch, plan.aggs, lenCaches, partAggs, r)
+		}
+	}
+	if rowsSeen == 0 {
+		return true, nil
+	}
+	entryIdx, err := tbl.findOrCreateGroupWithHash(0, nil)
+	if err != nil {
+		return true, err
+	}
+	aggBase := entryIdx * numAggs
+	for ai, a := range plan.aggs {
+		if err := partAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+			return true, err
+		}
+	}
+	if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+		if err := tbl.commitMemory(); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// accumulateInt64KeyDictLenPart executes GROUP BY <int64Key> with length(dictCol)
+// and/or int64/COUNT(*) aggregates (e.g. ClickBench Q27:
+// SELECT CounterID, AVG(length(URL)), COUNT(*) FROM hits WHERE URL <> ” GROUP BY CounterID).
+func accumulateInt64KeyDictLenPart(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	keyCol := &batch.Columns[plan.keySlot]
+	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
+		return false, nil
+	}
+	lenCaches, ok := prepareDictLenCaches(batch, plan, tbl.maxMemBytes)
+	if !ok {
+		return false, nil
+	}
+
+	numAggs := len(plan.aggs)
+	local := newInt64TagGroupTable(256, numAggs)
+	if tbl.maxMemBytes > 0 {
+		if err := tbl.checkMemory(local.approxBytes()); err != nil {
+			return false, nil
+		}
+	}
+	keys := keyCol.Int64s
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var hasNullKey bool
+	var nullAggs []fastIntAggAccum
+
+	// Specialized tight inner loop for ClickBench Q27 shape:
+	// GROUP BY <non-null int64Key> with AVG(length(non-null dictCol)) and COUNT(*).
+	if !keyNullable && numAggs == 2 &&
+		plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].op == AggAvg &&
+		plan.aggs[1].kind == dictEvalAggCountStar {
+		argCol := &batch.Columns[plan.aggs[0].colSlot]
+		if argCol.Valid == nil && argCol.Missing == nil {
+			codes := argCol.DictCodes
+			cache := lenCaches[0]
+			uCache := uint64(len(cache))
+			runRow := func(r int) error {
+				prevLen := len(local.keys)
+				gi := local.findOrInsert(keys[r])
+				if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+					if err := tbl.checkMemory(local.approxBytes()); err != nil {
+						return err
+					}
+				}
+				base := gi * 2
+				c := codes[r]
+				if uint64(c) < uCache {
+					l := cache[c]
+					if l < 0 {
+						l = dictColumnRuneLenAt(argCol, int(c))
+						cache[c] = l
+					}
+					local.aggs[base].addInt(l)
+				}
+				local.aggs[base+1].count++
+				return nil
+			}
+			if filtered {
+				for i, r := range matched {
+					if i&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if err := runRow(r); err != nil {
+						return true, err
+					}
+				}
+			} else {
+				vis := batch.Visible
+				for r := 0; r < batch.Rows; r++ {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if err := runRow(r); err != nil {
+						return true, err
+					}
+				}
+			}
+			return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
+		}
+	}
+
+	updateRow := func(r int) error {
+		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+			if !hasNullKey {
+				hasNullKey = true
+				nullAggs = make([]fastIntAggAccum, numAggs)
+			}
+			updateDictLenAggsRow(batch, plan.aggs, lenCaches, nullAggs, r)
+			return nil
+		}
+		prevLen := len(local.keys)
+		gi := local.findOrInsert(keys[r])
+		if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+			if err := tbl.checkMemory(local.approxBytes()); err != nil {
+				return err
+			}
+		}
+		base := gi * numAggs
+		updateDictLenAggsRow(batch, plan.aggs, lenCaches, local.aggs[base:base+numAggs], r)
+		return nil
+	}
+
+	if filtered {
+		for i, r := range matched {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			if err := updateRow(r); err != nil {
+				return true, err
+			}
+		}
+	} else {
+		vis := batch.Visible
+		for r := 0; r < batch.Rows; r++ {
+			if r&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			if err := updateRow(r); err != nil {
+				return true, err
+			}
+		}
+	}
+	return flushInt64TagLocalToArena(local, hasNullKey, nullAggs, plan.aggs, tbl, scratch)
+}
+
+func flushInt64TagLocalToArena(
+	local *int64TagGroupTable,
+	hasNullKey bool,
+	nullAggs []fastIntAggAccum,
+	aggs []dictEvalAggSpec,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	numAggs := len(aggs)
+	for i, k := range local.keys {
+		scratch.GroupKeys[0] = Int64Value(k)
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		lBase := i * numAggs
+		for ai, a := range aggs {
+			if err := local.aggs[lBase+ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if hasNullKey {
+		scratch.GroupKeys[0] = NullValue()
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		for ai, a := range aggs {
+			if err := nullAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+		if err := tbl.commitMemory(); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// accumulateDictKeyDictLenPart executes GROUP BY <dictKey> with length(otherDictCol)
+// and/or int64/COUNT(*) aggregates using O(1) dictionary-code direct indexing.
+func accumulateDictKeyDictLenPart(
+	ctx context.Context,
+	batch *collections.ProjectedColumnBatch,
+	plan columnarDictEvalPlan,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	keyCol := &batch.Columns[plan.keySlot]
+	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
+		return false, nil
+	}
+	// If any agg is SameDictField alongside another column, keep fallback simple.
+	for _, a := range plan.aggs {
+		if a.kind == dictEvalAggSameDictField {
+			return false, nil
+		}
+	}
+	lenCaches, ok := prepareDictLenCaches(batch, plan, tbl.maxMemBytes)
+	if !ok {
+		return false, nil
+	}
+	dictLen := dictColumnLen(keyCol)
+	numAggs := len(plan.aggs)
+	if tbl.maxMemBytes > 0 && int64(dictLen)*(int64(numAggs)*32+1) > tbl.maxMemBytes/2 {
+		return false, nil
+	}
+	active := make([]uint8, dictLen)
+	partAggs := make([]fastIntAggAccum, dictLen*numAggs)
+	codes := keyCol.DictCodes
+	uDict := uint64(dictLen)
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var hasNullKey bool
+	var nullAggs []fastIntAggAccum
+
+	updateRow := func(r int) {
+		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+			if !hasNullKey {
+				hasNullKey = true
+				nullAggs = make([]fastIntAggAccum, numAggs)
+			}
+			updateDictLenAggsRow(batch, plan.aggs, lenCaches, nullAggs, r)
+			return
+		}
+		c := codes[r]
+		if uint64(c) >= uDict {
+			if !hasNullKey {
+				hasNullKey = true
+				nullAggs = make([]fastIntAggAccum, numAggs)
+			}
+			updateDictLenAggsRow(batch, plan.aggs, lenCaches, nullAggs, r)
+			return
+		}
+		ci := int(c)
+		active[ci] = 1
+		base := ci * numAggs
+		updateDictLenAggsRow(batch, plan.aggs, lenCaches, partAggs[base:base+numAggs], r)
+	}
+
+	if filtered {
+		for i, r := range matched {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			updateRow(r)
+		}
+	} else {
+		vis := batch.Visible
+		for r := 0; r < batch.Rows; r++ {
+			if r&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			updateRow(r)
+		}
+	}
+
+	for ci := 0; ci < dictLen; ci++ {
+		if active[ci] == 0 {
+			continue
+		}
+		scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		pBase := ci * numAggs
+		for ai, a := range plan.aggs {
+			if err := partAggs[pBase+ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if hasNullKey {
+		scratch.GroupKeys[0] = NullValue()
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		for ai, a := range plan.aggs {
+			if err := nullAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+		if err := tbl.commitMemory(); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// ============================================================================
+// Dictionary-Unique Global COUNT(DISTINCT stringCol) Fast Path (ClickBench Q5)
+// ============================================================================
+
+func fnv1a64Bytes(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return fmix64(h)
+}
+
+func fnv1a64String(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return fmix64(h)
+}
+
+// tryExecColumnarGlobalStringCountDistinct executes unfiltered or fast-filtered
+// `SELECT COUNT(DISTINCT stringCol) FROM ...` directly over dictionary codes:
+// marks a compact per-part []uint8 seenCode bitmap (respecting batch.Visible
+// and NULL/Missing), short-circuits empty string "" via a single atomic.Bool,
+// and inserts only live unique dictionary strings into a 64-shard global string
+// hash set with full MaxMemoryBytes and MaxScanDocs enforcement.
+func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
+	ctx context.Context,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	if len(cp.groupKeys) != 0 || len(cp.preProject) != 0 || len(cp.groupAggs) != 1 {
+		return nil, false, nil
+	}
+	agg := cp.groupAggs[0]
+	if agg.op != AggCountDistinct || agg.fastKind != aggFastField || agg.fastSlot < 0 || agg.fastSlot >= len(cp.columnarFields) {
+		return nil, false, nil
+	}
+
+	var (
+		fastFilter    []columnarFastPred
+		hasFastFilter bool
+		zonePreds     []collections.ColumnZonePredicate
+	)
+	if cp.filterExpr != nil {
+		fastFilter, hasFastFilter = compileColumnarFastFilter(cp.filterExpr)
+		if !hasFastFilter {
+			return nil, false, nil
+		}
+		zonePreds = cp.extractColumnarZonePredicates()
+	}
+
+	colSlot := agg.fastSlot
+	const (
+		numShards          = 64
+		shardInitBytes     = 128
+		strEntryOverhead   = 48
+		maxShardFlushBatch = 256
+	)
+	chunkCap := maxShardFlushBatch
+	if maxMem > 0 {
+		// Bound worst-case retained staging buffers to <= 1/4 of maxMem.
+		perShardCap := (maxMem / 4) / (int64(max(workers, 1)) * int64(numShards) * 24)
+		if perShardCap < 0 {
+			perShardCap = 0
+		}
+		if perShardCap < int64(chunkCap) {
+			chunkCap = int(perShardCap)
+		}
+	}
+
+	var (
+		scanCount        atomic.Int64
+		distinctMem      atomic.Int64
+		hasEmpty         atomic.Bool
+		fallbackNeeded   atomic.Bool
+		shardMu          [numShards]sync.Mutex
+		shards           [numShards]map[string]struct{}
+		workerSeen       = make([][]uint8, workers)
+		workerSelRows    = make([][]int, workers)
+		workerLutScratch = make([][]uint8, workers)
+		workerByteBufs   = make([][numShards][][]byte, workers)
+	)
+
+	flushShardBytes := func(s uint64, buf [][]byte) error {
+		if len(buf) == 0 {
+			return nil
+		}
+		shardMu[s].Lock()
+		m := shards[s]
+		if m == nil {
+			if distinctMem.Add(shardInitBytes) > maxMem && maxMem > 0 {
+				distinctMem.Add(-shardInitBytes)
+				shardMu[s].Unlock()
+				return ErrMemoryLimitExceeded
+			}
+			m = make(map[string]struct{})
+			shards[s] = m
+		}
+		var deltaBytes int64
+		for _, b := range buf {
+			// Go's compiler optimizes m[string(b)] lookups to zero allocations.
+			if _, exists := m[string(b)]; !exists {
+				owned := string(b)
+				m[owned] = struct{}{}
+				deltaBytes += strEntryOverhead + int64(len(owned))
+			}
+		}
+		shardMu[s].Unlock()
+		if deltaBytes > 0 {
+			if distinctMem.Add(deltaBytes) > maxMem && maxMem > 0 {
+				return ErrMemoryLimitExceeded
+			}
+		}
+		return nil
+	}
+
+	flushShardStrings := func(s uint64, buf []string) error {
+		if len(buf) == 0 {
+			return nil
+		}
+		shardMu[s].Lock()
+		m := shards[s]
+		if m == nil {
+			if distinctMem.Add(shardInitBytes) > maxMem && maxMem > 0 {
+				distinctMem.Add(-shardInitBytes)
+				shardMu[s].Unlock()
+				return ErrMemoryLimitExceeded
+			}
+			m = make(map[string]struct{})
+			shards[s] = m
+		}
+		var deltaBytes int64
+		for _, v := range buf {
+			if _, exists := m[v]; !exists {
+				owned := strings.Clone(v)
+				m[owned] = struct{}{}
+				deltaBytes += strEntryOverhead + int64(len(owned))
+			}
+		}
+		shardMu[s].Unlock()
+		if deltaBytes > 0 {
+			if distinctMem.Add(deltaBytes) > maxMem && maxMem > 0 {
+				return ErrMemoryLimitExceeded
+			}
+		}
+		return nil
+	}
+
+	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+		Workers:        workers,
+		ZonePredicates: zonePreds,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if fallbackNeeded.Load() {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if colSlot >= len(batch.Columns) || batch.Columns[colSlot].Kind != collections.ProjectedColumnString {
+			fallbackNeeded.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		col := &batch.Columns[colSlot]
+		vis := batch.Visible
+		visCount := int64(batch.Rows)
+		if vis != nil {
+			visCount = 0
+			for _, v := range vis {
+				if v {
+					visCount++
+				}
+			}
+		}
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
+		}
+		if batch.Rows == 0 {
+			return nil
+		}
+
+		var matched []int
+		if hasFastFilter {
+			var selIn []int
+			var lutPtr *[]uint8
+			if workerID >= 0 && workerID < len(workerSelRows) {
+				selIn = workerSelRows[workerID][:0]
+				lutPtr = &workerLutScratch[workerID]
+			}
+			var ok bool
+			matched, ok = evalColumnarDictFilterMask(batch, fastFilter, selIn, lutPtr, cp.opts.NullSemantics)
+			if !ok {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			if workerID >= 0 && workerID < len(workerSelRows) {
+				workerSelRows[workerID] = matched[:0]
+			}
+			if len(matched) == 0 {
+				return nil
+			}
+		}
+
+		nullable := col.Valid != nil || col.Missing != nil
+
+		// Primary fast path: dictionary-encoded string column.
+		if isDictStringColumn(col, batch.Rows) {
+			dictLen := dictColumnLen(col)
+			if dictLen == 0 {
+				return nil
+			}
+			if maxMem > 0 && int64(dictLen) > maxMem/2 {
+				fallbackNeeded.Store(true)
+				return collections.ErrColumnQueryPlanUnsupported
+			}
+			var seen []uint8
+			if workerID >= 0 && workerID < len(workerSeen) {
+				if cap(workerSeen[workerID]) < dictLen {
+					workerSeen[workerID] = make([]uint8, dictLen)
+				} else {
+					workerSeen[workerID] = workerSeen[workerID][:dictLen]
+					clear(workerSeen[workerID])
+				}
+				seen = workerSeen[workerID]
+			} else {
+				seen = make([]uint8, dictLen)
+			}
+
+			codes := col.DictCodes
+			uDict := uint64(dictLen)
+			if hasFastFilter {
+				if !nullable {
+					for _, r := range matched {
+						if uc := uint64(codes[r]); uc < uDict {
+							seen[uc] = 1
+						}
+					}
+				} else {
+					for _, r := range matched {
+						if columnarRowIsNullOrMissing(col, r) {
+							continue
+						}
+						if uc := uint64(codes[r]); uc < uDict {
+							seen[uc] = 1
+						}
+					}
+				}
+			} else if !nullable && vis == nil {
+				for _, c := range codes {
+					if uc := uint64(c); uc < uDict {
+						seen[uc] = 1
+					}
+				}
+			} else {
+				for r := 0; r < batch.Rows; r++ {
+					if (vis != nil && !vis[r]) || (nullable && columnarRowIsNullOrMissing(col, r)) {
+						continue
+					}
+					if uc := uint64(codes[r]); uc < uDict {
+						seen[uc] = 1
+					}
+				}
+			}
+
+			if col.DictBytes != nil {
+				var localBufPtr *[numShards][][]byte
+				var fallbackBuf [numShards][][]byte
+				var fallbackAllocBytes int64
+				if chunkCap > 0 {
+					if workerID >= 0 && workerID < len(workerByteBufs) {
+						localBufPtr = &workerByteBufs[workerID]
+						for s := range localBufPtr {
+							localBufPtr[s] = localBufPtr[s][:0]
+						}
+					} else {
+						localBufPtr = &fallbackBuf
+						defer func() {
+							if fallbackAllocBytes > 0 {
+								distinctMem.Add(-fallbackAllocBytes)
+							}
+						}()
+					}
+				}
+				dictBytes := col.DictBytes
+				for ci, flag := range seen {
+					if flag == 0 {
+						continue
+					}
+					if ci&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					b := dictBytes[ci]
+					if len(b) == 0 {
+						hasEmpty.Store(true)
+						continue
+					}
+					s := (fnv1a64Bytes(b) >> 58) & (numShards - 1)
+					if chunkCap == 0 {
+						var single [1][]byte
+						single[0] = b
+						if err := flushShardBytes(s, single[:]); err != nil {
+							return err
+						}
+						continue
+					}
+					if cap(localBufPtr[s]) == 0 {
+						bufBytes := int64(chunkCap) * 24
+						if maxMem > 0 && distinctMem.Add(bufBytes) > maxMem {
+							distinctMem.Add(-bufBytes)
+							return ErrMemoryLimitExceeded
+						}
+						if localBufPtr == &fallbackBuf {
+							fallbackAllocBytes += bufBytes
+						}
+						localBufPtr[s] = make([][]byte, 0, chunkCap)
+					}
+					localBufPtr[s] = append(localBufPtr[s], b)
+					if len(localBufPtr[s]) >= chunkCap {
+						if err := flushShardBytes(s, localBufPtr[s]); err != nil {
+							return err
+						}
+						localBufPtr[s] = localBufPtr[s][:0]
+					}
+				}
+				if chunkCap > 0 {
+					for s := uint64(0); s < numShards; s++ {
+						if err := flushShardBytes(s, localBufPtr[s]); err != nil {
+							return err
+						}
+						localBufPtr[s] = localBufPtr[s][:0]
+					}
+				}
+				return nil
+			}
+
+			// Dict ([]string) path.
+			var strBuf [numShards][]string
+			for ci, flag := range seen {
+				if flag == 0 {
+					continue
+				}
+				if ci&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				v := col.Dict[ci]
+				if len(v) == 0 {
+					hasEmpty.Store(true)
+					continue
+				}
+				s := (fnv1a64String(v) >> 58) & (numShards - 1)
+				if chunkCap == 0 {
+					var single [1]string
+					single[0] = v
+					if err := flushShardStrings(s, single[:]); err != nil {
+						return err
+					}
+					continue
+				}
+				strBuf[s] = append(strBuf[s], v)
+				if len(strBuf[s]) >= chunkCap {
+					if err := flushShardStrings(s, strBuf[s]); err != nil {
+						return err
+					}
+					strBuf[s] = strBuf[s][:0]
+				}
+			}
+			if chunkCap > 0 {
+				for s := uint64(0); s < numShards; s++ {
+					if err := flushShardStrings(s, strBuf[s]); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+
+		// Plain (non-dictionary) ProjectedColumnString path.
+		if len(col.Strings) != batch.Rows {
+			fallbackNeeded.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		var strBuf [numShards][]string
+		addPlainRow := func(r int) error {
+			if nullable && columnarRowIsNullOrMissing(col, r) {
+				return nil
+			}
+			v := col.Strings[r]
+			if len(v) == 0 {
+				hasEmpty.Store(true)
+				return nil
+			}
+			s := (fnv1a64String(v) >> 58) & (numShards - 1)
+			if chunkCap == 0 {
+				var single [1]string
+				single[0] = v
+				return flushShardStrings(s, single[:])
+			}
+			strBuf[s] = append(strBuf[s], v)
+			if len(strBuf[s]) >= chunkCap {
+				if err := flushShardStrings(s, strBuf[s]); err != nil {
+					return err
+				}
+				strBuf[s] = strBuf[s][:0]
+			}
+			return nil
+		}
+		if hasFastFilter {
+			for i, r := range matched {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if err := addPlainRow(r); err != nil {
+					return err
+				}
+			}
+		} else {
+			for r := 0; r < batch.Rows; r++ {
+				if r&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if vis != nil && !vis[r] {
+					continue
+				}
+				if err := addPlainRow(r); err != nil {
+					return err
+				}
+			}
+		}
+		if chunkCap > 0 {
+			for s := uint64(0); s < numShards; s++ {
+				if err := flushShardStrings(s, strBuf[s]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || fallbackNeeded.Load() {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+
+	var total int64
+	for i := range shards {
+		total += int64(len(shards[i]))
+	}
+	if hasEmpty.Load() {
+		total++
+	}
+	stats.RowsExamined = scanCount.Load()
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	stats.GroupsCreated = 1
+	stats.MemoryBytesUsed = distinctMem.Load()
+	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
+	return rows, true, err
+}
