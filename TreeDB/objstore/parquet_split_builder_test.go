@@ -1042,6 +1042,129 @@ func TestHTTPBackendPut_Rejects202Accepted(t *testing.T) {
 	}
 }
 
+type multiPageRow struct {
+	Seq  int64  `parquet:"seq"`
+	Svc  string `parquet:"svc"`
+	Body string `parquet:"body"`
+}
+
+func TestParquetSplitBuilder_SingleLargeMultiPageRowGroupStreamingSplits(t *testing.T) {
+	ctx := context.Background()
+	const totalRows = 5000
+	const numSplits = 10
+
+	p := filepath.Join(t.TempDir(), "single_multipage_rg.parquet")
+	{
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		// Small PageBufferSize forces many data pages inside ONE single row group.
+		w := parquet.NewGenericWriter[multiPageRow](f, parquet.PageBufferSize(4096))
+		rows := make([]multiPageRow, totalRows)
+		for i := 0; i < totalRows; i++ {
+			rows[i] = multiPageRow{
+				Seq:  int64(i),
+				Svc:  fmt.Sprintf("svc-%02d", i%7),
+				Body: fmt.Sprintf("single-row-group multi-page payload row=%05d padding=abcdefghij", i),
+			}
+		}
+		if _, err := w.Write(rows); err != nil {
+			_ = f.Close()
+			t.Fatalf("write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("close: %v", err)
+		}
+		_ = f.Close()
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	manifest, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "single-rg-stream", []string{p}, objstore.ParquetSplitBuildOptions{
+		NumSplits: numSplits,
+		WithinSplitSortKeys: []objstore.ParquetSplitSortKey{
+			{Column: "svc", Desc: false},
+			{Column: "seq", Desc: true},
+		},
+		PartitionColumn: "svc",
+		Concurrency:     4,
+	})
+	if err != nil {
+		t.Fatalf("BuildSplitSetFromParquet: %v", err)
+	}
+	if len(manifest.Splits) != numSplits || manifest.TotalRows != totalRows {
+		t.Fatalf("splits=%d totalRows=%d want %d/%d", len(manifest.Splits), manifest.TotalRows, numSplits, totalRows)
+	}
+
+	h, err := objstore.OpenSplitSet(ctx, "", fsBackend, "single-rg-stream", objstore.SplitSetOpenOptions{
+		OpenSplits:  true,
+		OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenSplitSet: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	seen := make([]bool, totalRows)
+	rowsPerSplit := totalRows / numSplits
+	for sIdx, entry := range h.Splits() {
+		r, err := objstore.OpenSplitColumnSplit(entry, "")
+		if err != nil {
+			t.Fatalf("open split %d: %v", sIdx, err)
+		}
+		if int(r.RowCount()) != rowsPerSplit {
+			t.Fatalf("split %d rowCount=%d want %d", sIdx, r.RowCount(), rowsPerSplit)
+		}
+		lo := int64(sIdx * rowsPerSplit)
+		hi := lo + int64(rowsPerSplit)
+		sess := r.NewSession()
+		var prevSvc string
+		var prevSeq int64
+		for d := uint32(0); d < r.RowCount(); d++ {
+			seq, err := sess.Int64("seq", d)
+			if err != nil {
+				t.Fatalf("split %d doc %d seq err: %v", sIdx, d, err)
+			}
+			svc, err := sess.String("svc", d)
+			if err != nil {
+				t.Fatalf("split %d doc %d svc err: %v", sIdx, d, err)
+			}
+			body, err := sess.String("body", d)
+			if err != nil {
+				t.Fatalf("split %d doc %d body err: %v", sIdx, d, err)
+			}
+			if seq < lo || seq >= hi {
+				t.Fatalf("split %d doc %d seq=%d outside expected range [%d, %d)", sIdx, d, seq, lo, hi)
+			}
+			if seen[seq] {
+				t.Fatalf("duplicate seq %d across streaming splits", seq)
+			}
+			seen[seq] = true
+			if svc != fmt.Sprintf("svc-%02d", seq%7) {
+				t.Fatalf("seq %d svc=%q mismatch", seq, svc)
+			}
+			wantBody := fmt.Sprintf("single-row-group multi-page payload row=%05d padding=abcdefghij", seq)
+			if body != wantBody {
+				t.Fatalf("seq %d body=%q want %q", seq, body, wantBody)
+			}
+			if d > 0 && (svc < prevSvc || (svc == prevSvc && seq > prevSeq)) {
+				t.Fatalf("split %d out of WithinSplitSortKeys order at doc %d", sIdx, d)
+			}
+			prevSvc = svc
+			prevSeq = seq
+		}
+	}
+	for i, ok := range seen {
+		if !ok {
+			t.Fatalf("missing seq %d across streaming splits", i)
+		}
+	}
+}
+
 func BenchmarkBuildSplitSetFromParquet(b *testing.B) {
 	ctx := context.Background()
 	pqDir := b.TempDir()

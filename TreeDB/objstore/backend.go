@@ -44,6 +44,9 @@ type RangeResponse struct {
 // Backend is a minimal object-storage interface implemented without external
 // cloud SDK dependencies.
 type Backend interface {
+	// Put durably stores data at key. Returning nil guarantees the object is
+	// committed and immediately readable via Get, GetRange, and Stat; async or
+	// queued responses (such as HTTP 202 Accepted) must return an error.
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error)
