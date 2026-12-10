@@ -3,11 +3,20 @@ package merging
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/page"
 )
+
+const mergingIteratorMaxPooledHeapCap = 64
+
+var mergingIteratorPool = sync.Pool{
+	New: func() any {
+		return &MergingIterator{}
+	},
+}
 
 // Iterator represents a generic iterator that yields key-value pairs.
 // Key/Value are views, valid until the next Next()/Close().
@@ -184,6 +193,8 @@ type MergingIterator struct {
 	hasCur         bool
 	valid          bool
 	forwardAligned bool
+	pooled         bool
+	closed         bool
 	err            error
 	start          []byte
 	end            []byte
@@ -225,10 +236,21 @@ func NewMergingIterator(sources []IteratorSource, start, end []byte) Iterator {
 	// Optimization for the common two-source case
 	if len(sources) == 2 {
 		// Assume sources[0] has higher priority (lower number)
-		return NewTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
+		return newPooledTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
 	}
 
-	mi := &MergingIterator{sources: sources, start: start, end: end}
+	mi := mergingIteratorPool.Get().(*MergingIterator)
+	h := mi.h[:0]
+	if cap(h) < len(sources) {
+		h = make(iteratorHeap, 0, len(sources))
+	}
+	*mi = MergingIterator{
+		sources: sources,
+		h:       h,
+		pooled:  true,
+		start:   start,
+		end:     end,
+	}
 	mi.rebuildHeap()
 	mi.advance()
 	return mi
@@ -309,27 +331,66 @@ func (mi *MergingIterator) Next() {
 		return
 	}
 
-	if mi.hasCur {
-		mi.cur.iter.Next()
-		if mi.captureIteratorError(mi.cur.iter) {
-			return
-		}
-		if mi.cur.iter.Valid() {
-			mi.cur.key = mi.cur.iter.UnsafeKey()
-			mi.h.push(mi.cur)
-		}
-		mi.hasCur = false
+	if !mi.hasCur {
+		mi.advance()
+		return
 	}
 
-	mi.advance()
+	cur := mi.cur
+	mi.hasCur = false
+	cur.iter.Next()
+	if mi.captureIteratorError(cur.iter) {
+		return
+	}
+	if !cur.iter.Valid() {
+		mi.advance()
+		return
+	}
+	cur.key = cur.iter.UnsafeKey()
+	if len(mi.h) == 0 {
+		mi.advanceWithTop(cur)
+		return
+	}
+	cmp := bytes.Compare(cur.key, mi.h[0].key)
+	if cmp < 0 {
+		if mi.end != nil && bytes.Compare(cur.key, mi.end) >= 0 {
+			mi.h.push(cur)
+			mi.valid = false
+			return
+		}
+		if !cur.iter.IsDeleted() {
+			mi.cur = cur
+			mi.hasCur = true
+			mi.valid = true
+			return
+		}
+		mi.advanceWithTop(cur)
+		return
+	}
+	if cmp == 0 && cur.priority < mi.h[0].priority {
+		mi.advanceWithTop(cur)
+		return
+	}
+	top := mi.h[0]
+	mi.h[0] = cur
+	mi.h.down(0, len(mi.h))
+	mi.advanceWithTop(top)
 }
 
 func (mi *MergingIterator) advance() {
 	mi.valid = false
 	mi.hasCur = false
+	if len(mi.h) == 0 {
+		return
+	}
+	mi.advanceWithTop(mi.h.pop())
+}
 
-	for len(mi.h) > 0 {
-		top := mi.h.pop()
+func (mi *MergingIterator) advanceWithTop(top heapItem) {
+	mi.valid = false
+	mi.hasCur = false
+
+	for {
 		currentKey := top.key
 
 		if mi.end != nil && bytes.Compare(currentKey, mi.end) >= 0 {
@@ -339,20 +400,17 @@ func (mi *MergingIterator) advance() {
 		}
 
 		// Consume shadows (same key, lower precedence).
-		for len(mi.h) > 0 {
-			next := mi.h.peek()
-			if next != nil && bytes.Equal(next.key, currentKey) {
-				shadowed := mi.h.pop()
-				shadowed.iter.Next()
-				if mi.captureIteratorError(shadowed.iter) {
-					return
-				}
-				if shadowed.iter.Valid() {
-					shadowed.key = shadowed.iter.UnsafeKey()
-					mi.h.push(shadowed)
-				}
+		for len(mi.h) > 0 && bytes.Equal(mi.h[0].key, currentKey) {
+			shadowIter := mi.h[0].iter
+			shadowIter.Next()
+			if mi.captureIteratorError(shadowIter) {
+				return
+			}
+			if shadowIter.Valid() {
+				mi.h[0].key = shadowIter.UnsafeKey()
+				mi.h.down(0, len(mi.h))
 			} else {
-				break
+				_ = mi.h.pop()
 			}
 		}
 
@@ -364,8 +422,23 @@ func (mi *MergingIterator) advance() {
 			}
 			if top.iter.Valid() {
 				top.key = top.iter.UnsafeKey()
-				mi.h.push(top)
+				if len(mi.h) == 0 {
+					continue
+				}
+				cmp := bytes.Compare(top.key, mi.h[0].key)
+				if cmp < 0 || (cmp == 0 && top.priority < mi.h[0].priority) {
+					continue
+				}
+				nextTop := mi.h[0]
+				mi.h[0] = top
+				mi.h.down(0, len(mi.h))
+				top = nextTop
+				continue
 			}
+			if len(mi.h) == 0 {
+				return
+			}
+			top = mi.h.pop()
 			continue
 		}
 
@@ -453,16 +526,32 @@ func (mi *MergingIterator) Error() error {
 }
 
 func (mi *MergingIterator) Close() error {
+	if mi == nil || mi.closed {
+		return nil
+	}
+	mi.closed = true
+	wasPooled := mi.pooled
 	var firstErr error
 	for _, src := range mi.sources {
-		if err := src.Iter.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		if src.Iter != nil {
+			if err := src.Iter.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	mi.sources = nil
-	mi.h = nil
-	mi.hasCur = false
-	mi.valid = false
+	var h iteratorHeap
+	if wasPooled && cap(mi.h) > 0 && cap(mi.h) <= mergingIteratorMaxPooledHeapCap {
+		full := mi.h[:cap(mi.h)]
+		clear(full)
+		h = full[:0]
+	}
+	*mi = MergingIterator{
+		h:      h,
+		closed: true,
+	}
+	if wasPooled {
+		mergingIteratorPool.Put(mi)
+	}
 	return firstErr
 }
 

@@ -2,14 +2,24 @@ package caching
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
+const valueLogIteratorMaxScratchBytes = 64 << 10
+
+var valueLogIteratorPool = sync.Pool{
+	New: func() any {
+		return &valueLogIterator{}
+	},
+}
+
 type valueLogIterator struct {
 	iter iterator.UnsafeIterator
+	db   *DB
 	read func(key []byte, ptr page.ValuePtr) ([]byte, error)
 
 	cached       bool
@@ -18,16 +28,38 @@ type valueLogIterator struct {
 	cachedHasPtr bool
 	keyScratch   []byte
 	err          error
+	pooled       bool
+	closed       bool
 }
 
 func newValueLogIterator(iter iterator.UnsafeIterator, read func(key []byte, ptr page.ValuePtr) ([]byte, error)) iterator.UnsafeIterator {
 	if iter == nil || read == nil {
 		return iter
 	}
-	return &valueLogIterator{
-		iter: iter,
-		read: read,
+	it := valueLogIteratorPool.Get().(*valueLogIterator)
+	keyScratch := it.keyScratch[:0]
+	*it = valueLogIterator{
+		iter:       iter,
+		read:       read,
+		keyScratch: keyScratch,
+		pooled:     true,
 	}
+	return it
+}
+
+func newDBValueLogIterator(iter iterator.UnsafeIterator, db *DB) iterator.UnsafeIterator {
+	if iter == nil || db == nil {
+		return iter
+	}
+	it := valueLogIteratorPool.Get().(*valueLogIterator)
+	keyScratch := it.keyScratch[:0]
+	*it = valueLogIterator{
+		iter:       iter,
+		db:         db,
+		keyScratch: keyScratch,
+		pooled:     true,
+	}
+	return it
 }
 
 func (it *valueLogIterator) Valid() bool {
@@ -109,14 +141,34 @@ func (it *valueLogIterator) Error() error {
 }
 
 func (it *valueLogIterator) Close() error {
-	closeErr := it.iter.Close()
-	if closeErr == nil {
-		return it.err
+	if it == nil || it.closed {
+		return nil
 	}
-	if it.err == nil {
+	it.closed = true
+	wasPooled := it.pooled
+	var closeErr error
+	if it.iter != nil {
+		closeErr = it.iter.Close()
+	}
+	readErr := it.err
+	var keyScratch []byte
+	if cap(it.keyScratch) > 0 && cap(it.keyScratch) <= valueLogIteratorMaxScratchBytes {
+		keyScratch = it.keyScratch[:0]
+	}
+	*it = valueLogIterator{
+		keyScratch: keyScratch,
+		closed:     true,
+	}
+	if wasPooled {
+		valueLogIteratorPool.Put(it)
+	}
+	if closeErr == nil {
+		return readErr
+	}
+	if readErr == nil {
 		return closeErr
 	}
-	return errors.Join(closeErr, it.err)
+	return errors.Join(closeErr, readErr)
 }
 
 func (it *valueLogIterator) Domain() (start, end []byte) {
@@ -137,7 +189,7 @@ func (it *valueLogIterator) loadValue() {
 	it.cached = true
 	val, ptr, flags := it.iter.UnsafeEntry()
 	it.cachedValue = val
-	if it.iter.IsDeleted() || it.read == nil {
+	if it.iter.IsDeleted() || (it.read == nil && it.db == nil) {
 		return
 	}
 	if flags&node.FlagPointer == 0 {
@@ -148,7 +200,12 @@ func (it *valueLogIterator) loadValue() {
 	unsafeKey := it.iter.UnsafeKey()
 	// Keep a stable key view for the read callback without per-entry allocation.
 	it.keyScratch = append(it.keyScratch[:0], unsafeKey...)
-	val, err := it.read(it.keyScratch, ptr)
+	var err error
+	if it.read != nil {
+		val, err = it.read(it.keyScratch, ptr)
+	} else {
+		val, err = it.db.readValueLog(it.keyScratch, ptr)
+	}
 	if err != nil {
 		it.err = err
 		return
