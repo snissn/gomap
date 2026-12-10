@@ -528,7 +528,7 @@ func (db *DB) installCommandWALValueLogAppender() error {
 	if err != nil {
 		return err
 	}
-	nextRID, err := nextReplayAppenderRIDStart(segments)
+	nextRID, err := nextReplayAppenderRIDStartWithDir(db.dir, segments)
 	if err != nil {
 		return err
 	}
@@ -542,9 +542,25 @@ func (db *DB) installCommandWALValueLogAppender() error {
 	// candidate and post-work complete. Defer appender teardown until Close owns
 	// teardownMu exclusively so those publications cannot race leaf-log removal.
 	db.registerCaptureTeardownHook(func() error {
+		wasActive := db.currentValueLogAppender() == appender
 		db.SetLeafPageLog(nil)
 		db.SetValueLogAppender(nil)
-		return appender.close()
+		err := appender.close()
+		if err == nil && wasActive && !db.readOnly && !db.publicationPoisoned.Load() && db.commandWALPoisonedError() == nil {
+			appender.persistRIDWatermarkBestEffort()
+		}
+		return err
 	})
 	return nil
+}
+
+func (db *DB) persistCommandWALValueLogRIDWatermarkBestEffort() {
+	if db == nil || db.readOnly || db.dir == "" || db.publicationPoisoned.Load() || db.commandWALPoisonedError() != nil {
+		return
+	}
+	appender, ok := db.currentValueLogAppender().(*replayInlineAppender)
+	if !ok || appender == nil {
+		return
+	}
+	appender.persistRIDWatermarkBestEffort()
 }

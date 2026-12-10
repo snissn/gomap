@@ -121,12 +121,13 @@ A TreeDB deployment uses:
 ### Value-Log RID Watermark Cache (`vlog_rid_watermark.json`)
 
 To avoid scanning every byte of every `value_vlog` and `leaf_vlog` segment on
-clean reopen just to seed the cached-mode RID allocator (`nextRID`),
-`TreeDB/caching` atomically persists an advisory JSON cache at
-`<db-root>/vlog_rid_watermark.json` via temp-file + `fsync` + rename at the end
-of `Checkpoint()` and clean `Close()`. Because the file is purely advisory and
-rebuildable, write failures are ignored and never fail `Checkpoint()` or
-`Close()`.
+clean reopen just to seed the RID allocators (`TreeDB/caching` `nextRID` and
+`TreeDB/db` `CommandWAL` `replayInlineAppender`), both layers share the same
+advisory JSON cache at `<db-root>/vlog_rid_watermark.json`, atomically persisted
+via temp-file + `fsync` + rename at the end of `Checkpoint()` and clean
+`Close()` (and pruned on `ValueLogGC` segment deletion). Because the file is
+purely advisory and rebuildable, write failures are ignored and never fail
+`Checkpoint()`, `Close()`, or `ValueLogGC()`.
 
 Schema (`version: 1`):
 

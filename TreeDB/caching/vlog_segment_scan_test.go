@@ -482,3 +482,76 @@ func TestValueLogRIDWatermarkCache_SystemLaneNeverUnderReported(t *testing.T) {
 		t.Fatalf("explicitly cached system-lane segment maxRID=%d want %d", gotMax, highSystemRID)
 	}
 }
+
+func TestValueLogRIDWatermarkCache_CachedWithCommandWALBackendReopenSkipsScan(t *testing.T) {
+	// Not t.Parallel(): asserts global valueLogRIDWatermarkScannedSegments delta.
+	dir := t.TempDir()
+	backendOpts := backenddb.Options{
+		Dir:        dir,
+		CommandWAL: true,
+	}
+	cachedOpts := Options{
+		FlushThreshold:           1 << 20,
+		ValueLogPointerThreshold: 1,
+		ForceValueLogPointers:    true,
+		JournalLanes:             1,
+		ExternalCommandWAL:       true,
+	}
+
+	backend1, err := backenddb.Open(backendOpts)
+	if err != nil {
+		t.Fatalf("backend Open(1): %v", err)
+	}
+	db1, err := Open(dir, backend1, cachedOpts)
+	if err != nil {
+		_ = backend1.Close()
+		t.Fatalf("caching Open(1): %v", err)
+	}
+	val := bytes.Repeat([]byte("v"), 512)
+	for i := 0; i < 8; i++ {
+		if err := db1.Set([]byte(fmt.Sprintf("k-%02d", i)), val); err != nil {
+			t.Fatalf("Set(%d): %v", i, err)
+		}
+	}
+	if err := db1.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	maxRIDBeforeClose := db1.nextRID.Load()
+	if maxRIDBeforeClose == 0 {
+		t.Fatalf("expected non-zero nextRID after value-log writes")
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Reopening both the CommandWAL backend (installCommandWALValueLogAppender)
+	// and caching.DB must reuse vlog_rid_watermark.json and scan 0 segments.
+	scannedBefore := valueLogRIDWatermarkScannedSegments.Load()
+	backend2, err := backenddb.Open(backendOpts)
+	if err != nil {
+		t.Fatalf("backend Open(2): %v", err)
+	}
+	db2, err := Open(dir, backend2, cachedOpts)
+	if err != nil {
+		_ = backend2.Close()
+		t.Fatalf("caching Open(2): %v", err)
+	}
+	defer func() {
+		if err := db2.Close(); err != nil {
+			t.Fatalf("Close(2): %v", err)
+		}
+	}()
+	if delta := valueLogRIDWatermarkScannedSegments.Load() - scannedBefore; delta != 0 {
+		t.Fatalf("clean reopen with CommandWAL backend + caching scanned %d segments, want 0", delta)
+	}
+	if got := db2.nextRID.Load(); got < maxRIDBeforeClose {
+		t.Fatalf("reopened nextRID=%d < pre-close nextRID=%d", got, maxRIDBeforeClose)
+	}
+	nextAllocated, err := db2.ReserveValueLogRIDs(1)
+	if err != nil {
+		t.Fatalf("ReserveValueLogRIDs: %v", err)
+	}
+	if nextAllocated <= maxRIDBeforeClose {
+		t.Fatalf("allocated RID %d collided with pre-close maxRID %d", nextAllocated, maxRIDBeforeClose)
+	}
+}

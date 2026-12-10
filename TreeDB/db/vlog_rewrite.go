@@ -2551,37 +2551,19 @@ func (db *DB) valueLogRewriteLeafGenerationProtectedSystemRootIDs(opts ValueLogR
 }
 
 func nextRewriteRIDStart(segments []logSegment) (uint64, error) {
-	const ridScanReaderBufferSize = 64 << 10
-	maxRID := uint64(0)
+	vSegs := make([]valuelog.RIDWatermarkSegment, 0, len(segments))
 	for _, segment := range segments {
 		if !segment.valueLog {
 			continue
 		}
-		reader, err := valuelog.NewReaderWithBufferSize(segment.path, segment.fileID, ridScanReaderBufferSize)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return 0, err
-		}
-		reader.DisableValueDecode()
-		for {
-			rid, _, err := reader.ReadNextMeta()
-			if err == nil {
-				if rid > maxRID {
-					maxRID = rid
-				}
-				continue
-			}
-			if isTruncatedLogError(err) {
-				break
-			}
-			_ = reader.Close()
-			return 0, err
-		}
-		if err := reader.Close(); err != nil {
-			return 0, err
-		}
+		vSegs = append(vSegs, valuelog.RIDWatermarkSegment{
+			Path:   segment.path,
+			FileID: segment.fileID,
+		})
+	}
+	maxRID, _, err := valuelog.ScanSegmentsMaxRID(vSegs)
+	if err != nil {
+		return 0, err
 	}
 	if maxRID == ^uint64(0) {
 		return 0, fmt.Errorf("value-log rid space exhausted")
