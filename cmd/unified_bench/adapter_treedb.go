@@ -1126,6 +1126,8 @@ func treeDBSelectedOptionsText(indent string, canonicalSelected bool) (string, e
 	return indent + strings.Join(lines, "\n"+indent), nil
 }
 
+var _ kvstore.Compactor = (*treedbadapter.DB)(nil)
+
 func wrapTreeDBAdapter(db *treedb.DB, name string) kvstore.DB {
 	// Keep adapter ReadBatch worker policy aligned with -read-workers so any
 	// BatchReader consumers use the same explicit concurrency budget as the

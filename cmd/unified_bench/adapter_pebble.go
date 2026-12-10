@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"flag"
 
 	"github.com/cockroachdb/pebble"
@@ -74,6 +75,23 @@ func (p *PebbleWrapper) RangeDeleteMode() string {
 func (p *PebbleWrapper) Checkpoint() error {
 	return p.db.Flush()
 }
+
+func (p *PebbleWrapper) CompactStorage(ctx context.Context) error {
+	if p == nil || p.db == nil {
+		return kvstore.ErrUnsupported
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := p.db.Flush(); err != nil {
+		return err
+	}
+	return p.db.Compact(nil, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true)
+}
+
+var _ kvstore.Compactor = (*PebbleWrapper)(nil)
 
 // Pebble Iterator
 type PebbleIterator struct {

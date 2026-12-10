@@ -1,6 +1,9 @@
 package kvstore
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 // ErrUnsupported is returned by optional capabilities that are not implemented
 // by a particular engine (e.g. ordered iteration for HashDB).
@@ -151,4 +154,10 @@ type RangeDeleteModeReporter interface {
 // Batcher is an optional capability for batched writes.
 type Batcher interface {
 	NewBatch() (Batch, error)
+}
+
+// Compactor is an optional capability for triggering full on-disk storage
+// compaction (e.g., LSM full-range compaction or value-log/index compaction).
+type Compactor interface {
+	CompactStorage(ctx context.Context) error
 }

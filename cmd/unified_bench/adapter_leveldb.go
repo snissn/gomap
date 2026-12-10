@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 
@@ -298,6 +299,21 @@ func (l *LevelDBWrapper) Checkpoint() error {
 	l.db = db
 	return nil
 }
+
+func (l *LevelDBWrapper) CompactStorage(ctx context.Context) error {
+	if l == nil || l.db == nil {
+		return kvstore.ErrUnsupported
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return l.db.CompactRange(util.Range{Start: nil, Limit: nil})
+}
+
+var _ kvstore.Compactor = (*LevelDBWrapper)(nil)
+
 func (l *LevelDBWrapper) Iterator(start, end []byte) (kvstore.Iterator, error) {
 	var slice *util.Range
 	if start != nil || end != nil {

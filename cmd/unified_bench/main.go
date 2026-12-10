@@ -104,6 +104,9 @@ var (
 	treedbCacheStatsAfterTests      = flag.Bool("treedb-cache-stats-after-tests", false, "Print select treedb.cache.* stats after each benchmark test (treedb only)")
 	treedbVlogRewriteAfterRun       = flag.Bool("treedb-vlog-rewrite-after-run", false, "Run full TreeDB CompactStorage after the benchmark run and report before/after disk usage (treedb only; flag name kept for compatibility)")
 	treedbVacuumAfterVlogRewriteRun = flag.Bool("treedb-vacuum-after-vlog-rewrite-run", true, "Run offline TreeDB index vacuum after -treedb-vlog-rewrite-after-run before reporting final compacted disk usage")
+	compactAfterRun                 = flag.Bool("compact-after-run", false, "Invoke kvstore.Compactor on all capable DBs after the benchmark run and report before/after disk usage and compaction time")
+	isolateDBProcesses              = flag.Bool("isolate-db-processes", false, "Run each selected DB in an isolated child process and merge results into one combined summary")
+	isolatedResultJSON              = flag.String("isolated-result-json", "", "Internal: write single-DB BenchRun JSON payload to this path")
 )
 
 var explicitFlags = map[string]bool{}
@@ -219,6 +222,8 @@ type BenchConfig struct {
 	TreeDBCacheStatsBeforeReads bool
 	TreeDBCacheStatsAfterTests  bool
 	TreeDBVlogRewriteAfterRun   bool
+	CompactAfterRun             bool
+	IsolateDBProcesses          bool
 
 	profileHooks *benchmarkProfileHooks
 }
@@ -245,6 +250,9 @@ type BenchRun struct {
 	TreeDBStats               map[string]map[string]string
 	DiskUsage                 map[string]dirDiskUsage
 	BatchDeleteRange          map[string]map[string]batchDeleteRangeReport
+	CompactionReport          map[string]dbCompactionReport
+	MemoryUsage               map[string]dbMemoryReport
+	TestAllocs                map[string]map[string]testAllocMetrics
 	CollectionWorkloads       []benchprofCollectionWorkload
 }
 
@@ -319,6 +327,9 @@ type benchprofExportRun struct {
 	TreeDBPerf                 map[string]map[string]treeDBPerfMetrics      `json:"treedb_perf,omitempty"`
 	TreeDBStats                map[string]map[string]string                 `json:"treedb_stats,omitempty"`
 	BatchDeleteRange           map[string]map[string]batchDeleteRangeReport `json:"batch_delete_range,omitempty"`
+	CompactionReport           map[string]dbCompactionReport                `json:"compaction_report,omitempty"`
+	MemoryUsage                map[string]dbMemoryReport                    `json:"memory_usage,omitempty"`
+	TestAllocs                 map[string]map[string]testAllocMetrics       `json:"test_allocs,omitempty"`
 	CollectionWorkloads        []benchprofCollectionWorkload                `json:"collection_workloads,omitempty"`
 }
 
@@ -650,6 +661,14 @@ func main() {
 	if err := applyProfile(*profileArg, isSet); err != nil {
 		log.Fatalf("profile: %v", err)
 	}
+	if err := validateIsolateDBProcessesConfig(BenchConfig{
+		IsolateDBProcesses: *isolateDBProcesses,
+		BlockProfile:       *blockProfile,
+		MutexProfile:       *mutexProfile,
+		TraceProfile:       *traceProfile,
+	}, *profileDir, *suiteArg); err != nil {
+		log.Fatal(err)
+	}
 	if err := applyProfileArtifactDir(*profileDir, isSet); err != nil {
 		log.Fatalf("profile-dir: %v", err)
 	}
@@ -775,6 +794,8 @@ func main() {
 		TreeDBCacheStatsBeforeReads:      *treedbCacheStatsBeforeReads,
 		TreeDBCacheStatsAfterTests:       *treedbCacheStatsAfterTests,
 		TreeDBVlogRewriteAfterRun:        *treedbVlogRewriteAfterRun,
+		CompactAfterRun:                  *compactAfterRun,
+		IsolateDBProcesses:               *isolateDBProcesses,
 		TreeDBIterDebug:                  *treedbIterDebug,
 		TreeDBIterDebugLimit:             *treedbIterDebugLimit,
 		TreeDBDisableWAL:                 *treedbDisableWAL,
@@ -1022,12 +1043,27 @@ func main() {
 		log.Fatalf("profiling flags require a single key count (got %d): disable sweep keycounts or omit -cpuprofile/-allocsprofile/-checkpoint-cpuprofile/-blockprofile/-mutexprofile/-trace", len(keyCounts))
 	}
 
+	if strings.TrimSpace(*isolatedResultJSON) != "" {
+		cfg := baseCfg
+		cfg.Keys = keyCounts[0]
+		cfg.Progress = false
+		cfg.IsolateDBProcesses = false
+		run, err := runBenchmark(cfg)
+		if err != nil {
+			log.Fatalf("benchmark: %v", err)
+		}
+		if err := writeIsolatedBenchRunJSON(strings.TrimSpace(*isolatedResultJSON), run); err != nil {
+			log.Fatalf("isolated result: %v", err)
+		}
+		return
+	}
+
 	if len(keyCounts) == 1 {
 		cfg := baseCfg
 		cfg.Keys = keyCounts[0]
 		if format == "markdown" {
 			cfg.Progress = false
-			run, err := runBenchmark(cfg)
+			run, err := executeBenchmarkRun(cfg)
 			if err != nil {
 				log.Fatalf("benchmark: %v", err)
 			}
@@ -1039,7 +1075,7 @@ func main() {
 			return
 		}
 
-		run, err := runBenchmark(cfg)
+		run, err := executeBenchmarkRun(cfg)
 		if err != nil {
 			log.Fatalf("benchmark: %v", err)
 		}
@@ -1083,6 +1119,21 @@ func main() {
 			fmt.Println()
 			fmt.Println("TreeDB CompactStorage (After Run)")
 			fmt.Print(renderTreeDBVlogRewriteString(run.TreeDBVlogRewrite))
+		}
+		if compactSummary := renderCompactionReportString(run.Instances, run.CompactionReport); compactSummary != "" {
+			fmt.Println()
+			fmt.Println("Compaction & Disk Summary")
+			fmt.Print(compactSummary)
+		}
+		if memSummary := renderMemoryUsageString(run.Instances, run.MemoryUsage); memSummary != "" {
+			fmt.Println()
+			fmt.Println("Memory Usage Summary")
+			fmt.Print(memSummary)
+		}
+		if allocSummary := renderTestAllocsString(run.Instances, run.TestOrder, run.DisplayNames, run.TestAllocs); allocSummary != "" {
+			fmt.Println()
+			fmt.Println("Per-Test Allocations (B/op, allocs/op)")
+			fmt.Print(allocSummary)
 		}
 		if run.Config.KeepDir {
 			if kept := strings.TrimSpace(renderKeptDirsString(run.Instances)); kept != "" {
@@ -1149,6 +1200,21 @@ func main() {
 				fmt.Println()
 				fmt.Println("TreeDB CompactStorage (After Run)")
 				fmt.Print(renderTreeDBVlogRewriteString(run.TreeDBVlogRewrite))
+			}
+			if compactSummary := renderCompactionReportString(run.Instances, run.CompactionReport); compactSummary != "" {
+				fmt.Println()
+				fmt.Println("Compaction & Disk Summary")
+				fmt.Print(compactSummary)
+			}
+			if memSummary := renderMemoryUsageString(run.Instances, run.MemoryUsage); memSummary != "" {
+				fmt.Println()
+				fmt.Println("Memory Usage Summary")
+				fmt.Print(memSummary)
+			}
+			if allocSummary := renderTestAllocsString(run.Instances, run.TestOrder, run.DisplayNames, run.TestAllocs); allocSummary != "" {
+				fmt.Println()
+				fmt.Println("Per-Test Allocations (B/op, allocs/op)")
+				fmt.Print(allocSummary)
 			}
 			if run.Config.KeepDir {
 				if kept := strings.TrimSpace(renderKeptDirsString(run.Instances)); kept != "" {
@@ -1648,6 +1714,9 @@ func writeBenchprofArtifactsToPaths(jsonPath, markdownPath, executionPath string
 			TreeDBPerf:                 run.TreeDBPerf,
 			TreeDBStats:                selectedBenchprofTreeDBStats(run.TreeDBStats),
 			BatchDeleteRange:           run.BatchDeleteRange,
+			CompactionReport:           run.CompactionReport,
+			MemoryUsage:                run.MemoryUsage,
+			TestAllocs:                 run.TestAllocs,
 			CollectionWorkloads:        run.CollectionWorkloads,
 		})
 	}
@@ -2386,12 +2455,19 @@ func sortUniquePositive(vals []int) []int {
 	return out
 }
 
+func executeBenchmarkRun(cfg BenchConfig) (BenchRun, error) {
+	if cfg.IsolateDBProcesses {
+		return runIsolatedDBBenchmarks(cfg, os.Args[1:])
+	}
+	return runBenchmark(cfg)
+}
+
 func runSweep(baseCfg BenchConfig, keyCounts []int) ([]BenchRun, error) {
 	runs := make([]BenchRun, 0, len(keyCounts))
 	for _, kc := range keyCounts {
 		cfg := baseCfg
 		cfg.Keys = kc
-		run, err := runBenchmark(cfg)
+		run, err := executeBenchmarkRun(cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -2722,6 +2798,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	treeDBPerf := make(map[string]map[string]treeDBPerfMetrics)
 	snapshotPerfByTest := make(map[string]map[string]treeDBSnapshotPerfMetrics)
 	batchDeleteRangeReports := make(map[string]map[string]batchDeleteRangeReport)
+	testAllocs := make(map[string]map[string]testAllocMetrics)
+	var lastTestActualOps int
 
 	// dataset_write_* mirrors op-geth's Write1M when -keys=1_000_000 and -valsize=32 (32B keys).
 	datasetKeySize := 32
@@ -4486,6 +4564,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if expectedFullScanCount >= 0 && count != expectedFullScanCount {
 					return 0, fmt.Errorf("full_scan: expected %d items, got %d", expectedFullScanCount, count)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4502,6 +4581,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}); err != nil {
 					return 0, fmt.Errorf("full_scan: foreach: %w", err)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4531,6 +4611,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := iter.Error(); err != nil {
 					return 0, fmt.Errorf("full_scan2: %w", err)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4547,6 +4628,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}); err != nil {
 					return 0, fmt.Errorf("full_scan2: foreach: %w", err)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4649,6 +4731,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						db.Name(), cfg.RangeQueries, cfg.RangeSpan, totalItems, avgBuild, avgIter)
 				}
 			}
+			lastTestActualOps = totalItems
 			return float64(totalItems) / time.Since(start).Seconds(), nil
 		},
 		"prefix_scan2": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
@@ -4705,6 +4788,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 				totalItems += itemsThisQuery
 			}
+			lastTestActualOps = totalItems
 			return float64(totalItems) / time.Since(start).Seconds(), nil
 		},
 	}
@@ -5042,6 +5126,17 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// ignore output errors
 		}
 
+		if testUsesWriteValuePool(testName) {
+			if _, err := getWriteValuePool(); err != nil {
+				return BenchRun{}, fmt.Errorf("%s values: %w", testName, err)
+			}
+		}
+		if testUsesWriteDatasets(testName) {
+			if err := ensureWriteDatasets(); err != nil {
+				return BenchRun{}, fmt.Errorf("%s dataset: %w", testName, err)
+			}
+		}
+
 		for _, inst := range instances {
 			if err := guard.Checkpoint(); err != nil {
 				return BenchRun{}, err
@@ -5156,7 +5251,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 
+			lastTestActualOps = 0
+			var memBefore, memAfter runtime.MemStats
+			runtime.ReadMemStats(&memBefore)
 			opsPerSec, runErr := fn(inst.Wrapper, rng)
+			runtime.ReadMemStats(&memAfter)
 			batchWriteSteadyCPUProfileStart = nil
 			batchWriteSteadyCPUProfileStop = nil
 			finishCPUProfile()
@@ -5274,6 +5373,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			results[testName][inst.Wrapper.Name()] = opsPerSec
 
+			if ops := estimateTestOpCount(testName, cfg, opsPerSec, lastTestActualOps, batchDeleteRangeReports, inst.Wrapper.Name()); ops > 0 {
+				perDB := testAllocs[testName]
+				if perDB == nil {
+					perDB = make(map[string]testAllocMetrics)
+					testAllocs[testName] = perDB
+				}
+				perDB[inst.Wrapper.Name()] = computeTestAllocMetrics(memBefore, memAfter, ops)
+			}
+
 			// Update live table cell
 			_ = liveTbl.UpdateCell(testName, inst.Wrapper.Name(), opsPerSec)
 		}
@@ -5351,6 +5459,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	treedbRewrite := make(map[string]treeDBVlogRewriteReport)
 	treedbStats := make(map[string]map[string]string)
 	diskUsage := make(map[string]dirDiskUsage)
+	compactionReport := make(map[string]dbCompactionReport)
+	memoryUsage := captureEndOfRunMemoryUsage(instances, captureProcessMemoryReport)
 	for i, inst := range instances {
 		wrapperName := inst.Wrapper.Name()
 		sp, hasStatsProvider := inst.Wrapper.(kvstore.StatsProvider)
@@ -5362,6 +5472,26 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 			statsSnapshot = sp.Stats()
+		}
+		if cfg.CompactAfterRun {
+			beforeUsage, _ := computeDirDiskUsage(inst.Dir)
+			if compactor, ok := inst.Wrapper.(kvstore.Compactor); ok {
+				compactStart := time.Now()
+				if err := compactor.CompactStorage(context.Background()); err != nil {
+					return BenchRun{}, fmt.Errorf("compact %s: %w", inst.Name, err)
+				}
+				compactMs := float64(time.Since(compactStart).Microseconds()) / 1000.0
+				compactionReport[wrapperName] = dbCompactionReport{
+					Supported:   true,
+					BeforeBytes: beforeUsage.TotalBytes,
+					CompactMs:   compactMs,
+				}
+			} else {
+				compactionReport[wrapperName] = dbCompactionReport{
+					Supported:   false,
+					BeforeBytes: beforeUsage.TotalBytes,
+				}
+			}
 		}
 		if usage != nil {
 			if err := usageOwners[i].close(); err != nil {
@@ -5451,6 +5581,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if usage.TotalBytes > 0 || usage.TotalFiles > 0 {
 				diskUsage[wrapperName] = usage
 			}
+			if cfg.CompactAfterRun {
+				rep := compactionReport[wrapperName]
+				rep.AfterBytes = usage.TotalBytes
+				compactionReport[wrapperName] = rep
+			}
 		}
 		if isTreeDBInstance(inst) {
 			if usage, err := computeTreeDBDiskUsage(inst.Dir); err == nil {
@@ -5487,6 +5622,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		TreeDBStats:               treedbStats,
 		DiskUsage:                 diskUsage,
 		BatchDeleteRange:          batchDeleteRangeReports,
+		CompactionReport:          compactionReport,
+		MemoryUsage:               memoryUsage,
+		TestAllocs:                testAllocs,
 	}, nil
 }
 
@@ -6435,6 +6573,27 @@ func renderMarkdownSingle(run BenchRun) string {
 		sb.WriteString(renderTreeDBVlogRewriteString(run.TreeDBVlogRewrite))
 		sb.WriteString("```\n")
 	}
+	if compactSummary := renderCompactionReportString(run.Instances, run.CompactionReport); compactSummary != "" {
+		sb.WriteString("\n")
+		sb.WriteString("## Compaction & Disk Summary\n\n")
+		sb.WriteString("```text\n")
+		sb.WriteString(compactSummary)
+		sb.WriteString("```\n")
+	}
+	if memSummary := renderMemoryUsageString(run.Instances, run.MemoryUsage); memSummary != "" {
+		sb.WriteString("\n")
+		sb.WriteString("## Memory Usage Summary\n\n")
+		sb.WriteString("```text\n")
+		sb.WriteString(memSummary)
+		sb.WriteString("```\n")
+	}
+	if allocSummary := renderTestAllocsString(run.Instances, run.TestOrder, run.DisplayNames, run.TestAllocs); allocSummary != "" {
+		sb.WriteString("\n")
+		sb.WriteString("## Per-Test Allocations (B/op, allocs/op)\n\n")
+		sb.WriteString("```text\n")
+		sb.WriteString(allocSummary)
+		sb.WriteString("```\n")
+	}
 	if perf := strings.TrimSpace(renderTreeDBPerfString(run.Instances, run.TestOrder, run.DisplayNames, run.TreeDBPerf)); perf != "" {
 		sb.WriteString("\n")
 		sb.WriteString("## TreeDB Perf Instrumentation\n\n")
@@ -7320,6 +7479,69 @@ func renderMarkdownSweep(runs []BenchRun) string {
 			sb.WriteString(fmt.Sprintf("keys=%s\n\n", formatInt(run.Config.Keys)))
 			sb.WriteString("```text\n")
 			sb.WriteString(renderTreeDBVlogRewriteString(run.TreeDBVlogRewrite))
+			sb.WriteString("```\n\n")
+		}
+	}
+
+	anyCompaction := false
+	for _, run := range runs {
+		if len(run.CompactionReport) > 0 {
+			anyCompaction = true
+			break
+		}
+	}
+	if anyCompaction {
+		sb.WriteString("## Compaction & Disk Summary\n\n")
+		for _, run := range runs {
+			summary := renderCompactionReportString(run.Instances, run.CompactionReport)
+			if summary == "" {
+				continue
+			}
+			sb.WriteString(fmt.Sprintf("keys=%s\n\n", formatInt(run.Config.Keys)))
+			sb.WriteString("```text\n")
+			sb.WriteString(summary)
+			sb.WriteString("```\n\n")
+		}
+	}
+
+	anyMemory := false
+	for _, run := range runs {
+		if len(run.MemoryUsage) > 0 {
+			anyMemory = true
+			break
+		}
+	}
+	if anyMemory {
+		sb.WriteString("## Memory Usage Summary\n\n")
+		for _, run := range runs {
+			summary := renderMemoryUsageString(run.Instances, run.MemoryUsage)
+			if summary == "" {
+				continue
+			}
+			sb.WriteString(fmt.Sprintf("keys=%s\n\n", formatInt(run.Config.Keys)))
+			sb.WriteString("```text\n")
+			sb.WriteString(summary)
+			sb.WriteString("```\n\n")
+		}
+	}
+
+	anyAllocs := false
+	for _, run := range runs {
+		if len(run.TestAllocs) > 0 {
+			anyAllocs = true
+			break
+		}
+	}
+	if anyAllocs {
+		sb.WriteString("## Per-Test Allocations (B/op, allocs/op)\n\n")
+		for _, run := range runs {
+			summary := renderTestAllocsString(run.Instances, run.TestOrder, run.DisplayNames, run.TestAllocs)
+			if summary == "" {
+				continue
+			}
+			sb.WriteString(fmt.Sprintf("keys=%s\n\n", formatInt(run.Config.Keys)))
+			sb.WriteString("```text\n")
+			sb.WriteString(summary)
 			sb.WriteString("```\n\n")
 		}
 	}
