@@ -755,6 +755,28 @@ func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath
 }
 
 func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return BenchRun{}, fmt.Errorf("isolate-db-processes: resolve executable: %w", err)
+	}
+	return runIsolatedDBBenchmarksWithRunner(cfg, parentArgs, func(dbName string, childArgs []string, _ string) error {
+		fmt.Fprintf(os.Stderr, "[isolate-db-processes] running %s in isolated child process...\n", dbName)
+		cmd := exec.Command(exe, childArgs...)
+		var stdoutBuf bytes.Buffer
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			extra := strings.TrimSpace(stdoutBuf.String())
+			if extra != "" {
+				return fmt.Errorf("%w (stdout: %s)", err, extra)
+			}
+			return err
+		}
+		return nil
+	})
+}
+
+func runIsolatedDBBenchmarksWithRunner(cfg BenchConfig, parentArgs []string, runChild func(dbName string, childArgs []string, resultPath string) error) (BenchRun, error) {
 	if err := validateIsolateDBProcessesConfig(cfg, "", ""); err != nil {
 		return BenchRun{}, err
 	}
@@ -764,13 +786,8 @@ func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, er
 	if err != nil {
 		return BenchRun{}, err
 	}
-	if len(dbNames) <= 1 {
-		return runBenchmark(cfg)
-	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		return BenchRun{}, fmt.Errorf("isolate-db-processes: resolve executable: %w", err)
+	if len(dbNames) == 0 {
+		return BenchRun{}, fmt.Errorf("no DBs selected")
 	}
 
 	payloads := make([]isolatedBenchRunPayload, 0, len(dbNames))
@@ -784,16 +801,7 @@ func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, er
 		defer func(p string) { _ = os.Remove(p) }(resultPath)
 
 		childArgs := buildIsolatedChildArgs(parentArgs, dbName, resultPath, cfg.Keys, cfg.SeedUsed)
-		fmt.Fprintf(os.Stderr, "[isolate-db-processes] running %s in isolated child process...\n", dbName)
-		cmd := exec.Command(exe, childArgs...)
-		var stdoutBuf bytes.Buffer
-		cmd.Stdout = &stdoutBuf
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			extra := strings.TrimSpace(stdoutBuf.String())
-			if extra != "" {
-				return BenchRun{}, fmt.Errorf("isolate-db-processes (%s): %w (stdout: %s)", dbName, err, extra)
-			}
+		if err := runChild(dbName, childArgs, resultPath); err != nil {
 			return BenchRun{}, fmt.Errorf("isolate-db-processes (%s): %w", dbName, err)
 		}
 		payload, err := readIsolatedBenchRunJSON(resultPath)

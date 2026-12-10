@@ -488,3 +488,46 @@ func TestMemReport_SharedProcessMemoryCapturedBeforeClose(t *testing.T) {
 		t.Fatalf("expected Isolated=false for multi-DB non-isolated run, got %+v", run.MemoryUsage["LevelDB"])
 	}
 }
+
+func TestMemReport_SingleDBIsolatedSpawnsChild(t *testing.T) {
+	parentArgs := []string{"-dbs=treedb", "-keycounts=1000,10000", "-isolate-db-processes", "-test=batch_write"}
+	var spawned []string
+	var seenKeys []string
+	for _, kc := range []int{1000, 10000} {
+		cfg := BenchConfig{
+			Keys:               kc,
+			DBsArg:             "treedb",
+			TestsArg:           "batch_write",
+			SeedUsed:           42,
+			IsolateDBProcesses: true,
+		}
+		run, err := runIsolatedDBBenchmarksWithRunner(cfg, parentArgs, func(dbName string, childArgs []string, resultPath string) error {
+			spawned = append(spawned, dbName)
+			for _, a := range childArgs {
+				if strings.HasPrefix(a, "-keys=") {
+					seenKeys = append(seenKeys, a)
+				}
+			}
+			return writeIsolatedBenchRunJSON(resultPath, BenchRun{
+				Config:       cfg,
+				Instances:    []*DBInstance{{Name: dbName, Wrapper: &stubBenchDB{name: "TreeDB"}}},
+				TestOrder:    []string{"batch_write"},
+				DisplayNames: map[string]string{"batch_write": "Batch Write"},
+				Results:      map[string]map[string]float64{"batch_write": {"TreeDB": float64(kc * 10)}},
+				MemoryUsage:  map[string]dbMemoryReport{"TreeDB": {HeapAllocBytes: uint64(kc), Isolated: true}},
+			})
+		})
+		if err != nil {
+			t.Fatalf("runIsolatedDBBenchmarksWithRunner(keys=%d): %v", kc, err)
+		}
+		if !run.MemoryUsage["TreeDB"].Isolated || run.MemoryUsage["TreeDB"].HeapAllocBytes != uint64(kc) {
+			t.Fatalf("unexpected isolated MemoryUsage for keys=%d: %+v", kc, run.MemoryUsage["TreeDB"])
+		}
+	}
+	if !reflect.DeepEqual(spawned, []string{"treedb", "treedb"}) {
+		t.Fatalf("expected isolated child spawn for each single-DB sweep iteration, got %#v", spawned)
+	}
+	if !reflect.DeepEqual(seenKeys, []string{"-keys=1000", "-keys=10000"}) {
+		t.Fatalf("unexpected child -keys flags: %#v", seenKeys)
+	}
+}
