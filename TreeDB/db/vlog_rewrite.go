@@ -3068,6 +3068,7 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	db.mu.RLock()
 	rootID := db.meta.UserRootPageID
 	baseSeq := db.meta.CommitSeq
+	baseLeafGenVersion := db.leafGenerationStateVersion
 	state := db.state.Load()
 	if state != nil {
 		vlogSet = state.ValueLogSet
@@ -3132,6 +3133,9 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 
 	db.writeMu.RUnlock()
 	writeReadLocked = false
+	if hook := db.testWhileOptimisticPublishPrepareUnlockedHook; hook != nil {
+		hook()
+	}
 	publishPrepareGuard, err := db.prepareFinalizeCommitDurability(sync)
 	db.writeMu.RLock()
 	writeReadLocked = true
@@ -3149,9 +3153,10 @@ func (db *DB) applyRewriteSwapBatchOptimisticWithOwner(swaps []rewriteSwap, sync
 	db.mu.RLock()
 	currentRoot := db.meta.UserRootPageID
 	currentSeq := db.meta.CommitSeq
+	currentLeafGenVersion := db.leafGenerationStateVersion
 	sysRoot := db.meta.SystemRootPageID
 	db.mu.RUnlock()
-	if currentRoot != rootID || currentSeq != baseSeq {
+	if currentRoot != rootID || currentSeq != baseSeq || currentLeafGenVersion != baseLeafGenVersion {
 		db.commitMu.Unlock()
 		commitLocked = false
 		freeErr := tracker.FreeAll()

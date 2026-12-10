@@ -415,7 +415,7 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			return rep, fmt.Errorf("advance durable fallback after compaction: %w", err)
 		}
-		if _, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{}); err != nil {
+		if _, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{MaxStalePlanRetries: 16}); err != nil {
 			return rep, fmt.Errorf("column asset GC after compaction: %w", err)
 		}
 		rep.Compacted = cStats.Compacted

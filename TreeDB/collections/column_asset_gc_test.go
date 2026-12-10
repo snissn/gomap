@@ -2628,3 +2628,219 @@ func TestColumnAssetGCAfterCompactionAndCompactStorageColumnShredded6123(t *test
 		}
 	})
 }
+
+func TestColumnAssetGCMaxStalePlanRetriesConvergesAfterPartialDeletion(t *testing.T) {
+	requireColumnAssetExactDestructiveGCTest(t)
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	mgrA := NewCollectionManager(d)
+	mgrB := NewCollectionManager(d)
+	colA := openColumnStoreCollectionM10B(t, d, mgrA)
+	colB := openColumnStoreCollectionM10B(t, d, mgrB)
+
+	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
+		t.Fatalf("seed Insert: %v", err)
+	}
+	c1 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 201, []byte("stale-retry-seg-1"))
+	c2 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 202, []byte("stale-retry-seg-2-longer"))
+	c3 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 203, []byte("stale-retry-seg-3-longest"))
+	p1, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), c1)
+	if err != nil {
+		t.Fatalf("p1: %v", err)
+	}
+	p2, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), c2)
+	if err != nil {
+		t.Fatalf("p2: %v", err)
+	}
+	p3, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), c3)
+	if err != nil {
+		t.Fatalf("p3: %v", err)
+	}
+
+	// First prove default MaxStalePlanRetries=0 still returns ErrColumnAssetGCPlanStale
+	// after partial deletion progress when root publication advances mid-loop.
+	advances := 0
+	restoreHooks := setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil && path == p1 {
+			advances++
+			if _, insErr := colB.Insert([]byte("adv-default"), []byte(`{"time_us":2,"kind":"like","did":"d1"}`)); insErr != nil {
+				t.Errorf("concurrent insert adv-default: %v", insErr)
+			}
+		}
+		return removeErr
+	}, nil)
+	partialStats, partialErr := colA.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+		CandidateRefs: []ColumnAssetRef{c1, c2, c3},
+	})
+	restoreHooks()
+	if !errors.Is(partialErr, ErrColumnAssetGCPlanStale) {
+		t.Fatalf("default ColumnAssetGC err=%v want ErrColumnAssetGCPlanStale", partialErr)
+	}
+	if partialStats.SegmentsDeleted != 1 || partialStats.BytesDeleted != c1.Length {
+		t.Fatalf("default partial stats=%+v want 1 deleted (%d bytes)", partialStats, c1.Length)
+	}
+	if _, err := os.Stat(p1); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("p1 stat err=%v want ErrNotExist", err)
+	}
+
+	// Re-create c1 so we exercise 3 segments with 2 mid-loop root advances and
+	// verify MaxStalePlanRetries converges cleanly across 3 passes.
+	c1 = writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 201, []byte("stale-retry-seg-1"))
+	advances = 0
+	restoreHooks = setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil && (path == p1 || path == p2) {
+			advances++
+			docID := []byte(fmt.Sprintf("adv-retry-%d", advances))
+			doc := []byte(fmt.Sprintf(`{"time_us":%d,"kind":"post","did":"d%d"}`, 10+advances, advances))
+			if _, insErr := colB.Insert(docID, doc); insErr != nil {
+				t.Errorf("concurrent insert %s: %v", docID, insErr)
+			}
+		}
+		return removeErr
+	}, nil)
+	defer restoreHooks()
+
+	stats, err := colA.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+		CandidateRefs:       []ColumnAssetRef{c1, c2, c3},
+		MaxStalePlanRetries: 8,
+	})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC with MaxStalePlanRetries: %v", err)
+	}
+	wantBytes := c1.Length + c2.Length + c3.Length
+	if stats.SegmentsDeleted != 3 || stats.BytesDeleted != wantBytes {
+		t.Fatalf("cumulative deleted stats=%+v want 3 segments, %d bytes", stats, wantBytes)
+	}
+	if stats.SegmentsEligible != 3 || stats.BytesEligible != wantBytes {
+		t.Fatalf("cumulative eligible stats=%+v want 3 segments, %d bytes", stats, wantBytes)
+	}
+	if advances != 2 {
+		t.Fatalf("expected 2 mid-loop root advances, got %d", advances)
+	}
+	for _, p := range []string{p1, p2, p3} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("candidate %q still exists or unexpected stat error: %v", p, err)
+		}
+	}
+	for _, id := range []string{"seed", "adv-default", "adv-retry-1", "adv-retry-2"} {
+		if _, err := colA.Get([]byte(id)); err != nil {
+			t.Fatalf("live doc %q unreadable after multi-pass GC: %v", id, err)
+		}
+	}
+}
+
+func TestColumnAssetGCMaxStalePlanRetriesBoundAndContextCancel(t *testing.T) {
+	requireColumnAssetExactDestructiveGCTest(t)
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	mgrA := NewCollectionManager(d)
+	mgrB := NewCollectionManager(d)
+	colA := openColumnStoreCollectionM10B(t, d, mgrA)
+	colB := openColumnStoreCollectionM10B(t, d, mgrB)
+
+	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
+		t.Fatalf("seed Insert: %v", err)
+	}
+	c1 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 211, []byte("bound-seg-1"))
+	c2 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 212, []byte("bound-seg-2"))
+	c3 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 213, []byte("bound-seg-3"))
+
+	// Trigger a root advance on every removal so MaxStalePlanRetries=1 (2 total
+	// attempts) deletes c1 and c2, then exhausts retries and returns stale with
+	// cumulative progress preserved.
+	seq := 0
+	restoreHooks := setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil {
+			seq++
+			docID := []byte(fmt.Sprintf("bound-adv-%d", seq))
+			doc := []byte(fmt.Sprintf(`{"time_us":%d,"kind":"like","did":"d%d"}`, 20+seq, seq))
+			if _, insErr := colB.Insert(docID, doc); insErr != nil {
+				t.Errorf("concurrent insert %s: %v", docID, insErr)
+			}
+		}
+		return removeErr
+	}, nil)
+	stats, err := colA.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+		CandidateRefs:       []ColumnAssetRef{c1, c2, c3},
+		MaxStalePlanRetries: 1,
+	})
+	restoreHooks()
+	if !errors.Is(err, ErrColumnAssetGCPlanStale) {
+		t.Fatalf("bounded retry err=%v want ErrColumnAssetGCPlanStale", err)
+	}
+	if stats.SegmentsDeleted != 2 || stats.BytesDeleted != c1.Length+c2.Length {
+		t.Fatalf("bounded retry stats=%+v want 2 deleted (%d bytes)", stats, c1.Length+c2.Length)
+	}
+
+	// Verify canceled context terminates cleanly without further deletion.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, cancelErr := colA.ColumnAssetGC(canceledCtx, ColumnAssetGCOptions{
+		CandidateRefs:       []ColumnAssetRef{c3},
+		MaxStalePlanRetries: 8,
+	})
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("canceled ColumnAssetGC err=%v want context.Canceled", cancelErr)
+	}
+}
+
+func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
+	requireColumnAssetExactDestructiveGCTest(t)
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	mgrA := NewCollectionManager(d)
+	mgrB := NewCollectionManager(d)
+	colA := openColumnStoreCollectionM10B(t, d, mgrA)
+	colB := openColumnStoreCollectionM10B(t, d, mgrB)
+
+	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
+		t.Fatalf("seed Insert: %v", err)
+	}
+	candidates := make([]ColumnAssetRef, 0, 4)
+	for i := 0; i < 4; i++ {
+		candidates = append(candidates, writeColumnAssetGCCandidateSegmentM15B(
+			t, d.ColumnAssetRootDir(), colA, uint32(220+i),
+			[]byte(fmt.Sprintf("concurrent-gc-candidate-%d", i)),
+		))
+	}
+
+	// Run a bounded burst of background writes while GC retries from fresh plans.
+	errCh := make(chan error, 1)
+	go func() {
+		for i := 0; i < 6; i++ {
+			docID := []byte(fmt.Sprintf("bg-doc-%d", i))
+			doc := []byte(fmt.Sprintf(`{"time_us":%d,"kind":"post","did":"bg%d"}`, 100+i, i))
+			if _, err := colB.Insert(docID, doc); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+
+	stats, gcErr := colA.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+		CandidateRefs:       candidates,
+		MaxStalePlanRetries: 16,
+	})
+	if writerErr := <-errCh; writerErr != nil {
+		t.Fatalf("concurrent writer: %v", writerErr)
+	}
+	if gcErr != nil {
+		t.Fatalf("ColumnAssetGC with concurrent writer burst: %v (stats=%+v)", gcErr, stats)
+	}
+	if stats.SegmentsDeleted != len(candidates) {
+		t.Fatalf("concurrent GC deleted=%d want %d (stats=%+v)", stats.SegmentsDeleted, len(candidates), stats)
+	}
+	if _, err := colA.Get([]byte("seed")); err != nil {
+		t.Fatalf("Get seed after concurrent GC: %v", err)
+	}
+}

@@ -3665,6 +3665,7 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 	baseUserRoot := db.meta.UserRootPageID
 	baseSystemRoot := db.meta.SystemRootPageID
 	baseSeq := db.meta.CommitSeq
+	baseLeafGenVersion := db.leafGenerationStateVersion
 	regID, registerErr := idx.registry.Register(baseSeq)
 	db.mu.RUnlock()
 	db.rootReuseMu.RUnlock()
@@ -3845,7 +3846,19 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 
 		db.mu.RLock()
 		observedSystemRoot := db.meta.SystemRootPageID
+		observedLeafGenVersion := db.leafGenerationStateVersion
 		db.mu.RUnlock()
+		if observedLeafGenVersion != baseLeafGenVersion {
+			releaseValueLogRefDelta(optimisticVlogRefDelta)
+			optimisticVlogRefDelta = nil
+			if freeErr := systemTracker.FreeAll(); freeErr != nil {
+				err = freeErr
+				return 0, nil, false, err
+			}
+			systemTracker = nil
+			retrySerialized = true
+			return 0, nil, retrySerialized, nil
+		}
 		if observedSystemRoot != systemBaseRoot {
 			releaseValueLogRefDelta(optimisticVlogRefDelta)
 			optimisticVlogRefDelta = nil
@@ -3864,6 +3877,9 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 		phaseStart = time.Now()
 		db.writeMu.RUnlock()
 		writeReadLocked = false
+		if hook := db.testWhileOptimisticPublishPrepareUnlockedHook; hook != nil {
+			hook()
+		}
 		publishPrepareGuard, prepareErr := db.prepareFinalizeCommitDurability(false)
 		db.writeMu.RLock()
 		writeReadLocked = true
@@ -3898,7 +3914,21 @@ func (db *DB) tryPublishOrderedRootDeltaBatchGroupOptimistic(ordered []OrderedRo
 		curUserRoot := db.meta.UserRootPageID
 		curSystemRoot := db.meta.SystemRootPageID
 		curSeq := db.meta.CommitSeq
+		curLeafGenVersion := db.leafGenerationStateVersion
 		db.mu.RUnlock()
+		if curLeafGenVersion != baseLeafGenVersion {
+			db.commitMu.Unlock()
+			releasePublishPrepare()
+			releaseValueLogRefDelta(optimisticVlogRefDelta)
+			optimisticVlogRefDelta = nil
+			if freeErr := systemTracker.FreeAll(); freeErr != nil {
+				err = freeErr
+				return 0, nil, false, err
+			}
+			systemTracker = nil
+			retrySerialized = true
+			return 0, nil, retrySerialized, nil
+		}
 		if curSystemRoot != systemBaseRoot {
 			db.commitMu.Unlock()
 			releasePublishPrepare()

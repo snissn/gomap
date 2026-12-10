@@ -393,6 +393,7 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	b.db.mu.RLock()
 	rootID := b.db.meta.UserRootPageID
 	baseSeq := b.db.meta.CommitSeq
+	baseLeafGenVersion := b.db.leafGenerationStateVersion
 	// Register this writer as a "reader" of the base state to prevent the
 	// pruner from reclaiming pages we are about to read during z.Apply.
 	regID, registerErr := idx.registry.Register(baseSeq)
@@ -481,8 +482,9 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	b.db.mu.RLock()
 	currentRoot := b.db.meta.UserRootPageID
 	currentSeq := b.db.meta.CommitSeq
+	currentLeafGenVersion := b.db.leafGenerationStateVersion
 	b.db.mu.RUnlock()
-	if currentRoot != rootID || currentSeq != baseSeq {
+	if currentRoot != rootID || currentSeq != baseSeq || currentLeafGenVersion != baseLeafGenVersion {
 		b.db.observeFlushApplyMismatch()
 		b.db.observeRawBatchSpanNativePublishFallback(rawSpanPlan, spanNativePublishSnapshot, FlushSpanRunFallbackRootMismatch)
 		b.db.observeFlushApplyAbandonedOutput(metrics, len(retired))
@@ -495,6 +497,9 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	}
 	preparePublishWithoutRootLock := func() (*finalizeCommitPrepareGuard, error) {
 		b.db.writeMu.RUnlock()
+		if hook := b.db.testWhileOptimisticPublishPrepareUnlockedHook; hook != nil {
+			hook()
+		}
 		guard, prepareErr := b.db.prepareFlushApplyPublish(sync)
 		b.db.writeMu.RLock()
 		return guard, prepareErr
@@ -558,9 +563,10 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	b.db.mu.RLock()
 	currentRoot = b.db.meta.UserRootPageID
 	currentSeq = b.db.meta.CommitSeq
+	currentLeafGenVersion = b.db.leafGenerationStateVersion
 	sysRoot := b.db.meta.SystemRootPageID
 	b.db.mu.RUnlock()
-	if currentRoot != rootID || currentSeq != baseSeq {
+	if currentRoot != rootID || currentSeq != baseSeq || currentLeafGenVersion != baseLeafGenVersion {
 		b.db.observeFlushApplyMismatch()
 		b.db.observeRawBatchSpanNativePublishFallback(rawSpanPlan, spanNativePublishSnapshot, FlushSpanRunFallbackRootMismatch)
 		b.db.observeFlushApplyAbandonedOutput(metrics, len(retired))
