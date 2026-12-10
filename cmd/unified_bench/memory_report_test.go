@@ -127,6 +127,7 @@ func TestMemReport_BuildIsolatedChildArgs(t *testing.T) {
 		"-dbs", "treedb,pebble",
 		"-exclude-dbs=leveldb",
 		"-keys", "50000",
+		"-seed", "0",
 		"-profile", "fast",
 		"-isolate-db-processes",
 		"-compact-after-run",
@@ -135,19 +136,61 @@ func TestMemReport_BuildIsolatedChildArgs(t *testing.T) {
 		"-test", "batch_write,random_read",
 	}
 
-	got := buildIsolatedChildArgs(parent, "pebble", "/tmp/pebble.json", 20000)
+	got := buildIsolatedChildArgs(parent, "pebble", "/tmp/pebble.json", 20000, 987654321)
 	want := []string{
 		"-profile", "fast",
 		"-compact-after-run",
 		"-test", "batch_write,random_read",
 		"-dbs=pebble",
 		"-keys=20000",
+		"-seed=987654321",
 		"-isolate-db-processes=false",
 		"-progress=false",
 		"-isolated-result-json=/tmp/pebble.json",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildIsolatedChildArgs mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestMemReport_EstimateTestOpCountParallelReads(t *testing.T) {
+	cfg := BenchConfig{Keys: 5000, ReadWorkers: 4}
+	for _, testName := range []string{"random_read_parallel", "random_read_parallel_acquire_snapshot"} {
+		if got := estimateTestOpCount(testName, cfg, 100000, time.Second, nil, "TreeDB"); got != 20000 {
+			t.Fatalf("estimateTestOpCount(%s, workers=4) = %d, want 20000", testName, got)
+		}
+	}
+}
+
+func TestMemReport_ValidateIsolateDBProcessesConfig(t *testing.T) {
+	if err := validateIsolateDBProcessesConfig(BenchConfig{IsolateDBProcesses: true}, ""); err != nil {
+		t.Fatalf("expected isolated mode without global profiles to be valid, got: %v", err)
+	}
+	if err := validateIsolateDBProcessesConfig(BenchConfig{IsolateDBProcesses: false, BlockProfile: "block.pprof"}, "/tmp/prof"); err != nil {
+		t.Fatalf("expected non-isolated mode with profiles to be valid, got: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		cfg        BenchConfig
+		profileDir string
+		wantSubstr string
+	}{
+		{name: "profile_dir", cfg: BenchConfig{IsolateDBProcesses: true}, profileDir: "/tmp/prof", wantSubstr: "-profile-dir"},
+		{name: "blockprofile", cfg: BenchConfig{IsolateDBProcesses: true, BlockProfile: "block.pprof"}, wantSubstr: "-blockprofile"},
+		{name: "mutexprofile", cfg: BenchConfig{IsolateDBProcesses: true, MutexProfile: "mutex.pprof"}, wantSubstr: "-mutexprofile"},
+		{name: "trace", cfg: BenchConfig{IsolateDBProcesses: true, TraceProfile: "trace.out"}, wantSubstr: "-trace"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateIsolateDBProcessesConfig(tc.cfg, tc.profileDir)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error %q missing expected flag %q", err.Error(), tc.wantSubstr)
+			}
+		})
 	}
 }
 

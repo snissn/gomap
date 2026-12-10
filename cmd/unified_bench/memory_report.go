@@ -112,6 +112,8 @@ func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, el
 			est = 1
 		}
 		return est
+	case "random_read_parallel", "random_read_parallel_acquire_snapshot":
+		return cfg.Keys * resolveReadWorkers(cfg.ReadWorkers)
 	default:
 		return cfg.Keys
 	}
@@ -628,7 +630,30 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 	return merged
 }
 
-func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath string, keys int) []string {
+func validateIsolateDBProcessesConfig(cfg BenchConfig, profileDirPath string) error {
+	if !cfg.IsolateDBProcesses {
+		return nil
+	}
+	var conflicts []string
+	if strings.TrimSpace(profileDirPath) != "" {
+		conflicts = append(conflicts, "-profile-dir")
+	}
+	if strings.TrimSpace(cfg.BlockProfile) != "" {
+		conflicts = append(conflicts, "-blockprofile")
+	}
+	if strings.TrimSpace(cfg.MutexProfile) != "" {
+		conflicts = append(conflicts, "-mutexprofile")
+	}
+	if strings.TrimSpace(cfg.TraceProfile) != "" {
+		conflicts = append(conflicts, "-trace")
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("-isolate-db-processes cannot be combined with %s: global process-level profile/trace artifacts require single-process mode or separate per-DB runs", strings.Join(conflicts, ", "))
+	}
+	return nil
+}
+
+func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath string, keys int, seedUsed int64) []string {
 	valueFlagsToStrip := map[string]bool{
 		"dbs":                  true,
 		"exclude-dbs":          true,
@@ -637,13 +662,14 @@ func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath
 		"keyscale":             true,
 		"keys":                 true,
 		"format":               true,
+		"seed":                 true,
 	}
 	boolFlagsToStrip := map[string]bool{
 		"isolate-db-processes": true,
 		"progress":             true,
 	}
 
-	out := make([]string, 0, len(parentArgs)+6)
+	out := make([]string, 0, len(parentArgs)+7)
 	for i := 0; i < len(parentArgs); i++ {
 		arg := parentArgs[i]
 		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
@@ -671,6 +697,7 @@ func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath
 	out = append(out,
 		"-dbs="+singleDB,
 		"-keys="+strconv.Itoa(keys),
+		"-seed="+strconv.FormatInt(seedUsed, 10),
 		"-isolate-db-processes=false",
 		"-progress=false",
 		"-isolated-result-json="+resultJSONPath,
@@ -679,6 +706,9 @@ func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath
 }
 
 func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, error) {
+	if err := validateIsolateDBProcessesConfig(cfg, ""); err != nil {
+		return BenchRun{}, err
+	}
 	dbNames := resolveDBs(cfg.DBsArg, cfg.DBsExcludeArg)
 	var err error
 	dbNames, err = applyCompressionVariants(dbNames, cfg.DBsExcludeArg)
@@ -704,7 +734,7 @@ func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, er
 		_ = tmpFile.Close()
 		defer func(p string) { _ = os.Remove(p) }(resultPath)
 
-		childArgs := buildIsolatedChildArgs(parentArgs, dbName, resultPath, cfg.Keys)
+		childArgs := buildIsolatedChildArgs(parentArgs, dbName, resultPath, cfg.Keys, cfg.SeedUsed)
 		fmt.Fprintf(os.Stderr, "[isolate-db-processes] running %s in isolated child process...\n", dbName)
 		cmd := exec.Command(exe, childArgs...)
 		var stdoutBuf bytes.Buffer

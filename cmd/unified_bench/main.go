@@ -661,6 +661,14 @@ func main() {
 	if err := applyProfile(*profileArg, isSet); err != nil {
 		log.Fatalf("profile: %v", err)
 	}
+	if err := validateIsolateDBProcessesConfig(BenchConfig{
+		IsolateDBProcesses: *isolateDBProcesses,
+		BlockProfile:       *blockProfile,
+		MutexProfile:       *mutexProfile,
+		TraceProfile:       *traceProfile,
+	}, *profileDir); err != nil {
+		log.Fatal(err)
+	}
 	if err := applyProfileArtifactDir(*profileDir, isSet); err != nil {
 		log.Fatalf("profile-dir: %v", err)
 	}
