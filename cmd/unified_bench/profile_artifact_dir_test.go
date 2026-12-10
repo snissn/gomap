@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/snissn/gomap/internal/benchprof"
 )
 
 type profilingFlagSnapshot struct {
@@ -173,6 +175,86 @@ func TestCollectionStorageProfileArtifactPaths(t *testing.T) {
 		if got[key] != wantPath {
 			t.Fatalf("%s path=%q want %q", key, got[key], wantPath)
 		}
+	}
+}
+
+func TestWriteBenchprofArtifacts_DefaultKeyShapeVarlenMixed(t *testing.T) {
+	dir := t.TempDir()
+	run, err := runBenchmark(BenchConfig{
+		Keys:         200,
+		ValueSize:    32,
+		BatchSize:    50,
+		RangeQueries: 10,
+		RangeSpan:    10,
+		DBsArg:       "treedb",
+		TestsArg:     "batch_write,full_scan,prefix_scan",
+		KeepDir:      false,
+		Progress:     false,
+		SeedUsed:     1,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+	if run.Config.KeyShape != defaultBenchKeyShapeName {
+		t.Fatalf("default Config.KeyShape = %q, want %q", run.Config.KeyShape, defaultBenchKeyShapeName)
+	}
+
+	jsonPath := filepath.Join(dir, "benchprof_results.json")
+	mdPath := filepath.Join(dir, "benchprof_results.md")
+	if err := writeBenchprofArtifacts(dir, "", []BenchRun{run}); err != nil {
+		t.Fatalf("writeBenchprofArtifacts: %v", err)
+	}
+
+	rawJSON, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("read benchprof_results.json: %v", err)
+	}
+	var exported benchprofExport
+	if err := json.Unmarshal(rawJSON, &exported); err != nil {
+		t.Fatalf("unmarshal benchprof_results.json: %v", err)
+	}
+	if len(exported.Runs) != 1 || exported.Runs[0].KeyShape != "varlen_mixed" {
+		t.Fatalf("exported runs[0].key_shape = %+v, want varlen_mixed", exported.Runs)
+	}
+
+	rawMD, err := os.ReadFile(mdPath)
+	if err != nil {
+		t.Fatalf("read benchprof_results.md: %v", err)
+	}
+	if !strings.Contains(string(rawMD), "- key-shape: varlen_mixed") {
+		t.Fatalf("benchprof_results.md missing default key-shape line:\n%s", rawMD)
+	}
+
+	if err := benchprof.RunFromProfilesDir(dir); err != nil {
+		t.Fatalf("benchprof.RunFromProfilesDir: %v", err)
+	}
+
+	insightsJSON, err := os.ReadFile(filepath.Join(dir, "insights.json"))
+	if err != nil {
+		t.Fatalf("read insights.json: %v", err)
+	}
+	var insights struct {
+		KeyShape string `json:"key_shape"`
+		OpsRows  []struct {
+			Label string `json:"label"`
+		} `json:"ops_rows"`
+	}
+	if err := json.Unmarshal(insightsJSON, &insights); err != nil {
+		t.Fatalf("unmarshal insights.json: %v", err)
+	}
+	if insights.KeyShape != "varlen_mixed" {
+		t.Fatalf("insights.json key_shape = %q, want %q", insights.KeyShape, "varlen_mixed")
+	}
+	if len(insights.OpsRows) == 0 {
+		t.Fatalf("expected non-empty ops_rows in insights.json")
+	}
+
+	insightsMD, err := os.ReadFile(filepath.Join(dir, "insights.md"))
+	if err != nil {
+		t.Fatalf("read insights.md: %v", err)
+	}
+	if !strings.Contains(string(insightsMD), "- key shape: `varlen_mixed`") {
+		t.Fatalf("insights.md missing key shape header:\n%s", insightsMD)
 	}
 }
 

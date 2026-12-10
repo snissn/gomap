@@ -198,6 +198,7 @@ splits, and per-workload counters) into a "Collection Workload Metadata" table.
 - `benchprof` currently reads:
   - `benchprof_results.json` (preferred; auto-written by `unified-bench -profile-dir`)
   - `benchprof_results.md` (fallback; auto-written by `unified-bench -profile-dir`)
+- Non-dataset `unified-bench` workloads default to `-key-shape=varlen_mixed` (hierarchical varying-length keys; opt-in alternatives: `varlen_wide`, `hex32`, `be8`, `be8_prefix4`). `benchprof_results.json` records `runs[].key_shape`, and `benchprof` surfaces it in `insights.json` (`key_shape`) and `insights.md` (`- key shape: ...`).
   - `cpu_<test>_<db>.pprof` (all test sections)
   - `allocs_<test>_<db>.pprof` (allocation delta profiles by section; auto-written by `unified-bench -profile-dir`)
   - `block_<test>_<db>.pprof` (per-test block contention delta profiles; present when non-empty)

@@ -37,6 +37,7 @@ type report struct {
 	ProfilesDir    string              `json:"profiles_dir"`
 	Binary         string              `json:"binary"`
 	OpsSource      string              `json:"ops_source,omitempty"`
+	KeyShape       string              `json:"key_shape,omitempty"`
 
 	OpsRows             []opsRow                      `json:"ops_rows,omitempty"`
 	CPUProfiles         []pprofSummary                `json:"cpu_profiles,omitempty"`
@@ -142,6 +143,7 @@ type benchprofResultsFile struct {
 type benchprofResultsRun struct {
 	CheckpointDurationsSeconds map[string]map[string]float64 `json:"checkpoint_durations_seconds,omitempty"`
 	Keys                       int                           `json:"keys"`
+	KeyShape                   string                        `json:"key_shape,omitempty"`
 	Results                    map[string]map[string]float64 `json:"results"`
 	TreeDBStats                map[string]map[string]string  `json:"treedb_stats,omitempty"`
 	CollectionWorkloads        []benchprofCollectionWorkload `json:"collection_workloads,omitempty"`
@@ -342,6 +344,11 @@ func buildReport(cfg config) (report, error) {
 	}
 	if len(rep.OpsRows) == 0 && len(rep.QuicksilverOps) == 0 {
 		rep.Warnings = append(rep.Warnings, "no scan ops found; unified-bench -profile-dir now writes benchprof_results.json automatically")
+	}
+	if keyShape, err := loadKeyShapeMetadata(cfg.profilesDir); err != nil {
+		rep.Warnings = append(rep.Warnings, err.Error())
+	} else {
+		rep.KeyShape = keyShape
 	}
 	if stats, err := loadTreeDBStatsMetadata(cfg.profilesDir); err != nil {
 		rep.Warnings = append(rep.Warnings, err.Error())
@@ -728,6 +735,42 @@ func loadCollectionWorkloadMetadata(profilesDir string) ([]benchprofCollectionWo
 		return out[i].Workload < out[j].Workload
 	})
 	return out, nil
+}
+
+func loadKeyShapeMetadata(profilesDir string) (string, error) {
+	path := filepath.Join(strings.TrimSpace(profilesDir), "benchprof_results.json")
+	st, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("stat %q: %w", path, err)
+	}
+	if st.IsDir() {
+		return "", fmt.Errorf("stat %q: expected file, got directory", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %q: %w", path, err)
+	}
+	var parsed benchprofResultsFile
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", fmt.Errorf("parse %q: %w", path, err)
+	}
+	seen := make(map[string]struct{})
+	shapes := make([]string, 0, len(parsed.Runs))
+	for _, run := range parsed.Runs {
+		shape := strings.TrimSpace(run.KeyShape)
+		if shape == "" {
+			continue
+		}
+		if _, ok := seen[shape]; ok {
+			continue
+		}
+		seen[shape] = struct{}{}
+		shapes = append(shapes, shape)
+	}
+	return strings.Join(shapes, ", "), nil
 }
 
 func loadTreeDBStatsMetadata(profilesDir string) ([]treeDBStatsRun, error) {
@@ -1732,6 +1775,9 @@ func renderMarkdown(rep report) string {
 	}
 	if strings.TrimSpace(rep.OpsSource) != "" {
 		sb.WriteString(fmt.Sprintf("- ops source: `%s`\n", rep.OpsSource))
+	}
+	if strings.TrimSpace(rep.KeyShape) != "" {
+		sb.WriteString(fmt.Sprintf("- key shape: `%s`\n", rep.KeyShape))
 	}
 	sb.WriteString("\n")
 

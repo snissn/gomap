@@ -309,6 +309,7 @@ type benchprofExport struct {
 
 type benchprofExportRun struct {
 	Keys                       int                                          `json:"keys"`
+	KeyShape                   string                                       `json:"key_shape,omitempty"`
 	Profile                    string                                       `json:"profile,omitempty"`
 	ExecutionPath              string                                       `json:"execution_path,omitempty"`
 	Results                    map[string]map[string]float64                `json:"results,omitempty"`
@@ -1637,6 +1638,7 @@ func writeBenchprofArtifactsToPaths(jsonPath, markdownPath, executionPath string
 	for _, run := range runs {
 		out.Runs = append(out.Runs, benchprofExportRun{
 			Keys:                       run.Config.Keys,
+			KeyShape:                   strings.TrimSpace(run.Config.KeyShape),
 			Profile:                    strings.TrimSpace(run.Config.Profile),
 			ExecutionPath:              executionPath,
 			Results:                    benchprofJSONResults(run.Results),
