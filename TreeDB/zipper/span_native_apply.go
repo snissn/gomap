@@ -315,6 +315,40 @@ func releaseSpanNativeLeafLogPayloadArena(arena *spanNativeLeafLogPayloadArena) 
 	spanNativeLeafLogPayloadArenaPools[bucket].Put(arena)
 }
 
+// ReleaseQuiescentSpanNativeLeafLogPayloadArenas trims the strong global
+// span-native leaf-log payload arena slots down to at most maxBytes, evicting
+// the largest arenas first. Intended for explicit Checkpoint/CompactStorage
+// boundaries so quiescent heaps do not retain multi-MiB flush scratch arenas.
+func ReleaseQuiescentSpanNativeLeafLogPayloadArenas(maxBytes int) int {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	spanNativeLeafLogPayloadArenaStrongMu.Lock()
+	defer spanNativeLeafLogPayloadArenaStrongMu.Unlock()
+
+	var dropped int
+	for spanNativeLeafLogPayloadArenaStrongCount > 0 && spanNativeLeafLogPayloadArenaStrongBytes > maxBytes {
+		largestIdx := 0
+		largestCap := cap(spanNativeLeafLogPayloadArenaStrongSlots[0].buf)
+		for idx := 1; idx < spanNativeLeafLogPayloadArenaStrongCount; idx++ {
+			if c := cap(spanNativeLeafLogPayloadArenaStrongSlots[idx].buf); c > largestCap {
+				largestIdx = idx
+				largestCap = c
+			}
+		}
+		last := spanNativeLeafLogPayloadArenaStrongCount - 1
+		spanNativeLeafLogPayloadArenaStrongSlots[largestIdx] = spanNativeLeafLogPayloadArenaStrongSlots[last]
+		spanNativeLeafLogPayloadArenaStrongSlots[last] = nil
+		spanNativeLeafLogPayloadArenaStrongCount = last
+		spanNativeLeafLogPayloadArenaStrongBytes -= largestCap
+		if spanNativeLeafLogPayloadArenaStrongBytes < 0 {
+			spanNativeLeafLogPayloadArenaStrongBytes = 0
+		}
+		dropped += largestCap
+	}
+	return dropped
+}
+
 func acquireSpanNativeLeafLogPayloadSlice(n int) *spanNativeLeafLogPayloadSlice {
 	if n <= 0 {
 		return &spanNativeLeafLogPayloadSlice{}

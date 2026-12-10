@@ -419,6 +419,47 @@ func DropAppendOnlyEntryPools() {
 	dropAppendOnlyEntryPoolsLocked()
 }
 
+// ReleaseQuiescentAppendOnlyEntryPools trims strong package-level append-only
+// entry slice bins down to at most maxBytes, evicting largest size classes
+// first so small warm buffers remain available for post-trim bursts while
+// oversized spike arenas are released back to the Go runtime.
+func ReleaseQuiescentAppendOnlyEntryPools(maxBytes uint64) uint64 {
+	appendOnlyEntryPoolMu.Lock()
+	defer appendOnlyEntryPoolMu.Unlock()
+
+	if maxBytes == 0 {
+		dropped := appendOnlyEntryPoolRetainedBytes.Load()
+		dropAppendOnlyEntryPoolsLocked()
+		return dropped
+	}
+	if appendOnlyEntryPoolRetainedBytes.Load() <= maxBytes {
+		return 0
+	}
+	var dropped uint64
+	for class := len(appendOnlyEntryPoolBins) - 1; class >= 0 && appendOnlyEntryPoolRetainedBytes.Load() > maxBytes; class-- {
+		bin := appendOnlyEntryPoolBins[class]
+		for len(bin) > 0 && appendOnlyEntryPoolRetainedBytes.Load() > maxBytes {
+			last := len(bin) - 1
+			entries := bin[last]
+			bin[last] = nil
+			bin = bin[:last]
+			bytes := appendOnlyEntryPoolBytes(cap(entries))
+			subtractAppendOnlyEntryPoolRetainedBytes(bytes)
+			dropped += bytes
+		}
+		if len(bin) == 0 {
+			appendOnlyEntryPoolBins[class] = nil
+		} else {
+			appendOnlyEntryPoolBins[class] = bin
+		}
+	}
+	if dropped > 0 {
+		appendOnlyEntryPoolDropBytesTotal.Add(dropped)
+		appendOnlyEntryPoolDropTotal.Add(1)
+	}
+	return dropped
+}
+
 func AppendOnlyEntryPoolDropTotal() uint64 {
 	return appendOnlyEntryPoolDropTotal.Load()
 }

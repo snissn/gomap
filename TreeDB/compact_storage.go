@@ -204,6 +204,9 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	}
 	success = true
 	db.bgVac.deferredVectorBuildDebt.Store(false)
+	if db.cached != nil {
+		db.cached.ReleaseQuiescentArenas()
+	}
 	return CompactStorageStats(stats), nil
 }
 
