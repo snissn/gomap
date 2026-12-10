@@ -1143,7 +1143,19 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 	const (
 		numShards          = 64
 		distinctEntryBytes = 24
+		maxShardFlushBatch = 256
 	)
+	chunkCap := maxShardFlushBatch
+	if maxMem > 0 {
+		// Keep worst-case retained staging buffers well within maxMem (at most 1/4 of budget).
+		perShardCap := (maxMem / 4) / (int64(max(workers, 1)) * int64(numShards) * 8)
+		if perShardCap < 0 {
+			perShardCap = 0
+		}
+		if perShardCap < int64(chunkCap) {
+			chunkCap = int(perShardCap)
+		}
+	}
 	var (
 		scanCount   atomic.Int64
 		distinctMem atomic.Int64
@@ -1155,6 +1167,25 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		shards[i] = make(map[int64]struct{}, 64)
 	}
 	workerBufs := make([][numShards][]int64, workers)
+	flushShard := func(s uint64, buf []int64) error {
+		if len(buf) == 0 {
+			return nil
+		}
+		shardMu[s].Lock()
+		m := shards[s]
+		before := len(m)
+		for _, v := range buf {
+			m[v] = struct{}{}
+		}
+		added := int64(len(m) - before)
+		shardMu[s].Unlock()
+		if added > 0 {
+			if distinctMem.Add(added*distinctEntryBytes) > maxMem && maxMem > 0 {
+				return ErrMemoryLimitExceeded
+			}
+		}
+		return nil
+	}
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers: workers,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -1172,52 +1203,81 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 			return collections.ErrColumnQueryPlanUnsupported
 		}
 		vis := batch.Visible
+		visCount := int64(batch.Rows)
+		if vis != nil {
+			visCount = 0
+			for _, v := range vis {
+				if v {
+					visCount++
+				}
+			}
+		}
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
+		}
 		valid := col.Valid
 		missing := col.Missing
 		var localBufPtr *[numShards][]int64
 		var fallbackBuf [numShards][]int64
-		if workerID >= 0 && workerID < len(workerBufs) {
-			localBufPtr = &workerBufs[workerID]
-			for s := range localBufPtr {
-				localBufPtr[s] = localBufPtr[s][:0]
+		var fallbackAllocBytes int64
+		if chunkCap > 0 {
+			if workerID >= 0 && workerID < len(workerBufs) {
+				localBufPtr = &workerBufs[workerID]
+				for s := range localBufPtr {
+					localBufPtr[s] = localBufPtr[s][:0]
+				}
+			} else {
+				localBufPtr = &fallbackBuf
+				defer func() {
+					if fallbackAllocBytes > 0 {
+						distinctMem.Add(-fallbackAllocBytes)
+					}
+				}()
 			}
-		} else {
-			localBufPtr = &fallbackBuf
 		}
-		var visCount int64
 		for r := 0; r < batch.Rows; r++ {
 			if vis != nil && !vis[r] {
 				continue
 			}
-			visCount++
 			if (valid != nil && !valid[r]) || (missing != nil && missing[r]) {
 				continue
 			}
 			v := vals[r]
 			h := uint64(v) * 0x9e3779b97f4a7c15
 			s := (h >> 58) & (numShards - 1)
-			localBufPtr[s] = append(localBufPtr[s], v)
-		}
-		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-			return ErrScanLimitExceeded
-		}
-		for s := 0; s < numShards; s++ {
-			buf := localBufPtr[s]
-			if len(buf) == 0 {
+			if chunkCap == 0 {
+				var single [1]int64
+				single[0] = v
+				if err := flushShard(s, single[:]); err != nil {
+					return err
+				}
 				continue
 			}
-			shardMu[s].Lock()
-			m := shards[s]
-			before := len(m)
-			for _, v := range buf {
-				m[v] = struct{}{}
-			}
-			added := int64(len(m) - before)
-			shardMu[s].Unlock()
-			if added > 0 && maxMem > 0 {
-				if distinctMem.Add(added*distinctEntryBytes) > maxMem {
+			if cap(localBufPtr[s]) == 0 {
+				bufBytes := int64(chunkCap) * 8
+				if distinctMem.Add(bufBytes) > maxMem && maxMem > 0 {
+					distinctMem.Add(-bufBytes)
 					return ErrMemoryLimitExceeded
 				}
+				if localBufPtr == &fallbackBuf {
+					fallbackAllocBytes += bufBytes
+				}
+				localBufPtr[s] = make([]int64, 0, chunkCap)
+			}
+			localBufPtr[s] = append(localBufPtr[s], v)
+			if len(localBufPtr[s]) >= chunkCap {
+				if err := flushShard(s, localBufPtr[s]); err != nil {
+					return err
+				}
+				localBufPtr[s] = localBufPtr[s][:0]
+			}
+		}
+		if chunkCap > 0 {
+			for s := uint64(0); s < numShards; s++ {
+				if err := flushShard(s, localBufPtr[s]); err != nil {
+					return err
+				}
+				localBufPtr[s] = localBufPtr[s][:0]
 			}
 		}
 		return nil
@@ -1236,7 +1296,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	stats.GroupsCreated = 1
-	stats.MemoryBytesUsed = total * distinctEntryBytes
+	stats.MemoryBytesUsed = distinctMem.Load()
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
 	return rows, true, err
 }

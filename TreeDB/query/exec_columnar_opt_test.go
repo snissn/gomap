@@ -223,6 +223,40 @@ func TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitR
 			t.Fatalf("global count distinct MaxMemoryBytes=128: err=%v want ErrMemoryLimitExceeded", err)
 		}
 
+		// Low-cardinality large batch with tight MaxMemoryBytes (< batch.Rows*8) must succeed
+		// because staging buffers flush in bounded chunks rather than retaining every row.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "lowcard_cols", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection lowcard_cols: %v", err)
+		}
+		lcCol, err := mgr.OpenCollection("lowcard_cols")
+		if err != nil {
+			t.Fatalf("OpenCollection lowcard_cols: %v", err)
+		}
+		lcIDs := make([][]byte, 2000)
+		lcDocs := make([][]byte, 2000)
+		for i := range lcIDs {
+			lcIDs[i] = []byte(fmt.Sprintf("lc-%04d", i))
+			lcDocs[i] = []byte(`{"user_id":42,"nullable_uid":42,"bucket":0,"kind":"click","amount":1}`)
+		}
+		if _, err := lcCol.InsertBatch(lcIDs, lcDocs); err != nil {
+			t.Fatalf("InsertBatch lowcard_cols: %v", err)
+		}
+		lcCP, err := query.Compile(lcCol, mgr, memPlan, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsSQL,
+			MaxMemoryBytes: 4096, // < 2000*8 = 16000 bytes
+			Workers:        4,
+		})
+		if err != nil {
+			t.Fatalf("compile lowcard: %v", err)
+		}
+		lcRes, err := lcCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec lowcard with MaxMemoryBytes=4096: %v", err)
+		}
+		if len(lcRes.Rows) != 1 || lcRes.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("lowcard count distinct got=%+v want 1", lcRes.Rows)
+		}
+
 		// Empty table returns 1 row with 0.
 		emptyCP, err := query.Compile(emptyCol, mgr, memPlan, query.QueryOptions{
 			NullSemantics: query.NullSemanticsSQL,
