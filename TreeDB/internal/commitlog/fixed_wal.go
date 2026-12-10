@@ -270,8 +270,85 @@ type fixedWAL struct {
 	lastLSN                     uint64
 	reconstructedFooters        uint64
 	incomplete                  map[int64]*CommandWALIncompleteFrame
-	extents                     []fixedWALExtent         // Read/repair index populated by loadFixedWAL.
-	validatedFrames             []fixedWALValidatedFrame // Validated frame summaries populated by loadFixedWAL.
+	extents                     []fixedWALExtent          // Read/repair index populated by loadFixedWAL.
+	validatedFrames             []fixedWALValidatedFrame  // Validated frame summaries populated by loadFixedWAL.
+	extentsPoolPtr              *[]fixedWALExtent         // Optional pool handle recycled by Reader.Close.
+	validatedFramesPoolPtr      *[]fixedWALValidatedFrame // Optional pool handle recycled by Reader.Close.
+}
+
+const fixedWALReaderSlicePoolMaxCap = 65536
+
+var (
+	fixedWALExtentSlicePool         sync.Pool
+	fixedWALValidatedFrameSlicePool sync.Pool
+)
+
+func (state *fixedWAL) acquireReaderSlices(est int) {
+	if state == nil || state.extentsPoolPtr != nil || state.validatedFramesPoolPtr != nil {
+		return
+	}
+	if est < 64 {
+		est = 64
+	}
+	if est <= fixedWALReaderSlicePoolMaxCap {
+		if v := fixedWALExtentSlicePool.Get(); v != nil {
+			if p, ok := v.(*[]fixedWALExtent); ok && p != nil {
+				s := *p
+				if cap(s) < est {
+					s = make([]fixedWALExtent, 0, est)
+				}
+				state.extentsPoolPtr = p
+				state.extents = s[:0]
+			}
+		}
+		if state.extentsPoolPtr == nil {
+			s := make([]fixedWALExtent, 0, est)
+			p := &s
+			state.extentsPoolPtr = p
+			state.extents = s
+		}
+		if v := fixedWALValidatedFrameSlicePool.Get(); v != nil {
+			if p, ok := v.(*[]fixedWALValidatedFrame); ok && p != nil {
+				s := *p
+				if cap(s) < est {
+					s = make([]fixedWALValidatedFrame, 0, est)
+				}
+				state.validatedFramesPoolPtr = p
+				state.validatedFrames = s[:0]
+			}
+		}
+		if state.validatedFramesPoolPtr == nil {
+			s := make([]fixedWALValidatedFrame, 0, est)
+			p := &s
+			state.validatedFramesPoolPtr = p
+			state.validatedFrames = s
+		}
+		return
+	}
+	state.extents = make([]fixedWALExtent, 0, est)
+	state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
+}
+
+func (state *fixedWAL) releaseReaderSlices() {
+	if state == nil {
+		return
+	}
+	if p := state.extentsPoolPtr; p != nil {
+		if cap(state.extents) <= fixedWALReaderSlicePoolMaxCap {
+			*p = state.extents[:0]
+			fixedWALExtentSlicePool.Put(p)
+		}
+		state.extentsPoolPtr = nil
+	}
+	if p := state.validatedFramesPoolPtr; p != nil {
+		if cap(state.validatedFrames) <= fixedWALReaderSlicePoolMaxCap {
+			*p = state.validatedFrames[:0]
+			fixedWALValidatedFrameSlicePool.Put(p)
+		}
+		state.validatedFramesPoolPtr = nil
+	}
+	state.extents = nil
+	state.validatedFrames = nil
 }
 
 func (state *fixedWAL) tryMapWritable(file *os.File) {
@@ -897,15 +974,17 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		copy(expected[:], fixedWALEndMagic[:])
 		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
-		if len(state.extents) == 0 && state.relaxedFrontier > fixedWALHeaderSize && end > pos {
-			est := int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
-			if est < 64 {
-				est = 64
-			} else if est > 8192 {
-				est = 8192
+		if len(state.extents) == 0 && state.extentsPoolPtr == nil {
+			est := 64
+			if state.relaxedFrontier > fixedWALHeaderSize && end > pos {
+				est = int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
+				if est < 64 {
+					est = 64
+				} else if est > 8192 {
+					est = 8192
+				}
 			}
-			state.extents = make([]fixedWALExtent, 0, est)
-			state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
+			state.acquireReaderSlices(est)
 		}
 		first, last, extentCRC, frames, frameErr := validateFixedWALFramesWithSummary(payload, start, state.validatedFrames)
 		if frameErr == nil && extentCRC == wantExtentCRC {
@@ -984,7 +1063,12 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 	return state, nil, nil
 }
 
-func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, error) {
+func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, retErr error) {
+	defer func() {
+		if retErr != nil {
+			state.releaseReaderSlices()
+		}
+	}()
 	capacity := state.capacity
 	var expected [fixedWALWitnessSize]byte
 	for pos := int64(fixedWALHeaderSize); pos < capacity; {
@@ -1041,15 +1125,17 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, erro
 		copy(expected[:], fixedWALEndMagic[:])
 		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
-		if len(state.extents) == 0 && state.relaxedFrontier > fixedWALHeaderSize && end > pos {
-			est := int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
-			if est < 64 {
-				est = 64
-			} else if est > 8192 {
-				est = 8192
+		if len(state.extents) == 0 && state.extentsPoolPtr == nil {
+			est := 64
+			if state.relaxedFrontier > fixedWALHeaderSize && end > pos {
+				est = int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
+				if est < 64 {
+					est = 64
+				} else if est > 8192 {
+					est = 8192
+				}
 			}
-			state.extents = make([]fixedWALExtent, 0, est)
-			state.validatedFrames = make([]fixedWALValidatedFrame, 0, est)
+			state.acquireReaderSlices(est)
 		}
 		first, last, extentCRC, frames, frameErr := validateFixedWALFramesWithSummary(payload, start, state.validatedFrames)
 		if frameErr == nil && extentCRC == wantExtentCRC {
