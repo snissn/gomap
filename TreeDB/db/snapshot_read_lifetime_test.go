@@ -123,3 +123,57 @@ func BenchmarkSnapshotBeginEndReadParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestSnapshotPoolGetPutAndFinalizedReadStripes(t *testing.T) {
+	pool := NewSnapshotPool()
+	s := pool.Get()
+	if s == nil {
+		t.Fatal("SnapshotPool.Get returned nil")
+	}
+	if got := s.generation.Load(); got != 1 {
+		t.Fatalf("generation = %d, want 1", got)
+	}
+	if !s.closed.Load() {
+		t.Fatal("new snapshot from pool should start closed")
+	}
+	if s.registryShardHint != snapshotShardHintUnset {
+		t.Fatalf("registryShardHint = %d, want %d", s.registryShardHint, snapshotShardHintUnset)
+	}
+	// Direct Put on an unfinalized snapshot must still mark all read stripes closed.
+	s.closed.Store(false)
+	s.resetReadStripes()
+	pool.Put(s)
+	if !s.closed.Load() {
+		t.Fatal("Put did not mark snapshot closed")
+	}
+	if got := s.readStateSummary(); got != snapshotReadClosedBit {
+		t.Fatalf("readStateSummary after direct Put = %#x, want %#x", got, snapshotReadClosedBit)
+	}
+
+	// Put after finalized close must also preserve closed state and stripes.
+	s2 := pool.Get()
+	s2.closed.Store(true)
+	s2.markReadStripesClosed()
+	s2.finalized.Store(true)
+	pool.Put(s2)
+	if !s2.closed.Load() {
+		t.Fatal("Put cleared closed flag on finalized snapshot")
+	}
+	if got := s2.readStateSummary(); got != snapshotReadClosedBit {
+		t.Fatalf("readStateSummary after finalized Put = %#x, want %#x", got, snapshotReadClosedBit)
+	}
+}
+
+func BenchmarkSnapshotPoolGetPutParallel(b *testing.B) {
+	pool := NewSnapshotPool()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			s := pool.Get()
+			s.closed.Store(true)
+			s.markReadStripesClosed()
+			s.finalized.Store(true)
+			pool.Put(s)
+		}
+	})
+}
