@@ -956,4 +956,25 @@ func TestQ28MultiPartAllEmptyStringCountDistinct(t *testing.T) {
 	if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 1 {
 		t.Fatalf("all-empty-string COUNT(DISTINCT)=%+v want 1", res.Rows)
 	}
+
+	// Oversized single distinct string must fail MaxMemoryBytes before cloning.
+	bigVal := bytes.Repeat([]byte("x"), 2048)
+	bigDoc, err := json.Marshal(map[string]any{"SearchPhrase": string(bigVal)})
+	if err != nil {
+		t.Fatalf("marshal bigDoc: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("big")}, [][]byte{bigDoc}); err != nil {
+		t.Fatalf("InsertBatch big: %v", err)
+	}
+	cpTight, err := Compile(col, mgr, q5Plan, QueryOptions{
+		NullSemantics:  NullSemanticsSQL,
+		Workers:        2,
+		MaxMemoryBytes: 512,
+	})
+	if err != nil {
+		t.Fatalf("compile tight: %v", err)
+	}
+	if _, err := cpTight.Execute(ctx); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("oversized string COUNT(DISTINCT) MaxMemoryBytes=512: got err=%v want ErrMemoryLimitExceeded", err)
+	}
 }

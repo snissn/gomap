@@ -1796,21 +1796,20 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			m = make(map[string]struct{})
 			shards[s] = m
 		}
-		var deltaBytes int64
 		for _, b := range buf {
 			// Go's compiler optimizes m[string(b)] lookups to zero allocations.
 			if _, exists := m[string(b)]; !exists {
+				entryBytes := strEntryOverhead + int64(len(b))
+				if distinctMem.Add(entryBytes) > maxMem && maxMem > 0 {
+					distinctMem.Add(-entryBytes)
+					shardMu[s].Unlock()
+					return ErrMemoryLimitExceeded
+				}
 				owned := string(b)
 				m[owned] = struct{}{}
-				deltaBytes += strEntryOverhead + int64(len(owned))
 			}
 		}
 		shardMu[s].Unlock()
-		if deltaBytes > 0 {
-			if distinctMem.Add(deltaBytes) > maxMem && maxMem > 0 {
-				return ErrMemoryLimitExceeded
-			}
-		}
 		return nil
 	}
 
@@ -1829,20 +1828,19 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			m = make(map[string]struct{})
 			shards[s] = m
 		}
-		var deltaBytes int64
 		for _, v := range buf {
 			if _, exists := m[v]; !exists {
+				entryBytes := strEntryOverhead + int64(len(v))
+				if distinctMem.Add(entryBytes) > maxMem && maxMem > 0 {
+					distinctMem.Add(-entryBytes)
+					shardMu[s].Unlock()
+					return ErrMemoryLimitExceeded
+				}
 				owned := strings.Clone(v)
 				m[owned] = struct{}{}
-				deltaBytes += strEntryOverhead + int64(len(owned))
 			}
 		}
 		shardMu[s].Unlock()
-		if deltaBytes > 0 {
-			if distinctMem.Add(deltaBytes) > maxMem && maxMem > 0 {
-				return ErrMemoryLimitExceeded
-			}
-		}
 		return nil
 	}
 
