@@ -34,7 +34,7 @@ func TestAppendOnlyApplyCopySortedBatchTrusted_AppendKeepsOrderedAndCopiesKeys(t
 	m.mu.RLock()
 	ordered := m.ordered
 	latestDirty := m.latestDirty
-	latestLen := len(m.latest) + len(m.latest64)
+	latestLen := m.latest.len() + len(m.latest64)
 	count := m.count
 	m.mu.RUnlock()
 	if !ordered {
@@ -74,7 +74,7 @@ func TestAppendOnlyApplyCopySelectedSortedBatchTrusted_AppendKeepsOrderedAndCopi
 	m.mu.RLock()
 	ordered := m.ordered
 	latestDirty := m.latestDirty
-	latestLen := len(m.latest) + len(m.latest64)
+	latestLen := m.latest.len() + len(m.latest64)
 	count := m.count
 	m.mu.RUnlock()
 	if !ordered {
@@ -295,7 +295,7 @@ func TestAppendOnlyApplyCopySortedBatchTrusted_OverlappingSortedRunUsesRunIndex(
 	ordered := m.ordered
 	latestDirty := m.latestDirty
 	runCount := len(m.sortedRuns)
-	latestLen := len(m.latest) + len(m.latest64)
+	latestLen := m.latest.len() + len(m.latest64)
 	m.mu.RUnlock()
 	if ordered {
 		t.Fatalf("ordered=true after sorted run overlapped existing max key")
@@ -322,7 +322,7 @@ func TestAppendOnlyKey64MonotonicOrderingMatchesLexicographic(t *testing.T) {
 
 	m.mu.RLock()
 	ordered := m.ordered
-	latestLen := len(m.latest) + len(m.latest64)
+	latestLen := m.latest.len() + len(m.latest64)
 	m.mu.RUnlock()
 	if !ordered {
 		t.Fatalf("ordered=false for lexicographically increasing 8-byte keys")
@@ -339,7 +339,7 @@ func TestAppendOnlyKey64MonotonicOrderingMatchesLexicographic(t *testing.T) {
 	ordered = m.ordered
 	latestDirty := m.latestDirty
 	runCount := len(m.sortedRuns)
-	latestLen = len(m.latest) + len(m.latest64)
+	latestLen = m.latest.len() + len(m.latest64)
 	m.mu.RUnlock()
 	if ordered {
 		t.Fatalf("ordered=true after lower 8-byte key append")
