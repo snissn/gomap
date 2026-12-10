@@ -64,12 +64,20 @@ require (
 	github.com/cockroachdb/logtags v0.0.0-20230118201751-21c54148d20b // indirect
 	github.com/cockroachdb/redact v1.1.5 // indirect
 	github.com/cockroachdb/tokenbucket v0.0.0-20230807174530-cc333fc44b06 // indirect
+	github.com/cristalhq/base64 v0.1.2 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/dgraph-io/ristretto/v2 v2.2.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/edsrzf/mmap-go v1.2.0 // indirect
 	github.com/fatih/color v1.13.0 // indirect
 	github.com/getsentry/sentry-go v0.27.0 // indirect
+	github.com/glycerine/blake3 v1.5.3 // indirect
+	github.com/glycerine/fwd v1.1.4-beta.jea // indirect
+	github.com/glycerine/greenpack v0.542.0 // indirect
+	github.com/glycerine/idem v0.20.7 // indirect
+	github.com/glycerine/one_tree_rwmut v1.0.0 // indirect
+	github.com/glycerine/vfs v0.4.2 // indirect
+	github.com/glycerine/yogadb v0.22.2 // indirect
 	github.com/go-errors/errors v1.5.1 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

@@ -48,6 +48,9 @@ func init() {
 		// Pogreb
 		setBoolIfUnset("pogreb-nosync", true, isSet, pogrebNoSync)
 
+		// YogaDB
+		setBoolIfUnset("yogadb-nosync", true, isSet, yogaDBNoSync)
+
 		// BuntDB (sync policy 0 = Never)
 		setIntIfUnset("buntdb-sync", 0, isSet, buntdbSyncPolicy)
 	}
@@ -71,6 +74,7 @@ func init() {
 		setBoolIfUnset("lmdb-nometasync", true, isSet, lmdbNoMetaSync)
 		setBoolIfUnset("pebble-nosync", true, isSet, pebbleNoSync)
 		setBoolIfUnset("pogreb-nosync", true, isSet, pogrebNoSync)
+		setBoolIfUnset("yogadb-nosync", true, isSet, yogaDBNoSync)
 		setIntIfUnset("buntdb-sync", 0, isSet, buntdbSyncPolicy)
 	}
 
@@ -117,6 +121,9 @@ func init() {
 
 				// Pogreb
 				setBoolIfUnset("pogreb-nosync", false, isSet, pogrebNoSync)
+
+				// YogaDB
+				setBoolIfUnset("yogadb-nosync", false, isSet, yogaDBNoSync)
 
 				// BuntDB (sync policy 2 = Always)
 				setIntIfUnset("buntdb-sync", 2, isSet, buntdbSyncPolicy)
