@@ -1043,3 +1043,77 @@ func TestFixedWALAsyncRelaxedRotationMsync_StableTokenWaitsAndRecovers(t *testin
 		t.Fatalf("rotErr.Closed.SyncThrough error=%v, want %v", err, wantErr)
 	}
 }
+
+// TestLoadFixedWALReader_PooledSlicesLowAllocs verifies that repeated
+// NewReaderFromFileWithOptions + ReadValidatedCommandFrameLSN + Close cycles
+// recycle fixedWAL extent and validated-frame slices via Reader.Close instead
+// of reallocating large slices on every cleanup scan.
+func TestLoadFixedWALReader_PooledSlicesLowAllocs(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() {
+		t.Skip("fixed WAL mmap unsupported on this platform")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, CommandSegmentName(0, 1))
+	w, err := NewFixedWriterWithCapacity(path, 512<<10)
+	if err != nil {
+		t.Fatalf("NewFixedWriterWithCapacity: %v", err)
+	}
+	const count = 400
+	env := fixedWALLifecycleFrame(t, 128)
+	env.DurabilityClass = CommandDurabilityRelaxed
+	for lsn := uint64(1); lsn <= count; lsn++ {
+		env.LSN = lsn
+		if err := w.AppendCommandV2(env); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommandV2(%d): %v", lsn, err)
+		}
+		if err := w.Flush(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Flush(%d): %v", lsn, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+
+	// Warm the reader slice pools.
+	scanOnce := func() {
+		r, err := NewReaderFromFileWithOptions(f, Options{LaneID: 0, SegmentID: 1})
+		if err != nil {
+			t.Fatalf("NewReaderFromFileWithOptions: %v", err)
+		}
+		seen := 0
+		for {
+			_, err := r.ReadValidatedCommandFrameLSN()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = r.Close()
+				t.Fatalf("ReadValidatedCommandFrameLSN: %v", err)
+			}
+			seen++
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close reader: %v", err)
+		}
+		if seen != count {
+			t.Fatalf("seen=%d frames, want %d", seen, count)
+		}
+	}
+	scanOnce()
+
+	allocs := testing.AllocsPerRun(20, scanOnce)
+	t.Logf("NewReaderFromFileWithOptions+Close(400 extents) allocs/op=%.1f", allocs)
+	// With pooled extents/validatedFrames slices recycled on Close, repeated
+	// cleanup scans avoid slice allocations and stay <= 12 allocs/op.
+	if allocs > 12 {
+		t.Fatalf("reader scan allocs/op=%.1f exceeds pooled budget 12", allocs)
+	}
+}

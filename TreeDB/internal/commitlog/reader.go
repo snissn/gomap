@@ -421,6 +421,11 @@ func (r *Reader) Close() error {
 	}
 	r.scanRaw = nil
 	r.scanDecoded = nil
+	if r.fixed != nil {
+		r.fixed.releaseReaderSlices()
+		r.fixed = nil
+	}
+	r.input = nil
 	if !r.ownsFile {
 		return nil
 	}
