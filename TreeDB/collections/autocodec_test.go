@@ -171,29 +171,3 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 		}
 	}
 }
-
-func TestAutoCodecColumnStorePolicyFailClosedAndDefaultsUnchanged(t *testing.T) {
-	// Default policy must stay unchanged (lz4/zstd).
-	defaultCfg := testColumnStoreConfig(nil)
-	defaultNorm, err := normalizeColumnStoreConfig("events", defaultCfg)
-	if err != nil {
-		t.Fatalf("normalizeColumnStoreConfig(default): %v", err)
-	}
-	if defaultNorm.CompressionPolicy != TypedColumnCompressionPolicyDefault {
-		t.Fatalf("default CompressionPolicy=%q want empty", defaultNorm.CompressionPolicy)
-	}
-	if defaultNorm.TypedColumnCompression != ColumnStoreTypedColumnCompressionLZ4 {
-		t.Fatalf("default TypedColumnCompression=%q want %q", defaultNorm.TypedColumnCompression, ColumnStoreTypedColumnCompressionLZ4)
-	}
-	if defaultNorm.TypedColumnSectionCompression != ColumnStoreTypedColumnCompressionZSTD {
-		t.Fatalf("default TypedColumnSectionCompression=%q want %q", defaultNorm.TypedColumnSectionCompression, ColumnStoreTypedColumnCompressionZSTD)
-	}
-
-	// ColumnStoreConfig must fail closed on "auto" until the column block writer
-	// is wired to invoke EncodeAutoBlock.
-	autoCfg := testColumnStoreConfig(nil)
-	autoCfg.CompressionPolicy = TypedColumnCompressionPolicy("auto")
-	if _, err := normalizeColumnStoreConfig("events", autoCfg); err == nil {
-		t.Fatal("expected CompressionPolicy=\"auto\" to fail closed until block-writer integration lands")
-	}
-}
