@@ -33,6 +33,12 @@ func TestMemReport_CompactorDispatch(t *testing.T) {
 		{name: "pebble", factory: NewPebble},
 		{name: "leveldb", factory: NewLevelDB},
 	}
+	if yogaFactory, err := GetDBFactory("yogadb"); err == nil {
+		engines = append(engines, struct {
+			name    string
+			factory func(string) (kvstore.DB, error)
+		}{name: "yogadb", factory: yogaFactory})
+	}
 
 	for _, tc := range engines {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,20 +168,35 @@ func TestMemReport_EstimateTestOpCountParallelReads(t *testing.T) {
 	}
 }
 
-func TestMemReport_ValidateIsolateDBProcessesConfig(t *testing.T) {
-	if err := validateIsolateDBProcessesConfig(BenchConfig{IsolateDBProcesses: true}, ""); err != nil {
-		t.Fatalf("expected isolated mode without global profiles to be valid, got: %v", err)
+func TestMemReport_EstimateTestOpCountForkChoiceCap(t *testing.T) {
+	cappedCfg := BenchConfig{Keys: 50_000, BatchSize: 1}
+	uncappedCfg := BenchConfig{Keys: 50_000, BatchSize: 100}
+	for _, testName := range []string{"update_fork_choice", "dataset_update_fork_choice"} {
+		if got := estimateTestOpCount(testName, cappedCfg, 10_000, time.Second, nil, "TreeDB"); got != 20_000 {
+			t.Fatalf("estimateTestOpCount(%s, batchsize=1) = %d, want 20000", testName, got)
+		}
+		if got := estimateTestOpCount(testName, uncappedCfg, 10_000, time.Second, nil, "TreeDB"); got != 50_000 {
+			t.Fatalf("estimateTestOpCount(%s, batchsize=100) = %d, want 50000", testName, got)
+		}
 	}
-	if err := validateIsolateDBProcessesConfig(BenchConfig{IsolateDBProcesses: false, BlockProfile: "block.pprof"}, "/tmp/prof"); err != nil {
-		t.Fatalf("expected non-isolated mode with profiles to be valid, got: %v", err)
+}
+
+func TestMemReport_ValidateIsolateDBProcessesConfig(t *testing.T) {
+	if err := validateIsolateDBProcessesConfig(BenchConfig{IsolateDBProcesses: true}, "", ""); err != nil {
+		t.Fatalf("expected isolated mode without suite/global profiles to be valid, got: %v", err)
+	}
+	if err := validateIsolateDBProcessesConfig(BenchConfig{IsolateDBProcesses: false, BlockProfile: "block.pprof"}, "/tmp/prof", "churn"); err != nil {
+		t.Fatalf("expected non-isolated mode with suite/profiles to be valid, got: %v", err)
 	}
 
 	cases := []struct {
 		name       string
 		cfg        BenchConfig
 		profileDir string
+		suite      string
 		wantSubstr string
 	}{
+		{name: "suite", cfg: BenchConfig{IsolateDBProcesses: true}, suite: "churn", wantSubstr: "-suite"},
 		{name: "profile_dir", cfg: BenchConfig{IsolateDBProcesses: true}, profileDir: "/tmp/prof", wantSubstr: "-profile-dir"},
 		{name: "blockprofile", cfg: BenchConfig{IsolateDBProcesses: true, BlockProfile: "block.pprof"}, wantSubstr: "-blockprofile"},
 		{name: "mutexprofile", cfg: BenchConfig{IsolateDBProcesses: true, MutexProfile: "mutex.pprof"}, wantSubstr: "-mutexprofile"},
@@ -183,7 +204,7 @@ func TestMemReport_ValidateIsolateDBProcessesConfig(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateIsolateDBProcessesConfig(tc.cfg, tc.profileDir)
+			err := validateIsolateDBProcessesConfig(tc.cfg, tc.profileDir, tc.suite)
 			if err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}

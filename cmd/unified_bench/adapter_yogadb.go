@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 
 	"github.com/glycerine/yogadb"
@@ -19,6 +20,7 @@ var (
 	_ kvstore.Batcher                 = (*YogaDBWrapper)(nil)
 	_ kvstore.RangeScanner            = (*YogaDBWrapper)(nil)
 	_ kvstore.Syncer                  = (*YogaDBWrapper)(nil)
+	_ kvstore.Compactor               = (*YogaDBWrapper)(nil)
 	_ kvstore.RangeDeleteModeReporter = (*YogaDBWrapper)(nil)
 	_ kvstore.Batch                   = (*YogaDBBatch)(nil)
 	_ kvstore.BatchRangeDeleter       = (*YogaDBBatch)(nil)
@@ -115,6 +117,28 @@ func (w *YogaDBWrapper) Checkpoint() error {
 		return nil
 	}
 	return w.db.Sync()
+}
+
+func (w *YogaDBWrapper) CompactStorage(ctx context.Context) error {
+	if w == nil || w.db == nil {
+		return kvstore.ErrUnsupported
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	w.db.AllowReads()
+	if _, err := w.db.VacuumVLOG(); err != nil {
+		return err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	_, err := w.db.VacuumKV()
+	return err
 }
 
 func (w *YogaDBWrapper) RangeDeleteMode() string {

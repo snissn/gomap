@@ -666,7 +666,7 @@ func main() {
 		BlockProfile:       *blockProfile,
 		MutexProfile:       *mutexProfile,
 		TraceProfile:       *traceProfile,
-	}, *profileDir); err != nil {
+	}, *profileDir, *suiteArg); err != nil {
 		log.Fatal(err)
 	}
 	if err := applyProfileArtifactDir(*profileDir, isSet); err != nil {

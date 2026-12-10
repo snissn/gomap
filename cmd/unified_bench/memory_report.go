@@ -114,6 +114,15 @@ func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, el
 		return est
 	case "random_read_parallel", "random_read_parallel_acquire_snapshot":
 		return cfg.Keys * resolveReadWorkers(cfg.ReadWorkers)
+	case "update_fork_choice", "dataset_update_fork_choice":
+		total := cfg.Keys
+		if cfg.BatchSize <= 1 {
+			const maxSyncOps = 20_000
+			if total > maxSyncOps {
+				total = maxSyncOps
+			}
+		}
+		return total
 	default:
 		return cfg.Keys
 	}
@@ -630,11 +639,14 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 	return merged
 }
 
-func validateIsolateDBProcessesConfig(cfg BenchConfig, profileDirPath string) error {
+func validateIsolateDBProcessesConfig(cfg BenchConfig, profileDirPath, suite string) error {
 	if !cfg.IsolateDBProcesses {
 		return nil
 	}
 	var conflicts []string
+	if strings.TrimSpace(suite) != "" {
+		conflicts = append(conflicts, "-suite")
+	}
 	if strings.TrimSpace(profileDirPath) != "" {
 		conflicts = append(conflicts, "-profile-dir")
 	}
@@ -648,7 +660,7 @@ func validateIsolateDBProcessesConfig(cfg BenchConfig, profileDirPath string) er
 		conflicts = append(conflicts, "-trace")
 	}
 	if len(conflicts) > 0 {
-		return fmt.Errorf("-isolate-db-processes cannot be combined with %s: global process-level profile/trace artifacts require single-process mode or separate per-DB runs", strings.Join(conflicts, ", "))
+		return fmt.Errorf("-isolate-db-processes cannot be combined with %s: suites and global process-level profile/trace artifacts require single-process mode or separate per-DB runs", strings.Join(conflicts, ", "))
 	}
 	return nil
 }
@@ -706,7 +718,7 @@ func buildIsolatedChildArgs(parentArgs []string, singleDB string, resultJSONPath
 }
 
 func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, error) {
-	if err := validateIsolateDBProcessesConfig(cfg, ""); err != nil {
+	if err := validateIsolateDBProcessesConfig(cfg, "", ""); err != nil {
 		return BenchRun{}, err
 	}
 	dbNames := resolveDBs(cfg.DBsArg, cfg.DBsExcludeArg)
