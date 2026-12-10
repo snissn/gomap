@@ -278,5 +278,8 @@ func (db *DB) CompactStorage(ctx context.Context, opts backenddb.CompactStorageO
 		stats, compactErr = compactor.CompactStorageForPrivateCOW(db.cow.txnOwner, ctx, opts)
 		return compactErr
 	})
+	if err == nil {
+		db.ReleaseQuiescentArenas()
+	}
 	return stats, err
 }

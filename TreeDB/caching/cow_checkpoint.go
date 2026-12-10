@@ -575,6 +575,9 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 		return err
 	}
 	db.persistValueLogRIDWatermark()
+	if !automatic && !pressureOnly {
+		db.ReleaseQuiescentArenas()
+	}
 	return nil
 }
 

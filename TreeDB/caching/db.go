@@ -426,6 +426,13 @@ const (
 	postCheckpointAppendOnlyMemLeaseKeep          = 8
 	appendOnlyEntryPoolHighPressureDropBytes      = uint64(32 << 20)
 	appendOnlyValueArenaPoolHighPressureDropBytes = uint64(32 << 20)
+	// Explicit Checkpoint() / CompactStorage() quiescent arena targets.
+	// These keep modest warm pools for post-trim write bursts while shedding
+	// multi-hundred-MiB spike arenas that otherwise survive runtime.GC().
+	quiescentCheckpointBatchArenaTargetBytes          = int64(2 << 20)
+	quiescentCheckpointEntrySliceTargetBytes          = int64(1 << 20)
+	quiescentCheckpointDirectArenaShardTargetBytes    = int64(128 << 10)
+	quiescentCheckpointAppendOnlyEntryPoolTargetBytes = uint64(2 << 20)
 )
 
 func computeBatchArenaPoolBudgetBytes() int64 {
@@ -762,6 +769,45 @@ func trimEntrySliceLeasesToKeep(keepPerBucket int) int64 {
 			} else {
 				entrySliceLeases[i] = leases[drop:]
 			}
+		}
+	}
+	entrySliceLeaseMu.Unlock()
+	if droppedBytes > 0 {
+		releaseEntrySlicePoolBytes(droppedBytes)
+	}
+	return droppedBytes
+}
+
+func trimEntrySliceLeasesToTargetBytes(target int64) int64 {
+	if target < 0 {
+		target = 0
+	}
+	var droppedBytes int64
+	entrySliceLeaseMu.Lock()
+	var totalBytes int64
+	for i := range entrySliceLeases {
+		for _, entries := range entrySliceLeases[i] {
+			if entries != nil {
+				totalBytes += int64(cap(entries)) * entrySliceEntrySizeBytes
+			}
+		}
+	}
+	for i := len(entrySliceLeases) - 1; i >= 0 && totalBytes > target; i-- {
+		leases := entrySliceLeases[i]
+		for len(leases) > 0 && totalBytes > target {
+			last := len(leases) - 1
+			if entries := leases[last]; entries != nil {
+				size := int64(cap(entries)) * entrySliceEntrySizeBytes
+				droppedBytes += size
+				totalBytes -= size
+			}
+			leases[last] = nil
+			leases = leases[:last]
+		}
+		if len(leases) == 0 {
+			entrySliceLeases[i] = nil
+		} else {
+			entrySliceLeases[i] = leases
 		}
 	}
 	entrySliceLeaseMu.Unlock()
@@ -12551,6 +12597,76 @@ func (db *DB) trimRetainedArenasAfterFlush(checkpoint bool) {
 	db.trimEmptyAppendOnlyMutableShards(idleMutableRetainCapacity)
 	db.trimSparseAppendOnlyMutableShards(idleMutableRetainCapacity)
 	db.trimAppendOnlyMemLeases(appendOnlyLeaseKeep, db.checkpointRotateCapacity())
+}
+
+func (db *DB) trimRetainedAppendOnlyMemLeaseBackings() {
+	if db == nil {
+		return
+	}
+	db.appendOnlyMemLeaseMu.Lock()
+	for _, mt := range db.appendOnlyMemLeases {
+		if mt != nil {
+			mt.ResetDropEntries()
+		}
+	}
+	db.appendOnlyMemLeaseMu.Unlock()
+}
+
+func (db *DB) trimMutableShardAppendOnlyDirectArenasToLimit(maxBytes int64) {
+	if db == nil || len(db.mutableShards) == 0 {
+		return
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	maxChunks := 0
+	if maxBytes > 0 && db.currentMemtableMode() == memtable.ModeAppendOnly {
+		maxChunks = int(maxBytes) / appendOnlyDirectValueArenaDefaultChunk
+		if maxChunks < 1 {
+			maxChunks = 1
+		}
+	} else {
+		maxBytes = 0
+	}
+	for i := range db.mutableShards {
+		shard := &db.mutableShards[i]
+		shard.mu.Lock()
+		shard.appendOnlyDirectValueArena.trimRetained(maxChunks, maxBytes, appendOnlyDirectValueArenaPoolMaxCap)
+		shard.mu.Unlock()
+	}
+}
+
+// ReleaseQuiescentArenas trims oversized per-shard memtable backing slices and
+// strong global flush/batch/zipper scratch arenas at explicit quiescent
+// maintenance boundaries (Checkpoint and CompactStorage). Small warm pools are
+// preserved so subsequent write bursts avoid cold-start thrash while spike
+// arenas are released back to the Go runtime.
+func (db *DB) ReleaseQuiescentArenas() {
+	if db == nil {
+		return
+	}
+	db.trimRetainedArenasAfterFlush(true)
+	db.trimRetainedAppendOnlyMemLeaseBackings()
+	db.trimMutableShardAppendOnlyDirectArenasToLimit(quiescentCheckpointDirectArenaShardTargetBytes)
+
+	batchTarget := quiescentCheckpointBatchArenaTargetBytes
+	if budget := currentBatchArenaRetentionBudgetBytes(); budget >= 0 && budget < batchTarget {
+		batchTarget = budget
+	}
+	drainBatchArenaPoolToTargetBytes(batchTarget)
+
+	entryTarget := quiescentCheckpointEntrySliceTargetBytes
+	if budget := currentEntrySlicePoolBudgetBytes(); budget >= 0 && budget < entryTarget {
+		entryTarget = budget
+	}
+	entryDropped := trimEntrySliceLeasesToTargetBytes(entryTarget)
+	entryDropped += drainEntrySlicePoolsToTargetBytes(entryTarget)
+	if entryDropped > 0 {
+		entrySlicePoolTrimDropBytesTotal.Add(uint64(entryDropped))
+	}
+
+	memtable.ReleaseQuiescentAppendOnlyEntryPools(quiescentCheckpointAppendOnlyEntryPoolTargetBytes)
+	zipper.ReleaseQuiescentSpanNativeLeafLogPayloadArenas(0)
 }
 
 func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mode) (memtable.Table, error) {
@@ -27335,7 +27451,11 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 		}
 		db.checkValueLogRetention()
 		db.scheduleRetainedValueLogPrune()
-		db.trimRetainedArenasAfterFlush(true)
+		if automatic {
+			db.trimRetainedArenasAfterFlush(true)
+		} else {
+			db.ReleaseQuiescentArenas()
+		}
 		return nil
 	} else if db.disableJournal && !hasQueue && !hasDirtyVLog {
 		// Checkpoint-kick retries may need to rotate current value-log segments
@@ -27382,7 +27502,11 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 			}
 			db.checkValueLogRetention()
 			db.scheduleRetainedValueLogPrune()
-			db.trimRetainedArenasAfterFlush(true)
+			if automatic {
+				db.trimRetainedArenasAfterFlush(true)
+			} else {
+				db.ReleaseQuiescentArenas()
+			}
 			return nil
 		}
 	}
@@ -27676,7 +27800,11 @@ func (db *DB) checkpointContext(ctx context.Context, automatic bool) error {
 	db.checkValueLogRetention()
 	db.maybeKickVlogGenerationMaintenanceAfterCheckpoint(automatic)
 	db.scheduleRetainedValueLogPrune()
-	db.trimRetainedArenasAfterFlush(true)
+	if automatic {
+		db.trimRetainedArenasAfterFlush(true)
+	} else {
+		db.ReleaseQuiescentArenas()
+	}
 	db.persistValueLogRIDWatermark()
 	recordCheckpointStageSince(&db.checkpointStagePostMaintenance, postMaintenanceStart)
 
