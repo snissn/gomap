@@ -361,6 +361,41 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - `-range-span` number of keys per range (default 100)
 - `-leveldb-block-compression` LevelDB: block compression mode (`default|on|off|both`)
 - `-leveldb-block-size` LevelDB: table block size in bytes (default 4096)
+- `-yogadb-nosync` YogaDB: disable MEMWAL/VLOG fsync on ordinary writes (`OmitMemWalFsync`; `-profile durable` defaults this to `false`, while `fast`, `wal_on_fast`, and `bench_unsafe` default it to `true`)
+- `-yogadb-cache-mb` YogaDB: interval cache size in MiB (default `1024`; `<=0` uses YogaDB's default `32 MiB`)
+- `-yogadb-defer-allow-reads` YogaDB: defer `db.AllowReads()` until the first read/single-key operation instead of calling it immediately on open
+
+### YogaDB Adapter, Process Isolation, and Post-Run Compaction
+
+- **`yogadb` adapter (`-dbs ...,yogadb`):** Registered as an opt-in adapter on
+  non-Windows builds (`//go:build !windows`). Select it explicitly via `-dbs`,
+  for example `-dbs treedb,pebble,yogadb`. It supports batches, range scans,
+  native `DeleteRange`, `Checkpoint` (`Sync`), and `CompactStorage`
+  (`VacuumVLOG` + `VacuumKV`).
+- **`-isolate-db-processes`:** Runs each selected DB in an isolated child
+  process and merges the per-DB JSON payloads back into one combined summary
+  report. Use this for uncontaminated `PeakRSS`, `LiveRSS`, `HeapAlloc`,
+  `HeapInuse`, GC, and per-test `B/op` & `allocs/op` comparisons across engines.
+  - Unsupported flag combinations (rejected before running): `-suite`,
+    `-profile-dir`, `-blockprofile`, `-mutexprofile`, and `-trace` (suites and
+    global process-level profile/trace artifacts require single-process mode or
+    separate per-DB invocations).
+- **`-compact-after-run`:** Invokes `kvstore.Compactor` (`CompactStorage`) on
+  every capable DB after the benchmark tests complete (including TreeDB, Pebble,
+  LevelDB, and YogaDB) and prints a **Compaction & Disk Summary** table with
+  `DB`, `Supported`, `Pre-Compact`, `Post-Compact`, `Saved`, and `Compact (ms)`.
+- **Memory & Allocation Summary Tables:** Every run reports:
+  - **Memory Usage Summary:** post-GC end-of-run `HeapAlloc`, `HeapInuse`,
+    `LiveRSS`, `PeakRSS`, and `Mode` (`isolated` when running a single DB or
+    with `-isolate-db-processes`, `shared` otherwise).
+  - **Per-Test Allocations (B/op, allocs/op):** per-test, per-DB Go heap
+    allocation deltas captured via `runtime.ReadMemStats`.
+
+Example isolated multi-engine comparison with post-run compaction:
+
+```sh
+./bin/unified-bench -dbs treedb,pebble,yogadb -profile wal_on_fast -keys 100000 -valsize 256 -isolate-db-processes -compact-after-run # benchmark preset (TreeDB uses command_wal_relaxed)
+```
 
 ### Badger, LevelDB, and Pebble write durability
 
@@ -479,6 +514,8 @@ explicitly deferred.
 - `-vacuum-between-tests` vacuum supported DBs between tests (implies `-checkpoint-between-tests`; TreeDB uses `VacuumIndexOnline`)
 - `-treedb-vlog-rewrite-after-run` run the full TreeDB `CompactStorage` path after the run and report before/after disk usage + the data directory path; the flag name is kept for compatibility
 - `-treedb-vacuum-after-vlog-rewrite-run` run offline TreeDB index vacuum after `-treedb-vlog-rewrite-after-run` before final reporting (disable explicitly with `-treedb-vacuum-after-vlog-rewrite-run=false`)
+- `-compact-after-run` invoke `kvstore.Compactor` (`CompactStorage`) on all capable DBs after the benchmark run and emit the `Compaction & Disk Summary` table
+- `-isolate-db-processes` run each selected DB in an isolated child process and merge results into one combined summary (uncontaminated `PeakRSS`/`LiveRSS`/`HeapAlloc`/`HeapInuse` and per-test `B/op`, `allocs/op`; cannot be combined with `-suite`, `-profile-dir`, `-blockprofile`, `-mutexprofile`, or `-trace`)
 - `-checkpoint-every-ops` force a best-effort durability checkpoint every N ops during write-heavy tests (DBs that support `Checkpoint()`)
 - `-checkpoint-every-bytes` force a best-effort durability checkpoint every N approx bytes during write-heavy tests (DBs that support `Checkpoint()`)
 - `-suite` named suite:

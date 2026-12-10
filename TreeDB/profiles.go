@@ -65,11 +65,23 @@ const commandWALProfileSegmentBytes int64 = 256 << 20
 
 const (
 	// The four canonical profile strings are the only accepted parser tokens.
+	//
+	// ProfileCommandWALDurable enables command WAL with durable ordinary ACKs,
+	// verified read integrity, ZSTD block compression, and AllowOuterLeafZSTD=true
+	// so both value_vlog and live leaf_vlog flushes use ZSTD.
 	ProfileCommandWALDurable = db.ProfileCommandWALDurable
+	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
+	// (explicit *Sync calls remain durable), verified read integrity, and ZSTD
+	// block compression with AllowOuterLeafZSTD=false so live leaf_vlog flushes
+	// use fast LZ4 while CompactStorage repacks outer leaves with ZSTD.
 	ProfileCommandWALRelaxed = db.ProfileCommandWALRelaxed
-	// ProfileNoWALFast supports authoritative data. Ordinary ACKs are volatile
-	// until a seal; explicit Sync, Checkpoint, and clean Close remain durable.
-	ProfileNoWALFast   = db.ProfileNoWALFast
+	// ProfileNoWALFast supports authoritative data without command WAL and uses
+	// LZ4 block compression with verified read integrity. Ordinary ACKs are
+	// volatile until a seal; explicit Sync, Checkpoint, and clean Close remain
+	// durable.
+	ProfileNoWALFast = db.ProfileNoWALFast
+	// ProfileBenchUnsafe is the benchmark/test-only ceiling with no durability
+	// promise; select it only via OptionsForBenchmark or ApplyBenchmarkProfile.
 	ProfileBenchUnsafe = db.ProfileBenchUnsafe
 
 	// Deprecated Go aliases. They retain distinct source tokens so resolution can
@@ -292,7 +304,18 @@ func applyResolvedDurabilityContract(opts *Options, resolved Profile) {
 	}
 }
 
-// OptionsFor returns a copy of Options pre-filled for the given Profile.
+// OptionsFor returns a copy of Options pre-filled for the given Profile using
+// server-scale sizing defaults (such as 64 MiB FlushThreshold, 256 MiB
+// command-WAL segment targets, IndexOuterLeavesInValueLog=true, and
+// LeafPrefixCompression=true).
+//
+// For embedded, CLI, or small-DB (<100k keys) workloads, prefer
+// OptionsForEmbedded. Callers can also override layout and codec knobs after
+// construction (for example, setting IndexOuterLeavesInValueLog=false for
+// inline mmap'd leaf pages or ValueLog.AllowOuterLeafZSTD=true to enable ZSTD
+// on live outer-leaf flushes under ProfileCommandWALRelaxed) and call
+// DB.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})
+// after Checkpoint for settled disk-footprint measurements.
 //
 // The returned Options still follow TreeDB's normal defaulting rules for fields
 // left as zero values unless the selected profile intentionally owns that knob
@@ -342,12 +365,19 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 }
 
 // OptionsForEmbedded returns Options pre-filled for the given production
-// Profile with low-footprint sizing suitable for embedded, CLI, and small-DB
-// workloads (<100k keys or memory-constrained hosts).
+// Profile (via OptionsFor) with low-footprint sizing (via ApplyEmbeddedSizing)
+// suitable for embedded, CLI, and small-DB workloads (<100k keys or
+// memory-constrained hosts).
 //
-// All sizing fields set by OptionsForEmbedded remain caller-overridable after
-// construction. Like OptionsFor and OptionsForSemantic, OptionsForEmbedded
-// rejects bench_unsafe and panics for unknown profiles.
+// All sizing, layout, and codec fields set by OptionsForEmbedded remain
+// caller-overridable after construction (for example,
+// IndexOuterLeavesInValueLog=false for inline mmap'd leaf pages, or
+// ValueLog.AllowOuterLeafZSTD=true for live ZSTD outer-leaf flushes). For
+// post-load disk footprint measurement, call DB.Checkpoint followed by
+// DB.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull}).
+//
+// Like OptionsFor and OptionsForSemantic, OptionsForEmbedded rejects
+// bench_unsafe and panics for unknown profiles.
 func OptionsForEmbedded(profile Profile, dir string) Options {
 	opts := OptionsFor(profile, dir)
 	ApplyEmbeddedSizing(&opts)
