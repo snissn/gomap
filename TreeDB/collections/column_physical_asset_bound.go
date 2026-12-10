@@ -23,7 +23,8 @@ func columnPhysicalAssetEncodedUpperBound(input columnPhysicalAssetEncodeInput) 
 		n += v
 		return true
 	}
-	// Magic/version, six uint64 header fields, and possible V7/V8 ID header.
+	// Magic/version, six uint64 header fields, and possible V7/V8/V10 ID header
+	// (V10 is emitted only when strictly smaller than V7).
 	if !add(4 + 2 + 6*8 + 8 + int64(len(columnPhysicalAssetRowEncodingDenseIDRange)) + 8) {
 		return 0, errColumnPhysicalAssetBound
 	}

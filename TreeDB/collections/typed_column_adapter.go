@@ -11591,12 +11591,13 @@ type typedColumnPointDictCacheKey struct {
 }
 
 type remotePointRowHeaderEntry struct {
-	version      uint16
-	header       columnPhysicalAssetScanHeader
-	rowEncoding  string
-	fixedIDStart int
-	fixedIDWidth int
-	denseIDBase  uint64
+	version       uint16
+	header        columnPhysicalAssetScanHeader
+	rowEncoding   string
+	fixedIDStart  int
+	fixedIDWidth  int
+	denseIDBase   uint64
+	fixedIDBlocks columnPhysicalAssetFixedIDBlocksMeta
 }
 
 type typedColumnPointBlockLayout struct {

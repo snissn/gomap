@@ -22,19 +22,21 @@ import (
 )
 
 const (
-	columnPhysicalAssetMagic     = uint32(0x54435041) // TCPA
-	columnPhysicalAssetVersionV4 = uint16(4)
-	columnPhysicalAssetVersionV5 = uint16(5)
-	columnPhysicalAssetVersionV6 = uint16(6)
-	columnPhysicalAssetVersionV7 = uint16(7)
-	columnPhysicalAssetVersionV8 = uint16(8)
-	columnPhysicalAssetVersionV9 = uint16(9) // metadata rows with preserved full-row coordinates
-	columnPhysicalAssetVersion   = columnPhysicalAssetVersionV4
+	columnPhysicalAssetMagic      = uint32(0x54435041) // TCPA
+	columnPhysicalAssetVersionV4  = uint16(4)
+	columnPhysicalAssetVersionV5  = uint16(5)
+	columnPhysicalAssetVersionV6  = uint16(6)
+	columnPhysicalAssetVersionV7  = uint16(7)
+	columnPhysicalAssetVersionV8  = uint16(8)
+	columnPhysicalAssetVersionV9  = uint16(9)  // metadata rows with preserved full-row coordinates
+	columnPhysicalAssetVersionV10 = uint16(10) // block-compressed fixed-width row ids (ZSTD)
+	columnPhysicalAssetVersion    = columnPhysicalAssetVersionV4
 )
 
 const (
-	columnPhysicalAssetRowEncodingFixedID      = "fixed_id"
-	columnPhysicalAssetRowEncodingDenseIDRange = "dense_id_range"
+	columnPhysicalAssetRowEncodingFixedID           = "fixed_id"
+	columnPhysicalAssetRowEncodingDenseIDRange      = "dense_id_range"
+	columnPhysicalAssetRowEncodingFixedIDBlocksZSTD = "fixed_id_blocks_zstd"
 )
 
 var ErrColumnDeclaredValueUnsupported = errors.New("collections: unsupported column declared value")
@@ -1633,13 +1635,27 @@ func encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input columnPhysicalA
 	if err != nil {
 		return nil, 0, columnPhysicalAssetSummary{}, err
 	}
+	var (
+		useFixedIDBlocksZSTD bool
+		fixedIDBlockRows     int
+		fixedIDBlockEndOffs  []uint64
+		fixedIDBlockPayload  []byte
+	)
 	if metadataOnly {
 		version = columnPhysicalAssetVersionV9
 		useDenseIDRows, useFixedIDRows = false, false
 	} else if useDenseIDRows {
 		version = columnPhysicalAssetVersionV8
 	} else if useFixedIDRows {
-		version = columnPhysicalAssetVersionV7
+		fixedIDBlockRows, fixedIDBlockEndOffs, fixedIDBlockPayload, useFixedIDBlocksZSTD, err = encodeColumnPhysicalAssetFixedIDBlocksZSTDFromSource(rows, rowCount, fixedIDWidth)
+		if err != nil {
+			return nil, 0, columnPhysicalAssetSummary{}, err
+		}
+		if useFixedIDBlocksZSTD {
+			version = columnPhysicalAssetVersionV10
+		} else {
+			version = columnPhysicalAssetVersionV7
+		}
 	}
 	writeManifestUint32(&b, columnPhysicalAssetMagic)
 	writeManifestUint16(&b, version)
@@ -1670,6 +1686,22 @@ func encodeColumnPhysicalAssetFromSourceWithIdentityOffset(input columnPhysicalA
 	if useDenseIDRows {
 		writeManifestString(&b, columnPhysicalAssetRowEncodingDenseIDRange)
 		writeManifestUint64(&b, denseIDBase)
+		payload := b.Bytes()
+		return payload, identityOffset, columnPhysicalAssetSummary{
+			RowCount:     rowCount,
+			ColumnCount:  len(input.Columns),
+			PayloadBytes: int64(len(payload)),
+		}, nil
+	}
+	if useFixedIDBlocksZSTD {
+		writeManifestString(&b, columnPhysicalAssetRowEncodingFixedIDBlocksZSTD)
+		writeManifestUint64(&b, uint64(fixedIDWidth))
+		writeManifestUint64(&b, uint64(fixedIDBlockRows))
+		writeManifestUint64(&b, uint64(len(fixedIDBlockEndOffs)))
+		for _, endOff := range fixedIDBlockEndOffs {
+			writeManifestUint64(&b, endOff)
+		}
+		_, _ = b.Write(fixedIDBlockPayload)
 		payload := b.Bytes()
 		return payload, identityOffset, columnPhysicalAssetSummary{
 			RowCount:     rowCount,
@@ -1808,10 +1840,15 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 	if version == columnPhysicalAssetVersionV9 && (columnCount > uint64(len(raw)-cur.pos)/2 || rowCount > uint64(len(raw)-cur.pos)/41) {
 		return columnPhysicalAsset{}, errors.New("collections: metadata row counts exceed payload")
 	}
+	if isColumnPhysicalAssetEncodedIDVersion(version) && columnCount != 0 {
+		return columnPhysicalAsset{}, fmt.Errorf("collections: column physical asset version=%d requires zero columns", version)
+	}
 	asset := columnPhysicalAsset{
 		Header:  header,
 		Columns: make([]ColumnStoreColumn, int(columnCount)),
-		Rows:    make([]columnDeclaredRow, 0, int(rowCount)),
+	}
+	if !isColumnPhysicalAssetEncodedIDVersion(version) {
+		asset.Rows = make([]columnDeclaredRow, 0, int(rowCount))
 	}
 	for i := range asset.Columns {
 		asset.Columns[i] = ColumnStoreColumn{
@@ -1848,10 +1885,13 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 			}
 		}
 	}
-	if version == columnPhysicalAssetVersionV7 || version == columnPhysicalAssetVersionV8 {
+	if isColumnPhysicalAssetEncodedIDVersion(version) {
 		rowEncoding := cur.string()
-		if rowEncoding != columnPhysicalAssetRowEncodingFixedID && rowEncoding != columnPhysicalAssetRowEncodingDenseIDRange {
-			return columnPhysicalAsset{}, fmt.Errorf("collections: unsupported column physical asset row encoding %q", rowEncoding)
+		if cur.err != nil {
+			return columnPhysicalAsset{}, cur.err
+		}
+		if err := validateColumnPhysicalAssetEncodedIDVersionEncoding(version, rowEncoding); err != nil {
+			return columnPhysicalAsset{}, fmt.Errorf("collections: %w", err)
 		}
 		if len(asset.Columns) != 0 {
 			return columnPhysicalAsset{}, fmt.Errorf("collections: column physical asset row encoding %q requires zero columns", rowEncoding)
@@ -1863,9 +1903,16 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 		switch rowEncoding {
 		case columnPhysicalAssetRowEncodingFixedID:
 			idWidth := cur.u64()
+			if cur.err != nil {
+				return columnPhysicalAsset{}, cur.err
+			}
 			if idWidth == 0 || idWidth > uint64(maxCollectionInt) {
 				return columnPhysicalAsset{}, fmt.Errorf("collections: column physical asset fixed id width=%d invalid", idWidth)
 			}
+			if rowCount > 0 && idWidth > uint64(len(raw)-cur.pos)/rowCount {
+				return columnPhysicalAsset{}, errors.New("collections: short column physical asset fixed row id block")
+			}
+			asset.Rows = make([]columnDeclaredRow, 0, int(rowCount))
 			for rowIdx := 0; rowIdx < int(rowCount); rowIdx++ {
 				if uint64(len(raw)-cur.pos) < idWidth {
 					return columnPhysicalAsset{}, errors.New("collections: short column physical asset fixed row id block")
@@ -1878,13 +1925,17 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 				asset.Rows = append(asset.Rows, row)
 			}
 		case columnPhysicalAssetRowEncodingDenseIDRange:
-			if version < columnPhysicalAssetVersionV8 {
-				return columnPhysicalAsset{}, fmt.Errorf("collections: column physical asset row encoding %q requires version >= %d", rowEncoding, columnPhysicalAssetVersionV8)
-			}
 			baseID := cur.u64()
+			if cur.err != nil {
+				return columnPhysicalAsset{}, cur.err
+			}
 			if rowCount > 0 && baseID > ^uint64(0)-uint64(rowCount-1) {
 				return columnPhysicalAsset{}, errors.New("collections: column physical asset dense id range overflows uint64")
 			}
+			if cur.pos != len(raw) {
+				return columnPhysicalAsset{}, errors.New("collections: trailing bytes in column physical asset")
+			}
+			asset.Rows = make([]columnDeclaredRow, 0, int(rowCount))
 			for rowIdx := 0; rowIdx < int(rowCount); rowIdx++ {
 				row := columnDeclaredRow{
 					ID:      columnPhysicalAssetBigEndianUint64ID(baseID + uint64(rowIdx)),
@@ -1892,6 +1943,24 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 				}
 				asset.Rows = append(asset.Rows, row)
 			}
+		case columnPhysicalAssetRowEncodingFixedIDBlocksZSTD:
+			meta, _, err := parseColumnPhysicalAssetFixedIDBlocksMeta(&cur, int(rowCount), int64(len(raw)))
+			if err != nil {
+				return columnPhysicalAsset{}, fmt.Errorf("collections: %w", err)
+			}
+			idArena, err := decodeColumnPhysicalFixedIDBlocksIntoArena(nil, raw, meta)
+			if err != nil {
+				return columnPhysicalAsset{}, fmt.Errorf("collections: %w", err)
+			}
+			asset.Rows = make([]columnDeclaredRow, int(rowCount))
+			for rowIdx := 0; rowIdx < int(rowCount); rowIdx++ {
+				off := rowIdx * meta.IDWidth
+				asset.Rows[rowIdx] = columnDeclaredRow{
+					ID:      idArena[off : off+meta.IDWidth : off+meta.IDWidth],
+					Deleted: deleted,
+				}
+			}
+			cur.pos = len(raw)
 		}
 		if cur.err != nil {
 			return columnPhysicalAsset{}, cur.err
@@ -2107,7 +2176,7 @@ func validateColumnPhysicalAssetForManifest(raw []byte, ref ColumnAssetRef, cfg 
 
 func isSupportedColumnPhysicalAssetVersion(version uint16) bool {
 	switch version {
-	case columnPhysicalAssetVersionV4, columnPhysicalAssetVersionV5, columnPhysicalAssetVersionV6, columnPhysicalAssetVersionV7, columnPhysicalAssetVersionV8, columnPhysicalAssetVersionV9:
+	case columnPhysicalAssetVersionV4, columnPhysicalAssetVersionV5, columnPhysicalAssetVersionV6, columnPhysicalAssetVersionV7, columnPhysicalAssetVersionV8, columnPhysicalAssetVersionV9, columnPhysicalAssetVersionV10:
 		return true
 	default:
 		return false

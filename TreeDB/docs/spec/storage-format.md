@@ -2972,7 +2972,7 @@ those referenced assets reachable. A fold that races with newer metadata retries
 before removing its captured assets. This pre-alpha extension has no migration:
 old binaries reject v9/CRL2 databases.
 
-Supported `TCPA` versions are `4`–`9`. Pre-alpha `TCPA` versions `1`–`3` are
+Supported `TCPA` versions are `4`–`10`. Pre-alpha `TCPA` versions `1`–`3` are
 rejected fail-closed (`unsupported column physical asset version`) with no
 in-place migration; rebuild or export/import the collection from an older
 pre-alpha binary if upgrading.
@@ -3020,6 +3020,30 @@ u64      BaseRowID
 The row id for row index `i` is synthesized as `BaseRowID + i` encoded as
 8-byte big-endian `uint64`. V8 stores no per-row id bytes and derives deleted
 state from the asset operation, matching the V7 live/delete all-rows contract.
+
+Version 10 extends that zero-row-owned-column fixed-width row-id case with
+block-granular ZSTD compression (8,192 rows per block by default, clamped to
+`RowCount` for smaller parts and bounded so each decoded block stays within the
+64 MiB decoder cap):
+
+```text
+string   RowEncoding = "fixed_id_blocks_zstd"
+u64      RowIDWidth
+u64      BlockRows
+u64      BlockCount
+u64      BlockEndOffsets[BlockCount]   // strictly increasing cumulative byte ends into Payload; last == len(Payload)
+bytes    Payload                       // BlockCount concatenated ZSTD-compressed blocks
+```
+
+Each compressed block `b` in `Payload` decompresses to exactly
+`blockRowCount(b) * RowIDWidth` raw contiguous row-id bytes, where
+`blockRowCount(b) = min(BlockRows, RowCount - b*BlockRows)`. Encoders emit V10
+only when `RowCount > 0` and total V10 encoded bytes are strictly smaller than
+V7 `"fixed_id"` (`len(v10) < len(v7)`); incompressible or tiny parts fall back
+to V7 `"fixed_id"`. Deleted state is derived from the asset operation, matching
+the V7/V8 all-rows contract. Readers fail closed on invalid `RowIDWidth`,
+`BlockRows`, `BlockCount`, non-monotonic or out-of-bounds `BlockEndOffsets`,
+trailing bytes, corrupt ZSTD frames, or decoded block byte-length mismatches.
 
 Latest-visible readers resolve document identity from the typed-row
 row/tombstone assets first, then read the typed-column part for the winning
