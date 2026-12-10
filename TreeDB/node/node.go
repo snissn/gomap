@@ -55,10 +55,33 @@ func getUint16(b []byte) uint16 {
 }
 
 func getUint16At(b []byte, off int) uint16 {
+	_ = b[off+1]
 	return uint16(b[off]) | uint16(b[off+1])<<8
 }
 
+func getUint16BEAt(b []byte, off int) uint16 {
+	_ = b[off+1]
+	return uint16(b[off])<<8 | uint16(b[off+1])
+}
+
+func getUint32LEAt(b []byte, off int) uint32 {
+	_ = b[off+3]
+	return uint32(b[off]) |
+		uint32(b[off+1])<<8 |
+		uint32(b[off+2])<<16 |
+		uint32(b[off+3])<<24
+}
+
+func getUint32BEAt(b []byte, off int) uint32 {
+	_ = b[off+3]
+	return uint32(b[off])<<24 |
+		uint32(b[off+1])<<16 |
+		uint32(b[off+2])<<8 |
+		uint32(b[off+3])
+}
+
 func getUint64LEAt(b []byte, off int) uint64 {
+	_ = b[off+7]
 	return uint64(b[off]) |
 		uint64(b[off+1])<<8 |
 		uint64(b[off+2])<<16 |
@@ -70,6 +93,7 @@ func getUint64LEAt(b []byte, off int) uint64 {
 }
 
 func getUint64BEAt(b []byte, off int) uint64 {
+	_ = b[off+7]
 	return uint64(b[off])<<56 |
 		uint64(b[off+1])<<48 |
 		uint64(b[off+2])<<40 |
