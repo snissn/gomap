@@ -3176,11 +3176,12 @@ before decompression; zstd decoders are additionally configured with a maximum
 decoded-size/cap tied to that declared `raw_bytes` value so corrupt frames fail
 closed before unbounded growth.
 
-The `row_locator_contiguous` physical encoding value (`37`) and
-`dictionary_dense` physical encoding value (`38`) are durable TCIM section
-encodings. They must appear only on their matching section kinds and must not be
-advertised as declared-column payload codecs or direct-view certification
-targets.
+The `row_locator_contiguous` physical encoding value (`37`),
+`dictionary_dense` physical encoding value (`38`), `row_locator_runs` physical
+encoding value (`44`), and `row_locator_compact` physical encoding value (`45`)
+are durable TCIM section encodings. They must appear only on their matching
+section kinds and must not be advertised as declared-column payload codecs or
+direct-view certification targets.
 
 `row_locators` sections with encoding `0` use the legacy raw payload:
 
@@ -3212,8 +3213,61 @@ part id, descriptor row count, section row count, primary-id range, and granule
 row coverage, then synthesize one locator for each descriptor row:
 `primary_id = base_primary_id + part_row`. Sparse primary IDs, mismatched
 part IDs, mismatched row counts, invalid descriptor granules, unsupported
-encodings, or unsupported compression fail closed. Writers must fall back to the
-legacy raw locator payload when the part is not contiguous by physical row.
+encodings, or unsupported compression fail closed.
+
+`row_locators` sections with encoding `row_locator_runs` (`44`) encode
+piecewise-contiguous primary-ID runs in physical `part_row` order using a
+32-byte header followed by `run_count * 24` bytes:
+
+```text
+u32 magic = 0x4e524c52  // "RLRN" little-endian bytes
+u16 version = 1
+u16 reserved_zero
+u64 part_id
+u64 row_count
+u64 run_count
+repeated run_count times:
+  u64 part_row_start
+  u64 row_count
+  i64 base_primary_id
+```
+
+Readers validate payload alignment (`32 + run_count * 24` bytes), magic,
+version, reserved field, descriptor part id, descriptor/section row counts,
+positive per-run row counts, exact contiguous monotonic `part_row` coverage of
+`[0, row_count)`, no `int64` primary-ID overflow within any run, no overlapping
+or duplicate primary IDs across runs, and descriptor granule coverage before
+synthesizing per-row locators:
+`primary_id = base_primary_id + (part_row - part_row_start)`. Empty parts must
+have `run_count == 0`; non-empty parts must have `1 <= run_count <= row_count`.
+
+`row_locators` sections with encoding `row_locator_compact` (`45`) encode
+arbitrary physical-row-ordered primary IDs using a 24-byte header followed by
+`row_count * 8` bytes:
+
+```text
+u32 magic = 0x50434c52  // "RLCP" little-endian bytes
+u16 version = 1
+u16 reserved_zero
+u64 part_id
+u64 row_count
+repeated row_count times:
+  i64 primary_id          // primary_id for part_row = 0..row_count-1
+```
+
+Readers validate exact payload length (`24 + row_count * 8` bytes), magic,
+version, reserved field, descriptor part id, descriptor/section row counts,
+duplicate primary IDs, and descriptor granule coverage before synthesizing
+per-row locators.
+
+Writers select `row_locator_contiguous` for a single contiguous run,
+`row_locator_runs` when piecewise-contiguous runs are strictly smaller than
+both `row_locator_compact` and legacy raw encoding `0`, `row_locator_compact`
+when strictly smaller than legacy raw encoding `0` (all non-empty parts with
+contiguous descriptor granules), and otherwise fall back to legacy encoding `0`.
+All four encodings support optional whole-section compression when configured
+and strictly smaller than uncompressed, and readers continue accepting legacy
+encoding `0`.
 
 `dictionaries` sections with encoding `0` use the legacy raw payload:
 

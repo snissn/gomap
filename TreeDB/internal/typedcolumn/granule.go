@@ -91,6 +91,12 @@ const (
 	EncodingByteSplitFloat32Vector
 	EncodingByteSplitFloat16Vector
 	EncodingByteSplitBFloat16Vector
+	// Section-level row locator encoding for piecewise-contiguous primary ID
+	// runs in physical part-row order. This is not a column granule codec.
+	EncodingRowLocatorRuns
+	// Section-level compact row locator encoding storing primary IDs in
+	// physical part-row order. This is not a column granule codec.
+	EncodingRowLocatorCompact
 )
 
 func (e Encoding) String() string {
@@ -181,6 +187,10 @@ func (e Encoding) String() string {
 		return "byte_split_float16_vector"
 	case EncodingByteSplitBFloat16Vector:
 		return "byte_split_bfloat16_vector"
+	case EncodingRowLocatorRuns:
+		return "row_locator_runs"
+	case EncodingRowLocatorCompact:
+		return "row_locator_compact"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}

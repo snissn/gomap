@@ -217,15 +217,19 @@ func TestTypedColumnTransplantRowLocatorRawFallbackForSparsePrimaryIDs2396(t *te
 	part := mustTransplantPart(t, 239602, transplantTestOptions([]SortKeyColumn{{Column: "id"}}), batch)
 	image := mustTransplantImage(t, part)
 	section := mustValidationSection(t, image, ColumnPartImageSectionRowLocators)
-	if section.Encoding != 0 {
-		t.Fatalf("row locator section encoding=%s want legacy raw fallback", section.Encoding)
+	if section.Encoding != EncodingRowLocatorCompact {
+		t.Fatalf("row locator section encoding=%s want %s", section.Encoding, EncodingRowLocatorCompact)
 	}
 	rawBytes, err := rowLocatorSectionRawBytes(image.Rows)
 	if err != nil {
 		t.Fatalf("rowLocatorSectionRawBytes: %v", err)
 	}
-	if section.Length != rawBytes {
-		t.Fatalf("raw fallback section bytes=%d want %d", section.Length, rawBytes)
+	compactBytes, err := rowLocatorCompactSectionRawBytes(image.Rows)
+	if err != nil {
+		t.Fatalf("rowLocatorCompactSectionRawBytes: %v", err)
+	}
+	if section.Length != compactBytes || section.Length >= rawBytes {
+		t.Fatalf("compact fallback section bytes=%d want %d (< legacy raw %d)", section.Length, compactBytes, rawBytes)
 	}
 	reconstructed, err := ColumnPartFromImage(image)
 	if err != nil {
