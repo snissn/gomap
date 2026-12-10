@@ -95,6 +95,7 @@ func stableColumnManifestDurableRequirements(records []columnManifestRecord, act
 func stableColumnManifestDurableRequirementRecord(key []byte) bool {
 	return bytes.HasPrefix(key, columnManifestPartRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestAggregateMetadataRecordPrefixBytes) ||
+		bytes.HasPrefix(key, columnManifestAggregateRollupRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestDictionaryCodesRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestInt64ValuesRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestVectorGraphRecordPrefixBytes) ||
@@ -166,6 +167,14 @@ func walkStableColumnManifestRequirementRecord(record columnManifestRecord, acti
 			return err
 		}
 		if err := appendClassified(asset.AssetRef); err != nil {
+			return err
+		}
+	case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+		rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+		if err != nil {
+			return err
+		}
+		if err := appendClassified(rollup.AssetRef); err != nil {
 			return err
 		}
 	case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):

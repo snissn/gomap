@@ -227,6 +227,7 @@ type columnPhysicalScanSnapshotView struct {
 	AssetRefs             []columnManifestAssetRefForScan
 	TypedColumnPartRefs   []columnManifestAssetRefForScan
 	AggregateMetadata     []columnManifestAggregateMetadataSnapshot
+	AggregateRollups      []columnManifestAggregateRollupSnapshot
 	DictionaryCodes       []columnManifestDictionaryCodesSnapshot
 	Int64Values           []columnManifestInt64ValuesSnapshot
 	SegmentOwnership      []columnManifestSegmentOwnership
@@ -244,7 +245,7 @@ type columnPhysicalScanSnapshotView struct {
 }
 
 func columnPhysicalScanSnapshotViewAssetRefs(view columnPhysicalScanSnapshotView) []ColumnAssetRef {
-	expectedRefs := len(view.AssetRefs) + len(view.TypedColumnPartRefs) + len(view.AggregateMetadata) + len(view.DictionaryCodes) + len(view.Int64Values) + len(view.GraphAssetRefs)
+	expectedRefs := len(view.AssetRefs) + len(view.TypedColumnPartRefs) + len(view.AggregateMetadata) + len(view.AggregateRollups) + len(view.DictionaryCodes) + len(view.Int64Values) + len(view.GraphAssetRefs)
 	if expectedRefs == 0 {
 		return nil
 	}
@@ -265,6 +266,9 @@ func columnPhysicalScanSnapshotViewAssetRefs(view columnPhysicalScanSnapshotView
 	}
 	for _, metadataRef := range view.AggregateMetadata {
 		add(metadataRef.AssetRef)
+	}
+	for _, rollupRef := range view.AggregateRollups {
+		add(rollupRef.AssetRef)
 	}
 	for _, dictionaryRef := range view.DictionaryCodes {
 		add(dictionaryRef.AssetRef)
@@ -502,6 +506,7 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 	view.ManifestCatalogBytes = manifest.ManifestBytes
 	view.SegmentOwnership = manifest.SegmentOwnership
 	view.AggregateMetadata = manifest.AggregateMetadata
+	view.AggregateRollups = manifest.AggregateRollups
 	view.DictionaryCodes = manifest.DictionaryCodes
 	view.Int64Values = manifest.Int64Values
 	view.GraphAssetRefs = graphRefs
@@ -923,6 +928,31 @@ func decodeColumnManifestSnapshotViewForScanFromIterator(iter iterator.UnsafeIte
 			snapshot.AggregateMetadata = append(snapshot.AggregateMetadata, aggregate)
 			writeHashBytes(&d, key)
 			writeHashBytes(&d, value)
+		case bytes.HasPrefix(key, columnManifestAggregateRollupRecordPrefixBytes):
+			if !sawHeader {
+				iter.Next()
+				continue
+			}
+			name, err := columnManifestAggregateRollupNameFromRecordKey(key)
+			if err != nil {
+				return columnManifestSnapshot{}, nil, nil, nil, 0, manifestRecords, err
+			}
+			preferredName, include := filter.aggregateMetadataNameForScan(name)
+			if !include {
+				if err := validateColumnManifestAggregateRollupRecordForScan(key, value, cfg.AssetManager.Namespace, snapshot.Generation); err != nil {
+					return columnManifestSnapshot{}, nil, nil, nil, 0, manifestRecords, err
+				}
+				writeHashBytes(&d, key)
+				writeHashBytes(&d, value)
+				break
+			}
+			rollup, err := decodeColumnManifestAggregateRollupRecordForScan(key, value, cfg.AssetManager.Namespace, snapshot.Generation, preferredName)
+			if err != nil {
+				return columnManifestSnapshot{}, nil, nil, nil, 0, manifestRecords, err
+			}
+			snapshot.AggregateRollups = append(snapshot.AggregateRollups, rollup)
+			writeHashBytes(&d, key)
+			writeHashBytes(&d, value)
 		case bytes.HasPrefix(key, columnManifestDictionaryCodesRecordPrefixBytes):
 			if !sawHeader {
 				iter.Next()
@@ -1213,6 +1243,16 @@ func loadColumnManifestPlannerCapabilitiesForScan(snap *backenddb.Snapshot, root
 			}
 			writeHashBytes(&d, key)
 			writeHashBytes(&d, value)
+		case bytes.HasPrefix(key, columnManifestAggregateRollupRecordPrefixBytes):
+			if !sawHeader {
+				iter.Next()
+				continue
+			}
+			if err := validateColumnManifestAggregateRollupRecordForScan(key, value, cfg.AssetManager.Namespace, header.generation); err != nil {
+				return columnManifestPlannerCapabilitiesForScan{}, err
+			}
+			writeHashBytes(&d, key)
+			writeHashBytes(&d, value)
 		case bytes.HasPrefix(key, columnManifestDictionaryCodesRecordPrefixBytes):
 			if !sawHeader {
 				iter.Next()
@@ -1372,6 +1412,14 @@ func activeColumnManifestRecordsForScan(records []columnManifestRecord, generati
 			if metadataGeneration <= generation {
 				active = append(active, record)
 			}
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				return nil, err
+			}
+			if rollup.CoveredGeneration <= generation {
+				active = append(active, record)
+			}
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			dictionaryGeneration, _, _, err := columnManifestDictionaryCodesKeyPartsFromRecordKey(record.key)
 			if err != nil {
@@ -1434,6 +1482,15 @@ func decodeColumnManifestSnapshotForScan(records []columnManifestRecord) (column
 			if metadataGeneration > snapshot.Generation {
 				return columnManifestSnapshot{}, fmt.Errorf("collections: column manifest aggregate metadata generation=%d is newer than header generation=%d", metadataGeneration, snapshot.Generation)
 			}
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			if !sawHeader {
+				continue
+			}
+			rollup, err := decodeColumnManifestAggregateRollupRecordForScan(record.key, record.value, "", snapshot.Generation, "")
+			if err != nil {
+				return columnManifestSnapshot{}, err
+			}
+			snapshot.AggregateRollups = append(snapshot.AggregateRollups, rollup)
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			if !sawHeader {
 				continue
@@ -1478,6 +1535,7 @@ func decodeColumnManifestSnapshotViewForScan(records []columnManifestRecord, exp
 	sawHeader := false
 	partRecords := 0
 	metadataRecords := 0
+	rollupRecords := 0
 	dictionaryRecords := 0
 	int64ValueRecords := 0
 	for _, record := range records {
@@ -1496,6 +1554,8 @@ func decodeColumnManifestSnapshotViewForScan(records []columnManifestRecord, exp
 			partRecords++
 		case bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes):
 			metadataRecords++
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollupRecords++
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			dictionaryRecords++
 		case bytes.HasPrefix(record.key, columnManifestInt64ValuesRecordPrefixBytes):
@@ -1507,6 +1567,9 @@ func decodeColumnManifestSnapshotViewForScan(records []columnManifestRecord, exp
 	}
 	if metadataRecords > 0 {
 		snapshot.AggregateMetadata = make([]columnManifestAggregateMetadataSnapshot, 0, metadataRecords)
+	}
+	if rollupRecords > 0 {
+		snapshot.AggregateRollups = make([]columnManifestAggregateRollupSnapshot, 0, rollupRecords)
 	}
 	if dictionaryRecords > 0 {
 		snapshot.DictionaryCodes = make([]columnManifestDictionaryCodesSnapshot, 0, dictionaryRecords)
@@ -1571,6 +1634,12 @@ func decodeColumnManifestSnapshotViewForScan(records []columnManifestRecord, exp
 				return columnManifestSnapshot{}, nil, 0, err
 			}
 			snapshot.AggregateMetadata = append(snapshot.AggregateMetadata, aggregate)
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollup, err := decodeColumnManifestAggregateRollupRecordForScan(record.key, record.value, expectedNamespace, snapshot.Generation, "")
+			if err != nil {
+				return columnManifestSnapshot{}, nil, 0, err
+			}
+			snapshot.AggregateRollups = append(snapshot.AggregateRollups, rollup)
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			dictionary, err := decodeColumnManifestDictionaryCodesRecordForScan(record.key, record.value, expectedNamespace, snapshot.Generation, &livePartRows, "")
 			if err != nil {
@@ -1657,7 +1726,8 @@ func decodeColumnManifestAggregateMetadataRecordForScan(key, raw []byte, expecte
 	if ref.Generation > activeGeneration {
 		return columnManifestAggregateMetadataSnapshot{}, fmt.Errorf("collections: column manifest aggregate metadata generation=%d is newer than header generation=%d", ref.Generation, activeGeneration)
 	}
-	if _, ok := livePartRows.get(ref.Generation, ref.PartID); !ok {
+	partRows, ok := livePartRows.get(ref.Generation, ref.PartID)
+	if !ok {
 		return columnManifestAggregateMetadataSnapshot{}, fmt.Errorf("collections: column manifest aggregate metadata generation=%d part_id=%d has no matching live part record", ref.Generation, ref.PartID)
 	}
 	if !bytes.Equal(name, reason) {
@@ -1669,10 +1739,201 @@ func decodeColumnManifestAggregateMetadataRecordForScan(key, raw []byte, expecte
 	return columnManifestAggregateMetadataSnapshot{
 		AssetRef:     ref,
 		Name:         preferredName,
+		Rows:         partRows,
 		Bytes:        bytesValue,
 		PublishID:    publishID,
 		GenerationID: generationID,
 	}, nil
+}
+
+func decodeColumnManifestAggregateRollupRecordForScan(key, raw []byte, expectedNamespace string, activeGeneration uint64, preferredName string) (columnManifestAggregateRollupSnapshot, error) {
+	keyName, err := columnManifestAggregateRollupNameFromRecordKey(key)
+	if err != nil {
+		return columnManifestAggregateRollupSnapshot{}, err
+	}
+	cur := manifestCursor{raw: raw}
+	if magic := cur.u32(); magic != columnManifestAggregateRollupMagic {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: bad column manifest aggregate rollup magic=0x%08x", magic)
+	}
+	if version := cur.u16(); version != columnManifestAggregateRollupVersion {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: unsupported column manifest aggregate rollup version=%d", version)
+	}
+	nameBytes := cur.stringBytes()
+	coveredGeneration := cur.u64()
+	coveredPartCount := cur.u64()
+	coveredRows := cur.u64()
+	coveredPartsDigest := cur.u64()
+	kindBytes := cur.stringBytes()
+	namespaceBytes := cur.stringBytes()
+	refGeneration := cur.u64()
+	partID := cur.u64()
+	fileID64 := cur.u64()
+	offset64 := cur.u64()
+	length64 := cur.u64()
+	checksum64 := cur.u64()
+	bytes64 := cur.u64()
+	if err := cur.err; err != nil {
+		return columnManifestAggregateRollupSnapshot{}, err
+	}
+	if cur.pos != len(raw) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: trailing bytes in column manifest aggregate rollup record")
+	}
+	if !bytes.Equal(keyName, nameBytes) {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup key name=%q does not match record name=%q", string(keyName), string(nameBytes))
+	}
+	if coveredGeneration == 0 || coveredGeneration > activeGeneration {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup covered_generation=%d outside active generation=%d", coveredGeneration, activeGeneration)
+	}
+	if coveredPartCount < 2 {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup covered_part_count=%d must be at least 2", coveredPartCount)
+	}
+	if coveredPartsDigest == 0 {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup covered_parts_digest must be non-zero")
+	}
+	if !columnPhysicalBytesEqualString(kindBytes, string(ColumnAssetKindTCS1AggregateMetadata)) {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup asset kind=%q want %q", string(kindBytes), ColumnAssetKindTCS1AggregateMetadata)
+	}
+	namespace := expectedNamespace
+	if expectedNamespace != "" {
+		if !columnPhysicalBytesEqualString(namespaceBytes, expectedNamespace) {
+			return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup namespace=%q want %q", string(namespaceBytes), expectedNamespace)
+		}
+	} else {
+		namespace = string(namespaceBytes)
+	}
+	if refGeneration != coveredGeneration {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup asset generation=%d does not match covered_generation=%d", refGeneration, coveredGeneration)
+	}
+	if partID != columnAggregateMetadataConsolidatedPartID {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup asset part_id=%d want %d", partID, columnAggregateMetadataConsolidatedPartID)
+	}
+	if fileID64 > uint64(math.MaxUint32) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup file_id overflows uint32")
+	}
+	if checksum64 > uint64(math.MaxUint32) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup checksum overflows uint32")
+	}
+	if offset64 > uint64(math.MaxInt64) || length64 > uint64(math.MaxInt64) || bytes64 > uint64(math.MaxInt64) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup offsets or byte counts overflow int64")
+	}
+	ref := ColumnAssetRef{
+		Kind:       ColumnAssetKindTCS1AggregateMetadata,
+		Namespace:  namespace,
+		Generation: refGeneration,
+		PartID:     partID,
+		FileID:     uint32(fileID64),
+		Offset:     int64(offset64),
+		Length:     int64(length64),
+		Checksum:   uint32(checksum64),
+	}
+	if err := validateColumnAssetRefForPlan(ref); err != nil {
+		return columnManifestAggregateRollupSnapshot{}, err
+	}
+	if bytes64 == 0 || int64(bytes64) != ref.Length {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup bytes=%d does not match ref length=%d", bytes64, ref.Length)
+	}
+	if preferredName == "" {
+		preferredName = string(keyName)
+	}
+	return columnManifestAggregateRollupSnapshot{
+		Name:               preferredName,
+		CoveredGeneration:  coveredGeneration,
+		CoveredPartCount:   coveredPartCount,
+		CoveredRows:        coveredRows,
+		CoveredPartsDigest: coveredPartsDigest,
+		AssetRef:           ref,
+		Bytes:              int64(bytes64),
+	}, nil
+}
+
+func validateColumnManifestAggregateRollupRecordForScan(key, raw []byte, expectedNamespace string, activeGeneration uint64) error {
+	keyName, err := columnManifestAggregateRollupNameFromRecordKey(key)
+	if err != nil {
+		return err
+	}
+	cur := manifestCursor{raw: raw}
+	if magic := cur.u32(); magic != columnManifestAggregateRollupMagic {
+		return fmt.Errorf("collections: bad column manifest aggregate rollup magic=0x%08x", magic)
+	}
+	if version := cur.u16(); version != columnManifestAggregateRollupVersion {
+		return fmt.Errorf("collections: unsupported column manifest aggregate rollup version=%d", version)
+	}
+	nameBytes := cur.stringBytes()
+	coveredGeneration := cur.u64()
+	coveredPartCount := cur.u64()
+	_ = cur.u64() // coveredRows
+	coveredPartsDigest := cur.u64()
+	kindBytes := cur.stringBytes()
+	namespaceBytes := cur.stringBytes()
+	refGeneration := cur.u64()
+	partID := cur.u64()
+	fileID64 := cur.u64()
+	offset64 := cur.u64()
+	length64 := cur.u64()
+	checksum64 := cur.u64()
+	bytes64 := cur.u64()
+	if err := cur.err; err != nil {
+		return err
+	}
+	if cur.pos != len(raw) {
+		return errors.New("collections: trailing bytes in column manifest aggregate rollup record")
+	}
+	if !bytes.Equal(keyName, nameBytes) {
+		return fmt.Errorf("collections: column manifest aggregate rollup key name=%q does not match record name=%q", string(keyName), string(nameBytes))
+	}
+	if coveredGeneration == 0 || coveredGeneration > activeGeneration {
+		return fmt.Errorf("collections: column manifest aggregate rollup covered_generation=%d outside active generation=%d", coveredGeneration, activeGeneration)
+	}
+	if coveredPartCount < 2 {
+		return fmt.Errorf("collections: column manifest aggregate rollup covered_part_count=%d must be at least 2", coveredPartCount)
+	}
+	if coveredPartsDigest == 0 {
+		return errors.New("collections: column manifest aggregate rollup covered_parts_digest must be non-zero")
+	}
+	if !columnPhysicalBytesEqualString(kindBytes, string(ColumnAssetKindTCS1AggregateMetadata)) {
+		return fmt.Errorf("collections: column manifest aggregate rollup asset kind=%q want %q", string(kindBytes), ColumnAssetKindTCS1AggregateMetadata)
+	}
+	if expectedNamespace != "" && !columnPhysicalBytesEqualString(namespaceBytes, expectedNamespace) {
+		return fmt.Errorf("collections: column manifest aggregate rollup namespace=%q want %q", string(namespaceBytes), expectedNamespace)
+	}
+	if refGeneration != coveredGeneration {
+		return fmt.Errorf("collections: column manifest aggregate rollup asset generation=%d does not match covered_generation=%d", refGeneration, coveredGeneration)
+	}
+	if partID != columnAggregateMetadataConsolidatedPartID {
+		return fmt.Errorf("collections: column manifest aggregate rollup asset part_id=%d want %d", partID, columnAggregateMetadataConsolidatedPartID)
+	}
+	if fileID64 > uint64(math.MaxUint32) {
+		return errors.New("collections: column manifest aggregate rollup file_id overflows uint32")
+	}
+	if checksum64 > uint64(math.MaxUint32) {
+		return errors.New("collections: column manifest aggregate rollup checksum overflows uint32")
+	}
+	if offset64 > uint64(math.MaxInt64) || length64 > uint64(math.MaxInt64) || bytes64 > uint64(math.MaxInt64) {
+		return errors.New("collections: column manifest aggregate rollup offsets or byte counts overflow int64")
+	}
+	ref := ColumnAssetRef{
+		Kind:       ColumnAssetKindTCS1AggregateMetadata,
+		Namespace:  expectedNamespace,
+		Generation: refGeneration,
+		PartID:     partID,
+		FileID:     uint32(fileID64),
+		Offset:     int64(offset64),
+		Length:     int64(length64),
+		Checksum:   uint32(checksum64),
+	}
+	if expectedNamespace == "" {
+		if len(namespaceBytes) == 0 {
+			return errors.New("collections: column manifest aggregate rollup namespace is required")
+		}
+		ref.Namespace = string(namespaceBytes)
+	}
+	if err := validateColumnAssetRefForPlan(ref); err != nil {
+		return err
+	}
+	if bytes64 == 0 || int64(bytes64) != ref.Length {
+		return fmt.Errorf("collections: column manifest aggregate rollup bytes=%d does not match ref length=%d", bytes64, ref.Length)
+	}
+	return nil
 }
 
 func validateColumnManifestAggregateMetadataRecordForScan(key, raw []byte, expectedNamespace string, activeGeneration uint64, livePartRows *columnManifestLivePartRowsForScan) error {

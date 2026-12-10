@@ -179,6 +179,15 @@ func nativeColumnPhysicalWorkspace(view columnPhysicalScanSnapshotView, req Colu
 			return 0, err
 		}
 	}
+	for _, rollup := range view.AggregateRollups {
+		if err := addRef(rollup.AssetRef); err != nil {
+			return 0, err
+		}
+		// The original metadata decoder bounds each entry by at least 32 bytes.
+		if err := nativeTypedCheckedAdd(&metadataSlots, uint64(rollup.AssetRef.Length)/32); err != nil {
+			return 0, err
+		}
+	}
 	for _, part := range view.DictionaryCodes {
 		if err := addRef(part.AssetRef); err != nil {
 			return 0, err

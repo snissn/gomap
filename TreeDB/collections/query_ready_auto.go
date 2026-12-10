@@ -88,6 +88,9 @@ type queryReadyAutoCacheState struct {
 	files    QueryReadyColumnGenerationFiles
 	stats    QueryReadyColumnPreparationStats
 	lifetime *queryReadyColumnPreparedLifetime
+
+	lastRollupChecked         bool
+	lastRollupCheckedIdentity ColumnManifestIdentity
 }
 
 func queryReadyAutoStateFor(c *Collection) *queryReadyAutoCacheState {
@@ -146,6 +149,8 @@ func (c *Collection) closeQueryReadyAutoCache() error {
 	state.files = QueryReadyColumnGenerationFiles{}
 	state.stats = QueryReadyColumnPreparationStats{}
 	state.lifetime = nil
+	state.lastRollupChecked = false
+	state.lastRollupCheckedIdentity = ColumnManifestIdentity{}
 	state.mu.Unlock()
 
 	var closeErr error
@@ -159,6 +164,39 @@ func (c *Collection) closeQueryReadyAutoCache() error {
 		closeErr = errors.Join(closeErr, delta.release())
 	}
 	return closeErr
+}
+
+func (c *Collection) maybeAutoConsolidateColumnAggregateMetadata(ctx context.Context) {
+	if c == nil || c.db == nil || c.db.CheckStorageMaintenanceReady() != nil {
+		return
+	}
+	meta := c.currentMeta()
+	cfg := meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled || len(cfg.AggregateMetadata) == 0 || cfg.PhysicalMutationParts != 0 || cfg.ActiveManifest == nil || cfg.ActiveManifest.Format == columnSourceDirectoryFormatV2 {
+		return
+	}
+	curIdentity := *cfg.ActiveManifest
+	state := queryReadyAutoStateFor(c)
+	state.mu.Lock()
+	alreadyChecked := !state.detached && state.lastRollupChecked && state.lastRollupCheckedIdentity == curIdentity
+	state.mu.Unlock()
+	if alreadyChecked {
+		return
+	}
+	if _, err := c.ConsolidateColumnAggregateMetadata(ctx); err != nil {
+		return
+	}
+	postMeta := c.currentMeta()
+	if postMeta.Options.ColumnStore != nil && postMeta.Options.ColumnStore.ActiveManifest != nil {
+		postIdentity := *postMeta.Options.ColumnStore.ActiveManifest
+		state = queryReadyAutoStateFor(c)
+		state.mu.Lock()
+		if !state.detached {
+			state.lastRollupChecked = true
+			state.lastRollupCheckedIdentity = postIdentity
+		}
+		state.mu.Unlock()
+	}
 }
 
 // EnsureQueryReadyColumnGeneration prepares or incrementally updates a
@@ -192,6 +230,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	if err := c.flushBufferedWrites(); err != nil {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
+	c.maybeAutoConsolidateColumnAggregateMetadata(ctx)
 	autoWorkers := opts.MaxWorkers <= 0
 	if opts.MaxInFlightBytes == 0 {
 		opts.MaxInFlightBytes = defaultQueryReadyColumnPreparationInFlightBytes

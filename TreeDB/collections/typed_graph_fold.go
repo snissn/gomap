@@ -429,7 +429,7 @@ func (c *Collection) installTypedGraphFold(ctx context.Context, captured columnS
 				currentRecords = append(currentRecords, record)
 				continue
 			}
-			if bytes.HasPrefix(record.key, columnManifestSegmentOwnershipRecordPrefixBytes) || bytes.HasPrefix(record.key, columnManifestVectorGraphRecordPrefixBytes) || bytes.HasPrefix(record.key, columnVectorIndexStateRecordPrefixBytes) {
+			if bytes.HasPrefix(record.key, columnManifestSegmentOwnershipRecordPrefixBytes) || bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) || bytes.HasPrefix(record.key, columnManifestVectorGraphRecordPrefixBytes) || bytes.HasPrefix(record.key, columnVectorIndexStateRecordPrefixBytes) {
 				continue
 			}
 			part, e := decodeColumnManifestPartRecord(record.value)

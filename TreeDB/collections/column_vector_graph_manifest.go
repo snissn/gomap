@@ -88,6 +88,7 @@ func columnManifestRecordKeyKnownForScan(key []byte) bool {
 	return bytes.Equal(key, columnManifestHeaderRecordKeyBytes) ||
 		bytes.HasPrefix(key, columnManifestPartRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestAggregateMetadataRecordPrefixBytes) ||
+		bytes.HasPrefix(key, columnManifestAggregateRollupRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestDictionaryCodesRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestInt64ValuesRecordPrefixBytes) ||
 		bytes.HasPrefix(key, columnManifestVectorGraphRecordPrefixBytes) ||

@@ -21,15 +21,18 @@ const (
 	columnManifestAggregateMetadataRecordPrefix = "\x03column-manifest/v1/aggregate/"
 	columnManifestDictionaryCodesRecordPrefix   = "\x04column-manifest/v1/dictionary/"
 	columnManifestInt64ValuesRecordPrefix       = "\x05column-manifest/v1/int64/"
+	columnManifestAggregateRollupRecordPrefix   = "\x07column-manifest/v1/aggregate-rollup/"
 
-	columnManifestHeaderMagic       = uint32(0x54434d48) // TCMH
-	columnManifestPartMagic         = uint32(0x54434d50) // TCMP
-	columnManifestRecordVersionV1   = uint16(1)
-	columnManifestRecordVersionV2   = uint16(2)
-	columnManifestRecordVersionV3   = uint16(3)
-	columnManifestRecordVersionV4   = uint16(4)
-	columnManifestRecordVersion     = columnManifestRecordVersionV4
-	columnManifestSortKeyMaxColumns = uint64(64)
+	columnManifestHeaderMagic            = uint32(0x54434d48) // TCMH
+	columnManifestPartMagic              = uint32(0x54434d50) // TCMP
+	columnManifestAggregateRollupMagic   = uint32(0x54434d52) // TCMR
+	columnManifestAggregateRollupVersion = uint16(1)
+	columnManifestRecordVersionV1        = uint16(1)
+	columnManifestRecordVersionV2        = uint16(2)
+	columnManifestRecordVersionV3        = uint16(3)
+	columnManifestRecordVersionV4        = uint16(4)
+	columnManifestRecordVersion          = columnManifestRecordVersionV4
+	columnManifestSortKeyMaxColumns      = uint64(64)
 )
 
 var (
@@ -39,6 +42,7 @@ var (
 	columnManifestAggregateMetadataRecordPrefixBytes = []byte(columnManifestAggregateMetadataRecordPrefix)
 	columnManifestDictionaryCodesRecordPrefixBytes   = []byte(columnManifestDictionaryCodesRecordPrefix)
 	columnManifestInt64ValuesRecordPrefixBytes       = []byte(columnManifestInt64ValuesRecordPrefix)
+	columnManifestAggregateRollupRecordPrefixBytes   = []byte(columnManifestAggregateRollupRecordPrefix)
 )
 
 type columnManifestRecord struct {
@@ -70,6 +74,7 @@ type columnManifestSnapshot struct {
 	SegmentOwnership   []columnManifestSegmentOwnership
 	Parts              []columnManifestPartSnapshot
 	AggregateMetadata  []columnManifestAggregateMetadataSnapshot
+	AggregateRollups   []columnManifestAggregateRollupSnapshot
 	DictionaryCodes    []columnManifestDictionaryCodesSnapshot
 	Int64Values        []columnManifestInt64ValuesSnapshot
 }
@@ -88,9 +93,20 @@ type columnManifestPartSnapshot struct {
 type columnManifestAggregateMetadataSnapshot struct {
 	AssetRef     ColumnAssetRef
 	Name         string
+	Rows         int
 	Bytes        int64
 	PublishID    uint64
 	GenerationID uint64
+}
+
+type columnManifestAggregateRollupSnapshot struct {
+	Name               string
+	CoveredGeneration  uint64
+	CoveredPartCount   uint64
+	CoveredRows        uint64
+	CoveredPartsDigest uint64
+	AssetRef           ColumnAssetRef
+	Bytes              int64
 }
 
 type columnManifestDictionaryCodesSnapshot struct {
@@ -145,6 +161,146 @@ func columnManifestInt64ValuesRecordKey(generation, partID uint64, columnName st
 	return key
 }
 
+func columnManifestAggregateRollupRecordKey(name string) []byte {
+	key := make([]byte, len(columnManifestAggregateRollupRecordPrefix)+len(name))
+	copy(key, columnManifestAggregateRollupRecordPrefix)
+	copy(key[len(columnManifestAggregateRollupRecordPrefix):], name)
+	return key
+}
+
+func columnManifestAggregateRollupNameFromRecordKey(key []byte) ([]byte, error) {
+	if !bytes.HasPrefix(key, columnManifestAggregateRollupRecordPrefixBytes) {
+		return nil, fmt.Errorf("collections: column manifest aggregate rollup key %q missing prefix", string(key))
+	}
+	if len(key) <= len(columnManifestAggregateRollupRecordPrefix) {
+		return nil, fmt.Errorf("collections: column manifest aggregate rollup key length=%d too short", len(key))
+	}
+	return key[len(columnManifestAggregateRollupRecordPrefix):], nil
+}
+
+func validateColumnManifestAggregateRollupSnapshot(rollup columnManifestAggregateRollupSnapshot) error {
+	if rollup.Name == "" {
+		return errors.New("collections: column manifest aggregate rollup name is required")
+	}
+	if rollup.CoveredGeneration == 0 {
+		return errors.New("collections: column manifest aggregate rollup covered_generation must be positive")
+	}
+	if rollup.CoveredPartCount < 2 {
+		return fmt.Errorf("collections: column manifest aggregate rollup covered_part_count=%d must be at least 2", rollup.CoveredPartCount)
+	}
+	if rollup.CoveredPartsDigest == 0 {
+		return errors.New("collections: column manifest aggregate rollup covered_parts_digest must be non-zero")
+	}
+	if err := validateColumnAssetRefForPlan(rollup.AssetRef); err != nil {
+		return err
+	}
+	if rollup.AssetRef.Kind != ColumnAssetKindTCS1AggregateMetadata {
+		return fmt.Errorf("collections: column manifest aggregate rollup asset kind=%q want %q", rollup.AssetRef.Kind, ColumnAssetKindTCS1AggregateMetadata)
+	}
+	if rollup.AssetRef.Generation != rollup.CoveredGeneration {
+		return fmt.Errorf("collections: column manifest aggregate rollup asset generation=%d does not match covered_generation=%d", rollup.AssetRef.Generation, rollup.CoveredGeneration)
+	}
+	if rollup.AssetRef.PartID != columnAggregateMetadataConsolidatedPartID {
+		return fmt.Errorf("collections: column manifest aggregate rollup asset part_id=%d want %d", rollup.AssetRef.PartID, columnAggregateMetadataConsolidatedPartID)
+	}
+	if rollup.Bytes <= 0 || rollup.Bytes != rollup.AssetRef.Length {
+		return fmt.Errorf("collections: column manifest aggregate rollup bytes=%d does not match ref length=%d", rollup.Bytes, rollup.AssetRef.Length)
+	}
+	return nil
+}
+
+func encodeColumnManifestAggregateRollupRecord(rollup columnManifestAggregateRollupSnapshot) ([]byte, error) {
+	if err := validateColumnManifestAggregateRollupSnapshot(rollup); err != nil {
+		return nil, err
+	}
+	var b bytes.Buffer
+	writeManifestUint32(&b, columnManifestAggregateRollupMagic)
+	writeManifestUint16(&b, columnManifestAggregateRollupVersion)
+	writeManifestString(&b, rollup.Name)
+	writeManifestUint64(&b, rollup.CoveredGeneration)
+	writeManifestUint64(&b, rollup.CoveredPartCount)
+	writeManifestUint64(&b, rollup.CoveredRows)
+	writeManifestUint64(&b, rollup.CoveredPartsDigest)
+	writeManifestString(&b, string(rollup.AssetRef.Kind))
+	writeManifestString(&b, rollup.AssetRef.Namespace)
+	writeManifestUint64(&b, rollup.AssetRef.Generation)
+	writeManifestUint64(&b, rollup.AssetRef.PartID)
+	writeManifestUint64(&b, uint64(rollup.AssetRef.FileID))
+	writeManifestUint64(&b, uint64(rollup.AssetRef.Offset))
+	writeManifestUint64(&b, uint64(rollup.AssetRef.Length))
+	writeManifestUint64(&b, uint64(rollup.AssetRef.Checksum))
+	writeManifestUint64(&b, uint64(rollup.Bytes))
+	return b.Bytes(), nil
+}
+
+func decodeColumnManifestAggregateRollupRecord(key, raw []byte) (columnManifestAggregateRollupSnapshot, error) {
+	keyName, err := columnManifestAggregateRollupNameFromRecordKey(key)
+	if err != nil {
+		return columnManifestAggregateRollupSnapshot{}, err
+	}
+	cur := manifestCursor{raw: raw}
+	if magic := cur.u32(); magic != columnManifestAggregateRollupMagic {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: bad column manifest aggregate rollup magic=0x%08x", magic)
+	}
+	if version := cur.u16(); version != columnManifestAggregateRollupVersion {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: unsupported column manifest aggregate rollup version=%d", version)
+	}
+	name := cur.string()
+	coveredGeneration := cur.u64()
+	coveredPartCount := cur.u64()
+	coveredRows := cur.u64()
+	coveredPartsDigest := cur.u64()
+	kind := ColumnAssetKind(cur.string())
+	namespace := cur.string()
+	refGeneration := cur.u64()
+	partID := cur.u64()
+	fileID64 := cur.u64()
+	offset64 := cur.u64()
+	length64 := cur.u64()
+	checksum64 := cur.u64()
+	bytes64 := cur.u64()
+	if err := cur.err; err != nil {
+		return columnManifestAggregateRollupSnapshot{}, err
+	}
+	if cur.pos != len(raw) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: trailing bytes in column manifest aggregate rollup record")
+	}
+	if !manifestBytesEqualString(keyName, name) {
+		return columnManifestAggregateRollupSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup key name=%q does not match record name=%q", string(keyName), name)
+	}
+	if fileID64 > uint64(math.MaxUint32) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup file_id overflows uint32")
+	}
+	if checksum64 > uint64(math.MaxUint32) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup checksum overflows uint32")
+	}
+	if offset64 > uint64(math.MaxInt64) || length64 > uint64(math.MaxInt64) || bytes64 > uint64(math.MaxInt64) {
+		return columnManifestAggregateRollupSnapshot{}, errors.New("collections: column manifest aggregate rollup offsets or byte counts overflow int64")
+	}
+	rollup := columnManifestAggregateRollupSnapshot{
+		Name:               name,
+		CoveredGeneration:  coveredGeneration,
+		CoveredPartCount:   coveredPartCount,
+		CoveredRows:        coveredRows,
+		CoveredPartsDigest: coveredPartsDigest,
+		AssetRef: ColumnAssetRef{
+			Kind:       kind,
+			Namespace:  namespace,
+			Generation: refGeneration,
+			PartID:     partID,
+			FileID:     uint32(fileID64),
+			Offset:     int64(offset64),
+			Length:     int64(length64),
+			Checksum:   uint32(checksum64),
+		},
+		Bytes: int64(bytes64),
+	}
+	if err := validateColumnManifestAggregateRollupSnapshot(rollup); err != nil {
+		return columnManifestAggregateRollupSnapshot{}, err
+	}
+	return rollup, nil
+}
+
 func encodeColumnManifestForWrite(input ColumnPublishManifestEncodeInput) (ColumnPublishManifestEncodeResult, error) {
 	if err := validateColumnPublishPreparedAssets(input.Prepared); err != nil {
 		return ColumnPublishManifestEncodeResult{}, err
@@ -184,6 +340,7 @@ func encodeColumnManifestAtGeneration(input ColumnPublishManifestEncodeInput, ge
 	if err != nil {
 		return ColumnPublishManifestEncodeResult{}, err
 	}
+	retained = filterRetainedColumnManifestAggregateRollupsForWrite(retained, input)
 	records = append(records, retained...)
 	for _, asset := range input.Prepared.Assets {
 		partValue, err := encodeColumnManifestPartRecord(asset)
@@ -361,6 +518,20 @@ func retainedColumnManifestRecordsForWrite(records []columnManifestRecord, gener
 			retained = append(retained, columnManifestRecord{key: bytes.Clone(record.key), value: bytes.Clone(record.value)})
 			continue
 		}
+		if bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				return nil, err
+			}
+			if rollup.CoveredGeneration >= generation {
+				continue
+			}
+			retained = append(retained, columnManifestRecord{
+				key:   bytes.Clone(record.key),
+				value: bytes.Clone(record.value),
+			})
+			continue
+		}
 		if bytes.HasPrefix(record.key, columnManifestVectorGraphRecordPrefixBytes) {
 			if !retainColumnManifestVectorGraphRecordForWrite(record.key, activeVectorIndexesKnown, activeVectorIndexes) {
 				continue
@@ -438,6 +609,60 @@ func validateRetainedColumnManifestVectorGraphRecordForWrite(record columnManife
 		return false, nil
 	}
 	return true, nil
+}
+
+func filterRetainedColumnManifestAggregateRollupsForWrite(retained []columnManifestRecord, input ColumnPublishManifestEncodeInput) []columnManifestRecord {
+	hasRollup := false
+	for _, record := range retained {
+		if bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			hasRollup = true
+			break
+		}
+	}
+	if !hasRollup {
+		return retained
+	}
+	allowRollups := input.Operation == ColumnPublishOperationInsert && len(input.ColumnStore.AggregateMetadata) > 0
+	if allowRollups {
+		for _, asset := range input.Prepared.Assets {
+			if asset.Ref.Kind != ColumnAssetKindTCS1PartImage && asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart {
+				continue
+			}
+			role := asset.PartRole
+			if role == "" {
+				role = inferColumnManifestPartRole(asset.Ref.Kind, asset.Reason)
+			}
+			if role != ColumnManifestPartRoleBase {
+				allowRollups = false
+				break
+			}
+		}
+	}
+	out := retained[:0]
+	for _, record := range retained {
+		if !bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			out = append(out, record)
+			continue
+		}
+		if !allowRollups {
+			continue
+		}
+		nameBytes, err := columnManifestAggregateRollupNameFromRecordKey(record.key)
+		if err != nil {
+			continue
+		}
+		keep := false
+		for _, agg := range input.ColumnStore.AggregateMetadata {
+			if columnManifestBytesEqualString(nameBytes, agg.Name) {
+				keep = true
+				break
+			}
+		}
+		if keep {
+			out = append(out, record)
+		}
+	}
+	return out
 }
 
 func retainColumnManifestVectorGraphRecordForWrite(key []byte, activeVectorIndexesKnown bool, activeVectorIndexes []VectorIndexDefinition) bool {
@@ -538,6 +763,7 @@ func decodeColumnManifestRecords(records []columnManifestRecord) (columnManifest
 	sawHeader := false
 	partRecords := 0
 	metadataRecords := 0
+	rollupRecords := 0
 	dictionaryRecords := 0
 	int64ValueRecords := 0
 	for _, record := range records {
@@ -556,6 +782,8 @@ func decodeColumnManifestRecords(records []columnManifestRecord) (columnManifest
 			partRecords++
 		case bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes):
 			metadataRecords++
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollupRecords++
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			dictionaryRecords++
 		case bytes.HasPrefix(record.key, columnManifestInt64ValuesRecordPrefixBytes):
@@ -575,6 +803,9 @@ func decodeColumnManifestRecords(records []columnManifestRecord) (columnManifest
 	}
 	if metadataRecords > 0 {
 		snapshot.AggregateMetadata = make([]columnManifestAggregateMetadataSnapshot, 0, metadataRecords)
+	}
+	if rollupRecords > 0 {
+		snapshot.AggregateRollups = make([]columnManifestAggregateRollupSnapshot, 0, rollupRecords)
 	}
 	if dictionaryRecords > 0 {
 		snapshot.DictionaryCodes = make([]columnManifestDictionaryCodesSnapshot, 0, dictionaryRecords)
@@ -620,14 +851,25 @@ func decodeColumnManifestRecords(records []columnManifestRecord) (columnManifest
 			if aggregate.AssetRef.Generation > snapshot.Generation {
 				return columnManifestSnapshot{}, fmt.Errorf("collections: column manifest aggregate metadata generation=%d is newer than header generation=%d", aggregate.AssetRef.Generation, snapshot.Generation)
 			}
-			partNamespace, ok := livePartNamespaces[[2]uint64{aggregate.AssetRef.Generation, aggregate.AssetRef.PartID}]
+			partKey := [2]uint64{aggregate.AssetRef.Generation, aggregate.AssetRef.PartID}
+			partNamespace, ok := livePartNamespaces[partKey]
 			if !ok {
 				return columnManifestSnapshot{}, fmt.Errorf("collections: column manifest aggregate metadata generation=%d part_id=%d has no matching live part record", aggregate.AssetRef.Generation, aggregate.AssetRef.PartID)
 			}
 			if aggregate.AssetRef.Namespace != partNamespace {
 				return columnManifestSnapshot{}, fmt.Errorf("collections: column manifest aggregate metadata namespace=%q does not match part namespace=%q", aggregate.AssetRef.Namespace, partNamespace)
 			}
+			aggregate.Rows = livePartRows[partKey]
 			snapshot.AggregateMetadata = append(snapshot.AggregateMetadata, aggregate)
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				return columnManifestSnapshot{}, err
+			}
+			if rollup.CoveredGeneration > snapshot.Generation {
+				return columnManifestSnapshot{}, fmt.Errorf("collections: column manifest aggregate rollup covered_generation=%d is newer than header generation=%d", rollup.CoveredGeneration, snapshot.Generation)
+			}
+			snapshot.AggregateRollups = append(snapshot.AggregateRollups, rollup)
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			dictionary, err := decodeColumnManifestDictionaryCodesRecord(record.key, record.value)
 			if err != nil {
@@ -959,6 +1201,14 @@ func enumerateColumnManifestAssetRefs(iter iterator.UnsafeIterator) ([]ColumnAss
 		return nil, err
 	}
 	refs = append(refs, metadataRefs...)
+	rollupRefs, err := enumerateColumnManifestAssetRefsForPrefix(iter, columnManifestAggregateRollupRecordPrefixBytes, func(key, value []byte) (ColumnAssetRef, error) {
+		rollup, err := decodeColumnManifestAggregateRollupRecord(key, value)
+		return rollup.AssetRef, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	refs = append(refs, rollupRefs...)
 	dictionaryRefs, err := enumerateColumnManifestAssetRefsForPrefix(iter, columnManifestDictionaryCodesRecordPrefixBytes, func(key, value []byte) (ColumnAssetRef, error) {
 		dictionary, err := decodeColumnManifestDictionaryCodesRecord(key, value)
 		return dictionary.AssetRef, err

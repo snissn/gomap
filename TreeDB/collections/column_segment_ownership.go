@@ -182,6 +182,14 @@ func visitColumnManifestPhysicalRefsForOwnership(records []columnManifestRecord,
 			if err := appendRef(asset.AssetRef, false); err != nil {
 				return err
 			}
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				return err
+			}
+			if err := appendRef(rollup.AssetRef, false); err != nil {
+				return err
+			}
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			asset, err := decodeColumnManifestDictionaryCodesRecord(record.key, record.value)
 			if err != nil {
@@ -291,6 +299,9 @@ func (c *Collection) bindColumnSegmentOwnership(ctx context.Context, view column
 	}
 	for _, ref := range view.AggregateMetadata {
 		visit(ref.AssetRef, false)
+	}
+	for _, rollup := range view.AggregateRollups {
+		visit(rollup.AssetRef, false)
 	}
 	for _, ref := range view.DictionaryCodes {
 		visit(ref.AssetRef, false)

@@ -707,6 +707,34 @@ func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestReco
 			}
 			continue
 		}
+		if bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				return nil, 0, err
+			}
+			if expectedNamespace != "" && rollup.AssetRef.Namespace != expectedNamespace {
+				return nil, 0, fmt.Errorf("collections: column asset rewrite aggregate rollup namespace=%q want %q", rollup.AssetRef.Namespace, expectedNamespace)
+			}
+			newRef, ok := byOldRef[rollup.AssetRef]
+			if !ok {
+				continue
+			}
+			if !columnAssetRewriteSameLogicalRefWithMode(rollup.AssetRef, newRef, encrypted) {
+				return nil, 0, fmt.Errorf("collections: column asset rewrite cannot remap non-equivalent aggregate rollup ref %+v to %+v", rollup.AssetRef, newRef)
+			}
+			if err := validateColumnAssetRefForPlan(newRef); err != nil {
+				return nil, 0, err
+			}
+			rollup.AssetRef = newRef
+			rollup.Bytes = newRef.Length
+			value, err := encodeColumnManifestAggregateRollupRecord(rollup)
+			if err != nil {
+				return nil, 0, err
+			}
+			patched[i].value = value
+			count++
+			continue
+		}
 		isPart := bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes)
 		isMetadata := bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes)
 		isDictionary := bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes)

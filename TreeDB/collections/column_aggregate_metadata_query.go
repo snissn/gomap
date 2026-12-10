@@ -145,7 +145,7 @@ func prepareColumnAggregateMetadataRunner(view columnPhysicalScanSnapshotView, r
 	if !ok {
 		return nil, fmt.Errorf("%w: aggregate metadata %q does not match physical query shape", ErrColumnQueryPlanUnsupported, req.AggregateMetadataName)
 	}
-	refs := columnPhysicalQueryAggregateMetadataRefs(view.AggregateMetadata, aggregate.Name)
+	refs, _ := resolveColumnPhysicalQueryAggregateMetadataRefs(view, aggregate.Name)
 	if len(refs) == 0 {
 		return nil, nil
 	}
