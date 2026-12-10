@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/batch"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -482,4 +485,773 @@ func TestNativeEngineBuildParallelMaterializeDomainsErrorUnwindingAndDeterminism
 	if err := group.Close(); err != nil {
 		t.Fatalf("group.Close after parallel error unwind: %v", err)
 	}
+}
+
+func parallel7067SetupCollection(t *testing.T, colName string, numIndexes, coldDocs, warmDocs int, customizeOpts func(*treedb.Options)) (*treedb.DB, *CollectionManager, *Collection) {
+	t.Helper()
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	if customizeOpts != nil {
+		customizeOpts(&opts)
+	}
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("native semantic backend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+
+	indexes := make([]IndexDefinition, numIndexes)
+	for i := 0; i < numIndexes; i++ {
+		indexes[i] = IndexDefinition{
+			Name:      fmt.Sprintf("idx_%02d", i),
+			Field:     fmt.Sprintf("f_%02d", i),
+			ValueType: IndexValueString,
+		}
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    colName,
+		Indexes: indexes,
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("open collection: %v", err)
+	}
+
+	insertBatch := func(prefix string, count int) {
+		t.Helper()
+		if count <= 0 {
+			return
+		}
+		ids := make([][]byte, count)
+		docs := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			doc := make(bson.D, 0, numIndexes+1)
+			doc = append(doc, bson.E{Key: "tag", Value: prefix})
+			for idx := 0; idx < numIndexes; idx++ {
+				doc = append(doc, bson.E{
+					Key:   fmt.Sprintf("f_%02d", idx),
+					Value: fmt.Sprintf("%s-k%02d-v%05d", prefix, idx, i),
+				})
+			}
+			raw, err := bson.Marshal(doc)
+			if err != nil {
+				_ = mgr.Close()
+				_ = owner.Close()
+				t.Fatalf("marshal %s doc %d: %v", prefix, i, err)
+			}
+			ids[i] = []byte(fmt.Sprintf("%s-%05d", prefix, i))
+			docs[i] = raw
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("%s InsertBatch: %v", prefix, err)
+		}
+	}
+
+	if coldDocs > 0 {
+		insertBatch("cold", coldDocs)
+		if err := owner.Checkpoint(); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("cold Checkpoint: %v", err)
+		}
+		runtime.GC()
+	}
+	if warmDocs > 0 {
+		insertBatch("warm", warmDocs)
+	}
+	return owner, mgr, col
+}
+
+type parallel7067DeltaObserverBuilder struct {
+	*backenddb.RootPublicationBuildGroup
+	mu                   sync.Mutex
+	activeDeltas         map[*batch.Batch]int
+	concurrentDeltaReuse bool
+	deltaLens            []int
+	inFlight             atomic.Int32
+	maxInFlight          atomic.Int32
+	barrierTarget        int32
+	barrierCount         atomic.Int32
+	barrierRelease       chan struct{}
+	barrierOnce          sync.Once
+	callCount            atomic.Int32
+	failOnCall           int32
+	failErr              error
+}
+
+func newParallel7067DeltaObserverBuilder(group *backenddb.RootPublicationBuildGroup, barrierTarget int32) *parallel7067DeltaObserverBuilder {
+	return &parallel7067DeltaObserverBuilder{
+		RootPublicationBuildGroup: group,
+		activeDeltas:              make(map[*batch.Batch]int),
+		barrierTarget:             barrierTarget,
+		barrierRelease:            make(chan struct{}),
+	}
+}
+
+func (b *parallel7067DeltaObserverBuilder) BuildNativeOrderedRoot(input backenddb.OrderedRootDeltaBatchPublishInput) (uint64, error) {
+	cur := b.inFlight.Add(1)
+	defer b.inFlight.Add(-1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+
+	if b.barrierTarget > 0 {
+		if entered := b.barrierCount.Add(1); entered <= b.barrierTarget {
+			if entered == b.barrierTarget {
+				b.barrierOnce.Do(func() { close(b.barrierRelease) })
+			}
+			<-b.barrierRelease
+		}
+	}
+
+	b.mu.Lock()
+	if input.Delta != nil {
+		if b.activeDeltas[input.Delta] > 0 {
+			b.concurrentDeltaReuse = true
+		}
+		b.activeDeltas[input.Delta]++
+		b.deltaLens = append(b.deltaLens, input.Delta.Len())
+	}
+	b.mu.Unlock()
+	if input.Delta != nil {
+		defer func() {
+			b.mu.Lock()
+			b.activeDeltas[input.Delta]--
+			b.mu.Unlock()
+		}()
+	}
+
+	if b.failErr != nil && b.callCount.Add(1) == b.failOnCall {
+		return 0, b.failErr
+	}
+	return b.RootPublicationBuildGroup.BuildNativeOrderedRoot(input)
+}
+
+func parallel7067ComputeBaseBuildBytes(t *testing.T, captured *nativeEngineVersion) uint64 {
+	t.Helper()
+	promise, _, domains, err := nativeHandoffCapacityForCompaction(captured, 0)
+	if err != nil {
+		t.Fatalf("nativeHandoffCapacityForCompaction: %v", err)
+	}
+	bytes, _, err := nativeEngineBuildCapacity(domains, captured.allocator.Limits().MaxSources, promise)
+	if err != nil {
+		t.Fatalf("nativeEngineBuildCapacity: %v", err)
+	}
+	keys, err := nativeEngineRootDescriptorKeyChargeForCompaction(captured, 0)
+	if err != nil {
+		t.Fatalf("nativeEngineRootDescriptorKeyChargeForCompaction: %v", err)
+	}
+	bytes += keys
+	typedBytes, _, _, _, err := nativeTypedBuildCapacityForCompaction(captured, nil, 0)
+	if err != nil {
+		t.Fatalf("nativeTypedBuildCapacityForCompaction: %v", err)
+	}
+	bytes += typedBytes
+	catalogBytes, err := nativeCatalogProjectionCapacity(captured)
+	if err != nil {
+		t.Fatalf("nativeCatalogProjectionCapacity: %v", err)
+	}
+	return bytes + catalogBytes
+}
+
+func parallel7067LeasePayloadBytes(t *testing.T, lease *memtable.COWExternalLease) uint64 {
+	t.Helper()
+	// ShrinkNativeBytes(0, probe) is a pure read-only check that succeeds iff
+	// lease.charge >= probe + COWAllocationCharge(Sizeof(COWExternalLease{})).
+	var lo uint64
+	hi := uint64(1)
+	for lease.ShrinkNativeBytes(0, hi) == nil {
+		lo = hi
+		if hi > ^uint64(0)/2 {
+			t.Fatal("lease charge unexpectedly huge")
+		}
+		hi *= 2
+	}
+	for lo+1 < hi {
+		mid := lo + (hi-lo)/2
+		if lease.ShrinkNativeBytes(0, mid) == nil {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+func parallel7067MaintenanceBudget(t *testing.T, alloc backenddb.NativeSemanticAllocator) *memtable.COWBudget {
+	t.Helper()
+	b, ok := alloc.(*memtable.COWBudget)
+	if !ok || b == nil {
+		t.Fatalf("expected *memtable.COWBudget maintenance allocator, got %T", alloc)
+	}
+	return b
+}
+
+func parallel7067MaintenanceFreeBytes(budget *memtable.COWBudget) uint64 {
+	stats := budget.Stats()
+	lim := budget.Limits()
+	free := uint64(0)
+	if stats.TotalBytes < lim.MaxTotalBytes {
+		free = lim.MaxTotalBytes - stats.TotalBytes
+	}
+	if stats.ReservedBytes < lim.MaxInFlightBytes {
+		if rem := lim.MaxInFlightBytes - stats.ReservedBytes; rem < free {
+			free = rem
+		}
+	} else {
+		free = 0
+	}
+	used := stats.HistoryBytes + stats.ReservedBytes + stats.DeferredBytes
+	if used < lim.MaxRetiredBytes {
+		if rem := lim.MaxRetiredBytes - used; rem < free {
+			free = rem
+		}
+	} else {
+		free = 0
+	}
+	return free
+}
+
+func TestNativeEngineBuildParallelWorkerDeltasBudgetAndFloor7067(t *testing.T) {
+	t.Run("cold_single_source_skips_worker_deltas", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		// No checkpoint after cold insert -> baseRoot == 0 with 1 source per domain.
+		owner, mgr, col := parallel7067SetupCollection(t, "cold_7067", 6, 0, 400, nil)
+		defer owner.Close()
+		defer mgr.Close()
+
+		read, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		defer read.Close()
+		captured := read.engine
+
+		maxSource, deltaDomains := nativeEngineBuildMaxSourceEntries(captured, 0)
+		if maxSource != 0 || deltaDomains != 0 {
+			t.Fatalf("cold single-source maxSource=%d deltaDomains=%d want (0, 0)", maxSource, deltaDomains)
+		}
+
+		group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+		if err != nil {
+			t.Fatalf("begin group: %v", err)
+		}
+		defer group.Close()
+
+		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		if err != nil {
+			t.Fatalf("prepareNativeEngineBuildAt: %v", err)
+		}
+		defer func() {
+			captured.build = nil
+			if build.failure == nil {
+				if done, ferr := build.finish(); ferr == nil {
+					done.Complete()
+				}
+			}
+		}()
+
+		if build.workerDeltas != nil || build.workerDeltaEntries != 0 || build.workerDeltasCharge != 0 {
+			t.Fatalf("expected no workerDeltas on cold single-source build, got len=%d entries=%d charge=%d",
+				len(build.workerDeltas), build.workerDeltaEntries, build.workerDeltasCharge)
+		}
+	})
+
+	t.Run("warm_exact_count_charge_and_floor_restore", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		const warmDocs = 400
+		owner, mgr, col := parallel7067SetupCollection(t, "warm_floor_7067", 6, 10, warmDocs, nil)
+		defer owner.Close()
+		defer mgr.Close()
+
+		read, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		defer read.Close()
+		captured := read.engine
+
+		maxSource, deltaDomains := nativeEngineBuildMaxSourceEntries(captured, 0)
+		if maxSource != warmDocs {
+			t.Fatalf("maxSource=%d want %d", maxSource, warmDocs)
+		}
+		if deltaDomains < 7 {
+			t.Fatalf("deltaDomains=%d want >= 7", deltaDomains)
+		}
+
+		group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+		if err != nil {
+			t.Fatalf("begin group: %v", err)
+		}
+		defer group.Close()
+		if !group.SupportsConcurrentNativeOrderedRootBuilds() {
+			t.Fatal("expected group to support concurrent native ordered root builds")
+		}
+
+		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		if err != nil {
+			t.Fatalf("prepareNativeEngineBuildAt: %v", err)
+		}
+		defer func() {
+			captured.build = nil
+			if build.failure == nil {
+				if done, ferr := build.finish(); ferr == nil {
+					done.Complete()
+				}
+			}
+		}()
+
+		wantWorkers := min(deltaDomains, 4)
+		if len(build.workerDeltas) != wantWorkers {
+			t.Fatalf("len(workerDeltas)=%d want %d", len(build.workerDeltas), wantWorkers)
+		}
+		for i, d := range build.workerDeltas {
+			if d == nil {
+				t.Fatalf("workerDeltas[%d] is nil", i)
+			}
+		}
+		if build.workerDeltaEntries != warmDocs {
+			t.Fatalf("workerDeltaEntries=%d want %d", build.workerDeltaEntries, warmDocs)
+		}
+		wantCharge, ok := nativeWorkerDeltasCharge(wantWorkers, warmDocs)
+		if !ok || wantCharge == 0 {
+			t.Fatalf("nativeWorkerDeltasCharge(%d, %d) failed", wantWorkers, warmDocs)
+		}
+		if build.workerDeltasCharge != wantCharge {
+			t.Fatalf("workerDeltasCharge=%d want %d", build.workerDeltasCharge, wantCharge)
+		}
+
+		maintBudget := parallel7067MaintenanceBudget(t, captured.maintenance)
+		floorBefore := build.allocation.floor
+		parentPayloadBefore := parallel7067LeasePayloadBytes(t, build.allocation.parent)
+		_, refundsBefore := maintBudget.MaintenanceUsage()
+
+		if err := build.materializeDomains(group, captured.names); err != nil {
+			t.Fatalf("materializeDomains: %v", err)
+		}
+
+		if build.workerDeltas != nil || build.workerDeltaEntries != 0 || build.workerDeltasCharge != 0 {
+			t.Fatalf("post-materialize workerDeltas not cleared: len=%d entries=%d charge=%d",
+				len(build.workerDeltas), build.workerDeltaEntries, build.workerDeltasCharge)
+		}
+		if got := build.allocation.floor; got != floorBefore-wantCharge {
+			t.Fatalf("allocation.floor=%d want %d (before=%d charge=%d)", got, floorBefore-wantCharge, floorBefore, wantCharge)
+		}
+		if got := parallel7067LeasePayloadBytes(t, build.allocation.parent); got != parentPayloadBefore-wantCharge {
+			t.Fatalf("allocation.parent payload=%d want %d (before=%d charge=%d)", got, parentPayloadBefore-wantCharge, parentPayloadBefore, wantCharge)
+		}
+		if _, refundsAfter := maintBudget.MaintenanceUsage(); refundsAfter <= refundsBefore {
+			t.Fatalf("expected maintenance refund counter to advance: before=%d after=%d", refundsBefore, refundsAfter)
+		}
+	})
+
+	t.Run("warm_parallel_failure_preserves_failed_ledger", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		const warmDocs = 400
+		owner, mgr, col := parallel7067SetupCollection(t, "warm_fail_7067", 6, 10, warmDocs, nil)
+		defer owner.Close()
+		defer mgr.Close()
+
+		read, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		defer read.Close()
+		captured := read.engine
+
+		group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+		if err != nil {
+			t.Fatalf("begin group: %v", err)
+		}
+		defer group.Close()
+
+		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		if err != nil {
+			t.Fatalf("prepareNativeEngineBuildAt: %v", err)
+		}
+		defer func() {
+			captured.build = nil
+		}()
+
+		wantWorkers := len(build.workerDeltas)
+		wantEntries := build.workerDeltaEntries
+		wantCharge := build.workerDeltasCharge
+		floorBefore := build.allocation.floor
+		parentPayloadBefore := parallel7067LeasePayloadBytes(t, build.allocation.parent)
+		if wantWorkers != 4 || wantEntries != warmDocs || wantCharge == 0 {
+			t.Fatalf("unexpected prepared workerDeltas: workers=%d entries=%d charge=%d", wantWorkers, wantEntries, wantCharge)
+		}
+
+		observer := newParallel7067DeltaObserverBuilder(group, 4)
+		observer.failOnCall = 2
+		observer.failErr = errors.New("parallel7067 injected warm domain failure")
+
+		matErr := build.materializeDomains(observer, captured.names)
+		if !errors.Is(matErr, observer.failErr) {
+			t.Fatalf("materializeDomains err=%v want %v", matErr, observer.failErr)
+		}
+		if build.failure != matErr {
+			t.Fatalf("build.failure=%v want %v", build.failure, matErr)
+		}
+		// Critical failed-ledger invariant: never close workerDeltas or shrink parent on failure.
+		if len(build.workerDeltas) != wantWorkers || build.workerDeltaEntries != wantEntries || build.workerDeltasCharge != wantCharge {
+			t.Fatalf("failed ledger mutated workerDeltas: len=%d entries=%d charge=%d want (%d, %d, %d)",
+				len(build.workerDeltas), build.workerDeltaEntries, build.workerDeltasCharge, wantWorkers, wantEntries, wantCharge)
+		}
+		if build.allocation.floor != floorBefore {
+			t.Fatalf("failed ledger shrank allocation.floor=%d want %d", build.allocation.floor, floorBefore)
+		}
+		if got := parallel7067LeasePayloadBytes(t, build.allocation.parent); got != parentPayloadBefore {
+			t.Fatalf("failed ledger shrank allocation.parent payload=%d want %d", got, parentPayloadBefore)
+		}
+	})
+
+	t.Run("overflow_charge_guards", func(t *testing.T) {
+		if _, ok := nativeWorkerDeltasCharge(0, 512); ok {
+			t.Fatal("expected workers=0 to fail charge guard")
+		}
+		if _, ok := nativeWorkerDeltasCharge(4, 0); ok {
+			t.Fatal("expected entries=0 to fail charge guard")
+		}
+		if _, ok := nativeWorkerDeltasCharge(1, math.MaxInt); ok {
+			t.Fatal("expected entries=MaxInt to fail overflow guard")
+		}
+		if _, ok := nativeWorkerDeltasCharge(math.MaxInt, 512); ok {
+			t.Fatal("expected workers=MaxInt to fail overflow guard")
+		}
+	})
+}
+
+func TestNativeEngineBuildParallelOrderedRootReceivesLargeDelta7067(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	const warmDocs = 600
+	owner, mgr, col := parallel7067SetupCollection(t, "warm_large_delta_7067", 6, 10, warmDocs, nil)
+	defer owner.Close()
+	defer mgr.Close()
+
+	read, err := col.nativeJSON.Capture(col.name)
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	defer read.Close()
+	captured := read.engine
+
+	_, deltaDomains := nativeEngineBuildMaxSourceEntries(captured, 0)
+	group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+	if err != nil {
+		t.Fatalf("begin group: %v", err)
+	}
+	defer group.Close()
+
+	build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+	if err != nil {
+		t.Fatalf("prepareNativeEngineBuildAt: %v", err)
+	}
+	defer func() {
+		captured.build = nil
+		if build.failure == nil {
+			if done, ferr := build.finish(); ferr == nil {
+				done.Complete()
+			}
+		}
+	}()
+
+	observer := newParallel7067DeltaObserverBuilder(group, 4)
+	if err := build.materializeDomains(observer, captured.names); err != nil {
+		t.Fatalf("materializeDomains: %v", err)
+	}
+
+	if maxInFlight := observer.maxInFlight.Load(); maxInFlight < 4 {
+		t.Fatalf("expected >= 4 concurrent workers, observed maxInFlight=%d", maxInFlight)
+	}
+	if observer.concurrentDeltaReuse {
+		t.Fatal("observed concurrent reuse of the same *batch.Batch across parallel workers")
+	}
+	if len(observer.deltaLens) != deltaDomains {
+		t.Fatalf("observed %d BuildNativeOrderedRoot calls, want exactly %d (one large batch per warm domain): lens=%v",
+			len(observer.deltaLens), deltaDomains, observer.deltaLens)
+	}
+	for i, n := range observer.deltaLens {
+		if n <= nativeBuildBatchEntries {
+			t.Fatalf("call %d received %d entries (<= %d fallback); lens=%v", i, n, nativeBuildBatchEntries, observer.deltaLens)
+		}
+		if n != warmDocs {
+			t.Fatalf("call %d received %d entries, want %d", i, n, warmDocs)
+		}
+	}
+}
+
+func TestNativeEngineBuildParallelGOMAXPROCSIncreaseFallback7067(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	const warmDocs = 400
+	owner, mgr, col := parallel7067SetupCollection(t, "warm_procs_drift_7067", 8, 10, warmDocs, nil)
+	defer owner.Close()
+	defer mgr.Close()
+
+	read, err := col.nativeJSON.Capture(col.name)
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	defer read.Close()
+	captured := read.engine
+
+	group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+	if err != nil {
+		t.Fatalf("begin group: %v", err)
+	}
+	defer group.Close()
+
+	// Prepare while GOMAXPROCS == 2 -> only 2 workerDeltas are allocated.
+	build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+	if err != nil {
+		t.Fatalf("prepareNativeEngineBuildAt: %v", err)
+	}
+	defer func() {
+		captured.build = nil
+		if build.failure == nil {
+			if done, ferr := build.finish(); ferr == nil {
+				done.Complete()
+			}
+		}
+	}()
+
+	if len(build.workerDeltas) != 2 || build.workerDeltaEntries != warmDocs {
+		t.Fatalf("prepared workerDeltas len=%d entries=%d want (2, %d)", len(build.workerDeltas), build.workerDeltaEntries, warmDocs)
+	}
+	wantCharge := build.workerDeltasCharge
+	floorBefore := build.allocation.floor
+
+	// Increase GOMAXPROCS before materializeDomains so workers > len(build.workerDeltas).
+	runtime.GOMAXPROCS(6)
+
+	observer := newParallel7067DeltaObserverBuilder(group, 6)
+	if err := build.materializeDomains(observer, captured.names); err != nil {
+		t.Fatalf("materializeDomains after GOMAXPROCS increase: %v", err)
+	}
+
+	if observer.concurrentDeltaReuse {
+		t.Fatal("observed concurrent reuse of the same *batch.Batch across parallel workers")
+	}
+	if maxInFlight := observer.maxInFlight.Load(); maxInFlight < 6 {
+		t.Fatalf("expected 6 concurrent workers after GOMAXPROCS increase, got maxInFlight=%d", maxInFlight)
+	}
+	largeCalls := 0
+	fallbackCalls := 0
+	for _, n := range observer.deltaLens {
+		if n > nativeBuildBatchEntries {
+			largeCalls++
+		} else {
+			fallbackCalls++
+		}
+	}
+	if largeCalls == 0 || fallbackCalls == 0 {
+		t.Fatalf("expected both large (>%d) and fallback (<=%d) calls after GOMAXPROCS drift, got large=%d fallback=%d lens=%v",
+			nativeBuildBatchEntries, nativeBuildBatchEntries, largeCalls, fallbackCalls, observer.deltaLens)
+	}
+	if build.workerDeltas != nil || build.workerDeltasCharge != 0 || build.allocation.floor != floorBefore-wantCharge {
+		t.Fatalf("post-materialize cleanup mismatch: len=%d charge=%d floor=%d want floor=%d",
+			len(build.workerDeltas), build.workerDeltasCharge, build.allocation.floor, floorBefore-wantCharge)
+	}
+}
+
+func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
+	leaseHeader := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+
+	t.Run("halved_multi_worker", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		const warmDocs = 1600
+		owner, mgr, col := parallel7067SetupCollection(t, "tight_half_7067", 6, 10, warmDocs, nil)
+		defer owner.Close()
+		defer mgr.Close()
+
+		read, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		defer read.Close()
+		captured := read.engine
+
+		group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+		if err != nil {
+			t.Fatalf("begin group: %v", err)
+		}
+		defer group.Close()
+
+		entrySize := uint64(unsafe.Sizeof(batch.Entry{}))
+		totalBudgetEntries := (captured.maintenance.Limits().MaxInFlightBytes / 8) / entrySize
+		initialEntries := int(min(uint64(warmDocs), uint64(nativeBuildMaxBatchEntries), totalBudgetEntries/4))
+		halvedEntries := initialEntries / 2
+		if halvedEntries <= nativeBuildBatchEntries {
+			t.Fatalf("initialEntries=%d too small to test halving backoff", initialEntries)
+		}
+
+		baseBytes := parallel7067ComputeBaseBuildBytes(t, captured)
+		chargeFull, okFull := nativeWorkerDeltasCharge(4, initialEntries)
+		chargeHalf, okHalf := nativeWorkerDeltasCharge(4, halvedEntries)
+		if !okFull || !okHalf {
+			t.Fatal("failed to compute worker delta charges")
+		}
+		needHalf := memtable.COWAllocationCharge(baseBytes+chargeHalf) + leaseHeader
+		needFull := memtable.COWAllocationCharge(baseBytes+chargeFull) + leaseHeader
+		if needHalf+16<<10 >= needFull {
+			t.Fatalf("unexpectedly tight gap between halved (%d) and full (%d) charges", needHalf, needFull)
+		}
+		maintBudget := parallel7067MaintenanceBudget(t, captured.maintenance)
+		desiredHeadroom := needHalf + (16 << 10)
+		free := parallel7067MaintenanceFreeBytes(maintBudget)
+		if free <= desiredHeadroom+leaseHeader {
+			t.Fatalf("insufficient maintenance free bytes (%d) for test setup (need > %d)", free, desiredHeadroom+leaseHeader)
+		}
+		filler, err := maintBudget.AcquireExternal(free - desiredHeadroom - leaseHeader)
+		if err != nil {
+			t.Fatalf("acquire filler lease: %v", err)
+		}
+		defer filler.Close()
+
+		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		if err != nil {
+			t.Fatalf("prepareNativeEngineBuildAt with halving backoff: %v", err)
+		}
+		defer func() {
+			captured.build = nil
+			if build.failure == nil {
+				if done, ferr := build.finish(); ferr == nil {
+					done.Complete()
+				}
+			}
+		}()
+
+		if len(build.workerDeltas) != 4 {
+			t.Fatalf("len(workerDeltas)=%d want 4", len(build.workerDeltas))
+		}
+		if build.workerDeltaEntries != halvedEntries {
+			t.Fatalf("workerDeltaEntries=%d want %d (halved from %d)", build.workerDeltaEntries, halvedEntries, initialEntries)
+		}
+		if build.workerDeltasCharge != chargeHalf {
+			t.Fatalf("workerDeltasCharge=%d want %d", build.workerDeltasCharge, chargeHalf)
+		}
+
+		observer := newParallel7067DeltaObserverBuilder(group, 4)
+		if err := build.materializeDomains(observer, captured.names); err != nil {
+			t.Fatalf("materializeDomains after halving backoff: %v", err)
+		}
+		maxSeen := 0
+		for _, n := range observer.deltaLens {
+			if n > maxSeen {
+				maxSeen = n
+			}
+		}
+		if maxSeen != halvedEntries {
+			t.Fatalf("max observed Delta.Len()=%d want %d", maxSeen, halvedEntries)
+		}
+	})
+
+	t.Run("full_backoff_to_nil_worker_deltas", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(4)
+		defer runtime.GOMAXPROCS(prevProcs)
+
+		const warmDocs = 1600
+		owner, mgr, col := parallel7067SetupCollection(t, "tight_zero_7067", 6, 10, warmDocs, nil)
+		defer owner.Close()
+		defer mgr.Close()
+
+		read, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		defer read.Close()
+		captured := read.engine
+
+		group, err := read.database.BeginRootPublicationBuildGroupFromSnapshot(read.capture.Snapshot())
+		if err != nil {
+			t.Fatalf("begin group: %v", err)
+		}
+		defer group.Close()
+
+		baseBytes := parallel7067ComputeBaseBuildBytes(t, captured)
+		chargeMin, ok := nativeWorkerDeltasCharge(4, nativeBuildBatchEntries+1)
+		if !ok {
+			t.Fatal("failed to compute minimum worker delta charge")
+		}
+		needBase := memtable.COWAllocationCharge(baseBytes) + leaseHeader
+		needMin := memtable.COWAllocationCharge(baseBytes+chargeMin) + leaseHeader
+		if needBase+16<<10 >= needMin {
+			t.Fatalf("unexpectedly tight gap between base (%d) and min worker deltas (%d)", needBase, needMin)
+		}
+		maintBudget := parallel7067MaintenanceBudget(t, captured.maintenance)
+		desiredHeadroom := needBase + (16 << 10)
+		free := parallel7067MaintenanceFreeBytes(maintBudget)
+		if free <= desiredHeadroom+leaseHeader {
+			t.Fatalf("insufficient maintenance free bytes (%d) for test setup (need > %d)", free, desiredHeadroom+leaseHeader)
+		}
+		filler, err := maintBudget.AcquireExternal(free - desiredHeadroom - leaseHeader)
+		if err != nil {
+			t.Fatalf("acquire filler lease: %v", err)
+		}
+		defer filler.Close()
+
+		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		if err != nil {
+			t.Fatalf("prepareNativeEngineBuildAt with full backoff: %v", err)
+		}
+		defer func() {
+			captured.build = nil
+			if build.failure == nil {
+				if done, ferr := build.finish(); ferr == nil {
+					done.Complete()
+				}
+			}
+		}()
+
+		if build.workerDeltas != nil || build.workerDeltaEntries != 0 || build.workerDeltasCharge != 0 {
+			t.Fatalf("expected full backoff to nil workerDeltas, got len=%d entries=%d charge=%d",
+				len(build.workerDeltas), build.workerDeltaEntries, build.workerDeltasCharge)
+		}
+
+		observer := newParallel7067DeltaObserverBuilder(group, 4)
+		if err := build.materializeDomains(observer, captured.names); err != nil {
+			t.Fatalf("materializeDomains after full backoff: %v", err)
+		}
+		if len(observer.deltaLens) == 0 {
+			t.Fatal("expected BuildNativeOrderedRoot calls during fallback materialization")
+		}
+		for i, n := range observer.deltaLens {
+			if n > nativeBuildBatchEntries {
+				t.Fatalf("call %d observed %d entries (> %d) despite full backoff to nil", i, n, nativeBuildBatchEntries)
+			}
+		}
+	})
 }

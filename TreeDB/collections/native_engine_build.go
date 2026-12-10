@@ -51,9 +51,9 @@ type nativeEngineBuild struct {
 	built                []nativeBuiltDomain
 	catalog              *nativeDomainBuild
 	catalogBuilt         nativeBuiltDomain
-	sharedDelta          *batch.Batch
-	sharedDeltaEntries   int
-	sharedDeltaCharge    uint64
+	workerDeltas         []*batch.Batch
+	workerDeltaEntries   int
+	workerDeltasCharge   uint64
 	singleHandoffPromise uint64
 	allocation           nativeBuildAllocation
 	collections          int
@@ -65,8 +65,7 @@ type nativeEngineBuild struct {
 	refund               *cowbtree.OwnedMapRefund
 }
 
-func nativeEngineBuildMaxSourceEntries(captured *nativeEngineVersion, target uint64) int {
-	maxEntries := 0
+func nativeEngineBuildMaxSourceEntries(captured *nativeEngineVersion, target uint64) (maxEntries, deltaDomains int) {
 	scanNativeBuildCollections(captured, target, func(id uint64, c *nativeCollectionState) bool {
 		domainSet := c.pending
 		if id == target {
@@ -87,28 +86,60 @@ func nativeEngineBuildMaxSourceEntries(captured *nativeEngineVersion, target uin
 					return true
 				}
 			}
+			domainMax := 0
 			if d.pending != nil {
-				if n := d.pending.Len(); n > maxEntries {
-					maxEntries = n
+				if n := d.pending.Len(); n > domainMax {
+					domainMax = n
 				}
 			}
 			for pos := d.captured; pos != nil; pos = pos.older {
 				if pos.source != nil && pos.source.root != nil {
-					if n := pos.source.root.Len(); n > maxEntries {
-						maxEntries = n
+					if n := pos.source.root.Len(); n > domainMax {
+						domainMax = n
 					}
+				}
+			}
+			if domainMax > 0 {
+				deltaDomains++
+				if domainMax > maxEntries {
+					maxEntries = domainMax
 				}
 			}
 			return true
 		})
 		return true
 	})
-	return maxEntries
+	return maxEntries, deltaDomains
 }
 
-func nativeSharedDeltaCharge(entries int) uint64 {
-	return memtable.COWAllocationCharge(uint64(unsafe.Sizeof(batch.Batch{}))) +
-		memtable.COWAllocationCharge(uint64(entries)*uint64(unsafe.Sizeof(batch.Entry{})))
+func nativeWorkerDeltasCharge(workers, entries int) (uint64, bool) {
+	if workers <= 0 || entries <= 0 {
+		return 0, false
+	}
+	ptrSize := uint64(unsafe.Sizeof((*batch.Batch)(nil)))
+	if uint64(workers) > ^uint64(0)/ptrSize {
+		return 0, false
+	}
+	sliceCharge := memtable.COWAllocationCharge(uint64(workers) * ptrSize)
+
+	entrySize := uint64(unsafe.Sizeof(batch.Entry{}))
+	if uint64(entries) > ^uint64(0)/entrySize {
+		return 0, false
+	}
+	batchStructCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(batch.Batch{})))
+	entriesCharge := memtable.COWAllocationCharge(uint64(entries) * entrySize)
+	if entriesCharge > ^uint64(0)-batchStructCharge {
+		return 0, false
+	}
+	perBatch := batchStructCharge + entriesCharge
+	if uint64(workers) > ^uint64(0)/perBatch {
+		return 0, false
+	}
+	batchesCharge := uint64(workers) * perBatch
+	if batchesCharge > ^uint64(0)-sliceCharge {
+		return 0, false
+	}
+	return sliceCharge + batchesCharge, true
 }
 
 // prepareNativeEngineBuild reserves all domain scratch and BOTH sparse
@@ -178,39 +209,43 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 			return nil, backenddb.NativeSemanticBuildRetryableRefusal{Cause: err}
 		}
 	}
-	sharedEntries := 0
-	var sharedCharge uint64
+	workerCount := 1
+	perWorkerEntries := 0
+	var workerDeltasCharge uint64
 	if domains > 0 {
-		maxSource := nativeEngineBuildMaxSourceEntries(captured, target)
-		if maxSource > nativeBuildBatchEntries {
+		maxSource, deltaDomains := nativeEngineBuildMaxSourceEntries(captured, target)
+		if maxSource > nativeBuildBatchEntries && deltaDomains > 0 {
+			if deltaDomains > 1 && (group == nil || group.SupportsConcurrentNativeOrderedRootBuilds()) {
+				workerCount = min(deltaDomains, max(1, runtime.GOMAXPROCS(0)))
+			}
 			entrySize := uint64(unsafe.Sizeof(batch.Entry{}))
-			budgetEntries := (captured.maintenance.Limits().MaxInFlightBytes / 16) / entrySize
-			capEntries := min(uint64(maxSource), uint64(nativeBuildMaxBatchEntries), budgetEntries)
+			totalBudgetEntries := (captured.maintenance.Limits().MaxInFlightBytes / 8) / entrySize
+			budgetEntriesPerWorker := totalBudgetEntries / uint64(workerCount)
+			capEntries := min(uint64(maxSource), uint64(nativeBuildMaxBatchEntries), budgetEntriesPerWorker)
 			if capEntries > nativeBuildBatchEntries {
-				sharedEntries = int(capEntries)
+				perWorkerEntries = int(capEntries)
 			}
 		}
 	}
 	var lease *memtable.COWExternalLease
 	for {
-		sharedCharge = 0
-		if sharedEntries > nativeBuildBatchEntries {
-			c := nativeSharedDeltaCharge(sharedEntries)
-			if c <= ^uint64(0)-bytes && c <= ^uint64(0)-floor {
-				sharedCharge = c
+		workerDeltasCharge = 0
+		if perWorkerEntries > nativeBuildBatchEntries {
+			if c, ok := nativeWorkerDeltasCharge(workerCount, perWorkerEntries); ok && c <= ^uint64(0)-bytes && c <= ^uint64(0)-floor {
+				workerDeltasCharge = c
 			} else {
-				sharedEntries = 0
+				perWorkerEntries = 0
 			}
 		} else {
-			sharedEntries = 0
+			perWorkerEntries = 0
 		}
-		lease, err = captured.maintenance.AdmitNativeBytes(bytes + sharedCharge)
-		if err == nil || sharedEntries == 0 || !errors.Is(err, memtable.ErrCOWCapacity) {
+		lease, err = captured.maintenance.AdmitNativeBytes(bytes + workerDeltasCharge)
+		if err == nil || perWorkerEntries == 0 || !errors.Is(err, memtable.ErrCOWCapacity) {
 			break
 		}
-		sharedEntries /= 2
-		if sharedEntries <= nativeBuildBatchEntries {
-			sharedEntries = 0
+		perWorkerEntries /= 2
+		if perWorkerEntries <= nativeBuildBatchEntries {
+			perWorkerEntries = 0
 		}
 	}
 	if err != nil {
@@ -220,7 +255,7 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 		}
 		return nil, err
 	}
-	floor += sharedCharge
+	floor += workerDeltasCharge
 	if operation != nil {
 		if err := operation.ctx.Err(); err != nil {
 			// The reservation is still private: no original build or output
@@ -229,9 +264,12 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 			return nil, backenddb.NativeSemanticBuildRetryableRefusal{Cause: err}
 		}
 	}
-	var sharedDelta *batch.Batch
-	if sharedEntries > nativeBuildBatchEntries {
-		sharedDelta = batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), sharedEntries)
+	var workerDeltas []*batch.Batch
+	if perWorkerEntries > nativeBuildBatchEntries {
+		workerDeltas = make([]*batch.Batch, workerCount)
+		for i := range workerDeltas {
+			workerDeltas[i] = batch.NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), perWorkerEntries)
+		}
 	}
 	refund := new(cowbtree.OwnedMapRefund)
 	refund.Init(lease)
@@ -239,9 +277,9 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 		domains:              make([]*nativeDomainBuild, 0, domains),
 		built:                make([]nativeBuiltDomain, 0, domains),
 		collections:          collections,
-		sharedDelta:          sharedDelta,
-		sharedDeltaEntries:   sharedEntries,
-		sharedDeltaCharge:    sharedCharge,
+		workerDeltas:         workerDeltas,
+		workerDeltaEntries:   perWorkerEntries,
+		workerDeltasCharge:   workerDeltasCharge,
 		singleHandoffPromise: promise / 2,
 		allocation:           nativeBuildAllocation{NativeSemanticAllocator: captured.maintenance, parent: lease, floor: floor},
 		refund:               refund,
@@ -407,8 +445,14 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 		}
 	}
 	if workers <= 1 {
+		var delta *batch.Batch
+		deltaEntries := 0
+		if len(b.workerDeltas) > 0 {
+			delta = b.workerDeltas[0]
+			deltaEntries = b.workerDeltaEntries
+		}
 		for _, i := range eligible {
-			root, err := b.domains[i].materializeWithDelta(group, b.sharedDelta, b.sharedDeltaEntries)
+			root, err := b.domains[i].materializeWithDelta(group, delta, deltaEntries)
 			if err != nil {
 				b.failure = fmt.Errorf("native materialize domain index=%d collection=%d: %w", i, b.built[i].collection, err)
 				return b.failure
@@ -423,7 +467,13 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
-			go func() {
+			var delta *batch.Batch
+			deltaEntries := 0
+			if w < len(b.workerDeltas) {
+				delta = b.workerDeltas[w]
+				deltaEntries = b.workerDeltaEntries
+			}
+			go func(delta *batch.Batch, deltaEntries int) {
 				defer wg.Done()
 				for {
 					pos := int(next.Add(1) - 1)
@@ -431,9 +481,10 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 						return
 					}
 					idx := eligible[pos]
-					// Parallel workers never share b.sharedDelta (each domain uses its
-					// own pre-admitted work.delta) and write strictly to disjoint slots.
-					root, err := b.domains[idx].materialize(group)
+					// Each parallel worker exclusively uses its own pre-admitted
+					// b.workerDeltas[w] (or falls back to work.delta when nil)
+					// and writes strictly to disjoint b.built[idx] and errs[pos] slots.
+					root, err := b.domains[idx].materializeWithDelta(group, delta, deltaEntries)
 					if err != nil {
 						errs[pos] = fmt.Errorf("native materialize domain index=%d collection=%d: %w", idx, b.built[idx].collection, err)
 						failed.Store(true)
@@ -442,7 +493,7 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 					b.built[idx].root = root
 					binary.BigEndian.PutUint64(b.built[idx].rootValue[:], root)
 				}
-			}()
+			}(delta, deltaEntries)
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -452,22 +503,27 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 			}
 		}
 	}
-	if b.sharedDelta != nil {
-		b.sharedDelta.CloseWithoutPooling()
-		b.sharedDelta = nil
-		b.sharedDeltaEntries = 0
-		if b.sharedDeltaCharge != 0 {
-			if b.sharedDeltaCharge > b.allocation.floor {
-				b.failure = fmt.Errorf("native materialize shared delta exceeds floor: %w", memtable.ErrCOWCapacity)
+	if len(b.workerDeltas) != 0 {
+		for _, delta := range b.workerDeltas {
+			if delta != nil {
+				delta.CloseWithoutPooling()
+			}
+		}
+		clear(b.workerDeltas)
+		b.workerDeltas = nil
+		b.workerDeltaEntries = 0
+		if b.workerDeltasCharge != 0 {
+			if b.workerDeltasCharge > b.allocation.floor {
+				b.failure = fmt.Errorf("native materialize worker deltas exceed floor: %w", memtable.ErrCOWCapacity)
 				return b.failure
 			}
-			floor := b.allocation.floor - b.sharedDeltaCharge
-			if err := b.allocation.parent.ShrinkNativeBytes(b.sharedDeltaCharge, floor); err != nil {
-				b.failure = fmt.Errorf("native materialize shared delta shrink: %w", err)
+			floor := b.allocation.floor - b.workerDeltasCharge
+			if err := b.allocation.parent.ShrinkNativeBytes(b.workerDeltasCharge, floor); err != nil {
+				b.failure = fmt.Errorf("native materialize worker deltas shrink: %w", err)
 				return b.failure
 			}
 			b.allocation.floor = floor
-			b.sharedDeltaCharge = 0
+			b.workerDeltasCharge = 0
 		}
 	}
 	if len(b.typed) != 0 {
@@ -619,11 +675,16 @@ func (b *nativeEngineBuild) finish() (done cowbtree.OwnedMapCompletion, err erro
 		b.domains[i] = nil
 		work = nil
 	}
-	if b.sharedDelta != nil {
-		b.sharedDelta.CloseWithoutPooling()
-		b.sharedDelta = nil
-		b.sharedDeltaEntries = 0
-		b.sharedDeltaCharge = 0
+	if len(b.workerDeltas) != 0 {
+		for _, delta := range b.workerDeltas {
+			if delta != nil {
+				delta.CloseWithoutPooling()
+			}
+		}
+		clear(b.workerDeltas)
+		b.workerDeltas = nil
+		b.workerDeltaEntries = 0
+		b.workerDeltasCharge = 0
 	}
 	b.domains = nil
 	b.allocation = nativeBuildAllocation{}
