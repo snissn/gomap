@@ -35,9 +35,17 @@ func listSegmentsInDir(segDir string) ([]logSegment, error) {
 	return listSegments(segDir, false)
 }
 
+func listSegmentsInDirWithDeferCorruptCommandSize(segDir string, deferCorruptCommandSize bool) ([]logSegment, error) {
+	return listSegmentsWithOptions(segDir, false, deferCorruptCommandSize)
+}
+
 // Cleanup gets command segment sizes from its exact readers. Other WAL names
 // still go through their usual validation during enumeration.
 func listSegments(segDir string, deferCommandSizes bool) ([]logSegment, error) {
+	return listSegmentsWithOptions(segDir, deferCommandSizes, false)
+}
+
+func listSegmentsWithOptions(segDir string, deferCommandSizes, deferCorruptCommandSize bool) ([]logSegment, error) {
 	entries, err := os.ReadDir(segDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -78,9 +86,19 @@ func listSegments(segDir string, deferCommandSizes bool) ([]logSegment, error) {
 			logicalSize, err := commitlog.LogicalFileSize(file)
 			_ = file.Close()
 			if err != nil {
-				return nil, err
+				if deferCorruptCommandSize && commitlog.IsCommandSegmentName(name) &&
+					(errors.Is(err, commitlog.ErrCorrupt) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, commitlog.ErrCommandWALTerminalTail)) {
+					// Defer corrupt/torn command-WAL validation to V2 recovery so
+					// it can apply AppliedCommandLSN coverage and durability checks.
+					if seg.size <= 0 {
+						seg.size = 1
+					}
+				} else {
+					return nil, err
+				}
+			} else {
+				seg.size = logicalSize
 			}
-			seg.size = logicalSize
 		}
 		if valueLog {
 			if lane < 0 {
@@ -133,7 +151,11 @@ func listValueLogSegments(dir string) ([]logSegment, error) {
 }
 
 func listRecoverySegments(dir string) ([]logSegment, error) {
-	walSegments, err := listWALSegments(dir)
+	return listRecoverySegmentsWithOptions(dir, false)
+}
+
+func listRecoverySegmentsWithOptions(dir string, deferCorruptCommandSize bool) ([]logSegment, error) {
+	walSegments, err := listSegmentsInDirWithDeferCorruptCommandSize(resolveStorageLayout(dir).walDir, deferCorruptCommandSize)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +381,7 @@ func replayCommandWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes 
 	db.mu.RLock()
 	applied := db.meta.AppliedCommandLSN
 	db.mu.RUnlock()
-	physicalFrames, err := readCommandWALV2PhysicalFramesWithCipher(segments, applied, maxSegmentBytes, db.frameCipher)
+	physicalFrames, coveredTailRepairs, err := readCommandWALV2PhysicalFramesWithRepair(segments, applied, maxSegmentBytes, db.frameCipher, db.durability == DurabilityWALOnRelaxed)
 	if err != nil {
 		return err
 	}
@@ -385,6 +407,9 @@ func replayCommandWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes 
 		return err
 	}
 	if _, err := repairCommandWALV2Suffix(WALDirPath(db.dir), classification, db.readOnly); err != nil {
+		return err
+	}
+	if err := repairCommandWALV2CoveredRelaxedTails(WALDirPath(db.dir), coveredTailRepairs, db.readOnly); err != nil {
 		return err
 	}
 	db.commandWALDurableLSN.Store(classification.DurableFrontier)

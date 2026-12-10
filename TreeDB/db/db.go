@@ -3327,7 +3327,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		}
 	}
 
-	segments, err := listRecoverySegments(opts.Dir)
+	segments, err := listRecoverySegmentsWithOptions(opts.Dir, opts.CommandWAL)
 	if err != nil {
 		return nil, err
 	}
@@ -5570,9 +5570,14 @@ func (db *DB) PrepareCommandWALCoveredPrefixCleanup() (bool, error) {
 	}
 }
 
-// durableRootAppliedCommandLSN returns the AppliedCommandLSN of the verified
-// on-disk durable root. It fails closed to 0 whenever durable-root publication
-// is pending, ambiguous, or inconsistent so callers fall back to full barriers.
+// durableRootAppliedCommandLSN returns the minimum AppliedCommandLSN across all
+// non-empty recovery-selectable on-disk durable root slots under
+// durablePublishMu (matching command_wal_cleanup_proof.go). Using the minimum
+// across every recovery-selectable slot ensures any skipped relaxed WAL segment
+// is covered by both durable roots and remains eligible for deferred cleanup
+// even if crash recovery trims a torn frame at or below this frontier. It fails
+// closed to 0 whenever durable-root publication is pending, ambiguous, or
+// inconsistent so callers fall back to full barriers.
 func (db *DB) durableRootAppliedCommandLSN() uint64 {
 	if db == nil {
 		return 0
@@ -5589,7 +5594,29 @@ func (db *DB) durableRootAppliedCommandLSN() uint64 {
 		db.durableRoot.slotMeta[db.durableRoot.slot] != db.durableRoot.meta {
 		return 0
 	}
-	return db.durableRoot.record.AppliedCommandLSN
+	var (
+		rootCount      int
+		cleanupThrough uint64
+	)
+	for slot := uint64(0); slot < 2; slot++ {
+		commitSeq := db.durableRoot.slotCommit[slot]
+		if commitSeq == 0 {
+			continue
+		}
+		record := db.durableRoot.slotRecord[slot]
+		meta := db.durableRoot.slotMeta[slot]
+		if record.CommitSeq != commitSeq || meta.CommitSeq != commitSeq {
+			return 0
+		}
+		if rootCount == 0 || record.AppliedCommandLSN < cleanupThrough {
+			cleanupThrough = record.AppliedCommandLSN
+		}
+		rootCount++
+	}
+	if rootCount == 0 {
+		return 0
+	}
+	return cleanupThrough
 }
 
 func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool, error) {

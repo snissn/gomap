@@ -53,16 +53,45 @@ func readCommandWALV2PhysicalFrames(segments []logSegment, appliedLSN uint64, ma
 	return readCommandWALV2PhysicalFramesWithCipher(segments, appliedLSN, maxSegmentBytes, nil)
 }
 
+type commandWALV2CoveredTailRepair struct {
+	Path        string
+	CompleteEnd int64
+}
+
 func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) ([]commandWALV2PhysicalFrame, error) {
+	frames, _, err := readCommandWALV2PhysicalFramesWithRepair(segments, appliedLSN, maxSegmentBytes, fc, false)
+	return frames, err
+}
+
+func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher, allowRelaxedCoveredNonActiveTails bool) ([]commandWALV2PhysicalFrame, []commandWALV2CoveredTailRepair, error) {
+	type segmentFirstLSN struct {
+		lane     int
+		seq      uint64
+		firstLSN uint64
+	}
+	type pendingCoveredTornSegment struct {
+		lane          int
+		seq           uint64
+		path          string
+		completeEnd   int64
+		hasProvenance bool
+		err           error
+	}
+
 	activeByLane := commandWALActiveSeqByLane(segments)
 	frames := make([]commandWALV2PhysicalFrame, 0, 64)
+	var (
+		segmentFirstLSNs   []segmentFirstLSN
+		pendingCoveredTorn []pendingCoveredTornSegment
+	)
 	for _, segment := range segments {
 		if segment.valueLog || segment.size == 0 {
 			continue
 		}
 		if !isCommandWALLaneSegment(segment) {
-			return nil, commitlog.ErrCommandWALLegacyPayload
+			return nil, nil, commitlog.ErrCommandWALLegacyPayload
 		}
+		nonActive := segment.seq != activeByLane[segment.lane]
 		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{
 			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 			Cipher:         fc,
@@ -70,10 +99,26 @@ func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN 
 			SegmentID:      uint32(segment.seq),
 		})
 		if err != nil {
-			return nil, err
+			if nonActive && appliedLSN > 0 && allowRelaxedCoveredNonActiveTails &&
+				(errors.Is(err, commitlog.ErrCorrupt) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, commitlog.ErrCommandWALTerminalTail)) {
+				pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
+					lane:        segment.lane,
+					seq:         segment.seq,
+					path:        segment.path,
+					completeEnd: 0,
+					err:         err,
+				})
+				continue
+			}
+			return nil, nil, err
 		}
-		var previousLSN uint64
-		havePreviousLSN := false
+		var (
+			previousLSN      uint64
+			firstCompleteLSN uint64
+			havePreviousLSN  bool
+			hasRelaxedFrame  bool
+			allRelaxed       = true
+		)
 		acceptPhysicalLSN := func(lsn uint64) error {
 			if havePreviousLSN && lsn <= previousLSN {
 				return fmt.Errorf("%w: segment=%s previous=%d current=%d", commitlog.ErrCommandWALDuplicateLSN, filepath.Base(segment.path), previousLSN, lsn)
@@ -86,18 +131,26 @@ func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN 
 			start, offsetErr := reader.Offset()
 			if offsetErr != nil {
 				_ = reader.Close()
-				return nil, offsetErr
+				return nil, nil, offsetErr
 			}
 			env, readErr := reader.ReadCommandFrameV2()
 			if readErr == nil {
 				if lsnErr := acceptPhysicalLSN(env.LSN); lsnErr != nil {
 					_ = reader.Close()
-					return nil, lsnErr
+					return nil, nil, lsnErr
+				}
+				if firstCompleteLSN == 0 {
+					firstCompleteLSN = env.LSN
+				}
+				if env.DurabilityClass == commitlog.CommandDurabilityRelaxed {
+					hasRelaxedFrame = true
+				} else {
+					allRelaxed = false
 				}
 				end, offsetErr := reader.Offset()
 				if offsetErr != nil {
 					_ = reader.Close()
-					return nil, offsetErr
+					return nil, nil, offsetErr
 				}
 				if env.LSN > appliedLSN {
 					frame, frameErr := commandWALV2FrameFromEnvelope(env, commandWALV2Coordinate{
@@ -109,7 +162,7 @@ func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN 
 					})
 					if frameErr != nil {
 						_ = reader.Close()
-						return nil, frameErr
+						return nil, nil, frameErr
 					}
 					frames = append(frames, frame)
 				}
@@ -120,13 +173,26 @@ func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN 
 			}
 			var partial *commitlog.CommandWALIncompleteFrame
 			if errors.As(readErr, &partial) {
-				if segment.seq != activeByLane[segment.lane] {
+				if nonActive {
+					if appliedLSN > 0 && allRelaxed && previousLSN <= appliedLSN &&
+						partial.Envelope.DurabilityClass == commitlog.CommandDurabilityRelaxed &&
+						partial.Envelope.LSN <= appliedLSN {
+						pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
+							lane:          segment.lane,
+							seq:           segment.seq,
+							path:          segment.path,
+							completeEnd:   start,
+							hasProvenance: true,
+							err:           commitlog.ErrCorrupt,
+						})
+						break
+					}
 					_ = reader.Close()
-					return nil, commitlog.ErrCorrupt
+					return nil, nil, commitlog.ErrCorrupt
 				}
 				if lsnErr := acceptPhysicalLSN(partial.Envelope.LSN); lsnErr != nil {
 					_ = reader.Close()
-					return nil, lsnErr
+					return nil, nil, lsnErr
 				}
 				if partial.Envelope.LSN > appliedLSN {
 					frames = append(frames, commandWALV2PhysicalFrame{Envelope: partial.Envelope, Coordinate: commandWALV2Coordinate{Lane: segment.lane, SegmentSequence: segment.seq, StartOffset: start, EndOffset: partial.EndOffset, SourceSegment: segment.path}, Incomplete: true})
@@ -136,42 +202,116 @@ func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN 
 				// makes this incomplete record fatal in the global classifier.
 				continue
 			}
-			if errors.Is(readErr, commitlog.ErrCommandWALTerminalTail) && segment.seq == activeByLane[segment.lane] {
-				tailEnv, end, inspectErr := commitlog.InspectCommandFrameV2TerminalTail(segment.path, start)
-				if inspectErr != nil {
-					_ = reader.Close()
-					return nil, inspectErr
+			if errors.Is(readErr, commitlog.ErrCommandWALTerminalTail) {
+				if !nonActive {
+					tailEnv, end, inspectErr := commitlog.InspectCommandFrameV2TerminalTail(segment.path, start)
+					if inspectErr != nil {
+						_ = reader.Close()
+						return nil, nil, inspectErr
+					}
+					if lsnErr := acceptPhysicalLSN(tailEnv.LSN); lsnErr != nil {
+						_ = reader.Close()
+						return nil, nil, lsnErr
+					}
+					if tailEnv.LSN > appliedLSN {
+						frames = append(frames, commandWALV2PhysicalFrame{
+							Envelope: tailEnv,
+							Coordinate: commandWALV2Coordinate{
+								Lane:            segment.lane,
+								SegmentSequence: segment.seq,
+								StartOffset:     start,
+								EndOffset:       end,
+								SourceSegment:   segment.path,
+							},
+							Incomplete: true,
+						})
+					}
+					break
 				}
-				if lsnErr := acceptPhysicalLSN(tailEnv.LSN); lsnErr != nil {
-					_ = reader.Close()
-					return nil, lsnErr
+				if appliedLSN > 0 && allRelaxed && previousLSN <= appliedLSN {
+					tailRelaxed := false
+					tailValid := true
+					if tailEnv, _, inspectErr := commitlog.InspectCommandFrameV2TerminalTail(segment.path, start); inspectErr == nil {
+						if tailEnv.DurabilityClass != commitlog.CommandDurabilityRelaxed || tailEnv.LSN > appliedLSN {
+							tailValid = false
+						} else {
+							tailRelaxed = true
+						}
+					}
+					hasProvenance := hasRelaxedFrame || tailRelaxed
+					if tailValid && (hasProvenance || (allowRelaxedCoveredNonActiveTails && !havePreviousLSN)) {
+						pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
+							lane:          segment.lane,
+							seq:           segment.seq,
+							path:          segment.path,
+							completeEnd:   start,
+							hasProvenance: hasProvenance,
+							err:           readErr,
+						})
+						break
+					}
 				}
-				if tailEnv.LSN > appliedLSN {
-					frames = append(frames, commandWALV2PhysicalFrame{
-						Envelope: tailEnv,
-						Coordinate: commandWALV2Coordinate{
-							Lane:            segment.lane,
-							SegmentSequence: segment.seq,
-							StartOffset:     start,
-							EndOffset:       end,
-							SourceSegment:   segment.path,
-						},
-						Incomplete: true,
-					})
-				}
+				_ = reader.Close()
+				return nil, nil, readErr
+			}
+			if nonActive && appliedLSN > 0 && allRelaxed && previousLSN <= appliedLSN &&
+				(errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, commitlog.ErrCorrupt)) &&
+				(hasRelaxedFrame || (allowRelaxedCoveredNonActiveTails && !havePreviousLSN)) {
+				pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
+					lane:          segment.lane,
+					seq:           segment.seq,
+					path:          segment.path,
+					completeEnd:   start,
+					hasProvenance: hasRelaxedFrame,
+					err:           readErr,
+				})
 				break
 			}
 			_ = reader.Close()
-			return nil, readErr
+			return nil, nil, readErr
 		}
 		if err := reader.Close(); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if firstCompleteLSN != 0 {
+			segmentFirstLSNs = append(segmentFirstLSNs, segmentFirstLSN{
+				lane:     segment.lane,
+				seq:      segment.seq,
+				firstLSN: firstCompleteLSN,
+			})
+		}
+	}
+	var coveredRepairs []commandWALV2CoveredTailRepair
+	if len(pendingCoveredTorn) > 0 {
+		coveredRepairs = make([]commandWALV2CoveredTailRepair, 0, len(pendingCoveredTorn))
+		for _, candidate := range pendingCoveredTorn {
+			var minLaterFirstLSN uint64
+			for _, seg := range segmentFirstLSNs {
+				if seg.lane == candidate.lane && seg.seq > candidate.seq {
+					if minLaterFirstLSN == 0 || seg.firstLSN < minLaterFirstLSN {
+						minLaterFirstLSN = seg.firstLSN
+					}
+				}
+			}
+			if minLaterFirstLSN > 0 {
+				// A later segment in the same lane starting at <= appliedLSN+1
+				// proves every frame in this earlier segment has LSN <= appliedLSN.
+				if minLaterFirstLSN > appliedLSN+1 {
+					return nil, nil, candidate.err
+				}
+			} else if !candidate.hasProvenance {
+				return nil, nil, candidate.err
+			}
+			coveredRepairs = append(coveredRepairs, commandWALV2CoveredTailRepair{
+				Path:        candidate.path,
+				CompleteEnd: candidate.completeEnd,
+			})
 		}
 	}
 	sort.SliceStable(frames, func(i, j int) bool {
 		return frames[i].Envelope.LSN < frames[j].Envelope.LSN
 	})
-	return frames, nil
+	return frames, coveredRepairs, nil
 }
 
 type commandWALV2Classification struct {
@@ -415,6 +555,61 @@ func repairCommandWALV2Suffix(walDir string, classification commandWALV2Classifi
 	}
 	completeStage()
 	return diagnostic, nil
+}
+
+// repairCommandWALV2CoveredRelaxedTails truncates and syncs non-active relaxed
+// WAL segments whose frames are already covered by the durable root so
+// subsequent journal open and covered-segment cleanup observe complete files.
+func repairCommandWALV2CoveredRelaxedTails(walDir string, repairs []commandWALV2CoveredTailRepair, readOnly bool) error {
+	if len(repairs) == 0 {
+		return nil
+	}
+	if readOnly {
+		return ErrRecoveryRequired
+	}
+	for _, rep := range repairs {
+		err := truncateAndSyncCommandWALV2(walDir, rep.Path, rep.CompleteEnd, commandWALV2TruncatePlan{
+			pathMode:      commandWALV2TruncateRetained,
+			retainedFloor: rep.CompleteEnd,
+		})
+		if err != nil && rep.CompleteEnd == 0 && (errors.Is(err, commitlog.ErrCorrupt) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			// A proven-covered non-active relaxed segment with zero retained
+			// frames may have a torn fixed-WAL container header/reserve that
+			// LogicalFileSize/TruncateLogicalFile cannot rewrite in-place.
+			// Truncating directly to 0 bytes leaves an empty segment that
+			// journal open and covered-prefix cleanup handle cleanly.
+			err = truncateCorruptCoveredSegmentToZero(walDir, rep.Path)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return syncDeletionNamespaceDirectory(walDir, durabilitycut.ResourceCommandWAL)
+}
+
+func truncateCorruptCoveredSegmentToZero(walDir, path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return errors.Join(err, ErrRecoveryRequired)
+	}
+	err = f.Truncate(0)
+	if err == nil {
+		err = durabilitycut.EmitPath(durabilitycut.BeforeDependencyFileSync, durabilitycut.ResourceCommandWAL, walDir, path)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		err = durabilitycut.EmitPath(durabilitycut.AfterDependencyFileSync, durabilitycut.ResourceCommandWAL, walDir, path)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return errors.Join(err, ErrRecoveryRequired)
+	}
+	if closeErr != nil {
+		return errors.Join(closeErr, ErrRecoveryRequired)
+	}
+	return nil
 }
 
 // commandWALV2RetainedRepairFloors derives the lowest safe size for every
