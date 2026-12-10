@@ -10819,6 +10819,7 @@ type DB struct {
 	testBeforeCheckpointFrontierCapture func()
 	testAfterCheckpointFrontierCapture  func()
 	testBeforeCheckpointFrontierDrain   func()
+	testOnCOWGenerationBurstDeferred    func()
 	testRetainedPruneScanHook           func(context.Context, string) error
 	testRetainedPruneQuietWaitExitHook  func(retainedPruneQuietWaitResult)
 	testSkipRetainedPrune               bool
@@ -20573,11 +20574,13 @@ func (db *DB) maintainCOWGenerationPressure() (retry bool, allocation *cowGenera
 }
 
 const (
-	// cowGenerationDurableBurstQuietWindow paces opportunistic durable COW
-	// generation drains during active Command WAL write bursts while all COW
-	// budgets retain >50% headroom, avoiding ext4 fsync/fdatasync contention.
-	// Only large-generation/standalone-sized budgets (>=128 MiB generation and
-	// >=1 GiB total) defer; tight-generation configs retain prompt progress.
+	// cowGenerationDurableBurstQuietWindow paces opportunistic COW generation
+	// drains during active write bursts for durable Command WAL and NoWAL
+	// profiles (excluding command_wal_relaxed) while all COW budgets retain
+	// >50% headroom, avoiding mid-burst fsync/fdatasync contention and
+	// finish-line Checkpoint() races. Only large-generation/standalone-sized
+	// budgets (>=128 MiB generation and >=1 GiB total) defer; tight-generation
+	// configs retain prompt progress.
 	cowGenerationDurableBurstQuietWindow        = 250 * time.Millisecond
 	cowGenerationDurableBurstMinDelay           = 10 * time.Millisecond
 	cowGenerationDurableBurstMinGenerationBytes = 128 << 20
@@ -20636,7 +20639,7 @@ func cowGenerationDurableBurstDeferRemaining(db *DB) (time.Duration, bool) {
 	if db == nil || db.cow == nil || db.cow.budget == nil || db.closing.Load() {
 		return 0, false
 	}
-	if !db.externalCommandWAL || db.relaxedSync {
+	if db.externalCommandWAL && db.relaxedSync {
 		return 0, false
 	}
 	if db.cow.refreshRequired.Load() {
@@ -20764,6 +20767,9 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 		}
 	} else if delay, deferBurst := cowGenerationDurableBurstDeferRemaining(db); deferBurst {
 		s.armTimer(delay, true)
+		if hook := db.testOnCOWGenerationBurstDeferred; hook != nil {
+			hook()
+		}
 		return
 	}
 	retry, allocation := db.maintainCOWGenerationPressure()
