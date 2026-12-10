@@ -182,6 +182,13 @@ func (c *Collection) prepareColumnSourceDirectoryReachabilityAtSnapshotV2(ctx co
 			}
 			return e
 		}},
+		{columnManifestAggregateRollupRecordPrefixBytes, func(key, value []byte) error {
+			r, e := decodeColumnManifestAggregateRollupRecordForScan(key, value, cfg.AssetManager.Namespace, header.Generation, "")
+			if e == nil {
+				view.AggregateRollups = append(view.AggregateRollups, r)
+			}
+			return e
+		}},
 		{columnManifestDictionaryCodesRecordPrefixBytes, func(key, value []byte) error {
 			r, e := decodeColumnManifestDictionaryCodesRecordForScan(key, value, cfg.AssetManager.Namespace, header.Generation, &live, "")
 			if e == nil {

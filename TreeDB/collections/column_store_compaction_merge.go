@@ -276,6 +276,26 @@ func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, e
 			rawSuperseded = append(rawSuperseded, vecRefs...)
 			continue
 		}
+		if bytes.HasPrefix(rec.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			rollup, err := decodeColumnManifestAggregateRollupRecord(rec.key, rec.value)
+			if err != nil {
+				return nil, nil, err
+			}
+			drop := false
+			for gen := range exclude {
+				if gen <= rollup.CoveredGeneration {
+					drop = true
+					break
+				}
+			}
+			if drop {
+				rawSuperseded = append(rawSuperseded, rollup.AssetRef)
+				continue
+			}
+			retainedRefs[rollup.AssetRef] = struct{}{}
+			retained = append(retained, rec)
+			continue
+		}
 		if bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) ||
 			bytes.HasPrefix(rec.key, columnManifestAggregateMetadataRecordPrefixBytes) ||
 			bytes.HasPrefix(rec.key, columnManifestDictionaryCodesRecordPrefixBytes) ||

@@ -999,7 +999,7 @@ func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotViewWithMa
 	if !ok {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata %q does not match physical query shape", ErrColumnQueryPlanUnsupported, req.AggregateMetadataName)
 	}
-	refs := columnPhysicalQueryAggregateMetadataRefs(view.AggregateMetadata, aggregate.Name)
+	refs, _ := resolveColumnPhysicalQueryAggregateMetadataRefs(view, aggregate.Name)
 	if len(refs) == 0 {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata %q has no physical asset refs", ErrColumnQueryPlanUnsupported, aggregate.Name)
 	}
@@ -1250,8 +1250,8 @@ func (c *Collection) RunColumnPhysicalQueryParallel(req ColumnPhysicalQueryReque
 		if !ok {
 			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata %q does not match physical query shape", ErrColumnQueryPlanUnsupported, req.AggregateMetadataName)
 		}
-		refs := columnPhysicalQueryAggregateMetadataRefs(view.AggregateMetadata, aggregate.Name)
-		if len(refs) <= 1 {
+		perPartRefs := columnPhysicalQueryAggregateMetadataRefs(view.AggregateMetadata, aggregate.Name)
+		if len(perPartRefs) <= 1 {
 			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel physical column query requires more than one asset ref", ErrColumnQueryPlanUnsupported)
 		}
 		return c.runColumnPhysicalQueryAggregateMetadataInSnapshotViewWithMaxWorkers(view, req, maxWorkers)

@@ -272,7 +272,7 @@ func physicalAccountingFromScanView(ctx context.Context, view columnPhysicalScan
 		ManifestRecords:            view.Diagnostics.ManifestRecords,
 		RowAssetRefs:               len(view.AssetRefs),
 		TypedColumnPartRefs:        len(view.TypedColumnPartRefs),
-		AggregateMetadataRefs:      len(view.AggregateMetadata),
+		AggregateMetadataRefs:      len(view.AggregateMetadata) + len(view.AggregateRollups),
 		DictionaryCodeRefs:         len(view.DictionaryCodes),
 		Int64ValueRefs:             len(view.Int64Values),
 		GraphAssetRefs:             len(view.GraphAssetRefs),
@@ -339,6 +339,14 @@ func physicalAccountingFromScanView(ctx context.Context, view columnPhysicalScan
 			Ref:   columnStorePhysicalAssetRefAccounting(asset.AssetRef),
 			Bytes: positiveColumnStorePhysicalAccountingBytes(asset.AssetRef.Length),
 			Name:  asset.Name,
+		})
+	}
+	for _, rollup := range view.AggregateRollups {
+		addKind(rollup.AssetRef, 0, &out.Totals.AggregateMetadataBytes)
+		out.SidecarAssets = append(out.SidecarAssets, ColumnStorePhysicalAssetAccounting{
+			Ref:   columnStorePhysicalAssetRefAccounting(rollup.AssetRef),
+			Bytes: positiveColumnStorePhysicalAccountingBytes(rollup.AssetRef.Length),
+			Name:  rollup.Name,
 		})
 	}
 	for _, asset := range view.DictionaryCodes {

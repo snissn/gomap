@@ -49,6 +49,10 @@ func typedGraphOwnerRefs(records []columnManifestRecord, generation uint64, name
 			var sidecar columnManifestAggregateMetadataSnapshot
 			sidecar, err = decodeColumnManifestAggregateMetadataRecord(record.key, record.value)
 			ref = sidecar.AssetRef
+		case bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes):
+			var rollup columnManifestAggregateRollupSnapshot
+			rollup, err = decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			ref = rollup.AssetRef
 		case bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes):
 			var sidecar columnManifestDictionaryCodesSnapshot
 			sidecar, err = decodeColumnManifestDictionaryCodesRecord(record.key, record.value)

@@ -4828,6 +4828,26 @@ same manifest publication; existing exact GC can reclaim the whole file only
 when captured/fallback/reader/construction pins also allow deletion. Older
 manifests retain their own references and ownership records.
 
+Insert-only typed collections with declared aggregate metadata may additionally
+persist a generation-level consolidated aggregate rollup record under the
+private key `\x07column-manifest/v1/aggregate-rollup/` followed by the aggregate
+name (sorting after `\x06` segment-ownership markers and before `\x11` V2 source
+directory nodes). The big-endian value has magic `TCMR` (`0x54434d52`), version
+`1`, the aggregate name, `covered_generation`, `covered_part_count` (`>= 2`),
+`covered_rows`, `covered_parts_digest` (xxHash64 over strictly sorted
+`(generation, part_id, rows)` of the covered per-part aggregate metadata
+records), and the `ColumnAssetRef` + byte length of a single consolidated `TCAM`
+asset encoded with `PartID = 1 << 62` (`columnAggregateMetadataConsolidatedPartID`)
+and `Generation = covered_generation`. It is included in the ordinary manifest
+checksum, durable closure, reachability, segment-ownership witness set, and
+asset rewrite remapping. Insert-only appends retain valid `TCMR` records so
+queries read the consolidated `TCAM` plus only post-consolidation delta parts;
+non-insert mutations (`Update`/`Delete`), compaction of covered generations, or
+removed aggregate definitions drop the record. Rollup eligibility fails closed
+to per-part `TCAM` execution on any coverage, row-sum, or digest mismatch, while
+a corrupted payload in a validated consolidated `TCAM` asset fails closed with a
+decode error.
+
 The reused allocator uses IDs 2 through 1,048,575, excluding legacy file 1 and
 the direct-view reserved band. Its high-water cache is only a hint. On exhaustion,
 the existing sorted listing finds an absent low-band ID; exclusive creation

@@ -829,6 +829,14 @@ func columnStoreCompactionAllSupersededRefs(records []columnManifestRecord, acti
 			}
 			continue
 		}
+		if bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				return nil, err
+			}
+			appendUnique(rollup.AssetRef)
+			continue
+		}
 		if !bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes) &&
 			!bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes) &&
 			!bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes) &&
@@ -847,6 +855,14 @@ func columnStoreCompactionAllSupersededRefs(records []columnManifestRecord, acti
 func columnStoreCompactionRefsFromManifestRecords(records []columnManifestRecord) []ColumnAssetRef {
 	refs := make([]ColumnAssetRef, 0, len(records))
 	for _, record := range records {
+		if bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+			rollup, err := decodeColumnManifestAggregateRollupRecord(record.key, record.value)
+			if err != nil {
+				continue
+			}
+			refs = append(refs, rollup.AssetRef)
+			continue
+		}
 		if !bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes) &&
 			!bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes) &&
 			!bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes) &&

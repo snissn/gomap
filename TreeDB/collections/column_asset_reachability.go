@@ -452,6 +452,21 @@ func (c *Collection) planColumnAssetReachabilityOnce(ctx context.Context, opts c
 			input.recoveryBytes = addColumnAssetReachabilityBytes(input.recoveryBytes, positiveColumnAssetReachabilityLength(metadataRef.AssetRef.Length))
 		}
 	}
+	for i, rollupRef := range view.AggregateRollups {
+		if i%columnAssetReachabilityContextCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return columnAssetReachabilityPlanIdentity(input), input.refs, err
+			}
+		}
+		if input.addRef(rollupRef.AssetRef, ColumnAssetReachabilitySourceActiveManifest) {
+			input.activeRefs++
+			input.activeBytes = addColumnAssetReachabilityBytes(input.activeBytes, positiveColumnAssetReachabilityLength(rollupRef.AssetRef.Length))
+		}
+		if input.addRef(rollupRef.AssetRef, ColumnAssetReachabilitySourceRecoveryManifest) {
+			input.recoveryRefs++
+			input.recoveryBytes = addColumnAssetReachabilityBytes(input.recoveryBytes, positiveColumnAssetReachabilityLength(rollupRef.AssetRef.Length))
+		}
+	}
 	for i, dictionaryRef := range view.DictionaryCodes {
 		if i%columnAssetReachabilityContextCheckInterval == 0 {
 			if err := ctx.Err(); err != nil {
@@ -564,7 +579,7 @@ func (c *Collection) columnAssetReachabilityOlderSnapshotPinned(planCommitSeq ui
 }
 
 func columnAssetReachabilityInputFromSnapshotView(view columnPhysicalScanSnapshotView, opts columnAssetReachabilityOptionsInternal) columnAssetReachabilityInput {
-	expectedRefs := len(view.AssetRefs) + len(view.TypedColumnPartRefs) + len(view.AggregateMetadata) + len(view.DictionaryCodes) + len(view.Int64Values) + len(view.GraphAssetRefs) + len(opts.CandidateRefs) + len(opts.PendingRefs) + len(opts.PreparedRefs) + len(opts.PreparedQueryRefs) + len(opts.QuarantineRefs) + len(opts.PinnedRefs)
+	expectedRefs := len(view.AssetRefs) + len(view.TypedColumnPartRefs) + len(view.AggregateMetadata) + len(view.AggregateRollups) + len(view.DictionaryCodes) + len(view.Int64Values) + len(view.GraphAssetRefs) + len(opts.CandidateRefs) + len(opts.PendingRefs) + len(opts.PreparedRefs) + len(opts.PreparedQueryRefs) + len(opts.QuarantineRefs) + len(opts.PinnedRefs)
 	input := columnAssetReachabilityInput{
 		rootDir:           view.ColumnAssetRootDir,
 		collection:        view.CollectionName,

@@ -185,7 +185,43 @@ func (s *nativeSourceRequirementStreamV2) Lookup(query rootpublication.StableLog
 	case ColumnAssetKindTCS1PartImage, ColumnAssetKindTCS1TypedColumnPart, ColumnAssetKindTCS1HNSWSearchPack:
 		prefix = columnManifestPartRecordPrefixBytes
 	case ColumnAssetKindTCS1AggregateMetadata:
-		prefix = columnManifestAggregateMetadataRecordPrefixBytes
+		if query.PartID == columnAggregateMetadataConsolidatedPartID {
+			rollupVisit := func(record columnManifestRecord) error {
+				if !bytes.HasPrefix(record.key, columnManifestAggregateRollupRecordPrefixBytes) {
+					return nil
+				}
+				return s.decode(record, nil, func(candidate rootpublication.StableLogicalObligation) error {
+					if !sameSourceRequirementIdentityV2(candidate, query) {
+						return nil
+					}
+					if found && value != candidate {
+						return rootpublication.ErrResourceConflict
+					}
+					value, found = query, true
+					value.Checksum, value.Digest = candidate.Checksum, candidate.Digest
+					return nil
+				})
+			}
+			if err = s.scan(&s.point, columnManifestAggregateRollupRecordPrefixBytes, prefixEnd(columnManifestAggregateRollupRecordPrefixBytes), rollupVisit); err != nil {
+				return
+			}
+			for i, r := range s.suffix {
+				latest := true
+				for j := i + 1; j < len(s.suffix); j++ {
+					if bytes.Equal(r.key, s.suffix[j].key) {
+						latest = false
+						break
+					}
+				}
+				if latest {
+					if err = rollupVisit(r); err != nil {
+						return
+					}
+				}
+			}
+		} else {
+			prefix = columnManifestAggregateMetadataRecordPrefixBytes
+		}
 	case ColumnAssetKindTCS1DictionaryCodes:
 		prefix = columnManifestDictionaryCodesRecordPrefixBytes
 	case ColumnAssetKindTCS1Int64Values:
