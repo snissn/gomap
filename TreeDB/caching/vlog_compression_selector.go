@@ -2095,6 +2095,11 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 		k = valuelog.MaxFrameK
 	case db != nil && paused && db.disableJournal:
 		k = valuelog.MaxFrameK
+	case db != nil && normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff:
+		// Explicit compression-off mode should still coalesce records into grouped
+		// uncompressed frames (bounded below by the durable byte target or live
+		// leaf-log cap) instead of falling back to small default raw K=8/16.
+		k = valuelog.MaxFrameK
 	case db != nil:
 		if cur := int(db.valueLogDictCurrentK.Load()); cur > 1 {
 			k = cur
