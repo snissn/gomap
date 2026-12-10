@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
@@ -997,11 +999,90 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 		return err
 	}
 	activeByLane := commandWALActiveSeqByLane(segments)
-	s.decisions = make([]commandWALSegmentCleanupDecision, 0, len(segments))
+	cmdSegments := make([]logSegment, 0, len(segments))
 	for _, seg := range segments {
 		if !seg.valueLog && isCommandWALLaneSegment(seg) {
+			cmdSegments = append(cmdSegments, seg)
+		}
+	}
+	s.decisions = make([]commandWALSegmentCleanupDecision, 0, len(cmdSegments))
+	workers := runtime.GOMAXPROCS(0)
+	if s.beforeSegment != nil || len(cmdSegments) < 2 || workers <= 1 {
+		for _, seg := range cmdSegments {
 			if err := s.scanSegment(seg, seg.seq == activeByLane[seg.lane], nil); err != nil {
 				s.hardErr = errors.Join(s.hardErr, err)
+			}
+		}
+		return nil
+	}
+	if workers > len(cmdSegments) {
+		workers = len(cmdSegments)
+	}
+	type segResult struct {
+		decision    commandWALSegmentCleanupDecision
+		hasDecision bool
+		hardErr     error
+		lineageErr  error
+		seenLSNs    map[uint64]struct{}
+	}
+	results := make([]segResult, len(cmdSegments))
+	var wg sync.WaitGroup
+	var nextIdx atomic.Int64
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(cmdSegments) {
+					return
+				}
+				seg := cmdSegments[idx]
+				active := seg.seq == activeByLane[seg.lane]
+				local := commandWALCleanupScan{
+					maxSegmentBytes: s.maxSegmentBytes,
+					options:         s.options,
+					capturedJournal: s.capturedJournal,
+					cipher:          s.cipher,
+				}
+				if s.options.seenLSNs != nil {
+					local.options.seenLSNs = make(map[uint64]struct{})
+				}
+				if err := local.scanSegment(seg, active, nil); err != nil {
+					local.hardErr = errors.Join(local.hardErr, err)
+				}
+				res := segResult{
+					hardErr:    local.hardErr,
+					lineageErr: local.lineageErr,
+					seenLSNs:   local.options.seenLSNs,
+				}
+				if len(local.decisions) == 1 {
+					res.decision = local.decisions[0]
+					res.hasDecision = true
+				}
+				results[idx] = res
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range results {
+		res := &results[i]
+		if res.hasDecision {
+			s.decisions = append(s.decisions, res.decision)
+		}
+		if res.hardErr != nil {
+			s.hardErr = errors.Join(s.hardErr, res.hardErr)
+		}
+		if res.lineageErr != nil {
+			s.lineageErr = errors.Join(s.lineageErr, res.lineageErr)
+		}
+		if s.options.seenLSNs != nil && len(res.seenLSNs) > 0 {
+			for lsn := range res.seenLSNs {
+				if _, dup := s.options.seenLSNs[lsn]; dup {
+					s.lineageErr = errors.Join(s.lineageErr, fmt.Errorf("scan command WAL segment %s: %w: lsn %d", filepath.Base(cmdSegments[i].path), commitlog.ErrCommandWALDuplicateLSN, lsn))
+					continue
+				}
+				s.options.seenLSNs[lsn] = struct{}{}
 			}
 		}
 	}
