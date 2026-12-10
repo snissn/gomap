@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -768,7 +769,226 @@ func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, e
 	return result, nil
 }
 
+const (
+	columnAggregateMetadataAutoBytesPerWorker = uint64(256 << 10) // 256 KiB of TCAM metadata per worker
+	columnAggregateMetadataAutoFilesPerWorker = 4                 // hide cold multi-file open/read latency
+)
+
+func columnAggregateMetadataDistinctFileRuns(refs []columnManifestAggregateMetadataSnapshot) int {
+	if len(refs) == 0 {
+		return 0
+	}
+	runs := 1
+	prev := refs[0].AssetRef.FileID
+	for i := 1; i < len(refs); i++ {
+		if refs[i].AssetRef.FileID != prev {
+			runs++
+			prev = refs[i].AssetRef.FileID
+		}
+	}
+	return runs
+}
+
+func columnAggregateMetadataWorkerCount(refCount, maxWorkers int, serialOnly bool) int {
+	if refCount <= 1 || serialOnly {
+		return 1
+	}
+	workers := maxWorkers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers <= 1 {
+		return 1
+	}
+	workers = columnPhysicalQueryParallelWorkerCount(workers, refCount)
+	if workers < 1 {
+		return 1
+	}
+	return workers
+}
+
+func columnAggregateMetadataWorkerCountForRefs(refs []columnManifestAggregateMetadataSnapshot, maxWorkers int, serialOnly bool) int {
+	if len(refs) <= 1 || serialOnly {
+		return 1
+	}
+	if maxWorkers > 0 {
+		return columnAggregateMetadataWorkerCount(len(refs), maxWorkers, false)
+	}
+	var totalBytes uint64
+	for _, ref := range refs {
+		totalBytes += uint64(ref.AssetRef.Length)
+	}
+	desired := 1
+	if totalBytes >= 2*columnAggregateMetadataAutoBytesPerWorker {
+		bytesWorkers := int((totalBytes + columnAggregateMetadataAutoBytesPerWorker - 1) / columnAggregateMetadataAutoBytesPerWorker)
+		if bytesWorkers > desired {
+			desired = bytesWorkers
+		}
+	}
+	fileRuns := columnAggregateMetadataDistinctFileRuns(refs)
+	if fileRuns >= 2*columnAggregateMetadataAutoFilesPerWorker {
+		fileWorkers := fileRuns / columnAggregateMetadataAutoFilesPerWorker
+		if fileWorkers > desired {
+			desired = fileWorkers
+		}
+	}
+	if desired <= 1 {
+		return 1
+	}
+	capWorkers := runtime.GOMAXPROCS(0)
+	if desired > capWorkers {
+		desired = capWorkers
+	}
+	return columnAggregateMetadataWorkerCount(len(refs), desired, false)
+}
+
+func partitionColumnAggregateMetadataRefs(refs []columnManifestAggregateMetadataSnapshot, workers int) [][]columnManifestAggregateMetadataSnapshot {
+	if len(refs) == 0 {
+		return nil
+	}
+	if workers <= 1 || len(refs) <= 1 {
+		return [][]columnManifestAggregateMetadataSnapshot{refs}
+	}
+	if workers > len(refs) {
+		workers = len(refs)
+	}
+
+	// Prefer contiguous FileID-run grouping so refs sharing a segment file stay
+	// on the same worker (avoiding duplicate segment opens across workers).
+	type refRun struct {
+		start int
+		end   int
+	}
+	runs := make([]refRun, 0, workers)
+	runStart := 0
+	for i := 1; i < len(refs); i++ {
+		if refs[i].AssetRef.FileID != refs[runStart].AssetRef.FileID {
+			runs = append(runs, refRun{start: runStart, end: i})
+			runStart = i
+		}
+	}
+	runs = append(runs, refRun{start: runStart, end: len(refs)})
+
+	if len(runs) >= workers {
+		partitions := make([][]columnManifestAggregateMetadataSnapshot, 0, workers)
+		runIdx := 0
+		remainingRefs := len(refs)
+		for w := 0; w < workers && runIdx < len(runs); w++ {
+			remainingWorkers := workers - w
+			if remainingWorkers == 1 {
+				partitions = append(partitions, refs[runs[runIdx].start:])
+				break
+			}
+			partStart := runs[runIdx].start
+			partRefs := 0
+			target := (remainingRefs + remainingWorkers - 1) / remainingWorkers
+			maxRunIdx := len(runs) - (remainingWorkers - 1)
+			for runIdx < maxRunIdx {
+				runLen := runs[runIdx].end - runs[runIdx].start
+				if partRefs > 0 && partRefs+runLen > target {
+					break
+				}
+				partRefs += runLen
+				runIdx++
+				if partRefs >= target {
+					break
+				}
+			}
+			partEnd := runs[runIdx-1].end
+			partitions = append(partitions, refs[partStart:partEnd])
+			remainingRefs -= partRefs
+		}
+		return partitions
+	}
+
+	// Fallback when multiple parts share fewer segment files than workers:
+	// split contiguous ref ranges evenly so multi-part single-file DBs still
+	// parallelize decode and accumulation across cores.
+	partitions := make([][]columnManifestAggregateMetadataSnapshot, 0, workers)
+	base := len(refs) / workers
+	rem := len(refs) % workers
+	offset := 0
+	for w := 0; w < workers; w++ {
+		size := base
+		if w < rem {
+			size++
+		}
+		if size == 0 {
+			continue
+		}
+		partitions = append(partitions, refs[offset:offset+size])
+		offset += size
+	}
+	return partitions
+}
+
+type columnAggregateMetadataPartitionStats struct {
+	physicalBytes  int64
+	decodedBytes   uint64
+	mappedBytes    uint64
+	heapCopyBytes  uint64
+	metadataHits   int
+	metadataMisses int
+	cacheHits      uint64
+	cacheMisses    uint64
+}
+
+func runColumnAggregateMetadataPartition(
+	view columnPhysicalScanSnapshotView,
+	req ColumnPhysicalQueryRequest,
+	aggregate ColumnAggregateMetadata,
+	refs []columnManifestAggregateMetadataSnapshot,
+	shouldCancel func() bool,
+) (*columnPhysicalQueryMetadataAccumulator, columnAggregateMetadataPartitionStats, error) {
+	readCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
+	if err != nil {
+		return nil, columnAggregateMetadataPartitionStats{}, err
+	}
+	readCache.returnViews = true
+	defer func() { _ = readCache.close() }()
+
+	acc := newColumnPhysicalQueryMetadataAccumulator(req.Kind)
+	var stats columnAggregateMetadataPartitionStats
+	var rawScratch []byte
+	for _, metadataRef := range refs {
+		if shouldCancel != nil && shouldCancel() {
+			stats.cacheHits = readCache.hits
+			stats.cacheMisses = readCache.misses
+			return acc, stats, errColumnPhysicalScanCancelled
+		}
+		raw, err := readCache.read(metadataRef.AssetRef, rawScratch)
+		stats.cacheHits = readCache.hits
+		stats.cacheMisses = readCache.misses
+		if err != nil {
+			stats.metadataMisses++
+			return acc, stats, fmt.Errorf("collections: aggregate metadata read %q generation=%d part_id=%d: %w", metadataRef.Name, metadataRef.AssetRef.Generation, metadataRef.AssetRef.PartID, err)
+		}
+		rawScratch = raw
+		stats.physicalBytes += int64(len(raw))
+		stats.decodedBytes += uint64(len(raw))
+		if readCache.lastView {
+			stats.mappedBytes += uint64(len(raw))
+		} else {
+			stats.heapCopyBytes += uint64(len(raw))
+		}
+		if _, _, planMismatch, err := decodeColumnAggregateMetadataAssetInto(raw, metadataRef.AssetRef, view.FullConfig, view.CollectionName, aggregate, req, acc); err != nil {
+			if !planMismatch {
+				stats.metadataMisses++
+			}
+			return acc, stats, err
+		}
+		stats.metadataHits++
+	}
+	stats.cacheHits = readCache.hits
+	stats.cacheMisses = readCache.misses
+	return acc, stats, nil
+}
+
 func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotView(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
+	return c.runColumnPhysicalQueryAggregateMetadataInSnapshotViewWithMaxWorkers(view, req, 0)
+}
+
+func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotViewWithMaxWorkers(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest, maxWorkers int) (ColumnPhysicalQueryResult, error) {
 	if view.rlsEnforced {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
 	}
@@ -783,20 +1003,20 @@ func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotView(view 
 	if len(refs) == 0 {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata %q has no physical asset refs", ErrColumnQueryPlanUnsupported, aggregate.Name)
 	}
-	readCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
-	if err != nil {
-		return ColumnPhysicalQueryResult{}, err
+	serialOnly := view.nativePhysical != nil
+	workers := columnAggregateMetadataWorkerCountForRefs(refs, maxWorkers, serialOnly)
+	var partitions [][]columnManifestAggregateMetadataSnapshot
+	if workers >= 2 {
+		partitions = partitionColumnAggregateMetadataRefs(refs, workers)
+		workers = len(partitions)
 	}
-	readCache.returnViews = true
-	defer func() { _ = readCache.close() }()
-	acc := newColumnPhysicalQueryMetadataAccumulator(req.Kind)
+
 	predicateDiagnostics := newColumnPhysicalQueryPredicateDiagnosticPlan(req)
-	var rawScratch []byte
 	start := time.Now()
 	diag := columnPhysicalQueryDiagnosticsFromScan(view.Diagnostics)
 	diag.StorageSource = ColumnPhysicalQueryStorageSourceAggregateMetadata
 	diag.FallbackReason = ColumnPhysicalQueryFallbackNone
-	diag.WorkerCount = 1
+	diag.WorkerCount = workers
 	projectedColumns := 2
 	if req.Kind == ColumnPhysicalQueryGroupCount {
 		projectedColumns = 1
@@ -804,36 +1024,70 @@ func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotView(view 
 	diag.ProjectedColumns = columnPhysicalQueryDiagnosticProjectedColumns(predicateDiagnostics, projectedColumns)
 	diag.ColumnAssetReadIntegrity = columnAssetReadIntegrityLabel(req.ColumnAssetReadIntegrity)
 	diag.ScheduledGranules = len(refs)
-	for _, metadataRef := range refs {
-		raw, err := readCache.read(metadataRef.AssetRef, rawScratch)
-		diag.SegmentFileCacheHits = readCache.hits
-		diag.SegmentFileCacheMisses = readCache.misses
-		if err != nil {
-			diag.MetadataMisses++
-			return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("collections: aggregate metadata read %q generation=%d part_id=%d: %w", metadataRef.Name, metadataRef.AssetRef.Generation, metadataRef.AssetRef.PartID, err)
+
+	var acc *columnPhysicalQueryMetadataAccumulator
+	var firstErr error
+	if workers == 1 {
+		var stats columnAggregateMetadataPartitionStats
+		acc, stats, firstErr = runColumnAggregateMetadataPartition(view, req, aggregate, refs, nil)
+		diag.PhysicalBytesScanned += stats.physicalBytes
+		diag.DecodedMetadataBytes += stats.decodedBytes
+		diag.MappedBytes += stats.mappedBytes
+		diag.HeapCopyBytes += stats.heapCopyBytes
+		diag.MetadataHits += stats.metadataHits
+		diag.MetadataMisses += stats.metadataMisses
+		diag.SegmentFileCacheHits += stats.cacheHits
+		diag.SegmentFileCacheMisses += stats.cacheMisses
+		if firstErr != nil {
+			return ColumnPhysicalQueryResult{Diagnostics: diag}, firstErr
 		}
-		rawScratch = raw
-		diag.PhysicalBytesScanned += int64(len(raw))
-		diag.DecodedMetadataBytes += uint64(len(raw))
-		if readCache.lastView {
-			diag.MappedBytes += uint64(len(raw))
-		} else {
-			diag.HeapCopyBytes += uint64(len(raw))
+	} else {
+		type workerResult struct {
+			acc   *columnPhysicalQueryMetadataAccumulator
+			stats columnAggregateMetadataPartitionStats
+			err   error
 		}
-		asset, err := decodeColumnAggregateMetadataAsset(raw, metadataRef.AssetRef, view.FullConfig, view.CollectionName, aggregate.Name)
-		if err != nil {
-			diag.MetadataMisses++
-			return ColumnPhysicalQueryResult{Diagnostics: diag}, err
+		results := make([]workerResult, workers)
+		var cancel atomic.Bool
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				wAcc, wStats, wErr := runColumnAggregateMetadataPartition(view, req, aggregate, partitions[w], cancel.Load)
+				if wErr != nil {
+					cancel.Store(true)
+				}
+				results[w] = workerResult{acc: wAcc, stats: wStats, err: wErr}
+			}()
 		}
-		if asset.GroupColumn != req.GroupColumn || asset.ValueColumn != req.ValueColumn {
-			return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("%w: aggregate metadata %q columns %s/%s do not match query %s/%s", ErrColumnQueryPlanUnsupported, aggregate.Name, asset.GroupColumn, asset.ValueColumn, req.GroupColumn, req.ValueColumn)
+		wg.Wait()
+
+		acc = newColumnPhysicalQueryMetadataAccumulator(req.Kind)
+		for w := range results {
+			wr := results[w]
+			diag.PhysicalBytesScanned += wr.stats.physicalBytes
+			diag.DecodedMetadataBytes += wr.stats.decodedBytes
+			diag.MappedBytes += wr.stats.mappedBytes
+			diag.HeapCopyBytes += wr.stats.heapCopyBytes
+			diag.MetadataHits += wr.stats.metadataHits
+			diag.MetadataMisses += wr.stats.metadataMisses
+			diag.SegmentFileCacheHits += wr.stats.cacheHits
+			diag.SegmentFileCacheMisses += wr.stats.cacheMisses
+			if wr.err != nil {
+				if firstErr == nil || errors.Is(firstErr, errColumnPhysicalScanCancelled) {
+					firstErr = wr.err
+				}
+				continue
+			}
+			acc.mergeFrom(wr.acc)
 		}
-		if !columnPhysicalQueryPredicatesExactEqual(asset.Predicates, aggregate.Predicates) {
-			return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("%w: aggregate metadata %q predicate coverage does not match declared metadata", ErrColumnQueryPlanUnsupported, aggregate.Name)
+		if firstErr != nil {
+			return ColumnPhysicalQueryResult{Diagnostics: diag}, firstErr
 		}
-		acc.add(asset.Entries)
-		diag.MetadataHits++
 	}
+
 	diag.ScanNanos = time.Since(start).Nanoseconds()
 	diag.ReduceRows = acc.rows
 	diag.MetadataEntries = acc.entries
@@ -845,8 +1099,6 @@ func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotView(view 
 	diag.TopKLimit = req.TopK
 	diag.TopKOrder = string(req.TopKOrder)
 	diag.TopKCandidates = acc.topKCandidates(req)
-	diag.SegmentFileCacheHits = readCache.hits
-	diag.SegmentFileCacheMisses = readCache.misses
 	return ColumnPhysicalQueryResult{Groups: groups, Diagnostics: diag}, nil
 }
 
@@ -978,7 +1230,31 @@ func (c *Collection) RunColumnPhysicalQueryParallel(req ColumnPhysicalQueryReque
 		return ColumnPhysicalQueryResult{}, err
 	}
 	if req.AggregateMetadataName != "" {
-		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel aggregate metadata physical queries are not supported", ErrColumnQueryPlanUnsupported)
+		if c != nil && c.nativeJSON != nil {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel aggregate metadata physical queries are not supported on native scopes", ErrColumnQueryPlanUnsupported)
+		}
+		view, closeView, err := c.prepareColumnPhysicalScanSnapshotViewWithSidecars(columnManifestScanSidecarsForPhysicalQuery(req))
+		if closeView != nil {
+			defer closeView()
+		}
+		if err != nil {
+			return ColumnPhysicalQueryResult{}, err
+		}
+		if view.MutationParts > 0 {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel physical column query requires insert-only manifest until partitioned visibility execution lands", ErrColumnQueryPlanUnsupported)
+		}
+		if maxWorkers <= 1 {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel physical column query requires at least two workers", ErrColumnQueryPlanUnsupported)
+		}
+		aggregate, ok := columnPhysicalQueryAggregateMetadataConfig(view.FullConfig, req)
+		if !ok {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata %q does not match physical query shape", ErrColumnQueryPlanUnsupported, req.AggregateMetadataName)
+		}
+		refs := columnPhysicalQueryAggregateMetadataRefs(view.AggregateMetadata, aggregate.Name)
+		if len(refs) <= 1 {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel physical column query requires more than one asset ref", ErrColumnQueryPlanUnsupported)
+		}
+		return c.runColumnPhysicalQueryAggregateMetadataInSnapshotViewWithMaxWorkers(view, req, maxWorkers)
 	}
 	if columnPhysicalQueryHasPredicates(req) {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: parallel physical predicates require partitioned dictionary sidecar execution", ErrColumnQueryPlanUnsupported)
@@ -2524,66 +2800,187 @@ func sortColumnPhysicalQueryGroupsByKey(groups []ColumnPhysicalQueryGroup) {
 	}
 }
 
-type columnPhysicalQueryMetadataAccumulator struct {
-	kind        ColumnPhysicalQueryKind
-	counts      map[string]int
-	hourCounts  map[columnPhysicalQueryMetadataHourKey]int
-	int64Values map[string]int64
-	spans       map[string]columnPhysicalQuerySpan
-	rows        int
-	entries     int
-}
-
 type columnPhysicalQueryMetadataHourKey struct {
 	group string
 	hour  int
 }
 
+type columnPhysicalQueryMetadataAccumulator struct {
+	kind        ColumnPhysicalQueryKind
+	groupIndex  map[string]int
+	groupKeys   []string
+	counts      []int
+	hourCounts  [][24]int
+	hourMasks   []uint32
+	hourGroups  int
+	int64Values []int64
+	spans       []columnPhysicalQuerySpan
+	rows        int
+	entries     int
+}
+
 func newColumnPhysicalQueryMetadataAccumulator(kind ColumnPhysicalQueryKind) *columnPhysicalQueryMetadataAccumulator {
-	acc := &columnPhysicalQueryMetadataAccumulator{kind: kind}
-	switch kind {
-	case ColumnPhysicalQueryGroupCount:
-		acc.counts = make(map[string]int)
-	case ColumnPhysicalQueryGroupHourCount:
-		acc.hourCounts = make(map[columnPhysicalQueryMetadataHourKey]int)
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
-		acc.int64Values = make(map[string]int64)
-	case ColumnPhysicalQueryGroupInt64Span:
-		acc.spans = make(map[string]columnPhysicalQuerySpan)
+	return &columnPhysicalQueryMetadataAccumulator{
+		kind: kind,
 	}
-	return acc
+}
+
+func (a *columnPhysicalQueryMetadataAccumulator) ensureCapacity(hint int) {
+	if a == nil || len(a.groupKeys) > 0 || cap(a.groupKeys) > 0 || hint <= 0 {
+		return
+	}
+	if hint > 64 {
+		hint = 64
+	}
+	if a.groupIndex == nil {
+		a.groupIndex = make(map[string]int, hint)
+	}
+	a.groupKeys = make([]string, 0, hint)
+	switch a.kind {
+	case ColumnPhysicalQueryGroupCount:
+		a.counts = make([]int, 0, hint)
+	case ColumnPhysicalQueryGroupHourCount:
+		a.hourCounts = make([][24]int, 0, hint)
+		a.hourMasks = make([]uint32, 0, hint)
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+		a.int64Values = make([]int64, 0, hint)
+	case ColumnPhysicalQueryGroupInt64Span:
+		a.spans = make([]columnPhysicalQuerySpan, 0, hint)
+	}
+}
+
+func (a *columnPhysicalQueryMetadataAccumulator) addDecoded(group []byte, hour int, count int, minVal, maxVal int64) {
+	a.entries++
+	a.rows += count
+	if a.groupIndex == nil {
+		a.groupIndex = make(map[string]int)
+	}
+	idx, ok := a.groupIndex[string(group)]
+	if !ok {
+		key := string(group)
+		idx = len(a.groupKeys)
+		a.groupIndex[key] = idx
+		a.groupKeys = append(a.groupKeys, key)
+		switch a.kind {
+		case ColumnPhysicalQueryGroupCount:
+			a.counts = append(a.counts, count)
+		case ColumnPhysicalQueryGroupHourCount:
+			var hours [24]int
+			hours[hour] = count
+			a.hourCounts = append(a.hourCounts, hours)
+			a.hourMasks = append(a.hourMasks, uint32(1)<<uint(hour))
+			a.hourGroups++
+		case ColumnPhysicalQueryGroupMinInt64:
+			a.int64Values = append(a.int64Values, minVal)
+		case ColumnPhysicalQueryGroupMaxInt64:
+			a.int64Values = append(a.int64Values, maxVal)
+		case ColumnPhysicalQueryGroupInt64Span:
+			a.spans = append(a.spans, columnPhysicalQuerySpan{min: minVal, max: maxVal})
+		}
+		return
+	}
+	switch a.kind {
+	case ColumnPhysicalQueryGroupCount:
+		a.counts[idx] += count
+	case ColumnPhysicalQueryGroupHourCount:
+		bit := uint32(1) << uint(hour)
+		if a.hourMasks[idx]&bit == 0 {
+			a.hourMasks[idx] |= bit
+			a.hourGroups++
+		}
+		a.hourCounts[idx][hour] += count
+	case ColumnPhysicalQueryGroupMinInt64:
+		if minVal < a.int64Values[idx] {
+			a.int64Values[idx] = minVal
+		}
+	case ColumnPhysicalQueryGroupMaxInt64:
+		if maxVal > a.int64Values[idx] {
+			a.int64Values[idx] = maxVal
+		}
+	case ColumnPhysicalQueryGroupInt64Span:
+		if minVal < a.spans[idx].min {
+			a.spans[idx].min = minVal
+		}
+		if maxVal > a.spans[idx].max {
+			a.spans[idx].max = maxVal
+		}
+	}
 }
 
 func (a *columnPhysicalQueryMetadataAccumulator) add(entries []columnAggregateMetadataEntry) {
 	for _, entry := range entries {
-		a.entries++
-		a.rows += entry.Count
+		a.addDecoded([]byte(entry.Group), entry.Hour, entry.Count, entry.Min, entry.Max)
+	}
+}
+
+func (a *columnPhysicalQueryMetadataAccumulator) mergeFrom(other *columnPhysicalQueryMetadataAccumulator) {
+	if a == nil || other == nil || other.entries == 0 {
+		return
+	}
+	if a.groupIndex == nil {
+		a.ensureCapacity(len(other.groupKeys))
+		if a.groupIndex == nil {
+			a.groupIndex = make(map[string]int, len(other.groupKeys))
+		}
+	}
+	a.entries += other.entries
+	a.rows += other.rows
+	for i, key := range other.groupKeys {
+		idx, ok := a.groupIndex[key]
+		if !ok {
+			idx = len(a.groupKeys)
+			a.groupIndex[key] = idx
+			a.groupKeys = append(a.groupKeys, key)
+			switch a.kind {
+			case ColumnPhysicalQueryGroupCount:
+				a.counts = append(a.counts, other.counts[i])
+			case ColumnPhysicalQueryGroupHourCount:
+				a.hourCounts = append(a.hourCounts, other.hourCounts[i])
+				mask := other.hourMasks[i]
+				a.hourMasks = append(a.hourMasks, mask)
+				for h := 0; h < 24; h++ {
+					if mask&(uint32(1)<<uint(h)) != 0 {
+						a.hourGroups++
+					}
+				}
+			case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+				a.int64Values = append(a.int64Values, other.int64Values[i])
+			case ColumnPhysicalQueryGroupInt64Span:
+				a.spans = append(a.spans, other.spans[i])
+			}
+			continue
+		}
 		switch a.kind {
 		case ColumnPhysicalQueryGroupCount:
-			a.counts[entry.Group] += entry.Count
+			a.counts[idx] += other.counts[i]
 		case ColumnPhysicalQueryGroupHourCount:
-			a.hourCounts[columnPhysicalQueryMetadataHourKey{group: entry.Group, hour: entry.Hour}] += entry.Count
+			otherMask := other.hourMasks[i]
+			for h := 0; h < 24; h++ {
+				bit := uint32(1) << uint(h)
+				if otherMask&bit == 0 {
+					continue
+				}
+				if a.hourMasks[idx]&bit == 0 {
+					a.hourMasks[idx] |= bit
+					a.hourGroups++
+				}
+				a.hourCounts[idx][h] += other.hourCounts[i][h]
+			}
 		case ColumnPhysicalQueryGroupMinInt64:
-			if cur, ok := a.int64Values[entry.Group]; !ok || entry.Min < cur {
-				a.int64Values[entry.Group] = entry.Min
+			if other.int64Values[i] < a.int64Values[idx] {
+				a.int64Values[idx] = other.int64Values[i]
 			}
 		case ColumnPhysicalQueryGroupMaxInt64:
-			if cur, ok := a.int64Values[entry.Group]; !ok || entry.Max > cur {
-				a.int64Values[entry.Group] = entry.Max
+			if other.int64Values[i] > a.int64Values[idx] {
+				a.int64Values[idx] = other.int64Values[i]
 			}
 		case ColumnPhysicalQueryGroupInt64Span:
-			cur, ok := a.spans[entry.Group]
-			if !ok {
-				a.spans[entry.Group] = columnPhysicalQuerySpan{min: entry.Min, max: entry.Max}
-				continue
+			if other.spans[i].min < a.spans[idx].min {
+				a.spans[idx].min = other.spans[i].min
 			}
-			if entry.Min < cur.min {
-				cur.min = entry.Min
+			if other.spans[i].max > a.spans[idx].max {
+				a.spans[idx].max = other.spans[i].max
 			}
-			if entry.Max > cur.max {
-				cur.max = entry.Max
-			}
-			a.spans[entry.Group] = cur
 		}
 	}
 }
@@ -2592,16 +2989,10 @@ func (a *columnPhysicalQueryMetadataAccumulator) groupCount() int {
 	if a == nil {
 		return 0
 	}
-	if a.spans != nil {
-		return len(a.spans)
+	if a.kind == ColumnPhysicalQueryGroupHourCount {
+		return a.hourGroups
 	}
-	if a.hourCounts != nil {
-		return len(a.hourCounts)
-	}
-	if a.counts != nil {
-		return len(a.counts)
-	}
-	return len(a.int64Values)
+	return len(a.groupKeys)
 }
 
 func (a *columnPhysicalQueryMetadataAccumulator) groups(req ColumnPhysicalQueryRequest) []ColumnPhysicalQueryGroup {
@@ -2622,19 +3013,25 @@ func (a *columnPhysicalQueryMetadataAccumulator) groups(req ColumnPhysicalQueryR
 	}
 	switch a.kind {
 	case ColumnPhysicalQueryGroupCount:
-		for key, count := range a.counts {
-			add(ColumnPhysicalQueryGroup{Key: key, Count: count})
+		for i, key := range a.groupKeys {
+			add(ColumnPhysicalQueryGroup{Key: key, Count: a.counts[i]})
 		}
 	case ColumnPhysicalQueryGroupHourCount:
-		for key, count := range a.hourCounts {
-			add(ColumnPhysicalQueryGroup{Key: key.group, Hour: key.hour, Count: count})
+		for i, key := range a.groupKeys {
+			mask := a.hourMasks[i]
+			for h := 0; h < 24; h++ {
+				if mask&(uint32(1)<<uint(h)) != 0 {
+					add(ColumnPhysicalQueryGroup{Key: key, Hour: h, Count: a.hourCounts[i][h]})
+				}
+			}
 		}
 	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
-		for key, value := range a.int64Values {
-			add(ColumnPhysicalQueryGroup{Key: key, Int64: value})
+		for i, key := range a.groupKeys {
+			add(ColumnPhysicalQueryGroup{Key: key, Int64: a.int64Values[i]})
 		}
 	case ColumnPhysicalQueryGroupInt64Span:
-		for key, span := range a.spans {
+		for i, key := range a.groupKeys {
+			span := a.spans[i]
 			add(ColumnPhysicalQueryGroup{Key: key, Int64: span.max - span.min})
 		}
 	}
@@ -2656,31 +3053,21 @@ func (a *columnPhysicalQueryMetadataAccumulator) topKCandidates(req ColumnPhysic
 		return a.groupCount()
 	}
 	candidates := 0
-	if a.spans != nil {
-		for key := range a.spans {
-			if key != "" {
-				candidates++
+	if a.kind == ColumnPhysicalQueryGroupHourCount {
+		for i, key := range a.groupKeys {
+			if key == "" {
+				continue
+			}
+			mask := a.hourMasks[i]
+			for h := 0; h < 24; h++ {
+				if mask&(uint32(1)<<uint(h)) != 0 {
+					candidates++
+				}
 			}
 		}
 		return candidates
 	}
-	if a.hourCounts != nil {
-		for key := range a.hourCounts {
-			if key.group != "" {
-				candidates++
-			}
-		}
-		return candidates
-	}
-	if a.counts != nil {
-		for key := range a.counts {
-			if key != "" {
-				candidates++
-			}
-		}
-		return candidates
-	}
-	for key := range a.int64Values {
+	for _, key := range a.groupKeys {
 		if key != "" {
 			candidates++
 		}

@@ -352,8 +352,10 @@ func TestAggregateMetadataTopKValidation1871(t *testing.T) {
 			}
 		})
 	}
-	if _, err := col.RunColumnPhysicalQueryParallel(ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", AggregateMetadataName: "min_time_us"}, 4); !errors.Is(err, ErrColumnQueryPlanUnsupported) || !strings.Contains(err.Error(), "parallel aggregate metadata") {
-		t.Fatalf("RunColumnPhysicalQueryParallel aggregate metadata err=%v want fail-closed", err)
+	// Single-part fixture must still fail closed on RunColumnPhysicalQueryParallel
+	// (requires more than one asset ref).
+	if _, err := col.RunColumnPhysicalQueryParallel(ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", AggregateMetadataName: "min_time_us"}, 4); !errors.Is(err, ErrColumnQueryPlanUnsupported) || !strings.Contains(err.Error(), "more than one asset ref") {
+		t.Fatalf("RunColumnPhysicalQueryParallel single-ref aggregate metadata err=%v want fail-closed asset-ref error", err)
 	}
 }
 

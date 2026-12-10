@@ -1,7 +1,10 @@
 package collections
 
 import (
+	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
@@ -16,6 +19,7 @@ type columnAggregateMetadataRunnerEntry struct {
 
 type columnAggregateMetadataRunner struct {
 	kind                     ColumnPhysicalQueryKind
+	workerCount              int
 	assetBytes               int64
 	decodedMetadataBytes     uint64
 	mappedBytes              uint64
@@ -38,9 +42,93 @@ type columnAggregateMetadataRunner struct {
 	predicateDiagnostics     columnPhysicalQueryPredicateDiagnosticPlan
 }
 
-type columnAggregateMetadataRunnerGroupKey struct {
-	group string
-	hour  int
+type columnAggregateMetadataPreparePartitionResult struct {
+	acc           *columnPhysicalQueryMetadataAccumulator
+	assetBytes    int64
+	decodedBytes  uint64
+	mappedBytes   uint64
+	heapCopyBytes uint64
+	metadataHits  int
+	err           error
+}
+
+func runColumnAggregateMetadataPreparePartition(
+	view columnPhysicalScanSnapshotView,
+	req ColumnPhysicalQueryRequest,
+	aggregate ColumnAggregateMetadata,
+	refs []columnManifestAggregateMetadataSnapshot,
+	template *columnPhysicalAssetReadCache,
+	useTemplateCache bool,
+	workerIdx int,
+	shouldCancel func() bool,
+) (res columnAggregateMetadataPreparePartitionResult) {
+	var cache *columnPhysicalAssetReadCache
+	if useTemplateCache {
+		cache = template
+		if cache.resourceManager == nil {
+			mgr := mappedresource.NewManager()
+			if err := cache.useMappedResourceManager(mgr, mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: "column-aggregate-metadata-runner-prepare", Collection: view.CollectionName, Namespace: view.AssetNamespace, Generation: view.Diagnostics.ManifestGeneration, Reason: "prepared column aggregate metadata query"}, "prepared column aggregate metadata query"); err != nil {
+				res.err = err
+				return res
+			}
+		}
+	} else {
+		wCache, err := newColumnPhysicalAssetReadCacheForView(view, req.ColumnAssetReadIntegrity)
+		if err != nil {
+			res.err = err
+			return res
+		}
+		wCache.returnViews = template.returnViews
+		wCache.forceReadAtFallback = template.forceReadAtFallback
+		wCache.operationLocal = template.operationLocal
+		wCache.trustCachedVerifyFileIdentity = template.trustCachedVerifyFileIdentity
+		wCache.closeError = template.closeError
+		mgr := mappedresource.NewManager()
+		scopeID := fmt.Sprintf("column-aggregate-metadata-runner-prepare-w%d", workerIdx)
+		if err := wCache.useMappedResourceManager(mgr, mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: scopeID, Collection: view.CollectionName, Namespace: view.AssetNamespace, Generation: view.Diagnostics.ManifestGeneration, Reason: "prepared column aggregate metadata query"}, "prepared column aggregate metadata query"); err != nil {
+			_ = wCache.close()
+			res.err = err
+			return res
+		}
+		cache = &wCache
+		defer func() {
+			stats := cache.mappedResourceStats()
+			res.mappedBytes = stats.TotalMappedBytes
+			res.heapCopyBytes = stats.TotalHeapCopyBytes
+			if closeErr := cache.close(); closeErr != nil && res.err == nil {
+				res.err = closeErr
+			}
+		}()
+	}
+
+	acc := newColumnPhysicalQueryMetadataAccumulator(req.Kind)
+	var rawScratch []byte
+	for _, metadataRef := range refs {
+		if shouldCancel != nil && shouldCancel() {
+			res.err = errColumnPhysicalScanCancelled
+			return res
+		}
+		raw, err := cache.read(metadataRef.AssetRef, rawScratch)
+		if err != nil {
+			res.err = fmt.Errorf("collections: aggregate metadata read %q generation=%d part_id=%d: %w", metadataRef.Name, metadataRef.AssetRef.Generation, metadataRef.AssetRef.PartID, err)
+			return res
+		}
+		rawScratch = raw
+		res.assetBytes += int64(len(raw))
+		res.decodedBytes += uint64(len(raw))
+		if _, _, _, err := decodeColumnAggregateMetadataAssetInto(raw, metadataRef.AssetRef, view.FullConfig, view.CollectionName, aggregate, req, acc); err != nil {
+			res.err = err
+			return res
+		}
+		res.metadataHits++
+	}
+	res.acc = acc
+	if useTemplateCache {
+		stats := cache.mappedResourceStats()
+		res.mappedBytes = stats.TotalMappedBytes
+		res.heapCopyBytes = stats.TotalHeapCopyBytes
+	}
+	return res
 }
 
 func prepareColumnAggregateMetadataRunner(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest, readCache *columnPhysicalAssetReadCache) (*columnAggregateMetadataRunner, error) {
@@ -61,81 +149,154 @@ func prepareColumnAggregateMetadataRunner(view columnPhysicalScanSnapshotView, r
 	if len(refs) == 0 {
 		return nil, nil
 	}
-	mgr := mappedresource.NewManager()
-	if err := readCache.useMappedResourceManager(mgr, mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: "column-aggregate-metadata-runner-prepare", Collection: view.CollectionName, Namespace: view.AssetNamespace, Generation: view.Diagnostics.ManifestGeneration, Reason: "prepared column aggregate metadata query"}, "prepared column aggregate metadata query"); err != nil {
-		return nil, err
+	serialOnly := view.nativePhysical != nil || readCache.serialPartDecode || readCache.resourceManager != nil
+	workers := columnAggregateMetadataWorkerCountForRefs(refs, 0, serialOnly)
+	var partitions [][]columnManifestAggregateMetadataSnapshot
+	if workers >= 2 {
+		partitions = partitionColumnAggregateMetadataRefs(refs, workers)
+		workers = len(partitions)
 	}
+
 	runner := &columnAggregateMetadataRunner{
 		kind:                     req.Kind,
+		workerCount:              workers,
 		scheduledGranules:        len(refs),
 		columnAssetReadIntegrity: columnAssetReadIntegrityLabel(req.ColumnAssetReadIntegrity),
 		predicateDiagnostics:     newColumnPhysicalQueryPredicateDiagnosticPlan(req),
 	}
-	groupCodes := make(map[columnAggregateMetadataRunnerGroupKey]int)
-	var rawScratch []byte
-	for _, metadataRef := range refs {
-		raw, err := readCache.read(metadataRef.AssetRef, rawScratch)
-		if err != nil {
-			return nil, fmt.Errorf("collections: aggregate metadata read %q generation=%d part_id=%d: %w", metadataRef.Name, metadataRef.AssetRef.Generation, metadataRef.AssetRef.PartID, err)
+
+	var acc *columnPhysicalQueryMetadataAccumulator
+	if workers == 1 {
+		partRes := runColumnAggregateMetadataPreparePartition(view, req, aggregate, refs, readCache, true, 0, nil)
+		if partRes.err != nil {
+			return nil, partRes.err
 		}
-		rawScratch = raw
-		runner.assetBytes += int64(len(raw))
-		runner.decodedMetadataBytes += uint64(len(raw))
-		asset, err := decodeColumnAggregateMetadataAsset(raw, metadataRef.AssetRef, view.FullConfig, view.CollectionName, aggregate.Name)
-		if err != nil {
-			return nil, err
+		acc = partRes.acc
+		runner.assetBytes = partRes.assetBytes
+		runner.decodedMetadataBytes = partRes.decodedBytes
+		runner.mappedBytes = partRes.mappedBytes
+		runner.heapCopyBytes = partRes.heapCopyBytes
+		runner.metadataHits = partRes.metadataHits
+	} else {
+		results := make([]columnAggregateMetadataPreparePartitionResult, workers)
+		var cancel atomic.Bool
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				partRes := runColumnAggregateMetadataPreparePartition(view, req, aggregate, partitions[w], readCache, false, w, cancel.Load)
+				if partRes.err != nil {
+					cancel.Store(true)
+				}
+				results[w] = partRes
+			}()
 		}
-		if asset.GroupColumn != req.GroupColumn || asset.ValueColumn != req.ValueColumn {
-			return nil, fmt.Errorf("%w: aggregate metadata %q columns %s/%s do not match query %s/%s", ErrColumnQueryPlanUnsupported, aggregate.Name, asset.GroupColumn, asset.ValueColumn, req.GroupColumn, req.ValueColumn)
-		}
-		if !columnPhysicalQueryPredicatesExactEqual(asset.Predicates, aggregate.Predicates) {
-			return nil, fmt.Errorf("%w: aggregate metadata %q predicate coverage does not match declared metadata", ErrColumnQueryPlanUnsupported, aggregate.Name)
-		}
-		runner.metadataHits++
-		for _, entry := range asset.Entries {
-			groupKey := columnAggregateMetadataRunnerKey(req, entry)
-			code, ok := groupCodes[groupKey]
-			if !ok {
-				code = len(runner.groupKeys)
-				groupCodes[groupKey] = code
-				runner.groupKeys = append(runner.groupKeys, entry.Group)
-				runner.groupHours = append(runner.groupHours, groupKey.hour)
+		wg.Wait()
+
+		var firstErr error
+		acc = newColumnPhysicalQueryMetadataAccumulator(req.Kind)
+		for w := range results {
+			partRes := results[w]
+			if partRes.err != nil {
+				if firstErr == nil || errors.Is(firstErr, errColumnPhysicalScanCancelled) {
+					firstErr = partRes.err
+				}
+				continue
 			}
+			runner.assetBytes += partRes.assetBytes
+			runner.decodedMetadataBytes += partRes.decodedBytes
+			runner.mappedBytes += partRes.mappedBytes
+			runner.heapCopyBytes += partRes.heapCopyBytes
+			runner.metadataHits += partRes.metadataHits
+			acc.mergeFrom(partRes.acc)
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+
+	runner.metadataEntries = acc.entries
+	runner.rows = acc.rows
+
+	groupCount := acc.groupCount()
+	runner.groupKeys = make([]string, 0, groupCount)
+	runner.groupHours = make([]int, 0, groupCount)
+	runner.entries = make([]columnAggregateMetadataRunnerEntry, 0, groupCount)
+	switch req.Kind {
+	case ColumnPhysicalQueryGroupCount:
+		for i, key := range acc.groupKeys {
+			code := len(runner.groupKeys)
+			runner.groupKeys = append(runner.groupKeys, key)
+			runner.groupHours = append(runner.groupHours, 0)
 			runner.entries = append(runner.entries, columnAggregateMetadataRunnerEntry{
 				groupCode: code,
-				count:     entry.Count,
-				min:       entry.Min,
-				max:       entry.Max,
+				count:     acc.counts[i],
 			})
-			runner.metadataEntries++
-			runner.rows += entry.Count
+		}
+	case ColumnPhysicalQueryGroupHourCount:
+		for i, key := range acc.groupKeys {
+			mask := acc.hourMasks[i]
+			for h := 0; h < 24; h++ {
+				if mask&(uint32(1)<<uint(h)) == 0 {
+					continue
+				}
+				code := len(runner.groupKeys)
+				runner.groupKeys = append(runner.groupKeys, key)
+				runner.groupHours = append(runner.groupHours, h)
+				runner.entries = append(runner.entries, columnAggregateMetadataRunnerEntry{
+					groupCode: code,
+					count:     acc.hourCounts[i][h],
+				})
+			}
+		}
+	case ColumnPhysicalQueryGroupMinInt64:
+		for i, key := range acc.groupKeys {
+			code := len(runner.groupKeys)
+			runner.groupKeys = append(runner.groupKeys, key)
+			runner.groupHours = append(runner.groupHours, 0)
+			runner.entries = append(runner.entries, columnAggregateMetadataRunnerEntry{
+				groupCode: code,
+				min:       acc.int64Values[i],
+			})
+		}
+	case ColumnPhysicalQueryGroupMaxInt64:
+		for i, key := range acc.groupKeys {
+			code := len(runner.groupKeys)
+			runner.groupKeys = append(runner.groupKeys, key)
+			runner.groupHours = append(runner.groupHours, 0)
+			runner.entries = append(runner.entries, columnAggregateMetadataRunnerEntry{
+				groupCode: code,
+				max:       acc.int64Values[i],
+			})
+		}
+	case ColumnPhysicalQueryGroupInt64Span:
+		for i, key := range acc.groupKeys {
+			code := len(runner.groupKeys)
+			runner.groupKeys = append(runner.groupKeys, key)
+			runner.groupHours = append(runner.groupHours, 0)
+			runner.entries = append(runner.entries, columnAggregateMetadataRunnerEntry{
+				groupCode: code,
+				min:       acc.spans[i].min,
+				max:       acc.spans[i].max,
+			})
 		}
 	}
-	groupCount := len(runner.groupKeys)
-	runner.seenGeneration = make([]uint32, groupCount)
-	runner.touchedCodes = make([]int, 0, groupCount)
+
+	runner.seenGeneration = make([]uint32, len(runner.groupKeys))
+	runner.touchedCodes = make([]int, 0, len(runner.groupKeys))
 	if req.Kind == ColumnPhysicalQueryGroupCount || req.Kind == ColumnPhysicalQueryGroupHourCount {
-		runner.counts = make([]int, groupCount)
+		runner.counts = make([]int, len(runner.groupKeys))
 	}
-	runner.mins = make([]int64, groupCount)
-	runner.maxs = make([]int64, groupCount)
-	resultCap := groupCount
+	runner.mins = make([]int64, len(runner.groupKeys))
+	runner.maxs = make([]int64, len(runner.groupKeys))
+	resultCap := len(runner.groupKeys)
 	if req.TopK > 0 && req.TopK < resultCap {
 		resultCap = req.TopK
 	}
 	runner.resultGroups = make([]ColumnPhysicalQueryGroup, 0, resultCap)
-	stats := readCache.mappedResourceStats()
-	runner.mappedBytes = stats.TotalMappedBytes
-	runner.heapCopyBytes = stats.TotalHeapCopyBytes
 	return runner, nil
-}
-
-func columnAggregateMetadataRunnerKey(req ColumnPhysicalQueryRequest, entry columnAggregateMetadataEntry) columnAggregateMetadataRunnerGroupKey {
-	key := columnAggregateMetadataRunnerGroupKey{group: entry.Group}
-	if req.Kind == ColumnPhysicalQueryGroupHourCount {
-		key.hour = entry.Hour
-	}
-	return key
 }
 
 func (r *columnAggregateMetadataRunner) run(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest) ColumnPhysicalQueryResult {
@@ -154,7 +315,10 @@ func (r *columnAggregateMetadataRunner) run(view columnPhysicalScanSnapshotView,
 	shapeNanos := time.Since(shapeStart).Nanoseconds()
 
 	diag := columnPhysicalQueryDiagnosticsFromScan(view.Diagnostics)
-	diag.WorkerCount = 1
+	diag.WorkerCount = r.workerCount
+	if diag.WorkerCount < 1 {
+		diag.WorkerCount = 1
+	}
 	projectedColumns := 2
 	if req.Kind == ColumnPhysicalQueryGroupCount {
 		projectedColumns = 1
