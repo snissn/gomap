@@ -20,9 +20,33 @@ const (
 	rowLocatorContiguousMagic        uint32 = 0x54434c52 // "RLCT", little-endian on disk.
 	rowLocatorContiguousVersion      uint16 = 1
 	rowLocatorContiguousPayloadBytes        = 32
+	rowLocatorRunsMagic              uint32 = 0x4e524c52 // "RLRN", little-endian on disk.
+	rowLocatorRunsVersion            uint16 = 1
+	rowLocatorRunsHeaderBytes               = 32
+	rowLocatorRunEntryBytes                 = 24
+	rowLocatorCompactMagic           uint32 = 0x50434c52 // "RLCP", little-endian on disk.
+	rowLocatorCompactVersion         uint16 = 1
+	rowLocatorCompactHeaderBytes            = 24
+	rowLocatorCompactEntryBytes             = 8
+	preparedRowLocatorRawMaxBytes           = 64 << 10
 	dictionaryDenseMagic             uint32 = 0x54434944 // "DICT", little-endian on disk.
 	dictionaryDenseVersion           uint16 = 1
 )
+
+type rowLocatorRun struct {
+	partRowStart  uint64
+	rowCount      uint64
+	basePrimaryID int64
+}
+
+func isHeaderPartIDRowLocatorEncoding(encoding Encoding) bool {
+	switch encoding {
+	case EncodingRowLocatorContiguous, EncodingRowLocatorRuns, EncodingRowLocatorCompact:
+		return true
+	default:
+		return false
+	}
+}
 
 type ColumnPartImageSectionKind string
 
@@ -140,6 +164,7 @@ func BuildColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (Column
 // ColumnPartImage to BuildColumnPartImage built directly with partID.
 type PreparedColumnPartImage struct {
 	builder             columnPartImageBuilder
+	rowLocatorRaw       []byte
 	pruningRaw          []byte
 	pruningPartIDOffset []int
 }
@@ -158,6 +183,7 @@ func PrepareColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (*Pre
 	}
 	return &PreparedColumnPartImage{
 		builder:             builder,
+		rowLocatorRaw:       builder.preparedRowLocatorRaw,
 		pruningRaw:          builder.preparedPruningRaw,
 		pruningPartIDOffset: builder.preparedPruningOffsets,
 	}, nil
@@ -171,6 +197,7 @@ func (p *PreparedColumnPartImage) EstimatedBytes() int64 {
 	for i := range p.builder.sections {
 		total += int64(p.builder.sections[i].payloadLen())
 	}
+	total += int64(cap(p.rowLocatorRaw))
 	total += int64(cap(p.pruningRaw))
 	total += int64(cap(p.pruningPartIDOffset)) * int64(unsafe.Sizeof(int(0)))
 	return total
@@ -203,10 +230,27 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 				b.sections[i] = tmp.sections[0]
 			case ColumnPartImageSectionRowLocators:
 				sec := &b.sections[i]
-				if sec.section.Encoding == EncodingRowLocatorContiguous &&
+				compression := b.sectionCompression(ColumnPartImageSectionRowLocators)
+				if isHeaderPartIDRowLocatorEncoding(sec.section.Encoding) &&
+					compression == CompressionNone &&
 					sec.section.Compression == CompressionNone &&
-					len(sec.data) == rowLocatorContiguousPayloadBytes {
+					len(sec.data) >= 16 {
 					binary.LittleEndian.PutUint64(sec.data[8:16], partID)
+				} else if isHeaderPartIDRowLocatorEncoding(sec.section.Encoding) &&
+					len(p.rowLocatorRaw) >= 16 {
+					binary.LittleEndian.PutUint64(p.rowLocatorRaw[8:16], partID)
+					section := ColumnPartImageSection{
+						Kind:     ColumnPartImageSectionRowLocators,
+						Category: ColumnPartImageCategoryLocators,
+						Name:     "primary_id_locators",
+						Rows:     b.part.Descriptor.RowCount,
+						Encoding: sec.section.Encoding,
+					}
+					selected, err := selectImageSectionPayloadWithCodec(section, p.rowLocatorRaw, compression, b.opts.BuildCodec)
+					if err != nil {
+						return ColumnPartImage{}, err
+					}
+					b.sections[i] = selected
 				} else {
 					if b.part.Locators != nil {
 						for k, loc := range b.part.Locators {
@@ -534,9 +578,11 @@ type columnPartImageBuilder struct {
 	sectionAlignment int
 	sections         []columnPartImageSectionData
 	// Nonzero only for the allocation-planned raw ordinal constructor.
-	encoderCapacity        int
-	preparedPruningRaw     []byte
-	preparedPruningOffsets []int
+	encoderCapacity             int
+	recordPreparedRowLocatorRaw bool
+	preparedRowLocatorRaw       []byte
+	preparedPruningRaw          []byte
+	preparedPruningOffsets      []int
 }
 
 type columnPartImageSectionData struct {
@@ -550,6 +596,7 @@ func (b *columnPartImageBuilder) newEncoder() columnPartImageEncoder {
 }
 
 func (b *columnPartImageBuilder) encodeSectionsForPrepare() error {
+	b.recordPreparedRowLocatorRaw = true
 	if err := b.addDescriptorSection(); err != nil {
 		return err
 	}
@@ -958,6 +1005,16 @@ func (b *columnPartImageBuilder) addSortKeyMarksSection() error {
 }
 
 func (b *columnPartImageBuilder) addRowLocatorsSection() error {
+	compression := b.sectionCompression(ColumnPartImageSectionRowLocators)
+	appendRowLocators := func(section ColumnPartImageSection, payload []byte) error {
+		if b.recordPreparedRowLocatorRaw &&
+			compression != CompressionNone &&
+			isHeaderPartIDRowLocatorEncoding(section.Encoding) &&
+			len(payload) <= preparedRowLocatorRawMaxBytes {
+			b.preparedRowLocatorRaw = payload
+		}
+		return b.appendSectionWithOptionalCompression(section, payload, compression)
+	}
 	if b.part.Locators == nil && b.part.contiguousLocators.valid {
 		rows := b.part.Descriptor.RowCount
 		if uint64(rows) > uint64(^uint32(0)) {
@@ -984,36 +1041,91 @@ func (b *columnPartImageBuilder) addRowLocatorsSection() error {
 		enc.u64(b.part.Descriptor.PartID)
 		enc.u64(uint64(rows))
 		enc.i64(base)
-		return b.appendSectionWithOptionalCompression(section, enc.bytes(), b.sectionCompression(section.Kind))
+		return appendRowLocators(section, enc.bytes())
 	}
 	if err := validateDecodedRowLocators(b.part.Descriptor, b.part.Descriptor.PartID, b.part.Locators); err != nil {
 		return err
 	}
+	rows := len(b.part.Locators)
 	section := ColumnPartImageSection{
 		Kind:     ColumnPartImageSectionRowLocators,
 		Category: ColumnPartImageCategoryLocators,
 		Name:     "primary_id_locators",
-		Rows:     len(b.part.Locators),
+		Rows:     rows,
 	}
-	if uint64(len(b.part.Locators)) > uint64(^uint32(0)) {
-		return fmt.Errorf("typedcolumn: row locator count=%d exceeds uint32", len(b.part.Locators))
+	if uint64(rows) > uint64(^uint32(0)) {
+		return fmt.Errorf("typedcolumn: row locator count=%d exceeds uint32", rows)
 	}
-	payloadBytes, err := rowLocatorSectionRawBytes(len(b.part.Locators))
+	rawPayloadBytes, err := rowLocatorSectionRawBytes(rows)
 	if err != nil {
 		return err
 	}
-	if compact, ok, err := encodeContiguousRowLocatorSection(b.part.Descriptor, b.part.Locators, payloadBytes); err != nil {
-		return err
-	} else if ok {
-		section.Encoding = EncodingRowLocatorContiguous
-		return b.appendSectionWithOptionalCompression(section, compact, b.sectionCompression(section.Kind))
+	if rows > 0 && granulesCoverContiguously(b.part.Descriptor) {
+		primaryByRow := make([]int64, rows)
+		for primaryID, locator := range b.part.Locators {
+			primaryByRow[locator.PartRow] = primaryID
+		}
+		compactPayloadBytes, err := rowLocatorCompactSectionRawBytes(rows)
+		if err != nil {
+			return err
+		}
+		runLimitBytes := rawPayloadBytes
+		if compactPayloadBytes < runLimitBytes {
+			runLimitBytes = compactPayloadBytes
+		}
+		runs, okRuns := detectRowLocatorRuns(primaryByRow, runLimitBytes)
+		if okRuns && len(runs) == 1 && rawPayloadBytes > rowLocatorContiguousPayloadBytes {
+			base := runs[0].basePrimaryID
+			if base > math.MaxInt64-int64(rows-1) {
+				return fmt.Errorf("typedcolumn: contiguous row locator base=%d rows=%d exceeds int64 primary id range", base, rows)
+			}
+			enc := columnPartImageEncoder{buf: make([]byte, 0, rowLocatorContiguousPayloadBytes)}
+			enc.u32(rowLocatorContiguousMagic)
+			enc.u16(rowLocatorContiguousVersion)
+			enc.u16(0)
+			enc.u64(b.part.Descriptor.PartID)
+			enc.u64(uint64(rows))
+			enc.i64(base)
+			section.Encoding = EncodingRowLocatorContiguous
+			return appendRowLocators(section, enc.bytes())
+		}
+		if okRuns && len(runs) >= 2 {
+			runsPayloadBytes := rowLocatorRunsHeaderBytes + len(runs)*rowLocatorRunEntryBytes
+			enc := columnPartImageEncoder{buf: make([]byte, 0, runsPayloadBytes)}
+			enc.u32(rowLocatorRunsMagic)
+			enc.u16(rowLocatorRunsVersion)
+			enc.u16(0)
+			enc.u64(b.part.Descriptor.PartID)
+			enc.u64(uint64(rows))
+			enc.u64(uint64(len(runs)))
+			for _, run := range runs {
+				enc.u64(run.partRowStart)
+				enc.u64(run.rowCount)
+				enc.i64(run.basePrimaryID)
+			}
+			section.Encoding = EncodingRowLocatorRuns
+			return appendRowLocators(section, enc.bytes())
+		}
+		if compactPayloadBytes < rawPayloadBytes {
+			enc := columnPartImageEncoder{buf: make([]byte, 0, compactPayloadBytes)}
+			enc.u32(rowLocatorCompactMagic)
+			enc.u16(rowLocatorCompactVersion)
+			enc.u16(0)
+			enc.u64(b.part.Descriptor.PartID)
+			enc.u64(uint64(rows))
+			for _, primaryID := range primaryByRow {
+				enc.i64(primaryID)
+			}
+			section.Encoding = EncodingRowLocatorCompact
+			return appendRowLocators(section, enc.bytes())
+		}
 	}
-	primaryIDs := make([]int64, 0, len(b.part.Locators))
+	primaryIDs := make([]int64, 0, rows)
 	for primaryID := range b.part.Locators {
 		primaryIDs = append(primaryIDs, primaryID)
 	}
 	sort.Slice(primaryIDs, func(i, j int) bool { return primaryIDs[i] < primaryIDs[j] })
-	enc := columnPartImageEncoder{buf: make([]byte, 0, payloadBytes)}
+	enc := columnPartImageEncoder{buf: make([]byte, 0, rawPayloadBytes)}
 	enc.u32(uint32(len(primaryIDs)))
 	for _, primaryID := range primaryIDs {
 		locator := b.part.Locators[primaryID]
@@ -1024,49 +1136,60 @@ func (b *columnPartImageBuilder) addRowLocatorsSection() error {
 		enc.u32(uint32(locator.RowInGranule))
 		enc.u32(0)
 	}
-	return b.appendSectionWithOptionalCompression(section, enc.bytes(), b.sectionCompression(section.Kind))
+	return appendRowLocators(section, enc.bytes())
 }
 
-func encodeContiguousRowLocatorSection(desc ColumnPartDescriptor, locators map[int64]RowLocator, rawPayloadBytes int) ([]byte, bool, error) {
-	if len(locators) != desc.RowCount || rawPayloadBytes <= rowLocatorContiguousPayloadBytes {
-		return nil, false, nil
-	}
-	base, ok := contiguousRowLocatorBase(locators)
-	if !ok {
-		return nil, false, nil
-	}
-	if desc.RowCount > 0 && base > math.MaxInt64-int64(desc.RowCount-1) {
-		return nil, false, fmt.Errorf("typedcolumn: contiguous row locator base=%d rows=%d exceeds int64 primary id range", base, desc.RowCount)
-	}
-	for primaryID, locator := range locators {
-		expectedPrimaryID := base + int64(locator.PartRow)
-		if primaryID != expectedPrimaryID || locator.PrimaryID != expectedPrimaryID {
-			return nil, false, nil
+func granulesCoverContiguously(desc ColumnPartDescriptor) bool {
+	expectedRow := 0
+	for _, granule := range desc.Granules {
+		if granule.FirstRow != expectedRow || granule.RowCount < 0 {
+			return false
 		}
+		expectedRow += granule.RowCount
 	}
-	enc := columnPartImageEncoder{buf: make([]byte, 0, rowLocatorContiguousPayloadBytes)}
-	enc.u32(rowLocatorContiguousMagic)
-	enc.u16(rowLocatorContiguousVersion)
-	enc.u16(0)
-	enc.u64(desc.PartID)
-	enc.u64(uint64(desc.RowCount))
-	enc.i64(base)
-	return enc.bytes(), true, nil
+	return expectedRow == desc.RowCount
 }
 
-func contiguousRowLocatorBase(locators map[int64]RowLocator) (int64, bool) {
-	if len(locators) == 0 {
-		return 0, true
+func detectRowLocatorRuns(primaryByRow []int64, limitBytes int) ([]rowLocatorRun, bool) {
+	rows := len(primaryByRow)
+	if rows == 0 {
+		return nil, false
 	}
-	for primaryID, locator := range locators {
-		if locator.PartRow == 0 {
-			if locator.PrimaryID != primaryID {
-				return 0, false
-			}
-			return primaryID, true
+	maxRuns := 1
+	if limitBytes > rowLocatorRunsHeaderBytes {
+		allowed := (limitBytes - 1 - rowLocatorRunsHeaderBytes) / rowLocatorRunEntryBytes
+		if allowed > maxRuns {
+			maxRuns = allowed
 		}
 	}
-	return 0, false
+	runs := make([]rowLocatorRun, 0, min(maxRuns, 16))
+	start := 0
+	base := primaryByRow[0]
+	prev := base
+	for r := 1; r < rows; r++ {
+		cur := primaryByRow[r]
+		if prev < math.MaxInt64 && cur == prev+1 {
+			prev = cur
+			continue
+		}
+		runs = append(runs, rowLocatorRun{
+			partRowStart:  uint64(start),
+			rowCount:      uint64(r - start),
+			basePrimaryID: base,
+		})
+		if len(runs) >= maxRuns {
+			return nil, false
+		}
+		start = r
+		base = cur
+		prev = cur
+	}
+	runs = append(runs, rowLocatorRun{
+		partRowStart:  uint64(start),
+		rowCount:      uint64(rows - start),
+		basePrimaryID: base,
+	})
+	return runs, true
 }
 
 func (b *columnPartImageBuilder) addAggregateMetadataSections() error {

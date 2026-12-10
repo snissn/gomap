@@ -1590,6 +1590,10 @@ func decodeRowLocatorsSection(image ColumnPartImage, desc ColumnPartDescriptor) 
 		return decodeRawRowLocatorsSection(data)
 	case EncodingRowLocatorContiguous:
 		return decodeContiguousRowLocatorSection(data, desc, section)
+	case EncodingRowLocatorRuns:
+		return decodeRowLocatorRunsSection(data, desc, section)
+	case EncodingRowLocatorCompact:
+		return decodeCompactRowLocatorSection(data, desc, section)
 	default:
 		return nil, fmt.Errorf("typedcolumn: row locators encoding=%s is unsupported", section.Encoding)
 	}
@@ -1736,6 +1740,304 @@ func decodeContiguousRowLocatorSection(data []byte, desc ColumnPartDescriptor, s
 	}
 	if len(out) != rowCount {
 		return nil, fmt.Errorf("typedcolumn: contiguous row locator synthesized rows=%d want %d", len(out), rowCount)
+	}
+	return out, nil
+}
+
+type rowLocatorIDRange struct {
+	lo int64
+	hi int64
+}
+
+func validateRowLocatorRunsNoPrimaryIDOverlap(runs []rowLocatorRun) error {
+	if len(runs) <= 1 {
+		return nil
+	}
+	sorted := true
+	for i := 1; i < len(runs); i++ {
+		prevHi := runs[i-1].basePrimaryID + int64(runs[i-1].rowCount-1)
+		if runs[i].basePrimaryID <= prevHi {
+			if runs[i].basePrimaryID >= runs[i-1].basePrimaryID {
+				return fmt.Errorf("typedcolumn: duplicate row locator runs primary id %d", runs[i].basePrimaryID)
+			}
+			sorted = false
+			break
+		}
+	}
+	if sorted {
+		return nil
+	}
+	ranges := make([]rowLocatorIDRange, len(runs))
+	for i, run := range runs {
+		ranges[i] = rowLocatorIDRange{
+			lo: run.basePrimaryID,
+			hi: run.basePrimaryID + int64(run.rowCount-1),
+		}
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].lo != ranges[j].lo {
+			return ranges[i].lo < ranges[j].lo
+		}
+		return ranges[i].hi < ranges[j].hi
+	})
+	for i := 1; i < len(ranges); i++ {
+		if ranges[i].lo <= ranges[i-1].hi {
+			return fmt.Errorf("typedcolumn: duplicate row locator runs primary id %d", ranges[i].lo)
+		}
+	}
+	return nil
+}
+
+func parseAndValidateRowLocatorRuns(data []byte, desc ColumnPartDescriptor, section ColumnPartImageSection) ([]rowLocatorRun, error) {
+	if len(data) < rowLocatorRunsHeaderBytes {
+		return nil, fmt.Errorf("typedcolumn: row locator runs section bytes=%d shorter than header=%d", len(data), rowLocatorRunsHeaderBytes)
+	}
+	if (len(data)-rowLocatorRunsHeaderBytes)%rowLocatorRunEntryBytes != 0 {
+		return nil, fmt.Errorf("typedcolumn: row locator runs section bytes=%d not aligned to %d-byte runs", len(data), rowLocatorRunEntryBytes)
+	}
+	dec := columnPartImageDecoder{data: data}
+	magic, err := dec.u32()
+	if err != nil {
+		return nil, err
+	}
+	if magic != rowLocatorRunsMagic {
+		return nil, fmt.Errorf("typedcolumn: invalid row locator runs magic 0x%x", magic)
+	}
+	version, err := dec.u16()
+	if err != nil {
+		return nil, err
+	}
+	if version != rowLocatorRunsVersion {
+		return nil, fmt.Errorf("typedcolumn: unsupported row locator runs version %d", version)
+	}
+	reserved, err := dec.u16()
+	if err != nil {
+		return nil, err
+	}
+	if reserved != 0 {
+		return nil, fmt.Errorf("typedcolumn: row locator runs reserved=%d want 0", reserved)
+	}
+	partID, err := dec.u64()
+	if err != nil {
+		return nil, err
+	}
+	if partID != desc.PartID {
+		return nil, fmt.Errorf("typedcolumn: row locator runs part id=%d want %d", partID, desc.PartID)
+	}
+	rows, err := dec.u64()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(int(rows)) != rows {
+		return nil, fmt.Errorf("typedcolumn: row locator runs rows=%d exceed host int", rows)
+	}
+	rowCount := int(rows)
+	if rowCount != desc.RowCount || rowCount != section.Rows {
+		return nil, fmt.Errorf("typedcolumn: row locator runs rows=%d want descriptor=%d section=%d", rowCount, desc.RowCount, section.Rows)
+	}
+	runCountU64, err := dec.u64()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(int(runCountU64)) != runCountU64 {
+		return nil, fmt.Errorf("typedcolumn: row locator runs count=%d exceeds host int", runCountU64)
+	}
+	runCount := int(runCountU64)
+	entryBytes, err := checkedMulInt(runCount, rowLocatorRunEntryBytes, "row locator runs section bytes")
+	if err != nil {
+		return nil, err
+	}
+	wantBytes, err := checkedAddInt(rowLocatorRunsHeaderBytes, entryBytes, "row locator runs section bytes")
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != wantBytes {
+		return nil, fmt.Errorf("typedcolumn: row locator runs section bytes=%d want %d for %d runs", len(data), wantBytes, runCount)
+	}
+	if rowCount == 0 {
+		if runCount != 0 {
+			return nil, fmt.Errorf("typedcolumn: row locator runs count=%d want 0 for empty part", runCount)
+		}
+		if err := dec.finish(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if runCount == 0 || runCount > rowCount {
+		return nil, fmt.Errorf("typedcolumn: row locator runs count=%d outside [1,%d]", runCount, rowCount)
+	}
+	runs := make([]rowLocatorRun, runCount)
+	expectedPartRow := uint64(0)
+	totalRowsU64 := uint64(rowCount)
+	for i := 0; i < runCount; i++ {
+		partRowStart, err := dec.u64()
+		if err != nil {
+			return nil, err
+		}
+		runRows, err := dec.u64()
+		if err != nil {
+			return nil, err
+		}
+		basePrimaryID, err := dec.i64()
+		if err != nil {
+			return nil, err
+		}
+		if runRows == 0 {
+			return nil, fmt.Errorf("typedcolumn: row locator runs[%d] has zero row count", i)
+		}
+		if partRowStart != expectedPartRow {
+			return nil, fmt.Errorf("typedcolumn: row locator runs[%d] part row start=%d want %d", i, partRowStart, expectedPartRow)
+		}
+		if runRows > totalRowsU64-expectedPartRow {
+			return nil, fmt.Errorf("typedcolumn: row locator runs[%d] rows=%d at start=%d exceed part rows=%d", i, runRows, partRowStart, rowCount)
+		}
+		if runRows-1 > uint64(math.MaxInt64) || basePrimaryID > math.MaxInt64-int64(runRows-1) {
+			return nil, fmt.Errorf("typedcolumn: row locator runs[%d] base=%d rows=%d exceeds int64 primary id range", i, basePrimaryID, runRows)
+		}
+		runs[i] = rowLocatorRun{
+			partRowStart:  partRowStart,
+			rowCount:      runRows,
+			basePrimaryID: basePrimaryID,
+		}
+		expectedPartRow += runRows
+	}
+	if expectedPartRow != totalRowsU64 {
+		return nil, fmt.Errorf("typedcolumn: row locator runs cover %d rows want %d", expectedPartRow, rowCount)
+	}
+	if err := dec.finish(); err != nil {
+		return nil, err
+	}
+	if err := validateRowLocatorRunsNoPrimaryIDOverlap(runs); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
+func decodeRowLocatorRunsSection(data []byte, desc ColumnPartDescriptor, section ColumnPartImageSection) (map[int64]RowLocator, error) {
+	runs, err := parseAndValidateRowLocatorRuns(data, desc, section)
+	if err != nil {
+		return nil, err
+	}
+	rowCount := desc.RowCount
+	out := make(map[int64]RowLocator, rowCount)
+	runIdx := 0
+	for granuleIndex, granule := range desc.Granules {
+		for rowInGranule := 0; rowInGranule < granule.RowCount; rowInGranule++ {
+			partRow := granule.FirstRow + rowInGranule
+			if partRow < 0 || partRow >= rowCount {
+				return nil, fmt.Errorf("typedcolumn: row locator runs granule %d part row=%d outside rows=%d", granuleIndex, partRow, rowCount)
+			}
+			partRowU64 := uint64(partRow)
+			if runIdx < len(runs) && (partRowU64 < runs[runIdx].partRowStart || partRowU64 >= runs[runIdx].partRowStart+runs[runIdx].rowCount) {
+				if runIdx+1 < len(runs) && partRowU64 >= runs[runIdx+1].partRowStart && partRowU64 < runs[runIdx+1].partRowStart+runs[runIdx+1].rowCount {
+					runIdx++
+				} else {
+					runIdx = sort.Search(len(runs), func(i int) bool {
+						return runs[i].partRowStart+runs[i].rowCount > partRowU64
+					})
+				}
+			}
+			if runIdx >= len(runs) || partRowU64 < runs[runIdx].partRowStart || partRowU64 >= runs[runIdx].partRowStart+runs[runIdx].rowCount {
+				return nil, fmt.Errorf("typedcolumn: row locator runs missing coverage for part row %d", partRow)
+			}
+			run := runs[runIdx]
+			primaryID := run.basePrimaryID + int64(partRowU64-run.partRowStart)
+			if _, exists := out[primaryID]; exists {
+				return nil, fmt.Errorf("typedcolumn: duplicate row locator runs primary id %d", primaryID)
+			}
+			out[primaryID] = RowLocator{
+				PrimaryID:      primaryID,
+				PartID:         desc.PartID,
+				PartRow:        partRow,
+				GranuleOrdinal: granuleIndex,
+				RowInGranule:   rowInGranule,
+			}
+		}
+	}
+	if len(out) != rowCount {
+		return nil, fmt.Errorf("typedcolumn: row locator runs synthesized rows=%d want %d", len(out), rowCount)
+	}
+	return out, nil
+}
+
+func parseCompactRowLocatorHeader(data []byte, desc ColumnPartDescriptor, section ColumnPartImageSection) (int, error) {
+	wantBytes, err := rowLocatorCompactSectionRawBytes(desc.RowCount)
+	if err != nil {
+		return 0, err
+	}
+	if len(data) != wantBytes {
+		return 0, fmt.Errorf("typedcolumn: compact row locator section bytes=%d want %d", len(data), wantBytes)
+	}
+	dec := columnPartImageDecoder{data: data[:rowLocatorCompactHeaderBytes]}
+	magic, err := dec.u32()
+	if err != nil {
+		return 0, err
+	}
+	if magic != rowLocatorCompactMagic {
+		return 0, fmt.Errorf("typedcolumn: invalid compact row locator magic 0x%x", magic)
+	}
+	version, err := dec.u16()
+	if err != nil {
+		return 0, err
+	}
+	if version != rowLocatorCompactVersion {
+		return 0, fmt.Errorf("typedcolumn: unsupported compact row locator version %d", version)
+	}
+	reserved, err := dec.u16()
+	if err != nil {
+		return 0, err
+	}
+	if reserved != 0 {
+		return 0, fmt.Errorf("typedcolumn: compact row locator reserved=%d want 0", reserved)
+	}
+	partID, err := dec.u64()
+	if err != nil {
+		return 0, err
+	}
+	if partID != desc.PartID {
+		return 0, fmt.Errorf("typedcolumn: compact row locator part id=%d want %d", partID, desc.PartID)
+	}
+	rows, err := dec.u64()
+	if err != nil {
+		return 0, err
+	}
+	if uint64(int(rows)) != rows {
+		return 0, fmt.Errorf("typedcolumn: compact row locator rows=%d exceed host int", rows)
+	}
+	rowCount := int(rows)
+	if rowCount != desc.RowCount || rowCount != section.Rows {
+		return 0, fmt.Errorf("typedcolumn: compact row locator rows=%d want descriptor=%d section=%d", rowCount, desc.RowCount, section.Rows)
+	}
+	return rowCount, nil
+}
+
+func decodeCompactRowLocatorSection(data []byte, desc ColumnPartDescriptor, section ColumnPartImageSection) (map[int64]RowLocator, error) {
+	rowCount, err := parseCompactRowLocatorHeader(data, desc, section)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]RowLocator, rowCount)
+	for granuleIndex, granule := range desc.Granules {
+		for rowInGranule := 0; rowInGranule < granule.RowCount; rowInGranule++ {
+			partRow := granule.FirstRow + rowInGranule
+			if partRow < 0 || partRow >= rowCount {
+				return nil, fmt.Errorf("typedcolumn: compact row locator granule %d part row=%d outside rows=%d", granuleIndex, partRow, rowCount)
+			}
+			primaryID := int64(binary.LittleEndian.Uint64(data[rowLocatorCompactHeaderBytes+partRow*rowLocatorCompactEntryBytes:]))
+			if _, exists := out[primaryID]; exists {
+				return nil, fmt.Errorf("typedcolumn: duplicate compact row locator primary id %d", primaryID)
+			}
+			out[primaryID] = RowLocator{
+				PrimaryID:      primaryID,
+				PartID:         desc.PartID,
+				PartRow:        partRow,
+				GranuleOrdinal: granuleIndex,
+				RowInGranule:   rowInGranule,
+			}
+		}
+	}
+	if len(out) != rowCount {
+		return nil, fmt.Errorf("typedcolumn: compact row locator synthesized rows=%d want %d", len(out), rowCount)
 	}
 	return out, nil
 }
@@ -3562,9 +3864,59 @@ func rowLocatorSectionEncodedRawBytes(section ColumnPartImageSection) (int, erro
 		return rowLocatorSectionRawBytes(section.Rows)
 	case EncodingRowLocatorContiguous:
 		return rowLocatorContiguousPayloadBytes, nil
+	case EncodingRowLocatorRuns:
+		rawBytes := section.RawBytes
+		if rawBytes == 0 && section.Compression == CompressionNone {
+			rawBytes = section.Length
+		}
+		if err := validateRowLocatorRunsRawBytes(section.Rows, rawBytes); err != nil {
+			return 0, err
+		}
+		return rawBytes, nil
+	case EncodingRowLocatorCompact:
+		return rowLocatorCompactSectionRawBytes(section.Rows)
 	default:
 		return 0, fmt.Errorf("typedcolumn: row locators encoding=%s is unsupported", section.Encoding)
 	}
+}
+
+func validateRowLocatorRunsRawBytes(rows int, rawBytes int) error {
+	if rows < 0 {
+		return fmt.Errorf("typedcolumn: row locator runs section rows=%d is negative", rows)
+	}
+	if rawBytes < rowLocatorRunsHeaderBytes {
+		return fmt.Errorf("typedcolumn: row locator runs section raw bytes=%d shorter than header=%d", rawBytes, rowLocatorRunsHeaderBytes)
+	}
+	rem := rawBytes - rowLocatorRunsHeaderBytes
+	if rem%rowLocatorRunEntryBytes != 0 {
+		return fmt.Errorf("typedcolumn: row locator runs section raw bytes=%d not aligned to %d-byte runs", rawBytes, rowLocatorRunEntryBytes)
+	}
+	runCount := rem / rowLocatorRunEntryBytes
+	if rows == 0 {
+		if runCount != 0 {
+			return fmt.Errorf("typedcolumn: row locator runs count=%d want 0 for empty part", runCount)
+		}
+		return nil
+	}
+	if runCount == 0 || runCount > rows {
+		return fmt.Errorf("typedcolumn: row locator runs count=%d outside [1,%d]", runCount, rows)
+	}
+	return nil
+}
+
+func rowLocatorCompactSectionRawBytes(rows int) (int, error) {
+	if rows < 0 {
+		return 0, fmt.Errorf("typedcolumn: compact row locator section rows=%d is negative", rows)
+	}
+	recordBytes, err := checkedMulInt(rows, rowLocatorCompactEntryBytes, "compact row locator section bytes")
+	if err != nil {
+		return 0, err
+	}
+	payloadBytes, err := checkedAddInt(rowLocatorCompactHeaderBytes, recordBytes, "compact row locator section bytes")
+	if err != nil {
+		return 0, err
+	}
+	return payloadBytes, nil
 }
 
 func rowLocatorSectionRawBytes(rows int) (int, error) {

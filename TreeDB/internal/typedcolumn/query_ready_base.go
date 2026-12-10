@@ -939,80 +939,126 @@ func (p *QueryReadyBaseStreamingPlan) EmitToReadWriterAt(rw interface {
 	}, nil
 }
 
-func validateContiguousRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartDescriptor) (bool, error) {
+func validateRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartDescriptor) (bool, error) {
 	sections := image.sectionsByKind(ColumnPartImageSectionRowLocators)
 	if len(sections) != 1 {
 		return false, nil
 	}
 	section := sections[0]
-	if section.Encoding != EncodingRowLocatorContiguous || section.Compression != CompressionNone {
-		return false, nil
-	}
-	data := image.sectionBytes(section)
-	if len(data) != rowLocatorContiguousPayloadBytes {
-		return true, fmt.Errorf("typedcolumn: contiguous row locator section bytes=%d want %d", len(data), rowLocatorContiguousPayloadBytes)
-	}
-	dec := columnPartImageDecoder{data: data}
-	magic, err := dec.u32()
-	if err != nil {
-		return true, err
-	}
-	if magic != rowLocatorContiguousMagic {
-		return true, fmt.Errorf("typedcolumn: invalid contiguous row locator magic 0x%x", magic)
-	}
-	version, err := dec.u16()
-	if err != nil {
-		return true, err
-	}
-	if version != rowLocatorContiguousVersion {
-		return true, fmt.Errorf("typedcolumn: unsupported contiguous row locator version %d", version)
-	}
-	reserved, err := dec.u16()
-	if err != nil {
-		return true, err
-	}
-	if reserved != 0 {
-		return true, fmt.Errorf("typedcolumn: contiguous row locator reserved=%d want 0", reserved)
-	}
-	partID, err := dec.u64()
-	if err != nil {
-		return true, err
-	}
-	if partID != desc.PartID {
-		return true, fmt.Errorf("typedcolumn: contiguous row locator part id=%d want %d", partID, desc.PartID)
-	}
-	rows, err := dec.u64()
-	if err != nil {
-		return true, err
-	}
-	if uint64(int(rows)) != rows {
-		return true, fmt.Errorf("typedcolumn: contiguous row locator rows=%d exceed host int", rows)
-	}
-	rowCount := int(rows)
-	if rowCount != desc.RowCount || rowCount != section.Rows {
-		return true, fmt.Errorf("typedcolumn: contiguous row locator rows=%d want descriptor=%d section=%d", rowCount, desc.RowCount, section.Rows)
-	}
-	base, err := dec.i64()
-	if err != nil {
-		return true, err
-	}
-	if rowCount > 0 && base > math.MaxInt64-int64(rowCount-1) {
-		return true, fmt.Errorf("typedcolumn: contiguous row locator base=%d rows=%d exceeds int64 primary id range", base, rowCount)
-	}
-	expectedRow := 0
-	for _, granule := range desc.Granules {
-		if granule.FirstRow != expectedRow || granule.RowCount < 0 {
+	switch section.Encoding {
+	case EncodingRowLocatorContiguous:
+		data, err := image.rowLocatorSectionBytes(section)
+		if err != nil {
+			return true, err
+		}
+		if len(data) != rowLocatorContiguousPayloadBytes {
+			return true, fmt.Errorf("typedcolumn: contiguous row locator section bytes=%d want %d", len(data), rowLocatorContiguousPayloadBytes)
+		}
+		dec := columnPartImageDecoder{data: data}
+		magic, err := dec.u32()
+		if err != nil {
+			return true, err
+		}
+		if magic != rowLocatorContiguousMagic {
+			return true, fmt.Errorf("typedcolumn: invalid contiguous row locator magic 0x%x", magic)
+		}
+		version, err := dec.u16()
+		if err != nil {
+			return true, err
+		}
+		if version != rowLocatorContiguousVersion {
+			return true, fmt.Errorf("typedcolumn: unsupported contiguous row locator version %d", version)
+		}
+		reserved, err := dec.u16()
+		if err != nil {
+			return true, err
+		}
+		if reserved != 0 {
+			return true, fmt.Errorf("typedcolumn: contiguous row locator reserved=%d want 0", reserved)
+		}
+		partID, err := dec.u64()
+		if err != nil {
+			return true, err
+		}
+		if partID != desc.PartID {
+			return true, fmt.Errorf("typedcolumn: contiguous row locator part id=%d want %d", partID, desc.PartID)
+		}
+		rows, err := dec.u64()
+		if err != nil {
+			return true, err
+		}
+		if uint64(int(rows)) != rows {
+			return true, fmt.Errorf("typedcolumn: contiguous row locator rows=%d exceed host int", rows)
+		}
+		rowCount := int(rows)
+		if rowCount != desc.RowCount || rowCount != section.Rows {
+			return true, fmt.Errorf("typedcolumn: contiguous row locator rows=%d want descriptor=%d section=%d", rowCount, desc.RowCount, section.Rows)
+		}
+		base, err := dec.i64()
+		if err != nil {
+			return true, err
+		}
+		if rowCount > 0 && base > math.MaxInt64-int64(rowCount-1) {
+			return true, fmt.Errorf("typedcolumn: contiguous row locator base=%d rows=%d exceeds int64 primary id range", base, rowCount)
+		}
+		if !granulesCoverContiguously(desc) {
 			return false, nil
 		}
-		expectedRow += granule.RowCount
-	}
-	if expectedRow != rowCount {
+		if rowCount > 0 && base != 0 {
+			return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", base, rowCount)
+		}
+		return true, nil
+	case EncodingRowLocatorRuns:
+		data, err := image.rowLocatorSectionBytes(section)
+		if err != nil {
+			return true, err
+		}
+		runs, err := parseAndValidateRowLocatorRuns(data, desc, section)
+		if err != nil {
+			return true, err
+		}
+		if !granulesCoverContiguously(desc) {
+			return false, nil
+		}
+		for _, run := range runs {
+			if run.basePrimaryID < 0 {
+				return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", run.basePrimaryID, desc.RowCount)
+			}
+			hi := run.basePrimaryID + int64(run.rowCount-1)
+			if hi >= int64(desc.RowCount) {
+				return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", hi, desc.RowCount)
+			}
+		}
+		return true, nil
+	case EncodingRowLocatorCompact:
+		data, err := image.rowLocatorSectionBytes(section)
+		if err != nil {
+			return true, err
+		}
+		rowCount, err := parseCompactRowLocatorHeader(data, desc, section)
+		if err != nil {
+			return true, err
+		}
+		if !granulesCoverContiguously(desc) {
+			return false, nil
+		}
+		seen := make([]uint64, (rowCount+63)/64)
+		for r := 0; r < rowCount; r++ {
+			primaryID := int64(binary.LittleEndian.Uint64(data[rowLocatorCompactHeaderBytes+r*rowLocatorCompactEntryBytes:]))
+			if primaryID < 0 || primaryID >= int64(rowCount) {
+				return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", primaryID, rowCount)
+			}
+			word := uint64(primaryID) >> 6
+			bit := uint64(1) << (uint64(primaryID) & 63)
+			if seen[word]&bit != 0 {
+				return true, fmt.Errorf("typedcolumn: duplicate compact row locator primary id %d", primaryID)
+			}
+			seen[word] |= bit
+		}
+		return true, nil
+	default:
 		return false, nil
 	}
-	if rowCount > 0 && base != 0 {
-		return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", base, rowCount)
-	}
-	return true, nil
 }
 
 func inspectQueryReadyBasePart(identity QueryReadyBaseIdentity, input QueryReadyBasePartInput) (ColumnPartImage, []byte, int, error) {
@@ -1031,7 +1077,7 @@ func inspectQueryReadyBasePart(identity QueryReadyBaseIdentity, input QueryReady
 		if err := validateQueryReadyPrimaryIDMetadata(input.PrimaryIDMode, input.PrimaryIDBase, int64(decoded.Descriptor.RowCount)); err != nil {
 			return ColumnPartImage{}, nil, 0, err
 		}
-		handled, fastErr := validateContiguousRowLocatorForDensePartLocal(parsed, decoded.Descriptor)
+		handled, fastErr := validateRowLocatorForDensePartLocal(parsed, decoded.Descriptor)
 		if fastErr != nil {
 			return ColumnPartImage{}, nil, 0, fastErr
 		}
@@ -1079,16 +1125,28 @@ func prepareQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Q
 		if err != nil {
 			return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] validate image: %w", i, err)
 		}
-		readOptions := ColumnPartImageReadOptions{}
-		if input.PrimaryIDMode == QueryReadyPrimaryIDDensePartLocal {
-			readOptions.IncludeRowLocators = true
-			readOptions.ValidateRowLocators = true
-		}
-		decoded, err := ColumnPartFromImageWithOptions(parsed, readOptions)
+		decoded, err := ColumnPartFromImageWithOptions(parsed, ColumnPartImageReadOptions{})
 		if err != nil {
 			return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
 		}
-		if err := validateQueryReadyPrimaryIDInput(input, decoded); err != nil {
+		if input.PrimaryIDMode == QueryReadyPrimaryIDDensePartLocal {
+			if err := validateQueryReadyPrimaryIDMetadata(input.PrimaryIDMode, input.PrimaryIDBase, int64(decoded.Descriptor.RowCount)); err != nil {
+				return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] primary IDs: %w", i, err)
+			}
+			handled, fastErr := validateRowLocatorForDensePartLocal(parsed, decoded.Descriptor)
+			if fastErr != nil {
+				return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] primary IDs: %w", i, fastErr)
+			}
+			if !handled {
+				decodedWithLoc, err := ColumnPartFromImageWithOptions(parsed, ColumnPartImageReadOptions{IncludeRowLocators: true, ValidateRowLocators: true})
+				if err != nil {
+					return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
+				}
+				if err := validateQueryReadyPrimaryIDInput(input, decodedWithLoc); err != nil {
+					return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] primary IDs: %w", i, err)
+				}
+			}
+		} else if err := validateQueryReadyPrimaryIDInput(input, decoded); err != nil {
 			return queryReadyBaseBuildPlan{}, fmt.Errorf("typedcolumn: query-ready base part[%d] primary IDs: %w", i, err)
 		}
 		if _, err := CertifyColumnPartLayoutContractFromImage(parsed); err != nil {
