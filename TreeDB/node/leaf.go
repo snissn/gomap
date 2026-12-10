@@ -1916,62 +1916,17 @@ func (n *Node) searchLeafColumnarPrefixV2BlockWithMeta(data []byte, count uint16
 	}
 
 	restartLen := restartEnd - restartStart
-	// Fast path for fixed 8-byte big-endian keys: decode target and restart key
-	// once and scan the restart block directly in uint64 arithmetic without
-	// allocating/zeroing stackScratch or creating suffix slice headers.
-	if len(target) == 8 && restartLen == 8 {
-		targetU := getUint64BEAt(target, 0)
-		prevU := getUint64BEAt(data, restartStart)
-		if prevU >= targetU {
-			return blockStart, prevU == targetU, nil
-		}
-
-		fastOK := true
-		curStart := restartEnd
-		nextKeyDirOff := restartKeyDirOff + 4
-		prefixOff := prefixStart + int(blockStart+1)*2
-		dataLen := len(data)
-
-		for idx := blockStart + 1; idx < blockEnd; idx++ {
-			curEnd := dataLen
-			if idx+1 < count {
-				curEnd = int(getUint16At(data, nextKeyDirOff))
-				nextKeyDirOff += 2
-			}
-			if curStart < keysBlobBase || curEnd < curStart || curEnd > dataLen {
-				return 0, false, ErrCorruptedNode
-			}
-			prefixLen := int(getUint16At(data, prefixOff))
-			prefixOff += 2
-
-			suffixLen := curEnd - curStart
-			if prefixLen > 8 || suffixLen != 8-prefixLen {
-				fastOK = false
-				break
-			}
-			prevU = composePrefixVirtualKeyU64At(prevU, data, curStart, suffixLen)
-			curStart = curEnd
-			if prevU >= targetU {
-				return idx, prevU == targetU, nil
-			}
-		}
-		if fastOK {
-			return blockEnd, false, nil
-		}
-	}
-
 	restartKey := data[restartStart:restartEnd]
 	cmp := compareLeafKey(restartKey, target)
 	if cmp >= 0 {
 		return blockStart, cmp == 0, nil
 	}
 
-	// Equal-length keys longer than 8 bytes with a validated common prefix can
-	// compare their final eight bytes numerically. Each encoded successor must
-	// preserve that prefix and length; otherwise restart the generic scan from
-	// the original key.
+	// Equal-length keys with a validated common prefix can compare their final
+	// eight bytes numerically. Each encoded successor must preserve that prefix
+	// and length; otherwise restart the generic scan from the original key.
 	commonLen := restartLen - 8
-	if commonLen > 0 && len(target) == restartLen && bytes.Equal(restartKey[:commonLen], target[:commonLen]) {
+	if commonLen >= 0 && len(target) == restartLen && bytes.Equal(restartKey[:commonLen], target[:commonLen]) {
 		targetU := getUint64BEAt(target, commonLen)
 		prevU := getUint64BEAt(data, restartStart+commonLen)
 		fastOK := true
@@ -2110,67 +2065,31 @@ func (n *Node) searchLeafColumnarPrefixV2(key []byte) (uint16, bool, error) {
 
 	lo := 0
 	hi := restarts
-	if len(key) == 8 {
-		targetU := getUint64BEAt(key, 0)
-		dataLen := len(data)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			idx := uint16(mid * interval)
-			if idx >= count {
-				hi = mid
-				continue
-			}
-			keyOff := NodeHeaderSize + int(idx)*2
-			keyStart := int(getUint16At(data, keyOff))
-			keyEnd := dataLen
-			if idx+1 < count {
-				keyEnd = int(getUint16At(data, keyOff+2))
-			}
-			if keyStart < keysBlobBase || keyEnd < keyStart || keyEnd > dataLen {
-				return 0, false, ErrCorruptedNode
-			}
-			if getUint16At(data, prefixStart+int(idx)*2) != 0 {
-				return 0, false, ErrCorruptedNode
-			}
-			if keyEnd-keyStart == 8 {
-				if getUint64BEAt(data, keyStart) <= targetU {
-					lo = mid + 1
-				} else {
-					hi = mid
-				}
-			} else if compareLeafKey(data[keyStart:keyEnd], key) <= 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		idx := uint16(mid * interval)
+		if idx >= count {
+			hi = mid
+			continue
 		}
-	} else {
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			idx := uint16(mid * interval)
-			if idx >= count {
-				hi = mid
-				continue
-			}
-			keyOff := NodeHeaderSize + int(idx)*2
-			keyStart := int(getUint16At(data, keyOff))
-			keyEnd := len(data)
-			if idx+1 < count {
-				keyEnd = int(getUint16At(data, keyOff+2))
-			}
-			if keyStart < keysBlobBase || keyEnd < keyStart || keyEnd > len(data) {
-				return 0, false, ErrCorruptedNode
-			}
-			restartPrefixLen := int(getUint16At(data, prefixStart+int(idx)*2))
-			if restartPrefixLen != 0 {
-				return 0, false, ErrCorruptedNode
-			}
-			k := data[keyStart:keyEnd]
-			if compareLeafKey(k, key) <= 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
+		keyOff := NodeHeaderSize + int(idx)*2
+		keyStart := int(getUint16At(data, keyOff))
+		keyEnd := len(data)
+		if idx+1 < count {
+			keyEnd = int(getUint16At(data, keyOff+2))
+		}
+		if keyStart < keysBlobBase || keyEnd < keyStart || keyEnd > len(data) {
+			return 0, false, ErrCorruptedNode
+		}
+		restartPrefixLen := int(getUint16At(data, prefixStart+int(idx)*2))
+		if restartPrefixLen != 0 {
+			return 0, false, ErrCorruptedNode
+		}
+		k := data[keyStart:keyEnd]
+		if compareLeafKey(k, key) <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
 	pos := lo

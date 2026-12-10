@@ -1094,29 +1094,8 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 	if t.pager != nil {
 		verifyAlways = t.pager.VerifyOnRead()
 	}
-	routeCacheFast := t.pager != nil && !verifyAlways && t.pageNamespace == 0 && t.pageLimit == 0 && !t.primaryLocal
-	isBE8 := len(key) == 8
-	var targetBE8 uint64
-	if isBE8 {
-		targetBE8 = binary.BigEndian.Uint64(key)
-	}
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {
-		if routeCacheFast && currRef.Kind == page.ChildRefPage && isBE8 {
-			if e := t.pager.GetInternalRoute(currRef.Page); e != nil && len(e.KeysBE8) > 0 {
-				if depth == 0 && e.HasFence {
-					if len(e.FenceLow) > 0 && compareTreeKey(key, e.FenceLow) < 0 {
-						return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, ErrKeyNotFound
-					}
-					if len(e.FenceHigh) > 0 && compareTreeKey(key, e.FenceHigh) >= 0 {
-						return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, ErrKeyNotFound
-					}
-				}
-				currRef = page.PageChildRef(searchInternalRouteBE8(e.KeysBE8, e.Children, targetBE8))
-				continue
-			}
-		}
-
 		var (
 			n                node.Node
 			leafScratch      *leafRefPageScratch
@@ -1271,15 +1250,6 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 				}
 				currRef = childRef
 			} else {
-				if routeCacheFast && isBE8 && currRef.Kind == page.ChildRefPage {
-					if entry := buildInternalRouteEntry(currRef.Page, &n); entry != nil {
-						t.pager.PutInternalRoute(currRef.Page, entry)
-						if len(entry.KeysBE8) > 0 {
-							currRef = page.PageChildRef(searchInternalRouteBE8(entry.KeysBE8, entry.Children, targetBE8))
-							continue
-						}
-					}
-				}
 				childID, _, err := n.SearchInternalChildID(key)
 				if err != nil {
 					return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
