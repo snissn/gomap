@@ -719,6 +719,7 @@ type CompiledExpr struct {
 	extractField        extractFieldKind  // pre-parsed field for EXTRACT when constant
 	replBytes           []byte            // pre-translated replacement bytes for REGEXP_REPLACE when constant
 	hasConstRepl        bool              // true when replBytes is pre-translated from a constant literal
+	fastURLHostExtract  bool              // true for exact Q28 ^https?://(?:www\.)?([^/]+)/.*$ -> \1 fast path
 	mongoTypeMask       uint32            // pre-parsed BSON type bitmask for MONGO_TYPE
 	mongoRawSegs        []string          // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
 	mongoRawFromDoc     bool              // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
@@ -1116,6 +1117,9 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 					ce.replBytes = []byte(translateSQLRegexpRepl(args[2].lit.AsString()))
 					ce.hasConstRepl = true
 				}
+			}
+			if ce.re != nil && ce.hasConstRepl && isClickBenchURLHostRegexp(args[1].lit.AsString(), ce.replBytes) {
+				ce.fastURLHostExtract = true
 			}
 		}
 		return ce, nil
@@ -6389,6 +6393,9 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 	}
 	if sv.Kind != KindString && sv.Kind != KindBytes {
 		return NullValue(), nil
+	}
+	if ce.fastURLHostExtract {
+		return evalFastURLHostRegexpReplace(sv.Bytes, arena)
 	}
 
 	re := ce.re

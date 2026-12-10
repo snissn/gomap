@@ -342,6 +342,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			return rows, err
 		}
 	}
+	if rows, used, err := cp.tryExecColumnarGlobalStringCountDistinct(ctx, workers, maxMem, maxScan, stats); err != nil || used {
+		return rows, err
+	}
 	if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
 		rows, used, err := cp.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
 		if err != nil {
@@ -401,6 +404,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
+	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
 	emptyMeta := RowMeta{}
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
@@ -430,25 +434,37 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				return err
 			}
 		}
+		if cp.filterExpr == nil && hasDictEvalPlan {
+			if handled, err := accumulateColumnarDictEvalPart(ctx, batch, dictEvalPlan, false, nil, tbl, scratch); handled {
+				return err
+			}
+		}
 		if hasFastFilter {
-			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
-				workerSelRows[workerID] = matched[:0]
-				// Ultra-fast COUNT(*) with no group keys and no preProject: no tuple materialization at all!
-				if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
-					if len(matched) > 0 {
+			// Ultra-fast COUNT(*) with no group keys and no preProject: no row-index staging or tuple materialization.
+			if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
+				if cnt, ok := countColumnarDictFilterMatches(batch, fastFilter, &workerSelRows[workerID], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
+					if cnt > 0 {
 						idx, err := tbl.findOrCreateGroupWithHash(0, nil)
 						if err != nil {
 							return err
 						}
-						tbl.aggs[idx*len(tbl.aggSpecs)].count += int64(len(matched))
+						tbl.aggs[idx*len(tbl.aggSpecs)].count += cnt
 					}
 					return nil
 				}
+			}
+			if matched, ok := evalColumnarDictFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
+				workerSelRows[workerID] = matched[:0]
 				if hasFastSingleKey {
 					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
 						return err
 					}
 					if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
+						return err
+					}
+				}
+				if hasDictEvalPlan {
+					if handled, err := accumulateColumnarDictEvalPart(ctx, batch, dictEvalPlan, true, matched, tbl, scratch); handled {
 						return err
 					}
 				}
@@ -797,7 +813,7 @@ func (cp *CompiledPlan) execColumnarRows(
 		if hasFastFilter && (maxScan <= 0 || !canEarlyStop) {
 			var selRows []int
 			var lutScratch []uint8
-			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
+			if matched, ok := evalColumnarDictFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
 				visCount := int64(batch.Rows)
 				if batch.Visible != nil {
 					visCount = 0
@@ -1043,7 +1059,7 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 
 		// Fast path: compressed-domain + grep-style contiguous dictionary filter.
 		if len(fastPreds) > 0 {
-			if matched, ok := evalColumnarFastFilterMask(batch, fastPreds, workerMatch[workerID], &workerLUT[workerID], cp.opts.NullSemantics); ok {
+			if matched, ok := evalColumnarDictFilterMask(batch, fastPreds, workerMatch[workerID], &workerLUT[workerID], cp.opts.NullSemantics); ok {
 				workerMatch[workerID] = matched
 				for _, r := range matched {
 					if r < 0 || r >= len(batch.DocIDs) || len(batch.DocIDs[r]) == 0 {
