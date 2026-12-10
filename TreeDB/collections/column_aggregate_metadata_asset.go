@@ -783,25 +783,26 @@ func buildColumnAggregateMetadataEntriesForSpecs(specs []columnAggregateMetadata
 		return nil, errors.New("collections: aggregate metadata rows per entry set must be positive")
 	}
 	entrySets := columnAggregateMetadataEntrySetCount(len(rows), rowsPerMetadataEntrySet)
+	if entrySets == 0 {
+		return make([][]columnAggregateMetadataEntry, len(specs)), nil
+	}
+	if entrySets == 1 {
+		return buildColumnAggregateMetadataEntrySetForSpecs(specs, rows)
+	}
 	workers := columnAggregateMetadataEntrySetWorkerCount(entrySets)
 	if workers > 1 {
 		return buildColumnAggregateMetadataEntriesForSpecsParallel(specs, rows, rowsPerMetadataEntrySet, entrySets, workers)
 	}
-	entriesBySpec := make([][]columnAggregateMetadataEntry, len(specs))
-	for start := 0; start < len(rows); start += rowsPerMetadataEntrySet {
-		end := start + rowsPerMetadataEntrySet
-		if end > len(rows) {
-			end = len(rows)
-		}
+	results := make([]columnAggregateMetadataEntrySetResult, entrySets)
+	for setIdx := 0; setIdx < entrySets; setIdx++ {
+		start, end := columnAggregateMetadataEntrySetRange(setIdx, len(rows), rowsPerMetadataEntrySet)
 		entrySet, err := buildColumnAggregateMetadataEntrySetForSpecs(specs, rows[start:end])
 		if err != nil {
 			return nil, err
 		}
-		for idx := range specs {
-			entriesBySpec[idx] = append(entriesBySpec[idx], entrySet[idx]...)
-		}
+		results[setIdx].entriesBySpec = entrySet
 	}
-	return entriesBySpec, nil
+	return mergeColumnAggregateMetadataEntrySetResults(specs, results)
 }
 
 func buildColumnAggregateMetadataEntriesForSpecsByRowOrder(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow, order []int, rowsPerMetadataEntrySet int) ([][]columnAggregateMetadataEntry, error) {
@@ -809,25 +810,26 @@ func buildColumnAggregateMetadataEntriesForSpecsByRowOrder(specs []columnAggrega
 		return nil, errors.New("collections: aggregate metadata rows per entry set must be positive")
 	}
 	entrySets := columnAggregateMetadataEntrySetCount(len(order), rowsPerMetadataEntrySet)
+	if entrySets == 0 {
+		return make([][]columnAggregateMetadataEntry, len(specs)), nil
+	}
+	if entrySets == 1 {
+		return buildColumnAggregateMetadataEntrySetForSpecsByRowOrder(specs, rows, order)
+	}
 	workers := columnAggregateMetadataEntrySetWorkerCount(entrySets)
 	if workers > 1 {
 		return buildColumnAggregateMetadataEntriesForSpecsByRowOrderParallel(specs, rows, order, rowsPerMetadataEntrySet, entrySets, workers)
 	}
-	entriesBySpec := make([][]columnAggregateMetadataEntry, len(specs))
-	for start := 0; start < len(order); start += rowsPerMetadataEntrySet {
-		end := start + rowsPerMetadataEntrySet
-		if end > len(order) {
-			end = len(order)
-		}
+	results := make([]columnAggregateMetadataEntrySetResult, entrySets)
+	for setIdx := 0; setIdx < entrySets; setIdx++ {
+		start, end := columnAggregateMetadataEntrySetRange(setIdx, len(order), rowsPerMetadataEntrySet)
 		entrySet, err := buildColumnAggregateMetadataEntrySetForSpecsByRowOrder(specs, rows, order[start:end])
 		if err != nil {
 			return nil, err
 		}
-		for idx := range specs {
-			entriesBySpec[idx] = append(entriesBySpec[idx], entrySet[idx]...)
-		}
+		results[setIdx].entriesBySpec = entrySet
 	}
-	return entriesBySpec, nil
+	return mergeColumnAggregateMetadataEntrySetResults(specs, results)
 }
 
 type columnAggregateMetadataEntrySetResult struct {
@@ -910,16 +912,188 @@ func buildColumnAggregateMetadataEntriesForSpecsByRowOrderParallel(specs []colum
 }
 
 func mergeColumnAggregateMetadataEntrySetResults(specs []columnAggregateMetadataBuildSpec, results []columnAggregateMetadataEntrySetResult) ([][]columnAggregateMetadataEntry, error) {
-	entriesBySpec := make([][]columnAggregateMetadataEntry, len(specs))
 	for setIdx := range results {
 		if results[setIdx].err != nil {
 			return nil, results[setIdx].err
 		}
-		for specIdx := range specs {
-			entriesBySpec[specIdx] = append(entriesBySpec[specIdx], results[setIdx].entriesBySpec[specIdx]...)
+	}
+	entriesBySpec := make([][]columnAggregateMetadataEntry, len(specs))
+	if len(specs) == 0 || len(results) == 0 {
+		return entriesBySpec, nil
+	}
+	chunks := make([][]columnAggregateMetadataEntry, len(results))
+	mergedByKey := make(map[columnAggregateMetadataAccumulatorKey][]columnAggregateMetadataEntry, len(specs))
+	for specIdx, spec := range specs {
+		key := spec.accumulatorKey()
+		if merged, ok := mergedByKey[key]; ok {
+			entriesBySpec[specIdx] = merged
+			continue
 		}
+		for setIdx := range results {
+			chunks[setIdx] = results[setIdx].entriesBySpec[specIdx]
+		}
+		merged, err := mergeColumnAggregateMetadataEntrySlices(chunks)
+		if err != nil {
+			return nil, err
+		}
+		mergedByKey[key] = merged
+		entriesBySpec[specIdx] = merged
 	}
 	return entriesBySpec, nil
+}
+
+// mergeColumnAggregateMetadataEntrySlices reduces pre-sorted, per-chunk
+// aggregate metadata entry slices (each strictly sorted with unique (Group,
+// Hour) keys, as produced by columnAggregateMetadataAccumulator.sortedEntries)
+// into a single strictly sorted, deduplicated slice per part.
+func mergeColumnAggregateMetadataEntrySlices(chunks [][]columnAggregateMetadataEntry) ([]columnAggregateMetadataEntry, error) {
+	nonEmptyCount := 0
+	var single []columnAggregateMetadataEntry
+	totalEntries := 0
+	maxChunkLen := 0
+	for _, chunk := range chunks {
+		if len(chunk) == 0 {
+			continue
+		}
+		nonEmptyCount++
+		single = chunk
+		totalEntries += len(chunk)
+		if len(chunk) > maxChunkLen {
+			maxChunkLen = len(chunk)
+		}
+	}
+	if nonEmptyCount == 0 {
+		return nil, nil
+	}
+	if nonEmptyCount == 1 {
+		return single, nil
+	}
+
+	cur := make([][]columnAggregateMetadataEntry, 0, nonEmptyCount)
+	for _, chunk := range chunks {
+		if len(chunk) > 0 {
+			cur = append(cur, chunk)
+		}
+	}
+
+	var curBuf, spareBuf []columnAggregateMetadataEntry
+	for len(cur) > 2 {
+		var nextBuf []columnAggregateMetadataEntry
+		if spareBuf != nil {
+			nextBuf = spareBuf[:0]
+		} else {
+			capHint := totalEntries / 2
+			if capHint < maxChunkLen {
+				capHint = maxChunkLen
+			}
+			nextBuf = make([]columnAggregateMetadataEntry, 0, capHint)
+		}
+		nextTotal := 0
+		nextMax := 0
+		outIdx := 0
+		var err error
+		for i := 0; i+1 < len(cur); i += 2 {
+			start := len(nextBuf)
+			nextBuf, err = appendMergedColumnAggregateMetadataEntrySlices(nextBuf, cur[i], cur[i+1])
+			if err != nil {
+				return nil, err
+			}
+			end := len(nextBuf)
+			merged := nextBuf[start:end:end]
+			cur[outIdx] = merged
+			outIdx++
+			nextTotal += len(merged)
+			if len(merged) > nextMax {
+				nextMax = len(merged)
+			}
+		}
+		if len(cur)%2 == 1 {
+			tail := cur[len(cur)-1]
+			start := len(nextBuf)
+			nextBuf = append(nextBuf, tail...)
+			end := len(nextBuf)
+			copied := nextBuf[start:end:end]
+			cur[outIdx] = copied
+			outIdx++
+			nextTotal += len(copied)
+			if len(copied) > nextMax {
+				nextMax = len(copied)
+			}
+		}
+		spareBuf = curBuf
+		curBuf = nextBuf
+		cur = cur[:outIdx]
+		totalEntries = nextTotal
+		maxChunkLen = nextMax
+	}
+
+	capHint := len(cur[0])
+	if len(cur[1]) > capHint {
+		capHint = len(cur[1])
+	}
+	out := make([]columnAggregateMetadataEntry, 0, capHint)
+	return appendMergedColumnAggregateMetadataEntrySlices(out, cur[0], cur[1])
+}
+
+func appendMergedColumnAggregateMetadataEntrySlices(dst, left, right []columnAggregateMetadataEntry) ([]columnAggregateMetadataEntry, error) {
+	i, j := 0, 0
+	for i < len(left) && j < len(right) {
+		cmp := compareColumnAggregateMetadataEntryKey(left[i], right[j])
+		switch {
+		case cmp < 0:
+			dst = append(dst, left[i])
+			i++
+		case cmp > 0:
+			dst = append(dst, right[j])
+			j++
+		default:
+			merged, err := mergeColumnAggregateMetadataEntries(left[i], right[j])
+			if err != nil {
+				return nil, err
+			}
+			dst = append(dst, merged)
+			i++
+			j++
+		}
+	}
+	if i < len(left) {
+		dst = append(dst, left[i:]...)
+	}
+	if j < len(right) {
+		dst = append(dst, right[j:]...)
+	}
+	return dst, nil
+}
+
+func compareColumnAggregateMetadataEntryKey(left, right columnAggregateMetadataEntry) int {
+	if left.Group != right.Group {
+		if left.Group < right.Group {
+			return -1
+		}
+		return 1
+	}
+	if left.Hour < right.Hour {
+		return -1
+	}
+	if left.Hour > right.Hour {
+		return 1
+	}
+	return 0
+}
+
+func mergeColumnAggregateMetadataEntries(left, right columnAggregateMetadataEntry) (columnAggregateMetadataEntry, error) {
+	if left.Count < 0 || right.Count < 0 || left.Count > maxCollectionInt-right.Count {
+		return columnAggregateMetadataEntry{}, errors.New("collections: aggregate metadata entry count overflows int")
+	}
+	merged := left
+	merged.Count += right.Count
+	if right.Min < merged.Min {
+		merged.Min = right.Min
+	}
+	if right.Max > merged.Max {
+		merged.Max = right.Max
+	}
+	return merged, nil
 }
 
 func buildColumnAggregateMetadataEntrySetForSpecs(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow) ([][]columnAggregateMetadataEntry, error) {
@@ -958,7 +1132,18 @@ func buildColumnAggregateMetadataEntriesForSpec(spec columnAggregateMetadataBuil
 	if rowsPerMetadataEntrySet <= 0 {
 		return nil, errors.New("collections: aggregate metadata rows per entry set must be positive")
 	}
-	entries := make([]columnAggregateMetadataEntry, 0)
+	entrySets := columnAggregateMetadataEntrySetCount(len(rows), rowsPerMetadataEntrySet)
+	if entrySets == 0 {
+		return nil, nil
+	}
+	if entrySets == 1 {
+		acc := newColumnAggregateMetadataAccumulator(spec)
+		if err := acc.appendRows(rows); err != nil {
+			return nil, err
+		}
+		return acc.sortedEntries(), nil
+	}
+	chunks := make([][]columnAggregateMetadataEntry, 0, entrySets)
 	for start := 0; start < len(rows); start += rowsPerMetadataEntrySet {
 		end := start + rowsPerMetadataEntrySet
 		if end > len(rows) {
@@ -968,13 +1153,18 @@ func buildColumnAggregateMetadataEntriesForSpec(spec columnAggregateMetadataBuil
 		if err := acc.appendRows(rows[start:end]); err != nil {
 			return nil, err
 		}
-		entries = append(entries, acc.sortedEntries()...)
+		if chunk := acc.sortedEntries(); len(chunk) > 0 {
+			chunks = append(chunks, chunk)
+		}
 	}
-	return entries, nil
+	return mergeColumnAggregateMetadataEntrySlices(chunks)
 }
 
 func (a *columnAggregateMetadataAccumulator) sortedEntries() []columnAggregateMetadataEntry {
 	entries := a.entries
+	if len(entries) == 0 {
+		return nil
+	}
 	if len(entries) > 1 {
 		sort.Slice(entries, func(i, j int) bool {
 			if entries[i].Group != entries[j].Group {

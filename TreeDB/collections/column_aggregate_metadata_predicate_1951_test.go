@@ -29,19 +29,20 @@ func TestPredicateQualifiedAggregateMetadataBuildsPerTypedGranule1951(t *testing
 	if got, want := asset.Rows, len(rows); got != want {
 		t.Fatalf("asset rows=%d want %d", got, want)
 	}
+	if !columnAggregateMetadataUsesTypedColumnGranules(cfg, cfg.AggregateMetadata[0]) {
+		t.Fatalf("expected typed-column granule metadata path")
+	}
 	granuleSize := typedColumnDefaultRowsPerGranule()
 	expectedGranules := (len(rows) + granuleSize - 1) / granuleSize
-	if got, want := len(asset.Entries), expectedGranules; got != want {
-		t.Fatalf("asset entries=%+v want %d summaries (one per typed-column granule)", asset.Entries, want)
+	if expectedGranules < 2 {
+		t.Fatalf("expected multi-granule build input, got granules=%d", expectedGranules)
 	}
-	for idx, entry := range asset.Entries {
-		expectedCount := granuleSize
-		if idx == len(asset.Entries)-1 && len(rows)%granuleSize != 0 {
-			expectedCount = len(rows) % granuleSize
-		}
-		if entry.Group != "did:one" || entry.Count != expectedCount {
-			t.Fatalf("asset entries=%+v want entry %d count=%d", asset.Entries, idx, expectedCount)
-		}
+	if got, want := len(asset.Entries), 1; got != want {
+		t.Fatalf("asset entries=%+v want %d merged per-part entry across %d granules", asset.Entries, want, expectedGranules)
+	}
+	entry := asset.Entries[0]
+	if entry.Group != "did:one" || entry.Hour != 0 || entry.Count != len(rows) || entry.Min != 0 || entry.Max != int64(len(rows)-1) {
+		t.Fatalf("asset entry=%+v want group=did:one hour=0 count=%d min=0 max=%d", entry, len(rows), len(rows)-1)
 	}
 	if got, want := len(asset.Predicates), len(cfg.AggregateMetadata[0].Predicates); got != want {
 		t.Fatalf("asset predicate coverage=%+v want %d predicates", asset.Predicates, want)
