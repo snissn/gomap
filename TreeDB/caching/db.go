@@ -8848,6 +8848,20 @@ func (db *DB) shardIndex(key []byte) int {
 	return int(hashKey(key) & db.mutableShardMask)
 }
 
+// shardIndexAndKeyHash returns the shard index for key together with
+// xxhash.Sum64(key) when it was computed for shard routing and matches the full
+// key (i.e. more than one shard and not an MVCC version-affinity prefix hash).
+func (db *DB) shardIndexAndKeyHash(key []byte) (shardIdx int, keyHash uint64, hasKeyHash bool) {
+	if len(db.mutableShards) <= 1 {
+		return 0, 0, false
+	}
+	if prefix, ok := mvcckey.VersionAffinityPrefix(key); ok {
+		return int(xxhash.Sum64(prefix) & db.mutableShardMask), 0, false
+	}
+	h := xxhash.Sum64(key)
+	return int(h & db.mutableShardMask), h, true
+}
+
 func (db *DB) shardForKey(key []byte) *memShard {
 	return &db.mutableShards[db.shardIndex(key)]
 }
@@ -11659,6 +11673,20 @@ func cachedBatchWriteUseSteal(db *DB, mt memtable.Table) (useSteal bool, suppres
 }
 
 func memtableBatchDelete(mt memtable.Table, useSteal bool, key []byte, revision page.EntryRevision) error {
+	return memtableBatchDeleteWithHash(mt, useSteal, key, revision, 0, false)
+}
+
+func memtableBatchDeleteWithHash(mt memtable.Table, useSteal bool, key []byte, revision page.EntryRevision, keyHash uint64, hasHash bool) error {
+	if hasHash {
+		if ao, ok := mt.(*memtable.AppendOnly); ok {
+			if useSteal {
+				ao.DeleteStealWithRevisionHash(key, revision, keyHash)
+			} else {
+				ao.DeleteWithRevisionHash(key, revision, keyHash)
+			}
+			return nil
+		}
+	}
 	if revision != page.LegacyEntryRevision {
 		if useSteal {
 			if writer, ok := mt.(memtable.RevisionStealTable); ok {
@@ -11681,6 +11709,16 @@ func memtableBatchDelete(mt memtable.Table, useSteal bool, key []byte, revision 
 }
 
 func memtableSetDirect(mt memtable.Table, key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) {
+	memtableSetDirectWithHash(mt, key, value, ptr, flags, revision, 0, false)
+}
+
+func memtableSetDirectWithHash(mt memtable.Table, key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64, hasHash bool) {
+	if hasHash {
+		if ao, ok := mt.(*memtable.AppendOnly); ok {
+			ao.SetEntryWithRevisionHash(key, value, ptr, flags, revision, keyHash)
+			return
+		}
+	}
 	if revision != page.LegacyEntryRevision {
 		if writer, ok := mt.(memtable.RevisionTable); ok {
 			writer.SetEntryWithRevision(key, value, ptr, flags, revision)
@@ -11691,6 +11729,20 @@ func memtableSetDirect(mt memtable.Table, key, value []byte, ptr page.ValuePtr, 
 }
 
 func memtableSetDirectBorrowValue(mt memtable.Table, key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) {
+	memtableSetDirectBorrowValueWithHash(mt, key, value, ptr, flags, revision, 0, false)
+}
+
+func memtableSetDirectBorrowValueWithHash(mt memtable.Table, key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64, hasHash bool) {
+	if hasHash {
+		if ao, ok := mt.(*memtable.AppendOnly); ok {
+			if len(value) > 0 {
+				ao.SetEntryBorrowValueWithRevisionHash(key, value, ptr, flags, revision, keyHash)
+			} else {
+				ao.SetEntryWithRevisionHash(key, value, ptr, flags, revision, keyHash)
+			}
+			return
+		}
+	}
 	if revision != page.LegacyEntryRevision {
 		if borrower, ok := mt.(memtable.RevisionValueBorrower); ok && len(value) > 0 {
 			borrower.SetEntryBorrowValueWithRevision(key, value, ptr, flags, revision)
@@ -11743,6 +11795,38 @@ func reserveAppendOnlyMemtableEntries(db *DB, mt *memtable.AppendOnly, additiona
 // rules selected by cachedBatchWriteUsesSteal. Pointer entries may still keep
 // inline bytes in memtables that do not use value-log pointers internally.
 func memtableBatchSet(mt memtable.Table, useSteal bool, allowBorrow bool, storeInlinePtrValues bool, op batch.Entry) {
+	memtableBatchSetWithHash(mt, useSteal, allowBorrow, storeInlinePtrValues, op, 0, false)
+}
+
+func memtableBatchSetWithHash(mt memtable.Table, useSteal bool, allowBorrow bool, storeInlinePtrValues bool, op batch.Entry, keyHash uint64, hasHash bool) {
+	if hasHash {
+		if ao, ok := mt.(*memtable.AppendOnly); ok {
+			if op.IsPtr {
+				memVal := []byte(nil)
+				if storeInlinePtrValues {
+					memVal = op.Value
+				}
+				switch {
+				case useSteal:
+					ao.SetEntryStealWithRevisionHash(op.Key, memVal, op.ValuePtr, node.FlagPointer, op.Revision, keyHash)
+				case allowBorrow && len(memVal) > 0:
+					ao.SetEntryBorrowValueWithRevisionHash(op.Key, memVal, op.ValuePtr, node.FlagPointer, op.Revision, keyHash)
+				default:
+					ao.SetEntryWithRevisionHash(op.Key, memVal, op.ValuePtr, node.FlagPointer, op.Revision, keyHash)
+				}
+				return
+			}
+			switch {
+			case useSteal:
+				ao.SetEntryStealWithRevisionHash(op.Key, op.Value, page.ValuePtr{}, node.FlagInline, op.Revision, keyHash)
+			case allowBorrow && len(op.Value) > 0:
+				ao.SetEntryBorrowValueWithRevisionHash(op.Key, op.Value, page.ValuePtr{}, node.FlagInline, op.Revision, keyHash)
+			default:
+				ao.SetEntryWithRevisionHash(op.Key, op.Value, page.ValuePtr{}, node.FlagInline, op.Revision, keyHash)
+			}
+			return
+		}
+	}
 	if op.IsPtr {
 		memVal := []byte(nil)
 		if storeInlinePtrValues {
@@ -28824,7 +28908,8 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	usePointer := false
 	debugPtr := db.debugFlushPointers
 
-	shard := db.shardForKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	shard := &db.mutableShards[shardIdx]
 
 	durability := journalDurabilityNone
 	if sync {
@@ -28861,7 +28946,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 
 	var lane *lane
 	if allowPointers || !db.disableJournal {
-		l, err := db.pickLane(durability == journalDurabilitySync, db.laneForShardIndex(db.shardIndex(key)))
+		l, err := db.pickLane(durability == journalDurabilitySync, db.laneForShardIndex(shardIdx))
 		if err != nil {
 			db.writeMu.RUnlock()
 			return err
@@ -28935,14 +29020,14 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	admission.Observe(key, input)
 	shard.mu.Lock()
 	if usePointer {
-		memtableSetDirect(shard.mem, key, nil, ptr, node.FlagPointer, revision)
+		memtableSetDirectWithHash(shard.mem, key, nil, ptr, node.FlagPointer, revision, keyHash, hasKeyHash)
 	} else {
 		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
 			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
 			copy(owned, value)
-			memtableSetDirectBorrowValue(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision)
+			memtableSetDirectBorrowValueWithHash(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
 		} else {
-			memtableSetDirect(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision)
+			memtableSetDirectWithHash(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
 		}
 	}
 	shard.rng.add(key)
@@ -29007,7 +29092,8 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 	usePointer := false
 	debugPtr := db.debugFlushPointers
 
-	shard := db.shardForKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	shard := &db.mutableShards[shardIdx]
 
 	eligible := db.shouldWriteViaValueLogForKeyValue(key, value)
 	valueLogEnabled := db.valueLogEnabled()
@@ -29035,7 +29121,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 
 	var lane *lane
 	if allowPointers {
-		l, err := db.pickLane(false, db.laneForShardIndex(db.shardIndex(key)))
+		l, err := db.pickLane(false, db.laneForShardIndex(shardIdx))
 		if err != nil {
 			db.writeMu.RUnlock()
 			return err
@@ -29120,14 +29206,14 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 	admission.Observe(key, input)
 	shard.mu.Lock()
 	if usePointer {
-		memtableSetDirect(shard.mem, key, nil, ptr, node.FlagPointer, revision)
+		memtableSetDirectWithHash(shard.mem, key, nil, ptr, node.FlagPointer, revision, keyHash, hasKeyHash)
 	} else {
 		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
 			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
 			copy(owned, value)
-			memtableSetDirectBorrowValue(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision)
+			memtableSetDirectBorrowValueWithHash(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
 		} else {
-			memtableSetDirect(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision)
+			memtableSetDirectWithHash(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
 		}
 	}
 	shard.rng.add(key)
@@ -30112,7 +30198,8 @@ func (db *DB) deleteDirect(key []byte, sync bool) error {
 	needRotate := false
 	needSyncBarrier := false
 
-	shard := db.shardForKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	shard := &db.mutableShards[shardIdx]
 	shard.mu.Lock()
 	if db.shardExceedsLimit(shard, int64(len(key))) {
 		shard.mu.Unlock()
@@ -30131,7 +30218,7 @@ func (db *DB) deleteDirect(key []byte, sync bool) error {
 				durability = journalDurabilitySync
 			}
 		}
-		lane, err := db.pickLane(durability == journalDurabilitySync, db.laneForShardIndex(db.shardIndex(key)))
+		lane, err := db.pickLane(durability == journalDurabilitySync, db.laneForShardIndex(shardIdx))
 		if err != nil {
 			db.writeMu.RUnlock()
 			return err
@@ -30151,7 +30238,7 @@ func (db *DB) deleteDirect(key []byte, sync bool) error {
 	admission := db.beginMVCCInputCut()
 	admission.Refuse()
 	shard.mu.Lock()
-	if err := memtableBatchDelete(shard.mem, false, key, revision); err != nil {
+	if err := memtableBatchDeleteWithHash(shard.mem, false, key, revision, keyHash, hasKeyHash); err != nil {
 		admission.Commit()
 		shard.mu.Unlock()
 		db.writeMu.RUnlock()
@@ -30213,7 +30300,8 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 	}
 	needRotate := false
 
-	shard := db.shardForKey(key)
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	shard := &db.mutableShards[shardIdx]
 	shard.mu.Lock()
 	if db.shardExceedsLimit(shard, int64(len(key))) {
 		shard.mu.Unlock()
@@ -30243,7 +30331,7 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 	admission := db.beginMVCCInputCut()
 	admission.Refuse()
 	shard.mu.Lock()
-	if err := memtableBatchDelete(shard.mem, false, key, revision); err != nil {
+	if err := memtableBatchDeleteWithHash(shard.mem, false, key, revision, keyHash, hasKeyHash); err != nil {
 		admission.Commit()
 		shard.mu.Unlock()
 		db.writeMu.RUnlock()
@@ -32611,9 +32699,11 @@ func (db *DB) canBypassMemtableReadMany(view *memtableView, keys [][]byte) bool 
 }
 
 type getManyProbeRef struct {
-	key   []byte
-	idx   int
-	shard int
+	key        []byte
+	idx        int
+	shard      int
+	keyHash    uint64
+	hasKeyHash bool
 }
 
 var rootDomainGetManyEmptyValue = []byte{}
@@ -32670,10 +32760,12 @@ func (db *DB) getManyFromPublishedRootPointShards(view *memtableView, keys [][]b
 	refs := make([]getManyProbeRef, len(keys))
 	for i, key := range keys {
 		shard := 0
+		var keyHash uint64
+		hasKeyHash := false
 		if len(view.rootPointShards) > 1 {
-			shard = db.shardIndex(key)
+			shard, keyHash, hasKeyHash = db.shardIndexAndKeyHash(key)
 		}
-		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard}
+		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard, keyHash: keyHash, hasKeyHash: hasKeyHash}
 	}
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].shard != refs[j].shard {
@@ -32772,10 +32864,12 @@ func (db *DB) getManyViewFromPublishedRootPointShards(view *memtableView, keys [
 	refs := make([]getManyProbeRef, len(keys))
 	for i, key := range keys {
 		shard := 0
+		var keyHash uint64
+		hasKeyHash := false
 		if len(view.rootPointShards) > 1 {
-			shard = db.shardIndex(key)
+			shard, keyHash, hasKeyHash = db.shardIndexAndKeyHash(key)
 		}
-		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard}
+		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard, keyHash: keyHash, hasKeyHash: hasKeyHash}
 	}
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].shard != refs[j].shard {
@@ -32894,12 +32988,12 @@ func (db *DB) getMemtable(key []byte) ([]byte, bool, error) {
 			}
 			return nil, false, nil
 		}
-		snap, haveSnapshot := livePointRootDomainSnapshot(view, db, key)
+		snap, haveSnapshot, keyHash, hasHash := livePointRootDomainSnapshotWithHash(view, db, key)
 		if db.canBypassMemtableReadWithSnapshot(view, key, snap, haveSnapshot) {
 			return nil, false, nil
 		}
 		if haveSnapshot {
-			val, ptr, flags, found := snap.getEntry(key)
+			val, ptr, flags, found := snap.getEntryWithHash(key, keyHash, hasHash)
 			if found {
 				if flags&node.FlagTombstone != 0 {
 					return nil, true, nil
@@ -32972,12 +33066,12 @@ func (db *DB) getMemtableAppend(key, dst []byte) ([]byte, bool, error) {
 			}
 			return dst, false, nil
 		}
-		snap, haveSnapshot := livePointRootDomainSnapshot(view, db, key)
+		snap, haveSnapshot, keyHash, hasHash := livePointRootDomainSnapshotWithHash(view, db, key)
 		if db.canBypassMemtableReadWithSnapshot(view, key, snap, haveSnapshot) {
 			return dst, false, nil
 		}
 		if haveSnapshot {
-			val, ptr, flags, found := snap.getEntry(key)
+			val, ptr, flags, found := snap.getEntryWithHash(key, keyHash, hasHash)
 			if found {
 				if flags&node.FlagTombstone != 0 {
 					return dst, true, tree.ErrKeyNotFound
@@ -33056,12 +33150,12 @@ func (db *DB) getMemtableAppendWithRevision(key, dst []byte) ([]byte, page.Entry
 			}
 			return dst, page.LegacyEntryRevision, false, nil
 		}
-		snap, haveSnapshot := livePointRootDomainSnapshot(view, db, key)
+		snap, haveSnapshot, keyHash, hasHash := livePointRootDomainSnapshotWithHash(view, db, key)
 		if db.canBypassMemtableReadWithSnapshot(view, key, snap, haveSnapshot) {
 			return dst, page.LegacyEntryRevision, false, nil
 		}
 		if haveSnapshot {
-			val, ptr, flags, revision, found := snap.getEntryWithRevision(key)
+			val, ptr, flags, revision, found := snap.getEntryWithRevisionHash(key, keyHash, hasHash)
 			if found {
 				out, revision, err := db.appendMemtableEntryValueWithRevision(key, dst, val, ptr, flags, revision)
 				return out, revision, true, err
@@ -33503,9 +33597,9 @@ func (db *DB) Has(key []byte) (bool, error) {
 			}
 			return db.backend.Has(key)
 		}
-		snap, haveSnapshot := livePointRootDomainSnapshot(view, db, key)
+		snap, haveSnapshot, keyHash, hasHash := livePointRootDomainSnapshotWithHash(view, db, key)
 		if haveSnapshot {
-			_, _, flags, found := snap.getEntry(key)
+			_, _, flags, found := snap.getEntryWithHash(key, keyHash, hasHash)
 			if found {
 				return flags&node.FlagTombstone == 0, nil
 			}
@@ -37335,6 +37429,8 @@ type ordinaryBatchState struct {
 	ptrValueIdxs                []int
 	walBuf                      []logRecord
 	shardEntries                [][]batch.Entry
+	shardEntryHashes            [][]uint64
+	shardHashes                 []uint64
 	shardIdxSets                [][]int
 	firstKey                    []byte
 	lastKey                     []byte
@@ -38440,6 +38536,12 @@ func (b *Batch) Reset() {
 	if b.ordinaryBatchState != nil {
 		if b.shardEntries != nil {
 			b.shardEntries = b.shardEntries[:0]
+		}
+		if b.shardEntryHashes != nil {
+			b.shardEntryHashes = b.shardEntryHashes[:0]
+		}
+		if b.shardHashes != nil {
+			b.shardHashes = b.shardHashes[:0]
 		}
 		if b.shardIdxSets != nil {
 			b.shardIdxSets = b.shardIdxSets[:0]
@@ -40590,6 +40692,19 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		shardIdxs = shardIdxs[:len(b.entries)]
 	}
 	b.shardIdxs = shardIdxs
+	var shardHashes []uint64
+	allFullKeyHashes := false
+	if b.db.cow == nil && shardCount > 1 {
+		b.ensureOrdinaryState()
+		shardHashes = b.shardHashes
+		if cap(shardHashes) < len(b.entries) {
+			shardHashes = make([]uint64, len(b.entries))
+		} else {
+			shardHashes = shardHashes[:len(b.entries)]
+		}
+		b.shardHashes = shardHashes
+		allFullKeyHashes = true
+	}
 	allDeletes := true
 	zeroInlineWALBatch := !b.db.disableJournal
 	zeroInlineValueLen := -1
@@ -40621,8 +40736,19 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		}
 		idx := shardIdxs[i]
 		if b.db.cow == nil {
-			idx = b.db.shardIndex(op.Key)
+			var (
+				h       uint64
+				hasHash bool
+			)
+			idx, h, hasHash = b.db.shardIndexAndKeyHash(op.Key)
 			shardIdxs[i] = idx
+			if shardHashes != nil {
+				if hasHash {
+					shardHashes[i] = h
+				} else {
+					allFullKeyHashes = false
+				}
+			}
 			shardCounts[idx]++
 		}
 		add := int64(len(op.Key))
@@ -41195,7 +41321,11 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				for _, entryIdx := range idxs {
 					key := b.entries[entryIdx].Key
 					last = key
-					if err := memtableBatchDelete(shard.mem, useSteal, key, b.entries[entryIdx].Revision); err != nil {
+					var keyHash uint64
+					if allFullKeyHashes {
+						keyHash = shardHashes[entryIdx]
+					}
+					if err := memtableBatchDeleteWithHash(shard.mem, useSteal, key, b.entries[entryIdx].Revision, keyHash, allFullKeyHashes); err != nil {
 						return failMemtableApply(shard, err)
 					}
 				}
@@ -41207,7 +41337,11 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			} else {
 				for _, entryIdx := range idxs {
 					key := b.entries[entryIdx].Key
-					if err := memtableBatchDelete(shard.mem, useSteal, key, b.entries[entryIdx].Revision); err != nil {
+					var keyHash uint64
+					if allFullKeyHashes {
+						keyHash = shardHashes[entryIdx]
+					}
+					if err := memtableBatchDeleteWithHash(shard.mem, useSteal, key, b.entries[entryIdx].Revision, keyHash, allFullKeyHashes); err != nil {
 						return failMemtableApply(shard, err)
 					}
 					shard.rng.add(key)
@@ -41263,9 +41397,37 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					shardEntries[i] = entries
 				}
 			}
+			var shardEntryHashes [][]uint64
+			useEntryHashes := allFullKeyHashes && !b.streamEligible
+			if useEntryHashes {
+				shardEntryHashes = b.shardEntryHashes
+				if cap(shardEntryHashes) < shardCount {
+					shardEntryHashes = make([][]uint64, shardCount)
+				} else {
+					shardEntryHashes = shardEntryHashes[:shardCount]
+					for i := range shardEntryHashes {
+						shardEntryHashes[i] = shardEntryHashes[i][:0]
+					}
+				}
+				b.shardEntryHashes = shardEntryHashes
+				for i, count := range shardCounts {
+					if count > 0 {
+						hashes := shardEntryHashes[i]
+						if cap(hashes) < count {
+							hashes = make([]uint64, 0, count)
+						} else {
+							hashes = hashes[:0]
+						}
+						shardEntryHashes[i] = hashes
+					}
+				}
+			}
 			for i, op := range b.entries {
 				idx := shardIdxs[i]
 				shardEntries[idx] = append(shardEntries[idx], op)
+				if useEntryHashes {
+					shardEntryHashes[idx] = append(shardEntryHashes[idx], shardHashes[i])
+				}
 			}
 
 			// 3. Memtable Update
@@ -41334,9 +41496,18 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					}
 				}
 				if !appliedSortedRun {
-					for _, op := range entries {
+					var entryHashes []uint64
+					if useEntryHashes {
+						entryHashes = shardEntryHashes[i]
+					}
+					for opIdx, op := range entries {
+						var keyHash uint64
+						hasHash := useEntryHashes && opIdx < len(entryHashes)
+						if hasHash {
+							keyHash = entryHashes[opIdx]
+						}
 						if op.Type == batch.OpDelete {
-							if err := memtableBatchDelete(shard.mem, useSteal, op.Key, op.Revision); err != nil {
+							if err := memtableBatchDeleteWithHash(shard.mem, useSteal, op.Key, op.Revision, keyHash, hasHash); err != nil {
 								return failMemtableApply(shard, err)
 							}
 						} else {
@@ -41362,7 +41533,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 									}
 								}
 							}
-							memtableBatchSet(shard.mem, useSteal, allowValueBorrow, storeInlinePtrValues, op)
+							memtableBatchSetWithHash(shard.mem, useSteal, allowValueBorrow, storeInlinePtrValues, op, keyHash, hasHash)
 							if borrowedMainArena {
 								retainMainMems = appendUniqueMemtable(retainMainMems, shard.mem)
 							}
@@ -41867,22 +42038,44 @@ func (b *Batch) writeBypass(sync bool) (err error) {
 		// Slow path: verify no individual key exists in memory (handles sparse overlap).
 		for _, op := range b.entries {
 			key := op.Key
+			shardIdx := 0
+			var keyHash uint64
+			hasHash := false
 			if len(mutables) > 0 {
-				idx := b.db.shardIndex(key)
-				if idx < len(mutables) && mutables[idx] != nil {
-					if _, _, found := mutables[idx].Get(key); found {
+				shardIdx, keyHash, hasHash = b.db.shardIndexAndKeyHash(key)
+				if shardIdx < len(mutables) && mutables[shardIdx] != nil {
+					var found bool
+					if hasHash {
+						if ao, ok := mutables[shardIdx].(*memtable.AppendOnly); ok {
+							_, _, found = ao.GetWithHash(key, keyHash)
+						} else {
+							_, _, found = mutables[shardIdx].Get(key)
+						}
+					} else {
+						_, _, found = mutables[shardIdx].Get(key)
+					}
+					if found {
 						return b.writeRegular(sync)
 					}
 				}
 			}
 			for i := len(queue) - 1; i >= 0; i-- {
 				if len(queueShardIDs) > i && len(mutables) > 0 {
-					idx := b.db.shardIndex(key)
-					if int(queueShardIDs[i]) != idx {
+					if int(queueShardIDs[i]) != shardIdx {
 						continue
 					}
 				}
-				if _, _, found := queue[i].Get(key); found {
+				var found bool
+				if hasHash {
+					if ao, ok := queue[i].(*memtable.AppendOnly); ok {
+						_, _, found = ao.GetWithHash(key, keyHash)
+					} else {
+						_, _, found = queue[i].Get(key)
+					}
+				} else {
+					_, _, found = queue[i].Get(key)
+				}
+				if found {
 					return b.writeRegular(sync)
 				}
 			}
@@ -42017,7 +42210,7 @@ func (b *Batch) Close() error {
 
 	if b.ordinaryBatchState != nil {
 		b.walBuf = nil
-		b.shardEntries, b.shardIdxSets = nil, nil
+		b.shardEntries, b.shardEntryHashes, b.shardHashes, b.shardIdxSets = nil, nil, nil, nil
 		b.firstKey, b.lastKey = nil, nil
 		b.ptrValueIdxs = nil
 		b.valueCopyShard = nil

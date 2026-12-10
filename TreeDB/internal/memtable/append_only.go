@@ -1538,6 +1538,10 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 }
 
 func (m *AppendOnly) updateLatestIndexLocked(key []byte, idx int) {
+	m.updateLatestIndexWithHashLocked(key, 0, false, idx)
+}
+
+func (m *AppendOnly) updateLatestIndexWithHashLocked(key []byte, keyHash uint64, hasHash bool, idx int) {
 	if idx < 0 || idx >= m.count {
 		return
 	}
@@ -1546,6 +1550,10 @@ func (m *AppendOnly) updateLatestIndexLocked(key []byte, idx int) {
 			m.latest64 = make(map[uint64]int, m.latestIndexReserveHintLocked(idx+1))
 		}
 		m.latest64[k64] = idx
+		return
+	}
+	if hasHash {
+		m.latest.setWithHash(m.entries[:m.count], key, keyHash, idx, m.latestIndexReserveHintLocked(idx+1))
 		return
 	}
 	m.latest.set(m.entries[:m.count], key, idx, m.latestIndexReserveHintLocked(idx+1))
@@ -1610,6 +1618,10 @@ func (m *AppendOnly) appendEntryCoreLocked(key, value []byte, ptr page.ValuePtr,
 }
 
 func (m *AppendOnly) appendEntryLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool) *appendOnlyEntry {
+	return m.appendEntryWithHashLocked(key, value, ptr, flags, revision, steal, borrowValue, 0, false)
+}
+
+func (m *AppendOnly) appendEntryWithHashLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool, keyHash uint64, hasHash bool) *appendOnlyEntry {
 	idx, ent, k := m.appendEntryCoreLocked(key, value, ptr, flags, revision, steal, borrowValue)
 
 	if !m.hasLast {
@@ -1633,7 +1645,7 @@ func (m *AppendOnly) appendEntryLocked(key, value []byte, ptr page.ValuePtr, fla
 		return ent
 	}
 	if !m.latestDirty {
-		m.updateLatestIndexLocked(k, idx)
+		m.updateLatestIndexWithHashLocked(k, keyHash, hasHash, idx)
 	}
 	m.clearSnapshotLocked()
 	return ent
@@ -1664,6 +1676,15 @@ func (m *AppendOnly) SetEntryWithRevision(key, value []byte, ptr page.ValuePtr, 
 	m.mu.Unlock()
 }
 
+// SetEntryWithRevisionHash is like SetEntryWithRevision but accepts a
+// precomputed xxhash.Sum64(key) to avoid re-hashing key when updating the
+// unordered latest-key hash index.
+func (m *AppendOnly) SetEntryWithRevisionHash(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64) {
+	m.mu.Lock()
+	m.appendEntryWithHashLocked(key, value, ptr, flags, revision, false, false, keyHash, true)
+	m.mu.Unlock()
+}
+
 func (m *AppendOnly) SetEntrySteal(key, value []byte, ptr page.ValuePtr, flags byte) {
 	m.SetEntryStealWithRevision(key, value, ptr, flags, page.LegacyEntryRevision)
 }
@@ -1671,6 +1692,14 @@ func (m *AppendOnly) SetEntrySteal(key, value []byte, ptr page.ValuePtr, flags b
 func (m *AppendOnly) SetEntryStealWithRevision(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) {
 	m.mu.Lock()
 	m.appendEntryLocked(key, value, ptr, flags, revision, true, false)
+	m.mu.Unlock()
+}
+
+// SetEntryStealWithRevisionHash is like SetEntryStealWithRevision but accepts a
+// precomputed xxhash.Sum64(key).
+func (m *AppendOnly) SetEntryStealWithRevisionHash(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64) {
+	m.mu.Lock()
+	m.appendEntryWithHashLocked(key, value, ptr, flags, revision, true, false, keyHash, true)
 	m.mu.Unlock()
 }
 
@@ -1703,6 +1732,14 @@ func (m *AppendOnly) SetEntryBorrowValue(key, value []byte, ptr page.ValuePtr, f
 func (m *AppendOnly) SetEntryBorrowValueWithRevision(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) {
 	m.mu.Lock()
 	m.appendEntryLocked(key, value, ptr, flags, revision, false, true)
+	m.mu.Unlock()
+}
+
+// SetEntryBorrowValueWithRevisionHash is like SetEntryBorrowValueWithRevision
+// but accepts a precomputed xxhash.Sum64(key).
+func (m *AppendOnly) SetEntryBorrowValueWithRevisionHash(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, keyHash uint64) {
+	m.mu.Lock()
+	m.appendEntryWithHashLocked(key, value, ptr, flags, revision, false, true, keyHash, true)
 	m.mu.Unlock()
 }
 
@@ -1763,6 +1800,16 @@ func (m *AppendOnly) Delete(key []byte) {
 
 func (m *AppendOnly) DeleteSteal(key []byte) {
 	m.SetEntrySteal(key, nil, page.ValuePtr{}, node.FlagTombstone)
+}
+
+// DeleteWithRevisionHash stores a tombstone using a precomputed xxhash.Sum64(key).
+func (m *AppendOnly) DeleteWithRevisionHash(key []byte, revision page.EntryRevision, keyHash uint64) {
+	m.SetEntryWithRevisionHash(key, nil, page.ValuePtr{}, node.FlagTombstone, revision, keyHash)
+}
+
+// DeleteStealWithRevisionHash steals key to store a tombstone using a precomputed xxhash.Sum64(key).
+func (m *AppendOnly) DeleteStealWithRevisionHash(key []byte, revision page.EntryRevision, keyHash uint64) {
+	m.SetEntryStealWithRevisionHash(key, nil, page.ValuePtr{}, node.FlagTombstone, revision, keyHash)
 }
 
 // DeleteKeyParts stores a tombstone whose key is built from first+second and
@@ -2080,6 +2127,10 @@ func (m *AppendOnly) orderedLookupEntryLocked(key []byte) *appendOnlyEntry {
 }
 
 func (m *AppendOnly) getEntryFrozen(key []byte) ([]byte, page.ValuePtr, byte, page.EntryRevision, bool, bool) {
+	return m.getEntryFrozenWithHash(key, 0, false)
+}
+
+func (m *AppendOnly) getEntryFrozenWithHash(key []byte, keyHash uint64, hasHash bool) ([]byte, page.ValuePtr, byte, page.EntryRevision, bool, bool) {
 	if m == nil {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, true
 	}
@@ -2108,7 +2159,16 @@ func (m *AppendOnly) getEntryFrozen(key []byte) ([]byte, page.ValuePtr, byte, pa
 			}
 		}
 	}
-	if idx, ok := m.latest.get(m.entries[:m.count], key); ok {
+	var (
+		idx int
+		ok  bool
+	)
+	if hasHash {
+		idx, ok = m.latest.getWithHash(m.entries[:m.count], key, keyHash)
+	} else {
+		idx, ok = m.latest.get(m.entries[:m.count], key)
+	}
+	if ok {
 		ent := &m.entries[idx]
 		return ent.value, ent.ptr, ent.flags, ent.revision, true, true
 	}
@@ -2197,12 +2257,34 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 	}
 }
 
+// GetWithHash is like Get but accepts a precomputed xxhash.Sum64(key).
+func (m *AppendOnly) GetWithHash(key []byte, keyHash uint64) ([]byte, bool, bool) {
+	val, _, flags, _, found := m.getEntryWithRevision(key, keyHash, true)
+	if !found {
+		return nil, false, false
+	}
+	if flags&node.FlagTombstone != 0 {
+		return nil, true, true
+	}
+	return val, false, true
+}
+
 func (m *AppendOnly) GetEntry(key []byte) ([]byte, page.ValuePtr, byte, bool) {
 	val, ptr, flags, _, found := m.GetEntryWithRevision(key)
 	return val, ptr, flags, found
 }
 
+// GetEntryWithHash is like GetEntry but accepts a precomputed xxhash.Sum64(key).
+func (m *AppendOnly) GetEntryWithHash(key []byte, keyHash uint64) ([]byte, page.ValuePtr, byte, bool) {
+	val, ptr, flags, _, found := m.GetEntryWithRevisionHash(key, keyHash)
+	return val, ptr, flags, found
+}
+
 func (m *AppendOnly) lookupEntryLocked(key []byte) *appendOnlyEntry {
+	return m.lookupEntryWithHashLocked(key, 0, false)
+}
+
+func (m *AppendOnly) lookupEntryWithHashLocked(key []byte, keyHash uint64, hasHash bool) *appendOnlyEntry {
 	if ent := m.orderedLookupEntryLocked(key); ent != nil {
 		return ent
 	}
@@ -2223,22 +2305,42 @@ func (m *AppendOnly) lookupEntryLocked(key []byte) *appendOnlyEntry {
 			}
 		}
 	}
-	if idx, ok := m.latest.get(m.entries[:m.count], key); ok {
+	var (
+		idx int
+		ok  bool
+	)
+	if hasHash {
+		idx, ok = m.latest.getWithHash(m.entries[:m.count], key, keyHash)
+	} else {
+		idx, ok = m.latest.get(m.entries[:m.count], key)
+	}
+	if ok {
 		return &m.entries[idx]
 	}
 	return nil
 }
 
 func (m *AppendOnly) GetEntryWithRevision(key []byte) ([]byte, page.ValuePtr, byte, page.EntryRevision, bool) {
+	return m.getEntryWithRevision(key, 0, false)
+}
+
+// GetEntryWithRevisionHash is like GetEntryWithRevision but accepts a
+// precomputed xxhash.Sum64(key) to avoid re-hashing key on unordered hash
+// index lookups.
+func (m *AppendOnly) GetEntryWithRevisionHash(key []byte, keyHash uint64) ([]byte, page.ValuePtr, byte, page.EntryRevision, bool) {
+	return m.getEntryWithRevision(key, keyHash, true)
+}
+
+func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bool) ([]byte, page.ValuePtr, byte, page.EntryRevision, bool) {
 	if m.frozenFast.Load() {
-		val, ptr, flags, revision, found, ok := m.getEntryFrozen(key)
+		val, ptr, flags, revision, found, ok := m.getEntryFrozenWithHash(key, keyHash, hasHash)
 		if ok {
 			return val, ptr, flags, revision, found
 		}
 	}
 	for {
 		m.mu.RLock()
-		if ent := m.lookupEntryLocked(key); ent != nil {
+		if ent := m.lookupEntryWithHashLocked(key, keyHash, hasHash); ent != nil {
 			val := ent.value
 			ptr := ent.ptr
 			flags := ent.flags

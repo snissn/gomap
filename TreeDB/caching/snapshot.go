@@ -504,8 +504,8 @@ func (s *Snapshot) lookupRootDomainSnapshotEntryWithRevision(key []byte) (snap r
 		}
 		return snap, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, rootDomainEntrySourceNone
 	}
-	snap = rootDomainSnapshotFromCachedSnapshot(s, key)
-	val, ptr, flags, revision, found, source = snap.getEntryWithRevisionSource(key)
+	snap, keyHash, hasHash := rootDomainSnapshotFromCachedSnapshotWithHash(s, key)
+	val, ptr, flags, revision, found, source = snap.getEntryWithRevisionSourceHash(key, keyHash, hasHash)
 	return snap, val, ptr, flags, revision, found, source
 }
 
@@ -541,28 +541,30 @@ func (s *Snapshot) ensureCOWDomains() {
 }
 
 func (s *Snapshot) lookupCachedRootDomainEntryWithRevision(key []byte) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool) {
+	_, _, _, val, ptr, flags, revision, found = s.lookupCachedRootDomainEntryWithShard(key)
+	return val, ptr, flags, revision, found
+}
+
+func (s *Snapshot) lookupCachedRootDomainEntryWithShard(key []byte) (shardIdx int, keyHash uint64, hasHash bool, val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool) {
 	if s == nil {
-		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
+		return 0, 0, false, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
 	}
 	s.ensureCOWDomains()
 	if memtableViewHasRangeSpans(s.view) {
 		val, ptr, flags, revision, found, _ = s.lookupEntryWithRangeSpansRevisionSource(key)
-		return val, ptr, flags, revision, found
+		return 0, 0, false, val, ptr, flags, revision, found
 	}
-	if len(s.rootPointShards) == 0 {
-		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
-	}
-	shardIdx := 0
 	if s.db != nil {
-		shardIdx = s.db.shardIndex(key)
+		shardIdx, keyHash, hasHash = s.db.shardIndexAndKeyHash(key)
 	}
-	if shardIdx < 0 || shardIdx >= len(s.rootPointShards) {
-		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
+	if len(s.rootPointShards) == 0 || shardIdx < 0 || shardIdx >= len(s.rootPointShards) {
+		return shardIdx, keyHash, hasHash, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
 	}
 	snap := s.rootPointShards[shardIdx]
 	snap.published = nil
 	snap.publishedRootID = 0
-	return snap.getEntryWithRevision(key)
+	val, ptr, flags, revision, found = snap.getEntryWithRevisionHash(key, keyHash, hasHash)
+	return shardIdx, keyHash, hasHash, val, ptr, flags, revision, found
 }
 
 func recordSnapshotRootDomainRead(source rootDomainEntrySource, pointer bool, bytes int) {
@@ -645,8 +647,8 @@ func shouldShortCircuitPublishedAppendMiss(checkedPublishedEntry bool, published
 	return publishedRoots == nil
 }
 
-func (s *Snapshot) getAppendFromEntryWithSource(snap rootDomainSnapshot, key, dst []byte, oldLen int) ([]byte, bool, error) {
-	val, ptr, flags, found, source := snap.getEntryWithSource(key)
+func (s *Snapshot) getAppendFromEntryWithSourceHash(snap rootDomainSnapshot, key, dst []byte, oldLen int, keyHash uint64, hasHash bool) ([]byte, bool, error) {
+	val, ptr, flags, found, source := snap.getEntryWithSourceHash(key, keyHash, hasHash)
 	if !found {
 		return dst, false, nil
 	}
@@ -703,8 +705,8 @@ func (s *Snapshot) appendVersionedEntryValue(key, dst []byte, oldLen int, val []
 	return append(dst, val...), revision, nil
 }
 
-func (s *Snapshot) getVersionedAppendFromEntryWithSource(snap rootDomainSnapshot, key, dst []byte, oldLen int) ([]byte, page.EntryRevision, bool, error) {
-	val, ptr, flags, revision, found, source := snap.getEntryWithRevisionSource(key)
+func (s *Snapshot) getVersionedAppendFromEntryWithSourceHash(snap rootDomainSnapshot, key, dst []byte, oldLen int, keyHash uint64, hasHash bool) ([]byte, page.EntryRevision, bool, error) {
+	val, ptr, flags, revision, found, source := snap.getEntryWithRevisionSourceHash(key, keyHash, hasHash)
 	if !found {
 		return dst, page.LegacyEntryRevision, false, nil
 	}
@@ -924,7 +926,7 @@ func (s *Snapshot) GetAppend(key, dst []byte) ([]byte, error) {
 	// consult only mutable/immutable memtables first, then query published/backend
 	// directly via append APIs. This avoids a published GetEntry pre-read that can
 	// materialize leaf-log pages before the actual GetAppend pointer read.
-	val, ptr, flags, found := s.lookupCachedRootDomainEntry(key)
+	shardIdx, keyHash, hasHash, val, ptr, flags, _, found := s.lookupCachedRootDomainEntryWithShard(key)
 	if found {
 		if flags&node.FlagTombstone != 0 {
 			return dst, tree.ErrKeyNotFound
@@ -957,7 +959,7 @@ func (s *Snapshot) GetAppend(key, dst []byte) ([]byte, error) {
 		}
 		return s.backend.GetAppend(key, dst)
 	}
-	snap := rootDomainSnapshotFromCachedSnapshot(s, key)
+	snap := rootDomainSnapshotFromCachedSnapshotWithShard(s, shardIdx)
 	// backendSnapshotLookup (used when a published ref falls back to backend
 	// snapshot lookup) flushes value-log state before backend snapshot reads.
 	publishedRoots := s.publishedRoots
@@ -995,12 +997,12 @@ func (s *Snapshot) GetAppend(key, dst []byte) ([]byte, error) {
 			// Published backend append miss already probed the relevant root.
 			return dst, tree.ErrKeyNotFound
 		}
-		if out, found, err := s.getAppendFromEntryWithSource(snap, key, dst, oldLen); found {
+		if out, found, err := s.getAppendFromEntryWithSourceHash(snap, key, dst, oldLen, keyHash, hasHash); found {
 			return out, err
 		}
 	}
 	if !checkedPublishedEntry {
-		if out, found, err := s.getAppendFromEntryWithSource(snap, key, dst, oldLen); found {
+		if out, found, err := s.getAppendFromEntryWithSourceHash(snap, key, dst, oldLen, keyHash, hasHash); found {
 			return out, err
 		}
 	}
@@ -1051,7 +1053,7 @@ func (s *Snapshot) GetVersionedAppend(key, dst []byte) ([]byte, page.EntryRevisi
 		return s.cowGetVersionedAppendOpen(key, dst)
 	}
 	oldLen := len(dst)
-	val, ptr, flags, revision, found := s.lookupCachedRootDomainEntryWithRevision(key)
+	shardIdx, keyHash, hasHash, val, ptr, flags, revision, found := s.lookupCachedRootDomainEntryWithShard(key)
 	if found {
 		return s.appendVersionedEntryValue(key, dst, oldLen, val, ptr, flags, revision, rootDomainEntrySourceCached)
 	}
@@ -1064,8 +1066,8 @@ func (s *Snapshot) GetVersionedAppend(key, dst []byte) ([]byte, page.EntryRevisi
 		}
 		return s.backend.GetVersionedAppend(key, dst)
 	}
-	snap := rootDomainSnapshotFromCachedSnapshot(s, key)
-	if out, entryRevision, found, err := s.getVersionedAppendFromEntryWithSource(snap, key, dst, oldLen); found {
+	snap := rootDomainSnapshotFromCachedSnapshotWithShard(s, shardIdx)
+	if out, entryRevision, found, err := s.getVersionedAppendFromEntryWithSourceHash(snap, key, dst, oldLen, keyHash, hasHash); found {
 		return out, entryRevision, err
 	}
 	if shouldShortCircuitPublishedAppendMiss(true, s.publishedRoots, snap) {
@@ -1290,11 +1292,16 @@ func (s *Snapshot) hasOpen(key []byte) (bool, error) {
 		}
 		return entry.Flags&node.FlagTombstone == 0 && err == nil, err
 	}
-	_, _, flags, found := s.lookupCachedRootDomainEntry(key)
+	shardIdx, keyHash, hasHash, _, _, flags, _, found := s.lookupCachedRootDomainEntryWithShard(key)
 	if found {
 		return flags&node.FlagTombstone == 0, nil
 	}
-	_, _, flags, found = s.lookupQueueEntry(key)
+	if memtableViewHasRangeSpans(s.view) {
+		_, _, flags, found = s.lookupQueueEntry(key)
+	} else {
+		snap := rootDomainSnapshotFromCachedSnapshotWithShard(s, shardIdx)
+		_, _, flags, found = snap.getEntryWithHash(key, keyHash, hasHash)
+	}
 	if found {
 		return flags&node.FlagTombstone == 0, nil
 	}
@@ -1333,10 +1340,12 @@ func (s *Snapshot) HasMany(keys [][]byte) ([]bool, error) {
 	shardCount := len(s.rootPointShards)
 	for i, key := range keys {
 		shard := 0
+		var keyHash uint64
+		hasKeyHash := false
 		if shardCount > 1 && s.db != nil {
-			shard = s.db.shardIndex(key)
+			shard, keyHash, hasKeyHash = s.db.shardIndexAndKeyHash(key)
 		}
-		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard}
+		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard, keyHash: keyHash, hasKeyHash: hasKeyHash}
 	}
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].shard != refs[j].shard {
