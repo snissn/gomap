@@ -669,10 +669,10 @@ func (j *CommandJournal) maybeRotateForFrameLocked(frameSize int, syncCurrent bo
 }
 
 func (j *CommandJournal) maybeRotateForFrameLockedObserved(frameSize int, syncCurrent, observe bool) error {
-	return j.maybeRotateForFrameLockedObservedWithNamespaceDebt(frameSize, syncCurrent, false, observe)
+	return j.maybeRotateForFrameLockedObservedWithNamespaceDebt(frameSize, syncCurrent, false, false, observe)
 }
 
-func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(frameSize int, syncCurrent, deferNamespace, observe bool) error {
+func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(frameSize int, syncCurrent, deferNamespace, relaxed, observe bool) error {
 	if j == nil || j.writer == nil || frameSize <= 0 {
 		return nil
 	}
@@ -689,7 +689,7 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 	logicalCrossing := j.segmentTargetBytes > 0 && activeBytes > 0 && (activeBytes >= j.segmentTargetBytes || total > j.segmentTargetBytes-activeBytes)
 	if !logicalCrossing && physicalFits {
 		if j.segmentTargetBytes <= 0 || activeBytes+total < j.segmentTargetBytes {
-			if err := j.maybeStartFixedWALAheadLocked(total); err != nil {
+			if err := j.maybeStartFixedWALAheadLocked(total, relaxed); err != nil {
 				return j.writer.poisonCommandBuffer(err)
 			}
 		}
@@ -1852,10 +1852,11 @@ func (j *CommandJournal) appendCommandWithFlush(
 			}
 		}
 	}
+	relaxed := v2 && probe.DurabilityClass == CommandDurabilityRelaxed
 	syncRotation := (v2 && probe.DurabilityClass == CommandDurabilityDurable) || j.sharedOwner
 	deferRotationNamespace := !j.sharedOwner && v2 && (probe.DurabilityClass == CommandDurabilityRelaxed || (opts.DeferRotationNamespace && !observe))
 	previousSegment := j.segmentSeq
-	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, observe); err != nil {
+	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, relaxed, observe); err != nil {
 		return 0, false, err
 	}
 	if j.segmentSeq != previousSegment {
@@ -1918,7 +1919,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 		j.writer.fixed != nil && j.writer.fixed.capacity >= fixedWALDefaultCapacity {
 		total := int64(segmentHeaderSize) + int64(size)
 		if total >= 256<<10 && (j.segmentTargetBytes <= 0 || j.writer.ActiveBytes()+total < j.segmentTargetBytes) {
-			if err := j.maybeStartFixedWALAheadLocked(total); err != nil {
+			if err := j.maybeStartFixedWALAheadLocked(total, relaxed); err != nil {
 				return lsn, false, j.writer.poisonCommandBuffer(err)
 			}
 		}
@@ -1973,6 +1974,7 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 			return 0, false, err
 		}
 	}
+	relaxed := class == CommandDurabilityRelaxed
 	syncRotation := class == CommandDurabilityDurable
 	deferRotationNamespace := class == CommandDurabilityRelaxed
 	if j.sharedOwner {
@@ -1980,7 +1982,7 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 		deferRotationNamespace = false
 	}
 	previousSegment := j.segmentSeq
-	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, observe); err != nil {
+	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, relaxed, observe); err != nil {
 		return 0, false, err
 	}
 	if j.segmentSeq != previousSegment {
