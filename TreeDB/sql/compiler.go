@@ -466,6 +466,37 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				}
 				continue
 			}
+			if cs := c.meta.Options.ColumnStore; cs != nil && cs.Enabled && len(cs.Columns) > 0 &&
+				(c.meta.Options.Engine == collections.EngineColumn || cs.OmitPrimaryKeyIndex) {
+				for _, col := range cs.Columns {
+					colName := col.Name
+					if colName == "" {
+						colName = col.Path
+					}
+					ident := &IdentExpr{Parts: []string{colName}}
+					qe, err := c.lowerExprWithGroup(ident, c.hasAgg, groupKeyNames)
+					if err != nil {
+						return plan, err
+					}
+					outIdx := len(c.outColumns)
+					srcIdx := len(postProject)
+					postProject = append(postProject, query.NamedExpr{
+						Name: colName,
+						Expr: qe,
+					})
+					c.outColumns = append(c.outColumns, colName)
+					c.outColExprs = append(c.outColExprs, qe)
+					c.outColIsVecDist = append(c.outColIsVecDist, false)
+					if outIdx != srcIdx {
+						c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+							OutColIdx:    outIdx,
+							SourceColIdx: srcIdx,
+							Field:        "",
+						})
+					}
+				}
+				continue
+			}
 			outIDIdx := len(c.outColumns)
 			srcIDIdx := len(postProject)
 			postProject = append(postProject,

@@ -97,6 +97,8 @@ type ExecutionStats struct {
 	IndexCandidates       int64
 	GroupsCreated         int64
 	MemoryBytesUsed       int64
+	PartsTotal            int64
+	PartsPruned           int64
 	AggregateMetadataUsed bool
 }
 

@@ -35,13 +35,14 @@ const (
 // EnginePresetConfig carries optional format and typed-column parameters for
 // constructing validated CollectionOptions for a CollectionEngine preset.
 type EnginePresetConfig struct {
-	DocumentFormat    DocumentFormat
-	RowSchema         *RowSchema
-	Columns           []ColumnStoreColumn
-	SortKey           []ColumnSortKey
-	AggregateMetadata []ColumnAggregateMetadata
-	RetainedPayload   ColumnRetainedPayloadPolicy
-	ProfileSupport    ColumnStoreProfileSupport
+	DocumentFormat      DocumentFormat
+	RowSchema           *RowSchema
+	Columns             []ColumnStoreColumn
+	SortKey             []ColumnSortKey
+	AggregateMetadata   []ColumnAggregateMetadata
+	RetainedPayload     ColumnRetainedPayloadPolicy
+	ProfileSupport      ColumnStoreProfileSupport
+	OmitPrimaryKeyIndex bool
 }
 
 // ParseCollectionEngine parses and normalizes an explicit collection engine
@@ -129,7 +130,8 @@ func presetConfigHasColumnFields(cfg EnginePresetConfig) bool {
 		len(cfg.SortKey) > 0 ||
 		len(cfg.AggregateMetadata) > 0 ||
 		cfg.RetainedPayload != "" ||
-		cfg.ProfileSupport != ""
+		cfg.ProfileSupport != "" ||
+		cfg.OmitPrimaryKeyIndex
 }
 
 // NewDocumentCollectionOptions returns validated CollectionOptions for a
@@ -202,18 +204,23 @@ func NewColumnCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 	if retained != ColumnRetainedPayloadNonColumn && retained != ColumnRetainedPayloadNone {
 		return CollectionOptions{}, fmt.Errorf("collections: column engine unsupported retained_payload %q", retained)
 	}
+	colCfg := &ColumnStoreConfig{
+		Enabled:             true,
+		OmitPrimaryKeyIndex: cfg.OmitPrimaryKeyIndex,
+		Columns:             slices.Clone(cfg.Columns),
+		SortKey:             slices.Clone(cfg.SortKey),
+		AggregateMetadata:   cloneColumnAggregateMetadata(cfg.AggregateMetadata),
+		RetainedPayload:     retained,
+		ProfileSupport:      cfg.ProfileSupport,
+	}
+	if cfg.OmitPrimaryKeyIndex && retained == ColumnRetainedPayloadNonColumn {
+		colCfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingSemanticStreamV1
+	}
 	opts := CollectionOptions{
 		Engine:         EngineColumn,
 		DocumentFormat: docFormat,
 		PrimaryLayout:  PrimaryLayoutColumnShredded,
-		ColumnStore: &ColumnStoreConfig{
-			Enabled:           true,
-			Columns:           slices.Clone(cfg.Columns),
-			SortKey:           slices.Clone(cfg.SortKey),
-			AggregateMetadata: cloneColumnAggregateMetadata(cfg.AggregateMetadata),
-			RetainedPayload:   retained,
-			ProfileSupport:    cfg.ProfileSupport,
-		},
+		ColumnStore:    colCfg,
 	}
 	if _, err := normalizeCollectionMetaSyntax(CollectionMeta{Name: "_preset", Options: copyCollectionOptions(opts)}); err != nil {
 		return CollectionOptions{}, err
@@ -231,6 +238,9 @@ func NewHybridCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 	}
 	if cfg.RetainedPayload != "" && cfg.RetainedPayload != ColumnRetainedPayloadFull {
 		return CollectionOptions{}, fmt.Errorf("collections: hybrid engine requires full retained_payload, got %q", cfg.RetainedPayload)
+	}
+	if cfg.OmitPrimaryKeyIndex {
+		return CollectionOptions{}, errors.New("collections: hybrid engine does not support omit_primary_key_index (use column engine)")
 	}
 	docFormat, err := presetDocumentFormatDefaultTemplateV1(cfg.DocumentFormat)
 	if err != nil {
@@ -276,6 +286,9 @@ func NewVectorCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 			DocumentFormat: docFormat,
 			PrimaryLayout:  PrimaryLayoutRow,
 		}, nil
+	}
+	if cfg.OmitPrimaryKeyIndex {
+		return CollectionOptions{}, errors.New("collections: vector engine does not support omit_primary_key_index")
 	}
 	var opts CollectionOptions
 	if cfg.RetainedPayload != "" && cfg.RetainedPayload != ColumnRetainedPayloadFull {

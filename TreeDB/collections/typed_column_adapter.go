@@ -11494,6 +11494,82 @@ func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, 
 	return stats, image.Rows, true, nil
 }
 
+type typedColumnAdapterInt64MetaStat struct {
+	ValueCount int
+	SumValid   bool
+	Sum        int64
+	HasSum128  bool
+	Sum128Lo   uint64
+	Sum128Hi   int64
+	HasMinMax  bool
+	Min        int64
+	Max        int64
+}
+
+type typedColumnAdapterMetadataPartSummary struct {
+	Rows        int
+	HasIntStats bool
+	IntStats    map[string]typedColumnAdapterInt64MetaStat
+	StringDicts map[string][]string
+}
+
+// typedColumnAdapterParseMetadataSummary decodes ONLY the ColumnStats section
+// (when needIntStats is true) and the requested string columns' dictionary
+// vocabularies (when stringCols is non-empty) from a raw typed_column_part
+// image without decoding any column data payloads.
+func typedColumnAdapterParseMetadataSummary(raw []byte, needIntStats bool, stringCols []string) (typedColumnAdapterMetadataPartSummary, error) {
+	image, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return typedColumnAdapterMetadataPartSummary{}, err
+	}
+	out := typedColumnAdapterMetadataPartSummary{Rows: image.Rows}
+	if needIntStats {
+		section, ok, err := image.ColumnStatsSection()
+		if err != nil {
+			return out, err
+		}
+		if ok {
+			end := section.Offset + section.Length
+			if section.Offset < 0 || section.Length < 0 || end > len(raw) {
+				return out, fmt.Errorf("collections: column stats section out of bounds")
+			}
+			partStats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+			if err != nil {
+				return out, err
+			}
+			out.HasIntStats = true
+			if len(partStats.Int64) > 0 {
+				out.IntStats = make(map[string]typedColumnAdapterInt64MetaStat, len(partStats.Int64))
+				for name, st := range partStats.Int64 {
+					out.IntStats[name] = typedColumnAdapterInt64MetaStat{
+						ValueCount: st.ValueCount,
+						SumValid:   st.SumValid,
+						Sum:        st.Sum,
+						HasSum128:  st.HasSum128,
+						Sum128Lo:   st.Sum128Lo,
+						Sum128Hi:   st.Sum128Hi,
+						HasMinMax:  st.HasMinMax,
+						Min:        st.Min,
+						Max:        st.Max,
+					}
+				}
+			}
+		}
+	}
+	if len(stringCols) > 0 && image.Rows > 0 {
+		modes := make(map[string]typedcolumn.DictionaryDecodeMode, len(stringCols))
+		for _, col := range stringCols {
+			modes[col] = typedcolumn.DictionaryDecodeMode{ValuesByCode: true}
+		}
+		decoded, err := image.DictionariesForModes(modes)
+		if err != nil {
+			return out, fmt.Errorf("%w: string dictionary metadata decode: %v", ErrColumnQueryPlanUnsupported, err)
+		}
+		out.StringDicts = decoded.ValuesByCode
+	}
+	return out, nil
+}
+
 const (
 	typedColumnPointDictCacheMaxEntries   = 16
 	typedColumnPointDictCacheMaxBytes     = 32 << 20
