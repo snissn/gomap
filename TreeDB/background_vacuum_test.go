@@ -1666,6 +1666,63 @@ func TestBackgroundIndexVacuumDefersDuringBulkIngest(t *testing.T) {
 	}
 }
 
+func TestBackgroundIndexVacuumDefersDuringNestedBulkScopesAndAllowsForcedRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
+	}
+	d := openBackgroundVacuumTestDB(t, Options{BackgroundIndexVacuumInterval: -1})
+	seedBackgroundVacuumUserPages(t, d, 64)
+	d.bgVac.spanRatioPPM = 1
+	d.bgVac.freelistReclaimablePages = ^uint64(0)
+	d.bgVac.collectionRootPages = ^uint64(0)
+
+	var vacuumCalls atomic.Int32
+	restore := setBackgroundIndexVacuumRunHookForTest(func(*DB, context.Context) (backenddb.VacuumOnlineStats, error) {
+		vacuumCalls.Add(1)
+		return backenddb.VacuumOnlineStats{AttemptID: 1, WorkCompleted: true}, nil
+	})
+	defer restore()
+
+	releaseOuter := d.backend.BeginBulkIngest()
+	releaseInner := d.backend.BeginBulkIngest()
+
+	// Releasing one of two nested scopes must keep background auto-vacuum deferred.
+	releaseInner()
+	releaseInner() // idempotent
+	if !d.backend.BulkIngestActive() {
+		t.Fatal("expected BulkIngestActive=true while outer scope is still held")
+	}
+	d.bgVac.runOnce(d)
+	if vacuumCalls.Load() != 0 {
+		t.Fatalf("expected background vacuum skipped while outer scope held, got %d calls", vacuumCalls.Load())
+	}
+	if st := d.bgVac.Stats(); st.BulkIngestSkips != 1 || st.LastOutcome != backgroundIndexVacuumOutcomeBulkIngestSkip {
+		t.Fatalf("got BulkIngestSkips=%d LastOutcome=%q want 1 / %q", st.BulkIngestSkips, st.LastOutcome, backgroundIndexVacuumOutcomeBulkIngestSkip)
+	}
+
+	// Explicit/forced runs remain unaffected while a bulk/maintenance deferral scope is active.
+	d.bgVac.runMu.Lock()
+	err := d.bgVac.runOnceContextLocked(context.Background(), d, true)
+	d.bgVac.runMu.Unlock()
+	if err != nil {
+		t.Fatalf("forced runOnceContextLocked failed while deferral active: %v", err)
+	}
+	if vacuumCalls.Load() != 1 {
+		t.Fatalf("expected forced run to execute vacuum while deferral active, got %d calls", vacuumCalls.Load())
+	}
+
+	// Releasing the final scope resumes non-forced background auto-vacuum on new work.
+	releaseOuter()
+	if d.backend.BulkIngestActive() {
+		t.Fatal("expected BulkIngestActive=false after all scopes released")
+	}
+	seedBackgroundVacuumUserPages(t, d, 8)
+	d.bgVac.runOnce(d)
+	if vacuumCalls.Load() != 2 {
+		t.Fatalf("expected background vacuum to resume after final release, got %d calls", vacuumCalls.Load())
+	}
+}
+
 func TestBackgroundIndexVacuumErrorOutcomes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("online vacuum not supported on windows")
