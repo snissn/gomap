@@ -745,18 +745,26 @@ func buildAndUploadOneSplit(
 
 	// 4. Populate SplitDescriptor pruning metadata (MinTimestamp/MaxTimestamp, Services).
 	var minTS, maxTS int64
-	if tsColIdx >= 0 && splitRows > 0 {
-		tsVals := table.cols[tsColIdx].i64Vals
-		minTS = tsVals[rowOrder[0]]
-		maxTS = minTS
-		for _, r := range rowOrder[1:] {
-			v := tsVals[r]
-			if v < minTS {
-				minTS = v
+	if splitRows > 0 {
+		if tsColIdx >= 0 {
+			tsVals := table.cols[tsColIdx].i64Vals
+			minTS = tsVals[rowOrder[0]]
+			maxTS = minTS
+			for _, r := range rowOrder[1:] {
+				v := tsVals[r]
+				if v < minTS {
+					minTS = v
+				}
+				if v > maxTS {
+					maxTS = v
+				}
 			}
-			if v > maxTS {
-				maxTS = v
-			}
+		} else {
+			// TimestampColumn is unset: record full int64 range so PruneSplits
+			// never erroneously drops this split for positive MinTimestamp or
+			// negative MaxTimestamp filters.
+			minTS = math.MinInt64
+			maxTS = math.MaxInt64
 		}
 	}
 
@@ -766,9 +774,6 @@ func buildAndUploadOneSplit(
 		seen := make(map[string]struct{}, 16)
 		for _, r := range rowOrder {
 			s := partVals[r]
-			if s == "" {
-				continue
-			}
 			if _, ok := seen[s]; !ok {
 				seen[s] = struct{}{}
 				services = append(services, s)
@@ -990,14 +995,20 @@ func resolveParquetSplitSchema(firstPath string, opts ParquetSplitBuildOptions) 
 	}
 	schema := make([]collections.ColumnSplitColumnSpec, 0, len(topCols))
 	for _, tc := range topCols {
-		spec := inferColumnSpecFromParquetCol(tc, opts, coldSet)
+		spec, err := inferColumnSpecFromParquetCol(tc, opts, coldSet)
+		if err != nil {
+			return nil, err
+		}
 		schema = append(schema, spec)
 	}
 	return schema, nil
 }
 
-func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOptions, coldSet map[string]struct{}) collections.ColumnSplitColumnSpec {
+func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOptions, coldSet map[string]struct{}) (collections.ColumnSplitColumnSpec, error) {
 	name := tc.Name()
+	if tc.Repeated() {
+		return collections.ColumnSplitColumnSpec{}, fmt.Errorf("objstore: parquet column %q is a bare repeated field without LIST wrapper; unsupported for ColumnSplit", name)
+	}
 	spec := collections.ColumnSplitColumnSpec{Name: name}
 	_, nameCold := coldSet[name]
 	_, tsCold := coldSet[opts.TimestampColumn]
@@ -1012,11 +1023,14 @@ func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOpt
 
 	if !tc.Leaf() {
 		if _, isMap := lt.(*format.MapType); isMap {
+			if err := validateParquetScalarMapColumn(tc); err != nil {
+				return collections.ColumnSplitColumnSpec{}, err
+			}
 			spec.Type = collections.ColumnSplitStringMap
-			return spec
+			return spec, nil
 		}
 		spec.Type = collections.ColumnSplitString
-		return spec
+		return spec, nil
 	}
 
 	switch v := lt.(type) {
@@ -1025,20 +1039,20 @@ func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOpt
 		if name == opts.TimestampColumn && opts.TimestampBucketDiv > 0 {
 			spec.BucketDiv = opts.TimestampBucketDiv
 		}
-		return spec
+		return spec, nil
 	case *format.DateType, *format.TimeType:
 		spec.Type = collections.ColumnSplitInt64
-		return spec
+		return spec, nil
 	case *format.IntType:
 		if !v.IsSigned && v.BitWidth == 8 {
 			spec.Type = collections.ColumnSplitUint8
-			return spec
+			return spec, nil
 		}
 		spec.Type = collections.ColumnSplitInt64
 		if name == opts.TimestampColumn && opts.TimestampBucketDiv > 0 {
 			spec.BucketDiv = opts.TimestampBucketDiv
 		}
-		return spec
+		return spec, nil
 	case *format.StringType, *format.EnumType:
 		if name == opts.PartitionColumn {
 			spec.Type = collections.ColumnSplitDictString
@@ -1047,10 +1061,10 @@ func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOpt
 			if samePartKeyAsset {
 				spec.PartitionKeyColumn = opts.TimestampColumn
 			}
-			return spec
+			return spec, nil
 		}
 		spec.Type = collections.ColumnSplitString
-		return spec
+		return spec, nil
 	}
 
 	switch tc.Type().Kind() {
@@ -1075,7 +1089,25 @@ func inferColumnSpecFromParquetCol(tc *parquet.Column, opts ParquetSplitBuildOpt
 	default:
 		spec.Type = collections.ColumnSplitString
 	}
-	return spec
+	return spec, nil
+}
+
+func validateParquetScalarMapColumn(col *parquet.Column) error {
+	children := col.Columns()
+	if len(children) != 1 || !children[0].Repeated() {
+		return fmt.Errorf("objstore: parquet MAP column %q has malformed entry group", col.Name())
+	}
+	kvChildren := children[0].Columns()
+	if len(kvChildren) < 1 || len(kvChildren) > 2 {
+		return fmt.Errorf("objstore: parquet MAP column %q has unsupported entry child count %d", col.Name(), len(kvChildren))
+	}
+	if !kvChildren[0].Leaf() || kvChildren[0].Repeated() {
+		return fmt.Errorf("objstore: parquet MAP column %q has unsupported non-scalar key type", col.Name())
+	}
+	if len(kvChildren) == 2 && (!kvChildren[1].Leaf() || kvChildren[1].Repeated()) {
+		return fmt.Errorf("objstore: parquet MAP column %q has unsupported non-scalar value type", col.Name())
+	}
+	return nil
 }
 
 // --- Parallel Parquet Columnar Ingest ---
@@ -1220,86 +1252,59 @@ func (g *pqSplitProjectedRG) Schema() *parquet.Schema                 { return g
 func (g *pqSplitProjectedRG) SortingColumns() []parquet.SortingColumn { return g.base.SortingColumns() }
 func (g *pqSplitProjectedRG) Rows() parquet.Rows                      { return parquet.NewRowGroupRowReader(g) }
 
-type pqSplitRGTask struct {
-	fileIdx int
-	rgIdx   int
-}
-
-type pqSplitOpenFile struct {
-	path      string
-	f         *os.File
-	pf        *parquet.File
-	rowGroups []parquet.RowGroup
-	plan      *pqSplitFilePlan
-}
-
 func readParquetFilesToColumnarTable(
 	ctx context.Context,
 	paths []string,
 	schema []collections.ColumnSplitColumnSpec,
 	concurrency int,
 ) (*parquetColumnarTable, error) {
-	openFiles := make([]*pqSplitOpenFile, 0, len(paths))
-	closeAll := func() {
-		for _, of := range openFiles {
-			if of != nil && of.f != nil {
-				_ = of.f.Close()
-			}
-		}
+	// Scan metadata and validate schemas sequentially, closing each file
+	// immediately so open file descriptors are strictly bounded by concurrency.
+	rgMetas, totalRows64, err := scanParquetRowGroupMeta(ctx, paths, schema)
+	if err != nil {
+		return nil, err
 	}
-	defer closeAll()
-
-	var tasks []pqSplitRGTask
-	for fi, p := range paths {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		f, err := os.Open(p)
-		if err != nil {
-			return nil, fmt.Errorf("objstore: open parquet %q: %w", p, err)
-		}
-		st, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("objstore: stat parquet %q: %w", p, err)
-		}
-		pf, err := parquet.OpenFile(
-			f,
-			st.Size(),
-			parquet.FileReadMode(parquet.ReadModeSync),
-			parquet.SkipPageIndex(true),
-			parquet.SkipBloomFilters(true),
-		)
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("objstore: open parquet %q: %w", p, err)
-		}
-		plan, err := buildPQSplitFilePlan(p, pf, schema)
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		rgs := pf.RowGroups()
-		of := &pqSplitOpenFile{
-			path:      p,
-			f:         f,
-			pf:        pf,
-			rowGroups: rgs,
-			plan:      plan,
-		}
-		openFiles = append(openFiles, of)
-		for rgi := range rgs {
-			if rgs[rgi].NumRows() > 0 {
-				tasks = append(tasks, pqSplitRGTask{fileIdx: fi, rgIdx: rgi})
-			}
-		}
-	}
-
-	if len(tasks) == 0 {
+	if len(rgMetas) == 0 || totalRows64 == 0 {
 		return newParquetColumnarTable(schema, 0), nil
 	}
+	if totalRows64 > int64(math.MaxInt) {
+		return nil, fmt.Errorf("objstore: total parquet row count %d exceeds int max", totalRows64)
+	}
 
-	chunks := make([]*parquetColumnarTable, len(tasks))
+	// When there are at least as many files as workers, schedule per-file so each
+	// file is opened only once. When there are fewer files than workers, schedule
+	// per-row-group so multi-row-group files still parallelize across workers;
+	// in both cases peak open file descriptors stay <= concurrency.
+	type readUnit struct {
+		filePath string
+		rgIdxs   []int
+		rows     int
+	}
+	var units []readUnit
+	if len(paths) >= concurrency {
+		byFile := make(map[string]int, len(paths))
+		for _, m := range rgMetas {
+			uIdx, ok := byFile[m.filePath]
+			if !ok {
+				uIdx = len(units)
+				byFile[m.filePath] = uIdx
+				units = append(units, readUnit{filePath: m.filePath})
+			}
+			units[uIdx].rgIdxs = append(units[uIdx].rgIdxs, m.rgIdx)
+			units[uIdx].rows += m.numRows
+		}
+	} else {
+		units = make([]readUnit, len(rgMetas))
+		for i, m := range rgMetas {
+			units[i] = readUnit{
+				filePath: m.filePath,
+				rgIdxs:   []int{m.rgIdx},
+				rows:     m.numRows,
+			}
+		}
+	}
+
+	chunks := make([]*parquetColumnarTable, len(units))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -1309,7 +1314,7 @@ func readParquetFilesToColumnarTable(
 		firstErr error
 		wg       sync.WaitGroup
 	)
-	workers := min(concurrency, len(tasks))
+	workers := min(concurrency, len(units))
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
 		go func() {
@@ -1319,12 +1324,11 @@ func readParquetFilesToColumnarTable(
 					return
 				}
 				idx := int(nextIdx.Add(1) - 1)
-				if idx >= len(tasks) {
+				if idx >= len(units) {
 					return
 				}
-				tk := tasks[idx]
-				of := openFiles[tk.fileIdx]
-				tbl, err := readParquetRowGroupChunk(runCtx, of.path, of.rowGroups[tk.rgIdx], of.plan, schema)
+				u := units[idx]
+				tbl, err := readParquetFileRowGroups(runCtx, u.filePath, u.rgIdxs, u.rows, schema)
 				if err != nil {
 					errOnce.Do(func() {
 						firstErr = err
@@ -1349,12 +1353,7 @@ func readParquetFilesToColumnarTable(
 		return chunks[0], nil
 	}
 
-	totalRows := 0
-	for _, ch := range chunks {
-		if ch != nil {
-			totalRows += ch.rowCount
-		}
-	}
+	totalRows := int(totalRows64)
 	merged := newParquetColumnarTable(schema, totalRows)
 	merged.rowCount = totalRows
 	for _, ch := range chunks {
@@ -1377,6 +1376,54 @@ func readParquetFilesToColumnarTable(
 		}
 	}
 	return merged, nil
+}
+
+func readParquetFileRowGroups(
+	ctx context.Context,
+	path string,
+	rgIdxs []int,
+	expectedRows int,
+	schema []collections.ColumnSplitColumnSpec,
+) (*parquetColumnarTable, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: open parquet %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("objstore: stat parquet %q: %w", path, err)
+	}
+	pf, err := parquet.OpenFile(
+		f,
+		st.Size(),
+		parquet.FileReadMode(parquet.ReadModeSync),
+		parquet.SkipPageIndex(true),
+		parquet.SkipBloomFilters(true),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: open parquet %q: %w", path, err)
+	}
+	plan, err := buildPQSplitFilePlan(path, pf, schema)
+	if err != nil {
+		return nil, err
+	}
+	rgs := pf.RowGroups()
+	tbl := newParquetColumnarTable(schema, expectedRows)
+	for _, rgIdx := range rgIdxs {
+		if rgIdx < 0 || rgIdx >= len(rgs) {
+			return nil, fmt.Errorf("objstore: parquet %q row group %d out of range (%d)", path, rgIdx, len(rgs))
+		}
+		rg := rgs[rgIdx]
+		rawN := rg.NumRows()
+		if rawN < 0 || rawN > int64(math.MaxInt) {
+			return nil, fmt.Errorf("objstore: parquet %q row group %d has invalid row count %d", path, rgIdx, rawN)
+		}
+		if err := readParquetRowGroupInto(ctx, path, rg, plan, schema, 0, int(rawN), tbl); err != nil {
+			return nil, err
+		}
+	}
+	return tbl, nil
 }
 
 func buildPQSplitFilePlan(path string, pf *parquet.File, schema []collections.ColumnSplitColumnSpec) (*pqSplitFilePlan, error) {
@@ -1423,7 +1470,10 @@ func buildPQSplitFilePlan(path string, pf *parquet.File, schema []collections.Co
 	}
 
 	for _, ref := range refs {
-		node := compilePQSplitNode(ref.pqCol, plan)
+		node, err := compilePQSplitNode(ref.pqCol, plan, false)
+		if err != nil {
+			return nil, fmt.Errorf("objstore: parquet %q: %w", path, err)
+		}
 		plan.nodes[ref.schemaIdx] = node
 	}
 	plan.isProjectedSubset = len(plan.projectedLeafIndices) < totalLeaves
@@ -1453,7 +1503,10 @@ func firstPQSplitLeafIdx(col *parquet.Column) int {
 	return math.MaxInt
 }
 
-func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan) *pqSplitNode {
+func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan, allowRepeated bool) (*pqSplitNode, error) {
+	if !allowRepeated && col.Repeated() {
+		return nil, fmt.Errorf("column %q is a bare repeated field without LIST wrapper; unsupported for ColumnSplit", col.Name())
+	}
 	if col.Leaf() {
 		slot := len(plan.projectedLeafIndices)
 		leafIdx := col.Index()
@@ -1487,7 +1540,7 @@ func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan) *pqSplitNode
 				n.isUnsignedInt = !v.IsSigned
 			}
 		}
-		return n
+		return n, nil
 	}
 
 	var lt format.LogicalTypeValue
@@ -1497,43 +1550,51 @@ func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan) *pqSplitNode
 		}
 	}
 	if _, isMap := lt.(*format.MapType); isMap {
-		if children := col.Columns(); len(children) == 1 && children[0].Repeated() {
-			kv := children[0]
-			kvChildren := kv.Columns()
-			if len(kvChildren) >= 1 {
-				keyNode := compilePQSplitNode(kvChildren[0], plan)
-				var valNode *pqSplitNode
-				if len(kvChildren) >= 2 {
-					valNode = compilePQSplitNode(kvChildren[1], plan)
-				}
-				firstSlot, lastSlot := keyNode.firstSlot, keyNode.lastSlot
-				if valNode != nil && valNode.firstSlot >= 0 {
-					if firstSlot < 0 || valNode.firstSlot < firstSlot {
-						firstSlot = valNode.firstSlot
-					}
-					if valNode.lastSlot > lastSlot {
-						lastSlot = valNode.lastSlot
-					}
-				}
-				return &pqSplitNode{
-					name:             col.Name(),
-					kind:             pqSplitMap,
-					defLevel:         col.MaxDefinitionLevel(),
-					firstSlot:        firstSlot,
-					lastSlot:         lastSlot,
-					entryRepLevel:    kv.MaxRepetitionLevel(),
-					entryRepDefLevel: kv.MaxDefinitionLevel(),
-					mapKey:           keyNode,
-					mapVal:           valNode,
-				}
+		if err := validateParquetScalarMapColumn(col); err != nil {
+			return nil, err
+		}
+		kv := col.Columns()[0]
+		kvChildren := kv.Columns()
+		keyNode, err := compilePQSplitNode(kvChildren[0], plan, false)
+		if err != nil {
+			return nil, err
+		}
+		var valNode *pqSplitNode
+		if len(kvChildren) >= 2 {
+			valNode, err = compilePQSplitNode(kvChildren[1], plan, false)
+			if err != nil {
+				return nil, err
 			}
 		}
+		firstSlot, lastSlot := keyNode.firstSlot, keyNode.lastSlot
+		if valNode != nil && valNode.firstSlot >= 0 {
+			if firstSlot < 0 || valNode.firstSlot < firstSlot {
+				firstSlot = valNode.firstSlot
+			}
+			if valNode.lastSlot > lastSlot {
+				lastSlot = valNode.lastSlot
+			}
+		}
+		return &pqSplitNode{
+			name:             col.Name(),
+			kind:             pqSplitMap,
+			defLevel:         col.MaxDefinitionLevel(),
+			firstSlot:        firstSlot,
+			lastSlot:         lastSlot,
+			entryRepLevel:    kv.MaxRepetitionLevel(),
+			entryRepDefLevel: kv.MaxDefinitionLevel(),
+			mapKey:           keyNode,
+			mapVal:           valNode,
+		}, nil
 	}
 
 	// Generic nested group/list: register all descendant leaves so slot boundaries are tracked.
 	firstSlot, lastSlot := -1, -1
 	for _, ch := range col.Columns() {
-		cn := compilePQSplitNode(ch, plan)
+		cn, err := compilePQSplitNode(ch, plan, true)
+		if err != nil {
+			return nil, err
+		}
 		if cn.firstSlot >= 0 {
 			if firstSlot < 0 || cn.firstSlot < firstSlot {
 				firstSlot = cn.firstSlot
@@ -1549,7 +1610,7 @@ func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan) *pqSplitNode
 		defLevel:  col.MaxDefinitionLevel(),
 		firstSlot: firstSlot,
 		lastSlot:  lastSlot,
-	}
+	}, nil
 }
 
 type pqStreamRGMeta struct {
@@ -2147,8 +2208,8 @@ func decodePQBytes(n *pqSplitNode, slots [][]parquet.Value, pos []int) ([]byte, 
 }
 
 func decodePQStringMap(n *pqSplitNode, slots [][]parquet.Value, pos []int) (map[string]string, error) {
-	if n.kind != pqSplitMap || n.mapKey == nil {
-		return nil, fmt.Errorf("cannot decode non-map parquet column into string_map")
+	if n.kind != pqSplitMap || n.mapKey == nil || n.mapKey.kind != pqSplitLeaf || (n.mapVal != nil && n.mapVal.kind != pqSplitLeaf) {
+		return nil, fmt.Errorf("cannot decode non-scalar map parquet column into string_map")
 	}
 	keySlotIdx := n.mapKey.slotIdx
 	kSlice := slots[keySlotIdx]

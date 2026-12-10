@@ -6545,8 +6545,9 @@ fail-closed via `DecodeAutoBlock` (enforcing `DefaultAutoCodecMaxDecodeBytes`):
    zigzag-encoded uvarint wraparound-safe deltas (`int64(uint64(v[i]) - uint64(v[i-1]))`);
    footer records per-block `[MinInt64, MaxInt64]` zone maps and optional
    bucketized `[]TextV3DocRun` (`Bucket = uint32(uint64(floorDiv(v, BucketDiv)) - uint64(BaseBucket))`)
-   keyed by signed `int64` `BaseBucket` so arbitrary int64 timestamps avoid
-   `uint32` overflow or negative truncation.
+   keyed by signed `int64` `BaseBucket` (emitted only when the bucket span fits
+   within `1,000,000` dense buckets) so arbitrary int64 timestamps avoid
+   `uint32` overflow, negative truncation, or sparse-span OOM.
 2. `ColumnSplitUint8` (`2`): packed raw bytes (`rowsInBlock` bytes); footer
    records per-block `[MinUint8, MaxUint8]` bounds and optional `[]TextV3DocRun`.
 3. `ColumnSplitDictString` (`3`): per-split lexicographically sorted dictionary
@@ -6569,9 +6570,15 @@ fail-closed via `DecodeAutoBlock` (enforcing `DefaultAutoCodecMaxDecodeBytes`):
 
 - **Footer (`[footerOff, footerOff+footerLen)`):** `[codec:1B][rawLen:4B LE]`
   followed by the `AutoCodec`-encoded binary schema, dictionaries, block
-  descriptors/zone maps, RLE run tables, partition ranges, and companion uint8
-  bounds. Validated against `footerCRC32C` prior to decompression; trailing
-  bytes or out-of-range offsets/IDs fail closed with `ErrColumnSplitCorrupt`.
+  descriptors (`Offset`, `Length`, `RawLen`, `Codec`, per-block Castagnoli
+  `CRC32C` over encoded block bytes, and type-specific zone maps), RLE run
+  tables (validated for strictly increasing deltas and exact `[0, rowCount)`
+  coverage), partition ranges, and companion uint8 bounds. Encoded footer and
+  encoded block sizes are capped at `64 MiB` before allocation, section counts
+  are bounded against remaining footer bytes prior to allocation, and every
+  block's `CRC32C` is verified before decoding (catching bit flips even in
+  `AutoBlockCodecRaw` blocks). Any checksum mismatch, trailing bytes, or
+  out-of-range offsets/IDs fail closed with `ErrColumnSplitCorrupt`.
 - **Trailer (last 24 bytes):** matches `T3IX` geometry verbatim:
   - `[0:8]` `footerOff` (`uint64` LE)
   - `[8:12]` `footerLen` (`uint32` LE)

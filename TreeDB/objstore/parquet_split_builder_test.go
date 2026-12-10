@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -826,6 +828,217 @@ func TestParquetSplitBuilder_StreamingWithinSplitClusteredSortColdBlockRowsAndCu
 	}
 	if totalVerified != uint64(len(allRows)) {
 		t.Fatalf("verified %d rows across splits, want %d", totalVerified, len(allRows))
+	}
+}
+
+type bareRepeatedParquetRow struct {
+	ID   int64   `parquet:"id"`
+	Nums []int64 `parquet:"nums"` // bare repeated primitive without ,list wrapper
+}
+
+type nestedMapListValueRow struct {
+	ID    int64               `parquet:"id"`
+	Attrs map[string][]string `parquet:"attrs"`
+}
+
+type nestedMapStructVal struct {
+	A string `parquet:"a"`
+	B int64  `parquet:"b"`
+}
+
+type nestedMapStructValueRow struct {
+	ID    int64                         `parquet:"id"`
+	Attrs map[string]nestedMapStructVal `parquet:"attrs"`
+}
+
+func TestParquetSplitBuilder_RejectsBareRepeatedAndNestedMapValues(t *testing.T) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// 1. Bare repeated primitive field without LIST wrapper must fail under auto-inferred and explicit schemas.
+	repPath := filepath.Join(t.TempDir(), "bare_repeated.parquet")
+	{
+		f, err := os.Create(repPath)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		w := parquet.NewGenericWriter[bareRepeatedParquetRow](f)
+		if _, err := w.Write([]bareRepeatedParquetRow{{ID: 1, Nums: []int64{10, 20}}}); err != nil {
+			_ = f.Close()
+			t.Fatalf("write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("close: %v", err)
+		}
+		_ = f.Close()
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "rep-auto", []string{repPath}, objstore.ParquetSplitBuildOptions{}); err == nil {
+		t.Fatalf("expected error for bare repeated field under auto-inferred schema")
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "rep-explicit", []string{repPath}, objstore.ParquetSplitBuildOptions{
+		Schema: []collections.ColumnSplitColumnSpec{
+			{Name: "id", Type: collections.ColumnSplitInt64},
+			{Name: "nums", Type: collections.ColumnSplitInt64},
+		},
+	}); err == nil {
+		t.Fatalf("expected error for bare repeated field under explicit scalar schema")
+	}
+
+	// 2. MAP with list values must fail under auto-inferred and explicit schemas.
+	mapListPath := filepath.Join(t.TempDir(), "map_list_val.parquet")
+	{
+		f, err := os.Create(mapListPath)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		w := parquet.NewGenericWriter[nestedMapListValueRow](f)
+		if _, err := w.Write([]nestedMapListValueRow{{ID: 1, Attrs: map[string][]string{"k": {"a", "b"}}}}); err != nil {
+			_ = f.Close()
+			t.Fatalf("write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("close: %v", err)
+		}
+		_ = f.Close()
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "maplist-auto", []string{mapListPath}, objstore.ParquetSplitBuildOptions{}); err == nil {
+		t.Fatalf("expected error for MAP with list values under auto-inferred schema")
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "maplist-explicit", []string{mapListPath}, objstore.ParquetSplitBuildOptions{
+		Schema: []collections.ColumnSplitColumnSpec{
+			{Name: "id", Type: collections.ColumnSplitInt64},
+			{Name: "attrs", Type: collections.ColumnSplitStringMap},
+		},
+	}); err == nil {
+		t.Fatalf("expected error for MAP with list values under explicit schema")
+	}
+
+	// 3. MAP with struct values must fail under auto-inferred and explicit schemas.
+	mapStructPath := filepath.Join(t.TempDir(), "map_struct_val.parquet")
+	{
+		f, err := os.Create(mapStructPath)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		w := parquet.NewGenericWriter[nestedMapStructValueRow](f)
+		if _, err := w.Write([]nestedMapStructValueRow{{ID: 1, Attrs: map[string]nestedMapStructVal{"k": {A: "x", B: 7}}}}); err != nil {
+			_ = f.Close()
+			t.Fatalf("write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("close: %v", err)
+		}
+		_ = f.Close()
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "mapstruct-auto", []string{mapStructPath}, objstore.ParquetSplitBuildOptions{}); err == nil {
+		t.Fatalf("expected error for MAP with struct values under auto-inferred schema")
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "mapstruct-explicit", []string{mapStructPath}, objstore.ParquetSplitBuildOptions{
+		Schema: []collections.ColumnSplitColumnSpec{
+			{Name: "id", Type: collections.ColumnSplitInt64},
+			{Name: "attrs", Type: collections.ColumnSplitStringMap},
+		},
+	}); err == nil {
+		t.Fatalf("expected error for MAP with struct values under explicit schema")
+	}
+}
+
+type partPruningRow struct {
+	Svc string `parquet:"svc"`
+	Val int64  `parquet:"val"`
+}
+
+func TestParquetSplitBuilder_EmptyPartitionAndUnsetTimestampPruning(t *testing.T) {
+	ctx := context.Background()
+	p := filepath.Join(t.TempDir(), "part_pruning.parquet")
+	{
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		w := parquet.NewGenericWriter[partPruningRow](f)
+		// Split 0: "" and "api"; Split 1: "billing" only.
+		rows := []partPruningRow{
+			{Svc: "", Val: 1},
+			{Svc: "api", Val: 2},
+			{Svc: "billing", Val: 3},
+			{Svc: "billing", Val: 4},
+		}
+		if _, err := w.Write(rows); err != nil {
+			_ = f.Close()
+			t.Fatalf("write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			_ = f.Close()
+			t.Fatalf("close: %v", err)
+		}
+		_ = f.Close()
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	// TimestampColumn intentionally unset!
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "empty-part", []string{p}, objstore.ParquetSplitBuildOptions{
+		NumSplits:       2,
+		PartitionColumn: "svc",
+	}); err != nil {
+		t.Fatalf("BuildSplitSetFromParquet: %v", err)
+	}
+
+	h, err := objstore.OpenSplitSet(ctx, "", fsBackend, "empty-part", objstore.SplitSetOpenOptions{
+		OpenSplits:  true,
+		OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenSplitSet: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	// Empty partition value "" must be retained in split 0 and pruned from split 1.
+	matchedEmpty := h.PruneSplits(objstore.SplitFilter{Services: []string{""}})
+	if len(matchedEmpty) != 1 || matchedEmpty[0].Descriptor.SplitID != "split-0000" {
+		t.Fatalf("PruneSplits(Services:[\"\"] ) matched %d splits, want only split-0000", len(matchedEmpty))
+	}
+
+	// Because TimestampColumn was unset, timestamp filters MUST NOT prune any split!
+	for _, filt := range []objstore.SplitFilter{
+		{MinTimestamp: 1_000_000},
+		{MaxTimestamp: -1_000_000},
+		{HasMinTimestamp: true, MinTimestamp: 0, HasMaxTimestamp: true, MaxTimestamp: 0},
+	} {
+		got := h.PruneSplits(filt)
+		if len(got) != 2 {
+			t.Fatalf("unset TimestampColumn split erroneously pruned by %+v: got %d want 2", filt, len(got))
+		}
+	}
+}
+
+func TestHTTPBackendPut_Rejects202Accepted(t *testing.T) {
+	ctx := context.Background()
+	var status int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+
+	b := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	for _, okCode := range []int{http.StatusOK, http.StatusCreated, http.StatusNoContent} {
+		status = okCode
+		if err := b.Put(ctx, "objects/test.bin", []byte("ok"), "application/octet-stream"); err != nil {
+			t.Fatalf("Put status %d unexpected error: %v", okCode, err)
+		}
+	}
+	status = http.StatusAccepted
+	if err := b.Put(ctx, "objects/test.bin", []byte("queued"), "application/octet-stream"); err == nil {
+		t.Fatalf("expected HTTPBackend.Put to reject HTTP 202 Accepted")
 	}
 }
 

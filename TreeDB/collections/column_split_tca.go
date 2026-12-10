@@ -16,17 +16,20 @@ import (
 )
 
 const (
-	columnSplitFormatVersion        uint32 = 1
-	columnSplitFlagMask             uint32 = 0
-	columnSplitHeaderSize                  = 16
-	columnSplitTrailerSize                 = 24
-	columnSplitDefaultBlockRows            = 4096
-	columnSplitMaxBlockRows                = 1 << 20
-	columnSplitInitialTailReadBytes        = 64 << 10
-	columnSplitBatchMaxGap          uint64 = 64 << 10
-	columnSplitBatchMaxChunk        uint64 = 4 << 20
-	columnSplitMaxParallelReads            = 16
-	columnSplitDefaultMaxRLERuns           = 256 << 10
+	columnSplitFormatVersion         uint32 = 1
+	columnSplitFlagMask              uint32 = 0
+	columnSplitHeaderSize                   = 16
+	columnSplitTrailerSize                  = 24
+	columnSplitDefaultBlockRows             = 4096
+	columnSplitMaxBlockRows                 = 1 << 20
+	columnSplitInitialTailReadBytes         = 64 << 10
+	columnSplitBatchMaxGap           uint64 = 64 << 10
+	columnSplitBatchMaxChunk         uint64 = 4 << 20
+	columnSplitMaxParallelReads             = 16
+	columnSplitDefaultMaxRLERuns            = 256 << 10
+	columnSplitMaxRLEDenseBuckets    uint32 = 1_000_000
+	columnSplitMaxEncodedFooterBytes uint64 = 64 << 20
+	columnSplitMaxEncodedBlockBytes  uint64 = 64 << 20
 
 	colSplitFooterFlagDict            uint8 = 1 << 0
 	colSplitFooterFlagRLE             uint8 = 1 << 1
@@ -195,6 +198,7 @@ type ColumnSplitBlockMeta struct {
 	Length    uint32
 	RawLen    uint32
 	Codec     AutoBlockCodec
+	CRC32C    uint32
 	MinInt64  int64
 	MaxInt64  int64
 	MinUint8  uint8
@@ -524,7 +528,9 @@ func (w *ColumnSplitWriter) AppendStringMapByName(name string, vals []map[string
 	return w.AppendStringMap(idx, vals)
 }
 
-// AddRow appends a single row across all schema columns in schema order.
+// AddRow atomically validates and appends a single row across all schema
+// columns in schema order. If any cell fails validation, no column buffers or
+// dictionaries are mutated.
 func (w *ColumnSplitWriter) AddRow(values []any) error {
 	if w == nil {
 		return errors.New("collections: nil ColumnSplitWriter")
@@ -532,36 +538,23 @@ func (w *ColumnSplitWriter) AddRow(values []any) error {
 	if len(values) != len(w.cols) {
 		return fmt.Errorf("collections: AddRow got %d values, want %d", len(values), len(w.cols))
 	}
+	// Pass 1: validate every cell before mutating any column buffer or dictionary.
 	for i := range w.cols {
 		c := &w.cols[i]
 		v := values[i]
 		switch c.spec.Type {
 		case ColumnSplitInt64:
-			var iv int64
-			switch x := v.(type) {
-			case nil:
-				iv = 0
-			case int64:
-				iv = x
-			case int:
-				iv = int64(x)
-			case int32:
-				iv = int64(x)
+			switch v.(type) {
+			case nil, int64, int, int32:
 			default:
 				return fmt.Errorf("collections: column %q expects int64, got %T", c.spec.Name, v)
 			}
-			c.int64Vals = append(c.int64Vals, iv)
 		case ColumnSplitUint8:
-			var uv uint8
-			switch x := v.(type) {
-			case nil:
-				uv = 0
-			case uint8:
-				uv = x
+			switch v.(type) {
+			case nil, uint8:
 			default:
 				return fmt.Errorf("collections: column %q expects uint8, got %T", c.spec.Name, v)
 			}
-			c.uint8Vals = append(c.uint8Vals, uv)
 		case ColumnSplitDictString:
 			var sv string
 			switch x := v.(type) {
@@ -572,11 +565,59 @@ func (w *ColumnSplitWriter) AddRow(values []any) error {
 			default:
 				return fmt.Errorf("collections: column %q expects string, got %T", c.spec.Name, v)
 			}
+			if _, ok := c.dictMap[sv]; !ok && uint64(len(c.dictList)) >= uint64(math.MaxUint32) {
+				return fmt.Errorf("collections: ColumnSplit dict column %q exceeds max uint32 entries", c.spec.Name)
+			}
+		case ColumnSplitString:
+			switch v.(type) {
+			case nil, string:
+			default:
+				return fmt.Errorf("collections: column %q expects string, got %T", c.spec.Name, v)
+			}
+		case ColumnSplitBytes:
+			switch v.(type) {
+			case nil, []byte:
+			default:
+				return fmt.Errorf("collections: column %q expects []byte, got %T", c.spec.Name, v)
+			}
+		case ColumnSplitStringMap:
+			switch v.(type) {
+			case nil, map[string]string:
+			default:
+				return fmt.Errorf("collections: column %q expects map[string]string, got %T", c.spec.Name, v)
+			}
+		}
+	}
+
+	// Pass 2: all cells validated; commit atomically across every column.
+	for i := range w.cols {
+		c := &w.cols[i]
+		v := values[i]
+		switch c.spec.Type {
+		case ColumnSplitInt64:
+			var iv int64
+			switch x := v.(type) {
+			case int64:
+				iv = x
+			case int:
+				iv = int64(x)
+			case int32:
+				iv = int64(x)
+			}
+			c.int64Vals = append(c.int64Vals, iv)
+		case ColumnSplitUint8:
+			var uv uint8
+			if x, ok := v.(uint8); ok {
+				uv = x
+			}
+			c.uint8Vals = append(c.uint8Vals, uv)
+		case ColumnSplitDictString:
+			var sv string
+			if x, ok := v.(string); ok {
+				sv = x
+			}
 			id, ok := c.dictMap[sv]
 			if !ok {
-				if uint64(len(c.dictList)) >= uint64(math.MaxUint32) {
-					return fmt.Errorf("collections: ColumnSplit dict column %q exceeds max uint32 entries", c.spec.Name)
-				}
 				id = uint32(len(c.dictList))
 				c.dictMap[sv] = id
 				c.dictList = append(c.dictList, sv)
@@ -584,35 +625,20 @@ func (w *ColumnSplitWriter) AddRow(values []any) error {
 			c.dictIDs = append(c.dictIDs, id)
 		case ColumnSplitString:
 			var sv string
-			switch x := v.(type) {
-			case nil:
-				sv = ""
-			case string:
+			if x, ok := v.(string); ok {
 				sv = x
-			default:
-				return fmt.Errorf("collections: column %q expects string, got %T", c.spec.Name, v)
 			}
 			c.stringVals = append(c.stringVals, sv)
 		case ColumnSplitBytes:
 			var bv []byte
-			switch x := v.(type) {
-			case nil:
-				bv = nil
-			case []byte:
+			if x, ok := v.([]byte); ok {
 				bv = x
-			default:
-				return fmt.Errorf("collections: column %q expects []byte, got %T", c.spec.Name, v)
 			}
 			c.bytesVals = append(c.bytesVals, bv)
 		case ColumnSplitStringMap:
 			var mv map[string]string
-			switch x := v.(type) {
-			case nil:
-				mv = nil
-			case map[string]string:
+			if x, ok := v.(map[string]string); ok {
 				mv = x
-			default:
-				return fmt.Errorf("collections: column %q expects map[string]string, got %T", c.spec.Name, v)
 			}
 			c.mapVals = append(c.mapVals, mv)
 		}
@@ -766,6 +792,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					Length:   uint32(len(encoded)),
 					RawLen:   uint32(len(rawScratch)),
 					Codec:    codec,
+					CRC32C:   crc.ChecksumCastagnoli(encoded),
 					MinInt64: minV,
 					MaxInt64: maxV,
 				})
@@ -788,7 +815,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					}
 				}
 				span := uint64(maxB) - uint64(minB)
-				if span < uint64(math.MaxUint32) {
+				if span < uint64(columnSplitMaxRLEDenseBuckets) {
 					meta.BaseBucket = minB
 					meta.NumBuckets = uint32(span + 1)
 					runs := make([]TextV3DocRun, 0, 64)
@@ -810,6 +837,8 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 						meta.HasRLE = true
 						meta.RLERuns = runs
 						cs.RLERunCount = len(runs)
+					} else {
+						meta.NumBuckets = 0
 					}
 				}
 			}
@@ -849,6 +878,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					Length:   uint32(len(encoded)),
 					RawLen:   uint32(len(slice)),
 					Codec:    codec,
+					CRC32C:   crc.ChecksumCastagnoli(encoded),
 					MinUint8: minV,
 					MaxUint8: maxV,
 				})
@@ -987,6 +1017,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					Length:    uint32(len(encoded)),
 					RawLen:    uint32(len(rawScratch)),
 					Codec:     codec,
+					CRC32C:    crc.ChecksumCastagnoli(encoded),
 					MinDictID: minID,
 					MaxDictID: maxID,
 				})
@@ -1134,6 +1165,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					Length: uint32(len(encoded)),
 					RawLen: uint32(len(rawScratch)),
 					Codec:  codec,
+					CRC32C: crc.ChecksumCastagnoli(encoded),
 				})
 				cs.RawBytes += int64(len(rawScratch))
 				cs.EncodedBytes += int64(len(encoded))
@@ -1181,6 +1213,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					Length: uint32(len(encoded)),
 					RawLen: uint32(len(rawScratch)),
 					Codec:  codec,
+					CRC32C: crc.ChecksumCastagnoli(encoded),
 				})
 				cs.RawBytes += int64(len(rawScratch))
 				cs.EncodedBytes += int64(len(encoded))
@@ -1260,6 +1293,7 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					Length: uint32(len(encoded)),
 					RawLen: uint32(len(rawScratch)),
 					Codec:  codec,
+					CRC32C: crc.ChecksumCastagnoli(encoded),
 				})
 				cs.RawBytes += int64(len(rawScratch))
 				cs.EncodedBytes += int64(len(encoded))
@@ -1292,9 +1326,9 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 	footerEnvelope = append(footerEnvelope, byte(footerCodec))
 	footerEnvelope = binary.LittleEndian.AppendUint32(footerEnvelope, uint32(len(rawFooter)))
 	footerEnvelope = append(footerEnvelope, footerPayload...)
-	if uint64(len(footerEnvelope)) > uint64(math.MaxUint32) {
+	if uint64(len(footerEnvelope)) > columnSplitMaxEncodedFooterBytes {
 		stats.TotalBytes = int64(written)
-		return stats, errors.New("collections: ColumnSplit footer exceeds 4GiB")
+		return stats, fmt.Errorf("collections: ColumnSplit footer encoded size %d exceeds max %d", len(footerEnvelope), columnSplitMaxEncodedFooterBytes)
 	}
 	footerCRC := crc.ChecksumCastagnoli(footerEnvelope)
 	if err := writeBytes(footerEnvelope); err != nil {
@@ -1381,6 +1415,7 @@ func encodeColumnSplitFooterRaw(rowCount, blockRows uint32, cols []ColumnSplitCo
 			buf = binary.AppendUvarint(buf, uint64(blk.Length))
 			buf = binary.AppendUvarint(buf, uint64(blk.RawLen))
 			buf = append(buf, byte(blk.Codec))
+			buf = binary.LittleEndian.AppendUint32(buf, blk.CRC32C)
 			switch c.Type {
 			case ColumnSplitInt64:
 				buf = binary.LittleEndian.AppendUint64(buf, uint64(blk.MinInt64))
@@ -1513,6 +1548,9 @@ func OpenColumnSplitReader(ra io.ReaderAt, size int64) (*ColumnSplitReader, erro
 	}
 	if footerLen < 5 {
 		return nil, fmt.Errorf("%w: footer envelope truncated (%d bytes)", ErrColumnSplitCorrupt, footerLen)
+	}
+	if footerLen > columnSplitMaxEncodedFooterBytes {
+		return nil, fmt.Errorf("%w: footer encoded length %d exceeds cap %d", ErrColumnSplitCorrupt, footerLen, columnSplitMaxEncodedFooterBytes)
 	}
 
 	var footerBuf []byte
@@ -1726,6 +1764,18 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 		if nbU != uint64(wantBlocks) {
 			return nil, fmt.Errorf("%w: column %q block count %d != expected %d", ErrColumnSplitCorrupt, name, nbU, wantBlocks)
 		}
+		// Each block meta requires at least 3 uvarints (3B) + codec (1B) + crc32c (4B) = 8B,
+		// plus type-specific zone-map bytes. Check before allocating to prevent OOM on corrupt footers.
+		minBlockMetaBytes := uint64(8)
+		switch ct {
+		case ColumnSplitInt64:
+			minBlockMetaBytes += 16
+		case ColumnSplitUint8, ColumnSplitDictString:
+			minBlockMetaBytes += 2
+		}
+		if uint64(wantBlocks) > uint64(len(raw)-off)/minBlockMetaBytes {
+			return nil, fmt.Errorf("%w: column %q block count %d exceeds remaining footer bounds (%d bytes)", ErrColumnSplitCorrupt, name, wantBlocks, len(raw)-off)
+		}
 		blocks := make([]ColumnSplitBlockMeta, wantBlocks)
 		for b := 0; b < wantBlocks; b++ {
 			bOff, err := readUvarint()
@@ -1744,6 +1794,10 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 			if err != nil {
 				return nil, err
 			}
+			blkCRC, err := readUint32()
+			if err != nil {
+				return nil, err
+			}
 			codec := AutoBlockCodec(codecByte)
 			if _, err := toInternalAutoBlockCodec(codec); err != nil {
 				return nil, fmt.Errorf("%w: column %q block %d invalid codec %d", ErrColumnSplitCorrupt, name, b, codecByte)
@@ -1751,7 +1805,7 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 			if bOff < columnSplitHeaderSize || bOff > footerOff || bLen > footerOff-bOff {
 				return nil, fmt.Errorf("%w: column %q block %d bounds [%d, %d) outside data section [16, %d)", ErrColumnSplitCorrupt, name, b, bOff, bOff+bLen, footerOff)
 			}
-			if bLen > uint64(math.MaxUint32) || bRaw > uint64(DefaultAutoCodecMaxDecodeBytes) {
+			if bLen > columnSplitMaxEncodedBlockBytes || bRaw > uint64(DefaultAutoCodecMaxDecodeBytes) {
 				return nil, fmt.Errorf("%w: column %q block %d sizes len=%d raw=%d exceed caps", ErrColumnSplitCorrupt, name, b, bLen, bRaw)
 			}
 			bm := ColumnSplitBlockMeta{
@@ -1759,6 +1813,7 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 				Length: uint32(bLen),
 				RawLen: uint32(bRaw),
 				Codec:  codec,
+				CRC32C: blkCRC,
 			}
 			switch ct {
 			case ColumnSplitInt64:
@@ -1813,11 +1868,26 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 			if err != nil {
 				return nil, err
 			}
+			switch ct {
+			case ColumnSplitInt64:
+				if numBuckets > columnSplitMaxRLEDenseBuckets {
+					return nil, fmt.Errorf("%w: column %q RLE numBuckets %d exceeds dense cap %d", ErrColumnSplitCorrupt, name, numBuckets, columnSplitMaxRLEDenseBuckets)
+				}
+			case ColumnSplitUint8:
+				if numBuckets > 256 {
+					return nil, fmt.Errorf("%w: column %q uint8 RLE numBuckets %d exceeds 256", ErrColumnSplitCorrupt, name, numBuckets)
+				}
+			case ColumnSplitDictString:
+				if uint64(numBuckets) > uint64(len(cm.Dict)) {
+					return nil, fmt.Errorf("%w: column %q dict RLE numBuckets %d exceeds dict len %d", ErrColumnSplitCorrupt, name, numBuckets, len(cm.Dict))
+				}
+			}
 			numRunsU, err := readUvarint()
 			if err != nil {
 				return nil, err
 			}
-			if numRunsU > uint64(len(raw)-off) {
+			// Each RLE run encodes at least 2 bytes (deltaEnd uvarint + bucket uvarint).
+			if numRunsU > uint64(len(raw)-off)/2 {
 				return nil, fmt.Errorf("%w: column %q RLE run count %d exceeds footer bounds", ErrColumnSplitCorrupt, name, numRunsU)
 			}
 			runs := make([]TextV3DocRun, int(numRunsU))
@@ -1827,7 +1897,7 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 				if err != nil {
 					return nil, err
 				}
-				if deltaEnd == 0 || prevEnd+deltaEnd > uint64(rowCount) {
+				if deltaEnd == 0 || deltaEnd > uint64(rowCount)-prevEnd {
 					return nil, fmt.Errorf("%w: column %q RLE run %d invalid EndDoc delta %d (prev=%d rowCount=%d)", ErrColumnSplitCorrupt, name, r, deltaEnd, prevEnd, rowCount)
 				}
 				prevEnd += deltaEnd
@@ -1843,6 +1913,9 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 					EndDoc: uint32(prevEnd),
 				}
 			}
+			if rowCount > 0 && prevEnd != uint64(rowCount) {
+				return nil, fmt.Errorf("%w: column %q RLE runs cover %d rows, want %d", ErrColumnSplitCorrupt, name, prevEnd, rowCount)
+			}
 			cm.HasRLE = true
 			cm.NumBuckets = numBuckets
 			cm.RLERuns = runs
@@ -1856,8 +1929,9 @@ func parseColumnSplitFooter(ra io.ReaderAt, fileSize, footerOff uint64, raw []by
 			if err != nil {
 				return nil, err
 			}
-			if numRangesU > uint64(len(cm.Dict)) {
-				return nil, fmt.Errorf("%w: column %q partition range count %d > dict len %d", ErrColumnSplitCorrupt, name, numRangesU, len(cm.Dict))
+			// Each partition range requires at least 4 bytes (dictID + minDoc + maxDoc + hasKeyBounds).
+			if numRangesU > uint64(len(cm.Dict)) || numRangesU > uint64(len(raw)-off)/4 {
+				return nil, fmt.Errorf("%w: column %q partition range count %d exceeds bounds (dict=%d rem=%d)", ErrColumnSplitCorrupt, name, numRangesU, len(cm.Dict), len(raw)-off)
 			}
 			ranges := make([]ColumnSplitPartitionRange, int(numRangesU))
 			pIdx := make(map[string]ColumnSplitPartitionRange, int(numRangesU))
@@ -2662,7 +2736,12 @@ func (s *ColumnSplitSession) fetchAndDecodeRefs(refs []columnSplitBlockRef) erro
 
 	runParallelColumnSplit(len(groups), columnSplitMaxParallelReads, func(g int) {
 		grp := groups[g]
-		buf := make([]byte, grp.end-grp.off)
+		spanLen := grp.end - grp.off
+		if spanLen > columnSplitMaxEncodedBlockBytes {
+			groupErrs[g] = fmt.Errorf("%w: coalesced column block span %d exceeds cap %d", ErrColumnSplitCorrupt, spanLen, columnSplitMaxEncodedBlockBytes)
+			return
+		}
+		buf := make([]byte, spanLen)
 		if err := readFullAt(s.r.ra, buf, int64(grp.off)); err != nil {
 			groupErrs[g] = fmt.Errorf("%w: read coalesced column blocks: %v", ErrColumnSplitCorrupt, err)
 			return
@@ -2711,6 +2790,9 @@ func (s *ColumnSplitSession) fetchAndDecodeRefs(refs []columnSplitBlockRef) erro
 func (s *ColumnSplitSession) loadSingleBlock(colIdx, blockIdx int) error {
 	c := &s.r.cols[colIdx]
 	bm := c.Blocks[blockIdx]
+	if uint64(bm.Length) > columnSplitMaxEncodedBlockBytes {
+		return fmt.Errorf("%w: column %q block %d encoded length %d exceeds cap %d", ErrColumnSplitCorrupt, c.Name, blockIdx, bm.Length, columnSplitMaxEncodedBlockBytes)
+	}
 	payload := make([]byte, bm.Length)
 	if err := readFullAt(s.r.ra, payload, int64(bm.Offset)); err != nil {
 		return fmt.Errorf("%w: read column %q block %d: %v", ErrColumnSplitCorrupt, c.Name, blockIdx, err)
@@ -2740,6 +2822,10 @@ func (r *ColumnSplitReader) decodeBlockPayload(colIdx, blockIdx int, payload, ra
 	c := &r.cols[colIdx]
 	bm := c.Blocks[blockIdx]
 	rowsInBlock := r.blockRowCount(blockIdx)
+
+	if got := crc.ChecksumCastagnoli(payload); got != bm.CRC32C {
+		return out, rawScratch, fmt.Errorf("%w: column %q block %d CRC32C mismatch (got 0x%08x want 0x%08x)", ErrColumnSplitCorrupt, c.Name, blockIdx, got, bm.CRC32C)
+	}
 
 	raw, err := DecodeAutoBlock(rawScratch[:0], bm.Codec, int(bm.RawLen), payload, DefaultAutoCodecMaxDecodeBytes)
 	if err != nil {
@@ -3226,8 +3312,8 @@ func encodeColumnSplitAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlo
 	if err != nil {
 		return AutoBlockCodecRaw, nil, err
 	}
-	if uint64(len(encoded)) > uint64(math.MaxUint32) {
-		return AutoBlockCodecRaw, nil, fmt.Errorf("collections: encoded block size %d exceeds uint32 max", len(encoded))
+	if uint64(len(encoded)) > columnSplitMaxEncodedBlockBytes {
+		return AutoBlockCodecRaw, nil, fmt.Errorf("collections: encoded block size %d exceeds cap %d", len(encoded), columnSplitMaxEncodedBlockBytes)
 	}
 	return codec, encoded, nil
 }

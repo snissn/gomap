@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 type colSplitCountingReaderAt struct {
@@ -837,6 +839,224 @@ func TestColumnSplit_CorruptAndTruncatedFailClosed(t *testing.T) {
 	sess := rBadBlk.NewSession()
 	if _, err := sess.String("msg", 0); !errors.Is(err, ErrColumnSplitCorrupt) {
 		t.Fatalf("reading corrupted block err=%v want ErrColumnSplitCorrupt", err)
+	}
+}
+
+func TestColumnSplit_AddRowFailureIsAtomic(t *testing.T) {
+	w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema: []ColumnSplitColumnSpec{
+			{Name: "id", Type: ColumnSplitInt64},
+			{Name: "svc", Type: ColumnSplitDictString},
+			{Name: "sev", Type: ColumnSplitUint8},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter: %v", err)
+	}
+	if err := w.AddRow([]any{int64(1), "ok-svc", uint8(9)}); err != nil {
+		t.Fatalf("AddRow valid 0: %v", err)
+	}
+	// Column 2 has wrong type ("bad" instead of uint8); columns 0 & 1 must NOT be mutated!
+	if err := w.AddRow([]any{int64(2), "poison-svc", "not-uint8"}); err == nil {
+		t.Fatalf("expected AddRow type error")
+	}
+	if err := w.AddRow([]any{int64(3), "second-svc", uint8(17)}); err != nil {
+		t.Fatalf("AddRow valid 1 after failed AddRow: %v", err)
+	}
+	var buf bytes.Buffer
+	st, err := w.Finish(&buf)
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if st.RowCount != 2 {
+		t.Fatalf("RowCount=%d want 2", st.RowCount)
+	}
+	r, err := OpenColumnSplitReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenColumnSplitReader: %v", err)
+	}
+	if _, found := r.DictLookup("svc", "poison-svc"); found {
+		t.Fatalf("failed AddRow leaked dictionary entry 'poison-svc'")
+	}
+	sess := r.NewSession()
+	if got, err := sess.Int64("id", 1); err != nil || got != 3 {
+		t.Fatalf("row 1 id=%d err=%v want 3", got, err)
+	}
+	if got, err := sess.String("svc", 1); err != nil || got != "second-svc" {
+		t.Fatalf("row 1 svc=%q err=%v want second-svc", got, err)
+	}
+}
+
+func TestColumnSplit_Int64SparseBucketSpanOmitsRLE(t *testing.T) {
+	const minuteNS = int64(60_000_000_000)
+	w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema: []ColumnSplitColumnSpec{
+			{Name: "ts", Type: ColumnSplitInt64, BucketDiv: minuteNS},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter: %v", err)
+	}
+	// Span of 2,000,000 minute buckets exceeds columnSplitMaxRLEDenseBuckets (1,000,000).
+	vals := []int64{0, 2_000_000 * minuteNS}
+	if err := w.AppendInt64(0, vals); err != nil {
+		t.Fatalf("AppendInt64: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := w.WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	r, err := OpenColumnSplitReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenColumnSplitReader: %v", err)
+	}
+	if _, _, _, ok := r.RLERuns("ts"); ok {
+		t.Fatalf("expected RLE table to be omitted when bucket span exceeds dense cap")
+	}
+	sess := r.NewSession()
+	for i, want := range vals {
+		if got, err := sess.Int64("ts", uint32(i)); err != nil || got != want {
+			t.Fatalf("row %d ts=%d err=%v want %d", i, got, err, want)
+		}
+	}
+}
+
+func TestColumnSplit_RawBlockCRC32CDetectsCorruption(t *testing.T) {
+	w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema: []ColumnSplitColumnSpec{
+			{Name: "sev", Type: ColumnSplitUint8},
+		},
+		BlockRows: 16,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter: %v", err)
+	}
+	// Tiny 8-byte block stays AutoBlockCodecRaw (< DefaultAutoCodecMinCompressBytes).
+	if err := w.AppendUint8(0, []uint8{1, 2, 3, 4, 5, 6, 7, 8}); err != nil {
+		t.Fatalf("AppendUint8: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := w.WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	raw := slices.Clone(buf.Bytes())
+	rGood, err := OpenColumnSplitReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatalf("OpenColumnSplitReader: %v", err)
+	}
+	meta, _ := rGood.ColumnMeta(0)
+	if meta.Blocks[0].Codec != AutoBlockCodecRaw {
+		t.Fatalf("expected Raw codec for 8-byte uint8 block, got %s", meta.Blocks[0].Codec)
+	}
+	// Flip 1 byte in the raw uint8 block payload and verify CRC32C fails closed.
+	raw[meta.Blocks[0].Offset+3] ^= 0x01
+	rCorrupt, err := OpenColumnSplitReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatalf("OpenColumnSplitReader corrupt block: %v", err)
+	}
+	sess := rCorrupt.NewSession()
+	if _, err := sess.Uint8("sev", 0); !errors.Is(err, ErrColumnSplitCorrupt) {
+		t.Fatalf("expected ErrColumnSplitCorrupt on flipped Raw block byte, got %v", err)
+	}
+	// Also verify coalesced prefetch checks per-block CRC32C.
+	if err := sess.PrefetchColumnBlocks("sev", []int{0}); !errors.Is(err, ErrColumnSplitCorrupt) {
+		t.Fatalf("expected ErrColumnSplitCorrupt on PrefetchColumnBlocks for flipped Raw block, got %v", err)
+	}
+}
+
+func makeSyntheticColumnSplitAsset(t *testing.T, rawFooter []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	var hdr [columnSplitHeaderSize]byte
+	copy(hdr[0:4], columnSplitMagic[:])
+	binary.LittleEndian.PutUint32(hdr[4:8], columnSplitFormatVersion)
+	buf.Write(hdr[:])
+	// Dummy 16-byte data block area.
+	buf.Write(make([]byte, 16))
+	footerOff := uint64(buf.Len())
+
+	footerEnv := make([]byte, 0, 5+len(rawFooter))
+	footerEnv = append(footerEnv, byte(AutoBlockCodecRaw))
+	footerEnv = binary.LittleEndian.AppendUint32(footerEnv, uint32(len(rawFooter)))
+	footerEnv = append(footerEnv, rawFooter...)
+	footerCRC := crc.ChecksumCastagnoli(footerEnv)
+	buf.Write(footerEnv)
+
+	var trailer [columnSplitTrailerSize]byte
+	binary.LittleEndian.PutUint64(trailer[0:8], footerOff)
+	binary.LittleEndian.PutUint32(trailer[8:12], uint32(len(footerEnv)))
+	binary.LittleEndian.PutUint32(trailer[12:16], footerCRC)
+	copy(trailer[20:24], columnSplitMagic[:])
+	var crcIn [20]byte
+	copy(crcIn[0:16], trailer[0:16])
+	copy(crcIn[16:20], trailer[20:24])
+	binary.LittleEndian.PutUint32(trailer[16:20], crc.ChecksumCastagnoli(crcIn[:]))
+	buf.Write(trailer[:])
+	return buf.Bytes()
+}
+
+type fakeLargeTailReaderAt struct {
+	size    int64
+	trailer [columnSplitTrailerSize]byte
+}
+
+func (f *fakeLargeTailReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	clear(p)
+	tOff := f.size - columnSplitTrailerSize
+	for i := range p {
+		pos := off + int64(i)
+		if pos >= tOff && pos < f.size {
+			p[i] = f.trailer[pos-tOff]
+		}
+	}
+	return len(p), nil
+}
+
+func TestColumnSplit_FooterCapsBlockCountAndRLERunCoverageFailClosed(t *testing.T) {
+	// 1. Oversized footerLen (> columnSplitMaxEncodedFooterBytes) in trailer fails closed before allocating.
+	const fakeSize = int64(columnSplitMaxEncodedFooterBytes) + 1024
+	oversizedFooterLen := uint32(columnSplitMaxEncodedFooterBytes + 64)
+	footerOff := uint64(fakeSize) - columnSplitTrailerSize - uint64(oversizedFooterLen)
+	var tr [columnSplitTrailerSize]byte
+	binary.LittleEndian.PutUint64(tr[0:8], footerOff)
+	binary.LittleEndian.PutUint32(tr[8:12], oversizedFooterLen)
+	binary.LittleEndian.PutUint32(tr[12:16], 0)
+	copy(tr[20:24], columnSplitMagic[:])
+	var crcIn [20]byte
+	copy(crcIn[0:16], tr[0:16])
+	copy(crcIn[16:20], tr[20:24])
+	binary.LittleEndian.PutUint32(tr[16:20], crc.ChecksumCastagnoli(crcIn[:]))
+	if _, err := OpenColumnSplitReader(&fakeLargeTailReaderAt{size: fakeSize, trailer: tr}, fakeSize); !errors.Is(err, ErrColumnSplitCorrupt) {
+		t.Fatalf("oversized footerLen err=%v want ErrColumnSplitCorrupt", err)
+	}
+
+	// 2. Huge rowCount causing wantBlocks * minBlockMetaBytes > remaining footer fails closed before allocating.
+	var hugeBlocksFooter []byte
+	hugeBlocksFooter = binary.LittleEndian.AppendUint32(hugeBlocksFooter, columnSplitFormatVersion)
+	hugeBlocksFooter = binary.LittleEndian.AppendUint32(hugeBlocksFooter, 0)
+	hugeBlocksFooter = binary.LittleEndian.AppendUint32(hugeBlocksFooter, 1_000_000_000) // rowCount
+	hugeBlocksFooter = binary.LittleEndian.AppendUint32(hugeBlocksFooter, 1)             // blockRows -> 1B blocks
+	hugeBlocksFooter = binary.LittleEndian.AppendUint32(hugeBlocksFooter, 1)             // numCols
+	hugeBlocksFooter = binary.AppendUvarint(hugeBlocksFooter, 1)
+	hugeBlocksFooter = append(hugeBlocksFooter, 'a')
+	hugeBlocksFooter = append(hugeBlocksFooter, byte(ColumnSplitUint8), 0)
+	hugeBlocksFooter = binary.AppendUvarint(hugeBlocksFooter, 1_000_000_000)
+	hugeAsset := makeSyntheticColumnSplitAsset(t, hugeBlocksFooter)
+	if _, err := OpenColumnSplitReader(bytes.NewReader(hugeAsset), int64(len(hugeAsset))); !errors.Is(err, ErrColumnSplitCorrupt) {
+		t.Fatalf("huge block count err=%v want ErrColumnSplitCorrupt", err)
+	}
+
+	// 3. RLE runs stopping short of rowCount fail closed with ErrColumnSplitCorrupt.
+	badRLE := encodeColumnSplitFooterRaw(10, 16, []ColumnSplitColumnMeta{{
+		Name:   "sev",
+		Type:   ColumnSplitUint8,
+		Blocks: []ColumnSplitBlockMeta{{Offset: 16, Length: 10, RawLen: 10, Codec: AutoBlockCodecRaw}},
+		HasRLE: true, NumBuckets: 4,
+		RLERuns: []TextV3DocRun{{Bucket: 1, EndDoc: 9}}, // stops at 9 < rowCount(10)!
+	}})
+	shortRLEAsset := makeSyntheticColumnSplitAsset(t, badRLE)
+	if _, err := OpenColumnSplitReader(bytes.NewReader(shortRLEAsset), int64(len(shortRLEAsset))); !errors.Is(err, ErrColumnSplitCorrupt) {
+		t.Fatalf("truncated RLE coverage err=%v want ErrColumnSplitCorrupt", err)
 	}
 }
 

@@ -152,10 +152,12 @@ func (b *HTTPBackend) Put(ctx context.Context, key string, data []byte, contentT
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+		return nil
+	default:
 		return fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
 	}
-	return nil
 }
 
 // Delete removes key from the HTTP backend using HTTP DELETE. HTTP 200, 204,
