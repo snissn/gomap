@@ -44,6 +44,9 @@ type RangeResponse struct {
 // Backend is a minimal object-storage interface implemented without external
 // cloud SDK dependencies.
 type Backend interface {
+	// Put durably stores data at key. Returning nil guarantees the object is
+	// committed and immediately readable via Get, GetRange, and Stat; async or
+	// queued responses (such as HTTP 202 Accepted) must return an error.
 	Put(ctx context.Context, key string, data []byte, contentType string) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetRange(ctx context.Context, key string, offset, length int64) ([]byte, error)
@@ -152,10 +155,12 @@ func (b *HTTPBackend) Put(ctx context.Context, key string, data []byte, contentT
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
+		return nil
+	default:
 		return fmt.Errorf("objstore: PUT %q failed with status %d", key, resp.StatusCode)
 	}
-	return nil
 }
 
 // Delete removes key from the HTTP backend using HTTP DELETE. HTTP 200, 204,
