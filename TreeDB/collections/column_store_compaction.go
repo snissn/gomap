@@ -35,6 +35,20 @@ type ColumnStoreCompactOptions struct {
 	// TypedColumnCompression optionally overrides declared-column granule
 	// compression (e.g. zstd) for merged parts built during compaction.
 	TypedColumnCompression ColumnStoreTypedColumnCompression
+	// GlobalSortMerge globally re-partitions and sort-merges insert-only
+	// generations according to the collection's declared SortKey so output L1
+	// parts have tightly bounded sort-key zone maps (adjacent parts may share a
+	// boundary key when equal keys exceed TargetMergedPartRows). Requires
+	// MergeInsertOnlyParts and a non-empty typed-column SortKey; otherwise it
+	// falls back to standard insert-only window merging.
+	GlobalSortMerge bool
+	// GlobalSortMergeMemoryBudgetBytes optionally bounds in-memory column-data
+	// staging and external sort-merge runs for GlobalSortMerge (zero uses a
+	// conservative default). Note that when OmitPrimaryKeyIndex is false, atomic
+	// single-wave root publication still materializes primary-key locators for
+	// all rows; enable OmitPrimaryKeyIndex on large columnar tables to avoid
+	// primary-key locator memory overhead.
+	GlobalSortMergeMemoryBudgetBytes int64
 	// Force rewrites the active manifest into a fresh isolated generation even
 	// when there are no mutation parts or insert-only merge windows (for
 	// example, to evacuate live parts out of a shared segment with unknown
@@ -80,6 +94,8 @@ type ColumnStoreCompactStats struct {
 
 	ManifestRecordsBefore int
 	ManifestRecordsAfter  int
+	PartsBefore           int
+	PartsAfter            int
 	MutationPartsBefore   int
 	MutationPartsAfter    int
 
@@ -238,6 +254,12 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	}
 
 	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
+		if opts.GlobalSortMerge {
+			gsStats, handled, err := c.columnStoreCompactGlobalSortMerge(ctx, state, opts, stats, &closeState)
+			if err != nil || handled {
+				return gsStats, err
+			}
+		}
 		windows, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForState(state, opts)
 		if err != nil {
 			return stats, err

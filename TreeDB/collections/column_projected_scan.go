@@ -94,6 +94,7 @@ type ColumnarBatchScanStats struct {
 	VisibleRows     int64
 	GranulesScanned int64
 	GranulesPruned  int64
+	PartsTotal      int64
 	PartsScanned    int64
 	PartsPruned     int64
 }
@@ -517,6 +518,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		VisibleRows:     visibleRows.Load(),
 		GranulesScanned: granulesScanned.Load(),
 		GranulesPruned:  granulesPruned.Load(),
+		PartsTotal:      int64(len(tasks)),
 		PartsScanned:    partsScanned.Load(),
 		PartsPruned:     partsPruned.Load(),
 	}

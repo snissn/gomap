@@ -2,6 +2,8 @@ package typedcolumn
 
 import (
 	"encoding/binary"
+	"math"
+	"math/big"
 	"strings"
 	"testing"
 )
@@ -373,6 +375,50 @@ func TestColumnPartImageWithoutStatsRemainsReadable(t *testing.T) {
 	}
 	if !decoded.ColumnStats.Empty() {
 		t.Fatalf("decoded stats=%+v want empty", decoded.ColumnStats)
+	}
+}
+
+func TestColumnStatsInt128SumOverflowRoundTrip(t *testing.T) {
+	vals := []int64{
+		math.MaxInt64 - 10,
+		math.MaxInt64 - 20,
+		math.MaxInt64 - 30,
+		435090932899640449,
+		math.MinInt64 + 100,
+		math.MaxInt64 - 5,
+		math.MaxInt64 - 7,
+	}
+	want := new(big.Int)
+	for _, v := range vals {
+		want.Add(want, big.NewInt(v))
+	}
+
+	part := mustStatsTestPartWithBlockRows(t, vals, EncodingRawInt64, 3)
+	image, err := BuildColumnPartImage(part, ColumnPartImageOptions{LayoutLogicalTypes: map[string]string{"id": "int64", "value": "int64"}})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	decoded, err := ColumnPartFromImage(image)
+	if err != nil {
+		t.Fatalf("ColumnPartFromImage: %v", err)
+	}
+	st, ok := decoded.ColumnStats.Int64Column("value")
+	if !ok {
+		t.Fatalf("missing int64 stats")
+	}
+	if st.SumValid {
+		t.Fatalf("expected int64 SumValid=false on overflow, got true (sum=%d)", st.Sum)
+	}
+	if !st.HasSum128 {
+		t.Fatalf("expected HasSum128=true on overflow")
+	}
+	got := big.NewInt(st.Sum128Hi)
+	got.Lsh(got, 64)
+	var lo big.Int
+	lo.SetUint64(st.Sum128Lo)
+	got.Add(got, &lo)
+	if got.Cmp(want) != 0 {
+		t.Fatalf("Sum128=%s want %s", got.String(), want.String())
 	}
 }
 

@@ -2,6 +2,8 @@ package typedcolumn
 
 import (
 	"fmt"
+	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
@@ -12,6 +14,7 @@ const (
 	columnPartStatsSectionVersion = uint16(1)
 	ColumnStatsEnvelopeVersion    = uint16(1)
 	Int64StatsPayloadVersion      = uint16(1)
+	Int64StatsPayloadVersionV2    = uint16(2)
 )
 
 // ColumnStatsOperation is stored as the semantic operation string advertised by
@@ -92,6 +95,9 @@ type Int64BlockStats struct {
 	ValueCount   int
 	Sum          int64
 	SumValid     bool
+	HasSum128    bool
+	Sum128Lo     uint64
+	Sum128Hi     int64
 	HasMinMax    bool
 	Min          int64
 	Max          int64
@@ -106,6 +112,9 @@ type Int64ColumnStats struct {
 	ValueCount   int
 	Sum          int64
 	SumValid     bool
+	HasSum128    bool
+	Sum128Lo     uint64
+	Sum128Hi     int64
 	HasMinMax    bool
 	Min          int64
 	Max          int64
@@ -241,8 +250,9 @@ func buildInt64ColumnStats(desc ColumnPartDescriptor, columnDesc ColumnPartColum
 				ColumnStatsSelectionFullBlock,
 			},
 		},
-		Blocks:   make([]Int64BlockStats, 0, len(column.Blocks)),
-		SumValid: true,
+		Blocks:    make([]Int64BlockStats, 0, len(column.Blocks)),
+		SumValid:  true,
+		HasSum128: true,
 	}
 	partHasMinMax := false
 	partMin, partMax := int64(0), int64(0)
@@ -279,6 +289,21 @@ func buildInt64ColumnStats(desc ColumnPartDescriptor, columnDesc ColumnPartColum
 		} else {
 			stats.SumValid = false
 			stats.Sum = 0
+		}
+		if stats.HasSum128 && blockStats.HasSum128 {
+			lo, hi, ok := addSignedInt128Pair(stats.Sum128Lo, stats.Sum128Hi, blockStats.Sum128Lo, blockStats.Sum128Hi)
+			if !ok {
+				stats.HasSum128 = false
+				stats.Sum128Lo = 0
+				stats.Sum128Hi = 0
+			} else {
+				stats.Sum128Lo = lo
+				stats.Sum128Hi = hi
+			}
+		} else {
+			stats.HasSum128 = false
+			stats.Sum128Lo = 0
+			stats.Sum128Hi = 0
 		}
 	}
 	if stats.Count != desc.RowCount {
@@ -324,6 +349,7 @@ func buildInt64BlockStats(reader *GranuleReader, columnType ColumnType, index in
 		VisibleCount: block.Descriptor.RowCount,
 		ValueCount:   block.Descriptor.RowCount - g.NullCount - g.DefaultCount,
 		SumValid:     true,
+		HasSum128:    true,
 		HasMinMax:    g.HasMinMax,
 		Min:          g.Min,
 		Max:          g.Max,
@@ -366,7 +392,40 @@ func buildInt64BlockStats(reader *GranuleReader, columnType ColumnType, index in
 	return stats, nil
 }
 
+func addSignedInt128Pair(aLo uint64, aHi int64, bLo uint64, bHi int64) (uint64, int64, bool) {
+	sumLo, carry := bits.Add64(aLo, bLo, 0)
+	if carry == 1 {
+		if bHi < math.MaxInt64 {
+			bHi++
+		} else if aHi < math.MaxInt64 {
+			aHi++
+		} else {
+			return 0, 0, false
+		}
+	}
+	sumHi, err := checkedInt64Add(aHi, bHi)
+	if err != nil {
+		return 0, 0, false
+	}
+	return sumLo, sumHi, true
+}
+
 func (stats *Int64BlockStats) addValueToSum(value int64) {
+	if stats.HasSum128 {
+		var vHi int64
+		if value < 0 {
+			vHi = -1
+		}
+		lo, hi, ok := addSignedInt128Pair(stats.Sum128Lo, stats.Sum128Hi, uint64(value), vHi)
+		if !ok {
+			stats.HasSum128 = false
+			stats.Sum128Lo = 0
+			stats.Sum128Hi = 0
+		} else {
+			stats.Sum128Lo = lo
+			stats.Sum128Hi = hi
+		}
+	}
 	if !stats.SumValid {
 		return
 	}
@@ -738,7 +797,18 @@ func encodeInt64StatsPayload(stats Int64ColumnStats) ([]byte, error) {
 
 func encodeInt64StatsPayloadWithCapacity(stats Int64ColumnStats, capacity int) ([]byte, error) {
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
-	enc.u16(Int64StatsPayloadVersion)
+	version := Int64StatsPayloadVersion
+	if stats.HasSum128 {
+		version = Int64StatsPayloadVersionV2
+	} else {
+		for _, block := range stats.Blocks {
+			if block.HasSum128 {
+				version = Int64StatsPayloadVersionV2
+				break
+			}
+		}
+	}
+	enc.u16(version)
 	enc.u16(0)
 	enc.i64(int64(stats.Count))
 	enc.i64(int64(stats.NullCount))
@@ -765,6 +835,16 @@ func encodeInt64StatsPayloadWithCapacity(stats Int64ColumnStats, capacity int) (
 		enc.i64(block.Min)
 		enc.i64(block.Max)
 	}
+	if version == Int64StatsPayloadVersionV2 {
+		enc.boolean(stats.HasSum128)
+		enc.u64(stats.Sum128Lo)
+		enc.i64(stats.Sum128Hi)
+		for _, block := range stats.Blocks {
+			enc.boolean(block.HasSum128)
+			enc.u64(block.Sum128Lo)
+			enc.i64(block.Sum128Hi)
+		}
+	}
 	return enc.bytes(), nil
 }
 
@@ -774,7 +854,7 @@ func decodeInt64StatsPayload(envelope ColumnStatsEnvelope, payload []byte) (Int6
 	if err != nil {
 		return Int64ColumnStats{}, err
 	}
-	if version != Int64StatsPayloadVersion {
+	if version != Int64StatsPayloadVersion && version != Int64StatsPayloadVersionV2 {
 		return Int64ColumnStats{}, fmt.Errorf("typedcolumn: unsupported int64 stats payload version=%d", version)
 	}
 	reserved, err := dec.u16()
@@ -855,6 +935,40 @@ func decodeInt64StatsPayload(envelope ColumnStatsEnvelope, payload []byte) (Int6
 			return Int64ColumnStats{}, fmt.Errorf("typedcolumn: int64 stats block index=%d want %d", block.Index, i)
 		}
 		stats.Blocks = append(stats.Blocks, block)
+	}
+	if version == Int64StatsPayloadVersionV2 {
+		hasSum128, err := dec.boolean()
+		if err != nil {
+			return Int64ColumnStats{}, err
+		}
+		sum128Lo, err := dec.u64()
+		if err != nil {
+			return Int64ColumnStats{}, err
+		}
+		sum128Hi, err := dec.i64()
+		if err != nil {
+			return Int64ColumnStats{}, err
+		}
+		stats.HasSum128 = hasSum128
+		stats.Sum128Lo = sum128Lo
+		stats.Sum128Hi = sum128Hi
+		for i := range stats.Blocks {
+			bHas, err := dec.boolean()
+			if err != nil {
+				return Int64ColumnStats{}, err
+			}
+			bLo, err := dec.u64()
+			if err != nil {
+				return Int64ColumnStats{}, err
+			}
+			bHi, err := dec.i64()
+			if err != nil {
+				return Int64ColumnStats{}, err
+			}
+			stats.Blocks[i].HasSum128 = bHas
+			stats.Blocks[i].Sum128Lo = bLo
+			stats.Blocks[i].Sum128Hi = bHi
+		}
 	}
 	if err := dec.finish(); err != nil {
 		return Int64ColumnStats{}, err
@@ -1006,6 +1120,8 @@ func ValidateInt64ColumnStats(stats Int64ColumnStats, desc ColumnPartDescriptor,
 	valueTotal := 0
 	partMin, partMax, partHasMinMax := int64(0), int64(0), false
 	partSum, partSumValid := int64(0), true
+	partSum128Lo, partSum128Hi, partHasSum128 := uint64(0), int64(0), true
+	anyBlockHasSum128 := false
 	for i, blockStats := range stats.Blocks {
 		block := column.Blocks[i]
 		if blockStats.Index != i || blockStats.FirstRow != block.Descriptor.FirstRow || blockStats.RowCount != block.Descriptor.RowCount {
@@ -1044,6 +1160,24 @@ func ValidateInt64ColumnStats(stats Int64ColumnStats, desc ColumnPartDescriptor,
 			partSumValid = false
 			partSum = 0
 		}
+		if blockStats.HasSum128 {
+			anyBlockHasSum128 = true
+		}
+		if partHasSum128 && blockStats.HasSum128 {
+			lo, hi, ok := addSignedInt128Pair(partSum128Lo, partSum128Hi, blockStats.Sum128Lo, blockStats.Sum128Hi)
+			if !ok {
+				partHasSum128 = false
+				partSum128Lo = 0
+				partSum128Hi = 0
+			} else {
+				partSum128Lo = lo
+				partSum128Hi = hi
+			}
+		} else {
+			partHasSum128 = false
+			partSum128Lo = 0
+			partSum128Hi = 0
+		}
 	}
 	if rowTotal != desc.RowCount || nullTotal != stats.NullCount || defaultTotal != stats.DefaultCount || visibleTotal != stats.VisibleCount || valueTotal != stats.ValueCount {
 		return fmt.Errorf("typedcolumn: column stats %s totals rows/null/default/visible/value=%d/%d/%d/%d/%d want %d/%d/%d/%d/%d: %s", envelope.ColumnName, rowTotal, nullTotal, defaultTotal, visibleTotal, valueTotal, desc.RowCount, stats.NullCount, stats.DefaultCount, stats.VisibleCount, stats.ValueCount, ColumnStatsReasonRowCountMismatch)
@@ -1053,6 +1187,93 @@ func ValidateInt64ColumnStats(stats Int64ColumnStats, desc ColumnPartDescriptor,
 	}
 	if stats.SumValid != partSumValid || (stats.SumValid && stats.Sum != partSum) {
 		return fmt.Errorf("typedcolumn: column stats %s part sum mismatch: %s", envelope.ColumnName, ColumnStatsReasonSumOverflow)
+	}
+	if stats.HasSum128 || anyBlockHasSum128 {
+		if stats.HasSum128 != partHasSum128 || (stats.HasSum128 && (stats.Sum128Lo != partSum128Lo || stats.Sum128Hi != partSum128Hi)) {
+			return fmt.Errorf("typedcolumn: column stats %s part sum128 mismatch: %s", envelope.ColumnName, ColumnStatsReasonSumOverflow)
+		}
+	}
+	return nil
+}
+
+// ValidateInt64ColumnStatsBlockTotals verifies internal consistency between a
+// column's part-level Int64ColumnStats and its per-block Int64BlockStats
+// (counts, min/max, checked int64 sum, and v2 128-bit sum) without requiring
+// decoded column block payloads. Metadata-only readers MUST call this before
+// trusting part-level totals.
+func ValidateInt64ColumnStatsBlockTotals(stats Int64ColumnStats) error {
+	if stats.HasMinMax && stats.Min > stats.Max {
+		return fmt.Errorf("typedcolumn: column stats %s min=%d max=%d: %s", stats.Envelope.ColumnName, stats.Min, stats.Max, ColumnStatsReasonMinMaxMismatch)
+	}
+	rowTotal := 0
+	nullTotal := 0
+	defaultTotal := 0
+	visibleTotal := 0
+	valueTotal := 0
+	partMin, partMax, partHasMinMax := int64(0), int64(0), false
+	partSum, partSumValid := int64(0), true
+	partSum128Lo, partSum128Hi, partHasSum128 := uint64(0), int64(0), true
+	anyBlockHasSum128 := false
+	for i, blockStats := range stats.Blocks {
+		if blockStats.Index != i {
+			return fmt.Errorf("typedcolumn: column stats %s block %d index=%d: %s", stats.Envelope.ColumnName, i, blockStats.Index, ColumnStatsReasonRowCountMismatch)
+		}
+		if blockStats.HasMinMax && blockStats.Min > blockStats.Max {
+			return fmt.Errorf("typedcolumn: column stats %s block %d min=%d max=%d: %s", stats.Envelope.ColumnName, i, blockStats.Min, blockStats.Max, ColumnStatsReasonMinMaxMismatch)
+		}
+		rowTotal += blockStats.RowCount
+		nullTotal += blockStats.NullCount
+		defaultTotal += blockStats.DefaultCount
+		visibleTotal += blockStats.VisibleCount
+		valueTotal += blockStats.ValueCount
+		if blockStats.HasMinMax {
+			partMin, partMax, partHasMinMax = updateOptionalMinMax(partMin, partMax, partHasMinMax, blockStats.Min)
+			partMin, partMax, partHasMinMax = updateOptionalMinMax(partMin, partMax, partHasMinMax, blockStats.Max)
+		}
+		if partSumValid && blockStats.SumValid {
+			updated, err := checkedInt64Add(partSum, blockStats.Sum)
+			if err != nil {
+				partSumValid = false
+				partSum = 0
+			} else {
+				partSum = updated
+			}
+		} else {
+			partSumValid = false
+			partSum = 0
+		}
+		if blockStats.HasSum128 {
+			anyBlockHasSum128 = true
+		}
+		if partHasSum128 && blockStats.HasSum128 {
+			lo, hi, ok := addSignedInt128Pair(partSum128Lo, partSum128Hi, blockStats.Sum128Lo, blockStats.Sum128Hi)
+			if !ok {
+				partHasSum128 = false
+				partSum128Lo = 0
+				partSum128Hi = 0
+			} else {
+				partSum128Lo = lo
+				partSum128Hi = hi
+			}
+		} else {
+			partHasSum128 = false
+			partSum128Lo = 0
+			partSum128Hi = 0
+		}
+	}
+	if rowTotal != stats.Count || nullTotal != stats.NullCount || defaultTotal != stats.DefaultCount || visibleTotal != stats.VisibleCount || valueTotal != stats.ValueCount {
+		return fmt.Errorf("typedcolumn: column stats %s totals rows/null/default/visible/value=%d/%d/%d/%d/%d want %d/%d/%d/%d/%d: %s", stats.Envelope.ColumnName, rowTotal, nullTotal, defaultTotal, visibleTotal, valueTotal, stats.Count, stats.NullCount, stats.DefaultCount, stats.VisibleCount, stats.ValueCount, ColumnStatsReasonRowCountMismatch)
+	}
+	if stats.HasMinMax != partHasMinMax || (stats.HasMinMax && (stats.Min != partMin || stats.Max != partMax)) {
+		return fmt.Errorf("typedcolumn: column stats %s part min/max mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonMinMaxMismatch)
+	}
+	if stats.SumValid != partSumValid || (stats.SumValid && stats.Sum != partSum) {
+		return fmt.Errorf("typedcolumn: column stats %s part sum mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonSumOverflow)
+	}
+	if stats.HasSum128 || anyBlockHasSum128 {
+		if stats.HasSum128 != partHasSum128 || (stats.HasSum128 && (stats.Sum128Lo != partSum128Lo || stats.Sum128Hi != partSum128Hi)) {
+			return fmt.Errorf("typedcolumn: column stats %s part sum128 mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonSumOverflow)
+		}
 	}
 	return nil
 }

@@ -815,6 +815,21 @@ func buildCreateTableMetaWithTxAndCatalog(
 					return err
 				}
 				cfg.ProfileSupport = ps
+			case "omit_primary_key_index":
+				if opt.IsList {
+					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+				}
+				if engine != collections.EngineColumn {
+					return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = column", opt.Key)
+				}
+				switch strings.ToLower(strings.TrimSpace(opt.Value)) {
+				case "true", "1", "yes", "on":
+					cfg.OmitPrimaryKeyIndex = true
+				case "false", "0", "no", "off":
+					cfg.OmitPrimaryKeyIndex = false
+				default:
+					return fmt.Errorf("treedb/sql: option %q expects boolean true/false, got %q", opt.Key, opt.Value)
+				}
 			case "vector_field":
 				if opt.IsList {
 					return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)

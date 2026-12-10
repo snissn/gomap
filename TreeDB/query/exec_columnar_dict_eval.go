@@ -1844,7 +1844,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 		return nil
 	}
 
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -2154,6 +2154,7 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
+	recordColumnarScanStats(stats, scanStats)
 	stats.GroupsCreated = 1
 	stats.MemoryBytesUsed = distinctMem.Load()
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)

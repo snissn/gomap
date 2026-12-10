@@ -466,6 +466,76 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				}
 				continue
 			}
+			if cs := c.meta.Options.ColumnStore; cs != nil && cs.Enabled && len(cs.Columns) > 0 &&
+				(c.meta.Options.Engine == collections.EngineColumn || cs.OmitPrimaryKeyIndex) {
+				type starCol struct {
+					label string
+					path  string
+				}
+				pathByName := make(map[string]string, len(cs.Columns))
+				for _, col := range cs.Columns {
+					p := col.Path
+					if p == "" {
+						p = col.Name
+					}
+					if col.Name != "" {
+						pathByName[col.Name] = p
+					}
+					if col.Path != "" {
+						if _, exists := pathByName[col.Path]; !exists {
+							pathByName[col.Path] = col.Path
+						}
+					}
+				}
+				var expanded []starCol
+				if c.meta.Options.DeclaredColumns != nil && len(*c.meta.Options.DeclaredColumns) > 0 {
+					expanded = make([]starCol, 0, len(*c.meta.Options.DeclaredColumns))
+					for _, colName := range *c.meta.Options.DeclaredColumns {
+						p := pathByName[colName]
+						if p == "" {
+							p = colName
+						}
+						expanded = append(expanded, starCol{label: colName, path: p})
+					}
+				} else {
+					expanded = make([]starCol, 0, len(cs.Columns))
+					for _, col := range cs.Columns {
+						colName := col.Name
+						if colName == "" {
+							colName = col.Path
+						}
+						p := col.Path
+						if p == "" {
+							p = colName
+						}
+						expanded = append(expanded, starCol{label: colName, path: p})
+					}
+				}
+				for _, sc := range expanded {
+					ident := &IdentExpr{Parts: []string{sc.path}}
+					qe, err := c.lowerExprWithGroup(ident, c.hasAgg, groupKeyNames)
+					if err != nil {
+						return plan, err
+					}
+					outIdx := len(c.outColumns)
+					srcIdx := len(postProject)
+					postProject = append(postProject, query.NamedExpr{
+						Name: sc.label,
+						Expr: qe,
+					})
+					c.outColumns = append(c.outColumns, sc.label)
+					c.outColExprs = append(c.outColExprs, qe)
+					c.outColIsVecDist = append(c.outColIsVecDist, false)
+					if outIdx != srcIdx {
+						c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+							OutColIdx:    outIdx,
+							SourceColIdx: srcIdx,
+							Field:        "",
+						})
+					}
+				}
+				continue
+			}
 			outIDIdx := len(c.outColumns)
 			srcIDIdx := len(postProject)
 			postProject = append(postProject,

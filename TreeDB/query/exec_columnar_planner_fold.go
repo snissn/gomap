@@ -699,7 +699,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	}
 	emptyMeta := RowMeta{}
 
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -914,6 +914,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
+	recordColumnarScanStats(stats, scanStats)
 
 	// If a single worker already collected >= target distinct groups, use it
 	// directly without merging sibling partial tables.

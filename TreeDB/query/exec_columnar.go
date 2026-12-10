@@ -45,88 +45,6 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 	return cp.execColumnarRows(ctx, workers, maxMem, maxScan, stats)
 }
 
-func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan int64, stats *ExecutionStats) ([]Row, bool, error) {
-	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 {
-		return nil, false, nil
-	}
-	specs := make([]collections.ColumnMetadataAggSpec, len(cp.groupAggs))
-	for i, a := range cp.groupAggs {
-		switch a.op {
-		case AggCountStar:
-			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggCountStar}
-		case AggCount:
-			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
-				return nil, false, nil
-			}
-			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggCount, Column: cp.columnarFields[a.fastSlot]}
-		case AggSum:
-			if a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
-				return nil, false, nil
-			}
-			colName := cp.columnarFields[a.fastSlot]
-			switch a.fastKind {
-			case aggFastField:
-				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSum, Column: colName}
-			case aggFastFieldAddInt:
-				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSumAddConst, Column: colName, Const: a.fastConst}
-			case aggFastFieldSubInt:
-				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSumSubConst, Column: colName, Const: a.fastConst}
-			case aggFastFieldMulInt:
-				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSumMulConst, Column: colName, Const: a.fastConst}
-			default:
-				return nil, false, nil
-			}
-		case AggAvg:
-			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
-				return nil, false, nil
-			}
-			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggAvg, Column: cp.columnarFields[a.fastSlot]}
-		case AggMin:
-			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
-				return nil, false, nil
-			}
-			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggMin, Column: cp.columnarFields[a.fastSlot]}
-		case AggMax:
-			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
-				return nil, false, nil
-			}
-			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggMax, Column: cp.columnarFields[a.fastSlot]}
-		default:
-			return nil, false, nil
-		}
-	}
-
-	res, err := cp.col.QueryColumnMetadataAggregates(ctx, specs)
-	if err != nil {
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	if maxScan > 0 && res.RowsExamined > maxScan {
-		return nil, false, ErrScanLimitExceeded
-	}
-	stats.RowsExamined = res.RowsExamined
-	stats.PrimaryDocsRead = 0
-	stats.FullDocsMaterialized = 0
-	stats.GroupsCreated = 1
-	tup := make([]Value, len(res.Values))
-	for i, v := range res.Values {
-		if !v.HasValue {
-			tup[i] = NullValue()
-		} else if v.IsFloat {
-			if cp.opts.ExactIntSumString && i < len(cp.groupAggs) && cp.groupAggs[i].op == AggSum {
-				return nil, false, nil
-			}
-			tup[i] = Float64Value(v.Float64)
-		} else {
-			tup[i] = Int64Value(v.Int64)
-		}
-	}
-	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
-	return rows, true, err
-}
-
 func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZonePredicate {
 	if cp.plan.Filter == nil || cp.opts.NullSemantics != NullSemanticsSQL {
 		return nil
@@ -416,7 +334,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
 	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
 	emptyMeta := RowMeta{}
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -540,6 +458,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	stats.RowsExamined = scanCount.Load()
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
+	recordColumnarScanStats(stats, scanStats)
 
 	var nonEmpty []*arenaGroupTable
 	var nonEmptyIdx []int
@@ -687,7 +606,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	emptyMeta := RowMeta{}
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	includeDocIDs := !cp.opts.OmitRowID || (len(cp.orderBy) > 0 && !cp.opts.SkipOrderByDocIDTieBreak)
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		IncludeDocIDs:  includeDocIDs,
 		ZonePredicates: zonePreds,
@@ -908,6 +827,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
 	stats.MemoryBytesUsed = totalMem.Load()
+	recordColumnarScanStats(stats, scanStats)
 
 	var totalStaged int
 	for _, lr := range workerRows {
@@ -1140,6 +1060,7 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 	}
 
 	stats.RowsExamined += scanStats.VisibleRows
+	recordColumnarScanStats(stats, scanStats)
 	if used := heapMem.Load(); used > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = used
 	}
@@ -1220,7 +1141,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		}
 		return nil
 	}
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers: workers,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if nonInt64.Load() {
@@ -1331,6 +1252,7 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 	stats.FullDocsMaterialized = 0
 	stats.GroupsCreated = 1
 	stats.MemoryBytesUsed = distinctMem.Load()
+	recordColumnarScanStats(stats, scanStats)
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
 	return rows, true, err
 }

@@ -21,23 +21,27 @@ import (
 )
 
 type runConfig struct {
-	DataPatterns  string
-	DBDir         string
-	Engine        string
-	HybridColumns string
-	Profile       string
-	Compression   string
-	Workers       int
-	BatchSize     int
-	TargetBatchMB int
-	MaxMemoryGB   int
-	SkipLoad      bool
-	Queries       string
-	Tries         int
-	Explain       bool
-	Progress      bool
-	QueryTimeout  time.Duration
-	OutPath       string
+	DataPatterns      string
+	DBDir             string
+	Engine            string
+	HybridColumns     string
+	OmitPKIndex       bool
+	Compact           bool
+	CompactTargetRows int
+	Profile           string
+	Compression       string
+	Workers           int
+	BatchSize         int
+	TargetBatchMB     int
+	MaxMemoryGB       int
+	SkipLoad          bool
+	Queries           string
+	Tries             int
+	Explain           bool
+	ExplainAnalyze    bool
+	Progress          bool
+	QueryTimeout      time.Duration
+	OutPath           string
 }
 
 type queryResult struct {
@@ -55,25 +59,31 @@ type queryResult struct {
 }
 
 type benchReport struct {
-	GeneratedAt            string        `json:"generated_at"`
-	DBDir                  string        `json:"db_dir"`
-	Engine                 string        `json:"engine,omitempty"`
-	HybridColumns          []string      `json:"hybrid_columns,omitempty"`
-	Profile                string        `json:"profile"`
-	Compression            string        `json:"compression"`
-	EffectiveWorkers       int           `json:"effective_workers,omitempty"`
-	EffectiveBatchSize     int           `json:"effective_batch_size,omitempty"`
-	EffectiveTargetBatchMB int           `json:"effective_target_batch_mb,omitempty"`
-	RowsInserted           int64         `json:"rows_inserted,omitempty"`
-	RowsSkipped            int64         `json:"rows_skipped,omitempty"`
-	FilesProcessed         int           `json:"files_processed,omitempty"`
-	LoadSeconds            float64       `json:"load_seconds,omitempty"`
-	CheckpointSeconds      float64       `json:"checkpoint_seconds,omitempty"`
-	DiskTotalBytes         int64         `json:"disk_total_bytes"`
-	DiskWALExclBytes       int64         `json:"disk_wal_excl_bytes"`
-	QueriesPassed          int           `json:"queries_passed"`
-	QueriesFailed          int           `json:"queries_failed"`
-	Queries                []queryResult `json:"queries"`
+	GeneratedAt                   string        `json:"generated_at"`
+	DBDir                         string        `json:"db_dir"`
+	Engine                        string        `json:"engine,omitempty"`
+	OmitPrimaryKeyIndex           bool          `json:"omit_primary_key_index,omitempty"`
+	HybridColumns                 []string      `json:"hybrid_columns,omitempty"`
+	Profile                       string        `json:"profile"`
+	Compression                   string        `json:"compression"`
+	EffectiveWorkers              int           `json:"effective_workers,omitempty"`
+	EffectiveBatchSize            int           `json:"effective_batch_size,omitempty"`
+	EffectiveTargetBatchMB        int           `json:"effective_target_batch_mb,omitempty"`
+	RowsInserted                  int64         `json:"rows_inserted,omitempty"`
+	RowsSkipped                   int64         `json:"rows_skipped,omitempty"`
+	FilesProcessed                int           `json:"files_processed,omitempty"`
+	LoadSeconds                   float64       `json:"load_seconds,omitempty"`
+	CheckpointSeconds             float64       `json:"checkpoint_seconds,omitempty"`
+	Compacted                     bool          `json:"compacted,omitempty"`
+	CompactionSeconds             float64       `json:"compaction_seconds,omitempty"`
+	PartsBeforeCompact            int           `json:"parts_before_compact,omitempty"`
+	PartsAfterCompact             int           `json:"parts_after_compact,omitempty"`
+	DiskBeforeCompactWALExclBytes int64         `json:"disk_before_compact_wal_excl_bytes,omitempty"`
+	DiskTotalBytes                int64         `json:"disk_total_bytes"`
+	DiskWALExclBytes              int64         `json:"disk_wal_excl_bytes"`
+	QueriesPassed                 int           `json:"queries_passed"`
+	QueriesFailed                 int           `json:"queries_failed"`
+	Queries                       []queryResult `json:"queries"`
 }
 
 func main() {
@@ -82,6 +92,9 @@ func main() {
 	flag.StringVar(&cfg.DBDir, "db-dir", "/tmp/clickbench_treedb", "TreeDB database directory")
 	flag.StringVar(&cfg.Engine, "engine", "row", "Table engine: row, column, column_shredded, or hybrid")
 	flag.StringVar(&cfg.HybridColumns, "hybrid-columns", "auto", "Projected sidecar columns for -engine hybrid: 'auto' (all ClickBench query-referenced columns), 'all', or comma-separated column names")
+	flag.BoolVar(&cfg.OmitPKIndex, "omit-pk-index", false, "Set omit_primary_key_index=true on -engine column / column_shredded (append-only analytical mode)")
+	flag.BoolVar(&cfg.Compact, "compact", false, "Run global sort-merged L0->L1 column compaction and GC after load (or with -skip-load)")
+	flag.IntVar(&cfg.CompactTargetRows, "compact-target-rows", 0, "Target rows per globally-sorted L1 part during -compact (0 = auto target ~96 parts)")
 	flag.StringVar(&cfg.Profile, "profile", "fast", "TreeDB profile: fast or durable")
 	flag.StringVar(&cfg.Compression, "compression", "minlz", "Value-log compression: minlz, zstd, or auto")
 	flag.IntVar(&cfg.Workers, "workers", runtime.GOMAXPROCS(0), "Parallel IngestFiles workers")
@@ -92,6 +105,7 @@ func main() {
 	flag.StringVar(&cfg.Queries, "queries", "all", "Comma-separated query indices (0-42) or 'all'")
 	flag.IntVar(&cfg.Tries, "tries", 3, "Number of timed executions per query")
 	flag.BoolVar(&cfg.Explain, "explain", false, "Capture EXPLAIN output for each query")
+	flag.BoolVar(&cfg.ExplainAnalyze, "explain-analyze", false, "Capture EXPLAIN ANALYZE output (with actual parts_total/parts_pruned/rows_scanned) after timed tries")
 	flag.BoolVar(&cfg.Progress, "progress", false, "Print live open and per-query progress to stdout")
 	flag.DurationVar(&cfg.QueryTimeout, "query-timeout", 0, "Optional per-query execution timeout (e.g. 30s)")
 	flag.StringVar(&cfg.OutPath, "out", "", "Optional path to write JSON benchmark report")
@@ -113,12 +127,19 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	fmt.Printf("CLICKBENCH_SUMMARY: passed=%d/%d failed=%d load=%.2fs disk_wal_excl=%.2f GiB\n",
-		report.QueriesPassed, len(report.Queries), report.QueriesFailed,
-		report.LoadSeconds, float64(report.DiskWALExclBytes)/(1024*1024*1024))
+	if report.Compacted {
+		fmt.Printf("CLICKBENCH_SUMMARY: passed=%d/%d failed=%d load=%.2fs compact=%.2fs parts=%d->%d disk_wal_excl=%.2f GiB\n",
+			report.QueriesPassed, len(report.Queries), report.QueriesFailed,
+			report.LoadSeconds, report.CompactionSeconds, report.PartsBeforeCompact, report.PartsAfterCompact,
+			float64(report.DiskWALExclBytes)/(1024*1024*1024))
+	} else {
+		fmt.Printf("CLICKBENCH_SUMMARY: passed=%d/%d failed=%d load=%.2fs disk_wal_excl=%.2f GiB\n",
+			report.QueriesPassed, len(report.Queries), report.QueriesFailed,
+			report.LoadSeconds, float64(report.DiskWALExclBytes)/(1024*1024*1024))
+	}
 }
 
-func openClickBenchBackend(cfg runConfig) (*treedb.DB, *collections.CollectionManager, *stdsql.DB, func() error, error) {
+func openClickBenchBackend(cfg runConfig) (func() error, *collections.CollectionManager, *stdsql.DB, func() error, error) {
 	prof := treedb.ProfileFast
 	if strings.EqualFold(strings.TrimSpace(cfg.Profile), "durable") {
 		prof = treedb.ProfileDurable
@@ -161,7 +182,10 @@ func openClickBenchBackend(cfg runConfig) (*treedb.DB, *collections.CollectionMa
 		}
 		return firstErr
 	}
-	return nil, mgr, sqlDB, cleanup, nil
+	checkpointFn := func() error {
+		return backend.Checkpoint()
+	}
+	return checkpointFn, mgr, sqlDB, cleanup, nil
 }
 
 // effectiveIngestConfig bounds Workers, BatchSize, and TargetBatchMB for wide
@@ -252,7 +276,7 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		return rep, fmt.Errorf("mkdir db-dir: %w", err)
 	}
 	tOpen := time.Now()
-	_, mgr, sqlDB, cleanup, err := openClickBenchBackend(cfg)
+	checkpointFn, mgr, sqlDB, cleanup, err := openClickBenchBackend(cfg)
 	if err != nil {
 		return rep, err
 	}
@@ -261,14 +285,16 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 	}
 	defer func() { _ = cleanup() }()
 
+	var col *collections.Collection
 	if !cfg.SkipLoad {
 		if strings.TrimSpace(cfg.DataPatterns) == "" {
 			return rep, fmt.Errorf("-data is required unless -skip-load is set")
 		}
-		ddl, ddlErr := clickbenchCreateTableDDL(cfg.Engine, cfg.HybridColumns)
+		ddl, ddlErr := clickbenchCreateTableDDLWithOptions(cfg.Engine, cfg.HybridColumns, cfg.OmitPKIndex)
 		if ddlErr != nil {
 			return rep, ddlErr
 		}
+		rep.OmitPrimaryKeyIndex = cfg.OmitPKIndex
 		projectedColCount := len(clickbenchColumnNames)
 		if eng == "hybrid" {
 			hybridCols, colErr := resolveHybridColumns(cfg.HybridColumns)
@@ -286,7 +312,7 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		if _, err := sqlDB.ExecContext(ctx, ddl); err != nil {
 			return rep, fmt.Errorf("create hits table: %w", err)
 		}
-		col, err := mgr.OpenCollection("hits")
+		col, err = mgr.OpenCollection("hits")
 		if err != nil {
 			return rep, fmt.Errorf("open hits collection: %w", err)
 		}
@@ -319,8 +345,13 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		rep.FilesProcessed = res.FilesProcessed
 		rep.LoadSeconds = time.Since(t0).Seconds()
 
+		tCp := time.Now()
+		if err := checkpointFn(); err != nil {
+			return rep, fmt.Errorf("checkpoint after ingest: %w", err)
+		}
+		rep.CheckpointSeconds = time.Since(tCp).Seconds()
 	} else {
-		col, err := mgr.OpenCollection("hits")
+		col, err = mgr.OpenCollection("hits")
 		if err != nil {
 			return rep, fmt.Errorf("open hits collection: %w", err)
 		}
@@ -328,8 +359,11 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		if summary.Engine != "" {
 			rep.Engine = string(summary.Engine)
 		}
+		meta := col.Meta()
+		if meta.Options.ColumnStore != nil {
+			rep.OmitPrimaryKeyIndex = meta.Options.ColumnStore.OmitPrimaryKeyIndex
+		}
 		if summary.Engine == collections.EngineHybrid {
-			meta := col.Meta()
 			var cols []collections.ColumnStoreColumn
 			if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
 				cols = meta.Options.ColumnSidecars.Columns
@@ -344,6 +378,60 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 					}
 				}
 				rep.HybridColumns = names
+			}
+		}
+	}
+
+	if cfg.Compact {
+		meta := col.Meta()
+		if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+			return rep, fmt.Errorf("-compact requires a column-enabled engine (column, column_shredded, or hybrid), got %q", rep.Engine)
+		}
+		_, preWALExcl, err := dirSizeBytes(cfg.DBDir)
+		if err != nil {
+			return rep, fmt.Errorf("measure pre-compaction db size: %w", err)
+		}
+		rep.DiskBeforeCompactWALExclBytes = preWALExcl
+		targetRows := cfg.CompactTargetRows
+		if targetRows <= 0 {
+			totalRows := rep.RowsInserted
+			if totalRows <= 0 {
+				var cnt int64
+				if err := sqlDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM hits").Scan(&cnt); err == nil && cnt > 0 {
+					totalRows = cnt
+				}
+			}
+			targetRows = autoCompactTargetRows(totalRows)
+		}
+		tCompact := time.Now()
+		cStats, err := col.ColumnStoreCompact(ctx, collections.ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+			GlobalSortMerge:      true,
+			TargetMergedPartRows: targetRows,
+		})
+		if err != nil {
+			return rep, fmt.Errorf("global sort-merged compaction: %w", err)
+		}
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			return rep, fmt.Errorf("advance durable fallback after compaction: %w", err)
+		}
+		if _, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{}); err != nil {
+			return rep, fmt.Errorf("column asset GC after compaction: %w", err)
+		}
+		rep.Compacted = cStats.Compacted
+		rep.CompactionSeconds = time.Since(tCompact).Seconds()
+		rep.PartsBeforeCompact = cStats.PartsBefore
+		rep.PartsAfterCompact = cStats.PartsAfter
+		if cfg.Progress {
+			_, postWALExcl, _ := dirSizeBytes(cfg.DBDir)
+			if cStats.Compacted && cStats.PartsBefore == 0 && cStats.PartsAfter == 0 {
+				fmt.Printf("COMPACT_DONE: compacted=%v mode=window_fallback elapsed=%.2fs target_rows=%d disk_wal_excl=%.2f->%.2f GiB\n",
+					cStats.Compacted, rep.CompactionSeconds, targetRows,
+					float64(preWALExcl)/(1024*1024*1024), float64(postWALExcl)/(1024*1024*1024))
+			} else {
+				fmt.Printf("COMPACT_DONE: compacted=%v elapsed=%.2fs parts=%d->%d target_rows=%d disk_wal_excl=%.2f->%.2f GiB\n",
+					cStats.Compacted, rep.CompactionSeconds, cStats.PartsBefore, cStats.PartsAfter, targetRows,
+					float64(preWALExcl)/(1024*1024*1024), float64(postWALExcl)/(1024*1024*1024))
 			}
 		}
 	}
@@ -371,8 +459,8 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			Name:  fmt.Sprintf("Q%d", idx),
 			SQL:   qSQL,
 		}
-		if cfg.Explain {
-			expLines, expErr := runExplain(ctx, sqlDB, qSQL)
+		if cfg.Explain && !cfg.ExplainAnalyze {
+			expLines, expErr := runExplain(ctx, sqlDB, qSQL, false)
 			if expErr != nil {
 				qr.Status = "error"
 				qr.Error = fmt.Sprintf("explain: %v", expErr)
@@ -417,7 +505,27 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			sort.Float64s(sorted)
 			qr.BestSec = sorted[0]
 			qr.MedianSec = sorted[len(sorted)/2]
-			rep.QueriesPassed++
+			if cfg.ExplainAnalyze {
+				expCtx := ctx
+				var expCancel context.CancelFunc
+				if cfg.QueryTimeout > 0 {
+					expCtx, expCancel = context.WithTimeout(ctx, cfg.QueryTimeout)
+				}
+				expLines, expErr := runExplain(expCtx, sqlDB, qSQL, true)
+				if expCancel != nil {
+					expCancel()
+				}
+				if expErr != nil {
+					qr.Status = "error"
+					qr.Error = fmt.Sprintf("explain analyze: %v", expErr)
+					rep.QueriesFailed++
+				} else {
+					qr.Explain = expLines
+					rep.QueriesPassed++
+				}
+			} else {
+				rep.QueriesPassed++
+			}
 		}
 		rep.Queries = append(rep.Queries, qr)
 		if cfg.Progress {
@@ -435,8 +543,28 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 	return rep, nil
 }
 
-func runExplain(ctx context.Context, db *stdsql.DB, q string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, "EXPLAIN "+q)
+func autoCompactTargetRows(totalRows int64) int {
+	if totalRows >= 1_000_000 {
+		// Target ~96 globally-sorted L1 parts (within the 64-128 sweet spot for
+		// 10M-100M ClickBench runs), clamped to [128k, 1.5M] rows per part.
+		t := int((totalRows + 95) / 96)
+		if t < collections.DefaultTargetMergedPartRows {
+			t = collections.DefaultTargetMergedPartRows
+		}
+		if t > 1_500_000 {
+			t = 1_500_000
+		}
+		return t
+	}
+	return collections.DefaultTargetMergedPartRows
+}
+
+func runExplain(ctx context.Context, db *stdsql.DB, q string, analyze bool) ([]string, error) {
+	prefix := "EXPLAIN "
+	if analyze {
+		prefix = "EXPLAIN ANALYZE "
+	}
+	rows, err := db.QueryContext(ctx, prefix+q)
 	if err != nil {
 		return nil, err
 	}

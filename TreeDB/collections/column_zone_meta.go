@@ -2,10 +2,10 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
-	"math/bits"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,8 +38,10 @@ type ColumnMetadataAggSpec struct {
 type ColumnMetadataAggValue struct {
 	HasValue bool
 	IsFloat  bool
+	IsString bool
 	Int64    int64
 	Float64  float64
+	String   string
 }
 
 // ColumnMetadataAggResult holds the metadata-direct aggregate outputs and counters.
@@ -124,27 +126,6 @@ func (b *ColumnTopKBound) Current() (int64, bool) {
 	return b.bound.Load(), true
 }
 
-func addSignedInt128(lo uint64, hi int64, v int64) (uint64, int64) {
-	vLo := uint64(v)
-	var vHi int64
-	if v < 0 {
-		vHi = -1
-	}
-	sumLo, carry := bits.Add64(lo, vLo, 0)
-	return sumLo, hi + vHi + int64(carry)
-}
-
-func signedInt128ToInt64Exact(lo uint64, hi int64) (int64, bool) {
-	v := int64(lo)
-	if v >= 0 && hi == 0 {
-		return v, true
-	}
-	if v < 0 && hi == -1 {
-		return v, true
-	}
-	return 0, false
-}
-
 func signedInt128ToBigInt(lo uint64, hi int64) *big.Int {
 	b := big.NewInt(hi)
 	b.Lsh(b, 64)
@@ -159,11 +140,6 @@ func bigIntToMetadataAggValue(total *big.Int) ColumnMetadataAggValue {
 	}
 	f, _ := new(big.Float).SetInt(total).Float64()
 	return ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: f}
-}
-
-func signedInt128ToFloat64(lo uint64, hi int64) float64 {
-	f, _ := new(big.Float).SetInt(signedInt128ToBigInt(lo, hi)).Float64()
-	return f
 }
 
 func addInt64Overflows(a, b int64) bool {
@@ -185,11 +161,67 @@ func mulInt64Overflows(a, b int64) bool {
 	return prod/b != a
 }
 
+func bigIntAddSignedInt128(acc *big.Int, lo uint64, hi int64) {
+	if acc == nil {
+		return
+	}
+	acc.Add(acc, signedInt128ToBigInt(lo, hi))
+}
+
+func columnMetadataAggSupportsIntStats(vt ColumnStoreValueType) bool {
+	switch vt {
+	case ColumnStoreValueInt64,
+		ColumnStoreValueInt32,
+		ColumnStoreValueInt16,
+		ColumnStoreValueInt8,
+		ColumnStoreValueUint32,
+		ColumnStoreValueUint16,
+		ColumnStoreValueUint8:
+		return true
+	default:
+		return false
+	}
+}
+
+// ColumnStoreActivePartCount returns the number of active non-delete physical
+// parts in the collection's current column manifest without decoding any .tca
+// asset payloads. Returns (0, nil) when column storage is not enabled or empty,
+// and propagates snapshot errors fail-closed.
+func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) (int, error) {
+	if c == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	view, closeView, err := c.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
+	if closeView != nil {
+		defer closeView()
+	}
+	if err != nil {
+		if errors.Is(err, errColumnPhysicalNoActiveManifest) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if !view.ColumnStoreEnabled {
+		return 0, nil
+	}
+	count := 0
+	for _, ref := range view.AssetRefs {
+		if ref.Reason != ColumnPublishOperationDelete {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // QueryColumnMetadataAggregates answers unfiltered global aggregates directly
-// from typedcolumn part ColumnStats metadata with zero column payload decoding
-// (GranulesDecoded == 0, PrimaryDocsRead == 0). Returns ErrColumnQueryPlanUnsupported
-// fail-closed whenever the collection has mutations, lacks typedcolumn parts,
-// or any part lacks valid stats for a requested column.
+// from typedcolumn part ColumnStats and string dictionary metadata with zero
+// column payload decoding (GranulesDecoded == 0, PrimaryDocsRead == 0). Returns
+// ErrColumnQueryPlanUnsupported fail-closed whenever the collection has
+// mutations, lacks typedcolumn parts, or any part lacks valid stats for a
+// requested column.
 func (c *Collection) QueryColumnMetadataAggregates(
 	ctx context.Context,
 	specs []ColumnMetadataAggSpec,
@@ -275,19 +307,39 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		}
 	}
 	resolvedCols := make([]string, len(specs))
+	resolvedIsString := make([]bool, len(specs))
+	resolvedNullable := make([]bool, len(specs))
+	needIntStats := false
+	var stringCols []string
+	stringColsSeen := make(map[string]struct{})
 	for i, sp := range specs {
 		if sp.Op == ColumnMetadataAggCountStar {
 			continue
 		}
 		f, ok := fieldByName[sp.Column]
-		if !ok || f.ValueType != ColumnStoreValueInt64 {
-			return ColumnMetadataAggResult{}, fmt.Errorf("%w: column %q unsupported for int64 metadata aggregate", ErrColumnQueryPlanUnsupported, sp.Column)
+		if !ok {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: column %q not declared in typed storage", ErrColumnQueryPlanUnsupported, sp.Column)
 		}
 		name := f.Name
 		if name == "" {
 			name = f.Path
 		}
 		resolvedCols[i] = name
+		resolvedNullable[i] = f.Nullable
+		if columnMetadataAggSupportsIntStats(f.ValueType) {
+			needIntStats = true
+			continue
+		}
+		if f.ValueType == ColumnStoreValueString && f.Dictionary &&
+			(sp.Op == ColumnMetadataAggMin || sp.Op == ColumnMetadataAggMax) {
+			resolvedIsString[i] = true
+			if _, seen := stringColsSeen[name]; !seen {
+				stringColsSeen[name] = struct{}{}
+				stringCols = append(stringCols, name)
+			}
+			continue
+		}
+		return ColumnMetadataAggResult{}, fmt.Errorf("%w: column %q (type=%s) unsupported for metadata aggregate op %d", ErrColumnQueryPlanUnsupported, sp.Column, f.ValueType, sp.Op)
 	}
 
 	refsByGeneration, err := typedColumnPhysicalQueryRefsByGeneration(view)
@@ -307,14 +359,21 @@ func (c *Collection) QueryColumnMetadataAggregates(
 
 	type aggAcc struct {
 		count  int64
-		sumLo  uint64
-		sumHi  int64
+		sumBig *big.Int
 		hasMin bool
 		minVal int64
+		minStr string
 		hasMax bool
 		maxVal int64
+		maxStr string
 	}
 	accs := make([]aggAcc, len(specs))
+	for i, sp := range specs {
+		switch sp.Op {
+		case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
+			accs[i].sumBig = new(big.Int)
+		}
+	}
 
 	var totalRows int64
 	var partsScanned int64
@@ -336,10 +395,12 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		}
 		rawScratch = raw
 
-		partStats, rowCount, hasStats, err := typedColumnAdapterParseStatsOnly(raw)
+		metaSummary, err := typedColumnAdapterParseMetadataSummary(raw, needIntStats, stringCols)
 		if err != nil {
 			return ColumnMetadataAggResult{}, err
 		}
+		rowCount := metaSummary.Rows
+
 		totalRows += int64(rowCount)
 		partsScanned++
 
@@ -348,10 +409,38 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				accs[i].count += int64(rowCount)
 				continue
 			}
-			if !hasStats {
+			if resolvedIsString[i] {
+				if rowCount == 0 {
+					continue
+				}
+				vals := metaSummary.StringDicts[resolvedCols[i]]
+				if len(vals) == 0 {
+					if !resolvedNullable[i] {
+						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing string dictionary values for non-null column %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					}
+					continue
+				}
+				if sp.Op == ColumnMetadataAggMin {
+					for _, s := range vals {
+						if !accs[i].hasMin || s < accs[i].minStr {
+							accs[i].minStr = s
+							accs[i].hasMin = true
+						}
+					}
+				} else {
+					for _, s := range vals {
+						if !accs[i].hasMax || s > accs[i].maxStr {
+							accs[i].maxStr = s
+							accs[i].hasMax = true
+						}
+					}
+				}
+				continue
+			}
+			if !metaSummary.HasIntStats {
 				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing column stats section", ErrColumnQueryPlanUnsupported)
 			}
-			st, ok := partStats.Int64Column(resolvedCols[i])
+			st, ok := metaSummary.IntStats[resolvedCols[i]]
 			if !ok {
 				return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing int64 column stats for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 			}
@@ -359,7 +448,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			case ColumnMetadataAggCount:
 				accs[i].count += int64(st.ValueCount)
 			case ColumnMetadataAggSum, ColumnMetadataAggSumAddConst, ColumnMetadataAggSumSubConst, ColumnMetadataAggSumMulConst, ColumnMetadataAggAvg:
-				if !st.SumValid {
+				if !st.SumValid && !st.HasSum128 {
 					return ColumnMetadataAggResult{}, fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 				}
 				if st.ValueCount > 0 && (sp.Op == ColumnMetadataAggSumAddConst || sp.Op == ColumnMetadataAggSumSubConst || sp.Op == ColumnMetadataAggSumMulConst) {
@@ -380,7 +469,11 @@ func (c *Collection) QueryColumnMetadataAggregates(
 					}
 				}
 				accs[i].count += int64(st.ValueCount)
-				accs[i].sumLo, accs[i].sumHi = addSignedInt128(accs[i].sumLo, accs[i].sumHi, st.Sum)
+				if st.SumValid {
+					accs[i].sumBig.Add(accs[i].sumBig, big.NewInt(st.Sum))
+				} else {
+					bigIntAddSignedInt128(accs[i].sumBig, st.Sum128Lo, st.Sum128Hi)
+				}
 			case ColumnMetadataAggMin:
 				if st.ValueCount > 0 {
 					if !st.HasMinMax {
@@ -415,17 +508,13 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			if a.count == 0 {
 				continue
 			}
-			if exact, ok := signedInt128ToInt64Exact(a.sumLo, a.sumHi); ok {
-				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: exact}
-			} else {
-				out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: signedInt128ToFloat64(a.sumLo, a.sumHi)}
-			}
+			out[i] = bigIntToMetadataAggValue(a.sumBig)
 		case ColumnMetadataAggSumAddConst:
 			if a.count == 0 {
 				continue
 			}
 			// SUM(col + c) = SUM(col) + count*c using exact wide integer arithmetic.
-			total := signedInt128ToBigInt(a.sumLo, a.sumHi)
+			total := new(big.Int).Set(a.sumBig)
 			delta := new(big.Int).Mul(big.NewInt(a.count), big.NewInt(sp.Const))
 			total.Add(total, delta)
 			out[i] = bigIntToMetadataAggValue(total)
@@ -433,7 +522,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			if a.count == 0 {
 				continue
 			}
-			total := signedInt128ToBigInt(a.sumLo, a.sumHi)
+			total := new(big.Int).Set(a.sumBig)
 			delta := new(big.Int).Mul(big.NewInt(a.count), big.NewInt(sp.Const))
 			total.Sub(total, delta)
 			out[i] = bigIntToMetadataAggValue(total)
@@ -441,21 +530,30 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			if a.count == 0 {
 				continue
 			}
-			total := signedInt128ToBigInt(a.sumLo, a.sumHi)
+			total := new(big.Int).Set(a.sumBig)
 			total.Mul(total, big.NewInt(sp.Const))
 			out[i] = bigIntToMetadataAggValue(total)
 		case ColumnMetadataAggAvg:
 			if a.count == 0 {
 				continue
 			}
-			out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: signedInt128ToFloat64(a.sumLo, a.sumHi) / float64(a.count)}
+			avg, _ := new(big.Rat).SetFrac(a.sumBig, big.NewInt(a.count)).Float64()
+			out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: avg}
 		case ColumnMetadataAggMin:
 			if a.hasMin {
-				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.minVal}
+				if resolvedIsString[i] {
+					out[i] = ColumnMetadataAggValue{HasValue: true, IsString: true, String: a.minStr}
+				} else {
+					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.minVal}
+				}
 			}
 		case ColumnMetadataAggMax:
 			if a.hasMax {
-				out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.maxVal}
+				if resolvedIsString[i] {
+					out[i] = ColumnMetadataAggValue{HasValue: true, IsString: true, String: a.maxStr}
+				} else {
+					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: a.maxVal}
+				}
 			}
 		}
 	}

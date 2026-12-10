@@ -1429,10 +1429,17 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 				rowCount = n
 			}
 			elapsed := time.Since(start)
-			plan = enrichStandardExplainPlan(plan, sel.ExplainOpts, aggMode, execStats, elapsed, true)
+			plan, err = enrichStandardExplainPlan(ctx, cs.Collection, plan, sel.ExplainOpts, aggMode, execStats, elapsed, true)
+			if err != nil {
+				return nil, err
+			}
 			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, elapsed)
 		} else {
-			plan = enrichStandardExplainPlan(plan, sel.ExplainOpts, aggMode, nil, 0, false)
+			var err error
+			plan, err = enrichStandardExplainPlan(ctx, cs.Collection, plan, sel.ExplainOpts, aggMode, nil, 0, false)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return newExplainRows(cs.Collection, plan), nil
 	}

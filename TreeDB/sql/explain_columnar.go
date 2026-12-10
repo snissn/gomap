@@ -146,13 +146,15 @@ func classifyStandardExplainPath(route query.RouteKind) ColumnarExecutionPath {
 }
 
 func enrichStandardExplainPlan(
+	ctx context.Context,
+	col *collections.Collection,
 	plan query.ExplainPlan,
 	opts *ExplainOptions,
 	aggMode aggregateMetadataMode,
 	stats *query.ExecutionStats,
 	elapsed time.Duration,
 	hasAnalyze bool,
-) query.ExplainPlan {
+) (query.ExplainPlan, error) {
 	route := plan.Route
 	if stats != nil && stats.Route != "" {
 		route = stats.Route
@@ -172,13 +174,21 @@ func enrichStandardExplainPlan(
 		WallDuration:          elapsed,
 	}
 	if stats != nil {
+		t.PartsTotal = int(stats.PartsTotal)
+		t.PartsPruned = int(stats.PartsPruned)
 		t.RowsScanned = stats.RowsExamined
+	} else if col != nil && (route == query.RouteColumnarScan || route == query.RouteColumnSidecar) {
+		partCount, err := col.ColumnStoreActivePartCount(ctx)
+		if err != nil {
+			return query.ExplainPlan{}, err
+		}
+		t.PartsTotal = partCount
 	}
 	notes := make([]string, len(plan.Notes), len(plan.Notes)+1)
 	copy(notes, plan.Notes)
 	notes = append(notes, FormatColumnarExplainNote(t, explainShowTiming(opts)))
 	plan.Notes = notes
-	return plan
+	return plan, nil
 }
 
 // tryExecColumnarExplain handles EXPLAIN / EXPLAIN ANALYZE for queries that

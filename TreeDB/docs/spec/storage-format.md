@@ -4190,6 +4190,18 @@ transplant and adapter boundaries are documented in `typed-column-transplant.md`
 and `typed-column-adapter.md`; closeout evidence and #1736 COW-maintenance
 handoff facts are recorded in `typed-storage-closeout-1758.md`.
 
+Typed-column part images optionally embed a `column_stats` section (`TCST`,
+section version `1`, envelope version `1`; see `typed-column-stats.md`). For
+integer stats (`int64_count_sum_min_max_v1`), payload version `1` stores
+part-level and per-block counts, checked `int64` sums (`sum_valid`, `sum`), and
+`min`/`max`. Payload version `2` (`Int64StatsPayloadVersionV2 = 2`, written when
+128-bit sums are populated) extends the v1 wire payload by appending part-level
+and per-block signed 128-bit sums (`has_sum128` `u8`, `sum128_lo` `u64` LE,
+`sum128_hi` `i64` LE) after the v1 block array. Decoders accept both payload
+versions `1` and `2`, validate that the 128-bit sum of all blocks equals the
+part-level 128-bit sum when present, and fail closed on unknown versions or
+validation mismatches.
+
 As of issue `#2297`, normalized column-store metadata records production
 typed-column compression policy. The default policy requests `lz4` for
 supported typed-column block families and `zstd` for eligible typed-column image

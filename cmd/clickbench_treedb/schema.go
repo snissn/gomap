@@ -6,13 +6,28 @@ import (
 )
 
 func clickbenchCreateTableDDL(engine, hybridColumns string) (string, error) {
+	return clickbenchCreateTableDDLWithOptions(engine, hybridColumns, false)
+}
+
+func clickbenchCreateTableDDLWithOptions(engine, hybridColumns string, omitPKIndex bool) (string, error) {
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	switch eng {
 	case "", "row":
+		if omitPKIndex {
+			return "", fmt.Errorf("-omit-pk-index requires -engine column or column_shredded (got %q)", engine)
+		}
 		return clickbenchCreateTableSQL, nil
 	case "column", "column_shredded":
-		return strings.Replace(clickbenchCreateTableSQL, ") ORDER BY (CounterID, EventDate, UserID)", ") ENGINE = "+eng+" ORDER BY (CounterID, EventDate, UserID)", 1), nil
+		clause := ") ENGINE = " + eng
+		if omitPKIndex {
+			clause += " WITH (omit_primary_key_index = true)"
+		}
+		clause += " ORDER BY (CounterID, EventDate, UserID)"
+		return strings.Replace(clickbenchCreateTableSQL, ") ORDER BY (CounterID, EventDate, UserID)", clause, 1), nil
 	case "hybrid":
+		if omitPKIndex {
+			return "", fmt.Errorf("-omit-pk-index requires -engine column or column_shredded (got %q)", engine)
+		}
 		cols, err := resolveHybridColumns(hybridColumns)
 		if err != nil {
 			return "", err

@@ -2170,7 +2170,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		return nil
 	}
 
-	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -2679,6 +2679,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
+		recordColumnarScanStats(stats, scanStats)
 		stats.GroupsCreated = 0
 		stats.MemoryBytesUsed = peakMem.Load()
 		return nil, true, nil
@@ -2950,6 +2951,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
+		recordColumnarScanStats(stats, scanStats)
 		stats.GroupsCreated = int64(totalGroups)
 		stats.MemoryBytesUsed = peakMem.Load()
 
@@ -3006,6 +3008,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		stats.RowsExamined = totalScanned
 		stats.PrimaryDocsRead = 0
 		stats.FullDocsMaterialized = 0
+		recordColumnarScanStats(stats, scanStats)
 		stats.GroupsCreated = 0
 		stats.MemoryBytesUsed = peakMem.Load()
 		return nil, true, nil
@@ -3343,6 +3346,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	stats.RowsExamined = totalScanned
 	stats.PrimaryDocsRead = 0
 	stats.FullDocsMaterialized = 0
+	recordColumnarScanStats(stats, scanStats)
 	stats.GroupsCreated = int64(totalGroups)
 	stats.MemoryBytesUsed = peakMem.Load()
 
