@@ -1,0 +1,5 @@
+/target/
+/ffi/go-ffi.*/
+/ffi/*.a
+/ffi/*.h
+/receipt/
