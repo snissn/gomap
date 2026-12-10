@@ -39,6 +39,75 @@ type ingestTask struct {
 	rowGroupIdx int
 }
 
+type ingestParquetOpenRegistry struct {
+	mu     sync.Mutex
+	active map[*ingestParquetFileState]struct{}
+	peak   int
+}
+
+func newIngestParquetOpenRegistry() *ingestParquetOpenRegistry {
+	return &ingestParquetOpenRegistry{
+		active: make(map[*ingestParquetFileState]struct{}),
+	}
+}
+
+func (r *ingestParquetOpenRegistry) add(fs *ingestParquetFileState) {
+	if r == nil || fs == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.active == nil {
+		r.active = make(map[*ingestParquetFileState]struct{})
+	}
+	r.active[fs] = struct{}{}
+	if len(r.active) > r.peak {
+		r.peak = len(r.active)
+	}
+	r.mu.Unlock()
+}
+
+func (r *ingestParquetOpenRegistry) remove(fs *ingestParquetFileState) {
+	if r == nil || fs == nil {
+		return
+	}
+	r.mu.Lock()
+	delete(r.active, fs)
+	r.mu.Unlock()
+}
+
+func (r *ingestParquetOpenRegistry) stats() (active, peak int) {
+	if r == nil {
+		return 0, 0
+	}
+	r.mu.Lock()
+	active = len(r.active)
+	peak = r.peak
+	r.mu.Unlock()
+	return active, peak
+}
+
+func (r *ingestParquetOpenRegistry) closeAll() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	all := make([]*ingestParquetFileState, 0, len(r.active))
+	for fs := range r.active {
+		all = append(all, fs)
+	}
+	clear(r.active)
+	r.mu.Unlock()
+	for _, fs := range all {
+		fs.closeFile()
+	}
+}
+
+// ingestParquetTestRegistryHook is an optional test-only observer invoked at the
+// end of IngestFiles with the active count before final cleanup, the active
+// count after final cleanup, and the peak active count of the Parquet open-file
+// registry.
+var ingestParquetTestRegistryHook func(activeBeforeClose, activeAfterClose, peak int)
+
 type ingestParquetFileState struct {
 	path               string
 	osFile             *os.File
@@ -49,6 +118,7 @@ type ingestParquetFileState struct {
 	remainingRowGroups atomic.Int32
 	skippedRows        int64
 	openSem            chan struct{}
+	registry           *ingestParquetOpenRegistry
 	closeOnce          sync.Once
 }
 
@@ -57,10 +127,17 @@ func (fs *ingestParquetFileState) closeFile() {
 		return
 	}
 	fs.closeOnce.Do(func() {
+		if fs.registry != nil {
+			fs.registry.remove(fs)
+			fs.registry = nil
+		}
 		if fs.osFile != nil {
 			_ = fs.osFile.Close()
 			fs.osFile = nil
 		}
+		fs.pqFile = nil
+		fs.rowGroups = nil
+		fs.plan = nil
 		if fs.openSem != nil {
 			<-fs.openSem
 		}

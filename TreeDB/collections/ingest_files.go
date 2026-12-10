@@ -414,22 +414,30 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	)
 
 	var (
-		taskCh           chan ingestTask
-		workerCount      int
-		feederWG         sync.WaitGroup
-		openedParquetMu  sync.Mutex
-		openedParquetAll []*ingestParquetFileState
+		taskCh            chan ingestTask
+		workerCount       int
+		feederWG          sync.WaitGroup
+		parquetRegistry   *ingestParquetOpenRegistry
+		activeBeforeClose = -1
 	)
+	if hasParquet {
+		parquetRegistry = newIngestParquetOpenRegistry()
+	}
 	closeAllOpenedParquet := func() {
-		openedParquetMu.Lock()
-		all := openedParquetAll
-		openedParquetAll = nil
-		openedParquetMu.Unlock()
-		for _, fs := range all {
-			fs.closeFile()
+		if parquetRegistry != nil {
+			parquetRegistry.closeAll()
 		}
 	}
-	defer closeAllOpenedParquet()
+	defer func() {
+		if parquetRegistry != nil && activeBeforeClose < 0 {
+			activeBeforeClose, _ = parquetRegistry.stats()
+		}
+		closeAllOpenedParquet()
+		if parquetRegistry != nil && ingestParquetTestRegistryHook != nil {
+			activeAfter, peak := parquetRegistry.stats()
+			ingestParquetTestRegistryHook(activeBeforeClose, activeAfter, peak)
+		}
+	}()
 
 	if !hasParquet {
 		workerCount = normOpts.Workers
@@ -481,7 +489,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				bytesRead.Add(fs.fileSize)
 				continue
 			}
-			openedParquetAll = append(openedParquetAll, fs)
+			fs.registry = parquetRegistry
+			parquetRegistry.add(fs)
 			for rgIdx := 0; rgIdx < numRG; rgIdx++ {
 				tasks = append(tasks, ingestTask{
 					parquetFile: fs,
@@ -555,9 +564,8 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					bytesRead.Add(fs.fileSize)
 					continue
 				}
-				openedParquetMu.Lock()
-				openedParquetAll = append(openedParquetAll, fs)
-				openedParquetMu.Unlock()
+				fs.registry = parquetRegistry
+				parquetRegistry.add(fs)
 				for rgIdx := 0; rgIdx < numRG; rgIdx++ {
 					select {
 					case taskCh <- ingestTask{parquetFile: fs, rowGroupIdx: rgIdx}:
@@ -866,6 +874,9 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 
 	workerWG.Wait()
 	feederWG.Wait()
+	if parquetRegistry != nil {
+		activeBeforeClose, _ = parquetRegistry.stats()
+	}
 	closeAllOpenedParquet()
 	close(commitCh)
 	commitWG.Wait()

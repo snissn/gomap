@@ -997,6 +997,104 @@ func TestIngestFiles_ParquetNestedColumnTypesPropagation(t *testing.T) {
 	}
 }
 
+func TestIngestFiles_ParquetOpenRegistryReleasesCompletedFiles(t *testing.T) {
+	dataDir := t.TempDir()
+	const numFiles = ingestParquetMaxOpenFiles + 16 // 80 files (> 64 feeder path)
+	const rowsPerFile = 10
+
+	type tinyRow struct {
+		ID  string `parquet:"_id"`
+		Seq int64  `parquet:"seq"`
+	}
+	for fi := 0; fi < numFiles; fi++ {
+		p := filepath.Join(dataDir, fmt.Sprintf("part_%03d.parquet", fi))
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[tinyRow](f)
+		// 2 row groups per file to verify refcounting releases state on last row group.
+		for g := 0; g < 2; g++ {
+			batch := make([]tinyRow, rowsPerFile/2)
+			for i := range batch {
+				seq := int64(fi*rowsPerFile + g*(rowsPerFile/2) + i)
+				batch[i] = tinyRow{ID: fmt.Sprintf("k-%05d", seq), Seq: seq}
+			}
+			if _, err := w.Write(batch); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+	}
+
+	var gotBefore, gotAfter, gotPeak int
+	prevHook := ingestParquetTestRegistryHook
+	ingestParquetTestRegistryHook = func(activeBeforeClose, activeAfterClose, peak int) {
+		gotBefore = activeBeforeClose
+		gotAfter = activeAfterClose
+		gotPeak = peak
+	}
+	t.Cleanup(func() {
+		ingestParquetTestRegistryHook = prevHook
+	})
+
+	mgr := ingestFilesOpenTestManager(t)
+	col := ingestFilesCreateCollection(t, mgr, "many_pq", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	res, err := col.IngestFiles(context.Background(), []string{filepath.Join(dataDir, "part_*.parquet")}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 4,
+	})
+	if err != nil {
+		t.Fatalf("IngestFiles(80 parquet files): %v", err)
+	}
+	if res.FilesProcessed != numFiles || res.RowsInserted != numFiles*rowsPerFile {
+		t.Fatalf("unexpected result: %+v (want files=%d rows=%d)", res, numFiles, numFiles*rowsPerFile)
+	}
+	if gotBefore != 0 || gotAfter != 0 {
+		t.Fatalf("expected completed Parquet states released before final cleanup: activeBefore=%d activeAfter=%d", gotBefore, gotAfter)
+	}
+	if gotPeak <= 0 || gotPeak > ingestParquetMaxOpenFiles {
+		t.Fatalf("expected peak active Parquet states in [1, %d], got %d", ingestParquetMaxOpenFiles, gotPeak)
+	}
+
+	// Verify early cancellation cleans up all remaining in-flight states in defer.
+	gotBefore, gotAfter, gotPeak = -1, -1, -1
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	colCancel := ingestFilesCreateCollection(t, mgr, "many_pq_cancel", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	if _, err := colCancel.IngestFiles(cancelCtx, []string{filepath.Join(dataDir, "part_*.parquet")}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		Workers: 4,
+	}); err == nil {
+		t.Fatal("expected context.Canceled error")
+	}
+
+	// Mid-ingest cancellation on a live run with a corrupt file under OnError=stop
+	// must also drain/close every remaining open state so activeAfter == 0.
+	corruptPath := filepath.Join(dataDir, "part_010_corrupt.parquet")
+	if err := os.WriteFile(corruptPath, []byte("bad-parquet"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotBefore, gotAfter, gotPeak = -1, -1, -1
+	colErr := ingestFilesCreateCollection(t, mgr, "many_pq_err", CollectionOptions{DocumentFormat: DocumentFormatJSON})
+	if _, err := colErr.IngestFiles(context.Background(), []string{filepath.Join(dataDir, "part_*.parquet")}, IngestFilesOptions{
+		Format:  IngestFilesFormatParquet,
+		OnError: IngestFilesOnErrorStop,
+		Workers: 4,
+	}); err == nil {
+		t.Fatal("expected error on corrupt parquet file")
+	}
+	if gotAfter != 0 {
+		t.Fatalf("expected activeAfter == 0 after mid-ingest error cleanup, got %d", gotAfter)
+	}
+}
+
 type parquetOTelBenchRow struct {
 	Timestamp          int64             `parquet:"timestamp,timestamp(nanosecond)"`
 	TraceID            string            `parquet:"trace_id"`
