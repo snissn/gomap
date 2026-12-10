@@ -379,6 +379,77 @@ func TestAutoCodecRoundTripBufferReuseAndRace(t *testing.T) {
 	}
 }
 
+func TestAutoCodecOverlappingDecodeBuffers(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       []byte
+		profile   AutoCodecProfile
+		wantCodec Compression
+	}{
+		{name: "raw_tiny", raw: []byte("overlapping-raw-payload"), profile: AutoCodecBalanced, wantCodec: CompressionNone},
+		{name: "minlz_ascii_4k", raw: bytes.Repeat([]byte{'A'}, 4096), profile: AutoCodecSpeed, wantCodec: CompressionMinLZ},
+		{name: "minlz_numeric_64k", raw: makeAutoCodecNumericBlock(64 << 10), profile: AutoCodecSpeed, wantCodec: CompressionMinLZ},
+		{name: "zstd_log_64k", raw: makeAutoCodecLogBodyBlock(64 << 10), profile: AutoCodecBalanced, wantCodec: CompressionZSTD},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Give encoded buffer ample capacity so naive dst[:0] reuse would
+			// write directly over payload if overlap were not detected.
+			encBacking := make([]byte, 0, len(tc.raw)+minlz.MaxEncodedLen(len(tc.raw))+zstdDecodeFastSlack)
+			codec, encoded, err := EncodeAutoBlock(encBacking[:0], tc.raw, AutoCodecOptions{Profile: tc.profile})
+			if err != nil {
+				t.Fatalf("EncodeAutoBlock: %v", err)
+			}
+			if codec != tc.wantCodec {
+				t.Fatalf("codec=%s want %s", codec, tc.wantCodec)
+			}
+			origEncoded := append([]byte(nil), encoded...)
+
+			// Overlapping dst == encoded[:0] must succeed without corrupting payload.
+			got, err := DecodeAutoBlock(encoded[:0], codec, len(tc.raw), encoded, DefaultAutoCodecMaxDecodeBytes)
+			if err != nil {
+				t.Fatalf("DecodeAutoBlock(overlapping encoded[:0]): %v", err)
+			}
+			if !bytes.Equal(got, tc.raw) {
+				t.Fatalf("DecodeAutoBlock(overlapping encoded[:0]): mismatch")
+			}
+			if !bytes.Equal(encoded, origEncoded) {
+				t.Fatalf("DecodeAutoBlock(overlapping encoded[:0]) mutated input payload")
+			}
+
+			// Overlapping dst starting before payload (partial prefix overlap) must also succeed.
+			prefixed := make([]byte, 16+len(origEncoded), 16+len(tc.raw)+zstdDecodeFastSlack)
+			copy(prefixed[16:], origEncoded)
+			payloadSub := prefixed[16 : 16+len(origEncoded)]
+			gotPrefix, err := DecodeAutoBlock(prefixed[:0], codec, len(tc.raw), payloadSub, DefaultAutoCodecMaxDecodeBytes)
+			if err != nil {
+				t.Fatalf("DecodeAutoBlock(prefix overlap): %v", err)
+			}
+			if !bytes.Equal(gotPrefix, tc.raw) {
+				t.Fatalf("DecodeAutoBlock(prefix overlap): mismatch")
+			}
+
+			// Separate-buffer decode remains 0 allocs/op.
+			if !queryReadyTestRaceEnabled {
+				sepDst := make([]byte, 0, len(tc.raw)+zstdDecodeFastSlack)
+				if _, err := DecodeAutoBlock(sepDst[:0], codec, len(tc.raw), origEncoded, DefaultAutoCodecMaxDecodeBytes); err != nil {
+					t.Fatalf("warm separate decode: %v", err)
+				}
+				allocs := testing.AllocsPerRun(50, func() {
+					out, err := DecodeAutoBlock(sepDst[:0], codec, len(tc.raw), origEncoded, DefaultAutoCodecMaxDecodeBytes)
+					if err != nil || len(out) != len(tc.raw) {
+						t.Fatalf("separate decode: err=%v len=%d", err, len(out))
+					}
+				})
+				if allocs != 0 {
+					t.Fatalf("separate-buffer decode allocs/op = %.1f, want 0", allocs)
+				}
+			}
+		})
+	}
+}
+
 func TestAutoCodecFailClosedDecodeAndOptionsValidation(t *testing.T) {
 	numeric64k := makeAutoCodecNumericBlock(64 << 10)
 	logBody64k := makeAutoCodecLogBodyBlock(64 << 10)

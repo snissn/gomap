@@ -111,6 +111,16 @@ func TestAutoCodecWireStabilityAndPublicAPI(t *testing.T) {
 			if !bytes.Equal(decoded, tc.raw) {
 				t.Fatalf("round-trip mismatch")
 			}
+			// Overlapping dst == encoded[:0] must also decode cleanly.
+			overlapBuf := make([]byte, len(encoded), len(tc.raw)+64)
+			copy(overlapBuf, encoded)
+			overlapDecoded, err := DecodeAutoBlock(overlapBuf[:0], codec, len(tc.raw), overlapBuf, 0)
+			if err != nil {
+				t.Fatalf("DecodeAutoBlock(overlapping): %v", err)
+			}
+			if !bytes.Equal(overlapDecoded, tc.raw) {
+				t.Fatalf("overlapping round-trip mismatch")
+			}
 		})
 	}
 

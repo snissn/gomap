@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"unsafe"
 
 	"github.com/minio/minlz"
 	"github.com/snissn/compress/zstd"
@@ -245,10 +246,23 @@ func autoCodecMeetsSavings(compressedLen, referenceLen int, minSavingsRatio floa
 	return float64(compressedLen) <= float64(referenceLen)*(1.0-minSavingsRatio)
 }
 
+// slicesOverlap reports whether a's backing array (up to cap(a)) overlaps with
+// b's active bytes [0:len(b)].
+func slicesOverlap(a, b []byte) bool {
+	if cap(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	aEnd := aStart + uintptr(cap(a)) - 1
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	bEnd := bStart + uintptr(len(b)) - 1
+	return aStart <= bEnd && bStart <= aEnd
+}
+
 // EncodeAutoBlock deterministically chooses Raw (CompressionNone),
 // CompressionMinLZ, or CompressionZSTD for raw according to opts. The encoded
-// payload is written into dst (reusing dst's backing array when sufficient);
-// dst must not overlap raw.
+// payload is written into dst (reusing dst's backing array when sufficient and
+// non-overlapping; if dst overlaps raw, a fresh output buffer is allocated).
 func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (Compression, []byte, error) {
 	return encodeAutoBlock(dst, raw, opts, nil)
 }
@@ -257,6 +271,9 @@ func encodeAutoBlock(dst, raw []byte, opts AutoCodecOptions, stats *autoCodecEnc
 	cfg, err := normalizeAutoCodecOptions(opts)
 	if err != nil {
 		return CompressionNone, nil, err
+	}
+	if slicesOverlap(dst, raw) {
+		dst = nil
 	}
 
 	// Fast path: tiny payloads remain Raw without touching any compressor.
@@ -407,11 +424,13 @@ func encodeAutoBlockDensityZSTDProbe(dst, raw []byte, cfg normalizedAutoCodecOpt
 }
 
 // DecodeAutoBlock decodes a block produced by EncodeAutoBlock into dst (reusing
-// dst's backing array when sufficient). It fails closed on unsupported codecs
-// (accepting only CompressionNone, CompressionMinLZ, and CompressionZSTD),
-// negative or oversized rawLen (> maxDecodeBytes), corrupt payloads, and
-// decoded length mismatches. When maxDecodeBytes == 0,
-// DefaultAutoCodecMaxDecodeBytes (64 MiB) is used.
+// dst's backing array when sufficient and non-overlapping; if dst overlaps
+// payload, a fresh output buffer is allocated so in-place aliases cannot
+// corrupt decompression). It fails closed on unsupported codecs (accepting only
+// CompressionNone, CompressionMinLZ, and CompressionZSTD), negative or
+// oversized rawLen (> maxDecodeBytes), corrupt payloads, and decoded length
+// mismatches. When maxDecodeBytes == 0, DefaultAutoCodecMaxDecodeBytes (64 MiB)
+// is used.
 func DecodeAutoBlock(dst []byte, codec Compression, rawLen int, payload []byte, maxDecodeBytes int) ([]byte, error) {
 	if maxDecodeBytes < 0 {
 		return nil, fmt.Errorf("typedcolumn: autocodec invalid max_decode_bytes=%d", maxDecodeBytes)
@@ -424,6 +443,9 @@ func DecodeAutoBlock(dst []byte, codec Compression, rawLen int, payload []byte, 
 	}
 	if rawLen > maxDecodeBytes {
 		return nil, fmt.Errorf("typedcolumn: autocodec raw_len=%d exceeds max_decode_bytes=%d", rawLen, maxDecodeBytes)
+	}
+	if slicesOverlap(dst, payload) {
+		dst = nil
 	}
 
 	switch codec {

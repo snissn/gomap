@@ -131,8 +131,8 @@ func fromInternalAutoBlockCodec(codec typedcolumn.Compression) (AutoBlockCodec, 
 }
 
 // EncodeAutoBlock selects Raw, MinLZ, or ZSTD for raw using opts and writes the
-// encoded payload into dst (reusing dst's backing array when sufficient).
-// dst must not overlap raw.
+// encoded payload into dst (reusing dst's backing array when sufficient and
+// non-overlapping; if dst overlaps raw, a fresh output buffer is allocated).
 func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlockCodec, []byte, error) {
 	profile, err := toInternalAutoCodecProfile(opts.Profile)
 	if err != nil {
@@ -156,9 +156,10 @@ func EncodeAutoBlock(dst, raw []byte, opts AutoCodecOptions) (AutoBlockCodec, []
 }
 
 // DecodeAutoBlock decodes a payload produced by EncodeAutoBlock into dst
-// (reusing dst's backing array when sufficient), failing closed on unsupported
-// codecs, negative or oversized rawLen (> maxDecodeBytes), corrupt payloads,
-// and decoded length mismatches. When maxDecodeBytes == 0,
+// (reusing dst's backing array when sufficient and non-overlapping; if dst
+// overlaps payload, a fresh output buffer is allocated), failing closed on
+// unsupported codecs, negative or oversized rawLen (> maxDecodeBytes), corrupt
+// payloads, and decoded length mismatches. When maxDecodeBytes == 0,
 // DefaultAutoCodecMaxDecodeBytes (64 MiB) is used.
 func DecodeAutoBlock(dst []byte, codec AutoBlockCodec, rawLen int, payload []byte, maxDecodeBytes int) ([]byte, error) {
 	internalCodec, err := toInternalAutoBlockCodec(codec)
