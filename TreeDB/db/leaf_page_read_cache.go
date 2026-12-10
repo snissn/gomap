@@ -1449,6 +1449,135 @@ func (db *DB) disableLeafPageReadCacheForMaintenance() func() {
 	}
 }
 
+func (c *leafPageReadCache) evictFileID(fileID uint32) uint64 {
+	if c == nil || fileID == 0 || len(c.slots) == 0 || len(c.buckets) == 0 {
+		return 0
+	}
+	return c.evictMatching(func(id uint32) bool { return id == fileID })
+}
+
+func (c *leafPageReadCache) evictFileIDs(fileIDs map[uint32]struct{}) uint64 {
+	if c == nil || len(fileIDs) == 0 || len(c.slots) == 0 || len(c.buckets) == 0 {
+		return 0
+	}
+	return c.evictMatching(func(id uint32) bool {
+		_, ok := fileIDs[id]
+		return ok
+	})
+}
+
+func (c *leafPageReadCache) evictMatching(match func(fileID uint32) bool) uint64 {
+	if c == nil || match == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
+		return 0
+	}
+	var evicted uint64
+	for bucketIndex := range c.buckets {
+		bucket := &c.buckets[bucketIndex]
+		start, end := c.bucketRange(bucketIndex)
+		bucketEvicted := false
+		bucket.mu.Lock()
+		for i := start; i < end; i++ {
+			slot := &c.slots[i]
+			if slot.keyFP.Load() == 0 {
+				continue
+			}
+			slot.mu.Lock()
+			if slot.valid && match(slot.key.fileID) {
+				slot.keyFP.Store(0)
+				slot.valid = false
+				slot.key = leafPageReadCacheKey{}
+				slot.recordChecksumVerified = false
+				slot.cowReadPolicy = valuelog.COWReadLimits{}
+				slot.cowShape = valuelog.COWRecordShape{}
+				slot.cowIdentity = rootpublication.StableIdentity{}
+				slot.hasCOWShape = false
+				slot.pageChecksumVerified.Store(false)
+				slot.copiedPageChecksumVerified.Store(false)
+				slot.recent.Store(false)
+				// Keep slot.data backing intact during partial file-ID eviction
+				// so subsequent refills reuse the existing 64-page slab instead
+				// of fragmenting slabs and allocating fresh backing pages. Full
+				// slab release is handled by clearAndReleaseBacking().
+				c.entries.Add(^uint64(0))
+				c.evictions.Add(1)
+				evicted++
+				bucketEvicted = true
+			}
+			slot.mu.Unlock()
+		}
+		if bucketEvicted {
+			bucket.resetReadMissCandidateLocked()
+		}
+		bucket.mu.Unlock()
+	}
+	return evicted
+}
+
+func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
+	if c == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
+		return 0
+	}
+	var evicted uint64
+	for bucketIndex := range c.buckets {
+		bucket := &c.buckets[bucketIndex]
+		start, end := c.bucketRange(bucketIndex)
+		bucket.mu.Lock()
+		for i := start; i < end; i++ {
+			slot := &c.slots[i]
+			slot.mu.Lock()
+			slot.keyFP.Store(0)
+			if slot.valid {
+				slot.valid = false
+				c.entries.Add(^uint64(0))
+				c.evictions.Add(1)
+				evicted++
+			}
+			slot.key = leafPageReadCacheKey{}
+			slot.recordChecksumVerified = false
+			slot.cowReadPolicy = valuelog.COWReadLimits{}
+			slot.cowShape = valuelog.COWRecordShape{}
+			slot.cowIdentity = rootpublication.StableIdentity{}
+			slot.hasCOWShape = false
+			slot.pageChecksumVerified.Store(false)
+			slot.copiedPageChecksumVerified.Store(false)
+			slot.recent.Store(false)
+			if cap(slot.data) >= page.PageSize {
+				slot.data = nil
+				c.backingBytes.Add(^uint64(page.PageSize - 1))
+			}
+			slot.mu.Unlock()
+		}
+		bucket.resetReadMissCandidateLocked()
+		bucket.mu.Unlock()
+	}
+	c.slabMu.Lock()
+	c.slab = nil
+	c.slabPos = 0
+	c.slabMu.Unlock()
+	return evicted
+}
+
+func (db *DB) evictLeafPageReadCacheFileID(fileID uint32) {
+	if db == nil || db.leafPageReadCache == nil {
+		return
+	}
+	db.leafPageReadCache.evictFileID(fileID)
+}
+
+func (db *DB) evictLeafPageReadCacheFileIDs(fileIDs map[uint32]struct{}) {
+	if db == nil || db.leafPageReadCache == nil || len(fileIDs) == 0 {
+		return
+	}
+	db.leafPageReadCache.evictFileIDs(fileIDs)
+}
+
+func (db *DB) clearLeafPageReadCacheBacking() {
+	if db == nil || db.leafPageReadCache == nil {
+		return
+	}
+	db.leafPageReadCache.clearAndReleaseBacking()
+}
+
 func (r *cachedLeafPageReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
 	var key page.LeafLogPtr
 	var keyOK bool

@@ -675,6 +675,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		if err := recoverableRoots.revalidateWithPublishPrepareLockHeld(); err != nil {
 			return stats, err
 		}
+		zombieFileIDs := make(map[uint32]struct{}, len(candidates))
 		for id := range candidates {
 			if err := db.closeSystemValueLogWriterIfFileID(id); err != nil {
 				return stats, err
@@ -682,7 +683,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			if err := vm.MarkZombie(id); err != nil {
 				return stats, err
 			}
+			zombieFileIDs[id] = struct{}{}
 		}
+		db.evictLeafPageReadCacheFileIDs(zombieFileIDs)
 		if err := db.publishValueLogSetNoRefresh(); err != nil {
 			return stats, err
 		}

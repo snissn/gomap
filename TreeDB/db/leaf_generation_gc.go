@@ -615,6 +615,7 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 				return outcome, err
 			}
 		}
+		db.evictLeafPageReadCacheFileIDs(decision.zombieFileIDs)
 	}
 
 	if decision.intermediateChanged {

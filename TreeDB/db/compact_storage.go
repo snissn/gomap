@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -789,7 +790,13 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			}
 		}
 		restoreLeafPageReadCache := db.disableLeafPageReadCacheForMaintenance()
-		defer restoreLeafPageReadCache()
+		defer func() {
+			db.clearLeafPageReadCacheBacking()
+			if db.valueLogManager != nil {
+				db.valueLogManager.ClearGroupedFrameCache()
+			}
+			restoreLeafPageReadCache()
+		}()
 	}
 
 	before, err := db.compactStorageUsage()
@@ -2885,6 +2892,7 @@ func (db *DB) pruneZeroByteValueLogFiles(protectedPaths []string) (int, error) {
 					return deleted, err
 				}
 				if tracked {
+					db.evictLeafPageReadCacheFileID(fileID)
 					if err := db.publishValueLogSetNoRefresh(); err != nil {
 						return deleted, err
 					}
@@ -3198,7 +3206,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 			// if a dictionary is active so SetLeafDictMode is never called on
 			// an already-published writer.
 			bootstrapWriter = newWriter(leafStartSeq)
-			db.SetLeafPageLog(bootstrapWriter)
+			db.setCompactStorageLeafPageLog(bootstrapWriter)
 			bootstrapLog = db.leafPageLog
 		}
 		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDict()
@@ -3265,13 +3273,63 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		if leafDictID != 0 && len(leafDictBytes) > 0 {
 			writer.SetLeafDictMode(leafDictID, leafDictBytes, leafDictUseRawPages)
 		}
-		db.SetLeafPageLog(writer)
+		db.setCompactStorageLeafPageLog(writer)
 	}
 	return writer, &compactStorageLeafPageLogHandoff{
 		db:                  db,
 		writer:              writer,
 		previousLeafPageLog: previousLeafPageLog,
 	}, nil
+}
+
+func (db *DB) setCompactStorageLeafPageLog(writer *rewriteWriter) {
+	if db == nil || writer == nil {
+		return
+	}
+	db.SetLeafPageLog(writer)
+	db.writeMu.Lock()
+	db.durablePublishMu.Lock()
+	switch cur := db.leafPageLog.(type) {
+	case *leafPageLogWithRecordLengthHints:
+		if !cur.skipReadCache {
+			db.leafPageLog = cur.withoutReadCache()
+			if idx := db.idx.Load(); idx != nil && idx.zipper != nil {
+				idx.zipper.SetLeafPageLog(db.leafPageLog)
+			}
+		}
+	case *leafPageLogLaneGroup:
+		cur.mu.RLock()
+		changed := false
+		lanes := make([]LeafPageLog, len(cur.lanes))
+		for i, lane := range cur.lanes {
+			if wrapped, ok := lane.(*leafPageLogWithRecordLengthHints); ok && !wrapped.skipReadCache {
+				lanes[i] = wrapped.withoutReadCache()
+				changed = true
+			} else {
+				lanes[i] = lane
+			}
+		}
+		var nextGroup *leafPageLogLaneGroup
+		if changed {
+			laneLocks := append([]*sync.Mutex(nil), cur.laneLocks...)
+			nextGroup = &leafPageLogLaneGroup{
+				lanes:     lanes,
+				laneLocks: laneLocks,
+				cloner:    cur.cloner,
+				seqAlloc:  cur.seqAlloc,
+				ridAlloc:  cur.ridAlloc,
+			}
+		}
+		cur.mu.RUnlock()
+		if nextGroup != nil {
+			db.leafPageLog = nextGroup
+			if idx := db.idx.Load(); idx != nil && idx.zipper != nil {
+				idx.zipper.SetLeafPageLog(db.leafPageLog)
+			}
+		}
+	}
+	db.durablePublishMu.Unlock()
+	db.writeMu.Unlock()
 }
 
 func compactStorageReplaceableLeafPageLog(log LeafPageLog) bool {

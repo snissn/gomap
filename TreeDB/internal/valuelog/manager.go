@@ -32,9 +32,9 @@ const (
 	// to cover hot read working sets (including K=32 128 KiB packed leaf frames).
 	// Shards are lazily allocated per populated file, and bytes are capped by the
 	// manager-level budget below.
-	defaultGroupedFrameCacheEntries     = 4096
+	defaultGroupedFrameCacheEntries     = 1024
 	defaultGroupedFrameCacheMaxRawBytes = 1 << 20
-	defaultGroupedFrameCacheMaxBytes    = 96 << 20
+	defaultGroupedFrameCacheMaxBytes    = 16 << 20
 	valueLogRecordCRCPrefixBytes        = HeaderSize - headerWithoutCRC
 )
 
@@ -597,13 +597,13 @@ func (f *File) groupedFrameCacheStore(start int64, verifyCRC bool, k int, offset
 }
 
 func (f *File) groupedFrameCacheStoreWithRecordLen(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
-	if f == nil || f.closed.Load() {
+	if f == nil || f.closed.Load() || f.IsZombie.Load() {
 		return false
 	}
 	cache := f.ensureGroupedFrameCache()
 	stored := cache.storeWithRecordLen(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled)
-	if stored && (f.closed.Load() || f.groupedFrameCache.Load() != cache) {
-		// A rare configuration reset/close raced with admission. The cache took
+	if stored && (f.closed.Load() || f.IsZombie.Load() || f.groupedFrameCache.Load() != cache) {
+		// A rare configuration reset/close/zombie raced with admission. The cache took
 		// ownership of raw; clear the now-unpublished/closed cache so pooled buffers
 		// and budget reservations are released instead of leaking. Keep returning
 		// true so callers do not release an already-owned pooled raw buffer again.
@@ -613,12 +613,12 @@ func (f *File) groupedFrameCacheStoreWithRecordLen(start int64, verifyCRC bool, 
 }
 
 func (f *File) groupedFrameCacheStoreCOWVerified(start int64, shape COWRecordShape, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
-	if f == nil || f.closed.Load() {
+	if f == nil || f.closed.Load() || f.IsZombie.Load() {
 		return false
 	}
 	cache := f.ensureGroupedFrameCache()
 	stored := cache.storeCOWVerified(start, shape, offsets, raw, pooled)
-	if stored && (f.closed.Load() || f.groupedFrameCache.Load() != cache) {
+	if stored && (f.closed.Load() || f.IsZombie.Load() || f.groupedFrameCache.Load() != cache) {
 		cache.clear()
 	}
 	return stored
@@ -641,7 +641,7 @@ func (f *File) groupedFrameCacheDetailedStats() GroupedFrameCacheStats {
 }
 
 func (f *File) groupedFrameCacheAllowsRaw(rawLen int) bool {
-	if f == nil || f.closed.Load() {
+	if f == nil || f.closed.Load() || f.IsZombie.Load() {
 		return false
 	}
 	f.groupedMu.Lock()
@@ -658,28 +658,10 @@ func (f *File) groupedFrameCacheAllowsRaw(rawLen int) bool {
 	return maxBytes <= 0 || int64(rawLen) <= maxBytes
 }
 
-// Close consumes the original physical handles once. Failed mappings and the
-// first close result remain on this File; observing Close again never replays
-// an already consumed destructor.
-func (f *File) Close() error {
+func (f *File) dropReadCaches() {
 	if f == nil {
-		return nil
+		return
 	}
-	f.closeMu.Lock()
-	defer f.closeMu.Unlock()
-	if f.closeAttempted {
-		return f.closeErr
-	}
-	f.closed.Store(true)
-	if f.remapRequested.Load() {
-		f.closeMu.Unlock()
-		f.remapWorkers.Wait()
-		f.closeMu.Lock()
-		if f.closeAttempted {
-			return f.closeErr
-		}
-	}
-	f.closeAttempted = true
 	f.cacheMu.Lock()
 	raw, pooled := f.cacheRaw, f.cacheRawPooled
 	f.cacheRaw, f.cacheRawPooled = nil, false
@@ -705,6 +687,31 @@ func (f *File) Close() error {
 	}
 	f.decodeScratchSpare = nil
 	f.scratchMu.Unlock()
+}
+
+// Close consumes the original physical handles once. Failed mappings and the
+// first close result remain on this File; observing Close again never replays
+// an already consumed destructor.
+func (f *File) Close() error {
+	if f == nil {
+		return nil
+	}
+	f.closeMu.Lock()
+	defer f.closeMu.Unlock()
+	if f.closeAttempted {
+		return f.closeErr
+	}
+	f.closed.Store(true)
+	if f.remapRequested.Load() {
+		f.closeMu.Unlock()
+		f.remapWorkers.Wait()
+		f.closeMu.Lock()
+		if f.closeAttempted {
+			return f.closeErr
+		}
+	}
+	f.closeAttempted = true
+	f.dropReadCaches()
 	err := errors.Join(f.constructionParentErrors[0], f.constructionParentErrors[1])
 	f.remapMu.Lock()
 	data, _ := f.mmapData.Load().([]byte)
@@ -1663,6 +1670,9 @@ type Manager struct {
 	groupedFrameCacheMaxBytes   int64
 	groupedFrameCacheBudget     *groupedFrameCacheBudget
 	groupedFrameEvictCursor     atomic.Uint64
+	groupedFramePeersMu         sync.RWMutex
+	groupedFramePeers           []*Manager
+	groupedFrameBudgetOwner     *Manager
 	currentWritableMmap         atomic.Bool
 	skipCurrentLeafMmapCache    atomic.Bool
 	currentWritableReadBarrier  atomic.Value
@@ -2128,6 +2138,94 @@ func (m *Manager) SetGroupedFrameCacheMaxBytes(maxBytes int64) {
 	}
 }
 
+// ShareGroupedFrameCacheBudget attaches m to primary's grouped-frame cache
+// byte budget and mirrors primary's configured entry/raw/byte limits so layered
+// managers (such as caching.DB.valueLogReader and backend.DB.valueLogManager)
+// share a single combined heap budget instead of duplicating cache retention.
+func (m *Manager) ShareGroupedFrameCacheBudget(primary *Manager) {
+	if m == nil || primary == nil || m == primary {
+		return
+	}
+	primary.mu.RLock()
+	entries := primary.groupedFrameCacheEntries
+	maxRaw := primary.groupedFrameCacheMaxRaw
+	maxBytes := primary.groupedFrameCacheMaxBytes
+	budget := primary.groupedFrameCacheBudget
+	primary.mu.RUnlock()
+
+	m.detachSharedGroupedFrameBudget()
+
+	primary.groupedFramePeersMu.Lock()
+	alreadyRegistered := false
+	for _, peer := range primary.groupedFramePeers {
+		if peer == m {
+			alreadyRegistered = true
+			break
+		}
+	}
+	if !alreadyRegistered {
+		primary.groupedFramePeers = append(primary.groupedFramePeers, m)
+	}
+	primary.groupedFramePeersMu.Unlock()
+
+	m.mu.Lock()
+	m.groupedFrameBudgetOwner = primary
+	m.groupedFrameCacheEntries = entries
+	m.groupedFrameCacheMaxRaw = maxRaw
+	m.groupedFrameCacheMaxBytes = maxBytes
+	m.groupedFrameCacheBudget = budget
+	for _, f := range m.files {
+		f.setGroupedFrameCacheBudget(budget)
+		f.setGroupedFrameCacheMaxBytes(maxBytes)
+		f.setGroupedFrameCacheEntries(entries)
+		f.setGroupedFrameCacheMaxRawBytes(maxRaw)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) detachSharedGroupedFrameBudget() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	owner := m.groupedFrameBudgetOwner
+	m.groupedFrameBudgetOwner = nil
+	m.mu.Unlock()
+	if owner == nil {
+		return
+	}
+	owner.groupedFramePeersMu.Lock()
+	for i, peer := range owner.groupedFramePeers {
+		if peer == m {
+			last := len(owner.groupedFramePeers) - 1
+			owner.groupedFramePeers[i] = owner.groupedFramePeers[last]
+			owner.groupedFramePeers[last] = nil
+			owner.groupedFramePeers = owner.groupedFramePeers[:last]
+			break
+		}
+	}
+	owner.groupedFramePeersMu.Unlock()
+}
+
+// ClearGroupedFrameCache drops all decoded grouped-frame cache entries and
+// per-file decode scratch buffers across every segment tracked by m.
+func (m *Manager) ClearGroupedFrameCache() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	files := make([]*File, 0, len(m.files))
+	for _, f := range m.files {
+		if f != nil {
+			files = append(files, f)
+		}
+	}
+	m.mu.RUnlock()
+	for _, f := range files {
+		f.dropReadCaches()
+	}
+}
+
 // evictGroupedFrameCacheBytes performs strictly non-blocking eviction across
 // peer files and sibling shards when a store needs space under a saturated
 // manager-wide byte budget. All locks acquired here use TryRLock/TryLock so it
@@ -2137,12 +2235,35 @@ func (m *Manager) evictGroupedFrameCacheBytes(_ *groupedFrameCache, need int) bo
 	if m == nil || need <= 0 {
 		return false
 	}
+	freed := m.evictGroupedFrameCacheBytesLocal(need)
+	if freed >= need {
+		return true
+	}
+	if m.groupedFramePeersMu.TryRLock() {
+		for _, peer := range m.groupedFramePeers {
+			if peer == nil || peer.closingAtomic.Load() {
+				continue
+			}
+			freed += peer.evictGroupedFrameCacheBytesLocal(need - freed)
+			if freed >= need {
+				break
+			}
+		}
+		m.groupedFramePeersMu.RUnlock()
+	}
+	return freed > 0
+}
+
+func (m *Manager) evictGroupedFrameCacheBytesLocal(need int) int {
+	if m == nil || need <= 0 {
+		return 0
+	}
 	if !m.mu.TryRLock() {
-		return false
+		return 0
 	}
 	defer m.mu.RUnlock()
 	if m.closing || len(m.files) == 0 {
-		return false
+		return 0
 	}
 	freed := 0
 	cursor := m.groupedFrameEvictCursor.Add(1)
@@ -2166,12 +2287,12 @@ func (m *Manager) evictGroupedFrameCacheBytes(_ *groupedFrameCache, need int) bo
 				evicted++
 				freed += got
 				if freed >= need {
-					return true
+					return freed
 				}
 			}
 		}
 	}
-	return freed > 0
+	return freed
 }
 
 func (m *Manager) Close() error {
@@ -2196,6 +2317,7 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Unlock()
 	m.retryWorkers.Wait()
+	m.detachSharedGroupedFrameBudget()
 	m.mu.Lock()
 	var terminal *File
 	for _, f := range m.files {
@@ -3335,6 +3457,7 @@ func (m *Manager) MarkZombie(id uint32) error {
 		f.IsZombie.Store(true)
 	}
 	m.mu.Unlock()
+	f.dropReadCaches()
 	return nil
 }
 
@@ -3382,6 +3505,7 @@ func (m *Manager) MarkZombieIfTracked(id uint32) (tracked bool, newlyMarked bool
 		f.IsZombie.Store(true)
 	}
 	m.mu.Unlock()
+	f.dropReadCaches()
 	return true, !wasZombie, nil
 }
 
