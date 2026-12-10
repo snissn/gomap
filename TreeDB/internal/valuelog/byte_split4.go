@@ -8,7 +8,38 @@ import (
 	"github.com/snissn/compress/zstd"
 )
 
-var byteSplit4ZstdEncoderPool sync.Pool
+var (
+	byteSplit4ZstdEncoderPool   sync.Pool
+	byteSplit4DecodeScratchPool sync.Pool
+)
+
+const byteSplit4DecodeScratchMaxCap = 256 << 10
+
+func getByteSplit4DecodeScratch(minCap int) (*[]byte, []byte) {
+	if minCap <= byteSplit4DecodeScratchMaxCap {
+		if v := byteSplit4DecodeScratchPool.Get(); v != nil {
+			if bp, ok := v.(*[]byte); ok && bp != nil {
+				buf := *bp
+				if cap(buf) < minCap {
+					buf = make([]byte, 0, minCap)
+				}
+				return bp, buf[:0]
+			}
+		}
+		buf := make([]byte, 0, minCap)
+		bp := &buf
+		return bp, buf
+	}
+	return nil, make([]byte, 0, minCap)
+}
+
+func putByteSplit4DecodeScratchPtr(bp *[]byte, buf *[]byte) {
+	if bp == nil || buf == nil || cap(*buf) > byteSplit4DecodeScratchMaxCap {
+		return
+	}
+	*bp = (*buf)[:0]
+	byteSplit4DecodeScratchPool.Put(bp)
+}
 
 func getByteSplit4ZstdEncoder() (*zstd.Encoder, error) {
 	if v := byteSplit4ZstdEncoderPool.Get(); v != nil {
@@ -296,14 +327,18 @@ func decodeByteSplit4PayloadWithDecoder(dec *zstd.Decoder, payload []byte, rawLe
 	pos := 1
 
 	var planes [4][]byte
-	// Count compressed planes so we allocate a single contiguous scratch buffer
+	// Count compressed planes so we reuse a single contiguous scratch buffer
 	// only for the planes that actually need decompression.
 	compPlanes := bits.OnesCount8(planeMask)
-	var decBuf []byte
+	var (
+		decBuf   []byte
+		decBufBP *[]byte
+	)
 	if compPlanes > 0 {
 		// +zstdDecodeFastSlack (+32 B) ensures even the final compressed plane
 		// exits zstd's bounds-exact _safe_ asm fallback.
-		decBuf = make([]byte, 0, compPlanes*elems+zstdDecodeFastSlack)
+		decBufBP, decBuf = getByteSplit4DecodeScratch(compPlanes*elems + zstdDecodeFastSlack)
+		defer putByteSplit4DecodeScratchPtr(decBufBP, &decBuf)
 	}
 
 	for p := 0; p < 4; p++ {

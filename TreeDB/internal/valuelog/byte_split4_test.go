@@ -231,6 +231,46 @@ func TestTinyFrameDoesNotPoisonBackoff(t *testing.T) {
 	}
 }
 
+// TestDecodeByteSplit4PayloadWithDecoder_PooledScratchZeroAlloc verifies that
+// decoding a multi-plane byte-split4 compressed payload with a reused
+// destination buffer and pooled scratch allocates zero heap objects in steady
+// state, while preserving exact round-trip parity.
+func TestDecodeByteSplit4PayloadWithDecoder_PooledScratchZeroAlloc(t *testing.T) {
+	vecs := makeNormalizedFloat32Vectors(7, 1, 1024)
+	raw := vecs[0] // 4096 bytes (representative leaf/vector page size)
+	encoded, err := encodeByteSplit4PayloadWithScratch(raw, nil, true, nil)
+	if err != nil {
+		t.Fatalf("encodeByteSplit4PayloadWithScratch: %v", err)
+	}
+
+	dec, err := getNoDictDecoder()
+	if err != nil {
+		t.Fatalf("getNoDictDecoder: %v", err)
+	}
+	defer putNoDictDecoder(dec)
+
+	dst := make([]byte, len(raw))
+	// Warm the scratch pool and verify round-trip correctness.
+	out, err := decodeByteSplit4PayloadWithDecoder(dec, encoded, uint32(len(raw)), dst[:0])
+	if err != nil {
+		t.Fatalf("decodeByteSplit4PayloadWithDecoder(warm): %v", err)
+	}
+	if !bytes.Equal(out, raw) {
+		t.Fatalf("decoded payload mismatch")
+	}
+
+	allocs := testing.AllocsPerRun(200, func() {
+		got, err := decodeByteSplit4PayloadWithDecoder(dec, encoded, uint32(len(raw)), dst[:0])
+		if err != nil || len(got) != len(raw) {
+			t.Fatalf("decode failed: len=%d err=%v", len(got), err)
+		}
+	})
+	t.Logf("decodeByteSplit4PayloadWithDecoder(4096B) allocs/op=%.1f (race=%v)", allocs, byteSplit4TestRaceEnabled)
+	if !byteSplit4TestRaceEnabled && allocs > 0.5 {
+		t.Fatalf("decodeByteSplit4PayloadWithDecoder allocs/op=%.1f, want 0 (pooled scratch regression)", allocs)
+	}
+}
+
 func BenchmarkByteSplit4_Float32_1024d(b *testing.B) {
 	const (
 		numVecs = 10000
