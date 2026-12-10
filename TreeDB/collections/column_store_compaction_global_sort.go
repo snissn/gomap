@@ -32,7 +32,12 @@ const (
 	globalSortMaxWorkers                    = 4
 	defaultGlobalSortMergeMemoryBudgetBytes = 512 << 20
 	globalSortExternalRunChunkRows          = 2048
+	globalSortMergeMaxFanIn                 = 64
 )
+
+// globalSortMergeMaxFanInOverride allows tests to force multi-pass external
+// merge fan-in without creating >64 spill files.
+var globalSortMergeMaxFanInOverride int
 
 type globalSortKeyAtom struct {
 	isString bool
@@ -179,17 +184,33 @@ func globalSortAtomFromDeclaredValue(v columnDeclaredValue) (globalSortKeyAtom, 
 // pointer-free or dictionary-coded typed slices (typically ~10-30x smaller
 // than []columnDeclaredValue slabs for wide tables).
 type compactBucketColumn struct {
-	spec     ColumnStoreColumn
-	flags    []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
-	i64      []int64
-	u64      []uint64
-	f64      []float64
-	f32      []float32
-	bools    []bool
-	dict     []string
-	dictMap  map[string]uint32
-	codes    []uint32
-	fallback []columnDeclaredValue
+	spec      ColumnStoreColumn
+	flags     []uint8 // nil if all rows are present & non-null; else 0=missing, 1=null, 2=present
+	i64       []int64
+	u64       []uint64
+	f64       []float64
+	f32       []float32
+	bools     []bool
+	dict      []string
+	dictBytes int64 // cumulative len(s)+16 across dict entries for O(1) size accounting
+	dictMap   map[string]uint32
+	codes     []uint32
+	fallback  []columnDeclaredValue
+}
+
+func (col *compactBucketColumn) fixedRowBytes() int64 {
+	switch col.spec.ValueType {
+	case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
+		ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8,
+		ColumnStoreValueDouble:
+		return 8
+	case ColumnStoreValueFloat32, ColumnStoreValueString:
+		return 4
+	case ColumnStoreValueBool:
+		return 1
+	default:
+		return 256
+	}
 }
 
 const (
@@ -281,11 +302,12 @@ func (col *compactBucketColumn) sortAtomAt(rowIdx int) (globalSortKeyAtom, error
 }
 
 type compactSortBucket struct {
-	rows      int
-	idArena   []byte
-	idOffsets []int
-	cols      []compactBucketColumn
-	colByPath map[string]int
+	rows        int
+	approxBytes int64
+	idArena     []byte
+	idOffsets   []int
+	cols        []compactBucketColumn
+	colByPath   map[string]int
 }
 
 func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBucket {
@@ -331,6 +353,7 @@ func (b *compactSortBucket) sealDictionaries() {
 	for i := range b.cols {
 		b.cols[i].dictMap = nil
 	}
+	b.recomputeEstimatedBytes()
 }
 
 func (b *compactSortBucket) idAt(rowIdx int) []byte {
@@ -982,6 +1005,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					owned := string(sBytes)
 					code = uint32(len(col.dict))
 					col.dict = append(col.dict, owned)
+					col.dictBytes += int64(len(owned)) + 16
 					col.dictMap[owned] = code
 					remap[j] = code
 				}
@@ -1094,6 +1118,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 		}
 	}
 	bucket.rows += n
+	bucket.recomputeEstimatedBytes()
 	return nil
 }
 
@@ -1136,7 +1161,7 @@ func (w *globalSortSpillBucketWriter) close() error {
 	return err
 }
 
-func (b *compactSortBucket) estimatedBytes() int64 {
+func (b *compactSortBucket) recomputeEstimatedBytes() int64 {
 	if b == nil {
 		return 0
 	}
@@ -1150,21 +1175,31 @@ func (b *compactSortBucket) estimatedBytes() int64 {
 		total += int64(len(c.f32)) * 4
 		total += int64(len(c.bools))
 		total += int64(len(c.codes)) * 4
-		for _, s := range c.dict {
-			total += int64(len(s)) + 16
-		}
+		total += c.dictBytes
 		if c.dictMap != nil {
 			total += int64(len(c.dictMap)) * 48
 		}
 		total += int64(len(c.fallback)) * 256
 	}
+	b.approxBytes = total
 	return total
+}
+
+func (b *compactSortBucket) estimatedBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.approxBytes
 }
 
 func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 	id := src.idAt(rowIdx)
+	if len(b.idOffsets) == 1 && b.approxBytes == 0 {
+		b.approxBytes = 8 // initial idOffsets[0]
+	}
 	b.idArena = append(b.idArena, id...)
 	b.idOffsets = append(b.idOffsets, len(b.idArena))
+	b.approxBytes += int64(len(id)) + 8
 	baseRows := b.rows
 	for ci := range b.cols {
 		dstCol := &b.cols[ci]
@@ -1172,11 +1207,17 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 		vt := dstCol.spec.ValueType
 		if !dstCol.isCompactScalar() {
 			dstCol.fallback = append(dstCol.fallback, srcCol.fallback[rowIdx])
+			b.approxBytes += 256
 			continue
 		}
 		if srcCol.flags != nil && srcCol.flags[rowIdx] != compactFlagPresent {
-			dstCol.ensureFlags(baseRows)
+			if dstCol.flags == nil {
+				dstCol.ensureFlags(baseRows)
+				b.approxBytes += int64(baseRows)
+			}
 			dstCol.flags = append(dstCol.flags, srcCol.flags[rowIdx])
+			b.approxBytes++
+			b.approxBytes += dstCol.fixedRowBytes()
 			switch vt {
 			case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
 				dstCol.i64 = append(dstCol.i64, 0)
@@ -1195,7 +1236,9 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 		}
 		if dstCol.flags != nil {
 			dstCol.flags = append(dstCol.flags, compactFlagPresent)
+			b.approxBytes++
 		}
+		b.approxBytes += dstCol.fixedRowBytes()
 		switch vt {
 		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
 			dstCol.i64 = append(dstCol.i64, srcCol.i64[rowIdx])
@@ -1216,7 +1259,10 @@ func (b *compactSortBucket) appendRowFrom(src *compactSortBucket, rowIdx int) {
 			if !ok {
 				code = uint32(len(dstCol.dict))
 				dstCol.dict = append(dstCol.dict, s)
+				entryBytes := int64(len(s)) + 16
+				dstCol.dictBytes += entryBytes
 				dstCol.dictMap[s] = code
+				b.approxBytes += entryBytes + 48
 			}
 			dstCol.codes = append(dstCol.codes, code)
 		}
@@ -1517,6 +1563,126 @@ func (h *externalRunMergeHeap) Pop() any {
 	return item
 }
 
+func mergeExternalRunBatchToRunFile(
+	ctx context.Context,
+	batchPaths []string,
+	outPath string,
+	cols []ColumnStoreColumn,
+	sortColIdxInAll []int,
+	sortDirs []ColumnSortDirection,
+	chunkRows int,
+	memBudget int64,
+) error {
+	if chunkRows <= 0 {
+		chunkRows = globalSortExternalRunChunkRows
+	}
+	cursors := make([]*externalRunCursor, 0, len(batchPaths))
+	defer func() {
+		for _, rc := range cursors {
+			rc.closeAndRemove()
+		}
+	}()
+	h := &externalRunMergeHeap{sortDirs: sortDirs}
+	for _, rp := range batchPaths {
+		rs, err := openGlobalSortSpillStream(rp)
+		if err != nil {
+			return err
+		}
+		rc := &externalRunCursor{
+			path:   rp,
+			stream: rs,
+			cols:   cols,
+			pos:    -1,
+		}
+		cursors = append(cursors, rc)
+		hasRow, err := rc.advance(sortColIdxInAll)
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			heap.Push(h, rc)
+		}
+	}
+
+	fh, err := os.Create(outPath)
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = fh.Close()
+			_ = os.Remove(outPath)
+		}
+	}()
+	bw := bufio.NewWriterSize(fh, globalSortSpillBufBytes)
+	var rawBuf []byte
+	var compBuf []byte
+	var hdr [4]byte
+	var orderBuf []int
+
+	chunkBucket := newCompactSortBucket(cols, 0)
+	flushChunk := func() error {
+		if chunkBucket.rows == 0 {
+			return nil
+		}
+		if cap(orderBuf) < chunkBucket.rows {
+			orderBuf = make([]int, chunkBucket.rows)
+		} else {
+			orderBuf = orderBuf[:chunkBucket.rows]
+		}
+		for i := range orderBuf {
+			orderBuf[i] = i
+		}
+		rawBuf = encodeCompactBucketSpillChunk(rawBuf, chunkBucket, orderBuf)
+		maxComp := s2.MaxEncodedLen(len(rawBuf))
+		if cap(compBuf) < maxComp {
+			compBuf = make([]byte, maxComp)
+		}
+		comp := s2.Encode(compBuf[:maxComp], rawBuf)
+		binary.LittleEndian.PutUint32(hdr[:], uint32(len(comp)))
+		if _, err := bw.Write(hdr[:]); err != nil {
+			return err
+		}
+		if _, err := bw.Write(comp); err != nil {
+			return err
+		}
+		chunkBucket = newCompactSortBucket(cols, 0)
+		return nil
+	}
+
+	for h.Len() > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rc := heap.Pop(h).(*externalRunCursor)
+		chunkBucket.appendRowFrom(rc.chunk, rc.pos)
+		hasMore, err := rc.advance(sortColIdxInAll)
+		if err != nil {
+			return err
+		}
+		if hasMore {
+			heap.Push(h, rc)
+		}
+		if chunkBucket.rows >= chunkRows || (chunkBucket.rows > 0 && memBudget > 0 && chunkBucket.estimatedBytes() >= memBudget) {
+			if err := flushChunk(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := flushChunk(); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	if err := fh.Close(); err != nil {
+		return err
+	}
+	closed = true
+	return nil
+}
+
 func processSpillBucketBounded(
 	ctx context.Context,
 	bucketPath string,
@@ -1541,8 +1707,9 @@ func processSpillBucketBounded(
 	}()
 
 	var runPaths []string
+	var cleanupRuns []string
 	defer func() {
-		for _, p := range runPaths {
+		for _, p := range cleanupRuns {
 			_ = os.Remove(p)
 		}
 	}()
@@ -1570,6 +1737,7 @@ func processSpillBucketBounded(
 			return err
 		}
 		runPaths = append(runPaths, runPath)
+		cleanupRuns = append(cleanupRuns, runPath)
 		curBucket = newCompactSortBucket(cols, 0)
 		return nil
 	}
@@ -1640,8 +1808,35 @@ func processSpillBucketBounded(
 	}
 	curBucket = nil
 
-	// Single external run: stream chunks directly into bounded L1 parts.
-	// Multiple external runs: streaming K-way min-heap merge into bounded L1 parts.
+	// Cap simultaneously open run files using multi-pass intermediate merges so
+	// heavily skewed collections stay well under ordinary file-descriptor limits.
+	maxFanIn := globalSortMergeMaxFanIn
+	if globalSortMergeMaxFanInOverride >= 2 {
+		maxFanIn = globalSortMergeMaxFanInOverride
+	}
+	for mergePass := 1; len(runPaths) > maxFanIn; mergePass++ {
+		nextRuns := make([]string, 0, (len(runPaths)+maxFanIn-1)/maxFanIn)
+		for start := 0; start < len(runPaths); start += maxFanIn {
+			end := start + maxFanIn
+			if end > len(runPaths) {
+				end = len(runPaths)
+			}
+			batch := runPaths[start:end]
+			if len(batch) == 1 {
+				nextRuns = append(nextRuns, batch[0])
+				continue
+			}
+			mergedPath := filepath.Join(spillDir, fmt.Sprintf("bucket_%04d_pass_%02d_run_%04d.spill", bucketIdx, mergePass, len(nextRuns)))
+			cleanupRuns = append(cleanupRuns, mergedPath)
+			if err := mergeExternalRunBatchToRunFile(ctx, batch, mergedPath, cols, sortColIdxInAll, sortDirs, runChunkRows, memBudget); err != nil {
+				return err
+			}
+			nextRuns = append(nextRuns, mergedPath)
+		}
+		runPaths = nextRuns
+	}
+
+	// Final bounded K-way min-heap merge (len(runPaths) <= maxFanIn) into L1 parts.
 	cursors := make([]*externalRunCursor, 0, len(runPaths))
 	defer func() {
 		for _, rc := range cursors {

@@ -340,8 +340,13 @@ func TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget(t *test
 		}
 	}
 
-	// Enforce a tight 16 KiB memory budget so Phase 3 MUST spill multiple
-	// bounded external sorted runs and stream K-way merge them into disjoint L1 parts.
+	// Enforce a tight 16 KiB memory budget and capped 2-way merge fan-in so
+	// Phase 3 MUST spill multiple bounded external sorted runs and perform
+	// multi-pass intermediate merges before streaming into disjoint L1 parts.
+	prevFanIn := globalSortMergeMaxFanInOverride
+	globalSortMergeMaxFanInOverride = 2
+	defer func() { globalSortMergeMaxFanInOverride = prevFanIn }()
+
 	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
 		MergeInsertOnlyParts:             true,
 		GlobalSortMerge:                  true,
@@ -389,5 +394,51 @@ func TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget(t *test
 	}
 	if pruneStats.PartsPruned == 0 {
 		t.Fatalf("expected PartsPruned > 0 on UserID=42 across externally merged L1 parts, got scanned=%d pruned=%d", pruneStats.PartsScanned, pruneStats.PartsPruned)
+	}
+}
+
+func TestCompactSortBucketIncrementalEstimatedBytes(t *testing.T) {
+	specs := []ColumnStoreColumn{
+		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64},
+		{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: true},
+		{Name: "ok", Path: "ok", ValueType: ColumnStoreValueBool},
+	}
+	src := newCompactSortBucket(specs, 4)
+	for i := 0; i < 4; i++ {
+		id := []byte(fmt.Sprintf("r-%d", i))
+		src.idArena = append(src.idArena, id...)
+		src.idOffsets = append(src.idOffsets, len(src.idArena))
+		src.cols[0].i64 = append(src.cols[0].i64, int64(i))
+		if i == 2 {
+			src.cols[1].ensureFlags(i)
+			src.cols[1].flags = append(src.cols[1].flags, compactFlagNull)
+			src.cols[1].codes = append(src.cols[1].codes, 0)
+		} else {
+			if src.cols[1].flags != nil {
+				src.cols[1].flags = append(src.cols[1].flags, compactFlagPresent)
+			}
+			s := fmt.Sprintf("val-%d", i%2)
+			code, ok := src.cols[1].dictMap[s]
+			if !ok {
+				code = uint32(len(src.cols[1].dict))
+				src.cols[1].dict = append(src.cols[1].dict, s)
+				src.cols[1].dictBytes += int64(len(s)) + 16
+				src.cols[1].dictMap[s] = code
+			}
+			src.cols[1].codes = append(src.cols[1].codes, code)
+		}
+		src.cols[2].bools = append(src.cols[2].bools, i%2 == 0)
+		src.rows++
+	}
+	src.recomputeEstimatedBytes()
+
+	dst := newCompactSortBucket(specs, 0)
+	for i := 0; i < src.rows; i++ {
+		dst.appendRowFrom(src, i)
+		inc := dst.estimatedBytes()
+		recomp := dst.recomputeEstimatedBytes()
+		if inc != recomp {
+			t.Fatalf("row %d: incremental estimatedBytes()=%d != recomputeEstimatedBytes()=%d", i, inc, recomp)
+		}
 	}
 }
