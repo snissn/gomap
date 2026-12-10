@@ -1769,6 +1769,9 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 		}
 		return valuelog.BlockCodecZSTD, true
 	case vlogCompressionBlock:
+		if configured == valuelog.BlockCodecZSTD && !db.valueLogAllowOuterLeafZSTD {
+			return valuelog.BlockCodecLZ4, true
+		}
 		return configured, false
 	default:
 		return configured, false

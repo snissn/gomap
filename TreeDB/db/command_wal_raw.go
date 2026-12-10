@@ -35,6 +35,7 @@ type commandWALBatchIntent struct {
 	rawKVRIDCache              *rawKVCommandWALRIDCache
 	rawKVDirect                bool
 	trustedPayload             bool
+	trustedNoExternalRIDs      bool
 	payloadCRC                 uint32
 	hasPayloadCRC              bool
 	externalRefs               bool
@@ -3187,7 +3188,12 @@ func (db *DB) AppendRawKVBatchPayloadCommandWALTrustedPreparedMeasured(prepare f
 }
 
 func (db *DB) appendRawKVBatchPayloadCommandWALPrepared(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode, trusted bool, measured bool) (uint64, CommandWALRequestTiming, error) {
-	lsn, timing, _, err := db.appendRawKVBatchPayloadCommandWALPreparedCapture(prepare, mode, trusted, measured, nil, nil)
+	lsn, timing, _, err := db.appendRawKVBatchPayloadCommandWALPreparedCaptureWithTrust(prepare, mode, trusted, false, measured, nil, nil)
+	return lsn, timing, err
+}
+
+func (db *DB) appendRawKVBatchPayloadCommandWALPreparedNoRIDs(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode, trusted bool, measured bool) (uint64, CommandWALRequestTiming, error) {
+	lsn, timing, _, err := db.appendRawKVBatchPayloadCommandWALPreparedCaptureWithTrust(prepare, mode, trusted, trusted, measured, nil, nil)
 	return lsn, timing, err
 }
 
@@ -3207,6 +3213,10 @@ func (db *DB) AppendRawKVBatchPayloadCommandWALTrustedPreparedCapture(prepare fu
 }
 
 func (db *DB) appendRawKVBatchPayloadCommandWALPreparedCapture(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode, trusted bool, measured bool, target *CommandWALCapturedPrefix, selectCapture func(uint64) bool) (uint64, CommandWALRequestTiming, CommandWALBarrierResult, error) {
+	return db.appendRawKVBatchPayloadCommandWALPreparedCaptureWithTrust(prepare, mode, trusted, false, measured, target, selectCapture)
+}
+
+func (db *DB) appendRawKVBatchPayloadCommandWALPreparedCaptureWithTrust(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode, trusted bool, trustedNoExternalRIDs bool, measured bool, target *CommandWALCapturedPrefix, selectCapture func(uint64) bool) (uint64, CommandWALRequestTiming, CommandWALBarrierResult, error) {
 	var requestTiming CommandWALRequestTiming
 	if !mode.valid() {
 		return 0, requestTiming, CommandWALBarrierResult{}, ErrCommandWALUnsupported
@@ -3277,7 +3287,7 @@ func (db *DB) appendRawKVBatchPayloadCommandWALPreparedCapture(prepare func() ([
 	}
 	intent := &commandWALBatchIntent{
 		kind: commitlog.CommandKindRawKVBatch, scope: commitlog.CommandScopeRawKV,
-		payloadFormat: commitlog.PayloadFormatRawKVBatchV1, payload: payload, trustedPayload: trusted,
+		payloadFormat: commitlog.PayloadFormatRawKVBatchV1, payload: payload, trustedPayload: trusted, trustedNoExternalRIDs: trustedNoExternalRIDs,
 		statsPath: commandWALAppendStatsPayload, statsPathSet: true,
 		capturedDurable: mode == RawKVCommandWALAppendCapturedDurable,
 		durableLaneHint: mode.durableLaneHint(),
@@ -3339,6 +3349,13 @@ func (db *DB) AppendRawKVBatchPayloadCommandWALTrustedPreparedWithMode(prepare f
 }
 func (db *DB) AppendRawKVBatchPayloadCommandWALTrustedPreparedMeasuredWithMode(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode) (uint64, CommandWALRequestTiming, error) {
 	return db.appendRawKVBatchPayloadCommandWALPrepared(prepare, mode, true, true)
+}
+func (db *DB) AppendRawKVBatchPayloadCommandWALTrustedNoRIDsPreparedWithMode(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode) (uint64, error) {
+	lsn, _, err := db.appendRawKVBatchPayloadCommandWALPreparedNoRIDs(prepare, mode, true, false)
+	return lsn, err
+}
+func (db *DB) AppendRawKVBatchPayloadCommandWALTrustedNoRIDsPreparedMeasuredWithMode(prepare func() ([]byte, error), mode RawKVCommandWALAppendMode) (uint64, CommandWALRequestTiming, error) {
+	return db.appendRawKVBatchPayloadCommandWALPreparedNoRIDs(prepare, mode, true, true)
 }
 
 func (db *DB) PublishCommandWALNoop(intent *CommandWALIntent, sync bool) error {
@@ -3598,6 +3615,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			}, commitlog.CommandAppendOptions{
 				ImmutableHooks:           true,
 				TrustedPayload:           intent.trustedPayload,
+				TrustedNoExternalRIDs:    intent.trustedNoExternalRIDs,
 				RequireNoImplicitBarrier: intent.privateCOWOwner != nil || db.acceptedPrefix.Load() != nil,
 				DeferFixedFlush:          intent.capturedDurable,
 				PayloadCRC:               intent.payloadCRC,
@@ -3616,6 +3634,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		}, commitlog.CommandAppendOptions{
 			ImmutableHooks:         true,
 			TrustedPayload:         intent.trustedPayload,
+			TrustedNoExternalRIDs:  intent.trustedNoExternalRIDs,
 			DeferFixedFlush:        deferCapturedFixed,
 			DeferRotationNamespace: deferCapturedFixed && !durabilitycut.Enabled() && db.commandJournal.CanShareFixedWriter(),
 			PayloadCRC:             intent.payloadCRC,
