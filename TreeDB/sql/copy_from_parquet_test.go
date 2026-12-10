@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -60,6 +61,10 @@ func sqlWriteParquetEvents(t *testing.T, path string, groups [][]sqlParquetEvent
 }
 
 func sqlF64Ptr(v float64) *float64 { return &v }
+
+func sqlQuoteLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
 
 func sqlMakeUUID(seed byte) [16]byte {
 	var u [16]byte
@@ -149,7 +154,7 @@ func TestCopyFromParquet_EnginesTypesQueriesAndReopen(t *testing.T) {
 				tags JSONB,
 				attrs JSONB
 			) ENGINE = row`,
-			copySQL:   fmt.Sprintf(`COPY ev_row FROM '%s' WITH (FORMAT parquet, WORKERS 4)`, globPattern),
+			copySQL:   fmt.Sprintf(`COPY ev_row FROM %s WITH (FORMAT parquet, WORKERS 4)`, sqlQuoteLiteral(globPattern)),
 			checkByte: true,
 		},
 		{
@@ -170,7 +175,7 @@ func TestCopyFromParquet_EnginesTypesQueriesAndReopen(t *testing.T) {
 				tags JSONB,
 				attrs JSONB
 			) ENGINE = hybrid WITH (columns = 'event_id,service,status,ts_nanos')`,
-			copySQL:   fmt.Sprintf(`COPY ev_hybrid FROM '%s' (WORKERS 4)`, globPattern),
+			copySQL:   fmt.Sprintf(`COPY ev_hybrid FROM %s (WORKERS 4)`, sqlQuoteLiteral(globPattern)),
 			checkByte: true,
 		},
 		{
@@ -181,7 +186,7 @@ func TestCopyFromParquet_EnginesTypesQueriesAndReopen(t *testing.T) {
 				status BIGINT NOT NULL,
 				ts_nanos BIGINT NOT NULL
 			) ENGINE = column`,
-			copySQL: fmt.Sprintf(`COPY ev_col FROM '%s' (WORKERS 4)`, globPattern),
+			copySQL: fmt.Sprintf(`COPY ev_col FROM %s (WORKERS 4)`, sqlQuoteLiteral(globPattern)),
 		},
 	}
 
@@ -261,6 +266,9 @@ func TestCopyFromParquet_EnginesTypesQueriesAndReopen(t *testing.T) {
 				}
 				gotGroups[svc] = n
 			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err: %v", err)
+			}
 			if gotGroups["auth"] != 2 || gotGroups["billing"] != 2 || gotGroups["search"] != 1 {
 				t.Fatalf("GROUP BY service = %v, want auth=2 billing=2 search=1", gotGroups)
 			}
@@ -335,7 +343,7 @@ func TestCopyFromParquet_ColumnProjectionAndValidation(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE proj_col (ts BIGINT NOT NULL, service TEXT NOT NULL, body TEXT) ENGINE = column`); err != nil {
 		t.Fatalf("CREATE TABLE proj_col: %v", err)
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts, service) FROM '%s'`, filepath.Join(dataDir, "*.parquet"))); err != nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts, service) FROM %s`, sqlQuoteLiteral(filepath.Join(dataDir, "*.parquet")))); err != nil {
 		t.Fatalf("COPY proj_col (ts, service): %v", err)
 	}
 	var sumTS int64
@@ -355,10 +363,10 @@ func TestCopyFromParquet_ColumnProjectionAndValidation(t *testing.T) {
 	}
 
 	// Typed-column validation: unknown column and missing NOT NULL column must be rejected!
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts, service, bogus) FROM '%s' (FORMAT parquet)`, pqPath)); err == nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts, service, bogus) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath))); err == nil {
 		t.Fatal("expected error for unknown column in COPY column list on ENGINE = column")
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts) FROM '%s' (FORMAT parquet)`, pqPath)); err == nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_col (ts) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath))); err == nil {
 		t.Fatal("expected error for missing NOT NULL column 'service' on ENGINE = column")
 	}
 
@@ -366,7 +374,7 @@ func TestCopyFromParquet_ColumnProjectionAndValidation(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE proj_row (ts BIGINT PRIMARY KEY, service TEXT NOT NULL, body TEXT) ENGINE = row`); err != nil {
 		t.Fatalf("CREATE TABLE proj_row: %v", err)
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, service) FROM '%s' (FORMAT parquet)`, pqPath)); err != nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, service) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath))); err != nil {
 		t.Fatalf("COPY proj_row (ts, service): %v", err)
 	}
 	var gotSvc string
@@ -377,13 +385,13 @@ func TestCopyFromParquet_ColumnProjectionAndValidation(t *testing.T) {
 	if gotSvc != "api" || gotBody.Valid {
 		t.Fatalf("proj_row got service=%q body=%+v, want api + NULL", gotSvc, gotBody)
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, unknown_col) FROM '%s' (FORMAT parquet)`, pqPath)); err == nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, unknown_col) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath))); err == nil {
 		t.Fatal("expected error for unknown column on ENGINE = row")
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts) FROM '%s' (FORMAT parquet)`, pqPath)); err == nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath))); err == nil {
 		t.Fatal("expected error for missing NOT NULL column on ENGINE = row")
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, ts) FROM '%s' (FORMAT parquet)`, pqPath)); err == nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, ts) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath))); err == nil {
 		t.Fatal("expected error for duplicate column in COPY list")
 	}
 
@@ -392,7 +400,7 @@ func TestCopyFromParquet_ColumnProjectionAndValidation(t *testing.T) {
 	if err := os.WriteFile(gzFake, []byte("fake"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, service) FROM '%s'`, gzFake)); err == nil {
+	if _, err := db.Exec(fmt.Sprintf(`COPY proj_row (ts, service) FROM %s`, sqlQuoteLiteral(gzFake))); err == nil {
 		t.Fatal("expected error for .parquet.gz auto-detect with explicit column list")
 	}
 }
@@ -447,7 +455,7 @@ func TestCopyFromParquet_ParallelSecurityAndCorrupt(t *testing.T) {
 	if _, err := dbDisabled.Exec(`CREATE TABLE sec_pq (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, msg TEXT NOT NULL) ENGINE = row`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dbDisabled.Exec(fmt.Sprintf(`COPY sec_pq FROM '%s' (FORMAT parquet)`, multiPath)); !errors.Is(err, ErrCopyFromFileDisabled) {
+	if _, err := dbDisabled.Exec(fmt.Sprintf(`COPY sec_pq FROM %s (FORMAT parquet)`, sqlQuoteLiteral(multiPath))); !errors.Is(err, ErrCopyFromFileDisabled) {
 		t.Fatalf("expected ErrCopyFromFileDisabled, got %v", err)
 	}
 
@@ -456,12 +464,12 @@ func TestCopyFromParquet_ParallelSecurityAndCorrupt(t *testing.T) {
 	if _, err := dbRooted.Exec(`CREATE TABLE sec_pq (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, msg TEXT NOT NULL) ENGINE = row`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_pq FROM '%s' (FORMAT parquet)`, outsidePath)); !errors.Is(err, ErrCopyFromPathDenied) {
+	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_pq FROM %s (FORMAT parquet)`, sqlQuoteLiteral(outsidePath))); !errors.Is(err, ErrCopyFromPathDenied) {
 		t.Fatalf("expected ErrCopyFromPathDenied, got %v", err)
 	}
 
 	// 3. Single file with 8 row groups + WORKERS 4 under -race.
-	res, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_pq FROM '%s' WITH (FORMAT parquet, WORKERS 4)`, multiPath))
+	res, err := dbRooted.Exec(fmt.Sprintf(`COPY sec_pq FROM %s WITH (FORMAT parquet, WORKERS 4)`, sqlQuoteLiteral(multiPath)))
 	if err != nil {
 		t.Fatalf("COPY 8-row-group parquet: %v", err)
 	}
@@ -481,18 +489,198 @@ func TestCopyFromParquet_ParallelSecurityAndCorrupt(t *testing.T) {
 	if _, err := dbRooted.Exec(`CREATE TABLE err_stop (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, msg TEXT NOT NULL) ENGINE = row`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY err_stop FROM '%s' (FORMAT parquet, ON_ERROR stop, WORKERS 4)`, filepath.Join(allowedDir, "*.parquet"))); err == nil {
+	if _, err := dbRooted.Exec(fmt.Sprintf(`COPY err_stop FROM %s (FORMAT parquet, ON_ERROR stop, WORKERS 4)`, sqlQuoteLiteral(filepath.Join(allowedDir, "*.parquet")))); err == nil {
 		t.Fatal("expected error for corrupt parquet file under ON_ERROR stop")
 	}
 
 	if _, err := dbRooted.Exec(`CREATE TABLE err_ign (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, msg TEXT NOT NULL) ENGINE = row`); err != nil {
 		t.Fatal(err)
 	}
-	resIgn, err := dbRooted.ExecContext(context.Background(), fmt.Sprintf(`COPY err_ign FROM '%s' (FORMAT parquet, ON_ERROR ignore, WORKERS 4)`, filepath.Join(allowedDir, "*.parquet")))
+	resIgn, err := dbRooted.ExecContext(context.Background(), fmt.Sprintf(`COPY err_ign FROM %s (FORMAT parquet, ON_ERROR ignore, WORKERS 4)`, sqlQuoteLiteral(filepath.Join(allowedDir, "*.parquet"))))
 	if err != nil {
 		t.Fatalf("COPY corrupt parquet with ON_ERROR ignore: %v", err)
 	}
 	if n, _ := resIgn.RowsAffected(); n != 800 {
 		t.Fatalf("ON_ERROR ignore RowsAffected=%d, want 800", n)
+	}
+}
+
+func TestCopyFromFile_TSVPreservesExtraFieldsWithSidecarSchema(t *testing.T) {
+	dataDir := t.TempDir()
+	tsvPath := filepath.Join(dataDir, "extra_fields.tsv")
+	if err := os.WriteFile(tsvPath, []byte("r1\t10\thello\nr2\t20\tworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbDir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	conn := NewConnector(mgr, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	db := stdsql.OpenDB(conn)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+
+	if _, err := db.Exec(`CREATE TABLE tsv_sidecar (val BIGINT NOT NULL) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE tsv_sidecar: %v", err)
+	}
+	res, err := db.Exec(fmt.Sprintf(`COPY tsv_sidecar (_id, val, extra_note) FROM %s (FORMAT tsv)`, sqlQuoteLiteral(tsvPath)))
+	if err != nil {
+		t.Fatalf("COPY tsv with extra fields outside sidecar schema: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 2 {
+		t.Fatalf("RowsAffected=%d, want 2", n)
+	}
+
+	col, err := mgr.OpenCollection("tsv_sidecar")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	raw, err := col.Get([]byte("r1"))
+	if err != nil {
+		t.Fatalf("Get(r1): %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", string(raw), err)
+	}
+	if doc["extra_note"] != "hello" {
+		t.Fatalf("doc[r1].extra_note = %v, want hello (full doc=%s)", doc["extra_note"], string(raw))
+	}
+}
+
+func TestCopyFromParquet_NestedDeclaredColumnNameProjection(t *testing.T) {
+	dataDir := t.TempDir()
+	pqPath := filepath.Join(dataDir, "nested_decl.parquet")
+
+	type nestedMeta struct {
+		TS     int64  `parquet:"ts"`
+		Tag    string `parquet:"tag"`
+		Secret string `parquet:"secret"`
+	}
+	type nestedDoc struct {
+		ID    string     `parquet:"_id"`
+		Meta  nestedMeta `parquet:"meta"`
+		Extra string     `parquet:"extra"`
+	}
+	f, err := os.Create(pqPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[nestedDoc](f)
+	if _, err := w.Write([]nestedDoc{
+		{ID: "n-1", Meta: nestedMeta{TS: 100, Tag: "alpha", Secret: "s1"}, Extra: "e1"},
+		{ID: "n-2", Meta: nestedMeta{TS: 250, Tag: "beta", Secret: "s2"}, Extra: "e2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	dbDir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dbDir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	conn := NewConnector(mgr, WithAllowCopyFromFile(true), WithCopyFromRoots([]string{dataDir}))
+	db := stdsql.OpenDB(conn)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_ = conn.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	})
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "nested_proj",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         collections.ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: collections.ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Reconstruction:          collections.ColumnReconstructionRetainedPayloadAndColumns,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "meta_ts", Path: "meta.ts", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+					{Name: "meta_tag", Path: "meta.tag", ValueType: collections.ColumnStoreValueString, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(nested_proj): %v", err)
+	}
+
+	res, err := db.Exec(fmt.Sprintf(`COPY nested_proj (_id, meta_ts) FROM %s (FORMAT parquet)`, sqlQuoteLiteral(pqPath)))
+	if err != nil {
+		t.Fatalf("COPY nested_proj (_id, meta_ts): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 2 {
+		t.Fatalf("RowsAffected=%d, want 2", n)
+	}
+
+	col, err := mgr.OpenCollection("nested_proj")
+	if err != nil {
+		t.Fatalf("OpenCollection(nested_proj): %v", err)
+	}
+	for id, wantTS := range map[string]float64{"n-1": 100, "n-2": 250} {
+		raw, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("unmarshal %s: %v", string(raw), err)
+		}
+		if _, hasExtra := doc["extra"]; hasExtra {
+			t.Fatalf("doc[%q] unexpectedly contains unprojected field 'extra': %s", id, string(raw))
+		}
+		metaObj, ok := doc["meta"].(map[string]any)
+		if !ok {
+			t.Fatalf("doc[%q] missing nested object 'meta': %s", id, string(raw))
+		}
+		if metaObj["ts"] != wantTS {
+			t.Fatalf("doc[%q].meta.ts = %v, want %v (full doc=%s)", id, metaObj["ts"], wantTS, string(raw))
+		}
+		if _, hasTag := metaObj["tag"]; hasTag {
+			t.Fatalf("doc[%q] unexpectedly contains unprojected sibling 'meta.tag': %s", id, string(raw))
+		}
+		if _, hasSecret := metaObj["secret"]; hasSecret {
+			t.Fatalf("doc[%q] unexpectedly contains unprojected sibling 'meta.secret': %s", id, string(raw))
+		}
+	}
+
+	var sumTS int64
+	if err := db.QueryRow(`SELECT SUM("meta.ts") FROM nested_proj`).Scan(&sumTS); err != nil {
+		t.Fatalf("SELECT SUM(\"meta.ts\"): %v", err)
+	}
+	if sumTS != 350 {
+		t.Fatalf("SUM(\"meta.ts\") = %d, want 350", sumTS)
+	}
+
+	var nonNullTags int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM nested_proj WHERE "meta.tag" IS NOT NULL`).Scan(&nonNullTags); err != nil {
+		t.Fatalf("SELECT nonNullTags: %v", err)
+	}
+	if nonNullTags != 0 {
+		t.Fatalf("expected unprojected meta.tag to be NULL, got %d non-null rows", nonNullTags)
 	}
 }

@@ -810,7 +810,7 @@ path without assigning a part identity).
 `TestPreparedInsertRejectsTypedPrebuildWithoutCredit`, and
 `TestPreparedInsertLongIDsRejectCommitReserveBeforeWAL` exercise bounded
 admission and assert resource rejection before LSN
-assignment (`TestIngestFiles_LargeBatchPreparedAndPipelinedSeal` additionally exercises prepared batches above 16K rows with pipelined seal receipts). The stream quota tests cover rare-path growth and compressed/raw
+assignment (`TestIngestFiles_LargeBatchPreparedAndPipelinedSeal` additionally exercises prepared batches above 16K rows with pipelined seal receipts; parallel Parquet ingest and SQL `COPY FROM '*.parquet'` are verified in `TreeDB/collections/ingest_parquet_test.go` and `TreeDB/sql/copy_from_parquet_test.go` across row, hybrid, typed-column, and document collections, covering type/nesting parity, decimal/INT96 bounds, leaf-level projection, 8-row-group parallel `-race` scaling, bounded open-file cleanup, reopen durability, and fail-closed SQL security gates). The stream quota tests cover rare-path growth and compressed/raw
 block capacity. These focused tests establish the checked limits; the strict
 incremental-byte envelope still requires the encoder and typed/aggregate
 allocation-site audit described in the prepared-insert memory gate.

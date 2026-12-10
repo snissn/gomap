@@ -645,21 +645,21 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 			Message: fmt.Sprintf("treedb/sql: COPY FROM file is not supported on table %q with enum columns", tableName),
 		}
 	}
-	if len(spec.Columns) > 0 {
-		if err := validateCopyFromFileColumns(tableName, meta, spec.Columns); err != nil {
-			return collections.IngestFilesResult{}, err
-		}
-	}
+	targetsParquet := spec.Format == collections.IngestFilesFormatParquet || (spec.Format == collections.IngestFilesFormatAuto && hasParquet)
 	var tsvCols, parquetCols []string
 	if len(spec.Columns) > 0 {
+		resolvedParquetCols, colErr := validateCopyFromFileColumns(tableName, meta, spec.Columns, targetsParquet)
+		if colErr != nil {
+			return collections.IngestFilesResult{}, colErr
+		}
 		switch spec.Format {
 		case collections.IngestFilesFormatParquet:
-			parquetCols = spec.Columns
+			parquetCols = resolvedParquetCols
 		case collections.IngestFilesFormatTSV:
 			tsvCols = spec.Columns
 		case collections.IngestFilesFormatAuto:
 			if hasParquet {
-				parquetCols = spec.Columns
+				parquetCols = resolvedParquetCols
 			}
 			if hasTSV {
 				tsvCols = spec.Columns
@@ -686,11 +686,11 @@ func ExecCopyFromFile(ctx context.Context, mgr *collections.CollectionManager, a
 	return res, ingestErr
 }
 
-func validateCopyFromFileColumns(tableName string, meta collections.CollectionMeta, cols []string) error {
+func validateCopyFromFileColumns(tableName string, meta collections.CollectionMeta, cols []string, targetsParquet bool) ([]string, error) {
 	seen := make(map[string]struct{}, len(cols))
 	for _, colName := range cols {
 		if _, dup := seen[colName]; dup {
-			return &SQLStateError{
+			return nil, &SQLStateError{
 				Code:    "42701",
 				Message: fmt.Sprintf("treedb/sql: duplicate column %q in COPY column list for table %q", colName, tableName),
 			}
@@ -708,7 +708,7 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 			if si, ok := colIdx[colName]; ok {
 				provided[si] = true
 			} else if colName != "_id" {
-				return &SQLStateError{
+				return nil, &SQLStateError{
 					Code:    "42703",
 					Message: fmt.Sprintf("treedb/sql: unknown column %q in table %q", colName, tableName),
 				}
@@ -716,17 +716,24 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 		}
 		for si, sc := range schema.Columns {
 			if !provided[si] && !sc.Nullable {
-				return &SQLStateError{
+				return nil, &SQLStateError{
 					Code:    "23502",
 					Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in table %q", sc.Name, tableName),
 				}
 			}
 		}
-		return nil
+		return cols, nil
+	}
+
+	// Preserve existing TSV admission for document collections with typed-column
+	// sidecars (which may include extra JSON fields outside the sidecar schema).
+	if !targetsParquet {
+		return cols, nil
 	}
 
 	if cs := meta.Options.ColumnStore; cs != nil && len(cs.Columns) > 0 {
 		allowed := make(map[string]struct{}, len(cs.Columns)+1)
+		nameToPath := make(map[string]string, len(cs.Columns))
 		allowed["_id"] = struct{}{}
 		for _, c := range cs.Columns {
 			if c.Name != "" {
@@ -734,6 +741,9 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 			}
 			if c.Path != "" {
 				allowed[c.Path] = struct{}{}
+				if c.Name != "" {
+					nameToPath[c.Name] = c.Path
+				}
 			}
 		}
 		if meta.Options.DeclaredColumns != nil {
@@ -743,13 +753,27 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 				}
 			}
 		}
+		resolved := make([]string, 0, len(cols))
+		seenResolved := make(map[string]struct{}, len(cols))
 		for _, colName := range cols {
 			if _, ok := allowed[colName]; !ok {
-				return &SQLStateError{
+				return nil, &SQLStateError{
 					Code:    "42703",
 					Message: fmt.Sprintf("treedb/sql: unknown column %q in table %q", colName, tableName),
 				}
 			}
+			mapped := colName
+			if p, ok := nameToPath[colName]; ok && p != "" {
+				mapped = p
+			}
+			if _, dup := seenResolved[mapped]; dup {
+				return nil, &SQLStateError{
+					Code:    "42701",
+					Message: fmt.Sprintf("treedb/sql: duplicate column %q in COPY column list for table %q", colName, tableName),
+				}
+			}
+			seenResolved[mapped] = struct{}{}
+			resolved = append(resolved, mapped)
 		}
 		for _, c := range cs.Columns {
 			if c.Nullable {
@@ -758,14 +782,15 @@ func validateCopyFromFileColumns(tableName string, meta collections.CollectionMe
 			_, byName := seen[c.Name]
 			_, byPath := seen[c.Path]
 			if !byName && !byPath {
-				return &SQLStateError{
+				return nil, &SQLStateError{
 					Code:    "23502",
 					Message: fmt.Sprintf("treedb/sql: missing required NOT NULL column %q in table %q", c.Name, tableName),
 				}
 			}
 		}
+		return resolved, nil
 	}
-	return nil
+	return cols, nil
 }
 
 // reconcileCopySerialHighwater monotonically advances cached and persisted

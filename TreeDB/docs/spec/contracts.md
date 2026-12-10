@@ -1319,29 +1319,37 @@ are immediately searchable without an offline rebuild cycle:
   across up to `IngestFilesOptions.Workers` parallel workers (including across
   multiple row groups of a single `.parquet` file). Each input file shares one
   read-only `*parquet.File` / `*os.File` handle with atomic row-group
-  reference counting so file close, `FilesProcessed`, and `BytesRead` are
-  accounted exactly once per file.
+  reference counting so file close runs once; on full completion of a file's row
+  groups, `FilesProcessed` is incremented once and `BytesRead` accounts the full
+  file size (even when leaf projection reads a subset of chunks). Partial,
+  failed, or skipped files do not increment `FilesProcessed` or `BytesRead`.
 - **Dual direct ingest fast paths**:
   - For `RowSchema` collections (`ENGINE = row` and `ENGINE = hybrid`), Parquet
-    rows decode directly into `[]RowValue` without JSON serialization, passing
-    raw `[]byte` directly into `RowColBytes`, enforcing `NOT NULL` and type
-    constraints, and honoring `OnError` (`stop` vs `ignore`).
-  - For document and columnar collections (`ENGINE = column`, `TemplateV1`, and
-    schemaless JSON), Parquet rows encode directly into reusable per-worker
+    scalar columns decode directly into `[]RowValue` without JSON serialization
+    (raw `[]byte` directly into `RowColBytes`, numeric `LIST` directly into
+    `RowColFloat32Vector`, and nested `GROUP`/`LIST`/`MAP` values JSON-encoded
+    for `RowColJSON`/`RowColString`/`RowColBytes` targets), enforcing `NOT NULL`
+    and type constraints and honoring `OnError` (`stop` vs `ignore`).
+  - For document and typed-column collections (`ENGINE = column`, `TemplateV1`,
+    and schemaless JSON), Parquet rows encode directly into reusable per-worker
     `[]byte` arenas and feed the lock-free `prepareIngestColumnBatch` /
-    `PrepareInsertBatchOwned` commit pipeline. All Parquet physical and logical
+    `PrepareInsertBatchOwned` pipeline when eligible (JSON document format,
+    non-`TemplateV1`, RLS disabled), falling back cleanly to `TemplateV1`
+    encoding or `InsertBatchContext` otherwise. All Parquet physical and logical
     types (`BOOLEAN`, `INT32`/`INT64`/`INT96`, `FLOAT`/`DOUBLE` with `NaN`/±`Inf`
     mapped to `null`, `STRING`/`JSON`/`UUID`/`DATE`/`TIMESTAMP`/`TIME`/`DECIMAL`,
     raw binary `BYTE_ARRAY`/`FIXED_LEN_BYTE_ARRAY`, `NULL`, and nested `GROUP`,
     `LIST`, and `MAP`) are supported. Explicit top-level `_id` columns are
     preserved when present and non-null.
 - **Column projection & SQL `COPY FROM`**: `IngestFilesOptions.ParquetColumns`
-  (kept separate from `TSVColumns`) projects only the named top-level columns
-  from each Parquet row group so unprojected leaf column chunks are not read or
-  decoded. SQL `COPY <table> [(col1, col2, ...)] FROM '<path_or_glob>' [WITH]
-  [(FORMAT parquet, ON_ERROR stop|ignore, WORKERS N, BATCH_SIZE M)]` supports
-  explicit `FORMAT parquet` and `.parquet` auto-detection across `ENGINE = row`,
-  `ENGINE = hybrid`, and `ENGINE = column` tables, validates explicit column
-  lists against `RowSchema` and declared typed-column schemas, and preserves the
-  fail-closed `ErrCopyFromFileDisabled` and `ErrCopyFromPathDenied` gates.
+  (kept separate from `TSVColumns`) projects only the named top-level or nested
+  dotted columns from each Parquet row group so unprojected leaf column chunks
+  are not read or decoded. SQL `COPY <table> [(col1, col2, ...)] FROM
+  '<path_or_glob>' [WITH] [(FORMAT parquet, ON_ERROR stop|ignore, WORKERS N,
+  BATCH_SIZE M)]` supports explicit `FORMAT parquet` and `.parquet`
+  auto-detection across `ENGINE = row`, `ENGINE = hybrid`, and `ENGINE = column`
+  tables, validates explicit column lists against `RowSchema` and declared
+  typed-column schemas (mapping declared column names to nested source paths),
+  and preserves the fail-closed `ErrCopyFromFileDisabled` and
+  `ErrCopyFromPathDenied` gates.
 

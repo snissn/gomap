@@ -455,11 +455,20 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	} else if len(files) <= ingestParquetMaxOpenFiles {
 		tasks := make([]ingestTask, 0, len(files))
 		for _, f := range files {
+			if err := workerCtx.Err(); err != nil {
+				return IngestFilesResult{
+					FilesProcessed: int(filesProcessed.Load()),
+					RowsInserted:   rowsInserted.Load(),
+					RowsSkipped:    rowsSkipped.Load(),
+					BytesRead:      bytesRead.Load(),
+					WallDuration:   time.Since(start),
+				}, err
+			}
 			if fmtKind, _ := detectIngestFileFormat(f, normOpts.Format); fmtKind != IngestFilesFormatParquet {
 				tasks = append(tasks, ingestTask{path: f})
 				continue
 			}
-			fs, openErr := openIngestParquetFile(f, schema, rowMapping, colTypes, normOpts, nil)
+			fs, openErr := openIngestParquetFile(f, meta, schema, rowMapping, normOpts, nil)
 			if openErr != nil {
 				if normOpts.OnError == IngestFilesOnErrorIgnore {
 					rowsSkipped.Add(1)
@@ -477,8 +486,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				// File skipped under OnError=ignore due to missing required columns.
 				continue
 			}
-			if fs.skippedRows > 0 {
-				rowsSkipped.Add(fs.skippedRows)
+			if fs.skipFile {
+				if fs.skippedRows > 0 {
+					rowsSkipped.Add(fs.skippedRows)
+				}
 				fs.closeFile()
 				continue
 			}
@@ -538,7 +549,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				case <-workerCtx.Done():
 					return
 				}
-				fs, openErr := openIngestParquetFile(f, schema, rowMapping, colTypes, normOpts, openSem)
+				fs, openErr := openIngestParquetFile(f, meta, schema, rowMapping, normOpts, openSem)
 				if openErr != nil {
 					<-openSem
 					if normOpts.OnError == IngestFilesOnErrorIgnore {
@@ -552,8 +563,10 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					<-openSem
 					continue
 				}
-				if fs.skippedRows > 0 {
-					rowsSkipped.Add(fs.skippedRows)
+				if fs.skipFile {
+					if fs.skippedRows > 0 {
+						rowsSkipped.Add(fs.skippedRows)
+					}
 					fs.closeFile()
 					continue
 				}
