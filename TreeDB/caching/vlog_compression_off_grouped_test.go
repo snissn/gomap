@@ -33,15 +33,26 @@ func vlogOffGroupedJSONValue(i int, targetLen int) []byte {
 	return out
 }
 
-func vlogOffGroupedDirBytes(dir string) int64 {
+func vlogOffGroupedDirBytes(tb testing.TB, dir string) int64 {
+	tb.Helper()
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return 0
+	} else if err != nil {
+		tb.Fatalf("stat %s: %v", dir, err)
+	}
 	var total int64
-	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
+	if err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info == nil || info.IsDir() {
 			return nil
 		}
 		total += info.Size()
 		return nil
-	})
+	}); err != nil {
+		tb.Fatalf("walk %s: %v", dir, err)
+	}
 	return total
 }
 
@@ -100,6 +111,17 @@ func TestVlogCompressionOff_ChooseRawWriteK_UsesGroupedFrames(t *testing.T) {
 		db.valueLogDictCurrentK.Store(2)
 		if got := db.chooseValueLogRawWriteK(&lane{}, 256, 256, false, false); got != 2 {
 			t.Fatalf("explicit valueLogDictCurrentK raw K=%d, want 2", got)
+		}
+	})
+
+	t.Run("256KiB_clamped_by_4MiB_payload_ceiling", func(t *testing.T) {
+		db := &DB{
+			valueLogCompressionMode: uint8(vlogCompressionOff),
+			disableJournal:          true,
+		}
+		const valSize = 256 << 10
+		if got := db.chooseValueLogRawWriteK(&lane{}, 128, valSize, false, false); got != 16 {
+			t.Fatalf("256KiB wal-off raw K=%d, want 16", got)
 		}
 	})
 
@@ -589,8 +611,8 @@ func BenchmarkVlogCompressionOff_Insert100k256BJSON(b *testing.B) {
 				}
 				b.StopTimer()
 				totalElapsed += time.Since(start)
-				totalLeafVlogBytes += vlogOffGroupedDirBytes(filepath.Join(dir, "leaf_vlog"))
-				totalValueVlogBytes += vlogOffGroupedDirBytes(filepath.Join(dir, "value_vlog"))
+				totalLeafVlogBytes += vlogOffGroupedDirBytes(b, filepath.Join(dir, "leaf_vlog"))
+				totalValueVlogBytes += vlogOffGroupedDirBytes(b, filepath.Join(dir, "value_vlog"))
 				if err := db.Close(); err != nil {
 					b.Fatalf("close: %v", err)
 				}

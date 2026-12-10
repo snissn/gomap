@@ -150,6 +150,10 @@ const (
 	largePayloadDictPreferRelRatioMax     = 0.35
 	largePayloadDictPreferHugeRelRatioMax = 0.20
 	vlogAutoThroughputParityRatioGate     = 1.01
+	// Explicit compression-off WAL-off grouping bounds raw frame payload bytes so
+	// small/medium values (<= 16 KiB) still coalesce up to MaxFrameK (255), while
+	// large values (e.g. 256 KiB) cap verified-read CRC work at 4 MiB per frame.
+	vlogCompressionOffMaxRawFramePayloadBytes = 4 << 20
 )
 
 func normalizeVlogCompressionMode(v uint8) vlogCompressionMode {
@@ -2101,9 +2105,19 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 			k = cur
 		} else if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff {
 			// Explicit compression-off mode should still coalesce records into grouped
-			// uncompressed frames (bounded below by the durable byte target or live
-			// leaf-log cap) instead of falling back to small default raw K=8/16.
+			// uncompressed frames (bounded by the payload-byte ceiling, max record
+			// size, durable byte target, or live leaf-log cap) instead of falling back
+			// to small default raw K=8/16.
 			k = valuelog.MaxFrameK
+			if maxPayloadBytes > 0 && !db.isLiveLeafLogLane(l) {
+				maxKByPayload := vlogCompressionOffMaxRawFramePayloadBytes / maxPayloadBytes
+				if maxKByPayload < 1 {
+					maxKByPayload = 1
+				}
+				if k > maxKByPayload {
+					k = maxKByPayload
+				}
+			}
 		} else {
 			k = 8
 			if db.disableJournal && db.forceValueLogPointers {
