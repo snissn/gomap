@@ -1010,7 +1010,7 @@ func buildCreateTableMetaWithTxAndCatalog(
 			if mc.colType == collections.ColumnStoreValueString {
 				out.Dictionary = true
 			}
-			if mc.colType == collections.ColumnStoreValueBytes || ((engine == collections.EngineColumn || engine == collections.EngineHybrid) && collections.ColumnarProjectedScanSupportsType(mc.colType)) {
+			if mc.colType == collections.ColumnStoreValueBytes || ((engine == collections.EngineColumn || engine == collections.EngineHybrid) && collections.ColumnarProjectedScanSupportsType(mc.colType) && !(col.Nullable && mc.colType == collections.ColumnStoreValueUint64)) {
 				out.Owner = collections.TypedStorageOwnerColumnPart
 			}
 			if mc.isVector {

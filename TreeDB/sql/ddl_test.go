@@ -1601,3 +1601,54 @@ func TestSQLHybridAndColumnScalarOwnerColumnarScan(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLHybridAndColumnNullableUint64PreservesRowAssetOwner(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	for _, tc := range []struct {
+		name  string
+		table string
+		ddl   string
+	}{
+		{
+			name:  "column",
+			table: "nullable_u64_col",
+			ddl:   `CREATE TABLE nullable_u64_col (n UBIGINT, v BIGINT NOT NULL) ENGINE = column`,
+		},
+		{
+			name:  "hybrid",
+			table: "nullable_u64_hyb",
+			ddl:   `CREATE TABLE nullable_u64_hyb (n UINT64, v BIGINT NOT NULL) ENGINE = hybrid WITH (columns = 'n,v')`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.Exec(tc.ddl); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			col, err := mgr.OpenCollection(tc.table)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", tc.table, err)
+			}
+			layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+			if err != nil {
+				t.Fatalf("ResolveTypedStorageLayout: %v", err)
+			}
+			owners := make(map[string]collections.TypedStorageFieldOwner, len(layout.Fields))
+			for _, f := range layout.Fields {
+				owners[f.Name] = f.Owner
+			}
+			if owners["n"] != collections.TypedStorageOwnerRowAsset {
+				t.Fatalf("nullable uint64 field n owner=%q, want %q", owners["n"], collections.TypedStorageOwnerRowAsset)
+			}
+			if owners["v"] != collections.TypedStorageOwnerColumnPart {
+				t.Fatalf("non-null int64 field v owner=%q, want %q", owners["v"], collections.TypedStorageOwnerColumnPart)
+			}
+			if _, err := db.Exec(`INSERT INTO ` + tc.table + ` (n, v) VALUES (NULL, 1), (42, 2)`); err != nil {
+				t.Fatalf("INSERT: %v", err)
+			}
+		})
+	}
+}
