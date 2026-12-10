@@ -5535,3 +5535,39 @@ power-loss guarantees for OPFS.
   batch failure isolation, oversized MinLZ part background recompression, and
   concurrent reads + snapshot pins during background L0-to-L1 compaction and
   eager `ColumnAssetGC`.
+
+### Immutable `ColumnSplit` (`T3CS`) Asset and `objstore.BuildSplitSetFromParquet` (#7062)
+
+- `TreeDB/collections/column_split_tca_test.go`
+  (`TestColumnSplit_AllSixTypesRoundTripAndBounds`,
+  `TestColumnSplit_EmptySplitRoundTrip`,
+  `TestColumnSplit_Int64ExtremeValuesAndBucketBaseSafety`,
+  `TestColumnSplit_RLEGroupByParityWithTextV3`,
+  `TestColumnSplit_ZoneMapTighteningAndMonotonicSlices`,
+  `TestColumnSplit_LazyProjectionByteCountingAndCoalescedPrefetch`,
+  `TestColumnSplit_CorruptAndTruncatedFailClosed`,
+  `TestColumnSplit_ConcurrentReadsRace`, and
+  `BenchmarkColumnSplitAutoCodec`):
+  verifies round-trip parity across all 6 typed-column encodings (`Int64`,
+  `Uint8`, `DictString` 1/2/4-byte IDs, `String`, `Bytes`, `StringMap`) routed
+  through shared `AutoCodec`, `BaseBucket` overflow/negative-timestamp safety
+  for bucketized `Int64` RLE runs, zero-`ReadAt` `TextV3Reader.GroupByCountRLE`
+  / `GroupByCountRLEPair` parity, zero-`ReadAt` zone-map tightening and
+  monotonic slice construction, 2-of-16 lazy column projection byte-counting
+  with single-read 64 KiB tail open and coalesced parallel block prefetch,
+  automatic lower-hex nibble packing, zero-allocation cached point reads,
+  fail-closed corruption/truncation (`ErrColumnSplitCorrupt`), and `-race`
+  concurrent reads.
+- `TreeDB/objstore/parquet_split_builder_test.go`
+  (`TestParquetSplitBuilder_EndToEndOTel16Col`,
+  `TestParquetSplitBuilder_AutoInferredSchemaAndTimePruning`,
+  `TestParquetSplitBuilder_ValidationErrors`,
+  `TestParquetSplitBuilder_Int96RepresentabilityAndBounds`, and
+  `BenchmarkBuildSplitSetFromParquet`):
+  verifies end-to-end parallel Parquet ingestion with `SkipPageIndex` /
+  `SkipBloomFilters`, multi-key split sorting, hot `cols.tcs` + cold
+  `extra.tcs` + `text_v3.tca` generation, SHA-256 asset upload and atomic
+  `splitset.json` publication, `OpenSplitSet` (`DisableDataCache=true`) with
+  `PruneSplits`, `TextV3` phrase/infix/RLE group-by queries, cold row
+  materialization, auto-inferred schemas, and `INT96` nanosecond range
+  representability checks.

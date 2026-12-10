@@ -6498,3 +6498,104 @@ and `lexFilterOff+lexFilterLen == footerOff`; empty-lexicon assets have
   directly on compaction so reopened DBs answer metadata-direct and grouped
   aggregates without a rebuild pass.
 
+## Immutable Columnar Split Asset (`ColumnSplit` / `T3CS`)
+
+`TreeDB/collections/column_split_tca.go` defines an immutable, lazy-projected
+typed-column split asset (`.tcs`) optimized for object storage (`io.ReaderAt`
+HTTP 206 Range GETs) and direct composition with `T3IX` (`TextV3`) inverted
+indexes.
+
+### File Layout
+
+```text
++--------------------------------------------------+
+| Header (16 bytes)                                |
++--------------------------------------------------+
+| Column 0 AutoCodec Blocks [0 .. numBlocks-1]     |
+| Column 1 AutoCodec Blocks [0 .. numBlocks-1]     |
+| ...                                              |
+| Column C-1 AutoCodec Blocks [0 .. numBlocks-1]   |
++--------------------------------------------------+
+| AutoCodec-Encoded Binary Footer (CRC32C covered) |
++--------------------------------------------------+
+| Trailer (24 bytes, CRC32C + magic "T3CS")        |
++--------------------------------------------------+
+```
+
+### Header (16 bytes, offset `0`)
+
+| Offset | Size | Field | Value / Notes |
+| --- | --- | --- | --- |
+| `0` | 4 | `magic` | ASCII `"T3CS"` |
+| `4` | 4 | `version` | `uint32(1)` |
+| `8` | 4 | `flags` | Reserved (`uint32(0)`, unknown bits fail closed) |
+| `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
+
+### Column Block Encodings (Routed Through Shared `AutoCodec`)
+
+Rows are grouped into fixed-size blocks of `blockRows` (default `4096`, max
+`1<<20`) and written contiguously per column so projecting a subset of columns
+fetches only those columns' block byte ranges. Every block's raw payload is
+encoded through `EncodeAutoBlock` (`Raw = 0`, `MinLZ = 1`, `ZSTD = 2`) with
+configurable writer-level and per-column `AutoCodecProfile` overrides
+(`AutoCodecSpeed`, `AutoCodecBalanced`, `AutoCodecDensity`), and decoded
+fail-closed via `DecodeAutoBlock` (enforcing `DefaultAutoCodecMaxDecodeBytes`):
+
+1. `ColumnSplitInt64` (`1`): zigzag-encoded uvarint initial value followed by
+   zigzag-encoded uvarint wraparound-safe deltas (`int64(uint64(v[i]) - uint64(v[i-1]))`);
+   footer records per-block `[MinInt64, MaxInt64]` zone maps and optional
+   bucketized `[]TextV3DocRun` (`Bucket = uint32(uint64(floorDiv(v, BucketDiv)) - uint64(BaseBucket))`)
+   keyed by signed `int64` `BaseBucket` so arbitrary int64 timestamps avoid
+   `uint32` overflow or negative truncation.
+2. `ColumnSplitUint8` (`2`): packed raw bytes (`rowsInBlock` bytes); footer
+   records per-block `[MinUint8, MaxUint8]` bounds and optional `[]TextV3DocRun`.
+3. `ColumnSplitDictString` (`3`): per-split lexicographically sorted dictionary
+   stored in the footer with 1-, 2-, or 4-byte little-endian ID blocks (`1` byte
+   for `<= 256` entries, `2` bytes for `<= 65536`, `4` bytes otherwise); footer
+   records per-block `[MinDictID, MaxDictID]` zone maps, optional `[]TextV3DocRun`
+   for zero-`ReadAt` `TextV3Reader.GroupByCountRLE` / `GroupByCountRLEPair`,
+   optional `PartitionRanges` (`DictID`, `[MinDoc, MaxDoc]`, optional int64
+   `[MinKey, MaxKey]` from `PartitionKeyColumn`), and optional companion uint8
+   per-dict-ID `[Min, Max]` bounds (`BoundsUint8Column`).
+4. `ColumnSplitString` (`4`) / `ColumnSplitBytes` (`5`): 1-byte block encoding
+   mode (`0` = plain `uvarint(len) || bytes`; `1` = automatic lower-hex nibble
+   packing `uvarint(len/2) || nibbles` when all non-empty values in the block
+   are even-length lowercase `[0-9a-f]` hex strings/bytes, unless disabled via
+   `DisableHexPack`).
+5. `ColumnSplitStringMap` (`6`): per-block sorted key dictionary (`numKeys` +
+   length-prefixed keys) followed by per-row sorted `(keyID, value)` pairs.
+
+### Footer, Trailer, and Fail-Closed Open
+
+- **Footer (`[footerOff, footerOff+footerLen)`):** `[codec:1B][rawLen:4B LE]`
+  followed by the `AutoCodec`-encoded binary schema, dictionaries, block
+  descriptors/zone maps, RLE run tables, partition ranges, and companion uint8
+  bounds. Validated against `footerCRC32C` prior to decompression; trailing
+  bytes or out-of-range offsets/IDs fail closed with `ErrColumnSplitCorrupt`.
+- **Trailer (last 24 bytes):** matches `T3IX` geometry verbatim:
+  - `[0:8]` `footerOff` (`uint64` LE)
+  - `[8:12]` `footerLen` (`uint32` LE)
+  - `[12:16]` `footerCRC32C` (`uint32` LE, Castagnoli CRC-32C over footer bytes)
+  - `[16:20]` `trailerCRC32C` (`uint32` LE, Castagnoli CRC-32C over `trailer[0:16] || trailer[20:24]`)
+  - `[20:24]` `magic` (`"T3CS"`)
+- **Single-read open & lazy projection:** `OpenColumnSplitReader` reads at most
+  the trailing 64 KiB in a single `ReadAt` when the footer fits (and validates
+  the offset-0 header when `size <= 64 KiB`). `ColumnSplitSession` provides
+  per-query block caching, coalesced parallel block prefetch
+  (`PrefetchColumnBlocks`, `PrefetchDocIDs`), zero-`ReadAt` zone-map tightening
+  (`TightenDocRangeInt64`, `TightenDocRangeUint8`, `TightenDocRangeDict`,
+  `BuildMonotonicSlices`), and zero-allocation typed point getters once cached.
+
+### Parquet-to-SplitSet Builder (`objstore.BuildSplitSetFromParquet`)
+
+`TreeDB/objstore/parquet_split_builder.go` ingests `.parquet` glob patterns in
+parallel (projecting only requested columns, inferring the `ColumnSplit` schema
+automatically when `ParquetSplitBuildOptions.Schema` is omitted), applies
+multi-key `SortKeys` ordering, partitions rows into immutable splits, emits
+content-addressed SHA-256 assets (`cols.tcs`, optional cold `extra.tcs` for
+`ColdColumns`, and optional `text_v3.tca` for `TextIndexColumn` in identical
+sorted docID order) to any `objstore.Backend`, populates `SplitDescriptor`
+pruning metadata (`MinTimestamp`, `MaxTimestamp`, `Services`), and atomically
+publishes `<prefix>/splitset.json` via `PublishSplitSetManifest`.
+
+
