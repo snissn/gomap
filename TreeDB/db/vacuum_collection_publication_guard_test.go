@@ -1819,7 +1819,7 @@ func loadPublicationGuardFixtureExports(importPaths []string) (map[string]string
 // fails closed until the header-only operations are audited again. TypeOf only
 // exposes type metadata; ValueOf/Elem preserve the original alias, and Set is
 // allowed only when its destination has no published-state alias.
-func (ta *publicationGuardTaintAnalysis) verifySource(relative, digest string) bool {
+func (ta *publicationGuardTaintAnalysis) verifySource(relative string, digests ...string) bool {
 	if verified, found := ta.verifiedSource[relative]; found {
 		return verified
 	}
@@ -1831,7 +1831,16 @@ func (ta *publicationGuardTaintAnalysis) verifySource(relative, digest string) b
 	} else {
 		err = os.ErrNotExist
 	}
-	verified := err == nil && fmt.Sprintf("%x", sha256.Sum256(content)) == digest
+	verified := false
+	if err == nil {
+		got := fmt.Sprintf("%x", sha256.Sum256(content))
+		for _, digest := range digests {
+			if got == digest {
+				verified = true
+				break
+			}
+		}
+	}
 	ta.verifiedSource[relative] = verified
 	return verified
 }
@@ -1972,14 +1981,20 @@ func (ta *publicationGuardTaintAnalysis) transparentCall(call *ast.CallExpr) boo
 	if fn := publicationGuardCalledFunc(call.Fun, ta.source.info); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "os" && fn.Name() == "IsNotExist" {
 		// Pinned underlyingErrorIs unwraps only concrete os wrappers and invokes
 		// only scalar syscall.Errno.Is; arbitrary error Is/Unwrap methods do not run.
-		var syscallSource, syscallDigest string
+		var syscallSource string
+		var syscallDigests []string
 		switch runtime.GOOS {
 		case "linux", "darwin":
-			syscallSource, syscallDigest = "syscall/syscall_unix.go", "31fd5823803feb47f4ea0f13d3e0db5bd3cc6e37467bbebd8abbba8467cb20a7"
+			syscallSource = "syscall/syscall_unix.go"
+			syscallDigests = []string{"31fd5823803feb47f4ea0f13d3e0db5bd3cc6e37467bbebd8abbba8467cb20a7"}
 		case "windows":
-			syscallSource, syscallDigest = "syscall/syscall_windows.go", "f1b22dde6bb980cf036561cee7ece968daa260cb622f32c96cebd52477b7a346"
+			syscallSource = "syscall/syscall_windows.go"
+			syscallDigests = []string{
+				"541677a2a1c76eb72e4b1ccee6831a0a68a6730bea0691dcdb1cdb0ddee6f3f3", // go1.26.0
+				"f1b22dde6bb980cf036561cee7ece968daa260cb622f32c96cebd52477b7a346", // go1.26.3
+			}
 		}
-		if syscallSource != "" && ta.verifySource("os/error.go", "f073f7fb0bad2cd69df450956b4a267b5ecfb519a9089d44fe6b6e2d6f766e18") && ta.verifySource("os/error_errno.go", "3894fbb36a02dbdb543c074a2d7d316be881861dd787bb7eec06a3c074ef650b") && ta.verifySource(syscallSource, syscallDigest) {
+		if syscallSource != "" && ta.verifySource("os/error.go", "f073f7fb0bad2cd69df450956b4a267b5ecfb519a9089d44fe6b6e2d6f766e18") && ta.verifySource("os/error_errno.go", "3894fbb36a02dbdb543c074a2d7d316be881861dd787bb7eec06a3c074ef650b") && ta.verifySource(syscallSource, syscallDigests...) {
 			return true
 		}
 	}
