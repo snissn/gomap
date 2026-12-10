@@ -16,6 +16,49 @@ type internalBaseDeltaMeta struct {
 	tailStart   int
 }
 
+func internalBaseDeltaSearchHeader(data []byte, count uint16) (prefixStart, prefixLen, footerStart int, baseChildID uint64, err error) {
+	if len(data) < NodeHeaderSize+internalBaseDeltaFooterTailSize {
+		return 0, 0, 0, 0, ErrCorruptedNode
+	}
+	tailStart := len(data) - internalBaseDeltaFooterTailSize
+	_ = data[tailStart+13]
+	lowLen := int(getUint16At(data, tailStart))
+	highLen := int(getUint16At(data, tailStart+2))
+	prefixLen = int(getUint16At(data, tailStart+4))
+
+	payloadLen := lowLen + highLen + prefixLen
+	if payloadLen > tailStart {
+		return 0, 0, 0, 0, ErrCorruptedNode
+	}
+	footerStart = tailStart - payloadLen
+	dirEnd := NodeHeaderSize + int(count)*DirectoryEntrySize
+	if footerStart < dirEnd {
+		return 0, 0, 0, 0, ErrCorruptedNode
+	}
+	prefixStart = tailStart - prefixLen
+	baseChildID = getUint64LEAt(data, tailStart+6)
+	return prefixStart, prefixLen, footerStart, baseChildID, nil
+}
+
+func internalBaseDeltaChildIDAtPtrRaw(body []byte, baseChildID uint64, ptr int, deltaWidth int, entryHeader int) (uint64, error) {
+	if ptr < NodeHeaderSize || ptr+entryHeader > len(body) {
+		return 0, ErrCorruptedNode
+	}
+	deltaStart := ptr + 2
+	if deltaWidth == 2 {
+		return baseChildID + uint64(getUint16At(body, deltaStart)), nil
+	}
+	return baseChildID + uint64(getUint32LEAt(body, deltaStart)), nil
+}
+
+func internalBaseDeltaChildIDAtIndexRaw(body []byte, count uint16, baseChildID uint64, idx int, deltaWidth int, entryHeader int) (uint64, error) {
+	if idx < 0 || idx >= int(count) {
+		return 0, ErrCorruptedNode
+	}
+	ptr := int(getUint16At(body, NodeHeaderSize+idx*DirectoryEntrySize))
+	return internalBaseDeltaChildIDAtPtrRaw(body, baseChildID, ptr, deltaWidth, entryHeader)
+}
+
 func (n *Node) internalBaseDeltaMeta() (internalBaseDeltaMeta, error) {
 	flags := n.rawFlags()
 	if n.internalMetaValid && n.internalMetaCount == n.Count() && n.internalMetaFlags == flags {
@@ -712,13 +755,13 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 	if count == 0 {
 		return 0, false, ErrCorruptedNode
 	}
-	fixedBE8 := len(key) == 8
-	targetBE8 := uint64(0)
-	if fixedBE8 {
-		targetBE8 = getUint64BEAt(key, 0)
-	}
 
 	if !n.internalBaseDelta() {
+		fixedBE8 := len(key) == 8
+		targetBE8 := uint64(0)
+		if fixedBE8 {
+			targetBE8 = getUint64BEAt(key, 0)
+		}
 		data := n.data
 		if count <= smallSearchThreshold {
 			lastIdx := -1
@@ -806,38 +849,37 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 		return getUint64LEAt(data, ptr+2), i > 0, nil
 	}
 
-	meta, err := n.internalBaseDeltaMeta()
+	data := n.data
+	prefixStart, prefixLen, footerStart, baseChildID, err := internalBaseDeltaSearchHeader(data, count)
 	if err != nil {
 		return 0, false, err
 	}
-	data := n.data
+	body := data[:footerStart]
 	deltaWidth, entryHeader := n.internalBaseDeltaEntryWidths()
 	keySuffix := key
-	if len(meta.prefix) > 0 {
-		prefixLen := len(meta.prefix)
+	if prefixLen > 0 {
+		prefix := data[prefixStart : prefixStart+prefixLen]
 		if len(key) < prefixLen {
-			cmp := bytes.Compare(meta.prefix[:len(key)], key)
+			cmp := bytes.Compare(prefix[:len(key)], key)
 			if cmp != 0 {
 				if cmp < 0 {
-					last := int(count) - 1
-					childID, err := n.internalBaseDeltaChildIDAtIndex(meta, last, deltaWidth, entryHeader)
+					childID, err := internalBaseDeltaChildIDAtIndexRaw(body, count, baseChildID, int(count)-1, deltaWidth, entryHeader)
 					return childID, true, err
 				}
-				childID, err := n.internalBaseDeltaChildIDAtIndex(meta, 0, deltaWidth, entryHeader)
+				childID, err := internalBaseDeltaChildIDAtIndexRaw(body, count, baseChildID, 0, deltaWidth, entryHeader)
 				return childID, false, err
 			}
 			// key is a strict prefix of all entry keys.
-			childID, err := n.internalBaseDeltaChildIDAtIndex(meta, 0, deltaWidth, entryHeader)
+			childID, err := internalBaseDeltaChildIDAtIndexRaw(body, count, baseChildID, 0, deltaWidth, entryHeader)
 			return childID, false, err
 		}
-		cmp := bytes.Compare(meta.prefix, key[:prefixLen])
+		cmp := bytes.Compare(prefix, key[:prefixLen])
 		if cmp != 0 {
 			if cmp < 0 {
-				last := int(count) - 1
-				childID, err := n.internalBaseDeltaChildIDAtIndex(meta, last, deltaWidth, entryHeader)
+				childID, err := internalBaseDeltaChildIDAtIndexRaw(body, count, baseChildID, int(count)-1, deltaWidth, entryHeader)
 				return childID, true, err
 			}
-			childID, err := n.internalBaseDeltaChildIDAtIndex(meta, 0, deltaWidth, entryHeader)
+			childID, err := internalBaseDeltaChildIDAtIndexRaw(body, count, baseChildID, 0, deltaWidth, entryHeader)
 			return childID, false, err
 		}
 		keySuffix = key[prefixLen:]
@@ -847,187 +889,257 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 
 	if count <= smallSearchThreshold {
 		last := -1
-		lastChildID := uint64(0)
+		lastPtr := 0
 		switch keySuffixLen {
 		case 1:
 			keyByte := keySuffix[0]
 			for i := 0; i < int(count); i++ {
-				offset := getUint16At(data, NodeHeaderSize+i*2)
-				ptr := int(offset)
-				if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-				suffixLen := int(getUint16At(data, ptr))
+				suffixLen := int(getUint16At(body, ptr))
 				suffixStart := ptr + entryHeader
 				suffixEnd := suffixStart + suffixLen
-				if suffixLen < 0 || suffixEnd > meta.footerStart {
+				if suffixEnd > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-
-				var cmp int
 				if suffixLen == 1 {
-					a := data[suffixStart]
-					if a < keyByte {
-						cmp = -1
-					} else if a > keyByte {
-						cmp = 1
+					if body[suffixStart] <= keyByte {
+						last = i
+						lastPtr = ptr
+						continue
 					}
-				} else {
-					cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
+					break
 				}
-				if cmp <= 0 {
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 					last = i
-					childID, err := n.internalBaseDeltaChildIDAtPtr(meta, ptr, deltaWidth, entryHeader)
-					if err != nil {
-						return 0, false, err
-					}
-					lastChildID = childID
+					lastPtr = ptr
 					continue
 				}
 				break
 			}
 		case 2:
-			keyU16 := binary.BigEndian.Uint16(keySuffix)
+			keyU16 := getUint16BEAt(keySuffix, 0)
 			for i := 0; i < int(count); i++ {
-				offset := getUint16At(data, NodeHeaderSize+i*2)
-				ptr := int(offset)
-				if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-				suffixLen := int(getUint16At(data, ptr))
+				suffixLen := int(getUint16At(body, ptr))
 				suffixStart := ptr + entryHeader
 				suffixEnd := suffixStart + suffixLen
-				if suffixLen < 0 || suffixEnd > meta.footerStart {
+				if suffixEnd > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-
-				var cmp int
 				if suffixLen == 2 {
-					a := binary.BigEndian.Uint16(data[suffixStart : suffixStart+2])
-					if a < keyU16 {
-						cmp = -1
-					} else if a > keyU16 {
-						cmp = 1
+					if getUint16BEAt(body, suffixStart) <= keyU16 {
+						last = i
+						lastPtr = ptr
+						continue
 					}
-				} else {
-					cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
+					break
 				}
-				if cmp <= 0 {
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 					last = i
-					childID, err := n.internalBaseDeltaChildIDAtPtr(meta, ptr, deltaWidth, entryHeader)
-					if err != nil {
-						return 0, false, err
+					lastPtr = ptr
+					continue
+				}
+				break
+			}
+		case 3:
+			keyU32 := uint32(keySuffix[0])<<16 | uint32(getUint16BEAt(keySuffix, 1))
+			for i := 0; i < int(count); i++ {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				suffixLen := int(getUint16At(body, ptr))
+				suffixStart := ptr + entryHeader
+				suffixEnd := suffixStart + suffixLen
+				if suffixEnd > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				if suffixLen == 3 {
+					if uint32(body[suffixStart])<<16|uint32(getUint16BEAt(body, suffixStart+1)) <= keyU32 {
+						last = i
+						lastPtr = ptr
+						continue
 					}
-					lastChildID = childID
+					break
+				}
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+					last = i
+					lastPtr = ptr
 					continue
 				}
 				break
 			}
 		case 4:
-			keyU32 := binary.BigEndian.Uint32(keySuffix)
+			keyU32 := getUint32BEAt(keySuffix, 0)
 			for i := 0; i < int(count); i++ {
-				offset := getUint16At(data, NodeHeaderSize+i*2)
-				ptr := int(offset)
-				if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-				suffixLen := int(getUint16At(data, ptr))
+				suffixLen := int(getUint16At(body, ptr))
 				suffixStart := ptr + entryHeader
 				suffixEnd := suffixStart + suffixLen
-				if suffixLen < 0 || suffixEnd > meta.footerStart {
+				if suffixEnd > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-
-				var cmp int
 				if suffixLen == 4 {
-					a := binary.BigEndian.Uint32(data[suffixStart : suffixStart+4])
-					if a < keyU32 {
-						cmp = -1
-					} else if a > keyU32 {
-						cmp = 1
+					if getUint32BEAt(body, suffixStart) <= keyU32 {
+						last = i
+						lastPtr = ptr
+						continue
 					}
-				} else {
-					cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
+					break
 				}
-				if cmp <= 0 {
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 					last = i
-					childID, err := n.internalBaseDeltaChildIDAtPtr(meta, ptr, deltaWidth, entryHeader)
-					if err != nil {
-						return 0, false, err
+					lastPtr = ptr
+					continue
+				}
+				break
+			}
+		case 5:
+			keyU64 := uint64(keySuffix[0])<<32 | uint64(getUint32BEAt(keySuffix, 1))
+			for i := 0; i < int(count); i++ {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				suffixLen := int(getUint16At(body, ptr))
+				suffixStart := ptr + entryHeader
+				suffixEnd := suffixStart + suffixLen
+				if suffixEnd > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				if suffixLen == 5 {
+					if uint64(body[suffixStart])<<32|uint64(getUint32BEAt(body, suffixStart+1)) <= keyU64 {
+						last = i
+						lastPtr = ptr
+						continue
 					}
-					lastChildID = childID
+					break
+				}
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+					last = i
+					lastPtr = ptr
+					continue
+				}
+				break
+			}
+		case 6:
+			keyU64 := uint64(getUint16BEAt(keySuffix, 0))<<32 | uint64(getUint32BEAt(keySuffix, 2))
+			for i := 0; i < int(count); i++ {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				suffixLen := int(getUint16At(body, ptr))
+				suffixStart := ptr + entryHeader
+				suffixEnd := suffixStart + suffixLen
+				if suffixEnd > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				if suffixLen == 6 {
+					if uint64(getUint16BEAt(body, suffixStart))<<32|uint64(getUint32BEAt(body, suffixStart+2)) <= keyU64 {
+						last = i
+						lastPtr = ptr
+						continue
+					}
+					break
+				}
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+					last = i
+					lastPtr = ptr
+					continue
+				}
+				break
+			}
+		case 7:
+			keyU64 := uint64(keySuffix[0])<<48 | uint64(getUint16BEAt(keySuffix, 1))<<32 | uint64(getUint32BEAt(keySuffix, 3))
+			for i := 0; i < int(count); i++ {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				suffixLen := int(getUint16At(body, ptr))
+				suffixStart := ptr + entryHeader
+				suffixEnd := suffixStart + suffixLen
+				if suffixEnd > footerStart {
+					return 0, false, ErrCorruptedNode
+				}
+				if suffixLen == 7 {
+					if uint64(body[suffixStart])<<48|uint64(getUint16BEAt(body, suffixStart+1))<<32|uint64(getUint32BEAt(body, suffixStart+3)) <= keyU64 {
+						last = i
+						lastPtr = ptr
+						continue
+					}
+					break
+				}
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+					last = i
+					lastPtr = ptr
 					continue
 				}
 				break
 			}
 		case 8:
-			keyU64 := binary.BigEndian.Uint64(keySuffix)
+			keyU64 := getUint64BEAt(keySuffix, 0)
 			for i := 0; i < int(count); i++ {
-				offset := getUint16At(data, NodeHeaderSize+i*2)
-				ptr := int(offset)
-				if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-				suffixLen := int(getUint16At(data, ptr))
+				suffixLen := int(getUint16At(body, ptr))
 				suffixStart := ptr + entryHeader
 				suffixEnd := suffixStart + suffixLen
-				if suffixLen < 0 || suffixEnd > meta.footerStart {
+				if suffixEnd > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-
-				var cmp int
 				if suffixLen == 8 {
-					a := getUint64BEAt(data, suffixStart)
-					if a < keyU64 {
-						cmp = -1
-					} else if a > keyU64 {
-						cmp = 1
+					if getUint64BEAt(body, suffixStart) <= keyU64 {
+						last = i
+						lastPtr = ptr
+						continue
 					}
-				} else {
-					cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
+					break
 				}
-				if cmp <= 0 {
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 					last = i
-					childID, err := n.internalBaseDeltaChildIDAtPtr(meta, ptr, deltaWidth, entryHeader)
-					if err != nil {
-						return 0, false, err
-					}
-					lastChildID = childID
+					lastPtr = ptr
 					continue
 				}
 				break
 			}
 		default:
 			for i := 0; i < int(count); i++ {
-				offset := getUint16At(data, NodeHeaderSize+i*2)
-				ptr := int(offset)
-				if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+				ptr := int(getUint16At(body, NodeHeaderSize+i*2))
+				if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-				suffixLen := int(getUint16At(data, ptr))
+				suffixLen := int(getUint16At(body, ptr))
 				suffixStart := ptr + entryHeader
 				suffixEnd := suffixStart + suffixLen
-				if suffixLen < 0 || suffixEnd > meta.footerStart {
+				if suffixEnd > footerStart {
 					return 0, false, ErrCorruptedNode
 				}
-
-				cmp := bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
-				if cmp <= 0 {
+				if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 					last = i
-					childID, err := n.internalBaseDeltaChildIDAtPtr(meta, ptr, deltaWidth, entryHeader)
-					if err != nil {
-						return 0, false, err
-					}
-					lastChildID = childID
+					lastPtr = ptr
 					continue
 				}
 				break
 			}
 		}
 		if last >= 0 {
-			return lastChildID, true, nil
+			childID, err := internalBaseDeltaChildIDAtPtrRaw(body, baseChildID, lastPtr, deltaWidth, entryHeader)
+			return childID, true, err
 		}
-		childID, err := n.internalBaseDeltaChildIDAtIndex(meta, 0, deltaWidth, entryHeader)
+		childID, err := internalBaseDeltaChildIDAtIndexRaw(body, count, baseChildID, 0, deltaWidth, entryHeader)
 		return childID, false, err
 	}
 
@@ -1037,129 +1149,205 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 		keyByte := keySuffix[0]
 		for i < j {
 			h := int(uint(i+j) >> 1)
-			offset := getUint16At(data, NodeHeaderSize+h*2)
-			ptr := int(offset)
-			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-			suffixLen := int(getUint16At(data, ptr))
+			suffixLen := int(getUint16At(body, ptr))
 			suffixStart := ptr + entryHeader
 			suffixEnd := suffixStart + suffixLen
-			if suffixLen < 0 || suffixEnd > meta.footerStart {
+			if suffixEnd > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-
-			var cmp int
 			if suffixLen == 1 {
-				a := data[suffixStart]
-				if a < keyByte {
-					cmp = -1
-				} else if a > keyByte {
-					cmp = 1
+				if body[suffixStart] <= keyByte {
+					i = h + 1
+				} else {
+					j = h
 				}
-			} else {
-				cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
-			}
-			if cmp <= 0 {
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 				i = h + 1
 			} else {
 				j = h
 			}
 		}
 	case 2:
-		keyU16 := binary.BigEndian.Uint16(keySuffix)
+		keyU16 := getUint16BEAt(keySuffix, 0)
 		for i < j {
 			h := int(uint(i+j) >> 1)
-			offset := getUint16At(data, NodeHeaderSize+h*2)
-			ptr := int(offset)
-			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-			suffixLen := int(getUint16At(data, ptr))
+			suffixLen := int(getUint16At(body, ptr))
 			suffixStart := ptr + entryHeader
 			suffixEnd := suffixStart + suffixLen
-			if suffixLen < 0 || suffixEnd > meta.footerStart {
+			if suffixEnd > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-
-			var cmp int
 			if suffixLen == 2 {
-				a := binary.BigEndian.Uint16(data[suffixStart : suffixStart+2])
-				if a < keyU16 {
-					cmp = -1
-				} else if a > keyU16 {
-					cmp = 1
+				if getUint16BEAt(body, suffixStart) <= keyU16 {
+					i = h + 1
+				} else {
+					j = h
 				}
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+				i = h + 1
 			} else {
-				cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
+				j = h
 			}
-			if cmp <= 0 {
+		}
+	case 3:
+		keyU32 := uint32(keySuffix[0])<<16 | uint32(getUint16BEAt(keySuffix, 1))
+		for i < j {
+			h := int(uint(i+j) >> 1)
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			suffixLen := int(getUint16At(body, ptr))
+			suffixStart := ptr + entryHeader
+			suffixEnd := suffixStart + suffixLen
+			if suffixEnd > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			if suffixLen == 3 {
+				if uint32(body[suffixStart])<<16|uint32(getUint16BEAt(body, suffixStart+1)) <= keyU32 {
+					i = h + 1
+				} else {
+					j = h
+				}
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 				i = h + 1
 			} else {
 				j = h
 			}
 		}
 	case 4:
-		keyU32 := binary.BigEndian.Uint32(keySuffix)
+		keyU32 := getUint32BEAt(keySuffix, 0)
 		for i < j {
 			h := int(uint(i+j) >> 1)
-			offset := getUint16At(data, NodeHeaderSize+h*2)
-			ptr := int(offset)
-			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-			suffixLen := int(getUint16At(data, ptr))
+			suffixLen := int(getUint16At(body, ptr))
 			suffixStart := ptr + entryHeader
 			suffixEnd := suffixStart + suffixLen
-			if suffixLen < 0 || suffixEnd > meta.footerStart {
+			if suffixEnd > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-
-			var cmp int
 			if suffixLen == 4 {
-				a := binary.BigEndian.Uint32(data[suffixStart : suffixStart+4])
-				if a < keyU32 {
-					cmp = -1
-				} else if a > keyU32 {
-					cmp = 1
+				if getUint32BEAt(body, suffixStart) <= keyU32 {
+					i = h + 1
+				} else {
+					j = h
 				}
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+				i = h + 1
 			} else {
-				cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
+				j = h
 			}
-			if cmp <= 0 {
+		}
+	case 5:
+		keyU64 := uint64(keySuffix[0])<<32 | uint64(getUint32BEAt(keySuffix, 1))
+		for i < j {
+			h := int(uint(i+j) >> 1)
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			suffixLen := int(getUint16At(body, ptr))
+			suffixStart := ptr + entryHeader
+			suffixEnd := suffixStart + suffixLen
+			if suffixEnd > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			if suffixLen == 5 {
+				if uint64(body[suffixStart])<<32|uint64(getUint32BEAt(body, suffixStart+1)) <= keyU64 {
+					i = h + 1
+				} else {
+					j = h
+				}
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+				i = h + 1
+			} else {
+				j = h
+			}
+		}
+	case 6:
+		keyU64 := uint64(getUint16BEAt(keySuffix, 0))<<32 | uint64(getUint32BEAt(keySuffix, 2))
+		for i < j {
+			h := int(uint(i+j) >> 1)
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			suffixLen := int(getUint16At(body, ptr))
+			suffixStart := ptr + entryHeader
+			suffixEnd := suffixStart + suffixLen
+			if suffixEnd > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			if suffixLen == 6 {
+				if uint64(getUint16BEAt(body, suffixStart))<<32|uint64(getUint32BEAt(body, suffixStart+2)) <= keyU64 {
+					i = h + 1
+				} else {
+					j = h
+				}
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
+				i = h + 1
+			} else {
+				j = h
+			}
+		}
+	case 7:
+		keyU64 := uint64(keySuffix[0])<<48 | uint64(getUint16BEAt(keySuffix, 1))<<32 | uint64(getUint32BEAt(keySuffix, 3))
+		for i < j {
+			h := int(uint(i+j) >> 1)
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			suffixLen := int(getUint16At(body, ptr))
+			suffixStart := ptr + entryHeader
+			suffixEnd := suffixStart + suffixLen
+			if suffixEnd > footerStart {
+				return 0, false, ErrCorruptedNode
+			}
+			if suffixLen == 7 {
+				if uint64(body[suffixStart])<<48|uint64(getUint16BEAt(body, suffixStart+1))<<32|uint64(getUint32BEAt(body, suffixStart+3)) <= keyU64 {
+					i = h + 1
+				} else {
+					j = h
+				}
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 				i = h + 1
 			} else {
 				j = h
 			}
 		}
 	case 8:
-		keyU64 := binary.BigEndian.Uint64(keySuffix)
+		keyU64 := getUint64BEAt(keySuffix, 0)
 		for i < j {
 			h := int(uint(i+j) >> 1)
-			offset := getUint16At(data, NodeHeaderSize+h*2)
-			ptr := int(offset)
-			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-			suffixLen := int(getUint16At(data, ptr))
+			suffixLen := int(getUint16At(body, ptr))
 			suffixStart := ptr + entryHeader
 			suffixEnd := suffixStart + suffixLen
-			if suffixLen < 0 || suffixEnd > meta.footerStart {
+			if suffixEnd > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-
-			var cmp int
 			if suffixLen == 8 {
-				a := getUint64BEAt(data, suffixStart)
-				if a < keyU64 {
-					cmp = -1
-				} else if a > keyU64 {
-					cmp = 1
+				if getUint64BEAt(body, suffixStart) <= keyU64 {
+					i = h + 1
+				} else {
+					j = h
 				}
-			} else {
-				cmp = bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
-			}
-			if cmp <= 0 {
+			} else if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 				i = h + 1
 			} else {
 				j = h
@@ -1168,20 +1356,17 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 	default:
 		for i < j {
 			h := int(uint(i+j) >> 1)
-			offset := getUint16At(data, NodeHeaderSize+h*2)
-			ptr := int(offset)
-			if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+			ptr := int(getUint16At(body, NodeHeaderSize+h*2))
+			if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-			suffixLen := int(getUint16At(data, ptr))
+			suffixLen := int(getUint16At(body, ptr))
 			suffixStart := ptr + entryHeader
 			suffixEnd := suffixStart + suffixLen
-			if suffixLen < 0 || suffixEnd > meta.footerStart {
+			if suffixEnd > footerStart {
 				return 0, false, ErrCorruptedNode
 			}
-
-			cmp := bytes.Compare(data[suffixStart:suffixEnd], keySuffix)
-			if cmp <= 0 {
+			if bytes.Compare(body[suffixStart:suffixEnd], keySuffix) <= 0 {
 				i = h + 1
 			} else {
 				j = h
@@ -1190,25 +1375,25 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 	}
 
 	if i > 0 {
-		ptr := int(getUint16At(data, NodeHeaderSize+(i-1)*DirectoryEntrySize))
-		if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+		ptr := int(getUint16At(body, NodeHeaderSize+(i-1)*DirectoryEntrySize))
+		if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 			return 0, false, ErrCorruptedNode
 		}
 		deltaStart := ptr + 2
 		if deltaWidth == 2 {
-			return meta.baseChildID + uint64(getUint16At(data, deltaStart)), true, nil
+			return baseChildID + uint64(getUint16At(body, deltaStart)), true, nil
 		}
-		return meta.baseChildID + uint64(binary.LittleEndian.Uint32(data[deltaStart:deltaStart+4])), true, nil
+		return baseChildID + uint64(getUint32LEAt(body, deltaStart)), true, nil
 	}
-	ptr := int(getUint16At(data, NodeHeaderSize))
-	if ptr < NodeHeaderSize || ptr+entryHeader > meta.footerStart {
+	ptr := int(getUint16At(body, NodeHeaderSize))
+	if ptr < NodeHeaderSize || ptr+entryHeader > footerStart {
 		return 0, false, ErrCorruptedNode
 	}
 	deltaStart := ptr + 2
 	if deltaWidth == 2 {
-		return meta.baseChildID + uint64(getUint16At(data, deltaStart)), false, nil
+		return baseChildID + uint64(getUint16At(body, deltaStart)), false, nil
 	}
-	return meta.baseChildID + uint64(binary.LittleEndian.Uint32(data[deltaStart:deltaStart+4])), false, nil
+	return baseChildID + uint64(getUint32LEAt(body, deltaStart)), false, nil
 }
 
 func (n *Node) SearchInternalChildRef(key []byte) (childRef page.ChildRef, found bool, err error) {
