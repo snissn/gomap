@@ -32,11 +32,6 @@ func TestPagerInternalRouteCache_PutGetInvalidate(t *testing.T) {
 		t.Fatalf("GetInternalRoute(%d) = %v, want %v", pid, got, entry)
 	}
 
-	rv := p.BeginReadView()
-	if got := rv.GetInternalRoute(pid); got != entry {
-		t.Fatalf("ReadView.GetInternalRoute(%d) = %v, want %v", pid, got, entry)
-	}
-
 	// Write must invalidate.
 	buf := make([]byte, page.PageSize)
 	if err := p.Write(pid, buf); err != nil {
@@ -101,10 +96,9 @@ func TestPagerInternalRouteCache_ConcurrentRace(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 200; i++ {
 				pid := uint64((i % 12) + 2)
-				rv := p.BeginReadView()
-				_ = rv.GetInternalRoute(pid)
-				_, _ = rv.Get(pid)
-				_ = rv.IsVerified(pid)
+				_ = p.GetInternalRoute(pid)
+				_, _ = p.Get(pid)
+				_ = p.IsVerified(pid)
 				p.PutInternalRoute(pid, &InternalRouteEntry{
 					PageID:   pid,
 					KeysBE8:  []uint64{1, 2, 3},

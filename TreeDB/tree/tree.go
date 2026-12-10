@@ -622,42 +622,6 @@ func (t *Tree) loadNodeViewWithLoadKind(pageID uint64, verifyAlways bool, iterat
 	return n, nil
 }
 
-func (t *Tree) loadNodeViewWithReadViewInto(dst *node.Node, rv *pager.ReadView, pageID uint64, verifyAlways bool) error {
-	if t == nil {
-		return errors.New("missing tree")
-	}
-	if t.pager == nil {
-		return errors.New("missing pager")
-	}
-	if t.pageNamespace != 0 && pageID < t.pageNamespace+2 {
-		return fmt.Errorf("page %d outside selected bank namespace", pageID)
-	}
-	if t.pageLimit != 0 && (pageID < 2 || pageID >= t.pageLimit) {
-		return fmt.Errorf("page %d outside selected root extent %d", pageID, t.pageLimit)
-	}
-	mappingID := pageID
-	if t.primaryLocal {
-		mappingID -= page.PrimaryBankNamespace
-	}
-	data, err := rv.Get(mappingID)
-	if err != nil {
-		return err
-	}
-	if t.pageNamespace != 0 && page.DecodeHeader(data).PageID != pageID {
-		return fmt.Errorf("bank page identity mismatch: %d", pageID)
-	}
-	node.InitFreshNodeView(dst, data)
-	if verifyAlways || !rv.IsVerified(mappingID) {
-		if !dst.VerifyChecksum() {
-			return fmt.Errorf("checksum mismatch on page %d", pageID)
-		}
-		if !verifyAlways {
-			t.pager.MarkVerified(mappingID)
-		}
-	}
-	return nil
-}
-
 func (t *Tree) loadNodeViewWithLoadKindInto(dst *node.Node, pageID uint64, verifyAlways bool, iterator bool) error {
 	if t == nil {
 		return errors.New("missing tree")
@@ -1127,10 +1091,8 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 	}
 	currRef := page.PageChildRef(t.rootPageID)
 	verifyAlways := false
-	var rv pager.ReadView
 	if t.pager != nil {
 		verifyAlways = t.pager.VerifyOnRead()
-		rv = t.pager.BeginReadView()
 	}
 	routeCacheFast := t.pager != nil && !verifyAlways && t.pageNamespace == 0 && t.pageLimit == 0 && !t.primaryLocal
 	isBE8 := len(key) == 8
@@ -1141,7 +1103,7 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {
 		if routeCacheFast && currRef.Kind == page.ChildRefPage && isBE8 {
-			if e := rv.GetInternalRoute(currRef.Page); e != nil && len(e.KeysBE8) > 0 {
+			if e := t.pager.GetInternalRoute(currRef.Page); e != nil && len(e.KeysBE8) > 0 {
 				if depth == 0 && e.HasFence {
 					if len(e.FenceLow) > 0 && compareTreeKey(key, e.FenceLow) < 0 {
 						return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, ErrKeyNotFound
@@ -1269,11 +1231,7 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 		}
 
 		if !loadedLeafRef {
-			if currRef.Kind == page.ChildRefPage && t.pager != nil {
-				if err := t.loadNodeViewWithReadViewInto(&n, &rv, currRef.Page, verifyAlways); err != nil {
-					return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
-				}
-			} else if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
+			if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
 				return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
 			}
 		}

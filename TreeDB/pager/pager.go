@@ -55,19 +55,6 @@ type InternalRouteEntry struct {
 	FenceHigh []byte
 }
 
-// ReadView caches the lock-free mmap chunk slice, page limit, and verified
-// bitset pointer for a single B+Tree traversal to avoid redundant atomic loads
-// on each level of descent.
-type ReadView struct {
-	p         *Pager
-	chunks    [][]byte
-	chunkSize int64
-	pageBase  uint64
-	limit     uint64
-	verified  *verifiedBitset
-	fast      bool
-}
-
 type OpenOptions struct {
 	// MmapPopulate enables MAP_POPULATE on Linux to pre-fault page tables for
 	// mmapped index chunks (best-effort; ignored on non-Linux).
@@ -1108,7 +1095,10 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	}
 	if isPrimaryBankID(pageID) {
 		if companion := p.primaryBanks.Load(); companion != nil {
-			companion.PutInternalRoute(pageID-page.PrimaryBankNamespace, entry)
+			bankLocalID := pageID - page.PrimaryBankNamespace
+			cloned := *entry
+			cloned.PageID = bankLocalID
+			companion.PutInternalRoute(bankLocalID, &cloned)
 		}
 		return
 	}
@@ -1154,72 +1144,6 @@ func (p *Pager) ClearInternalRouteCache() {
 	for i := range p.routeCache {
 		p.routeCache[i].Store(nil)
 	}
-}
-
-// BeginReadView captures the current lock-free mmap chunks, page limit, and
-// verified bitset pointer for a single traversal.
-func (p *Pager) BeginReadView() ReadView {
-	if p == nil {
-		return ReadView{}
-	}
-	if p.immutableReadRoots.retention == nil {
-		limit := p.numPages.Load()
-		if cl := p.atomicChunks.Load(); cl != nil {
-			return ReadView{
-				p:         p,
-				chunks:    cl.data,
-				chunkSize: p.chunkSize,
-				pageBase:  p.pageIDBase,
-				limit:     limit,
-				verified:  p.verified.Load(),
-				fast:      true,
-			}
-		}
-	}
-	return ReadView{p: p}
-}
-
-// Get returns the page slice for pageID using the hoisted mmap chunk view when
-// possible, falling back to Pager.Get on growth or non-local namespaces.
-func (rv *ReadView) Get(pageID uint64) ([]byte, error) {
-	if rv.fast && pageID < PrimaryReadRootLocalBaseV6 && pageID >= rv.pageBase && pageID < rv.limit {
-		localID := pageID - rv.pageBase
-		byteOffset := int64(localID) * int64(page.PageSize)
-		chunkIdx := int(byteOffset / rv.chunkSize)
-		if chunkIdx < len(rv.chunks) {
-			offsetInChunk := byteOffset % rv.chunkSize
-			return rv.chunks[chunkIdx][offsetInChunk : offsetInChunk+page.PageSize], nil
-		}
-	}
-	return rv.p.Get(pageID)
-}
-
-// IsVerified checks the hoisted verified bitset when possible, falling back to
-// Pager.IsVerified otherwise.
-func (rv *ReadView) IsVerified(pageID uint64) bool {
-	if rv.fast && rv.verified != nil && pageID < PrimaryReadRootLocalBaseV6 && pageID >= rv.pageBase {
-		localID := pageID - rv.pageBase
-		chunkIdx := int(localID / verifiedChunkPages)
-		if chunkIdx < len(rv.verified.chunks) {
-			wordIdx := (localID % verifiedChunkPages) / 64
-			bit := uint64(1) << (localID % 64)
-			return (atomic.LoadUint64(&rv.verified.chunks[chunkIdx][wordIdx]) & bit) != 0
-		}
-	}
-	return rv.p.IsVerified(pageID)
-}
-
-// GetInternalRoute looks up the lock-free internal routing cache for pageID.
-func (rv *ReadView) GetInternalRoute(pageID uint64) *InternalRouteEntry {
-	if rv.fast && pageID < PrimaryReadRootLocalBaseV6 && pageID >= rv.pageBase {
-		localID := pageID - rv.pageBase
-		e := rv.p.routeCache[localID&(internalRouteCacheSize-1)].Load()
-		if e != nil && e.PageID == pageID {
-			return e
-		}
-		return nil
-	}
-	return rv.p.GetInternalRoute(pageID)
 }
 
 // PrefetchPage issues a best-effort prefetch hint for the chunk containing
