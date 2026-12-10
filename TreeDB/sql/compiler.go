@@ -468,11 +468,20 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			}
 			if cs := c.meta.Options.ColumnStore; cs != nil && cs.Enabled && len(cs.Columns) > 0 &&
 				(c.meta.Options.Engine == collections.EngineColumn || cs.OmitPrimaryKeyIndex) {
-				for _, col := range cs.Columns {
-					colName := col.Name
-					if colName == "" {
-						colName = col.Path
+				var expandNames []string
+				if c.meta.Options.DeclaredColumns != nil && len(*c.meta.Options.DeclaredColumns) > 0 {
+					expandNames = *c.meta.Options.DeclaredColumns
+				} else {
+					expandNames = make([]string, 0, len(cs.Columns))
+					for _, col := range cs.Columns {
+						colName := col.Name
+						if colName == "" {
+							colName = col.Path
+						}
+						expandNames = append(expandNames, colName)
 					}
+				}
+				for _, colName := range expandNames {
 					ident := &IdentExpr{Parts: []string{colName}}
 					qe, err := c.lowerExprWithGroup(ident, c.hasAgg, groupKeyNames)
 					if err != nil {

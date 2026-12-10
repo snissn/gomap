@@ -626,9 +626,25 @@ func TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity(t *testing.T) {
 				}
 				continue
 			}
-			// For deterministic single-row / unique-key queries (Q0-Q6, Q19, Q20, Q29), require exact match.
-			if idx <= 6 || idx == 19 || idx == 20 || idx == 29 {
+			// For deterministic queries (including Q23 SELECT * which has unique
+			// EventTime values in this fixture), require exact value equality.
+			if idx <= 6 || idx == 19 || idx == 20 || idx == 23 || idx == 29 {
 				t.Fatalf("Q%d result mismatch:\nhybrid=%v\ncolumn=%v", idx, hRows, cRows)
+			}
+			// For non-LIMIT grouped queries where ORDER BY can tie on equal counts,
+			// verify exact sorted multiset equality rather than ignoring value diffs.
+			if !strings.Contains(strings.ToUpper(qSQL), "LIMIT ") {
+				sortRows := func(rows [][]string) []string {
+					out := make([]string, len(rows))
+					for i, r := range rows {
+						out[i] = strings.Join(r, "\x00")
+					}
+					sort.Strings(out)
+					return out
+				}
+				if !reflect.DeepEqual(sortRows(hRows), sortRows(cRows)) {
+					t.Fatalf("Q%d multiset mismatch:\nhybrid=%v\ncolumn=%v", idx, hRows, cRows)
+				}
 			}
 		}
 	}

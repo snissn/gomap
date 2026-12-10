@@ -5620,3 +5620,30 @@ power-loss guarantees for OPFS.
   builds in both `QueryContext` and `StreamSelectParams` (0 QRBG cache activity)
   while a 6-column table with 12 distinct name/path lookup aliases still uses
   the QueryReady cache.
+
+### Typed-Column Int64 Stats v2, Global Sort-Merged Compaction, and Column Engine (#7115)
+
+- `TreeDB/internal/typedcolumn/stats_test.go`
+  (`TestColumnStatsInt128SumOverflowRoundTrip`):
+  verifies `Int64StatsPayloadVersionV2 = 2` wire round-trip for overflowing
+  64-bit integer sums (`HasSum128`, `Sum128Lo`, `Sum128Hi`), backwards
+  compatibility with v1 payloads, preserved strict `int64` `SumValid`/`CanAnswer`
+  contracts, and fail-closed block-to-part 128-bit sum consistency validation.
+- `TreeDB/query/exec_columnar_meta_test.go`
+  (`TestColumnarMetadataAggs_OverflowInt64AvgAndDateMinMax`,
+  `TestColumnarExplainAndStats_PartsTotalAndPruned`):
+  verifies metadata-only `AVG(UserID)` on overflowing 64-bit sums, dictionary-backed
+  string `MIN`/`MAX` (`EventDate`, nullable `OptDate`), and populated
+  `PartsTotal`/`PartsPruned`/`RowsExamined` counters.
+- `TreeDB/collections/column_store_compaction_global_sort_test.go`
+  (`TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity`,
+  `TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget`,
+  `TestCompactSortBucketIncrementalEstimatedBytes`):
+  verifies bounded-memory 3-phase global sort-merged L0→L1 compaction (with and
+  without primary-key index), multi-pass capped fan-in external run merges under
+  tight memory budgets, incremental bucket byte accounting, disjoint sort-key
+  zone maps (`PartsPruned > 0`), and post-GC reopen durability.
+- `cmd/clickbench_treedb/main_test.go`
+  (`TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity`):
+  verifies 43/43 ClickBench query execution and parity for `-engine column` with
+  `-omit-pk-index` and `-compact`, including 105-column `Q23 SELECT *`.

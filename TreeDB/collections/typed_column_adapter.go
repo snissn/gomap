@@ -11541,6 +11541,9 @@ func typedColumnAdapterParseMetadataSummary(raw []byte, needIntStats bool, strin
 			if len(partStats.Int64) > 0 {
 				out.IntStats = make(map[string]typedColumnAdapterInt64MetaStat, len(partStats.Int64))
 				for name, st := range partStats.Int64 {
+					if err := typedcolumn.ValidateInt64ColumnStatsBlockTotals(st); err != nil {
+						return out, err
+					}
 					out.IntStats[name] = typedColumnAdapterInt64MetaStat{
 						ValueCount: st.ValueCount,
 						SumValid:   st.SumValid,

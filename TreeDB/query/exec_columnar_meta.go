@@ -80,12 +80,6 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 	if maxScan > 0 && res.RowsExamined > maxScan {
 		return nil, false, ErrScanLimitExceeded
 	}
-	stats.RowsExamined = res.RowsExamined
-	stats.PrimaryDocsRead = 0
-	stats.FullDocsMaterialized = 0
-	stats.GroupsCreated = 1
-	stats.PartsTotal = res.PartsScanned
-	stats.PartsPruned = res.PartsScanned
 	tup := make([]Value, len(res.Values))
 	for i, v := range res.Values {
 		if !v.HasValue {
@@ -101,6 +95,12 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 			tup[i] = Int64Value(v.Int64)
 		}
 	}
+	stats.RowsExamined = res.RowsExamined
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	stats.GroupsCreated = 1
+	stats.PartsTotal = res.PartsScanned
+	stats.PartsPruned = res.PartsScanned
 	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
 	return rows, true, err
 }

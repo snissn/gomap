@@ -412,13 +412,11 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 		if err != nil {
 			return rep, fmt.Errorf("global sort-merged compaction: %w", err)
 		}
-		if cStats.Compacted {
-			if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
-				return rep, fmt.Errorf("advance durable fallback after compaction: %w", err)
-			}
-			if _, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{}); err != nil {
-				return rep, fmt.Errorf("column asset GC after compaction: %w", err)
-			}
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			return rep, fmt.Errorf("advance durable fallback after compaction: %w", err)
+		}
+		if _, err := col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{}); err != nil {
+			return rep, fmt.Errorf("column asset GC after compaction: %w", err)
 		}
 		rep.Compacted = cStats.Compacted
 		rep.CompactionSeconds = time.Since(tCompact).Seconds()
@@ -502,7 +500,15 @@ func runClickBench(ctx context.Context, cfg runConfig) (benchReport, error) {
 			qr.BestSec = sorted[0]
 			qr.MedianSec = sorted[len(sorted)/2]
 			if cfg.ExplainAnalyze {
-				expLines, expErr := runExplain(ctx, sqlDB, qSQL, true)
+				expCtx := ctx
+				var expCancel context.CancelFunc
+				if cfg.QueryTimeout > 0 {
+					expCtx, expCancel = context.WithTimeout(ctx, cfg.QueryTimeout)
+				}
+				expLines, expErr := runExplain(expCtx, sqlDB, qSQL, true)
+				if expCancel != nil {
+					expCancel()
+				}
 				if expErr != nil {
 					qr.Status = "error"
 					qr.Error = fmt.Sprintf("explain analyze: %v", expErr)

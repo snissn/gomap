@@ -184,10 +184,11 @@ func columnMetadataAggSupportsIntStats(vt ColumnStoreValueType) bool {
 
 // ColumnStoreActivePartCount returns the number of active non-delete physical
 // parts in the collection's current column manifest without decoding any .tca
-// asset payloads. Returns 0 when column storage is not enabled or empty.
-func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) int {
+// asset payloads. Returns (0, nil) when column storage is not enabled or empty,
+// and propagates snapshot errors fail-closed.
+func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) (int, error) {
 	if c == nil {
-		return 0
+		return 0, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -196,8 +197,11 @@ func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) int {
 	if closeView != nil {
 		defer closeView()
 	}
-	if err != nil || !view.ColumnStoreEnabled {
-		return 0
+	if err != nil {
+		return 0, err
+	}
+	if !view.ColumnStoreEnabled {
+		return 0, nil
 	}
 	count := 0
 	for _, ref := range view.AssetRefs {
@@ -205,7 +209,7 @@ func (c *Collection) ColumnStoreActivePartCount(ctx context.Context) int {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
 // QueryColumnMetadataAggregates answers unfiltered global aggregates directly

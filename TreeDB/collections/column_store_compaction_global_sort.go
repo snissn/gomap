@@ -39,6 +39,10 @@ const (
 // merge fan-in without creating >64 spill files.
 var globalSortMergeMaxFanInOverride int
 
+// globalSortMergeIntermediatePasses counts intermediate merge passes executed
+// by mergeExternalRunBatchToRunFile (observed in unit tests).
+var globalSortMergeIntermediatePasses atomic.Int64
+
 type globalSortKeyAtom struct {
 	isString bool
 	isUint64 bool
@@ -308,13 +312,15 @@ type compactSortBucket struct {
 	idOffsets   []int
 	cols        []compactBucketColumn
 	colByPath   map[string]int
+	colByName   map[string]int
 }
 
 func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBucket {
 	b := &compactSortBucket{
 		idOffsets: make([]int, 1, rowHint+1),
 		cols:      make([]compactBucketColumn, len(specs)),
-		colByPath: make(map[string]int, len(specs)*2),
+		colByPath: make(map[string]int, len(specs)),
+		colByName: make(map[string]int, len(specs)),
 	}
 	for i, sp := range specs {
 		b.cols[i].spec = sp
@@ -322,7 +328,7 @@ func newCompactSortBucket(specs []ColumnStoreColumn, rowHint int) *compactSortBu
 			b.colByPath[sp.Path] = i
 		}
 		if sp.Name != "" {
-			b.colByPath[sp.Name] = i
+			b.colByName[sp.Name] = i
 		}
 		if rowHint > 0 {
 			switch sp.ValueType {
@@ -410,13 +416,17 @@ func (v *compactBucketRowView) PrimaryID(i int) int64 {
 
 // ValueIndex implements typedColumnAdapterIndexedRowSource.
 func (v *compactBucketRowView) ValueIndex(column typedColumnAdapterColumn) (int, error) {
-	if idx, ok := v.bucket.colByPath[column.Field.Path]; ok {
-		return idx, nil
+	if column.Field.Path != "" {
+		if idx, ok := v.bucket.colByPath[column.Field.Path]; ok {
+			return idx, nil
+		}
 	}
-	if idx, ok := v.bucket.colByPath[column.Field.Name]; ok {
-		return idx, nil
+	if column.Field.Name != "" {
+		if idx, ok := v.bucket.colByName[column.Field.Name]; ok {
+			return idx, nil
+		}
 	}
-	return -1, fmt.Errorf("collections: global sort-merge missing bucket column %q", column.Field.Name)
+	return -1, fmt.Errorf("collections: global sort-merge missing bucket column %q (path=%q)", column.Field.Name, column.Field.Path)
 }
 
 // ValueAt implements typedColumnAdapterIndexedRowSource (read-only, race-free).
@@ -1573,6 +1583,7 @@ func mergeExternalRunBatchToRunFile(
 	chunkRows int,
 	memBudget int64,
 ) error {
+	globalSortMergeIntermediatePasses.Add(1)
 	if chunkRows <= 0 {
 		chunkRows = globalSortExternalRunChunkRows
 	}

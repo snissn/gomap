@@ -1196,6 +1196,88 @@ func ValidateInt64ColumnStats(stats Int64ColumnStats, desc ColumnPartDescriptor,
 	return nil
 }
 
+// ValidateInt64ColumnStatsBlockTotals verifies internal consistency between a
+// column's part-level Int64ColumnStats and its per-block Int64BlockStats
+// (counts, min/max, checked int64 sum, and v2 128-bit sum) without requiring
+// decoded column block payloads. Metadata-only readers MUST call this before
+// trusting part-level totals.
+func ValidateInt64ColumnStatsBlockTotals(stats Int64ColumnStats) error {
+	if stats.HasMinMax && stats.Min > stats.Max {
+		return fmt.Errorf("typedcolumn: column stats %s min=%d max=%d: %s", stats.Envelope.ColumnName, stats.Min, stats.Max, ColumnStatsReasonMinMaxMismatch)
+	}
+	rowTotal := 0
+	nullTotal := 0
+	defaultTotal := 0
+	visibleTotal := 0
+	valueTotal := 0
+	partMin, partMax, partHasMinMax := int64(0), int64(0), false
+	partSum, partSumValid := int64(0), true
+	partSum128Lo, partSum128Hi, partHasSum128 := uint64(0), int64(0), true
+	anyBlockHasSum128 := false
+	for i, blockStats := range stats.Blocks {
+		if blockStats.Index != i {
+			return fmt.Errorf("typedcolumn: column stats %s block %d index=%d: %s", stats.Envelope.ColumnName, i, blockStats.Index, ColumnStatsReasonRowCountMismatch)
+		}
+		if blockStats.HasMinMax && blockStats.Min > blockStats.Max {
+			return fmt.Errorf("typedcolumn: column stats %s block %d min=%d max=%d: %s", stats.Envelope.ColumnName, i, blockStats.Min, blockStats.Max, ColumnStatsReasonMinMaxMismatch)
+		}
+		rowTotal += blockStats.RowCount
+		nullTotal += blockStats.NullCount
+		defaultTotal += blockStats.DefaultCount
+		visibleTotal += blockStats.VisibleCount
+		valueTotal += blockStats.ValueCount
+		if blockStats.HasMinMax {
+			partMin, partMax, partHasMinMax = updateOptionalMinMax(partMin, partMax, partHasMinMax, blockStats.Min)
+			partMin, partMax, partHasMinMax = updateOptionalMinMax(partMin, partMax, partHasMinMax, blockStats.Max)
+		}
+		if partSumValid && blockStats.SumValid {
+			updated, err := checkedInt64Add(partSum, blockStats.Sum)
+			if err != nil {
+				partSumValid = false
+				partSum = 0
+			} else {
+				partSum = updated
+			}
+		} else {
+			partSumValid = false
+			partSum = 0
+		}
+		if blockStats.HasSum128 {
+			anyBlockHasSum128 = true
+		}
+		if partHasSum128 && blockStats.HasSum128 {
+			lo, hi, ok := addSignedInt128Pair(partSum128Lo, partSum128Hi, blockStats.Sum128Lo, blockStats.Sum128Hi)
+			if !ok {
+				partHasSum128 = false
+				partSum128Lo = 0
+				partSum128Hi = 0
+			} else {
+				partSum128Lo = lo
+				partSum128Hi = hi
+			}
+		} else {
+			partHasSum128 = false
+			partSum128Lo = 0
+			partSum128Hi = 0
+		}
+	}
+	if rowTotal != stats.Count || nullTotal != stats.NullCount || defaultTotal != stats.DefaultCount || visibleTotal != stats.VisibleCount || valueTotal != stats.ValueCount {
+		return fmt.Errorf("typedcolumn: column stats %s totals rows/null/default/visible/value=%d/%d/%d/%d/%d want %d/%d/%d/%d/%d: %s", stats.Envelope.ColumnName, rowTotal, nullTotal, defaultTotal, visibleTotal, valueTotal, stats.Count, stats.NullCount, stats.DefaultCount, stats.VisibleCount, stats.ValueCount, ColumnStatsReasonRowCountMismatch)
+	}
+	if stats.HasMinMax != partHasMinMax || (stats.HasMinMax && (stats.Min != partMin || stats.Max != partMax)) {
+		return fmt.Errorf("typedcolumn: column stats %s part min/max mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonMinMaxMismatch)
+	}
+	if stats.SumValid != partSumValid || (stats.SumValid && stats.Sum != partSum) {
+		return fmt.Errorf("typedcolumn: column stats %s part sum mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonSumOverflow)
+	}
+	if stats.HasSum128 || anyBlockHasSum128 {
+		if stats.HasSum128 != partHasSum128 || (stats.HasSum128 && (stats.Sum128Lo != partSum128Lo || stats.Sum128Hi != partSum128Hi)) {
+			return fmt.Errorf("typedcolumn: column stats %s part sum128 mismatch: %s", stats.Envelope.ColumnName, ColumnStatsReasonSumOverflow)
+		}
+	}
+	return nil
+}
+
 func cloneColumnPartStats(stats ColumnPartStats) ColumnPartStats {
 	out := stats
 	if stats.Int64 != nil {

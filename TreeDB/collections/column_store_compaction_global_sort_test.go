@@ -340,21 +340,25 @@ func TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget(t *test
 		}
 	}
 
-	// Enforce a tight 16 KiB memory budget and capped 2-way merge fan-in so
-	// Phase 3 MUST spill multiple bounded external sorted runs and perform
-	// multi-pass intermediate merges before streaming into disjoint L1 parts.
+	// Enforce a tight 4 KiB memory budget and capped 2-way merge fan-in so
+	// Phase 3 MUST spill >= 3 bounded external sorted runs per bucket and
+	// execute multi-pass intermediate merges before streaming into disjoint L1 parts.
 	prevFanIn := globalSortMergeMaxFanInOverride
 	globalSortMergeMaxFanInOverride = 2
 	defer func() { globalSortMergeMaxFanInOverride = prevFanIn }()
 
+	passesBefore := globalSortMergeIntermediatePasses.Load()
 	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
 		MergeInsertOnlyParts:             true,
 		GlobalSortMerge:                  true,
 		TargetMergedPartRows:             150,
-		GlobalSortMergeMemoryBudgetBytes: 16 << 10,
+		GlobalSortMergeMemoryBudgetBytes: 4 << 10,
 	})
 	if err != nil {
 		t.Fatalf("ColumnStoreCompact(skewed + tight budget): %v", err)
+	}
+	if globalSortMergeIntermediatePasses.Load() <= passesBefore {
+		t.Fatalf("expected multi-pass intermediate merge to execute (passes before=%d after=%d)", passesBefore, globalSortMergeIntermediatePasses.Load())
 	}
 	if !cStats.Compacted || cStats.RowsCompacted != len(wantUsers) {
 		t.Fatalf("unexpected compact stats: %+v", cStats)
