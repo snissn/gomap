@@ -2629,6 +2629,15 @@ func TestColumnAssetGCAfterCompactionAndCompactStorageColumnShredded6123(t *test
 	})
 }
 
+func openEventsCollectionForColumnAssetGCTest(t testing.TB, mgr *CollectionManager) *Collection {
+	t.Helper()
+	col, err := mgr.OpenCollection("events")
+	if err != nil {
+		t.Fatalf("OpenCollection(events): %v", err)
+	}
+	return col
+}
+
 func TestColumnAssetGCMaxStalePlanRetriesConvergesAfterPartialDeletion(t *testing.T) {
 	requireColumnAssetExactDestructiveGCTest(t)
 	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
@@ -2637,8 +2646,8 @@ func TestColumnAssetGCMaxStalePlanRetriesConvergesAfterPartialDeletion(t *testin
 
 	mgrA := NewCollectionManager(d)
 	mgrB := NewCollectionManager(d)
-	colA := openColumnStoreCollectionM10B(t, d, mgrA)
-	colB := openColumnStoreCollectionM10B(t, d, mgrB)
+	colA := openEventsCollectionForColumnAssetGCTest(t, mgrA)
+	colB := openEventsCollectionForColumnAssetGCTest(t, mgrB)
 
 	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
 		t.Fatalf("seed Insert: %v", err)
@@ -2741,8 +2750,8 @@ func TestColumnAssetGCMaxStalePlanRetriesBoundAndContextCancel(t *testing.T) {
 
 	mgrA := NewCollectionManager(d)
 	mgrB := NewCollectionManager(d)
-	colA := openColumnStoreCollectionM10B(t, d, mgrA)
-	colB := openColumnStoreCollectionM10B(t, d, mgrB)
+	colA := openEventsCollectionForColumnAssetGCTest(t, mgrA)
+	colB := openEventsCollectionForColumnAssetGCTest(t, mgrB)
 
 	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
 		t.Fatalf("seed Insert: %v", err)
@@ -2799,8 +2808,8 @@ func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
 
 	mgrA := NewCollectionManager(d)
 	mgrB := NewCollectionManager(d)
-	colA := openColumnStoreCollectionM10B(t, d, mgrA)
-	colB := openColumnStoreCollectionM10B(t, d, mgrB)
+	colA := openEventsCollectionForColumnAssetGCTest(t, mgrA)
+	colB := openEventsCollectionForColumnAssetGCTest(t, mgrB)
 
 	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
 		t.Fatalf("seed Insert: %v", err)
@@ -2842,5 +2851,64 @@ func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
 	}
 	if _, err := colA.Get([]byte("seed")); err != nil {
 		t.Fatalf("Get seed after concurrent GC: %v", err)
+	}
+}
+
+func TestColumnAssetGCMaxStalePlanRetriesPreservesJoinedSyncError(t *testing.T) {
+	requireColumnAssetExactDestructiveGCTest(t)
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+
+	mgrA := NewCollectionManager(d)
+	mgrB := NewCollectionManager(d)
+	colA := openEventsCollectionForColumnAssetGCTest(t, mgrA)
+	colB := openEventsCollectionForColumnAssetGCTest(t, mgrB)
+
+	if _, err := colA.Insert([]byte("seed"), []byte(`{"time_us":1,"kind":"like","did":"d0"}`)); err != nil {
+		t.Fatalf("seed Insert: %v", err)
+	}
+	c1 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 231, []byte("sync-err-seg-1"))
+	c2 := writeColumnAssetGCCandidateSegmentM15B(t, d.ColumnAssetRootDir(), colA, 232, []byte("sync-err-seg-2"))
+	p1, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), c1)
+	if err != nil {
+		t.Fatalf("p1: %v", err)
+	}
+	p2, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), c2)
+	if err != nil {
+		t.Fatalf("p2: %v", err)
+	}
+
+	injectedSyncErr := errors.New("injected column asset dir sync failure")
+	syncCalls := 0
+	restoreHooks := setColumnAssetGCTestHooks(func(path string) error {
+		removeErr := os.Remove(path)
+		if removeErr == nil && path == p1 {
+			if _, insErr := colB.Insert([]byte("adv-sync-err"), []byte(`{"time_us":2,"kind":"like","did":"d1"}`)); insErr != nil {
+				t.Errorf("concurrent insert adv-sync-err: %v", insErr)
+			}
+		}
+		return removeErr
+	}, func(string) error {
+		syncCalls++
+		return injectedSyncErr
+	})
+	defer restoreHooks()
+
+	stats, gcErr := colA.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+		CandidateRefs:       []ColumnAssetRef{c1, c2},
+		MaxStalePlanRetries: 8,
+	})
+	if !errors.Is(gcErr, ErrColumnAssetGCPlanStale) || !errors.Is(gcErr, injectedSyncErr) {
+		t.Fatalf("ColumnAssetGC err=%v want joined ErrColumnAssetGCPlanStale + injectedSyncErr", gcErr)
+	}
+	if syncCalls != 1 {
+		t.Fatalf("expected GC to stop after first pass with sync error, syncCalls=%d", syncCalls)
+	}
+	if stats.SegmentsDeleted != 1 {
+		t.Fatalf("stats.SegmentsDeleted=%d want 1 (no retry past sync failure)", stats.SegmentsDeleted)
+	}
+	if _, err := os.Stat(p2); err != nil {
+		t.Fatalf("c2 should remain untouched when retry aborts on joined sync error: %v", err)
 	}
 }

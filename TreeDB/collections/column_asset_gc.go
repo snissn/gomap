@@ -203,8 +203,13 @@ func (deleter *columnAssetStableSegmentDeleter) delete(planned columnAssetGCPlan
 }
 
 func (deleter *columnAssetStableSegmentDeleter) finish(cause error) error {
+	err, _ := deleter.finishWithStatus(cause)
+	return err
+}
+
+func (deleter *columnAssetStableSegmentDeleter) finishWithStatus(cause error) (error, bool) {
 	if deleter == nil {
-		return cause
+		return cause, false
 	}
 	var syncErr error
 	if deleter.removed {
@@ -224,7 +229,7 @@ func (deleter *columnAssetStableSegmentDeleter) finish(cause error) error {
 		closeErr = deleter.parent.Close()
 		deleter.parent = nil
 	}
-	return errors.Join(cause, syncErr, closeErr)
+	return errors.Join(cause, syncErr, closeErr), syncErr != nil || closeErr != nil
 }
 
 func deleteColumnAssetSegmentWithStableLease(segmentDir string, fileID uint32, registry *rootpublication.IdentityPinRegistry) (bool, error) {
@@ -329,13 +334,12 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
-	runPass := func(passOpts ColumnAssetGCOptions) (ColumnAssetGCStats, []uint32, error) {
+	runPass := func(passOpts ColumnAssetGCOptions) (ColumnAssetGCStats, columnAssetGCPassMeta, error) {
 		if passOpts.DryRun {
-			passStats, _, passErr := c.columnAssetGCWithDeletedFileIDs(ctx, passOpts)
-			return passStats, nil, passErr
+			return c.columnAssetGCWithMeta(ctx, passOpts)
 		}
 		if err := c.db.CheckStorageMaintenanceReady(); err != nil {
-			return ColumnAssetGCStats{}, nil, err
+			return ColumnAssetGCStats{}, columnAssetGCPassMeta{}, err
 		}
 		// Destructive GC and durable vector-partition publication both protect
 		// column assets. Keep their shared order storage barrier -> collection
@@ -344,13 +348,13 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 		// barrier and then advance root-publication state between the GC plan and
 		// its delete witness.
 		var passStats ColumnAssetGCStats
-		var deletedFileIDs []uint32
+		var passMeta columnAssetGCPassMeta
 		var mutationErr error
 		mutationErr = c.withVectorPartitionStorageMutationV1("column_asset_gc", func() error {
-			passStats, deletedFileIDs, mutationErr = c.columnAssetGCWithDeletedFileIDs(ctx, passOpts)
+			passStats, passMeta, mutationErr = c.columnAssetGCWithMeta(ctx, passOpts)
 			return mutationErr
 		})
-		return passStats, deletedFileIDs, mutationErr
+		return passStats, passMeta, mutationErr
 	}
 
 	var cumulativeDeletedSegments int
@@ -371,12 +375,12 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 			}
 			passOpts.CandidateRefs = filtered
 		}
-		passStats, passDeletedFileIDs, err := runPass(passOpts)
-		if len(passDeletedFileIDs) > 0 {
+		passStats, passMeta, err := runPass(passOpts)
+		if len(passMeta.deletedFileIDs) > 0 {
 			if deletedFileIDSet == nil {
-				deletedFileIDSet = make(map[uint32]struct{}, len(passDeletedFileIDs))
+				deletedFileIDSet = make(map[uint32]struct{}, len(passMeta.deletedFileIDs))
 			}
-			for _, fid := range passDeletedFileIDs {
+			for _, fid := range passMeta.deletedFileIDs {
 				if fid != 0 {
 					deletedFileIDSet[fid] = struct{}{}
 				}
@@ -388,7 +392,7 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 		if err == nil {
 			return stats, nil
 		}
-		if attempt >= maxRetries || !isColumnAssetGCStalePlanError(err) {
+		if attempt >= maxRetries || !passMeta.retryableStale {
 			return stats, err
 		}
 		if waitErr := waitColumnAssetGCStaleRetryBackoff(ctx, attempt); waitErr != nil {
@@ -396,6 +400,11 @@ func (c *Collection) ColumnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 		}
 	}
 	return stats, nil
+}
+
+type columnAssetGCPassMeta struct {
+	deletedFileIDs []uint32
+	retryableStale bool
 }
 
 func isColumnAssetGCStalePlanError(err error) bool {
@@ -437,13 +446,17 @@ func waitColumnAssetGCStaleRetryBackoff(ctx context.Context, attempt int) error 
 // planning, deletion and any accounting refresh. A successful return includes
 // required directory sync; partial deletion stats on error are not refund credit.
 func (c *Collection) columnAssetGC(ctx context.Context, opts ColumnAssetGCOptions) (ColumnAssetGCStats, error) {
-	stats, _, err := c.columnAssetGCWithDeletedFileIDs(ctx, opts)
+	stats, _, err := c.columnAssetGCWithMeta(ctx, opts)
 	return stats, err
 }
 
-func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts ColumnAssetGCOptions) (stats ColumnAssetGCStats, deletedFileIDs []uint32, err error) {
+func (c *Collection) columnAssetGCWithMeta(ctx context.Context, opts ColumnAssetGCOptions) (stats ColumnAssetGCStats, meta columnAssetGCPassMeta, err error) {
+	var nonRetryableErr bool
 	defer func() {
 		stats.Plan = columnAssetGCPlanForDetail(stats.Plan, opts.Detailed, opts.SegmentDetails)
+		if err != nil && !nonRetryableErr && isColumnAssetGCStalePlanError(err) {
+			meta.retryableStale = true
+		}
 	}()
 	needSegmentEntries := !opts.DryRun || opts.Detailed || opts.SegmentDetails
 	planOpts, err := c.columnAssetLifecycleAugmentReachabilityOptionsWithContext(ctx, ColumnAssetReachabilityOptions{
@@ -464,7 +477,7 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 		releaseVectorPartitionReclaimIDs:      opts.releaseVectorPartitionReclaimIDs,
 	})
 	if err != nil {
-		return ColumnAssetGCStats{}, nil, err
+		return ColumnAssetGCStats{}, meta, err
 	}
 	plan, _, err := c.planColumnAssetReachability(ctx, columnAssetReachabilityOptionsInternal{
 		ColumnAssetReachabilityOptions: planOpts,
@@ -478,16 +491,16 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 		RemoteImmutableSkippedBytes:    plan.Segments.BytesRemoteImmutableSkipped,
 	}
 	if err != nil {
-		return stats, nil, c.columnAssetGCNormalizeMaintenanceRaceError(err)
+		return stats, meta, c.columnAssetGCNormalizeMaintenanceRaceError(err)
 	}
 	if !plan.Complete {
 		if opts.DryRun {
-			return stats, nil, nil
+			return stats, meta, nil
 		}
 		if opts.TruncateUnpublishedTails && columnAssetGCPlanEligibleForTailTruncation(plan) {
 			truncated, truncErr := c.truncateUnpublishedColumnAssetTails(ctx, plan, planOpts, opts)
 			if truncErr != nil {
-				return stats, nil, truncErr
+				return stats, meta, truncErr
 			}
 			if truncated {
 				planOpts, err = c.columnAssetLifecycleAugmentReachabilityOptionsWithContext(ctx, ColumnAssetReachabilityOptions{
@@ -508,7 +521,7 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 					releaseVectorPartitionReclaimIDs:      opts.releaseVectorPartitionReclaimIDs,
 				})
 				if err != nil {
-					return stats, nil, err
+					return stats, meta, err
 				}
 				plan, _, err = c.planColumnAssetReachability(ctx, columnAssetReachabilityOptionsInternal{
 					ColumnAssetReachabilityOptions: planOpts,
@@ -522,16 +535,16 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 					RemoteImmutableSkippedBytes:    plan.Segments.BytesRemoteImmutableSkipped,
 				}
 				if err != nil {
-					return stats, nil, c.columnAssetGCNormalizeMaintenanceRaceError(err)
+					return stats, meta, c.columnAssetGCNormalizeMaintenanceRaceError(err)
 				}
 			}
 		}
 	}
 	if !plan.Complete {
 		if opts.DryRun {
-			return stats, nil, nil
+			return stats, meta, nil
 		}
-		return stats, nil, fmt.Errorf("%w: collection=%q namespace=%q uncertain_refs=%d unknown_segments=%d missing_segments=%d out_of_bounds_refs=%d quarantine_segment_mismatches=%d unconvertible_pins=%d",
+		return stats, meta, fmt.Errorf("%w: collection=%q namespace=%q uncertain_refs=%d unknown_segments=%d missing_segments=%d out_of_bounds_refs=%d quarantine_segment_mismatches=%d unconvertible_pins=%d",
 			ErrColumnAssetReachabilityIncomplete,
 			plan.Collection,
 			plan.Namespace,
@@ -546,7 +559,7 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 	if opts.DryRun && !needSegmentEntries {
 		stats.SegmentsEligible = plan.Segments.Reclaimable
 		stats.BytesEligible = plan.Segments.BytesWholeReclaimable
-		return stats, nil, nil
+		return stats, meta, nil
 	}
 
 	if opts.DryRun {
@@ -555,15 +568,15 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 			// the canonical segment summary instead of materializing entries.
 			stats.SegmentsEligible = plan.Segments.Reclaimable
 			stats.BytesEligible = plan.Segments.BytesWholeReclaimable
-			return stats, nil, nil
+			return stats, meta, nil
 		}
 		namespace, err := columnAssetManagerNamespaceForRoot(c.db.ColumnAssetRootDir(), plan.Namespace)
 		if err != nil {
-			return stats, nil, err
+			return stats, meta, err
 		}
 		for _, entry := range plan.SegmentEntries {
 			if err := ctx.Err(); err != nil {
-				return stats, nil, err
+				return stats, meta, err
 			}
 			if !columnAssetGCSegmentEligibleForDelete(namespace.SegmentDir, entry) {
 				continue
@@ -571,19 +584,19 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 			stats.SegmentsEligible++
 			stats.BytesEligible += entry.Bytes
 		}
-		return stats, nil, nil
+		return stats, meta, nil
 	}
 
 	namespace, err := columnAssetManagerNamespaceForRoot(c.db.ColumnAssetRootDir(), plan.Namespace)
 	if err != nil {
-		return stats, nil, err
+		return stats, meta, err
 	}
 	eligible := make([]columnAssetGCPlannedSegment, 0, plan.Segments.Reclaimable)
 	exactDeleteSupported := rootpublication.StableRelativeNamespaceSupported()
 	legacyEligible := 0
 	for _, entry := range plan.SegmentEntries {
 		if err := ctx.Err(); err != nil {
-			return stats, nil, err
+			return stats, meta, err
 		}
 		if !columnAssetGCSegmentEligibleForDelete(namespace.SegmentDir, entry) {
 			continue
@@ -608,37 +621,44 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 	// deletion cannot proceed if the handle became closed, read-only, or
 	// command-WAL-poisoned while reachability was being computed.
 	if err := c.db.CheckStorageMaintenanceReady(); err != nil {
-		return stats, nil, err
+		return stats, meta, err
 	}
 	if !exactDeleteSupported && legacyEligible != 0 {
-		return stats, nil, fmt.Errorf("%w: destructive column asset GC requires exact relative namespace authority", rootpublication.ErrNamespacePersistenceUnsupported)
+		return stats, meta, fmt.Errorf("%w: destructive column asset GC requires exact relative namespace authority", rootpublication.ErrNamespacePersistenceUnsupported)
 	}
 	if len(eligible) == 0 {
-		return stats, nil, nil
+		return stats, meta, nil
 	}
 	recoverableRoots, err := c.db.CaptureRecoverableRootSet(ctx)
 	if err != nil {
-		return stats, nil, err
+		return stats, meta, err
 	}
 	defer recoverableRoots.Release()
 	if err := c.pinRecoverableColumnAssetSegments(ctx, recoverableRoots, planOpts.CandidateRefs, opts); err != nil {
-		return stats, nil, err
+		return stats, meta, err
 	}
 	if hook := columnAssetStableDeleteAfterPlanHook(); hook != nil {
 		hook()
 	}
 	deleter, err := newColumnAssetStableSegmentDeleter(namespace.SegmentDir, c.db.StableResourceIdentityPinRegistry())
 	if err != nil {
-		return stats, nil, err
+		return stats, meta, err
 	}
 
 	for _, planned := range eligible {
 		entry := planned.entry
 		if err := ctx.Err(); err != nil {
-			return stats, deletedFileIDs, deleter.finish(err)
+			finishErr, persistenceFailed := deleter.finishWithStatus(err)
+			if persistenceFailed {
+				nonRetryableErr = true
+			}
+			return stats, meta, finishErr
 		}
 		deleted, err := deleter.delete(planned, func() error {
 			if err := recoverableRoots.Revalidate(); err != nil {
+				if !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+					nonRetryableErr = true
+				}
 				return errors.Join(ErrColumnAssetGCPlanStale, err)
 			}
 			currentCommitSeq, currentSystemRoot := dbCommitSeqAndSystemRoot(c.db)
@@ -660,21 +680,26 @@ func (c *Collection) columnAssetGCWithDeletedFileIDs(ctx context.Context, opts C
 			if errors.Is(err, rootpublication.ErrResourcePinned) {
 				continue
 			}
-			return stats, deletedFileIDs, deleter.finish(err)
+			finishErr, persistenceFailed := deleter.finishWithStatus(err)
+			if persistenceFailed {
+				nonRetryableErr = true
+			}
+			return stats, meta, finishErr
 		}
 		if !deleted {
 			continue
 		}
-		deletedFileIDs = append(deletedFileIDs, entry.FileID)
+		meta.deletedFileIDs = append(meta.deletedFileIDs, entry.FileID)
 		stats.SegmentsDeleted++
 		stats.BytesDeleted = addColumnAssetReachabilityBytes(stats.BytesDeleted, entry.ReclaimableBytes)
 		stats.SegmentsRetained--
 		stats.BytesRetained = subColumnAssetReachabilityBytesFloor(stats.BytesRetained, entry.ReclaimableBytes)
 	}
 	if err := deleter.finish(nil); err != nil {
-		return stats, deletedFileIDs, err
+		nonRetryableErr = true
+		return stats, meta, err
 	}
-	return stats, deletedFileIDs, nil
+	return stats, meta, nil
 }
 
 func columnAssetGCPlanEligibleForTailTruncation(plan ColumnAssetReachabilityPlan) bool {
