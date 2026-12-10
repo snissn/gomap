@@ -336,6 +336,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	if rows, handled, err := cp.tryExecColumnarGroupByFoldedOrEarlyExit(ctx, workers, maxMem, maxScan, stats); handled || err != nil {
+		return rows, err
+	}
 	if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && cp.filterExpr == nil && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountDistinct && cp.groupAggs[0].fastKind == aggFastField && cp.groupAggs[0].fastSlot >= 0 && cp.groupAggs[0].fastSlot < len(cp.columnarFields) {
 		rows, used, err := cp.execColumnarGlobalInt64CountDistinct(ctx, cp.groupAggs[0].fastSlot, workers, maxMem, maxScan, stats)
 		if err != nil || used {
