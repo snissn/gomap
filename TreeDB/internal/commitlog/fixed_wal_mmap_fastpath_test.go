@@ -3,9 +3,11 @@ package commitlog
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
@@ -835,5 +837,81 @@ func TestLoadFixedWALMapped_PreSizesSlicesFromRelaxedFrontier(t *testing.T) {
 	// allocs/op stays bounded under 12.
 	if allocs > 12 {
 		t.Fatalf("loadFixedWAL allocs/op=%.1f exceeds pre-sized budget 12", allocs)
+	}
+}
+
+// TestFixedWALAsyncRelaxedRotationMsync_NonBlockingAndBarrierWaits verifies
+// that on Darwin/BSD, relaxed (!syncCurrent) fixed-WAL rotations run
+// msync(MS_SYNC) asynchronously so the foreground rotation does not stall,
+// while durable barriers (Sync/CaptureSync/Close) wait for all in-flight async
+// msyncs and propagate any msync errors before fsync/F_FULLFSYNC.
+func TestFixedWALAsyncRelaxedRotationMsync_NonBlockingAndBarrierWaits(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() || !fixedWALNeedsMsyncBeforeBarrier() {
+		t.Skip("async fixed WAL msync only applies on Darwin/BSD with writable mmap")
+	}
+	dir := t.TempDir()
+	j, err := openFixedTestCommandJournal(dir, CommandJournalOptions{})
+	if err != nil {
+		t.Fatalf("openFixedTestCommandJournal: %v", err)
+	}
+	defer j.Close()
+
+	if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpSet, []byte("async-msync-key"), []byte("async-msync-val"), 1, true, false, nil, nil); err != nil {
+		t.Fatalf("AppendRawKVPointCommandV2ObservedAndFlush: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	origMsync := fixedWALMsyncFn
+	fixedWALMsyncFn = func(mapped []byte, end int64) error {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+		return origMsync(mapped, end)
+	}
+	defer func() { fixedWALMsyncFn = origMsync }()
+
+	// Relaxed rotation must return without blocking on the msync hook.
+	if err := j.RotateActiveSegment(false); err != nil {
+		close(release)
+		t.Fatalf("RotateActiveSegment(false): %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatalf("expected relaxed rotation to launch async msync")
+	}
+
+	// Durable Sync must wait until async msync completes.
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- j.Sync()
+	}()
+	select {
+	case err := <-syncDone:
+		close(release)
+		t.Fatalf("Sync returned before async msync finished: err=%v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(release)
+	if err := <-syncDone; err != nil {
+		t.Fatalf("Sync after async msync release: %v", err)
+	}
+
+	// Verify async msync errors propagate to subsequent durable Sync.
+	wantErr := errors.New("injected async msync failure")
+	fixedWALMsyncFn = func([]byte, int64) error { return wantErr }
+	if _, _, err := j.AppendRawKVPointCommandV2ObservedAndFlush(CommandDurabilityRelaxed, 0, RawKVOpSet, []byte("async-msync-err-key"), []byte("val"), 2, true, false, nil, nil); err != nil {
+		t.Fatalf("Append(2): %v", err)
+	}
+	if err := j.RotateActiveSegment(false); err != nil {
+		t.Fatalf("RotateActiveSegment(2): %v", err)
+	}
+	if err := j.Sync(); !errors.Is(err, wantErr) {
+		t.Fatalf("Sync error=%v, want %v", err, wantErr)
 	}
 }

@@ -1273,7 +1273,7 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 		return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
 	}
 	if j.writer.fixed != nil {
-		if err := j.writer.fixed.syncMappedIfDirty(); err != nil {
+		if err := j.writer.deferOrCloseFixedMmap(j.writer.fixed, syncCurrent); err != nil {
 			activeToken.Release()
 			closedToken.Release()
 			return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
