@@ -535,8 +535,12 @@ func TestColumnPhysicalAssetFixedIDBlocksZSTDV10_CompactMergeFastPath(t *testing
 		batches[b] = batch
 	}
 
-	_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
-	defer closeFn()
+	dir, d, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
+	defer func() {
+		if closeFn != nil {
+			closeFn()
+		}
+	}()
 
 	// Verify initial parts emitted TCPA V10.
 	viewBefore, closeBefore, err := col.prepareColumnPhysicalScanSnapshotView()
@@ -572,58 +576,84 @@ func TestColumnPhysicalAssetFixedIDBlocksZSTDV10_CompactMergeFastPath(t *testing
 		t.Fatalf("CompactStorage: %v", err)
 	}
 
-	// Verify merged part is V10 with 4 blocks and >15x compression vs raw 1.08 MB.
-	viewAfter, closeAfter, err := col.prepareColumnPhysicalScanSnapshotView()
-	if err != nil {
-		t.Fatalf("prepareColumnPhysicalScanSnapshotView after compact: %v", err)
-	}
-	defer closeAfter()
-	if len(viewAfter.AssetRefs) != 1 {
-		t.Fatalf("merged asset refs=%d want 1", len(viewAfter.AssetRefs))
-	}
-	rcAfter, err := newColumnPhysicalAssetReadCache(viewAfter.ColumnAssetRootDir, viewAfter.AssetNamespace)
-	if err != nil {
-		t.Fatalf("newColumnPhysicalAssetReadCache after: %v", err)
-	}
-	defer func() { _ = rcAfter.close() }()
-	rawMerged, err := rcAfter.read(viewAfter.AssetRefs[0].Ref, nil)
-	if err != nil {
-		t.Fatalf("read merged TCPA asset: %v", err)
-	}
-	hdrAfter, verAfter, rowsOffAfter, err := parseColumnPhysicalAssetScanHeader(rawMerged, viewAfter.AssetRefs[0].Ref, viewAfter.CollectionName, &viewAfter.Config, viewAfter.AssetRefs[0].Reason)
-	if err != nil {
-		t.Fatalf("parse merged TCPA header: %v", err)
-	}
-	if verAfter != columnPhysicalAssetVersionV10 || hdrAfter.RowCount != totalRows {
-		t.Fatalf("merged TCPA version=%d rows=%d want V10 / %d", verAfter, hdrAfter.RowCount, totalRows)
-	}
-	curAfter := manifestCursor{raw: rawMerged, pos: rowsOffAfter}
-	if encName := curAfter.string(); encName != columnPhysicalAssetRowEncodingFixedIDBlocksZSTD {
-		t.Fatalf("merged rowEncoding=%q want %q", encName, columnPhysicalAssetRowEncodingFixedIDBlocksZSTD)
-	}
-	metaAfter, _, err := parseColumnPhysicalAssetFixedIDBlocksMeta(&curAfter, totalRows, int64(len(rawMerged)))
-	if err != nil {
-		t.Fatalf("parse merged block meta: %v", err)
-	}
-	if metaAfter.BlockRows != columnPhysicalAssetFixedIDBlockRows || metaAfter.BlockCount != 4 {
-		t.Fatalf("merged block meta=%+v want BlockRows=%d BlockCount=4", metaAfter, columnPhysicalAssetFixedIDBlockRows)
-	}
-	if int64(len(rawMerged))*15 >= int64(totalRows*40) {
-		t.Fatalf("merged V10 len=%d expected >15x compression vs raw %d", len(rawMerged), totalRows*40)
+	verifyMergedV10 := func(stage string, target *Collection) {
+		t.Helper()
+		viewAfter, closeAfter, err := target.prepareColumnPhysicalScanSnapshotView()
+		if err != nil {
+			t.Fatalf("%s: prepareColumnPhysicalScanSnapshotView: %v", stage, err)
+		}
+		defer closeAfter()
+		if len(viewAfter.AssetRefs) != 1 {
+			t.Fatalf("%s: merged asset refs=%d want 1", stage, len(viewAfter.AssetRefs))
+		}
+		rcAfter, err := newColumnPhysicalAssetReadCache(viewAfter.ColumnAssetRootDir, viewAfter.AssetNamespace)
+		if err != nil {
+			t.Fatalf("%s: newColumnPhysicalAssetReadCache: %v", stage, err)
+		}
+		defer func() { _ = rcAfter.close() }()
+		rawMerged, err := rcAfter.read(viewAfter.AssetRefs[0].Ref, nil)
+		if err != nil {
+			t.Fatalf("%s: read merged TCPA asset: %v", stage, err)
+		}
+		hdrAfter, verAfter, rowsOffAfter, err := parseColumnPhysicalAssetScanHeader(rawMerged, viewAfter.AssetRefs[0].Ref, viewAfter.CollectionName, &viewAfter.Config, viewAfter.AssetRefs[0].Reason)
+		if err != nil {
+			t.Fatalf("%s: parse merged TCPA header: %v", stage, err)
+		}
+		if verAfter != columnPhysicalAssetVersionV10 || hdrAfter.RowCount != totalRows {
+			t.Fatalf("%s: merged TCPA version=%d rows=%d want V10 / %d", stage, verAfter, hdrAfter.RowCount, totalRows)
+		}
+		curAfter := manifestCursor{raw: rawMerged, pos: rowsOffAfter}
+		if encName := curAfter.string(); encName != columnPhysicalAssetRowEncodingFixedIDBlocksZSTD {
+			t.Fatalf("%s: merged rowEncoding=%q want %q", stage, encName, columnPhysicalAssetRowEncodingFixedIDBlocksZSTD)
+		}
+		metaAfter, _, err := parseColumnPhysicalAssetFixedIDBlocksMeta(&curAfter, totalRows, int64(len(rawMerged)))
+		if err != nil {
+			t.Fatalf("%s: parse merged block meta: %v", stage, err)
+		}
+		if metaAfter.BlockRows != columnPhysicalAssetFixedIDBlockRows || metaAfter.BlockCount != 4 {
+			t.Fatalf("%s: merged block meta=%+v want BlockRows=%d BlockCount=4", stage, metaAfter, columnPhysicalAssetFixedIDBlockRows)
+		}
+		if int64(len(rawMerged))*15 >= int64(totalRows*40) {
+			t.Fatalf("%s: merged V10 len=%d expected >15x compression vs raw %d", stage, len(rawMerged), totalRows*40)
+		}
+
+		// Verify point lookups across all 4 blocks of the merged V10 asset.
+		for _, idx := range []int{1, 2, 8192, 8193, 16384, 16385, 24576, 24577, totalRows} {
+			id := fmt.Sprintf("%040x", idx)
+			doc, err := target.Get([]byte(id))
+			if err != nil {
+				t.Fatalf("%s: col.Get(%s): %v", stage, id, err)
+			}
+			wantTimeUS := fmt.Sprintf(`"time_us":%d`, int64(1732200000000000+idx*1000))
+			wantDid := fmt.Sprintf(`"did":"did:plc:user%04d"`, idx%32)
+			if !bytes.Contains(doc, []byte(wantTimeUS)) || !bytes.Contains(doc, []byte(wantDid)) {
+				t.Fatalf("%s: col.Get(%s) returned doc=%s want %s and %s", stage, id, string(doc), wantTimeUS, wantDid)
+			}
+		}
 	}
 
-	// Verify point lookups across all 4 blocks of the merged V10 asset.
-	for _, idx := range []int{1, 2, 8192, 8193, 16384, 16385, 24576, 24577, totalRows} {
-		id := fmt.Sprintf("%040x", idx)
-		doc, err := col.Get([]byte(id))
-		if err != nil {
-			t.Fatalf("col.Get(%s): %v", id, err)
-		}
-		wantTimeUS := fmt.Sprintf(`"time_us":%d`, int64(1732200000000000+idx*1000))
-		wantDid := fmt.Sprintf(`"did":"did:plc:user%04d"`, idx%32)
-		if !bytes.Contains(doc, []byte(wantTimeUS)) || !bytes.Contains(doc, []byte(wantDid)) {
-			t.Fatalf("col.Get(%s) returned doc=%s want %s and %s", id, string(doc), wantTimeUS, wantDid)
-		}
+	verifyMergedV10("pre-reopen", col)
+
+	// Checkpoint, close, and reopen the database to verify durable V10 recovery
+	// without relying on prior in-memory collection state.
+	d, col, closeFn = checkpointAndReopenTypedColumnLatestVisibleFixture1953(t, dir, d, closeFn)
+	verifyMergedV10("post-reopen", col)
+
+	// Verify a full physical scan over the reopened V10 asset visits all rows.
+	scannedRows := 0
+	if _, err := col.scanColumnPhysicalRows(columnPhysicalScanRequest{
+		Visitor: func(row columnPhysicalScanRowView) error {
+			if len(row.ID) != 40 || row.Deleted {
+				return fmt.Errorf("unexpected reopened scan row[%d] id_len=%d deleted=%v", scannedRows, len(row.ID), row.Deleted)
+			}
+			scannedRows++
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("post-reopen scanColumnPhysicalRows: %v", err)
+	}
+	if scannedRows != totalRows {
+		t.Fatalf("post-reopen scannedRows=%d want %d", scannedRows, totalRows)
 	}
 }
 
