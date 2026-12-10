@@ -106,7 +106,7 @@ func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, el
 			}
 		}
 		return cfg.Keys
-	case "full_scan", "full_scan2", "prefix_scan":
+	case "full_scan", "full_scan2", "prefix_scan", "prefix_scan2":
 		est := int(math.Round(opsPerSec * elapsed.Seconds()))
 		if est < 1 {
 			est = 1

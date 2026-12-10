@@ -343,7 +343,9 @@ func TestMemReport_RunBenchmarkPopulatesTelemetryAndCompaction(t *testing.T) {
 	if alloc, ok := run.TestAllocs["batch_write"]["Pebble"]; !ok || alloc.Ops != 200 || alloc.TotalAllocBytes == 0 {
 		t.Fatalf("unexpected Pebble batch_write TestAllocs: ok=%v alloc=%+v", ok, alloc)
 	}
-	if est := estimateTestOpCount("full_scan", cfg, 10000, 100*time.Millisecond, nil, "Pebble"); est != 1000 {
-		t.Fatalf("estimateTestOpCount(full_scan) = %d, want 1000", est)
+	for _, scanTest := range []string{"full_scan", "full_scan2", "prefix_scan", "prefix_scan2"} {
+		if est := estimateTestOpCount(scanTest, cfg, 10000, 100*time.Millisecond, nil, "Pebble"); est != 1000 {
+			t.Fatalf("estimateTestOpCount(%s) = %d, want 1000", scanTest, est)
+		}
 	}
 }
