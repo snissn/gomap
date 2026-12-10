@@ -20577,7 +20577,8 @@ const (
 	// cowGenerationDurableBurstQuietWindow paces opportunistic COW generation
 	// drains during active write bursts across all standalone COW durability
 	// profiles (command_wal_durable, command_wal_relaxed, and no_wal_fast)
-	// while all COW budgets retain >50% headroom, avoiding mid-burst
+	// while total/retired bytes stay below soft pressure (<75%) and in-flight,
+	// source, and generation budgets retain >50% headroom, avoiding mid-burst
 	// fsync/fdatasync contention and finish-line Checkpoint() races. Only
 	// large-generation/standalone-sized budgets (>=128 MiB generation and
 	// >=1 GiB total) defer; tight-generation configs retain prompt progress.
@@ -20592,17 +20593,12 @@ func cowGenerationDurableBurstPressureAllowsDeferral(observed cowNativePressureS
 		limits.MaxTotalBytes < cowGenerationDurableBurstMinTotalBytes {
 		return false
 	}
+	// softBytesPressure enforces <75% headroom on TotalBytes, retiredUsed (plus
+	// overflow), and ReservedBytes. Aligning total/retired burst deferral with
+	// softBytesPressure avoids splitting 1MM standalone sweeps across two drain
+	// regimes at 50% (2 GiB of a 4 GiB budget) while preserving 25% headroom.
 	if observed.softBytesPressure(limits) {
 		return false
-	}
-	if limits.MaxTotalBytes > 0 && observed.stats.TotalBytes >= limits.MaxTotalBytes/2 {
-		return false
-	}
-	if limits.MaxRetiredBytes > 0 {
-		retiredUsed, retiredOK := observed.retiredUsed()
-		if !retiredOK || retiredUsed >= limits.MaxRetiredBytes/2 {
-			return false
-		}
 	}
 	if limits.MaxInFlightBytes > 0 {
 		// newCOWCacheMode reserves half of MaxInFlightBytes up front for

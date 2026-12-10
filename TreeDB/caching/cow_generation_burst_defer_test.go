@@ -43,7 +43,16 @@ func TestCOWGenerationBurstDefer_PressureThresholds(t *testing.T) {
 		},
 	}
 	if !cowGenerationDurableBurstPressureAllowsDeferral(base, limits, maintenanceReserved) {
-		t.Fatal("expected deferral allowed when all budgets are below 50% and only GenerationUnderPressure is set")
+		t.Fatal("expected deferral allowed when budgets are within headroom and only GenerationUnderPressure is set")
+	}
+
+	// Verify 50%..74% TotalBytes and retiredUsed remain deferrable (aligned with
+	// 75% softBytesPressure) while >=75% cancels deferral.
+	belowSoft := base
+	belowSoft.stats.TotalBytes = limits.MaxTotalBytes - limits.MaxTotalBytes/4 - 1
+	belowSoft.stats.HistoryBytes = limits.MaxRetiredBytes - limits.MaxRetiredBytes/4 - belowSoft.stats.ReservedBytes - belowSoft.stats.DeferredBytes - 1
+	if !cowGenerationDurableBurstPressureAllowsDeferral(belowSoft, limits, maintenanceReserved) {
+		t.Fatalf("expected deferral allowed below 75%% soft pressure (state=%+v limits=%+v)", belowSoft, limits)
 	}
 
 	cases := []struct {
@@ -51,15 +60,15 @@ func TestCOWGenerationBurstDefer_PressureThresholds(t *testing.T) {
 		mutate func(*cowNativePressureState, *memtable.COWLimits, *uint64)
 	}{
 		{
-			name: "total_bytes_at_half",
+			name: "total_bytes_at_soft_pressure",
 			mutate: func(s *cowNativePressureState, l *memtable.COWLimits, _ *uint64) {
-				s.stats.TotalBytes = l.MaxTotalBytes / 2
+				s.stats.TotalBytes = l.MaxTotalBytes - l.MaxTotalBytes/4
 			},
 		},
 		{
-			name: "retired_bytes_at_half",
+			name: "retired_bytes_at_soft_pressure",
 			mutate: func(s *cowNativePressureState, l *memtable.COWLimits, _ *uint64) {
-				s.stats.HistoryBytes = l.MaxRetiredBytes / 2
+				s.stats.HistoryBytes = l.MaxRetiredBytes - l.MaxRetiredBytes/4
 				s.stats.ReservedBytes = 0
 				s.stats.DeferredBytes = 0
 			},
