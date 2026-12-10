@@ -70,12 +70,12 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 		firstLSN uint64
 	}
 	type pendingCoveredTornSegment struct {
-		lane          int
-		seq           uint64
-		path          string
-		completeEnd   int64
-		hasProvenance bool
-		err           error
+		lane        int
+		seq         uint64
+		path        string
+		completeEnd int64
+		previousLSN uint64
+		err         error
 	}
 
 	activeByLane := commandWALActiveSeqByLane(segments)
@@ -178,12 +178,12 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 						partial.Envelope.DurabilityClass == commitlog.CommandDurabilityRelaxed &&
 						partial.Envelope.LSN <= appliedLSN {
 						pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
-							lane:          segment.lane,
-							seq:           segment.seq,
-							path:          segment.path,
-							completeEnd:   start,
-							hasProvenance: true,
-							err:           commitlog.ErrCorrupt,
+							lane:        segment.lane,
+							seq:         segment.seq,
+							path:        segment.path,
+							completeEnd: start,
+							previousLSN: previousLSN,
+							err:         commitlog.ErrCorrupt,
 						})
 						break
 					}
@@ -238,15 +238,14 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 							tailRelaxed = true
 						}
 					}
-					hasProvenance := hasRelaxedFrame || tailRelaxed
-					if tailValid && (hasProvenance || (allowRelaxedCoveredNonActiveTails && !havePreviousLSN)) {
+					if tailValid && (hasRelaxedFrame || tailRelaxed || (allowRelaxedCoveredNonActiveTails && !havePreviousLSN)) {
 						pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
-							lane:          segment.lane,
-							seq:           segment.seq,
-							path:          segment.path,
-							completeEnd:   start,
-							hasProvenance: hasProvenance,
-							err:           readErr,
+							lane:        segment.lane,
+							seq:         segment.seq,
+							path:        segment.path,
+							completeEnd: start,
+							previousLSN: previousLSN,
+							err:         readErr,
 						})
 						break
 					}
@@ -258,12 +257,12 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 				(errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, commitlog.ErrCorrupt)) &&
 				(hasRelaxedFrame || (allowRelaxedCoveredNonActiveTails && !havePreviousLSN)) {
 				pendingCoveredTorn = append(pendingCoveredTorn, pendingCoveredTornSegment{
-					lane:          segment.lane,
-					seq:           segment.seq,
-					path:          segment.path,
-					completeEnd:   start,
-					hasProvenance: hasRelaxedFrame,
-					err:           readErr,
+					lane:        segment.lane,
+					seq:         segment.seq,
+					path:        segment.path,
+					completeEnd: start,
+					previousLSN: previousLSN,
+					err:         readErr,
 				})
 				break
 			}
@@ -293,13 +292,14 @@ func readCommandWALV2PhysicalFramesWithRepair(segments []logSegment, appliedLSN 
 					}
 				}
 			}
-			if minLaterFirstLSN > 0 {
-				// A later segment in the same lane starting at <= appliedLSN+1
-				// proves every frame in this earlier segment has LSN <= appliedLSN.
-				if minLaterFirstLSN > appliedLSN+1 {
-					return nil, nil, candidate.err
-				}
-			} else if !candidate.hasProvenance {
+			// Require a strict durable upper-bound proof before tolerating or
+			// truncating any torn/corrupt non-active segment: a later segment
+			// in the same lane must have a valid decoded first frame with
+			// firstLSN <= appliedLSN+1 (and strictly above any complete frame
+			// decoded in the damaged segment), proving every byte in the
+			// earlier segment has LSN <= appliedLSN.
+			if minLaterFirstLSN == 0 || minLaterFirstLSN > appliedLSN+1 ||
+				(candidate.previousLSN > 0 && minLaterFirstLSN <= candidate.previousLSN) {
 				return nil, nil, candidate.err
 			}
 			coveredRepairs = append(coveredRepairs, commandWALV2CoveredTailRepair{

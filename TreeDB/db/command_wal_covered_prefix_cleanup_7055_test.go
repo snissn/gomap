@@ -746,3 +746,237 @@ func TestDurableRootAppliedCommandLSNUsesMinimumAcrossBothSlots(t *testing.T) {
 		t.Fatalf("durableRootAppliedCommandLSN()=%d want older slot floor=%d", got, floorBoth-1)
 	}
 }
+
+func TestCommandWALRecoveryRejectsCorruptRemainderWithEmptySuccessor(t *testing.T) {
+	setupDamagedSeg := func(t *testing.T, withLaterUncoveredSeg bool) (string, Options) {
+		t.Helper()
+		dir := t.TempDir()
+		d, opts := openRelaxedCommandWAL7055DB(t, dir)
+		state := d.State()
+		if err := d.publishCommandWALRoots(state.RootPageID, state.SystemRootPageID, 1, []CommandWALLSNRange{{First: 1, Last: 1}}, true); err != nil {
+			_ = d.Close()
+			t.Fatalf("publishCommandWALRoots: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Clear existing WAL segments so we control the exact segment layout.
+		walDir := WALDirPath(dir)
+		entries, err := os.ReadDir(walDir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", walDir, err)
+		}
+		for _, entry := range entries {
+			if commitlog.IsCommandSegmentName(entry.Name()) {
+				if err := os.Remove(filepath.Join(walDir, entry.Name())); err != nil {
+					t.Fatalf("Remove(%s): %v", entry.Name(), err)
+				}
+			}
+		}
+
+		payload1, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{{
+			Op:    commitlog.RawKVOpSet,
+			Key:   []byte("k1"),
+			Value: bytes.Repeat([]byte("a"), 128),
+		}})
+		if err != nil {
+			t.Fatalf("EncodeRawKVBatchPayload(1): %v", err)
+		}
+		payload2, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{{
+			Op:    commitlog.RawKVOpSet,
+			Key:   []byte("k2-durable"),
+			Value: bytes.Repeat([]byte("b"), 128),
+		}})
+		if err != nil {
+			t.Fatalf("EncodeRawKVBatchPayload(2): %v", err)
+		}
+
+		// Segment 1: complete relaxed frame at LSN=1 (<= appliedLSN=1) followed
+		// by a durable frame at LSN=2 (> appliedLSN) whose bytes are then
+		// CRC-corrupted.
+		seg1Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 1))
+		w1, err := commitlog.NewWriter(seg1Path)
+		if err != nil {
+			t.Fatalf("NewWriter(seg1): %v", err)
+		}
+		if err := w1.AppendCommand(commitlog.CommandEnvelope{
+			Version:         commitlog.CommandFrameVersionV2,
+			DurabilityClass: commitlog.CommandDurabilityRelaxed,
+			LSN:             1,
+			Kind:            commitlog.CommandKindRawKVBatch,
+			Scope:           commitlog.CommandScopeRawKV,
+			PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+			Payload:         payload1,
+		}); err != nil {
+			_ = w1.Close()
+			t.Fatalf("AppendCommand(LSN=1): %v", err)
+		}
+		if err := w1.AppendCommand(commitlog.CommandEnvelope{
+			Version:         commitlog.CommandFrameVersionV2,
+			DurabilityClass: commitlog.CommandDurabilityDurable,
+			LSN:             2,
+			Kind:            commitlog.CommandKindRawKVBatch,
+			Scope:           commitlog.CommandScopeRawKV,
+			PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+			Payload:         payload2,
+		}); err != nil {
+			_ = w1.Close()
+			t.Fatalf("AppendCommand(LSN=2): %v", err)
+		}
+		if err := w1.Close(); err != nil {
+			t.Fatalf("Close(seg1): %v", err)
+		}
+		f, err := os.OpenFile(seg1Path, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(seg1): %v", err)
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			t.Fatalf("Stat(seg1): %v", err)
+		}
+		var corruptBuf [8]byte
+		off := info.Size() - 16
+		if _, err := f.ReadAt(corruptBuf[:], off); err != nil {
+			_ = f.Close()
+			t.Fatalf("ReadAt(seg1): %v", err)
+		}
+		for i := range corruptBuf {
+			corruptBuf[i] ^= 0xff
+		}
+		if _, err := f.WriteAt(corruptBuf[:], off); err != nil {
+			_ = f.Close()
+			t.Fatalf("WriteAt(seg1): %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(seg1 corrupt): %v", err)
+		}
+
+		// Segment 2: either an empty active successor (no upper-bound proof) or
+		// a later segment starting at LSN=3 (> appliedLSN+1=2).
+		seg2Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 2))
+		if !withLaterUncoveredSeg {
+			if err := os.WriteFile(seg2Path, nil, 0o600); err != nil {
+				t.Fatalf("WriteFile(empty seg2): %v", err)
+			}
+		} else {
+			w2, err := commitlog.NewWriter(seg2Path)
+			if err != nil {
+				t.Fatalf("NewWriter(seg2): %v", err)
+			}
+			if err := w2.AppendCommand(commitlog.CommandEnvelope{
+				Version:         commitlog.CommandFrameVersionV2,
+				DurabilityClass: commitlog.CommandDurabilityRelaxed,
+				LSN:             3,
+				Kind:            commitlog.CommandKindRawKVBatch,
+				Scope:           commitlog.CommandScopeRawKV,
+				PayloadFormat:   commitlog.PayloadFormatRawKVBatchV1,
+				Payload:         payload1,
+			}); err != nil {
+				_ = w2.Close()
+				t.Fatalf("AppendCommand(LSN=3): %v", err)
+			}
+			if err := w2.Close(); err != nil {
+				t.Fatalf("Close(seg2): %v", err)
+			}
+		}
+		return dir, opts
+	}
+
+	for _, tc := range []struct {
+		name                  string
+		withLaterUncoveredSeg bool
+	}{
+		{name: "empty_successor", withLaterUncoveredSeg: false},
+		{name: "successor_first_lsn_above_applied_plus_one", withLaterUncoveredSeg: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, opts := setupDamagedSeg(t, tc.withLaterUncoveredSeg)
+
+			roOpts := opts
+			roOpts.ReadOnly = true
+			if ro, err := Open(roOpts); err == nil {
+				_ = ro.Close()
+				t.Fatal("expected read-only Open to fail closed on corrupt unapplied durable remainder")
+			} else if !errors.Is(err, commitlog.ErrCorrupt) && !errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
+				t.Fatalf("read-only Open error=%v want ErrCorrupt or ErrCommandWALTerminalTail", err)
+			}
+
+			if rw, err := Open(opts); err == nil {
+				_ = rw.Close()
+				t.Fatal("expected read-write Open to fail closed on corrupt unapplied durable remainder instead of silently truncating")
+			} else if !errors.Is(err, commitlog.ErrCorrupt) && !errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
+				t.Fatalf("read-write Open error=%v want ErrCorrupt or ErrCommandWALTerminalTail", err)
+			}
+		})
+	}
+}
+
+func TestPrepareCommandWALCoveredPrefixCleanupRetainsDurableAnchorWhenFullyCovered(t *testing.T) {
+	dir := t.TempDir()
+	d, _ := openRelaxedCommandWAL7055DB(t, dir)
+	defer d.Close()
+
+	// Seed enough batches to produce multiple closed rotated segments plus a
+	// non-empty active segment, then converge durable roots through frontier
+	// (durableAppliedLSN == frontier, no post-frontier writes).
+	seedRelaxedCommandWALRange7055(t, d, 0, 16, 16, 'f')
+	durableAppliedLSN := waitForDurableRootThroughVisible7055(t, d)
+	frontier := d.CommandWALNextLSN() - 1
+	if durableAppliedLSN < frontier {
+		t.Fatalf("expected durableAppliedLSN (%d) >= frontier (%d)", durableAppliedLSN, frontier)
+	}
+	if d.CommandWALActiveBytes() == 0 {
+		t.Fatal("expected non-empty active WAL segment to act as durable anchor")
+	}
+
+	tokens, err := d.commandWALDebt.rotationFileViewThrough(frontier)
+	if err != nil {
+		t.Fatalf("rotationFileViewThrough: %v", err)
+	}
+	skipThrough := frontier - 1
+	var coveredRotatedCount int
+	for _, tok := range tokens {
+		if isCoveredRotatedWALToken(tok, skipThrough) {
+			coveredRotatedCount++
+		}
+	}
+	if coveredRotatedCount < 2 {
+		t.Fatalf("expected >=2 closed rotated segments <= frontier-1=%d, got %d", skipThrough, coveredRotatedCount)
+	}
+
+	syncedByResource := make(map[string]int, len(tokens))
+	d.commandWALDebt.testObserveRotationFileSync = func(tok *rootpublication.StableResourceToken) {
+		syncedByResource[tok.ResourceID()]++
+	}
+	defer func() {
+		d.commandWALDebt.testObserveRotationFileSync = nil
+	}()
+
+	syncsBefore := commandWALFileSyncCalls(t, d)
+	pending, err := d.PrepareCommandWALCoveredPrefixCleanup()
+	if err != nil || !pending {
+		t.Fatalf("PrepareCommandWALCoveredPrefixCleanup pending=%v err=%v", pending, err)
+	}
+	syncsAfter := commandWALFileSyncCalls(t, d)
+
+	// Earlier closed rotated segments (<= frontier-1) must skip fsync, while the
+	// active segment containing frontier MUST still be synced to anchor recovery
+	// upper-bound proof if deferred cleanup does not run before a crash.
+	if syncsAfter <= syncsBefore {
+		t.Fatalf("expected active segment sync to retain durable upper-bound anchor: before=%d after=%d", syncsBefore, syncsAfter)
+	}
+	for _, tok := range tokens {
+		got := syncedByResource[tok.ResourceID()]
+		if isCoveredRotatedWALToken(tok, skipThrough) {
+			if got != 0 {
+				t.Fatalf("earlier covered rotated segment %s (MaxLSN=%d <= %d) synced %d times, want 0",
+					tok.ResourceID(), tok.Frontier().MaxLSN, skipThrough, got)
+			}
+		} else if got != 1 {
+			t.Fatalf("anchor/uncovered segment %s (reachability=%q MaxLSN=%d) synced %d times, want 1",
+				tok.ResourceID(), tok.Reachability(), tok.Frontier().MaxLSN, got)
+		}
+	}
+}
