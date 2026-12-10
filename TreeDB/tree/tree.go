@@ -229,6 +229,18 @@ type leafLogPageUnsafeToStateReader interface {
 	ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, LeafLogPageReadState, error)
 }
 
+// LeafLogReadAheadSession is a bounded, iterator-owned sequential read-ahead
+// session for unmapped leaf-log page reads. Callers must invoke Close when
+// the iterator closes.
+type LeafLogReadAheadSession interface {
+	ReadLeafLogPageUnsafeToWithState(ptr page.LeafLogPtr, dst []byte) ([]byte, bool, LeafLogPageReadState, error)
+	Close()
+}
+
+type leafLogReadAheadSessionFactory interface {
+	NewLeafLogReadAheadSession() LeafLogReadAheadSession
+}
+
 // LeafLogPageViewLease releases a read-only leaf-log page view.
 type LeafLogPageViewLease interface {
 	ReleaseLeafLogPageView()
@@ -303,6 +315,7 @@ type Tree struct {
 	vlogKeyBatcher      vlogUnsafeKeyBatchAppender
 	leafLogToReader     leafLogPageUnsafeToReader
 	leafLogToState      leafLogPageUnsafeToStateReader
+	leafLogReadAhead    leafLogReadAheadSessionFactory
 	leafLogView         leafLogPageUnsafeViewReader
 	leafLogViewState    leafLogPageUnsafeViewStateReader
 	leafLogVerifyMarker leafLogPageChecksumVerifyMarker
@@ -333,6 +346,9 @@ func New(p *pager.Pager, sr ValueLogReader, root uint64) *Tree {
 	}
 	if leafToState, ok := sr.(leafLogPageUnsafeToStateReader); ok {
 		t.leafLogToState = leafToState
+	}
+	if leafFactory, ok := sr.(leafLogReadAheadSessionFactory); ok {
+		t.leafLogReadAhead = leafFactory
 	}
 	if leafView, ok := sr.(leafLogPageUnsafeViewReader); ok {
 		t.leafLogView = leafView
@@ -419,6 +435,11 @@ func (t *Tree) Reset(p *pager.Pager, sr ValueLogReader, root uint64) {
 	} else {
 		t.leafLogToState = nil
 	}
+	if leafFactory, ok := sr.(leafLogReadAheadSessionFactory); ok {
+		t.leafLogReadAhead = leafFactory
+	} else {
+		t.leafLogReadAhead = nil
+	}
 	if leafView, ok := sr.(leafLogPageUnsafeViewReader); ok {
 		t.leafLogView = leafView
 	} else {
@@ -487,6 +508,7 @@ func (t *Tree) ResetAppendReadBindings(p *pager.Pager, b *AppendReadBindings, ro
 		t.Reset(p, nil, root)
 		return
 	}
+	leafFactory, _ := b.LeafToState.(leafLogReadAheadSessionFactory)
 	*t = Tree{
 		pager:               p,
 		vlogReader:          b.Reader,
@@ -495,6 +517,7 @@ func (t *Tree) ResetAppendReadBindings(p *pager.Pager, b *AppendReadBindings, ro
 		vlogToReader:        b.ToReader,
 		leafLogToReader:     b.LeafToReader,
 		leafLogToState:      b.LeafToState,
+		leafLogReadAhead:    leafFactory,
 		leafLogView:         b.LeafView,
 		leafLogViewState:    b.LeafViewState,
 		leafLogVerifyMarker: b.VerifyMarker,

@@ -854,6 +854,13 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 // when dst has enough capacity for the decoded value. Callers must keep dst
 // alive and avoid reusing it while they use the returned slice when usedDst is true.
 func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
+	return f.ReadUnsafeToWithWindow(ptr, verifyCRC, dst, nil)
+}
+
+// ReadUnsafeToWithWindow behaves like ReadUnsafeTo and optionally uses a
+// caller-owned ReadAheadWindow on the unmapped ReadAt fallback path to
+// coalesce sequential/reverse scans without enabling writable-file mmap.
+func (f *File) ReadUnsafeToWithWindow(ptr page.ValuePtr, verifyCRC bool, dst []byte, win *ReadAheadWindow) ([]byte, bool, error) {
 	if f == nil || f.readerAt() == nil {
 		return nil, false, errors.New("valuelog: nil file")
 	}
@@ -907,7 +914,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 			}
 		}
 		f.mmapReadFallbackReadAt.Add(1)
-		return f.readAtWithDictTo(ptr, verifyCRC, dst)
+		return f.readAtWithDictToWithWindow(ptr, verifyCRC, dst, win)
 	}
 	// Avoid per-read Stat/lock churn once we have exhausted the dead-mapping
 	// budget: remapToFileSize won't be able to grow the mapping safely again.
@@ -947,7 +954,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 		}
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	return f.readAtWithDictTo(ptr, verifyCRC, dst)
+	return f.readAtWithDictToWithWindow(ptr, verifyCRC, dst, win)
 }
 
 // readGroupedCompressedFromFileTo handles grouped+compressed reads on the
@@ -1377,10 +1384,18 @@ func (f *File) readAtWithDict(ptr page.ValuePtr, verifyCRC bool) ([]byte, error)
 }
 
 func (f *File) readAtWithDictTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
+	return f.readAtWithDictToWithWindow(ptr, verifyCRC, dst, nil)
+}
+
+func (f *File) readAtWithDictToWithWindow(ptr page.ValuePtr, verifyCRC bool, dst []byte, win *ReadAheadWindow) ([]byte, bool, error) {
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
-	return readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, f.cipher, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
+	ra := f.readerAt()
+	if win != nil {
+		ra = win.bind(ptr.FileID, ra)
+	}
+	return readAtWithDictCipherToScratch(ra, ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, f.cipher, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
 }
 
 func (f *File) appendDecodedRecordTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
@@ -1525,6 +1540,14 @@ func (s *Set) ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]byte, bool, error) 
 		return nil, false, &fileNotFoundError{id: ptr.FileID, inSnapshot: true}
 	}
 	return f.ReadUnsafeTo(ptr, !s.disableReadChecksum, dst)
+}
+
+func (s *Set) ReadUnsafeToWithWindow(ptr page.ValuePtr, dst []byte, win *ReadAheadWindow) ([]byte, bool, error) {
+	f, ok := s.Files[ptr.FileID]
+	if !ok {
+		return nil, false, &fileNotFoundError{id: ptr.FileID, inSnapshot: true}
+	}
+	return f.ReadUnsafeToWithWindow(ptr, !s.disableReadChecksum, dst, win)
 }
 
 func (s *Set) ReadAppend(ptr page.ValuePtr, dst []byte) ([]byte, error) {
@@ -2858,6 +2881,15 @@ func (m *Manager) ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]byte, bool, err
 	}
 	defer m.releaseFileBorrow(f)
 	return f.ReadUnsafeTo(ptr, !m.disableReadChecksum, dst)
+}
+
+func (m *Manager) ReadUnsafeToWithWindow(ptr page.ValuePtr, dst []byte, win *ReadAheadWindow) ([]byte, bool, error) {
+	f, err := m.borrowFileFor(ptr.FileID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer m.releaseFileBorrow(f)
+	return f.ReadUnsafeToWithWindow(ptr, !m.disableReadChecksum, dst, win)
 }
 
 func (m *Manager) ReadAppend(ptr page.ValuePtr, dst []byte) ([]byte, error) {
