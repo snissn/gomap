@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -9,12 +10,63 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/minio/minlz"
 )
 
 const (
 	columnAggregateMetadataAssetMagic   = uint32(0x5443414d) // TCAM
-	columnAggregateMetadataAssetVersion = uint16(4)
+	columnAggregateMetadataAssetVersion = uint16(5)
+
+	tcamV5CodecRaw          = uint8(0)
+	tcamV5CodecMinLZChunked = uint8(1)
+
+	tcamV5PayloadEnvelopeSize         = 1 + 4 + 4 // codec(u8) + uncompressedLen(u32) + compressedLen(u32)
+	tcamV5MinCompressBytes            = 512
+	tcamV5DefaultMinLZChunkSize       = 4 << 20   // 4 MiB (<= minlz.MaxBlockSize = 8 MiB)
+	maxTCAMV5UncompressedPayloadBytes = 256 << 20 // 256 MiB
+	tcamV5MinBytesPerEntry            = 5         // 1B groupIdx + 1B hour + 1B count + 1B min + 1B maxDelta
+
+	tcamV5ScratchMaxPooledDecompBytes = 4 << 20
+	tcamV5ScratchMaxPooledStrings     = 65536
 )
+
+// tcamV5MinLZChunkSize controls the maximum uncompressed chunk size for TCAM v5
+// MinLZ framing. Production uses 4 MiB; non-parallel tests may override it
+// temporarily to exercise multi-chunk on-disk payloads without >8 MiB fixtures.
+var tcamV5MinLZChunkSize = tcamV5DefaultMinLZChunkSize
+
+type tcamV5DecodeScratch struct {
+	decomp  []byte
+	strings [][]byte
+}
+
+var tcamV5DecodeScratchPool = sync.Pool{
+	New: func() any {
+		return &tcamV5DecodeScratch{}
+	},
+}
+
+func getTCAMV5DecodeScratch() *tcamV5DecodeScratch {
+	return tcamV5DecodeScratchPool.Get().(*tcamV5DecodeScratch)
+}
+
+func putTCAMV5DecodeScratch(s *tcamV5DecodeScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.strings)
+	s.strings = s.strings[:0]
+	if cap(s.strings) > tcamV5ScratchMaxPooledStrings {
+		s.strings = nil
+	}
+	if cap(s.decomp) > tcamV5ScratchMaxPooledDecompBytes {
+		s.decomp = nil
+	} else {
+		s.decomp = s.decomp[:0]
+	}
+	tcamV5DecodeScratchPool.Put(s)
+}
 
 type columnAggregateMetadataEntry struct {
 	Group string
@@ -89,8 +141,26 @@ func encodeColumnAggregateMetadataAsset(asset columnAggregateMetadataAsset) ([]b
 	if asset.Rows < 0 {
 		return nil, errors.New("collections: aggregate metadata asset rows must be non-negative")
 	}
+	rawPayload, err := encodeTCAMV5Payload(asset.Entries)
+	if err != nil {
+		return nil, err
+	}
+	codec := tcamV5CodecRaw
+	encodedPayload := rawPayload
+	if len(rawPayload) >= tcamV5MinCompressBytes {
+		comp, ok, compErr := compressTCAMV5PayloadMinLZ(rawPayload)
+		if compErr != nil {
+			return nil, compErr
+		}
+		if ok {
+			codec = tcamV5CodecMinLZChunked
+			encodedPayload = comp
+		}
+	}
+
+	headerSize := columnAggregateMetadataHeaderEncodedSize(asset)
 	var b bytes.Buffer
-	b.Grow(columnAggregateMetadataEncodedSize(asset))
+	b.Grow(headerSize + tcamV5PayloadEnvelopeSize + len(encodedPayload))
 	writeManifestUint32(&b, columnAggregateMetadataAssetMagic)
 	writeManifestUint16(&b, columnAggregateMetadataAssetVersion)
 	writeManifestString(&b, asset.Collection)
@@ -119,23 +189,265 @@ func encodeColumnAggregateMetadataAsset(asset columnAggregateMetadataAsset) ([]b
 	}
 	writeManifestUint64(&b, uint64(asset.Rows))
 	writeManifestUint64(&b, uint64(len(asset.Entries)))
-	for _, entry := range asset.Entries {
+	_ = b.WriteByte(codec)
+	writeManifestUint32(&b, uint32(len(rawPayload)))
+	writeManifestUint32(&b, uint32(len(encodedPayload)))
+	_, _ = b.Write(encodedPayload)
+	return b.Bytes(), nil
+}
+
+func encodeTCAMV5Payload(entries []columnAggregateMetadataEntry) ([]byte, error) {
+	if len(entries) == 0 {
+		return []byte{0}, nil
+	}
+	if len(entries) > maxTCAMV5UncompressedPayloadBytes/tcamV5MinBytesPerEntry {
+		return nil, fmt.Errorf("collections: TCAM v5 entry count=%d exceeds maximum payload capacity", len(entries))
+	}
+	if len(entries) == 1 {
+		entry := entries[0]
 		if entry.Count <= 0 {
 			return nil, errors.New("collections: aggregate metadata asset entry count must be positive")
 		}
 		if entry.Hour < 0 || entry.Hour >= 24 {
 			return nil, errors.New("collections: aggregate metadata asset entry hour must be in [0, 23]")
 		}
-		writeManifestString(&b, entry.Group)
-		writeManifestUint64(&b, uint64(entry.Hour))
-		writeManifestUint64(&b, uint64(entry.Count))
-		writeManifestUint64(&b, uint64(entry.Min))
-		writeManifestUint64(&b, uint64(entry.Max))
+		payloadCap := 1 + tcamV5UvarintSize(uint64(len(entry.Group))) + len(entry.Group) + 1 + 1 + 10 + 10 + 10
+		if payloadCap > maxTCAMV5UncompressedPayloadBytes {
+			payloadCap = maxTCAMV5UncompressedPayloadBytes
+		}
+		raw := make([]byte, 0, payloadCap)
+		raw = append(raw, 1) // StringCount = 1
+		raw = binary.AppendUvarint(raw, uint64(len(entry.Group)))
+		raw = append(raw, entry.Group...)
+		raw = append(raw, 0) // groupIdx = 0
+		raw = append(raw, byte(entry.Hour))
+		raw = binary.AppendUvarint(raw, uint64(entry.Count))
+		raw = binary.AppendVarint(raw, entry.Min)
+		raw = binary.AppendVarint(raw, int64(uint64(entry.Max)-uint64(entry.Min)))
+		if len(raw) > maxTCAMV5UncompressedPayloadBytes {
+			return nil, fmt.Errorf("collections: TCAM v5 uncompressed payload length=%d exceeds cap %d", len(raw), maxTCAMV5UncompressedPayloadBytes)
+		}
+		return raw, nil
 	}
-	return b.Bytes(), nil
+
+	capHint := len(entries)
+	if len(entries) > 256 && (entries[0].Hour != 0 || entries[1].Hour != 0) {
+		capHint = len(entries)/4 + 16
+	}
+	groupIndices := make([]uint32, len(entries))
+	stringTable := make([]string, 0, capHint)
+	stringIndex := make(map[string]uint32, capHint)
+	stringBytesTotal := 0
+	var prevGroup string
+	var prevIdx uint32
+	for i, entry := range entries {
+		if entry.Count <= 0 {
+			return nil, errors.New("collections: aggregate metadata asset entry count must be positive")
+		}
+		if entry.Hour < 0 || entry.Hour >= 24 {
+			return nil, errors.New("collections: aggregate metadata asset entry hour must be in [0, 23]")
+		}
+		if i > 0 && entry.Group == prevGroup {
+			groupIndices[i] = prevIdx
+			continue
+		}
+		idx, ok := stringIndex[entry.Group]
+		if !ok {
+			idx = uint32(len(stringTable))
+			stringTable = append(stringTable, entry.Group)
+			stringIndex[entry.Group] = idx
+			stringBytesTotal += tcamV5UvarintSize(uint64(len(entry.Group))) + len(entry.Group)
+		}
+		groupIndices[i] = idx
+		prevGroup = entry.Group
+		prevIdx = idx
+	}
+
+	payloadCap := tcamV5UvarintSize(uint64(len(stringTable))) + stringBytesTotal + len(entries)*12
+	if payloadCap > maxTCAMV5UncompressedPayloadBytes {
+		payloadCap = maxTCAMV5UncompressedPayloadBytes
+	}
+	raw := make([]byte, 0, payloadCap)
+	raw = binary.AppendUvarint(raw, uint64(len(stringTable)))
+	for _, s := range stringTable {
+		raw = binary.AppendUvarint(raw, uint64(len(s)))
+		raw = append(raw, s...)
+	}
+	for i, entry := range entries {
+		raw = binary.AppendUvarint(raw, uint64(groupIndices[i]))
+		raw = append(raw, byte(entry.Hour))
+		raw = binary.AppendUvarint(raw, uint64(entry.Count))
+		raw = binary.AppendVarint(raw, entry.Min)
+		raw = binary.AppendVarint(raw, int64(uint64(entry.Max)-uint64(entry.Min)))
+	}
+	if len(raw) > maxTCAMV5UncompressedPayloadBytes {
+		return nil, fmt.Errorf("collections: TCAM v5 uncompressed payload length=%d exceeds cap %d", len(raw), maxTCAMV5UncompressedPayloadBytes)
+	}
+	return raw, nil
 }
 
-func columnAggregateMetadataEncodedSize(asset columnAggregateMetadataAsset) int {
+func compressTCAMV5PayloadMinLZ(raw []byte) ([]byte, bool, error) {
+	maxWorthwhile := len(raw) * 9 / 10
+	if maxWorthwhile <= 4 {
+		return nil, false, nil
+	}
+	chunkSize := tcamV5MinLZChunkSize
+	if chunkSize <= 0 || chunkSize > minlz.MaxBlockSize {
+		chunkSize = tcamV5DefaultMinLZChunkSize
+	}
+	framed := make([]byte, 0, maxWorthwhile)
+	var chunkBuf []byte
+	for off := 0; off < len(raw); off += chunkSize {
+		end := off + chunkSize
+		if end > len(raw) {
+			end = len(raw)
+		}
+		src := raw[off:end]
+		maxEnc := minlz.MaxEncodedLen(len(src))
+		if maxEnc < 0 {
+			return nil, false, fmt.Errorf("collections: TCAM v5 minlz chunk size=%d exceeds max block size %d", len(src), minlz.MaxBlockSize)
+		}
+		if cap(chunkBuf) < maxEnc {
+			chunkBuf = make([]byte, maxEnc)
+		} else {
+			chunkBuf = chunkBuf[:maxEnc]
+		}
+		compChunk, err := minlz.Encode(chunkBuf, src, minlz.LevelFastestSIMD)
+		if err != nil {
+			return nil, false, fmt.Errorf("collections: TCAM v5 minlz encode: %w", err)
+		}
+		if len(framed)+4+len(compChunk) >= maxWorthwhile {
+			return nil, false, nil
+		}
+		framed = binary.BigEndian.AppendUint32(framed, uint32(len(compChunk)))
+		framed = append(framed, compChunk...)
+	}
+	if len(framed) >= maxWorthwhile {
+		return nil, false, nil
+	}
+	return framed, true, nil
+}
+
+func decompressTCAMV5PayloadMinLZ(compPayload []byte, uncompressedLen uint32, scratch *tcamV5DecodeScratch) ([]byte, error) {
+	// Pass 1: validate all chunk headers and exact total decoded length before
+	// allocating or resizing the decompression buffer.
+	var totalDecoded uint64
+	chunkCount := 0
+	for pos := 0; pos < len(compPayload); {
+		if len(compPayload)-pos < 4 {
+			return nil, errors.New("collections: truncated TCAM v5 minlz chunk header")
+		}
+		chunkLen := binary.BigEndian.Uint32(compPayload[pos:])
+		pos += 4
+		if chunkLen == 0 || uint64(chunkLen) > uint64(len(compPayload)-pos) {
+			return nil, errors.New("collections: truncated TCAM v5 minlz chunk payload")
+		}
+		chunk := compPayload[pos : pos+int(chunkLen)]
+		pos += int(chunkLen)
+		isMLZ, decodedLen, err := minlz.IsMinLZ(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("collections: invalid TCAM v5 minlz chunk: %w", err)
+		}
+		if !isMLZ {
+			return nil, errors.New("collections: TCAM v5 chunk payload is not valid minlz")
+		}
+		if decodedLen <= 0 || decodedLen > minlz.MaxBlockSize {
+			return nil, fmt.Errorf("collections: TCAM v5 minlz chunk decoded length=%d outside (0, %d]", decodedLen, minlz.MaxBlockSize)
+		}
+		totalDecoded += uint64(decodedLen)
+		if totalDecoded > uint64(uncompressedLen) {
+			return nil, fmt.Errorf("collections: TCAM v5 minlz decoded length exceeds header uncompressed length=%d", uncompressedLen)
+		}
+		chunkCount++
+	}
+	if chunkCount == 0 || totalDecoded != uint64(uncompressedLen) {
+		return nil, fmt.Errorf("collections: TCAM v5 minlz decoded length=%d want %d", totalDecoded, uncompressedLen)
+	}
+
+	targetLen := int(uncompressedLen)
+	if cap(scratch.decomp) < targetLen {
+		scratch.decomp = make([]byte, targetLen)
+	} else {
+		scratch.decomp = scratch.decomp[:targetLen]
+	}
+
+	// Pass 2: decode chunks directly into scratch.decomp.
+	outPos := 0
+	for pos := 0; pos < len(compPayload); {
+		chunkLen := int(binary.BigEndian.Uint32(compPayload[pos:]))
+		pos += 4
+		chunk := compPayload[pos : pos+chunkLen]
+		pos += chunkLen
+		_, decodedLen, err := minlz.IsMinLZ(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("collections: invalid TCAM v5 minlz chunk: %w", err)
+		}
+		dst := scratch.decomp[outPos : outPos+decodedLen : outPos+decodedLen]
+		out, err := minlz.Decode(dst, chunk)
+		if err != nil {
+			return nil, fmt.Errorf("collections: decode TCAM v5 minlz chunk: %w", err)
+		}
+		if len(out) != decodedLen {
+			return nil, fmt.Errorf("collections: TCAM v5 minlz decoded chunk length=%d want %d", len(out), decodedLen)
+		}
+		if len(out) > 0 && &out[0] != &scratch.decomp[outPos] {
+			copy(scratch.decomp[outPos:outPos+decodedLen], out)
+		}
+		outPos += decodedLen
+	}
+	if outPos != targetLen {
+		return nil, fmt.Errorf("collections: TCAM v5 minlz decoded total=%d want %d", outPos, targetLen)
+	}
+	return scratch.decomp[:targetLen], nil
+}
+
+func readTCAMV5Uvarint(b []byte, pos *int) (uint64, bool) {
+	p := *pos
+	if p >= len(b) {
+		return 0, false
+	}
+	if c := b[p]; c < 0x80 {
+		*pos = p + 1
+		return uint64(c), true
+	}
+	v, n := binary.Uvarint(b[p:])
+	if n <= 0 {
+		return 0, false
+	}
+	*pos = p + n
+	return v, true
+}
+
+func readTCAMV5Varint(b []byte, pos *int) (int64, bool) {
+	ux, ok := readTCAMV5Uvarint(b, pos)
+	if !ok {
+		return 0, false
+	}
+	x := int64(ux >> 1)
+	if ux&1 != 0 {
+		x = ^x
+	}
+	return x, true
+}
+
+func tcamV5UvarintSize(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+func tcamV5VarintSize(v int64) int {
+	ux := uint64(v) << 1
+	if v < 0 {
+		ux = ^ux
+	}
+	return tcamV5UvarintSize(ux)
+}
+
+func columnAggregateMetadataHeaderEncodedSize(asset columnAggregateMetadataAsset) int {
 	size := 4 + 2
 	size += manifestStringEncodedSize(asset.Collection)
 	size += manifestStringEncodedSize(asset.Namespace)
@@ -158,9 +470,27 @@ func columnAggregateMetadataEncodedSize(asset columnAggregateMetadataAsset) int 
 		}
 	}
 	size += 2 * 8
-	for _, entry := range asset.Entries {
-		size += manifestStringEncodedSize(entry.Group)
-		size += 4 * 8
+	return size
+}
+
+// columnAggregateMetadataEncodedSize returns the exact uncompressed upper bound
+// (assuming no string deduplication and no MinLZ compression) for encoding
+// asset as TCAM v5. For tiny uncompressed assets with unique groups this equals
+// len(encoded) exactly; deduplicated or MinLZ-compressed assets are <= this bound.
+func columnAggregateMetadataEncodedSize(asset columnAggregateMetadataAsset) int {
+	size := columnAggregateMetadataHeaderEncodedSize(asset) + tcamV5PayloadEnvelopeSize
+	size += tcamV5UvarintSize(uint64(len(asset.Entries)))
+	for i, entry := range asset.Entries {
+		size += tcamV5UvarintSize(uint64(len(entry.Group))) + len(entry.Group)
+		size += tcamV5UvarintSize(uint64(i))
+		size += 1 // hour
+		if entry.Count < 0 {
+			size += binary.MaxVarintLen64
+		} else {
+			size += tcamV5UvarintSize(uint64(entry.Count))
+		}
+		size += tcamV5VarintSize(entry.Min)
+		size += tcamV5VarintSize(int64(uint64(entry.Max) - uint64(entry.Min)))
 	}
 	return size
 }
@@ -214,12 +544,223 @@ func columnAggregateMetadataCountsFit(raw []byte) error {
 	if cur.err != nil {
 		return cur.err
 	}
+	if version >= 5 {
+		if len(raw)-cur.pos < tcamV5PayloadEnvelopeSize {
+			return errors.New("collections: short TCAM v5 aggregate metadata payload header")
+		}
+		codec := raw[cur.pos]
+		cur.pos++
+		uncompressedLen := cur.u32()
+		compressedLen := cur.u32()
+		if cur.err != nil {
+			return cur.err
+		}
+		if codec != tcamV5CodecRaw && codec != tcamV5CodecMinLZChunked {
+			return fmt.Errorf("collections: unsupported TCAM v5 payload codec=%d", codec)
+		}
+		if uncompressedLen == 0 || uncompressedLen > maxTCAMV5UncompressedPayloadBytes {
+			return fmt.Errorf("collections: TCAM v5 uncompressed payload length=%d outside (0, %d]", uncompressedLen, maxTCAMV5UncompressedPayloadBytes)
+		}
+		if uint64(compressedLen) != uint64(len(raw)-cur.pos) {
+			return fmt.Errorf("collections: TCAM v5 compressed payload length=%d does not match remaining asset bytes=%d", compressedLen, len(raw)-cur.pos)
+		}
+		if codec == tcamV5CodecRaw && compressedLen != uncompressedLen {
+			return fmt.Errorf("collections: TCAM v5 raw payload compressed_len=%d want uncompressed_len=%d", compressedLen, uncompressedLen)
+		}
+		if entries > uint64(uncompressedLen)/tcamV5MinBytesPerEntry {
+			return errors.New("collections: aggregate metadata entry count exceeds uncompressed payload bytes")
+		}
+		return nil
+	}
 	width := 32 // string prefix plus count/min/max
 	if version >= 4 {
 		width += 8
 	}
 	if entries > uint64((len(raw)-cur.pos)/width) {
 		return errors.New("collections: aggregate metadata entry count exceeds asset bytes")
+	}
+	return nil
+}
+
+func resolveTCAMV5Payload(raw []byte, cur *manifestCursor, scratch *tcamV5DecodeScratch) ([]byte, error) {
+	if len(raw)-cur.pos < tcamV5PayloadEnvelopeSize {
+		return nil, errors.New("collections: short TCAM v5 aggregate metadata payload header")
+	}
+	codec := raw[cur.pos]
+	cur.pos++
+	uncompressedLen := cur.u32()
+	compressedLen := cur.u32()
+	if cur.err != nil {
+		return nil, cur.err
+	}
+	if codec != tcamV5CodecRaw && codec != tcamV5CodecMinLZChunked {
+		return nil, fmt.Errorf("collections: unsupported TCAM v5 payload codec=%d", codec)
+	}
+	if uncompressedLen == 0 || uncompressedLen > maxTCAMV5UncompressedPayloadBytes {
+		return nil, fmt.Errorf("collections: TCAM v5 uncompressed payload length=%d outside (0, %d]", uncompressedLen, maxTCAMV5UncompressedPayloadBytes)
+	}
+	if uint64(compressedLen) != uint64(len(raw)-cur.pos) {
+		return nil, fmt.Errorf("collections: TCAM v5 compressed payload length=%d does not match remaining asset bytes=%d", compressedLen, len(raw)-cur.pos)
+	}
+	encodedPayload := raw[cur.pos : cur.pos+int(compressedLen)]
+	cur.pos += int(compressedLen)
+	if codec == tcamV5CodecRaw {
+		if compressedLen != uncompressedLen {
+			return nil, fmt.Errorf("collections: TCAM v5 raw payload compressed_len=%d want uncompressed_len=%d", compressedLen, uncompressedLen)
+		}
+		return encodedPayload, nil
+	}
+	return decompressTCAMV5PayloadMinLZ(encodedPayload, uncompressedLen, scratch)
+}
+
+func decodeTCAMV5PayloadEntries(payload []byte, entryCount int) ([]columnAggregateMetadataEntry, error) {
+	pos := 0
+	stringCount, ok := readTCAMV5Uvarint(payload, &pos)
+	if !ok {
+		return nil, errors.New("collections: short TCAM v5 aggregate metadata string count")
+	}
+	if entryCount == 0 {
+		if stringCount != 0 {
+			return nil, fmt.Errorf("collections: TCAM v5 empty asset has non-zero string count=%d", stringCount)
+		}
+		if pos != len(payload) {
+			return nil, errors.New("collections: trailing bytes in TCAM v5 aggregate metadata payload")
+		}
+		return make([]columnAggregateMetadataEntry, 0), nil
+	}
+	if stringCount == 0 || stringCount > uint64(entryCount) {
+		return nil, fmt.Errorf("collections: TCAM v5 string count=%d outside [1, %d]", stringCount, entryCount)
+	}
+	stringsTable := make([]string, int(stringCount))
+	for i := 0; i < int(stringCount); i++ {
+		strLen, ok := readTCAMV5Uvarint(payload, &pos)
+		if !ok || strLen > uint64(len(payload)-pos) {
+			return nil, errors.New("collections: short TCAM v5 aggregate metadata string")
+		}
+		stringsTable[i] = string(payload[pos : pos+int(strLen)])
+		pos += int(strLen)
+	}
+	entries := make([]columnAggregateMetadataEntry, 0, entryCount)
+	for i := 0; i < entryCount; i++ {
+		groupIdx, ok := readTCAMV5Uvarint(payload, &pos)
+		if !ok {
+			return nil, errors.New("collections: short TCAM v5 aggregate metadata entry group index")
+		}
+		if groupIdx >= stringCount {
+			return nil, fmt.Errorf("collections: TCAM v5 entry group index=%d out of range string_count=%d", groupIdx, stringCount)
+		}
+		if pos >= len(payload) {
+			return nil, errors.New("collections: short TCAM v5 aggregate metadata entry hour")
+		}
+		hour := payload[pos]
+		pos++
+		if hour >= 24 {
+			return nil, errors.New("collections: aggregate metadata asset entry hour is outside [0, 23]")
+		}
+		count, ok := readTCAMV5Uvarint(payload, &pos)
+		if !ok {
+			return nil, errors.New("collections: short TCAM v5 aggregate metadata entry count")
+		}
+		if count == 0 || count > uint64(maxCollectionInt) {
+			return nil, errors.New("collections: aggregate metadata asset entry count overflows int or is zero")
+		}
+		minVal, ok := readTCAMV5Varint(payload, &pos)
+		if !ok {
+			return nil, errors.New("collections: short TCAM v5 aggregate metadata entry min")
+		}
+		maxDelta, ok := readTCAMV5Varint(payload, &pos)
+		if !ok {
+			return nil, errors.New("collections: short TCAM v5 aggregate metadata entry max delta")
+		}
+		maxVal := int64(uint64(minVal) + uint64(maxDelta))
+		entries = append(entries, columnAggregateMetadataEntry{
+			Group: stringsTable[int(groupIdx)],
+			Hour:  int(hour),
+			Count: int(count),
+			Min:   minVal,
+			Max:   maxVal,
+		})
+	}
+	if pos != len(payload) {
+		return nil, errors.New("collections: trailing bytes in TCAM v5 aggregate metadata payload")
+	}
+	return entries, nil
+}
+
+func decodeTCAMV5PayloadInto(payload []byte, entryCount int, scratch *tcamV5DecodeScratch, acc *columnPhysicalQueryMetadataAccumulator) error {
+	pos := 0
+	stringCount, ok := readTCAMV5Uvarint(payload, &pos)
+	if !ok {
+		return errors.New("collections: short TCAM v5 aggregate metadata string count")
+	}
+	if entryCount == 0 {
+		if stringCount != 0 {
+			return fmt.Errorf("collections: TCAM v5 empty asset has non-zero string count=%d", stringCount)
+		}
+		if pos != len(payload) {
+			return errors.New("collections: trailing bytes in TCAM v5 aggregate metadata payload")
+		}
+		return nil
+	}
+	if stringCount == 0 || stringCount > uint64(entryCount) {
+		return fmt.Errorf("collections: TCAM v5 string count=%d outside [1, %d]", stringCount, entryCount)
+	}
+	sc := int(stringCount)
+	if cap(scratch.strings) < sc {
+		scratch.strings = make([][]byte, sc)
+	} else {
+		scratch.strings = scratch.strings[:sc]
+	}
+	stringsTable := scratch.strings
+	for i := 0; i < sc; i++ {
+		strLen, ok := readTCAMV5Uvarint(payload, &pos)
+		if !ok || strLen > uint64(len(payload)-pos) {
+			return errors.New("collections: short TCAM v5 aggregate metadata string")
+		}
+		stringsTable[i] = payload[pos : pos+int(strLen)]
+		pos += int(strLen)
+	}
+	if acc != nil {
+		acc.ensureCapacity(entryCount)
+	}
+	for i := 0; i < entryCount; i++ {
+		groupIdx, ok := readTCAMV5Uvarint(payload, &pos)
+		if !ok {
+			return errors.New("collections: short TCAM v5 aggregate metadata entry group index")
+		}
+		if groupIdx >= stringCount {
+			return fmt.Errorf("collections: TCAM v5 entry group index=%d out of range string_count=%d", groupIdx, stringCount)
+		}
+		if pos >= len(payload) {
+			return errors.New("collections: short TCAM v5 aggregate metadata entry hour")
+		}
+		hour := payload[pos]
+		pos++
+		if hour >= 24 {
+			return errors.New("collections: aggregate metadata asset entry hour is outside [0, 23]")
+		}
+		count, ok := readTCAMV5Uvarint(payload, &pos)
+		if !ok {
+			return errors.New("collections: short TCAM v5 aggregate metadata entry count")
+		}
+		if count == 0 || count > uint64(maxCollectionInt) {
+			return errors.New("collections: aggregate metadata asset entry count overflows int or is zero")
+		}
+		minVal, ok := readTCAMV5Varint(payload, &pos)
+		if !ok {
+			return errors.New("collections: short TCAM v5 aggregate metadata entry min")
+		}
+		maxDelta, ok := readTCAMV5Varint(payload, &pos)
+		if !ok {
+			return errors.New("collections: short TCAM v5 aggregate metadata entry max delta")
+		}
+		maxVal := int64(uint64(minVal) + uint64(maxDelta))
+		if acc != nil {
+			acc.addDecoded(stringsTable[int(groupIdx)], int(hour), int(count), minVal, maxVal)
+		}
+	}
+	if pos != len(payload) {
+		return errors.New("collections: trailing bytes in TCAM v5 aggregate metadata payload")
 	}
 	return nil
 }
@@ -294,30 +835,6 @@ func decodeColumnAggregateMetadataAsset(raw []byte, ref ColumnAssetRef, cfg Colu
 		return columnAggregateMetadataAsset{}, errors.New("collections: aggregate metadata asset counts overflow int")
 	}
 	asset.Rows = int(rows)
-	asset.Entries = make([]columnAggregateMetadataEntry, 0, int(entryCount))
-	for i := 0; i < int(entryCount); i++ {
-		group := cur.string()
-		hour := uint64(0)
-		if version >= 4 {
-			hour = cur.u64()
-		}
-		count := cur.u64()
-		min := int64(cur.u64())
-		max := int64(cur.u64())
-		if err := cur.err; err != nil {
-			return columnAggregateMetadataAsset{}, err
-		}
-		if count == 0 || count > uint64(maxCollectionInt) {
-			return columnAggregateMetadataAsset{}, errors.New("collections: aggregate metadata asset entry count overflows int or is zero")
-		}
-		if hour >= 24 {
-			return columnAggregateMetadataAsset{}, errors.New("collections: aggregate metadata asset entry hour is outside [0, 23]")
-		}
-		asset.Entries = append(asset.Entries, columnAggregateMetadataEntry{Group: group, Hour: int(hour), Count: int(count), Min: min, Max: max})
-	}
-	if cur.pos != len(raw) {
-		return columnAggregateMetadataAsset{}, errors.New("collections: trailing bytes in aggregate metadata asset")
-	}
 	if ref.Kind != ColumnAssetKindTCS1AggregateMetadata {
 		return columnAggregateMetadataAsset{}, fmt.Errorf("collections: aggregate metadata asset ref kind=%q want %q", ref.Kind, ColumnAssetKindTCS1AggregateMetadata)
 	}
@@ -347,6 +864,44 @@ func decodeColumnAggregateMetadataAsset(raw []byte, ref ColumnAssetRef, cfg Colu
 		return columnAggregateMetadataAsset{}, fmt.Errorf("collections: aggregate metadata asset predicate coverage is invalid: %w", err)
 	}
 	asset.Predicates = predicateCoverage
+	if version >= 5 {
+		scratch := getTCAMV5DecodeScratch()
+		defer putTCAMV5DecodeScratch(scratch)
+		payload, err := resolveTCAMV5Payload(raw, &cur, scratch)
+		if err != nil {
+			return columnAggregateMetadataAsset{}, err
+		}
+		entries, err := decodeTCAMV5PayloadEntries(payload, int(entryCount))
+		if err != nil {
+			return columnAggregateMetadataAsset{}, err
+		}
+		asset.Entries = entries
+		return asset, nil
+	}
+	asset.Entries = make([]columnAggregateMetadataEntry, 0, int(entryCount))
+	for i := 0; i < int(entryCount); i++ {
+		group := cur.string()
+		hour := uint64(0)
+		if version >= 4 {
+			hour = cur.u64()
+		}
+		count := cur.u64()
+		min := int64(cur.u64())
+		max := int64(cur.u64())
+		if err := cur.err; err != nil {
+			return columnAggregateMetadataAsset{}, err
+		}
+		if count == 0 || count > uint64(maxCollectionInt) {
+			return columnAggregateMetadataAsset{}, errors.New("collections: aggregate metadata asset entry count overflows int or is zero")
+		}
+		if hour >= 24 {
+			return columnAggregateMetadataAsset{}, errors.New("collections: aggregate metadata asset entry hour is outside [0, 23]")
+		}
+		asset.Entries = append(asset.Entries, columnAggregateMetadataEntry{Group: group, Hour: int(hour), Count: int(count), Min: min, Max: max})
+	}
+	if cur.pos != len(raw) {
+		return columnAggregateMetadataAsset{}, errors.New("collections: trailing bytes in aggregate metadata asset")
+	}
 	return asset, nil
 }
 
@@ -476,6 +1031,18 @@ func decodeColumnAggregateMetadataAssetInto(
 
 	// Fast-path entry validation and streaming.
 	entries := int(entryCount)
+	if version >= 5 {
+		scratch := getTCAMV5DecodeScratch()
+		defer putTCAMV5DecodeScratch(scratch)
+		payload, err := resolveTCAMV5Payload(raw, &cur, scratch)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if err := decodeTCAMV5PayloadInto(payload, entries, scratch, acc); err != nil {
+			return 0, 0, false, err
+		}
+		return int(rows), entries, false, nil
+	}
 	if acc != nil && entries > 0 {
 		acc.ensureCapacity(entries)
 	}

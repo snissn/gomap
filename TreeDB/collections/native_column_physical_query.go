@@ -170,12 +170,60 @@ func nativeColumnPhysicalWorkspace(view columnPhysicalScanSnapshotView, req Colu
 			return 0, err
 		}
 	}
+	var partRowsByGenPart map[[2]uint64]uint64
+	if len(view.AggregateMetadata) > 8 && len(view.AssetRefs)+len(view.TypedColumnPartRefs) > 8 {
+		partRowsByGenPart = make(map[[2]uint64]uint64, len(view.AssetRefs)+len(view.TypedColumnPartRefs))
+		for _, p := range view.AssetRefs {
+			key := [2]uint64{p.Ref.Generation, p.Ref.PartID}
+			if uint64(p.Rows) > partRowsByGenPart[key] {
+				partRowsByGenPart[key] = uint64(p.Rows)
+			}
+		}
+		for _, p := range view.TypedColumnPartRefs {
+			key := [2]uint64{p.Ref.Generation, p.Ref.PartID}
+			if uint64(p.Rows) > partRowsByGenPart[key] {
+				partRowsByGenPart[key] = uint64(p.Rows)
+			}
+		}
+	}
 	for _, part := range view.AggregateMetadata {
 		if err := addRef(part.AssetRef); err != nil {
 			return 0, err
 		}
-		// The original metadata decoder bounds each entry by at least 32 bytes.
-		if err := nativeTypedCheckedAdd(&metadataSlots, uint64(part.AssetRef.Length)/32); err != nil {
+		// TCAM v5 compact entries require at least 5 uncompressed bytes, and
+		// MinLZ-compressed assets can expand beyond Length/5 up to the source
+		// part's row count (or snapshot rows for consolidated multi-part
+		// rollups without a single matching part).
+		estSlots := uint64(part.AssetRef.Length) / tcamV5MinBytesPerEntry
+		var boundRows uint64
+		var matchedPart bool
+		if partRowsByGenPart != nil {
+			boundRows, matchedPart = partRowsByGenPart[[2]uint64{part.AssetRef.Generation, part.AssetRef.PartID}]
+		} else {
+			for _, p := range view.AssetRefs {
+				if p.Ref.Generation == part.AssetRef.Generation && p.Ref.PartID == part.AssetRef.PartID {
+					matchedPart = true
+					if uint64(p.Rows) > boundRows {
+						boundRows = uint64(p.Rows)
+					}
+				}
+			}
+			for _, p := range view.TypedColumnPartRefs {
+				if p.Ref.Generation == part.AssetRef.Generation && p.Ref.PartID == part.AssetRef.PartID {
+					matchedPart = true
+					if uint64(p.Rows) > boundRows {
+						boundRows = uint64(p.Rows)
+					}
+				}
+			}
+		}
+		if !matchedPart {
+			boundRows = rows
+		}
+		if boundRows > estSlots {
+			estSlots = boundRows
+		}
+		if err := nativeTypedCheckedAdd(&metadataSlots, estSlots); err != nil {
 			return 0, err
 		}
 	}
@@ -183,8 +231,13 @@ func nativeColumnPhysicalWorkspace(view columnPhysicalScanSnapshotView, req Colu
 		if err := addRef(rollup.AssetRef); err != nil {
 			return 0, err
 		}
-		// The original metadata decoder bounds each entry by at least 32 bytes.
-		if err := nativeTypedCheckedAdd(&metadataSlots, uint64(rollup.AssetRef.Length)/32); err != nil {
+		// TCAM v5 compact entries require at least 5 uncompressed bytes, and
+		// MinLZ-compressed consolidated rollups can expand up to CoveredRows.
+		estSlots := uint64(rollup.AssetRef.Length) / tcamV5MinBytesPerEntry
+		if rollup.CoveredRows > estSlots {
+			estSlots = rollup.CoveredRows
+		}
+		if err := nativeTypedCheckedAdd(&metadataSlots, estSlots); err != nil {
 			return 0, err
 		}
 	}
