@@ -5820,6 +5820,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 			return err
 		}
 		db.flushDeferredLeafGenerationRecordLengthIndexes()
+		db.persistCommandWALValueLogRIDWatermarkBestEffort()
 		return nil
 	}
 	writeLocked := true
@@ -5897,6 +5898,7 @@ func (db *DB) checkpointTeardownPinned(maintenanceAlreadyHeld, cleanupCommandWAL
 		return err
 	}
 	db.flushDeferredLeafGenerationRecordLengthIndexes()
+	db.persistCommandWALValueLogRIDWatermarkBestEffort()
 	return nil
 }
 

@@ -44,7 +44,7 @@ const (
 	// system-tree entries opt into value-log pointer storage (dictID=0,
 	// templateID=0 raw records) so system writers never contend with user lanes
 	// or ReservedLeafLogLaneID.
-	SystemValueLogLaneID uint32 = valuelog.ReservedLeafLogLaneID - 1
+	SystemValueLogLaneID uint32 = valuelog.SystemLaneID
 )
 
 // SystemKVOp describes a single key mutation in SystemRootPageID.

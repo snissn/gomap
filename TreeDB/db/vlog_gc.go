@@ -704,7 +704,8 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 		}
 	}
 
-	for _, info := range candidates {
+	var deletedIDs []uint32
+	for id, info := range candidates {
 		if info.path == "" {
 			continue
 		}
@@ -712,6 +713,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			if os.IsNotExist(err) {
 				stats.SegmentsDeleted++
 				stats.BytesDeleted += info.size
+				deletedIDs = append(deletedIDs, id)
 				if info.observed {
 					stats.ObservedSourceSegmentsDeleted++
 					stats.ObservedSourceBytesDeleted += info.size
@@ -748,6 +750,9 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 
 	if !opts.DryRun && !db.readOnly {
 		db.persistValueLogRefTrackerBestEffort()
+		if len(deletedIDs) > 0 {
+			valuelog.PruneRIDWatermarkFileIDs(db.dir, deletedIDs)
+		}
 	}
 	if err := runPostValueLogGCHook(); err != nil {
 		return stats, err

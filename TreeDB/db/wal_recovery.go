@@ -23,12 +23,13 @@ import (
 )
 
 type logSegment struct {
-	seq      uint64
-	lane     int
-	path     string
-	size     int64
-	valueLog bool
-	fileID   uint32
+	seq             uint64
+	lane            int
+	path            string
+	size            int64
+	modTimeUnixNano int64
+	valueLog        bool
+	fileID          uint32
 }
 
 func listSegmentsInDir(segDir string) ([]logSegment, error) {
@@ -77,6 +78,7 @@ func listSegmentsWithOptions(segDir string, deferCommandSizes, deferCorruptComma
 		}
 		if info, err := entry.Info(); err == nil {
 			seg.size = info.Size()
+			seg.modTimeUnixNano = info.ModTime().UnixNano()
 		}
 		if !valueLog {
 			file, err := os.Open(seg.path)
@@ -1184,7 +1186,116 @@ func nextReplayAppenderRIDStart(segments []logSegment) (uint64, error) {
 	// below the current high-water into the newest lane-0 segment; consulting only
 	// the latest segment per lane after that repair would let allocation move
 	// backwards and reuse an existing RID on the following open.
-	return nextRewriteRIDStart(segments)
+	return nextReplayAppenderRIDStartWithDir("", segments)
+}
+
+func nextReplayAppenderRIDStartWithDir(dir string, segments []logSegment) (uint64, error) {
+	nextRID, _, err := nextReplayAppenderRIDStartWithDirStats(dir, segments)
+	return nextRID, err
+}
+
+func nextReplayAppenderRIDStartWithDirStats(dir string, segments []logSegment) (uint64, int, error) {
+	vSegs := make([]valuelog.RIDWatermarkSegment, 0, len(segments))
+	for _, seg := range segments {
+		if !seg.valueLog {
+			continue
+		}
+		fileID := seg.fileID
+		lane := uint32(0)
+		if seg.lane >= 0 {
+			lane = uint32(seg.lane)
+		} else if fileID != 0 {
+			lane, _ = valuelog.DecodeFileID(fileID)
+		} else {
+			continue
+		}
+		if fileID == 0 {
+			if seg.seq > uint64(^uint32(0)) {
+				return 0, 0, fmt.Errorf("valuelog: lane %d sequence overflow %d", lane, seg.seq)
+			}
+			encoded, err := valuelog.EncodeFileID(lane, uint32(seg.seq))
+			if err != nil {
+				return 0, 0, err
+			}
+			fileID = encoded
+		}
+		size := seg.size
+		mtime := seg.modTimeUnixNano
+		if dir != "" {
+			info, err := os.Stat(seg.path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				// Force cache miss so the physical scan surfaces the open error.
+				size = 0
+				mtime = 0
+			} else {
+				size = info.Size()
+				if size <= 0 {
+					continue
+				}
+				mtime = info.ModTime().UnixNano()
+			}
+		}
+		vSegs = append(vSegs, valuelog.RIDWatermarkSegment{
+			Path:            seg.path,
+			FileID:          fileID,
+			Lane:            lane,
+			Size:            size,
+			ModTimeUnixNano: mtime,
+		})
+	}
+	maxRID, scanned, err := valuelog.MaxRIDFromSegmentsWithCacheStats(dir, vSegs)
+	if err != nil {
+		return 0, scanned, err
+	}
+	if maxRID == ^uint64(0) {
+		return 0, scanned, fmt.Errorf("value-log rid space exhausted")
+	}
+	return maxRID + 1, scanned, nil
+}
+
+func (a *replayInlineAppender) maxAllocatedRIDLocked() uint64 {
+	if a == nil || a.nextRID <= 1 {
+		return 0
+	}
+	return a.nextRID - 1
+}
+
+// persistRIDWatermarkBestEffort atomically writes vlog_rid_watermark.json in
+// db.dir for direct CommandWAL backend handles. Segments are statted before
+// reading a.nextRID so every record reflected in a segment's (size, mtime_ns)
+// already reserved its RID before maxRID is captured. System-lane segments are
+// never cached.
+func (a *replayInlineAppender) persistRIDWatermarkBestEffort() {
+	if a == nil || a.db == nil || a.db.dir == "" || a.db.readOnly {
+		return
+	}
+	segments, err := listValueLogSegments(a.db.dir)
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	maxRID := a.maxAllocatedRIDLocked()
+	a.mu.Unlock()
+	vSegs := make([]valuelog.RIDWatermarkSegment, 0, len(segments))
+	for _, seg := range segments {
+		if !seg.valueLog || seg.size <= 0 || seg.lane < 0 || seg.modTimeUnixNano == 0 || seg.fileID == 0 {
+			continue
+		}
+		if uint32(seg.lane) == SystemValueLogLaneID {
+			continue
+		}
+		vSegs = append(vSegs, valuelog.RIDWatermarkSegment{
+			Path:            seg.path,
+			FileID:          seg.fileID,
+			Lane:            uint32(seg.lane),
+			Size:            seg.size,
+			ModTimeUnixNano: seg.modTimeUnixNano,
+		})
+	}
+	_ = valuelog.SaveRIDWatermark(a.db.dir, maxRID, vSegs)
 }
 
 func (a *replayInlineAppender) append(value []byte) (page.ValuePtr, error) {
