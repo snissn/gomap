@@ -10819,6 +10819,7 @@ type DB struct {
 	testBeforeCheckpointFrontierCapture func()
 	testAfterCheckpointFrontierCapture  func()
 	testBeforeCheckpointFrontierDrain   func()
+	testOnCOWGenerationBurstDeferred    func()
 	testRetainedPruneScanHook           func(context.Context, string) error
 	testRetainedPruneQuietWaitExitHook  func(retainedPruneQuietWaitResult)
 	testSkipRetainedPrune               bool
@@ -20766,6 +20767,9 @@ func (s *cowGenerationPressureLoopState) maintain(db *DB) {
 		}
 	} else if delay, deferBurst := cowGenerationDurableBurstDeferRemaining(db); deferBurst {
 		s.armTimer(delay, true)
+		if hook := db.testOnCOWGenerationBurstDeferred; hook != nil {
+			hook()
+		}
 		return
 	}
 	retry, allocation := db.maintainCOWGenerationPressure()

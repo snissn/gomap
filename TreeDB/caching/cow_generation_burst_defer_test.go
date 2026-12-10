@@ -626,12 +626,22 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 		var drainCount atomic.Int32
 		var firstDrainUnixNano atomic.Int64
 		cache.testBeforeCheckpointFrontierDrain = func() {
-			if drainCount.Add(1) == 1 {
-				firstDrainUnixNano.Store(time.Now().UnixNano())
+			firstDrainUnixNano.CompareAndSwap(0, time.Now().UnixNano())
+			drainCount.Add(1)
+		}
+		deferredCh := make(chan struct{}, 4)
+		cache.testOnCOWGenerationBurstDeferred = func() {
+			select {
+			case deferredCh <- struct{}{}:
+			default:
 			}
 		}
 
-		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
+		const quietSlack = 25 * time.Millisecond
+		minQuietWindow := cowGenerationDurableBurstQuietWindow - quietSlack
+
+		firstWrite := time.Now()
+		cache.lastForegroundWriteUnixNano.Store(firstWrite.UnixNano())
 		if delay, ok := cowGenerationDurableBurstDeferRemaining(cache); !ok || delay <= 0 {
 			t.Fatalf("expected no_wal_fast burst deferral during active burst: ok=%v delay=%v", ok, delay)
 		}
@@ -643,22 +653,41 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 		}
 		cache.nativeGenerationFlushCh <- struct{}{}
 
-		time.Sleep(60 * time.Millisecond)
-		if got := drainCount.Load(); got != 0 {
-			t.Fatalf("no_wal_fast generation flush drained during active burst after 60ms: count=%d", got)
-		}
-		if val, err := backend.Get([]byte("k-nowal-burst")); err == nil && val != nil {
-			t.Fatalf("backend unexpectedly published k-nowal-burst=%q while burst was still active", val)
+		select {
+		case <-deferredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cowPressureDrainLoop did not arm burst deferral on initial low-pressure signal")
 		}
 
-		// Refresh foreground write timestamp once more to prove quiet window slides
-		// with continued burst activity, then stop writing and verify prompt drain
-		// via cowPressureDrainLoop once the ~250ms quiet window elapses.
-		lastWrite := time.Now()
-		cache.lastForegroundWriteUnixNano.Store(lastWrite.UnixNano())
-		time.Sleep(100 * time.Millisecond)
-		if got := drainCount.Load(); got != 0 {
-			t.Fatalf("no_wal_fast generation flush drained before quiet window elapsed: count=%d", got)
+		time.Sleep(60 * time.Millisecond)
+		applicableWrite := firstWrite
+		if drainCount.Load() > 0 {
+			drainAt := time.Unix(0, firstDrainUnixNano.Load())
+			if elapsed := drainAt.Sub(firstWrite); elapsed < minQuietWindow {
+				t.Fatalf("no_wal_fast generation flush drained during active burst: elapsed=%v want>=%v",
+					elapsed, minQuietWindow)
+			}
+		} else {
+			if val, err := backend.Get([]byte("k-nowal-burst")); err == nil && val != nil && drainCount.Load() == 0 {
+				t.Fatalf("backend unexpectedly published k-nowal-burst=%q while burst was still active", val)
+			}
+			// Refresh foreground write timestamp while still inside the first
+			// quiet window to prove the quiet window slides with continued burst
+			// activity, then stop writing and verify prompt drain once quiet.
+			secondWrite := time.Now()
+			cache.lastForegroundWriteUnixNano.Store(secondWrite.UnixNano())
+			storedAt := time.Now()
+			if drainCount.Load() == 0 && storedAt.Sub(firstWrite) < minQuietWindow {
+				applicableWrite = secondWrite
+			}
+			time.Sleep(100 * time.Millisecond)
+			if drainCount.Load() > 0 {
+				drainAt := time.Unix(0, firstDrainUnixNano.Load())
+				if elapsed := drainAt.Sub(applicableWrite); elapsed < minQuietWindow {
+					t.Fatalf("no_wal_fast generation flush drained before quiet window elapsed: elapsed=%v want>=%v",
+						elapsed, minQuietWindow)
+				}
+			}
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -670,10 +699,10 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 			t.Fatal("expected generation pressure drain to run after quiet window")
 		}
 		drainAt := time.Unix(0, firstDrainUnixNano.Load())
-		elapsedSinceLastWrite := drainAt.Sub(lastWrite)
-		if elapsedSinceLastWrite < cowGenerationDurableBurstQuietWindow-25*time.Millisecond {
+		elapsedSinceLastWrite := drainAt.Sub(applicableWrite)
+		if elapsedSinceLastWrite < minQuietWindow {
 			t.Fatalf("drained too early after last write: elapsed=%v want>=%v",
-				elapsedSinceLastWrite, cowGenerationDurableBurstQuietWindow-25*time.Millisecond)
+				elapsedSinceLastWrite, minQuietWindow)
 		}
 		if elapsedSinceLastWrite > 1500*time.Millisecond {
 			t.Fatalf("drained too slowly after quiet window: elapsed=%v", elapsedSinceLastWrite)
@@ -712,6 +741,13 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 			default:
 			}
 		}
+		deferredCh := make(chan struct{}, 4)
+		cache.testOnCOWGenerationBurstDeferred = func() {
+			select {
+			case deferredCh <- struct{}{}:
+			default:
+			}
+		}
 
 		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
 		cache.StartCOWPressureDrain()
@@ -721,11 +757,14 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 		}
 		cache.nativeGenerationFlushCh <- struct{}{}
 
-		// Confirm initial low-pressure signal deferred under cowPressureDrainLoop.
+		// Deterministically wait for cowPressureDrainLoop to process the initial
+		// low-pressure signal and arm burstDeferred before raising pressure.
 		select {
 		case <-entered:
 			t.Fatal("initial low-pressure no_wal_fast signal drained instead of deferring")
-		case <-time.After(40 * time.Millisecond):
+		case <-deferredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cowPressureDrainLoop did not arm burst deferral on initial low-pressure signal")
 		}
 		if got := drainCount.Load(); got != 0 {
 			t.Fatalf("expected 0 drains while deferred, got %d", got)
@@ -734,6 +773,7 @@ func TestCOWGenerationBurstDefer_NoWALFastDefersThenDrainsViaPressureLoop(t *tes
 		// Push Sources >= MaxSources/2 and send a fresh flush signal while
 		// foreground writes remain active so onFlushSignal cancels deferral
 		// immediately instead of waiting for the quiet window.
+		cache.lastForegroundWriteUnixNano.Store(time.Now().UnixNano())
 		var lastKey []byte
 		for i := 0; cache.cow.budget.Stats().Sources < limits.MaxSources/2 && i < 16; i++ {
 			lastKey = []byte(fmt.Sprintf("k-nowal-cancel-%d", i+2))
