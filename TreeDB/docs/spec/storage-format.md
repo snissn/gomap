@@ -5473,7 +5473,12 @@ first, then the witness at `pos`) and any stale nonzero `relaxedFrontier` is
 reconciled to the recovered physical frontier before starting a new `MAP_SHARED`
 extent. On Darwin and BSD platforms, dirty `MAP_SHARED` pages are flushed with
 page-aligned `msync(MS_SYNC)` before any durable `fsync`/`F_FULLFSYNC` barrier
-or segment rotation. All other reserved
+or synchronous segment rotation; relaxed (`!syncCurrent`) segment rotations may
+detach the closed predecessor's `MAP_SHARED` region and run `msync(MS_SYNC)` +
+`munmap` asynchronously, while requiring every durable barrier (`Sync`,
+`CaptureSyncInto`, the rotated segment's stable-resource `SyncThrough`, `Close`,
+or a subsequent synchronous rotation) to await completion and propagate any
+`msync` error before reporting durability. All other reserved
 header bytes (`[36:40]` and `[48:4096]`) and unused capacity are initialized to
 zero. Creation writes every reserved byte,
 fully syncs a private `.wal-initialize-*` file, and atomically publishes the

@@ -1020,6 +1020,10 @@ func NewStableCommandWALResourceToken(spec rootpublication.StableResourceSpec) (
 }
 
 func (j *CommandJournal) stableSegmentToken(file *os.File, path string, seq uint64, field rootpublication.ReachabilityField, frontier rootpublication.DurableFrontier, namespace *rootpublication.StableNamespaceToken, contentSynced bool) (*rootpublication.StableResourceToken, error) {
+	return j.stableSegmentTokenWithPreSync(file, path, seq, field, frontier, namespace, contentSynced, nil)
+}
+
+func (j *CommandJournal) stableSegmentTokenWithPreSync(file *os.File, path string, seq uint64, field rootpublication.ReachabilityField, frontier rootpublication.DurableFrontier, namespace *rootpublication.StableNamespaceToken, contentSynced bool, beforeSync func() error) (*rootpublication.StableResourceToken, error) {
 	if j == nil || j.stableResourcePins == nil {
 		return nil, fmt.Errorf("%w: command-WAL identity registry unavailable", rootpublication.ErrUnresolvedResource)
 	}
@@ -1038,6 +1042,11 @@ func (j *CommandJournal) stableSegmentToken(file *os.File, path string, seq uint
 		Digest: digest, Reachability: field, Namespace: namespace,
 		ContentSynced: contentSynced, PinRegistry: j.stableResourcePins,
 		SyncThrough: func(file *os.File, _ rootpublication.DurableFrontier) error {
+			if beforeSync != nil {
+				if err := beforeSync(); err != nil {
+					return err
+				}
+			}
 			return j.fileSync.run(func() error { return syncCommandWALFile(file) })
 		},
 	}
@@ -1159,9 +1168,12 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 		return nil, err
 	}
 	closedStableBytes := uint64(j.writer.StableBytes())
-	closedSynced := syncCurrent || (!observe && !j.writer.dirSyncPending && j.fileSync.alreadySynced(closedSeq, closedStableBytes))
-	closedToken, err := j.stableSegmentToken(j.writer.f, closedPath, closedSeq, rootpublication.ReachabilityCommandWALRotated,
-		rootpublication.DurableFrontier{Bytes: closedStableBytes, MaxLSN: j.activeSegmentMaxLSN}, nil, closedSynced)
+	closedDirtyMmap := j.writer.fixed != nil && j.writer.fixed.mmapDirty && len(j.writer.fixed.mmap) > 0 && fixedWALNeedsMsyncBeforeBarrier()
+	closedSynced := syncCurrent || (!observe && !j.writer.dirSyncPending && !closedDirtyMmap && j.fileSync.alreadySynced(closedSeq, closedStableBytes))
+	var closedPendingMmap *fixedWALPendingMmapSync
+	closedToken, err := j.stableSegmentTokenWithPreSync(j.writer.f, closedPath, closedSeq, rootpublication.ReachabilityCommandWALRotated,
+		rootpublication.DurableFrontier{Bytes: closedStableBytes, MaxLSN: j.activeSegmentMaxLSN}, nil, closedSynced,
+		func() error { return closedPendingMmap.wait() })
 	if err != nil {
 		return nil, err
 	}
@@ -1273,11 +1285,13 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 		return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
 	}
 	if j.writer.fixed != nil {
-		if err := j.writer.fixed.syncMappedIfDirty(); err != nil {
+		pendingMmap, err := j.writer.deferOrCloseFixedMmap(j.writer.fixed, syncCurrent)
+		if err != nil {
 			activeToken.Release()
 			closedToken.Release()
 			return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
 		}
+		closedPendingMmap = pendingMmap
 	}
 	closedBytes := j.writer.ActiveBytes()
 	old := j.writer.f

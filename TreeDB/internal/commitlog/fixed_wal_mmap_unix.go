@@ -44,11 +44,15 @@ func storeFixedWALRelaxedFrontier(mapped []byte, end int64) {
 	atomic.StoreUint64((*uint64)(unsafe.Pointer(&mapped[fixedWALRelaxedFrontierOffset])), uint64(end))
 }
 
+func fixedWALNeedsMsyncBeforeBarrier() bool {
+	return runtime.GOOS != "linux"
+}
+
 // msyncFixedWAL flushes dirty MAP_SHARED pages before a durable fsync/F_FULLFSYNC
 // barrier on Darwin and BSD platforms per the storage-format stable-I/O contract.
 // On Linux, fdatasync/fsync flushes MAP_SHARED page-cache pages directly.
 func msyncFixedWAL(mapped []byte, end int64) error {
-	if runtime.GOOS == "linux" || len(mapped) == 0 || end <= 0 {
+	if !fixedWALNeedsMsyncBeforeBarrier() || len(mapped) == 0 || end <= 0 {
 		return nil
 	}
 	pageSize := int64(os.Getpagesize())

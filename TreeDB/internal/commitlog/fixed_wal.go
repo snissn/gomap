@@ -296,12 +296,25 @@ func (state *fixedWAL) syncMappedIfDirty() error {
 	if state == nil || !state.mmapDirty || len(state.mmap) == 0 {
 		return nil
 	}
-	if err := msyncFixedWAL(state.mmap, state.physical); err != nil {
+	if err := fixedWALMsyncFn(state.mmap, state.physical); err != nil {
 		return err
 	}
 	state.mmapDirty = false
 	return nil
 }
+
+func (state *fixedWAL) detachMmapForAsyncSync() (mapped []byte, end int64) {
+	if state == nil || len(state.mmap) == 0 {
+		return nil, 0
+	}
+	mapped, end = state.mmap, state.physical
+	state.mmap = nil
+	state.mmapDirty = false
+	return mapped, end
+}
+
+// fixedWALMsyncFn defaults to msyncFixedWAL and can be overridden in tests.
+var fixedWALMsyncFn = msyncFixedWAL
 
 // clearDirtyRelaxedTail zeroes an interrupted unacknowledged relaxed tail in
 // [state.physical : state.capacity] in two synced phases so the witness range
