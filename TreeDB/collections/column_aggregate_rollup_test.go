@@ -469,14 +469,11 @@ func TestColumnAggregateRollupSingleReadConsolidation(t *testing.T) {
 		}
 	}
 
-	// Advance one unrelated durable commit so the dual-slot fallback meta page
-	// rotates past the pre-consolidation root, releasing its pin on the
-	// superseded first rollup segment so ColumnAssetGC can reclaim it.
-	if err := f.db.SetSync([]byte("tcam_rollup_7100_rotate_slot"), []byte("1")); err != nil {
-		t.Fatalf("SetSync to rotate fallback root slot: %v", err)
-	}
-	if err := f.db.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint before GC: %v", err)
+	// Converge the dual-slot fallback durable root past the pre-consolidation
+	// root, deterministically releasing its pin on the superseded first rollup
+	// segment so ColumnAssetGC can reclaim it immediately.
+	if err := f.col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback before GC: %v", err)
 	}
 	gcStats2, err := f.col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
 		CandidateRefs: stats2.SupersededRefs,
