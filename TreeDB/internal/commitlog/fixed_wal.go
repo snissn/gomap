@@ -668,6 +668,10 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 	}
 	state := &fixedWAL{capacity: capacity, physical: fixedWALHeaderSize}
 	copy(state.identity[:], header[8:24])
+	if mapped, mapErr := mapFixedWALReadOnly(file, capacity); mapErr == nil && int64(len(mapped)) >= capacity {
+		defer unmapFixedWAL(mapped)
+		return loadFixedWALMapped(state, mapped[:capacity])
+	}
 	// Keep all validation on this exact descriptor and captured capacity. A
 	// scan owns its cursor and payload scratch; no bytes escape into the extent
 	// index or incomplete-frame identities. Buffering removes per-witness reads
@@ -840,6 +844,103 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 	}
 	return state, nil, nil
 }
+
+func loadFixedWALMapped(state *fixedWAL, mapped []byte) (*fixedWAL, []byte, error) {
+	capacity := state.capacity
+	var expected [fixedWALWitnessSize]byte
+	for pos := int64(fixedWALHeaderSize); pos < capacity; {
+		count := min(int64(fixedWALWitnessSize), capacity-pos)
+		probe := mapped[pos : pos+count]
+		if allZeroBytes(probe) {
+			rem := mapped[pos+count : capacity]
+			if len(rem) > 0 && bytes.Count(rem, []byte{0}) != len(rem) {
+				return nil, nil, fmt.Errorf("%w: fixed WAL occupied bytes after gap at %d", ErrCorrupt, pos)
+			}
+			break
+		}
+		if !validFixedWALWitness(probe, fixedWALExtentMagic, state.identity, pos) {
+			return nil, nil, fmt.Errorf("%w: fixed WAL start at %d", ErrCorrupt, pos)
+		}
+		start := int64(binary.LittleEndian.Uint64(probe[32:40]))
+		length := int64(binary.LittleEndian.Uint64(probe[40:48]))
+		end := int64(binary.LittleEndian.Uint64(probe[48:56]))
+		remaining := capacity - pos
+		if remaining < 2*fixedWALWitnessSize || length <= 0 || length > remaining-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
+			return nil, nil, ErrCorrupt
+		}
+		footerOffset := fixedWALAlign(pos + fixedWALWitnessSize + length)
+		if footerOffset > capacity-fixedWALWitnessSize {
+			return nil, nil, ErrCorrupt
+		}
+		if start != state.logical || length <= 0 || end != fixedWALAlign(pos+fixedWALWitnessSize+length)+fixedWALWitnessSize || end > capacity || end < pos {
+			return nil, nil, ErrCorrupt
+		}
+		payload := mapped[pos+fixedWALWitnessSize : pos+fixedWALWitnessSize+length]
+		padding := mapped[pos+fixedWALWitnessSize+length : footerOffset]
+		footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
+		copy(expected[:], probe)
+		copy(expected[:], fixedWALEndMagic[:])
+		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
+		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
+		first, last, extentCRC, frames, frameErr := validateFixedWALFramesWithSummary(payload, start, state.validatedFrames)
+		if frameErr == nil && extentCRC == wantExtentCRC {
+			state.validatedFrames = frames
+			if !bytes.Equal(footer, expected[:]) {
+				if bytes.Equal(footer[:8], fixedWALEndMagic[:]) && binary.LittleEndian.Uint32(footer[92:96]) == crc.Checksum(footer[:92]) {
+					return nil, nil, fmt.Errorf("%w: mismatched intact fixed WAL footer", ErrCorrupt)
+				}
+				if len(payload) < segmentHeaderSize+6 || binary.LittleEndian.Uint16(payload[segmentHeaderSize+4:segmentHeaderSize+6]) != CommandFrameVersionV2 {
+					return nil, nil, ErrCorrupt
+				}
+				state.reconstructedFooters++
+			}
+		} else {
+			dataComplete := crc.Checksum(payload) == wantExtentCRC
+			if !dataComplete {
+				if !allZeroBytes(footer) {
+					return nil, nil, ErrCorrupt
+				}
+				if len(payload) < segmentHeaderSize+56 || int(binary.LittleEndian.Uint32(payload[:4])) != len(payload)-segmentHeaderSize {
+					return nil, nil, ErrCorrupt
+				}
+				env, e := decodeCommandFrameV2TailIdentity(payload[segmentHeaderSize:])
+				if e != nil {
+					return nil, nil, e
+				}
+				if env.DurabilityClass != CommandDurabilityRelaxed {
+					return nil, nil, ErrCorrupt
+				}
+				if e = validateCommandEnvelopeV2Identity(env); e != nil {
+					return nil, nil, e
+				}
+				first, last = env.LSN, env.LSN
+				if state.incomplete == nil {
+					state.incomplete = make(map[int64]*CommandWALIncompleteFrame)
+				}
+				state.incomplete[start] = &CommandWALIncompleteFrame{Envelope: env, EndOffset: start + length}
+			} else if frameErr != nil {
+				return nil, nil, frameErr
+			} else {
+				return nil, nil, ErrCorrupt
+			}
+		}
+		if first != binary.LittleEndian.Uint64(probe[56:64]) || last != binary.LittleEndian.Uint64(probe[64:72]) {
+			return nil, nil, ErrCorrupt
+		}
+		if state.lastLSN != 0 && first <= state.lastLSN {
+			return nil, nil, ErrCommandWALDuplicateLSN
+		}
+		if !allZeroBytes(padding) {
+			return nil, nil, ErrCorrupt
+		}
+		state.extents = append(state.extents, fixedWALExtent{pos, start, length, end})
+		state.logical += length
+		state.physical = end
+		state.lastLSN = last
+		pos = end
+	}
+	return state, nil, nil
+}
 func validFixedWALWitness(p []byte, magic [8]byte, identity [16]byte, physical int64) bool {
 	return len(p) == fixedWALWitnessSize && bytes.Equal(p[:8], magic[:]) && bytes.Equal(p[8:24], identity[:]) && binary.LittleEndian.Uint64(p[24:32]) == uint64(physical) && binary.LittleEndian.Uint32(p[92:96]) == crc.Checksum(p[:92]) && allZeroBytes(p[76:92])
 }
@@ -879,7 +980,12 @@ func validateFixedWALFramesWithSummary(data []byte, logicalBase int64, dst []fix
 		}
 		last = env.LSN
 		frameLen := segmentHeaderSize + length
-		frameCRC := crc32IEEECombine(crc.Checksum(data[:segmentHeaderSize]), payloadCRC, length)
+		var frameCRC uint32
+		if frameLen >= 2048 {
+			frameCRC = crc32IEEECombine(crc.Checksum(data[:segmentHeaderSize]), payloadCRC, length)
+		} else {
+			frameCRC = crc.Checksum(data[:frameLen])
+		}
 		if !haveCRC {
 			extentCRC = frameCRC
 			haveCRC = true
@@ -939,7 +1045,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		return fmt.Errorf("commitlog: initialized WAL capacity exhausted")
 	}
 	var frameCRC uint32
-	if len(frame) >= segmentHeaderSize {
+	if len(frame) >= 2048 {
 		// flush() already validated frame[4:8] == crc.Checksum(frame[segmentHeaderSize:]),
 		// so combine the 8-byte header CRC with the validated payload CRC in O(1).
 		frameCRC = crc32IEEECombine(crc.Checksum(frame[:segmentHeaderSize]), binary.LittleEndian.Uint32(frame[4:8]), len(frame)-segmentHeaderSize)
