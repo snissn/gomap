@@ -637,6 +637,7 @@ type qrdColumnInfo struct {
 
 type qrdCollectionSchema struct {
 	byPath            map[string]qrdColumnInfo
+	columnCount       int
 	aggregates        []collections.ColumnAggregateMetadata
 	hasMutations      bool
 	totalParts        int
@@ -647,6 +648,7 @@ type qrdCollectionSchema struct {
 func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionSchema, bool) {
 	var schema qrdCollectionSchema
 	schema.byPath = make(map[string]qrdColumnInfo)
+	seenCols := make(map[string]struct{})
 
 	addCol := func(name, path, vt string, dict, nullable bool) {
 		if name == "" {
@@ -654,6 +656,12 @@ func inspectQRDCollectionSchema(meta collections.CollectionMeta) (qrdCollectionS
 		}
 		if path == "" {
 			path = name
+		}
+		if name != "" {
+			if _, seen := seenCols[name]; !seen {
+				seenCols[name] = struct{}{}
+				schema.columnCount++
+			}
 		}
 		info := qrdColumnInfo{
 			name:       name,
@@ -2116,7 +2124,7 @@ func qrdShouldSkipColdWideQRBG(
 	col *collections.Collection,
 	colHandle *cachedCollectionHandle,
 ) bool {
-	if len(schema.byPath) < 12 {
+	if schema.columnCount < 12 {
 		return false
 	}
 	if plan != nil && plan.aggMetaMode == aggMetaAuto && plan.matchedAggMeta != "" && !schema.hasMutations {

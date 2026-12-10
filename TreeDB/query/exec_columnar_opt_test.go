@@ -299,6 +299,98 @@ func TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitR
 		if _, err := smallCP.Execute(ctx); !errors.Is(err, query.ErrScanLimitExceeded) {
 			t.Fatalf("group by MaxScanDocs=10: err=%v want ErrScanLimitExceeded", err)
 		}
+
+		// Scan budget must be enforced BEFORE evaluating expressions on over-budget batches:
+		// with MaxScanDocs=1 and 2 rows where row 2 has divisor=0, must return ErrScanLimitExceeded,
+		// not division by zero.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "divzero_cols", Options: colOpts}); err != nil {
+			t.Fatalf("CreateCollection divzero_cols: %v", err)
+		}
+		dzCol, err := mgr.OpenCollection("divzero_cols")
+		if err != nil {
+			t.Fatalf("OpenCollection divzero_cols: %v", err)
+		}
+		if _, err := dzCol.InsertBatch(
+			[][]byte{[]byte("dz-0"), []byte("dz-1")},
+			[][]byte{
+				[]byte(`{"user_id":1,"nullable_uid":1,"bucket":1,"kind":"click","amount":1}`),
+				[]byte(`{"user_id":2,"nullable_uid":2,"bucket":1,"kind":"click","amount":0}`),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch divzero_cols: %v", err)
+		}
+		dzPlan := query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "bucket", Expr: query.Field("bucket")}},
+				Aggs: []query.AggSpec{
+					{
+						Name: "s",
+						Op:   query.AggSum,
+						Expr: &query.Expr{
+							Kind:  query.ExprBinary,
+							BinOp: query.OpMod,
+							Left:  query.Lit(query.Int64Value(10)),
+							Right: query.Field("amount"),
+						},
+					},
+				},
+			},
+		}
+		dzCP, err := query.Compile(dzCol, mgr, dzPlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			Workers:       1,
+			MaxScanDocs:   1,
+		})
+		if err != nil {
+			t.Fatalf("compile divzero: %v", err)
+		}
+		if _, err := dzCP.Execute(ctx); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("over-budget batch with row-2 mod-by-zero: err=%v want ErrScanLimitExceeded", err)
+		}
+
+		// Multi-worker merge with disjoint COUNT(DISTINCT) values on a shared multi-field group key
+		// must commit destination memory growth before releasing source accounting.
+		distMergePlan := query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{
+					{Name: "bucket", Expr: query.Field("bucket")},
+					{Name: "kind", Expr: query.Field("kind")},
+				},
+				Aggs: []query.AggSpec{
+					{Name: "uniq_u", Op: query.AggCountDistinct, Expr: query.Field("user_id")},
+				},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "bucket"}, {Field: "kind"}},
+		}
+		dmSingleCP, err := query.Compile(colCol, mgr, distMergePlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			Workers:       1,
+		})
+		if err != nil {
+			t.Fatalf("compile distMerge single: %v", err)
+		}
+		dmSingleRes, err := dmSingleCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec distMerge single: %v", err)
+		}
+		dmParCP, err := query.Compile(colCol, mgr, distMergePlan, query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			Workers:       4,
+		})
+		if err != nil {
+			t.Fatalf("compile distMerge parallel: %v", err)
+		}
+		dmParRes, err := dmParCP.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec distMerge parallel: %v", err)
+		}
+		if !reflect.DeepEqual(dmParRes.Rows, dmSingleRes.Rows) {
+			t.Fatalf("parallel COUNT(DISTINCT) tree merge mismatch: got len=%d want len=%d", len(dmParRes.Rows), len(dmSingleRes.Rows))
+		}
+		if dmParRes.Stats.MemoryBytesUsed < dmSingleRes.Stats.MemoryBytesUsed/2 {
+			t.Fatalf("expected post-merge committed MemoryBytesUsed >= half single-worker (%d), got %d",
+				dmSingleRes.Stats.MemoryBytesUsed, dmParRes.Stats.MemoryBytesUsed)
+		}
 	})
 
 	// 4. PairHashCountDistinct with large vs small MaxScanDocs.

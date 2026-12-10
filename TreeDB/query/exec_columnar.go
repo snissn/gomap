@@ -20,14 +20,14 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 	maxScan := cp.opts.MaxScanDocs
 
 	if cp.hasGroupBy {
-		// Metadata-direct fast path for unfiltered global aggregates
-		// (COUNT(*)/COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
-		if rows, ok, err := cp.tryExecColumnarMetadataAggs(ctx, maxScan, stats); ok || err != nil {
-			return rows, err
-		}
-		// Fallback O(1) zero-payload COUNT(*) fast path when metadata aggs are unavailable.
+		// Preserve O(1) zero-payload COUNT(*) fast path ahead of metadata aggregation.
 		if cp.canUseFastCountStar() {
 			return cp.execFastCountStar(ctx, stats)
+		}
+		// Metadata-direct fast path for unfiltered global aggregates
+		// (COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
+		if rows, ok, err := cp.tryExecColumnarMetadataAggs(ctx, maxScan, stats); ok || err != nil {
+			return rows, err
 		}
 	}
 
@@ -410,50 +410,29 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		if err != nil {
 			return err
 		}
-		if cp.filterExpr == nil && hasFastSingleKey {
-			visCount := int64(batch.Rows)
-			if batch.Visible != nil {
-				visCount = 0
-				for _, v := range batch.Visible {
-					if v {
-						visCount++
-					}
+		visCount := int64(batch.Rows)
+		if batch.Visible != nil {
+			visCount = 0
+			for _, v := range batch.Visible {
+				if v {
+					visCount++
 				}
 			}
+		}
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
+		}
+		if cp.filterExpr == nil && hasFastSingleKey {
 			if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
-				if err != nil {
-					return err
-				}
-				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-					return ErrScanLimitExceeded
-				}
-				return nil
+				return err
 			}
 			if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
-				if err != nil {
-					return err
-				}
-				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-					return ErrScanLimitExceeded
-				}
-				return nil
+				return err
 			}
 		}
 		if hasFastFilter {
 			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
 				workerSelRows[workerID] = matched[:0]
-				visCount := int64(batch.Rows)
-				if batch.Visible != nil {
-					visCount = 0
-					for _, v := range batch.Visible {
-						if v {
-							visCount++
-						}
-					}
-				}
-				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
-					return ErrScanLimitExceeded
-				}
 				// Ultra-fast COUNT(*) with no group keys and no preProject: no tuple materialization at all!
 				if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
 					if len(matched) > 0 {
@@ -490,7 +469,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				return nil
 			}
 		}
-		var localScanned int64
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -500,7 +478,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			if batch.Visible != nil && !batch.Visible[r] {
 				continue
 			}
-			localScanned++
 			fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
@@ -523,9 +500,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				return err
 			}
 			scratch.RowArena.Reset()
-		}
-		if n := scanCount.Add(localScanned); maxScan > 0 && n > maxScan {
-			return ErrScanLimitExceeded
 		}
 		return nil
 	})
@@ -593,6 +567,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				defer wg.Done()
 				dst.tbl.reserveForMerge(len(src.tbl.entries))
 				if err := dst.tbl.Merge(src.tbl); err != nil {
+					errOnce.Do(func() { mergeErr = err })
+					return
+				}
+				if err := dst.tbl.commitMemory(); err != nil {
 					errOnce.Do(func() { mergeErr = err })
 					return
 				}

@@ -5588,3 +5588,35 @@ power-loss guarantees for OPFS.
   nested-map rejection, unsigned integer overflow checks (`UINT64` > `MaxInt64`),
   `INT96` nanosecond range representability checks, and `HTTPBackend.Put`
   rejection of non-durable HTTP 202 responses.
+
+### Columnar Scan, Parallel Merge, Global Distinct, and Cold Wide-Table SQL Dispatch (#7114)
+
+- `TreeDB/collections/column_projected_scan_opt_test.go`
+  (`TestScanProjectedColumnsParallel_SortedInsertOnlyDocIDsAndMutationFailClosed`,
+  `TestScanProjectedColumnsParallel_SelectiveDictionaryModesAndValuesByCode`):
+  verifies sorted insert-only `IncludeDocIDs` row remapping via `LocatePrimaryID`,
+  fail-closed rejection (`ErrColumnQueryPlanUnsupported`) once mutations are
+  present, selective `DictionaryModes` (`ValuesByCode` for projected string
+  columns plus `Forward` for string `ZonePredicates`), and non-nullable +
+  nullable dictionary decoding with granule-level zone pruning.
+- `TreeDB/collections/document_row_index_cache_test.go`
+  (`TestColumnAssetRowIndexCacheBoundedExactKeyResidency`,
+  `TestColumnAssetVerifiedChecksumCacheConcurrentReplacement`):
+  verifies `65536`-slot bounded residency and `-race` concurrent read/write
+  replacement under `sync.RWMutex`.
+- `TreeDB/query/exec_columnar_opt_test.go`
+  (`TestColumnarOptimizations_MaxScanMetaAggGlobalDistinctParallelMergeAndOmitRowID`):
+  verifies metadata-direct global aggregates with large/small `MaxScanDocs`,
+  the 64-shard pointer-free global `COUNT(DISTINCT int64)` fast path (non-null,
+  nullable, empty table, `MaxScanDocs`, `MaxMemoryBytes`), parallel binary-tree
+  `arenaGroupTable` merges with post-merge `commitMemory()` before
+  `releaseMemory()`, pre-evaluation batch `MaxScanDocs` enforcement (preventing
+  over-budget expression errors such as division/mod by zero), pair-hash
+  `COUNT(DISTINCT)` `MaxScanDocs` enforcement, and `OmitRowID` vs
+  `SkipOrderByDocIDTieBreak` tie-breaking parity.
+- `TreeDB/sql/query_ready_dispatch_test.go`
+  (`TestQueryReadySQLSkipsColdWideTableQRBG`):
+  verifies that cold tables with `>= 12` declared columns skip on-the-fly QRBG
+  builds in both `QueryContext` and `StreamSelectParams` (0 QRBG cache activity)
+  while a 6-column table with 12 distinct name/path lookup aliases still uses
+  the QueryReady cache.

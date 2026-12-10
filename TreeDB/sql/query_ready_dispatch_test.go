@@ -1525,13 +1525,15 @@ func TestQueryReadySQLSkipsColdWideTableQRBG(t *testing.T) {
 	if streamed != 3 {
 		t.Fatalf("streamed=%d want 3", streamed)
 	}
-	if col.HasPreparedQueryReadyColumnGeneration() {
-		t.Fatalf("cold wide table StreamSelectParams unexpectedly built a QRBG on disk")
+	hitsAfterStream, missesAfterStream := connector.QueryReadyCacheStats()
+	if hitsAfterStream+missesAfterStream != 0 {
+		t.Fatalf("cold wide table StreamSelectParams unexpectedly triggered QRBG cache (hits=%d misses=%d)", hitsAfterStream, missesAfterStream)
 	}
 
-	// Contrast with a narrow (< 12 columns) cold table running the exact same query:
-	// narrow tables still build and use the QueryReady cache.
-	var narrowOpts collections.CollectionOptions
+	// Contrast with a 6-column table whose names and paths are all distinct
+	// (6 declared columns -> 12 byPath aliases): must still count as narrow (<12 columns)
+	// and build/use the QueryReady cache.
+	var sixAliasOpts collections.CollectionOptions
 	if err := json.Unmarshal([]byte(`{
 		"document_format": "json",
 		"primary_layout": "column_shredded",
@@ -1540,28 +1542,40 @@ func TestQueryReadySQLSkipsColdWideTableQRBG(t *testing.T) {
 			"retained_payload": "non-column",
 			"profile_support": "benchmark-relaxed",
 			"columns": [
-				{"name": "grp", "path": "grp", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
-				{"name": "val", "path": "val", "value_type": "int64", "owner": "typed_column_part"}
+				{"name": "grp", "path": "payload.grp", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "val", "path": "payload.val", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "a", "path": "payload.a", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "b", "path": "payload.b", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "c", "path": "payload.c", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "d", "path": "payload.d", "value_type": "int64", "owner": "typed_column_part"}
 			]
 		}
-	}`), &narrowOpts); err != nil {
-		t.Fatalf("unmarshal narrowOpts: %v", err)
+	}`), &sixAliasOpts); err != nil {
+		t.Fatalf("unmarshal sixAliasOpts: %v", err)
 	}
-	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "narrow_hits", Options: narrowOpts}); err != nil {
-		t.Fatalf("CreateCollection narrow_hits: %v", err)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "six_alias_hits", Options: sixAliasOpts}); err != nil {
+		t.Fatalf("CreateCollection six_alias_hits: %v", err)
 	}
-	narrowCol, err := mgr.OpenCollection("narrow_hits")
+	sixCol, err := mgr.OpenCollection("six_alias_hits")
 	if err != nil {
-		t.Fatalf("OpenCollection narrow_hits: %v", err)
+		t.Fatalf("OpenCollection six_alias_hits: %v", err)
 	}
-	if _, err := narrowCol.InsertBatch(ids, docs); err != nil {
-		t.Fatalf("InsertBatch narrow_hits: %v", err)
+	sixDocs := make([][]byte, len(ids))
+	for i := range ids {
+		sixDocs[i] = []byte(fmt.Sprintf(
+			`{"payload":{"grp":%q,"val":%d,"a":1,"b":2,"c":3,"d":4}}`,
+			groups[i%len(groups)], i+1,
+		))
+	}
+	if _, err := sixCol.InsertBatch(ids, sixDocs); err != nil {
+		t.Fatalf("InsertBatch six_alias_hits: %v", err)
 	}
 
-	const qNarrow = `SELECT grp, COUNT(*) AS cnt FROM narrow_hits GROUP BY grp ORDER BY cnt DESC, grp ASC LIMIT 10`
-	rows2, err := db.QueryContext(ctx, qNarrow)
+	beforeSixHits, beforeSixMisses := connector.QueryReadyCacheStats()
+	const qSix = `SELECT payload.grp, COUNT(*) AS cnt FROM six_alias_hits GROUP BY payload.grp ORDER BY cnt DESC, payload.grp ASC LIMIT 10`
+	rows2, err := db.QueryContext(ctx, qSix)
 	if err != nil {
-		t.Fatalf("QueryContext narrow table: %v", err)
+		t.Fatalf("QueryContext six_alias_hits: %v", err)
 	}
 	var got2 [][2]any
 	for rows2.Next() {
@@ -1575,10 +1589,11 @@ func TestQueryReadySQLSkipsColdWideTableQRBG(t *testing.T) {
 	}
 	_ = rows2.Close()
 	if !reflect.DeepEqual(got2, got) {
-		t.Fatalf("narrow vs wide query mismatch: got=%v want=%v", got2, got)
+		t.Fatalf("six-column aliased vs wide query mismatch: got=%v want=%v", got2, got)
 	}
 	hits2, misses2 := connector.QueryReadyCacheStats()
-	if hits2+misses2 == 0 {
-		t.Fatalf("expected narrow (<12 cols) table query to use QueryReady cache, got hits=%d misses=%d", hits2, misses2)
+	if hits2+misses2 <= beforeSixHits+beforeSixMisses {
+		t.Fatalf("expected 6-column distinct-name/path table (<12 declared columns) to use QueryReady cache, before=(%d,%d) after=(%d,%d)",
+			beforeSixHits, beforeSixMisses, hits2, misses2)
 	}
 }
