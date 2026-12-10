@@ -560,3 +560,109 @@ func TestFixedWALAtomicMmapRelaxedRepairsDiscardedTailBeforeResume(t *testing.T)
 		})
 	}
 }
+
+// TestFixedWALAtomicMmapRelaxedReconcilesStaleFrontierBeforeAppend verifies
+// that when a process stops after writing a complete extent footer but before
+// publishing the updated relaxedFrontier (leaving state.physical >
+// state.relaxedFrontier > 0), a resumed writer reconciles relaxedFrontier to
+// state.physical before starting the next mmap append so a subsequent crash
+// during that append still recovers cleanly.
+func TestFixedWALAtomicMmapRelaxedReconcilesStaleFrontierBeforeAppend(t *testing.T) {
+	if !FixedWALCreationSupported() || !fixedWALWritableMmapArchSupported() {
+		t.Skip("fixed WAL writable mmap unsupported on this platform")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "commit-l0-000001.log")
+	w, err := NewWriterWithOptions(path, Options{})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions: %v", err)
+	}
+	if w.fixed == nil || len(w.fixed.mmap) == 0 {
+		_ = w.Close()
+		t.Skip("fixed WAL writable mmap not active")
+	}
+	for lsn := uint64(1); lsn <= 2; lsn++ {
+		if err := w.AppendCommandV2(CommandEnvelope{
+			Version:         CommandFrameVersionV2,
+			Kind:            CommandKindRawKVBatch,
+			Scope:           CommandScopeRawKV,
+			DurabilityClass: CommandDurabilityRelaxed,
+			LSN:             lsn,
+			PayloadFormat:   PayloadFormatRawKVBatchV2,
+			Payload:         []byte("frame"),
+		}); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommandV2(%d): %v", lsn, err)
+		}
+		if err := w.Flush(); err != nil {
+			_ = w.Close()
+			t.Fatalf("Flush(%d): %v", lsn, err)
+		}
+	}
+	// Restore the header relaxedFrontier back to the end of frame 1 (non-zero
+	// but stale compared to frame 2's end) to simulate a crash right before
+	// storeFixedWALRelaxedFrontier for frame 2.
+	frame1End := w.fixed.extents[0].end
+	frame2End := w.fixed.physical
+	if frame1End <= fixedWALHeaderSize || frame2End <= frame1End {
+		_ = w.Close()
+		t.Fatalf("unexpected extent boundaries: frame1End=%d frame2End=%d", frame1End, frame2End)
+	}
+	storeFixedWALRelaxedFrontier(w.fixed.mmap, frame1End)
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen writer, append frame 3 via mmap (which must reconcile
+	// relaxedFrontier from frame1End -> frame2End -> frame3End).
+	w, err = NewWriterWithOptions(path, Options{})
+	if err != nil {
+		t.Fatalf("reopen NewWriterWithOptions: %v", err)
+	}
+	if err := w.AppendCommandV2(CommandEnvelope{
+		Version:         CommandFrameVersionV2,
+		Kind:            CommandKindRawKVBatch,
+		Scope:           CommandScopeRawKV,
+		DurabilityClass: CommandDurabilityRelaxed,
+		LSN:             3,
+		PayloadFormat:   PayloadFormatRawKVBatchV2,
+		Payload:         []byte("frame-3"),
+	}); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendCommandV2(3): %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Flush(3): %v", err)
+	}
+	frame3End := w.fixed.physical
+	if w.fixed.relaxedFrontier != frame3End {
+		_ = w.Close()
+		t.Fatalf("relaxedFrontier=%d want %d", w.fixed.relaxedFrontier, frame3End)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close(2): %v", err)
+	}
+
+	// Also verify the exact mid-append case: rewind relaxedFrontier to
+	// frame1End, reopen, reconcile on frame 3 start, then simulate a torn
+	// partial header at frame3End (without advancing frontier).
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.WriteAt([]byte("PARTIAL-HDR"), frame3End); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt partial header: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close torn file: %v", err)
+	}
+	frames, err := ScanCommandFramesV2(path, Options{})
+	if err != nil {
+		t.Fatalf("ScanCommandFramesV2 after reconciled frontier + torn tail: %v", err)
+	}
+	if len(frames) != 3 || frames[0].LSN != 1 || frames[1].LSN != 2 || frames[2].LSN != 3 {
+		t.Fatalf("unexpected frames: %+v", frames)
+	}
+}

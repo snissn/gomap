@@ -1176,7 +1176,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	}
 	imageSize := int(end - state.physical)
 	if len(state.mmap) >= int(end) && isRelaxedFixedWALFrame(frame) {
-		if state.relaxedFrontier == 0 {
+		if state.relaxedFrontier != state.physical {
 			storeFixedWALRelaxedFrontier(state.mmap, state.physical)
 			state.relaxedFrontier = state.physical
 		}
