@@ -5119,12 +5119,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// ignore output errors
 		}
 
-		switch testName {
-		case "sequential_write", "random_write", "random_write_parallel", "batch_write", "batch_write_steady", "batch_random", "update_fork_choice", "dataset_update_fork_choice":
+		if testUsesWriteValuePool(testName) {
 			if _, err := getWriteValuePool(); err != nil {
 				return BenchRun{}, fmt.Errorf("%s values: %w", testName, err)
 			}
-		case "dataset_write_random", "dataset_write_sorted", "dataset_read_random":
+		}
+		if testUsesWriteDatasets(testName) {
 			if err := ensureWriteDatasets(); err != nil {
 				return BenchRun{}, fmt.Errorf("%s dataset: %w", testName, err)
 			}

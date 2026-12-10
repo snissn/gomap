@@ -159,6 +159,40 @@ func TestMemReport_BuildIsolatedChildArgs(t *testing.T) {
 	}
 }
 
+func TestMemReport_TestFixturePreMaterializationPredicates(t *testing.T) {
+	wantPool := []string{
+		"sequential_write",
+		"random_write",
+		"batch_write",
+		"batch_write_steady",
+		"batch_random",
+		"batch_small_seq",
+		"update_fork_choice",
+		"dataset_update_fork_choice",
+	}
+	for _, name := range wantPool {
+		if !testUsesWriteValuePool(name) {
+			t.Fatalf("testUsesWriteValuePool(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"random_write_parallel", "random_read", "full_scan", "prefix_scan", "dataset_write_random"} {
+		if testUsesWriteValuePool(name) {
+			t.Fatalf("testUsesWriteValuePool(%q) = true, want false", name)
+		}
+	}
+
+	for _, name := range []string{"dataset_write_random", "dataset_write_sorted", "dataset_read_random"} {
+		if !testUsesWriteDatasets(name) {
+			t.Fatalf("testUsesWriteDatasets(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"random_write_parallel", "batch_write", "dataset_update_fork_choice", "random_read"} {
+		if testUsesWriteDatasets(name) {
+			t.Fatalf("testUsesWriteDatasets(%q) = true, want false", name)
+		}
+	}
+}
+
 func TestMemReport_EstimateTestOpCountParallelReads(t *testing.T) {
 	cfg := BenchConfig{Keys: 5000, ReadWorkers: 4}
 	for _, testName := range []string{"random_read_parallel", "random_read_parallel_acquire_snapshot"} {

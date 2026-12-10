@@ -94,6 +94,25 @@ func computeTestAllocMetrics(before, after runtime.MemStats, ops int) testAllocM
 	return m
 }
 
+func testUsesWriteValuePool(testName string) bool {
+	switch testName {
+	case "sequential_write", "random_write", "batch_write", "batch_write_steady",
+		"batch_random", "batch_small_seq", "update_fork_choice", "dataset_update_fork_choice":
+		return true
+	default:
+		return false
+	}
+}
+
+func testUsesWriteDatasets(testName string) bool {
+	switch testName {
+	case "dataset_write_random", "dataset_write_sorted", "dataset_read_random":
+		return true
+	default:
+		return false
+	}
+}
+
 func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, elapsed time.Duration, batchDeleteRange map[string]map[string]batchDeleteRangeReport, dbName string) int {
 	if math.IsNaN(opsPerSec) || math.IsInf(opsPerSec, 0) || opsPerSec <= 0 {
 		return 0
