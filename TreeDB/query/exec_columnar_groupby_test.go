@@ -822,6 +822,83 @@ func TestColumnarGroupByPlannerFolding_Q34_Q35_AndEdgeCases(t *testing.T) {
 	if len(res.Rows) != 0 {
 		t.Fatalf("empty all-const GROUP BY emitted %d rows, want 0", len(res.Rows))
 	}
+
+	// Regression test: PreProject alias emitting mixed Int64(2^53) and
+	// Float64(2^53) with GROUP BY a, a + 1 MUST NOT fold a + 1, because
+	// Int64(2^53)+1 == 2^53+1 whereas Float64(2^53)+1 == 2^53 (2 groups).
+	t.Run("mixed_preproject_int64_float64_not_folded", func(t *testing.T) {
+		mixedPlan := QueryPlan{
+			Filter: In(Field("RegionID"), Int64Value(0), Int64Value(10)),
+			PreProject: []NamedExpr{
+				{
+					Name: "a",
+					Expr: Call("CASE",
+						Eq(Field("RegionID"), Lit(Int64Value(0))),
+						Lit(Int64Value(9007199254740992)),
+						Lit(Float64Value(9007199254740992.0)),
+					),
+				},
+			},
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "k0", Expr: Field("a")},
+					{Name: "k1", Expr: Bin(OpAdd, Field("a"), Lit(Int64Value(1)))},
+				},
+				Aggs: []AggSpec{
+					{Name: "c", Op: AggCountStar},
+				},
+			},
+			OrderBy: []OrderBySpec{
+				{Field: "k1", Desc: false},
+			},
+		}
+		rowPlan, err := Compile(fx.rowCol, fx.mgr, mixedPlan, opts)
+		if err != nil {
+			t.Fatalf("compile row: %v", err)
+		}
+		want, err := rowPlan.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec row: %v", err)
+		}
+		if len(want.Rows) != 2 {
+			t.Fatalf("expected 2 groups from row scan, got %d", len(want.Rows))
+		}
+
+		colPlan, err := Compile(fx.colCol, fx.mgr, mixedPlan, opts)
+		if err != nil {
+			t.Fatalf("compile col: %v", err)
+		}
+		if _, folded := colPlan.foldColumnarGroupByPlan(); folded {
+			t.Fatalf("PreProject mixed-representation alias must NOT fold dependent expression a + 1")
+		}
+		got, err := colPlan.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec col: %v", err)
+		}
+		assertRowsExactParity(t, "mixed_preproject_int64_float64", got.Rows, want.Rows)
+	})
+
+	// Regression test: float64/double column must NOT fold dependent formatting
+	// expressions (since -0.0 and +0.0 group equal but format differently).
+	t.Run("double_column_dependent_expr_not_folded", func(t *testing.T) {
+		dblPlan := QueryPlan{
+			GroupBy: &GroupBySpec{
+				Keys: []NamedExpr{
+					{Name: "s", Expr: Field("Score")},
+					{Name: "s_str", Expr: Bin(OpConcat, Field("Score"), Lit(StringValue("x")))},
+				},
+				Aggs: []AggSpec{{Name: "c", Op: AggCountStar}},
+			},
+			OrderBy: []OrderBySpec{{Field: "s", Desc: false, NullsLast: true}, {Field: "s_str", Desc: false, NullsLast: true}},
+		}
+		colPlan, err := Compile(fx.colCol, fx.mgr, dblPlan, opts)
+		if err != nil {
+			t.Fatalf("compile col: %v", err)
+		}
+		if _, folded := colPlan.foldColumnarGroupByPlan(); folded {
+			t.Fatalf("double column must NOT fold dependent expression Score || 'x'")
+		}
+	})
 }
 
 func TestColumnarGroupByUnorderedLimitEarlyExit_AndQ17Safety(t *testing.T) {

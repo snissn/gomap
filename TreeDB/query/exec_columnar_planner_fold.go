@@ -80,8 +80,17 @@ func (cp *CompiledPlan) foldColumnarGroupByPlan() (*CompiledPlan, bool) {
 	}
 
 	// Pass 1: identify unique direct base ExprFieldRef keys.
-	// baseRowSlotToOrigKey maps row tuple slotIdx -> first original group key index.
+	// - baseRowSlotToOrigKey maps any kept direct row slot -> first original
+	//   group key index (used for identity duplicate elimination like GROUP BY a, a).
+	// - canonicalBaseRowSlotToOrigKey restricts non-identity functional-dependency
+	//   folding (like GROUP BY ClientIP, ClientIP - 1) to direct typed columnar
+	//   columns whose physical representation is strictly homogeneous and
+	//   canonical under ValuesEqualForGroup (integer, string, bool — excluding
+	//   PreProject aliases that may mix Int64/Float64 representations and float
+	//   columns where -0.0 and +0.0 group equal but can diverge under formatting).
+	canonicalSlots := cp.canonicalTypedColumnarSlots()
 	baseRowSlotToOrigKey := make(map[int]int, numKeys)
+	canonicalBaseRowSlotToOrigKey := make(map[int]int, numKeys)
 	isKept := make([]bool, numKeys)
 	constVals := make([]Value, numKeys)
 	isConstFolded := make([]bool, numKeys)
@@ -92,9 +101,13 @@ func (cp *CompiledPlan) foldColumnarGroupByPlan() (*CompiledPlan, bool) {
 		if ke != nil && ke.kind == ExprFieldRef && ke.slotIdx >= 0 && len(ke.subPath) == 0 {
 			if _, exists := baseRowSlotToOrigKey[ke.slotIdx]; !exists {
 				baseRowSlotToOrigKey[ke.slotIdx] = i
+				if canonicalSlots[ke.slotIdx] {
+					canonicalBaseRowSlotToOrigKey[ke.slotIdx] = i
+				}
 				isKept[i] = true
 			} else if !keyNeedsDirectRef[i] {
-				// Duplicate base key (e.g. GROUP BY a, a).
+				// Duplicate identical base key (e.g. GROUP BY a, a): identity
+				// always preserves ValuesEqualForGroup regardless of representation.
 				isFuncDepFolded[i] = true
 			} else {
 				isKept[i] = true
@@ -119,7 +132,7 @@ func (cp *CompiledPlan) foldColumnarGroupByPlan() (*CompiledPlan, bool) {
 			}
 		}
 		if ke != nil && !keyNeedsDirectRef[i] && cp.opts.NullSemantics == NullSemanticsSQL &&
-			len(baseRowSlotToOrigKey) > 0 && isFoldableFuncDepExpr(ke, baseRowSlotToOrigKey) {
+			len(canonicalBaseRowSlotToOrigKey) > 0 && isFoldableFuncDepExpr(ke, canonicalBaseRowSlotToOrigKey) {
 			isFuncDepFolded[i] = true
 			continue
 		}
@@ -260,6 +273,58 @@ func (cp *CompiledPlan) foldColumnarGroupByPlan() (*CompiledPlan, bool) {
 		}
 	}
 	return &folded, true
+}
+
+// canonicalTypedColumnarSlots returns the set of direct projected columnar row
+// slots whose declared typed_column_part storage type has a single canonical
+// representation per ValuesEqualForGroup equivalence class (integer, string,
+// or bool). PreProject slots and floating-point columns are excluded because
+// mixed Int64/Float64 representations (e.g. 2^53) or signed zeroes (-0.0 vs
+// +0.0) group equal under ValuesEqualForGroup yet can produce distinct results
+// under downstream arithmetic or formatting expressions.
+func (cp *CompiledPlan) canonicalTypedColumnarSlots() map[int]bool {
+	if cp.col == nil || len(cp.projectedFields) == 0 || len(cp.columnarFields) == 0 {
+		return nil
+	}
+	layout, err := collections.ResolveTypedStorageLayout(cp.col.Meta())
+	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+		return nil
+	}
+	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
+	for _, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		if key != "" {
+			fieldByPath[key] = f
+		}
+	}
+	n := len(cp.projectedFields)
+	if len(cp.columnarFields) < n {
+		n = len(cp.columnarFields)
+	}
+	out := make(map[int]bool, n)
+	for slot := 0; slot < n; slot++ {
+		f, ok := fieldByPath[cp.projectedFields[slot]]
+		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart {
+			continue
+		}
+		switch f.ValueType {
+		case collections.ColumnStoreValueInt8,
+			collections.ColumnStoreValueInt16,
+			collections.ColumnStoreValueInt32,
+			collections.ColumnStoreValueInt64,
+			collections.ColumnStoreValueUint8,
+			collections.ColumnStoreValueUint16,
+			collections.ColumnStoreValueUint32,
+			collections.ColumnStoreValueUint64,
+			collections.ColumnStoreValueString,
+			collections.ColumnStoreValueBool:
+			out[slot] = true
+		}
+	}
+	return out
 }
 
 func exprContainsMongoElemMatch(ce *CompiledExpr) bool {
