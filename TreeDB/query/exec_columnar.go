@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"sync"
 	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -18,9 +19,16 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	maxScan := cp.opts.MaxScanDocs
 
-	// Preserve O(1) zero-payload COUNT(*) fast path.
-	if cp.hasGroupBy && cp.canUseFastCountStar() {
-		return cp.execFastCountStar(ctx, stats)
+	if cp.hasGroupBy {
+		// Metadata-direct fast path for unfiltered global aggregates
+		// (COUNT(*)/COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
+		if rows, ok, err := cp.tryExecColumnarMetadataAggs(ctx, maxScan, stats); ok || err != nil {
+			return rows, err
+		}
+		// Fallback O(1) zero-payload COUNT(*) fast path when metadata aggs are unavailable.
+		if cp.canUseFastCountStar() {
+			return cp.execFastCountStar(ctx, stats)
+		}
 	}
 
 	workers := cp.opts.Workers
@@ -32,18 +40,13 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 	}
 
 	if cp.hasGroupBy {
-		// Metadata-direct fast path for unfiltered global aggregates
-		// (COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
-		if rows, ok, err := cp.tryExecColumnarMetadataAggs(ctx, maxScan, stats); ok || err != nil {
-			return rows, err
-		}
 		return cp.execColumnarGroupBy(ctx, workers, maxMem, maxScan, stats)
 	}
 	return cp.execColumnarRows(ctx, workers, maxMem, maxScan, stats)
 }
 
 func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan int64, stats *ExecutionStats) ([]Row, bool, error) {
-	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 || maxScan > 0 {
+	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 {
 		return nil, false, nil
 	}
 	specs := make([]collections.ColumnMetadataAggSpec, len(cp.groupAggs))
@@ -99,6 +102,9 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 			return nil, false, nil
 		}
 		return nil, false, err
+	}
+	if maxScan > 0 && res.RowsExamined > maxScan {
+		return nil, false, ErrScanLimitExceeded
 	}
 	stats.RowsExamined = res.RowsExamined
 	stats.PrimaryDocsRead = 0
@@ -330,6 +336,12 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && cp.filterExpr == nil && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountDistinct && cp.groupAggs[0].fastKind == aggFastField && cp.groupAggs[0].fastSlot >= 0 && cp.groupAggs[0].fastSlot < len(cp.columnarFields) {
+		rows, used, err := cp.execColumnarGlobalInt64CountDistinct(ctx, cp.groupAggs[0].fastSlot, workers, maxMem, maxScan, stats)
+		if err != nil || used {
+			return rows, err
+		}
+	}
 	if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
 		rows, used, err := cp.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
 		if err != nil {
@@ -398,7 +410,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		if err != nil {
 			return err
 		}
-		if cp.filterExpr == nil && maxScan <= 0 && hasFastSingleKey {
+		if cp.filterExpr == nil && hasFastSingleKey {
 			visCount := int64(batch.Rows)
 			if batch.Visible != nil {
 				visCount = 0
@@ -412,18 +424,22 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				if err != nil {
 					return err
 				}
-				scanCount.Add(visCount)
+				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+					return ErrScanLimitExceeded
+				}
 				return nil
 			}
 			if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
 				if err != nil {
 					return err
 				}
-				scanCount.Add(visCount)
+				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+					return ErrScanLimitExceeded
+				}
 				return nil
 			}
 		}
-		if hasFastFilter && maxScan <= 0 {
+		if hasFastFilter {
 			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
 				workerSelRows[workerID] = matched[:0]
 				visCount := int64(batch.Rows)
@@ -435,7 +451,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 						}
 					}
 				}
-				scanCount.Add(visCount)
+				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+					return ErrScanLimitExceeded
+				}
 				// Ultra-fast COUNT(*) with no group keys and no preProject: no tuple materialization at all!
 				if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
 					if len(matched) > 0 {
@@ -483,9 +501,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 				continue
 			}
 			localScanned++
-			if maxScan > 0 && scanCount.Add(1) > maxScan {
-				return ErrScanLimitExceeded
-			}
 			fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
@@ -509,8 +524,8 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 			scratch.RowArena.Reset()
 		}
-		if maxScan <= 0 {
-			scanCount.Add(localScanned)
+		if n := scanCount.Add(localScanned); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
 		}
 		return nil
 	})
@@ -552,29 +567,53 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		return nil, nil
 	}
 
-	targetPos := 0
-	totalEntries := len(nonEmpty[0].entries)
-	for i := 1; i < len(nonEmpty); i++ {
-		totalEntries += len(nonEmpty[i].entries)
-		if len(nonEmpty[i].entries) > len(nonEmpty[targetPos].entries) {
-			targetPos = i
-		}
+	type mergeItem struct {
+		tbl    *arenaGroupTable
+		scrIdx int
 	}
-	merged := nonEmpty[targetPos]
-	merged.reserveForMerge(totalEntries - len(merged.entries))
-	for i, src := range nonEmpty {
-		if i == targetPos {
-			continue
-		}
-		if err := merged.Merge(src); err != nil {
-			return nil, err
-		}
-		idx := nonEmptyIdx[i]
-		if workerScr[idx] != nil {
-			workerScr[idx].Release()
-			workerScr[idx] = nil
-		}
+	items := make([]mergeItem, len(nonEmpty))
+	for i := range nonEmpty {
+		items[i] = mergeItem{tbl: nonEmpty[i], scrIdx: nonEmptyIdx[i]}
 	}
+	for len(items) > 1 {
+		pairCount := len(items) / 2
+		nextLen := pairCount + (len(items) % 2)
+		nextItems := make([]mergeItem, nextLen)
+		var mergeErr error
+		var errOnce sync.Once
+		var wg sync.WaitGroup
+		for p := 0; p < pairCount; p++ {
+			a := items[2*p]
+			b := items[2*p+1]
+			if len(b.tbl.entries) > len(a.tbl.entries) {
+				a, b = b, a
+			}
+			wg.Add(1)
+			go func(outIdx int, dst, src mergeItem) {
+				defer wg.Done()
+				dst.tbl.reserveForMerge(len(src.tbl.entries))
+				if err := dst.tbl.Merge(src.tbl); err != nil {
+					errOnce.Do(func() { mergeErr = err })
+					return
+				}
+				src.tbl.releaseMemory()
+				if workerScr[src.scrIdx] != nil {
+					workerScr[src.scrIdx].Release()
+					workerScr[src.scrIdx] = nil
+				}
+				nextItems[outIdx] = dst
+			}(p, a, b)
+		}
+		if len(items)%2 == 1 {
+			nextItems[nextLen-1] = items[len(items)-1]
+		}
+		wg.Wait()
+		if mergeErr != nil {
+			return nil, mergeErr
+		}
+		items = nextItems
+	}
+	merged := items[0].tbl
 	stats.GroupsCreated = int64(len(merged.entries))
 	stats.MemoryBytesUsed = totalMem.Load()
 	return cp.finalizeGroupedTable(ctx, merged, stats)
@@ -645,7 +684,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
-		IncludeDocIDs:  true,
+		IncludeDocIDs:  !cp.opts.OmitRowID,
 		ZonePredicates: zonePreds,
 		TopKBound:      topKBound,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -776,7 +815,7 @@ func (cp *CompiledPlan) execColumnarRows(
 			return nil
 		}
 
-		if hasFastFilter && maxScan <= 0 {
+		if hasFastFilter && (maxScan <= 0 || !canEarlyStop) {
 			var selRows []int
 			var lutScratch []uint8
 			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
@@ -789,7 +828,9 @@ func (cp *CompiledPlan) execColumnarRows(
 						}
 					}
 				}
-				localScanned = visCount
+				if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+					return recordFatal(ErrScanLimitExceeded)
+				}
 				for i, r := range matched {
 					if i&1023 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -984,7 +1025,7 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.lateMatColumnarCols, collections.ColumnarBatchScanOptions{
 		Workers:       workers,
-		ReadIntegrity: collections.ColumnAssetReadIntegrityVerify,
+		ReadIntegrity: collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs: true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if workerID < 0 || workerID >= len(workerHeaps) {
@@ -1110,4 +1151,113 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 		}
 	}
 	return merged.sortedEntries(), true, nil
+}
+
+func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
+	ctx context.Context,
+	colSlot int,
+	workers int,
+	maxMem int64,
+	maxScan int64,
+	stats *ExecutionStats,
+) ([]Row, bool, error) {
+	const (
+		numShards          = 64
+		distinctEntryBytes = 24
+	)
+	var (
+		scanCount   atomic.Int64
+		distinctMem atomic.Int64
+		nonInt64    atomic.Bool
+		shardMu     [numShards]sync.Mutex
+		shards      [numShards]map[int64]struct{}
+	)
+	for i := range shards {
+		shards[i] = make(map[int64]struct{}, 64)
+	}
+	workerBufs := make([][numShards][]int64, workers)
+	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
+		Workers: workers,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if nonInt64.Load() {
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		if colSlot >= len(batch.Columns) || batch.Columns[colSlot].Kind != collections.ProjectedColumnInt64 {
+			nonInt64.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		col := batch.Columns[colSlot]
+		vals := col.Int64s
+		if len(vals) != batch.Rows {
+			nonInt64.Store(true)
+			return collections.ErrColumnQueryPlanUnsupported
+		}
+		vis := batch.Visible
+		valid := col.Valid
+		missing := col.Missing
+		var localBufPtr *[numShards][]int64
+		var fallbackBuf [numShards][]int64
+		if workerID >= 0 && workerID < len(workerBufs) {
+			localBufPtr = &workerBufs[workerID]
+			for s := range localBufPtr {
+				localBufPtr[s] = localBufPtr[s][:0]
+			}
+		} else {
+			localBufPtr = &fallbackBuf
+		}
+		var visCount int64
+		for r := 0; r < batch.Rows; r++ {
+			if vis != nil && !vis[r] {
+				continue
+			}
+			visCount++
+			if (valid != nil && !valid[r]) || (missing != nil && missing[r]) {
+				continue
+			}
+			v := vals[r]
+			h := uint64(v) * 0x9e3779b97f4a7c15
+			s := (h >> 58) & (numShards - 1)
+			localBufPtr[s] = append(localBufPtr[s], v)
+		}
+		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
+			return ErrScanLimitExceeded
+		}
+		for s := 0; s < numShards; s++ {
+			buf := localBufPtr[s]
+			if len(buf) == 0 {
+				continue
+			}
+			shardMu[s].Lock()
+			m := shards[s]
+			before := len(m)
+			for _, v := range buf {
+				m[v] = struct{}{}
+			}
+			added := int64(len(m) - before)
+			shardMu[s].Unlock()
+			if added > 0 && maxMem > 0 {
+				if distinctMem.Add(added*distinctEntryBytes) > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || nonInt64.Load() {
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	var total int64
+	for i := range shards {
+		total += int64(len(shards[i]))
+	}
+	stats.RowsExamined = scanCount.Load()
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	stats.GroupsCreated = 1
+	stats.MemoryBytesUsed = total * distinctEntryBytes
+	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{{Int64Value(total)}}, stats)
+	return rows, true, err
 }

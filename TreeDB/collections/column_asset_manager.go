@@ -41,7 +41,7 @@ const (
 
 const columnAssetSegmentWriteLockStripes = 64
 const columnPhysicalAssetReadScratchPoolMaxRetainBytes = 16 << 20
-const columnAssetVerifiedChecksumCacheSlots = 4096
+const columnAssetVerifiedChecksumCacheSlots = 65536
 
 // Cache-owned metadata only, excluding slices retained by active readers after
 // eviction. This admits three 2.5M-row native-int tables on amd64.
@@ -69,7 +69,7 @@ var columnAssetSegmentAllocationLocks [columnAssetSegmentWriteLockStripes]sync.M
 var columnAssetSegmentAllocationCaches [columnAssetSegmentWriteLockStripes]columnAssetSegmentAllocationCache
 
 var columnAssetVerifiedChecksumCache = struct {
-	sync.Mutex
+	sync.RWMutex
 	entries           [columnAssetVerifiedChecksumCacheSlots]columnAssetVerifiedChecksumEntry
 	entriesByKey      map[columnAssetVerifiedChecksumKey]*columnAssetVerifiedChecksumEntry
 	entryEvictNext    int
@@ -135,7 +135,7 @@ func publishColumnAssetRowIndexResidencyLocked() {
 
 func columnAssetVerifiedChecksumEntryForStoreLocked(key columnAssetVerifiedChecksumKey) *columnAssetVerifiedChecksumEntry {
 	if columnAssetVerifiedChecksumCache.entriesByKey == nil {
-		columnAssetVerifiedChecksumCache.entriesByKey = make(map[columnAssetVerifiedChecksumKey]*columnAssetVerifiedChecksumEntry, columnAssetVerifiedChecksumCacheSlots)
+		columnAssetVerifiedChecksumCache.entriesByKey = make(map[columnAssetVerifiedChecksumKey]*columnAssetVerifiedChecksumEntry, 256)
 	}
 	if entry := columnAssetVerifiedChecksumCache.entriesByKey[key]; entry != nil {
 		return entry
@@ -155,13 +155,13 @@ func columnAssetVerifiedChecksumEntryForStoreLocked(key columnAssetVerifiedCheck
 }
 
 func lookupColumnAssetRowIndex(key columnAssetVerifiedChecksumKey, version uint16, rowsOffset int, header columnPhysicalAssetScanHeader) *columnAssetVerifiedRowIndex {
-	columnAssetVerifiedChecksumCache.Lock()
+	columnAssetVerifiedChecksumCache.RLock()
 	entry := columnAssetVerifiedChecksumCache.entriesByKey[key]
 	var rowIndex *columnAssetVerifiedRowIndex
 	if entry != nil && entry.rowIndex.matches(version, rowsOffset, header) {
 		rowIndex = entry.rowIndex
 	}
-	columnAssetVerifiedChecksumCache.Unlock()
+	columnAssetVerifiedChecksumCache.RUnlock()
 	if rowIndex != nil {
 		workstats.RowIndexCache.Hits.Add(1)
 	} else {
@@ -3393,10 +3393,10 @@ func columnAssetVerifiedChecksumCacheContains(rootDir string, ref ColumnAssetRef
 		return false
 	}
 	key := columnAssetVerifiedChecksumKeyForRef(rootDir, ref, fileIdentity)
-	columnAssetVerifiedChecksumCache.Lock()
+	columnAssetVerifiedChecksumCache.RLock()
 	entry := columnAssetVerifiedChecksumCache.entriesByKey[key]
 	valid := entry != nil && entry.valid
-	columnAssetVerifiedChecksumCache.Unlock()
+	columnAssetVerifiedChecksumCache.RUnlock()
 	return valid
 }
 

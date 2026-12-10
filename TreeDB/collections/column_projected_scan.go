@@ -216,8 +216,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		return ColumnarBatchScanStats{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
 	}
 
-	if opts.IncludeDocIDs && typedColumnRefsHaveSortKey(refsByGeneration) {
-		return ColumnarBatchScanStats{}, fmt.Errorf("%w: document ID projection unsupported for sorted typed_column_part", ErrColumnQueryPlanUnsupported)
+	hasSortKey := typedColumnRefsHaveSortKey(refsByGeneration)
+	if opts.IncludeDocIDs && hasSortKey && view.MutationParts != 0 {
+		return ColumnarBatchScanStats{}, fmt.Errorf("%w: document ID projection unsupported for sorted typed_column_part with mutations", ErrColumnQueryPlanUnsupported)
 	}
 
 	var idOnlyProjection columnPhysicalScanProjection
@@ -228,12 +229,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 	}
 
+	readIntegrity := opts.ReadIntegrity
+	if readIntegrity == "" {
+		readIntegrity = ColumnAssetReadIntegrityCachedVerify
+	}
+
 	var visState *typedColumnLatestVisibilityState
 	if view.MutationParts != 0 {
 		if typedColumnRefsHaveSortKey(refsByGeneration) {
 			return ColumnarBatchScanStats{}, typedColumnSortedMutationVisibilityUnsupported("projected columnar scan")
 		}
-		visCache, err := newColumnPhysicalAssetReadCacheForView(view, opts.ReadIntegrity)
+		visCache, err := newColumnPhysicalAssetReadCacheForView(view, readIntegrity)
 		if err != nil {
 			return ColumnarBatchScanStats{}, err
 		}
@@ -276,11 +282,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		workers = len(tasks)
 	}
 
-	readIntegrity := opts.ReadIntegrity
-	if readIntegrity == "" {
-		readIntegrity = ColumnAssetReadIntegrityVerify
-	}
-
 	var (
 		nextTask        atomic.Int64
 		rowsScanned     atomic.Int64
@@ -303,9 +304,27 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 	}
 
+	dictModes := make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+	for i, f := range resolvedFields {
+		if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+			dictModes[resolvedNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
+		}
+	}
+	for _, zp := range opts.ZonePredicates {
+		if f, ok := fieldByName[zp.Column]; ok && projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+			name := f.Name
+			if name == "" {
+				name = f.Path
+			}
+			m := dictModes[name]
+			m.Forward = true
+			dictModes[name] = m
+		}
+	}
 	adapterOpts := typedColumnAdapterOptions{
-		Fields:        fields,
-		SchemaVersion: uint32(view.FullConfig.SchemaHash),
+		Fields:          fields,
+		SchemaVersion:   uint32(view.FullConfig.SchemaHash),
+		DictionaryModes: dictModes,
 	}
 
 	for w := 0; w < workers; w++ {
@@ -349,7 +368,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				rawScratch = raw
 
-				part, rowCount, granuleCount, err := typedColumnAdapterParseProjectedPart(adapterOpts, raw)
+				part, rowCount, granuleCount, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, opts.IncludeDocIDs && hasSortKey)
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return
@@ -457,10 +476,18 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						if row.RowIndex < 0 || row.RowIndex >= rowCount {
 							return fmt.Errorf("collections: columnar scan doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
 						}
+						dstIdx := row.RowIndex
+						if hasSortKey && part.Part != nil {
+							loc, ok := part.Part.LocatePrimaryID(int64(row.RowIndex))
+							if !ok || loc.PartRow < 0 || loc.PartRow >= rowCount {
+								return fmt.Errorf("collections: columnar scan missing sorted row locator for row_index=%d", row.RowIndex)
+							}
+							dstIdx = loc.PartRow
+						}
 						if len(row.ID) > 0 {
 							start := len(docIDArena)
 							docIDArena = append(docIDArena, row.ID...)
-							docIDs[row.RowIndex] = docIDArena[start:len(docIDArena)]
+							docIDs[dstIdx] = docIDArena[start:len(docIDArena)]
 						}
 						return nil
 					})

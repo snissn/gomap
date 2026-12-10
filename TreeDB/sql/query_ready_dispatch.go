@@ -2041,6 +2041,9 @@ func tryExecQueryReadySQL(
 	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
+	if qrdShouldSkipColdWideQRBG(plan, schema, col, colHandle) {
+		return nil, false, nil
+	}
 	maxMem := effectiveMaxMemBytesFromCtx(ctx, qopts.MaxMemoryBytes)
 	execRes, handled, err := executeQueryReadySQLPlan(ctx, col, colHandle, plan, schema, maxMem)
 	if err != nil {
@@ -2084,6 +2087,9 @@ func tryStreamQueryReadySQL(
 	if !qrdAllowsMaxScanDocs(ctx, col, colHandle, schema, qopts.MaxScanDocs) {
 		return nil, false, nil
 	}
+	if qrdShouldSkipColdWideQRBG(plan, schema, col, colHandle) {
+		return nil, false, nil
+	}
 	if validateCols != nil && !validateCols(plan.outCols, col.Meta().Options.RowSchema) {
 		return nil, false, nil
 	}
@@ -2102,4 +2108,35 @@ func tryStreamQueryReadySQL(
 		return plan.outCols, true, err
 	}
 	return plan.outCols, true, nil
+}
+
+func qrdShouldSkipColdWideQRBG(
+	plan *queryReadySQLPlan,
+	schema qrdCollectionSchema,
+	col *collections.Collection,
+	colHandle *cachedCollectionHandle,
+) bool {
+	if len(schema.byPath) < 12 {
+		return false
+	}
+	if plan != nil && plan.aggMetaMode == aggMetaAuto && plan.matchedAggMeta != "" && !schema.hasMutations {
+		return false
+	}
+	if col.HasPreparedQueryReadyColumnGeneration() {
+		return false
+	}
+	if colHandle != nil && colHandle.hasPreparedQRBG() {
+		return false
+	}
+	return true
+}
+
+func (h *cachedCollectionHandle) hasPreparedQRBG() bool {
+	if h == nil {
+		return false
+	}
+	h.qrMu.Lock()
+	ok := h.qrPrepared != nil
+	h.qrMu.Unlock()
+	return ok
 }

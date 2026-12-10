@@ -1416,3 +1416,169 @@ func TestQueryReadySQLCloseReclaimsDiskAcrossRepeatedRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryReadySQLSkipsColdWideTableQRBG(t *testing.T) {
+	ctx := context.Background()
+	optsDB := treedb.Options{Dir: t.TempDir()}
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(optsDB)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() {
+		_ = d.Close()
+		cleanup()
+	}()
+	mgr := collections.NewCollectionManager(d)
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "val", "path": "val", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_00", "path": "extra_00", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_01", "path": "extra_01", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_02", "path": "extra_02", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_03", "path": "extra_03", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_04", "path": "extra_04", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_05", "path": "extra_05", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_06", "path": "extra_06", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_07", "path": "extra_07", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_08", "path": "extra_08", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_09", "path": "extra_09", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_10", "path": "extra_10", "value_type": "int64", "owner": "typed_column_part"},
+				{"name": "extra_11", "path": "extra_11", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "wide_hits", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("wide_hits")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	ids := make([][]byte, 60)
+	docs := make([][]byte, 60)
+	groups := []string{"a", "b", "c"}
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("w-%03d", i))
+		docs[i] = []byte(fmt.Sprintf(
+			`{"grp":%q,"val":%d,"extra_00":1,"extra_01":2,"extra_02":3,"extra_03":4,"extra_04":5,"extra_05":6,"extra_06":7,"extra_07":8,"extra_08":9,"extra_09":10,"extra_10":11,"extra_11":12}`,
+			groups[i%len(groups)], i+1,
+		))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	connector := tdbsql.NewConnector(mgr, tdbsql.WithMaxMemoryBytes(1<<30), tdbsql.WithMaxScanDocs(1<<40))
+	db := stdsql.OpenDB(connector)
+	defer func() { _ = db.Close() }()
+
+	const q = `SELECT grp, COUNT(*) AS cnt FROM wide_hits GROUP BY grp ORDER BY cnt DESC, grp ASC LIMIT 10`
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		t.Fatalf("QueryContext cold wide table: %v", err)
+	}
+	var got [][2]any
+	for rows.Next() {
+		var g string
+		var cnt int64
+		if err := rows.Scan(&g, &cnt); err != nil {
+			_ = rows.Close()
+			t.Fatalf("Scan: %v", err)
+		}
+		got = append(got, [2]any{g, cnt})
+	}
+	_ = rows.Close()
+	if len(got) != 3 {
+		t.Fatalf("cold wide query rows=%v want 3 groups", got)
+	}
+	if col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatalf("cold wide table query unexpectedly built a QRBG on disk")
+	}
+	hits, misses := connector.QueryReadyCacheStats()
+	if hits+misses != 0 {
+		t.Fatalf("cold wide table query unexpectedly triggered QRBG cache (hits=%d misses=%d)", hits, misses)
+	}
+
+	// StreamSelectParams must also skip cold QRBG build on wide tables.
+	stmt, err := tdbsql.ParseUncached(q)
+	if err != nil {
+		t.Fatalf("ParseUncached: %v", err)
+	}
+	var streamed int
+	if _, handled, err := connector.StreamSelectParams(ctx, stmt.(*tdbsql.SelectStmt), nil, nil, func(_ []query.Value) error {
+		streamed++
+		return nil
+	}); err != nil || !handled {
+		t.Fatalf("StreamSelectParams cold wide table: handled=%v err=%v", handled, err)
+	}
+	if streamed != 3 {
+		t.Fatalf("streamed=%d want 3", streamed)
+	}
+	if col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatalf("cold wide table StreamSelectParams unexpectedly built a QRBG on disk")
+	}
+
+	// Contrast with a narrow (< 12 columns) cold table running the exact same query:
+	// narrow tables still build and use the QueryReady cache.
+	var narrowOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "grp", "path": "grp", "value_type": "string", "dictionary": true, "owner": "typed_column_part"},
+				{"name": "val", "path": "val", "value_type": "int64", "owner": "typed_column_part"}
+			]
+		}
+	}`), &narrowOpts); err != nil {
+		t.Fatalf("unmarshal narrowOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "narrow_hits", Options: narrowOpts}); err != nil {
+		t.Fatalf("CreateCollection narrow_hits: %v", err)
+	}
+	narrowCol, err := mgr.OpenCollection("narrow_hits")
+	if err != nil {
+		t.Fatalf("OpenCollection narrow_hits: %v", err)
+	}
+	if _, err := narrowCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch narrow_hits: %v", err)
+	}
+
+	const qNarrow = `SELECT grp, COUNT(*) AS cnt FROM narrow_hits GROUP BY grp ORDER BY cnt DESC, grp ASC LIMIT 10`
+	rows2, err := db.QueryContext(ctx, qNarrow)
+	if err != nil {
+		t.Fatalf("QueryContext narrow table: %v", err)
+	}
+	var got2 [][2]any
+	for rows2.Next() {
+		var g string
+		var cnt int64
+		if err := rows2.Scan(&g, &cnt); err != nil {
+			_ = rows2.Close()
+			t.Fatalf("Scan2: %v", err)
+		}
+		got2 = append(got2, [2]any{g, cnt})
+	}
+	_ = rows2.Close()
+	if !reflect.DeepEqual(got2, got) {
+		t.Fatalf("narrow vs wide query mismatch: got=%v want=%v", got2, got)
+	}
+	hits2, misses2 := connector.QueryReadyCacheStats()
+	if hits2+misses2 == 0 {
+		t.Fatalf("expected narrow (<12 cols) table query to use QueryReady cache, got hits=%d misses=%d", hits2, misses2)
+	}
+}

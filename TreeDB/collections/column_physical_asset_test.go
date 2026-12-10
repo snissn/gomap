@@ -1713,7 +1713,7 @@ func resetColumnAssetVerifiedChecksumCacheForTest(t *testing.T) {
 	t.Helper()
 	reset := func() {
 		columnAssetVerifiedChecksumCache.Lock()
-		columnAssetVerifiedChecksumCache.entries = [columnAssetVerifiedChecksumCacheSlots]columnAssetVerifiedChecksumEntry{}
+		clear(columnAssetVerifiedChecksumCache.entries[:])
 		columnAssetVerifiedChecksumCache.entriesByKey = nil
 		columnAssetVerifiedChecksumCache.entryEvictNext = 0
 		columnAssetVerifiedChecksumCache.rowIndexBytes = 0

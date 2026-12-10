@@ -298,7 +298,7 @@ func (c *Collection) QueryColumnMetadataAggregates(
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
 	}
 
-	rc, err := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityVerify)
+	rc, err := newColumnPhysicalAssetReadCacheForView(view, ColumnAssetReadIntegrityCachedVerify)
 	if err != nil {
 		return ColumnMetadataAggResult{}, err
 	}

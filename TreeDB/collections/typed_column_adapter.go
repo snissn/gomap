@@ -10385,13 +10385,37 @@ func typedColumnAdapterParseProjectedPart(
 	adapterOpts typedColumnAdapterOptions,
 	raw []byte,
 ) (*typedColumnAdapterPart, int, int, error) {
+	return typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, false)
+}
+
+func typedColumnAdapterParseProjectedPartWithLocators(
+	adapterOpts typedColumnAdapterOptions,
+	raw []byte,
+	includeRowLocators bool,
+) (*typedColumnAdapterPart, int, int, error) {
 	image, err := typedcolumn.ParseColumnPartImage(raw)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	part, err := typedColumnAdapterPartFromImageWithoutRowLocators(adapterOpts, image)
-	if err != nil {
-		return nil, 0, 0, err
+	var part *typedColumnAdapterPart
+	if includeRowLocators {
+		cp, err := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+			IncludeRowLocators:       true,
+			ValidateRowLocators:      false,
+			IncludeAggregateMetadata: false,
+		})
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		part, err = typedColumnAdapterPartFromDecodedImageWithDiagnostics(adapterOpts, image, cp, nil)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+	} else {
+		part, err = typedColumnAdapterPartFromImageWithoutRowLocators(adapterOpts, image)
+		if err != nil {
+			return nil, 0, 0, err
+		}
 	}
 	return part, part.Part.Descriptor.RowCount, len(part.Part.Descriptor.Granules), nil
 }
@@ -10552,6 +10576,99 @@ func typedColumnAdapterComputeBlockMask(
 		return nil, totalBlocks, totalBlocks, false
 	}
 	return keepBlock, keptBlocks, totalBlocks, true
+}
+
+func populateProjectedDictSlices(
+	col typedColumnAdapterColumn,
+	prev ProjectedColumnSlice,
+) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, ok bool) {
+	need := 0
+	totalBytes := 0
+	if len(col.DictionaryValuesByCode) > 0 {
+		ok = true
+		need = len(col.DictionaryValuesByCode)
+		dict = prev.Dict
+		dictBytes = prev.DictBytes
+		if cap(dict) < need {
+			dict = make([]string, need)
+			dictBytes = make([][]byte, need)
+		} else {
+			dict = dict[:need]
+			dictBytes = dictBytes[:need]
+		}
+		copy(dict, col.DictionaryValuesByCode)
+		for _, s := range dict {
+			totalBytes += len(s)
+		}
+	} else if len(col.Dictionary) > 0 {
+		maxCode := int64(-1)
+		for _, code := range col.Dictionary {
+			if code > maxCode {
+				maxCode = code
+			}
+		}
+		if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
+			ok = true
+			dict = prev.Dict
+			dictBytes = prev.DictBytes
+			need = int(maxCode + 1)
+			if cap(dict) < need {
+				dict = make([]string, need)
+				dictBytes = make([][]byte, need)
+			} else {
+				dict = dict[:need]
+				dictBytes = dictBytes[:need]
+				clear(dict)
+				clear(dictBytes)
+			}
+			for s, code := range col.Dictionary {
+				if code >= 0 && code <= maxCode {
+					dict[code] = s
+					totalBytes += len(s)
+				}
+			}
+		}
+	}
+	if !ok {
+		return nil, nil, nil, nil, false
+	}
+	// Pack all dictionary entries into one worker-reused contiguous byte arena
+	// (zero per-entry []byte heap allocations) and record DictOffsets for
+	// single-pass vectorized/grep-style string search over DictArena.
+	if totalBytes <= math.MaxUint32 {
+		dictArena = prev.DictArena
+		if cap(dictArena) < totalBytes {
+			dictArena = make([]byte, 0, totalBytes)
+		} else {
+			dictArena = dictArena[:0]
+		}
+		dictOffsets = prev.DictOffsets
+		if cap(dictOffsets) < need+1 {
+			dictOffsets = make([]uint32, need+1)
+		} else {
+			dictOffsets = dictOffsets[:need+1]
+		}
+		for code := 0; code < need; code++ {
+			start := len(dictArena)
+			dictOffsets[code] = uint32(start)
+			if s := dict[code]; len(s) > 0 {
+				dictArena = append(dictArena, s...)
+				dictBytes[code] = dictArena[start:len(dictArena)]
+			} else {
+				dictBytes[code] = nil
+			}
+		}
+		dictOffsets[need] = uint32(len(dictArena))
+	} else {
+		for code := 0; code < need; code++ {
+			if s := dict[code]; len(s) > 0 {
+				dictBytes[code] = []byte(s)
+			} else {
+				dictBytes[code] = nil
+			}
+		}
+	}
+	return dict, dictBytes, dictArena, dictOffsets, true
 }
 
 func typedColumnAdapterDecodeProjectedBatch(
@@ -10760,69 +10877,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 
 			case ColumnStoreValueString:
 				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					maxCode := int64(-1)
-					for _, code := range col.Dictionary {
-						if code > maxCode {
-							maxCode = code
-						}
-					}
-					if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
-						dict := prev.Dict
-						dictBytes := prev.DictBytes
-						need := int(maxCode + 1)
-						if cap(dict) < need {
-							dict = make([]string, need)
-							dictBytes = make([][]byte, need)
-						} else {
-							dict = dict[:need]
-							dictBytes = dictBytes[:need]
-							clear(dict)
-							clear(dictBytes)
-						}
-						totalBytes := 0
-						for s, code := range col.Dictionary {
-							if code >= 0 && code <= maxCode {
-								dict[code] = s
-								totalBytes += len(s)
-							}
-						}
-						// Pack all dictionary entries into one worker-reused
-						// contiguous byte arena (zero per-entry []byte heap
-						// allocations) and record DictOffsets for single-pass
-						// vectorized/grep-style string search over DictArena.
-						var dictArena []byte
-						var dictOffsets []uint32
-						if totalBytes <= math.MaxUint32 {
-							dictArena = prev.DictArena
-							if cap(dictArena) < totalBytes {
-								dictArena = make([]byte, 0, totalBytes)
-							} else {
-								dictArena = dictArena[:0]
-							}
-							dictOffsets = prev.DictOffsets
-							if cap(dictOffsets) < need+1 {
-								dictOffsets = make([]uint32, need+1)
-							} else {
-								dictOffsets = dictOffsets[:need+1]
-							}
-							for code := 0; code < need; code++ {
-								start := len(dictArena)
-								dictOffsets[code] = uint32(start)
-								if s := dict[code]; len(s) > 0 {
-									dictArena = append(dictArena, s...)
-									dictBytes[code] = dictArena[start:len(dictArena)]
-								} else {
-									dictBytes[code] = nil
-								}
-							}
-							dictOffsets[need] = uint32(len(dictArena))
-						} else {
-							for code := 0; code < need; code++ {
-								if s := dict[code]; len(s) > 0 {
-									dictBytes[code] = []byte(s)
-								}
-							}
-						}
+					if dict, dictBytes, dictArena, dictOffsets, haveDict := populateProjectedDictSlices(col, prev); haveDict {
 						dst.Dict = dict
 						dst.DictBytes = dictBytes
 						dst.DictArena = dictArena
@@ -11019,66 +11074,8 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 					handled = true
 
 				case ColumnStoreValueString:
-					if field.Dictionary && len(col.Dictionary) > 0 {
-						maxCode := int64(-1)
-						for _, code := range col.Dictionary {
-							if code > maxCode {
-								maxCode = code
-							}
-						}
-						if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
-							dict := prev.Dict
-							dictBytes := prev.DictBytes
-							need := int(maxCode + 1)
-							if cap(dict) < need {
-								dict = make([]string, need)
-								dictBytes = make([][]byte, need)
-							} else {
-								dict = dict[:need]
-								dictBytes = dictBytes[:need]
-								clear(dict)
-								clear(dictBytes)
-							}
-							totalBytes := 0
-							for s, code := range col.Dictionary {
-								if code >= 0 && code <= maxCode {
-									dict[code] = s
-									totalBytes += len(s)
-								}
-							}
-							var dictArena []byte
-							var dictOffsets []uint32
-							if totalBytes <= math.MaxUint32 {
-								dictArena = prev.DictArena
-								if cap(dictArena) < totalBytes {
-									dictArena = make([]byte, 0, totalBytes)
-								} else {
-									dictArena = dictArena[:0]
-								}
-								dictOffsets = prev.DictOffsets
-								if cap(dictOffsets) < need+1 {
-									dictOffsets = make([]uint32, need+1)
-								} else {
-									dictOffsets = dictOffsets[:need+1]
-								}
-								for code := 0; code < need; code++ {
-									start := len(dictArena)
-									dictOffsets[code] = uint32(start)
-									if s := dict[code]; len(s) > 0 {
-										dictArena = append(dictArena, s...)
-										dictBytes[code] = dictArena[start:len(dictArena)]
-									} else {
-										dictBytes[code] = nil
-									}
-								}
-								dictOffsets[need] = uint32(len(dictArena))
-							} else {
-								for code := 0; code < need; code++ {
-									if s := dict[code]; len(s) > 0 {
-										dictBytes[code] = []byte(s)
-									}
-								}
-							}
+					if field.Dictionary {
+						if dict, dictBytes, dictArena, dictOffsets, haveDict := populateProjectedDictSlices(col, prev); haveDict {
 							codes := prev.DictCodes
 							if cap(codes) < rowCount {
 								codes = make([]int64, rowCount)
