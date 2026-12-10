@@ -2799,6 +2799,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	snapshotPerfByTest := make(map[string]map[string]treeDBSnapshotPerfMetrics)
 	batchDeleteRangeReports := make(map[string]map[string]batchDeleteRangeReport)
 	testAllocs := make(map[string]map[string]testAllocMetrics)
+	var lastTestActualOps int
 
 	// dataset_write_* mirrors op-geth's Write1M when -keys=1_000_000 and -valsize=32 (32B keys).
 	datasetKeySize := 32
@@ -4563,6 +4564,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if expectedFullScanCount >= 0 && count != expectedFullScanCount {
 					return 0, fmt.Errorf("full_scan: expected %d items, got %d", expectedFullScanCount, count)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4579,6 +4581,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}); err != nil {
 					return 0, fmt.Errorf("full_scan: foreach: %w", err)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4608,6 +4611,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := iter.Error(); err != nil {
 					return 0, fmt.Errorf("full_scan2: %w", err)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4624,6 +4628,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}); err != nil {
 					return 0, fmt.Errorf("full_scan2: foreach: %w", err)
 				}
+				lastTestActualOps = count
 				return float64(count) / time.Since(start).Seconds(), nil
 			}
 
@@ -4726,6 +4731,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						db.Name(), cfg.RangeQueries, cfg.RangeSpan, totalItems, avgBuild, avgIter)
 				}
 			}
+			lastTestActualOps = totalItems
 			return float64(totalItems) / time.Since(start).Seconds(), nil
 		},
 		"prefix_scan2": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
@@ -4782,6 +4788,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 				totalItems += itemsThisQuery
 			}
+			lastTestActualOps = totalItems
 			return float64(totalItems) / time.Since(start).Seconds(), nil
 		},
 	}
@@ -5244,11 +5251,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 
+			lastTestActualOps = 0
 			var memBefore, memAfter runtime.MemStats
 			runtime.ReadMemStats(&memBefore)
-			testWallStart := time.Now()
 			opsPerSec, runErr := fn(inst.Wrapper, rng)
-			testWallElapsed := time.Since(testWallStart)
 			runtime.ReadMemStats(&memAfter)
 			batchWriteSteadyCPUProfileStart = nil
 			batchWriteSteadyCPUProfileStop = nil
@@ -5367,7 +5373,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			results[testName][inst.Wrapper.Name()] = opsPerSec
 
-			if ops := estimateTestOpCount(testName, cfg, opsPerSec, testWallElapsed, batchDeleteRangeReports, inst.Wrapper.Name()); ops > 0 {
+			if ops := estimateTestOpCount(testName, cfg, opsPerSec, lastTestActualOps, batchDeleteRangeReports, inst.Wrapper.Name()); ops > 0 {
 				perDB := testAllocs[testName]
 				if perDB == nil {
 					perDB = make(map[string]testAllocMetrics)

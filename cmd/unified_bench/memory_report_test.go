@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/snissn/gomap/kvstore"
 )
@@ -196,7 +195,7 @@ func TestMemReport_TestFixturePreMaterializationPredicates(t *testing.T) {
 func TestMemReport_EstimateTestOpCountParallelReads(t *testing.T) {
 	cfg := BenchConfig{Keys: 5000, ReadWorkers: 4}
 	for _, testName := range []string{"random_read_parallel", "random_read_parallel_acquire_snapshot"} {
-		if got := estimateTestOpCount(testName, cfg, 100000, time.Second, nil, "TreeDB"); got != 20000 {
+		if got := estimateTestOpCount(testName, cfg, 100000, 0, nil, "TreeDB"); got != 20000 {
 			t.Fatalf("estimateTestOpCount(%s, workers=4) = %d, want 20000", testName, got)
 		}
 	}
@@ -206,10 +205,10 @@ func TestMemReport_EstimateTestOpCountForkChoiceCap(t *testing.T) {
 	cappedCfg := BenchConfig{Keys: 50_000, BatchSize: 1}
 	uncappedCfg := BenchConfig{Keys: 50_000, BatchSize: 100}
 	for _, testName := range []string{"update_fork_choice", "dataset_update_fork_choice"} {
-		if got := estimateTestOpCount(testName, cappedCfg, 10_000, time.Second, nil, "TreeDB"); got != 20_000 {
+		if got := estimateTestOpCount(testName, cappedCfg, 10_000, 0, nil, "TreeDB"); got != 20_000 {
 			t.Fatalf("estimateTestOpCount(%s, batchsize=1) = %d, want 20000", testName, got)
 		}
-		if got := estimateTestOpCount(testName, uncappedCfg, 10_000, time.Second, nil, "TreeDB"); got != 50_000 {
+		if got := estimateTestOpCount(testName, uncappedCfg, 10_000, 0, nil, "TreeDB"); got != 50_000 {
 			t.Fatalf("estimateTestOpCount(%s, batchsize=100) = %d, want 50000", testName, got)
 		}
 	}
@@ -378,8 +377,48 @@ func TestMemReport_RunBenchmarkPopulatesTelemetryAndCompaction(t *testing.T) {
 		t.Fatalf("unexpected Pebble batch_write TestAllocs: ok=%v alloc=%+v", ok, alloc)
 	}
 	for _, scanTest := range []string{"full_scan", "full_scan2", "prefix_scan", "prefix_scan2"} {
-		if est := estimateTestOpCount(scanTest, cfg, 10000, 100*time.Millisecond, nil, "Pebble"); est != 1000 {
-			t.Fatalf("estimateTestOpCount(%s) = %d, want 1000", scanTest, est)
+		if est := estimateTestOpCount(scanTest, cfg, 10000, 200, nil, "Pebble"); est != 200 {
+			t.Fatalf("estimateTestOpCount(%s, actualOps=200) = %d, want 200", scanTest, est)
+		}
+		if est := estimateTestOpCount(scanTest, cfg, 10000, 0, nil, "Pebble"); est != 0 {
+			t.Fatalf("estimateTestOpCount(%s, actualOps=0) = %d, want 0", scanTest, est)
+		}
+	}
+}
+
+func TestMemReport_ScanAllocsUseExactVisitedItemCount(t *testing.T) {
+	cfg := BenchConfig{
+		Keys:         200,
+		ValueSize:    64,
+		BatchSize:    50,
+		ReadWorkers:  1,
+		RangeQueries: 10,
+		RangeSpan:    15,
+		ValuePattern: "zero",
+		DBsArg:       "leveldb",
+		TestsArg:     "sequential_write,full_scan,full_scan2,prefix_scan,prefix_scan2",
+		SeedUsed:     1,
+	}
+	run, err := runBenchmark(cfg)
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+	for _, scanTest := range []string{"full_scan", "full_scan2"} {
+		alloc, ok := run.TestAllocs[scanTest]["LevelDB"]
+		if !ok {
+			t.Fatalf("missing TestAllocs for %s", scanTest)
+		}
+		if alloc.Ops != 200 {
+			t.Fatalf("%s Ops = %d, want exact visited item count 200", scanTest, alloc.Ops)
+		}
+	}
+	for _, prefixTest := range []string{"prefix_scan", "prefix_scan2"} {
+		alloc, ok := run.TestAllocs[prefixTest]["LevelDB"]
+		if !ok {
+			t.Fatalf("missing TestAllocs for %s", prefixTest)
+		}
+		if alloc.Ops <= 0 || alloc.Ops > cfg.RangeQueries*cfg.RangeSpan {
+			t.Fatalf("%s Ops = %d, want in (0, %d]", prefixTest, alloc.Ops, cfg.RangeQueries*cfg.RangeSpan)
 		}
 	}
 }

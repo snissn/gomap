@@ -113,9 +113,12 @@ func testUsesWriteDatasets(testName string) bool {
 	}
 }
 
-func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, elapsed time.Duration, batchDeleteRange map[string]map[string]batchDeleteRangeReport, dbName string) int {
+func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, actualOps int, batchDeleteRange map[string]map[string]batchDeleteRangeReport, dbName string) int {
 	if math.IsNaN(opsPerSec) || math.IsInf(opsPerSec, 0) || opsPerSec <= 0 {
 		return 0
+	}
+	if actualOps > 0 {
+		return actualOps
 	}
 	switch testName {
 	case "batch_delete_range":
@@ -126,11 +129,7 @@ func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, el
 		}
 		return cfg.Keys
 	case "full_scan", "full_scan2", "prefix_scan", "prefix_scan2":
-		est := int(math.Round(opsPerSec * elapsed.Seconds()))
-		if est < 1 {
-			est = 1
-		}
-		return est
+		return 0
 	case "random_read_parallel", "random_read_parallel_acquire_snapshot":
 		return cfg.Keys * resolveReadWorkers(cfg.ReadWorkers)
 	case "update_fork_choice", "dataset_update_fork_choice":
