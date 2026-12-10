@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	defaultPublicCommandWALGroupDelay      = 200 * time.Microsecond
-	defaultPublicCommandWALGroupPeerDelay  = 1500 * time.Microsecond
-	defaultPublicCommandWALGroupMaxCommits = 64
-	defaultPublicCommandWALGroupMaxBytes   = 32 << 20
+	defaultPublicCommandWALGroupDelay        = 200 * time.Microsecond
+	defaultPublicCommandWALGroupPeerDelay    = 3500 * time.Microsecond
+	defaultPublicCommandWALGroupPeerMaxDelay = 6 * time.Millisecond
+	defaultPublicCommandWALGroupMaxCommits   = 64
+	defaultPublicCommandWALGroupMaxBytes     = 32 << 20
 )
 
 type publicCommandWALGroupCommit struct {
@@ -34,6 +35,7 @@ type publicCommandWALGroupCommit struct {
 	pendingSingleton         uint64    // an idle mutation can form an immediate one-ticket epoch
 	pendingFirstTicket       uint64    // first ticket belonging to the pending epoch
 	pendingDeadline          time.Time // collection starts at first registration, including prior I/O
+	pendingLastJoin          time.Time // timestamp of the most recent durable join in the pending epoch
 	pendingSealed            bool      // caller-owned aggregate already completed its collection window
 	pendingCount             int
 	pendingCommits           int
@@ -43,6 +45,8 @@ type publicCommandWALGroupCommit struct {
 	pendingTriggered         bool
 	retryableErrors          map[uint64]error
 	delay                    time.Duration
+	peerDelay                time.Duration
+	peerMaxDelay             time.Duration
 	maxCommits               int
 	maxBytes                 int
 	testBeforeSync           func(groupSize int)
@@ -567,14 +571,20 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 		return ticket, false, nil
 	}
 	group.initWakeLocked()
+	var now time.Time
 	if group.pendingCount == 0 {
+		now = time.Now()
 		group.pendingFirstTicket = ticket
-		group.pendingDeadline = time.Now().Add(group.delay)
+		group.pendingDeadline = now.Add(group.delay)
 	}
 	group.pendingCount++
 	group.pendingSealed = group.pendingSealed || collectionSealed
 	if durable && !force {
 		group.pendingCommits++
+		if now.IsZero() {
+			now = time.Now()
+		}
+		group.pendingLastJoin = now
 		if barrier.Valid() {
 			group.pendingBarrier = barrier
 		}
@@ -804,6 +814,7 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 		group.pendingFirstTicket = 0
 		group.pendingCount = 0
 		group.pendingDeadline = time.Time{}
+		group.pendingLastJoin = time.Time{}
 		group.pendingSealed = false
 		group.pendingCommits = 0
 		group.pendingBytes = 0
@@ -841,6 +852,33 @@ type publicCommandWALCapturedGroup struct {
 	err                     error
 }
 
+func (group *publicCommandWALGroupCommit) peerWaitLimitsLocked() (peerDelay, peerMaxDelay time.Duration) {
+	peerDelay = group.peerDelay
+	if peerDelay <= 0 {
+		peerDelay = defaultPublicCommandWALGroupPeerDelay
+	}
+	peerMaxDelay = group.peerMaxDelay
+	if peerMaxDelay <= 0 {
+		peerMaxDelay = defaultPublicCommandWALGroupPeerMaxDelay
+	}
+	if peerMaxDelay < peerDelay {
+		peerMaxDelay = peerDelay
+	}
+	return peerDelay, peerMaxDelay
+}
+
+func stopAndDrainTimer(timer *time.Timer) {
+	if timer == nil {
+		return
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
 func (group *publicCommandWALGroupCommit) releaseDurableIntent() {
 	if group.durableIntents.Add(-1) == 0 && group.leaderWaitingPeer.Load() {
 		group.mu.Lock()
@@ -864,6 +902,9 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	immediate := relaxedOnly || group.pendingSealed || (group.pendingCount == 1 && group.pendingSingleton == group.nextTicket && group.durableIntents.Load() == 0)
 	var delay time.Duration
 	var waitingPeer bool
+	var observedCount int
+	var peerDelay time.Duration
+	var capDeadline time.Time
 	if !immediate {
 		delay = time.Until(group.pendingDeadline)
 		if !group.pendingTriggered &&
@@ -875,15 +916,22 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 			group.durableIntents.Load() > 0 {
 			// In COW mode, concurrent durable producers announce themselves on
 			// durableIntents before entering collection/COW serialization.
-			// When peers are actively in flight, wait up to a bounded
+			// When peers are actively in flight, wait up to a bounded sliding
 			// coalescing window (waking immediately once durableIntents drains
-			// to 0) so active producers share one fdatasync instead of
-			// fracturing into tiny groups when serial commit work exceeds the
+			// to 0) so staggered producers share one fdatasync instead of
+			// fracturing into tiny waves when serial commit work exceeds the
 			// 200us idle delay or a prior fdatasync expired pendingDeadline.
-			if delay < defaultPublicCommandWALGroupPeerDelay {
-				delay = defaultPublicCommandWALGroupPeerDelay
+			var peerMaxDelay time.Duration
+			peerDelay, peerMaxDelay = group.peerWaitLimitsLocked()
+			if delay < peerDelay {
+				delay = peerDelay
+			}
+			if delay > peerMaxDelay {
+				delay = peerMaxDelay
 			}
 			waitingPeer = true
+			observedCount = group.pendingCount
+			capDeadline = time.Now().Add(peerMaxDelay)
 		} else if delay <= 0 && group.pendingCount == 1 && !group.pendingTriggered &&
 			tdb.cached != nil && tdb.cached.COWMode() &&
 			group.durableIntents.Load() > 0 &&
@@ -895,16 +943,18 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 			// coalescing window instead of flushing a size-1 group immediately.
 			delay = group.delay
 		}
+		peerDrained := false
 		if waitingPeer {
 			group.leaderWaitingPeer.Store(true)
 			if group.durableIntents.Load() == 0 {
 				group.leaderWaitingPeer.Store(false)
 				waitingPeer = false
+				peerDrained = true
 				delay = 0
 			}
 		}
 		immediate = delay <= 0
-		if immediate && !group.pendingTriggered {
+		if immediate && !peerDrained && !group.pendingTriggered {
 			// Collection can expire before this leader gets to wait. It is
 			// still a timeout cut, without creating a timer or waiting again.
 			group.triggerTimeout.Add(1)
@@ -947,15 +997,58 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	// Generic successors spend only the remaining first-registration budget; prior
 	// physical I/O never starts another full collection delay.
 	if !immediate {
-		select {
-		case <-timer.C:
-			group.triggerTimeout.Add(1)
-		case <-wake:
-			if !timer.Stop() {
+		if waitingPeer {
+		peerWaitLoop:
+			for {
 				select {
+				case <-wake:
+					stopAndDrainTimer(timer)
+					break peerWaitLoop
 				case <-timer.C:
-				default:
+					group.mu.Lock()
+					select {
+					case <-wake:
+						group.leaderWaitingPeer.Store(false)
+						waitingPeer = false
+						group.mu.Unlock()
+						break peerWaitLoop
+					default:
+					}
+					if group.terminalErr == nil &&
+						!group.pendingTriggered &&
+						!group.pendingSealed &&
+						group.pendingCount < group.maxCommits &&
+						group.pendingBytes < group.maxBytes &&
+						group.durableIntents.Load() > 0 &&
+						group.pendingCount > observedCount &&
+						!group.pendingLastJoin.IsZero() {
+						now := time.Now()
+						target := group.pendingLastJoin.Add(peerDelay)
+						if target.After(capDeadline) {
+							target = capDeadline
+						}
+						if nextDelay := target.Sub(now); nextDelay > 0 {
+							observedCount = group.pendingCount
+							timer.Reset(nextDelay)
+							group.mu.Unlock()
+							continue
+						}
+					}
+					if !group.pendingTriggered {
+						group.triggerTimeout.Add(1)
+					}
+					group.leaderWaitingPeer.Store(false)
+					waitingPeer = false
+					group.mu.Unlock()
+					break peerWaitLoop
 				}
+			}
+		} else {
+			select {
+			case <-timer.C:
+				group.triggerTimeout.Add(1)
+			case <-wake:
+				stopAndDrainTimer(timer)
 			}
 		}
 	}
@@ -1025,6 +1118,7 @@ func (group *publicCommandWALGroupCommit) detachPendingLocked() publicCommandWAL
 	group.pendingFirstTicket = 0
 	group.pendingCount = 0
 	group.pendingDeadline = time.Time{}
+	group.pendingLastJoin = time.Time{}
 	group.pendingSealed = false
 	group.pendingCommits = 0
 	group.pendingBytes = 0
