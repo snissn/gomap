@@ -10,7 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sys/cpu"
 
 	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
@@ -257,6 +260,14 @@ type CommandJournal struct {
 	pendingStableRotations      []*CommandJournalStableRotation
 	pendingStableSuccessor      *pendingCommandWALSuccessor
 	stableResourcePins          *rootpublication.IdentityPinRegistry
+	advisoryActiveBytesCached   int64 // guarded by mu; avoids redundant atomic stores
+
+	// Cache-line-isolated advisory active-bytes mirror so concurrent
+	// TryActiveBytes() pressure samplers read lock-free without false-sharing
+	// against mu or hot append fields.
+	_                   cpu.CacheLinePad
+	advisoryActiveBytes atomic.Int64
+	_                   cpu.CacheLinePad
 }
 
 // CommandJournalCleanupSnapshot captures the monotonic append/rotation
@@ -440,6 +451,7 @@ func openCommandJournalWithOwner(
 		stableResourcePins:     rootpublication.NewIdentityPinRegistry(),
 	}
 	writer.journalFileSync = &journal.fileSync
+	journal.syncAdvisoryActiveBytesLocked()
 	return journal, nil
 }
 
@@ -847,6 +859,7 @@ func (j *CommandJournal) rotateActiveSegmentLockedObserved(syncCurrent, observe 
 	j.activeSegmentMaxLSN = 0
 	j.namespaceGeneration++
 	j.cleanupEpoch++
+	j.syncAdvisoryActiveBytesLocked()
 	var closeParentErr error
 	if oldStableParent != nil {
 		closeParentErr = oldStableParent.Close()
@@ -1066,6 +1079,18 @@ func (j *CommandJournal) recordAppendedLSNLocked(lsn uint64) {
 		j.activeSegmentMaxLSN = lsn
 	}
 	j.cleanupEpoch++
+	j.syncAdvisoryActiveBytesLocked()
+}
+
+func (j *CommandJournal) syncAdvisoryActiveBytesLocked() {
+	var n int64
+	if j.writer != nil {
+		n = j.writer.ActiveBytes()
+	}
+	if n != j.advisoryActiveBytesCached {
+		j.advisoryActiveBytesCached = n
+		j.advisoryActiveBytes.Store(n)
+	}
 }
 
 func openStableCommandWALFile(parent *os.File, path string) (*os.File, error) {
@@ -1342,6 +1367,7 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	j.activeSegmentMaxLSN = 0
 	j.namespaceGeneration++
 	j.cleanupEpoch++
+	j.syncAdvisoryActiveBytesLocked()
 	if closedBytes > 0 && j.onSegmentRotated != nil {
 		j.onSegmentRotated(closedBytes)
 	}
@@ -1411,17 +1437,14 @@ func (j *CommandJournal) ActiveBytes() int64 {
 	return bytes
 }
 
-// TryActiveBytes samples logical WAL growth without waiting for the journal
-// lock. The result is advisory and cannot establish a durable frontier.
+// TryActiveBytes samples logical WAL growth lock-free from a cache-line-isolated
+// atomic mirror without touching the journal mutex. The result is advisory and
+// cannot establish a durable frontier.
 func (j *CommandJournal) TryActiveBytes() (int64, bool) {
 	if j == nil {
 		return 0, true
 	}
-	if !j.mu.TryLock() {
-		return 0, false
-	}
-	defer j.mu.Unlock()
-	return j.writer.ActiveBytes(), true
+	return j.advisoryActiveBytes.Load(), true
 }
 
 // CanShareFixedWriter reads tracked writer health for scheduling. Reserve
@@ -2771,6 +2794,7 @@ func (j *CommandJournal) Close() error {
 		}
 		j.writer = nil
 	}
+	j.syncAdvisoryActiveBytesLocked()
 	if j.owner != nil {
 		if !j.sharedOwner {
 			closeErrs = append(closeErrs, j.owner.Close())

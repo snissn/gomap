@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/cpu"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
@@ -1138,5 +1141,78 @@ func TestFixedWALReaderSlicePool_RetainsLargePointWriteSegments(t *testing.T) {
 	s1.releaseReaderSlices()
 	if s1.extents != nil || s1.validatedFrames != nil || s1.extentsPoolPtr != nil || s1.validatedFramesPoolPtr != nil {
 		t.Fatalf("expected releaseReaderSlices to clear slice references and pool handles")
+	}
+}
+
+// TestCommandJournalTryActiveBytes_LockFreeAndCacheLineIsolated verifies that
+// CommandJournal.TryActiveBytes and CommandJournalPool.TryActiveBytes sample
+// active bytes lock-free from a cache-line-isolated atomic mirror (succeeding
+// even while j.mu is held) and stay accurate across append, rotate, and close.
+func TestCommandJournalTryActiveBytes_LockFreeAndCacheLineIsolated(t *testing.T) {
+	var sample CommandJournal
+	cacheLine := unsafe.Sizeof(cpu.CacheLinePad{})
+	muOff := unsafe.Offsetof(sample.mu)
+	advOff := unsafe.Offsetof(sample.advisoryActiveBytes)
+	var dist uintptr
+	if advOff >= muOff {
+		dist = advOff - muOff
+	} else {
+		dist = muOff - advOff
+	}
+	if dist < cacheLine {
+		t.Fatalf("advisoryActiveBytes offset=%d is within one cache line (%dB) of mu offset=%d", advOff, cacheLine, muOff)
+	}
+
+	dir := t.TempDir()
+	pool, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{Lanes: 3})
+	if err != nil {
+		t.Fatalf("OpenCommandJournalPool: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	if got, ok := pool.TryActiveBytes(); !ok || got != 0 {
+		t.Fatalf("initial pool.TryActiveBytes()=(%d, %v), want (0, true)", got, ok)
+	}
+
+	if _, _, err := pool.AppendRawKVPointCommandV2ObservedAndFlush(
+		0, CommandDurabilityRelaxed, 0, RawKVOpSet,
+		[]byte("lockfree-advisory-key-0001"), []byte("lockfree-advisory-value-payload"),
+		1, true, false, false, nil, nil,
+	); err != nil {
+		t.Fatalf("AppendRawKVPointCommandV2ObservedAndFlush: %v", err)
+	}
+
+	wantBytes := pool.ActiveBytes()
+	if wantBytes <= 0 {
+		t.Fatalf("expected positive ActiveBytes after append, got %d", wantBytes)
+	}
+
+	// Lock lane 0's mutex directly; TryActiveBytes must still succeed lock-free.
+	lane0 := pool.Lane(0)
+	lane0.mu.Lock()
+	gotLane, okLane := lane0.TryActiveBytes()
+	gotPool, okPool := pool.TryActiveBytes()
+	lane0.mu.Unlock()
+	if !okLane || gotLane != wantBytes {
+		t.Fatalf("lane0.TryActiveBytes() while locked=(%d, %v), want (%d, true)", gotLane, okLane, wantBytes)
+	}
+	if !okPool || gotPool != wantBytes {
+		t.Fatalf("pool.TryActiveBytes() while locked=(%d, %v), want (%d, true)", gotPool, okPool, wantBytes)
+	}
+
+	// Rotate lane 0 and verify TryActiveBytes resets to 0.
+	if err := lane0.RotateActiveSegment(false); err != nil {
+		t.Fatalf("RotateActiveSegment: %v", err)
+	}
+	if got, ok := lane0.TryActiveBytes(); !ok || got != 0 {
+		t.Fatalf("lane0.TryActiveBytes() after rotate=(%d, %v), want (0, true)", got, ok)
+	}
+
+	// Close pool and verify TryActiveBytes reports 0 on closed lanes.
+	if err := pool.Close(); err != nil {
+		t.Fatalf("pool.Close: %v", err)
+	}
+	if got, ok := lane0.TryActiveBytes(); !ok || got != 0 {
+		t.Fatalf("lane0.TryActiveBytes() after Close=(%d, %v), want (0, true)", got, ok)
 	}
 }
