@@ -1516,3 +1516,139 @@ func TestSQLDDLVectorMetricQuantizationAndExplainIntrospection(t *testing.T) {
 		t.Fatalf("EXPLAIN idx_l2_csv notes=%q", notes)
 	}
 }
+
+func TestSQLHybridAndColumnScalarOwnerColumnarScan(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	cases := []struct {
+		name   string
+		table  string
+		ddl    string
+		engine collections.CollectionEngine
+	}{
+		{
+			name:  "hybrid",
+			table: "hits_hybrid_colpart",
+			ddl: `CREATE TABLE hits_hybrid_colpart (
+				AdvEngineID SMALLINT NOT NULL,
+				ResolutionWidth SMALLINT NOT NULL,
+				UserID BIGINT NOT NULL,
+				URL TEXT NOT NULL,
+				Extra TEXT NOT NULL
+			) ENGINE = hybrid WITH (columns = 'AdvEngineID,ResolutionWidth,UserID')`,
+			engine: collections.EngineHybrid,
+		},
+		{
+			name:  "column",
+			table: "hits_column_colpart",
+			ddl: `CREATE TABLE hits_column_colpart (
+				AdvEngineID SMALLINT NOT NULL,
+				ResolutionWidth SMALLINT NOT NULL,
+				UserID BIGINT NOT NULL
+			) ENGINE = column`,
+			engine: collections.EngineColumn,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.Exec(tc.ddl); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			col, err := mgr.OpenCollection(tc.table)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", tc.table, err)
+			}
+			layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+			if err != nil {
+				t.Fatalf("ResolveTypedStorageLayout: %v", err)
+			}
+			if !layout.Enabled || len(layout.Fields) != 3 {
+				t.Fatalf("unexpected layout: enabled=%v fields=%d", layout.Enabled, len(layout.Fields))
+			}
+			for _, f := range layout.Fields {
+				if f.Owner != collections.TypedStorageOwnerColumnPart {
+					t.Fatalf("field %q owner=%q, want %q", f.Name, f.Owner, collections.TypedStorageOwnerColumnPart)
+				}
+			}
+			if tc.engine == collections.EngineHybrid {
+				if _, err := db.Exec(`INSERT INTO ` + tc.table + ` (AdvEngineID, ResolutionWidth, UserID, URL, Extra) VALUES (1, 1920, 42, 'https://a', 'x'), (0, 1280, 99, 'https://b', 'y')`); err != nil {
+					t.Fatalf("INSERT: %v", err)
+				}
+			} else {
+				if _, err := db.Exec(`INSERT INTO ` + tc.table + ` (AdvEngineID, ResolutionWidth, UserID) VALUES (1, 1920, 42), (0, 1280, 99)`); err != nil {
+					t.Fatalf("INSERT: %v", err)
+				}
+			}
+			var eng, route, idxs, preds, notes string
+			if err := db.QueryRow(`EXPLAIN SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM `+tc.table+` WHERE AdvEngineID <> 0`).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+				t.Fatalf("EXPLAIN: %v", err)
+			}
+			if eng != string(tc.engine) || route != string(query.RouteColumnarScan) {
+				t.Fatalf("EXPLAIN got engine=%q route=%q (notes=%q), want %q / %q", eng, route, notes, tc.engine, query.RouteColumnarScan)
+			}
+			var sumAdv, cnt int64
+			var avgRes float64
+			if err := db.QueryRow(`SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM `+tc.table+` WHERE AdvEngineID <> 0`).Scan(&sumAdv, &cnt, &avgRes); err != nil {
+				t.Fatalf("SELECT: %v", err)
+			}
+			if sumAdv != 1 || cnt != 1 || avgRes != 1920 {
+				t.Fatalf("SELECT got (%d, %d, %v), want (1, 1, 1920)", sumAdv, cnt, avgRes)
+			}
+		})
+	}
+}
+
+func TestSQLHybridAndColumnNullableUint64PreservesRowAssetOwner(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	for _, tc := range []struct {
+		name  string
+		table string
+		ddl   string
+	}{
+		{
+			name:  "column",
+			table: "nullable_u64_col",
+			ddl:   `CREATE TABLE nullable_u64_col (n UBIGINT, v BIGINT NOT NULL) ENGINE = column`,
+		},
+		{
+			name:  "hybrid",
+			table: "nullable_u64_hyb",
+			ddl:   `CREATE TABLE nullable_u64_hyb (n UINT64, v BIGINT NOT NULL) ENGINE = hybrid WITH (columns = 'n,v')`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.Exec(tc.ddl); err != nil {
+				t.Fatalf("CREATE TABLE %s: %v", tc.table, err)
+			}
+			col, err := mgr.OpenCollection(tc.table)
+			if err != nil {
+				t.Fatalf("OpenCollection(%s): %v", tc.table, err)
+			}
+			layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+			if err != nil {
+				t.Fatalf("ResolveTypedStorageLayout: %v", err)
+			}
+			owners := make(map[string]collections.TypedStorageFieldOwner, len(layout.Fields))
+			for _, f := range layout.Fields {
+				owners[f.Name] = f.Owner
+			}
+			if owners["n"] != collections.TypedStorageOwnerRowAsset {
+				t.Fatalf("nullable uint64 field n owner=%q, want %q", owners["n"], collections.TypedStorageOwnerRowAsset)
+			}
+			if owners["v"] != collections.TypedStorageOwnerColumnPart {
+				t.Fatalf("non-null int64 field v owner=%q, want %q", owners["v"], collections.TypedStorageOwnerColumnPart)
+			}
+			if _, err := db.Exec(`INSERT INTO ` + tc.table + ` (n, v) VALUES (NULL, 1), (42, 2)`); err != nil {
+				t.Fatalf("INSERT: %v", err)
+			}
+		})
+	}
+}
