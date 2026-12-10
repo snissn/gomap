@@ -5400,8 +5400,20 @@ Intact stream segments remain readable; no migration is performed.
 The 4096-byte container header starts with `TDBWAL\x03\x00`, a random 16-byte
 segment identity, physical capacity, and a CRC32C. Bytes `[40:48]` store an
 optional 8-byte little-endian `relaxedFrontier` physical offset (`0` for
-pwrite-only segments, or an aligned offset in `[4096, capacity]` atomically
-published after each `MAP_SHARED` relaxed extent write). All other reserved
+pwrite-only segments, or a 32-byte aligned offset in `[4096, capacity]`
+atomically published after each `MAP_SHARED` relaxed extent write). Recovery
+enforces fail-closed integrity checks for all extents strictly below
+`relaxedFrontier` (`pos < relaxedFrontier`) and rejects any extent crossing
+`relaxedFrontier`, while treating a damaged or incomplete extent starting at
+`pos == relaxedFrontier` as an unacknowledged interrupted relaxed write
+(discarding it and marking the reserve tail dirty). Before a resumed writer or
+`TruncateLogicalFile` permits further appends on a dirty relaxed tail, the
+discarded reserve suffix is zeroed and synced in two phases (payload suffix
+first, then the witness at `pos`) and any stale nonzero `relaxedFrontier` is
+reconciled to the recovered physical frontier before starting a new `MAP_SHARED`
+extent. On Darwin and BSD platforms, dirty `MAP_SHARED` pages are flushed with
+page-aligned `msync(MS_SYNC)` before any durable `fsync`/`F_FULLFSYNC` barrier
+or segment rotation. All other reserved
 header bytes (`[36:40]` and `[48:4096]`) and unused capacity are initialized to
 zero. Creation writes every reserved byte,
 fully syncs a private `.wal-initialize-*` file, and atomically publishes the

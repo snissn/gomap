@@ -1272,6 +1272,13 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 		closedToken.Release()
 		return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
 	}
+	if j.writer.fixed != nil {
+		if err := j.writer.fixed.syncMappedIfDirty(); err != nil {
+			activeToken.Release()
+			closedToken.Release()
+			return nil, pendingCommandWALFailure(parent, prepared, nextPath, err)
+		}
+	}
 	closedBytes := j.writer.ActiveBytes()
 	old := j.writer.f
 	if err := j.writer.closeRotatedResource(old); err != nil {

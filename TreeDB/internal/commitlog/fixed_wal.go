@@ -259,6 +259,7 @@ type fixedWAL struct {
 	capacity, physical, logical int64
 	relaxedFrontier             int64
 	dirtyRelaxedTail            bool
+	mmapDirty                   bool
 	mmap                        []byte
 	pending                     []byte
 	pendingLogical              int64
@@ -288,25 +289,50 @@ func (state *fixedWAL) closeMmap() {
 	}
 	unmapFixedWAL(state.mmap)
 	state.mmap = nil
+	state.mmapDirty = false
+}
+
+func (state *fixedWAL) syncMappedIfDirty() error {
+	if state == nil || !state.mmapDirty || len(state.mmap) == 0 {
+		return nil
+	}
+	if err := msyncFixedWAL(state.mmap, state.physical); err != nil {
+		return err
+	}
+	state.mmapDirty = false
+	return nil
 }
 
 // clearDirtyRelaxedTail zeroes an interrupted unacknowledged relaxed tail in
-// [state.physical : state.capacity] backwards from capacity down to physical
-// and syncs the file before a resumed writer may append further extents.
+// [state.physical : state.capacity] in two synced phases so the witness range
+// at state.physical stays non-zero until every byte beyond it is durably zero.
+// Even if interrupted mid-write, reopen continues to classify the tail as a
+// dirty relaxed tail rather than "occupied bytes after gap".
 func (state *fixedWAL) clearDirtyRelaxedTail(file *os.File) error {
 	if state == nil || !state.dirtyRelaxedTail || file == nil {
 		return nil
 	}
-	for end := state.capacity; end > state.physical; {
-		size := min(int64(len(fixedWALZeroBlock)), end-state.physical)
-		off := end - size
+	tailStart := min(state.physical+fixedWALWitnessSize, state.capacity)
+	for off := tailStart; off < state.capacity; {
+		size := min(int64(len(fixedWALZeroBlock)), state.capacity-off)
 		if err := writeFixedAt(file, fixedWALZeroBlock[:size], off); err != nil {
 			return err
 		}
-		end = off
+		off += size
 	}
-	if err := syncWALData(file); err != nil {
-		return err
+	if tailStart < state.capacity {
+		if err := syncWALData(file); err != nil {
+			return err
+		}
+	}
+	witnessLen := tailStart - state.physical
+	if witnessLen > 0 {
+		if err := writeFixedAt(file, fixedWALZeroBlock[:witnessLen], state.physical); err != nil {
+			return err
+		}
+		if err := syncWALData(file); err != nil {
+			return err
+		}
 	}
 	state.dirtyRelaxedTail = false
 	return nil
@@ -1175,7 +1201,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		frameCRC = crc.Checksum(frame)
 	}
 	imageSize := int(end - state.physical)
-	if len(state.mmap) >= int(end) && isRelaxedFixedWALFrame(frame) {
+	if int64(len(state.mmap)) >= end && isRelaxedFixedWALFrame(frame) {
 		if state.relaxedFrontier != state.physical {
 			storeFixedWALRelaxedFrontier(state.mmap, state.physical)
 			state.relaxedFrontier = state.physical
@@ -1205,6 +1231,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
 		storeFixedWALRelaxedFrontier(state.mmap, end)
 		state.relaxedFrontier = end
+		state.mmapDirty = true
 		w.observeWriteSyscalls(0, uint64(imageSize), 0, nil)
 		state.logical += int64(len(frame))
 		state.physical = end
@@ -1241,6 +1268,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		if state.relaxedFrontier != 0 && len(state.mmap) >= fixedWALHeaderSize {
 			storeFixedWALRelaxedFrontier(state.mmap, end)
 			state.relaxedFrontier = end
+			state.mmapDirty = true
 		}
 		state.logical += int64(len(frame))
 		state.physical = end
@@ -1296,6 +1324,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	if state.relaxedFrontier != 0 && len(state.mmap) >= fixedWALHeaderSize {
 		storeFixedWALRelaxedFrontier(state.mmap, end)
 		state.relaxedFrontier = end
+		state.mmapDirty = true
 	}
 	state.logical += int64(len(frame))
 	state.physical = end

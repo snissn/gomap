@@ -14,6 +14,8 @@ func mapFixedWALWritable(*os.File, int64) ([]byte, error) {
 
 func storeFixedWALRelaxedFrontier([]byte, int64) {}
 
+func msyncFixedWAL([]byte, int64) error { return nil }
+
 func mapFixedWALReadOnly(*os.File, int64) ([]byte, error) {
 	return nil, nil
 }

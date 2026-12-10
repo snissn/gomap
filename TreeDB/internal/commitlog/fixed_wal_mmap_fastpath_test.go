@@ -613,56 +613,38 @@ func TestFixedWALAtomicMmapRelaxedReconcilesStaleFrontierBeforeAppend(t *testing
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Reopen writer, append frame 3 via mmap (which must reconcile
-	// relaxedFrontier from frame1End -> frame2End -> frame3End).
+	// Reopen writer: NewWriterWithOptions must reconcile the stale nonzero
+	// relaxedFrontier from frame1End to frame2End immediately before any new
+	// append so an interrupted third header at frame2End recovers cleanly.
 	w, err = NewWriterWithOptions(path, Options{})
 	if err != nil {
 		t.Fatalf("reopen NewWriterWithOptions: %v", err)
 	}
-	if err := w.AppendCommandV2(CommandEnvelope{
-		Version:         CommandFrameVersionV2,
-		Kind:            CommandKindRawKVBatch,
-		Scope:           CommandScopeRawKV,
-		DurabilityClass: CommandDurabilityRelaxed,
-		LSN:             3,
-		PayloadFormat:   PayloadFormatRawKVBatchV2,
-		Payload:         []byte("frame-3"),
-	}); err != nil {
+	if w.fixed.relaxedFrontier != frame2End {
 		_ = w.Close()
-		t.Fatalf("AppendCommandV2(3): %v", err)
+		t.Fatalf("reconciled relaxedFrontier=%d want frame2End=%d before next append", w.fixed.relaxedFrontier, frame2End)
 	}
-	if err := w.Flush(); err != nil {
-		_ = w.Close()
-		t.Fatalf("Flush(3): %v", err)
-	}
-	frame3End := w.fixed.physical
-	if w.fixed.relaxedFrontier != frame3End {
-		_ = w.Close()
-		t.Fatalf("relaxedFrontier=%d want %d", w.fixed.relaxedFrontier, frame3End)
-	}
+	// Simulate an interrupted partial 3rd header at frame2End right after
+	// reconciliation (without completing frame 3): reopen must recover frames 1+2.
 	if err := w.Close(); err != nil {
-		t.Fatalf("Close(2): %v", err)
+		t.Fatalf("Close after reconciliation: %v", err)
 	}
-
-	// Also verify the exact mid-append case: rewind relaxedFrontier to
-	// frame1End, reopen, reconcile on frame 3 start, then simulate a torn
-	// partial header at frame3End (without advancing frontier).
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatalf("OpenFile: %v", err)
 	}
-	if _, err := f.WriteAt([]byte("PARTIAL-HDR"), frame3End); err != nil {
+	if _, err := f.WriteAt([]byte("PARTIAL-HDR"), frame2End); err != nil {
 		_ = f.Close()
-		t.Fatalf("WriteAt partial header: %v", err)
+		t.Fatalf("WriteAt partial header at frame2End: %v", err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("Close torn file: %v", err)
 	}
 	frames, err := ScanCommandFramesV2(path, Options{})
 	if err != nil {
-		t.Fatalf("ScanCommandFramesV2 after reconciled frontier + torn tail: %v", err)
+		t.Fatalf("ScanCommandFramesV2 after reconciled frontier + torn 3rd header: %v", err)
 	}
-	if len(frames) != 3 || frames[0].LSN != 1 || frames[1].LSN != 2 || frames[2].LSN != 3 {
+	if len(frames) != 2 || frames[0].LSN != 1 || frames[1].LSN != 2 {
 		t.Fatalf("unexpected frames: %+v", frames)
 	}
 }

@@ -63,6 +63,11 @@ func (j *CommandJournal) CaptureSyncInto(target *CapturedSync, rotated []*rootpu
 	if err := j.flushDirectCommandWALLocked(false, durabilitycut.Enabled()); err != nil {
 		return nil, err
 	}
+	if j.writer.fixed != nil {
+		if err := j.writer.fixed.syncMappedIfDirty(); err != nil {
+			return nil, err
+		}
+	}
 	if j.writer.dirSyncPending {
 		if err := syncNewLogFileDirectory(j.writer, j.writer.f, j.path); err != nil {
 			return nil, err
