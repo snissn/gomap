@@ -196,7 +196,48 @@ func (s *commandWALSeenLSNSet) mergeRangesLinear(other []commandWALSeenLSNRange,
 			}
 		}
 	}
-	merged := make([]commandWALSeenLSNRange, 0, len(s.ranges)+len(other))
+	// Fast path: when every surviving incoming range starts strictly after the
+	// current tail of s.ranges (e.g. successive segments from the same lane),
+	// append in place in O(|other|) without rebuilding the accumulated slice.
+	j := 0
+	var firstOther commandWALSeenLSNRange
+	hasOther := false
+	for j < len(other) {
+		lo, hi, keep := clampLSNRange(other[j], floor, maxLSN)
+		if keep {
+			firstOther = commandWALSeenLSNRange{first: lo, last: hi}
+			hasOther = true
+			break
+		}
+		j++
+	}
+	if !hasOther {
+		return 0, true
+	}
+	if len(s.ranges) > 0 && firstOther.first > s.ranges[len(s.ranges)-1].last {
+		var addedCount uint64
+		appendTail := func(r commandWALSeenLSNRange) {
+			last := &s.ranges[len(s.ranges)-1]
+			if last.last < math.MaxUint64 && last.last+1 == r.first {
+				last.last = r.last
+			} else {
+				s.ranges = append(s.ranges, r)
+			}
+			addedCount += r.last - r.first + 1
+		}
+		appendTail(firstOther)
+		for k := j + 1; k < len(other); k++ {
+			lo, hi, keep := clampLSNRange(other[k], floor, maxLSN)
+			if !keep {
+				continue
+			}
+			appendTail(commandWALSeenLSNRange{first: lo, last: hi})
+		}
+		s.count += addedCount
+		return 0, true
+	}
+
+	merged := make([]commandWALSeenLSNRange, 0, len(s.ranges)+len(other)-j)
 	var addedCount uint64
 	appendNext := func(r commandWALSeenLSNRange) (uint64, bool) {
 		if len(merged) == 0 {
@@ -215,25 +256,25 @@ func (s *commandWALSeenLSNSet) mergeRangesLinear(other []commandWALSeenLSNRange,
 		return 0, true
 	}
 
-	i, j := 0, 0
+	i := 0
 	for i < len(s.ranges) || j < len(other) {
 		var nextOther commandWALSeenLSNRange
-		hasOther := false
+		hasNextOther := false
 		for j < len(other) {
 			lo, hi, keep := clampLSNRange(other[j], floor, maxLSN)
 			if keep {
 				nextOther = commandWALSeenLSNRange{first: lo, last: hi}
-				hasOther = true
+				hasNextOther = true
 				break
 			}
 			j++
 		}
-		if i < len(s.ranges) && (!hasOther || s.ranges[i].first <= nextOther.first) {
+		if i < len(s.ranges) && (!hasNextOther || s.ranges[i].first <= nextOther.first) {
 			if dup, ok := appendNext(s.ranges[i]); !ok {
 				return dup, false
 			}
 			i++
-		} else if hasOther {
+		} else if hasNextOther {
 			if dup, ok := appendNext(nextOther); !ok {
 				return dup, false
 			}

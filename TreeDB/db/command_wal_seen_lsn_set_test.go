@@ -155,6 +155,34 @@ func TestCommandWALSeenLSNSet_InterleavedLaneMergeIsLinear(t *testing.T) {
 	}
 }
 
+func TestCommandWALSeenLSNSet_RepeatedSuffixMergesAreLinear(t *testing.T) {
+	// Simulate 512 successive segments from the same lane, each with 64
+	// non-contiguous 2-LSN runs, merged repeatedly into one growing accumulator.
+	const segments = 512
+	const runsPerSeg = 64
+	var acc commandWALSeenLSNSet
+	nextBase := uint64(1)
+	for seg := 0; seg < segments; seg++ {
+		var segSet commandWALSeenLSNSet
+		for r := 0; r < runsPerSeg; r++ {
+			if dup, ok := segSet.addRange(nextBase, nextBase+1); !ok || dup != 0 {
+				t.Fatalf("seg %d run %d addRange = (%d, %v)", seg, r, dup, ok)
+			}
+			nextBase += 4 // leave gaps so runs remain separate
+		}
+		if dup, ok := acc.mergeFiltered(&segSet, 0, 0); !ok || dup != 0 {
+			t.Fatalf("seg %d mergeFiltered = (%d, %v)", seg, dup, ok)
+		}
+	}
+	wantCount := uint64(segments * runsPerSeg * 2)
+	if got := acc.len(); got != wantCount {
+		t.Fatalf("acc.len() = %d, want %d", got, wantCount)
+	}
+	if len(acc.ranges) != segments*runsPerSeg {
+		t.Fatalf("len(acc.ranges) = %d, want %d", len(acc.ranges), segments*runsPerSeg)
+	}
+}
+
 func TestScanCommandWALSegmentReader_ContiguousFixedWALAvoidsSeenMapAlloc(t *testing.T) {
 	dir := t.TempDir()
 	database, err := Open(Options{
