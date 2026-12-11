@@ -93,7 +93,7 @@ func TestSnapshotIteratorAdvanceMVCCKeyBounded(t *testing.T) {
 				}
 				want := mvccAdvanceKey(t, "b", 1)
 				raw.records = append(raw.records, mvccAdvanceRecord{key: want})
-				owner := &Snapshot{}
+				owner := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{}}
 				bound := &snapshotBoundIterator{cow: true, owner: owner, inner: raw}
 				// Every inner step remains inside the same single active read.
 				raw.beforeNext = func() {
@@ -152,7 +152,7 @@ func TestSnapshotIteratorAdvanceMVCCKeyPreciseErrorsAndClosed(t *testing.T) {
 	}
 	for _, ownerClosed := range []bool{false, true} {
 		raw := &mvccAdvanceIterator{records: []mvccAdvanceRecord{{key: valid}}}
-		bound := &snapshotBoundIterator{cow: true, owner: &Snapshot{}, inner: raw}
+		bound := &snapshotBoundIterator{cow: true, owner: &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{}}, inner: raw}
 		if ownerClosed {
 			bound.owner.readState.Store(snapshotReadClosedBit)
 		} else {
@@ -171,7 +171,7 @@ func TestSnapshotIteratorAdvanceMVCCKeyDoesNotAllocate(t *testing.T) {
 		{key: mvccAdvanceKey(t, "a\x00escaped", 8)},
 		{key: mvccAdvanceKey(t, "b", 1)},
 	}}
-	bound := &snapshotBoundIterator{cow: true, owner: &Snapshot{}, inner: raw}
+	bound := &snapshotBoundIterator{cow: true, owner: &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{}}, inner: raw}
 	upper := mvccAdvanceUpper(t, "a\x00escaped")
 	if allocations := testing.AllocsPerRun(100, func() {
 		raw.index = 0

@@ -163,10 +163,12 @@ func TestRootDomainProbeStats_SnapshotHasManyAndHasPrefixes(t *testing.T) {
 			mutableShardMask: 0,
 		}
 		snap := &Snapshot{
-			db:      db,
-			backend: backend.AcquireSnapshot(),
-			rootPointShards: []rootDomainSnapshot{
-				{immutables: []memtable.Table{mustProbeStatsTable(t, rootDomainTestOp{key: "k", value: "v"})}},
+			cachingSnapshotBody: &cachingSnapshotBody{
+				db:      db,
+				backend: backend.AcquireSnapshot(),
+				rootPointShards: []rootDomainSnapshot{
+					{immutables: []memtable.Table{mustProbeStatsTable(t, rootDomainTestOp{key: "k", value: "v"})}},
+				},
 			},
 		}
 		defer func() {
@@ -219,8 +221,10 @@ func TestRootDomainProbeStats_SnapshotHasManyAndHasPrefixes(t *testing.T) {
 			mutableShardMask: 0,
 		}
 		snap := &Snapshot{
-			db:      db,
-			backend: backend.AcquireSnapshot(),
+			cachingSnapshotBody: &cachingSnapshotBody{
+				db:      db,
+				backend: backend.AcquireSnapshot(),
+			},
 		}
 		defer func() {
 			if err := snap.Close(); err != nil {
@@ -266,13 +270,15 @@ func TestRootDomainProbeStats_SnapshotHasManyAndHasPrefixes(t *testing.T) {
 			mutableShardMask: 0,
 		}
 		snap := &Snapshot{
-			db:      db,
-			backend: backend.AcquireSnapshot(),
-			rootIterator: rootDomainSnapshot{
-				immutables: []memtable.Table{mustProbeStatsTable(t,
-					rootDomainTestOp{key: "aa0", value: "v0"},
-					rootDomainTestOp{key: "ab0", value: "v1"},
-				)},
+			cachingSnapshotBody: &cachingSnapshotBody{
+				db:      db,
+				backend: backend.AcquireSnapshot(),
+				rootIterator: rootDomainSnapshot{
+					immutables: []memtable.Table{mustProbeStatsTable(t,
+						rootDomainTestOp{key: "aa0", value: "v0"},
+						rootDomainTestOp{key: "ab0", value: "v1"},
+					)},
+				},
 			},
 		}
 		defer func() {

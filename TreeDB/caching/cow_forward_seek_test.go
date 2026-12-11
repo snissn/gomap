@@ -242,7 +242,7 @@ func TestCOWForwardSeekAdvanceFallbackKeepsOriginalCounts(t *testing.T) {
 		}
 		want := mvccAdvanceKey(t, "b", 1)
 		raw.records = append(raw.records, mvccAdvanceRecord{key: want})
-		bound := &snapshotBoundIterator{cow: cow, owner: &Snapshot{}, inner: raw}
+		bound := &snapshotBoundIterator{cow: cow, owner: &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{}}, inner: raw}
 		v, s, m, e := bound.AdvanceMVCCKey(mvccAdvanceUpper(t, "a"), 8)
 		wantForward := 0
 		if cow {

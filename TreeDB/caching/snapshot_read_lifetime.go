@@ -24,6 +24,12 @@ func (s *Snapshot) beginReadStripe(stripe uint32) error {
 		}
 		return backenddb.ErrClosed
 	}
+	if s.cachingSnapshotBody == nil {
+		if s.readState.Add(^uint64(0)) == snapshotReadClosedBit && !s.finalized.Load() {
+			_ = s.finalizeCloseIfUnreferenced()
+		}
+		return backenddb.ErrClosed
+	}
 	if s.cowCache != nil && !s.cowCache.beginReadStripe(stripe) {
 		if s.readState.Add(^uint64(0)) == snapshotReadClosedBit && !s.finalized.Load() {
 			_ = s.finalizeCloseIfUnreferenced()

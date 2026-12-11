@@ -167,8 +167,10 @@ func newSnapshotGetAppendBackendFixture(t *testing.T, seedKey, seedValue []byte)
 		t.Fatal("AcquireSnapshot=nil")
 	}
 	snap := &Snapshot{
-		db:      cached,
-		backend: backendSnap,
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db:      cached,
+			backend: backendSnap,
+		},
 	}
 	cleanup := func() {
 		_ = snap.Close()
@@ -623,12 +625,14 @@ func TestSnapshotClose_Idempotent(t *testing.T) {
 
 func TestSnapshotGetAppend_PublishedLookupWithoutAppendSupport(t *testing.T) {
 	snap := &Snapshot{
-		rootPointShards: []rootDomainSnapshot{
-			{
-				published: newRootDomainTestTable(t,
-					rootDomainTestOp{key: "k1", value: "published-v1"},
-					rootDomainTestOp{key: "k2", tombstone: true},
-				),
+		cachingSnapshotBody: &cachingSnapshotBody{
+			rootPointShards: []rootDomainSnapshot{
+				{
+					published: newRootDomainTestTable(t,
+						rootDomainTestOp{key: "k1", value: "published-v1"},
+						rootDomainTestOp{key: "k2", tombstone: true},
+					),
+				},
 			},
 		},
 	}
@@ -650,8 +654,10 @@ func TestSnapshotGetAppend_PublishedLookupWithoutAppendSupport(t *testing.T) {
 func TestSnapshotGetAppend_PublishedAppendHitReturnsWithoutFallback(t *testing.T) {
 	published := &publishedAppendHit{value: []byte("published-v")}
 	snap := &Snapshot{
-		rootPointShards: []rootDomainSnapshot{
-			{published: published},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			rootPointShards: []rootDomainSnapshot{
+				{published: published},
+			},
 		},
 	}
 
@@ -754,8 +760,10 @@ func TestShouldShortCircuitPublishedAppendMiss_BackendLookupOnly(t *testing.T) {
 func TestSnapshotGetAppend_BackendPublishedMissSkipsEntryProbe(t *testing.T) {
 	lookup := &publishedBackendLookupMissCounter{}
 	snap := &Snapshot{
-		rootPointShards: []rootDomainSnapshot{
-			{published: lookup},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			rootPointShards: []rootDomainSnapshot{
+				{published: lookup},
+			},
 		},
 	}
 
@@ -776,7 +784,7 @@ func TestSnapshotGet_PublishedAppendOwnsResultWithoutEntryProbe(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			want := bytes.Repeat([]byte("v"), size)
 			published := &publishedAppendHit{value: want}
-			snap := &Snapshot{rootPointShards: []rootDomainSnapshot{{published: published}}}
+			snap := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{rootPointShards: []rootDomainSnapshot{{published: published}}}}
 			first, err := snap.Get([]byte("k"))
 			if err != nil || first == nil || !bytes.Equal(first, want) {
 				t.Fatalf("Get = %q, %v; want owned value", first, err)
@@ -803,7 +811,7 @@ func TestSnapshotGet_PublishedAppendOwnsResultWithoutEntryProbe(t *testing.T) {
 
 func TestSnapshotGet_BackendPublishedMissSkipsEntryProbe(t *testing.T) {
 	lookup := &publishedBackendLookupMissCounter{}
-	snap := &Snapshot{rootPointShards: []rootDomainSnapshot{{published: lookup}}}
+	snap := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{rootPointShards: []rootDomainSnapshot{{published: lookup}}}}
 	got, err := snap.Get([]byte("missing"))
 	if got != nil || !errors.Is(err, tree.ErrKeyNotFound) {
 		t.Fatalf("Get(missing) = %q, %v; want nil, ErrKeyNotFound", got, err)
@@ -837,11 +845,13 @@ func TestSnapshotGetAppend_NilReceiverMissReturnsNotFound(t *testing.T) {
 func TestSnapshotGet_PublishedEmptyInlineValueReturnsNonNilEmpty(t *testing.T) {
 	published := newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: ""})
 	snap := &Snapshot{
-		rootPointShards: []rootDomainSnapshot{
-			{publishedRootID: 1, published: published},
-		},
-		publishedRoots: &publishedRootSet{
-			pointShards: []publishedRootRef{{lookup: published, rootID: 1}},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			rootPointShards: []rootDomainSnapshot{
+				{publishedRootID: 1, published: published},
+			},
+			publishedRoots: &publishedRootSet{
+				pointShards: []publishedRootRef{{lookup: published, rootID: 1}},
+			},
 		},
 	}
 
@@ -895,13 +905,15 @@ func TestSnapshotGetAppend_RootBoundPublishedMissDoesNotFallbackToDefaultRoot(t 
 	}
 	publishedLookup := backendSnapshotLookup{db: cached, snapshot: backendSnap, rootID: rootMiss}
 	snap := &Snapshot{
-		db:      cached,
-		backend: backendSnap,
-		rootPointShards: []rootDomainSnapshot{
-			{publishedRootID: rootMiss, published: publishedLookup},
-		},
-		publishedRoots: &publishedRootSet{
-			pointShards: []publishedRootRef{{lookup: publishedLookup, rootID: rootMiss}},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db:      cached,
+			backend: backendSnap,
+			rootPointShards: []rootDomainSnapshot{
+				{publishedRootID: rootMiss, published: publishedLookup},
+			},
+			publishedRoots: &publishedRootSet{
+				pointShards: []publishedRootRef{{lookup: publishedLookup, rootID: rootMiss}},
+			},
 		},
 	}
 	defer func() { _ = snap.Close() }()

@@ -44,7 +44,7 @@ func TestCachedSnapshotClosedSurfaceRejectsReadsAndInvalidatesAllIterators(t *te
 	if err := snap.Close(); err != nil {
 		t.Fatalf("Snapshot.Close: %v", err)
 	}
-	if snap.db == nil {
+	if snap.cachingSnapshotBody == nil || snap.db == nil {
 		t.Fatal("cached snapshot released pinned state while iterators remained open")
 	}
 	for i, it := range iters {
@@ -111,11 +111,11 @@ func TestCachedSnapshotClosedSurfaceRejectsReadsAndInvalidatesAllIterators(t *te
 		if err := it.Close(); err != nil {
 			t.Fatalf("iterator %d Close: %v", i, err)
 		}
-		if i+1 < len(iters) && snap.db == nil {
+		if i+1 < len(iters) && (snap.cachingSnapshotBody == nil || snap.db == nil) {
 			t.Fatalf("cached snapshot released state with %d iterators still open", len(iters)-i-1)
 		}
 	}
-	if snap.db != nil {
+	if snap.cachingSnapshotBody != nil && snap.db != nil {
 		t.Fatal("cached snapshot retained state after final iterator close")
 	}
 }
@@ -138,7 +138,7 @@ func TestCachedSnapshotReadCallbackCanCloseOwner(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("GetManyView: %v", err)
 	}
-	if snap.db != nil {
+	if snap.cachingSnapshotBody != nil && snap.db != nil {
 		t.Fatal("cached snapshot retained pinned state after callback read completed")
 	}
 	if _, err := snap.Get([]byte("key")); !errors.Is(err, backenddb.ErrClosed) {

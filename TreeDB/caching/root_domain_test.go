@@ -346,7 +346,7 @@ func TestRootDomainSnapshotFromCachedSnapshot_UsesBackendFallbackLookup(t *testi
 	}
 	defer backendSnap.Close()
 
-	snap := &Snapshot{backend: backendSnap}
+	snap := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{backend: backendSnap}}
 	rootSnap := rootDomainSnapshotFromCachedSnapshot(snap, []byte("k"))
 	if rootSnap.published == nil {
 		t.Fatal("expected backend fallback lookup")
@@ -495,13 +495,15 @@ func TestRootDomainSnapshotFromCachedSnapshot_QueueTombstoneBeatsPublishedState(
 		queueShardIDs: []uint16{0},
 	}
 	snap := &Snapshot{
-		db: &DB{
-			mutableShards:    make([]memShard, 1),
-			mutableShardMask: 0,
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: &DB{
+				mutableShards:    make([]memShard, 1),
+				mutableShardMask: 0,
+			},
+			view:            view,
+			backend:         backendSnap,
+			rootPointShards: []rootDomainSnapshot{{immutables: []memtable.Table{view.queue[0]}}},
 		},
-		view:            view,
-		backend:         backendSnap,
-		rootPointShards: []rootDomainSnapshot{{immutables: []memtable.Table{view.queue[0]}}},
 	}
 	rootSnap := rootDomainSnapshotFromCachedSnapshot(snap, []byte("k"))
 	if rootSnap.mutable != nil {

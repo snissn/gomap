@@ -865,7 +865,7 @@ func (c *cowCache) totalCaptureCalls() uint64 {
 	return total
 }
 
-func (db *DB) acquireCOWSnapshotInto(dst *Snapshot, deferRawDomains bool) (*Snapshot, error) {
+func (db *DB) acquireCOWSnapshotInto(dst *boundedCachingSnapshot, deferRawDomains bool) (*Snapshot, error) {
 	var stripe uint32
 	if dst != nil {
 		p := uint64(uintptr(unsafe.Pointer(dst)))
@@ -898,10 +898,10 @@ func (db *DB) snapshotFromCOWCutWithOptions(cut *cowReadCut, deferRawDomains boo
 	return db.snapshotFromCOWCutInto(cut, nil, deferRawDomains)
 }
 
-func (db *DB) snapshotFromCOWCutInto(cut *cowReadCut, dst *Snapshot, deferRawDomains bool) (*Snapshot, error) {
+func (db *DB) snapshotFromCOWCutInto(cut *cowReadCut, dst *boundedCachingSnapshot, deferRawDomains bool) (*Snapshot, error) {
 	// Admission and allocation are outside cutMu. The temporary cut reference
 	// prevents a concurrent publication from retiring the chosen anchor.
-	extra := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(Snapshot{})))
+	extra := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(boundedCachingSnapshot{})))
 	lazyDomains := cut.domains == nil
 	if lazyDomains {
 		domBytes, ok := cowCutDomainsCharge(len(cut.shards), len(cut.frozen))
@@ -916,9 +916,10 @@ func (db *DB) snapshotFromCOWCutInto(cut *cowReadCut, dst *Snapshot, deferRawDom
 	}
 	var snap *Snapshot
 	if dst != nil {
-		*dst = Snapshot{}
-		dst.generation.Store(1)
-		snap = dst
+		*dst = boundedCachingSnapshot{}
+		dst.snap.cachingSnapshotBody = &dst.body
+		dst.snap.generation.Store(1)
+		snap = &dst.snap
 	} else {
 		snap = newActiveCOWSnapshot()
 	}
