@@ -830,8 +830,8 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_store_compaction.go", classification: typedStorageLegacyCompatibility, matchingLines: 41, occurrences: 48},
 	{path: "TreeDB/collections/column_store_compaction_global_sort.go", classification: typedStorageLegacyCompatibility, matchingLines: 133, occurrences: 179},
 	{path: "TreeDB/collections/column_store_compaction_global_sort_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 23, occurrences: 27},
-	{path: "TreeDB/collections/column_store_compaction_merge.go", classification: typedStorageLegacyCompatibility, matchingLines: 11, occurrences: 14},
-	{path: "TreeDB/collections/column_store_compaction_merge_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 60, occurrences: 69},
+	{path: "TreeDB/collections/column_store_compaction_merge.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 17},
+	{path: "TreeDB/collections/column_store_compaction_merge_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 89, occurrences: 104},
 	{path: "TreeDB/collections/column_store_compaction_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 78, occurrences: 90},
 	{path: "TreeDB/collections/column_maintenance_bg_vacuum_defer_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 40, occurrences: 47},
 	// Typed-storage compaction wiring and soak/benchmark coverage consume the

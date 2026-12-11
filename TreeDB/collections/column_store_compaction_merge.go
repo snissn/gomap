@@ -1,15 +1,18 @@
 package collections
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -42,6 +45,17 @@ const maxInsertOnlyMergeParallelWavePreparedBytes = 4 << 30
 // maxInsertOnlyMergeWaveLocatorBytes bounds the in-memory non-range primary row
 // locator documents retained across a single commit wave.
 const maxInsertOnlyMergeWaveLocatorBytes = 512 << 20
+
+// insertOnlyMergeWaveLocatorBytesOverride allows tests to override the per-wave
+// non-range locator byte budget without allocating 512 MiB of fixture rows.
+var insertOnlyMergeWaveLocatorBytesOverride atomic.Int64
+
+func insertOnlyMergeWaveLocatorBudgetBytes() int64 {
+	if override := insertOnlyMergeWaveLocatorBytesOverride.Load(); override > 0 {
+		return override
+	}
+	return maxInsertOnlyMergeWaveLocatorBytes
+}
 
 // defaultInsertOnlyMergeWindowMemoryBudgetBytes is the fallback working-set
 // memory budget when neither host RAM nor GOMEMLIMIT is available.
@@ -590,6 +604,35 @@ func estimateInsertOnlyWindowBuildMemoryBytes(rows, numCols int, inputAssetBytes
 		return minInsertOnlyMergeWindowEstimateBytes
 	}
 	return est
+}
+
+func detectHostMemoryBytes() int64 {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if !bytes.HasPrefix(line, []byte("MemTotal:")) {
+			continue
+		}
+		fields := bytes.Fields(line[len("MemTotal:"):])
+		if len(fields) == 0 {
+			return 0
+		}
+		kb, err := strconv.ParseInt(string(fields[0]), 10, 64)
+		if err != nil || kb <= 0 {
+			return 0
+		}
+		if kb > math.MaxInt64/1024 {
+			return math.MaxInt64
+		}
+		return kb * 1024
+	}
+	return 0
 }
 
 func resolveInsertOnlyMergeWindowMemoryBudgetBytes(explicitBudget int64) int64 {
@@ -1297,6 +1340,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			numCols := len(state.cfg.Columns)
 
 			// Non-circular iterative wave candidate pre-selection.
+			locatorBudget := insertOnlyMergeWaveLocatorBudgetBytes()
 			waveCandidates := make([]waveCandidate, 0, min(maxWindowsPerCommit, len(windows)-startIdx))
 			waveEndIdx := startIdx
 			var maxWindowEstBytes int64
@@ -1320,7 +1364,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					if estWaveDiskBytes >= waveDiskBudget {
 						break
 					}
-					if !omitPK && !allowRange && estWaveLocatorBytes >= maxInsertOnlyMergeWaveLocatorBytes {
+					if !omitPK && !allowRange && estWaveLocatorBytes >= locatorBudget {
 						break
 					}
 				}
@@ -1343,6 +1387,13 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				closeState()
 				startIdx = waveEndIdx
 				break
+			}
+
+			waveCandidateGenSet := make(map[uint64]struct{}, len(waveCandidates)*2)
+			for _, cand := range waveCandidates {
+				for _, g := range cand.gens {
+					waveCandidateGenSet[g] = struct{}{}
+				}
 			}
 
 			windowWorkers := resolveInsertOnlyMergeWindowWorkers(opts.MaxWindowWorkers, len(waveCandidates), maxWindowEstBytes, memBudget)
@@ -1432,7 +1483,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				if nextSlot >= len(waveCandidates) {
 					return 0, false
 				}
-				if nextSlot > 0 && !omitPK && nonRangeLocatorBytes >= maxInsertOnlyMergeWaveLocatorBytes {
+				if nextSlot > 0 && !omitPK && nonRangeLocatorBytes >= locatorBudget {
 					return 0, false
 				}
 				slot := nextSlot
@@ -1447,6 +1498,12 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				nonRangeLocatorBytes = saturatingAddNonNegativeInt64(nonRangeLocatorBytes, n)
 				dispatchMu.Unlock()
 			}
+			type checkedLocatorRangeBounds struct {
+				firstKey []byte
+				lastKey  []byte
+			}
+			var locatorCheckMu sync.Mutex
+			var checkedRanges []checkedLocatorRangeBounds
 
 			buildSlot := func(slot int) {
 				if err := waveCtx.Err(); err != nil {
@@ -1518,10 +1575,40 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 							Rows:                  len(windowRows),
 						}
 						if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRangeFromDeclaredRows(winPlan, windowRows); ok {
-							res.rangeCandidate = true
-							res.rangeValue = r
-							res.firstKey = bytes.Clone(firstKey)
-							res.lastKey = bytes.Clone(lastKey)
+							locatorCheckMu.Lock()
+							canEmit, checkErr := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, waveCandidateGenSet)
+							overlapped := false
+							if checkErr == nil && canEmit {
+								for i := range checkedRanges {
+									if bytes.Compare(firstKey, checkedRanges[i].lastKey) <= 0 && bytes.Compare(lastKey, checkedRanges[i].firstKey) >= 0 {
+										overlapped = true
+										break
+									}
+								}
+								if !overlapped {
+									checkedRanges = append(checkedRanges, checkedLocatorRangeBounds{
+										firstKey: bytes.Clone(firstKey),
+										lastKey:  bytes.Clone(lastKey),
+									})
+								}
+							}
+							locatorCheckMu.Unlock()
+							if checkErr != nil {
+								recordErr(checkErr)
+								return
+							}
+							if canEmit {
+								res.rangeCandidate = true
+								res.rangeValue = r
+								res.firstKey = bytes.Clone(firstKey)
+								res.lastKey = bytes.Clone(lastKey)
+								if overlapped {
+									// Conservatively charge fallback point-locator bytes before
+									// dispatching further slots; final overlap winner is still
+									// resolved deterministically in ascending slot order below.
+									noteNonRangeLocatorBytes(saturatingMulNonNegativeInt64(int64(len(windowRows)), 64))
+								}
+							}
 						}
 					}
 					if !res.rangeCandidate {
@@ -1610,6 +1697,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				break
 			}
 
+			waveGenSetMatchesCandidates := dispatched == len(waveCandidates) && nonSkippedCount == len(waveCandidates)
 			waveItems = make([]wavePreparedItem, 0, nonSkippedCount)
 			if !omitPK {
 				waveLocators = make([]columnPrimaryRowLocatorWaveWindow, 0, nonSkippedCount)
@@ -1622,10 +1710,14 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				locWin := res.locator
 				if !omitPK && res.rangeCandidate {
 					if !columnPrimaryRowLocatorRangeOverlapsAny(res.firstKey, res.lastKey, waveLocators) {
-						canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, res.firstKey, res.lastKey, waveGenSet)
-						if err != nil {
-							closeState()
-							return stats, cleanupWave(err)
+						canEmit := true
+						if !waveGenSetMatchesCandidates {
+							var err error
+							canEmit, err = columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, res.firstKey, res.lastKey, waveGenSet)
+							if err != nil {
+								closeState()
+								return stats, cleanupWave(err)
+							}
 						}
 						if canEmit {
 							locWin.hasRange = true

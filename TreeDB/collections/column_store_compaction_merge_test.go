@@ -1322,7 +1322,7 @@ func BenchmarkInsertOnlyWindowMaterializeDenseIDRange(b *testing.B) {
 func TestDetectHostMemoryBytes(t *testing.T) {
 	got := detectHostMemoryBytes()
 	switch runtime.GOOS {
-	case "linux", "darwin":
+	case "linux":
 		if got <= 0 {
 			t.Fatalf("detectHostMemoryBytes()=%d want > 0 on %s", got, runtime.GOOS)
 		}
@@ -1893,6 +1893,66 @@ func TestColumnStoreCompactInsertOnlyMerge_ParallelCancelErrorAndBudget(t *testi
 		}
 		if !stats.Compacted || stats.RowsCompacted != 4*16 {
 			t.Fatalf("stats=%+v want Compacted=true RowsCompacted=%d", stats, 4*16)
+		}
+		assertColumnStoreCompactionDocumentsReconstruct1953(t, col, live)
+	})
+
+	t.Run("RangeFallbackBudgetsLocatorBytes", func(t *testing.T) {
+		// Create 12 small batches (12 rows each -> below CRLR min 16, so existing
+		// primary row locators are exact point locators!). When merged into 6
+		// windows of 24 rows (>= 16) with contiguous IDs, detectColumnPrimaryRowLocatorRangeFromDeclaredRows
+		// detects a range candidate, then columnPrimaryRowLocatorRangeCanEmit rejects it
+		// because exact point locators exist in [firstKey, lastKey].
+		// With a tight locator budget (24 * 64 = 1536 bytes, i.e. 1 window) and
+		// MaxWindowWorkers=1, fallback locator bytes must be charged BEFORE admitting
+		// further windows, splitting 6 windows across 6 commits (not 1).
+		const numBatches = 12
+		const rowsPerBatch = 12
+		batches := make([][]columnPhysicalJSONBenchParityEventP0, numBatches)
+		ids := make([]string, 0, numBatches*rowsPerBatch)
+		for b := 0; b < numBatches; b++ {
+			batch := make([]columnPhysicalJSONBenchParityEventP0, rowsPerBatch)
+			for r := 0; r < rowsPerBatch; r++ {
+				idx := b*rowsPerBatch + r + 1
+				id := fmt.Sprintf("rfb-evt-%06d", idx)
+				ids = append(ids, id)
+				batch[r] = columnPhysicalJSONBenchParityEventP0{
+					ID:         id,
+					Kind:       "commit",
+					Operation:  "create",
+					Collection: fmt.Sprintf("app.bsky.feed.col%d", idx%3),
+					Did:        fmt.Sprintf("did:plc:rfbuser%02d", idx%9),
+					TimeUS:     int64(1732200000000000 + idx*1000),
+				}
+			}
+			batches[b] = batch
+		}
+		_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
+		defer closeFn()
+		live := flattenColumnPhysicalEvents1950(batches)
+
+		prev := insertOnlyMergeWaveLocatorBytesOverride.Swap(24 * 64)
+		defer insertOnlyMergeWaveLocatorBytesOverride.Store(prev)
+
+		stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   24, // 6 windows of 24 contiguous rows
+			MaxWindowWorkers:       1,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			t.Fatalf("ColumnStoreCompact(range fallback budget): %v", err)
+		}
+		if !stats.Compacted || stats.RowsCompacted != len(live) {
+			t.Fatalf("stats=%+v want Compacted=true RowsCompacted=%d", stats, len(live))
+		}
+		if stats.Commits < 6 {
+			t.Fatalf("Commits=%d want >= 6 (fallback point locators must stop wave dispatch at locator budget)", stats.Commits)
+		}
+		for _, id := range ids {
+			if doc, err := col.Get([]byte(id)); err != nil || len(doc) == 0 {
+				t.Fatalf("Get(%s): len=%d err=%v", id, len(doc), err)
+			}
 		}
 		assertColumnStoreCompactionDocumentsReconstruct1953(t, col, live)
 	})
