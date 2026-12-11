@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -24,6 +25,14 @@ const (
 	// DefaultBackgroundColumnCompactionPollInterval is the default poll interval
 	// for the background L0->L1 compaction worker when idle.
 	DefaultBackgroundColumnCompactionPollInterval = 250 * time.Millisecond
+	// DefaultIdleQuiesceDelay is the default quiet duration after the last
+	// write before background compaction ramps up to IdleWindowWorkers and runs
+	// idle tail merges.
+	DefaultIdleQuiesceDelay = 2 * time.Second
+	// DefaultAutoConsolidateRollupMinParts is the default minimum number of
+	// uncovered per-part aggregate metadata assets that triggers automatic TCMR
+	// rollup consolidation during active writes.
+	DefaultAutoConsolidateRollupMinParts = 8
 
 	autoAggregateMetadataGroupPrefix = "auto_count_by_"
 )
@@ -285,7 +294,7 @@ type typedColumnL0BufferKey struct {
 
 var (
 	typedColumnL0Buffers                   sync.Map // map[typedColumnL0BufferKey]*typedColumnL0BufferState
-	typedColumnBgWorkers                   sync.Map // map[*Collection]*BackgroundColumnCompactionController
+	typedColumnBgWorkers                   sync.Map // map[typedColumnL0BufferKey]*BackgroundColumnCompactionController
 	typedColumnTempDrainManagers           sync.Map // map[*CollectionManager]struct{}
 	typedColumnL0BufferBeforeFlushHookMu   sync.RWMutex
 	typedColumnL0BufferBeforeFlushTestHook func() error
@@ -399,8 +408,10 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	}
 	// Stop background compaction before taking flushMu so it cannot contend
 	// with close-time flushing.
-	if rawCtrl, ok := typedColumnBgWorkers.Load(s.collection); ok {
-		rawCtrl.(*BackgroundColumnCompactionController).Stop()
+	if s.db != nil && s.name != "" {
+		if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: s.db, name: s.name}); ok && rawCtrl != nil {
+			rawCtrl.(*BackgroundColumnCompactionController).Stop()
+		}
 	}
 
 	s.flushMu.Lock()
@@ -471,17 +482,8 @@ func (m *CollectionManager) detachColumnarBufferForDrop(name string) *typedColum
 // buffer, and unregisters its checkpoint/close hooks after schemaMu is released.
 func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state *typedColumnL0BufferState) {
 	if m != nil && m.db != nil && name != "" {
-		var workers []*BackgroundColumnCompactionController
-		typedColumnBgWorkers.Range(func(key, value any) bool {
-			col, _ := key.(*Collection)
-			ctrl, _ := value.(*BackgroundColumnCompactionController)
-			if col != nil && ctrl != nil && col.db == m.db && col.currentMeta().Name == name {
-				workers = append(workers, ctrl)
-			}
-			return true
-		})
-		for _, ctrl := range workers {
-			ctrl.Stop()
+		if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: m.db, name: name}); ok && rawCtrl != nil {
+			rawCtrl.(*BackgroundColumnCompactionController).Stop()
 		}
 	}
 	if state == nil {
@@ -516,9 +518,9 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 	}
 	var workers []*BackgroundColumnCompactionController
 	typedColumnBgWorkers.Range(func(key, value any) bool {
-		col, _ := key.(*Collection)
+		k, _ := key.(typedColumnL0BufferKey)
 		ctrl, _ := value.(*BackgroundColumnCompactionController)
-		if col != nil && ctrl != nil && (col.manager == m || (m.db != nil && col.db == m.db)) {
+		if ctrl != nil && ((m.db != nil && k.db == m.db) || (ctrl.collection != nil && ctrl.collection.manager == m)) {
 			workers = append(workers, ctrl)
 		}
 		return true
@@ -648,6 +650,8 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 		(cfg.WriteBufferBytes > 0 && curBytes >= cfg.WriteBufferBytes)
 	state.mu.Unlock()
 
+	c.notifyBackgroundColumnCompactionWrite()
+
 	if shouldFlush {
 		return c.FlushColumnarBuffer()
 	}
@@ -763,8 +767,12 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(totalRows))
 		state.totalBytesFlushed.Add(uint64(totalBytes))
-		if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok {
-			rawCtrl.(*BackgroundColumnCompactionController).Trigger()
+		if state.db != nil && state.name != "" {
+			if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: state.db, name: state.name}); ok && rawCtrl != nil {
+				bgCtrl := rawCtrl.(*BackgroundColumnCompactionController)
+				bgCtrl.NotifyWrite()
+				bgCtrl.Trigger()
+			}
 		}
 		return TypedColumnL0BufferFlushStats{
 			Flushed:      true,
@@ -810,8 +818,12 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(committedRows))
 		state.totalBytesFlushed.Add(uint64(committedBytes))
-		if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok {
-			rawCtrl.(*BackgroundColumnCompactionController).Trigger()
+		if state.db != nil && state.name != "" {
+			if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: state.db, name: state.name}); ok && rawCtrl != nil {
+				bgCtrl := rawCtrl.(*BackgroundColumnCompactionController)
+				bgCtrl.NotifyWrite()
+				bgCtrl.Trigger()
+			}
 		}
 	}
 	return TypedColumnL0BufferFlushStats{
@@ -904,6 +916,46 @@ func (c *Collection) ColumnarBufferStats() TypedColumnL0BufferStats {
 	return out
 }
 
+// AdaptiveTargetMergedPartRows computes a scale-adaptive target row count per
+// merged L1 part based on the collection's current live row count while
+// honoring minTarget as a lower bound.
+func AdaptiveTargetMergedPartRows(totalRows uint64, minTarget int) int {
+	var target int
+	switch {
+	case totalRows >= 100_000_000:
+		target = 2_000_000
+	case totalRows >= 20_000_000:
+		target = 1_000_000
+	case totalRows >= 2_000_000:
+		target = 512_000
+	default:
+		target = 256_000
+	}
+	if minTarget > target {
+		return minTarget
+	}
+	return target
+}
+
+func defaultActiveWriteWindowWorkers(gomaxprocs int) int {
+	w := gomaxprocs / 4
+	if w > 4 {
+		w = 4
+	}
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
+func defaultIdleWindowWorkers(gomaxprocs int) int {
+	w := gomaxprocs / 2
+	if w < 1 {
+		w = 1
+	}
+	return w
+}
+
 // BackgroundColumnCompactionConfig configures continuous background L0->L1
 // compaction and eager ColumnAssetGC.
 type BackgroundColumnCompactionConfig struct {
@@ -911,12 +963,44 @@ type BackgroundColumnCompactionConfig struct {
 	// L0 generations reaches or exceeds this threshold. Zero defaults to
 	// DefaultL0CompactThresholdParts (4).
 	L0CompactThresholdParts int
-	// TargetMergedPartRows bounds the target row count per merged L1 part. Zero
-	// defaults to max(DefaultTargetMergedPartRows, L0Buffer.WriteBufferRows).
+	// TargetMergedPartRows bounds the target row count per merged L1 part. When
+	// AdaptiveTargetRows is false, zero defaults to
+	// max(DefaultTargetMergedPartRows, L0Buffer.WriteBufferRows). When
+	// AdaptiveTargetRows is true, TargetMergedPartRows is preserved as the
+	// minTarget lower bound passed to AdaptiveTargetMergedPartRows.
 	TargetMergedPartRows int
+	// AdaptiveTargetRows enables scale-adaptive L1 part row targeting via
+	// AdaptiveTargetMergedPartRows(totalRows, TargetMergedPartRows). Default
+	// false preserves legacy static targeting.
+	AdaptiveTargetRows bool
 	// MaxWindowsPerCommit bounds how many merge windows are committed per wave.
 	// Zero defaults to DefaultMaxInsertOnlyMergeWindowsPerCommit.
 	MaxWindowsPerCommit int
+	// ActiveWriteWindowWorkers bounds concurrent compaction merge window workers
+	// while writes are active (within IdleQuiesceDelay of the last write). Zero
+	// defaults to max(1, min(4, GOMAXPROCS/4)).
+	ActiveWriteWindowWorkers int
+	// IdleWindowWorkers bounds concurrent compaction merge window workers once
+	// writes have been idle for at least IdleQuiesceDelay. Zero defaults to
+	// max(1, GOMAXPROCS/2).
+	IdleWindowWorkers int
+	// IdleQuiesceDelay sets how long writes must be quiet before ramping up to
+	// IdleWindowWorkers and running idle tail merges. Zero defaults to
+	// DefaultIdleQuiesceDelay (2s).
+	IdleQuiesceDelay time.Duration
+	// IdleTailMerge enables merging remaining sub-target parts (>= 2 mergeable
+	// parts or any part needing codec recompression) once writes have been idle
+	// for at least IdleQuiesceDelay, even when below L0CompactThresholdParts.
+	IdleTailMerge bool
+	// AutoConsolidateRollups enables automatic TCMR aggregate metadata rollup
+	// consolidation via ConsolidateColumnAggregateMetadata when uncovered
+	// per-part aggregate metadata refs reach AutoConsolidateRollupMinParts, or
+	// >= 2 after a compaction wave / during idle periods.
+	AutoConsolidateRollups bool
+	// AutoConsolidateRollupMinParts sets the minimum number of uncovered
+	// per-part aggregate metadata assets that triggers TCMR consolidation during
+	// active writes. Zero defaults to DefaultAutoConsolidateRollupMinParts (8).
+	AutoConsolidateRollupMinParts int
 	// PollInterval sets how frequently the background worker polls when idle.
 	// Zero defaults to DefaultBackgroundColumnCompactionPollInterval (250ms).
 	PollInterval time.Duration
@@ -938,7 +1022,11 @@ type BackgroundColumnCompactionConfig struct {
 // and eager-GC cycle.
 type BackgroundColumnCompactionCycleStats struct {
 	UncompactedPartsBefore int
+	AdaptiveTargetRows     int
+	WindowWorkers          int
+	IdleTailMerge          bool
 	CompactStats           ColumnStoreCompactStats
+	RollupStats            ColumnAggregateRollupStats
 	GCStats                ColumnAssetGCStats
 	Err                    error
 }
@@ -946,41 +1034,52 @@ type BackgroundColumnCompactionCycleStats struct {
 // BackgroundColumnCompactionStats reports cumulative background compaction and
 // eager-GC telemetry.
 type BackgroundColumnCompactionStats struct {
-	Running               bool
-	Cycles                uint64
-	CompactionsPerformed  uint64
-	RowsCompacted         uint64
-	GCRuns                uint64
-	SegmentsDeleted       uint64
-	BytesReclaimed        uint64
-	PendingSupersededRefs int
-	LastError             error
+	Running                   bool
+	Cycles                    uint64
+	CompactionsPerformed      uint64
+	RowsCompacted             uint64
+	GCRuns                    uint64
+	SegmentsDeleted           uint64
+	BytesReclaimed            uint64
+	PendingSupersededRefs     int
+	RollupConsolidations      uint64
+	IdleTailMerges            uint64
+	CurrentAdaptiveTargetRows int
+	LastError                 error
 }
 
 // BackgroundColumnCompactionController manages a cancellable background L0->L1
 // compaction and eager ColumnAssetGC worker attached to a Collection.
 type BackgroundColumnCompactionController struct {
-	collection *Collection
-	cfg        BackgroundColumnCompactionConfig
+	collection   *Collection
+	workerKey    typedColumnL0BufferKey
+	hasWorkerKey bool
+	cfg          BackgroundColumnCompactionConfig
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wakeCh chan struct{}
 	doneCh chan struct{}
 
+	lastWriteUnixNano atomic.Int64
+
 	stopOnce        sync.Once
 	unregisterClose func()
 
-	mu                    sync.Mutex
-	running               bool
-	cycles                uint64
-	compactionsPerformed  uint64
-	rowsCompacted         uint64
-	gcRuns                uint64
-	segmentsDeleted       uint64
-	bytesReclaimed        uint64
-	pendingSupersededRefs []ColumnAssetRef
-	lastErr               error
+	mu                        sync.Mutex
+	running                   bool
+	cycles                    uint64
+	compactionsPerformed      uint64
+	rowsCompacted             uint64
+	gcRuns                    uint64
+	segmentsDeleted           uint64
+	bytesReclaimed            uint64
+	rollupConsolidations      uint64
+	idleTailMerges            uint64
+	currentAdaptiveTargetRows int
+	lastRollupNoOpManifestGen uint64
+	pendingSupersededRefs     []ColumnAssetRef
+	lastErr                   error
 }
 
 // StartBackgroundColumnCompaction launches a clean, cancellable background
@@ -1005,15 +1104,29 @@ func (c *Collection) StartBackgroundColumnCompaction(
 	if cfg.L0CompactThresholdParts <= 0 {
 		cfg.L0CompactThresholdParts = DefaultL0CompactThresholdParts
 	}
-	if cfg.TargetMergedPartRows <= 0 {
+	if !cfg.AdaptiveTargetRows && cfg.TargetMergedPartRows <= 0 {
 		cfg.TargetMergedPartRows = DefaultTargetMergedPartRows
 		if meta.Options.ColumnStore.L0Buffer != nil && meta.Options.ColumnStore.L0Buffer.Enabled &&
 			meta.Options.ColumnStore.L0Buffer.WriteBufferRows > cfg.TargetMergedPartRows {
 			cfg.TargetMergedPartRows = meta.Options.ColumnStore.L0Buffer.WriteBufferRows
 		}
+	} else if cfg.AdaptiveTargetRows && cfg.TargetMergedPartRows < 0 {
+		cfg.TargetMergedPartRows = 0
 	}
 	if cfg.MaxWindowsPerCommit <= 0 {
 		cfg.MaxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit
+	}
+	if cfg.ActiveWriteWindowWorkers <= 0 {
+		cfg.ActiveWriteWindowWorkers = defaultActiveWriteWindowWorkers(runtime.GOMAXPROCS(0))
+	}
+	if cfg.IdleWindowWorkers <= 0 {
+		cfg.IdleWindowWorkers = defaultIdleWindowWorkers(runtime.GOMAXPROCS(0))
+	}
+	if cfg.IdleQuiesceDelay <= 0 {
+		cfg.IdleQuiesceDelay = DefaultIdleQuiesceDelay
+	}
+	if cfg.AutoConsolidateRollupMinParts <= 0 {
+		cfg.AutoConsolidateRollupMinParts = DefaultAutoConsolidateRollupMinParts
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultBackgroundColumnCompactionPollInterval
@@ -1025,18 +1138,29 @@ func (c *Collection) StartBackgroundColumnCompaction(
 		ctx = context.Background()
 	}
 
+	initialAdaptiveTarget := 0
+	if cfg.AdaptiveTargetRows {
+		initialAdaptiveTarget = AdaptiveTargetMergedPartRows(0, cfg.TargetMergedPartRows)
+	}
+
+	workerKey, hasWorkerKey := typedColumnL0BufferKeyFor(c)
 	workerCtx, cancel := context.WithCancel(ctx)
 	ctrl := &BackgroundColumnCompactionController{
-		collection: c,
-		cfg:        cfg,
-		ctx:        workerCtx,
-		cancel:     cancel,
-		wakeCh:     make(chan struct{}, 1),
-		doneCh:     make(chan struct{}),
-		running:    true,
+		collection:                c,
+		workerKey:                 workerKey,
+		hasWorkerKey:              hasWorkerKey,
+		cfg:                       cfg,
+		ctx:                       workerCtx,
+		cancel:                    cancel,
+		wakeCh:                    make(chan struct{}, 1),
+		doneCh:                    make(chan struct{}),
+		running:                   true,
+		currentAdaptiveTargetRows: initialAdaptiveTarget,
 	}
-	if prev, loaded := typedColumnBgWorkers.Swap(c, ctrl); loaded && prev != nil {
-		prev.(*BackgroundColumnCompactionController).Stop()
+	if hasWorkerKey {
+		if prev, loaded := typedColumnBgWorkers.Swap(workerKey, ctrl); loaded && prev != nil {
+			prev.(*BackgroundColumnCompactionController).Stop()
+		}
 	}
 	ctrl.unregisterClose = c.db.RegisterCloseHookBefore(func() error {
 		ctrl.Stop()
@@ -1045,6 +1169,70 @@ func (c *Collection) StartBackgroundColumnCompaction(
 
 	go ctrl.run()
 	return ctrl, nil
+}
+
+func lookupBackgroundColumnCompactionController(c *Collection) *BackgroundColumnCompactionController {
+	key, ok := typedColumnL0BufferKeyFor(c)
+	if !ok {
+		return nil
+	}
+	rawCtrl, loaded := typedColumnBgWorkers.Load(key)
+	if !loaded || rawCtrl == nil {
+		return nil
+	}
+	return rawCtrl.(*BackgroundColumnCompactionController)
+}
+
+// notifyBackgroundColumnCompactionWrite records write activity on any attached
+// background compaction controller for the collection's (db, name) identity
+// without taking locks.
+func (c *Collection) notifyBackgroundColumnCompactionWrite() {
+	if bgCtrl := lookupBackgroundColumnCompactionController(c); bgCtrl != nil {
+		bgCtrl.NotifyWrite()
+	}
+}
+
+// NotifyWrite records recent write activity on the collection without taking
+// any lock so background compaction throttles CPU workers during active writes
+// and defers idle tail merges until IdleQuiesceDelay has elapsed.
+func (ctrl *BackgroundColumnCompactionController) NotifyWrite() {
+	if ctrl == nil {
+		return
+	}
+	ctrl.lastWriteUnixNano.Store(time.Now().UnixNano())
+}
+
+// IsWriteActive reports whether write activity was recorded within
+// IdleQuiesceDelay of now.
+func (ctrl *BackgroundColumnCompactionController) IsWriteActive(now time.Time) bool {
+	if ctrl == nil {
+		return false
+	}
+	last := ctrl.lastWriteUnixNano.Load()
+	if last <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	quiesce := ctrl.cfg.IdleQuiesceDelay
+	if quiesce <= 0 {
+		quiesce = DefaultIdleQuiesceDelay
+	}
+	return now.UnixNano()-last < int64(quiesce)
+}
+
+func (ctrl *BackgroundColumnCompactionController) windowWorkersForNow(now time.Time) int {
+	if ctrl.IsWriteActive(now) {
+		if ctrl.cfg.ActiveWriteWindowWorkers > 0 {
+			return ctrl.cfg.ActiveWriteWindowWorkers
+		}
+		return defaultActiveWriteWindowWorkers(runtime.GOMAXPROCS(0))
+	}
+	if ctrl.cfg.IdleWindowWorkers > 0 {
+		return ctrl.cfg.IdleWindowWorkers
+	}
+	return defaultIdleWindowWorkers(runtime.GOMAXPROCS(0))
 }
 
 // Trigger wakes the background compaction worker immediately without blocking.
@@ -1070,7 +1258,9 @@ func (ctrl *BackgroundColumnCompactionController) Stop() {
 		if ctrl.unregisterClose != nil {
 			ctrl.unregisterClose()
 		}
-		typedColumnBgWorkers.CompareAndDelete(ctrl.collection, ctrl)
+		if ctrl.hasWorkerKey {
+			typedColumnBgWorkers.CompareAndDelete(ctrl.workerKey, ctrl)
+		}
 	})
 }
 
@@ -1082,15 +1272,18 @@ func (ctrl *BackgroundColumnCompactionController) Stats() BackgroundColumnCompac
 	ctrl.mu.Lock()
 	defer ctrl.mu.Unlock()
 	return BackgroundColumnCompactionStats{
-		Running:               ctrl.running,
-		Cycles:                ctrl.cycles,
-		CompactionsPerformed:  ctrl.compactionsPerformed,
-		RowsCompacted:         ctrl.rowsCompacted,
-		GCRuns:                ctrl.gcRuns,
-		SegmentsDeleted:       ctrl.segmentsDeleted,
-		BytesReclaimed:        ctrl.bytesReclaimed,
-		PendingSupersededRefs: len(ctrl.pendingSupersededRefs),
-		LastError:             ctrl.lastErr,
+		Running:                   ctrl.running,
+		Cycles:                    ctrl.cycles,
+		CompactionsPerformed:      ctrl.compactionsPerformed,
+		RowsCompacted:             ctrl.rowsCompacted,
+		GCRuns:                    ctrl.gcRuns,
+		SegmentsDeleted:           ctrl.segmentsDeleted,
+		BytesReclaimed:            ctrl.bytesReclaimed,
+		PendingSupersededRefs:     len(ctrl.pendingSupersededRefs),
+		RollupConsolidations:      ctrl.rollupConsolidations,
+		IdleTailMerges:            ctrl.idleTailMerges,
+		CurrentAdaptiveTargetRows: ctrl.currentAdaptiveTargetRows,
+		LastError:                 ctrl.lastErr,
 	}
 }
 
@@ -1119,15 +1312,29 @@ func (ctrl *BackgroundColumnCompactionController) run() {
 	}
 }
 
+func isBackgroundCompactionBenignCancelErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed)
+}
+
 func (ctrl *BackgroundColumnCompactionController) runCycle() {
 	c := ctrl.collection
 	if c == nil || c.db == nil || c.db.IsClosing() {
 		return
 	}
 
-	uncompacted, maxUncompactedRows, hasMutations, err := c.countUncompactedL0Generations(ctrl.ctx, ctrl.cfg.TargetMergedPartRows, ctrl.cfg.TypedColumnCompression)
+	now := time.Now()
+	writeActive := ctrl.IsWriteActive(now)
+
+	summary, err := c.countUncompactedL0Generations(
+		ctrl.ctx,
+		ctrl.cfg.TargetMergedPartRows,
+		ctrl.cfg.AdaptiveTargetRows,
+		ctrl.cfg.TypedColumnCompression,
+		ctrl.cfg.AutoConsolidateRollups,
+		ctrl.cfg.IdleTailMerge && !writeActive,
+	)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
+		if isBackgroundCompactionBenignCancelErr(err) {
 			return
 		}
 		// Manifest may not exist yet before the first insert.
@@ -1135,32 +1342,54 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 	}
 
 	ctrl.mu.Lock()
+	if ctrl.cfg.AdaptiveTargetRows && summary.effectiveTargetRows > 0 {
+		ctrl.currentAdaptiveTargetRows = summary.effectiveTargetRows
+	}
 	pendingCount := len(ctrl.pendingSupersededRefs)
+	lastRollupNoOpGen := ctrl.lastRollupNoOpManifestGen
 	ctrl.mu.Unlock()
 
-	shouldCompact := hasMutations || uncompacted >= ctrl.cfg.L0CompactThresholdParts
-	if !shouldCompact && (ctrl.cfg.DisableEagerGC || pendingCount == 0) {
+	normalCompact := summary.hasMutations || summary.uncompactedParts >= ctrl.cfg.L0CompactThresholdParts
+	idleTailCompact := !normalCompact && ctrl.cfg.IdleTailMerge && !writeActive &&
+		(summary.recompressParts > 0 || summary.mergeableSubTargetPairs > 0)
+	shouldCompact := normalCompact || idleTailCompact
+
+	shouldConsolidateBeforeCompact := ctrl.cfg.AutoConsolidateRollups &&
+		summary.hasAggregateMetadata &&
+		!summary.hasMutations &&
+		(summary.manifestGeneration == 0 || summary.manifestGeneration != lastRollupNoOpGen) &&
+		(summary.uncoveredAggParts >= ctrl.cfg.AutoConsolidateRollupMinParts ||
+			(!writeActive && (summary.uncoveredAggParts >= 2 || (summary.hasPartialRollupDelta && summary.uncoveredAggParts >= 1))))
+
+	if !shouldCompact && !shouldConsolidateBeforeCompact && (ctrl.cfg.DisableEagerGC || pendingCount == 0) {
 		return
 	}
 
+	windowWorkers := ctrl.windowWorkersForNow(now)
 	cycle := BackgroundColumnCompactionCycleStats{
-		UncompactedPartsBefore: uncompacted,
+		UncompactedPartsBefore: summary.uncompactedParts,
+		WindowWorkers:          windowWorkers,
+		IdleTailMerge:          idleTailCompact,
+	}
+	if ctrl.cfg.AdaptiveTargetRows {
+		cycle.AdaptiveTargetRows = summary.effectiveTargetRows
 	}
 
 	if shouldCompact {
-		effectiveTargetRows := ctrl.cfg.TargetMergedPartRows
-		if maxUncompactedRows > effectiveTargetRows {
-			effectiveTargetRows = maxUncompactedRows
+		effectiveTargetRows := summary.effectiveTargetRows
+		if summary.maxUncompactedRows > effectiveTargetRows {
+			effectiveTargetRows = summary.maxUncompactedRows
 		}
 		compactStats, err := c.ColumnStoreCompact(ctrl.ctx, ColumnStoreCompactOptions{
 			ReadIntegrity:          ctrl.cfg.ReadIntegrity,
 			MergeInsertOnlyParts:   true,
 			TargetMergedPartRows:   effectiveTargetRows,
 			MaxWindowsPerCommit:    ctrl.cfg.MaxWindowsPerCommit,
+			MaxWindowWorkers:       windowWorkers,
 			TypedColumnCompression: ctrl.cfg.TypedColumnCompression,
 		})
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, backenddb.ErrClosed) {
+			if isBackgroundCompactionBenignCancelErr(err) {
 				return
 			}
 			cycle.Err = err
@@ -1173,13 +1402,83 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 		}
 	}
 
-	if !ctrl.cfg.DisableEagerGC {
+	if ctrl.cfg.AutoConsolidateRollups && summary.hasAggregateMetadata && !c.db.IsClosing() && ctrl.ctx.Err() == nil {
+		runRollup := false
+		if cycle.CompactStats.Compacted && cycle.CompactStats.MutationPartsAfter == 0 {
+			// Compaction just published new parts: re-inspect uncovered per-part
+			// aggregate metadata refs via a lock-free snapshot read so we only
+			// invoke ConsolidateColumnAggregateMetadata when >= 2 uncovered parts remain.
+			postSummary, postErr := c.countUncompactedL0Generations(
+				ctrl.ctx,
+				ctrl.cfg.TargetMergedPartRows,
+				ctrl.cfg.AdaptiveTargetRows,
+				"",
+				true,
+				false,
+			)
+			if postErr != nil {
+				if isBackgroundCompactionBenignCancelErr(postErr) {
+					if cycle.CompactStats.Compacted {
+						ctrl.recordCycle(cycle)
+					}
+					return
+				}
+			} else {
+				if ctrl.cfg.AdaptiveTargetRows && postSummary.effectiveTargetRows > 0 {
+					ctrl.mu.Lock()
+					ctrl.currentAdaptiveTargetRows = postSummary.effectiveTargetRows
+					ctrl.mu.Unlock()
+					cycle.AdaptiveTargetRows = postSummary.effectiveTargetRows
+				}
+				if !postSummary.hasMutations &&
+					(postSummary.uncoveredAggParts >= 2 || (postSummary.hasPartialRollupDelta && postSummary.uncoveredAggParts >= 1)) &&
+					(postSummary.manifestGeneration == 0 || postSummary.manifestGeneration != lastRollupNoOpGen) {
+					runRollup = true
+				}
+			}
+		} else if !cycle.CompactStats.Compacted && shouldConsolidateBeforeCompact {
+			runRollup = true
+		}
+
+		if runRollup {
+			rollupStats, rollupErr := c.ConsolidateColumnAggregateMetadata(ctrl.ctx)
+			if rollupErr != nil {
+				if isBackgroundCompactionBenignCancelErr(rollupErr) {
+					if cycle.CompactStats.Compacted {
+						ctrl.recordCycle(cycle)
+					}
+					return
+				}
+				if cycle.Err == nil {
+					cycle.Err = rollupErr
+				}
+			} else {
+				cycle.RollupStats = rollupStats
+				if rollupStats.Published {
+					ctrl.mu.Lock()
+					ctrl.lastRollupNoOpManifestGen = 0
+					ctrl.mu.Unlock()
+					if !ctrl.cfg.DisableEagerGC && len(rollupStats.SupersededRefs) > 0 {
+						ctrl.appendPendingSupersededRefs(rollupStats.SupersededRefs)
+					}
+				} else if rollupStats.ManifestGeneration > 0 {
+					ctrl.mu.Lock()
+					ctrl.lastRollupNoOpManifestGen = rollupStats.ManifestGeneration
+					ctrl.mu.Unlock()
+				}
+			}
+		}
+	}
+
+	if !ctrl.cfg.DisableEagerGC && !c.db.IsClosing() && ctrl.ctx.Err() == nil {
 		candidates := ctrl.snapshotPendingSupersededRefs()
 		if len(candidates) > 0 {
 			gcStats, remaining, gcErr := c.reclaimSupersededColumnAssetsEager(ctrl.ctx, candidates)
 			cycle.GCStats = gcStats
-			if gcErr != nil && !errors.Is(gcErr, context.Canceled) && !errors.Is(gcErr, context.DeadlineExceeded) && !errors.Is(gcErr, backenddb.ErrClosed) {
-				cycle.Err = gcErr
+			if gcErr != nil && !isBackgroundCompactionBenignCancelErr(gcErr) {
+				if cycle.Err == nil {
+					cycle.Err = gcErr
+				}
 			}
 			ctrl.replacePendingSupersededRefs(candidates, remaining)
 		}
@@ -1257,6 +1556,12 @@ func (ctrl *BackgroundColumnCompactionController) recordCycle(cycle BackgroundCo
 	if cycle.CompactStats.Compacted {
 		ctrl.compactionsPerformed++
 		ctrl.rowsCompacted += uint64(cycle.CompactStats.RowsCompacted)
+		if cycle.IdleTailMerge {
+			ctrl.idleTailMerges++
+		}
+	}
+	if cycle.RollupStats.Published {
+		ctrl.rollupConsolidations++
 	}
 	if cycle.GCStats.SegmentsDeleted > 0 || cycle.GCStats.SegmentsEligible > 0 || cycle.GCStats.SegmentsRetained > 0 {
 		ctrl.gcRuns++
@@ -1269,50 +1574,165 @@ func (ctrl *BackgroundColumnCompactionController) recordCycle(cycle BackgroundCo
 	ctrl.mu.Unlock()
 }
 
-func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRows int, targetCodec ColumnStoreTypedColumnCompression) (int, int, bool, error) {
+type columnCompactionScanSummary struct {
+	uncompactedParts        int
+	recompressParts         int
+	mergeableSubTargetPairs int
+	maxUncompactedRows      int
+	totalRows               uint64
+	effectiveTargetRows     int
+	manifestGeneration      uint64
+	hasMutations            bool
+	hasAggregateMetadata    bool
+	uncoveredAggParts       int
+	hasPartialRollupDelta   bool
+}
+
+type typedColumnGenRowCount struct {
+	gen  uint64
+	rows int
+}
+
+func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRows int, adaptiveTarget bool, targetCodec ColumnStoreTypedColumnCompression, includeRollups bool, checkIdleTail bool) (columnCompactionScanSummary, error) {
 	state, closeState, err := c.loadColumnStoreCompactionState(ctx)
 	if closeState != nil {
 		defer closeState()
 	}
 	if err != nil {
-		return 0, 0, false, err
+		return columnCompactionScanSummary{}, err
 	}
+
+	hasAggMeta := (len(state.cfg.AggregateMetadata) > 0 || state.cfg.AutoAggregateMetadata) &&
+		len(state.cfg.AggregateMetadata) > 0 &&
+		state.cfg.ActiveManifest != nil &&
+		state.cfg.ActiveManifest.Format != columnSourceDirectoryFormatV2
+
+	fallbackTarget := targetRows
+	if adaptiveTarget {
+		fallbackTarget = AdaptiveTargetMergedPartRows(0, targetRows)
+	} else if fallbackTarget <= 0 {
+		fallbackTarget = DefaultTargetMergedPartRows
+	}
+
 	if state.cfg.PhysicalMutationParts > 0 {
-		return 0, 0, true, nil
+		return columnCompactionScanSummary{
+			effectiveTargetRows:  fallbackTarget,
+			manifestGeneration:   state.manifest.Generation,
+			hasMutations:         true,
+			hasAggregateMetadata: hasAggMeta,
+		}, nil
 	}
-	if targetRows <= 0 {
-		targetRows = DefaultTargetMergedPartRows
-	}
-	var wantComp typedcolumn.Compression
+
+	var wantCompressionByCol map[string]typedcolumn.Compression
 	checkCodec := false
-	if targetCodec != "" && columnStoreHasTypedColumnPartOwners(state.cfg) {
-		if targetCodec == TypedColumnCompressionZSTD {
-			wantComp = typedcolumn.CompressionZSTD
-			checkCodec = true
-		} else if parsed, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {
-			wantComp = parsed
-			checkCodec = true
+	if targetCodec != "" && targetCodec != state.cfg.TypedColumnCompression && columnStoreHasTypedColumnPartOwners(state.cfg) {
+		validCodec := targetCodec == TypedColumnCompressionZSTD
+		if !validCodec {
+			if _, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {
+				validCodec = true
+			}
+		}
+		if validCodec {
+			prepCfg := state.cfg.copy()
+			allowCompactionZSTD := false
+			if targetCodec == TypedColumnCompressionZSTD {
+				allowCompactionZSTD = true
+			} else {
+				prepCfg.TypedColumnCompression = targetCodec
+			}
+			fields := columnStoreTypedColumnPartFields(prepCfg)
+			if len(fields) > 0 {
+				sortKey, sortErr := typedColumnPartPublicationSortKey(prepCfg, fields)
+				if sortErr != nil {
+					return columnCompactionScanSummary{}, sortErr
+				}
+				adapterOpts, optErr := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+				if optErr != nil {
+					return columnCompactionScanSummary{}, optErr
+				}
+				adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+				targetCols, colErr := typedColumnAdapterColumnsForFieldsWithOptions(fields, adapterOpts)
+				if colErr != nil {
+					return columnCompactionScanSummary{}, colErr
+				}
+				wantCompressionByCol = make(map[string]typedcolumn.Compression, len(targetCols))
+				for _, col := range targetCols {
+					wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
+				}
+				checkCodec = len(wantCompressionByCol) > 0
+			}
 		}
 	}
 
 	genRows := make(map[uint64]int)
 	typedRefByGen := make(map[uint64]ColumnAssetRef)
+	var livePartRows map[[2]uint64]int
+	var aggPerPartByName map[string][]columnManifestAggregateMetadataSnapshot
+	var existingRollups map[string]columnManifestAggregateRollupSnapshot
+	scanRollups := includeRollups && hasAggMeta
+	if scanRollups {
+		livePartRows = make(map[[2]uint64]int)
+		aggPerPartByName = make(map[string][]columnManifestAggregateMetadataSnapshot, len(state.cfg.AggregateMetadata))
+		existingRollups = make(map[string]columnManifestAggregateRollupSnapshot, len(state.cfg.AggregateMetadata))
+	}
+
 	for _, rec := range state.records {
-		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
-			continue
+		switch {
+		case bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes):
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil {
+				return columnCompactionScanSummary{}, err
+			}
+			if part.PartRole == ColumnManifestPartRoleTombstone || part.PartRole == ColumnManifestPartRoleDelta {
+				return columnCompactionScanSummary{
+					effectiveTargetRows:  fallbackTarget,
+					manifestGeneration:   state.manifest.Generation,
+					hasMutations:         true,
+					hasAggregateMetadata: hasAggMeta,
+				}, nil
+			}
+			if scanRollups {
+				livePartRows[[2]uint64{part.AssetRef.Generation, part.AssetRef.PartID}] = part.Rows
+			}
+			if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage {
+				genRows[part.AssetRef.Generation] += part.Rows
+			} else if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
+				typedRefByGen[part.AssetRef.Generation] = part.AssetRef
+			}
+		case scanRollups && bytes.HasPrefix(rec.key, columnManifestAggregateMetadataRecordPrefixBytes):
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil {
+				return columnCompactionScanSummary{}, err
+			}
+			if part.Reason != "" {
+				aggPerPartByName[part.Reason] = append(aggPerPartByName[part.Reason], columnManifestAggregateMetadataSnapshot{
+					AssetRef: part.AssetRef,
+					Name:     part.Reason,
+					Rows:     part.Rows,
+					Bytes:    part.Bytes,
+				})
+			}
+		case scanRollups && bytes.HasPrefix(rec.key, columnManifestAggregateRollupRecordPrefixBytes):
+			rollup, err := decodeColumnManifestAggregateRollupRecord(rec.key, rec.value)
+			if err != nil {
+				return columnCompactionScanSummary{}, err
+			}
+			existingRollups[rollup.Name] = rollup
 		}
-		part, err := decodeColumnManifestPartRecord(rec.value)
-		if err != nil {
-			return 0, 0, false, err
+	}
+
+	// Pass 1 over genRows: compute total live rows and derive effectiveTarget.
+	var totalRows uint64
+	for _, rows := range genRows {
+		if rows > 0 {
+			totalRows += uint64(rows)
 		}
-		if part.PartRole == ColumnManifestPartRoleTombstone || part.PartRole == ColumnManifestPartRoleDelta {
-			return 0, 0, true, nil
-		}
-		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage {
-			genRows[part.AssetRef.Generation] += part.Rows
-		} else if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
-			typedRefByGen[part.AssetRef.Generation] = part.AssetRef
-		}
+	}
+	effectiveTarget := targetRows
+	if adaptiveTarget {
+		effectiveTarget = AdaptiveTargetMergedPartRows(totalRows, targetRows)
+	} else if effectiveTarget <= 0 {
+		effectiveTarget = DefaultTargetMergedPartRows
 	}
 
 	var readCache columnPhysicalAssetReadCache
@@ -1322,49 +1742,129 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 			_ = readCache.close()
 		}
 	}()
+	checkPartNeedsRecompress := func(gen uint64) (bool, error) {
+		ref, ok := typedRefByGen[gen]
+		if !ok {
+			return false, nil
+		}
+		if !readCacheOpen {
+			var openErr error
+			readCache, openErr = newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+			if openErr != nil {
+				return false, openErr
+			}
+			readCache.operationLocal = c.nativeOperationLocalReads
+			readCacheOpen = true
+		}
+		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantCompressionByCol)
+	}
 
+	// Pass 2 over genRows: count sub-target parts and oversized parts needing
+	// codec recompression against effectiveTarget.
 	uncompacted := 0
+	recompressParts := 0
 	maxUncompactedRows := 0
+	var subTargetGens []typedColumnGenRowCount
 	for gen, rows := range genRows {
 		if rows <= 0 {
 			continue
 		}
-		if rows < targetRows {
+		if rows < effectiveTarget {
 			uncompacted++
 			if rows > maxUncompactedRows {
 				maxUncompactedRows = rows
 			}
+			subTargetGens = append(subTargetGens, typedColumnGenRowCount{gen: gen, rows: rows})
 			continue
 		}
 		if checkCodec {
-			ref, ok := typedRefByGen[gen]
-			if !ok {
-				continue
-			}
-			if !readCacheOpen {
-				readCache, err = newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
-				if err != nil {
-					return 0, 0, false, err
-				}
-				readCache.operationLocal = c.nativeOperationLocalReads
-				readCacheOpen = true
-			}
-			needsRecomp, err := typedColumnPartNeedsCodecRecompress(&readCache, ref, wantComp)
+			needsRecomp, err := checkPartNeedsRecompress(gen)
 			if err != nil {
-				return 0, 0, false, err
+				return columnCompactionScanSummary{}, err
 			}
 			if needsRecomp {
 				uncompacted++
+				recompressParts++
 				if rows > maxUncompactedRows {
 					maxUncompactedRows = rows
 				}
 			}
 		}
 	}
-	return uncompacted, maxUncompactedRows, false, nil
+
+	mergeableSubTargetPairs := 0
+	if len(subTargetGens) >= 2 {
+		sort.Slice(subTargetGens, func(i, j int) bool { return subTargetGens[i].gen < subTargetGens[j].gen })
+		for i := 0; i+1 < len(subTargetGens); i++ {
+			if subTargetGens[i].rows+subTargetGens[i+1].rows <= effectiveTarget {
+				mergeableSubTargetPairs++
+			}
+		}
+	}
+	if checkIdleTail && checkCodec && recompressParts == 0 && mergeableSubTargetPairs == 0 && len(subTargetGens) > 0 {
+		for _, cand := range subTargetGens {
+			needsRecomp, err := checkPartNeedsRecompress(cand.gen)
+			if err != nil {
+				return columnCompactionScanSummary{}, err
+			}
+			if needsRecomp {
+				recompressParts++
+				break
+			}
+		}
+	}
+
+	uncoveredAggParts := 0
+	hasPartialRollupDelta := false
+	if scanRollups {
+		for _, agg := range state.cfg.AggregateMetadata {
+			perPart := aggPerPartByName[agg.Name]
+			if len(perPart) < 2 {
+				continue
+			}
+			for i := range perPart {
+				if rows, ok := livePartRows[[2]uint64{perPart[i].AssetRef.Generation, perPart[i].AssetRef.PartID}]; ok {
+					perPart[i].Rows = rows
+				}
+			}
+			uncovered := len(perPart)
+			if rollup, ok := existingRollups[agg.Name]; ok && rollup.CoveredGeneration > 0 && rollup.CoveredGeneration <= state.manifest.Generation {
+				covered, delta, coveredRows, partOK := partitionColumnAggregateMetadataForRollup(perPart, rollup.CoveredGeneration)
+				if partOK &&
+					uint64(len(covered)) == rollup.CoveredPartCount &&
+					coveredRows == rollup.CoveredRows &&
+					columnAggregateRollupCoveredPartsDigest(covered) == rollup.CoveredPartsDigest {
+					uncovered = len(delta)
+					if uncovered > 0 {
+						hasPartialRollupDelta = true
+					}
+				}
+			}
+			if uncovered > uncoveredAggParts {
+				uncoveredAggParts = uncovered
+			}
+		}
+	}
+
+	return columnCompactionScanSummary{
+		uncompactedParts:        uncompacted,
+		recompressParts:         recompressParts,
+		mergeableSubTargetPairs: mergeableSubTargetPairs,
+		maxUncompactedRows:      maxUncompactedRows,
+		totalRows:               totalRows,
+		effectiveTargetRows:     effectiveTarget,
+		manifestGeneration:      state.manifest.Generation,
+		hasMutations:            false,
+		hasAggregateMetadata:    hasAggMeta,
+		uncoveredAggParts:       uncoveredAggParts,
+		hasPartialRollupDelta:   hasPartialRollupDelta,
+	}, nil
 }
 
-func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, want typedcolumn.Compression) (bool, error) {
+func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, wantByCol map[string]typedcolumn.Compression) (bool, error) {
+	if len(wantByCol) == 0 {
+		return false, nil
+	}
 	header, err := readCache.readRange(ref, 0, typedcolumn.ColumnPartImageManifestHeaderBytes)
 	if err != nil {
 		return false, err
@@ -1392,7 +1892,14 @@ func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache
 		return false, err
 	}
 	for _, section := range image.Sections {
-		if section.Kind == typedcolumn.ColumnPartImageSectionColumnData && section.Compression != want {
+		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
+			continue
+		}
+		want, ok := wantByCol[section.Column]
+		if !ok {
+			continue
+		}
+		if section.Compression != want {
 			return true, nil
 		}
 	}
