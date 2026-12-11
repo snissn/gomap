@@ -19,6 +19,7 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -685,6 +686,16 @@ func preparedInsertMandatoryReservedBytes(p *PreparedInsertBatch) int64 {
 			if tail := int64(cap(p.typedBatch.pooledBoolHolder.buf)) - charged; tail > 0 {
 				mandatory -= tail
 			}
+		}
+	}
+	// Subtract pooled semanticStreamBlocks backing slack above logical Size():
+	// appendOnlyEntryPoolBins is a mutex-guarded slice pool (not cleared by
+	// runtime.GC()), and PrepareInsertBatchOwned charges semanticBytes 10x
+	// (1x ownedBytes + 3x materialization + 6x walAndRuns), so a 32 KiB pooled
+	// capacity swing shifts ReservedBytes() by >316 KiB (> delta/2).
+	if appendOnly, ok := p.retained.semanticStreamBlocks.(*memtable.AppendOnly); ok {
+		if slack := appendOnly.EntryBackingBytes() + appendOnly.EntryBufferCapacityBytes() - appendOnly.Size(); slack > 0 {
+			mandatory -= 10 * slack
 		}
 	}
 	return mandatory
