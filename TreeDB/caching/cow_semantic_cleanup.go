@@ -221,6 +221,16 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 // Join only work already transferred after the producer's checkpoint. The
 // existing FIFO flush worker remains the sole destructor; retained cuts and
 // cleanup queued by later producers are outside this fixed frontier.
+func (c *cowCache) hasPendingSemanticCleanup() bool {
+	if c == nil {
+		return false
+	}
+	c.semanticMu.Lock()
+	pending := c.semanticCompleted < c.semanticEnqueued || c.semanticFailed != nil
+	c.semanticMu.Unlock()
+	return pending
+}
+
 func (db *DB) joinSemanticCleanupFrontier() error {
 	c := db.cow
 	c.semanticMu.Lock()
