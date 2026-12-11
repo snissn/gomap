@@ -61,6 +61,15 @@ resource-specific reachability projection.
 | Stable unlink/rename instrumentation | `TreeDB/db/namespace_mutation.go`, `TreeDB/internal/valuelog/stable_resource.go`, and collection stable deleters | exact identity, namespace lease, unlink observation, and directory-sync failure handling remain the PR #3706 contract; #3681 adds root authority before those operations | inherited from PR #3706 |
 | Command-WAL segment deletion | `TreeDB/db/command_wal_publish.go` and cached WAL cleanup | ordinary WAL deletion is intentionally owned by #3682. #3681 only supplies the applied/replayable frontier used by resource retirement | adjacent #3682 |
 
+Online vacuum succeeds without preparing replacement files when this writable
+open initialized the index and its captured initial root is still the only
+visible and durable root, with no pending or ambiguous publication. The attempt
+reports `Phase=pristine` and `WorkCompleted=false`. Successful run counters and
+timestamps include these attempts. Only publication counts as completed work.
+A recovered single slot or an empty tree after deletion cannot establish this
+condition. Every replacement still requires two recoverable slots.
+`CompactStorage` requires an actual replacement for its index vacuum phase.
+
 The following direct filesystem operations are not deletion of published
 recovery state and therefore do not consume the capability:
 

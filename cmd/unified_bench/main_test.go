@@ -2347,7 +2347,9 @@ func TestRunBenchmark_SettleBeforeScansRunsAfterMeasuredWrites(t *testing.T) {
 }
 
 func TestRunBenchmark_VacuumBetweenTests_Smoke(t *testing.T) {
-	t.Skip("deferred to #3681: successful online vacuum requires RecoverableRootSet convergence")
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on Windows")
+	}
 
 	run, err := runBenchmark(BenchConfig{
 		Keys:         2_000,
@@ -2368,8 +2370,10 @@ func TestRunBenchmark_VacuumBetweenTests_Smoke(t *testing.T) {
 		t.Fatalf("runBenchmark: %v", err)
 	}
 
-	if len(run.VacuumDurations) == 0 {
-		t.Fatalf("expected non-empty vacuum durations")
+	for _, test := range []string{"sequential_write", "random_write"} {
+		if _, ok := run.VacuumDurations[test]["TreeDB"]; !ok {
+			t.Fatalf("missing TreeDB vacuum before %s: %v", test, run.VacuumDurations)
+		}
 	}
 }
 

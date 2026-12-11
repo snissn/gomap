@@ -1747,6 +1747,9 @@ Coverage:
 
 Invariant:
 - Index rewrite/vacuum paths preserve data and handle pinned snapshots safely.
+- Online vacuum can skip replacement only for the initial publication of an
+  index initialized on this open. A successful call can leave the index in
+  place. Only publication of a replacement counts as completed work.
 - Online/offline vacuum preserves configured system-leaf placement and binds
   appended leaf resources and their manifest authority in each replacement slot.
 - Full storage compaction preserves value visibility, removes reachable debt only
@@ -1757,6 +1760,18 @@ Coverage:
 - `TreeDB/db/compact_index_test.go`
 - `TreeDB/db/compact_index_sequential_alloc_test.go`
 - `TreeDB/db/vacuum_online_swap_test.go`
+- `TreeDB/db/vacuum_online_pristine_test.go`
+  - `TestVacuumIndexOnlinePristine` checks repeated no-write checkpoints on
+    DATA and PRIMARY, actual replacement after a write and after deletion,
+    and the value on reopen.
+  - `TestVacuumIndexOnlinePristineRejectsRecoveredFallback` rejects a single
+    slot recovered after damage to the newer slot.
+  - `TestVacuumIndexOnlinePristineCompactStorageRequiresReplacement` keeps
+    the two-slot requirement for the CompactStorage index vacuum phase.
+- `TreeDB/background_vacuum_test.go` covers successful calls and zero completed
+  replacements in `TestVacuumIndexOnlinePristineAccounting`.
+- `cmd/unified_bench/main_test.go` checks both scheduled vacuum rows in
+  `TestRunBenchmark_VacuumBetweenTests_Smoke`.
 - `TreeDB/db/vacuum_system_leaf_policy_test.go`: system catalog warm writes,
   exact manifest membership, and offline swap recovery.
 - `TreeDB/db/compact_storage_test.go`

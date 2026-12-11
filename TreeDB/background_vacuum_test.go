@@ -2245,3 +2245,37 @@ func lastBackgroundVacuumDebtReason(t *testing.T, w *bgIndexVacuumWorker) string
 	reason, _ := v.(string)
 	return reason
 }
+
+func TestVacuumIndexOnlinePristineAccounting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on Windows")
+	}
+	d := openBackgroundVacuumTestDB(t, Options{})
+	d.bgVac.deferredVectorBuildDebt.Store(true)
+	if err := d.VacuumIndexOnline(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first := d.VacuumOnlineStats()
+	if first.AttemptID == 0 || first.Phase != "pristine" || first.WorkCompleted || d.bgVac.deferredVectorBuildDebt.Load() {
+		t.Fatalf("unexpected public vacuum result: %+v", first)
+	}
+	if d.maintenance.vacuumRuns.Load() != 1 || d.maintenance.lastVacuumAt.Load() == 0 {
+		t.Fatal("public successful run was not recorded")
+	}
+	// Force only the probe decision. Exercise the real cached and backend paths.
+	restore := setBackgroundIndexVacuumTriggerReportHookForTest(func(*DB, context.Context) (backenddb.IndexVacuumTriggerReport, error) {
+		return backenddb.IndexVacuumTriggerReport{CommitSeq: 1, UserPages: 1, UserSpanRatioPPM: 1}, nil
+	})
+	defer restore()
+	d.bgVac.spanRatioPPM = 1
+	d.bgVac.retryProbe = true
+	d.bgVac.deferredVectorBuildDebt.Store(true)
+	d.bgVac.runOnce(d)
+	stats := d.bgVac.Stats()
+	if stats.VacuumAttempts != 1 || stats.Vacuums != 1 || stats.LastVacuumUnix == 0 || stats.LastOutcome != backgroundIndexVacuumOutcomeSuccess || d.bgVac.retryProbe || d.bgVac.deferredVectorBuildDebt.Load() {
+		t.Fatalf("unexpected worker bookkeeping: %+v", stats)
+	}
+	if stats.VacuumWorkCompleted != 0 || stats.LastOnlineVacuum.AttemptID <= first.AttemptID || stats.LastOnlineVacuum.Phase != "pristine" || stats.LastOnlineVacuum != d.VacuumOnlineStats() {
+		t.Fatalf("unexpected worker attempt: %+v", stats)
+	}
+}

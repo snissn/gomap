@@ -2998,7 +2998,9 @@ func (db *DB) compactIndex(allowClosing bool) error {
 
 // VacuumIndexOnline rebuilds the user index into a new file and swaps it in with
 // a short writer pause. Disk space from the old index is reclaimed once any old
-// snapshots/iterators drain.
+// snapshots/iterators drain. If this open initialized the database and it is
+// still at its initial publication after checkpointing, vacuum succeeds without
+// replacing the index. VacuumOnlineStats reports WorkCompleted false in that case.
 func (db *DB) VacuumIndexOnline(ctx context.Context) error {
 	return db.vacuumIndexOnline(ctx, false)
 }

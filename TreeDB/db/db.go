@@ -322,6 +322,9 @@ type DB struct {
 	combineStopCh                   chan struct{}
 	combineDoneCh                   chan struct{}
 	vacuumInProgress                atomic.Bool
+	// initializedThisOpen distinguishes a new index from a recovered index
+	// with an unusable alternate slot. Immutable after Open.
+	initializedThisOpen bool
 	// vacuumCutoverInProgress is narrower than vacuumInProgress: online vacuum
 	// keeps accepting ordinary durable publications while it builds the
 	// replacement, then raises this gate only while it seals and installs the
@@ -4601,10 +4604,14 @@ func (db *DB) recover() error {
 		if db.readOnly {
 			return errors.New("read-only open requires an existing index with meta pages")
 		}
+		var err error
 		if idx.primary != nil {
-			return db.initializeDurablePrimaryV5(idx)
+			err = db.initializeDurablePrimaryV5(idx)
+		} else {
+			err = db.initializeDurableRootV1(idx)
 		}
-		return db.initializeDurableRootV1(idx)
+		db.initializedThisOpen = err == nil
+		return err
 	}
 
 	if idx.primary != nil {

@@ -1577,7 +1577,13 @@ func (db *DB) compactStorageVacuumIndexOnlineWithOwner(ctx context.Context, lock
 			}
 		}
 	}
-	return db.vacuumIndexOnline(ctx, lockMaintenance)
+	// CompactStorage uses success as proof of replacement before releasing
+	// its leaf guard. A pristine online attempt cannot supply that proof.
+	stats, err := db.vacuumIndexOnlineWithStats(ctx, lockMaintenance)
+	if err == nil && !stats.WorkCompleted {
+		return errVacuumRequiresTwoSlots
+	}
+	return err
 }
 
 func compactStorageCompactionFlags(opts CompactStorageOptions, debt CompactStorageDebt) (fullyCompacted bool, policyFullyCompacted bool, byteMinimized bool) {
