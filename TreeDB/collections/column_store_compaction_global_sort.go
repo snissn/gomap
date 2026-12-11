@@ -2026,6 +2026,13 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		return stats, true, nil
 	}
 	forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+	if len(gens) == 1 && forceRecompress && opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
+		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0])
+		if err != nil {
+			return stats, true, err
+		}
+		forceRecompress = need
+	}
 	if len(gens) == 1 && !forceRecompress {
 		return stats, true, nil
 	}
@@ -2256,14 +2263,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		prepCfg := state.cfg.copy()
 		prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 		prepCfg.ActiveManifest = &prevIdentity
-		allowCompactionZSTD := false
-		if opts.TypedColumnCompression != "" {
-			if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-				allowCompactionZSTD = true
-			} else {
-				prepCfg.TypedColumnCompression = opts.TypedColumnCompression
-			}
-		}
+		allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
 		prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, rowView)
 		if err != nil {
 			return err

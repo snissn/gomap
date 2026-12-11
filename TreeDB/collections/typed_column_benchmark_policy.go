@@ -49,28 +49,94 @@ func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCom
 	if opts == nil {
 		return nil
 	}
-	var compression typedcolumn.Compression
+	var autoProfile typedcolumn.AutoCodecProfile
+	autoProfileResolved := false
+	resolveAutoProfile := func() (typedcolumn.AutoCodecProfile, error) {
+		if autoProfileResolved {
+			return autoProfile, nil
+		}
+		parsed, err := typedcolumn.ParseAutoCodecProfile(cfg.AutoCodecProfile)
+		if err != nil {
+			return 0, fmt.Errorf("%w: invalid auto_codec_profile %q: %v", errTypedColumnProductionLayoutUnsupported, cfg.AutoCodecProfile, err)
+		}
+		if cfg.CompressionPolicy == TypedColumnTieredAutoCodec {
+			// L0 ingest under TypedColumnTieredAutoCodec uses AutoCodecSpeed
+			// (MinLZ-first). L1 compaction clears CompressionPolicy on its prep
+			// config so it resolves cfg.AutoCodecProfile (default Balanced).
+			autoProfile = typedcolumn.AutoCodecSpeed
+		} else {
+			autoProfile = parsed
+		}
+		autoProfileResolved = true
+		return autoProfile, nil
+	}
+
 	if allowCompactionZSTD {
-		compression = typedcolumn.CompressionZSTD
+		opts.DefaultCompression = typedcolumn.CompressionZSTD
+		opts.DefaultCompressionSet = true
+		opts.DefaultCompressionOnlySupported = true
+		opts.AutoCodec = false
+		opts.AutoCodecOptions = typedcolumn.AutoCodecOptions{}
 	} else {
-		var err error
-		compression, err = parseColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression)
+		canonicalComp, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression)
 		if err != nil {
 			return err
 		}
+		if canonicalComp == ColumnStoreTypedColumnCompressionAuto {
+			profile, err := resolveAutoProfile()
+			if err != nil {
+				return err
+			}
+			opts.DefaultCompression = typedcolumn.CompressionNone
+			opts.DefaultCompressionSet = false
+			opts.DefaultCompressionOnlySupported = true
+			opts.AutoCodec = true
+			opts.AutoCodecOptions = typedcolumn.AutoCodecOptions{Profile: profile}
+		} else {
+			compression, err := parseColumnStoreTypedColumnCompression("typed_column_compression", canonicalComp)
+			if err != nil {
+				return err
+			}
+			opts.DefaultCompression = compression
+			opts.DefaultCompressionSet = true
+			opts.DefaultCompressionOnlySupported = true
+			opts.AutoCodec = false
+			opts.AutoCodecOptions = typedcolumn.AutoCodecOptions{}
+		}
 	}
-	sectionCompression, err := parseColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression)
+
+	canonicalSection, err := canonicalColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression)
 	if err != nil {
 		return err
 	}
-	if allowCompactionZSTD && sectionCompression != typedcolumn.CompressionNone {
-		sectionCompression = typedcolumn.CompressionZSTD
+	if allowCompactionZSTD {
+		if canonicalSection == ColumnStoreTypedColumnCompressionNone {
+			opts.SectionCompression = typedcolumn.CompressionNone
+		} else {
+			opts.SectionCompression = typedcolumn.CompressionZSTD
+		}
+		opts.SectionCompressionSet = true
+		opts.SectionAutoCodec = false
+		opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{}
+	} else if canonicalSection == ColumnStoreTypedColumnCompressionAuto {
+		profile, err := resolveAutoProfile()
+		if err != nil {
+			return err
+		}
+		opts.SectionCompression = typedcolumn.CompressionNone
+		opts.SectionCompressionSet = false
+		opts.SectionAutoCodec = true
+		opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{Profile: profile}
+	} else {
+		sectionCompression, err := parseColumnStoreTypedColumnCompression("typed_column_section_compression", canonicalSection)
+		if err != nil {
+			return err
+		}
+		opts.SectionCompression = sectionCompression
+		opts.SectionCompressionSet = true
+		opts.SectionAutoCodec = false
+		opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{}
 	}
-	opts.DefaultCompression = compression
-	opts.DefaultCompressionSet = true
-	opts.DefaultCompressionOnlySupported = true
-	opts.SectionCompression = sectionCompression
-	opts.SectionCompressionSet = true
 	return nil
 }
 
@@ -88,8 +154,12 @@ func applyTypedColumnBenchmarkPolicyFromEnv(cfg ColumnStoreConfig, opts *typedCo
 			opts.DefaultCompression = compression
 			opts.DefaultCompressionSet = true
 			opts.DefaultCompressionOnlySupported = false
+			opts.AutoCodec = false
+			opts.AutoCodecOptions = typedcolumn.AutoCodecOptions{}
 			opts.SectionCompression = compression
 			opts.SectionCompressionSet = true
+			opts.SectionAutoCodec = false
+			opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{}
 			active = true
 		}
 	}
@@ -101,6 +171,8 @@ func applyTypedColumnBenchmarkPolicyFromEnv(cfg ColumnStoreConfig, opts *typedCo
 		if set {
 			opts.SectionCompression = compression
 			opts.SectionCompressionSet = true
+			opts.SectionAutoCodec = false
+			opts.SectionAutoCodecOptions = typedcolumn.AutoCodecOptions{}
 			active = true
 		}
 	}
@@ -182,6 +254,8 @@ func canonicalColumnStoreTypedColumnCompression(name string, raw ColumnStoreType
 		return ColumnStoreTypedColumnCompressionLZ4, nil
 	case "minlz":
 		return TypedColumnCompressionMinLZ, nil
+	case "auto":
+		return ColumnStoreTypedColumnCompressionAuto, nil
 	case "zstd":
 		if name == "typed_column_section_compression" {
 			return ColumnStoreTypedColumnCompressionZSTD, nil
@@ -201,6 +275,17 @@ func isDefaultColumnStoreTypedColumnCompression(raw ColumnStoreTypedColumnCompre
 	default:
 		return false
 	}
+}
+
+func canonicalColumnStoreAutoCodecProfile(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	profile, err := typedcolumn.ParseAutoCodecProfile(raw)
+	if err != nil {
+		return "", fmt.Errorf("collections: invalid auto_codec_profile %q: %w", raw, err)
+	}
+	return profile.String(), nil
 }
 
 func parseColumnStoreTypedColumnCompression(name string, raw ColumnStoreTypedColumnCompression) (typedcolumn.Compression, error) {

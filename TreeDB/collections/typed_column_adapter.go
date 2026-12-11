@@ -49,7 +49,7 @@ func preparedTypedBatchHasZSTDGranule(prepared *typedColumnAdapterPreparedBatch)
 	if prepared == nil {
 		return false
 	}
-	if prepared.Options.DefaultCompression == typedcolumn.CompressionZSTD {
+	if prepared.Options.AutoCodec || prepared.Options.DefaultCompression == typedcolumn.CompressionZSTD {
 		return true
 	}
 	for _, column := range prepared.Columns {
@@ -209,8 +209,12 @@ type typedColumnAdapterOptions struct {
 	DefaultCompression              typedcolumn.Compression
 	DefaultCompressionSet           bool
 	DefaultCompressionOnlySupported bool
+	AutoCodec                       bool
+	AutoCodecOptions                typedcolumn.AutoCodecOptions
 	SectionCompression              typedcolumn.Compression
 	SectionCompressionSet           bool
+	SectionAutoCodec                bool
+	SectionAutoCodecOptions         typedcolumn.AutoCodecOptions
 	LocatorSectionCompression       typedcolumn.Compression
 	LocatorSectionCompressionSet    bool
 	DictionarySectionCompression    typedcolumn.Compression
@@ -633,7 +637,7 @@ func typedColumnAdapterMapFieldWithOptions(field TypedStorageField, opts typedCo
 }
 
 func typedColumnAdapterDefinitionOptionsActive(opts typedColumnAdapterOptions) bool {
-	return opts.Int64EncodingSet || opts.DefaultCompressionSet
+	return opts.Int64EncodingSet || opts.DefaultCompressionSet || opts.AutoCodec
 }
 
 func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *typedcolumn.ColumnDefinition, opts typedColumnAdapterOptions) error {
@@ -651,7 +655,24 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 			return fmt.Errorf("%w: unsupported int64 encoding override %s", errTypedColumnProductionLayoutUnsupported, opts.Int64Encoding)
 		}
 	}
-	if opts.DefaultCompressionSet {
+	if opts.AutoCodec {
+		if opts.DefaultCompressionOnlySupported {
+			trialMinLZ := *def
+			trialMinLZ.Compression = typedcolumn.CompressionMinLZ
+			trialMinLZ.CompressionSet = true
+			trialZSTD := *def
+			trialZSTD.Compression = typedcolumn.CompressionZSTD
+			trialZSTD.CompressionSet = true
+			if validateTypedColumnProductionDefinition(field, trialMinLZ) == nil &&
+				validateTypedColumnProductionDefinition(field, trialZSTD) == nil {
+				def.Compression = typedcolumn.CompressionNone
+				def.CompressionSet = false
+			}
+		} else {
+			def.Compression = typedcolumn.CompressionNone
+			def.CompressionSet = false
+		}
+	} else if opts.DefaultCompressionSet {
 		if opts.DefaultCompressionOnlySupported {
 			trial := *def
 			trial.Compression = opts.DefaultCompression
@@ -669,7 +690,10 @@ func applyTypedColumnAdapterDefinitionOptions(field TypedStorageField, def *type
 
 func typedColumnAdapterPrimaryIDDefinition(opts typedColumnAdapterOptions) typedcolumn.ColumnDefinition {
 	compression := typedcolumn.CompressionNone
-	if opts.DefaultCompressionSet {
+	compressionSet := true
+	if opts.AutoCodec {
+		compressionSet = false
+	} else if opts.DefaultCompressionSet {
 		compression = opts.DefaultCompression
 	}
 	return typedcolumn.ColumnDefinition{
@@ -677,7 +701,7 @@ func typedColumnAdapterPrimaryIDDefinition(opts typedColumnAdapterOptions) typed
 		Type:           typedcolumn.ColumnTypeInt64,
 		Encoding:       typedcolumn.EncodingDeltaVarint,
 		Compression:    compression,
-		CompressionSet: true,
+		CompressionSet: compressionSet,
 		StatsDisabled:  true,
 	}
 }
@@ -1575,6 +1599,15 @@ func buildTypedColumnAdapterPartFromPreparedBatch(prepared *typedColumnAdapterPr
 	if err != nil {
 		return nil, err
 	}
+	if opts.AutoCodec {
+		synced := append([]typedColumnAdapterColumn(nil), columns...)
+		for i := range synced {
+			if built, ok := part.Columns[synced[i].Definition.Name]; ok {
+				synced[i].Definition.Compression = built.Definition.Compression
+			}
+		}
+		columns = synced
+	}
 	metrics.PartBuild += time.Since(partBuildStart)
 	return &typedColumnAdapterPart{Options: opts, Columns: columns, Part: part, Dictionary: typedColumnAdapterDictionaries(columns), Metrics: metrics}, nil
 }
@@ -1603,9 +1636,13 @@ func typedColumnAdapterPartOptions(opts typedColumnAdapterOptions, columns []typ
 		LogicalPrimaryKey: typedcolumn.LogicalPrimaryKey{
 			Columns: []string{typedColumnAdapterPrimaryIDColumn},
 		},
-		SortKey:     typedcolumn.SortKey{Columns: sortKey},
-		PartPolicy:  typedcolumn.ColumnPartPolicy{RowsPerGranule: rowsPerGranule, AdaptiveMarkSizing: opts.AdaptiveMarkSizing, OmitContiguousLocatorMap: opts.OmitContiguousLocatorMap},
-		Compression: typedcolumn.ColumnCompressionPolicy{Default: typedcolumn.CompressionNone},
+		SortKey:    typedcolumn.SortKey{Columns: sortKey},
+		PartPolicy: typedcolumn.ColumnPartPolicy{RowsPerGranule: rowsPerGranule, AdaptiveMarkSizing: opts.AdaptiveMarkSizing, OmitContiguousLocatorMap: opts.OmitContiguousLocatorMap},
+		Compression: typedcolumn.ColumnCompressionPolicy{
+			Default:          typedcolumn.CompressionNone,
+			AutoCodec:        opts.AutoCodec,
+			AutoCodecOptions: opts.AutoCodecOptions,
+		},
 	}, nil
 }
 
@@ -2022,7 +2059,10 @@ func (p *typedColumnAdapterPart) imageOptions() typedcolumn.ColumnPartImageOptio
 		}
 	}
 	imageOpts := typedcolumn.ColumnPartImageOptions{Dictionaries: p.Dictionary, LayoutLogicalTypes: logicalTypes, BuildCodec: p.Options.BuildCodec}
-	if p.Options.SectionCompressionSet {
+	if p.Options.SectionAutoCodec {
+		imageOpts.SectionAutoCodec = true
+		imageOpts.SectionAutoCodecOptions = p.Options.SectionAutoCodecOptions
+	} else if p.Options.SectionCompressionSet {
 		imageOpts.SectionCompression = p.Options.SectionCompression
 	}
 	if p.Options.LocatorSectionCompressionSet {
