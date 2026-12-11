@@ -477,9 +477,6 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 	}
 
 	meta := w.rawWritevMeta[:0]
-	if cap(meta) < 4096 {
-		meta = make([]byte, 0, 4096)
-	}
 	defer func() {
 		w.rawWritevMeta = meta[:0]
 	}()
@@ -535,6 +532,69 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 			}
 		}
 
+		totalLen := HeaderSize + bodyLen
+		if w.f != nil {
+			max := w.appendMax
+			if max <= 0 {
+				max = defaultBufferSize
+			}
+			if totalLen <= max {
+				if len(w.appendBuf)+totalLen > max {
+					if err := w.flushAppendBuf(); err != nil {
+						return nil, FrameStats{}, err
+					}
+				}
+				base := len(w.appendBuf)
+				needed := base + totalLen
+				if cap(w.appendBuf) < needed {
+					w.ensureAppendBufCap(w.nextAppendBufCap(needed, max))
+				}
+				w.appendBuf = w.appendBuf[:needed]
+				frame := w.appendBuf[base:needed]
+				header := frame[:HeaderSize]
+				prefix := frame[HeaderSize : HeaderSize+prefixLen]
+
+				header[4] = Version
+				header[5] = recordFlagGrouped
+				header[6] = 0
+				header[7] = 0
+				binary.LittleEndian.PutUint64(header[8:16], 0)
+				binary.LittleEndian.PutUint32(header[16:20], uint32(bodyLen))
+
+				prefixOff := 0
+				prefix[prefixOff] = FrameVersion
+				prefix[prefixOff+1] = 0
+				prefix[prefixOff+2] = byte(kFrame)
+				prefix[prefixOff+3] = 0
+				binary.LittleEndian.PutUint64(prefix[prefixOff+4:prefixOff+12], 0)
+				prefixOff += FrameHeaderSize
+				for i := 0; i < kFrame; i++ {
+					binary.LittleEndian.PutUint64(prefix[prefixOff:prefixOff+8], frameRecords[i].RID)
+					prefixOff += 8
+				}
+				for i := 0; i < kFrame+1; i++ {
+					binary.LittleEndian.PutUint32(prefix[prefixOff:prefixOff+4], offsets[i])
+					prefixOff += 4
+				}
+
+				valOff := HeaderSize + prefixLen
+				for i := 0; i < kFrame; i++ {
+					valOff += copy(frame[valOff:], frameRecords[i].Value)
+				}
+				sum := crc.Checksum(frame[4:])
+				binary.LittleEndian.PutUint32(header[0:4], sum)
+
+				if len(w.appendBuf) >= max {
+					if err := w.flushAppendBuf(); err != nil {
+						return nil, FrameStats{}, err
+					}
+				}
+				w.size += int64(totalLen)
+				pos = end
+				continue
+			}
+		}
+
 		metaNeed := HeaderSize + prefixLen
 		if cap(meta) < metaNeed {
 			meta = make([]byte, metaNeed)
@@ -586,7 +646,7 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 				return nil, FrameStats{}, err
 			}
 		}
-		w.size += int64(HeaderSize + bodyLen)
+		w.size += int64(totalLen)
 
 		pos = end
 	}

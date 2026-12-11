@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -149,6 +150,10 @@ const (
 	largePayloadDictPreferRelRatioMax     = 0.35
 	largePayloadDictPreferHugeRelRatioMax = 0.20
 	vlogAutoThroughputParityRatioGate     = 1.01
+	// Explicit compression-off WAL-off grouping bounds raw frame payload bytes so
+	// small/medium values (<= 16 KiB) still coalesce up to MaxFrameK (255), while
+	// large values (e.g. 256 KiB) cap verified-read CRC work at 4 MiB per frame.
+	vlogCompressionOffMaxRawFramePayloadBytes = 4 << 20
 )
 
 func normalizeVlogCompressionMode(v uint8) vlogCompressionMode {
@@ -2098,6 +2103,21 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 	case db != nil:
 		if cur := int(db.valueLogDictCurrentK.Load()); cur > 1 {
 			k = cur
+		} else if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionOff {
+			// Explicit compression-off mode should still coalesce records into grouped
+			// uncompressed frames (bounded by the payload-byte ceiling, max record
+			// size, durable byte target, or live leaf-log cap) instead of falling back
+			// to small default raw K=8/16.
+			k = valuelog.MaxFrameK
+			if maxPayloadBytes > 0 && !db.isLiveLeafLogLane(l) {
+				maxKByPayload := vlogCompressionOffMaxRawFramePayloadBytes / maxPayloadBytes
+				if maxKByPayload < 1 {
+					maxKByPayload = 1
+				}
+				if k > maxKByPayload {
+					k = maxKByPayload
+				}
+			}
 		} else {
 			k = 8
 			if db.disableJournal && db.forceValueLogPointers {
@@ -2124,6 +2144,24 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 		}
 		if k > maxK {
 			k = maxK
+		}
+	}
+	if limits.MaxRecordSize > 0 && maxPayloadBytes > 0 {
+		// Bound raw grouping so HeaderSize + FrameHeaderSize + 4 + k*(12 + maxPayloadBytes)
+		// (plus any encryption envelope overhead) never exceeds limits.MaxRecordSize.
+		const frameOverhead = int64(valuelog.HeaderSize + valuelog.FrameHeaderSize + 4)
+		var encOverhead int64
+		if db != nil && db.frameCipher != nil {
+			encOverhead = 64
+		}
+		perRecord := int64(maxPayloadBytes) + 12
+		avail := limits.MaxRecordSize - frameOverhead - encOverhead
+		maxKByRecordSize := int(avail / perRecord)
+		if maxKByRecordSize < 1 {
+			maxKByRecordSize = 1
+		}
+		if k > maxKByRecordSize {
+			k = maxKByRecordSize
 		}
 	}
 	return db.clampLiveLeafLogFrameK(l, k)

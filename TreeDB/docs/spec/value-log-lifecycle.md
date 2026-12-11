@@ -104,8 +104,14 @@ command append/sync durability; that is distinct from WAL-off benchmark ingest a
 eligible for this byte bound.
 
 This reduces whole-record CRC read amplification without skipping verification
-or caching a prior verification result. WAL-off benchmark ingest retains its existing
-throughput grouping, and the dedicated outer-leaf lane retains its own K policy.
+or caching a prior verification result. Explicit `ValueLogCompressionOff`
+coalesces non-leaf raw batches up to `valuelog.MaxFrameK` (255 records),
+bounded by a 4 MiB WAL-off benchmark/ingest payload-byte ceiling,
+`limits.MaxRecordSize` (including frame header, RID/offset metadata, and
+encryption envelope overhead), the durable/command-WAL byte target when WAL
+protection is active, any explicit `valueLogDictCurrentK` override, and the
+dedicated outer-leaf lane's own K cap (`leafLogBlockMaxK = 8`). Other WAL-off
+benchmark ingest paths retain their existing throughput grouping.
 Dictionary/block compression and their writer-level keep/reject decisions retain
 their existing grouping policies. In particular, an initial auto/balanced
 forced-pointer block batch may bootstrap a larger compressed group, reject the

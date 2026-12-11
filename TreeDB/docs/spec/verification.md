@@ -1418,6 +1418,19 @@ Coverage:
   - `TestReopenVerify_InternalBaseDelta_WALOn_Checkpoint`
   - `TestValuePlacement_PerDomainThreshold_ReopenDurability`
 
+- `TreeDB/caching/vlog_compression_off_grouped_test.go`:
+  - `TestVlogCompressionOff_ChooseRawWriteK_UsesGroupedFrames` verifies
+    compression-off raw grouping across WAL-off benchmark/ingest (`MaxFrameK`,
+    4 MiB payload ceiling for 256 KiB values, `limits.MaxRecordSize` clamp,
+    explicit `valueLogDictCurrentK` override), live `leaf_vlog` cap, durable
+    byte-target sizing, and external command-WAL mode.
+  - `TestVlogCompressionOff_LargeBatchRespectsMaxRecordSize` writes 128 × 1 MiB
+    values with WAL disabled and `ValueLogCompressionOff` and verifies readback
+    without `valuelog.ErrRecordTooLarge`.
+  - `TestVlogCompressionOff_GroupedFrames_ReopenGCCompactVerify` exercises
+    grouped uncompressed frames across reopen, `ValueLogGC`, `CompactStorage`,
+    and `IntegrityVerify` corruption detection for both `leaf_vlog` and
+    forced-pointer `value_vlog`.
 - `TreeDB/caching/vlog_raw_read_amplification_test.go`:
   - `TestValueLogRawFrames_DurableSizingAndFallback` checks persisted raw grouping
     for ordinary and queued planners, small/mixed/oversized values, configured
