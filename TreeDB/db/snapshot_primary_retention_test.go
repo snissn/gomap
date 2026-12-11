@@ -133,7 +133,7 @@ func TestPrimarySnapshotPhysicalOwnerSurvivesDBCloseAndLastRead(t *testing.T) {
 				t.Fatal("snapshot close stole active read physical owner")
 			}
 			s.endRead(readStripe)
-			if !a.MetadataOwner().PhysicalClosed() || owner.refs != 0 || s.primaryOwner != nil || s.primaryRoot != nil || budget.Stats().ExternalBytes != 0 {
+			if !a.MetadataOwner().PhysicalClosed() || owner.refs != 0 || (s.snapshotBody != nil && (s.primaryOwner != nil || s.primaryRoot != nil)) || budget.Stats().ExternalBytes != 0 {
 				t.Fatal("last read did not finish physical owner and governor")
 			}
 			if err = s.Close(); err != nil || budget.Stats().ExternalBytes != 0 {

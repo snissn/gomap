@@ -286,7 +286,7 @@ func TestPrimaryClosedIteratorDetachesOriginalRootV6(t *testing.T) {
 			if e = s.Close(); e != nil {
 				t.Fatal(e)
 			}
-			if s.state != nil || s.primaryRoot != nil || s.idx != nil {
+			if s.snapshotBody != nil && (s.state != nil || s.primaryRoot != nil || s.idx != nil) {
 				t.Fatal("Snapshot did not finish after iterator close")
 			}
 			// Advance both fixed slots and their parents; a closed retained handle must

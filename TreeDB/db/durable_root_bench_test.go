@@ -602,7 +602,7 @@ func (f *primaryBorrowedCohortFixture) retention(tb testing.TB) map[string]int64
 		cost["last-reader-cleanup-ns"] = time.Since(start).Nanoseconds()
 		// The descriptor scope is still a real governor/physical callback edge.
 		cost["scope-after-reader-governor-bytes"] = int64(f.budget.Stats().ExternalBytes)
-		if loan.snapshot.primaryOwner != nil || loan.snapshot.treePager != nil {
+		if loan.snapshot.snapshotBody != nil && (loan.snapshot.primaryOwner != nil || loan.snapshot.treePager != nil) {
 			return fmt.Errorf("original reader cleanup did not complete")
 		}
 		gc, err = f.db.ValueLogGC(context.Background(), ValueLogGCOptions{})

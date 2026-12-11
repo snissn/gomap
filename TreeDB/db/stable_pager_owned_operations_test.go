@@ -42,7 +42,7 @@ func TestOwnedPagerOperationWaitsForActualSnapshotFinalization(t *testing.T) {
 		t.Fatal("retained Snapshot state lost")
 	}
 	snapshot.endRead(readStripe)
-	if snapshot.treePager != nil || snapshot.treeRoot != 0 || len(snapshot.rootTrees) != 0 {
+	if snapshot.snapshotBody != nil && (snapshot.treePager != nil || snapshot.treeRoot != 0 || len(snapshot.rootTrees) != 0) {
 		t.Fatal("actual completed capture retained tree/pager aliases after refund")
 	}
 	if got := db.stableIndexCaptures.Load(); got != 0 {
