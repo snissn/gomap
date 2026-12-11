@@ -10,37 +10,48 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-const mergingIteratorMaxPooledHeapCap = 64
+const (
+	mergingIteratorMaxPooledHeapCap = 64
+	mergingHeapFreeListMax          = 64
+)
 
-var mergingHeapPool = sync.Pool{
-	New: func() any {
-		h := make(iteratorHeap, 0, 8)
-		return &h
-	},
+var (
+	mergingHeapPoolMu   sync.Mutex
+	mergingHeapFreeList []iteratorHeap
+)
+
+func getMergingHeap(minCap int) iteratorHeap {
+	mergingHeapPoolMu.Lock()
+	if n := len(mergingHeapFreeList); n > 0 {
+		h := mergingHeapFreeList[n-1]
+		mergingHeapFreeList[n-1] = nil
+		mergingHeapFreeList = mergingHeapFreeList[:n-1]
+		mergingHeapPoolMu.Unlock()
+		if cap(h) >= minCap {
+			return h[:0]
+		}
+		// Keep the smaller buffer out of the way; allocate a larger one below.
+	} else {
+		mergingHeapPoolMu.Unlock()
+	}
+	if minCap < 8 {
+		minCap = 8
+	}
+	return make(iteratorHeap, 0, minCap)
 }
 
-func getMergingHeap(minCap int) (*iteratorHeap, iteratorHeap) {
-	box := mergingHeapPool.Get().(*iteratorHeap)
-	h := (*box)[:0]
-	if cap(h) < minCap {
-		h = make(iteratorHeap, 0, minCap)
-		*box = h
-	}
-	return box, h
-}
-
-func putMergingHeap(box *iteratorHeap, h iteratorHeap) {
-	if box == nil {
-		return
-	}
+func putMergingHeap(h iteratorHeap) {
 	if cap(h) == 0 || cap(h) > mergingIteratorMaxPooledHeapCap {
-		*box = nil
 		return
 	}
 	full := h[:cap(h)]
 	clear(full)
-	*box = full[:0]
-	mergingHeapPool.Put(box)
+	h = full[:0]
+	mergingHeapPoolMu.Lock()
+	if len(mergingHeapFreeList) < mergingHeapFreeListMax {
+		mergingHeapFreeList = append(mergingHeapFreeList, h)
+	}
+	mergingHeapPoolMu.Unlock()
 }
 
 // Iterator represents a generic iterator that yields key-value pairs.
@@ -214,11 +225,11 @@ func (h *iteratorHeap) down(i0, n int) bool {
 type MergingIterator struct {
 	sources        []IteratorSource
 	h              iteratorHeap
-	hBox           *iteratorHeap
 	cur            heapItem
 	hasCur         bool
 	valid          bool
 	forwardAligned bool
+	pooledHeap     bool
 	closed         bool
 	err            error
 	start          []byte
@@ -264,13 +275,12 @@ func NewMergingIterator(sources []IteratorSource, start, end []byte) Iterator {
 		return NewTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
 	}
 
-	hBox, h := getMergingHeap(len(sources))
 	mi := &MergingIterator{
-		sources: sources,
-		h:       h,
-		hBox:    hBox,
-		start:   start,
-		end:     end,
+		sources:    sources,
+		h:          getMergingHeap(len(sources)),
+		pooledHeap: true,
+		start:      start,
+		end:        end,
 	}
 	mi.rebuildHeap()
 	mi.advance()
@@ -559,12 +569,11 @@ func (mi *MergingIterator) Close() error {
 			}
 		}
 	}
-	if mi.hBox != nil {
-		hBox := mi.hBox
+	if mi.pooledHeap {
 		h := mi.h
-		mi.hBox = nil
+		mi.pooledHeap = false
 		mi.h = nil
-		putMergingHeap(hBox, h)
+		putMergingHeap(h)
 	} else {
 		mi.h = nil
 	}

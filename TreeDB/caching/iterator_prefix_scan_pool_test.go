@@ -188,9 +188,15 @@ func TestPrefixScanIterator_EquivalenceAndDoubleClose(t *testing.T) {
 }
 
 func TestPrefixScanIterator_EmptyInRangeMemtablesBypassMerge(t *testing.T) {
-	backend := NewMockBackend()
+	backend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("backend open: %v", err)
+	}
+	defer backend.Close()
 	for i := 10; i < 20; i++ {
-		backend.Set([]byte(fmt.Sprintf("k/%04d", i)), []byte("backend"))
+		if err := backend.Set([]byte(fmt.Sprintf("k/%04d", i)), []byte("backend")); err != nil {
+			t.Fatalf("backend set: %v", err)
+		}
 	}
 
 	db, err := Open(t.TempDir(), backend, Options{

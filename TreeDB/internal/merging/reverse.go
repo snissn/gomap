@@ -9,35 +9,42 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-var reverseMergingHeapPool = sync.Pool{
-	New: func() any {
-		h := make(reverseIteratorHeap, 0, 8)
-		return &h
-	},
+var (
+	reverseMergingHeapPoolMu   sync.Mutex
+	reverseMergingHeapFreeList []reverseIteratorHeap
+)
+
+func getReverseMergingHeap(minCap int) reverseIteratorHeap {
+	reverseMergingHeapPoolMu.Lock()
+	if n := len(reverseMergingHeapFreeList); n > 0 {
+		h := reverseMergingHeapFreeList[n-1]
+		reverseMergingHeapFreeList[n-1] = nil
+		reverseMergingHeapFreeList = reverseMergingHeapFreeList[:n-1]
+		reverseMergingHeapPoolMu.Unlock()
+		if cap(h) >= minCap {
+			return h[:0]
+		}
+	} else {
+		reverseMergingHeapPoolMu.Unlock()
+	}
+	if minCap < 8 {
+		minCap = 8
+	}
+	return make(reverseIteratorHeap, 0, minCap)
 }
 
-func getReverseMergingHeap(minCap int) (*reverseIteratorHeap, reverseIteratorHeap) {
-	box := reverseMergingHeapPool.Get().(*reverseIteratorHeap)
-	h := (*box)[:0]
-	if cap(h) < minCap {
-		h = make(reverseIteratorHeap, 0, minCap)
-		*box = h
-	}
-	return box, h
-}
-
-func putReverseMergingHeap(box *reverseIteratorHeap, h reverseIteratorHeap) {
-	if box == nil {
-		return
-	}
+func putReverseMergingHeap(h reverseIteratorHeap) {
 	if cap(h) == 0 || cap(h) > mergingIteratorMaxPooledHeapCap {
-		*box = nil
 		return
 	}
 	full := h[:cap(h)]
 	clear(full)
-	*box = full[:0]
-	reverseMergingHeapPool.Put(box)
+	h = full[:0]
+	reverseMergingHeapPoolMu.Lock()
+	if len(reverseMergingHeapFreeList) < mergingHeapFreeListMax {
+		reverseMergingHeapFreeList = append(reverseMergingHeapFreeList, h)
+	}
+	reverseMergingHeapPoolMu.Unlock()
 }
 
 type reverseHeapItem struct {
@@ -120,16 +127,16 @@ func (h *reverseIteratorHeap) down(i0, n int) bool {
 
 // ReverseMergingIterator merges multiple reverse-sorted iterators.
 type ReverseMergingIterator struct {
-	sources []IteratorSource
-	h       reverseIteratorHeap
-	hBox    *reverseIteratorHeap
-	cur     reverseHeapItem
-	hasCur  bool
-	valid   bool
-	closed  bool
-	err     error
-	start   []byte
-	end     []byte
+	sources    []IteratorSource
+	h          reverseIteratorHeap
+	cur        reverseHeapItem
+	hasCur     bool
+	valid      bool
+	pooledHeap bool
+	closed     bool
+	err        error
+	start      []byte
+	end        []byte
 }
 
 // ReverseAllocationSizes and the fixed constructor mirror the forward COW
@@ -156,13 +163,12 @@ func NewReverseMergingIterator(sources []IteratorSource, start, end []byte) Iter
 		return NewReverseTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
 	}
 
-	hBox, h := getReverseMergingHeap(len(sources))
 	mi := &ReverseMergingIterator{
-		sources: sources,
-		h:       h,
-		hBox:    hBox,
-		start:   start,
-		end:     end,
+		sources:    sources,
+		h:          getReverseMergingHeap(len(sources)),
+		pooledHeap: true,
+		start:      start,
+		end:        end,
 	}
 	mi.rebuildHeap()
 	mi.advance()
@@ -382,12 +388,11 @@ func (mi *ReverseMergingIterator) Close() error {
 			}
 		}
 	}
-	if mi.hBox != nil {
-		hBox := mi.hBox
+	if mi.pooledHeap {
 		h := mi.h
-		mi.hBox = nil
+		mi.pooledHeap = false
 		mi.h = nil
-		putReverseMergingHeap(hBox, h)
+		putReverseMergingHeap(h)
 	} else {
 		mi.h = nil
 	}
