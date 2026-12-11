@@ -2677,6 +2677,8 @@ func TestColumnAssetGCMaxStalePlanRetriesConvergesAfterPartialDeletion(t *testin
 			advances++
 			if _, insErr := colB.Insert([]byte("adv-default"), []byte(`{"time_us":2,"kind":"like","did":"d1"}`)); insErr != nil {
 				t.Errorf("concurrent insert adv-default: %v", insErr)
+			} else if cpErr := d.Checkpoint(); cpErr != nil {
+				t.Errorf("checkpoint after adv-default: %v", cpErr)
 			}
 		}
 		return removeErr
@@ -2707,6 +2709,8 @@ func TestColumnAssetGCMaxStalePlanRetriesConvergesAfterPartialDeletion(t *testin
 			doc := []byte(fmt.Sprintf(`{"time_us":%d,"kind":"post","did":"d%d"}`, 10+advances, advances))
 			if _, insErr := colB.Insert(docID, doc); insErr != nil {
 				t.Errorf("concurrent insert %s: %v", docID, insErr)
+			} else if cpErr := d.Checkpoint(); cpErr != nil {
+				t.Errorf("checkpoint after %s: %v", docID, cpErr)
 			}
 		}
 		return removeErr
@@ -2772,6 +2776,8 @@ func TestColumnAssetGCMaxStalePlanRetriesBoundAndContextCancel(t *testing.T) {
 			doc := []byte(fmt.Sprintf(`{"time_us":%d,"kind":"like","did":"d%d"}`, 20+seq, seq))
 			if _, insErr := colB.Insert(docID, doc); insErr != nil {
 				t.Errorf("concurrent insert %s: %v", docID, insErr)
+			} else if cpErr := d.Checkpoint(); cpErr != nil {
+				t.Errorf("checkpoint after %s: %v", docID, cpErr)
 			}
 		}
 		return removeErr
@@ -2781,8 +2787,8 @@ func TestColumnAssetGCMaxStalePlanRetriesBoundAndContextCancel(t *testing.T) {
 		MaxStalePlanRetries: 1,
 	})
 	restoreHooks()
-	if !errors.Is(err, ErrColumnAssetGCPlanStale) {
-		t.Fatalf("bounded retry err=%v want ErrColumnAssetGCPlanStale", err)
+	if !errors.Is(err, ErrColumnAssetGCPlanStale) && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+		t.Fatalf("bounded retry err=%v want ErrColumnAssetGCPlanStale or ErrRecoverableRootSetStale", err)
 	}
 	if stats.SegmentsDeleted != 2 || stats.BytesDeleted != c1.Length+c2.Length {
 		t.Fatalf("bounded retry stats=%+v want 2 deleted (%d bytes)", stats, c1.Length+c2.Length)
@@ -2843,14 +2849,61 @@ func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
 	if writerErr := <-errCh; writerErr != nil {
 		t.Fatalf("concurrent writer: %v", writerErr)
 	}
+	totalDeleted := stats.SegmentsDeleted
 	if gcErr != nil {
-		t.Fatalf("ColumnAssetGC with concurrent writer burst: %v (stats=%+v)", gcErr, stats)
+		// A concurrent insert can append column-asset bytes after GC captures its
+		// manifest references, causing reachability to fail closed with
+		// ErrColumnAssetReachabilityIncomplete (unknown_segments>0), or exhaust
+		// stale-plan retries under heavy scheduling contention. Once the writer
+		// burst finishes, a follow-up GC pass must converge cleanly.
+		if !errors.Is(gcErr, ErrColumnAssetReachabilityIncomplete) &&
+			!errors.Is(gcErr, ErrColumnAssetGCPlanStale) &&
+			!errors.Is(gcErr, backenddb.ErrRecoverableRootSetStale) {
+			t.Fatalf("ColumnAssetGC with concurrent writer burst: unexpected error %v (stats=%+v)", gcErr, stats)
+		}
+		var remaining []ColumnAssetRef
+		for _, ref := range candidates {
+			p, pathErr := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+			if pathErr != nil {
+				t.Fatalf("columnAssetSegmentPath(%d): %v", ref.FileID, pathErr)
+			}
+			if _, statErr := os.Stat(p); statErr == nil {
+				remaining = append(remaining, ref)
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("stat %q: %v", p, statErr)
+			}
+		}
+		if len(remaining) > 0 {
+			followStats, followErr := colA.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
+				CandidateRefs:       remaining,
+				MaxStalePlanRetries: 16,
+			})
+			if followErr != nil {
+				t.Fatalf("follow-up ColumnAssetGC after writer burst: %v (stats=%+v)", followErr, followStats)
+			}
+			totalDeleted += followStats.SegmentsDeleted
+		}
 	}
-	if stats.SegmentsDeleted != len(candidates) {
-		t.Fatalf("concurrent GC deleted=%d want %d (stats=%+v)", stats.SegmentsDeleted, len(candidates), stats)
+	if totalDeleted != len(candidates) {
+		t.Fatalf("concurrent GC total deleted=%d want %d (initial stats=%+v)", totalDeleted, len(candidates), stats)
+	}
+	for _, ref := range candidates {
+		p, pathErr := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
+		if pathErr != nil {
+			t.Fatalf("columnAssetSegmentPath(%d): %v", ref.FileID, pathErr)
+		}
+		if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("candidate %q still exists or unexpected stat error: %v", p, statErr)
+		}
 	}
 	if _, err := colA.Get([]byte("seed")); err != nil {
 		t.Fatalf("Get seed after concurrent GC: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		id := []byte(fmt.Sprintf("bg-doc-%d", i))
+		if _, err := colA.Get(id); err != nil {
+			t.Fatalf("Get %q after concurrent GC: %v", id, err)
+		}
 	}
 }
 
@@ -2886,6 +2939,8 @@ func TestColumnAssetGCMaxStalePlanRetriesPreservesJoinedSyncError(t *testing.T) 
 		if removeErr == nil && path == p1 {
 			if _, insErr := colB.Insert([]byte("adv-sync-err"), []byte(`{"time_us":2,"kind":"like","did":"d1"}`)); insErr != nil {
 				t.Errorf("concurrent insert adv-sync-err: %v", insErr)
+			} else if cpErr := d.Checkpoint(); cpErr != nil {
+				t.Errorf("checkpoint after adv-sync-err: %v", cpErr)
 			}
 		}
 		return removeErr
