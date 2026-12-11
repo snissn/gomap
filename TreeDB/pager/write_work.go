@@ -91,6 +91,7 @@ func (p *Pager) writeViewWithWork(pageID uint64, data []byte, publication bool, 
 			break
 		}
 	}
+	p.invalidateInternalRouteLocal(pageID)
 	p.dirtyChunks.set(chunkIdx)
 	destination := p.chunks[chunkIdx][offset : offset+page.PageSize]
 	if publication {
@@ -235,6 +236,9 @@ func (p *Pager) writeOwnedSpanWithWork(first uint64, images [][]byte, durable, p
 		if old&mask == 0 || atomic.CompareAndSwapUint64(word, old, old&^mask) {
 			break
 		}
+	}
+	for i := range images {
+		p.invalidateInternalRouteLocal(first + uint64(i))
 	}
 	p.dirtyChunks.set(chunk)
 	destination := p.chunks[chunk][within : within+spanBytes]

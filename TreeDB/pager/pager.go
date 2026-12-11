@@ -40,6 +40,32 @@ type verifiedBitset struct {
 const verifiedChunkPages = 1 << 16 // 65536 pages per chunk (8KiB bitset)
 const verifiedChunkWords = verifiedChunkPages / 64
 
+const (
+	internalRouteCacheSize = 4096
+	internalRouteCacheMask = internalRouteCacheSize - 1
+)
+
+// InternalRouteEntry holds an immutable, key-agnostic, GC-friendly routing
+// table decoded from a verified B+Tree internal page whose children are all
+// pager page IDs (ChildRefPage). All slices are owned copies and never
+// reference mmap memory.
+type InternalRouteEntry struct {
+	PageID         uint64
+	Prefix         []byte
+	SuffixData     []byte
+	SuffixEnds     []uint16
+	Children       []uint64
+	FenceLow       []byte
+	FenceHigh      []byte
+	HasFenceBounds bool
+}
+
+type internalRouteCache [internalRouteCacheSize]atomic.Pointer[InternalRouteEntry]
+
+func internalRouteSlot(pageID uint64) uint64 {
+	return ((pageID * 11400714819323198485) >> 52) & internalRouteCacheMask
+}
+
 type OpenOptions struct {
 	// MmapPopulate enables MAP_POPULATE on Linux to pre-fault page tables for
 	// mmapped index chunks (best-effort; ignored on non-Linux).
@@ -91,6 +117,7 @@ type Pager struct {
 	immutableReadRoots primaryReadRootTableV6 // Single accountable address/custody index.
 	verified           atomic.Pointer[verifiedBitset]
 	verifyOnRead       atomic.Bool
+	internalRoutes     atomic.Pointer[internalRouteCache]
 
 	growMu       sync.Mutex
 	growStopOnce sync.Once
@@ -699,6 +726,7 @@ func (p *Pager) MarkUnverified(pageID uint64) {
 }
 
 func (p *Pager) markUnverifiedLocked(pageID uint64) {
+	p.invalidateInternalRouteLocal(p.pageIDBase + pageID)
 	p.ensureVerifiedCapacityLocked(pageID + 1)
 	vb := p.verified.Load()
 	if vb == nil {
@@ -730,6 +758,7 @@ func (p *Pager) SetPageCount(count uint64) {
 	if count < p.pageIDBase {
 		count = p.pageIDBase
 	}
+	p.ClearInternalRouteCache()
 	p.numPages.Store(count)
 	p.ensureVerifiedCapacityLocked(p.localPageCount(count))
 }
@@ -740,7 +769,10 @@ func (p *Pager) PageCount() uint64 {
 }
 
 // Close closes the pager and unmaps memory.
-func (p *Pager) Close() error { return p.closeOrdinaryPhysical() }
+func (p *Pager) Close() error {
+	p.ClearInternalRouteCache()
+	return p.closeOrdinaryPhysical()
+}
 
 // Truncate resizes the file to the specified number of pages.
 // Safety: Shrinking is forbidden. Only growing is allowed.
@@ -755,6 +787,7 @@ func (p *Pager) Truncate(targetPages uint64) error {
 	if targetPages < currentPages {
 		return fmt.Errorf("truncation (shrinking) is forbidden: current %d, target %d", currentPages, targetPages)
 	}
+	p.ClearInternalRouteCache()
 	return p.GrowTo(targetPages)
 }
 
@@ -890,6 +923,7 @@ func (p *Pager) GetForWrite(pageID uint64) ([]byte, error) {
 		return nil, ErrPageOutOfBounds
 	}
 	if chunkIdx/64 < len(p.dirtyChunks.words) && p.markUnverifiedFastRLocked(localID) {
+		p.invalidateInternalRouteLocal(pageID)
 		p.dirtyMu.Lock()
 		p.dirtyChunks.set(chunkIdx)
 		p.dirtyMu.Unlock()
@@ -1686,4 +1720,136 @@ func (p *Pager) PrimaryBankPageCount() uint64 {
 		return bank.PageCount()
 	}
 	return 0
+}
+
+// GetInternalRoute returns the cached decoded routing entry for pageID, or nil
+// on a cache miss. It is lock-free and performs zero allocations.
+func (p *Pager) GetInternalRoute(pageID uint64) *InternalRouteEntry {
+	if p == nil {
+		return nil
+	}
+	if pageID < PrimaryReadRootLocalBaseV6 && pageID >= p.pageIDBase {
+		c := p.internalRoutes.Load()
+		if c == nil {
+			return nil
+		}
+		entry := c[internalRouteSlot(pageID)].Load()
+		if entry != nil && entry.PageID == pageID {
+			return entry
+		}
+		return nil
+	}
+	return p.getInternalRouteSlow(pageID)
+}
+
+func (p *Pager) getInternalRouteSlow(pageID uint64) *InternalRouteEntry {
+	if isPrimaryBankID(pageID) {
+		if companion := p.primaryBanks.Load(); companion != nil {
+			return companion.GetInternalRoute(pageID - page.PrimaryBankNamespace)
+		}
+		if p.fallback != nil {
+			return p.fallback.GetInternalRoute(pageID)
+		}
+		return nil
+	}
+	if pageID >= PrimaryReadRootLocalBaseV6 && pageID < page.PrimaryBankNamespace {
+		return nil
+	}
+	if _, local := p.localPageID(pageID); !local {
+		if p.fallback != nil {
+			return p.fallback.GetInternalRoute(pageID)
+		}
+		return nil
+	}
+	c := p.internalRoutes.Load()
+	if c == nil {
+		return nil
+	}
+	entry := c[internalRouteSlot(pageID)].Load()
+	if entry != nil && entry.PageID == pageID {
+		return entry
+	}
+	return nil
+}
+
+// PutInternalRoute stores an immutable routing entry for pageID in the
+// direct-mapped lock-free cache. When pageID belongs to an attached primary
+// bank, the entry header is cloned with the bank-local page ID before
+// forwarding to the companion pager.
+func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
+	if p == nil || entry == nil {
+		return
+	}
+	if isPrimaryBankID(pageID) {
+		if companion := p.primaryBanks.Load(); companion != nil {
+			bankLocalID := pageID - page.PrimaryBankNamespace
+			cloned := *entry
+			cloned.PageID = bankLocalID
+			companion.PutInternalRoute(bankLocalID, &cloned)
+			return
+		}
+		if p.fallback != nil {
+			p.fallback.PutInternalRoute(pageID, entry)
+		}
+		return
+	}
+	if pageID >= PrimaryReadRootLocalBaseV6 && pageID < page.PrimaryBankNamespace {
+		return
+	}
+	if _, local := p.localPageID(pageID); !local {
+		if p.fallback != nil {
+			p.fallback.PutInternalRoute(pageID, entry)
+		}
+		return
+	}
+	if entry.PageID != pageID {
+		return
+	}
+	c := p.internalRoutes.Load()
+	if c == nil {
+		next := &internalRouteCache{}
+		if p.internalRoutes.CompareAndSwap(nil, next) {
+			c = next
+		} else {
+			c = p.internalRoutes.Load()
+			if c == nil {
+				return
+			}
+		}
+	}
+	c[internalRouteSlot(pageID)].Store(entry)
+}
+
+// InvalidateInternalRoute evicts any cached routing entry for pageID.
+func (p *Pager) InvalidateInternalRoute(pageID uint64) {
+	if p == nil {
+		return
+	}
+	if isPrimaryBankID(pageID) {
+		if companion := p.primaryBanks.Load(); companion != nil {
+			companion.InvalidateInternalRoute(pageID - page.PrimaryBankNamespace)
+		}
+		return
+	}
+	if pageID >= PrimaryReadRootLocalBaseV6 && pageID < page.PrimaryBankNamespace {
+		return
+	}
+	if _, local := p.localPageID(pageID); !local {
+		return
+	}
+	p.invalidateInternalRouteLocal(pageID)
+}
+
+func (p *Pager) invalidateInternalRouteLocal(pageID uint64) {
+	if c := p.internalRoutes.Load(); c != nil {
+		c[internalRouteSlot(pageID)].Store(nil)
+	}
+}
+
+// ClearInternalRouteCache drops all cached internal routing entries.
+func (p *Pager) ClearInternalRouteCache() {
+	if p == nil {
+		return
+	}
+	p.internalRoutes.Store(nil)
 }
