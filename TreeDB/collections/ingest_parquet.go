@@ -2585,53 +2585,6 @@ func approxColumnDeclaredValueBytes(val columnDeclaredValue) int64 {
 	}
 }
 
-func appendColumnDeclaredValueAsPlainID(dst []byte, val columnDeclaredValue) []byte {
-	if !val.Present || val.Null {
-		return dst
-	}
-	switch val.Type {
-	case ColumnStoreValueString:
-		return append(dst, val.String...)
-	case ColumnStoreValueInt8:
-		return strconv.AppendInt(dst, int64(val.Int8), 10)
-	case ColumnStoreValueInt16:
-		return strconv.AppendInt(dst, int64(val.Int16), 10)
-	case ColumnStoreValueInt32:
-		return strconv.AppendInt(dst, int64(val.Int32), 10)
-	case ColumnStoreValueInt64:
-		return strconv.AppendInt(dst, val.Int64, 10)
-	case ColumnStoreValueUint8:
-		return strconv.AppendUint(dst, uint64(val.Uint8), 10)
-	case ColumnStoreValueUint16:
-		return strconv.AppendUint(dst, uint64(val.Uint16), 10)
-	case ColumnStoreValueUint32:
-		return strconv.AppendUint(dst, uint64(val.Uint32), 10)
-	case ColumnStoreValueUint64:
-		return strconv.AppendUint(dst, val.Uint64, 10)
-	case ColumnStoreValueFloat32:
-		return strconv.AppendFloat(dst, float64(val.Float32), 'g', -1, 32)
-	case ColumnStoreValueDouble:
-		return strconv.AppendFloat(dst, val.Double, 'g', -1, 64)
-	case ColumnStoreValueBool:
-		if val.Bool {
-			return append(dst, "true"...)
-		}
-		return append(dst, "false"...)
-	case ColumnStoreValueBytes:
-		return appendParquetBase64Raw(dst, val.Bytes)
-	default:
-		return dst
-	}
-}
-
-func parquetIDLogicalMatchesDeclaredScalar(logical parquetLeafLogical) bool {
-	return logical == pqLogNone ||
-		logical == pqLogString ||
-		logical == pqLogJSON ||
-		logical == pqLogSignedInt ||
-		logical == pqLogUnsignedInt
-}
-
 func (w *ingestWorkerState) decodeParquetFlatAllDeclaredOnly(
 	plan *ingestParquetPlan,
 	cursors []parquetFlatColumnCursor,
@@ -2653,7 +2606,10 @@ func (w *ingestWorkerState) decodeParquetFlatAllDeclaredOnly(
 	for ti, node := range plan.topNodes {
 		colIdx := node.declaredColIdx
 		col := cols[colIdx]
-		if ti == plan.idTopIdx && !parquetIDLogicalMatchesDeclaredScalar(node.logical) {
+		if ti == plan.idTopIdx {
+			// Always derive storage _id from the source Parquet value before
+			// declared-column type coercion so distinct source IDs (e.g. string
+			// "001" vs "1" with declared int64 _id) never collide.
 			v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
 			if err != nil {
 				return nil, 0, err
@@ -2685,20 +2641,6 @@ func (w *ingestWorkerState) decodeParquetFlatAllDeclaredOnly(
 		}
 		declaredVals[colIdx] = val
 		approxBytes += approxColumnDeclaredValueBytes(val)
-		if ti == plan.idTopIdx && !val.Null && val.Present {
-			if col.ValueType == ColumnStoreValueString {
-				if val.String != "" {
-					*idScratch = append((*idScratch)[:0], val.String...)
-					explicitID = *idScratch
-				}
-			} else {
-				idBytes := appendColumnDeclaredValueAsPlainID((*idScratch)[:0], val)
-				if len(idBytes) > 0 {
-					*idScratch = idBytes
-					explicitID = idBytes
-				}
-			}
-		}
 	}
 	var id []byte
 	if len(explicitID) > 0 {
@@ -2852,51 +2794,31 @@ func (w *ingestWorkerState) encodeParquetFlatJSONDocAndDeclared(
 		if ti == plan.idTopIdx && node.kind == pqNodeLeaf && node.slotIdx >= 0 {
 			if node.declaredColIdx >= 0 {
 				col := cols[node.declaredColIdx]
-				if !parquetIDLogicalMatchesDeclaredScalar(node.logical) {
-					v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
-					if err != nil {
-						return nil, nil, err
-					}
-					var val columnDeclaredValue
-					if isNull {
-						if !col.Nullable {
-							return nil, nil, fmt.Errorf("column %q is NOT NULL", node.fullPath)
-						}
-						val = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
-					} else {
-						idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
-						if len(idBytes) > 0 {
-							*idScratch = idBytes
-							explicitID = idBytes
-						}
-						val, err = decodeParquetLeafToDeclaredValue(node, v, col, interner, convertScratch)
-						if err != nil {
-							return nil, nil, err
-						}
-					}
-					declaredVals[node.declaredColIdx] = val
-					buf = appendColumnDeclaredValueJSON(buf, val)
-					continue
-				}
-				val, err := cursors[node.slotIdx].decodeDeclaredValueFast(rowNum, col, interner, convertScratch)
+				// Always derive storage _id from the source Parquet value before
+				// declared-column type coercion so distinct source IDs (e.g. string
+				// "001" vs "1" with declared int64 _id) never collide.
+				v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
 				if err != nil {
 					return nil, nil, err
 				}
-				declaredVals[node.declaredColIdx] = val
-				if !val.Null && val.Present {
-					if col.ValueType == ColumnStoreValueString {
-						if val.String != "" {
-							*idScratch = append((*idScratch)[:0], val.String...)
-							explicitID = *idScratch
-						}
-					} else {
-						idBytes := appendColumnDeclaredValueAsPlainID((*idScratch)[:0], val)
-						if len(idBytes) > 0 {
-							*idScratch = idBytes
-							explicitID = idBytes
-						}
+				var val columnDeclaredValue
+				if isNull {
+					if !col.Nullable {
+						return nil, nil, fmt.Errorf("column %q is NOT NULL", node.fullPath)
+					}
+					val = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
+				} else {
+					idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+					if len(idBytes) > 0 {
+						*idScratch = idBytes
+						explicitID = idBytes
+					}
+					val, err = decodeParquetLeafToDeclaredValue(node, v, col, interner, convertScratch)
+					if err != nil {
+						return nil, nil, err
 					}
 				}
+				declaredVals[node.declaredColIdx] = val
 				buf = appendColumnDeclaredValueJSON(buf, val)
 				continue
 			}

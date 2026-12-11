@@ -3506,6 +3506,197 @@ func TestIngestFiles_ParquetDirectColumnPrebuildPQOPT2(t *testing.T) {
 			t.Fatalf("truncated ignore got ids=%d skipped=%d partialRead=%v, want 3/7/true", len(wsIgn.ids), ignSkip.Load(), fsIgn.partialRead.Load())
 		}
 	})
+
+	t.Run("SourceIDPreservedBeforeDeclaredCoercion", func(t *testing.T) {
+		dataDir := t.TempDir()
+
+		// 1. Flat all-declared Parquet file (ColumnChunk.Pages() fast path) with
+		// string _id values "001" and "1" declared as int64.
+		type flatCoercedIDRow struct {
+			ID    string `parquet:"_id"`
+			Label string `parquet:"label"`
+		}
+		flatPath := filepath.Join(dataDir, "flat_coerced_id.parquet")
+		f1, err := os.Create(flatPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w1 := parquet.NewGenericWriter[flatCoercedIDRow](f1)
+		if _, err := w1.Write([]flatCoercedIDRow{
+			{ID: "001", Label: "padded"},
+			{ID: "1", Label: "plain"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f1.Close()
+
+		// 2. Repeated/MAP Parquet file (rows.ReadRows path) with string _id
+		// values "001" and "1" declared as int64.
+		type mapCoercedIDRow struct {
+			ID    string            `parquet:"_id"`
+			Label string            `parquet:"label"`
+			Attrs map[string]string `parquet:"attrs"`
+		}
+		mapPath := filepath.Join(dataDir, "map_coerced_id.parquet")
+		f2, err := os.Create(mapPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2 := parquet.NewGenericWriter[mapCoercedIDRow](f2)
+		if _, err := w2.Write([]mapCoercedIDRow{
+			{ID: "001", Label: "padded", Attrs: map[string]string{"src": "padded"}},
+			{ID: "1", Label: "plain", Attrs: map[string]string{"src": "plain"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f2.Close()
+
+		colOpts := CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				Columns: []ColumnStoreColumn{
+					{Name: "_id", Path: "_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+					{Name: "label", Path: "label", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		}
+
+		verifyGet := func(t *testing.T, col *Collection, id, wantLabel string) {
+			t.Helper()
+			raw, err := col.Get([]byte(id))
+			if err != nil {
+				t.Fatalf("Get(%q): %v", id, err)
+			}
+			var doc map[string]any
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&doc); err != nil {
+				t.Fatalf("decode %q JSON %s: %v", id, string(raw), err)
+			}
+			if doc["label"] != wantLabel {
+				t.Fatalf("Get(%q) label = %v, want %q (doc=%s)", id, doc["label"], wantLabel, string(raw))
+			}
+			if doc["_id"].(json.Number).String() != "1" {
+				t.Fatalf("Get(%q) _id = %v, want 1 (doc=%s)", id, doc["_id"], string(raw))
+			}
+		}
+
+		// Test flat ColumnChunk.Pages() path (CommandWAL ON + reopen).
+		dbFlatDir := t.TempDir()
+		enableColumnRetainedPlacementCommandWAL(t, dbFlatDir)
+		dFlat, err := backenddb.Open(backenddb.Options{Dir: dbFlatDir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgrFlat := NewCollectionManager(dFlat)
+		colFlat := ingestFilesCreateCollection(t, mgrFlat, "flat_coerced", colOpts)
+		resFlat, err := colFlat.IngestFiles(context.Background(), []string{flatPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(flat coerced _id): %v", err)
+		}
+		if resFlat.RowsInserted != 2 || resFlat.RowsSkipped != 0 {
+			t.Fatalf("flat coerced _id got inserted=%d skipped=%d, want 2/0", resFlat.RowsInserted, resFlat.RowsSkipped)
+		}
+		verifyGet(t, colFlat, "001", "padded")
+		verifyGet(t, colFlat, "1", "plain")
+
+		// Also verify Case 1 decodeParquetFlatAllDeclaredOnly preserves "001" and "1".
+		fsFlat, err := openIngestParquetFile(flatPath, colFlat.Meta(), nil, nil, IngestFilesOptions{Format: IngestFilesFormatParquet}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fsFlat.closeFile()
+		if !fsFlat.plan.isFlatNonRepeated || !fsFlat.plan.allProjectedDeclared {
+			t.Fatalf("expected flat+allDeclared plan, got flat=%v allDecl=%v", fsFlat.plan.isFlatNonRepeated, fsFlat.plan.allProjectedDeclared)
+		}
+		allChunks := fsFlat.rowGroups[0].ColumnChunks()
+		cursors := make([]parquetFlatColumnCursor, len(fsFlat.plan.projectedLeafIndices))
+		for s, origIdx := range fsFlat.plan.projectedLeafIndices {
+			cursors[s] = parquetFlatColumnCursor{node: fsFlat.plan.leafNodes[s], pages: allChunks[origIdx].Pages()}
+		}
+		var idScratch, convScratch, idArena []byte
+		wsDummy := &ingestWorkerState{}
+		gotCase1IDs := make([]string, 0, 2)
+		for r := int64(1); r <= 2; r++ {
+			for s := range cursors {
+				if _, err := cursors[s].ensurePage(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			vals := make([]columnDeclaredValue, len(fsFlat.plan.declaredCfg.Columns))
+			id, _, err := wsDummy.decodeParquetFlatAllDeclaredOnly(fsFlat.plan, cursors, r, vals, nil, &idScratch, &convScratch, &idArena)
+			if err != nil {
+				t.Fatalf("decodeParquetFlatAllDeclaredOnly row %d: %v", r, err)
+			}
+			gotCase1IDs = append(gotCase1IDs, string(id))
+			if vals[0].Int64 != 1 {
+				t.Fatalf("Case 1 row %d declared _id = %d, want 1", r, vals[0].Int64)
+			}
+		}
+		for s := range cursors {
+			cursors[s].close()
+		}
+		if gotCase1IDs[0] != "001" || gotCase1IDs[1] != "1" {
+			t.Fatalf("Case 1 derived IDs = %v, want [001 1]", gotCase1IDs)
+		}
+
+		if err := mgrFlat.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := dFlat.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dFlat2, err := backenddb.Open(backenddb.Options{Dir: dbFlatDir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = dFlat2.Close() }()
+		mgrFlat2 := NewCollectionManager(dFlat2)
+		defer func() { _ = mgrFlat2.Close() }()
+		colFlat2, err := mgrFlat2.OpenCollection("flat_coerced")
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyGet(t, colFlat2, "001", "padded")
+		verifyGet(t, colFlat2, "1", "plain")
+
+		// Test rows.ReadRows path (MAP column present, CommandWAL ON).
+		dbMapDir := t.TempDir()
+		enableColumnRetainedPlacementCommandWAL(t, dbMapDir)
+		dMap, err := backenddb.Open(backenddb.Options{Dir: dbMapDir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = dMap.Close() }()
+		mgrMap := NewCollectionManager(dMap)
+		defer func() { _ = mgrMap.Close() }()
+		colMap := ingestFilesCreateCollection(t, mgrMap, "map_coerced", colOpts)
+		resMap, err := colMap.IngestFiles(context.Background(), []string{mapPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(map coerced _id): %v", err)
+		}
+		if resMap.RowsInserted != 2 || resMap.RowsSkipped != 0 {
+			t.Fatalf("map coerced _id got inserted=%d skipped=%d, want 2/0", resMap.RowsInserted, resMap.RowsSkipped)
+		}
+		verifyGet(t, colMap, "001", "padded")
+		verifyGet(t, colMap, "1", "plain")
+	})
 }
 
 type pqopt2FlatBenchRow struct {
