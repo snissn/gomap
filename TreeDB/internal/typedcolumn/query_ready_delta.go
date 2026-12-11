@@ -617,6 +617,7 @@ type QueryReadyBaseDeltaReader struct {
 	basePartCount   int
 	domainMu        sync.Mutex
 	domains         map[string]queryReadyExecutionDomain
+	topKPartOrders  map[queryReadyTopKOrderKey][]queryReadyTopKPartPlan
 	stats           QueryReadyBaseDeltaStats
 }
 

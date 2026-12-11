@@ -287,7 +287,14 @@ type GranuleBuilder struct {
 	encoded    []byte
 	compressed []byte
 	values64   []int64
-	pcoScratch pco.Scratch
+	pcoScratch *pco.Scratch
+}
+
+func (b *GranuleBuilder) ensurePCOScratch() *pco.Scratch {
+	if b.pcoScratch == nil {
+		b.pcoScratch = new(pco.Scratch)
+	}
+	return b.pcoScratch
 }
 
 func NewGranuleBuilder(cfg Config) *GranuleBuilder {
@@ -313,7 +320,7 @@ func (b *GranuleBuilder) BuildInt64(values []int64) (EncodedGranule, error) {
 	var raw []byte
 	var err error
 	if b.cfg.Encoding == EncodingPCO {
-		raw, err = pco.CompressInt64(b.raw[:0], values, &b.pcoScratch)
+		raw, err = pco.CompressInt64(b.raw[:0], values, b.ensurePCOScratch())
 	} else {
 		raw, err = encodeInt64Payload(b.raw[:0], values, b.cfg.Encoding)
 	}
@@ -350,7 +357,14 @@ type GranuleReader struct {
 	float64s   []float64
 	offsets64  []uint64
 	u32values  []uint32
-	pcoScratch pco.Scratch
+	pcoScratch *pco.Scratch
+}
+
+func (r *GranuleReader) ensurePCOScratch() *pco.Scratch {
+	if r.pcoScratch == nil {
+		r.pcoScratch = new(pco.Scratch)
+	}
+	return r.pcoScratch
 }
 
 func (r *GranuleReader) DecodeInt64(g EncodedGranule) ([]int64, error) {
@@ -368,7 +382,7 @@ func (r *GranuleReader) DecodeInt64Into(dst []int64, g EncodedGranule) ([]int64,
 		return nil, err
 	}
 	if g.Encoding == EncodingPCO {
-		return pco.DecompressInt64(dst, raw, g.Rows, &r.pcoScratch)
+		return pco.DecompressInt64(dst, raw, g.Rows, r.ensurePCOScratch())
 	}
 	return decodeInt64Payload(dst, raw, g)
 }
@@ -397,7 +411,7 @@ func (r *GranuleReader) int64Cursor(g EncodedGranule) (int64Cursor, error) {
 			return int64Cursor{}, errDeltaBitpackInvalidVersion(raw[0])
 		}
 	case EncodingPCO:
-		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, &r.pcoScratch)
+		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
 			return int64Cursor{}, err
 		}
@@ -539,7 +553,7 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 	case EncodingDeltaBitpack:
 		return countSumDeltaBitpack(raw, g.Rows)
 	case EncodingPCO:
-		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, &r.pcoScratch)
+		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
 			return 0, 0, err
 		}

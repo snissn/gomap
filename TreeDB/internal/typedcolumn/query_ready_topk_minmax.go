@@ -27,6 +27,11 @@ func (r *QueryReadyOperator) usesDynamicTopKMinMaxPushdown() bool {
 	}
 }
 
+type queryReadyTopKOrderKey struct {
+	column string
+	isMin  bool
+}
+
 type queryReadyTopKPartPlan struct {
 	partIndex  int
 	hasZoneMap bool
@@ -108,6 +113,38 @@ func buildDynamicTopKPartOrder(parts []queryReadyExecutionPart, valueCol string,
 		}
 		return a.partIndex - b.partIndex
 	})
+	return plan
+}
+
+func (r *QueryReadyBaseDeltaReader) topKPartOrder(parts []queryReadyExecutionPart, valueCol string, isMin bool) []queryReadyTopKPartPlan {
+	if r == nil || r.reader == nil || len(parts) != len(r.reader.parts) {
+		return buildDynamicTopKPartOrder(parts, valueCol, isMin)
+	}
+	for i := range parts {
+		if parts[i].part != r.reader.parts[i].Part {
+			return buildDynamicTopKPartOrder(parts, valueCol, isMin)
+		}
+	}
+	key := queryReadyTopKOrderKey{column: valueCol, isMin: isMin}
+	r.domainMu.Lock()
+	if cached, ok := r.topKPartOrders[key]; ok {
+		r.domainMu.Unlock()
+		return cached
+	}
+	r.domainMu.Unlock()
+
+	plan := buildDynamicTopKPartOrder(parts, valueCol, isMin)
+
+	r.domainMu.Lock()
+	if r.topKPartOrders == nil {
+		r.topKPartOrders = make(map[queryReadyTopKOrderKey][]queryReadyTopKPartPlan)
+	}
+	if existing, ok := r.topKPartOrders[key]; ok {
+		r.domainMu.Unlock()
+		return existing
+	}
+	r.topKPartOrders[key] = plan
+	r.domainMu.Unlock()
 	return plan
 }
 
@@ -288,7 +325,7 @@ func (r *QueryReadyOperator) runDirectTopKMinMax(stats QueryReadyExecutionStats)
 		return queryReadyFusedParallelResult{}, false
 	}
 	isMin := r.request.Kind == QueryReadyOperatorGroupMinInt64
-	partOrder := buildDynamicTopKPartOrder(r.parts, r.request.ValueColumn, isMin)
+	partOrder := r.reader.topKPartOrder(r.parts, r.request.ValueColumn, isMin)
 	state := newQueryReadyDynamicTopKState(isMin, r.request.TopK, &r.groupDomain)
 
 	workers := min(runtime.GOMAXPROCS(0), len(partOrder))
