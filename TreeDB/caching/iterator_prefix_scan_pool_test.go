@@ -351,12 +351,127 @@ func TestPrefixScanIterator_AllocsPerRun(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 	})
-	// Steady-state Prefix Scan with 4 queued memtables + real backend tree pools
-	// detached backing slices (sources, merge heap, value-log key scratch) while
-	// keeping iterator handles unpooled for double-Close safety (~7-12 allocs per
-	// 100-key scan, vs ~40+ before).
-	if allocs > 14 {
-		t.Fatalf("Prefix Scan with 4 queued memtables allocated %.1f allocs/run (want <= 14)", allocs)
+	// Steady-state Prefix Scan with 4 queued memtables + real backend tree
+	// avoids per-memtable AppendOnly iterator and valueLogIterator allocations
+	// while keeping outer iterator handles unpooled for double-Close safety
+	// (~3-5 allocs per 100-key scan, vs ~40+ before).
+	if allocs > 6 {
+		t.Fatalf("Prefix Scan with 4 queued memtables allocated %.1f allocs/run (want <= 6)", allocs)
+	}
+}
+
+func TestPrefixScanIterator_PointerAndTombstoneMemtableEquivalence(t *testing.T) {
+	backend, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("backend open: %v", err)
+	}
+	defer backend.Close()
+	for i := 0; i < 40; i++ {
+		if err := backend.Set([]byte(fmt.Sprintf("p/%04d", i)), []byte(fmt.Sprintf("be-%04d", i))); err != nil {
+			t.Fatalf("backend set: %v", err)
+		}
+	}
+
+	db, err := Open(t.TempDir(), backend, Options{
+		DisableWAL:               true,
+		AllowUnsafe:              true,
+		FlushThreshold:           1 << 30,
+		MemtableShards:           1,
+		MemtableMode:             "append_only",
+		ValueLogPointerThreshold: 1,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	// Layer 1: pointer-backed values in range (forces ValueLog pointer resolution).
+	bigVal := string(bytes.Repeat([]byte("V"), 64))
+	if err := db.Set([]byte("p/0012"), []byte(bigVal)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Set([]byte("p/0015"), []byte(bigVal+"2")); err != nil {
+		t.Fatal(err)
+	}
+	db.mu.Lock()
+	if err := db.rotateMemtableLocked(false); err != nil {
+		db.mu.Unlock()
+		t.Fatal(err)
+	}
+	db.mu.Unlock()
+
+	// Layer 2: tombstone-only entry inside [p/0010, p/0020) shadowing layer 1 & backend.
+	if err := db.Delete([]byte("p/0012")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete([]byte("p/0018")); err != nil {
+		t.Fatal(err)
+	}
+	db.mu.Lock()
+	if err := db.rotateMemtableLocked(false); err != nil {
+		db.mu.Unlock()
+		t.Fatal(err)
+	}
+	db.mu.Unlock()
+
+	want := make(map[string]string)
+	var wantOrder []string
+	for i := 10; i < 20; i++ {
+		k := fmt.Sprintf("p/%04d", i)
+		if i == 12 || i == 18 {
+			continue
+		}
+		v := fmt.Sprintf("be-%04d", i)
+		if i == 15 {
+			v = bigVal + "2"
+		}
+		want[k] = v
+		wantOrder = append(wantOrder, k)
+	}
+
+	for _, reverse := range []bool{false, true} {
+		var it merging.Iterator
+		if reverse {
+			it, err = db.ReverseIterator([]byte("p/0010"), []byte("p/0020"))
+		} else {
+			it, err = db.Iterator([]byte("p/0010"), []byte("p/0020"))
+		}
+		if err != nil {
+			t.Fatalf("reverse=%t iterator: %v", reverse, err)
+		}
+		var got []string
+		for it.Valid() {
+			k := string(it.Key())
+			v := string(it.Value())
+			if wantV, ok := want[k]; !ok || v != wantV {
+				_ = it.Close()
+				t.Fatalf("reverse=%t key %q val=%q want=%q (present=%t)", reverse, k, v, wantV, ok)
+			}
+			got = append(got, k)
+			it.Next()
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			t.Fatalf("reverse=%t error: %v", reverse, err)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("reverse=%t close: %v", reverse, err)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("reverse=%t second close: %v", reverse, err)
+		}
+		if len(got) != len(wantOrder) {
+			t.Fatalf("reverse=%t len=%d want=%d", reverse, len(got), len(wantOrder))
+		}
+		for i := range wantOrder {
+			exp := wantOrder[i]
+			if reverse {
+				exp = wantOrder[len(wantOrder)-1-i]
+			}
+			if got[i] != exp {
+				t.Fatalf("reverse=%t got[%d]=%q want=%q", reverse, i, got[i], exp)
+			}
+		}
 	}
 }
 

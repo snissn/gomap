@@ -36880,13 +36880,24 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			prio++
 			continue
 		}
-		qIter := queue[i].NewIterator(start, end)
+		var qIter iterator.UnsafeIterator
+		if fast, ok := queue[i].(nonEmptyRangeIteratorTable); ok {
+			qIter = fast.NewIteratorIfNonEmpty(start, end)
+			if qIter == nil {
+				prio++
+				continue
+			}
+		} else {
+			qIter = queue[i].NewIterator(start, end)
+		}
 		if !qIter.Valid() && qIter.Error() == nil {
 			_ = qIter.Close()
 			prio++
 			continue
 		}
-		qIter = newDBValueLogIterator(qIter, db)
+		if pt, ok := queue[i].(pointerTrackingTable); !ok || pt.HasPointerEntries() {
+			qIter = newDBValueLogIterator(qIter, db)
+		}
 		qIter = newRangeSpanFilteringIterator(qIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, i), db)
 		sources = append(sources, merging.IteratorSource{
 			Iter:     qIter,
@@ -36997,6 +37008,18 @@ func (it *leasedMergingIterator) Close() error {
 		}
 	})
 	return it.closeErr
+}
+
+type nonEmptyRangeIteratorTable interface {
+	NewIteratorIfNonEmpty(start, end []byte) iterator.UnsafeIterator
+}
+
+type nonEmptyReverseRangeIteratorTable interface {
+	NewReverseIteratorIfNonEmpty(start, end []byte) iterator.UnsafeIterator
+}
+
+type pointerTrackingTable interface {
+	HasPointerEntries() bool
 }
 
 const iteratorSourcesPoolMaxCap = 64
@@ -37414,13 +37437,24 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			prio++
 			continue
 		}
-		qIter := queue[i].NewReverseIterator(start, end)
+		var qIter iterator.UnsafeIterator
+		if fast, ok := queue[i].(nonEmptyReverseRangeIteratorTable); ok {
+			qIter = fast.NewReverseIteratorIfNonEmpty(start, end)
+			if qIter == nil {
+				prio++
+				continue
+			}
+		} else {
+			qIter = queue[i].NewReverseIterator(start, end)
+		}
 		if !qIter.Valid() && qIter.Error() == nil {
 			_ = qIter.Close()
 			prio++
 			continue
 		}
-		qIter = newDBValueLogIterator(qIter, db)
+		if pt, ok := queue[i].(pointerTrackingTable); !ok || pt.HasPointerEntries() {
+			qIter = newDBValueLogIterator(qIter, db)
+		}
 		qIter = newRangeSpanFilteringIterator(qIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, i), db)
 		sources = append(sources, merging.IteratorSource{
 			Iter:     qIter,

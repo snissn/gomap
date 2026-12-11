@@ -188,6 +188,7 @@ type AppendOnly struct {
 	latestDirty bool
 	frozen      bool
 	frozenFast  atomic.Bool
+	hasPointers atomic.Bool
 	hasLast     bool
 	lastIdx     int
 
@@ -1573,6 +1574,9 @@ func (m *AppendOnly) appendEntryCoreLocked(key, value []byte, ptr page.ValuePtr,
 	ent.ptr = ptr
 	ent.revision = revision
 	ent.flags = flags
+	if flags&node.FlagPointer != 0 {
+		m.hasPointers.Store(true)
+	}
 	ent.keyInline = false
 	ent.keyArena = false
 	ent.keyReusable = false
@@ -2671,6 +2675,7 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.latestDirty = false
 	m.frozen = false
 	m.frozenFast.Store(false)
+	m.hasPointers.Store(false)
 	m.hasLast = false
 	m.lastIdx = -1
 	if poolEntries {
@@ -2802,6 +2807,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	m.latestDirty = false
 	m.frozen = false
 	m.frozenFast.Store(false)
+	m.hasPointers.Store(false)
 	m.hasLast = false
 	m.lastIdx = -1
 
@@ -2912,22 +2918,262 @@ func (m *AppendOnly) buildMutableSortedIteratorEntriesLocked() []appendOnlyEntry
 	return entries
 }
 
+var appendOnlyIterStructPool = sync.Pool{
+	New: func() any {
+		return &appendOnlyIterator{}
+	},
+}
+
+func acquireAppendOnlyIterator(pooled bool) *appendOnlyIterator {
+	if pooled {
+		it := appendOnlyIterStructPool.Get().(*appendOnlyIterator)
+		*it = appendOnlyIterator{pooled: true}
+		return it
+	}
+	return &appendOnlyIterator{}
+}
+
+func findAppendOnlyEntryRangeStart(entries []appendOnlyEntry, start, end []byte, reverse bool) (int, bool) {
+	n := len(entries)
+	if n == 0 {
+		return -1, false
+	}
+	if start != nil && end != nil && bytes.Compare(start, end) >= 0 {
+		return -1, false
+	}
+	if !reverse {
+		idx := 0
+		if start != nil {
+			lo, hi := 0, n
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if bytes.Compare(appendOnlyEntryKey(&entries[mid]), start) >= 0 {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			idx = lo
+		}
+		if idx >= n {
+			return -1, false
+		}
+		if end != nil && bytes.Compare(appendOnlyEntryKey(&entries[idx]), end) >= 0 {
+			return -1, false
+		}
+		return idx, true
+	}
+	idx := n - 1
+	if end != nil {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if bytes.Compare(appendOnlyEntryKey(&entries[mid]), end) >= 0 {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		idx = lo - 1
+	}
+	if idx < 0 {
+		return -1, false
+	}
+	if start != nil && bytes.Compare(appendOnlyEntryKey(&entries[idx]), start) < 0 {
+		return -1, false
+	}
+	return idx, true
+}
+
+func findAppendOnlyPtrRangeStart(entryPtrs []*appendOnlyEntry, start, end []byte, reverse bool) (int, bool) {
+	n := len(entryPtrs)
+	if n == 0 {
+		return -1, false
+	}
+	if start != nil && end != nil && bytes.Compare(start, end) >= 0 {
+		return -1, false
+	}
+	if !reverse {
+		idx := 0
+		if start != nil {
+			lo, hi := 0, n
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				ent := entryPtrs[mid]
+				if ent == nil || bytes.Compare(appendOnlyEntryKey(ent), start) >= 0 {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			idx = lo
+		}
+		if idx >= n {
+			return -1, false
+		}
+		ent := entryPtrs[idx]
+		if ent == nil {
+			return -1, false
+		}
+		if end != nil && bytes.Compare(appendOnlyEntryKey(ent), end) >= 0 {
+			return -1, false
+		}
+		return idx, true
+	}
+	idx := n - 1
+	if end != nil {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			ent := entryPtrs[mid]
+			if ent == nil || bytes.Compare(appendOnlyEntryKey(ent), end) >= 0 {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		idx = lo - 1
+	}
+	if idx < 0 {
+		return -1, false
+	}
+	ent := entryPtrs[idx]
+	if ent == nil {
+		return -1, false
+	}
+	if start != nil && bytes.Compare(appendOnlyEntryKey(ent), start) < 0 {
+		return -1, false
+	}
+	return idx, true
+}
+
+// HasPointerEntries reports whether this table has recorded any value-log
+// pointer entry since creation or its last reset.
+func (m *AppendOnly) HasPointerEntries() bool {
+	if m == nil {
+		return false
+	}
+	return m.hasPointers.Load()
+}
+
 func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
+	return m.newIterator(start, end, false, false, false)
+}
+
+func (m *AppendOnly) NewReverseIterator(start, end []byte) iterator.UnsafeIterator {
+	return m.newIterator(start, end, true, false, false)
+}
+
+// NewIteratorIfNonEmpty returns a pooled forward iterator positioned in
+// [start, end), or nil if no entry falls in [start, end). Callers must close
+// the returned iterator at most once.
+func (m *AppendOnly) NewIteratorIfNonEmpty(start, end []byte) iterator.UnsafeIterator {
+	return m.newIterator(start, end, false, true, true)
+}
+
+// NewReverseIteratorIfNonEmpty returns a pooled reverse iterator positioned in
+// [start, end), or nil if no entry falls in [start, end). Callers must close
+// the returned iterator at most once.
+func (m *AppendOnly) NewReverseIteratorIfNonEmpty(start, end []byte) iterator.UnsafeIterator {
+	return m.newIterator(start, end, true, true, true)
+}
+
+func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled bool) iterator.UnsafeIterator {
+	if skipEmpty && start != nil && end != nil && bytes.Compare(start, end) >= 0 {
+		return nil
+	}
 	m.mu.RLock()
 	if m.ordered {
 		entries := m.entries[:m.count]
-		it := &appendOnlyIterator{
-			entries: entries,
-			start:   start,
-			end:     end,
-			mu:      &m.mu,
+		if skipEmpty {
+			idx, ok := findAppendOnlyEntryRangeStart(entries, start, end, reverse)
+			if !ok {
+				m.mu.RUnlock()
+				return nil
+			}
+			ent := &entries[idx]
+			it := acquireAppendOnlyIterator(pooled)
+			it.entries = entries
+			it.idx = idx
+			it.cur = ent
+			it.curKey = appendOnlyEntryKey(ent)
+			it.start = start
+			it.end = end
+			it.mu = &m.mu
+			it.reverse = reverse
+			return it
 		}
-		if start != nil {
+		it := acquireAppendOnlyIterator(pooled)
+		it.entries = entries
+		it.start = start
+		it.end = end
+		it.mu = &m.mu
+		it.reverse = reverse
+		if reverse {
+			it.seekToReverseEnd(end)
+		} else if start != nil {
 			it.Seek(start)
 		} else {
 			it.refresh()
 		}
 		return it
+	}
+	if m.frozen {
+		if m.count == 0 {
+			m.mu.RUnlock()
+			if skipEmpty {
+				return nil
+			}
+			it := acquireAppendOnlyIterator(pooled)
+			it.start = start
+			it.end = end
+			it.reverse = reverse
+			if reverse {
+				it.idx = -1
+			}
+			return it
+		}
+		if m.snapshot != nil && m.snapCount == m.count {
+			snapshotPtrs := m.snapshot
+			if skipEmpty {
+				idx, ok := findAppendOnlyPtrRangeStart(snapshotPtrs, start, end, reverse)
+				if !ok {
+					m.mu.RUnlock()
+					return nil
+				}
+				m.acquireIteratorLeaseLocked()
+				m.mu.RUnlock()
+				ent := snapshotPtrs[idx]
+				it := acquireAppendOnlyIterator(pooled)
+				it.entryPtrs = snapshotPtrs
+				it.idx = idx
+				it.cur = ent
+				it.curKey = appendOnlyEntryKey(ent)
+				it.start = start
+				it.end = end
+				it.leaseOwner = m
+				it.leaseHeld = true
+				it.reverse = reverse
+				return it
+			}
+			m.acquireIteratorLeaseLocked()
+			m.mu.RUnlock()
+			it := acquireAppendOnlyIterator(pooled)
+			it.entryPtrs = snapshotPtrs
+			it.start = start
+			it.end = end
+			it.leaseOwner = m
+			it.leaseHeld = true
+			it.reverse = reverse
+			if reverse {
+				it.seekToReverseEnd(end)
+			} else if start != nil {
+				it.Seek(start)
+			} else {
+				it.refresh()
+			}
+			return it
+		}
 	}
 	m.mu.RUnlock()
 
@@ -2937,16 +3183,39 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 	m.mu.Lock()
 	if m.frozen {
 		snapshotPtrs := m.buildSortedLatestSnapshotLocked()
+		if skipEmpty {
+			idx, ok := findAppendOnlyPtrRangeStart(snapshotPtrs, start, end, reverse)
+			if !ok {
+				m.mu.Unlock()
+				return nil
+			}
+			m.acquireIteratorLeaseLocked()
+			m.mu.Unlock()
+			ent := snapshotPtrs[idx]
+			it := acquireAppendOnlyIterator(pooled)
+			it.entryPtrs = snapshotPtrs
+			it.idx = idx
+			it.cur = ent
+			it.curKey = appendOnlyEntryKey(ent)
+			it.start = start
+			it.end = end
+			it.leaseOwner = m
+			it.leaseHeld = true
+			it.reverse = reverse
+			return it
+		}
 		m.acquireIteratorLeaseLocked()
 		m.mu.Unlock()
-		it := &appendOnlyIterator{
-			entryPtrs:  snapshotPtrs,
-			start:      start,
-			end:        end,
-			leaseOwner: m,
-			leaseHeld:  true,
-		}
-		if start != nil {
+		it := acquireAppendOnlyIterator(pooled)
+		it.entryPtrs = snapshotPtrs
+		it.start = start
+		it.end = end
+		it.leaseOwner = m
+		it.leaseHeld = true
+		it.reverse = reverse
+		if reverse {
+			it.seekToReverseEnd(end)
+		} else if start != nil {
 			it.Seek(start)
 		} else {
 			it.refresh()
@@ -2956,66 +3225,37 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 	entries := m.buildMutableSortedIteratorEntriesLocked()
 	m.mu.Unlock()
 
-	it := &appendOnlyIterator{
-		entries:       entries,
-		start:         start,
-		end:           end,
-		pooledEntries: true,
+	if skipEmpty {
+		idx, ok := findAppendOnlyEntryRangeStart(entries, start, end, reverse)
+		if !ok {
+			putAppendOnlyIteratorEntries(entries)
+			return nil
+		}
+		ent := &entries[idx]
+		it := acquireAppendOnlyIterator(pooled)
+		it.entries = entries
+		it.idx = idx
+		it.cur = ent
+		it.curKey = appendOnlyEntryKey(ent)
+		it.start = start
+		it.end = end
+		it.pooledEntries = true
+		it.reverse = reverse
+		return it
 	}
-	if start != nil {
+	it := acquireAppendOnlyIterator(pooled)
+	it.entries = entries
+	it.start = start
+	it.end = end
+	it.pooledEntries = true
+	it.reverse = reverse
+	if reverse {
+		it.seekToReverseEnd(end)
+	} else if start != nil {
 		it.Seek(start)
 	} else {
 		it.refresh()
 	}
-	return it
-}
-
-func (m *AppendOnly) NewReverseIterator(start, end []byte) iterator.UnsafeIterator {
-	m.mu.RLock()
-	if m.ordered {
-		entries := m.entries[:m.count]
-		it := &appendOnlyIterator{
-			entries: entries,
-			start:   start,
-			end:     end,
-			mu:      &m.mu,
-			reverse: true,
-		}
-		it.seekToReverseEnd(end)
-		return it
-	}
-	m.mu.RUnlock()
-
-	// Unordered iterators need a sorted latest-key view. Frozen memtables can
-	// share a cached pointer snapshot, while mutable memtables materialize a
-	// per-iterator copy without pinning an extra shared []*entry snapshot.
-	m.mu.Lock()
-	if m.frozen {
-		snapshotPtrs := m.buildSortedLatestSnapshotLocked()
-		m.acquireIteratorLeaseLocked()
-		m.mu.Unlock()
-		it := &appendOnlyIterator{
-			entryPtrs:  snapshotPtrs,
-			start:      start,
-			end:        end,
-			leaseOwner: m,
-			leaseHeld:  true,
-			reverse:    true,
-		}
-		it.seekToReverseEnd(end)
-		return it
-	}
-	entries := m.buildMutableSortedIteratorEntriesLocked()
-	m.mu.Unlock()
-
-	it := &appendOnlyIterator{
-		entries:       entries,
-		start:         start,
-		end:           end,
-		pooledEntries: true,
-		reverse:       true,
-	}
-	it.seekToReverseEnd(end)
 	return it
 }
 
@@ -3033,6 +3273,7 @@ type appendOnlyIterator struct {
 	leaseOwner      *AppendOnly
 	leaseHeld       bool
 	reverse         bool
+	pooled          bool
 	closed          bool
 }
 
@@ -3245,6 +3486,11 @@ func (it *appendOnlyIterator) Close() error {
 	if it.leaseHeld && it.leaseOwner != nil {
 		it.leaseOwner.releaseIteratorLease()
 		it.leaseHeld = false
+	}
+	if it.pooled {
+		*it = appendOnlyIterator{closed: true}
+		appendOnlyIterStructPool.Put(it)
+		return nil
 	}
 	it.leaseOwner = nil
 	it.entries = nil
