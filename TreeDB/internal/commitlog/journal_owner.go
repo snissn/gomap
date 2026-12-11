@@ -253,6 +253,7 @@ type CommandJournal struct {
 	namespaceGeneration         uint64
 	segmentTargetBytes          int64
 	onSegmentRotated            func(closedBytes int64)
+	canDeferSharedRotation      func() bool
 	onDeferredSharedRotation    func(closedPath string, file *os.File, pendingMmap *fixedWALPendingMmapSync) error
 	stableParent                *os.File
 	stableParentErr             error
@@ -1945,7 +1946,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 		}
 	}
 	relaxed := v2 && probe.DurabilityClass == CommandDurabilityRelaxed
-	deferSharedRelaxed := j.sharedOwner && j.captureStableResources && j.onDeferredSharedRotation != nil && relaxed && !flushSync && !observe
+	deferSharedRelaxed := j.sharedOwner && j.captureStableResources && j.onDeferredSharedRotation != nil && relaxed && !flushSync && !observe && (j.canDeferSharedRotation == nil || j.canDeferSharedRotation())
 	syncRotation := (v2 && probe.DurabilityClass == CommandDurabilityDurable) || (j.sharedOwner && !deferSharedRelaxed)
 	deferRotationNamespace := (!j.sharedOwner || deferSharedRelaxed) && v2 && (probe.DurabilityClass == CommandDurabilityRelaxed || (opts.DeferRotationNamespace && !observe))
 	previousSegment := j.segmentSeq
@@ -2068,7 +2069,7 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 		}
 	}
 	relaxed := class == CommandDurabilityRelaxed
-	deferSharedRelaxed := j.sharedOwner && j.captureStableResources && j.onDeferredSharedRotation != nil && relaxed && !sync && !observe
+	deferSharedRelaxed := j.sharedOwner && j.captureStableResources && j.onDeferredSharedRotation != nil && relaxed && !sync && !observe && (j.canDeferSharedRotation == nil || j.canDeferSharedRotation())
 	syncRotation := class == CommandDurabilityDurable || (j.sharedOwner && !deferSharedRelaxed)
 	deferRotationNamespace := class == CommandDurabilityRelaxed && (!j.sharedOwner || deferSharedRelaxed)
 	previousSegment := j.segmentSeq

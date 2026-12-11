@@ -3874,11 +3874,14 @@ segment files:
   segment's `msync`/`fsync` and parent directory namespace sync by handing a
   duplicated handle (plus any pending Darwin/BSD async `msync` barrier) into
   `CommandJournalPool`'s retained closed-segment set (`closedHandles` /
-  `pendingRotatedPaths`) and re-tagging that lane's unsynced LSNs to the
+  `pendingRotatedPaths`, bounded to `maxPendingDeferredRotatedHandles` open
+  descriptors by draining the oldest retained handles during relaxed-only
+  workloads) and re-tagging that lane's unsynced LSNs to the
   closed segment path. Every durable barrier (`ensureContiguousDurableFrontier`,
   `FlushObserved(true)`, `SyncRecoveredClosedSegments`, `SyncDirtyLanesThroughCurrent`,
   `CaptureContiguousDurableBarrier`, and durable appends) awaits and syncs all
-  retained closed segments and their parent directory before sealing a durable
+  retained closed segments via the platform persistence barrier
+  (`stableio.SyncFile`) and their parent directory before sealing a durable
   frontier or emitting a durable frame, poisoning the pool fail-closed on any
   sync failure.
 - **Descriptor-bound recovery:** Pool open enumerates segment names without

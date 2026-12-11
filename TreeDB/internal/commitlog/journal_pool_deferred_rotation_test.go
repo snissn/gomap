@@ -219,3 +219,49 @@ func TestCommandJournalPoolDeferredRelaxedRotation_PendingMmapErrorPoisonsPool(t
 		t.Fatalf("expected pool to be poisoned after deferred rotation msync failure")
 	}
 }
+
+func TestCommandJournalPoolDeferredRelaxedRotation_BoundsRetainedDescriptors(t *testing.T) {
+	dir := t.TempDir()
+	pool, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+		Lanes: 2,
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes:     2048,
+			CaptureStableResources: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenCommandJournalPool: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	payload := bytes.Repeat([]byte("b"), 1024)
+	// Generate well over maxPendingDeferredRotatedHandles rotations with
+	// relaxed-only appends and zero durable barriers.
+	for i := 0; i < (maxPendingDeferredRotatedHandles+20)*3; i++ {
+		if _, _, err := pool.AppendRawKVPointCommandV2ObservedAndFlush(
+			i%2,
+			CommandDurabilityRelaxed,
+			0,
+			RawKVOpSet,
+			[]byte(fmt.Sprintf("k-%05d", i)),
+			payload,
+			uint64(i+1),
+			true,
+			false,
+			false,
+			nil,
+			nil,
+		); err != nil {
+			t.Fatalf("Append(%d): %v", i, err)
+		}
+		if got := pool.pendingRotatedCount.Load(); got > maxPendingDeferredRotatedHandles*2 {
+			t.Fatalf("pendingRotatedCount=%d exceeded bound %d at append %d", got, maxPendingDeferredRotatedHandles*2, i)
+		}
+	}
+	pool.frontierMu.Lock()
+	retained := len(pool.closedHandles)
+	pool.frontierMu.Unlock()
+	if retained > maxPendingDeferredRotatedHandles {
+		t.Fatalf("retained closedHandles=%d exceeded soft cap %d", retained, maxPendingDeferredRotatedHandles)
+	}
+}
