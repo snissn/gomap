@@ -719,7 +719,12 @@ func extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg ColumnStoreConfi
 
 func columnDeclaredJSONParserValueSupported(valueType ColumnStoreValueType) bool {
 	switch valueType {
-	case ColumnStoreValueInt64, ColumnStoreValueString, ColumnStoreValueFloat32Vector:
+	case ColumnStoreValueBool,
+		ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64,
+		ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64,
+		ColumnStoreValueFloat32, ColumnStoreValueDouble,
+		ColumnStoreValueString, ColumnStoreValueBytes,
+		ColumnStoreValueFloat32Vector:
 		return true
 	default:
 		return false
@@ -902,12 +907,72 @@ func convertColumnDeclaredJSONParserValueWithStringInterner(col ColumnStoreColum
 		return columnDeclaredValue{}, errors.New("missing non-null declared value")
 	}
 	switch col.ValueType {
+	case ColumnStoreValueBool:
+		v, err := parseColumnJSONParserBool(raw)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Bool = v
 	case ColumnStoreValueInt64:
 		v, err := parseColumnJSONParserInt64(raw)
 		if err != nil {
 			return columnDeclaredValue{}, err
 		}
 		value.Int64 = v
+	case ColumnStoreValueInt8:
+		v, err := parseColumnJSONParserSignedScalar(raw, "int8", -128, 127)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Int8 = int8(v)
+	case ColumnStoreValueInt16:
+		v, err := parseColumnJSONParserSignedScalar(raw, "int16", -1<<15, 1<<15-1)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Int16 = int16(v)
+	case ColumnStoreValueInt32:
+		v, err := parseColumnJSONParserSignedScalar(raw, "int32", -1<<31, 1<<31-1)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Int32 = int32(v)
+	case ColumnStoreValueUint8:
+		v, err := parseColumnJSONParserUnsignedScalar(raw, "uint8", 1<<8-1)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Uint8 = uint8(v)
+	case ColumnStoreValueUint16:
+		v, err := parseColumnJSONParserUnsignedScalar(raw, "uint16", 1<<16-1)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Uint16 = uint16(v)
+	case ColumnStoreValueUint32:
+		v, err := parseColumnJSONParserUnsignedScalar(raw, "uint32", 1<<32-1)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Uint32 = uint32(v)
+	case ColumnStoreValueUint64:
+		v, err := parseColumnJSONParserUnsignedScalar(raw, "uint64", ^uint64(0))
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Uint64 = v
+	case ColumnStoreValueFloat32:
+		v, err := parseColumnJSONParserFloat32(raw)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Float32 = v
+	case ColumnStoreValueDouble:
+		v, err := parseColumnJSONParserDouble(raw)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Double = v
 	case ColumnStoreValueString:
 		if raw.valueType != jsonparser.String {
 			return columnDeclaredValue{}, fmt.Errorf("expected string got %s", raw.valueType)
@@ -920,6 +985,12 @@ func convertColumnDeclaredJSONParserValueWithStringInterner(col ColumnStoreColum
 		if stringInterner != nil && stringInterner.err != nil {
 			return columnDeclaredValue{}, stringInterner.err
 		}
+	case ColumnStoreValueBytes:
+		values, err := parseColumnJSONParserBytes(raw)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		value.Bytes = values
 	case ColumnStoreValueFloat32Vector:
 		values, err := convertColumnJSONParserFloat32Vector(raw, columnStoreFloat32VectorElementsPerRow(col))
 		if err != nil {
@@ -944,11 +1015,41 @@ func columnJSONParserStringBytes(raw []byte, scratch *[]byte) ([]byte, error) {
 	return unescaped, nil
 }
 
+func parseColumnJSONParserBool(raw jsonParserIndexValue) (bool, error) {
+	if raw.valueType != jsonparser.Boolean {
+		return false, fmt.Errorf("expected bool got %s", raw.valueType)
+	}
+	if len(raw.raw) == 4 && string(raw.raw) == "true" {
+		return true, nil
+	}
+	if len(raw.raw) == 5 && string(raw.raw) == "false" {
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid bool literal %q", string(raw.raw))
+}
+
 func parseColumnJSONParserInt64(raw jsonParserIndexValue) (int64, error) {
 	if raw.valueType != jsonparser.Number {
 		return 0, fmt.Errorf("expected int64 number got %s", raw.valueType)
 	}
-	b := raw.raw
+	return parseColumnJSONParserSignedBytes(raw.raw)
+}
+
+func parseColumnJSONParserSignedScalar(raw jsonParserIndexValue, label string, minValue, maxValue int64) (int64, error) {
+	if raw.valueType != jsonparser.Number {
+		return 0, fmt.Errorf("expected %s integer got %s", label, raw.valueType)
+	}
+	v, err := parseColumnJSONParserSignedBytes(raw.raw)
+	if err != nil {
+		return 0, err
+	}
+	if v < minValue || v > maxValue {
+		return 0, fmt.Errorf("%s=%d outside range [%d,%d]", label, v, minValue, maxValue)
+	}
+	return v, nil
+}
+
+func parseColumnJSONParserSignedBytes(b []byte) (int64, error) {
 	if len(b) == 0 {
 		return strconv.ParseInt("", 10, 64)
 	}
@@ -973,6 +1074,356 @@ func parseColumnJSONParserInt64(raw jsonParserIndexValue) (int64, error) {
 		return n, nil
 	}
 	return strconv.ParseInt(string(b), 10, 64)
+}
+
+func parseColumnJSONParserUnsignedScalar(raw jsonParserIndexValue, label string, maxValue uint64) (uint64, error) {
+	if raw.valueType != jsonparser.Number {
+		return 0, fmt.Errorf("expected %s integer got %s", label, raw.valueType)
+	}
+	b := raw.raw
+	if len(b) > 0 && len(b) <= 19 {
+		var v uint64
+		fastOK := true
+		for _, c := range b {
+			d := c - '0'
+			if d > 9 {
+				fastOK = false
+				break
+			}
+			v = v*10 + uint64(d)
+		}
+		if fastOK {
+			if v > maxValue {
+				return 0, fmt.Errorf("%s=%d outside range [0,%d]", label, v, maxValue)
+			}
+			return v, nil
+		}
+	}
+	v, err := strconv.ParseUint(string(b), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if v > maxValue {
+		return 0, fmt.Errorf("%s=%d outside range [0,%d]", label, v, maxValue)
+	}
+	return v, nil
+}
+
+func scanColumnJSONFloat(b []byte) (neg bool, mant uint64, exp10 int, fastOK bool, err error) {
+	n := len(b)
+	if n == 0 {
+		return false, 0, 0, false, errors.New("empty JSON number")
+	}
+	i := 0
+	if b[i] == '-' {
+		neg = true
+		i++
+		if i >= n {
+			return false, 0, 0, false, errors.New("invalid JSON number")
+		}
+	}
+	fastOK = true
+	c := b[i]
+	if c == '0' {
+		i++
+		if i < n && b[i] >= '0' && b[i] <= '9' {
+			return false, 0, 0, false, errors.New("invalid leading zero in JSON number")
+		}
+	} else if c >= '1' && c <= '9' {
+		for i < n {
+			d := b[i] - '0'
+			if d > 9 {
+				break
+			}
+			if fastOK {
+				mant = mant*10 + uint64(d)
+				if mant > columnJSONMaxExactFloat64Mantissa {
+					fastOK = false
+				}
+			}
+			i++
+		}
+	} else {
+		return false, 0, 0, false, errors.New("invalid JSON number")
+	}
+
+	if i < n && b[i] == '.' {
+		i++
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return false, 0, 0, false, errors.New("invalid decimal fraction in JSON number")
+		}
+		for i < n {
+			d := b[i] - '0'
+			if d > 9 {
+				break
+			}
+			if fastOK {
+				if mant != 0 || d != 0 {
+					mant = mant*10 + uint64(d)
+					if mant > columnJSONMaxExactFloat64Mantissa {
+						fastOK = false
+					}
+				}
+				exp10--
+				if exp10 < -1000 {
+					fastOK = false
+				}
+			}
+			i++
+		}
+	}
+
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		expNeg := false
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			expNeg = b[i] == '-'
+			i++
+		}
+		if i >= n || b[i] < '0' || b[i] > '9' {
+			return false, 0, 0, false, errors.New("invalid exponent in JSON number")
+		}
+		eVal := 0
+		for i < n {
+			d := b[i] - '0'
+			if d > 9 {
+				break
+			}
+			if eVal < 1000 {
+				eVal = eVal*10 + int(d)
+			} else {
+				fastOK = false
+			}
+			i++
+		}
+		if fastOK {
+			if expNeg {
+				exp10 -= eVal
+			} else {
+				exp10 += eVal
+			}
+		}
+	}
+
+	if i != n {
+		return false, 0, 0, false, errors.New("invalid JSON number syntax")
+	}
+	return neg, mant, exp10, fastOK, nil
+}
+
+func parseColumnJSONParserDouble(raw jsonParserIndexValue) (float64, error) {
+	if raw.valueType != jsonparser.Number {
+		return 0, fmt.Errorf("expected double number got %s", raw.valueType)
+	}
+	b := raw.raw
+	neg, mant, exp10, fastOK, err := scanColumnJSONFloat(b)
+	if err != nil {
+		return 0, err
+	}
+	if fastOK && exp10 >= -22 && exp10 <= 22 {
+		if mant == 0 {
+			if neg {
+				return math.Float64frombits(0x8000000000000000), nil
+			}
+			return 0, nil
+		}
+		d64 := float64(mant)
+		if exp10 > 0 {
+			d64 *= columnJSONPow10Float64[exp10]
+		} else if exp10 < 0 {
+			d64 /= columnJSONPow10Float64[-exp10]
+		}
+		if neg {
+			d64 = -d64
+		}
+		return d64, nil
+	}
+	v, err := strconv.ParseFloat(unsafe.String(&b[0], len(b)), 64)
+	if err != nil {
+		_, err = strconv.ParseFloat(string(b), 64)
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("double value is not finite")
+	}
+	return v, nil
+}
+
+func parseColumnJSONParserFloat32(raw jsonParserIndexValue) (float32, error) {
+	if raw.valueType != jsonparser.Number {
+		return 0, fmt.Errorf("expected float32 number got %s", raw.valueType)
+	}
+	b := raw.raw
+	neg, mant, exp10, fastOK, err := scanColumnJSONFloat(b)
+	if err != nil {
+		return 0, err
+	}
+	if fastOK && exp10 >= -22 && exp10 <= 22 {
+		if mant == 0 {
+			if neg {
+				return math.Float32frombits(0x80000000), nil
+			}
+			return 0, nil
+		}
+		d64 := float64(mant)
+		if exp10 > 0 {
+			d64 *= columnJSONPow10Float64[exp10]
+		} else if exp10 < 0 {
+			d64 /= columnJSONPow10Float64[-exp10]
+		}
+		if d64 >= columnJSONMinNormalFloat32AsF64 && d64 <= columnJSONMaxFiniteFloat32AsF64 {
+			// Avoid double-rounding if d64 is within 2 ULPs of a float32 midpoint.
+			low := math.Float64bits(d64) & 0x1fffffff
+			if low < 0x0ffffffe || low > 0x10000002 {
+				v := float32(d64)
+				if neg {
+					v = -v
+				}
+				return v, nil
+			}
+		}
+	}
+	v64, err := strconv.ParseFloat(unsafe.String(&b[0], len(b)), 32)
+	if err != nil {
+		_, err = strconv.ParseFloat(string(b), 32)
+		return 0, err
+	}
+	f := float32(v64)
+	if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+		return 0, errors.New("float32 value is not finite")
+	}
+	return f, nil
+}
+
+var columnJSONCommaSep = []byte{','}
+
+func parseColumnJSONParserBytes(raw jsonParserIndexValue) ([]byte, error) {
+	if raw.valueType != jsonparser.Array {
+		return nil, fmt.Errorf("expected bytes array got %s", raw.valueType)
+	}
+	b := raw.raw
+	n := len(b)
+	i := 0
+	for i < n && isJSONWhitespaceByte(b[i]) {
+		i++
+	}
+	if i >= n || b[i] != '[' {
+		return nil, errors.New("expected bytes array")
+	}
+	i++
+	for i < n && isJSONWhitespaceByte(b[i]) {
+		i++
+	}
+	if i < n && b[i] == ']' {
+		i++
+		for i < n && isJSONWhitespaceByte(b[i]) {
+			i++
+		}
+		if i != n {
+			return nil, errors.New("bytes: trailing data after array")
+		}
+		return []byte{}, nil
+	}
+
+	capHint := bytes.Count(b[i:], columnJSONCommaSep) + 1
+	if maxPossible := (n - i + 1) / 2; capHint > maxPossible {
+		capHint = maxPossible
+	}
+	out := make([]byte, 0, capHint)
+	for idx := 0; ; idx++ {
+		for i < n && isJSONWhitespaceByte(b[i]) {
+			i++
+		}
+		if i >= n {
+			return nil, fmt.Errorf("bytes[%d]: unexpected end of array", idx)
+		}
+		tokStart := i
+		c := b[i]
+		if c == '0' {
+			i++
+			if i < n && (isJSONWhitespaceByte(b[i]) || b[i] == ',' || b[i] == ']') {
+				out = append(out, 0)
+			} else if i < n && b[i] >= '0' && b[i] <= '9' {
+				return nil, fmt.Errorf("bytes[%d]: invalid leading zero", idx)
+			} else {
+				for i < n && !isJSONWhitespaceByte(b[i]) && b[i] != ',' && b[i] != ']' {
+					i++
+				}
+				if _, err := strconv.ParseInt(string(b[tokStart:i]), 10, 64); err != nil {
+					return nil, fmt.Errorf("bytes[%d]: %w", idx, err)
+				}
+				return nil, fmt.Errorf("bytes[%d]: invalid integer syntax", idx)
+			}
+		} else if c >= '1' && c <= '9' {
+			v := int(c - '0')
+			i++
+			if i < n && b[i] >= '0' && b[i] <= '9' {
+				v = v*10 + int(b[i]-'0')
+				i++
+				if i < n && b[i] >= '0' && b[i] <= '9' {
+					v = v*10 + int(b[i]-'0')
+					i++
+				}
+			}
+			if i < n && (isJSONWhitespaceByte(b[i]) || b[i] == ',' || b[i] == ']') {
+				if v > 255 {
+					return nil, fmt.Errorf("bytes[%d]=%d outside byte range", idx, v)
+				}
+				out = append(out, byte(v))
+			} else {
+				for i < n && !isJSONWhitespaceByte(b[i]) && b[i] != ',' && b[i] != ']' {
+					i++
+				}
+				parsed, err := strconv.ParseInt(string(b[tokStart:i]), 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("bytes[%d]: %w", idx, err)
+				}
+				if parsed < 0 || parsed > 255 {
+					return nil, fmt.Errorf("bytes[%d]=%d outside byte range", idx, parsed)
+				}
+				out = append(out, byte(parsed))
+			}
+		} else if c == '-' {
+			for i < n && !isJSONWhitespaceByte(b[i]) && b[i] != ',' && b[i] != ']' {
+				i++
+			}
+			if i-tokStart >= 3 && b[tokStart+1] == '0' && b[tokStart+2] >= '0' && b[tokStart+2] <= '9' {
+				return nil, fmt.Errorf("bytes[%d]: invalid leading zero", idx)
+			}
+			parsed, err := strconv.ParseInt(string(b[tokStart:i]), 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bytes[%d]: %w", idx, err)
+			}
+			if parsed < 0 || parsed > 255 {
+				return nil, fmt.Errorf("bytes[%d]=%d outside byte range", idx, parsed)
+			}
+			out = append(out, byte(parsed))
+		} else {
+			return nil, fmt.Errorf("bytes[%d] expected integer", idx)
+		}
+
+		for i < n && isJSONWhitespaceByte(b[i]) {
+			i++
+		}
+		if i >= n {
+			return nil, fmt.Errorf("bytes[%d]: unexpected end of array", idx)
+		}
+		if b[i] == ',' {
+			i++
+			continue
+		}
+		if b[i] == ']' {
+			i++
+			for i < n && isJSONWhitespaceByte(b[i]) {
+				i++
+			}
+			if i != n {
+				return nil, errors.New("bytes: trailing data after array")
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("bytes[%d]: unexpected byte %q", idx, b[i])
+	}
 }
 
 // Exact powers of 10 in IEEE-754 float64 (5^22 < 2^53).

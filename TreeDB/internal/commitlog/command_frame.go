@@ -3216,12 +3216,15 @@ func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayload
 	return rawPayloadBytes + uint64(maxComp)
 }
 
+const collectionBatchZstdWindowSize = 512 << 10
+
 var collectionBatchZstdEncPool = sync.Pool{
 	New: func() any {
 		enc, _ := zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedFastest),
 			zstd.WithEncoderConcurrency(1),
 			zstd.WithEncoderCRC(false),
+			zstd.WithWindowSize(collectionBatchZstdWindowSize),
 		)
 		return enc
 	},

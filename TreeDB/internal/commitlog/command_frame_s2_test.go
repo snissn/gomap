@@ -672,6 +672,43 @@ func TestCollectionInsertBatchByIDCompressedAbove64MiB(t *testing.T) {
 	}
 }
 
+func TestCollectionBatchZstdEncPoolBoundedWindow(t *testing.T) {
+	rawEnc := collectionBatchZstdEncPool.New()
+	if rawEnc == nil {
+		t.Fatalf("collectionBatchZstdEncPool.New() returned nil")
+	}
+	docs := make([]CollectionDocument, 512)
+	for i := range docs {
+		docs[i] = CollectionDocument{
+			ID:       []byte(fmt.Sprintf("z-%06d", i)),
+			Document: bytes.Repeat([]byte(fmt.Sprintf(`{"id":%d,"svc":"api-gateway","duration_ms":12.35}`, i)), 16),
+		}
+	}
+	raw, err := EncodeCollectionInsertBatchByIDPayload("events", docs)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
+	}
+	comp := encodeCollectionInsertBatchZstdTo(nil, raw, len(raw))
+	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("version=%d want %d", got, collectionBatchPayloadVersionZstd)
+	}
+	if len(comp)*2 >= len(raw) {
+		t.Fatalf("expected strong bounded-window Zstd compression: raw=%d comp=%d", len(raw), len(comp))
+	}
+	decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
+	if err != nil {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload: %v", err)
+	}
+	if decoded.Collection != "events" || len(decoded.Documents) != len(docs) {
+		t.Fatalf("decoded col=%q docs=%d want events/%d", decoded.Collection, len(decoded.Documents), len(docs))
+	}
+	for i := range docs {
+		if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) || !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
+			t.Fatalf("doc %d mismatch after bounded-window Zstd round-trip", i)
+		}
+	}
+}
+
 func makeMinLZTestV5Payload(rawLen uint32, body []byte) []byte {
 	out := make([]byte, collectionBatchS2HeaderSize+len(body))
 	binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionMinLZ)
