@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"runtime"
@@ -45,6 +46,14 @@ const maxInsertOnlyMergeParallelWavePreparedBytes = 4 << 30
 // maxInsertOnlyMergeWaveLocatorBytes bounds the in-memory non-range primary row
 // locator documents retained across a single commit wave.
 const maxInsertOnlyMergeWaveLocatorBytes = 512 << 20
+
+// columnPrimaryRowLocatorDocSize is the per-row struct size of a retained
+// non-range primary row locator document.
+const columnPrimaryRowLocatorDocSize = int64(unsafe.Sizeof(columnWriteDocument{}))
+
+// insertOnlyMergeWaveDiskBytesOverride allows tests to override the per-wave
+// prepared disk asset byte budget without writing 512 MiB+ of fixture assets.
+var insertOnlyMergeWaveDiskBytesOverride atomic.Int64
 
 // insertOnlyMergeWaveLocatorBytesOverride allows tests to override the per-wave
 // non-range locator byte budget without allocating 512 MiB of fixture rows.
@@ -606,14 +615,8 @@ func estimateInsertOnlyWindowBuildMemoryBytes(rows, numCols int, inputAssetBytes
 	return est
 }
 
-func detectHostMemoryBytes() int64 {
-	f, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return 0
-	}
-	defer func() { _ = f.Close() }()
-
-	scanner := bufio.NewScanner(f)
+func parseProcMeminfoTotalBytes(r io.Reader) int64 {
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if !bytes.HasPrefix(line, []byte("MemTotal:")) {
@@ -633,6 +636,15 @@ func detectHostMemoryBytes() int64 {
 		return kb * 1024
 	}
 	return 0
+}
+
+func detectHostMemoryBytes() int64 {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = f.Close() }()
+	return parseProcMeminfoTotalBytes(f)
 }
 
 func resolveInsertOnlyMergeWindowMemoryBudgetBytes(explicitBudget int64) int64 {
@@ -695,6 +707,9 @@ func resolveInsertOnlyMergeWindowWorkers(maxWorkersOpt, numWindows int, maxWindo
 }
 
 func resolveInsertOnlyMergeWaveDiskBudgetBytes(windowWorkers int) int64 {
+	if override := insertOnlyMergeWaveDiskBytesOverride.Load(); override > 0 {
+		return override
+	}
 	if windowWorkers <= 1 {
 		return maxInsertOnlyMergeWavePreparedBytes
 	}
@@ -1378,7 +1393,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				maxWindowEstBytes = nextMaxEst
 				estWaveDiskBytes = saturatingAddNonNegativeInt64(estWaveDiskBytes, winInputBytes)
 				if !omitPK && !allowRange {
-					estWaveLocatorBytes = saturatingAddNonNegativeInt64(estWaveLocatorBytes, saturatingMulNonNegativeInt64(int64(winRows), 64))
+					estWaveLocatorBytes = saturatingAddNonNegativeInt64(estWaveLocatorBytes, saturatingMulNonNegativeInt64(int64(winRows), columnPrimaryRowLocatorDocSize))
 				}
 				waveEndIdx = idx + 1
 			}
@@ -1397,6 +1412,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			}
 
 			windowWorkers := resolveInsertOnlyMergeWindowWorkers(opts.MaxWindowWorkers, len(waveCandidates), maxWindowEstBytes, memBudget)
+			waveDiskBudget := resolveInsertOnlyMergeWaveDiskBudgetBytes(windowWorkers)
 			assetWorkers := runtime.GOMAXPROCS(0)
 			aggMaxWorkers := 0
 			if windowWorkers > 1 {
@@ -1457,6 +1473,14 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			}
 
 			waveCtx, cancelWave := context.WithCancel(ctx)
+			var dispatchMu sync.Mutex
+			dispatchCond := sync.NewCond(&dispatchMu)
+			stopCancelBroadcast := context.AfterFunc(waveCtx, func() {
+				dispatchMu.Lock()
+				dispatchCond.Broadcast()
+				dispatchMu.Unlock()
+			})
+
 			var firstErrMu sync.Mutex
 			var firstErr error
 			recordErr := func(err error) {
@@ -1471,31 +1495,77 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				cancelWave()
 			}
 
-			var dispatchMu sync.Mutex
 			nextSlot := 0
-			var nonRangeLocatorBytes int64
-			nextCandidateSlot := func() (int, bool) {
+			inFlightCount := 0
+			var actualPreparedDiskBytes int64
+			var inFlightReservedDiskBytes int64
+			var actualNonRangeLocatorBytes int64
+			var inFlightReservedLocatorBytes int64
+			nextCandidateSlot := func() (int, int64, int64, bool) {
 				dispatchMu.Lock()
 				defer dispatchMu.Unlock()
-				if waveCtx.Err() != nil {
-					return 0, false
+				for {
+					if waveCtx.Err() != nil {
+						return 0, 0, 0, false
+					}
+					if nextSlot >= len(waveCandidates) {
+						return 0, 0, 0, false
+					}
+					if nextSlot > 0 {
+						if actualPreparedDiskBytes >= waveDiskBudget {
+							return 0, 0, 0, false
+						}
+						if !omitPK && actualNonRangeLocatorBytes >= locatorBudget {
+							return 0, 0, 0, false
+						}
+						diskSaturated := saturatingAddNonNegativeInt64(actualPreparedDiskBytes, inFlightReservedDiskBytes) >= waveDiskBudget
+						locSaturated := !omitPK && saturatingAddNonNegativeInt64(actualNonRangeLocatorBytes, inFlightReservedLocatorBytes) >= locatorBudget
+						if diskSaturated || locSaturated {
+							if inFlightCount == 0 {
+								return 0, 0, 0, false
+							}
+							dispatchCond.Wait()
+							continue
+						}
+					}
+					slot := nextSlot
+					nextSlot++
+					cand := waveCandidates[slot]
+					resDisk := cand.estInputBytes
+					var resLoc int64
+					if !omitPK {
+						resLoc = saturatingMulNonNegativeInt64(int64(cand.estRows), columnPrimaryRowLocatorDocSize)
+					}
+					inFlightCount++
+					inFlightReservedDiskBytes = saturatingAddNonNegativeInt64(inFlightReservedDiskBytes, resDisk)
+					inFlightReservedLocatorBytes = saturatingAddNonNegativeInt64(inFlightReservedLocatorBytes, resLoc)
+					return slot, resDisk, resLoc, true
 				}
-				if nextSlot >= len(waveCandidates) {
-					return 0, false
-				}
-				if nextSlot > 0 && !omitPK && nonRangeLocatorBytes >= locatorBudget {
-					return 0, false
-				}
-				slot := nextSlot
-				nextSlot++
-				return slot, true
 			}
-			noteNonRangeLocatorBytes := func(n int64) {
-				if n <= 0 || omitPK {
-					return
-				}
+			finishCandidateSlot := func(resDisk, actualDisk, resLoc, actualLoc int64) {
 				dispatchMu.Lock()
-				nonRangeLocatorBytes = saturatingAddNonNegativeInt64(nonRangeLocatorBytes, n)
+				inFlightCount--
+				if inFlightCount <= 0 {
+					inFlightCount = 0
+					inFlightReservedDiskBytes = 0
+					inFlightReservedLocatorBytes = 0
+				} else {
+					inFlightReservedDiskBytes -= resDisk
+					if inFlightReservedDiskBytes < 0 {
+						inFlightReservedDiskBytes = 0
+					}
+					inFlightReservedLocatorBytes -= resLoc
+					if inFlightReservedLocatorBytes < 0 {
+						inFlightReservedLocatorBytes = 0
+					}
+				}
+				if actualDisk > 0 {
+					actualPreparedDiskBytes = saturatingAddNonNegativeInt64(actualPreparedDiskBytes, actualDisk)
+				}
+				if !omitPK && actualLoc > 0 {
+					actualNonRangeLocatorBytes = saturatingAddNonNegativeInt64(actualNonRangeLocatorBytes, actualLoc)
+				}
+				dispatchCond.Broadcast()
 				dispatchMu.Unlock()
 			}
 			type checkedLocatorRangeBounds struct {
@@ -1505,7 +1575,12 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			var locatorCheckMu sync.Mutex
 			var checkedRanges []checkedLocatorRangeBounds
 
-			buildSlot := func(slot int) {
+			buildSlot := func(slot int, resDisk, resLoc int64) {
+				var actualDisk int64
+				var actualLoc int64
+				defer func() {
+					finishCandidateSlot(resDisk, actualDisk, resLoc, actualLoc)
+				}()
 				if err := waveCtx.Err(); err != nil {
 					return
 				}
@@ -1545,6 +1620,11 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				if err != nil {
 					recordErr(err)
 					return
+				}
+				for _, asset := range prepared.Assets {
+					if asset.Bytes > 0 {
+						actualDisk = saturatingAddNonNegativeInt64(actualDisk, asset.Bytes)
+					}
 				}
 				res := waveSlotResult{
 					prepared:  prepared,
@@ -1606,7 +1686,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 									// Conservatively charge fallback point-locator bytes before
 									// dispatching further slots; final overlap winner is still
 									// resolved deterministically in ascending slot order below.
-									noteNonRangeLocatorBytes(saturatingMulNonNegativeInt64(int64(len(windowRows)), 64))
+									actualLoc = saturatingMulNonNegativeInt64(int64(len(windowRows)), columnPrimaryRowLocatorDocSize)
 								}
 							}
 						}
@@ -1617,7 +1697,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 							locatorDocs[i].ID = windowRows[i].ID
 						}
 						locWin.documents = locatorDocs
-						noteNonRangeLocatorBytes(saturatingMulNonNegativeInt64(int64(len(locatorDocs)), 64))
+						actualLoc = saturatingMulNonNegativeInt64(int64(len(locatorDocs)), columnPrimaryRowLocatorDocSize)
 					}
 					res.locator = locWin
 				}
@@ -1628,11 +1708,11 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 
 			if windowWorkers == 1 {
 				for {
-					slot, ok := nextCandidateSlot()
+					slot, resDisk, resLoc, ok := nextCandidateSlot()
 					if !ok {
 						break
 					}
-					buildSlot(slot)
+					buildSlot(slot, resDisk, resLoc)
 				}
 			} else {
 				var wg sync.WaitGroup
@@ -1641,17 +1721,18 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					go func() {
 						defer wg.Done()
 						for {
-							slot, ok := nextCandidateSlot()
+							slot, resDisk, resLoc, ok := nextCandidateSlot()
 							if !ok {
 								return
 							}
-							buildSlot(slot)
+							buildSlot(slot, resDisk, resLoc)
 						}
 					}()
 				}
 				wg.Wait()
 			}
 			cancelWave()
+			stopCancelBroadcast()
 
 			dispatched := nextSlot
 			if firstErr != nil {

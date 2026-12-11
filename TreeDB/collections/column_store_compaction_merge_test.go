@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -989,7 +991,11 @@ func openTypedSemanticStreamEventsCollection(tb testing.TB) (*backenddb.DB, *Col
 
 func openTypedEventsCollection(tb testing.TB, name string, semanticStream bool, withExtraBool bool) (*backenddb.DB, *Collection) {
 	tb.Helper()
-	dir := tb.TempDir()
+	return openTypedEventsCollectionAtDir(tb, tb.TempDir(), name, semanticStream, withExtraBool)
+}
+
+func openTypedEventsCollectionAtDir(tb testing.TB, dir, name string, semanticStream bool, withExtraBool bool) (*backenddb.DB, *Collection) {
+	tb.Helper()
 	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
 		tb.Fatalf("SaveFormatConfig: %v", err)
 	}
@@ -1320,16 +1326,52 @@ func BenchmarkInsertOnlyWindowMaterializeDenseIDRange(b *testing.B) {
 }
 
 func TestDetectHostMemoryBytes(t *testing.T) {
+	// Unit-test /proc/meminfo parsing directly without requiring /proc to be mounted.
+	cases := []struct {
+		name  string
+		input string
+		want  int64
+	}{
+		{
+			name:  "ValidMemTotal",
+			input: "MemFree: 1024 kB\nMemTotal:       32768000 kB\nBuffers: 512 kB\n",
+			want:  32768000 * 1024,
+		},
+		{
+			name:  "MissingMemTotal",
+			input: "MemFree: 1024 kB\nBuffers: 512 kB\n",
+			want:  0,
+		},
+		{
+			name:  "InvalidValue",
+			input: "MemTotal: invalid kB\n",
+			want:  0,
+		},
+		{
+			name:  "NonPositiveValue",
+			input: "MemTotal: 0 kB\n",
+			want:  0,
+		},
+		{
+			name:  "OverflowClampsToMaxInt64",
+			input: fmt.Sprintf("MemTotal: %d kB\n", int64(math.MaxInt64)),
+			want:  math.MaxInt64,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseProcMeminfoTotalBytes(strings.NewReader(tc.input)); got != tc.want {
+				t.Fatalf("parseProcMeminfoTotalBytes=%d want %d", got, tc.want)
+			}
+		})
+	}
+
 	got := detectHostMemoryBytes()
-	switch runtime.GOOS {
-	case "linux":
-		if got <= 0 {
-			t.Fatalf("detectHostMemoryBytes()=%d want > 0 on %s", got, runtime.GOOS)
-		}
-	default:
-		if got < 0 {
-			t.Fatalf("detectHostMemoryBytes()=%d want >= 0 on %s", got, runtime.GOOS)
-		}
+	if got < 0 {
+		t.Fatalf("detectHostMemoryBytes()=%d want >= 0 on %s", got, runtime.GOOS)
+	}
+	if _, err := os.Stat("/proc/meminfo"); err == nil && got <= 0 {
+		t.Fatalf("detectHostMemoryBytes()=%d want > 0 when /proc/meminfo is present", got)
 	}
 }
 
@@ -1903,9 +1945,9 @@ func TestColumnStoreCompactInsertOnlyMerge_ParallelCancelErrorAndBudget(t *testi
 		// windows of 24 rows (>= 16) with contiguous IDs, detectColumnPrimaryRowLocatorRangeFromDeclaredRows
 		// detects a range candidate, then columnPrimaryRowLocatorRangeCanEmit rejects it
 		// because exact point locators exist in [firstKey, lastKey].
-		// With a tight locator budget (24 * 64 = 1536 bytes, i.e. 1 window) and
-		// MaxWindowWorkers=1, fallback locator bytes must be charged BEFORE admitting
-		// further windows, splitting 6 windows across 6 commits (not 1).
+		// With a tight locator budget (24 * sizeof(columnWriteDocument), i.e. 1 window),
+		// pre-dispatch locator reservation must split 6 windows deterministically across
+		// 6 commits for BOTH serial (workers=1) and parallel (workers=4) execution.
 		const numBatches = 12
 		const rowsPerBatch = 12
 		batches := make([][]columnPhysicalJSONBenchParityEventP0, numBatches)
@@ -1927,27 +1969,62 @@ func TestColumnStoreCompactInsertOnlyMerge_ParallelCancelErrorAndBudget(t *testi
 			}
 			batches[b] = batch
 		}
-		_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
-		defer closeFn()
 		live := flattenColumnPhysicalEvents1950(batches)
 
-		prev := insertOnlyMergeWaveLocatorBytesOverride.Swap(24 * 64)
+		prev := insertOnlyMergeWaveLocatorBytesOverride.Swap(24 * columnPrimaryRowLocatorDocSize)
 		defer insertOnlyMergeWaveLocatorBytesOverride.Store(prev)
+
+		for _, workers := range []int{1, 4} {
+			t.Run(fmt.Sprintf("Workers%d", workers), func(t *testing.T) {
+				_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
+				defer closeFn()
+
+				stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+					MergeInsertOnlyParts:   true,
+					TargetMergedPartRows:   24, // 6 windows of 24 contiguous rows
+					MaxWindowWorkers:       workers,
+					TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+				})
+				if err != nil {
+					t.Fatalf("ColumnStoreCompact(workers=%d): %v", workers, err)
+				}
+				if !stats.Compacted || stats.RowsCompacted != len(live) {
+					t.Fatalf("workers=%d stats=%+v want Compacted=true RowsCompacted=%d", workers, stats, len(live))
+				}
+				if stats.Commits != 6 {
+					t.Fatalf("workers=%d Commits=%d want 6 (pre-dispatch locator reservation must split wave deterministically)", workers, stats.Commits)
+				}
+				for _, id := range ids {
+					if doc, err := col.Get([]byte(id)); err != nil || len(doc) == 0 {
+						t.Fatalf("workers=%d Get(%s): len=%d err=%v", workers, id, len(doc), err)
+					}
+				}
+				assertColumnStoreCompactionDocumentsReconstruct1953(t, col, live)
+			})
+		}
+	})
+
+	t.Run("PreparedDiskBudgetSplitsWave", func(t *testing.T) {
+		_, col, live, ids, closeFn := makeFixture(t)
+		defer closeFn()
+
+		prev := insertOnlyMergeWaveDiskBytesOverride.Swap(1)
+		defer insertOnlyMergeWaveDiskBytesOverride.Store(prev)
 
 		stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
 			MergeInsertOnlyParts:   true,
-			TargetMergedPartRows:   24, // 6 windows of 24 contiguous rows
-			MaxWindowWorkers:       1,
+			TargetMergedPartRows:   32, // 8 windows of 32 rows
+			MaxWindowWorkers:       4,
 			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
 		})
 		if err != nil {
-			t.Fatalf("ColumnStoreCompact(range fallback budget): %v", err)
+			t.Fatalf("ColumnStoreCompact(disk budget): %v", err)
 		}
 		if !stats.Compacted || stats.RowsCompacted != len(live) {
 			t.Fatalf("stats=%+v want Compacted=true RowsCompacted=%d", stats, len(live))
 		}
-		if stats.Commits < 6 {
-			t.Fatalf("Commits=%d want >= 6 (fallback point locators must stop wave dispatch at locator budget)", stats.Commits)
+		if stats.Commits != 8 {
+			t.Fatalf("Commits=%d want 8 (tight prepared disk budget must split wave deterministically)", stats.Commits)
 		}
 		for _, id := range ids {
 			if doc, err := col.Get([]byte(id)); err != nil || len(doc) == 0 {
@@ -1966,9 +2043,18 @@ func BenchmarkColumnStoreCompactInsertOnlyMerge_SerialVsParallel(b *testing.B) {
 		totalRows    = numBatches * rowsPerBatch
 	)
 
-	makeCollection := func(b *testing.B) (*backenddb.DB, *Collection) {
+	baseTmp := b.TempDir()
+	makeCollection := func(b *testing.B) (*backenddb.DB, *Collection, func()) {
 		b.Helper()
-		d, col := openTypedEventsCollection(b, "events_bench_par", false, true)
+		dir, err := os.MkdirTemp(baseTmp, "bench-par-*")
+		if err != nil {
+			b.Fatalf("MkdirTemp: %v", err)
+		}
+		d, col := openTypedEventsCollectionAtDir(b, dir, "events_bench_par", false, true)
+		cleanup := func() {
+			_ = d.Close()
+			_ = os.RemoveAll(dir)
+		}
 		ids := make([][]byte, rowsPerBatch)
 		docs := make([][]byte, rowsPerBatch)
 		for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
@@ -1987,10 +2073,11 @@ func BenchmarkColumnStoreCompactInsertOnlyMerge_SerialVsParallel(b *testing.B) {
 				))
 			}
 			if _, err := col.InsertBatch(ids, docs); err != nil {
+				cleanup()
 				b.Fatalf("InsertBatch(%d): %v", batchIdx, err)
 			}
 		}
-		return d, col
+		return d, col, cleanup
 	}
 
 	cases := []struct {
@@ -2006,11 +2093,11 @@ func BenchmarkColumnStoreCompactInsertOnlyMerge_SerialVsParallel(b *testing.B) {
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
-			var maxHeapAlloc uint64
+			var maxPostCompactHeap uint64
 			var totalCommits int64
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				d, col := makeCollection(b)
+				_, col, cleanup := makeCollection(b)
 				runtime.GC()
 				b.StartTimer()
 				stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
@@ -2020,12 +2107,13 @@ func BenchmarkColumnStoreCompactInsertOnlyMerge_SerialVsParallel(b *testing.B) {
 					TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
 				})
 				b.StopTimer()
+				// Captures retained live heap after compaction (B/op reports cumulative allocations).
 				var ms runtime.MemStats
 				runtime.ReadMemStats(&ms)
-				if ms.HeapAlloc > maxHeapAlloc {
-					maxHeapAlloc = ms.HeapAlloc
+				if ms.HeapAlloc > maxPostCompactHeap {
+					maxPostCompactHeap = ms.HeapAlloc
 				}
-				_ = d.Close()
+				cleanup()
 				if err != nil {
 					b.Fatalf("ColumnStoreCompact: %v", err)
 				}
@@ -2036,7 +2124,7 @@ func BenchmarkColumnStoreCompactInsertOnlyMerge_SerialVsParallel(b *testing.B) {
 			}
 			b.ReportMetric(float64(totalRows*b.N)/b.Elapsed().Seconds(), "rows/s")
 			b.ReportMetric(float64(totalCommits)/float64(b.N), "commits/op")
-			b.ReportMetric(float64(maxHeapAlloc)/(1024*1024), "heap_mb")
+			b.ReportMetric(float64(maxPostCompactHeap)/(1024*1024), "post_compact_heap_mb")
 		})
 	}
 }
