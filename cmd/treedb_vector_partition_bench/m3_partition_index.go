@@ -1381,16 +1381,23 @@ func validateM3PartitionIndexReport(report m3PartitionIndexReport) error {
 }
 
 func m3DirectoryBytes(root string) (int64, error) {
+	cleanRoot := filepath.Clean(root)
 	var total int64
-	err := filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) && filepath.Clean(path) != cleanRoot {
+				return nil
+			}
+			return walkErr
 		}
 		if entry.IsDir() {
 			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && filepath.Clean(path) != cleanRoot {
+				return nil
+			}
 			return err
 		}
 		if info.Size() > math.MaxInt64-total {
