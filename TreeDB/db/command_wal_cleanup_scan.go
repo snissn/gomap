@@ -112,7 +112,7 @@ type preScannedClosedWALEntry struct {
 	maxLSN       uint64
 	typed        bool
 	emptyFixed   bool
-	extraLSNs    []uint64
+	extraLSNs    commandWALSeenLSNSet
 	err          error
 }
 
@@ -256,9 +256,9 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			if !fixed {
 				logicalSize = entry.info.Size()
 			}
-			localSeen := make(map[uint64]struct{})
+			var localSeen commandWALSeenLSNSet
 			res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
-				seenLSNs:          localSeen,
+				seenLSNs:          &localSeen,
 				seenLSNAppliedLSN: pre.seenLSNFloor,
 				maxWorkers:        max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged)),
 			})
@@ -273,12 +273,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			entry.maxLSN = res.maxLSN
 			entry.typed = res.typed
 			entry.emptyFixed = res.emptyFixed
-			if len(localSeen) > 0 {
-				entry.extraLSNs = make([]uint64, 0, len(localSeen))
-				for lsn := range localSeen {
-					entry.extraLSNs = append(entry.extraLSNs, lsn)
-				}
-			}
+			entry.extraLSNs = localSeen
 		}
 		if len(staged) == 1 {
 			scanOne(&staged[0])
@@ -437,9 +432,9 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 			if !fixed {
 				logicalSize = entry.info.Size()
 			}
-			localSeen := make(map[uint64]struct{})
+			var localSeen commandWALSeenLSNSet
 			res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
-				seenLSNs:          localSeen,
+				seenLSNs:          &localSeen,
 				seenLSNAppliedLSN: pre.seenLSNFloor,
 				maxWorkers:        max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged)),
 			})
@@ -454,12 +449,7 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 			entry.maxLSN = res.maxLSN
 			entry.typed = res.typed
 			entry.emptyFixed = res.emptyFixed
-			if len(localSeen) > 0 {
-				entry.extraLSNs = make([]uint64, 0, len(localSeen))
-				for lsn := range localSeen {
-					entry.extraLSNs = append(entry.extraLSNs, lsn)
-				}
-			}
+			entry.extraLSNs = localSeen
 		}
 		if len(staged) == 1 {
 			scanOne(&staged[0])
@@ -839,15 +829,8 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 		scan.decisions = make([]commandWALSegmentCleanupDecision, 0, len(segments))
 		for i := range preScan.entries {
 			entry := &preScan.entries[i]
-			for _, lsn := range entry.extraLSNs {
-				if (scan.options.seenLSNAppliedLSN == 0 || lsn > scan.options.seenLSNAppliedLSN) &&
-					(scan.options.seenLSNMax == 0 || lsn <= scan.options.seenLSNMax) {
-					if _, dup := scan.options.seenLSNs[lsn]; dup {
-						scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
-					} else {
-						scan.options.seenLSNs[lsn] = struct{}{}
-					}
-				}
+			if _, ok := scan.options.seenLSNs.mergeFiltered(&entry.extraLSNs, scan.options.seenLSNAppliedLSN, scan.options.seenLSNMax); !ok {
+				scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
 			}
 			if !entry.typed && !entry.emptyFixed {
 				continue
@@ -949,15 +932,8 @@ func (db *DB) finishCommandWALCleanupPoolPreScan(proof durableWALCleanupProofV1,
 				remaining = append(remaining, seg)
 				continue
 			}
-			for _, lsn := range entry.extraLSNs {
-				if (scan.options.seenLSNAppliedLSN == 0 || lsn > scan.options.seenLSNAppliedLSN) &&
-					(scan.options.seenLSNMax == 0 || lsn <= scan.options.seenLSNMax) {
-					if _, dup := scan.options.seenLSNs[lsn]; dup {
-						scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
-					} else {
-						scan.options.seenLSNs[lsn] = struct{}{}
-					}
-				}
+			if _, ok := scan.options.seenLSNs.mergeFiltered(&entry.extraLSNs, scan.options.seenLSNAppliedLSN, scan.options.seenLSNMax); !ok {
+				scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
 			}
 			if !entry.typed && !entry.emptyFixed {
 				continue

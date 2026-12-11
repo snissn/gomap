@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/mvccadmission"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -727,7 +728,7 @@ type commandWALSegmentScanResult struct {
 }
 
 type commandWALSegmentScanOptions struct {
-	seenLSNs          map[uint64]struct{}
+	seenLSNs          *commandWALSeenLSNSet
 	seenLSNAppliedLSN uint64
 	seenLSNMax        uint64
 	maxWorkers        int
@@ -742,7 +743,7 @@ func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmen
 		return err
 	}
 	activeByLane := commandWALActiveSeqByLane(segments)
-	seenLSNs := make(map[uint64]struct{})
+	var seenLSNs commandWALSeenLSNSet
 	for _, seg := range segments {
 		if seg.valueLog || seg.size == 0 {
 			continue
@@ -751,7 +752,7 @@ func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmen
 			continue
 		}
 		scan, err := scanCommandWALSegmentWithOptions(seg.path, maxSegmentBytes, seg.seq == activeByLane[seg.lane], commandWALSegmentScanOptions{
-			seenLSNs:          seenLSNs,
+			seenLSNs:          &seenLSNs,
 			seenLSNAppliedLSN: appliedLSN,
 			cipher:            fc,
 		})
@@ -794,7 +795,7 @@ func scanCommandWALSegment(path string, maxSegmentBytes int64, allowTerminalTail
 	return scanCommandWALSegmentWithOptions(path, maxSegmentBytes, allowTerminalTail, commandWALSegmentScanOptions{})
 }
 
-func scanCommandWALSegmentWithSeen(path string, maxSegmentBytes int64, allowTerminalTail bool, seenLSNs map[uint64]struct{}, appliedLSN uint64) (commandWALSegmentScanResult, error) {
+func scanCommandWALSegmentWithSeen(path string, maxSegmentBytes int64, allowTerminalTail bool, seenLSNs *commandWALSeenLSNSet, appliedLSN uint64) (commandWALSegmentScanResult, error) {
 	return scanCommandWALSegmentWithOptions(path, maxSegmentBytes, allowTerminalTail, commandWALSegmentScanOptions{seenLSNs: seenLSNs, seenLSNAppliedLSN: appliedLSN})
 }
 
@@ -845,7 +846,39 @@ func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, 
 
 func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
 	var lastLSN uint64
+	var runFirst, runLast uint64
+	var localSeen commandWALSeenLSNSet
+	targetSeen := opts.seenLSNs
+	mergeLocalAtEnd := false
+	if opts.seenLSNs != nil && opts.seenLSNs.len() > 0 {
+		targetSeen = &localSeen
+		mergeLocalAtEnd = true
+	}
 	scan := commandWALSegmentScanResult{emptyFixed: r.IsEmptyFixedContainer()}
+	flushRun := func() error {
+		if runFirst == 0 || targetSeen == nil {
+			return nil
+		}
+		first, last := runFirst, runLast
+		runFirst, runLast = 0, 0
+		if _, ok := targetSeen.addRange(first, last); !ok {
+			scan.typed = true
+			return commitlog.ErrCommandWALDuplicateLSN
+		}
+		return nil
+	}
+	finishSeen := func() error {
+		if err := flushRun(); err != nil {
+			return err
+		}
+		if mergeLocalAtEnd && localSeen.len() > 0 {
+			if _, ok := opts.seenLSNs.mergeFiltered(&localSeen, 0, 0); !ok {
+				scan.typed = true
+				return commitlog.ErrCommandWALDuplicateLSN
+			}
+		}
+		return nil
+	}
 	workers := opts.maxWorkers
 	if workers <= 0 {
 		workers = min(runtime.GOMAXPROCS(0), 8)
@@ -856,14 +889,19 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 			scan.typed = true
 			return commitlog.ErrCommandWALDuplicateLSN
 		}
-		if opts.seenLSNs != nil &&
+		if targetSeen != nil &&
 			(opts.seenLSNAppliedLSN == 0 || lsn > opts.seenLSNAppliedLSN) &&
 			(opts.seenLSNMax == 0 || lsn <= opts.seenLSNMax) {
-			if _, ok := opts.seenLSNs[lsn]; ok {
-				scan.typed = true
-				return commitlog.ErrCommandWALDuplicateLSN
+			if runFirst == 0 {
+				runFirst, runLast = lsn, lsn
+			} else if runLast < math.MaxUint64 && lsn == runLast+1 {
+				runLast = lsn
+			} else {
+				if dupErr := flushRun(); dupErr != nil {
+					return dupErr
+				}
+				runFirst, runLast = lsn, lsn
 			}
-			opts.seenLSNs[lsn] = struct{}{}
 		}
 		lastLSN = lsn
 		scan.typed = true
@@ -878,11 +916,17 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 	})
 	if err != nil {
 		if errors.Is(err, io.EOF) {
+			if dupErr := finishSeen(); dupErr != nil {
+				return scan, dupErr
+			}
 			return scan, nil
 		}
 		if errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
 			scan.terminalTail = true
 			if allowTerminalTail {
+				if dupErr := finishSeen(); dupErr != nil {
+					return scan, dupErr
+				}
 				return scan, nil
 			}
 			return scan, err
@@ -891,6 +935,9 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 			return commandWALSegmentScanResult{}, nil
 		}
 		return scan, err
+	}
+	if dupErr := finishSeen(); dupErr != nil {
+		return scan, dupErr
 	}
 	return scan, nil
 }
@@ -903,7 +950,7 @@ func filterCommandWALSegmentsForLegacyReplayWithCipher(segments []logSegment, ap
 	var filtered []logSegment
 	skipped := false
 	activeByLane := commandWALActiveSeqByLane(segments)
-	seenLSNs := make(map[uint64]struct{})
+	var seenLSNs commandWALSeenLSNSet
 	for i, seg := range segments {
 		if seg.valueLog || seg.size == 0 {
 			if skipped {
@@ -919,7 +966,7 @@ func filterCommandWALSegmentsForLegacyReplayWithCipher(segments []logSegment, ap
 		}
 		active := seg.seq == activeByLane[seg.lane]
 		scan, err := scanCommandWALSegmentWithOptions(seg.path, maxSegmentBytes, active, commandWALSegmentScanOptions{
-			seenLSNs:          seenLSNs,
+			seenLSNs:          &seenLSNs,
 			seenLSNAppliedLSN: appliedLSN,
 			cipher:            fc,
 		})
@@ -986,7 +1033,7 @@ func newCommandWALCleanupScan(cleanupThrough, durableWALLSN uint64, maxSegmentBy
 	return &commandWALCleanupScan{
 		capturedJournal: captured,
 		options: commandWALSegmentScanOptions{
-			seenLSNs: make(map[uint64]struct{}), seenLSNAppliedLSN: cleanupThrough, seenLSNMax: durableWALLSN,
+			seenLSNs: new(commandWALSeenLSNSet), seenLSNAppliedLSN: cleanupThrough, seenLSNMax: durableWALLSN,
 		},
 		maxSegmentBytes: maxSegmentBytes,
 		beforeSegment:   beforeSegment,
@@ -1023,7 +1070,7 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 		hasDecision bool
 		hardErr     error
 		lineageErr  error
-		seenLSNs    map[uint64]struct{}
+		seenLSNs    *commandWALSeenLSNSet
 	}
 	results := make([]segResult, len(cmdSegments))
 	var wg sync.WaitGroup
@@ -1051,7 +1098,7 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 					cipher:             s.cipher,
 				}
 				if s.options.seenLSNs != nil {
-					local.options.seenLSNs = make(map[uint64]struct{})
+					local.options.seenLSNs = new(commandWALSeenLSNSet)
 				}
 				if err := local.scanSegment(seg, active, nil); err != nil {
 					local.hardErr = errors.Join(local.hardErr, err)
@@ -1081,13 +1128,9 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 		if res.lineageErr != nil {
 			s.lineageErr = errors.Join(s.lineageErr, res.lineageErr)
 		}
-		if s.options.seenLSNs != nil && len(res.seenLSNs) > 0 {
-			for lsn := range res.seenLSNs {
-				if _, dup := s.options.seenLSNs[lsn]; dup {
-					s.lineageErr = errors.Join(s.lineageErr, fmt.Errorf("scan command WAL segment %s: %w: lsn %d", filepath.Base(cmdSegments[i].path), commitlog.ErrCommandWALDuplicateLSN, lsn))
-					continue
-				}
-				s.options.seenLSNs[lsn] = struct{}{}
+		if s.options.seenLSNs != nil && res.seenLSNs.len() > 0 {
+			if dupLSN, ok := s.options.seenLSNs.mergeFiltered(res.seenLSNs, 0, 0); !ok {
+				s.lineageErr = errors.Join(s.lineageErr, fmt.Errorf("scan command WAL segment %s: %w: lsn %d", filepath.Base(cmdSegments[i].path), commitlog.ErrCommandWALDuplicateLSN, dupLSN))
 			}
 		}
 	}
@@ -1199,7 +1242,7 @@ func (s *commandWALCleanupScan) finish(err error) ([]commandWALSegmentCleanupDec
 // oldest recoverable root may need is still present exactly once. Frames at
 // or below cleanupThrough are already represented by every durable root and
 // may legitimately be sparse after earlier multi-lane cleanup batches.
-func validateCommandWALCleanupReplayLineage(seenLSNs map[uint64]struct{}, cleanupThrough uint64, durableWALLSN uint64) error {
+func validateCommandWALCleanupReplayLineage(seenLSNs *commandWALSeenLSNSet, cleanupThrough uint64, durableWALLSN uint64) error {
 	if durableWALLSN < cleanupThrough {
 		return fmt.Errorf("%w: durable WAL LSN %d is behind cleanup frontier %d", ErrCommandWALAppliedLSNNonContig, durableWALLSN, cleanupThrough)
 	}
@@ -1207,8 +1250,9 @@ func validateCommandWALCleanupReplayLineage(seenLSNs map[uint64]struct{}, cleanu
 		return nil
 	}
 	want := durableWALLSN - cleanupThrough
-	if uint64(len(seenLSNs)) != want {
-		return fmt.Errorf("%w: retained replay range [%d,%d] has %d complete frames, want %d", ErrCommandWALAppliedLSNNonContig, cleanupThrough+1, durableWALLSN, len(seenLSNs), want)
+	have := seenLSNs.len()
+	if have != want {
+		return fmt.Errorf("%w: retained replay range [%d,%d] has %d complete frames, want %d", ErrCommandWALAppliedLSNNonContig, cleanupThrough+1, durableWALLSN, have, want)
 	}
 	return nil
 }
