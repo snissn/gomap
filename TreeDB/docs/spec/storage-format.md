@@ -3864,12 +3864,26 @@ segment files:
   predecessor lane (and any retained closed/unconfigured recovered segment
   handles), quiesces concurrent appends, and seals the contiguous prefix by
   appending and syncing a coalesced `DurablePrefixBarrierV1` frame on lane 0.
-- **Shared-owner rotation synchronization:** Unlike single-lane relaxed appends
-  (which may defer rotation namespace syncs via ordered debt entries), shared-owner
-  lanes inside `CommandJournalPool` always synchronize rotated segments and their
-  parent directory namespace during rotation (`syncRotation=true`,
-  `deferRotationNamespace=false`) so cross-lane durable barriers never depend on
-  unsynced predecessor segment renames.
+- **Shared-owner rotation synchronization:** Durable rotations (and rotations
+  without stable resource capture or under durability-cut observation) on
+  shared-owner lanes inside `CommandJournalPool` synchronize rotated segments
+  and their parent directory namespace immediately during rotation
+  (`syncRotation=true`, `deferRotationNamespace=false`). Relaxed appends on
+  stable-resource-capturing shared-owner lanes (`CaptureStableResources=true`,
+  `CommandDurabilityRelaxed`, `!syncWrite`, `!observe`) may defer the rotated
+  segment's `msync`/`fsync` and parent directory namespace sync by handing a
+  duplicated handle (plus any pending Darwin/BSD async `msync` barrier) into
+  `CommandJournalPool`'s retained closed-segment set (`closedHandles` /
+  `pendingRotatedPaths`, bounded to `maxPendingDeferredRotatedHandles` open
+  descriptors by draining the oldest retained handles during relaxed-only
+  workloads) and re-tagging that lane's unsynced LSNs to the
+  closed segment path. Every durable barrier (`ensureContiguousDurableFrontier`,
+  `FlushObserved(true)`, `SyncRecoveredClosedSegments`, `SyncDirtyLanesThroughCurrent`,
+  `CaptureContiguousDurableBarrier`, and durable appends) awaits and syncs all
+  retained closed segments via the platform persistence barrier
+  (`stableio.SyncFile`) and their parent directory before sealing a durable
+  frontier or emitting a durable frame, poisoning the pool fail-closed on any
+  sync failure.
 - **Descriptor-bound recovery:** Pool open enumerates segment names without
   pathname size skipping, opens every segment through the retained stable parent
   handle, decodes strictly with V2 frame validation, rejects duplicate LSNs,
