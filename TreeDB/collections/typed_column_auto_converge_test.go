@@ -876,6 +876,124 @@ func TestTypedColumnAutoConverge_AutomaticWriteActivityTracking(t *testing.T) {
 	})
 }
 
+func TestTypedColumnAutoConverge_CrossHandleWriteActivityTracking(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+		Enabled:          true,
+		WriteBufferRows:  200,
+		WriteBufferBytes: 4 << 20,
+	})
+	col1 := tieredCompactCreateCollection(t, mgr, "ac3_cross_handle_write_active", cfg)
+	col2, err := mgr.OpenCollection("ac3_cross_handle_write_active")
+	if err != nil {
+		t.Fatalf("OpenCollection second handle: %v", err)
+	}
+	if col1 == col2 {
+		t.Fatal("expected OpenCollection to return a distinct *Collection handle")
+	}
+
+	// Seed 2 flushed L0 parts so IdleTailMerge has mergeable work on disk.
+	for b := 0; b < 2; b++ {
+		ids, docs := tieredCompactMakeBatch(b*10+1, 10)
+		if _, err := col1.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("seed InsertBatch(%d): %v", b, err)
+		}
+	}
+
+	const quiesce = 100 * time.Millisecond
+	ctrl, err := col1.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts: 4,
+		TargetMergedPartRows:    500,
+		IdleQuiesceDelay:        quiesce,
+		IdleTailMerge:           true,
+		PollInterval:            15 * time.Millisecond,
+		DisableEagerGC:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartBackgroundColumnCompaction(col1): %v", err)
+	}
+	defer ctrl.Stop()
+
+	// 1. Direct InsertBatch on sibling handle col2 updates col1's controller.
+	idsDirect, docsDirect := tieredCompactMakeBatch(50, 5)
+	if _, err := col2.InsertBatch(idsDirect, docsDirect); err != nil {
+		t.Fatalf("col2.InsertBatch: %v", err)
+	}
+	if !ctrl.IsWriteActive(time.Now()) {
+		t.Fatal("expected col2.InsertBatch to mark col1's background compaction controller write-active")
+	}
+
+	// 2. Sub-threshold buffered appends on sibling handle col2 keep col1's
+	// controller write-active across > IdleQuiesceDelay and prevent premature
+	// IdleTailMerge from flushing col2's pending buffer.
+	nextIdx := 100
+	appended := 0
+	activeUntil := time.Now().Add(quiesce + 60*time.Millisecond)
+	for time.Now().Before(activeUntil) {
+		ids, docs := tieredCompactMakeBatch(nextIdx, 2)
+		nextIdx += 2
+		res, err := col2.InsertBatchColumnarBuffered(ids, docs)
+		if err != nil {
+			t.Fatalf("col2.InsertBatchColumnarBuffered: %v", err)
+		}
+		if res.Flushed {
+			t.Fatalf("unexpected flush below WriteBufferRows on col2: %+v", res)
+		}
+		appended += 2
+		ctrl.Trigger()
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if !ctrl.IsWriteActive(time.Now()) {
+		t.Fatal("expected sub-threshold col2.InsertBatchColumnarBuffered appends to keep col1's controller write-active")
+	}
+	if got := col1.ColumnarBufferStats().BufferedRows; got != appended {
+		t.Fatalf("BufferedRows=%d want %d (IdleTailMerge must not prematurely flush pending buffer while col2 is writing)", got, appended)
+	}
+	if st := ctrl.Stats(); st.IdleTailMerges != 0 || st.CompactionsPerformed != 0 {
+		t.Fatalf("IdleTailMerge fired prematurely while sibling handle col2 was writing: %+v", st)
+	}
+
+	// 3. Starting a replacement worker on col2 stops col1's worker cleanly and
+	// preserves CompareAndDelete safety when stopping the old controller again.
+	ctrl2, err := col2.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts: 4,
+		TargetMergedPartRows:    500,
+		IdleQuiesceDelay:        40 * time.Millisecond,
+		IdleTailMerge:           true,
+		PollInterval:            15 * time.Millisecond,
+		DisableEagerGC:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartBackgroundColumnCompaction(col2 replacement): %v", err)
+	}
+	defer ctrl2.Stop()
+
+	if ctrl.Stats().Running {
+		t.Fatal("expected replacement controller on col2 to stop prior controller on col1")
+	}
+	// Stopping the old controller again must not evict ctrl2 from the registry.
+	ctrl.Stop()
+	idsCheck, docsCheck := tieredCompactMakeBatch(nextIdx, 2)
+	if _, err := col1.InsertBatchColumnarBuffered(idsCheck, docsCheck); err != nil {
+		t.Fatalf("col1.InsertBatchColumnarBuffered after replacement: %v", err)
+	}
+	if !ctrl2.IsWriteActive(time.Now()) {
+		t.Fatal("expected col1 write to notify replacement controller ctrl2 after old ctrl.Stop()")
+	}
+
+	// Once writes quiesce, ctrl2 runs idle tail merge cleanly.
+	ac3WaitUntil(t, 10*time.Second, "post-quiesce idle tail merge on replacement controller", func() bool {
+		return ctrl2.Stats().IdleTailMerges >= 1
+	})
+}
+
 func TestTypedColumnAutoConverge_IdleTailVectorColumnNoSpin(t *testing.T) {
 	dir := t.TempDir()
 	d, mgr := tieredCompactOpenDB(t, dir, true)

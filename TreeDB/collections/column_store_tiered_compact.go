@@ -294,7 +294,7 @@ type typedColumnL0BufferKey struct {
 
 var (
 	typedColumnL0Buffers                   sync.Map // map[typedColumnL0BufferKey]*typedColumnL0BufferState
-	typedColumnBgWorkers                   sync.Map // map[*Collection]*BackgroundColumnCompactionController
+	typedColumnBgWorkers                   sync.Map // map[typedColumnL0BufferKey]*BackgroundColumnCompactionController
 	typedColumnTempDrainManagers           sync.Map // map[*CollectionManager]struct{}
 	typedColumnL0BufferBeforeFlushHookMu   sync.RWMutex
 	typedColumnL0BufferBeforeFlushTestHook func() error
@@ -408,8 +408,10 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	}
 	// Stop background compaction before taking flushMu so it cannot contend
 	// with close-time flushing.
-	if rawCtrl, ok := typedColumnBgWorkers.Load(s.collection); ok {
-		rawCtrl.(*BackgroundColumnCompactionController).Stop()
+	if s.db != nil && s.name != "" {
+		if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: s.db, name: s.name}); ok && rawCtrl != nil {
+			rawCtrl.(*BackgroundColumnCompactionController).Stop()
+		}
 	}
 
 	s.flushMu.Lock()
@@ -480,17 +482,8 @@ func (m *CollectionManager) detachColumnarBufferForDrop(name string) *typedColum
 // buffer, and unregisters its checkpoint/close hooks after schemaMu is released.
 func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state *typedColumnL0BufferState) {
 	if m != nil && m.db != nil && name != "" {
-		var workers []*BackgroundColumnCompactionController
-		typedColumnBgWorkers.Range(func(key, value any) bool {
-			col, _ := key.(*Collection)
-			ctrl, _ := value.(*BackgroundColumnCompactionController)
-			if col != nil && ctrl != nil && col.db == m.db && col.currentMeta().Name == name {
-				workers = append(workers, ctrl)
-			}
-			return true
-		})
-		for _, ctrl := range workers {
-			ctrl.Stop()
+		if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: m.db, name: name}); ok && rawCtrl != nil {
+			rawCtrl.(*BackgroundColumnCompactionController).Stop()
 		}
 	}
 	if state == nil {
@@ -525,9 +518,9 @@ func (m *CollectionManager) flushAllColumnarBuffersForClose() error {
 	}
 	var workers []*BackgroundColumnCompactionController
 	typedColumnBgWorkers.Range(func(key, value any) bool {
-		col, _ := key.(*Collection)
+		k, _ := key.(typedColumnL0BufferKey)
 		ctrl, _ := value.(*BackgroundColumnCompactionController)
-		if col != nil && ctrl != nil && (col.manager == m || (m.db != nil && col.db == m.db)) {
+		if ctrl != nil && ((m.db != nil && k.db == m.db) || (ctrl.collection != nil && ctrl.collection.manager == m)) {
 			workers = append(workers, ctrl)
 		}
 		return true
@@ -774,10 +767,12 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(totalRows))
 		state.totalBytesFlushed.Add(uint64(totalBytes))
-		if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok {
-			bgCtrl := rawCtrl.(*BackgroundColumnCompactionController)
-			bgCtrl.NotifyWrite()
-			bgCtrl.Trigger()
+		if state.db != nil && state.name != "" {
+			if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: state.db, name: state.name}); ok && rawCtrl != nil {
+				bgCtrl := rawCtrl.(*BackgroundColumnCompactionController)
+				bgCtrl.NotifyWrite()
+				bgCtrl.Trigger()
+			}
 		}
 		return TypedColumnL0BufferFlushStats{
 			Flushed:      true,
@@ -823,10 +818,12 @@ func (c *Collection) flushColumnarBufferLocked(state *typedColumnL0BufferState) 
 		state.totalFlushes.Add(1)
 		state.totalRowsFlushed.Add(uint64(committedRows))
 		state.totalBytesFlushed.Add(uint64(committedBytes))
-		if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok {
-			bgCtrl := rawCtrl.(*BackgroundColumnCompactionController)
-			bgCtrl.NotifyWrite()
-			bgCtrl.Trigger()
+		if state.db != nil && state.name != "" {
+			if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: state.db, name: state.name}); ok && rawCtrl != nil {
+				bgCtrl := rawCtrl.(*BackgroundColumnCompactionController)
+				bgCtrl.NotifyWrite()
+				bgCtrl.Trigger()
+			}
 		}
 	}
 	return TypedColumnL0BufferFlushStats{
@@ -1054,8 +1051,10 @@ type BackgroundColumnCompactionStats struct {
 // BackgroundColumnCompactionController manages a cancellable background L0->L1
 // compaction and eager ColumnAssetGC worker attached to a Collection.
 type BackgroundColumnCompactionController struct {
-	collection *Collection
-	cfg        BackgroundColumnCompactionConfig
+	collection   *Collection
+	workerKey    typedColumnL0BufferKey
+	hasWorkerKey bool
+	cfg          BackgroundColumnCompactionConfig
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1144,9 +1143,12 @@ func (c *Collection) StartBackgroundColumnCompaction(
 		initialAdaptiveTarget = AdaptiveTargetMergedPartRows(0, cfg.TargetMergedPartRows)
 	}
 
+	workerKey, hasWorkerKey := typedColumnL0BufferKeyFor(c)
 	workerCtx, cancel := context.WithCancel(ctx)
 	ctrl := &BackgroundColumnCompactionController{
 		collection:                c,
+		workerKey:                 workerKey,
+		hasWorkerKey:              hasWorkerKey,
 		cfg:                       cfg,
 		ctx:                       workerCtx,
 		cancel:                    cancel,
@@ -1155,8 +1157,10 @@ func (c *Collection) StartBackgroundColumnCompaction(
 		running:                   true,
 		currentAdaptiveTargetRows: initialAdaptiveTarget,
 	}
-	if prev, loaded := typedColumnBgWorkers.Swap(c, ctrl); loaded && prev != nil {
-		prev.(*BackgroundColumnCompactionController).Stop()
+	if hasWorkerKey {
+		if prev, loaded := typedColumnBgWorkers.Swap(workerKey, ctrl); loaded && prev != nil {
+			prev.(*BackgroundColumnCompactionController).Stop()
+		}
 	}
 	ctrl.unregisterClose = c.db.RegisterCloseHookBefore(func() error {
 		ctrl.Stop()
@@ -1167,14 +1171,24 @@ func (c *Collection) StartBackgroundColumnCompaction(
 	return ctrl, nil
 }
 
-// notifyBackgroundColumnCompactionWrite records write activity on any attached
-// background compaction controller without taking locks.
-func (c *Collection) notifyBackgroundColumnCompactionWrite() {
-	if c == nil {
-		return
+func lookupBackgroundColumnCompactionController(c *Collection) *BackgroundColumnCompactionController {
+	key, ok := typedColumnL0BufferKeyFor(c)
+	if !ok {
+		return nil
 	}
-	if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok && rawCtrl != nil {
-		rawCtrl.(*BackgroundColumnCompactionController).NotifyWrite()
+	rawCtrl, loaded := typedColumnBgWorkers.Load(key)
+	if !loaded || rawCtrl == nil {
+		return nil
+	}
+	return rawCtrl.(*BackgroundColumnCompactionController)
+}
+
+// notifyBackgroundColumnCompactionWrite records write activity on any attached
+// background compaction controller for the collection's (db, name) identity
+// without taking locks.
+func (c *Collection) notifyBackgroundColumnCompactionWrite() {
+	if bgCtrl := lookupBackgroundColumnCompactionController(c); bgCtrl != nil {
+		bgCtrl.NotifyWrite()
 	}
 }
 
@@ -1244,7 +1258,9 @@ func (ctrl *BackgroundColumnCompactionController) Stop() {
 		if ctrl.unregisterClose != nil {
 			ctrl.unregisterClose()
 		}
-		typedColumnBgWorkers.CompareAndDelete(ctrl.collection, ctrl)
+		if ctrl.hasWorkerKey {
+			typedColumnBgWorkers.CompareAndDelete(ctrl.workerKey, ctrl)
+		}
 	})
 }
 
