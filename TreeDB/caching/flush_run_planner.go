@@ -455,30 +455,43 @@ func mergeCanonicalUnitRuns(unitRuns [][][]batch.Entry, out *canonicalFlushRun, 
 	plannedDeletes := 0
 	plannedPointOps := 0
 	for len(heap) > 1 {
+		secondKey := heap[1].key
+		if len(heap) > 2 && bytes.Compare(heap[2].key, secondKey) < 0 {
+			secondKey = heap[2].key
+		}
 		topKey := heap[0].key
-		hasShadow := bytes.Equal(heap[1].key, topKey) || (len(heap) > 2 && bytes.Equal(heap[2].key, topKey))
-		if !hasShadow {
-			entry := heap[0].iter.Entry()
-			if emit != nil {
-				if err := emit(entry); err != nil {
-					return err
+		if bytes.Compare(topKey, secondKey) < 0 {
+			// heap[0] is strictly less than every other iterator's current key:
+			// drain its contiguous run < secondKey without shadow checks or
+			// heap sift-down on every entry.
+			it := heap[0].iter
+			for {
+				entry := it.Entry()
+				if emit != nil {
+					if err := emit(entry); err != nil {
+						return err
+					}
 				}
-			}
-			plannedPointOps++
-			if entry.Type == batch.OpDelete {
-				plannedDeletes++
-			}
-			heap[0].iter.Next()
-			if heap[0].iter.Valid() {
-				heap[0].key = heap[0].iter.Key()
-				(&heap).down(0, len(heap))
-			} else {
-				last := len(heap) - 1
-				heap[0] = heap[last]
-				heap[last] = opMergeItem{}
-				heap = heap[:last]
-				if len(heap) > 1 {
+				plannedPointOps++
+				if entry.Type == batch.OpDelete {
+					plannedDeletes++
+				}
+				it.Next()
+				if !it.Valid() {
+					last := len(heap) - 1
+					heap[0] = heap[last]
+					heap[last] = opMergeItem{}
+					heap = heap[:last]
+					if len(heap) > 1 {
+						(&heap).down(0, len(heap))
+					}
+					break
+				}
+				nextKey := it.Key()
+				if bytes.Compare(nextKey, secondKey) >= 0 {
+					heap[0].key = nextKey
 					(&heap).down(0, len(heap))
+					break
 				}
 			}
 			continue
@@ -620,34 +633,45 @@ func mergeCanonicalStableIteratorHeap(heap stableOpMergeHeap, out *canonicalFlus
 	plannedDeletes := 0
 	plannedPointOps := 0
 	for len(heap) > 1 {
-		// In a min-heap ordered by (key, priority), any shadowed duplicate of
-		// heap[0].key must appear at child index 1 or 2 first. When neither
-		// child matches, emit and advance heap[0] in place with a single
-		// sift-down instead of pop + push.
+		// In a min-heap ordered by (key, priority), the second-smallest key in
+		// the entire heap is min(heap[1].key, heap[2].key). While heap[0]'s
+		// iterator yields keys strictly less than secondKey, there can be no
+		// shadowed duplicates and heap[0] remains the root, so drain its
+		// contiguous run with a single bytes.Compare per entry and no sift-down.
+		secondKey := heap[1].key
+		if len(heap) > 2 && bytes.Compare(heap[2].key, secondKey) < 0 {
+			secondKey = heap[2].key
+		}
 		topKey := heap[0].key
-		hasShadow := bytes.Equal(heap[1].key, topKey) || (len(heap) > 2 && bytes.Equal(heap[2].key, topKey))
-		if !hasShadow {
-			entry := heap[0].iter.Entry()
-			if emit != nil {
-				if err := emit(entry); err != nil {
-					return err
+		if bytes.Compare(topKey, secondKey) < 0 {
+			it := heap[0].iter
+			for {
+				entry := it.Entry()
+				if emit != nil {
+					if err := emit(entry); err != nil {
+						return err
+					}
 				}
-			}
-			plannedPointOps++
-			if entry.Type == batch.OpDelete {
-				plannedDeletes++
-			}
-			heap[0].iter.Next()
-			if heap[0].iter.Valid() {
-				heap[0].key = heap[0].iter.Key()
-				(&heap).down(0, len(heap))
-			} else {
-				last := len(heap) - 1
-				heap[0] = heap[last]
-				heap[last] = stableOpMergeItem{}
-				heap = heap[:last]
-				if len(heap) > 1 {
+				plannedPointOps++
+				if entry.Type == batch.OpDelete {
+					plannedDeletes++
+				}
+				it.Next()
+				if !it.Valid() {
+					last := len(heap) - 1
+					heap[0] = heap[last]
+					heap[last] = stableOpMergeItem{}
+					heap = heap[:last]
+					if len(heap) > 1 {
+						(&heap).down(0, len(heap))
+					}
+					break
+				}
+				nextKey := it.Key()
+				if bytes.Compare(nextKey, secondKey) >= 0 {
+					heap[0].key = nextKey
 					(&heap).down(0, len(heap))
+					break
 				}
 			}
 			continue
@@ -1316,6 +1340,56 @@ func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, lan
 		valueLogNeedsFlush = false
 		return nil
 	}
+
+	// Pipeline chunk merge+staging with backend zipper apply for multi-chunk
+	// flushes against the real backend DB so merge/staging and zipper apply
+	// overlap across 2 goroutines while preserving strict FIFO chunk order.
+	_, realBackend := db.backend.(*backenddb.DB)
+	usePipeline := realBackend && sourcePointOps > chunkEntriesCap && runtime.GOMAXPROCS(0) > 1
+	type stagedChunkJob struct {
+		backendBatch           batch.Interface
+		syncFlush              bool
+		commandPublishAttached bool
+	}
+	var (
+		chunkCh     chan stagedChunkJob
+		abortCh     chan struct{}
+		writerDone  chan struct{}
+		writerErr   error
+		writerAlive bool
+	)
+	stopWriter := func() error {
+		if !writerAlive {
+			return writerErr
+		}
+		close(chunkCh)
+		<-writerDone
+		writerAlive = false
+		return writerErr
+	}
+	if usePipeline {
+		chunkCh = make(chan stagedChunkJob, 1)
+		abortCh = make(chan struct{})
+		writerDone = make(chan struct{})
+		writerAlive = true
+		go func() {
+			defer close(writerDone)
+			for job := range chunkCh {
+				if writerErr != nil {
+					_ = job.backendBatch.Close()
+					continue
+				}
+				if err := db.writeStagedCanonicalFlushRunChunk(job.backendBatch, job.syncFlush, commandPublish, job.commandPublishAttached); err != nil {
+					writerErr = err
+					close(abortCh)
+				}
+			}
+		}()
+		defer func() {
+			_ = stopWriter()
+		}()
+	}
+
 	emitChunk := func(last bool) error {
 		if len(ops) == 0 {
 			return nil
@@ -1332,9 +1406,29 @@ func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, lan
 		if err := flushValueLogIfNeeded(); err != nil {
 			return fmt.Errorf("vlog: %w", err)
 		}
-		err = db.writeCanonicalFlushRunOpsChunk(ops, syncFlush, commandPublish, publicationGroup, last, mode)
-		if err != nil {
-			return err
+		if !usePipeline {
+			err = db.writeCanonicalFlushRunOpsChunk(ops, syncFlush, commandPublish, publicationGroup, last, mode)
+			if err != nil {
+				return err
+			}
+		} else {
+			backendBatch, commandPublishAttached, stageErr := db.stageCanonicalFlushRunOpsChunk(ops, commandPublish, publicationGroup, last, mode)
+			if stageErr != nil {
+				return stageErr
+			}
+			if backendBatch != nil {
+				job := stagedChunkJob{
+					backendBatch:           backendBatch,
+					syncFlush:              last && syncFlush,
+					commandPublishAttached: commandPublishAttached,
+				}
+				select {
+				case chunkCh <- job:
+				case <-abortCh:
+					_ = backendBatch.Close()
+					return stopWriter()
+				}
+			}
 		}
 		putEntrySlice(ops)
 		ops = nil
@@ -1377,6 +1471,10 @@ func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, lan
 	db.observeFlushSpanRunPlannedOps(runStats.plannedPointOps, totalSpans)
 
 	if err := emitChunk(true); err != nil {
+		db.reportError(fmt.Errorf("cachingdb: flush failed: %w", err))
+		return false
+	}
+	if err := stopWriter(); err != nil {
 		db.reportError(fmt.Errorf("cachingdb: flush failed: %w", err))
 		return false
 	}

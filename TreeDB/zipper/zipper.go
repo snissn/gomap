@@ -334,6 +334,17 @@ func (s *mergeScratch) cloneSplitKey(src []byte) []byte {
 	return out
 }
 
+func (s *mergeScratch) shortestSplitKey(left, right []byte) []byte {
+	if s == nil {
+		var dst []byte
+		return node.ShortestSeparatorInto(left, right, &dst)
+	}
+	s.mu.Lock()
+	out := node.ShortestSeparatorInto(left, right, &s.splitKeyArena)
+	s.mu.Unlock()
+	return out
+}
+
 func (s *mergeScratch) reset() {
 	if s == nil {
 		return
@@ -2685,17 +2696,22 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		}()
 	}
 
-	// Current target builder
+	// Current target builder; reuse one pooled split builder across consecutive
+	// splits in this leaf merge instead of bouncing through leafBuilderPool on
+	// every split page.
 	target := builder
-	targetPooled := false
+	var splitBuilder *node.Builder
 	targetOuterLeafData := (*outerLeafBuildPage)(nil)
 	targetOuterLeafDataPooled := false
 	defer func() {
-		if target != builder && targetPooled {
-			releasePooledLeafBuilder(target)
-			if targetOuterLeafDataPooled {
-				scratch.releaseOuterLeafBuildPage(targetOuterLeafData)
-			}
+		if splitBuilder != nil {
+			releasePooledLeafBuilder(splitBuilder)
+			splitBuilder = nil
+		}
+		if targetOuterLeafDataPooled && targetOuterLeafData != nil {
+			scratch.releaseOuterLeafBuildPage(targetOuterLeafData)
+			targetOuterLeafData = nil
+			targetOuterLeafDataPooled = false
 		}
 	}()
 
@@ -2720,9 +2736,7 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 				pending.pooled = targetOuterLeafData
 			}
 			pendingLeafPagePersists = append(pendingLeafPagePersists, pending)
-			if target != builder && targetPooled {
-				releasePooledLeafBuilder(target)
-				targetPooled = false
+			if target != builder {
 				targetOuterLeafDataPooled = false
 				targetOuterLeafData = nil
 			}
@@ -2749,12 +2763,8 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			splits[pendingSplitIdx].Ref = nodeRef
 		}
 
-		if target != builder && targetPooled {
-			releasePooledLeafBuilder(target)
-			if targetOuterLeafDataPooled {
-				scratch.releaseOuterLeafBuildPage(targetOuterLeafData)
-			}
-			targetPooled = false
+		if target != builder && targetOuterLeafDataPooled {
+			scratch.releaseOuterLeafBuildPage(targetOuterLeafData)
 			targetOuterLeafDataPooled = false
 			targetOuterLeafData = nil
 		}
@@ -2775,15 +2785,17 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		metrics.ValueLogDeadBytes += int(ptr.Length)
 	}
 	var (
-		oldLoaded      bool
-		prevLeafKeyBuf []byte
-		hasPrevLeafKey bool
-		oldKey         []byte
-		oldVal         []byte
-		oldPtr         page.ValuePtr
-		oldRevision    page.EntryRevision
-		oldFlags       byte
+		oldLoaded        bool
+		prevLeafKeyStack [64]byte
+		prevLeafKeyBuf   = prevLeafKeyStack[:0]
+		hasPrevLeafKey   bool
+		oldKey           []byte
+		oldVal           []byte
+		oldPtr           page.ValuePtr
+		oldRevision      page.EntryRevision
+		oldFlags         byte
 	)
+	trackPrevLeafKeyPerEntry := z.indexShortestSeparators && (!z.leafPrefixCompression || z.adaptiveLeafEncoding)
 
 	for {
 		// Pick next key: min(oldNode[oldIdx], ops[opIdx])
@@ -2900,6 +2912,14 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 				allocHint = target.PageID()
 			}
 			targetEntryRevisions := target.LeafEntryRevisionsEnabled()
+			if z.indexShortestSeparators && !trackPrevLeafKeyPerEntry {
+				if prev := target.LeafPrevKey(); len(prev) > 0 {
+					prevLeafKeyBuf = append(prevLeafKeyBuf[:0], prev...)
+					hasPrevLeafKey = true
+				} else {
+					hasPrevLeafKey = false
+				}
+			}
 
 			// 1. Finish the current leaf.
 			if _, err := persistTarget(); err != nil {
@@ -2935,12 +2955,16 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 				splitE.Ref = page.PageChildRef(sid)
 			}
 
-			// New Builder
+			// Reuse one pooled split builder across consecutive splits.
 			startIdx := opIdx
 			if insertedFromBatch && startIdx > 0 {
 				startIdx--
 			}
-			splitBuilder := z.newPooledLeafBuilderWithEntryRevisions(sdata, ops[startIdx:], targetEntryRevisions)
+			if splitBuilder == nil {
+				splitBuilder = z.newPooledLeafBuilderWithEntryRevisions(sdata, ops[startIdx:], targetEntryRevisions)
+			} else {
+				splitBuilder.ResetWithOptions(sdata, page.PageTypeLeaf, z.leafBuilderOptionsWithEntryRevisions(ops[startIdx:], targetEntryRevisions))
+			}
 			splitBuilder.SetPageID(sid)
 
 			// Record split
@@ -2950,7 +2974,7 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			// Split keys escape this call via the returned []Split, so detach
 			// from source buffers into apply-lifetime scratch.
 			if z.indexShortestSeparators && hasPrevLeafKey {
-				splitE.Key = node.ShortestSeparatorInto(prevLeafKeyBuf, key, &scratch.splitKeyArena)
+				splitE.Key = scratch.shortestSplitKey(prevLeafKeyBuf, key)
 			} else {
 				splitE.Key = scratch.cloneSplitKey(key)
 			}
@@ -2962,7 +2986,6 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			pendingSplitIdx = len(splits) - 1
 
 			target = splitBuilder
-			targetPooled = true
 			targetOuterLeafData = sdataPooled
 			targetOuterLeafDataPooled = z.outerLeavesInValueLog && reuseOuterLeafPages
 
@@ -2978,7 +3001,7 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		} else if err != nil {
 			return page.ChildRef{}, nil, err
 		}
-		if z.indexShortestSeparators {
+		if trackPrevLeafKeyPerEntry {
 			prevLeafKeyBuf = append(prevLeafKeyBuf[:0], key...)
 			hasPrevLeafKey = true
 		}
