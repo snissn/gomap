@@ -17629,7 +17629,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				retainedUnitBytes := retainedRawBytes / retainedRecords
 				if db.retainedStorageFirstValueLogAuto(retainedRawBytes, retainedUnitBytes, records[i:retainedEnd]) {
 					writeMode = vlogWriteBlock
-					blockCodec = chooseRetainedStorageFirstBlockCodec(l, db.valueLogBlockCodec, mode)
+					blockCodec = chooseRetainedStorageFirstBlockCodecForPolicy(l, db.valueLogBlockCodec, mode, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 					dictID = 0
 					dict = nil
 					probe = retainedProbe
@@ -17667,7 +17667,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 			retainedStorageFirst = !templateOnly && db.retainedStorageFirstValueLogAuto(rawBytes, unitPayloadBytes, records[i:end])
 			if retainedStorageFirst && mode != vlogCompressionOff && !isVlogWriteDictMode(writeMode) {
 				writeMode = vlogWriteBlock
-				blockCodec = chooseRetainedStorageFirstBlockCodec(l, db.valueLogBlockCodec, mode)
+				blockCodec = chooseRetainedStorageFirstBlockCodecForPolicy(l, db.valueLogBlockCodec, mode, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 				dictID = 0
 				dict = nil
 			}
@@ -19058,14 +19058,14 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 		if selectorUnitPayloadBytes < 2048 {
 			return
 		}
-		blockCodec = chooseLargePayloadNoDictBlockCodec(l, db.valueLogBlockCodec)
+		blockCodec = chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	forceRetainedStorageFirstBlock := func() {
 		if templateOnly || !retainedStorageFirstBatch || mode == vlogCompressionOff || dictID != 0 {
 			return
 		}
 		writeMode = vlogWriteBlock
-		blockCodec = chooseRetainedStorageFirstBlockCodec(l, db.valueLogBlockCodec, mode)
+		blockCodec = chooseRetainedStorageFirstBlockCodecForPolicy(l, db.valueLogBlockCodec, mode, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	probeCompression := selectorProbe
 	paused := false
@@ -19971,14 +19971,14 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		if len(value) < 2048 {
 			return
 		}
-		blockCodec = chooseLargePayloadNoDictBlockCodec(l, db.valueLogBlockCodec)
+		blockCodec = chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	forceRetainedStorageFirstBlock := func() {
 		if templateOnly || !retainedStorageFirstValue || mode == vlogCompressionOff || dictID != 0 {
 			return
 		}
 		writeMode = vlogWriteBlock
-		blockCodec = chooseRetainedStorageFirstBlockCodec(l, db.valueLogBlockCodec, mode)
+		blockCodec = chooseRetainedStorageFirstBlockCodecForPolicy(l, db.valueLogBlockCodec, mode, normalizeVlogAutoPolicy(db.valueLogAutoPolicy))
 	}
 	probeCompression := selectorProbe
 	if !isVlogWriteDictMode(writeMode) {
