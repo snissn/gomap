@@ -2,6 +2,7 @@ package freelist
 
 import (
 	"errors"
+	"fmt"
 	"github.com/snissn/gomap/TreeDB/pager"
 	"math"
 	"path/filepath"
@@ -676,5 +677,157 @@ func TestFreelistMetadataReuseReservationChain4627(t *testing.T) {
 	}
 	if _, err := LoadGenerationV1(store, candidate.GenerationRef()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAllocateReusedRangeMultiChunkContiguous7257(t *testing.T) {
+	// Populate a free region spanning chunks 1..4 (pages 256..1279 = 1024 pages)
+	// preceded by a fragmented chunk 0 so multi-chunk reuse must skip chunk 0
+	// and stitch adjacent chunks together.
+	free := []uint64{2, 10, 42}
+	for id := uint64(256); id < 1280; id++ {
+		free = append(free, id)
+	}
+	base := MustNewFreelistGenerationV1(1, 2048, free, nil)
+	ledger := NewReservationLedger()
+	txn := NewFreelistTxn(base, ledger)
+
+	const want = 556 // > 2*freelistChunkSize
+	ids, err := txn.allocateContiguousRange(want)
+	if err != nil {
+		t.Fatalf("allocateContiguousRange(%d): %v", want, err)
+	}
+	if len(ids) != want {
+		t.Fatalf("len(ids)=%d want %d", len(ids), want)
+	}
+	if ids[0] != 256 {
+		t.Fatalf("start=%d want 256", ids[0])
+	}
+	for i, id := range ids {
+		if id != 256+uint64(i) {
+			t.Fatalf("ids[%d]=%d want %d (non-contiguous)", i, id, 256+uint64(i))
+		}
+		if txn.rootAllocatable(id) {
+			t.Fatalf("allocated page %d still marked free", id)
+		}
+	}
+	if txn.highWater != 2048 {
+		t.Fatalf("highWater grew from 2048 to %d despite 1024 contiguous free pages", txn.highWater)
+	}
+	if txn.Stats().ReuseAllocations != want || txn.Stats().AppendAllocations != 0 {
+		t.Fatalf("unexpected allocation counters: %+v", txn.Stats())
+	}
+
+	store := NewMemoryPageStoreV1()
+	candID := candidateIDFromString("multi-chunk-reuse-7257")
+	cand, err := txn.MaterializeCandidate(2, 2, candID, store)
+	if err != nil {
+		t.Fatalf("MaterializeCandidate: %v", err)
+	}
+	if cand.Generation().HighWater() != 2048 {
+		t.Fatalf("materialized highWater=%d want 2048", cand.Generation().HighWater())
+	}
+	decoded, err := LoadGenerationV1(store, cand.GenerationRef())
+	if err != nil {
+		t.Fatalf("LoadGenerationV1: %v", err)
+	}
+	for _, id := range ids {
+		if decoded.Allocatable(id) {
+			t.Fatalf("decoded generation left reused page %d allocatable", id)
+		}
+	}
+	if !decoded.Allocatable(1279) {
+		t.Fatalf("trailing page 1279 should remain allocatable")
+	}
+}
+
+func TestAllocateReusedRangeStraddlesCursorAndRespectsReservations7257(t *testing.T) {
+	// Chunks 1..3 (pages 256..1023 = 768 pages) are free, with nextReuseChunk
+	// pointing at chunk 2 so a 600-page run starts before the cursor and wraps
+	// across it. Also reserve page 300 in the ledger so the run must start >= 301.
+	var free []uint64
+	for id := uint64(256); id < 1024; id++ {
+		free = append(free, id)
+	}
+	ledger := NewReservationLedger()
+	ledger.nextReuseChunk = 2
+	other := candidateIDFromString("other-owner-7257")
+	if err := ledger.reserve(other, []uint64{300}); err != nil {
+		t.Fatalf("reserve 300: %v", err)
+	}
+	txn := NewFreelistTxn(MustNewFreelistGenerationV1(1, 2048, free, nil), ledger)
+
+	const want = 600
+	ids, ok := txn.allocateReusedRange(want)
+	if !ok {
+		t.Fatalf("expected multi-chunk reuse across cursor boundary to succeed")
+	}
+	if len(ids) != want || ids[0] != 301 || ids[want-1] != 301+want-1 {
+		t.Fatalf("got [%d..%d] (len=%d) want [301..%d]", ids[0], ids[len(ids)-1], len(ids), 301+want-1)
+	}
+	for _, id := range ids {
+		if id == 300 {
+			t.Fatal("allocated reserved page 300")
+		}
+	}
+}
+
+func TestAllocateReusedRangeRepeatedGrowingManifestsStayBounded7257(t *testing.T) {
+	// Simulate 300 seals where the auxiliary manifest grows past freelistChunkSize
+	// (256 pages) up to 450 pages while older slots are retired and pruned.
+	// Without multi-chunk reuse, HighWater grows quadratically (>50,000 pages);
+	// with multi-chunk reuse, HighWater stays bounded linearly.
+	store := NewMemoryPageStoreV1()
+	ledger := NewReservationLedger()
+	gen := materializeTestGeneration(t, MustNewFreelistGenerationV1(1, 64, nil, nil), 1, store)
+
+	var slotPages [2][]uint64
+	var slotSeq [2]uint64
+	for step := uint64(2); step <= 301; step++ {
+		target := step % 2
+		manifestPages := int(150 + step) // grows from 152 -> 451 (> 256)
+		txn := NewFreelistTxn(gen, ledger)
+		if len(slotPages[target]) > 0 {
+			retired := make([]retiredPage, len(slotPages[target]))
+			for i, id := range slotPages[target] {
+				retired[i] = retiredPage{id: id, lastReachableCommitSeq: slotSeq[target]}
+			}
+			txn.retireMany(retired)
+		}
+		oldest := slotSeq[1-target]
+		if oldest == 0 {
+			oldest = 1
+		}
+		cap, err := NewReuseCapability(oldest, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		txn.PruneWithCapability(cap)
+		aux, err := txn.allocateContiguousRange(manifestPages)
+		if err != nil {
+			t.Fatalf("step %d allocateContiguousRange(%d): %v", step, manifestPages, err)
+		}
+		cid := candidateIDFromString(fmt.Sprintf("step-%d", step))
+		txn.privatePreparation = false
+		safe := &FreelistGenerationV1{root: txn.root, highWater: txn.highWater}
+		cand, err := txn.MaterializeCandidate(step, step, cid, capabilityCheckedMetadataSink4627{store, safe})
+		if err != nil {
+			t.Fatalf("step %d MaterializeCandidate: %v", step, err)
+		}
+		if err := ledger.MarkVisible(cid); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.Publish(cid); err != nil {
+			t.Fatal(err)
+		}
+		gen = cand.Generation()
+		slotPages[target] = aux
+		slotSeq[target] = step
+	}
+	// Quadratic append-only growth for manifestPages 257..451 alone would exceed
+	// 68,000 pages; multi-chunk reuse keeps HighWater tightly bounded.
+	if gen.HighWater() > 6000 {
+		t.Fatalf("HighWater=%d exceeded bounded linear limit 6000 (free=%d retired=%d)",
+			gen.HighWater(), gen.FreeCount(), gen.RetiredCount())
 	}
 }
