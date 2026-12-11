@@ -25,14 +25,17 @@ var filteredVectorSearchScratchPool = sync.Pool{
 }
 
 const (
-	filteredVectorExactBitmapMaxDocs       = 4096
-	filteredVectorExactBitmapCostMaxDocs   = 32768
-	filteredVectorBitmapGatedHNSWCostRatio = 8
-	filteredVectorBitmapGatedMaxSelect     = 0.35
-	filteredVectorBitmapGatedMinSelect     = 0.02
-	filteredVectorOversampleFactor         = 1.75
-	filteredVectorMaxBoundedEfSearch       = 4096
-	filteredVectorExactScoreTileSize       = 256
+	filteredVectorExactBitmapMaxDocs        = 4096
+	filteredVectorExactBitmapCostMaxDocs    = 32768
+	filteredVectorExactBitmapQuantMaxBytes  = 8 << 20  // 8 MiB contiguous quantized SIMD scan budget
+	filteredVectorExactBitmapExactMaxBytes  = 16 << 20 // 16 MiB contiguous FP32 SIMD scan budget
+	filteredVectorExactBitmapByteCapMaxDocs = 131072
+	filteredVectorBitmapGatedHNSWCostRatio  = 8
+	filteredVectorBitmapGatedMaxSelect      = 0.35
+	filteredVectorBitmapGatedMinSelect      = 0.02
+	filteredVectorOversampleFactor          = 1.75
+	filteredVectorMaxBoundedEfSearch        = 4096
+	filteredVectorExactScoreTileSize        = 256
 )
 
 // filteredVectorExactBitmapThresholdForTest overrides the 4096 exact-bitmap
@@ -60,7 +63,49 @@ type filteredVectorPlan struct {
 //     less than expanding effectiveEfSearch HNSW nodes (M <= min(32768, 8*ef)).
 //  2. FilteredVectorRouteBitmapGatedHNSW when M > exact cost crossover and s <= 0.35.
 //  3. FilteredVectorRouteOversampledPostFilter when M > threshold and s > 0.35.
+func filteredVectorScoreBytesPerVec(def VectorIndexDefinition, queryMode columnVectorGraphNativeSearchQueryMode, quantizedIndexName string) (bytesPerVec int, quantized bool) {
+	dims := def.Dimensions
+	if dims <= 0 {
+		return 0, false
+	}
+	if !queryMode.quantized() {
+		return dims * 4, false
+	}
+	qdef, ok := findQuantizedVectorIndex(def, quantizedIndexName)
+	if !ok && quantizedIndexName == "" && len(def.QuantizedIndexes) == 1 {
+		qdef = def.QuantizedIndexes[0]
+		ok = true
+	}
+	if !ok {
+		return dims * 4, false
+	}
+	switch qdef.Codec {
+	case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFP8E4M3:
+		return dims, true
+	case QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16:
+		return dims * 2, true
+	case QuantizedVectorCodecSQ4:
+		b := (dims + 1) / 2
+		if b < 4 {
+			b = 4
+		}
+		return b, true
+	case QuantizedVectorCodecRaBitQ1BitFastScan, "rabitq_1bit", "brq_1bit":
+		b := (dims + 7) / 8
+		if b < 4 {
+			b = 4
+		}
+		return b, true
+	default:
+		return dims, true
+	}
+}
+
 func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch int) filteredVectorPlan {
+	return planFilteredVectorRouteForScoreBytes(eligibleCount, totalLiveCount, topK, baseEfSearch, 0, false)
+}
+
+func planFilteredVectorRouteForScoreBytes(eligibleCount, totalLiveCount, topK, baseEfSearch, scoreBytesPerVec int, quantized bool) filteredVectorPlan {
 	if baseEfSearch < topK {
 		baseEfSearch = topK
 	}
@@ -105,6 +150,23 @@ func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch i
 			exactCostLimit := estimatedExpanded * filteredVectorBitmapGatedHNSWCostRatio
 			if exactCostLimit > filteredVectorExactBitmapCostMaxDocs {
 				exactCostLimit = filteredVectorExactBitmapCostMaxDocs
+			}
+			if scoreBytesPerVec > 0 {
+				var byteBudgetDocs int
+				if quantized {
+					byteBudgetDocs = filteredVectorExactBitmapQuantMaxBytes / scoreBytesPerVec
+					if byteBudgetDocs > filteredVectorExactBitmapByteCapMaxDocs {
+						byteBudgetDocs = filteredVectorExactBitmapByteCapMaxDocs
+					}
+				} else {
+					byteBudgetDocs = filteredVectorExactBitmapExactMaxBytes / scoreBytesPerVec
+					if byteBudgetDocs > filteredVectorExactBitmapCostMaxDocs {
+						byteBudgetDocs = filteredVectorExactBitmapCostMaxDocs
+					}
+				}
+				if byteBudgetDocs > exactCostLimit {
+					exactCostLimit = byteBudgetDocs
+				}
 			}
 			if eligibleCount <= exactCostLimit {
 				return filteredVectorPlan{
@@ -1851,7 +1913,8 @@ func executeFilteredVectorSearchWithReader(
 		baseEf = opts.TopK
 	}
 
-	plan := planFilteredVectorRoute(M, rowCount, opts.TopK, baseEf)
+	scoreBytesPerVec, isQuantized := filteredVectorScoreBytesPerVec(reader.def, queryMode, opts.QuantizedIndexName)
+	plan := planFilteredVectorRouteForScoreBytes(M, rowCount, opts.TopK, baseEf, scoreBytesPerVec, isQuantized)
 	if opts.ExactFilterMaxDocs > 0 && M <= opts.ExactFilterMaxDocs {
 		plan.route = FilteredVectorRouteExactBitmap
 	}
