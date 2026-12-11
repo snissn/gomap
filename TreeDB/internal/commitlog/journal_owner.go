@@ -2541,6 +2541,7 @@ func (j *CommandJournal) flushLocked(sync bool) error {
 	if j == nil || j.writer == nil {
 		return errors.New("commitlog: command journal is closed")
 	}
+	defer j.syncAdvisoryActiveBytesLocked()
 	if sync {
 		return j.writer.Sync()
 	}
@@ -2712,6 +2713,7 @@ func (j *CommandJournal) Flush() error {
 	if j.writer == nil {
 		return nil
 	}
+	defer j.syncAdvisoryActiveBytesLocked()
 	return j.writer.Flush()
 }
 
@@ -2727,6 +2729,7 @@ func (j *CommandJournal) Sync() error {
 	if j.writer == nil {
 		return nil
 	}
+	defer j.syncAdvisoryActiveBytesLocked()
 	return j.writer.Sync()
 }
 

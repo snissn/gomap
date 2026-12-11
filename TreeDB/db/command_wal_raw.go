@@ -818,7 +818,8 @@ func (db *DB) CommandWALBytes() int64 {
 }
 
 // NewCommandWALPressureSampler binds an advisory byte sample to the open
-// journal. Sampling returns false on journal contention and uses no DB lock.
+// journal. Sampling reads the journal's lock-free advisory byte mirror without
+// acquiring DB or journal locks, and cannot establish a durable frontier.
 // The sampler reports zero once it observes that the DB is closing.
 func (db *DB) NewCommandWALPressureSampler() func() (int64, bool) {
 	if db == nil || !db.commandWAL {
