@@ -1709,7 +1709,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 			st.mu.Unlock()
 			continue
 		}
-		if st.def.SchemaGeneration == def.SchemaGeneration && baseGen < st.baseGraphGeneration {
+		if raced && st.hydrated && st.def.SchemaGeneration == def.SchemaGeneration && baseGen < st.baseGraphGeneration {
 			cur := st.snapshot.Load()
 			st.mu.Unlock()
 			return cur, nil
