@@ -6198,9 +6198,7 @@ func insertCellsBatch(entry *collEntry, ids [][]byte, ops []stagedMutOp) error {
 		if err != nil {
 			return err
 		}
-		_, _, err = entry.col.BulkInsertTypedBatch(ids, retained, cols, collections.TypedBulkInsertOptions{
-			SkipFinalFlush: true,
-		})
+		_, _, err = entry.col.InsertTypedBatchWithStats(ids, retained, cols)
 		return err
 	}
 	if entry.useValidatedFloat32Proj && entry.vecColIdx >= 0 && len(ops) > 0 {
