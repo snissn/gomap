@@ -4267,7 +4267,7 @@ pre-alpha period; future migration tooling requirements are owned by
 `CollectionInsertBatchByIDV1` payload:
 
 ```text
-u16 Version        // 1 (raw), 3 (S2-compressed version-1 body), or 4 (Zstd-compressed version-1 body)
+u16 Version        // 1 (raw), 3 (S2-compressed version-1 body), 4 (Zstd-compressed version-1 body), or 5 (MinLZ-compressed version-1 body)
 
 // Version 1 (raw):
 u32 CollectionLen
@@ -4286,17 +4286,26 @@ bytes Document[DocumentLen]
 u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
 bytes S2Block[...]  // S2 block decoding to an exact version-1 payload (non-recursive)
 
-// Version 4 (Zstd-compressed, emitted for large multi-document insert batches >=16 KiB
-// when compression reduces total payload size by at least 12.5%):
-u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
+// Version 4 (Zstd-compressed, emitted for large multi-document insert batches exceeding
+// minlz.MaxBlockSize (8 MiB) up to 128 MiB when compression reduces total payload size by
+// at least 12.5%; retained for read compatibility on all sizes up to 128 MiB):
+u32 UncompressedLen  // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
 bytes ZstdFrame[...] // Zstd frame decoding to an exact version-1 payload (non-recursive)
+
+// Version 5 (MinLZ-compressed, emitted for large multi-document insert batches >=16 KiB
+// and <=8 MiB (minlz.MaxBlockSize) when compression reduces total payload size by at
+// least 12.5%):
+u32 UncompressedLen   // canonical version-1 payload byte length (10 <= UncompressedLen <= 8 MiB)
+bytes MinLZBlock[...] // MinLZ block decoding to an exact version-1 payload (non-recursive)
 ```
 
-Decoders and validators reject version-3 and version-4 payloads whose
+Decoders and validators reject version-3, version-4, and version-5 payloads whose
 `UncompressedLen` is below the 10-byte version-1 header minimum or exceeds
-`128 MiB`, whose decoded length does not match `UncompressedLen`, whose compressed
-block/frame fails to decode, or whose decoded body does not begin with
-`Version == 1`.
+`128 MiB` (`ErrRecordTooLarge` above `128 MiB`), whose version-5 `UncompressedLen`
+exceeds `8 MiB` (`minlz.MaxBlockSize`) or whose version-5 body fails pre-allocation
+`minlz.IsMinLZ` header/length validation, whose decoded length does not match
+`UncompressedLen`, whose compressed block/frame fails to decode, or whose decoded
+body does not begin with `Version == 1`.
 
 `CollectionUpdateBatchByIDV1` uses the same canonical payload layout as
 `CollectionInsertBatchByIDV1`; each document is the final accepted replacement
