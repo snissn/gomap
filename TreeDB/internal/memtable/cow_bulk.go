@@ -466,6 +466,17 @@ func cowBulkBuildAppend(
 				tier:    plan.outTier,
 			}
 		}
+	} else if prebuilt != nil && disjointStrictlyGreater {
+		tailRuns := oldRuns[plan.mergeStart:]
+		merged := cowBulkMergePrebuiltDisjoint(tailRuns, prebuilt, plan.mergeMaxLen)
+		added = len(prebuilt.entries)
+		logicalDelta = prebuilt.logicalDelta
+		builtRun = cowBulkRun{
+			minKey:  merged[0].key,
+			maxKey:  merged[len(merged)-1].key,
+			entries: merged,
+			tier:    plan.outTier,
+		}
 	} else {
 		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
 		// compacted run of tier plan.outTier without allocating an intermediate
@@ -592,6 +603,245 @@ func cowBulkBuildAppend(
 		maxKey: maxKey,
 	}
 	return next, added, logicalDelta, plan.nodeCharge
+}
+
+// cowBulkMergePrebuiltDisjoint compacts tailRuns (oldest..newest) plus a
+// prebuilt brand-new run (newest, strictly disjoint from all older layers
+// including tailRuns) into a single sorted slice of capacity mergeMaxLen.
+//
+// When all runs are pairwise strictly disjoint in key range (either already in
+// ascending order or after sorting the <= cowBulkMaxRuns+1 run indices by
+// minKey), it concatenates runs via O(N) slice copy with zero per-entry key
+// comparisons. Otherwise it merges them via a zero-alloc fixed-stack
+// tournament loser tree with newest-run-wins tie-breaking so any internal
+// duplicates among older tailRuns remain exact.
+func cowBulkMergePrebuiltDisjoint(
+	tailRuns []cowBulkRun,
+	prebuilt *COWPrebuiltBulk,
+	mergeMaxLen int,
+) []cowDeltaEntry {
+	numTail := len(tailRuns)
+	numRuns := numTail + 1
+
+	var entries [cowBulkMaxRuns + 1][]cowDeltaEntry
+	var minKeys [cowBulkMaxRuns + 1]string
+	var maxKeys [cowBulkMaxRuns + 1]string
+	for i := 0; i < numTail; i++ {
+		entries[i] = tailRuns[i].entries
+		minKeys[i] = tailRuns[i].minKey
+		maxKeys[i] = tailRuns[i].maxKey
+	}
+	entries[numTail] = prebuilt.entries
+	minKeys[numTail] = prebuilt.minKey
+	maxKeys[numTail] = prebuilt.maxKey
+
+	// Fast path 1: already strictly ascending and pairwise disjoint (common
+	// monotonic primary-key append case).
+	alreadyDisjoint := true
+	for i := 0; i < numRuns-1; i++ {
+		if maxKeys[i] >= minKeys[i+1] {
+			alreadyDisjoint = false
+			break
+		}
+	}
+	if alreadyDisjoint {
+		merged := make([]cowDeltaEntry, mergeMaxLen)
+		off := 0
+		for i := 0; i < numRuns; i++ {
+			off += copy(merged[off:], entries[i])
+		}
+		return merged[:off]
+	}
+
+	// Fast path 2: pairwise strictly disjoint after sorting run indices by minKey
+	// (e.g. out-of-order monotonic ranges from concurrent producers).
+	var order [cowBulkMaxRuns + 1]int
+	for i := 0; i < numRuns; i++ {
+		order[i] = i
+	}
+	for i := 1; i < numRuns; i++ {
+		idx := order[i]
+		k := minKeys[idx]
+		j := i - 1
+		for j >= 0 && minKeys[order[j]] > k {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = idx
+	}
+	sortedDisjoint := true
+	for i := 0; i < numRuns-1; i++ {
+		if maxKeys[order[i]] >= minKeys[order[i+1]] {
+			sortedDisjoint = false
+			break
+		}
+	}
+	if sortedDisjoint {
+		merged := make([]cowDeltaEntry, mergeMaxLen)
+		off := 0
+		for i := 0; i < numRuns; i++ {
+			off += copy(merged[off:], entries[order[i]])
+		}
+		return merged[:off]
+	}
+
+	// Overlapping runs: zero-alloc fixed-stack tournament loser tree.
+	// Total order: (exhausted, key asc, runIdx desc) so equal keys across older
+	// tailRuns always emit the highest-precedence (newest) run first, and any
+	// shadowed older duplicates arrive immediately after and are skipped.
+	var curKey [cowBulkMaxRuns + 1]string
+	var pos [cowBulkMaxRuns + 1]int
+	var tree [cowBulkMaxRuns + 1]int
+	for i := 0; i < numRuns; i++ {
+		curKey[i] = entries[i][0].key
+		tree[i] = -1
+	}
+
+	for r := 0; r < numRuns; r++ {
+		w := r
+		wKey := curKey[w]
+		p := (numRuns + r) >> 1
+		for p > 0 {
+			loser := tree[p]
+			if loser < 0 {
+				tree[p] = w
+				w = -1
+				break
+			}
+			lKey := curKey[loser]
+			if lKey < wKey || (loser > w && lKey == wKey) {
+				tree[p] = w
+				w = loser
+				wKey = lKey
+			}
+			p >>= 1
+		}
+		if w >= 0 {
+			tree[0] = w
+		}
+	}
+
+	merged := make([]cowDeltaEntry, mergeMaxLen)
+	outLen := 0
+	var lastKey string
+
+	w := tree[0]
+	if numRuns == 8 {
+		for {
+			runEntries := entries[w]
+			idx := pos[w]
+			e := runEntries[idx]
+			if outLen == 0 || e.key != lastKey {
+				merged[outLen] = e
+				outLen++
+				lastKey = e.key
+			}
+			idx++
+			pos[w] = idx
+			if idx >= len(runEntries) {
+				// First run exhausted; replay exhaustion and finish in general loop.
+				p := (8 + w) >> 1
+				w = -1
+				var wKey string
+				for p > 0 {
+					loser := tree[p]
+					if loser >= 0 {
+						if w < 0 {
+							tree[p] = -1
+							w = loser
+							wKey = curKey[loser]
+						} else {
+							lKey := curKey[loser]
+							if lKey < wKey || (loser > w && lKey == wKey) {
+								tree[p] = w
+								w = loser
+								wKey = lKey
+							}
+						}
+					}
+					p >>= 1
+				}
+				break
+			}
+			wKey := runEntries[idx].key
+			curKey[w] = wKey
+
+			// Unrolled 3-level loser tree replay (all 8 runs active, so tree[p] >= 0).
+			p := (8 + w) >> 1
+			loser := tree[p]
+			lKey := curKey[loser]
+			if lKey < wKey || (loser > w && lKey == wKey) {
+				tree[p] = w
+				w = loser
+				wKey = lKey
+			}
+			p >>= 1
+			loser = tree[p]
+			lKey = curKey[loser]
+			if lKey < wKey || (loser > w && lKey == wKey) {
+				tree[p] = w
+				w = loser
+				wKey = lKey
+			}
+			loser = tree[1]
+			lKey = curKey[loser]
+			if lKey < wKey || (loser > w && lKey == wKey) {
+				tree[1] = w
+				w = loser
+			}
+		}
+	}
+	for w >= 0 {
+		runEntries := entries[w]
+		idx := pos[w]
+		e := runEntries[idx]
+		if outLen == 0 || e.key != lastKey {
+			merged[outLen] = e
+			outLen++
+			lastKey = e.key
+		}
+		idx++
+		pos[w] = idx
+		p := (numRuns + w) >> 1
+		if idx < len(runEntries) {
+			wKey := runEntries[idx].key
+			curKey[w] = wKey
+			for p > 0 {
+				loser := tree[p]
+				if loser >= 0 {
+					lKey := curKey[loser]
+					if lKey < wKey || (loser > w && lKey == wKey) {
+						tree[p] = w
+						w = loser
+						wKey = lKey
+					}
+				}
+				p >>= 1
+			}
+		} else {
+			w = -1
+			var wKey string
+			for p > 0 {
+				loser := tree[p]
+				if loser >= 0 {
+					if w < 0 {
+						tree[p] = -1
+						w = loser
+						wKey = curKey[loser]
+					} else {
+						lKey := curKey[loser]
+						if lKey < wKey || (loser > w && lKey == wKey) {
+							tree[p] = w
+							w = loser
+							wKey = lKey
+						}
+					}
+				}
+				p >>= 1
+			}
+		}
+	}
+	return merged[:outLen]
 }
 
 // cowDeltaScanMergedWithBulk performs a zero-allocation k-way streaming merge
