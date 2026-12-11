@@ -276,7 +276,7 @@ type fixedWAL struct {
 	validatedFramesPoolPtr      *[]fixedWALValidatedFrame // Optional pool handle recycled by Reader.Close.
 }
 
-const fixedWALReaderSlicePoolMaxCap = 65536
+const fixedWALReaderSlicePoolMaxCap = 262144
 
 var (
 	fixedWALExtentSlicePool         sync.Pool
@@ -980,8 +980,8 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 				est = int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
 				if est < 64 {
 					est = 64
-				} else if est > 8192 {
-					est = 8192
+				} else if est > fixedWALReaderSlicePoolMaxCap {
+					est = fixedWALReaderSlicePoolMaxCap
 				}
 			}
 			state.acquireReaderSlices(est)
@@ -1131,8 +1131,8 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 				est = int((state.relaxedFrontier - fixedWALHeaderSize) / (end - pos))
 				if est < 64 {
 					est = 64
-				} else if est > 8192 {
-					est = 8192
+				} else if est > fixedWALReaderSlicePoolMaxCap {
+					est = fixedWALReaderSlicePoolMaxCap
 				}
 			}
 			state.acquireReaderSlices(est)
