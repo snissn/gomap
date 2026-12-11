@@ -71,6 +71,7 @@ type bgStorageMaintainWorker struct {
 	runSemOnce           sync.Once
 	runSem               chan struct{}
 	inMaintenance        atomic.Bool
+	bulkIngestDeferred   atomic.Bool
 	foregroundWriteBytes atomic.Uint64
 
 	stateMu              sync.Mutex
@@ -103,6 +104,7 @@ type bgStorageMaintainWorker struct {
 
 	runs                   atomic.Uint64
 	compactions            atomic.Uint64
+	bulkIngestSkips        atomic.Uint64
 	lastRunUnix            atomic.Int64
 	lastCompactUnix        atomic.Int64
 	lastErr                atomic.Value // string
@@ -240,13 +242,21 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	backend := db.backend
 	cached := db.cached
 	backendObserver := func(deltaBytes int64) {
-		w.noteWriteActivity(deltaBytes, false)
+		w.noteWriteActivity(deltaBytes, false, backend)
 	}
 	cachedObserver := func(deltaBytes int64) {
-		w.noteWriteActivity(deltaBytes, true)
+		w.noteWriteActivity(deltaBytes, true, backend)
 	}
 	if backend != nil {
 		backend.SetWriteVolumeObserver(backendObserver)
+		backend.SetBulkIngestEndObserver(func() {
+			if w.closed.Load() || !w.Enabled() {
+				return
+			}
+			if w.bulkIngestDeferred.Swap(false) {
+				w.Kick()
+			}
+		})
 	}
 	if cached != nil {
 		cached.SetWriteVolumeObserver(cachedObserver)
@@ -254,6 +264,7 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	w.clearObservers = func() {
 		if backend != nil {
 			backend.SetWriteVolumeObserver(nil)
+			backend.SetBulkIngestEndObserver(nil)
 		}
 		if cached != nil {
 			cached.SetWriteVolumeObserver(nil)
@@ -277,7 +288,7 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	}()
 }
 
-func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysForeground bool) {
+func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysForeground bool, backend *treedbdb.DB) {
 	if w == nil || deltaBytes <= 0 || w.closed.Load() || !w.Enabled() {
 		return
 	}
@@ -314,6 +325,22 @@ func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysFore
 		thresh = defaultBgCompactWriteKickBytes
 	}
 	if curFgBytes >= w.lastWriteKickFgBytes && curFgBytes-w.lastWriteKickFgBytes >= thresh {
+		if backend != nil && backend.BulkIngestActive() {
+			if w.debounceTimer != nil {
+				w.debounceTimer.Stop()
+				w.debounceTimer = nil
+			}
+			w.debounceFirstArmedAt = time.Time{}
+			w.bulkIngestDeferred.Store(true)
+			w.stateMu.Unlock()
+			// Dekker re-check: if the final BeginBulkIngest scope ended
+			// concurrently before bulkIngestDeferred was stored, kick now so
+			// the deferred maintenance check is never lost.
+			if !backend.BulkIngestActive() && w.bulkIngestDeferred.Swap(false) {
+				w.Kick()
+			}
+			return
+		}
 		quiet := w.writeQuietWindow
 		if quiet <= 0 {
 			quiet = defaultBgCompactWriteQuietWindow
@@ -486,6 +513,44 @@ func (w *bgStorageMaintainWorker) acquireRunLock(ctx context.Context) error {
 	}
 }
 
+// WaitIdle blocks until any currently in-flight background storage maintenance
+// cycle completes, respecting ctx cancellation and worker shutdown. Callers
+// already executing inside a background storage maintenance hook return
+// immediately so nested collection maintenance cannot self-deadlock.
+func (w *bgStorageMaintainWorker) WaitIdle(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if treedbdb.IsBackgroundStorageMaintenanceContext(ctx) {
+		return nil
+	}
+	if w.closed.Load() {
+		return ErrClosed
+	}
+	w.runSemOnce.Do(func() {
+		w.runSem = make(chan struct{}, 1)
+	})
+	stopCh := w.ensureStopCh()
+	select {
+	case w.runSem <- struct{}{}:
+		<-w.runSem
+		if w.closed.Load() {
+			return ErrClosed
+		}
+		return nil
+	case <-stopCh:
+		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (w *bgStorageMaintainWorker) runOnce(ctx context.Context, db *DB) (bool, error) {
 	return w.runOnceMode(ctx, db, false)
 }
@@ -549,6 +614,16 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	// verifying !w.closed.Load() (Stop() drains runSem before DB.Close() nils them).
 	now := w.now()
 	if db.backend == nil || db.backend.IsClosing() {
+		return false, nil
+	}
+	if autonomous && db.backend.BulkIngestActive() {
+		w.bulkIngestDeferred.Store(true)
+		if !db.backend.BulkIngestActive() && w.bulkIngestDeferred.Swap(false) {
+			w.Kick()
+		}
+		w.bulkIngestSkips.Add(1)
+		w.runs.Add(1)
+		w.lastRunUnix.Store(now.Unix())
 		return false, nil
 	}
 	if db.bgVac.deferredVectorBuildEpoch.Load() != nil {
@@ -635,9 +710,10 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	}
 
 	// Legacy opaque hooks (kept for backwards compatibility with callers/tests).
+	hookCtx := treedbdb.WithBackgroundStorageMaintenanceContext(runCtx)
 	if hasLegacyHooks {
 		w.inMaintenance.Store(true)
-		hookCompacted, hookErr := db.backend.RunStorageMaintenanceHooks(runCtx)
+		hookCompacted, hookErr := db.backend.RunStorageMaintenanceHooks(hookCtx)
 		w.inMaintenance.Store(false)
 		if hookErr != nil {
 			w.runs.Add(1)
@@ -659,7 +735,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	// Phase 1: Plan higher-layer coordinator hooks (e.g. CollectionManager) and
 	// core TreeDB storage debt in one unified assessment.
-	hookPlan, hookPlanErr := db.backend.PlanStorageMaintenanceCoordinatorHooks(runCtx)
+	hookPlan, hookPlanErr := db.backend.PlanStorageMaintenanceCoordinatorHooks(hookCtx)
 	if hookPlanErr != nil {
 		w.runs.Add(1)
 		w.lastRunUnix.Store(now.Unix())
@@ -787,7 +863,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 	)
 
 	if assessment.collectionActionable {
-		hookDidWork, err = db.backend.RunStorageMaintenanceCoordinatorHooks(runCtx)
+		hookDidWork, err = db.backend.RunStorageMaintenanceCoordinatorHooks(hookCtx)
 		if err != nil {
 			w.runs.Add(1)
 			w.lastRunUnix.Store(now.Unix())
@@ -1109,6 +1185,7 @@ func bgStorageMaintainStatsInto(out map[string]string, w *bgStorageMaintainWorke
 	out["treedb.bg_storage_compact.interval_ms"] = fmt.Sprintf("%d", w.interval.Milliseconds())
 	out["treedb.bg_storage_compact.runs"] = fmt.Sprintf("%d", w.runs.Load())
 	out["treedb.bg_storage_compact.compactions"] = fmt.Sprintf("%d", w.compactions.Load())
+	out["treedb.bg_storage_compact.bulk_ingest_skips_total"] = fmt.Sprintf("%d", w.bulkIngestSkips.Load())
 	out["treedb.bg_storage_compact.last_run_unix"] = fmt.Sprintf("%d", w.lastRunUnix.Load())
 	out["treedb.bg_storage_compact.last_compact_unix"] = fmt.Sprintf("%d", w.lastCompactUnix.Load())
 	out["treedb.bg_storage_compact.band"] = fmt.Sprintf("%d", w.lastBand.Load())

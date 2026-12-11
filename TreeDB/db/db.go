@@ -128,6 +128,8 @@ type DB struct {
 	privateCOWOwner                   *transactionowner.Owner
 	nativeSemanticActive              atomic.Bool
 	bulkIngestActive                  atomic.Int32
+	bulkIngestEndObserver             atomic.Pointer[func()]
+	bgStorageMaintIdleWaiter          atomic.Pointer[func(context.Context) error]
 	legacyCommandProducers            uint64 // commandWALRawBarrierMu
 	semanticUnownedInFlight           uint64 // commandWALRawBarrierMu
 	nativeSemanticBridge              NativeSemanticBridge

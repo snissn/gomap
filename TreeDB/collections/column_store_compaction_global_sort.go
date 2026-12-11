@@ -2181,9 +2181,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 
 	// --- Phase 3: Sequential bucket-by-bucket compact L1 build + atomic publish ---
 	type wavePreparedItem struct {
-		prepared ColumnPublishPreparedAssets
-		rows     int
-		locator  columnPrimaryRowLocatorWaveWindow
+		prepared            ColumnPublishPreparedAssets
+		ownedCleanupTargets []unpublishedRebuildOwnedSegmentTarget
+		rows                int
+		locator             columnPrimaryRowLocatorWaveWindow
 	}
 	var waveItems []wavePreparedItem
 	var waveLocators []columnPrimaryRowLocatorWaveWindow
@@ -2207,11 +2208,19 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		if baseErr != nil {
 			cleanupErrs = append(cleanupErrs, baseErr)
 		}
+		var ownedTargets []unpublishedRebuildOwnedSegmentTarget
 		for i := range waveItems {
 			if !waveItems[i].prepared.stableResourcesRequired {
 				if cerr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), waveItems[i].prepared.Assets); cerr != nil {
 					cleanupErrs = append(cleanupErrs, cerr)
 				}
+			} else if len(waveItems[i].ownedCleanupTargets) > 0 {
+				ownedTargets = append(ownedTargets, waveItems[i].ownedCleanupTargets...)
+			}
+		}
+		if len(ownedTargets) > 0 {
+			if cerr := c.deleteUnpublishedCompactionOwnedSegments(ownedTargets); cerr != nil {
+				cleanupErrs = append(cleanupErrs, cerr)
 			}
 		}
 		return errors.Join(cleanupErrs...)
@@ -2259,6 +2268,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		if err != nil {
 			return err
 		}
+		ownedTargets := collectUnpublishedRebuildOwnedSegmentTargets(c.db.ColumnAssetRootDir(), &prepared)
 		if prepared.stableResourcesRequired || prepared.stableResources != nil {
 			if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
 				if prepared.stableResources != nil {
@@ -2267,6 +2277,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				}
 				if !prepared.stableResourcesRequired {
 					err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
+				} else if len(ownedTargets) > 0 {
+					err = errors.Join(err, c.deleteUnpublishedCompactionOwnedSegments(ownedTargets))
 				}
 				return err
 			}
@@ -2299,6 +2311,8 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 						}
 						if !prepared.stableResourcesRequired {
 							err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
+						} else if len(ownedTargets) > 0 {
+							err = errors.Join(err, c.deleteUnpublishedCompactionOwnedSegments(ownedTargets))
 						}
 						return err
 					}
@@ -2318,9 +2332,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		}
 
 		waveItems = append(waveItems, wavePreparedItem{
-			prepared: prepared,
-			rows:     partRows,
-			locator:  locWin,
+			prepared:            prepared,
+			ownedCleanupTargets: ownedTargets,
+			rows:                partRows,
+			locator:             locWin,
 		})
 		return nil
 	}
@@ -2493,12 +2508,26 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			StoragePolicy: locatorPolicy,
 		})
 	}
-	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
-		storagemaintenance.ColumnAssetRewritePlan(),
-		orderedInputs,
-		preflight,
-		func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(state.meta, updatedMeta, state.baseCommitSeq, state.baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+	newSystemRoot, rootIDs, err := runTypedStorageCompactionPublish(
+		func() {
+			if publishResources != nil {
+				publishResources.Release()
+				publishResources = nil
+			}
+			_ = deltaIter.Close()
+			if locatorIter != nil {
+				_ = locatorIter.Close()
+			}
+		},
+		func() (uint64, []uint64, error) {
+			return c.db.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
+				storagemaintenance.ColumnAssetRewritePlan(),
+				orderedInputs,
+				preflight,
+				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildColumnAssetRewriteSystemDeltaIteratorForMeta(state.meta, updatedMeta, state.baseCommitSeq, state.baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+				},
+			)
 		},
 	)
 	if closeStatePtr != nil && *closeStatePtr != nil {
