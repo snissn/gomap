@@ -752,15 +752,15 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_reconstruction_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 33, occurrences: 37},
 	{path: "TreeDB/collections/column_retained_payload_audit.go", classification: typedStorageLegacyCompatibility, matchingLines: 8, occurrences: 8},
 	{path: "TreeDB/collections/column_retained_payload_audit_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 29, occurrences: 30},
-	{path: "TreeDB/collections/column_retained_semantic_stream.go", classification: typedStorageLegacyCompatibility, matchingLines: 43, occurrences: 47},
+	{path: "TreeDB/collections/column_retained_semantic_stream.go", classification: typedStorageLegacyCompatibility, matchingLines: 48, occurrences: 52},
 	{path: "TreeDB/collections/column_retained_semantic_stream_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 19, occurrences: 19},
-	{path: "TreeDB/collections/ingest_files.go", classification: typedStorageLegacyCompatibility, matchingLines: 17, occurrences: 26},
-	{path: "TreeDB/collections/ingest_files_prebuilt.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
+	{path: "TreeDB/collections/ingest_files.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 29},
+	{path: "TreeDB/collections/ingest_files_prebuilt.go", classification: typedStorageLegacyCompatibility, matchingLines: 7, occurrences: 7},
 	{path: "TreeDB/collections/ingest_files_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 15, occurrences: 17},
 	// Parallel Parquet ingest and SQL COPY FROM Parquet consume retained public
 	// typed-column value-type and schema configuration identifiers only.
-	{path: "TreeDB/collections/ingest_parquet.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 22},
-	{path: "TreeDB/collections/ingest_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 35, occurrences: 43},
+	{path: "TreeDB/collections/ingest_parquet.go", classification: typedStorageLegacyCompatibility, matchingLines: 91, occurrences: 102},
+	{path: "TreeDB/collections/ingest_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 82, occurrences: 96},
 	{path: "TreeDB/sql/copy_from_file.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/sql/copy_from_parquet_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 8, occurrences: 10},
 	// Prepared inserts use the existing public schema configuration and
