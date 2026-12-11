@@ -1117,3 +1117,26 @@ func TestLoadFixedWALReader_PooledSlicesLowAllocs(t *testing.T) {
 		t.Fatalf("reader scan allocs/op=%.1f exceeds pooled budget 12", allocs)
 	}
 }
+
+// TestFixedWALReaderSlicePool_RetainsLargePointWriteSegments verifies that
+// fixedWALReaderSlicePoolMaxCap retains slices sized for 32-64 MiB point-write
+// fixed WALs (>65,536 extents) so cleanup scans do not drop and reallocate
+// hundreds of megabytes of slice backing across checkpoints.
+func TestFixedWALReaderSlicePool_RetainsLargePointWriteSegments(t *testing.T) {
+	if fixedWALReaderSlicePoolMaxCap < 262144 {
+		t.Fatalf("fixedWALReaderSlicePoolMaxCap=%d, want >= 262144", fixedWALReaderSlicePoolMaxCap)
+	}
+	const wantEst = 100000
+	var s1 fixedWAL
+	s1.acquireReaderSlices(wantEst)
+	if cap(s1.extents) < wantEst || cap(s1.validatedFrames) < wantEst {
+		t.Fatalf("expected acquired capacities >= %d, got extents=%d validated=%d", wantEst, cap(s1.extents), cap(s1.validatedFrames))
+	}
+	if s1.extentsPoolPtr == nil || s1.validatedFramesPoolPtr == nil {
+		t.Fatalf("expected pool handles to be retained for est=%d", wantEst)
+	}
+	s1.releaseReaderSlices()
+	if s1.extents != nil || s1.validatedFrames != nil || s1.extentsPoolPtr != nil || s1.validatedFramesPoolPtr != nil {
+		t.Fatalf("expected releaseReaderSlices to clear slice references and pool handles")
+	}
+}
