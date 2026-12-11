@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -666,6 +667,12 @@ func TestPreparedInsertSharedStringAcrossTypedDictionariesChargedBeforeWAL(t *te
 	value := strings.Repeat("v", 8192)
 	id := []byte("shared-row")
 	doc := []byte(fmt.Sprintf(`{"field_0":%q,"field_1":%q,"field_2":%q,"field_3":%q,"field_4":%q}`, value, value, value, value, value))
+	// Clear sync.Pool (including Go's two-generation victim cache) so an
+	// oversized pooled slab left by an earlier test in the same binary cannot
+	// inflate the baseline ReservedBytes() and cause the tight-limit check to
+	// pass if -race drops the pooled slab on Abandon().
+	runtime.GC()
+	runtime.GC()
 	prepared, err := col.PrepareInsertBatchOwned([][]byte{id}, [][]byte{doc}, preparedInsertTestRequestLimit)
 	if err != nil {
 		t.Fatal(err)
