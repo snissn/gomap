@@ -1511,7 +1511,7 @@ func TestPreparedInsertFallsBackBeforeUnboundedDeclaredRowExtraction(t *testing.
 	meta := CollectionMeta{Name: "events", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON, ColumnStore: &ColumnStoreConfig{
 		Enabled: true,
 		Columns: []ColumnStoreColumn{{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerRowAsset},
-			{Name: "active", Path: "active", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart}},
+			{Name: "half", Path: "half", ValueType: ColumnStoreValueFloat16, Owner: TypedStorageOwnerColumnPart}},
 		RetainedPayload: ColumnRetainedPayloadNonColumn, RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
 		Reconstruction: ColumnReconstructionRetainedPayloadAndColumns,
 	}}}
@@ -1519,7 +1519,7 @@ func TestPreparedInsertFallsBackBeforeUnboundedDeclaredRowExtraction(t *testing.
 		t.Fatal(err)
 	}
 	col := openColumnRetainedPlacementCollection(t, d, "events")
-	id, doc := []byte("bool-row"), []byte(`{"row_id":7,"active":true}`)
+	id, doc := []byte("f16-row"), []byte(`{"row_id":7,"half":15360}`)
 	if _, err := col.PrepareInsertBatchOwned([][]byte{id}, [][]byte{doc}, 16<<20); !errors.Is(err, ErrPreparedInsertIneligible) || errors.Is(err, ErrPreparedInsertResourceLimit) {
 		t.Fatalf("unsupported declared-row parser shape prepared: %v", err)
 	}

@@ -280,6 +280,18 @@ func prepHybridExtractDeclaredRowsChunk(
 		return cloned, nil
 	}
 
+	chargeBytes := func(b []byte) error {
+		charge := int64(cap(b))
+		if charge <= 0 {
+			return nil
+		}
+		if usedStrBytes.Add(charge) > strBudget {
+			usedStrBytes.Add(-charge)
+			return fmt.Errorf("%w: declared bytes backing exceeds remaining credit %d", ErrPreparedInsertResourceLimit, strBudget)
+		}
+		return nil
+	}
+
 	if fastRoot {
 		var stackValues [8]jsonParserIndexValue
 		var valuesRaw []jsonParserIndexValue
@@ -339,6 +351,11 @@ func prepHybridExtractDeclaredRowsChunk(
 				value, err := convertColumnDeclaredJSONParserValue(col, raw, &scratch)
 				if err != nil {
 					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+				}
+				if cap(value.Bytes) > 0 {
+					if err := chargeBytes(value.Bytes); err != nil {
+						return 0, err
+					}
 				}
 				rowVals[colIdx] = value
 			}
@@ -403,6 +420,11 @@ func prepHybridExtractDeclaredRowsChunk(
 			value, err := convertColumnDeclaredJSONParserValue(col, raw, &scratch)
 			if err != nil {
 				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+			}
+			if cap(value.Bytes) > 0 {
+				if err := chargeBytes(value.Bytes); err != nil {
+					return 0, err
+				}
 			}
 			rowVals[colIdx] = value
 		}
@@ -658,6 +680,17 @@ func prepHybridExtractAndEncodeTemplateV1Chunk(
 		stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, charge)
 		return cloned, nil
 	}
+	chargeBytes := func(b []byte) error {
+		charge := int64(cap(b))
+		if charge <= 0 {
+			return nil
+		}
+		if usedBudget.Add(charge) > budget {
+			usedBudget.Add(-charge)
+			return fmt.Errorf("%w: declared bytes backing exceeds remaining credit %d", ErrPreparedInsertResourceLimit, budget)
+		}
+		return nil
+	}
 
 	var stackValues [8]jsonParserIndexValue
 	var valuesRaw []jsonParserIndexValue
@@ -699,6 +732,11 @@ func prepHybridExtractAndEncodeTemplateV1Chunk(
 						return 0, err
 					}
 					val.String = s
+				}
+				if cap(val.Bytes) > 0 {
+					if err := chargeBytes(val.Bytes); err != nil {
+						return 0, err
+					}
 				}
 				rowVals[colIdx] = val
 			}
@@ -751,6 +789,11 @@ func prepHybridExtractAndEncodeTemplateV1Chunk(
 					}
 					value.String = s
 					value.StringBytes = nil
+				}
+			}
+			if cap(value.Bytes) > 0 {
+				if err := chargeBytes(value.Bytes); err != nil {
+					return 0, err
 				}
 			}
 			rowVals[colIdx] = value

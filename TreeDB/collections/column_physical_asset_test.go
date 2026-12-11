@@ -2,7 +2,9 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buger/jsonparser"
+	"github.com/parquet-go/parquet-go"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -4034,4 +4038,666 @@ func TestManifestCursorRejectsWrappedFixedWidthSliceLengths(t *testing.T) {
 			t.Fatalf("skipUint32Slice pos=%d want %d after reading length only", cur.pos, len(raw))
 		}
 	})
+}
+
+func pqopt1ExtractDeclaredRowsReference(cfg ColumnStoreConfig, docs []columnWriteDocument) ([]columnDeclaredRow, error) {
+	rows := make([]columnDeclaredRow, 0, len(docs))
+	for docIdx, doc := range docs {
+		decoder := json.NewDecoder(bytes.NewReader(doc.Document))
+		decoder.UseNumber()
+		var root any
+		if err := decoder.Decode(&root); err != nil {
+			return nil, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+		}
+		var trailing any
+		if err := decoder.Decode(&trailing); err != io.EOF {
+			if err == nil {
+				err = errors.New("trailing JSON value")
+			}
+			return nil, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+		}
+		obj, ok := root.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
+		}
+		values := make([]columnDeclaredValue, len(cfg.Columns))
+		for colIdx, col := range cfg.Columns {
+			raw, exists := lookupColumnJSONPath(obj, col.Path)
+			value, err := convertColumnDeclaredValue(col, raw, exists)
+			if err != nil {
+				return nil, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+			}
+			values[colIdx] = value
+		}
+		rows = append(rows, columnDeclaredRow{
+			ID:     bytes.Clone(doc.ID),
+			Values: values,
+		})
+	}
+	return rows, nil
+}
+
+func pqopt1AssertDeclaredValueEqual(t *testing.T, col ColumnStoreColumn, got, want columnDeclaredValue) {
+	t.Helper()
+	if got.Type != want.Type || got.Present != want.Present || got.Null != want.Null {
+		t.Fatalf("column %q (%s) header mismatch: got=(type=%s present=%t null=%t) want=(type=%s present=%t null=%t)",
+			col.Name, col.ValueType, got.Type, got.Present, got.Null, want.Type, want.Present, want.Null)
+	}
+	if want.Null || !want.Present {
+		return
+	}
+	switch col.ValueType {
+	case ColumnStoreValueBool:
+		if got.Bool != want.Bool {
+			t.Fatalf("column %q bool=%t want %t", col.Name, got.Bool, want.Bool)
+		}
+	case ColumnStoreValueInt8:
+		if got.Int8 != want.Int8 {
+			t.Fatalf("column %q int8=%d want %d", col.Name, got.Int8, want.Int8)
+		}
+	case ColumnStoreValueInt16:
+		if got.Int16 != want.Int16 {
+			t.Fatalf("column %q int16=%d want %d", col.Name, got.Int16, want.Int16)
+		}
+	case ColumnStoreValueInt32:
+		if got.Int32 != want.Int32 {
+			t.Fatalf("column %q int32=%d want %d", col.Name, got.Int32, want.Int32)
+		}
+	case ColumnStoreValueInt64:
+		if got.Int64 != want.Int64 {
+			t.Fatalf("column %q int64=%d want %d", col.Name, got.Int64, want.Int64)
+		}
+	case ColumnStoreValueUint8:
+		if got.Uint8 != want.Uint8 {
+			t.Fatalf("column %q uint8=%d want %d", col.Name, got.Uint8, want.Uint8)
+		}
+	case ColumnStoreValueUint16:
+		if got.Uint16 != want.Uint16 {
+			t.Fatalf("column %q uint16=%d want %d", col.Name, got.Uint16, want.Uint16)
+		}
+	case ColumnStoreValueUint32:
+		if got.Uint32 != want.Uint32 {
+			t.Fatalf("column %q uint32=%d want %d", col.Name, got.Uint32, want.Uint32)
+		}
+	case ColumnStoreValueUint64:
+		if got.Uint64 != want.Uint64 {
+			t.Fatalf("column %q uint64=%d want %d", col.Name, got.Uint64, want.Uint64)
+		}
+	case ColumnStoreValueFloat32:
+		if math.Float32bits(got.Float32) != math.Float32bits(want.Float32) {
+			t.Fatalf("column %q float32=%g (0x%08x) want %g (0x%08x)",
+				col.Name, got.Float32, math.Float32bits(got.Float32), want.Float32, math.Float32bits(want.Float32))
+		}
+	case ColumnStoreValueDouble:
+		if math.Float64bits(got.Double) != math.Float64bits(want.Double) {
+			t.Fatalf("column %q double=%g (0x%016x) want %g (0x%016x)",
+				col.Name, got.Double, math.Float64bits(got.Double), want.Double, math.Float64bits(want.Double))
+		}
+	case ColumnStoreValueString:
+		if got.String != want.String {
+			t.Fatalf("column %q string=%q want %q", col.Name, got.String, want.String)
+		}
+	case ColumnStoreValueBytes:
+		if !bytes.Equal(got.Bytes, want.Bytes) || (got.Bytes == nil) != (want.Bytes == nil) {
+			t.Fatalf("column %q bytes=%v (nil=%t) want %v (nil=%t)",
+				col.Name, got.Bytes, got.Bytes == nil, want.Bytes, want.Bytes == nil)
+		}
+	case ColumnStoreValueFloat32Vector:
+		if len(got.Float32Vector) != len(want.Float32Vector) {
+			t.Fatalf("column %q float32_vector len=%d want %d", col.Name, len(got.Float32Vector), len(want.Float32Vector))
+		}
+		for i := range want.Float32Vector {
+			if math.Float32bits(got.Float32Vector[i]) != math.Float32bits(want.Float32Vector[i]) {
+				t.Fatalf("column %q float32_vector[%d]=%g want %g", col.Name, i, got.Float32Vector[i], want.Float32Vector[i])
+			}
+		}
+	default:
+		t.Fatalf("unhandled column type %q", col.ValueType)
+	}
+}
+
+func TestColumnDeclaredJSONParserAllScalarParity(t *testing.T) {
+	supported := []ColumnStoreValueType{
+		ColumnStoreValueBool,
+		ColumnStoreValueInt8,
+		ColumnStoreValueInt16,
+		ColumnStoreValueInt32,
+		ColumnStoreValueInt64,
+		ColumnStoreValueUint8,
+		ColumnStoreValueUint16,
+		ColumnStoreValueUint32,
+		ColumnStoreValueUint64,
+		ColumnStoreValueFloat32,
+		ColumnStoreValueDouble,
+		ColumnStoreValueString,
+		ColumnStoreValueBytes,
+		ColumnStoreValueFloat32Vector,
+	}
+	for _, vt := range supported {
+		if !columnDeclaredJSONParserValueSupported(vt) {
+			t.Fatalf("columnDeclaredJSONParserValueSupported(%q) = false, want true", vt)
+		}
+	}
+
+	type valueCase struct {
+		name string
+		raw  string
+	}
+	type typeSuite struct {
+		valueType ColumnStoreValueType
+		cases     []valueCase
+	}
+	suites := []typeSuite{
+		{
+			valueType: ColumnStoreValueBool,
+			cases: []valueCase{
+				{"true", `true`},
+				{"false", `false`},
+				{"string_true", `"true"`},
+				{"string_false", `"false"`},
+				{"number_1", `1`},
+				{"number_0", `0`},
+				{"array", `[]`},
+				{"object", `{}`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueInt8,
+			cases: []valueCase{
+				{"min", `-128`},
+				{"neg_zero", `-0`},
+				{"zero", `0`},
+				{"max", `127`},
+				{"underflow", `-129`},
+				{"overflow", `128`},
+				{"big_overflow", `99999999999999999999`},
+				{"fraction_zero", `1.0`},
+				{"fraction", `1.5`},
+				{"scientific", `1e2`},
+				{"string", `"1"`},
+				{"bool", `true`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueInt16,
+			cases: []valueCase{
+				{"min", `-32768`},
+				{"neg_zero", `-0`},
+				{"zero", `0`},
+				{"max", `32767`},
+				{"underflow", `-32769`},
+				{"overflow", `32768`},
+				{"fraction", `12.5`},
+				{"scientific", `1e3`},
+				{"string", `"42"`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueInt32,
+			cases: []valueCase{
+				{"min", `-2147483648`},
+				{"neg_zero", `-0`},
+				{"zero", `0`},
+				{"max", `2147483647`},
+				{"underflow", `-2147483649`},
+				{"overflow", `2147483648`},
+				{"fraction", `42.25`},
+				{"scientific", `2e5`},
+				{"string", `"200"`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueUint8,
+			cases: []valueCase{
+				{"zero", `0`},
+				{"mid", `128`},
+				{"max", `255`},
+				{"neg_one", `-1`},
+				{"neg_zero", `-0`},
+				{"overflow", `256`},
+				{"fraction_zero", `1.0`},
+				{"fraction", `1.5`},
+				{"scientific", `1e2`},
+				{"string", `"1"`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueUint16,
+			cases: []valueCase{
+				{"zero", `0`},
+				{"max", `65535`},
+				{"neg_one", `-1`},
+				{"neg_zero", `-0`},
+				{"overflow", `65536`},
+				{"fraction", `1.5`},
+				{"scientific", `1e3`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueUint32,
+			cases: []valueCase{
+				{"zero", `0`},
+				{"max", `4294967295`},
+				{"neg_one", `-1`},
+				{"overflow", `4294967296`},
+				{"fraction", `1.5`},
+				{"scientific", `1e4`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueUint64,
+			cases: []valueCase{
+				{"zero", `0`},
+				{"19_digits", `9999999999999999999`},
+				{"max", `18446744073709551615`},
+				{"neg_one", `-1`},
+				{"neg_zero", `-0`},
+				{"overflow", `18446744073709551616`},
+				{"fraction", `1.5`},
+				{"scientific", `1e10`},
+				{"string", `"18446744073709551615"`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueDouble,
+			cases: []valueCase{
+				{"zero", `0`},
+				{"neg_zero_int", `-0`},
+				{"zero_frac", `0.0`},
+				{"neg_zero_frac", `-0.0`},
+				{"neg_zero_exp", `-0.0e0`},
+				{"decimal", `0.35`},
+				{"neg_decimal", `-123.456`},
+				{"pow10_pos22", `1e22`},
+				{"pow10_neg22", `1e-22`},
+				{"pow10_pos23", `1e23`},
+				{"pow10_neg23", `1e-23`},
+				{"exact_mantissa_max", `9007199254740991`},
+				{"exact_mantissa_plus1", `9007199254740992`},
+				{"exact_mantissa_plus2", `9007199254740993`},
+				{"max_float64", `1.7976931348623157e+308`},
+				{"neg_max_float64", `-1.7976931348623157e+308`},
+				{"smallest_nonzero", `5e-324`},
+				{"zero_huge_neg_exp", `0e-400`},
+				{"overflow", `1e309`},
+				{"neg_overflow", `-1e309`},
+				{"underflow_range_err", `1e-400`},
+				{"string", `"1.5"`},
+				{"bool", `true`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueFloat32,
+			cases: []valueCase{
+				{"zero", `0`},
+				{"neg_zero_int", `-0`},
+				{"neg_zero_frac", `-0.0`},
+				{"decimal", `0.35`},
+				{"neg_decimal", `-12.5`},
+				{"midpoint_even_down", `16777217.0`},
+				{"midpoint_even_up", `16777219.0`},
+				{"small_exp", `1.23456789e-20`},
+				{"max_float32", `3.4028234663852886e+38`},
+				{"neg_max_float32", `-3.4028234663852886e+38`},
+				{"smallest_nonzero", `1.401298464324817e-45`},
+				{"overflow", `3.5e+38`},
+				{"neg_overflow", `-3.5e+38`},
+				{"underflow_range_err", `1e-50`},
+				{"string", `"1.5"`},
+				{"bool", `false`},
+			},
+		},
+		{
+			valueType: ColumnStoreValueBytes,
+			cases: []valueCase{
+				{"empty", `[]`},
+				{"empty_ws", `[   ]`},
+				{"valid", `[0,65,255]`},
+				{"valid_ws", `[ 0 , 1 , 127 , 255 ]`},
+				{"neg_zero_elem", `[-0]`},
+				{"neg_one_elem", `[-1]`},
+				{"overflow_256", `[256]`},
+				{"overflow_1000", `[1000]`},
+				{"overflow_huge", `[99999999999999999999]`},
+				{"fraction_elem", `[1.5]`},
+				{"fraction_zero_elem", `[1.0]`},
+				{"fraction_zero_point_five", `[0.5]`},
+				{"scientific_elem", `[1e2]`},
+				{"string_elem", `["a"]`},
+				{"bool_elem", `[true]`},
+				{"null_elem", `[null]`},
+				{"nested_array", `[[1]]`},
+				{"base64_string_rejected", `"AQID"`},
+				{"number_rejected", `123`},
+				{"object_rejected", `{}`},
+			},
+		},
+	}
+
+	for _, suite := range suites {
+		t.Run(string(suite.valueType), func(t *testing.T) {
+			for _, nullable := range []bool{false, true} {
+				cfg := ColumnStoreConfig{
+					Columns: []ColumnStoreColumn{
+						{Name: "v", Path: "v", ValueType: suite.valueType, Nullable: nullable},
+					},
+				}
+				// Value cases.
+				for _, tc := range suite.cases {
+					doc := []byte(`{"v":` + tc.raw + `}`)
+					docs := []columnWriteDocument{{ID: []byte("id1"), Document: doc}}
+					wantRows, wantErr := pqopt1ExtractDeclaredRowsReference(cfg, docs)
+					gotRows, usedFast, gotErr := extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg, docs)
+					if !usedFast {
+						t.Fatalf("nullable=%t case=%s: expected fast path", nullable, tc.name)
+					}
+					if (gotErr != nil) != (wantErr != nil) {
+						t.Fatalf("nullable=%t case=%s raw=%s: gotErr=%v wantErr=%v", nullable, tc.name, tc.raw, gotErr, wantErr)
+					}
+					if wantErr == nil {
+						pqopt1AssertDeclaredValueEqual(t, cfg.Columns[0], gotRows[0].Values[0], wantRows[0].Values[0])
+					}
+				}
+				// Null and missing cases.
+				for _, special := range []struct {
+					name string
+					doc  string
+				}{
+					{"null", `{"v":null}`},
+					{"missing", `{}`},
+				} {
+					docs := []columnWriteDocument{{ID: []byte("id1"), Document: []byte(special.doc)}}
+					wantRows, wantErr := pqopt1ExtractDeclaredRowsReference(cfg, docs)
+					gotRows, usedFast, gotErr := extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg, docs)
+					if !usedFast {
+						t.Fatalf("nullable=%t case=%s: expected fast path", nullable, special.name)
+					}
+					if (gotErr != nil) != (wantErr != nil) {
+						t.Fatalf("nullable=%t case=%s: gotErr=%v wantErr=%v", nullable, special.name, gotErr, wantErr)
+					}
+					if wantErr == nil {
+						pqopt1AssertDeclaredValueEqual(t, cfg.Columns[0], gotRows[0].Values[0], wantRows[0].Values[0])
+					}
+				}
+			}
+		})
+	}
+
+	// Direct unit checks for synthetic non-JSON inputs (NaN, Inf, malformed literals).
+	t.Run("synthetic_invalid_literals", func(t *testing.T) {
+		var scratch []byte
+		badFloats := []string{"", "NaN", "nan", "Inf", "+Inf", "-Inf", "Infinity", "+1", "01", "1.", ".5", "1e", "1e+", "1_000", "0x1p2"}
+		for _, vt := range []ColumnStoreValueType{ColumnStoreValueDouble, ColumnStoreValueFloat32} {
+			col := ColumnStoreColumn{Name: "f", Path: "f", ValueType: vt}
+			for _, raw := range badFloats {
+				if _, err := convertColumnDeclaredJSONParserValue(col, jsonParserIndexValue{raw: []byte(raw), valueType: jsonparser.Number}, &scratch); err == nil {
+					t.Fatalf("%s accepted invalid literal %q", vt, raw)
+				}
+			}
+		}
+		boolCol := ColumnStoreColumn{Name: "b", Path: "b", ValueType: ColumnStoreValueBool}
+		for _, raw := range []string{"", "tru", "TRUE", "FALSE", "1", "0"} {
+			if _, err := convertColumnDeclaredJSONParserValue(boolCol, jsonParserIndexValue{raw: []byte(raw), valueType: jsonparser.Boolean}, &scratch); err == nil {
+				t.Fatalf("bool accepted invalid literal %q", raw)
+			}
+		}
+		bytesCol := ColumnStoreColumn{Name: "raw", Path: "raw", ValueType: ColumnStoreValueBytes}
+		for _, raw := range []string{"", "[", "[1", "[1,]", "[,1]", "[01]", "[-01]", "[1 2]", "[1]x"} {
+			if _, err := convertColumnDeclaredJSONParserValue(bytesCol, jsonParserIndexValue{raw: []byte(raw), valueType: jsonparser.Array}, &scratch); err == nil {
+				t.Fatalf("bytes accepted invalid array %q", raw)
+			}
+		}
+	})
+
+	// Combined multi-column document exercising all supported types together.
+	t.Run("combined_all_supported_types", func(t *testing.T) {
+		cfg := ColumnStoreConfig{
+			Columns: []ColumnStoreColumn{
+				{Name: "b", Path: "b", ValueType: ColumnStoreValueBool},
+				{Name: "i8", Path: "i8", ValueType: ColumnStoreValueInt8},
+				{Name: "i16", Path: "i16", ValueType: ColumnStoreValueInt16},
+				{Name: "i32", Path: "i32", ValueType: ColumnStoreValueInt32},
+				{Name: "i64", Path: "i64", ValueType: ColumnStoreValueInt64},
+				{Name: "u8", Path: "u8", ValueType: ColumnStoreValueUint8},
+				{Name: "u16", Path: "u16", ValueType: ColumnStoreValueUint16},
+				{Name: "u32", Path: "u32", ValueType: ColumnStoreValueUint32},
+				{Name: "u64", Path: "u64", ValueType: ColumnStoreValueUint64},
+				{Name: "f32", Path: "f32", ValueType: ColumnStoreValueFloat32},
+				{Name: "f64", Path: "f64", ValueType: ColumnStoreValueDouble},
+				{Name: "s", Path: "s", ValueType: ColumnStoreValueString},
+				{Name: "raw", Path: "raw", ValueType: ColumnStoreValueBytes},
+				{Name: "vec", Path: "vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 2},
+			},
+		}
+		docs := []columnWriteDocument{
+			{
+				ID:       []byte("r1"),
+				Document: []byte(`{"b":true,"i8":-128,"i16":-32768,"i32":-2147483648,"i64":-9223372036854775808,"u8":255,"u16":65535,"u32":4294967295,"u64":18446744073709551615,"f32":0.35,"f64":174.65,"s":"hello\nworld","raw":[0,65,255],"vec":[0.5,-1.25]}`),
+			},
+			{
+				ID:       []byte("r2"),
+				Document: []byte(`{"b":false,"i8":127,"i16":32767,"i32":2147483647,"i64":9223372036854775807,"u8":0,"u16":0,"u32":0,"u64":0,"f32":-0.0,"f64":-0.0,"s":"","raw":[],"vec":[1.0,2.0]}`),
+			},
+		}
+		wantRows, err := pqopt1ExtractDeclaredRowsReference(cfg, docs)
+		if err != nil {
+			t.Fatalf("reference extract: %v", err)
+		}
+		gotRows, usedFast, err := extractColumnDeclaredRowsFromRootJSONDocumentsFastPath(cfg, docs)
+		if err != nil {
+			t.Fatalf("fast extract: %v", err)
+		}
+		if !usedFast {
+			t.Fatalf("expected fast path for combined all-supported schema")
+		}
+		for rowIdx := range wantRows {
+			for colIdx, col := range cfg.Columns {
+				pqopt1AssertDeclaredValueEqual(t, col, gotRows[rowIdx].Values[colIdx], wantRows[rowIdx].Values[colIdx])
+			}
+		}
+	})
+}
+
+func TestPreparedInsertHybridBytesCreditAccounting(t *testing.T) {
+	payloadElems := make([]string, 2048)
+	for i := range payloadElems {
+		payloadElems[i] = fmt.Sprintf("%d", i%256)
+	}
+	arrayJSON := "[" + strings.Join(payloadElems, ",") + "]"
+
+	for _, tc := range []struct {
+		name string
+		path string
+		doc  []byte
+	}{
+		{
+			name: "flat_root",
+			path: "opaque",
+			doc:  []byte(`{"opaque":` + arrayJSON + `}`),
+		},
+		{
+			name: "nested_path",
+			path: "meta.opaque",
+			doc:  []byte(`{"meta":{"opaque":` + arrayJSON + `}}`),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ColumnStoreConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "opaque", Path: tc.path, ValueType: ColumnStoreValueBytes, Owner: TypedStorageOwnerColumnPart},
+				},
+			}
+			ids := [][]byte{[]byte("k1")}
+			docs := [][]byte{tc.doc}
+			baseBacking := prepHybridDeclaredRowsBackingBytes(len(docs), len(cfg.Columns))
+
+			// Sufficient budget succeeds and extracts exact bytes.
+			rows, _, err := prepHybridExtractDeclaredRowsParallel(cfg, ids, docs, baseBacking+4096)
+			if err != nil {
+				t.Fatalf("prepHybridExtractDeclaredRowsParallel sufficient credit: %v", err)
+			}
+			if len(rows) != 1 || len(rows[0].Values[0].Bytes) != 2048 {
+				t.Fatalf("extracted bytes len=%d want 2048", len(rows[0].Values[0].Bytes))
+			}
+
+			// Tight budget below len(value.Bytes) must fail with ErrPreparedInsertResourceLimit.
+			if _, _, err := prepHybridExtractDeclaredRowsParallel(cfg, ids, docs, baseBacking+512); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+				t.Fatalf("prepHybridExtractDeclaredRowsParallel tight credit err=%v want ErrPreparedInsertResourceLimit", err)
+			}
+
+			// TemplateV1 parallel extract must also charge value.Bytes against budget.
+			entries := []noIndexBatchEntry{{id: ids[0], document: tc.doc}}
+			if _, _, _, err := prepHybridExtractAndEncodeTemplateV1Parallel(cfg, entries, baseBacking+512); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+				t.Fatalf("prepHybridExtractAndEncodeTemplateV1Parallel tight credit err=%v want ErrPreparedInsertResourceLimit", err)
+			}
+		})
+	}
+}
+
+type pqopt1ParquetAllDeclaredRow struct {
+	Timestamp   int64   `parquet:"timestamp"`
+	UserID      int64   `parquet:"user_id"`
+	ServiceName string  `parquet:"service_name"`
+	Severity    string  `parquet:"severity"`
+	Region      string  `parquet:"region"`
+	StatusCode  int32   `parquet:"status_code"`
+	DurationMS  float64 `parquet:"duration_ms"`
+	Body        string  `parquet:"body"`
+}
+
+func BenchmarkIngestFiles_ParquetColumnAllDeclared(b *testing.B) {
+	const totalRows = 100_000
+	const numRowGroups = 8
+	const rowsPerGroup = totalRows / numRowGroups
+
+	dataDir := b.TempDir()
+	pqPath := filepath.Join(dataDir, "all_declared_100k.parquet")
+
+	f, err := os.Create(pqPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[pqopt1ParquetAllDeclaredRow](f)
+	services := []string{"api-gateway", "auth-service", "billing", "search-engine", "checkout", "inventory", "metrics", "edge-proxy"}
+	severities := []string{"INFO", "INFO", "INFO", "WARN", "ERROR"}
+	regions := []string{"us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"}
+	baseNS := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixNano()
+
+	batch := make([]pqopt1ParquetAllDeclaredRow, rowsPerGroup)
+	for g := 0; g < numRowGroups; g++ {
+		for i := 0; i < rowsPerGroup; i++ {
+			idx := g*rowsPerGroup + i
+			batch[i] = pqopt1ParquetAllDeclaredRow{
+				Timestamp:   baseNS + int64(idx)*1_000_000,
+				UserID:      int64(100_000 + (idx % 50_000)),
+				ServiceName: services[idx%len(services)],
+				Severity:    severities[idx%len(severities)],
+				Region:      regions[idx%len(regions)],
+				StatusCode:  int32(200 + (idx%5)*100),
+				DurationMS:  float64(idx%500) * 0.35,
+				Body:        fmt.Sprintf("handled HTTP request path=/v1/items/%d status=200", idx%1000),
+			}
+		}
+		if _, err := w.Write(batch); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	_ = f.Close()
+
+	fi, err := os.Stat(pqPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	fileSize := fi.Size()
+
+	colOpts := CollectionOptions{
+		DocumentFormat: DocumentFormatJSON,
+		ColumnStore: &ColumnStoreConfig{
+			Enabled:                 true,
+			RetainedPayload:         ColumnRetainedPayloadNonColumn,
+			RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			Columns: []ColumnStoreColumn{
+				{Name: "timestamp", Path: "timestamp", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "user_id", Path: "user_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "service_name", Path: "service_name", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "severity", Path: "severity", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "region", Path: "region", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+				{Name: "status_code", Path: "status_code", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
+				{Name: "duration_ms", Path: "duration_ms", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+				{Name: "body", Path: "body", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+			},
+		},
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(fileSize)
+
+	var lastDiskBytes int64
+	var totalDur time.Duration
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		dbDir := b.TempDir()
+		if err := backenddb.SaveFormatConfig(dbDir, backenddb.FormatConfig{
+			RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+		}); err != nil {
+			b.Fatal(err)
+		}
+		d, err := backenddb.Open(backenddb.Options{
+			Dir:        dbDir,
+			Durability: backenddb.DurabilityDurable,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "all_declared_logs", Options: colOpts}); err != nil {
+			b.Fatal(err)
+		}
+		col, err := mgr.OpenCollection("all_declared_logs")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !col.canPrebuildIngestColumnBatch(col.Meta()) {
+			b.Fatalf("expected canPrebuildIngestColumnBatch=true for BenchmarkIngestFiles_ParquetColumnAllDeclared")
+		}
+
+		b.StartTimer()
+		t0 := time.Now()
+		res, err := col.IngestFiles(context.Background(), []string{pqPath}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: runtime.GOMAXPROCS(0),
+		})
+		elapsed := time.Since(t0)
+		b.StopTimer()
+
+		if err != nil {
+			b.Fatalf("IngestFiles: %v", err)
+		}
+		if res.RowsInserted != totalRows {
+			b.Fatalf("RowsInserted=%d, want %d", res.RowsInserted, totalRows)
+		}
+		totalDur += elapsed
+		if err := mgr.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := d.Close(); err != nil {
+			b.Fatal(err)
+		}
+		lastDiskBytes = walExcludedDirBytes(dbDir)
+		_ = os.RemoveAll(dbDir)
+	}
+	if totalDur > 0 {
+		rowsPerSec := float64(int64(b.N)*totalRows) / totalDur.Seconds()
+		b.ReportMetric(rowsPerSec, "rows/s")
+	}
+	b.ReportMetric(float64(lastDiskBytes), "disk_bytes_no_wal")
+	b.ReportMetric(float64(fileSize), "parquet_bytes")
 }
