@@ -97,7 +97,18 @@ type Options struct {
 	AggregateMetadata []AggregateMetadataDefinition
 }
 
-const DefaultMaxPruningValueRowIndexDistinct = 256
+const (
+	DefaultMaxPruningValueRowIndexDistinct = 256
+	// DefaultMaxPruningMetadataRawBytes caps total raw encoded pruning_metadata
+	// bytes per part across all Int64ValueRowIndex columns. Each row entry costs
+	// 16 raw bytes (value + row ordinal), so wide tables with many low-cardinality
+	// integer columns on large parts (e.g. 128k–521k+ rows x 50 columns) would
+	// otherwise emit tens to hundreds of megabytes of pruning metadata and even
+	// exceed maxCompressedPruningMetadataSectionRawBytes (falling back to
+	// uncompressed storage). Granule min/max zone maps in column_stats are
+	// unaffected and remain always enabled.
+	DefaultMaxPruningMetadataRawBytes = 512 << 10
+)
 
 type ColumnPartPolicy struct {
 	RowsPerGranule        int
@@ -107,6 +118,13 @@ type ColumnPartPolicy struct {
 	// inverted pruning index to low-cardinality columns. Zero uses
 	// DefaultMaxPruningValueRowIndexDistinct (256); negative disables the cap.
 	MaxPruningValueRowIndexDistinct int
+	// MaxPruningMetadataRawBytes caps total raw encoded pruning_metadata bytes
+	// across all Int64ValueRowIndex columns in a part. Zero uses
+	// DefaultMaxPruningMetadataRawBytes (512 KiB); negative disables the default
+	// cap while still bounding raw bytes by
+	// maxCompressedPruningMetadataSectionRawBytes so compressed pruning sections
+	// never fall back to uncompressed storage due to the section raw-size ceiling.
+	MaxPruningMetadataRawBytes int
 	// OmitContiguousLocatorMap skips allocating and populating the per-row
 	// ColumnPart.Locators map when the part has contiguous ascending primary IDs
 	// (base + partRow). LocatePrimaryID, BuildColumnPartImage, PrepareColumnPartImage,

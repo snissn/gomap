@@ -342,6 +342,16 @@ func pruningSelectionFromSortedRows(rows int, selected []int) (RowSelection, err
 
 const typedColumnPruningSelectionRangeLimit = 8
 
+const (
+	columnPartPruningSectionHeaderBytes = 28
+	columnPruningEnvelopeFixedBytes     = 80 +
+		len(ColumnPruningPayloadInt64ValueRowsV1) +
+		4 + len(ColumnPruningOpEquality) +
+		4 + len(ColumnPruningOpOrderedRange)
+	int64PruningPayloadHeaderBytes = 36
+	int64PruningEntryEncodedBytes  = 16
+)
+
 func effectiveMaxPruningValueRowIndexDistinct(policy ColumnPartPolicy) int {
 	if policy.MaxPruningValueRowIndexDistinct < 0 {
 		return 0 // unbounded
@@ -352,11 +362,57 @@ func effectiveMaxPruningValueRowIndexDistinct(policy ColumnPartPolicy) int {
 	return policy.MaxPruningValueRowIndexDistinct
 }
 
+func effectiveMaxPruningMetadataRawBytes(policy ColumnPartPolicy) int {
+	if policy.MaxPruningMetadataRawBytes < 0 {
+		return maxCompressedPruningMetadataSectionRawBytes
+	}
+	if policy.MaxPruningMetadataRawBytes == 0 {
+		return DefaultMaxPruningMetadataRawBytes
+	}
+	if policy.MaxPruningMetadataRawBytes > maxCompressedPruningMetadataSectionRawBytes {
+		return maxCompressedPruningMetadataSectionRawBytes
+	}
+	return policy.MaxPruningMetadataRawBytes
+}
+
+func encodedInt64ValueRowIndexSectionBytes(columnName string, blocks int, rows int) (int, bool) {
+	if blocks < 0 || rows < 0 {
+		return 0, false
+	}
+	blocksBytes, err := checkedMulInt(blocks, int64PruningBlockEncodedBytes, "int64 pruning payload block bytes")
+	if err != nil {
+		return 0, false
+	}
+	entriesBytes, err := checkedMulInt(rows, int64PruningEntryEncodedBytes, "int64 pruning payload entry bytes")
+	if err != nil {
+		return 0, false
+	}
+	total, err := checkedAddInt(columnPruningEnvelopeFixedBytes, len(columnName), "int64 pruning envelope bytes")
+	if err != nil {
+		return 0, false
+	}
+	total, err = checkedAddInt(total, int64PruningPayloadHeaderBytes, "int64 pruning payload header bytes")
+	if err != nil {
+		return 0, false
+	}
+	total, err = checkedAddInt(total, blocksBytes, "int64 pruning payload block bytes")
+	if err != nil {
+		return 0, false
+	}
+	total, err = checkedAddInt(total, entriesBytes, "int64 pruning payload entry bytes")
+	if err != nil {
+		return 0, false
+	}
+	return total, true
+}
+
 func buildColumnPartPruning(part *ColumnPart) (ColumnPartPruning, error) {
 	if part == nil {
 		return ColumnPartPruning{}, fmt.Errorf("typedcolumn: nil part")
 	}
 	maxDistinct := effectiveMaxPruningValueRowIndexDistinct(part.Options.PartPolicy)
+	maxRawBytes := effectiveMaxPruningMetadataRawBytes(part.Options.PartPolicy)
+	usedBytes := columnPartPruningSectionHeaderBytes
 	out := ColumnPartPruning{Version: columnPartPruningSectionVersion, PartID: part.Descriptor.PartID, Rows: part.Descriptor.RowCount}
 	for _, columnDesc := range part.Descriptor.Columns {
 		if !integerStatsPayloadColumnType(columnDesc.Type) {
@@ -365,6 +421,13 @@ func buildColumnPartPruning(part *ColumnPart) (ColumnPartPruning, error) {
 		column, ok := part.Columns[columnDesc.Name]
 		if !ok {
 			return ColumnPartPruning{}, fmt.Errorf("typedcolumn: pruning missing column %s", columnDesc.Name)
+		}
+		if column.Definition.StatsDisabled || column.Definition.Encoding == EncodingNullableInt64 {
+			continue
+		}
+		colBytes, ok := encodedInt64ValueRowIndexSectionBytes(columnDesc.Name, len(column.Blocks), part.Descriptor.RowCount)
+		if !ok || colBytes > maxRawBytes || usedBytes > maxRawBytes-colBytes {
+			continue
 		}
 		index, ok, err := buildInt64ValueRowIndex(part.Descriptor, columnDesc, column, maxDistinct)
 		if err != nil {
@@ -377,6 +440,7 @@ func buildColumnPartPruning(part *ColumnPart) (ColumnPartPruning, error) {
 			out.Int64 = make(map[string]Int64ValueRowIndex)
 		}
 		out.Int64[columnDesc.Name] = index
+		usedBytes += colBytes
 	}
 	return out, nil
 }
