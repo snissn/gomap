@@ -42402,6 +42402,7 @@ type singleSourceIterator struct {
 	end     []byte
 	reverse bool
 	closed  bool
+	err     error
 }
 
 func newSingleSourceIterator(iter iterator.UnsafeIterator, start, end []byte, reverse bool) merging.Iterator {
@@ -42489,13 +42490,24 @@ func (it *singleSourceIterator) Close() error {
 	it.closed = true
 	var err error
 	if it.iter != nil {
+		if it.err == nil {
+			it.err = it.iter.Error()
+		}
 		err = it.iter.Close()
 		it.iter = nil
 	}
 	it.valid = false
 	return err
 }
-func (it *singleSourceIterator) Error() error             { return it.iter.Error() }
+func (it *singleSourceIterator) Error() error {
+	if it == nil {
+		return nil
+	}
+	if it.iter != nil {
+		return it.iter.Error()
+	}
+	return it.err
+}
 func (it *singleSourceIterator) Domain() ([]byte, []byte) { return it.start, it.end }
 
 // emptyIterator represents an iterator with no elements.

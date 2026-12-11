@@ -2,12 +2,14 @@ package caching
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/merging"
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 func TestPrefixScanIterator_EquivalenceAndDoubleClose(t *testing.T) {
@@ -355,6 +357,64 @@ func TestPrefixScanIterator_AllocsPerRun(t *testing.T) {
 	// 100-key scan, vs ~40+ before).
 	if allocs > 14 {
 		t.Fatalf("Prefix Scan with 4 queued memtables allocated %.1f allocs/run (want <= 14)", allocs)
+	}
+}
+
+type stubErrorUnsafeIterator struct {
+	err error
+}
+
+func (s *stubErrorUnsafeIterator) Valid() bool         { return false }
+func (s *stubErrorUnsafeIterator) Next()               {}
+func (s *stubErrorUnsafeIterator) Seek([]byte)         {}
+func (s *stubErrorUnsafeIterator) UnsafeKey() []byte   { return nil }
+func (s *stubErrorUnsafeIterator) UnsafeValue() []byte { return nil }
+func (s *stubErrorUnsafeIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
+	return nil, page.ValuePtr{}, 0
+}
+func (s *stubErrorUnsafeIterator) Key() []byte                 { return nil }
+func (s *stubErrorUnsafeIterator) Value() []byte               { return nil }
+func (s *stubErrorUnsafeIterator) KeyCopy(dst []byte) []byte   { return dst[:0] }
+func (s *stubErrorUnsafeIterator) ValueCopy(dst []byte) []byte { return dst[:0] }
+func (s *stubErrorUnsafeIterator) IsDeleted() bool             { return false }
+func (s *stubErrorUnsafeIterator) Error() error                { return s.err }
+func (s *stubErrorUnsafeIterator) Close() error                { return nil }
+func (s *stubErrorUnsafeIterator) Domain() ([]byte, []byte)    { return nil, nil }
+
+func TestSingleSourceAndValueLogIterator_ErrorAfterClose(t *testing.T) {
+	wantErr := errors.New("boom")
+
+	single := newSingleSourceIterator(&stubErrorUnsafeIterator{err: wantErr}, nil, nil, false)
+	if err := single.Close(); err != nil {
+		t.Fatalf("single Close: %v", err)
+	}
+	if err := single.Error(); !errors.Is(err, wantErr) {
+		t.Fatalf("single Error after Close = %v, want %v", err, wantErr)
+	}
+	if err := single.Close(); err != nil {
+		t.Fatalf("single second Close: %v", err)
+	}
+	if err := single.Error(); !errors.Is(err, wantErr) {
+		t.Fatalf("single Error after second Close = %v, want %v", err, wantErr)
+	}
+
+	vlog := newValueLogIterator(&stubErrorUnsafeIterator{err: wantErr}, func([]byte, page.ValuePtr) ([]byte, error) {
+		return nil, nil
+	})
+	if err := vlog.Close(); err != nil {
+		t.Fatalf("vlog Close: %v", err)
+	}
+	if vlog.Valid() {
+		t.Fatalf("vlog Valid after Close = true, want false")
+	}
+	if err := vlog.Error(); !errors.Is(err, wantErr) {
+		t.Fatalf("vlog Error after Close = %v, want %v", err, wantErr)
+	}
+	if err := vlog.Close(); err != nil {
+		t.Fatalf("vlog second Close: %v", err)
+	}
+	if err := vlog.Error(); !errors.Is(err, wantErr) {
+		t.Fatalf("vlog Error after second Close = %v, want %v", err, wantErr)
 	}
 }
 

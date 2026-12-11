@@ -72,7 +72,7 @@ func newDBValueLogIterator(iter iterator.UnsafeIterator, db *DB) iterator.Unsafe
 }
 
 func (it *valueLogIterator) Valid() bool {
-	if it == nil {
+	if it == nil || it.iter == nil {
 		return false
 	}
 	return it.iter.Valid()
@@ -139,6 +139,12 @@ func (it *valueLogIterator) IsDeleted() bool {
 }
 
 func (it *valueLogIterator) Error() error {
+	if it == nil {
+		return nil
+	}
+	if it.iter == nil {
+		return it.err
+	}
 	iterErr := it.iter.Error()
 	if iterErr == nil {
 		return it.err
@@ -155,11 +161,18 @@ func (it *valueLogIterator) Close() error {
 	}
 	it.closed = true
 	var closeErr error
+	readErr := it.err
 	if it.iter != nil {
+		if iterErr := it.iter.Error(); iterErr != nil {
+			if it.err == nil {
+				it.err = iterErr
+			} else {
+				it.err = errors.Join(iterErr, it.err)
+			}
+		}
 		closeErr = it.iter.Close()
 		it.iter = nil
 	}
-	readErr := it.err
 	if it.keyScratchBox != nil {
 		box := it.keyScratchBox
 		it.keyScratchBox = nil
