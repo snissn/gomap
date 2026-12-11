@@ -284,6 +284,11 @@ type OrderedRootDeltaBatchPublishInput struct {
 	// Callers should opt in only when root deltas are already materialized and
 	// benchmarked as large enough to amortize goroutine and shared backend costs.
 	ParallelApply bool
+	// SerialApply disables nested intra-tree ApplyWorkerPool and span-native
+	// fan-out for this root build. Concurrent multi-domain builders set it to
+	// avoid oversubscribing the shared ApplyWorkerPool while single-domain
+	// builds keep full intra-tree parallelism.
+	SerialApply bool
 	// PrepareReadOnly runs the side-effect-free leaf-span planning pass before
 	// warm root apply and records planning stats. It is observability/planning
 	// only; it does not change publish output or enable parallel leaf execution.
@@ -3549,7 +3554,7 @@ func (db *DB) applyOrderedRootDeltaBatchGroupRoots(idx *indexGen, ordered []Orde
 			return result
 		}
 		opts = opts.withSpanNativeRoute(route, context)
-		opts.serialApply = serialApply
+		opts.serialApply = serialApply || ordered[orderedIdx].SerialApply
 		if profiles != nil {
 			opts.maxOutputPages = profiles[orderedIdx].OutputPages
 			opts.rejectDictionaryReads = true
