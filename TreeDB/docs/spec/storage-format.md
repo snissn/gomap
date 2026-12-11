@@ -4300,15 +4300,13 @@ bytes Document[DocumentLen]
 u32 UncompressedLen // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
 bytes S2Block[...]  // S2 block decoding to an exact version-1 payload (non-recursive)
 
-// Version 4 (Zstd-compressed, emitted for large multi-document insert batches exceeding
-// minlz.MaxBlockSize (8 MiB) up to 128 MiB when compression reduces total payload size by
-// at least 12.5%; retained for read compatibility on all sizes up to 128 MiB):
+// Version 4 (Zstd-compressed; active default compressed encoder for large
+// multi-document insert batches >=16 KiB and <=128 MiB when compression reduces
+// total payload size by at least 12.5%, minimizing fdatasynced NVMe WAL volume):
 u32 UncompressedLen  // canonical version-1 payload byte length (10 <= UncompressedLen <= 128 MiB)
 bytes ZstdFrame[...] // Zstd frame decoding to an exact version-1 payload (non-recursive)
 
-// Version 5 (MinLZ-compressed, emitted for large multi-document insert batches >=16 KiB
-// and <=8 MiB (minlz.MaxBlockSize) when compression reduces total payload size by at
-// least 12.5%):
+// Version 5 (MinLZ-compressed; retained for decode/replay compatibility):
 u32 UncompressedLen   // canonical version-1 payload byte length (10 <= UncompressedLen <= 8 MiB)
 bytes MinLZBlock[...] // MinLZ block decoding to an exact version-1 payload (non-recursive)
 ```
