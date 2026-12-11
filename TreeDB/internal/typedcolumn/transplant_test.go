@@ -739,6 +739,9 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		// #7050 shared AutoCodec block admission public facade (Raw/MinLZ/ZSTD)
 		// without typed-column publication or recovery ownership.
 		filepath.Clean(filepath.Join(collectionsDir, "autocodec.go")): {},
+		// #7172/#7176 read-only metadata/dictionary min-max scanning over typed-column
+		// part images without typed-column publication ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "column_zone_meta.go")): {},
 	}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(collectionsDir, func(path string, d fs.DirEntry, walkErr error) error {
