@@ -73,6 +73,7 @@ func putSnapshotBody(b *snapshotBody) {
 	if b == nil {
 		return
 	}
+	b.registryShardHint = snapshotShardHintUnset
 	snapshotBodyPool.Put(b)
 }
 
