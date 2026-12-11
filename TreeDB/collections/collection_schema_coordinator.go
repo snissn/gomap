@@ -158,20 +158,24 @@ type collectionSchemaCoordinator struct {
 	// this per-collection gate after parallel preparation and outside producer
 	// pressure maintenance, preventing cross-batch history expiry and barrier
 	// collapse without blocking single-row group commit coalescing.
-	nativeBulkInsertMu                     sync.Mutex
-	activeDurablePrepCount                 atomic.Int64
-	nativeBulkPreimageOnce                 sync.Once
-	nativeBulkPreimageCap                  int
-	nativeBulkPreimageTokens               chan struct{}
-	nativeLargeBulkPreimageOnce            sync.Once
-	nativeLargeBulkPreimageTokens          chan struct{}
-	nativeBSONSetMu                        sync.Mutex
-	nativeBSONSetActive                    bool
-	nativeBSONSetPending                   []*nativeBSONSetCoalescerItem
-	nativeUpdateCommitMu                   sync.Mutex
-	nativeUpdateCommitActive               bool
-	nativeUpdateCommitPending              []*nativeUpdateCommitItem
-	schemaMu                               sync.RWMutex
+	nativeBulkInsertMu            sync.Mutex
+	activeDurablePrepCount        atomic.Int64
+	nativeBulkPreimageOnce        sync.Once
+	nativeBulkPreimageCap         int
+	nativeBulkPreimageTokens      chan struct{}
+	nativeLargeBulkPreimageOnce   sync.Once
+	nativeLargeBulkPreimageTokens chan struct{}
+	nativeBSONSetMu               sync.Mutex
+	nativeBSONSetActive           bool
+	nativeBSONSetPending          []*nativeBSONSetCoalescerItem
+	nativeUpdateCommitMu          sync.Mutex
+	nativeUpdateCommitActive      bool
+	nativeUpdateCommitPending     []*nativeUpdateCommitItem
+	schemaMu                      sync.RWMutex
+	// namespaceEpoch is incremented under schemaMu.Lock whenever this
+	// collection name is dropped or renamed away, fencing stale handles from
+	// installing background workers for an older incarnation.
+	namespaceEpoch                         atomic.Uint64
 	nativeVectorIndexLoadMu                sync.Mutex
 	nativeVectorAdmissionMu                sync.RWMutex
 	nativeVectorBaseline                   atomic.Pointer[uint64]

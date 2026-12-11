@@ -5712,3 +5712,28 @@ power-loss guarantees for OPFS.
   cancellation or injected worker prepare errors, deterministic multi-wave
   splitting under tight locator-fallback and prepared-disk budgets, and
   multi-core speedup on multi-window ZSTD compaction.
+
+### Autonomous Typed-Storage Convergence Lifecycle (#7240)
+
+- `TreeDB/collections/typed_column_auto_convergence_e2e_test.go`
+  (`TestTypedColumnAutoConvergenceConfigNormalizationAndSchemaHash`,
+  `TestTypedColumnAutoConvergenceDisabledByDefaultNeverStarts`,
+  `TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention`,
+  `TestTypedColumnAutoConvergenceReopenResumesWithoutWrites`,
+  `TestTypedColumnAutoConvergenceMultiHandleAndDropRenameRaceClean`,
+  and `BenchmarkTypedColumnAutoConvergenceBlueskyShape`):
+  verifies declarative `TypedStorageAutoCompactionConfig` normalization,
+  deep-copy/equality, schema-hash stability for disabled/nil defaults,
+  fail-closed rejection of negative tuning values, `DefaultAutoConvergenceTypedStorageConfig()`
+  preset defaults (`TypedColumnTieredAutoCodec` + `AutoAggregateMetadata` +
+  `AutoCompaction`), idempotent single-controller startup across `OpenCollection`,
+  `InsertBatch`, `PreparedInsertBatch.CommitWithSealReceipt`, `Collection.IngestFiles`,
+  and `InsertBatchColumnarBuffered`, read-only and WAL-replay exclusion,
+  end-to-end zero-manual-intervention convergence (L0 `AutoCodecSpeed` -> L1
+  per-column `AutoCodecBalanced` mixed `minlz`/`zstd`/`none` codecs, automatic
+  `TCMR` rollup materialization with `SegmentFileCacheMisses == 1` on cold
+  reopen queries, eager `.tca` superseded-segment reclamation with zero
+  reclaimable waste, and zero post-convergence spinning), reopen-driven
+  convergence without new writes, and `-race`-clean teardown across sibling
+  handles, `DropCollection`, and `RenameCollection` on both `CollectionManager`
+  and `NativeJSONManager`.

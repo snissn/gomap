@@ -258,6 +258,40 @@ type TypedColumnL0BufferConfig struct {
 	WriteBufferBytes int64 `json:"write_buffer_bytes,omitempty"`
 }
 
+// TypedStorageAutoCompactionConfig declaratively enables autonomous background
+// L0->L1 compaction, scale-adaptive L1 target sizing, idle tail merges, TCMR
+// aggregate rollup consolidation, and eager superseded-segment reclamation.
+type TypedStorageAutoCompactionConfig struct {
+	Enabled                       bool `json:"enabled,omitempty"`
+	AdaptiveTargetRows            bool `json:"adaptive_target_rows,omitempty"`
+	IdleTailMerge                 bool `json:"idle_tail_merge,omitempty"`
+	AutoConsolidateRollups        bool `json:"auto_consolidate_rollups,omitempty"`
+	L0CompactThresholdParts       int  `json:"l0_compact_threshold_parts,omitempty"`
+	TargetMergedPartRows          int  `json:"target_merged_part_rows,omitempty"`
+	IdleQuiesceDelayMillis        int  `json:"idle_quiesce_delay_millis,omitempty"`
+	AutoConsolidateRollupMinParts int  `json:"auto_consolidate_rollup_min_parts,omitempty"`
+	DisableEagerGC                bool `json:"disable_eager_gc,omitempty"`
+}
+
+// DefaultAutoConvergenceTypedStorageConfig returns a declarative typed-storage
+// configuration preset that enables TieredAutoCodec (fast L0 Speed -> L1
+// per-column Balanced), automatic dictionary aggregate metadata, and autonomous
+// background compaction with adaptive L1 sizing, idle tail merges, automatic
+// TCMR rollup consolidation, and eager superseded-segment reclamation.
+func DefaultAutoConvergenceTypedStorageConfig() *ColumnStoreConfig {
+	return &ColumnStoreConfig{
+		Enabled:               true,
+		CompressionPolicy:     TypedColumnTieredAutoCodec,
+		AutoAggregateMetadata: true,
+		AutoCompaction: &TypedStorageAutoCompactionConfig{
+			Enabled:                true,
+			AdaptiveTargetRows:     true,
+			IdleTailMerge:          true,
+			AutoConsolidateRollups: true,
+		},
+	}
+}
+
 // ColumnAssetReadIntegrity controls hot physical column asset read validation.
 // It does not change durability, manifest/header/schema validation, or the
 // checksum fields written into typed column asset refs.
@@ -306,6 +340,7 @@ type ColumnStoreConfig struct {
 	AutoCodecProfile                       string                            `json:"auto_codec_profile,omitempty"`
 	L0Buffer                               *TypedColumnL0BufferConfig        `json:"l0_buffer,omitempty"`
 	AutoAggregateMetadata                  bool                              `json:"auto_aggregate_metadata,omitempty"`
+	AutoCompaction                         *TypedStorageAutoCompactionConfig `json:"auto_compaction,omitempty"`
 	Locator                                *ColumnLocatorConfig              `json:"locator,omitempty"`
 	ControlRootStoragePolicy               RootStoragePolicy                 `json:"control_root_storage_policy,omitempty"`
 	SchemaHash                             uint64                            `json:"schema_hash,omitempty"`
@@ -356,6 +391,17 @@ func (k ColumnSortKey) effectiveDirection() ColumnSortDirection {
 
 func columnStoreOmitPrimaryKeyIndex(meta CollectionMeta) bool {
 	return meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.OmitPrimaryKeyIndex
+}
+
+func typedStorageAutoCompactionConfigFor(meta *CollectionMeta) (TypedStorageAutoCompactionConfig, uint64, bool) {
+	if meta == nil || meta.Name == "" {
+		return TypedStorageAutoCompactionConfig{}, 0, false
+	}
+	cfg := meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled || cfg.AutoCompaction == nil || !cfg.AutoCompaction.Enabled {
+		return TypedStorageAutoCompactionConfig{}, 0, false
+	}
+	return *cfg.AutoCompaction, cfg.SchemaHash, true
 }
 
 type ColumnAggregateMetadata struct {
@@ -611,6 +657,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 			out.L0Buffer.WriteBufferRows = DefaultTypedColumnWriteBufferRows
 			out.L0Buffer.WriteBufferBytes = DefaultTypedColumnWriteBufferBytes
 		}
+	}
+	if err := validateTypedStorageAutoCompactionConfig(out.AutoCompaction); err != nil {
+		return nil, err
 	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
 	if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
@@ -1077,6 +1126,9 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	if _, err := canonicalColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression); err != nil {
 		return err
 	}
+	if err := validateTypedStorageAutoCompactionConfig(cfg.AutoCompaction); err != nil {
+		return err
+	}
 	if cfg.Locator == nil {
 		return errors.New("collections: column_store requires locator strategy metadata")
 	}
@@ -1455,6 +1507,7 @@ func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
 		cfg.AutoCodecProfile == "" &&
 		cfg.L0Buffer == nil &&
 		!cfg.AutoAggregateMetadata &&
+		cfg.AutoCompaction == nil &&
 		cfg.Locator == nil &&
 		cfg.ControlRootStoragePolicy == "" &&
 		cfg.SchemaHash == 0
@@ -1495,6 +1548,10 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 	if cfg.L0Buffer != nil {
 		l0Buf := *cfg.L0Buffer
 		out.L0Buffer = &l0Buf
+	}
+	if cfg.AutoCompaction != nil {
+		autoComp := *cfg.AutoCompaction
+		out.AutoCompaction = &autoComp
 	}
 	return out
 }
@@ -1587,6 +1644,7 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		a.AutoCodecProfile != b.AutoCodecProfile ||
 		a.AutoAggregateMetadata != b.AutoAggregateMetadata ||
 		!typedColumnL0BufferConfigEqual(a.L0Buffer, b.L0Buffer) ||
+		!typedStorageAutoCompactionConfigEqual(a.AutoCompaction, b.AutoCompaction) ||
 		a.SchemaHash != b.SchemaHash ||
 		!columnAssetManagerConfigEqual(a.AssetManager, b.AssetManager) ||
 		!columnManifestRootDescriptorEqual(a.ManifestRoot, b.ManifestRoot) ||
@@ -1651,6 +1709,32 @@ func typedColumnL0BufferConfigEqual(a, b *TypedColumnL0BufferConfig) bool {
 	return *a == *b
 }
 
+func typedStorageAutoCompactionConfigEqual(a, b *TypedStorageAutoCompactionConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func validateTypedStorageAutoCompactionConfig(cfg *TypedStorageAutoCompactionConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.L0CompactThresholdParts < 0 {
+		return fmt.Errorf("collections: typed-storage auto_compaction l0_compact_threshold_parts=%d must be non-negative", cfg.L0CompactThresholdParts)
+	}
+	if cfg.TargetMergedPartRows < 0 {
+		return fmt.Errorf("collections: typed-storage auto_compaction target_merged_part_rows=%d must be non-negative", cfg.TargetMergedPartRows)
+	}
+	if cfg.IdleQuiesceDelayMillis < 0 {
+		return fmt.Errorf("collections: typed-storage auto_compaction idle_quiesce_delay_millis=%d must be non-negative", cfg.IdleQuiesceDelayMillis)
+	}
+	if cfg.AutoConsolidateRollupMinParts < 0 {
+		return fmt.Errorf("collections: typed-storage auto_compaction auto_consolidate_rollup_min_parts=%d must be non-negative", cfg.AutoConsolidateRollupMinParts)
+	}
+	return nil
+}
+
 func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 	if cfg == nil {
 		return 0
@@ -1675,6 +1759,17 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 		writeHashBool(&d, true)
 		writeHashUint64(&d, uint64(cfg.L0Buffer.WriteBufferRows))
 		writeHashUint64(&d, uint64(cfg.L0Buffer.WriteBufferBytes))
+	}
+	if cfg.AutoCompaction != nil && cfg.AutoCompaction.Enabled {
+		writeHashString(&d, "auto_compaction")
+		writeHashBool(&d, cfg.AutoCompaction.AdaptiveTargetRows)
+		writeHashBool(&d, cfg.AutoCompaction.IdleTailMerge)
+		writeHashBool(&d, cfg.AutoCompaction.AutoConsolidateRollups)
+		writeHashUint64(&d, uint64(cfg.AutoCompaction.L0CompactThresholdParts))
+		writeHashUint64(&d, uint64(cfg.AutoCompaction.TargetMergedPartRows))
+		writeHashUint64(&d, uint64(cfg.AutoCompaction.IdleQuiesceDelayMillis))
+		writeHashUint64(&d, uint64(cfg.AutoCompaction.AutoConsolidateRollupMinParts))
+		writeHashBool(&d, cfg.AutoCompaction.DisableEagerGC)
 	}
 	if cfg.ManifestRoot != nil {
 		writeHashString(&d, cfg.ManifestRoot.Name)

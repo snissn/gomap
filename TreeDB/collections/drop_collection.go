@@ -346,6 +346,10 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	releaseDomainMutationLocks()
 
 	detachedColumnarBuf := m.detachColumnarBufferForDrop(name)
+	if coord != nil {
+		coord.namespaceEpoch.Add(1)
+	}
+	detachedBgWorker := detachBackgroundColumnCompactionForCollection(m.db, name)
 
 	// Release schemaMu before draining/stopping update combiners so workers
 	// waiting on lockCollectionSchemaRead can unblock, observe dropped=true,
@@ -357,6 +361,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	for _, domain := range retiringDomains {
 		domain.stopUpdateCombiner()
 	}
+	detachedBgWorker.Stop()
 	m.finishRetireColumnarBufferForDrop(name, detachedColumnarBuf)
 
 	return true, nil
@@ -510,7 +515,8 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 			}
 			return false, err
 		}
-		dropped, retry, capacityRetry, err := m.dropCollectionOnce(name)
+		dropped, retry, capacityRetry, detachedBgWorker, err := m.dropCollectionOnce(name)
+		detachedBgWorker.Stop()
 		if err == nil {
 			return dropped, nil
 		}
@@ -532,10 +538,10 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, capacityRetry bool, resultErr error) {
+func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, capacityRetry bool, detachedBgWorker *BackgroundColumnCompactionController, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
-		return false, false, false, backenddb.ErrClosed
+		return false, false, false, nil, backenddb.ErrClosed
 	}
 	coord.nativeCreateMu.Lock()
 	defer coord.nativeCreateMu.Unlock()
@@ -553,13 +559,13 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
-		return false, false, isPrePublicationNativeCOWCapacity(err), err
+		return false, false, isPrePublicationNativeCOWCapacity(err), nil, err
 	}
 	defer func() { joinCleanup(capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
-		return false, false, false, backenddb.ErrNativeSemanticUnsupported
+		return false, false, false, nil, backenddb.ErrNativeSemanticUnsupported
 	}
 	if base == nil {
 		base, err = importNativeJSONCatalog(capture)
@@ -571,17 +577,17 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 			}()
 		}
 		if err != nil {
-			return false, false, isPrePublicationNativeCOWCapacity(err), err
+			return false, false, isPrePublicationNativeCOWCapacity(err), nil, err
 		}
 	}
 	existing, found := base.names.Get(name)
 	if !found || existing == nil {
-		return false, false, false, nil
+		return false, false, false, nil, nil
 	}
 
 	counter, err := nativeCatalogIdentityRecord(base.nextIncarnation, true)
 	if err != nil {
-		return false, false, false, err
+		return false, false, false, nil, err
 	}
 	rootNames := collectionRootNames(*existing.schema.meta)
 	effects := make([]memtable.COWMutation, 0, 4+2*len(rootNames))
@@ -643,7 +649,7 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 	)
 	if err != nil {
 		cancelErr := cancelPrivateNativePublication(native)
-		return false, false, cancelErr == nil && isPrePublicationNativeCOWCapacity(err), errors.Join(err, cancelErr)
+		return false, false, cancelErr == nil && isPrePublicationNativeCOWCapacity(err), nil, errors.Join(err, cancelErr)
 	}
 	result, err := m.db.WriteNativePublication(native, intent, false)
 	var cancelErr error
@@ -658,22 +664,23 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 	}
 	if err != nil {
 		if result.Assigned || result.LogicalInstalled {
-			return result.LogicalInstalled, false, false, commitAmbiguousError("native collection drop completion", err)
+			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionWithSchemaFence(m.db, name), commitAmbiguousError("native collection drop completion", err)
 		}
 		prePublication := cancelErr == nil &&
 			result.AssignedLSN == 0 &&
 			!result.Uncertain && !result.WALCompleted && !result.WALStable &&
 			!backenddb.CommitPublicationAccepted(err) && !errors.Is(err, ErrCommitAmbiguous)
 		if prePublication && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
-			return false, true, false, err
+			return false, true, false, nil, err
 		}
 		if prePublication && errors.Is(err, memtable.ErrCOWCapacity) {
-			return false, false, true, err
+			return false, false, true, nil, err
 		}
-		return false, false, false, err
+		return false, false, false, nil, err
 	}
 	m.openCache.Delete(name)
-	return true, false, false, nil
+	detachedBgWorker = detachBackgroundColumnCompactionWithSchemaFence(m.db, name)
+	return true, false, false, detachedBgWorker, nil
 }
 
 func replayCatalogDropCollectionCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
