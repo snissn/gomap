@@ -293,7 +293,7 @@ func (s *Snapshot) lookupEntryWithRangeSpansSource(key []byte) (val []byte, ptr 
 }
 
 func (s *Snapshot) lookupEntryWithRangeSpansRevisionSource(key []byte) (val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool, source rootDomainEntrySource) {
-	if s == nil || s.view == nil || s.db == nil {
+	if s == nil || s.cachingSnapshotBody == nil || s.view == nil || s.db == nil {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, rootDomainEntrySourceNone
 	}
 	rootSnap := rootDomainSnapshotFromCachedSnapshot(s, key)

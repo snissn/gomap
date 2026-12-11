@@ -596,7 +596,7 @@ func (s *Snapshot) lookupRootDomainSnapshotEntry(key []byte) (snap rootDomainSna
 }
 
 func (s *Snapshot) lookupRootDomainSnapshotEntryWithRevision(key []byte) (snap rootDomainSnapshot, val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool, source rootDomainEntrySource) {
-	if s == nil {
+	if s == nil || s.cachingSnapshotBody == nil {
 		return rootDomainSnapshot{}, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, rootDomainEntrySourceNone
 	}
 	if memtableViewHasRangeSpans(s.view) {
@@ -649,7 +649,7 @@ func (s *Snapshot) lookupCachedRootDomainEntryWithRevision(key []byte) (val []by
 }
 
 func (s *Snapshot) lookupCachedRootDomainEntryWithShard(key []byte) (shardIdx int, keyHash uint64, hasHash bool, val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, found bool) {
-	if s == nil {
+	if s == nil || s.cachingSnapshotBody == nil {
 		return 0, 0, false, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
 	}
 	s.ensureCOWDomains()

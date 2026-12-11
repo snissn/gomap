@@ -137,7 +137,11 @@ func (c *NativeSemanticCapture) Close() error {
 
 // NativeSemanticState borrows the immutable state of this original snapshot.
 func (s *Snapshot) NativeSemanticState() backenddb.NativeSemanticState {
-	if s == nil || s.cowCut == nil {
+	if err := s.beginRead(); err != nil {
+		return nil
+	}
+	defer s.endRead()
+	if s.cowCut == nil {
 		return nil
 	}
 	return s.cowCut.semanticRootSet

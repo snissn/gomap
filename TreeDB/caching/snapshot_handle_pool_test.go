@@ -76,6 +76,15 @@ func assertSnapshotFailsClosed(t *testing.T, snap *Snapshot, key []byte) {
 	if tok, ok := snap.StateToken(); ok || tok != (backenddb.StateToken{}) {
 		t.Fatalf("StateToken()=(%+v, %v), want zero, false", tok, ok)
 	}
+	if st := snap.NativeSemanticState(); st != nil {
+		t.Fatalf("NativeSemanticState()=%v, want nil", st)
+	}
+	if _, _, _, err := snap.SeekGEVersionRange(key, nil); !errors.Is(err, backenddb.ErrClosed) {
+		t.Fatalf("SeekGEVersionRange err=%v, want ErrClosed", err)
+	}
+	if err := snap.SeekGEVersionRanges(nil, nil, nil); !errors.Is(err, backenddb.ErrClosed) {
+		t.Fatalf("SeekGEVersionRanges err=%v, want ErrClosed", err)
+	}
 	if err := snap.Close(); err != nil {
 		t.Fatalf("Close() err=%v, want nil", err)
 	}
@@ -169,7 +178,7 @@ func TestSnapshotDetachedBodyAndZeroValueSafeUnderRace(t *testing.T) {
 				<-start
 				var buf [32]byte
 				for i := 0; i < 64; i++ {
-					switch (id + i) & 3 {
+					switch (id + i) % 5 {
 					case 0:
 						out, err := s.GetAppend(key, buf[:0])
 						if err != nil {
@@ -213,6 +222,8 @@ func TestSnapshotDetachedBodyAndZeroValueSafeUnderRace(t *testing.T) {
 						} else if it != nil {
 							_ = it.Close()
 						}
+					case 4:
+						_ = s.NativeSemanticState()
 					}
 				}
 			}(g)
