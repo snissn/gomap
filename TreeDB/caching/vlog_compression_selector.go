@@ -1198,6 +1198,25 @@ func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes
 		s.modeBytes += rawBytes
 		return current
 	}
+	// Honor the MinLZ-vs-ZSTD Pareto gate symmetrically in switch decisions:
+	// - When ZSTD is current and MinLZ now satisfies the Pareto preference,
+	//   switch away from ZSTD once dwellBytes is satisfied even if ZSTD's
+	//   unweighted candidateScore is slightly higher.
+	// - When MinLZ is current and ZSTD does not satisfy the Pareto extra-savings
+	//   threshold, keep MinLZ.
+	if current == vlogAutoCandidateBlockZSTD && target == vlogAutoCandidateBlockMinLZ &&
+		(s.resolveMinLZVsZSTDPreference(current, false) == vlogAutoCandidateBlockMinLZ ||
+			s.resolveMinLZVsZSTDPreference(current, true) == vlogAutoCandidateBlockMinLZ) {
+		s.switches[current][target]++
+		s.currentCandidate = target
+		s.modeBytes = rawBytes
+		return target
+	}
+	if current == vlogAutoCandidateBlockMinLZ && target == vlogAutoCandidateBlockZSTD &&
+		s.resolveMinLZVsZSTDPreference(target, false) == vlogAutoCandidateBlockMinLZ {
+		s.modeBytes += rawBytes
+		return current
+	}
 	currentScore := s.candidateScore(current)
 	targetScore := s.candidateScore(target)
 	if targetScore <= currentScore {

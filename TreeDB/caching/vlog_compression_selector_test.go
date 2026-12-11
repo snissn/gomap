@@ -1797,3 +1797,35 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_NormalizeLargePayload(t *testing.
 		t.Fatalf("normalizeLargePayloadCandidate size 5%% diff = %v, want ZSTD", got)
 	}
 }
+
+func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ChooseSwitchesAwayFromCurrentZSTD(t *testing.T) {
+	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	s.dwellBytes = 4 << 10
+	s.exploreBytes = 0
+	s.exploreRemaining = 0
+	// Selector already settled on ZSTD before MinLZ accumulated >= 4 samples.
+	s.currentCandidate = vlogAutoCandidateBlockZSTD
+	s.modeBytes = 0
+	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
+	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.90, samples: 16}
+	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.40, throughput: 0.90, samples: 16}
+	// ZSTD has higher raw candidateScore (0.214 vs 0.220 = 2.7% savings, higher throughput),
+	// so only the Pareto gate should switch away from ZSTD to MinLZ once dwellBytes is met.
+	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.214, throughput: 1.15, samples: 16}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.220, throughput: 1.05, samples: 16}
+
+	// Below dwellBytes: stay on current ZSTD.
+	mode, codec, probe := s.choose(false, 2<<10, 2<<10)
+	if probe || mode != vlogWriteBlock || codec != valuelog.BlockCodecZSTD {
+		t.Fatalf("before dwellBytes expected current ZSTD, got mode=%v codec=%v probe=%t", mode, codec, probe)
+	}
+
+	// Reaching dwellBytes: choose() must switch from ZSTD to MinLZ via Pareto gate.
+	mode, codec, probe = s.choose(false, 2<<10, 2<<10)
+	if probe || mode != vlogWriteBlock || codec != valuelog.BlockCodecMinLZ {
+		t.Fatalf("after dwellBytes expected switch ZSTD->MinLZ, got mode=%v codec=%v probe=%t", mode, codec, probe)
+	}
+	if s.currentCandidate != vlogAutoCandidateBlockMinLZ {
+		t.Fatalf("expected currentCandidate=MinLZ after switch, got %v", s.currentCandidate)
+	}
+}
