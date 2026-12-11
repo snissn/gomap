@@ -1721,14 +1721,14 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ForcedFallbackAndInsufficientSamp
 	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
 	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.83, throughput: 1.05, samples: 8}
 	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.86, throughput: 1.05, samples: 8}
-	if got := s.resolveMinLZVsZSTDPreference(vlogAutoCandidateBlockZSTD, true); got != vlogAutoCandidateBlockMinLZ {
-		t.Fatalf("forced fallback expected MinLZ for 3.5%% diff under balanced, got %v", got)
+	if !s.blockZSTDDominatedByMinLZ(true) {
+		t.Fatalf("forced fallback expected ZSTD dominated by MinLZ for 3.5%% diff under balanced")
 	}
 
-	// Fewer than largePayloadBlockCodecMinSamples MinLZ samples must NOT override ZSTD.
+	// Fewer than largePayloadBlockCodecMinSamples MinLZ samples must NOT suppress ZSTD.
 	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.86, throughput: 1.10, samples: largePayloadBlockCodecMinSamples - 1}
-	if got := s.resolveMinLZVsZSTDPreference(vlogAutoCandidateBlockZSTD, false); got != vlogAutoCandidateBlockZSTD {
-		t.Fatalf("expected ZSTD preserved with insufficient MinLZ samples, got %v", got)
+	if s.blockZSTDDominatedByMinLZ(false) {
+		t.Fatalf("expected ZSTD preserved with insufficient MinLZ samples")
 	}
 }
 
@@ -1827,5 +1827,45 @@ func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ChooseSwitchesAwayFromCurrentZSTD
 	}
 	if s.currentCandidate != vlogAutoCandidateBlockMinLZ {
 		t.Fatalf("expected currentCandidate=MinLZ after switch, got %v", s.currentCandidate)
+	}
+}
+
+func TestVlogAutoSelectorMinLZVsZSTDParetoGate_ReranksSuperiorNonZSTDCodec(t *testing.T) {
+	// When ZSTD fails the Pareto gate against MinLZ, all remaining eligible
+	// codecs must be re-ranked so a superior codec (here LZ4: smaller and faster
+	// than MinLZ) wins instead of selecting dominated MinLZ.
+	s := newVlogCompressionSelector(vlogAutoBalanced, 0, 0)
+	s.dwellBytes = 4 << 10
+	s.exploreBytes = 0
+	s.exploreRemaining = 0
+	s.currentCandidate = vlogAutoCandidateBlockZSTD
+	s.modeBytes = 4 << 10
+	s.metrics[vlogAutoCandidateOff] = vlogCandidateMetrics{ratio: 1.0, throughput: 1.0, samples: 16}
+	s.metrics[vlogAutoCandidateBlockSnappy] = vlogCandidateMetrics{ratio: 0.45, throughput: 0.90, samples: 16}
+	s.metrics[vlogAutoCandidateBlockZSTD] = vlogCandidateMetrics{ratio: 0.095, throughput: 1.60, samples: 16}
+	s.metrics[vlogAutoCandidateBlockLZ4] = vlogCandidateMetrics{ratio: 0.098, throughput: 1.30, samples: 16}
+	s.metrics[vlogAutoCandidateBlockMinLZ] = vlogCandidateMetrics{ratio: 0.100, throughput: 1.05, samples: 16}
+
+	if got := s.preferredCandidate(false); got != vlogAutoCandidateBlockLZ4 {
+		t.Fatalf("preferredCandidate = %v, want LZ4 (superior to MinLZ when ZSTD excluded)", got)
+	}
+	mode, codec, probe := s.choose(false, 2<<10, 2<<10)
+	if probe || mode != vlogWriteBlock || codec != valuelog.BlockCodecLZ4 {
+		t.Fatalf("choose() switching away from ZSTD = (mode=%v, codec=%v, probe=%t), want LZ4", mode, codec, probe)
+	}
+	if s.currentCandidate != vlogAutoCandidateBlockLZ4 {
+		t.Fatalf("expected currentCandidate=LZ4 after switch, got %v", s.currentCandidate)
+	}
+
+	// Same dominance check in chooseLargePayloadNoDictBlockCodecObservedForPolicy.
+	l := &lane{vlogCompressionSelector: newVlogCompressionSelector(vlogAutoBalanced, 0, 0)}
+	for i := 0; i < largePayloadBlockCodecMinSamples; i++ {
+		observeLaneVlogBlockRatio(l, valuelog.BlockCodecSnappy, 4096, 1800)
+		observeLaneVlogBlockRatio(l, valuelog.BlockCodecZSTD, 4096, 950)
+		observeLaneVlogBlockRatio(l, valuelog.BlockCodecLZ4, 4096, 980)
+		observeLaneVlogBlockRatio(l, valuelog.BlockCodecMinLZ, 4096, 1000)
+	}
+	if got, ok := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, valuelog.BlockCodecSnappy, vlogAutoBalanced); !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("chooseLargePayloadNoDictBlockCodecObservedForPolicy = %v (ok=%t), want LZ4", got, ok)
 	}
 }

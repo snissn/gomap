@@ -399,7 +399,16 @@ func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandi
 	if unitPayloadBytes >= 1024 && c == vlogAutoCandidateBlockSnappy {
 		best := c
 		bestRatio := 1.0
+		zstdMetrics := s.metric(vlogAutoCandidateBlockZSTD)
+		minlzMetrics := s.metric(vlogAutoCandidateBlockMinLZ)
+		skipZSTD := zstdMetrics.samples >= largePayloadBlockCodecMinSamples &&
+			minlzMetrics.samples >= largePayloadBlockCodecMinSamples &&
+			(minlzMetrics.ratio <= 0.02 || (unitPayloadBytes >= 512 && minlzMetrics.ratio <= 0.05)) &&
+			shouldPreferMinLZOverZSTD(s.policy, minlzMetrics.ratio, zstdMetrics.ratio)
 		for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ} {
+			if candidate == vlogAutoCandidateBlockZSTD && skipZSTD {
+				continue
+			}
 			m := s.metric(candidate)
 			if m.samples < 4 {
 				continue
@@ -413,14 +422,6 @@ func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandi
 		// large-payload streams on it to avoid ratio regressions from exploratory
 		// snappy frames.
 		if best != c && (bestRatio <= 0.02 || (unitPayloadBytes >= 512 && bestRatio <= 0.05)) {
-			if best == vlogAutoCandidateBlockZSTD {
-				minlz := s.metric(vlogAutoCandidateBlockMinLZ)
-				if minlz.samples >= largePayloadBlockCodecMinSamples &&
-					(minlz.ratio <= 0.02 || (unitPayloadBytes >= 512 && minlz.ratio <= 0.05)) &&
-					shouldPreferMinLZOverZSTD(s.policy, minlz.ratio, bestRatio) {
-					return vlogAutoCandidateBlockMinLZ
-				}
-			}
 			return best
 		}
 	}
@@ -1003,26 +1004,28 @@ func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlog
 	return vlogAutoCandidatesNoDict[:]
 }
 
-func (s *vlogCompressionSelector) resolveMinLZVsZSTDPreference(best vlogAutoCandidate, forced bool) vlogAutoCandidate {
-	if s == nil || best != vlogAutoCandidateBlockZSTD {
-		return best
+// blockZSTDDominatedByMinLZ reports whether BlockCodecZSTD should be excluded
+// from auto selection because BlockCodecMinLZ is eligible and ZSTD does not
+// beat MinLZ by the policy's Pareto extra-savings threshold. Excluding ZSTD
+// before ranking lets all remaining eligible codecs (MinLZ, LZ4, Snappy, Dict)
+// compete normally so a superior non-ZSTD codec is never bypassed.
+func (s *vlogCompressionSelector) blockZSTDDominatedByMinLZ(forced bool) bool {
+	if s == nil {
+		return false
 	}
 	zstd := s.metric(vlogAutoCandidateBlockZSTD)
 	minlz := s.metric(vlogAutoCandidateBlockMinLZ)
 	if zstd.samples < largePayloadBlockCodecMinSamples || minlz.samples < largePayloadBlockCodecMinSamples {
-		return best
+		return false
 	}
 	if forced {
 		if minlz.ratio > 0.90 || !s.candidatePassesThroughputGate(vlogAutoCandidateBlockMinLZ) {
-			return best
+			return false
 		}
 	} else if !s.candidateLikelyBeneficial(vlogAutoCandidateBlockMinLZ) {
-		return best
+		return false
 	}
-	if shouldPreferMinLZOverZSTD(s.policy, minlz.ratio, zstd.ratio) {
-		return vlogAutoCandidateBlockMinLZ
-	}
-	return best
+	return shouldPreferMinLZOverZSTD(s.policy, minlz.ratio, zstd.ratio)
 }
 
 func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAutoCandidate {
@@ -1030,8 +1033,9 @@ func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAut
 	best := vlogAutoCandidateOff
 	bestScore := s.candidateScore(best)
 	margin := autoSelectionMargin(s.policy)
+	skipZSTD := s.blockZSTDDominatedByMinLZ(false)
 	for _, c := range cands {
-		if c == vlogAutoCandidateOff {
+		if c == vlogAutoCandidateOff || (c == vlogAutoCandidateBlockZSTD && skipZSTD) {
 			continue
 		}
 		if !s.candidateLikelyBeneficial(c) {
@@ -1047,8 +1051,9 @@ func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAut
 	if best == vlogAutoCandidateOff {
 		forced := vlogAutoCandidateOff
 		forcedScore := -1.0
+		skipForcedZSTD := s.blockZSTDDominatedByMinLZ(true)
 		for _, c := range cands {
-			if c == vlogAutoCandidateOff {
+			if c == vlogAutoCandidateOff || (c == vlogAutoCandidateBlockZSTD && skipForcedZSTD) {
 				continue
 			}
 			m := s.metric(c)
@@ -1065,10 +1070,10 @@ func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAut
 			}
 		}
 		if forced != vlogAutoCandidateOff {
-			return s.resolveMinLZVsZSTDPreference(forced, true)
+			return forced
 		}
 	}
-	return s.resolveMinLZVsZSTDPreference(best, false)
+	return best
 }
 
 func (s *vlogCompressionSelector) preferredProbeCandidate(dictAvailable bool) vlogAutoCandidate {
@@ -1199,21 +1204,19 @@ func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes
 		return current
 	}
 	// Honor the MinLZ-vs-ZSTD Pareto gate symmetrically in switch decisions:
-	// - When ZSTD is current and MinLZ now satisfies the Pareto preference,
-	//   switch away from ZSTD once dwellBytes is satisfied even if ZSTD's
-	//   unweighted candidateScore is slightly higher.
-	// - When MinLZ is current and ZSTD does not satisfy the Pareto extra-savings
-	//   threshold, keep MinLZ.
-	if current == vlogAutoCandidateBlockZSTD && target == vlogAutoCandidateBlockMinLZ &&
-		(s.resolveMinLZVsZSTDPreference(current, false) == vlogAutoCandidateBlockMinLZ ||
-			s.resolveMinLZVsZSTDPreference(current, true) == vlogAutoCandidateBlockMinLZ) {
+	// - When ZSTD is current and is now dominated by MinLZ under the Pareto gate,
+	//   switch away from ZSTD to the highest-ranked eligible target (MinLZ, LZ4,
+	//   Dict, etc.) once dwellBytes is satisfied.
+	// - When ZSTD is the target but is dominated by MinLZ, stay on current.
+	if current == vlogAutoCandidateBlockZSTD && target != vlogAutoCandidateBlockZSTD &&
+		(s.blockZSTDDominatedByMinLZ(false) || s.blockZSTDDominatedByMinLZ(true)) {
 		s.switches[current][target]++
 		s.currentCandidate = target
 		s.modeBytes = rawBytes
 		return target
 	}
-	if current == vlogAutoCandidateBlockMinLZ && target == vlogAutoCandidateBlockZSTD &&
-		s.resolveMinLZVsZSTDPreference(target, false) == vlogAutoCandidateBlockMinLZ {
+	if target == vlogAutoCandidateBlockZSTD && current != vlogAutoCandidateBlockZSTD &&
+		s.blockZSTDDominatedByMinLZ(false) {
 		s.modeBytes += rawBytes
 		return current
 	}
@@ -1705,20 +1708,22 @@ func laneVlogAutoPolicy(l *lane) vlogAutoPolicy {
 
 func chooseLargePayloadNoDictBlockCodecObservedForPolicy(l *lane, configured valuelog.BlockCodec, policy vlogAutoPolicy) (valuelog.BlockCodec, bool) {
 	configured = normalizeSelectorBlockCodec(configured)
+	zstdRatio, zstdSamples := laneVlogBlockObservedRatioWithSamples(l, valuelog.BlockCodecZSTD)
+	minlzRatio, minlzSamples := laneVlogBlockObservedRatioWithSamples(l, valuelog.BlockCodecMinLZ)
+	skipZSTD := zstdSamples >= largePayloadBlockCodecMinSamples &&
+		minlzSamples >= largePayloadBlockCodecMinSamples &&
+		shouldPreferMinLZOverZSTD(policy, minlzRatio, zstdRatio)
 	bestCodec := configured
 	bestRatio := 1.0
 	bestSamples := uint64(0)
 	found := false
-	bestNonZSTDRatio := 1.0
-	foundNonZSTD := false
 	for _, codec := range vlogSelectorBlockCodecs {
+		if codec == valuelog.BlockCodecZSTD && skipZSTD {
+			continue
+		}
 		ratio, samples := laneVlogBlockObservedRatioWithSamples(l, codec)
 		if samples < largePayloadBlockCodecMinSamples {
 			continue
-		}
-		if codec != valuelog.BlockCodecZSTD && (!foundNonZSTD || ratio < bestNonZSTDRatio) {
-			bestNonZSTDRatio = ratio
-			foundNonZSTD = true
 		}
 		if !found ||
 			ratio+largePayloadBlockCodecTieMargin < bestRatio ||
@@ -1730,14 +1735,6 @@ func chooseLargePayloadNoDictBlockCodecObservedForPolicy(l *lane, configured val
 		}
 	}
 	if found {
-		if bestCodec == valuelog.BlockCodecZSTD {
-			minlzRatio, minlzSamples := laneVlogBlockObservedRatioWithSamples(l, valuelog.BlockCodecMinLZ)
-			if minlzSamples >= largePayloadBlockCodecMinSamples &&
-				(!foundNonZSTD || minlzRatio <= bestNonZSTDRatio+largePayloadBlockCodecTieMargin) &&
-				shouldPreferMinLZOverZSTD(policy, minlzRatio, bestRatio) {
-				return valuelog.BlockCodecMinLZ, true
-			}
-		}
 		return bestCodec, true
 	}
 	return configured, false
