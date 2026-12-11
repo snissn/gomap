@@ -1206,6 +1206,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		cached.SetCommandWALCheckpointCutoverHook(out.snapshotPublicCommandWALCheckpointCutover)
 		cached.SetCommandWALCheckpointPublishHook(out.preparePublicCommandWALPendingPublish)
 		cached.SetCommandWALCheckpointCleanupHook(out.cleanupPublicCommandWALCheckpoint)
+		cached.SetCommandWALPointAppendHook(out.appendPublicRawKVPointCommandForCached)
 		cached.SetAutoCheckpointWALBytesHooks(out.publicCommandWALAutoCheckpointBytes, backend.NewCommandWALPressureSampler())
 	}
 
@@ -2113,11 +2114,8 @@ func (db *DB) setWithMVCCInput(key, value []byte, input mvccadmission.Input) err
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
 		if db.commandWALCached {
-			var publication publicCommandWALPublication
-			err := db.cached.SetAfterCommandWALAppendWithMVCCInput(key, value, input, func(assignRevision func() page.EntryRevision) error {
-				return db.appendPublicRawKVPointCommand(commitlog.RawKVOpSet, key, value, assignRevision, db.commandWALOrdinaryWriteRequiresSync(), &publication)
-			})
-			db.finishPublicCommandWALGroupPublication(publication, err)
+			ticket, err := db.cached.SetPointViaCommandWALHookWithMVCCInput(key, value, db.commandWALOrdinaryWriteRequiresSync(), input)
+			db.finishPublicCommandWALGroupPublication(publicCommandWALPublication{ticket: ticket}, err)
 			return err
 		}
 		return db.cached.SetPointWithMVCCInput(key, value, false, input)
@@ -2157,11 +2155,8 @@ func (db *DB) setSyncWithMVCCInput(key, value []byte, input mvccadmission.Input)
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
 		if db.commandWALCached {
-			var publication publicCommandWALPublication
-			err := db.cached.SetAfterCommandWALAppendWithMVCCInput(key, value, input, func(assignRevision func() page.EntryRevision) error {
-				return db.appendPublicRawKVPointCommand(commitlog.RawKVOpSet, key, value, assignRevision, true, &publication)
-			})
-			db.finishPublicCommandWALGroupPublication(publication, err)
+			ticket, err := db.cached.SetPointViaCommandWALHookWithMVCCInput(key, value, true, input)
+			db.finishPublicCommandWALGroupPublication(publicCommandWALPublication{ticket: ticket}, err)
 			return err
 		}
 		return db.cached.SetPointWithMVCCInput(key, value, true, input)
@@ -2335,11 +2330,8 @@ func (db *DB) Delete(key []byte) error {
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
 		if db.commandWALCached {
-			var publication publicCommandWALPublication
-			err := db.cached.DeleteAfterCommandWALAppendWithPreparedRevision(key, func(assignRevision func() page.EntryRevision) error {
-				return db.appendPublicRawKVPointCommand(commitlog.RawKVOpDelete, key, nil, assignRevision, db.commandWALOrdinaryWriteRequiresSync(), &publication)
-			})
-			db.finishPublicCommandWALGroupPublication(publication, err)
+			ticket, err := db.cached.DeletePointViaCommandWALHook(key, db.commandWALOrdinaryWriteRequiresSync())
+			db.finishPublicCommandWALGroupPublication(publicCommandWALPublication{ticket: ticket}, err)
 			return err
 		}
 		return db.cached.Delete(key)
@@ -2416,11 +2408,8 @@ func (db *DB) DeleteSync(key []byte) error {
 	defer db.lifecycleMu.RUnlock()
 	if db.cached != nil {
 		if db.commandWALCached {
-			var publication publicCommandWALPublication
-			err := db.cached.DeleteAfterCommandWALAppendWithPreparedRevision(key, func(assignRevision func() page.EntryRevision) error {
-				return db.appendPublicRawKVPointCommand(commitlog.RawKVOpDelete, key, nil, assignRevision, true, &publication)
-			})
-			db.finishPublicCommandWALGroupPublication(publication, err)
+			ticket, err := db.cached.DeletePointViaCommandWALHook(key, true)
+			db.finishPublicCommandWALGroupPublication(publicCommandWALPublication{ticket: ticket}, err)
 			return err
 		}
 		return db.cached.DeleteSync(key)

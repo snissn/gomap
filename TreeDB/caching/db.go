@@ -62,6 +62,17 @@ type commandWALCheckpointCleanupHookBox struct {
 	fn func(sync bool) error
 }
 
+// CommandWALPointAppendFunc appends a raw-KV point mutation (Set when isDelete
+// is false, Delete when isDelete is true) to the external command WAL while
+// caching.DB holds writeMu. It invokes nextRevision once under the command-WAL
+// publish lock and returns the assigned revision, an opaque caller publication
+// ticket, and any error.
+type CommandWALPointAppendFunc func(isDelete bool, key, value []byte, sync bool, nextRevision func() page.EntryRevision) (page.EntryRevision, uint64, error)
+
+type commandWALPointAppendHookBox struct {
+	fn CommandWALPointAppendFunc
+}
+
 type autoCheckpointBytesHookBox struct {
 	fn  func() int64
 	try func() (int64, bool)
@@ -4781,6 +4792,20 @@ func (db *DB) SetCommandWALCheckpointCleanupHook(h func(sync bool) error) {
 		return
 	}
 	db.commandWALCheckpointCleanup.Store(&commandWALCheckpointCleanupHookBox{fn: h})
+}
+
+// SetCommandWALPointAppendHook installs the external command-WAL point-write
+// appender once at DB open so Set/SetSync/Delete/DeleteSync avoid per-op
+// closure allocations.
+func (db *DB) SetCommandWALPointAppendHook(h CommandWALPointAppendFunc) {
+	if db == nil {
+		return
+	}
+	if h == nil {
+		db.commandWALPointAppend.Store(nil)
+		return
+	}
+	db.commandWALPointAppend.Store(&commandWALPointAppendHookBox{fn: h})
 }
 
 // SetStatsHook installs an optional stats decorator for outer wrappers that own
@@ -9773,6 +9798,8 @@ type DB struct {
 	commandWALCheckpointPublish  atomic.Pointer[commandWALCheckpointPublishHookBox]
 	commandWALCheckpointCutover  atomic.Pointer[commandWALCheckpointCutoverHookBox]
 	commandWALCheckpointCleanup  atomic.Pointer[commandWALCheckpointCleanupHookBox]
+	commandWALPointAppend        atomic.Pointer[commandWALPointAppendHookBox]
+	nextEntryRevisionFn          func() page.EntryRevision
 	statsHook                    atomic.Pointer[statsHookBox]
 	dirtyRootPublishGroupID      uint64
 	dirtyRootPublishGroupPending bool
@@ -14258,6 +14285,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		lanes:                                      lanes,
 		flushLaneMu:                                make([]sync.Mutex, len(lanes)),
 	}
+	db.nextEntryRevisionFn = db.nextEntryRevision
 	if guarded, ok := backend.(interface {
 		OwnedCallbackCloseGuard() *backenddb.OwnedCallbackCloseGuard
 	}); ok {
@@ -28754,7 +28782,29 @@ func (db *DB) setAfterCommandWALAppendWithMVCCInput(key, value []byte, input mvc
 	db.waitForCheckpointForWrite()
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
-	return db.setDirectAfterCommandWALAppendWithMVCCInput(key, value, input, appendCommand)
+	_, err := db.setDirectAfterCommandWALAppendCore(key, value, input, false, nil, appendCommand)
+	return err
+}
+
+// SetPointViaCommandWALHookWithMVCCInput applies a point Set using the
+// pre-registered CommandWALPointAppendHook with zero per-call closure
+// allocations, returning the caller's opaque publication ticket and any error.
+func (db *DB) SetPointViaCommandWALHookWithMVCCInput(key, value []byte, sync bool, input mvccadmission.Input) (uint64, error) {
+	if db.cow != nil {
+		return 0, ErrCOWUnsupported
+	}
+	box := db.commandWALPointAppend.Load()
+	if box == nil || box.fn == nil {
+		return 0, fmt.Errorf("cachingdb: missing command wal point append hook")
+	}
+	key = normalizeRawKVPointKey(key)
+	value = normalizeRawKVValue(value)
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
+	db.waitForCheckpointForWrite()
+	guard := db.lockUpdateKey(key)
+	defer guard.Unlock()
+	return db.setDirectAfterCommandWALAppendCore(key, value, input, sync, box.fn, nil)
 }
 
 // Update applies fn to the current value for key and writes the returned
@@ -29093,11 +29143,57 @@ func (db *DB) setDirectAfterCommandWALAppendWithPreparedRevision(key, value []by
 }
 
 func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, input mvccadmission.Input, appendCommand func(func() page.EntryRevision) error) error {
+	_, err := db.setDirectAfterCommandWALAppendCore(key, value, input, false, nil, appendCommand)
+	return err
+}
+
+func (db *DB) invokeCommandWALPointAppendHook(hook CommandWALPointAppendFunc, isDelete bool, key, value []byte, sync bool, retainPath string) (page.EntryRevision, uint64, error) {
+	returned := false
+	defer func() {
+		if !returned {
+			if retainPath != "" {
+				db.markValueLogRetain(retainPath)
+			}
+			db.writeMu.RUnlock()
+		}
+	}()
+	nextRev := db.nextEntryRevisionFn
+	if nextRev == nil {
+		nextRev = db.nextEntryRevision
+	}
+	revision, ticket, err := hook(isDelete, key, value, sync, nextRev)
+	returned = true
+	return revision, ticket, err
+}
+
+func (db *DB) invokeCommandWALPointAppendLegacy(appendCommand func(func() page.EntryRevision) error, retainPath string) (page.EntryRevision, error) {
+	revision := page.LegacyEntryRevision
+	assignRevision := func() page.EntryRevision {
+		if revision == page.LegacyEntryRevision {
+			revision = db.nextEntryRevision()
+		}
+		return revision
+	}
+	returned := false
+	defer func() {
+		if !returned {
+			if retainPath != "" {
+				db.markValueLogRetain(retainPath)
+			}
+			db.writeMu.RUnlock()
+		}
+	}()
+	err := appendCommand(assignRevision)
+	returned = true
+	return revision, err
+}
+
+func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccadmission.Input, sync bool, hook CommandWALPointAppendFunc, appendCommand func(func() page.EntryRevision) error) (uint64, error) {
 	if !db.externalCommandWAL {
-		return fmt.Errorf("cachingdb: command wal point writes require external command wal cached mode")
+		return 0, fmt.Errorf("cachingdb: command wal point writes require external command wal cached mode")
 	}
 	if err := db.beginDirectWrite(); err != nil {
-		return err
+		return 0, err
 	}
 	needRotate := false
 	var ptr page.ValuePtr
@@ -29118,14 +29214,14 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 	if maxMemtableBytesPerShard > 0 {
 		if addBytesForLimit > maxMemtableBytesPerShard {
 			db.writeMu.RUnlock()
-			return ErrMemtableFull
+			return 0, ErrMemtableFull
 		}
 		shard.mu.Lock()
 		exceedsLimit := db.shardExceedsLimit(shard, addBytesForLimit)
 		shard.mu.Unlock()
 		if exceedsLimit {
 			db.writeMu.RUnlock()
-			return ErrMemtableFull
+			return 0, ErrMemtableFull
 		}
 	}
 	if debugPtr && eligible {
@@ -29137,7 +29233,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 		l, err := db.pickLane(false, db.laneForShardIndex(shardIdx))
 		if err != nil {
 			db.writeMu.RUnlock()
-			return err
+			return 0, err
 		}
 		lane = l
 
@@ -29147,7 +29243,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 			id, err := db.currentDictIDForClass(context.Background(), class)
 			if err != nil {
 				db.writeMu.RUnlock()
-				return err
+				return 0, err
 			}
 			dictID = id
 		} else {
@@ -29158,7 +29254,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 		appendPtr, retain, appendErr := db.appendValueLogOneRaw(lane, dictID, nil, rid, value, journalDurabilityNone)
 		if appendErr != nil {
 			db.writeMu.RUnlock()
-			return appendErr
+			return 0, appendErr
 		}
 		ptr = appendPtr
 		retainPath = retain
@@ -29174,43 +29270,30 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 		}
 	}
 
-	revision := page.LegacyEntryRevision
-	assignRevision := func() page.EntryRevision {
-		if revision == page.LegacyEntryRevision {
-			revision = db.nextEntryRevision()
-		}
-		return revision
-	}
 	// The caller owns writeMu across the external append callback. Returned
 	// errors release it below; panic(nil) and Goexit must release it too,
 	// without recovering or converting either unwind to a successful write.
+	var revision page.EntryRevision
+	var ticket uint64
 	var appendErr error
-	func() {
-		returned := false
-		defer func() {
-			if !returned {
-				if retainPath != "" {
-					db.markValueLogRetain(retainPath)
-				}
-				db.writeMu.RUnlock()
-			}
-		}()
-		appendErr = appendCommand(assignRevision)
-		returned = true
-	}()
+	if hook != nil {
+		revision, ticket, appendErr = db.invokeCommandWALPointAppendHook(hook, false, key, value, sync, retainPath)
+	} else {
+		revision, appendErr = db.invokeCommandWALPointAppendLegacy(appendCommand, retainPath)
+	}
 	if appendErr != nil {
 		if retainPath != "" {
 			db.markValueLogRetain(retainPath)
 		}
 		db.writeMu.RUnlock()
-		return appendErr
+		return ticket, appendErr
 	}
 	if revision == page.LegacyEntryRevision {
 		if retainPath != "" {
 			db.markValueLogRetain(retainPath)
 		}
 		db.writeMu.RUnlock()
-		return fmt.Errorf("cachingdb: command wal append did not assign an entry revision")
+		return ticket, fmt.Errorf("cachingdb: command wal append did not assign an entry revision")
 	}
 
 	db.conditionalRecordPointWrite(batch.OpPut, key)
@@ -29255,7 +29338,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 
 	db.noteWrite()
 	db.maybeAssistFlush()
-	return nil
+	return ticket, nil
 }
 
 func (db *DB) Delete(key []byte) error {
@@ -30187,7 +30270,28 @@ func (db *DB) DeleteAfterCommandWALAppendWithPreparedRevision(key []byte, append
 	db.waitForCheckpointForWrite()
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
-	return db.deleteDirectAfterCommandWALAppendWithPreparedRevision(key, appendCommand)
+	_, err := db.deleteDirectAfterCommandWALAppendCore(key, false, nil, appendCommand)
+	return err
+}
+
+// DeletePointViaCommandWALHook applies a point Delete using the pre-registered
+// CommandWALPointAppendHook with zero per-call closure allocations, returning
+// the caller's opaque publication ticket and any error.
+func (db *DB) DeletePointViaCommandWALHook(key []byte, sync bool) (uint64, error) {
+	if db.cow != nil {
+		return 0, ErrCOWUnsupported
+	}
+	box := db.commandWALPointAppend.Load()
+	if box == nil || box.fn == nil {
+		return 0, fmt.Errorf("cachingdb: missing command wal point append hook")
+	}
+	key = normalizeRawKVPointKey(key)
+	db.beginForegroundWrite()
+	defer db.endForegroundWrite()
+	db.waitForCheckpointForWrite()
+	guard := db.lockUpdateKey(key)
+	defer guard.Unlock()
+	return db.deleteDirectAfterCommandWALAppendCore(key, sync, box.fn, nil)
 }
 
 func (db *DB) lockUpdateKey(key []byte) keyupdate.Guard {
@@ -30305,11 +30409,16 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithRevision(key []byte, appendCo
 }
 
 func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, appendCommand func(func() page.EntryRevision) error) error {
+	_, err := db.deleteDirectAfterCommandWALAppendCore(key, false, nil, appendCommand)
+	return err
+}
+
+func (db *DB) deleteDirectAfterCommandWALAppendCore(key []byte, sync bool, hook CommandWALPointAppendFunc, appendCommand func(func() page.EntryRevision) error) (uint64, error) {
 	if !db.externalCommandWAL {
-		return fmt.Errorf("cachingdb: command wal point writes require external command wal cached mode")
+		return 0, fmt.Errorf("cachingdb: command wal point writes require external command wal cached mode")
 	}
 	if err := db.beginDirectWrite(); err != nil {
-		return err
+		return 0, err
 	}
 	needRotate := false
 
@@ -30319,24 +30428,25 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 	if db.shardExceedsLimit(shard, int64(len(key))) {
 		shard.mu.Unlock()
 		db.writeMu.RUnlock()
-		return ErrMemtableFull
+		return 0, ErrMemtableFull
 	}
 	shard.mu.Unlock()
 
-	revision := page.LegacyEntryRevision
-	assignRevision := func() page.EntryRevision {
-		if revision == page.LegacyEntryRevision {
-			revision = db.nextEntryRevision()
-		}
-		return revision
+	var revision page.EntryRevision
+	var ticket uint64
+	var appendErr error
+	if hook != nil {
+		revision, ticket, appendErr = db.invokeCommandWALPointAppendHook(hook, true, key, nil, sync, "")
+	} else {
+		revision, appendErr = db.invokeCommandWALPointAppendLegacy(appendCommand, "")
 	}
-	if err := appendCommand(assignRevision); err != nil {
+	if appendErr != nil {
 		db.writeMu.RUnlock()
-		return err
+		return ticket, appendErr
 	}
 	if revision == page.LegacyEntryRevision {
 		db.writeMu.RUnlock()
-		return fmt.Errorf("cachingdb: command wal append did not assign an entry revision")
+		return ticket, fmt.Errorf("cachingdb: command wal append did not assign an entry revision")
 	}
 
 	db.conditionalRecordPointWrite(batch.OpDelete, key)
@@ -30349,7 +30459,7 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 		shard.mu.Unlock()
 		db.writeMu.RUnlock()
 		db.reportError(fmt.Errorf("cachingdb: post-command-wal delete failed: %w", err))
-		return err
+		return ticket, err
 	}
 	shard.rng.add(key)
 	newBytes := shard.mem.Size()
@@ -30374,7 +30484,7 @@ func (db *DB) deleteDirectAfterCommandWALAppendWithPreparedRevision(key []byte, 
 
 	db.noteWrite()
 	db.maybeAssistFlush()
-	return nil
+	return ticket, nil
 }
 
 func (db *DB) canReuseWALSegments() bool {
