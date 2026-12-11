@@ -859,6 +859,15 @@ func (t *Tree) getEntry(key, keyScratch, leafScratch []byte, readLeaf func(page.
 	)
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {
+		if !bounded && !canCache && currRef.Kind == page.ChildRefPage {
+			if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+				if oob {
+					return node.LeafEntry{}, ErrKeyNotFound
+				}
+				currRef = page.PageChildRef(childID)
+				continue
+			}
+		}
 		var n node.Node
 		var borrowedLease LeafLogPageViewLease
 		if copyLeaf != nil && currRef.Kind == page.ChildRefLeafLog {
@@ -984,6 +993,12 @@ func (t *Tree) getEntry(key, keyScratch, leafScratch []byte, readLeaf func(page.
 				}
 				currRef = childRef
 			} else {
+				if !bounded && currRef.Kind == page.ChildRefPage {
+					if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
+						currRef = page.PageChildRef(childID)
+						continue
+					}
+				}
 				childID, _, err := n.SearchInternalChildID(key)
 				if err != nil {
 					return node.LeafEntry{}, err
@@ -1119,6 +1134,15 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 	}
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {
+		if currRef.Kind == page.ChildRefPage {
+			if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+				if oob {
+					return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, ErrKeyNotFound
+				}
+				currRef = page.PageChildRef(childID)
+				continue
+			}
+		}
 		var (
 			n                node.Node
 			leafScratch      *leafRefPageScratch
@@ -1273,6 +1297,12 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 				}
 				currRef = childRef
 			} else {
+				if currRef.Kind == page.ChildRefPage {
+					if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
+						currRef = page.PageChildRef(childID)
+						continue
+					}
+				}
 				childID, _, err := n.SearchInternalChildID(key)
 				if err != nil {
 					return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
@@ -1841,6 +1871,13 @@ func (t *Tree) findLeafRefForGetMany(key []byte, verifyAlways bool) (page.ChildR
 		if currRef.Kind == page.ChildRefLeafLog {
 			return currRef, true, nil
 		}
+		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+			if oob {
+				return page.ChildRef{}, false, ErrKeyNotFound
+			}
+			currRef = page.PageChildRef(childID)
+			continue
+		}
 		var n node.Node
 		if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
 			return page.ChildRef{}, false, err
@@ -1880,6 +1917,10 @@ func (t *Tree) findLeafRefForGetMany(key []byte, verifyAlways bool) (page.ChildR
 				}
 				currRef = childRef
 			} else {
+				if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
+					currRef = page.PageChildRef(childID)
+					continue
+				}
 				childID, _, err := n.SearchInternalChildID(key)
 				if err != nil {
 					return page.ChildRef{}, false, err
