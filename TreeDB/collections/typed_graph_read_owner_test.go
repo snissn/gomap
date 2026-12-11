@@ -407,12 +407,22 @@ func TestTypedGraphReadOwnerReopenRetirementAndLimits(t *testing.T) {
 		}
 		write("after-cutover")
 	}
-	if stats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{}); !rootpublication.StableRelativeNamespaceSupported() {
-		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || stats.SegmentsDeleted != 0 {
-			t.Fatalf("unsupported destructive GC: %+v err=%v", stats, err)
+	var (
+		gcStats ColumnAssetGCStats
+		gcErr   error
+	)
+	for attempt := 0; attempt < columnAssetGCRecoverableRootAttempts; attempt++ {
+		gcStats, gcErr = col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{})
+		if !shouldRetryColumnAssetGCFromFreshRecoverableRoots(gcErr, gcStats, attempt) {
+			break
 		}
-	} else if err != nil {
-		t.Fatal(err)
+	}
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		if !errors.Is(gcErr, rootpublication.ErrNamespacePersistenceUnsupported) || gcStats.SegmentsDeleted != 0 {
+			t.Fatalf("unsupported destructive GC: %+v err=%v", gcStats, gcErr)
+		}
+	} else if gcErr != nil {
+		t.Fatal(gcErr)
 	}
 	fetched, err := first.overlay.current.FetchDocumentsByID(ids[:1], DocumentFetchOptions{})
 	if err != nil || len(fetched.Results) != 1 || !bytes.Contains(fetched.Results[0].Document, []byte(`"content":"pinned-current"`)) {
