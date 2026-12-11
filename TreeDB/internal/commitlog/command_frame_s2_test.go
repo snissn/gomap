@@ -11,8 +11,10 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T) {
@@ -37,7 +39,7 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		}
 	})
 
-	t.Run("large-compressible-batch-emits-v4-and-roundtrips", func(t *testing.T) {
+	t.Run("large-compressible-batch-emits-v5-and-roundtrips", func(t *testing.T) {
 		docs := make([]CollectionDocument, 256)
 		for i := range docs {
 			docs[i] = CollectionDocument{
@@ -56,25 +58,25 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		if err != nil {
 			t.Fatalf("Encode compressed: %v", err)
 		}
-		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionZstd {
-			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionZstd)
+		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionMinLZ {
+			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionMinLZ)
 		}
 		if len(comp)*2 >= len(raw) {
 			t.Fatalf("expected >=2x compression on compressible batch: raw=%d comp=%d", len(raw), len(comp))
 		}
 		if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
-			t.Fatalf("validate V4 payload: %v", err)
+			t.Fatalf("validate V5 payload: %v", err)
 		}
 		decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
 		if err != nil {
-			t.Fatalf("Decode V4 payload: %v", err)
+			t.Fatalf("Decode V5 payload: %v", err)
 		}
 		if decoded.Collection != "docs" || len(decoded.Documents) != len(docs) {
 			t.Fatalf("decoded mismatch: col=%q count=%d", decoded.Collection, len(decoded.Documents))
 		}
 		for i := range docs {
 			if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) || !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
-				t.Fatalf("doc %d mismatch after V4 decode", i)
+				t.Fatalf("doc %d mismatch after V5 decode", i)
 			}
 		}
 
@@ -95,16 +97,49 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 			t.Fatalf("decoded V3 mismatch: col=%q count=%d", decodedV3.Collection, len(decodedV3.Documents))
 		}
 
+		// Also verify legacy V4 Zstd payload remains readable and validates cleanly.
+		v4 := encodeCollectionInsertBatchZstdTo(nil, raw, len(raw))
+		if got := binary.LittleEndian.Uint16(v4[0:2]); got != collectionBatchPayloadVersionZstd {
+			t.Fatalf("legacy V4 encode version=%d want %d", got, collectionBatchPayloadVersionZstd)
+		}
+		if err := validateCollectionInsertBatchByIDPayload(v4); err != nil {
+			t.Fatalf("validate legacy V4 Zstd payload: %v", err)
+		}
+		decodedV4, err := DecodeCollectionInsertBatchByIDPayload(v4)
+		if err != nil {
+			t.Fatalf("Decode legacy V4 Zstd payload: %v", err)
+		}
+		if decodedV4.Collection != "docs" || len(decodedV4.Documents) != len(docs) {
+			t.Fatalf("decoded V4 mismatch: col=%q count=%d", decodedV4.Collection, len(decodedV4.Documents))
+		}
+		for i := range docs {
+			if !bytes.Equal(decodedV4.Documents[i].ID, docs[i].ID) || !bytes.Equal(decodedV4.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("doc %d mismatch after legacy V4 decode", i)
+			}
+		}
+
 		// Verify corrupt / length-mismatch V4 Zstd payloads are rejected.
-		badV4 := append([]byte(nil), comp...)
+		badV4 := append([]byte(nil), v4...)
 		binary.LittleEndian.PutUint32(badV4[2:6], uint32(len(raw)+1))
 		if err := validateCollectionInsertBatchByIDPayload(badV4); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("V4 length mismatch err=%v want ErrCorrupt", err)
 		}
-		corruptV4 := append([]byte(nil), comp...)
+		corruptV4 := append([]byte(nil), v4...)
 		corruptV4[len(corruptV4)-1] ^= 0xff
 		if err := validateCollectionInsertBatchByIDPayload(corruptV4); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("V4 corrupt frame err=%v want ErrCorrupt", err)
+		}
+
+		// Verify corrupt / length-mismatch V5 MinLZ payloads are rejected.
+		badV5 := append([]byte(nil), comp...)
+		binary.LittleEndian.PutUint32(badV5[2:6], uint32(len(raw)+1))
+		if err := validateCollectionInsertBatchByIDPayload(badV5); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("V5 length mismatch err=%v want ErrCorrupt", err)
+		}
+		corruptV5 := append([]byte(nil), comp...)
+		corruptV5[len(corruptV5)-1] ^= 0xff
+		if err := validateCollectionInsertBatchByIDPayload(corruptV5); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("V5 corrupt frame err=%v want ErrCorrupt", err)
 		}
 
 		// Also verify buffer-reusing To variant matches identically (both
@@ -116,6 +151,9 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		}
 		if !bytes.Equal(compTo, comp) {
 			t.Fatalf("EncodeCompressedTo output differs from EncodeCompressed")
+		}
+		if &compTo[0] != &reuseBuf[:1][0] {
+			t.Fatalf("EncodeCompressedTo scratch path did not reuse caller dst backing array")
 		}
 		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+len(raw)+64)
 		compDirect, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(directBuf, "docs", docs)
@@ -275,8 +313,8 @@ func makeTestS2CommandStreamFrame(t *testing.T, lsn uint64) []byte {
 	if err != nil {
 		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
 	}
-	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
-		t.Fatalf("expected V4 Zstd payload")
+	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionMinLZ {
+		t.Fatalf("expected V5 MinLZ payload")
 	}
 	frame, err := EncodeCommandFrameV2(CommandEnvelope{
 		LSN:             lsn,
@@ -375,8 +413,8 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
 			}
-			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionZstd {
-				t.Fatalf("expected V4 Zstd payload")
+			if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionMinLZ {
+				t.Fatalf("expected V5 MinLZ payload")
 			}
 			frame, err := EncodeCommandFrameV2(CommandEnvelope{
 				LSN:             i,
@@ -632,4 +670,287 @@ func TestCollectionInsertBatchByIDCompressedAbove64MiB(t *testing.T) {
 	if replayedBatch.Collection != "bluesky" || len(replayedBatch.Documents) != docCount {
 		t.Fatalf("replayed col=%q docs=%d want bluesky/%d", replayedBatch.Collection, len(replayedBatch.Documents), docCount)
 	}
+}
+
+func makeMinLZTestV5Payload(rawLen uint32, body []byte) []byte {
+	out := make([]byte, collectionBatchS2HeaderSize+len(body))
+	binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionMinLZ)
+	binary.LittleEndian.PutUint32(out[2:6], rawLen)
+	copy(out[collectionBatchS2HeaderSize:], body)
+	return out
+}
+
+func TestCollectionInsertBatchByIDPayloadMinLZRejectsCorruptAndMaliciousInputs(t *testing.T) {
+	docs := make([]CollectionDocument, 64)
+	for i := range docs {
+		docs[i] = CollectionDocument{
+			ID:       []byte(fmt.Sprintf("mlz-%04d", i)),
+			Document: bytes.Repeat([]byte(fmt.Sprintf(`{"k":%d,"pad":"0123456789abcdef"}`, i)), 12),
+		}
+	}
+	validRaw, err := EncodeCollectionInsertBatchByIDPayload("docs", docs)
+	if err != nil {
+		t.Fatalf("Encode raw: %v", err)
+	}
+	validMinLZ, err := minlz.Encode(nil, validRaw, collectionBatchMinLZLevel)
+	if err != nil {
+		t.Fatalf("minlz.Encode: %v", err)
+	}
+	validS2 := s2.Encode(nil, validRaw)
+	minlzBelowMin, err := minlz.Encode(nil, make([]byte, 9), minlz.LevelFastest)
+	if err != nil {
+		t.Fatalf("minlz.Encode(9): %v", err)
+	}
+
+	nestedInner := makeMinLZTestV5Payload(uint32(len(validRaw)), validMinLZ)
+	nestedInnerEnc, err := minlz.Encode(nil, nestedInner, minlz.LevelFastest)
+	if err != nil {
+		t.Fatalf("minlz.Encode nested: %v", err)
+	}
+	nestedOuter := makeMinLZTestV5Payload(uint32(len(nestedInner)), nestedInnerEnc)
+
+	v2Inner := make([]byte, 32)
+	binary.LittleEndian.PutUint16(v2Inner[0:2], 2)
+	v2InnerEnc, err := minlz.Encode(nil, v2Inner, minlz.LevelFastest)
+	if err != nil {
+		t.Fatalf("minlz.Encode v2: %v", err)
+	}
+	v2Wrapped := makeMinLZTestV5Payload(uint32(len(v2Inner)), v2InnerEnc)
+
+	v4Inner := encodeCollectionInsertBatchZstdTo(nil, validRaw, len(validRaw))
+	v4InnerEnc, err := minlz.Encode(nil, v4Inner, minlz.LevelFastest)
+	if err != nil {
+		t.Fatalf("minlz.Encode v4: %v", err)
+	}
+	v4Wrapped := makeMinLZTestV5Payload(uint32(len(v4Inner)), v4InnerEnc)
+
+	truncatedMinLZ := validMinLZ[:len(validMinLZ)/2]
+	corruptMinLZ := append([]byte(nil), validMinLZ...)
+	corruptMinLZ[len(corruptMinLZ)-1] ^= 0xff
+
+	cases := []struct {
+		name    string
+		payload []byte
+		wantErr error
+	}{
+		{
+			name:    "truncated-header",
+			payload: []byte{5, 0, 10, 0},
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "empty-body",
+			payload: makeMinLZTestV5Payload(uint32(len(validRaw)), nil),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "rawLen-below-minimum",
+			payload: makeMinLZTestV5Payload(9, minlzBelowMin),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "rawLen-exceeds-cap",
+			payload: makeMinLZTestV5Payload(uint32(collectionBatchS2MaxDecodedBytes+1), validMinLZ),
+			wantErr: ErrRecordTooLarge,
+		},
+		{
+			name:    "rawLen-exceeds-minlz-max-block",
+			payload: makeMinLZTestV5Payload(uint32(minlz.MaxBlockSize+1), validMinLZ),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "non-minlz-s2-body-rejected",
+			payload: makeMinLZTestV5Payload(uint32(len(validRaw)), validS2),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "decodedLen-mismatch",
+			payload: makeMinLZTestV5Payload(uint32(len(validRaw)+1), validMinLZ),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "truncated-minlz-block",
+			payload: makeMinLZTestV5Payload(uint32(len(validRaw)), truncatedMinLZ),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "corrupt-minlz-block",
+			payload: makeMinLZTestV5Payload(uint32(len(validRaw)), corruptMinLZ),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "nested-v5-in-v5",
+			payload: nestedOuter,
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "v2-in-v5",
+			payload: v2Wrapped,
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "v4-in-v5",
+			payload: v4Wrapped,
+			wantErr: ErrCorrupt,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodeCollectionInsertBatchByIDPayload(tc.payload); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Decode err=%v want %v", err, tc.wantErr)
+			}
+			if err := validateCollectionInsertBatchByIDPayload(tc.payload); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validate err=%v want %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Pre-allocation safety: malformed v5 headers claiming huge rawLen must fail
+	// before allocating scratch buffers.
+	if !commitlogRaceEnabled {
+		hugeClaimBadBody := makeMinLZTestV5Payload(uint32(minlz.MaxBlockSize), validMinLZ)
+		if allocs := testing.AllocsPerRun(50, func() {
+			if err := validateCollectionInsertBatchByIDPayload(hugeClaimBadBody); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("hugeClaimBadBody err=%v want ErrCorrupt", err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("pre-allocation guard allocated %v times on mismatched rawLen=8MiB", allocs)
+		}
+		aboveMaxBlock := makeMinLZTestV5Payload(uint32(minlz.MaxBlockSize+1), validMinLZ)
+		if allocs := testing.AllocsPerRun(50, func() {
+			if err := validateCollectionInsertBatchByIDPayload(aboveMaxBlock); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("aboveMaxBlock err=%v want ErrCorrupt", err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("pre-allocation guard allocated %v times on rawLen > minlz.MaxBlockSize", allocs)
+		}
+	}
+}
+
+func makeMinLZBenchBSON2500Docs(b *testing.B) []CollectionDocument {
+	b.Helper()
+	type benchOrderDoc struct {
+		ID        string   `bson:"_id"`
+		TenantID  string   `bson:"tenant_id"`
+		UserID    string   `bson:"user_id"`
+		Email     string   `bson:"email"`
+		Region    string   `bson:"region"`
+		Status    string   `bson:"status"`
+		Currency  string   `bson:"currency"`
+		Amount    int64    `bson:"amount"`
+		CreatedAt int64    `bson:"created_at"`
+		Active    bool     `bson:"active"`
+		Tags      []string `bson:"tags"`
+		Note      string   `bson:"note"`
+	}
+	regions := []string{"us-west-2", "us-east-1", "eu-central-1", "ap-northeast-1"}
+	statuses := []string{"pending", "confirmed", "shipped", "delivered"}
+	docs := make([]CollectionDocument, 2500)
+	for i := range docs {
+		id := fmt.Sprintf("ord-%012d", i)
+		rec := benchOrderDoc{
+			ID:        id,
+			TenantID:  fmt.Sprintf("tenant-%03d", i%64),
+			UserID:    fmt.Sprintf("usr-%08d", i%50000),
+			Email:     fmt.Sprintf("customer-%06d@example.com", i),
+			Region:    regions[i%len(regions)],
+			Status:    statuses[i%len(statuses)],
+			Currency:  "USD",
+			Amount:    int64(1000 + (i*37)%99000),
+			CreatedAt: 1730000000000 + int64(i)*125,
+			Active:    i%7 != 0,
+			Tags:      []string{"ecommerce", "v2", regions[i%len(regions)]},
+			Note:      fmt.Sprintf("Order batch payload #%06d for realistic BSON WAL compression benchmark", i),
+		}
+		rawDoc, err := bson.Marshal(rec)
+		if err != nil {
+			b.Fatalf("bson.Marshal: %v", err)
+		}
+		docs[i] = CollectionDocument{
+			ID:       []byte(id),
+			Document: rawDoc,
+		}
+	}
+	return docs
+}
+
+func BenchmarkEncodeCollectionInsertBatchByIDPayloadCompressedTo_BSON2500(b *testing.B) {
+	docs := makeMinLZBenchBSON2500Docs(b)
+	raw, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
+	if err != nil {
+		b.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
+	}
+	rawLen := len(raw)
+
+	b.Run("v4_zstd_speed_fastest", func(b *testing.B) {
+		dst := make([]byte, 0, collectionBatchS2HeaderSize+rawLen+64)
+		out := encodeCollectionInsertBatchZstdTo(dst[:0], raw, rawLen)
+		if binary.LittleEndian.Uint16(out[0:2]) != collectionBatchPayloadVersionZstd {
+			b.Fatalf("want v4, got %d", binary.LittleEndian.Uint16(out[0:2]))
+		}
+		compLen := len(out)
+		b.SetBytes(int64(rawLen))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out = encodeCollectionInsertBatchZstdTo(dst[:0], raw, rawLen)
+		}
+		b.ReportMetric(float64(compLen)/float64(rawLen), "ratio")
+		b.ReportMetric(float64(compLen), "comp-bytes")
+	})
+
+	b.Run("v5_minlz_level_fastest_simd", func(b *testing.B) {
+		dst := make([]byte, 0, collectionBatchS2HeaderSize+minlz.MaxEncodedLen(rawLen)+64)
+		out := encodeCollectionInsertBatchMinLZTo(dst[:0], raw, rawLen, minlz.LevelFastestSIMD)
+		if binary.LittleEndian.Uint16(out[0:2]) != collectionBatchPayloadVersionMinLZ {
+			b.Fatalf("want v5, got %d", binary.LittleEndian.Uint16(out[0:2]))
+		}
+		compLen := len(out)
+		b.SetBytes(int64(rawLen))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out = encodeCollectionInsertBatchMinLZTo(dst[:0], raw, rawLen, minlz.LevelFastestSIMD)
+		}
+		b.ReportMetric(float64(compLen)/float64(rawLen), "ratio")
+		b.ReportMetric(float64(compLen), "comp-bytes")
+	})
+
+	b.Run("v5_minlz_level_fastest", func(b *testing.B) {
+		dst := make([]byte, 0, collectionBatchS2HeaderSize+minlz.MaxEncodedLen(rawLen)+64)
+		out := encodeCollectionInsertBatchMinLZTo(dst[:0], raw, rawLen, minlz.LevelFastest)
+		if binary.LittleEndian.Uint16(out[0:2]) != collectionBatchPayloadVersionMinLZ {
+			b.Fatalf("want v5, got %d", binary.LittleEndian.Uint16(out[0:2]))
+		}
+		compLen := len(out)
+		b.SetBytes(int64(rawLen))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out = encodeCollectionInsertBatchMinLZTo(dst[:0], raw, rawLen, minlz.LevelFastest)
+		}
+		b.ReportMetric(float64(compLen)/float64(rawLen), "ratio")
+		b.ReportMetric(float64(compLen), "comp-bytes")
+	})
+
+	b.Run("public_EncodeCollectionInsertBatchByIDPayloadCompressedTo", func(b *testing.B) {
+		dst := make([]byte, 0, collectionBatchS2HeaderSize+minlz.MaxEncodedLen(rawLen)+64)
+		out, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst[:0], "orders", docs)
+		if err != nil {
+			b.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+		}
+		compLen := len(out)
+		b.SetBytes(int64(rawLen))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			out, err = EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst[:0], "orders", docs)
+			if err != nil {
+				b.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+			}
+		}
+		b.ReportMetric(float64(compLen)/float64(rawLen), "ratio")
+		b.ReportMetric(float64(compLen), "comp-bytes")
+	})
 }
