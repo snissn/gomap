@@ -1223,3 +1223,311 @@ func BenchmarkColumnSplitAutoCodec(b *testing.B) {
 		})
 	}
 }
+
+func pqopt3FlattenStringMapsWithDuplicates(rows []map[string]string) (keys, vals []string, rowEnds []uint32) {
+	rowEnds = make([]uint32, 0, len(rows))
+	for i, m := range rows {
+		rowKeys := make([]string, 0, len(m))
+		for k := range m {
+			rowKeys = append(rowKeys, k)
+		}
+		slices.Sort(rowKeys)
+		// Reverse order so the sort path is actively exercised on every multi-key row.
+		slices.Reverse(rowKeys)
+		for j, k := range rowKeys {
+			if (i+j)%3 == 0 {
+				// Inject stale earlier values for duplicate keys to verify last-write-wins.
+				keys = append(keys, k)
+				vals = append(vals, "stale-early-1")
+				keys = append(keys, k)
+				vals = append(vals, "stale-early-2")
+			}
+			keys = append(keys, k)
+			vals = append(vals, m[k])
+		}
+		rowEnds = append(rowEnds, uint32(len(keys)))
+	}
+	return keys, vals, rowEnds
+}
+
+func TestColumnSplit_AppendStringMapPairsWireParity(t *testing.T) {
+	const numRows = 40
+	rows := make([]map[string]string, numRows)
+	for i := 0; i < numRows; i++ {
+		switch {
+		case i%7 == 0:
+			rows[i] = nil
+		case i%7 == 1:
+			rows[i] = map[string]string{}
+		case i%7 == 2:
+			rows[i] = map[string]string{"only": fmt.Sprintf("single-%d", i)}
+		case i%7 == 3:
+			// >16 entries to exercise slices.SortFunc branch + duplicate-key dedup.
+			m := make(map[string]string, 24)
+			for k := 0; k < 24; k++ {
+				m[fmt.Sprintf("k%02d", k)] = fmt.Sprintf("v-%d-%02d", i, k)
+			}
+			rows[i] = m
+		default:
+			rows[i] = map[string]string{
+				"zeta":   fmt.Sprintf("z-%d", i),
+				"alpha":  "a-val",
+				"middle": fmt.Sprintf("m-%d", i%5),
+				"env":    "prod",
+			}
+		}
+	}
+
+	schema := []ColumnSplitColumnSpec{
+		{Name: "id", Type: ColumnSplitInt64},
+		{Name: "attrs", Type: ColumnSplitStringMap},
+	}
+	ids := make([]int64, numRows)
+	for i := range ids {
+		ids[i] = int64(i)
+	}
+
+	wMap, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema:    schema,
+		BlockRows: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter(map): %v", err)
+	}
+	if err := wMap.AppendInt64(0, ids); err != nil {
+		t.Fatalf("AppendInt64(map): %v", err)
+	}
+	if err := wMap.AppendStringMap(1, rows); err != nil {
+		t.Fatalf("AppendStringMap: %v", err)
+	}
+	var mapBuf bytes.Buffer
+	if _, err := wMap.Finish(&mapBuf); err != nil {
+		t.Fatalf("Finish(map): %v", err)
+	}
+
+	// Build with AppendStringMapPairs across multiple batches (including a no-op empty batch)
+	// and injected duplicate keys that must resolve with last-write-wins semantics.
+	wPairs, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema:    schema,
+		BlockRows: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter(pairs): %v", err)
+	}
+	if err := wPairs.AppendInt64(0, ids); err != nil {
+		t.Fatalf("AppendInt64(pairs): %v", err)
+	}
+	if err := wPairs.AppendStringMapPairs(1, nil, nil, nil); err != nil {
+		t.Fatalf("AppendStringMapPairs(empty no-op): %v", err)
+	}
+	splits := [][2]int{{0, 11}, {11, 11}, {11, 27}, {27, numRows}}
+	for _, sp := range splits {
+		k, v, ends := pqopt3FlattenStringMapsWithDuplicates(rows[sp[0]:sp[1]])
+		if err := wPairs.AppendStringMapPairs(1, k, v, ends); err != nil {
+			t.Fatalf("AppendStringMapPairs(%d:%d): %v", sp[0], sp[1], err)
+		}
+	}
+
+	var pairsBuf1, pairsBuf2 bytes.Buffer
+	if _, err := wPairs.Finish(&pairsBuf1); err != nil {
+		t.Fatalf("Finish(pairs #1): %v", err)
+	}
+	if _, err := wPairs.Finish(&pairsBuf2); err != nil {
+		t.Fatalf("Finish(pairs #2): %v", err)
+	}
+
+	if !bytes.Equal(mapBuf.Bytes(), pairsBuf1.Bytes()) {
+		t.Fatalf("T3CS wire bytes differ between AppendStringMap (%d B) and AppendStringMapPairs (%d B)", mapBuf.Len(), pairsBuf1.Len())
+	}
+	if !bytes.Equal(pairsBuf1.Bytes(), pairsBuf2.Bytes()) {
+		t.Fatalf("repeated Finish produced different T3CS wire bytes")
+	}
+
+	// Verify decoded values match every row exactly.
+	r, err := OpenColumnSplitReader(bytes.NewReader(pairsBuf1.Bytes()), int64(pairsBuf1.Len()))
+	if err != nil {
+		t.Fatalf("OpenColumnSplitReader: %v", err)
+	}
+	sess := r.NewSession()
+	for i := 0; i < numRows; i++ {
+		got, err := sess.StringMap("attrs", uint32(i))
+		if err != nil {
+			t.Fatalf("row %d StringMap: %v", i, err)
+		}
+		if len(got) != len(rows[i]) {
+			t.Fatalf("row %d len=%d want %d", i, len(got), len(rows[i]))
+		}
+		for k, wantV := range rows[i] {
+			if got[k] != wantV {
+				t.Fatalf("row %d key %q=%q want %q", i, k, got[k], wantV)
+			}
+		}
+	}
+}
+
+func TestColumnSplit_AppendStringMapPairsValidationAtomic(t *testing.T) {
+	var nilWriter *ColumnSplitWriter
+	if err := nilWriter.AppendStringMapPairs(0, nil, nil, nil); err == nil {
+		t.Fatal("expected error on nil writer")
+	}
+
+	w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+		Schema: []ColumnSplitColumnSpec{
+			{Name: "id", Type: ColumnSplitInt64},
+			{Name: "attrs", Type: ColumnSplitStringMap},
+		},
+		BlockRows: 8,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnSplitWriter: %v", err)
+	}
+
+	// Seed one valid row before testing invalid batches.
+	if err := w.AppendInt64(0, []int64{10}); err != nil {
+		t.Fatalf("AppendInt64: %v", err)
+	}
+	if err := w.AppendStringMapPairs(1, []string{"k1"}, []string{"v1"}, []uint32{1}); err != nil {
+		t.Fatalf("AppendStringMapPairs(seed): %v", err)
+	}
+
+	invalidCases := []struct {
+		name    string
+		colIdx  int
+		keys    []string
+		vals    []string
+		rowEnds []uint32
+	}{
+		{name: "neg_col", colIdx: -1, keys: nil, vals: nil, rowEnds: nil},
+		{name: "oob_col", colIdx: 2, keys: nil, vals: nil, rowEnds: nil},
+		{name: "wrong_type", colIdx: 0, keys: nil, vals: nil, rowEnds: nil},
+		{name: "len_mismatch", colIdx: 1, keys: []string{"a", "b"}, vals: []string{"1"}, rowEnds: []uint32{2}},
+		{name: "empty_rowEnds_with_pairs", colIdx: 1, keys: []string{"a"}, vals: []string{"1"}, rowEnds: nil},
+		{name: "non_monotonic_rowEnds", colIdx: 1, keys: []string{"a", "b"}, vals: []string{"1", "2"}, rowEnds: []uint32{2, 1, 2}},
+		{name: "final_end_too_small", colIdx: 1, keys: []string{"a", "b"}, vals: []string{"1", "2"}, rowEnds: []uint32{1}},
+		{name: "final_end_too_large", colIdx: 1, keys: []string{"a", "b"}, vals: []string{"1", "2"}, rowEnds: []uint32{3}},
+	}
+	for _, tc := range invalidCases {
+		if err := w.AppendStringMapPairs(tc.colIdx, tc.keys, tc.vals, tc.rowEnds); err == nil {
+			t.Fatalf("case %s: expected error, got nil", tc.name)
+		}
+	}
+
+	// Append a second valid row after all failed calls and verify writer state was never mutated.
+	if err := w.AppendInt64(0, []int64{20}); err != nil {
+		t.Fatalf("AppendInt64(#2): %v", err)
+	}
+	if err := w.AppendStringMapPairs(1, []string{"k2"}, []string{"v2"}, []uint32{1}); err != nil {
+		t.Fatalf("AppendStringMapPairs(#2): %v", err)
+	}
+
+	var buf bytes.Buffer
+	st, err := w.Finish(&buf)
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if st.RowCount != 2 {
+		t.Fatalf("RowCount=%d want 2", st.RowCount)
+	}
+	r, err := OpenColumnSplitReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenColumnSplitReader: %v", err)
+	}
+	sess := r.NewSession()
+	m0, err := sess.StringMap("attrs", 0)
+	if err != nil || len(m0) != 1 || m0["k1"] != "v1" {
+		t.Fatalf("row 0=%v err=%v", m0, err)
+	}
+	m1, err := sess.StringMap("attrs", 1)
+	if err != nil || len(m1) != 1 || m1["k2"] != "v2" {
+		t.Fatalf("row 1=%v err=%v", m1, err)
+	}
+}
+
+func BenchmarkColumnSplit_StringMapPairs(b *testing.B) {
+	const numRows = 20000
+	const keysPerRow = 5
+
+	keyNames := [keysPerRow]string{"env", "cluster", "pod", "region", "version"}
+	valPool := make([]string, 64)
+	for i := range valPool {
+		valPool[i] = fmt.Sprintf("val-%02d", i)
+	}
+
+	flatKeys := make([]string, 0, numRows*keysPerRow)
+	flatVals := make([]string, 0, numRows*keysPerRow)
+	flatEnds := make([]uint32, 0, numRows)
+	for i := 0; i < numRows; i++ {
+		for k := 0; k < keysPerRow; k++ {
+			flatKeys = append(flatKeys, keyNames[k])
+			flatVals = append(flatVals, valPool[(i+k*7)%len(valPool)])
+		}
+		flatEnds = append(flatEnds, uint32(len(flatKeys)))
+	}
+
+	schema := []ColumnSplitColumnSpec{
+		{Name: "LogAttributes", Type: ColumnSplitStringMap},
+	}
+
+	b.Run("AppendStringMap", func(b *testing.B) {
+		var buf bytes.Buffer
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			maps := make([]map[string]string, numRows)
+			for r := 0; r < numRows; r++ {
+				m := make(map[string]string, keysPerRow)
+				base := r * keysPerRow
+				for k := 0; k < keysPerRow; k++ {
+					m[flatKeys[base+k]] = flatVals[base+k]
+				}
+				maps[r] = m
+			}
+			w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+				Schema:       schema,
+				BlockRows:    4096,
+				CodecProfile: AutoCodecSpeed,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := w.AppendStringMap(0, maps); err != nil {
+				b.Fatal(err)
+			}
+			buf.Reset()
+			if _, err := w.Finish(&buf); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+			b.ReportMetric(float64(numRows*b.N)/elapsed, "rows/s")
+		}
+	})
+
+	b.Run("AppendStringMapPairs", func(b *testing.B) {
+		var buf bytes.Buffer
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w, err := NewColumnSplitWriter(ColumnSplitWriterOptions{
+				Schema:       schema,
+				BlockRows:    4096,
+				CodecProfile: AutoCodecSpeed,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := w.AppendStringMapPairs(0, flatKeys, flatVals, flatEnds); err != nil {
+				b.Fatal(err)
+			}
+			buf.Reset()
+			if _, err := w.Finish(&buf); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+			b.ReportMetric(float64(numRows*b.N)/elapsed, "rows/s")
+		}
+	})
+}

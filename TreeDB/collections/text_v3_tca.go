@@ -2,15 +2,20 @@ package collections
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/minio/minlz"
 	"github.com/snissn/compress/zstd"
@@ -53,7 +58,22 @@ const (
 	textV3PosChunkGapBytes          uint64 = 64 << 10
 	textV3MaxParallelReads                 = 16
 	textV3ZSTDMaxDecodeBytes               = 256 << 20
+	textV3TermArenaChunkSize               = 64 << 10
 )
+
+var textV3SplitByNonAlphaASCII = func() [128]byte {
+	var lut [128]byte
+	for b := byte('0'); b <= '9'; b++ {
+		lut[b] = b
+	}
+	for b := byte('a'); b <= 'z'; b++ {
+		lut[b] = b
+	}
+	for b := byte('A'); b <= 'Z'; b++ {
+		lut[b] = b + ('a' - 'A')
+	}
+	return lut
+}()
 
 var (
 	textV3Magic = [4]byte{'T', '3', 'I', 'X'}
@@ -325,36 +345,48 @@ type TextV3WriterOptions struct {
 	BuildLexiconBlockFilter bool
 }
 
+type textV3DocPosNode struct {
+	pos  uint32
+	next int32
+}
+
 type textV3TermBuilder struct {
+	term      string
 	docIDs    []uint32
 	posCounts []uint32
 	positions []uint32
+
+	// Transient per-document staging state, valid only while docStamp == w.curDocStamp.
+	docStamp    uint64
+	docFirstPos uint32
+	docPosHead  int32
+	docPosTail  int32
+	docPosCount uint32
 }
 
 // TextV3Writer builds an immutable columnar inverted-index (.tca) asset.
 type TextV3Writer struct {
-	opts     TextV3WriterOptions
-	terms    map[string]*textV3TermBuilder
-	docCount uint32
+	opts         TextV3WriterOptions
+	termMap      map[string]uint32
+	termBuilders []textV3TermBuilder
+	docCount     uint32
 
-	// Reusable per-document scratch to avoid per-doc map allocations.
-	docPosScratch  map[string][]uint32
-	docSeenScratch map[string]struct{}
-	docOrder       []string
+	// Chunked (never-reallocating) byte arena backing interned term strings.
+	termArena [][]byte
+
+	// Reusable per-document scratch buffers to eliminate per-doc/per-token allocations.
+	tokBuf      []byte
+	curDocStamp uint64
+	docTermIDs  []uint32
+	docPosNodes []textV3DocPosNode
 }
 
 // NewTextV3Writer creates a new builder for a text-v3 columnar inverted-index asset.
 func NewTextV3Writer(opts TextV3WriterOptions) *TextV3Writer {
-	w := &TextV3Writer{
-		opts:  opts,
-		terms: make(map[string]*textV3TermBuilder),
+	return &TextV3Writer{
+		opts:    opts,
+		termMap: make(map[string]uint32),
 	}
-	if opts.StorePositions {
-		w.docPosScratch = make(map[string][]uint32)
-	} else {
-		w.docSeenScratch = make(map[string]struct{})
-	}
-	return w
 }
 
 // AddDocument analyzes text with the writer's configured analyzer and indexes
@@ -367,8 +399,34 @@ func (w *TextV3Writer) AddDocument(docID uint32, text string) error {
 	if err := w.validateDocID(docID); err != nil {
 		return err
 	}
-	w.resetDocScratch()
 
+	if w.opts.Analyzer == TextAnalyzerSplitByNonAlpha {
+		maxTokenBytes := DefaultSimpleTextMaxTokenBytes
+		useFast := true
+		if w.opts.AnalyzerOptions != nil {
+			var stemmer string
+			var stopWords map[string]struct{}
+			var err error
+			maxTokenBytes, stemmer, stopWords, err = resolveTextAnalyzerOptionsCached(TextAnalyzerSplitByNonAlpha, w.opts.AnalyzerOptions)
+			if err != nil {
+				return err
+			}
+			useFast = stemmer == "" && len(stopWords) == 0
+		}
+		if useFast {
+			prevTerms := len(w.termBuilders)
+			stamp := w.beginDocStaging()
+			if err := w.addDocumentSplitByNonAlpha(text, maxTokenBytes, stamp); err != nil {
+				w.rollbackDocStaging(prevTerms)
+				return err
+			}
+			w.commitDocScratch(docID)
+			return nil
+		}
+	}
+
+	prevTerms := len(w.termBuilders)
+	stamp := w.beginDocStaging()
 	var sinkErr error
 	err := AnalyzeTextToSinkWithOptions(w.opts.Analyzer, w.opts.AnalyzerOptions, text, TextTokenSinkFunc(func(tok TextToken) error {
 		if tok.Term == "" {
@@ -379,23 +437,19 @@ func (w *TextV3Writer) AddDocument(docID uint32, text string) error {
 				sinkErr = fmt.Errorf("collections: invalid token position %d", tok.Position)
 				return sinkErr
 			}
-			posList, exists := w.docPosScratch[tok.Term]
-			if !exists {
-				w.docOrder = append(w.docOrder, tok.Term)
-			}
-			w.docPosScratch[tok.Term] = append(posList, uint32(tok.Position))
-		} else {
-			if _, exists := w.docSeenScratch[tok.Term]; !exists {
-				w.docSeenScratch[tok.Term] = struct{}{}
-				w.docOrder = append(w.docOrder, tok.Term)
-			}
+		}
+		if err := w.stageTermString(tok.Term, uint32(tok.Position), stamp); err != nil {
+			sinkErr = err
+			return err
 		}
 		return nil
 	}))
 	if err != nil {
+		w.rollbackDocStaging(prevTerms)
 		return err
 	}
 	if sinkErr != nil {
+		w.rollbackDocStaging(prevTerms)
 		return sinkErr
 	}
 
@@ -413,26 +467,26 @@ func (w *TextV3Writer) AddTokens(docID uint32, tokens []TextToken) error {
 	if err := w.validateDocID(docID); err != nil {
 		return err
 	}
-	w.resetDocScratch()
+	if w.opts.StorePositions {
+		for _, tok := range tokens {
+			if tok.Term == "" {
+				continue
+			}
+			if tok.Position < 0 || uint64(tok.Position) > uint64(^uint32(0)) {
+				return fmt.Errorf("collections: invalid token position %d", tok.Position)
+			}
+		}
+	}
 
+	prevTerms := len(w.termBuilders)
+	stamp := w.beginDocStaging()
 	for _, tok := range tokens {
 		if tok.Term == "" {
 			continue
 		}
-		if w.opts.StorePositions {
-			if tok.Position < 0 || uint64(tok.Position) > uint64(^uint32(0)) {
-				return fmt.Errorf("collections: invalid token position %d", tok.Position)
-			}
-			posList, exists := w.docPosScratch[tok.Term]
-			if !exists {
-				w.docOrder = append(w.docOrder, tok.Term)
-			}
-			w.docPosScratch[tok.Term] = append(posList, uint32(tok.Position))
-		} else {
-			if _, exists := w.docSeenScratch[tok.Term]; !exists {
-				w.docSeenScratch[tok.Term] = struct{}{}
-				w.docOrder = append(w.docOrder, tok.Term)
-			}
+		if err := w.stageTermString(tok.Term, uint32(tok.Position), stamp); err != nil {
+			w.rollbackDocStaging(prevTerms)
+			return err
 		}
 	}
 
@@ -450,33 +504,247 @@ func (w *TextV3Writer) validateDocID(docID uint32) error {
 	return nil
 }
 
-func (w *TextV3Writer) resetDocScratch() {
-	if w.opts.StorePositions {
-		clear(w.docPosScratch)
-	} else {
-		clear(w.docSeenScratch)
+func (w *TextV3Writer) beginDocStaging() uint64 {
+	w.curDocStamp++
+	w.docTermIDs = w.docTermIDs[:0]
+	w.docPosNodes = w.docPosNodes[:0]
+	return w.curDocStamp
+}
+
+func (w *TextV3Writer) rollbackDocStaging(prevTerms int) {
+	for i := prevTerms; i < len(w.termBuilders); i++ {
+		delete(w.termMap, w.termBuilders[i].term)
 	}
-	w.docOrder = w.docOrder[:0]
+	clear(w.termBuilders[prevTerms:])
+	w.termBuilders = w.termBuilders[:prevTerms]
+	w.docTermIDs = w.docTermIDs[:0]
+	w.docPosNodes = w.docPosNodes[:0]
+}
+
+func (w *TextV3Writer) internTermBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	n := len(b)
+	if len(w.termArena) == 0 || cap(w.termArena[len(w.termArena)-1])-len(w.termArena[len(w.termArena)-1]) < n {
+		chunkSize := textV3TermArenaChunkSize
+		if n > chunkSize {
+			chunkSize = n
+		}
+		w.termArena = append(w.termArena, make([]byte, 0, chunkSize))
+	}
+	last := len(w.termArena) - 1
+	chunk := w.termArena[last]
+	off := len(chunk)
+	chunk = append(chunk, b...)
+	w.termArena[last] = chunk
+	return unsafe.String(&chunk[off], n)
+}
+
+func (w *TextV3Writer) internTermString(s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	n := len(s)
+	if len(w.termArena) == 0 || cap(w.termArena[len(w.termArena)-1])-len(w.termArena[len(w.termArena)-1]) < n {
+		chunkSize := textV3TermArenaChunkSize
+		if n > chunkSize {
+			chunkSize = n
+		}
+		w.termArena = append(w.termArena, make([]byte, 0, chunkSize))
+	}
+	last := len(w.termArena) - 1
+	chunk := w.termArena[last]
+	off := len(chunk)
+	chunk = append(chunk, s...)
+	w.termArena[last] = chunk
+	return unsafe.String(&chunk[off], n)
+}
+
+func (w *TextV3Writer) stageTermID(id uint32, pos uint32, stamp uint64) error {
+	tb := &w.termBuilders[id]
+	if tb.docStamp != stamp {
+		tb.docStamp = stamp
+		w.docTermIDs = append(w.docTermIDs, id)
+		if w.opts.StorePositions {
+			tb.docFirstPos = pos
+			tb.docPosHead = -1
+			tb.docPosTail = -1
+			tb.docPosCount = 1
+		}
+		return nil
+	}
+	if !w.opts.StorePositions {
+		return nil
+	}
+	if len(w.docPosNodes) >= math.MaxInt32 {
+		return errors.New("collections: text-v3 per-document positions overflow")
+	}
+	nodeIdx := int32(len(w.docPosNodes))
+	w.docPosNodes = append(w.docPosNodes, textV3DocPosNode{pos: pos, next: -1})
+	if tb.docPosHead < 0 {
+		tb.docPosHead = nodeIdx
+	} else {
+		w.docPosNodes[tb.docPosTail].next = nodeIdx
+	}
+	tb.docPosTail = nodeIdx
+	tb.docPosCount++
+	return nil
+}
+
+func (w *TextV3Writer) stageTermBytes(tok []byte, pos uint32, stamp uint64) error {
+	id, ok := w.termMap[string(tok)]
+	if !ok {
+		if uint64(len(w.termBuilders)) >= uint64(^uint32(0)) {
+			return errors.New("collections: text-v3 term count overflow")
+		}
+		interned := w.internTermBytes(tok)
+		id = uint32(len(w.termBuilders))
+		w.termBuilders = append(w.termBuilders, textV3TermBuilder{term: interned})
+		w.termMap[interned] = id
+	}
+	return w.stageTermID(id, pos, stamp)
+}
+
+func (w *TextV3Writer) stageTermString(term string, pos uint32, stamp uint64) error {
+	id, ok := w.termMap[term]
+	if !ok {
+		if uint64(len(w.termBuilders)) >= uint64(^uint32(0)) {
+			return errors.New("collections: text-v3 term count overflow")
+		}
+		interned := w.internTermString(term)
+		id = uint32(len(w.termBuilders))
+		w.termBuilders = append(w.termBuilders, textV3TermBuilder{term: interned})
+		w.termMap[interned] = id
+	}
+	return w.stageTermID(id, pos, stamp)
+}
+
+func (w *TextV3Writer) flushSplitToken(tok []byte, oversized bool, position int, storePos bool, stamp uint64) (int, error) {
+	if oversized {
+		return position + 1, nil
+	}
+	if len(tok) == 0 {
+		return position, nil
+	}
+	if storePos && uint64(position) > uint64(^uint32(0)) {
+		return position, fmt.Errorf("collections: invalid token position %d", position)
+	}
+	if err := w.stageTermBytes(tok, uint32(position), stamp); err != nil {
+		return position, err
+	}
+	return position + 1, nil
+}
+
+func (w *TextV3Writer) addDocumentSplitByNonAlpha(text string, maxTokenBytes int, stamp uint64) error {
+	if maxTokenBytes <= 0 {
+		maxTokenBytes = DefaultSimpleTextMaxTokenBytes
+	}
+	storePos := w.opts.StorePositions
+	tokBuf := w.tokBuf[:0]
+	inToken := false
+	oversized := false
+	position := 0
+
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if lb := textV3SplitByNonAlphaASCII[b]; lb != 0 {
+				inToken = true
+				if !oversized {
+					if len(tokBuf)+1 > maxTokenBytes {
+						oversized = true
+						tokBuf = tokBuf[:0]
+					} else {
+						tokBuf = append(tokBuf, lb)
+					}
+				}
+				i++
+				continue
+			}
+			if inToken {
+				var err error
+				position, err = w.flushSplitToken(tokBuf, oversized, position, storePos, stamp)
+				if err != nil {
+					w.tokBuf = tokBuf[:0]
+					return err
+				}
+				oversized = false
+				tokBuf = tokBuf[:0]
+				inToken = false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if splitByNonAlphaTokenRune(r) {
+			inToken = true
+			if !oversized {
+				lr := unicode.ToLower(r)
+				width := utf8.RuneLen(lr)
+				if len(tokBuf)+width > maxTokenBytes {
+					oversized = true
+					tokBuf = tokBuf[:0]
+				} else {
+					tokBuf = utf8.AppendRune(tokBuf, lr)
+				}
+			}
+			i += size
+			continue
+		}
+		if inToken {
+			var err error
+			position, err = w.flushSplitToken(tokBuf, oversized, position, storePos, stamp)
+			if err != nil {
+				w.tokBuf = tokBuf[:0]
+				return err
+			}
+			oversized = false
+			tokBuf = tokBuf[:0]
+			inToken = false
+		}
+		i += size
+	}
+	if inToken {
+		var err error
+		if _, err = w.flushSplitToken(tokBuf, oversized, position, storePos, stamp); err != nil {
+			w.tokBuf = tokBuf[:0]
+			return err
+		}
+	}
+	w.tokBuf = tokBuf[:0]
+	return nil
 }
 
 func (w *TextV3Writer) commitDocScratch(docID uint32) {
 	w.docCount++
-
-	for _, term := range w.docOrder {
-		tb, ok := w.terms[term]
-		if !ok {
-			key := strings.Clone(term)
-			tb = &textV3TermBuilder{}
-			w.terms[key] = tb
-		}
+	storePos := w.opts.StorePositions
+	for _, id := range w.docTermIDs {
+		tb := &w.termBuilders[id]
 		tb.docIDs = append(tb.docIDs, docID)
-		if w.opts.StorePositions {
-			positions := w.docPosScratch[term]
-			if len(positions) > 1 && !slices.IsSorted(positions) {
-				slices.Sort(positions)
+		if !storePos {
+			continue
+		}
+		cnt := tb.docPosCount
+		tb.posCounts = append(tb.posCounts, cnt)
+		if cnt == 1 {
+			tb.positions = append(tb.positions, tb.docFirstPos)
+			continue
+		}
+		startIdx := len(tb.positions)
+		tb.positions = append(tb.positions, tb.docFirstPos)
+		prev := tb.docFirstPos
+		sorted := true
+		for idx := tb.docPosHead; idx >= 0; idx = w.docPosNodes[idx].next {
+			p := w.docPosNodes[idx].pos
+			if p < prev {
+				sorted = false
 			}
-			tb.posCounts = append(tb.posCounts, uint32(len(positions)))
-			tb.positions = append(tb.positions, positions...)
+			prev = p
+			tb.positions = append(tb.positions, p)
+		}
+		if !sorted {
+			slices.Sort(tb.positions[startIdx:])
 		}
 	}
 }
@@ -543,8 +811,8 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 
 	hasHotTerms := false
 	if w.opts.FooterMinDocFreq > 0 {
-		for _, tb := range w.terms {
-			if uint32(len(tb.docIDs)) >= w.opts.FooterMinDocFreq {
+		for i := range w.termBuilders {
+			if uint32(len(w.termBuilders[i].docIDs)) >= w.opts.FooterMinDocFreq {
 				hasHotTerms = true
 				break
 			}
@@ -584,7 +852,7 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	if hasHotTerms {
 		flags |= textV3FlagFooterHotTerms
 	}
-	hasLexFilter := w.opts.BuildLexiconBlockFilter && len(w.terms) > 0
+	hasLexFilter := w.opts.BuildLexiconBlockFilter && len(w.termBuilders) > 0
 	if hasLexFilter {
 		flags |= textV3FlagLexBlockFilter
 	}
@@ -598,13 +866,15 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 	}
 
 	// Sort terms in lexicographical byte order.
-	sortedTerms := make([]string, 0, len(w.terms))
-	for term := range w.terms {
-		sortedTerms = append(sortedTerms, term)
+	sortedIDs := make([]uint32, len(w.termBuilders))
+	for i := range sortedIDs {
+		sortedIDs[i] = uint32(i)
 	}
-	sort.Strings(sortedTerms)
+	slices.SortFunc(sortedIDs, func(a, b uint32) int {
+		return cmp.Compare(w.termBuilders[a].term, w.termBuilders[b].term)
+	})
 
-	termInfos := make([]TextV3TermInfo, len(sortedTerms))
+	termInfos := make([]TextV3TermInfo, len(sortedIDs))
 
 	// 2. Contiguous Postings Section
 	postingsSectionOff := written
@@ -615,8 +885,9 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 		docCount uint8
 		byteLen  uint32
 	}
-	for i, term := range sortedTerms {
-		tb := w.terms[term]
+	for i, id := range sortedIDs {
+		tb := &w.termBuilders[id]
+		term := tb.term
 		docIDs := tb.docIDs
 		numBlocks := (len(docIDs) + textV3BlockSize - 1) / textV3BlockSize
 		blockMetas = blockMetas[:0]
@@ -740,8 +1011,9 @@ func (w *TextV3Writer) WriteTo(out io.Writer) (int64, error) {
 			return termBuf, posCursor, nil
 		}
 
-		for i, term := range sortedTerms {
-			tb := w.terms[term]
+		for i, id := range sortedIDs {
+			tb := &w.termBuilders[id]
+			term := tb.term
 			docCount := len(tb.docIDs)
 			var payload []byte
 
