@@ -104,3 +104,87 @@ func TestOverlayOpenContextPreservesSuccessfulObserve(t *testing.T) {
 	}
 	assertStableContents(t, model, "value", "volatile")
 }
+
+func TestOverlayIgnoresVanishedManifestStageTempAndPreservesRenameSync(t *testing.T) {
+	root := t.TempDir()
+	leafDir := filepath.Join(root, "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(leafDir, "a-first")
+	if err := os.WriteFile(first, []byte("stable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	model, err := Capture(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stage := filepath.Join(leafDir, "manifest.stage.tmp.0000000000000002")
+	durable := filepath.Join(leafDir, "manifest.durable.0000000000000002.json")
+	if err := os.WriteFile(stage, []byte(`{"revision":2}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Observe(root, durabilitycut.Event{
+		Namespace: durabilitycut.NamespaceCreate,
+		Resource:  durabilitycut.ResourceOuterLeaf,
+		Root:      leafDir,
+		NewPath:   stage,
+	}); err != nil {
+		t.Fatalf("observe stage create: %v", err)
+	}
+	if err := model.Observe(root, durabilitycut.Event{
+		Point:    durabilitycut.AfterDependencyFileSync,
+		Resource: durabilitycut.ResourceOuterLeaf,
+		Root:     leafDir,
+		Path:     stage,
+	}); err != nil {
+		t.Fatalf("observe stage sync: %v", err)
+	}
+
+	identityFromFile := model.identityFromFile
+	didPublish := false
+	// WalkDir enumerates leaf_vlog before visiting a-first, so publishing and
+	// unlinking manifest.stage.tmp.* here reproduces the exact concurrent
+	// producer race between WalkDir enumeration and captureRegularPathSnapshot.
+	model.identityFromFile = func(file *os.File) (rootpublication.StableIdentity, error) {
+		identity, err := identityFromFile(file)
+		if err == nil && file.Name() == first && !didPublish {
+			if err := os.Rename(stage, durable); err != nil {
+				return identity, err
+			}
+			didPublish = true
+		}
+		return identity, err
+	}
+	if err := model.Overlay(root); err != nil {
+		t.Fatalf("overlay failed on vanished manifest stage temp: %v", err)
+	}
+	if !didPublish {
+		t.Fatal("expected staged manifest to be renamed during overlay walk")
+	}
+
+	// The producer's subsequent NamespaceRename and directory sync callbacks
+	// must recover the detached staging inode and promote its synced bytes.
+	if err := model.Observe(root, durabilitycut.Event{
+		Namespace: durabilitycut.NamespaceRename,
+		Resource:  durabilitycut.ResourceOuterLeaf,
+		Root:      leafDir,
+		OldPath:   stage,
+		NewPath:   durable,
+	}); err != nil {
+		t.Fatalf("observe stage rename: %v", err)
+	}
+	if err := model.Observe(root, durabilitycut.Event{
+		Point:    durabilitycut.AfterNewFileDirectorySync,
+		Resource: durabilitycut.ResourceOuterLeaf,
+		Root:     leafDir,
+		Path:     leafDir,
+	}); err != nil {
+		t.Fatalf("observe leaf_vlog dir sync: %v", err)
+	}
+	assertStableContents(t, model, "leaf_vlog/manifest.durable.0000000000000002.json", `{"revision":2}`)
+	if stable, err := model.PathStable(root, stage); err != nil || stable {
+		t.Fatalf("staged temp path should not be stable: stable=%t err=%v", stable, err)
+	}
+}
