@@ -494,6 +494,7 @@ func parallel7067SetupCollection(t *testing.T, colName string, numIndexes, coldD
 	opts.MemtableMode = "cow_btree"
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
 	if customizeOpts != nil {
 		customizeOpts(&opts)
 	}
@@ -572,10 +573,20 @@ func parallel7067SetupCollection(t *testing.T, colName string, numIndexes, coldD
 			_ = owner.Close()
 			t.Fatalf("cold Checkpoint: %v", err)
 		}
+		if err := backend.JoinNativeSemanticCleanupForTest(); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("join cold semantic cleanup: %v", err)
+		}
 		runtime.GC()
 	}
 	if warmDocs > 0 {
 		insertBatch("warm", warmDocs)
+		if err := backend.JoinNativeSemanticCleanupForTest(); err != nil {
+			_ = mgr.Close()
+			_ = owner.Close()
+			t.Fatalf("join warm semantic cleanup: %v", err)
+		}
 	}
 	return owner, mgr, col
 }
@@ -1130,6 +1141,9 @@ func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
 			t.Fatalf("unexpectedly tight gap between halved (%d) and full (%d) charges", needHalf, needFull)
 		}
 		maintBudget := parallel7067MaintenanceBudget(t, captured.maintenance)
+		if err := read.database.JoinNativeSemanticCleanupForTest(); err != nil {
+			t.Fatalf("join semantic cleanup before filler: %v", err)
+		}
 		desiredHeadroom := needHalf + (16 << 10)
 		free := parallel7067MaintenanceFreeBytes(maintBudget)
 		if free <= desiredHeadroom+leaseHeader {
@@ -1142,6 +1156,7 @@ func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
 		defer filler.Close()
 
 		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		filler.Close()
 		if err != nil {
 			t.Fatalf("prepareNativeEngineBuildAt with halving backoff: %v", err)
 		}
@@ -1212,6 +1227,9 @@ func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
 			t.Fatalf("unexpectedly tight gap between base (%d) and min worker deltas (%d)", needBase, needMin)
 		}
 		maintBudget := parallel7067MaintenanceBudget(t, captured.maintenance)
+		if err := read.database.JoinNativeSemanticCleanupForTest(); err != nil {
+			t.Fatalf("join semantic cleanup before filler: %v", err)
+		}
 		desiredHeadroom := needBase + (16 << 10)
 		free := parallel7067MaintenanceFreeBytes(maintBudget)
 		if free <= desiredHeadroom+leaseHeader {
@@ -1224,6 +1242,7 @@ func TestNativeEngineBuildParallelTightBudgetHalvingBackoff7067(t *testing.T) {
 		defer filler.Close()
 
 		build, err := prepareNativeEngineBuildAt(captured, nil, nil, group)
+		filler.Close()
 		if err != nil {
 			t.Fatalf("prepareNativeEngineBuildAt with full backoff: %v", err)
 		}
