@@ -424,10 +424,11 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 		s.finalized.Store(false)
 		return
 	}
-	// finalizeCloseRead already verified under iteratorMu that closed==true,
-	// len(iterators)==0, all read stripes have snapshotReadClosedBit set, and
-	// finalized==true. Skip redundant mutex acquisition and 16 atomic ORs on
-	// finalized snapshots while preserving full cleanup for direct Put callers.
+	// finalizeCloseReadLocked already verified under iteratorMu that closed==true,
+	// len(iterators)==0, readState and any upgraded read stripes have
+	// snapshotReadClosedBit set, and finalized==true. Skip redundant mutex
+	// acquisition on finalized snapshots while preserving full cleanup for direct
+	// Put callers.
 	if !s.finalized.Load() {
 		s.iteratorMu.Lock()
 		if len(s.iterators) > 0 {
