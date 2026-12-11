@@ -54,6 +54,7 @@ NORMAL_WEIGHTS: dict[str, float] = {
 
 # Measured Linux -race weights (seconds, post-#5866 measured on runs 45913798272 & 45914534147)
 RACE_WEIGHTS: dict[str, float] = {
+    "github.com/snissn/gomap/cmd/treedb_vector_partition_bench": 1000.0,
     "github.com/snissn/gomap/TreeDB/nativewire": 980.0,
     "github.com/snissn/gomap/TreeDB": 900.0,
     "github.com/snissn/gomap/TreeDB/collections": 750.0,
@@ -127,6 +128,13 @@ KNOWN_SLOW_TEST_WEIGHTS: dict[str, dict[str, float]] = {
     "github.com/snissn/gomap/TreeDB/nativewire": {
         "TestVectorPartitionLiveSelectedLifecycleV1": 265.0,
         "TestMultiOwnerTCPAcceptedModelScaledCorrectnessV1": 228.0,
+    },
+    "github.com/snissn/gomap/cmd/treedb_vector_partition_bench": {
+        "TestM8QualificationCampaignBindsThreeHashedRepeatsV1": 354.0,
+        "TestM8ProductionMultiGroupTopology10kTCPV1": 110.0,
+        "TestLocalHNSWRepairM18EFCurveBindsExecutableHeadV1": 88.0,
+        "TestM8ExistingAssetsRelabelsTopologyWithoutMutatingLocalPacksV1": 50.0,
+        "TestM8ProductionMultiGroupAssetsCheckedIn10kCISmokeV1": 36.0,
     },
 }
 
