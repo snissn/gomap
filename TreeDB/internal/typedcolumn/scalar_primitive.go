@@ -81,7 +81,7 @@ func (b *GranuleBuilder) BuildInt32(values []int32) (EncodedGranule, error) {
 		if err := validateCompression(b.cfg.Compression); err != nil {
 			return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported int32 compression %s", b.cfg.Compression)
 		}
-		raw, err := pco.CompressInt32(b.raw[:0], values, &b.pcoScratch)
+		raw, err := pco.CompressInt32(b.raw[:0], values, b.ensurePCOScratch())
 		if err != nil {
 			return EncodedGranule{}, err
 		}
@@ -105,7 +105,7 @@ func (b *GranuleBuilder) BuildUint32(values []uint32) (EncodedGranule, error) {
 		if err := validateCompression(b.cfg.Compression); err != nil {
 			return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported uint32 compression %s", b.cfg.Compression)
 		}
-		raw, err := pco.CompressUint32(b.raw[:0], values, &b.pcoScratch)
+		raw, err := pco.CompressUint32(b.raw[:0], values, b.ensurePCOScratch())
 		if err != nil {
 			return EncodedGranule{}, err
 		}
@@ -138,7 +138,7 @@ func (b *GranuleBuilder) BuildUint64(values []uint64) (EncodedGranule, error) {
 	var raw []byte
 	var err error
 	if enc == EncodingPCO {
-		raw, err = pco.CompressUint64(b.raw[:0], values, &b.pcoScratch)
+		raw, err = pco.CompressUint64(b.raw[:0], values, b.ensurePCOScratch())
 	} else {
 		raw, err = encodeLittleEndian8Payload(b.raw[:0], values, "uint64")
 	}
@@ -435,7 +435,7 @@ func (r *GranuleReader) DecodeInt32Into(dst []int32, g EncodedGranule) ([]int32,
 		return nil, err
 	}
 	if g.Encoding == EncodingPCO {
-		return pco.DecompressInt32(dst, raw, g.Rows, &r.pcoScratch)
+		return pco.DecompressInt32(dst, raw, g.Rows, r.ensurePCOScratch())
 	}
 	return DecodeRawInt32Payload(dst, raw, g.Rows)
 }
@@ -458,7 +458,7 @@ func (r *GranuleReader) DecodeUint32Into(dst []uint32, g EncodedGranule) ([]uint
 		return nil, err
 	}
 	if g.Encoding == EncodingPCO {
-		return pco.DecompressUint32(dst, raw, g.Rows, &r.pcoScratch)
+		return pco.DecompressUint32(dst, raw, g.Rows, r.ensurePCOScratch())
 	}
 	return DecodeRawUint32Payload(dst, raw, g.Rows, "uint32")
 }
@@ -481,7 +481,7 @@ func (r *GranuleReader) DecodeUint64Into(dst []uint64, g EncodedGranule) ([]uint
 		return nil, err
 	}
 	if g.Encoding == EncodingPCO {
-		return pco.DecompressUint64(dst, raw, g.Rows, &r.pcoScratch)
+		return pco.DecompressUint64(dst, raw, g.Rows, r.ensurePCOScratch())
 	}
 	return DecodeRawUint64Payload(dst, raw, g.Rows)
 }

@@ -158,10 +158,22 @@ func (d *queryReadyExecutionDomain) findValue(target string) (int, bool) {
 }
 
 type queryReadyExecutionPredicate struct {
-	projected    int
-	domain       queryReadyExecutionDomain
-	allowed      []bool
-	allowedLocal [][]bool
+	projected int
+	domain    queryReadyExecutionDomain
+	allowed   []bool
+}
+
+// Read-only shared lookup tables for 0-match and single-code byte predicates
+// so PrepareQueryReadyOperator avoids allocating a 256-byte table per part.
+var (
+	emptyAllowed8Table       [256]bool
+	singleCodeAllowed8Tables [256][256]bool
+)
+
+func init() {
+	for code := range singleCodeAllowed8Tables {
+		singleCodeAllowed8Tables[code][code] = true
+	}
 }
 
 type queryReadyExecutionPart struct {
@@ -218,6 +230,7 @@ type QueryReadyOperator struct {
 	int64Values          []int64
 	int64Max             []int64
 	seenBits             []uint64
+	maxVisibleRows       int
 	matchedRows          []int
 	resultGroups         []QueryReadyOperatorGroup
 	fusedMin             []atomic.Int64
@@ -316,30 +329,56 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		}
 		runner.domains[column] = domain
 	}
-	for _, predicate := range request.Predicates {
-		domain := runner.domains[predicate.Column]
-		allowed := make([]bool, domain.len())
-		for _, value := range predicate.Values {
-			index, ok := domain.findValue(value)
-			if ok {
-				allowed[index] = true
+	if len(request.Predicates) > 0 {
+		runner.predicates = make([]queryReadyExecutionPredicate, 0, len(request.Predicates))
+		for _, predicate := range request.Predicates {
+			domain := runner.domains[predicate.Column]
+			allowed := make([]bool, domain.len())
+			for _, value := range predicate.Values {
+				index, ok := domain.findValue(value)
+				if ok {
+					allowed[index] = true
+				}
 			}
+			runner.predicates = append(runner.predicates, queryReadyExecutionPredicate{projected: runner.projectedByName[predicate.Column], domain: domain, allowed: allowed})
 		}
-		allowedLocal := make([][]bool, len(domain.byPart))
-		for partIndex, translation := range domain.byPart {
-			local := make([]bool, len(translation))
-			for code, global := range translation {
-				local[code] = global >= 0 && global < len(allowed) && allowed[global]
-			}
-			allowedLocal[partIndex] = local
-		}
-		runner.predicates = append(runner.predicates, queryReadyExecutionPredicate{projected: runner.projectedByName[predicate.Column], domain: domain, allowed: allowed, allowedLocal: allowedLocal})
 	}
 	if request.GroupColumn != "" {
 		runner.groupDomain = runner.domains[request.GroupColumn]
 	}
 	if request.DistinctColumn != "" {
 		runner.distinctDomain = runner.domains[request.DistinctColumn]
+	}
+	numParts := len(reader.reader.parts)
+	numProjected := len(runner.projected)
+	numPredicates := len(runner.predicates)
+	runner.parts = make([]queryReadyExecutionPart, numParts)
+	var directSlab []QueryReadyExecutionColumnView
+	if numParts > 0 && numProjected > 0 {
+		directSlab = make([]QueryReadyExecutionColumnView, numParts*numProjected)
+	}
+	var directPredSlab []queryReadyDirectPredicatePart
+	if numParts > 0 && numPredicates > 0 {
+		directPredSlab = make([]queryReadyDirectPredicatePart, numParts*numPredicates)
+	}
+	// Non-moving fixed-size chunks for multi-code (>=2 allowed byte codes)
+	// lookup tables so pointers stored in directPredicate.allowed8 stay valid
+	// without per-part heap allocations or over-allocating on small generations.
+	multiChunkSize := min(numParts, 256)
+	var multiChunk [][256]bool
+	multiChunkPos := 0
+	allocMultiAllowed8 := func() *[256]bool {
+		if multiChunkPos >= len(multiChunk) {
+			chunkLen := multiChunkSize
+			if chunkLen < 1 {
+				chunkLen = 1
+			}
+			multiChunk = make([][256]bool, chunkLen)
+			multiChunkPos = 0
+		}
+		table := &multiChunk[multiChunkPos]
+		multiChunkPos++
+		return table
 	}
 	maxVisibleRows := 0
 	for partIndex, loaded := range reader.reader.parts {
@@ -364,45 +403,73 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		if visibleRows > maxVisibleRows {
 			maxVisibleRows = visibleRows
 		}
-		direct := make([]QueryReadyExecutionColumnView, len(runner.projected))
-		if partIndex < len(reader.executions) {
-			for projected, column := range runner.projected {
-				direct[projected], _ = reader.executions[partIndex].Column(column)
-			}
-		}
-		directPredicates := make([]queryReadyDirectPredicatePart, len(runner.predicates))
-		for predicateIndex := range runner.predicates {
-			predicate := &runner.predicates[predicateIndex]
-			column := direct[predicate.projected]
-			directPredicate := queryReadyDirectPredicatePart{column: column, emptyAllowed: predicate.domain.emptyGlobal >= 0 && predicate.allowed[predicate.domain.emptyGlobal]}
-			if column.kind == QueryReadyExecutionColumnCode && column.codeWidth == 1 && partIndex < len(predicate.allowedLocal) {
-				table := new([256]bool)
-				allowedCount := 0
-				var targetCode uint8
-				for code, allowed := range predicate.allowedLocal[partIndex] {
-					if code >= len(table) {
-						break
-					}
-					table[code] = allowed
-					if allowed {
-						allowedCount++
-						targetCode = uint8(code)
-					}
-				}
-				directPredicate.allowed8 = table
-				if !directPredicate.emptyAllowed && allowedCount == 1 {
-					directPredicate.singleCode = true
-					directPredicate.targetCode = targetCode
+		var direct []QueryReadyExecutionColumnView
+		if numProjected > 0 {
+			lo := partIndex * numProjected
+			hi := lo + numProjected
+			direct = directSlab[lo:hi:hi]
+			if partIndex < len(reader.executions) {
+				for projected, column := range runner.projected {
+					direct[projected], _ = reader.executions[partIndex].Column(column)
 				}
 			}
-			directPredicates[predicateIndex] = directPredicate
 		}
-		runner.parts = append(runner.parts, queryReadyExecutionPart{
-			part: loaded.Part, scanner: loaded.Part.NewScanner(), role: loaded.Ref.Role, visible: visible, values: make([][]int64, len(runner.projected)), nulls: make([][]bool, len(runner.projected)), defaults: make([][]bool, len(runner.projected)),
+		var directPredicates []queryReadyDirectPredicatePart
+		if numPredicates > 0 {
+			lo := partIndex * numPredicates
+			hi := lo + numPredicates
+			directPredicates = directPredSlab[lo:hi:hi]
+			for predicateIndex := range runner.predicates {
+				predicate := &runner.predicates[predicateIndex]
+				column := direct[predicate.projected]
+				directPredicate := queryReadyDirectPredicatePart{column: column, emptyAllowed: predicate.domain.emptyGlobal >= 0 && predicate.allowed[predicate.domain.emptyGlobal]}
+				if column.kind == QueryReadyExecutionColumnCode && column.codeWidth == 1 && partIndex < len(predicate.domain.byPart) {
+					translation := predicate.domain.byPart[partIndex]
+					limit := len(translation)
+					if limit > 256 {
+						limit = 256
+					}
+					allowed := predicate.allowed
+					allowedCount := 0
+					var firstCode uint8
+					var table *[256]bool
+					for code := 0; code < limit; code++ {
+						global := translation[code]
+						if global >= 0 && global < len(allowed) && allowed[global] {
+							allowedCount++
+							if allowedCount == 1 {
+								firstCode = uint8(code)
+							} else {
+								if table == nil {
+									table = allocMultiAllowed8()
+									table[firstCode] = true
+								}
+								table[code] = true
+							}
+						}
+					}
+					switch allowedCount {
+					case 0:
+						directPredicate.allowed8 = &emptyAllowed8Table
+					case 1:
+						directPredicate.allowed8 = &singleCodeAllowed8Tables[firstCode]
+						if !directPredicate.emptyAllowed {
+							directPredicate.singleCode = true
+							directPredicate.targetCode = firstCode
+						}
+					default:
+						directPredicate.allowed8 = table
+					}
+				}
+				directPredicates[predicateIndex] = directPredicate
+			}
+		}
+		runner.parts[partIndex] = queryReadyExecutionPart{
+			part: loaded.Part, role: loaded.Ref.Role, visible: visible,
 			direct: direct, predicates: directPredicates,
-		})
+		}
 	}
-	runner.matchedRows = make([]int, 0, maxVisibleRows)
+	runner.maxVisibleRows = maxVisibleRows
 	groups := runner.groupDomain.len()
 	switch request.Kind {
 	case QueryReadyOperatorGroupCount:
@@ -1081,6 +1148,14 @@ func (r *QueryReadyOperator) Run() (QueryReadyOperatorResult, error) {
 	for partIndex := range r.parts {
 		part := &r.parts[partIndex]
 		phaseStart := time.Now()
+		if part.scanner == nil {
+			part.scanner = part.part.NewScanner()
+		}
+		if len(part.values) != len(r.projected) {
+			part.values = make([][]int64, len(r.projected))
+			part.nulls = make([][]bool, len(r.projected))
+			part.defaults = make([][]bool, len(r.projected))
+		}
 		scanner := part.scanner
 		for projected, column := range r.projected {
 			values, nulls, defaults, diag, err := scanQueryReadyColumn(scanner, column, part.values[projected], part.nulls[projected], part.defaults[projected], part.visible)
@@ -1122,7 +1197,15 @@ func (r *QueryReadyOperator) Run() (QueryReadyOperatorResult, error) {
 			}
 			continue
 		}
-		r.matchedRows = r.matchedRows[:0]
+		if cap(r.matchedRows) < rows {
+			capHint := r.maxVisibleRows
+			if capHint < rows {
+				capHint = rows
+			}
+			r.matchedRows = make([]int, 0, capHint)
+		} else {
+			r.matchedRows = r.matchedRows[:0]
+		}
 		predicateStart := time.Now()
 		for row := 0; row < rows; row++ {
 			matched, err := r.rowMatches(partIndex, part, row, &stats)
@@ -2806,7 +2889,15 @@ func atomicMaxInt64From(cell *atomic.Int64, current, value int64) {
 }
 
 func (r *QueryReadyOperator) selectDirectRows(partIndex int, part *queryReadyExecutionPart, rows int) error {
-	r.matchedRows = r.matchedRows[:0]
+	if cap(r.matchedRows) < rows {
+		capHint := r.maxVisibleRows
+		if capHint < rows {
+			capHint = rows
+		}
+		r.matchedRows = make([]int, 0, capHint)
+	} else {
+		r.matchedRows = r.matchedRows[:0]
+	}
 	fast8 := len(part.predicates) == len(r.predicates) && len(part.predicates) > 0 && len(part.predicates) <= 3
 	if fast8 {
 		for index := range part.predicates {
@@ -2866,10 +2957,11 @@ func (r *QueryReadyOperator) directRowMatches(partIndex int, part *queryReadyExe
 			continue
 		}
 		local := column.codeAtUnchecked(row)
-		if partIndex >= len(predicate.allowedLocal) || int(local) >= len(predicate.allowedLocal[partIndex]) {
+		if partIndex < 0 || partIndex >= len(predicate.domain.byPart) || uint64(local) >= uint64(len(predicate.domain.byPart[partIndex])) {
 			return false, fmt.Errorf("typedcolumn: query-ready direct predicate code=%d outside domain", local)
 		}
-		if !predicate.allowedLocal[partIndex][local] {
+		global := predicate.domain.byPart[partIndex][local]
+		if global < 0 || global >= len(predicate.allowed) || !predicate.allowed[global] {
 			return false, nil
 		}
 	}

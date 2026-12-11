@@ -31,7 +31,7 @@ func (b *GranuleBuilder) BuildFloat32(values []float32) (EncodedGranule, error) 
 	var raw []byte
 	var err error
 	if enc == EncodingPCO {
-		raw, err = pco.CompressFloat32(b.raw[:0], values, &b.pcoScratch)
+		raw, err = pco.CompressFloat32(b.raw[:0], values, b.ensurePCOScratch())
 	} else {
 		raw, err = encodeFloat32Payload(b.raw[:0], values)
 	}
@@ -70,7 +70,7 @@ func (b *GranuleBuilder) BuildFloat64(values []float64) (EncodedGranule, error) 
 	var raw []byte
 	var err error
 	if enc == EncodingPCO {
-		raw, err = pco.CompressFloat64(b.raw[:0], values, &b.pcoScratch)
+		raw, err = pco.CompressFloat64(b.raw[:0], values, b.ensurePCOScratch())
 	} else {
 		raw, err = encodeFloat64Payload(b.raw[:0], values)
 	}
@@ -104,7 +104,7 @@ func (r *GranuleReader) DecodeFloat32Into(dst []float32, g EncodedGranule) ([]fl
 		return nil, err
 	}
 	if g.Encoding == EncodingPCO {
-		return pco.DecompressFloat32(dst, raw, g.Rows, &r.pcoScratch)
+		return pco.DecompressFloat32(dst, raw, g.Rows, r.ensurePCOScratch())
 	}
 	return DecodeRawFloat32Payload(dst, raw, g.Rows)
 }
@@ -127,7 +127,7 @@ func (r *GranuleReader) DecodeFloat64Into(dst []float64, g EncodedGranule) ([]fl
 		return nil, err
 	}
 	if g.Encoding == EncodingPCO {
-		return pco.DecompressFloat64(dst, raw, g.Rows, &r.pcoScratch)
+		return pco.DecompressFloat64(dst, raw, g.Rows, r.ensurePCOScratch())
 	}
 	return DecodeRawFloat64Payload(dst, raw, g.Rows)
 }

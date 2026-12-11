@@ -68,7 +68,7 @@ func (r *GranuleReader) decodeInt64PayloadAt(raw []byte, g EncodedGranule, row i
 	case EncodingDoubleDeltaVarint:
 		return decodeDoubleDeltaVarintAt(raw, g.Rows, row)
 	case EncodingPCO:
-		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, &r.pcoScratch)
+		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, r.ensurePCOScratch())
 		if err != nil {
 			return 0, err
 		}
