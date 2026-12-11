@@ -141,13 +141,14 @@ func TestDurabilityProfilePublicEntrypointInventory(t *testing.T) {
 		profileInventoryRequireBody(t, publicBodies, "(*DB)."+name, "commandWALOrdinaryWriteRequiresSync")
 	}
 	for _, name := range []string{"setSyncWithMVCCInput", "DeleteSync"} {
-		profileInventoryRequireBody(t, publicBodies, "(*DB)."+name, "appendPublicRawKVPointCommand")
 		profileInventoryRequireBody(t, publicBodies, "(*DB)."+name, "true")
 	}
+	profileInventoryRequireBody(t, publicBodies, "(*DB).DeleteSync", "db.cached.DeletePointViaCommandWALHook")
+	profileInventoryRequireBody(t, publicBodies, "(*DB).Delete", "db.cached.DeletePointViaCommandWALHook")
 	profileInventoryRequireBody(t, publicBodies, "(*DB).Set", "db.setWithMVCCInput(key, value, mvccadmission.Input{})")
 	profileInventoryRequireBody(t, publicBodies, "(*DB).SetSync", "db.setSyncWithMVCCInput(key, value, mvccadmission.Input{})")
 	for _, helper := range []string{"setWithMVCCInput", "setSyncWithMVCCInput"} {
-		for _, fragment := range []string{"db.beginPublicOperation()", "db.writeCOWPointAdmittedWithMVCCInput", "db.cached.SetAfterCommandWALAppendWithMVCCInput", "db.appendPublicRawKVPointCommand"} {
+		for _, fragment := range []string{"db.beginPublicOperation()", "db.writeCOWPointAdmittedWithMVCCInput", "db.cached.SetPointViaCommandWALHookWithMVCCInput"} {
 			profileInventoryRequireBody(t, publicBodies, "(*DB)."+helper, fragment)
 		}
 	}

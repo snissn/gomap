@@ -2975,39 +2975,49 @@ func (db *DB) AppendRawKVPointCommandWALTrustedWithPreparedRevision(op commitlog
 
 // AppendRawKVPointCommandWALTrustedWithPreparedRevisionAndMode selects the physical acknowledgement owner explicitly.
 func (db *DB) AppendRawKVPointCommandWALTrustedWithPreparedRevisionAndMode(op commitlog.RawKVOp, key, value []byte, assignRevision func() page.EntryRevision, mode RawKVCommandWALAppendMode) (uint64, error) {
+	lsn, _, err := db.AppendRawKVPointCommandWALTrustedReturningRevision(op, key, value, assignRevision, mode)
+	return lsn, err
+}
+
+// AppendRawKVPointCommandWALTrustedReturningRevision appends a raw-KV point
+// command frame while calling assignRevision once under the command-WAL publish
+// lock and returns both the assigned LSN and entry revision so callers can
+// avoid per-op closure allocations around revision capture.
+func (db *DB) AppendRawKVPointCommandWALTrustedReturningRevision(op commitlog.RawKVOp, key, value []byte, assignRevision func() page.EntryRevision, mode RawKVCommandWALAppendMode) (uint64, page.EntryRevision, error) {
 	if !mode.valid() {
-		return 0, ErrCommandWALUnsupported
+		return 0, page.LegacyEntryRevision, ErrCommandWALUnsupported
 	}
 	if db == nil || !db.commandWAL {
-		return 0, nil
+		return 0, page.LegacyEntryRevision, nil
 	}
 	if db.durability == DurabilityWALOffRelaxed {
-		return 0, fmt.Errorf("%w: WAL-off durability is incompatible with command WAL", ErrCommandWALUnsupported)
+		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: WAL-off durability is incompatible with command WAL", ErrCommandWALUnsupported)
 	}
 	if op == commitlog.RawKVOpSetMaterializedRID {
-		return 0, fmt.Errorf("%w: point command WAL cannot carry a materialized RID", ErrCommandWALUnsupported)
+		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: point command WAL cannot carry a materialized RID", ErrCommandWALUnsupported)
 	}
 	if assignRevision == nil {
-		return 0, fmt.Errorf("%w: missing command wal revision allocator", ErrCommandWALRejected)
+		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: missing command wal revision allocator", ErrCommandWALRejected)
 	}
 	if err := db.acquireCommandWALPublishWithBarriersForOwner(nil); err != nil {
-		return 0, err
+		return 0, page.LegacyEntryRevision, err
 	}
 	defer db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
 	if db.closing.Load() {
-		return 0, ErrClosed
+		return 0, page.LegacyEntryRevision, ErrClosed
 	}
 	if db.commandJournal == nil {
-		return 0, db.commandWALJournalUnavailableError()
+		return 0, page.LegacyEntryRevision, db.commandWALJournalUnavailableError()
 	}
 	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
 	}
 	revision := assignRevision()
 	if revision == page.LegacyEntryRevision {
-		return 0, fmt.Errorf("%w: command wal revision allocator returned legacy revision", ErrCommandWALRejected)
+		return 0, page.LegacyEntryRevision, fmt.Errorf("%w: command wal revision allocator returned legacy revision", ErrCommandWALRejected)
 	}
-	return db.appendRawKVPointCommandWALV2Direct(op, key, value, uint64(revision), mode)
+	lsn, err := db.appendRawKVPointCommandWALV2Direct(op, key, value, uint64(revision), mode)
+	return lsn, revision, err
 }
 
 func (db *DB) appendRawKVPointCommandWALTrustedWithRevision(op commitlog.RawKVOp, key, value []byte, revision uint64, sync bool) (uint64, error) {

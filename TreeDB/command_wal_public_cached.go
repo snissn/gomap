@@ -33,51 +33,57 @@ func publicRawKVCommandWALAppendMode(durable, capturedDurable bool) db.RawKVComm
 	return db.RawKVCommandWALAppendRelaxed
 }
 
-func (tdb *DB) appendPublicRawKVPointCommand(op commitlog.RawKVOp, key, value []byte, assignRevision func() page.EntryRevision, sync bool, publication *publicCommandWALPublication) error {
+func (tdb *DB) appendPublicRawKVPointCommandForCached(isDelete bool, key, value []byte, sync bool, assignRevision func() page.EntryRevision) (page.EntryRevision, uint64, error) {
+	op := commitlog.RawKVOpSet
+	if isDelete {
+		op = commitlog.RawKVOpDelete
+		value = nil
+	}
+	return tdb.appendPublicRawKVPointCommandReturningRevision(op, key, value, assignRevision, sync)
+}
+
+func (tdb *DB) appendPublicRawKVPointCommandReturningRevision(op commitlog.RawKVOp, key, value []byte, assignRevision func() page.EntryRevision, sync bool) (page.EntryRevision, uint64, error) {
 	if tdb == nil || !tdb.commandWALCached {
-		return nil
+		return page.LegacyEntryRevision, 0, nil
 	}
 	if tdb.backend == nil {
-		return ErrClosed
+		return page.LegacyEntryRevision, 0, ErrClosed
 	}
 	if assignRevision == nil {
-		return fmt.Errorf("treedb: missing command wal revision allocator")
+		return page.LegacyEntryRevision, 0, fmt.Errorf("treedb: missing command wal revision allocator")
 	}
 	if !sync && testAfterPublicCommandWALPointAppend == nil && tdb.beginFastRelaxedPublicCommandWALPublication() {
-		result := publicCommandWALPublication{ticket: publicCommandWALFastRelaxedTicket}
+		ticket := publicCommandWALFastRelaxedTicket
 		leasePending := true
 		defer func() {
 			if leasePending {
 				tdb.commandWALPublicOperationGate.RUnlock()
 			}
 		}()
-		lsn, err := tdb.backend.AppendRawKVPointCommandWALTrustedWithPreparedRevisionAndMode(op, key, value, assignRevision, db.RawKVCommandWALAppendRelaxed)
+		lsn, revision, err := tdb.backend.AppendRawKVPointCommandWALTrustedReturningRevision(op, key, value, assignRevision, db.RawKVCommandWALAppendRelaxed)
 		if lsn != 0 {
-			result.ticket = publicCommandWALFastRelaxedAppendedTicket
+			ticket = publicCommandWALFastRelaxedAppendedTicket
 			tdb.recordPublicCommandWALPendingLSN(lsn)
 		}
 		leasePending = false
-		if publication != nil {
-			*publication = result
-		}
-		return err
+		return revision, ticket, err
 	}
 	var revision page.EntryRevision
-	revFn := assignRevision
-	if testAfterPublicCommandWALPointAppend != nil {
-		revFn = func() page.EntryRevision {
-			revision = assignRevision()
-			return revision
-		}
-	}
 	result, err := tdb.appendAndRegisterPublicCommandWAL(len(key)+len(value), nil, sync, nil, nil, nil, func(capturedDurable bool) (uint64, error) {
-		return tdb.backend.AppendRawKVPointCommandWALTrustedWithPreparedRevisionAndMode(op, key, value, revFn, publicRawKVCommandWALAppendMode(sync, capturedDurable))
+		lsn, rev, appendErr := tdb.backend.AppendRawKVPointCommandWALTrustedReturningRevision(op, key, value, assignRevision, publicRawKVCommandWALAppendMode(sync, capturedDurable))
+		revision = rev
+		return lsn, appendErr
 	})
-	if publication != nil {
-		*publication = result
-	}
 	if err == nil && testAfterPublicCommandWALPointAppend != nil {
 		testAfterPublicCommandWALPointAppend(commitlog.RawKVOperation{Op: op, Key: key, Value: value, Revision: uint64(revision)})
+	}
+	return revision, result.ticket, err
+}
+
+func (tdb *DB) appendPublicRawKVPointCommand(op commitlog.RawKVOp, key, value []byte, assignRevision func() page.EntryRevision, sync bool, publication *publicCommandWALPublication) error {
+	_, ticket, err := tdb.appendPublicRawKVPointCommandReturningRevision(op, key, value, assignRevision, sync)
+	if publication != nil {
+		publication.ticket = ticket
 	}
 	return err
 }
