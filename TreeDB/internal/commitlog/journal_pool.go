@@ -1426,14 +1426,28 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 		return 0, false, err
 	}
 
-	// On a single-lane pool reopened after a multi-lane WAL, sync any recovered
-	// unsynced predecessors on retired lanes BEFORE emitting a new durable frame
-	// so the durable frame never establishes a recovery horizon above unsynced data.
+	// On a single-lane pool reopened after a multi-lane WAL (or with concurrent
+	// relaxed rotations), sync any unsynced predecessors BEFORE emitting a new
+	// durable frame. Wrap beforeAppend so any relaxed rotation that raced into
+	// lane 0 before lane 0's mutex is acquired is also drained under lane 0's
+	// lock before the durable frame is written.
 	if !multiLane && (syncWrite || writeEnv.DurabilityClass == CommandDurabilityDurable) {
 		if appLSN := p.AppendedLSN(); p.DurableFrontier() < appLSN || p.hasPendingRotatedPaths() {
 			if err := p.ensureContiguousDurableFrontier(appLSN); err != nil {
 				return 0, false, err
 			}
+		}
+		origBefore := beforeAppend
+		beforeAppend = func() error {
+			if p.hasPendingRotatedPaths() {
+				if err := p.SyncRecoveredClosedSegments(); err != nil {
+					return err
+				}
+			}
+			if origBefore != nil {
+				return origBefore()
+			}
+			return nil
 		}
 	}
 
@@ -2666,6 +2680,18 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 			if err := p.ensureContiguousDurableFrontier(appLSN); err != nil {
 				return 0, false, err
 			}
+		}
+		origBefore := beforeAppend
+		beforeAppend = func() error {
+			if p.hasPendingRotatedPaths() {
+				if err := p.SyncRecoveredClosedSegments(); err != nil {
+					return err
+				}
+			}
+			if origBefore != nil {
+				return origBefore()
+			}
+			return nil
 		}
 	}
 
