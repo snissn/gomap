@@ -3,6 +3,7 @@ package objstore_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -14,7 +15,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
@@ -1853,5 +1856,155 @@ func BenchmarkBuildSplitSetFromParquet_Streaming100k(b *testing.B) {
 		b.ReportMetric(float64(lastStats.CodecCounts[collections.AutoBlockCodecRaw]), "blocks_raw")
 		b.ReportMetric(float64(lastStats.CodecCounts[collections.AutoBlockCodecMinLZ]), "blocks_minlz")
 		b.ReportMetric(float64(lastStats.CodecCounts[collections.AutoBlockCodecZSTD]), "blocks_zstd")
+	}
+}
+
+type straddleConcurrencyBackend struct {
+	objstore.Backend
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	putCount    atomic.Int32
+	failAtPut   int32
+	putDelay    time.Duration
+	failErr     error
+}
+
+func (b *straddleConcurrencyBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	cur := b.inFlight.Add(1)
+	defer b.inFlight.Add(-1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	n := b.putCount.Add(1)
+	if b.putDelay > 0 {
+		select {
+		case <-time.After(b.putDelay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if b.failAtPut > 0 && n == b.failAtPut {
+		return b.failErr
+	}
+	return b.Backend.Put(ctx, key, data, contentType)
+}
+
+func TestParquetSplitBuilder_StraddlingUnitParallelFinishPipelining(t *testing.T) {
+	ctx := context.Background()
+	pqDir := t.TempDir()
+	// 1 file x 1 single row group of 4,000 rows split 4 ways -> 1 straddling unit.
+	_, pattern := generateOTelParquetDataset(t, pqDir, 1, 1, 4000)
+
+	const minuteNS = int64(60_000_000_000)
+	schema := []collections.ColumnSplitColumnSpec{
+		{Name: "Timestamp", Type: collections.ColumnSplitInt64, BucketDiv: minuteNS, CodecProfile: collections.AutoCodecSpeed, HasCodecProfile: true},
+		{Name: "SeverityText", Type: collections.ColumnSplitDictString, BuildRLE: true},
+		{Name: "SeverityNumber", Type: collections.ColumnSplitUint8},
+		{Name: "ServiceName", Type: collections.ColumnSplitDictString, BuildRLE: true, BuildPartitionRanges: true, PartitionKeyColumn: "Timestamp"},
+		{Name: "Body", Type: collections.ColumnSplitString},
+		{Name: "LogAttributes", Type: collections.ColumnSplitStringMap},
+	}
+
+	makeOpts := func(conc int) objstore.ParquetSplitBuildOptions {
+		return objstore.ParquetSplitBuildOptions{
+			Schema:    schema,
+			NumSplits: 4,
+			BlockRows: 256,
+			WithinSplitSortKeys: []objstore.ParquetSplitSortKey{
+				{Column: "ServiceName"},
+				{Column: "Timestamp", Desc: true},
+			},
+			TimestampColumn: "Timestamp",
+			PartitionColumn: "ServiceName",
+			TextIndexColumn: "Body",
+			TextIndexOptions: collections.TextV3WriterOptions{
+				Analyzer:                    collections.TextAnalyzerSplitByNonAlpha,
+				StorePositions:              true,
+				CompressPositionsBitPack256: true,
+				BuildLexiconBlockFilter:     true,
+			},
+			AutoCodecProfile: collections.AutoCodecBalanced,
+			Concurrency:      conc,
+		}
+	}
+
+	fsSeq, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mSeq, stSeq, err := objstore.BuildSplitSetFromParquetWithStats(ctx, fsSeq, "straddle-seq", []string{pattern}, makeOpts(1))
+	if err != nil {
+		t.Fatalf("seq build: %v", err)
+	}
+
+	fsParBase, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parBackend := &straddleConcurrencyBackend{
+		Backend:  fsParBase,
+		putDelay: 15 * time.Millisecond,
+	}
+	mPar, stPar, err := objstore.BuildSplitSetFromParquetWithStats(ctx, parBackend, "straddle-par", []string{pattern}, makeOpts(4))
+	if err != nil {
+		t.Fatalf("par build: %v", err)
+	}
+
+	if got := parBackend.maxInFlight.Load(); got < 2 {
+		t.Fatalf("expected straddling unit to pipeline split finishes in parallel (maxInFlight=%d, want >= 2)", got)
+	}
+	if len(mSeq.Splits) != len(mPar.Splits) || len(mPar.Splits) != 4 {
+		t.Fatalf("split count mismatch: seq=%d par=%d", len(mSeq.Splits), len(mPar.Splits))
+	}
+	if stSeq.ColumnSplitBytes != stPar.ColumnSplitBytes || stSeq.TextV3Bytes != stPar.TextV3Bytes {
+		t.Fatalf("byte count mismatch: seq=(%d,%d) par=(%d,%d)", stSeq.ColumnSplitBytes, stSeq.TextV3Bytes, stPar.ColumnSplitBytes, stPar.TextV3Bytes)
+	}
+	for i := range mSeq.Splits {
+		if mSeq.Splits[i].RowCount != mPar.Splits[i].RowCount {
+			t.Fatalf("split %d row count mismatch: seq=%d par=%d", i, mSeq.Splits[i].RowCount, mPar.Splits[i].RowCount)
+		}
+		if !slices.Equal(mSeq.Splits[i].Services, mPar.Splits[i].Services) {
+			t.Fatalf("split %d services mismatch: seq=%v par=%v", i, mSeq.Splits[i].Services, mPar.Splits[i].Services)
+		}
+		if len(mSeq.Splits[i].Assets) != len(mPar.Splits[i].Assets) {
+			t.Fatalf("split %d assets count mismatch: seq=%d par=%d", i, len(mSeq.Splits[i].Assets), len(mPar.Splits[i].Assets))
+		}
+		for j := range mSeq.Splits[i].Assets {
+			aSeq := mSeq.Splits[i].Assets[j]
+			aPar := mPar.Splits[i].Assets[j]
+			if aSeq.Path != aPar.Path || aSeq.Bytes != aPar.Bytes || aSeq.SHA256 != aPar.SHA256 {
+				t.Fatalf("split %d asset %d mismatch: seq=%+v par=%+v", i, j, aSeq, aPar)
+			}
+			bSeq, err := fsSeq.Get(ctx, "straddle-seq/"+strings.TrimSuffix(mSeq.Splits[i].Prefix, "/")+"/"+strings.TrimPrefix(aSeq.ObjectKey, "/"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bPar, err := fsParBase.Get(ctx, "straddle-par/"+strings.TrimSuffix(mPar.Splits[i].Prefix, "/")+"/"+strings.TrimPrefix(aPar.ObjectKey, "/"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(bSeq, bPar) {
+				t.Fatalf("split %d asset %d (%s) bytes differ between seq and pipelined straddle build", i, j, aSeq.Path)
+			}
+		}
+	}
+
+	// Verify mid-stream upload error cancels cleanly without deadlock or goroutine leak.
+	fsErrBase, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("injected split upload failure")
+	errBackend := &straddleConcurrencyBackend{
+		Backend:   fsErrBase,
+		failAtPut: 2,
+		putDelay:  5 * time.Millisecond,
+		failErr:   boom,
+	}
+	if _, _, err := objstore.BuildSplitSetFromParquetWithStats(ctx, errBackend, "straddle-err", []string{pattern}, makeOpts(4)); !errors.Is(err, boom) {
+		t.Fatalf("expected injected upload error %v, got %v", boom, err)
 	}
 }
