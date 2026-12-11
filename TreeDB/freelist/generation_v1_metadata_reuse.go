@@ -2,6 +2,7 @@ package freelist
 
 import (
 	"maps"
+	"math/bits"
 	"sort"
 )
 
@@ -75,7 +76,7 @@ func (s *metadataChunkSearch) finish(t *FreelistTxn, success bool) {
 	}
 }
 
-func (t *FreelistTxn) reusableChunkRun(chunk *stateChunk) (start, count uint64) {
+func (t *FreelistTxn) unreservedChunkFreeBitmap(chunk *stateChunk) [4]uint64 {
 	t.ledger.mu.Lock()
 	defer t.ledger.mu.Unlock()
 	free := chunk.free
@@ -96,24 +97,65 @@ func (t *FreelistTxn) reusableChunkRun(chunk *stateChunk) (start, count uint64) 
 			clearReservedChunkRange(&free, base, tail.start, tail.count)
 		}
 	}
-	var run, runStart uint64
-	for offset := uint64(0); offset < freelistChunkSize; offset++ {
-		if free[offset/64]&(uint64(1)<<(offset%64)) == 0 {
-			run = 0
-			continue
-		}
-		id := base | offset
-		_, owned := t.ledger.owners[id]
-		if !owned {
-			if run == 0 {
-				runStart = id
+	if len(t.ledger.owners) > 0 {
+		for wordIdx := uint64(0); wordIdx < 4; wordIdx++ {
+			w := free[wordIdx]
+			for w != 0 {
+				bit := uint64(bits.TrailingZeros64(w))
+				id := base | (wordIdx*64 + bit)
+				if _, owned := t.ledger.owners[id]; owned {
+					free[wordIdx] &^= uint64(1) << bit
+				}
+				w &= w - 1
 			}
-			run++
+		}
+	}
+	return free
+}
+
+func (t *FreelistTxn) reusableChunkRun(chunk *stateChunk) (start, count uint64) {
+	free := t.unreservedChunkFreeBitmap(chunk)
+	base := chunk.chunkNo << freelistChunkShift
+	var run, runStart uint64
+	for wordIdx := uint64(0); wordIdx < 4; wordIdx++ {
+		w := free[wordIdx]
+		wordBase := base | (wordIdx * 64)
+		if w == ^uint64(0) {
+			if run == 0 {
+				runStart = wordBase
+			}
+			run += 64
 			if run > count {
 				start, count = runStart, run
 			}
-		} else {
+			continue
+		}
+		if w == 0 {
 			run = 0
+			continue
+		}
+		for bit := uint64(0); bit < 64; {
+			if w&(uint64(1)<<bit) == 0 {
+				run = 0
+				rem := w >> bit
+				if rem == 0 {
+					break
+				}
+				bit += uint64(bits.TrailingZeros64(rem))
+				continue
+			}
+			ones := uint64(bits.TrailingZeros64(^(w >> bit)))
+			if bit+ones > 64 {
+				ones = 64 - bit
+			}
+			if run == 0 {
+				runStart = wordBase | bit
+			}
+			run += ones
+			if run > count {
+				start, count = runStart, run
+			}
+			bit += ones
 		}
 	}
 	return start, count
@@ -246,31 +288,165 @@ func (t *FreelistTxn) tryReusedMetadata(candidate CandidateIDV1) (uint64, uint64
 	return 0, 0, nil, false
 }
 
+const maxReusedRangeChunkAttempts = 2048
+
 func (t *FreelistTxn) allocateReusedRange(count int) ([]uint64, bool) {
-	if count <= 0 || count > freelistChunkSize {
+	if count <= 0 || t.root == nil || t.root.freeCount < uint64(count) {
 		return nil, false
 	}
-	search := t.metadataChunkSearch()
-	success := false
-	defer func() { search.finish(t, success) }()
-	for chunk := search.next(t); chunk != nil; chunk = search.next(t) {
-		start, run := t.reusableChunkRun(chunk)
-		if uint64(count) > run {
-			continue
+	want := uint64(count)
+	neededChunks := (want + freelistChunkSize - 1) / freelistChunkSize
+	if neededChunks > maxReusedRangeChunkAttempts {
+		return nil, false
+	}
+	maxAttempts := metadataReuseChunkAttempts
+	if want > 16 {
+		budget := int(neededChunks)*4 + 16
+		if budget > maxAttempts {
+			maxAttempts = budget
 		}
-		ids := make([]uint64, count)
-		t.mutate(chunk.chunkNo, func(c *stateChunk) {
-			for i := range ids {
-				ids[i] = start + uint64(i)
-				c.setFree(ids[i]&(freelistChunkSize-1), false)
+		if maxAttempts > maxReusedRangeChunkAttempts {
+			maxAttempts = maxReusedRangeChunkAttempts
+		}
+	}
+
+	t.ledger.mu.Lock()
+	initial := t.ledger.nextReuseChunk
+	t.ledger.mu.Unlock()
+
+	lower := initial
+	wrapped := false
+	attempts := 0
+	var (
+		hasPrev  bool
+		prevNo   uint64
+		lastNo   uint64
+		runStart uint64
+		runLen   uint64
+		found    bool
+	)
+
+	for attempts < maxAttempts {
+		chunk := findFreeGE(t.root, lower, 0, &t.stats.PageVisits)
+		if chunk == nil && !wrapped {
+			wrapped = true
+			lower = 0
+			runLen = 0
+			hasPrev = false
+			chunk = findFreeGE(t.root, 0, 0, &t.stats.PageVisits)
+		}
+		if chunk == nil {
+			break
+		}
+		if wrapped && chunk.chunkNo >= initial {
+			// Only continue past initial while extending an active run that
+			// began before initial and straddles the cursor boundary.
+			if runLen == 0 || !hasPrev || chunk.chunkNo <= prevNo || chunk.chunkNo-prevNo != 1 {
+				break
+			}
+		}
+		if !hasPrev || chunk.chunkNo <= prevNo || chunk.chunkNo-prevNo != 1 {
+			runLen = 0
+		}
+		lower = chunk.chunkNo + 1
+		lastNo = chunk.chunkNo
+		prevNo = chunk.chunkNo
+		hasPrev = true
+		attempts++
+
+		free := t.unreservedChunkFreeBitmap(chunk)
+		chunkBase := chunk.chunkNo << freelistChunkShift
+		for wordIdx := uint64(0); wordIdx < 4; wordIdx++ {
+			w := free[wordIdx]
+			wordBase := chunkBase | (wordIdx * 64)
+			if w == ^uint64(0) {
+				if runLen == 0 {
+					runStart = wordBase
+				}
+				runLen += 64
+				if runLen >= want {
+					found = true
+					break
+				}
+				continue
+			}
+			if w == 0 {
+				runLen = 0
+				if wrapped && chunk.chunkNo >= initial {
+					break
+				}
+				continue
+			}
+			for bit := uint64(0); bit < 64; {
+				if w&(uint64(1)<<bit) == 0 {
+					runLen = 0
+					if wrapped && chunk.chunkNo >= initial {
+						break
+					}
+					rem := w >> bit
+					if rem == 0 {
+						break
+					}
+					bit += uint64(bits.TrailingZeros64(rem))
+					continue
+				}
+				ones := uint64(bits.TrailingZeros64(^(w >> bit)))
+				if bit+ones > 64 {
+					ones = 64 - bit
+				}
+				if runLen == 0 {
+					runStart = wordBase | bit
+				}
+				runLen += ones
+				if runLen >= want {
+					found = true
+					break
+				}
+				bit += ones
+			}
+			if found || (wrapped && chunk.chunkNo >= initial && runLen == 0) {
+				break
+			}
+		}
+		if found || (wrapped && chunk.chunkNo >= initial && runLen == 0) {
+			break
+		}
+	}
+
+	if attempts > 0 {
+		hint := lastNo + 1
+		if found {
+			hint = (runStart + want - 1) >> freelistChunkShift
+		}
+		t.ledger.mu.Lock()
+		if t.ledger.nextReuseChunk == initial {
+			t.ledger.nextReuseChunk = hint
+		}
+		t.ledger.mu.Unlock()
+	}
+	if !found {
+		return nil, false
+	}
+
+	ids := make([]uint64, count)
+	for i := range ids {
+		ids[i] = runStart + uint64(i)
+	}
+	for pos := uint64(0); pos < want; {
+		id := runStart + pos
+		chunkNo := id >> freelistChunkShift
+		offset := id & (freelistChunkSize - 1)
+		take := min(want-pos, freelistChunkSize-offset)
+		t.mutateMany(chunkNo, take, func(c *stateChunk) {
+			for bit := offset; bit < offset+take; bit++ {
+				c.setFree(bit, false)
 			}
 		})
-		for _, id := range ids {
-			t.allocated = append(t.allocated, allocatedPage{id, ReservationReusedData})
-		}
-		t.stats.ReuseAllocations += uint64(count)
-		success = true
-		return ids, true
+		pos += take
 	}
-	return nil, false
+	for _, id := range ids {
+		t.allocated = append(t.allocated, allocatedPage{id, ReservationReusedData})
+	}
+	t.stats.ReuseAllocations += want
+	return ids, true
 }
