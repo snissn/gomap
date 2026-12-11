@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
@@ -29,12 +30,14 @@ import (
 )
 
 const (
-	ingestParquetMaxOpenFiles  = 64
-	ingestParquetReadBatchRows = 256
-	ingestParquetDocArenaSize  = 2 << 20 // 2 MiB contiguous JSON slab per worker
-	ingestParquetIDArenaSize   = 64 << 10
-	ingestParquetRowArenaElems = 8192
-	maxParquetDecimalPrecision = 76 // DECIMAL256 max precision (bounds formatted decimal width)
+	ingestParquetMaxOpenFiles        = 64
+	ingestParquetReadBatchRows       = 256
+	ingestParquetDocArenaSize        = 2 << 20 // 2 MiB contiguous JSON slab per worker
+	ingestParquetIDArenaSize         = 64 << 10
+	ingestParquetStringArenaMinChunk = 64 << 10
+	ingestParquetStringArenaMaxChunk = 256 << 10
+	ingestParquetRowArenaElems       = 8192
+	maxParquetDecimalPrecision       = 76 // DECIMAL256 max precision (bounds formatted decimal width)
 )
 
 type ingestTask struct {
@@ -1124,11 +1127,11 @@ func (w *ingestWorkerState) nextGeneratedIDFromArena(arena *[]byte) []byte {
 	return a[start : start+40 : start+40]
 }
 
-func copyBytesIntoArena(arena *[]byte, slabSize int, src []byte) []byte {
+func copyBytesIntoArena(arena *[]byte, chunkSize int, src []byte) []byte {
 	n := len(src)
 	a := *arena
 	if cap(a)-len(a) < n {
-		sz := slabSize
+		sz := chunkSize
 		if n > sz {
 			sz = n
 		}
@@ -1138,6 +1141,181 @@ func copyBytesIntoArena(arena *[]byte, slabSize int, src []byte) []byte {
 	a = append(a, src...)
 	*arena = a
 	return a[start : start+n : start+n]
+}
+
+func copyStringIntoArena(arena *[]byte, chunkSize int, src string) []byte {
+	n := len(src)
+	a := *arena
+	if cap(a)-len(a) < n {
+		sz := chunkSize
+		if n > sz {
+			sz = n
+		}
+		a = make([]byte, 0, sz)
+	}
+	start := len(a)
+	a = append(a, src...)
+	*arena = a
+	return a[start : start+n : start+n]
+}
+
+func encodeRowPrimaryKeyIDIntoArena(arena *[]byte, col RowColumnDef, v RowValue) ([]byte, error) {
+	need := 16
+	switch col.Type {
+	case RowColString:
+		need = len(v.String)
+	case RowColBytes:
+		need = len(v.Bytes)
+	case RowColBool:
+		need = 5
+	}
+	a := *arena
+	if cap(a)-len(a) < need {
+		sz := ingestParquetIDArenaSize
+		if need > sz {
+			sz = need
+		}
+		a = make([]byte, 0, sz)
+	}
+	start := len(a)
+	next, err := appendEncodedRowPrimaryKeyID(a, col, v)
+	if err != nil {
+		return nil, err
+	}
+	*arena = next
+	return next[start:len(next):len(next)], nil
+}
+
+type parquetStringArenaMark struct {
+	chunkIdx   int
+	offset     int
+	batchBytes int
+}
+
+// parquetStringArena packs per-batch RowColString values into chunked,
+// never-reallocating byte buffers so unsafe.String headers remain valid until
+// batch commit and detach cleanly on rotateAfterFlush().
+type parquetStringArena struct {
+	chunks       [][]byte
+	batchBytes   int
+	nextChunkCap int
+}
+
+func newParquetStringArena() parquetStringArena {
+	return parquetStringArena{
+		nextChunkCap: ingestParquetStringArenaMinChunk,
+	}
+}
+
+func (a *parquetStringArena) mark() parquetStringArenaMark {
+	if a == nil || len(a.chunks) == 0 {
+		return parquetStringArenaMark{chunkIdx: -1}
+	}
+	last := len(a.chunks) - 1
+	return parquetStringArenaMark{
+		chunkIdx:   last,
+		offset:     len(a.chunks[last]),
+		batchBytes: a.batchBytes,
+	}
+}
+
+func (a *parquetStringArena) rewind(m parquetStringArenaMark) {
+	if a == nil {
+		return
+	}
+	if m.chunkIdx < 0 {
+		clear(a.chunks)
+		a.chunks = a.chunks[:0]
+		a.batchBytes = 0
+		return
+	}
+	if m.chunkIdx < len(a.chunks) {
+		if m.chunkIdx+1 < len(a.chunks) {
+			clear(a.chunks[m.chunkIdx+1:])
+			a.chunks = a.chunks[:m.chunkIdx+1]
+		}
+		if m.offset <= len(a.chunks[m.chunkIdx]) {
+			a.chunks[m.chunkIdx] = a.chunks[m.chunkIdx][:m.offset]
+		}
+	}
+	a.batchBytes = m.batchBytes
+}
+
+func (a *parquetStringArena) copyBytes(src []byte) string {
+	n := len(src)
+	if n == 0 {
+		return ""
+	}
+	if a == nil {
+		return string(src)
+	}
+	var cur []byte
+	if len(a.chunks) > 0 {
+		cur = a.chunks[len(a.chunks)-1]
+	}
+	if cap(cur)-len(cur) < n {
+		sz := a.nextChunkCap
+		if sz < ingestParquetStringArenaMinChunk {
+			sz = ingestParquetStringArenaMinChunk
+		}
+		if len(a.chunks) > 0 {
+			doubled := cap(cur) * 2
+			if doubled > sz {
+				sz = doubled
+			}
+		}
+		if sz > ingestParquetStringArenaMaxChunk {
+			sz = ingestParquetStringArenaMaxChunk
+		}
+		if n > sz {
+			sz = n
+		}
+		cur = make([]byte, 0, sz)
+		a.chunks = append(a.chunks, cur)
+	}
+	last := len(a.chunks) - 1
+	start := len(cur)
+	end := start + n
+	cur = cur[:end]
+	copy(cur[start:end], src)
+	a.chunks[last] = cur
+	a.batchBytes += n
+	return unsafe.String(unsafe.SliceData(cur[start:end]), n)
+}
+
+func (a *parquetStringArena) resetKeepFirstChunk() {
+	if a == nil || len(a.chunks) == 0 {
+		return
+	}
+	if len(a.chunks) > 1 {
+		clear(a.chunks[1:])
+		a.chunks = a.chunks[:1]
+	}
+	if cap(a.chunks[0]) > ingestParquetStringArenaMaxChunk {
+		a.chunks[0] = nil
+		a.chunks = a.chunks[:0]
+	} else {
+		a.chunks[0] = a.chunks[0][:0]
+	}
+	a.batchBytes = 0
+}
+
+func (a *parquetStringArena) rotateAfterFlush() {
+	if a == nil {
+		return
+	}
+	if a.batchBytes > 0 {
+		next := a.batchBytes
+		if next < ingestParquetStringArenaMinChunk {
+			next = ingestParquetStringArenaMinChunk
+		}
+		if next > ingestParquetStringArenaMaxChunk {
+			next = ingestParquetStringArenaMaxChunk
+		}
+		a.nextChunkCap = next
+	}
+	a.chunks = nil
+	a.batchBytes = 0
 }
 
 type parquetRowArena struct {
@@ -1322,10 +1500,13 @@ func (w *ingestWorkerState) processParquetRowGroupRows(ctx context.Context, fs *
 		docArena       []byte
 		idArena        []byte
 		rowArena       parquetRowArena
+		strArena       parquetStringArena
+		singleRow      []RowValue
 		rowsRead       int64
 	)
 	if w.schema != nil {
 		rowArena = newParquetRowArena(plan.numSchemaCols, w.opts.BatchSize)
+		strArena = newParquetStringArena()
 	}
 	numDeclaredCols := len(plan.declaredCfg.Columns)
 
@@ -1374,21 +1555,59 @@ func (w *ingestWorkerState) processParquetRowGroupRows(ctx context.Context, fs *
 			}
 
 			if w.schema != nil {
-				rowVals := rowArena.alloc(plan.numSchemaCols)
-				id, approxBytes, convErr := w.decodeParquetRowSchema(plan, slots, pos, rowVals, &jsonScratch, &idScratch, &idArena)
-				if convErr != nil {
-					rowArena.discardLast(plan.numSchemaCols)
-					if w.opts.OnError == IngestFilesOnErrorIgnore {
-						w.rowsSkipped.Add(1)
-						continue
+				if w.canStreamPrebuiltRowSchema() {
+					if len(w.rows) > 0 {
+						if err := w.promoteBufferedRowsToDirectTD1D(); err != nil {
+							return err
+						}
+						rowArena.rotateAfterFlush()
+						strArena.rotateAfterFlush()
 					}
-					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
-				}
-				if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
-					return err
-				}
-				if len(w.rows) == 0 {
-					rowArena.rotateAfterFlush()
+					if singleRow == nil {
+						singleRow = make([]RowValue, plan.numSchemaCols)
+					}
+					for i := range singleRow {
+						singleRow[i] = RowNull()
+					}
+					strMark := strArena.mark()
+					id, approxBytes, convErr := w.decodeParquetRowSchema(plan, slots, pos, singleRow, &jsonScratch, &idScratch, &idArena, &strArena)
+					if convErr != nil {
+						strArena.rewind(strMark)
+						if w.opts.OnError == IngestFilesOnErrorIgnore {
+							w.rowsSkipped.Add(1)
+							continue
+						}
+						return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
+					}
+					err := w.appendRowDirectTD1D(ctx, id, singleRow, approxBytes)
+					strArena.resetKeepFirstChunk()
+					if err != nil {
+						return err
+					}
+					if w.pendingRowCount() == 0 {
+						idArena = nil
+					}
+				} else {
+					rowVals := rowArena.alloc(plan.numSchemaCols)
+					strMark := strArena.mark()
+					id, approxBytes, convErr := w.decodeParquetRowSchema(plan, slots, pos, rowVals, &jsonScratch, &idScratch, &idArena, &strArena)
+					if convErr != nil {
+						rowArena.discardLast(plan.numSchemaCols)
+						strArena.rewind(strMark)
+						if w.opts.OnError == IngestFilesOnErrorIgnore {
+							w.rowsSkipped.Add(1)
+							continue
+						}
+						return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
+					}
+					if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
+						return err
+					}
+					if w.pendingRowCount() == 0 {
+						rowArena.rotateAfterFlush()
+						strArena.rotateAfterFlush()
+						idArena = nil
+					}
 				}
 			} else if useDirectDeclared {
 				if len(w.ids) == 0 {
@@ -1873,6 +2092,24 @@ func (c *parquetFlatColumnCursor) resolveDictString(idx int32, interner *columnD
 	return s, nil
 }
 
+func (c *parquetFlatColumnCursor) resolveRowSchemaDictString(idx int32) (string, error) {
+	dictLen := c.dict.Len()
+	if idx < 0 || int(idx) >= dictLen {
+		return "", errParquetShortColumnPage
+	}
+	if len(c.dictReady) < dictLen {
+		c.dictStrs = make([]string, dictLen)
+		c.dictReady = make([]bool, dictLen)
+	}
+	if c.dictReady[idx] {
+		return c.dictStrs[idx], nil
+	}
+	s := string(c.dict.Index(idx).ByteArray())
+	c.dictStrs[idx] = s
+	c.dictReady[idx] = true
+	return s, nil
+}
+
 // decodeDeclaredValueFast decodes the current row from c directly into a
 // columnDeclaredValue without parquet.Value boxing on common scalar types.
 func (c *parquetFlatColumnCursor) decodeDeclaredValueFast(
@@ -2075,10 +2312,13 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 		docArena       []byte
 		idArena        []byte
 		rowArena       parquetRowArena
+		strArena       parquetStringArena
+		singleRow      []RowValue
 		rowsRead       int64
 	)
 	if w.schema != nil {
 		rowArena = newParquetRowArena(plan.numSchemaCols, w.opts.BatchSize)
+		strArena = newParquetStringArena()
 	}
 	numDeclaredCols := len(plan.declaredCfg.Columns)
 
@@ -2154,27 +2394,71 @@ func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Conte
 		}
 
 		if w.schema != nil {
-			rowVals := rowArena.alloc(plan.numSchemaCols)
-			id, approxBytes, convErr := w.decodeParquetFlatRowSchema(plan, cursors, rowsRead, rowVals, &jsonScratch, &idScratch, &idArena)
-			if convErr != nil {
-				rowArena.discardLast(plan.numSchemaCols)
-				if errors.Is(convErr, errParquetShortColumnPage) {
-					return handleReadErr(convErr)
-				}
-				if w.opts.OnError == IngestFilesOnErrorIgnore {
-					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
-						return handleReadErr(skipErr)
+			if w.canStreamPrebuiltRowSchema() {
+				if len(w.rows) > 0 {
+					if err := w.promoteBufferedRowsToDirectTD1D(); err != nil {
+						return err
 					}
-					w.rowsSkipped.Add(1)
-					continue
+					rowArena.rotateAfterFlush()
+					strArena.rotateAfterFlush()
 				}
-				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
-			}
-			if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
-				return err
-			}
-			if len(w.rows) == 0 {
-				rowArena.rotateAfterFlush()
+				if singleRow == nil {
+					singleRow = make([]RowValue, plan.numSchemaCols)
+				}
+				for i := range singleRow {
+					singleRow[i] = RowNull()
+				}
+				strMark := strArena.mark()
+				id, approxBytes, convErr := w.decodeParquetFlatRowSchema(plan, cursors, rowsRead, singleRow, &jsonScratch, &idScratch, &idArena, &strArena)
+				if convErr != nil {
+					strArena.rewind(strMark)
+					if errors.Is(convErr, errParquetShortColumnPage) {
+						return handleReadErr(convErr)
+					}
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+							return handleReadErr(skipErr)
+						}
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
+				}
+				err := w.appendRowDirectTD1D(ctx, id, singleRow, approxBytes)
+				strArena.resetKeepFirstChunk()
+				if err != nil {
+					return err
+				}
+				if w.pendingRowCount() == 0 {
+					idArena = nil
+				}
+			} else {
+				rowVals := rowArena.alloc(plan.numSchemaCols)
+				strMark := strArena.mark()
+				id, approxBytes, convErr := w.decodeParquetFlatRowSchema(plan, cursors, rowsRead, rowVals, &jsonScratch, &idScratch, &idArena, &strArena)
+				if convErr != nil {
+					rowArena.discardLast(plan.numSchemaCols)
+					strArena.rewind(strMark)
+					if errors.Is(convErr, errParquetShortColumnPage) {
+						return handleReadErr(convErr)
+					}
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+							return handleReadErr(skipErr)
+						}
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
+				}
+				if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
+					return err
+				}
+				if w.pendingRowCount() == 0 {
+					rowArena.rotateAfterFlush()
+					strArena.rotateAfterFlush()
+					idArena = nil
+				}
 			}
 		} else if useDirectDeclared && omitJSON {
 			if len(w.ids) == 0 {
@@ -2279,6 +2563,7 @@ func (w *ingestWorkerState) decodeParquetFlatRowSchema(
 	jsonScratch *[]byte,
 	idScratch *[]byte,
 	idArena *[]byte,
+	strArena *parquetStringArena,
 ) ([]byte, int64, error) {
 	m := w.rowMapping
 	var (
@@ -2303,7 +2588,7 @@ func (w *ingestWorkerState) decodeParquetFlatRowSchema(
 		}
 
 		sc := m.schema.Columns[si]
-		rv, valBytes, err := decodeParquetFlatNodeToRowValue(node, sc, cursors, rowNum, jsonScratch)
+		rv, valBytes, err := decodeParquetFlatNodeToRowValue(node, sc, cursors, rowNum, jsonScratch, strArena)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -2317,7 +2602,8 @@ func (w *ingestWorkerState) decodeParquetFlatRowSchema(
 			switch sc.Type {
 			case RowColString:
 				if rv.String != "" {
-					explicitID = []byte(rv.String)
+					*idScratch = append((*idScratch)[:0], rv.String...)
+					explicitID = *idScratch
 				}
 			case RowColInt64:
 				*idScratch = strconv.AppendInt((*idScratch)[:0], rv.Int64, 10)
@@ -2388,6 +2674,7 @@ func decodeParquetFlatNodeToRowValue(
 	cursors []parquetFlatColumnCursor,
 	rowNum int64,
 	jsonScratch *[]byte,
+	strArena *parquetStringArena,
 ) (RowValue, int64, error) {
 	if n.firstSlot < 0 {
 		return RowNull(), 0, nil
@@ -2405,6 +2692,119 @@ func decodeParquetFlatNodeToRowValue(
 		return RowNull(), 0, nil
 	}
 	if n.kind == pqNodeLeaf {
+		if n.logical != pqLogNull {
+			cur := &cursors[n.slotIdx]
+			switch sc.Type {
+			case RowColString:
+				if (n.physKind == parquet.ByteArray || n.physKind == parquet.FixedLenByteArray) &&
+					(n.logical == pqLogString || n.logical == pqLogJSON || n.logical == pqLogNone) {
+					switch cur.mode {
+					case pqFlatModeByteArray:
+						cur.consumedRow = rowNum
+						if cur.defLevels != nil && cur.defLevels[cur.pagePos] < cur.maxDef {
+							cur.pagePos++
+							return RowNull(), 0, nil
+						}
+						cur.pagePos++
+						if cur.nonNullIx+1 >= len(cur.baOffsets) {
+							return RowValue{}, 0, errParquetShortColumnPage
+						}
+						start := cur.baOffsets[cur.nonNullIx]
+						end := cur.baOffsets[cur.nonNullIx+1]
+						cur.nonNullIx++
+						if start > end || int(end) > len(cur.baData) {
+							return RowValue{}, 0, errParquetShortColumnPage
+						}
+						s := strArena.copyBytes(cur.baData[start:end])
+						return RowString(s), int64(len(s)), nil
+					case pqFlatModeDictInt32:
+						cur.consumedRow = rowNum
+						if cur.defLevels != nil && cur.defLevels[cur.pagePos] < cur.maxDef {
+							cur.pagePos++
+							return RowNull(), 0, nil
+						}
+						cur.pagePos++
+						if cur.nonNullIx >= len(cur.dictIdxs) {
+							return RowValue{}, 0, errParquetShortColumnPage
+						}
+						idx := cur.dictIdxs[cur.nonNullIx]
+						cur.nonNullIx++
+						s, err := cur.resolveRowSchemaDictString(idx)
+						if err != nil {
+							return RowValue{}, 0, err
+						}
+						return RowString(s), int64(len(s)), nil
+					}
+				}
+			case RowColInt64:
+				if n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+					switch cur.mode {
+					case pqFlatModeInt64:
+						cur.consumedRow = rowNum
+						if cur.defLevels != nil && cur.defLevels[cur.pagePos] < cur.maxDef {
+							cur.pagePos++
+							return RowNull(), 0, nil
+						}
+						cur.pagePos++
+						if cur.nonNullIx >= len(cur.int64s) {
+							return RowValue{}, 0, errParquetShortColumnPage
+						}
+						v := cur.int64s[cur.nonNullIx]
+						cur.nonNullIx++
+						return RowInt64(v), 8, nil
+					case pqFlatModeInt32:
+						cur.consumedRow = rowNum
+						if cur.defLevels != nil && cur.defLevels[cur.pagePos] < cur.maxDef {
+							cur.pagePos++
+							return RowNull(), 0, nil
+						}
+						cur.pagePos++
+						if cur.nonNullIx >= len(cur.int32s) {
+							return RowValue{}, 0, errParquetShortColumnPage
+						}
+						v := int64(cur.int32s[cur.nonNullIx])
+						cur.nonNullIx++
+						return RowInt64(v), 8, nil
+					}
+				}
+			case RowColFloat64:
+				if n.logical == pqLogNone && cur.mode == pqFlatModeDouble {
+					cur.consumedRow = rowNum
+					if cur.defLevels != nil && cur.defLevels[cur.pagePos] < cur.maxDef {
+						cur.pagePos++
+						return RowNull(), 0, nil
+					}
+					cur.pagePos++
+					if cur.nonNullIx >= len(cur.doubles) {
+						return RowValue{}, 0, errParquetShortColumnPage
+					}
+					f := cur.doubles[cur.nonNullIx]
+					cur.nonNullIx++
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						if sc.Nullable {
+							return RowNull(), 0, nil
+						}
+						return RowValue{}, 0, fmt.Errorf("column %q non-finite float64 in NOT NULL column", sc.Name)
+					}
+					return RowFloat64(f), 8, nil
+				}
+			case RowColBool:
+				if cur.mode == pqFlatModeBool {
+					cur.consumedRow = rowNum
+					if cur.defLevels != nil && cur.defLevels[cur.pagePos] < cur.maxDef {
+						cur.pagePos++
+						return RowNull(), 0, nil
+					}
+					cur.pagePos++
+					if err := cur.ensureBoolBuf(); err != nil {
+						return RowValue{}, 0, err
+					}
+					b := cur.boolBuf[cur.boolOff]
+					cur.boolOff++
+					return RowBool(b), 1, nil
+				}
+			}
+		}
 		v, isNull, err := cursors[n.slotIdx].readParquetValue(rowNum)
 		if err != nil {
 			return RowValue{}, 0, err
@@ -2412,7 +2812,7 @@ func decodeParquetFlatNodeToRowValue(
 		if isNull {
 			return RowNull(), 0, nil
 		}
-		return decodeParquetLeafToRowValue(n, v, sc, jsonScratch)
+		return decodeParquetLeafToRowValue(n, v, sc, jsonScratch, strArena)
 	}
 	buf, err := appendParquetFlatNodeJSON((*jsonScratch)[:0], n, cursors, rowNum)
 	if err != nil {
@@ -2425,7 +2825,7 @@ func decodeParquetFlatNodeToRowValue(
 		copy(cp, buf)
 		return RowJSON(cp), int64(len(cp)), nil
 	case RowColString:
-		s := string(buf)
+		s := strArena.copyBytes(buf)
 		return RowString(s), int64(len(s)), nil
 	case RowColBytes:
 		cp := make([]byte, len(buf))
@@ -2873,6 +3273,7 @@ func (w *ingestWorkerState) decodeParquetRowSchema(
 	jsonScratch *[]byte,
 	idScratch *[]byte,
 	idArena *[]byte,
+	strArena *parquetStringArena,
 ) ([]byte, int64, error) {
 	m := w.rowMapping
 	var (
@@ -2898,7 +3299,7 @@ func (w *ingestWorkerState) decodeParquetRowSchema(
 		}
 
 		sc := m.schema.Columns[si]
-		rv, valBytes, err := decodeParquetNodeToRowValue(node, sc, slots, pos, jsonScratch)
+		rv, valBytes, err := decodeParquetNodeToRowValue(node, sc, slots, pos, jsonScratch, strArena)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -2912,7 +3313,8 @@ func (w *ingestWorkerState) decodeParquetRowSchema(
 			switch sc.Type {
 			case RowColString:
 				if rv.String != "" {
-					explicitID = []byte(rv.String)
+					*idScratch = append((*idScratch)[:0], rv.String...)
+					explicitID = *idScratch
 				}
 			case RowColInt64:
 				*idScratch = strconv.AppendInt((*idScratch)[:0], rv.Int64, 10)
@@ -2950,10 +3352,10 @@ func (w *ingestWorkerState) deriveParquetRowSchemaID(explicitID []byte, row []Ro
 			return nil, fmt.Errorf("primary key column %q cannot be NULL", pkCol.Name)
 		}
 		if m.schema.OrderedPrimaryKeyIDs || pkCol.Name != "_id" {
-			return EncodeRowPrimaryKeyID(pkCol, v)
+			return encodeRowPrimaryKeyIDIntoArena(idArena, pkCol, v)
 		}
 		if v.String != "" {
-			return copyBytesIntoArena(idArena, ingestParquetIDArenaSize, []byte(v.String)), nil
+			return copyStringIntoArena(idArena, ingestParquetIDArenaSize, v.String), nil
 		}
 	}
 	if len(explicitID) > 0 {
@@ -2962,7 +3364,7 @@ func (w *ingestWorkerState) deriveParquetRowSchemaID(explicitID []byte, row []Ro
 	if m.idSchemaIdx >= 0 && !row[m.idSchemaIdx].IsNull {
 		v := row[m.idSchemaIdx]
 		if v.String != "" {
-			return copyBytesIntoArena(idArena, ingestParquetIDArenaSize, []byte(v.String)), nil
+			return copyStringIntoArena(idArena, ingestParquetIDArenaSize, v.String), nil
 		}
 	}
 	return w.nextGeneratedIDFromArena(idArena), nil
@@ -2974,6 +3376,7 @@ func decodeParquetNodeToRowValue(
 	slots [][]parquet.Value,
 	pos []int,
 	jsonScratch *[]byte,
+	strArena *parquetStringArena,
 ) (RowValue, int64, error) {
 	if n.firstSlot < 0 {
 		return RowNull(), 0, nil
@@ -2994,7 +3397,7 @@ func decodeParquetNodeToRowValue(
 		if v0.IsNull() {
 			return RowNull(), 0, nil
 		}
-		return decodeParquetLeafToRowValue(n, v0, sc, jsonScratch)
+		return decodeParquetLeafToRowValue(n, v0, sc, jsonScratch, strArena)
 	}
 
 	// Non-leaf node (GROUP, LIST, MAP).
@@ -3013,7 +3416,7 @@ func decodeParquetNodeToRowValue(
 		copy(cp, buf)
 		return RowJSON(cp), int64(len(cp)), nil
 	case RowColString:
-		s := string(buf)
+		s := strArena.copyBytes(buf)
 		return RowString(s), int64(len(s)), nil
 	case RowColBytes:
 		cp := make([]byte, len(buf))
@@ -3138,7 +3541,7 @@ func decodeParquetListToFloat32Vector(n *parquetNode, colName string, slots [][]
 	return RowFloat32Vector(vec), int64(len(vec) * 4), nil
 }
 
-func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDef, scratch *[]byte) (RowValue, int64, error) {
+func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDef, scratch *[]byte, strArena *parquetStringArena) (RowValue, int64, error) {
 	if n.logical == pqLogNull {
 		return RowNull(), 0, nil
 	}
@@ -3293,9 +3696,14 @@ func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDe
 		}
 
 	case RowColString:
+		if (n.physKind == parquet.ByteArray || n.physKind == parquet.FixedLenByteArray) &&
+			(n.logical == pqLogString || n.logical == pqLogJSON || n.logical == pqLogNone) {
+			s := strArena.copyBytes(v.ByteArray())
+			return RowString(s), int64(len(s)), nil
+		}
 		buf := appendParquetLeafAsPlainString((*scratch)[:0], n, v)
 		*scratch = buf
-		s := string(buf)
+		s := strArena.copyBytes(buf)
 		return RowString(s), int64(len(s)), nil
 
 	case RowColJSON:

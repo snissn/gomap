@@ -76,13 +76,116 @@ type RowSchema struct {
 
 const rowPKLowerHexDigits = "0123456789abcdef"
 
-func encodeOrderedUint64Hex(u uint64) []byte {
-	var buf [16]byte
+func encodeOrderedUint64HexInto(buf *[16]byte, u uint64) {
 	for i := 15; i >= 0; i-- {
 		buf[i] = rowPKLowerHexDigits[u&0xf]
 		u >>= 4
 	}
+}
+
+func encodeOrderedUint64Hex(u uint64) []byte {
+	var buf [16]byte
+	encodeOrderedUint64HexInto(&buf, u)
 	return buf[:]
+}
+
+func orderedFloat64Bits(f float64) uint64 {
+	if f == 0 {
+		f = 0 // canonicalize -0.0 to +0.0 so SQL-equal zeroes map to one ID
+	}
+	bits := math.Float64bits(f)
+	if bits&(uint64(1)<<63) != 0 {
+		return ^bits
+	}
+	return bits ^ (uint64(1) << 63)
+}
+
+func appendEncodedRowPrimaryKeyID(dst []byte, col RowColumnDef, v RowValue) ([]byte, error) {
+	label := "ID column"
+	if col.PrimaryKey {
+		label = "PRIMARY KEY column"
+	}
+	if v.IsNull {
+		return dst, fmt.Errorf("collections: %s %q cannot be NULL", label, col.Name)
+	}
+	switch col.Type {
+	case RowColInt64:
+		var buf [16]byte
+		encodeOrderedUint64HexInto(&buf, uint64(v.Int64)^(uint64(1)<<63))
+		return append(dst, buf[:]...), nil
+	case RowColUint64:
+		var buf [16]byte
+		encodeOrderedUint64HexInto(&buf, v.Uint64)
+		return append(dst, buf[:]...), nil
+	case RowColString:
+		if len(v.String) == 0 {
+			return dst, fmt.Errorf("collections: %s %q cannot be empty", label, col.Name)
+		}
+		return append(dst, v.String...), nil
+	case RowColBytes:
+		if len(v.Bytes) == 0 {
+			return dst, fmt.Errorf("collections: %s %q cannot be empty", label, col.Name)
+		}
+		return append(dst, v.Bytes...), nil
+	case RowColFloat64:
+		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
+			return dst, fmt.Errorf("collections: %s %q cannot be NaN or Inf", label, col.Name)
+		}
+		var buf [16]byte
+		encodeOrderedUint64HexInto(&buf, orderedFloat64Bits(v.Float64))
+		return append(dst, buf[:]...), nil
+	case RowColBool:
+		if v.Bool {
+			return append(dst, "true"...), nil
+		}
+		return append(dst, "false"...), nil
+	default:
+		return dst, fmt.Errorf("collections: %s %q of type %s cannot be converted to row ID", label, col.Name, col.Type)
+	}
+}
+
+func equalEncodedRowPrimaryKeyID(id []byte, col RowColumnDef, v RowValue) (bool, error) {
+	label := "ID column"
+	if col.PrimaryKey {
+		label = "PRIMARY KEY column"
+	}
+	if v.IsNull {
+		return false, fmt.Errorf("collections: %s %q cannot be NULL", label, col.Name)
+	}
+	switch col.Type {
+	case RowColInt64:
+		var buf [16]byte
+		encodeOrderedUint64HexInto(&buf, uint64(v.Int64)^(uint64(1)<<63))
+		return bytes.Equal(id, buf[:]), nil
+	case RowColUint64:
+		var buf [16]byte
+		encodeOrderedUint64HexInto(&buf, v.Uint64)
+		return bytes.Equal(id, buf[:]), nil
+	case RowColString:
+		if len(v.String) == 0 {
+			return false, fmt.Errorf("collections: %s %q cannot be empty", label, col.Name)
+		}
+		return len(id) == len(v.String) && string(id) == v.String, nil
+	case RowColBytes:
+		if len(v.Bytes) == 0 {
+			return false, fmt.Errorf("collections: %s %q cannot be empty", label, col.Name)
+		}
+		return bytes.Equal(id, v.Bytes), nil
+	case RowColFloat64:
+		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
+			return false, fmt.Errorf("collections: %s %q cannot be NaN or Inf", label, col.Name)
+		}
+		var buf [16]byte
+		encodeOrderedUint64HexInto(&buf, orderedFloat64Bits(v.Float64))
+		return bytes.Equal(id, buf[:]), nil
+	case RowColBool:
+		if v.Bool {
+			return string(id) == "true", nil
+		}
+		return string(id) == "false", nil
+	default:
+		return false, fmt.Errorf("collections: %s %q of type %s cannot be converted to row ID", label, col.Name, col.Type)
+	}
 }
 
 // EncodeRowPrimaryKeyID encodes a non-null RowSchema primary key (or declared
@@ -722,6 +825,611 @@ func (c *Collection) InsertRowBatchContext(ctx context.Context, ids [][]byte, ro
 	return c.insertRowBatchUnchecked(ids, rows)
 }
 
+func validateRowBatchAndEstimateSize(compiled *compiledRowSchema, ids [][]byte, rows [][]RowValue) (int, error) {
+	numCols := len(compiled.schema.Columns)
+	totalEst := 0
+	for rowIdx, row := range rows {
+		if len(ids[rowIdx]) == 0 {
+			return 0, fmt.Errorf("collections: InsertRowBatch row[%d] has empty id", rowIdx)
+		}
+		if len(row) != numCols {
+			return 0, fmt.Errorf("collections: InsertRowBatch row[%d] has %d columns, want %d", rowIdx, len(row), numCols)
+		}
+		for colIdx, col := range compiled.schema.Columns {
+			if err := validateRowColumnValue(col, row[colIdx]); err != nil {
+				return 0, fmt.Errorf("row[%d]: %w", rowIdx, err)
+			}
+		}
+		if compiled.schema.OrderedPrimaryKeyIDs && compiled.pkColIdx >= 0 {
+			pkCol := compiled.schema.Columns[compiled.pkColIdx]
+			match, err := equalEncodedRowPrimaryKeyID(ids[rowIdx], pkCol, row[compiled.pkColIdx])
+			if err != nil {
+				return 0, fmt.Errorf("row[%d]: %w", rowIdx, err)
+			}
+			if !match {
+				expectedID, _ := EncodeRowPrimaryKeyID(pkCol, row[compiled.pkColIdx])
+				return 0, fmt.Errorf("collections: InsertRowBatch row[%d] id %q conflicts with ordered_primary_key_ids encoding %q for column %q", rowIdx, string(ids[rowIdx]), string(expectedID), pkCol.Name)
+			}
+		}
+		totalEst += estimateRowEncodedSize(compiled, row)
+	}
+	return totalEst, nil
+}
+
+func encodeSlottedTD1DRows(compiled *compiledRowSchema, tid uint64, rows [][]RowValue, order []int, totalEst int) ([][]byte, int64, error) {
+	numCols := len(compiled.schema.Columns)
+	docs := make([][]byte, len(rows))
+	arena := make([]byte, 0, totalEst)
+
+	var hdrBuf [16]byte
+	hdr := append(hdrBuf[:0], templateV1StoredMagic...)
+	hdr = append(hdr, td1sSlottedRootSentinel)
+	hdr = appendTemplateV1Uvarint(hdr, tid)
+
+	var stackOffsets [32]int
+	var offsets []int
+	if numCols-1 <= len(stackOffsets) {
+		offsets = stackOffsets[:numCols-1]
+	} else {
+		offsets = make([]int, numCols-1)
+	}
+	valBuf := make([]byte, 0, totalEst/len(rows)+64)
+
+	var storedBytes int64
+	var err error
+	for dstIdx := range rows {
+		srcIdx := dstIdx
+		if order != nil {
+			srcIdx = order[dstIdx]
+		}
+		row := rows[srcIdx]
+		valBuf = valBuf[:0]
+		for slotIdx := 0; slotIdx < numCols; slotIdx++ {
+			if slotIdx > 0 {
+				offsets[slotIdx-1] = len(valBuf)
+			}
+			colIdx := compiled.sortedToCol[slotIdx]
+			valBuf, err = appendEncodedRowColumnValue(valBuf, compiled.schema.Columns[colIdx], row[colIdx], nil)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		docStart := len(arena)
+		arena = append(arena, hdr...)
+		arena = td1sAppendSlottedPayload(arena, numCols, offsets, valBuf)
+		docs[dstIdx] = arena[docStart:len(arena):len(arena)]
+		storedBytes += int64(len(docs[dstIdx]))
+	}
+	return docs, storedBytes, nil
+}
+
+type ingestPrebuiltRowSchemaBatch struct {
+	meta        CollectionMeta
+	compiled    *compiledRowSchema
+	templateID  uint64
+	ids         [][]byte
+	docs        [][]byte
+	storedBytes int64
+}
+
+const rowSchemaPrebuiltChunkSize = 512 << 10
+
+// rowSchemaDirectEncoder streams validated RowSchema rows directly into
+// chunked, never-reallocating slotted TD1D buffers without materializing a
+// per-batch [][]RowValue array.
+type rowSchemaDirectEncoder struct {
+	meta        CollectionMeta
+	compiled    *compiledRowSchema
+	templateID  uint64
+	hdrBuf      [16]byte
+	hdrLen      int
+	offsets     []int
+	valBuf      []byte
+	docBuf      []byte
+	curChunk    []byte
+	ids         [][]byte
+	docs        [][]byte
+	storedBytes int64
+	presorted   bool
+}
+
+func (e *rowSchemaDirectEncoder) init(meta CollectionMeta, compiled *compiledRowSchema, tid uint64) {
+	if e.compiled == compiled && e.templateID == tid && e.hdrLen > 0 {
+		return
+	}
+	e.meta = preparedInsertSchemaMeta(meta)
+	e.compiled = compiled
+	e.templateID = tid
+	hdr := append(e.hdrBuf[:0], templateV1StoredMagic...)
+	hdr = append(hdr, td1sSlottedRootSentinel)
+	hdr = appendTemplateV1Uvarint(hdr, tid)
+	e.hdrLen = len(hdr)
+	numCols := len(compiled.schema.Columns)
+	if numCols > 1 {
+		if cap(e.offsets) < numCols-1 {
+			e.offsets = make([]int, numCols-1)
+		} else {
+			e.offsets = e.offsets[:numCols-1]
+		}
+	} else {
+		e.offsets = e.offsets[:0]
+	}
+	if len(e.ids) == 0 {
+		e.presorted = true
+	}
+}
+
+func (e *rowSchemaDirectEncoder) len() int {
+	return len(e.ids)
+}
+
+func (e *rowSchemaDirectEncoder) appendRow(id []byte, row []RowValue) (int64, error) {
+	compiled := e.compiled
+	numCols := len(compiled.schema.Columns)
+	rowIdx := len(e.ids)
+	if len(id) == 0 {
+		return 0, fmt.Errorf("collections: InsertRowBatch row[%d] has empty id", rowIdx)
+	}
+	if len(row) != numCols {
+		return 0, fmt.Errorf("collections: InsertRowBatch row[%d] has %d columns, want %d", rowIdx, len(row), numCols)
+	}
+	for colIdx, col := range compiled.schema.Columns {
+		if err := validateRowColumnValue(col, row[colIdx]); err != nil {
+			return 0, fmt.Errorf("row[%d]: %w", rowIdx, err)
+		}
+	}
+	if compiled.schema.OrderedPrimaryKeyIDs && compiled.pkColIdx >= 0 {
+		pkCol := compiled.schema.Columns[compiled.pkColIdx]
+		match, err := equalEncodedRowPrimaryKeyID(id, pkCol, row[compiled.pkColIdx])
+		if err != nil {
+			return 0, fmt.Errorf("row[%d]: %w", rowIdx, err)
+		}
+		if !match {
+			expectedID, _ := EncodeRowPrimaryKeyID(pkCol, row[compiled.pkColIdx])
+			return 0, fmt.Errorf("collections: InsertRowBatch row[%d] id %q conflicts with ordered_primary_key_ids encoding %q for column %q", rowIdx, string(id), string(expectedID), pkCol.Name)
+		}
+	}
+
+	valBuf := e.valBuf[:0]
+	var err error
+	for slotIdx := 0; slotIdx < numCols; slotIdx++ {
+		if slotIdx > 0 {
+			e.offsets[slotIdx-1] = len(valBuf)
+		}
+		colIdx := compiled.sortedToCol[slotIdx]
+		valBuf, err = appendEncodedRowColumnValue(valBuf, compiled.schema.Columns[colIdx], row[colIdx], nil)
+		if err != nil {
+			return 0, err
+		}
+	}
+	e.valBuf = valBuf
+
+	docBuf := append(e.docBuf[:0], e.hdrBuf[:e.hdrLen]...)
+	docBuf = td1sAppendSlottedPayload(docBuf, numCols, e.offsets, valBuf)
+	e.docBuf = docBuf
+
+	docLen := len(docBuf)
+	cur := e.curChunk
+	if cap(cur)-len(cur) < docLen {
+		sz := rowSchemaPrebuiltChunkSize
+		if docLen > sz {
+			sz = docLen
+		}
+		cur = make([]byte, 0, sz)
+	}
+	start := len(cur)
+	end := start + docLen
+	cur = cur[:end]
+	copy(cur[start:end], docBuf)
+	e.curChunk = cur
+	doc := cur[start:end:end]
+
+	if rowIdx > 0 && e.presorted {
+		cmp := bytes.Compare(e.ids[rowIdx-1], id)
+		if cmp == 0 {
+			return 0, ErrDuplicateDocumentID
+		}
+		if cmp > 0 {
+			e.presorted = false
+		}
+	}
+	e.ids = append(e.ids, id)
+	e.docs = append(e.docs, doc)
+	e.storedBytes += int64(docLen)
+	return int64(docLen), nil
+}
+
+func (e *rowSchemaDirectEncoder) finish() (*ingestPrebuiltRowSchemaBatch, error) {
+	if len(e.ids) == 0 {
+		return nil, nil
+	}
+	ids := e.ids
+	docs := e.docs
+	storedBytes := e.storedBytes
+	presorted := e.presorted
+	e.ids = nil
+	e.docs = nil
+	e.curChunk = nil
+	e.storedBytes = 0
+	e.presorted = true
+
+	if !presorted {
+		order := make([]int, len(ids))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			return bytes.Compare(ids[a], ids[b])
+		})
+		for i := 1; i < len(order); i++ {
+			if bytes.Equal(ids[order[i-1]], ids[order[i]]) {
+				return nil, ErrDuplicateDocumentID
+			}
+		}
+		sortedIDs := make([][]byte, len(ids))
+		sortedDocs := make([][]byte, len(docs))
+		for i, srcIdx := range order {
+			sortedIDs[i] = ids[srcIdx]
+			sortedDocs[i] = docs[srcIdx]
+		}
+		ids = sortedIDs
+		docs = sortedDocs
+	}
+	return &ingestPrebuiltRowSchemaBatch{
+		meta:        e.meta,
+		compiled:    e.compiled,
+		templateID:  e.templateID,
+		ids:         ids,
+		docs:        docs,
+		storedBytes: storedBytes,
+	}, nil
+}
+
+func mergePrebuiltRowSchemaBatches(batches []*ingestPrebuiltRowSchemaBatch) (*ingestPrebuiltRowSchemaBatch, error) {
+	if len(batches) == 0 {
+		return nil, nil
+	}
+	if len(batches) == 1 {
+		return batches[0], nil
+	}
+	totalRows := 0
+	var totalStored int64
+	nonEmpty := make([]*ingestPrebuiltRowSchemaBatch, 0, len(batches))
+	for _, b := range batches {
+		if b == nil || len(b.ids) == 0 {
+			continue
+		}
+		nonEmpty = append(nonEmpty, b)
+		totalRows += len(b.ids)
+		totalStored += b.storedBytes
+	}
+	if len(nonEmpty) == 0 {
+		return nil, nil
+	}
+	if len(nonEmpty) == 1 {
+		return nonEmpty[0], nil
+	}
+
+	slices.SortFunc(nonEmpty, func(a, b *ingestPrebuiltRowSchemaBatch) int {
+		return bytes.Compare(a.ids[0], b.ids[0])
+	})
+	disjoint := true
+	for i := 1; i < len(nonEmpty); i++ {
+		prev := nonEmpty[i-1]
+		cur := nonEmpty[i]
+		cmp := bytes.Compare(prev.ids[len(prev.ids)-1], cur.ids[0])
+		if cmp == 0 {
+			return nil, ErrDuplicateDocumentID
+		}
+		if cmp > 0 {
+			disjoint = false
+			break
+		}
+	}
+
+	mergedIDs := make([][]byte, 0, totalRows)
+	mergedDocs := make([][]byte, 0, totalRows)
+	if disjoint {
+		for _, b := range nonEmpty {
+			mergedIDs = append(mergedIDs, b.ids...)
+			mergedDocs = append(mergedDocs, b.docs...)
+		}
+	} else {
+		// O(N log K) binary min-heap k-way merge over K pre-sorted batches.
+		type mergeCursor struct {
+			b   *ingestPrebuiltRowSchemaBatch
+			idx int
+		}
+		h := make([]mergeCursor, len(nonEmpty))
+		for i, b := range nonEmpty {
+			h[i] = mergeCursor{b: b, idx: 0}
+		}
+		siftDown := func(i int) {
+			n := len(h)
+			for {
+				left := 2*i + 1
+				if left >= n {
+					break
+				}
+				smallest := left
+				if right := left + 1; right < n && bytes.Compare(h[right].b.ids[h[right].idx], h[left].b.ids[h[left].idx]) < 0 {
+					smallest = right
+				}
+				if bytes.Compare(h[i].b.ids[h[i].idx], h[smallest].b.ids[h[smallest].idx]) <= 0 {
+					break
+				}
+				h[i], h[smallest] = h[smallest], h[i]
+				i = smallest
+			}
+		}
+		for i := len(h)/2 - 1; i >= 0; i-- {
+			siftDown(i)
+		}
+		var prevID []byte
+		for len(h) > 0 {
+			top := &h[0]
+			id := top.b.ids[top.idx]
+			if prevID != nil && bytes.Equal(prevID, id) {
+				return nil, ErrDuplicateDocumentID
+			}
+			prevID = id
+			mergedIDs = append(mergedIDs, id)
+			mergedDocs = append(mergedDocs, top.b.docs[top.idx])
+			top.idx++
+			if top.idx >= len(top.b.ids) {
+				last := len(h) - 1
+				h[0] = h[last]
+				h = h[:last]
+				if len(h) > 0 {
+					siftDown(0)
+				}
+			} else {
+				siftDown(0)
+			}
+		}
+	}
+
+	first := nonEmpty[0]
+	return &ingestPrebuiltRowSchemaBatch{
+		meta:        first.meta,
+		compiled:    first.compiled,
+		templateID:  first.templateID,
+		ids:         mergedIDs,
+		docs:        mergedDocs,
+		storedBytes: totalStored,
+	}, nil
+}
+
+func (c *Collection) canPrebuildRowSchemaBatch(meta CollectionMeta, compiled *compiledRowSchema) bool {
+	if c == nil || c.db == nil || c.nativeJSON != nil {
+		return false
+	}
+	if meta.Options.RowSchema == nil || compiled == nil || compiled.hasJSONColumn {
+		return false
+	}
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		return false
+	}
+	if columnStoreWriteEnabled(meta) {
+		return false
+	}
+	if len(meta.Indexes) != 0 || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
+		return false
+	}
+	if c.RLSEnabled() {
+		return false
+	}
+	if len(meta.Options.RowSchema.CheckConstraints) != 0 || len(meta.Options.RowSchema.ForeignKeys) != 0 {
+		return false
+	}
+	if c.manager != nil && c.manager.changeStreamEnabled() {
+		return false
+	}
+	return true
+}
+
+func (c *Collection) warmRowTemplateIDFromStore(compiled *compiledRowSchema) uint64 {
+	if c == nil || compiled == nil {
+		return 0
+	}
+	if tid := c.rowTemplateID.Load(); tid != 0 {
+		return tid
+	}
+	if c.db == nil || c.nativeJSON != nil {
+		return 0
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return 0
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil || catalog == nil {
+		return 0
+	}
+	var resolver templateV1Resolver
+	if rootID := catalog.rootID(collectionTemplateRootName(catalog.meta.Name)); rootID != 0 {
+		resolver = &templateV1SnapshotResolver{
+			snap:   snap,
+			rootID: rootID,
+		}
+	}
+	if c.writeDomain != nil {
+		runs, _, _, runErr := cloneBufferedTemplateV1RunsWithGeneration(c.writeDomain, catalog.meta.Name)
+		if runErr == nil && len(runs) > 0 {
+			defer resetCollectionTables(runs)
+			resolver = &templateV1BufferedRunsResolver{
+				runs:     runs,
+				fallback: resolver,
+			}
+		}
+	}
+	if resolver == nil {
+		return 0
+	}
+	tpl, err := resolver.lookupTemplateV1ByHash(compiled.templateHash)
+	if err != nil || tpl == nil || tpl.id == 0 {
+		return 0
+	}
+	c.storeRowTemplateID(tpl.id)
+	return tpl.id
+}
+
+func (c *Collection) preparePrebuiltRowSchemaBatch(
+	meta CollectionMeta,
+	compiled *compiledRowSchema,
+	tid uint64,
+	ids [][]byte,
+	rows [][]RowValue,
+) (*ingestPrebuiltRowSchemaBatch, error) {
+	if c == nil {
+		return nil, errCollectionNil
+	}
+	if compiled == nil || tid == 0 || compiled.hasJSONColumn {
+		return nil, ErrPreparedInsertIneligible
+	}
+	if len(ids) != len(rows) {
+		return nil, fmt.Errorf("collections: InsertRowBatch ids len=%d != rows len=%d", len(ids), len(rows))
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+
+	totalEst, err := validateRowBatchAndEstimateSize(compiled, ids, rows)
+	if err != nil {
+		return nil, err
+	}
+
+	presorted := true
+	for i := 1; i < len(ids); i++ {
+		cmp := bytes.Compare(ids[i-1], ids[i])
+		if cmp == 0 {
+			return nil, ErrDuplicateDocumentID
+		}
+		if cmp > 0 {
+			presorted = false
+			break
+		}
+	}
+	var order []int
+	var sortedIDs [][]byte
+	if presorted {
+		sortedIDs = ids
+	} else {
+		order = make([]int, len(ids))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			return bytes.Compare(ids[a], ids[b])
+		})
+		for i := 1; i < len(order); i++ {
+			if bytes.Equal(ids[order[i-1]], ids[order[i]]) {
+				return nil, ErrDuplicateDocumentID
+			}
+		}
+		sortedIDs = make([][]byte, len(ids))
+		for i, srcIdx := range order {
+			sortedIDs[i] = ids[srcIdx]
+		}
+	}
+
+	docs, storedBytes, err := encodeSlottedTD1DRows(compiled, tid, rows, order, totalEst)
+	if err != nil {
+		return nil, err
+	}
+	return &ingestPrebuiltRowSchemaBatch{
+		meta:        preparedInsertSchemaMeta(meta),
+		compiled:    compiled,
+		templateID:  tid,
+		ids:         sortedIDs,
+		docs:        docs,
+		storedBytes: storedBytes,
+	}, nil
+}
+
+func decodePrebuiltRowSchemaBatchToRows(prebuilt *ingestPrebuiltRowSchemaBatch) ([][]RowValue, error) {
+	if prebuilt == nil || prebuilt.compiled == nil {
+		return nil, errors.New("collections: prebuilt row schema batch is nil")
+	}
+	numRows := len(prebuilt.docs)
+	numCols := len(prebuilt.compiled.schema.Columns)
+	backing := make([]RowValue, numRows*numCols)
+	rows := make([][]RowValue, numRows)
+	for i, raw := range prebuilt.docs {
+		root, err := parseTemplateV1StoredDocument(raw)
+		if err != nil {
+			return nil, err
+		}
+		dst := backing[i*numCols : (i+1)*numCols : (i+1)*numCols]
+		if err := decodeCanonicalTD1DRow(prebuilt.compiled, root, nil, dst); err != nil {
+			return nil, err
+		}
+		rows[i] = dst
+	}
+	return rows, nil
+}
+
+func (c *Collection) commitPrebuiltRowSchemaBatch(ctx context.Context, prebuilt *ingestPrebuiltRowSchemaBatch) (InsertBatchStats, bool, error) {
+	if c == nil {
+		return InsertBatchStats{}, false, errCollectionNil
+	}
+	if prebuilt == nil || len(prebuilt.ids) == 0 {
+		return InsertBatchStats{}, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return InsertBatchStats{}, false, err
+	}
+	if hookPtr := ingestRowSchemaTestBeforeCommitHook.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)()
+	}
+
+	unlockSchema := c.lockCollectionSchemaRead()
+	meta := c.currentMeta()
+	liveCompiled, compErr := c.compiledRowSchema()
+	eligible := compErr == nil &&
+		c.canPrebuildRowSchemaBatch(meta, liveCompiled) &&
+		sameCollectionMeta(preparedInsertSchemaMeta(meta), prebuilt.meta) &&
+		prebuilt.templateID != 0 &&
+		c.rowTemplateID.Load() == prebuilt.templateID &&
+		liveCompiled.templateHash == prebuilt.compiled.templateHash &&
+		rowSchemaEqual(&liveCompiled.schema, &prebuilt.compiled.schema)
+	if !eligible {
+		unlockSchema()
+		ingestRowSchemaTestFallbackCommits.Add(1)
+		rows, decErr := decodePrebuiltRowSchemaBatchToRows(prebuilt)
+		if decErr != nil {
+			return InsertBatchStats{}, true, decErr
+		}
+		stats, insErr := c.InsertRowBatchContext(ctx, prebuilt.ids, rows)
+		return stats, true, insErr
+	}
+
+	defer unlockSchema()
+	admissionState := c.lockCollectionCommandWALAdmission()
+	admission := &admissionState
+	defer admission.unlock()
+	enc := &TemplateV1Encoder{
+		ids:      map[[32]byte]uint64{prebuilt.compiled.templateHash: prebuilt.templateID},
+		scope:    templateV1EncoderScopeForCollection(c),
+		hasScope: true,
+	}
+	_, err := c.insertBatchWithCommandWALIntentSchemaLocked(prebuilt.ids, prebuilt.docs, false, enc, nil, insertBatchExecutionOptions{
+		admission:        admission,
+		returnResultIDs:  false,
+		trustedRowSchema: true,
+	})
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err != nil {
+		return InsertBatchStats{}, false, err
+	}
+	return InsertBatchStats{
+		Rows:           len(prebuilt.ids),
+		StoredBytes:    prebuilt.storedBytes,
+		TemplateReused: true,
+	}, false, nil
+}
+
 func (c *Collection) insertRowBatchUnchecked(ids [][]byte, rows [][]RowValue) (InsertBatchStats, error) {
 	if c == nil {
 		return InsertBatchStats{}, errCollectionNil
@@ -737,69 +1445,18 @@ func (c *Collection) insertRowBatchUnchecked(ids [][]byte, rows [][]RowValue) (I
 		return InsertBatchStats{}, nil
 	}
 
-	numCols := len(compiled.schema.Columns)
-	totalEst := 0
-	for rowIdx, row := range rows {
-		if len(ids[rowIdx]) == 0 {
-			return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch row[%d] has empty id", rowIdx)
-		}
-		if len(row) != numCols {
-			return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch row[%d] has %d columns, want %d", rowIdx, len(row), numCols)
-		}
-		for colIdx, col := range compiled.schema.Columns {
-			if err := validateRowColumnValue(col, row[colIdx]); err != nil {
-				return InsertBatchStats{}, fmt.Errorf("row[%d]: %w", rowIdx, err)
-			}
-		}
-		if compiled.schema.OrderedPrimaryKeyIDs && compiled.pkColIdx >= 0 {
-			pkCol := compiled.schema.Columns[compiled.pkColIdx]
-			expectedID, err := EncodeRowPrimaryKeyID(pkCol, row[compiled.pkColIdx])
-			if err != nil {
-				return InsertBatchStats{}, fmt.Errorf("row[%d]: %w", rowIdx, err)
-			}
-			if !bytes.Equal(ids[rowIdx], expectedID) {
-				return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch row[%d] id %q conflicts with ordered_primary_key_ids encoding %q for column %q", rowIdx, string(ids[rowIdx]), string(expectedID), pkCol.Name)
-			}
-		}
-		totalEst += estimateRowEncodedSize(compiled, row)
+	totalEst, err := validateRowBatchAndEstimateSize(compiled, ids, rows)
+	if err != nil {
+		return InsertBatchStats{}, err
 	}
 
 	tid := c.rowTemplateID.Load()
-	docs := make([][]byte, len(rows))
-	var storedBytes int64
-
 	if tid != 0 && !compiled.hasJSONColumn {
 		// Fast path: directly emit slotted TD1D for every row into one contiguous
 		// arena slice (zero JSON, zero TD1H conversion, zero per-row allocs).
-		arena := make([]byte, 0, totalEst)
-		var stackOffsets [32]int
-		var offsets []int
-		if numCols-1 <= len(stackOffsets) {
-			offsets = stackOffsets[:numCols-1]
-		} else {
-			offsets = make([]int, numCols-1)
-		}
-		valBuf := make([]byte, 0, totalEst/len(rows)+64)
-
-		for rowIdx, row := range rows {
-			valBuf = valBuf[:0]
-			for slotIdx := 0; slotIdx < numCols; slotIdx++ {
-				if slotIdx > 0 {
-					offsets[slotIdx-1] = len(valBuf)
-				}
-				colIdx := compiled.sortedToCol[slotIdx]
-				valBuf, err = appendEncodedRowColumnValue(valBuf, compiled.schema.Columns[colIdx], row[colIdx], nil)
-				if err != nil {
-					return InsertBatchStats{}, err
-				}
-			}
-			docStart := len(arena)
-			arena = append(arena, templateV1StoredMagic...)
-			arena = append(arena, td1sSlottedRootSentinel)
-			arena = appendTemplateV1Uvarint(arena, tid)
-			arena = td1sAppendSlottedPayload(arena, numCols, offsets, valBuf)
-			docs[rowIdx] = arena[docStart:len(arena):len(arena)]
-			storedBytes += int64(len(docs[rowIdx]))
+		docs, storedBytes, err := encodeSlottedTD1DRows(compiled, tid, rows, nil, totalEst)
+		if err != nil {
+			return InsertBatchStats{}, err
 		}
 
 		enc := &TemplateV1Encoder{
@@ -819,12 +1476,16 @@ func (c *Collection) insertRowBatchUnchecked(ids [][]byte, rows [][]RowValue) (I
 
 	// Cold / JSON-column path: emit TD1I+TD1H for row 0 (and any row introducing
 	// nested JSON templates), TD1H for remaining rows, and learn the numeric ID.
+	numCols := len(compiled.schema.Columns)
+	docs := make([][]byte, len(rows))
+	var storedBytes int64
 	enc := &TemplateV1Encoder{}
 	arena := make([]byte, 0, totalEst+len(compiled.templateRecord.raw)+64)
+	valBuf := make([]byte, 0, totalEst/len(rows)+64)
 	for rowIdx, row := range rows {
 		var state templateV1BuildState
 		state.addRecord(compiled.templateRecord)
-		valBuf := make([]byte, 0, estimateRowEncodedSize(compiled, row))
+		valBuf = valBuf[:0]
 		valBuf = append(valBuf, templateV1InsertDocumentMagic...)
 		valBuf = append(valBuf, compiled.templateHash[:]...)
 		for slotIdx := 0; slotIdx < numCols; slotIdx++ {
