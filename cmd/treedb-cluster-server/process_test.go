@@ -58,10 +58,10 @@ func buildClusterServerBinary(t *testing.T) string {
 		binName += ".exe"
 	}
 	binPath := filepath.Join(t.TempDir(), binName)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", binPath, ".")
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", binPath, ".")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go build %s failed: %v\n%s", binaryName, err, string(out))
