@@ -116,3 +116,76 @@ func TestReadAheadWindow_ForwardReverseAndFailClosedCRC(t *testing.T) {
 		t.Fatalf("expected CRC corruption error through ReadAheadWindow, got nil")
 	}
 }
+
+// TestReadAheadWindow_MultiSegmentInterleavedNoThrash verifies that
+// ReadAheadWindow keeps warm per-segment slots when a scan interleaves reads
+// across multiple unmapped leaf_vlog segments (e.g. 3 segments), avoiding
+// per-record pread thrashing.
+func TestReadAheadWindow_MultiSegmentInterleavedNoThrash(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		segs      = 3
+		perSegRec = 40
+	)
+	files := make([]*File, segs)
+	ptrs := make([][]page.ValuePtr, segs)
+	wants := make([][][]byte, segs)
+	for s := 0; s < segs; s++ {
+		path := filepath.Join(dir, "value-l0-seg-"+string(rune('1'+s))+".log")
+		fileID, err := EncodeFileID(0, uint32(s+1))
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", s, err)
+		}
+		w, err := NewWriter(path, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", s, err)
+		}
+		ptrs[s] = make([]page.ValuePtr, perSegRec)
+		wants[s] = make([][]byte, perSegRec)
+		for i := 0; i < perSegRec; i++ {
+			val := bytes.Repeat([]byte{byte('A' + ((s*perSegRec + i) % 26))}, 1200)
+			wants[s][i] = val
+			ptr, err := w.Append(0, nil, uint64(s*1000+i+1), val)
+			if err != nil {
+				_ = w.Close()
+				t.Fatalf("Append(%d,%d): %v", s, i, err)
+			}
+			ptrs[s][i] = ptr
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", s, err)
+		}
+		raw, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open(%d): %v", s, err)
+		}
+		defer raw.Close()
+		vf := &File{ID: fileID, Path: path, File: raw}
+		vf.currentWritable.Store(true)
+		files[s] = vf
+	}
+
+	var win ReadAheadWindow
+	dst := make([]byte, 0, 4096)
+	// Strictly interleave: seg0[0], seg1[0], seg2[0], seg0[1], seg1[1], ...
+	for i := 0; i < perSegRec; i++ {
+		for s := 0; s < segs; s++ {
+			got, _, err := files[s].ReadUnsafeToWithWindow(ptrs[s][i], true, dst[:0], &win)
+			if err != nil {
+				t.Fatalf("interleaved ReadUnsafeToWithWindow(seg=%d, i=%d): %v", s, i, err)
+			}
+			if !bytes.Equal(got, wants[s][i]) {
+				t.Fatalf("interleaved mismatch(seg=%d, i=%d)", s, i)
+			}
+		}
+	}
+	// With a 1-slot window, 120 strictly interleaved reads would issue 120
+	// ReadAt calls. With 4 x 64 KiB slots, 3 segments x ~50 KiB each need <= 6
+	// total ReadAt calls.
+	if win.Reads() > 6 {
+		t.Fatalf("interleaved 3-segment scan issued %d ReadAt calls for %d records, want <= 6", win.Reads(), segs*perSegRec)
+	}
+	if win.Hits() < segs*perSegRec-6 {
+		t.Fatalf("interleaved 3-segment scan hits=%d, want >= %d", win.Hits(), segs*perSegRec-6)
+	}
+}

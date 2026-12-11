@@ -2,32 +2,45 @@ package valuelog
 
 import "io"
 
-const defaultReadAheadWindowBytes = 128 << 10 // 128 KiB
+const (
+	readAheadWindowSlots        = 4
+	readAheadWindowSlotBytes    = 128 << 10                                       // 128 KiB per slot
+	defaultReadAheadWindowBytes = readAheadWindowSlots * readAheadWindowSlotBytes // 512 KiB total
+)
 
-// ReadAheadWindow is a bounded, caller-owned sequential read-ahead buffer for
-// unmapped value-log ReadAt paths (such as scan iterators reading leaf_vlog
-// segments when CurrentWritableMmap=false). It supports both forward and
-// reverse scans, is not concurrency-safe, and must be Reset before reuse.
-type ReadAheadWindow struct {
+type readAheadWindowSlot struct {
 	fileID uint32
 	base   io.ReaderAt
 	start  int64
 	end    int64
+	tick   uint64
+}
+
+// ReadAheadWindow is a bounded, caller-owned multi-slot sequential read-ahead
+// buffer (4 x 128 KiB = 512 KiB contiguous backing) for unmapped value-log
+// ReadAt paths (such as scan iterators reading leaf_vlog segments when
+// CurrentWritableMmap=false). Maintaining 4 segment slots prevents thrashing
+// when a sorted B+Tree scan alternates across multiple leaf_vlog segments.
+// It supports both forward and reverse scans, is not concurrency-safe, and
+// must be Reset before reuse.
+type ReadAheadWindow struct {
+	slots  [readAheadWindowSlots]readAheadWindowSlot
+	active int
+	clock  uint64
 	buf    []byte
 	reads  uint64
 	hits   uint64
 }
 
-// Reset clears the cached range and file binding while optionally preserving
-// the backing slice for pooled iterator reuse.
+// Reset clears all cached ranges and file bindings while preserving the
+// contiguous backing slice for pooled iterator reuse.
 func (w *ReadAheadWindow) Reset() {
 	if w == nil {
 		return
 	}
-	w.fileID = 0
-	w.base = nil
-	w.start = 0
-	w.end = 0
+	clear(w.slots[:])
+	w.active = 0
+	w.clock = 0
 }
 
 // ReleaseBacking returns the backing buffer for pool retention and resets the
@@ -73,79 +86,107 @@ func (w *ReadAheadWindow) Name() string {
 	if w == nil {
 		return ""
 	}
-	return readerAtName(w.base)
+	return readerAtName(w.slots[w.active].base)
 }
 
 func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 	if w == nil || base == nil {
 		return base
 	}
-	if w.fileID != fileID || w.base != base {
-		w.fileID = fileID
-		w.base = base
-		w.start = 0
-		w.end = 0
+	w.clock++
+	// Fast path: already bound to active slot.
+	if s := &w.slots[w.active]; s.base == base && s.fileID == fileID {
+		s.tick = w.clock
+		return w
+	}
+	// Check other slots for an existing warm window for this segment.
+	evict := 0
+	evictTick := ^uint64(0)
+	for i := range w.slots {
+		s := &w.slots[i]
+		if s.base == base && s.fileID == fileID {
+			w.active = i
+			s.tick = w.clock
+			return w
+		}
+		if s.base == nil {
+			evict = i
+			evictTick = 0
+		} else if s.tick < evictTick {
+			evict = i
+			evictTick = s.tick
+		}
+	}
+	w.active = evict
+	w.slots[evict] = readAheadWindowSlot{
+		fileID: fileID,
+		base:   base,
+		tick:   w.clock,
 	}
 	return w
 }
 
-// ReadAt satisfies p from the buffered 128 KiB window when present, otherwise
-// refills the window (forward-aligned by default, or reverse-aligned when
-// scanning backwards). All record CRC and framing checks remain unchanged in
-// the caller.
+// ReadAt satisfies p from the active slot's buffered 128 KiB window when
+// present, otherwise refills that slot (forward-aligned by default, or
+// reverse-aligned when scanning backwards). All record CRC and framing checks
+// remain unchanged in the caller.
 func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if off < 0 || len(p) > defaultReadAheadWindowBytes {
+	slot := &w.slots[w.active]
+	if off < 0 || len(p) > readAheadWindowSlotBytes {
 		w.reads++
-		return w.base.ReadAt(p, off)
-	}
-	needEnd := off + int64(len(p))
-	if off >= w.start && needEnd <= w.end {
-		w.hits++
-		return copy(p, w.buf[off-w.start:]), nil
+		return slot.base.ReadAt(p, off)
 	}
 	if cap(w.buf) < defaultReadAheadWindowBytes {
 		w.buf = make([]byte, defaultReadAheadWindowBytes)
-	} else {
+	} else if len(w.buf) < defaultReadAheadWindowBytes {
 		w.buf = w.buf[:defaultReadAheadWindowBytes]
+	}
+	slotOff := w.active * readAheadWindowSlotBytes
+	slotBuf := w.buf[slotOff : slotOff+readAheadWindowSlotBytes]
+
+	needEnd := off + int64(len(p))
+	if off >= slot.start && needEnd <= slot.end {
+		w.hits++
+		return copy(p, slotBuf[off-slot.start:]), nil
 	}
 	fillStart := off
 	// If the caller stepped backwards into the region immediately preceding the
 	// previous window, align the refill so earlier offsets land inside the window.
-	if w.end > w.start && off < w.start && w.start-off <= defaultReadAheadWindowBytes/2 {
-		if needEnd > defaultReadAheadWindowBytes {
-			fillStart = needEnd - defaultReadAheadWindowBytes
+	if slot.end > slot.start && off < slot.start && slot.start-off <= readAheadWindowSlotBytes/2 {
+		if needEnd > readAheadWindowSlotBytes {
+			fillStart = needEnd - readAheadWindowSlotBytes
 		} else {
 			fillStart = 0
 		}
 	}
 	w.reads++
-	n, err := w.base.ReadAt(w.buf, fillStart)
+	n, err := slot.base.ReadAt(slotBuf, fillStart)
 	fillEnd := fillStart + int64(n)
 	if off >= fillStart && needEnd <= fillEnd {
-		w.start = fillStart
-		w.end = fillEnd
-		return copy(p, w.buf[off-fillStart:needEnd-fillStart]), nil
+		slot.start = fillStart
+		slot.end = fillEnd
+		return copy(p, slotBuf[off-fillStart:needEnd-fillStart]), nil
 	}
 	// If reverse alignment didn't reach needEnd (e.g., short read), retry exact
 	// forward read at off before failing.
 	if fillStart != off {
 		w.reads++
-		n, err = w.base.ReadAt(w.buf, off)
+		n, err = slot.base.ReadAt(slotBuf, off)
 		if n >= len(p) {
-			w.start = off
-			w.end = off + int64(n)
-			return copy(p, w.buf[:len(p)]), nil
+			slot.start = off
+			slot.end = off + int64(n)
+			return copy(p, slotBuf[:len(p)]), nil
 		}
 	}
-	w.start = 0
-	w.end = 0
+	slot.start = 0
+	slot.end = 0
 	if n > 0 && off >= fillStart {
 		avail := min(len(p), n-int(off-fillStart))
 		if avail > 0 {
-			copy(p, w.buf[off-fillStart:off-fillStart+int64(avail)])
+			copy(p, slotBuf[off-fillStart:off-fillStart+int64(avail)])
 			if err == nil {
 				return avail, io.ErrUnexpectedEOF
 			}
