@@ -4980,12 +4980,10 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > sfEfSearch {
 								sfEfSearch = vecRerankCand
 							}
-							exactMaxDocs := 32768
 							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
 								Query:                     vecSpec.Query,
 								TopK:                      vecSpec.TopK,
 								EfSearch:                  sfEfSearch,
-								ExactFilterMaxDocs:        exactMaxDocs,
 								IncludeDocuments:          false,
 								StatsMode:                 collections.VectorIndexSearchStatsModeMinimal,
 								QueryMode:                 vecQueryMode,

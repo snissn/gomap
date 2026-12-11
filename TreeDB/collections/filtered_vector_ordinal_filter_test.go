@@ -538,3 +538,60 @@ func TestPreparedVectorOrdinalFilterValidationErrors(t *testing.T) {
 		t.Fatalf("expected 0 results for empty filter, got %d", len(emptyResp.Results))
 	}
 }
+
+func TestPlanFilteredVectorRouteForScoreBytes(t *testing.T) {
+	// 500k x 128D FLT10% (50,000 eligible):
+	// - scalar_u8 (128B/vec -> 6.4 MiB <= 8 MiB) chooses ExactBitmap
+	// - sq4 (64B/vec -> 3.2 MiB <= 8 MiB) chooses ExactBitmap
+	// - exact FP32 (512B/vec -> 25.6 MiB > 16 MiB) chooses BitmapGatedHNSW
+	if p := planFilteredVectorRouteForScoreBytes(50000, 500000, 10, 64, 128, true); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("500k x 128D scalar_u8 FLT10%%: got %v want ExactBitmap", p.route)
+	}
+	if p := planFilteredVectorRouteForScoreBytes(50000, 500000, 10, 64, 64, true); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("500k x 128D sq4 FLT10%%: got %v want ExactBitmap", p.route)
+	}
+	if p := planFilteredVectorRouteForScoreBytes(50000, 500000, 10, 64, 512, false); p.route != FilteredVectorRouteBitmapGatedHNSW {
+		t.Fatalf("500k x 128D exact FP32 FLT10%%: got %v want BitmapGatedHNSW", p.route)
+	}
+	// 1M x 128D FLT10% (100,000 eligible):
+	// - sq4 (64B/vec -> 6.4 MiB <= 8 MiB) chooses ExactBitmap
+	// - scalar_u8 (128B/vec -> 12.8 MiB > 8 MiB) chooses BitmapGatedHNSW
+	if p := planFilteredVectorRouteForScoreBytes(100000, 1000000, 10, 64, 64, true); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("1M x 128D sq4 FLT10%%: got %v want ExactBitmap", p.route)
+	}
+	if p := planFilteredVectorRouteForScoreBytes(100000, 1000000, 10, 64, 128, true); p.route != FilteredVectorRouteBitmapGatedHNSW {
+		t.Fatalf("1M x 128D scalar_u8 FLT10%%: got %v want BitmapGatedHNSW", p.route)
+	}
+	// 100k x 768D FLT10% (10,000 eligible):
+	// - scalar_u8 (768B/vec -> 7.68 MiB <= 8 MiB) chooses ExactBitmap
+	if p := planFilteredVectorRouteForScoreBytes(10000, 100000, 10, 96, 768, true); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("100k x 768D scalar_u8 FLT10%%: got %v want ExactBitmap", p.route)
+	}
+	// Verify helper bytes/vec mapping.
+	def := VectorIndexDefinition{
+		Dimensions: 768,
+		QuantizedIndexes: []QuantizedVectorIndexDefinition{
+			{Name: "scalar_u8", Codec: QuantizedVectorCodecScalarU8},
+			{Name: "sq4", Codec: QuantizedVectorCodecSQ4},
+			{Name: "rabitq_1bit_fastscan", Codec: QuantizedVectorCodecRaBitQ1BitFastScan},
+			{Name: "float16", Codec: QuantizedVectorCodecFloat16},
+		},
+	}
+	for _, tc := range []struct {
+		mode  columnVectorGraphNativeSearchQueryMode
+		qName string
+		wantB int
+		wantQ bool
+	}{
+		{columnVectorGraphNativeSearchQueryModeExact, "", 3072, false},
+		{columnVectorGraphNativeSearchQueryModeQuantizedRerank, "scalar_u8", 768, true},
+		{columnVectorGraphNativeSearchQueryModeQuantizedRerank, "sq4", 384, true},
+		{columnVectorGraphNativeSearchQueryModeQuantizedRerank, "rabitq_1bit_fastscan", 96, true},
+		{columnVectorGraphNativeSearchQueryModeQuantizedRerank, "float16", 1536, true},
+	} {
+		b, q := filteredVectorScoreBytesPerVec(def, tc.mode, tc.qName)
+		if b != tc.wantB || q != tc.wantQ {
+			t.Fatalf("filteredVectorScoreBytesPerVec(%v,%q) = (%d,%v) want (%d,%v)", tc.mode, tc.qName, b, q, tc.wantB, tc.wantQ)
+		}
+	}
+}
