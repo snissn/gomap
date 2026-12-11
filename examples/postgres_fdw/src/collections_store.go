@@ -6166,15 +6166,15 @@ func buildTypedBatchInputs(entry *collEntry, ops []stagedMutOp) ([][]byte, []col
 	cols := make([]collections.TypedColumnBatch, len(entry.typedCols))
 	for ci, b := range entry.typedCols {
 		if b.isVec {
-			vecs := make([][]float32, n)
+			flat := make([]float32, n*b.dims)
 			for k, op := range ops {
 				cell := op.cells[b.specIdx]
 				if cell.isNull || len(cell.vec) != b.dims {
 					return nil, nil, fmt.Errorf("ERR_INVALID_VECTOR: vector column %q requires non-null %d-dim float4[]", b.name, b.dims)
 				}
-				vecs[k] = cell.vec
+				copy(flat[k*b.dims:(k+1)*b.dims], cell.vec)
 			}
-			cols[ci] = collections.TypedColumnBatch{Name: b.name, Float32Vectors: vecs}
+			cols[ci] = collections.TypedColumnBatch{Name: b.name, Float32VectorsFlat: flat}
 		} else {
 			strs := make([]string, n)
 			for k, op := range ops {
