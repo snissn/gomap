@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
@@ -682,6 +683,143 @@ func TestTypedColumnTieredAutoCodecSinglePartProfileTransitionsAndIdempotency(t 
 					t.Fatalf("Get(idx=%d): %v", idx, err)
 				}
 				assertJSONEqualSemanticStream(t, ids[idx], got, docs[idx])
+			}
+		})
+	}
+}
+
+func TestTypedColumnTieredAutoCodecBackgroundCompactionFullSizeAndIdleTailConvergence(t *testing.T) {
+	const batchRows = 2048
+	cases := []struct {
+		name                 string
+		batches              int
+		l0Threshold          int
+		targetMergedPartRows int
+		idleTailMerge        bool
+	}{
+		{
+			name:                 "exact_full_size_threshold",
+			batches:              2,
+			l0Threshold:          2,
+			targetMergedPartRows: batchRows,
+			idleTailMerge:        false,
+		},
+		{
+			name:                 "lone_full_size_idle_tail",
+			batches:              1,
+			l0Threshold:          4,
+			targetMergedPartRows: batchRows,
+			idleTailMerge:        true,
+		},
+		{
+			name:                 "lone_sub_target_idle_tail",
+			batches:              1,
+			l0Threshold:          4,
+			targetMergedPartRows: batchRows * 4,
+			idleTailMerge:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			col := ac2CreateCollection(t, mgr, "ac2_bg_"+tc.name, ac2TieredAutoCodecConfig(TieredAutoCodec, ""))
+			allIDs := make([][]byte, 0, tc.batches*batchRows)
+			allDocs := make([][]byte, 0, tc.batches*batchRows)
+			for b := 0; b < tc.batches; b++ {
+				ids, docs, _ := ac2MakeMixedDocs(b*batchRows, batchRows, int64(723860+b))
+				allIDs = append(allIDs, ids...)
+				allDocs = append(allDocs, docs...)
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch(%d): %v", b, err)
+				}
+			}
+
+			// Confirm L0 parts start stamped AutoCodecSpeed before bg compaction.
+			l0Profiles := ac2InspectPartAutoCodecProfiles(t, col)
+			if len(l0Profiles) != tc.batches {
+				t.Fatalf("L0 parts=%d want %d", len(l0Profiles), tc.batches)
+			}
+			for gen, prof := range l0Profiles {
+				if prof != typedcolumn.AutoCodecSpeed.String() {
+					t.Fatalf("L0 gen=%d profile=%q want %q", gen, prof, typedcolumn.AutoCodecSpeed.String())
+				}
+			}
+
+			ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+				L0CompactThresholdParts: tc.l0Threshold,
+				TargetMergedPartRows:    tc.targetMergedPartRows,
+				IdleTailMerge:           tc.idleTailMerge,
+				IdleQuiesceDelay:        15 * time.Millisecond,
+				PollInterval:            15 * time.Millisecond,
+				DisableEagerGC:          true,
+			})
+			if err != nil {
+				t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+			}
+			defer ctrl.Stop()
+
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				profiles := ac2InspectPartAutoCodecProfiles(t, col)
+				allBalanced := len(profiles) == tc.batches
+				for _, prof := range profiles {
+					if prof != typedcolumn.AutoCodecBalanced.String() {
+						allBalanced = false
+						break
+					}
+				}
+				if allBalanced && ctrl.Stats().CompactionsPerformed > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for bg compaction to upgrade L0 speed -> L1 balanced; profiles=%v stats=%+v", profiles, ctrl.Stats())
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			// Wait across several poll cycles to verify zero spinning once converged.
+			compactionsAfterConverge := ctrl.Stats().CompactionsPerformed
+			if compactionsAfterConverge == 0 {
+				t.Fatalf("expected at least 1 background compaction, got stats=%+v", ctrl.Stats())
+			}
+			time.Sleep(120 * time.Millisecond)
+			if got := ctrl.Stats().CompactionsPerformed; got != compactionsAfterConverge {
+				t.Fatalf("background compaction spun after converging: compactions %d -> %d (stats=%+v)", compactionsAfterConverge, got, ctrl.Stats())
+			}
+			ctrl.Stop()
+
+			l1Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+			if err != nil {
+				t.Fatalf("InspectTypedColumnPartMetadata(L1): %v", err)
+			}
+			if len(l1Parts) != tc.batches {
+				t.Fatalf("L1 parts=%d want %d", len(l1Parts), tc.batches)
+			}
+			for _, p := range l1Parts {
+				if got := p.ColumnCodecs["minlz_val"]; got != typedcolumn.CompressionMinLZ {
+					t.Fatalf("L1 gen=%d minlz_val=%s want minlz", p.Generation, got)
+				}
+				if got := p.ColumnCodecs["zstd_tag"]; got != typedcolumn.CompressionZSTD {
+					t.Fatalf("L1 gen=%d zstd_tag=%s want zstd", p.Generation, got)
+				}
+				if got := p.ColumnCodecs["entropy"]; got != typedcolumn.CompressionNone {
+					t.Fatalf("L1 gen=%d entropy=%s want none", p.Generation, got)
+				}
+			}
+
+			for _, idx := range []int{0, 1, len(allIDs) / 2, len(allIDs) - 1} {
+				got, err := col.Get(allIDs[idx])
+				if err != nil {
+					t.Fatalf("Get(idx=%d): %v", idx, err)
+				}
+				assertJSONEqualSemanticStream(t, allIDs[idx], got, allDocs[idx])
 			}
 		})
 	}

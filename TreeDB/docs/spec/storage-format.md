@@ -3189,13 +3189,47 @@ matching `bits_per_element` (`1`, `2`, or `4`), zero unused high padding bits in
 the final byte of each row, and uncompressed row-major payload sections
 (`rows * ceil(elements_per_row * bits_per_element / 8)` bytes). Readers must
 fail closed on unknown type codes rather than guessing a payload shape.
-Current typed-column image version 4 directory entries carry per-section
-`raw_bytes` metadata for compressed sections. Durable section compression codes
-are `0` = none, `1` = Snappy, `2` = LZ4, and `3` = plain Zstandard. The
-`zstd_dict` code (`4`) is not a supported durable section codec and readers must
-fail closed when it appears. Row-locator, dictionary, and pruning-metadata
-sections may use Snappy, LZ4, or plain Zstandard when the raw length is within
-the section-specific decoder cap. Readers validate the declared raw byte count
+Current typed-column image version 4 (`TCIM`, little-endian magic `0x4d494354`)
+uses a 32-byte manifest header:
+
+```text
+Offset  Size  Field
+0       4     u32 magic = 0x4d494354 ("TCIM")
+4       2     u16 version = 4
+6       2     u16 flags
+8       8     u64 part_id
+16      8     i64 row_count
+24      4     u32 manifest_bytes
+28      4     u32 section_count
+```
+
+In `flags` (bytes `[6:8]`), bits `[1:0]` (mask `0x0003`) record the persisted
+AutoCodec profile tag used to encode the part image; bits `[15:2]` (`0xfffc`)
+are reserved zero:
+
+- `0` (`0x0000`): untagged / non-AutoCodec image (writers without AutoCodec
+  continue writing `0x0000` byte-for-byte).
+- `1` (`0x0001`): `speed` (`AutoCodecSpeed`).
+- `2` (`0x0002`): `balanced` (`AutoCodecBalanced`).
+- `3` (`0x0003`): `density` (`AutoCodecDensity`).
+
+`ParseColumnPartImage` and `ParseColumnPartImageManifest` decode this tag from
+the 32-byte header without reading section payloads. When compaction targets
+AutoCodec (`auto` / `tiered_auto_codec`), parts whose header profile tag does
+not match the target L1 profile (including untagged `0` legacy parts and L0
+`speed` parts) or whose `column_data` section carries a legacy codec outside
+`{none, minlz, zstd}` are scheduled for one-time recompression; once written
+with the target profile tag, subsequent compactions treat the part as converged
+without re-triggering compaction.
+
+Directory entries carry per-section `raw_bytes` metadata for compressed
+sections. Durable section compression codes are `0` = none, `1` = Snappy,
+`2` = LZ4, `3` = plain Zstandard, and `5` = MinLZ. The `zstd_dict` code (`4`)
+is not a supported durable section codec and readers must fail closed when it
+appears. Row-locator, dictionary, and pruning-metadata sections may use Snappy,
+LZ4, plain Zstandard, or MinLZ (including via AutoCodec, which persists only
+concrete `none`, `minlz`, or `zstd` codes) when the raw length is within the
+section-specific decoder cap. Readers validate the declared raw byte count
 before decompression; zstd decoders are additionally configured with a maximum
 decoded-size/cap tied to that declared `raw_bytes` value so corrupt frames fail
 closed before unbounded growth.
@@ -6665,6 +6699,17 @@ and `lexFilterOff+lexFilterLen == footerOff`; empty-lexicon assets have
   When enabled on typed-storage configuration, hot L0 `.tca` parts seal with
   `TypedColumnCompressionMinLZ` for fast SIMD ingest while L0-to-L1 compaction
   recompresses merged L1 parts with `TypedColumnCompressionZSTD`.
+- **Tiered AutoCodec (`TypedColumnTieredAutoCodec` / `TieredAutoCodec`):**
+  When enabled on typed-storage configuration, hot L0 `.tca` parts seal under
+  `AutoCodecSpeed` (fast MinLZ-first selection, stamped with TCIM header flag
+  `1 = speed`) while L0-to-L1 compaction recompresses per column under
+  `AutoCodecBalanced` (or configured `auto_codec_profile`: `balanced`, `speed`,
+  or `density`, stamped with TCIM header flag `2 = balanced` or `3 = density`).
+  Each eligible column probes its first compressible granule and locks its
+  concrete wire codec (`minlz` or `zstd`) for the part while preserving valid
+  per-granule `none` fallback on incompressible granules; persisted TCIM
+  headers and sections carry only existing concrete wire codecs with no format
+  version bump.
 - **Opt-In L0 Columnar Write Buffer (`TypedColumnL0BufferConfig`):**
   - `InsertBatchColumnarBuffered` accumulates multiple small insert batches in
     process memory up to `WriteBufferRows` (default `1<<20`) or
