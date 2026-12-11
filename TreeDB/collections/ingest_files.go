@@ -1107,6 +1107,7 @@ type ingestWorkerState struct {
 	docs                 [][]byte
 	rows                 [][]RowValue
 	rowDirectEnc         rowSchemaDirectEncoder
+	rowDirectBytes       int64
 	batchBytes           int64
 	batchTrustedJSON     bool
 	batchHasDeclared     bool
@@ -1281,15 +1282,39 @@ func (w *ingestWorkerState) promoteBufferedRowsToDirectTD1D() error {
 	if tid == 0 {
 		return nil
 	}
-	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid)
+	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid, w.opts.BatchSize, w.opts.TargetBatchBytes)
 	for i, row := range w.rows {
 		if _, err := w.rowDirectEnc.appendRow(w.ids[i], row); err != nil {
 			return err
 		}
 	}
+	w.rowDirectBytes += w.batchBytes
+	w.batchBytes = 0
 	w.ids = nil
 	w.rows = nil
 	return nil
+}
+
+func (w *ingestWorkerState) flushDirectTD1D(ctx context.Context) error {
+	if w.rowDirectEnc.len() == 0 {
+		return nil
+	}
+	directBytes := w.rowDirectBytes
+	w.rowDirectBytes = 0
+	prebuilt, err := w.rowDirectEnc.finish()
+	if err != nil {
+		return err
+	}
+	if prebuilt == nil || len(prebuilt.ids) == 0 {
+		return nil
+	}
+	ingestRowSchemaTestPrebuiltBatches.Add(1)
+	ingestRowSchemaTestPrebuiltRows.Add(int64(len(prebuilt.ids)))
+	return w.sendBatch(ctx, ingestCommitBatch{
+		kind:        ingestBatchPrebuiltRowSchema,
+		prebuiltRow: prebuilt,
+		bytes:       directBytes,
+	})
 }
 
 func (w *ingestWorkerState) appendRowDirectTD1D(ctx context.Context, id []byte, row []RowValue, approxBytes int64) error {
@@ -1297,13 +1322,13 @@ func (w *ingestWorkerState) appendRowDirectTD1D(ctx context.Context, id []byte, 
 	if tid == 0 {
 		return w.appendRow(ctx, id, row, approxBytes)
 	}
-	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid)
+	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid, w.opts.BatchSize, w.opts.TargetBatchBytes)
 	if _, err := w.rowDirectEnc.appendRow(id, row); err != nil {
 		return err
 	}
-	w.batchBytes += int64(len(id)) + approxBytes
-	if w.rowDirectEnc.len() >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
-		return w.flush(ctx)
+	w.rowDirectBytes += int64(len(id)) + approxBytes
+	if w.rowDirectEnc.len() >= w.opts.BatchSize || w.rowDirectBytes >= w.opts.TargetBatchBytes {
+		return w.flushDirectTD1D(ctx)
 	}
 	return nil
 }
@@ -1316,6 +1341,11 @@ func (w *ingestWorkerState) appendRow(ctx context.Context, id []byte, row []RowV
 			}
 		}
 		return w.appendRowDirectTD1D(ctx, id, row, approxBytes)
+	}
+	if w.rowDirectEnc.len() > 0 {
+		if err := w.flushDirectTD1D(ctx); err != nil {
+			return err
+		}
 	}
 	w.ids = append(w.ids, id)
 	w.rows = append(w.rows, row)
@@ -1377,27 +1407,9 @@ func (w *ingestWorkerState) sendBatch(ctx context.Context, b ingestCommitBatch) 
 func (w *ingestWorkerState) flush(ctx context.Context) error {
 	if w.schema != nil {
 		if w.rowDirectEnc.len() > 0 {
-			if len(w.rows) > 0 {
-				if err := w.promoteBufferedRowsToDirectTD1D(); err != nil {
-					return err
-				}
-			}
-			batchBytes := w.batchBytes
-			w.batchBytes = 0
-			prebuilt, err := w.rowDirectEnc.finish()
-			if err != nil {
+			if err := w.flushDirectTD1D(ctx); err != nil {
 				return err
 			}
-			if prebuilt == nil || len(prebuilt.ids) == 0 {
-				return nil
-			}
-			ingestRowSchemaTestPrebuiltBatches.Add(1)
-			ingestRowSchemaTestPrebuiltRows.Add(int64(len(prebuilt.ids)))
-			return w.sendBatch(ctx, ingestCommitBatch{
-				kind:        ingestBatchPrebuiltRowSchema,
-				prebuiltRow: prebuilt,
-				bytes:       batchBytes,
-			})
 		}
 		if len(w.rows) == 0 {
 			return nil

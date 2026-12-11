@@ -784,13 +784,16 @@ func TestParquetRowSchema_CommandWALReopenAndParity(t *testing.T) {
 		if scanned != totalRows {
 			t.Fatalf("%s scan count=%d, want %d", phase, scanned, totalRows)
 		}
-		for _, seq := range []int{0, 1, 255, 256, 999, 1500, totalRows - 1} {
+		var rowBuf []RowValue
+		for seq := 0; seq < totalRows; seq++ {
 			id := fmt.Sprintf("wal-%06d", seq)
-			row, found, err := col2.GetRow([]byte(id), nil)
+			row, found, err := col2.GetRow([]byte(id), rowBuf[:0])
 			if err != nil || !found {
 				t.Fatalf("%s GetRow(%s): found=%v err=%v", phase, id, found, err)
 			}
-			if row[0].String != id || row[1].Int64 != 1_700_000_000+int64(seq) || row[3].Bool != (seq%2 == 0) {
+			rowBuf = row
+			wantScore := float64(seq%100) * 0.5
+			if row[0].String != id || row[1].Int64 != 1_700_000_000+int64(seq) || row[2].Float64 != wantScore || row[3].Bool != (seq%2 == 0) {
 				t.Fatalf("%s GetRow(%s) scalar mismatch: %+v", phase, id, row)
 			}
 			wantRaw := []byte{byte(seq), byte(seq >> 8), 0xde, 0xad}

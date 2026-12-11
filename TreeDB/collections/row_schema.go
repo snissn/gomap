@@ -912,28 +912,33 @@ type ingestPrebuiltRowSchemaBatch struct {
 	storedBytes int64
 }
 
-const rowSchemaPrebuiltChunkSize = 512 << 10
+const (
+	rowSchemaPrebuiltMinChunkSize = 4 << 10
+	rowSchemaPrebuiltChunkSize    = 512 << 10
+)
 
 // rowSchemaDirectEncoder streams validated RowSchema rows directly into
 // chunked, never-reallocating slotted TD1D buffers without materializing a
 // per-batch [][]RowValue array.
 type rowSchemaDirectEncoder struct {
-	meta        CollectionMeta
-	compiled    *compiledRowSchema
-	templateID  uint64
-	hdrBuf      [16]byte
-	hdrLen      int
-	offsets     []int
-	valBuf      []byte
-	docBuf      []byte
-	curChunk    []byte
-	ids         [][]byte
-	docs        [][]byte
-	storedBytes int64
-	presorted   bool
+	meta         CollectionMeta
+	compiled     *compiledRowSchema
+	templateID   uint64
+	hdrBuf       [16]byte
+	hdrLen       int
+	initChunkCap int
+	maxChunkCap  int
+	offsets      []int
+	valBuf       []byte
+	docBuf       []byte
+	curChunk     []byte
+	ids          [][]byte
+	docs         [][]byte
+	storedBytes  int64
+	presorted    bool
 }
 
-func (e *rowSchemaDirectEncoder) init(meta CollectionMeta, compiled *compiledRowSchema, tid uint64) {
+func (e *rowSchemaDirectEncoder) init(meta CollectionMeta, compiled *compiledRowSchema, tid uint64, batchSize int, targetBatchBytes int64) {
 	if e.compiled == compiled && e.templateID == tid && e.hdrLen > 0 {
 		return
 	}
@@ -944,6 +949,30 @@ func (e *rowSchemaDirectEncoder) init(meta CollectionMeta, compiled *compiledRow
 	hdr = append(hdr, td1sSlottedRootSentinel)
 	hdr = appendTemplateV1Uvarint(hdr, tid)
 	e.hdrLen = len(hdr)
+
+	maxChunk := rowSchemaPrebuiltChunkSize
+	if targetBatchBytes > 0 && targetBatchBytes < int64(maxChunk) {
+		maxChunk = int(targetBatchBytes)
+	}
+	initChunk := maxChunk
+	if batchSize > 0 {
+		const estRowBytes = 128
+		if batchSize < maxChunk/estRowBytes {
+			initChunk = batchSize * estRowBytes
+		}
+	}
+	if maxChunk < rowSchemaPrebuiltMinChunkSize {
+		maxChunk = rowSchemaPrebuiltMinChunkSize
+	}
+	if initChunk < 1 {
+		initChunk = rowSchemaPrebuiltMinChunkSize
+	}
+	if initChunk > maxChunk {
+		initChunk = maxChunk
+	}
+	e.initChunkCap = initChunk
+	e.maxChunkCap = maxChunk
+
 	numCols := len(compiled.schema.Columns)
 	if numCols > 1 {
 		if cap(e.offsets) < numCols-1 {
@@ -1011,7 +1040,23 @@ func (e *rowSchemaDirectEncoder) appendRow(id []byte, row []RowValue) (int64, er
 	docLen := len(docBuf)
 	cur := e.curChunk
 	if cap(cur)-len(cur) < docLen {
-		sz := rowSchemaPrebuiltChunkSize
+		sz := e.initChunkCap
+		if sz <= 0 {
+			sz = rowSchemaPrebuiltChunkSize
+		}
+		if cap(cur) > 0 {
+			grown := cap(cur) * 2
+			if grown > sz {
+				sz = grown
+			}
+		}
+		maxCap := e.maxChunkCap
+		if maxCap <= 0 {
+			maxCap = rowSchemaPrebuiltChunkSize
+		}
+		if sz > maxCap {
+			sz = maxCap
+		}
 		if docLen > sz {
 			sz = docLen
 		}
