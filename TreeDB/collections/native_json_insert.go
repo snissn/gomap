@@ -262,6 +262,7 @@ func nativeJSONInsertCharge(name string, ids, documents [][]byte) (uint64, error
 type nativeJSONDomainChange struct {
 	name     string
 	policy   backenddb.OrderedRootStoragePolicy
+	domain   uint64
 	entries  []memtable.COWMutation
 	prebuilt *memtable.COWPrebuiltBulk
 }

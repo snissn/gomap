@@ -202,10 +202,16 @@ type NativePreparedPublication struct {
 	AdmittedBytes, CleanupBytes uint64
 	Effects                     []txnhistory.Effect
 	Dependencies                []txnhistory.Dependency
-	StartSequence               uint64
-	Finalizer                   NativePublicationFinalizer
-	Resources                   *NativePublicationResources
-	Reprepare                   NativeLogicalPlan
+	// ValidateWriteEffects, when non-nil, validates exact write-effect conflicts
+	// against journal on the concurrent (!currentSequence) path so callers that
+	// pre-collapse >MaxJournalCapacity journal-install effects into
+	// CapacityBarrierEffect do not trigger false namespace-wide conflicts against
+	// disjoint concurrent writes.
+	ValidateWriteEffects func(start uint64, journal *txnhistory.History) (changed bool, err error)
+	StartSequence        uint64
+	Finalizer            NativePublicationFinalizer
+	Resources            *NativePublicationResources
+	Reprepare            NativeLogicalPlan
 	// ObserveAssigned is the request-local deterministic apply fault seam. It runs
 	// once after successful original append/receipt recording, before visibility.
 	// It must not block, reenter the DB, allocate publication work or acquire

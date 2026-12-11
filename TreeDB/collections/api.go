@@ -20983,61 +20983,135 @@ func buildDirectBufferedSecondaryRootPlans(collectionName string, runtimes []ind
 	if len(runtimes) == 0 || len(changed) == 0 {
 		return nil, 0, nil
 	}
-	plans := make([]directBufferedSecondaryRootPlan, 0, len(runtimes))
-	var stagedBytes int64
-	for runtimeIdx, runtime := range runtimes {
-		runStats := CollectionUpdateSecondaryRunStats{IndexName: runtime.def.name}
-		for _, item := range changed {
-			if !item.indexStateChanged || !preparedBatchUpdateIndexChanged(item, runtimeIdx) {
+	type secondaryRunCounts struct {
+		deletes  int
+		sets     int
+		keyBytes int
+	}
+	var countsInline [64]secondaryRunCounts
+	var counts []secondaryRunCounts
+	if len(runtimes) <= len(countsInline) {
+		counts = countsInline[:len(runtimes)]
+	} else {
+		counts = make([]secondaryRunCounts, len(runtimes))
+	}
+
+	const maxInt = int(^uint(0) >> 1)
+	for i := range changed {
+		item := &changed[i]
+		if !item.indexStateChanged {
+			continue
+		}
+		changedMask := item.changedIndexes
+		docID := item.documentID
+		for runtimeIdx := range runtimes {
+			if runtimeIdx < 64 {
+				if changedMask&(uint64(1)<<uint(runtimeIdx)) == 0 {
+					continue
+				}
+			} else if !preparedBatchUpdateIndexChanged(*item, runtimeIdx) {
 				continue
 			}
+			valueType := runtimes[runtimeIdx].def.valueType
+			c := &counts[runtimeIdx]
 			for _, encoded := range item.oldState.valuesAt(runtimeIdx) {
-				keyBytes, err := indexEntryKeySizeForValueType(runtime.def.valueType, encoded, item.documentID)
+				keyBytes, err := indexEntryKeySizeForValueType(valueType, encoded, docID)
 				if err != nil {
 					return nil, 0, err
 				}
-				if keyBytes > int(^uint(0)>>1)-runStats.KeyBytes {
+				if keyBytes > maxInt-c.keyBytes {
 					return nil, 0, errors.New("collections: index key backing too large")
 				}
-				runStats.Deletes++
-				runStats.KeyBytes += keyBytes
+				c.deletes++
+				c.keyBytes += keyBytes
 			}
 			for _, encoded := range item.newState.valuesAt(runtimeIdx) {
-				keyBytes, err := indexEntryKeySizeForValueType(runtime.def.valueType, encoded, item.documentID)
+				keyBytes, err := indexEntryKeySizeForValueType(valueType, encoded, docID)
 				if err != nil {
 					return nil, 0, err
 				}
-				if keyBytes > int(^uint(0)>>1)-runStats.KeyBytes {
+				if keyBytes > maxInt-c.keyBytes {
 					return nil, 0, errors.New("collections: index key backing too large")
 				}
-				runStats.Sets++
-				runStats.KeyBytes += keyBytes
+				c.sets++
+				c.keyBytes += keyBytes
 			}
 		}
-		entryCount := runStats.Deletes + runStats.Sets
+	}
+
+	activeCount := 0
+	totalEntries := 0
+	totalKeyBytes := 0
+	for runtimeIdx := range runtimes {
+		c := counts[runtimeIdx]
+		if c.deletes > maxInt-c.sets {
+			return nil, 0, errors.New("collections: index key backing too large")
+		}
+		entryCount := c.deletes + c.sets
 		if entryCount == 0 {
 			continue
 		}
-		plan := directBufferedSecondaryRootPlan{
-			rootName:   runtimeSecondaryRootName(collectionName, runtime),
-			entries:    make([]directBufferedSecondaryRootEntry, 0, entryCount),
-			arena:      make([]byte, 0, runStats.KeyBytes),
+		if entryCount > maxInt-totalEntries || c.keyBytes > maxInt-totalKeyBytes {
+			return nil, 0, errors.New("collections: index key backing too large")
+		}
+		activeCount++
+		totalEntries += entryCount
+		totalKeyBytes += c.keyBytes
+	}
+	if activeCount == 0 {
+		return nil, 0, nil
+	}
+
+	plans := make([]directBufferedSecondaryRootPlan, 0, activeCount)
+	entrySlab := make([]directBufferedSecondaryRootEntry, 0, totalEntries)
+	arenaSlab := make([]byte, 0, totalKeyBytes)
+	entryOff := 0
+	arenaOff := 0
+	for runtimeIdx := range runtimes {
+		c := counts[runtimeIdx]
+		entryCount := c.deletes + c.sets
+		if entryCount == 0 {
+			continue
+		}
+		runtime := &runtimes[runtimeIdx]
+		plans = append(plans, directBufferedSecondaryRootPlan{
+			rootName:   runtimeSecondaryRootName(collectionName, *runtime),
+			entries:    entrySlab[entryOff : entryOff : entryOff+entryCount],
+			arena:      arenaSlab[arenaOff : arenaOff : arenaOff+c.keyBytes],
 			indexName:  runtime.def.name,
 			valueType:  runtime.def.valueType,
 			unique:     runtime.def.unique,
-			deletes:    runStats.Deletes,
-			sets:       runStats.Sets,
-			keyBytes:   runStats.KeyBytes,
+			deletes:    c.deletes,
+			sets:       c.sets,
+			keyBytes:   c.keyBytes,
 			runtimeIdx: runtimeIdx,
+		})
+		entryOff += entryCount
+		arenaOff += c.keyBytes
+	}
+
+	for i := range changed {
+		item := &changed[i]
+		if !item.indexStateChanged {
+			continue
 		}
-		for _, item := range changed {
-			if !item.indexStateChanged || !preparedBatchUpdateIndexChanged(item, runtimeIdx) {
+		changedMask := item.changedIndexes
+		docID := item.documentID
+		for planIdx := range plans {
+			plan := &plans[planIdx]
+			runtimeIdx := plan.runtimeIdx
+			if runtimeIdx < 64 {
+				if changedMask&(uint64(1)<<uint(runtimeIdx)) == 0 {
+					continue
+				}
+			} else if !preparedBatchUpdateIndexChanged(*item, runtimeIdx) {
 				continue
 			}
+			valueType := plan.valueType
 			for _, encoded := range item.oldState.valuesAt(runtimeIdx) {
 				var key []byte
 				var err error
-				plan.arena, key, err = appendIndexEntryKeyForValueType(plan.arena, runtime.def.valueType, encoded, item.documentID)
+				plan.arena, key, err = appendIndexEntryKeyForValueType(plan.arena, valueType, encoded, docID)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -21046,27 +21120,37 @@ func buildDirectBufferedSecondaryRootPlans(collectionName string, runtimes []ind
 			for _, encoded := range item.newState.valuesAt(runtimeIdx) {
 				var key []byte
 				var err error
-				plan.arena, key, err = appendIndexEntryKeyForValueType(plan.arena, runtime.def.valueType, encoded, item.documentID)
+				plan.arena, key, err = appendIndexEntryKeyForValueType(plan.arena, valueType, encoded, docID)
 				if err != nil {
 					return nil, 0, err
 				}
 				plan.entries = append(plan.entries, directBufferedSecondaryRootEntry{key: key})
 			}
 		}
-		stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(runStats.KeyBytes))
+	}
+
+	var stagedBytes int64
+	for planIdx := range plans {
+		plan := &plans[planIdx]
+		stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(plan.keyBytes))
 		if stats != nil {
+			runStats := CollectionUpdateSecondaryRunStats{
+				IndexName: plan.indexName,
+				Deletes:   plan.deletes,
+				Sets:      plan.sets,
+				KeyBytes:  plan.keyBytes,
+			}
 			stats.SecondaryDeleteEntries += runStats.Deletes
 			stats.SecondarySetEntries += runStats.Sets
 			stats.SecondaryKeyBytes += runStats.KeyBytes
 			stats.SecondaryRuns = append(stats.SecondaryRuns, runStats)
-			if runtimeIdx < stats.IndexStatsCount {
-				stats.IndexStats[runtimeIdx].SecondaryDeletes += runStats.Deletes
-				stats.IndexStats[runtimeIdx].SecondarySets += runStats.Sets
-				stats.IndexStats[runtimeIdx].SecondaryKeyBytes += runStats.KeyBytes
-				stats.IndexStats[runtimeIdx].SecondaryRuns++
+			if plan.runtimeIdx < stats.IndexStatsCount {
+				stats.IndexStats[plan.runtimeIdx].SecondaryDeletes += runStats.Deletes
+				stats.IndexStats[plan.runtimeIdx].SecondarySets += runStats.Sets
+				stats.IndexStats[plan.runtimeIdx].SecondaryKeyBytes += runStats.KeyBytes
+				stats.IndexStats[plan.runtimeIdx].SecondaryRuns++
 			}
 		}
-		plans = append(plans, plan)
 	}
 	return plans, stagedBytes, nil
 }

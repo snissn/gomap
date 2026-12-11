@@ -14,7 +14,6 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
-	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -117,14 +116,7 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			// Journal install and cut publication share the append sequencer.
 			// On equal sequences the journal has no newer effects to probe.
 			currentSequence := plan.StartSequence == c.cut.logicalSeq
-			for _, dependencies := range [][]txnhistory.Dependency{plan.Dependencies, plan.Effects} {
-				var changed bool
-				var validateErr error
-				if currentSequence {
-					validateErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, dependencies)
-				} else {
-					changed, validateErr = c.journal.DependenciesChanged(plan.StartSequence, dependencies)
-				}
+			checkConflict := func(changed bool, validateErr error) error {
 				if validateErr != nil {
 					return validateErr
 				}
@@ -134,6 +126,31 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 					}
 					return backenddb.ErrConcurrentModification
 				}
+				return nil
+			}
+			var changed bool
+			var validateErr error
+			if currentSequence {
+				validateErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Dependencies)
+			} else {
+				changed, validateErr = c.journal.DependenciesChanged(plan.StartSequence, plan.Dependencies)
+			}
+			if err := checkConflict(changed, validateErr); err != nil {
+				return err
+			}
+			changed, validateErr = false, nil
+			if currentSequence {
+				validateErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Effects)
+			} else if plan.ValidateWriteEffects != nil {
+				validateErr = c.journal.ValidateCurrentDependencies(plan.StartSequence, plan.Effects)
+				if validateErr == nil {
+					changed, validateErr = plan.ValidateWriteEffects(plan.StartSequence, c.journal)
+				}
+			} else {
+				changed, validateErr = c.journal.DependenciesChanged(plan.StartSequence, plan.Effects)
+			}
+			if err := checkConflict(changed, validateErr); err != nil {
+				return err
 			}
 			if plan.Reprepare != nil {
 				prepared, prepareErr := plan.Reprepare.PrepareNativePublication(c.cut.semanticRootSet, c.cut.basis.snapshot)
