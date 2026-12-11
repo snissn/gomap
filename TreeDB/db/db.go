@@ -705,6 +705,7 @@ type DB struct {
 	testFailCommandWALFlush                        atomic.Bool
 	testAfterOptimisticBaseCaptureHook             func()
 	testAfterOptimisticApplyHook                   func()
+	testWhileOptimisticPublishPrepareUnlockedHook  func()
 	testAfterOptimisticPublishPrepareHook          func()
 	testCommandWALAfterBuilderAcquireHook          func()
 	testCommandWALBeforeDurablePublishLockHook     func()
@@ -5193,7 +5194,9 @@ func (db *DB) finalizeCommitPostWork(post finalizeCommitPost) {
 		db.commitMu.Lock()
 		if post.persistLeafGenerationManifest {
 			db.durablePublishMu.Lock()
+			db.mu.RLock()
 			currentManifest := db.leafGenerationManifest
+			db.mu.RUnlock()
 			currentState := db.state.Load()
 			switch {
 			case currentManifest == post.persistLeafGenerationManifestView:

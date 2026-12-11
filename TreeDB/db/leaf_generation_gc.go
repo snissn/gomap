@@ -416,7 +416,7 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 			db.mu.RLock()
 			if db.leafGenerationManifest != nil {
 				for _, gen := range db.leafGenerationManifest.Generations {
-					if gen.State != leafGenerationStateSealed || len(gen.FileIDs) == 0 {
+					if (gen.State != leafGenerationStateSealed && gen.State != leafGenerationStateRetiring) || len(gen.FileIDs) == 0 {
 						continue
 					}
 					if detachedSealedRawFileIDs == nil {
@@ -622,7 +622,9 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 		if err := db.replaceLeafGenerationManifest(manifest); err != nil {
 			return outcome, err
 		}
+		db.mu.Lock()
 		db.leafGenerationManifest = manifest
+		db.mu.Unlock()
 	}
 	if decision.intermediateChanged || len(decision.zombieFileIDs) > 0 {
 		if err := db.publishLeafGenerationState(len(decision.zombieFileIDs) > 0); err != nil {
@@ -644,7 +646,9 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 	if err := db.replaceLeafGenerationManifest(manifest); err != nil {
 		return outcome, err
 	}
+	db.mu.Lock()
 	db.leafGenerationManifest = manifest
+	db.mu.Unlock()
 	return outcome, db.publishLeafGenerationState(false)
 }
 
