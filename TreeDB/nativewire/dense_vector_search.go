@@ -155,10 +155,11 @@ func (c *Client) DenseVectorSearch(ctx context.Context, request DenseVectorSearc
 	if err != nil {
 		return DenseVectorSearchResponse{}, err
 	}
-	requestSections := []iwire.Section{
-		{ID: iwire.SectionDenseSearchRequest, Bytes: payload},
-		{ID: iwire.SectionDeadline, Bytes: binary.AppendUvarint(nil, uint64(deadline.UnixNano()))},
-	}
+	var deadlineBuf [binary.MaxVarintLen64]byte
+	var requestSectionsBuf [4]iwire.Section
+	requestSections := requestSectionsBuf[:2]
+	requestSections[0] = iwire.Section{ID: iwire.SectionDenseSearchRequest, Bytes: payload}
+	requestSections[1] = iwire.Section{ID: iwire.SectionDeadline, Bytes: binary.AppendUvarint(deadlineBuf[:0], uint64(deadline.UnixNano()))}
 	if version == iwire.DenseVectorSearchTypedQuantizedVersion {
 		// The selected v3 proof must bind the candidate width to a concrete
 		// request value. Zero means "use the index default" to the service, but
@@ -167,20 +168,23 @@ func (c *Client) DenseVectorSearch(ctx context.Context, request DenseVectorSearc
 		if request.EfSearch == 0 {
 			return DenseVectorSearchResponse{}, protocolError(iwire.ErrInvalidCommand, "typed dense quantized search requires an explicit positive ef_search")
 		}
-		options, optionsErr := appendDenseQuantizedOptions(nil, request, c.limits)
+		options, optionsErr := appendDenseQuantizedOptions(c.denseOptions[:0], request, c.limits)
 		if optionsErr != nil {
 			return DenseVectorSearchResponse{}, optionsErr
 		}
+		c.denseOptions = retainSmallPayloadScratch(options)
 		requestSections = append(requestSections, iwire.Section{ID: iwire.SectionDenseSearchQuantizedOptions, Flags: iwire.SectionFlagCritical, Bytes: options})
 	}
 	if version == iwire.DenseVectorSearchNormalizedVersion {
-		options, optionsErr := appendDenseNormalizedOptions(nil, request, c.limits)
+		options, optionsErr := appendDenseNormalizedOptions(c.denseOptions[:0], request, c.limits)
 		if optionsErr != nil {
 			return DenseVectorSearchResponse{}, optionsErr
 		}
+		c.denseOptions = retainSmallPayloadScratch(options)
 		requestSections = append(requestSections, iwire.Section{ID: iwire.SectionDenseSearchNormalizedOptions, Flags: iwire.SectionFlagCritical, Bytes: options})
 		if request.Diagnostics {
-			requestSections = append(requestSections, iwire.Section{ID: iwire.SectionDenseSearchDiagnostics, Flags: iwire.SectionFlagCritical, Bytes: binary.AppendUvarint(nil, 1)})
+			var diagBuf = [1]byte{1}
+			requestSections = append(requestSections, iwire.Section{ID: iwire.SectionDenseSearchDiagnostics, Flags: iwire.SectionFlagCritical, Bytes: diagBuf[:]})
 		}
 	}
 	body, err := appendVersionedCommandRequestBody(c.requestBody[:0], iwire.CommandDenseVectorSearch, version, requestSections...)
@@ -348,7 +352,16 @@ func denseResultDocumentsMatchRequest(results []DenseVectorSearchResult, request
 	if err := request.Filter.Validate(); err != nil {
 		return false
 	}
+	fastNoFilter := request.Filter == nil && !request.ReturnEmbedding
 	for _, result := range results {
+		if fastNoFilter {
+			if matched, handled := validateDenseResultDocumentNoFilterFast(result.Document, result.ID); handled {
+				if !matched {
+					return false
+				}
+				continue
+			}
+		}
 		document, ok := decodeDenseV3ResultDocument(result.Document)
 		if !ok {
 			return false
@@ -1766,4 +1779,286 @@ func denseDefaultLimits(limits iwire.Limits) iwire.Limits {
 		limits.MaxDeterministicNameBytes = defaults.MaxDeterministicNameBytes
 	}
 	return limits
+}
+
+// validateDenseResultDocumentNoFilterFast validates the common no-filter,
+// no-embedding result document JSON without reflection or heap allocations.
+// It returns handled=false on any complex JSON construct (escapes, nested
+// objects/arrays, or >16 meta keys) so the caller falls back to the full
+// encoding/json decoder with 100% identical fail-closed semantics.
+func validateDenseResultDocumentNoFilterFast(raw, wantID []byte) (matched bool, handled bool) {
+	if !utf8.Valid(raw) {
+		return false, true
+	}
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false, true
+	}
+	i = skipJSONWS(raw, i+1)
+	if i >= len(raw) {
+		return false, true
+	}
+	var seen uint8 // bit 0: id, 1: content, 2: embedding, 3: meta
+	idMatched := false
+	if raw[i] != '}' {
+		for {
+			key, next, ok, simple := parseSimpleJSONString(raw, i)
+			if !simple {
+				return false, false
+			}
+			if !ok {
+				return false, true
+			}
+			i = skipJSONWS(raw, next)
+			if i >= len(raw) || raw[i] != ':' {
+				return false, true
+			}
+			i = skipJSONWS(raw, i+1)
+			if i >= len(raw) {
+				return false, true
+			}
+			switch string(key) {
+			case "id":
+				if seen&1 != 0 {
+					return false, true
+				}
+				seen |= 1
+				val, n, ok, simple := parseSimpleJSONString(raw, i)
+				if !simple {
+					return false, false
+				}
+				if !ok || !bytes.Equal(val, wantID) {
+					return false, true
+				}
+				idMatched = true
+				i = n
+			case "content":
+				if seen&2 != 0 {
+					return false, true
+				}
+				seen |= 2
+				_, n, ok, simple := parseSimpleJSONString(raw, i)
+				if !simple {
+					return false, false
+				}
+				if !ok {
+					return false, true
+				}
+				i = n
+			case "embedding":
+				if seen&4 != 0 {
+					return false, true
+				}
+				seen |= 4
+				if !hasJSONNull(raw, i) {
+					return false, true
+				}
+				i += 4
+			case "meta":
+				if seen&8 != 0 {
+					return false, true
+				}
+				seen |= 8
+				if hasJSONNull(raw, i) {
+					i += 4
+				} else {
+					n, ok, simple := parseSimpleFlatJSONObject(raw, i)
+					if !simple {
+						return false, false
+					}
+					if !ok {
+						return false, true
+					}
+					i = n
+				}
+			default:
+				return false, true
+			}
+			i = skipJSONWS(raw, i)
+			if i >= len(raw) {
+				return false, true
+			}
+			if raw[i] == '}' {
+				break
+			}
+			if raw[i] != ',' {
+				return false, true
+			}
+			i = skipJSONWS(raw, i+1)
+			if i >= len(raw) {
+				return false, true
+			}
+		}
+	}
+	i = skipJSONWS(raw, i+1)
+	if i != len(raw) {
+		return false, true
+	}
+	if !idMatched && len(wantID) != 0 {
+		return false, true
+	}
+	return true, true
+}
+
+func skipJSONWS(raw []byte, i int) int {
+	for i < len(raw) {
+		switch raw[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func hasJSONNull(raw []byte, i int) bool {
+	return i+4 <= len(raw) && raw[i] == 'n' && raw[i+1] == 'u' && raw[i+2] == 'l' && raw[i+3] == 'l'
+}
+
+func parseSimpleJSONString(raw []byte, i int) (val []byte, next int, ok bool, simple bool) {
+	if i >= len(raw) || raw[i] != '"' {
+		return nil, i, false, true
+	}
+	start := i + 1
+	for j := start; j < len(raw); j++ {
+		c := raw[j]
+		if c == '"' {
+			return raw[start:j], j + 1, true, true
+		}
+		if c == '\\' || c < 0x20 {
+			return nil, i, false, false
+		}
+	}
+	return nil, i, false, true
+}
+
+func parseSimpleFlatJSONObject(raw []byte, i int) (next int, ok bool, simple bool) {
+	if i >= len(raw) || raw[i] != '{' {
+		return i, false, true
+	}
+	i = skipJSONWS(raw, i+1)
+	if i >= len(raw) {
+		return i, false, true
+	}
+	if raw[i] == '}' {
+		return i + 1, true, true
+	}
+	var keys [16][]byte
+	nKeys := 0
+	for {
+		key, n, kOK, kSimple := parseSimpleJSONString(raw, i)
+		if !kSimple {
+			return i, false, false
+		}
+		if !kOK {
+			return i, false, true
+		}
+		for j := 0; j < nKeys; j++ {
+			if bytes.Equal(keys[j], key) {
+				return i, false, true
+			}
+		}
+		if nKeys >= len(keys) {
+			return i, false, false
+		}
+		keys[nKeys] = key
+		nKeys++
+		i = skipJSONWS(raw, n)
+		if i >= len(raw) || raw[i] != ':' {
+			return i, false, true
+		}
+		i = skipJSONWS(raw, i+1)
+		if i >= len(raw) {
+			return i, false, true
+		}
+		switch raw[i] {
+		case '"':
+			_, vn, vOK, vSimple := parseSimpleJSONString(raw, i)
+			if !vSimple {
+				return i, false, false
+			}
+			if !vOK {
+				return i, false, true
+			}
+			i = vn
+		case 't':
+			if i+4 > len(raw) || string(raw[i:i+4]) != "true" {
+				return i, false, true
+			}
+			i += 4
+		case 'f':
+			if i+5 > len(raw) || string(raw[i:i+5]) != "false" {
+				return i, false, true
+			}
+			i += 5
+		case 'n':
+			if !hasJSONNull(raw, i) {
+				return i, false, true
+			}
+			i += 4
+		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			vn, vOK := parseSimpleJSONNumber(raw, i)
+			if !vOK {
+				return i, false, false
+			}
+			i = vn
+		default:
+			return i, false, false
+		}
+		i = skipJSONWS(raw, i)
+		if i >= len(raw) {
+			return i, false, true
+		}
+		if raw[i] == '}' {
+			return i + 1, true, true
+		}
+		if raw[i] != ',' {
+			return i, false, true
+		}
+		i = skipJSONWS(raw, i+1)
+		if i >= len(raw) {
+			return i, false, true
+		}
+	}
+}
+
+func parseSimpleJSONNumber(raw []byte, i int) (int, bool) {
+	if i < len(raw) && raw[i] == '-' {
+		i++
+	}
+	if i >= len(raw) {
+		return i, false
+	}
+	if raw[i] == '0' {
+		i++
+	} else if raw[i] >= '1' && raw[i] <= '9' {
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	} else {
+		return i, false
+	}
+	if i < len(raw) && raw[i] == '.' {
+		i++
+		if i >= len(raw) || raw[i] < '0' || raw[i] > '9' {
+			return i, false
+		}
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(raw) && (raw[i] == 'e' || raw[i] == 'E') {
+		i++
+		if i < len(raw) && (raw[i] == '+' || raw[i] == '-') {
+			i++
+		}
+		if i >= len(raw) || raw[i] < '0' || raw[i] > '9' {
+			return i, false
+		}
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
 }
