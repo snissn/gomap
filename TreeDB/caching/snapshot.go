@@ -36,7 +36,6 @@ import (
 type Snapshot struct {
 	cowCut          *cowReadCut
 	cowDomains      *cowCutDomains
-	cowDomainsLazy  atomic.Bool
 	cowCache        *cowCache
 	cowPin          *memtable.COWView
 	cowReader       *cowReadWorkspace
@@ -52,14 +51,15 @@ type Snapshot struct {
 	rootIterator    rootDomainSnapshot
 	publishedRoots  *publishedRootSet
 
-	closed           atomic.Bool
 	generation       atomic.Uint64
-	finalized        atomic.Bool
 	readState        atomic.Uint64
 	iteratorMu       sync.Mutex
 	iterators        map[*snapshotBoundIterator]struct{}
 	cowIterators     *snapshotBoundIterator
 	cowIteratorCount uint64
+	cowDomainsLazy   atomic.Bool
+	closed           atomic.Bool
+	finalized        atomic.Bool
 }
 
 type ownedReadScratch struct {

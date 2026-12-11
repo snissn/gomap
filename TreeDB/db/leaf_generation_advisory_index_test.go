@@ -195,7 +195,7 @@ func checkLeafPlanWithoutInlineLength(t *testing.T, db *DB, sealedRawID uint32) 
 	} {
 		state := *snap.state
 		state.ValueLogSet = &valuelog.Set{Files: map[uint32]*valuelog.File{retained.ID: test.source}}
-		failed, err := db.newLeafGenerationScanContext(&Snapshot{state: &state})
+		failed, err := db.newLeafGenerationScanContext(&Snapshot{snapshotBody: &snapshotBody{state: &state}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -256,13 +256,13 @@ func TestLeafGenerationPlan_NoInlineLengthUsesRetainedSource(t *testing.T) {
 	}
 	file := &valuelog.File{ID: ptr.ValueLogFileID(), Path: canonical, File: retained}
 	const generationID = 1
-	snap := &Snapshot{state: &DBState{
+	snap := &Snapshot{snapshotBody: &snapshotBody{state: &DBState{
 		LeafGenerations: &leafGenerationView{
 			Generations:      map[uint64]leafGenerationViewGeneration{generationID: {}},
 			FileToGeneration: map[uint32]uint64{rawID: generationID},
 		},
 		ValueLogSet: &valuelog.Set{Files: map[uint32]*valuelog.File{file.ID: file}},
-	}}
+	}}}
 	scan, err := db.newLeafGenerationScanContext(snap)
 	if err != nil {
 		t.Fatal(err)

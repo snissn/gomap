@@ -955,25 +955,29 @@ func TestPublishSnapshotView_AllowsNilOldLeafGenerations(t *testing.T) {
 func TestSnapshotPool_PutClearsLeafGenerationRefs(t *testing.T) {
 	pool := NewSnapshotPool()
 	snap := pool.Get()
+	body := snap.snapshotBody
 	snap.leafGenerationIDs = []uint64{1}
 	snap.leafGenerationPinnedIDs = []uint64{1}
 	snap.leafGenerationRefs = append(snap.leafGenerationRefs, &leafGenerationPinRef{id: 1})
 	snap.leafGenerationPinSet = &leafGenerationPinSet{}
 	pool.Put(snap)
 
-	if len(snap.leafGenerationIDs) != 0 {
-		t.Fatalf("expected released snapshot ids slice to be reset, got len=%d", len(snap.leafGenerationIDs))
+	if snap.snapshotBody != nil {
+		t.Fatalf("expected pooled snapshot body to be detached on Put")
 	}
-	if len(snap.leafGenerationPinnedIDs) != 0 {
-		t.Fatalf("expected released snapshot pinned ids slice to be reset, got len=%d", len(snap.leafGenerationPinnedIDs))
+	if len(body.leafGenerationIDs) != 0 {
+		t.Fatalf("expected released snapshot ids slice to be reset, got len=%d", len(body.leafGenerationIDs))
 	}
-	if len(snap.leafGenerationRefs) != 0 {
-		t.Fatalf("expected released snapshot refs slice to be reset, got len=%d", len(snap.leafGenerationRefs))
+	if len(body.leafGenerationPinnedIDs) != 0 {
+		t.Fatalf("expected released snapshot pinned ids slice to be reset, got len=%d", len(body.leafGenerationPinnedIDs))
 	}
-	if cap(snap.leafGenerationRefs) > 0 && snap.leafGenerationRefs[:1][0] != nil {
+	if len(body.leafGenerationRefs) != 0 {
+		t.Fatalf("expected released snapshot refs slice to be reset, got len=%d", len(body.leafGenerationRefs))
+	}
+	if cap(body.leafGenerationRefs) > 0 && body.leafGenerationRefs[:1][0] != nil {
 		t.Fatalf("expected released snapshot refs backing array to be cleared")
 	}
-	if snap.leafGenerationPinSet != nil {
+	if body.leafGenerationPinSet != nil {
 		t.Fatalf("expected released snapshot pin set to be cleared")
 	}
 	if fresh := pool.Get(); fresh == snap {
@@ -982,7 +986,7 @@ func TestSnapshotPool_PutClearsLeafGenerationRefs(t *testing.T) {
 }
 
 func TestSnapshotReleaseLeafGenerationPins_ClearsRefBackingArray(t *testing.T) {
-	snap := &Snapshot{}
+	snap := &Snapshot{snapshotBody: &snapshotBody{}}
 	snap.leafGenerationIDs = []uint64{1}
 	snap.leafGenerationPinnedIDs = []uint64{1}
 	snap.leafGenerationRefs = append(snap.leafGenerationRefs, &leafGenerationPinRef{id: 1})

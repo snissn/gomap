@@ -91,7 +91,7 @@ func TestPrimaryOwnerRefundFollowsOriginalCallerAliasAndUnlock(t *testing.T) {
 					idx.wrapperMu.Unlock()
 				}
 				if snapshot != nil {
-					if snapshot.primaryOwner != nil {
+					if snapshot.snapshotBody != nil && snapshot.primaryOwner != nil {
 						t.Error("Snapshot retained physical owner alias during refund")
 					}
 					if !snapshot.iteratorMu.TryLock() {

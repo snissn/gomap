@@ -167,7 +167,7 @@ func TestSnapshotClosedSurfaceRejectsReadsAndInvalidatesAllIterators(t *testing.
 			t.Fatalf("snapshot released state with %d iterators still open", len(iters)-i-1)
 		}
 	}
-	if snap.db != nil {
+	if snap.snapshotBody != nil && snap.db != nil {
 		t.Fatal("snapshot retained state after final iterator close")
 	}
 }
@@ -360,7 +360,7 @@ func TestSnapshotReadCallbackCanCloseOwner(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("GetManyView: %v", err)
 	}
-	if snap.db != nil {
+	if snap.snapshotBody != nil && snap.db != nil {
 		t.Fatal("snapshot retained pinned state after callback read completed")
 	}
 	if _, err := snap.Get([]byte("key")); !errors.Is(err, ErrClosed) {
@@ -394,7 +394,7 @@ func TestSnapshotRootReaderCallbackCanCloseOwner(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SnapshotRootReader.GetManyView: %v", err)
 	}
-	if snap.db != nil {
+	if snap.snapshotBody != nil && snap.db != nil {
 		t.Fatal("snapshot retained pinned state after root-reader callback completed")
 	}
 	if _, err := reader.GetAppend([]byte("key"), nil); !errors.Is(err, ErrClosed) {

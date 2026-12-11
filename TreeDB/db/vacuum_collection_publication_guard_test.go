@@ -2862,6 +2862,15 @@ func publicationGuardStructField(t *testing.T, typ types.Type, name string) *typ
 			return underlying.Field(i)
 		}
 	}
+	var pkg *types.Package
+	if named, ok := types.Unalias(typ).(*types.Named); ok {
+		pkg = named.Obj().Pkg()
+	}
+	if obj, _, _ := types.LookupFieldOrMethod(typ, true, pkg, name); obj != nil {
+		if field, ok := obj.(*types.Var); ok {
+			return field
+		}
+	}
 	t.Fatalf("typed guard struct %s has no field %s", typ, name)
 	return nil
 }

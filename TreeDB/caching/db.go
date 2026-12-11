@@ -11416,12 +11416,14 @@ func (db *DB) registerMemtableViewReader(view *memtableView) {
 		db.retiredMemtablesMu.Lock()
 		refs = view.readerRefs.Load()
 		if refs == 0 {
-			view.readerRefs.Store(1)
 			if db.retainedMemtableViews == nil {
 				db.retainedMemtableViews = make(map[*memtableView]int)
 			}
-			db.retainedMemtableViews[view] = 1
-			db.memtableViewReaders.Add(1)
+			if _, exists := db.retainedMemtableViews[view]; !exists {
+				db.retainedMemtableViews[view] = 1
+				db.memtableViewReaders.Add(1)
+			}
+			view.readerRefs.Store(1)
 			db.retiredMemtablesMu.Unlock()
 			return
 		}

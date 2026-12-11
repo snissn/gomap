@@ -214,7 +214,7 @@ func TestStableIndexResourceTokenRunsCallerReleaseAfterSnapshotTeardown(t *testi
 		ContentSynced: true,
 		OnRelease: func() {
 			releaseCalled = true
-			if snapshot.db != nil || !snapshot.closed.Load() {
+			if (snapshot.snapshotBody != nil && snapshot.db != nil) || !snapshot.closed.Load() {
 				t.Error("caller release ran before stable snapshot teardown")
 			}
 			if got := database.stableIndexCaptures.Load(); got != 0 {

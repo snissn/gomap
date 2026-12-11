@@ -16,7 +16,7 @@ func TestSnapshotAllocationAdmissionBeforeWrapperAndRegistry(t *testing.T) {
 	defer d.Close()
 	refusal := errors.New("test admission refusal")
 	admit := func(sizes SnapshotAllocationSizes) error {
-		if sizes.Wrapper != uint64(unsafe.Sizeof(Snapshot{})) {
+		if sizes.Wrapper != uint64(unsafe.Sizeof(boundedSnapshot{})) {
 			t.Fatal("wrapper bound")
 		}
 		return refusal
