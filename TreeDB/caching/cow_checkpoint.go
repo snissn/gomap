@@ -291,6 +291,21 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Explicit checkpoints must drain already-queued asynchronous semantic
+	// cleanup before acquiring flushMu so unretained cuts retired by prior
+	// writes (e.g. InsertBatch right before Checkpoint) refund their
+	// maintenance budget before PrepareAcceptedSnapshot admission.
+	if (mode == cowCheckpointMaterialization || mode == cowCheckpointDeferCommandWALCleanup) &&
+		db.cow != nil && db.cow.flushWake != nil && db.cow.hasPendingSemanticCleanup() {
+		if err := db.ownedCloseGuard.CheckClose(); err == nil {
+			if err := db.joinSemanticCleanupFrontierContext(ctx); err != nil {
+				if err == errDBClosing || err == memtable.ErrCOWClosed {
+					return errDBClosing
+				}
+				return err
+			}
+		}
+	}
 	waitedForFlushMu := false
 	if !db.flushMu.TryLock() {
 		waitedForFlushMu = true

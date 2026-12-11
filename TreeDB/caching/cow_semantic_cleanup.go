@@ -1,6 +1,8 @@
 package caching
 
 import (
+	"context"
+
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
@@ -221,8 +223,33 @@ func (db *DB) drainSemanticCleanupWithGID(workerGID uint64) {
 // Join only work already transferred after the producer's checkpoint. The
 // existing FIFO flush worker remains the sole destructor; retained cuts and
 // cleanup queued by later producers are outside this fixed frontier.
+func (c *cowCache) hasPendingSemanticCleanup() bool {
+	if c == nil {
+		return false
+	}
+	c.semanticMu.Lock()
+	pending := c.semanticCompleted < c.semanticEnqueued || c.semanticFailed != nil
+	c.semanticMu.Unlock()
+	return pending
+}
+
 func (db *DB) joinSemanticCleanupFrontier() error {
+	return db.joinSemanticCleanupFrontierContext(context.Background())
+}
+
+func (db *DB) joinSemanticCleanupFrontierContext(ctx context.Context) error {
 	c := db.cow
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stop := context.AfterFunc(ctx, func() {
+			c.semanticMu.Lock()
+			c.semanticCond.Broadcast()
+			c.semanticMu.Unlock()
+		})
+		defer stop()
+	}
 	c.semanticMu.Lock()
 	target := c.semanticEnqueued
 	c.semanticWaiters++
@@ -240,6 +267,11 @@ func (db *DB) joinSemanticCleanupFrontier() error {
 		}
 		if c.semanticStopped {
 			return memtable.ErrCOWClosed
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		c.semanticCond.Wait()
 	}
