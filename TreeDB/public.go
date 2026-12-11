@@ -1278,6 +1278,16 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		out.unregBgStorageStats = out.backend.RegisterStatsProvider(func(outStats map[string]string) {
 			bgStorageMaintainStatsInto(outStats, &out.bgStorageMaintain)
 		})
+		out.backend.SetBackgroundStorageMaintenanceIdleWaiter(func(ctx context.Context) error {
+			if err := out.bgStorageMaintain.WaitIdle(ctx); err != nil {
+				return err
+			}
+			if err := lockFullScanMaintenanceContext(ctx, &out.bgVac.runMu); err != nil {
+				return err
+			}
+			out.bgVac.runMu.Unlock()
+			return nil
+		})
 	}
 	cached.SetStatsHook(out.publicCachedExpvarStatsInto)
 
@@ -1849,6 +1859,8 @@ func (db *DB) Close() error {
 	// Unhook backend post-GC reconciliation before closing cached resources so
 	// shutdown never races cached.Close().
 	if db.backend != nil {
+		db.backend.SetBackgroundStorageMaintenanceIdleWaiter(nil)
+		db.backend.SetBulkIngestEndObserver(nil)
 		db.backend.SetPostValueLogGCHook(nil)
 		db.backend.SetValueLogSegmentRetiredHook(nil)
 	}

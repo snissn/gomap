@@ -965,3 +965,199 @@ func TestBackgroundStorageCompaction_E2E_COWIndexVacuumUnsupportedNoSpin(t *test
 		}
 	}
 }
+
+func TestBackgroundStorageCompactionDefersDuringBulkIngestAndResumesOnRelease(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var planCalls atomic.Int32
+	var compactCalls atomic.Int32
+	compactDone := make(chan struct{}, 4)
+
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.writeKickThresholdBytes = 1024
+	w.writeQuietWindow = 10 * time.Millisecond
+	w.writeKickMaxWait = 20 * time.Millisecond
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		planCalls.Add(1)
+		return makeMockStoragePlan(100<<20, 40<<20), nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		compactCalls.Add(1)
+		select {
+		case compactDone <- struct{}{}:
+		default:
+		}
+		return CompactStorageStats{
+			ValueLogGC: treedbdb.ValueLogGCStats{SegmentsDeleted: 1, BytesDeleted: 40 << 20},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	releaseOuter := db.backend.BeginBulkIngest()
+	releaseInner := db.backend.BeginBulkIngest()
+
+	// Releasing inner scope leaves outer scope active; maintenance must stay deferred.
+	releaseInner()
+	releaseInner() // idempotent
+	if !db.backend.BulkIngestActive() {
+		t.Fatal("expected BulkIngestActive=true while outer scope is held")
+	}
+
+	// Autonomous ticks and write kicks must defer without planning or compacting.
+	compacted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil {
+		t.Fatalf("autonomous runOnceMode during bulk ingest: %v", err)
+	}
+	if compacted {
+		t.Fatal("expected autonomous runOnceMode to defer during bulk ingest")
+	}
+	if got := planCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 plan calls during bulk ingest, got %d", got)
+	}
+	if got := compactCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 compact calls during bulk ingest, got %d", got)
+	}
+	if got := db.Stats()["treedb.bg_storage_compact.bulk_ingest_skips_total"]; got != "1" {
+		t.Fatalf("expected bulk_ingest_skips_total=1, got %q", got)
+	}
+
+	// Foreground write volume exceeding writeKickThresholdBytes must also defer
+	// rather than firing maintenance while bulk ingest is active.
+	w.noteWriteActivity(64<<10, true, db.backend)
+	time.Sleep(50 * time.Millisecond)
+	if got := planCalls.Load(); got != 0 || compactCalls.Load() != 0 {
+		t.Fatalf("expected write kick deferred during bulk ingest, got plans=%d compacts=%d", planCalls.Load(), compactCalls.Load())
+	}
+
+	// Explicit/synchronous RunBackgroundStorageCompactionOnce remains unaffected
+	// (matching forced VacuumIndexOnline behavior).
+	compacted, err = db.RunBackgroundStorageCompactionOnce(context.Background())
+	if err != nil {
+		t.Fatalf("explicit RunBackgroundStorageCompactionOnce during bulk ingest: %v", err)
+	}
+	if !compacted {
+		t.Fatal("expected explicit RunBackgroundStorageCompactionOnce to run during bulk ingest")
+	}
+	// Drain the channel signal from the explicit run.
+	<-compactDone
+	beforeReleaseCompacts := compactCalls.Load()
+
+	// Record another deferred autonomous attempt so releasing the final scope
+	// triggers an automatic follow-up kick without waiting for the 1h ticker.
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("second autonomous runOnceMode during bulk ingest: %v", err)
+	}
+	if compactCalls.Load() != beforeReleaseCompacts {
+		t.Fatalf("expected no autonomous compact while outer scope still held")
+	}
+
+	releaseOuter()
+	if db.backend.BulkIngestActive() {
+		t.Fatal("expected BulkIngestActive=false after releasing outer scope")
+	}
+
+	select {
+	case <-compactDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected deferred background storage maintenance to resume promptly after bulk ingest ended (plans=%d compacts=%d)",
+			planCalls.Load(), compactCalls.Load())
+	}
+	if got := compactCalls.Load(); got <= beforeReleaseCompacts {
+		t.Fatalf("expected compact calls to advance after bulk ingest release, before=%d after=%d", beforeReleaseCompacts, got)
+	}
+}
+
+func TestBackgroundStorageCompactionWaitIdleFencesInFlightMaintenanceAndRespectsCtx(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	started := make(chan struct{})
+	releaseMaint := make(chan struct{})
+	var runs atomic.Int32
+
+	unreg := db.backend.RegisterStorageMaintenanceHook("fence-test-hook", func(ctx context.Context) (bool, error) {
+		if runs.Add(1) == 1 {
+			close(started)
+			// Verify re-entrant WaitBackgroundStorageMaintenanceIdle inside the
+			// maintenance hook context returns immediately without deadlocking.
+			if err := db.backend.WaitBackgroundStorageMaintenanceIdle(ctx); err != nil {
+				return false, fmt.Errorf("re-entrant WaitBackgroundStorageMaintenanceIdle failed: %w", err)
+			}
+			select {
+			case <-releaseMaint:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		return true, nil
+	})
+	defer unreg()
+
+	db.KickBackgroundStorageCompaction()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight maintenance hook did not start in time")
+	}
+
+	// Begin bulk ingest while maintenance is already mid-flight.
+	releaseBulk := db.backend.BeginBulkIngest()
+	defer releaseBulk()
+
+	// WaitBackgroundStorageMaintenanceIdle must honor ctx cancellation.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if err := db.backend.WaitBackgroundStorageMaintenanceIdle(shortCtx); err == nil {
+		t.Fatal("expected WaitBackgroundStorageMaintenanceIdle to fail with deadline exceeded while maintenance is in-flight")
+	}
+
+	// WaitBackgroundStorageMaintenanceIdle must block until in-flight cycle finishes.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- db.backend.WaitBackgroundStorageMaintenanceIdle(context.Background())
+	}()
+
+	select {
+	case err := <-waitDone:
+		t.Fatalf("WaitBackgroundStorageMaintenanceIdle returned prematurely while maintenance was in-flight: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Queue an extra kick before releasing maintenance; after release, BulkIngestActive
+	// must keep the second cycle from running.
+	db.KickBackgroundStorageCompaction()
+	close(releaseMaint)
+
+	select {
+	case err := <-waitDone:
+		if err != nil {
+			t.Fatalf("WaitBackgroundStorageMaintenanceIdle after release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitBackgroundStorageMaintenanceIdle hung after maintenance finished")
+	}
+
+	// Wait briefly and verify no second maintenance hook run started while bulk ingest is active.
+	time.Sleep(50 * time.Millisecond)
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 maintenance hook run while bulk ingest held, got %d", got)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/storagemaintenance"
 	"github.com/snissn/gomap/TreeDB/node"
 )
@@ -68,7 +69,32 @@ type ColumnStoreCompactOptions struct {
 var (
 	columnStoreCompactionAfterPrepareHookMu sync.RWMutex
 	columnStoreCompactionAfterPrepareHook   func(ColumnPublishPreparedAssets) error
+
+	columnStoreCompactionPublishTestHookMu sync.RWMutex
+	columnStoreCompactionPublishTestHook   func(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error)
 )
+
+func runColumnStoreCompactionPublish(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error) {
+	columnStoreCompactionPublishTestHookMu.RLock()
+	hook := columnStoreCompactionPublishTestHook
+	columnStoreCompactionPublishTestHookMu.RUnlock()
+	if hook == nil {
+		return publish()
+	}
+	return hook(releaseResources, publish)
+}
+
+func setColumnStoreCompactionPublishTestHook(hook func(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error)) func() {
+	columnStoreCompactionPublishTestHookMu.Lock()
+	previous := columnStoreCompactionPublishTestHook
+	columnStoreCompactionPublishTestHook = hook
+	columnStoreCompactionPublishTestHookMu.Unlock()
+	return func() {
+		columnStoreCompactionPublishTestHookMu.Lock()
+		columnStoreCompactionPublishTestHook = previous
+		columnStoreCompactionPublishTestHookMu.Unlock()
+	}
+}
 
 func runColumnStoreCompactionAfterPrepareHook(prepared ColumnPublishPreparedAssets) error {
 	columnStoreCompactionAfterPrepareHookMu.RLock()
@@ -158,6 +184,9 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, err
 	}
 	defer c.beginBackgroundIndexVacuumDeferral()()
+	if err := c.waitBackgroundStorageMaintenanceIdle(ctx); err != nil {
+		return stats, err
+	}
 	if _, err := c.FlushColumnarBuffer(); err != nil {
 		return stats, err
 	}
@@ -309,6 +338,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	if err != nil {
 		return stats, err
 	}
+	ownedCleanupTargets := collectUnpublishedRebuildOwnedSegmentTargets(c.db.ColumnAssetRootDir(), &prepared)
 	releasePrepared := func() {
 		if prepared.stableResources != nil {
 			prepared.stableResources.Release()
@@ -322,10 +352,15 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 			if cleanupErr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets); cleanupErr != nil {
 				return errors.Join(baseErr, cleanupErr)
 			}
+			return baseErr
 		}
-		// Stable-authoritative compaction assets remain as reachability-GC
-		// orphans. After releasing authority a pathname truncate could hit a
-		// rebound segment. The legacy pre-cutover path keeps its old cleanup.
+		// Safely unlink only freshly created O_EXCL segments owned exclusively
+		// by this unpublished compaction pass after verifying exact parent and
+		// child physical identities via StableIdentity + IdentityPinRegistry.
+		// Rebound or shared segments are left untouched.
+		if cleanupErr := c.deleteUnpublishedCompactionOwnedSegments(ownedCleanupTargets); cleanupErr != nil {
+			return errors.Join(baseErr, cleanupErr)
+		}
 		return baseErr
 	}
 	if prepared.stableResourcesRequired || prepared.stableResources != nil {
@@ -770,6 +805,44 @@ func cleanupColumnPreparedAssets(rootDir string, assets []ColumnPreparedAsset) e
 		}
 		lock.Unlock()
 		if err := syncColumnAssetDir(filepath.Dir(target.path)); err != nil {
+			cleanupErrs = append(cleanupErrs, err)
+		}
+	}
+	return errors.Join(cleanupErrs...)
+}
+
+func (c *Collection) waitBackgroundStorageMaintenanceIdle(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if c.db != nil {
+		return c.db.WaitBackgroundStorageMaintenanceIdle(ctx)
+	}
+	if c.nativeJSON != nil && c.nativeJSON.db != nil {
+		return c.nativeJSON.db.WaitBackgroundStorageMaintenanceIdle(ctx)
+	}
+	return nil
+}
+
+// deleteUnpublishedCompactionOwnedSegments removes unpublished compaction
+// segments using exact parent/child StableIdentity verification,
+// IdentityPinRegistry deletion leases, and parent-handle unlink/sync strictly
+// when publication is known not to have applied. Rebound or pinned segments
+// fail closed and are left untouched.
+func (c *Collection) deleteUnpublishedCompactionOwnedSegments(targets []unpublishedRebuildOwnedSegmentTarget) error {
+	if c == nil || c.db == nil || len(targets) == 0 {
+		return nil
+	}
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		return nil
+	}
+	registry := c.db.StableResourceIdentityPinRegistry()
+	if registry == nil {
+		return nil
+	}
+	var cleanupErrs []error
+	for _, target := range targets {
+		if err := deleteUnpublishedRebuildOwnedSegment(registry, target); err != nil {
 			cleanupErrs = append(cleanupErrs, err)
 		}
 	}

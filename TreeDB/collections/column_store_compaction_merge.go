@@ -1315,23 +1315,25 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 		estMemBytes   int64
 	}
 	type wavePreparedItem struct {
-		prepared  ColumnPublishPreparedAssets
-		physBytes int64
-		rows      int
-		locator   columnPrimaryRowLocatorWaveWindow
+		prepared            ColumnPublishPreparedAssets
+		ownedCleanupTargets []unpublishedRebuildOwnedSegmentTarget
+		physBytes           int64
+		rows                int
+		locator             columnPrimaryRowLocatorWaveWindow
 	}
 	type waveSlotResult struct {
-		prepared       ColumnPublishPreparedAssets
-		physBytes      int64
-		rows           int
-		targetGen      uint64
-		skipped        bool
-		completed      bool
-		locator        columnPrimaryRowLocatorWaveWindow
-		rangeCandidate bool
-		rangeValue     columnPrimaryRowLocatorRange
-		firstKey       []byte
-		lastKey        []byte
+		prepared            ColumnPublishPreparedAssets
+		ownedCleanupTargets []unpublishedRebuildOwnedSegmentTarget
+		physBytes           int64
+		rows                int
+		targetGen           uint64
+		skipped             bool
+		completed           bool
+		locator             columnPrimaryRowLocatorWaveWindow
+		rangeCandidate      bool
+		rangeValue          columnPrimaryRowLocatorRange
+		firstKey            []byte
+		lastKey             []byte
 	}
 
 	for startIdx := 0; startIdx < len(windows); {
@@ -1454,18 +1456,32 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					cleanupErrs = append(cleanupErrs, baseErr)
 				}
 				var legacyAssets []ColumnPreparedAsset
+				var ownedTargets []unpublishedRebuildOwnedSegmentTarget
 				for i := range waveItems {
-					if !waveItems[i].prepared.stableResourcesRequired && len(waveItems[i].prepared.Assets) > 0 {
-						legacyAssets = append(legacyAssets, waveItems[i].prepared.Assets...)
+					if !waveItems[i].prepared.stableResourcesRequired {
+						if len(waveItems[i].prepared.Assets) > 0 {
+							legacyAssets = append(legacyAssets, waveItems[i].prepared.Assets...)
+						}
+					} else if len(waveItems[i].ownedCleanupTargets) > 0 {
+						ownedTargets = append(ownedTargets, waveItems[i].ownedCleanupTargets...)
 					}
 				}
 				for i := range slotResults {
-					if !slotResults[i].prepared.stableResourcesRequired && len(slotResults[i].prepared.Assets) > 0 {
-						legacyAssets = append(legacyAssets, slotResults[i].prepared.Assets...)
+					if !slotResults[i].prepared.stableResourcesRequired {
+						if len(slotResults[i].prepared.Assets) > 0 {
+							legacyAssets = append(legacyAssets, slotResults[i].prepared.Assets...)
+						}
+					} else if len(slotResults[i].ownedCleanupTargets) > 0 {
+						ownedTargets = append(ownedTargets, slotResults[i].ownedCleanupTargets...)
 					}
 				}
 				if len(legacyAssets) > 0 {
 					if cleanupErr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), legacyAssets); cleanupErr != nil {
+						cleanupErrs = append(cleanupErrs, cleanupErr)
+					}
+				}
+				if len(ownedTargets) > 0 {
+					if cleanupErr := c.deleteUnpublishedCompactionOwnedSegments(ownedTargets); cleanupErr != nil {
 						cleanupErrs = append(cleanupErrs, cleanupErr)
 					}
 				}
@@ -1626,11 +1642,13 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 						actualDisk = saturatingAddNonNegativeInt64(actualDisk, asset.Bytes)
 					}
 				}
+				ownedCleanupTargets := collectUnpublishedRebuildOwnedSegmentTargets(c.db.ColumnAssetRootDir(), &prepared)
 				res := waveSlotResult{
-					prepared:  prepared,
-					physBytes: physBytes,
-					rows:      len(windowRows),
-					targetGen: targetGen,
+					prepared:            prepared,
+					ownedCleanupTargets: ownedCleanupTargets,
+					physBytes:           physBytes,
+					rows:                len(windowRows),
+					targetGen:           targetGen,
 				}
 				// Attach prepared assets before validation so unified post-wave
 				// cleanup always releases stableResources and batches legacy
@@ -1814,12 +1832,15 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				// Transfer ownership of prepared assets & stableResources into
 				// waveItems so cleanupWave never double-releases or duplicates.
 				prepared := res.prepared
+				ownedTargets := res.ownedCleanupTargets
 				res.prepared = ColumnPublishPreparedAssets{}
+				res.ownedCleanupTargets = nil
 				waveItems = append(waveItems, wavePreparedItem{
-					prepared:  prepared,
-					physBytes: res.physBytes,
-					rows:      res.rows,
-					locator:   locWin,
+					prepared:            prepared,
+					ownedCleanupTargets: ownedTargets,
+					physBytes:           res.physBytes,
+					rows:                res.rows,
+					locator:             locWin,
 				})
 				if !omitPK {
 					waveLocators = append(waveLocators, locWin)
