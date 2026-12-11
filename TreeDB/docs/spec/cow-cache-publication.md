@@ -631,7 +631,12 @@ instead of reapplying the prefix. Backend acceptance remains an irreversible
 receipt even if later durability waiting or cleanup returns an error. The
 reported error and existing recovery policy remain authoritative.
 
-Checkpoint serializes through `flushMu`, takes exclusive write admission for a
+Explicit checkpoints (`cowCheckpointMaterialization` and
+`cowCheckpointDeferCommandWALCleanup`) first join any already-queued
+asynchronous semantic cleanup (honoring context cancellation) before acquiring
+`flushMu` so unretained cuts retired by prior writes refund their maintenance
+budget before `PrepareAcceptedSnapshot` admission. Checkpoint then serializes
+through `flushMu`, takes exclusive write admission for a
 brief source/WAL frontier cut, then releases writer/admission locks before
 value-log sync, backend build/publication and handoff cleanup. Post-frontier
 writers are admitted only under the existing command-WAL cutover contract;

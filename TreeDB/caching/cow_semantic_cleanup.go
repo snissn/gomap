@@ -1,6 +1,8 @@
 package caching
 
 import (
+	"context"
+
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
@@ -232,7 +234,22 @@ func (c *cowCache) hasPendingSemanticCleanup() bool {
 }
 
 func (db *DB) joinSemanticCleanupFrontier() error {
+	return db.joinSemanticCleanupFrontierContext(context.Background())
+}
+
+func (db *DB) joinSemanticCleanupFrontierContext(ctx context.Context) error {
 	c := db.cow
+	if ctx != nil && ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stop := context.AfterFunc(ctx, func() {
+			c.semanticMu.Lock()
+			c.semanticCond.Broadcast()
+			c.semanticMu.Unlock()
+		})
+		defer stop()
+	}
 	c.semanticMu.Lock()
 	target := c.semanticEnqueued
 	c.semanticWaiters++
@@ -250,6 +267,11 @@ func (db *DB) joinSemanticCleanupFrontier() error {
 		}
 		if c.semanticStopped {
 			return memtable.ErrCOWClosed
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		c.semanticCond.Wait()
 	}

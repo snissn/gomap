@@ -298,7 +298,7 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 	if (mode == cowCheckpointMaterialization || mode == cowCheckpointDeferCommandWALCleanup) &&
 		db.cow != nil && db.cow.flushWake != nil && db.cow.hasPendingSemanticCleanup() {
 		if err := db.ownedCloseGuard.CheckClose(); err == nil {
-			if err := db.joinSemanticCleanupFrontier(); err != nil {
+			if err := db.joinSemanticCleanupFrontierContext(ctx); err != nil {
 				if err == errDBClosing || err == memtable.ErrCOWClosed {
 					return errDBClosing
 				}

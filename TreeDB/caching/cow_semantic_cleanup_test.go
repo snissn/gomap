@@ -1,6 +1,7 @@
 package caching
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -630,6 +631,51 @@ func TestCOWSemanticWakeCoalescingNoLostWakeup(t *testing.T) {
 			t.Fatal("semanticWakePending remained true after final drain")
 		}
 	})
+}
+
+func TestCOWJoinSemanticCleanupFrontierContextCancellation(t *testing.T) {
+	db, c := cowCutFixture(t)
+	db.ownedCloseGuard = db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
+	c.flushWake = make(chan struct{}, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	blocked := newTestSemanticState(func() error { close(started); <-release; return nil })
+	c.semanticMu.Lock()
+	c.enqueueSemanticLocked(blocked.Release())
+	c.semanticMu.Unlock()
+
+	workerDone := make(chan struct{})
+	go func() { db.drainSemanticCleanup(); close(workerDone) }()
+	<-started
+
+	ctx, cancel := context.WithCancel(context.Background())
+	joined := make(chan error, 1)
+	go func() { joined <- db.joinSemanticCleanupFrontierContext(ctx) }()
+
+	select {
+	case err := <-joined:
+		t.Fatalf("joinSemanticCleanupFrontierContext returned early: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case err := <-joined:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("joinSemanticCleanupFrontierContext err=%v want %v", err, context.Canceled)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("joinSemanticCleanupFrontierContext did not honor context cancellation")
+	}
+
+	// Canceling the waiter must not interrupt the cleanup worker.
+	close(release)
+	<-workerDone
+	if err := db.joinSemanticCleanupFrontier(); err != nil {
+		t.Fatalf("final joinSemanticCleanupFrontier: %v", err)
+	}
+	if blocked.calls != 1 {
+		t.Fatalf("blocked cleanup calls=%d want 1", blocked.calls)
+	}
 }
 
 func BenchmarkCOWWakeSemanticCleanupCoalesced(b *testing.B) {
