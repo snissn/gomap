@@ -212,6 +212,7 @@ type connState struct {
 	denseFilter       documentservice.Filter
 	denseFilters      []documentservice.Filter
 	denseMeta         []byte
+	denseRoute        []byte
 	denseResults      []documentservice.RawDenseVectorResult
 }
 

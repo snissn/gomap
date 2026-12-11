@@ -35,6 +35,7 @@ type Client struct {
 	readBody                      []byte
 	vectorSections                []iwire.Section
 	denseRequest                  []byte
+	denseOptions                  []byte
 	denseIDs                      [][]byte
 	denseDocuments                [][]byte
 	denseResults                  []DenseVectorSearchResult
