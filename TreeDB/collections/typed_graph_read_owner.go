@@ -529,7 +529,16 @@ func (c *Collection) openTypedGraphReadOwnerWithContext(ctx context.Context, lim
 			unlockSchema = c.lockCollectionSchemaRead()
 		}
 		retry, changed, pendingServing = false, nil, nil
-		err = WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), capture)
+		if exclusive {
+			err = WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), capture)
+		} else {
+			canonicalRoot, rootErr := coord.canonicalStorageBarrierRoot(c.db.Dir())
+			if rootErr != nil {
+				err = rootErr
+			} else {
+				err = withVectorPartitionStorageReadBarrierCanonicalWithContextV1(ctx, canonicalRoot, capture)
+			}
+		}
 		unlockSchema()
 		if err != nil && pendingServing != nil {
 			err = errors.Join(err, pendingServing.candidate.Close())

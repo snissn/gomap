@@ -94,6 +94,10 @@ func readDenseScorePlaneString(raw []byte, off *int, limit uint64, label string)
 }
 
 func validateDenseScorePlane(proof collections.ColumnGraphScorePlaneWork) error {
+	return validateDenseScorePlaneVersion(proof, denseScorePlaneVersion)
+}
+
+func validateDenseScorePlaneVersion(proof collections.ColumnGraphScorePlaneWork, wireVersion uint64) error {
 	if proof.Version != uint16(denseScorePlaneVersion) {
 		return protocolError(iwire.ErrUnsupportedVersion, "unsupported dense score-plane version %d", proof.Version)
 	}
@@ -101,8 +105,10 @@ func validateDenseScorePlane(proof collections.ColumnGraphScorePlaneWork) error 
 		return protocolError(iwire.ErrMalformedFrame, "invalid dense score-plane query mode")
 	}
 	if proof.RequestedMode == collections.VectorIndexQueryModeQuantizedRerank || proof.EffectiveMode == collections.VectorIndexQueryModeQuantizedRerank {
-		if proof.QuantizedIndexName == "" || proof.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 || proof.QuantizedVersion != 1 || proof.QuantizedConfigHash != 0 {
-			return protocolError(iwire.ErrUnsupportedFeature, "dense score-plane proof requires the legacy scalar_u8/v1 codec")
+		codecOK := proof.QuantizedCodec == collections.QuantizedVectorCodecScalarU8 ||
+			(wireVersion == denseScorePlaneWireVersionV2 && proof.QuantizedCodec == collections.QuantizedVectorCodecSQ4)
+		if proof.QuantizedIndexName == "" || !codecOK || proof.QuantizedVersion != 1 || proof.QuantizedConfigHash != 0 {
+			return protocolError(iwire.ErrUnsupportedFeature, "dense score-plane proof requires a supported quantized v1 codec")
 		}
 	}
 	if denseScorePlaneRouteTag(proof.Route) == 0 && proof.Route != "" {
@@ -224,7 +230,7 @@ func appendDenseScorePlaneV2(dst []byte, proof collections.ColumnGraphScorePlane
 
 func appendDenseScorePlaneVersion(dst []byte, proof collections.ColumnGraphScorePlaneWork, limits iwire.Limits, wireVersion uint64) ([]byte, error) {
 	limits = denseDefaultLimits(limits)
-	if err := validateDenseScorePlane(proof); err != nil {
+	if err := validateDenseScorePlaneVersion(proof, wireVersion); err != nil {
 		return nil, err
 	}
 	flags := uint64(0)
@@ -357,7 +363,7 @@ func decodeDenseScorePlaneVersion(raw []byte, limits iwire.Limits, wireVersion u
 	if off != len(raw) {
 		return proof, protocolError(iwire.ErrMalformedFrame, "dense score-plane proof has trailing bytes")
 	}
-	if err := validateDenseScorePlane(proof); err != nil {
+	if err := validateDenseScorePlaneVersion(proof, wireVersion); err != nil {
 		return proof, err
 	}
 	if wireVersion == denseScorePlaneWireVersionV2 {

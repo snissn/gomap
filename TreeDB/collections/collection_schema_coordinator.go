@@ -199,6 +199,16 @@ type collectionSchemaCoordinator struct {
 	typedGraphCandidateAttempts  int64
 	typedGraphWorkEpochLimits    *typedGraphWorkEpochLimits
 	typedGraphWorkEpoch          uint64
+	storageBarrierRootOnce       sync.Once
+	storageBarrierRoot           string
+	storageBarrierRootErr        error
+}
+
+func (c *collectionSchemaCoordinator) canonicalStorageBarrierRoot(root string) (string, error) {
+	c.storageBarrierRootOnce.Do(func() {
+		c.storageBarrierRoot, c.storageBarrierRootErr = canonicalVectorPartitionStorageRootV1(root)
+	})
+	return c.storageBarrierRoot, c.storageBarrierRootErr
 }
 
 const (

@@ -1069,25 +1069,29 @@ documents (103), `dense_search_response` (130), and critical
 `dense_search_route_identity` (138). Section 130 is version `1`, result count,
 then one little-endian float64 score per result. Section 138 version `1` binds
 the representation, requested mode, executed empty/exact/HNSW route, optional
-scalar-u8 identity, request flags, captured schema/manifest owner, E/R/top-K,
-result count, candidate-code reads, FP32 scoring reads, packed-batch work, and
-embedding projection work. Its owner identities and byte/count products are
-validated independently by the service and client. Nonempty results require
-positive FP32 scoring work; scalar-u8 HNSW also requires positive candidate-code
-work. Packed counters cover live base rows only: one batch if any remain, zero
-if shadow suppression leaves only mutable suffix results. Suffix rows are
-separately exact-scored by the packed strided FP32 kernel. For scalar-u8,
-FP32 score calls equal packed base candidates plus exact suffix calls; an
-unchanged base/current manifest permits no suffix work. IDs/documents/metadata
-have flags zero; route and
-diagnostic sections have exactly the critical flag. Unknown flags or sections,
-duplicate sections, invalid counts, non-finite/out-of-range scores, invalid IDs,
-unordered results, and document/request-shape mismatches fail closed.
+quantized codec identity (`1` = `QuantizedVectorCodecScalarU8` at `dimension`
+bytes/row, `2` = `QuantizedVectorCodecSQ4` at `(dimension + 1) / 2` bytes/row),
+request flags, captured schema/manifest owner, E/R/top-K, result count,
+candidate-code reads, FP32 scoring reads, packed-batch work, and embedding
+projection work. Its owner identities and byte/count products are validated
+independently by the service and client. Nonempty results require positive FP32
+scoring work; quantized HNSW also requires positive candidate-code work. Packed
+counters cover live base rows only: one batch if any remain, zero if shadow
+suppression leaves only mutable suffix results. Suffix rows are separately
+exact-scored by the packed strided FP32 kernel. For quantized rerank
+(`scalar_u8` or `sq4`), FP32 score calls equal packed base candidates plus exact
+suffix calls; an unchanged base/current manifest permits no suffix work.
+IDs/documents/metadata have flags zero; route and diagnostic sections have
+exactly the critical flag. Unknown flags or sections, duplicate sections,
+invalid counts, non-finite/out-of-range scores, invalid IDs, unordered results,
+and document/request-shape mismatches fail closed.
 
-Diagnostic v4 adds critical `dense_search_work` (134). Scalar-u8 diagnostic
-responses also add critical `dense_search_score_plane_proof` (136) using wire
-version `2`, which appends packed-batch calls/candidates/bytes and the forbidden
-stable-scorer count to the v1 proof. Diagnostic observation cannot change IDs or
+Diagnostic v4 adds critical `dense_search_work` (134). Quantized diagnostic
+responses (`QuantizedVectorCodecScalarU8` and `QuantizedVectorCodecSQ4`) also
+add critical `dense_search_score_plane_proof` (136) using wire version `2`,
+which appends packed-batch calls/candidates/bytes and the forbidden
+stable-scorer count to the v1 proof (legacy v1 proofs remain `scalar_u8`-only).
+Diagnostic observation cannot change IDs or
 scores. Production constructs and serializes neither proof and performs no
 diagnostic-only work accounting.
 

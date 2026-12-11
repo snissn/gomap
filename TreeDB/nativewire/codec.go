@@ -25,6 +25,10 @@ func readFrameInto(r io.Reader, limits iwire.Limits, dst []byte) (iwire.Header, 
 
 func readFrameIntoAdmissionV1(r io.Reader, limits iwire.Limits, dst []byte, admit func(uint64) error) (iwire.Header, []byte, error) {
 	var headerBuf [iwire.FrameHeaderLenV1]byte
+	return readFrameIntoAdmissionWithHeaderV1(r, limits, dst, &headerBuf, admit)
+}
+
+func readFrameIntoAdmissionWithHeaderV1(r io.Reader, limits iwire.Limits, dst []byte, headerBuf *[iwire.FrameHeaderLenV1]byte, admit func(uint64) error) (iwire.Header, []byte, error) {
 	if _, err := io.ReadFull(r, headerBuf[:]); err != nil {
 		return iwire.Header{}, nil, err
 	}

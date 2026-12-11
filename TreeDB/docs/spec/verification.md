@@ -928,6 +928,14 @@ existing over-budget error translation.
 `TestPreparedSearchBuilderBarrierCancellation` holds the actual storage barrier
 while public warm/buffered callers build exact and quantized prepared state,
 then checks cancellation, cache cleanup, and healthy nil-context retry.
+`TestVectorPartitionStorageReadBarrierConcurrentReadersAndWriterExclusion`
+verifies shared concurrent read-owner barrier admission, writer preference,
+queued-writer reader cancellation, and `tryVectorPartitionStorageBarrier`
+exclusion. `TestDenseNormalizedV4RouteIdentitySQ4RoundTrip` and
+`TestDenseScorePlaneV2SQ4RoundTripAndLegacyRejection` cover normalized-v4 SQ4
+(`QuantizedVectorCodecSQ4`, codec tag `2`, `(dimension + 1) / 2` byte
+accounting) across route identity and diagnostic v2 score-plane proofs while
+preserving legacy v1 `scalar_u8`-only validation.
 
 Explicit typed graph serving: `TestTypedGraphPublicSameOwnerServing` covers public
 ensure, typed mutation, same-owner filtered search/full fetch, fold, independent
