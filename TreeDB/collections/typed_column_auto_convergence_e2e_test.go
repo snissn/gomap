@@ -1431,6 +1431,140 @@ func TestTypedColumnAutoConvergenceOpenDropRecreateRaceFenced(t *testing.T) {
 	})
 }
 
+func TestTypedColumnAutoConvergenceManagerCloseFencesStartup(t *testing.T) {
+	t.Run("DeterministicAfterManagerClose", func(t *testing.T) {
+		dir := t.TempDir()
+		d, mgr := ac2OpenDB(t, dir, true)
+		defer func() { _ = d.Close() }()
+
+		const colName = "ac4_mgr_close_det"
+		cfg := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		col := ac2CreateCollection(t, mgr, colName, cfg)
+		ctrl := lookupBackgroundColumnCompactionController(col)
+		if ctrl == nil {
+			t.Fatal("expected initial AutoCompaction controller to be running")
+		}
+
+		// Close ONLY the CollectionManager while keeping the backend DB open.
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if ctrl.Stats().Running {
+			t.Fatal("expected mgr.Close to stop AutoCompaction controller")
+		}
+		if _, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: colName}); loaded {
+			t.Fatal("expected mgr.Close to remove worker from typedColumnBgWorkers")
+		}
+
+		// Stale handle from the closed manager must NOT install a worker even
+		// though the backend DB is still open.
+		if col.ensureAutoCompactionStarted() {
+			t.Fatal("closed manager handle ensureAutoCompactionStarted() must return false")
+		}
+		if col.ensureAutoCompactionStartedAndTrigger() {
+			t.Fatal("closed manager handle ensureAutoCompactionStartedAndTrigger() must return false")
+		}
+		unlock := col.lockCollectionSchemaRead()
+		startedLocked := col.ensureAutoCompactionStartedSchemaLocked()
+		unlock()
+		if startedLocked {
+			t.Fatal("closed manager handle ensureAutoCompactionStartedSchemaLocked() must return false")
+		}
+		if raw, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: colName}); loaded {
+			t.Fatalf("closed manager handle leaked worker into typedColumnBgWorkers: %+v", raw.(*BackgroundColumnCompactionController).Stats())
+		}
+
+		// A fresh manager on the still-open backend DB can still open and run cleanly.
+		mgr2 := NewCollectionManager(d)
+		defer func() { _ = mgr2.Close() }()
+		col2, err := mgr2.OpenCollection(colName)
+		if err != nil {
+			t.Fatalf("mgr2.OpenCollection: %v", err)
+		}
+		if lookupBackgroundColumnCompactionController(col2) == nil {
+			t.Fatal("expected fresh manager to start AutoCompaction controller on still-open DB")
+		}
+	})
+
+	t.Run("ConcurrentOpenAndInsertVsManagerCloseStress", func(t *testing.T) {
+		dir := t.TempDir()
+		d, initMgr := ac2OpenDB(t, dir, true)
+		defer func() { _ = d.Close() }()
+
+		const colName = "ac4_mgr_close_stress"
+		cfg := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		_ = ac2CreateCollection(t, initMgr, colName, cfg)
+		if err := initMgr.Close(); err != nil {
+			t.Fatalf("initMgr.Close: %v", err)
+		}
+
+		key := typedColumnL0BufferKey{db: d, name: colName}
+		for round := 0; round < 16; round++ {
+			mgr := NewCollectionManager(d)
+			baseCol, err := mgr.OpenCollection(colName)
+			if err != nil {
+				_ = mgr.Close()
+				t.Fatalf("round %d OpenCollection: %v", round, err)
+			}
+			// Detach the initial worker before starting the race so concurrent
+			// OpenCollection / InsertBatch calls genuinely race cold registration
+			// against mgr.Close() while the backend DB remains open.
+			retireBackgroundColumnCompactionForCollection(d, colName)
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+
+			// 2 goroutines racing OpenCollection + ensureAutoCompactionStarted.
+			for g := 0; g < 2; g++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					for i := 0; i < 8; i++ {
+						if c, oErr := mgr.OpenCollection(colName); oErr == nil && c != nil {
+							c.ensureAutoCompactionStarted()
+						}
+						baseCol.ensureAutoCompactionStarted()
+					}
+				}()
+			}
+
+			// 2 goroutines racing InsertBatch against mgr.Close().
+			for g := 0; g < 2; g++ {
+				wg.Add(1)
+				workerID := g
+				go func() {
+					defer wg.Done()
+					<-startCh
+					for i := 0; i < 3; i++ {
+						ids, docs, _ := ac4MakeMixedDocs(round*100+workerID*20+i*4, 4, int64(724900+round*10+workerID*3+i))
+						_, _ = baseCol.InsertBatch(ids, docs)
+					}
+				}()
+			}
+
+			// Closer goroutine closing CollectionManager while backend DB stays open.
+			closeErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				time.Sleep(time.Duration(round%4) * time.Millisecond)
+				closeErrCh <- mgr.Close()
+			}()
+
+			close(startCh)
+			wg.Wait()
+			if err := <-closeErrCh; err != nil {
+				t.Fatalf("round %d mgr.Close: %v", round, err)
+			}
+			if raw, loaded := typedColumnBgWorkers.Load(key); loaded {
+				t.Fatalf("round %d: worker leaked in typedColumnBgWorkers after mgr.Close(): %+v", round, raw.(*BackgroundColumnCompactionController).Stats())
+			}
+		}
+	})
+}
+
 func ac4MakeBlueskyBatch(startIdx, count int, seed int64) ([][]byte, [][]byte) {
 	rng := rand.New(rand.NewSource(seed))
 	ids := make([][]byte, count)

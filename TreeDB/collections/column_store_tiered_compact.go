@@ -1305,7 +1305,7 @@ func (c *Collection) ensureAutoCompactionStartedInternal(schemaLocked, trigger b
 	if !enabled {
 		return false
 	}
-	if c.manager != nil && (c.manager.isClosing() || !c.manager.backendHooksRegistered) {
+	if c.manager != nil && (c.manager.isClosing() || c.manager.bgCompactionClosed.Load() || !c.manager.backendHooksRegistered) {
 		return false
 	}
 	if c.ensureWriteDomainOpen() != nil {
@@ -1333,7 +1333,7 @@ func (c *Collection) ensureAutoCompactionStartedInternal(schemaLocked, trigger b
 	// DropCollection / RenameCollection (which hold schemaMu.Lock while
 	// advancing namespaceEpoch, marking write domains dropped, and detaching
 	// workers) cannot race with a stale handle installing a zombie worker.
-	if c.manager != nil && c.manager.isClosing() {
+	if c.manager != nil && (c.manager.isClosing() || c.manager.bgCompactionClosed.Load()) {
 		return false
 	}
 	if c.ensureWriteDomainOpen() != nil {
@@ -1391,7 +1391,18 @@ func (c *Collection) ensureAutoCompactionStartedInternal(schemaLocked, trigger b
 		running:                   true,
 		currentAdaptiveTargetRows: initialAdaptiveTarget,
 	}
+	if c.manager != nil {
+		c.manager.bgCompactionMu.RLock()
+		if c.manager.bgCompactionClosed.Load() || c.manager.isClosing() {
+			c.manager.bgCompactionMu.RUnlock()
+			cancel()
+			return false
+		}
+	}
 	if _, loaded := typedColumnBgWorkers.LoadOrStore(key, ctrl); loaded {
+		if c.manager != nil {
+			c.manager.bgCompactionMu.RUnlock()
+		}
 		cancel()
 		return false
 	}
@@ -1399,7 +1410,10 @@ func (c *Collection) ensureAutoCompactionStartedInternal(schemaLocked, trigger b
 	if trigger {
 		ctrl.Trigger()
 	}
-	if c.db.IsClosing() || (c.manager != nil && c.manager.isClosing()) {
+	if c.manager != nil {
+		c.manager.bgCompactionMu.RUnlock()
+	}
+	if c.db.IsClosing() || (c.manager != nil && (c.manager.isClosing() || c.manager.bgCompactionClosed.Load())) {
 		if !schemaLocked {
 			if unlockSchema != nil {
 				unlockSchema()

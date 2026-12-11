@@ -451,6 +451,8 @@ type CollectionManager struct {
 	commandWALCoordinator                   *collectionCommandWALCoordinator
 	commandWALRawUnregister                 func()
 	backendHooksRegistered                  bool
+	bgCompactionMu                          sync.RWMutex
+	bgCompactionClosed                      atomic.Bool
 	testCommandWALRawDomainDrainHook        atomic.Pointer[func(*collectionWriteDomain)]
 	testCommandWALInsertStageMutationHook   atomic.Pointer[func(*collectionWriteDomain, bool)]
 	domainMu                                sync.RWMutex
@@ -2221,6 +2223,14 @@ func (m *CollectionManager) closeManagerOwned() error {
 	if m == nil {
 		return nil
 	}
+	// Fence new background auto-compaction worker registration before scanning
+	// and stopping active workers in flushAllColumnarBuffersForClose. Taking
+	// bgCompactionMu.Lock drains any in-flight registration so every started
+	// worker is visible to the shutdown pass while keeping m.closing false
+	// until pending L0 columnar buffers finish flushing.
+	m.bgCompactionMu.Lock()
+	m.bgCompactionClosed.Store(true)
+	m.bgCompactionMu.Unlock()
 	columnarFlushErr := m.flushAllColumnarBuffersForClose()
 	m.closing.Store(true)
 	txnManagerRowLocks.Delete(m)
