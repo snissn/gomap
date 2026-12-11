@@ -267,6 +267,72 @@ func TestSnapshotLazyReadStripesAllocationAndUpgrade(t *testing.T) {
 	}
 }
 
+func TestSnapshotBoundedAdmissionStaysUnstripedUnderOverlappingReads(t *testing.T) {
+	if got := unsafe.Sizeof(Snapshot{}); got > 1024 {
+		t.Fatalf("unsafe.Sizeof(Snapshot{}) = %d, want <= 1024", got)
+	}
+
+	d, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Fatalf("DB.Close: %v", err)
+		}
+	}()
+
+	key := []byte("bounded-unstriped-key")
+	if err := d.SetSync(key, []byte("val")); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	snap, err := d.AcquireSnapshotWithAllocationAdmission(func(SnapshotAllocationSizes) error { return nil })
+	if err != nil {
+		t.Fatalf("AcquireSnapshotWithAllocationAdmission: %v", err)
+	}
+	if !snap.noLazyStripes {
+		_ = snap.Close()
+		t.Fatal("bounded snapshot did not set noLazyStripes")
+	}
+
+	// Overlapping reads on a bounded-admission snapshot must stay unstriped and
+	// allocate 0 bytes.
+	tok1, err := snap.beginRead()
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("beginRead 1: %v", err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		tok2, err := snap.beginRead()
+		if err != nil {
+			t.Fatalf("beginRead 2: %v", err)
+		}
+		if tok2 != -1 {
+			t.Fatalf("bounded snapshot upgraded to stripe token %d", tok2)
+		}
+		snap.endRead(tok2)
+	})
+	snap.endRead(tok1)
+	if allocs != 0 {
+		_ = snap.Close()
+		t.Fatalf("overlapping beginRead/endRead on bounded snapshot allocated %v, want 0", allocs)
+	}
+	if snap.readStripes.Load() != nil {
+		_ = snap.Close()
+		t.Fatal("bounded snapshot allocated readStripes under overlapping reads")
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := snap.readStateSummary(); got != snapshotReadClosedBit {
+		t.Fatalf("readStateSummary after Close = %#x, want %#x", got, snapshotReadClosedBit)
+	}
+	if _, err := snap.Get(key); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Get after Close = %v, want ErrClosed", err)
+	}
+}
+
 func BenchmarkAcquireSnapshotGetAppendClose(b *testing.B) {
 	d, err := Open(Options{Dir: b.TempDir()})
 	if err != nil {

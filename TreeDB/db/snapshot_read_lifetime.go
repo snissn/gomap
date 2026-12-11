@@ -27,6 +27,9 @@ func snapshotReadStripeIndex() int {
 }
 
 func (s *Snapshot) tryUpgradeReadStripes() {
+	if s.noLazyStripes {
+		return
+	}
 	s.iteratorMu.Lock()
 	if s.readState.Load()&snapshotReadClosedBit == 0 && s.readStripes.Load() == nil {
 		s.readStripes.Store(new(snapshotReadStripes))
@@ -58,7 +61,7 @@ func (s *Snapshot) beginRead() (int, error) {
 		}
 		return 0, ErrClosed
 	}
-	if v&snapshotReadCountMask >= 2 && v&snapshotReadStripedBit == 0 {
+	if v&snapshotReadCountMask >= 2 && v&snapshotReadStripedBit == 0 && !s.noLazyStripes {
 		s.tryUpgradeReadStripes()
 	}
 	return -1, nil

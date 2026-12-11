@@ -1880,6 +1880,9 @@ type Snapshot struct {
 	stableIndexCaptureTransferred bool
 	cleanupCompletionAdopted      bool
 	cleanupFinished               bool
+	// noLazyStripes keeps allocation-admitted/bounded snapshots unstriped so
+	// overlapping reads never trigger an un-admitted readStripes allocation.
+	noLazyStripes bool
 
 	db                     *DB
 	idx                    *indexGen
@@ -2453,6 +2456,7 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 		}
 	}
 	snap.tree.SetNegativeFilter(view.negativeFilter)
+	snap.noLazyStripes = bounded || admit != nil
 	snap.iteratorMu.Lock()
 	snap.closed.Store(false)
 	snap.resetReadStripes()
