@@ -212,14 +212,15 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 
 	var mu sync.Mutex
 	var recordedWorkers []int
-	const quiesce = 80 * time.Millisecond
+	const quiesce = 120 * time.Millisecond
 
 	ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
-		L0CompactThresholdParts:  2,
+		L0CompactThresholdParts:  3,
 		TargetMergedPartRows:     1000,
 		ActiveWriteWindowWorkers: 1,
 		IdleWindowWorkers:        3,
 		IdleQuiesceDelay:         quiesce,
+		IdleTailMerge:            true,
 		PollInterval:             15 * time.Millisecond,
 		DisableEagerGC:           true,
 		OnCycleComplete: func(cycle BackgroundColumnCompactionCycleStats) {
@@ -235,7 +236,7 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 	}
 	defer ctrl.Stop()
 
-	// Before any NotifyWrite, controller is idle and selects IdleWindowWorkers.
+	// Before any write or NotifyWrite, controller is idle and selects IdleWindowWorkers.
 	if ctrl.IsWriteActive(time.Now()) {
 		t.Fatal("expected IsWriteActive=false before any NotifyWrite")
 	}
@@ -262,14 +263,14 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 		t.Fatalf("post-quiesce windowWorkers=%d want 3", got)
 	}
 
-	// Phase 1: compact while writes are actively signaled -> ActiveWriteWindowWorkers (1).
-	for b := 0; b < 2; b++ {
+	// Phase 1: insert >= L0CompactThresholdParts (3) batches; InsertBatch marks
+	// writes active automatically so compaction uses ActiveWriteWindowWorkers (1).
+	for b := 0; b < 3; b++ {
 		ids, docs := tieredCompactMakeBatch(b*25+1, 25)
 		if _, err := col.InsertBatch(ids, docs); err != nil {
 			t.Fatalf("phase1 InsertBatch(%d): %v", b, err)
 		}
 	}
-	ctrl.NotifyWrite()
 	ctrl.Trigger()
 	ac3WaitUntil(t, 10*time.Second, "active-write compaction cycle", func() bool {
 		return ctrl.Stats().CompactionsPerformed >= 1
@@ -284,18 +285,12 @@ func TestTypedColumnAutoConverge_WriteThrottleAndIdleRampUp(t *testing.T) {
 	phase1Count := len(recordedWorkers)
 	mu.Unlock()
 
-	// Phase 2: let writes quiesce past IdleQuiesceDelay, then compact -> IdleWindowWorkers (3).
-	time.Sleep(quiesce + 30*time.Millisecond)
-	if ctrl.IsWriteActive(time.Now()) {
-		t.Fatal("expected IsWriteActive=false after quiesce sleep")
+	// Phase 2: insert 1 more batch (below threshold 3); once writes quiesce past
+	// IdleQuiesceDelay, idle tail compaction ramps up to IdleWindowWorkers (3).
+	ids4, docs4 := tieredCompactMakeBatch(3*25+1, 25)
+	if _, err := col.InsertBatch(ids4, docs4); err != nil {
+		t.Fatalf("phase2 InsertBatch(3): %v", err)
 	}
-	for b := 2; b < 4; b++ {
-		ids, docs := tieredCompactMakeBatch(b*25+1, 25)
-		if _, err := col.InsertBatch(ids, docs); err != nil {
-			t.Fatalf("phase2 InsertBatch(%d): %v", b, err)
-		}
-	}
-	ctrl.Trigger()
 	ac3WaitUntil(t, 10*time.Second, "idle ramp-up compaction cycle", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -765,6 +760,204 @@ func TestTypedColumnAutoConverge_AutoConsolidateRollupsAndReopenParity(t *testin
 			}
 		}
 	})
+}
+
+func TestTypedColumnAutoConverge_AutomaticWriteActivityTracking(t *testing.T) {
+	t.Run("InsertBatchUpdatesWriteActiveWithoutManualNotify", func(t *testing.T) {
+		dir := t.TempDir()
+		d, mgr := tieredCompactOpenDB(t, dir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		col := tieredCompactCreateCollection(t, mgr, "ac3_auto_write_active_direct", tieredCompactTypedStorageConfig(nil))
+		const quiesce = 120 * time.Millisecond
+		ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+			L0CompactThresholdParts: 10,
+			IdleQuiesceDelay:        quiesce,
+			PollInterval:            25 * time.Millisecond,
+			DisableEagerGC:          true,
+		})
+		if err != nil {
+			t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+		}
+		defer ctrl.Stop()
+
+		if ctrl.IsWriteActive(time.Now()) {
+			t.Fatal("expected IsWriteActive=false before any InsertBatch")
+		}
+
+		ids, docs := tieredCompactMakeBatch(1, 10)
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if !ctrl.IsWriteActive(time.Now()) {
+			t.Fatal("expected ordinary InsertBatch to automatically mark controller write-active")
+		}
+
+		time.Sleep(quiesce + 30*time.Millisecond)
+		if ctrl.IsWriteActive(time.Now()) {
+			t.Fatal("expected IsWriteActive=false after IdleQuiesceDelay elapsed")
+		}
+	})
+
+	t.Run("BufferedAppendsBelowThresholdKeepWriteActiveAndDeferIdleTail", func(t *testing.T) {
+		dir := t.TempDir()
+		d, mgr := tieredCompactOpenDB(t, dir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		cfg := tieredCompactTypedStorageConfig(&TypedColumnL0BufferConfig{
+			Enabled:          true,
+			WriteBufferRows:  200,
+			WriteBufferBytes: 4 << 20,
+		})
+		col := tieredCompactCreateCollection(t, mgr, "ac3_auto_write_active_buffered", cfg)
+
+		// Seed 2 flushed L0 parts on disk so IdleTailMerge has mergeable work ready.
+		for b := 0; b < 2; b++ {
+			ids, docs := tieredCompactMakeBatch(b*10+1, 10)
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("seed InsertBatch(%d): %v", b, err)
+			}
+		}
+
+		const quiesce = 80 * time.Millisecond
+		ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+			L0CompactThresholdParts: 4,
+			TargetMergedPartRows:    500,
+			IdleQuiesceDelay:        quiesce,
+			IdleTailMerge:           true,
+			PollInterval:            15 * time.Millisecond,
+			DisableEagerGC:          true,
+		})
+		if err != nil {
+			t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+		}
+		defer ctrl.Stop()
+
+		// Continuously append small buffered batches below WriteBufferRows across
+		// a window longer than IdleQuiesceDelay without calling NotifyWrite manually.
+		nextIdx := 100
+		appended := 0
+		activeUntil := time.Now().Add(quiesce + 60*time.Millisecond)
+		for time.Now().Before(activeUntil) {
+			ids, docs := tieredCompactMakeBatch(nextIdx, 2)
+			nextIdx += 2
+			res, err := col.InsertBatchColumnarBuffered(ids, docs)
+			if err != nil {
+				t.Fatalf("InsertBatchColumnarBuffered: %v", err)
+			}
+			if res.Flushed {
+				t.Fatalf("unexpected flush below WriteBufferRows: %+v", res)
+			}
+			appended += 2
+			ctrl.Trigger()
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if !ctrl.IsWriteActive(time.Now()) {
+			t.Fatal("expected sub-threshold InsertBatchColumnarBuffered appends to keep IsWriteActive=true")
+		}
+		if got := col.ColumnarBufferStats().BufferedRows; got != appended {
+			t.Fatalf("BufferedRows=%d want %d (IdleTailMerge must not prematurely flush pending buffer during active buffered writes)", got, appended)
+		}
+		if st := ctrl.Stats(); st.IdleTailMerges != 0 || st.CompactionsPerformed != 0 {
+			t.Fatalf("IdleTailMerge fired prematurely during active buffered writes: %+v", st)
+		}
+
+		// Stop appending -> once IdleQuiesceDelay elapses, idle tail merge runs cleanly.
+		ac3WaitUntil(t, 10*time.Second, "post-quiesce idle tail merge", func() bool {
+			return ctrl.Stats().IdleTailMerges >= 1
+		})
+	})
+}
+
+func TestTypedColumnAutoConverge_IdleTailVectorColumnNoSpin(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr := tieredCompactOpenDB(t, dir, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	// Build a typed-column collection that includes a float32_vector column
+	// alongside compressible scalar columns. Under DefaultCompressionOnlySupported,
+	// vector columns intentionally retain CompressionNone even when L1 targets ZSTD.
+	cfg := tieredCompactTypedStorageConfig(nil)
+	vecCol := cfg.Columns[0]
+	vecCol.Name = "embedding"
+	vecCol.Path = "embedding"
+	vecCol.ValueType = "float32_vector"
+	vecCol.VectorDims = 4
+	vecCol.Dictionary = false
+	vecCol.Owner = TypedStorageOwnerColumnPart
+	cfg.Columns = append(cfg.Columns, vecCol)
+
+	col := tieredCompactCreateCollection(t, mgr, "ac3_idle_tail_vector_nospin", cfg)
+
+	const rowCount = 20
+	ids := make([][]byte, rowCount)
+	docs := make([][]byte, rowCount)
+	for i := 0; i < rowCount; i++ {
+		id := fmt.Sprintf("vec-row-%06d", i+1)
+		ids[i] = []byte(id)
+		docs[i] = []byte(fmt.Sprintf(
+			`{"_id":%q,"kind":"event","service":"vector-svc","message":"vector_nospin_payload_%02d","time_us":%d,"score":%d,"embedding":[0.1,0.2,0.3,0.4]}`,
+			id, i%4, int64(1735000000000000+i*1000), int64((i+1)*10),
+		))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts: 4,
+		TargetMergedPartRows:    500,
+		IdleQuiesceDelay:        40 * time.Millisecond,
+		IdleTailMerge:           true,
+		PollInterval:            15 * time.Millisecond,
+		DisableEagerGC:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+	}
+	defer ctrl.Stop()
+
+	// Idle tail should recompress the compressible scalar columns (MinLZ -> ZSTD)
+	// exactly once while leaving the float32_vector column as CompressionNone.
+	ac3WaitUntil(t, 10*time.Second, "idle tail recompress with vector column", func() bool {
+		return ctrl.Stats().IdleTailMerges >= 1
+	})
+
+	parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+	if err != nil {
+		t.Fatalf("InspectTypedColumnPartMetadata: %v", err)
+	}
+	if len(parts) != 1 || parts[0].Rows != rowCount {
+		t.Fatalf("expected 1 part with %d rows, got %+v", rowCount, parts)
+	}
+	if got := parts[0].ColumnCodecs["embedding"]; got != typedcolumn.CompressionNone {
+		t.Fatalf("vector column embedding codec=%v want CompressionNone", got)
+	}
+	for _, scalarCol := range []string{"kind", "service", "message", "time_us", "score"} {
+		if got := parts[0].ColumnCodecs[scalarCol]; got != typedcolumn.CompressionZSTD {
+			t.Fatalf("scalar column %q codec=%v want CompressionZSTD", scalarCol, got)
+		}
+	}
+
+	// Verify zero spinning across several subsequent poll intervals.
+	beforeStable := ctrl.Stats()
+	time.Sleep(120 * time.Millisecond)
+	afterStable := ctrl.Stats()
+	if afterStable.IdleTailMerges != beforeStable.IdleTailMerges ||
+		afterStable.CompactionsPerformed != beforeStable.CompactionsPerformed ||
+		afterStable.Cycles != beforeStable.Cycles {
+		t.Fatalf("idle tail spun on vector column with CompressionNone: before=%+v after=%+v", beforeStable, afterStable)
+	}
 }
 
 func TestTypedColumnAutoConverge_StopAndCloseRaceClean(t *testing.T) {

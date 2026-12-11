@@ -657,6 +657,8 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 		(cfg.WriteBufferBytes > 0 && curBytes >= cfg.WriteBufferBytes)
 	state.mu.Unlock()
 
+	c.notifyBackgroundColumnCompactionWrite()
+
 	if shouldFlush {
 		return c.FlushColumnarBuffer()
 	}
@@ -1165,6 +1167,17 @@ func (c *Collection) StartBackgroundColumnCompaction(
 	return ctrl, nil
 }
 
+// notifyBackgroundColumnCompactionWrite records write activity on any attached
+// background compaction controller without taking locks.
+func (c *Collection) notifyBackgroundColumnCompactionWrite() {
+	if c == nil {
+		return
+	}
+	if rawCtrl, ok := typedColumnBgWorkers.Load(c); ok && rawCtrl != nil {
+		rawCtrl.(*BackgroundColumnCompactionController).NotifyWrite()
+	}
+}
+
 // NotifyWrite records recent write activity on the collection without taking
 // any lock so background compaction throttles CPU workers during active writes
 // and defers idle tail merges until IdleQuiesceDelay has elapsed.
@@ -1594,15 +1607,44 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 		}, nil
 	}
 
-	var wantComp typedcolumn.Compression
+	var wantCompressionByCol map[string]typedcolumn.Compression
 	checkCodec := false
-	if targetCodec != "" && columnStoreHasTypedColumnPartOwners(state.cfg) {
-		if targetCodec == TypedColumnCompressionZSTD {
-			wantComp = typedcolumn.CompressionZSTD
-			checkCodec = true
-		} else if parsed, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {
-			wantComp = parsed
-			checkCodec = true
+	if targetCodec != "" && targetCodec != state.cfg.TypedColumnCompression && columnStoreHasTypedColumnPartOwners(state.cfg) {
+		validCodec := targetCodec == TypedColumnCompressionZSTD
+		if !validCodec {
+			if _, parseErr := parseColumnStoreTypedColumnCompression("typed_column_compression", targetCodec); parseErr == nil {
+				validCodec = true
+			}
+		}
+		if validCodec {
+			prepCfg := state.cfg.copy()
+			allowCompactionZSTD := false
+			if targetCodec == TypedColumnCompressionZSTD {
+				allowCompactionZSTD = true
+			} else {
+				prepCfg.TypedColumnCompression = targetCodec
+			}
+			fields := columnStoreTypedColumnPartFields(prepCfg)
+			if len(fields) > 0 {
+				sortKey, sortErr := typedColumnPartPublicationSortKey(prepCfg, fields)
+				if sortErr != nil {
+					return columnCompactionScanSummary{}, sortErr
+				}
+				adapterOpts, optErr := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+				if optErr != nil {
+					return columnCompactionScanSummary{}, optErr
+				}
+				adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+				targetCols, colErr := typedColumnAdapterColumnsForFieldsWithOptions(fields, adapterOpts)
+				if colErr != nil {
+					return columnCompactionScanSummary{}, colErr
+				}
+				wantCompressionByCol = make(map[string]typedcolumn.Compression, len(targetCols))
+				for _, col := range targetCols {
+					wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
+				}
+				checkCodec = len(wantCompressionByCol) > 0
+			}
 		}
 	}
 
@@ -1698,7 +1740,7 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 			readCache.operationLocal = c.nativeOperationLocalReads
 			readCacheOpen = true
 		}
-		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantComp)
+		return typedColumnPartNeedsCodecRecompress(&readCache, ref, wantCompressionByCol)
 	}
 
 	// Pass 2 over genRows: count sub-target parts and oversized parts needing
@@ -1803,7 +1845,10 @@ func (c *Collection) countUncompactedL0Generations(ctx context.Context, targetRo
 	}, nil
 }
 
-func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, want typedcolumn.Compression) (bool, error) {
+func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef, wantByCol map[string]typedcolumn.Compression) (bool, error) {
+	if len(wantByCol) == 0 {
+		return false, nil
+	}
 	header, err := readCache.readRange(ref, 0, typedcolumn.ColumnPartImageManifestHeaderBytes)
 	if err != nil {
 		return false, err
@@ -1831,7 +1876,14 @@ func typedColumnPartNeedsCodecRecompress(readCache *columnPhysicalAssetReadCache
 		return false, err
 	}
 	for _, section := range image.Sections {
-		if section.Kind == typedcolumn.ColumnPartImageSectionColumnData && section.Compression != want {
+		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
+			continue
+		}
+		want, ok := wantByCol[section.Column]
+		if !ok {
+			continue
+		}
+		if section.Compression != want {
 			return true, nil
 		}
 	}

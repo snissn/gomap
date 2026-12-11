@@ -13708,6 +13708,14 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 	if err := c.ensureWriteDomainOpen(); err != nil {
 		return nil, err
 	}
+	if len(documents) > 0 {
+		c.notifyBackgroundColumnCompactionWrite()
+		defer func() {
+			if resultErr == nil {
+				c.notifyBackgroundColumnCompactionWrite()
+			}
+		}()
+	}
 	if coord := c.collectionSchemaCoordinator(); coord != nil && len(documents) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
