@@ -608,11 +608,13 @@ func denseQuantizedCompletedGraphMatches(work documentservice.DenseSearchWork, p
 }
 
 func denseScorePlaneRequestMatches(proof *collections.ColumnGraphScorePlaneWork, request DenseVectorSearchRequest, completedBytes bool) bool {
+	codecOK := proof != nil && (proof.QuantizedCodec == collections.QuantizedVectorCodecScalarU8 ||
+		(request.VectorRepresentation == collections.VectorIndexRepresentationCosineNormalizedF32V1 && proof.QuantizedCodec == collections.QuantizedVectorCodecSQ4))
 	if proof == nil || request.TopK < 0 || request.EfSearch < 0 || request.QuantizedRerankCandidates < 0 ||
 		proof.RequestedMode != request.QueryMode ||
 		proof.EffectiveMode != collections.VectorIndexQueryModeQuantizedRerank ||
 		proof.QuantizedIndexName != request.QuantizedIndexName ||
-		proof.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 || proof.QuantizedVersion != 1 ||
+		!codecOK || proof.QuantizedVersion != 1 ||
 		proof.QuantizedConfigHash != 0 || proof.RequestedTopK != uint64(request.TopK) ||
 		proof.RequestedEFSearch != uint64(request.EfSearch) ||
 		proof.RequestedRerankCandidates != uint64(request.QuantizedRerankCandidates) ||
@@ -815,10 +817,14 @@ func denseScorePlaneByteCountersMatch(proof *collections.ColumnGraphScorePlaneWo
 	if proof == nil || dimension == 0 {
 		return false
 	}
-	if proof.QuantizedScoreCalls > ^uint64(0)/dimension {
+	codeBytesPerRow := dimension
+	if proof.QuantizedCodec == collections.QuantizedVectorCodecSQ4 {
+		codeBytesPerRow = (dimension + 1) / 2
+	}
+	if proof.QuantizedScoreCalls > ^uint64(0)/codeBytesPerRow {
 		return false
 	}
-	if proof.QuantizedCodeBytesRead != proof.QuantizedScoreCalls*dimension {
+	if proof.QuantizedCodeBytesRead != proof.QuantizedScoreCalls*codeBytesPerRow {
 		return false
 	}
 	if dimension > ^uint64(0)/4 {

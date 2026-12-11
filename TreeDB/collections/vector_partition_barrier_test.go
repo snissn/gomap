@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,6 +88,9 @@ func TestVectorPartitionStorageReadBarrierConcurrentReadersAndWriterExclusion(t 
 	const readers = 4
 	entered := make(chan struct{}, readers)
 	releaseReaders := make(chan struct{})
+	var closeReadersOnce sync.Once
+	closeReaders := func() { closeReadersOnce.Do(func() { close(releaseReaders) }) }
+	defer closeReaders()
 	var active atomic.Int32
 	var maxActive atomic.Int32
 	readerErrs := make(chan error, readers)
@@ -127,6 +131,9 @@ func TestVectorPartitionStorageReadBarrierConcurrentReadersAndWriterExclusion(t 
 
 	writerEntered := make(chan struct{})
 	releaseWriter := make(chan struct{})
+	var closeWriterOnce sync.Once
+	closeWriter := func() { closeWriterOnce.Do(func() { close(releaseWriter) }) }
+	defer closeWriter()
 	writerErr := make(chan error, 1)
 	go func() {
 		writerErr <- WithVectorPartitionStorageBarrierWithContextV1(context.Background(), root, func() error {
@@ -139,10 +146,30 @@ func TestVectorPartitionStorageReadBarrierConcurrentReadersAndWriterExclusion(t 
 		})
 	}()
 
+	// Wait deterministically until the writer is queued under entry.mu.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		vectorPartitionStorageBarriersV1.Lock()
+		entry := vectorPartitionStorageBarriersV1.entries[canonical]
+		vectorPartitionStorageBarriersV1.Unlock()
+		queued := false
+		if entry != nil {
+			entry.mu.Lock()
+			queued = entry.waitingWriters > 0
+			entry.mu.Unlock()
+		}
+		if queued {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatal("timed out waiting for exclusive writer to enter barrier queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	select {
 	case <-writerEntered:
 		t.Fatal("writer entered while readers were still active")
-	case <-time.After(40 * time.Millisecond):
+	default:
 	}
 
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
@@ -151,7 +178,7 @@ func TestVectorPartitionStorageReadBarrierConcurrentReadersAndWriterExclusion(t 
 		t.Fatalf("expected DeadlineExceeded for reader blocked behind queued writer, got %v", err)
 	}
 
-	close(releaseReaders)
+	closeReaders()
 	for i := 0; i < readers; i++ {
 		if err := <-readerErrs; err != nil {
 			t.Fatalf("reader error: %v", err)
@@ -163,7 +190,7 @@ func TestVectorPartitionStorageReadBarrierConcurrentReadersAndWriterExclusion(t 
 		t.Fatal("writer did not enter after readers released")
 	}
 
-	close(releaseWriter)
+	closeWriter()
 	if err := <-writerErr; err != nil {
 		t.Fatalf("writer error: %v", err)
 	}

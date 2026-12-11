@@ -844,7 +844,9 @@ recovery and capacity claims require their own evidence.
 | scoped building with no local refs -> absent | DELETE_COMPLETE under the ordinary deletion fences | no VPR1 debt exists; generation floor/high water prove durable completion |
 
 The storage barrier is canonical-root scoped (including symlink aliases) and
-serializes publication, deletion, reader acquisition, and snapshot export.
+uses writer-preferring read-write admission: publication, deletion, and
+snapshot export acquire exclusive access, while typed read-owner captures share
+read access concurrently and wait behind any active or queued exclusive writer.
 `AcquireVectorPartitionReaderPinV1` returns an idempotently released handle;
 `VectorPartitionStatusV1` reports its count and deletion rechecks it under the
 same barrier. `SnapshotReferences` and `CatalogReferences` are deliberately
