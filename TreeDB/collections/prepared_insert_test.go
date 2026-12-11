@@ -656,7 +656,14 @@ func preparedInsertMandatoryReservedBytes(p *PreparedInsertBatch) int64 {
 	mandatory -= int64(cap(p.walPayload))
 	mandatory -= p.preparedTypedImage.estimatedBytes()
 	// Subtract unbucketed sync.Pool tail capacity that can vary across calls
-	// when earlier tests in the same process leave oversized pooled slices.
+	// when earlier or concurrent tests in the same process leave oversized
+	// pooled slices/tables.
+	mandatory -= preparedDeclaredValueSlabTailBytes(p.retained.declaredValueSlabs)
+	if semanticBytes, err := preparedSemanticStreamBackingBytes(p.retained.semanticStreamBlocks); err == nil && semanticBytes > 0 {
+		// semanticBytes is charged 1x in ownedBytes and 9x (3x materialization +
+		// 6x walAndRuns) via publishedBytes in preparedInsertCommitReserveBytes.
+		mandatory -= 10 * semanticBytes
+	}
 	if p.typedBatch != nil {
 		if p.typedBatch.pooledInt64Holder != nil {
 			var charged int64
