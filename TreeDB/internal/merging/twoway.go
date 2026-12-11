@@ -19,6 +19,7 @@ type TwoWayMerger struct {
 
 	valid          bool
 	forwardAligned bool
+	closed         bool
 	err            error
 	start          []byte
 	end            []byte
@@ -245,13 +246,25 @@ func (m *TwoWayMerger) Error() error {
 }
 
 func (m *TwoWayMerger) Close() error {
+	if m == nil || m.closed {
+		return nil
+	}
+	m.closed = true
 	var firstErr error
-	if err := m.src1.Close(); err != nil && firstErr == nil {
-		firstErr = err
+	if m.src1 != nil {
+		if err := m.src1.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.src1 = nil
 	}
-	if err := m.src2.Close(); err != nil && firstErr == nil {
-		firstErr = err
+	if m.src2 != nil {
+		if err := m.src2.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.src2 = nil
 	}
+	m.cur = nil
+	m.valid = false
 	return firstErr
 }
 

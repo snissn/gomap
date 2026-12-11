@@ -2924,6 +2924,8 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 		}
 		if start != nil {
 			it.Seek(start)
+		} else {
+			it.refresh()
 		}
 		return it
 	}
@@ -2938,16 +2940,16 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 		m.acquireIteratorLeaseLocked()
 		m.mu.Unlock()
 		it := &appendOnlyIterator{
-			entryPtrs:       snapshotPtrs,
-			start:           start,
-			end:             end,
-			pooledEntryPtrs: false,
-			leaseOwner:      m,
-			leaseHeld:       true,
-			reverse:         false,
+			entryPtrs:  snapshotPtrs,
+			start:      start,
+			end:        end,
+			leaseOwner: m,
+			leaseHeld:  true,
 		}
 		if start != nil {
 			it.Seek(start)
+		} else {
+			it.refresh()
 		}
 		return it
 	}
@@ -2959,10 +2961,11 @@ func (m *AppendOnly) NewIterator(start, end []byte) iterator.UnsafeIterator {
 		start:         start,
 		end:           end,
 		pooledEntries: true,
-		reverse:       false,
 	}
 	if start != nil {
 		it.Seek(start)
+	} else {
+		it.refresh()
 	}
 	return it
 }
@@ -2992,13 +2995,12 @@ func (m *AppendOnly) NewReverseIterator(start, end []byte) iterator.UnsafeIterat
 		m.acquireIteratorLeaseLocked()
 		m.mu.Unlock()
 		it := &appendOnlyIterator{
-			entryPtrs:       snapshotPtrs,
-			start:           start,
-			end:             end,
-			pooledEntryPtrs: false,
-			leaseOwner:      m,
-			leaseHeld:       true,
-			reverse:         true,
+			entryPtrs:  snapshotPtrs,
+			start:      start,
+			end:        end,
+			leaseOwner: m,
+			leaseHeld:  true,
+			reverse:    true,
 		}
 		it.seekToReverseEnd(end)
 		return it
@@ -3021,6 +3023,8 @@ type appendOnlyIterator struct {
 	entries         []appendOnlyEntry
 	entryPtrs       []*appendOnlyEntry
 	idx             int
+	cur             *appendOnlyEntry
+	curKey          []byte
 	start           []byte
 	end             []byte
 	mu              *sync.RWMutex
@@ -3029,6 +3033,7 @@ type appendOnlyIterator struct {
 	leaseOwner      *AppendOnly
 	leaseHeld       bool
 	reverse         bool
+	closed          bool
 }
 
 func (it *appendOnlyIterator) len() int {
@@ -3065,35 +3070,42 @@ func (it *appendOnlyIterator) entryAt(idx int) *appendOnlyEntry {
 	return &it.entries[idx]
 }
 
-func (it *appendOnlyIterator) validIndex() bool {
-	if it.idx < 0 || it.idx >= it.len() {
-		return false
-	}
+func (it *appendOnlyIterator) refresh() {
 	ent := it.entryAt(it.idx)
 	if ent == nil {
-		return false
+		it.cur = nil
+		it.curKey = nil
+		return
 	}
-	if it.start != nil && bytes.Compare(appendOnlyEntryKey(ent), it.start) < 0 {
-		return false
+	key := appendOnlyEntryKey(ent)
+	if it.start != nil && bytes.Compare(key, it.start) < 0 {
+		it.cur = nil
+		it.curKey = nil
+		return
 	}
-	if it.end != nil && bytes.Compare(appendOnlyEntryKey(ent), it.end) >= 0 {
-		return false
+	if it.end != nil && bytes.Compare(key, it.end) >= 0 {
+		it.cur = nil
+		it.curKey = nil
+		return
 	}
-	return true
+	it.cur = ent
+	it.curKey = key
 }
 
 func (it *appendOnlyIterator) Valid() bool {
-	return it.validIndex()
+	return it.cur != nil
 }
 
 func (it *appendOnlyIterator) Next() {
 	if it.reverse {
 		it.idx--
+		it.refresh()
 		return
 	}
 	if it.idx < it.len() {
 		it.idx++
 	}
+	it.refresh()
 }
 
 func (it *appendOnlyIterator) Seek(key []byte) {
@@ -3105,6 +3117,7 @@ func (it *appendOnlyIterator) Seek(key []byte) {
 			}
 			return bytes.Compare(appendOnlyEntryKey(ent), key) >= 0
 		})
+		it.refresh()
 		return
 	}
 
@@ -3123,16 +3136,20 @@ func (it *appendOnlyIterator) Seek(key []byte) {
 		return bytes.Compare(appendOnlyEntryKey(ent), key) > 0
 	})
 	it.idx = pos - 1
+	it.refresh()
 }
 
 func (it *appendOnlyIterator) seekToReverseEnd(end []byte) {
 	n := it.len()
 	if n == 0 {
 		it.idx = -1
+		it.cur = nil
+		it.curKey = nil
 		return
 	}
 	if end == nil {
 		it.idx = n - 1
+		it.refresh()
 		return
 	}
 	pos := sort.Search(n, func(i int) bool {
@@ -3143,25 +3160,24 @@ func (it *appendOnlyIterator) seekToReverseEnd(end []byte) {
 		return bytes.Compare(appendOnlyEntryKey(ent), end) >= 0
 	})
 	it.idx = pos - 1
+	it.refresh()
 }
 
 func (it *appendOnlyIterator) UnsafeKey() []byte {
-	ent := it.entryAt(it.idx)
-	if ent == nil || !it.validIndex() {
+	if it.cur == nil {
 		return nil
 	}
-	return appendOnlyEntryKey(ent)
+	return it.curKey
 }
 
 func (it *appendOnlyIterator) UnsafeValue() []byte {
-	ent := it.entryAt(it.idx)
-	if ent == nil || !it.validIndex() {
+	if it.cur == nil {
 		return nil
 	}
-	if ent.flags&node.FlagTombstone != 0 {
+	if it.cur.flags&node.FlagTombstone != 0 {
 		return nil
 	}
-	return ent.value
+	return it.cur.value
 }
 
 func (it *appendOnlyIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
@@ -3170,19 +3186,17 @@ func (it *appendOnlyIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
 }
 
 func (it *appendOnlyIterator) UnsafeEntryWithRevision() ([]byte, page.ValuePtr, byte, page.EntryRevision) {
-	ent := it.entryAt(it.idx)
-	if ent == nil || !it.validIndex() {
+	if it.cur == nil {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision
 	}
-	return ent.value, ent.ptr, ent.flags, ent.revision
+	return it.cur.value, it.cur.ptr, it.cur.flags, it.cur.revision
 }
 
 func (it *appendOnlyIterator) IsDeleted() bool {
-	ent := it.entryAt(it.idx)
-	if ent == nil || !it.validIndex() {
+	if it.cur == nil {
 		return false
 	}
-	return ent.flags&node.FlagTombstone != 0
+	return it.cur.flags&node.FlagTombstone != 0
 }
 
 func (it *appendOnlyIterator) Key() []byte {
@@ -3212,6 +3226,10 @@ func (it *appendOnlyIterator) ValueCopy(dst []byte) []byte {
 func (it *appendOnlyIterator) Error() error { return nil }
 
 func (it *appendOnlyIterator) Close() error {
+	if it == nil || it.closed {
+		return nil
+	}
+	it.closed = true
 	if it.mu != nil {
 		it.mu.RUnlock()
 		it.mu = nil
@@ -3231,6 +3249,8 @@ func (it *appendOnlyIterator) Close() error {
 	it.leaseOwner = nil
 	it.entries = nil
 	it.entryPtrs = nil
+	it.cur = nil
+	it.curKey = nil
 	return nil
 }
 

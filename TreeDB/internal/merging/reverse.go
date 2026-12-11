@@ -2,11 +2,50 @@ package merging
 
 import (
 	"bytes"
+	"sync"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/page"
 )
+
+var (
+	reverseMergingHeapPoolMu   sync.Mutex
+	reverseMergingHeapFreeList []reverseIteratorHeap
+)
+
+func getReverseMergingHeap(minCap int) reverseIteratorHeap {
+	reverseMergingHeapPoolMu.Lock()
+	if n := len(reverseMergingHeapFreeList); n > 0 {
+		h := reverseMergingHeapFreeList[n-1]
+		reverseMergingHeapFreeList[n-1] = nil
+		reverseMergingHeapFreeList = reverseMergingHeapFreeList[:n-1]
+		reverseMergingHeapPoolMu.Unlock()
+		if cap(h) >= minCap {
+			return h[:0]
+		}
+	} else {
+		reverseMergingHeapPoolMu.Unlock()
+	}
+	if minCap < 8 {
+		minCap = 8
+	}
+	return make(reverseIteratorHeap, 0, minCap)
+}
+
+func putReverseMergingHeap(h reverseIteratorHeap) {
+	if cap(h) == 0 || cap(h) > mergingIteratorMaxPooledHeapCap {
+		return
+	}
+	full := h[:cap(h)]
+	clear(full)
+	h = full[:0]
+	reverseMergingHeapPoolMu.Lock()
+	if len(reverseMergingHeapFreeList) < mergingHeapFreeListMax {
+		reverseMergingHeapFreeList = append(reverseMergingHeapFreeList, h)
+	}
+	reverseMergingHeapPoolMu.Unlock()
+}
 
 type reverseHeapItem struct {
 	iter     iterator.UnsafeIterator
@@ -88,14 +127,16 @@ func (h *reverseIteratorHeap) down(i0, n int) bool {
 
 // ReverseMergingIterator merges multiple reverse-sorted iterators.
 type ReverseMergingIterator struct {
-	sources []IteratorSource
-	h       reverseIteratorHeap
-	cur     reverseHeapItem
-	hasCur  bool
-	valid   bool
-	err     error
-	start   []byte
-	end     []byte
+	sources    []IteratorSource
+	h          reverseIteratorHeap
+	cur        reverseHeapItem
+	hasCur     bool
+	valid      bool
+	pooledHeap bool
+	closed     bool
+	err        error
+	start      []byte
+	end        []byte
 }
 
 // ReverseAllocationSizes and the fixed constructor mirror the forward COW
@@ -122,7 +163,13 @@ func NewReverseMergingIterator(sources []IteratorSource, start, end []byte) Iter
 		return NewReverseTwoWayMerger(sources[0].Iter, sources[1].Iter, start, end)
 	}
 
-	mi := &ReverseMergingIterator{sources: sources, start: start, end: end}
+	mi := &ReverseMergingIterator{
+		sources:    sources,
+		h:          getReverseMergingHeap(len(sources)),
+		pooledHeap: true,
+		start:      start,
+		end:        end,
+	}
 	mi.rebuildHeap()
 	mi.advance()
 	return mi
@@ -329,14 +376,28 @@ func (mi *ReverseMergingIterator) Error() error {
 }
 
 func (mi *ReverseMergingIterator) Close() error {
+	if mi == nil || mi.closed {
+		return nil
+	}
+	mi.closed = true
 	var firstErr error
 	for _, src := range mi.sources {
-		if err := src.Iter.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		if src.Iter != nil {
+			if err := src.Iter.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
+	if mi.pooledHeap {
+		h := mi.h
+		mi.pooledHeap = false
+		mi.h = nil
+		putReverseMergingHeap(h)
+	} else {
+		mi.h = nil
+	}
 	mi.sources = nil
-	mi.h = nil
+	mi.cur = reverseHeapItem{}
 	mi.hasCur = false
 	mi.valid = false
 	return firstErr
@@ -346,13 +407,14 @@ func (mi *ReverseMergingIterator) Domain() (start, end []byte) { return mi.start
 
 // ReverseTwoWayMerger implements ReverseMergingIterator for two sources.
 type ReverseTwoWayMerger struct {
-	src1  iterator.UnsafeIterator
-	src2  iterator.UnsafeIterator
-	cur   iterator.UnsafeIterator
-	valid bool
-	err   error
-	start []byte
-	end   []byte
+	src1   iterator.UnsafeIterator
+	src2   iterator.UnsafeIterator
+	cur    iterator.UnsafeIterator
+	valid  bool
+	closed bool
+	err    error
+	start  []byte
+	end    []byte
 }
 
 func NewReverseTwoWayMerger(src1, src2 iterator.UnsafeIterator, start, end []byte) *ReverseTwoWayMerger {
@@ -533,13 +595,25 @@ func (m *ReverseTwoWayMerger) Error() error {
 }
 
 func (m *ReverseTwoWayMerger) Close() error {
+	if m == nil || m.closed {
+		return nil
+	}
+	m.closed = true
 	var firstErr error
-	if err := m.src1.Close(); err != nil && firstErr == nil {
-		firstErr = err
+	if m.src1 != nil {
+		if err := m.src1.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.src1 = nil
 	}
-	if err := m.src2.Close(); err != nil && firstErr == nil {
-		firstErr = err
+	if m.src2 != nil {
+		if err := m.src2.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		m.src2 = nil
 	}
+	m.cur = nil
+	m.valid = false
 	return firstErr
 }
 

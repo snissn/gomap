@@ -2,22 +2,53 @@ package caching
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
+const valueLogIteratorMaxScratchBytes = 64 << 10
+
+var valueLogIteratorKeyScratchPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 128)
+		return &b
+	},
+}
+
+func getValueLogIteratorKeyScratch() *[]byte {
+	box := valueLogIteratorKeyScratchPool.Get().(*[]byte)
+	*box = (*box)[:0]
+	return box
+}
+
+func putValueLogIteratorKeyScratch(box *[]byte) {
+	if box == nil {
+		return
+	}
+	b := *box
+	if cap(b) == 0 || cap(b) > valueLogIteratorMaxScratchBytes {
+		*box = nil
+		return
+	}
+	*box = b[:0]
+	valueLogIteratorKeyScratchPool.Put(box)
+}
+
 type valueLogIterator struct {
 	iter iterator.UnsafeIterator
+	db   *DB
 	read func(key []byte, ptr page.ValuePtr) ([]byte, error)
 
-	cached       bool
-	cachedValue  []byte
-	cachedPtr    page.ValuePtr
-	cachedHasPtr bool
-	keyScratch   []byte
-	err          error
+	cached        bool
+	cachedValue   []byte
+	cachedPtr     page.ValuePtr
+	cachedHasPtr  bool
+	keyScratchBox *[]byte
+	err           error
+	closed        bool
 }
 
 func newValueLogIterator(iter iterator.UnsafeIterator, read func(key []byte, ptr page.ValuePtr) ([]byte, error)) iterator.UnsafeIterator {
@@ -30,8 +61,18 @@ func newValueLogIterator(iter iterator.UnsafeIterator, read func(key []byte, ptr
 	}
 }
 
+func newDBValueLogIterator(iter iterator.UnsafeIterator, db *DB) iterator.UnsafeIterator {
+	if iter == nil || db == nil {
+		return iter
+	}
+	return &valueLogIterator{
+		iter: iter,
+		db:   db,
+	}
+}
+
 func (it *valueLogIterator) Valid() bool {
-	if it == nil {
+	if it == nil || it.iter == nil {
 		return false
 	}
 	return it.iter.Valid()
@@ -98,6 +139,12 @@ func (it *valueLogIterator) IsDeleted() bool {
 }
 
 func (it *valueLogIterator) Error() error {
+	if it == nil {
+		return nil
+	}
+	if it.iter == nil {
+		return it.err
+	}
 	iterErr := it.iter.Error()
 	if iterErr == nil {
 		return it.err
@@ -109,14 +156,40 @@ func (it *valueLogIterator) Error() error {
 }
 
 func (it *valueLogIterator) Close() error {
-	closeErr := it.iter.Close()
-	if closeErr == nil {
-		return it.err
+	if it == nil || it.closed {
+		return nil
 	}
-	if it.err == nil {
+	it.closed = true
+	var closeErr error
+	readErr := it.err
+	if it.iter != nil {
+		if iterErr := it.iter.Error(); iterErr != nil {
+			if it.err == nil {
+				it.err = iterErr
+			} else {
+				it.err = errors.Join(iterErr, it.err)
+			}
+		}
+		closeErr = it.iter.Close()
+		it.iter = nil
+	}
+	if it.keyScratchBox != nil {
+		box := it.keyScratchBox
+		it.keyScratchBox = nil
+		putValueLogIteratorKeyScratch(box)
+	}
+	it.db = nil
+	it.read = nil
+	it.cachedValue = nil
+	it.cached = false
+	it.cachedHasPtr = false
+	if closeErr == nil {
+		return readErr
+	}
+	if readErr == nil {
 		return closeErr
 	}
-	return errors.Join(closeErr, it.err)
+	return errors.Join(closeErr, readErr)
 }
 
 func (it *valueLogIterator) Domain() (start, end []byte) {
@@ -137,7 +210,7 @@ func (it *valueLogIterator) loadValue() {
 	it.cached = true
 	val, ptr, flags := it.iter.UnsafeEntry()
 	it.cachedValue = val
-	if it.iter.IsDeleted() || it.read == nil {
+	if it.iter.IsDeleted() || (it.read == nil && it.db == nil) {
 		return
 	}
 	if flags&node.FlagPointer == 0 {
@@ -147,8 +220,17 @@ func (it *valueLogIterator) loadValue() {
 	it.cachedPtr = ptr
 	unsafeKey := it.iter.UnsafeKey()
 	// Keep a stable key view for the read callback without per-entry allocation.
-	it.keyScratch = append(it.keyScratch[:0], unsafeKey...)
-	val, err := it.read(it.keyScratch, ptr)
+	if it.keyScratchBox == nil {
+		it.keyScratchBox = getValueLogIteratorKeyScratch()
+	}
+	keyScratch := append((*it.keyScratchBox)[:0], unsafeKey...)
+	*it.keyScratchBox = keyScratch
+	var err error
+	if it.read != nil {
+		val, err = it.read(keyScratch, ptr)
+	} else {
+		val, err = it.db.readValueLog(keyScratch, ptr)
+	}
 	if err != nil {
 		it.err = err
 		return

@@ -36829,28 +36829,22 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	}
 	queueLen := len(queue)
 	hasMemSource := false
-	decorateIterator := func(it merging.Iterator, sourcesUsed int) merging.Iterator {
+	finishIterator := func(it merging.Iterator, sourcesUsed int, heldSources *[]merging.IteratorSource) merging.Iterator {
 		if iteratorDebug {
 			db.observeIteratorShape(queueLen, sourcesUsed)
 			it = &debugIterator{Iterator: it, queueLen: queueLen, sourcesUsed: sourcesUsed}
 		}
+		var leasedView *memtableView
 		if hasMemSource && view != nil {
-			leasedView := view
+			leasedView = view
 			view = nil
 			releaseView = false
-			return transferForegroundRead(&leasedMergingIterator{
-				Iterator: it,
-				release: func() {
-					db.releaseMemtableView(leasedView)
-				},
-			})
-		}
-		if view != nil {
+		} else if view != nil {
 			db.releaseMemtableView(view)
 			view = nil
 			releaseView = false
 		}
-		return transferForegroundRead(it)
+		return db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
 	}
 
 	// Fast path for full scans: if the in-memory key ranges are disjoint from the
@@ -36863,11 +36857,19 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			if err != nil {
 				return db.foregroundIteratorError(err)
 			}
-			return decorateIterator(diskIter, 1), nil
+			return finishIterator(diskIter, 1, nil), nil
 		}
 	}
 
-	var sources []merging.IteratorSource
+	sourcesBox := getIteratorSourcesBuf()
+	sources := *sourcesBox
+	returnSources := true
+	defer func() {
+		if returnSources && sourcesBox != nil {
+			*sourcesBox = sources
+			putIteratorSourcesBuf(sourcesBox)
+		}
+	}()
 
 	// Priority 0..N: Queue (Newest first)
 	// Note: We skip mutable shards because we just rotated them (so they're empty) or they were already empty.
@@ -36879,9 +36881,12 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			continue
 		}
 		qIter := queue[i].NewIterator(start, end)
-		qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
-			return db.readValueLog(key, ptr)
-		})
+		if !qIter.Valid() && qIter.Error() == nil {
+			_ = qIter.Close()
+			prio++
+			continue
+		}
+		qIter = newDBValueLogIterator(qIter, db)
 		qIter = newRangeSpanFilteringIterator(qIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, i), db)
 		sources = append(sources, merging.IteratorSource{
 			Iter:     qIter,
@@ -36896,6 +36901,7 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	// Only skip default-backend probes when we definitively know the range and it
 	// doesn't overlap; a pinned published root is already range-scoped by the root.
 	usePublishedRoot := rootDomainSnapshotHasPublishedState(iteratorSnap)
+	diskHasRangeSpans := false
 	if usePublishedRoot || !backendRangeKnown || overlapsQuery(start, end, backendRange) {
 		var (
 			diskIter iterator.UnsafeIterator
@@ -36917,7 +36923,11 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			return db.foregroundIteratorError(err)
 		}
 		if ok && diskIter != nil {
-			diskIter = newRangeSpanFilteringIterator(diskIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, -1), db)
+			diskSpans := appendNewerRangeSpansForSource(nil, queueRangeSpans, -1)
+			if len(diskSpans) > 0 {
+				diskHasRangeSpans = true
+				diskIter = newRangeSpanFilteringIterator(diskIter, diskSpans, db)
+			}
 			sources = append(sources, merging.IteratorSource{
 				Iter:     diskIter,
 				Priority: prio,
@@ -36933,12 +36943,23 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	}
 
 	if len(sources) == 1 {
+		if !hasMemSource && !diskHasRangeSpans {
+			return finishIterator(sources[0].Iter, 1, nil), nil
+		}
 		out := newSingleSourceIterator(sources[0].Iter, start, end, false)
-		return decorateIterator(out, 1), nil
+		return finishIterator(out, 1, nil), nil
 	}
 
+	if len(sources) == 2 {
+		out := merging.NewMergingIterator(sources, start, end)
+		return finishIterator(out, 2, nil), nil
+	}
+
+	*sourcesBox = sources
 	out := merging.NewMergingIterator(sources, start, end)
-	return decorateIterator(out, len(sources)), nil
+	heldSources := sourcesBox
+	returnSources = false
+	return finishIterator(out, len(sources), heldSources), nil
 }
 
 func (db *DB) observeIteratorShape(queueLen, sourcesUsed int) {
@@ -36978,11 +36999,43 @@ func (it *leasedMergingIterator) Close() error {
 	return it.closeErr
 }
 
+const iteratorSourcesPoolMaxCap = 64
+
+var iteratorSourcesPool = sync.Pool{
+	New: func() any {
+		s := make([]merging.IteratorSource, 0, 8)
+		return &s
+	},
+}
+
+func getIteratorSourcesBuf() *[]merging.IteratorSource {
+	box := iteratorSourcesPool.Get().(*[]merging.IteratorSource)
+	*box = (*box)[:0]
+	return box
+}
+
+func putIteratorSourcesBuf(box *[]merging.IteratorSource) {
+	if box == nil {
+		return
+	}
+	s := *box
+	if cap(s) == 0 || cap(s) > iteratorSourcesPoolMaxCap {
+		*box = nil
+		return
+	}
+	full := s[:cap(s)]
+	clear(full)
+	*box = full[:0]
+	iteratorSourcesPool.Put(box)
+}
+
 type foregroundTrackedIterator struct {
 	merging.Iterator
-	db        *DB
-	closeOnce sync.Once
-	closeErr  error
+	db         *DB
+	view       *memtableView
+	sourcesBox *[]merging.IteratorSource
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 // Both interior pointers retain one owner. The existing tracked iterator keeps
@@ -37005,6 +37058,14 @@ func (db *DB) newForegroundEmptyIterator(start, end []byte, debug bool, queueLen
 func (it *foregroundTrackedIterator) Close() error {
 	it.closeOnce.Do(func() {
 		it.closeErr = it.Iterator.Close()
+		if it.sourcesBox != nil {
+			putIteratorSourcesBuf(it.sourcesBox)
+			it.sourcesBox = nil
+		}
+		if it.view != nil && it.db != nil {
+			it.db.releaseMemtableView(it.view)
+			it.view = nil
+		}
 		if it.db != nil {
 			it.db.endForegroundRead()
 		}
@@ -37018,13 +37079,37 @@ func (db *DB) foregroundIteratorError(err error) (merging.Iterator, error) {
 }
 
 func (db *DB) wrapForegroundIteratorLease(it merging.Iterator) merging.Iterator {
+	return db.wrapForegroundIteratorLeaseWithResources(it, nil, nil)
+}
+
+func (db *DB) wrapForegroundIteratorLeaseWithResources(it merging.Iterator, view *memtableView, sourcesBox *[]merging.IteratorSource) merging.Iterator {
 	if db == nil || it == nil {
+		if sourcesBox != nil {
+			putIteratorSourcesBuf(sourcesBox)
+		}
+		if view != nil && db != nil {
+			db.releaseMemtableView(view)
+		}
 		return it
 	}
 	if tracked, ok := it.(*foregroundTrackedIterator); ok {
+		if sourcesBox != nil {
+			if tracked.sourcesBox == nil {
+				tracked.sourcesBox = sourcesBox
+			} else {
+				putIteratorSourcesBuf(sourcesBox)
+			}
+		}
+		if view != nil {
+			if tracked.view == nil {
+				tracked.view = view
+			} else {
+				db.releaseMemtableView(view)
+			}
+		}
 		return tracked
 	}
-	return &foregroundTrackedIterator{Iterator: it, db: db}
+	return &foregroundTrackedIterator{Iterator: it, db: db, view: view, sourcesBox: sourcesBox}
 }
 
 func (db *DB) wrapForegroundIterator(it merging.Iterator) merging.Iterator {
@@ -37294,30 +37379,32 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	}
 	queueLen := len(queue)
 	hasMemSource := false
-	decorateIterator := func(it merging.Iterator, sourcesUsed int) merging.Iterator {
+	finishIterator := func(it merging.Iterator, sourcesUsed int, heldSources *[]merging.IteratorSource) merging.Iterator {
 		if iteratorDebugEnabled.Load() {
 			it = &debugIterator{Iterator: it, queueLen: queueLen, sourcesUsed: sourcesUsed}
 		}
+		var leasedView *memtableView
 		if hasMemSource && view != nil {
-			leasedView := view
+			leasedView = view
 			view = nil
 			releaseView = false
-			return transferForegroundRead(&leasedMergingIterator{
-				Iterator: it,
-				release: func() {
-					db.releaseMemtableView(leasedView)
-				},
-			})
-		}
-		if view != nil {
+		} else if view != nil {
 			db.releaseMemtableView(view)
 			view = nil
 			releaseView = false
 		}
-		return transferForegroundRead(it)
+		return db.wrapForegroundIteratorLeaseWithResources(it, leasedView, heldSources)
 	}
 
-	var sources []merging.IteratorSource
+	sourcesBox := getIteratorSourcesBuf()
+	sources := *sourcesBox
+	returnSources := true
+	defer func() {
+		if returnSources && sourcesBox != nil {
+			*sourcesBox = sources
+			putIteratorSourcesBuf(sourcesBox)
+		}
+	}()
 
 	// Priority 0..N: Queue (Newest first)
 	prio := 0
@@ -37328,9 +37415,12 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			continue
 		}
 		qIter := queue[i].NewReverseIterator(start, end)
-		qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
-			return db.readValueLog(key, ptr)
-		})
+		if !qIter.Valid() && qIter.Error() == nil {
+			_ = qIter.Close()
+			prio++
+			continue
+		}
+		qIter = newDBValueLogIterator(qIter, db)
 		qIter = newRangeSpanFilteringIterator(qIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, i), db)
 		sources = append(sources, merging.IteratorSource{
 			Iter:     qIter,
@@ -37343,6 +37433,7 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	// Disk/published-root iterator. If the view pins an iterator root, iterate
 	// from that published root instead of crossing to the backend default root.
 	usePublishedRoot := rootDomainSnapshotHasPublishedState(iteratorSnap)
+	diskHasRangeSpans := false
 	if usePublishedRoot || !backendRangeKnown || overlapsQuery(start, end, backendRange) {
 		var (
 			diskIter iterator.UnsafeIterator
@@ -37365,7 +37456,11 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 		}
 
 		if ok && diskIter != nil {
-			diskIter = newRangeSpanFilteringIterator(diskIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, -1), db)
+			diskSpans := appendNewerRangeSpansForSource(nil, queueRangeSpans, -1)
+			if len(diskSpans) > 0 {
+				diskHasRangeSpans = true
+				diskIter = newRangeSpanFilteringIterator(diskIter, diskSpans, db)
+			}
 			sources = append(sources, merging.IteratorSource{
 				Iter:     diskIter,
 				Priority: prio,
@@ -37378,12 +37473,23 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	}
 
 	if len(sources) == 1 {
+		if !hasMemSource && !diskHasRangeSpans {
+			return finishIterator(sources[0].Iter, 1, nil), nil
+		}
 		out := newSingleSourceIterator(sources[0].Iter, start, end, true)
-		return decorateIterator(out, 1), nil
+		return finishIterator(out, 1, nil), nil
 	}
 
+	if len(sources) == 2 {
+		out := merging.NewReverseMergingIterator(sources, start, end)
+		return finishIterator(out, 2, nil), nil
+	}
+
+	*sourcesBox = sources
 	out := merging.NewReverseMergingIterator(sources, start, end)
-	return decorateIterator(out, len(sources)), nil
+	heldSources := sourcesBox
+	returnSources = false
+	return finishIterator(out, len(sources), heldSources), nil
 }
 
 // NewBatch implementation for CachingDB
@@ -42295,6 +42401,8 @@ type singleSourceIterator struct {
 	start   []byte
 	end     []byte
 	reverse bool
+	closed  bool
+	err     error
 }
 
 func newSingleSourceIterator(iter iterator.UnsafeIterator, start, end []byte, reverse bool) merging.Iterator {
@@ -42375,8 +42483,31 @@ func (it *singleSourceIterator) KeyCopy(dst []byte) []byte { return it.iter.KeyC
 func (it *singleSourceIterator) ValueCopy(dst []byte) []byte {
 	return it.iter.ValueCopy(dst)
 }
-func (it *singleSourceIterator) Close() error             { return it.iter.Close() }
-func (it *singleSourceIterator) Error() error             { return it.iter.Error() }
+func (it *singleSourceIterator) Close() error {
+	if it == nil || it.closed {
+		return nil
+	}
+	it.closed = true
+	var err error
+	if it.iter != nil {
+		if it.err == nil {
+			it.err = it.iter.Error()
+		}
+		err = it.iter.Close()
+		it.iter = nil
+	}
+	it.valid = false
+	return err
+}
+func (it *singleSourceIterator) Error() error {
+	if it == nil {
+		return nil
+	}
+	if it.iter != nil {
+		return it.iter.Error()
+	}
+	return it.err
+}
 func (it *singleSourceIterator) Domain() ([]byte, []byte) { return it.start, it.end }
 
 // emptyIterator represents an iterator with no elements.
