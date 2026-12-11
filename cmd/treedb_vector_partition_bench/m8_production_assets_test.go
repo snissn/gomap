@@ -1128,213 +1128,211 @@ func TestM8ProductionMultiGroupTopology10kTCPV1(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer assets.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), m8ProductionTopologyTestTimeoutV1)
-	defer cancel()
-	topology, err := nativewire.NewVectorPartitionM8ProductionMultiGroupV1(ctx, nativewire.VectorPartitionM8ProductionMultiGroupOptionsV1{Collection: assets.collection, Manifest: assets.manifest, RouterSource: assets.RouterSource(), GroupAssetSetDigests: assets.assetSetDigests, Database: "default", Catalog: "default"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer topology.Close()
-	query := make([]float32, len(vectors[0]))
-	for i, v := range vectors[17] {
-		query[i] = float32(v)
-	}
-	untimedBoundary, err := m8WarmProductionTopologyV1(ctx, topology.Coordinator(), assets, [][]float64{vectors[17]}, config{topK: 10, efSearch: []int{4096}, warmup: 0})
-	if err != nil {
-		t.Fatalf("warmup=0 endpoint preflight: %v", err)
-	}
-	if untimedBoundary.SelectedPartitions != len(assets.manifest.Placements) || untimedBoundary.EfSearch != 4096 ||
-		untimedBoundary.WallClockNanos == 0 || untimedBoundary.Maxima.Requests == 0 || untimedBoundary.Maxima.RPCs == 0 ||
-		untimedBoundary.Maxima.RequestBytes == 0 || untimedBoundary.Maxima.ShardPartitions == 0 || untimedBoundary.Maxima.ShardRequestBytes == 0 {
-		t.Fatalf("untimed preflight resource boundary=%+v", untimedBoundary)
-	}
-	for _, group := range topology.Evidence().Groups {
-		if group.EndpointHits != 1 {
-			t.Fatalf("preflight did not exercise group endpoint: %+v", group)
-		}
-	}
-	lowProbe, err := topology.Coordinator().Search(ctx, m8ProductionRequestV1(assets, query, "m8-low-probe", 1, 4096, 10, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(lowProbe.ProbedGroups) != 1 {
-		t.Fatalf("low-probe response=%+v", lowProbe)
-	}
-	response, err := topology.Coordinator().Search(ctx, nativewire.VectorPartitionCoordinatorRequestV1{Version: nativewire.VectorPartitionCoordinatorVersionV1, RequestID: "m8-e2e-000017", CancellationID: "m8-e2e-cancel", Database: "default", Catalog: "default", Collection: assets.manifest.Collection, IndexName: assets.manifest.IndexName, IndexDefinitionDigest: assets.manifest.IndexDefinitionDigest, Query: query, Metric: nativewire.VectorPartitionShardSearchMetricCosineV1, RouterMode: collections.VectorPartitionRouterModeExactV1, RouterScoreBudget: 10_000, PartitionProbes: 4, Consistency: nativewire.VectorPartitionShardSearchConsistencySnapshotV1, StatsMode: nativewire.VectorPartitionShardSearchStatsBasicV1, TopK: 10, EfSearch: 4096, DeadlineUnixNano: time.Now().Add(20 * time.Second).UnixNano(), RequestBytesLimit: 4 << 20, CandidateBytesLimit: 64 << 20, ResponseBytesLimit: 64 << 20, MergeEntriesLimit: 40})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(response.Neighbors) != 10 || len(response.ProbedGroups) != 2 || response.LiveRevision != 0 || response.LiveCoverage != 0 {
-		t.Fatalf("response=%+v", response)
-	}
-	sessions := topology.Coordinator().Stats().RouterSessions
-	if len(sessions) != 1 {
-		t.Fatalf("router sessions=%+v", sessions)
-	}
-	session := sessions[0]
-	if session.ColdOpens != 1 || session.ManifestOpenAttempts != 1 || session.Misses != 1 || session.Hits < 2 ||
-		session.ReaderPins != 1 || session.ReaderReleases != 0 || session.LeasePins != session.LeaseReleases ||
-		session.Identity.Collection != assets.manifest.Collection || session.Identity.IndexName != assets.manifest.IndexName ||
-		session.Identity.PartitionGeneration != assets.manifest.Generation || session.Identity.ReadySetDigest == "" || session.Identity.RouterModelDigest == "" {
-		t.Fatalf("router session=%+v", session)
-	}
-	// Compare the raw TCP result with independently opened partition searchers;
-	// m8ExactTruthV1 below owns the full-source canonical oracle.
-	direct := make([]neighbor, 0, 40)
-	directScores := make(map[string]float32, 40)
-	for partition := 0; partition < 4; partition++ {
-		searcher, openErr := assets.collection.OpenVectorPartitionLocalSearcherForGenerationV1(partitionHNSWIndex, assets.manifest.Generation, uint32(partition))
+	runTopology := func(routerSource nativewire.VectorPartitionCoordinatorRouterSourceV1, fn func(context.Context, *nativewire.VectorPartitionM8ProductionMultiGroupV1)) {
+		t.Helper()
+		subCtx, subCancel := context.WithTimeout(context.Background(), m8ProductionTopologyTestTimeoutV1)
+		defer subCancel()
+		subTopology, openErr := nativewire.NewVectorPartitionM8ProductionMultiGroupV1(subCtx, nativewire.VectorPartitionM8ProductionMultiGroupOptionsV1{Collection: assets.collection, Manifest: assets.manifest, RouterSource: routerSource, GroupAssetSetDigests: assets.assetSetDigests, Database: "default", Catalog: "default"})
 		if openErr != nil {
 			t.Fatal(openErr)
 		}
-		results, _, searchErr := searcher.SearchWithOptionsV1(ctx, query, collections.VectorPartitionSearchOptionsV1{TopK: 10, EfSearch: 4096})
-		closeErr := searcher.Close()
-		if searchErr != nil || closeErr != nil {
-			t.Fatalf("direct partition %d err=%v close=%v", partition, searchErr, closeErr)
-		}
-		for _, result := range results {
-			direct = append(direct, neighbor{ID: result.ID, Distance: 1 - float64(result.Score)})
-			directScores[result.ID] = result.Score
-		}
+		defer func() {
+			if closeErr := subTopology.Close(); closeErr != nil {
+				t.Errorf("close topology: %v", closeErr)
+			}
+		}()
+		fn(subCtx, subTopology)
 	}
-	sortNeighbors(direct)
-	direct = dedupeSortedNeighbors(direct)[:10]
-	for i, got := range response.Neighbors {
-		if got.ID != direct[i].ID || math.Float32bits(got.Score) != math.Float32bits(directScores[direct[i].ID]) {
-			t.Fatalf("tcp parity rank=%d got=%+v direct=%+v", i, got, direct[i])
-		}
-	}
-	attributionQueries := [][]float64{vectors[17], vectors[18], vectors[19], vectors[20]}
-	staleManifest := assets.manifest
-	staleManifest.SourceGeneration++
-	if _, err := m8ExactTruthV1(assets.collection, staleManifest, attributionQueries[:1], 10); err == nil {
-		t.Fatal("canonical source oracle accepted a mismatched source generation")
-	}
-	truth, err := m8ExactTruthV1(assets.collection, assets.manifest, attributionQueries, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	harness, err := newM8AttributionHarnessV1(assets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer harness.Close()
 	// C charges upper-layer navigation as well as distinct level-zero visits.
 	candidates := 1024
-	primaryHomes, finalMemberships, err := m8TruthPartitionMembershipsByDocumentIDV1(assets, truth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	membershipOracles, err := m8MembershipOracleRecallCacheV1(truth, primaryHomes, finalMemberships, assets.manifest, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	attribution, err := m8BuildAttributionV1(ctx, assets, primaryHomes, finalMemberships, attributionQueries, truth, membershipOracles, 4, 4096, 10, candidates, make([][]m8CanonicalResultV1, len(attributionQueries)), harness)
-	if err != nil {
-		t.Fatal(err)
-	}
-	row, coordinatorResults, durations, err := m8RunProductionCellV1(ctx, topology.Coordinator(), assets, attributionQueries, truth, 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m8AttachAttributionV1(&row, attribution, coordinatorResults); err != nil {
-		t.Fatal(err)
-	}
-	if row.RouterMode != collections.VectorPartitionRouterModeApproxV1 || row.RouterScoreBudget != candidates {
-		t.Fatalf("row router=%s/%d want approximate/%d", row.RouterMode, row.RouterScoreBudget, candidates)
-	}
-	if len(durations) != len(attributionQueries) {
-		t.Fatalf("timing samples=%d want %d", len(durations), len(attributionQueries))
-	}
+	runTopology(assets.RouterSource(), func(ctx context.Context, topology *nativewire.VectorPartitionM8ProductionMultiGroupV1) {
+		query := make([]float32, len(vectors[0]))
+		for i, v := range vectors[17] {
+			query[i] = float32(v)
+		}
+		untimedBoundary, err := m8WarmProductionTopologyV1(ctx, topology.Coordinator(), assets, [][]float64{vectors[17]}, config{topK: 10, efSearch: []int{4096}, warmup: 0})
+		if err != nil {
+			t.Fatalf("warmup=0 endpoint preflight: %v", err)
+		}
+		if untimedBoundary.SelectedPartitions != len(assets.manifest.Placements) || untimedBoundary.EfSearch != 4096 ||
+			untimedBoundary.WallClockNanos == 0 || untimedBoundary.Maxima.Requests == 0 || untimedBoundary.Maxima.RPCs == 0 ||
+			untimedBoundary.Maxima.RequestBytes == 0 || untimedBoundary.Maxima.ShardPartitions == 0 || untimedBoundary.Maxima.ShardRequestBytes == 0 {
+			t.Fatalf("untimed preflight resource boundary=%+v", untimedBoundary)
+		}
+		for _, group := range topology.Evidence().Groups {
+			if group.EndpointHits != 1 {
+				t.Fatalf("preflight did not exercise group endpoint: %+v", group)
+			}
+		}
+		lowProbe, err := topology.Coordinator().Search(ctx, m8ProductionRequestV1(assets, query, "m8-low-probe", 1, 4096, 10, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(lowProbe.ProbedGroups) != 1 {
+			t.Fatalf("low-probe response=%+v", lowProbe)
+		}
+		response, err := topology.Coordinator().Search(ctx, nativewire.VectorPartitionCoordinatorRequestV1{Version: nativewire.VectorPartitionCoordinatorVersionV1, RequestID: "m8-e2e-000017", CancellationID: "m8-e2e-cancel", Database: "default", Catalog: "default", Collection: assets.manifest.Collection, IndexName: assets.manifest.IndexName, IndexDefinitionDigest: assets.manifest.IndexDefinitionDigest, Query: query, Metric: nativewire.VectorPartitionShardSearchMetricCosineV1, RouterMode: collections.VectorPartitionRouterModeExactV1, RouterScoreBudget: 10_000, PartitionProbes: 4, Consistency: nativewire.VectorPartitionShardSearchConsistencySnapshotV1, StatsMode: nativewire.VectorPartitionShardSearchStatsBasicV1, TopK: 10, EfSearch: 4096, DeadlineUnixNano: time.Now().Add(20 * time.Second).UnixNano(), RequestBytesLimit: 4 << 20, CandidateBytesLimit: 64 << 20, ResponseBytesLimit: 64 << 20, MergeEntriesLimit: 40})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Neighbors) != 10 || len(response.ProbedGroups) != 2 || response.LiveRevision != 0 || response.LiveCoverage != 0 {
+			t.Fatalf("response=%+v", response)
+		}
+		sessions := topology.Coordinator().Stats().RouterSessions
+		if len(sessions) != 1 {
+			t.Fatalf("router sessions=%+v", sessions)
+		}
+		session := sessions[0]
+		if session.ColdOpens != 1 || session.ManifestOpenAttempts != 1 || session.Misses != 1 || session.Hits < 2 ||
+			session.ReaderPins != 1 || session.ReaderReleases != 0 || session.LeasePins != session.LeaseReleases ||
+			session.Identity.Collection != assets.manifest.Collection || session.Identity.IndexName != assets.manifest.IndexName ||
+			session.Identity.PartitionGeneration != assets.manifest.Generation || session.Identity.ReadySetDigest == "" || session.Identity.RouterModelDigest == "" {
+			t.Fatalf("router session=%+v", session)
+		}
+		// Compare the raw TCP result with independently opened partition searchers;
+		// m8ExactTruthV1 below owns the full-source canonical oracle.
+		direct := make([]neighbor, 0, 40)
+		directScores := make(map[string]float32, 40)
+		for partition := 0; partition < 4; partition++ {
+			searcher, openErr := assets.collection.OpenVectorPartitionLocalSearcherForGenerationV1(partitionHNSWIndex, assets.manifest.Generation, uint32(partition))
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			results, _, searchErr := searcher.SearchWithOptionsV1(ctx, query, collections.VectorPartitionSearchOptionsV1{TopK: 10, EfSearch: 4096})
+			closeErr := searcher.Close()
+			if searchErr != nil || closeErr != nil {
+				t.Fatalf("direct partition %d err=%v close=%v", partition, searchErr, closeErr)
+			}
+			for _, result := range results {
+				direct = append(direct, neighbor{ID: result.ID, Distance: 1 - float64(result.Score)})
+				directScores[result.ID] = result.Score
+			}
+		}
+		sortNeighbors(direct)
+		direct = dedupeSortedNeighbors(direct)[:10]
+		for i, got := range response.Neighbors {
+			if got.ID != direct[i].ID || math.Float32bits(got.Score) != math.Float32bits(directScores[direct[i].ID]) {
+				t.Fatalf("tcp parity rank=%d got=%+v direct=%+v", i, got, direct[i])
+			}
+		}
+		attributionQueries := [][]float64{vectors[17], vectors[18], vectors[19], vectors[20]}
+		staleManifest := assets.manifest
+		staleManifest.SourceGeneration++
+		if _, err := m8ExactTruthV1(assets.collection, staleManifest, attributionQueries[:1], 10); err == nil {
+			t.Fatal("canonical source oracle accepted a mismatched source generation")
+		}
+		truth, err := m8ExactTruthV1(assets.collection, assets.manifest, attributionQueries, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		harness, err := newM8AttributionHarnessV1(assets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer harness.Close()
+		primaryHomes, finalMemberships, err := m8TruthPartitionMembershipsByDocumentIDV1(assets, truth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		membershipOracles, err := m8MembershipOracleRecallCacheV1(truth, primaryHomes, finalMemberships, assets.manifest, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attribution, err := m8BuildAttributionV1(ctx, assets, primaryHomes, finalMemberships, attributionQueries, truth, membershipOracles, 4, 4096, 10, candidates, make([][]m8CanonicalResultV1, len(attributionQueries)), harness)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, coordinatorResults, durations, err := m8RunProductionCellV1(ctx, topology.Coordinator(), assets, attributionQueries, truth, 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m8AttachAttributionV1(&row, attribution, coordinatorResults); err != nil {
+			t.Fatal(err)
+		}
+		if row.RouterMode != collections.VectorPartitionRouterModeApproxV1 || row.RouterScoreBudget != candidates {
+			t.Fatalf("row router=%s/%d want approximate/%d", row.RouterMode, row.RouterScoreBudget, candidates)
+		}
+		if len(durations) != len(attributionQueries) {
+			t.Fatalf("timing samples=%d want %d", len(durations), len(attributionQueries))
+		}
+		if row.Attribution.Contract != m8CanonicalResultContractV1 || row.Attribution.ExhaustivePartitionRecallAtK != 1 ||
+			row.Attribution.ExactRepresentativeRecallAtK != 1 || row.Attribution.ApproximateRepresentativeRecallAtK != 1 ||
+			row.Attribution.LocalHNSWRecallAtK != 1 || row.Attribution.ApproximateLocalHNSWRecallAtK != 1 || row.Attribution.EndToEndRecallAtK != 1 ||
+			row.Attribution.LocalHNSWSearches == 0 || row.Attribution.LocalHNSWCandidates == 0 || row.Attribution.LocalHNSWEdges == 0 ||
+			row.Attribution.ApproximateLocalHNSWSearches == 0 || row.Attribution.ApproximateLocalHNSWCandidates == 0 || row.Attribution.ApproximateLocalHNSWEdges == 0 ||
+			!row.Attribution.ExhaustivePartitionIDParity || !row.Attribution.ExhaustivePartitionScoreParity ||
+			!row.Attribution.CoordinatorMergeIDParity || !row.Attribution.CoordinatorMergeScoreParity || !row.NoPartialResults {
+			t.Fatalf("attribution=%+v", row.Attribution)
+		}
+		evidence := topology.Evidence()
+		if evidence.LifecycleState != "active" || len(evidence.Groups) != 2 {
+			t.Fatalf("evidence=%+v", evidence)
+		}
+		for _, group := range evidence.Groups {
+			if len(group.NodeIDs) != 3 || group.EndpointHits < 2 || group.CommitIndex == 0 || group.ReadIndex == 0 || group.AppliedIndex < group.ReadIndex || group.ReadEvidenceKind != "production" || !group.ProvesProductionConsensus {
+				t.Fatalf("group evidence=%+v", group)
+			}
+		}
+		failure, postFaultTopology := m8RunUnavailableGroupV1(ctx, topology, assets, vectors[17], 10, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
+		if !failure.Passed || failure.StoppedGroup == "" || failure.Error == "" || failure.ReturnedNeighbors != 0 || failure.ReturnedGroups != 0 {
+			t.Fatalf("stopped group failure evidence=%+v", failure)
+		}
+		if failure.ResourceBoundary.SelectedPartitions != len(assets.manifest.Placements) || failure.ResourceBoundary.EfSearch != 4096 ||
+			failure.ResourceBoundary.WallClockNanos == 0 || failure.ResourceBoundary.Maxima.Requests == 0 ||
+			failure.ResourceBoundary.Maxima.RPCs == 0 || failure.ResourceBoundary.Maxima.RequestBytes == 0 ||
+			failure.ResourceBoundary.Maxima.ShardPartitions == 0 || failure.ResourceBoundary.Maxima.ShardRequestBytes == 0 {
+			t.Fatalf("stopped group resource boundary=%+v", failure.ResourceBoundary)
+		}
+		if len(postFaultTopology.Groups) != len(evidence.Groups) || postFaultTopology.MaxConcurrentShardRequests < evidence.MaxConcurrentShardRequests {
+			t.Fatalf("post-fault topology=%+v pre-fault topology=%+v", postFaultTopology, evidence)
+		}
+	})
 	warmupErr := errors.New("warmup ordinary error")
 	warmupBarrier := &m8ApproximateSearchBarrierV1{waitFor: 4, release: make(chan struct{})}
 	warmupSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource(), err: warmupErr, barrier: warmupBarrier}
-	warmupTopology, err := nativewire.NewVectorPartitionM8ProductionMultiGroupV1(ctx, nativewire.VectorPartitionM8ProductionMultiGroupOptionsV1{Collection: assets.collection, Manifest: assets.manifest, RouterSource: warmupSource, GroupAssetSetDigests: assets.assetSetDigests, Database: "default", Catalog: "default"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer warmupTopology.Close()
-	_, err = m8WarmProductionTopologyV1(ctx, warmupTopology.Coordinator(), assets, [][]float64{vectors[0]}, config{topK: 10, efSearch: []int{4096}, probes: []int{4}, routerCandidates: candidates, concurrency: []int{4}, warmup: 1})
-	if !errors.Is(err, warmupErr) || atomic.LoadInt32(&warmupSource.failed) != 1 || atomic.LoadInt32(&warmupSource.calls) != 3 || atomic.LoadInt32(&warmupBarrier.peak) != 4 {
-		t.Fatalf("warmup error=%v typed=%d approximate calls=%d peak=%d", err, warmupSource.failed, warmupSource.calls, warmupBarrier.peak)
-	}
-	shortfallSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource()}
-	shortfallTopology, err := nativewire.NewVectorPartitionM8ProductionMultiGroupV1(ctx, nativewire.VectorPartitionM8ProductionMultiGroupOptionsV1{Collection: assets.collection, Manifest: assets.manifest, RouterSource: shortfallSource, GroupAssetSetDigests: assets.assetSetDigests, Database: "default", Catalog: "default"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer shortfallTopology.Close()
-	shortfallQueries := [][]float64{vectors[0], vectors[1], vectors[2], vectors[3]}
-	shortfall, shortfallResults, shortfallDurations, err := m8RunProductionCellV1(ctx, shortfallTopology.Coordinator(), assets, shortfallQueries, make([][]m8CanonicalResultV1, len(shortfallQueries)), 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if shortfall.Status != "measurement_failure" || len(shortfallResults) != len(shortfallQueries) {
-		t.Fatalf("candidate-coverage shortfall=%+v results=%d", shortfall, len(shortfallResults))
-	}
-	assertM8MixedMeasurementV1(t, shortfall, shortfallResults, shortfallDurations, 3, 1)
-	if shortfall.MaxTotalNanos == 0 || shortfall.RequestBytes == 0 || shortfall.RPCs == 0 || shortfall.MaxRequests == 0 || shortfall.MaxRPCs == 0 {
-		t.Fatalf("candidate-coverage shortfall discarded coordinator work=%+v", shortfall)
-	}
-	scoreSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource(), firstErr: collections.ErrVectorPartitionRouterScoreBudget}
-	scoreTopology, err := nativewire.NewVectorPartitionM8ProductionMultiGroupV1(ctx, nativewire.VectorPartitionM8ProductionMultiGroupOptionsV1{Collection: assets.collection, Manifest: assets.manifest, RouterSource: scoreSource, GroupAssetSetDigests: assets.assetSetDigests, Database: "default", Catalog: "default"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer scoreTopology.Close()
-	scoreRefusal, scoreResults, scoreDurations, err := m8RunProductionCellV1(ctx, scoreTopology.Coordinator(), assets, shortfallQueries, make([][]m8CanonicalResultV1, len(shortfallQueries)), 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if scoreRefusal.Status != "measurement_failure" || scoreRefusal.RouterScoreCalls < uint64(candidates) || len(scoreResults) != len(shortfallQueries) {
-		t.Fatalf("score-budget refusal=%+v results=%d timings=%v", scoreRefusal, len(scoreResults), scoreDurations)
-	}
-	assertM8MixedMeasurementV1(t, scoreRefusal, scoreResults, scoreDurations, 3, 1)
-	mixedSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource(), firstErr: collections.ErrVectorPartitionRouterScoreBudget, err: collections.ErrVectorPartitionRouterCandidateCoverageV1, barrier: &m8ApproximateSearchBarrierV1{waitFor: 4, release: make(chan struct{})}}
-	mixedTopology, err := nativewire.NewVectorPartitionM8ProductionMultiGroupV1(ctx, nativewire.VectorPartitionM8ProductionMultiGroupOptionsV1{Collection: assets.collection, Manifest: assets.manifest, RouterSource: mixedSource, GroupAssetSetDigests: assets.assetSetDigests, Database: "default", Catalog: "default"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mixedTopology.Close()
-	mixedRefusal, mixedResults, mixedDurations, err := m8RunProductionCellV1(ctx, mixedTopology.Coordinator(), assets, shortfallQueries, make([][]m8CanonicalResultV1, len(shortfallQueries)), 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mixedRefusal.Status != "measurement_failure" || len(mixedResults) != len(shortfallQueries) {
-		t.Fatalf("mixed router refusal=%+v results=%d timings=%v", mixedRefusal, len(mixedResults), mixedDurations)
-	}
-	assertM8MixedMeasurementV1(t, mixedRefusal, mixedResults, mixedDurations, 2, 2)
-	if row.Attribution.Contract != m8CanonicalResultContractV1 || row.Attribution.ExhaustivePartitionRecallAtK != 1 ||
-		row.Attribution.ExactRepresentativeRecallAtK != 1 || row.Attribution.ApproximateRepresentativeRecallAtK != 1 ||
-		row.Attribution.LocalHNSWRecallAtK != 1 || row.Attribution.ApproximateLocalHNSWRecallAtK != 1 || row.Attribution.EndToEndRecallAtK != 1 ||
-		row.Attribution.LocalHNSWSearches == 0 || row.Attribution.LocalHNSWCandidates == 0 || row.Attribution.LocalHNSWEdges == 0 ||
-		row.Attribution.ApproximateLocalHNSWSearches == 0 || row.Attribution.ApproximateLocalHNSWCandidates == 0 || row.Attribution.ApproximateLocalHNSWEdges == 0 ||
-		!row.Attribution.ExhaustivePartitionIDParity || !row.Attribution.ExhaustivePartitionScoreParity ||
-		!row.Attribution.CoordinatorMergeIDParity || !row.Attribution.CoordinatorMergeScoreParity || !row.NoPartialResults {
-		t.Fatalf("attribution=%+v", row.Attribution)
-	}
-	evidence := topology.Evidence()
-	if evidence.LifecycleState != "active" || len(evidence.Groups) != 2 {
-		t.Fatalf("evidence=%+v", evidence)
-	}
-	for _, group := range evidence.Groups {
-		if len(group.NodeIDs) != 3 || group.EndpointHits < 2 || group.CommitIndex == 0 || group.ReadIndex == 0 || group.AppliedIndex < group.ReadIndex || group.ReadEvidenceKind != "production" || !group.ProvesProductionConsensus {
-			t.Fatalf("group evidence=%+v", group)
+	runTopology(warmupSource, func(ctx context.Context, warmupTopology *nativewire.VectorPartitionM8ProductionMultiGroupV1) {
+		_, err := m8WarmProductionTopologyV1(ctx, warmupTopology.Coordinator(), assets, [][]float64{vectors[0]}, config{topK: 10, efSearch: []int{4096}, probes: []int{4}, routerCandidates: candidates, concurrency: []int{4}, warmup: 1})
+		if !errors.Is(err, warmupErr) || atomic.LoadInt32(&warmupSource.failed) != 1 || atomic.LoadInt32(&warmupSource.calls) != 3 || atomic.LoadInt32(&warmupBarrier.peak) != 4 {
+			t.Fatalf("warmup error=%v typed=%d approximate calls=%d peak=%d", err, warmupSource.failed, warmupSource.calls, warmupBarrier.peak)
 		}
-	}
-	failure, postFaultTopology := m8RunUnavailableGroupV1(ctx, topology, assets, vectors[17], 10, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
-	if !failure.Passed || failure.StoppedGroup == "" || failure.Error == "" || failure.ReturnedNeighbors != 0 || failure.ReturnedGroups != 0 {
-		t.Fatalf("stopped group failure evidence=%+v", failure)
-	}
-	if failure.ResourceBoundary.SelectedPartitions != len(assets.manifest.Placements) || failure.ResourceBoundary.EfSearch != 4096 ||
-		failure.ResourceBoundary.WallClockNanos == 0 || failure.ResourceBoundary.Maxima.Requests == 0 ||
-		failure.ResourceBoundary.Maxima.RPCs == 0 || failure.ResourceBoundary.Maxima.RequestBytes == 0 ||
-		failure.ResourceBoundary.Maxima.ShardPartitions == 0 || failure.ResourceBoundary.Maxima.ShardRequestBytes == 0 {
-		t.Fatalf("stopped group resource boundary=%+v", failure.ResourceBoundary)
-	}
-	if len(postFaultTopology.Groups) != len(evidence.Groups) || postFaultTopology.MaxConcurrentShardRequests < evidence.MaxConcurrentShardRequests {
-		t.Fatalf("post-fault topology=%+v pre-fault topology=%+v", postFaultTopology, evidence)
-	}
+	})
+	shortfallQueries := [][]float64{vectors[0], vectors[1], vectors[2], vectors[3]}
+	shortfallSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource()}
+	runTopology(shortfallSource, func(ctx context.Context, shortfallTopology *nativewire.VectorPartitionM8ProductionMultiGroupV1) {
+		shortfall, shortfallResults, shortfallDurations, err := m8RunProductionCellV1(ctx, shortfallTopology.Coordinator(), assets, shortfallQueries, make([][]m8CanonicalResultV1, len(shortfallQueries)), 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shortfall.Status != "measurement_failure" || len(shortfallResults) != len(shortfallQueries) {
+			t.Fatalf("candidate-coverage shortfall=%+v results=%d", shortfall, len(shortfallResults))
+		}
+		assertM8MixedMeasurementV1(t, shortfall, shortfallResults, shortfallDurations, 3, 1)
+		if shortfall.MaxTotalNanos == 0 || shortfall.RequestBytes == 0 || shortfall.RPCs == 0 || shortfall.MaxRequests == 0 || shortfall.MaxRPCs == 0 {
+			t.Fatalf("candidate-coverage shortfall discarded coordinator work=%+v", shortfall)
+		}
+	})
+	scoreSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource(), firstErr: collections.ErrVectorPartitionRouterScoreBudget}
+	runTopology(scoreSource, func(ctx context.Context, scoreTopology *nativewire.VectorPartitionM8ProductionMultiGroupV1) {
+		scoreRefusal, scoreResults, scoreDurations, err := m8RunProductionCellV1(ctx, scoreTopology.Coordinator(), assets, shortfallQueries, make([][]m8CanonicalResultV1, len(shortfallQueries)), 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scoreRefusal.Status != "measurement_failure" || scoreRefusal.RouterScoreCalls < uint64(candidates) || len(scoreResults) != len(shortfallQueries) {
+			t.Fatalf("score-budget refusal=%+v results=%d timings=%v", scoreRefusal, len(scoreResults), scoreDurations)
+		}
+		assertM8MixedMeasurementV1(t, scoreRefusal, scoreResults, scoreDurations, 3, 1)
+	})
+	mixedSource := &m8CoverageShortfallRouterSourceV1{VectorPartitionCoordinatorRouterSourceV1: assets.RouterSource(), firstErr: collections.ErrVectorPartitionRouterScoreBudget, err: collections.ErrVectorPartitionRouterCandidateCoverageV1, barrier: &m8ApproximateSearchBarrierV1{waitFor: 4, release: make(chan struct{})}}
+	runTopology(mixedSource, func(ctx context.Context, mixedTopology *nativewire.VectorPartitionM8ProductionMultiGroupV1) {
+		mixedRefusal, mixedResults, mixedDurations, err := m8RunProductionCellV1(ctx, mixedTopology.Coordinator(), assets, shortfallQueries, make([][]m8CanonicalResultV1, len(shortfallQueries)), 4, 4096, 4, 10, candidates, nativewire.DefaultVectorPartitionCoordinatorLimitsV1().MaxCandidateBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mixedRefusal.Status != "measurement_failure" || len(mixedResults) != len(shortfallQueries) {
+			t.Fatalf("mixed router refusal=%+v results=%d timings=%v", mixedRefusal, len(mixedResults), mixedDurations)
+		}
+		assertM8MixedMeasurementV1(t, mixedRefusal, mixedResults, mixedDurations, 2, 2)
+	})
 }
 
 func TestM8ExistingAssetsRelabelsTopologyWithoutMutatingLocalPacksV1(t *testing.T) {
