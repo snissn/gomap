@@ -2697,7 +2697,7 @@ func decodeParquetFlatNodeToRowValue(
 			switch sc.Type {
 			case RowColString:
 				if (n.physKind == parquet.ByteArray || n.physKind == parquet.FixedLenByteArray) &&
-					(n.logical == pqLogString || n.logical == pqLogJSON || n.logical == pqLogNone) {
+					(n.logical == pqLogString || n.logical == pqLogJSON) {
 					switch cur.mode {
 					case pqFlatModeByteArray:
 						cur.consumedRow = rowNum
@@ -3697,7 +3697,7 @@ func decodeParquetLeafToRowValue(n *parquetNode, v parquet.Value, sc RowColumnDe
 
 	case RowColString:
 		if (n.physKind == parquet.ByteArray || n.physKind == parquet.FixedLenByteArray) &&
-			(n.logical == pqLogString || n.logical == pqLogJSON || n.logical == pqLogNone) {
+			(n.logical == pqLogString || n.logical == pqLogJSON) {
 			s := strArena.copyBytes(v.ByteArray())
 			return RowString(s), int64(len(s)), nil
 		}

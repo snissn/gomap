@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -884,6 +885,163 @@ func TestParquetRowSchema_ConcurrentSchemaChangeFallback(t *testing.T) {
 	if indexedCount != 2000/8 {
 		t.Fatalf("indexed api-gateway count=%d, want %d", indexedCount, 2000/8)
 	}
+}
+
+func TestParquetRowSchema_UnannotatedBinaryBase64ToString(t *testing.T) {
+	wantABC := base64.StdEncoding.EncodeToString([]byte("abc")) // "YWJj"
+	rawNonUTF8 := []byte{0xff, 0x00, 0xfe}
+	wantNonUTF8 := base64.StdEncoding.EncodeToString(rawNonUTF8)
+
+	t.Run("FlatColumnar", func(t *testing.T) {
+		type flatBinRow struct {
+			ID       []byte  `parquet:"_id"`
+			BinCol   []byte  `parquet:"bin_col"`
+			FixedCol [3]byte `parquet:"fixed_col"`
+		}
+		p := filepath.Join(t.TempDir(), "flat_unannotated_bin.parquet")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[flatBinRow](f)
+		recs := []flatBinRow{
+			{ID: []byte("abc"), BinCol: []byte("abc"), FixedCol: [3]byte{'a', 'b', 'c'}},
+			{ID: rawNonUTF8, BinCol: rawNonUTF8, FixedCol: [3]byte{0xff, 0x00, 0xfe}},
+		}
+		if _, err := w.Write(recs); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		dbDir := t.TempDir()
+		d, mgr := openParquetRowSchemaTestDB(t, dbDir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+		schema := &RowSchema{
+			Columns: []RowColumnDef{
+				{Name: "_id", Type: RowColString, PrimaryKey: true},
+				{Name: "bin_col", Type: RowColString},
+				{Name: "fixed_col", Type: RowColString},
+			},
+		}
+		opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+		if err != nil {
+			t.Fatal(err)
+		}
+		col := ingestFilesCreateCollection(t, mgr, "flat_bin_str", opts)
+		res, err := col.IngestFiles(context.Background(), []string{p}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(flat): %v", err)
+		}
+		if res.RowsInserted != 2 {
+			t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+		}
+
+		// Raw "abc" must NOT exist as an ID; base64 "YWJj" MUST exist.
+		if _, found, err := col.GetRow([]byte("abc"), nil); err != nil || found {
+			t.Fatalf("GetRow(raw \"abc\"): found=%v err=%v, want not found", found, err)
+		}
+		for _, tc := range []struct {
+			label string
+			want  string
+		}{
+			{"abc", wantABC},
+			{"non_utf8", wantNonUTF8},
+		} {
+			row, found, err := col.GetRow([]byte(tc.want), nil)
+			if err != nil || !found {
+				t.Fatalf("GetRow(%s=%q): found=%v err=%v", tc.label, tc.want, found, err)
+			}
+			if row[0].String != tc.want || row[1].String != tc.want || row[2].String != tc.want {
+				t.Fatalf("flat %s mismatch: got (%q, %q, %q), want all %q", tc.label, row[0].String, row[1].String, row[2].String, tc.want)
+			}
+		}
+	})
+
+	t.Run("RowReaderFallback", func(t *testing.T) {
+		// Include a repeated field so plan.isFlatNonRepeated is false and
+		// processParquetRowGroupRows -> decodeParquetLeafToRowValue executes.
+		type nestedBinRow struct {
+			ID       []byte   `parquet:"_id"`
+			BinCol   []byte   `parquet:"bin_col"`
+			FixedCol [3]byte  `parquet:"fixed_col"`
+			Tags     []string `parquet:"tags"`
+		}
+		p := filepath.Join(t.TempDir(), "nested_unannotated_bin.parquet")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := parquet.NewGenericWriter[nestedBinRow](f)
+		recs := []nestedBinRow{
+			{ID: []byte("abc"), BinCol: []byte("abc"), FixedCol: [3]byte{'a', 'b', 'c'}, Tags: []string{"t1", "t2"}},
+			{ID: rawNonUTF8, BinCol: rawNonUTF8, FixedCol: [3]byte{0xff, 0x00, 0xfe}, Tags: []string{"t3"}},
+		}
+		if _, err := w.Write(recs); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		dbDir := t.TempDir()
+		d, mgr := openParquetRowSchemaTestDB(t, dbDir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+		schema := &RowSchema{
+			Columns: []RowColumnDef{
+				{Name: "_id", Type: RowColString, PrimaryKey: true},
+				{Name: "bin_col", Type: RowColString},
+				{Name: "fixed_col", Type: RowColString},
+				{Name: "tags", Type: RowColString},
+			},
+		}
+		opts, err := CollectionOptionsForEngine(EngineRow, EnginePresetConfig{RowSchema: schema})
+		if err != nil {
+			t.Fatal(err)
+		}
+		col := ingestFilesCreateCollection(t, mgr, "nested_bin_str", opts)
+		res, err := col.IngestFiles(context.Background(), []string{p}, IngestFilesOptions{
+			Format:  IngestFilesFormatParquet,
+			Workers: 1,
+		})
+		if err != nil {
+			t.Fatalf("IngestFiles(row-reader): %v", err)
+		}
+		if res.RowsInserted != 2 {
+			t.Fatalf("RowsInserted=%d, want 2", res.RowsInserted)
+		}
+
+		if _, found, err := col.GetRow([]byte("abc"), nil); err != nil || found {
+			t.Fatalf("GetRow(raw \"abc\"): found=%v err=%v, want not found", found, err)
+		}
+		for _, tc := range []struct {
+			label string
+			want  string
+		}{
+			{"abc", wantABC},
+			{"non_utf8", wantNonUTF8},
+		} {
+			row, found, err := col.GetRow([]byte(tc.want), nil)
+			if err != nil || !found {
+				t.Fatalf("GetRow(%s=%q): found=%v err=%v", tc.label, tc.want, found, err)
+			}
+			if row[0].String != tc.want || row[1].String != tc.want || row[2].String != tc.want {
+				t.Fatalf("row-reader %s mismatch: got (%q, %q, %q), want all %q", tc.label, row[0].String, row[1].String, row[2].String, tc.want)
+			}
+		}
+	})
 }
 
 func BenchmarkIngestFiles_ParquetRowSchema(b *testing.B) {
