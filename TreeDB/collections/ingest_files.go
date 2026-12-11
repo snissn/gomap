@@ -279,17 +279,31 @@ const (
 	ingestBatchPrebuiltColumn
 	ingestBatchTemplateV1
 	ingestBatchRowSchema
+	ingestBatchPrebuiltRowSchema
+)
+
+const ingestRowSchemaBootstrapRows = 64
+
+// Test-only observability counters and hooks for RowSchema worker TD1D
+// pre-encoding activation, cold bootstrap, and concurrent metadata fallback.
+var (
+	ingestRowSchemaTestPrebuiltBatches  atomic.Int64
+	ingestRowSchemaTestPrebuiltRows     atomic.Int64
+	ingestRowSchemaTestFallbackCommits  atomic.Int64
+	ingestRowSchemaTestBeforeCommitHook atomic.Pointer[func()]
 )
 
 type ingestCommitBatch struct {
-	kind        ingestBatchKind
-	ids         [][]byte
-	docs        [][]byte
-	rows        [][]RowValue
-	prepared    *PreparedInsertBatch
-	prebuilt    *ingestPrebuiltColumnBatch
-	templateEnc *TemplateV1Encoder
-	bytes       int64
+	kind                 ingestBatchKind
+	ids                  [][]byte
+	docs                 [][]byte
+	rows                 [][]RowValue
+	prepared             *PreparedInsertBatch
+	prebuilt             *ingestPrebuiltColumnBatch
+	prebuiltRow          *ingestPrebuiltRowSchemaBatch
+	bootstrapRowTemplate bool
+	templateEnc          *TemplateV1Encoder
+	bytes                int64
 }
 
 type ingestCountingReader struct {
@@ -609,6 +623,33 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		!c.RLSEnabled() &&
 		c.canPrebuildIngestColumnBatch(meta)
 
+	var (
+		rowCompiled           *compiledRowSchema
+		canPrebuildRowSchema  bool
+		rowPrebuildIneligible atomic.Bool
+		rowBootstrapClaimed   atomic.Bool
+		rowTemplateReady      chan struct{}
+		rowBootstrapDoneOnce  sync.Once
+	)
+	signalRowBootstrapDone := func() {}
+	if schema != nil {
+		if compiled, compErr := c.compiledRowSchema(); compErr == nil {
+			rowCompiled = compiled
+			canPrebuildRowSchema = !normOpts.DisablePreparedInsert && c.canPrebuildRowSchemaBatch(meta, compiled)
+			if canPrebuildRowSchema {
+				// Warm cached rowTemplateID from existing persisted/buffered
+				// templates on reopened collections before launching workers.
+				c.warmRowTemplateIDFromStore(compiled)
+				rowTemplateReady = make(chan struct{})
+				signalRowBootstrapDone = func() {
+					rowBootstrapDoneOnce.Do(func() {
+						close(rowTemplateReady)
+					})
+				}
+			}
+		}
+	}
+
 	commitChCap := workerCount * 2
 	if canPrebuildColumn {
 		// Prebuilt column batches carry retained + typed buffers; keep enough
@@ -675,13 +716,17 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 	commitWG.Add(1)
 	go func() {
 		defer commitWG.Done()
+		defer signalRowBootstrapDone()
 		var (
-			pendingRawIDs   [][]byte
-			pendingRawDocs  [][]byte
-			pendingRawBytes int64
-			pendingRowIDs   [][]byte
-			pendingRows     [][]RowValue
-			pendingRowBytes int64
+			pendingRawIDs        [][]byte
+			pendingRawDocs       [][]byte
+			pendingRawBytes      int64
+			pendingRowIDs        [][]byte
+			pendingRows          [][]RowValue
+			pendingRowBytes      int64
+			pendingPrebuilt      []*ingestPrebuiltRowSchemaBatch
+			pendingPrebuiltRows  int
+			pendingPrebuiltBytes int64
 		)
 
 		flushPendingRaw := func() error {
@@ -715,6 +760,34 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			pendingRowIDs = nil
 			pendingRows = nil
 			pendingRowBytes = 0
+			return nil
+		}
+
+		flushPendingPrebuilt := func() error {
+			if len(pendingPrebuilt) == 0 {
+				return nil
+			}
+			if err := workerCtx.Err(); err != nil {
+				return err
+			}
+			merged, err := mergePrebuiltRowSchemaBatches(pendingPrebuilt)
+			pendingPrebuilt = nil
+			pendingPrebuiltRows = 0
+			pendingPrebuiltBytes = 0
+			if err != nil {
+				return err
+			}
+			if merged == nil || len(merged.ids) == 0 {
+				return nil
+			}
+			_, fellBack, err := c.commitPrebuiltRowSchemaBatch(workerCtx, merged)
+			if fellBack {
+				rowPrebuildIneligible.Store(true)
+			}
+			if err != nil {
+				return err
+			}
+			rowsInserted.Add(int64(len(merged.ids)))
 			return nil
 		}
 
@@ -805,7 +878,70 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 					}
 				}
 
+			case ingestBatchPrebuiltRowSchema:
+				if err := flushPendingRows(); err != nil {
+					recordErr(err)
+					continue
+				}
+				pb := batch.prebuiltRow
+				if pb == nil || len(pb.ids) == 0 {
+					continue
+				}
+				if len(pendingPrebuilt) == 0 && (len(pb.ids) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
+					_, fellBack, err := c.commitPrebuiltRowSchemaBatch(workerCtx, pb)
+					if fellBack {
+						rowPrebuildIneligible.Store(true)
+					}
+					if err != nil {
+						recordErr(err)
+						continue
+					}
+					rowsInserted.Add(int64(len(pb.ids)))
+					continue
+				}
+				if len(pendingPrebuilt) > 0 &&
+					(pendingPrebuilt[0].templateID != pb.templateID ||
+						!sameCollectionMeta(pendingPrebuilt[0].meta, pb.meta) ||
+						pendingPrebuiltRows+len(pb.ids) > normOpts.BatchSize ||
+						pendingPrebuiltBytes+batch.bytes > normOpts.TargetBatchBytes) {
+					if err := flushPendingPrebuilt(); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+				pendingPrebuilt = append(pendingPrebuilt, pb)
+				pendingPrebuiltRows += len(pb.ids)
+				pendingPrebuiltBytes += batch.bytes
+				if pendingPrebuiltRows >= normOpts.BatchSize || pendingPrebuiltBytes >= normOpts.TargetBatchBytes {
+					if err := flushPendingPrebuilt(); err != nil {
+						recordErr(err)
+						continue
+					}
+				}
+
 			case ingestBatchRowSchema:
+				if err := flushPendingPrebuilt(); err != nil {
+					if batch.bootstrapRowTemplate {
+						signalRowBootstrapDone()
+					}
+					recordErr(err)
+					continue
+				}
+				if batch.bootstrapRowTemplate {
+					if err := flushPendingRows(); err != nil {
+						signalRowBootstrapDone()
+						recordErr(err)
+						continue
+					}
+					_, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows)
+					signalRowBootstrapDone()
+					if err != nil {
+						recordErr(err)
+						continue
+					}
+					rowsInserted.Add(int64(len(batch.rows)))
+					continue
+				}
 				if len(pendingRows) == 0 && (len(batch.rows) >= normOpts.BatchSize || batch.bytes >= normOpts.TargetBatchBytes) {
 					if _, err := c.InsertRowBatchContext(workerCtx, batch.ids, batch.rows); err != nil {
 						recordErr(err)
@@ -836,6 +972,9 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 			if err := flushPendingRaw(); err != nil {
 				recordErr(err)
 			}
+			if err := flushPendingPrebuilt(); err != nil {
+				recordErr(err)
+			}
 			if err := flushPendingRows(); err != nil {
 				recordErr(err)
 			}
@@ -849,20 +988,27 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 		go func(workerID uint32) {
 			defer workerWG.Done()
 			st := &ingestWorkerState{
-				col:                  c,
-				schema:               schema,
-				rowMapping:           rowMapping,
-				tsvColTypes:          colTypes,
-				docFormat:            docFormat,
-				opts:                 normOpts,
-				canPrebuildColumn:    canPrebuildColumn,
-				prebuildInnerWorkers: prebuildInnerWorkers,
-				canTryPrepared:       canTryPrepared,
-				preparedIneligible:   &preparedIneligible,
-				runPrefix:            runPrefix,
-				workerID:             workerID,
-				commitCh:             commitCh,
-				rowsSkipped:          &rowsSkipped,
+				col:                    c,
+				schema:                 schema,
+				rowMapping:             rowMapping,
+				rowCompiled:            rowCompiled,
+				rowMetaSnapshot:        meta,
+				canPrebuildRowSchema:   canPrebuildRowSchema,
+				rowPrebuildIneligible:  &rowPrebuildIneligible,
+				rowBootstrapClaimed:    &rowBootstrapClaimed,
+				rowTemplateReady:       rowTemplateReady,
+				signalRowBootstrapDone: signalRowBootstrapDone,
+				tsvColTypes:            colTypes,
+				docFormat:              docFormat,
+				opts:                   normOpts,
+				canPrebuildColumn:      canPrebuildColumn,
+				prebuildInnerWorkers:   prebuildInnerWorkers,
+				canTryPrepared:         canTryPrepared,
+				preparedIneligible:     &preparedIneligible,
+				runPrefix:              runPrefix,
+				workerID:               workerID,
+				commitCh:               commitCh,
+				rowsSkipped:            &rowsSkipped,
 			}
 			defer st.cleanup()
 			for task := range taskCh {
@@ -933,26 +1079,35 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 }
 
 type ingestWorkerState struct {
-	col                  *Collection
-	schema               *RowSchema
-	rowMapping           *ingestRowSchemaMapping
-	tsvColTypes          map[string]ColumnStoreValueType
-	docFormat            DocumentFormat
-	opts                 IngestFilesOptions
-	canPrebuildColumn    bool
-	prebuildInnerWorkers int
-	canTryPrepared       bool
-	preparedIneligible   *atomic.Bool
-	runPrefix            [8]byte
-	workerID             uint32
-	seq                  uint64
-	commitCh             chan<- ingestCommitBatch
-	rowsSkipped          *atomic.Int64
+	col                    *Collection
+	schema                 *RowSchema
+	rowMapping             *ingestRowSchemaMapping
+	rowCompiled            *compiledRowSchema
+	rowMetaSnapshot        CollectionMeta
+	canPrebuildRowSchema   bool
+	rowPrebuildIneligible  *atomic.Bool
+	rowBootstrapClaimed    *atomic.Bool
+	rowTemplateReady       <-chan struct{}
+	signalRowBootstrapDone func()
+	tsvColTypes            map[string]ColumnStoreValueType
+	docFormat              DocumentFormat
+	opts                   IngestFilesOptions
+	canPrebuildColumn      bool
+	prebuildInnerWorkers   int
+	canTryPrepared         bool
+	preparedIneligible     *atomic.Bool
+	runPrefix              [8]byte
+	workerID               uint32
+	seq                    uint64
+	commitCh               chan<- ingestCommitBatch
+	rowsSkipped            *atomic.Int64
 
 	// Accumulated batch across file boundaries.
 	ids                  [][]byte
 	docs                 [][]byte
 	rows                 [][]RowValue
+	rowDirectEnc         rowSchemaDirectEncoder
+	rowDirectBytes       int64
 	batchBytes           int64
 	batchTrustedJSON     bool
 	batchHasDeclared     bool
@@ -1108,12 +1263,128 @@ func (w *ingestWorkerState) appendDoc(ctx context.Context, id, doc []byte) error
 	return nil
 }
 
+func (w *ingestWorkerState) canStreamPrebuiltRowSchema() bool {
+	return w.canPrebuildRowSchema &&
+		w.rowCompiled != nil &&
+		w.rowPrebuildIneligible != nil && !w.rowPrebuildIneligible.Load() &&
+		w.col.rowTemplateID.Load() != 0
+}
+
+func (w *ingestWorkerState) pendingRowCount() int {
+	return len(w.rows) + w.rowDirectEnc.len()
+}
+
+func (w *ingestWorkerState) promoteBufferedRowsToDirectTD1D() error {
+	if len(w.rows) == 0 {
+		return nil
+	}
+	tid := w.col.rowTemplateID.Load()
+	if tid == 0 {
+		return nil
+	}
+	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid, w.opts.BatchSize, w.opts.TargetBatchBytes)
+	for i, row := range w.rows {
+		if _, err := w.rowDirectEnc.appendRow(w.ids[i], row); err != nil {
+			return err
+		}
+	}
+	w.rowDirectBytes += w.batchBytes
+	w.batchBytes = 0
+	w.ids = nil
+	w.rows = nil
+	return nil
+}
+
+func (w *ingestWorkerState) flushDirectTD1D(ctx context.Context) error {
+	if w.rowDirectEnc.len() == 0 {
+		return nil
+	}
+	directBytes := w.rowDirectBytes
+	w.rowDirectBytes = 0
+	prebuilt, err := w.rowDirectEnc.finish()
+	if err != nil {
+		return err
+	}
+	if prebuilt == nil || len(prebuilt.ids) == 0 {
+		return nil
+	}
+	ingestRowSchemaTestPrebuiltBatches.Add(1)
+	ingestRowSchemaTestPrebuiltRows.Add(int64(len(prebuilt.ids)))
+	return w.sendBatch(ctx, ingestCommitBatch{
+		kind:        ingestBatchPrebuiltRowSchema,
+		prebuiltRow: prebuilt,
+		bytes:       directBytes,
+	})
+}
+
+func (w *ingestWorkerState) appendRowDirectTD1D(ctx context.Context, id []byte, row []RowValue, approxBytes int64) error {
+	tid := w.col.rowTemplateID.Load()
+	if tid == 0 {
+		return w.appendRow(ctx, id, row, approxBytes)
+	}
+	w.rowDirectEnc.init(w.rowMetaSnapshot, w.rowCompiled, tid, w.opts.BatchSize, w.opts.TargetBatchBytes)
+	if _, err := w.rowDirectEnc.appendRow(id, row); err != nil {
+		return err
+	}
+	w.rowDirectBytes += int64(len(id)) + approxBytes
+	if w.rowDirectEnc.len() >= w.opts.BatchSize || w.rowDirectBytes >= w.opts.TargetBatchBytes {
+		return w.flushDirectTD1D(ctx)
+	}
+	return nil
+}
+
 func (w *ingestWorkerState) appendRow(ctx context.Context, id []byte, row []RowValue, approxBytes int64) error {
+	if w.canStreamPrebuiltRowSchema() {
+		if len(w.rows) > 0 {
+			if err := w.promoteBufferedRowsToDirectTD1D(); err != nil {
+				return err
+			}
+		}
+		return w.appendRowDirectTD1D(ctx, id, row, approxBytes)
+	}
+	if w.rowDirectEnc.len() > 0 {
+		if err := w.flushDirectTD1D(ctx); err != nil {
+			return err
+		}
+	}
 	w.ids = append(w.ids, id)
 	w.rows = append(w.rows, row)
 	w.batchBytes += int64(len(id)) + approxBytes
 	if len(w.rows) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
 		return w.flush(ctx)
+	}
+	if w.canPrebuildRowSchema &&
+		w.rowPrebuildIneligible != nil && !w.rowPrebuildIneligible.Load() &&
+		len(w.rows) == ingestRowSchemaBootstrapRows &&
+		w.col.rowTemplateID.Load() == 0 &&
+		w.rowBootstrapClaimed.CompareAndSwap(false, true) {
+		return w.flushRowSchemaBootstrap(ctx)
+	}
+	return nil
+}
+
+func (w *ingestWorkerState) flushRowSchemaBootstrap(ctx context.Context) error {
+	if len(w.rows) == 0 {
+		if w.signalRowBootstrapDone != nil {
+			w.signalRowBootstrapDone()
+		}
+		return nil
+	}
+	b := ingestCommitBatch{
+		kind:                 ingestBatchRowSchema,
+		ids:                  w.ids,
+		rows:                 w.rows,
+		bootstrapRowTemplate: true,
+		bytes:                w.batchBytes,
+	}
+	w.ids = nil
+	w.rows = nil
+	w.batchBytes = 0
+	if err := w.sendBatch(ctx, b); err != nil {
+		if w.signalRowBootstrapDone != nil {
+			w.signalRowBootstrapDone()
+		}
+		return err
 	}
 	return nil
 }
@@ -1135,19 +1406,77 @@ func (w *ingestWorkerState) sendBatch(ctx context.Context, b ingestCommitBatch) 
 
 func (w *ingestWorkerState) flush(ctx context.Context) error {
 	if w.schema != nil {
+		if w.rowDirectEnc.len() > 0 {
+			if err := w.flushDirectTD1D(ctx); err != nil {
+				return err
+			}
+		}
 		if len(w.rows) == 0 {
 			return nil
 		}
-		b := ingestCommitBatch{
-			kind:  ingestBatchRowSchema,
-			ids:   w.ids,
-			rows:  w.rows,
-			bytes: w.batchBytes,
-		}
+		ids := w.ids
+		rows := w.rows
+		batchBytes := w.batchBytes
 		w.ids = nil
 		w.rows = nil
 		w.batchBytes = 0
-		return w.sendBatch(ctx, b)
+
+		if w.canPrebuildRowSchema &&
+			w.rowCompiled != nil &&
+			w.rowPrebuildIneligible != nil && !w.rowPrebuildIneligible.Load() {
+			tid := w.col.rowTemplateID.Load()
+			if tid == 0 {
+				if w.rowBootstrapClaimed != nil && w.rowBootstrapClaimed.CompareAndSwap(false, true) {
+					b := ingestCommitBatch{
+						kind:                 ingestBatchRowSchema,
+						ids:                  ids,
+						rows:                 rows,
+						bootstrapRowTemplate: true,
+						bytes:                batchBytes,
+					}
+					if err := w.sendBatch(ctx, b); err != nil {
+						if w.signalRowBootstrapDone != nil {
+							w.signalRowBootstrapDone()
+						}
+						return err
+					}
+					return nil
+				}
+				if w.rowTemplateReady != nil {
+					select {
+					case <-w.rowTemplateReady:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					tid = w.col.rowTemplateID.Load()
+				}
+			}
+			if tid != 0 && !w.rowPrebuildIneligible.Load() {
+				prebuilt, err := w.col.preparePrebuiltRowSchemaBatch(w.rowMetaSnapshot, w.rowCompiled, tid, ids, rows)
+				if err != nil {
+					if errors.Is(err, ErrPreparedInsertIneligible) {
+						w.rowPrebuildIneligible.Store(true)
+					} else {
+						return err
+					}
+				} else if prebuilt != nil {
+					ingestRowSchemaTestPrebuiltBatches.Add(1)
+					ingestRowSchemaTestPrebuiltRows.Add(int64(len(prebuilt.ids)))
+					return w.sendBatch(ctx, ingestCommitBatch{
+						kind:        ingestBatchPrebuiltRowSchema,
+						prebuiltRow: prebuilt,
+						bytes:       batchBytes,
+					})
+				}
+			}
+		}
+
+		return w.sendBatch(ctx, ingestCommitBatch{
+			kind:  ingestBatchRowSchema,
+			ids:   ids,
+			rows:  rows,
+			bytes: batchBytes,
+		})
 	}
 
 	if len(w.ids) == 0 {
