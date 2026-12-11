@@ -5672,3 +5672,35 @@ power-loss guarantees for OPFS.
   (`TestClickBenchColumnEngineOmitPKCompact43QueriesAndParity`):
   verifies 43/43 ClickBench query execution and parity for `-engine column` with
   `-omit-pk-index` and `-compact`, including 105-column `Q23 SELECT *`.
+
+### Parallel Insert-Only Compaction Window Builds (#7188)
+
+- `ColumnStoreCompactOptions` defaults for insert-only merge waves
+  (`MergeInsertOnlyParts=true`):
+  - `MaxWindowWorkers` (`<= 0`): auto-derives concurrency from
+    `runtime.GOMAXPROCS(0)`, capped by `len(waveCandidates)` and
+    `max(1, floor(memBudget / maxWindowEstBytes))`.
+  - `WindowMemoryBudgetBytes` (`<= 0`): auto-derives
+    `min(host_ram / 4, GOMEMLIMIT / 3)` floored at `256 MiB` (fallback `4 GiB`
+    when neither `/proc/meminfo` nor `GOMEMLIMIT` is available); explicit
+    positive values bypass the `256 MiB` auto floor.
+  - Per-wave prepared disk budget scales to
+    `min(4 GiB, windowWorkers * 512 MiB)` (preserving `512 MiB` when
+    `windowWorkers == 1`), and per-wave non-range primary row locator memory is
+    bounded to `512 MiB` using pre-dispatch pessimistic reservations reconciled
+    against actual prepared disk and fallback locator bytes.
+- `TreeDB/collections/column_store_compaction_merge_test.go`
+  (`TestDetectHostMemoryBytes`,
+  `TestResolveInsertOnlyMergeWindowBudgetAndWorkers`,
+  `TestColumnPrimaryRowLocatorRangeFromDeclaredRowsAndExpand`,
+  `TestColumnStoreCompactInsertOnlyMerge_ParallelWindowsParity`,
+  `TestColumnStoreCompactInsertOnlyMerge_ParallelCancelErrorAndBudget`,
+  `BenchmarkColumnStoreCompactInsertOnlyMerge_SerialVsParallel`):
+  verifies `/proc/meminfo` parsing, memory-budget/worker-cap resolution,
+  direct CRLR detection and single-arena expansion parity, bit-exact logical
+  asset/generation/CRLR/TCAM/query/reopen parity between `MaxWindowWorkers=1`
+  and `MaxWindowWorkers=4` across `RangeLocators`, `OverlappingNonRangeLocators`,
+  and `OmitPrimaryKeyIndex`, zero leaked stable pins on mid-wave context
+  cancellation or injected worker prepare errors, deterministic multi-wave
+  splitting under tight locator-fallback and prepared-disk budgets, and
+  multi-core speedup on multi-window ZSTD compaction.

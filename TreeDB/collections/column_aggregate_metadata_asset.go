@@ -1104,6 +1104,7 @@ func buildColumnAggregateMetadataAsset(cfg ColumnStoreConfig, rows []columnDecla
 
 type columnAggregateMetadataAssetBuildOptions struct {
 	TypedGranuleRowOrder []int
+	MaxWorkers           int
 }
 
 func buildColumnAggregateMetadataAssets(cfg ColumnStoreConfig, rows []columnDeclaredRow, aggregates []ColumnAggregateMetadata, collection, namespace string, generation, partID, appliedLSN uint64) ([]columnAggregateMetadataAsset, error) {
@@ -1157,9 +1158,9 @@ func buildColumnAggregateMetadataAssetsWithOptions(cfg ColumnStoreConfig, rows [
 	var entriesBySpec [][]columnAggregateMetadataEntry
 	var err error
 	if typedGranuleRowOrder != nil {
-		entriesBySpec, err = buildColumnAggregateMetadataEntriesForSpecsByRowOrder(specs, rows, typedGranuleRowOrder, rowsPerMetadataEntrySet)
+		entriesBySpec, err = buildColumnAggregateMetadataEntriesForSpecsByRowOrderWithMaxWorkers(specs, rows, typedGranuleRowOrder, rowsPerMetadataEntrySet, opts.MaxWorkers)
 	} else {
-		entriesBySpec, err = buildColumnAggregateMetadataEntriesForSpecs(specs, metadataRows, rowsPerMetadataEntrySet)
+		entriesBySpec, err = buildColumnAggregateMetadataEntriesForSpecsWithMaxWorkers(specs, metadataRows, rowsPerMetadataEntrySet, opts.MaxWorkers)
 	}
 	if err != nil {
 		return nil, err
@@ -1346,6 +1347,10 @@ func (spec columnAggregateMetadataBuildSpec) accumulatorKey() columnAggregateMet
 }
 
 func buildColumnAggregateMetadataEntriesForSpecs(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow, rowsPerMetadataEntrySet int) ([][]columnAggregateMetadataEntry, error) {
+	return buildColumnAggregateMetadataEntriesForSpecsWithMaxWorkers(specs, rows, rowsPerMetadataEntrySet, 0)
+}
+
+func buildColumnAggregateMetadataEntriesForSpecsWithMaxWorkers(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow, rowsPerMetadataEntrySet, maxWorkers int) ([][]columnAggregateMetadataEntry, error) {
 	if rowsPerMetadataEntrySet <= 0 {
 		return nil, errors.New("collections: aggregate metadata rows per entry set must be positive")
 	}
@@ -1357,6 +1362,9 @@ func buildColumnAggregateMetadataEntriesForSpecs(specs []columnAggregateMetadata
 		return buildColumnAggregateMetadataEntrySetForSpecs(specs, rows)
 	}
 	workers := columnAggregateMetadataEntrySetWorkerCount(entrySets)
+	if maxWorkers > 0 && workers > maxWorkers {
+		workers = maxWorkers
+	}
 	if workers > 1 {
 		return buildColumnAggregateMetadataEntriesForSpecsParallel(specs, rows, rowsPerMetadataEntrySet, entrySets, workers)
 	}
@@ -1373,6 +1381,10 @@ func buildColumnAggregateMetadataEntriesForSpecs(specs []columnAggregateMetadata
 }
 
 func buildColumnAggregateMetadataEntriesForSpecsByRowOrder(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow, order []int, rowsPerMetadataEntrySet int) ([][]columnAggregateMetadataEntry, error) {
+	return buildColumnAggregateMetadataEntriesForSpecsByRowOrderWithMaxWorkers(specs, rows, order, rowsPerMetadataEntrySet, 0)
+}
+
+func buildColumnAggregateMetadataEntriesForSpecsByRowOrderWithMaxWorkers(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow, order []int, rowsPerMetadataEntrySet, maxWorkers int) ([][]columnAggregateMetadataEntry, error) {
 	if rowsPerMetadataEntrySet <= 0 {
 		return nil, errors.New("collections: aggregate metadata rows per entry set must be positive")
 	}
@@ -1384,6 +1396,9 @@ func buildColumnAggregateMetadataEntriesForSpecsByRowOrder(specs []columnAggrega
 		return buildColumnAggregateMetadataEntrySetForSpecsByRowOrder(specs, rows, order)
 	}
 	workers := columnAggregateMetadataEntrySetWorkerCount(entrySets)
+	if maxWorkers > 0 && workers > maxWorkers {
+		workers = maxWorkers
+	}
 	if workers > 1 {
 		return buildColumnAggregateMetadataEntriesForSpecsByRowOrderParallel(specs, rows, order, rowsPerMetadataEntrySet, entrySets, workers)
 	}
