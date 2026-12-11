@@ -94,7 +94,8 @@ func parseColumnPartImage(data []byte, totalBytes int) (ColumnPartImage, error) 
 	if version != columnPartImageVersion {
 		return ColumnPartImage{}, fmt.Errorf("typedcolumn: unsupported part image version %d", version)
 	}
-	if _, err := dec.u16(); err != nil {
+	headerFlags, err := dec.u16()
+	if err != nil {
 		return ColumnPartImage{}, err
 	}
 	partID, err := dec.u64()
@@ -241,12 +242,13 @@ func parseColumnPartImage(data []byte, totalBytes int) (ColumnPartImage, error) 
 		return ColumnPartImage{}, err
 	}
 	return ColumnPartImage{
-		Version:       version,
-		PartID:        partID,
-		Rows:          imageRows,
-		ManifestBytes: int(manifestBytes),
-		Sections:      sections,
-		Bytes:         data,
+		Version:          version,
+		AutoCodecProfile: decodeColumnPartImageAutoCodecProfileFlag(headerFlags),
+		PartID:           partID,
+		Rows:             imageRows,
+		ManifestBytes:    int(manifestBytes),
+		Sections:         sections,
+		Bytes:            data,
 	}, nil
 }
 

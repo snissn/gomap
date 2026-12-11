@@ -17,6 +17,50 @@ const columnPartImageMagic uint32 = 0x4d494354 // "TCIM", little-endian on disk.
 const columnPartImageSectionAlignment = 8
 
 const (
+	columnPartImageFlagAutoCodecProfileMask     uint16 = 0x0003
+	columnPartImageFlagAutoCodecProfileNone     uint16 = 0
+	columnPartImageFlagAutoCodecProfileSpeed    uint16 = 1
+	columnPartImageFlagAutoCodecProfileBalanced uint16 = 2
+	columnPartImageFlagAutoCodecProfileDensity  uint16 = 3
+)
+
+func encodeColumnPartImageAutoCodecProfileFlag(profile AutoCodecProfile) (uint16, string, error) {
+	switch profile {
+	case AutoCodecSpeed:
+		return columnPartImageFlagAutoCodecProfileSpeed, AutoCodecSpeed.String(), nil
+	case AutoCodecBalanced:
+		return columnPartImageFlagAutoCodecProfileBalanced, AutoCodecBalanced.String(), nil
+	case AutoCodecDensity:
+		return columnPartImageFlagAutoCodecProfileDensity, AutoCodecDensity.String(), nil
+	default:
+		return 0, "", fmt.Errorf("typedcolumn: unsupported autocodec profile %d", profile)
+	}
+}
+
+func decodeColumnPartImageAutoCodecProfileFlag(flags uint16) string {
+	switch flags & columnPartImageFlagAutoCodecProfileMask {
+	case columnPartImageFlagAutoCodecProfileSpeed:
+		return AutoCodecSpeed.String()
+	case columnPartImageFlagAutoCodecProfileBalanced:
+		return AutoCodecBalanced.String()
+	case columnPartImageFlagAutoCodecProfileDensity:
+		return AutoCodecDensity.String()
+	default:
+		return ""
+	}
+}
+
+func columnPartImageAutoCodecHeaderFlags(part *ColumnPart, opts ColumnPartImageOptions) (uint16, string, error) {
+	if part != nil && part.Options.Compression.AutoCodec {
+		return encodeColumnPartImageAutoCodecProfileFlag(part.Options.Compression.AutoCodecOptions.Profile)
+	}
+	if opts.SectionAutoCodec {
+		return encodeColumnPartImageAutoCodecProfileFlag(opts.SectionAutoCodecOptions.Profile)
+	}
+	return columnPartImageFlagAutoCodecProfileNone, "", nil
+}
+
+const (
 	rowLocatorContiguousMagic        uint32 = 0x54434c52 // "RLCT", little-endian on disk.
 	rowLocatorContiguousVersion      uint16 = 1
 	rowLocatorContiguousPayloadBytes        = 32
@@ -112,12 +156,13 @@ type ColumnPartImageOptions struct {
 }
 
 type ColumnPartImage struct {
-	Version       uint16                   `json:"version"`
-	PartID        uint64                   `json:"part_id"`
-	Rows          int                      `json:"rows"`
-	ManifestBytes int                      `json:"manifest_bytes"`
-	Sections      []ColumnPartImageSection `json:"sections"`
-	Bytes         []byte                   `json:"-"`
+	Version          uint16                   `json:"version"`
+	AutoCodecProfile string                   `json:"auto_codec_profile,omitempty"`
+	PartID           uint64                   `json:"part_id"`
+	Rows             int                      `json:"rows"`
+	ManifestBytes    int                      `json:"manifest_bytes"`
+	Sections         []ColumnPartImageSection `json:"sections"`
+	Bytes            []byte                   `json:"-"`
 }
 
 type ColumnPartImageSection struct {
@@ -712,6 +757,10 @@ func (b *columnPartImageBuilder) build() (ColumnPartImage, error) {
 }
 
 func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
+	_, autoProfile, err := columnPartImageAutoCodecHeaderFlags(b.part, b.opts)
+	if err != nil {
+		return ColumnPartImage{}, err
+	}
 	sections, manifest, err := b.layoutManifestAndSections()
 	if err != nil {
 		return ColumnPartImage{}, err
@@ -738,12 +787,13 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 		out = section.appendPayloadTo(out)
 	}
 	image := ColumnPartImage{
-		Version:       columnPartImageVersion,
-		PartID:        b.part.Descriptor.PartID,
-		Rows:          b.part.Descriptor.RowCount,
-		ManifestBytes: len(manifest),
-		Sections:      sections,
-		Bytes:         out,
+		Version:          columnPartImageVersion,
+		AutoCodecProfile: autoProfile,
+		PartID:           b.part.Descriptor.PartID,
+		Rows:             b.part.Descriptor.RowCount,
+		ManifestBytes:    len(manifest),
+		Sections:         sections,
+		Bytes:            out,
 	}
 	if _, err := CertifyColumnPartLayoutContractFromImage(image); err != nil {
 		return ColumnPartImage{}, fmt.Errorf("typedcolumn: writer-certified layout contract validation: %w", err)
@@ -752,13 +802,17 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 }
 
 func (b *columnPartImageBuilder) layoutManifestAndSections() ([]ColumnPartImageSection, []byte, error) {
+	headerFlags, _, err := columnPartImageAutoCodecHeaderFlags(b.part, b.opts)
+	if err != nil {
+		return nil, nil, err
+	}
 	sections := make([]ColumnPartImageSection, len(b.sections))
 	for i := range b.sections {
 		sections[i] = b.sections[i].section
 	}
 	manifestBytes := 0
 	for attempt := 0; attempt < 8; attempt++ {
-		manifest, err := encodeColumnPartImageManifestWithCapacity(b.part, sections, manifestBytes, b.encoderCapacity)
+		manifest, err := encodeColumnPartImageManifestWithFlagsAndCapacity(b.part, sections, manifestBytes, headerFlags, b.encoderCapacity)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -773,7 +827,7 @@ func (b *columnPartImageBuilder) layoutManifestAndSections() ([]ColumnPartImageS
 		if err := b.refreshLayoutContractSection(sections, len(manifest)); err != nil {
 			return nil, nil, err
 		}
-		finalManifest, err := encodeColumnPartImageManifestWithCapacity(b.part, sections, len(manifest), b.encoderCapacity)
+		finalManifest, err := encodeColumnPartImageManifestWithFlagsAndCapacity(b.part, sections, len(manifest), headerFlags, b.encoderCapacity)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1921,10 +1975,18 @@ func encodeColumnPartImageManifest(part *ColumnPart, sections []ColumnPartImageS
 }
 
 func encodeColumnPartImageManifestWithCapacity(part *ColumnPart, sections []ColumnPartImageSection, manifestBytes int, capacity int) ([]byte, error) {
+	headerFlags, _, err := columnPartImageAutoCodecHeaderFlags(part, ColumnPartImageOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return encodeColumnPartImageManifestWithFlagsAndCapacity(part, sections, manifestBytes, headerFlags, capacity)
+}
+
+func encodeColumnPartImageManifestWithFlagsAndCapacity(part *ColumnPart, sections []ColumnPartImageSection, manifestBytes int, headerFlags uint16, capacity int) ([]byte, error) {
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
 	enc.u32(columnPartImageMagic)
 	enc.u16(columnPartImageVersion)
-	enc.u16(0)
+	enc.u16(headerFlags)
 	enc.u64(part.Descriptor.PartID)
 	enc.i64(int64(part.Descriptor.RowCount))
 	enc.u32(uint32(manifestBytes))

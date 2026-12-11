@@ -179,12 +179,20 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
 	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
-	forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
 	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}
 	prepCfg := state.cfg.copy()
 	allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+	var wantAutoProfile string
+	if isAutoTarget {
+		profile, err := resolveCompactionAutoCodecProfile(prepCfg)
+		if err != nil {
+			return nil, false, err
+		}
+		wantAutoProfile = profile
+	}
 	fields := columnStoreTypedColumnPartFields(prepCfg)
 	if len(fields) == 0 {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
@@ -237,6 +245,12 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
 		if err != nil {
 			return false, err
+		}
+		if isAutoTarget && image.AutoCodecProfile != wantAutoProfile {
+			// Upgrade L0 AutoCodecSpeed parts (and untagged legacy parts) to the
+			// target L1 AutoCodec profile once; converged parts share wantAutoProfile
+			// and skip recompaction cleanly.
+			return true, nil
 		}
 		for _, section := range image.Sections {
 			if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
@@ -295,7 +309,15 @@ func readTypedColumnPartImageManifestForCompaction(readCache *columnPhysicalAsse
 	return typedcolumn.ParseColumnPartImageManifest(manifest, logicalLen)
 }
 
-func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64) (bool, error) {
+func resolveCompactionAutoCodecProfile(cfg ColumnStoreConfig) (string, error) {
+	profile, err := typedcolumn.ParseAutoCodecProfile(cfg.AutoCodecProfile)
+	if err != nil {
+		return "", fmt.Errorf("collections: invalid auto_codec_profile %q: %w", cfg.AutoCodecProfile, err)
+	}
+	return profile.String(), nil
+}
+
+func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64, wantAutoProfile string) (bool, error) {
 	var ref ColumnAssetRef
 	found := false
 	for _, rec := range state.records {
@@ -326,6 +348,9 @@ func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompact
 	image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
 	if err != nil {
 		return false, err
+	}
+	if wantAutoProfile != "" && image.AutoCodecProfile != wantAutoProfile {
+		return true, nil
 	}
 	for _, section := range image.Sections {
 		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {

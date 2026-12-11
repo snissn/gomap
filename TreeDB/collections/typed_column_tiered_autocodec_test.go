@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -530,6 +531,152 @@ func TestColumnStoreCompactAutoLegacyRecompressAndIdempotency(t *testing.T) {
 
 			// Spot-check data integrity.
 			for _, idx := range []int{0, 1024, len(ids) - 1} {
+				got, err := col.Get(ids[idx])
+				if err != nil {
+					t.Fatalf("Get(idx=%d): %v", idx, err)
+				}
+				assertJSONEqualSemanticStream(t, ids[idx], got, docs[idx])
+			}
+		})
+	}
+}
+
+func ac2InspectPartAutoCodecProfiles(t *testing.T, col *Collection) map[uint64]string {
+	t.Helper()
+	state, closeState, err := col.loadColumnStoreCompactionState(context.Background())
+	if closeState != nil {
+		defer closeState()
+	}
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(col.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
+	}
+	defer func() { _ = readCache.close() }()
+
+	out := make(map[uint64]string)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			t.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if part.PartRole == ColumnManifestPartRoleTombstone {
+			continue
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
+			img, err := readTypedColumnPartImageManifestForCompaction(&readCache, part.AssetRef)
+			if err != nil {
+				t.Fatalf("readTypedColumnPartImageManifestForCompaction(gen=%d): %v", part.AssetRef.Generation, err)
+			}
+			out[part.AssetRef.Generation] = img.AutoCodecProfile
+		}
+	}
+	return out
+}
+
+func TestTypedColumnTieredAutoCodecSinglePartProfileTransitionsAndIdempotency(t *testing.T) {
+	const batchRows = 2048
+	cases := []struct {
+		name                 string
+		targetMergedPartRows int
+		globalSortMerge      bool
+	}{
+		{
+			name:                 "lone_sub_target_window_merge",
+			targetMergedPartRows: batchRows * 4,
+			globalSortMerge:      false,
+		},
+		{
+			name:                 "exact_full_size_window_merge",
+			targetMergedPartRows: batchRows,
+			globalSortMerge:      false,
+		},
+		{
+			name:                 "single_part_global_sort_merge",
+			targetMergedPartRows: batchRows * 4,
+			globalSortMerge:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, mgr := ac2OpenDB(t, dir, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = d.Close()
+			}()
+
+			col := ac2CreateCollection(t, mgr, "ac2_single_"+tc.name, ac2TieredAutoCodecConfig(TieredAutoCodec, ""))
+			ids, docs, _ := ac2MakeMixedDocs(0, batchRows, 723840)
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			l0Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+			if err != nil {
+				t.Fatalf("InspectTypedColumnPartMetadata(L0): %v", err)
+			}
+			if len(l0Parts) != 1 {
+				t.Fatalf("L0 parts=%d want 1", len(l0Parts))
+			}
+			l0Profiles := ac2InspectPartAutoCodecProfiles(t, col)
+			if got := l0Profiles[l0Parts[0].Generation]; got != typedcolumn.AutoCodecSpeed.String() {
+				t.Fatalf("L0 AutoCodecProfile=%q want %q", got, typedcolumn.AutoCodecSpeed.String())
+			}
+			if got := l0Parts[0].ColumnCodecs["zstd_tag"]; got != typedcolumn.CompressionMinLZ {
+				t.Fatalf("L0 zstd_tag=%s want minlz under AutoCodecSpeed", got)
+			}
+
+			compactOpts := ColumnStoreCompactOptions{
+				MergeInsertOnlyParts: true,
+				GlobalSortMerge:      tc.globalSortMerge,
+				TargetMergedPartRows: tc.targetMergedPartRows,
+			}
+			first, err := col.ColumnStoreCompact(context.Background(), compactOpts)
+			if err != nil {
+				t.Fatalf("1st ColumnStoreCompact: %v", err)
+			}
+			if !first.Compacted || first.RowsCompacted != batchRows {
+				t.Fatalf("1st ColumnStoreCompact unexpected stats: %+v", first)
+			}
+
+			l1Parts, err := col.InspectTypedColumnPartMetadata(context.Background())
+			if err != nil {
+				t.Fatalf("InspectTypedColumnPartMetadata(L1): %v", err)
+			}
+			if len(l1Parts) != 1 {
+				t.Fatalf("L1 parts=%d want 1", len(l1Parts))
+			}
+			l1Profiles := ac2InspectPartAutoCodecProfiles(t, col)
+			if got := l1Profiles[l1Parts[0].Generation]; got != typedcolumn.AutoCodecBalanced.String() {
+				t.Fatalf("L1 AutoCodecProfile=%q want %q", got, typedcolumn.AutoCodecBalanced.String())
+			}
+			if got := l1Parts[0].ColumnCodecs["minlz_val"]; got != typedcolumn.CompressionMinLZ {
+				t.Fatalf("L1 minlz_val=%s want minlz", got)
+			}
+			if got := l1Parts[0].ColumnCodecs["zstd_tag"]; got != typedcolumn.CompressionZSTD {
+				t.Fatalf("L1 zstd_tag=%s want zstd under AutoCodecBalanced", got)
+			}
+			if got := l1Parts[0].ColumnCodecs["entropy"]; got != typedcolumn.CompressionNone {
+				t.Fatalf("L1 entropy=%s want none", got)
+			}
+
+			// 2nd compact MUST be a no-op once converged to AutoCodecBalanced.
+			second, err := col.ColumnStoreCompact(context.Background(), compactOpts)
+			if err != nil {
+				t.Fatalf("2nd ColumnStoreCompact: %v", err)
+			}
+			if second.Compacted {
+				t.Fatalf("2nd ColumnStoreCompact unexpectedly compacted again: %+v", second)
+			}
+
+			for _, idx := range []int{0, 1, batchRows / 2, batchRows - 1} {
 				got, err := col.Get(ids[idx])
 				if err != nil {
 					t.Fatalf("Get(idx=%d): %v", idx, err)

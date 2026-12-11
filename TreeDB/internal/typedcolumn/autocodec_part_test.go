@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand"
 	"sync"
 	"testing"
@@ -569,5 +570,154 @@ func TestAutoCodecPartBuilderReuseAndRace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent autocodec build/decode: %v", err)
 		}
+	}
+}
+
+func TestAutoCodecPartImageHeaderProfileRoundTrip(t *testing.T) {
+	const totalRows = 1024
+	ids := make([]int64, totalRows)
+	for i := 0; i < totalRows; i++ {
+		ids[i] = int64(i + 1)
+	}
+	vals := ac2MakeMinLZFriendlyInt64(totalRows)
+	batch := Batch{
+		Rows: totalRows,
+		Columns: map[string][]int64{
+			"id": ids,
+			"v":  vals,
+		},
+	}
+
+	cases := []struct {
+		name            string
+		partAuto        bool
+		partProfile     AutoCodecProfile
+		sectionAuto     bool
+		sectionProfile  AutoCodecProfile
+		wantProfile     string
+		wantHeaderFlags uint16
+	}{
+		{
+			name:            "autocodec_off",
+			partAuto:        false,
+			sectionAuto:     false,
+			wantProfile:     "",
+			wantHeaderFlags: 0,
+		},
+		{
+			name:            "speed",
+			partAuto:        true,
+			partProfile:     AutoCodecSpeed,
+			sectionAuto:     true,
+			sectionProfile:  AutoCodecSpeed,
+			wantProfile:     AutoCodecSpeed.String(),
+			wantHeaderFlags: columnPartImageFlagAutoCodecProfileSpeed,
+		},
+		{
+			name:            "balanced",
+			partAuto:        true,
+			partProfile:     AutoCodecBalanced,
+			sectionAuto:     true,
+			sectionProfile:  AutoCodecBalanced,
+			wantProfile:     AutoCodecBalanced.String(),
+			wantHeaderFlags: columnPartImageFlagAutoCodecProfileBalanced,
+		},
+		{
+			name:            "density",
+			partAuto:        true,
+			partProfile:     AutoCodecDensity,
+			sectionAuto:     true,
+			sectionProfile:  AutoCodecDensity,
+			wantProfile:     AutoCodecDensity.String(),
+			wantHeaderFlags: columnPartImageFlagAutoCodecProfileDensity,
+		},
+		{
+			name:            "section_only_density",
+			partAuto:        false,
+			sectionAuto:     true,
+			sectionProfile:  AutoCodecDensity,
+			wantProfile:     AutoCodecDensity.String(),
+			wantHeaderFlags: columnPartImageFlagAutoCodecProfileDensity,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := Options{
+				Columns: []ColumnDefinition{
+					{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaVarint},
+					{Name: "v", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+				},
+				LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+				SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+				PartPolicy:        ColumnPartPolicy{RowsPerGranule: totalRows},
+				Compression: ColumnCompressionPolicy{
+					AutoCodec:        tc.partAuto,
+					AutoCodecOptions: AutoCodecOptions{Profile: tc.partProfile},
+				},
+			}
+			imgOpts := ColumnPartImageOptions{
+				SectionAutoCodec:        tc.sectionAuto,
+				SectionAutoCodecOptions: AutoCodecOptions{Profile: tc.sectionProfile},
+			}
+
+			partDirect, err := BuildColumnPart(111, opts, batch)
+			if err != nil {
+				t.Fatalf("BuildColumnPart(direct): %v", err)
+			}
+			imgDirect, err := BuildColumnPartImage(partDirect, imgOpts)
+			if err != nil {
+				t.Fatalf("BuildColumnPartImage: %v", err)
+			}
+			if imgDirect.AutoCodecProfile != tc.wantProfile {
+				t.Fatalf("direct AutoCodecProfile=%q want %q", imgDirect.AutoCodecProfile, tc.wantProfile)
+			}
+			gotFlags := binary.LittleEndian.Uint16(imgDirect.Bytes[6:8])
+			if gotFlags != tc.wantHeaderFlags {
+				t.Fatalf("header flags=0x%04x want 0x%04x", gotFlags, tc.wantHeaderFlags)
+			}
+
+			// Full parse round-trip.
+			parsedFull, err := ParseColumnPartImage(imgDirect.Bytes)
+			if err != nil {
+				t.Fatalf("ParseColumnPartImage: %v", err)
+			}
+			if parsedFull.AutoCodecProfile != tc.wantProfile {
+				t.Fatalf("parsed full AutoCodecProfile=%q want %q", parsedFull.AutoCodecProfile, tc.wantProfile)
+			}
+
+			// Manifest-only parse round-trip.
+			manifestLen, err := ColumnPartImageManifestLength(imgDirect.Bytes[:ColumnPartImageManifestHeaderBytes])
+			if err != nil {
+				t.Fatalf("ColumnPartImageManifestLength: %v", err)
+			}
+			parsedManifest, err := ParseColumnPartImageManifest(imgDirect.Bytes[:manifestLen], len(imgDirect.Bytes))
+			if err != nil {
+				t.Fatalf("ParseColumnPartImageManifest: %v", err)
+			}
+			if parsedManifest.AutoCodecProfile != tc.wantProfile {
+				t.Fatalf("parsed manifest AutoCodecProfile=%q want %q", parsedManifest.AutoCodecProfile, tc.wantProfile)
+			}
+
+			// PrepareColumnPartImage + Finalize parity (different PartID).
+			partPrep, err := BuildColumnPart(1, opts, batch)
+			if err != nil {
+				t.Fatalf("BuildColumnPart(prep): %v", err)
+			}
+			prepared, err := PrepareColumnPartImage(partPrep, imgOpts)
+			if err != nil {
+				t.Fatalf("PrepareColumnPartImage: %v", err)
+			}
+			imgFinal, err := prepared.Finalize(111)
+			if err != nil {
+				t.Fatalf("Finalize: %v", err)
+			}
+			if imgFinal.AutoCodecProfile != tc.wantProfile {
+				t.Fatalf("finalized AutoCodecProfile=%q want %q", imgFinal.AutoCodecProfile, tc.wantProfile)
+			}
+			if !bytes.Equal(imgFinal.Bytes, imgDirect.Bytes) {
+				t.Fatalf("Finalize bytes differ from BuildColumnPartImage bytes for %s", tc.name)
+			}
+		})
 	}
 }

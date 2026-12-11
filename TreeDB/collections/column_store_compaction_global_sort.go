@@ -2025,9 +2025,16 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if len(gens) == 0 || totalRows == 0 {
 		return stats, true, nil
 	}
-	forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
-	if len(gens) == 1 && forceRecompress && opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto {
-		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0])
+	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
+	if len(gens) == 1 && forceRecompress && isAutoTarget {
+		prepCfg := state.cfg.copy()
+		applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+		wantAutoProfile, err := resolveCompactionAutoCodecProfile(prepCfg)
+		if err != nil {
+			return stats, true, err
+		}
+		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile)
 		if err != nil {
 			return stats, true, err
 		}
