@@ -80,7 +80,37 @@ const (
 	largePayloadBlockTargetMinPayloadBytes = 16 << 10
 	largePayloadBlockTargetMultiplier      = 8
 	largePayloadBlockBootstrapRatio        = 0.92
+	// MinLZ-vs-ZSTD Pareto extra-savings thresholds aligned with
+	// typedcolumn.AutoCodecProfile: prefer MinLZ unless ZSTD saves at least the
+	// policy-configured fraction of compressed bytes relative to MinLZ.
+	vlogAutoBalancedZSTDMinSavingsOverMinLZ   = 0.10
+	vlogAutoThroughputZSTDMinSavingsOverMinLZ = 0.25
+	vlogAutoSizeZSTDMinSavingsOverMinLZ       = 0.03
 )
+
+func vlogAutoZSTDMinSavingsOverMinLZ(policy vlogAutoPolicy) float64 {
+	switch normalizeVlogAutoPolicy(uint8(policy)) {
+	case vlogAutoThroughput:
+		return vlogAutoThroughputZSTDMinSavingsOverMinLZ
+	case vlogAutoSize:
+		return vlogAutoSizeZSTDMinSavingsOverMinLZ
+	default:
+		return vlogAutoBalancedZSTDMinSavingsOverMinLZ
+	}
+}
+
+// shouldPreferMinLZOverZSTD reports whether MinLZ should be preferred over ZSTD
+// under policy given observed compressed/raw ratios. ZSTD must beat MinLZ by at
+// least the policy's extra-savings threshold to justify ZSTD's higher CPU cost.
+func shouldPreferMinLZOverZSTD(policy vlogAutoPolicy, minlzRatio, zstdRatio float64) bool {
+	minlzRatio = normalizeMetricRatio(minlzRatio)
+	zstdRatio = normalizeMetricRatio(zstdRatio)
+	if minlzRatio <= 0 {
+		return false
+	}
+	threshold := vlogAutoZSTDMinSavingsOverMinLZ(policy)
+	return zstdRatio > minlzRatio*(1.0-threshold)+1e-9
+}
 
 var (
 	vlogAutoCandidatesNoDict        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateBlockMinLZ}
@@ -383,6 +413,14 @@ func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandi
 		// large-payload streams on it to avoid ratio regressions from exploratory
 		// snappy frames.
 		if best != c && (bestRatio <= 0.02 || (unitPayloadBytes >= 512 && bestRatio <= 0.05)) {
+			if best == vlogAutoCandidateBlockZSTD {
+				minlz := s.metric(vlogAutoCandidateBlockMinLZ)
+				if minlz.samples >= largePayloadBlockCodecMinSamples &&
+					(minlz.ratio <= 0.02 || (unitPayloadBytes >= 512 && minlz.ratio <= 0.05)) &&
+					shouldPreferMinLZOverZSTD(s.policy, minlz.ratio, bestRatio) {
+					return vlogAutoCandidateBlockMinLZ
+				}
+			}
 			return best
 		}
 	}
@@ -965,6 +1003,28 @@ func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlog
 	return vlogAutoCandidatesNoDict[:]
 }
 
+func (s *vlogCompressionSelector) resolveMinLZVsZSTDPreference(best vlogAutoCandidate, forced bool) vlogAutoCandidate {
+	if s == nil || best != vlogAutoCandidateBlockZSTD {
+		return best
+	}
+	zstd := s.metric(vlogAutoCandidateBlockZSTD)
+	minlz := s.metric(vlogAutoCandidateBlockMinLZ)
+	if zstd.samples < largePayloadBlockCodecMinSamples || minlz.samples < largePayloadBlockCodecMinSamples {
+		return best
+	}
+	if forced {
+		if minlz.ratio > 0.90 || !s.candidatePassesThroughputGate(vlogAutoCandidateBlockMinLZ) {
+			return best
+		}
+	} else if !s.candidateLikelyBeneficial(vlogAutoCandidateBlockMinLZ) {
+		return best
+	}
+	if shouldPreferMinLZOverZSTD(s.policy, minlz.ratio, zstd.ratio) {
+		return vlogAutoCandidateBlockMinLZ
+	}
+	return best
+}
+
 func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAutoCandidate {
 	cands := s.availableCandidates(dictAvailable)
 	best := vlogAutoCandidateOff
@@ -1005,10 +1065,10 @@ func (s *vlogCompressionSelector) preferredCandidate(dictAvailable bool) vlogAut
 			}
 		}
 		if forced != vlogAutoCandidateOff {
-			return forced
+			return s.resolveMinLZVsZSTDPreference(forced, true)
 		}
 	}
-	return best
+	return s.resolveMinLZVsZSTDPreference(best, false)
 }
 
 func (s *vlogCompressionSelector) preferredProbeCandidate(dictAvailable bool) vlogAutoCandidate {
@@ -1617,16 +1677,29 @@ func laneVlogBlockObservedRatioWithSamples(l *lane, codec valuelog.BlockCodec) (
 	return normalizeMetricRatio(math.Float64frombits(bits)), samples
 }
 
-func chooseLargePayloadNoDictBlockCodecObserved(l *lane, configured valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
+func laneVlogAutoPolicy(l *lane) vlogAutoPolicy {
+	if l != nil && l.vlogCompressionSelector != nil {
+		return normalizeVlogAutoPolicy(uint8(l.vlogCompressionSelector.policy))
+	}
+	return vlogAutoBalanced
+}
+
+func chooseLargePayloadNoDictBlockCodecObservedForPolicy(l *lane, configured valuelog.BlockCodec, policy vlogAutoPolicy) (valuelog.BlockCodec, bool) {
 	configured = normalizeSelectorBlockCodec(configured)
 	bestCodec := configured
 	bestRatio := 1.0
 	bestSamples := uint64(0)
 	found := false
+	bestNonZSTDRatio := 1.0
+	foundNonZSTD := false
 	for _, codec := range vlogSelectorBlockCodecs {
 		ratio, samples := laneVlogBlockObservedRatioWithSamples(l, codec)
 		if samples < largePayloadBlockCodecMinSamples {
 			continue
+		}
+		if codec != valuelog.BlockCodecZSTD && (!foundNonZSTD || ratio < bestNonZSTDRatio) {
+			bestNonZSTDRatio = ratio
+			foundNonZSTD = true
 		}
 		if !found ||
 			ratio+largePayloadBlockCodecTieMargin < bestRatio ||
@@ -1638,14 +1711,30 @@ func chooseLargePayloadNoDictBlockCodecObserved(l *lane, configured valuelog.Blo
 		}
 	}
 	if found {
+		if bestCodec == valuelog.BlockCodecZSTD {
+			minlzRatio, minlzSamples := laneVlogBlockObservedRatioWithSamples(l, valuelog.BlockCodecMinLZ)
+			if minlzSamples >= largePayloadBlockCodecMinSamples &&
+				(!foundNonZSTD || minlzRatio <= bestNonZSTDRatio+largePayloadBlockCodecTieMargin) &&
+				shouldPreferMinLZOverZSTD(policy, minlzRatio, bestRatio) {
+				return valuelog.BlockCodecMinLZ, true
+			}
+		}
 		return bestCodec, true
 	}
 	return configured, false
 }
 
-func chooseLargePayloadNoDictBlockCodec(l *lane, configured valuelog.BlockCodec) valuelog.BlockCodec {
-	codec, _ := chooseLargePayloadNoDictBlockCodecObserved(l, configured)
+func chooseLargePayloadNoDictBlockCodecObserved(l *lane, configured valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
+	return chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, configured, laneVlogAutoPolicy(l))
+}
+
+func chooseLargePayloadNoDictBlockCodecForPolicy(l *lane, configured valuelog.BlockCodec, policy vlogAutoPolicy) valuelog.BlockCodec {
+	codec, _ := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, configured, policy)
 	return codec
+}
+
+func chooseLargePayloadNoDictBlockCodec(l *lane, configured valuelog.BlockCodec) valuelog.BlockCodec {
+	return chooseLargePayloadNoDictBlockCodecForPolicy(l, configured, laneVlogAutoPolicy(l))
 }
 
 func retainedStorageFirstObservedBlockCodecReady(l *lane) bool {
@@ -1663,15 +1752,19 @@ func retainedStorageFirstObservedBlockCodecReady(l *lane) bool {
 	return sampledCodecs >= 2
 }
 
-func chooseRetainedStorageFirstBlockCodec(l *lane, configured valuelog.BlockCodec, mode vlogCompressionMode) valuelog.BlockCodec {
+func chooseRetainedStorageFirstBlockCodecForPolicy(l *lane, configured valuelog.BlockCodec, mode vlogCompressionMode, policy vlogAutoPolicy) valuelog.BlockCodec {
 	configured = normalizeSelectorBlockCodec(configured)
 	if mode != vlogCompressionDefault && mode != vlogCompressionAuto {
 		return configured
 	}
-	if codec, ok := chooseLargePayloadNoDictBlockCodecObserved(l, configured); ok && retainedStorageFirstObservedBlockCodecReady(l) {
+	if codec, ok := chooseLargePayloadNoDictBlockCodecObservedForPolicy(l, configured, policy); ok && retainedStorageFirstObservedBlockCodecReady(l) {
 		return codec
 	}
 	return valuelog.BlockCodecZSTD
+}
+
+func chooseRetainedStorageFirstBlockCodec(l *lane, configured valuelog.BlockCodec, mode vlogCompressionMode) valuelog.BlockCodec {
+	return chooseRetainedStorageFirstBlockCodecForPolicy(l, configured, mode, laneVlogAutoPolicy(l))
 }
 
 func (db *DB) storageFirstValueLogAuto(unitPayloadBytes int) bool {
@@ -1906,7 +1999,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			unitPayloadBytes = rawPayloadBytes
 		}
 		if dictID == 0 && db.storageFirstValueLogAuto(unitPayloadBytes) {
-			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodec(l, db.valueLogBlockCodec), false
+			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy)), false
 		}
 		if dictID == 0 && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput && unitPayloadBytes >= throughputAutoBlockMinPayloadBytes {
 			return vlogWriteBlock, db.valueLogBlockCodec, false
@@ -1915,7 +2008,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			// For large payloads in balanced/size policies, keep a stable block
 			// path and avoid per-write selector overhead in the hot path. Use
 			// observed block ratios when available instead of a fixed codec bias.
-			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodec(l, db.valueLogBlockCodec), false
+			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy)), false
 		}
 		if l == nil || l.vlogCompressionSelector == nil {
 			if dictID != 0 {
@@ -1928,7 +2021,7 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			return vlogWriteDict, db.valueLogBlockCodec, probe
 		}
 		if chosenMode == vlogWriteOff && db.storageFirstValueLogAuto(unitPayloadBytes) {
-			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodec(l, db.valueLogBlockCodec), probe
+			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodecForPolicy(l, db.valueLogBlockCodec, normalizeVlogAutoPolicy(db.valueLogAutoPolicy)), probe
 		}
 		return chosenMode, chosenCodec, probe
 	}
