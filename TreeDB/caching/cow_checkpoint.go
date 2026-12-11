@@ -327,8 +327,15 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 		}
 	} else if waitedForFlushMu && mode == cowSynchronousPressureMaterialization && projected == nil {
 		observed, obsErr := db.cow.nativeProducerPressureState()
-		if obsErr == nil && !observed.underPressure(db.cow.budget.Limits()) {
-			return nil
+		if obsErr == nil {
+			limits := db.cow.budget.Limits()
+			if !observed.underPressure(limits) {
+				return nil
+			}
+			if db.nativePressureDrainEnabled() && !observed.nonReservationPressure(limits) && !observed.hardBytesPressure(limits) {
+				db.signalNativeReservationFlush(observed, limits)
+				return nil
+			}
 		}
 	}
 	return db.materializeCOWPrefixProjectedLocked(ctx, automatic, operation, mode, projected, reclaimLeafDebt)

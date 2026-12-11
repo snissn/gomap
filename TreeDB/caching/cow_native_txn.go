@@ -245,6 +245,19 @@ func nativeProjectedGenerationNeedsRollover(cut *cowReadCut, pressure backenddb.
 	return ok && observer.NativeProjectedGenerationNeedsRollover(pressure)
 }
 
+func (db *DB) signalNativeReservationFlush(observed cowNativePressureState, limits memtable.COWLimits) {
+	if db == nil || db.cow == nil {
+		return
+	}
+	c := db.cow
+	if observed.totalSoftPressure(limits) || c.reservationDrainFloor.Load() == 0 || observed.stats.ReservedBytes >= c.reservationDrainFloor.Load() {
+		select {
+		case db.nativeReservationFlushCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjectedGenerationPressure) (backenddb.NativeProducerObservation, error) {
 	if db == nil || db.cow == nil {
 		return backenddb.NativeProducerObservation{}, ErrCOWUnsupported
@@ -274,12 +287,7 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 		// retain synchronous foreground reclamation.
 		if db.nativePressureDrainEnabled() &&
 			!observed.nonReservationPressure(limits) && !observed.hardBytesPressure(limits) {
-			if observed.totalSoftPressure(limits) || c.reservationDrainFloor.Load() == 0 || observed.stats.ReservedBytes >= c.reservationDrainFloor.Load() {
-				select {
-				case db.nativeReservationFlushCh <- struct{}{}:
-				default:
-				}
-			}
+			db.signalNativeReservationFlush(observed, limits)
 			return observed.observation(limits), nil
 		}
 	}
@@ -306,6 +314,12 @@ func (db *DB) prepareNativeProducerObservation(projected *backenddb.NativeProjec
 		return backenddb.NativeProducerObservation{}, err
 	}
 	if projected == nil && !before.underPressure(limits) {
+		return before.observation(limits), nil
+	}
+	if projected == nil && db.nativePressureDrainEnabled() &&
+		!before.nonReservationPressure(limits) && !before.hardBytesPressure(limits) {
+		c.nativePressureRemembered = false
+		db.signalNativeReservationFlush(before, limits)
 		return before.observation(limits), nil
 	}
 	if projected == nil && c.nativePressureRemembered && c.nativePressureState == before {
