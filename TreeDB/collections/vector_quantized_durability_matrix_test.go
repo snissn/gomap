@@ -897,3 +897,114 @@ func TestSearchVectorIndexWithBufferQuantizedConcurrentCacheClose7046(t *testing
 		t.Fatalf("cache snapshot after final close=%+v want zero entries and handles", snap)
 	}
 }
+
+func TestVectorQuantizedOnlineSnapshotStaleBaseGeneration7088(t *testing.T) {
+	const (
+		dims        = 64
+		initialRows = 48
+		topK        = 8
+		efSearch    = 32
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{
+			Name:    "q_float16",
+			Codec:   QuantizedVectorCodecFloat16,
+			Version: 1,
+		},
+	}
+
+	rng := rand.New(rand.NewSource(7088))
+	dir := t.TempDir()
+	db, mgr, col, def := openDurabilityMatrixCollection6502(t, dir, VectorMetricInnerProduct, dims, 2048, qDefs)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	centers := make([][]float32, 4)
+	for c := range centers {
+		centers[c] = makeUnitCenter6502(rng, dims, c*16, c*16+16)
+	}
+	initIDs := make([][]byte, initialRows)
+	initPayloads := make([][]byte, initialRows)
+	for i := 0; i < initialRows; i++ {
+		initIDs[i] = []byte(fmt.Sprintf("init-%04d", i))
+		vec := makeShiftedClusterVector6502(rng, centers[i%len(centers)], 5.0+rng.Float64()*5.0, 0.1)
+		initPayloads[i] = marshalDurabilityDoc6502(t, "init", vec)
+	}
+	if _, err := col.InsertBatch(initIDs, initPayloads); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("initial RebuildVectorIndex: %v", err)
+	}
+
+	// Mutate after rebuild so the online delta state hydrates at base generation G1.
+	deltaVec1 := makeShiftedClusterVector6502(rng, centers[0], 6.0, 0.1)
+	if _, err := col.Insert([]byte("delta-1"), marshalDurabilityDoc6502(t, "dyn", deltaVec1)); err != nil {
+		t.Fatalf("Insert delta-1: %v", err)
+	}
+	queryVec := makeShiftedClusterVector6502(rng, centers[0], 2.0, 0.05)
+	var buf VectorIndexSearchBuffer
+	if _, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		IndexName:                 def.Name,
+		Query:                     queryVec,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        qDefs[0].Name,
+		QuantizedRerankCandidates: 32,
+	}, &buf); err != nil {
+		t.Fatalf("initial online quantized_rerank search: %v", err)
+	}
+
+	snap1, _, err := col.onlineVectorSnapshot(def.Name)
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot(G1): %v", err)
+	}
+	if snap1 == nil || snap1.baseGraphGeneration == 0 {
+		t.Fatalf("expected hydrated online snapshot at G1, got %+v", snap1)
+	}
+	gen1 := snap1.baseGraphGeneration
+
+	// Simulate the race window in RebuildVectorIndex where the new base graph
+	// generation G2 is committed to the manifest before invalidateOnlineVectorStates()
+	// runs, and a concurrent writer immediately introduces an online delta while
+	// the cached base quantized view is evicted/cold.
+	if _, err := col.rebuildVectorIndexWithCommandWALIntent(def.Name, nil); err != nil {
+		t.Fatalf("rebuildVectorIndexWithCommandWALIntent(G2): %v", err)
+	}
+	deltaVec2 := makeShiftedClusterVector6502(rng, centers[1], 7.0, 0.1)
+	if _, err := col.Insert([]byte("delta-2"), marshalDurabilityDoc6502(t, "dyn", deltaVec2)); err != nil {
+		t.Fatalf("Insert delta-2: %v", err)
+	}
+	if cs := col.getOnlineVectorCollectionState(); cs != nil {
+		cs.mu.RLock()
+		st := cs.indexes[def.Name]
+		cs.mu.RUnlock()
+		if st != nil {
+			_ = st.closeBaseQuantizedView()
+		}
+	}
+
+	// Search must detect that status.BaseGraphGeneration advanced from G1 to G2,
+	// rehydrate the online snapshot, and succeed instead of exhausting base-gen retries.
+	resp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		IndexName:                 def.Name,
+		Query:                     queryVec,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        qDefs[0].Name,
+		QuantizedRerankCandidates: 32,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("quantized_rerank search across un-invalidated base generation advance: %v", err)
+	}
+	if len(resp.Results) == 0 || len(resp.Results) > topK {
+		t.Fatalf("unexpected result len=%d", len(resp.Results))
+	}
+	if resp.Status.BaseGraphGeneration <= gen1 {
+		t.Fatalf("expected BaseGraphGeneration > %d after rehydration, got %d", gen1, resp.Status.BaseGraphGeneration)
+	}
+}

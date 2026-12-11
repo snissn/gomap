@@ -1417,6 +1417,10 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 			st.verifiedOnline.Store(nil)
 			return
 		}
+		if status.BaseGraphGeneration != 0 && out.baseGraphGeneration != status.BaseGraphGeneration {
+			st.verifiedOnline.Store(nil)
+			return
+		}
 		commitSeq := snapshotCommitSeq(snap)
 		systemRoot := snapshotSystemRoot(snap)
 		if commitSeq != 0 && systemRoot != 0 {
@@ -1429,14 +1433,14 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 		}
 	}
 	if cur != nil && cur.hydrated && cur.def.SchemaGeneration == def.SchemaGeneration && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
-		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
+		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration == status.BaseGraphGeneration {
 			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
 			storeVerifiedOnline(cur)
 			return cur, status, nil
 		}
-		if status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration != 0 {
+		if status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration != 0 && cur.baseGraphGeneration == status.BaseGraphGeneration {
 			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
@@ -1476,7 +1480,7 @@ func (c *Collection) populateOnlineDeltaVectorIndexStatus(def VectorIndexDefinit
 		cur.def.Metric != def.Metric ||
 		cur.def.Dimensions != def.Dimensions ||
 		cur.def.Field != def.Field ||
-		(status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration == 0)
+		(status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && (cur.baseGraphGeneration == 0 || cur.baseGraphGeneration != status.BaseGraphGeneration))
 	if needsHydrate {
 		hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, *status, snap, false)
 		if err != nil || hydratedSnap == nil {
@@ -1704,6 +1708,11 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		if raced && attempt+1 < maxHydrationRetries {
 			st.mu.Unlock()
 			continue
+		}
+		if st.def.SchemaGeneration == def.SchemaGeneration && baseGen < st.baseGraphGeneration {
+			cur := st.snapshot.Load()
+			st.mu.Unlock()
+			return cur, nil
 		}
 		st.def = def
 		st.maxDeltaVectors = maxDelta
@@ -2224,8 +2233,13 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 		scratch = &localScratch
 	}
 
-	const maxGenRetries = 4
+	const maxGenRetries = 8
 	for attempt := 0; attempt < maxGenRetries; attempt++ {
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+		}
 		if onlineSnap == nil {
 			return c.searchVectorIndexOneShot(opts)
 		}
