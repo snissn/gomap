@@ -354,8 +354,9 @@ func TestPrefixScanIterator_AllocsPerRun(t *testing.T) {
 	// Steady-state Prefix Scan with 4 queued memtables + real backend tree
 	// avoids per-memtable AppendOnly iterator and valueLogIterator allocations
 	// while keeping outer iterator handles unpooled for double-Close safety
-	// (~3-5 allocs per 100-key scan, vs ~40+ before).
-	if allocs > 6 {
+	// (~3-5 allocs per 100-key scan, vs ~40+ before). Under -race, sync.Pool
+	// intentionally drops ~25% of Put calls, making AllocsPerRun non-deterministic.
+	if !testRaceEnabled && allocs > 6 {
 		t.Fatalf("Prefix Scan with 4 queued memtables allocated %.1f allocs/run (want <= 6)", allocs)
 	}
 }
