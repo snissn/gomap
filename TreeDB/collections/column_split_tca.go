@@ -2,13 +2,13 @@ package collections
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"slices"
-	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -260,7 +260,9 @@ type columnSplitColBuilder struct {
 	dictMap     map[string]uint32
 	stringVals  []string
 	bytesVals   [][]byte
-	mapVals     []map[string]string
+	mapKeys     []string
+	mapVals     []string
+	mapRowEnds  []uint32
 	partKeyIdx  int
 	boundsU8Idx int
 }
@@ -515,7 +517,79 @@ func (w *ColumnSplitWriter) AppendStringMap(colIdx int, vals []map[string]string
 	if err != nil {
 		return err
 	}
-	c.mapVals = append(c.mapVals, vals...)
+	if len(vals) == 0 {
+		return nil
+	}
+	var totalEntries uint64
+	for _, m := range vals {
+		totalEntries += uint64(len(m))
+	}
+	if uint64(len(c.mapKeys))+totalEntries > uint64(math.MaxUint32) {
+		return fmt.Errorf("collections: ColumnSplit string_map column %q exceeds max uint32 entries", c.spec.Name)
+	}
+	c.mapRowEnds = slices.Grow(c.mapRowEnds, len(vals))
+	if totalEntries > 0 {
+		c.mapKeys = slices.Grow(c.mapKeys, int(totalEntries))
+		c.mapVals = slices.Grow(c.mapVals, int(totalEntries))
+	}
+	for _, m := range vals {
+		for k, v := range m {
+			c.mapKeys = append(c.mapKeys, k)
+			c.mapVals = append(c.mapVals, v)
+		}
+		c.mapRowEnds = append(c.mapRowEnds, uint32(len(c.mapKeys)))
+	}
+	return nil
+}
+
+// AppendStringMapPairs appends flat key/value string-map rows to column colIdx.
+// keys and vals must have identical length, and rowEnds must contain one
+// monotonic non-decreasing end offset per appended row terminating at len(keys).
+// Duplicate keys within a row resolve with last-write-wins semantics during Finish.
+func (w *ColumnSplitWriter) AppendStringMapPairs(colIdx int, keys, vals []string, rowEnds []uint32) error {
+	c, err := w.colAt(colIdx, ColumnSplitStringMap)
+	if err != nil {
+		return err
+	}
+	if len(keys) != len(vals) {
+		return fmt.Errorf("collections: ColumnSplit string_map column %q keys len %d != vals len %d", c.spec.Name, len(keys), len(vals))
+	}
+	if len(rowEnds) == 0 {
+		if len(keys) != 0 {
+			return fmt.Errorf("collections: ColumnSplit string_map column %q got %d pairs with empty rowEnds", c.spec.Name, len(keys))
+		}
+		return nil
+	}
+	if uint64(len(keys)) > uint64(math.MaxUint32) {
+		return fmt.Errorf("collections: ColumnSplit string_map column %q batch exceeds max uint32 entries", c.spec.Name)
+	}
+	var prev uint32
+	for i, end := range rowEnds {
+		if end < prev {
+			return fmt.Errorf("collections: ColumnSplit string_map column %q non-monotonic rowEnds[%d]=%d < %d", c.spec.Name, i, end, prev)
+		}
+		prev = end
+	}
+	if uint64(prev) != uint64(len(keys)) {
+		return fmt.Errorf("collections: ColumnSplit string_map column %q final rowEnd %d != len(keys) %d", c.spec.Name, prev, len(keys))
+	}
+	base := uint64(len(c.mapKeys))
+	if base+uint64(len(keys)) > uint64(math.MaxUint32) {
+		return fmt.Errorf("collections: ColumnSplit string_map column %q exceeds max uint32 entries", c.spec.Name)
+	}
+	if len(keys) > 0 {
+		c.mapKeys = append(c.mapKeys, keys...)
+		c.mapVals = append(c.mapVals, vals...)
+	}
+	c.mapRowEnds = slices.Grow(c.mapRowEnds, len(rowEnds))
+	base32 := uint32(base)
+	if base32 == 0 {
+		c.mapRowEnds = append(c.mapRowEnds, rowEnds...)
+	} else {
+		for _, end := range rowEnds {
+			c.mapRowEnds = append(c.mapRowEnds, base32+end)
+		}
+	}
 	return nil
 }
 
@@ -581,8 +655,12 @@ func (w *ColumnSplitWriter) AddRow(values []any) error {
 				return fmt.Errorf("collections: column %q expects []byte, got %T", c.spec.Name, v)
 			}
 		case ColumnSplitStringMap:
-			switch v.(type) {
-			case nil, map[string]string:
+			switch x := v.(type) {
+			case nil:
+			case map[string]string:
+				if uint64(len(c.mapKeys))+uint64(len(x)) > uint64(math.MaxUint32) {
+					return fmt.Errorf("collections: ColumnSplit string_map column %q exceeds max uint32 entries", c.spec.Name)
+				}
 			default:
 				return fmt.Errorf("collections: column %q expects map[string]string, got %T", c.spec.Name, v)
 			}
@@ -636,11 +714,13 @@ func (w *ColumnSplitWriter) AddRow(values []any) error {
 			}
 			c.bytesVals = append(c.bytesVals, bv)
 		case ColumnSplitStringMap:
-			var mv map[string]string
-			if x, ok := v.(map[string]string); ok {
-				mv = x
+			if mv, ok := v.(map[string]string); ok {
+				for k, val := range mv {
+					c.mapKeys = append(c.mapKeys, k)
+					c.mapVals = append(c.mapVals, val)
+				}
 			}
-			c.mapVals = append(c.mapVals, mv)
+			c.mapRowEnds = append(c.mapRowEnds, uint32(len(c.mapKeys)))
 		}
 	}
 	return nil
@@ -659,7 +739,7 @@ func (c *columnSplitColBuilder) rowLen() int {
 	case ColumnSplitBytes:
 		return len(c.bytesVals)
 	case ColumnSplitStringMap:
-		return len(c.mapVals)
+		return len(c.mapRowEnds)
 	default:
 		return 0
 	}
@@ -726,8 +806,9 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 	var mapKeysScratch []string
 	var mapKeyIDsScratch map[string]uint32
 	type mapEntryPair struct {
-		keyID uint32
-		val   string
+		keyID   uint32
+		origIdx uint32
+		val     string
 	}
 	var mapEntriesScratch []mapEntryPair
 
@@ -928,8 +1009,8 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 			for oldID, s := range cb.dictList {
 				order[oldID] = dictOrderEntry{val: s, oldID: uint32(oldID)}
 			}
-			sort.Slice(order, func(i, j int) bool {
-				return order[i].val < order[j].val
+			slices.SortFunc(order, func(a, b dictOrderEntry) int {
+				return cmp.Compare(a.val, b.val)
 			})
 			remap := make([]uint32, dictLen)
 			for newID, e := range order {
@@ -1221,7 +1302,6 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 			}
 
 		case ColumnSplitStringMap:
-			vals := cb.mapVals
 			if mapKeyIDsScratch == nil {
 				mapKeyIDsScratch = make(map[string]uint32, 64)
 			}
@@ -1231,18 +1311,21 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 				if end > rowCountInt {
 					end = rowCountInt
 				}
-				slice := vals[start:end]
+				var blockPairStart uint32
+				if start > 0 {
+					blockPairStart = cb.mapRowEnds[start-1]
+				}
+				blockPairEnd := cb.mapRowEnds[end-1]
+
 				clear(mapKeyIDsScratch)
 				mapKeysScratch = mapKeysScratch[:0]
-				for _, m := range slice {
-					for k := range m {
-						if _, ok := mapKeyIDsScratch[k]; !ok {
-							mapKeyIDsScratch[k] = 0
-							mapKeysScratch = append(mapKeysScratch, k)
-						}
+				for _, k := range cb.mapKeys[blockPairStart:blockPairEnd] {
+					if _, ok := mapKeyIDsScratch[k]; !ok {
+						mapKeyIDsScratch[k] = 0
+						mapKeysScratch = append(mapKeysScratch, k)
 					}
 				}
-				sort.Strings(mapKeysScratch)
+				slices.Sort(mapKeysScratch)
 				for idx, k := range mapKeysScratch {
 					mapKeyIDsScratch[k] = uint32(idx)
 				}
@@ -1253,23 +1336,60 @@ func (w *ColumnSplitWriter) Finish(out io.Writer) (ColumnSplitWriteStats, error)
 					rawScratch = binary.AppendUvarint(rawScratch, uint64(len(k)))
 					rawScratch = append(rawScratch, k...)
 				}
-				for _, m := range slice {
-					if len(m) == 0 {
+				prevEnd := blockPairStart
+				for r := start; r < end; r++ {
+					rowEnd := cb.mapRowEnds[r]
+					if rowEnd == prevEnd {
 						rawScratch = binary.AppendUvarint(rawScratch, 0)
 						continue
 					}
+					rowKeys := cb.mapKeys[prevEnd:rowEnd]
+					rowVals := cb.mapVals[prevEnd:rowEnd]
+					prevEnd = rowEnd
+					if len(rowKeys) == 1 {
+						rawScratch = binary.AppendUvarint(rawScratch, 1)
+						rawScratch = binary.AppendUvarint(rawScratch, uint64(mapKeyIDsScratch[rowKeys[0]]))
+						rawScratch = binary.AppendUvarint(rawScratch, uint64(len(rowVals[0])))
+						rawScratch = append(rawScratch, rowVals[0]...)
+						continue
+					}
 					mapEntriesScratch = mapEntriesScratch[:0]
-					for k, v := range m {
+					for j, k := range rowKeys {
 						mapEntriesScratch = append(mapEntriesScratch, mapEntryPair{
-							keyID: mapKeyIDsScratch[k],
-							val:   v,
+							keyID:   mapKeyIDsScratch[k],
+							origIdx: uint32(j),
+							val:     rowVals[j],
 						})
 					}
-					if len(mapEntriesScratch) > 1 {
-						sort.Slice(mapEntriesScratch, func(i, j int) bool {
-							return mapEntriesScratch[i].keyID < mapEntriesScratch[j].keyID
+					if len(mapEntriesScratch) <= 16 {
+						for i := 1; i < len(mapEntriesScratch); i++ {
+							cur := mapEntriesScratch[i]
+							j := i - 1
+							for j >= 0 && (mapEntriesScratch[j].keyID > cur.keyID || (mapEntriesScratch[j].keyID == cur.keyID && mapEntriesScratch[j].origIdx > cur.origIdx)) {
+								mapEntriesScratch[j+1] = mapEntriesScratch[j]
+								j--
+							}
+							mapEntriesScratch[j+1] = cur
+						}
+					} else {
+						slices.SortFunc(mapEntriesScratch, func(a, b mapEntryPair) int {
+							if c := cmp.Compare(a.keyID, b.keyID); c != 0 {
+								return c
+							}
+							return cmp.Compare(a.origIdx, b.origIdx)
 						})
 					}
+					// Deduplicate consecutive equal keyIDs, keeping the last (max origIdx) value.
+					outIdx := 0
+					for i := 1; i < len(mapEntriesScratch); i++ {
+						if mapEntriesScratch[i].keyID == mapEntriesScratch[outIdx].keyID {
+							mapEntriesScratch[outIdx] = mapEntriesScratch[i]
+						} else {
+							outIdx++
+							mapEntriesScratch[outIdx] = mapEntriesScratch[i]
+						}
+					}
+					mapEntriesScratch = mapEntriesScratch[:outIdx+1]
 					rawScratch = binary.AppendUvarint(rawScratch, uint64(len(mapEntriesScratch)))
 					for _, e := range mapEntriesScratch {
 						rawScratch = binary.AppendUvarint(rawScratch, uint64(e.keyID))
@@ -2677,14 +2797,14 @@ func (s *ColumnSplitSession) fetchAndDecodeRefs(refs []columnSplitBlockRef) erro
 		return nil
 	}
 	// Sort by file offset and deduplicate identical (colIdx, blockIdx) entries.
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].offset != refs[j].offset {
-			return refs[i].offset < refs[j].offset
+	slices.SortFunc(refs, func(a, b columnSplitBlockRef) int {
+		if c := cmp.Compare(a.offset, b.offset); c != 0 {
+			return c
 		}
-		if refs[i].colIdx != refs[j].colIdx {
-			return refs[i].colIdx < refs[j].colIdx
+		if c := cmp.Compare(a.colIdx, b.colIdx); c != 0 {
+			return c
 		}
-		return refs[i].blockIdx < refs[j].blockIdx
+		return cmp.Compare(a.blockIdx, b.blockIdx)
 	})
 	dedup := refs[:0]
 	for i := range refs {

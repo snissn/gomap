@@ -1796,3 +1796,246 @@ func TestTextV3ParallelScanLexiconAll(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func pqopt3BuildTextV3ViaOracle(t *testing.T, opts TextV3WriterOptions, docs []string) []byte {
+	t.Helper()
+	w := NewTextV3Writer(opts)
+	for i, doc := range docs {
+		var toks []TextToken
+		err := AnalyzeTextToSinkWithOptions(opts.Analyzer, opts.AnalyzerOptions, doc, TextTokenSinkFunc(func(tok TextToken) error {
+			toks = append(toks, tok)
+			return nil
+		}))
+		if err != nil {
+			t.Fatalf("oracle AnalyzeTextToSinkWithOptions(%d): %v", i, err)
+		}
+		if err := w.AddTokens(uint32(i), toks); err != nil {
+			t.Fatalf("oracle AddTokens(%d): %v", i, err)
+		}
+	}
+	return buildTextV3Bytes(t, w)
+}
+
+func TestTextV3Writer_SplitByNonAlphaWireParity(t *testing.T) {
+	baseDocs := []string{
+		"",
+		"   !!! ___ --- /// ",
+		"GET /api/v1/Orders?id=42 HTTP_500 status=200 latency_ms=17",
+		"ÜBER_Straße 東京2026 café Αθήνα-2026 İSTANBUL ȺBC",
+		"repeat alpha beta repeat gamma repeat delta alpha repeat",
+		"short_ok superlongoversizedtoken1234567890 after_gap",
+		"αβγδεζηθικλμνξοπρστυφχψω next_after_unicode_oversized",
+		"bad\xff\xfeutf8_boundary_ok",
+		"12345678 exact8ch ninechars ok",
+	}
+	// Add enough distinct terms to span multiple 64 KiB termArena chunks so we verify
+	// chunk growth never invalidates previously interned string headers.
+	docs := make([]string, 0, len(baseDocs)+600)
+	docs = append(docs, baseDocs...)
+	for i := 0; i < 600; i++ {
+		docs = append(docs, fmt.Sprintf("Doc-%04d arena_term_%05d_alpha arena_term_%05d_beta café_%04d 東京%04d", i, i*2, i*2+1, i, i))
+	}
+
+	cases := []struct {
+		name string
+		opts TextV3WriterOptions
+	}{
+		{
+			name: "no_positions",
+			opts: TextV3WriterOptions{
+				Analyzer:       TextAnalyzerSplitByNonAlpha,
+				StorePositions: false,
+			},
+		},
+		{
+			name: "with_positions_raw",
+			opts: TextV3WriterOptions{
+				Analyzer:       TextAnalyzerSplitByNonAlpha,
+				StorePositions: true,
+			},
+		},
+		{
+			name: "bitpack256_lexfilter_minlz",
+			opts: TextV3WriterOptions{
+				Analyzer:                    TextAnalyzerSplitByNonAlpha,
+				StorePositions:              true,
+				CompressPositionsBitPack256: true,
+				BuildLexiconBlockFilter:     true,
+				CompressLexiconMinLZ:        true,
+				FooterMinDocFreq:            5,
+			},
+		},
+		{
+			name: "max_token_bytes_8",
+			opts: TextV3WriterOptions{
+				Analyzer:        TextAnalyzerSplitByNonAlpha,
+				AnalyzerOptions: &TextAnalyzerOptions{MaxTokenBytes: 8},
+				StorePositions:  true,
+			},
+		},
+		{
+			name: "max_token_bytes_1",
+			opts: TextV3WriterOptions{
+				Analyzer:        TextAnalyzerSplitByNonAlpha,
+				AnalyzerOptions: &TextAnalyzerOptions{MaxTokenBytes: 1},
+				StorePositions:  true,
+			},
+		},
+		{
+			name: "with_stopwords",
+			opts: TextV3WriterOptions{
+				Analyzer:        TextAnalyzerSplitByNonAlpha,
+				AnalyzerOptions: &TextAnalyzerOptions{StopWords: []string{"alpha", "repeat"}},
+				StorePositions:  true,
+			},
+		},
+		{
+			name: "with_english_stemmer",
+			opts: TextV3WriterOptions{
+				Analyzer:        TextAnalyzerSplitByNonAlpha,
+				AnalyzerOptions: &TextAnalyzerOptions{Stemmer: TextStemmerEnglish},
+				StorePositions:  true,
+			},
+		},
+		{
+			name: "simple_analyzer",
+			opts: TextV3WriterOptions{
+				Analyzer:       TextAnalyzerSimple,
+				StorePositions: true,
+			},
+		},
+		{
+			name: "code_analyzer",
+			opts: TextV3WriterOptions{
+				Analyzer:       TextAnalyzerCode,
+				StorePositions: true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := NewTextV3Writer(tc.opts)
+			for i, doc := range docs {
+				if err := w.AddDocument(uint32(i), doc); err != nil {
+					t.Fatalf("AddDocument(%d): %v", i, err)
+				}
+			}
+			got := buildTextV3Bytes(t, w)
+			want := pqopt3BuildTextV3ViaOracle(t, tc.opts, docs)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("T3IX wire bytes differ from oracle (got %d B, want %d B)", len(got), len(want))
+			}
+			// Verify repeated WriteTo is also bit-identical.
+			got2 := buildTextV3Bytes(t, w)
+			if !bytes.Equal(got, got2) {
+				t.Fatalf("repeated WriteTo produced different bytes")
+			}
+			// Verify reader decodes cleanly.
+			r, err := OpenTextV3Reader(bytes.NewReader(got), int64(len(got)))
+			if err != nil {
+				t.Fatalf("OpenTextV3Reader: %v", err)
+			}
+			if r.DocCount() != uint32(len(docs)) {
+				t.Fatalf("DocCount=%d want %d", r.DocCount(), len(docs))
+			}
+		})
+	}
+
+	// Verify invalid AnalyzerOptions fail without mutating writer state.
+	wBad := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:        TextAnalyzerSplitByNonAlpha,
+		AnalyzerOptions: &TextAnalyzerOptions{MaxTokenBytes: -1},
+		StorePositions:  true,
+	})
+	if err := wBad.AddDocument(0, "hello"); err == nil {
+		t.Fatal("expected error for negative MaxTokenBytes")
+	}
+
+	// Verify mid-batch invalid position in AddTokens rolls back atomically (no phantom terms).
+	wAtom := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:       TextAnalyzerSplitByNonAlpha,
+		StorePositions: true,
+	})
+	if err := wAtom.AddTokens(0, []TextToken{
+		{Term: "phantom_term", Position: 0},
+		{Term: "bad_pos", Position: -1},
+	}); err == nil {
+		t.Fatal("expected error for negative token position")
+	}
+	if err := wAtom.AddDocument(0, "real_term"); err != nil {
+		t.Fatalf("AddDocument(0) after failed AddTokens: %v", err)
+	}
+	atomBytes := buildTextV3Bytes(t, wAtom)
+	rAtom, err := OpenTextV3Reader(bytes.NewReader(atomBytes), int64(len(atomBytes)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader(atom): %v", err)
+	}
+	if _, ok, err := rAtom.LookupTerm("phantom_term"); err != nil || ok {
+		t.Fatalf("phantom_term leaked after failed AddTokens: ok=%v err=%v", ok, err)
+	}
+	if info, ok, err := rAtom.LookupTerm("real"); err != nil || !ok || info.DocFreq != 1 {
+		t.Fatalf("LookupTerm(real): info=%+v ok=%v err=%v", info, ok, err)
+	}
+}
+
+func BenchmarkTextV3Writer_AddDocument(b *testing.B) {
+	const numDocs = 10000
+	docs := make([]string, numDocs)
+	services := []string{"api-gateway", "auth-service", "checkout", "inventory", "payments", "search"}
+	for i := 0; i < numDocs; i++ {
+		docs[i] = fmt.Sprintf(
+			"GET /api/v1/orders/%d status=%d latency_ms=%d upstream=%s trace=abcd%04x msg=request_completed_ok user=café_%d",
+			i%512, 200+(i%5)*100, i%250, services[i%len(services)], i%256, i%128,
+		)
+	}
+
+	b.Run("AddDocumentOnly", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := NewTextV3Writer(TextV3WriterOptions{
+				Analyzer:                    TextAnalyzerSplitByNonAlpha,
+				StorePositions:              true,
+				CompressPositionsBitPack256: true,
+				BuildLexiconBlockFilter:     true,
+			})
+			for d := 0; d < numDocs; d++ {
+				if err := w.AddDocument(uint32(d), docs[d]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+		b.StopTimer()
+		if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+			b.ReportMetric(float64(numDocs*b.N)/elapsed, "docs/s")
+		}
+	})
+
+	b.Run("AddDocumentAndWriteTo", func(b *testing.B) {
+		var buf bytes.Buffer
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := NewTextV3Writer(TextV3WriterOptions{
+				Analyzer:                    TextAnalyzerSplitByNonAlpha,
+				StorePositions:              true,
+				CompressPositionsBitPack256: true,
+				BuildLexiconBlockFilter:     true,
+			})
+			for d := 0; d < numDocs; d++ {
+				if err := w.AddDocument(uint32(d), docs[d]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			buf.Reset()
+			if _, err := w.WriteTo(&buf); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
+			b.ReportMetric(float64(numDocs*b.N)/elapsed, "docs/s")
+		}
+	})
+}
