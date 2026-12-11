@@ -331,6 +331,9 @@ type typedStorageLegacyNameAllowlistEntry struct {
 }
 
 var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
+	// Bulk-ingest index.db bloat regression consumes retained public schema
+	// config and value-type names for pure-columnar (-omit-pk-index) ingest.
+	{path: "TreeDB/collections/bulk_ingest_index_bloat_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 7, occurrences: 8},
 	// Unique-cursor typed controls consume retained public schema metadata
 	// to select explicit row ownership.
 	{path: "TreeDB/collections/native_unique_cursor_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
