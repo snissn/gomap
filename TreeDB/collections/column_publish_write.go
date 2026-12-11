@@ -39,21 +39,22 @@ func setColumnPhysicalAssetPreparationAfterPrepareTestHook(hook func(ColumnPubli
 }
 
 type columnWritePublishInput struct {
-	vectorDomainVersion  *vectorDomainRootVersion
-	colocated            *colocatedVectorMutationPublicationV1
-	splitInsert          *splitInsertPublicationV1
-	splitProjection      *commitlog.SplitVectorInsertV1
-	sourceImportV2       *sourceImportPublicationV2
-	preparedInsert       bool
-	preparedTypedBatch   *typedColumnAdapterPreparedBatch
-	preparedTypedImage   *preparedTypedColumnPartImage
-	preparedRowAsset     *preparedColumnRowAssetImage
-	allowCompactionZSTD  bool
-	metadataOnly         bool
-	candidateAdmission   *typedGraphFoldAssetAdmission
-	selectStableResource func(rootpublication.StableResourceSelector) (*rootpublication.StableResourceSet, error)
-	reuseSegment         *columnManifestSegmentOwnership
-	reuseResources       *rootpublication.StableResourceSet
+	vectorDomainVersion         *vectorDomainRootVersion
+	colocated                   *colocatedVectorMutationPublicationV1
+	splitInsert                 *splitInsertPublicationV1
+	splitProjection             *commitlog.SplitVectorInsertV1
+	sourceImportV2              *sourceImportPublicationV2
+	preparedInsert              bool
+	preparedTypedBatch          *typedColumnAdapterPreparedBatch
+	preparedTypedImage          *preparedTypedColumnPartImage
+	preparedRowAsset            *preparedColumnRowAssetImage
+	allowCompactionZSTD         bool
+	aggregateMetadataMaxWorkers int
+	metadataOnly                bool
+	candidateAdmission          *typedGraphFoldAssetAdmission
+	selectStableResource        func(rootpublication.StableResourceSelector) (*rootpublication.StableResourceSet, error)
+	reuseSegment                *columnManifestSegmentOwnership
+	reuseResources              *rootpublication.StableResourceSet
 	// Only the second half of one source attempt may reuse its still-owned output.
 	sourcePreparedOutput  *ColumnPublishPreparedAssets
 	meta                  CollectionMeta
@@ -2186,6 +2187,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 		}
 		typedMetadataAssets, err := buildColumnAggregateMetadataAssetsWithOptions(hookInput.ColumnStore, rows, typedMetadata, hookInput.Collection, hookInput.ColumnStore.AssetManager.Namespace, generation, typedPartID, hookInput.AppliedCommandLSN, columnAggregateMetadataAssetBuildOptions{
 			TypedGranuleRowOrder: typedGranuleRowOrder,
+			MaxWorkers:           input.aggregateMetadataMaxWorkers,
 		})
 		if err != nil {
 			return ColumnPublishPreparedAssets{}, err

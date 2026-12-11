@@ -6,10 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -28,37 +31,31 @@ const DefaultTargetMergedPartRows = 128000
 // insert-only merge windows committed in a single root-publication wave.
 const DefaultMaxInsertOnlyMergeWindowsPerCommit = 32
 
-// maxInsertOnlyMergeWavePreparedBytes bounds the total prepared asset bytes
-// accumulated in a single commit wave before publishing atomically.
+// maxInsertOnlyMergeWavePreparedBytes bounds the base prepared asset bytes
+// accumulated in a single serial commit wave before publishing atomically.
 const maxInsertOnlyMergeWavePreparedBytes = 512 << 20
 
-const maxInsertOnlyMergePublishRetries = 4
+// maxInsertOnlyMergeParallelWavePreparedBytes caps the scaled prepared disk
+// asset bytes accumulated in a parallel multi-window commit wave.
+const maxInsertOnlyMergeParallelWavePreparedBytes = 4 << 30
 
-func manifestRecordsContainAllGenerations(records []columnManifestRecord, genSet map[uint64]struct{}) (bool, error) {
-	if len(genSet) == 0 {
-		return true, nil
-	}
-	found := make(map[uint64]struct{}, len(genSet))
-	for _, rec := range records {
-		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
-			continue
-		}
-		part, err := decodeColumnManifestPartRecord(rec.value)
-		if err != nil {
-			return false, err
-		}
-		if part.AssetRef.Kind != ColumnAssetKindTCS1PartImage || part.Rows <= 0 {
-			continue
-		}
-		if _, want := genSet[part.AssetRef.Generation]; want {
-			found[part.AssetRef.Generation] = struct{}{}
-			if len(found) == len(genSet) {
-				return true, nil
-			}
-		}
-	}
-	return len(found) == len(genSet), nil
-}
+// maxInsertOnlyMergeWaveLocatorBytes bounds the in-memory non-range primary row
+// locator documents retained across a single commit wave.
+const maxInsertOnlyMergeWaveLocatorBytes = 512 << 20
+
+// defaultInsertOnlyMergeWindowMemoryBudgetBytes is the fallback working-set
+// memory budget when neither host RAM nor GOMEMLIMIT is available.
+const defaultInsertOnlyMergeWindowMemoryBudgetBytes = 4 << 30
+
+// minAutoInsertOnlyMergeWindowMemoryBudgetBytes floors the auto-derived working
+// set budget (explicit WindowMemoryBudgetBytes > 0 bypasses this floor).
+const minAutoInsertOnlyMergeWindowMemoryBudgetBytes = 256 << 20
+
+// minInsertOnlyMergeWindowEstimateBytes floors per-window working-set memory
+// estimates so small windows do not divide by zero.
+const minInsertOnlyMergeWindowEstimateBytes = 8 << 20
+
+const maxInsertOnlyMergePublishRetries = 4
 
 type insertOnlyMergeCandidate struct {
 	generation uint64
@@ -391,12 +388,23 @@ func (c *Collection) loadInsertOnlyTypedCompactPart(
 	return nil
 }
 
-func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state columnStoreCompactionState, genSet map[uint64]struct{}, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, int64, error) {
-	rows, _, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabs(ctx, state, genSet, readIntegrity)
-	return rows, physBytes, err
+type insertOnlyMergeWaveScanContext struct {
+	baseView        columnPhysicalScanSnapshotView
+	assetRefsByGen  map[uint64][]columnManifestAssetRefForScan
+	typedRefsByGen  map[uint64][]columnManifestAssetRefForScan
+	presentGens     map[uint64]struct{}
+	genRows         map[uint64]int
+	genInputBytes   map[uint64]int64
+	colRoutes       []insertOnlyColumnRoute
+	expectedRowCols int
+	hasTypedOwners  bool
+	typedFields     []TypedStorageField
+	typedDictModes  map[string]typedColumnAdapterDictionaryMode
+	typedRefs       map[uint64]columnManifestAssetRefForScan
+	typedRefsLoaded bool
 }
 
-func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Context, state columnStoreCompactionState, genSet map[uint64]struct{}, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, [][]columnDeclaredValue, int64, error) {
+func (c *Collection) prepareInsertOnlyMergeWaveScanContext(state columnStoreCompactionState) (*insertOnlyMergeWaveScanContext, error) {
 	view, err := c.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
 		state.snap,
 		state.catalog,
@@ -407,29 +415,11 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 		columnManifestScanNoSidecars(),
 	)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, err
 	}
-	filteredAssets := make([]columnManifestAssetRefForScan, 0, len(genSet))
-	for _, ref := range view.AssetRefs {
-		if _, ok := genSet[ref.Ref.Generation]; ok {
-			filteredAssets = append(filteredAssets, ref)
-		}
-	}
-	filteredTyped := make([]columnManifestAssetRefForScan, 0, len(genSet))
-	for _, ref := range view.TypedColumnPartRefs {
-		if _, ok := genSet[ref.Ref.Generation]; ok {
-			filteredTyped = append(filteredTyped, ref)
-		}
-	}
-	view.AssetRefs = filteredAssets
-	view.TypedColumnPartRefs = filteredTyped
-	if len(view.AssetRefs) == 0 {
-		return nil, nil, 0, nil
-	}
-
 	colRoutes, expectedRowCols, expectedTypedCols, err := state.buildInsertOnlyColumnRoutes()
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, err
 	}
 
 	hasTypedOwners := columnStoreHasTypedColumnPartOwners(state.cfg) && expectedTypedCols > 0
@@ -446,7 +436,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 			if state.cfg.ActiveManifest == nil || state.cfg.ActiveManifest.Format != columnSourceDirectoryFormatV2 {
 				refs, err := typedColumnPartRefsByGenerationFromManifestRecords(state.records, state.cfg.AssetManager.Namespace)
 				if err != nil {
-					return nil, nil, 0, err
+					return nil, err
 				}
 				typedRefs = refs
 				typedRefsLoaded = true
@@ -454,11 +444,277 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 		}
 	}
 
+	assetRefsByGen := make(map[uint64][]columnManifestAssetRefForScan, len(view.AssetRefs))
+	for _, ref := range view.AssetRefs {
+		assetRefsByGen[ref.Ref.Generation] = append(assetRefsByGen[ref.Ref.Generation], ref)
+	}
+	typedRefsByGen := make(map[uint64][]columnManifestAssetRefForScan, len(view.TypedColumnPartRefs))
+	for _, ref := range view.TypedColumnPartRefs {
+		typedRefsByGen[ref.Ref.Generation] = append(typedRefsByGen[ref.Ref.Generation], ref)
+	}
+
+	presentGens := make(map[uint64]struct{}, len(assetRefsByGen))
+	genRows := make(map[uint64]int, len(assetRefsByGen))
+	genInputBytes := make(map[uint64]int64, len(assetRefsByGen))
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return nil, err
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+			presentGens[part.AssetRef.Generation] = struct{}{}
+			genRows[part.AssetRef.Generation] += part.Rows
+			if part.AssetRef.Length > 0 {
+				genInputBytes[part.AssetRef.Generation] = saturatingAddNonNegativeInt64(genInputBytes[part.AssetRef.Generation], part.AssetRef.Length)
+			}
+		} else if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.Length > 0 {
+			genInputBytes[part.AssetRef.Generation] = saturatingAddNonNegativeInt64(genInputBytes[part.AssetRef.Generation], part.AssetRef.Length)
+		}
+	}
+
+	return &insertOnlyMergeWaveScanContext{
+		baseView:        view,
+		assetRefsByGen:  assetRefsByGen,
+		typedRefsByGen:  typedRefsByGen,
+		presentGens:     presentGens,
+		genRows:         genRows,
+		genInputBytes:   genInputBytes,
+		colRoutes:       colRoutes,
+		expectedRowCols: expectedRowCols,
+		hasTypedOwners:  hasTypedOwners,
+		typedFields:     typedFields,
+		typedDictModes:  typedDictModes,
+		typedRefs:       typedRefs,
+		typedRefsLoaded: typedRefsLoaded,
+	}, nil
+}
+
+func (s *insertOnlyMergeWaveScanContext) hasAllGenerations(gens []uint64) bool {
+	for _, g := range gens {
+		if _, ok := s.presentGens[g]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *insertOnlyMergeWaveScanContext) windowStats(gens []uint64) (rows int, inputBytes int64) {
+	if len(gens) == 1 {
+		g := gens[0]
+		return s.genRows[g], s.genInputBytes[g]
+	}
+	seen := make(map[uint64]struct{}, len(gens))
+	for _, g := range gens {
+		if _, dup := seen[g]; dup {
+			continue
+		}
+		seen[g] = struct{}{}
+		rows += s.genRows[g]
+		inputBytes = saturatingAddNonNegativeInt64(inputBytes, s.genInputBytes[g])
+	}
+	return rows, inputBytes
+}
+
+func (s *insertOnlyMergeWaveScanContext) filteredViewForGenerations(gens []uint64) columnPhysicalScanSnapshotView {
+	view := s.baseView
+	if len(gens) == 0 {
+		view.AssetRefs = nil
+		view.TypedColumnPartRefs = nil
+		return view
+	}
+	orderedGens := gens
+	if len(gens) > 1 {
+		sorted := true
+		for i := 1; i < len(gens); i++ {
+			if gens[i] <= gens[i-1] {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			orderedGens = append([]uint64(nil), gens...)
+			sort.Slice(orderedGens, func(i, j int) bool { return orderedGens[i] < orderedGens[j] })
+			unique := orderedGens[:0]
+			for _, g := range orderedGens {
+				if len(unique) == 0 || unique[len(unique)-1] != g {
+					unique = append(unique, g)
+				}
+			}
+			orderedGens = unique
+		}
+	}
+	assetCount := 0
+	typedCount := 0
+	for _, g := range orderedGens {
+		assetCount += len(s.assetRefsByGen[g])
+		typedCount += len(s.typedRefsByGen[g])
+	}
+	filteredAssets := make([]columnManifestAssetRefForScan, 0, assetCount)
+	filteredTyped := make([]columnManifestAssetRefForScan, 0, typedCount)
+	for _, g := range orderedGens {
+		filteredAssets = append(filteredAssets, s.assetRefsByGen[g]...)
+		filteredTyped = append(filteredTyped, s.typedRefsByGen[g]...)
+	}
+	view.AssetRefs = filteredAssets
+	view.TypedColumnPartRefs = filteredTyped
+	return view
+}
+
+func saturatingMulNonNegativeInt64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func estimateInsertOnlyWindowBuildMemoryBytes(rows, numCols int, inputAssetBytes int64) int64 {
+	if rows <= 0 {
+		return minInsertOnlyMergeWindowEstimateBytes
+	}
+	colValSize := int64(unsafe.Sizeof(columnDeclaredValue{}))
+	rowStructSize := int64(unsafe.Sizeof(columnDeclaredRow{}))
+	slabsBytes := saturatingMulNonNegativeInt64(saturatingMulNonNegativeInt64(int64(rows), int64(numCols)), colValSize)
+	rowSliceBytes := saturatingMulNonNegativeInt64(int64(rows), rowStructSize)
+	payloadBytes := saturatingMulNonNegativeInt64(inputAssetBytes, 4)
+	if floor := saturatingMulNonNegativeInt64(int64(rows), 128); payloadBytes < floor {
+		payloadBytes = floor
+	}
+	est := saturatingAddNonNegativeInt64(saturatingAddNonNegativeInt64(slabsBytes, rowSliceBytes), payloadBytes)
+	if est < minInsertOnlyMergeWindowEstimateBytes {
+		return minInsertOnlyMergeWindowEstimateBytes
+	}
+	return est
+}
+
+func resolveInsertOnlyMergeWindowMemoryBudgetBytes(explicitBudget int64) int64 {
+	if explicitBudget > 0 {
+		return explicitBudget
+	}
+	return resolveInsertOnlyMergeWindowMemoryBudgetBytesWithInputs(explicitBudget, detectHostMemoryBytes(), debug.SetMemoryLimit(-1))
+}
+
+func resolveInsertOnlyMergeWindowMemoryBudgetBytesWithInputs(explicitBudget, hostMemBytes, goMemLimitBytes int64) int64 {
+	if explicitBudget > 0 {
+		return explicitBudget
+	}
+	var budget int64
+	if hostMemBytes > 0 {
+		budget = hostMemBytes / 4
+	}
+	if goMemLimitBytes > 0 && goMemLimitBytes < math.MaxInt64 {
+		limitBudget := goMemLimitBytes / 3
+		if budget <= 0 || limitBudget < budget {
+			budget = limitBudget
+		}
+	}
+	if budget <= 0 {
+		budget = defaultInsertOnlyMergeWindowMemoryBudgetBytes
+	}
+	if budget < minAutoInsertOnlyMergeWindowMemoryBudgetBytes {
+		budget = minAutoInsertOnlyMergeWindowMemoryBudgetBytes
+	}
+	return budget
+}
+
+func resolveInsertOnlyMergeWindowWorkers(maxWorkersOpt, numWindows int, maxWindowEstBytes, memBudget int64) int {
+	if numWindows <= 1 {
+		return 1
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if maxWorkersOpt > 0 {
+		workers = maxWorkersOpt
+	}
+	if maxWindowEstBytes > 0 && memBudget > 0 {
+		memCap64 := memBudget / maxWindowEstBytes
+		if memCap64 < 1 {
+			memCap64 = 1
+		}
+		if memCap64 < int64(workers) {
+			workers = int(memCap64)
+		}
+	}
+	if workers > numWindows {
+		workers = numWindows
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
+
+func resolveInsertOnlyMergeWaveDiskBudgetBytes(windowWorkers int) int64 {
+	if windowWorkers <= 1 {
+		return maxInsertOnlyMergeWavePreparedBytes
+	}
+	scaled := saturatingMulNonNegativeInt64(int64(windowWorkers), maxInsertOnlyMergeWavePreparedBytes)
+	if scaled < maxInsertOnlyMergeWavePreparedBytes {
+		return maxInsertOnlyMergeWavePreparedBytes
+	}
+	if scaled > maxInsertOnlyMergeParallelWavePreparedBytes {
+		return maxInsertOnlyMergeParallelWavePreparedBytes
+	}
+	return scaled
+}
+
+func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state columnStoreCompactionState, genSet map[uint64]struct{}, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, int64, error) {
+	rows, _, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabs(ctx, state, genSet, readIntegrity)
+	return rows, physBytes, err
+}
+
+func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Context, state columnStoreCompactionState, genSet map[uint64]struct{}, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, [][]columnDeclaredValue, int64, error) {
+	scanCtx, err := c.prepareInsertOnlyMergeWaveScanContext(state)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	gens := make([]uint64, 0, len(genSet))
+	for g := range genSet {
+		gens = append(gens, g)
+	}
+	return c.materializeInsertOnlyWindowRowsWithSlabsForPreparedView(ctx, state, scanCtx, gens, readIntegrity, runtime.GOMAXPROCS(0))
+}
+
+func (c *Collection) materializeInsertOnlyWindowRowsWithSlabsForPreparedView(
+	ctx context.Context,
+	state columnStoreCompactionState,
+	scanCtx *insertOnlyMergeWaveScanContext,
+	winGens []uint64,
+	readIntegrity ColumnAssetReadIntegrity,
+	maxAssetWorkers int,
+) ([]columnDeclaredRow, [][]columnDeclaredValue, int64, error) {
+	view := scanCtx.filteredViewForGenerations(winGens)
+	if len(view.AssetRefs) == 0 {
+		return nil, nil, 0, nil
+	}
+
+	colRoutes := scanCtx.colRoutes
+	expectedRowCols := scanCtx.expectedRowCols
+	hasTypedOwners := scanCtx.hasTypedOwners
+	typedFields := scanCtx.typedFields
+	typedDictModes := scanCtx.typedDictModes
+	typedRefs := scanCtx.typedRefs
+	typedRefsLoaded := scanCtx.typedRefsLoaded
+
 	const slabRows = 4096
 	numCols := len(state.cfg.Columns)
 
-	if len(view.AssetRefs) >= 2 && runtime.GOMAXPROCS(0) > 1 {
-		return c.materializeInsertOnlyWindowRowsParallel(ctx, state, view, readIntegrity, colRoutes, expectedRowCols, hasTypedOwners, typedFields, typedDictModes, typedRefs, typedRefsLoaded, slabRows, numCols)
+	assetWorkers := maxAssetWorkers
+	if assetWorkers <= 0 {
+		assetWorkers = runtime.GOMAXPROCS(0)
+	}
+	if assetWorkers > len(view.AssetRefs) {
+		assetWorkers = len(view.AssetRefs)
+	}
+	if len(view.AssetRefs) >= 2 && assetWorkers > 1 {
+		return c.materializeInsertOnlyWindowRowsParallel(ctx, state, view, readIntegrity, colRoutes, expectedRowCols, hasTypedOwners, typedFields, typedDictModes, typedRefs, typedRefsLoaded, slabRows, numCols, assetWorkers)
 	}
 
 	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
@@ -793,6 +1049,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	typedRefsLoaded bool,
 	slabRows int,
 	numCols int,
+	workers int,
 ) ([]columnDeclaredRow, [][]columnDeclaredValue, int64, error) {
 	workCtx := ctx
 	if workCtx == nil {
@@ -801,9 +1058,14 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	workCtx, cancel := context.WithCancel(workCtx)
 	defer cancel()
 
-	workers := runtime.GOMAXPROCS(0)
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
 	if workers > len(view.AssetRefs) {
 		workers = len(view.AssetRefs)
+	}
+	if workers < 1 {
+		workers = 1
 	}
 	perAssetRows := make([][]columnDeclaredRow, len(view.AssetRefs))
 	perAssetBytes := make([]int64, len(view.AssetRefs))
@@ -938,17 +1200,22 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 }
 
 func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnStoreCompactionState, cfg ColumnStoreConfig, allowCompactionZSTD bool, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
+	return c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, cfg, allowCompactionZSTD, 0, rows)
+}
+
+func (c *Collection) prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state columnStoreCompactionState, cfg ColumnStoreConfig, allowCompactionZSTD bool, aggregateMetadataMaxWorkers int, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
 	prepared := ColumnPublishPreparedAssets{RowCount: len(rows)}
 	if len(rows) == 0 {
 		return prepared, nil
 	}
 	input := columnWritePublishInput{
-		allowCompactionZSTD: allowCompactionZSTD,
-		meta:                state.meta,
-		operation:           ColumnPublishOperationInsert,
-		rows:                len(rows),
-		declaredRows:        rows,
-		declaredRowsReady:   true,
+		allowCompactionZSTD:         allowCompactionZSTD,
+		aggregateMetadataMaxWorkers: aggregateMetadataMaxWorkers,
+		meta:                        state.meta,
+		operation:                   ColumnPublishOperationInsert,
+		rows:                        len(rows),
+		declaredRows:                rows,
+		declaredRowsReady:           true,
 	}
 	return c.prepareColumnPhysicalAssetRowsForCompaction(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,
@@ -980,12 +1247,35 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 	if maxWindowsPerCommit <= 0 {
 		maxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit
 	}
+	memBudget := resolveInsertOnlyMergeWindowMemoryBudgetBytes(opts.WindowMemoryBudgetBytes)
+
+	type waveCandidate struct {
+		windowIdx     int
+		gens          []uint64
+		estRows       int
+		estInputBytes int64
+		estMemBytes   int64
+	}
 	type wavePreparedItem struct {
 		prepared  ColumnPublishPreparedAssets
 		physBytes int64
 		rows      int
 		locator   columnPrimaryRowLocatorWaveWindow
 	}
+	type waveSlotResult struct {
+		prepared       ColumnPublishPreparedAssets
+		physBytes      int64
+		rows           int
+		targetGen      uint64
+		skipped        bool
+		completed      bool
+		locator        columnPrimaryRowLocatorWaveWindow
+		rangeCandidate bool
+		rangeValue     columnPrimaryRowLocatorRange
+		firstKey       []byte
+		lastKey        []byte
+	}
+
 	for startIdx := 0; startIdx < len(windows); {
 		for attempt := 0; ; attempt++ {
 			if err := ctx.Err(); err != nil {
@@ -995,17 +1285,82 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			if err != nil {
 				return stats, err
 			}
+			scanCtx, err := c.prepareInsertOnlyMergeWaveScanContext(state)
+			if err != nil {
+				closeState()
+				return stats, err
+			}
+			omitPK := columnStoreOmitPrimaryKeyIndex(state.meta)
 			allowRange := columnMetaAllowsRangeLocators(state.meta)
 			locatorRootName := collectionColumnRowLocatorRootName(state.meta.Name)
 			locatorRoots := state.catalog.rootStack(locatorRootName)
+			numCols := len(state.cfg.Columns)
 
+			// Non-circular iterative wave candidate pre-selection.
+			waveCandidates := make([]waveCandidate, 0, min(maxWindowsPerCommit, len(windows)-startIdx))
+			waveEndIdx := startIdx
+			var maxWindowEstBytes int64
+			var estWaveDiskBytes int64
+			var estWaveLocatorBytes int64
+			for idx := startIdx; idx < len(windows) && len(waveCandidates) < maxWindowsPerCommit; idx++ {
+				winGens := windows[idx]
+				if !scanCtx.hasAllGenerations(winGens) {
+					waveEndIdx = idx + 1
+					continue
+				}
+				winRows, winInputBytes := scanCtx.windowStats(winGens)
+				candEstMem := estimateInsertOnlyWindowBuildMemoryBytes(winRows, numCols, winInputBytes)
+				nextMaxEst := maxWindowEstBytes
+				if candEstMem > nextMaxEst {
+					nextMaxEst = candEstMem
+				}
+				provWorkers := resolveInsertOnlyMergeWindowWorkers(opts.MaxWindowWorkers, len(waveCandidates)+1, nextMaxEst, memBudget)
+				waveDiskBudget := resolveInsertOnlyMergeWaveDiskBudgetBytes(provWorkers)
+				if len(waveCandidates) > 0 {
+					if estWaveDiskBytes >= waveDiskBudget {
+						break
+					}
+					if !omitPK && !allowRange && estWaveLocatorBytes >= maxInsertOnlyMergeWaveLocatorBytes {
+						break
+					}
+				}
+				waveCandidates = append(waveCandidates, waveCandidate{
+					windowIdx:     idx,
+					gens:          winGens,
+					estRows:       winRows,
+					estInputBytes: winInputBytes,
+					estMemBytes:   candEstMem,
+				})
+				maxWindowEstBytes = nextMaxEst
+				estWaveDiskBytes = saturatingAddNonNegativeInt64(estWaveDiskBytes, winInputBytes)
+				if !omitPK && !allowRange {
+					estWaveLocatorBytes = saturatingAddNonNegativeInt64(estWaveLocatorBytes, saturatingMulNonNegativeInt64(int64(winRows), 64))
+				}
+				waveEndIdx = idx + 1
+			}
+
+			if len(waveCandidates) == 0 {
+				closeState()
+				startIdx = waveEndIdx
+				break
+			}
+
+			windowWorkers := resolveInsertOnlyMergeWindowWorkers(opts.MaxWindowWorkers, len(waveCandidates), maxWindowEstBytes, memBudget)
+			assetWorkers := runtime.GOMAXPROCS(0)
+			aggMaxWorkers := 0
+			if windowWorkers > 1 {
+				sub := runtime.GOMAXPROCS(0) / windowWorkers
+				if sub < 1 {
+					sub = 1
+				}
+				assetWorkers = sub
+				aggMaxWorkers = sub
+			}
+
+			slotResults := make([]waveSlotResult, len(waveCandidates))
 			var waveItems []wavePreparedItem
 			var waveLocators []columnPrimaryRowLocatorWaveWindow
 			var mergedStableResources *rootpublication.StableResourceSet
-			waveGenSet := make(map[uint64]struct{})
-			var wavePreparedBytes int64
-			var waveSkippedPhysBytes int64
-			waveEndIdx := startIdx
 
 			releaseWaveStable := func() {
 				if mergedStableResources != nil {
@@ -1018,6 +1373,12 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 						waveItems[i].prepared.stableResources = nil
 					}
 				}
+				for i := range slotResults {
+					if slotResults[i].prepared.stableResources != nil {
+						slotResults[i].prepared.stableResources.Release()
+						slotResults[i].prepared.stableResources = nil
+					}
+				}
 			}
 			cleanupWave := func(baseErr error) error {
 				releaseWaveStable()
@@ -1025,50 +1386,92 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				if baseErr != nil {
 					cleanupErrs = append(cleanupErrs, baseErr)
 				}
+				var legacyAssets []ColumnPreparedAsset
 				for i := range waveItems {
-					if !waveItems[i].prepared.stableResourcesRequired {
-						if cleanupErr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), waveItems[i].prepared.Assets); cleanupErr != nil {
-							cleanupErrs = append(cleanupErrs, cleanupErr)
-						}
+					if !waveItems[i].prepared.stableResourcesRequired && len(waveItems[i].prepared.Assets) > 0 {
+						legacyAssets = append(legacyAssets, waveItems[i].prepared.Assets...)
+					}
+				}
+				for i := range slotResults {
+					if !slotResults[i].prepared.stableResourcesRequired && len(slotResults[i].prepared.Assets) > 0 {
+						legacyAssets = append(legacyAssets, slotResults[i].prepared.Assets...)
+					}
+				}
+				if len(legacyAssets) > 0 {
+					if cleanupErr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), legacyAssets); cleanupErr != nil {
+						cleanupErrs = append(cleanupErrs, cleanupErr)
 					}
 				}
 				return errors.Join(cleanupErrs...)
 			}
 
-			for idx := startIdx; idx < len(windows) && len(waveItems) < maxWindowsPerCommit; idx++ {
-				if len(waveItems) > 0 && wavePreparedBytes >= maxInsertOnlyMergeWavePreparedBytes {
-					break
+			waveCtx, cancelWave := context.WithCancel(ctx)
+			var firstErrMu sync.Mutex
+			var firstErr error
+			recordErr := func(err error) {
+				if err == nil {
+					return
 				}
-				if err := ctx.Err(); err != nil {
-					closeState()
-					return stats, cleanupWave(err)
+				firstErrMu.Lock()
+				if firstErr == nil {
+					firstErr = err
 				}
-				winGens := windows[idx]
-				winGenSet := make(map[uint64]struct{}, len(winGens))
-				for _, g := range winGens {
-					winGenSet[g] = struct{}{}
+				firstErrMu.Unlock()
+				cancelWave()
+			}
+
+			var dispatchMu sync.Mutex
+			nextSlot := 0
+			var nonRangeLocatorBytes int64
+			nextCandidateSlot := func() (int, bool) {
+				dispatchMu.Lock()
+				defer dispatchMu.Unlock()
+				if waveCtx.Err() != nil {
+					return 0, false
 				}
-				allPresent, err := manifestRecordsContainAllGenerations(state.records, winGenSet)
+				if nextSlot >= len(waveCandidates) {
+					return 0, false
+				}
+				if nextSlot > 0 && !omitPK && nonRangeLocatorBytes >= maxInsertOnlyMergeWaveLocatorBytes {
+					return 0, false
+				}
+				slot := nextSlot
+				nextSlot++
+				return slot, true
+			}
+			noteNonRangeLocatorBytes := func(n int64) {
+				if n <= 0 || omitPK {
+					return
+				}
+				dispatchMu.Lock()
+				nonRangeLocatorBytes = saturatingAddNonNegativeInt64(nonRangeLocatorBytes, n)
+				dispatchMu.Unlock()
+			}
+
+			buildSlot := func(slot int) {
+				if err := waveCtx.Err(); err != nil {
+					return
+				}
+				cand := waveCandidates[slot]
+				windowRows, windowSlabs, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabsForPreparedView(waveCtx, state, scanCtx, cand.gens, opts.ReadIntegrity, assetWorkers)
 				if err != nil {
-					closeState()
-					return stats, cleanupWave(err)
-				}
-				if !allPresent {
-					waveEndIdx = idx + 1
-					continue
-				}
-				windowRows, windowSlabs, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabs(ctx, state, winGenSet, opts.ReadIntegrity)
-				if err != nil {
-					closeState()
-					return stats, cleanupWave(err)
+					recordErr(err)
+					return
 				}
 				if len(windowRows) == 0 {
 					releaseColumnDeclaredValueSlabs(windowSlabs)
-					waveSkippedPhysBytes += physBytes
-					waveEndIdx = idx + 1
-					continue
+					slotResults[slot] = waveSlotResult{
+						physBytes: physBytes,
+						skipped:   true,
+						completed: true,
+					}
+					return
 				}
-				targetGen := state.manifest.Generation + 1 + uint64(len(waveItems))
+				if err := waveCtx.Err(); err != nil {
+					releaseColumnDeclaredValueSlabs(windowSlabs)
+					return
+				}
+				targetGen := state.manifest.Generation + 1 + uint64(slot)
 				prepCfg := state.cfg.copy()
 				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 				prepCfg.ActiveManifest = &prevIdentity
@@ -1080,96 +1483,174 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 						prepCfg.TypedColumnCompression = opts.TypedColumnCompression
 					}
 				}
-				prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, allowCompactionZSTD, windowRows)
+				prepared, err := c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, windowRows)
 				releaseColumnDeclaredValueSlabs(windowSlabs)
 				if err != nil {
-					closeState()
-					return stats, cleanupWave(err)
+					recordErr(err)
+					return
 				}
+				res := waveSlotResult{
+					prepared:  prepared,
+					physBytes: physBytes,
+					rows:      len(windowRows),
+					targetGen: targetGen,
+				}
+				// Attach prepared assets before validation so unified post-wave
+				// cleanup always releases stableResources and batches legacy
+				// shared-segment cleanup on validation failure.
+				slotResults[slot] = res
 				if prepared.stableResourcesRequired || prepared.stableResources != nil {
 					if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
-						if prepared.stableResources != nil {
-							prepared.stableResources.Release()
-							prepared.stableResources = nil
-						}
-						if !prepared.stableResourcesRequired {
-							err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
-						}
-						closeState()
-						return stats, cleanupWave(err)
+						recordErr(err)
+						return
 					}
 				}
-				locatorDocs := make([]columnWriteDocument, len(windowRows))
-				for i := range windowRows {
-					locatorDocs[i].ID = windowRows[i].ID
-				}
-				locWin := columnPrimaryRowLocatorWaveWindow{
-					generation:        targetGen,
-					appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-				}
-				if allowRange {
-					winPlan := ColumnPublishPlan{
-						Operation:             ColumnPublishOperationInsert,
-						AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-						UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
-						Rows:                  len(windowRows),
+				if !omitPK {
+					locWin := columnPrimaryRowLocatorWaveWindow{
+						generation:        targetGen,
+						appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 					}
-					if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRange(winPlan, locatorDocs); ok &&
-						!columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey, waveLocators) {
-						supersededCheck := make(map[uint64]struct{}, len(waveGenSet)+len(winGenSet))
-						for g := range waveGenSet {
-							supersededCheck[g] = struct{}{}
+					if allowRange {
+						winPlan := ColumnPublishPlan{
+							Operation:             ColumnPublishOperationInsert,
+							AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+							UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
+							Rows:                  len(windowRows),
 						}
-						for g := range winGenSet {
-							supersededCheck[g] = struct{}{}
+						if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRangeFromDeclaredRows(winPlan, windowRows); ok {
+							res.rangeCandidate = true
+							res.rangeValue = r
+							res.firstKey = bytes.Clone(firstKey)
+							res.lastKey = bytes.Clone(lastKey)
 						}
-						canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, supersededCheck)
+					}
+					if !res.rangeCandidate {
+						locatorDocs := make([]columnWriteDocument, len(windowRows))
+						for i := range windowRows {
+							locatorDocs[i].ID = windowRows[i].ID
+						}
+						locWin.documents = locatorDocs
+						noteNonRangeLocatorBytes(saturatingMulNonNegativeInt64(int64(len(locatorDocs)), 64))
+					}
+					res.locator = locWin
+				}
+				res.completed = true
+				slotResults[slot] = res
+				windowRows = nil
+			}
+
+			if windowWorkers == 1 {
+				for {
+					slot, ok := nextCandidateSlot()
+					if !ok {
+						break
+					}
+					buildSlot(slot)
+				}
+			} else {
+				var wg sync.WaitGroup
+				wg.Add(windowWorkers)
+				for w := 0; w < windowWorkers; w++ {
+					go func() {
+						defer wg.Done()
+						for {
+							slot, ok := nextCandidateSlot()
+							if !ok {
+								return
+							}
+							buildSlot(slot)
+						}
+					}()
+				}
+				wg.Wait()
+			}
+			cancelWave()
+
+			dispatched := nextSlot
+			if firstErr != nil {
+				closeState()
+				return stats, cleanupWave(firstErr)
+			}
+			if err := ctx.Err(); err != nil {
+				closeState()
+				return stats, cleanupWave(err)
+			}
+			if dispatched > 0 && dispatched < len(waveCandidates) {
+				waveEndIdx = waveCandidates[dispatched-1].windowIdx + 1
+			}
+
+			// Deterministic ascending slot-order assembly.
+			waveGenSet := make(map[uint64]struct{})
+			var waveSkippedPhysBytes int64
+			var maxTargetGen uint64
+			nonSkippedCount := 0
+			for slot := 0; slot < dispatched; slot++ {
+				res := &slotResults[slot]
+				if !res.completed {
+					closeState()
+					return stats, cleanupWave(fmt.Errorf("collections: insert-only merge wave slot %d incomplete", slot))
+				}
+				if res.skipped {
+					waveSkippedPhysBytes += res.physBytes
+					continue
+				}
+				nonSkippedCount++
+				if res.targetGen > maxTargetGen {
+					maxTargetGen = res.targetGen
+				}
+				for _, g := range waveCandidates[slot].gens {
+					waveGenSet[g] = struct{}{}
+				}
+			}
+
+			if nonSkippedCount == 0 {
+				stats.PhysicalBytesRead += waveSkippedPhysBytes
+				closeState()
+				startIdx = waveEndIdx
+				break
+			}
+
+			waveItems = make([]wavePreparedItem, 0, nonSkippedCount)
+			if !omitPK {
+				waveLocators = make([]columnPrimaryRowLocatorWaveWindow, 0, nonSkippedCount)
+			}
+			for slot := 0; slot < dispatched; slot++ {
+				res := &slotResults[slot]
+				if res.skipped {
+					continue
+				}
+				locWin := res.locator
+				if !omitPK && res.rangeCandidate {
+					if !columnPrimaryRowLocatorRangeOverlapsAny(res.firstKey, res.lastKey, waveLocators) {
+						canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, res.firstKey, res.lastKey, waveGenSet)
 						if err != nil {
-							if prepared.stableResources != nil {
-								prepared.stableResources.Release()
-								prepared.stableResources = nil
-							}
-							if !prepared.stableResourcesRequired {
-								err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
-							}
 							closeState()
 							return stats, cleanupWave(err)
 						}
 						if canEmit {
 							locWin.hasRange = true
-							locWin.rangeValue = r
-							locWin.firstKey = bytes.Clone(firstKey)
-							locWin.lastKey = bytes.Clone(lastKey)
-							locatorDocs = nil
+							locWin.rangeValue = res.rangeValue
+							locWin.firstKey = res.firstKey
+							locWin.lastKey = res.lastKey
 						}
 					}
+					if !locWin.hasRange {
+						locWin.documents = expandColumnPrimaryRowLocatorRangeDocuments(res.rangeValue)
+					}
 				}
-				if !locWin.hasRange {
-					locWin.documents = locatorDocs
-					wavePreparedBytes += int64(len(locatorDocs)) * 64
-				}
-				for _, asset := range prepared.Assets {
-					wavePreparedBytes += asset.Bytes
-				}
+				// Transfer ownership of prepared assets & stableResources into
+				// waveItems so cleanupWave never double-releases or duplicates.
+				prepared := res.prepared
+				res.prepared = ColumnPublishPreparedAssets{}
 				waveItems = append(waveItems, wavePreparedItem{
 					prepared:  prepared,
-					physBytes: physBytes,
-					rows:      len(windowRows),
+					physBytes: res.physBytes,
+					rows:      res.rows,
 					locator:   locWin,
 				})
-				waveLocators = append(waveLocators, locWin)
-				for g := range winGenSet {
-					waveGenSet[g] = struct{}{}
+				if !omitPK {
+					waveLocators = append(waveLocators, locWin)
 				}
-				waveEndIdx = idx + 1
-				windowRows = nil
-			}
-
-			if len(waveItems) == 0 {
-				stats.PhysicalBytesRead += waveSkippedPhysBytes
-				closeState()
-				startIdx = waveEndIdx
-				break
 			}
 
 			combinedPrepared := ColumnPublishPreparedAssets{}
@@ -1226,7 +1707,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				closeState()
 				return stats, cleanupWave(err)
 			}
-			finalGen := state.manifest.Generation + uint64(len(waveItems))
+			finalGen := maxTargetGen
 			manifest, err := encodeColumnManifestAtGeneration(ColumnPublishManifestEncodeInput{
 				Collection:             state.meta.Name,
 				ColumnStore:            state.cfg,
@@ -1360,6 +1841,8 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 			c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 			c.invalidateTypedGraphPublication()
+			slotResults = nil
+			scanCtx = nil
 			waveItems = nil
 			waveLocators = nil
 			locatorTable = nil

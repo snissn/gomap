@@ -363,6 +363,132 @@ func detectColumnPrimaryRowLocatorRange(plan ColumnPublishPlan, documents []colu
 	return columnPrimaryRowLocatorRange{}, nil, nil, false
 }
 
+// detectColumnPrimaryRowLocatorRangeFromDeclaredRows mirrors
+// detectColumnPrimaryRowLocatorRange directly over columnDeclaredRow slices so
+// compaction workers can detect range locators without allocating an
+// intermediate []columnWriteDocument slice.
+func detectColumnPrimaryRowLocatorRangeFromDeclaredRows(plan ColumnPublishPlan, rows []columnDeclaredRow) (columnPrimaryRowLocatorRange, []byte, []byte, bool) {
+	if plan.Operation != ColumnPublishOperationInsert ||
+		len(rows) < columnPrimaryRowLocatorRangeMinRows ||
+		len(rows) > math.MaxUint32 ||
+		plan.UpdatedActiveManifest.Generation == 0 {
+		return columnPrimaryRowLocatorRange{}, nil, nil, false
+	}
+	first := rows[0].ID
+	if len(first) == 0 || rows[0].Preserved != nil || isColumnPrimaryRowLocatorRangeKey(first) {
+		return columnPrimaryRowLocatorRange{}, nil, nil, false
+	}
+	last := rows[len(rows)-1].ID
+	if len(last) != len(first) || isColumnPrimaryRowLocatorRangeKey(last) {
+		return columnPrimaryRowLocatorRange{}, nil, nil, false
+	}
+	count := uint64(len(rows))
+
+	// Try Codec 1: optional prefix + 8-byte big-endian uint64.
+	if len(first) >= 8 {
+		prefixLen := len(first) - 8
+		prefix := first[:prefixLen]
+		baseNum := binary.BigEndian.Uint64(first[prefixLen:])
+		if count-1 <= math.MaxUint64-baseNum {
+			ok := true
+			for i := 1; i < len(rows); i++ {
+				row := rows[i]
+				if row.Preserved != nil || len(row.ID) != len(first) {
+					ok = false
+					break
+				}
+				if prefixLen > 0 && !bytes.Equal(row.ID[:prefixLen], prefix) {
+					ok = false
+					break
+				}
+				if binary.BigEndian.Uint64(row.ID[prefixLen:]) != baseNum+uint64(i) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return columnPrimaryRowLocatorRange{
+					CodecKind:         columnPrimaryRowLocatorRangeCodecU64,
+					Width:             8,
+					Prefix:            bytes.Clone(prefix),
+					BaseNum:           baseNum,
+					RowCount:          uint32(len(rows)),
+					Generation:        plan.UpdatedActiveManifest.Generation,
+					PartID:            columnPhysicalRowAssetPartID,
+					AppliedCommandLSN: plan.AppliedCommandLSN,
+				}, first, last, true
+			}
+		}
+	}
+
+	// Try Codec 2: optional prefix + fixed-width zero-padded decimal digits.
+	digitEnd := len(first)
+	digitStart := digitEnd
+	for digitStart > 0 && digitEnd-digitStart < 20 && first[digitStart-1] >= '0' && first[digitStart-1] <= '9' {
+		digitStart--
+	}
+	width := digitEnd - digitStart
+	if width >= 1 {
+		prefixLen := digitStart
+		prefix := first[:prefixLen]
+		if baseNum, ok := parseFixedWidthDecimalUint64(first[prefixLen:]); ok && count-1 <= math.MaxUint64-baseNum {
+			var scratch [20]byte
+			if formatFixedWidthDecimalUint64(scratch[:width], baseNum+count-1, width) {
+				matched := true
+				for i := 1; i < len(rows); i++ {
+					row := rows[i]
+					if row.Preserved != nil || len(row.ID) != len(first) {
+						matched = false
+						break
+					}
+					if prefixLen > 0 && !bytes.Equal(row.ID[:prefixLen], prefix) {
+						matched = false
+						break
+					}
+					num, numOK := parseFixedWidthDecimalUint64(row.ID[prefixLen:])
+					if !numOK || num != baseNum+uint64(i) {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return columnPrimaryRowLocatorRange{
+						CodecKind:         columnPrimaryRowLocatorRangeCodecDec,
+						Width:             uint8(width),
+						Prefix:            bytes.Clone(prefix),
+						BaseNum:           baseNum,
+						RowCount:          uint32(len(rows)),
+						Generation:        plan.UpdatedActiveManifest.Generation,
+						PartID:            columnPhysicalRowAssetPartID,
+						AppliedCommandLSN: plan.AppliedCommandLSN,
+					}, first, last, true
+				}
+			}
+		}
+	}
+
+	return columnPrimaryRowLocatorRange{}, nil, nil, false
+}
+
+// expandColumnPrimaryRowLocatorRangeDocuments materializes point-locator
+// document IDs for a detected range backed by one contiguous byte arena.
+func expandColumnPrimaryRowLocatorRangeDocuments(r columnPrimaryRowLocatorRange) []columnWriteDocument {
+	n := int(r.RowCount)
+	if n <= 0 {
+		return nil
+	}
+	keyLen := len(r.Prefix) + int(r.Width)
+	idArena := make([]byte, n*keyLen)
+	docs := make([]columnWriteDocument, n)
+	for i := 0; i < n; i++ {
+		off := i * keyLen
+		key := idArena[off : off+keyLen : off+keyLen]
+		r.formatKey(uint32(i), key)
+		docs[i].ID = key
+	}
+	return docs
+}
+
 func rootHasColumnPrimaryRowLocatorRanges(snap *backenddb.Snapshot, roots []uint64) (bool, error) {
 	if snap == nil || len(roots) == 0 {
 		return false, nil

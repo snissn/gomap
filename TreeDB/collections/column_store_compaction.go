@@ -32,6 +32,15 @@ type ColumnStoreCompactOptions struct {
 	// combined into a single atomic root-publication commit wave. Zero defaults
 	// to DefaultMaxInsertOnlyMergeWindowsPerCommit.
 	MaxWindowsPerCommit int
+	// MaxWindowWorkers optionally bounds the maximum number of insert-only merge
+	// windows built concurrently within a commit wave. Zero selects an automatic
+	// worker count bounded by GOMAXPROCS and WindowMemoryBudgetBytes; 1 forces
+	// serial window builds.
+	MaxWindowWorkers int
+	// WindowMemoryBudgetBytes optionally bounds the estimated working-set memory
+	// (in bytes) for concurrent in-flight insert-only compaction window builds.
+	// Zero derives a conservative default from GOMEMLIMIT and host memory.
+	WindowMemoryBudgetBytes int64
 	// TypedColumnCompression optionally overrides declared-column granule
 	// compression (e.g. zstd) for merged parts built during compaction.
 	TypedColumnCompression ColumnStoreTypedColumnCompression
