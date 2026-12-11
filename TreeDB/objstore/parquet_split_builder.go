@@ -437,7 +437,68 @@ func BuildSplitSetFromParquetWithStats(
 			return nil
 		}
 
+		type pqStreamFinishJob struct {
+			splitIdx int
+			tbl      *parquetColumnarTable
+		}
+
+		hasMultiSplitUnit := false
+		for _, u := range units {
+			if u.lastSplit-u.firstSplit > 1 {
+				hasMultiSplitUnit = true
+				break
+			}
+		}
+
 		workers := min(concurrency, len(units))
+		var (
+			finishCh    chan pqStreamFinishJob
+			residentSem chan struct{}
+			finishWg    sync.WaitGroup
+		)
+		if hasMultiSplitUnit && concurrency > 1 {
+			finishCh = make(chan pqStreamFinishJob)
+			// Bound total live split tables across readers and finishers to <= concurrency+1
+			// while keeping full concurrency-way sort/index/compress parallelism even when
+			// all splits fall into a single straddling streaming unit (len(units) == 1).
+			residentSem = make(chan struct{}, concurrency+1)
+			finishWorkers := min(concurrency, numSplits)
+			finishWg.Add(finishWorkers)
+			for w := 0; w < finishWorkers; w++ {
+				go func() {
+					defer finishWg.Done()
+					for job := range finishCh {
+						func() {
+							defer func() { <-residentSem }()
+							if runCtx.Err() != nil {
+								return
+							}
+							if err := finishSplit(job.splitIdx, job.tbl); err != nil {
+								recordErr(err)
+							}
+						}()
+					}
+				}()
+			}
+		}
+
+		acquireResident := func() error {
+			if residentSem == nil {
+				return nil
+			}
+			select {
+			case residentSem <- struct{}{}:
+				return nil
+			case <-runCtx.Done():
+				return runCtx.Err()
+			}
+		}
+		releaseResident := func() {
+			if residentSem != nil {
+				<-residentSem
+			}
+		}
+
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
@@ -453,20 +514,25 @@ func BuildSplitSetFromParquetWithStats(
 					u := units[uIdx]
 					unitRGs := rgMetas[u.rgStart:u.rgEnd]
 					if u.lastSplit-u.firstSplit == 1 {
-						tbl := newParquetColumnarTable(schema, splitSizes[u.firstSplit])
-						if err := readParquetRGsIntoTable(runCtx, unitRGs, schema, tbl); err != nil {
+						if err := acquireResident(); err != nil {
+							return
+						}
+						err := func() error {
+							defer releaseResident()
+							tbl := newParquetColumnarTable(schema, splitSizes[u.firstSplit])
+							if err := readParquetRGsIntoTable(runCtx, unitRGs, schema, tbl); err != nil {
+								return err
+							}
+							if tbl.rowCount != splitSizes[u.firstSplit] {
+								return fmt.Errorf("objstore: split %d read %d rows, expected %d", u.firstSplit, tbl.rowCount, splitSizes[u.firstSplit])
+							}
+							return finishSplit(u.firstSplit, tbl)
+						}()
+						if err != nil {
 							recordErr(err)
 							return
 						}
-						if tbl.rowCount != splitSizes[u.firstSplit] {
-							recordErr(fmt.Errorf("objstore: split %d read %d rows, expected %d", u.firstSplit, tbl.rowCount, splitSizes[u.firstSplit]))
-							return
-						}
-						if err := finishSplit(u.firstSplit, tbl); err != nil {
-							recordErr(err)
-							return
-						}
-					} else {
+					} else if finishCh == nil {
 						if err := streamParquetUnitToSplits(
 							runCtx,
 							unitRGs,
@@ -478,11 +544,54 @@ func BuildSplitSetFromParquetWithStats(
 							recordErr(err)
 							return
 						}
+					} else {
+						if err := acquireResident(); err != nil {
+							return
+						}
+						hasSlot := true
+						err := func() error {
+							defer func() {
+								if hasSlot {
+									releaseResident()
+								}
+							}()
+							dispatchSplit := func(splitIdx int, tbl *parquetColumnarTable) error {
+								select {
+								case finishCh <- pqStreamFinishJob{splitIdx: splitIdx, tbl: tbl}:
+									hasSlot = false
+								case <-runCtx.Done():
+									return runCtx.Err()
+								}
+								if splitIdx+1 < u.lastSplit {
+									if err := acquireResident(); err != nil {
+										return err
+									}
+									hasSlot = true
+								}
+								return nil
+							}
+							return streamParquetUnitToSplits(
+								runCtx,
+								unitRGs,
+								u.firstSplit,
+								splitSizes[u.firstSplit:u.lastSplit],
+								schema,
+								dispatchSplit,
+							)
+						}()
+						if err != nil {
+							recordErr(err)
+							return
+						}
 					}
 				}
 			}()
 		}
 		wg.Wait()
+		if finishCh != nil {
+			close(finishCh)
+			finishWg.Wait()
+		}
 
 		if firstErr != nil {
 			return nil, nil, firstErr
