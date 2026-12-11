@@ -12,14 +12,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
 	"github.com/snissn/gomap/TreeDB/collections"
 )
@@ -335,12 +336,15 @@ func BuildSplitSetFromParquetWithStats(
 	)
 
 	if len(sortSpecs) == 0 {
-		// Bounded-RAM O(R) streaming mode: scan lightweight row-group metadata
-		// to determine exact split sizes, then stream each Parquet file and row
-		// group once in forward order without rescanning prefixes, handing
-		// completed split tables across an unbuffered channel to a bounded
-		// worker pool (at most `workers + 1` splits resident in RAM).
-		_, scannedRows, err := scanParquetRowGroupMeta(ctx, paths, schema)
+		// Bounded-RAM O(R) parallel streaming mode: scan lightweight row-group
+		// metadata to determine exact split sizes and partition splits into
+		// disjoint row-group-aligned execution units. Splits aligned on row-group
+		// boundaries execute independently in parallel inside the unified
+		// Concurrency-bounded worker pool; any consecutive splits straddling a
+		// row group form one sequential forward-streaming unit in the same pool.
+		// Guarantees O(R) total work (zero prefix rescanning), <= Concurrency
+		// open FDs, and <= Concurrency splits resident in RAM.
+		rgMetas, scannedRows, err := scanParquetRowGroupMeta(ctx, paths, schema)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -374,18 +378,14 @@ func BuildSplitSetFromParquetWithStats(
 			splitSizes[s] = int(sz)
 		}
 
+		units := buildStreamPlanUnits(rgMetas, splitSizes)
 		descriptors = make([]SplitDescriptor, numSplits)
 		splitStats = make([]ParquetSplitBuildStats, numSplits)
 
-		type streamSplitJob struct {
-			splitIdx int
-			table    *parquetColumnarTable
-		}
-
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		jobs := make(chan streamSplitJob)
 		var (
+			nextUnit atomic.Int64
 			errOnce  sync.Once
 			firstErr error
 			wg       sync.WaitGroup
@@ -400,63 +400,90 @@ func BuildSplitSetFromParquetWithStats(
 			})
 		}
 
-		workers := min(concurrency, numSplits)
+		finishSplit := func(splitIdx int, tbl *parquetColumnarTable) error {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			var rowOrder []int
+			if len(withinSortSpecs) > 0 {
+				rowOrder = make([]int, tbl.rowCount)
+				for i := range rowOrder {
+					rowOrder[i] = i
+				}
+				sortRowOrder(rowOrder, tbl, withinSortSpecs)
+			}
+			desc, ss, err := buildAndUploadOneSplit(
+				runCtx,
+				backend,
+				prefix,
+				splitIdx,
+				rowOrder,
+				tbl,
+				schema,
+				hotSchema,
+				hotOrigIdx,
+				coldSchema,
+				coldOrigIdx,
+				tsColIdx,
+				partColIdx,
+				textColIdx,
+				opts,
+			)
+			if err != nil {
+				return err
+			}
+			descriptors[splitIdx] = desc
+			splitStats[splitIdx] = ss
+			return nil
+		}
+
+		workers := min(concurrency, len(units))
 		wg.Add(workers)
 		for w := 0; w < workers; w++ {
 			go func() {
 				defer wg.Done()
-				for job := range jobs {
+				for {
 					if runCtx.Err() != nil {
-						continue
+						return
 					}
-					rowOrder := make([]int, job.table.rowCount)
-					for i := range rowOrder {
-						rowOrder[i] = i
+					uIdx := int(nextUnit.Add(1) - 1)
+					if uIdx >= len(units) {
+						return
 					}
-					if len(withinSortSpecs) > 0 {
-						sortRowOrder(rowOrder, job.table, withinSortSpecs)
+					u := units[uIdx]
+					unitRGs := rgMetas[u.rgStart:u.rgEnd]
+					if u.lastSplit-u.firstSplit == 1 {
+						tbl := newParquetColumnarTable(schema, splitSizes[u.firstSplit])
+						if err := readParquetRGsIntoTable(runCtx, unitRGs, schema, tbl); err != nil {
+							recordErr(err)
+							return
+						}
+						if tbl.rowCount != splitSizes[u.firstSplit] {
+							recordErr(fmt.Errorf("objstore: split %d read %d rows, expected %d", u.firstSplit, tbl.rowCount, splitSizes[u.firstSplit]))
+							return
+						}
+						if err := finishSplit(u.firstSplit, tbl); err != nil {
+							recordErr(err)
+							return
+						}
+					} else {
+						if err := streamParquetUnitToSplits(
+							runCtx,
+							unitRGs,
+							u.firstSplit,
+							splitSizes[u.firstSplit:u.lastSplit],
+							schema,
+							finishSplit,
+						); err != nil {
+							recordErr(err)
+							return
+						}
 					}
-					desc, ss, err := buildAndUploadOneSplit(
-						runCtx,
-						backend,
-						prefix,
-						job.splitIdx,
-						rowOrder,
-						job.table,
-						schema,
-						hotSchema,
-						hotOrigIdx,
-						coldSchema,
-						coldOrigIdx,
-						tsColIdx,
-						partColIdx,
-						textColIdx,
-						opts,
-					)
-					if err != nil {
-						recordErr(err)
-						continue
-					}
-					descriptors[job.splitIdx] = desc
-					splitStats[job.splitIdx] = ss
 				}
 			}()
 		}
-
-		prodErr := streamParquetFilesToSplits(runCtx, paths, splitSizes, schema, func(splitIdx int, tbl *parquetColumnarTable) error {
-			select {
-			case jobs <- streamSplitJob{splitIdx: splitIdx, table: tbl}:
-				return nil
-			case <-runCtx.Done():
-				return runCtx.Err()
-			}
-		})
-		close(jobs)
 		wg.Wait()
 
-		if prodErr != nil && firstErr == nil {
-			firstErr = prodErr
-		}
 		if firstErr != nil {
 			return nil, nil, firstErr
 		}
@@ -642,18 +669,23 @@ func resolveParquetSortKeys(
 }
 
 func sortRowOrder(order []int, table *parquetColumnarTable, specs []resolvedSortKey) {
-	sort.Slice(order, func(i, j int) bool {
-		ri, rj := order[i], order[j]
+	slices.SortFunc(order, func(ri, rj int) int {
 		for _, sk := range specs {
 			cmp := compareTableValues(table, sk.colIdx, sk.colType, sk.bucketDiv, ri, rj)
 			if cmp != 0 {
 				if sk.desc {
-					return cmp > 0
+					return -cmp
 				}
-				return cmp < 0
+				return cmp
 			}
 		}
-		return ri < rj
+		if ri < rj {
+			return -1
+		}
+		if ri > rj {
+			return 1
+		}
+		return 0
 	})
 }
 
@@ -705,6 +737,9 @@ func buildAndUploadOneSplit(
 	splitID := fmt.Sprintf("split-%04d", splitIdx)
 	splitRelPrefix := fmt.Sprintf("splits/%s", splitID)
 	splitRows := len(rowOrder)
+	if rowOrder == nil {
+		splitRows = table.rowCount
+	}
 
 	// 1. Build primary ColumnSplit asset ("cols.tcs").
 	hotBuf, hotStats, err := buildColumnSplitAssetBytes(hotSchema, hotOrigIdx, rowOrder, table, opts.BlockRows, opts.AutoCodecProfile)
@@ -753,9 +788,17 @@ func buildAndUploadOneSplit(
 	if textColIdx >= 0 {
 		tw := collections.NewTextV3Writer(opts.TextIndexOptions)
 		textCol := &table.cols[textColIdx]
-		for docID, r := range rowOrder {
-			if err := tw.AddDocument(uint32(docID), textCol.strVals[r]); err != nil {
-				return desc, ss, fmt.Errorf("objstore: index %s doc %d: %w", splitID, docID, err)
+		if rowOrder == nil {
+			for docID, s := range textCol.strVals {
+				if err := tw.AddDocument(uint32(docID), s); err != nil {
+					return desc, ss, fmt.Errorf("objstore: index %s doc %d: %w", splitID, docID, err)
+				}
+			}
+		} else {
+			for docID, r := range rowOrder {
+				if err := tw.AddDocument(uint32(docID), textCol.strVals[r]); err != nil {
+					return desc, ss, fmt.Errorf("objstore: index %s doc %d: %w", splitID, docID, err)
+				}
 			}
 		}
 		var textBuf bytes.Buffer
@@ -777,15 +820,28 @@ func buildAndUploadOneSplit(
 	if splitRows > 0 {
 		if tsColIdx >= 0 {
 			tsVals := table.cols[tsColIdx].i64Vals
-			minTS = tsVals[rowOrder[0]]
-			maxTS = minTS
-			for _, r := range rowOrder[1:] {
-				v := tsVals[r]
-				if v < minTS {
-					minTS = v
+			if rowOrder == nil {
+				minTS = tsVals[0]
+				maxTS = minTS
+				for _, v := range tsVals[1:] {
+					if v < minTS {
+						minTS = v
+					}
+					if v > maxTS {
+						maxTS = v
+					}
 				}
-				if v > maxTS {
-					maxTS = v
+			} else {
+				minTS = tsVals[rowOrder[0]]
+				maxTS = minTS
+				for _, r := range rowOrder[1:] {
+					v := tsVals[r]
+					if v < minTS {
+						minTS = v
+					}
+					if v > maxTS {
+						maxTS = v
+					}
 				}
 			}
 		} else {
@@ -801,14 +857,27 @@ func buildAndUploadOneSplit(
 	if partColIdx >= 0 && splitRows > 0 {
 		partVals := table.cols[partColIdx].strVals
 		seen := make(map[string]struct{}, 16)
-		for _, r := range rowOrder {
-			s := partVals[r]
-			if _, ok := seen[s]; !ok {
-				seen[s] = struct{}{}
-				services = append(services, s)
+		if rowOrder == nil {
+			for _, s := range partVals {
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					// Clone partition strings so SplitDescriptor.Services never
+					// pins a split's chunked string arena in memory after upload.
+					services = append(services, strings.Clone(s))
+				}
+			}
+		} else {
+			for _, r := range rowOrder {
+				s := partVals[r]
+				if _, ok := seen[s]; !ok {
+					seen[s] = struct{}{}
+					// Clone partition strings so SplitDescriptor.Services never
+					// pins a split's chunked string arena in memory after upload.
+					services = append(services, strings.Clone(s))
+				}
 			}
 		}
-		sort.Strings(services)
+		slices.Sort(services)
 	}
 
 	_ = fullSchema
@@ -852,6 +921,35 @@ func buildColumnSplitAssetBytes(
 	n := len(rowOrder)
 	for ci, spec := range schema {
 		src := &table.cols[origIdx[ci]]
+		if rowOrder == nil {
+			switch spec.Type {
+			case collections.ColumnSplitInt64:
+				if err := w.AppendInt64(ci, src.i64Vals); err != nil {
+					return nil, collections.ColumnSplitWriteStats{}, err
+				}
+			case collections.ColumnSplitUint8:
+				if err := w.AppendUint8(ci, src.u8Vals); err != nil {
+					return nil, collections.ColumnSplitWriteStats{}, err
+				}
+			case collections.ColumnSplitDictString:
+				if err := w.AppendDictString(ci, src.strVals); err != nil {
+					return nil, collections.ColumnSplitWriteStats{}, err
+				}
+			case collections.ColumnSplitString:
+				if err := w.AppendString(ci, src.strVals); err != nil {
+					return nil, collections.ColumnSplitWriteStats{}, err
+				}
+			case collections.ColumnSplitBytes:
+				if err := w.AppendBytes(ci, src.bytesVals); err != nil {
+					return nil, collections.ColumnSplitWriteStats{}, err
+				}
+			case collections.ColumnSplitStringMap:
+				if err := w.AppendStringMapPairs(ci, src.mapKeys, src.mapVals, src.mapRowEnds); err != nil {
+					return nil, collections.ColumnSplitWriteStats{}, err
+				}
+			}
+			continue
+		}
 		switch spec.Type {
 		case collections.ColumnSplitInt64:
 			vals := make([]int64, n)
@@ -894,11 +992,36 @@ func buildColumnSplitAssetBytes(
 				return nil, collections.ColumnSplitWriteStats{}, err
 			}
 		case collections.ColumnSplitStringMap:
-			vals := make([]map[string]string, n)
-			for i, r := range rowOrder {
-				vals[i] = src.mapVals[r]
+			var totalPairs uint64
+			for _, r := range rowOrder {
+				var start uint32
+				if r > 0 {
+					start = src.mapRowEnds[r-1]
+				}
+				totalPairs += uint64(src.mapRowEnds[r] - start)
 			}
-			if err := w.AppendStringMap(ci, vals); err != nil {
+			if totalPairs > uint64(math.MaxUint32) {
+				return nil, collections.ColumnSplitWriteStats{}, fmt.Errorf("objstore: string_map column %q exceeds max uint32 entries", spec.Name)
+			}
+			var keys, vals []string
+			if totalPairs > 0 {
+				keys = make([]string, 0, int(totalPairs))
+				vals = make([]string, 0, int(totalPairs))
+			}
+			ends := make([]uint32, n)
+			for i, r := range rowOrder {
+				var start uint32
+				if r > 0 {
+					start = src.mapRowEnds[r-1]
+				}
+				end := src.mapRowEnds[r]
+				if end > start {
+					keys = append(keys, src.mapKeys[start:end]...)
+					vals = append(vals, src.mapVals[start:end]...)
+				}
+				ends[i] = uint32(len(keys))
+			}
+			if err := w.AppendStringMapPairs(ci, keys, vals, ends); err != nil {
 				return nil, collections.ColumnSplitWriteStats{}, err
 			}
 		}
@@ -967,7 +1090,7 @@ func expandParquetPatterns(patterns []string) ([]string, int64, error) {
 	if len(paths) == 0 {
 		return nil, 0, fmt.Errorf("objstore: no parquet files matched patterns %v", patterns)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 
 	var totalBytes int64
 	for _, p := range paths {
@@ -1148,17 +1271,95 @@ type resolvedSortKey struct {
 	bucketDiv int64
 }
 
+const pqStringArenaChunkBytes = 256 * 1024 // 256 KiB never-reallocating string chunks
+
+// pqStringArena packs copied string/byte payloads into fixed-capacity chunks
+// that are never reallocated once written, so unsafe.String headers remain
+// permanently valid until the table is discarded. Per-table key interning
+// deduplicates repeated map keys and dictionary strings with zero heap allocs.
+type pqStringArena struct {
+	cur       []byte
+	keyIntern map[string]string
+}
+
+func (a *pqStringArena) copyBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if len(b) > pqStringArenaChunkBytes/2 {
+		cp := make([]byte, len(b))
+		copy(cp, b)
+		return unsafe.String(unsafe.SliceData(cp), len(cp))
+	}
+	if len(a.cur)+len(b) > cap(a.cur) {
+		a.cur = make([]byte, 0, pqStringArenaChunkBytes)
+	}
+	start := len(a.cur)
+	a.cur = append(a.cur, b...)
+	return unsafe.String(unsafe.SliceData(a.cur[start:]), len(b))
+}
+
+func (a *pqStringArena) copyBytesSlice(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	if len(b) > pqStringArenaChunkBytes/2 {
+		cp := make([]byte, len(b))
+		copy(cp, b)
+		return cp
+	}
+	if len(a.cur)+len(b) > cap(a.cur) {
+		a.cur = make([]byte, 0, pqStringArenaChunkBytes)
+	}
+	start := len(a.cur)
+	a.cur = append(a.cur, b...)
+	end := len(a.cur)
+	return a.cur[start:end:end]
+}
+
+func (a *pqStringArena) internBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if a.keyIntern == nil {
+		a.keyIntern = make(map[string]string, 32)
+	}
+	if s, ok := a.keyIntern[string(b)]; ok {
+		return s
+	}
+	s := a.copyBytes(b)
+	a.keyIntern[s] = s
+	return s
+}
+
+func (a *pqStringArena) internString(s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	if a.keyIntern == nil {
+		a.keyIntern = make(map[string]string, 32)
+	}
+	if existing, ok := a.keyIntern[s]; ok {
+		return existing
+	}
+	a.keyIntern[s] = s
+	return s
+}
+
 type parquetColumnBuf struct {
-	i64Vals   []int64
-	u8Vals    []uint8
-	strVals   []string
-	bytesVals [][]byte
-	mapVals   []map[string]string
+	i64Vals    []int64
+	u8Vals     []uint8
+	strVals    []string
+	bytesVals  [][]byte
+	mapKeys    []string
+	mapVals    []string
+	mapRowEnds []uint32
 }
 
 type parquetColumnarTable struct {
 	rowCount int
 	cols     []parquetColumnBuf
+	arena    pqStringArena
 }
 
 func newParquetColumnarTable(schema []collections.ColumnSplitColumnSpec, capRows int) *parquetColumnarTable {
@@ -1174,7 +1375,7 @@ func newParquetColumnarTable(schema []collections.ColumnSplitColumnSpec, capRows
 		case collections.ColumnSplitBytes:
 			cols[i].bytesVals = make([][]byte, 0, capRows)
 		case collections.ColumnSplitStringMap:
-			cols[i].mapVals = make([]map[string]string, 0, capRows)
+			cols[i].mapRowEnds = make([]uint32, 0, capRows)
 		}
 	}
 	return &parquetColumnarTable{cols: cols}
@@ -1250,6 +1451,8 @@ const (
 type pqSplitNode struct {
 	name             string
 	kind             pqSplitNodeKind
+	leafIdx          int
+	maxRepLevel      int
 	defLevel         int
 	firstSlot        int
 	lastSlot         int
@@ -1268,6 +1471,10 @@ type pqSplitFilePlan struct {
 	projectedLeafIndices []int
 	leafIndexToSlot      []int
 	isProjectedSubset    bool
+	directCols           []int // flat non-repeated scalar leaves decoded via ColumnChunk.Pages()
+	mapCols              []int // scalar MAP columns decoded via ColumnChunk.Pages() streams
+	rowCols              []int // fallback nested/repeated columns decoded via NewRowGroupRowReader
+	rowLeafIndices       []int // sorted Parquet leaf indices required by rowCols
 }
 
 type pqSplitProjectedRG struct {
@@ -1385,6 +1592,24 @@ func readParquetFilesToColumnarTable(
 	totalRows := int(totalRows64)
 	merged := newParquetColumnarTable(schema, totalRows)
 	merged.rowCount = totalRows
+	for ci, spec := range schema {
+		if spec.Type != collections.ColumnSplitStringMap {
+			continue
+		}
+		var totalPairs uint64
+		for _, ch := range chunks {
+			if ch != nil {
+				totalPairs += uint64(len(ch.cols[ci].mapKeys))
+			}
+		}
+		if totalPairs > uint64(math.MaxUint32) {
+			return nil, fmt.Errorf("objstore: string_map column %q exceeds max uint32 entries", spec.Name)
+		}
+		if totalPairs > 0 {
+			merged.cols[ci].mapKeys = make([]string, 0, int(totalPairs))
+			merged.cols[ci].mapVals = make([]string, 0, int(totalPairs))
+		}
+	}
 	for _, ch := range chunks {
 		if ch == nil || ch.rowCount == 0 {
 			continue
@@ -1400,7 +1625,18 @@ func readParquetFilesToColumnarTable(
 			case collections.ColumnSplitBytes:
 				merged.cols[ci].bytesVals = append(merged.cols[ci].bytesVals, ch.cols[ci].bytesVals...)
 			case collections.ColumnSplitStringMap:
-				merged.cols[ci].mapVals = append(merged.cols[ci].mapVals, ch.cols[ci].mapVals...)
+				base := uint32(len(merged.cols[ci].mapKeys))
+				if len(ch.cols[ci].mapKeys) > 0 {
+					merged.cols[ci].mapKeys = append(merged.cols[ci].mapKeys, ch.cols[ci].mapKeys...)
+					merged.cols[ci].mapVals = append(merged.cols[ci].mapVals, ch.cols[ci].mapVals...)
+				}
+				if base == 0 {
+					merged.cols[ci].mapRowEnds = append(merged.cols[ci].mapRowEnds, ch.cols[ci].mapRowEnds...)
+				} else {
+					for _, end := range ch.cols[ci].mapRowEnds {
+						merged.cols[ci].mapRowEnds = append(merged.cols[ci].mapRowEnds, base+end)
+					}
+				}
 			}
 		}
 	}
@@ -1486,8 +1722,20 @@ func buildPQSplitFilePlan(path string, pf *parquet.File, schema []collections.Co
 			firstLeaf: firstPQSplitLeafIdx(tc),
 		}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].firstLeaf < refs[j].firstLeaf
+	slices.SortFunc(refs, func(a, b schemaColRef) int {
+		if a.firstLeaf < b.firstLeaf {
+			return -1
+		}
+		if a.firstLeaf > b.firstLeaf {
+			return 1
+		}
+		if a.schemaIdx < b.schemaIdx {
+			return -1
+		}
+		if a.schemaIdx > b.schemaIdx {
+			return 1
+		}
+		return 0
 	})
 
 	plan := &pqSplitFilePlan{
@@ -1506,6 +1754,31 @@ func buildPQSplitFilePlan(path string, pf *parquet.File, schema []collections.Co
 		plan.nodes[ref.schemaIdx] = node
 	}
 	plan.isProjectedSubset = len(plan.projectedLeafIndices) < totalLeaves
+
+	// Classify schema columns into direct columnar scalar leaves, scalar MAP
+	// columns, and fallback row-reader columns.
+	for ci, spec := range schema {
+		node := plan.nodes[ci]
+		switch {
+		case node.kind == pqSplitLeaf && node.maxRepLevel == 0 && spec.Type != collections.ColumnSplitStringMap:
+			plan.directCols = append(plan.directCols, ci)
+		case node.kind == pqSplitMap && spec.Type == collections.ColumnSplitStringMap &&
+			node.mapKey != nil && node.mapKey.kind == pqSplitLeaf &&
+			(node.mapVal == nil || node.mapVal.kind == pqSplitLeaf):
+			plan.mapCols = append(plan.mapCols, ci)
+		default:
+			plan.rowCols = append(plan.rowCols, ci)
+			if node.firstSlot >= 0 {
+				for sl := node.firstSlot; sl <= node.lastSlot; sl++ {
+					plan.rowLeafIndices = append(plan.rowLeafIndices, plan.projectedLeafIndices[sl])
+				}
+			}
+		}
+	}
+	if len(plan.rowLeafIndices) > 1 {
+		slices.Sort(plan.rowLeafIndices)
+		plan.rowLeafIndices = slices.Compact(plan.rowLeafIndices)
+	}
 	return plan, nil
 }
 
@@ -1544,13 +1817,15 @@ func compilePQSplitNode(col *parquet.Column, plan *pqSplitFilePlan, allowRepeate
 			plan.leafIndexToSlot[leafIdx] = slot
 		}
 		n := &pqSplitNode{
-			name:      col.Name(),
-			kind:      pqSplitLeaf,
-			defLevel:  col.MaxDefinitionLevel(),
-			firstSlot: slot,
-			lastSlot:  slot,
-			slotIdx:   slot,
-			physKind:  col.Type().Kind(),
+			name:        col.Name(),
+			kind:        pqSplitLeaf,
+			leafIdx:     leafIdx,
+			maxRepLevel: col.MaxRepetitionLevel(),
+			defLevel:    col.MaxDefinitionLevel(),
+			firstSlot:   slot,
+			lastSlot:    slot,
+			slotIdx:     slot,
+			physKind:    col.Type().Kind(),
 		}
 		if lt := col.Type().LogicalType(); lt != nil && lt.Value != nil {
 			switch v := lt.Value.(type) {
@@ -1712,45 +1987,174 @@ func scanParquetRowGroupMeta(
 	return metas, totalRows, nil
 }
 
-// streamParquetFilesToSplits opens each Parquet file once in forward order,
-// streams every row group once without rescanning prefixes (O(R) total work),
-// and invokes emitSplit as each split reaches its exact target row count.
-func streamParquetFilesToSplits(
-	ctx context.Context,
-	paths []string,
-	splitSizes []int,
-	schema []collections.ColumnSplitColumnSpec,
-	emitSplit func(splitIdx int, tbl *parquetColumnarTable) error,
-) error {
-	if len(splitSizes) == 0 {
+type pqStreamPlanUnit struct {
+	firstSplit int
+	lastSplit  int // exclusive
+	rgStart    int
+	rgEnd      int // exclusive
+}
+
+// buildStreamPlanUnits partitions splits 0..len(splitSizes)-1 into disjoint
+// row-group-aligned units. Splits whose boundaries fall cleanly on row-group
+// boundaries become single-split units (fully parallel); consecutive splits
+// sharing a straddling row group merge into one forward-streaming unit so
+// every row group is read exactly once (O(R) total work, zero prefix rescan).
+func buildStreamPlanUnits(rgMetas []pqStreamRGMeta, splitSizes []int) []pqStreamPlanUnit {
+	if len(splitSizes) == 0 || len(rgMetas) == 0 {
 		return nil
 	}
-	curSplit := 0
-	curTarget := splitSizes[0]
-	curTable := newParquetColumnarTable(schema, curTarget)
+	units := make([]pqStreamPlanUnit, 0, len(splitSizes))
+	unitFirstSplit := 0
+	unitRGStart := 0
+	rgIdx := 0
+	var splitEnd int64
+	for s, sz := range splitSizes {
+		splitEnd += int64(sz)
+		for rgIdx < len(rgMetas) && rgMetas[rgIdx].globalHi <= splitEnd {
+			rgIdx++
+		}
+		if rgIdx == len(rgMetas) || rgMetas[rgIdx].globalLo == splitEnd {
+			units = append(units, pqStreamPlanUnit{
+				firstSplit: unitFirstSplit,
+				lastSplit:  s + 1,
+				rgStart:    unitRGStart,
+				rgEnd:      rgIdx,
+			})
+			unitFirstSplit = s + 1
+			unitRGStart = rgIdx
+		}
+	}
+	return units
+}
 
-	for _, p := range paths {
+// readParquetRGsIntoTable decodes a contiguous slice of row groups (potentially
+// spanning multiple files) into tbl, opening each distinct file once and
+// closing it immediately before opening the next (at most 1 open FD).
+func readParquetRGsIntoTable(
+	ctx context.Context,
+	rgs []pqStreamRGMeta,
+	schema []collections.ColumnSplitColumnSpec,
+	tbl *parquetColumnarTable,
+) error {
+	for i := 0; i < len(rgs); {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := streamOneParquetFileToSplits(ctx, p, schema, &curSplit, &curTarget, &curTable, splitSizes, emitSplit); err != nil {
+		path := rgs[i].filePath
+		j := i + 1
+		for j < len(rgs) && rgs[j].filePath == path {
+			j++
+		}
+		if err := readParquetFileRGsSliceInto(ctx, path, rgs[i:j], schema, tbl); err != nil {
 			return err
 		}
-	}
-	if curSplit != len(splitSizes) {
-		return fmt.Errorf("objstore: streaming ingest emitted %d splits, expected %d", curSplit, len(splitSizes))
+		i = j
 	}
 	return nil
 }
 
-func streamOneParquetFileToSplits(
+func readParquetFileRGsSliceInto(
 	ctx context.Context,
 	path string,
+	rgs []pqStreamRGMeta,
 	schema []collections.ColumnSplitColumnSpec,
-	curSplit *int,
+	tbl *parquetColumnarTable,
+) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("objstore: open parquet %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("objstore: stat parquet %q: %w", path, err)
+	}
+	pf, err := parquet.OpenFile(
+		f,
+		st.Size(),
+		parquet.FileReadMode(parquet.ReadModeSync),
+		parquet.SkipPageIndex(true),
+		parquet.SkipBloomFilters(true),
+	)
+	if err != nil {
+		return fmt.Errorf("objstore: open parquet %q: %w", path, err)
+	}
+	plan, err := buildPQSplitFilePlan(path, pf, schema)
+	if err != nil {
+		return err
+	}
+	fileRGs := pf.RowGroups()
+	for _, meta := range rgs {
+		if meta.rgIdx < 0 || meta.rgIdx >= len(fileRGs) {
+			return fmt.Errorf("objstore: parquet %q row group %d out of range (%d)", path, meta.rgIdx, len(fileRGs))
+		}
+		if err := readParquetRowGroupInto(ctx, path, fileRGs[meta.rgIdx], plan, schema, tbl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// streamParquetUnitToSplits streams a straddling unit's row groups once in
+// forward order without rescanning prefixes (O(R) total work), holding at most
+// one open FD and one active split table in RAM at a time, and invokes
+// emitSplit synchronously as each split reaches its exact target row count.
+func streamParquetUnitToSplits(
+	ctx context.Context,
+	rgs []pqStreamRGMeta,
+	firstSplit int,
+	unitSplitSizes []int,
+	schema []collections.ColumnSplitColumnSpec,
+	emitSplit func(splitIdx int, tbl *parquetColumnarTable) error,
+) error {
+	if len(unitSplitSizes) == 0 {
+		return nil
+	}
+	curLocalSplit := 0
+	curTarget := unitSplitSizes[0]
+	curTable := newParquetColumnarTable(schema, curTarget)
+
+	for i := 0; i < len(rgs); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		path := rgs[i].filePath
+		j := i + 1
+		for j < len(rgs) && rgs[j].filePath == path {
+			j++
+		}
+		if err := streamOneFileRGsToSplits(
+			ctx,
+			path,
+			rgs[i:j],
+			schema,
+			firstSplit,
+			&curLocalSplit,
+			&curTarget,
+			&curTable,
+			unitSplitSizes,
+			emitSplit,
+		); err != nil {
+			return err
+		}
+		i = j
+	}
+	if curLocalSplit != len(unitSplitSizes) {
+		return fmt.Errorf("objstore: streaming unit emitted %d splits, expected %d", curLocalSplit, len(unitSplitSizes))
+	}
+	return nil
+}
+
+func streamOneFileRGsToSplits(
+	ctx context.Context,
+	path string,
+	rgs []pqStreamRGMeta,
+	schema []collections.ColumnSplitColumnSpec,
+	firstSplit int,
+	curLocalSplit *int,
 	curTarget *int,
 	curTable **parquetColumnarTable,
-	splitSizes []int,
+	unitSplitSizes []int,
 	emitSplit func(splitIdx int, tbl *parquetColumnarTable) error,
 ) error {
 	f, err := os.Open(path)
@@ -1781,12 +2185,20 @@ func streamOneParquetFileToSplits(
 		return nil
 	}
 
-	rowBuf := make([]parquet.Row, parquetSplitReadBatchRows)
-	slots := make([][]parquet.Value, numLeaves)
-	pos := make([]int, numLeaves)
-	leafToSlot := plan.leafIndexToSlot
-
-	for _, rg := range pf.RowGroups() {
+	fileRGs := pf.RowGroups()
+	var (
+		rowBuf []parquet.Row
+		slots  [][]parquet.Value
+		pos    []int
+	)
+	for _, meta := range rgs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if meta.rgIdx < 0 || meta.rgIdx >= len(fileRGs) {
+			return fmt.Errorf("objstore: parquet %q row group %d out of range (%d)", path, meta.rgIdx, len(fileRGs))
+		}
+		rg := fileRGs[meta.rgIdx]
 		rawNumRows := rg.NumRows()
 		if rawNumRows < 0 || rawNumRows > int64(math.MaxInt) {
 			return fmt.Errorf("objstore: parquet %q row group has invalid row count %d", path, rawNumRows)
@@ -1795,91 +2207,163 @@ func streamOneParquetFileToSplits(
 		if numRows == 0 {
 			continue
 		}
-
-		rows, err := openProjectedParquetRows(path, rg, plan)
-		if err != nil {
-			return err
+		if *curTable == nil {
+			return fmt.Errorf("objstore: parquet %q row group exceeded planned total row count", path)
 		}
-		seenRows := 0
-		readRG := func() error {
-			defer func() { _ = rows.Close() }()
-			for {
-				if err := ctx.Err(); err != nil {
+
+		// Fast path: if this entire row group fits within the remaining rows of
+		// the active split, decode it via the direct columnar ColumnChunk.Pages()
+		// decoder instead of row-wise ReadRows.
+		remaining := *curTarget - (*curTable).rowCount
+		if numRows <= remaining {
+			tbl := *curTable
+			if err := readParquetRowGroupInto(ctx, path, rg, plan, schema, tbl); err != nil {
+				return err
+			}
+			if tbl.rowCount == *curTarget {
+				if err := emitSplit(firstSplit+*curLocalSplit, tbl); err != nil {
 					return err
 				}
-				n, readErr := rows.ReadRows(rowBuf)
-				for rIdx := 0; rIdx < n; rIdx++ {
-					if *curTable == nil {
-						return fmt.Errorf("objstore: parquet %q row group exceeded planned total row count", path)
-					}
-					seenRows++
-					row := rowBuf[rIdx]
-					for i := range slots {
-						slots[i] = nil
-						pos[i] = 0
-					}
-					for i := 0; i < len(row); {
-						origCol := row[i].Column()
-						j := i + 1
-						for j < len(row) && row[j].Column() == origCol {
-							j++
-						}
-						if origCol >= 0 && origCol < len(leafToSlot) {
-							if slot := leafToSlot[origCol]; slot >= 0 {
-								slots[slot] = row[i:j]
-							}
-						}
-						i = j
-					}
-
-					tbl := *curTable
-					for ci, spec := range schema {
-						node := plan.nodes[ci]
-						if err := appendPQNodeToColumn(node, spec, slots, pos, &tbl.cols[ci]); err != nil {
-							return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
-						}
-					}
-					tbl.rowCount++
-					if tbl.rowCount == *curTarget {
-						if err := emitSplit(*curSplit, tbl); err != nil {
-							return err
-						}
-						*curSplit++
-						if *curSplit < len(splitSizes) {
-							*curTarget = splitSizes[*curSplit]
-							*curTable = newParquetColumnarTable(schema, *curTarget)
-						} else {
-							*curTarget = 0
-							*curTable = nil
-						}
-					}
-				}
-				if readErr != nil {
-					if errors.Is(readErr, io.EOF) {
-						if seenRows != numRows {
-							return fmt.Errorf("objstore: parquet %q row group truncated: read %d rows, expected %d", path, seenRows, numRows)
-						}
-						return nil
-					}
-					return fmt.Errorf("objstore: read parquet %q: %w", path, readErr)
+				*curLocalSplit++
+				if *curLocalSplit < len(unitSplitSizes) {
+					*curTarget = unitSplitSizes[*curLocalSplit]
+					*curTable = newParquetColumnarTable(schema, *curTarget)
+				} else {
+					*curTarget = 0
+					*curTable = nil
 				}
 			}
+			continue
 		}
-		if err := readRG(); err != nil {
+
+		// Straddling row group: stream row-by-row in bounded 1-split RAM.
+		if rowBuf == nil {
+			rowBuf = make([]parquet.Row, parquetSplitReadBatchRows)
+			slots = make([][]parquet.Value, numLeaves)
+			pos = make([]int, numLeaves)
+		}
+		if err := streamStraddlingRGToSplits(
+			ctx,
+			path,
+			rg,
+			numRows,
+			plan,
+			schema,
+			rowBuf,
+			slots,
+			pos,
+			firstSplit,
+			curLocalSplit,
+			curTarget,
+			curTable,
+			unitSplitSizes,
+			emitSplit,
+		); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func streamStraddlingRGToSplits(
+	ctx context.Context,
+	path string,
+	rg parquet.RowGroup,
+	numRows int,
+	plan *pqSplitFilePlan,
+	schema []collections.ColumnSplitColumnSpec,
+	rowBuf []parquet.Row,
+	slots [][]parquet.Value,
+	pos []int,
+	firstSplit int,
+	curLocalSplit *int,
+	curTarget *int,
+	curTable **parquetColumnarTable,
+	unitSplitSizes []int,
+	emitSplit func(splitIdx int, tbl *parquetColumnarTable) error,
+) error {
+	rows, err := openProjectedParquetRows(path, rg, plan)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	leafToSlot := plan.leafIndexToSlot
+	seenRows := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := rows.ReadRows(rowBuf)
+		for rIdx := 0; rIdx < n; rIdx++ {
+			if *curTable == nil {
+				return fmt.Errorf("objstore: parquet %q row group exceeded planned total row count", path)
+			}
+			seenRows++
+			row := rowBuf[rIdx]
+			for i := range slots {
+				slots[i] = nil
+				pos[i] = 0
+			}
+			for i := 0; i < len(row); {
+				origCol := row[i].Column()
+				j := i + 1
+				for j < len(row) && row[j].Column() == origCol {
+					j++
+				}
+				if origCol >= 0 && origCol < len(leafToSlot) {
+					if slot := leafToSlot[origCol]; slot >= 0 {
+						slots[slot] = row[i:j]
+					}
+				}
+				i = j
+			}
+
+			tbl := *curTable
+			for ci, spec := range schema {
+				node := plan.nodes[ci]
+				if err := appendPQNodeToColumn(node, spec, slots, pos, &tbl.cols[ci], &tbl.arena); err != nil {
+					return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
+				}
+			}
+			tbl.rowCount++
+			if tbl.rowCount == *curTarget {
+				if err := emitSplit(firstSplit+*curLocalSplit, tbl); err != nil {
+					return err
+				}
+				*curLocalSplit++
+				if *curLocalSplit < len(unitSplitSizes) {
+					*curTarget = unitSplitSizes[*curLocalSplit]
+					*curTable = newParquetColumnarTable(schema, *curTarget)
+				} else {
+					*curTarget = 0
+					*curTable = nil
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if seenRows != numRows {
+					return fmt.Errorf("objstore: parquet %q row group truncated: read %d rows, expected %d", path, seenRows, numRows)
+				}
+				return nil
+			}
+			return fmt.Errorf("objstore: read parquet %q: %w", path, readErr)
+		}
+	}
+}
+
 func openProjectedParquetRows(path string, rg parquet.RowGroup, plan *pqSplitFilePlan) (parquet.Rows, error) {
 	if !plan.isProjectedSubset {
 		return rg.Rows(), nil
 	}
-	numLeaves := len(plan.projectedLeafIndices)
+	return openProjectedParquetRowsForLeaves(path, rg, plan.projectedLeafIndices)
+}
+
+func openProjectedParquetRowsForLeaves(path string, rg parquet.RowGroup, leafIndices []int) (parquet.Rows, error) {
 	allChunks := rg.ColumnChunks()
-	projChunks := make([]parquet.ColumnChunk, numLeaves)
-	for i, origIdx := range plan.projectedLeafIndices {
+	projChunks := make([]parquet.ColumnChunk, len(leafIndices))
+	for i, origIdx := range leafIndices {
 		if origIdx < 0 || origIdx >= len(allChunks) {
 			return nil, fmt.Errorf("objstore: parquet %q column index %d out of range (%d)", path, origIdx, len(allChunks))
 		}
@@ -1909,15 +2393,62 @@ func readParquetRowGroupInto(
 		return nil
 	}
 
-	rows, err := openProjectedParquetRows(path, rg, plan)
+	allChunks := rg.ColumnChunks()
+
+	// 1. Direct columnar ColumnChunk.Pages() decode for flat non-repeated scalar leaves.
+	for _, ci := range plan.directCols {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		node := plan.nodes[ci]
+		if node.leafIdx < 0 || node.leafIdx >= len(allChunks) {
+			return fmt.Errorf("objstore: parquet %q column %q leaf index %d out of range (%d)", path, schema[ci].Name, node.leafIdx, len(allChunks))
+		}
+		if err := readParquetScalarColumnChunk(ctx, path, allChunks[node.leafIdx], node, schema[ci], numRows, &tbl.cols[ci], &tbl.arena); err != nil {
+			return err
+		}
+	}
+
+	// 2. Direct page-stream decode for scalar MAP columns into flat mapKeys/mapVals/mapRowEnds.
+	for _, ci := range plan.mapCols {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		node := plan.nodes[ci]
+		if err := readParquetStringMapColumn(ctx, path, allChunks, node, schema[ci], numRows, &tbl.cols[ci], &tbl.arena); err != nil {
+			return err
+		}
+	}
+
+	// 3. Fallback projected ReadRows for any remaining nested/repeated columns.
+	if len(plan.rowCols) > 0 {
+		if err := readParquetRowColsInto(ctx, path, rg, numRows, plan, schema, tbl); err != nil {
+			return err
+		}
+	}
+
+	tbl.rowCount += numRows
+	return nil
+}
+
+func readParquetRowColsInto(
+	ctx context.Context,
+	path string,
+	rg parquet.RowGroup,
+	numRows int,
+	plan *pqSplitFilePlan,
+	schema []collections.ColumnSplitColumnSpec,
+	tbl *parquetColumnarTable,
+) error {
+	rows, err := openProjectedParquetRowsForLeaves(path, rg, plan.rowLeafIndices)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 
 	rowBuf := make([]parquet.Row, parquetSplitReadBatchRows)
-	slots := make([][]parquet.Value, numLeaves)
-	pos := make([]int, numLeaves)
+	slots := make([][]parquet.Value, len(plan.projectedLeafIndices))
+	pos := make([]int, len(plan.projectedLeafIndices))
 	leafToSlot := plan.leafIndexToSlot
 
 	seenRows := 0
@@ -1947,13 +2478,13 @@ func readParquetRowGroupInto(
 				i = j
 			}
 
-			for ci, spec := range schema {
+			for _, ci := range plan.rowCols {
+				spec := schema[ci]
 				node := plan.nodes[ci]
-				if err := appendPQNodeToColumn(node, spec, slots, pos, &tbl.cols[ci]); err != nil {
+				if err := appendPQNodeToColumn(node, spec, slots, pos, &tbl.cols[ci], &tbl.arena); err != nil {
 					return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
 				}
 			}
-			tbl.rowCount++
 		}
 
 		if readErr != nil {
@@ -1968,12 +2499,1461 @@ func readParquetRowGroupInto(
 	}
 }
 
+// --- Direct Columnar Scalar Page Decoder ---
+
+type pqScalarDictCache struct {
+	dict     parquet.Dictionary
+	strVals  []string
+	byteVals [][]byte
+}
+
+func readParquetScalarColumnChunk(
+	ctx context.Context,
+	path string,
+	chunk parquet.ColumnChunk,
+	node *pqSplitNode,
+	spec collections.ColumnSplitColumnSpec,
+	expectedRows int,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+) error {
+	pages := chunk.Pages()
+	defer func() { _ = pages.Close() }()
+
+	var dc pqScalarDictCache
+	seenRows := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := pages.ReadPage()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if seenRows != expectedRows {
+					return fmt.Errorf("objstore: parquet %q column %q truncated: read %d rows, expected %d", path, spec.Name, seenRows, expectedRows)
+				}
+				return nil
+			}
+			return fmt.Errorf("objstore: read parquet %q column %q: %w", path, spec.Name, err)
+		}
+		n, decErr := decodeParquetScalarPage(page, node, spec, dst, arena, &dc)
+		parquet.Release(page)
+		if decErr != nil {
+			return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, decErr)
+		}
+		seenRows += n
+		if seenRows > expectedRows {
+			return fmt.Errorf("objstore: parquet %q column %q exceeded row count: read %d rows, expected %d", path, spec.Name, seenRows, expectedRows)
+		}
+	}
+}
+
+func decodeParquetScalarPage(
+	page parquet.Page,
+	node *pqSplitNode,
+	spec collections.ColumnSplitColumnSpec,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+	dc *pqScalarDictCache,
+) (int, error) {
+	rawNumVals := page.NumValues()
+	if rawNumVals < 0 || rawNumVals > int64(math.MaxInt) {
+		return 0, fmt.Errorf("invalid page value count %d", rawNumVals)
+	}
+	numVals := int(rawNumVals)
+	if numVals == 0 {
+		return 0, nil
+	}
+
+	numNulls := page.NumNulls()
+	if numNulls < 0 || numNulls > rawNumVals {
+		return 0, fmt.Errorf("invalid page null count %d for %d values", numNulls, rawNumVals)
+	}
+
+	// Fast path: all-null page (covers both nullPage and all-null optionalPage).
+	if numNulls == rawNumVals {
+		switch spec.Type {
+		case collections.ColumnSplitInt64:
+			n0 := len(dst.i64Vals)
+			dst.i64Vals = slices.Grow(dst.i64Vals, numVals)[:n0+numVals]
+			clear(dst.i64Vals[n0:])
+		case collections.ColumnSplitUint8:
+			n0 := len(dst.u8Vals)
+			dst.u8Vals = slices.Grow(dst.u8Vals, numVals)[:n0+numVals]
+			clear(dst.u8Vals[n0:])
+		case collections.ColumnSplitDictString, collections.ColumnSplitString:
+			n0 := len(dst.strVals)
+			dst.strVals = slices.Grow(dst.strVals, numVals)[:n0+numVals]
+			clear(dst.strVals[n0:])
+		case collections.ColumnSplitBytes:
+			n0 := len(dst.bytesVals)
+			dst.bytesVals = slices.Grow(dst.bytesVals, numVals)[:n0+numVals]
+			clear(dst.bytesVals[n0:])
+		default:
+			return 0, fmt.Errorf("unsupported column type %s", spec.Type)
+		}
+		return numVals, nil
+	}
+
+	data := page.Data()
+	if data.Kind() == encoding.Undefined {
+		// Handles errorPage (NumNulls==0, Kind==Undefined) and any custom page
+		// without direct Data() backing by reading through page.Values().
+		return decodeParquetScalarPageViaValues(page, node, spec, dst, arena)
+	}
+
+	hasNulls := numNulls > 0
+	defLevels := page.DefinitionLevels()
+	maxDef := byte(node.defLevel)
+	if hasNulls && len(defLevels) != numVals {
+		return decodeParquetScalarPageViaValues(page, node, spec, dst, arena)
+	}
+	nonNullCount := int(rawNumVals - numNulls)
+	dict := page.Dictionary()
+	var idxs []int32
+	if dict != nil {
+		if data.Kind() != encoding.Int32 {
+			return decodeParquetScalarPageViaValues(page, node, spec, dst, arena)
+		}
+		idxs = data.Int32()
+		if len(idxs) < nonNullCount {
+			return 0, fmt.Errorf("dictionary index page truncated: got %d indices, need %d", len(idxs), nonNullCount)
+		}
+	}
+
+	switch spec.Type {
+	case collections.ColumnSplitInt64:
+		return decodeParquetInt64Page(page, node, data, dict, idxs, numVals, nonNullCount, hasNulls, defLevels, maxDef, dst, arena)
+	case collections.ColumnSplitUint8:
+		return decodeParquetUint8Page(page, node, data, dict, idxs, numVals, nonNullCount, hasNulls, defLevels, maxDef, dst, arena)
+	case collections.ColumnSplitDictString, collections.ColumnSplitString:
+		return decodeParquetStringPage(page, node, spec.Type == collections.ColumnSplitDictString, data, dict, idxs, numVals, nonNullCount, hasNulls, defLevels, maxDef, dst, arena, dc)
+	case collections.ColumnSplitBytes:
+		return decodeParquetBytesPage(page, node, data, dict, idxs, numVals, nonNullCount, hasNulls, defLevels, maxDef, dst, arena, dc)
+	default:
+		return 0, fmt.Errorf("unsupported column type %s", spec.Type)
+	}
+}
+
+func scaleParquetInt64(iv int64, unit pqSplitTSUnit) (int64, error) {
+	switch unit {
+	case pqSplitTSMillis:
+		const (
+			minMillis = math.MinInt64 / 1_000_000
+			maxMillis = math.MaxInt64 / 1_000_000
+		)
+		if iv < minMillis || iv > maxMillis {
+			return 0, fmt.Errorf("millisecond timestamp %d overflows int64 nanoseconds", iv)
+		}
+		return iv * 1_000_000, nil
+	case pqSplitTSMicros:
+		const (
+			minMicros = math.MinInt64 / 1_000
+			maxMicros = math.MaxInt64 / 1_000
+		)
+		if iv < minMicros || iv > maxMicros {
+			return 0, fmt.Errorf("microsecond timestamp %d overflows int64 nanoseconds", iv)
+		}
+		return iv * 1_000, nil
+	default:
+		return iv, nil
+	}
+}
+
+func decodeParquetInt64Page(
+	page parquet.Page,
+	node *pqSplitNode,
+	data encoding.Values,
+	dict parquet.Dictionary,
+	idxs []int32,
+	numVals, nonNullCount int,
+	hasNulls bool,
+	defLevels []byte,
+	maxDef byte,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+) (int, error) {
+	dst.i64Vals = slices.Grow(dst.i64Vals, numVals)
+	switch node.physKind {
+	case parquet.Int64:
+		if dict != nil {
+			dictData := dict.Page().Data()
+			if dictData.Kind() != encoding.Int64 {
+				return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+			}
+			if node.isUnsignedInt {
+				dVals := dictData.Uint64()
+				dLen := uint32(len(dVals))
+				if !hasNulls {
+					for _, idx := range idxs[:numVals] {
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						u := dVals[idx]
+						if u > math.MaxInt64 {
+							return 0, fmt.Errorf("uint64 value %d overflows int64", u)
+						}
+						dst.i64Vals = append(dst.i64Vals, int64(u))
+					}
+				} else {
+					vi := 0
+					for _, dl := range defLevels {
+						if dl != maxDef {
+							dst.i64Vals = append(dst.i64Vals, 0)
+							continue
+						}
+						idx := idxs[vi]
+						vi++
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						u := dVals[idx]
+						if u > math.MaxInt64 {
+							return 0, fmt.Errorf("uint64 value %d overflows int64", u)
+						}
+						dst.i64Vals = append(dst.i64Vals, int64(u))
+					}
+				}
+				return numVals, nil
+			}
+			dVals := dictData.Int64()
+			dLen := uint32(len(dVals))
+			if !hasNulls {
+				if node.tsUnit == pqSplitTSNone || node.tsUnit == pqSplitTSNanos {
+					for _, idx := range idxs[:numVals] {
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						dst.i64Vals = append(dst.i64Vals, dVals[idx])
+					}
+				} else {
+					for _, idx := range idxs[:numVals] {
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						v, err := scaleParquetInt64(dVals[idx], node.tsUnit)
+						if err != nil {
+							return 0, err
+						}
+						dst.i64Vals = append(dst.i64Vals, v)
+					}
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.i64Vals = append(dst.i64Vals, 0)
+						continue
+					}
+					idx := idxs[vi]
+					vi++
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					v, err := scaleParquetInt64(dVals[idx], node.tsUnit)
+					if err != nil {
+						return 0, err
+					}
+					dst.i64Vals = append(dst.i64Vals, v)
+				}
+			}
+			return numVals, nil
+		}
+
+		if data.Kind() != encoding.Int64 {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+		}
+		if node.isUnsignedInt {
+			raw := data.Uint64()
+			if len(raw) < nonNullCount {
+				return 0, fmt.Errorf("int64 page truncated: got %d values, need %d", len(raw), nonNullCount)
+			}
+			if !hasNulls {
+				for _, u := range raw[:numVals] {
+					if u > math.MaxInt64 {
+						return 0, fmt.Errorf("uint64 value %d overflows int64", u)
+					}
+					dst.i64Vals = append(dst.i64Vals, int64(u))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.i64Vals = append(dst.i64Vals, 0)
+						continue
+					}
+					u := raw[vi]
+					vi++
+					if u > math.MaxInt64 {
+						return 0, fmt.Errorf("uint64 value %d overflows int64", u)
+					}
+					dst.i64Vals = append(dst.i64Vals, int64(u))
+				}
+			}
+			return numVals, nil
+		}
+		raw := data.Int64()
+		if len(raw) < nonNullCount {
+			return 0, fmt.Errorf("int64 page truncated: got %d values, need %d", len(raw), nonNullCount)
+		}
+		if !hasNulls {
+			if node.tsUnit == pqSplitTSNone || node.tsUnit == pqSplitTSNanos {
+				dst.i64Vals = append(dst.i64Vals, raw[:numVals]...)
+				return numVals, nil
+			}
+			for _, iv := range raw[:numVals] {
+				v, err := scaleParquetInt64(iv, node.tsUnit)
+				if err != nil {
+					return 0, err
+				}
+				dst.i64Vals = append(dst.i64Vals, v)
+			}
+			return numVals, nil
+		}
+		vi := 0
+		for _, dl := range defLevels {
+			if dl != maxDef {
+				dst.i64Vals = append(dst.i64Vals, 0)
+				continue
+			}
+			v, err := scaleParquetInt64(raw[vi], node.tsUnit)
+			vi++
+			if err != nil {
+				return 0, err
+			}
+			dst.i64Vals = append(dst.i64Vals, v)
+		}
+		return numVals, nil
+
+	case parquet.Int96:
+		if dict != nil {
+			dictData := dict.Page().Data()
+			if dictData.Kind() != encoding.Int96 {
+				return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+			}
+			dVals := dictData.Int96()
+			dLen := uint32(len(dVals))
+			if !hasNulls {
+				for _, idx := range idxs[:numVals] {
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					v, err := parquetInt96ToUnixNanoChecked(dVals[idx])
+					if err != nil {
+						return 0, err
+					}
+					dst.i64Vals = append(dst.i64Vals, v)
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.i64Vals = append(dst.i64Vals, 0)
+						continue
+					}
+					idx := idxs[vi]
+					vi++
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					v, err := parquetInt96ToUnixNanoChecked(dVals[idx])
+					if err != nil {
+						return 0, err
+					}
+					dst.i64Vals = append(dst.i64Vals, v)
+				}
+			}
+			return numVals, nil
+		}
+		if data.Kind() != encoding.Int96 {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+		}
+		raw := data.Int96()
+		if len(raw) < nonNullCount {
+			return 0, fmt.Errorf("int96 page truncated: got %d values, need %d", len(raw), nonNullCount)
+		}
+		if !hasNulls {
+			for _, i96 := range raw[:numVals] {
+				v, err := parquetInt96ToUnixNanoChecked(i96)
+				if err != nil {
+					return 0, err
+				}
+				dst.i64Vals = append(dst.i64Vals, v)
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.i64Vals = append(dst.i64Vals, 0)
+					continue
+				}
+				v, err := parquetInt96ToUnixNanoChecked(raw[vi])
+				vi++
+				if err != nil {
+					return 0, err
+				}
+				dst.i64Vals = append(dst.i64Vals, v)
+			}
+		}
+		return numVals, nil
+
+	case parquet.Int32:
+		if dict != nil {
+			dictData := dict.Page().Data()
+			if dictData.Kind() != encoding.Int32 {
+				return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+			}
+			if node.isUnsignedInt {
+				dVals := dictData.Uint32()
+				dLen := uint32(len(dVals))
+				if !hasNulls {
+					for _, idx := range idxs[:numVals] {
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						dst.i64Vals = append(dst.i64Vals, int64(dVals[idx]))
+					}
+				} else {
+					vi := 0
+					for _, dl := range defLevels {
+						if dl != maxDef {
+							dst.i64Vals = append(dst.i64Vals, 0)
+							continue
+						}
+						idx := idxs[vi]
+						vi++
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						dst.i64Vals = append(dst.i64Vals, int64(dVals[idx]))
+					}
+				}
+				return numVals, nil
+			}
+			dVals := dictData.Int32()
+			dLen := uint32(len(dVals))
+			if !hasNulls {
+				for _, idx := range idxs[:numVals] {
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					dst.i64Vals = append(dst.i64Vals, int64(dVals[idx]))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.i64Vals = append(dst.i64Vals, 0)
+						continue
+					}
+					idx := idxs[vi]
+					vi++
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					dst.i64Vals = append(dst.i64Vals, int64(dVals[idx]))
+				}
+			}
+			return numVals, nil
+		}
+		if data.Kind() != encoding.Int32 {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+		}
+		if node.isUnsignedInt {
+			raw := data.Uint32()
+			if len(raw) < nonNullCount {
+				return 0, fmt.Errorf("int32 page truncated: got %d values, need %d", len(raw), nonNullCount)
+			}
+			if !hasNulls {
+				for _, u := range raw[:numVals] {
+					dst.i64Vals = append(dst.i64Vals, int64(u))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.i64Vals = append(dst.i64Vals, 0)
+						continue
+					}
+					dst.i64Vals = append(dst.i64Vals, int64(raw[vi]))
+					vi++
+				}
+			}
+			return numVals, nil
+		}
+		raw := data.Int32()
+		if len(raw) < nonNullCount {
+			return 0, fmt.Errorf("int32 page truncated: got %d values, need %d", len(raw), nonNullCount)
+		}
+		if !hasNulls {
+			for _, v := range raw[:numVals] {
+				dst.i64Vals = append(dst.i64Vals, int64(v))
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.i64Vals = append(dst.i64Vals, 0)
+					continue
+				}
+				dst.i64Vals = append(dst.i64Vals, int64(raw[vi]))
+				vi++
+			}
+		}
+		return numVals, nil
+
+	case parquet.Boolean:
+		if dict != nil || data.Kind() != encoding.Boolean {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitInt64}, dst, arena)
+		}
+		bits := data.Boolean()
+		if len(bits)*8 < nonNullCount {
+			return 0, fmt.Errorf("boolean page truncated: got %d bits, need %d", len(bits)*8, nonNullCount)
+		}
+		if !hasNulls {
+			for i := 0; i < numVals; i++ {
+				dst.i64Vals = append(dst.i64Vals, int64((bits[i>>3]>>(uint(i)&7))&1))
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.i64Vals = append(dst.i64Vals, 0)
+					continue
+				}
+				dst.i64Vals = append(dst.i64Vals, int64((bits[vi>>3]>>(uint(vi)&7))&1))
+				vi++
+			}
+		}
+		return numVals, nil
+
+	default:
+		return 0, fmt.Errorf("cannot convert parquet %v to int64", node.physKind)
+	}
+}
+
+func decodeParquetUint8Page(
+	page parquet.Page,
+	node *pqSplitNode,
+	data encoding.Values,
+	dict parquet.Dictionary,
+	idxs []int32,
+	numVals, nonNullCount int,
+	hasNulls bool,
+	defLevels []byte,
+	maxDef byte,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+) (int, error) {
+	dst.u8Vals = slices.Grow(dst.u8Vals, numVals)
+	switch node.physKind {
+	case parquet.Boolean:
+		if dict != nil || data.Kind() != encoding.Boolean {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitUint8}, dst, arena)
+		}
+		bits := data.Boolean()
+		if len(bits)*8 < nonNullCount {
+			return 0, fmt.Errorf("boolean page truncated: got %d bits, need %d", len(bits)*8, nonNullCount)
+		}
+		if !hasNulls {
+			for i := 0; i < numVals; i++ {
+				dst.u8Vals = append(dst.u8Vals, (bits[i>>3]>>(uint(i)&7))&1)
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.u8Vals = append(dst.u8Vals, 0)
+					continue
+				}
+				dst.u8Vals = append(dst.u8Vals, (bits[vi>>3]>>(uint(vi)&7))&1)
+				vi++
+			}
+		}
+		return numVals, nil
+
+	case parquet.Int32:
+		if dict != nil {
+			dictData := dict.Page().Data()
+			if dictData.Kind() != encoding.Int32 {
+				return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitUint8}, dst, arena)
+			}
+			if node.isUnsignedInt {
+				dVals := dictData.Uint32()
+				dLen := uint32(len(dVals))
+				if !hasNulls {
+					for _, idx := range idxs[:numVals] {
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						u := dVals[idx]
+						if u > 255 {
+							return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+						}
+						dst.u8Vals = append(dst.u8Vals, uint8(u))
+					}
+				} else {
+					vi := 0
+					for _, dl := range defLevels {
+						if dl != maxDef {
+							dst.u8Vals = append(dst.u8Vals, 0)
+							continue
+						}
+						idx := idxs[vi]
+						vi++
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						u := dVals[idx]
+						if u > 255 {
+							return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+						}
+						dst.u8Vals = append(dst.u8Vals, uint8(u))
+					}
+				}
+				return numVals, nil
+			}
+			dVals := dictData.Int32()
+			dLen := uint32(len(dVals))
+			if !hasNulls {
+				for _, idx := range idxs[:numVals] {
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					iv := dVals[idx]
+					if iv < 0 || iv > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(iv))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.u8Vals = append(dst.u8Vals, 0)
+						continue
+					}
+					idx := idxs[vi]
+					vi++
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					iv := dVals[idx]
+					if iv < 0 || iv > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(iv))
+				}
+			}
+			return numVals, nil
+		}
+		if data.Kind() != encoding.Int32 {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitUint8}, dst, arena)
+		}
+		if node.isUnsignedInt {
+			raw := data.Uint32()
+			if len(raw) < nonNullCount {
+				return 0, fmt.Errorf("int32 page truncated: got %d values, need %d", len(raw), nonNullCount)
+			}
+			if !hasNulls {
+				for _, u := range raw[:numVals] {
+					if u > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(u))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.u8Vals = append(dst.u8Vals, 0)
+						continue
+					}
+					u := raw[vi]
+					vi++
+					if u > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(u))
+				}
+			}
+			return numVals, nil
+		}
+		raw := data.Int32()
+		if len(raw) < nonNullCount {
+			return 0, fmt.Errorf("int32 page truncated: got %d values, need %d", len(raw), nonNullCount)
+		}
+		if !hasNulls {
+			for _, iv := range raw[:numVals] {
+				if iv < 0 || iv > 255 {
+					return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+				}
+				dst.u8Vals = append(dst.u8Vals, uint8(iv))
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.u8Vals = append(dst.u8Vals, 0)
+					continue
+				}
+				iv := raw[vi]
+				vi++
+				if iv < 0 || iv > 255 {
+					return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+				}
+				dst.u8Vals = append(dst.u8Vals, uint8(iv))
+			}
+		}
+		return numVals, nil
+
+	case parquet.Int64:
+		if dict != nil {
+			dictData := dict.Page().Data()
+			if dictData.Kind() != encoding.Int64 {
+				return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitUint8}, dst, arena)
+			}
+			if node.isUnsignedInt {
+				dVals := dictData.Uint64()
+				dLen := uint32(len(dVals))
+				if !hasNulls {
+					for _, idx := range idxs[:numVals] {
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						u := dVals[idx]
+						if u > 255 {
+							return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+						}
+						dst.u8Vals = append(dst.u8Vals, uint8(u))
+					}
+				} else {
+					vi := 0
+					for _, dl := range defLevels {
+						if dl != maxDef {
+							dst.u8Vals = append(dst.u8Vals, 0)
+							continue
+						}
+						idx := idxs[vi]
+						vi++
+						if uint32(idx) >= dLen {
+							return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+						}
+						u := dVals[idx]
+						if u > 255 {
+							return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+						}
+						dst.u8Vals = append(dst.u8Vals, uint8(u))
+					}
+				}
+				return numVals, nil
+			}
+			dVals := dictData.Int64()
+			dLen := uint32(len(dVals))
+			if !hasNulls {
+				for _, idx := range idxs[:numVals] {
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					iv := dVals[idx]
+					if iv < 0 || iv > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(iv))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.u8Vals = append(dst.u8Vals, 0)
+						continue
+					}
+					idx := idxs[vi]
+					vi++
+					if uint32(idx) >= dLen {
+						return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+					}
+					iv := dVals[idx]
+					if iv < 0 || iv > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(iv))
+				}
+			}
+			return numVals, nil
+		}
+		if data.Kind() != encoding.Int64 {
+			return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitUint8}, dst, arena)
+		}
+		if node.isUnsignedInt {
+			raw := data.Uint64()
+			if len(raw) < nonNullCount {
+				return 0, fmt.Errorf("int64 page truncated: got %d values, need %d", len(raw), nonNullCount)
+			}
+			if !hasNulls {
+				for _, u := range raw[:numVals] {
+					if u > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(u))
+				}
+			} else {
+				vi := 0
+				for _, dl := range defLevels {
+					if dl != maxDef {
+						dst.u8Vals = append(dst.u8Vals, 0)
+						continue
+					}
+					u := raw[vi]
+					vi++
+					if u > 255 {
+						return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", u)
+					}
+					dst.u8Vals = append(dst.u8Vals, uint8(u))
+				}
+			}
+			return numVals, nil
+		}
+		raw := data.Int64()
+		if len(raw) < nonNullCount {
+			return 0, fmt.Errorf("int64 page truncated: got %d values, need %d", len(raw), nonNullCount)
+		}
+		if !hasNulls {
+			for _, iv := range raw[:numVals] {
+				if iv < 0 || iv > 255 {
+					return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+				}
+				dst.u8Vals = append(dst.u8Vals, uint8(iv))
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.u8Vals = append(dst.u8Vals, 0)
+					continue
+				}
+				iv := raw[vi]
+				vi++
+				if iv < 0 || iv > 255 {
+					return 0, fmt.Errorf("value %d out of uint8 range [0, 255]", iv)
+				}
+				dst.u8Vals = append(dst.u8Vals, uint8(iv))
+			}
+		}
+		return numVals, nil
+
+	default:
+		return 0, fmt.Errorf("cannot convert parquet %v to uint8", node.physKind)
+	}
+}
+
+func decodeParquetStringPage(
+	page parquet.Page,
+	node *pqSplitNode,
+	intern bool,
+	data encoding.Values,
+	dict parquet.Dictionary,
+	idxs []int32,
+	numVals, nonNullCount int,
+	hasNulls bool,
+	defLevels []byte,
+	maxDef byte,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+	dc *pqScalarDictCache,
+) (int, error) {
+	dst.strVals = slices.Grow(dst.strVals, numVals)
+	if dict != nil {
+		if dc.dict != dict {
+			dictData := dict.Page().Data()
+			var vals []string
+			switch {
+			case node.physKind == parquet.ByteArray && dictData.Kind() == encoding.ByteArray:
+				dBytes, dOffs := dictData.ByteArray()
+				if len(dOffs) == 0 {
+					vals = nil
+				} else {
+					dLen := len(dOffs) - 1
+					vals = make([]string, dLen)
+					for i := 0; i < dLen; i++ {
+						lo, hi := dOffs[i], dOffs[i+1]
+						if lo > hi || int(hi) > len(dBytes) {
+							return 0, fmt.Errorf("byte_array dictionary offset out of range [%d:%d] (len=%d)", lo, hi, len(dBytes))
+						}
+						if intern {
+							vals[i] = arena.internBytes(dBytes[lo:hi])
+						} else {
+							vals[i] = arena.copyBytes(dBytes[lo:hi])
+						}
+					}
+				}
+			case node.physKind == parquet.FixedLenByteArray && dictData.Kind() == encoding.FixedLenByteArray:
+				dBytes, sz := dictData.FixedLenByteArray()
+				if sz <= 0 {
+					colType := collections.ColumnSplitString
+					if intern {
+						colType = collections.ColumnSplitDictString
+					}
+					return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: colType}, dst, arena)
+				}
+				dLen := len(dBytes) / sz
+				vals = make([]string, dLen)
+				for i := 0; i < dLen; i++ {
+					b := dBytes[i*sz : (i+1)*sz]
+					if intern {
+						vals[i] = arena.internBytes(b)
+					} else {
+						vals[i] = arena.copyBytes(b)
+					}
+				}
+			default:
+				dLen := dict.Len()
+				vals = make([]string, dLen)
+				for i := 0; i < dLen; i++ {
+					vals[i] = parquetLeafValueToArenaString(node, dict.Index(int32(i)), arena, intern)
+				}
+			}
+			dc.dict = dict
+			dc.strVals = vals
+		}
+		dictStrs := dc.strVals
+		dLen := uint32(len(dictStrs))
+		if !hasNulls {
+			for _, idx := range idxs[:numVals] {
+				if uint32(idx) >= dLen {
+					return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+				}
+				dst.strVals = append(dst.strVals, dictStrs[idx])
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.strVals = append(dst.strVals, "")
+					continue
+				}
+				idx := idxs[vi]
+				vi++
+				if uint32(idx) >= dLen {
+					return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+				}
+				dst.strVals = append(dst.strVals, dictStrs[idx])
+			}
+		}
+		return numVals, nil
+	}
+
+	switch {
+	case node.physKind == parquet.ByteArray && data.Kind() == encoding.ByteArray:
+		rawBytes, offs := data.ByteArray()
+		if len(offs) < nonNullCount+1 {
+			return 0, fmt.Errorf("byte_array page truncated: got %d offsets, need %d", len(offs), nonNullCount+1)
+		}
+		if !hasNulls {
+			if intern {
+				for i := 0; i < numVals; i++ {
+					lo, hi := offs[i], offs[i+1]
+					if lo > hi || int(hi) > len(rawBytes) {
+						return 0, fmt.Errorf("byte_array page offset out of range [%d:%d] (len=%d)", lo, hi, len(rawBytes))
+					}
+					dst.strVals = append(dst.strVals, arena.internBytes(rawBytes[lo:hi]))
+				}
+			} else {
+				for i := 0; i < numVals; i++ {
+					lo, hi := offs[i], offs[i+1]
+					if lo > hi || int(hi) > len(rawBytes) {
+						return 0, fmt.Errorf("byte_array page offset out of range [%d:%d] (len=%d)", lo, hi, len(rawBytes))
+					}
+					dst.strVals = append(dst.strVals, arena.copyBytes(rawBytes[lo:hi]))
+				}
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.strVals = append(dst.strVals, "")
+					continue
+				}
+				lo, hi := offs[vi], offs[vi+1]
+				vi++
+				if lo > hi || int(hi) > len(rawBytes) {
+					return 0, fmt.Errorf("byte_array page offset out of range [%d:%d] (len=%d)", lo, hi, len(rawBytes))
+				}
+				if intern {
+					dst.strVals = append(dst.strVals, arena.internBytes(rawBytes[lo:hi]))
+				} else {
+					dst.strVals = append(dst.strVals, arena.copyBytes(rawBytes[lo:hi]))
+				}
+			}
+		}
+		return numVals, nil
+
+	case node.physKind == parquet.FixedLenByteArray && data.Kind() == encoding.FixedLenByteArray:
+		rawBytes, sz := data.FixedLenByteArray()
+		if sz <= 0 || len(rawBytes) < nonNullCount*sz {
+			return 0, fmt.Errorf("fixed_len_byte_array page truncated: got %d bytes, need %d", len(rawBytes), nonNullCount*sz)
+		}
+		if !hasNulls {
+			for i := 0; i < numVals; i++ {
+				b := rawBytes[i*sz : (i+1)*sz]
+				if intern {
+					dst.strVals = append(dst.strVals, arena.internBytes(b))
+				} else {
+					dst.strVals = append(dst.strVals, arena.copyBytes(b))
+				}
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.strVals = append(dst.strVals, "")
+					continue
+				}
+				b := rawBytes[vi*sz : (vi+1)*sz]
+				vi++
+				if intern {
+					dst.strVals = append(dst.strVals, arena.internBytes(b))
+				} else {
+					dst.strVals = append(dst.strVals, arena.copyBytes(b))
+				}
+			}
+		}
+		return numVals, nil
+
+	default:
+		colType := collections.ColumnSplitString
+		if intern {
+			colType = collections.ColumnSplitDictString
+		}
+		return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: colType}, dst, arena)
+	}
+}
+
+func decodeParquetBytesPage(
+	page parquet.Page,
+	node *pqSplitNode,
+	data encoding.Values,
+	dict parquet.Dictionary,
+	idxs []int32,
+	numVals, nonNullCount int,
+	hasNulls bool,
+	defLevels []byte,
+	maxDef byte,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+	dc *pqScalarDictCache,
+) (int, error) {
+	dst.bytesVals = slices.Grow(dst.bytesVals, numVals)
+	if dict != nil {
+		if dc.dict != dict {
+			dictData := dict.Page().Data()
+			var vals [][]byte
+			switch {
+			case node.physKind == parquet.ByteArray && dictData.Kind() == encoding.ByteArray:
+				dBytes, dOffs := dictData.ByteArray()
+				if len(dOffs) > 0 {
+					dLen := len(dOffs) - 1
+					vals = make([][]byte, dLen)
+					for i := 0; i < dLen; i++ {
+						lo, hi := dOffs[i], dOffs[i+1]
+						if lo > hi || int(hi) > len(dBytes) {
+							return 0, fmt.Errorf("byte_array dictionary offset out of range [%d:%d] (len=%d)", lo, hi, len(dBytes))
+						}
+						vals[i] = arena.copyBytesSlice(dBytes[lo:hi])
+					}
+				}
+			case node.physKind == parquet.FixedLenByteArray && dictData.Kind() == encoding.FixedLenByteArray:
+				dBytes, sz := dictData.FixedLenByteArray()
+				if sz <= 0 {
+					return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitBytes}, dst, arena)
+				}
+				dLen := len(dBytes) / sz
+				vals = make([][]byte, dLen)
+				for i := 0; i < dLen; i++ {
+					vals[i] = arena.copyBytesSlice(dBytes[i*sz : (i+1)*sz])
+				}
+			default:
+				dLen := dict.Len()
+				vals = make([][]byte, dLen)
+				for i := 0; i < dLen; i++ {
+					vals[i] = []byte(parquetLeafValueToArenaString(node, dict.Index(int32(i)), arena, false))
+				}
+			}
+			dc.dict = dict
+			dc.byteVals = vals
+		}
+		dictBytes := dc.byteVals
+		dLen := uint32(len(dictBytes))
+		if !hasNulls {
+			for _, idx := range idxs[:numVals] {
+				if uint32(idx) >= dLen {
+					return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+				}
+				dst.bytesVals = append(dst.bytesVals, dictBytes[idx])
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.bytesVals = append(dst.bytesVals, nil)
+					continue
+				}
+				idx := idxs[vi]
+				vi++
+				if uint32(idx) >= dLen {
+					return 0, fmt.Errorf("dictionary index %d out of range [0, %d)", idx, dLen)
+				}
+				dst.bytesVals = append(dst.bytesVals, dictBytes[idx])
+			}
+		}
+		return numVals, nil
+	}
+
+	switch {
+	case node.physKind == parquet.ByteArray && data.Kind() == encoding.ByteArray:
+		rawBytes, offs := data.ByteArray()
+		if len(offs) < nonNullCount+1 {
+			return 0, fmt.Errorf("byte_array page truncated: got %d offsets, need %d", len(offs), nonNullCount+1)
+		}
+		if !hasNulls {
+			for i := 0; i < numVals; i++ {
+				lo, hi := offs[i], offs[i+1]
+				if lo > hi || int(hi) > len(rawBytes) {
+					return 0, fmt.Errorf("byte_array page offset out of range [%d:%d] (len=%d)", lo, hi, len(rawBytes))
+				}
+				dst.bytesVals = append(dst.bytesVals, arena.copyBytesSlice(rawBytes[lo:hi]))
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.bytesVals = append(dst.bytesVals, nil)
+					continue
+				}
+				lo, hi := offs[vi], offs[vi+1]
+				vi++
+				if lo > hi || int(hi) > len(rawBytes) {
+					return 0, fmt.Errorf("byte_array page offset out of range [%d:%d] (len=%d)", lo, hi, len(rawBytes))
+				}
+				dst.bytesVals = append(dst.bytesVals, arena.copyBytesSlice(rawBytes[lo:hi]))
+			}
+		}
+		return numVals, nil
+
+	case node.physKind == parquet.FixedLenByteArray && data.Kind() == encoding.FixedLenByteArray:
+		rawBytes, sz := data.FixedLenByteArray()
+		if sz <= 0 || len(rawBytes) < nonNullCount*sz {
+			return 0, fmt.Errorf("fixed_len_byte_array page truncated: got %d bytes, need %d", len(rawBytes), nonNullCount*sz)
+		}
+		if !hasNulls {
+			for i := 0; i < numVals; i++ {
+				dst.bytesVals = append(dst.bytesVals, arena.copyBytesSlice(rawBytes[i*sz:(i+1)*sz]))
+			}
+		} else {
+			vi := 0
+			for _, dl := range defLevels {
+				if dl != maxDef {
+					dst.bytesVals = append(dst.bytesVals, nil)
+					continue
+				}
+				dst.bytesVals = append(dst.bytesVals, arena.copyBytesSlice(rawBytes[vi*sz:(vi+1)*sz]))
+				vi++
+			}
+		}
+		return numVals, nil
+
+	default:
+		return decodeParquetScalarPageViaValues(page, node, collections.ColumnSplitColumnSpec{Type: collections.ColumnSplitBytes}, dst, arena)
+	}
+}
+
+func decodeParquetScalarPageViaValues(
+	page parquet.Page,
+	node *pqSplitNode,
+	spec collections.ColumnSplitColumnSpec,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+) (int, error) {
+	vr := page.Values()
+	var vbuf [256]parquet.Value
+	seen := 0
+	for {
+		n, err := vr.ReadValues(vbuf[:])
+		for i := 0; i < n; i++ {
+			v := vbuf[i]
+			isNull := v.IsNull() || v.DefinitionLevel() < node.defLevel
+			switch spec.Type {
+			case collections.ColumnSplitInt64:
+				if isNull {
+					dst.i64Vals = append(dst.i64Vals, 0)
+				} else {
+					iv, convErr := decodePQInt64Value(node, v)
+					if convErr != nil {
+						return seen, convErr
+					}
+					dst.i64Vals = append(dst.i64Vals, iv)
+				}
+			case collections.ColumnSplitUint8:
+				if isNull {
+					dst.u8Vals = append(dst.u8Vals, 0)
+				} else {
+					uv, convErr := decodePQUint8Value(node, v)
+					if convErr != nil {
+						return seen, convErr
+					}
+					dst.u8Vals = append(dst.u8Vals, uv)
+				}
+			case collections.ColumnSplitDictString:
+				if isNull {
+					dst.strVals = append(dst.strVals, "")
+				} else {
+					dst.strVals = append(dst.strVals, parquetLeafValueToArenaString(node, v, arena, true))
+				}
+			case collections.ColumnSplitString:
+				if isNull {
+					dst.strVals = append(dst.strVals, "")
+				} else {
+					dst.strVals = append(dst.strVals, parquetLeafValueToArenaString(node, v, arena, false))
+				}
+			case collections.ColumnSplitBytes:
+				if isNull {
+					dst.bytesVals = append(dst.bytesVals, nil)
+				} else if node.physKind == parquet.ByteArray || node.physKind == parquet.FixedLenByteArray {
+					dst.bytesVals = append(dst.bytesVals, arena.copyBytesSlice(v.ByteArray()))
+				} else {
+					dst.bytesVals = append(dst.bytesVals, []byte(parquetLeafValueToArenaString(node, v, arena, false)))
+				}
+			default:
+				return seen, fmt.Errorf("unsupported column type %s", spec.Type)
+			}
+			seen++
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return seen, nil
+			}
+			return seen, err
+		}
+		if n == 0 {
+			return seen, io.ErrNoProgress
+		}
+	}
+}
+
+// --- Direct Page-Stream Decoder for Scalar MAP Columns ---
+
+type pqLeafValueStream struct {
+	pages     parquet.Pages
+	curPage   parquet.Page
+	curReader parquet.ValueReader
+	buf       [512]parquet.Value
+	pos       int
+	n         int
+	pageEOF   bool
+	eof       bool
+}
+
+func newPQLeafValueStream(chunk parquet.ColumnChunk) pqLeafValueStream {
+	return pqLeafValueStream{pages: chunk.Pages()}
+}
+
+func (s *pqLeafValueStream) close() {
+	if s.curPage != nil {
+		parquet.Release(s.curPage)
+		s.curPage = nil
+		s.curReader = nil
+	}
+	if s.pages != nil {
+		_ = s.pages.Close()
+		s.pages = nil
+	}
+}
+
+func (s *pqLeafValueStream) fill(ctx context.Context) (bool, error) {
+	for s.pos >= s.n {
+		if s.eof {
+			return false, nil
+		}
+		if s.curReader != nil && s.pageEOF {
+			parquet.Release(s.curPage)
+			s.curPage = nil
+			s.curReader = nil
+			s.pageEOF = false
+		}
+		if s.curReader == nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			p, err := s.pages.ReadPage()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					s.eof = true
+					return false, nil
+				}
+				return false, err
+			}
+			s.curPage = p
+			s.curReader = p.Values()
+			s.pageEOF = false
+		}
+		n, err := s.curReader.ReadValues(s.buf[:])
+		if n > 0 {
+			s.pos = 0
+			s.n = n
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					s.pageEOF = true
+					return true, nil
+				}
+				return false, err
+			}
+			return true, nil
+		}
+		if errors.Is(err, io.EOF) {
+			parquet.Release(s.curPage)
+			s.curPage = nil
+			s.curReader = nil
+			s.pageEOF = false
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		return false, io.ErrNoProgress
+	}
+	return true, nil
+}
+
+func (s *pqLeafValueStream) next(ctx context.Context) (parquet.Value, bool, error) {
+	ok, err := s.fill(ctx)
+	if !ok || err != nil {
+		return parquet.Value{}, false, err
+	}
+	v := s.buf[s.pos]
+	s.pos++
+	return v, true, nil
+}
+
+func (s *pqLeafValueStream) peek(ctx context.Context) (parquet.Value, bool, error) {
+	ok, err := s.fill(ctx)
+	if !ok || err != nil {
+		return parquet.Value{}, false, err
+	}
+	return s.buf[s.pos], true, nil
+}
+
+func readParquetStringMapColumn(
+	ctx context.Context,
+	path string,
+	allChunks []parquet.ColumnChunk,
+	n *pqSplitNode,
+	spec collections.ColumnSplitColumnSpec,
+	numRows int,
+	dst *parquetColumnBuf,
+	arena *pqStringArena,
+) error {
+	if n.mapKey.leafIdx < 0 || n.mapKey.leafIdx >= len(allChunks) {
+		return fmt.Errorf("objstore: parquet %q column %q map key leaf %d out of range (%d)", path, spec.Name, n.mapKey.leafIdx, len(allChunks))
+	}
+	keyStream := newPQLeafValueStream(allChunks[n.mapKey.leafIdx])
+	defer keyStream.close()
+
+	hasVal := n.mapVal != nil
+	var valStream pqLeafValueStream
+	if hasVal {
+		if n.mapVal.leafIdx < 0 || n.mapVal.leafIdx >= len(allChunks) {
+			return fmt.Errorf("objstore: parquet %q column %q map val leaf %d out of range (%d)", path, spec.Name, n.mapVal.leafIdx, len(allChunks))
+		}
+		valStream = newPQLeafValueStream(allChunks[n.mapVal.leafIdx])
+		defer valStream.close()
+	}
+
+	dst.mapRowEnds = slices.Grow(dst.mapRowEnds, numRows)
+	for row := 0; row < numRows; row++ {
+		kv, ok, err := keyStream.next(ctx)
+		if err != nil {
+			return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
+		}
+		if !ok {
+			return fmt.Errorf("objstore: parquet %q column %q truncated: read %d rows, expected %d", path, spec.Name, row, numRows)
+		}
+		if kv.RepetitionLevel() != 0 {
+			return fmt.Errorf("objstore: parquet %q column %q unexpected repetition level %d at row %d start", path, spec.Name, kv.RepetitionLevel(), row)
+		}
+		if kv.DefinitionLevel() < n.entryRepDefLevel {
+			// Map is NULL or empty: consume matching placeholder from value leaf.
+			if hasVal {
+				if _, vok, verr := valStream.next(ctx); verr != nil {
+					return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, verr)
+				} else if !vok {
+					return fmt.Errorf("objstore: parquet %q column %q value leaf truncated at row %d", path, spec.Name, row)
+				}
+			}
+			dst.mapRowEnds = append(dst.mapRowEnds, uint32(len(dst.mapKeys)))
+			continue
+		}
+
+		for {
+			keyStr := ""
+			if !kv.IsNull() && kv.DefinitionLevel() >= n.mapKey.defLevel {
+				keyStr = parquetLeafValueToArenaString(n.mapKey, kv, arena, true)
+			}
+			valStr := ""
+			if hasVal {
+				vv, vok, verr := valStream.next(ctx)
+				if verr != nil {
+					return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, verr)
+				}
+				if !vok {
+					return fmt.Errorf("objstore: parquet %q column %q value leaf truncated at row %d", path, spec.Name, row)
+				}
+				if !vv.IsNull() && vv.DefinitionLevel() >= n.mapVal.defLevel {
+					valStr = parquetLeafValueToArenaString(n.mapVal, vv, arena, false)
+				}
+			}
+			if uint64(len(dst.mapKeys)) >= uint64(math.MaxUint32) {
+				return fmt.Errorf("objstore: parquet %q column %q exceeds max uint32 entries", path, spec.Name)
+			}
+			dst.mapKeys = append(dst.mapKeys, keyStr)
+			dst.mapVals = append(dst.mapVals, valStr)
+
+			nextKV, nextOK, nextErr := keyStream.peek(ctx)
+			if nextErr != nil {
+				return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, nextErr)
+			}
+			if !nextOK || nextKV.RepetitionLevel() < n.entryRepLevel {
+				break
+			}
+			keyStream.pos++
+			kv = nextKV
+		}
+		dst.mapRowEnds = append(dst.mapRowEnds, uint32(len(dst.mapKeys)))
+	}
+
+	if _, extra, err := keyStream.peek(ctx); err != nil {
+		return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
+	} else if extra {
+		return fmt.Errorf("objstore: parquet %q column %q has trailing values beyond %d rows", path, spec.Name, numRows)
+	}
+	if hasVal {
+		if _, extra, err := valStream.peek(ctx); err != nil {
+			return fmt.Errorf("objstore: parquet %q column %q: %w", path, spec.Name, err)
+		} else if extra {
+			return fmt.Errorf("objstore: parquet %q column %q value leaf has trailing values beyond %d rows", path, spec.Name, numRows)
+		}
+	}
+	return nil
+}
+
+// --- Row-wise Fallback Decoders (Straddling RGs & Nested Columns) ---
+
 func appendPQNodeToColumn(
 	n *pqSplitNode,
 	spec collections.ColumnSplitColumnSpec,
 	slots [][]parquet.Value,
 	pos []int,
 	dst *parquetColumnBuf,
+	arena *pqStringArena,
 ) error {
 	switch spec.Type {
 	case collections.ColumnSplitInt64:
@@ -1988,24 +3968,28 @@ func appendPQNodeToColumn(
 			return err
 		}
 		dst.u8Vals = append(dst.u8Vals, v)
-	case collections.ColumnSplitDictString, collections.ColumnSplitString:
-		v, err := decodePQString(n, slots, pos)
+	case collections.ColumnSplitDictString:
+		v, err := decodePQString(n, slots, pos, arena, true)
+		if err != nil {
+			return err
+		}
+		dst.strVals = append(dst.strVals, v)
+	case collections.ColumnSplitString:
+		v, err := decodePQString(n, slots, pos, arena, false)
 		if err != nil {
 			return err
 		}
 		dst.strVals = append(dst.strVals, v)
 	case collections.ColumnSplitBytes:
-		v, err := decodePQBytes(n, slots, pos)
+		v, err := decodePQBytes(n, slots, pos, arena)
 		if err != nil {
 			return err
 		}
 		dst.bytesVals = append(dst.bytesVals, v)
 	case collections.ColumnSplitStringMap:
-		v, err := decodePQStringMap(n, slots, pos)
-		if err != nil {
+		if err := appendPQStringMapFlat(n, slots, pos, dst, arena); err != nil {
 			return err
 		}
-		dst.mapVals = append(dst.mapVals, v)
 	default:
 		return fmt.Errorf("unsupported column type %s", spec.Type)
 	}
@@ -2026,14 +4010,7 @@ func consumePQLeaf(n *pqSplitNode, slots [][]parquet.Value, pos []int) (parquet.
 	return v, true
 }
 
-func decodePQInt64(n *pqSplitNode, slots [][]parquet.Value, pos []int) (int64, error) {
-	if n.kind != pqSplitLeaf {
-		return 0, fmt.Errorf("cannot decode non-leaf parquet node into int64")
-	}
-	v, ok := consumePQLeaf(n, slots, pos)
-	if !ok {
-		return 0, nil
-	}
+func decodePQInt64Value(n *pqSplitNode, v parquet.Value) (int64, error) {
 	switch n.physKind {
 	case parquet.Int64:
 		if n.isUnsignedInt {
@@ -2043,29 +4020,7 @@ func decodePQInt64(n *pqSplitNode, slots [][]parquet.Value, pos []int) (int64, e
 			}
 			return int64(u), nil
 		}
-		iv := v.Int64()
-		switch n.tsUnit {
-		case pqSplitTSMillis:
-			const (
-				minMillis = math.MinInt64 / 1_000_000
-				maxMillis = math.MaxInt64 / 1_000_000
-			)
-			if iv < minMillis || iv > maxMillis {
-				return 0, fmt.Errorf("millisecond timestamp %d overflows int64 nanoseconds", iv)
-			}
-			return iv * 1_000_000, nil
-		case pqSplitTSMicros:
-			const (
-				minMicros = math.MinInt64 / 1_000
-				maxMicros = math.MaxInt64 / 1_000
-			)
-			if iv < minMicros || iv > maxMicros {
-				return 0, fmt.Errorf("microsecond timestamp %d overflows int64 nanoseconds", iv)
-			}
-			return iv * 1_000, nil
-		default:
-			return iv, nil
-		}
+		return scaleParquetInt64(v.Int64(), n.tsUnit)
 	case parquet.Int96:
 		return parquetInt96ToUnixNanoChecked(v.Int96())
 	case parquet.Int32:
@@ -2081,6 +4036,17 @@ func decodePQInt64(n *pqSplitNode, slots [][]parquet.Value, pos []int) (int64, e
 	default:
 		return 0, fmt.Errorf("cannot convert parquet %v to int64", n.physKind)
 	}
+}
+
+func decodePQInt64(n *pqSplitNode, slots [][]parquet.Value, pos []int) (int64, error) {
+	if n.kind != pqSplitLeaf {
+		return 0, fmt.Errorf("cannot decode non-leaf parquet node into int64")
+	}
+	v, ok := consumePQLeaf(n, slots, pos)
+	if !ok {
+		return 0, nil
+	}
+	return decodePQInt64Value(n, v)
 }
 
 func parquetInt96ToUnixNanoChecked(i96 deprecated.Int96) (int64, error) {
@@ -2109,14 +4075,7 @@ func parquetInt96ToUnixNanoChecked(i96 deprecated.Int96) (int64, error) {
 	return totalSec*nanosPerSec + remNanos, nil
 }
 
-func decodePQUint8(n *pqSplitNode, slots [][]parquet.Value, pos []int) (uint8, error) {
-	if n.kind != pqSplitLeaf {
-		return 0, fmt.Errorf("cannot decode non-leaf parquet node into uint8")
-	}
-	v, ok := consumePQLeaf(n, slots, pos)
-	if !ok {
-		return 0, nil
-	}
+func decodePQUint8Value(n *pqSplitNode, v parquet.Value) (uint8, error) {
 	switch n.physKind {
 	case parquet.Boolean:
 		if v.Boolean() {
@@ -2150,44 +4109,87 @@ func decodePQUint8(n *pqSplitNode, slots [][]parquet.Value, pos []int) (uint8, e
 	}
 }
 
-func parquetLeafValueToString(n *pqSplitNode, v parquet.Value) string {
+func decodePQUint8(n *pqSplitNode, slots [][]parquet.Value, pos []int) (uint8, error) {
+	if n.kind != pqSplitLeaf {
+		return 0, fmt.Errorf("cannot decode non-leaf parquet node into uint8")
+	}
+	v, ok := consumePQLeaf(n, slots, pos)
+	if !ok {
+		return 0, nil
+	}
+	return decodePQUint8Value(n, v)
+}
+
+func parquetLeafValueToArenaString(n *pqSplitNode, v parquet.Value, arena *pqStringArena, intern bool) string {
 	switch n.physKind {
 	case parquet.ByteArray, parquet.FixedLenByteArray:
-		return string(v.ByteArray())
+		b := v.ByteArray()
+		if intern {
+			return arena.internBytes(b)
+		}
+		return arena.copyBytes(b)
 	case parquet.Int64:
+		var buf [32]byte
+		var b []byte
 		if n.isUnsignedInt {
-			return strconv.FormatUint(v.Uint64(), 10)
+			b = strconv.AppendUint(buf[:0], v.Uint64(), 10)
+		} else {
+			b = strconv.AppendInt(buf[:0], v.Int64(), 10)
 		}
-		return strconv.FormatInt(v.Int64(), 10)
+		if intern {
+			return arena.internBytes(b)
+		}
+		return arena.copyBytes(b)
 	case parquet.Int32:
+		var buf [32]byte
+		var b []byte
 		if n.isUnsignedInt {
-			return strconv.FormatUint(uint64(uint32(v.Int32())), 10)
+			b = strconv.AppendUint(buf[:0], uint64(uint32(v.Int32())), 10)
+		} else {
+			b = strconv.AppendInt(buf[:0], int64(v.Int32()), 10)
 		}
-		return strconv.FormatInt(int64(v.Int32()), 10)
+		if intern {
+			return arena.internBytes(b)
+		}
+		return arena.copyBytes(b)
 	case parquet.Float:
-		return strconv.FormatFloat(float64(v.Float()), 'g', -1, 32)
+		var buf [32]byte
+		b := strconv.AppendFloat(buf[:0], float64(v.Float()), 'g', -1, 32)
+		if intern {
+			return arena.internBytes(b)
+		}
+		return arena.copyBytes(b)
 	case parquet.Double:
-		return strconv.FormatFloat(v.Double(), 'g', -1, 64)
+		var buf [64]byte
+		b := strconv.AppendFloat(buf[:0], v.Double(), 'g', -1, 64)
+		if intern {
+			return arena.internBytes(b)
+		}
+		return arena.copyBytes(b)
 	case parquet.Boolean:
 		if v.Boolean() {
 			return "true"
 		}
 		return "false"
 	default:
-		return v.String()
+		s := v.String()
+		if intern {
+			return arena.internString(s)
+		}
+		return s
 	}
 }
 
-func decodePQString(n *pqSplitNode, slots [][]parquet.Value, pos []int) (string, error) {
+func decodePQString(n *pqSplitNode, slots [][]parquet.Value, pos []int, arena *pqStringArena, intern bool) (string, error) {
 	if n.kind == pqSplitLeaf {
 		v, ok := consumePQLeaf(n, slots, pos)
 		if !ok {
 			return "", nil
 		}
-		return parquetLeafValueToString(n, v), nil
+		return parquetLeafValueToArenaString(n, v, arena, intern), nil
 	}
 	if n.kind == pqSplitMap {
-		m, err := decodePQStringMap(n, slots, pos)
+		m, err := decodePQStringMapTemp(n, slots, pos, arena)
 		if err != nil {
 			return "", err
 		}
@@ -2198,7 +4200,10 @@ func decodePQString(n *pqSplitNode, slots [][]parquet.Value, pos []int) (string,
 		if err != nil {
 			return "", err
 		}
-		return string(raw), nil
+		if intern {
+			return arena.internBytes(raw), nil
+		}
+		return arena.copyBytes(raw), nil
 	}
 	// Nested non-map fallback: consume all values in slot range and return compact representation.
 	if n.firstSlot >= 0 {
@@ -2214,15 +4219,18 @@ func decodePQString(n *pqSplitNode, slots [][]parquet.Value, pos []int) (string,
 		}
 		if len(vals) > 0 {
 			raw, _ := json.Marshal(vals)
-			return string(raw), nil
+			if intern {
+				return arena.internBytes(raw), nil
+			}
+			return arena.copyBytes(raw), nil
 		}
 	}
 	return "", nil
 }
 
-func decodePQBytes(n *pqSplitNode, slots [][]parquet.Value, pos []int) ([]byte, error) {
+func decodePQBytes(n *pqSplitNode, slots [][]parquet.Value, pos []int, arena *pqStringArena) ([]byte, error) {
 	if n.kind != pqSplitLeaf {
-		s, err := decodePQString(n, slots, pos)
+		s, err := decodePQString(n, slots, pos, arena, false)
 		if err != nil || s == "" {
 			return nil, err
 		}
@@ -2234,13 +4242,71 @@ func decodePQBytes(n *pqSplitNode, slots [][]parquet.Value, pos []int) ([]byte, 
 	}
 	switch n.physKind {
 	case parquet.ByteArray, parquet.FixedLenByteArray:
-		return slices.Clone(v.ByteArray()), nil
+		return arena.copyBytesSlice(v.ByteArray()), nil
 	default:
-		return []byte(parquetLeafValueToString(n, v)), nil
+		return []byte(parquetLeafValueToArenaString(n, v, arena, false)), nil
 	}
 }
 
-func decodePQStringMap(n *pqSplitNode, slots [][]parquet.Value, pos []int) (map[string]string, error) {
+func appendPQStringMapFlat(n *pqSplitNode, slots [][]parquet.Value, pos []int, dst *parquetColumnBuf, arena *pqStringArena) error {
+	if n.kind != pqSplitMap || n.mapKey == nil || n.mapKey.kind != pqSplitLeaf || (n.mapVal != nil && n.mapVal.kind != pqSplitLeaf) {
+		return fmt.Errorf("cannot decode non-scalar map parquet column into string_map")
+	}
+	keySlotIdx := n.mapKey.slotIdx
+	kSlice := slots[keySlotIdx]
+	if pos[keySlotIdx] >= len(kSlice) {
+		dst.mapRowEnds = append(dst.mapRowEnds, uint32(len(dst.mapKeys)))
+		return nil
+	}
+	firstV := kSlice[pos[keySlotIdx]]
+	if firstV.DefinitionLevel() < n.entryRepDefLevel {
+		// Map is NULL or empty: advance placeholder slots in subtree.
+		for sl := n.firstSlot; sl <= n.lastSlot; sl++ {
+			if pos[sl] < len(slots[sl]) {
+				pos[sl]++
+			}
+		}
+		dst.mapRowEnds = append(dst.mapRowEnds, uint32(len(dst.mapKeys)))
+		return nil
+	}
+
+	for {
+		kp := pos[keySlotIdx]
+		if kp >= len(kSlice) {
+			break
+		}
+		kv := kSlice[kp]
+		pos[keySlotIdx] = kp + 1
+		keyStr := ""
+		if !kv.IsNull() && kv.DefinitionLevel() >= n.mapKey.defLevel {
+			keyStr = parquetLeafValueToArenaString(n.mapKey, kv, arena, true)
+		}
+		valStr := ""
+		if n.mapVal != nil {
+			vSlotIdx := n.mapVal.slotIdx
+			vp := pos[vSlotIdx]
+			if vp < len(slots[vSlotIdx]) {
+				vv := slots[vSlotIdx][vp]
+				pos[vSlotIdx] = vp + 1
+				if !vv.IsNull() && vv.DefinitionLevel() >= n.mapVal.defLevel {
+					valStr = parquetLeafValueToArenaString(n.mapVal, vv, arena, false)
+				}
+			}
+		}
+		if uint64(len(dst.mapKeys)) >= uint64(math.MaxUint32) {
+			return fmt.Errorf("string_map column exceeds max uint32 entries")
+		}
+		dst.mapKeys = append(dst.mapKeys, keyStr)
+		dst.mapVals = append(dst.mapVals, valStr)
+		if pos[keySlotIdx] >= len(kSlice) || kSlice[pos[keySlotIdx]].RepetitionLevel() < n.entryRepLevel {
+			break
+		}
+	}
+	dst.mapRowEnds = append(dst.mapRowEnds, uint32(len(dst.mapKeys)))
+	return nil
+}
+
+func decodePQStringMapTemp(n *pqSplitNode, slots [][]parquet.Value, pos []int, arena *pqStringArena) (map[string]string, error) {
 	if n.kind != pqSplitMap || n.mapKey == nil || n.mapKey.kind != pqSplitLeaf || (n.mapVal != nil && n.mapVal.kind != pqSplitLeaf) {
 		return nil, fmt.Errorf("cannot decode non-scalar map parquet column into string_map")
 	}
@@ -2251,7 +4317,6 @@ func decodePQStringMap(n *pqSplitNode, slots [][]parquet.Value, pos []int) (map[
 	}
 	firstV := kSlice[pos[keySlotIdx]]
 	if firstV.DefinitionLevel() < n.entryRepDefLevel {
-		// Map is NULL or empty: advance placeholder slots in subtree.
 		for sl := n.firstSlot; sl <= n.lastSlot; sl++ {
 			if pos[sl] < len(slots[sl]) {
 				pos[sl]++
@@ -2270,7 +4335,7 @@ func decodePQStringMap(n *pqSplitNode, slots [][]parquet.Value, pos []int) (map[
 		pos[keySlotIdx] = kp + 1
 		keyStr := ""
 		if !kv.IsNull() && kv.DefinitionLevel() >= n.mapKey.defLevel {
-			keyStr = parquetLeafValueToString(n.mapKey, kv)
+			keyStr = parquetLeafValueToArenaString(n.mapKey, kv, arena, true)
 		}
 		valStr := ""
 		if n.mapVal != nil {
@@ -2280,7 +4345,7 @@ func decodePQStringMap(n *pqSplitNode, slots [][]parquet.Value, pos []int) (map[
 				vv := slots[vSlotIdx][vp]
 				pos[vSlotIdx] = vp + 1
 				if !vv.IsNull() && vv.DefinitionLevel() >= n.mapVal.defLevel {
-					valStr = parquetLeafValueToString(n.mapVal, vv)
+					valStr = parquetLeafValueToArenaString(n.mapVal, vv, arena, false)
 				}
 			}
 		}
