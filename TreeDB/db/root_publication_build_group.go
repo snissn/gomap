@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
@@ -80,6 +81,7 @@ type RootPublicationBuildGroup struct {
 	nativeRequirementsFallback   func() (rootpublication.StableLogicalObligationRequirements, rootpublication.StableResourceClosureWork, error)
 	negativeCoverage             *negativeRootCoverage
 	mu                           sync.Mutex
+	activeConcurrentNativeBuilds atomic.Int32
 
 	db                  *DB
 	coordinator         *rootpublication.Coordinator

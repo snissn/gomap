@@ -452,7 +452,7 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 			deltaEntries = b.workerDeltaEntries
 		}
 		for _, i := range eligible {
-			root, err := b.domains[i].materializeWithDelta(group, delta, deltaEntries)
+			root, err := b.domains[i].materializeWithDelta(group, delta, deltaEntries, false)
 			if err != nil {
 				b.failure = fmt.Errorf("native materialize domain index=%d collection=%d: %w", i, b.built[i].collection, err)
 				return b.failure
@@ -484,7 +484,7 @@ func (b *nativeEngineBuild) materializeDomains(group nativeOrderedRootBuilder, n
 					// Each parallel worker exclusively uses its own pre-admitted
 					// b.workerDeltas[w] (or falls back to work.delta when nil)
 					// and writes strictly to disjoint b.built[idx] and errs[pos] slots.
-					root, err := b.domains[idx].materializeWithDelta(group, delta, deltaEntries)
+					root, err := b.domains[idx].materializeWithDelta(group, delta, deltaEntries, true)
 					if err != nil {
 						errs[pos] = fmt.Errorf("native materialize domain index=%d collection=%d: %w", idx, b.built[idx].collection, err)
 						failed.Store(true)

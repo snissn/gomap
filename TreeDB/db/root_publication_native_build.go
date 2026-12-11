@@ -219,7 +219,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRoot
 	tracker := group.tracker
 	baseSeq := group.baseSeq
 	collectRefDelta := db.shouldCollectValueLogRefDelta(baseSeq)
+	active := group.activeConcurrentNativeBuilds.Add(1)
 	group.mu.Unlock()
+	defer group.activeConcurrentNativeBuilds.Add(-1)
 
 	if !input.Delta.IsEmpty() {
 		if err := promoteOversizedNativeDeltaEntriesWithAppender(db, input.Delta, input.CheckInlineThreshold, group.appendNativeValueLogValuesConcurrent); err != nil {
@@ -231,6 +233,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRoot(input OrderedRoot
 		laneIdx, tracked := nativeOrderedRootLeafLaneSlots.acquire(nativeOrderedRootLeafLaneLimit())
 		defer nativeOrderedRootLeafLaneSlots.release(laneIdx, tracked)
 		opts.leafPageLog = selectNativeOrderedRootLeafPageLog(db, opts.leafPageLog, laneIdx, true)
+	}
+	if input.SerialApply || active > 1 || group.activeConcurrentNativeBuilds.Load() > 1 {
+		opts.serialApply = true
 	}
 	// Native roots use the existing ordered-root DATA builder. PRIMARY private
 	// construction belongs only to the group's raw user-root path.
@@ -905,6 +910,9 @@ func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input Order
 			group.failed = true
 			return 0, err
 		}
+	}
+	if input.SerialApply {
+		opts.serialApply = true
 	}
 	// Pin submitted pointers before fallible physical construction. The original
 	// stream needs no sort/range plan; superseded puts conservatively retain a

@@ -16,6 +16,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/tree"
+	"github.com/snissn/gomap/TreeDB/zipper"
 )
 
 type parallel7054NonConcurrentLeafLog struct{}
@@ -1130,5 +1131,580 @@ func TestBuildNativeOrderedRootLeafLaneCap7071(t *testing.T) {
 		if err != nil || !bytes.Equal(gotCold, wantCold) {
 			t.Fatalf("reopened domain %d cold key got=%q err=%v want=%q", d, gotCold, err, wantCold)
 		}
+	}
+}
+
+type parallel7201Entry struct {
+	key      []byte
+	value    []byte
+	revision page.EntryRevision
+}
+
+func parallel7201ReadRootEntries(t *testing.T, database *DB, root uint64) []parallel7201Entry {
+	t.Helper()
+	idx := database.idx.Load()
+	tr := tree.New(idx.pager, newValueReader(database.valueLogManager), root)
+	it := tr.Iterator(nil, nil)
+	defer func() { _ = it.Close() }()
+	var entries []parallel7201Entry
+	for ; it.Valid(); it.Next() {
+		k := append([]byte(nil), it.UnsafeKey()...)
+		v := append([]byte(nil), it.UnsafeValue()...)
+		_, _, _, rev := iterator.UnsafeEntryWithRevision(it)
+		entries = append(entries, parallel7201Entry{key: k, value: v, revision: rev})
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("read construction root %d: %v", root, err)
+	}
+	return entries
+}
+
+func parallel7201AssertEntriesEqual(t *testing.T, label string, got, want []parallel7201Entry) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s entry count=%d want=%d", label, len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i].key, want[i].key) || !bytes.Equal(got[i].value, want[i].value) || got[i].revision != want[i].revision {
+			t.Fatalf("%s entry[%d] mismatch: got=(%q,%q,rev=%d) want=(%q,%q,rev=%d)",
+				label, i, got[i].key, got[i].value, got[i].revision, want[i].key, want[i].value, want[i].revision)
+		}
+	}
+}
+
+func parallel7201MakeWarmDelta(tb testing.TB, domainIdx, baseRows, deltaOffset int, tag string, includeDeletes bool) *batch.Batch {
+	tb.Helper()
+	b := batch.NewRetainingLargeEntries(nil, int(^uint(0)>>1))
+	// Overwrite strided existing keys across the full keyspace to touch many leaf spans.
+	for i := deltaOffset; i < baseRows; i += 2 {
+		k := []byte(fmt.Sprintf("p7201-d%02d-k%06d", domainIdx, i))
+		v := []byte(fmt.Sprintf("%s-upd-%02d-%06d-payload-padding-for-leaf-density-and-internal-tree-height-0123456789abcdef", tag, domainIdx, i))
+		if err := b.SetWithRevision(k, v, page.EntryRevision(10000+i)); err != nil {
+			_ = b.Close()
+			tb.Fatalf("delta set %d: %v", i, err)
+		}
+	}
+	if includeDeletes {
+		// Delete a subset of keys.
+		for i := 50 + deltaOffset; i < 200; i += 7 {
+			k := []byte(fmt.Sprintf("p7201-d%02d-k%06d", domainIdx, i))
+			if err := b.DeleteWithRevision(k, page.EntryRevision(20000+i)); err != nil {
+				_ = b.Close()
+				tb.Fatalf("delta delete %d: %v", i, err)
+			}
+		}
+	}
+	// Insert new keys beyond the base range.
+	for i := baseRows + deltaOffset*100; i < baseRows+deltaOffset*100+100; i++ {
+		k := []byte(fmt.Sprintf("p7201-d%02d-k%06d", domainIdx, i))
+		v := []byte(fmt.Sprintf("%s-new-%02d-%06d-payload-padding-for-leaf-density-and-internal-tree-height-0123456789abcdef", tag, domainIdx, i))
+		if err := b.SetWithRevision(k, v, page.EntryRevision(30000+i)); err != nil {
+			_ = b.Close()
+			tb.Fatalf("delta insert %d: %v", i, err)
+		}
+	}
+	return b
+}
+
+func parallel7201SeedPublishedDomainsWithCounts(tb testing.TB, database *DB, rowCounts []int) []uint64 {
+	tb.Helper()
+	group, err := database.BeginRootPublicationBuildGroup()
+	if err != nil {
+		tb.Fatalf("BeginRootPublicationBuildGroup seed: %v", err)
+	}
+	roots := make([]uint64, len(rowCounts))
+	for d, count := range rowCounts {
+		domainIdx := d
+		rows := count
+		root, buildErr := group.BuildNativeOrderedRootColdScan(OrderedRootColdScanPublishInput{
+			EntryCount:      rows,
+			ImmutableSlices: true,
+			Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
+				for i := 0; i < rows; i++ {
+					k := []byte(fmt.Sprintf("p7201-d%02d-k%06d", domainIdx, i))
+					v := []byte(fmt.Sprintf("base-%02d-%06d-payload-padding-for-leaf-density-and-internal-tree-height-0123456789abcdef", domainIdx, i))
+					if err := emit(k, v, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i+1)); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
+		if buildErr != nil {
+			_ = group.Close()
+			tb.Fatalf("seed cold scan domain %d: %v", d, buildErr)
+		}
+		roots[d] = root
+	}
+	sysDelta := batch.New(nil, 64)
+	for d, r := range roots {
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], r)
+		if err := sysDelta.Set([]byte(fmt.Sprintf("collections/roots/parallel7201/d%02d", d)), raw[:]); err != nil {
+			_ = sysDelta.Close()
+			_ = group.Close()
+			tb.Fatalf("seed sysDelta set %d: %v", d, err)
+		}
+	}
+	if err := group.BuildNativeSystemDelta(sysDelta); err != nil {
+		_ = sysDelta.Close()
+		_ = group.Close()
+		tb.Fatalf("seed BuildNativeSystemDelta: %v", err)
+	}
+	_ = sysDelta.Close()
+	finalBatch := database.NewPhysicalBatch().(*Batch)
+	if err := finalBatch.SetRootPublicationBuildGroup(group, true); err != nil {
+		_ = finalBatch.Close()
+		_ = group.Close()
+		tb.Fatalf("seed SetRootPublicationBuildGroup: %v", err)
+	}
+	if err := finalBatch.WriteSync(); err != nil {
+		_ = finalBatch.Close()
+		_ = group.Close()
+		tb.Fatalf("seed WriteSync: %v", err)
+	}
+	_ = finalBatch.Close()
+	if err := group.Close(); err != nil {
+		tb.Fatalf("seed group.Close: %v", err)
+	}
+	return roots
+}
+
+func parallel7201SeedPublishedDomains(tb testing.TB, database *DB, numDomains, rowsPerDomain int) []uint64 {
+	tb.Helper()
+	counts := make([]int, numDomains)
+	for i := range counts {
+		counts[i] = rowsPerDomain
+	}
+	return parallel7201SeedPublishedDomainsWithCounts(tb, database, counts)
+}
+
+func TestBuildNativeOrderedRootSerialApplyAndConcurrentOverlap7201(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	for _, spanNative := range []bool{false, true} {
+		mode := "parallel_zipper"
+		if spanNative {
+			mode = "span_native"
+		}
+		t.Run(mode, func(t *testing.T) {
+			database, err := Open(Options{
+				Dir:                    t.TempDir(),
+				Durability:             DurabilityWALOffRelaxed,
+				DisableBackgroundPrune: true,
+				FlushAdmissionPolicy:   FlushAdmissionPolicyExplicit,
+				FlushApplyConcurrency:  4,
+				FlushApplyMinEntries:   1,
+				FlushApplyMinSpans:     1,
+				FlushApplyMinBytes:     1,
+				FlushApplySpanNative:   spanNative,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer database.Close()
+
+			const (
+				numDomains   = 8
+				rowsDomain0  = 2400
+				rowsOtherDom = 1200
+			)
+			rowCounts := make([]int, numDomains)
+			rowCounts[0] = rowsDomain0
+			for d := 1; d < numDomains; d++ {
+				rowCounts[d] = rowsOtherDom
+			}
+			baseRoots := parallel7201SeedPublishedDomainsWithCounts(t, database, rowCounts)
+
+			// 1. Single-domain SerialApply:false with active==1 must keep full
+			// intra-tree parallel ApplyWorkerPool execution.
+			// delta1 is put/update-only (no maintenance barrier, exercises M2
+			// parallel internal merge & span-native); delta2 adds deletes to
+			// cover mixed overwrites + deletes + inserts parity across batches.
+			delta1 := parallel7201MakeWarmDelta(t, 0, rowsDomain0, 0, "w1", false)
+			delta2 := parallel7201MakeWarmDelta(t, 0, rowsDomain0, 1, "w2", true)
+			defer delta1.Close()
+			defer delta2.Close()
+
+			var wantEntries []parallel7201Entry
+			func() {
+				groupParallel, err := database.BeginRootPublicationBuildGroup()
+				if err != nil {
+					t.Fatalf("BeginRootPublicationBuildGroup parallel: %v", err)
+				}
+				defer func() {
+					if closeErr := groupParallel.Close(); closeErr != nil {
+						t.Errorf("close groupParallel: %v", closeErr)
+					}
+				}()
+
+				beforePrepare := database.flushApplyReadOnlyPrepareCalls.Load()
+				beforeSpanUsed := database.flushApplySpanNativeUsedOps.Load()
+				rootPar1, err := groupParallel.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    baseRoots[0],
+					Delta:       delta1,
+					SerialApply: false,
+				})
+				if err != nil {
+					t.Fatalf("single-domain parallel batch1: %v", err)
+				}
+				rootPar2, err := groupParallel.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    rootPar1,
+					Delta:       delta2,
+					SerialApply: false,
+				})
+				if err != nil {
+					t.Fatalf("single-domain parallel batch2: %v", err)
+				}
+				if got := database.flushApplyReadOnlyPrepareCalls.Load() - beforePrepare; got == 0 {
+					t.Fatalf("single-domain SerialApply=false did not activate ReadOnlyPrepare/parallel apply (calls delta=0)")
+				}
+				if spanNative {
+					if got := database.flushApplySpanNativeUsedOps.Load() - beforeSpanUsed; got == 0 {
+						t.Fatalf("single-domain SerialApply=false with SpanNative=true did not activate span-native apply")
+					}
+				}
+				if active := groupParallel.activeConcurrentNativeBuilds.Load(); active != 0 {
+					t.Fatalf("activeConcurrentNativeBuilds=%d after single-domain build, want 0", active)
+				}
+				wantEntries = parallel7201ReadRootEntries(t, database, rootPar2)
+			}()
+
+			// Prepare a closed worker pool so any ApplyWorkerPool dispatch fails
+			// immediately with "apply worker pool closed".
+			closedPool := zipper.NewApplyWorkerPool(4)
+			closedPool.Close()
+			origPool := database.flushApplyWorkerPool
+			withClosedPool := func(fn func()) {
+				database.flushApplyWorkerPool = closedPool
+				defer func() { database.flushApplyWorkerPool = origPool }()
+				fn()
+			}
+
+			// 1b. Positive control: single-domain SerialApply=false with active==1
+			// actually dispatches to ApplyWorkerPool (fails when pool is closed)
+			// and still unwinds activeConcurrentNativeBuilds to 0 on error.
+			withClosedPool(func() {
+				groupControl, err := database.BeginRootPublicationBuildGroup()
+				if err != nil {
+					t.Fatalf("BeginRootPublicationBuildGroup control: %v", err)
+				}
+				defer groupControl.Close()
+				if _, err := groupControl.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    baseRoots[0],
+					Delta:       delta1,
+					SerialApply: false,
+				}); err == nil {
+					t.Fatalf("expected single-domain SerialApply=false with closed ApplyWorkerPool to fail, proving pool dispatch")
+				}
+				if active := groupControl.activeConcurrentNativeBuilds.Load(); active != 0 {
+					t.Fatalf("activeConcurrentNativeBuilds=%d after error unwinding, want 0", active)
+				}
+			})
+
+			// 2. Explicit SerialApply:true must produce key/value/revision-identical
+			// roots across multi-batch warm applies while dispatching ZERO work to
+			// ApplyWorkerPool.
+			withClosedPool(func() {
+				groupSerial, err := database.BeginRootPublicationBuildGroup()
+				if err != nil {
+					t.Fatalf("BeginRootPublicationBuildGroup serial: %v", err)
+				}
+				defer groupSerial.Close()
+
+				beforePrep := database.flushApplyReadOnlyPrepareCalls.Load()
+				beforeSpan := database.flushApplySpanNativeUsedOps.Load()
+				rootSer1, err := groupSerial.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    baseRoots[0],
+					Delta:       delta1,
+					SerialApply: true,
+				})
+				if err != nil {
+					t.Fatalf("SerialApply=true batch1 failed (unexpected ApplyWorkerPool use?): %v", err)
+				}
+				rootSer2, err := groupSerial.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    rootSer1,
+					Delta:       delta2,
+					SerialApply: true,
+				})
+				if err != nil {
+					t.Fatalf("SerialApply=true batch2 failed (unexpected ApplyWorkerPool use?): %v", err)
+				}
+				if got := database.flushApplyReadOnlyPrepareCalls.Load() - beforePrep; got != 0 {
+					t.Fatalf("SerialApply=true triggered ReadOnlyPrepare calls=%d, want 0", got)
+				}
+				if got := database.flushApplySpanNativeUsedOps.Load() - beforeSpan; got != 0 {
+					t.Fatalf("SerialApply=true triggered SpanNativeUsed=%d, want 0", got)
+				}
+				if groupSerial.metrics.ZipperInternalParallelMerges != 0 {
+					t.Fatalf("SerialApply=true triggered ZipperInternalParallelMerges=%d, want 0", groupSerial.metrics.ZipperInternalParallelMerges)
+				}
+				if active := groupSerial.activeConcurrentNativeBuilds.Load(); active != 0 {
+					t.Fatalf("activeConcurrentNativeBuilds=%d after SerialApply=true, want 0", active)
+				}
+				gotEntries := parallel7201ReadRootEntries(t, database, rootSer2)
+				parallel7201AssertEntriesEqual(t, "SerialApply=true vs SerialApply=false", gotEntries, wantEntries)
+			})
+
+			// 3. Concurrent overlap (active > 1) must disable ApplyWorkerPool fan-out
+			// even when SerialApply is left false.
+			withClosedPool(func() {
+				groupOverlap, err := database.BeginRootPublicationBuildGroup()
+				if err != nil {
+					t.Fatalf("BeginRootPublicationBuildGroup overlap: %v", err)
+				}
+				defer groupOverlap.Close()
+
+				// Simulate a sibling concurrent BuildNativeOrderedRoot already in flight.
+				groupOverlap.activeConcurrentNativeBuilds.Add(1)
+				beforePrep := database.flushApplyReadOnlyPrepareCalls.Load()
+				beforeSpan := database.flushApplySpanNativeUsedOps.Load()
+				rootOv1, err := groupOverlap.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    baseRoots[0],
+					Delta:       delta1,
+					SerialApply: false,
+				})
+				if err == nil {
+					rootOv1, err = groupOverlap.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+						BaseRoot:    rootOv1,
+						Delta:       delta2,
+						SerialApply: false,
+					})
+				}
+				groupOverlap.activeConcurrentNativeBuilds.Add(-1)
+				if err != nil {
+					t.Fatalf("active>1 BuildNativeOrderedRoot failed (unexpected ApplyWorkerPool use?): %v", err)
+				}
+				if got := database.flushApplyReadOnlyPrepareCalls.Load() - beforePrep; got != 0 {
+					t.Fatalf("active>1 triggered ReadOnlyPrepare calls=%d, want 0", got)
+				}
+				if got := database.flushApplySpanNativeUsedOps.Load() - beforeSpan; got != 0 {
+					t.Fatalf("active>1 triggered SpanNativeUsed=%d, want 0", got)
+				}
+				if groupOverlap.metrics.ZipperInternalParallelMerges != 0 {
+					t.Fatalf("active>1 triggered ZipperInternalParallelMerges=%d, want 0", groupOverlap.metrics.ZipperInternalParallelMerges)
+				}
+				if active := groupOverlap.activeConcurrentNativeBuilds.Load(); active != 0 {
+					t.Fatalf("activeConcurrentNativeBuilds=%d after overlap test, want 0", active)
+				}
+				gotEntries := parallel7201ReadRootEntries(t, database, rootOv1)
+				parallel7201AssertEntriesEqual(t, "active>1 vs single-domain parallel", gotEntries, wantEntries)
+			})
+
+			// 4. Locked fallback path (buildNativeOrderedRootLocked) must also honor
+			// SerialApply:true with zero ApplyWorkerPool dispatch.
+			withClosedPool(func() {
+				restore := durabilitycut.Install(func(durabilitycut.Event) error { return nil })
+				defer restore()
+
+				groupLocked, err := database.BeginRootPublicationBuildGroup()
+				if err != nil {
+					t.Fatalf("BeginRootPublicationBuildGroup locked: %v", err)
+				}
+				defer groupLocked.Close()
+				if groupLocked.SupportsConcurrentNativeOrderedRootBuilds() {
+					t.Fatalf("expected durabilitycut.Install to force buildNativeOrderedRootLocked")
+				}
+
+				beforePrep := database.flushApplyReadOnlyPrepareCalls.Load()
+				beforeSpan := database.flushApplySpanNativeUsedOps.Load()
+				rootLocked1, err := groupLocked.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    baseRoots[0],
+					Delta:       delta1,
+					SerialApply: true,
+				})
+				if err != nil {
+					t.Fatalf("locked SerialApply=true batch1 failed: %v", err)
+				}
+				rootLocked2, err := groupLocked.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+					BaseRoot:    rootLocked1,
+					Delta:       delta2,
+					SerialApply: true,
+				})
+				if err != nil {
+					t.Fatalf("locked SerialApply=true batch2 failed: %v", err)
+				}
+				if got := database.flushApplyReadOnlyPrepareCalls.Load() - beforePrep; got != 0 {
+					t.Fatalf("locked SerialApply=true triggered ReadOnlyPrepare calls=%d, want 0", got)
+				}
+				if got := database.flushApplySpanNativeUsedOps.Load() - beforeSpan; got != 0 {
+					t.Fatalf("locked SerialApply=true triggered SpanNativeUsed=%d, want 0", got)
+				}
+				if groupLocked.metrics.ZipperInternalParallelMerges != 0 {
+					t.Fatalf("locked SerialApply=true triggered ZipperInternalParallelMerges=%d, want 0", groupLocked.metrics.ZipperInternalParallelMerges)
+				}
+				gotEntries := parallel7201ReadRootEntries(t, database, rootLocked2)
+				parallel7201AssertEntriesEqual(t, "locked SerialApply=true vs parallel", gotEntries, wantEntries)
+			})
+
+			// 5. Real multi-goroutine concurrent BuildNativeOrderedRoot across 8
+			// domains with SerialApply:true must complete cleanly with zero
+			// ApplyWorkerPool dispatches and restore activeConcurrentNativeBuilds to 0.
+			withClosedPool(func() {
+				groupConc, err := database.BeginRootPublicationBuildGroup()
+				if err != nil {
+					t.Fatalf("BeginRootPublicationBuildGroup concurrent: %v", err)
+				}
+				defer groupConc.Close()
+
+				deltas := make([]*batch.Batch, numDomains)
+				for d := 0; d < numDomains; d++ {
+					deltas[d] = parallel7201MakeWarmDelta(t, d, rowCounts[d], 0, "conc", false)
+					defer deltas[d].Close()
+				}
+
+				beforePrep := database.flushApplyReadOnlyPrepareCalls.Load()
+				beforeSpan := database.flushApplySpanNativeUsedOps.Load()
+				start := make(chan struct{})
+				errs := make([]error, numDomains)
+				var wg sync.WaitGroup
+				for d := 0; d < numDomains; d++ {
+					wg.Add(1)
+					go func(domainIdx int) {
+						defer wg.Done()
+						<-start
+						_, errs[domainIdx] = groupConc.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+							BaseRoot:    baseRoots[domainIdx],
+							Delta:       deltas[domainIdx],
+							SerialApply: true,
+						})
+					}(d)
+				}
+				close(start)
+				wg.Wait()
+				for d, buildErr := range errs {
+					if buildErr != nil {
+						t.Fatalf("concurrent domain %d SerialApply=true failed: %v", d, buildErr)
+					}
+				}
+				if got := database.flushApplyReadOnlyPrepareCalls.Load() - beforePrep; got != 0 {
+					t.Fatalf("concurrent SerialApply=true triggered ReadOnlyPrepare calls=%d, want 0", got)
+				}
+				if got := database.flushApplySpanNativeUsedOps.Load() - beforeSpan; got != 0 {
+					t.Fatalf("concurrent SerialApply=true triggered SpanNativeUsed=%d, want 0", got)
+				}
+				if groupConc.metrics.ZipperInternalParallelMerges != 0 {
+					t.Fatalf("concurrent SerialApply=true triggered ZipperInternalParallelMerges=%d, want 0", groupConc.metrics.ZipperInternalParallelMerges)
+				}
+				if active := groupConc.activeConcurrentNativeBuilds.Load(); active != 0 {
+					t.Fatalf("activeConcurrentNativeBuilds=%d after concurrent fan-out, want 0", active)
+				}
+			})
+		})
+	}
+}
+
+func benchmarkBuildNativeOrderedRootDomains7201(b *testing.B, numDomains int, outerLeaves bool, serialApply bool) {
+	dir := b.TempDir()
+	database, err := Open(Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: outerLeaves,
+		FlushAdmissionPolicy:       FlushAdmissionPolicyExplicit,
+		FlushApplyConcurrency:      8,
+		FlushApplyMinEntries:       1,
+		FlushApplyMinSpans:         1,
+		FlushApplyMinBytes:         1,
+		FlushApplySpanNative:       true,
+	})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	var leafLog LeafPageLogCloser
+	if outerLeaves {
+		leafLog, err = NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{Compression: ValueLogCompressionOff})
+		if err != nil {
+			_ = database.Close()
+			b.Fatalf("NewStandaloneLeafPageLog: %v", err)
+		}
+		database.SetLeafPageLog(leafLog)
+	}
+	defer func() {
+		if leafLog != nil {
+			_ = leafLog.Close()
+		}
+		_ = database.Close()
+	}()
+
+	const rowsPerDomain = 3000
+	baseRoots := parallel7201SeedPublishedDomains(b, database, numDomains, rowsPerDomain)
+	deltas := make([]*batch.Batch, numDomains)
+	for d := 0; d < numDomains; d++ {
+		deltas[d] = parallel7201MakeWarmDelta(b, d, rowsPerDomain, 0, "bench", false)
+		defer deltas[d].Close()
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		group, err := database.BeginRootPublicationBuildGroup()
+		if err != nil {
+			b.Fatalf("BeginRootPublicationBuildGroup: %v", err)
+		}
+		if numDomains == 1 {
+			if _, err := group.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+				BaseRoot:    baseRoots[0],
+				Delta:       deltas[0],
+				SerialApply: serialApply,
+			}); err != nil {
+				_ = group.Close()
+				b.Fatalf("BuildNativeOrderedRoot: %v", err)
+			}
+		} else {
+			start := make(chan struct{})
+			errs := make([]error, numDomains)
+			var wg sync.WaitGroup
+			for d := 0; d < numDomains; d++ {
+				wg.Add(1)
+				go func(domainIdx int) {
+					defer wg.Done()
+					<-start
+					_, errs[domainIdx] = group.BuildNativeOrderedRoot(OrderedRootDeltaBatchPublishInput{
+						BaseRoot:    baseRoots[domainIdx],
+						Delta:       deltas[domainIdx],
+						SerialApply: serialApply,
+					})
+				}(d)
+			}
+			close(start)
+			wg.Wait()
+			for d, buildErr := range errs {
+				if buildErr != nil {
+					_ = group.Close()
+					b.Fatalf("BuildNativeOrderedRoot domain %d: %v", d, buildErr)
+				}
+			}
+		}
+		if err := group.Close(); err != nil {
+			b.Fatalf("group.Close: %v", err)
+		}
+	}
+}
+
+func BenchmarkBuildNativeOrderedRootConcurrent16Domains7201(b *testing.B) {
+	for _, outerLeaves := range []bool{false, true} {
+		leafMode := "pager_leaves"
+		if outerLeaves {
+			leafMode = "outer_leaves"
+		}
+		b.Run(leafMode+"/active_overlap", func(b *testing.B) {
+			benchmarkBuildNativeOrderedRootDomains7201(b, 16, outerLeaves, false)
+		})
+		b.Run(leafMode+"/serial_apply", func(b *testing.B) {
+			benchmarkBuildNativeOrderedRootDomains7201(b, 16, outerLeaves, true)
+		})
+	}
+}
+
+func BenchmarkBuildNativeOrderedRootSingleDomain7201(b *testing.B) {
+	for _, outerLeaves := range []bool{false, true} {
+		leafMode := "pager_leaves"
+		if outerLeaves {
+			leafMode = "outer_leaves"
+		}
+		b.Run(leafMode, func(b *testing.B) {
+			benchmarkBuildNativeOrderedRootDomains7201(b, 1, outerLeaves, false)
+		})
 	}
 }

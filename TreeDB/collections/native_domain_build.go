@@ -102,24 +102,24 @@ func nativeDomainBuildCharge(maxSources int) (uint64, error) {
 // unless the caller supplies a larger preadmitted shared delta batch.
 // The descriptor edge covers every borrowed byte until Reset/Close scrubs it.
 func (b *nativeDomainBuild) materialize(group nativeOrderedRootBuilder) (uint64, error) {
-	return b.materializeWithCatalogAndDelta(group, nil, b.delta, nativeBuildBatchEntries)
+	return b.materializeWithCatalogAndDelta(group, nil, b.delta, nativeBuildBatchEntries, false)
 }
 
-func (b *nativeDomainBuild) materializeWithDelta(group nativeOrderedRootBuilder, delta *batch.Batch, batchEntries int) (uint64, error) {
+func (b *nativeDomainBuild) materializeWithDelta(group nativeOrderedRootBuilder, delta *batch.Batch, batchEntries int, serialApply bool) (uint64, error) {
 	if delta == nil || batchEntries <= 0 {
 		delta = b.delta
 		batchEntries = nativeBuildBatchEntries
 	}
-	return b.materializeWithCatalogAndDelta(group, nil, delta, batchEntries)
+	return b.materializeWithCatalogAndDelta(group, nil, delta, batchEntries, serialApply)
 }
 
 // names is borrowed synchronously from the same captured engine that owns this
 // build. It is never stored on the ledger or used for ordinary row domains.
 func (b *nativeDomainBuild) materializeWithCatalog(group nativeOrderedRootBuilder, names *cowbtree.OwnedMap[string, *nativeCollectionState]) (uint64, error) {
-	return b.materializeWithCatalogAndDelta(group, names, b.delta, nativeBuildBatchEntries)
+	return b.materializeWithCatalogAndDelta(group, names, b.delta, nativeBuildBatchEntries, false)
 }
 
-func (b *nativeDomainBuild) materializeWithCatalogAndDelta(group nativeOrderedRootBuilder, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int) (uint64, error) {
+func (b *nativeDomainBuild) materializeWithCatalogAndDelta(group nativeOrderedRootBuilder, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int, serialApply bool) (uint64, error) {
 	if b.failure != nil {
 		return 0, b.failure
 	}
@@ -167,14 +167,14 @@ func (b *nativeDomainBuild) materializeWithCatalogAndDelta(group nativeOrderedRo
 			if !b.catalog && b.root == 0 && hasColdScanner {
 				b.buildColdScan(coldScanner, b.roots[i])
 			} else {
-				b.buildSource(group, b.roots[i], names, delta, batchEntries)
+				b.buildSource(group, b.roots[i], names, delta, batchEntries, serialApply)
 			}
 		}
 		if b.failure == nil && b.source.pending != nil {
 			if !b.catalog && b.root == 0 && hasColdScanner {
 				b.buildColdScan(coldScanner, b.source.pending)
 			} else {
-				b.buildSource(group, b.source.pending, names, delta, batchEntries)
+				b.buildSource(group, b.source.pending, names, delta, batchEntries, serialApply)
 			}
 		}
 	}
@@ -324,7 +324,7 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 	return true
 }
 
-func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *memtable.COWRoot, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int) {
+func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *memtable.COWRoot, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int, serialApply bool) {
 	root.ScanOwned(func(row memtable.COWRecord) bool {
 		key := nativeBorrowedStringBytes(row.Key)
 		switch {
@@ -349,16 +349,16 @@ func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *me
 			b.failure = delta.AppendViewTrustedSortedUniqueWithRevision(key, value, row.Revision)
 		}
 		if b.failure == nil && delta.Len() == batchEntries {
-			b.flushDelta(group, delta)
+			b.flushDelta(group, delta, serialApply)
 		}
 		return b.failure == nil
 	})
 	if b.failure == nil {
-		b.flushDelta(group, delta)
+		b.flushDelta(group, delta, serialApply)
 	}
 }
 
-func (b *nativeDomainBuild) flushDelta(group nativeOrderedRootBuilder, delta *batch.Batch) {
+func (b *nativeDomainBuild) flushDelta(group nativeOrderedRootBuilder, delta *batch.Batch, serialApply bool) {
 	if delta.IsEmpty() {
 		return
 	}
@@ -372,6 +372,7 @@ func (b *nativeDomainBuild) flushDelta(group nativeOrderedRootBuilder, delta *ba
 			Delta:                delta,
 			StoragePolicy:        b.source.storagePolicy,
 			CheckInlineThreshold: b.source.name == "primary" || b.source.name == "templates",
+			SerialApply:          serialApply,
 		})
 		if err == nil {
 			b.root = next
