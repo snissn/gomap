@@ -204,6 +204,7 @@ const (
 	ColumnStoreTypedColumnCompressionSnappy  ColumnStoreTypedColumnCompression = "snappy"
 	ColumnStoreTypedColumnCompressionLZ4     ColumnStoreTypedColumnCompression = "lz4"
 	ColumnStoreTypedColumnCompressionZSTD    ColumnStoreTypedColumnCompression = "zstd"
+	ColumnStoreTypedColumnCompressionAuto    ColumnStoreTypedColumnCompression = "auto"
 )
 
 // TypedColumnCompressionMinLZ selects opt-in MinLZ SIMD block compression
@@ -213,6 +214,10 @@ const TypedColumnCompressionMinLZ = "minlz"
 // TypedColumnCompressionZSTD selects ZSTD typed-column compression used on
 // compacted L1+ parts under tiered compression.
 const TypedColumnCompressionZSTD = "zstd"
+
+// TypedColumnCompressionAuto selects deterministic per-column AutoCodec
+// compression ("auto"), choosing among Raw, MinLZ, and ZSTD.
+const TypedColumnCompressionAuto = ColumnStoreTypedColumnCompressionAuto
 
 // TypedColumnCompressionPolicy selects a tiered hot/cold compression strategy
 // for typed-column L0 ingest vs L0->L1 compaction.
@@ -227,6 +232,11 @@ const (
 	// (smallest on-disk footprint and fastest cold reads).
 	TypedColumnTieredCompression TypedColumnCompressionPolicy = "tiered_minlz_to_zstd"
 	TieredMinLZToZSTD            TypedColumnCompressionPolicy = TypedColumnTieredCompression
+	// TypedColumnTieredAutoCodec / TieredAutoCodec seals hot L0 parts with
+	// AutoCodecSpeed (MinLZ-first) and recompresses compacted L1+ parts with
+	// per-column AutoCodecBalanced (or configured AutoCodecProfile).
+	TypedColumnTieredAutoCodec TypedColumnCompressionPolicy = "tiered_auto_codec"
+	TieredAutoCodec            TypedColumnCompressionPolicy = TypedColumnTieredAutoCodec
 )
 
 const (
@@ -293,6 +303,7 @@ type ColumnStoreConfig struct {
 	TypedColumnCompression                 ColumnStoreTypedColumnCompression `json:"typed_column_compression,omitempty"`
 	TypedColumnSectionCompression          ColumnStoreTypedColumnCompression `json:"typed_column_section_compression,omitempty"`
 	CompressionPolicy                      TypedColumnCompressionPolicy      `json:"compression_policy,omitempty"`
+	AutoCodecProfile                       string                            `json:"auto_codec_profile,omitempty"`
 	L0Buffer                               *TypedColumnL0BufferConfig        `json:"l0_buffer,omitempty"`
 	AutoAggregateMetadata                  bool                              `json:"auto_aggregate_metadata,omitempty"`
 	Locator                                *ColumnLocatorConfig              `json:"locator,omitempty"`
@@ -577,10 +588,15 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		out.ProfileSupport = ColumnStoreProfileDurableOnly
 	}
 	switch out.CompressionPolicy {
-	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression:
+	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression, TypedColumnTieredAutoCodec:
 	default:
 		return nil, fmt.Errorf("collections: unsupported typed-column compression policy %q", out.CompressionPolicy)
 	}
+	profile, err := canonicalColumnStoreAutoCodecProfile(out.AutoCodecProfile)
+	if err != nil {
+		return nil, err
+	}
+	out.AutoCodecProfile = profile
 	if out.L0Buffer != nil {
 		if out.L0Buffer.WriteBufferRows < 0 {
 			return nil, fmt.Errorf("collections: typed-column l0_buffer write_buffer_rows=%d must be non-negative", out.L0Buffer.WriteBufferRows)
@@ -599,6 +615,8 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
 	if out.CompressionPolicy == TypedColumnTieredCompression && typedColumnCompressionDefault {
 		out.TypedColumnCompression = TypedColumnCompressionMinLZ
+	} else if out.CompressionPolicy == TypedColumnTieredAutoCodec && typedColumnCompressionDefault {
+		out.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
 	}
 	typedColumnCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
 	if err != nil {
@@ -607,7 +625,11 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	out.TypedColumnCompression = typedColumnCompression
 	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) {
 		if typedColumnCompressionDefault {
-			out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionZSTD
+			if out.CompressionPolicy == TypedColumnTieredAutoCodec {
+				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionAuto
+			} else {
+				out.TypedColumnSectionCompression = ColumnStoreTypedColumnCompressionZSTD
+			}
 		} else {
 			out.TypedColumnSectionCompression = out.TypedColumnCompression
 		}
@@ -1039,10 +1061,20 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	default:
 		return fmt.Errorf("collections: unsupported column profile support %q", cfg.ProfileSupport)
 	}
-	if _, err := parseColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression); err != nil {
+	switch cfg.CompressionPolicy {
+	case TypedColumnCompressionPolicyDefault, TypedColumnTieredCompression, TypedColumnTieredAutoCodec:
+	default:
+		return fmt.Errorf("collections: unsupported typed-column compression policy %q", cfg.CompressionPolicy)
+	}
+	if cfg.AutoCodecProfile != "" {
+		if _, err := canonicalColumnStoreAutoCodecProfile(cfg.AutoCodecProfile); err != nil {
+			return err
+		}
+	}
+	if _, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression); err != nil {
 		return err
 	}
-	if _, err := parseColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression); err != nil {
+	if _, err := canonicalColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression); err != nil {
 		return err
 	}
 	if cfg.Locator == nil {
@@ -1420,6 +1452,7 @@ func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
 		cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionDefault &&
 		cfg.TypedColumnSectionCompression == ColumnStoreTypedColumnCompressionDefault &&
 		cfg.CompressionPolicy == TypedColumnCompressionPolicyDefault &&
+		cfg.AutoCodecProfile == "" &&
 		cfg.L0Buffer == nil &&
 		!cfg.AutoAggregateMetadata &&
 		cfg.Locator == nil &&
@@ -1551,6 +1584,7 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		a.TypedColumnCompression != b.TypedColumnCompression ||
 		a.TypedColumnSectionCompression != b.TypedColumnSectionCompression ||
 		a.CompressionPolicy != b.CompressionPolicy ||
+		a.AutoCodecProfile != b.AutoCodecProfile ||
 		a.AutoAggregateMetadata != b.AutoAggregateMetadata ||
 		!typedColumnL0BufferConfigEqual(a.L0Buffer, b.L0Buffer) ||
 		a.SchemaHash != b.SchemaHash ||
@@ -1630,6 +1664,9 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 	writeHashString(&d, string(cfg.TypedColumnSectionCompression))
 	if cfg.CompressionPolicy != TypedColumnCompressionPolicyDefault {
 		writeHashString(&d, string(cfg.CompressionPolicy))
+	}
+	if cfg.AutoCodecProfile != "" {
+		writeHashString(&d, cfg.AutoCodecProfile)
 	}
 	if cfg.AutoAggregateMetadata {
 		writeHashBool(&d, true)

@@ -2025,7 +2025,21 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if len(gens) == 0 || totalRows == 0 {
 		return stats, true, nil
 	}
-	forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
+	if len(gens) == 1 && forceRecompress && isAutoTarget {
+		prepCfg := state.cfg.copy()
+		applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+		wantAutoProfile, err := resolveCompactionAutoCodecProfile(prepCfg)
+		if err != nil {
+			return stats, true, err
+		}
+		need, err := c.typedColumnPartNeedsAutoRecompress(state, opts.ReadIntegrity, gens[0], wantAutoProfile)
+		if err != nil {
+			return stats, true, err
+		}
+		forceRecompress = need
+	}
 	if len(gens) == 1 && !forceRecompress {
 		return stats, true, nil
 	}
@@ -2256,14 +2270,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		prepCfg := state.cfg.copy()
 		prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 		prepCfg.ActiveManifest = &prevIdentity
-		allowCompactionZSTD := false
-		if opts.TypedColumnCompression != "" {
-			if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-				allowCompactionZSTD = true
-			} else {
-				prepCfg.TypedColumnCompression = opts.TypedColumnCompression
-			}
-		}
+		allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
 		prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, rowView)
 		if err != nil {
 			return err

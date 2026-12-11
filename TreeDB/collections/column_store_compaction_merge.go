@@ -178,16 +178,20 @@ func planInsertOnlyCompactionMergeWindowsWithRecompress(
 }
 
 func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
-	forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+	isAutoTarget := opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionAuto
+	forceRecompress := (opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression) || isAutoTarget
 	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
 		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
 	}
 	prepCfg := state.cfg.copy()
-	allowCompactionZSTD := false
-	if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-		allowCompactionZSTD = true
-	} else {
-		prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+	allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+	var wantAutoProfile string
+	if isAutoTarget {
+		profile, err := resolveCompactionAutoCodecProfile(prepCfg)
+		if err != nil {
+			return nil, false, err
+		}
+		wantAutoProfile = profile
 	}
 	fields := columnStoreTypedColumnPartFields(prepCfg)
 	if len(fields) == 0 {
@@ -206,9 +210,12 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 	if err != nil {
 		return nil, false, err
 	}
-	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols))
+	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols)+1)
 	for _, col := range targetCols {
 		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
+	}
+	if isAutoTarget {
+		wantCompressionByCol[typedColumnAdapterPrimaryIDColumn] = typedcolumn.CompressionNone
 	}
 	typedPartRefByGen := make(map[uint64]ColumnAssetRef)
 	for _, rec := range state.records {
@@ -235,34 +242,15 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		if !ok {
 			return false, nil
 		}
-		if ref.Length > int64(maxCollectionInt) {
-			return false, fmt.Errorf("collections: typed-column part length=%d overflows int", ref.Length)
-		}
-		header, err := readCache.readRange(ref, 0, typedcolumn.ColumnPartImageManifestHeaderBytes)
+		image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
 		if err != nil {
 			return false, err
 		}
-		manifestBytes, err := typedcolumn.ColumnPartImageManifestLength(header)
-		if err != nil {
-			return false, err
-		}
-		logicalLen := int(ref.Length)
-		if columnAssetIsEncryptedOnDisk(readCache.rootDir, ref) {
-			logicalLen = int(ref.Length - columnAssetEncryptedOverhead)
-		}
-		if manifestBytes > logicalLen {
-			return false, fmt.Errorf("collections: typed-column part manifest bytes=%d exceed ref length=%d", manifestBytes, logicalLen)
-		}
-		manifest := header
-		if manifestBytes > len(header) {
-			manifest, err = readCache.readRange(ref, 0, int64(manifestBytes))
-			if err != nil {
-				return false, err
-			}
-		}
-		image, err := typedcolumn.ParseColumnPartImageManifest(manifest, logicalLen)
-		if err != nil {
-			return false, err
+		if isAutoTarget && image.AutoCodecProfile != wantAutoProfile {
+			// Upgrade L0 AutoCodecSpeed parts (and untagged legacy parts) to the
+			// target L1 AutoCodec profile once; converged parts share wantAutoProfile
+			// and skip recompaction cleanly.
+			return true, nil
 		}
 		for _, section := range image.Sections {
 			if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
@@ -272,6 +260,17 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 			if !ok {
 				continue
 			}
+			if isAutoTarget {
+				// AutoCodec parts legitimately mix CompressionNone, CompressionMinLZ,
+				// and CompressionZSTD across columns. Only recompress legacy codecs
+				// outside that set so converged parts never re-trigger compaction.
+				switch section.Compression {
+				case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD:
+					continue
+				default:
+					return true, nil
+				}
+			}
 			if section.Compression != wantComp {
 				return true, nil
 			}
@@ -279,6 +278,92 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		return false, nil
 	}
 	return planInsertOnlyCompactionMergeWindowsWithRecompress(state.records, opts.TargetMergedPartRows, true, needsRecompress)
+}
+
+func readTypedColumnPartImageManifestForCompaction(readCache *columnPhysicalAssetReadCache, ref ColumnAssetRef) (typedcolumn.ColumnPartImage, error) {
+	if ref.Length > int64(maxCollectionInt) {
+		return typedcolumn.ColumnPartImage{}, fmt.Errorf("collections: typed-column part length=%d overflows int", ref.Length)
+	}
+	header, err := readCache.readRange(ref, 0, typedcolumn.ColumnPartImageManifestHeaderBytes)
+	if err != nil {
+		return typedcolumn.ColumnPartImage{}, err
+	}
+	manifestBytes, err := typedcolumn.ColumnPartImageManifestLength(header)
+	if err != nil {
+		return typedcolumn.ColumnPartImage{}, err
+	}
+	logicalLen := int(ref.Length)
+	if columnAssetIsEncryptedOnDisk(readCache.rootDir, ref) {
+		logicalLen = int(ref.Length - columnAssetEncryptedOverhead)
+	}
+	if manifestBytes > logicalLen {
+		return typedcolumn.ColumnPartImage{}, fmt.Errorf("collections: typed-column part manifest bytes=%d exceed ref length=%d", manifestBytes, logicalLen)
+	}
+	manifest := header
+	if manifestBytes > len(header) {
+		manifest, err = readCache.readRange(ref, 0, int64(manifestBytes))
+		if err != nil {
+			return typedcolumn.ColumnPartImage{}, err
+		}
+	}
+	return typedcolumn.ParseColumnPartImageManifest(manifest, logicalLen)
+}
+
+func resolveCompactionAutoCodecProfile(cfg ColumnStoreConfig) (string, error) {
+	profile, err := typedcolumn.ParseAutoCodecProfile(cfg.AutoCodecProfile)
+	if err != nil {
+		return "", fmt.Errorf("collections: invalid auto_codec_profile %q: %w", cfg.AutoCodecProfile, err)
+	}
+	return profile.String(), nil
+}
+
+func (c *Collection) typedColumnPartNeedsAutoRecompress(state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity, gen uint64, wantAutoProfile string) (bool, error) {
+	var ref ColumnAssetRef
+	found := false
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return false, err
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart &&
+			part.AssetRef.PartID == typedColumnPartAssetPartID &&
+			part.AssetRef.Generation == gen {
+			ref = part.AssetRef
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
+	if err != nil {
+		return false, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = readCache.close() }()
+	image, err := readTypedColumnPartImageManifestForCompaction(&readCache, ref)
+	if err != nil {
+		return false, err
+	}
+	if wantAutoProfile != "" && image.AutoCodecProfile != wantAutoProfile {
+		return true, nil
+	}
+	for _, section := range image.Sections {
+		if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
+			continue
+		}
+		switch section.Compression {
+		case typedcolumn.CompressionNone, typedcolumn.CompressionMinLZ, typedcolumn.CompressionZSTD:
+			continue
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, exclude map[uint64]struct{}, activeGeneration uint64, expectedNamespace string) ([]columnManifestRecord, []ColumnAssetRef, error) {
@@ -1623,14 +1708,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 				prepCfg := state.cfg.copy()
 				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
 				prepCfg.ActiveManifest = &prevIdentity
-				allowCompactionZSTD := false
-				if opts.TypedColumnCompression != "" {
-					if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-						allowCompactionZSTD = true
-					} else {
-						prepCfg.TypedColumnCompression = opts.TypedColumnCompression
-					}
-				}
+				allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
 				prepared, err := c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, windowRows)
 				releaseColumnDeclaredValueSlabs(windowSlabs)
 				if err != nil {

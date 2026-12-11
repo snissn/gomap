@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"time"
 )
 
 const columnPartDescriptorVersion = 3
@@ -133,7 +134,9 @@ type ColumnPartPolicy struct {
 }
 
 type ColumnCompressionPolicy struct {
-	Default Compression
+	Default          Compression
+	AutoCodec        bool
+	AutoCodecOptions AutoCodecOptions
 }
 
 type ColumnDefinition struct {
@@ -254,33 +257,34 @@ type RowLocator struct {
 }
 
 type ColumnPartBuilder struct {
-	opts          Options
-	order         []int
-	identityOrder bool
-	rows          int
-	values64      []int64
-	codes32       []uint32
-	bools         []bool
-	nulls         []bool
-	defaults      []bool
-	float32s      []float32
-	float64s      []float64
-	int8s         []int8
-	u8s           []uint8
-	int16s        []int16
-	u16s          []uint16
-	int32s        []int32
-	u32s          []uint32
-	u64s          []uint64
-	float16s      []uint16
-	bfloat16s     []uint16
-	denseRaw      []byte
-	packedRaw     []byte
-	u32dense      []uint32
-	u32offset     []uint64
-	bytesData     []byte
-	bytesOff      []uint64
-	builder       *GranuleBuilder
+	opts             Options
+	order            []int
+	identityOrder    bool
+	rows             int
+	values64         []int64
+	codes32          []uint32
+	bools            []bool
+	nulls            []bool
+	defaults         []bool
+	float32s         []float32
+	float64s         []float64
+	int8s            []int8
+	u8s              []uint8
+	int16s           []int16
+	u16s             []uint16
+	int32s           []int32
+	u32s             []uint32
+	u64s             []uint64
+	float16s         []uint16
+	bfloat16s        []uint16
+	denseRaw         []byte
+	packedRaw        []byte
+	u32dense         []uint32
+	u32offset        []uint64
+	bytesData        []byte
+	bytesOff         []uint64
+	autoCodecScratch []byte
+	builder          *GranuleBuilder
 }
 
 func NewColumnPartBuilder(opts Options) (*ColumnPartBuilder, error) {
@@ -330,8 +334,12 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 	}
 
 	omitLocatorMap := b.opts.PartPolicy.OmitContiguousLocatorMap && identityOrder && rows > 0
+	partOpts := b.opts
+	if b.opts.Compression.AutoCodec {
+		partOpts.Columns = append([]ColumnDefinition(nil), b.opts.Columns...)
+	}
 	part := &ColumnPart{
-		Options: b.opts,
+		Options: partOpts,
 		Descriptor: ColumnPartDescriptor{
 			Version:           columnPartDescriptorVersion,
 			PartID:            partID,
@@ -390,15 +398,21 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 			}
 			part.Columns[def.Name] = builtCols[i]
 			part.Descriptor.Columns = append(part.Descriptor.Columns, builtDescs[i])
+			if b.opts.Compression.AutoCodec {
+				part.Options.Columns[i].Compression = builtCols[i].Definition.Compression
+			}
 		}
 	} else {
-		for _, def := range b.opts.Columns {
+		for i, def := range b.opts.Columns {
 			column, descriptor, err := b.buildColumn(batch, def)
 			if err != nil {
 				return nil, err
 			}
 			part.Columns[def.Name] = column
 			part.Descriptor.Columns = append(part.Descriptor.Columns, descriptor)
+			if b.opts.Compression.AutoCodec {
+				part.Options.Columns[i].Compression = column.Definition.Compression
+			}
 		}
 	}
 	if err := b.buildAggregateMetadata(part, batch); err != nil {
@@ -1015,6 +1029,11 @@ func normalizeOptions(opts Options) (Options, error) {
 	if err := validateCompression(opts.Compression.Default); err != nil {
 		return Options{}, fmt.Errorf("typedcolumn: unsupported default compression %s", opts.Compression.Default)
 	}
+	if opts.Compression.AutoCodec {
+		if _, err := normalizeAutoCodecOptions(opts.Compression.AutoCodecOptions); err != nil {
+			return Options{}, err
+		}
+	}
 	if len(opts.LogicalPrimaryKey.Columns) != 1 {
 		return Options{}, fmt.Errorf("typedcolumn: engine requires exactly one logical primary key column, got %d", len(opts.LogicalPrimaryKey.Columns))
 	}
@@ -1024,10 +1043,14 @@ func normalizeOptions(opts Options) (Options, error) {
 	if len(opts.Columns) == 0 {
 		return Options{}, errors.New("typedcolumn: no declared columns")
 	}
+	defaultCompression := opts.Compression.Default
+	if opts.Compression.AutoCodec {
+		defaultCompression = CompressionNone
+	}
 	seen := make(map[string]struct{}, len(opts.Columns))
 	columnsByName := make(map[string]ColumnDefinition, len(opts.Columns))
 	for i := range opts.Columns {
-		def, err := normalizeColumnDefinition(opts.Columns[i], opts.Compression.Default)
+		def, err := normalizeColumnDefinition(opts.Columns[i], defaultCompression)
 		if err != nil {
 			return Options{}, err
 		}
@@ -1982,6 +2005,82 @@ func (b *ColumnPartBuilder) buildGranulesAndLocators(part *ColumnPart, batch Bat
 	return nil
 }
 
+func (b *ColumnPartBuilder) columnUsesAutoCodec(def ColumnDefinition) bool {
+	if !b.opts.Compression.AutoCodec {
+		return false
+	}
+	if def.CompressionSet || def.Compression != CompressionNone {
+		return false
+	}
+	return columnDefinitionSupportsAutoCodec(def)
+}
+
+func columnDefinitionSupportsAutoCodec(def ColumnDefinition) bool {
+	switch def.Type {
+	case ColumnTypeInt64,
+		ColumnTypeLowCardinalityCode,
+		ColumnTypeBool,
+		ColumnTypeFloat32,
+		ColumnTypeFloat64,
+		ColumnTypeInt8,
+		ColumnTypeUint8,
+		ColumnTypeInt16,
+		ColumnTypeUint16,
+		ColumnTypeInt32,
+		ColumnTypeUint32,
+		ColumnTypeUint64,
+		ColumnTypeFloat16,
+		ColumnTypeBFloat16:
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *ColumnPartBuilder) applyAutoCodecToGranule(g EncodedGranule) (EncodedGranule, error) {
+	raw := g.Payload
+	start := time.Now()
+	chosen, encoded, err := EncodeAutoBlock(b.autoCodecScratch[:0], raw, b.opts.Compression.AutoCodecOptions)
+	elapsed := time.Since(start).Nanoseconds()
+	if err != nil {
+		return EncodedGranule{}, err
+	}
+	if cap(encoded) <= autoCodecMaxPooledScratchBytes {
+		b.autoCodecScratch = encoded
+	}
+	report := g.CodecReport
+	report.Encoding = g.Encoding
+	report.RawBytes = len(raw)
+	report.CompressionAttempted = true
+	report.CompressionNanos = elapsed
+	if chosen == CompressionNone || len(encoded) >= len(raw) {
+		report.RequestedCompression = CompressionNone
+		report.ActualCompression = CompressionNone
+		report.CompressionKept = false
+		report.CompressionFallbackReason = "autocodec_raw"
+		report.StoredBytes = len(raw)
+		g.Compression = CompressionNone
+		g.RawBytes = len(raw)
+		g.StoredBytes = len(raw)
+		g.PayloadRef = PayloadRef{Kind: PayloadRefInline, Length: len(raw)}
+		g.CodecReport = report
+		g.Payload = raw
+		return g, nil
+	}
+	report.RequestedCompression = chosen
+	report.ActualCompression = chosen
+	report.CompressionKept = true
+	report.CompressionFallbackReason = ""
+	report.StoredBytes = len(encoded)
+	g.Compression = chosen
+	g.RawBytes = len(raw)
+	g.StoredBytes = len(encoded)
+	g.PayloadRef = PayloadRef{Kind: PayloadRefInline, Length: len(encoded)}
+	g.CodecReport = report
+	g.Payload = encoded
+	return g, nil
+}
+
 func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (ColumnPartColumn, ColumnPartColumnDescriptor, error) {
 	blockRows := def.CodecBlockRows
 	if blockRows == 0 {
@@ -1990,14 +2089,39 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 	if blockRows == 0 {
 		blockRows = b.opts.PartPolicy.RowsPerGranule
 	}
+	autoCodec := b.columnUsesAutoCodec(def)
+	autoLocked := false
 	column := ColumnPartColumn{Definition: def}
 	descriptor := ColumnPartColumnDescriptor{Name: def.Name, Type: def.Type, FixedWidthElements: def.FixedWidthElements, BitsPerElement: def.BitsPerElement}
 	totalRows := b.rowCount()
 	for start := 0; start < totalRows; start += blockRows {
 		end := min(start+blockRows, totalRows)
-		g, err := b.buildColumnBlockGranule(batch, def, start, end)
-		if err != nil {
-			return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
+		var g EncodedGranule
+		var err error
+		if autoCodec && !autoLocked {
+			probeDef := def
+			probeDef.Compression = CompressionNone
+			g, err = b.buildColumnBlockGranule(batch, probeDef, start, end)
+			if err != nil {
+				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
+			}
+			g, err = b.applyAutoCodecToGranule(g)
+			if err != nil {
+				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
+			}
+			if g.Compression != CompressionNone {
+				// Lock this column's concrete wire codec for the remainder of the part
+				// so every non-None block in ColumnPartImageSectionColumnData matches
+				// section.Compression during decode validation.
+				def.Compression = g.Compression
+				column.Definition.Compression = g.Compression
+				autoLocked = true
+			}
+		} else {
+			g, err = b.buildColumnBlockGranule(batch, def, start, end)
+			if err != nil {
+				return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
+			}
 		}
 		owned := g
 		owned.Payload = append([]byte(nil), g.Payload...)

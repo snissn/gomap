@@ -17,6 +17,50 @@ const columnPartImageMagic uint32 = 0x4d494354 // "TCIM", little-endian on disk.
 const columnPartImageSectionAlignment = 8
 
 const (
+	columnPartImageFlagAutoCodecProfileMask     uint16 = 0x0003
+	columnPartImageFlagAutoCodecProfileNone     uint16 = 0
+	columnPartImageFlagAutoCodecProfileSpeed    uint16 = 1
+	columnPartImageFlagAutoCodecProfileBalanced uint16 = 2
+	columnPartImageFlagAutoCodecProfileDensity  uint16 = 3
+)
+
+func encodeColumnPartImageAutoCodecProfileFlag(profile AutoCodecProfile) (uint16, string, error) {
+	switch profile {
+	case AutoCodecSpeed:
+		return columnPartImageFlagAutoCodecProfileSpeed, AutoCodecSpeed.String(), nil
+	case AutoCodecBalanced:
+		return columnPartImageFlagAutoCodecProfileBalanced, AutoCodecBalanced.String(), nil
+	case AutoCodecDensity:
+		return columnPartImageFlagAutoCodecProfileDensity, AutoCodecDensity.String(), nil
+	default:
+		return 0, "", fmt.Errorf("typedcolumn: unsupported autocodec profile %d", profile)
+	}
+}
+
+func decodeColumnPartImageAutoCodecProfileFlag(flags uint16) string {
+	switch flags & columnPartImageFlagAutoCodecProfileMask {
+	case columnPartImageFlagAutoCodecProfileSpeed:
+		return AutoCodecSpeed.String()
+	case columnPartImageFlagAutoCodecProfileBalanced:
+		return AutoCodecBalanced.String()
+	case columnPartImageFlagAutoCodecProfileDensity:
+		return AutoCodecDensity.String()
+	default:
+		return ""
+	}
+}
+
+func columnPartImageAutoCodecHeaderFlags(part *ColumnPart, opts ColumnPartImageOptions) (uint16, string, error) {
+	if part != nil && part.Options.Compression.AutoCodec {
+		return encodeColumnPartImageAutoCodecProfileFlag(part.Options.Compression.AutoCodecOptions.Profile)
+	}
+	if opts.SectionAutoCodec {
+		return encodeColumnPartImageAutoCodecProfileFlag(opts.SectionAutoCodecOptions.Profile)
+	}
+	return columnPartImageFlagAutoCodecProfileNone, "", nil
+}
+
+const (
 	rowLocatorContiguousMagic        uint32 = 0x54434c52 // "RLCT", little-endian on disk.
 	rowLocatorContiguousVersion      uint16 = 1
 	rowLocatorContiguousPayloadBytes        = 32
@@ -101,6 +145,8 @@ type ColumnPartImageOptions struct {
 	// intentionally limited to sections whose raw length can be recovered from
 	// existing manifest fields without a TCIM/TCS1 format change.
 	SectionCompression                   Compression
+	SectionAutoCodec                     bool
+	SectionAutoCodecOptions              AutoCodecOptions
 	RowLocatorSectionCompression         Compression
 	RowLocatorSectionCompressionSet      bool
 	DictionarySectionCompression         Compression
@@ -110,12 +156,13 @@ type ColumnPartImageOptions struct {
 }
 
 type ColumnPartImage struct {
-	Version       uint16                   `json:"version"`
-	PartID        uint64                   `json:"part_id"`
-	Rows          int                      `json:"rows"`
-	ManifestBytes int                      `json:"manifest_bytes"`
-	Sections      []ColumnPartImageSection `json:"sections"`
-	Bytes         []byte                   `json:"-"`
+	Version          uint16                   `json:"version"`
+	AutoCodecProfile string                   `json:"auto_codec_profile,omitempty"`
+	PartID           uint64                   `json:"part_id"`
+	Rows             int                      `json:"rows"`
+	ManifestBytes    int                      `json:"manifest_bytes"`
+	Sections         []ColumnPartImageSection `json:"sections"`
+	Bytes            []byte                   `json:"-"`
 }
 
 type ColumnPartImageSection struct {
@@ -148,6 +195,11 @@ func BuildColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (Column
 	if part == nil {
 		return ColumnPartImage{}, fmt.Errorf("typedcolumn: nil part")
 	}
+	if opts.SectionAutoCodec {
+		if _, err := normalizeAutoCodecOptions(opts.SectionAutoCodecOptions); err != nil {
+			return ColumnPartImage{}, err
+		}
+	}
 	sectionAlignment, err := columnPartImageAlignment(opts.SectionAlignment)
 	if err != nil {
 		return ColumnPartImage{}, err
@@ -172,6 +224,11 @@ type PreparedColumnPartImage struct {
 func PrepareColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (*PreparedColumnPartImage, error) {
 	if part == nil {
 		return nil, fmt.Errorf("typedcolumn: nil part")
+	}
+	if opts.SectionAutoCodec {
+		if _, err := normalizeAutoCodecOptions(opts.SectionAutoCodecOptions); err != nil {
+			return nil, err
+		}
 	}
 	sectionAlignment, err := columnPartImageAlignment(opts.SectionAlignment)
 	if err != nil {
@@ -231,7 +288,9 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 			case ColumnPartImageSectionRowLocators:
 				sec := &b.sections[i]
 				compression := b.sectionCompression(ColumnPartImageSectionRowLocators)
+				useAuto := b.sectionUsesAutoCodec(ColumnPartImageSectionRowLocators)
 				if isHeaderPartIDRowLocatorEncoding(sec.section.Encoding) &&
+					!useAuto &&
 					compression == CompressionNone &&
 					sec.section.Compression == CompressionNone &&
 					len(sec.data) >= 16 {
@@ -246,7 +305,7 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 						Rows:     b.part.Descriptor.RowCount,
 						Encoding: sec.section.Encoding,
 					}
-					selected, err := selectImageSectionPayloadWithCodec(section, p.rowLocatorRaw, compression, b.opts.BuildCodec)
+					selected, err := b.selectSectionPayload(section, p.rowLocatorRaw, compression, useAuto)
 					if err != nil {
 						return ColumnPartImage{}, err
 					}
@@ -272,7 +331,8 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 				b.sections[i] = tmp.sections[0]
 			case ColumnPartImageSectionPruningMetadata:
 				sec := &b.sections[i]
-				if len(p.pruningPartIDOffset) > 0 && sec.section.Compression == CompressionNone && len(sec.data) > 0 {
+				useAuto := b.sectionUsesAutoCodec(ColumnPartImageSectionPruningMetadata)
+				if len(p.pruningPartIDOffset) > 0 && !useAuto && sec.section.Compression == CompressionNone && len(sec.data) > 0 {
 					for _, off := range p.pruningPartIDOffset {
 						binary.LittleEndian.PutUint64(sec.data[off:off+8], partID)
 					}
@@ -288,7 +348,7 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 						Granules: len(b.part.Descriptor.Granules),
 						Blocks:   countColumnBlocks(b.part.Descriptor),
 					}
-					selected, err := selectImageSectionPayloadWithCodec(section, p.pruningRaw, b.sectionCompression(section.Kind), b.opts.BuildCodec)
+					selected, err := b.selectSectionPayload(section, p.pruningRaw, b.sectionCompression(section.Kind), useAuto)
 					if err != nil {
 						return ColumnPartImage{}, err
 					}
@@ -540,6 +600,7 @@ func comparablePartColumnDefinitionForImage(imageDefinition ColumnDefinition, pa
 func comparableColumnDefinition(def ColumnDefinition) ColumnDefinition {
 	def.CodecBlockRows = 0
 	def.Compression = 0
+	def.CompressionSet = false
 	def.StatsDisabled = false
 	return def
 }
@@ -648,7 +709,7 @@ func (b *columnPartImageBuilder) addPruningMetadataSectionRecordingOffsets() err
 		Blocks:   countColumnBlocks(b.part.Descriptor),
 	}
 	compression := b.sectionCompression(section.Kind)
-	if compression != CompressionNone {
+	if compression != CompressionNone || b.sectionUsesAutoCodec(section.Kind) {
 		b.preparedPruningRaw = data
 	}
 	return b.appendSectionWithOptionalCompression(section, data, compression)
@@ -696,6 +757,10 @@ func (b *columnPartImageBuilder) build() (ColumnPartImage, error) {
 }
 
 func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
+	_, autoProfile, err := columnPartImageAutoCodecHeaderFlags(b.part, b.opts)
+	if err != nil {
+		return ColumnPartImage{}, err
+	}
 	sections, manifest, err := b.layoutManifestAndSections()
 	if err != nil {
 		return ColumnPartImage{}, err
@@ -722,12 +787,13 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 		out = section.appendPayloadTo(out)
 	}
 	image := ColumnPartImage{
-		Version:       columnPartImageVersion,
-		PartID:        b.part.Descriptor.PartID,
-		Rows:          b.part.Descriptor.RowCount,
-		ManifestBytes: len(manifest),
-		Sections:      sections,
-		Bytes:         out,
+		Version:          columnPartImageVersion,
+		AutoCodecProfile: autoProfile,
+		PartID:           b.part.Descriptor.PartID,
+		Rows:             b.part.Descriptor.RowCount,
+		ManifestBytes:    len(manifest),
+		Sections:         sections,
+		Bytes:            out,
 	}
 	if _, err := CertifyColumnPartLayoutContractFromImage(image); err != nil {
 		return ColumnPartImage{}, fmt.Errorf("typedcolumn: writer-certified layout contract validation: %w", err)
@@ -736,13 +802,17 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 }
 
 func (b *columnPartImageBuilder) layoutManifestAndSections() ([]ColumnPartImageSection, []byte, error) {
+	headerFlags, _, err := columnPartImageAutoCodecHeaderFlags(b.part, b.opts)
+	if err != nil {
+		return nil, nil, err
+	}
 	sections := make([]ColumnPartImageSection, len(b.sections))
 	for i := range b.sections {
 		sections[i] = b.sections[i].section
 	}
 	manifestBytes := 0
 	for attempt := 0; attempt < 8; attempt++ {
-		manifest, err := encodeColumnPartImageManifestWithCapacity(b.part, sections, manifestBytes, b.encoderCapacity)
+		manifest, err := encodeColumnPartImageManifestWithFlagsAndCapacity(b.part, sections, manifestBytes, headerFlags, b.encoderCapacity)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -757,7 +827,7 @@ func (b *columnPartImageBuilder) layoutManifestAndSections() ([]ColumnPartImageS
 		if err := b.refreshLayoutContractSection(sections, len(manifest)); err != nil {
 			return nil, nil, err
 		}
-		finalManifest, err := encodeColumnPartImageManifestWithCapacity(b.part, sections, len(manifest), b.encoderCapacity)
+		finalManifest, err := encodeColumnPartImageManifestWithFlagsAndCapacity(b.part, sections, len(manifest), headerFlags, b.encoderCapacity)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1006,9 +1076,10 @@ func (b *columnPartImageBuilder) addSortKeyMarksSection() error {
 
 func (b *columnPartImageBuilder) addRowLocatorsSection() error {
 	compression := b.sectionCompression(ColumnPartImageSectionRowLocators)
+	useAuto := b.sectionUsesAutoCodec(ColumnPartImageSectionRowLocators)
 	appendRowLocators := func(section ColumnPartImageSection, payload []byte) error {
 		if b.recordPreparedRowLocatorRaw &&
-			compression != CompressionNone &&
+			(compression != CompressionNone || useAuto) &&
 			isHeaderPartIDRowLocatorEncoding(section.Encoding) &&
 			len(payload) <= preparedRowLocatorRawMaxBytes {
 			b.preparedRowLocatorRaw = payload
@@ -1284,9 +1355,10 @@ func (b *columnPartImageBuilder) addDictionarySection() error {
 		Name:     "part_dictionaries",
 	}
 	compression := b.sectionCompression(section.Kind)
+	useAuto := b.sectionUsesAutoCodec(section.Kind)
 	prepared := prepareDictionarySectionColumns(b.opts.Dictionaries)
-	if !canCompressImageSection(section, prepared.rawSize, compression) &&
-		(!prepared.compactOK || !canCompressImageSection(section, prepared.compactSize, compression)) {
+	if !canCompressImageSectionWithAuto(section, prepared.rawSize, compression, useAuto) &&
+		(!prepared.compactOK || !canCompressImageSectionWithAuto(section, prepared.compactSize, compression, useAuto)) {
 		if prepared.compactOK {
 			compactData := encodePreparedDictionaryCompact(prepared, b.encoderCapacity)
 			section.Encoding = EncodingDictionaryDense
@@ -1302,7 +1374,7 @@ func (b *columnPartImageBuilder) addDictionarySection() error {
 		return nil
 	}
 	rawData := encodePreparedDictionaryRaw(prepared, b.encoderCapacity)
-	rawSection, err := selectImageSectionPayload(section, rawData, compression)
+	rawSection, err := b.selectSectionPayload(section, rawData, compression, useAuto)
 	if err != nil {
 		return err
 	}
@@ -1311,7 +1383,7 @@ func (b *columnPartImageBuilder) addDictionarySection() error {
 		compactData := encodePreparedDictionaryCompact(prepared, b.encoderCapacity)
 		compactSection := section
 		compactSection.Encoding = EncodingDictionaryDense
-		compactSelection, err := selectImageSectionPayload(compactSection, compactData, compression)
+		compactSelection, err := b.selectSectionPayload(compactSection, compactData, compression, useAuto)
 		if err != nil {
 			return err
 		}
@@ -1721,12 +1793,32 @@ func (b *columnPartImageBuilder) appendChunkedSection(section ColumnPartImageSec
 }
 
 func (b *columnPartImageBuilder) appendSectionWithOptionalCompression(section ColumnPartImageSection, data []byte, compression Compression) error {
-	selected, err := selectImageSectionPayloadWithCodec(section, data, compression, b.opts.BuildCodec)
+	selected, err := b.selectSectionPayload(section, data, compression, b.sectionUsesAutoCodec(section.Kind))
 	if err != nil {
 		return err
 	}
 	b.sections = append(b.sections, selected)
 	return nil
+}
+
+func (b *columnPartImageBuilder) sectionUsesAutoCodec(kind ColumnPartImageSectionKind) bool {
+	if !b.opts.SectionAutoCodec {
+		return false
+	}
+	switch kind {
+	case ColumnPartImageSectionRowLocators:
+		return !b.opts.RowLocatorSectionCompressionSet
+	case ColumnPartImageSectionDictionaries:
+		return !b.opts.DictionarySectionCompressionSet
+	case ColumnPartImageSectionPruningMetadata:
+		return !b.opts.PruningMetadataSectionCompressionSet
+	default:
+		return false
+	}
+}
+
+func (b *columnPartImageBuilder) selectSectionPayload(section ColumnPartImageSection, data []byte, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
+	return selectImageSectionPayloadWithAutoCodec(section, data, compression, b.opts.BuildCodec, useAuto, b.opts.SectionAutoCodecOptions)
 }
 
 func (b *columnPartImageBuilder) sectionCompression(kind ColumnPartImageSectionKind) Compression {
@@ -1752,6 +1844,34 @@ func selectImageSectionPayload(section ColumnPartImageSection, data []byte, comp
 }
 
 func selectImageSectionPayloadWithCodec(section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec) (columnPartImageSectionData, error) {
+	return selectImageSectionPayloadWithAutoCodec(section, data, compression, codec, false, AutoCodecOptions{})
+}
+
+func selectImageSectionPayloadWithAutoCodec(section ColumnPartImageSection, data []byte, compression Compression, codec *BuildCodec, autoCodec bool, autoOpts AutoCodecOptions) (columnPartImageSectionData, error) {
+	if autoCodec {
+		if !canCompressImageSectionWithAuto(section, len(data), compression, true) {
+			section.Compression = CompressionNone
+			section.Length = len(data)
+			if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
+				section.RawBytes = len(data)
+			}
+			return columnPartImageSectionData{section: section, data: data}, nil
+		}
+		chosen, encoded, err := EncodeAutoBlock(nil, data, autoOpts)
+		if err != nil {
+			return columnPartImageSectionData{}, fmt.Errorf("typedcolumn: autocodec section %s/%s: %w", section.Kind, section.Name, err)
+		}
+		if chosen == CompressionNone || len(encoded) >= len(data) {
+			section.Compression = CompressionNone
+			section.RawBytes = len(data)
+			section.Length = len(data)
+			return columnPartImageSectionData{section: section, data: data}, nil
+		}
+		section.Compression = chosen
+		section.RawBytes = len(data)
+		section.Length = len(encoded)
+		return columnPartImageSectionData{section: section, data: encoded}, nil
+	}
 	if !canCompressImageSection(section, len(data), compression) {
 		section.Length = len(data)
 		if section.RawBytes == 0 && (section.Compression == CompressionNone || section.Kind != ColumnPartImageSectionColumnData) {
@@ -1767,6 +1887,21 @@ func selectImageSectionPayloadWithCodec(section ColumnPartImageSection, data []b
 	section.RawBytes = len(data)
 	section.Length = len(selection.Payload)
 	return columnPartImageSectionData{section: section, data: selection.Payload}, nil
+}
+
+func canCompressImageSectionWithAuto(section ColumnPartImageSection, rawBytes int, compression Compression, autoCodec bool) bool {
+	if !autoCodec {
+		return canCompressImageSection(section, rawBytes, compression)
+	}
+	if rawBytes > maxCompressedImageSectionRawBytes {
+		return false
+	}
+	switch section.Kind {
+	case ColumnPartImageSectionRowLocators, ColumnPartImageSectionDictionaries, ColumnPartImageSectionPruningMetadata:
+		return true
+	default:
+		return false
+	}
 }
 
 func canCompressImageSection(section ColumnPartImageSection, rawBytes int, compression Compression) bool {
@@ -1840,10 +1975,18 @@ func encodeColumnPartImageManifest(part *ColumnPart, sections []ColumnPartImageS
 }
 
 func encodeColumnPartImageManifestWithCapacity(part *ColumnPart, sections []ColumnPartImageSection, manifestBytes int, capacity int) ([]byte, error) {
+	headerFlags, _, err := columnPartImageAutoCodecHeaderFlags(part, ColumnPartImageOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return encodeColumnPartImageManifestWithFlagsAndCapacity(part, sections, manifestBytes, headerFlags, capacity)
+}
+
+func encodeColumnPartImageManifestWithFlagsAndCapacity(part *ColumnPart, sections []ColumnPartImageSection, manifestBytes int, headerFlags uint16, capacity int) ([]byte, error) {
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
 	enc.u32(columnPartImageMagic)
 	enc.u16(columnPartImageVersion)
-	enc.u16(0)
+	enc.u16(headerFlags)
 	enc.u64(part.Descriptor.PartID)
 	enc.i64(int64(part.Descriptor.RowCount))
 	enc.u32(uint32(manifestBytes))

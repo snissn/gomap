@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -40,6 +41,22 @@ func (p AutoCodecProfile) String() string {
 		return "density"
 	default:
 		return fmt.Sprintf("auto_codec_profile_%d", p)
+	}
+}
+
+// ParseAutoCodecProfile parses an AutoCodec profile name ("", "balanced",
+// "speed", or "density") case-insensitively. Empty string defaults to
+// AutoCodecBalanced.
+func ParseAutoCodecProfile(raw string) (AutoCodecProfile, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "balanced":
+		return AutoCodecBalanced, nil
+	case "speed":
+		return AutoCodecSpeed, nil
+	case "density":
+		return AutoCodecDensity, nil
+	default:
+		return 0, fmt.Errorf("typedcolumn: unsupported autocodec profile %q", raw)
 	}
 }
 
