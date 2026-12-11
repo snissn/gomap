@@ -450,6 +450,7 @@ type CollectionManager struct {
 	vectorIndexConstructionDecisionObserver atomic.Bool
 	commandWALCoordinator                   *collectionCommandWALCoordinator
 	commandWALRawUnregister                 func()
+	backendHooksRegistered                  bool
 	testCommandWALRawDomainDrainHook        atomic.Pointer[func(*collectionWriteDomain)]
 	testCommandWALInsertStageMutationHook   atomic.Pointer[func(*collectionWriteDomain, bool)]
 	domainMu                                sync.RWMutex
@@ -2165,6 +2166,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 			}
 		}
 		if opts.registerBackendHooks {
+			manager.backendHooksRegistered = true
 			manager.commandWALRawUnregister = database.RegisterCommandWALRawPublishBarrier(manager.flushPendingCommandWALBeforeRawPublish)
 			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceCoordinatorHook("collections", backenddb.StorageMaintenanceCoordinatorHook{
 				HasDirtyState:             manager.hasDirtyStorageMaintenanceState,
@@ -4606,7 +4608,16 @@ func (m *CollectionManager) ValidateCollectionIncarnation(col *Collection) error
 }
 
 func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
-	return m.openCollectionWithCommandWALIntent(name, nil)
+	collection, err := m.openCollectionWithCommandWALIntent(name, nil)
+	if err != nil {
+		return nil, err
+	}
+	if collection.ensureAutoCompactionStarted() {
+		if ctrl := lookupBackgroundColumnCompactionController(collection); ctrl != nil {
+			ctrl.Trigger()
+		}
+	}
+	return collection, nil
 }
 
 func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, commandWALIntent *backenddb.CommandWALIntent) (*Collection, error) {
@@ -13709,6 +13720,9 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 		return nil, err
 	}
 	if len(documents) > 0 {
+		if commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0 {
+			c.ensureAutoCompactionStarted()
+		}
 		c.notifyBackgroundColumnCompactionWrite()
 		defer func() {
 			if resultErr == nil {

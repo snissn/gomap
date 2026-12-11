@@ -408,11 +408,7 @@ func (s *typedColumnL0BufferState) closeAndFlush() error {
 	}
 	// Stop background compaction before taking flushMu so it cannot contend
 	// with close-time flushing.
-	if s.db != nil && s.name != "" {
-		if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: s.db, name: s.name}); ok && rawCtrl != nil {
-			rawCtrl.(*BackgroundColumnCompactionController).Stop()
-		}
-	}
+	retireBackgroundColumnCompactionForCollection(s.db, s.name)
 
 	s.flushMu.Lock()
 	s.mu.Lock()
@@ -477,15 +473,37 @@ func (m *CollectionManager) detachColumnarBufferForDrop(name string) *typedColum
 	return state
 }
 
-// finishRetireColumnarBufferForDrop stops any background compaction workers
-// attached to (m.db, name), discards unsealed in-memory rows from the detached
-// buffer, and unregisters its checkpoint/close hooks after schemaMu is released.
-func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state *typedColumnL0BufferState) {
-	if m != nil && m.db != nil && name != "" {
-		if rawCtrl, ok := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: m.db, name: name}); ok && rawCtrl != nil {
-			rawCtrl.(*BackgroundColumnCompactionController).Stop()
-		}
+// detachBackgroundColumnCompactionForCollection atomically removes any
+// registered background compaction controller for (db, name) without blocking
+// on worker shutdown. Call Stop() on the returned controller after releasing
+// schema or catalog locks so workers waiting on schema read locks cannot
+// deadlock and a recreated collection with the same name cannot have its fresh
+// controller evicted by an earlier drop/rename.
+func detachBackgroundColumnCompactionForCollection(db *backenddb.DB, name string) *BackgroundColumnCompactionController {
+	if db == nil || name == "" {
+		return nil
 	}
+	key := typedColumnL0BufferKey{db: db, name: name}
+	rawCtrl, loaded := typedColumnBgWorkers.LoadAndDelete(key)
+	if !loaded || rawCtrl == nil {
+		return nil
+	}
+	return rawCtrl.(*BackgroundColumnCompactionController)
+}
+
+// retireBackgroundColumnCompactionForCollection stops and removes any
+// registered background compaction controller for (db, name).
+func retireBackgroundColumnCompactionForCollection(db *backenddb.DB, name string) {
+	if ctrl := detachBackgroundColumnCompactionForCollection(db, name); ctrl != nil {
+		ctrl.Stop()
+	}
+}
+
+// finishRetireColumnarBufferForDrop discards unsealed in-memory rows from the
+// detached buffer and unregisters its checkpoint/close hooks after schemaMu is
+// released. Callers should detach any background compaction worker before
+// releasing schemaMu and stop it afterward.
+func (m *CollectionManager) finishRetireColumnarBufferForDrop(name string, state *typedColumnL0BufferState) {
 	if state == nil {
 		return
 	}
@@ -650,6 +668,7 @@ func (c *Collection) InsertBatchColumnarBuffered(ids, documents [][]byte) (Typed
 		(cfg.WriteBufferBytes > 0 && curBytes >= cfg.WriteBufferBytes)
 	state.mu.Unlock()
 
+	c.ensureAutoCompactionStarted()
 	c.notifyBackgroundColumnCompactionWrite()
 
 	if shouldFlush {
@@ -1069,6 +1088,7 @@ type BackgroundColumnCompactionController struct {
 
 	mu                        sync.Mutex
 	running                   bool
+	stopped                   bool
 	cycles                    uint64
 	compactionsPerformed      uint64
 	rowsCompacted             uint64
@@ -1080,27 +1100,30 @@ type BackgroundColumnCompactionController struct {
 	currentAdaptiveTargetRows int
 	lastRollupNoOpManifestGen uint64
 	pendingSupersededRefs     []ColumnAssetRef
+	gcNoProgressStreak        int
+	nextGCRetryAt             time.Time
 	lastErr                   error
 }
 
-// StartBackgroundColumnCompaction launches a clean, cancellable background
-// worker that monitors uncompacted L0 typed-column parts, merges them into L1
-// parts (recompressing MinLZ -> ZSTD under TieredMinLZToZSTD) once count >=
-// L0CompactThresholdParts, and immediately runs eager ColumnAssetGC to reclaim
-// superseded .tca segments once unpinned by active snapshots.
-func (c *Collection) StartBackgroundColumnCompaction(
-	ctx context.Context,
+func backgroundColumnCompactionConfigFromAutoConfig(autoCfg TypedStorageAutoCompactionConfig) BackgroundColumnCompactionConfig {
+	return BackgroundColumnCompactionConfig{
+		L0CompactThresholdParts:       autoCfg.L0CompactThresholdParts,
+		TargetMergedPartRows:          autoCfg.TargetMergedPartRows,
+		AdaptiveTargetRows:            autoCfg.AdaptiveTargetRows,
+		IdleQuiesceDelay:              time.Duration(autoCfg.IdleQuiesceDelayMillis) * time.Millisecond,
+		IdleTailMerge:                 autoCfg.IdleTailMerge,
+		AutoConsolidateRollups:        autoCfg.AutoConsolidateRollups,
+		AutoConsolidateRollupMinParts: autoCfg.AutoConsolidateRollupMinParts,
+		DisableEagerGC:                autoCfg.DisableEagerGC,
+	}
+}
+
+func normalizeBackgroundColumnCompactionConfig(
+	meta CollectionMeta,
 	cfg BackgroundColumnCompactionConfig,
-) (*BackgroundColumnCompactionController, error) {
-	if c == nil {
-		return nil, errCollectionNil
-	}
-	if c.db == nil {
-		return nil, errCollectionDBNil
-	}
-	meta := c.currentMeta()
+) (BackgroundColumnCompactionConfig, error) {
 	if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
-		return nil, errors.New("collections: background column compaction requires enabled typed storage")
+		return BackgroundColumnCompactionConfig{}, errors.New("collections: background column compaction requires enabled typed storage")
 	}
 	if cfg.L0CompactThresholdParts <= 0 {
 		cfg.L0CompactThresholdParts = DefaultL0CompactThresholdParts
@@ -1140,6 +1163,52 @@ func (c *Collection) StartBackgroundColumnCompaction(
 			cfg.TypedColumnCompression = TypedColumnCompressionAuto
 		}
 	}
+	return cfg, nil
+}
+
+func (ctrl *BackgroundColumnCompactionController) startWithDBCloseHook(db *backenddb.DB) {
+	go ctrl.run()
+	if db == nil {
+		return
+	}
+	unreg := db.RegisterCloseHookBefore(func() error {
+		ctrl.Stop()
+		return nil
+	})
+	var alreadyStopped bool
+	ctrl.mu.Lock()
+	if ctrl.stopped {
+		alreadyStopped = true
+	} else {
+		ctrl.unregisterClose = unreg
+	}
+	ctrl.mu.Unlock()
+	if alreadyStopped && unreg != nil {
+		unreg()
+	}
+}
+
+// StartBackgroundColumnCompaction launches a clean, cancellable background
+// worker that monitors uncompacted L0 typed-column parts, merges them into L1
+// parts (recompressing MinLZ -> ZSTD under TieredMinLZToZSTD) once count >=
+// L0CompactThresholdParts, and immediately runs eager ColumnAssetGC to reclaim
+// superseded .tca segments once unpinned by active snapshots.
+func (c *Collection) StartBackgroundColumnCompaction(
+	ctx context.Context,
+	cfg BackgroundColumnCompactionConfig,
+) (*BackgroundColumnCompactionController, error) {
+	if c == nil {
+		return nil, errCollectionNil
+	}
+	if c.db == nil {
+		return nil, errCollectionDBNil
+	}
+	meta := c.currentMeta()
+	var err error
+	cfg, err = normalizeBackgroundColumnCompactionConfig(meta, cfg)
+	if err != nil {
+		return nil, err
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1168,13 +1237,64 @@ func (c *Collection) StartBackgroundColumnCompaction(
 			prev.(*BackgroundColumnCompactionController).Stop()
 		}
 	}
-	ctrl.unregisterClose = c.db.RegisterCloseHookBefore(func() error {
-		ctrl.Stop()
-		return nil
-	})
-
-	go ctrl.run()
+	ctrl.startWithDBCloseHook(c.db)
 	return ctrl, nil
+}
+
+// ensureAutoCompactionStarted idempotently ensures a single background
+// compaction controller is running for a writable collection whose declarative
+// AutoCompaction config is enabled. It returns true when this call started a
+// new controller.
+func (c *Collection) ensureAutoCompactionStarted() bool {
+	if c == nil || c.db == nil || c.nativeJSON != nil {
+		return false
+	}
+	meta := c.meta.Load()
+	autoCfg, enabled := typedStorageAutoCompactionConfigFor(meta)
+	if !enabled {
+		return false
+	}
+	if c.manager != nil && (c.manager.isClosing() || !c.manager.backendHooksRegistered) {
+		return false
+	}
+	if c.db.CheckStorageMaintenanceReady() != nil {
+		return false
+	}
+	key := typedColumnL0BufferKey{db: c.db, name: meta.Name}
+	if _, loaded := typedColumnBgWorkers.Load(key); loaded {
+		return false
+	}
+	bgCfg, err := normalizeBackgroundColumnCompactionConfig(*meta, backgroundColumnCompactionConfigFromAutoConfig(autoCfg))
+	if err != nil {
+		return false
+	}
+	initialAdaptiveTarget := 0
+	if bgCfg.AdaptiveTargetRows {
+		initialAdaptiveTarget = AdaptiveTargetMergedPartRows(0, bgCfg.TargetMergedPartRows)
+	}
+	workerCtx, cancel := context.WithCancel(context.Background())
+	ctrl := &BackgroundColumnCompactionController{
+		collection:                c,
+		workerKey:                 key,
+		hasWorkerKey:              true,
+		cfg:                       bgCfg,
+		ctx:                       workerCtx,
+		cancel:                    cancel,
+		wakeCh:                    make(chan struct{}, 1),
+		doneCh:                    make(chan struct{}),
+		running:                   true,
+		currentAdaptiveTargetRows: initialAdaptiveTarget,
+	}
+	if _, loaded := typedColumnBgWorkers.LoadOrStore(key, ctrl); loaded {
+		cancel()
+		return false
+	}
+	ctrl.startWithDBCloseHook(c.db)
+	if c.db.IsClosing() || (c.manager != nil && c.manager.isClosing()) {
+		ctrl.Stop()
+		return false
+	}
+	return true
 }
 
 func lookupBackgroundColumnCompactionController(c *Collection) *BackgroundColumnCompactionController {
@@ -1261,8 +1381,13 @@ func (ctrl *BackgroundColumnCompactionController) Stop() {
 	ctrl.stopOnce.Do(func() {
 		ctrl.cancel()
 		<-ctrl.doneCh
-		if ctrl.unregisterClose != nil {
-			ctrl.unregisterClose()
+		ctrl.mu.Lock()
+		ctrl.stopped = true
+		unreg := ctrl.unregisterClose
+		ctrl.unregisterClose = nil
+		ctrl.mu.Unlock()
+		if unreg != nil {
+			unreg()
 		}
 		if ctrl.hasWorkerKey {
 			typedColumnBgWorkers.CompareAndDelete(ctrl.workerKey, ctrl)
@@ -1352,8 +1477,11 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 		ctrl.currentAdaptiveTargetRows = summary.effectiveTargetRows
 	}
 	pendingCount := len(ctrl.pendingSupersededRefs)
+	nextGCRetryAt := ctrl.nextGCRetryAt
 	lastRollupNoOpGen := ctrl.lastRollupNoOpManifestGen
 	ctrl.mu.Unlock()
+
+	gcDue := !ctrl.cfg.DisableEagerGC && pendingCount > 0 && (nextGCRetryAt.IsZero() || !now.Before(nextGCRetryAt))
 
 	normalCompact := summary.hasMutations || summary.uncompactedParts >= ctrl.cfg.L0CompactThresholdParts
 	idleTailCompact := !normalCompact && ctrl.cfg.IdleTailMerge && !writeActive &&
@@ -1367,7 +1495,7 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 		(summary.uncoveredAggParts >= ctrl.cfg.AutoConsolidateRollupMinParts ||
 			(!writeActive && (summary.uncoveredAggParts >= 2 || (summary.hasPartialRollupDelta && summary.uncoveredAggParts >= 1))))
 
-	if !shouldCompact && !shouldConsolidateBeforeCompact && (ctrl.cfg.DisableEagerGC || pendingCount == 0) {
+	if !shouldCompact && !shouldConsolidateBeforeCompact && !gcDue {
 		return
 	}
 
@@ -1486,7 +1614,8 @@ func (ctrl *BackgroundColumnCompactionController) runCycle() {
 					cycle.Err = gcErr
 				}
 			}
-			ctrl.replacePendingSupersededRefs(candidates, remaining)
+			madeProgress := gcStats.SegmentsDeleted > 0 || len(remaining) < len(candidates)
+			ctrl.replacePendingSupersededRefs(candidates, remaining, madeProgress)
 		}
 	}
 
@@ -1513,6 +1642,8 @@ func (ctrl *BackgroundColumnCompactionController) appendPendingSupersededRefs(re
 		seen[r] = struct{}{}
 		ctrl.pendingSupersededRefs = append(ctrl.pendingSupersededRefs, r)
 	}
+	ctrl.gcNoProgressStreak = 0
+	ctrl.nextGCRetryAt = time.Time{}
 }
 
 func (ctrl *BackgroundColumnCompactionController) snapshotPendingSupersededRefs() []ColumnAssetRef {
@@ -1526,7 +1657,7 @@ func (ctrl *BackgroundColumnCompactionController) snapshotPendingSupersededRefs(
 	return out
 }
 
-func (ctrl *BackgroundColumnCompactionController) replacePendingSupersededRefs(attempted, remaining []ColumnAssetRef) {
+func (ctrl *BackgroundColumnCompactionController) replacePendingSupersededRefs(attempted, remaining []ColumnAssetRef, madeProgress bool) {
 	ctrl.mu.Lock()
 	defer ctrl.mu.Unlock()
 	attemptedSet := make(map[ColumnAssetRef]struct{}, len(attempted))
@@ -1543,6 +1674,7 @@ func (ctrl *BackgroundColumnCompactionController) replacePendingSupersededRefs(a
 		next = append(next, r)
 	}
 	// Preserve any newer refs appended concurrently while GC was running.
+	addedNew := false
 	for _, r := range ctrl.pendingSupersededRefs {
 		if _, wasAttempted := attemptedSet[r]; wasAttempted {
 			continue
@@ -1552,8 +1684,28 @@ func (ctrl *BackgroundColumnCompactionController) replacePendingSupersededRefs(a
 		}
 		seen[r] = struct{}{}
 		next = append(next, r)
+		addedNew = true
 	}
 	ctrl.pendingSupersededRefs = next
+	if len(next) == 0 || madeProgress || addedNew {
+		ctrl.gcNoProgressStreak = 0
+		ctrl.nextGCRetryAt = time.Time{}
+		return
+	}
+	ctrl.gcNoProgressStreak++
+	backoff := ctrl.cfg.PollInterval
+	if backoff <= 0 {
+		backoff = DefaultBackgroundColumnCompactionPollInterval
+	}
+	shift := ctrl.gcNoProgressStreak
+	if shift > 5 {
+		shift = 5
+	}
+	backoff <<= shift
+	if backoff > 5*time.Second {
+		backoff = 5 * time.Second
+	}
+	ctrl.nextGCRetryAt = time.Now().Add(backoff)
 }
 
 func (ctrl *BackgroundColumnCompactionController) recordCycle(cycle BackgroundColumnCompactionCycleStats) {
@@ -1941,6 +2093,14 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 	rwStats, rwErr := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
 		CandidateRefs: allCandidates,
 	})
+	if errors.Is(rwErr, ErrColumnAssetReachabilityIncomplete) && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() {
+		// When a candidate segment also contains untracked dead prefix bytes
+		// (or an older candidate segment was already unlinked), evacuate live
+		// refs out of unknown/mixed segments without injecting stale candidates.
+		rwStats, rwErr = c.columnAssetRewriteWithOptions(ctx, columnAssetRewriteOptions{
+			evacuateUnknownSegments: true,
+		})
+	}
 	if rwErr == nil && len(rwStats.SupersededRefs) > 0 {
 		allCandidates = append(allCandidates, rwStats.SupersededRefs...)
 	}
@@ -1990,13 +2150,25 @@ func (c *Collection) reclaimSupersededColumnAssetsEager(ctx context.Context, can
 		return gcStats, allCandidates, err
 	}
 
-	// Retain only candidates whose segment was still protected/mixed on disk
-	// (e.g. pinned by an active reader snapshot) so they are reclaimed as soon
-	// as the snapshot closes, without retrying already-deleted segments.
+	// Retain only candidates whose segment is still on disk and could become
+	// reclaimable later (e.g. pinned by an active reader snapshot or not yet
+	// deleted). Drop already-deleted (missing), remote-immutable, reclaimed, or
+	// unpinned 100%-live segments so background GC never spins once converged.
+	olderSnapshotPinned := c.columnAssetReachabilityOlderSnapshotPinned(gcStats.Plan.PlanCommitSeq)
+	hasActivePins := gcStats.Plan.Sources.PinnedRefs > 0 || olderSnapshotPinned
 	retainedFileIDs := make(map[uint32]struct{})
 	for _, seg := range gcStats.Plan.SegmentEntries {
-		if seg.Status == ColumnAssetReachabilitySegmentReclaimable && gcStats.SegmentsDeleted >= gcStats.SegmentsEligible {
+		switch seg.Status {
+		case ColumnAssetReachabilitySegmentMissing, ColumnAssetReachabilitySegmentRemoteImmutable:
 			continue
+		case ColumnAssetReachabilitySegmentReclaimable:
+			if gcStats.SegmentsDeleted >= gcStats.SegmentsEligible {
+				continue
+			}
+		case ColumnAssetReachabilitySegmentProtected:
+			if !hasActivePins && seg.ReclaimableBytes == 0 {
+				continue
+			}
 		}
 		retainedFileIDs[seg.FileID] = struct{}{}
 	}
