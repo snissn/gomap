@@ -178,7 +178,7 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 			}
 			effectOff += n
 		}
-		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(root, name), policy: nativeInsertRootPolicy(plan, root), entries: entries})
+		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(root, name), policy: nativeInsertRootPolicy(plan, root), domain: domain, entries: entries})
 	}
 	appendRows(plan.templateRootName, 2, plan.templateEntries)
 	appendRows(plan.indexStateRootName, 3, plan.indexStateEntries)
@@ -193,7 +193,8 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 		if n == 0 {
 			continue
 		}
-		ns := namespace(secondaryDomain(secondary.runtimeIdx))
+		secDomain := secondaryDomain(secondary.runtimeIdx)
+		ns := namespace(secDomain)
 		entries := mutationSlab[mutationOff : mutationOff+n : mutationOff+n]
 		mutationOff += n
 		if preCollapse {
@@ -217,7 +218,7 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 			}
 			effectOff += n
 		}
-		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(secondary.rootName, name), policy: nativeInsertRootPolicy(plan, secondary.rootName), entries: entries})
+		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(secondary.rootName, name), policy: nativeInsertRootPolicy(plan, secondary.rootName), domain: secDomain, entries: entries})
 	}
 	// Full-domain text ranges follow the unchanged non-text point prefix. They
 	// retain the original Interpretation=1 and nil start/end bounds.

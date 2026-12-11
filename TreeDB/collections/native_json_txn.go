@@ -887,7 +887,14 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			origBeforeDurableWait()
 		}
 	}
-	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, Dependencies: t.dependencies, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
+	var validateWriteEffects func(uint64, *txnhistory.History) (bool, error)
+	if hasCapacityBarrierEffects(effects) {
+		if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
+			return err
+		}
+		validateWriteEffects = t.validatePreCollapsedWriteEffects
+	}
+	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
 	native := &t.preparedPub
 	if retry != nil && len(t.dependencies) >= 2 {
 		// The singleton's original catalog dependency precedes the point read
@@ -1219,4 +1226,98 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.stageLeases = nil
 	t.lease = nil
 	return err, stages, lease
+}
+
+func hasCapacityBarrierEffects(effects []txnhistory.Effect) bool {
+	for i := range effects {
+		if effects[i].Kind == txnhistory.CapacityBarrierEffect {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePreCollapsedWriteEffects validates exact write-effect keys against
+// journal when a transaction pre-collapsed >MaxJournalCapacity journal-install
+// effects into CapacityBarrierEffect and a concurrent commit advanced the
+// logical sequence after start. It allocates nothing and falls back
+// conservatively to RangeChangedIn for any namespace not backed by exact point
+// mutations (such as full-domain text indexes).
+func (t *NativeJSONTxn) validatePreCollapsedWriteEffects(start uint64, journal *txnhistory.History) (bool, error) {
+	if err := journal.Check(start); err != nil {
+		return false, err
+	}
+	for i := 0; i < t.count; i++ {
+		g := &t.bindings[i]
+		if len(g.effects) == 0 {
+			continue
+		}
+		if !hasCapacityBarrierEffects(g.effects) {
+			changed, err := journal.DependenciesChanged(start, g.effects)
+			if err != nil || changed {
+				return changed, err
+			}
+			continue
+		}
+		for _, e := range g.effects {
+			switch e.Kind {
+			case txnhistory.PointEffect:
+				if journal.PointChangedIn(start, e.Namespace, e.Key) {
+					return true, nil
+				}
+			case txnhistory.RangeEffect:
+				if journal.RangeChangedIn(start, e.Namespace, e.Key, e.End) {
+					return true, nil
+				}
+			case txnhistory.BarrierEffect:
+				if journal.RangeChangedIn(start, e.Namespace, nil, nil) {
+					return true, nil
+				}
+			case txnhistory.CapacityBarrierEffect:
+				changed, matched := validateNativeBindingCapacityBarrier(start, journal, g, e.Namespace)
+				if changed {
+					return true, nil
+				}
+				if !matched && journal.RangeChangedIn(start, e.Namespace, nil, nil) {
+					return true, nil
+				}
+			default:
+				return false, txnhistory.ErrInvalidEffect
+			}
+		}
+	}
+	return false, nil
+}
+
+func validateNativeBindingCapacityBarrier(start uint64, journal *txnhistory.History, g *nativeJSONTxnBinding, ns txnhistory.Namespace) (changed, matched bool) {
+	if g.plan == nil || ns.Kind != txnhistory.CollectionNamespace || ns.Collection != g.incarnation || ns.Interpretation != 1 {
+		return false, false
+	}
+	if ns.Domain == 1 {
+		if len(g.plan.mutations) == 0 {
+			return false, false
+		}
+		for i := range g.plan.mutations {
+			if journal.PointChangedIn(start, ns, g.plan.mutations[i].Key) {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	if ns.Domain == 0 {
+		return false, false
+	}
+	for i := range g.plan.additional {
+		change := &g.plan.additional[i]
+		if change.domain != ns.Domain {
+			continue
+		}
+		matched = true
+		for j := range change.entries {
+			if journal.PointChangedIn(start, ns, change.entries[j].Key) {
+				return true, true
+			}
+		}
+	}
+	return false, matched
 }

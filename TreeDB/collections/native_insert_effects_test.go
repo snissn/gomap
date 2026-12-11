@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
@@ -627,6 +630,213 @@ func TestDirectBufferedSecondaryRootPlansBitForBitParityAndSlabIsolation(t *test
 			}
 		})
 	}
+}
+
+func TestNativeInsertEffectsPreCollapseConcurrentWriteValidation(t *testing.T) {
+	t.Run("end_to_end_disjoint_commits_and_overlap_conflicts", func(t *testing.T) {
+		const (
+			numSecondary = 32
+			numDocs      = 2100 // 2100 * (1 primary + 1 index-state + 32 secondaries) = 71,400 > 65,536
+		)
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := owner.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := NewCollectionManager(backend)
+		t.Cleanup(func() {
+			if err := manager.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		indexes := make([]IndexDefinition, numSecondary)
+		for i := 0; i < numSecondary; i++ {
+			name := fmt.Sprintf("f%02d", i)
+			indexes[i] = IndexDefinition{Name: name, Field: name, ValueType: IndexValueString}
+		}
+		meta := CollectionMeta{Name: "docs", Indexes: indexes}
+		if _, err := manager.CreateCollection(&meta); err != nil {
+			t.Fatal(err)
+		}
+		c, err := manager.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var docBuf strings.Builder
+		docBuf.WriteByte('{')
+		for i := 0; i < numSecondary; i++ {
+			if i > 0 {
+				docBuf.WriteByte(',')
+			}
+			fmt.Fprintf(&docBuf, `"f%02d":"shared"`, i)
+		}
+		docBuf.WriteByte('}')
+		sharedDoc := []byte(docBuf.String())
+
+		makeBatch := func(prefix string) ([][]byte, [][]byte) {
+			ids := make([][]byte, numDocs)
+			docs := make([][]byte, numDocs)
+			for i := 0; i < numDocs; i++ {
+				ids[i] = []byte(fmt.Sprintf("%s-%04d", prefix, i))
+				docs[i] = sharedDoc
+			}
+			return ids, docs
+		}
+
+		effectCapTotal := func() uint64 {
+			raw := owner.Stats()["treedb.cache.cow.txn.barrier_effect_capacity_total"]
+			if raw == "" {
+				return 0
+			}
+			v, parseErr := strconv.ParseUint(raw, 10, 64)
+			if parseErr != nil {
+				t.Fatalf("parse treedb.cache.cow.txn.barrier_effect_capacity_total %q: %v", raw, parseErr)
+			}
+			return v
+		}
+
+		// 1. Disjoint concurrent write in the same collection advances logicalSeq
+		// while the >MaxJournalCapacity batch is open; exact key validation must
+		// allow the batch to commit cleanly and still install CapacityBarrierEffects.
+		beforeBarriers := effectCapTotal()
+		txn, err := c.nativeJSON.Begin(c.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer txn.Close()
+		ids, docs := makeBatch("batch")
+		if err := txn.InsertBatch(ids, docs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Insert([]byte("concurrent-disjoint"), sharedDoc); err != nil {
+			t.Fatalf("concurrent disjoint insert: %v", err)
+		}
+		if err := txn.Commit(); err != nil {
+			t.Fatalf("pre-collapsed batch falsely conflicted with disjoint concurrent write: %v", err)
+		}
+		afterBarriers := effectCapTotal()
+		wantDelta := uint64(1 + 1 + numSecondary) // primary + index-state + 32 secondaries
+		if gotDelta := afterBarriers - beforeBarriers; gotDelta != wantDelta {
+			t.Fatalf("barrier_effect_capacity_total delta=%d, want %d (before=%d after=%d)", gotDelta, wantDelta, beforeBarriers, afterBarriers)
+		}
+		for _, id := range []string{"concurrent-disjoint", "batch-0000", "batch-2099"} {
+			got, err := c.Get([]byte(id))
+			if err != nil || !bytes.Equal(got, sharedDoc) {
+				t.Fatalf("Get(%q) = (%q, %v), want %q", id, got, err, sharedDoc)
+			}
+		}
+
+		// 2. Overlapping concurrent write on a key inside the >MaxJournalCapacity
+		// batch must fail with ErrConcurrentModification and publish nothing.
+		txn2, err := c.nativeJSON.Begin(c.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer txn2.Close()
+		ids2, docs2 := makeBatch("overlap")
+		if err := txn2.InsertBatch(ids2, docs2); err != nil {
+			t.Fatal(err)
+		}
+		otherDoc := []byte(`{"f00":"winner"}`)
+		if _, err := c.Insert([]byte("overlap-1000"), otherDoc); err != nil {
+			t.Fatalf("concurrent overlapping insert: %v", err)
+		}
+		if err := txn2.Commit(); !errors.Is(err, backenddb.ErrConcurrentModification) {
+			t.Fatalf("overlapping pre-collapsed batch err=%v, want ErrConcurrentModification", err)
+		}
+		if _, found, err := c.GetInto([]byte("overlap-0000"), nil); err != nil || found {
+			t.Fatalf("aborted batch leaked key overlap-0000: found=%v err=%v", found, err)
+		}
+		if got, err := c.Get([]byte("overlap-1000")); err != nil || !bytes.Equal(got, otherDoc) {
+			t.Fatalf("overlap-1000 = (%q, %v), want %q", got, err, otherDoc)
+		}
+	})
+
+	t.Run("secondary_key_conflict_and_zero_allocs", func(t *testing.T) {
+		const incarnation = uint64(7)
+		plan, meta := nativeInsertEffectsTestBuildPlan("docs", 2500, 32, true, true)
+		primary := make([]memtable.COWMutation, len(plan.primaryEntries))
+		additional, effects, err := extractNativeInsertEffectsAndTextPtr("docs", incarnation, plan, primary, func(uint64) error { return nil }, nil, &meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		txn := &NativeJSONTxn{count: 1}
+		txn.bindings = txn.singleBinding[:1]
+		txn.bindings[0] = nativeJSONTxnBinding{
+			name:        "docs",
+			incarnation: incarnation,
+			probe:       NativeJSONRead{meta: meta},
+			plan:        &nativeJSONLogicalInsert{name: "docs", incarnation: incarnation, mutations: primary, additional: additional},
+			effects:     effects,
+		}
+
+		h, err := txnhistory.New(256, 1<<20, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		// Disjoint writes across primary, templates, index-state, and secondary index 15.
+		disjoint := []txnhistory.Effect{
+			{Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: 1, Interpretation: 1}, Kind: txnhistory.PointEffect, Key: []byte("other-doc")},
+			{Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: 2, Interpretation: 1}, Kind: txnhistory.PointEffect, Key: []byte("other-tpl")},
+			{Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: 3, Interpretation: 1}, Kind: txnhistory.PointEffect, Key: []byte("other-doc")},
+			{Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: 4 + 15, Interpretation: 1}, Kind: txnhistory.PointEffect, Key: []byte("other-sec-key")},
+		}
+		p, err := h.PrepareEffects(nil, nil, false, disjoint)
+		if err != nil || !h.Install(p, 1) {
+			t.Fatalf("install disjoint: err=%v", err)
+		}
+		changed, err := txn.validatePreCollapsedWriteEffects(0, h)
+		if err != nil || changed {
+			t.Fatalf("disjoint validatePreCollapsedWriteEffects = (%v, %v), want (false, nil)", changed, err)
+		}
+		allocs := testing.AllocsPerRun(5, func() {
+			c, e := txn.validatePreCollapsedWriteEffects(0, h)
+			if e != nil || c {
+				t.Fatalf("unexpected (%v, %v)", c, e)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("validatePreCollapsedWriteEffects allocated %.1f times, want 0", allocs)
+		}
+
+		// Secondary-only overlap on index 15, doc 1234 must be detected.
+		secKey := plan.secondaryRootPlans[15].entries[1234].key
+		p2, err := h.PrepareEffects(nil, nil, false, []txnhistory.Effect{{
+			Namespace: txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: 4 + 15, Interpretation: 1},
+			Kind:      txnhistory.PointEffect,
+			Key:       secKey,
+		}})
+		if err != nil || !h.Install(p2, 2) {
+			t.Fatalf("install secondary overlap: err=%v", err)
+		}
+		changed, err = txn.validatePreCollapsedWriteEffects(1, h)
+		if err != nil || !changed {
+			t.Fatalf("secondary overlap validatePreCollapsedWriteEffects = (%v, %v), want (true, nil)", changed, err)
+		}
+
+		// Expired history returns ErrTooOld.
+		h.Evict()
+		if _, err := txn.validatePreCollapsedWriteEffects(0, h); !errors.Is(err, txnhistory.ErrTooOld) {
+			t.Fatalf("expired validatePreCollapsedWriteEffects err=%v, want ErrTooOld", err)
+		}
+	})
 }
 
 func BenchmarkBuildDirectBufferedSecondaryRootPlans_32Indexes_2500Docs(b *testing.B) {
