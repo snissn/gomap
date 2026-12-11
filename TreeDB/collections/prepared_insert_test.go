@@ -613,13 +613,14 @@ func TestPreparedInsertRepeatedStringsChargeCommitBeforeWAL(t *testing.T) {
 	// lies above that old reserve but below the per-row serialization charge.
 	delta := 3*(rowStringBytes-distinctBytes) + 6*groupBytes
 	reserved := prepared.ReservedBytes()
-	if delta <= 0 || reserved <= delta {
-		t.Fatalf("reserve=%d repeated-string delta=%d", reserved, delta)
+	mandatoryReserved := preparedInsertMandatoryReservedBytes(prepared)
+	if delta <= 0 || mandatoryReserved <= delta {
+		t.Fatalf("reserve=%d mandatory=%d repeated-string delta=%d", reserved, mandatoryReserved, delta)
 	}
 	prepared.Abandon()
 	before, applied := d.CommandWALNextLSN(), d.State().AppliedCommandLSN
-	tightLimit := reserved - delta/2
-	if tightLimit <= reserved-delta {
+	tightLimit := mandatoryReserved - delta/2
+	if tightLimit <= mandatoryReserved-delta {
 		t.Fatalf("tight limit=%d did not separate old/new reserve", tightLimit)
 	}
 	if token, err := col.PrepareInsertBatchOwned(ids, documents, tightLimit); token != nil ||
@@ -642,6 +643,43 @@ func TestPreparedInsertRepeatedStringsChargeCommitBeforeWAL(t *testing.T) {
 	if _, err := adequate.Commit(); err != nil {
 		t.Fatalf("commit with derived credit: %v", err)
 	}
+}
+
+func preparedInsertMandatoryReservedBytes(p *PreparedInsertBatch) int64 {
+	if p == nil {
+		return 0
+	}
+	mandatory := p.ReservedBytes()
+	// Subtract optional pre-encoded buffers that PrepareInsertBatchOwned sheds
+	// under tight limits.
+	mandatory -= int64(cap(p.walPayload))
+	mandatory -= p.preparedTypedImage.estimatedBytes()
+	// Subtract unbucketed sync.Pool tail capacity that can vary across calls
+	// when earlier tests in the same process leave oversized pooled slices.
+	if p.typedBatch != nil {
+		if p.typedBatch.pooledInt64Holder != nil {
+			var charged int64
+			for _, values := range p.typedBatch.Batch.Columns {
+				charged += int64(cap(values))
+			}
+			if tail := int64(cap(p.typedBatch.pooledInt64Holder.buf)) - charged; tail > 0 {
+				mandatory -= tail * 8
+			}
+		}
+		if p.typedBatch.pooledBoolHolder != nil {
+			var charged int64
+			for _, values := range p.typedBatch.Batch.Nulls {
+				charged += int64(cap(values))
+			}
+			for _, values := range p.typedBatch.Batch.Defaults {
+				charged += int64(cap(values))
+			}
+			if tail := int64(cap(p.typedBatch.pooledBoolHolder.buf)) - charged; tail > 0 {
+				mandatory -= tail
+			}
+		}
+	}
+	return mandatory
 }
 
 func TestPreparedInsertSharedStringAcrossTypedDictionariesChargedBeforeWAL(t *testing.T) {
@@ -676,15 +714,16 @@ func TestPreparedInsertSharedStringAcrossTypedDictionariesChargedBeforeWAL(t *te
 		t.Fatalf("typed dictionary bytes=%d interned backing=%d", dictionaryBytes, backingBytes)
 	}
 	reserved := prepared.ReservedBytes()
+	mandatoryReserved := preparedInsertMandatoryReservedBytes(prepared)
 	prepared.Abandon()
 	// A single global interner charges one copy, while the image encodes five
 	// dictionary entries. The intervening limit must fail before any WAL LSN.
 	delta := 12 * (dictionaryBytes - backingBytes)
-	if delta <= 0 || reserved <= delta {
-		t.Fatalf("reserve=%d dictionary delta=%d", reserved, delta)
+	if delta <= 0 || mandatoryReserved <= delta {
+		t.Fatalf("reserve=%d mandatory=%d dictionary delta=%d", reserved, mandatoryReserved, delta)
 	}
 	before, applied := d.CommandWALNextLSN(), d.State().AppliedCommandLSN
-	tightLimit := reserved - delta/2
+	tightLimit := mandatoryReserved - delta/2
 	if token, err := col.PrepareInsertBatchOwned([][]byte{id}, [][]byte{doc}, tightLimit); token != nil ||
 		!errors.Is(err, ErrPreparedInsertResourceLimit) || !strings.Contains(err.Error(), "commit reserve") {
 		t.Fatalf("tight prepare=(%v,%v), want pre-WAL dictionary reserve rejection", token, err)
