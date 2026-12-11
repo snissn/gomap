@@ -1241,30 +1241,136 @@ func (c *Collection) StartBackgroundColumnCompaction(
 	return ctrl, nil
 }
 
+func detachBackgroundColumnCompactionWithSchemaFence(db *backenddb.DB, name string) *BackgroundColumnCompactionController {
+	coord := collectionSchemaCoordinatorForDBCollection(db, name)
+	if coord != nil {
+		coord.schemaMu.Lock()
+		defer coord.schemaMu.Unlock()
+		coord.namespaceEpoch.Add(1)
+	}
+	return detachBackgroundColumnCompactionForCollection(db, name)
+}
+
+func detachRenameBackgroundCompactionWithSchemaFence(db *backenddb.DB, from, to string) (fromWorker, toWorker *BackgroundColumnCompactionController) {
+	fromCoord := collectionSchemaCoordinatorForDBCollection(db, from)
+	toCoord := collectionSchemaCoordinatorForDBCollection(db, to)
+	firstCoord, secondCoord := fromCoord, toCoord
+	if from > to {
+		firstCoord, secondCoord = toCoord, fromCoord
+	}
+	if firstCoord != nil {
+		firstCoord.schemaMu.Lock()
+		defer firstCoord.schemaMu.Unlock()
+	}
+	if secondCoord != nil && secondCoord != firstCoord {
+		secondCoord.schemaMu.Lock()
+		defer secondCoord.schemaMu.Unlock()
+	}
+	if fromCoord != nil {
+		fromCoord.namespaceEpoch.Add(1)
+	}
+	if toCoord != nil && toCoord != fromCoord {
+		toCoord.namespaceEpoch.Add(1)
+	}
+	return detachBackgroundColumnCompactionForCollection(db, from), detachBackgroundColumnCompactionForCollection(db, to)
+}
+
 // ensureAutoCompactionStarted idempotently ensures a single background
 // compaction controller is running for a writable collection whose declarative
 // AutoCompaction config is enabled. It returns true when this call started a
-// new controller.
+// new controller. Callers must NOT hold the collection schema lock.
 func (c *Collection) ensureAutoCompactionStarted() bool {
+	return c.ensureAutoCompactionStartedInternal(false, false)
+}
+
+// ensureAutoCompactionStartedAndTrigger is like ensureAutoCompactionStarted and
+// triggers an immediate compaction poll cycle when a new controller is started
+// (used on writable OpenCollection so reopening resumes convergence immediately).
+func (c *Collection) ensureAutoCompactionStartedAndTrigger() bool {
+	return c.ensureAutoCompactionStartedInternal(false, true)
+}
+
+// ensureAutoCompactionStartedSchemaLocked is like ensureAutoCompactionStarted
+// for callers that ALREADY hold the collection schema read lock.
+func (c *Collection) ensureAutoCompactionStartedSchemaLocked() bool {
+	return c.ensureAutoCompactionStartedInternal(true, false)
+}
+
+func (c *Collection) ensureAutoCompactionStartedInternal(schemaLocked, trigger bool) bool {
 	if c == nil || c.db == nil || c.nativeJSON != nil {
 		return false
 	}
 	meta := c.meta.Load()
-	autoCfg, enabled := typedStorageAutoCompactionConfigFor(meta)
+	autoCfg, schemaHash, enabled := typedStorageAutoCompactionConfigFor(meta)
 	if !enabled {
 		return false
 	}
 	if c.manager != nil && (c.manager.isClosing() || !c.manager.backendHooksRegistered) {
 		return false
 	}
-	if c.db.CheckStorageMaintenanceReady() != nil {
+	if c.ensureWriteDomainOpen() != nil {
 		return false
 	}
 	key := typedColumnL0BufferKey{db: c.db, name: meta.Name}
 	if _, loaded := typedColumnBgWorkers.Load(key); loaded {
 		return false
 	}
-	bgCfg, err := normalizeBackgroundColumnCompactionConfig(*meta, backgroundColumnCompactionConfigFromAutoConfig(autoCfg))
+
+	var (
+		unlockSchema   func()
+		schemaUnlocked bool
+	)
+	if !schemaLocked {
+		unlockSchema = c.lockCollectionSchemaRead()
+		defer func() {
+			if !schemaUnlocked && unlockSchema != nil {
+				unlockSchema()
+			}
+		}()
+	}
+
+	// Revalidate under the collection schema read lock so concurrent
+	// DropCollection / RenameCollection (which hold schemaMu.Lock while
+	// advancing namespaceEpoch, marking write domains dropped, and detaching
+	// workers) cannot race with a stale handle installing a zombie worker.
+	if c.manager != nil && c.manager.isClosing() {
+		return false
+	}
+	if c.ensureWriteDomainOpen() != nil {
+		return false
+	}
+	if c.writeDomain != nil && c.manager != nil && c.manager.existingWriteDomainForCollection(meta.Name) != c.writeDomain {
+		return false
+	}
+	if c.hasNamespaceEpoch {
+		if coord := c.collectionSchemaCoordinator(); coord != nil && coord.namespaceEpoch.Load() != c.openedNamespaceEpoch {
+			return false
+		}
+	}
+	if c.db.CheckStorageMaintenanceReady() != nil {
+		return false
+	}
+	if _, loaded := typedColumnBgWorkers.Load(key); loaded {
+		return false
+	}
+
+	// Verify the live catalog still contains this exact collection config so a
+	// stale handle whose catalog was dropped or replaced cannot install a worker.
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return false
+	}
+	liveCatalog, err := loadCollectionCatalog(snap, meta.Name)
+	_ = snap.Close()
+	if err != nil || liveCatalog == nil {
+		return false
+	}
+	liveAutoCfg, liveSchemaHash, liveEnabled := typedStorageAutoCompactionConfigFor(&liveCatalog.meta)
+	if !liveEnabled || liveAutoCfg != autoCfg || liveSchemaHash != schemaHash {
+		return false
+	}
+
+	bgCfg, err := normalizeBackgroundColumnCompactionConfig(liveCatalog.meta, backgroundColumnCompactionConfigFromAutoConfig(liveAutoCfg))
 	if err != nil {
 		return false
 	}
@@ -1290,8 +1396,22 @@ func (c *Collection) ensureAutoCompactionStarted() bool {
 		return false
 	}
 	ctrl.startWithDBCloseHook(c.db)
+	if trigger {
+		ctrl.Trigger()
+	}
 	if c.db.IsClosing() || (c.manager != nil && c.manager.isClosing()) {
-		ctrl.Stop()
+		if !schemaLocked {
+			if unlockSchema != nil {
+				unlockSchema()
+				schemaUnlocked = true
+			}
+			ctrl.Stop()
+		} else {
+			// Avoid waiting on <-ctrl.doneCh while caller holds schemaMu.RLock.
+			typedColumnBgWorkers.CompareAndDelete(key, ctrl)
+			ctrl.cancel()
+			go ctrl.Stop()
+		}
 		return false
 	}
 	return true

@@ -909,7 +909,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/typed_column_adapter_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 264, occurrences: 272},
 	{path: "TreeDB/collections/typed_column_agg_prep_bench_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 18, occurrences: 19},
 	{path: "TreeDB/collections/typed_column_benchmark_policy.go", classification: typedStorageLegacyCompatibility, matchingLines: 28, occurrences: 32},
-	{path: "TreeDB/collections/typed_column_auto_convergence_e2e_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 33, occurrences: 34},
+	{path: "TreeDB/collections/typed_column_auto_convergence_e2e_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 38},
 	{path: "TreeDB/collections/typed_column_tiered_autocodec_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 66, occurrences: 69},
 	{path: "TreeDB/collections/typed_column_capability.go", classification: typedStorageLegacyCompatibility, matchingLines: 60, occurrences: 135},
 	{path: "TreeDB/collections/typed_column_capability_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 20},

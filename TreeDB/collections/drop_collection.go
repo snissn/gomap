@@ -346,6 +346,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	releaseDomainMutationLocks()
 
 	detachedColumnarBuf := m.detachColumnarBufferForDrop(name)
+	if coord != nil {
+		coord.namespaceEpoch.Add(1)
+	}
 	detachedBgWorker := detachBackgroundColumnCompactionForCollection(m.db, name)
 
 	// Release schemaMu before draining/stopping update combiners so workers
@@ -661,7 +664,7 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 	}
 	if err != nil {
 		if result.Assigned || result.LogicalInstalled {
-			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionForCollection(m.db, name), commitAmbiguousError("native collection drop completion", err)
+			return result.LogicalInstalled, false, false, detachBackgroundColumnCompactionWithSchemaFence(m.db, name), commitAmbiguousError("native collection drop completion", err)
 		}
 		prePublication := cancelErr == nil &&
 			result.AssignedLSN == 0 &&
@@ -676,7 +679,7 @@ func (m *NativeJSONManager) dropCollectionOnce(name string) (dropped, retry, cap
 		return false, false, false, nil, err
 	}
 	m.openCache.Delete(name)
-	detachedBgWorker = detachBackgroundColumnCompactionForCollection(m.db, name)
+	detachedBgWorker = detachBackgroundColumnCompactionWithSchemaFence(m.db, name)
 	return true, false, false, detachedBgWorker, nil
 }
 

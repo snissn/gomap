@@ -1065,6 +1065,372 @@ func TestTypedColumnAutoConvergenceMultiHandleAndDropRenameRaceClean(t *testing.
 	})
 }
 
+func ac4CreateCollectionOnly(t *testing.T, mgr *CollectionManager, name string, cfg *ColumnStoreConfig) {
+	t.Helper()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			ColumnStore: cfg,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", name, err)
+	}
+}
+
+func TestTypedColumnAutoConvergenceOpenDropRecreateRaceFenced(t *testing.T) {
+	t.Run("DeterministicDropAndRecreate_CollectionManager", func(t *testing.T) {
+		dir := t.TempDir()
+		d, mgr := ac2OpenDB(t, dir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		const colName = "ac4_fence_drop"
+		cfg1 := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		cfg1.AutoCompaction = &TypedStorageAutoCompactionConfig{
+			Enabled:                true,
+			AdaptiveTargetRows:     false,
+			TargetMergedPartRows:   4096,
+			IdleQuiesceDelayMillis: 120,
+			IdleTailMerge:          true,
+			AutoConsolidateRollups: true,
+		}
+		oldHandle := ac2CreateCollection(t, mgr, colName, cfg1)
+		ctrl1 := lookupBackgroundColumnCompactionController(oldHandle)
+		if ctrl1 == nil {
+			t.Fatal("expected initial AutoCompaction controller to be running")
+		}
+		if ctrl1.cfg.TargetMergedPartRows != 4096 || ctrl1.cfg.IdleQuiesceDelay != 120*time.Millisecond {
+			t.Fatalf("unexpected initial controller cfg: target=%d quiesce=%v", ctrl1.cfg.TargetMergedPartRows, ctrl1.cfg.IdleQuiesceDelay)
+		}
+
+		dropped, err := mgr.DropCollection(colName)
+		if err != nil || !dropped {
+			t.Fatalf("DropCollection(%s): dropped=%v err=%v", colName, dropped, err)
+		}
+		if ctrl1.Stats().Running {
+			t.Fatal("expected DropCollection to stop initial controller")
+		}
+		if got := lookupBackgroundColumnCompactionController(oldHandle); got != nil {
+			t.Fatalf("expected no worker after DropCollection, got %+v", got.Stats())
+		}
+
+		// Stale handle resuming after DropCollection must NOT install a zombie worker.
+		if oldHandle.ensureAutoCompactionStarted() {
+			t.Fatal("stale handle ensureAutoCompactionStarted() must return false after DropCollection")
+		}
+		if oldHandle.ensureAutoCompactionStartedAndTrigger() {
+			t.Fatal("stale handle ensureAutoCompactionStartedAndTrigger() must return false after DropCollection")
+		}
+		unlock := oldHandle.lockCollectionSchemaRead()
+		startedLocked := oldHandle.ensureAutoCompactionStartedSchemaLocked()
+		unlock()
+		if startedLocked {
+			t.Fatal("stale handle ensureAutoCompactionStartedSchemaLocked() must return false after DropCollection")
+		}
+		if got := lookupBackgroundColumnCompactionController(oldHandle); got != nil {
+			t.Fatalf("stale handle installed zombie worker after DropCollection: %+v", got.Stats())
+		}
+
+		// Recreate the same collection name with a distinct AutoCompaction config
+		// (without opening yet); the old handle must still be fenced out so it
+		// cannot block the replacement config.
+		cfg2 := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		cfg2.AutoCompaction = &TypedStorageAutoCompactionConfig{
+			Enabled:                true,
+			AdaptiveTargetRows:     false,
+			TargetMergedPartRows:   12288,
+			IdleQuiesceDelayMillis: 450,
+			IdleTailMerge:          true,
+			AutoConsolidateRollups: true,
+		}
+		ac4CreateCollectionOnly(t, mgr, colName, cfg2)
+
+		if oldHandle.ensureAutoCompactionStarted() {
+			t.Fatal("stale handle must remain fenced after recreate")
+		}
+		// Simulate an OpenCollection handle that captured pre-drop namespaceEpoch
+		// before writeDomain creation, even if its writeDomain were non-dropped.
+		staleEpochHandle := &Collection{
+			db:                   d,
+			manager:              mgr,
+			writeDomain:          mgr.writeDomainForCollection(colName),
+			name:                 colName,
+			openedNamespaceEpoch: oldHandle.openedNamespaceEpoch,
+			hasNamespaceEpoch:    true,
+		}
+		oldMeta := oldHandle.Meta()
+		staleEpochHandle.setMetaPtr(&oldMeta)
+		if staleEpochHandle.ensureAutoCompactionStarted() {
+			t.Fatal("pre-drop namespaceEpoch handle must not register after drop+recreate")
+		}
+		if got := lookupBackgroundColumnCompactionController(oldHandle); got != nil {
+			t.Fatalf("stale handles must not register worker before new open, got %+v", got.Stats())
+		}
+
+		// Opening the recreated collection installs a controller with the new config.
+		newHandle, err := mgr.OpenCollection(colName)
+		if err != nil {
+			t.Fatalf("OpenCollection(%s) after recreate: %v", colName, err)
+		}
+		ctrl2 := lookupBackgroundColumnCompactionController(newHandle)
+		if ctrl2 == nil {
+			t.Fatal("expected recreated collection to register a fresh controller")
+		}
+		if ctrl2 == ctrl1 {
+			t.Fatal("expected recreated collection to register a distinct controller instance")
+		}
+		if ctrl2.cfg.TargetMergedPartRows != 12288 || ctrl2.cfg.IdleQuiesceDelay != 450*time.Millisecond {
+			t.Fatalf("recreated controller picked stale config: target=%d quiesce=%v want 12288/450ms", ctrl2.cfg.TargetMergedPartRows, ctrl2.cfg.IdleQuiesceDelay)
+		}
+
+		// Drop again and recreate with AutoCompaction disabled: neither stale
+		// handle may start a worker.
+		dropped, err = mgr.DropCollection(colName)
+		if err != nil || !dropped {
+			t.Fatalf("second DropCollection(%s): dropped=%v err=%v", colName, dropped, err)
+		}
+		cfgDisabled := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		cfgDisabled.AutoCompaction = nil
+		ac4CreateCollectionOnly(t, mgr, colName, cfgDisabled)
+		if newHandle.ensureAutoCompactionStarted() || oldHandle.ensureAutoCompactionStarted() {
+			t.Fatal("stale handles must not start worker after recreate with AutoCompaction disabled")
+		}
+		if _, err := mgr.OpenCollection(colName); err != nil {
+			t.Fatalf("OpenCollection(%s) disabled recreate: %v", colName, err)
+		}
+		if _, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: colName}); loaded {
+			t.Fatal("expected no worker when recreated collection disables AutoCompaction")
+		}
+	})
+
+	t.Run("DeterministicRenameTargetOverwrite_CollectionManager", func(t *testing.T) {
+		dir := t.TempDir()
+		d, mgr := ac2OpenDB(t, dir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		const (
+			srcName = "ac4_fence_rename_src"
+			dstName = "ac4_fence_rename_dst"
+		)
+		cfgDst := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		oldDst := ac2CreateCollection(t, mgr, dstName, cfgDst)
+		ctrlDst := lookupBackgroundColumnCompactionController(oldDst)
+		if ctrlDst == nil {
+			t.Fatal("expected controller on rename target before overwrite")
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: srcName}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", srcName, err)
+		}
+		if err := mgr.RenameCollection(srcName, dstName, true); err != nil {
+			t.Fatalf("RenameCollection(%s -> %s, dropTarget=true): %v", srcName, dstName, err)
+		}
+		if ctrlDst.Stats().Running {
+			t.Fatal("expected RenameCollection(dropTarget=true) to stop overwritten target controller")
+		}
+		if oldDst.ensureAutoCompactionStarted() {
+			t.Fatal("overwritten rename target handle must not re-register controller")
+		}
+		if _, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: dstName}); loaded {
+			t.Fatal("expected no worker on overwritten rename target")
+		}
+	})
+
+	t.Run("DeterministicDropAndRename_NativeJSONManager", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open treedb: %v", err)
+		}
+		defer func() { _ = owner.Close() }()
+		d, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		if mgr.nativeJSON == nil {
+			t.Fatal("expected nativeJSON manager to be active on ProfileDurable")
+		}
+		defer func() { _ = mgr.Close() }()
+		nm := mgr.nativeJSON
+
+		const (
+			dropName = "native_fence_drop"
+			srcName  = "native_fence_src"
+			dstName  = "native_fence_dst"
+		)
+		for _, name := range []string{dropName, srcName, dstName} {
+			if _, err := nm.CreateCollection(CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", name, err)
+			}
+		}
+
+		makePreTeardownHandle := func(name string) (*Collection, uint64) {
+			coord := collectionSchemaCoordinatorForDBCollection(d, name)
+			epoch := coord.namespaceEpoch.Load()
+			normCfg, err := normalizeColumnStoreConfig(name, ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig()))
+			if err != nil {
+				t.Fatalf("normalize config(%s): %v", name, err)
+			}
+			meta := CollectionMeta{Name: name}
+			meta.Options.ColumnStore = normCfg
+			h := &Collection{
+				db:                   d,
+				manager:              mgr,
+				name:                 name,
+				openedNamespaceEpoch: epoch,
+				hasNamespaceEpoch:    true,
+			}
+			h.setMetaPtr(&meta)
+			return h, epoch
+		}
+
+		staleDrop, dropEpochBefore := makePreTeardownHandle(dropName)
+		dropped, err := nm.DropCollection(dropName)
+		if err != nil || !dropped {
+			t.Fatalf("NativeJSONManager.DropCollection(%s): dropped=%v err=%v", dropName, dropped, err)
+		}
+		if got := collectionSchemaCoordinatorForDBCollection(d, dropName).namespaceEpoch.Load(); got <= dropEpochBefore {
+			t.Fatalf("expected NativeJSONManager.DropCollection to advance namespaceEpoch (%d -> %d)", dropEpochBefore, got)
+		}
+		if staleDrop.ensureAutoCompactionStarted() {
+			t.Fatal("stale handle must not register after NativeJSONManager.DropCollection")
+		}
+		if _, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: dropName}); loaded {
+			t.Fatal("expected no worker after NativeJSONManager.DropCollection")
+		}
+
+		staleSrc, srcEpochBefore := makePreTeardownHandle(srcName)
+		staleDst, dstEpochBefore := makePreTeardownHandle(dstName)
+		if err := nm.RenameCollection(srcName, dstName, true); err != nil {
+			t.Fatalf("NativeJSONManager.RenameCollection(%s -> %s, dropTarget=true): %v", srcName, dstName, err)
+		}
+		if got := collectionSchemaCoordinatorForDBCollection(d, srcName).namespaceEpoch.Load(); got <= srcEpochBefore {
+			t.Fatalf("expected NativeJSONManager.RenameCollection to advance src namespaceEpoch (%d -> %d)", srcEpochBefore, got)
+		}
+		if got := collectionSchemaCoordinatorForDBCollection(d, dstName).namespaceEpoch.Load(); got <= dstEpochBefore {
+			t.Fatalf("expected NativeJSONManager.RenameCollection to advance dst namespaceEpoch (%d -> %d)", dstEpochBefore, got)
+		}
+		if staleSrc.ensureAutoCompactionStarted() || staleDst.ensureAutoCompactionStarted() {
+			t.Fatal("stale handles must not register after NativeJSONManager.RenameCollection")
+		}
+		if _, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: srcName}); loaded {
+			t.Fatal("expected no worker on renamed source")
+		}
+		if _, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: dstName}); loaded {
+			t.Fatal("expected no worker on overwritten target")
+		}
+	})
+
+	t.Run("ConcurrentOpenDropRecreateStress", func(t *testing.T) {
+		dir := t.TempDir()
+		d, mgr := ac2OpenDB(t, dir, true)
+		defer func() {
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		const colName = "ac4_fence_stress"
+		stopCh := make(chan struct{})
+		var wg sync.WaitGroup
+
+		// 3 concurrent openers continuously race OpenCollection + explicit
+		// ensureAutoCompactionStarted calls on previously obtained handles.
+		for r := 0; r < 3; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var staleHandles []*Collection
+				for {
+					select {
+					case <-stopCh:
+						return
+					default:
+					}
+					if col, err := mgr.OpenCollection(colName); err == nil && col != nil {
+						col.ensureAutoCompactionStarted()
+						if len(staleHandles) < 4 {
+							staleHandles = append(staleHandles, col)
+						} else {
+							staleHandles[0] = col
+						}
+					}
+					for _, h := range staleHandles {
+						h.ensureAutoCompactionStarted()
+					}
+				}
+			}()
+		}
+
+		// DDL mutator cycles Create -> Drop across distinct AutoCompaction configs
+		// and disabled AutoCompaction.
+		for iter := 0; iter < 30; iter++ {
+			cfg := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+			switch iter % 3 {
+			case 0:
+				cfg.AutoCompaction = &TypedStorageAutoCompactionConfig{
+					Enabled:                true,
+					AdaptiveTargetRows:     false,
+					TargetMergedPartRows:   4096 + iter*64,
+					IdleQuiesceDelayMillis: 150,
+				}
+			case 1:
+				cfg.AutoCompaction = nil
+			case 2:
+				cfg.AutoCompaction = &TypedStorageAutoCompactionConfig{
+					Enabled:                true,
+					AdaptiveTargetRows:     true,
+					IdleTailMerge:          true,
+					AutoConsolidateRollups: true,
+				}
+			}
+			ac4CreateCollectionOnly(t, mgr, colName, cfg)
+			if col, err := mgr.OpenCollection(colName); err == nil && col != nil {
+				_ = col.ensureAutoCompactionStarted()
+			}
+			if _, err := mgr.DropCollection(colName); err != nil {
+				t.Fatalf("iter %d DropCollection: %v", iter, err)
+			}
+		}
+
+		close(stopCh)
+		wg.Wait()
+
+		// Final drop guarantees zero leaked/orphan controllers remain.
+		if _, err := mgr.DropCollection(colName); err != nil {
+			t.Fatalf("final DropCollection: %v", err)
+		}
+		if raw, loaded := typedColumnBgWorkers.Load(typedColumnL0BufferKey{db: d, name: colName}); loaded {
+			t.Fatalf("orphan background controller leaked in typedColumnBgWorkers: %+v", raw.(*BackgroundColumnCompactionController).Stats())
+		}
+
+		// Verify recreating after the stress loop cleanly installs the new config.
+		finalCfg := ac4MixedColumnsConfig(DefaultAutoConvergenceTypedStorageConfig())
+		finalCfg.AutoCompaction = &TypedStorageAutoCompactionConfig{
+			Enabled:                true,
+			AdaptiveTargetRows:     false,
+			TargetMergedPartRows:   16384,
+			IdleQuiesceDelayMillis: 777,
+		}
+		finalHandle := ac2CreateCollection(t, mgr, colName, finalCfg)
+		finalCtrl := lookupBackgroundColumnCompactionController(finalHandle)
+		if finalCtrl == nil {
+			t.Fatal("expected controller after final recreate")
+		}
+		if finalCtrl.cfg.TargetMergedPartRows != 16384 || finalCtrl.cfg.IdleQuiesceDelay != 777*time.Millisecond {
+			t.Fatalf("final controller has wrong config: target=%d quiesce=%v want 16384/777ms", finalCtrl.cfg.TargetMergedPartRows, finalCtrl.cfg.IdleQuiesceDelay)
+		}
+	})
+}
+
 func ac4MakeBlueskyBatch(startIdx, count int, seed int64) ([][]byte, [][]byte) {
 	rng := rand.New(rand.NewSource(seed))
 	ids := make([][]byte, count)

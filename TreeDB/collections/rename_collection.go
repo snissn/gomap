@@ -383,6 +383,12 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	retireDomainsForName(to, toCoord, toDomains)
 	detachedFromBuf := m.detachColumnarBufferForDrop(from)
 	detachedToBuf := m.detachColumnarBufferForDrop(to)
+	if fromCoord != nil {
+		fromCoord.namespaceEpoch.Add(1)
+	}
+	if toCoord != nil && toCoord != fromCoord {
+		toCoord.namespaceEpoch.Add(1)
+	}
 	detachedFromWorker := detachBackgroundColumnCompactionForCollection(m.db, from)
 	detachedToWorker := detachBackgroundColumnCompactionForCollection(m.db, to)
 
@@ -468,9 +474,9 @@ func (m *NativeJSONManager) renameCollectionWithDroppedTarget(from, to string, d
 		}
 		var droppedTarget bool
 		retry, detachedFromWorker, detachedToWorker, err := m.renameCollectionOnce(from, to, dropTarget, &droppedTarget)
+		detachedFromWorker.Stop()
+		detachedToWorker.Stop()
 		if err == nil {
-			detachedFromWorker.Stop()
-			detachedToWorker.Stop()
 			return droppedTarget, nil
 		}
 		if !retry {
@@ -660,6 +666,10 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 		}
 	}
 	if err != nil {
+		if result.Assigned || result.LogicalInstalled {
+			detachedFromWorker, detachedToWorker = detachRenameBackgroundCompactionWithSchemaFence(m.db, from, to)
+			return false, detachedFromWorker, detachedToWorker, err
+		}
 		if !result.Assigned && !result.LogicalInstalled && !result.Uncertain && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
 			return true, nil, nil, err
 		}
@@ -667,8 +677,7 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 	}
 	m.openCache.Delete(from)
 	m.openCache.Delete(to)
-	detachedFromWorker = detachBackgroundColumnCompactionForCollection(m.db, from)
-	detachedToWorker = detachBackgroundColumnCompactionForCollection(m.db, to)
+	detachedFromWorker, detachedToWorker = detachRenameBackgroundCompactionWithSchemaFence(m.db, from, to)
 	if c := collectionSchemaCoordinatorForDBCollection(m.db, to); c != nil {
 		c.secondaryIndexCount.Store(int32(len(toMeta.Indexes)))
 	}

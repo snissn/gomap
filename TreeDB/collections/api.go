@@ -504,6 +504,8 @@ type Collection struct {
 	writeDomain                          *collectionWriteDomain
 	commandWALRawPublishLocked           bool
 	name                                 string
+	openedNamespaceEpoch                 uint64
+	hasNamespaceEpoch                    bool
 	meta                                 atomic.Pointer[CollectionMeta]
 	catalogMu                            sync.RWMutex
 	catalogCommitSeq                     uint64
@@ -4612,11 +4614,7 @@ func (m *CollectionManager) OpenCollection(name string) (*Collection, error) {
 	if err != nil {
 		return nil, err
 	}
-	if collection.ensureAutoCompactionStarted() {
-		if ctrl := lookupBackgroundColumnCompactionController(collection); ctrl != nil {
-			ctrl.Trigger()
-		}
-	}
+	collection.ensureAutoCompactionStartedAndTrigger()
 	return collection, nil
 }
 
@@ -4665,6 +4663,14 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		schemaCoord.nativeVectorAdmissionMu.RLock()
 		defer schemaCoord.nativeVectorAdmissionMu.RUnlock()
 	}
+	var (
+		openedNamespaceEpoch uint64
+		hasNamespaceEpoch    bool
+	)
+	if schemaCoord != nil {
+		openedNamespaceEpoch = schemaCoord.namespaceEpoch.Load()
+		hasNamespaceEpoch = true
+	}
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
 		return nil, backenddb.ErrClosed
@@ -4686,10 +4692,12 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		}
 	}
 	collection := &Collection{
-		db:          m.db,
-		manager:     m,
-		writeDomain: m.writeDomainForCollection(catalog.meta.Name),
-		name:        catalog.meta.Name,
+		db:                   m.db,
+		manager:              m,
+		writeDomain:          m.writeDomainForCollection(catalog.meta.Name),
+		name:                 catalog.meta.Name,
+		openedNamespaceEpoch: openedNamespaceEpoch,
+		hasNamespaceEpoch:    hasNamespaceEpoch,
 	}
 	// Collection catalogs are immutable once loaded; public Meta returns a
 	// defensive copy, so handles can point at the catalog meta directly.
@@ -4749,6 +4757,14 @@ func (m *CollectionManager) openCollectionFromWriteDomainCache(name string) (*Co
 	if m == nil || m.isClosing() {
 		return nil, false
 	}
+	var (
+		openedNamespaceEpoch uint64
+		hasNamespaceEpoch    bool
+	)
+	if schemaCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); schemaCoord != nil {
+		openedNamespaceEpoch = schemaCoord.namespaceEpoch.Load()
+		hasNamespaceEpoch = true
+	}
 	state, ok := m.db.StateToken()
 	if !ok || state.SystemRootPageID == 0 {
 		return nil, false
@@ -4770,10 +4786,12 @@ func (m *CollectionManager) openCollectionFromWriteDomainCache(name string) (*Co
 		return nil, false
 	}
 	collection := &Collection{
-		db:          m.db,
-		manager:     m,
-		writeDomain: domain,
-		name:        catalog.meta.Name,
+		db:                   m.db,
+		manager:              m,
+		writeDomain:          domain,
+		name:                 catalog.meta.Name,
+		openedNamespaceEpoch: openedNamespaceEpoch,
+		hasNamespaceEpoch:    hasNamespaceEpoch,
 	}
 	// Collection catalogs are immutable once loaded; public Meta returns a
 	// defensive copy, so handles can point at the catalog meta directly.
@@ -13721,7 +13739,7 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 	}
 	if len(documents) > 0 {
 		if commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0 {
-			c.ensureAutoCompactionStarted()
+			c.ensureAutoCompactionStartedSchemaLocked()
 		}
 		c.notifyBackgroundColumnCompactionWrite()
 		defer func() {

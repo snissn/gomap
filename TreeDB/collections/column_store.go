@@ -393,15 +393,15 @@ func columnStoreOmitPrimaryKeyIndex(meta CollectionMeta) bool {
 	return meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.OmitPrimaryKeyIndex
 }
 
-func typedStorageAutoCompactionConfigFor(meta *CollectionMeta) (TypedStorageAutoCompactionConfig, bool) {
+func typedStorageAutoCompactionConfigFor(meta *CollectionMeta) (TypedStorageAutoCompactionConfig, uint64, bool) {
 	if meta == nil || meta.Name == "" {
-		return TypedStorageAutoCompactionConfig{}, false
+		return TypedStorageAutoCompactionConfig{}, 0, false
 	}
 	cfg := meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled || cfg.AutoCompaction == nil || !cfg.AutoCompaction.Enabled {
-		return TypedStorageAutoCompactionConfig{}, false
+		return TypedStorageAutoCompactionConfig{}, 0, false
 	}
-	return *cfg.AutoCompaction, true
+	return *cfg.AutoCompaction, cfg.SchemaHash, true
 }
 
 type ColumnAggregateMetadata struct {
