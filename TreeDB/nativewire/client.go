@@ -1,6 +1,7 @@
 package nativewire
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -22,6 +23,8 @@ import (
 type Client struct {
 	peerAdmission                 *peerNodeAdmissionV1
 	conn                          net.Conn
+	reader                        *bufio.Reader
+	headerBuf                     [iwire.FrameHeaderLenV1]byte
 	local                         *localEndpoint
 	limits                        iwire.Limits
 	nextReq                       atomic.Uint64
@@ -63,7 +66,11 @@ func (e *requestNotSubmittedError) Unwrap() error { return e.err }
 
 // NewClient returns a native-wire client that owns conn until Close.
 func NewClient(conn net.Conn) *Client {
-	return &Client{conn: conn, limits: iwire.DefaultLimits()}
+	var reader *bufio.Reader
+	if conn != nil {
+		reader = bufio.NewReaderSize(conn, 32<<10)
+	}
+	return &Client{conn: conn, reader: reader, limits: iwire.DefaultLimits()}
 }
 
 // NewClientWithMaxFrameSize returns a native-wire client with an explicit frame bound.
@@ -308,7 +315,11 @@ func (c *Client) roundTripLockedStreamVersion(ctx context.Context, streamID uint
 	if err != nil {
 		return iwire.Header{}, nil, c.closeOnProtocolError(c.errorOrCanceledOnWire(ctx, onWire, err))
 	}
-	header, response, err := readFrameInto(c.conn, c.limits, c.readBody)
+	var r io.Reader = c.conn
+	if c.reader != nil {
+		r = c.reader
+	}
+	header, response, err := readFrameIntoAdmissionWithHeaderV1(r, c.limits, c.readBody, &c.headerBuf, nil)
 	if err != nil {
 		return iwire.Header{}, nil, c.closeOnProtocolError(c.errorOrCanceledOnWire(ctx, onWire, err))
 	}

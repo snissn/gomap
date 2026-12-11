@@ -174,10 +174,14 @@ func appendDenseNormalizedRouteIdentity(dst []byte, identity documentservice.Den
 	}
 	codec := uint64(0)
 	if identity.QuantizedCodec != "" {
-		if identity.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 {
+		switch identity.QuantizedCodec {
+		case collections.QuantizedVectorCodecScalarU8:
+			codec = 1
+		case collections.QuantizedVectorCodecSQ4:
+			codec = 2
+		default:
 			return nil, protocolError(iwire.ErrUnsupportedFeature, "normalized dense route codec is unsupported")
 		}
-		codec = 1
 	}
 	flags := uint64(0)
 	if identity.ReturnEmbedding {
@@ -223,7 +227,7 @@ func decodeDenseNormalizedRouteIdentity(raw []byte, limits iwire.Limits) (docume
 		}
 		values[i] = value
 	}
-	if values[0] != denseNormalizedRouteVersion || values[1] != denseNormalizedRepresentationTag || values[4] > 1 || values[5] > math.MaxUint16 || values[6] > 7 {
+	if values[0] != denseNormalizedRouteVersion || values[1] != denseNormalizedRepresentationTag || values[4] > 2 || values[5] > math.MaxUint16 || values[6] > 7 {
 		return identity, protocolError(iwire.ErrMalformedFrame, "normalized dense route identity fields are invalid")
 	}
 	mode, ok := denseNormalizedMode(values[2])
@@ -249,8 +253,11 @@ func decodeDenseNormalizedRouteIdentity(raw []byte, limits iwire.Limits) (docume
 		PackedScoreCalls: values[22], PackedScoreCandidates: values[23], PackedVectorBytesRead: values[24],
 		EmbeddingVectorReads: values[25], EmbeddingVectorBytes: values[26], EmbeddingOutputBytes: values[27],
 	}
-	if values[4] == 1 {
+	switch values[4] {
+	case 1:
 		identity.QuantizedCodec = collections.QuantizedVectorCodecScalarU8
+	case 2:
+		identity.QuantizedCodec = collections.QuantizedVectorCodecSQ4
 	}
 	return identity, nil
 }
@@ -281,7 +288,7 @@ func validateDenseNormalizedRouteIdentity(identity documentservice.DenseSearchRo
 		if identity.QuantizedCodec != "" || identity.QuantizedIndexName != "" || identity.QuantizedVersion != 0 || identity.QuantizedScoreCalls != 0 || identity.QuantizedCodeBytesRead != 0 {
 			return protocolError(iwire.ErrConsistencyUnavailable, "normalized exact route carries quantized work")
 		}
-	} else if identity.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 || identity.QuantizedIndexName != request.QuantizedIndexName || identity.QuantizedVersion != 1 {
+	} else if (identity.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 && identity.QuantizedCodec != collections.QuantizedVectorCodecSQ4) || identity.QuantizedIndexName != request.QuantizedIndexName || identity.QuantizedVersion != 1 {
 		return protocolError(iwire.ErrConsistencyUnavailable, "normalized quantized route identity does not match the request")
 	}
 	if identity.ExecutionRoute == "typed_empty" && resultCount != 0 {
@@ -293,7 +300,11 @@ func validateDenseNormalizedRouteIdentity(identity documentservice.DenseSearchRo
 		(resultCount != 0 && identity.FP32ScoreCalls == 0) || identity.PackedScoreCandidates > identity.FP32ScoreCalls {
 		return protocolError(iwire.ErrConsistencyUnavailable, "normalized dense FP32 byte accounting is invalid")
 	}
-	wantCodes, ok := denseNormalizedProduct(identity.QuantizedScoreCalls, dimension)
+	codeBytesPerRow := dimension
+	if identity.QuantizedCodec == collections.QuantizedVectorCodecSQ4 {
+		codeBytesPerRow = (dimension + 1) / 2
+	}
+	wantCodes, ok := denseNormalizedProduct(identity.QuantizedScoreCalls, codeBytesPerRow)
 	if !ok || identity.QuantizedCodeBytesRead != wantCodes {
 		return protocolError(iwire.ErrConsistencyUnavailable, "normalized dense quantized byte accounting is invalid")
 	}

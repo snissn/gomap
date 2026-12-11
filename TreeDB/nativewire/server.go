@@ -1,6 +1,7 @@
 package nativewire
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -188,6 +189,8 @@ type connState struct {
 	handleEpochs    map[CollectionHandle]uint64
 	collections     map[string]*collections.Collection
 
+	reader            *bufio.Reader
+	headerBuf         [iwire.FrameHeaderLenV1]byte
 	readBody          []byte
 	writeBody         []byte
 	responseBody      []byte
@@ -590,6 +593,7 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 		id:     uint64(s.nextConn.Add(1)),
 		ctx:    connCtx,
 		cancel: connCancel,
+		reader: bufio.NewReaderSize(conn, 32<<10),
 	}
 	defer s.killCursorsForOwner(state.id)
 	defer state.closeVectorPinned()
@@ -626,7 +630,7 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 				return err
 			}
 		}
-		header, body, err := readFrameIntoAdmissionV1(conn, s.limits, state.readBody, admit)
+		header, body, err := readFrameIntoAdmissionWithHeaderV1(state.reader, s.limits, state.readBody, &state.headerBuf, admit)
 		if err != nil {
 			work.release()
 			if errors.Is(err, raftcluster.ErrAdmissionUnavailable) {
