@@ -3242,10 +3242,12 @@ func EncodeCollectionInsertBatchByIDPayloadCompressed(collection string, docs []
 }
 
 // EncodeCollectionInsertBatchByIDPayloadCompressedTo encodes a canonical
-// CollectionInsertBatchByIDV1 payload into dst, using MinLZ payload version 5
-// for large compressible multi-document batches (>=16 KiB, <=minlz.MaxBlockSize,
-// >=12.5% reduction) and falling back to Zstd payload version 4 for batches
-// exceeding minlz.MaxBlockSize (up to 128 MiB).
+// CollectionInsertBatchByIDV1 payload into dst, using Zstd payload version 4
+// (pooled zstd.SpeedFastest) for large compressible multi-document batches
+// (>=16 KiB, <=128 MiB, >=12.5% reduction). Zstd v4 is preferred over MinLZ v5
+// as the default encoder on command_wal_durable workloads to minimize
+// fdatasynced NVMe WAL volume while encoding in parallel across producers;
+// MinLZ v5 decode remains supported for replay compatibility.
 func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
 	if len(docs) < 2 {
 		return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
@@ -3270,9 +3272,6 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 	raw := encodeCollectionInsertBatchRawTo((*rawBuf)[:0], collection, ordered, total)
 	*rawBuf = raw
 
-	if total <= minlz.MaxBlockSize {
-		return encodeCollectionInsertBatchMinLZTo(dst, raw, total, collectionBatchMinLZLevel), nil
-	}
 	return encodeCollectionInsertBatchZstdTo(dst, raw, total), nil
 }
 
