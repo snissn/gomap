@@ -323,7 +323,7 @@ func preparationShape(capacity int, maxBytes uint64, entries []batch.Entry, rang
 		addKey(r.End)
 	}
 	for _, e := range native {
-		if e.Kind != BarrierEffect {
+		if e.Kind != BarrierEffect && e.Kind != CapacityBarrierEffect {
 			addKey(e.Key)
 			if e.Kind == RangeEffect {
 				addKey(e.End)
@@ -389,7 +389,7 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 		}
 	}
 	for _, e := range native {
-		if e.Kind < PointEffect || e.Kind > BarrierEffect {
+		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
 			return Prepared{}, ErrInvalidEffect
 		}
 	}
@@ -483,6 +483,8 @@ func (j *History) PrepareEffects(entries []batch.Entry, ranges []batch.DeleteRan
 				}
 			case BarrierEffect:
 				j.pending.effects = append(j.pending.effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierLogicalReplacement})
+			case CapacityBarrierEffect:
+				j.pending.effects = append(j.pending.effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierEffectCapacity})
 			}
 		}
 	}

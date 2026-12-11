@@ -80,6 +80,15 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 	if extra > limit-len(primary) || textEffects > limit-len(primary)-extra || len(text) > limit-roots {
 		return nil, nil, memtable.ErrCOWCapacity
 	}
+	totalEffects := len(primary) + extra + textEffects
+	preCollapse := totalEffects > txnhistory.MaxJournalCapacity
+	effectAllocCount := totalEffects
+	if preCollapse {
+		effectAllocCount = roots + textEffects
+		if len(plan.primaryEntries) > 0 {
+			effectAllocCount++
+		}
+	}
 	// Original no-index callers retain their existing primary allowance. Every
 	// enlarged final backing is admitted in full before make; no earlier backing
 	// is refunded. Text row payloads already belong to their original stage.
@@ -97,22 +106,11 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 			return true
 		}
 		if !addArrayCharge(roots+len(text), uint64(unsafe.Sizeof(nativeJSONDomainChange{}))) ||
-			!addArrayCharge(len(primary)+extra+textEffects, uint64(unsafe.Sizeof(txnhistory.Effect{}))) {
+			!addArrayCharge(effectAllocCount, uint64(unsafe.Sizeof(txnhistory.Effect{}))) {
 			return nil, nil, memtable.ErrCOWCapacity
 		}
-		chargeRows := func(n int) bool {
-			if n == 0 {
-				return true
-			}
-			return addArrayCharge(n, uint64(unsafe.Sizeof(memtable.COWMutation{})))
-		}
-		if !chargeRows(len(plan.templateEntries)) || !chargeRows(len(plan.indexStateEntries)) {
+		if extra > 0 && !addArrayCharge(extra, uint64(unsafe.Sizeof(memtable.COWMutation{}))) {
 			return nil, nil, memtable.ErrCOWCapacity
-		}
-		for _, secondary := range plan.secondaryRootPlans {
-			if !chargeRows(len(secondary.entries)) {
-				return nil, nil, memtable.ErrCOWCapacity
-			}
 		}
 		if err := admit(totalCharge); err != nil {
 			return nil, nil, err
@@ -122,29 +120,65 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 	if roots+len(text) > 0 {
 		additional = make([]nativeJSONDomainChange, 0, roots+len(text))
 	}
-	effects := make([]txnhistory.Effect, len(primary)+extra+textEffects)
+	var mutationSlab []memtable.COWMutation
+	if extra > 0 {
+		mutationSlab = make([]memtable.COWMutation, extra)
+	}
+	mutationOff := 0
+	var effects []txnhistory.Effect
+	if preCollapse {
+		effects = make([]txnhistory.Effect, 0, effectAllocCount)
+	} else {
+		effects = make([]txnhistory.Effect, totalEffects)
+	}
+	appendCapacityBarrier := func(ns txnhistory.Namespace) {
+		for _, existing := range effects {
+			if existing.Namespace == ns {
+				return
+			}
+		}
+		effects = append(effects, txnhistory.Effect{Namespace: ns, Kind: txnhistory.CapacityBarrierEffect})
+	}
 	namespace := func(domain uint64) txnhistory.Namespace {
 		return txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: incarnation, Domain: domain, Interpretation: 1}
 	}
 	primaryNS := namespace(1)
-	for i, row := range plan.primaryEntries {
-		primary[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
-		effects[i] = txnhistory.Effect{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: row.key}
+	if preCollapse {
+		for i, row := range plan.primaryEntries {
+			primary[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
+		}
+		if len(plan.primaryEntries) > 0 {
+			appendCapacityBarrier(primaryNS)
+		}
+	} else {
+		for i, row := range plan.primaryEntries {
+			primary[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
+			effects[i] = txnhistory.Effect{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: row.key}
+		}
 	}
 	effectOff := len(primary)
 	appendRows := func(root string, domain uint64, rows []directBufferedRootEntry) {
-		if len(rows) == 0 {
+		n := len(rows)
+		if n == 0 {
 			return
 		}
 		ns := namespace(domain)
-		delta := nativeJSONDomainChange{name: trimCollectionDomainPrefix(root, name), policy: nativeInsertRootPolicy(plan, root), entries: make([]memtable.COWMutation, len(rows))}
-		dst := effects[effectOff : effectOff+len(rows)]
-		for i, row := range rows {
-			delta.entries[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
-			dst[i] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.PointEffect, Key: row.key}
+		entries := mutationSlab[mutationOff : mutationOff+n : mutationOff+n]
+		mutationOff += n
+		if preCollapse {
+			for i, row := range rows {
+				entries[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
+			}
+			appendCapacityBarrier(ns)
+		} else {
+			dst := effects[effectOff : effectOff+n]
+			for i, row := range rows {
+				entries[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
+				dst[i] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.PointEffect, Key: row.key}
+			}
+			effectOff += n
 		}
-		effectOff += len(rows)
-		additional = append(additional, delta)
+		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(root, name), policy: nativeInsertRootPolicy(plan, root), entries: entries})
 	}
 	appendRows(plan.templateRootName, 2, plan.templateEntries)
 	appendRows(plan.indexStateRootName, 3, plan.indexStateEntries)
@@ -155,21 +189,34 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 		return uint64(index) + 4
 	}
 	for _, secondary := range plan.secondaryRootPlans {
-		if len(secondary.entries) == 0 {
+		n := len(secondary.entries)
+		if n == 0 {
 			continue
 		}
 		ns := namespace(secondaryDomain(secondary.runtimeIdx))
-		entries := make([]memtable.COWMutation, len(secondary.entries))
-		dst := effects[effectOff : effectOff+len(secondary.entries)]
-		for i, row := range secondary.entries {
-			flags := byte(node.FlagInline)
-			if row.tombstone {
-				flags = node.FlagTombstone
+		entries := mutationSlab[mutationOff : mutationOff+n : mutationOff+n]
+		mutationOff += n
+		if preCollapse {
+			for i, row := range secondary.entries {
+				flags := byte(node.FlagInline)
+				if row.tombstone {
+					flags = node.FlagTombstone
+				}
+				entries[i] = memtable.COWMutation{Key: row.key, Flags: flags}
 			}
-			entries[i] = memtable.COWMutation{Key: row.key, Flags: flags}
-			dst[i] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.PointEffect, Key: row.key}
+			appendCapacityBarrier(ns)
+		} else {
+			dst := effects[effectOff : effectOff+n]
+			for i, row := range secondary.entries {
+				flags := byte(node.FlagInline)
+				if row.tombstone {
+					flags = node.FlagTombstone
+				}
+				entries[i] = memtable.COWMutation{Key: row.key, Flags: flags}
+				dst[i] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.PointEffect, Key: row.key}
+			}
+			effectOff += n
 		}
-		effectOff += len(secondary.entries)
 		additional = append(additional, nativeJSONDomainChange{name: trimCollectionDomainPrefix(secondary.rootName, name), policy: nativeInsertRootPolicy(plan, secondary.rootName), entries: entries})
 	}
 	// Full-domain text ranges follow the unchanged non-text point prefix. They
@@ -177,9 +224,17 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 	for _, change := range text {
 		additional = append(additional, change)
 		if len(change.entries) != 0 {
-			effects[effectOff] = txnhistory.Effect{Namespace: namespace(nativeTextDomainNumber(*meta, change.name)), Kind: txnhistory.RangeEffect}
-			effectOff++
+			ns := namespace(nativeTextDomainNumber(*meta, change.name))
+			if preCollapse {
+				appendCapacityBarrier(ns)
+			} else {
+				effects[effectOff] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.RangeEffect}
+				effectOff++
+			}
 		}
+	}
+	if preCollapse {
+		return additional, effects, nil
 	}
 	return additional, effects[:effectOff], nil
 }

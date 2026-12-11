@@ -60,18 +60,25 @@ func compareNamespace(a, b Namespace) int {
 	return cmp.Compare(a.Interpretation, b.Interpretation)
 }
 
+// MaxJournalCapacity is the upper bound on a finite History ring's slot count
+// (matching maxTxnJournalCapacity in TreeDB/caching). Callers emitting more
+// than MaxJournalCapacity effects can pre-collapse per affected namespace to
+// CapacityBarrierEffect without materializing doomed per-key point slices.
+const MaxJournalCapacity = 65536
+
 type EffectKind uint8
 
 const (
 	PointEffect EffectKind = iota + 1
 	RangeEffect
 	BarrierEffect
+	CapacityBarrierEffect
 )
 
 // Effect is a logical mutation. A point records intent including absent deletes
 // and same-value writes. Range is the full half-open interval (nil End is
-// unbounded). Barrier changes interpretation or conservatively represents an
-// oversized mutation in this namespace alone.
+// unbounded). Barrier changes interpretation, while CapacityBarrierEffect
+// pre-collapses an effect-capacity overflow in this namespace alone.
 type Effect struct {
 	Namespace Namespace
 	Kind      EffectKind
@@ -104,7 +111,7 @@ func (j *History) DependenciesChanged(start uint64, dependencies []Dependency) (
 			if j.RangeChangedIn(start, d.Namespace, d.Key, d.End) {
 				return true, nil
 			}
-		case BarrierEffect:
+		case BarrierEffect, CapacityBarrierEffect:
 			if j.RangeChangedIn(start, d.Namespace, nil, nil) {
 				return true, nil
 			}
@@ -123,7 +130,7 @@ func (j *History) ValidateCurrentDependencies(start uint64, dependencies []Depen
 	}
 	for _, d := range dependencies {
 		switch d.Kind {
-		case PointEffect, RangeEffect, BarrierEffect:
+		case PointEffect, RangeEffect, BarrierEffect, CapacityBarrierEffect:
 		default:
 			return ErrInvalidEffect
 		}
