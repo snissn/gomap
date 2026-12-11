@@ -25,7 +25,7 @@ func (r *snapshotCleanupReceipt) SnapshotCleanupCompleted(err error) {
 	defer r.mu.Unlock()
 	r.calls++
 	r.err = err
-	r.scrubbed = r.snapshot.treePager == nil && r.snapshot.idx == nil && r.snapshot.state == nil
+	r.scrubbed = r.snapshot.snapshotBody == nil || (r.snapshot.treePager == nil && r.snapshot.idx == nil && r.snapshot.state == nil)
 }
 func TestSnapshotCleanupCompletionSharesOriginalFinalReader(t *testing.T) {
 	d, err := Open(Options{Dir: t.TempDir(), IndexPrimaryDirectory: true})

@@ -180,8 +180,8 @@ func BenchmarkSnapshotPoolGetPutParallel(b *testing.B) {
 
 func TestSnapshotLazyReadStripesAllocationAndUpgrade(t *testing.T) {
 	t.Logf("unsafe.Sizeof(Snapshot{}) = %d", unsafe.Sizeof(Snapshot{}))
-	if got := unsafe.Sizeof(Snapshot{}); got > 1024 {
-		t.Fatalf("unsafe.Sizeof(Snapshot{}) = %d, want <= 1024", got)
+	if got := unsafe.Sizeof(Snapshot{}); got > 96 {
+		t.Fatalf("unsafe.Sizeof(Snapshot{}) = %d, want <= 96", got)
 	}
 
 	d, err := Open(Options{Dir: t.TempDir()})
@@ -268,8 +268,8 @@ func TestSnapshotLazyReadStripesAllocationAndUpgrade(t *testing.T) {
 }
 
 func TestSnapshotBoundedAdmissionStaysUnstripedUnderOverlappingReads(t *testing.T) {
-	if got := unsafe.Sizeof(Snapshot{}); got > 1024 {
-		t.Fatalf("unsafe.Sizeof(Snapshot{}) = %d, want <= 1024", got)
+	if got := unsafe.Sizeof(Snapshot{}); got > 96 {
+		t.Fatalf("unsafe.Sizeof(Snapshot{}) = %d, want <= 96", got)
 	}
 
 	d, err := Open(Options{Dir: t.TempDir()})
@@ -414,4 +414,100 @@ func BenchmarkAcquireSnapshotGetAppendCloseParallel(b *testing.B) {
 			idx++
 		}
 	})
+}
+
+func TestSnapshotDetachedBodyAndZeroValueSafeUnderRace(t *testing.T) {
+	// Zero-value Snapshot must fail closed cleanly without panicking.
+	zero := &Snapshot{}
+	if _, err := zero.Get([]byte("k")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("zero.Get err=%v want ErrClosed", err)
+	}
+	if _, err := zero.GetAppend([]byte("k"), nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("zero.GetAppend err=%v want ErrClosed", err)
+	}
+	if zero.Pager() != nil {
+		t.Fatal("zero.Pager != nil")
+	}
+	if zero.State() != nil {
+		t.Fatal("zero.State != nil")
+	}
+	if _, ok := zero.StateToken(); ok {
+		t.Fatal("zero.StateToken ok=true want false")
+	}
+	if _, err := zero.Iterator(nil, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("zero.Iterator err=%v want ErrClosed", err)
+	}
+	zero.MarkForegroundRead()
+	zero.DetachForegroundRead()
+	if err := zero.Close(); err != nil {
+		t.Fatalf("zero.Close err=%v", err)
+	}
+
+	d, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	key := []byte("detached-body-key")
+	val := []byte("detached-body-val")
+	if err := d.SetSync(key, val); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	// Ordinary snapshot detaches its pooled snapshotBody on Close.
+	snap := d.AcquireSnapshot()
+	if snap == nil || snap.snapshotBody == nil {
+		t.Fatal("AcquireSnapshot returned nil handle or nil body")
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if snap.snapshotBody != nil {
+		t.Fatal("expected pooled snapshotBody to be detached after Close")
+	}
+	// Acquire/close another snapshot (reusing the pooled body) and verify stale
+	// handle remains permanently closed.
+	fresh := d.AcquireSnapshot()
+	if fresh == nil {
+		t.Fatal("fresh AcquireSnapshot returned nil")
+	}
+	if _, err := snap.GetAppend(key, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("stale snap.GetAppend err=%v want ErrClosed", err)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatalf("fresh.Close: %v", err)
+	}
+
+	// Concurrent GetAppend + Close must be -race clean with body detachment.
+	for iter := 0; iter < 100; iter++ {
+		s := d.AcquireSnapshot()
+		if s == nil {
+			t.Fatal("AcquireSnapshot returned nil")
+		}
+		var wg sync.WaitGroup
+		for r := 0; r < 6; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var buf [32]byte
+				for j := 0; j < 20; j++ {
+					got, getErr := s.GetAppend(key, buf[:0])
+					if getErr != nil {
+						if !errors.Is(getErr, ErrClosed) {
+							t.Errorf("GetAppend unexpected err: %v", getErr)
+						}
+						return
+					}
+					if string(got) != string(val) {
+						t.Errorf("GetAppend=%q want %q", got, val)
+					}
+				}
+			}()
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		wg.Wait()
+	}
 }

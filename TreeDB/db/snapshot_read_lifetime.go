@@ -52,6 +52,10 @@ func (s *Snapshot) beginRead() (int, error) {
 			}
 			return 0, ErrClosed
 		}
+		if s.snapshotBody == nil {
+			s.endRead(idx)
+			return 0, ErrClosed
+		}
 		return idx, nil
 	}
 	v := s.readState.Add(1)
@@ -59,6 +63,10 @@ func (s *Snapshot) beginRead() (int, error) {
 		if s.readState.Add(^uint64(0))&snapshotReadCountMask == 0 && !s.finalized.Load() {
 			_ = s.finalizeCloseIfUnreferenced()
 		}
+		return 0, ErrClosed
+	}
+	if s.snapshotBody == nil {
+		s.endRead(-1)
 		return 0, ErrClosed
 	}
 	if v&snapshotReadCountMask >= 2 && v&snapshotReadStripedBit == 0 && !s.noLazyStripes {

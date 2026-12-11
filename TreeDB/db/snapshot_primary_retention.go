@@ -37,7 +37,7 @@ func (s *Snapshot) AdoptPrimaryMetadataEnrollment(e *retainedalloc.Enrollment) e
 	}
 	s.iteratorMu.Lock()
 	defer s.iteratorMu.Unlock()
-	if s.closed.Load() || s.finalized.Load() || s.primaryMetadata != nil || s.primaryRoot == nil || !e.BelongsToPair(s.primaryRoot.arena.MetadataOwner(), s.db.valueLogIdentityPins.MetadataOwner()) {
+	if s.closed.Load() || s.finalized.Load() || s.snapshotBody == nil || s.primaryMetadata != nil || s.primaryRoot == nil || !e.BelongsToPair(s.primaryRoot.arena.MetadataOwner(), s.db.valueLogIdentityPins.MetadataOwner()) {
 		return ErrSnapshotCapacity
 	}
 	s.primaryMetadata = e
@@ -51,7 +51,7 @@ func (s *Snapshot) AdoptPrimaryMetadataEnrollment(e *retainedalloc.Enrollment) e
 func (s *Snapshot) ActivatePrimaryMetadataProducer() error {
 	s.iteratorMu.Lock()
 	defer s.iteratorMu.Unlock()
-	if s.closed.Load() || s.finalized.Load() {
+	if s.closed.Load() || s.finalized.Load() || s.snapshotBody == nil {
 		return ErrClosed
 	}
 	return s.primaryMetadata.ActivateProducer()

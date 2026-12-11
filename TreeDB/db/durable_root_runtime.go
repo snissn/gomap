@@ -591,13 +591,15 @@ func (db *DB) scanCandidateValueLogReferencesWithCountsAndLimitsV1(idx *indexGen
 		}
 		applyDurableRootCandidateStateV1(&candidateState, next)
 		recoverySnapshot := &Snapshot{
-			db:                db,
-			idx:               idx,
-			state:             &candidateState,
-			vlogManager:       db.valueLogManager,
-			vlogPinned:        set != nil,
-			reader:            newValueReader(set),
-			registryShardHint: snapshotShardHintUnset,
+			snapshotBody: &snapshotBody{
+				db:                db,
+				idx:               idx,
+				state:             &candidateState,
+				vlogManager:       db.valueLogManager,
+				vlogPinned:        set != nil,
+				reader:            newValueReader(set),
+				registryShardHint: snapshotShardHintUnset,
+			},
 		}
 		idx.retainWrapperBorrow()
 		recoverySnapshot.indexWrapperBorrowed = true
@@ -1842,9 +1844,11 @@ func (db *DB) captureRebuiltIndexDurableResourcesWithPackedSelectionV1(p *pager.
 		LeafGenerationStateVersion: db.leafGenerationStateVersion,
 	}
 	snapshot := &Snapshot{
-		db: db, idx: &indexGen{pager: p}, state: &state,
-		vlogManager: db.valueLogManager, vlogPinned: true, reader: newValueReader(set),
-		registryShardHint: snapshotShardHintUnset,
+		snapshotBody: &snapshotBody{
+			db: db, idx: &indexGen{pager: p}, state: &state,
+			vlogManager: db.valueLogManager, vlogPinned: true, reader: newValueReader(set),
+			registryShardHint: snapshotShardHintUnset,
+		},
 	}
 	references, scanErr := db.scanCandidateExternalReferencesV1(snapshot)
 	closeErr := snapshot.Close()

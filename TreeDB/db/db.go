@@ -1868,24 +1868,37 @@ type Options struct {
 // Snapshot pointers are single-use: after Close returns, callers must discard
 // the pointer and any later method call remains invalid even after subsequent
 // snapshots are acquired.
+//
+// The exported handle stays compact (~80 B) and unpooled so stale post-Close
+// aliases always observe ErrClosed without risking address reuse. Cold/heavy
+// state lives in *snapshotBody, which is pooled for ordinary snapshots and
+// detached only after all readers/iterators drain and cleanup succeeds.
 type Snapshot struct {
 	readState   atomic.Uint64
 	readStripes atomic.Pointer[snapshotReadStripes]
 	iteratorMu  sync.Mutex
-	closed      atomic.Bool
-	finalized   atomic.Bool
+	generation  atomic.Uint64
+	*snapshotBody
+	cleanupCompletion SnapshotCleanupCompletion
+	cleanupErr        error
 
+	closed    atomic.Bool
+	finalized atomic.Bool
+	// noLazyStripes keeps allocation-admitted/bounded snapshots unstriped so
+	// overlapping reads never trigger an un-admitted readStripes allocation.
+	noLazyStripes            bool
+	bodyPooled               bool
+	cleanupCompletionAdopted bool
+	cleanupFinished          bool
+}
+
+type snapshotBody struct {
 	indexWrapperBorrowed          bool
 	vlogWrapperBorrowed           bool
 	vlogPinned                    bool
 	foregroundReadMarked          bool
 	stableIndexCapture            bool
 	stableIndexCaptureTransferred bool
-	cleanupCompletionAdopted      bool
-	cleanupFinished               bool
-	// noLazyStripes keeps allocation-admitted/bounded snapshots unstriped so
-	// overlapping reads never trigger an un-admitted readStripes allocation.
-	noLazyStripes bool
 
 	db                     *DB
 	idx                    *indexGen
@@ -1896,7 +1909,6 @@ type Snapshot struct {
 	// registryShardHint is used to route reader registrations to a stable fast
 	// registry shard for this snapshot object across operations.
 	registryShardHint int
-	generation        atomic.Uint64
 	treePager         *pager.Pager
 	treeRoot          uint64
 	reader            valueReader
@@ -1924,9 +1936,6 @@ type Snapshot struct {
 	// The one transferred capture callback shares this actual finalizer; nil
 	// Close does not imply its retained state or metadata can be disposed.
 	stablePagerCompletion *stablePagerOwnedOperations
-	// The original finalizer owns this private consumer through actual cleanup.
-	cleanupCompletion SnapshotCleanupCompletion
-	cleanupErr        error
 
 	// A failed historical rebind retains both exact original root operands.
 	primaryRoot          *primaryStateRootV5
@@ -1940,13 +1949,20 @@ type Snapshot struct {
 	primaryFailure       primaryCleanupFailureV5
 }
 
+// boundedSnapshot pairs an exported Snapshot handle with its inline
+// snapshotBody in a single admitted allocation for bounded COW captures.
+type boundedSnapshot struct {
+	snap Snapshot
+	body snapshotBody
+}
+
 type snapshotRootTree struct {
 	root uint64
 	tree tree.Tree
 }
 
 func registryHintFromSnapshot(s *Snapshot) int {
-	if s == nil {
+	if s == nil || s.snapshotBody == nil {
 		return snapshotShardHintUnset
 	}
 	if s.registryShardHint != snapshotShardHintUnset {
@@ -2292,7 +2308,7 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 		return nil, ErrSnapshotCapacity
 	}
 	if admit != nil {
-		sizes := SnapshotAllocationSizes{Wrapper: uint64(unsafe.Sizeof(Snapshot{}))}
+		sizes := SnapshotAllocationSizes{Wrapper: uint64(unsafe.Sizeof(boundedSnapshot{}))}
 		sizes.RegistryMetadata = db.valueLogIdentityPins.MetadataOwner()
 		sizes.IdentityRegistry = db.valueLogIdentityPins
 		if state.primaryRoot != nil {
@@ -2317,7 +2333,11 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 		}
 	}
 	if snap == nil {
-		snap = db.snapPool.Get()
+		if bounded || admit != nil {
+			snap = newBoundedSnapshot()
+		} else {
+			snap = db.snapPool.Get()
+		}
 	}
 	if snap.registryShardHint == snapshotShardHintUnset {
 		snap.registryShardHint = registryHintFromSnapshot(snap)
@@ -2533,7 +2553,7 @@ func (s *Snapshot) MarkForegroundRead() {
 		return
 	}
 	s.iteratorMu.Lock()
-	if s.closed.Load() || s.foregroundReadMarked {
+	if s.closed.Load() || s.snapshotBody == nil || s.foregroundReadMarked {
 		s.iteratorMu.Unlock()
 		return
 	}
@@ -2554,8 +2574,11 @@ func (s *Snapshot) DetachForegroundRead() {
 		return
 	}
 	s.iteratorMu.Lock()
-	end := s.foregroundReadEnd
-	s.foregroundReadEnd = nil
+	var end func()
+	if s.snapshotBody != nil {
+		end = s.foregroundReadEnd
+		s.foregroundReadEnd = nil
+	}
 	s.iteratorMu.Unlock()
 	if end != nil {
 		end()
@@ -2602,6 +2625,24 @@ func (s *Snapshot) finalizeCloseRead(oneShot bool) error {
 }
 
 func (s *Snapshot) finalizeCloseReadLocked(oneShot bool) error {
+	if s.snapshotBody == nil {
+		if !s.finalized.CompareAndSwap(false, true) {
+			if !oneShot {
+				s.iteratorMu.Unlock()
+			}
+			return nil
+		}
+		s.cleanupFinished = true
+		completion := s.cleanupCompletion
+		s.cleanupCompletion = nil
+		if !oneShot {
+			s.iteratorMu.Unlock()
+		}
+		if completion != nil {
+			completion.SnapshotCleanupCompleted(nil)
+		}
+		return nil
+	}
 	if len(s.iterators) != 0 || !s.allReadStripesClosedAndZero() || !s.finalized.CompareAndSwap(false, true) {
 		if !oneShot {
 			s.iteratorMu.Unlock()
@@ -2731,17 +2772,25 @@ func (s *Snapshot) finalizeCloseReadLocked(oneShot bool) error {
 			generationMetadata.RemovePending(generationCharge)
 		}
 	}
+	var pooledBody *snapshotBody
 	// Publish actual completion after alias scrub and every original callback's
 	// available final action. Private postcapture refusal can adopt while this
 	// same finalizer is running, or consume its retained exact outcome afterward.
 	if !oneShot {
 		s.iteratorMu.Lock()
 	}
+	if err == nil && !oneShot && s.bodyPooled && s.snapshotBody != nil {
+		pooledBody = s.snapshotBody
+		s.snapshotBody = nil
+	}
 	s.cleanupFinished, s.cleanupErr = true, err
 	completion := s.cleanupCompletion
 	s.cleanupCompletion = nil
 	if !oneShot {
 		s.iteratorMu.Unlock()
+	}
+	if pooledBody != nil {
+		putSnapshotBody(pooledBody)
 	}
 	if completion != nil {
 		completion.SnapshotCleanupCompleted(err)

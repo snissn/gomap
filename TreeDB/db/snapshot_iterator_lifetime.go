@@ -40,7 +40,7 @@ func (s *Snapshot) bindNewIteratorAtGeneration(generation uint64, create func() 
 	}
 	s.iteratorMu.Lock()
 	defer s.iteratorMu.Unlock()
-	if s.closed.Load() || generation != s.generation.Load() {
+	if s.closed.Load() || s.snapshotBody == nil || generation != s.generation.Load() {
 		return nil, ErrClosed
 	}
 	return s.bindIteratorLocked(create())
@@ -64,6 +64,9 @@ func (s *Snapshot) bindIteratorLocked(inner iterator.UnsafeIterator) (iterator.U
 }
 
 func (s *Snapshot) invalidateBoundIteratorsLocked() {
+	if s.snapshotBody == nil {
+		return
+	}
 	for it := range s.iterators {
 		it.closed.Store(true)
 	}

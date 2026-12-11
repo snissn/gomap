@@ -132,7 +132,7 @@ func TestLeafGenerationMaintenanceLimitsCapturedFiles(t *testing.T) {
 	state := *snap.state
 	state.LeafGenerations = nil
 	state.ValueLogSet = &valuelog.Set{Files: map[uint32]*valuelog.File{1: {File: file}}}
-	captured := &Snapshot{state: &state, idx: snap.idx}
+	captured := &Snapshot{snapshotBody: &snapshotBody{state: &state, idx: snap.idx}}
 	limits := generousLeafGenerationMaintenanceLimits()
 	limits.NativeEntries = 1
 	limits.NativeBytes = int64(snap.idx.pager.PageCount())*page.PageSize + 8

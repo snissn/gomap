@@ -735,7 +735,7 @@ func TestSnapshotInlineRootCacheSurvivesOverflowUntilIteratorClose(t *testing.T)
 	if err = it.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if snap.rootTreeFirst[0].root != 0 || len(snap.rootTrees) != 0 || snap.db != nil {
+	if snap.snapshotBody != nil && (snap.rootTreeFirst[0].root != 0 || len(snap.rootTrees) != 0 || snap.db != nil) {
 		t.Fatal("root cache aliases survived final cleanup")
 	}
 }

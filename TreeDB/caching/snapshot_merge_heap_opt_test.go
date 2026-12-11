@@ -324,8 +324,45 @@ func TestSnapshotAcquireCloseConcurrentWithWritesFlushAndRotation(t *testing.T) 
 
 	wg.Wait()
 
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("final Checkpoint: %v", err)
+	}
 	if got := db.memtableViewReaders.Load(); got != 0 {
 		t.Fatalf("memtableViewReaders=%d want=0 after all snapshots closed", got)
+	}
+}
+
+func TestMemtableViewReaderRegisterUnregisterConcurrentNoLeak(t *testing.T) {
+	db := openTestCachingDBWithBackend(t, Options{
+		AllowUnsafe:    true,
+		DisableWAL:     true,
+		FlushThreshold: 1 << 20,
+		MemtableShards: 4,
+		MemtableMode:   "append_only",
+	})
+	view := db.memtables.Load()
+	if view == nil {
+		t.Fatal("initial memtable view is nil")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 2000; i++ {
+				db.registerMemtableViewReader(view)
+				db.unregisterMemtableViewReader(view)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := db.memtableViewReaders.Load(); got != 0 {
+		t.Fatalf("memtableViewReaders=%d want=0 after concurrent register/unregister", got)
+	}
+	if got := view.readerRefs.Load(); got != 0 {
+		t.Fatalf("view.readerRefs=%d want=0 after concurrent register/unregister", got)
 	}
 }
 

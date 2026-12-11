@@ -45,7 +45,7 @@ func TestRootPublicationSnapshotRetryRequiresExactCapturedCoverage(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	group := &RootPublicationBuildGroup{coordinator: c, acceptedPrefixCut: cut, capturedBasis: &Snapshot{state: &DBState{AppliedCommandLSN: 7}}}
+	group := &RootPublicationBuildGroup{coordinator: c, acceptedPrefixCut: cut, capturedBasis: &Snapshot{snapshotBody: &snapshotBody{state: &DBState{AppliedCommandLSN: 7}}}}
 	intent := commandWALBatchIntent{lsn: 8, coveredRange: [1]CommandWALLSNRange{{First: 8, Last: 8}}}
 	if !group.hasExactCapturedCoverage(&intent) {
 		t.Fatal("exact pre-assigned frozen coverage refused")

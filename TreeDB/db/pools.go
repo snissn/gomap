@@ -42,6 +42,7 @@ type SnapshotPool struct{}
 // pool. Exported Snapshot handles must never enter this pool.
 type oneShotRead struct {
 	snapshot Snapshot
+	body     snapshotBody
 	// Fixed synchronous successor storage belongs to this existing private read
 	// owner. It contains no borrowed page, value-reader or tree aliases.
 	successor     tree.OwnedSuccessorScratch
@@ -55,8 +56,36 @@ type oneShotRead struct {
 const dbOneShotReadCacheSlots = 8
 
 var oneShotReadPool = sync.Pool{New: func() any {
-	return &oneShotRead{snapshot: Snapshot{registryShardHint: snapshotShardHintUnset}}
+	r := &oneShotRead{body: snapshotBody{registryShardHint: snapshotShardHintUnset}}
+	r.snapshot.snapshotBody = &r.body
+	return r
 }}
+
+var snapshotBodyPool = sync.Pool{New: func() any {
+	return &snapshotBody{registryShardHint: snapshotShardHintUnset}
+}}
+
+func getSnapshotBody() *snapshotBody {
+	return snapshotBodyPool.Get().(*snapshotBody)
+}
+
+func putSnapshotBody(b *snapshotBody) {
+	if b == nil {
+		return
+	}
+	snapshotBodyPool.Put(b)
+}
+
+func newBoundedSnapshot() *Snapshot {
+	bs := &boundedSnapshot{
+		body: snapshotBody{registryShardHint: snapshotShardHintUnset},
+	}
+	bs.snap.snapshotBody = &bs.body
+	bs.snap.generation.Store(1)
+	bs.snap.closed.Store(true)
+	bs.snap.noLazyStripes = true
+	return &bs.snap
+}
 
 func (db *DB) getOneShotRead() *oneShotRead {
 	if db != nil {
@@ -366,7 +395,10 @@ func NewSnapshotPool() *SnapshotPool {
 }
 
 func (p *SnapshotPool) Get() *Snapshot {
-	s := &Snapshot{registryShardHint: snapshotShardHintUnset}
+	s := &Snapshot{
+		snapshotBody: getSnapshotBody(),
+		bodyPooled:   true,
+	}
 	// Newly allocated and not yet published: plain atomic stores avoid
 	// unnecessary mutex lock/unlock and RMW traffic on every snapshot capture.
 	s.generation.Store(1)
@@ -376,10 +408,24 @@ func (p *SnapshotPool) Get() *Snapshot {
 
 func (p *SnapshotPool) Put(s *Snapshot) {
 	p.putRead(s, false)
+	if s != nil && s.bodyPooled && s.snapshotBody != nil {
+		body := s.snapshotBody
+		s.snapshotBody = nil
+		putSnapshotBody(body)
+	}
 }
 
 func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 	if s == nil {
+		return
+	}
+	if s.snapshotBody == nil {
+		if !oneShot && !s.finalized.Load() {
+			s.iteratorMu.Lock()
+			s.markReadStripesClosed()
+			s.closed.Store(true)
+			s.iteratorMu.Unlock()
+		}
 		return
 	}
 	// Exported handles are never reused: scrub all tree/pager aliases before
@@ -409,6 +455,8 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 	s.state = nil
 	s.vlogManager = nil
 	s.vlogPinned = false
+	s.systemRootPublishEpoch = 0
+	s.stableIndexCaptureTransferred = false
 	s.leafGenerationIDs = nil
 	s.leafGenerationPinnedIDs = nil
 	if cap(s.leafGenerationRefs) > 0 {
