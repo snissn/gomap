@@ -1,14 +1,17 @@
 package objstore_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1203,6 +1206,618 @@ func BenchmarkBuildSplitSetFromParquet(b *testing.B) {
 			NumSplits: 4,
 			BlockRows: 4096,
 			SortKeys: []objstore.ParquetSplitSortKey{
+				{Column: "ServiceName", Desc: false},
+				{Column: "Timestamp", Desc: true},
+			},
+			TimestampColumn: "Timestamp",
+			PartitionColumn: "ServiceName",
+			TextIndexColumn: "Body",
+			TextIndexOptions: collections.TextV3WriterOptions{
+				Analyzer:                    collections.TextAnalyzerSplitByNonAlpha,
+				StorePositions:              true,
+				CompressPositionsBitPack256: true,
+				BuildLexiconBlockFilter:     true,
+			},
+			AutoCodecProfile: collections.AutoCodecBalanced,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		lastStats = st
+	}
+	b.StopTimer()
+
+	elapsed := b.Elapsed().Seconds()
+	if elapsed > 0 {
+		b.ReportMetric(float64(numRows*b.N)/elapsed, "rows/s")
+	}
+	if lastStats != nil {
+		b.ReportMetric(float64(lastStats.ColumnSplitBytes), "tcs_bytes")
+		b.ReportMetric(float64(lastStats.TextV3Bytes), "t3ix_bytes")
+		b.ReportMetric(float64(lastStats.InputParquetBytes), "pq_bytes")
+		if lastStats.InputParquetBytes > 0 {
+			b.ReportMetric(float64(lastStats.ColumnSplitBytes)/float64(lastStats.InputParquetBytes), "tcs/pq_ratio")
+		}
+		b.ReportMetric(float64(lastStats.CodecCounts[collections.AutoBlockCodecRaw]), "blocks_raw")
+		b.ReportMetric(float64(lastStats.CodecCounts[collections.AutoBlockCodecMinLZ]), "blocks_minlz")
+		b.ReportMetric(float64(lastStats.CodecCounts[collections.AutoBlockCodecZSTD]), "blocks_zstd")
+	}
+}
+
+func TestParquetSplitBuilder_ParallelStreamingParityAndServicesIndependence(t *testing.T) {
+	ctx := context.Background()
+	pqDir := t.TempDir()
+	// 4 files x 3 row groups x 150 rows = 1,800 rows (12 row groups of 150 rows each).
+	allRows, pattern := generateOTelParquetDataset(t, pqDir, 4, 3, 150)
+	if len(allRows) != 1800 {
+		t.Fatalf("generated %d rows, want 1800", len(allRows))
+	}
+
+	const minuteNS = int64(60_000_000_000)
+	schema := []collections.ColumnSplitColumnSpec{
+		{Name: "Timestamp", Type: collections.ColumnSplitInt64, BucketDiv: minuteNS, CodecProfile: collections.AutoCodecSpeed, HasCodecProfile: true},
+		{Name: "ObservedTimestamp", Type: collections.ColumnSplitInt64},
+		{Name: "TraceId", Type: collections.ColumnSplitString},
+		{Name: "SpanId", Type: collections.ColumnSplitString},
+		{Name: "TraceFlags", Type: collections.ColumnSplitUint8},
+		{Name: "SeverityText", Type: collections.ColumnSplitDictString, BuildRLE: true, BoundsUint8Column: "SeverityNumber"},
+		{Name: "SeverityNumber", Type: collections.ColumnSplitUint8},
+		{Name: "ServiceName", Type: collections.ColumnSplitDictString, BuildRLE: true, BuildPartitionRanges: true, PartitionKeyColumn: "Timestamp"},
+		{Name: "Body", Type: collections.ColumnSplitString},
+		{Name: "ResourceSchemaUrl", Type: collections.ColumnSplitString},
+		{Name: "ResourceAttributes", Type: collections.ColumnSplitStringMap},
+		{Name: "ScopeSchemaUrl", Type: collections.ColumnSplitString},
+		{Name: "ScopeName", Type: collections.ColumnSplitDictString},
+		{Name: "ScopeVersion", Type: collections.ColumnSplitDictString},
+		{Name: "ScopeAttributes", Type: collections.ColumnSplitStringMap},
+		{Name: "LogAttributes", Type: collections.ColumnSplitStringMap},
+	}
+
+	var wantPhrase, wantInfix uint64
+	for _, r := range allRows {
+		if strings.Contains(r.Body, "upstream connection timeout") {
+			wantPhrase++
+		}
+		if strings.Contains(r.Body, "checkoutflow") {
+			wantInfix++
+		}
+	}
+
+	cases := []struct {
+		name      string
+		numSplits int
+		within    []objstore.ParquetSplitSortKey
+	}{
+		{
+			name:      "CleanRGBoundaries_Sorted",
+			numSplits: 4, // 450 rows/split == 3 RGs == 1 file per split
+			within: []objstore.ParquetSplitSortKey{
+				{Column: "ServiceName", Desc: false},
+				{Column: "Timestamp", Desc: true},
+			},
+		},
+		{
+			name:      "CleanRGBoundaries_Unsorted",
+			numSplits: 4, // exercises identity-order zero-copy path
+			within:    nil,
+		},
+		{
+			name:      "MixedStraddlingUnits",
+			numSplits: 8, // 225 rows/split -> 4 parallel 2-split straddling units
+			within: []objstore.ParquetSplitSortKey{
+				{Column: "ServiceName", Desc: false},
+				{Column: "Timestamp", Desc: true},
+			},
+		},
+		{
+			name:      "AllStraddlingSingleUnit",
+			numSplits: 5, // 360 rows/split -> straddles across RGs
+			within: []objstore.ParquetSplitSortKey{
+				{Column: "ServiceName", Desc: false},
+				{Column: "Timestamp", Desc: true},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b1, err := objstore.NewFSBackend(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewFSBackend(1): %v", err)
+			}
+			b4, err := objstore.NewFSBackend(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewFSBackend(4): %v", err)
+			}
+
+			makeOpts := func(conc int) objstore.ParquetSplitBuildOptions {
+				return objstore.ParquetSplitBuildOptions{
+					SetID:               "parity-" + tc.name,
+					Schema:              schema,
+					NumSplits:           tc.numSplits,
+					BlockRows:           128,
+					WithinSplitSortKeys: tc.within,
+					TimestampColumn:     "Timestamp",
+					PartitionColumn:     "ServiceName",
+					TextIndexColumn:     "Body",
+					TextIndexOptions: collections.TextV3WriterOptions{
+						Analyzer:                    collections.TextAnalyzerSplitByNonAlpha,
+						StorePositions:              true,
+						CompressPositionsBitPack256: true,
+						BuildLexiconBlockFilter:     true,
+					},
+					ColdColumns:      []string{"ResourceAttributes", "ScopeAttributes", "LogAttributes"},
+					AutoCodecProfile: collections.AutoCodecBalanced,
+					Concurrency:      conc,
+				}
+			}
+
+			m1, err := objstore.BuildSplitSetFromParquet(ctx, b1, "ds", []string{pattern}, makeOpts(1))
+			if err != nil {
+				t.Fatalf("Build(conc=1): %v", err)
+			}
+			m4, err := objstore.BuildSplitSetFromParquet(ctx, b4, "ds", []string{pattern}, makeOpts(4))
+			if err != nil {
+				t.Fatalf("Build(conc=4): %v", err)
+			}
+
+			// Force GC to ensure SplitDescriptor.Services remains intact and
+			// independent after per-split ingest tables are reclaimed.
+			runtime.GC()
+
+			// 1. Assert bit-for-bit identical SplitSetManifest and asset SHA-256 hashes.
+			if m1.TotalRows != uint64(len(allRows)) || m4.TotalRows != m1.TotalRows {
+				t.Fatalf("TotalRows mismatch: m1=%d m4=%d want=%d", m1.TotalRows, m4.TotalRows, len(allRows))
+			}
+			if m1.TotalBytes != m4.TotalBytes {
+				t.Fatalf("TotalBytes mismatch: m1=%d m4=%d", m1.TotalBytes, m4.TotalBytes)
+			}
+			if len(m1.Splits) != tc.numSplits || len(m4.Splits) != tc.numSplits {
+				t.Fatalf("Splits len mismatch: m1=%d m4=%d want=%d", len(m1.Splits), len(m4.Splits), tc.numSplits)
+			}
+
+			// Verify Services slices are sorted, unique, identical, and independent across splits.
+			for i := range m1.Splits {
+				s1, s4 := m1.Splits[i], m4.Splits[i]
+				if s1.SplitID != s4.SplitID || s1.Prefix != s4.Prefix || s1.RowCount != s4.RowCount ||
+					s1.MinTimestamp != s4.MinTimestamp || s1.MaxTimestamp != s4.MaxTimestamp || s1.TotalBytes != s4.TotalBytes {
+					t.Fatalf("split %d descriptor mismatch:\n  m1=%+v\n  m4=%+v", i, s1, s4)
+				}
+				if !slices.Equal(s1.Services, s4.Services) {
+					t.Fatalf("split %d Services mismatch: m1=%v m4=%v", i, s1.Services, s4.Services)
+				}
+				if !slices.IsSorted(s4.Services) {
+					t.Fatalf("split %d Services not sorted: %v", i, s4.Services)
+				}
+				if len(s1.Assets) != len(s4.Assets) {
+					t.Fatalf("split %d assets len mismatch: %d vs %d", i, len(s1.Assets), len(s4.Assets))
+				}
+				for ai := range s1.Assets {
+					if s1.Assets[ai] != s4.Assets[ai] {
+						t.Fatalf("split %d asset %d mismatch:\n  m1=%+v\n  m4=%+v", i, ai, s1.Assets[ai], s4.Assets[ai])
+					}
+				}
+			}
+
+			// Mutating a cloned manifest's Services slice must not affect m4.
+			savedSvc0 := slices.Clone(m4.Splits[0].Services)
+			if len(m1.Splits[0].Services) > 0 {
+				m1.Splits[0].Services[0] = "mutated-service"
+			}
+			if !slices.Equal(m4.Splits[0].Services, savedSvc0) {
+				t.Fatalf("m4 Services unexpectedly affected by m1 mutation")
+			}
+
+			// 2. Open both SplitSets and assert identical T3CS column contents & T3IX search hits.
+			h1, err := objstore.OpenSplitSet(ctx, "", b1, "ds", objstore.SplitSetOpenOptions{
+				OpenSplits:  true,
+				OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+			})
+			if err != nil {
+				t.Fatalf("OpenSplitSet(1): %v", err)
+			}
+			defer func() { _ = h1.Close() }()
+
+			h4, err := objstore.OpenSplitSet(ctx, "", b4, "ds", objstore.SplitSetOpenOptions{
+				OpenSplits:  true,
+				OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+			})
+			if err != nil {
+				t.Fatalf("OpenSplitSet(4): %v", err)
+			}
+			defer func() { _ = h4.Close() }()
+
+			phraseExpr := collections.TextV3Phrase([]string{"upstream", "connection", "timeout"}, 0)
+			infixExpr := collections.TextV3Infix("checkoutflow")
+
+			var gotPhrase, gotInfix uint64
+			var totalRowsRead uint64
+			for si := range h1.Splits() {
+				e1, e4 := h1.Splits()[si], h4.Splits()[si]
+				hot1, err := objstore.OpenSplitColumnSplit(e1, objstore.ColumnSplitAssetName)
+				if err != nil {
+					t.Fatalf("open hot1 split %d: %v", si, err)
+				}
+				hot4, err := objstore.OpenSplitColumnSplit(e4, objstore.ColumnSplitAssetName)
+				if err != nil {
+					t.Fatalf("open hot4 split %d: %v", si, err)
+				}
+				cold1, err := objstore.OpenSplitColumnSplit(e1, objstore.ColdColumnSplitAssetName)
+				if err != nil {
+					t.Fatalf("open cold1 split %d: %v", si, err)
+				}
+				cold4, err := objstore.OpenSplitColumnSplit(e4, objstore.ColdColumnSplitAssetName)
+				if err != nil {
+					t.Fatalf("open cold4 split %d: %v", si, err)
+				}
+				if hot1.RowCount() != hot4.RowCount() || cold1.RowCount() != cold4.RowCount() || hot1.RowCount() != cold1.RowCount() {
+					t.Fatalf("split %d row count mismatch: hot1=%d hot4=%d cold1=%d cold4=%d",
+						si, hot1.RowCount(), hot4.RowCount(), cold1.RowCount(), cold4.RowCount())
+				}
+
+				sh1, sh4 := hot1.NewSession(), hot4.NewSession()
+				sc1, sc4 := cold1.NewSession(), cold4.NewSession()
+				seenServices := make(map[string]struct{})
+				for d := uint32(0); d < hot1.RowCount(); d++ {
+					ts1, _ := sh1.Int64("Timestamp", d)
+					ts4, _ := sh4.Int64("Timestamp", d)
+					ots1, _ := sh1.Int64("ObservedTimestamp", d)
+					ots4, _ := sh4.Int64("ObservedTimestamp", d)
+					tf1, _ := sh1.Uint8("TraceFlags", d)
+					tf4, _ := sh4.Uint8("TraceFlags", d)
+					sn1, _ := sh1.Uint8("SeverityNumber", d)
+					sn4, _ := sh4.Uint8("SeverityNumber", d)
+					svc1, _ := sh1.String("ServiceName", d)
+					svc4, _ := sh4.String("ServiceName", d)
+					sev1, _ := sh1.String("SeverityText", d)
+					sev4, _ := sh4.String("SeverityText", d)
+					body1, _ := sh1.String("Body", d)
+					body4, _ := sh4.String("Body", d)
+					tr1, _ := sh1.String("TraceId", d)
+					tr4, _ := sh4.String("TraceId", d)
+					if ts1 != ts4 || ots1 != ots4 || tf1 != tf4 || sn1 != sn4 ||
+						svc1 != svc4 || sev1 != sev4 || body1 != body4 || tr1 != tr4 {
+						t.Fatalf("split %d doc %d hot column mismatch between conc=1 and conc=4", si, d)
+					}
+					seenServices[svc4] = struct{}{}
+
+					for _, mapCol := range []string{"ResourceAttributes", "ScopeAttributes", "LogAttributes"} {
+						mp1, err1 := sc1.StringMap(mapCol, d)
+						mp4, err4 := sc4.StringMap(mapCol, d)
+						if err1 != nil || err4 != nil || !maps.Equal(mp1, mp4) {
+							t.Fatalf("split %d doc %d %s mismatch: err=(%v,%v) map1=%v map4=%v", si, d, mapCol, err1, err4, mp1, mp4)
+						}
+					}
+				}
+				// Verify Services descriptor exactly equals the split's distinct ServiceName set.
+				if len(seenServices) != len(e4.Descriptor.Services) {
+					t.Fatalf("split %d Services count=%d want %d", si, len(e4.Descriptor.Services), len(seenServices))
+				}
+				for _, svc := range e4.Descriptor.Services {
+					if _, ok := seenServices[svc]; !ok {
+						t.Fatalf("split %d unexpected service %q in descriptor", si, svc)
+					}
+				}
+
+				txt1, err := objstore.OpenSplitTextV3(e1, objstore.TextV3AssetName)
+				if err != nil {
+					t.Fatalf("open txt1 split %d: %v", si, err)
+				}
+				txt4, err := objstore.OpenSplitTextV3(e4, objstore.TextV3AssetName)
+				if err != nil {
+					t.Fatalf("open txt4 split %d: %v", si, err)
+				}
+				p1, err := txt1.CountWithOptions(phraseExpr, collections.TextV3ExecOptions{})
+				if err != nil {
+					t.Fatalf("txt1 phrase: %v", err)
+				}
+				p4, err := txt4.CountWithOptions(phraseExpr, collections.TextV3ExecOptions{})
+				if err != nil {
+					t.Fatalf("txt4 phrase: %v", err)
+				}
+				if p1 != p4 {
+					t.Fatalf("split %d phrase count mismatch: %d vs %d", si, p1, p4)
+				}
+				i1, err := txt1.CountWithOptions(infixExpr, collections.TextV3ExecOptions{})
+				if err != nil {
+					t.Fatalf("txt1 infix: %v", err)
+				}
+				i4, err := txt4.CountWithOptions(infixExpr, collections.TextV3ExecOptions{})
+				if err != nil {
+					t.Fatalf("txt4 infix: %v", err)
+				}
+				if i1 != i4 {
+					t.Fatalf("split %d infix count mismatch: %d vs %d", si, i1, i4)
+				}
+				gotPhrase += p4
+				gotInfix += i4
+				totalRowsRead += uint64(hot4.RowCount())
+			}
+
+			if totalRowsRead != uint64(len(allRows)) {
+				t.Fatalf("totalRowsRead=%d want %d", totalRowsRead, len(allRows))
+			}
+			if gotPhrase != wantPhrase || gotInfix != wantInfix {
+				t.Fatalf("T3IX hits mismatch: phrase=%d/%d infix=%d/%d", gotPhrase, wantPhrase, gotInfix, wantInfix)
+			}
+		})
+	}
+}
+
+type allTypesNullableParquetRow struct {
+	TSMillis int64             `parquet:"ts_millis,timestamp(millisecond)"`
+	TSMicros int64             `parquet:"ts_micros,timestamp(microsecond)"`
+	OptI64   *int64            `parquet:"opt_i64,optional"`
+	OptI32   *int32            `parquet:"opt_i32,optional"`
+	OptU8    *uint8            `parquet:"opt_u8,optional"`
+	OptBool  *bool             `parquet:"opt_bool,optional"`
+	OptStr   *string           `parquet:"opt_str,optional"`
+	DictStr  *string           `parquet:"dict_str,optional,dict"`
+	OptBytes []byte            `parquet:"opt_bytes,optional"`
+	Fixed    [8]byte           `parquet:"fixed"`
+	F32      float32           `parquet:"f32"`
+	F64      float64           `parquet:"f64"`
+	Attrs    map[string]string `parquet:"attrs,optional"`
+}
+
+func TestParquetSplitBuilder_DirectColumnarAllTypesAndNulls(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "all_types.parquet")
+
+	i64Ptr := func(v int64) *int64 { return &v }
+	i32Ptr := func(v int32) *int32 { return &v }
+	u8Ptr := func(v uint8) *uint8 { return &v }
+	boolPtr := func(v bool) *bool { return &v }
+	strPtr := func(v string) *string { return &v }
+
+	// RG 0: all optional fields NULL (exercises all-null page fast path).
+	rg0 := []allTypesNullableParquetRow{
+		{TSMillis: 1_700_000_000_000, TSMicros: 1_700_000_000_000_000, Fixed: [8]byte{'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'}, F32: 1.5, F64: 2.25},
+		{TSMillis: 1_700_000_001_000, TSMicros: 1_700_000_001_000_000, Fixed: [8]byte{'0', '1', '2', '3', '4', '5', '6', '7'}, F32: -3.5, F64: 4.75},
+	}
+	// RG 1: mixed nulls and non-nulls, dict strings, maps (nil, empty, multi-key).
+	rg1 := []allTypesNullableParquetRow{
+		{
+			TSMillis: 1_700_000_002_000,
+			TSMicros: 1_700_000_002_500_000,
+			OptI64:   i64Ptr(-42),
+			OptI32:   i32Ptr(1234),
+			OptU8:    u8Ptr(7),
+			OptBool:  boolPtr(true),
+			OptStr:   strPtr("hello"),
+			DictStr:  strPtr("svc-a"),
+			OptBytes: []byte{0xde, 0xad, 0xbe, 0xef},
+			Fixed:    [8]byte{'f', 'i', 'x', 'e', 'd', '0', '0', '1'},
+			F32:      0.5,
+			F64:      10.125,
+			Attrs:    map[string]string{"k1": "v1", "k2": "v2"},
+		},
+		{
+			TSMillis: 1_700_000_003_000,
+			TSMicros: 1_700_000_003_250_000,
+			OptI64:   nil,
+			OptI32:   nil,
+			OptU8:    nil,
+			OptBool:  boolPtr(false),
+			OptStr:   nil,
+			DictStr:  nil,
+			OptBytes: nil,
+			Fixed:    [8]byte{'f', 'i', 'x', 'e', 'd', '0', '0', '2'},
+			F32:      2.0,
+			F64:      -8.5,
+			Attrs:    map[string]string{},
+		},
+		{
+			TSMillis: 1_700_000_004_000,
+			TSMicros: 1_700_000_004_750_000,
+			OptI64:   i64Ptr(999_999),
+			OptI32:   i32Ptr(-9),
+			OptU8:    u8Ptr(255),
+			OptBool:  nil,
+			OptStr:   strPtr("world"),
+			DictStr:  strPtr("svc-a"),
+			OptBytes: []byte("xyz"),
+			Fixed:    [8]byte{'f', 'i', 'x', 'e', 'd', '0', '0', '3'},
+			F32:      3.25,
+			F64:      0,
+			Attrs:    nil,
+		},
+	}
+
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	w := parquet.NewGenericWriter[allTypesNullableParquetRow](f)
+	if _, err := w.Write(rg0); err != nil {
+		_ = f.Close()
+		t.Fatalf("write rg0: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
+		t.Fatalf("flush rg0: %v", err)
+	}
+	if _, err := w.Write(rg1); err != nil {
+		_ = f.Close()
+		t.Fatalf("write rg1: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("close writer: %v", err)
+	}
+	_ = f.Close()
+
+	schema := []collections.ColumnSplitColumnSpec{
+		{Name: "ts_millis", Type: collections.ColumnSplitInt64},
+		{Name: "ts_micros", Type: collections.ColumnSplitInt64},
+		{Name: "opt_i64", Type: collections.ColumnSplitInt64},
+		{Name: "opt_i32", Type: collections.ColumnSplitInt64},
+		{Name: "opt_u8", Type: collections.ColumnSplitUint8},
+		{Name: "opt_bool", Type: collections.ColumnSplitUint8},
+		{Name: "opt_str", Type: collections.ColumnSplitString},
+		{Name: "dict_str", Type: collections.ColumnSplitDictString},
+		{Name: "opt_bytes", Type: collections.ColumnSplitBytes},
+		{Name: "fixed", Type: collections.ColumnSplitString},
+		{Name: "f32", Type: collections.ColumnSplitString},
+		{Name: "f64", Type: collections.ColumnSplitString},
+		{Name: "attrs", Type: collections.ColumnSplitStringMap},
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	if _, err := objstore.BuildSplitSetFromParquet(ctx, fsBackend, "alltypes", []string{p}, objstore.ParquetSplitBuildOptions{
+		Schema:          schema,
+		NumSplits:       1,
+		TimestampColumn: "ts_millis",
+		PartitionColumn: "dict_str",
+	}); err != nil {
+		t.Fatalf("BuildSplitSetFromParquet: %v", err)
+	}
+
+	h, err := objstore.OpenSplitSet(ctx, "", fsBackend, "alltypes", objstore.SplitSetOpenOptions{
+		OpenSplits:  true,
+		OpenOptions: objstore.OpenOptions{DisableDataCache: true},
+	})
+	if err != nil {
+		t.Fatalf("OpenSplitSet: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	cr, err := objstore.OpenSplitColumnSplit(h.Splits()[0], "")
+	if err != nil {
+		t.Fatalf("OpenSplitColumnSplit: %v", err)
+	}
+	if cr.RowCount() != 5 {
+		t.Fatalf("RowCount=%d want 5", cr.RowCount())
+	}
+	sess := cr.NewSession()
+
+	// Row 0 (all-null optional RG):
+	if got, _ := sess.Int64("ts_millis", 0); got != 1_700_000_000_000*1_000_000 {
+		t.Fatalf("row 0 ts_millis=%d", got)
+	}
+	if got, _ := sess.Int64("ts_micros", 0); got != 1_700_000_000_000_000*1_000 {
+		t.Fatalf("row 0 ts_micros=%d", got)
+	}
+	if got, _ := sess.Int64("opt_i64", 0); got != 0 {
+		t.Fatalf("row 0 opt_i64=%d want 0", got)
+	}
+	if got, _ := sess.String("dict_str", 0); got != "" {
+		t.Fatalf("row 0 dict_str=%q want empty", got)
+	}
+	if got, _ := sess.String("fixed", 0); got != "abcdefgh" {
+		t.Fatalf("row 0 fixed=%q want abcdefgh", got)
+	}
+	if got, _ := sess.String("f32", 0); got != "1.5" {
+		t.Fatalf("row 0 f32=%q want 1.5", got)
+	}
+
+	// Row 2 (populated row in RG 1):
+	if got, _ := sess.Int64("opt_i64", 2); got != -42 {
+		t.Fatalf("row 2 opt_i64=%d want -42", got)
+	}
+	if got, _ := sess.Int64("opt_i32", 2); got != 1234 {
+		t.Fatalf("row 2 opt_i32=%d want 1234", got)
+	}
+	if got, _ := sess.Uint8("opt_u8", 2); got != 7 {
+		t.Fatalf("row 2 opt_u8=%d want 7", got)
+	}
+	if got, _ := sess.Uint8("opt_bool", 2); got != 1 {
+		t.Fatalf("row 2 opt_bool=%d want 1", got)
+	}
+	if got, _ := sess.String("opt_str", 2); got != "hello" {
+		t.Fatalf("row 2 opt_str=%q want hello", got)
+	}
+	if got, _ := sess.String("dict_str", 2); got != "svc-a" {
+		t.Fatalf("row 2 dict_str=%q want svc-a", got)
+	}
+	if got, _ := sess.Bytes("opt_bytes", 2); !bytes.Equal(got, []byte{0xde, 0xad, 0xbe, 0xef}) {
+		t.Fatalf("row 2 opt_bytes=%x", got)
+	}
+	if got, _ := sess.StringMap("attrs", 2); !maps.Equal(got, map[string]string{"k1": "v1", "k2": "v2"}) {
+		t.Fatalf("row 2 attrs=%v", got)
+	}
+
+	// Row 3 (nulls & empty map in RG 1):
+	if got, _ := sess.Uint8("opt_bool", 3); got != 0 {
+		t.Fatalf("row 3 opt_bool=%d want 0", got)
+	}
+	if got, _ := sess.String("dict_str", 3); got != "" {
+		t.Fatalf("row 3 dict_str=%q want empty", got)
+	}
+	if got, _ := sess.StringMap("attrs", 3); len(got) != 0 {
+		t.Fatalf("row 3 attrs=%v want empty", got)
+	}
+
+	// Row 4 (non-null + nil map in RG 1):
+	if got, _ := sess.Int64("opt_i64", 4); got != 999_999 {
+		t.Fatalf("row 4 opt_i64=%d want 999999", got)
+	}
+	if got, _ := sess.Uint8("opt_u8", 4); got != 255 {
+		t.Fatalf("row 4 opt_u8=%d want 255", got)
+	}
+	if got, _ := sess.String("dict_str", 4); got != "svc-a" {
+		t.Fatalf("row 4 dict_str=%q want svc-a", got)
+	}
+	if got, _ := sess.StringMap("attrs", 4); len(got) != 0 {
+		t.Fatalf("row 4 attrs=%v want empty", got)
+	}
+
+	// Verify context cancellation fails cleanly.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := objstore.BuildSplitSetFromParquet(cancelCtx, fsBackend, "canceled", []string{p}, objstore.ParquetSplitBuildOptions{
+		Schema:      schema,
+		NumSplits:   2,
+		Concurrency: 2,
+	}); err == nil {
+		t.Fatalf("expected error on canceled context")
+	}
+}
+
+func BenchmarkBuildSplitSetFromParquet_Streaming100k(b *testing.B) {
+	ctx := context.Background()
+	pqDir := b.TempDir()
+	// 8 files x 2 row groups x 6,250 rows = 100,000 OTel rows, 16 columns.
+	allRows, pattern := generateOTelParquetDataset(b, pqDir, 8, 2, 6250)
+	numRows := len(allRows)
+
+	const minuteNS = int64(60_000_000_000)
+	schema := []collections.ColumnSplitColumnSpec{
+		{Name: "Timestamp", Type: collections.ColumnSplitInt64, BucketDiv: minuteNS, CodecProfile: collections.AutoCodecSpeed, HasCodecProfile: true},
+		{Name: "ObservedTimestamp", Type: collections.ColumnSplitInt64},
+		{Name: "TraceId", Type: collections.ColumnSplitString},
+		{Name: "SpanId", Type: collections.ColumnSplitString},
+		{Name: "TraceFlags", Type: collections.ColumnSplitUint8},
+		{Name: "SeverityText", Type: collections.ColumnSplitDictString, BuildRLE: true, BoundsUint8Column: "SeverityNumber"},
+		{Name: "SeverityNumber", Type: collections.ColumnSplitUint8},
+		{Name: "ServiceName", Type: collections.ColumnSplitDictString, BuildRLE: true, BuildPartitionRanges: true, PartitionKeyColumn: "Timestamp"},
+		{Name: "Body", Type: collections.ColumnSplitString},
+		{Name: "ResourceSchemaUrl", Type: collections.ColumnSplitString},
+		{Name: "ResourceAttributes", Type: collections.ColumnSplitStringMap},
+		{Name: "ScopeSchemaUrl", Type: collections.ColumnSplitString},
+		{Name: "ScopeName", Type: collections.ColumnSplitDictString},
+		{Name: "ScopeVersion", Type: collections.ColumnSplitDictString},
+		{Name: "ScopeAttributes", Type: collections.ColumnSplitStringMap},
+		{Name: "LogAttributes", Type: collections.ColumnSplitStringMap},
+	}
+
+	var lastStats *objstore.ParquetSplitBuildStats
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		fsBackend, err := objstore.NewFSBackend(b.TempDir())
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, st, err := objstore.BuildSplitSetFromParquetWithStats(ctx, fsBackend, "bench-stream-100k", []string{pattern}, objstore.ParquetSplitBuildOptions{
+			Schema:    schema,
+			NumSplits: 8,
+			BlockRows: 4096,
+			SortKeys:  nil, // streaming mode
+			WithinSplitSortKeys: []objstore.ParquetSplitSortKey{
 				{Column: "ServiceName", Desc: false},
 				{Column: "Timestamp", Desc: true},
 			},
