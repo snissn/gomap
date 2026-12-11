@@ -45,18 +45,25 @@ func (s *commandWALSeenLSNSet) addSingle(lsn uint64) bool {
 		return false
 	}
 	if i > 0 && s.ranges[i-1].last < math.MaxUint64 && s.ranges[i-1].last+1 == lsn {
-		s.ranges[i-1].last = lsn
-		if i < len(s.ranges) && s.ranges[i-1].last < math.MaxUint64 && s.ranges[i-1].last+1 == s.ranges[i].first {
-			s.ranges[i-1].last = s.ranges[i].last
-			s.ranges = append(s.ranges[:i], s.ranges[i+1:]...)
+		if i < len(s.ranges) && lsn < math.MaxUint64 && lsn+1 == s.ranges[i].first {
+			if len(s.ranges) <= 64 {
+				s.ranges[i-1].last = s.ranges[i].last
+				s.ranges = append(s.ranges[:i], s.ranges[i+1:]...)
+				s.count++
+				return true
+			}
+		} else {
+			s.ranges[i-1].last = lsn
+			s.count++
+			return true
 		}
-		s.count++
-		return true
 	}
 	if i < len(s.ranges) && lsn < math.MaxUint64 && lsn+1 == s.ranges[i].first {
-		s.ranges[i].first = lsn
-		s.count++
-		return true
+		if i == 0 || s.ranges[i-1].last < lsn-1 {
+			s.ranges[i].first = lsn
+			s.count++
+			return true
+		}
 	}
 	if len(s.ranges) == 0 && len(s.singles) == 0 {
 		s.ranges = append(s.ranges, commandWALSeenLSNRange{first: lsn, last: lsn})
@@ -129,19 +136,19 @@ func (s *commandWALSeenLSNSet) mergeFiltered(other *commandWALSeenLSNSet, floor,
 	if other == nil || other.count == 0 {
 		return 0, true
 	}
-	for _, r := range other.ranges {
-		lo, hi := r.first, r.last
-		if floor != 0 && lo <= floor {
-			if floor == math.MaxUint64 {
-				continue
+	if len(other.ranges) > 0 {
+		if len(s.ranges) == 0 || len(other.ranges) == 1 {
+			for _, r := range other.ranges {
+				lo, hi, keep := clampLSNRange(r, floor, maxLSN)
+				if !keep {
+					continue
+				}
+				if dup, added := s.addRange(lo, hi); !added {
+					return dup, false
+				}
 			}
-			lo = floor + 1
-		}
-		if maxLSN != 0 && hi > maxLSN {
-			hi = maxLSN
-		}
-		if lo <= hi {
-			if dup, added := s.addRange(lo, hi); !added {
+		} else {
+			if dup, mergedOK := s.mergeRangesLinear(other.ranges, floor, maxLSN); !mergedOK {
 				return dup, false
 			}
 		}
@@ -153,5 +160,88 @@ func (s *commandWALSeenLSNSet) mergeFiltered(other *commandWALSeenLSNSet, floor,
 			}
 		}
 	}
+	return 0, true
+}
+
+func clampLSNRange(r commandWALSeenLSNRange, floor, maxLSN uint64) (lo, hi uint64, keep bool) {
+	lo, hi = r.first, r.last
+	if floor != 0 && lo <= floor {
+		if floor == math.MaxUint64 {
+			return 0, 0, false
+		}
+		lo = floor + 1
+	}
+	if maxLSN != 0 && hi > maxLSN {
+		hi = maxLSN
+	}
+	return lo, hi, lo <= hi
+}
+
+// mergeRangesLinear merges two sorted, disjoint interval slices in O(N+M) time
+// without quadratic slice shifts, rejecting any overlap with s.ranges or
+// s.singles before mutating s.
+func (s *commandWALSeenLSNSet) mergeRangesLinear(other []commandWALSeenLSNRange, floor, maxLSN uint64) (dupLSN uint64, ok bool) {
+	// Check every existing single against the filtered incoming ranges via
+	// binary search in O(|s.singles| * log |other|) before allocating/mutating.
+	if len(s.singles) > 0 {
+		for lsn := range s.singles {
+			if (floor != 0 && lsn <= floor) || (maxLSN != 0 && lsn > maxLSN) {
+				continue
+			}
+			idx := sort.Search(len(other), func(k int) bool {
+				return other[k].last >= lsn
+			})
+			if idx < len(other) && other[idx].first <= lsn {
+				return lsn, false
+			}
+		}
+	}
+	merged := make([]commandWALSeenLSNRange, 0, len(s.ranges)+len(other))
+	var addedCount uint64
+	appendNext := func(r commandWALSeenLSNRange) (uint64, bool) {
+		if len(merged) == 0 {
+			merged = append(merged, r)
+			return 0, true
+		}
+		last := &merged[len(merged)-1]
+		if r.first <= last.last {
+			return r.first, false
+		}
+		if last.last < math.MaxUint64 && last.last+1 == r.first {
+			last.last = r.last
+			return 0, true
+		}
+		merged = append(merged, r)
+		return 0, true
+	}
+
+	i, j := 0, 0
+	for i < len(s.ranges) || j < len(other) {
+		var nextOther commandWALSeenLSNRange
+		hasOther := false
+		for j < len(other) {
+			lo, hi, keep := clampLSNRange(other[j], floor, maxLSN)
+			if keep {
+				nextOther = commandWALSeenLSNRange{first: lo, last: hi}
+				hasOther = true
+				break
+			}
+			j++
+		}
+		if i < len(s.ranges) && (!hasOther || s.ranges[i].first <= nextOther.first) {
+			if dup, ok := appendNext(s.ranges[i]); !ok {
+				return dup, false
+			}
+			i++
+		} else if hasOther {
+			if dup, ok := appendNext(nextOther); !ok {
+				return dup, false
+			}
+			addedCount += nextOther.last - nextOther.first + 1
+			j++
+		}
+	}
+	s.ranges = merged
+	s.count += addedCount
 	return 0, true
 }

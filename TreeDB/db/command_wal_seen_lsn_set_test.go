@@ -117,6 +117,44 @@ func TestCommandWALSeenLSNSet_MaxUint64NoOverflow(t *testing.T) {
 	}
 }
 
+func TestCommandWALSeenLSNSet_InterleavedLaneMergeIsLinear(t *testing.T) {
+	// Lane 0 holds [1,2], [5,6], ..., lane 1 holds [3,4], [7,8], ...
+	// Merging 400,000 LSNs across 200,000 interleaved ranges must run in linear
+	// time and coalesce into a single [1, 400000] interval.
+	const pairs = 100_000
+	var lane0, lane1 commandWALSeenLSNSet
+	for i := uint64(0); i < pairs; i++ {
+		base := i*4 + 1
+		if dup, ok := lane0.addRange(base, base+1); !ok || dup != 0 {
+			t.Fatalf("lane0.addRange(%d,%d) = (%d, %v)", base, base+1, dup, ok)
+		}
+		if dup, ok := lane1.addRange(base+2, base+3); !ok || dup != 0 {
+			t.Fatalf("lane1.addRange(%d,%d) = (%d, %v)", base+2, base+3, dup, ok)
+		}
+	}
+	if dup, ok := lane0.mergeFiltered(&lane1, 0, 0); !ok || dup != 0 {
+		t.Fatalf("interleaved mergeFiltered = (%d, %v), want (0, true)", dup, ok)
+	}
+	const wantTotal = pairs * 4
+	if got := lane0.len(); got != wantTotal {
+		t.Fatalf("merged len = %d, want %d", got, wantTotal)
+	}
+	if len(lane0.ranges) != 1 || lane0.ranges[0] != (commandWALSeenLSNRange{first: 1, last: wantTotal}) {
+		t.Fatalf("merged ranges = %+v, want [{1 %d}]", lane0.ranges, wantTotal)
+	}
+	// Duplicate detection on interleaved linear merge must fail closed without
+	// mutating the receiver.
+	var withOverlap commandWALSeenLSNSet
+	_, _ = withOverlap.addRange(1, 2)
+	_, _ = withOverlap.addRange(10, 11)
+	if dup, ok := lane0.mergeFiltered(&withOverlap, 0, 0); ok || dup != 1 {
+		t.Fatalf("overlapping linear mergeFiltered = (%d, %v), want (1, false)", dup, ok)
+	}
+	if got := lane0.len(); got != wantTotal {
+		t.Fatalf("len after rejected overlap = %d, want %d", got, wantTotal)
+	}
+}
+
 func TestScanCommandWALSegmentReader_ContiguousFixedWALAvoidsSeenMapAlloc(t *testing.T) {
 	dir := t.TempDir()
 	database, err := Open(Options{

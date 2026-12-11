@@ -847,16 +847,35 @@ func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, 
 func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
 	var lastLSN uint64
 	var runFirst, runLast uint64
+	var localSeen commandWALSeenLSNSet
+	targetSeen := opts.seenLSNs
+	mergeLocalAtEnd := false
+	if opts.seenLSNs != nil && opts.seenLSNs.len() > 0 {
+		targetSeen = &localSeen
+		mergeLocalAtEnd = true
+	}
 	scan := commandWALSegmentScanResult{emptyFixed: r.IsEmptyFixedContainer()}
 	flushRun := func() error {
-		if runFirst == 0 || opts.seenLSNs == nil {
+		if runFirst == 0 || targetSeen == nil {
 			return nil
 		}
 		first, last := runFirst, runLast
 		runFirst, runLast = 0, 0
-		if _, ok := opts.seenLSNs.addRange(first, last); !ok {
+		if _, ok := targetSeen.addRange(first, last); !ok {
 			scan.typed = true
 			return commitlog.ErrCommandWALDuplicateLSN
+		}
+		return nil
+	}
+	finishSeen := func() error {
+		if err := flushRun(); err != nil {
+			return err
+		}
+		if mergeLocalAtEnd && localSeen.len() > 0 {
+			if _, ok := opts.seenLSNs.mergeFiltered(&localSeen, 0, 0); !ok {
+				scan.typed = true
+				return commitlog.ErrCommandWALDuplicateLSN
+			}
 		}
 		return nil
 	}
@@ -870,7 +889,7 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 			scan.typed = true
 			return commitlog.ErrCommandWALDuplicateLSN
 		}
-		if opts.seenLSNs != nil &&
+		if targetSeen != nil &&
 			(opts.seenLSNAppliedLSN == 0 || lsn > opts.seenLSNAppliedLSN) &&
 			(opts.seenLSNMax == 0 || lsn <= opts.seenLSNMax) {
 			if runFirst == 0 {
@@ -897,7 +916,7 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 	})
 	if err != nil {
 		if errors.Is(err, io.EOF) {
-			if dupErr := flushRun(); dupErr != nil {
+			if dupErr := finishSeen(); dupErr != nil {
 				return scan, dupErr
 			}
 			return scan, nil
@@ -905,7 +924,7 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 		if errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
 			scan.terminalTail = true
 			if allowTerminalTail {
-				if dupErr := flushRun(); dupErr != nil {
+				if dupErr := finishSeen(); dupErr != nil {
 					return scan, dupErr
 				}
 				return scan, nil
@@ -917,7 +936,7 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 		}
 		return scan, err
 	}
-	if dupErr := flushRun(); dupErr != nil {
+	if dupErr := finishSeen(); dupErr != nil {
 		return scan, dupErr
 	}
 	return scan, nil
