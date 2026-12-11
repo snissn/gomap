@@ -33,6 +33,83 @@ func openGlobalSortCompactTestDB(t *testing.T, dir string) *backenddb.DB {
 	return d
 }
 
+func createGlobalSortHitsSchemaCollection(t *testing.T, mgr *CollectionManager, name string, omitPK bool) *Collection {
+	t.Helper()
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "URL", Path: "URL", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Note", Path: "Note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	meta := &CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     omitPK,
+				Columns:                 cols,
+				SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	return col
+}
+
+func createGlobalSortPayloadSchemaCollection(t *testing.T, mgr *CollectionManager, name string, omitPK bool) *Collection {
+	t.Helper()
+	cols := []ColumnStoreColumn{
+		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Payload", Path: "Payload", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	meta := &CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     omitPK,
+				Columns:                 cols,
+				SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	return col
+}
+
+func runGlobalSortMergeCompact(ctx context.Context, col *Collection, targetRows int, memBudget int64) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
+	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:             true,
+		GlobalSortMerge:                  true,
+		TargetMergedPartRows:             targetRows,
+		GlobalSortMergeMemoryBudgetBytes: memBudget,
+	})
+	return cStats.Compacted, cStats.PartsBefore, cStats.PartsAfter, cStats.RowsCompacted, cStats.NewGeneration, err
+}
+
 func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.T) {
 	ctx := context.Background()
 	for _, omitPK := range []bool{false, true} {
@@ -44,36 +121,7 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 			dir := t.TempDir()
 			d := openGlobalSortCompactTestDB(t, dir)
 			mgr := NewCollectionManager(d)
-
-			cols := []ColumnStoreColumn{
-				{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-				{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-				{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-				{Name: "URL", Path: "URL", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-				{Name: "Note", Path: "Note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-			}
-			meta := &CollectionMeta{
-				Name: "hits",
-				Options: CollectionOptions{
-					DocumentFormat: DocumentFormatJSON,
-					PrimaryLayout:  PrimaryLayoutColumnShredded,
-					ColumnStore: &ColumnStoreConfig{
-						Enabled:                 true,
-						OmitPrimaryKeyIndex:     omitPK,
-						Columns:                 cols,
-						SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
-						RetainedPayload:         ColumnRetainedPayloadNonColumn,
-						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-					},
-				},
-			}
-			if _, err := mgr.CreateCollection(meta); err != nil {
-				t.Fatalf("CreateCollection: %v", err)
-			}
-			col, err := mgr.OpenCollection("hits")
-			if err != nil {
-				t.Fatalf("OpenCollection: %v", err)
-			}
+			col := createGlobalSortHitsSchemaCollection(t, mgr, "hits", omitPK)
 
 			// Insert 12 overlapping batches where EVERY batch spans CounterID 1..240
 			// and dates 2013-07-01..2013-07-31 so uncompacted parts cannot be pruned.
@@ -151,25 +199,21 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 			}
 
 			// Run global sort-merged compaction targeting ~80 rows/part (~6 disjoint L1 parts).
-			cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-				MergeInsertOnlyParts: true,
-				GlobalSortMerge:      true,
-				TargetMergedPartRows: 80,
-			})
+			compacted, partsBefore, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, 80, 0)
 			if err != nil {
 				t.Fatalf("ColumnStoreCompact(GlobalSortMerge): %v", err)
 			}
-			if !cStats.Compacted {
+			if !compacted {
 				t.Fatalf("expected Compacted=true")
 			}
-			if cStats.PartsBefore != numBatches {
-				t.Fatalf("PartsBefore=%d want %d", cStats.PartsBefore, numBatches)
+			if partsBefore != numBatches {
+				t.Fatalf("PartsBefore=%d want %d", partsBefore, numBatches)
 			}
-			if cStats.PartsAfter < 3 || cStats.PartsAfter > 8 {
-				t.Fatalf("PartsAfter=%d want in [3,8]", cStats.PartsAfter)
+			if partsAfter < 3 || partsAfter > 8 {
+				t.Fatalf("PartsAfter=%d want in [3,8]", partsAfter)
 			}
-			if cStats.RowsCompacted != len(expected) {
-				t.Fatalf("RowsCompacted=%d want %d", cStats.RowsCompacted, len(expected))
+			if rowsCompacted != len(expected) {
+				t.Fatalf("RowsCompacted=%d want %d", rowsCompacted, len(expected))
 			}
 
 			// Advance fallback + GC superseded L0 segments.
@@ -210,8 +254,8 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 			if postStats.PartsPruned == 0 {
 				t.Fatalf("expected PartsPruned > 0 after global sort-merge compaction, got scanned=%d pruned=%d", postStats.PartsScanned, postStats.PartsPruned)
 			}
-			if int(postStats.PartsScanned+postStats.PartsPruned) != cStats.PartsAfter {
-				t.Fatalf("post total parts=%d want %d", postStats.PartsScanned+postStats.PartsPruned, cStats.PartsAfter)
+			if int(postStats.PartsScanned+postStats.PartsPruned) != partsAfter {
+				t.Fatalf("post total parts=%d want %d", postStats.PartsScanned+postStats.PartsPruned, partsAfter)
 			}
 
 			// Full scan parity: every single row & column value matches 100%.
@@ -294,34 +338,7 @@ func TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget(t *test
 	mgr := NewCollectionManager(d)
 	defer func() { _ = mgr.Close() }()
 
-	cols := []ColumnStoreColumn{
-		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Payload", Path: "Payload", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-	}
-	meta := &CollectionMeta{
-		Name: "skewed_hits",
-		Options: CollectionOptions{
-			DocumentFormat: DocumentFormatJSON,
-			PrimaryLayout:  PrimaryLayoutColumnShredded,
-			ColumnStore: &ColumnStoreConfig{
-				Enabled:                 true,
-				OmitPrimaryKeyIndex:     true,
-				Columns:                 cols,
-				SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
-				RetainedPayload:         ColumnRetainedPayloadNonColumn,
-				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-			},
-		},
-	}
-	if _, err := mgr.CreateCollection(meta); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("skewed_hits")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
+	col := createGlobalSortPayloadSchemaCollection(t, mgr, "skewed_hits", true)
 
 	// Insert 10 batches where EVERY row shares identical CounterID=62 and
 	// EventDate="2013-07-14", forcing splitter collapse into 1 skewed bucket,
@@ -555,7 +572,7 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 	}
 }
 
-func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing.T) {
+func TestGlobalSortMerge_ParallelParityAndSortOrder(t *testing.T) {
 	ctx := context.Background()
 	type rowKey struct {
 		counterID int64
@@ -588,15 +605,18 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing
 	}
 
 	type compactRunResult struct {
-		stats        ColumnStoreCompactStats
-		parts        [][]rowKey
-		orderedRows  []rowKey
-		partsScanned int64
-		partsPruned  int64
-		aggCount     int64
-		aggAvg       float64
-		aggMinDate   string
-		aggMaxDate   string
+		partsBefore   int
+		partsAfter    int
+		rowsCompacted int
+		newGeneration uint64
+		parts         [][]rowKey
+		orderedRows   []rowKey
+		partsScanned  int64
+		partsPruned   int64
+		aggCount      int64
+		aggAvg        float64
+		aggMinDate    string
+		aggMaxDate    string
 	}
 
 	runWithWorkers := func(t *testing.T, omitPK bool, workers int) compactRunResult {
@@ -608,36 +628,7 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing
 		dir := t.TempDir()
 		d := openGlobalSortCompactTestDB(t, dir)
 		mgr := NewCollectionManager(d)
-
-		cols := []ColumnStoreColumn{
-			{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-			{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-			{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-			{Name: "URL", Path: "URL", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-			{Name: "Note", Path: "Note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-		}
-		meta := &CollectionMeta{
-			Name: "hits",
-			Options: CollectionOptions{
-				DocumentFormat: DocumentFormatJSON,
-				PrimaryLayout:  PrimaryLayoutColumnShredded,
-				ColumnStore: &ColumnStoreConfig{
-					Enabled:                 true,
-					OmitPrimaryKeyIndex:     omitPK,
-					Columns:                 cols,
-					SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
-					RetainedPayload:         ColumnRetainedPayloadNonColumn,
-					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-				},
-			},
-		}
-		if _, err := mgr.CreateCollection(meta); err != nil {
-			t.Fatalf("CreateCollection: %v", err)
-		}
-		col, err := mgr.OpenCollection("hits")
-		if err != nil {
-			t.Fatalf("OpenCollection: %v", err)
-		}
+		col := createGlobalSortHitsSchemaCollection(t, mgr, "hits", omitPK)
 
 		const numBatches = 16
 		const rowsPerBatch = 60
@@ -683,19 +674,15 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing
 			}
 		}
 
-		cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-			MergeInsertOnlyParts: true,
-			GlobalSortMerge:      true,
-			TargetMergedPartRows: 80,
-		})
+		compacted, partsBefore, partsAfter, rowsCompacted, newGen, err := runGlobalSortMergeCompact(ctx, col, 80, 0)
 		if err != nil {
-			t.Fatalf("ColumnStoreCompact(workers=%d): %v", workers, err)
+			t.Fatalf("global sort compact (workers=%d): %v", workers, err)
 		}
-		if !cStats.Compacted || cStats.RowsCompacted != numBatches*rowsPerBatch {
-			t.Fatalf("workers=%d unexpected compact stats: %+v", workers, cStats)
+		if !compacted || rowsCompacted != numBatches*rowsPerBatch {
+			t.Fatalf("workers=%d unexpected compact stats: compacted=%v rows=%d", workers, compacted, rowsCompacted)
 		}
-		if cStats.PartsAfter < 6 {
-			t.Fatalf("workers=%d expected >= 6 L1 parts for parallel bucket coverage, got %d", workers, cStats.PartsAfter)
+		if partsAfter < 6 {
+			t.Fatalf("workers=%d expected >= 6 L1 parts for parallel bucket coverage, got %d", workers, partsAfter)
 		}
 
 		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
@@ -809,15 +796,18 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing
 		}
 
 		return compactRunResult{
-			stats:        cStats,
-			parts:        parts,
-			orderedRows:  ordered,
-			partsScanned: selStats.PartsScanned,
-			partsPruned:  selStats.PartsPruned,
-			aggCount:     aggRes.Values[0].Int64,
-			aggAvg:       aggRes.Values[1].Float64,
-			aggMinDate:   aggRes.Values[2].String,
-			aggMaxDate:   aggRes.Values[3].String,
+			partsBefore:   partsBefore,
+			partsAfter:    partsAfter,
+			rowsCompacted: rowsCompacted,
+			newGeneration: newGen,
+			parts:         parts,
+			orderedRows:   ordered,
+			partsScanned:  selStats.PartsScanned,
+			partsPruned:   selStats.PartsPruned,
+			aggCount:      aggRes.Values[0].Int64,
+			aggAvg:        aggRes.Values[1].Float64,
+			aggMinDate:    aggRes.Values[2].String,
+			aggMaxDate:    aggRes.Values[3].String,
 		}
 	}
 
@@ -830,14 +820,17 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing
 			serial := runWithWorkers(t, omitPK, 1)
 			parallel := runWithWorkers(t, omitPK, 4)
 
-			if serial.stats.PartsAfter != parallel.stats.PartsAfter {
-				t.Fatalf("PartsAfter mismatch: serial=%d parallel=%d", serial.stats.PartsAfter, parallel.stats.PartsAfter)
+			if serial.partsBefore != parallel.partsBefore {
+				t.Fatalf("PartsBefore mismatch: serial=%d parallel=%d", serial.partsBefore, parallel.partsBefore)
 			}
-			if serial.stats.RowsCompacted != parallel.stats.RowsCompacted {
-				t.Fatalf("RowsCompacted mismatch: serial=%d parallel=%d", serial.stats.RowsCompacted, parallel.stats.RowsCompacted)
+			if serial.partsAfter != parallel.partsAfter {
+				t.Fatalf("PartsAfter mismatch: serial=%d parallel=%d", serial.partsAfter, parallel.partsAfter)
 			}
-			if serial.stats.NewGeneration != parallel.stats.NewGeneration {
-				t.Fatalf("NewGeneration mismatch: serial=%d parallel=%d", serial.stats.NewGeneration, parallel.stats.NewGeneration)
+			if serial.rowsCompacted != parallel.rowsCompacted {
+				t.Fatalf("RowsCompacted mismatch: serial=%d parallel=%d", serial.rowsCompacted, parallel.rowsCompacted)
+			}
+			if serial.newGeneration != parallel.newGeneration {
+				t.Fatalf("NewGeneration mismatch: serial=%d parallel=%d", serial.newGeneration, parallel.newGeneration)
 			}
 			if serial.partsPruned != parallel.partsPruned || serial.partsScanned != parallel.partsScanned {
 				t.Fatalf("zone-map pruning mismatch: serial=(scanned=%d pruned=%d) parallel=(scanned=%d pruned=%d)",
@@ -871,42 +864,14 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelParityAndSortOrder(t *testing
 	}
 }
 
-func TestColumnStoreCompactGlobalSortMerge_ParallelBoundedMemoryBudget(t *testing.T) {
+func TestGlobalSortMerge_ParallelBoundedMemoryBudget(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	d := openGlobalSortCompactTestDB(t, dir)
 	defer func() { _ = d.Close() }()
 	mgr := NewCollectionManager(d)
 	defer func() { _ = mgr.Close() }()
-
-	cols := []ColumnStoreColumn{
-		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Payload", Path: "Payload", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-	}
-	meta := &CollectionMeta{
-		Name: "parallel_bounded",
-		Options: CollectionOptions{
-			DocumentFormat: DocumentFormatJSON,
-			PrimaryLayout:  PrimaryLayoutColumnShredded,
-			ColumnStore: &ColumnStoreConfig{
-				Enabled:                 true,
-				OmitPrimaryKeyIndex:     true,
-				Columns:                 cols,
-				SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
-				RetainedPayload:         ColumnRetainedPayloadNonColumn,
-				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-			},
-		},
-	}
-	if _, err := mgr.CreateCollection(meta); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("parallel_bounded")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
+	col := createGlobalSortPayloadSchemaCollection(t, mgr, "parallel_bounded", true)
 
 	const numBatches = 12
 	const rowsPerBatch = 60
@@ -938,17 +903,12 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelBoundedMemoryBudget(t *testin
 	}()
 
 	passesBefore := globalSortMergeIntermediatePasses.Load()
-	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-		MergeInsertOnlyParts:             true,
-		GlobalSortMerge:                  true,
-		TargetMergedPartRows:             90,
-		GlobalSortMergeMemoryBudgetBytes: 16 << 10, // 4 KiB per worker across 4 workers
-	})
+	compacted, _, _, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, 90, 16<<10) // 4 KiB per worker across 4 workers
 	if err != nil {
-		t.Fatalf("ColumnStoreCompact(parallel bounded memory): %v", err)
+		t.Fatalf("parallel bounded memory compact: %v", err)
 	}
-	if !cStats.Compacted || cStats.RowsCompacted != len(wantKeys) {
-		t.Fatalf("unexpected compact stats: %+v", cStats)
+	if !compacted || rowsCompacted != len(wantKeys) {
+		t.Fatalf("unexpected compact stats: compacted=%v rows=%d want=%d", compacted, rowsCompacted, len(wantKeys))
 	}
 	if globalSortMergeIntermediatePasses.Load() <= passesBefore {
 		t.Fatalf("expected multi-pass external merges under parallel tight budget (before=%d after=%d)",
@@ -977,7 +937,7 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelBoundedMemoryBudget(t *testin
 	}
 }
 
-func TestColumnStoreCompactGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanup(t *testing.T) {
+func TestGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanup(t *testing.T) {
 	errInjected := errors.New("injected parallel bucket emit failure")
 
 	cases := []struct {
@@ -995,35 +955,7 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanu
 			defer func() { _ = d.Close() }()
 			mgr := NewCollectionManager(d)
 			defer func() { _ = mgr.Close() }()
-
-			cols := []ColumnStoreColumn{
-				{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-				{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-				{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-				{Name: "URL", Path: "URL", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-			}
-			meta := &CollectionMeta{
-				Name: "hits",
-				Options: CollectionOptions{
-					DocumentFormat: DocumentFormatJSON,
-					PrimaryLayout:  PrimaryLayoutColumnShredded,
-					ColumnStore: &ColumnStoreConfig{
-						Enabled:                 true,
-						OmitPrimaryKeyIndex:     false,
-						Columns:                 cols,
-						SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
-						RetainedPayload:         ColumnRetainedPayloadNonColumn,
-						RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-					},
-				},
-			}
-			if _, err := mgr.CreateCollection(meta); err != nil {
-				t.Fatalf("CreateCollection: %v", err)
-			}
-			col, err := mgr.OpenCollection("hits")
-			if err != nil {
-				t.Fatalf("OpenCollection: %v", err)
-			}
+			col := createGlobalSortHitsSchemaCollection(t, mgr, "hits", false)
 
 			const numBatches = 12
 			const rowsPerBatch = 60
@@ -1036,7 +968,7 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanu
 					dt := fmt.Sprintf("2013-07-%02d", (b*3+i)%28+1)
 					uid := int64(rowID*997 + 1)
 					ids[i] = []byte(fmt.Sprintf("hit-%06d", rowID))
-					docs[i] = []byte(fmt.Sprintf(`{"CounterID":%d,"EventDate":%q,"UserID":%d,"URL":"https://example.com/%d"}`, cid, dt, uid, cid))
+					docs[i] = []byte(fmt.Sprintf(`{"CounterID":%d,"EventDate":%q,"UserID":%d,"URL":"https://example.com/%d","Note":null}`, cid, dt, uid, cid))
 					rowID++
 				}
 				if _, err := col.InsertBatch(ids, docs); err != nil {
@@ -1073,11 +1005,7 @@ func TestColumnStoreCompactGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanu
 			})
 			defer restoreHook()
 
-			_, err = col.ColumnStoreCompact(runCtx, ColumnStoreCompactOptions{
-				MergeInsertOnlyParts: true,
-				GlobalSortMerge:      true,
-				TargetMergedPartRows: 60, // ~12 buckets across 4 workers
-			})
+			_, _, _, _, _, err := runGlobalSortMergeCompact(runCtx, col, 60, 0) // ~12 buckets across 4 workers
 			if tc.cancelCtx {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("expected context.Canceled, got %v", err)
