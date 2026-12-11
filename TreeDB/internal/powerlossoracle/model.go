@@ -143,6 +143,17 @@ func isProcessLocalLockFile(name string) bool {
 	return name == "LOCK" || name == "command-wal-journal-owner.lock"
 }
 
+// isTransientStagingFile reports whether name is a production staging or
+// preallocation temp file that a concurrent producer can atomically publish
+// and unlink before its synchronous durabilitycut callback acquires the
+// observer lock. When such a file vanishes between WalkDir enumeration and
+// snapshot open, ignoring ENOENT lets overlayLocked move any previously
+// observed volatile entry into overlayDetached so the producer's subsequent
+// NamespaceRename/NamespaceUnlink callback preserves inode and sync state.
+func isTransientStagingFile(name string) bool {
+	return strings.HasPrefix(name, ".wal-ahead-") || strings.HasPrefix(name, "manifest.stage.tmp.")
+}
+
 func captureExcluding(root string, excluded ...string) (*Model, error) {
 	return capture(root, false, excluded)
 }
@@ -165,7 +176,7 @@ func captureWithIdentity(root string, excludeLockFiles bool, excluded []string, 
 	m.identityFromFile = identityFromFile
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(filepath.Base(path), ".wal-ahead-") {
+			if errors.Is(err, os.ErrNotExist) && isTransientStagingFile(filepath.Base(path)) {
 				return nil
 			}
 			return err
@@ -205,6 +216,9 @@ func captureWithIdentity(root string, excludeLockFiles bool, excluded []string, 
 		}
 		data, identity, err := m.captureRegularPathSnapshot(path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && isTransientStagingFile(entry.Name()) {
+				return nil
+			}
 			return err
 		}
 		id := m.allocateWithIdentity(data, data, identity)
@@ -427,7 +441,7 @@ func (m *Model) overlayLocked(root string) error {
 	}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(filepath.Base(path), ".wal-ahead-") {
+			if errors.Is(err, os.ErrNotExist) && isTransientStagingFile(filepath.Base(path)) {
 				return nil
 			}
 			return err
@@ -459,7 +473,7 @@ func (m *Model) overlayLocked(root string) error {
 		}
 		data, identity, err := m.captureRegularPathSnapshot(path)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(entry.Name(), ".wal-ahead-") {
+			if errors.Is(err, os.ErrNotExist) && isTransientStagingFile(entry.Name()) {
 				return nil
 			}
 			return fmt.Errorf("powerlossoracle: overlay-regular-capture %q: %w", rel, err)
