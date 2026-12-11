@@ -14,6 +14,15 @@ import (
 
 var errIngestPrebuiltSchemaChanged = errors.New("collections: ingest prebuilt schema changed")
 
+type ingestColumnPrebuildOptions struct {
+	trustedValidJSON     bool
+	allProjectedDeclared bool
+	omittedDocuments     bool
+	declaredSchemaHash   uint64
+	declaredRows         []columnDeclaredRow
+	declaredValueSlabs   [][]columnDeclaredValue
+}
+
 // ingestPrebuiltColumnBatch holds CPU-heavy columnar preparation work computed
 // lock-free on parallel IngestFiles worker goroutines before handing off to the
 // serial committer goroutine. Unlike PreparedInsertBatch, it is package-private
@@ -23,6 +32,7 @@ type ingestPrebuiltColumnBatch struct {
 	meta               CollectionMeta
 	ids                [][]byte
 	documents          [][]byte
+	omittedDocuments   bool
 	entries            []noIndexBatchEntry
 	retained           columnRetainedPayloadStorageDocuments
 	typedBatch         *typedColumnAdapterPreparedBatch
@@ -52,6 +62,7 @@ func (p *ingestPrebuiltColumnBatch) release() {
 	}
 	p.ids = nil
 	p.documents = nil
+	p.omittedDocuments = false
 	p.entries = nil
 	p.retained = columnRetainedPayloadStorageDocuments{}
 	p.typedBatch = nil
@@ -79,28 +90,109 @@ func (c *Collection) canPrebuildIngestColumnBatch(meta CollectionMeta) bool {
 	return true
 }
 
+func reconstructIngestPrebuiltDocuments(cfg ColumnStoreConfig, entries []noIndexBatchEntry, declaredRows []columnDeclaredRow) ([][]byte, [][]byte, error) {
+	if len(entries) != len(declaredRows) {
+		return nil, nil, errors.New("collections: ingest prebuilt omitted documents length mismatch")
+	}
+	outIDs := make([][]byte, len(entries))
+	outDocs := make([][]byte, len(entries))
+	var arena []byte
+	for i := range entries {
+		var err error
+		var doc []byte
+		arena, doc, err = reconstructColumnJSONDocumentProjectedInto(arena, cfg, nil, declaredRows[i].Values, nil, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		outIDs[i] = entries[i].id
+		outDocs[i] = doc
+	}
+	return outIDs, outDocs, nil
+}
+
 func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorkers int) (*ingestPrebuiltColumnBatch, error) {
+	return c.prepareIngestColumnBatchWithOptions(ids, documents, maxWorkers, ingestColumnPrebuildOptions{})
+}
+
+func (c *Collection) prepareIngestColumnBatchWithOptions(ids, documents [][]byte, maxWorkers int, opts ingestColumnPrebuildOptions) (*ingestPrebuiltColumnBatch, error) {
 	start := time.Now()
 	meta := c.currentMeta()
 	if !c.canPrebuildIngestColumnBatch(meta) {
 		return nil, ErrPreparedInsertIneligible
 	}
 	cfg := meta.Options.ColumnStore
-	entries := make([]noIndexBatchEntry, len(documents))
+	rowCount := len(ids)
+	omittedDocuments := opts.omittedDocuments
+	if omittedDocuments {
+		if len(documents) != rowCount {
+			documents = make([][]byte, rowCount)
+		}
+	} else if len(documents) != rowCount {
+		return nil, errors.New("collections: ingest prebuilt batch ids/documents length mismatch")
+	}
+
+	hasPreDecoded := len(opts.declaredRows) == rowCount && rowCount > 0
+	if hasPreDecoded {
+		if cfg.SchemaHash != opts.declaredSchemaHash || len(cfg.Columns) == 0 || len(opts.declaredRows[0].Values) != len(cfg.Columns) {
+			if omittedDocuments {
+				return nil, ErrPreparedInsertIneligible
+			}
+			hasPreDecoded = false
+		}
+	}
+	if omittedDocuments && !hasPreDecoded {
+		return nil, ErrPreparedInsertIneligible
+	}
+
+	entries := make([]noIndexBatchEntry, rowCount)
 	presorted := true
-	for i := range documents {
-		entries[i] = noIndexBatchEntry{id: ids[i], document: documents[i]}
-		if presorted && i > 0 && bytes.Compare(entries[i-1].id, entries[i].id) > 0 {
+	for i := 0; i < rowCount; i++ {
+		if presorted && i > 0 && bytes.Compare(ids[i-1], ids[i]) > 0 {
 			presorted = false
 		}
 	}
-	if !presorted {
-		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].id, entries[j].id) < 0 })
+
+	var orderedDeclaredRows []columnDeclaredRow
+	if presorted {
+		for i := 0; i < rowCount; i++ {
+			entries[i] = noIndexBatchEntry{id: ids[i], document: documents[i]}
+		}
+		if hasPreDecoded {
+			orderedDeclaredRows = opts.declaredRows
+		}
+	} else {
+		order := make([]int, rowCount)
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool { return bytes.Compare(ids[order[i]], ids[order[j]]) < 0 })
+		if hasPreDecoded {
+			orderedDeclaredRows = make([]columnDeclaredRow, rowCount)
+		}
+		for i, origIdx := range order {
+			entries[i] = noIndexBatchEntry{id: ids[origIdx], document: documents[origIdx]}
+			if hasPreDecoded {
+				orderedDeclaredRows[i] = opts.declaredRows[origIdx]
+			}
+		}
 	}
 	for i := 1; i < len(entries); i++ {
 		if bytes.Equal(entries[i-1].id, entries[i].id) {
 			return nil, ErrDuplicateDocumentID
 		}
+	}
+
+	if omittedDocuments && ((c.db != nil && c.db.CommandWALEnabled()) || (c.manager != nil && c.manager.changeStreamEnabled())) {
+		recIDs, recDocs, recErr := reconstructIngestPrebuiltDocuments(*cfg, entries, orderedDeclaredRows)
+		if recErr != nil {
+			return nil, recErr
+		}
+		for i := range entries {
+			entries[i].document = recDocs[i]
+		}
+		ids = recIDs
+		documents = recDocs
+		omittedDocuments = false
 	}
 
 	orderedIDs := make([][]byte, len(entries))
@@ -147,7 +239,11 @@ func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorker
 		releaseCommandWALPayloadBuf(res.lease)
 	}()
 
-	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocatorAndWorkers(
+	var preDecodedSlabs [][]columnDeclaredValue
+	if hasPreDecoded {
+		preDecodedSlabs = opts.declaredValueSlabs
+	}
+	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOptions(
 		*cfg,
 		orderedIDs,
 		orderedDocs,
@@ -155,6 +251,12 @@ func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorker
 		false,
 		maxWorkers,
 		c.semanticStreamBlockIDAllocator(nil, nil),
+		columnRetainedSemanticStreamV1PrepareOptions{
+			trustedValidJSON:       opts.trustedValidJSON,
+			allProjectedDeclared:   hasPreDecoded && opts.allProjectedDeclared,
+			preDecodedDeclaredRows: orderedDeclaredRows,
+			preDecodedValueSlabs:   preDecodedSlabs,
+		},
 	)
 	if err != nil {
 		return nil, err
@@ -173,7 +275,8 @@ func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorker
 			if retained.semanticStreamBlocks != nil {
 				resetCollectionRunTable(retained.semanticStreamBlocks)
 			}
-			if len(retained.declaredValueSlabs) > 0 {
+			// On error, caller retains ownership of opts.declaredValueSlabs.
+			if !hasPreDecoded && len(retained.declaredValueSlabs) > 0 {
 				releaseColumnDeclaredValueSlabs(retained.declaredValueSlabs)
 			}
 		}
@@ -223,6 +326,7 @@ func (c *Collection) prepareIngestColumnBatch(ids, documents [][]byte, maxWorker
 		meta:               preparedInsertSchemaMeta(meta),
 		ids:                ids,
 		documents:          documents,
+		omittedDocuments:   omittedDocuments,
 		entries:            entries,
 		retained:           retained,
 		typedBatch:         typedBatch,
@@ -241,7 +345,7 @@ func (c *Collection) commitIngestPrebuiltColumnBatch(ctx context.Context, prebui
 	}
 	ids := prebuilt.ids
 	docs := prebuilt.documents
-	rowCount := int64(len(docs))
+	rowCount := int64(len(ids))
 
 	var intent *backenddb.CommandWALIntent
 	receiptReturned := false
@@ -267,6 +371,25 @@ func (c *Collection) commitIngestPrebuiltColumnBatch(ctx context.Context, prebui
 		admissionState := c.lockCollectionCommandWALAdmission()
 		admission := &admissionState
 		defer admission.unlock()
+
+		if prebuilt.omittedDocuments &&
+			((c.db != nil && c.db.CommandWALEnabled()) || (c.manager != nil && c.manager.changeStreamEnabled())) {
+			if prebuilt.meta.Options.ColumnStore == nil {
+				return errors.New("collections: ingest prebuilt missing schema for omitted document reconstruction")
+			}
+			recIDs, recDocs, recErr := reconstructIngestPrebuiltDocuments(*prebuilt.meta.Options.ColumnStore, prebuilt.entries, prebuilt.retained.declaredRows)
+			if recErr != nil {
+				return recErr
+			}
+			for i := range prebuilt.entries {
+				prebuilt.entries[i].document = recDocs[i]
+			}
+			ids = recIDs
+			docs = recDocs
+			prebuilt.ids = recIDs
+			prebuilt.documents = recDocs
+			prebuilt.omittedDocuments = false
+		}
 
 		var err error
 		if c.db != nil && c.db.CommandWALEnabled() {
@@ -312,8 +435,21 @@ func (c *Collection) commitIngestPrebuiltColumnBatch(ctx context.Context, prebui
 				intent.ReleaseSealedReceipt()
 				intent = nil
 			}
+			fallbackIDs, fallbackDocs := ids, docs
+			if prebuilt.omittedDocuments {
+				if prebuilt.meta.Options.ColumnStore == nil {
+					prebuilt.release()
+					return 0, PreparedInsertSealReceipt{}, errors.New("collections: ingest prebuilt missing schema for fallback reconstruction")
+				}
+				recIDs, recDocs, recErr := reconstructIngestPrebuiltDocuments(*prebuilt.meta.Options.ColumnStore, prebuilt.entries, prebuilt.retained.declaredRows)
+				if recErr != nil {
+					prebuilt.release()
+					return 0, PreparedInsertSealReceipt{}, recErr
+				}
+				fallbackIDs, fallbackDocs = recIDs, recDocs
+			}
 			prebuilt.release()
-			if _, fallbackErr := c.InsertBatchContext(ctx, ids, docs); fallbackErr != nil {
+			if _, fallbackErr := c.InsertBatchContext(ctx, fallbackIDs, fallbackDocs); fallbackErr != nil {
 				return 0, PreparedInsertSealReceipt{}, fallbackErr
 			}
 			return rowCount, PreparedInsertSealReceipt{sealed: true}, nil

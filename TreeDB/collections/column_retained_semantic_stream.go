@@ -1314,7 +1314,111 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWit
 	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocatorAndWorkers(cfg, ids, documents, maxOwnedBytes, localScratch, 0, alloc)
 }
 
+type columnRetainedSemanticStreamV1PrepareOptions struct {
+	trustedValidJSON       bool
+	allProjectedDeclared   bool
+	preDecodedDeclaredRows []columnDeclaredRow
+	preDecodedValueSlabs   [][]columnDeclaredValue
+}
+
 func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocatorAndWorkers(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool, maxWorkers int, alloc columnRetainedSemanticStreamBlockIDAllocator) (columnRetainedPayloadStorageDocuments, error) {
+	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOptions(
+		cfg, ids, documents, maxOwnedBytes, localScratch, maxWorkers, alloc, columnRetainedSemanticStreamV1PrepareOptions{},
+	)
+}
+
+func encodeColumnRetainedSemanticStreamV1EmptyRawBlock(rows int) []byte {
+	out := make([]byte, 0, len(columnRetainedSemanticStreamV1BlockMagic)+binary.MaxVarintLen64+1)
+	out = append(out, columnRetainedSemanticStreamV1BlockMagic...)
+	out = binary.AppendUvarint(out, uint64(rows))
+	out = append(out, 0)
+	return out
+}
+
+func prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(
+	ids [][]byte,
+	localScratch bool,
+	alloc columnRetainedSemanticStreamBlockIDAllocator,
+	opts columnRetainedSemanticStreamV1PrepareOptions,
+) (columnRetainedPayloadStorageDocuments, error) {
+	rowCount := len(ids)
+	out := columnRetainedPayloadStorageDocuments{
+		documents:          make([][]byte, rowCount),
+		declaredRows:       opts.preDecodedDeclaredRows,
+		declaredValueSlabs: opts.preDecodedValueSlabs,
+		declaredRowsReady:  true,
+	}
+	if rowCount == 0 {
+		return out, nil
+	}
+	blockCount := (rowCount + columnRetainedSemanticStreamV1BlockRows - 1) / columnRetainedSemanticStreamV1BlockRows
+	var firstBlockID uint64
+	if !localScratch || alloc != nil {
+		if alloc != nil {
+			var err error
+			firstBlockID, err = alloc(blockCount)
+			if err != nil {
+				return columnRetainedPayloadStorageDocuments{}, err
+			}
+		} else {
+			firstBlockID = 1
+		}
+	}
+	tableStart := time.Now()
+	blockTable := newCollectionRunTable(blockCount)
+	var fullEmptyBlock []byte
+	for blockIdx := 0; blockIdx < blockCount; blockIdx++ {
+		start := blockIdx * columnRetainedSemanticStreamV1BlockRows
+		end := start + columnRetainedSemanticStreamV1BlockRows
+		if end > rowCount {
+			end = rowCount
+		}
+		rows := end - start
+		var block []byte
+		if rows == columnRetainedSemanticStreamV1BlockRows {
+			if fullEmptyBlock == nil {
+				fullEmptyBlock = encodeColumnRetainedSemanticStreamV1EmptyRawBlock(rows)
+			}
+			block = fullEmptyBlock
+		} else {
+			block = encodeColumnRetainedSemanticStreamV1EmptyRawBlock(rows)
+		}
+		var blockKey []byte
+		var locatorArena []byte
+		if firstBlockID != 0 {
+			blockKey = make([]byte, columnRetainedSemanticStreamV2BlockKeySize)
+			binary.BigEndian.PutUint64(blockKey, firstBlockID+uint64(blockIdx))
+			locatorArena = make([]byte, 0, columnRetainedSemanticStreamV2LocatorBlockArenaCapacity(rows))
+		} else {
+			sum := sha256.Sum256(block)
+			blockKey = append([]byte(nil), sum[:]...)
+			locatorArena = make([]byte, 0, columnRetainedSemanticStreamV1LocatorBlockArenaCapacity(rows))
+		}
+		for row := 0; row < rows; row++ {
+			locStart := len(locatorArena)
+			locatorArena = appendColumnRetainedSemanticStreamV1Locator(locatorArena, blockKey, uint64(row))
+			out.documents[start+row] = locatorArena[locStart:len(locatorArena):len(locatorArena)]
+		}
+		if localScratch {
+			blockTable.(*memtable.AppendOnly).SetEntryBorrowValue(blockKey, block, page.ValuePtr{}, 0)
+		} else {
+			setCollectionRunValue(blockTable, blockKey, block)
+		}
+	}
+	blockTable.Freeze()
+	out.semanticStreamBlocks = blockTable
+	out.semanticStreamPrepareMetrics = columnRetainedSemanticStreamV1PrepareMetrics{
+		WorkerCount: 1,
+		TableBuild:  time.Since(tableStart),
+	}
+	return out, nil
+}
+
+func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionOptions(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool, maxWorkers int, alloc columnRetainedSemanticStreamBlockIDAllocator, opts columnRetainedSemanticStreamV1PrepareOptions) (columnRetainedPayloadStorageDocuments, error) {
+	hasPreDecoded := len(opts.preDecodedDeclaredRows) > 0 && len(opts.preDecodedDeclaredRows) == len(ids)
+	if hasPreDecoded && opts.allProjectedDeclared && maxOwnedBytes == 0 {
+		return prepareColumnRetainedSemanticStreamV1EmptyBlocksWithPreDecoded(ids, localScratch, alloc, opts)
+	}
 	blockBudgets, err := columnRetainedSemanticStreamV1BlockBudgets(ids, documents, maxOwnedBytes, localScratch)
 	if err != nil {
 		return columnRetainedPayloadStorageDocuments{}, err
@@ -1339,7 +1443,14 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWit
 		// limits. The root fast path can recurse through arbitrary nested JSON.
 		useRootFastPath = false
 	}
-	if useRootFastPath && rootPlan.declaredRowsReady {
+	if hasPreDecoded && len(opts.preDecodedDeclaredRows) == len(documents) {
+		out.declaredRows = opts.preDecodedDeclaredRows
+		out.declaredValueSlabs = opts.preDecodedValueSlabs
+		out.declaredRowsReady = true
+		rootPlan.declaredRowsReady = false
+		useSemanticParserDeclaredRows = false
+		declaredPathTrie = nil
+	} else if useRootFastPath && rootPlan.declaredRowsReady {
 		out.declaredRows = make([]columnDeclaredRow, len(documents))
 		out.declaredRowsReady = true
 		useSemanticParserDeclaredRows = false
@@ -1415,7 +1526,7 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWit
 			blockStart = 0
 			blockEnd = rows
 		}
-		prepared, err := prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockID(
+		prepared, err := prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockIDTrusted(
 			cfg,
 			blockIDs,
 			blockDocs,
@@ -1434,6 +1545,7 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWit
 			}(),
 			localScratch,
 			blockID,
+			opts.trustedValidJSON,
 		)
 		if err != nil {
 			return err
@@ -1624,9 +1736,23 @@ func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBloc
 	declaredPathTrie *columnRetainedSemanticStreamV1DeclaredPathTrie,
 	useSemanticParserDeclaredRows bool, blockBudget int64, localScratch bool, blockID uint64,
 ) (columnRetainedSemanticStreamV1PreparedBlock, error) {
-	prepared, streams, checkedRawHint, err := collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
+	return prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockIDTrusted(
 		cfg, ids, documents, start, end, rootPlan, useRootFastPath,
-		retainedSkipTrie, declaredPathTrie, useSemanticParserDeclaredRows, blockBudget, localScratch,
+		retainedSkipTrie, declaredPathTrie, useSemanticParserDeclaredRows, blockBudget, localScratch, blockID, false,
+	)
+}
+
+func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockIDTrusted(
+	cfg ColumnStoreConfig, ids, documents [][]byte, start, end int,
+	rootPlan columnRetainedSemanticStreamV1RootFastPathPlan, useRootFastPath bool,
+	retainedSkipTrie *columnRetainedSemanticStreamV1RetainedSkipTrie,
+	declaredPathTrie *columnRetainedSemanticStreamV1DeclaredPathTrie,
+	useSemanticParserDeclaredRows bool, blockBudget int64, localScratch bool, blockID uint64,
+	trustedValidJSON bool,
+) (columnRetainedSemanticStreamV1PreparedBlock, error) {
+	prepared, streams, checkedRawHint, err := collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionTrusted(
+		cfg, ids, documents, start, end, rootPlan, useRootFastPath,
+		retainedSkipTrie, declaredPathTrie, useSemanticParserDeclaredRows, blockBudget, localScratch, trustedValidJSON,
 	)
 	if err != nil {
 		return columnRetainedSemanticStreamV1PreparedBlock{}, err
@@ -1694,6 +1820,20 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 	retainedSkipTrie *columnRetainedSemanticStreamV1RetainedSkipTrie,
 	declaredPathTrie *columnRetainedSemanticStreamV1DeclaredPathTrie,
 	useSemanticParserDeclaredRows bool, blockBudget int64, localScratch bool,
+) (columnRetainedSemanticStreamV1PreparedBlock, *columnRetainedSemanticStreamStreams, int, error) {
+	return collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionTrusted(
+		cfg, ids, documents, start, end, rootPlan, useRootFastPath,
+		retainedSkipTrie, declaredPathTrie, useSemanticParserDeclaredRows, blockBudget, localScratch, false,
+	)
+}
+
+func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionTrusted(
+	cfg ColumnStoreConfig, ids, documents [][]byte, start, end int,
+	rootPlan columnRetainedSemanticStreamV1RootFastPathPlan, useRootFastPath bool,
+	retainedSkipTrie *columnRetainedSemanticStreamV1RetainedSkipTrie,
+	declaredPathTrie *columnRetainedSemanticStreamV1DeclaredPathTrie,
+	useSemanticParserDeclaredRows bool, blockBudget int64, localScratch bool,
+	trustedValidJSON bool,
 ) (columnRetainedSemanticStreamV1PreparedBlock, *columnRetainedSemanticStreamStreams, int, error) {
 	rows := end - start
 	var quota *preparedSemanticStreamBlockQuota
@@ -1763,7 +1903,7 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 				valuesStart := row * len(cfg.Columns)
 				declaredValuesDest = declaredValues[valuesStart : valuesStart+len(cfg.Columns) : valuesStart+len(cfg.Columns)]
 			}
-			values, err := collectColumnRetainedSemanticStreamV1RootFastPathDocument(cfg, rootPlan, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredValuesDest, declaredStringInterner)
+			values, err := collectColumnRetainedSemanticStreamV1RootFastPathDocumentTrusted(cfg, rootPlan, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredValuesDest, declaredStringInterner, trustedValidJSON)
 			if err != nil {
 				return columnRetainedSemanticStreamV1PreparedBlock{}, nil, 0, fmt.Errorf("collections: semantic-stream-v1 retained row %d: %w", row, err)
 			}
@@ -1807,7 +1947,7 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 			if errors.Is(err, errColumnRetainedSemanticStreamV1JSONCursorDepth) {
 				streams.maxPathBytes = 0
 			}
-			values, err = collectColumnRetainedSemanticStreamV1RetainedJSONParserDocument(cfg, retainedSkipTrie, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredPathTrie, declaredValuesDest, declaredStringInterner)
+			values, err = collectColumnRetainedSemanticStreamV1RetainedJSONParserDocumentTrusted(cfg, retainedSkipTrie, documents[i], uint64(row), streamEntryCapacity, streams, pathInterner, declaredPathTrie, declaredValuesDest, declaredStringInterner, trustedValidJSON)
 			streams.maxPathBytes = prevMaxPathBytes
 		}
 		if err != nil {
@@ -1959,18 +2099,24 @@ func columnRetainedSemanticStreamV1DeclaredPathTrieForConfig(cfg ColumnStoreConf
 }
 
 func collectColumnRetainedSemanticStreamV1RootFastPathDocument(cfg ColumnStoreConfig, plan columnRetainedSemanticStreamV1RootFastPathPlan, document []byte, row uint64, streamEntryCapacity int, streams *columnRetainedSemanticStreamStreams, pathInterner *columnRetainedSemanticStreamV1PathSegmentInterner, declaredValues []columnDeclaredValue, declaredStringInterner *columnDeclaredStringInterner) ([]columnDeclaredValue, error) {
-	if !gjson.ValidBytes(document) {
+	return collectColumnRetainedSemanticStreamV1RootFastPathDocumentTrusted(cfg, plan, document, row, streamEntryCapacity, streams, pathInterner, declaredValues, declaredStringInterner, false)
+}
+
+func collectColumnRetainedSemanticStreamV1RootFastPathDocumentTrusted(cfg ColumnStoreConfig, plan columnRetainedSemanticStreamV1RootFastPathPlan, document []byte, row uint64, streamEntryCapacity int, streams *columnRetainedSemanticStreamStreams, pathInterner *columnRetainedSemanticStreamV1PathSegmentInterner, declaredValues []columnDeclaredValue, declaredStringInterner *columnDeclaredStringInterner, trustedValidJSON bool) ([]columnDeclaredValue, error) {
+	if !trustedValidJSON && !gjson.ValidBytes(document) {
 		return nil, errors.New("invalid JSON: invalid JSON")
 	}
 	if !jsonDocumentLooksObject(document) {
 		return nil, errors.New("semantic-stream-v1 retained root must be a JSON object")
 	}
 	var stackValues [8]jsonParserIndexValue
-	valuesRaw := stackValues[:]
-	if len(cfg.Columns) > len(stackValues) {
-		valuesRaw = make([]jsonParserIndexValue, len(cfg.Columns))
-	} else {
-		valuesRaw = valuesRaw[:len(cfg.Columns)]
+	var valuesRaw []jsonParserIndexValue
+	if plan.declaredRowsReady {
+		if len(cfg.Columns) > len(stackValues) {
+			valuesRaw = make([]jsonParserIndexValue, len(cfg.Columns))
+		} else {
+			valuesRaw = stackValues[:len(cfg.Columns)]
+		}
 	}
 	type retainedRootValue struct {
 		path      string
@@ -3364,10 +3510,14 @@ func collectColumnRetainedSemanticStreamPaths(raw json.RawMessage, path []string
 }
 
 func collectColumnRetainedSemanticStreamV1RetainedJSONParserDocument(cfg ColumnStoreConfig, skip *columnRetainedSemanticStreamV1RetainedSkipTrie, document []byte, row uint64, streamEntryCapacity int, streams *columnRetainedSemanticStreamStreams, pathInterner *columnRetainedSemanticStreamV1PathSegmentInterner, declared *columnRetainedSemanticStreamV1DeclaredPathTrie, declaredValues []columnDeclaredValue, declaredStringInterner *columnDeclaredStringInterner) ([]columnDeclaredValue, error) {
+	return collectColumnRetainedSemanticStreamV1RetainedJSONParserDocumentTrusted(cfg, skip, document, row, streamEntryCapacity, streams, pathInterner, declared, declaredValues, declaredStringInterner, false)
+}
+
+func collectColumnRetainedSemanticStreamV1RetainedJSONParserDocumentTrusted(cfg ColumnStoreConfig, skip *columnRetainedSemanticStreamV1RetainedSkipTrie, document []byte, row uint64, streamEntryCapacity int, streams *columnRetainedSemanticStreamStreams, pathInterner *columnRetainedSemanticStreamV1PathSegmentInterner, declared *columnRetainedSemanticStreamV1DeclaredPathTrie, declaredValues []columnDeclaredValue, declaredStringInterner *columnDeclaredStringInterner, trustedValidJSON bool) ([]columnDeclaredValue, error) {
 	if cfg.RetainedPayload != ColumnRetainedPayloadNonColumn {
 		return nil, fmt.Errorf("collections: retained payload policy %q cannot produce object payload", cfg.RetainedPayload)
 	}
-	if !gjson.ValidBytes(document) {
+	if !trustedValidJSON && !gjson.ValidBytes(document) {
 		return nil, errors.New("collections: invalid JSON document for column retained payload: invalid JSON")
 	}
 	if !jsonDocumentLooksObject(document) {

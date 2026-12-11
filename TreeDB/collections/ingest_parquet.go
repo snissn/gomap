@@ -20,9 +20,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
 )
 
@@ -209,6 +211,9 @@ type parquetNode struct {
 	colStoreType     ColumnStoreValueType
 	colStoreNullable bool
 	requiresNonNull  bool
+	declaredColIdx   int
+	declaredDict     bool
+	parentDefLevel   int
 
 	// Group fields (valid when kind == pqNodeGroup).
 	children []*parquetNode
@@ -226,14 +231,24 @@ type parquetNode struct {
 }
 
 type ingestParquetPlan struct {
-	topNodes             []*parquetNode
-	projectedLeafIndices []int
-	leafIndexToSlot      []int
-	totalFileLeaves      int
-	isProjectedSubset    bool
-	idTopIdx             int   // index into topNodes for "_id", or -1
-	rowSchemaSlots       []int // parallel to topNodes when schema != nil (-1 for synthetic "_id")
-	numSchemaCols        int
+	topNodes                []*parquetNode
+	leafNodes               []*parquetNode
+	projectedLeafIndices    []int
+	leafIndexToSlot         []int
+	totalFileLeaves         int
+	isProjectedSubset       bool
+	isFlatNonRepeated       bool
+	hasRepeatedOrCollection bool
+	idTopIdx                int   // index into topNodes for "_id", or -1
+	rowSchemaSlots          []int // parallel to topNodes when schema != nil (-1 for synthetic "_id")
+	numSchemaCols           int
+	declaredCfg             ColumnStoreConfig
+	declaredSchemaHash      uint64
+	canDirectDecodeDeclared bool
+	allProjectedDeclared    bool
+	declaredColBound        []bool
+	hasUnboundDeclared      bool
+	unboundRequiredCol      string
 }
 
 type projectedParquetRowGroup struct {
@@ -252,39 +267,69 @@ func (g *projectedParquetRowGroup) Rows() parquet.Rows {
 }
 
 type ingestParquetDeclaredCol struct {
-	name      string
-	path      string
-	valueType ColumnStoreValueType
-	nullable  bool
+	colIdx     int
+	name       string
+	path       string
+	valueType  ColumnStoreValueType
+	nullable   bool
+	dictionary bool
 }
 
 type ingestParquetDeclaredSchema struct {
-	byPath     map[string]ingestParquetDeclaredCol
-	nameToPath map[string]string
+	cfg             ColumnStoreConfig
+	byPath          map[string]ingestParquetDeclaredCol
+	nameToPath      map[string]string
+	hasDupPaths     bool
+	allScalarDirect bool
+}
+
+func parquetDeclaredScalarSupported(vt ColumnStoreValueType) bool {
+	switch vt {
+	case ColumnStoreValueBool,
+		ColumnStoreValueInt8, ColumnStoreValueInt16, ColumnStoreValueInt32, ColumnStoreValueInt64,
+		ColumnStoreValueUint8, ColumnStoreValueUint16, ColumnStoreValueUint32, ColumnStoreValueUint64,
+		ColumnStoreValueFloat32, ColumnStoreValueDouble,
+		ColumnStoreValueString, ColumnStoreValueBytes:
+		return true
+	default:
+		return false
+	}
 }
 
 func buildIngestParquetDeclaredSchema(meta CollectionMeta) *ingestParquetDeclaredSchema {
 	if meta.Options.RowSchema != nil || meta.Options.ColumnStore == nil || len(meta.Options.ColumnStore.Columns) == 0 {
 		return nil
 	}
-	cols := meta.Options.ColumnStore.Columns
+	cfg := meta.Options.ColumnStore.copy()
+	cols := cfg.Columns
 	ds := &ingestParquetDeclaredSchema{
-		byPath:     make(map[string]ingestParquetDeclaredCol, len(cols)),
-		nameToPath: make(map[string]string, len(cols)),
+		cfg:             cfg,
+		byPath:          make(map[string]ingestParquetDeclaredCol, len(cols)),
+		nameToPath:      make(map[string]string, len(cols)),
+		allScalarDirect: true,
 	}
-	for _, c := range cols {
+	for colIdx, c := range cols {
+		if !parquetDeclaredScalarSupported(c.ValueType) {
+			ds.allScalarDirect = false
+		}
 		srcPath := c.Path
 		if srcPath == "" {
 			srcPath = c.Name
 		}
 		if srcPath == "" {
+			ds.allScalarDirect = false
 			continue
 		}
+		if _, dup := ds.byPath[srcPath]; dup {
+			ds.hasDupPaths = true
+		}
 		ds.byPath[srcPath] = ingestParquetDeclaredCol{
-			name:      c.Name,
-			path:      srcPath,
-			valueType: c.ValueType,
-			nullable:  c.Nullable,
+			colIdx:     colIdx,
+			name:       c.Name,
+			path:       srcPath,
+			valueType:  c.ValueType,
+			nullable:   c.Nullable,
+			dictionary: c.Dictionary,
 		}
 		if c.Name != "" {
 			ds.nameToPath[c.Name] = srcPath
@@ -606,6 +651,11 @@ func buildIngestParquetPlan(
 	if schema != nil {
 		plan.numSchemaCols = len(schema.Columns)
 		plan.rowSchemaSlots = make([]int, 0, len(selected))
+	} else if declared != nil && len(declared.cfg.Columns) > 0 {
+		plan.declaredCfg = declared.cfg
+		plan.declaredSchemaHash = declared.cfg.SchemaHash
+		plan.canDirectDecodeDeclared = declared.allScalarDirect && !declared.hasDupPaths
+		plan.declaredColBound = make([]bool, len(declared.cfg.Columns))
 	}
 
 	for _, tc := range selected {
@@ -613,7 +663,7 @@ func buildIngestParquetPlan(
 		if projRoot != nil {
 			childProj = projRoot.children[tc.Name()]
 		}
-		node, compErr := compileParquetNode(tc, true, "", declared, childProj, plan)
+		node, compErr := compileParquetNode(tc, true, "", 0, declared, childProj, plan)
 		if compErr != nil {
 			if opts.OnError == IngestFilesOnErrorIgnore {
 				return nil, true, nil
@@ -635,6 +685,36 @@ func buildIngestParquetPlan(
 	}
 
 	plan.isProjectedSubset = len(plan.projectedLeafIndices) < totalLeaves
+	plan.isFlatNonRepeated = len(plan.leafNodes) > 0 && !plan.hasRepeatedOrCollection
+	if plan.isFlatNonRepeated {
+		for _, ln := range plan.leafNodes {
+			if ln.repLevel != 0 {
+				plan.isFlatNonRepeated = false
+				break
+			}
+		}
+	}
+	if plan.canDirectDecodeDeclared {
+		for colIdx, col := range plan.declaredCfg.Columns {
+			if !plan.declaredColBound[colIdx] {
+				plan.hasUnboundDeclared = true
+				if !col.Nullable && plan.unboundRequiredCol == "" {
+					plan.unboundRequiredCol = col.Path
+					if plan.unboundRequiredCol == "" {
+						plan.unboundRequiredCol = col.Name
+					}
+				}
+			}
+		}
+		allDecl := len(plan.topNodes) > 0 && plan.unboundRequiredCol == ""
+		for _, n := range plan.topNodes {
+			if n.kind != pqNodeLeaf || n.declaredColIdx < 0 || strings.Contains(n.name, ".") {
+				allDecl = false
+				break
+			}
+		}
+		plan.allProjectedDeclared = allDecl
+	}
 	return plan, false, nil
 }
 
@@ -670,13 +750,24 @@ func compileParquetNode(
 	col *parquet.Column,
 	allowRepeatedWrap bool,
 	pathPrefix string,
+	parentDefLevel int,
 	declared *ingestParquetDeclaredSchema,
 	proj *parquetProjectionNode,
 	plan *ingestParquetPlan,
 ) (*parquetNode, error) {
 	// Handle bare repeated field (not wrapped in a LIST logical type).
 	if allowRepeatedWrap && col.Repeated() {
-		elem, err := compileParquetNode(col, false, pathPrefix, nil, proj, plan)
+		plan.hasRepeatedOrCollection = true
+		fullPath := col.Name()
+		if pathPrefix != "" {
+			fullPath = pathPrefix + "." + col.Name()
+		}
+		if declared != nil {
+			if _, ok := declared.byPath[fullPath]; ok {
+				plan.canDirectDecodeDeclared = false
+			}
+		}
+		elem, err := compileParquetNode(col, false, pathPrefix, col.MaxDefinitionLevel(), nil, proj, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -691,6 +782,8 @@ func compileParquetNode(
 			repLevel:        col.MaxRepetitionLevel() - 1,
 			firstSlot:       elem.firstSlot,
 			lastSlot:        elem.lastSlot,
+			declaredColIdx:  -1,
+			parentDefLevel:  parentDefLevel,
 			elemRepLevel:    col.MaxRepetitionLevel(),
 			elemRepDefLevel: col.MaxDefinitionLevel(),
 			elem:            elem,
@@ -711,15 +804,26 @@ func compileParquetNode(
 			plan.leafIndexToSlot[leafIdx] = slot
 		}
 		var (
-			declaredType ColumnStoreValueType
-			nullable     bool
-			reqNonNull   bool
+			declaredType   ColumnStoreValueType
+			nullable       bool
+			reqNonNull     bool
+			declaredColIdx = -1
+			declaredDict   bool
 		)
 		if declared != nil {
 			if dc, ok := declared.byPath[fullPath]; ok {
 				declaredType = dc.valueType
 				nullable = dc.nullable
 				reqNonNull = !dc.nullable
+				if plan.canDirectDecodeDeclared {
+					if strings.Contains(col.Name(), ".") || col.MaxRepetitionLevel() != 0 {
+						plan.canDirectDecodeDeclared = false
+					} else {
+						declaredColIdx = dc.colIdx
+						declaredDict = dc.dictionary
+						plan.declaredColBound[dc.colIdx] = true
+					}
+				}
 			}
 		}
 		n := &parquetNode{
@@ -737,11 +841,21 @@ func compileParquetNode(
 			colStoreType:     declaredType,
 			colStoreNullable: nullable,
 			requiresNonNull:  reqNonNull,
+			declaredColIdx:   declaredColIdx,
+			declaredDict:     declaredDict,
+			parentDefLevel:   parentDefLevel,
 		}
 		if err := classifyParquetLeafType(col.Type(), n); err != nil {
 			return nil, err
 		}
+		plan.leafNodes = append(plan.leafNodes, n)
 		return n, nil
+	}
+
+	if declared != nil {
+		if _, ok := declared.byPath[fullPath]; ok {
+			plan.canDirectDecodeDeclared = false
+		}
 	}
 
 	// Non-leaf node: check MAP, LIST, or general GROUP.
@@ -755,6 +869,7 @@ func compileParquetNode(
 	switch lt.(type) {
 	case *format.MapType:
 		if children := col.Columns(); len(children) == 1 && children[0].Repeated() {
+			plan.hasRepeatedOrCollection = true
 			kv := children[0]
 			kvChildren := kv.Columns()
 			if len(kvChildren) >= 1 {
@@ -781,13 +896,13 @@ func compileParquetNode(
 						}
 					}
 				}
-				keyNode, err := compileParquetNode(kvChildren[0], true, "", nil, nil, plan)
+				keyNode, err := compileParquetNode(kvChildren[0], true, "", kv.MaxDefinitionLevel(), nil, nil, plan)
 				if err != nil {
 					return nil, err
 				}
 				var valNode *parquetNode
 				if len(kvChildren) >= 2 {
-					valNode, err = compileParquetNode(kvChildren[1], true, "", nil, valProj, plan)
+					valNode, err = compileParquetNode(kvChildren[1], true, "", kv.MaxDefinitionLevel(), nil, valProj, plan)
 					if err != nil {
 						return nil, err
 					}
@@ -813,6 +928,8 @@ func compileParquetNode(
 					firstSlot:        firstSlot,
 					lastSlot:         lastSlot,
 					fullPath:         fullPath,
+					declaredColIdx:   -1,
+					parentDefLevel:   parentDefLevel,
 					entryRepLevel:    kv.MaxRepetitionLevel(),
 					entryRepDefLevel: kv.MaxDefinitionLevel(),
 					mapKey:           keyNode,
@@ -823,6 +940,7 @@ func compileParquetNode(
 
 	case *format.ListType:
 		if children := col.Columns(); len(children) == 1 && children[0].Repeated() {
+			plan.hasRepeatedOrCollection = true
 			rep := children[0]
 			var elemCol *parquet.Column
 			if rep.Leaf() {
@@ -852,7 +970,7 @@ func compileParquetNode(
 					}
 				}
 			}
-			elemNode, err := compileParquetNode(elemCol, elemCol != rep, "", nil, elemProj, plan)
+			elemNode, err := compileParquetNode(elemCol, elemCol != rep, "", rep.MaxDefinitionLevel(), nil, elemProj, plan)
 			if err != nil {
 				return nil, err
 			}
@@ -868,6 +986,8 @@ func compileParquetNode(
 				firstSlot:       elemNode.firstSlot,
 				lastSlot:        elemNode.lastSlot,
 				fullPath:        fullPath,
+				declaredColIdx:  -1,
+				parentDefLevel:  parentDefLevel,
 				elemRepLevel:    rep.MaxRepetitionLevel(),
 				elemRepDefLevel: rep.MaxDefinitionLevel(),
 				elem:            elemNode,
@@ -881,6 +1001,7 @@ func compileParquetNode(
 	compiledChildren := make([]*parquetNode, 0, len(children))
 	firstSlot, lastSlot := -1, -1
 	reqNonNull := false
+	groupDefLevel := col.MaxDefinitionLevel()
 	for _, ch := range children {
 		var childProj *parquetProjectionNode
 		if proj != nil && !proj.all {
@@ -890,7 +1011,7 @@ func compileParquetNode(
 				continue
 			}
 		}
-		cn, err := compileParquetNode(ch, true, fullPath, declared, childProj, plan)
+		cn, err := compileParquetNode(ch, true, fullPath, groupDefLevel, declared, childProj, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -911,11 +1032,13 @@ func compileParquetNode(
 		name:            col.Name(),
 		quotedKey:       makeQuotedJSONKey(col.Name()),
 		kind:            pqNodeGroup,
-		defLevel:        col.MaxDefinitionLevel(),
+		defLevel:        groupDefLevel,
 		repLevel:        col.MaxRepetitionLevel(),
 		firstSlot:       firstSlot,
 		lastSlot:        lastSlot,
 		fullPath:        fullPath,
+		declaredColIdx:  -1,
+		parentDefLevel:  parentDefLevel,
 		requiresNonNull: reqNonNull,
 		children:        compiledChildren,
 	}, nil
@@ -1096,6 +1219,8 @@ func (a *parquetRowArena) rotateAfterFlush() {
 	a.batchElems = 0
 }
 
+var errParquetShortColumnPage = errors.New("short parquet column page")
+
 func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *ingestParquetFileState, rgIdx int) error {
 	rg := fs.rowGroups[rgIdx]
 	plan := fs.plan
@@ -1111,6 +1236,53 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 		}
 		return fmt.Errorf("collections: parquet %q row group %d has no projected leaf columns", fs.path, rgIdx)
 	}
+	if plan.isFlatNonRepeated {
+		return w.processParquetRowGroupFlatColumnar(ctx, fs, rgIdx)
+	}
+	return w.processParquetRowGroupRows(ctx, fs, rgIdx)
+}
+
+func (w *ingestWorkerState) parquetColumnPrebuildFlags(plan *ingestParquetPlan) (trustedJSON, useDirectDeclared, allDeclared, omitJSON bool) {
+	if w.schema != nil || !w.canPrebuildColumn || w.preparedIneligible.Load() {
+		return false, false, false, false
+	}
+	trustedJSON = true
+	if !plan.canDirectDecodeDeclared {
+		return true, false, false, false
+	}
+	useDirectDeclared = true
+	allDeclared = plan.allProjectedDeclared
+	if allDeclared &&
+		(w.col == nil || w.col.db == nil || !w.col.db.CommandWALEnabled()) &&
+		(w.col == nil || w.col.manager == nil || !w.col.manager.changeStreamEnabled()) {
+		omitJSON = true
+	}
+	return trustedJSON, useDirectDeclared, allDeclared, omitJSON
+}
+
+func (w *ingestWorkerState) ensureParquetDocBatchMode(
+	ctx context.Context,
+	plan *ingestParquetPlan,
+	trustedJSON, useDirectDeclared, allDeclared, omitJSON bool,
+) error {
+	if !trustedJSON && !useDirectDeclared && !omitJSON {
+		return nil
+	}
+	return w.ensureDocBatchMode(
+		ctx,
+		trustedJSON,
+		useDirectDeclared,
+		allDeclared,
+		omitJSON,
+		plan.declaredSchemaHash,
+		plan.declaredCfg,
+	)
+}
+
+func (w *ingestWorkerState) processParquetRowGroupRows(ctx context.Context, fs *ingestParquetFileState, rgIdx int) error {
+	rg := fs.rowGroups[rgIdx]
+	plan := fs.plan
+	numLeaves := len(plan.projectedLeafIndices)
 
 	var rows parquet.Rows
 	if plan.isProjectedSubset {
@@ -1131,22 +1303,31 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 	}
 	defer func() { _ = rows.Close() }()
 
+	trustedJSON, useDirectDeclared, allDeclared, omitJSON := w.parquetColumnPrebuildFlags(plan)
+	if w.schema == nil && trustedJSON {
+		if err := w.ensureParquetDocBatchMode(ctx, plan, trustedJSON, useDirectDeclared, allDeclared, omitJSON); err != nil {
+			return err
+		}
+	}
+
 	rowBuf := make([]parquet.Row, ingestParquetReadBatchRows)
 	slots := make([][]parquet.Value, numLeaves)
 	pos := make([]int, numLeaves)
 	leafToSlot := plan.leafIndexToSlot
 
 	var (
-		jsonScratch = make([]byte, 0, 4096)
-		idScratch   = make([]byte, 0, 128)
-		docArena    []byte
-		idArena     []byte
-		rowArena    parquetRowArena
-		rowsRead    int64
+		jsonScratch    = make([]byte, 0, 4096)
+		idScratch      = make([]byte, 0, 128)
+		convertScratch = make([]byte, 0, 128)
+		docArena       []byte
+		idArena        []byte
+		rowArena       parquetRowArena
+		rowsRead       int64
 	)
 	if w.schema != nil {
 		rowArena = newParquetRowArena(plan.numSchemaCols, w.opts.BatchSize)
 	}
+	numDeclaredCols := len(plan.declaredCfg.Columns)
 
 	for {
 		if ctx.Err() != nil {
@@ -1209,6 +1390,42 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 				if len(w.rows) == 0 {
 					rowArena.rotateAfterFlush()
 				}
+			} else if useDirectDeclared {
+				if len(w.ids) == 0 {
+					if err := w.ensureParquetDocBatchMode(ctx, plan, trustedJSON, useDirectDeclared, allDeclared, omitJSON); err != nil {
+						return err
+					}
+				}
+				declaredVals := w.allocDeclaredValues(numDeclaredCols)
+				id, doc, encErr := w.encodeParquetJSONDocAndDeclared(plan, slots, pos, declaredVals, w.getDeclaredStringInterner(), &jsonScratch, &idScratch, &convertScratch, &docArena, &idArena)
+				if encErr != nil {
+					w.discardLastDeclaredValues(numDeclaredCols)
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, encErr)
+				}
+				if err := w.appendParquetDoc(ctx, id, doc, columnDeclaredRow{ID: id, Values: declaredVals}, true, int64(len(id)+len(doc))); err != nil {
+					return err
+				}
+			} else if trustedJSON {
+				if len(w.ids) == 0 {
+					if err := w.ensureParquetDocBatchMode(ctx, plan, true, false, false, false); err != nil {
+						return err
+					}
+				}
+				id, doc, encErr := w.encodeParquetJSONDoc(plan, slots, pos, &jsonScratch, &idScratch, &docArena, &idArena)
+				if encErr != nil {
+					if w.opts.OnError == IngestFilesOnErrorIgnore {
+						w.rowsSkipped.Add(1)
+						continue
+					}
+					return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, encErr)
+				}
+				if err := w.appendParquetDoc(ctx, id, doc, columnDeclaredRow{}, false, int64(len(id)+len(doc))); err != nil {
+					return err
+				}
 			} else {
 				id, doc, encErr := w.encodeParquetJSONDoc(plan, slots, pos, &jsonScratch, &idScratch, &docArena, &idArena)
 				if encErr != nil {
@@ -1248,6 +1465,1480 @@ func (w *ingestWorkerState) processParquetRowGroup(ctx context.Context, fs *inge
 			return fmt.Errorf("collections: read parquet %q row group %d: %w", fs.path, rgIdx, readErr)
 		}
 	}
+}
+
+// --- Direct Columnar ColumnChunk.Pages() Fast Path (Flat Non-Repeated Row Groups) ---
+
+type parquetFlatColMode uint8
+
+const (
+	pqFlatModeValues parquetFlatColMode = iota
+	pqFlatModeInt32
+	pqFlatModeInt64
+	pqFlatModeInt96
+	pqFlatModeFloat
+	pqFlatModeDouble
+	pqFlatModeByteArray
+	pqFlatModeFixedLenByteArray
+	pqFlatModeDictInt32
+	pqFlatModeBool
+)
+
+type parquetFlatColumnCursor struct {
+	node        *parquetNode
+	pages       parquet.Pages
+	curPage     parquet.Page
+	eof         bool
+	pageRows    int
+	pagePos     int
+	nonNullIx   int
+	consumedRow int64
+	defLevels   []byte
+	maxDef      byte
+	mode        parquetFlatColMode
+
+	int32s    []int32
+	int64s    []int64
+	int96s    []deprecated.Int96
+	floats    []float32
+	doubles   []float64
+	baData    []byte
+	baOffsets []uint32
+	flbaData  []byte
+	flbaSize  int
+
+	dict      parquet.Dictionary
+	dictIdxs  []int32
+	dictStrs  []string
+	dictReady []bool
+
+	boolRdr parquet.BooleanReader
+	boolBuf [256]bool
+	boolOff int
+	boolLen int
+
+	valRdr parquet.ValueReader
+	valBuf []parquet.Value
+	valOff int
+	valLen int
+}
+
+func (c *parquetFlatColumnCursor) close() {
+	if c.curPage != nil {
+		parquet.Release(c.curPage)
+		c.curPage = nil
+	}
+	if c.pages != nil {
+		_ = c.pages.Close()
+		c.pages = nil
+	}
+}
+
+func (c *parquetFlatColumnCursor) bindFallbackPage(p parquet.Page) {
+	c.mode = pqFlatModeValues
+	c.valRdr = p.Values()
+	c.valOff = 0
+	c.valLen = 0
+	if len(c.valBuf) == 0 {
+		c.valBuf = make([]parquet.Value, 256)
+	}
+}
+
+func (c *parquetFlatColumnCursor) ensurePage() (bool, error) {
+	if c.eof {
+		return false, nil
+	}
+	for c.curPage == nil || c.pagePos >= c.pageRows {
+		if c.curPage != nil {
+			parquet.Release(c.curPage)
+			c.curPage = nil
+		}
+		p, err := c.pages.ReadPage()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				c.eof = true
+				return false, nil
+			}
+			return false, err
+		}
+		if p == nil {
+			continue
+		}
+		nRows := int(p.NumValues())
+		if nRows <= 0 {
+			parquet.Release(p)
+			continue
+		}
+		c.curPage = p
+		c.pageRows = nRows
+		c.pagePos = 0
+		c.nonNullIx = 0
+		c.defLevels = p.DefinitionLevels()
+		c.maxDef = byte(c.node.defLevel)
+		if c.defLevels != nil && len(c.defLevels) != nRows {
+			c.bindFallbackPage(p)
+			return true, nil
+		}
+		if dict := p.Dictionary(); dict != nil {
+			data := p.Data()
+			if data.Kind() == encoding.Int32 {
+				c.mode = pqFlatModeDictInt32
+				if c.dict != dict || len(c.dictStrs) < dict.Len() {
+					c.dict = dict
+					c.dictStrs = nil
+					c.dictReady = nil
+				}
+				c.dictIdxs = data.Int32()
+				return true, nil
+			}
+			c.bindFallbackPage(p)
+			return true, nil
+		}
+		data := p.Data()
+		switch data.Kind() {
+		case encoding.Int32:
+			if c.node.physKind == parquet.Int32 {
+				c.mode = pqFlatModeInt32
+				c.int32s = data.Int32()
+				return true, nil
+			}
+		case encoding.Int64:
+			if c.node.physKind == parquet.Int64 {
+				c.mode = pqFlatModeInt64
+				c.int64s = data.Int64()
+				return true, nil
+			}
+		case encoding.Int96:
+			if c.node.physKind == parquet.Int96 {
+				c.mode = pqFlatModeInt96
+				c.int96s = data.Int96()
+				return true, nil
+			}
+		case encoding.Float:
+			if c.node.physKind == parquet.Float {
+				c.mode = pqFlatModeFloat
+				c.floats = data.Float()
+				return true, nil
+			}
+		case encoding.Double:
+			if c.node.physKind == parquet.Double {
+				c.mode = pqFlatModeDouble
+				c.doubles = data.Double()
+				return true, nil
+			}
+		case encoding.ByteArray:
+			if c.node.physKind == parquet.ByteArray {
+				baData, baOffsets := data.ByteArray()
+				if len(baOffsets) > 0 {
+					c.mode = pqFlatModeByteArray
+					c.baData = baData
+					c.baOffsets = baOffsets
+					return true, nil
+				}
+			}
+		case encoding.FixedLenByteArray:
+			if c.node.physKind == parquet.FixedLenByteArray {
+				flbaData, flbaSize := data.FixedLenByteArray()
+				if flbaSize > 0 {
+					c.mode = pqFlatModeFixedLenByteArray
+					c.flbaData = flbaData
+					c.flbaSize = flbaSize
+					return true, nil
+				}
+			}
+		case encoding.Boolean:
+			if c.node.physKind == parquet.Boolean && c.defLevels == nil {
+				if br, ok := p.Values().(parquet.BooleanReader); ok {
+					c.mode = pqFlatModeBool
+					c.boolRdr = br
+					c.boolOff = 0
+					c.boolLen = 0
+					return true, nil
+				}
+			}
+		}
+		c.bindFallbackPage(p)
+		return true, nil
+	}
+	return true, nil
+}
+
+func (c *parquetFlatColumnCursor) ensureValBuf() error {
+	if c.valOff < c.valLen {
+		return nil
+	}
+	n, err := c.valRdr.ReadValues(c.valBuf)
+	if n > 0 {
+		c.valOff = 0
+		c.valLen = n
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return errParquetShortColumnPage
+	}
+	return err
+}
+
+func (c *parquetFlatColumnCursor) ensureBoolBuf() error {
+	if c.boolOff < c.boolLen {
+		return nil
+	}
+	n, err := c.boolRdr.ReadBooleans(c.boolBuf[:])
+	if n > 0 {
+		c.boolOff = 0
+		c.boolLen = n
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return errParquetShortColumnPage
+	}
+	return err
+}
+
+func (c *parquetFlatColumnCursor) curDefLevel() (int, error) {
+	if c.mode == pqFlatModeValues {
+		if err := c.ensureValBuf(); err != nil {
+			return 0, err
+		}
+		return c.valBuf[c.valOff].DefinitionLevel(), nil
+	}
+	if c.defLevels != nil {
+		return int(c.defLevels[c.pagePos]), nil
+	}
+	return int(c.maxDef), nil
+}
+
+func (c *parquetFlatColumnCursor) skipRow(rowNum int64) error {
+	if c.consumedRow >= rowNum {
+		return nil
+	}
+	c.consumedRow = rowNum
+	switch c.mode {
+	case pqFlatModeValues:
+		if err := c.ensureValBuf(); err != nil {
+			return err
+		}
+		c.valOff++
+		c.pagePos++
+		return nil
+	case pqFlatModeBool:
+		if err := c.ensureBoolBuf(); err != nil {
+			return err
+		}
+		c.boolOff++
+		c.pagePos++
+		return nil
+	default:
+		if c.defLevels == nil || c.defLevels[c.pagePos] == c.maxDef {
+			c.nonNullIx++
+		}
+		c.pagePos++
+		return nil
+	}
+}
+
+func (c *parquetFlatColumnCursor) skipNull(rowNum int64) error {
+	if c.consumedRow >= rowNum {
+		return nil
+	}
+	c.consumedRow = rowNum
+	if c.mode == pqFlatModeValues {
+		if err := c.ensureValBuf(); err != nil {
+			return err
+		}
+		c.valOff++
+	}
+	c.pagePos++
+	return nil
+}
+
+// readParquetValue advances the cursor by 1 row and returns the current value
+// as a parquet.Value (plus whether it is null). Used for complex logical types,
+// nested structs, and fallback pages.
+func (c *parquetFlatColumnCursor) readParquetValue(rowNum int64) (parquet.Value, bool, error) {
+	c.consumedRow = rowNum
+	if c.mode == pqFlatModeValues {
+		if err := c.ensureValBuf(); err != nil {
+			return parquet.Value{}, false, err
+		}
+		v := c.valBuf[c.valOff]
+		c.valOff++
+		c.pagePos++
+		return v, v.IsNull() || v.DefinitionLevel() < c.node.defLevel, nil
+	}
+	if c.defLevels != nil && c.defLevels[c.pagePos] < c.maxDef {
+		c.pagePos++
+		return parquet.Value{}, true, nil
+	}
+	c.pagePos++
+	switch c.mode {
+	case pqFlatModeInt32:
+		if c.nonNullIx >= len(c.int32s) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		v := parquet.Int32Value(c.int32s[c.nonNullIx])
+		c.nonNullIx++
+		return v, false, nil
+	case pqFlatModeInt64:
+		if c.nonNullIx >= len(c.int64s) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		v := parquet.Int64Value(c.int64s[c.nonNullIx])
+		c.nonNullIx++
+		return v, false, nil
+	case pqFlatModeInt96:
+		if c.nonNullIx >= len(c.int96s) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		v := parquet.Int96Value(c.int96s[c.nonNullIx])
+		c.nonNullIx++
+		return v, false, nil
+	case pqFlatModeFloat:
+		if c.nonNullIx >= len(c.floats) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		v := parquet.FloatValue(c.floats[c.nonNullIx])
+		c.nonNullIx++
+		return v, false, nil
+	case pqFlatModeDouble:
+		if c.nonNullIx >= len(c.doubles) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		v := parquet.DoubleValue(c.doubles[c.nonNullIx])
+		c.nonNullIx++
+		return v, false, nil
+	case pqFlatModeByteArray:
+		if c.nonNullIx+1 >= len(c.baOffsets) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		start := c.baOffsets[c.nonNullIx]
+		end := c.baOffsets[c.nonNullIx+1]
+		c.nonNullIx++
+		if start > end || int(end) > len(c.baData) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		return parquet.ByteArrayValue(c.baData[start:end]), false, nil
+	case pqFlatModeFixedLenByteArray:
+		off := c.nonNullIx * c.flbaSize
+		end := off + c.flbaSize
+		c.nonNullIx++
+		if end > len(c.flbaData) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		return parquet.FixedLenByteArrayValue(c.flbaData[off:end]), false, nil
+	case pqFlatModeDictInt32:
+		if c.nonNullIx >= len(c.dictIdxs) {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		idx := c.dictIdxs[c.nonNullIx]
+		c.nonNullIx++
+		if idx < 0 || int(idx) >= c.dict.Len() {
+			return parquet.Value{}, false, errParquetShortColumnPage
+		}
+		return c.dict.Index(idx), false, nil
+	case pqFlatModeBool:
+		if err := c.ensureBoolBuf(); err != nil {
+			return parquet.Value{}, false, err
+		}
+		b := c.boolBuf[c.boolOff]
+		c.boolOff++
+		return parquet.BooleanValue(b), false, nil
+	default:
+		return parquet.Value{}, false, errParquetShortColumnPage
+	}
+}
+
+func (c *parquetFlatColumnCursor) resolveDictString(idx int32, interner *columnDeclaredStringInterner) (string, error) {
+	dictLen := c.dict.Len()
+	if idx < 0 || int(idx) >= dictLen {
+		return "", errParquetShortColumnPage
+	}
+	if len(c.dictReady) < dictLen {
+		c.dictStrs = make([]string, dictLen)
+		c.dictReady = make([]bool, dictLen)
+	}
+	if c.dictReady[idx] {
+		return c.dictStrs[idx], nil
+	}
+	raw := c.dict.Index(idx).ByteArray()
+	s := internParquetUTF8String(raw, c.node.declaredDict, interner)
+	c.dictStrs[idx] = s
+	c.dictReady[idx] = true
+	return s, nil
+}
+
+// decodeDeclaredValueFast decodes the current row from c directly into a
+// columnDeclaredValue without parquet.Value boxing on common scalar types.
+func (c *parquetFlatColumnCursor) decodeDeclaredValueFast(
+	rowNum int64,
+	col ColumnStoreColumn,
+	interner *columnDeclaredStringInterner,
+	scratch *[]byte,
+) (columnDeclaredValue, error) {
+	n := c.node
+	if c.mode != pqFlatModeValues {
+		if c.defLevels != nil && c.defLevels[c.pagePos] < c.maxDef {
+			c.consumedRow = rowNum
+			c.pagePos++
+			if !col.Nullable {
+				return columnDeclaredValue{}, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
+		}
+		if n.logical == pqLogNull {
+			if err := c.skipRow(rowNum); err != nil {
+				return columnDeclaredValue{}, err
+			}
+			if !col.Nullable {
+				return columnDeclaredValue{}, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
+		}
+		switch col.ValueType {
+		case ColumnStoreValueInt64:
+			if c.mode == pqFlatModeInt64 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int64s) {
+					return columnDeclaredValue{}, errParquetShortColumnPage
+				}
+				v := c.int64s[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				return columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: v}, nil
+			}
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int32s) {
+					return columnDeclaredValue{}, errParquetShortColumnPage
+				}
+				v := int64(c.int32s[c.nonNullIx])
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				return columnDeclaredValue{Type: ColumnStoreValueInt64, Present: true, Int64: v}, nil
+			}
+		case ColumnStoreValueInt32:
+			if c.mode == pqFlatModeInt32 && n.logical != pqLogDecimal && n.logical != pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int32s) {
+					return columnDeclaredValue{}, errParquetShortColumnPage
+				}
+				v := c.int32s[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				return columnDeclaredValue{Type: ColumnStoreValueInt32, Present: true, Int32: v}, nil
+			}
+		case ColumnStoreValueUint64:
+			if c.mode == pqFlatModeInt64 && n.logical == pqLogUnsignedInt {
+				if c.nonNullIx >= len(c.int64s) {
+					return columnDeclaredValue{}, errParquetShortColumnPage
+				}
+				v := uint64(c.int64s[c.nonNullIx])
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				return columnDeclaredValue{Type: ColumnStoreValueUint64, Present: true, Uint64: v}, nil
+			}
+		case ColumnStoreValueDouble:
+			if c.mode == pqFlatModeDouble && n.logical == pqLogNone {
+				if c.nonNullIx >= len(c.doubles) {
+					return columnDeclaredValue{}, errParquetShortColumnPage
+				}
+				f := c.doubles[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					if col.Nullable {
+						return columnDeclaredValue{Type: ColumnStoreValueDouble, Present: true, Null: true}, nil
+					}
+					return columnDeclaredValue{}, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, col.ValueType)
+				}
+				return columnDeclaredValue{Type: ColumnStoreValueDouble, Present: true, Double: f}, nil
+			}
+		case ColumnStoreValueFloat32:
+			if c.mode == pqFlatModeFloat && n.logical == pqLogNone {
+				if c.nonNullIx >= len(c.floats) {
+					return columnDeclaredValue{}, errParquetShortColumnPage
+				}
+				f := c.floats[c.nonNullIx]
+				c.nonNullIx++
+				c.pagePos++
+				c.consumedRow = rowNum
+				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+					if col.Nullable {
+						return columnDeclaredValue{Type: ColumnStoreValueFloat32, Present: true, Null: true}, nil
+					}
+					return columnDeclaredValue{}, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, col.ValueType)
+				}
+				return columnDeclaredValue{Type: ColumnStoreValueFloat32, Present: true, Float32: f}, nil
+			}
+		case ColumnStoreValueBool:
+			if c.mode == pqFlatModeBool {
+				if err := c.ensureBoolBuf(); err != nil {
+					return columnDeclaredValue{}, err
+				}
+				b := c.boolBuf[c.boolOff]
+				c.boolOff++
+				c.pagePos++
+				c.consumedRow = rowNum
+				return columnDeclaredValue{Type: ColumnStoreValueBool, Present: true, Bool: b}, nil
+			}
+		case ColumnStoreValueString:
+			if n.logical == pqLogString || n.logical == pqLogJSON {
+				if c.mode == pqFlatModeDictInt32 {
+					if c.nonNullIx >= len(c.dictIdxs) {
+						return columnDeclaredValue{}, errParquetShortColumnPage
+					}
+					idx := c.dictIdxs[c.nonNullIx]
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					s, err := c.resolveDictString(idx, interner)
+					if err != nil {
+						return columnDeclaredValue{}, err
+					}
+					return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: s}, nil
+				}
+				if c.mode == pqFlatModeByteArray {
+					if c.nonNullIx+1 >= len(c.baOffsets) {
+						return columnDeclaredValue{}, errParquetShortColumnPage
+					}
+					start := c.baOffsets[c.nonNullIx]
+					end := c.baOffsets[c.nonNullIx+1]
+					c.nonNullIx++
+					c.pagePos++
+					c.consumedRow = rowNum
+					if start > end || int(end) > len(c.baData) {
+						return columnDeclaredValue{}, errParquetShortColumnPage
+					}
+					s := internParquetUTF8String(c.baData[start:end], col.Dictionary, interner)
+					return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: s}, nil
+				}
+			}
+		}
+	}
+
+	v, isNull, err := c.readParquetValue(rowNum)
+	if err != nil {
+		return columnDeclaredValue{}, err
+	}
+	if isNull {
+		if !col.Nullable {
+			return columnDeclaredValue{}, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
+	}
+	return decodeParquetLeafToDeclaredValue(n, v, col, interner, scratch)
+}
+
+func (w *ingestWorkerState) processParquetRowGroupFlatColumnar(ctx context.Context, fs *ingestParquetFileState, rgIdx int) error {
+	rg := fs.rowGroups[rgIdx]
+	plan := fs.plan
+	numLeaves := len(plan.projectedLeafIndices)
+	allChunks := rg.ColumnChunks()
+	cursors := make([]parquetFlatColumnCursor, numLeaves)
+	for s, origIdx := range plan.projectedLeafIndices {
+		if origIdx < 0 || origIdx >= len(allChunks) {
+			for k := 0; k < s; k++ {
+				cursors[k].close()
+			}
+			return fmt.Errorf("collections: parquet %q row group %d column index %d out of range (%d)", fs.path, rgIdx, origIdx, len(allChunks))
+		}
+		cursors[s] = parquetFlatColumnCursor{
+			node:  plan.leafNodes[s],
+			pages: allChunks[origIdx].Pages(),
+		}
+	}
+	defer func() {
+		for s := range cursors {
+			cursors[s].close()
+		}
+	}()
+
+	trustedJSON, useDirectDeclared, allDeclared, omitJSON := w.parquetColumnPrebuildFlags(plan)
+	if w.schema == nil && trustedJSON {
+		if err := w.ensureParquetDocBatchMode(ctx, plan, trustedJSON, useDirectDeclared, allDeclared, omitJSON); err != nil {
+			return err
+		}
+	}
+
+	var (
+		jsonScratch    = make([]byte, 0, 4096)
+		idScratch      = make([]byte, 0, 128)
+		convertScratch = make([]byte, 0, 128)
+		docArena       []byte
+		idArena        []byte
+		rowArena       parquetRowArena
+		rowsRead       int64
+	)
+	if w.schema != nil {
+		rowArena = newParquetRowArena(plan.numSchemaCols, w.opts.BatchSize)
+	}
+	numDeclaredCols := len(plan.declaredCfg.Columns)
+
+	finishRowCursors := func(rowNum int64) error {
+		for s := range cursors {
+			if cursors[s].consumedRow < rowNum {
+				if err := cursors[s].skipRow(rowNum); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	handleReadErr := func(readErr error) error {
+		if w.opts.OnError == IngestFilesOnErrorIgnore {
+			fs.partialRead.Store(true)
+			remaining := rg.NumRows() - rowsRead
+			if remaining < 1 {
+				remaining = 1
+			}
+			w.rowsSkipped.Add(remaining)
+			return nil
+		}
+		return fmt.Errorf("collections: read parquet %q row group %d: %w", fs.path, rgIdx, readErr)
+	}
+
+	for {
+		if rowsRead&255 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		eofCount := 0
+		firstEOFSlot := -1
+		for s := range cursors {
+			hasRow, err := cursors[s].ensurePage()
+			if err != nil {
+				return handleReadErr(err)
+			}
+			if !hasRow {
+				eofCount++
+				if firstEOFSlot < 0 {
+					firstEOFSlot = s
+				}
+			}
+		}
+		if eofCount == numLeaves {
+			if rowsRead < rg.NumRows() {
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					fs.partialRead.Store(true)
+					w.rowsSkipped.Add(rg.NumRows() - rowsRead)
+					return nil
+				}
+				return fmt.Errorf("collections: truncated parquet %q row group %d: read %d of %d rows", fs.path, rgIdx, rowsRead, rg.NumRows())
+			}
+			return nil
+		}
+		rowsRead++
+		if eofCount > 0 {
+			if w.opts.OnError == IngestFilesOnErrorIgnore {
+				fs.partialRead.Store(true)
+				w.rowsSkipped.Add(1)
+				for s := range cursors {
+					if !cursors[s].eof {
+						if err := cursors[s].skipRow(rowsRead); err != nil {
+							return handleReadErr(err)
+						}
+					}
+				}
+				continue
+			}
+			return fmt.Errorf("collections: truncated parquet %q row group %d row %d: missing value for projected leaf %d", fs.path, rgIdx, rowsRead, plan.projectedLeafIndices[firstEOFSlot])
+		}
+
+		if w.schema != nil {
+			rowVals := rowArena.alloc(plan.numSchemaCols)
+			id, approxBytes, convErr := w.decodeParquetFlatRowSchema(plan, cursors, rowsRead, rowVals, &jsonScratch, &idScratch, &idArena)
+			if convErr != nil {
+				rowArena.discardLast(plan.numSchemaCols)
+				if errors.Is(convErr, errParquetShortColumnPage) {
+					return handleReadErr(convErr)
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+						return handleReadErr(skipErr)
+					}
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, convErr)
+			}
+			if err := w.appendRow(ctx, id, rowVals, approxBytes); err != nil {
+				return err
+			}
+			if len(w.rows) == 0 {
+				rowArena.rotateAfterFlush()
+			}
+		} else if useDirectDeclared && omitJSON {
+			if len(w.ids) == 0 {
+				if err := w.ensureParquetDocBatchMode(ctx, plan, true, true, true, true); err != nil {
+					return err
+				}
+			}
+			declaredVals := w.allocDeclaredValues(numDeclaredCols)
+			id, approxBytes, decErr := w.decodeParquetFlatAllDeclaredOnly(plan, cursors, rowsRead, declaredVals, w.getDeclaredStringInterner(), &idScratch, &convertScratch, &idArena)
+			if decErr != nil {
+				w.discardLastDeclaredValues(numDeclaredCols)
+				if errors.Is(decErr, errParquetShortColumnPage) {
+					return handleReadErr(decErr)
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+						return handleReadErr(skipErr)
+					}
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, decErr)
+			}
+			if err := w.appendParquetDoc(ctx, id, nil, columnDeclaredRow{ID: id, Values: declaredVals}, true, approxBytes); err != nil {
+				return err
+			}
+		} else if useDirectDeclared {
+			if len(w.ids) == 0 {
+				if err := w.ensureParquetDocBatchMode(ctx, plan, true, true, allDeclared, false); err != nil {
+					return err
+				}
+			}
+			declaredVals := w.allocDeclaredValues(numDeclaredCols)
+			id, doc, encErr := w.encodeParquetFlatJSONDocAndDeclared(plan, cursors, rowsRead, declaredVals, w.getDeclaredStringInterner(), &jsonScratch, &idScratch, &convertScratch, &docArena, &idArena)
+			if encErr != nil {
+				w.discardLastDeclaredValues(numDeclaredCols)
+				if errors.Is(encErr, errParquetShortColumnPage) {
+					return handleReadErr(encErr)
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+						return handleReadErr(skipErr)
+					}
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, encErr)
+			}
+			if err := w.appendParquetDoc(ctx, id, doc, columnDeclaredRow{ID: id, Values: declaredVals}, true, int64(len(id)+len(doc))); err != nil {
+				return err
+			}
+		} else if trustedJSON {
+			if len(w.ids) == 0 {
+				if err := w.ensureParquetDocBatchMode(ctx, plan, true, false, false, false); err != nil {
+					return err
+				}
+			}
+			id, doc, encErr := w.encodeParquetFlatJSONDoc(plan, cursors, rowsRead, &jsonScratch, &idScratch, &docArena, &idArena)
+			if encErr != nil {
+				if errors.Is(encErr, errParquetShortColumnPage) {
+					return handleReadErr(encErr)
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+						return handleReadErr(skipErr)
+					}
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, encErr)
+			}
+			if err := w.appendParquetDoc(ctx, id, doc, columnDeclaredRow{}, false, int64(len(id)+len(doc))); err != nil {
+				return err
+			}
+		} else {
+			id, doc, encErr := w.encodeParquetFlatJSONDoc(plan, cursors, rowsRead, &jsonScratch, &idScratch, &docArena, &idArena)
+			if encErr != nil {
+				if errors.Is(encErr, errParquetShortColumnPage) {
+					return handleReadErr(encErr)
+				}
+				if w.opts.OnError == IngestFilesOnErrorIgnore {
+					if skipErr := finishRowCursors(rowsRead); skipErr != nil {
+						return handleReadErr(skipErr)
+					}
+					w.rowsSkipped.Add(1)
+					continue
+				}
+				return fmt.Errorf("collections: %s (row group %d, row %d): %w", fs.path, rgIdx, rowsRead, encErr)
+			}
+			if err := w.appendDoc(ctx, id, doc); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (w *ingestWorkerState) decodeParquetFlatRowSchema(
+	plan *ingestParquetPlan,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	rowVals []RowValue,
+	jsonScratch *[]byte,
+	idScratch *[]byte,
+	idArena *[]byte,
+) ([]byte, int64, error) {
+	m := w.rowMapping
+	var (
+		explicitID  []byte
+		approxBytes int64
+	)
+
+	for ti, node := range plan.topNodes {
+		si := plan.rowSchemaSlots[ti]
+		isIDCol := ti == plan.idTopIdx
+
+		if isIDCol && si < 0 {
+			idBytes, hasID, err := extractParquetFlatIDValue(node, cursors, rowNum, (*idScratch)[:0])
+			if err != nil {
+				return nil, 0, err
+			}
+			if hasID {
+				*idScratch = idBytes
+				explicitID = idBytes
+			}
+			continue
+		}
+
+		sc := m.schema.Columns[si]
+		rv, valBytes, err := decodeParquetFlatNodeToRowValue(node, sc, cursors, rowNum, jsonScratch)
+		if err != nil {
+			return nil, 0, err
+		}
+		if rv.IsNull && !sc.Nullable {
+			return nil, 0, fmt.Errorf("column %q is NOT NULL", sc.Name)
+		}
+		rowVals[si] = rv
+		approxBytes += valBytes
+
+		if isIDCol && !rv.IsNull {
+			switch sc.Type {
+			case RowColString:
+				if rv.String != "" {
+					explicitID = []byte(rv.String)
+				}
+			case RowColInt64:
+				*idScratch = strconv.AppendInt((*idScratch)[:0], rv.Int64, 10)
+				explicitID = *idScratch
+			case RowColUint64:
+				*idScratch = strconv.AppendUint((*idScratch)[:0], rv.Uint64, 10)
+				explicitID = *idScratch
+			case RowColBytes:
+				if len(rv.Bytes) > 0 {
+					explicitID = rv.Bytes
+				}
+			}
+		}
+	}
+
+	for si, sc := range m.schema.Columns {
+		if rowVals[si].IsNull && !sc.Nullable {
+			return nil, 0, fmt.Errorf("missing required NOT NULL column %q", sc.Name)
+		}
+	}
+
+	id, err := w.deriveParquetRowSchemaID(explicitID, rowVals, idArena)
+	if err != nil {
+		return nil, 0, err
+	}
+	return id, approxBytes, nil
+}
+
+func extractParquetFlatIDValue(node *parquetNode, cursors []parquetFlatColumnCursor, rowNum int64, dst []byte) ([]byte, bool, error) {
+	if node.firstSlot < 0 {
+		return dst, false, nil
+	}
+	defLevel, err := cursors[node.firstSlot].curDefLevel()
+	if err != nil {
+		return dst, false, err
+	}
+	if defLevel < node.defLevel {
+		for s := node.firstSlot; s <= node.lastSlot; s++ {
+			if err := cursors[s].skipNull(rowNum); err != nil {
+				return dst, false, err
+			}
+		}
+		return dst, false, nil
+	}
+	if node.kind != pqNodeLeaf {
+		for s := node.firstSlot; s <= node.lastSlot; s++ {
+			_ = cursors[s].skipRow(rowNum)
+		}
+		return dst, false, errors.New("_id column must be a scalar type")
+	}
+	v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
+	if err != nil {
+		return dst, false, err
+	}
+	if isNull {
+		return dst, false, nil
+	}
+	dst = appendParquetLeafAsPlainString(dst, node, v)
+	if len(dst) == 0 {
+		return dst, false, nil
+	}
+	return dst, true, nil
+}
+
+func decodeParquetFlatNodeToRowValue(
+	n *parquetNode,
+	sc RowColumnDef,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	jsonScratch *[]byte,
+) (RowValue, int64, error) {
+	if n.firstSlot < 0 {
+		return RowNull(), 0, nil
+	}
+	defLevel, err := cursors[n.firstSlot].curDefLevel()
+	if err != nil {
+		return RowValue{}, 0, err
+	}
+	if defLevel < n.defLevel {
+		for s := n.firstSlot; s <= n.lastSlot; s++ {
+			if err := cursors[s].skipNull(rowNum); err != nil {
+				return RowValue{}, 0, err
+			}
+		}
+		return RowNull(), 0, nil
+	}
+	if n.kind == pqNodeLeaf {
+		v, isNull, err := cursors[n.slotIdx].readParquetValue(rowNum)
+		if err != nil {
+			return RowValue{}, 0, err
+		}
+		if isNull {
+			return RowNull(), 0, nil
+		}
+		return decodeParquetLeafToRowValue(n, v, sc, jsonScratch)
+	}
+	buf, err := appendParquetFlatNodeJSON((*jsonScratch)[:0], n, cursors, rowNum)
+	if err != nil {
+		return RowValue{}, 0, err
+	}
+	*jsonScratch = buf
+	switch sc.Type {
+	case RowColJSON:
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		return RowJSON(cp), int64(len(cp)), nil
+	case RowColString:
+		s := string(buf)
+		return RowString(s), int64(len(s)), nil
+	case RowColBytes:
+		cp := make([]byte, len(buf))
+		copy(cp, buf)
+		return RowBytes(cp), int64(len(cp)), nil
+	default:
+		return RowValue{}, 0, fmt.Errorf("column %q of type %s cannot accept nested parquet column", sc.Name, sc.Type)
+	}
+}
+
+func appendParquetFlatNodeJSON(dst []byte, n *parquetNode, cursors []parquetFlatColumnCursor, rowNum int64) ([]byte, error) {
+	if n.firstSlot < 0 {
+		if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		if n.kind == pqNodeGroup {
+			return append(dst, '{', '}'), nil
+		}
+		return append(dst, "null"...), nil
+	}
+	defLevel, err := cursors[n.firstSlot].curDefLevel()
+	if err != nil {
+		return nil, err
+	}
+	if defLevel < n.defLevel {
+		for s := n.firstSlot; s <= n.lastSlot; s++ {
+			if err := cursors[s].skipNull(rowNum); err != nil {
+				return nil, err
+			}
+		}
+		if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		return append(dst, "null"...), nil
+	}
+	if n.kind == pqNodeLeaf {
+		v, isNull, err := cursors[n.slotIdx].readParquetValue(rowNum)
+		if err != nil {
+			return nil, err
+		}
+		if isNull {
+			if n.requiresNonNull {
+				return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			return append(dst, "null"...), nil
+		}
+		return appendParquetLeafJSON(dst, n, v)
+	}
+	if n.kind == pqNodeGroup {
+		dst = append(dst, '{')
+		for i, ch := range n.children {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, ch.quotedKey...)
+			var err error
+			dst, err = appendParquetFlatNodeJSON(dst, ch, cursors, rowNum)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, '}'), nil
+	}
+	return append(dst, "null"...), nil
+}
+
+func (w *ingestWorkerState) encodeParquetFlatJSONDoc(
+	plan *ingestParquetPlan,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	jsonScratch *[]byte,
+	idScratch *[]byte,
+	docArena *[]byte,
+	idArena *[]byte,
+) ([]byte, []byte, error) {
+	buf := (*jsonScratch)[:0]
+	buf = append(buf, '{')
+	var explicitID []byte
+
+	for ti, node := range plan.topNodes {
+		if ti > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, node.quotedKey...)
+		if ti == plan.idTopIdx && node.kind == pqNodeLeaf && node.slotIdx >= 0 {
+			v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
+			if err != nil {
+				return nil, nil, err
+			}
+			if isNull {
+				if node.requiresNonNull {
+					return nil, nil, fmt.Errorf("column %q is NOT NULL", node.fullPath)
+				}
+				buf = append(buf, "null"...)
+				continue
+			}
+			idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+			if len(idBytes) > 0 {
+				*idScratch = idBytes
+				explicitID = idBytes
+			}
+			buf, err = appendParquetLeafJSON(buf, node, v)
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		var err error
+		buf, err = appendParquetFlatNodeJSON(buf, node, cursors, rowNum)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	buf = append(buf, '}')
+	*jsonScratch = buf
+
+	var id []byte
+	if len(explicitID) > 0 {
+		id = copyBytesIntoArena(idArena, ingestParquetIDArenaSize, explicitID)
+	} else {
+		id = w.nextGeneratedIDFromArena(idArena)
+	}
+	doc := copyBytesIntoArena(docArena, ingestParquetDocArenaSize, buf)
+	return id, doc, nil
+}
+
+func initParquetUnboundDeclaredValues(plan *ingestParquetPlan, declaredVals []columnDeclaredValue) error {
+	if !plan.hasUnboundDeclared {
+		return nil
+	}
+	if plan.unboundRequiredCol != "" {
+		return fmt.Errorf("column %q is NOT NULL", plan.unboundRequiredCol)
+	}
+	for colIdx, col := range plan.declaredCfg.Columns {
+		if !plan.declaredColBound[colIdx] {
+			declaredVals[colIdx] = columnDeclaredValue{
+				Type:    col.ValueType,
+				Present: false,
+				Null:    true,
+			}
+		}
+	}
+	return nil
+}
+
+func approxColumnDeclaredValueBytes(val columnDeclaredValue) int64 {
+	if val.Null || !val.Present {
+		return 1
+	}
+	switch val.Type {
+	case ColumnStoreValueString:
+		return int64(len(val.String)) + 2
+	case ColumnStoreValueBytes:
+		return int64(len(val.Bytes)) + 2
+	default:
+		return 8
+	}
+}
+
+func appendColumnDeclaredValueAsPlainID(dst []byte, val columnDeclaredValue) []byte {
+	if !val.Present || val.Null {
+		return dst
+	}
+	switch val.Type {
+	case ColumnStoreValueString:
+		return append(dst, val.String...)
+	case ColumnStoreValueInt8:
+		return strconv.AppendInt(dst, int64(val.Int8), 10)
+	case ColumnStoreValueInt16:
+		return strconv.AppendInt(dst, int64(val.Int16), 10)
+	case ColumnStoreValueInt32:
+		return strconv.AppendInt(dst, int64(val.Int32), 10)
+	case ColumnStoreValueInt64:
+		return strconv.AppendInt(dst, val.Int64, 10)
+	case ColumnStoreValueUint8:
+		return strconv.AppendUint(dst, uint64(val.Uint8), 10)
+	case ColumnStoreValueUint16:
+		return strconv.AppendUint(dst, uint64(val.Uint16), 10)
+	case ColumnStoreValueUint32:
+		return strconv.AppendUint(dst, uint64(val.Uint32), 10)
+	case ColumnStoreValueUint64:
+		return strconv.AppendUint(dst, val.Uint64, 10)
+	case ColumnStoreValueFloat32:
+		return strconv.AppendFloat(dst, float64(val.Float32), 'g', -1, 32)
+	case ColumnStoreValueDouble:
+		return strconv.AppendFloat(dst, val.Double, 'g', -1, 64)
+	case ColumnStoreValueBool:
+		if val.Bool {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case ColumnStoreValueBytes:
+		return appendParquetBase64Raw(dst, val.Bytes)
+	default:
+		return dst
+	}
+}
+
+func parquetIDLogicalMatchesDeclaredScalar(logical parquetLeafLogical) bool {
+	return logical == pqLogNone ||
+		logical == pqLogString ||
+		logical == pqLogJSON ||
+		logical == pqLogSignedInt ||
+		logical == pqLogUnsignedInt
+}
+
+func (w *ingestWorkerState) decodeParquetFlatAllDeclaredOnly(
+	plan *ingestParquetPlan,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	declaredVals []columnDeclaredValue,
+	interner *columnDeclaredStringInterner,
+	idScratch *[]byte,
+	convertScratch *[]byte,
+	idArena *[]byte,
+) ([]byte, int64, error) {
+	if err := initParquetUnboundDeclaredValues(plan, declaredVals); err != nil {
+		return nil, 0, err
+	}
+	cols := plan.declaredCfg.Columns
+	var (
+		explicitID  []byte
+		approxBytes int64
+	)
+	for ti, node := range plan.topNodes {
+		colIdx := node.declaredColIdx
+		col := cols[colIdx]
+		if ti == plan.idTopIdx && !parquetIDLogicalMatchesDeclaredScalar(node.logical) {
+			v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
+			if err != nil {
+				return nil, 0, err
+			}
+			var val columnDeclaredValue
+			if isNull {
+				if !col.Nullable {
+					return nil, 0, fmt.Errorf("column %q is NOT NULL", node.fullPath)
+				}
+				val = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
+			} else {
+				idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+				if len(idBytes) > 0 {
+					*idScratch = idBytes
+					explicitID = idBytes
+				}
+				val, err = decodeParquetLeafToDeclaredValue(node, v, col, interner, convertScratch)
+				if err != nil {
+					return nil, 0, err
+				}
+			}
+			declaredVals[colIdx] = val
+			approxBytes += approxColumnDeclaredValueBytes(val)
+			continue
+		}
+		val, err := cursors[node.slotIdx].decodeDeclaredValueFast(rowNum, col, interner, convertScratch)
+		if err != nil {
+			return nil, 0, err
+		}
+		declaredVals[colIdx] = val
+		approxBytes += approxColumnDeclaredValueBytes(val)
+		if ti == plan.idTopIdx && !val.Null && val.Present {
+			if col.ValueType == ColumnStoreValueString {
+				if val.String != "" {
+					*idScratch = append((*idScratch)[:0], val.String...)
+					explicitID = *idScratch
+				}
+			} else {
+				idBytes := appendColumnDeclaredValueAsPlainID((*idScratch)[:0], val)
+				if len(idBytes) > 0 {
+					*idScratch = idBytes
+					explicitID = idBytes
+				}
+			}
+		}
+	}
+	var id []byte
+	if len(explicitID) > 0 {
+		id = copyBytesIntoArena(idArena, ingestParquetIDArenaSize, explicitID)
+	} else {
+		id = w.nextGeneratedIDFromArena(idArena)
+	}
+	return id, approxBytes + int64(len(id)), nil
+}
+
+func markNullGroupDeclaredLeaves(n *parquetNode, declaredVals []columnDeclaredValue, cols []ColumnStoreColumn) error {
+	if n.kind == pqNodeLeaf {
+		if n.declaredColIdx >= 0 {
+			col := cols[n.declaredColIdx]
+			if !col.Nullable {
+				return fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			declaredVals[n.declaredColIdx] = columnDeclaredValue{
+				Type:    col.ValueType,
+				Present: false,
+				Null:    true,
+			}
+		}
+		return nil
+	}
+	if n.kind == pqNodeGroup {
+		for _, ch := range n.children {
+			if err := markNullGroupDeclaredLeaves(ch, declaredVals, cols); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func appendParquetFlatNodeJSONAndDeclared(
+	dst []byte,
+	n *parquetNode,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	declaredVals []columnDeclaredValue,
+	cols []ColumnStoreColumn,
+	interner *columnDeclaredStringInterner,
+	convertScratch *[]byte,
+) ([]byte, error) {
+	if n.firstSlot < 0 {
+		if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		if n.kind == pqNodeGroup {
+			return append(dst, '{', '}'), nil
+		}
+		return append(dst, "null"...), nil
+	}
+	defLevel, err := cursors[n.firstSlot].curDefLevel()
+	if err != nil {
+		return nil, err
+	}
+	if defLevel < n.defLevel {
+		for s := n.firstSlot; s <= n.lastSlot; s++ {
+			if err := cursors[s].skipNull(rowNum); err != nil {
+				return nil, err
+			}
+		}
+		if n.kind == pqNodeLeaf && n.declaredColIdx >= 0 {
+			col := cols[n.declaredColIdx]
+			if !col.Nullable {
+				return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			declaredVals[n.declaredColIdx] = columnDeclaredValue{
+				Type:    col.ValueType,
+				Present: true,
+				Null:    true,
+			}
+			return append(dst, "null"...), nil
+		}
+		if n.kind == pqNodeGroup {
+			if err := markNullGroupDeclaredLeaves(n, declaredVals, cols); err != nil {
+				return nil, err
+			}
+		} else if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		return append(dst, "null"...), nil
+	}
+	if n.kind == pqNodeLeaf {
+		if n.declaredColIdx >= 0 {
+			col := cols[n.declaredColIdx]
+			val, err := cursors[n.slotIdx].decodeDeclaredValueFast(rowNum, col, interner, convertScratch)
+			if err != nil {
+				return nil, err
+			}
+			declaredVals[n.declaredColIdx] = val
+			return appendColumnDeclaredValueJSON(dst, val), nil
+		}
+		v, isNull, err := cursors[n.slotIdx].readParquetValue(rowNum)
+		if err != nil {
+			return nil, err
+		}
+		if isNull {
+			if n.requiresNonNull {
+				return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			return append(dst, "null"...), nil
+		}
+		return appendParquetLeafJSON(dst, n, v)
+	}
+	if n.kind == pqNodeGroup {
+		dst = append(dst, '{')
+		for i, ch := range n.children {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, ch.quotedKey...)
+			var err error
+			dst, err = appendParquetFlatNodeJSONAndDeclared(dst, ch, cursors, rowNum, declaredVals, cols, interner, convertScratch)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, '}'), nil
+	}
+	return append(dst, "null"...), nil
+}
+
+func (w *ingestWorkerState) encodeParquetFlatJSONDocAndDeclared(
+	plan *ingestParquetPlan,
+	cursors []parquetFlatColumnCursor,
+	rowNum int64,
+	declaredVals []columnDeclaredValue,
+	interner *columnDeclaredStringInterner,
+	jsonScratch *[]byte,
+	idScratch *[]byte,
+	convertScratch *[]byte,
+	docArena *[]byte,
+	idArena *[]byte,
+) ([]byte, []byte, error) {
+	if err := initParquetUnboundDeclaredValues(plan, declaredVals); err != nil {
+		return nil, nil, err
+	}
+	cols := plan.declaredCfg.Columns
+	buf := (*jsonScratch)[:0]
+	buf = append(buf, '{')
+	var explicitID []byte
+
+	for ti, node := range plan.topNodes {
+		if ti > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, node.quotedKey...)
+		if ti == plan.idTopIdx && node.kind == pqNodeLeaf && node.slotIdx >= 0 {
+			if node.declaredColIdx >= 0 {
+				col := cols[node.declaredColIdx]
+				if !parquetIDLogicalMatchesDeclaredScalar(node.logical) {
+					v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
+					if err != nil {
+						return nil, nil, err
+					}
+					var val columnDeclaredValue
+					if isNull {
+						if !col.Nullable {
+							return nil, nil, fmt.Errorf("column %q is NOT NULL", node.fullPath)
+						}
+						val = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
+					} else {
+						idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+						if len(idBytes) > 0 {
+							*idScratch = idBytes
+							explicitID = idBytes
+						}
+						val, err = decodeParquetLeafToDeclaredValue(node, v, col, interner, convertScratch)
+						if err != nil {
+							return nil, nil, err
+						}
+					}
+					declaredVals[node.declaredColIdx] = val
+					buf = appendColumnDeclaredValueJSON(buf, val)
+					continue
+				}
+				val, err := cursors[node.slotIdx].decodeDeclaredValueFast(rowNum, col, interner, convertScratch)
+				if err != nil {
+					return nil, nil, err
+				}
+				declaredVals[node.declaredColIdx] = val
+				if !val.Null && val.Present {
+					if col.ValueType == ColumnStoreValueString {
+						if val.String != "" {
+							*idScratch = append((*idScratch)[:0], val.String...)
+							explicitID = *idScratch
+						}
+					} else {
+						idBytes := appendColumnDeclaredValueAsPlainID((*idScratch)[:0], val)
+						if len(idBytes) > 0 {
+							*idScratch = idBytes
+							explicitID = idBytes
+						}
+					}
+				}
+				buf = appendColumnDeclaredValueJSON(buf, val)
+				continue
+			}
+			v, isNull, err := cursors[node.slotIdx].readParquetValue(rowNum)
+			if err != nil {
+				return nil, nil, err
+			}
+			if isNull {
+				if node.requiresNonNull {
+					return nil, nil, fmt.Errorf("column %q is NOT NULL", node.fullPath)
+				}
+				buf = append(buf, "null"...)
+				continue
+			}
+			idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+			if len(idBytes) > 0 {
+				*idScratch = idBytes
+				explicitID = idBytes
+			}
+			buf, err = appendParquetLeafJSON(buf, node, v)
+			if err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		var err error
+		buf, err = appendParquetFlatNodeJSONAndDeclared(buf, node, cursors, rowNum, declaredVals, cols, interner, convertScratch)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	buf = append(buf, '}')
+	*jsonScratch = buf
+
+	var id []byte
+	if len(explicitID) > 0 {
+		id = copyBytesIntoArena(idArena, ingestParquetIDArenaSize, explicitID)
+	} else {
+		id = w.nextGeneratedIDFromArena(idArena)
+	}
+	doc := copyBytesIntoArena(docArena, ingestParquetDocArenaSize, buf)
+	return id, doc, nil
 }
 
 // --- Direct RowSchema Fast Path (ENGINE = row / ENGINE = hybrid) ---
@@ -1775,6 +3466,173 @@ func (w *ingestWorkerState) encodeParquetJSONDoc(
 	return id, doc, nil
 }
 
+func (w *ingestWorkerState) encodeParquetJSONDocAndDeclared(
+	plan *ingestParquetPlan,
+	slots [][]parquet.Value,
+	pos []int,
+	declaredVals []columnDeclaredValue,
+	interner *columnDeclaredStringInterner,
+	jsonScratch *[]byte,
+	idScratch *[]byte,
+	convertScratch *[]byte,
+	docArena *[]byte,
+	idArena *[]byte,
+) ([]byte, []byte, error) {
+	if err := initParquetUnboundDeclaredValues(plan, declaredVals); err != nil {
+		return nil, nil, err
+	}
+	cols := plan.declaredCfg.Columns
+	buf := (*jsonScratch)[:0]
+	buf = append(buf, '{')
+	var explicitID []byte
+
+	for ti, node := range plan.topNodes {
+		if ti > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, node.quotedKey...)
+		if ti == plan.idTopIdx && node.kind == pqNodeLeaf && node.slotIdx >= 0 {
+			s := slots[node.slotIdx]
+			p := pos[node.slotIdx]
+			if p < len(s) {
+				v := s[p]
+				if !v.IsNull() && v.DefinitionLevel() >= node.defLevel {
+					idBytes := appendParquetLeafAsPlainString((*idScratch)[:0], node, v)
+					if len(idBytes) > 0 {
+						*idScratch = idBytes
+						explicitID = idBytes
+					}
+				}
+			}
+		}
+		var err error
+		buf, err = appendParquetNodeJSONAndDeclared(buf, node, slots, pos, declaredVals, cols, interner, convertScratch)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	buf = append(buf, '}')
+	*jsonScratch = buf
+
+	var id []byte
+	if len(explicitID) > 0 {
+		id = copyBytesIntoArena(idArena, ingestParquetIDArenaSize, explicitID)
+	} else {
+		id = w.nextGeneratedIDFromArena(idArena)
+	}
+	doc := copyBytesIntoArena(docArena, ingestParquetDocArenaSize, buf)
+	return id, doc, nil
+}
+
+func appendParquetNodeJSONAndDeclared(
+	dst []byte,
+	n *parquetNode,
+	slots [][]parquet.Value,
+	pos []int,
+	declaredVals []columnDeclaredValue,
+	cols []ColumnStoreColumn,
+	interner *columnDeclaredStringInterner,
+	convertScratch *[]byte,
+) ([]byte, error) {
+	if n.firstSlot < 0 {
+		if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		if n.kind == pqNodeGroup {
+			return append(dst, '{', '}'), nil
+		}
+		return append(dst, "null"...), nil
+	}
+	s0 := slots[n.firstSlot]
+	p0 := pos[n.firstSlot]
+	if p0 >= len(s0) {
+		if n.kind == pqNodeLeaf && n.declaredColIdx >= 0 {
+			col := cols[n.declaredColIdx]
+			if !col.Nullable {
+				return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			declaredVals[n.declaredColIdx] = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
+			return append(dst, "null"...), nil
+		}
+		if n.kind == pqNodeGroup {
+			if err := markNullGroupDeclaredLeaves(n, declaredVals, cols); err != nil {
+				return nil, err
+			}
+		} else if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		return append(dst, "null"...), nil
+	}
+	v0 := s0[p0]
+	if v0.DefinitionLevel() < n.defLevel {
+		advanceParquetNullSubtree(n, pos)
+		if n.kind == pqNodeLeaf && n.declaredColIdx >= 0 {
+			col := cols[n.declaredColIdx]
+			if !col.Nullable {
+				return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			declaredVals[n.declaredColIdx] = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
+			return append(dst, "null"...), nil
+		}
+		if n.kind == pqNodeGroup {
+			if err := markNullGroupDeclaredLeaves(n, declaredVals, cols); err != nil {
+				return nil, err
+			}
+		} else if n.requiresNonNull {
+			return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		return append(dst, "null"...), nil
+	}
+
+	switch n.kind {
+	case pqNodeLeaf:
+		pos[n.slotIdx]++
+		if v0.IsNull() {
+			if n.declaredColIdx >= 0 {
+				col := cols[n.declaredColIdx]
+				if !col.Nullable {
+					return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+				}
+				declaredVals[n.declaredColIdx] = columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}
+				return append(dst, "null"...), nil
+			}
+			if n.requiresNonNull {
+				return nil, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+			}
+			return append(dst, "null"...), nil
+		}
+		if n.declaredColIdx >= 0 {
+			col := cols[n.declaredColIdx]
+			val, err := decodeParquetLeafToDeclaredValue(n, v0, col, interner, convertScratch)
+			if err != nil {
+				return nil, err
+			}
+			declaredVals[n.declaredColIdx] = val
+			return appendColumnDeclaredValueJSON(dst, val), nil
+		}
+		return appendParquetLeafJSON(dst, n, v0)
+
+	case pqNodeGroup:
+		dst = append(dst, '{')
+		for i, ch := range n.children {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = append(dst, ch.quotedKey...)
+			var err error
+			dst, err = appendParquetNodeJSONAndDeclared(dst, ch, slots, pos, declaredVals, cols, interner, convertScratch)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, '}'), nil
+
+	default:
+		// Lists and maps cannot contain declared scalar columns (verified in plan).
+		return appendParquetNodeJSON(dst, n, slots, pos)
+	}
+}
+
 func extractParquetIDValue(node *parquetNode, slots [][]parquet.Value, pos []int, dst []byte) ([]byte, bool, error) {
 	if node.firstSlot < 0 {
 		return dst, false, nil
@@ -1991,187 +3849,432 @@ func typedColumnUnsignedIntBounds(vt ColumnStoreValueType) (maxVal uint64, bitSi
 	}
 }
 
+func internParquetUTF8String(raw []byte, useDict bool, interner *columnDeclaredStringInterner) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if !utf8.Valid(raw) {
+		norm := strings.ToValidUTF8(string(raw), "\ufffd")
+		if useDict && interner != nil {
+			return interner.intern([]byte(norm))
+		}
+		return norm
+	}
+	if useDict && interner != nil {
+		return interner.intern(raw)
+	}
+	return string(raw)
+}
+
+func decodeParquetDeclaredSignedInt(n *parquetNode, v parquet.Value, minV, maxV int64, bitSize int) (int64, error) {
+	var iv int64
+	switch n.physKind {
+	case parquet.Int32:
+		if n.logical == pqLogDecimal {
+			var err error
+			iv, err = scaleParquetDecimalToInt64(int64(v.Int32()), n.decScale)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
+			}
+		} else if n.logical == pqLogUnsignedInt {
+			iv = int64(uint32(v.Int32()))
+		} else {
+			iv = int64(v.Int32())
+		}
+	case parquet.Int64:
+		if n.logical == pqLogDecimal {
+			var err error
+			iv, err = scaleParquetDecimalToInt64(v.Int64(), n.decScale)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
+			}
+		} else if n.logical == pqLogUnsignedInt {
+			u := v.Uint64()
+			if u > uint64(maxV) {
+				return 0, fmt.Errorf("column %q uint64 %d overflows %s", n.fullPath, u, n.colStoreType)
+			}
+			iv = int64(u)
+		} else {
+			iv = v.Int64()
+		}
+	case parquet.Int96:
+		var err error
+		iv, err = parquetInt96ToUnixNano(v.Int96())
+		if err != nil {
+			return 0, fmt.Errorf("column %q %w", n.fullPath, err)
+		}
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		if n.logical == pqLogDecimal {
+			var stackBuf [64]byte
+			decBuf := appendParquetDecimalBytes(stackBuf[:0], v.ByteArray(), n.decScale)
+			var err error
+			iv, err = parseExactDecimalInt64(decBuf)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
+			}
+		} else if n.logical == pqLogString {
+			var err error
+			iv, err = strconv.ParseInt(strings.TrimSpace(string(v.ByteArray())), 10, bitSize)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s %q: %w", n.fullPath, n.colStoreType, string(v.ByteArray()), err)
+			}
+		} else {
+			return 0, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
+		}
+	default:
+		return 0, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
+	}
+	if iv < minV || iv > maxV {
+		return 0, fmt.Errorf("column %q value %d overflows %s", n.fullPath, iv, n.colStoreType)
+	}
+	return iv, nil
+}
+
+func decodeParquetDeclaredUnsignedInt(n *parquetNode, v parquet.Value, maxU uint64, bitSize int) (uint64, error) {
+	var uv uint64
+	switch n.physKind {
+	case parquet.Int32:
+		if n.logical == pqLogDecimal {
+			var err error
+			uv, err = scaleParquetDecimalToUint64(int64(v.Int32()), n.decScale)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
+			}
+		} else if n.logical == pqLogUnsignedInt {
+			uv = uint64(uint32(v.Int32()))
+		} else {
+			i := v.Int32()
+			if i < 0 {
+				return 0, fmt.Errorf("column %q negative value %d for %s", n.fullPath, i, n.colStoreType)
+			}
+			uv = uint64(i)
+		}
+	case parquet.Int64:
+		if n.logical == pqLogDecimal {
+			var err error
+			uv, err = scaleParquetDecimalToUint64(v.Int64(), n.decScale)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
+			}
+		} else if n.logical == pqLogUnsignedInt {
+			uv = v.Uint64()
+		} else {
+			i := v.Int64()
+			if i < 0 {
+				return 0, fmt.Errorf("column %q negative value %d for %s", n.fullPath, i, n.colStoreType)
+			}
+			uv = uint64(i)
+		}
+	case parquet.Int96:
+		ns, err := parquetInt96ToUnixNano(v.Int96())
+		if err != nil {
+			return 0, fmt.Errorf("column %q %w", n.fullPath, err)
+		}
+		if ns < 0 {
+			return 0, fmt.Errorf("column %q negative INT96 timestamp %d for %s", n.fullPath, ns, n.colStoreType)
+		}
+		uv = uint64(ns)
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		if n.logical == pqLogDecimal {
+			var stackBuf [64]byte
+			decBuf := appendParquetDecimalBytes(stackBuf[:0], v.ByteArray(), n.decScale)
+			var err error
+			uv, err = parseExactDecimalUint64(decBuf)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
+			}
+		} else if n.logical == pqLogString {
+			var err error
+			uv, err = strconv.ParseUint(strings.TrimSpace(string(v.ByteArray())), 10, bitSize)
+			if err != nil {
+				return 0, fmt.Errorf("column %q invalid %s %q: %w", n.fullPath, n.colStoreType, string(v.ByteArray()), err)
+			}
+		} else {
+			return 0, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
+		}
+	default:
+		return 0, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
+	}
+	if uv > maxU {
+		return 0, fmt.Errorf("column %q value %d overflows %s", n.fullPath, uv, n.colStoreType)
+	}
+	return uv, nil
+}
+
+func decodeParquetDeclaredFloat(n *parquetNode, v parquet.Value, nullable bool, isFloat32 bool) (float64, bool, error) {
+	var scratchBuf [64]byte
+	scratch := scratchBuf[:0]
+	f, err := decodeParquetLeafToFloat64(n, v, n.fullPath, true, &scratch)
+	if err != nil {
+		return 0, false, err
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		if nullable {
+			return 0, true, nil
+		}
+		return 0, false, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, n.colStoreType)
+	}
+	if isFloat32 {
+		f32 := float32(f)
+		if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
+			return 0, false, fmt.Errorf("column %q value %g overflows float32", n.fullPath, f)
+		}
+		f = float64(f32)
+	}
+	return f, false, nil
+}
+
+func decodeParquetDeclaredBool(n *parquetNode, v parquet.Value) (bool, error) {
+	switch n.physKind {
+	case parquet.Boolean:
+		return v.Boolean(), nil
+	case parquet.ByteArray, parquet.FixedLenByteArray:
+		if n.logical == pqLogString {
+			if b, ok := parseIngestBool(string(v.ByteArray())); ok {
+				return b, nil
+			}
+		}
+		return false, fmt.Errorf("column %q invalid bool %q", n.fullPath, string(v.ByteArray()))
+	default:
+		return false, fmt.Errorf("column %q expects bool, got parquet %v", n.fullPath, n.physKind)
+	}
+}
+
+func decodeParquetLeafToDeclaredValue(
+	n *parquetNode,
+	v parquet.Value,
+	col ColumnStoreColumn,
+	interner *columnDeclaredStringInterner,
+	scratch *[]byte,
+) (columnDeclaredValue, error) {
+	if n.logical == pqLogNull {
+		if !col.Nullable {
+			return columnDeclaredValue{}, fmt.Errorf("column %q is NOT NULL", n.fullPath)
+		}
+		return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
+	}
+	if minV, maxV, bitSize, ok := typedColumnSignedIntBounds(col.ValueType); ok {
+		iv, err := decodeParquetDeclaredSignedInt(n, v, minV, maxV, bitSize)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		out := columnDeclaredValue{Type: col.ValueType, Present: true}
+		switch col.ValueType {
+		case ColumnStoreValueInt8:
+			out.Int8 = int8(iv)
+		case ColumnStoreValueInt16:
+			out.Int16 = int16(iv)
+		case ColumnStoreValueInt32:
+			out.Int32 = int32(iv)
+		case ColumnStoreValueInt64:
+			out.Int64 = iv
+		}
+		return out, nil
+	}
+	if maxU, bitSize, ok := typedColumnUnsignedIntBounds(col.ValueType); ok {
+		uv, err := decodeParquetDeclaredUnsignedInt(n, v, maxU, bitSize)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		out := columnDeclaredValue{Type: col.ValueType, Present: true}
+		switch col.ValueType {
+		case ColumnStoreValueUint8:
+			out.Uint8 = uint8(uv)
+		case ColumnStoreValueUint16:
+			out.Uint16 = uint16(uv)
+		case ColumnStoreValueUint32:
+			out.Uint32 = uint32(uv)
+		case ColumnStoreValueUint64:
+			out.Uint64 = uv
+		}
+		return out, nil
+	}
+	switch col.ValueType {
+	case ColumnStoreValueFloat32, ColumnStoreValueDouble:
+		isF32 := col.ValueType == ColumnStoreValueFloat32
+		f, isNull, err := decodeParquetDeclaredFloat(n, v, col.Nullable, isF32)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		if isNull {
+			return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
+		}
+		if isF32 {
+			return columnDeclaredValue{Type: ColumnStoreValueFloat32, Present: true, Float32: float32(f)}, nil
+		}
+		return columnDeclaredValue{Type: ColumnStoreValueDouble, Present: true, Double: f}, nil
+
+	case ColumnStoreValueBool:
+		b, err := decodeParquetDeclaredBool(n, v)
+		if err != nil {
+			return columnDeclaredValue{}, err
+		}
+		return columnDeclaredValue{Type: ColumnStoreValueBool, Present: true, Bool: b}, nil
+
+	case ColumnStoreValueBytes:
+		switch n.physKind {
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			raw := v.ByteArray()
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			return columnDeclaredValue{Type: ColumnStoreValueBytes, Present: true, Bytes: cp}, nil
+		default:
+			return columnDeclaredValue{}, fmt.Errorf("column %q expects bytes, got parquet %v", n.fullPath, n.physKind)
+		}
+
+	case ColumnStoreValueString:
+		switch n.physKind {
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			raw := v.ByteArray()
+			switch n.logical {
+			case pqLogString, pqLogJSON:
+				s := internParquetUTF8String(raw, col.Dictionary, interner)
+				return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: s}, nil
+			case pqLogUUID:
+				if len(raw) == 16 {
+					var ubuf [36]byte
+					formatParquetUUID(&ubuf, raw)
+					s := internParquetUTF8String(ubuf[:], col.Dictionary, interner)
+					return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: s}, nil
+				}
+				buf := appendParquetBase64Raw((*scratch)[:0], raw)
+				*scratch = buf
+				return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: internParquetUTF8String(buf, col.Dictionary, interner)}, nil
+			case pqLogDecimal:
+				buf := appendParquetDecimalBytes((*scratch)[:0], raw, n.decScale)
+				*scratch = buf
+				return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: internParquetUTF8String(buf, col.Dictionary, interner)}, nil
+			default:
+				buf := appendParquetBase64Raw((*scratch)[:0], raw)
+				*scratch = buf
+				return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: internParquetUTF8String(buf, col.Dictionary, interner)}, nil
+			}
+		case parquet.Int32:
+			i32 := v.Int32()
+			var buf []byte
+			switch n.logical {
+			case pqLogDate:
+				t := time.Unix(int64(i32)*86400, 0).UTC()
+				buf = t.AppendFormat((*scratch)[:0], "2006-01-02")
+			case pqLogTime:
+				buf = appendParquetTimeOfDay((*scratch)[:0], int64(i32), n.tsUnit)
+			case pqLogDecimal:
+				buf = appendParquetDecimalInt64((*scratch)[:0], int64(i32), n.decScale)
+			default:
+				return columnDeclaredValue{}, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
+			}
+			*scratch = buf
+			return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: internParquetUTF8String(buf, col.Dictionary, interner)}, nil
+		case parquet.Int64:
+			i64 := v.Int64()
+			var buf []byte
+			switch n.logical {
+			case pqLogTimestamp:
+				t := parquetTimestampToTime(i64, n.tsUnit)
+				buf = t.AppendFormat((*scratch)[:0], time.RFC3339Nano)
+			case pqLogTime:
+				buf = appendParquetTimeOfDay((*scratch)[:0], i64, n.tsUnit)
+			case pqLogDecimal:
+				buf = appendParquetDecimalInt64((*scratch)[:0], i64, n.decScale)
+			default:
+				return columnDeclaredValue{}, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
+			}
+			*scratch = buf
+			return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: internParquetUTF8String(buf, col.Dictionary, interner)}, nil
+		case parquet.Int96:
+			t := parquetInt96ToTime(v.Int96())
+			buf := t.AppendFormat((*scratch)[:0], time.RFC3339Nano)
+			*scratch = buf
+			return columnDeclaredValue{Type: ColumnStoreValueString, Present: true, String: internParquetUTF8String(buf, col.Dictionary, interner)}, nil
+		default:
+			return columnDeclaredValue{}, fmt.Errorf("column %q expects string, got parquet %v", n.fullPath, n.physKind)
+		}
+	default:
+		return columnDeclaredValue{}, fmt.Errorf("column %q unsupported declared type %s", n.fullPath, col.ValueType)
+	}
+}
+
+func appendColumnDeclaredValueJSON(dst []byte, val columnDeclaredValue) []byte {
+	if !val.Present || val.Null {
+		return append(dst, "null"...)
+	}
+	switch val.Type {
+	case ColumnStoreValueInt8:
+		return strconv.AppendInt(dst, int64(val.Int8), 10)
+	case ColumnStoreValueInt16:
+		return strconv.AppendInt(dst, int64(val.Int16), 10)
+	case ColumnStoreValueInt32:
+		return strconv.AppendInt(dst, int64(val.Int32), 10)
+	case ColumnStoreValueInt64:
+		return strconv.AppendInt(dst, val.Int64, 10)
+	case ColumnStoreValueUint8:
+		return strconv.AppendUint(dst, uint64(val.Uint8), 10)
+	case ColumnStoreValueUint16:
+		return strconv.AppendUint(dst, uint64(val.Uint16), 10)
+	case ColumnStoreValueUint32:
+		return strconv.AppendUint(dst, uint64(val.Uint32), 10)
+	case ColumnStoreValueUint64:
+		return strconv.AppendUint(dst, val.Uint64, 10)
+	case ColumnStoreValueFloat32:
+		return strconv.AppendFloat(dst, float64(val.Float32), 'g', -1, 32)
+	case ColumnStoreValueDouble:
+		return strconv.AppendFloat(dst, val.Double, 'g', -1, 64)
+	case ColumnStoreValueBool:
+		if val.Bool {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case ColumnStoreValueBytes:
+		return appendParquetJSONByteArray(dst, val.Bytes)
+	case ColumnStoreValueString:
+		return appendIngestJSONString(dst, val.String)
+	default:
+		return append(dst, "null"...)
+	}
+}
+
 func appendParquetDeclaredLeafJSON(dst []byte, n *parquetNode, v parquet.Value) ([]byte, error) {
 	if minV, maxV, bitSize, ok := typedColumnSignedIntBounds(n.colStoreType); ok {
-		var iv int64
-		switch n.physKind {
-		case parquet.Int32:
-			if n.logical == pqLogDecimal {
-				var err error
-				iv, err = scaleParquetDecimalToInt64(int64(v.Int32()), n.decScale)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
-				}
-			} else if n.logical == pqLogUnsignedInt {
-				iv = int64(uint32(v.Int32()))
-			} else {
-				iv = int64(v.Int32())
-			}
-		case parquet.Int64:
-			if n.logical == pqLogDecimal {
-				var err error
-				iv, err = scaleParquetDecimalToInt64(v.Int64(), n.decScale)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
-				}
-			} else if n.logical == pqLogUnsignedInt {
-				u := v.Uint64()
-				if u > uint64(maxV) {
-					return nil, fmt.Errorf("column %q uint64 %d overflows %s", n.fullPath, u, n.colStoreType)
-				}
-				iv = int64(u)
-			} else {
-				iv = v.Int64()
-			}
-		case parquet.Int96:
-			var err error
-			iv, err = parquetInt96ToUnixNano(v.Int96())
-			if err != nil {
-				return nil, fmt.Errorf("column %q %w", n.fullPath, err)
-			}
-		case parquet.ByteArray, parquet.FixedLenByteArray:
-			if n.logical == pqLogDecimal {
-				var stackBuf [64]byte
-				decBuf := appendParquetDecimalBytes(stackBuf[:0], v.ByteArray(), n.decScale)
-				var err error
-				iv, err = parseExactDecimalInt64(decBuf)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
-				}
-			} else if n.logical == pqLogString {
-				var err error
-				iv, err = strconv.ParseInt(strings.TrimSpace(string(v.ByteArray())), 10, bitSize)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s %q: %w", n.fullPath, n.colStoreType, string(v.ByteArray()), err)
-				}
-			} else {
-				return nil, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
-			}
-		default:
-			return nil, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
-		}
-		if iv < minV || iv > maxV {
-			return nil, fmt.Errorf("column %q value %d overflows %s", n.fullPath, iv, n.colStoreType)
+		iv, err := decodeParquetDeclaredSignedInt(n, v, minV, maxV, bitSize)
+		if err != nil {
+			return nil, err
 		}
 		return strconv.AppendInt(dst, iv, 10), nil
 	}
 
 	if maxU, bitSize, ok := typedColumnUnsignedIntBounds(n.colStoreType); ok {
-		var uv uint64
-		switch n.physKind {
-		case parquet.Int32:
-			if n.logical == pqLogDecimal {
-				var err error
-				uv, err = scaleParquetDecimalToUint64(int64(v.Int32()), n.decScale)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
-				}
-			} else if n.logical == pqLogUnsignedInt {
-				uv = uint64(uint32(v.Int32()))
-			} else {
-				i := v.Int32()
-				if i < 0 {
-					return nil, fmt.Errorf("column %q negative value %d for %s", n.fullPath, i, n.colStoreType)
-				}
-				uv = uint64(i)
-			}
-		case parquet.Int64:
-			if n.logical == pqLogDecimal {
-				var err error
-				uv, err = scaleParquetDecimalToUint64(v.Int64(), n.decScale)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
-				}
-			} else if n.logical == pqLogUnsignedInt {
-				uv = v.Uint64()
-			} else {
-				i := v.Int64()
-				if i < 0 {
-					return nil, fmt.Errorf("column %q negative value %d for %s", n.fullPath, i, n.colStoreType)
-				}
-				uv = uint64(i)
-			}
-		case parquet.Int96:
-			ns, err := parquetInt96ToUnixNano(v.Int96())
-			if err != nil {
-				return nil, fmt.Errorf("column %q %w", n.fullPath, err)
-			}
-			if ns < 0 {
-				return nil, fmt.Errorf("column %q negative INT96 timestamp %d for %s", n.fullPath, ns, n.colStoreType)
-			}
-			uv = uint64(ns)
-		case parquet.ByteArray, parquet.FixedLenByteArray:
-			if n.logical == pqLogDecimal {
-				var stackBuf [64]byte
-				decBuf := appendParquetDecimalBytes(stackBuf[:0], v.ByteArray(), n.decScale)
-				var err error
-				uv, err = parseExactDecimalUint64(decBuf)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s decimal: %w", n.fullPath, n.colStoreType, err)
-				}
-			} else if n.logical == pqLogString {
-				var err error
-				uv, err = strconv.ParseUint(strings.TrimSpace(string(v.ByteArray())), 10, bitSize)
-				if err != nil {
-					return nil, fmt.Errorf("column %q invalid %s %q: %w", n.fullPath, n.colStoreType, string(v.ByteArray()), err)
-				}
-			} else {
-				return nil, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
-			}
-		default:
-			return nil, fmt.Errorf("column %q expects %s, got parquet %v", n.fullPath, n.colStoreType, n.physKind)
-		}
-		if uv > maxU {
-			return nil, fmt.Errorf("column %q value %d overflows %s", n.fullPath, uv, n.colStoreType)
+		uv, err := decodeParquetDeclaredUnsignedInt(n, v, maxU, bitSize)
+		if err != nil {
+			return nil, err
 		}
 		return strconv.AppendUint(dst, uv, 10), nil
 	}
 
 	switch n.colStoreType {
 	case ColumnStoreValueFloat32, ColumnStoreValueDouble:
-		var scratchBuf [64]byte
-		scratch := scratchBuf[:0]
-		f, err := decodeParquetLeafToFloat64(n, v, n.fullPath, true, &scratch)
+		isF32 := n.colStoreType == ColumnStoreValueFloat32
+		f, isNull, err := decodeParquetDeclaredFloat(n, v, n.colStoreNullable, isF32)
 		if err != nil {
 			return nil, err
 		}
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			if n.colStoreNullable {
-				return append(dst, "null"...), nil
-			}
-			return nil, fmt.Errorf("column %q non-finite float in NOT NULL %s column", n.fullPath, n.colStoreType)
+		if isNull {
+			return append(dst, "null"...), nil
 		}
 		bitSize := 64
-		if n.colStoreType == ColumnStoreValueFloat32 {
+		if isF32 {
 			bitSize = 32
-			f32 := float32(f)
-			if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
-				return nil, fmt.Errorf("column %q value %g overflows float32", n.fullPath, f)
-			}
-			f = float64(f32)
 		}
 		return strconv.AppendFloat(dst, f, 'g', -1, bitSize), nil
 
 	case ColumnStoreValueBool:
-		switch n.physKind {
-		case parquet.Boolean:
-			if v.Boolean() {
-				return append(dst, "true"...), nil
-			}
-			return append(dst, "false"...), nil
-		case parquet.ByteArray, parquet.FixedLenByteArray:
-			if n.logical == pqLogString {
-				if b, ok := parseIngestBool(string(v.ByteArray())); ok {
-					if b {
-						return append(dst, "true"...), nil
-					}
-					return append(dst, "false"...), nil
-				}
-			}
-			return nil, fmt.Errorf("column %q invalid bool %q", n.fullPath, string(v.ByteArray()))
-		default:
-			return nil, fmt.Errorf("column %q expects bool, got parquet %v", n.fullPath, n.physKind)
+		b, err := decodeParquetDeclaredBool(n, v)
+		if err != nil {
+			return nil, err
 		}
+		if b {
+			return append(dst, "true"...), nil
+		}
+		return append(dst, "false"...), nil
 
 	case ColumnStoreValueBytes:
 		switch n.physKind {

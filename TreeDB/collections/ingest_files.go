@@ -864,6 +864,7 @@ func (c *Collection) IngestFiles(ctx context.Context, patterns []string, opts In
 				commitCh:             commitCh,
 				rowsSkipped:          &rowsSkipped,
 			}
+			defer st.cleanup()
 			for task := range taskCh {
 				if workerCtx.Err() != nil {
 					return
@@ -949,10 +950,136 @@ type ingestWorkerState struct {
 	rowsSkipped          *atomic.Int64
 
 	// Accumulated batch across file boundaries.
-	ids        [][]byte
-	docs       [][]byte
-	rows       [][]RowValue
-	batchBytes int64
+	ids                  [][]byte
+	docs                 [][]byte
+	rows                 [][]RowValue
+	batchBytes           int64
+	batchTrustedJSON     bool
+	batchHasDeclared     bool
+	batchAllDeclared     bool
+	batchOmittedDocs     bool
+	batchDeclaredSchema  uint64
+	batchDeclaredCfg     ColumnStoreConfig
+	batchDeclaredRows    []columnDeclaredRow
+	batchDeclaredSlabs   [][]columnDeclaredValue
+	batchDeclaredSlabCur []columnDeclaredValue
+	batchDeclaredSlabOff int
+	declaredInterner     *columnDeclaredStringInterner
+}
+
+func (w *ingestWorkerState) cleanup() {
+	if len(w.batchDeclaredSlabs) > 0 {
+		releaseColumnDeclaredValueSlabs(w.batchDeclaredSlabs)
+		w.batchDeclaredSlabs = nil
+		w.batchDeclaredSlabCur = nil
+		w.batchDeclaredSlabOff = 0
+	}
+	w.batchDeclaredRows = nil
+	if w.declaredInterner != nil {
+		w.declaredInterner.release()
+		w.declaredInterner = nil
+	}
+}
+
+func (w *ingestWorkerState) getDeclaredStringInterner() *columnDeclaredStringInterner {
+	if w.declaredInterner == nil {
+		w.declaredInterner = acquireColumnDeclaredStringInterner(nil)
+	}
+	return w.declaredInterner
+}
+
+func (w *ingestWorkerState) allocDeclaredValues(numCols int) []columnDeclaredValue {
+	if numCols <= 0 {
+		return nil
+	}
+	if len(w.batchDeclaredSlabCur)-w.batchDeclaredSlabOff < numCols {
+		targetRows := w.opts.BatchSize
+		if targetRows <= 0 || targetRows > 4096 {
+			targetRows = 4096
+		}
+		slabElems := targetRows * numCols
+		if slabElems > columnDeclaredValueSlabPoolMaxElements {
+			maxRows := columnDeclaredValueSlabPoolMaxElements / numCols
+			if maxRows < 1 {
+				slabElems = numCols
+			} else {
+				slabElems = maxRows * numCols
+			}
+		}
+		if slabElems < numCols {
+			slabElems = numCols
+		}
+		slab := acquireColumnDeclaredValueSlab(slabElems)
+		w.batchDeclaredSlabs = append(w.batchDeclaredSlabs, slab)
+		w.batchDeclaredSlabCur = slab
+		w.batchDeclaredSlabOff = 0
+	}
+	start := w.batchDeclaredSlabOff
+	end := start + numCols
+	w.batchDeclaredSlabOff = end
+	return w.batchDeclaredSlabCur[start:end:end]
+}
+
+func (w *ingestWorkerState) discardLastDeclaredValues(numCols int) {
+	if numCols <= 0 || w.batchDeclaredSlabOff < numCols {
+		return
+	}
+	start := w.batchDeclaredSlabOff - numCols
+	clear(w.batchDeclaredSlabCur[start:w.batchDeclaredSlabOff])
+	w.batchDeclaredSlabOff = start
+}
+
+func (w *ingestWorkerState) ensureDocBatchMode(
+	ctx context.Context,
+	trustedJSON bool,
+	hasDeclared bool,
+	allDeclared bool,
+	omittedDocs bool,
+	declaredSchema uint64,
+	declaredCfg ColumnStoreConfig,
+) error {
+	if len(w.ids) > 0 {
+		if w.batchTrustedJSON != trustedJSON ||
+			w.batchHasDeclared != hasDeclared ||
+			w.batchAllDeclared != allDeclared ||
+			w.batchOmittedDocs != omittedDocs ||
+			(hasDeclared && w.batchDeclaredSchema != declaredSchema) {
+			if err := w.flush(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	if len(w.ids) == 0 {
+		w.batchTrustedJSON = trustedJSON
+		w.batchHasDeclared = hasDeclared
+		w.batchAllDeclared = allDeclared
+		w.batchOmittedDocs = omittedDocs
+		w.batchDeclaredSchema = declaredSchema
+		w.batchDeclaredCfg = declaredCfg
+	}
+	return nil
+}
+
+func (w *ingestWorkerState) appendParquetDoc(
+	ctx context.Context,
+	id []byte,
+	doc []byte,
+	declaredRow columnDeclaredRow,
+	hasDeclared bool,
+	approxBytes int64,
+) error {
+	w.ids = append(w.ids, id)
+	if !w.batchOmittedDocs {
+		w.docs = append(w.docs, doc)
+	}
+	if hasDeclared {
+		w.batchDeclaredRows = append(w.batchDeclaredRows, declaredRow)
+	}
+	w.batchBytes += approxBytes
+	if len(w.ids) >= w.opts.BatchSize || w.batchBytes >= w.opts.TargetBatchBytes {
+		return w.flush(ctx)
+	}
+	return nil
 }
 
 func (w *ingestWorkerState) nextGeneratedID() []byte {
@@ -967,6 +1094,11 @@ func (w *ingestWorkerState) nextGeneratedID() []byte {
 }
 
 func (w *ingestWorkerState) appendDoc(ctx context.Context, id, doc []byte) error {
+	if len(w.ids) > 0 && (w.batchTrustedJSON || w.batchHasDeclared || w.batchOmittedDocs) {
+		if err := w.flush(ctx); err != nil {
+			return err
+		}
+	}
 	w.ids = append(w.ids, id)
 	w.docs = append(w.docs, doc)
 	w.batchBytes += int64(len(id) + len(doc))
@@ -1018,17 +1150,74 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		return w.sendBatch(ctx, b)
 	}
 
-	if len(w.docs) == 0 {
+	if len(w.ids) == 0 {
 		return nil
 	}
 	ids := w.ids
 	docs := w.docs
 	batchBytes := w.batchBytes
+	trustedJSON := w.batchTrustedJSON
+	hasDeclared := w.batchHasDeclared
+	allDeclared := w.batchAllDeclared
+	omittedDocs := w.batchOmittedDocs
+	declaredSchema := w.batchDeclaredSchema
+	declaredCfg := w.batchDeclaredCfg
+	declaredRows := w.batchDeclaredRows
+	declaredSlabs := w.batchDeclaredSlabs
 	w.ids = nil
 	w.docs = nil
 	w.batchBytes = 0
+	w.batchTrustedJSON = false
+	w.batchHasDeclared = false
+	w.batchAllDeclared = false
+	w.batchOmittedDocs = false
+	w.batchDeclaredSchema = 0
+	w.batchDeclaredCfg = ColumnStoreConfig{}
+	w.batchDeclaredRows = nil
+	w.batchDeclaredSlabs = nil
+	w.batchDeclaredSlabCur = nil
+	w.batchDeclaredSlabOff = 0
+	if w.declaredInterner != nil {
+		w.declaredInterner.release()
+		w.declaredInterner = nil
+	}
+
+	slabsOwnedByPrebuilt := false
+	defer func() {
+		if !slabsOwnedByPrebuilt && len(declaredSlabs) > 0 {
+			releaseColumnDeclaredValueSlabs(declaredSlabs)
+		}
+	}()
+
+	ensureDocsMaterialized := func() error {
+		if !omittedDocs {
+			return nil
+		}
+		if len(declaredRows) != len(ids) {
+			return errors.New("collections: ingest worker missing declared rows for omitted documents")
+		}
+		docs = make([][]byte, len(ids))
+		var arena []byte
+		var totalBytes int64
+		for i := range ids {
+			var doc []byte
+			var err error
+			arena, doc, err = reconstructColumnJSONDocumentProjectedInto(arena, declaredCfg, nil, declaredRows[i].Values, nil, nil)
+			if err != nil {
+				return err
+			}
+			docs[i] = doc
+			totalBytes += int64(len(ids[i]) + len(doc))
+		}
+		batchBytes = totalBytes
+		omittedDocs = false
+		return nil
+	}
 
 	if w.docFormat == DocumentFormatTemplateV1 {
+		if err := ensureDocsMaterialized(); err != nil {
+			return err
+		}
 		rlsEnabled := w.col.RLSEnabled()
 		var enc *TemplateV1Encoder
 		if !rlsEnabled {
@@ -1072,15 +1261,27 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 	}
 
 	if w.canPrebuildColumn && !w.preparedIneligible.Load() {
-		prebuilt, err := w.col.prepareIngestColumnBatch(ids, docs, w.prebuildInnerWorkers)
+		var prebuildOpts ingestColumnPrebuildOptions
+		prebuildOpts.trustedValidJSON = trustedJSON
+		if hasDeclared {
+			prebuildOpts.allProjectedDeclared = allDeclared
+			prebuildOpts.omittedDocuments = omittedDocs
+			prebuildOpts.declaredSchemaHash = declaredSchema
+			prebuildOpts.declaredRows = declaredRows
+			prebuildOpts.declaredValueSlabs = declaredSlabs
+		}
+		prebuilt, err := w.col.prepareIngestColumnBatchWithOptions(ids, docs, w.prebuildInnerWorkers, prebuildOpts)
 		if err == nil {
+			if hasDeclared {
+				slabsOwnedByPrebuilt = true
+			}
 			return w.sendBatch(ctx, ingestCommitBatch{
 				kind:     ingestBatchPrebuiltColumn,
 				prebuilt: prebuilt,
 				bytes:    batchBytes,
 			})
 		}
-		if !errors.Is(err, ErrPreparedInsertIneligible) && w.opts.OnError == IngestFilesOnErrorIgnore {
+		if !errors.Is(err, ErrPreparedInsertIneligible) && w.opts.OnError == IngestFilesOnErrorIgnore && !trustedJSON {
 			// Deferred JSON validation fallback: filter out malformed JSON rows
 			// in this batch and retry prebuilding the valid subset.
 			validIDs := make([][]byte, 0, len(ids))
@@ -1114,6 +1315,17 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 		}
 		if errors.Is(err, ErrPreparedInsertIneligible) {
 			w.preparedIneligible.Store(true)
+			if matErr := ensureDocsMaterialized(); matErr != nil {
+				return matErr
+			}
+			if trustedJSON {
+				return w.sendBatch(ctx, ingestCommitBatch{
+					kind:  ingestBatchRawDoc,
+					ids:   ids,
+					docs:  docs,
+					bytes: batchBytes,
+				})
+			}
 			// Validate any rows that bypassed upfront json.Valid before falling back.
 			validIDs := make([][]byte, 0, len(ids))
 			validDocs := make([][]byte, 0, len(docs))
@@ -1140,6 +1352,10 @@ func (w *ingestWorkerState) flush(ctx context.Context) error {
 				bytes: validBytes,
 			})
 		}
+		return err
+	}
+
+	if err := ensureDocsMaterialized(); err != nil {
 		return err
 	}
 
