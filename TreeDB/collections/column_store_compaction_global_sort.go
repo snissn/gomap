@@ -30,7 +30,9 @@ const (
 	globalSortMaxSamplesTotal               = 262144
 	globalSortSpillBufBytes                 = 64 << 10
 	globalSortMaxWorkers                    = 4
+	globalSortMergeMaxBucketWorkers         = 6
 	defaultGlobalSortMergeMemoryBudgetBytes = 512 << 20
+	globalSortMergeMinPerWorkerBudgetBytes  = 64 << 20
 	globalSortExternalRunChunkRows          = 2048
 	globalSortMergeMaxFanIn                 = 64
 )
@@ -38,6 +40,118 @@ const (
 // globalSortMergeMaxFanInOverride allows tests to force multi-pass external
 // merge fan-in without creating >64 spill files.
 var globalSortMergeMaxFanInOverride int
+
+// globalSortMergeBucketWorkersOverride allows tests to force a specific
+// Phase 3 bucket worker count (still capped by the non-empty bucket count).
+var globalSortMergeBucketWorkersOverride int
+
+var (
+	globalSortMergeBucketEmitTestHookMu sync.Mutex
+	globalSortMergeBucketEmitTestHook   func(bucketIdx int) error
+)
+
+func setGlobalSortMergeBucketEmitTestHook(hook func(bucketIdx int) error) func() {
+	globalSortMergeBucketEmitTestHookMu.Lock()
+	prev := globalSortMergeBucketEmitTestHook
+	globalSortMergeBucketEmitTestHook = hook
+	globalSortMergeBucketEmitTestHookMu.Unlock()
+	return func() {
+		globalSortMergeBucketEmitTestHookMu.Lock()
+		globalSortMergeBucketEmitTestHook = prev
+		globalSortMergeBucketEmitTestHookMu.Unlock()
+	}
+}
+
+func runGlobalSortMergeBucketEmitTestHook(bucketIdx int) error {
+	globalSortMergeBucketEmitTestHookMu.Lock()
+	hook := globalSortMergeBucketEmitTestHook
+	globalSortMergeBucketEmitTestHookMu.Unlock()
+	if hook == nil {
+		return nil
+	}
+	return hook(bucketIdx)
+}
+
+func resolveGlobalSortMergeBucketWorkersAndBudget(explicitMemBudget int64, nonEmptyBuckets int) (int, int64) {
+	var autoTotalBudget int64
+	if explicitMemBudget <= 0 {
+		autoTotalBudget = resolveInsertOnlyMergeWindowMemoryBudgetBytes(0)
+	}
+	return resolveGlobalSortMergeBucketWorkersAndBudgetWithInputs(
+		explicitMemBudget,
+		nonEmptyBuckets,
+		runtime.GOMAXPROCS(0),
+		globalSortMergeBucketWorkersOverride,
+		autoTotalBudget,
+	)
+}
+
+func resolveGlobalSortMergeBucketWorkersAndBudgetWithInputs(
+	explicitMemBudget int64,
+	nonEmptyBuckets int,
+	maxProcs int,
+	workersOverride int,
+	autoTotalBudget int64,
+) (int, int64) {
+	if nonEmptyBuckets <= 0 {
+		return 1, defaultGlobalSortMergeMemoryBudgetBytes
+	}
+	if maxProcs < 1 {
+		maxProcs = 1
+	}
+	workers := maxProcs
+	if workers > globalSortMergeMaxBucketWorkers {
+		workers = globalSortMergeMaxBucketWorkers
+	}
+	if workersOverride > 0 {
+		workers = workersOverride
+	}
+	if workers > nonEmptyBuckets {
+		workers = nonEmptyBuckets
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	if explicitMemBudget > 0 {
+		if workersOverride <= 0 {
+			maxByMem := int(explicitMemBudget / globalSortMergeMinPerWorkerBudgetBytes)
+			if maxByMem < 1 {
+				maxByMem = 1
+			}
+			if maxByMem < workers {
+				workers = maxByMem
+			}
+		}
+		perWorkerBudget := explicitMemBudget / int64(workers)
+		if perWorkerBudget < 1 {
+			perWorkerBudget = 1
+		}
+		return workers, perWorkerBudget
+	}
+
+	totalBudget := autoTotalBudget
+	if totalBudget <= 0 {
+		totalBudget = defaultGlobalSortMergeMemoryBudgetBytes
+	}
+	if workersOverride <= 0 {
+		maxByMem := int(totalBudget / defaultGlobalSortMergeMemoryBudgetBytes)
+		if maxByMem < 1 {
+			maxByMem = 1
+		}
+		if maxByMem < workers {
+			workers = maxByMem
+		}
+	}
+	perWorkerBudget := totalBudget / int64(workers)
+	if perWorkerBudget > defaultGlobalSortMergeMemoryBudgetBytes {
+		perWorkerBudget = defaultGlobalSortMergeMemoryBudgetBytes
+	}
+	if perWorkerBudget < 1 {
+		perWorkerBudget = 1
+	}
+	return workers, perWorkerBudget
+}
 
 // globalSortMergeIntermediatePasses counts intermediate merge passes executed
 // by mergeExternalRunBatchToRunFile (observed in unit tests).
@@ -1916,6 +2030,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
 	state columnStoreCompactionState,
 	cfg ColumnStoreConfig,
 	allowCompactionZSTD bool,
+	aggregateMetadataMaxWorkers int,
 	view *compactBucketRowView,
 ) (ColumnPublishPreparedAssets, error) {
 	n := view.Len()
@@ -1926,7 +2041,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
 	if len(cfg.AggregateMetadata) > 0 || len(view.rowAssetIdx) > 0 {
 		rows, slabs := view.materializeDeclaredRows()
 		defer releaseColumnDeclaredValueSlabs(slabs)
-		return c.prepareColumnStoreCompactionAssetsWithConfig(state, cfg, allowCompactionZSTD, rows)
+		return c.prepareColumnStoreCompactionAssetsWithConfigAndWorkers(state, cfg, allowCompactionZSTD, aggregateMetadataMaxWorkers, rows)
 	}
 	var preparedTypedBatch *typedColumnAdapterPreparedBatch
 	if columnStoreHasTypedColumnPartOwners(cfg) {
@@ -2193,13 +2308,25 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		}
 	}
 
-	// --- Phase 3: Sequential bucket-by-bucket compact L1 build + atomic publish ---
+	// --- Phase 3: Parallel bounded bucket sort-and-emit + atomic publish ---
 	type wavePreparedItem struct {
 		prepared            ColumnPublishPreparedAssets
 		ownedCleanupTargets []unpublishedRebuildOwnedSegmentTarget
 		rows                int
 		locator             columnPrimaryRowLocatorWaveWindow
 	}
+	type bucketPartResult struct {
+		prepared            ColumnPublishPreparedAssets
+		ownedCleanupTargets []unpublishedRebuildOwnedSegmentTarget
+		rows                int
+		targetGen           uint64
+		locator             columnPrimaryRowLocatorWaveWindow
+		rangeCandidate      bool
+		rangeValue          columnPrimaryRowLocatorRange
+		firstKey            []byte
+		lastKey             []byte
+	}
+	bucketResults := make([][]bucketPartResult, bucketCount)
 	var waveItems []wavePreparedItem
 	var waveLocators []columnPrimaryRowLocatorWaveWindow
 	var mergedStableResources *rootpublication.StableResourceSet
@@ -2215,6 +2342,14 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 				waveItems[i].prepared.stableResources = nil
 			}
 		}
+		for b := range bucketResults {
+			for i := range bucketResults[b] {
+				if bucketResults[b][i].prepared.stableResources != nil {
+					bucketResults[b][i].prepared.stableResources.Release()
+					bucketResults[b][i].prepared.stableResources = nil
+				}
+			}
+		}
 	}
 	cleanupWave := func(baseErr error) error {
 		releaseWaveStable()
@@ -2222,14 +2357,31 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 		if baseErr != nil {
 			cleanupErrs = append(cleanupErrs, baseErr)
 		}
+		var legacyAssets []ColumnPreparedAsset
 		var ownedTargets []unpublishedRebuildOwnedSegmentTarget
 		for i := range waveItems {
 			if !waveItems[i].prepared.stableResourcesRequired {
-				if cerr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), waveItems[i].prepared.Assets); cerr != nil {
-					cleanupErrs = append(cleanupErrs, cerr)
+				if len(waveItems[i].prepared.Assets) > 0 {
+					legacyAssets = append(legacyAssets, waveItems[i].prepared.Assets...)
 				}
 			} else if len(waveItems[i].ownedCleanupTargets) > 0 {
 				ownedTargets = append(ownedTargets, waveItems[i].ownedCleanupTargets...)
+			}
+		}
+		for b := range bucketResults {
+			for i := range bucketResults[b] {
+				if !bucketResults[b][i].prepared.stableResourcesRequired {
+					if len(bucketResults[b][i].prepared.Assets) > 0 {
+						legacyAssets = append(legacyAssets, bucketResults[b][i].prepared.Assets...)
+					}
+				} else if len(bucketResults[b][i].ownedCleanupTargets) > 0 {
+					ownedTargets = append(ownedTargets, bucketResults[b][i].ownedCleanupTargets...)
+				}
+			}
+		}
+		if len(legacyAssets) > 0 {
+			if cerr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), legacyAssets); cerr != nil {
+				cleanupErrs = append(cleanupErrs, cerr)
 			}
 		}
 		if len(ownedTargets) > 0 {
@@ -2253,133 +2405,265 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if splitThreshold < targetRows+1 {
 		splitThreshold = targetRows + 1
 	}
-	memBudget := opts.GlobalSortMergeMemoryBudgetBytes
-	if memBudget <= 0 {
-		memBudget = defaultGlobalSortMergeMemoryBudgetBytes
-	}
 
-	emitPart := func(rowView *compactBucketRowView) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		partRows := rowView.Len()
-		if partRows == 0 {
-			return nil
-		}
-		targetGen := state.manifest.Generation + 1 + uint64(len(waveItems))
-		prepCfg := state.cfg.copy()
-		prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
-		prepCfg.ActiveManifest = &prevIdentity
-		allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
-		prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, rowView)
-		if err != nil {
-			return err
-		}
-		ownedTargets := collectUnpublishedRebuildOwnedSegmentTargets(c.db.ColumnAssetRootDir(), &prepared)
-		if prepared.stableResourcesRequired || prepared.stableResources != nil {
-			if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
-				if prepared.stableResources != nil {
-					prepared.stableResources.Release()
-					prepared.stableResources = nil
-				}
-				if !prepared.stableResourcesRequired {
-					err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
-				} else if len(ownedTargets) > 0 {
-					err = errors.Join(err, c.deleteUnpublishedCompactionOwnedSegments(ownedTargets))
-				}
-				return err
-			}
-		}
-
-		var locWin columnPrimaryRowLocatorWaveWindow
-		if !omitPK {
-			locatorDocs := make([]columnWriteDocument, partRows)
-			for i := 0; i < partRows; i++ {
-				locatorDocs[i].ID = bytes.Clone(rowView.bucket.idAt(rowView.rawRow(i)))
-			}
-			locWin = columnPrimaryRowLocatorWaveWindow{
-				generation:        targetGen,
-				appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-			}
-			if allowRange {
-				winPlan := ColumnPublishPlan{
-					Operation:             ColumnPublishOperationInsert,
-					AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-					UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
-					Rows:                  partRows,
-				}
-				if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRange(winPlan, locatorDocs); ok &&
-					!columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey, waveLocators) {
-					canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, allGenSet)
-					if err != nil {
-						if prepared.stableResources != nil {
-							prepared.stableResources.Release()
-							prepared.stableResources = nil
-						}
-						if !prepared.stableResourcesRequired {
-							err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
-						} else if len(ownedTargets) > 0 {
-							err = errors.Join(err, c.deleteUnpublishedCompactionOwnedSegments(ownedTargets))
-						}
-						return err
-					}
-					if canEmit {
-						locWin.hasRange = true
-						locWin.rangeValue = r
-						locWin.firstKey = bytes.Clone(firstKey)
-						locWin.lastKey = bytes.Clone(lastKey)
-						locatorDocs = nil
-					}
-				}
-			}
-			if !locWin.hasRange {
-				locWin.documents = locatorDocs
-			}
-			waveLocators = append(waveLocators, locWin)
-		}
-
-		waveItems = append(waveItems, wavePreparedItem{
-			prepared:            prepared,
-			ownedCleanupTargets: ownedTargets,
-			rows:                partRows,
-			locator:             locWin,
-		})
-		return nil
-	}
-
+	nonEmptyBuckets := make([]int, 0, bucketCount)
 	for b := 0; b < bucketCount; b++ {
-		if err := ctx.Err(); err != nil {
-			return stats, true, cleanupWave(err)
-		}
-		w := writers[b]
-		if w.rows == 0 {
-			_ = os.Remove(w.path)
+		if writers[b].rows == 0 {
+			_ = os.Remove(writers[b].path)
 			continue
 		}
-		if err := processSpillBucketBounded(
-			ctx,
-			w.path,
-			spillDir,
-			b,
-			state.cfg.Columns,
-			rowAssetIdx,
-			sortColIdxInAll,
-			sortDirs,
-			targetRows,
-			splitThreshold,
-			memBudget,
-			emitPart,
-		); err != nil {
-			return stats, true, cleanupWave(err)
+		nonEmptyBuckets = append(nonEmptyBuckets, b)
+	}
+	if len(nonEmptyBuckets) == 0 {
+		return stats, true, nil
+	}
+
+	bucketWorkers, perWorkerBudget := resolveGlobalSortMergeBucketWorkersAndBudget(opts.GlobalSortMergeMemoryBudgetBytes, len(nonEmptyBuckets))
+	aggMaxWorkers := 0
+	if bucketWorkers > 1 {
+		aggMaxWorkers = runtime.GOMAXPROCS(0) / bucketWorkers
+		if aggMaxWorkers < 1 {
+			aggMaxWorkers = 1
 		}
-		if bucketCount > 4 {
-			runtime.GC()
+		// Schedule largest buckets first (LPT) so skewed buckets do not create
+		// a single-core tail straggler; final assembly still flattens 0..bucketCount-1.
+		sort.Slice(nonEmptyBuckets, func(i, j int) bool {
+			bi, bj := nonEmptyBuckets[i], nonEmptyBuckets[j]
+			if writers[bi].rows != writers[bj].rows {
+				return writers[bi].rows > writers[bj].rows
+			}
+			return bi < bj
+		})
+	}
+
+	var nextTargetGen atomic.Uint64
+	nextTargetGen.Store(state.manifest.Generation)
+	var locatorCheckMu sync.Mutex
+
+	emitPartForBucket := func(workCtx context.Context, bucketIdx int) func(*compactBucketRowView) error {
+		return func(rowView *compactBucketRowView) error {
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
+			partRows := rowView.Len()
+			if partRows == 0 {
+				return nil
+			}
+			targetGen := nextTargetGen.Add(1)
+			prepCfg := state.cfg.copy()
+			prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
+			prepCfg.ActiveManifest = &prevIdentity
+			allowCompactionZSTD := applyCompactionTypedColumnCompressionOverride(&prepCfg, opts.TypedColumnCompression)
+			prepared, err := c.prepareColumnStoreCompactionAssetsFromCompactBucket(state, prepCfg, allowCompactionZSTD, aggMaxWorkers, rowView)
+			if err != nil {
+				return err
+			}
+			ownedTargets := collectUnpublishedRebuildOwnedSegmentTargets(c.db.ColumnAssetRootDir(), &prepared)
+			// Attach prepared assets immediately so unified post-wave cleanup
+			// releases stableResources and unlinks unpublished owned segments on
+			// any downstream validation, locator, hook, or sibling-worker error.
+			resIdx := len(bucketResults[bucketIdx])
+			bucketResults[bucketIdx] = append(bucketResults[bucketIdx], bucketPartResult{
+				prepared:            prepared,
+				ownedCleanupTargets: ownedTargets,
+				rows:                partRows,
+				targetGen:           targetGen,
+			})
+			if prepared.stableResourcesRequired || prepared.stableResources != nil {
+				if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
+					return err
+				}
+			}
+
+			if !omitPK {
+				locatorDocs := make([]columnWriteDocument, partRows)
+				for i := 0; i < partRows; i++ {
+					locatorDocs[i].ID = bytes.Clone(rowView.bucket.idAt(rowView.rawRow(i)))
+				}
+				locWin := columnPrimaryRowLocatorWaveWindow{
+					generation:        targetGen,
+					appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+				}
+				rangeCandidate := false
+				var rangeVal columnPrimaryRowLocatorRange
+				var firstKey, lastKey []byte
+				if allowRange {
+					winPlan := ColumnPublishPlan{
+						Operation:             ColumnPublishOperationInsert,
+						AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+						UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
+						Rows:                  partRows,
+					}
+					if r, fk, lk, ok := detectColumnPrimaryRowLocatorRange(winPlan, locatorDocs); ok {
+						locatorCheckMu.Lock()
+						canEmit, checkErr := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, fk, lk, allGenSet)
+						locatorCheckMu.Unlock()
+						if checkErr != nil {
+							return checkErr
+						}
+						if canEmit {
+							rangeCandidate = true
+							rangeVal = r
+							firstKey = bytes.Clone(fk)
+							lastKey = bytes.Clone(lk)
+							locatorDocs = nil
+						}
+					}
+				}
+				if !rangeCandidate {
+					locWin.documents = locatorDocs
+				}
+				res := &bucketResults[bucketIdx][resIdx]
+				res.locator = locWin
+				res.rangeCandidate = rangeCandidate
+				res.rangeValue = rangeVal
+				res.firstKey = firstKey
+				res.lastKey = lastKey
+			}
+			if err := runGlobalSortMergeBucketEmitTestHook(bucketIdx); err != nil {
+				return err
+			}
+			return nil
 		}
 	}
 
-	if len(waveItems) == 0 {
+	workCtx, cancelWork := context.WithCancel(ctx)
+	var firstErrMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		firstErrMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		firstErrMu.Unlock()
+		cancelWork()
+	}
+
+	if bucketWorkers == 1 {
+		for _, b := range nonEmptyBuckets {
+			if err := workCtx.Err(); err != nil {
+				recordErr(err)
+				break
+			}
+			w := writers[b]
+			if err := processSpillBucketBounded(
+				workCtx,
+				w.path,
+				spillDir,
+				b,
+				state.cfg.Columns,
+				rowAssetIdx,
+				sortColIdxInAll,
+				sortDirs,
+				targetRows,
+				splitThreshold,
+				perWorkerBudget,
+				emitPartForBucket(workCtx, b),
+			); err != nil {
+				recordErr(err)
+				break
+			}
+		}
+	} else {
+		var nextDispatch atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(bucketWorkers)
+		for w := 0; w < bucketWorkers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if workCtx.Err() != nil {
+						return
+					}
+					idx := int(nextDispatch.Add(1) - 1)
+					if idx >= len(nonEmptyBuckets) {
+						return
+					}
+					b := nonEmptyBuckets[idx]
+					bw := writers[b]
+					if err := processSpillBucketBounded(
+						workCtx,
+						bw.path,
+						spillDir,
+						b,
+						state.cfg.Columns,
+						rowAssetIdx,
+						sortColIdxInAll,
+						sortDirs,
+						targetRows,
+						splitThreshold,
+						perWorkerBudget,
+						emitPartForBucket(workCtx, b),
+					); err != nil {
+						recordErr(err)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	cancelWork()
+
+	if firstErr != nil {
+		return stats, true, cleanupWave(firstErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, true, cleanupWave(err)
+	}
+
+	totalEmittedParts := 0
+	for b := 0; b < bucketCount; b++ {
+		totalEmittedParts += len(bucketResults[b])
+	}
+	if totalEmittedParts == 0 {
 		return stats, true, nil
 	}
+
+	waveItems = make([]wavePreparedItem, 0, totalEmittedParts)
+	if !omitPK {
+		waveLocators = make([]columnPrimaryRowLocatorWaveWindow, 0, totalEmittedParts)
+	}
+	var maxTargetGen uint64
+	for b := 0; b < bucketCount; b++ {
+		for i := range bucketResults[b] {
+			res := &bucketResults[b][i]
+			if res.targetGen > maxTargetGen {
+				maxTargetGen = res.targetGen
+			}
+			locWin := res.locator
+			if !omitPK && res.rangeCandidate {
+				if !columnPrimaryRowLocatorRangeOverlapsAny(res.firstKey, res.lastKey, waveLocators) {
+					locWin.hasRange = true
+					locWin.rangeValue = res.rangeValue
+					locWin.firstKey = res.firstKey
+					locWin.lastKey = res.lastKey
+				} else {
+					locWin.documents = expandColumnPrimaryRowLocatorRangeDocuments(res.rangeValue)
+				}
+			}
+			// Transfer ownership of prepared assets & stableResources into
+			// waveItems so cleanupWave never double-releases or duplicates.
+			prepared := res.prepared
+			ownedTargets := res.ownedCleanupTargets
+			res.prepared = ColumnPublishPreparedAssets{}
+			res.ownedCleanupTargets = nil
+			waveItems = append(waveItems, wavePreparedItem{
+				prepared:            prepared,
+				ownedCleanupTargets: ownedTargets,
+				rows:                res.rows,
+				locator:             locWin,
+			})
+			if !omitPK {
+				waveLocators = append(waveLocators, locWin)
+			}
+		}
+	}
+	bucketResults = nil
+	writers = nil
 
 	combinedPrepared := ColumnPublishPreparedAssets{}
 	for i := range waveItems {
@@ -2430,7 +2714,10 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 	if err != nil {
 		return stats, true, cleanupWave(err)
 	}
-	finalGen := state.manifest.Generation + uint64(len(waveItems))
+	finalGen := maxTargetGen
+	if finalGen == 0 {
+		finalGen = state.manifest.Generation + uint64(len(waveItems))
+	}
 	manifest, err := encodeColumnManifestAtGeneration(ColumnPublishManifestEncodeInput{
 		Collection:             state.meta.Name,
 		ColumnStore:            state.cfg,
