@@ -57,7 +57,7 @@ func (db *DB) initOwnedCOWTxn(tx *ConditionalTxn, owner *transactionowner.Owner,
 	return db.initOwnedCOWTxnWithOptions(tx, owner, durableOrdinaryEligible, write, 0, false, nil, nil)
 }
 
-func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactionowner.Owner, durableOrdinaryEligible bool, write func(*Batch, bool) error, extraCharge uint64, deferRawDomains bool, batchOwner *cowBatchOwner, snapDst *Snapshot) error {
+func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactionowner.Owner, durableOrdinaryEligible bool, write func(*Batch, bool) error, extraCharge uint64, deferRawDomains bool, batchOwner *cowBatchOwner, snapDst *boundedCachingSnapshot) error {
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return backenddb.ErrConditionalTxnUnsupported
 	}

@@ -941,7 +941,7 @@ func publishedRootSetFromMemtableView(view *memtableView) *publishedRootSet {
 }
 
 func rootDomainSystemSnapshotFromCachedSnapshot(s *Snapshot) rootDomainSnapshot {
-	if s == nil {
+	if s == nil || s.cachingSnapshotBody == nil {
 		return rootDomainSnapshot{}
 	}
 	snap := s.rootSystem
@@ -1041,7 +1041,7 @@ func rootDomainSnapshotFromCachedSnapshot(s *Snapshot, key []byte) rootDomainSna
 }
 
 func rootDomainSnapshotFromCachedSnapshotWithHash(s *Snapshot, key []byte) (rootDomainSnapshot, uint64, bool) {
-	if s == nil {
+	if s == nil || s.cachingSnapshotBody == nil {
 		return rootDomainSnapshot{}, 0, false
 	}
 	s.ensureCOWDomains()
@@ -1055,7 +1055,7 @@ func rootDomainSnapshotFromCachedSnapshotWithHash(s *Snapshot, key []byte) (root
 }
 
 func rootDomainSnapshotFromCachedSnapshotWithShard(s *Snapshot, shardIdx int) rootDomainSnapshot {
-	if s == nil {
+	if s == nil || s.cachingSnapshotBody == nil {
 		return rootDomainSnapshot{}
 	}
 	var snap rootDomainSnapshot
@@ -1070,7 +1070,7 @@ func rootDomainSnapshotFromCachedSnapshotWithShard(s *Snapshot, shardIdx int) ro
 }
 
 func rootDomainIteratorSnapshotFromCachedSnapshot(s *Snapshot) rootDomainSnapshot {
-	if s == nil {
+	if s == nil || s.cachingSnapshotBody == nil {
 		return rootDomainSnapshot{}
 	}
 	s.ensureCOWDomains()

@@ -38,12 +38,14 @@ func TestRootDomainSnapshotFromCachedSnapshot_UsesPerRootPublishedView(t *testin
 	pub1 := newRootDomainTestTable(t, rootDomainTestOp{key: string(key1), value: "published-1"})
 
 	snap := &Snapshot{
-		db: db,
-		publishedRoots: &publishedRootSet{
-			generation: 44,
-			pointShards: []publishedRootRef{
-				{lookup: pub0, rootID: 101},
-				{lookup: pub1, rootID: 202},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: db,
+			publishedRoots: &publishedRootSet{
+				generation: 44,
+				pointShards: []publishedRootRef{
+					{lookup: pub0, rootID: 101},
+					{lookup: pub1, rootID: 202},
+				},
 			},
 		},
 	}
@@ -63,11 +65,13 @@ func TestRootDomainSnapshotFromCachedSnapshot_UsesPerRootPublishedView(t *testin
 
 func TestRootDomainIteratorSnapshotFromCachedSnapshot_UsesPinnedPublishedSet(t *testing.T) {
 	snap := &Snapshot{
-		publishedRoots: &publishedRootSet{
-			generation: 77,
-			iterator: publishedRootRef{
-				lookup: newRootDomainTestTable(t, rootDomainTestOp{key: "iter/a", value: "published-a"}),
-				rootID: 303,
+		cachingSnapshotBody: &cachingSnapshotBody{
+			publishedRoots: &publishedRootSet{
+				generation: 77,
+				iterator: publishedRootRef{
+					lookup: newRootDomainTestTable(t, rootDomainTestOp{key: "iter/a", value: "published-a"}),
+					rootID: 303,
+				},
 			},
 		},
 	}
@@ -85,11 +89,13 @@ func TestRootDomainSnapshotFromCachedSnapshot_PreservesPinnedRootIDWithoutLookup
 		mutableShardMask: 0,
 	}
 	snap := &Snapshot{
-		db: db,
-		publishedRoots: &publishedRootSet{
-			pointShards: []publishedRootRef{{rootID: 404}},
-			iterator:    publishedRootRef{rootID: 405},
-			system:      publishedRootRef{rootID: 406},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: db,
+			publishedRoots: &publishedRootSet{
+				pointShards: []publishedRootRef{{rootID: 404}},
+				iterator:    publishedRootRef{rootID: 405},
+				system:      publishedRootRef{rootID: 406},
+			},
 		},
 	}
 

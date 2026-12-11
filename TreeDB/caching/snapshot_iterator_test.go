@@ -358,29 +358,31 @@ func TestAcquireSnapshot_CapturesRootDomainStateAcrossLaterPublishes(t *testing.
 
 func TestSnapshot_PointReadsUseCapturedRootDomainStateAsAuthority(t *testing.T) {
 	snap := &Snapshot{
-		db: &DB{
-			mutableShards:    make([]memShard, 1),
-			mutableShardMask: 0,
-		},
-		rootPointShards: []rootDomainSnapshot{
-			{
-				immutables: []memtable.Table{
-					newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "captured"}),
-				},
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: &DB{
+				mutableShards:    make([]memShard, 1),
+				mutableShardMask: 0,
 			},
-		},
-		view: &memtableView{
-			rootSnapshotShards: []rootDomainSnapshot{
+			rootPointShards: []rootDomainSnapshot{
 				{
 					immutables: []memtable.Table{
-						newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong"}),
+						newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "captured"}),
 					},
 				},
 			},
-			queue: []memtable.Table{
-				newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong-queue"}),
+			view: &memtableView{
+				rootSnapshotShards: []rootDomainSnapshot{
+					{
+						immutables: []memtable.Table{
+							newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong"}),
+						},
+					},
+				},
+				queue: []memtable.Table{
+					newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong-queue"}),
+				},
+				queueShardIDs: []uint16{0},
 			},
-			queueShardIDs: []uint16{0},
 		},
 	}
 
@@ -408,24 +410,26 @@ func TestSnapshot_IteratorUsesCapturedRootDomainStateAsAuthority(t *testing.T) {
 	defer backendSnap.Close()
 
 	snap := &Snapshot{
-		db: &DB{
-			mutableShards:    make([]memShard, 1),
-			mutableShardMask: 0,
-		},
-		backend: backendSnap,
-		rootIterator: rootDomainSnapshot{
-			immutables: []memtable.Table{
-				newRootDomainTestTable(t, rootDomainTestOp{key: "a", value: "captured-a"}),
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: &DB{
+				mutableShards:    make([]memShard, 1),
+				mutableShardMask: 0,
 			},
-		},
-		view: &memtableView{
+			backend: backendSnap,
 			rootIterator: rootDomainSnapshot{
 				immutables: []memtable.Table{
-					newRootDomainTestTable(t, rootDomainTestOp{key: "b", value: "wrong-b"}),
+					newRootDomainTestTable(t, rootDomainTestOp{key: "a", value: "captured-a"}),
 				},
 			},
-			queue: []memtable.Table{
-				newRootDomainTestTable(t, rootDomainTestOp{key: "c", value: "wrong-c"}),
+			view: &memtableView{
+				rootIterator: rootDomainSnapshot{
+					immutables: []memtable.Table{
+						newRootDomainTestTable(t, rootDomainTestOp{key: "b", value: "wrong-b"}),
+					},
+				},
+				queue: []memtable.Table{
+					newRootDomainTestTable(t, rootDomainTestOp{key: "c", value: "wrong-c"}),
+				},
 			},
 		},
 	}
@@ -464,33 +468,35 @@ func TestSnapshot_HasDoesNotFallBackToViewWhenNoCapturedRuns(t *testing.T) {
 	defer backendSnap.Close()
 
 	snap := &Snapshot{
-		db: &DB{
-			mutableShards:    make([]memShard, 1),
-			mutableShardMask: 0,
-		},
-		backend: backendSnap,
-		publishedRoots: &publishedRootSet{
-			pointShards: []publishedRootRef{{
-				lookup: backendSnapshotLookup{snapshot: backendSnap},
-				rootID: backendSnap.State().RootPageID,
-			}},
-			iterator: publishedRootRef{
-				lookup: backendSnapshotLookup{snapshot: backendSnap},
-				rootID: backendSnap.State().RootPageID,
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: &DB{
+				mutableShards:    make([]memShard, 1),
+				mutableShardMask: 0,
 			},
-		},
-		view: &memtableView{
-			rootSnapshotShards: []rootDomainSnapshot{
-				{
-					immutables: []memtable.Table{
-						newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong"}),
-					},
+			backend: backendSnap,
+			publishedRoots: &publishedRootSet{
+				pointShards: []publishedRootRef{{
+					lookup: backendSnapshotLookup{snapshot: backendSnap},
+					rootID: backendSnap.State().RootPageID,
+				}},
+				iterator: publishedRootRef{
+					lookup: backendSnapshotLookup{snapshot: backendSnap},
+					rootID: backendSnap.State().RootPageID,
 				},
 			},
-			queue: []memtable.Table{
-				newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong-queue"}),
+			view: &memtableView{
+				rootSnapshotShards: []rootDomainSnapshot{
+					{
+						immutables: []memtable.Table{
+							newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong"}),
+						},
+					},
+				},
+				queue: []memtable.Table{
+					newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong-queue"}),
+				},
+				queueShardIDs: []uint16{0},
 			},
-			queueShardIDs: []uint16{0},
 		},
 	}
 
@@ -518,29 +524,31 @@ func TestSnapshot_IteratorDoesNotFallBackToViewWhenNoCapturedRuns(t *testing.T) 
 	defer backendSnap.Close()
 
 	snap := &Snapshot{
-		db: &DB{
-			mutableShards:    make([]memShard, 1),
-			mutableShardMask: 0,
-		},
-		backend: backendSnap,
-		publishedRoots: &publishedRootSet{
-			pointShards: []publishedRootRef{{
-				lookup: backendSnapshotLookup{snapshot: backendSnap},
-				rootID: backendSnap.State().RootPageID,
-			}},
-			iterator: publishedRootRef{
-				lookup: backendSnapshotLookup{snapshot: backendSnap},
-				rootID: backendSnap.State().RootPageID,
+		cachingSnapshotBody: &cachingSnapshotBody{
+			db: &DB{
+				mutableShards:    make([]memShard, 1),
+				mutableShardMask: 0,
 			},
-		},
-		view: &memtableView{
-			rootIterator: rootDomainSnapshot{
-				immutables: []memtable.Table{
-					newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong"}),
+			backend: backendSnap,
+			publishedRoots: &publishedRootSet{
+				pointShards: []publishedRootRef{{
+					lookup: backendSnapshotLookup{snapshot: backendSnap},
+					rootID: backendSnap.State().RootPageID,
+				}},
+				iterator: publishedRootRef{
+					lookup: backendSnapshotLookup{snapshot: backendSnap},
+					rootID: backendSnap.State().RootPageID,
 				},
 			},
-			queue: []memtable.Table{
-				newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong-queue"}),
+			view: &memtableView{
+				rootIterator: rootDomainSnapshot{
+					immutables: []memtable.Table{
+						newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong"}),
+					},
+				},
+				queue: []memtable.Table{
+					newRootDomainTestTable(t, rootDomainTestOp{key: "k", value: "wrong-queue"}),
+				},
 			},
 		},
 	}

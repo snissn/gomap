@@ -75,7 +75,7 @@ func TestSnapshotExactVersionSourcesFallbackAndPrecedence(t *testing.T) {
 				view := &memtableView{queue: snap.view.queue, queueShardIDs: snap.view.queueShardIDs, queueRangeSpans: snap.view.queueRangeSpans, queueHasRangeSpans: snap.view.queueHasRangeSpans}
 				// Borrow immutable state under the real snapshot's lease. Do not copy its
 				// atomics or close this synthetic handle, which owns no independent lease.
-				candidate := &Snapshot{db: snap.db, view: view, backend: snap.backend, backendRootID: snap.backendRootID, backendFallback: snap.backendFallback, rootPointShards: snap.rootPointShards, rootIterator: snap.rootIterator, publishedRoots: snap.publishedRoots}
+				candidate := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{db: snap.db, view: view, backend: snap.backend, backendRootID: snap.backendRootID, backendFallback: snap.backendFallback, rootPointShards: snap.rootPointShards, rootIterator: snap.rootIterator, publishedRoots: snap.publishedRoots}}
 				wantCount := genericCount
 				switch mode {
 				case "eligible":
@@ -139,7 +139,7 @@ func TestSnapshotExactVersionSourcesFallbackAndPrecedence(t *testing.T) {
 		}
 		refs := make([]publishedRootRef, len(points))
 		refs[shard].lookup = exactOpenErrorRoot{err: injected}
-		candidate := &Snapshot{db: snap.db, view: snap.view, backend: snap.backend, backendRootID: snap.backendRootID, backendFallback: snap.backendFallback, rootPointShards: points, rootIterator: snap.rootIterator, publishedRoots: &publishedRootSet{pointShards: refs}}
+		candidate := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{db: snap.db, view: snap.view, backend: snap.backend, backendRootID: snap.backendRootID, backendFallback: snap.backendFallback, rootPointShards: points, rootIterator: snap.rootIterator, publishedRoots: &publishedRootSet{pointShards: refs}}}
 		sources, err := candidate.iteratorSources(lower, upper, reverse)
 		if !errors.Is(err, injected) || len(sources) != 0 || closed != relevantCount-1 {
 			t.Fatalf("error cleanup: error=%v sources=%d closed=%d want=%d", err, len(sources), closed, relevantCount-1)

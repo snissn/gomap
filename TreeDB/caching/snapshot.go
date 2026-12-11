@@ -33,33 +33,71 @@ import (
 //
 // Snapshot pointers are single-use: after Close returns, callers must discard the
 // pointer and treat further use as invalid.
+//
+// The exported handle stays compact (56 B) and unpooled so stale post-Close
+// aliases always observe ErrClosed without risking address reuse. Heavy state
+// lives in *cachingSnapshotBody, which is pooled for ordinary snapshots and
+// detached only after all readers/iterators drain and cleanup succeeds.
 type Snapshot struct {
-	cowCut          *cowReadCut
-	cowDomains      *cowCutDomains
-	cowCache        *cowCache
-	cowPin          *memtable.COWView
-	cowReader       *cowReadWorkspace
-	cowReadMu       sync.Mutex
+	readState  atomic.Uint64
+	generation atomic.Uint64
+	iteratorMu sync.Mutex
+	*cachingSnapshotBody
+	cowCache   *cowCache
+	closed     atomic.Bool
+	finalized  atomic.Bool
+	bodyPooled bool
+}
+
+type cachingSnapshotBody struct {
+	// Hot fields accessed on the backend-snapshot fast path live in the first
+	// cache line so per-key AcquireSnapshot -> GetAppend -> Close avoids
+	// touching cold COW / iterator / root-domain fields.
 	db              *DB
-	view            *memtableView
 	backend         *backenddb.Snapshot
 	backendRootID   uint64
 	backendFallback backendSnapshotLookup
-	rootVersion     uint64
-	rootPointShards []rootDomainSnapshot // snapshot point roots; mutable runs are intentionally excluded
-	rootSystem      rootDomainSnapshot
-	rootIterator    rootDomainSnapshot
+	view            *memtableView
 	publishedRoots  *publishedRootSet
+	cowCut          *cowReadCut
+	rootPointShards []rootDomainSnapshot // snapshot point roots; mutable runs are intentionally excluded
 
-	generation       atomic.Uint64
-	readState        atomic.Uint64
-	iteratorMu       sync.Mutex
+	// Cold fields (only populated for COW snapshots, root-domain views, or bound iterators).
+	rootVersion      uint64
+	rootSystem       rootDomainSnapshot
+	rootIterator     rootDomainSnapshot
+	cowDomains       *cowCutDomains
+	cowPin           *memtable.COWView
+	cowReader        *cowReadWorkspace
+	cowReadMu        sync.Mutex
 	iterators        map[*snapshotBoundIterator]struct{}
 	cowIterators     *snapshotBoundIterator
 	cowIteratorCount uint64
 	cowDomainsLazy   atomic.Bool
-	closed           atomic.Bool
-	finalized        atomic.Bool
+}
+
+// boundedCachingSnapshot pairs an exported Snapshot handle with its inline
+// cachingSnapshotBody in a single admitted allocation for COW snapshots.
+type boundedCachingSnapshot struct {
+	snap Snapshot
+	body cachingSnapshotBody
+}
+
+var cachingSnapshotBodyPool = sync.Pool{
+	New: func() any {
+		return &cachingSnapshotBody{}
+	},
+}
+
+func getCachingSnapshotBody() *cachingSnapshotBody {
+	return cachingSnapshotBodyPool.Get().(*cachingSnapshotBody)
+}
+
+func putCachingSnapshotBody(b *cachingSnapshotBody) {
+	if b == nil {
+		return
+	}
+	cachingSnapshotBodyPool.Put(b)
 }
 
 type ownedReadScratch struct {
@@ -76,27 +114,34 @@ func getSnapshot() *Snapshot {
 	// Exported Snapshot handles must have unique identities. Reusing an address
 	// would let a stale pointer retained after Close operate on the new snapshot;
 	// no generation stored in the reused object can distinguish those aliases.
-	snap := &Snapshot{}
-	snap.iteratorMu.Lock()
-	snap.generation.Add(1)
+	snap := &Snapshot{
+		cachingSnapshotBody: getCachingSnapshotBody(),
+		bodyPooled:          true,
+	}
+	snap.generation.Store(1)
 	snap.closed.Store(true)
 	snap.readState.Store(snapshotReadClosedBit)
-	snap.iteratorMu.Unlock()
 	return snap
 }
 
 // newActiveSnapshot initializes an active exported Snapshot handle directly
 // without acquiring iteratorMu twice on the unshared freshly allocated struct.
 func newActiveSnapshot() *Snapshot {
-	snap := &Snapshot{}
+	snap := &Snapshot{
+		cachingSnapshotBody: getCachingSnapshotBody(),
+		bodyPooled:          true,
+	}
 	snap.generation.Store(1)
 	return snap
 }
 
-// newActiveCOWSnapshot initializes an active exported Snapshot handle directly
-// without acquiring iteratorMu twice on the unshared freshly allocated struct.
+// newActiveCOWSnapshot initializes an active exported Snapshot handle with an
+// inline cachingSnapshotBody in a single admitted allocation for COW captures.
 func newActiveCOWSnapshot() *Snapshot {
-	return newActiveSnapshot()
+	bs := &boundedCachingSnapshot{}
+	bs.snap.cachingSnapshotBody = &bs.body
+	bs.snap.generation.Store(1)
+	return &bs.snap
 }
 
 func activateSnapshot(snap *Snapshot) *Snapshot {
@@ -110,27 +155,69 @@ func activateSnapshot(snap *Snapshot) *Snapshot {
 	return snap
 }
 
+func scrubSnapshotBody(b *cachingSnapshotBody) {
+	if b == nil {
+		return
+	}
+	b.db = nil
+	b.backend = nil
+	b.backendRootID = 0
+	b.backendFallback = backendSnapshotLookup{}
+	if b.view != nil {
+		b.view = nil
+	}
+	if b.publishedRoots != nil {
+		b.publishedRoots = nil
+	}
+	if b.cowCut != nil {
+		b.cowCut = nil
+	}
+	if b.rootPointShards != nil {
+		b.rootPointShards = nil
+	}
+	if b.rootVersion != 0 {
+		b.rootVersion = 0
+	}
+	if b.rootSystem.mutable != nil || b.rootSystem.immutables != nil || b.rootSystem.published != nil || b.rootSystem.publishedRootID != 0 {
+		b.rootSystem = rootDomainSnapshot{}
+	}
+	if b.rootIterator.mutable != nil || b.rootIterator.immutables != nil || b.rootIterator.published != nil || b.rootIterator.publishedRootID != 0 {
+		b.rootIterator = rootDomainSnapshot{}
+	}
+	if b.cowDomains != nil {
+		b.cowDomains = nil
+	}
+	if b.cowPin != nil {
+		b.cowPin = nil
+	}
+	if b.cowReader != nil {
+		b.cowReader = nil
+	}
+	if b.cowDomainsLazy.Load() {
+		b.cowDomainsLazy.Store(false)
+	}
+	if b.iterators != nil {
+		if len(b.iterators) != 0 {
+			clear(b.iterators)
+		}
+		b.iterators = nil
+	}
+	if b.cowIterators != nil {
+		b.cowIterators = nil
+	}
+	if b.cowIteratorCount != 0 {
+		b.cowIteratorCount = 0
+	}
+}
+
 func putSnapshot(snap *Snapshot) {
 	if snap == nil {
 		return
 	}
-	snap.cowCut = nil
-	snap.cowDomains = nil
-	snap.cowDomainsLazy.Store(false)
-	snap.cowPin = nil
-	snap.db = nil
-	snap.view = nil
-	snap.backend = nil
-	snap.backendRootID = 0
-	snap.backendFallback = backendSnapshotLookup{}
-	snap.rootVersion = 0
-	snap.rootPointShards = nil
-	snap.rootSystem = rootDomainSnapshot{}
-	snap.rootIterator = rootDomainSnapshot{}
-	snap.publishedRoots = nil
-	if len(snap.iterators) != 0 || !snap.closed.Load() {
+	scrubSnapshotBody(snap.cachingSnapshotBody)
+	if !snap.closed.Load() {
 		snap.iteratorMu.Lock()
-		clear(snap.iterators)
+		snap.readState.Or(snapshotReadClosedBit)
 		snap.closed.Store(true)
 		snap.iteratorMu.Unlock()
 	}
@@ -427,6 +514,11 @@ func (s *Snapshot) Close() error {
 		return nil
 	}
 	s.readState.Or(snapshotReadClosedBit)
+	if s.cachingSnapshotBody == nil {
+		s.finalized.Store(true)
+		s.iteratorMu.Unlock()
+		return nil
+	}
 	if len(s.iterators) != 0 || s.cowIterators != nil {
 		s.invalidateBoundIteratorsLocked()
 	}
@@ -441,6 +533,10 @@ func (s *Snapshot) Close() error {
 
 func (s *Snapshot) finalizeCloseIfUnreferenced() error {
 	s.iteratorMu.Lock()
+	if s.finalized.Load() || s.cachingSnapshotBody == nil {
+		s.iteratorMu.Unlock()
+		return nil
+	}
 	if len(s.iterators) != 0 || s.cowIteratorCount != 0 || s.readState.Load() != snapshotReadClosedBit || !s.finalized.CompareAndSwap(false, true) {
 		s.iteratorMu.Unlock()
 		return nil
@@ -474,6 +570,13 @@ func (s *Snapshot) finalizeClosed() error {
 		s.db.releaseMemtableView(s.view)
 	}
 	putSnapshot(s)
+	if err == nil && s.bodyPooled {
+		s.iteratorMu.Lock()
+		pooledBody := s.cachingSnapshotBody
+		s.cachingSnapshotBody = nil
+		s.iteratorMu.Unlock()
+		putCachingSnapshotBody(pooledBody)
+	}
 	return err
 }
 
@@ -525,12 +628,12 @@ func (s *Snapshot) lookupCachedRootDomainEntry(key []byte) (val []byte, ptr page
 }
 
 func (s *Snapshot) ensureCOWDomains() {
-	if s == nil || !s.cowDomainsLazy.Load() {
+	if s == nil || s.cachingSnapshotBody == nil || !s.cowDomainsLazy.Load() {
 		return
 	}
 	s.iteratorMu.Lock()
 	defer s.iteratorMu.Unlock()
-	if !s.cowDomainsLazy.Load() || s.closed.Load() || s.cowCut == nil {
+	if s.cachingSnapshotBody == nil || !s.cowDomainsLazy.Load() || s.closed.Load() || s.cowCut == nil {
 		return
 	}
 	d := s.cowCut.retainOrBuildDomains()

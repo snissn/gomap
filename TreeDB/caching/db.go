@@ -33673,7 +33673,7 @@ func (db *DB) HasMany(keys [][]byte) ([]bool, error) {
 		return nil, backenddb.ErrClosed
 	}
 	defer backendSnap.Close()
-	snap := &Snapshot{db: db, backend: backendSnap}
+	snap := &Snapshot{cachingSnapshotBody: &cachingSnapshotBody{db: db, backend: backendSnap}}
 	if view != nil {
 		snap.rootPointShards = view.rootPointShards
 	}

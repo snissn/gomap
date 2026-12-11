@@ -52,7 +52,7 @@ func (s *Snapshot) bindNewIteratorAtGeneration(generation uint64, create func() 
 	}
 	s.iteratorMu.Lock()
 	defer s.iteratorMu.Unlock()
-	if s.closed.Load() || generation != s.generation.Load() {
+	if s.closed.Load() || s.cachingSnapshotBody == nil || generation != s.generation.Load() {
 		return nil, backenddb.ErrClosed
 	}
 	var lease *memtable.COWExternalLease
@@ -100,6 +100,9 @@ func (s *Snapshot) bindIteratorWithLeaseLocked(inner merging.Iterator, lease *me
 }
 
 func (s *Snapshot) invalidateBoundIteratorsLocked() {
+	if s.cachingSnapshotBody == nil {
+		return
+	}
 	for it := s.cowIterators; it != nil; it = it.next {
 		it.closed.Store(true)
 	}
@@ -321,21 +324,24 @@ func (it *snapshotBoundIterator) Close() error {
 		it.owner = nil
 		if owner != nil {
 			owner.iteratorMu.Lock()
-			if it.cow {
-				if it.previous != nil {
-					it.previous.next = it.next
+			shouldFinalize := false
+			if owner.cachingSnapshotBody != nil {
+				if it.cow {
+					if it.previous != nil {
+						it.previous.next = it.next
+					} else {
+						owner.cowIterators = it.next
+					}
+					if it.next != nil {
+						it.next.previous = it.previous
+					}
+					it.previous, it.next = nil, nil
+					owner.cowIteratorCount--
 				} else {
-					owner.cowIterators = it.next
+					delete(owner.iterators, it)
 				}
-				if it.next != nil {
-					it.next.previous = it.previous
-				}
-				it.previous, it.next = nil, nil
-				owner.cowIteratorCount--
-			} else {
-				delete(owner.iterators, it)
+				shouldFinalize = owner.closed.Load() && len(owner.iterators) == 0 && owner.cowIteratorCount == 0
 			}
-			shouldFinalize := owner.closed.Load() && len(owner.iterators) == 0 && owner.cowIteratorCount == 0
 			owner.iteratorMu.Unlock()
 			if shouldFinalize {
 				it.closeErr = errors.Join(it.closeErr, owner.finalizeCloseIfUnreferenced())
