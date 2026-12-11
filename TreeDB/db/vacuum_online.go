@@ -31,6 +31,8 @@ var ErrVacuumPrimaryCapsuleCutover = errors.New("online vacuum requires atomic D
 var ErrVacuumRecoverableRootSetRequired = errors.New("online vacuum requires recoverable-root-set maintenance fencing")
 var ErrVacuumConcurrentMutation = errors.New("online vacuum aborted after concurrent mutations")
 
+var errVacuumRequiresTwoSlots = errors.New("vacuum: replacement requires two recoverable durable slots")
+
 type legacyOnlineVacuumCapabilityV1 interface {
 	allowLegacyOnlineVacuumV1()
 }
@@ -430,7 +432,8 @@ func (r *vacuumRecorder) DrainApplyPlan() (map[string]batch.Entry, []batch.Delet
 // VacuumIndexOnline rebuilds the index into a new file and swaps it in with a
 // short writer pause. Old snapshots remain valid by pinning the previous index
 // generation until readers drain; disk space is reclaimed once the old mmap is
-// closed.
+// closed. A newly initialized index still at its initial publication on this
+// open needs no replacement and returns success with WorkCompleted false.
 func (db *DB) VacuumIndexOnline(ctx context.Context) error {
 	return db.vacuumIndexOnline(ctx, true)
 }
@@ -456,6 +459,16 @@ func (db *DB) VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx context.Conte
 	var stats VacuumOnlineStats
 	err := db.vacuumIndexOnlineProductionV1WithHook(ctx, true, afterMaintenanceLock, &stats)
 	return stats, err
+}
+
+// A missing alternate alone can indicate a failed recovery candidate. Require
+// both provenance from this open and a single shared visible and durable root
+// in the same capture. A later publication disqualifies even an empty tree.
+func (db *DB) pristineVacuumIndex(roots *RecoverableRootSet) bool {
+	return db.initializedThisOpen && roots != nil && roots.visible.CommitSeq == 1 &&
+		roots.durable.slot == 0 && roots.durable.slotCommit == [2]uint64{1, 0} &&
+		roots.durable.pending == nil && len(roots.durable.ambiguous) == 0 &&
+		len(roots.roots) == 1 && roots.roots[0].Visible && roots.roots[0].Durable
 }
 
 func vacuumReplacementChunkSize(configuredChunkSize int64, gen *indexGen) int64 {
@@ -632,6 +645,15 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 
 	if db.dir == "" {
 		return errors.New("vacuum: missing db dir")
+	}
+
+	if db.pristineVacuumIndex(recoverableRoots) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		runStats.Phase = "pristine"
+		db.vacuumOnlinePhase.Store(runStats.Phase)
+		return nil
 	}
 
 	indexPath := filepath.Join(db.dir, indexFileName)
@@ -889,7 +911,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 		olderRecord := recoverableRoots.durable.slotRecord[olderSlot]
 		if olderRecord.CommitSeq == 0 {
 			cleanupNewPager()
-			return errors.New("vacuum: replacement requires two recoverable durable slots")
+			return errVacuumRequiresTwoSlots
 		}
 		canShareOlder := replacementGen.primary == nil &&
 			recoverableRoots.durable.primaryReadRoots[olderSlot] == 0 &&
