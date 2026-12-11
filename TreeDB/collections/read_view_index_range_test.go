@@ -134,7 +134,7 @@ func TestCollectionReadViewVisitIndexRangeIDs_NativeMultikeyDedupCOWBudget(t *te
 			{Name: "score_idx", Field: "score", ValueType: IndexValueInt64, MultiKey: true},
 		},
 	}
-	_, _, col := openNativeProducerAdmissionFixture(t, meta)
+	backend, _, col := openNativeProducerAdmissionFixture(t, meta)
 
 	for i := 0; i < 64; i++ {
 		id := fmt.Sprintf("doc-%03d", i)
@@ -142,6 +142,11 @@ func TestCollectionReadViewVisitIndexRangeIDs_NativeMultikeyDedupCOWBudget(t *te
 		if _, err := col.Insert([]byte(id), []byte(doc)); err != nil {
 			t.Fatalf("insert %s: %v", id, err)
 		}
+	}
+	// Drain asynchronous semantic cleanup from the seed inserts so background
+	// COW lease releases cannot race with avail sizing or the before/after leak check.
+	if err := backend.JoinNativeSemanticCleanupForTest(); err != nil {
+		t.Fatalf("join semantic cleanup: %v", err)
 	}
 
 	view, err := col.OpenCollectionReadView()
