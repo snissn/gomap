@@ -143,7 +143,7 @@ func scanCommandWALDiagnosticInventoryV1WithCipher(dir string, maxSegmentBytes i
 	var scanErr error
 	options := commandWALSegmentScanOptions{cipher: cipher}
 	if proof != nil {
-		options.seenLSNs = make(map[uint64]struct{})
+		options.seenLSNs = new(commandWALSeenLSNSet)
 		options.seenLSNAppliedLSN = proof.cleanupThrough
 		options.seenLSNMax = proof.durableWALLSN
 	}
