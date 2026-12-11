@@ -34,6 +34,12 @@ static uint64_t now_ns(void) {
 }
 
 int treedb_ipc_rpc_timeout_ms = 60000;
+static int rpc_timeout_override_ms = 0;
+
+static inline int current_rpc_timeout_ms(void) {
+  return rpc_timeout_override_ms > 0 ? rpc_timeout_override_ms
+                                     : treedb_ipc_rpc_timeout_ms;
+}
 
 static int fd = -1;
 static WaitEventSet *rd_wes;
@@ -243,7 +249,7 @@ static bool ioall(unsigned char *p, size_t n, bool wr) {
           MyLatch,
           WL_LATCH_SET | (wr ? WL_SOCKET_WRITEABLE : WL_SOCKET_READABLE) |
               WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-          fd, treedb_ipc_rpc_timeout_ms, PG_WAIT_EXTENSION);
+          fd, current_rpc_timeout_ms(), PG_WAIT_EXTENSION);
       if (timing) {
         waits++;
         wait_ns += now_ns() - tick2;
@@ -266,13 +272,13 @@ static bool wait_readable(void) {
   int r = 0;
   if (rd_wes) {
     WaitEvent ev;
-    int got = WaitEventSetWait(rd_wes, treedb_ipc_rpc_timeout_ms, &ev, 1, PG_WAIT_EXTENSION);
+    int got = WaitEventSetWait(rd_wes, current_rpc_timeout_ms(), &ev, 1, PG_WAIT_EXTENSION);
     r = got == 0 ? WL_TIMEOUT : (int)ev.events;
   } else {
     r = WaitLatchOrSocket(
         MyLatch,
         WL_LATCH_SET | WL_SOCKET_READABLE | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-        fd, treedb_ipc_rpc_timeout_ms, PG_WAIT_EXTENSION);
+        fd, current_rpc_timeout_ms(), PG_WAIT_EXTENSION);
   }
   if (timing) {
     waits++;
@@ -1121,7 +1127,25 @@ char *ipc_raw_call(const void *req, size_t req_len,
       return e;
   }
   point_retry = false;
-  char *e = frame(3, req, req_len);
+  /* Match the Go server's 10-minute deadline for long vector index rebuilds
+   * (e.g. 1M+ vectors) without raising the default timeout for normal RPCs. */
+  const unsigned char *r = (const unsigned char *)req;
+  int prev_override = rpc_timeout_override_ms;
+  if (req_len >= 2 && r[0] == COLL_OP_PREFIX && r[1] == COLL_SUB_REBUILD_VECTOR) {
+    int rebuild_ms = treedb_ipc_rpc_timeout_ms < 600000 ? 600000
+                                                        : treedb_ipc_rpc_timeout_ms;
+    rpc_timeout_override_ms = rebuild_ms;
+  }
+  char *e = NULL;
+  PG_TRY();
+  {
+    e = frame(3, req, req_len);
+  }
+  PG_FINALLY();
+  {
+    rpc_timeout_override_ms = prev_override;
+  }
+  PG_END_TRY();
   if (e)
     return e;
   if (out_body)
