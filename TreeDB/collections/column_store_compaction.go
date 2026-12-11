@@ -70,29 +70,29 @@ var (
 	columnStoreCompactionAfterPrepareHookMu sync.RWMutex
 	columnStoreCompactionAfterPrepareHook   func(ColumnPublishPreparedAssets) error
 
-	columnStoreCompactionPublishTestHookMu sync.RWMutex
-	columnStoreCompactionPublishTestHook   func(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error)
+	typedStorageCompactionPublishTestHookMu sync.RWMutex
+	typedStorageCompactionPublishTestHook   func(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error)
 )
 
-func runColumnStoreCompactionPublish(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error) {
-	columnStoreCompactionPublishTestHookMu.RLock()
-	hook := columnStoreCompactionPublishTestHook
-	columnStoreCompactionPublishTestHookMu.RUnlock()
+func runTypedStorageCompactionPublish(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error) {
+	typedStorageCompactionPublishTestHookMu.RLock()
+	hook := typedStorageCompactionPublishTestHook
+	typedStorageCompactionPublishTestHookMu.RUnlock()
 	if hook == nil {
 		return publish()
 	}
 	return hook(releaseResources, publish)
 }
 
-func setColumnStoreCompactionPublishTestHook(hook func(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error)) func() {
-	columnStoreCompactionPublishTestHookMu.Lock()
-	previous := columnStoreCompactionPublishTestHook
-	columnStoreCompactionPublishTestHook = hook
-	columnStoreCompactionPublishTestHookMu.Unlock()
+func setTypedStorageCompactionPublishTestHook(hook func(releaseResources func(), publish func() (uint64, []uint64, error)) (uint64, []uint64, error)) func() {
+	typedStorageCompactionPublishTestHookMu.Lock()
+	previous := typedStorageCompactionPublishTestHook
+	typedStorageCompactionPublishTestHook = hook
+	typedStorageCompactionPublishTestHookMu.Unlock()
 	return func() {
-		columnStoreCompactionPublishTestHookMu.Lock()
-		columnStoreCompactionPublishTestHook = previous
-		columnStoreCompactionPublishTestHookMu.Unlock()
+		typedStorageCompactionPublishTestHookMu.Lock()
+		typedStorageCompactionPublishTestHook = previous
+		typedStorageCompactionPublishTestHookMu.Unlock()
 	}
 }
 

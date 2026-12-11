@@ -2508,7 +2508,7 @@ func (c *Collection) columnStoreCompactGlobalSortMerge(
 			StoragePolicy: locatorPolicy,
 		})
 	}
-	newSystemRoot, rootIDs, err := runColumnStoreCompactionPublish(
+	newSystemRoot, rootIDs, err := runTypedStorageCompactionPublish(
 		func() {
 			if publishResources != nil {
 				publishResources.Release()

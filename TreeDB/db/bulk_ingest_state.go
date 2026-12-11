@@ -72,7 +72,7 @@ func (db *DB) SetBulkIngestEndObserver(fn func()) {
 
 // SetBackgroundStorageMaintenanceIdleWaiter registers (or clears, when fn == nil)
 // a fence callback used by long-running maintenance operations (such as
-// ColumnStoreCompact) to wait for any already-in-flight background storage
+// typed-storage compaction) to wait for any already-in-flight background storage
 // maintenance or background index vacuum cycle to finish before snapshotting
 // base roots.
 func (db *DB) SetBackgroundStorageMaintenanceIdleWaiter(fn func(context.Context) error) {

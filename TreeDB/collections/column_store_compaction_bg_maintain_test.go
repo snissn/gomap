@@ -480,7 +480,7 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 		defer restorePrepare()
 
 		// Simulate an ambiguous post-apply commit failure (not pre-apply).
-		restorePublish := setColumnStoreCompactionPublishTestHook(func(releaseResources func(), _ func() (uint64, []uint64, error)) (uint64, []uint64, error) {
+		restorePublish := setTypedStorageCompactionPublishTestHook(func(releaseResources func(), _ func() (uint64, []uint64, error)) (uint64, []uint64, error) {
 			releaseResources()
 			return 0, nil, backenddb.ErrRecoveryRequired
 		})
