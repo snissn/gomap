@@ -1491,7 +1491,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte, cache *templa
 			if err != nil {
 				return false, err
 			}
-			return p.re.Match(strBytes), nil
+			return p.matchRegexBytes(strBytes), nil
 
 		default:
 			return false, nil
