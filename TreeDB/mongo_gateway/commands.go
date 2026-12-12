@@ -118,9 +118,13 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 	} else if !errors.Is(err, collections.ErrCollectionNotFound) {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	ids, stored, err := prepareInsertDocuments(documents, format)
+	ids, stored, allFromBody, err := prepareInsertDocumentsWithAliasing(documents, format)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if !allFromBody {
+		ownedBackingBytes = 0
+		consumedBody = nil
 	}
 	// A BSON multi-document insert takes the native atomic batch granule.  Its
 	// whole target reservation is knowable after parse, before a first-write
@@ -149,9 +153,13 @@ func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wir
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		if actualFormat := col.MetaView().Options.DocumentFormat; actualFormat != format {
-			ids, stored, err = prepareInsertDocuments(documents, actualFormat)
+			ids, stored, allFromBody, err = prepareInsertDocumentsWithAliasing(documents, actualFormat)
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if !allFromBody {
+				ownedBackingBytes = 0
+				consumedBody = nil
 			}
 			format = actualFormat
 		}
@@ -475,36 +483,47 @@ func mongoCommitAmbiguousCommandError(err error) (wire.Document, error) {
 }
 
 func prepareInsertDocuments(documents []wire.Document, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
+	ids, stored, _, err := prepareInsertDocumentsWithAliasing(documents, format)
+	return ids, stored, err
+}
+
+// prepareInsertDocumentsWithAliasing returns allFromBody == true only when
+// every returned stored[i] slice directly aliases documents[i] (i.e., BSON
+// batch with no generated _id re-marshaling), so callers can safely decide
+// whether the shared request body can be adopted zero-copy under COW budget.
+func prepareInsertDocumentsWithAliasing(documents []wire.Document, format collections.DocumentFormat) ([][]byte, [][]byte, bool, error) {
 	ids := make([][]byte, len(documents))
 	stored := make([][]byte, len(documents))
 	if format == collections.DocumentFormatBSON && len(documents) > 1 {
 		// Pack all primary keys into a single contiguous arena (1 allocation
 		// instead of N) and fast-path first-element _id lookup.
 		var keyArena []byte
+		allFromBody := true
 		for i, doc := range documents {
 			raw := bson.Raw(doc)
 			id := lookupDocumentIDFast(raw)
 			if id.IsZero() {
 				var decoded bson.D
 				if err := bson.Unmarshal(raw, &decoded); err != nil {
-					return nil, nil, err
+					return nil, nil, false, err
 				}
 				decoded = append(bson.D{{Key: "_id", Value: bson.NewObjectID()}}, decoded...)
 				encoded, err := bson.Marshal(decoded)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, false, err
 				}
 				raw = bson.Raw(encoded)
 				id = lookupDocumentIDFast(raw)
+				allFromBody = false
 			}
 			if id.IsZero() {
-				return nil, nil, errors.New("Mongo document _id is required")
+				return nil, nil, false, errors.New("Mongo document _id is required")
 			}
 			if id.Type == bson.TypeArray {
-				return nil, nil, errors.New("Mongo document _id cannot be an array")
+				return nil, nil, false, errors.New("Mongo document _id cannot be an array")
 			}
 			if err := id.Validate(); err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
 			if keyArena == nil {
 				estPerKey := len(id.Value) + 2
@@ -519,17 +538,17 @@ func prepareInsertDocuments(documents []wire.Document, format collections.Docume
 			ids[i] = keyArena[start:len(keyArena):len(keyArena)]
 			stored[i] = raw
 		}
-		return ids, stored, nil
+		return ids, stored, allFromBody, nil
 	}
 	for i, doc := range documents {
 		key, encoded, err := prepareInsertDocument(doc, format)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		ids[i] = key
 		stored[i] = encoded
 	}
-	return ids, stored, nil
+	return ids, stored, false, nil
 }
 
 // lookupDocumentIDFast checks whether the first element of raw is "_id" in O(1)
