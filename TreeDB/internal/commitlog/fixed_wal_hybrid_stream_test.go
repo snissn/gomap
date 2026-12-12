@@ -35,8 +35,10 @@ func TestFixedWALBulkStreamPolicy(t *testing.T) {
 		}
 	}
 
-	// Durable bulk frames (relaxed == false) stay on pre-initialized fixed
-	// containers to preserve data-only fdatasync without ext4 jbd2 overhead.
+	// Durable bulk frames (relaxed == false) whose required container fits
+	// fixedWALDefaultPhysicalBudget stay on pre-initialized fixed containers to
+	// preserve data-only fdatasync without ext4 jbd2 overhead; oversized atomic
+	// frames above the physical budget fall back to stream.
 	for _, reason := range []fixedWALRotationReason{fixedWALPressureRotation, fixedWALLogicalRotation} {
 		if fixedWALBulkStreamSuccessor(smallCur, reason, fixedWALBulkStreamMinIncoming, false) {
 			t.Fatalf("durable bulk incoming reason=%d unexpectedly selected bulk stream", reason)
@@ -46,6 +48,9 @@ func TestFixedWALBulkStreamPolicy(t *testing.T) {
 		}
 		if fixedWALBulkStreamSuccessor(nil, reason, fixedWALBulkStreamMinIncoming, false) {
 			t.Fatalf("durable bulk logical rotation from stream reason=%d unexpectedly selected bulk stream", reason)
+		}
+		if !fixedWALBulkStreamSuccessor(smallCur, reason, fixedWALDefaultPhysicalBudget+1, false) {
+			t.Fatalf("oversized durable frame above physical budget reason=%d did not fall back to bulk stream", reason)
 		}
 	}
 

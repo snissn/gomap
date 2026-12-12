@@ -511,12 +511,17 @@ type fixedWALSizePlan struct {
 // zero-fill write amplification. Forced/checkpoint rotations (and logical
 // rotations for small frames) return to a fresh 4 MiB fixed container.
 func fixedWALBulkStreamSuccessor(current *fixedWAL, reason fixedWALRotationReason, incoming int64, relaxed bool) bool {
-	if !relaxed || reason == fixedWALForcedRotation {
+	if reason == fixedWALForcedRotation {
 		return false
 	}
 	effectiveIncoming := incoming
 	if current != nil && current.maxIncoming > effectiveIncoming {
 		effectiveIncoming = current.maxIncoming
+	}
+	if !relaxed {
+		if required, err := fixedWALFrameCapacity(effectiveIncoming); err == nil && required <= fixedWALDefaultPhysicalBudget {
+			return false
+		}
 	}
 	return effectiveIncoming >= fixedWALBulkStreamMinIncoming
 }
