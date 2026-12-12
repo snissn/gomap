@@ -108,18 +108,32 @@ type preparation struct {
 // PrebuiltEffects holds an immutable, sorted, deduplicated native effect set
 // whose key arena was allocated and populated off-lock before acquiring writer
 // exclusion. It is safe to reuse across conflict retries.
-const prebuiltEffectsPoolMaxCap = 65536
+const (
+	prebuiltEffectsPoolMinCap = 64
+	prebuiltEffectsPoolMaxCap = 65536
+	prebuiltEffectsPoolCount  = 11 // 64, 128, 256, ..., 65536
+)
 
-var prebuiltEffectsSlicePool = sync.Pool{
-	New: func() any {
-		s := make([]effect, 0, 512)
-		return &s
-	},
+var prebuiltEffectsSlicePools [prebuiltEffectsPoolCount]sync.Pool
+
+func prebuiltEffectsPoolBucket(n int) (bucket int, capSize int, ok bool) {
+	if n <= 0 || n > prebuiltEffectsPoolMaxCap {
+		return -1, n, false
+	}
+	capSize = prebuiltEffectsPoolMinCap
+	for bucket = 0; bucket < prebuiltEffectsPoolCount; bucket++ {
+		if n <= capSize {
+			return bucket, capSize, true
+		}
+		capSize <<= 1
+	}
+	return -1, n, false
 }
 
 type PrebuiltEffects struct {
 	effects    []effect
 	pooled     *[]effect
+	poolBucket int
 	namespaces []Namespace
 	rawCount   int
 	keyBytes   uint64
@@ -127,26 +141,29 @@ type PrebuiltEffects struct {
 	rawCharge  uint64
 }
 
-// Release returns the temporary []effect slice backing to the pool after the
-// caller has finished committing or canceling. Key strings copied into History
-// records reference the separately allocated immutable arena and remain valid.
+// Release returns the temporary []effect slice backing to its size-classed pool
+// after the caller has finished committing or canceling. Key strings copied
+// into History records reference the separately allocated immutable arena and
+// remain valid.
 func (p *PrebuiltEffects) Release() {
 	if p == nil || p.pooled == nil {
 		return
 	}
 	sp := p.pooled
+	bucket := p.poolBucket
 	p.pooled = nil
 	p.effects = nil
 	s := *sp
-	if cap(s) <= prebuiltEffectsPoolMaxCap {
+	if bucket >= 0 && bucket < len(prebuiltEffectsSlicePools) && cap(s) == (prebuiltEffectsPoolMinCap<<bucket) {
 		clear(s)
 		*sp = s[:0]
-		prebuiltEffectsSlicePool.Put(sp)
+		prebuiltEffectsSlicePools[bucket].Put(sp)
 	}
 }
 
 // MeasurePrebuiltEffects returns the exact backing byte count required to build
-// a PrebuiltEffects for native (excluding the caller's existing native slice).
+// a PrebuiltEffects for native (excluding the caller's existing native slice),
+// accounting for the full capacity of any size-classed pooled effect slice.
 func MeasurePrebuiltEffects(native []Effect) (uint64, bool) {
 	if len(native) == 0 {
 		return 0, false
@@ -171,11 +188,12 @@ func MeasurePrebuiltEffects(native []Effect) (uint64, bool) {
 			}
 		}
 	}
+	_, allocCap, _ := prebuiltEffectsPoolBucket(len(native))
 	effSize := uint64(unsafe.Sizeof(effect{}))
-	if uint64(len(native)) > ^uint64(0)/effSize {
+	if uint64(allocCap) > ^uint64(0)/effSize {
 		return 0, false
 	}
-	effBytes := uint64(len(native)) * effSize
+	effBytes := uint64(allocCap) * effSize
 	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
 	if effBytes > ^uint64(0)-keyBytes || hdrBytes > ^uint64(0)-keyBytes-effBytes {
 		return 0, false
@@ -246,12 +264,19 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	}
 	var pooled *[]effect
 	var effects []effect
-	if rawCount <= prebuiltEffectsPoolMaxCap {
-		pooled = prebuiltEffectsSlicePool.Get().(*[]effect)
-		if cap(*pooled) < rawCount {
-			effects = make([]effect, 0, rawCount)
+	bucket, capSize, usePool := prebuiltEffectsPoolBucket(rawCount)
+	if usePool {
+		if v := prebuiltEffectsSlicePools[bucket].Get(); v != nil {
+			pooled = v.(*[]effect)
+			if cap(*pooled) == capSize {
+				effects = (*pooled)[:0]
+			} else {
+				effects = make([]effect, 0, capSize)
+				*pooled = effects
+			}
 		} else {
-			effects = (*pooled)[:0]
+			effects = make([]effect, 0, capSize)
+			pooled = &effects
 		}
 	} else {
 		effects = make([]effect, 0, rawCount)
@@ -309,9 +334,9 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 		effects = out
 	}
 	if len(effects) == 0 {
-		if pooled != nil {
+		if pooled != nil && usePool {
 			*pooled = effects[:0]
-			prebuiltEffectsSlicePool.Put(pooled)
+			prebuiltEffectsSlicePools[bucket].Put(pooled)
 		}
 		return nil, nil
 	}
@@ -321,6 +346,7 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	return &PrebuiltEffects{
 		effects:    effects,
 		pooled:     pooled,
+		poolBucket: bucket,
 		namespaces: namespaces,
 		rawCount:   rawCount,
 		keyBytes:   keyBytes,
