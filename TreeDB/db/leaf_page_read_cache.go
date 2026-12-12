@@ -203,13 +203,13 @@ type leafPageReadCacheBucket struct {
 	clockHand          uint32
 }
 
-const leafPageReadCacheHitStripes = 16
+const leafPageReadCacheHitStripes = 64
 
 type leafPageReadCacheHitStripe struct {
 	pageChecksumVerifiedHits   atomic.Uint64
 	pageChecksumUnverifiedHits atomic.Uint64
 	misses                     atomic.Uint64
-	_                          [40]byte // pad to 64-byte cache line
+	_                          [104]byte // pad to 128-byte cache line (x86 64B + arm64 128B)
 }
 
 type leafPageReadCache struct {

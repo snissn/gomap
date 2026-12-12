@@ -222,7 +222,7 @@ func (db *DB) acquireSnapshotOrErr() (*Snapshot, error) {
 }
 
 func (db *DB) refreshOnValueLogFileNotFound(err error) bool {
-	if db == nil || !errors.Is(err, valuelog.ErrFileNotFound) {
+	if db == nil || err == nil || err == tree.ErrKeyNotFound || err == ErrClosed || !errors.Is(err, valuelog.ErrFileNotFound) {
 		return false
 	}
 	// Close detaches the Manager under mu. Successful reads need no retry

@@ -597,21 +597,29 @@ func validateLeafLogNodeIntoWithState(dst *node.Node, data []byte, ptr page.LogR
 		return false, fmt.Errorf("invalid leaf page size %d for leaf-log ref file=%d offset=%d", len(data), ptr.FileID, ptr.Offset)
 	}
 	node.InitFreshNodeView(dst, data)
+	checksumOutcome := outerLeafChecksumNone
 	if verifyChecksum {
 		if state.PageChecksumVerified && state.RecordChecksumVerified {
-			noteOuterLeafChecksumSkippedAt(ptr.ValuePtr())
+			checksumOutcome = outerLeafChecksumSkipped
 		} else {
-			noteOuterLeafChecksumVerifiedAt(ptr.ValuePtr())
 			if !dst.VerifyChecksum() {
+				noteOuterLeafChecksumVerifiedAt(ptr.ValuePtr())
 				return false, fmt.Errorf("checksum mismatch on leaf-log ref file=%d offset=%d", ptr.FileID, ptr.Offset)
 			}
+			checksumOutcome = outerLeafChecksumVerified
 			verifiedNow = true
 		}
 	}
 	if dst.Type() != page.PageTypeLeaf {
+		switch checksumOutcome {
+		case outerLeafChecksumVerified:
+			noteOuterLeafChecksumVerifiedAt(ptr.ValuePtr())
+		case outerLeafChecksumSkipped:
+			noteOuterLeafChecksumSkippedAt(ptr.ValuePtr())
+		}
 		return false, fmt.Errorf("invalid page type %d at leaf-log ref file=%d offset=%d", dst.Type(), ptr.FileID, ptr.Offset)
 	}
-	noteOuterLeafLoad(ptr.ValuePtr(), iterator)
+	noteOuterLeafLoadWithChecksum(ptr.ValuePtr(), iterator, checksumOutcome)
 	return verifiedNow, nil
 }
 
