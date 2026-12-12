@@ -139,17 +139,17 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 	c.mu.Unlock()
 
 	if nonDurableVisible {
-		if isLeader {
-			go c.drainNonDurableLaneLoop(s, key, lane)
-			return <-item.done, true
+		promoted := false
+		if !isLeader {
+			select {
+			case res := <-item.done:
+				return res, true
+			case <-item.promote:
+				promoted = true
+			}
 		}
-		select {
-		case res := <-item.done:
-			return res, true
-		case <-item.promote:
-			go c.drainNonDurableLaneLoop(s, key, lane)
-			return <-item.done, true
-		}
+		c.drainNonDurableOneAndHandoff(s, key, lane, promoted)
+		return <-item.done, true
 	}
 
 	promoted := false
@@ -182,15 +182,35 @@ func canCombineMutateRequest(s *Server, req mutateCombineRequest) bool {
 	return true
 }
 
-func (c *nativewireMutateCombiner) drainNonDurableLaneLoop(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane) {
+func (c *nativewireMutateCombiner) drainNonDurableOneAndHandoff(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane, promoted bool) {
 	var batchBuf [64]*mutateCombineItem
-	peakInFlight := 0
-	for {
+	c.mu.Lock()
+	if len(lane.queue) == 0 {
+		lane.draining = false
+		delete(c.lanes, key)
+		releaseMutateCombineLane(lane)
+		c.mu.Unlock()
+		return
+	}
+	if mutateCombineLaneUsesDurableSyncLocked(s, lane) {
+		c.mu.Unlock()
+		c.drainOneAndHandoff(s, key, lane, true)
+		return
+	}
+	maxBatch := s.insertBatchCombineMaxBatch
+	if maxBatch <= 0 {
+		maxBatch = len(batchBuf)
+	}
+	inFlight := int(s.inFlight.Load())
+	// Only yield once on an unpromoted fresh leader with a singleton queue
+	// when other requests are already in flight on the server. Promoted
+	// leaders and already-queued multi-item waves execute immediately without
+	// paying per-wave Gosched stalls.
+	if !promoted && len(lane.queue) == 1 && inFlight > 1 && maxBatch > 1 {
+		c.mu.Unlock()
+		runtime.Gosched()
 		c.mu.Lock()
 		if len(lane.queue) == 0 {
-			if peakInFlight > 4 {
-				c.recordWaveLocked(key, peakInFlight, 0, time.Now())
-			}
 			lane.draining = false
 			delete(c.lanes, key)
 			releaseMutateCombineLane(lane)
@@ -199,59 +219,36 @@ func (c *nativewireMutateCombiner) drainNonDurableLaneLoop(s *Server, key mutate
 		}
 		if mutateCombineLaneUsesDurableSyncLocked(s, lane) {
 			c.mu.Unlock()
-			c.waitForCoalesceWindow(s, key, lane, true)
-			c.mu.Lock()
-			batch := popMutateCombineItems(lane, s.insertBatchCombineMaxBatch, batchBuf[:0])
-			c.mu.Unlock()
-			if len(batch) == 0 {
-				continue
-			}
-			waveStart := time.Now()
-			applyMutateCombineBatch(s, batch)
-			waveDur := time.Since(waveStart)
-			batchSize := len(batch)
-			clear(batch)
-			c.mu.Lock()
-			c.recordWaveLocked(key, batchSize, waveDur, time.Now())
-			c.mu.Unlock()
-			continue
+			c.drainOneAndHandoff(s, key, lane, true)
+			return
 		}
-		maxBatch := s.insertBatchCombineMaxBatch
-		if maxBatch <= 0 {
-			maxBatch = len(batchBuf)
+		if cur := int(s.inFlight.Load()); cur > inFlight {
+			inFlight = cur
 		}
-		inFlight := int(s.inFlight.Load())
-		if inFlight > peakInFlight {
-			peakInFlight = inFlight
-		}
-		// When other requests are already in flight on the server and haven't
-		// pushed to lane.queue yet, yield once so runnable connection handlers
-		// can coalesce into this wave instead of splitting w=8/w=16 into tiny
-		// partial commits.
-		if len(lane.queue) < inFlight && len(lane.queue) < maxBatch {
-			c.mu.Unlock()
-			yieldMutateCombiner(s)
-			c.mu.Lock()
-			if len(lane.queue) == 0 {
-				if peakInFlight > 4 {
-					c.recordWaveLocked(key, peakInFlight, 0, time.Now())
-				}
-				lane.draining = false
-				delete(c.lanes, key)
-				releaseMutateCombineLane(lane)
-				c.mu.Unlock()
-				return
-			}
-			if cur := int(s.inFlight.Load()); cur > peakInFlight {
-				peakInFlight = cur
-			}
-		}
-		batch := popMutateCombineItems(lane, maxBatch, batchBuf[:0])
-		c.mu.Unlock()
-
-		applyMutateCombineBatch(s, batch)
-		clear(batch)
 	}
+	batch := popMutateCombineItems(lane, maxBatch, batchBuf[:0])
+	c.mu.Unlock()
+
+	defer func() {
+		clear(batch)
+		c.mu.Lock()
+		if inFlight > 4 {
+			c.recordWaveLocked(key, inFlight, 0, time.Now())
+		}
+		if len(lane.queue) == 0 {
+			lane.draining = false
+			delete(c.lanes, key)
+			releaseMutateCombineLane(lane)
+		} else {
+			lane.queue[0].promote <- struct{}{}
+		}
+		c.mu.Unlock()
+	}()
+
+	if len(batch) == 0 {
+		return
+	}
+	applyMutateCombineBatch(s, batch)
 }
 
 func (c *nativewireMutateCombiner) drainOneAndHandoff(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane, promoted bool) {
@@ -468,7 +465,7 @@ func applyMutateCombineBatch(s *Server, batch []*mutateCombineItem) {
 	// Fast path: if all doc IDs in the batch are unique and target the same
 	// collection incarnation, run as a single wave.
 	if !hasDuplicateMutateDocIDs(batch) && mutateCombineWaveUsesSingleCollection(batch) {
-		applyMutateCombineWave(s, batch)
+		applyMutateCombineWaveKnownSingleCollection(s, batch, true)
 		return
 	}
 
@@ -503,7 +500,7 @@ func applyMutateCombineBatch(s *Server, batch []*mutateCombineItem) {
 				wave = append(wave, item)
 			}
 		}
-		applyMutateCombineWave(s, wave)
+		applyMutateCombineWaveKnownSingleCollection(s, wave, true)
 		remaining = append(remaining[:0], next...)
 	}
 }
@@ -531,6 +528,19 @@ func mutateCombineWaveUsesSingleCollection(wave []*mutateCombineItem) bool {
 	return true
 }
 
+func fnv1a64Bytes(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
+}
+
 func hasDuplicateMutateDocIDs(batch []*mutateCombineItem) bool {
 	if len(batch) <= 1 {
 		return false
@@ -546,6 +556,29 @@ func hasDuplicateMutateDocIDs(batch []*mutateCombineItem) bool {
 		}
 		return false
 	}
+	if len(batch) <= 64 {
+		var table [128]uint8
+		var hashes [64]uint64
+		for i, item := range batch {
+			id := item.req.docID
+			h := fnv1a64Bytes(id)
+			hashes[i] = h
+			slot := int(h & 127)
+			for {
+				entry := table[slot]
+				if entry == 0 {
+					table[slot] = uint8(i + 1)
+					break
+				}
+				prev := int(entry - 1)
+				if hashes[prev] == h && bytes.Equal(batch[prev].req.docID, id) {
+					return true
+				}
+				slot = (slot + 1) & 127
+			}
+		}
+		return false
+	}
 	seen := make(map[string]struct{}, len(batch))
 	for _, item := range batch {
 		if _, dup := seen[string(item.req.docID)]; dup {
@@ -557,6 +590,10 @@ func hasDuplicateMutateDocIDs(batch []*mutateCombineItem) bool {
 }
 
 func applyMutateCombineWave(s *Server, wave []*mutateCombineItem) {
+	applyMutateCombineWaveKnownSingleCollection(s, wave, false)
+}
+
+func applyMutateCombineWaveKnownSingleCollection(s *Server, wave []*mutateCombineItem, singleCollectionKnown bool) {
 	if len(wave) == 0 {
 		return
 	}
@@ -568,7 +605,7 @@ func applyMutateCombineWave(s *Server, wave []*mutateCombineItem) {
 		return
 	}
 
-	if !mutateCombineWaveUsesSingleCollection(wave) {
+	if !singleCollectionKnown && !mutateCombineWaveUsesSingleCollection(wave) {
 		for _, item := range wave {
 			applySingleMutateCombineItem(s, item)
 		}
@@ -753,7 +790,7 @@ func tryApplyBSONSetMutateWave(col *collections.Collection, wave []*mutateCombin
 	}
 	var inlineFields [192]collections.BSONSetField
 	fieldsPool := inlineFields[:0]
-	var inlineRaw [512]byte
+	var inlineRaw [2048]byte
 	rawPool := inlineRaw[:0]
 	for _, item := range wave {
 		if err := item.req.mutation.Validate(); err != nil {
@@ -853,12 +890,12 @@ func tryApplyTemplateV1MutateWave(s *Server, col *collections.Collection, wave [
 		if err := item.req.mutation.Validate(); err != nil {
 			return nil, false, nil
 		}
-		patches, ok := convertMutationToTemplateV1Patches(item.req.mutation)
+		start := len(patchesPool)
+		var ok bool
+		patchesPool, ok = appendMutationToTemplateV1Patches(patchesPool, item.req.mutation)
 		if !ok {
 			return nil, false, nil
 		}
-		start := len(patchesPool)
-		patchesPool = append(patchesPool, patches...)
 		items = append(items, collections.TemplateV1PatchBatchItem{
 			DocumentID: item.req.docID,
 			Patches:    patchesPool[start:len(patchesPool):len(patchesPool)],
@@ -1036,10 +1073,14 @@ func isValidTemplateV1PatchPath(path string) bool {
 }
 
 func convertMutationToTemplateV1Patches(mut collections.DocumentMutation) ([]collections.TemplateV1FieldPatch, bool) {
+	return appendMutationToTemplateV1Patches(make([]collections.TemplateV1FieldPatch, 0, len(mut.Ops)), mut)
+}
+
+func appendMutationToTemplateV1Patches(dst []collections.TemplateV1FieldPatch, mut collections.DocumentMutation) ([]collections.TemplateV1FieldPatch, bool) {
 	if hasDuplicateOrConflictingMutationPaths(mut.Ops) {
-		return nil, false
+		return dst, false
 	}
-	patches := make([]collections.TemplateV1FieldPatch, 0, len(mut.Ops))
+	start := len(dst)
 	var now time.Time
 	for i := range mut.Ops {
 		op := &mut.Ops[i]
@@ -1047,47 +1088,47 @@ func convertMutationToTemplateV1Patches(mut collections.DocumentMutation) ([]col
 			continue
 		}
 		if !isValidTemplateV1PatchPath(op.Path) {
-			return nil, false
+			return dst[:start], false
 		}
 		switch op.Op {
 		case collections.FieldOpSet:
 			pv, ok := fieldValueToTemplateV1PatchValue(op.Value)
 			if !ok {
-				return nil, false
+				return dst[:start], false
 			}
-			patches = append(patches, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchSet, Value: pv})
+			dst = append(dst, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchSet, Value: pv})
 		case collections.FieldOpUnset:
-			patches = append(patches, collections.PatchUnset(op.Path))
+			dst = append(dst, collections.PatchUnset(op.Path))
 		case collections.FieldOpInc:
 			pv, ok := fieldValueToTemplateV1NumericPatchValue(op.Value)
 			if !ok {
-				return nil, false
+				return dst[:start], false
 			}
-			patches = append(patches, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchInc, Value: pv})
+			dst = append(dst, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchInc, Value: pv})
 		case collections.FieldOpMul:
 			pv, ok := fieldValueToTemplateV1NumericPatchValue(op.Value)
 			if !ok {
-				return nil, false
+				return dst[:start], false
 			}
-			patches = append(patches, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchMul, Value: pv})
+			dst = append(dst, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchMul, Value: pv})
 		case collections.FieldOpMin:
 			if op.Value.Kind == collections.FieldValueRawJSON {
-				return nil, false
+				return dst[:start], false
 			}
 			pv, ok := fieldValueToTemplateV1PatchValue(op.Value)
 			if !ok {
-				return nil, false
+				return dst[:start], false
 			}
-			patches = append(patches, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchMin, Value: pv})
+			dst = append(dst, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchMin, Value: pv})
 		case collections.FieldOpMax:
 			if op.Value.Kind == collections.FieldValueRawJSON {
-				return nil, false
+				return dst[:start], false
 			}
 			pv, ok := fieldValueToTemplateV1PatchValue(op.Value)
 			if !ok {
-				return nil, false
+				return dst[:start], false
 			}
-			patches = append(patches, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchMax, Value: pv})
+			dst = append(dst, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchMax, Value: pv})
 		case collections.FieldOpCurrentDate:
 			if now.IsZero() {
 				if !mut.Now.IsZero() {
@@ -1102,12 +1143,12 @@ func convertMutationToTemplateV1Patches(mut collections.DocumentMutation) ([]col
 			} else {
 				pv = collections.TemplateV1PatchValue{Kind: collections.TemplateV1PatchValueString, Str: now.Format(time.RFC3339Nano)}
 			}
-			patches = append(patches, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchCurrentDate, Value: pv})
+			dst = append(dst, collections.TemplateV1FieldPatch{Path: op.Path, Op: collections.TemplateV1PatchCurrentDate, Value: pv})
 		default:
-			return nil, false
+			return dst[:start], false
 		}
 	}
-	return patches, len(patches) > 0
+	return dst, len(dst) > start
 }
 
 func fieldValueToTemplateV1PatchValue(v collections.FieldValue) (collections.TemplateV1PatchValue, bool) {
