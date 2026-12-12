@@ -67,7 +67,11 @@ func prepareBSONInsertDocuments(documents [][]byte) ([][]byte, []templateV1Recor
 	return documents, nil, nil, nil, nil
 }
 
-func validateBSONDocument(document []byte) error {
+// ValidateBSONDocument performs a strict zero-allocation structural BSON check
+// matching bson.Raw.Validate for standard BSON types, falling back to
+// bson.Raw.Validate on malformed or uncommon legacy BSON types for exact error
+// reporting.
+func ValidateBSONDocument(document []byte) error {
 	if validateBSONDocumentFast(document, 0) {
 		return nil
 	}
@@ -75,6 +79,10 @@ func validateBSONDocument(document []byte) error {
 		return fmt.Errorf("invalid BSON: %w", err)
 	}
 	return nil
+}
+
+func validateBSONDocument(document []byte) error {
+	return ValidateBSONDocument(document)
 }
 
 // validateBSONDocumentFast performs a strict, zero-allocation structural check
