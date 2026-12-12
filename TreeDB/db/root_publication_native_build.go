@@ -403,6 +403,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 					if len(src) == 0 {
 						return emptyBytes[:]
 					}
+					if input.ImmutableForBuild {
+						return src
+					}
 					off := len(cur.arena)
 					cur.arena = append(cur.arena, src...)
 					return cur.arena[off:len(cur.arena):len(cur.arena)]
