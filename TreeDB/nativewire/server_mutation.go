@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -904,6 +906,33 @@ func (s *Server) admitMutationAck(requested iwire.AckPolicy) error {
 }
 
 func validateBSONDocuments(docs [][]byte) error {
+	if len(docs) >= 512 && runtime.GOMAXPROCS(0) > 1 {
+		mid := len(docs) / 2
+		var rightErr error
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := mid; i < len(docs); i++ {
+				if err := collections.ValidateBSONDocument(docs[i]); err != nil {
+					rightErr = protocolError(iwire.ErrInvalidCommand, "invalid BSON document at index %d: %v", i, err)
+					return
+				}
+			}
+		}()
+		var leftErr error
+		for i := 0; i < mid; i++ {
+			if err := collections.ValidateBSONDocument(docs[i]); err != nil {
+				leftErr = protocolError(iwire.ErrInvalidCommand, "invalid BSON document at index %d: %v", i, err)
+				break
+			}
+		}
+		wg.Wait()
+		if leftErr != nil {
+			return leftErr
+		}
+		return rightErr
+	}
 	for i, doc := range docs {
 		if err := collections.ValidateBSONDocument(doc); err != nil {
 			return protocolError(iwire.ErrInvalidCommand, "invalid BSON document at index %d: %v", i, err)

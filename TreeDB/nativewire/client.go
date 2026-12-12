@@ -31,6 +31,7 @@ type Client struct {
 	catalogVersionPlusOne         atomic.Uint64
 	mu                            sync.Mutex
 	requestBody                   []byte
+	writevBufs                    net.Buffers
 	writeBody                     []byte
 	readBody                      []byte
 	vectorSections                []iwire.Section
