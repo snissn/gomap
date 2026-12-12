@@ -1198,48 +1198,233 @@ func cowDeltaScanMergedWithBulk(
 	di := 0
 	ci, ei := 0, 0
 	l1Valid := l1 != nil && len(l1.chunks) > 0
+	const cowBulkScanMaxTree = 32 // next power of 2 >= cowBulkMaxRuns (24)
 	var bulkIdx [cowBulkMaxRuns]int
-	var bulkValidMask uint32
+	var bulkCurKey [cowBulkMaxRuns]string
+	var lt [cowBulkScanMaxTree]int8
 	numRuns := 0
 	if bulk != nil {
 		numRuns = len(bulk.runs)
-		if numRuns > 0 {
-			bulkValidMask = (uint32(1) << uint(numRuns)) - 1
+	}
+	treeSize := 0
+	winner := int8(-1)
+	hasBound := false
+	var bound string
+
+	// Ascending precedence among bulk runs: smaller key wins; on equal key,
+	// higher run index wins so the highest-precedence duplicate always surfaces
+	// first and any lower-index duplicates immediately follow and are drained.
+	bulkRunBeats := func(a, b int8) bool {
+		if a < 0 {
+			return false
+		}
+		if b < 0 {
+			return true
+		}
+		ka := bulkCurKey[a]
+		kb := bulkCurKey[b]
+		return ka < kb || (ka == kb && a > b)
+	}
+
+	computeWinnerBound := func() {
+		hasBound = false
+		if winner < 0 || treeSize < 2 {
+			return
+		}
+		for node := (treeSize + int(winner)) >> 1; node >= 1; node >>= 1 {
+			if loser := lt[node]; loser >= 0 {
+				lk := bulkCurKey[loser]
+				if !hasBound || lk < bound {
+					bound = lk
+					hasBound = true
+				}
+			}
 		}
 	}
+
+	if numRuns == 1 {
+		if len(bulk.runs[0].entries) > 0 {
+			winner = 0
+			bulkCurKey[0] = bulk.runs[0].entries[0].key
+		}
+	} else if numRuns >= 2 && numRuns <= cowBulkScanMaxTree {
+		treeSize = 1 << bits.Len(uint(numRuns-1))
+		var winners [cowBulkScanMaxTree * 2]int8
+		for i := 0; i < treeSize; i++ {
+			if i < numRuns && len(bulk.runs[i].entries) > 0 {
+				winners[treeSize+i] = int8(i)
+				bulkCurKey[i] = bulk.runs[i].entries[0].key
+			} else {
+				winners[treeSize+i] = -1
+			}
+		}
+		for node := treeSize - 1; node >= 1; node-- {
+			left := winners[node*2]
+			right := winners[node*2+1]
+			if bulkRunBeats(left, right) {
+				winners[node] = left
+				lt[node] = right
+			} else {
+				winners[node] = right
+				lt[node] = left
+			}
+		}
+		winner = winners[1]
+		computeWinnerBound()
+	}
+
+	replayBulkWinner := func(r int8) {
+		if numRuns == 1 {
+			if bulkIdx[0] >= len(bulk.runs[0].entries) {
+				winner = -1
+			} else {
+				bulkCurKey[0] = bulk.runs[0].entries[bulkIdx[0]].key
+			}
+			return
+		}
+		w := r
+		if bulkIdx[r] >= len(bulk.runs[r].entries) {
+			w = -1
+		} else {
+			bulkCurKey[r] = bulk.runs[r].entries[bulkIdx[r]].key
+		}
+		samePath := true
+		newHasBound := false
+		var newBound string
+		for node := (treeSize + int(r)) >> 1; node >= 1; node >>= 1 {
+			opp := lt[node]
+			if opp >= 0 {
+				if w < 0 || bulkRunBeats(opp, w) {
+					lt[node] = w
+					w = opp
+					samePath = false
+				}
+				if samePath {
+					if loser := lt[node]; loser >= 0 {
+						lk := bulkCurKey[loser]
+						if !newHasBound || lk < newBound {
+							newBound = lk
+							newHasBound = true
+						}
+					}
+				}
+			}
+		}
+		winner = w
+		if samePath {
+			hasBound = newHasBound
+			bound = newBound
+		} else {
+			computeWinnerBound()
+		}
+	}
+
 	stopped := false
 
 	emitBufferBefore := func(limit string, hasLimit bool) (matchedLimit bool) {
 		for {
 			l0Ok := di < len(l0)
-			if !l0Ok && !l1Valid && bulkValidMask == 0 {
+			if !l0Ok && !l1Valid && winner < 0 {
 				return false
 			}
+
+			// Sticky winner fast path: while winner's key is strictly less than
+			// min(bulkAncestorBound, l0, l1, limit), no other bulk run, L0, L1,
+			// or tree key can equal or precede it. Emit in a tight 1-compare loop.
+			if winner >= 0 {
+				hasStop := hasBound
+				stopBound := bound
+				if hasLimit && (!hasStop || limit < stopBound) {
+					stopBound = limit
+					hasStop = true
+				}
+				if l1Valid {
+					k1 := l1.chunks[ci].entries[ei].key
+					if !hasStop || k1 < stopBound {
+						stopBound = k1
+						hasStop = true
+					}
+				}
+				if l0Ok {
+					k0 := l0[di].key
+					if !hasStop || k0 < stopBound {
+						stopBound = k0
+						hasStop = true
+					}
+				}
+				if !hasStop || bulkCurKey[winner] < stopBound {
+					wRun := &bulk.runs[winner]
+					wEntries := wRun.entries
+					wi := bulkIdx[winner]
+					wLen := len(wEntries)
+					if wRun.rawInline {
+						if hasStop {
+							for wi < wLen {
+								e := wEntries[wi]
+								if e.key >= stopBound {
+									break
+								}
+								if !iter(cowRawInlineRecord(e.key, e.value)) {
+									stopped = true
+									return false
+								}
+								wi++
+							}
+						} else {
+							for wi < wLen {
+								e := wEntries[wi]
+								if !iter(cowRawInlineRecord(e.key, e.value)) {
+									stopped = true
+									return false
+								}
+								wi++
+							}
+						}
+					} else if hasStop {
+						for wi < wLen {
+							e := wEntries[wi]
+							if e.key >= stopBound {
+								break
+							}
+							if !iter(e.value.record(e.key)) {
+								stopped = true
+								return false
+							}
+							wi++
+						}
+					} else {
+						for wi < wLen {
+							e := wEntries[wi]
+							if !iter(e.value.record(e.key)) {
+								stopped = true
+								return false
+							}
+							wi++
+						}
+					}
+					bulkIdx[winner] = wi
+					replayBulkWinner(winner)
+					continue
+				}
+			}
+
+			// Slow path: resolve boundary/tie across winner, L1, L0, and limit
+			// using ascending precedence bulk < L1 < L0.
 			var bestKey string
 			var bestVal cowValue
 			bestRaw := false
 			found := false
-			var bulkStepMask uint32
-			useL1, useL0 := false, false
-
-			// Ascending precedence: bulk.runs[0..numRuns-1] -> L1 -> L0.
-			for m := bulkValidMask; m != 0; {
-				r := bits.TrailingZeros32(m)
-				m &^= uint32(1) << uint(r)
-				e := bulk.runs[r].entries[bulkIdx[r]]
-				if !found || e.key < bestKey {
-					bestKey, bestVal, bestRaw, found = e.key, e.value, bulk.runs[r].rawInline, true
-					bulkStepMask = uint32(1) << uint(r)
-				} else if e.key == bestKey {
-					bestVal, bestRaw = e.value, bulk.runs[r].rawInline
-					bulkStepMask |= uint32(1) << uint(r)
-				}
+			useBulk, useL1, useL0 := false, false, false
+			if winner >= 0 {
+				e := bulk.runs[winner].entries[bulkIdx[winner]]
+				bestKey, bestVal, bestRaw, found = e.key, e.value, bulk.runs[winner].rawInline, true
+				useBulk = true
 			}
 			if l1Valid {
 				e1 := l1.chunks[ci].entries[ei]
 				if !found || e1.key < bestKey {
 					bestKey, bestVal, bestRaw, found = e1.key, e1.value, false, true
-					bulkStepMask = 0
+					useBulk = false
 					useL1 = true
 				} else if e1.key == bestKey {
 					bestVal, bestRaw = e1.value, false
@@ -1250,7 +1435,7 @@ func cowDeltaScanMergedWithBulk(
 				e0 := l0[di]
 				if !found || e0.key < bestKey {
 					bestKey, bestVal, bestRaw, found = e0.key, e0.value, false, true
-					bulkStepMask = 0
+					useBulk = false
 					useL1 = false
 					useL0 = true
 				} else if e0.key == bestKey {
@@ -1278,13 +1463,10 @@ func cowDeltaScanMergedWithBulk(
 			if useL1 {
 				ci, ei, l1Valid = l1.nextPos(ci, ei)
 			}
-			for m := bulkStepMask; m != 0; {
-				r := bits.TrailingZeros32(m)
-				bit := uint32(1) << uint(r)
-				m &^= bit
-				bulkIdx[r]++
-				if bulkIdx[r] >= len(bulk.runs[r].entries) {
-					bulkValidMask &^= bit
+			if useBulk {
+				for winner >= 0 && bulkCurKey[winner] == bestKey {
+					bulkIdx[winner]++
+					replayBulkWinner(winner)
 				}
 			}
 			if hasLimit && bestKey == limit {
