@@ -501,15 +501,17 @@ type fixedWALSizePlan struct {
 // rotation should switch to an append-only stream segment instead of
 // zero-filling a multi-MiB fixed container.
 //
-// Point/OLTP durable writes (< fixedWALBulkStreamMinIncoming) stay on fixed
-// containers so they keep fdatasync without ext4 i_size/journal metadata
-// overhead. Bulk workloads (large frames >= fixedWALBulkStreamMinIncoming)
-// switch to append-only stream segments on pressure/logical rotation to
-// eliminate multi-MiB zero-fill write amplification and ahead_wait stalls.
-// Forced/checkpoint rotations (and logical rotations for small frames) return
-// to a fresh 4 MiB fixed container.
-func fixedWALBulkStreamSuccessor(current *fixedWAL, reason fixedWALRotationReason, incoming int64) bool {
-	if reason == fixedWALForcedRotation {
+// Durable writes (relaxed == false) stay on pre-initialized fixed containers
+// (grown asynchronously via fixed_wal_ahead) so every group-commit fdatasync
+// remains data-only without ext4 i_size/jbd2 metadata journal commits or
+// cross-subsystem metadata contention. Relaxed bulk workloads (relaxed == true
+// and large frames >= fixedWALBulkStreamMinIncoming), which write large
+// uncompressed WAL volume without per-batch fdatasync, switch to append-only
+// stream segments on pressure/logical rotation to eliminate multi-MiB
+// zero-fill write amplification. Forced/checkpoint rotations (and logical
+// rotations for small frames) return to a fresh 4 MiB fixed container.
+func fixedWALBulkStreamSuccessor(current *fixedWAL, reason fixedWALRotationReason, incoming int64, relaxed bool) bool {
+	if !relaxed || reason == fixedWALForcedRotation {
 		return false
 	}
 	effectiveIncoming := incoming
@@ -522,7 +524,7 @@ func fixedWALBulkStreamSuccessor(current *fixedWAL, reason fixedWALRotationReaso
 // The plan lives only during existing exclusive writer ownership. It is a
 // physical reserve decision, never a logical frontier or durability receipt.
 func (w *Writer) fixedSuccessorSizePlan() (fixedWALSizePlan, error) {
-	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(w.fixed, w.fixedRotationReason, w.fixedIncomingBytes) {
+	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(w.fixed, w.fixedRotationReason, w.fixedIncomingBytes, w.fixedRelaxedRotation) {
 		return fixedWALSizePlan{incoming: w.fixedIncomingBytes, bulkStream: true}, nil
 	}
 	return fixedSuccessorSizePlan(w.fixed, w.fixedBudget, w.fixedRotationReason, w.fixedIncomingBytes)

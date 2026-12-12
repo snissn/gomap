@@ -206,6 +206,7 @@ type Writer struct {
 	fixedBudget            int64
 	fixedIncomingBytes     int64
 	fixedRotationReason    fixedWALRotationReason
+	fixedRelaxedRotation   bool
 	productionMediumPolicy bool
 	preferExt4Stream       bool
 	containerSelection     walContainerSelection

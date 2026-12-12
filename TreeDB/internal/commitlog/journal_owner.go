@@ -729,15 +729,20 @@ func (j *CommandJournal) maybeRotateForFrameLockedObservedWithNamespaceDebt(fram
 	}
 	// Both successor routes must initialize the chosen empty file for this
 	// atomic frame before installing it or issuing namespace/resource tokens.
-	previousIncoming, previousReason := j.writer.fixedIncomingBytes, j.writer.fixedRotationReason
+	previousIncoming, previousReason, previousRelaxed := j.writer.fixedIncomingBytes, j.writer.fixedRotationReason, j.writer.fixedRelaxedRotation
 	j.writer.fixedIncomingBytes = total
 	j.writer.fixedRotationReason = fixedWALLogicalRotation
+	j.writer.fixedRelaxedRotation = relaxed
 	if returnToFixed {
 		j.writer.fixedRotationReason = fixedWALForcedRotation
 	} else if !physicalFits {
 		j.writer.fixedRotationReason = fixedWALPressureRotation
 	}
-	defer func() { j.writer.fixedIncomingBytes = previousIncoming; j.writer.fixedRotationReason = previousReason }()
+	defer func() {
+		j.writer.fixedIncomingBytes = previousIncoming
+		j.writer.fixedRotationReason = previousReason
+		j.writer.fixedRelaxedRotation = previousRelaxed
+	}()
 	if j.captureStableResources {
 		rotation, err := j.rotateActiveSegmentWithStableResourcesLocked(syncCurrent, deferNamespace, observe)
 		if err != nil {
@@ -1946,11 +1951,16 @@ func (j *CommandJournal) appendCommandWithFlush(
 		}
 	}
 	relaxed := v2 && probe.DurabilityClass == CommandDurabilityRelaxed
+	// Group-commit durable participants carry CommandDurabilityRelaxed on the
+	// wire until the group leader syncs, but set opts.DeferFixedFlush=true.
+	// Keep them on pre-initialized fixed containers (rotationRelaxed=false) so
+	// every group-commit fdatasync stays data-only without ext4 jbd2 commits.
+	rotationRelaxed := relaxed && !opts.DeferFixedFlush
 	deferSharedRelaxed := j.sharedOwner && j.captureStableResources && j.onDeferredSharedRotation != nil && relaxed && !flushSync && !observe && (j.canDeferSharedRotation == nil || j.canDeferSharedRotation())
 	syncRotation := (v2 && probe.DurabilityClass == CommandDurabilityDurable) || (j.sharedOwner && !deferSharedRelaxed)
 	deferRotationNamespace := (!j.sharedOwner || deferSharedRelaxed) && v2 && (probe.DurabilityClass == CommandDurabilityRelaxed || (opts.DeferRotationNamespace && !observe))
 	previousSegment := j.segmentSeq
-	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, relaxed, observe); err != nil {
+	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, rotationRelaxed, observe); err != nil {
 		return 0, false, err
 	}
 	if j.segmentSeq != previousSegment {
@@ -2012,8 +2022,8 @@ func (j *CommandJournal) appendCommandWithFlush(
 	if j.segmentSeq != previousSegment && len(j.pendingStableRotations) == 0 &&
 		j.writer.fixed != nil && j.writer.fixed.capacity >= fixedWALDefaultCapacity {
 		total := int64(segmentHeaderSize) + int64(size)
-		if total >= 256<<10 && (j.segmentTargetBytes <= 0 || j.writer.ActiveBytes()+total < j.segmentTargetBytes) {
-			if err := j.maybeStartFixedWALAheadLocked(total, relaxed); err != nil {
+		if total >= fixedWALBulkStreamMinIncoming && (j.segmentTargetBytes <= 0 || j.writer.ActiveBytes()+total < j.segmentTargetBytes) {
+			if err := j.maybeStartFixedWALAheadLocked(total, rotationRelaxed); err != nil {
 				return lsn, false, j.writer.poisonCommandBuffer(err)
 			}
 		}

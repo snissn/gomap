@@ -248,7 +248,7 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 		return nil
 	}
 	current := w.fixed
-	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(current, fixedWALPressureRotation, incoming) {
+	if w.productionMediumPolicy && !w.preferExt4Stream && fixedWALBulkStreamSuccessor(current, fixedWALPressureRotation, incoming, relaxed) {
 		return nil
 	}
 	occupiedPhysical := current.physical
@@ -263,9 +263,19 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 			occupiedPhysical = current.capacity
 		}
 	}
+	durableBulk := !relaxed && w.productionMediumPolicy && (incoming >= fixedWALBulkStreamMinIncoming || current.maxIncoming >= fixedWALBulkStreamMinIncoming)
 	threshold := fixedWALAheadOccupancyThreshold(current.capacity)
 	if relaxed {
 		threshold = fixedWALAheadRelaxedOccupancyThreshold(current.capacity)
+	} else if durableBulk {
+		if current.capacity <= fixedWALDefaultCapacity {
+			// On the initial 4 MiB fixed container, a single durable bulk
+			// group-commit wave can consume >50% of capacity; start the async
+			// successor immediately so it finishes off-hot-path before rotation.
+			threshold = 0
+		} else {
+			threshold = fixedWALAheadRelaxedOccupancyThreshold(current.capacity)
+		}
 	}
 	halfReached := occupiedPhysical-fixedWALHeaderSize >= threshold
 	nextFrameOverflows := false

@@ -13,36 +13,54 @@ func TestFixedWALBulkStreamPolicy(t *testing.T) {
 	bulkCur := &fixedWAL{capacity: fixedWALDefaultCapacity, maxIncoming: fixedWALBulkStreamMinIncoming}
 
 	// Forced/checkpoint rotations always return to a fixed container.
-	for _, cur := range []*fixedWAL{nil, smallCur, bulkCur} {
-		for _, incoming := range []int64{0, 4 << 10, fixedWALBulkStreamMinIncoming, 1 << 20} {
-			if fixedWALBulkStreamSuccessor(cur, fixedWALForcedRotation, incoming) {
-				t.Fatalf("forced rotation selected bulk stream (cur=%+v incoming=%d)", cur, incoming)
+	for _, relaxed := range []bool{false, true} {
+		for _, cur := range []*fixedWAL{nil, smallCur, bulkCur} {
+			for _, incoming := range []int64{0, 4 << 10, fixedWALBulkStreamMinIncoming, 1 << 20} {
+				if fixedWALBulkStreamSuccessor(cur, fixedWALForcedRotation, incoming, relaxed) {
+					t.Fatalf("forced rotation selected bulk stream (relaxed=%v cur=%+v incoming=%d)", relaxed, cur, incoming)
+				}
 			}
 		}
 	}
 
 	// Small frames on pressure/logical rotations stay on fixed containers.
-	for _, reason := range []fixedWALRotationReason{fixedWALPressureRotation, fixedWALLogicalRotation} {
-		if fixedWALBulkStreamSuccessor(smallCur, reason, 4<<10) {
-			t.Fatalf("small frame reason=%d selected bulk stream", reason)
-		}
-		if fixedWALBulkStreamSuccessor(nil, reason, 4<<10) {
-			t.Fatalf("small frame from stream reason=%d selected bulk stream", reason)
+	for _, relaxed := range []bool{false, true} {
+		for _, reason := range []fixedWALRotationReason{fixedWALPressureRotation, fixedWALLogicalRotation} {
+			if fixedWALBulkStreamSuccessor(smallCur, reason, 4<<10, relaxed) {
+				t.Fatalf("small frame relaxed=%v reason=%d selected bulk stream", relaxed, reason)
+			}
+			if fixedWALBulkStreamSuccessor(nil, reason, 4<<10, relaxed) {
+				t.Fatalf("small frame from stream relaxed=%v reason=%d selected bulk stream", relaxed, reason)
+			}
 		}
 	}
 
-	// Bulk frames (>= fixedWALBulkStreamMinIncoming), or tiny barrier frames
-	// following bulk frames in the same container, select stream on pressure
-	// and logical rotations.
+	// Durable bulk frames (relaxed == false) stay on pre-initialized fixed
+	// containers to preserve data-only fdatasync without ext4 jbd2 overhead.
 	for _, reason := range []fixedWALRotationReason{fixedWALPressureRotation, fixedWALLogicalRotation} {
-		if !fixedWALBulkStreamSuccessor(smallCur, reason, fixedWALBulkStreamMinIncoming) {
-			t.Fatalf("bulk incoming reason=%d did not select bulk stream", reason)
+		if fixedWALBulkStreamSuccessor(smallCur, reason, fixedWALBulkStreamMinIncoming, false) {
+			t.Fatalf("durable bulk incoming reason=%d unexpectedly selected bulk stream", reason)
 		}
-		if !fixedWALBulkStreamSuccessor(bulkCur, reason, 128) {
-			t.Fatalf("interleaved barrier after bulk reason=%d did not select bulk stream", reason)
+		if fixedWALBulkStreamSuccessor(bulkCur, reason, 128, false) {
+			t.Fatalf("durable interleaved barrier after bulk reason=%d unexpectedly selected bulk stream", reason)
 		}
-		if !fixedWALBulkStreamSuccessor(nil, reason, fixedWALBulkStreamMinIncoming) {
-			t.Fatalf("bulk logical rotation from stream reason=%d did not stay stream", reason)
+		if fixedWALBulkStreamSuccessor(nil, reason, fixedWALBulkStreamMinIncoming, false) {
+			t.Fatalf("durable bulk logical rotation from stream reason=%d unexpectedly selected bulk stream", reason)
+		}
+	}
+
+	// Relaxed bulk frames (relaxed == true, >= fixedWALBulkStreamMinIncoming),
+	// or tiny barrier frames following bulk frames in the same container, select
+	// stream on pressure and logical rotations.
+	for _, reason := range []fixedWALRotationReason{fixedWALPressureRotation, fixedWALLogicalRotation} {
+		if !fixedWALBulkStreamSuccessor(smallCur, reason, fixedWALBulkStreamMinIncoming, true) {
+			t.Fatalf("relaxed bulk incoming reason=%d did not select bulk stream", reason)
+		}
+		if !fixedWALBulkStreamSuccessor(bulkCur, reason, 128, true) {
+			t.Fatalf("relaxed interleaved barrier after bulk reason=%d did not select bulk stream", reason)
+		}
+		if !fixedWALBulkStreamSuccessor(nil, reason, fixedWALBulkStreamMinIncoming, true) {
+			t.Fatalf("relaxed bulk logical rotation from stream reason=%d did not stay stream", reason)
 		}
 	}
 }
@@ -77,6 +95,8 @@ func TestProductionHybridFixedToStreamRotationAndReopen(t *testing.T) {
 			}
 
 			bulkFrame := fixedWALLifecycleFrame(t, 1<<20)
+			bulkFrame.Version = CommandFrameVersionV2
+			bulkFrame.DurabilityClass = CommandDurabilityRelaxed
 			var accepted uint64
 			appendAndSync := func(frame CommandEnvelope) {
 				t.Helper()
@@ -217,12 +237,12 @@ func TestProductionHybridFixedToStreamRotationAndReopen(t *testing.T) {
 					t.Fatalf("NewReader(%s): %v", seg.path, err)
 				}
 				for {
-					env, err := r.ReadCommandFrame()
+					env, err := r.ReadCommandFrameV2()
 					if err != nil {
 						if errors.Is(err, io.EOF) {
 							break
 						}
-						t.Fatalf("ReadCommandFrame(%s): %v", seg.path, err)
+						t.Fatalf("ReadCommandFrameV2(%s): %v", seg.path, err)
 					}
 					gotLSNs = append(gotLSNs, env.LSN)
 				}
@@ -331,8 +351,10 @@ func TestProductionHybridCancelsStaleAheadOnBulkFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Now append a bulk frame large enough to force pressure rotation.
+	// Now append a relaxed bulk frame large enough to force pressure rotation to stream.
 	bulkFrame := fixedWALLifecycleFrame(t, 2<<20)
+	bulkFrame.Version = CommandFrameVersionV2
+	bulkFrame.DurabilityClass = CommandDurabilityRelaxed
 	if _, err := j.AppendCommand(bulkFrame); err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +365,7 @@ func TestProductionHybridCancelsStaleAheadOnBulkFrame(t *testing.T) {
 	fixedWALDrainRotations(t, j)
 
 	if j.writer.fixed != nil || j.writer.containerSelection.reason != "bulk_pressure_stream" {
-		t.Fatalf("expected bulk_pressure_stream after bulk frame, got selection=%+v fixed=%v", j.writer.containerSelection, j.writer.fixed != nil)
+		t.Fatalf("expected bulk_pressure_stream after relaxed bulk frame, got selection=%+v fixed=%v", j.writer.containerSelection, j.writer.fixed != nil)
 	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
@@ -367,5 +389,97 @@ func TestProductionHybridCancelsStaleAheadOnBulkFrame(t *testing.T) {
 	defer reopened.Close()
 	if reopened.NextLSN() != accepted+1 {
 		t.Fatalf("reopened NextLSN=%d want %d", reopened.NextLSN(), accepted+1)
+	}
+}
+
+func TestProductionDurableBulkStaysFixedWithAheadAdoption(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed creation unsupported")
+	}
+	dir := t.TempDir()
+	opts := CommandJournalOptions{
+		SegmentTargetBytes:     64 << 20,
+		CaptureStableResources: true,
+	}
+	j, err := OpenCommandJournal(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	probe, probeErr := walFilesystemType(j.writer.f)
+	if probeErr == nil && walMemoryFilesystem(probe) {
+		t.Skip("TempDir is on a memory filesystem")
+	}
+	if j.writer.fixed == nil || j.writer.fixed.capacity != fixedWALDefaultCapacity {
+		t.Fatalf("initial container=%+v fixed=%+v; want 4 MiB fixed", j.writer.containerSelection, j.writer.fixed)
+	}
+
+	bulkFrame := fixedWALLifecycleFrame(t, 512<<10)
+	bulkFrame.Version = CommandFrameVersionV2
+	bulkFrame.DurabilityClass = CommandDurabilityDurable
+	var accepted uint64
+	appendDurable := func() {
+		t.Helper()
+		lsn, err := j.AppendCommand(bulkFrame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted++
+		if lsn != accepted {
+			t.Fatalf("LSN=%d want %d", lsn, accepted)
+		}
+		if err := j.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		fixedWALDrainRotations(t, j)
+	}
+
+	// First durable bulk append on the initial 4 MiB fixed container should
+	// immediately kick off an async ahead reserve for the stepped successor.
+	appendDurable()
+	aheadWait(t, j, func(s *fixedWALAheadSlot) bool { return s != nil && s.ready })
+
+	firstPath := j.Path()
+	for i := 0; j.Path() == firstPath && i < 12; i++ {
+		appendDurable()
+	}
+	if j.Path() == firstPath {
+		t.Fatalf("durable bulk appends did not rotate past initial 4 MiB fixed container")
+	}
+	if j.writer.fixed == nil || j.writer.fixed.capacity <= fixedWALDefaultCapacity {
+		t.Fatalf("expected stepped fixed container after durable bulk pressure rotation, got fixed=%+v selection=%+v", j.writer.fixed, j.writer.containerSelection)
+	}
+	held, err := j.CaptureSync(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	if !held.active.dataOnlySync {
+		t.Fatalf("durable bulk stepped fixed container lost dataOnlySync")
+	}
+	if err := held.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	held.Release()
+
+	stats := j.WriterDurabilityStats().FixedRotation
+	if stats.AheadStarted == 0 || stats.AheadClaims == 0 {
+		t.Fatalf("expected durable bulk rotation to start and adopt ahead reserve, got %+v", stats)
+	}
+
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenCommandJournal(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if reopened.NextLSN() != accepted+1 {
+		t.Fatalf("reopened NextLSN=%d want %d", reopened.NextLSN(), accepted+1)
+	}
+	if reopened.writer.fixed == nil {
+		t.Fatalf("reopened active segment lost fixed container")
 	}
 }
