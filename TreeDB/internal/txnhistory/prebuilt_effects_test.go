@@ -109,3 +109,60 @@ func TestPreparePrebuiltEffectsParityAndRetryReuse(t *testing.T) {
 		t.Fatalf("collapsed barrier parity mismatch")
 	}
 }
+
+func TestBuildPrebuiltEffectsMultiNamespaceAndOrder(t *testing.T) {
+	// Exercise >8 namespaces (spilling past uniqueNS[8]), run-length namespace
+	// caching, strictly-sorted all-point fast path, and out-of-order namespace
+	// fallback.
+	const nsCount = 19
+	const perNS = 32
+	sorted := make([]Effect, 0, nsCount*perNS)
+	for nsIdx := 0; nsIdx < nsCount; nsIdx++ {
+		ns := Namespace{Kind: CollectionNamespace, Collection: 7, Domain: uint64(nsIdx + 1), Interpretation: 1}
+		for i := 0; i < perNS; i++ {
+			sorted = append(sorted, Effect{
+				Namespace: ns,
+				Kind:      PointEffect,
+				Key:       []byte(fmt.Sprintf("k%02d-%04d", nsIdx, i)),
+			})
+		}
+	}
+	sizes, ok := MeasurePrebuiltEffects(sorted)
+	if !ok {
+		t.Fatalf("MeasurePrebuiltEffects failed")
+	}
+	pb, err := BuildPrebuiltEffects(sorted)
+	if err != nil || pb == nil {
+		t.Fatalf("BuildPrebuiltEffects: %v", err)
+	}
+	defer pb.Release()
+	if len(pb.namespaces) != nsCount {
+		t.Fatalf("namespaces=%d want %d", len(pb.namespaces), nsCount)
+	}
+	if len(pb.effects) != len(sorted) {
+		t.Fatalf("effects=%d want %d", len(pb.effects), len(sorted))
+	}
+	if pb.keyBytes != sizes[0] {
+		t.Fatalf("keyBytes=%d want measured %d", pb.keyBytes, sizes[0])
+	}
+
+	// Reverse namespace order + duplicate key to verify unsorted fallback matches.
+	unsorted := make([]Effect, len(sorted)+1)
+	for i := range sorted {
+		unsorted[i] = sorted[len(sorted)-1-i]
+	}
+	unsorted[len(sorted)] = sorted[0]
+	pb2, err := BuildPrebuiltEffects(unsorted)
+	if err != nil || pb2 == nil {
+		t.Fatalf("BuildPrebuiltEffects unsorted: %v", err)
+	}
+	defer pb2.Release()
+	if len(pb2.namespaces) != nsCount || len(pb2.effects) != len(sorted) {
+		t.Fatalf("unsorted namespaces=%d effects=%d want %d/%d", len(pb2.namespaces), len(pb2.effects), nsCount, len(sorted))
+	}
+	for i := range pb.effects {
+		if pb.effects[i].namespace != pb2.effects[i].namespace || pb.effects[i].key != pb2.effects[i].key {
+			t.Fatalf("sorted vs unsorted mismatch at %d: %+v vs %+v", i, pb.effects[i], pb2.effects[i])
+		}
+	}
+}

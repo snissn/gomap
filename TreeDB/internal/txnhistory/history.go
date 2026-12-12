@@ -171,48 +171,59 @@ func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
 	}
 	var keyBytes uint64
 	var uniqueNS [8]Namespace
+	var lastNS Namespace
 	nsCount := 0
 	var extraNS []Namespace
-	for _, e := range native {
-		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
+	for i := range native {
+		e := &native[i]
+		kind := e.Kind
+		if kind < PointEffect || kind > CapacityBarrierEffect {
 			return [5]uint64{}, false
 		}
-		seen := false
-		for i := 0; i < nsCount && i < len(uniqueNS); i++ {
-			if uniqueNS[i] == e.Namespace {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			for _, ns := range extraNS {
-				if ns == e.Namespace {
+		ns := e.Namespace
+		if nsCount == 0 || ns != lastNS {
+			lastNS = ns
+			seen := false
+			for j := 0; j < nsCount && j < len(uniqueNS); j++ {
+				if uniqueNS[j] == ns {
 					seen = true
 					break
 				}
 			}
-		}
-		if !seen {
-			if nsCount < len(uniqueNS) {
-				uniqueNS[nsCount] = e.Namespace
-			} else {
-				extraNS = append(extraNS, e.Namespace)
+			if !seen {
+				for _, existing := range extraNS {
+					if existing == ns {
+						seen = true
+						break
+					}
+				}
 			}
-			nsCount++
+			if !seen {
+				if nsCount < len(uniqueNS) {
+					uniqueNS[nsCount] = ns
+				} else {
+					extraNS = append(extraNS, ns)
+				}
+				nsCount++
+			}
 		}
-		if e.Kind != BarrierEffect && e.Kind != CapacityBarrierEffect {
+		if kind == PointEffect {
 			kl := uint64(len(e.Key))
 			if kl > ^uint64(0)-keyBytes {
 				return [5]uint64{}, false
 			}
 			keyBytes += kl
-			if e.Kind == RangeEffect {
-				el := uint64(len(e.End))
-				if el > ^uint64(0)-keyBytes {
-					return [5]uint64{}, false
-				}
-				keyBytes += el
+		} else if kind == RangeEffect {
+			kl := uint64(len(e.Key))
+			if kl > ^uint64(0)-keyBytes {
+				return [5]uint64{}, false
 			}
+			keyBytes += kl
+			el := uint64(len(e.End))
+			if el > ^uint64(0)-keyBytes {
+				return [5]uint64{}, false
+			}
+			keyBytes += el
 		}
 	}
 	_, allocCap, usePool := prebuiltEffectsPoolBucket(len(native))
@@ -244,38 +255,57 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	// Collect unique namespaces into a stack scratch first, then copy once to an
 	// exact-capacity slice matching MeasurePrebuiltEffects's nsBytes charge.
 	var uniqueNS [8]Namespace
+	var lastNS Namespace
 	nsCount := 0
 	var extraNS []Namespace
-	addNS := func(ns Namespace) {
-		for i := 0; i < nsCount && i < len(uniqueNS); i++ {
-			if uniqueNS[i] == ns {
-				return
-			}
-		}
-		for _, existing := range extraNS {
-			if existing == ns {
-				return
-			}
-		}
-		if nsCount < len(uniqueNS) {
-			uniqueNS[nsCount] = ns
-		} else {
-			extraNS = append(extraNS, ns)
-		}
-		nsCount++
-	}
-	for _, e := range native {
-		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
+	allPoints := true
+	for i := range native {
+		e := &native[i]
+		kind := e.Kind
+		if kind < PointEffect || kind > CapacityBarrierEffect {
 			return nil, ErrInvalidEffect
 		}
-		addNS(e.Namespace)
-		if e.Kind != BarrierEffect && e.Kind != CapacityBarrierEffect {
+		ns := e.Namespace
+		if nsCount == 0 || ns != lastNS {
+			lastNS = ns
+			seen := false
+			for j := 0; j < nsCount && j < len(uniqueNS); j++ {
+				if uniqueNS[j] == ns {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				for _, existing := range extraNS {
+					if existing == ns {
+						seen = true
+						break
+					}
+				}
+			}
+			if !seen {
+				if nsCount < len(uniqueNS) {
+					uniqueNS[nsCount] = ns
+				} else {
+					extraNS = append(extraNS, ns)
+				}
+				nsCount++
+			}
+		}
+		if kind == PointEffect {
 			kl := uint64(len(e.Key))
 			if kl > ^uint64(0)-keyBytes {
 				return nil, ErrEffectCapacity
 			}
 			keyBytes += kl
-			if e.Kind == RangeEffect {
+		} else {
+			allPoints = false
+			if kind == RangeEffect {
+				kl := uint64(len(e.Key))
+				if kl > ^uint64(0)-keyBytes {
+					return nil, ErrEffectCapacity
+				}
+				keyBytes += kl
 				el := uint64(len(e.End))
 				if el > ^uint64(0)-keyBytes {
 					return nil, ErrEffectCapacity
@@ -333,32 +363,53 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	} else {
 		effects = make([]effect, 0, rawCount)
 	}
-	for _, e := range native {
-		switch e.Kind {
-		case PointEffect:
-			effects = append(effects, effect{namespace: e.Namespace, key: own(e.Key)})
-		case RangeEffect:
-			if !batch.IsDeleteRangeNoop(e.Key, e.End) {
-				effects = append(effects, effect{namespace: e.Namespace, key: own(e.Key), end: own(e.End), rangeEffect: true, endBounded: e.End != nil})
+	strictSortedPoints := allPoints
+	if allPoints {
+		// Pooled and fresh []effect slices are zeroed, so point effects only
+		// need namespace and key populated; fuse strict sortedness check in
+		// the same pass with a register-resident prevNS shortcut.
+		effects = effects[:rawCount]
+		var prevNS Namespace
+		var prevKey string
+		for i := range native {
+			e := &native[i]
+			ns := e.Namespace
+			var kStr string
+			if kl := len(e.Key); kl != 0 {
+				part := arena[off : off+kl]
+				copy(part, e.Key)
+				off += kl
+				kStr = unsafe.String(unsafe.SliceData(part), kl)
 			}
-		case BarrierEffect:
-			effects = append(effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierLogicalReplacement})
-		case CapacityBarrierEffect:
-			effects = append(effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierEffectCapacity})
+			ef := &effects[i]
+			ef.namespace = ns
+			ef.key = kStr
+			if strictSortedPoints && i > 0 {
+				if prevNS == ns {
+					if prevKey >= kStr {
+						strictSortedPoints = false
+					}
+				} else if compareNamespace(prevNS, ns) > 0 {
+					strictSortedPoints = false
+				}
+			}
+			prevNS = ns
+			prevKey = kStr
 		}
-	}
-	strictSortedPoints := true
-	for i, e := range effects {
-		if e.rangeEffect || e.barrier {
-			strictSortedPoints = false
-			break
-		}
-		if i > 0 {
-			prev := effects[i-1]
-			c := compareNamespace(prev.namespace, e.namespace)
-			if c > 0 || (c == 0 && prev.key >= e.key) {
-				strictSortedPoints = false
-				break
+	} else {
+		for i := range native {
+			e := &native[i]
+			switch e.Kind {
+			case PointEffect:
+				effects = append(effects, effect{namespace: e.Namespace, key: own(e.Key)})
+			case RangeEffect:
+				if !batch.IsDeleteRangeNoop(e.Key, e.End) {
+					effects = append(effects, effect{namespace: e.Namespace, key: own(e.Key), end: own(e.End), rangeEffect: true, endBounded: e.End != nil})
+				}
+			case BarrierEffect:
+				effects = append(effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierLogicalReplacement})
+			case CapacityBarrierEffect:
+				effects = append(effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierEffectCapacity})
 			}
 		}
 	}
