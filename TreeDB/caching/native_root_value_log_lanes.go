@@ -18,6 +18,8 @@ func nativeRootValueLogAppendWidth(physicalCores, gomaxprocs int) int {
 		parallelism = runtime.GOMAXPROCS(0)
 	}
 	switch {
+	case parallelism >= 16:
+		return 16
 	case parallelism >= 8:
 		return 8
 	case parallelism >= 4:
