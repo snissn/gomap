@@ -49,7 +49,21 @@ func normalizeDictCodec(codec BlockCodec) BlockCodec {
 	return BlockCodecNone
 }
 
-var blockZstdEncoderPool sync.Pool
+const blockZstdSmallMaxBytes = 64 << 10
+
+var (
+	blockZstdEncoderPool      sync.Pool
+	blockZstdSmallEncoderPool sync.Pool
+)
+
+func newBlockZstdEncoder(window int) (*zstd.Encoder, error) {
+	return zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithWindowSize(window),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithEncoderCRC(false),
+	)
+}
 
 func getBlockZstdEncoder() (*zstd.Encoder, error) {
 	if v := blockZstdEncoderPool.Get(); v != nil {
@@ -57,12 +71,7 @@ func getBlockZstdEncoder() (*zstd.Encoder, error) {
 			return enc, nil
 		}
 	}
-	return zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithWindowSize(1<<20),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithEncoderCRC(false),
-	)
+	return newBlockZstdEncoder(1 << 20)
 }
 
 func putBlockZstdEncoder(enc *zstd.Encoder) {
@@ -72,12 +81,43 @@ func putBlockZstdEncoder(enc *zstd.Encoder) {
 	blockZstdEncoderPool.Put(enc)
 }
 
+func getBlockZstdSmallEncoder() (*zstd.Encoder, error) {
+	if v := blockZstdSmallEncoderPool.Get(); v != nil {
+		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
+			return enc, nil
+		}
+	}
+	return newBlockZstdEncoder(blockZstdSmallMaxBytes)
+}
+
+func putBlockZstdSmallEncoder(enc *zstd.Encoder) {
+	if enc == nil {
+		return
+	}
+	blockZstdSmallEncoderPool.Put(enc)
+}
+
 // blockCodecScratch holds per-writer/preparer codec state. It is intentionally
 // caller-owned and not safe for concurrent use.
 type blockCodecScratch struct {
 	lz4Compressor *lz4.Compressor
+	zstdSmallEnc  *zstd.Encoder
 	splitScratch  []byte
 	planeScratch  []byte
+}
+
+func (s *blockCodecScratch) zstdSmall() (*zstd.Encoder, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if s.zstdSmallEnc == nil {
+		enc, err := newBlockZstdEncoder(blockZstdSmallMaxBytes)
+		if err != nil {
+			return nil, err
+		}
+		s.zstdSmallEnc = enc
+	}
+	return s.zstdSmallEnc, nil
 }
 
 func (s *blockCodecScratch) lz4() *lz4.Compressor {
@@ -137,6 +177,21 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 		}
 		return dst[:n], nil
 	case BlockCodecZSTD:
+		if len(raw) <= blockZstdSmallMaxBytes {
+			if scratch != nil {
+				enc, err := scratch.zstdSmall()
+				if err != nil {
+					return nil, err
+				}
+				return enc.EncodeAll(raw, dst[:0]), nil
+			}
+			enc, err := getBlockZstdSmallEncoder()
+			if err != nil {
+				return nil, err
+			}
+			defer putBlockZstdSmallEncoder(enc)
+			return enc.EncodeAll(raw, dst[:0]), nil
+		}
 		enc, err := getBlockZstdEncoder()
 		if err != nil {
 			return nil, err

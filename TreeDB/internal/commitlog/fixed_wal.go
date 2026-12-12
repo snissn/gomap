@@ -29,7 +29,7 @@ const (
 	fixedWALDefaultCapacity         = 4_199_424
 	fixedWALDefaultPhysicalBudget   = 64 << 20
 	fixedWALBulkStreamMinIncoming   = 32 << 10
-	fixedWALBulkSteppingMinIncoming = 128 << 10
+	fixedWALBulkSteppingMinIncoming = 72 << 10
 	fixedWALBulkSteppingFastMin     = 512 << 10
 	fixedWALBulkSteppingMinFrames   = 8
 	fixedWALReadBufferSize          = 64 << 10

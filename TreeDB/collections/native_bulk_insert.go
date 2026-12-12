@@ -626,14 +626,17 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	}()
 
 	var (
-		direct        *directBufferedInsertPlan
-		primary       []memtable.COWMutation
-		additional    []nativeJSONDomainChange
-		effects       []txnhistory.Effect
-		dependencies  []txnhistory.Dependency
-		uniqueChecks  []nativeBulkUniqueCheck
-		primaryPolicy backenddb.OrderedRootStoragePolicy
-		changed       []preparedBatchUpdate
+		direct               *directBufferedInsertPlan
+		primary              []memtable.COWMutation
+		asyncPrimaryDone     chan struct{}
+		asyncPrebuiltPrimary *memtable.COWPrebuiltBulk
+		asyncPrimaryJoined   bool
+		additional           []nativeJSONDomainChange
+		effects              []txnhistory.Effect
+		dependencies         []txnhistory.Dependency
+		uniqueChecks         []nativeBulkUniqueCheck
+		primaryPolicy        backenddb.OrderedRootStoragePolicy
+		changed              []preparedBatchUpdate
 	)
 	primaryNS := txnhistory.Namespace{
 		Kind:           txnhistory.CollectionNamespace,
@@ -703,15 +706,49 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		primaryPolicy = planner.options.dataStoragePolicy
 	} else {
 		changed = make([]preparedBatchUpdate, n)
-		for i := 0; i < n; i++ {
-			origIdx := orderedItemIndex(order, i)
-			item := items[origIdx]
-			changed[i] = preparedBatchUpdate{
-				itemIndex:  i,
-				documentID: item.id,
-				document:   item.document,
+		if !isTemplateV1 && n >= 256 && runtime.GOMAXPROCS(0) > 1 {
+			primary = make([]memtable.COWMutation, n)
+			for i := 0; i < n; i++ {
+				origIdx := orderedItemIndex(order, i)
+				item := items[origIdx]
+				changed[i] = preparedBatchUpdate{
+					itemIndex:  i,
+					documentID: item.id,
+					document:   item.document,
+				}
+				primary[i] = memtable.COWMutation{
+					Key:   item.id,
+					Value: item.document,
+					Flags: node.FlagInline,
+				}
+			}
+			if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
+				extraCharge := payloadCharge + sliceCharge
+				if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
+					asyncPrimaryDone = make(chan struct{})
+					go func(entries []memtable.COWMutation, charge uint64) {
+						defer close(asyncPrimaryDone)
+						asyncPrebuiltPrimary = memtable.BuildCOWPrebuiltBulk(entries, charge)
+					}(primary, payloadCharge)
+				}
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				origIdx := orderedItemIndex(order, i)
+				item := items[origIdx]
+				changed[i] = preparedBatchUpdate{
+					itemIndex:  i,
+					documentID: item.id,
+					document:   item.document,
+				}
 			}
 		}
+		defer func() {
+			if asyncPrimaryDone != nil && !asyncPrimaryJoined {
+				<-asyncPrimaryDone
+				asyncPrimaryJoined = true
+			}
+		}()
 
 		// Extract secondary index states with strict pre-admission and zero per-row
 		// COWBudget.mu churn.
@@ -981,7 +1018,14 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 		}
 
-		primary = make([]memtable.COWMutation, len(direct.primaryEntries))
+		if asyncPrimaryDone != nil {
+			<-asyncPrimaryDone
+			asyncPrimaryJoined = true
+		}
+		if len(primary) != len(direct.primaryEntries) {
+			primary = make([]memtable.COWMutation, len(direct.primaryEntries))
+			asyncPrebuiltPrimary = nil
+		}
 		additional, effects, err = extractNativeInsertEffects(name, incarnation, direct, primary, p.admit, meta)
 		if err != nil {
 			return nil, err
@@ -1232,19 +1276,21 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 
-	var prebuiltPrimary *memtable.COWPrebuiltBulk
-	if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
-		extraCharge := payloadCharge + sliceCharge
-		if extraCharge >= payloadCharge {
-			admitErr := p.admit(extraCharge)
-			if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
-				if err = joinAsyncWAL(); err != nil {
-					return nil, err
+	prebuiltPrimary := asyncPrebuiltPrimary
+	if prebuiltPrimary == nil {
+		if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
+			extraCharge := payloadCharge + sliceCharge
+			if extraCharge >= payloadCharge {
+				admitErr := p.admit(extraCharge)
+				if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
+					if err = joinAsyncWAL(); err != nil {
+						return nil, err
+					}
+					admitErr = p.admit(extraCharge)
 				}
-				admitErr = p.admit(extraCharge)
-			}
-			if admitErr == nil {
-				prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+				if admitErr == nil {
+					prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+				}
 			}
 		}
 	}

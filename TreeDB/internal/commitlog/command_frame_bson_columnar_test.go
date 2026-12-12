@@ -52,42 +52,46 @@ func makeBSONColumnarTestDocs(t *testing.T, n int) []CollectionDocument {
 }
 
 func TestCollectionBatchBSONColumnarV6RoundTripAndExactBytes(t *testing.T) {
-	docs := makeBSONColumnarTestDocs(t, 256)
-	rawV1, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
-	if err != nil {
-		t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
-	}
-	v4 := encodeCollectionInsertBatchZstdTo(nil, rawV1, len(rawV1))
+	for _, count := range []int{256, 600} {
+		t.Run(fmt.Sprintf("n=%d", count), func(t *testing.T) {
+			docs := makeBSONColumnarTestDocs(t, count)
+			rawV1, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
+			if err != nil {
+				t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
+			}
+			v4 := encodeCollectionInsertBatchZstdTo(nil, rawV1, len(rawV1))
 
-	dst := make([]byte, 0, len(rawV1)+64)
-	comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
-	if err != nil {
-		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
-	}
-	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
-		t.Fatalf("payload version=%d want %d (v6 BSON-columnar Zstd)", got, collectionBatchPayloadVersionBSONColumnarZstd)
-	}
-	if len(comp) >= len(v4) {
-		t.Fatalf("expected v6 BSON-columnar (%d B) to be smaller than v4 Zstd (%d B)", len(comp), len(v4))
-	}
+			dst := make([]byte, 0, len(rawV1)+64)
+			comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
+			if err != nil {
+				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+			}
+			if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
+				t.Fatalf("payload version=%d want %d (v6 BSON-columnar Zstd)", got, collectionBatchPayloadVersionBSONColumnarZstd)
+			}
+			if len(comp) >= len(v4) {
+				t.Fatalf("expected v6 BSON-columnar (%d B) to be smaller than v4 Zstd (%d B)", len(comp), len(v4))
+			}
 
-	if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
-		t.Fatalf("validateCollectionInsertBatchByIDPayload(v6): %v", err)
-	}
-	decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
-	if err != nil {
-		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v6): %v", err)
-	}
-	if decoded.Collection != "orders" || len(decoded.Documents) != len(docs) {
-		t.Fatalf("decoded collection=%q len=%d want orders/%d", decoded.Collection, len(decoded.Documents), len(docs))
-	}
-	for i := range docs {
-		if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) {
-			t.Fatalf("doc[%d] ID mismatch: got %q want %q", i, decoded.Documents[i].ID, docs[i].ID)
-		}
-		if !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
-			t.Fatalf("doc[%d] BSON byte mismatch (got len=%d want len=%d)", i, len(decoded.Documents[i].Document), len(docs[i].Document))
-		}
+			if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
+				t.Fatalf("validateCollectionInsertBatchByIDPayload(v6): %v", err)
+			}
+			decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
+			if err != nil {
+				t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v6): %v", err)
+			}
+			if decoded.Collection != "orders" || len(decoded.Documents) != len(docs) {
+				t.Fatalf("decoded collection=%q len=%d want orders/%d", decoded.Collection, len(decoded.Documents), len(docs))
+			}
+			for i := range docs {
+				if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) {
+					t.Fatalf("doc[%d] ID mismatch: got %q want %q", i, decoded.Documents[i].ID, docs[i].ID)
+				}
+				if !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
+					t.Fatalf("doc[%d] BSON byte mismatch (got len=%d want len=%d)", i, len(decoded.Documents[i].Document), len(docs[i].Document))
+				}
+			}
+		})
 	}
 }
 
