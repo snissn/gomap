@@ -22,9 +22,12 @@ import (
 //     L1 flush merge L1 then L0 then entries into the main degree-32 B-tree and
 //     reset both levels to nil so post-batch roots carry zero front-buffer cost.
 const (
-	cowDeltaL0MaxEntries = 16
-	cowDeltaChunkMax     = 32
-	cowDeltaL1MaxEntries = 1024
+	cowDeltaL0MaxEntries        = 16
+	cowDeltaL0BatchMaxEntries   = 64
+	cowDeltaChunkMax            = 32
+	cowDeltaL1MaxEntries        = 1024
+	cowDeltaBatchMaxEntries     = cowBulkMinBatchEntries - 1
+	cowDeltaBatchMinTreeEntries = 256
 )
 
 type cowDeltaEntry struct {
@@ -584,6 +587,465 @@ func cowDeltaL1BuildMerge(l1 *cowDeltaL1, l0 []cowDeltaEntry, insertIdx int, new
 		count:  plan.outCount,
 		maxKey: last[len(last)-1].key,
 	}, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
+}
+
+// --- Zero-alloc small-batch (2..cowDeltaBatchMaxEntries) L0/L1 merge ---
+
+// cowDeltaL0MergedLen returns the exact unique sorted entry count of merging
+// sorted l0 with strictly sorted entries without allocating.
+func cowDeltaL0MergedLen(l0 []cowDeltaEntry, entries []COWMutation) int {
+	di, ei := 0, 0
+	n := 0
+	for di < len(l0) && ei < len(entries) {
+		cmp := cowKeyCompare(l0[di].key, entries[ei].Key)
+		if cmp < 0 {
+			di++
+		} else if cmp > 0 {
+			ei++
+		} else {
+			di++
+			ei++
+		}
+		n++
+	}
+	return n + (len(l0) - di) + (len(entries) - ei)
+}
+
+func cowEncodeBatchEntries(entries []COWMutation, admittedPayload uint64, dst []cowDeltaEntry) {
+	var valArena, keyArena []byte
+	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
+	if bytesToStringZeroCopy {
+		for _, e := range entries {
+			kLen := uint64(len(e.Key))
+			totalKeyBytes += kLen
+			perKeyAdmitted += cowAllocation(kLen)
+			if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+				vSize := uint64(cowValueMetadataBytes + len(e.Value))
+				totalValBytes += vSize
+				perValAdmitted += cowAllocation(vSize)
+			}
+		}
+		valSide := perValAdmitted
+		if totalValBytes > 0 {
+			valCharge := cowAllocation(totalValBytes)
+			if valCharge <= perValAdmitted && valCharge <= admittedPayload {
+				valArena = make([]byte, totalValBytes)
+				valSide = valCharge
+			}
+		}
+		if totalKeyBytes > 0 && valSide < admittedPayload {
+			keyCharge := cowAllocation(totalKeyBytes)
+			if keyCharge <= perKeyAdmitted && keyCharge <= admittedPayload-valSide {
+				keyArena = make([]byte, totalKeyBytes)
+			}
+		}
+	}
+	keyOff, valOff := 0, 0
+	for i, e := range entries {
+		var ownedKey string
+		if keyArena != nil && len(e.Key) > 0 {
+			kd := keyArena[keyOff : keyOff+len(e.Key)]
+			copy(kd, e.Key)
+			keyOff += len(e.Key)
+			ownedKey = bytesToStringNoCopy(kd)
+		} else {
+			ownedKey = string(e.Key)
+		}
+		var val cowValue
+		if valArena != nil {
+			val, valOff = cowEncodeValueInto(valArena, valOff, e)
+		} else {
+			val = cowEncodeValue(e)
+		}
+		dst[i] = cowDeltaEntry{key: ownedKey, value: val}
+	}
+}
+
+// cowDeltaL0BuildMergeBatch merges sorted l0 with strictly sorted entries into
+// an exact-capacity L0 slice (entries shadow l0 on equal keys), computing exact
+// brand-new key count and cowLogicalDelta across L0/L1/bulk/private.
+func cowDeltaL0BuildMergeBatch(
+	private *btree.Map[string, cowValue],
+	privateMaxKey string,
+	hasPrivateMax bool,
+	l1 *cowDeltaL1,
+	bulk *cowBulkRuns,
+	l0 []cowDeltaEntry,
+	entries []COWMutation,
+	mergedLen int,
+	admittedPayload uint64,
+	knownBrandNew bool,
+) ([]cowDeltaEntry, int, cowLogicalDelta, uint64) {
+	var encBuf [cowDeltaBatchMaxEntries]cowDeltaEntry
+	enc := encBuf[:len(entries)]
+	cowEncodeBatchEntries(entries, admittedPayload, enc)
+
+	out := make([]cowDeltaEntry, mergedLen)
+	checkPrivate := !knownBrandNew && private.Len() > 0 &&
+		(!hasPrivateMax || cowKeyCompare(privateMaxKey, entries[0].Key) >= 0)
+	var logicalDelta cowLogicalDelta
+	brandNew := 0
+
+	di, ei, oi := 0, 0, 0
+	for di < len(l0) || ei < len(enc) {
+		if di < len(l0) && (ei >= len(enc) || l0[di].key < enc[ei].key) {
+			out[oi] = l0[di]
+			di++
+			oi++
+			continue
+		}
+		ee := enc[ei]
+		rawKey := entries[ei].Key
+		var prevVal cowValue
+		var prevRaw, exists bool
+		if di < len(l0) && l0[di].key == ee.key {
+			prevVal = l0[di].value
+			exists = true
+			di++
+		} else if !knownBrandNew {
+			if l1e, ok := l1.get(rawKey); ok {
+				prevVal = l1e.value
+				exists = true
+			} else if be, bRaw, ok := bulk.get(rawKey); ok {
+				prevVal = be.value
+				prevRaw = bRaw
+				exists = true
+			} else if checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, rawKey) >= 0) {
+				if _, tv, found := btree.GetEntryBytes(private, rawKey); found {
+					prevVal = tv
+					exists = true
+				}
+			}
+		}
+		if !exists {
+			brandNew++
+		}
+		logicalDelta.replaceWithRaw(len(rawKey), ee.value, false, true, prevVal, prevRaw, exists)
+		out[oi] = ee
+		ei++
+		oi++
+	}
+	return out, brandNew, logicalDelta, cowDeltaCharge(mergedLen)
+}
+
+// cowBatchPlanStream is a zero-alloc sorted 2-way cursor over (l0, entries)
+// for planning L1 batch merges against L1 chunks.
+type cowBatchPlanStream struct {
+	l0      []cowDeltaEntry
+	entries []COWMutation
+	di      int
+	ei      int
+}
+
+func (s *cowBatchPlanStream) hasNext() bool {
+	return s.di < len(s.l0) || s.ei < len(s.entries)
+}
+
+// compareNext compares the next unique key in (l0, entries) against target.
+func (s *cowBatchPlanStream) compareNext(target string) int {
+	hasD := s.di < len(s.l0)
+	hasE := s.ei < len(s.entries)
+	if hasD && hasE {
+		cmp := cowKeyCompare(s.l0[s.di].key, s.entries[s.ei].Key)
+		if cmp <= 0 {
+			if s.l0[s.di].key < target {
+				return -1
+			}
+			if s.l0[s.di].key > target {
+				return 1
+			}
+			return 0
+		}
+		return -cowKeyCompare(target, s.entries[s.ei].Key)
+	}
+	if hasD {
+		if s.l0[s.di].key < target {
+			return -1
+		}
+		if s.l0[s.di].key > target {
+			return 1
+		}
+		return 0
+	}
+	return -cowKeyCompare(target, s.entries[s.ei].Key)
+}
+
+func (s *cowBatchPlanStream) advance() {
+	hasD := s.di < len(s.l0)
+	hasE := s.ei < len(s.entries)
+	if hasD && hasE {
+		cmp := cowKeyCompare(s.l0[s.di].key, s.entries[s.ei].Key)
+		if cmp < 0 {
+			s.di++
+		} else if cmp > 0 {
+			s.ei++
+		} else {
+			s.di++
+			s.ei++
+		}
+	} else if hasD {
+		s.di++
+	} else if hasE {
+		s.ei++
+	}
+}
+
+// cowDeltaL1PlanMergeBatch computes the exact output chunk count, total entry
+// count, and exact byte allocation charge of merging sorted (l0, entries) into
+// l1 without allocating.
+func cowDeltaL1PlanMergeBatch(l1 *cowDeltaL1, l0 []cowDeltaEntry, entries []COWMutation) cowL1MergePlan {
+	if l1 == nil || len(l1.chunks) == 0 {
+		m := cowDeltaL0MergedLen(l0, entries)
+		numParts, sliceCharge := cowDeltaMergedSliceCharge(m)
+		return cowL1MergePlan{
+			outChunks:  numParts,
+			outCount:   m,
+			nodeCharge: cowDeltaL1HeaderCharge(numParts) + sliceCharge,
+		}
+	}
+	chunks := l1.chunks
+	stream := cowBatchPlanStream{l0: l0, entries: entries}
+	outChunks := 0
+	outCount := 0
+	var sliceCharge uint64
+	for ci := range chunks {
+		ce := chunks[ci].entries
+		hasNextChunk := ci+1 < len(chunks)
+		var nextMin string
+		if hasNextChunk {
+			nextMin = chunks[ci+1].minKey
+		}
+		if !stream.hasNext() || (hasNextChunk && stream.compareNext(nextMin) >= 0) {
+			outChunks++
+			outCount += len(ce)
+			continue
+		}
+		ei := 0
+		mergedLen := 0
+		for ei < len(ce) && stream.hasNext() && (!hasNextChunk || stream.compareNext(nextMin) < 0) {
+			cmp := stream.compareNext(ce[ei].key)
+			if cmp < 0 {
+				stream.advance()
+			} else if cmp > 0 {
+				ei++
+			} else {
+				stream.advance()
+				ei++
+			}
+			mergedLen++
+		}
+		mergedLen += len(ce) - ei
+		for stream.hasNext() && (!hasNextChunk || stream.compareNext(nextMin) < 0) {
+			stream.advance()
+			mergedLen++
+		}
+		parts, charge := cowDeltaMergedSliceCharge(mergedLen)
+		outChunks += parts
+		outCount += mergedLen
+		sliceCharge += charge
+	}
+	return cowL1MergePlan{
+		outChunks:  outChunks,
+		outCount:   outCount,
+		nodeCharge: cowDeltaL1HeaderCharge(outChunks) + sliceCharge,
+	}
+}
+
+// cowDeltaL1BuildMergeBatch executes the exact merge planned by
+// cowDeltaL1PlanMergeBatch, allocating exact-capacity slices so actual
+// structural charge equals plan.nodeCharge, and returning exact brand-new
+// distinct key count and cowLogicalDelta.
+func cowDeltaL1BuildMergeBatch(
+	private *btree.Map[string, cowValue],
+	privateMaxKey string,
+	hasPrivateMax bool,
+	bulk *cowBulkRuns,
+	l1 *cowDeltaL1,
+	l0 []cowDeltaEntry,
+	entries []COWMutation,
+	admittedPayload uint64,
+	knownBrandNew bool,
+	plan cowL1MergePlan,
+) (*cowDeltaL1, int, cowLogicalDelta, uint64) {
+	var encBuf [cowDeltaBatchMaxEntries]cowDeltaEntry
+	enc := encBuf[:len(entries)]
+	cowEncodeBatchEntries(entries, admittedPayload, enc)
+
+	// Merge sorted l0 (<=cowDeltaL0BatchMaxEntries) and encoded entries (<=63) into a stack buffer.
+	var streamBuf [cowDeltaL0BatchMaxEntries + cowDeltaBatchMaxEntries]cowDeltaEntry
+	var entryIdxBuf [cowDeltaL0BatchMaxEntries + cowDeltaBatchMaxEntries]int16
+	var hadDeltaPrevBuf [cowDeltaL0BatchMaxEntries + cowDeltaBatchMaxEntries]bool
+	var deltaPrevBuf [cowDeltaL0BatchMaxEntries + cowDeltaBatchMaxEntries]cowValue
+	m := 0
+	di, ei := 0, 0
+	for di < len(l0) || ei < len(enc) {
+		if di < len(l0) && (ei >= len(enc) || l0[di].key < enc[ei].key) {
+			streamBuf[m] = l0[di]
+			entryIdxBuf[m] = -1
+			di++
+			m++
+			continue
+		}
+		streamBuf[m] = enc[ei]
+		entryIdxBuf[m] = int16(ei)
+		if di < len(l0) && l0[di].key == enc[ei].key {
+			hadDeltaPrevBuf[m] = true
+			deltaPrevBuf[m] = l0[di].value
+			di++
+		}
+		ei++
+		m++
+	}
+	stream := streamBuf[:m]
+
+	checkPrivate := !knownBrandNew && private.Len() > 0 &&
+		(!hasPrivateMax || cowKeyCompare(privateMaxKey, entries[0].Key) >= 0)
+	lookupOlderPrev := func(rawKey []byte) (cowValue, bool, bool) {
+		if knownBrandNew {
+			return "", false, false
+		}
+		if bulk != nil {
+			if be, bRaw, ok := bulk.get(rawKey); ok {
+				return be.value, bRaw, true
+			}
+		}
+		if checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, rawKey) >= 0) {
+			if _, tv, found := btree.GetEntryBytes(private, rawKey); found {
+				return tv, false, true
+			}
+		}
+		return "", false, false
+	}
+
+	var logicalDelta cowLogicalDelta
+	brandNew := 0
+	accountEntry := func(si int, shadowedL1 bool, l1Prev cowValue) {
+		eIdx := entryIdxBuf[si]
+		if eIdx < 0 {
+			return
+		}
+		se := stream[si]
+		rawKey := entries[eIdx].Key
+		var prevVal cowValue
+		var prevRaw, exists bool
+		if hadDeltaPrevBuf[si] {
+			prevVal = deltaPrevBuf[si]
+			exists = true
+		} else if shadowedL1 {
+			prevVal = l1Prev
+			exists = true
+		} else {
+			prevVal, prevRaw, exists = lookupOlderPrev(rawKey)
+		}
+		if !exists {
+			brandNew++
+		}
+		logicalDelta.replaceWithRaw(len(rawKey), se.value, false, true, prevVal, prevRaw, exists)
+	}
+
+	outChunks := make([]cowDeltaChunk, 0, plan.outChunks)
+	var sliceCharge uint64
+
+	if l1 == nil || len(l1.chunks) == 0 {
+		numParts, base, rem := cowDeltaSplitParts(m)
+		pos := 0
+		for p := 0; p < numParts; p++ {
+			partLen := base
+			if p < rem {
+				partLen++
+			}
+			chunkEntries := make([]cowDeltaEntry, partLen)
+			for i := 0; i < partLen; i++ {
+				chunkEntries[i] = stream[pos]
+				accountEntry(pos, false, "")
+				pos++
+			}
+			outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
+			sliceCharge += cowDeltaCharge(partLen)
+		}
+		last := outChunks[len(outChunks)-1].entries
+		return &cowDeltaL1{
+			chunks: outChunks,
+			count:  plan.outCount,
+			maxKey: last[len(last)-1].key,
+		}, brandNew, logicalDelta, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
+	}
+
+	chunks := l1.chunks
+	sIdx := 0
+	for ci := range chunks {
+		sStart := sIdx
+		if ci+1 < len(chunks) {
+			nextMin := chunks[ci+1].minKey
+			for sIdx < m && stream[sIdx].key < nextMin {
+				sIdx++
+			}
+		} else {
+			sIdx = m
+		}
+		if sIdx == sStart {
+			outChunks = append(outChunks, chunks[ci])
+			continue
+		}
+		ce := chunks[ci].entries
+		cei, si := 0, sStart
+		mergedLen := 0
+		for cei < len(ce) && si < sIdx {
+			if stream[si].key < ce[cei].key {
+				si++
+			} else if stream[si].key > ce[cei].key {
+				cei++
+			} else {
+				si++
+				cei++
+			}
+			mergedLen++
+		}
+		mergedLen += (len(ce) - cei) + (sIdx - si)
+
+		numParts, base, rem := cowDeltaSplitParts(mergedLen)
+		cei, si = 0, sStart
+		for p := 0; p < numParts; p++ {
+			partLen := base
+			if p < rem {
+				partLen++
+			}
+			chunkEntries := make([]cowDeltaEntry, partLen)
+			for out := 0; out < partLen; out++ {
+				if cei < len(ce) && si < sIdx {
+					se := stream[si]
+					if se.key < ce[cei].key {
+						chunkEntries[out] = se
+						accountEntry(si, false, "")
+						si++
+					} else if se.key > ce[cei].key {
+						chunkEntries[out] = ce[cei]
+						cei++
+					} else {
+						chunkEntries[out] = se
+						accountEntry(si, true, ce[cei].value)
+						si++
+						cei++
+					}
+				} else if si < sIdx {
+					chunkEntries[out] = stream[si]
+					accountEntry(si, false, "")
+					si++
+				} else {
+					chunkEntries[out] = ce[cei]
+					cei++
+				}
+			}
+			outChunks = append(outChunks, cowDeltaChunk{minKey: chunkEntries[0].key, entries: chunkEntries})
+			sliceCharge += cowDeltaCharge(partLen)
+		}
+	}
+	last := outChunks[len(outChunks)-1].entries
+	return &cowDeltaL1{
+		chunks: outChunks,
+		count:  plan.outCount,
+		maxKey: last[len(last)-1].key,
+	}, brandNew, logicalDelta, cowDeltaL1HeaderCharge(len(outChunks)) + sliceCharge
 }
 
 // --- Zero-alloc 3-way ScanOwned merge (precedence L0 > L1 > tree) ---

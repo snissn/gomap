@@ -1,10 +1,12 @@
 package memtable
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"unsafe"
@@ -1440,5 +1442,240 @@ func TestCOWDeltaAppendTailImmutabilityAndCancel(t *testing.T) {
 	}
 	for j, snap := range pinned {
 		verifyRootMatchesMap(t, snap, pinnedMaps[j])
+	}
+}
+
+func TestCOWSmallBatchDeltaL0L1OracleAndBudget(t *testing.T) {
+	limits := DefaultCOWLimits()
+	limits.MaxInFlightBytes = 64 << 20
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxRetiredBytes = 64 << 20
+	limits.MaxTotalBytes = 128 << 20
+	b, err := NewCOWBudget(limits)
+	if err != nil {
+		t.Fatalf("NewCOWBudget: %v", err)
+	}
+	defer b.Close()
+
+	writer, err := NewCOWWriter(b)
+	if err != nil {
+		t.Fatalf("NewCOWWriter: %v", err)
+	}
+	defer cowTestClose(writer)
+
+	// Seed >= cowDeltaBatchMinTreeEntries keys into the main B-tree.
+	expected := make(map[string]string, 512)
+	seed := make([]COWMutation, 0, 400)
+	for i := 0; i < 400; i++ {
+		k := fmt.Sprintf("k%06d", i*4)
+		v := fmt.Sprintf("seed-%06d", i)
+		seed = append(seed, COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline})
+		expected[k] = v
+	}
+	root := cowTestPublish(t, writer, seed)
+	defer func() {
+		if root != nil {
+			cowTestRelease(root)
+		}
+	}()
+	if root.tree.Len() != 400 || len(root.delta) != 0 || root.l1 != nil {
+		t.Fatalf("unexpected seed layout: tree=%d delta=%d l1=%v", root.tree.Len(), len(root.delta), root.l1 != nil)
+	}
+
+	applyBatch := func(label string, batch []COWMutation, wantL0, wantL1 bool) {
+		t.Helper()
+		est, err := writer.Estimate(batch, COWPrepareOptions{})
+		if err != nil {
+			t.Fatalf("%s Estimate: %v", label, err)
+		}
+		if bound, ok := writer.RawBatchPredictionUpperBound(batch); ok && est.Total() > bound.Total() {
+			t.Fatalf("%s Estimate total %d > RawBatchPredictionUpperBound %d", label, est.Total(), bound.Total())
+		}
+		prep, err := writer.Prepare(batch, COWPrepareOptions{})
+		if err != nil {
+			t.Fatalf("%s Prepare: %v", label, err)
+		}
+		got := prep.Charge()
+		if wantL0 || wantL1 {
+			if got != est {
+				ret := prep.Cancel()
+				ret.Drain()
+				t.Fatalf("%s Charge mismatch: got %+v want %+v", label, got, est)
+			}
+		} else if got.Nodes > est.Nodes || got.Payload != est.Payload || got.Wrappers != est.Wrappers || got.Temporary != est.Temporary {
+			ret := prep.Cancel()
+			ret.Drain()
+			t.Fatalf("%s Charge mismatch: got %+v want <= %+v", label, got, est)
+		}
+		prevRoot := root
+		root = prep.Publish()
+		cowTestRelease(prevRoot)
+		for _, m := range batch {
+			expected[string(m.Key)] = string(m.Value)
+		}
+		if wantL0 && len(root.delta) == 0 {
+			t.Fatalf("%s: expected non-empty L0 delta", label)
+		}
+		if wantL1 && (len(root.delta) != 0 || root.l1 == nil) {
+			t.Fatalf("%s: expected L1 batch merge (delta=0, l1!=nil), got delta=%d l1=%v", label, len(root.delta), root.l1 != nil)
+		}
+		verifyRootMatchesMap(t, root, expected)
+	}
+
+	// 1. Small 8-key sorted batch fits in L0 (<= cowDeltaL0MaxEntries).
+	b1 := make([]COWMutation, 0, 8)
+	for i := 0; i < 8; i++ {
+		k := fmt.Sprintf("k%06d", i*12+1) // mix of new keys
+		if i%2 == 0 {
+			k = fmt.Sprintf("k%06d", i*12) // overwrite existing tree key
+		}
+		b1 = append(b1, COWMutation{Key: []byte(k), Value: []byte(fmt.Sprintf("b1-%02d", i)), Flags: node.FlagInline})
+	}
+	applyBatch("batch-l0-first", b1, true, false)
+
+	// 2. Second 8-key batch with 4 overlapping L0 keys + 4 new keys still fits in L0 (12 <= 16).
+	b2 := make([]COWMutation, 0, 8)
+	for i := 0; i < 4; i++ {
+		k := fmt.Sprintf("k%06d", i*12)
+		b2 = append(b2, COWMutation{Key: []byte(k), Value: []byte(fmt.Sprintf("b2-ov-%02d", i)), Flags: node.FlagInline})
+	}
+	for i := 0; i < 4; i++ {
+		k := fmt.Sprintf("k%06d", 500+i*5)
+		b2 = append(b2, COWMutation{Key: []byte(k), Value: []byte(fmt.Sprintf("b2-new-%02d", i)), Flags: node.FlagInline})
+	}
+	sort.Slice(b2, func(i, j int) bool { return bytes.Compare(b2[i].Key, b2[j].Key) < 0 })
+	applyBatch("batch-l0-second", b2, true, false)
+
+	// 2b. Another 24-key batch pushes L0 to 36 entries (> cowDeltaL0MaxEntries, <= cowDeltaL0BatchMaxEntries),
+	// then verify singleton overwrite and singleton insert+L1-merge both obey Estimate & RawBatchPredictionUpperBound.
+	b2b := make([]COWMutation, 0, 24)
+	for i := 0; i < 24; i++ {
+		k := fmt.Sprintf("k%06d", 700+i*3)
+		b2b = append(b2b, COWMutation{Key: []byte(k), Value: []byte(fmt.Sprintf("b2b-%02d", i)), Flags: node.FlagInline})
+	}
+	applyBatch("batch-l0-36", b2b, true, false)
+	applyBatch("singleton-overwrite-in-batch-l0", []COWMutation{{Key: []byte("k000700"), Value: []byte("ov-single"), Flags: node.FlagInline}}, true, false)
+	applyBatch("singleton-insert-flushes-batch-l0-to-l1", []COWMutation{{Key: []byte("k000999"), Value: []byte("flush-single"), Flags: node.FlagInline}}, false, true)
+
+	// 3. 56-key sorted batch fills batch L0 (0+56<=64), then a 16-key batch overflows batch L0 (56+16>64) into L1.
+	b3 := make([]COWMutation, 0, 56)
+	for i := 0; i < 56; i++ {
+		k := fmt.Sprintf("k%06d", i*25+2)
+		b3 = append(b3, COWMutation{Key: []byte(k), Value: []byte(fmt.Sprintf("b3-%02d-payload", i)), Flags: node.FlagInline})
+	}
+	applyBatch("batch-l0-56", b3, true, false)
+	b3b := make([]COWMutation, 0, 16)
+	for i := 0; i < 16; i++ {
+		k := fmt.Sprintf("k%06d", 1500+i*17)
+		b3b = append(b3b, COWMutation{Key: []byte(k), Value: []byte(fmt.Sprintf("b3b-%02d-payload", i)), Flags: node.FlagInline})
+	}
+	applyBatch("batch-l1-first", b3b, false, true)
+
+	// 4. 60 waves of 16 random sorted keys exercising L1 chunk splits, overwrites,
+	// and eventual overflow flush into the main B-tree.
+	rng := rand.New(rand.NewSource(7399))
+	for wave := 0; wave < 80; wave++ {
+		seen := make(map[string]struct{}, 16)
+		batch := make([]COWMutation, 0, 16)
+		for len(batch) < 16 {
+			id := rng.Intn(2400)
+			k := fmt.Sprintf("k%06d", id)
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			v := fmt.Sprintf("w%03d-val-%06d-pad", wave, id)
+			batch = append(batch, COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline})
+		}
+		sort.Slice(batch, func(i, j int) bool { return bytes.Compare(batch[i].Key, batch[j].Key) < 0 })
+		applyBatch(fmt.Sprintf("wave-%d", wave), batch, false, false)
+	}
+}
+
+func BenchmarkCOWWriterPrepareSmallBatch16(b *testing.B) {
+	limits := DefaultCOWLimits()
+	limits.MaxInFlightBytes = 256 << 20
+	limits.MaxGenerationBytes = 256 << 20
+	limits.MaxRetiredBytes = 256 << 20
+	limits.MaxTotalBytes = 512 << 20
+	budget, err := NewCOWBudget(limits)
+	if err != nil {
+		b.Fatalf("NewCOWBudget: %v", err)
+	}
+	defer budget.Close()
+
+	writer, err := NewCOWWriter(budget)
+	if err != nil {
+		b.Fatalf("NewCOWWriter: %v", err)
+	}
+	defer func() {
+		ret := writer.Close()
+		ret.Drain()
+	}()
+
+	const baseKeys = 8192
+	seed := make([]COWMutation, baseKeys)
+	val := bytes.Repeat([]byte("v"), 180)
+	for i := range seed {
+		seed[i] = COWMutation{Key: []byte(fmt.Sprintf("doc-%08d", i)), Value: val, Flags: node.FlagInline}
+	}
+	prep, err := writer.Prepare(seed, COWPrepareOptions{})
+	if err != nil {
+		b.Fatalf("seed Prepare: %v", err)
+	}
+	cur := prep.Publish()
+	defer func() {
+		if cur != nil {
+			ret := cur.Release()
+			ret.Drain()
+		}
+	}()
+
+	const numWaves = 256
+	rng := rand.New(rand.NewSource(42))
+	waves := make([][]COWMutation, numWaves)
+	for w := 0; w < numWaves; w++ {
+		seen := make(map[int]struct{}, 16)
+		batch := make([]COWMutation, 0, 16)
+		for len(batch) < 16 {
+			id := rng.Intn(baseKeys)
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			batch = append(batch, COWMutation{Key: []byte(fmt.Sprintf("doc-%08d", id)), Value: val, Flags: node.FlagInline})
+		}
+		sort.Slice(batch, func(i, j int) bool { return bytes.Compare(batch[i].Key, batch[j].Key) < 0 })
+		waves[w] = batch
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 && i%512 == 0 {
+			b.StopTimer()
+			ret := cur.Release()
+			ret.Drain()
+			ret = writer.Close()
+			ret.Drain()
+			writer, err = NewCOWWriter(budget)
+			if err != nil {
+				b.Fatalf("NewCOWWriter: %v", err)
+			}
+			prep, err = writer.Prepare(seed, COWPrepareOptions{})
+			if err != nil {
+				b.Fatalf("seed Prepare: %v", err)
+			}
+			cur = prep.Publish()
+			b.StartTimer()
+		}
+		p, err := writer.Prepare(waves[i%numWaves], COWPrepareOptions{})
+		if err != nil {
+			b.Fatalf("Prepare: %v", err)
+		}
+		next := p.Publish()
+		ret := cur.Release()
+		ret.Drain()
+		cur = next
 	}
 }

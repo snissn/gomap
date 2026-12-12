@@ -137,24 +137,33 @@ func (w *COWWriter) rawPointPredictionUpperBoundLocked(e COWMutation) (COWCharge
 		c.Nodes = cowDeltaCharge(cowDeltaL0MaxEntries)
 		c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
 	} else if nextL1 := w.l1Count() + len(w.delta) + 1; w.l1AllowsMerge(nextL1) {
-		// Path 2: merging M = len(L0)+1 <= cowDeltaChunkMax entries into L1.
-		// At most t = min(oldChunks, M) existing chunks are touched; each
-		// touched chunk splits into at most 2 parts of <= cowDeltaChunkMax.
+		// Path 2: merging M = len(L0)+1 entries into L1 (L0 may hold up to
+		// cowDeltaL0BatchMaxEntries from small-batch L0 merges). Also bound
+		// the in-place L0 replacement path (cowDeltaCharge(len(w.delta))).
 		m := len(w.delta) + 1
 		if w.l1 == nil || len(w.l1.chunks) == 0 {
-			c.Nodes = cowDeltaL1HeaderCharge(1) + cowDeltaCharge(m)
+			numParts, sliceCharge := cowDeltaMergedSliceCharge(m)
+			c.Nodes = cowDeltaL1HeaderCharge(numParts)
+			if !cowPredictionAdd(&c.Nodes, sliceCharge) {
+				return COWCharge{}, false
+			}
 		} else {
 			oldChunks := len(w.l1.chunks)
 			touched := min(oldChunks, m)
-			maxChunks := oldChunks + touched
+			maxExtra := (m + cowDeltaChunkMax - 1) / cowDeltaChunkMax
+			maxPartsPerTouched := 1 + maxExtra
+			maxChunks := oldChunks + touched*maxExtra
 			var sliceBound uint64
-			if !cowPredictionProductAdd(&sliceBound, uint64(2*touched), cowDeltaCharge(cowDeltaChunkMax)) {
+			if !cowPredictionProductAdd(&sliceBound, uint64(touched*maxPartsPerTouched), cowDeltaCharge(cowDeltaChunkMax)) {
 				return COWCharge{}, false
 			}
 			c.Nodes = cowDeltaL1HeaderCharge(maxChunks)
 			if !cowPredictionAdd(&c.Nodes, sliceBound) {
 				return COWCharge{}, false
 			}
+		}
+		if replaceNodes := cowDeltaCharge(len(w.delta)); replaceNodes > c.Nodes {
+			c.Nodes = replaceNodes
 		}
 		c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
 	} else {
