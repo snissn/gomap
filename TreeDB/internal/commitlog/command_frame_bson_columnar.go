@@ -202,22 +202,41 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 	} else {
 		s.cols = s.cols[:ncols]
 	}
+	// Bound aggregate preallocation across all columns + IDs by rawTotal so
+	// an outlier doc0 with large variable-length fields cannot overallocate
+	// beyond the batch workspace reservation.
+	preallocBudget := rawTotal
 	cols := s.cols
 	nDocs := len(ordered)
 	for c := 0; c < ncols; c++ {
-		est := nDocs * specs[c].firstLen
-		if est > collectionBatchBSONColumnarMaxColCap {
-			est = collectionBatchBSONColumnarMaxColCap
+		est := 0
+		if fl := specs[c].firstLen; fl > 0 && preallocBudget > 0 {
+			if nDocs > preallocBudget/fl {
+				est = preallocBudget
+			} else {
+				est = nDocs * fl
+			}
+			if est > collectionBatchBSONColumnarMaxColCap {
+				est = collectionBatchBSONColumnarMaxColCap
+			}
 		}
 		if cap(cols[c]) < est {
 			cols[c] = make([]byte, 0, est)
+			preallocBudget -= est
 		} else {
 			cols[c] = cols[c][:0]
 		}
 	}
-	estIDs := nDocs * (len(ordered[0].ID) + 2)
-	if estIDs > collectionBatchBSONColumnarMaxColCap {
-		estIDs = collectionBatchBSONColumnarMaxColCap
+	estIDs := 0
+	if idUnit := len(ordered[0].ID) + 2; idUnit > 0 && preallocBudget > 0 {
+		if nDocs > preallocBudget/idUnit {
+			estIDs = preallocBudget
+		} else {
+			estIDs = nDocs * idUnit
+		}
+		if estIDs > collectionBatchBSONColumnarMaxColCap {
+			estIDs = collectionBatchBSONColumnarMaxColCap
+		}
 	}
 	idsCol := s.idsCol
 	if cap(idsCol) < estIDs {
@@ -479,10 +498,29 @@ func decodeCollectionInsertBatchBSONColumnarToRaw(colBody []byte) (raw []byte, s
 		}
 	}
 
+	// Bound docCount against remaining columnar bytes and the 128 MiB decoded
+	// raw payload limit BEFORE allocating per-document slices (fail-closed
+	// against inflated DocumentCount headers in corrupt frames).
+	minPerDocColBytes := uint64(2) // >=1B ID uvarint + >=1B non-empty ID
+	for c := 0; c < ncols; c++ {
+		if fields[c].width >= 0 {
+			minPerDocColBytes += uint64(fields[c].width)
+		} else {
+			minPerDocColBytes += 1
+		}
+	}
+	if uint64(docCount) > uint64(len(colBody)-off)/minPerDocColBytes {
+		return nil, nil, ErrCorrupt
+	}
+	var totalRaw uint64 = uint64(10 + len(collection))
+	minPerDocRaw := uint64(8) + 1 + fixedPerDocBase
+	if totalRaw > collectionBatchS2MaxDecodedBytes || uint64(docCount) > (collectionBatchS2MaxDecodedBytes-totalRaw)/minPerDocRaw {
+		return nil, nil, ErrRecordTooLarge
+	}
+
 	// Parse IDs column and compute exact per-document sizes.
 	ids := make([][]byte, docCount)
 	docSizes := make([]uint64, docCount)
-	var totalRaw uint64 = uint64(10 + len(collection))
 	for i := 0; i < docCount; i++ {
 		idLen, n := binary.Uvarint(colBody[off:])
 		if n <= 0 || idLen == 0 || idLen > uint64(len(colBody)-off-n) {
@@ -656,4 +694,172 @@ func decodeCollectionInsertBatchBSONColumnarToRaw(colBody []byte) (raw []byte, s
 	}
 	*scratch = out
 	return out, scratch, nil
+}
+
+// validateCollectionInsertBatchBSONColumnar validates a decompressed version-6
+// columnar body in place without allocating or reconstructing raw BSON
+// documents, enforcing identical header, strictly-increasing ID, column-bounds,
+// NUL-terminator, EOF, and 128 MiB decoded-size checks as full decode.
+func validateCollectionInsertBatchBSONColumnar(colBody []byte) error {
+	if len(colBody) < 12 {
+		return ErrCorrupt
+	}
+	off := 0
+	if binary.LittleEndian.Uint16(colBody[off:off+2]) != collectionBatchBSONColumnarInnerVersion {
+		return ErrCorrupt
+	}
+	off += 2
+	colLen := binary.LittleEndian.Uint32(colBody[off : off+4])
+	off += 4
+	docCountU32 := binary.LittleEndian.Uint32(colBody[off : off+4])
+	off += 4
+	fieldCountU16 := binary.LittleEndian.Uint16(colBody[off : off+2])
+	off += 2
+	if colLen == 0 || docCountU32 < 2 || fieldCountU16 == 0 || int(fieldCountU16) > collectionBatchBSONColumnarMaxFields {
+		return ErrCorrupt
+	}
+	if uint64(colLen) > uint64(len(colBody)-off) {
+		return ErrCorrupt
+	}
+	off += int(colLen)
+	docCount, err := commandPayloadCountToInt(docCountU32)
+	if err != nil {
+		return err
+	}
+	ncols := int(fieldCountU16)
+
+	var types [collectionBatchBSONColumnarMaxFields]byte
+	var widths [collectionBatchBSONColumnarMaxFields]int8
+	fixedPerDocBase := uint64(5)
+	minPerDocColBytes := uint64(2)
+	for c := 0; c < ncols; c++ {
+		if off+3 > len(colBody) {
+			return ErrCorrupt
+		}
+		typ := colBody[off]
+		off++
+		if !bsonColumnarTypeSupported(typ) {
+			return ErrCorrupt
+		}
+		keyLen := int(binary.LittleEndian.Uint16(colBody[off : off+2]))
+		off += 2
+		if keyLen == 0 || off+keyLen > len(colBody) {
+			return ErrCorrupt
+		}
+		if bytes.IndexByte(colBody[off:off+keyLen], 0) >= 0 {
+			return ErrCorrupt
+		}
+		off += keyLen
+		w := bsonColumnarFixedWidth(typ)
+		types[c] = typ
+		widths[c] = int8(w)
+		fixedPerDocBase += uint64(1 + keyLen + 1)
+		if w >= 0 {
+			fixedPerDocBase += uint64(w)
+			minPerDocColBytes += uint64(w)
+		} else {
+			minPerDocColBytes += 1
+		}
+	}
+	if uint64(docCount) > uint64(len(colBody)-off)/minPerDocColBytes {
+		return ErrCorrupt
+	}
+	totalRaw := uint64(10) + uint64(colLen)
+	minPerDocRaw := uint64(8) + 1 + fixedPerDocBase
+	if totalRaw > collectionBatchS2MaxDecodedBytes || uint64(docCount) > (collectionBatchS2MaxDecodedBytes-totalRaw)/minPerDocRaw {
+		return ErrRecordTooLarge
+	}
+
+	var prevID []byte
+	for i := 0; i < docCount; i++ {
+		idLen, n := binary.Uvarint(colBody[off:])
+		if n <= 0 || idLen == 0 || idLen > uint64(len(colBody)-off-n) {
+			return ErrCorrupt
+		}
+		off += n
+		id := colBody[off : off+int(idLen)]
+		off += int(idLen)
+		if i > 0 && bytes.Compare(prevID, id) >= 0 {
+			return ErrCorrupt
+		}
+		prevID = id
+		extra := uint64(8) + idLen + fixedPerDocBase
+		if extra > collectionBatchS2MaxDecodedBytes-totalRaw {
+			return ErrRecordTooLarge
+		}
+		totalRaw += extra
+	}
+
+	for c := 0; c < ncols; c++ {
+		if w := int(widths[c]); w >= 0 {
+			need := uint64(docCount) * uint64(w)
+			if need > uint64(len(colBody)-off) {
+				return ErrCorrupt
+			}
+			off += int(need)
+			continue
+		}
+		switch types[c] {
+		case 0x02:
+			for i := 0; i < docCount; i++ {
+				l, n := binary.Uvarint(colBody[off:])
+				if n <= 0 || l < 1 || l > uint64(len(colBody)-off-n) {
+					return ErrCorrupt
+				}
+				off += n
+				if colBody[off+int(l)-1] != 0 {
+					return ErrCorrupt
+				}
+				off += int(l)
+				add := uint64(4) + l
+				if add > collectionBatchS2MaxDecodedBytes-totalRaw {
+					return ErrRecordTooLarge
+				}
+				totalRaw += add
+			}
+		case 0x03, 0x04:
+			for i := 0; i < docCount; i++ {
+				l, n := binary.Uvarint(colBody[off:])
+				if n <= 0 || l < 5 {
+					return ErrCorrupt
+				}
+				bodyBytes := l - 4
+				if bodyBytes > uint64(len(colBody)-off-n) {
+					return ErrCorrupt
+				}
+				off += n
+				if colBody[off+int(bodyBytes)-1] != 0 {
+					return ErrCorrupt
+				}
+				off += int(bodyBytes)
+				if l > collectionBatchS2MaxDecodedBytes-totalRaw {
+					return ErrRecordTooLarge
+				}
+				totalRaw += l
+			}
+		case 0x05:
+			for i := 0; i < docCount; i++ {
+				l, n := binary.Uvarint(colBody[off:])
+				if n <= 0 {
+					return ErrCorrupt
+				}
+				rem := uint64(len(colBody) - off - n)
+				if rem < 1 || l > rem-1 {
+					return ErrCorrupt
+				}
+				off += n + 1 + int(l)
+				add := uint64(5) + l
+				if add > collectionBatchS2MaxDecodedBytes-totalRaw {
+					return ErrRecordTooLarge
+				}
+				totalRaw += add
+			}
+		default:
+			return ErrCorrupt
+		}
+	}
+	if off != len(colBody) {
+		return ErrCorrupt
+	}
+	return nil
 }

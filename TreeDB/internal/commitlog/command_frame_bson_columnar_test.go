@@ -172,4 +172,24 @@ func TestCollectionBatchBSONColumnarV6RejectsCorruptionFailClosed(t *testing.T) 
 	if _, _, err := decodeCollectionInsertBatchBSONColumnarToRaw(badInner); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("bad inner version err=%v want ErrCorrupt", err)
 	}
+	if err := validateCollectionInsertBatchBSONColumnar(badInner); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("validate bad inner version err=%v want ErrCorrupt", err)
+	}
+
+	// Inflated DocumentCount in a tiny body must fail closed BEFORE allocating.
+	inflated := make([]byte, 0, 32)
+	inflated = binary.LittleEndian.AppendUint16(inflated, collectionBatchBSONColumnarInnerVersion)
+	inflated = binary.LittleEndian.AppendUint32(inflated, 1)          // colLen
+	inflated = binary.LittleEndian.AppendUint32(inflated, 0x7fffffff) // huge docCount
+	inflated = binary.LittleEndian.AppendUint16(inflated, 1)          // fieldCount
+	inflated = append(inflated, 'c')                                  // collection
+	inflated = append(inflated, 0x08)                                 // bool field
+	inflated = binary.LittleEndian.AppendUint16(inflated, 1)          // keyLen
+	inflated = append(inflated, 'a')                                  // key
+	if _, _, err := decodeCollectionInsertBatchBSONColumnarToRaw(inflated); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("inflated docCount decode err=%v want ErrCorrupt", err)
+	}
+	if err := validateCollectionInsertBatchBSONColumnar(inflated); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("inflated docCount validate err=%v want ErrCorrupt", err)
+	}
 }
