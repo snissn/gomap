@@ -460,6 +460,11 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						if !page.IsValueLogFileID(ptr.FileID) {
 							return ErrNativeSemanticUnsupported
 						}
+						if !concurrent {
+							if pinErr := pinSegment(ptr.FileID); pinErr != nil {
+								return pinErr
+							}
+						}
 						cur.entries = append(cur.entries, coldScanPendingEntry{
 							key:   cloneIntoArena(key),
 							ptr:   ptr,
@@ -558,9 +563,12 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 								}
 								emitErr = emit(e.key, nil, ptr, node.FlagPointer, e.rev)
 							} else if e.flags&node.FlagPointer != 0 {
-								if pinErr := pinSegment(e.ptr.FileID); pinErr != nil {
-									emitErr = pinErr
-								} else {
+								if concurrent {
+									if pinErr := pinSegment(e.ptr.FileID); pinErr != nil {
+										emitErr = pinErr
+									}
+								}
+								if emitErr == nil {
 									if refDelta != nil {
 										refDelta.add(e.ptr.FileID, 1)
 									}
