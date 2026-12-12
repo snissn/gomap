@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -546,10 +547,83 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	}
 
 	walEnabled := m.db.CommandWALEnabled()
-	var docs []commitlog.CollectionDocument
+	var (
+		docs             []commitlog.CollectionDocument
+		asyncWALDone     chan struct{}
+		asyncWALPayload  []byte
+		asyncWALPooled   *[]byte
+		asyncWALCRC      uint32
+		asyncWALHasCRC   bool
+		asyncWALErr      error
+		asyncWALAdmitted uint64
+		asyncWALJoined   bool
+	)
 	if walEnabled {
 		docs = make([]commitlog.CollectionDocument, n)
+		payloadSize := uint64(10 + len(name))
+		payloadOverflow := false
+		for i := 0; i < n; i++ {
+			origIdx := orderedItemIndex(order, i)
+			item := items[origIdx]
+			docs[i] = commitlog.CollectionDocument{ID: item.id, Document: item.document}
+			extra := uint64(8) + uint64(len(item.id)) + uint64(len(item.document))
+			if extra > ^uint64(0)-payloadSize {
+				payloadOverflow = true
+			} else {
+				payloadSize += extra
+			}
+		}
+		// Overlap durable compressed Command WAL encoding + CRC with the
+		// data-independent COW/index preimage construction on multi-core CPUs.
+		if !payloadOverflow && n >= 256 && runtime.GOMAXPROCS(0) > 1 && m.db.DurabilityMode() == backenddb.DurabilityDurable {
+			payloadCharge := memtable.COWAllocationCharge(payloadSize)
+			workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+			if workspaceBytes > 0 {
+				wsCharge := memtable.COWAllocationCharge(workspaceBytes)
+				if wsCharge <= ^uint64(0)-payloadCharge {
+					peakCharge := payloadCharge + wsCharge
+					if admitErr := p.admit(peakCharge); admitErr == nil {
+						asyncWALAdmitted = peakCharge
+						asyncWALDone = make(chan struct{})
+						bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
+						go func(name string, docs []commitlog.CollectionDocument, bufPtr *[]byte) {
+							defer close(asyncWALDone)
+							buf := (*bufPtr)[:0]
+							enc, encErr := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(buf, name, docs)
+							if encErr != nil {
+								*bufPtr = buf[:0]
+								nativeBulkWALPayloadPool.Put(bufPtr)
+								asyncWALErr = encErr
+								return
+							}
+							if cap(enc) <= nativeBulkWALPayloadPoolMaxCap {
+								*bufPtr = enc
+								asyncWALPooled = bufPtr
+							} else {
+								*bufPtr = buf[:0]
+								nativeBulkWALPayloadPool.Put(bufPtr)
+							}
+							asyncWALPayload = enc
+							if len(enc) >= 4096 {
+								asyncWALCRC = commitlog.ChecksumCommandPayload(enc)
+								asyncWALHasCRC = true
+							}
+						}(name, docs, bufPtr)
+					}
+				}
+			}
+		}
 	}
+	defer func() {
+		if asyncWALDone != nil && !asyncWALJoined {
+			<-asyncWALDone
+			if asyncWALPooled != nil {
+				*asyncWALPooled = (*asyncWALPooled)[:0]
+				nativeBulkWALPayloadPool.Put(asyncWALPooled)
+				asyncWALPooled = nil
+			}
+		}
+	}()
 
 	var (
 		direct        *directBufferedInsertPlan
@@ -610,15 +684,6 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				Kind:      txnhistory.PointEffect,
 				Key:       item.id,
 			}
-			if walEnabled {
-				// For template-v1, prepareNativeBulkInsertPreimage only reaches
-				// this path when len(tplRecords) == 0 (all referenced templates
-				// already exist and are tracked as tplNS dependencies), and
-				// native_json_composite_replay sets allowTemplateV1Stored=true.
-				// Logging the compact TD1D item.document avoids writing the
-				// redundant TD1I envelope into the Command WAL on every batch.
-				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: item.document}
-			}
 		}
 		if tplDepCount > 0 {
 			tplNS := txnhistory.Namespace{
@@ -645,15 +710,6 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				itemIndex:  i,
 				documentID: item.id,
 				document:   item.document,
-			}
-			if walEnabled {
-				// For template-v1, prepareNativeBulkInsertPreimage only reaches
-				// this path when len(tplRecords) == 0 (all referenced templates
-				// already exist and are tracked as tplNS dependencies), and
-				// native_json_composite_replay sets allowTemplateV1Stored=true.
-				// Logging the compact TD1D item.document avoids writing the
-				// redundant TD1I envelope into the Command WAL on every batch.
-				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: item.document}
 			}
 		}
 
@@ -1041,7 +1097,37 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	var payloadPooled *[]byte
 	var payloadCRC uint32
 	var hasPayloadCRC bool
-	if m.db.CommandWALEnabled() {
+	// Pre-encode primary and secondary COW bulk runs off-gate so serialized
+	// COWWriter.prepare adopts them in O(1) without allocating arenas or
+	// copying payloads under lock. When asyncWALDone is running concurrently,
+	// running BuildCOWPrebuiltBulk first keeps both CPU streams overlapped.
+	joinAsyncWAL := func() error {
+		if asyncWALDone == nil || asyncWALJoined {
+			return nil
+		}
+		<-asyncWALDone
+		asyncWALJoined = true
+		if asyncWALErr != nil {
+			return asyncWALErr
+		}
+		payload = asyncWALPayload
+		payloadPooled = asyncWALPooled
+		asyncWALPooled = nil
+		p.payloadPooled = payloadPooled
+		payloadCRC = asyncWALCRC
+		hasPayloadCRC = asyncWALHasCRC
+		if actualCharge := memtable.COWAllocationCharge(uint64(len(payload))); actualCharge < asyncWALAdmitted {
+			delta := asyncWALAdmitted - actualCharge
+			if delta <= p.charge {
+				nextCharge := p.charge - delta
+				if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
+					p.charge = nextCharge
+				}
+			}
+		}
+		return nil
+	}
+	if asyncWALDone == nil && walEnabled {
 		payloadSize := uint64(10 + len(name))
 		for _, doc := range docs {
 			extra := uint64(8) + uint64(len(doc.ID)) + uint64(len(doc.Document))
@@ -1146,14 +1232,20 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 
-	// Pre-encode primary and secondary COW bulk runs off-gate so serialized
-	// COWWriter.prepare adopts them in O(1) without allocating arenas or
-	// copying payloads under lock.
 	var prebuiltPrimary *memtable.COWPrebuiltBulk
 	if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
 		extraCharge := payloadCharge + sliceCharge
-		if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
-			prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+		if extraCharge >= payloadCharge {
+			admitErr := p.admit(extraCharge)
+			if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
+				if err = joinAsyncWAL(); err != nil {
+					return nil, err
+				}
+				admitErr = p.admit(extraCharge)
+			}
+			if admitErr == nil {
+				prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+			}
 		}
 	}
 	for i := range additional {
@@ -1162,10 +1254,22 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 		if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(additional[i].entries); ok {
 			extraCharge := payloadCharge + sliceCharge
-			if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
-				additional[i].prebuilt = memtable.BuildCOWPrebuiltBulk(additional[i].entries, payloadCharge)
+			if extraCharge >= payloadCharge {
+				admitErr := p.admit(extraCharge)
+				if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
+					if err = joinAsyncWAL(); err != nil {
+						return nil, err
+					}
+					admitErr = p.admit(extraCharge)
+				}
+				if admitErr == nil {
+					additional[i].prebuilt = memtable.BuildCOWPrebuiltBulk(additional[i].entries, payloadCharge)
+				}
 			}
 		}
+	}
+	if err = joinAsyncWAL(); err != nil {
+		return nil, err
 	}
 
 	p.primaryPolicy = primaryPolicy
