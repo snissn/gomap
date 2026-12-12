@@ -20,6 +20,100 @@ type filterIndexBranchPlan struct {
 
 type pinnedIndexRangeScanner func(indexName string, opts IndexRangeOptions, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error)
 
+func isFiniteConcreteFieldValue(v FieldValue) bool {
+	switch v.Kind {
+	case FieldValueInt64, FieldValueString, FieldValueBool:
+		return true
+	case FieldValueFloat64:
+		return !math.IsNaN(v.Float64)
+	default:
+		return false
+	}
+}
+
+func fieldValuesSameCompareBracket(a, b FieldValue) bool {
+	ra, okA := fieldValueBSONRankOf(a)
+	rb, okB := fieldValueBSONRankOf(b)
+	return okA && okB && ra == rb
+}
+
+func fieldValueSatisfiesPositiveScalarPred(val FieldValue, pred FieldPredicate) bool {
+	if !isFiniteConcreteFieldValue(val) {
+		return false
+	}
+	switch pred.Op {
+	case FilterOpEq:
+		return isFiniteConcreteFieldValue(pred.Value) && fieldValuesSameCompareBracket(val, pred.Value) && compareFieldValues(val, pred.Value) == 0
+	case FilterOpIn:
+		for _, cand := range pred.Values {
+			if isFiniteConcreteFieldValue(cand) && fieldValuesSameCompareBracket(val, cand) && compareFieldValues(val, cand) == 0 {
+				return true
+			}
+		}
+		return false
+	case FilterOpLt, FilterOpLte, FilterOpGt, FilterOpGte:
+		if !isFiniteConcreteFieldValue(pred.Value) || !fieldValuesSameCompareBracket(val, pred.Value) {
+			return false
+		}
+		cmp := compareFieldValues(val, pred.Value)
+		switch pred.Op {
+		case FilterOpLt:
+			return cmp < 0
+		case FilterOpLte:
+			return cmp <= 0
+		case FilterOpGt:
+			return cmp > 0
+		case FilterOpGte:
+			return cmp >= 0
+		}
+	}
+	return false
+}
+
+func filterBranchPredsContradictNegations(preds []FieldPredicate, notFilter *DocumentFilter, norFilters []DocumentFilter) bool {
+	for _, p := range preds {
+		if p.Op != FilterOpEq || !isFiniteConcreteFieldValue(p.Value) {
+			continue
+		}
+		// Check sibling $ne / $nin on same field.
+		for _, sib := range preds {
+			if sib.Field != p.Field {
+				continue
+			}
+			switch sib.Op {
+			case FilterOpNe:
+				if isFiniteConcreteFieldValue(sib.Value) && fieldValuesSameCompareBracket(p.Value, sib.Value) && compareFieldValues(p.Value, sib.Value) == 0 {
+					return true
+				}
+			case FilterOpNin:
+				for _, cand := range sib.Values {
+					if isFiniteConcreteFieldValue(cand) && fieldValuesSameCompareBracket(p.Value, cand) && compareFieldValues(p.Value, cand) == 0 {
+						return true
+					}
+				}
+			}
+		}
+		// Check single-predicate top-level Not (e.g. !{age < 20}).
+		if notFilter != nil && len(notFilter.Or) == 0 && len(notFilter.Nor) == 0 && notFilter.Not == nil && len(notFilter.Predicates) == 1 {
+			np := notFilter.Predicates[0]
+			if np.Field == p.Field && fieldValueSatisfiesPositiveScalarPred(p.Value, np) {
+				return true
+			}
+		}
+		// Check single-predicate top-level Nor branches.
+		for i := range norFilters {
+			nf := &norFilters[i]
+			if len(nf.Or) == 0 && len(nf.Nor) == 0 && nf.Not == nil && len(nf.Predicates) == 1 {
+				np := nf.Predicates[0]
+				if np.Field == p.Field && fieldValueSatisfiesPositiveScalarPred(p.Value, np) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func planFilterIndexUnion(meta CollectionMeta, filter DocumentFilter, maxScan int) (branches []filterIndexBranchPlan, allEmpty bool, ok bool) {
 	if len(filter.Or) == 0 {
 		return nil, false, false
@@ -42,6 +136,9 @@ func planFilterIndexUnion(meta CollectionMeta, filter DocumentFilter, maxScan in
 			preds = make([]FieldPredicate, 0, len(branch.Predicates)+len(filter.Predicates))
 			preds = append(preds, branch.Predicates...)
 			preds = append(preds, filter.Predicates...)
+		}
+		if filterBranchPredsContradictNegations(preds, filter.Not, filter.Nor) {
+			continue
 		}
 		idx, opts, empty, planOK := planFilterIndexScan(meta, DocumentFilter{Predicates: preds}, maxScan)
 		if !planOK {

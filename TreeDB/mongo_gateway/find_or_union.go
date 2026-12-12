@@ -56,7 +56,7 @@ func planOrUnion(meta collections.CollectionMeta, plan findPlan) (orUnionPlan, b
 			combined = append(combined, plan.predicates...)
 			preds = combined
 		}
-		bp, ok, err := planOrUnionBranch(meta, preds)
+		bp, ok, err := planOrUnionBranch(meta, preds, plan.norBranches)
 		if err != nil {
 			return orUnionPlan{}, false, err
 		}
@@ -71,10 +71,122 @@ func planOrUnion(meta collections.CollectionMeta, plan findPlan) (orUnionPlan, b
 	return orUnionPlan{branches: branches, allEmpty: allEmpty}, true, nil
 }
 
-func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredicate) (orUnionBranchPlan, bool, error) {
+func isFiniteConcreteScalarRawValue(v bson.RawValue) bool {
+	switch v.Type {
+	case bson.TypeInt32, bson.TypeInt64, bson.TypeString, bson.TypeBoolean, bson.TypeDateTime, bson.TypeObjectID, bson.TypeTimestamp, bson.TypeBinary:
+		return true
+	case bson.TypeDouble:
+		f, ok := v.DoubleOK()
+		return ok && f == f // exclude NaN
+	case bson.TypeDecimal128:
+		_, nonFinite := rawNumberNonFiniteRank(v)
+		return !nonFinite
+	default:
+		return false
+	}
+}
+
+func rawValuesSameCompareBracket(a, b bson.RawValue) bool {
+	if a.IsNumber() && b.IsNumber() {
+		return true
+	}
+	return a.Type == b.Type
+}
+
+// rawScalarSatisfiesPositiveScalarPred reports whether a concrete finite scalar
+// value provably satisfies a positive scalar comparison predicate (ignoring
+// pred.negate). Used only to prove contradiction with $not / $nor / $ne / $nin:
+// even if the field holds an array containing val, matching the inner positive
+// predicate guarantees the negated predicate is false.
+func rawScalarSatisfiesPositiveScalarPred(val bson.RawValue, pred findPredicate) bool {
+	if !isFiniteConcreteScalarRawValue(val) {
+		return false
+	}
+	switch pred.op {
+	case findPredicateEq:
+		if len(pred.values) != 1 || !isFiniteConcreteScalarRawValue(pred.values[0]) {
+			return false
+		}
+		if !rawValuesSameCompareBracket(val, pred.values[0]) {
+			return false
+		}
+		return compareRawValues(val, pred.values[0]) == 0
+	case findPredicateIn:
+		for _, candidate := range pred.values {
+			if isFiniteConcreteScalarRawValue(candidate) && rawValuesSameCompareBracket(val, candidate) && compareRawValues(val, candidate) == 0 {
+				return true
+			}
+		}
+		return false
+	case findPredicateLT, findPredicateLTE, findPredicateGT, findPredicateGTE:
+		if len(pred.values) != 1 || !isFiniteConcreteScalarRawValue(pred.values[0]) {
+			return false
+		}
+		if !rawValuesSameCompareBracket(val, pred.values[0]) {
+			return false
+		}
+		cmp := compareRawValues(val, pred.values[0])
+		switch pred.op {
+		case findPredicateLT:
+			return cmp < 0
+		case findPredicateLTE:
+			return cmp <= 0
+		case findPredicateGT:
+			return cmp > 0
+		case findPredicateGTE:
+			return cmp >= 0
+		}
+	}
+	return false
+}
+
+func orUnionEqContradictsNegations(field string, val bson.RawValue, predicates []findPredicate, norBranches [][]findPredicate) bool {
+	if !isFiniteConcreteScalarRawValue(val) {
+		return false
+	}
+	for _, p := range predicates {
+		if p.field != field {
+			continue
+		}
+		if p.negate {
+			if rawScalarSatisfiesPositiveScalarPred(val, p) {
+				return true
+			}
+			continue
+		}
+		switch p.op {
+		case findPredicateNE:
+			if len(p.values) == 1 && isFiniteConcreteScalarRawValue(p.values[0]) && rawValuesSameCompareBracket(val, p.values[0]) && compareRawValues(val, p.values[0]) == 0 {
+				return true
+			}
+		case findPredicateNIN:
+			for _, candidate := range p.values {
+				if isFiniteConcreteScalarRawValue(candidate) && rawValuesSameCompareBracket(val, candidate) && compareRawValues(val, candidate) == 0 {
+					return true
+				}
+			}
+		}
+	}
+	for _, nb := range norBranches {
+		if len(nb) != 1 || nb[0].negate || nb[0].field != field {
+			continue
+		}
+		if rawScalarSatisfiesPositiveScalarPred(val, nb[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredicate, norBranches [][]findPredicate) (orUnionBranchPlan, bool, error) {
 	for _, pred := range predicates {
 		if !pred.negate && pred.op == findPredicateIn && len(pred.values) == 0 {
 			return orUnionBranchPlan{kind: orUnionBranchEmpty}, true, nil
+		}
+		if !pred.negate && pred.op == findPredicateEq && len(pred.values) == 1 {
+			if orUnionEqContradictsNegations(pred.field, pred.values[0], predicates, norBranches) {
+				return orUnionBranchPlan{kind: orUnionBranchEmpty}, true, nil
+			}
 		}
 	}
 
