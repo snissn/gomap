@@ -265,26 +265,40 @@ func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge uint64
 	}
 }
 
+func cowBulkEntriesRawInlineNormalizeCharge(entries []cowDeltaEntry) (uint64, bool) {
+	var total uint64
+	for _, de := range entries {
+		if len(de.value) == 0 {
+			continue
+		}
+		vSize, ok := cowValueSize(len(de.value))
+		if !ok {
+			return 0, false
+		}
+		next, ok := cowAdd(total, cowAllocation(uint64(vSize)))
+		if !ok {
+			return 0, false
+		}
+		total = next
+	}
+	return total, true
+}
+
 func cowBulkRunsRawInlineNormalizeCharge(runs []cowBulkRun) (uint64, bool) {
 	var total uint64
 	for i := range runs {
 		if !runs[i].rawInline {
 			continue
 		}
-		for _, de := range runs[i].entries {
-			if len(de.value) == 0 {
-				continue
-			}
-			vSize, ok := cowValueSize(len(de.value))
-			if !ok {
-				return 0, false
-			}
-			next, ok := cowAdd(total, cowAllocation(uint64(vSize)))
-			if !ok {
-				return 0, false
-			}
-			total = next
+		runCharge, ok := cowBulkEntriesRawInlineNormalizeCharge(runs[i].entries)
+		if !ok {
+			return 0, false
 		}
+		next, ok := cowAdd(total, runCharge)
+		if !ok {
+			return 0, false
+		}
+		total = next
 	}
 	return total, true
 }

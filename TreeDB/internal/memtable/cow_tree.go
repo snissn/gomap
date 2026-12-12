@@ -650,7 +650,11 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 	}
 	if plan.compact && w.bulk != nil {
 		tailRuns := w.bulk.runs[plan.mergeStart:]
-		pbRaw := pb != nil && !pb.consumed.Load() && len(pb.entries) == len(entries) && pb.rawInline
+		pbUsable := pb != nil && !pb.consumed.Load() && len(pb.entries) == len(entries)
+		pbRaw := pbUsable && pb.rawInline
+		disjointStrictlyGreater := (opts.KnownBrandNewKeys && !w.hasTombstones) ||
+			((!w.hasPrivateMax || cowKeyCompare(w.privateMaxKey, entries[0].Key) < 0) &&
+				cowKeyCompare(w.bulk.maxKey, entries[0].Key) < 0)
 		allRaw := pbRaw
 		anyRaw := pbRaw
 		for i := range tailRuns {
@@ -660,10 +664,20 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 				allRaw = false
 			}
 		}
-		if anyRaw && !allRaw {
+		// cowBulkBuildAppend preserves rawInline compaction only on the
+		// disjoint prebuilt fast path when every input run is rawInline; any
+		// mixed or overlapping compaction normalizes raw values per entry.
+		preservesRaw := pbUsable && disjointStrictlyGreater && allRaw
+		if anyRaw && !preservesRaw {
 			normCharge, ok := cowBulkRunsRawInlineNormalizeCharge(tailRuns)
 			if !ok || !add(&payload, normCharge) {
 				return c, ErrCOWCapacity
+			}
+			if pbRaw {
+				pbNorm, ok := cowBulkEntriesRawInlineNormalizeCharge(pb.entries)
+				if !ok || !add(&payload, pbNorm) {
+					return c, ErrCOWCapacity
+				}
 			}
 		}
 	}
