@@ -51,7 +51,7 @@ func makeBSONColumnarTestDocs(t *testing.T, n int) []CollectionDocument {
 	return docs
 }
 
-func TestCollectionBatchBSONColumnarV6RoundTripAndExactBytes(t *testing.T) {
+func TestCollectionBatchBSONColumnarV7AndV6RoundTripAndExactBytes(t *testing.T) {
 	for _, count := range []int{256, 600} {
 		t.Run(fmt.Sprintf("n=%d", count), func(t *testing.T) {
 			docs := makeBSONColumnarTestDocs(t, count)
@@ -61,34 +61,55 @@ func TestCollectionBatchBSONColumnarV6RoundTripAndExactBytes(t *testing.T) {
 			}
 			v4 := encodeCollectionInsertBatchZstdTo(nil, rawV1, len(rawV1))
 
+			// Default encoder emits v7 (BSON-columnar MinLZ SIMD).
 			dst := make([]byte, 0, len(rawV1)+64)
-			comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
+			compV7, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
 			if err != nil {
 				t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
 			}
-			if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
-				t.Fatalf("payload version=%d want %d (v6 BSON-columnar Zstd)", got, collectionBatchPayloadVersionBSONColumnarZstd)
+			if got := binary.LittleEndian.Uint16(compV7[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
+				t.Fatalf("payload version=%d want %d (v7 BSON-columnar MinLZ)", got, collectionBatchPayloadVersionBSONColumnarMinLZ)
 			}
-			if len(comp) >= len(v4) {
-				t.Fatalf("expected v6 BSON-columnar (%d B) to be smaller than v4 Zstd (%d B)", len(comp), len(v4))
+			if len(compV7) >= len(rawV1)/2 {
+				t.Fatalf("expected v7 BSON-columnar (%d B) to achieve >2x compression vs raw (%d B)", len(compV7), len(rawV1))
 			}
 
-			if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
-				t.Fatalf("validateCollectionInsertBatchByIDPayload(v6): %v", err)
+			// v6 (BSON-columnar Zstd) remains supported for encode fallback and replay compatibility.
+			compV6, ok := tryEncodeCollectionInsertBatchBSONColumnarZstdTo(nil, "orders", docs, len(rawV1))
+			if !ok {
+				t.Fatalf("tryEncodeCollectionInsertBatchBSONColumnarZstdTo returned ok=false")
 			}
-			decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
-			if err != nil {
-				t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v6): %v", err)
+			if got := binary.LittleEndian.Uint16(compV6[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
+				t.Fatalf("v6 version=%d want %d", got, collectionBatchPayloadVersionBSONColumnarZstd)
 			}
-			if decoded.Collection != "orders" || len(decoded.Documents) != len(docs) {
-				t.Fatalf("decoded collection=%q len=%d want orders/%d", decoded.Collection, len(decoded.Documents), len(docs))
+			if len(compV6) >= len(v4) {
+				t.Fatalf("expected v6 BSON-columnar (%d B) to be smaller than v4 Zstd (%d B)", len(compV6), len(v4))
 			}
-			for i := range docs {
-				if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) {
-					t.Fatalf("doc[%d] ID mismatch: got %q want %q", i, decoded.Documents[i].ID, docs[i].ID)
+
+			for _, tc := range []struct {
+				name string
+				buf  []byte
+			}{
+				{name: "v7", buf: compV7},
+				{name: "v6", buf: compV6},
+			} {
+				if err := validateCollectionInsertBatchByIDPayload(tc.buf); err != nil {
+					t.Fatalf("validateCollectionInsertBatchByIDPayload(%s): %v", tc.name, err)
 				}
-				if !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
-					t.Fatalf("doc[%d] BSON byte mismatch (got len=%d want len=%d)", i, len(decoded.Documents[i].Document), len(docs[i].Document))
+				decoded, err := DecodeCollectionInsertBatchByIDPayload(tc.buf)
+				if err != nil {
+					t.Fatalf("DecodeCollectionInsertBatchByIDPayload(%s): %v", tc.name, err)
+				}
+				if decoded.Collection != "orders" || len(decoded.Documents) != len(docs) {
+					t.Fatalf("%s decoded collection=%q len=%d want orders/%d", tc.name, decoded.Collection, len(decoded.Documents), len(docs))
+				}
+				for i := range docs {
+					if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) {
+						t.Fatalf("%s doc[%d] ID mismatch: got %q want %q", tc.name, i, decoded.Documents[i].ID, docs[i].ID)
+					}
+					if !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
+						t.Fatalf("%s doc[%d] BSON byte mismatch (got len=%d want len=%d)", tc.name, i, len(decoded.Documents[i].Document), len(docs[i].Document))
+					}
 				}
 			}
 		})
@@ -138,37 +159,71 @@ func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *t
 	}
 }
 
-func TestCollectionBatchBSONColumnarV6RejectsCorruptionFailClosed(t *testing.T) {
+func TestCollectionBatchBSONColumnarV7AndV6RejectCorruptionFailClosed(t *testing.T) {
 	docs := makeBSONColumnarTestDocs(t, 64)
-	comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+	rawV1, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
-		t.Fatalf("version=%d want 6", got)
+	compV7, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint16(compV7[:2]); got != collectionBatchPayloadVersionBSONColumnarMinLZ {
+		t.Fatalf("v7 version=%d want 7", got)
+	}
+	compV6, ok := tryEncodeCollectionInsertBatchBSONColumnarZstdTo(nil, "orders", docs, len(rawV1))
+	if !ok || binary.LittleEndian.Uint16(compV6[:2]) != collectionBatchPayloadVersionBSONColumnarZstd {
+		t.Fatalf("expected valid v6 payload")
 	}
 
-	// Truncated header
-	if _, err := DecodeCollectionInsertBatchByIDPayload(comp[:4]); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("truncated header err=%v want ErrCorrupt", err)
+	for _, tc := range []struct {
+		name string
+		comp []byte
+	}{
+		{name: "v7", comp: compV7},
+		{name: "v6", comp: compV6},
+	} {
+		// Truncated header
+		if _, err := DecodeCollectionInsertBatchByIDPayload(tc.comp[:4]); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s truncated header err=%v want ErrCorrupt", tc.name, err)
+		}
+		// Too-small UncompressedLen (< 12)
+		tooSmall := append([]byte(nil), tc.comp...)
+		binary.LittleEndian.PutUint32(tooSmall[2:6], 11)
+		if _, err := DecodeCollectionInsertBatchByIDPayload(tooSmall); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s small uncompressedLen err=%v want ErrCorrupt", tc.name, err)
+		}
+		if err := validateCollectionInsertBatchByIDPayload(tooSmall); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s validate small uncompressedLen err=%v want ErrCorrupt", tc.name, err)
+		}
+		// Oversized UncompressedLen (> 128 MiB) -> ErrRecordTooLarge
+		tooBig := append([]byte(nil), tc.comp...)
+		binary.LittleEndian.PutUint32(tooBig[2:6], uint32(collectionBatchS2MaxDecodedBytes+1))
+		if _, err := DecodeCollectionInsertBatchByIDPayload(tooBig); !errors.Is(err, ErrRecordTooLarge) {
+			t.Fatalf("%s oversized uncompressedLen err=%v want ErrRecordTooLarge", tc.name, err)
+		}
+		if err := validateCollectionInsertBatchByIDPayload(tooBig); !errors.Is(err, ErrRecordTooLarge) {
+			t.Fatalf("%s validate oversized uncompressedLen err=%v want ErrRecordTooLarge", tc.name, err)
+		}
+		// Corrupted compressed body
+		badBody := append([]byte(nil), tc.comp...)
+		badBody[len(badBody)-1] ^= 0xff
+		if _, err := DecodeCollectionInsertBatchByIDPayload(badBody); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s corrupted body err=%v want ErrCorrupt", tc.name, err)
+		}
+		if err := validateCollectionInsertBatchByIDPayload(badBody); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s validate corrupted body err=%v want ErrCorrupt", tc.name, err)
+		}
 	}
-	// Too-small UncompressedLen (< 12)
-	tooSmall := append([]byte(nil), comp...)
-	binary.LittleEndian.PutUint32(tooSmall[2:6], 11)
-	if _, err := DecodeCollectionInsertBatchByIDPayload(tooSmall); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("small uncompressedLen err=%v want ErrCorrupt", err)
+	// v7 UncompressedLen > minlz.MaxBlockSize (8 MiB) -> ErrCorrupt before allocation.
+	overBlock := append([]byte(nil), compV7...)
+	binary.LittleEndian.PutUint32(overBlock[2:6], uint32((8<<20)+1))
+	if _, err := DecodeCollectionInsertBatchByIDPayload(overBlock); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("v7 over MaxBlockSize decode err=%v want ErrCorrupt", err)
 	}
-	// Oversized UncompressedLen (> 128 MiB) -> ErrRecordTooLarge
-	tooBig := append([]byte(nil), comp...)
-	binary.LittleEndian.PutUint32(tooBig[2:6], uint32(collectionBatchS2MaxDecodedBytes+1))
-	if _, err := DecodeCollectionInsertBatchByIDPayload(tooBig); !errors.Is(err, ErrRecordTooLarge) {
-		t.Fatalf("oversized uncompressedLen err=%v want ErrRecordTooLarge", err)
-	}
-	// Corrupted Zstd body
-	badBody := append([]byte(nil), comp...)
-	badBody[len(badBody)-1] ^= 0xff
-	if _, err := DecodeCollectionInsertBatchByIDPayload(badBody); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("corrupted zstd body err=%v want ErrCorrupt", err)
+	if err := validateCollectionInsertBatchByIDPayload(overBlock); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("v7 over MaxBlockSize validate err=%v want ErrCorrupt", err)
 	}
 	// Corrupted inner version
 	badInner := make([]byte, 32)

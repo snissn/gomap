@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/minio/minlz"
 	"github.com/snissn/compress/zstd"
 )
 
@@ -189,13 +190,7 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 	return specs, true
 }
 
-// tryEncodeCollectionInsertBatchBSONColumnarZstdTo attempts to encode a
-// uniform-schema BSON insert batch using payload version 6 (lossless
-// BSON-columnar layout + pooled Zstd SpeedFastest). It returns (out, true) on
-// success (when compression reduces total payload size by >= 12.5% vs rawTotal),
-// or (nil, false) when the batch is non-BSON, heterogeneous, or does not meet
-// the compression threshold (caller falls back to v4 Zstd or raw v1).
-func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
 	if len(ordered) < 2 || len(collection) == 0 {
 		return nil, false
 	}
@@ -204,9 +199,6 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 	if len(doc0) < 5 || doc0[len(doc0)-1] != 0 || int(binary.LittleEndian.Uint32(doc0[0:4])) != len(doc0) {
 		return nil, false
 	}
-
-	s := acquireBSONColumnarScratch()
-	defer releaseBSONColumnarScratch(s)
 
 	specs, ok := parseBSONColumnarSchema(doc0, s.specs)
 	if !ok {
@@ -450,6 +442,76 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 		}
 	}
 
+	return s.body, true
+}
+
+// tryEncodeCollectionInsertBatchBSONColumnarMinLZTo attempts to encode a
+// uniform-schema BSON insert batch using payload version 7 (lossless
+// BSON-columnar layout + MinLZ LevelFastestSIMD).
+func tryEncodeCollectionInsertBatchBSONColumnarMinLZTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	s := acquireBSONColumnarScratch()
+	defer releaseBSONColumnarScratch(s)
+	body, ok := buildBSONColumnarBody(s, collection, ordered, rawTotal)
+	if !ok || len(body) > minlz.MaxBlockSize {
+		return nil, false
+	}
+	bodyLen := len(body)
+	maxComp := minlz.MaxEncodedLen(bodyLen)
+	if maxComp < 0 {
+		return nil, false
+	}
+	if cap(dst) >= collectionBatchS2HeaderSize+maxComp {
+		compDst := dst[collectionBatchS2HeaderSize : collectionBatchS2HeaderSize+maxComp]
+		comp, err := minlz.Encode(compDst, body, minlz.LevelFastestSIMD)
+		if err != nil || len(comp) == 0 {
+			return nil, false
+		}
+		outLen := collectionBatchS2HeaderSize + len(comp)
+		if outLen <= rawTotal-rawTotal/8 {
+			out := dst[:outLen]
+			if &comp[0] != &out[collectionBatchS2HeaderSize] {
+				copy(out[collectionBatchS2HeaderSize:], comp)
+			}
+			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionBSONColumnarMinLZ)
+			binary.LittleEndian.PutUint32(out[2:6], uint32(bodyLen))
+			return out, true
+		}
+		return nil, false
+	}
+	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
+	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
+	comp, err := minlz.Encode((*compBuf)[:maxComp], body, minlz.LevelFastestSIMD)
+	if err != nil || len(comp) == 0 {
+		return nil, false
+	}
+	outLen := collectionBatchS2HeaderSize + len(comp)
+	if outLen <= rawTotal-rawTotal/8 {
+		var out []byte
+		if cap(dst) >= outLen {
+			out = dst[:outLen]
+		} else {
+			out = make([]byte, outLen)
+		}
+		binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionBSONColumnarMinLZ)
+		binary.LittleEndian.PutUint32(out[2:6], uint32(bodyLen))
+		copy(out[collectionBatchS2HeaderSize:], comp)
+		return out, true
+	}
+	return nil, false
+}
+
+// tryEncodeCollectionInsertBatchBSONColumnarZstdTo attempts to encode a
+// uniform-schema BSON insert batch using payload version 6 (lossless
+// BSON-columnar layout + pooled 32 KiB Zstd SpeedFastest).
+func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection string, ordered []CollectionDocument, rawTotal int) ([]byte, bool) {
+	s := acquireBSONColumnarScratch()
+	defer releaseBSONColumnarScratch(s)
+	body, ok := buildBSONColumnarBody(s, collection, ordered, rawTotal)
+	if !ok {
+		return nil, false
+	}
+	bodyLen := len(body)
+
 	enc, _ := collectionBatchColumnarZstdEncPool.Get().(*zstd.Encoder)
 	if enc == nil {
 		return nil, false
@@ -458,7 +520,7 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 
 	if cap(dst) >= collectionBatchS2HeaderSize+bodyLen {
 		out := dst[:collectionBatchS2HeaderSize]
-		out = enc.EncodeAll(s.body, out)
+		out = enc.EncodeAll(body, out)
 		if len(out) <= rawTotal-rawTotal/8 {
 			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionBSONColumnarZstd)
 			binary.LittleEndian.PutUint32(out[2:6], uint32(bodyLen))
@@ -469,7 +531,7 @@ func tryEncodeCollectionInsertBatchBSONColumnarZstdTo(dst []byte, collection str
 
 	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, bodyLen)
 	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
-	comp := enc.EncodeAll(s.body, (*compBuf)[:0])
+	comp := enc.EncodeAll(body, (*compBuf)[:0])
 	*compBuf = comp
 
 	outLen := collectionBatchS2HeaderSize + len(comp)
