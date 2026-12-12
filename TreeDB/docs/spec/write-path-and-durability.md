@@ -1465,7 +1465,7 @@ Before launching parallel full dependency `stableio.SyncFile` calls in
 `StableResourceSet.SyncThrough()` (or before overlapping dependency sync with
 staged leaf-generation manifest sync), when `durabilitycut` is disabled,
 eligible unsynced append-file tokens also execute a coordinated Linux
-`SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER` writeback-completion
+`SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER` writeback-completion
 phase (`stableio.WaitWriteback` / `StableResourceSet.WaitWritebackThrough()`)
 so delayed-allocation extent conversion finishes across all files before any
 `fsync` enters ext4 JBD2.
