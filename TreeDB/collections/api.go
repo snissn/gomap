@@ -4452,6 +4452,37 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		}
 		return buildSystemDeltaIterator(updates)
 	}
+	isReplay := commandWALIntent != nil
+	var (
+		preCountCoord  *collectionSchemaCoordinator
+		preCountSeq    uint64
+		preCountActive bool
+	)
+	if !isReplay {
+		if existingCoord := existingCollectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); existingCoord != nil {
+			preCountCoord = existingCoord
+			preCountSeq = existingCoord.liveDocCount.beginCreateEmpty()
+			preCountActive = true
+		}
+	}
+	finishCreateCount := func(freshSuccess bool) {
+		if freshSuccess && !isReplay {
+			if colCoord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); colCoord != nil {
+				colCoord.liveDocCount.endCreateEmpty(preCountSeq, preCountActive)
+				preCountCoord = nil
+				return
+			}
+		}
+		if preCountCoord != nil {
+			preCountCoord.liveDocCount.abortCreateEmpty(preCountActive)
+			preCountCoord = nil
+		}
+	}
+	defer func() {
+		if preCountCoord != nil {
+			preCountCoord.liveDocCount.abortCreateEmpty(preCountActive)
+		}
+	}()
 	preflight := m.createCollectionExistingSchemaPreflight(normalized, extraPreflight)
 	if m.db.CommandWALEnabled() || commandWALIntent != nil || prepareCommandWALIntent != nil {
 		commandWALIntent, err := prepareIntent()
@@ -4473,10 +4504,12 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		})
 		if err != nil {
 			if errors.Is(err, errCreateCollectionNoopExistingSchema) {
+				finishCreateCount(false)
 				return normalized.copy(), true, nil
 			}
 			return nil, false, err
 		}
+		finishCreateCount(true)
 		return normalized.copy(), false, nil
 	}
 	if len(ordered) == 0 {
@@ -4520,11 +4553,13 @@ func (m *CollectionManager) createCollectionWithPreparedCommandWALIntent(normali
 		})
 	}
 	if errors.Is(err, errCreateCollectionNoopExistingSchema) {
+		finishCreateCount(false)
 		return normalized.copy(), true, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
+	finishCreateCount(true)
 	return normalized.copy(), false, nil
 }
 
