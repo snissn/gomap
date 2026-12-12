@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,6 +143,8 @@ type insertBatchPlanScratch struct {
 
 	secondaryKeyArenas [][]byte
 	nextSecondaryArena int
+	secondaryKeys      [][]byte
+	secondaryRadixTmp  [][]byte
 }
 
 var insertBatchPlanScratchPool sync.Pool
@@ -298,6 +301,18 @@ func releaseInsertBatchPlanScratch(s *insertBatchPlanScratch) {
 		}
 	}
 	s.nextSecondaryArena = 0
+	if cap(s.secondaryKeys) > insertBatchPlanScratchMaxValueRefs {
+		s.secondaryKeys = nil
+	} else if s.secondaryKeys != nil {
+		clear(s.secondaryKeys[:cap(s.secondaryKeys)])
+		s.secondaryKeys = s.secondaryKeys[:0]
+	}
+	if cap(s.secondaryRadixTmp) > insertBatchPlanScratchMaxValueRefs {
+		s.secondaryRadixTmp = nil
+	} else if s.secondaryRadixTmp != nil {
+		clear(s.secondaryRadixTmp[:cap(s.secondaryRadixTmp)])
+		s.secondaryRadixTmp = s.secondaryRadixTmp[:0]
+	}
 	insertBatchPlanScratchPool.Put(s)
 }
 
@@ -1056,7 +1071,7 @@ func (p insertBatchPlanner) planIndexStateAndUniqueProbesWithScratch(items []ins
 		}
 	}
 	format := normalizedDocumentFormat(p.options.documentFormat)
-	if len(items) >= 2048 && p.options.typedProjection == nil && (format == DocumentFormatJSON || format == DocumentFormatBSON) {
+	if len(items) >= 2048 && p.options.typedProjection == nil && (format == DocumentFormatJSON || format == DocumentFormatBSON || (format == DocumentFormatTemplateV1 && p.options.templateResolver != nil)) {
 		if workers := min(runtime.GOMAXPROCS(0), 6); workers > 1 && len(items)/workers >= 512 {
 			return p.planIndexStateAndUniqueProbesParallel(items, runtimes, scratch, format, hasUnique, uniqueProbes, workers)
 		}
@@ -1149,6 +1164,12 @@ func (p insertBatchPlanner) planIndexStateAndUniqueProbesParallel(
 	}
 	shardProbes := make([][]uniqueProbeCandidate, workers)
 	shardErrs := make([]error, workers)
+	workerOpts := p.options
+	if format == DocumentFormatTemplateV1 && workerOpts.templateResolver != nil {
+		if _, ok := workerOpts.templateResolver.(*lockedTemplateV1Resolver); !ok {
+			workerOpts.templateResolver = &lockedTemplateV1Resolver{delegate: workerOpts.templateResolver}
+		}
+	}
 	chunkSize := (len(items) + workers - 1) / workers
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -1167,6 +1188,8 @@ func (p insertBatchPlanner) planIndexStateAndUniqueProbesParallel(
 			enc.buf = enc.buf[:0]
 		}
 		enc.scratch = enc.scratch[:0]
+		enc.tplRootPlan.reset(false)
+		enc.bsonFieldPlan.reset()
 		if cap(enc.states) < valueRefsNeed {
 			enc.states = make([][][]byte, 0, valueRefsNeed)
 		} else {
@@ -1188,11 +1211,14 @@ func (p insertBatchPlanner) planIndexStateAndUniqueProbesParallel(
 			for i := start; i < end; i++ {
 				var state orderedDocumentIndexState
 				var err error
-				if format == DocumentFormatJSON {
+				switch format {
+				case DocumentFormatJSON:
 					jsonRows++
-					state, err = orderedJSONIndexStateForDocumentWithArena(items[i].document, runtimes, p.options, enc)
-				} else {
-					state, err = bsonOrderedIndexStateForDocumentWithArena(items[i].document, runtimes, p.options, enc)
+					state, err = orderedJSONIndexStateForDocumentWithArena(items[i].document, runtimes, workerOpts, enc)
+				case DocumentFormatTemplateV1:
+					state, err = templateV1OrderedIndexStateForDocumentWithArena(items[i].document, runtimes, workerOpts, enc)
+				default:
+					state, err = bsonOrderedIndexStateForDocumentWithArena(items[i].document, runtimes, workerOpts, enc)
 				}
 				if err != nil {
 					if jsonRows > 0 {
@@ -1328,14 +1354,17 @@ func (p insertBatchPlanner) singleItemIndexStateAndUniqueProbeRuns(item *insertB
 }
 
 func sortUniqueProbeCandidates(candidates []uniqueProbeCandidate) {
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].indexName != candidates[j].indexName {
-			return candidates[i].indexName < candidates[j].indexName
+	slices.SortFunc(candidates, func(a, b uniqueProbeCandidate) int {
+		if a.indexName != b.indexName {
+			if a.indexName < b.indexName {
+				return -1
+			}
+			return 1
 		}
-		if cmp := compareIndexValuePrefixEncoded(candidates[i].encodedValue, candidates[j].encodedValue); cmp != 0 {
-			return cmp < 0
+		if cmp := compareIndexValuePrefixEncoded(a.encodedValue, b.encodedValue); cmp != 0 {
+			return cmp
 		}
-		return bytes.Compare(candidates[i].documentID, candidates[j].documentID) < 0
+		return bytes.Compare(a.documentID, b.documentID)
 	})
 }
 
@@ -2208,7 +2237,12 @@ func (p insertBatchPlanner) emitSecondaryRuns(plan *insertBatchPlan, items []ins
 			continue
 		}
 
-		keys := make([][]byte, 0, entryCount)
+		var keys [][]byte
+		if plan.scratch != nil && cap(plan.scratch.secondaryKeys) >= entryCount {
+			keys = plan.scratch.secondaryKeys[:0]
+		} else {
+			keys = make([][]byte, 0, entryCount)
+		}
 		arenaIdx := -1
 		if plan.scratch != nil {
 			arenaIdx = plan.scratch.nextSecondaryArena
@@ -2221,6 +2255,10 @@ func (p insertBatchPlanner) emitSecondaryRuns(plan *insertBatchPlan, items []ins
 				keyArena, key, err = appendIndexEntryKeyForValueType(keyArena, runtime.def.valueType, encoded, items[idx].id)
 				if err != nil {
 					plan.scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
+					if plan.scratch != nil {
+						clear(keys)
+						plan.scratch.secondaryKeys = keys[:0]
+					}
 					resetCollectionRunTables(plan.runs)
 					return err
 				}
@@ -2229,18 +2267,34 @@ func (p insertBatchPlanner) emitSecondaryRuns(plan *insertBatchPlan, items []ins
 		}
 		plan.scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
 		if len(keys) == 0 {
+			if plan.scratch != nil {
+				plan.scratch.secondaryKeys = keys[:0]
+			}
 			continue
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			return bytes.Compare(keys[i], keys[j]) < 0
-		})
+		var radixTmp [][]byte
+		if plan.scratch != nil {
+			radixTmp = plan.scratch.secondaryRadixTmp
+		}
+		radixTmp = sortSecondaryByteKeysRadix(keys, radixTmp)
+		if plan.scratch != nil {
+			plan.scratch.secondaryRadixTmp = radixTmp[:0]
+		}
 		table := newCollectionRunTable(len(keys))
 		if err := applyCollectionRunEntries(table, len(keys), func(i int) (key, value []byte, err error) {
 			return keys[i], nil, nil
 		}); err != nil {
+			if plan.scratch != nil {
+				clear(keys)
+				plan.scratch.secondaryKeys = keys[:0]
+			}
 			resetCollectionRunTable(table)
 			resetCollectionRunTables(plan.runs)
 			return err
+		}
+		if plan.scratch != nil {
+			clear(keys)
+			plan.scratch.secondaryKeys = keys[:0]
 		}
 		table.Freeze()
 		run := collectionRootRun{
