@@ -5352,7 +5352,9 @@ B/A/A/B public evidence; no helper result replaces performance qualification.
 `stableio/TestBeginWritebackRangeAndErrors` covers zero/overflow, EINTR, optional
 unavailability, real errors and allocation-free hint bookkeeping. Linux
 `TestBeginWritebackLinuxReadOnlyAndClosed` exercises actual descriptor errors.
-`rootpublication/TestStableResourceBeginWritebackSelectionAndFullSync` covers
+`rootpublication/TestStableResourceSetWaitWritebackThroughAndTwoPhaseSync` covers
+coordinated 2-phase writeback wait before parallel `SyncThrough` with zero
+durability credit; `rootpublication/TestStableResourceBeginWritebackSelectionAndFullSync` covers
 static default selection/exclusion, no durability credit and unchanged physical
 sync observers. `TestStableResourceWritebackCoalescedImportClonePinnedFrontier`
 checks greatest-frontier forwarding and retained identity through import/clone

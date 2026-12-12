@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 	"hash/fnv"
 	"os"
 	"sort"
@@ -4088,6 +4089,7 @@ func CloneStableResourceSetForLogicalObligationsWithWork(source *StableResourceS
 					if constructErr == nil {
 						cloned.syncedFrontier = cloneDurableFrontier(token.syncedFrontier)
 						cloned.hasSyncedFrontier = token.hasSyncedFrontier
+						cloned.writebackEligible = token.writebackEligible
 						if cloned.hasSyncedFrontier {
 							cloned.metrics.physicalFileSyncs.Store(1)
 						}
@@ -4395,10 +4397,92 @@ func (set *StableResourceSet) FlushThrough() error {
 	return errors.Join(errs...)
 }
 
-// SyncThrough persists every pinned resource through the greatest frontier
-// retained by this set.
-func (set *StableResourceSet) SyncThrough() error {
-	if set == nil {
+type stableResourceSyncItem struct {
+	token    *StableResourceToken
+	frontier DurableFrontier
+}
+
+func waitStableResourceWritebackItems(items []stableResourceSyncItem) error {
+	if len(items) == 0 || durabilitycut.Enabled() {
+		return nil
+	}
+	type wbTarget struct {
+		token *StableResourceToken
+		file  *os.File
+		bytes uint64
+	}
+	var inlineTargets [8]wbTarget
+	targets := inlineTargets[:0]
+	for _, item := range items {
+		file, bytes := item.token.writebackWaitTarget(item.frontier)
+		if file == nil || bytes == 0 {
+			continue
+		}
+		merged := false
+		for i := range targets {
+			if targets[i].file == file || targets[i].token.identity == item.token.identity {
+				if bytes > targets[i].bytes {
+					targets[i].bytes = bytes
+				}
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			targets = append(targets, wbTarget{token: item.token, file: file, bytes: bytes})
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	var errs []error
+	// Phase 1a: kick async writeback for all dirty tails so every file enters
+	// the storage queue simultaneously before any blocking wait.
+	for _, target := range targets {
+		if err := stableio.BeginWriteback(target.file, target.bytes); err != nil {
+			errs = append(errs, fmt.Errorf("begin writeback stable resource %+v: %w", target.token.logicalKey(), err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	// Phase 1b: wait for dirty page writeback and delayed-allocation extent
+	// conversion to complete across all files (without issuing disk flush
+	// barriers) so subsequent parallel SyncFile calls coalesce into one ext4
+	// JBD2 commit instead of serializing across staggered transactions.
+	if len(targets) == 1 {
+		if err := stableio.WaitWriteback(targets[0].file, targets[0].bytes); err != nil {
+			return fmt.Errorf("wait writeback stable resource %+v: %w", targets[0].token.logicalKey(), err)
+		}
+		return nil
+	}
+	targetErrs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	wg.Add(len(targets))
+	for i, target := range targets {
+		go func(idx int, t wbTarget) {
+			defer wg.Done()
+			if err := stableio.WaitWriteback(t.file, t.bytes); err != nil {
+				targetErrs[idx] = fmt.Errorf("wait writeback stable resource %+v: %w", t.token.logicalKey(), err)
+			}
+		}(i, target)
+	}
+	wg.Wait()
+	for _, err := range targetErrs {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// WaitWritebackThrough optionally initiates and waits for dirty page writeback
+// (including delayed-allocation extent conversion) across all unsynced eligible
+// pinned resources without issuing disk flush barriers or claiming durability
+// credit. Callers that immediately follow with SyncThroughAfterWriteback avoid
+// repeating the writeback-wait pass.
+func (set *StableResourceSet) WaitWritebackThrough() error {
+	if set == nil || durabilitycut.Enabled() {
 		return nil
 	}
 	set.mu.Lock()
@@ -4406,11 +4490,7 @@ func (set *StableResourceSet) SyncThrough() error {
 	if ResourceOwnerState(set.owner.Load()) == ResourceOwnerReleased {
 		return ErrResourceOwnership
 	}
-	type syncItem struct {
-		token    *StableResourceToken
-		frontier DurableFrontier
-	}
-	var inlineItems [8]syncItem
+	var inlineItems [8]stableResourceSyncItem
 	items := inlineItems[:0]
 	var errs []error
 	set.rangeEntriesLocked(func(entry *stableResourceEntry) bool {
@@ -4419,7 +4499,47 @@ func (set *StableResourceSet) SyncThrough() error {
 			errs = append(errs, ErrResourceOwnership)
 			return true
 		}
-		items = append(items, syncItem{token: token, frontier: entry.frontier})
+		items = append(items, stableResourceSyncItem{token: token, frontier: entry.frontier})
+		return true
+	})
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return waitStableResourceWritebackItems(items)
+}
+
+// SyncThrough persists every pinned resource through the greatest frontier
+// retained by this set.
+func (set *StableResourceSet) SyncThrough() error {
+	return set.syncThroughWithWriteback(true)
+}
+
+// SyncThroughAfterWriteback persists every pinned resource through the greatest
+// frontier retained by this set when the caller has already completed
+// WaitWritebackThrough immediately beforehand.
+func (set *StableResourceSet) SyncThroughAfterWriteback() error {
+	return set.syncThroughWithWriteback(false)
+}
+
+func (set *StableResourceSet) syncThroughWithWriteback(waitWriteback bool) error {
+	if set == nil {
+		return nil
+	}
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if ResourceOwnerState(set.owner.Load()) == ResourceOwnerReleased {
+		return ErrResourceOwnership
+	}
+	var inlineItems [8]stableResourceSyncItem
+	items := inlineItems[:0]
+	var errs []error
+	set.rangeEntriesLocked(func(entry *stableResourceEntry) bool {
+		token := activeEntryToken(*entry)
+		if token == nil {
+			errs = append(errs, ErrResourceOwnership)
+			return true
+		}
+		items = append(items, stableResourceSyncItem{token: token, frontier: entry.frontier})
 		return true
 	})
 	canParallel := len(items) > 1 && !durabilitycut.Enabled()
@@ -4436,11 +4556,17 @@ func (set *StableResourceSet) SyncThrough() error {
 		}
 	}
 	if canParallel {
+		if waitWriteback {
+			if err := waitStableResourceWritebackItems(items); err != nil {
+				errs = append(errs, err)
+				return errors.Join(errs...)
+			}
+		}
 		itemErrs := make([]error, len(items))
 		var wg sync.WaitGroup
 		wg.Add(len(items))
 		for i, item := range items {
-			go func(idx int, it syncItem) {
+			go func(idx int, it stableResourceSyncItem) {
 				defer wg.Done()
 				if err := it.token.syncThrough(it.frontier); err != nil {
 					itemErrs[idx] = fmt.Errorf("sync stable resource %+v: %w", it.token.logicalKey(), err)

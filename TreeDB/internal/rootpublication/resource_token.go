@@ -502,6 +502,7 @@ type StableResourceToken struct {
 	sync               resourceOperation
 	syncedFrontier     DurableFrontier
 	hasSyncedFrontier  bool
+	writebackEligible  bool
 	onRelease          func()
 	releaseObservation *IdentityPinRegistry
 	observationCleanup *resourcePinnedBacking
@@ -645,6 +646,7 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 		return nil, err
 	}
 	flush := spec.FlushThrough
+	writebackEligible := false
 	if flush == nil {
 		// Concrete producers already drained userspace buffers. Selected append
 		// mappings may initiate writeback before the unchanged full sync pass.
@@ -655,6 +657,7 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 			((spec.Kind == ResourceValueLog && spec.Reachability == ReachabilityValueLogPointer) ||
 				(spec.Kind == ResourceOuterLeafLog && spec.Reachability == ReachabilityOuterLeafRawPointer)) {
 			flush = beginResourceWriteback
+			writebackEligible = true
 		}
 	}
 	syncThrough := spec.SyncThrough
@@ -672,7 +675,7 @@ func initializeStableResourceToken(spec StableResourceSpec, normalized []StableL
 		identity: identity, frontier: cloneDurableFrontier(spec.Frontier), digest: spec.Digest,
 		reachability: spec.Reachability, logicalObligations: logicalObligations,
 		stability: stability, namespace: spec.Namespace, pinned: pinned, pinnedRefs: pinnedRefs,
-		flush: flush, sync: syncThrough, onRelease: spec.OnRelease, identityPin: identityPin,
+		flush: flush, sync: syncThrough, writebackEligible: writebackEligible, onRelease: spec.OnRelease, identityPin: identityPin,
 		releaseObservation: spec.releaseObservation, physicalBacking: spec.physicalBacking, ownedOperations: spec.OwnedOperations,
 	}
 	if spec.ContentSynced {
@@ -766,7 +769,7 @@ func (token *StableResourceToken) cloneSharedPinnedDirectory(logicalLane, resour
 		directory: directory,
 		stability: token.stability, namespace: token.namespace, pinned: token.pinned, pinnedRefs: token.pinnedRefs,
 		flush: token.flush, sync: token.sync,
-		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier,
+		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier, writebackEligible: token.writebackEligible,
 		onRelease: onRelease, identityPin: identityPin, physicalBacking: token.physicalBacking, observationCleanup: observation,
 	}
 	cloned.diagnostics = token.diagnostics
@@ -827,6 +830,22 @@ func (token *StableResourceToken) flushThrough(frontier DurableFrontier) error {
 	token.metrics.flushes.Add(1)
 	token.metrics.flushNanos.Add(uint64(time.Since(started)))
 	return err
+}
+
+func (token *StableResourceToken) writebackWaitTarget(frontier DurableFrontier) (*os.File, uint64) {
+	if token == nil || token.released.Load() {
+		return nil, 0
+	}
+	if token.hasSyncedFrontier && durableFrontierCovers(token.syncedFrontier, frontier) {
+		return nil, 0
+	}
+	if token.importedSource != nil {
+		return token.importedSource.writebackWaitTarget(frontier)
+	}
+	if !token.writebackEligible || token.ownedOperations != nil || token.pinned == nil || frontier.Bytes == 0 {
+		return nil, 0
+	}
+	return token.pinned, frontier.Bytes
 }
 
 func (token *StableResourceToken) SyncThrough() error {

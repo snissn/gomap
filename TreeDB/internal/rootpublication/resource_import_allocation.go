@@ -83,7 +83,7 @@ func newImportedResourceToken(owner *retainedalloc.Owner, source *StableResource
 	token := &StableResourceToken{metadata: allocation, obligationBacking: obligations, physicalBacking: physical, importedSource: source, directory: directory,
 		kind: ResourceKind(strings.Clone(string(source.kind))), logicalLane: strings.Clone(lane), resourceID: strings.Clone(id), diagnosticPath: strings.Clone(path), generation: source.generation,
 		identity: source.identity, frontier: cloneDurableFrontier(frontier), digest: source.digest, reachability: ReachabilityField(strings.Clone(string(field))), logicalObligations: obligations.values,
-		stability: source.stability, namespace: source.namespace, pinned: source.pinned, pinnedRefs: &physical.refs, syncedFrontier: cloneDurableFrontier(source.syncedFrontier), hasSyncedFrontier: source.hasSyncedFrontier}
+		stability: source.stability, namespace: source.namespace, pinned: source.pinned, pinnedRefs: &physical.refs, syncedFrontier: cloneDurableFrontier(source.syncedFrontier), hasSyncedFrontier: source.hasSyncedFrontier, writebackEligible: source.writebackEligible}
 	token.identity.Platform = strings.Clone(source.identity.Platform)
 	token.owner.Store(uint32(ResourceOwnerToken))
 	token.metrics.registeredNanos = source.metrics.registeredNanos

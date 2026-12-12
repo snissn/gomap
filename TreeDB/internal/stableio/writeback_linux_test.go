@@ -25,6 +25,9 @@ func TestBeginWritebackLinuxReadOnlyAndClosed(t *testing.T) {
 	if err := BeginWriteback(file, 4); err != nil {
 		t.Fatalf("read-only hint=%v", err)
 	}
+	if err := WaitWriteback(file, 4); err != nil {
+		t.Fatalf("read-only wait hint=%v", err)
+	}
 	if err := SyncFile(file); err != nil {
 		t.Fatalf("read-only full sync=%v", err)
 	}
@@ -33,5 +36,8 @@ func TestBeginWritebackLinuxReadOnlyAndClosed(t *testing.T) {
 	}
 	if err := BeginWriteback(file, 4); !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("closed hint=%v", err)
+	}
+	if err := WaitWriteback(file, 4); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("closed wait hint=%v", err)
 	}
 }
