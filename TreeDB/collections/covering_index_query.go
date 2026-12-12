@@ -191,6 +191,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 }
 
 type coveringIndexVisitFn func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error
+type coveringIndexSkipVisitFn func(indexName string, start, end []byte, visit func(key []byte) (nextSeek []byte, cont bool, err error)) error
 
 func (c *Collection) runNativeCoveringIndexQuery(ctx context.Context, req CoveringIndexQueryRequest) (res CoveringIndexQueryResult, resultErr error) {
 	r, err := c.nativeJSON.Capture(c.name)
@@ -208,8 +209,10 @@ func (c *Collection) runNativeCoveringIndexQuery(ctx context.Context, req Coveri
 	if r.collection == nil {
 		return res, backenddb.ErrNativeSemanticUnsupported
 	}
-	return runCoveringIndexQueryAtSnapshot(ctx, req, r.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
+	return runCoveringIndexQueryAtSnapshotWithSkip(ctx, req, r.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
 		return visitNativeReadSecondaryIndexRangeLocked(ctx, r, indexName, start, end, desc, visit)
+	}, func(indexName string, start, end []byte, visit func(key []byte) ([]byte, bool, error)) error {
+		return visitNativeReadSecondaryIndexRangeSkipLocked(ctx, r, indexName, start, end, visit)
 	})
 }
 
@@ -237,12 +240,18 @@ func (c *Collection) runLegacyCoveringIndexQuery(ctx context.Context, req Coveri
 	if parRes, ok, parErr := tryRunParallelLegacyInt64GroupByLocked(ctx, snap, catalog, domain, req); ok || parErr != nil {
 		return parRes, parErr
 	}
-	return runCoveringIndexQueryAtSnapshot(ctx, req, catalog.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
+	return runCoveringIndexQueryAtSnapshotWithSkip(ctx, req, catalog.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
 		return visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, domain, indexName, start, end, desc, visit)
+	}, func(indexName string, start, end []byte, visit func(key []byte) ([]byte, bool, error)) error {
+		return visitLegacySecondaryIndexRangeSkipWithSnapshotLocked(ctx, snap, catalog, domain, indexName, start, end, visit)
 	})
 }
 
 func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQueryRequest, meta CollectionMeta, visitRange coveringIndexVisitFn) (CoveringIndexQueryResult, error) {
+	return runCoveringIndexQueryAtSnapshotWithSkip(ctx, req, meta, visitRange, nil)
+}
+
+func runCoveringIndexQueryAtSnapshotWithSkip(ctx context.Context, req CoveringIndexQueryRequest, meta CollectionMeta, visitRange coveringIndexVisitFn, visitSkip coveringIndexSkipVisitFn) (CoveringIndexQueryResult, error) {
 	idx, ok := findIndex(meta.Indexes, req.IndexName)
 	if !ok {
 		return CoveringIndexQueryResult{}, fmt.Errorf("collections: index %q not found", req.IndexName)
@@ -377,6 +386,97 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 		orderedAdjacent := targetComp == len(req.Prefix) || (numComponents == 1 && targetComp == 0)
 		var lastVal CoveringIndexValue
 		hasLast := false
+		if orderedAdjacent {
+			// B-tree skip-scan (DISTINCT_SCAN): after reading the first entry
+			// for an encoded component value, seek directly past all duplicate
+			// document IDs sharing that prefix instead of scanning linearly.
+			var nextSeekBuf []byte
+			if visitSkip != nil {
+				err = visitSkip(idx.Name, start, end, func(key []byte) ([]byte, bool, error) {
+					if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+						return nil, false, ErrCoveringIndexScanLimitExceeded
+					}
+					res.Diagnostics.IndexEntriesScanned++
+					v, prefixEnd, hasComp, decErr := decodeSecondaryIndexKeyTargetWithPrefixEnd(idx, key, targetComp)
+					if decErr != nil {
+						return nil, false, decErr
+					}
+					if !hasComp {
+						return nil, true, nil
+					}
+					if !(req.DistinctExcludeMissing && v.Kind == ProjectedScalarMissing) {
+						if !hasLast || !lastVal.equal(v) {
+							lastVal = v
+							hasLast = true
+							res.DistinctValues = append(res.DistinctValues, v)
+							if req.Limit > 0 && len(res.DistinctValues) >= req.Limit {
+								return nil, false, nil
+							}
+						}
+					}
+					nextKey, ok := incrementIndexKeyPrefix(nextSeekBuf, key[:prefixEnd])
+					if !ok {
+						return nil, false, nil
+					}
+					nextSeekBuf = nextKey
+					return nextSeekBuf, true, nil
+				})
+				return res, err
+			}
+			// Legacy snapshot skip-scan: reuse the already-held snapshot & lock
+			// and seek one distinct prefix per range call.
+			curStart := start
+			for {
+				if ctx != nil {
+					if cerr := ctx.Err(); cerr != nil {
+						return res, cerr
+					}
+				}
+				foundAny := false
+				shouldStop := false
+				var nextKey []byte
+				err = visitRange(idx.Name, curStart, end, false, func(key []byte) (bool, error) {
+					if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+						return false, ErrCoveringIndexScanLimitExceeded
+					}
+					res.Diagnostics.IndexEntriesScanned++
+					v, prefixEnd, hasComp, decErr := decodeSecondaryIndexKeyTargetWithPrefixEnd(idx, key, targetComp)
+					if decErr != nil {
+						return false, decErr
+					}
+					if !hasComp {
+						return true, nil
+					}
+					foundAny = true
+					if !(req.DistinctExcludeMissing && v.Kind == ProjectedScalarMissing) {
+						if !hasLast || !lastVal.equal(v) {
+							lastVal = v
+							hasLast = true
+							res.DistinctValues = append(res.DistinctValues, v)
+							if req.Limit > 0 && len(res.DistinctValues) >= req.Limit {
+								shouldStop = true
+								return false, nil
+							}
+						}
+					}
+					var ok bool
+					nextKey, ok = incrementIndexKeyPrefix(nextSeekBuf, key[:prefixEnd])
+					if !ok {
+						shouldStop = true
+					} else {
+						nextSeekBuf = nextKey
+					}
+					return false, nil
+				})
+				if err != nil || !foundAny || shouldStop {
+					return res, err
+				}
+				if len(end) > 0 && bytes.Compare(nextKey, end) >= 0 {
+					return res, nil
+				}
+				curStart = nextKey
+			}
+		}
 		var seen []CoveringIndexValue
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
@@ -392,18 +492,6 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 			}
 			v := vals[targetComp]
 			if req.DistinctExcludeMissing && v.Kind == ProjectedScalarMissing {
-				return true, nil
-			}
-			if orderedAdjacent {
-				if hasLast && lastVal.equal(v) {
-					return true, nil
-				}
-				lastVal = v
-				hasLast = true
-				res.DistinctValues = append(res.DistinctValues, v)
-				if req.Limit > 0 && len(res.DistinctValues) >= req.Limit {
-					return false, nil
-				}
 				return true, nil
 			}
 			for _, prev := range seen {
@@ -611,6 +699,141 @@ func (c *Collection) visitNativeSecondaryIndexRange(
 	return visitNativeReadSecondaryIndexRangeLocked(ctx, r, indexName, start, end, desc, visit)
 }
 
+func decodeSecondaryIndexKeyTargetWithPrefixEnd(idx IndexDefinition, key []byte, targetComp int) (CoveringIndexValue, int, bool, error) {
+	if idx.ValueType == IndexValueBSONOrderedV2 {
+		offset := 0
+		comp := 0
+		for offset < len(key) && key[offset] != bsonIndexKeyDocumentIDSuffixMarkerV2 {
+			val, consumed, err := decodeBSONIndexKeyValueV2(key[offset:])
+			if err != nil {
+				return CoveringIndexValue{}, 0, false, err
+			}
+			offset += consumed
+			if comp == targetComp {
+				return val, offset, true, nil
+			}
+			comp++
+		}
+		if comp == 0 {
+			return CoveringIndexValue{}, 0, false, errBSONIndexKeyV2Malformed
+		}
+		return CoveringIndexValue{}, 0, false, nil
+	}
+	if targetComp != 0 {
+		return CoveringIndexValue{}, 0, false, nil
+	}
+	val, prefixLen, err := decodeLegacyIndexKeyComponent(idx.ValueType, key)
+	if err != nil {
+		return CoveringIndexValue{}, 0, false, err
+	}
+	if prefixLen >= len(key) {
+		return CoveringIndexValue{}, 0, false, errors.New("collections: malformed secondary index key: missing document id")
+	}
+	return val, prefixLen, true, nil
+}
+
+func incrementIndexKeyPrefix(dst, prefix []byte) ([]byte, bool) {
+	if len(prefix) == 0 {
+		return nil, false
+	}
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] < 0xff {
+			dst = append(dst[:0], prefix[:i+1]...)
+			dst[i]++
+			return dst, true
+		}
+	}
+	return nil, false
+}
+
+func visitNativeReadSecondaryIndexRangeSkipLocked(
+	ctx context.Context,
+	r *NativeJSONRead,
+	indexName string,
+	start, end []byte,
+	visit func(key []byte) (nextSeek []byte, cont bool, err error),
+) (resultErr error) {
+	domain, ok := r.collection.domains.Get("index/" + indexName)
+	if !ok {
+		return nil
+	}
+	read, err := newNativeDomainRead(domain, r.capture.Snapshot())
+	if err != nil {
+		return err
+	}
+	csc := indexRangeCursorScratchPool.Get().(*indexRangeCursorScratch)
+	charge := memtable.COWAllocationCharge(page.PageSize+1) +
+		memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{})))
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
+	if err != nil {
+		indexRangeCursorScratchPool.Put(csc)
+		return err
+	}
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	csc.physical = nativeDomainCursor{read: read, start: start, end: end}
+	readLeaf := r.cursorReadLeaf()
+	defer func() {
+		resultErr = errors.Join(resultErr, csc.physical.close())
+		indexRangeCursorScratchPool.Put(csc)
+		lease.Close()
+	}()
+	cursor := csc.cursor[:]
+	curStart, curEnd := start, end
+	forward := false
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if r.closing || r.failure != nil {
+			return backenddb.ErrClosed
+		}
+		entry, found, err := csc.physical.read.seekWithCursor(curStart, curEnd, nil, readLeaf, false, nil, &csc.physical, forward, admit)
+		if err != nil || !found {
+			return err
+		}
+		if len(entry.Key) >= len(cursor) {
+			return memtable.ErrCOWCapacity
+		}
+		n := copy(cursor, entry.Key)
+		if entry.Flags&node.FlagTombstone != 0 {
+			cursor[n] = 0
+			curStart = cursor[:n+1]
+			forward = true
+			continue
+		}
+		nextSeek, cont, err := visit(cursor[:n])
+		if err != nil || !cont {
+			return err
+		}
+		if len(nextSeek) > 0 && bytes.Compare(nextSeek, cursor[:n]) > 0 {
+			if len(curEnd) > 0 && bytes.Compare(nextSeek, curEnd) >= 0 {
+				return nil
+			}
+			if len(nextSeek) > len(cursor) {
+				return memtable.ErrCOWCapacity
+			}
+			m := copy(cursor, nextSeek)
+			curStart = cursor[:m]
+			forward = false
+		} else {
+			cursor[n] = 0
+			curStart = cursor[:n+1]
+			forward = true
+		}
+	}
+}
+
 func visitNativeReadSecondaryIndexRangeLocked(
 	ctx context.Context,
 	r *NativeJSONRead,
@@ -742,6 +965,141 @@ func (c *Collection) visitLegacySecondaryIndexRange(
 		return errCollectionNotFound
 	}
 	return visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, domain, indexName, start, end, desc, visit)
+}
+
+// visitLegacySecondaryIndexRangeSkipWithSnapshotLocked performs B-tree skip-scan
+// (DISTINCT_SCAN) over a legacy snapshot + optional buffered index runs.
+// When buffered index writes exist, it materializes the merged buffered table
+// once (not per seek) and seeks directly to each next distinct prefix.
+func visitLegacySecondaryIndexRangeSkipWithSnapshotLocked(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	domain *collectionWriteDomain,
+	indexName string,
+	start, end []byte,
+	visit func(key []byte) (nextSeek []byte, cont bool, err error),
+) error {
+	bufferedTable, err := bufferedIndexRangeTableLocked(domain, catalog.meta.Name, indexName, start, end, 0, nil)
+	if err != nil {
+		return err
+	}
+	if bufferedTable != nil {
+		defer resetCollectionRunTable(bufferedTable)
+	}
+	rootName := collectionSecondaryRootName(catalog.meta.Name, indexName)
+	curStart := start
+	var keyCopy []byte
+	for {
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+		}
+		var bufferedIt iterator.UnsafeIterator
+		if bufferedTable != nil {
+			bufferedIt = bufferedTable.NewIterator(curStart, end)
+		}
+		includeDeleted := bufferedIt != nil
+		persistedIt, err := collectionIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, curStart, end, includeDeleted, 0, nil)
+		if err != nil {
+			if bufferedIt != nil {
+				_ = bufferedIt.Close()
+			}
+			return err
+		}
+		var foundKey []byte
+		found := false
+		if bufferedIt == nil {
+			if persistedIt != nil && persistedIt.Valid() {
+				keyCopy = append(keyCopy[:0], persistedIt.UnsafeKey()...)
+				foundKey = keyCopy
+				found = true
+			}
+		} else {
+			for {
+				bValid := bufferedIt.Valid()
+				pValid := persistedIt != nil && persistedIt.Valid()
+				if !bValid && !pValid {
+					break
+				}
+				var chosenKey []byte
+				var tombstone bool
+				var advB, advP bool
+				if bValid && pValid {
+					bk := bufferedIt.UnsafeKey()
+					pk := persistedIt.UnsafeKey()
+					cmp := bytes.Compare(bk, pk)
+					if cmp == 0 {
+						chosenKey = bk
+						_, _, flags := bufferedIt.UnsafeEntry()
+						tombstone = flags&node.FlagTombstone != 0
+						advB, advP = true, true
+					} else if cmp < 0 {
+						chosenKey = bk
+						_, _, flags := bufferedIt.UnsafeEntry()
+						tombstone = flags&node.FlagTombstone != 0
+						advB = true
+					} else {
+						chosenKey = pk
+						tombstone = persistedIt.IsDeleted()
+						advP = true
+					}
+				} else if bValid {
+					chosenKey = bufferedIt.UnsafeKey()
+					_, _, flags := bufferedIt.UnsafeEntry()
+					tombstone = flags&node.FlagTombstone != 0
+					advB = true
+				} else {
+					chosenKey = persistedIt.UnsafeKey()
+					tombstone = persistedIt.IsDeleted()
+					advP = true
+				}
+				if !tombstone {
+					keyCopy = append(keyCopy[:0], chosenKey...)
+					foundKey = keyCopy
+					found = true
+					break
+				}
+				if advB {
+					bufferedIt.Next()
+				}
+				if advP {
+					persistedIt.Next()
+				}
+			}
+		}
+		var iterErr error
+		if bufferedIt != nil {
+			iterErr = bufferedIt.Error()
+			_ = bufferedIt.Close()
+		}
+		if persistedIt != nil {
+			if iterErr == nil {
+				iterErr = persistedIt.Error()
+			}
+			_ = persistedIt.Close()
+		}
+		if iterErr != nil {
+			return iterErr
+		}
+		if !found {
+			return nil
+		}
+		nextSeek, cont, verr := visit(foundKey)
+		if verr != nil || !cont {
+			return verr
+		}
+		if len(nextSeek) > 0 && bytes.Compare(nextSeek, foundKey) > 0 {
+			if len(end) > 0 && bytes.Compare(nextSeek, end) >= 0 {
+				return nil
+			}
+			curStart = nextSeek
+		} else {
+			keyCopy = append(keyCopy, 0)
+			curStart = keyCopy
+		}
+	}
 }
 
 func visitLegacySecondaryIndexRangeWithSnapshotLocked(
