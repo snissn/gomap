@@ -314,10 +314,10 @@ func isSimpleScalarTemplateV1Meta(meta CollectionMeta) bool {
 // the collection is ineligible or requires fallback to the standard transaction
 // path inside the gate.
 func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, documents [][]byte, wantStats, trustedBSON bool) (*nativeBulkInsertPreimage, error) {
-	return prepareNativeBulkInsertPreimageOwned(m, name, ids, documents, wantStats, trustedBSON, false)
+	return prepareNativeBulkInsertPreimageOwned(m, name, ids, documents, wantStats, trustedBSON, false, 0)
 }
 
-func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids, documents [][]byte, wantStats, trustedBSON, ownedValues bool) (pre *nativeBulkInsertPreimage, resultErr error) {
+func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids, documents [][]byte, wantStats, trustedBSON, ownedValues bool, ownedBackingBytes uint64) (pre *nativeBulkInsertPreimage, resultErr error) {
 	if m == nil || m.db == nil || len(ids) <= 1 || len(ids) != len(documents) {
 		return nil, nil
 	}
@@ -765,9 +765,10 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 				if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
 					asyncPrimaryAdmitted = extraCharge
 					if ownedValues {
-						// Zero-copy rawInline bulk run takes ~30us inline: skip
-						// valArena allocation, 1 GiB memmove, and extra goroutine.
-						asyncPrebuiltPrimary = memtable.BuildCOWPrebuiltBulkOwnedValues(primary, payloadCharge)
+						// Zero-copy rawInline bulk run takes ~30us inline when
+						// ownedBackingBytes fits within payloadCharge; oversized
+						// backing buffers fall back to right-sized valArena copy.
+						asyncPrebuiltPrimary = memtable.BuildCOWPrebuiltBulkOwnedValues(primary, payloadCharge, ownedBackingBytes)
 						asyncPrimaryJoined = true
 					} else {
 						asyncPrimaryDone = make(chan struct{})

@@ -13389,13 +13389,13 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 // InsertBatchValidatedBSONOwned is like InsertBatchValidatedBSON, except the
 // caller transfers immutable ownership of documents' backing buffer whenever
 // consumedOwned returns true.
-func (c *Collection) InsertBatchValidatedBSONOwned(ids, documents [][]byte) ([][]byte, bool, error) {
+func (c *Collection) InsertBatchValidatedBSONOwned(ids, documents [][]byte, ownedBackingBytes uint64) ([][]byte, bool, error) {
 	if c.RLSEnabled() {
 		return nil, false, ErrRLSMissingPrincipal
 	}
 	if c != nil && c.nativeJSON != nil {
 		var consumed bool
-		res, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, true, false, true, nil, &consumed)
+		res, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, true, false, true, nil, &consumed, ownedBackingBytes)
 		return res, consumed, err
 	}
 	res, err := c.InsertBatchValidatedBSON(ids, documents)
@@ -13460,7 +13460,7 @@ func (c *Collection) InsertBatchValidatedBSONWithJournalReceipt(ids, documents [
 // InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt is like
 // InsertBatchValidatedBSONNoResultIDsWithJournalReceipt, except it returns
 // consumedOwned=true if documents' backing buffer was adopted zero-copy.
-func (c *Collection) InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt(ids, documents [][]byte) (completion backenddb.NativeJournalCompletion, consumedOwned bool, err error) {
+func (c *Collection) InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt(ids, documents [][]byte, ownedBackingBytes uint64) (completion backenddb.NativeJournalCompletion, consumedOwned bool, err error) {
 	if c.RLSEnabled() {
 		return completion, false, ErrRLSMissingPrincipal
 	}
@@ -13468,11 +13468,11 @@ func (c *Collection) InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt(
 		return completion, false, errCollectionNil
 	}
 	if c.nativeJSON == nil || c.manager == nil || !c.manager.CanShareStandaloneJournalBoundary() || len(ids) == 0 {
-		consumedOwned, err = c.InsertBatchValidatedBSONOwnedNoResultIDs(ids, documents)
+		consumedOwned, err = c.InsertBatchValidatedBSONOwnedNoResultIDs(ids, documents, ownedBackingBytes)
 		return
 	}
 	journal := nativeOperationJournal{requested: true}
-	_, err = c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, &journal, &consumedOwned)
+	_, err = c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, &journal, &consumedOwned, ownedBackingBytes)
 	completion = journal.completion
 	if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
 		completion = backenddb.NativeJournalCompletion{}
@@ -13685,7 +13685,7 @@ func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, err
 // InsertBatch or InsertBatchValidatedBSON.
 // NativewireInsertBatchOwnedNoResultIDs is like NativewireInsertBatchNoResultIDs,
 // returning consumedOwned=true if documents' backing buffer was adopted zero-copy.
-func (c *Collection) NativewireInsertBatchOwnedNoResultIDs(ids, documents [][]byte, trustedValidBSON bool) (bool, error) {
+func (c *Collection) NativewireInsertBatchOwnedNoResultIDs(ids, documents [][]byte, trustedValidBSON bool, ownedBackingBytes uint64) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
@@ -13694,7 +13694,7 @@ func (c *Collection) NativewireInsertBatchOwnedNoResultIDs(ids, documents [][]by
 			return false, errors.New("collections: trusted BSON insert requires BSON document format")
 		}
 		var consumed bool
-		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, false, true, nil, &consumed)
+		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, false, true, nil, &consumed, ownedBackingBytes)
 		return consumed, err
 	}
 	return false, c.NativewireInsertBatchNoResultIDs(ids, documents, trustedValidBSON)

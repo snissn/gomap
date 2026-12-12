@@ -209,7 +209,12 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 // and copying valArena while retaining the exact payloadCharge budget bound.
 // Falls back to BuildCOWPrebuiltBulk when any entry requires metadata or zero-copy
 // string aliasing is disabled.
-func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge uint64) *COWPrebuiltBulk {
+// ownedBackingBytes, when > 0, is the full capacity of the shared backing
+// buffer (e.g., wire request body) that rawInline aliases would keep alive.
+// Zero-copy adoption proceeds only when cowAllocation(ownedBackingBytes) fits
+// within the value portion of payloadCharge; oversized/reused buffers fall back
+// to BuildCOWPrebuiltBulk so retained memory never exceeds COW budget admission.
+func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge, ownedBackingBytes uint64) *COWPrebuiltBulk {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -226,12 +231,24 @@ func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge uint64
 		totalKeyBytes += kLen
 		perKeyAdmitted += cowAllocation(kLen)
 	}
-	var keyArena []byte
+	keySide := perKeyAdmitted
+	useKeyArena := false
 	if totalKeyBytes > 0 {
 		keyCharge := cowAllocation(totalKeyBytes)
 		if keyCharge <= perKeyAdmitted && keyCharge <= payloadCharge {
-			keyArena = make([]byte, totalKeyBytes)
+			keySide = keyCharge
+			useKeyArena = true
 		}
+	}
+	if ownedBackingBytes > 0 {
+		backingCharge := cowAllocation(ownedBackingBytes)
+		if keySide > payloadCharge || backingCharge > payloadCharge-keySide {
+			return BuildCOWPrebuiltBulk(entries, payloadCharge)
+		}
+	}
+	var keyArena []byte
+	if useKeyArena {
+		keyArena = make([]byte, totalKeyBytes)
 	}
 	runEntries := make([]cowDeltaEntry, len(entries))
 	keyOff := 0

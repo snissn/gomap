@@ -919,8 +919,12 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 				return s.writeError(w, header, err)
 			}
 			allowOwned := s.peerTransport == nil && header.Flags&iwire.FrameFlagCompressed == 0
+			var ownedCap uint64
+			if allowOwned {
+				ownedCap = uint64(cap(body))
+			}
 			var bodyConsumed bool
-			responseBody, err := s.handleInsertBatchFastBodyOwned(req, state.responseScratch(), allowOwned, &bodyConsumed)
+			responseBody, err := s.handleInsertBatchFastBodyOwned(req, state.responseScratch(), allowOwned, ownedCap, &bodyConsumed)
 			if bodyConsumed {
 				state.bodyConsumed = true
 			}

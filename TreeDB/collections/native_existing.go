@@ -123,7 +123,7 @@ func (c *Collection) InsertBatchValidatedBSONNoResultIDs(ids, documents [][]byte
 		return ErrRLSMissingPrincipal
 	}
 	if c != nil && c.nativeJSON != nil {
-		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, nil, nil)
+		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, nil, nil, 0)
 		return err
 	}
 	_, err := c.InsertBatchValidatedBSON(ids, documents)
@@ -131,16 +131,16 @@ func (c *Collection) InsertBatchValidatedBSONNoResultIDs(ids, documents [][]byte
 }
 
 // InsertBatchValidatedBSONOwnedNoResultIDs is like InsertBatchValidatedBSONNoResultIDs,
-// except the caller transfers immutable ownership of documents' backing buffer
-// if consumedOwned returns true. Callers MUST NOT reuse or mutate that buffer
-// whenever consumedOwned is true.
-func (c *Collection) InsertBatchValidatedBSONOwnedNoResultIDs(ids, documents [][]byte) (bool, error) {
+// except the caller transfers immutable ownership of documents' shared backing
+// buffer (of capacity ownedBackingBytes) if consumedOwned returns true. Callers
+// MUST NOT reuse or mutate that buffer whenever consumedOwned is true.
+func (c *Collection) InsertBatchValidatedBSONOwnedNoResultIDs(ids, documents [][]byte, ownedBackingBytes uint64) (bool, error) {
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
 	if c != nil && c.nativeJSON != nil {
 		var consumed bool
-		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, nil, &consumed)
+		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, nil, &consumed, ownedBackingBytes)
 		return consumed, err
 	}
 	_, err := c.InsertBatchValidatedBSON(ids, documents)
@@ -187,10 +187,10 @@ func (c *Collection) nativeInsertBatchWithJournal(ids, documents [][]byte, reque
 }
 
 func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) ([][]byte, error) {
-	return c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, requested, projection, returnResultIDs, retryProjectedGeneration, trustedBSON, journal, nil)
+	return c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, requested, projection, returnResultIDs, retryProjectedGeneration, trustedBSON, journal, nil, 0)
 }
 
-func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal, consumedOwned *bool) ([][]byte, error) {
+func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal, consumedOwned *bool, ownedBackingBytes uint64) ([][]byte, error) {
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
@@ -248,7 +248,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrustedOwned(ids, documents [][
 	allowBulkPreimage := true
 	for attempt := 0; ; {
 		stats = CollectionInsertStats{}
-		recordStats, retry, capacityRetry, err := c.nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents, &stats, requested != nil, projection, observeProjection, journal, allowBulkPreimage, trustedBSON, consumedOwned)
+		recordStats, retry, capacityRetry, err := c.nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents, &stats, requested != nil, projection, observeProjection, journal, allowBulkPreimage, trustedBSON, consumedOwned, ownedBackingBytes)
 		// The original history/projection refusal is retryable only before a
 		// physical attempt. Preserve the same original owner and bound.
 		if journal != nil && (journal.completion.AssignedLSN() != 0 || journal.completion.Attempted()) {
@@ -329,10 +329,10 @@ func (c *Collection) nativeInsertPreparedOnceWithJournal(ids, documents [][]byte
 }
 
 func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool) (bool, bool, bool, error) {
-	return c.nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents, stats, ordinaryOnly, projection, projected, journal, allowBulkPreimage, trustedBSON, nil)
+	return c.nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents, stats, ordinaryOnly, projection, projected, journal, allowBulkPreimage, trustedBSON, nil, 0)
 }
 
-func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool, consumedOwned *bool) (bool, bool, bool, error) {
+func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, documents [][]byte, stats *CollectionInsertStats, ordinaryOnly bool, projection *trustedFloat32Projection, projected **nativeInsertProjectedRefusal, journal *nativeOperationJournal, allowBulkPreimage, trustedBSON bool, consumedOwned *bool, ownedBackingBytes uint64) (bool, bool, bool, error) {
 	if len(ids) > 1 && projection == nil {
 		// Bound concurrent bulk producers before prepareNativeProducerMutation so
 		// queued writers neither hold vectorDDLMutationMu while waiting nor carry
@@ -365,7 +365,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrustedOwned(ids, docume
 				preStarted = time.Now()
 			}
 			var preErr error
-			pre, preErr = prepareNativeBulkInsertPreimageOwned(c.nativeJSON, c.name, ids, documents, stats != nil, trustedBSON, consumedOwned != nil)
+			pre, preErr = prepareNativeBulkInsertPreimageOwned(c.nativeJSON, c.name, ids, documents, stats != nil, trustedBSON, consumedOwned != nil, ownedBackingBytes)
 			if pre != nil && pre.consumedOwned && consumedOwned != nil {
 				*consumedOwned = true
 			}

@@ -270,10 +270,10 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 }
 
 func (s *Server) standaloneWriteCommandResponseWithLogical(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, wire.Document, error) {
-	return s.standaloneWriteCommandResponseWithLogicalOwned(ctx, name, command, sequences, cursorOwner, nil)
+	return s.standaloneWriteCommandResponseWithLogicalOwned(ctx, name, command, sequences, cursorOwner, 0, nil)
 }
 
-func (s *Server) standaloneWriteCommandResponseWithLogicalOwned(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64, consumedBody *bool) (wire.Document, wire.Document, error) {
+func (s *Server) standaloneWriteCommandResponseWithLogicalOwned(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64, ownedBackingBytes uint64, consumedBody *bool) (wire.Document, wire.Document, error) {
 	var start time.Time
 	if valuelog.HotPathStatsCompiledIn {
 		start = time.Now()
@@ -314,12 +314,12 @@ func (s *Server) standaloneWriteCommandResponseWithLogicalOwned(ctx context.Cont
 	if sharedJournal && (name == "insert" || name == "update") {
 		operationJournal = &standaloneOperationJournalOutcome{}
 		if name == "insert" {
-			response, dispatchErr = s.insertResponseWithJournalOwned(ctx, command, sequences, operationJournal, consumedBody)
+			response, dispatchErr = s.insertResponseWithJournalOwned(ctx, command, sequences, operationJournal, ownedBackingBytes, consumedBody)
 		} else {
 			response, dispatchErr = s.updateResponseWithJournal(ctx, command, sequences, operationJournal)
 		}
 	} else if name == "insert" && consumedBody != nil {
-		response, dispatchErr = s.insertResponseWithJournalOwned(ctx, command, sequences, nil, consumedBody)
+		response, dispatchErr = s.insertResponseWithJournalOwned(ctx, command, sequences, nil, ownedBackingBytes, consumedBody)
 	} else {
 		response, dispatchErr = s.dispatchCommandResponse(ctx, name, command, sequences, cursorOwner)
 	}

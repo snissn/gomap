@@ -46,7 +46,11 @@ func TestCOWPrebuiltBulkOwnedValuesRawInlineParity(t *testing.T) {
 		if !ok {
 			t.Fatalf("MeasureCOWPrebuiltBulk(%d) failed", batchIdx)
 		}
-		pb := BuildCOWPrebuiltBulkOwnedValues(muts, pCharge)
+		pbOversized := BuildCOWPrebuiltBulkOwnedValues(muts, pCharge, 16<<20)
+		if pbOversized == nil || pbOversized.rawInline {
+			t.Fatalf("expected oversized ownedBackingBytes to fall back to rawInline=false")
+		}
+		pb := BuildCOWPrebuiltBulkOwnedValues(muts, pCharge, 0)
 		if pb == nil || !pb.rawInline {
 			t.Fatalf("expected rawInline=true prebuilt bulk")
 		}
