@@ -36,8 +36,37 @@ var collectionBatchColumnarZstdEncPool = sync.Pool{
 type bsonColumnarFieldSpec struct {
 	typ      byte
 	width    int8   // >= 0 for fixed-width types, -1 for varlen types
+	hdrByte8 byte   // 9th byte of hdr when hdrLen == 9 (e.g. 0x02 + "idx_f03\x00")
 	firstLen int    // approximate per-doc encoded bytes from doc0 for pre-sizing
+	hdrLen   int    // len(hdr) == 1 + len(key)
+	hdrLo    uint64 // little-endian first min(8, hdrLen) bytes of hdr
+	hdrMask  uint64 // bitmask covering hdrLen bytes when hdrLen <= 8
+	hdr      []byte // [typ, key..., 0x00] slice into doc0
 	key      []byte // includes trailing 0x00 terminator during encode
+}
+
+func makeBSONColumnarFieldSpec(typ byte, width int8, firstLen int, hdr []byte) bsonColumnarFieldSpec {
+	sp := bsonColumnarFieldSpec{
+		typ:      typ,
+		width:    width,
+		firstLen: firstLen,
+		hdrLen:   len(hdr),
+		hdr:      hdr,
+		key:      hdr[1:],
+	}
+	if len(hdr) >= 8 {
+		sp.hdrLo = binary.LittleEndian.Uint64(hdr[:8])
+		sp.hdrMask = ^uint64(0)
+		if len(hdr) == 9 {
+			sp.hdrByte8 = hdr[8]
+		}
+	} else {
+		var tmp [8]byte
+		copy(tmp[:], hdr)
+		sp.hdrLo = binary.LittleEndian.Uint64(tmp[:])
+		sp.hdrMask = (uint64(1) << (uint(len(hdr)) * 8)) - 1
+	}
+	return sp
 }
 
 type bsonColumnarEncodeScratch struct {
@@ -127,6 +156,7 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 	pos := 4
 	end := n - 1
 	for pos < end {
+		typPos := pos
 		typ := doc0[pos]
 		pos++
 		if !bsonColumnarTypeSupported(typ) {
@@ -136,8 +166,8 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 		if z <= 0 || z > 65535 {
 			return nil, false
 		}
-		key := doc0[pos : pos+z+1]
 		pos += z + 1
+		hdr := doc0[typPos:pos]
 		if len(specs) >= collectionBatchBSONColumnarMaxFields {
 			return nil, false
 		}
@@ -145,7 +175,7 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 			if pos+w > end {
 				return nil, false
 			}
-			specs = append(specs, bsonColumnarFieldSpec{typ: typ, width: int8(w), firstLen: w, key: key})
+			specs = append(specs, makeBSONColumnarFieldSpec(typ, int8(w), w, hdr))
 			pos += w
 			continue
 		}
@@ -158,7 +188,7 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 			if l < 1 || pos+4+l > end || doc0[pos+4+l-1] != 0 {
 				return nil, false
 			}
-			specs = append(specs, bsonColumnarFieldSpec{typ: typ, width: -1, firstLen: l + 2, key: key})
+			specs = append(specs, makeBSONColumnarFieldSpec(typ, -1, l+2, hdr))
 			pos += 4 + l
 		case 0x03, 0x04: // Embedded document / Array: uint32 totalLen (includes 4B len + trailing NUL)
 			if pos+5 > end {
@@ -168,7 +198,7 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 			if l < 5 || pos+l > end || doc0[pos+l-1] != 0 {
 				return nil, false
 			}
-			specs = append(specs, bsonColumnarFieldSpec{typ: typ, width: -1, firstLen: l - 2, key: key})
+			specs = append(specs, makeBSONColumnarFieldSpec(typ, -1, l-2, hdr))
 			pos += l
 		case 0x05: // Binary: uint32 len + uint8 subtype + bytes
 			if pos+5 > end {
@@ -178,7 +208,7 @@ func parseBSONColumnarSchema(doc0 []byte, dst []bsonColumnarFieldSpec) ([]bsonCo
 			if l < 0 || pos+5+l > end {
 				return nil, false
 			}
-			specs = append(specs, bsonColumnarFieldSpec{typ: typ, width: -1, firstLen: l + 3, key: key})
+			specs = append(specs, makeBSONColumnarFieldSpec(typ, -1, l+3, hdr))
 			pos += 5 + l
 		default:
 			return nil, false
@@ -277,17 +307,26 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 			e := bn - 1
 			for c := 0; c < ncols; c++ {
 				sp := &specs[c]
-				if p >= e || b[p] != sp.typ {
+				hl := sp.hdrLen
+				if p+hl > e {
 					dst.idsCol = idsCol
 					return false
 				}
-				p++
-				kl := len(sp.key)
-				if p+kl > e || string(b[p:p+kl]) != string(sp.key) {
+				if hl == 9 {
+					if binary.LittleEndian.Uint64(b[p:p+8]) != sp.hdrLo || b[p+8] != sp.hdrByte8 {
+						dst.idsCol = idsCol
+						return false
+					}
+				} else if hl <= 8 && p+8 <= e {
+					if (binary.LittleEndian.Uint64(b[p:p+8]) & sp.hdrMask) != sp.hdrLo {
+						dst.idsCol = idsCol
+						return false
+					}
+				} else if string(b[p:p+hl]) != string(sp.hdr) {
 					dst.idsCol = idsCol
 					return false
 				}
-				p += kl
+				p += hl
 				if sp.width >= 0 {
 					w := int(sp.width)
 					if p+w > e {
@@ -295,7 +334,23 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 						return false
 					}
 					if w > 0 {
-						cols[c] = append(cols[c], b[p:p+w]...)
+						col := cols[c]
+						cl := len(col)
+						if cl+w <= cap(col) {
+							col = col[:cl+w]
+							if w == 8 {
+								binary.LittleEndian.PutUint64(col[cl:cl+8], binary.LittleEndian.Uint64(b[p:p+8]))
+							} else if w == 1 {
+								col[cl] = b[p]
+							} else if w == 4 {
+								binary.LittleEndian.PutUint32(col[cl:cl+4], binary.LittleEndian.Uint32(b[p:p+4]))
+							} else {
+								copy(col[cl:], b[p:p+w])
+							}
+							cols[c] = col
+						} else {
+							cols[c] = append(col, b[p:p+w]...)
+						}
 						p += w
 					}
 					continue
@@ -312,12 +367,27 @@ func buildBSONColumnarBody(s *bsonColumnarEncodeScratch, collection string, orde
 						return false
 					}
 					col := cols[c]
-					if l < 128 {
-						col = append(col, byte(l))
+					if l < 128 && len(col)+1+l <= cap(col) {
+						cl := len(col)
+						col = col[:cl+1+l]
+						col[cl] = byte(l)
+						src := b[p+4 : p+4+l]
+						dstVal := col[cl+1:]
+						if l >= 8 && l <= 16 {
+							binary.LittleEndian.PutUint64(dstVal[:8], binary.LittleEndian.Uint64(src[:8]))
+							binary.LittleEndian.PutUint64(dstVal[l-8:l], binary.LittleEndian.Uint64(src[l-8:l]))
+						} else {
+							copy(dstVal, src)
+						}
+						cols[c] = col
 					} else {
-						col = binary.AppendUvarint(col, uint64(l))
+						if l < 128 {
+							col = append(col, byte(l))
+						} else {
+							col = binary.AppendUvarint(col, uint64(l))
+						}
+						cols[c] = append(col, b[p+4:p+4+l]...)
 					}
-					cols[c] = append(col, b[p+4:p+4+l]...)
 					p += 4 + l
 				case 0x03, 0x04:
 					if p+5 > e {
