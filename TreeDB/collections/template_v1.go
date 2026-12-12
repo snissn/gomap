@@ -278,7 +278,147 @@ func prepareTemplateV1InsertDocumentsWithScratch(documents [][]byte, fallback te
 	return prepareTemplateV1InsertDocumentsWithOptions(documents, fallback, collectLearned, allowStored, false, scratch)
 }
 
+func validateTemplateV1AllStoredChunk(documents [][]byte, resolver templateV1Resolver) (allStored bool, err error) {
+	var lastID uint64
+	var lastTpl *templateV1Template
+	for _, document := range documents {
+		if len(document) < 4 || document[0] != 'T' || document[1] != 'D' || document[2] != '1' || document[3] != 'D' {
+			return false, nil
+		}
+		root, err := parseTemplateV1StoredDocument(document)
+		if err != nil {
+			return true, err
+		}
+		tpl := lastTpl
+		if tpl == nil || root.templateID != lastID {
+			tpl, err = resolver.lookupTemplateV1(root.templateID)
+			if err != nil {
+				return true, err
+			}
+			lastID = root.templateID
+			lastTpl = tpl
+		}
+		var table []byte
+		raw := root.values
+		if root.slotted {
+			var splitErr error
+			table, raw, splitErr = td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
+			if splitErr != nil {
+				return true, splitErr
+			}
+			if err := td1sValidateOffsets(table, raw, root.wide, len(tpl.fields)); err != nil {
+				return true, err
+			}
+		}
+		pos := 0
+		nRaw := len(raw)
+		for fieldIdx := range tpl.fields {
+			if root.slotted && fieldIdx > 0 && pos != td1sReadOffset(table, root.wide, fieldIdx-1) {
+				return true, errors.New("collections: malformed slotted template-v1 offset table")
+			}
+			if pos >= nRaw {
+				return true, errors.New("collections: malformed template-v1 value")
+			}
+			kind := raw[pos]
+			switch kind {
+			case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
+				pos++
+			case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
+				if nRaw-pos < 9 {
+					return true, errors.New("collections: malformed template-v1 number")
+				}
+				pos += 9
+			case templateV1KindString, templateV1KindBytes:
+				if pos+1 < nRaw && raw[pos+1] < 0x80 {
+					n := int(raw[pos+1])
+					next := pos + 2 + n
+					if next > nRaw {
+						return true, errors.New("collections: malformed template-v1 string")
+					}
+					pos = next
+				} else if err := skipTemplateV1Value(raw, &pos, resolver); err != nil {
+					return true, err
+				}
+			default:
+				if err := skipTemplateV1Value(raw, &pos, resolver); err != nil {
+					return true, err
+				}
+			}
+		}
+		if pos != nRaw {
+			return true, errors.New("collections: trailing template-v1 object values")
+		}
+	}
+	return true, nil
+}
+
 func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback templateV1Resolver, collectLearned bool, allowStored bool, forceSlotted bool, scratch *insertBatchPlanScratch) ([][]byte, []templateV1Record, []templateV1LearnedTemplate, templateV1Resolver, error) {
+	// Fast single-pass path when all documents are already learned stored TD1D
+	// records: fuse magic check + structural validation into one pass without
+	// allocating hashDocumentOffsets or copying the documents slice.
+	if allowStored && len(documents) > 0 && fallback != nil {
+		d0 := documents[0]
+		if len(d0) >= 4 && d0[0] == 'T' && d0[1] == 'D' && d0[2] == '1' && d0[3] == 'D' {
+			if len(documents) >= parallelTemplateV1PrepareMin && runtime.GOMAXPROCS(0) > 1 {
+				workers := runtime.GOMAXPROCS(0)
+				if maxWorkers := len(documents) / 1024; workers > maxWorkers {
+					workers = maxWorkers
+				}
+				if workers > 1 {
+					lockedRes := &lockedTemplateV1Resolver{delegate: fallback}
+					chunkSize := (len(documents) + workers - 1) / workers
+					errs := make([]error, workers)
+					allStoredFlags := make([]bool, workers)
+					var wg sync.WaitGroup
+					for w := 1; w < workers; w++ {
+						lo := w * chunkSize
+						if lo >= len(documents) {
+							allStoredFlags[w] = true
+							continue
+						}
+						hi := lo + chunkSize
+						if hi > len(documents) {
+							hi = len(documents)
+						}
+						wg.Add(1)
+						go func(workerIdx, start, end int) {
+							defer wg.Done()
+							allStoredFlags[workerIdx], errs[workerIdx] = validateTemplateV1AllStoredChunk(documents[start:end], lockedRes)
+						}(w, lo, hi)
+					}
+					firstEnd := chunkSize
+					if firstEnd > len(documents) {
+						firstEnd = len(documents)
+					}
+					allStoredFlags[0], errs[0] = validateTemplateV1AllStoredChunk(documents[0:firstEnd], lockedRes)
+					wg.Wait()
+					allStoredOK := true
+					for w := 0; w < workers; w++ {
+						if !allStoredFlags[w] {
+							allStoredOK = false
+							break
+						}
+					}
+					if allStoredOK {
+						for w := 0; w < workers; w++ {
+							if errs[w] != nil {
+								return nil, nil, nil, nil, errs[w]
+							}
+						}
+						return documents, nil, nil, fallback, nil
+					}
+				}
+			} else {
+				allStoredOK, err := validateTemplateV1AllStoredChunk(documents, fallback)
+				if allStoredOK {
+					if err != nil {
+						return nil, nil, nil, nil, err
+					}
+					return documents, nil, nil, fallback, nil
+				}
+			}
+		}
+	}
 	var hashDocumentOffsets []int
 	if scratch != nil && cap(scratch.templateHashOffsets) >= len(documents) {
 		hashDocumentOffsets = scratch.templateHashOffsets[:len(documents)]
@@ -1253,11 +1393,14 @@ func EncodeTemplateV1Document(fields []string, values []any) ([]byte, error) {
 }
 
 type TemplateV1Encoder struct {
-	emitted    map[[32]byte]struct{}
-	ids        map[[32]byte]uint64
-	scope      templateV1EncoderScope
-	hasScope   bool
-	shapeCache *templateV1EncoderShapeCache
+	emitted         map[[32]byte]struct{}
+	ids             map[[32]byte]uint64
+	scope           templateV1EncoderScope
+	hasScope        bool
+	shapeCache      *templateV1EncoderShapeCache
+	lastFieldsInput []string
+	lastFieldOrder  []int
+	lastFieldsHash  [32]byte
 }
 
 type templateV1EncoderScope struct {
@@ -1271,6 +1414,9 @@ func (e *TemplateV1Encoder) Reset() {
 	e.scope = templateV1EncoderScope{}
 	e.hasScope = false
 	e.shapeCache = nil
+	e.lastFieldsInput = nil
+	e.lastFieldOrder = nil
+	e.lastFieldsHash = [32]byte{}
 }
 
 // EncodeDocumentJSON parses a JSON object document and encodes it directly to
@@ -1284,14 +1430,156 @@ func (e *TemplateV1Encoder) EncodeDocumentJSON(raw []byte) ([]byte, error) {
 	return out, err
 }
 
+func (e *TemplateV1Encoder) matchesLastFields(fields []string) bool {
+	if len(fields) == 0 || len(fields) != len(e.lastFieldsInput) {
+		return false
+	}
+	for i := range fields {
+		if fields[i] != e.lastFieldsInput[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func appendTemplateV1FastScalar(dst []byte, value any) ([]byte, bool, error) {
+	switch v := value.(type) {
+	case nil:
+		return append(dst, templateV1KindNull), true, nil
+	case string:
+		dst = append(dst, templateV1KindString)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
+		return append(dst, v...), true, nil
+	case []byte:
+		dst = append(dst, templateV1KindBytes)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
+		return append(dst, v...), true, nil
+	case bool:
+		if v {
+			return append(dst, templateV1KindTrue), true, nil
+		}
+		return append(dst, templateV1KindFalse), true, nil
+	case float64:
+		dst = append(dst, templateV1KindFloat64)
+		var scratch [8]byte
+		binary.BigEndian.PutUint64(scratch[:], math.Float64bits(v))
+		return append(dst, scratch[:]...), true, nil
+	case int:
+		var numBuf [24]byte
+		b := strconv.AppendInt(numBuf[:0], int64(v), 10)
+		dst = append(dst, templateV1KindJSONNumber, byte(len(b)))
+		return append(dst, b...), true, nil
+	case int64:
+		var numBuf [24]byte
+		b := strconv.AppendInt(numBuf[:0], v, 10)
+		dst = append(dst, templateV1KindJSONNumber, byte(len(b)))
+		return append(dst, b...), true, nil
+	case uint64:
+		var numBuf [24]byte
+		b := strconv.AppendUint(numBuf[:0], v, 10)
+		dst = append(dst, templateV1KindJSONNumber, byte(len(b)))
+		return append(dst, b...), true, nil
+	case json.Number:
+		out, err := appendTemplateV1JSONNumber(dst, v)
+		return out, true, err
+	default:
+		return dst, false, nil
+	}
+}
+
+func (e *TemplateV1Encoder) tryEncodeFlatLearnedDocument(fields []string, values []any) ([]byte, bool, error) {
+	if e == nil || len(e.ids) == 0 || !e.matchesLastFields(fields) {
+		return nil, false, nil
+	}
+	rootID := e.ids[e.lastFieldsHash]
+	if rootID == 0 {
+		return nil, false, nil
+	}
+	order := e.lastFieldOrder
+	fieldCount := len(order)
+	// Estimate exact payload size so we allocate the final buffer once.
+	estVals := fieldCount * 2
+	for _, srcPos := range order {
+		switch v := values[srcPos].(type) {
+		case nil, bool:
+		case string:
+			estVals += len(v) + 2
+		case []byte:
+			estVals += len(v) + 2
+		case float64:
+			estVals += 8
+		case int, int64, uint64:
+			estVals += 21
+		case json.Number:
+			estVals += len(v) + 2
+		default:
+			return nil, false, nil
+		}
+	}
+	if fieldCount < td1sSlottedMinFields {
+		out := make([]byte, 0, len(templateV1StoredMagic)+binary.MaxVarintLen64+estVals)
+		out = append(out, templateV1StoredMagic...)
+		out = appendTemplateV1Uvarint(out, rootID)
+		for _, srcPos := range order {
+			var ok bool
+			var err error
+			out, ok, err = appendTemplateV1FastScalar(out, values[srcPos])
+			if err != nil {
+				return nil, true, fmt.Errorf("collections: template-v1 field %q: %w", fields[srcPos], err)
+			}
+			if !ok {
+				return nil, false, nil
+			}
+		}
+		return out, true, nil
+	}
+	var stackOffsets [64]int
+	var offsets []int
+	if fieldCount-1 <= len(stackOffsets) {
+		offsets = stackOffsets[:fieldCount-1]
+	} else {
+		offsets = make([]int, fieldCount-1)
+	}
+	valBuf := make([]byte, 0, estVals)
+	for i, srcPos := range order {
+		if i > 0 {
+			offsets[i-1] = len(valBuf)
+		}
+		var ok bool
+		var err error
+		valBuf, ok, err = appendTemplateV1FastScalar(valBuf, values[srcPos])
+		if err != nil {
+			return nil, true, fmt.Errorf("collections: template-v1 field %q: %w", fields[srcPos], err)
+		}
+		if !ok {
+			return nil, false, nil
+		}
+	}
+	_, _, tableLen := td1sMeta(fieldCount, len(valBuf))
+	out := make([]byte, 0, len(templateV1StoredMagic)+1+2*binary.MaxVarintLen64+tableLen+len(valBuf))
+	out = append(out, templateV1StoredMagic...)
+	out = append(out, td1sSlottedRootSentinel)
+	out = appendTemplateV1Uvarint(out, rootID)
+	out = td1sAppendSlottedPayload(out, fieldCount, offsets, valBuf)
+	return out, true, nil
+}
+
 func (e *TemplateV1Encoder) EncodeDocument(fields []string, values []any) ([]byte, error) {
 	if len(fields) != len(values) {
 		return nil, errors.New("collections: template-v1 field/value length mismatch")
 	}
+	if fastOut, ok, err := e.tryEncodeFlatLearnedDocument(fields, values); ok || err != nil {
+		return fastOut, err
+	}
 	var state templateV1BuildState
-	root, err := state.encodeFields(fields, values)
+	root, order, err := state.encodeFieldsWithOrder(fields, values)
 	if err != nil {
 		return nil, err
+	}
+	if e != nil && state.hasRecord && len(fields) > 0 && !e.matchesLastFields(fields) {
+		e.lastFieldsInput = append(e.lastFieldsInput[:0], fields...)
+		e.lastFieldOrder = append(e.lastFieldOrder[:0], order...)
+		e.lastFieldsHash = state.firstRecord.hash
 	}
 	if stored, ok, err := e.encodeStoredDocumentWithLearnedTemplates(root, &state); ok || err != nil {
 		return stored, err
@@ -2440,6 +2728,11 @@ func (s *templateV1BuildState) appendKnownIDValue(dst []byte, raw []byte, pos *i
 }
 
 func (s *templateV1BuildState) encodeFields(fields []string, values []any) ([]byte, error) {
+	out, _, err := s.encodeFieldsWithOrder(fields, values)
+	return out, err
+}
+
+func (s *templateV1BuildState) encodeFieldsWithOrder(fields []string, values []any) ([]byte, []int, error) {
 	var stackOrder [16]int
 	order := stackOrder[:0]
 	if len(fields) <= len(stackOrder) {
@@ -2450,9 +2743,22 @@ func (s *templateV1BuildState) encodeFields(fields []string, values []any) ([]by
 	for i := range order {
 		order[i] = i
 	}
-	sort.Slice(order, func(i, j int) bool {
-		return fields[order[i]] < fields[order[j]]
-	})
+	if len(order) <= 32 {
+		for i := 1; i < len(order); i++ {
+			cur := order[i]
+			curKey := fields[cur]
+			j := i - 1
+			for j >= 0 && fields[order[j]] > curKey {
+				order[j+1] = order[j]
+				j--
+			}
+			order[j+1] = cur
+		}
+	} else {
+		slices.SortFunc(order, func(a, b int) int {
+			return strings.Compare(fields[a], fields[b])
+		})
+	}
 
 	var stackFields [16]string
 	sortedFields := stackFields[:0]
@@ -2464,17 +2770,17 @@ func (s *templateV1BuildState) encodeFields(fields []string, values []any) ([]by
 	for sortedPos, sourcePos := range order {
 		field := fields[sourcePos]
 		if err := validateTemplateV1FieldName(field); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if sortedPos > 0 && sortedFields[sortedPos-1] == field {
-			return nil, fmt.Errorf("collections: duplicate template-v1 field %q", field)
+			return nil, nil, fmt.Errorf("collections: duplicate template-v1 field %q", field)
 		}
 		sortedFields[sortedPos] = field
 	}
 
 	record, err := buildTemplateV1Record(sortedFields)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	s.addRecord(record)
 	out := make([]byte, 0, len(templateV1InsertDocumentMagic)+32+len(fields)*8)
@@ -2484,10 +2790,10 @@ func (s *templateV1BuildState) encodeFields(fields []string, values []any) ([]by
 		field := fields[sourcePos]
 		out, err = s.appendValue(out, values[sourcePos])
 		if err != nil {
-			return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+			return nil, nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
 		}
 	}
-	return out, nil
+	return out, order, nil
 }
 
 func (s *templateV1BuildState) encodeObject(obj map[string]any) ([]byte, error) {
@@ -2650,11 +2956,20 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 		binary.BigEndian.PutUint64(scratch[:], math.Float64bits(v))
 		return append(dst, scratch[:]...), nil
 	case int:
-		return appendTemplateV1JSONNumber(dst, json.Number(strconv.FormatInt(int64(v), 10)))
+		var numBuf [24]byte
+		b := strconv.AppendInt(numBuf[:0], int64(v), 10)
+		dst = append(dst, templateV1KindJSONNumber, byte(len(b)))
+		return append(dst, b...), nil
 	case int64:
-		return appendTemplateV1JSONNumber(dst, json.Number(strconv.FormatInt(v, 10)))
+		var numBuf [24]byte
+		b := strconv.AppendInt(numBuf[:0], v, 10)
+		dst = append(dst, templateV1KindJSONNumber, byte(len(b)))
+		return append(dst, b...), nil
 	case uint64:
-		return appendTemplateV1JSONNumber(dst, json.Number(strconv.FormatUint(v, 10)))
+		var numBuf [24]byte
+		b := strconv.AppendUint(numBuf[:0], v, 10)
+		dst = append(dst, templateV1KindJSONNumber, byte(len(b)))
+		return append(dst, b...), nil
 	case json.Number:
 		return appendTemplateV1JSONNumber(dst, v)
 	case []any:
