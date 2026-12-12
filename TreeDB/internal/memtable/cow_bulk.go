@@ -1,7 +1,10 @@
 package memtable
 
 import (
+	"math"
 	"math/bits"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -101,8 +104,14 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 	if len(entries) == 0 {
 		return nil
 	}
+	mid := len(entries) / 2
 	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
-	for _, e := range entries {
+	var midKeyOff, midValOff uint64
+	for i, e := range entries {
+		if i == mid {
+			midKeyOff = totalKeyBytes
+			midValOff = totalValBytes
+		}
 		kLen := uint64(len(e.Key))
 		totalKeyBytes += kLen
 		perKeyAdmitted += cowAllocation(kLen)
@@ -129,28 +138,49 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 			}
 		}
 	}
-	valOff := 0
-	keyOff := 0
 	runEntries := make([]cowDeltaEntry, len(entries))
+	encodeRange := func(lo, hi, kOff, vOff int) cowLogicalDelta {
+		var delta cowLogicalDelta
+		for i := lo; i < hi; i++ {
+			e := entries[i]
+			var ownedKey string
+			if keyArena != nil && len(e.Key) > 0 {
+				dst := keyArena[kOff : kOff+len(e.Key)]
+				copy(dst, e.Key)
+				kOff += len(e.Key)
+				ownedKey = bytesToStringNoCopy(dst)
+			} else {
+				ownedKey = string(e.Key)
+			}
+			var val cowValue
+			if valArena != nil {
+				val, vOff = cowEncodeValueInto(valArena, vOff, e)
+			} else {
+				val = cowEncodeValue(e)
+			}
+			runEntries[i] = cowDeltaEntry{key: ownedKey, value: val}
+			delta.replace(len(e.Key), val, "")
+		}
+		return delta
+	}
 	var logicalDelta cowLogicalDelta
-	for i, e := range entries {
-		var ownedKey string
-		if keyArena != nil && len(e.Key) > 0 {
-			dst := keyArena[keyOff : keyOff+len(e.Key)]
-			copy(dst, e.Key)
-			keyOff += len(e.Key)
-			ownedKey = bytesToStringNoCopy(dst)
+	if len(entries) >= 512 && totalValBytes >= 512<<10 && valArena != nil && runtime.GOMAXPROCS(0) > 1 {
+		var rightDelta cowLogicalDelta
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rightDelta = encodeRange(mid, len(entries), int(midKeyOff), int(midValOff))
+		}()
+		logicalDelta = encodeRange(0, mid, 0, 0)
+		wg.Wait()
+		if logicalDelta.overflow || rightDelta.overflow || (rightDelta.bytes > 0 && logicalDelta.bytes > math.MaxInt64-rightDelta.bytes) || (rightDelta.bytes < 0 && logicalDelta.bytes < math.MinInt64-rightDelta.bytes) {
+			logicalDelta.overflow = true
 		} else {
-			ownedKey = string(e.Key)
+			logicalDelta.bytes += rightDelta.bytes
 		}
-		var val cowValue
-		if valArena != nil {
-			val, valOff = cowEncodeValueInto(valArena, valOff, e)
-		} else {
-			val = cowEncodeValue(e)
-		}
-		runEntries[i] = cowDeltaEntry{key: ownedKey, value: val}
-		logicalDelta.replace(len(e.Key), val, "")
+	} else {
+		logicalDelta = encodeRange(0, len(entries), 0, 0)
 	}
 	return &COWPrebuiltBulk{
 		entries:       runEntries,

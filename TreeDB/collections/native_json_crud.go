@@ -1148,15 +1148,57 @@ func secondaryEntryRadixBucket(key []byte, depth int) int {
 // msdRadixSortSecondaryRootEntries performs an in-place, zero-allocation
 // 256-way MSD radix sort (American Flag Sort) with common-prefix skipping.
 // Only used for pure-insert secondary runs (deletes == 0).
+const secondaryRadixScratchPoolMaxCap = 16384
+
+var secondaryRadixScratchPool = sync.Pool{
+	New: func() any {
+		s := make([]directBufferedSecondaryRootEntry, 0, 2560)
+		return &s
+	},
+}
+
+func secondaryRootEntriesSortedFrom(rows []directBufferedSecondaryRootEntry, depth int) bool {
+	for i := 1; i < len(rows); i++ {
+		if compareBytesFrom(rows[i-1].key, rows[i].key, depth) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func msdRadixSortSecondaryRootEntries(rows []directBufferedSecondaryRootEntry, depth int) {
+	var scratch []directBufferedSecondaryRootEntry
+	var pooled *[]directBufferedSecondaryRootEntry
+	if len(rows) > 48 && len(rows) <= secondaryRadixScratchPoolMaxCap {
+		pooled = secondaryRadixScratchPool.Get().(*[]directBufferedSecondaryRootEntry)
+		if cap(*pooled) < len(rows) {
+			scratch = make([]directBufferedSecondaryRootEntry, len(rows))
+		} else {
+			scratch = (*pooled)[:len(rows)]
+		}
+		defer func() {
+			clear(scratch)
+			*pooled = scratch[:0]
+			secondaryRadixScratchPool.Put(pooled)
+		}()
+	}
+	msdRadixSortSecondaryRootEntriesWithScratch(rows, scratch, depth)
+}
+
+func msdRadixSortSecondaryRootEntriesWithScratch(rows, scratch []directBufferedSecondaryRootEntry, depth int) {
 	const (
-		smallThreshold = 32
+		smallThreshold = 48
 		maxRadixDepth  = 32
 	)
 	for {
 		n := len(rows)
 		if n <= smallThreshold {
 			insertionSortSecondaryRootEntries(rows, depth)
+			return
+		}
+		// Because bulk insert inputs arrive sorted by _id, stable radix passes
+		// leave equal-value buckets already strictly sorted; exit in O(N).
+		if depth > 0 && secondaryRootEntriesSortedFrom(rows, depth) {
 			return
 		}
 		if depth >= maxRadixDepth {
@@ -1166,12 +1208,59 @@ func msdRadixSortSecondaryRootEntries(rows []directBufferedSecondaryRootEntry, d
 			return
 		}
 
+		// Jump over multi-byte shared prefixes in one pass instead of running
+		// repeated 257-bucket histograms per shared prefix byte.
+		k0 := rows[0].key
+		km := rows[n/2].key
+		kl := rows[n-1].key
+		lcp := len(k0)
+		if len(km) < lcp {
+			lcp = len(km)
+		}
+		if len(kl) < lcp {
+			lcp = len(kl)
+		}
+		if lcp > maxRadixDepth {
+			lcp = maxRadixDepth
+		}
+		p := depth
+		for p < lcp && k0[p] == km[p] && k0[p] == kl[p] {
+			p++
+		}
+		if p > depth {
+			for i := 1; i < n-1; i++ {
+				ki := rows[i].key
+				if len(ki) < p {
+					p = len(ki)
+				}
+				for p > depth && !bytes.Equal(ki[depth:p], k0[depth:p]) {
+					for q := depth; q < p; q++ {
+						if ki[q] != k0[q] {
+							p = q
+							break
+						}
+					}
+				}
+				if p == depth {
+					break
+				}
+			}
+			if p > depth {
+				depth = p
+				if depth >= maxRadixDepth {
+					slices.SortFunc(rows, func(a, b directBufferedSecondaryRootEntry) int {
+						return compareBytesFrom(a.key, b.key, depth)
+					})
+					return
+				}
+			}
+		}
+
 		var counts [257]int
 		for i := 0; i < n; i++ {
 			counts[secondaryEntryRadixBucket(rows[i].key, depth)]++
 		}
 
-		// Skip shared prefix bytes in O(N) without moving elements.
 		nonEmpty := 0
 		sole := -1
 		for b := 0; b < 257; b++ {
@@ -1200,24 +1289,37 @@ func msdRadixSortSecondaryRootEntries(rows []directBufferedSecondaryRootEntry, d
 			ends[b] = pos
 		}
 
-		// In-place American Flag permutation.
-		for b := 0; b < 257; b++ {
-			for next[b] < ends[b] {
-				idx := next[b]
-				elem := rows[idx]
+		if len(scratch) >= n {
+			// Stable out-of-place scatter preserves incoming _id order within
+			// equal secondary-key buckets so child buckets exit via O(N) check.
+			tmp := scratch[:n]
+			for i := 0; i < n; i++ {
+				elem := rows[i]
 				dst := secondaryEntryRadixBucket(elem.key, depth)
-				if dst == b {
+				tmp[next[dst]] = elem
+				next[dst]++
+			}
+			copy(rows, tmp)
+		} else {
+			// In-place American Flag permutation fallback for oversized batches.
+			for b := 0; b < 257; b++ {
+				for next[b] < ends[b] {
+					idx := next[b]
+					elem := rows[idx]
+					dst := secondaryEntryRadixBucket(elem.key, depth)
+					if dst == b {
+						next[b]++
+						continue
+					}
+					for dst != b {
+						target := next[dst]
+						next[dst] = target + 1
+						elem, rows[target] = rows[target], elem
+						dst = secondaryEntryRadixBucket(elem.key, depth)
+					}
+					rows[idx] = elem
 					next[b]++
-					continue
 				}
-				for dst != b {
-					target := next[dst]
-					next[dst] = target + 1
-					elem, rows[target] = rows[target], elem
-					dst = secondaryEntryRadixBucket(elem.key, depth)
-				}
-				rows[idx] = elem
-				next[b]++
 			}
 		}
 
@@ -1238,11 +1340,18 @@ func msdRadixSortSecondaryRootEntries(rows []directBufferedSecondaryRootEntry, d
 				continue
 			}
 			if ends[b]-starts[b] > 1 {
-				msdRadixSortSecondaryRootEntries(rows[starts[b]:ends[b]], depth+1)
+				var subScratch []directBufferedSecondaryRootEntry
+				if len(scratch) >= ends[b] {
+					subScratch = scratch[starts[b]:ends[b]]
+				}
+				msdRadixSortSecondaryRootEntriesWithScratch(rows[starts[b]:ends[b]], subScratch, depth+1)
 			}
 		}
 		if largestSize <= 1 {
 			return
+		}
+		if len(scratch) >= ends[largestBucket] {
+			scratch = scratch[starts[largestBucket]:ends[largestBucket]]
 		}
 		rows = rows[starts[largestBucket]:ends[largestBucket]]
 		depth++

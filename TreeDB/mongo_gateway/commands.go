@@ -7683,7 +7683,22 @@ func commandDocumentArray(doc wire.Document, key string) ([]wire.Document, error
 		return nil, fmt.Errorf("Mongo command field %q is malformed", key)
 	}
 	rem := array[4 : len(array)-1]
-	capHint := len(rem) / 128
+	// Calibrate initial slice capacity from the first embedded document size so
+	// multi-MiB batches of ~1 KiB docs do not over-allocate 16,384 slots.
+	unitEst := 128
+	if len(rem) >= 7 && rem[0] == byte(bson.TypeEmbeddedDocument) {
+		k := 1
+		for k < len(rem) && rem[k] != 0 {
+			k++
+		}
+		if k+5 <= len(rem) {
+			firstLen := int(int32(binary.LittleEndian.Uint32(rem[k+1 : k+5])))
+			if firstLen >= 64 {
+				unitEst = firstLen + k + 1
+			}
+		}
+	}
+	capHint := len(rem)/unitEst + 16
 	if capHint < 4 {
 		capHint = 4
 	} else if capHint > 16384 {
@@ -7691,6 +7706,22 @@ func commandDocumentArray(doc wire.Document, key string) ([]wire.Document, error
 	}
 	out := make([]wire.Document, 0, capHint)
 	for i := 0; len(rem) > 0; i++ {
+		// Fast path for well-formed array of embedded documents (type 0x03).
+		if rem[0] == byte(bson.TypeEmbeddedDocument) {
+			k := 1
+			for k < len(rem) && rem[k] != 0 {
+				k++
+			}
+			if k+5 <= len(rem) {
+				vStart := k + 1
+				docLen := int(int32(binary.LittleEndian.Uint32(rem[vStart : vStart+4])))
+				if docLen >= 5 && vStart+docLen <= len(rem) && rem[vStart+docLen-1] == 0 {
+					out = append(out, wire.Document(rem[vStart:vStart+docLen]))
+					rem = rem[vStart+docLen:]
+					continue
+				}
+			}
+		}
 		elem, next, ok := bsoncore.ReadElement(rem)
 		if !ok {
 			// Fall back to standard array.Values() for exact error reporting.
