@@ -648,6 +648,7 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 			return c, ErrCOWCapacity
 		}
 	}
+	var mixedNormTemp uint64
 	if plan.compact && w.bulk != nil {
 		tailRuns := w.bulk.runs[plan.mergeStart:]
 		pbUsable := pb != nil && !pb.consumed.Load() && len(pb.entries) == len(entries)
@@ -679,6 +680,27 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 					return c, ErrCOWCapacity
 				}
 			}
+			// On the disjoint mixed-run compaction path, cowBulkBuildAppend
+			// allocates temporary normalized run headers and entry slices
+			// before cowBulkMergePrebuiltDisjoint copies into merged.
+			if pbUsable && disjointStrictlyGreater && !allRaw {
+				if !add(&mixedNormTemp, cowAllocation(uint64(len(tailRuns))*uint64(unsafe.Sizeof(cowBulkRun{})))) {
+					return c, ErrCOWCapacity
+				}
+				for i := range tailRuns {
+					if tailRuns[i].rawInline {
+						if !add(&mixedNormTemp, cowDeltaCharge(len(tailRuns[i].entries))) {
+							return c, ErrCOWCapacity
+						}
+					}
+				}
+				if pbRaw {
+					if !add(&mixedNormTemp, cowAllocation(uint64(unsafe.Sizeof(COWPrebuiltBulk{})))) ||
+						!add(&mixedNormTemp, cowDeltaCharge(len(pb.entries))) {
+						return c, ErrCOWCapacity
+					}
+				}
+			}
 		}
 	}
 	c.Nodes = plan.nodeCharge
@@ -686,6 +708,9 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 	c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
 	if !reusePrepared {
 		c.Temporary = cowAllocation(uint64(unsafe.Sizeof(COWPrepared{})))
+	}
+	if mixedNormTemp > 0 && !add(&c.Temporary, mixedNormTemp) {
+		return c, ErrCOWCapacity
 	}
 	c.Resources = opts.ResourceBytes
 	c.Extra = opts.ExtraBytes
