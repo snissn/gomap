@@ -3639,10 +3639,19 @@ func (db *DB) leafLogAppendLaneForWorkerIndex(workerIndex int) *lane {
 			vlogCompressionSelector: db.leafLogAppendCompressionSelector(),
 			vlogSeq:                 int(db.leafLogAppendSeq.Load()),
 		}
-		// Leaf-log worker lanes are already invoked concurrently from span-native
-		// apply workers and always append directly (never via vlogCh/vlogPrepCh).
-		// Skipping startVlogWriter avoids ~1 MiB of unused channel buffers and
-		// idle goroutines per worker lane.
+		// Leaf-log worker lanes append directly (never via vlogCh), so skip
+		// startVlogWriter, but configure lazy vlogPrepMaxWorkers (matching
+		// &db.leafLog) so large outer-leaf batches compress in parallel off
+		// l.vlogMu instead of serializing Zstd under lock.
+		prepMax := min(4, runtime.GOMAXPROCS(0))
+		if workerIndex == 1 {
+			prepMax = min(8, runtime.GOMAXPROCS(0))
+		}
+		select {
+		case <-db.closeCh:
+		default:
+			db.startVlogDictPreparerWithMaxWorkers(l, prepMax)
+		}
 		db.leafLogAppendLanes[workerIndex] = l
 		db.publishLeafLogAppendLanesLocked()
 	}
@@ -28515,6 +28524,11 @@ func (db *DB) Close() error {
 		closeLaneWorkers(l)
 	}
 	closeLaneWorkers(&db.leafLog)
+	for _, l := range db.leafLogAppendLanesSnapshot() {
+		if l != &db.leafLog {
+			closeLaneWorkers(l)
+		}
+	}
 	if writeMuHeld {
 		db.writeMu.Unlock()
 	}
