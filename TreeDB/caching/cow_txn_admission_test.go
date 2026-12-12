@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/batch"
@@ -332,5 +333,49 @@ func TestConditionalTxnUnsupportedPublicOwnerIsImmutableAndBareAPIUnchanged(t *t
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCOWTxnBeginDoesNotBlockOnWriterMuOnceJournalInitialized(t *testing.T) {
+	db, c := cowCutFixture(t)
+	owner := transactionowner.New()
+	if err := db.backend.(*backenddb.DB).BindPrivateCOWOwner(owner); err != nil {
+		t.Fatal(err)
+	}
+	c.txnOwner = owner
+
+	// First transaction initializes c.journal and sets c.journalReady.
+	var tx1 ConditionalTxn
+	if err := db.InitOwnedCOWTxn(&tx1, owner, nil); err != nil {
+		t.Fatalf("first InitOwnedCOWTxn: %v", err)
+	}
+	if err := tx1.Close(); err != nil {
+		t.Fatalf("close tx1: %v", err)
+	}
+	if !c.journalReady.Load() {
+		t.Fatal("expected cow.journalReady=true after first transaction")
+	}
+
+	// Hold c.writerMu exclusively and prove a concurrent transaction begin
+	// completes immediately without blocking on c.writerMu.
+	c.writerMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		var tx2 ConditionalTxn
+		if err := db.InitOwnedCOWTxn(&tx2, owner, nil); err != nil {
+			done <- err
+			return
+		}
+		done <- tx2.Close()
+	}()
+	select {
+	case err := <-done:
+		c.writerMu.Unlock()
+		if err != nil {
+			t.Fatalf("concurrent InitOwnedCOWTxn while writerMu held: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		c.writerMu.Unlock()
+		t.Fatal("InitOwnedCOWTxn blocked on cow.writerMu after journalReady=true")
 	}
 }

@@ -486,6 +486,7 @@ type cowCache struct {
 	journalCount, journalBytes, journalFloor, journalPoints, journalRanges                         atomic.Uint64
 	txnOwner                                                                                       *transactionowner.Owner
 	journal                                                                                        *txnJournal
+	journalReady                                                                                   atomic.Bool
 	writerMu                                                                                       sync.Mutex
 	readGate                                                                                       cowReadGate
 	readClosed                                                                                     atomic.Bool
@@ -1484,6 +1485,7 @@ func (c *cowCache) closeWithBudget(closeBudget bool) error {
 	// FIFO/index cleanup and admission release are finite but stay outside
 	// the publication latch; writer exclusion still prevents mutation.
 	if c.journal != nil {
+		c.journalReady.Store(false)
 		c.journal.Close()
 		c.updateTxnStats()
 	}

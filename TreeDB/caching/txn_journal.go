@@ -52,6 +52,9 @@ func (c *cowCache) txnJournalCapacity() int {
 
 func (c *cowCache) ensureTxnJournal() error {
 	if c.journal != nil || c.txnOwner == nil {
+		if c.journal != nil {
+			c.journalReady.Store(true)
+		}
 		return nil
 	}
 	n := c.txnJournalCapacity()
@@ -67,6 +70,9 @@ func (c *cowCache) ensureTxnJournal() error {
 		}
 		return c.budget.AcquireExternal(charge)
 	})
+	if err == nil && c.journal != nil {
+		c.journalReady.Store(true)
+	}
 	return err
 }
 func (tx *ConditionalTxn) validateCOWJournal() error {
