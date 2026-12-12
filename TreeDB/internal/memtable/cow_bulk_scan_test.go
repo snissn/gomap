@@ -181,3 +181,150 @@ func TestCOWDeltaScanMergedWithBulkLoserTreeEquivalence(t *testing.T) {
 		})
 	}
 }
+
+func TestCOWBulkBuildAppendGeneralLoserTreeEquivalence(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	for _, numTail := range []int{1, 2, 3, 7, 8, 9, 15, 24} {
+		for _, withPrebuilt := range []bool{false, true} {
+			t.Run(fmt.Sprintf("tail=%d/prebuilt=%t", numTail, withPrebuilt), func(t *testing.T) {
+				var priv btree.Map[string, cowValue]
+				expected := make(map[string]string)
+				for i := 0; i < 20; i++ {
+					k := fmt.Sprintf("k%04d", rng.Intn(150))
+					v := "priv:" + k
+					priv.Set(k, makeScanTestVal(v))
+					expected[k] = v
+				}
+				var privMax string
+				hasPrivMax := false
+				priv.Scan(func(k string, _ cowValue) bool {
+					privMax = k
+					hasPrivMax = true
+					return true
+				})
+
+				// Keep 1 older run before mergeStart to exercise lookupOlderPrev.
+				olderEntries := []cowDeltaEntry{
+					{key: "k0010", value: makeScanTestVal("older:k0010")},
+					{key: "k0042", value: makeScanTestVal("older:k0042")},
+				}
+				expected["k0010"] = "older:k0010"
+				expected["k0042"] = "older:k0042"
+				runs := make([]cowBulkRun, 0, 1+numTail)
+				runs = append(runs, cowBulkRun{
+					minKey:  olderEntries[0].key,
+					maxKey:  olderEntries[len(olderEntries)-1].key,
+					entries: olderEntries,
+					tier:    2,
+				})
+				tailMaxLen := 0
+				for r := 0; r < numTail; r++ {
+					rawInline := r%3 == 0
+					keySet := map[string]struct{}{"k0010": {}, "k0055": {}}
+					base := (r % 5) * 20
+					for j := 0; j < 18; j++ {
+						keySet[fmt.Sprintf("k%04d", base+rng.Intn(50))] = struct{}{}
+					}
+					keys := make([]string, 0, len(keySet))
+					for k := range keySet {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					entries := make([]cowDeltaEntry, len(keys))
+					for i, k := range keys {
+						payload := fmt.Sprintf("tail%d:%s", r, k)
+						expected[k] = payload
+						if rawInline {
+							entries[i] = cowDeltaEntry{key: k, value: cowValue(payload)}
+						} else {
+							entries[i] = cowDeltaEntry{key: k, value: makeScanTestVal(payload)}
+						}
+					}
+					tailMaxLen += len(entries)
+					runs = append(runs, cowBulkRun{
+						minKey:    keys[0],
+						maxKey:    keys[len(keys)-1],
+						entries:   entries,
+						tier:      0,
+						rawInline: rawInline,
+					})
+				}
+				oldBulk := &cowBulkRuns{runs: runs}
+				oldBulk.minKey = runs[0].minKey
+				oldBulk.maxKey = runs[0].maxKey
+				for _, run := range runs {
+					oldBulk.count += len(run.entries)
+					if run.minKey < oldBulk.minKey {
+						oldBulk.minKey = run.minKey
+					}
+					if run.maxKey > oldBulk.maxKey {
+						oldBulk.maxKey = run.maxKey
+					}
+				}
+				beforeCount := len(expected)
+
+				newKeySet := map[string]struct{}{"k0010": {}, "k0042": {}, "k0055": {}, "k0149": {}}
+				for j := 0; len(newKeySet) < 72; j++ {
+					newKeySet[fmt.Sprintf("k%04d", rng.Intn(300))] = struct{}{}
+				}
+				newKeys := make([]string, 0, len(newKeySet))
+				for k := range newKeySet {
+					newKeys = append(newKeys, k)
+				}
+				sort.Strings(newKeys)
+				muts := make([]COWMutation, len(newKeys))
+				for i, k := range newKeys {
+					payload := "new:" + k
+					expected[k] = payload
+					muts[i] = COWMutation{Key: []byte(k), Value: []byte(payload), Flags: node.FlagInline}
+				}
+				wantAdded := len(expected) - beforeCount
+
+				var pb *COWPrebuiltBulk
+				pCharge, _, ok := MeasureCOWPrebuiltBulk(muts)
+				if !ok {
+					t.Fatal("MeasureCOWPrebuiltBulk failed")
+				}
+				if withPrebuilt {
+					pb = BuildCOWPrebuiltBulkOwnedValues(muts, pCharge, 0)
+				}
+
+				plan := cowBulkAppendPlan{
+					mergeStart:  1,
+					mergeMaxLen: tailMaxLen + len(muts),
+					outRuns:     2,
+					outTier:     1,
+					compact:     true,
+					nodeCharge:  cowBulkRunsHeaderCharge(2) + cowDeltaCharge(tailMaxLen+len(muts)),
+				}
+
+				nextBulk, added, _, _ := cowBulkBuildAppend(
+					&priv, privMax, hasPrivMax, oldBulk, muts, plan, pCharge, false, pb,
+				)
+				if added != wantAdded {
+					t.Fatalf("added=%d want %d", added, wantAdded)
+				}
+
+				// Verify full merged scan equals expected map.
+				var got []COWRecord
+				cowDeltaScanMergedWithBulk(&priv, nil, nil, nextBulk, func(rec COWRecord) bool {
+					got = append(got, rec)
+					return true
+				})
+				wantKeys := make([]string, 0, len(expected))
+				for k := range expected {
+					wantKeys = append(wantKeys, k)
+				}
+				sort.Strings(wantKeys)
+				if len(got) != len(wantKeys) {
+					t.Fatalf("merged len=%d want %d", len(got), len(wantKeys))
+				}
+				for i, k := range wantKeys {
+					if string(got[i].Key) != k || string(got[i].Value) != expected[k] {
+						t.Fatalf("idx %d mismatch: got=(%q,%q) want=(%q,%q)", i, got[i].Key, got[i].Value, k, expected[k])
+					}
+				}
+			})
+		}
+	}
+}

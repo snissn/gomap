@@ -684,70 +684,172 @@ func cowBulkBuildAppend(
 		}
 	} else {
 		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
-		// compacted run of tier plan.outTier without allocating an intermediate
-		// slice for entries.
+		// compacted run of tier plan.outTier using a zero-alloc stack tournament
+		// loser tree + strictly-dominant winner-sticky bulk copy.
+		const cowBulkCompactMaxTree = 32 // next power of 2 >= cowBulkMaxRuns (24)
 		tailRuns := oldRuns[plan.mergeStart:]
 		numTail := len(tailRuns)
 		var tailIdx [cowBulkMaxRuns]int
+		var tailCurKey [cowBulkMaxRuns]string
+		var lt [cowBulkCompactMaxTree]int8
+		treeSize := 0
+		winner := int8(-1)
+		stickyValid := false
+		hasBound := false
+		var bound string
+
+		tailRunBeats := func(a, b int8) bool {
+			if a < 0 {
+				return false
+			}
+			if b < 0 {
+				return true
+			}
+			ka := tailCurKey[a]
+			kb := tailCurKey[b]
+			return ka < kb || (ka == kb && a > b)
+		}
+		if numTail == 1 {
+			if len(tailRuns[0].entries) > 0 {
+				winner = 0
+				tailCurKey[0] = tailRuns[0].entries[0].key
+				stickyValid = true
+			}
+		} else if numTail >= 2 && numTail <= cowBulkCompactMaxTree {
+			treeSize = 1 << bits.Len(uint(numTail-1))
+			var winners [cowBulkCompactMaxTree * 2]int8
+			for i := 0; i < treeSize; i++ {
+				if i < numTail && len(tailRuns[i].entries) > 0 {
+					winners[treeSize+i] = int8(i)
+					tailCurKey[i] = tailRuns[i].entries[0].key
+				} else {
+					winners[treeSize+i] = -1
+				}
+			}
+			for node := treeSize - 1; node >= 1; node-- {
+				left := winners[node*2]
+				right := winners[node*2+1]
+				if tailRunBeats(left, right) {
+					winners[node] = left
+					lt[node] = right
+				} else {
+					winners[node] = right
+					lt[node] = left
+				}
+			}
+			winner = winners[1]
+		}
+		replayTailWinner := func(r int8) {
+			if numTail == 1 {
+				if tailIdx[0] >= len(tailRuns[0].entries) {
+					winner = -1
+					stickyValid = false
+				} else {
+					tailCurKey[0] = tailRuns[0].entries[tailIdx[0]].key
+					stickyValid = true
+				}
+				return
+			}
+			w := r
+			if tailIdx[r] >= len(tailRuns[r].entries) {
+				w = -1
+			} else {
+				tailCurKey[r] = tailRuns[r].entries[tailIdx[r]].key
+			}
+			samePath := true
+			newHasBound := false
+			var newBound string
+			for node := (treeSize + int(r)) >> 1; node >= 1; node >>= 1 {
+				opp := lt[node]
+				if opp >= 0 {
+					if w < 0 || tailRunBeats(opp, w) {
+						lt[node] = w
+						w = opp
+						samePath = false
+					} else if samePath {
+						lk := tailCurKey[opp]
+						if !newHasBound || lk < newBound {
+							newBound = lk
+							newHasBound = true
+						}
+					}
+				}
+			}
+			winner = w
+			if samePath && w >= 0 {
+				stickyValid = true
+				hasBound = newHasBound
+				bound = newBound
+			} else {
+				stickyValid = false
+			}
+		}
+
 		newIdx := 0
 		merged := make([]cowDeltaEntry, 0, plan.mergeMaxLen)
 
 		for {
-			bestRun := -1
-			var tieMask uint32
-			var bestKey string
-			var bestVal cowValue
-			var bestRaw bool
-			hasBest := false
+			hasNew := newIdx < len(entries)
+			if winner < 0 && !hasNew {
+				break
+			}
 
-			// Evaluate tailRuns in ascending priority order (oldest -> newest).
-			for r := 0; r < numTail; r++ {
-				if tailIdx[r] >= len(tailRuns[r].entries) {
-					continue
+			// Sticky bulk-copy fast path: runs with ZERO extra ancestor compares
+			// whenever winner survived its replay path (samePath == true).
+			if stickyValid && winner >= 0 && !tailRuns[winner].rawInline {
+				hasStop := hasBound
+				stopBound := bound
+				if hasNew {
+					k := entries[newIdx].Key
+					var nk string
+					if len(k) > 0 {
+						nk = unsafe.String(unsafe.SliceData(k), len(k))
+					}
+					if !hasStop || nk < stopBound {
+						stopBound = nk
+						hasStop = true
+					}
 				}
-				e := tailRuns[r].entries[tailIdx[r]]
-				if !hasBest {
-					hasBest = true
-					bestKey = e.key
-					bestVal = e.value
-					bestRaw = tailRuns[r].rawInline
-					bestRun = r
-					tieMask = uint32(1) << uint(r)
-				} else if e.key < bestKey {
-					bestKey = e.key
-					bestVal = e.value
-					bestRaw = tailRuns[r].rawInline
-					bestRun = r
-					tieMask = uint32(1) << uint(r)
-				} else if e.key == bestKey {
-					bestVal = e.value
-					bestRaw = tailRuns[r].rawInline
-					bestRun = r
-					tieMask |= uint32(1) << uint(r)
+				if !hasStop || tailCurKey[winner] < stopBound {
+					wEntries := tailRuns[winner].entries
+					startIdx := tailIdx[winner]
+					wi := startIdx
+					wLen := len(wEntries)
+					if hasStop {
+						for wi < wLen && wEntries[wi].key < stopBound {
+							wi++
+						}
+					} else {
+						wi = wLen
+					}
+					merged = append(merged, wEntries[startIdx:wi]...)
+					tailIdx[winner] = wi
+					replayTailWinner(winner)
+					continue
 				}
 			}
 
 			useNew := false
-			if newIdx < len(entries) {
-				if !hasBest {
-					hasBest = true
-					useNew = true
-				} else {
+			shadowedTail := false
+			var bestKey string
+			var bestVal cowValue
+			var bestRaw bool
+			if winner < 0 {
+				useNew = true
+			} else {
+				e := tailRuns[winner].entries[tailIdx[winner]]
+				bestKey = e.key
+				bestVal = e.value
+				bestRaw = tailRuns[winner].rawInline
+				if hasNew {
 					cmp := cowKeyCompare(bestKey, entries[newIdx].Key)
 					if cmp > 0 {
-						// entries[newIdx].Key < bestKey
 						useNew = true
-						tieMask = 0
-						bestRun = -1
 					} else if cmp == 0 {
-						// entries[newIdx] shadows tailRuns; bestVal is highest-precedence prev in tailRuns!
 						useNew = true
+						shadowedTail = true
 					}
 				}
-			}
-
-			if !hasBest {
-				break
 			}
 
 			if useNew {
@@ -763,8 +865,12 @@ func cowBulkBuildAppend(
 				}
 				var prev cowValue
 				var prevRaw, hasPrev bool
-				if bestRun >= 0 {
+				if shadowedTail {
 					prev, prevRaw, hasPrev = bestVal, bestRaw, true
+					for winner >= 0 && tailCurKey[winner] == bestKey {
+						tailIdx[winner]++
+						replayTailWinner(winner)
+					}
 				} else {
 					prev, prevRaw, hasPrev = lookupOlderPrev(raw.Key)
 				}
@@ -780,12 +886,10 @@ func cowBulkBuildAppend(
 					outVal = cowEncodeRawInlineValue(bestVal)
 				}
 				merged = append(merged, cowDeltaEntry{key: bestKey, value: outVal})
-			}
-
-			for m := tieMask; m != 0; {
-				r := bits.TrailingZeros32(m)
-				m &^= uint32(1) << uint(r)
-				tailIdx[r]++
+				for winner >= 0 && tailCurKey[winner] == bestKey {
+					tailIdx[winner]++
+					replayTailWinner(winner)
+				}
 			}
 		}
 
@@ -1208,6 +1312,7 @@ func cowDeltaScanMergedWithBulk(
 	}
 	treeSize := 0
 	winner := int8(-1)
+	stickyValid := false
 	hasBound := false
 	var bound string
 
@@ -1226,26 +1331,11 @@ func cowDeltaScanMergedWithBulk(
 		return ka < kb || (ka == kb && a > b)
 	}
 
-	computeWinnerBound := func() {
-		hasBound = false
-		if winner < 0 || treeSize < 2 {
-			return
-		}
-		for node := (treeSize + int(winner)) >> 1; node >= 1; node >>= 1 {
-			if loser := lt[node]; loser >= 0 {
-				lk := bulkCurKey[loser]
-				if !hasBound || lk < bound {
-					bound = lk
-					hasBound = true
-				}
-			}
-		}
-	}
-
 	if numRuns == 1 {
 		if len(bulk.runs[0].entries) > 0 {
 			winner = 0
 			bulkCurKey[0] = bulk.runs[0].entries[0].key
+			stickyValid = true
 		}
 	} else if numRuns >= 2 && numRuns <= cowBulkScanMaxTree {
 		treeSize = 1 << bits.Len(uint(numRuns-1))
@@ -1270,15 +1360,16 @@ func cowDeltaScanMergedWithBulk(
 			}
 		}
 		winner = winners[1]
-		computeWinnerBound()
 	}
 
 	replayBulkWinner := func(r int8) {
 		if numRuns == 1 {
 			if bulkIdx[0] >= len(bulk.runs[0].entries) {
 				winner = -1
+				stickyValid = false
 			} else {
 				bulkCurKey[0] = bulk.runs[0].entries[bulkIdx[0]].key
+				stickyValid = true
 			}
 			return
 		}
@@ -1298,24 +1389,22 @@ func cowDeltaScanMergedWithBulk(
 					lt[node] = w
 					w = opp
 					samePath = false
-				}
-				if samePath {
-					if loser := lt[node]; loser >= 0 {
-						lk := bulkCurKey[loser]
-						if !newHasBound || lk < newBound {
-							newBound = lk
-							newHasBound = true
-						}
+				} else if samePath {
+					lk := bulkCurKey[opp]
+					if !newHasBound || lk < newBound {
+						newBound = lk
+						newHasBound = true
 					}
 				}
 			}
 		}
 		winner = w
-		if samePath {
+		if samePath && w >= 0 {
+			stickyValid = true
 			hasBound = newHasBound
 			bound = newBound
 		} else {
-			computeWinnerBound()
+			stickyValid = false
 		}
 	}
 
@@ -1328,10 +1417,9 @@ func cowDeltaScanMergedWithBulk(
 				return false
 			}
 
-			// Sticky winner fast path: while winner's key is strictly less than
-			// min(bulkAncestorBound, l0, l1, limit), no other bulk run, L0, L1,
-			// or tree key can equal or precede it. Emit in a tight 1-compare loop.
-			if winner >= 0 {
+			// Sticky winner fast path: runs with ZERO extra ancestor compares
+			// whenever winner survived its replay path (samePath == true).
+			if stickyValid && winner >= 0 {
 				hasStop := hasBound
 				stopBound := bound
 				if hasLimit && (!hasStop || limit < stopBound) {
