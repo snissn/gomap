@@ -707,8 +707,12 @@ func TestEstimatedDocumentCount_EmptyFilterContextCancellation(t *testing.T) {
 				t.Fatalf("InsertBatch: %v", err)
 			}
 
-			// Counter is still cold (uninitialized). An already-canceled context must
-			// return context.Canceled without initializing/caching a partial count.
+			// Simulate cold counter (e.g. after reopen) by invalidating liveDocCount.
+			// An already-canceled context must return context.Canceled without
+			// initializing/caching a partial count.
+			if coord := col.collectionSchemaCoordinator(); coord != nil {
+				coord.liveDocCount.invalidate()
+			}
 			canceledCtx, cancel := context.WithCancel(context.Background())
 			cancel()
 			if _, err := col.CountDocuments(canceledCtx, DocumentFilter{}, CountOptions{}); !errors.Is(err, context.Canceled) {

@@ -133,6 +133,41 @@ func (lc *collectionLiveDocCount) invalidate() {
 	lc.mu.Unlock()
 }
 
+// beginCreateEmpty records the current mutation sequence before a fresh
+// CreateCollection publishes, preventing a racing writer from being overwritten.
+func (lc *collectionLiveDocCount) beginCreateEmpty() uint64 {
+	lc.inFlight.Add(1)
+	lc.mu.Lock()
+	seq := lc.mutSeq
+	lc.mu.Unlock()
+	return seq
+}
+
+// endCreateEmpty initializes the live document count to 0 (encoded as 1) when a
+// fresh collection is created with no intervening or concurrent mutations.
+func (lc *collectionLiveDocCount) endCreateEmpty(seqBefore uint64, tracked bool) {
+	lc.mu.Lock()
+	if tracked {
+		if lc.val.Load() == 0 && lc.inFlight.Load() == 1 && lc.mutSeq == seqBefore {
+			lc.val.Store(1)
+		}
+	} else {
+		if lc.val.Load() == 0 && lc.inFlight.Load() == 0 && lc.mutSeq == 0 {
+			lc.val.Store(1)
+		}
+	}
+	lc.mu.Unlock()
+	if tracked {
+		lc.inFlight.Add(-1)
+	}
+}
+
+func (lc *collectionLiveDocCount) abortCreateEmpty(tracked bool) {
+	if tracked {
+		lc.inFlight.Add(-1)
+	}
+}
+
 type collectionSchemaCoordinator struct {
 	liveDocCount            collectionLiveDocCount
 	semanticStreamBlockIDs  semanticStreamBlockIDAllocatorState
@@ -476,6 +511,20 @@ func runCollectionSchemaMutationBeforeLockHookForTest() {
 	if fn != nil {
 		fn()
 	}
+}
+
+func existingCollectionSchemaCoordinatorForDBCollection(db *backenddb.DB, collection string) *collectionSchemaCoordinator {
+	if db == nil || collection == "" {
+		return nil
+	}
+	dbCoord := collectionDBSchemaCoordinatorForDB(db)
+	if dbCoord == nil {
+		return nil
+	}
+	dbCoord.mu.Lock()
+	coord := dbCoord.collections[collection]
+	dbCoord.mu.Unlock()
+	return coord
 }
 
 func collectionSchemaCoordinatorForDBCollection(db *backenddb.DB, collection string) *collectionSchemaCoordinator {

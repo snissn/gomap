@@ -185,6 +185,18 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		}
 		defer intent.ReleaseNativeSealedReceipt()
 	}
+	var (
+		preCountCoord  *collectionSchemaCoordinator
+		preCountSeq    uint64
+		preCountActive bool
+	)
+	if !alreadyExisted && apply == nil {
+		if existingCoord := existingCollectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); existingCoord != nil {
+			preCountCoord = existingCoord
+			preCountSeq = existingCoord.liveDocCount.beginCreateEmpty()
+			preCountActive = true
+		}
+	}
 	result, err := m.db.WriteNativePublication(native, intent, sync)
 	if apply != nil {
 		apply.result = result
@@ -193,6 +205,9 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		err = errors.Join(err, cancelPrivateNativePublication(native))
 	}
 	if err != nil {
+		if preCountCoord != nil {
+			preCountCoord.liveDocCount.abortCreateEmpty(preCountActive)
+		}
 		if result.Assigned || result.LogicalInstalled {
 			err = commitAmbiguousError("native collection create completion", err)
 		}
@@ -204,8 +219,15 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 		}
 		return nil, false, err
 	}
-	if coord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); coord != nil {
-		coord.secondaryIndexCount.Store(int32(len(normalized.Indexes)))
+	if colCoord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); colCoord != nil {
+		colCoord.secondaryIndexCount.Store(int32(len(normalized.Indexes)))
+		if !alreadyExisted && apply == nil {
+			colCoord.liveDocCount.endCreateEmpty(preCountSeq, preCountActive)
+		} else if preCountCoord != nil {
+			preCountCoord.liveDocCount.abortCreateEmpty(preCountActive)
+		}
+	} else if preCountCoord != nil {
+		preCountCoord.liveDocCount.abortCreateEmpty(preCountActive)
 	}
 	return normalized.copy(), alreadyExisted, nil
 }
