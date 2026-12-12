@@ -767,8 +767,8 @@ func cowBulkMergePrebuiltDisjoint(
 				lastKey = e.key
 			}
 			idx++
-			pos[w] = idx
 			if idx >= len(runEntries) {
+				pos[w] = idx
 				// First run exhausted; replay exhaustion and finish in general loop.
 				p := (8 + w) >> 1
 				w = -1
@@ -794,30 +794,127 @@ func cowBulkMergePrebuiltDisjoint(
 				break
 			}
 			wKey := runEntries[idx].key
-			curKey[w] = wKey
 
-			// Unrolled 3-level loser tree replay (all 8 runs active, so tree[p] >= 0).
-			p := (8 + w) >> 1
-			loser := tree[p]
-			lKey := curKey[loser]
-			if lKey < wKey || (loser > w && lKey == wKey) {
-				tree[p] = w
-				w = loser
-				wKey = lKey
+			// Strictly-dominant 3-level loser tree replay: when w still beats
+			// all 3 ancestors (wKey < lKey1, lKey2, lKey3), bulk-copy the entire
+			// winning suffix < min(lKey1, lKey2, lKey3) in one memmove without
+			// replaying the tree; when w loses at any level, zero extra compares
+			// are performed compared to standard replay.
+			p1 := (8 + w) >> 1
+			loser1 := tree[p1]
+			lKey1 := curKey[loser1]
+			if wKey < lKey1 {
+				p2 := p1 >> 1
+				loser2 := tree[p2]
+				lKey2 := curKey[loser2]
+				if wKey < lKey2 {
+					loser3 := tree[1]
+					lKey3 := curKey[loser3]
+					if wKey < lKey3 {
+						bound := lKey1
+						if lKey2 < bound {
+							bound = lKey2
+						}
+						if lKey3 < bound {
+							bound = lKey3
+						}
+						startIdx := idx
+						idx++
+						for idx < len(runEntries) && runEntries[idx].key < bound {
+							idx++
+						}
+						outLen += copy(merged[outLen:], runEntries[startIdx:idx])
+						lastKey = runEntries[idx-1].key
+						pos[w] = idx
+						if idx >= len(runEntries) {
+							p := p1
+							w = -1
+							var remKey string
+							for p > 0 {
+								loser := tree[p]
+								if loser >= 0 {
+									if w < 0 {
+										tree[p] = -1
+										w = loser
+										remKey = curKey[loser]
+									} else {
+										lKey := curKey[loser]
+										if lKey < remKey || (loser > w && lKey == remKey) {
+											tree[p] = w
+											w = loser
+											remKey = lKey
+										}
+									}
+								}
+								p >>= 1
+							}
+							break
+						}
+						wKey = runEntries[idx].key
+						curKey[w] = wKey
+						// Replay the boundary key (>= bound) through all 3 levels.
+						if lKey1 < wKey || (loser1 > w && lKey1 == wKey) {
+							tree[p1] = w
+							w = loser1
+							wKey = lKey1
+						}
+						if lKey2 < wKey || (loser2 > w && lKey2 == wKey) {
+							tree[p2] = w
+							w = loser2
+							wKey = lKey2
+						}
+						if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
+							tree[1] = w
+							w = loser3
+						}
+						continue
+					}
+					// Beat levels 1 & 2, lost/tied level 3.
+					pos[w] = idx
+					curKey[w] = wKey
+					if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
+						tree[1] = w
+						w = loser3
+					}
+					continue
+				}
+				// Beat level 1, lost/tied level 2.
+				pos[w] = idx
+				curKey[w] = wKey
+				if lKey2 < wKey || (loser2 > w && lKey2 == wKey) {
+					tree[p2] = w
+					w = loser2
+					wKey = lKey2
+				}
+				loser3 := tree[1]
+				lKey3 := curKey[loser3]
+				if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
+					tree[1] = w
+					w = loser3
+				}
+				continue
 			}
-			p >>= 1
-			loser = tree[p]
-			lKey = curKey[loser]
-			if lKey < wKey || (loser > w && lKey == wKey) {
-				tree[p] = w
-				w = loser
-				wKey = lKey
+			// Lost/tied at level 1.
+			pos[w] = idx
+			curKey[w] = wKey
+			if lKey1 < wKey || (loser1 > w && lKey1 == wKey) {
+				tree[p1] = w
+				w = loser1
+				wKey = lKey1
 			}
-			loser = tree[1]
-			lKey = curKey[loser]
-			if lKey < wKey || (loser > w && lKey == wKey) {
+			p2 := p1 >> 1
+			loser2 := tree[p2]
+			lKey2 := curKey[loser2]
+			if lKey2 < wKey || (loser2 > w && lKey2 == wKey) {
+				tree[p2] = w
+				w = loser2
+				wKey = lKey2
+			}
+			loser3 := tree[1]
+			lKey3 := curKey[loser3]
+			if lKey3 < wKey || (loser3 > w && lKey3 == wKey) {
 				tree[1] = w
-				w = loser
+				w = loser3
 			}
 		}
 	}
@@ -831,6 +928,33 @@ func cowBulkMergePrebuiltDisjoint(
 			lastKey = e.key
 		}
 		idx++
+		if idx < len(runEntries) {
+			hasBound := false
+			var bound string
+			for bp := (numRuns + w) >> 1; bp > 0; bp >>= 1 {
+				if opp := tree[bp]; opp >= 0 {
+					k := curKey[opp]
+					if !hasBound || k < bound {
+						hasBound = true
+						bound = k
+					}
+				}
+			}
+			if !hasBound {
+				// Last remaining active run: copy entire tail in one memmove.
+				outLen += copy(merged[outLen:], runEntries[idx:])
+				break
+			}
+			if runEntries[idx].key < bound {
+				startIdx := idx
+				idx++
+				for idx < len(runEntries) && runEntries[idx].key < bound {
+					idx++
+				}
+				outLen += copy(merged[outLen:], runEntries[startIdx:idx])
+				lastKey = runEntries[idx-1].key
+			}
+		}
 		pos[w] = idx
 		p := (numRuns + w) >> 1
 		if idx < len(runEntries) {
