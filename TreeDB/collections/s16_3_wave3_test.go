@@ -46,6 +46,20 @@ func TestS16_3Wave3WithMetaViewFreshnessAndSameCachedCatalog(t *testing.T) {
 	if !colA.SameCachedCatalog(colB) {
 		t.Fatal("expected SameCachedCatalog(same manager handle) == true")
 	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !colA.SameCachedCatalog(colB) {
+			panic("SameCachedCatalog unexpectedly returned false")
+		}
+	}); allocs != 0 {
+		t.Fatalf("SameCachedCatalog(same manager handle) allocs=%g, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !colA.SameCachedCatalog(colB) {
+			panic("SameCachedCatalog unexpectedly returned false")
+		}
+	}); allocs != 0 {
+		t.Fatalf("SameCachedCatalog(same manager handle) allocs=%g, want 0", allocs)
+	}
 
 	// Mutate schema via colB and verify colA.WithMetaView sees the fresh index immediately.
 	if _, err := colB.CreateIndex(IndexDefinition{Name: "email_1", Field: "email", ValueType: IndexValueString, Unique: true}); err != nil {
@@ -69,6 +83,25 @@ func TestS16_3Wave3WithMetaViewFreshnessAndSameCachedCatalog(t *testing.T) {
 	})
 	if seenIdx != 0 {
 		t.Fatalf("WithMetaView after DropIndex got indexes=%d want 0", seenIdx)
+	}
+
+	// Dropping and recreating the collection must produce a distinct incarnation
+	// so stale pre-drop handles return false from SameCachedCatalog.
+	if _, err := mgr.DropCollection("wave3_meta"); err != nil {
+		t.Fatalf("DropCollection: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "wave3_meta",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("re-CreateCollection: %v", err)
+	}
+	colC, err := mgr.OpenCollection("wave3_meta")
+	if err != nil {
+		t.Fatalf("OpenCollection after recreate: %v", err)
+	}
+	if colA.SameCachedCatalog(colC) {
+		t.Fatal("expected SameCachedCatalog across Drop+Recreate incarnation to return false")
 	}
 }
 

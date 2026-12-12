@@ -5094,6 +5094,14 @@ func (c *Collection) SameCachedCatalog(other *Collection) bool {
 		if c.nativeJSON == nil || other.nativeJSON == nil || c.nativeJSON.db != other.nativeJSON.db || c.name != other.name || c.manager.isClosing() || other.manager.isClosing() {
 			return false
 		}
+		if c.nativeIncarnation != 0 && other.nativeIncarnation != 0 {
+			if c.nativeIncarnation != other.nativeIncarnation {
+				return false
+			}
+			if c.nativeJSON == other.nativeJSON && c.manager == other.manager {
+				return true
+			}
+		}
 		// Native logical roots need no physical catalog root. Compare actual
 		// incarnation and immutable schema identity while BOTH captures are live;
 		// a concurrent schema replacement conservatively declines coalescing.
