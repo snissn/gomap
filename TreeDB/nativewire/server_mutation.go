@@ -46,6 +46,10 @@ func (s *Server) handleInsertBatchBody(state *connState, sections []iwire.Sectio
 }
 
 func (s *Server) handleInsertBatchFastBody(req insertBatchFastRequest, dst []byte) ([]byte, error) {
+	return s.handleInsertBatchFastBodyOwned(req, dst, false, nil)
+}
+
+func (s *Server) handleInsertBatchFastBodyOwned(req insertBatchFastRequest, dst []byte, allowOwned bool, consumedOwned *bool) ([]byte, error) {
 	if err := s.rejectClusterLocalMutation("insert_batch fast path"); err != nil {
 		return nil, err
 	}
@@ -60,7 +64,7 @@ func (s *Server) handleInsertBatchFastBody(req insertBatchFastRequest, dst []byt
 		}
 		return appendInsertBatchResponseBody(dst, nil, len(req.ids), result.actualAck, result.catalogVersion, result.hasCatalogVersion, false, req.includeMeta)
 	}
-	resultIDs, insertedCount, actualAck, catalogVersion, hasCatalogVersion, err := s.insertBatchDecoded(req.collection, req.format, req.ids, req.docs, req.ack, req.includeResultIDs)
+	resultIDs, insertedCount, actualAck, catalogVersion, hasCatalogVersion, err := s.insertBatchDecodedOwned(req.collection, req.format, req.ids, req.docs, req.ack, req.includeResultIDs, allowOwned, consumedOwned)
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +191,10 @@ func runNativewireInsertBatchWithCapacityFallback(ids, docs [][]byte, includeRes
 }
 
 func (s *Server) insertBatchDecoded(collection *collections.Collection, format collections.DocumentFormat, ids, docs [][]byte, ack AckPolicy, includeResultIDs bool) ([][]byte, int, iwire.AckPolicy, uint64, bool, error) {
+	return s.insertBatchDecodedOwned(collection, format, ids, docs, ack, includeResultIDs, false, nil)
+}
+
+func (s *Server) insertBatchDecodedOwned(collection *collections.Collection, format collections.DocumentFormat, ids, docs [][]byte, ack AckPolicy, includeResultIDs, allowOwned bool, consumedOwned *bool) ([][]byte, int, iwire.AckPolicy, uint64, bool, error) {
 	if err := s.rejectClusterLocalMutation("insert_batch"); err != nil {
 		return nil, 0, 0, 0, false, err
 	}
@@ -197,6 +205,20 @@ func (s *Server) insertBatchDecoded(collection *collections.Collection, format c
 	}
 	resultIDs, err := runNativewireInsertBatchWithCapacityFallback(ids, docs, includeResultIDs, func(chunkIDs, chunkDocs [][]byte) ([][]byte, error) {
 		if format == collections.DocumentFormatBSON {
+			if allowOwned && consumedOwned != nil && len(chunkDocs) >= 256 {
+				if includeResultIDs {
+					res, consumed, err := collection.InsertBatchValidatedBSONOwned(chunkIDs, chunkDocs)
+					if consumed {
+						*consumedOwned = true
+					}
+					return res, err
+				}
+				consumed, err := collection.NativewireInsertBatchOwnedNoResultIDs(chunkIDs, chunkDocs, true)
+				if consumed {
+					*consumedOwned = true
+				}
+				return nil, err
+			}
 			if includeResultIDs {
 				return collection.InsertBatchValidatedBSON(chunkIDs, chunkDocs)
 			}

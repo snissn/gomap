@@ -63,6 +63,10 @@ type standaloneOperationJournalOutcome struct {
 }
 
 func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome) (wire.Document, error) {
+	return s.insertResponseWithJournalOwned(ctx, command, sequences, journal, nil)
+}
+
+func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome, consumedBody *bool) (wire.Document, error) {
 	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
 		return s.clusterRoutedInsertResponse(ctx, provider, command, sequences)
 	}
@@ -152,7 +156,7 @@ func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Doc
 			format = actualFormat
 		}
 	}
-	return s.runMongoInsertCommandWithJournal(name, col, format, ids, stored, ordered, budget, journal)
+	return s.runMongoInsertCommandWithJournalOwned(name, col, format, ids, stored, ordered, budget, journal, consumedBody)
 }
 
 // runMongoInsertCommand applies a fully parsed insert command.  A native
@@ -165,6 +169,10 @@ func (s *Server) runMongoInsertCommand(name string, col *collections.Collection,
 }
 
 func (s *Server) runMongoInsertCommandWithJournal(name string, col *collections.Collection, format collections.DocumentFormat, ids, stored [][]byte, ordered bool, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome) (wire.Document, error) {
+	return s.runMongoInsertCommandWithJournalOwned(name, col, format, ids, stored, ordered, budget, journal, nil)
+}
+
+func (s *Server) runMongoInsertCommandWithJournalOwned(name string, col *collections.Collection, format collections.DocumentFormat, ids, stored [][]byte, ordered bool, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome, consumedBody *bool) (wire.Document, error) {
 	// Preserve the native batch fast path for the normal success case.  Its
 	// planner rejects duplicate conflicts before publishing, so a duplicate can
 	// safely fall back to the per-item path that supplies Mongo's indexed
@@ -183,7 +191,7 @@ func (s *Server) runMongoInsertCommandWithJournal(name string, col *collections.
 			}
 			return marshalInsertResponseWithWriteErrors(0, []mongoWriteError{{index: 0, err: err}})
 		}
-		if batchErr := runMongoInsertBatchValidatedBSONWithJournal(col, ids, stored, budget, journal); batchErr == nil {
+		if batchErr := runMongoInsertBatchValidatedBSONWithJournalOwned(col, ids, stored, budget, journal, consumedBody); batchErr == nil {
 			return marshalInsertResponseWithWriteErrors(int32(len(ids)), nil)
 		} else if (journal != nil && journal.completion.Selected()) || errors.Is(batchErr, collections.ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(batchErr) {
 			return mongoInsertCommandError(batchErr)
@@ -265,10 +273,36 @@ func runMongoInsertBatchValidatedBSON(col *collections.Collection, ids, stored [
 }
 
 func runMongoInsertBatchValidatedBSONWithJournal(col *collections.Collection, ids, stored [][]byte, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome) error {
-	if journal == nil || (budget != nil && budget.insertBatchValidatedBSONHook != nil) {
-		return runMongoInsertBatchValidatedBSON(col, ids, stored, budget)
+	return runMongoInsertBatchValidatedBSONWithJournalOwned(col, ids, stored, budget, journal, nil)
+}
+
+func runMongoInsertBatchValidatedBSONWithJournalOwned(col *collections.Collection, ids, stored [][]byte, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome, consumedBody *bool) error {
+	if budget != nil && budget.insertBatchValidatedBSONHook != nil {
+		return budget.insertBatchValidatedBSONHook(ids, stored)
 	}
-	completion, err := col.InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, stored)
+	if journal == nil {
+		if consumedBody != nil && len(stored) >= 256 {
+			consumed, err := col.InsertBatchValidatedBSONOwnedNoResultIDs(ids, stored)
+			if consumed {
+				*consumedBody = true
+			}
+			return err
+		}
+		return col.InsertBatchValidatedBSONNoResultIDs(ids, stored)
+	}
+	var (
+		completion backenddb.NativeJournalCompletion
+		consumed   bool
+		err        error
+	)
+	if consumedBody != nil && len(stored) >= 256 {
+		completion, consumed, err = col.InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt(ids, stored)
+		if consumed {
+			*consumedBody = true
+		}
+	} else {
+		completion, err = col.InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, stored)
+	}
 	if completion.Selected() && (err == nil || completion.Installed() || completion.Attempted() || completion.AssignedLSN() != 0) {
 		journal.completion, journal.err = completion, err
 		if completion.Installed() {

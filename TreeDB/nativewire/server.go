@@ -192,6 +192,7 @@ type connState struct {
 	reader            *bufio.Reader
 	headerBuf         [iwire.FrameHeaderLenV1]byte
 	readBody          []byte
+	bodyConsumed      bool
 	writeBody         []byte
 	responseBody      []byte
 	compressScratch   []byte
@@ -655,9 +656,13 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 		if work.ctx != nil {
 			requestCtx = work.ctx
 		}
+		state.bodyConsumed = false
 		err = s.handleFrame(requestCtx, conn, state, header, body)
 		work.release()
 		if err != nil {
+			if state.bodyConsumed {
+				state.readBody = nil
+			}
 			if errors.Is(err, errGoaway) {
 				return nil
 			}
@@ -670,6 +675,8 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 			state.readBody = nil
 			state.writeBody = retainSmallPayloadScratch(state.writeBody)
 			state.responseBody = retainSmallPayloadScratch(state.responseBody)
+		} else if state.bodyConsumed {
+			state.readBody = nil
 		} else if body != nil {
 			state.readBody = body[:0]
 		}
@@ -911,7 +918,12 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 				s.counters.incCommandError(iwire.CommandInsertBatch, "insert_batch")
 				return s.writeError(w, header, err)
 			}
-			responseBody, err := s.handleInsertBatchFastBody(req, state.responseScratch())
+			allowOwned := s.peerTransport == nil && header.Flags&iwire.FrameFlagCompressed == 0
+			var bodyConsumed bool
+			responseBody, err := s.handleInsertBatchFastBodyOwned(req, state.responseScratch(), allowOwned, &bodyConsumed)
+			if bodyConsumed {
+				state.bodyConsumed = true
+			}
 			dispatchDone = time.Now()
 			s.counters.addDispatchNanos(uint64(dispatchDone.Sub(start).Nanoseconds()))
 			if err != nil {

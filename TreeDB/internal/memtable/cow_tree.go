@@ -648,6 +648,25 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 			return c, ErrCOWCapacity
 		}
 	}
+	if plan.compact && w.bulk != nil {
+		tailRuns := w.bulk.runs[plan.mergeStart:]
+		pbRaw := pb != nil && !pb.consumed.Load() && len(pb.entries) == len(entries) && pb.rawInline
+		allRaw := pbRaw
+		anyRaw := pbRaw
+		for i := range tailRuns {
+			if tailRuns[i].rawInline {
+				anyRaw = true
+			} else {
+				allRaw = false
+			}
+		}
+		if anyRaw && !allRaw {
+			normCharge, ok := cowBulkRunsRawInlineNormalizeCharge(tailRuns)
+			if !ok || !add(&payload, normCharge) {
+				return c, ErrCOWCapacity
+			}
+		}
+	}
 	c.Nodes = plan.nodeCharge
 	c.Payload = payload
 	c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
@@ -671,18 +690,18 @@ func (w *COWWriter) canAppendDeltaTail(inL0 bool, deltaIdx int) bool {
 		&w.delta[0] == &w.deltaTail[0]
 }
 
-func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, deltaIdx int, inL0, mergeToL1 bool, plan cowL1MergePlan, reusePrepared bool) (COWCharge, string, cowValue, bool, bool, error) {
+func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, deltaIdx int, inL0, mergeToL1 bool, plan cowL1MergePlan, reusePrepared bool) (COWCharge, string, cowValue, bool, bool, bool, error) {
 	var c COWCharge
 	if e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
-		return c, "", "", false, false, fmt.Errorf("COW entry has pointer and tombstone flags")
+		return c, "", "", false, false, false, fmt.Errorf("COW entry has pointer and tombstone flags")
 	}
 	valueSize, ok := cowValueSize(len(e.Value))
 	if !ok {
-		return c, "", "", false, false, ErrCOWCapacity
+		return c, "", "", false, false, false, ErrCOWCapacity
 	}
 	var ownedKey string
 	var prevVal cowValue
-	var keyExists, isBrandNew bool
+	var prevRaw, keyExists, isBrandNew bool
 	nextLogicalLen := w.private.Len() + w.deltaAdded
 	if inL0 {
 		ownedKey = w.delta[deltaIdx].key
@@ -692,9 +711,10 @@ func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, d
 		ownedKey = l1Entry.key
 		prevVal = l1Entry.value
 		keyExists = true
-	} else if bulkEntry, ok := w.bulk.get(e.Key); ok {
+	} else if bulkEntry, bulkRaw, ok := w.bulk.get(e.Key); ok {
 		ownedKey = bulkEntry.key
 		prevVal = bulkEntry.value
+		prevRaw = bulkRaw
 		keyExists = true
 	} else {
 		var inTree bool
@@ -709,7 +729,7 @@ func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, d
 		}
 		if !inTree {
 			if nextLogicalLen == int(^uint(0)>>1) {
-				return c, "", "", false, false, ErrCOWCapacity
+				return c, "", "", false, false, false, ErrCOWCapacity
 			}
 			isBrandNew = true
 			nextLogicalLen++
@@ -741,7 +761,7 @@ func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, d
 		keyCharge := cowAllocation(uint64(len(e.Key)))
 		payload, ok := cowAdd(keyCharge, valCharge)
 		if !ok {
-			return c, "", "", false, false, ErrCOWCapacity
+			return c, "", "", false, false, false, ErrCOWCapacity
 		}
 		c.Payload = payload
 	} else {
@@ -758,10 +778,10 @@ func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, d
 		var ok bool
 		total, ok = cowAdd(total, n)
 		if !ok {
-			return c, "", "", false, false, ErrCOWCapacity
+			return c, "", "", false, false, false, ErrCOWCapacity
 		}
 	}
-	return c, ownedKey, prevVal, keyExists, isBrandNew, nil
+	return c, ownedKey, prevVal, prevRaw, keyExists, isBrandNew, nil
 }
 
 func (w *COWWriter) estimate(entries []COWMutation, opts COWPrepareOptions) (COWCharge, error) {
@@ -942,6 +962,12 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 	if !add(&c.Payload, perKeyAdmitted) || !add(&c.Payload, perValAdmitted) {
 		return c, false, ErrCOWCapacity
 	}
+	if w.bulk != nil {
+		normCharge, ok := cowBulkRunsRawInlineNormalizeCharge(w.bulk.runs)
+		if !ok || !add(&c.Payload, normCharge) {
+			return c, false, ErrCOWCapacity
+		}
+	}
 	// Across any one fork, each original node can be copied only once, even
 	// when deletes and inserts are interleaved. Fresh split nodes are private.
 	totalOps := bufLen + len(entries)
@@ -1022,11 +1048,11 @@ func (w *COWWriter) Estimate(entries []COWMutation, opts COWPrepareOptions) (COW
 		return COWCharge{}, ErrCOWClosed
 	}
 	if deltaIdx, inL0, ok := w.canUseL0(entries, opts); ok {
-		c, _, _, _, _, err := w.estimateSingleDelta(entries[0], opts, deltaIdx, inL0, false, cowL1MergePlan{}, false)
+		c, _, _, _, _, _, err := w.estimateSingleDelta(entries[0], opts, deltaIdx, inL0, false, cowL1MergePlan{}, false)
 		return c, err
 	}
 	if deltaIdx, plan, ok := w.canMergeToL1(entries, opts); ok {
-		c, _, _, _, _, err := w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, plan, false)
+		c, _, _, _, _, _, err := w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, plan, false)
 		return c, err
 	}
 	if bulkPlan, ok := w.canUseBulkRun(entries, opts); ok {
@@ -1144,7 +1170,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	}
 	var singleOwnedKey string
 	var singlePrevVal cowValue
-	var singleKeyExists, singleBrandNew bool
+	var singlePrevRaw, singleKeyExists, singleBrandNew bool
 	var c COWCharge
 	var err error
 	var mergePlan cowL1MergePlan
@@ -1154,10 +1180,10 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	useBulk := false
 	skippedNonEmptyProbes := false
 	if useL0 {
-		c, singleOwnedKey, singlePrevVal, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, inL0, false, cowL1MergePlan{}, dst != nil)
+		c, singleOwnedKey, singlePrevVal, singlePrevRaw, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, inL0, false, cowL1MergePlan{}, dst != nil)
 	} else if idx, plan, ok := w.canMergeToL1(entries, opts); ok {
 		deltaIdx, mergePlan, mergeToL1 = idx, plan, true
-		c, singleOwnedKey, singlePrevVal, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, mergePlan, dst != nil)
+		c, singleOwnedKey, singlePrevVal, singlePrevRaw, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, mergePlan, dst != nil)
 	} else if bp, ok := w.canUseBulkRun(entries, opts); ok {
 		bulkPlan, useBulk = bp, true
 		c, err = w.estimateBulkRun(entries, opts, bulkPlan, dst != nil)
@@ -1323,7 +1349,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			p.l1, actualNodes = cowDeltaL1BuildMerge(w.l1, w.delta, deltaIdx, entry, mergePlan)
 			p.delta = nil
 		}
-		logicalDelta.replace(len(e.Key), value, singlePrevVal)
+		logicalDelta.replaceWithRaw(len(e.Key), value, false, true, singlePrevVal, singlePrevRaw, singleKeyExists)
 		p.logicalBytes, p.logicalOverflow = logicalDelta.bytes, logicalDelta.overflow
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if useBulk {
@@ -1373,8 +1399,13 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		// adjust logicalDelta here.
 		if w.bulk != nil {
 			for i := range w.bulk.runs {
+				rawInline := w.bulk.runs[i].rawInline
 				for _, de := range w.bulk.runs[i].entries {
-					p.private.Set(de.key, de.value)
+					if rawInline {
+						p.private.Set(de.key, cowEncodeRawInlineValue(de.value))
+					} else {
+						p.private.Set(de.key, de.value)
+					}
 				}
 			}
 		}
@@ -2118,8 +2149,8 @@ func (r *COWRoot) Get(key []byte) (COWRecord, bool) {
 		}
 	}
 	if r.bulk != nil {
-		if e, ok := r.bulk.get(key); ok {
-			return e.value.record(e.key), true
+		if rec, ok := r.bulk.getRecord(key); ok {
+			return rec, true
 		}
 	}
 	if r.ordered == nil {
@@ -2167,14 +2198,14 @@ func (r *COWRoot) ScanOwned(iter func(COWRecord) bool) {
 func (r *COWRoot) SeekGE(start, end []byte) (COWRecord, bool) {
 	key, v, found := cowLookupGE(r.tree, start)
 	if r.hasDelta() {
-		bestKey, bestVal, bestFound := key, v, found
+		bestKey, bestVal, bestRaw, bestFound := key, v, false, found
 		if r.bulk != nil {
 			for i := range r.bulk.runs {
 				run := &r.bulk.runs[i]
 				if len(start) == 0 {
 					de := run.entries[0]
 					if !bestFound || de.key <= bestKey {
-						bestKey, bestVal, bestFound = de.key, de.value, true
+						bestKey, bestVal, bestRaw, bestFound = de.key, de.value, run.rawInline, true
 					}
 					continue
 				}
@@ -2184,7 +2215,7 @@ func (r *COWRoot) SeekGE(start, end []byte) (COWRecord, bool) {
 				if di := cowDeltaSeekGE(run.entries, start); di < len(run.entries) {
 					de := run.entries[di]
 					if !bestFound || de.key <= bestKey {
-						bestKey, bestVal, bestFound = de.key, de.value, true
+						bestKey, bestVal, bestRaw, bestFound = de.key, de.value, run.rawInline, true
 					}
 				}
 			}
@@ -2193,7 +2224,7 @@ func (r *COWRoot) SeekGE(start, end []byte) (COWRecord, bool) {
 			if ci, ei, ok := r.l1.seekGE(start); ok {
 				de := r.l1.chunks[ci].entries[ei]
 				if !bestFound || de.key <= bestKey {
-					bestKey, bestVal, bestFound = de.key, de.value, true
+					bestKey, bestVal, bestRaw, bestFound = de.key, de.value, false, true
 				}
 			}
 		}
@@ -2201,12 +2232,15 @@ func (r *COWRoot) SeekGE(start, end []byte) (COWRecord, bool) {
 			if di := cowDeltaSeekGE(r.delta, start); di < len(r.delta) {
 				de := r.delta[di]
 				if !bestFound || de.key <= bestKey {
-					bestKey, bestVal, bestFound = de.key, de.value, true
+					bestKey, bestVal, bestRaw, bestFound = de.key, de.value, false, true
 				}
 			}
 		}
 		if !bestFound || (end != nil && cowKeyCompare(bestKey, end) >= 0) {
 			return COWRecord{}, false
+		}
+		if bestRaw {
+			return cowRawInlineRecord(bestKey, bestVal), true
 		}
 		return bestVal.record(bestKey), true
 	}
@@ -2226,14 +2260,14 @@ func (r *COWRoot) SeekGE(start, end []byte) (COWRecord, bool) {
 func (r *COWRoot) SeekLT(start, end []byte) (COWRecord, bool) {
 	key, v, found := cowLookupLT(r.tree, end)
 	if r.hasDelta() {
-		bestKey, bestVal, bestFound := key, v, found
+		bestKey, bestVal, bestRaw, bestFound := key, v, false, found
 		if r.bulk != nil {
 			for i := range r.bulk.runs {
 				run := &r.bulk.runs[i]
 				if end == nil {
 					de := run.entries[len(run.entries)-1]
 					if !bestFound || de.key >= bestKey {
-						bestKey, bestVal, bestFound = de.key, de.value, true
+						bestKey, bestVal, bestRaw, bestFound = de.key, de.value, run.rawInline, true
 					}
 					continue
 				}
@@ -2243,7 +2277,7 @@ func (r *COWRoot) SeekLT(start, end []byte) (COWRecord, bool) {
 				if di := cowDeltaSeekLT(run.entries, end); di >= 0 {
 					de := run.entries[di]
 					if !bestFound || de.key >= bestKey {
-						bestKey, bestVal, bestFound = de.key, de.value, true
+						bestKey, bestVal, bestRaw, bestFound = de.key, de.value, run.rawInline, true
 					}
 				}
 			}
@@ -2252,7 +2286,7 @@ func (r *COWRoot) SeekLT(start, end []byte) (COWRecord, bool) {
 			if ci, ei, ok := r.l1.seekLT(end); ok {
 				de := r.l1.chunks[ci].entries[ei]
 				if !bestFound || de.key >= bestKey {
-					bestKey, bestVal, bestFound = de.key, de.value, true
+					bestKey, bestVal, bestRaw, bestFound = de.key, de.value, false, true
 				}
 			}
 		}
@@ -2260,12 +2294,15 @@ func (r *COWRoot) SeekLT(start, end []byte) (COWRecord, bool) {
 			if di := cowDeltaSeekLT(r.delta, end); di >= 0 {
 				de := r.delta[di]
 				if !bestFound || de.key >= bestKey {
-					bestKey, bestVal, bestFound = de.key, de.value, true
+					bestKey, bestVal, bestRaw, bestFound = de.key, de.value, false, true
 				}
 			}
 		}
 		if !bestFound || (start != nil && cowKeyCompare(bestKey, start) < 0) {
 			return COWRecord{}, false
+		}
+		if bestRaw {
+			return cowRawInlineRecord(bestKey, bestVal), true
 		}
 		return bestVal.record(bestKey), true
 	}
