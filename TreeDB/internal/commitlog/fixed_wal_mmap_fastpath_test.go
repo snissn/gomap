@@ -341,6 +341,8 @@ func TestFixedWALAtomicMmapRelaxed_BulkStreamReturnsToFixedOnPointBurst(t *testi
 	}
 
 	bulkFrame := fixedWALLifecycleFrame(t, 1<<20)
+	bulkFrame.Version = CommandFrameVersionV2
+	bulkFrame.DurabilityClass = CommandDurabilityRelaxed
 	for i := 0; i < 6; i++ {
 		if _, err := j.AppendCommand(bulkFrame); err != nil {
 			t.Fatalf("AppendCommand bulk %d: %v", i, err)

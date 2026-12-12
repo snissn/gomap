@@ -1404,12 +1404,19 @@ The configured logical command-WAL segment target is independent of initialized
 physical capacity. Initial and forced/checkpoint successors start with at most
 4,199,424 bytes of normal fixed reserve so point/OLTP durable writes stay on
 fixed containers (`fdatasync` without `i_size`/journal metadata overhead). In
-production journals, non-forced pressure or logical rotations driven by bulk
-frames (`>= 32 KiB`) switch to append-only strict V2 stream/full-sync
-successors (`bulk_pressure_stream`) without initializing multi-MiB zero-filled
-fixed reserves or spawning background ahead reserves; subsequent forced
-checkpoint rotations (and logical rotations for small frames) return to a fresh
-4,199,424-byte fixed container. For small-frame fixed rotations and explicit
+production journals, non-forced pressure or logical rotations split by
+durability mode: durable writes (including group-commit durable participants
+using deferred fixed flushes) stay on pre-initialized fixed containers grown
+asynchronously via background ahead reserves up to the 64 MiB
+(67,108,864-byte) physical budget so every group-commit `fdatasync` remains
+data-only without ext4 `i_size`/`jbd2` metadata commits (falling back to
+`bulk_pressure_stream` only when an atomic frame's required capacity exceeds
+that budget); relaxed bulk writes (`CommandDurabilityRelaxed` without deferred
+fixed flushes, frames `>= 32 KiB`) switch to append-only strict V2
+stream/full-sync successors (`bulk_pressure_stream`) without initializing
+multi-MiB zero-filled fixed reserves or spawning background ahead reserves;
+subsequent forced checkpoint rotations (and logical rotations for small frames)
+return to a fresh 4,199,424-byte fixed container. For small-frame fixed rotations and explicit
 low-level fixed fixtures, physical pressure grows fresh reserves geometrically
 up to the target's physical byte budget and the 64 MiB (67,108,864-byte) limit
 for ahead reserves, and a larger atomic frame can require a larger reserve for
