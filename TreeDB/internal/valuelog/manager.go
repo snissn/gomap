@@ -418,7 +418,11 @@ func (f *File) takeDecodeScratch(minCap int) []byte {
 	if minCap <= 0 {
 		return nil
 	}
-	f.scratchMu.Lock()
+	// Under concurrent parallel reads, avoid spinning on a single per-file
+	// scratch mutex and fall through directly to the P-local sync.Pool.
+	if !f.scratchMu.TryLock() {
+		return getDecodeScratch(minCap)
+	}
 	if cap(f.decodeScratch) >= minCap {
 		scratch := f.decodeScratch
 		f.decodeScratch = nil
@@ -450,7 +454,10 @@ func (f *File) releaseDecodeScratch(buf []byte) {
 		return
 	}
 	buf = buf[:0]
-	f.scratchMu.Lock()
+	if !f.scratchMu.TryLock() {
+		putDecodeScratch(buf)
+		return
+	}
 	f.stashDecodeScratchLocked(buf)
 	f.scratchMu.Unlock()
 }
