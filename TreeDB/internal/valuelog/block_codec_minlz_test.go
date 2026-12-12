@@ -236,12 +236,15 @@ func TestBlockCodecMinLZ_WriterReaderReopenAndCOW(t *testing.T) {
 	if !bytes.Equal(val, records[0].Value) {
 		t.Fatalf("ReadCOWRecord value mismatch")
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
-		if _, err := ReadCOWRecord(f, ptrs[0], shape, true, payload, raw, out, cowDec.Decode); err != nil {
-			panic(err)
+	decodeFn := cowDec.Decode
+	if !raceEnabled {
+		if allocs := testing.AllocsPerRun(50, func() {
+			if _, err := ReadCOWRecord(f, ptrs[0], shape, true, payload, raw, out, decodeFn); err != nil {
+				panic(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("warm ReadCOWRecord(BlockCodecMinLZ) allocs=%g, want 0", allocs)
 		}
-	}); allocs != 0 {
-		t.Fatalf("warm ReadCOWRecord(BlockCodecMinLZ) allocs=%g, want 0", allocs)
 	}
 	_ = page.ValuePtr{}
 }
