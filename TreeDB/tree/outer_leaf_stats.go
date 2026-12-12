@@ -11,15 +11,26 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-const outerLeafCounterStripeCount = 16
+const outerLeafCounterStripeCount = 64
+
+type outerLeafChecksumOutcome uint8
+
+const (
+	outerLeafChecksumNone outerLeafChecksumOutcome = iota
+	outerLeafChecksumVerified
+	outerLeafChecksumSkipped
+)
 
 type outerLeafCounterStripe struct {
-	loads            atomic.Uint64
-	pointLoads       atomic.Uint64
-	iteratorLoads    atomic.Uint64
-	checksumVerified atomic.Uint64
-	checksumSkipped  atomic.Uint64
-	_                [24]byte // pad to 64-byte cache line
+	pointLoadsVerified    atomic.Uint64
+	pointLoadsSkipped     atomic.Uint64
+	pointLoadsOther       atomic.Uint64
+	iteratorLoadsVerified atomic.Uint64
+	iteratorLoadsSkipped  atomic.Uint64
+	iteratorLoadsOther    atomic.Uint64
+	checksumVerifiedOnly  atomic.Uint64
+	checksumSkippedOnly   atomic.Uint64
+	_                     [64]byte // pad to 128-byte cache line (x86 64B + arm64 128B)
 }
 
 var (
@@ -41,11 +52,14 @@ func outerLeafStripeIndex(ptr page.ValuePtr) uint64 {
 
 func resetOuterLeafReadStatsForTest() {
 	for i := range outerLeafCounterStripes {
-		outerLeafCounterStripes[i].loads.Store(0)
-		outerLeafCounterStripes[i].pointLoads.Store(0)
-		outerLeafCounterStripes[i].iteratorLoads.Store(0)
-		outerLeafCounterStripes[i].checksumVerified.Store(0)
-		outerLeafCounterStripes[i].checksumSkipped.Store(0)
+		outerLeafCounterStripes[i].pointLoadsVerified.Store(0)
+		outerLeafCounterStripes[i].pointLoadsSkipped.Store(0)
+		outerLeafCounterStripes[i].pointLoadsOther.Store(0)
+		outerLeafCounterStripes[i].iteratorLoadsVerified.Store(0)
+		outerLeafCounterStripes[i].iteratorLoadsSkipped.Store(0)
+		outerLeafCounterStripes[i].iteratorLoadsOther.Store(0)
+		outerLeafCounterStripes[i].checksumVerifiedOnly.Store(0)
+		outerLeafCounterStripes[i].checksumSkippedOnly.Store(0)
 	}
 	outerLeafSamplesTotal.Store(0)
 	outerLeafRecent64HitsTotal.Store(0)
@@ -76,12 +90,19 @@ type OuterLeafReadStats struct {
 func OuterLeafReadStatsSnapshot() OuterLeafReadStats {
 	var loads, pointLoads, iteratorLoads, checksumVerified, checksumSkipped uint64
 	for i := range outerLeafCounterStripes {
-		loads += outerLeafCounterStripes[i].loads.Load()
-		pointLoads += outerLeafCounterStripes[i].pointLoads.Load()
-		iteratorLoads += outerLeafCounterStripes[i].iteratorLoads.Load()
-		checksumVerified += outerLeafCounterStripes[i].checksumVerified.Load()
-		checksumSkipped += outerLeafCounterStripes[i].checksumSkipped.Load()
+		s := &outerLeafCounterStripes[i]
+		pv := s.pointLoadsVerified.Load()
+		ps := s.pointLoadsSkipped.Load()
+		po := s.pointLoadsOther.Load()
+		iv := s.iteratorLoadsVerified.Load()
+		is := s.iteratorLoadsSkipped.Load()
+		io := s.iteratorLoadsOther.Load()
+		pointLoads += pv + ps + po
+		iteratorLoads += iv + is + io
+		checksumVerified += pv + iv + s.checksumVerifiedOnly.Load()
+		checksumSkipped += ps + is + s.checksumSkippedOnly.Load()
 	}
+	loads = pointLoads + iteratorLoads
 	return OuterLeafReadStats{
 		LoadsTotal:            loads,
 		PointLoadsTotal:       pointLoads,
@@ -149,29 +170,49 @@ func (e *outerLeafRecentEstimatorState) observe(key uint64) (hit64, hit256, hit1
 }
 
 func noteOuterLeafChecksumVerified() {
-	outerLeafCounterStripes[0].checksumVerified.Add(1)
+	outerLeafCounterStripes[0].checksumVerifiedOnly.Add(1)
 }
 
 func noteOuterLeafChecksumSkipped() {
-	outerLeafCounterStripes[0].checksumSkipped.Add(1)
+	outerLeafCounterStripes[0].checksumSkippedOnly.Add(1)
 }
 
 func noteOuterLeafChecksumVerifiedAt(ptr page.ValuePtr) {
-	outerLeafCounterStripes[outerLeafStripeIndex(ptr)].checksumVerified.Add(1)
+	outerLeafCounterStripes[outerLeafStripeIndex(ptr)].checksumVerifiedOnly.Add(1)
 }
 
 func noteOuterLeafChecksumSkippedAt(ptr page.ValuePtr) {
-	outerLeafCounterStripes[outerLeafStripeIndex(ptr)].checksumSkipped.Add(1)
+	outerLeafCounterStripes[outerLeafStripeIndex(ptr)].checksumSkippedOnly.Add(1)
 }
 
 // Every logged leaf load records one validated page of page.PageSize bytes.
 func noteOuterLeafLoad(ptr page.ValuePtr, iterator bool) {
+	noteOuterLeafLoadWithChecksum(ptr, iterator, outerLeafChecksumNone)
+}
+
+// noteOuterLeafLoadWithChecksum records a validated outer-leaf load and its
+// checksum outcome in a single sharded atomic increment.
+func noteOuterLeafLoadWithChecksum(ptr page.ValuePtr, iterator bool, checksum outerLeafChecksumOutcome) {
 	stripe := &outerLeafCounterStripes[outerLeafStripeIndex(ptr)]
-	seq := stripe.loads.Add(1)
-	if iterator {
-		stripe.iteratorLoads.Add(1)
+	var seq uint64
+	if !iterator {
+		switch checksum {
+		case outerLeafChecksumVerified:
+			seq = stripe.pointLoadsVerified.Add(1)
+		case outerLeafChecksumSkipped:
+			seq = stripe.pointLoadsSkipped.Add(1)
+		default:
+			seq = stripe.pointLoadsOther.Add(1)
+		}
 	} else {
-		stripe.pointLoads.Add(1)
+		switch checksum {
+		case outerLeafChecksumVerified:
+			seq = stripe.iteratorLoadsVerified.Add(1)
+		case outerLeafChecksumSkipped:
+			seq = stripe.iteratorLoadsSkipped.Add(1)
+		default:
+			seq = stripe.iteratorLoadsOther.Add(1)
+		}
 	}
 	if outerLeafReadSampleMod == 0 {
 		return
