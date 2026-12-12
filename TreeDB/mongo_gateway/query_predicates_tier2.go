@@ -44,15 +44,50 @@ type regexCacheKey struct {
 }
 
 type compiledRegexEntry struct {
-	re             *regexp.Regexp
-	pattern        string
-	flags          uint8
-	hasPrefix      bool
-	prefixLower    string
-	prefixUpper    string
-	prefixHasUpper bool
-	prefixLowerRaw bson.RawValue
-	prefixUpperRaw bson.RawValue
+	re                *regexp.Regexp
+	pattern           string
+	flags             uint8
+	pureLiteralPrefix bool
+	hasPrefix         bool
+	prefixLower       string
+	prefixUpper       string
+	prefixHasUpper    bool
+	prefixLowerRaw    bson.RawValue
+	prefixUpperRaw    bson.RawValue
+}
+
+func (e *compiledRegexEntry) ready() bool {
+	return e != nil && (e.pureLiteralPrefix || e.re != nil)
+}
+
+func (e *compiledRegexEntry) matchString(s string) bool {
+	if e == nil {
+		return false
+	}
+	if e.pureLiteralPrefix {
+		return strings.HasPrefix(s, e.prefixLower)
+	}
+	return e.re != nil && e.re.MatchString(s)
+}
+
+// extractPureLiteralAnchoredPrefix recognizes case-sensitive single-line
+// anchored literal prefixes (^<ascii-literal>) containing zero regex
+// metacharacters, where strings.HasPrefix is 100% equivalent to RE2.
+func extractPureLiteralAnchoredPrefix(pattern string, flags uint8) (string, bool) {
+	if flags&(regexFlagI|regexFlagM) != 0 || len(pattern) < 2 || pattern[0] != '^' {
+		return "", false
+	}
+	for i := 1; i < len(pattern); i++ {
+		b := pattern[i]
+		if b < 0x20 || b > 0x7e {
+			return "", false
+		}
+		switch b {
+		case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+			return "", false
+		}
+	}
+	return pattern[1:], true
 }
 
 type regexCacheShard struct {
@@ -102,6 +137,30 @@ func compileCachedRegex(pattern, options string) (*compiledRegexEntry, error) {
 	flags, err := parseRegexOptions(options)
 	if err != nil {
 		return nil, err
+	}
+	if prefix, ok := extractPureLiteralAnchoredPrefix(pattern, flags); ok {
+		ownedPattern := strings.Clone(pattern)
+		ownedPrefix := ownedPattern[1:]
+		entry := &compiledRegexEntry{
+			pattern:           ownedPattern,
+			flags:             flags,
+			pureLiteralPrefix: true,
+			hasPrefix:         true,
+			prefixLower:       ownedPrefix,
+			prefixLowerRaw: bson.RawValue{
+				Type:  bson.TypeString,
+				Value: bsoncore.AppendString(nil, ownedPrefix),
+			},
+		}
+		if upper, hasUpper := nextUTF8PrefixBound(prefix); hasUpper {
+			entry.prefixUpper = upper
+			entry.prefixHasUpper = true
+			entry.prefixUpperRaw = bson.RawValue{
+				Type:  bson.TypeString,
+				Value: bsoncore.AppendString(nil, upper),
+			}
+		}
+		return entry, nil
 	}
 	shard := &mongoRegexCache[hashRegexCacheKey(flags, pattern)&(regexCacheShardCount-1)]
 	lookupKey := regexCacheKey{flags: flags, pattern: pattern}
@@ -1543,7 +1602,7 @@ func valueMatchesCompiledRegex(value bson.RawValue, entry *compiledRegexEntry) b
 	switch value.Type {
 	case bson.TypeString:
 		s, ok := value.StringValueOK()
-		return ok && entry.re.MatchString(s)
+		return ok && entry.matchString(s)
 	case bson.TypeRegex:
 		pattern, options, ok := value.RegexOK()
 		if !ok || pattern != entry.pattern {

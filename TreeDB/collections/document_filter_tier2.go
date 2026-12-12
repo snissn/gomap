@@ -314,11 +314,41 @@ func (c *filterRegexLRUCache) put(key regexCacheKey, re *regexp.Regexp) {
 	}
 }
 
+// extractPureLiteralAnchoredRegexPrefix recognizes case-sensitive single-line
+// anchored literal prefixes (^<ascii-literal>) containing zero regex
+// metacharacters, where bytes.HasPrefix is 100% equivalent to RE2.
+func extractPureLiteralAnchoredRegexPrefix(pattern, options string) (string, bool) {
+	if len(pattern) < 2 || len(pattern) > documentFilterMaxRegexPatternLen || pattern[0] != '^' {
+		return "", false
+	}
+	if options != "" {
+		normOpts, err := normalizeFilterRegexOptions(options)
+		if err != nil || strings.ContainsAny(normOpts, "im") {
+			return "", false
+		}
+	}
+	for i := 1; i < len(pattern); i++ {
+		b := pattern[i]
+		if b < 0x20 || b > 0x7e {
+			return "", false
+		}
+		switch b {
+		case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+			return "", false
+		}
+	}
+	return pattern[1:], true
+}
+
 // extractAnchoredRegexPrefix extracts a sound [lower, upper) byte-prefix range
 // for case-sensitive anchored $regex predicates (e.g. "^foo.*", "^foo[0-9]+", "^foo?").
 func extractAnchoredRegexPrefix(pattern, options string) (lower string, upper string, hasUpper bool, ok bool) {
 	if strings.ContainsAny(options, "im") {
 		return "", "", false, false
+	}
+	if prefix, litOK := extractPureLiteralAnchoredRegexPrefix(pattern, options); litOK {
+		upper, hasUpper = nextPrefixString(prefix)
+		return prefix, upper, hasUpper, true
 	}
 	if _, err := compileFilterRegex(pattern, options); err != nil {
 		return "", "", false, false
@@ -393,20 +423,22 @@ func nextPrefixString(prefix string) (string, bool) {
 }
 
 type compiledFieldPredicate struct {
-	field        string
-	inlineSegs   [4]string
-	inlineSegLen uint8
-	segs         []string
-	op           FilterOp
-	value        FieldValue
-	values       []FieldValue
-	existsVal    bool
-	sizeVal      int
-	typeMask     filterTypeMask
-	re           *regexp.Regexp
-	elemMatch    *compiledDocumentFilter
-	modDivisor   int64
-	modRemainder int64
+	field                 string
+	inlineSegs            [4]string
+	inlineSegLen          uint8
+	segs                  []string
+	op                    FilterOp
+	value                 FieldValue
+	values                []FieldValue
+	existsVal             bool
+	sizeVal               int
+	typeMask              filterTypeMask
+	re                    *regexp.Regexp
+	regexLiteralPrefix    []byte
+	hasRegexLiteralPrefix bool
+	elemMatch             *compiledDocumentFilter
+	modDivisor            int64
+	modRemainder          int64
 }
 
 func (p *compiledFieldPredicate) pathSegments() []string {
@@ -522,11 +554,16 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 				if src.Value.Kind != FieldValueString {
 					return nil, fmt.Errorf("collections: $regex predicate[%d] requires string pattern", i)
 				}
-				re, err := compileFilterRegex(src.Value.Str, src.RegexOptions)
-				if err != nil {
-					return nil, err
+				if prefix, ok := extractPureLiteralAnchoredRegexPrefix(src.Value.Str, src.RegexOptions); ok {
+					dst.hasRegexLiteralPrefix = true
+					dst.regexLiteralPrefix = []byte(prefix)
+				} else {
+					re, err := compileFilterRegex(src.Value.Str, src.RegexOptions)
+					if err != nil {
+						return nil, err
+					}
+					dst.re = re
 				}
-				dst.re = re
 			case FilterOpElemMatch:
 				if src.ElemMatch == nil {
 					return nil, fmt.Errorf("collections: $elemMatch predicate[%d] requires non-nil sub-filter", i)
@@ -931,7 +968,7 @@ func (p *compiledFieldPredicate) matchBSONScalar(val bsoncore.Value) (bool, erro
 		return true, nil
 	case FilterOpRegex:
 		b, ok := bsonStringBytes(val)
-		return ok && p.re.Match(b), nil
+		return ok && p.matchRegexBytes(b), nil
 	case FilterOpMod:
 		return bsonNumericModMatch(val, p.modDivisor, p.modRemainder), nil
 	case FilterOpType:
@@ -1744,16 +1781,23 @@ checkElemLogical:
 	return true, nil
 }
 
-func jsonStringMatchesRegex(raw []byte, re *regexp.Regexp) bool {
+func (p *compiledFieldPredicate) matchRegexBytes(b []byte) bool {
+	if p.hasRegexLiteralPrefix {
+		return bytes.HasPrefix(b, p.regexLiteralPrefix)
+	}
+	return p.re != nil && p.re.Match(b)
+}
+
+func jsonStringMatchesRegexPred(raw []byte, p *compiledFieldPredicate) bool {
 	if bytes.IndexByte(raw, '\\') < 0 {
-		return re.Match(raw)
+		return p.matchRegexBytes(raw)
 	}
 	var stackBuf [128]byte
 	unesc, err := jsonparser.Unescape(raw, stackBuf[:0])
 	if err != nil {
 		return false
 	}
-	return re.Match(unesc)
+	return p.matchRegexBytes(unesc)
 }
 
 func jsonNumericModMatch(raw []byte, divisor, remainder int64) bool {
@@ -1831,9 +1875,9 @@ func (p *compiledFieldPredicate) matchJSONStringValueFast(raw []byte, hasEsc boo
 		return true, nil
 	case FilterOpRegex:
 		if !hasEsc {
-			return p.re.Match(raw), nil
+			return p.matchRegexBytes(raw), nil
 		}
-		return jsonStringMatchesRegex(raw, p.re), nil
+		return jsonStringMatchesRegexPred(raw, p), nil
 	case FilterOpExists:
 		return p.existsVal, nil
 	case FilterOpType:
@@ -1938,7 +1982,7 @@ func (p *compiledFieldPredicate) matchJSONScalar(raw []byte, dt jsonparser.Value
 		if dt != jsonparser.String {
 			return false, nil
 		}
-		return jsonStringMatchesRegex(raw, p.re), nil
+		return jsonStringMatchesRegexPred(raw, p), nil
 	case FilterOpMod:
 		if dt != jsonparser.Number {
 			return false, nil

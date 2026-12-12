@@ -227,7 +227,7 @@ func canEvalExtJSONPredicate(pred findPredicate) bool {
 	case findPredicateExists:
 		return len(pred.values) == 1 && pred.values[0].Type == bson.TypeBoolean
 	case findPredicateRegex:
-		return pred.tier2 != nil && pred.tier2.regex != nil && pred.tier2.regex.re != nil
+		return pred.tier2 != nil && pred.tier2.regex.ready()
 	case findPredicateSize:
 		return pred.tier2 != nil
 	case findPredicateType:
@@ -599,9 +599,9 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate, allow
 		return extJSONValMatchesMod(val, pred.tier2.modDiv, pred.tier2.modRem), nil
 
 	case findPredicateRegex:
-		re := pred.tier2.regex.re
+		re := pred.tier2.regex
 		if val.bsonType == bson.TypeString {
-			return re.MatchString(val.strVal), nil
+			return re.matchString(val.strVal), nil
 		}
 		if allowArrayTraverse && val.bsonType == bson.TypeArray {
 			matched := false
@@ -610,7 +610,7 @@ func matchExtJSONValueAgainstPredicate(val extJSONVal, pred findPredicate, allow
 					return
 				}
 				el := parseExtJSONValue(elRaw, elDT)
-				if el.bsonType == bson.TypeString && re.MatchString(el.strVal) {
+				if el.bsonType == bson.TypeString && re.matchString(el.strVal) {
 					matched = true
 				}
 			})

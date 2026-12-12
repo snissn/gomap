@@ -73,7 +73,7 @@ func TestTier2RegexPrefixExtractionAndCache(t *testing.T) {
 					t.Errorf("concurrent re-compile %q: %v", pat, err)
 					return
 				}
-				if !e1.re.MatchString("user_" + string(rune('a'+(i%26))) + "_" + string(rune('0'+(id%10))) + "_ok") {
+				if !e1.matchString("user_" + string(rune('a'+(i%26))) + "_" + string(rune('0'+(id%10))) + "_ok") {
 					t.Errorf("cached regex failed match for %q", pat)
 					return
 				}
