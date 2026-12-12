@@ -3,8 +3,10 @@ package caching
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -897,4 +899,87 @@ func TestLeafLogAppendAuxLaneConfiguresPrepWorkersAndClosesCleanly(t *testing.T)
 		l.vlogPrepMu.Unlock()
 	}
 	db.wg.Wait()
+}
+
+func TestCachingValueLogAppenderCoalescesDeferredWritesAndPreservesReadBeforeFlush(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityWALOnRelaxed})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		AllowUnsafe:              true,
+		JournalLanes:             1,
+		RelaxedSync:              true,
+		DisableWAL:               true,
+		ValueLogPointerThreshold: 1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("cache Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	const (
+		batches        = 24
+		recordsPerCall = 32
+	)
+	allValues := make([][]byte, 0, batches*recordsPerCall)
+	allPtrs := make([]page.ValuePtr, 0, batches*recordsPerCall)
+	for b := 0; b < batches; b++ {
+		vals := make([][]byte, recordsPerCall)
+		for i := range vals {
+			vals[i] = bytes.Repeat([]byte(fmt.Sprintf("coalesce-batch-%02d-rec-%02d-", b, i)), 32)
+		}
+		ptrs, err := backend.AppendValueLogValues(vals)
+		if err != nil {
+			t.Fatalf("AppendValueLogValues batch %d: %v", b, err)
+		}
+		allValues = append(allValues, vals...)
+		allPtrs = append(allPtrs, ptrs...)
+	}
+
+	statsBeforeFlush := db.Stats()
+	syscallsBeforeFlush, err := strconv.ParseUint(statsBeforeFlush["treedb.cache.vlog_write.syscalls"], 10, 64)
+	if err != nil {
+		t.Fatalf("parse vlog_write.syscalls=%q: %v", statsBeforeFlush["treedb.cache.vlog_write.syscalls"], err)
+	}
+	if syscallsBeforeFlush >= batches/2 {
+		t.Fatalf("expected coalesced buffered value-log writes (< %d syscalls across %d batches before Flush), got %d", batches/2, batches, syscallsBeforeFlush)
+	}
+
+	// Reading any buffered record before explicit Flush must flush via
+	// backendReadDirtySeq and return exact bytes.
+	gotFirst, err := db.ReadValueLogRecord(allPtrs[0])
+	if err != nil {
+		t.Fatalf("ReadValueLogRecord(first) before Flush: %v", err)
+	}
+	if !bytes.Equal(gotFirst, allValues[0]) {
+		t.Fatalf("ReadValueLogRecord(first) mismatch")
+	}
+	gotLast, err := db.ReadValueLogRecord(allPtrs[len(allPtrs)-1])
+	if err != nil {
+		t.Fatalf("ReadValueLogRecord(last) before Flush: %v", err)
+	}
+	if !bytes.Equal(gotLast, allValues[len(allValues)-1]) {
+		t.Fatalf("ReadValueLogRecord(last) mismatch")
+	}
+
+	// Explicit Flush + Checkpoint must persist every appended record.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	for i, ptr := range allPtrs {
+		got, err := db.ReadValueLogRecord(ptr)
+		if err != nil {
+			t.Fatalf("ReadValueLogRecord(%d) after Checkpoint: %v", i, err)
+		}
+		if !bytes.Equal(got, allValues[i]) {
+			t.Fatalf("ReadValueLogRecord(%d) mismatch after Checkpoint", i)
+		}
+	}
 }

@@ -3190,15 +3190,23 @@ func (db *DB) valueLogDictClassRangesForRecords(records []valuelog.Record) []val
 }
 
 func (db *DB) appendValueLogForRecords(l *lane, records []valuelog.Record, durability journalDurability) ([]page.ValuePtr, error) {
-	return db.appendValueLogForRecordsObserved(l, records, durability, nil)
+	return db.appendValueLogForRecordsWithOptions(l, records, durability, nil, true)
 }
 
 func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithOptions(l, records, durability, observer, true)
+}
+
+func (db *DB) appendValueLogForRecordsBuffered(l *lane, records []valuelog.Record, durability journalDurability, autoFlushDeferred bool) ([]page.ValuePtr, error) {
+	return db.appendValueLogForRecordsWithOptions(l, records, durability, nil, autoFlushDeferred)
+}
+
+func (db *DB) appendValueLogForRecordsWithOptions(l *lane, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool) ([]page.ValuePtr, error) {
 	if len(records) == 0 {
 		return nil, nil
 	}
 	if db != nil && db.dictStore == nil {
-		return db.appendValueLogObserved(l, 0, nil, records, durability, observer)
+		return db.appendValueLogObservedWithAutoFlush(l, 0, nil, records, durability, observer, autoFlushDeferred)
 	}
 	if observer != nil {
 		if _, ok := db.dictStore.(cowDictionaryReadProvider); !ok {
@@ -3208,7 +3216,7 @@ func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Recor
 		if err != nil {
 			return nil, err
 		}
-		return db.appendValueLogObserved(l, id, nil, records, durability, observer)
+		return db.appendValueLogObservedWithAutoFlush(l, id, nil, records, durability, observer, autoFlushDeferred)
 	}
 	ranges := db.valueLogDictClassRangesForRecords(records)
 	if len(ranges) == 0 {
@@ -3249,7 +3257,7 @@ func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Recor
 		if err != nil {
 			return nil, err
 		}
-		return db.appendValueLogObserved(l, dictID, nil, records, durability, observer)
+		return db.appendValueLogObservedWithAutoFlush(l, dictID, nil, records, durability, observer, autoFlushDeferred)
 	}
 	// Highly alternating class layouts can explode contiguous ranges and
 	// degrade batching. Re-pack by class to bound append calls.
@@ -3283,7 +3291,7 @@ func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Recor
 				putValueLogPtrs(ptrs)
 				return nil, err
 			}
-			segPtrs, err := db.appendValueLogObserved(l, dictID, nil, recs, durability, observer)
+			segPtrs, err := db.appendValueLogObservedWithAutoFlush(l, dictID, nil, recs, durability, observer, autoFlushDeferred)
 			if err != nil {
 				putValueLogPtrs(ptrs)
 				return nil, err
@@ -3311,7 +3319,7 @@ func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Recor
 			putValueLogPtrs(ptrs)
 			return nil, err
 		}
-		segPtrs, err := db.appendValueLogObserved(l, dictID, nil, records[r.start:r.end], durability, observer)
+		segPtrs, err := db.appendValueLogObservedWithAutoFlush(l, dictID, nil, records[r.start:r.end], durability, observer, autoFlushDeferred)
 		if err != nil {
 			putValueLogPtrs(ptrs)
 			return nil, err
@@ -18974,11 +18982,19 @@ func (db *DB) appendValueLogInternal(l *lane, dictID uint64, dict []byte, record
 }
 
 func (db *DB) appendValueLogObserved(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver) ([]page.ValuePtr, error) {
-	ptrs, _, err := db.appendValueLogInternalObserved(l, dictID, dict, records, durability, nil, observer)
+	return db.appendValueLogObservedWithAutoFlush(l, dictID, dict, records, durability, observer, true)
+}
+
+func (db *DB) appendValueLogObservedWithAutoFlush(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool) ([]page.ValuePtr, error) {
+	ptrs, _, err := db.appendValueLogInternalObservedWithAutoFlush(l, dictID, dict, records, durability, nil, observer, autoFlushDeferred)
 	return ptrs, err
 }
 
 func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
+	return db.appendValueLogInternalObservedWithAutoFlush(l, dictID, dict, records, durability, capture, observer, true)
+}
+
+func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver, autoFlushDeferred bool) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
 	if len(records) == 0 {
 		if capture == nil {
 			return nil, nil, nil
@@ -19734,10 +19750,13 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 			db.observeValueLogSync(valueLogSyncPathMaterialization, syncLockWait, time.Since(start), err)
 			syncedBoundary = err == nil
 		default:
-			if observer != nil || db.shouldFlushDeferredValueLog(finalWriteMode, records) {
+			if observer != nil || (autoFlushDeferred && db.shouldFlushDeferredValueLog(finalWriteMode, records)) {
 				// In deferred value-log mode, the index will publish pointers to
 				// value-log records during the flush/commit path. Ensure the value-log
 				// bytes are visible to readers even when durability is "none".
+				// Unpublished native-root appenders (autoFlushDeferred=false) rely on
+				// explicit pre-publish Flush/FlushThrough and backendReadDirtySeq for
+				// read-your-writes visibility, coalescing frames in appendBuf.
 				err = w.Flush()
 				flushedBoundary = err == nil
 			}
