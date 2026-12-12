@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -21,6 +22,58 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/page"
 )
+
+const (
+	rawKVDirectPayloadPoolMinShift   = 12 // 4 KiB
+	rawKVDirectPayloadPoolMaxShift   = 22 // 4 MiB
+	rawKVDirectPayloadPoolClassCount = rawKVDirectPayloadPoolMaxShift - rawKVDirectPayloadPoolMinShift + 1
+)
+
+var rawKVDirectPayloadPools [rawKVDirectPayloadPoolClassCount]sync.Pool
+
+func rawKVDirectPayloadPoolClass(size int) (idx int, classCap int, ok bool) {
+	if size <= 0 || size > (1<<rawKVDirectPayloadPoolMaxShift) {
+		return 0, 0, false
+	}
+	minCap := 1 << rawKVDirectPayloadPoolMinShift
+	if size <= minCap {
+		return 0, minCap, true
+	}
+	shift := bits.Len(uint(size - 1))
+	if shift < rawKVDirectPayloadPoolMinShift {
+		shift = rawKVDirectPayloadPoolMinShift
+	}
+	if shift > rawKVDirectPayloadPoolMaxShift {
+		return 0, 0, false
+	}
+	return shift - rawKVDirectPayloadPoolMinShift, 1 << shift, true
+}
+
+func acquireRawKVDirectPayloadBuf(size int) []byte {
+	idx, classCap, ok := rawKVDirectPayloadPoolClass(size)
+	if !ok {
+		return nil
+	}
+	if v := rawKVDirectPayloadPools[idx].Get(); v != nil {
+		if buf, ok := v.(*[]byte); ok && buf != nil && cap(*buf) >= size {
+			return (*buf)[:0]
+		}
+	}
+	return make([]byte, 0, classCap)
+}
+
+func releaseRawKVDirectPayloadBuf(buf []byte) {
+	c := cap(buf)
+	if c < (1<<rawKVDirectPayloadPoolMinShift) || c > (1<<rawKVDirectPayloadPoolMaxShift) || c&(c-1) != 0 {
+		return
+	}
+	idx := bits.TrailingZeros(uint(c)) - rawKVDirectPayloadPoolMinShift
+	if idx < 0 || idx >= rawKVDirectPayloadPoolClassCount {
+		return
+	}
+	b := buf[:0]
+	rawKVDirectPayloadPools[idx].Put(&b)
+}
 
 type commandWALBatchIntent struct {
 	privateCOWOwner            *transactionowner.Owner
@@ -2054,20 +2107,21 @@ func (db *DB) finalizeRawKVEntryScanForOwnedCachedPublication(prepare func() err
 	}
 	defer releaseUnassignedCommandWALIntent(intent)
 	intent.rawKVFinalize = finalize
-	intent.payload, err = commitlog.EncodeRawKVBatchPayloadPlanned(intent.rawKVPlan, intent.rawKVScan)
-	if err != nil {
-		return err
-	}
 	if inlineOnly || outer != nil && outer.inner.kind == commitlog.CommandKindCompositeMutation {
-		if err := commitlog.ScanRawKVBatchPayloadWithRevision(intent.payload, func(op commitlog.RawKVOp, _, _ []byte, _ uint64) error {
-			if op != commitlog.RawKVOpSet {
-				return ErrNativeSemanticUnsupported
-			}
-			return nil
-		}); err != nil {
-			return err
+		if !intent.rawKVPlan.AllSetOps {
+			return ErrNativeSemanticUnsupported
 		}
 	}
+	pooledPayload := acquireRawKVDirectPayloadBuf(intent.rawKVPlan.PayloadLen)
+	intent.payload, err = commitlog.EncodeRawKVBatchPayloadPlannedTo(pooledPayload, intent.rawKVPlan, intent.rawKVScan)
+	if err != nil {
+		releaseRawKVDirectPayloadBuf(pooledPayload)
+		return err
+	}
+	defer func() {
+		intent.payload = nil
+		releaseRawKVDirectPayloadBuf(pooledPayload)
+	}()
 	if outer != nil && outer.inner.kind == commitlog.CommandKindCompositeMutation && opHint > 0 {
 		if outer.inner.lsn != 0 || outer.inner.fromReplay || outer.inner.scope != commitlog.CommandScopeSystem || outer.inner.payloadFormat != commitlog.PayloadFormatCompositeMutationV1 {
 			return ErrCommandWALRejected
@@ -3539,11 +3593,21 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		if scan == nil {
 			scan = db.rawKVCommandWALOperationScanner(intent.rawKVEntries, &intent.rawKVRIDCache, nil)
 		}
-		payload, err := commitlog.EncodeRawKVBatchPayloadPlanned(intent.rawKVPlan, scan)
+		pooledPayload := acquireRawKVDirectPayloadBuf(intent.rawKVPlan.PayloadLen)
+		payload, err := commitlog.EncodeRawKVBatchPayloadPlannedTo(pooledPayload, intent.rawKVPlan, scan)
 		if err != nil {
+			releaseRawKVDirectPayloadBuf(pooledPayload)
 			return 0, err
 		}
 		intent.payload = payload
+		if !intent.rawKVPlan.HasExternalRIDOp {
+			intent.trustedPayload = true
+			intent.trustedNoExternalRIDs = true
+		}
+		defer func() {
+			intent.payload = nil
+			releaseRawKVDirectPayloadBuf(pooledPayload)
+		}()
 	} else if intent.trustedPayload && !intent.statsPathSet {
 		appendPath = commandWALAppendStatsPayload
 	}

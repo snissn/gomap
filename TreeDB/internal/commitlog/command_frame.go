@@ -212,9 +212,11 @@ type RawKVBatchOperationScanner func(func(RawKVOperation) error) error
 // replayable operation source. The enclosing payload-format ID gates V2-only
 // operations.
 type RawKVBatchPayloadPlan struct {
-	Count          int
-	PayloadLen     int
-	EntryRevisions bool
+	Count            int
+	PayloadLen       int
+	EntryRevisions   bool
+	AllSetOps        bool
+	HasExternalRIDOp bool
 }
 
 // RawKVBatchPayloadBuilder incrementally constructs a canonical RawKVBatch
@@ -2406,7 +2408,7 @@ func ValidateSingleRawKVOperation(op RawKVOperation) error {
 // PlanRawKVBatchPayloadScan validates a replayable operation source and returns
 // the exact RawKVBatch payload length needed to encode it.
 func PlanRawKVBatchPayloadScan(scan RawKVBatchOperationScanner) (RawKVBatchPayloadPlan, error) {
-	plan := RawKVBatchPayloadPlan{PayloadLen: rawKVBatchHeaderSize}
+	plan := RawKVBatchPayloadPlan{PayloadLen: rawKVBatchHeaderSize, AllSetOps: true}
 	if scan == nil {
 		return plan, nil
 	}
@@ -2417,6 +2419,12 @@ func PlanRawKVBatchPayloadScan(scan RawKVBatchOperationScanner) (RawKVBatchPaylo
 		}
 		if commandFrameIntExceedsUint32(plan.Count + 1) {
 			return ErrRecordTooLarge
+		}
+		if op.Op != RawKVOpSet {
+			plan.AllSetOps = false
+			if op.Op == RawKVOpSetRID || op.Op == RawKVOpSetMaterializedRID {
+				plan.HasExternalRIDOp = true
+			}
 		}
 		if op.Revision != 0 && !plan.EntryRevisions {
 			if plan.Count > (int(^uint(0)>>1)-plan.PayloadLen)/8 {
@@ -2521,6 +2529,12 @@ func encodeRawKVBatchPayloadPlannedTo(dst []byte, plan RawKVBatchPayloadPlan, sc
 // need the exact planned format, including revision-bearing payloads.
 func EncodeRawKVBatchPayloadPlanned(plan RawKVBatchPayloadPlan, scan RawKVBatchOperationScanner) ([]byte, error) {
 	return encodeRawKVBatchPayloadPlannedTo(nil, plan, scan)
+}
+
+// EncodeRawKVBatchPayloadPlannedTo is like EncodeRawKVBatchPayloadPlanned but
+// reuses dst when cap(dst) >= plan.PayloadLen.
+func EncodeRawKVBatchPayloadPlannedTo(dst []byte, plan RawKVBatchPayloadPlan, scan RawKVBatchOperationScanner) ([]byte, error) {
+	return encodeRawKVBatchPayloadPlannedTo(dst, plan, scan)
 }
 
 func writeRawKVBatchPayloadPieces(plan RawKVBatchPayloadPlan, scan RawKVBatchOperationScanner, write func([]byte) error) error {
