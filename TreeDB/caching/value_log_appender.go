@@ -79,61 +79,73 @@ func (a *cachingValueLogAppender) appendRecords(records []valuelog.Record) ([]pa
 		return out, nil
 	}
 
-	type laneBatch struct {
-		indexes []int
-		records []valuelog.Record
-		ptrs    []page.ValuePtr
-		err     error
+	// Partition records into contiguous per-lane slices rather than striding
+	// round-robin by RID: avoids per-record scatter/gather index slices and
+	// preserves sorted-key locality inside grouped value-log compression frames.
+	chunks := laneCount
+	if len(records) < chunks {
+		chunks = len(records)
 	}
-	batches := make([]laneBatch, laneCount)
-	for i := range records {
-		laneIndex := a.appendLaneIndexForRID(records[i].RID)
-		batches[laneIndex].indexes = append(batches[laneIndex].indexes, i)
+	type laneChunk struct {
+		start int
+		end   int
+		ptrs  []page.ValuePtr
+		err   error
 	}
-	active := make([]int, 0, len(batches))
-	for laneIndex := range batches {
-		batch := &batches[laneIndex]
-		if len(batch.indexes) == 0 {
-			continue
+	var chunksInline [16]laneChunk
+	chunkSlice := chunksInline[:0]
+	if chunks <= len(chunksInline) {
+		chunkSlice = chunksInline[:chunks]
+	} else {
+		chunkSlice = make([]laneChunk, chunks)
+	}
+	baseSize := len(records) / chunks
+	rem := len(records) % chunks
+	off := 0
+	for i := 0; i < chunks; i++ {
+		size := baseSize
+		if i < rem {
+			size++
 		}
-		active = append(active, laneIndex)
-		batch.records = getValueLogRecordsCap(len(batch.indexes))
-		for _, index := range batch.indexes {
-			batch.records = append(batch.records, records[index])
-		}
+		chunkSlice[i] = laneChunk{start: off, end: off + size}
+		off += size
 	}
 	defer func() {
-		for _, laneIndex := range active {
-			batch := &batches[laneIndex]
-			putValueLogRecordsNoClear(batch.records)
-			putValueLogPtrs(batch.ptrs)
+		for i := range chunkSlice {
+			putValueLogPtrs(chunkSlice[i].ptrs)
 		}
 	}()
 
+	// When there are multiple chunks, rotate the starting lane by the first
+	// RID so small batches (< laneCount) still spread evenly across lanes.
+	startLane := 0
+	if chunks < laneCount {
+		startLane = a.appendLaneIndexForRID(records[0].RID)
+	}
 	var wg sync.WaitGroup
-	for _, laneIndex := range active {
-		batch := &batches[laneIndex]
-		lane := a.appendLane(laneIndex)
+	for i := 0; i < chunks; i++ {
+		ch := &chunkSlice[i]
+		laneIdx := (startLane + i) % laneCount
+		l := a.appendLane(laneIdx)
 		wg.Add(1)
-		go func() {
+		go func(ch *laneChunk, l *lane) {
 			defer wg.Done()
-			batch.ptrs, batch.err = a.appendRecordsToLane(lane, batch.records)
-		}()
+			ch.ptrs, ch.err = a.appendRecordsToLane(l, records[ch.start:ch.end])
+		}(ch, l)
 	}
 	wg.Wait()
 
 	out := make([]page.ValuePtr, len(records))
-	for _, laneIndex := range active {
-		batch := &batches[laneIndex]
-		if batch.err != nil {
-			return nil, batch.err
+	for i := range chunkSlice {
+		ch := &chunkSlice[i]
+		if ch.err != nil {
+			return nil, ch.err
 		}
-		if len(batch.ptrs) != len(batch.indexes) {
-			return nil, fmt.Errorf("cachingdb: value-log append writer %d returned %d ptrs for %d records", laneIndex, len(batch.ptrs), len(batch.indexes))
+		want := ch.end - ch.start
+		if len(ch.ptrs) != want {
+			return nil, fmt.Errorf("cachingdb: value-log append writer %d returned %d ptrs for %d records", (startLane+i)%laneCount, len(ch.ptrs), want)
 		}
-		for i, index := range batch.indexes {
-			out[index] = batch.ptrs[i]
-		}
+		copy(out[ch.start:ch.end], ch.ptrs)
 	}
 	return out, nil
 }

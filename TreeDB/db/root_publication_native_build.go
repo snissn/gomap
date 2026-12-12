@@ -357,24 +357,42 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		vlogVals  [][]byte
 		vlogBytes int
 		arena     []byte
+		ptrs      []page.ValuePtr
+		appendErr error
+		done      chan struct{}
 	}
 	pipelined := input.EntryCount >= 4096 && input.CheckInlineThreshold && input.ImmutableSlices && !durabilitycut.Enabled()
 	root, err := bulk.BuildWithScan(func(emit bulk.EntryEmitter) error {
 		var emptyBytes [0]byte
 		if pipelined {
-			var bufs [2]coldScanReadyBatch
-			bufs[0].entries = make([]coldScanPendingEntry, 0, coldScanVlogBatchMaxRecords)
-			bufs[1].entries = make([]coldScanPendingEntry, 0, coldScanVlogBatchMaxRecords)
-			freeCh := make(chan *coldScanReadyBatch, 2)
-			readyCh := make(chan *coldScanReadyBatch, 1)
+			// 3-stage ordered FIFO pipeline:
+			// 1) Scanner clones entries into a reusable per-batch arena (safe even
+			//    if Scan overwrites its backing buffer in defer on return)
+			// 2) Up to 4 batches run appendValues concurrently when concurrent==true
+			// 3) Consumer drains slots in strict FIFO order, updates refDelta on one
+			//    goroutine (zero lock), and emits sorted entries into bulk.BuildWithScan.
+			bufCount := 2
+			parallelAppend := concurrent && runtime.GOMAXPROCS(0) > 1
+			if parallelAppend {
+				bufCount = 4
+			}
+			bufs := make([]coldScanReadyBatch, bufCount)
+			freeCh := make(chan *coldScanReadyBatch, bufCount)
+			orderedCh := make(chan *coldScanReadyBatch, bufCount)
 			stopCh := make(chan struct{})
 			producerDone := make(chan struct{})
-			freeCh <- &bufs[0]
-			freeCh <- &bufs[1]
+			for i := range bufs {
+				bufs[i].entries = make([]coldScanPendingEntry, 0, coldScanVlogBatchMaxRecords)
+				freeCh <- &bufs[i]
+			}
 			var producerErr error
+			var appendWG sync.WaitGroup
 			go func() {
 				defer close(producerDone)
-				defer close(readyCh)
+				defer func() {
+					appendWG.Wait()
+					close(orderedCh)
+				}()
 				var cur *coldScanReadyBatch
 				select {
 				case cur = <-freeCh:
@@ -393,42 +411,41 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 					if cur == nil || len(cur.entries) == 0 {
 						return true
 					}
-					if len(cur.vlogVals) > 0 {
-						ptrs, appendErr := appendValues(cur.vlogVals)
-						if appendErr != nil {
-							producerErr = appendErr
-							return false
+					batch := cur
+					cur = nil
+					batch.ptrs = nil
+					batch.appendErr = nil
+					if len(batch.vlogVals) > 0 {
+						if parallelAppend {
+							done := make(chan struct{})
+							batch.done = done
+							appendWG.Add(1)
+							go func(b *coldScanReadyBatch, ch chan struct{}) {
+								defer appendWG.Done()
+								defer close(ch)
+								b.ptrs, b.appendErr = appendValues(b.vlogVals)
+							}(batch, done)
+						} else {
+							batch.done = nil
+							batch.ptrs, batch.appendErr = appendValues(batch.vlogVals)
 						}
-						vlogIdx := 0
-						for i := range cur.entries {
-							e := &cur.entries[i]
-							if e.needsVlog {
-								ptr := ptrs[vlogIdx]
-								vlogIdx++
-								if refDelta != nil {
-									refDelta.add(ptr.FileID, 1)
-								}
-								e.ptr = ptr
-								e.flags = node.FlagPointer
-								e.needsVlog = false
-							}
-						}
-						clear(cur.vlogVals)
-						cur.vlogVals = cur.vlogVals[:0]
-						cur.vlogBytes = 0
+					} else {
+						batch.done = nil
 					}
 					select {
-					case readyCh <- cur:
+					case orderedCh <- batch:
 					case <-stopCh:
 						return false
 					}
-					cur = nil
 					select {
 					case cur = <-freeCh:
 						cur.entries = cur.entries[:0]
 						cur.vlogVals = cur.vlogVals[:0]
 						cur.vlogBytes = 0
 						cur.arena = cur.arena[:0]
+						cur.ptrs = nil
+						cur.appendErr = nil
+						cur.done = nil
 						return true
 					case <-stopCh:
 						return false
@@ -443,11 +460,10 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						if !page.IsValueLogFileID(ptr.FileID) {
 							return ErrNativeSemanticUnsupported
 						}
-						if pinErr := pinSegment(ptr.FileID); pinErr != nil {
-							return pinErr
-						}
-						if refDelta != nil {
-							refDelta.add(ptr.FileID, 1)
+						if !concurrent {
+							if pinErr := pinSegment(ptr.FileID); pinErr != nil {
+								return pinErr
+							}
 						}
 						cur.entries = append(cur.entries, coldScanPendingEntry{
 							key:   cloneIntoArena(key),
@@ -457,9 +473,6 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						})
 						if len(cur.entries) >= coldScanVlogBatchMaxRecords {
 							if !flushBatch() {
-								if producerErr != nil {
-									return producerErr
-								}
 								return errStopped
 							}
 						}
@@ -479,9 +492,6 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 					if len(val) > threshold {
 						if len(cur.vlogVals) > 0 && cur.vlogBytes+len(val) > coldScanVlogBatchMaxBytes {
 							if !flushBatch() {
-								if producerErr != nil {
-									return producerErr
-								}
 								return errStopped
 							}
 						}
@@ -490,13 +500,14 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 							rev:       rev,
 							needsVlog: true,
 						})
-						cur.vlogVals = append(cur.vlogVals, val)
+						vlogVal := val
+						if parallelAppend {
+							vlogVal = cloneIntoArena(val)
+						}
+						cur.vlogVals = append(cur.vlogVals, vlogVal)
 						cur.vlogBytes += len(val)
 						if len(cur.entries) >= coldScanVlogBatchMaxRecords || cur.vlogBytes >= coldScanVlogBatchMaxBytes {
 							if !flushBatch() {
-								if producerErr != nil {
-									return producerErr
-								}
 								return errStopped
 							}
 						}
@@ -510,9 +521,6 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 					})
 					if len(cur.entries) >= coldScanVlogBatchMaxRecords {
 						if !flushBatch() {
-							if producerErr != nil {
-								return producerErr
-							}
 							return errStopped
 						}
 					}
@@ -529,26 +537,60 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 
 			var emitErr error
 			stopClosed := false
-			for batch := range readyCh {
+			stopProducer := func() {
+				if !stopClosed {
+					close(stopCh)
+					stopClosed = true
+				}
+			}
+			for batch := range orderedCh {
+				if batch.done != nil {
+					<-batch.done
+				}
 				if emitErr == nil {
-					for i := range batch.entries {
-						e := &batch.entries[i]
-						if e.flags&node.FlagPointer != 0 {
-							emitErr = emit(e.key, nil, e.ptr, node.FlagPointer, e.rev)
-						} else {
-							emitErr = emit(e.key, e.val, page.ValuePtr{}, node.FlagInline, e.rev)
-						}
-						if emitErr != nil {
-							if !stopClosed {
-								close(stopCh)
-								stopClosed = true
+					if batch.appendErr != nil {
+						emitErr = batch.appendErr
+						stopProducer()
+					} else {
+						vlogIdx := 0
+						for i := range batch.entries {
+							e := &batch.entries[i]
+							if e.needsVlog {
+								ptr := batch.ptrs[vlogIdx]
+								vlogIdx++
+								if refDelta != nil {
+									refDelta.add(ptr.FileID, 1)
+								}
+								emitErr = emit(e.key, nil, ptr, node.FlagPointer, e.rev)
+							} else if e.flags&node.FlagPointer != 0 {
+								if concurrent {
+									if pinErr := pinSegment(e.ptr.FileID); pinErr != nil {
+										emitErr = pinErr
+									}
+								}
+								if emitErr == nil {
+									if refDelta != nil {
+										refDelta.add(e.ptr.FileID, 1)
+									}
+									emitErr = emit(e.key, nil, e.ptr, node.FlagPointer, e.rev)
+								}
+							} else {
+								emitErr = emit(e.key, e.val, page.ValuePtr{}, node.FlagInline, e.rev)
 							}
-							break
+							if emitErr != nil {
+								stopProducer()
+								break
+							}
 						}
 					}
 				}
 				clear(batch.entries)
 				batch.entries = batch.entries[:0]
+				clear(batch.vlogVals)
+				batch.vlogVals = batch.vlogVals[:0]
+				batch.ptrs = nil
+				batch.appendErr = nil
+				batch.done = nil
 				freeCh <- batch
 			}
 			<-producerDone
