@@ -189,7 +189,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 		defer close(pre.done)
 		var staged []preScannedClosedWALEntry
 		stageErr := journal.WithCleanupScanSnapshot(snapshot, func(current commitlog.CommandJournalCleanupSnapshot) error {
-			if current.FixedContainer != pre.fixed || current.SegmentSeq <= 1 {
+			if current.SegmentSeq <= 1 {
 				return nil
 			}
 			segments, err := simpleCommandWALCleanupInventory(walDir, current)
@@ -213,7 +213,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 					_ = file.Close()
 					return err
 				}
-				if fixed != current.FixedContainer || !info.Mode().IsRegular() || rootpublication.SamePhysicalIdentity(identity, current.ActiveIdentity) {
+				if !info.Mode().IsRegular() || rootpublication.SamePhysicalIdentity(identity, current.ActiveIdentity) {
 					_ = file.Close()
 					return errors.New("pre-scan segment mismatch")
 				}
@@ -238,7 +238,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 		}
 		scanOne := func(entry *preScannedClosedWALEntry) {
 			var readBuffer *commitlog.CleanupReadBuffer
-			if !pre.fixed {
+			if !entry.fixed {
 				readBuffer = new(commitlog.CleanupReadBuffer)
 			}
 			r, err := readBuffer.Open(entry.file, commitlog.Options{
@@ -488,7 +488,7 @@ func (db *DB) scanCommandWALCleanupProof(proof durableWALCleanupProofV1, scanSea
 func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProofV1, scanSealedPrefix bool, preScan *CommandWALClosedSegmentPreScan) ([]commandWALSegmentCleanupDecision, error) {
 	if preScan != nil && !durabilitycut.Enabled() && db.testCommandWALCleanupHooks == nil {
 		<-preScan.done
-		if preScan.usable && len(preScan.entries) > 0 && proof.cleanupThrough >= preScan.seenLSNFloor && ((proof.journalPool != nil) == preScan.pool) && (preScan.pool || proof.journal.FixedContainer == preScan.fixed) {
+		if preScan.usable && len(preScan.entries) > 0 && proof.cleanupThrough >= preScan.seenLSNFloor && ((proof.journalPool != nil) == preScan.pool) {
 			if decisions, ok, err := db.finishCommandWALCleanupPreScan(proof, preScan); ok {
 				return decisions, err
 			}
@@ -508,10 +508,10 @@ func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProof
 		// Checkpoint, Close, explicit cleanup, and multi-lane pools use the
 		// direct locked scan under full lane exclusion.
 		// Reuse one read-ahead buffer across closed stream segments (fixed
-		// containers bypass buffering inside CleanupReadBuffer.Open).
-		if !proof.journal.FixedContainer {
-			scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
-		}
+		// containers bypass buffering inside CleanupReadBuffer.Open, and
+		// single-lane relaxed journals can mix closed stream segments under a
+		// fixed active segment).
+		scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
 		if proof.journalPool != nil {
 			return scan.finish(proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(_ []commitlog.CommandJournalCleanupSnapshot) error {
 				return scan.scanLockedDirectory(db.dir)
@@ -802,9 +802,6 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 	scan.cipher = db.frameCipher
 	usedPreScan := false
 	err := proof.journalOwner.WithCleanupScanSnapshot(proof.journal, func(current commitlog.CommandJournalCleanupSnapshot) error {
-		if current.FixedContainer != preScan.fixed {
-			return nil
-		}
 		segments, invErr := simpleCommandWALCleanupInventory(dir, current)
 		if invErr != nil || len(segments) <= len(preScan.entries) {
 			return nil
@@ -818,7 +815,7 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 				rootpublication.SamePhysicalIdentity(entry.identity, current.ActiveIdentity) {
 				return nil
 			}
-			if !preScan.fixed && (linked.Size() != entry.info.Size() || !linked.ModTime().Equal(entry.info.ModTime())) {
+			if !entry.fixed && (linked.Size() != entry.info.Size() || !linked.ModTime().Equal(entry.info.ModTime())) {
 				return nil
 			}
 		}
@@ -851,7 +848,7 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 			}
 			scan.decisions = append(scan.decisions, decision)
 		}
-		if !current.FixedContainer && len(segments)-len(preScan.entries) > 1 {
+		if len(segments)-len(preScan.entries) > 1 {
 			scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
 		}
 		suffix := segments[len(preScan.entries):]
