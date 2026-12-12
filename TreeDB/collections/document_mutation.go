@@ -144,7 +144,7 @@ const (
 	documentMutationMaxPathDepth       = 32
 	documentMutationMaxComparisonWork  = 65536
 	documentMutationMaxComparisonBytes = 4 << 20
-	defaultMutateByFilterBatchSize     = 512
+	defaultMutateByFilterBatchSize     = 2048
 )
 
 // DocumentMutation is a validated list of field mutation operations applicable

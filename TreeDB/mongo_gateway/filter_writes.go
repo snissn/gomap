@@ -14,7 +14,7 @@ import (
 
 const (
 	mongoFilterWriteMaxAttempts    = 4
-	mongoFilterUpdateManyChunkSize = 256
+	mongoFilterUpdateManyChunkSize = 2048
 )
 
 func resetMongoFilterWriteAttempt(predicateMatched *bool) {
