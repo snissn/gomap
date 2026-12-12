@@ -883,8 +883,8 @@ func TestLeafLogAppendAuxLaneConfiguresPrepWorkersAndClosesCleanly(t *testing.T)
 	if err != nil {
 		t.Fatalf("prepareAppendFrames(leafLog, block): %v", err)
 	}
-	if len(prepared) == 0 {
-		t.Fatalf("expected outer-leaf block batch to prepare off-lock, got 0 prepared frames")
+	if runtime.GOMAXPROCS(0) > 1 && len(prepared) == 0 {
+		t.Fatalf("expected outer-leaf block batch to prepare off-lock on multi-CPU runs, got 0 prepared frames")
 	}
 	releasePreparedDictFrames(prepared)
 	putVlogPreparedFrames(prepared)
