@@ -266,7 +266,12 @@ type OrderedRootColdScanPublishInput struct {
 	// valid and unmodified for the entire duration of Scan, allowing batched
 	// value-log appends to borrow them directly without defensive copying.
 	ImmutableSlices bool
-	Scan            func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error
+	// ImmutableForBuild indicates that key/val slices passed to emit remain
+	// valid and unmodified until BuildNativeOrderedRootColdScan returns (not
+	// merely until Scan returns), allowing asynchronous pipeline stages to
+	// borrow slices directly without per-batch arena cloning.
+	ImmutableForBuild bool
+	Scan              func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error
 }
 
 type OrderedRootDeltaBatchPublishInput struct {

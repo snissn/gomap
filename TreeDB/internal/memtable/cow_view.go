@@ -177,6 +177,10 @@ type COWCursor struct {
 	stepL0, stepL1, stepTree              bool
 	start, end                            string
 	bounded, lowerBounded, valid, reverse bool
+	stickyActive                          bool
+	stickyRun                             uint8
+	stickyHasBound                        bool
+	stickyBound                           string
 }
 
 func (r *COWRoot) Cursor(start, end []byte) (*COWCursor, error) {
@@ -369,6 +373,7 @@ func (c *COWCursor) checkEnd() {
 }
 
 func (c *COWCursor) selectRecord() {
+	c.stickyActive = false
 	if c.hasDelta {
 		c.orderedValid = false
 		c.rawSelected = false
@@ -439,6 +444,41 @@ func (c *COWCursor) selectRecord() {
 		c.valid = found
 		if found {
 			c.record = bestVal.record(bestKey)
+			if !c.reverse && !c.stepTree && !c.stepL1 && !c.stepL0 && bits.OnesCount32(c.bulkStepMask) == 1 {
+				r := uint8(bits.TrailingZeros32(c.bulkStepMask))
+				hasBound := c.bounded
+				bound := c.end
+				if c.rawValid {
+					k := c.iter.Key()
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
+				}
+				if c.l1Valid {
+					k := c.l1.chunks[c.l1Chunk].entries[c.l1Entry].key
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
+				}
+				if c.deltaValid {
+					k := c.delta[c.deltaIdx].key
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
+				}
+				for m := c.bulkValidMask &^ c.bulkStepMask; m != 0; {
+					o := bits.TrailingZeros32(m)
+					m &^= uint32(1) << uint(o)
+					k := c.bulk.runs[o].entries[c.bulkIdx[o]].key
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
+				}
+				c.stickyActive = true
+				c.stickyRun = r
+				c.stickyHasBound = hasBound
+				c.stickyBound = bound
+			}
 		}
 		return
 	}
@@ -479,6 +519,85 @@ func (c *COWCursor) Seek(key []byte) error {
 	c.checkEnd()
 	return nil
 }
+func (c *COWCursor) advanceLocked() {
+	if c.stickyActive {
+		r := c.stickyRun
+		entries := c.bulk.runs[r].entries
+		idx := c.bulkIdx[r] + 1
+		if idx < len(entries) {
+			e := entries[idx]
+			if !c.stickyHasBound || e.key < c.stickyBound {
+				c.bulkIdx[r] = idx
+				c.record = e.value.record(e.key)
+				return
+			}
+		}
+		c.stickyActive = false
+		c.bulkIdx[r] = idx
+		if idx >= len(entries) {
+			c.bulkValidMask &^= uint32(1) << r
+		}
+		c.selectRecord()
+		c.checkEnd()
+		return
+	}
+	if c.hasDelta {
+		if c.stepL0 {
+			if c.reverse {
+				c.deltaIdx--
+				c.deltaValid = c.deltaIdx >= 0
+			} else {
+				c.deltaIdx++
+				c.deltaValid = c.deltaIdx < len(c.delta)
+			}
+		}
+		if c.stepL1 {
+			if c.reverse {
+				c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.prevPos(c.l1Chunk, c.l1Entry)
+			} else {
+				c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.nextPos(c.l1Chunk, c.l1Entry)
+			}
+		}
+		for m := c.bulkStepMask; m != 0; {
+			r := bits.TrailingZeros32(m)
+			bit := uint32(1) << uint(r)
+			m &^= bit
+			if c.reverse {
+				c.bulkIdx[r]--
+				if c.bulkIdx[r] < 0 {
+					c.bulkValidMask &^= bit
+				}
+			} else {
+				c.bulkIdx[r]++
+				if c.bulkIdx[r] >= len(c.bulk.runs[r].entries) {
+					c.bulkValidMask &^= bit
+				}
+			}
+		}
+		if c.stepTree {
+			if c.reverse {
+				c.rawValid = c.iter.Prev()
+			} else {
+				c.rawValid = c.iter.Next()
+			}
+		}
+	} else if c.rawSelected {
+		if c.reverse {
+			c.rawValid = c.iter.Prev()
+		} else {
+			c.rawValid = c.iter.Next()
+		}
+	} else {
+		if c.reverse {
+			c.orderedValid = c.ordered.prev()
+		} else {
+			c.orderedValid = c.ordered.next()
+		}
+	}
+	c.selectRecord()
+	c.checkEnd()
+}
+
 func (c *COWCursor) Next() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -486,61 +605,113 @@ func (c *COWCursor) Next() error {
 		return ErrCOWClosed
 	}
 	if c.valid {
-		if c.hasDelta {
-			if c.stepL0 {
-				if c.reverse {
-					c.deltaIdx--
-					c.deltaValid = c.deltaIdx >= 0
-				} else {
-					c.deltaIdx++
-					c.deltaValid = c.deltaIdx < len(c.delta)
-				}
-			}
-			if c.stepL1 {
-				if c.reverse {
-					c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.prevPos(c.l1Chunk, c.l1Entry)
-				} else {
-					c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.nextPos(c.l1Chunk, c.l1Entry)
-				}
-			}
-			for m := c.bulkStepMask; m != 0; {
-				r := bits.TrailingZeros32(m)
+		c.advanceLocked()
+	}
+	return nil
+}
+
+// NextRecord advances the cursor by one entry and returns the resulting record
+// under a single lock acquisition.
+func (c *COWCursor) NextRecord() (COWRecord, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.view == nil {
+		return COWRecord{}, false, ErrCOWClosed
+	}
+	if c.valid {
+		c.advanceLocked()
+	}
+	if !c.valid {
+		return COWRecord{}, false, nil
+	}
+	return c.record, true, nil
+}
+
+// ForEach iterates all remaining records from the cursor's current position
+// under a single lock acquisition. When scanning forward across bulk runs, it
+// uses a winner-stickiness upper bound (nextBound) to emit contiguous runs
+// from a single winning bulk slice without per-key mutex or multi-run merge
+// overhead.
+func (c *COWCursor) ForEach(fn func(COWRecord) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.view == nil {
+		return ErrCOWClosed
+	}
+	if !c.valid {
+		return nil
+	}
+	if !c.reverse && c.hasDelta {
+		for c.valid {
+			if !c.stepTree && !c.stepL1 && !c.stepL0 && bits.OnesCount32(c.bulkStepMask) == 1 {
+				r := bits.TrailingZeros32(c.bulkStepMask)
 				bit := uint32(1) << uint(r)
-				m &^= bit
-				if c.reverse {
-					c.bulkIdx[r]--
-					if c.bulkIdx[r] < 0 {
-						c.bulkValidMask &^= bit
-					}
-				} else {
-					c.bulkIdx[r]++
-					if c.bulkIdx[r] >= len(c.bulk.runs[r].entries) {
-						c.bulkValidMask &^= bit
+				hasBound := c.bounded
+				bound := c.end
+				if c.rawValid {
+					k := c.iter.Key()
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
 					}
 				}
-			}
-			if c.stepTree {
-				if c.reverse {
-					c.rawValid = c.iter.Prev()
-				} else {
-					c.rawValid = c.iter.Next()
+				if c.l1Valid {
+					k := c.l1.chunks[c.l1Chunk].entries[c.l1Entry].key
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
 				}
+				if c.deltaValid {
+					k := c.delta[c.deltaIdx].key
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
+				}
+				for m := c.bulkValidMask &^ bit; m != 0; {
+					o := bits.TrailingZeros32(m)
+					m &^= uint32(1) << uint(o)
+					k := c.bulk.runs[o].entries[c.bulkIdx[o]].key
+					if !hasBound || k < bound {
+						hasBound, bound = true, k
+					}
+				}
+				if err := fn(c.record); err != nil {
+					return err
+				}
+				entries := c.bulk.runs[r].entries
+				idx := c.bulkIdx[r] + 1
+				for idx < len(entries) {
+					e := entries[idx]
+					if hasBound && e.key >= bound {
+						break
+					}
+					if err := fn(e.value.record(e.key)); err != nil {
+						c.bulkIdx[r] = idx
+						c.selectRecord()
+						c.checkEnd()
+						return err
+					}
+					idx++
+				}
+				c.bulkIdx[r] = idx
+				if idx >= len(entries) {
+					c.bulkValidMask &^= bit
+				}
+				c.selectRecord()
+				c.checkEnd()
+				continue
 			}
-		} else if c.rawSelected {
-			if c.reverse {
-				c.rawValid = c.iter.Prev()
-			} else {
-				c.rawValid = c.iter.Next()
+			if err := fn(c.record); err != nil {
+				return err
 			}
-		} else {
-			if c.reverse {
-				c.orderedValid = c.ordered.prev()
-			} else {
-				c.orderedValid = c.ordered.next()
-			}
+			c.advanceLocked()
 		}
-		c.selectRecord()
-		c.checkEnd()
+		return nil
+	}
+	for c.valid {
+		if err := fn(c.record); err != nil {
+			return err
+		}
+		c.advanceLocked()
 	}
 	return nil
 }
@@ -644,6 +815,9 @@ func (c *COWCursor) Close() {
 	c.record = COWRecord{}
 	c.end = ""
 	c.start = ""
+	c.stickyActive = false
+	c.stickyHasBound = false
+	c.stickyBound = ""
 	c.mu.Unlock()
 	if v != nil {
 		v.Close()

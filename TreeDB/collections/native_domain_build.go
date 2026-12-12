@@ -265,7 +265,21 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 		EntryCount:           totalEntries,
 		CheckInlineThreshold: checkInlineThreshold,
 		ImmutableSlices:      true,
+		ImmutableForBuild:    true,
 		Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
+			if len(cursors) == 1 {
+				return cursors[0].ForEach(func(row memtable.COWRecord) error {
+					if row.Flags&node.FlagTombstone != 0 {
+						return nil
+					}
+					key := nativeBorrowedStringBytes(row.Key)
+					if row.Flags&node.FlagPointer != 0 {
+						return emit(key, nil, row.Ptr, node.FlagPointer, row.Revision)
+					}
+					value := nativeBorrowedStringBytes(row.Value)
+					return emit(key, value, page.ValuePtr{}, node.FlagInline, row.Revision)
+				})
+			}
 			for {
 				bestIdx := -1
 				var bestKey string
@@ -303,10 +317,7 @@ func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootCol
 					if !valid[i] || records[i].Key != bestKey {
 						continue
 					}
-					if err := cursors[i].Next(); err != nil {
-						return err
-					}
-					rec, ok, err := cursors[i].Record()
+					rec, ok, err := cursors[i].NextRecord()
 					if err != nil {
 						return err
 					}
