@@ -171,30 +171,36 @@ type internalPrefixChildDecodeState struct {
 	prevOffset   uint64
 	prevLenFlags byte
 	prevLen24    uint32
+	fileIdx      int
+	subIdx       uint16
+	rawPos       int
 }
 
 // Entry layout (Key-Before-ChildRef for fast binary search & early-exit scan):
 //   Restart entry (i%K == 0):     [suffixLen (uvarint)] [key bytes] [childRef]
 //   Non-restart entry (i%K != 0): [sharedLen (uvarint)] [suffixLen (uvarint)] [suffix bytes] [childRef]
 
-func decodeInternalPrefixChild(
+// advanceInternalPrefixChild advances the encoded child-ref stream by one entry
+// and updates st in place without reading the file table or constructing a
+// page.ChildRef until materializeInternalPrefixChild is called on the winner.
+func advanceInternalPrefixChild(
 	data []byte,
 	pos int,
 	limit int,
 	isRestart bool,
 	m *internalPrefixMeta,
 	st *internalPrefixChildDecodeState,
-) (page.ChildRef, int, error) {
+) (int, error) {
 	if m.leafLogRefs {
 		if !m.compactChildRefs {
 			if pos+page.LogRecordRefSize > limit {
-				return page.ChildRef{}, 0, ErrCorruptedNode
+				return 0, ErrCorruptedNode
 			}
-			logRef := page.DecodeLogRecordRef(data[pos : pos+page.LogRecordRefSize])
-			return page.LeafLogChildRef(logRef), pos + page.LogRecordRefSize, nil
+			st.rawPos = pos
+			return pos + page.LogRecordRefSize, nil
 		}
 		if pos >= limit {
-			return page.ChildRef{}, 0, ErrCorruptedNode
+			return 0, ErrCorruptedNode
 		}
 		if isRestart {
 			st.prevOffset = 0
@@ -203,48 +209,56 @@ func decodeInternalPrefixChild(
 		}
 		tag := data[pos]
 		pos++
-		fileIdx := int(tag & 0x0F)
-		if fileIdx == 0x0F {
-			fv, npos, ok := readUvarintFast(data, pos, limit)
-			if !ok || fv > uint64(math.MaxInt) {
-				return page.ChildRef{}, 0, ErrCorruptedNode
-			}
-			fileIdx = int(fv)
-			pos = npos
-		}
-		fileID, ferr := m.fileIDAt(data, fileIdx)
-		if ferr != nil {
-			return page.ChildRef{}, 0, ferr
-		}
+		var fileIdx int
 		var subIdx uint16
-		if tag&0x10 != 0 {
-			sv, npos, ok := readUvarintFast(data, pos, limit)
-			if !ok || sv > uint64(^uint16(0)) {
-				return page.ChildRef{}, 0, ErrCorruptedNode
-			}
-			subIdx = uint16(sv)
-			pos = npos
-		}
 		lenFlags := st.prevLenFlags
-		if tag&0x20 != 0 {
-			if pos >= limit {
-				return page.ChildRef{}, 0, ErrCorruptedNode
-			}
-			lenFlags = data[pos]
-			pos++
-		}
 		len24 := st.prevLen24
-		if tag&0x40 != 0 {
-			lv, npos, ok := readUvarintFast(data, pos, limit)
-			if !ok || lv > 0x00FFFFFF {
-				return page.ChildRef{}, 0, ErrCorruptedNode
+		if tag < 0x0F {
+			// Common case: inline fileIdx < 15, subIdx == 0, unchanged lenFlags & len24.
+			fileIdx = int(tag)
+			if fileIdx >= m.numFiles {
+				return 0, ErrCorruptedNode
 			}
-			len24 = uint32(lv)
-			pos = npos
+		} else {
+			fileIdx = int(tag & 0x0F)
+			if fileIdx == 0x0F {
+				fv, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || fv > uint64(math.MaxInt) {
+					return 0, ErrCorruptedNode
+				}
+				fileIdx = int(fv)
+				pos = npos
+			}
+			if fileIdx < 0 || fileIdx >= m.numFiles {
+				return 0, ErrCorruptedNode
+			}
+			if tag&0x10 != 0 {
+				sv, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || sv > uint64(^uint16(0)) {
+					return 0, ErrCorruptedNode
+				}
+				subIdx = uint16(sv)
+				pos = npos
+			}
+			if tag&0x20 != 0 {
+				if pos >= limit {
+					return 0, ErrCorruptedNode
+				}
+				lenFlags = data[pos]
+				pos++
+			}
+			if tag&0x40 != 0 {
+				lv, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok || lv > 0x00FFFFFF {
+					return 0, ErrCorruptedNode
+				}
+				len24 = uint32(lv)
+				pos = npos
+			}
 		}
 		ov, npos, ok := readUvarintFast(data, pos, limit)
 		if !ok {
-			return page.ChildRef{}, 0, ErrCorruptedNode
+			return 0, ErrCorruptedNode
 		}
 		pos = npos
 		var offset uint64
@@ -256,27 +270,23 @@ func decodeInternalPrefixChild(
 		st.prevOffset = offset
 		st.prevLenFlags = lenFlags
 		st.prevLen24 = len24
-		return page.LeafLogChildRef(page.LogRecordRef{
-			FileID:           fileID,
-			Offset:           offset,
-			RecordLengthHint: (uint32(lenFlags) << 24) | len24,
-			SubIndex:         subIdx,
-		}), pos, nil
+		st.fileIdx = fileIdx
+		st.subIdx = subIdx
+		return pos, nil
 	}
 
 	// ChildRefPage
 	if !m.compactChildRefs {
 		if pos+8 > limit {
-			return page.ChildRef{}, 0, ErrCorruptedNode
+			return 0, ErrCorruptedNode
 		}
-		childID := getUint64LEAt(data, pos)
-		return page.PageChildRef(childID), pos + 8, nil
+		st.rawPos = pos
+		return pos + 8, nil
 	}
 	dv, npos, ok := readUvarintFast(data, pos, limit)
 	if !ok {
-		return page.ChildRef{}, 0, ErrCorruptedNode
+		return 0, ErrCorruptedNode
 	}
-	pos = npos
 	var childID uint64
 	if isRestart {
 		childID = m.baseChildID + dv
@@ -284,7 +294,42 @@ func decodeInternalPrefixChild(
 		childID = uint64(int64(st.prevChildID) + zigzagDecode64(dv))
 	}
 	st.prevChildID = childID
-	return page.PageChildRef(childID), pos, nil
+	return npos, nil
+}
+
+func materializeInternalPrefixChild(data []byte, m *internalPrefixMeta, st *internalPrefixChildDecodeState) page.ChildRef {
+	if m.leafLogRefs {
+		if !m.compactChildRefs {
+			return page.LeafLogChildRef(page.DecodeLogRecordRef(data[st.rawPos : st.rawPos+page.LogRecordRefSize]))
+		}
+		off := m.filesStart + st.fileIdx*4
+		fileID := binary.LittleEndian.Uint32(data[off : off+4])
+		return page.LeafLogChildRef(page.LogRecordRef{
+			FileID:           fileID,
+			Offset:           st.prevOffset,
+			RecordLengthHint: (uint32(st.prevLenFlags) << 24) | st.prevLen24,
+			SubIndex:         st.subIdx,
+		})
+	}
+	if !m.compactChildRefs {
+		return page.PageChildRef(getUint64LEAt(data, st.rawPos))
+	}
+	return page.PageChildRef(st.prevChildID)
+}
+
+func decodeInternalPrefixChild(
+	data []byte,
+	pos int,
+	limit int,
+	isRestart bool,
+	m *internalPrefixMeta,
+	st *internalPrefixChildDecodeState,
+) (page.ChildRef, int, error) {
+	npos, err := advanceInternalPrefixChild(data, pos, limit, isRestart, m, st)
+	if err != nil {
+		return page.ChildRef{}, 0, err
+	}
+	return materializeInternalPrefixChild(data, m, st), npos, nil
 }
 
 // searchInternalPrefix performs O(log(count/K)) binary search on restart points
@@ -351,7 +396,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 	}
 	restartKey := data[kStart : kStart+int(kLen)]
 	var st internalPrefixChildDecodeState
-	curRef, nextPos, derr := decodeInternalPrefixChild(data, kStart+int(kLen), limit, true, &m, &st)
+	nextPos, derr := advanceInternalPrefixChild(data, kStart+int(kLen), limit, true, &m, &st)
 	if derr != nil {
 		return 0, page.ChildRef{}, false, derr
 	}
@@ -360,7 +405,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 	curIdx := r * internalPrefixRestartInterval
 	matchedLen := sharedPrefixLen(restartKey, target)
 	if matchedLen == len(restartKey) && matchedLen == len(target) {
-		return uint16(curIdx), curRef, true, nil
+		return uint16(curIdx), materializeInternalPrefixChild(data, &m, &st), true, nil
 	}
 
 	endIdx := curIdx + internalPrefixRestartInterval
@@ -387,12 +432,11 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 
 		if sLen > matchedLen {
 			// Entry shares more prefix with curKey than curKey matched target => entryKey < target!
-			nextRef, np, derr := decodeInternalPrefixChild(data, childPos, limit, false, &m, &st)
+			np, derr := advanceInternalPrefixChild(data, childPos, limit, false, &m, &st)
 			if derr != nil {
 				return 0, page.ChildRef{}, false, derr
 			}
 			curIdx = i
-			curRef = nextRef
 			pos = np
 			continue
 		}
@@ -402,16 +446,15 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 		tTail := target[matchedLen:]
 		lcp := sharedPrefixLen(suffix, tTail)
 		if lcp == sufLen {
-			nextRef, np, derr := decodeInternalPrefixChild(data, childPos, limit, false, &m, &st)
+			np, derr := advanceInternalPrefixChild(data, childPos, limit, false, &m, &st)
 			if derr != nil {
 				return 0, page.ChildRef{}, false, derr
 			}
 			if lcp == len(tTail) {
-				return uint16(i), nextRef, true, nil
+				return uint16(i), materializeInternalPrefixChild(data, &m, &st), true, nil
 			}
 			matchedLen += lcp
 			curIdx = i
-			curRef = nextRef
 			pos = np
 			continue
 		}
@@ -420,13 +463,12 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 			break
 		}
 		if suffix[lcp] < tTail[lcp] {
-			nextRef, np, derr := decodeInternalPrefixChild(data, childPos, limit, false, &m, &st)
+			np, derr := advanceInternalPrefixChild(data, childPos, limit, false, &m, &st)
 			if derr != nil {
 				return 0, page.ChildRef{}, false, derr
 			}
 			matchedLen += lcp
 			curIdx = i
-			curRef = nextRef
 			pos = np
 			continue
 		}
@@ -434,7 +476,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 		break
 	}
 
-	return uint16(curIdx), curRef, true, nil
+	return uint16(curIdx), materializeInternalPrefixChild(data, &m, &st), true, nil
 }
 
 func (n *Node) getInternalPrefixChildRef(index uint16) (page.ChildRef, error) {
@@ -455,7 +497,6 @@ func (n *Node) getInternalPrefixChildRef(index uint16) (page.ChildRef, error) {
 	limit := m.streamEnd
 	var st internalPrefixChildDecodeState
 	startIdx := r * internalPrefixRestartInterval
-	var ref page.ChildRef
 	for i := startIdx; i <= idx; i++ {
 		isRestart := i == startIdx
 		if !isRestart {
@@ -470,14 +511,13 @@ func (n *Node) getInternalPrefixChildRef(index uint16) (page.ChildRef, error) {
 			return page.ChildRef{}, ErrCorruptedNode
 		}
 		pos = npos + int(sufV)
-		rRef, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+		np, derr := advanceInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
 		if derr != nil {
 			return page.ChildRef{}, derr
 		}
-		ref = rRef
 		pos = np
 	}
-	return ref, nil
+	return materializeInternalPrefixChild(data, &m, &st), nil
 }
 
 func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRef, error) {
