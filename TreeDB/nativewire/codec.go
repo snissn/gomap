@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"net"
 	"sort"
 
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
@@ -72,6 +73,21 @@ func writeFrame(w io.Writer, header iwire.Header, body []byte) error {
 	frame, err := iwire.AppendHeader(headerBuf[:0], header)
 	if err != nil {
 		return err
+	}
+	if len(body) > 0 {
+		if conn, ok := w.(net.Conn); ok {
+			bufs := net.Buffers{frame, body}
+			for len(bufs) > 0 {
+				n, err := bufs.WriteTo(conn)
+				if err != nil {
+					return err
+				}
+				if n == 0 && len(bufs) > 0 {
+					return io.ErrShortWrite
+				}
+			}
+			return nil
+		}
 	}
 	if err := writeAll(w, frame); err != nil {
 		return err
