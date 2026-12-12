@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"runtime"
@@ -201,6 +200,22 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 					}
 				}
 			}
+		} else if len(runtimes) == 1 {
+			target := runtimes[0].path[0]
+			targetLen := len(target)
+			for len(rem) > 0 {
+				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
+				if !ok {
+					parsedOK = false
+					break
+				}
+				rem = nextRem
+				if len(keyBytes) == targetLen && string(keyBytes) == target {
+					values[0] = bson.RawValue{Type: bson.Type(elemType), Value: valBytes}
+					foundMask = 1
+					break
+				}
+			}
 		} else {
 			for len(rem) > 0 && foundCount < len(runtimes) {
 				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
@@ -282,16 +297,21 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 // or running bsoncore's general type dispatch for common scalar/document types,
 // falling back to bsoncore.ReadElement for uncommon legacy BSON types.
 func readBSONElementFast(rem []byte) (elemType byte, key, val, next []byte, ok bool) {
-	if len(rem) < 2 {
+	nRem := len(rem)
+	if nRem < 2 {
 		return 0, nil, nil, nil, false
 	}
 	elemType = rem[0]
-	nul := bytes.IndexByte(rem[1:], 0)
-	if nul < 0 {
+	// Inline CString scan avoids bytes.IndexByte call overhead on short BSON keys.
+	pos := 1
+	for pos < nRem && rem[pos] != 0 {
+		pos++
+	}
+	if pos >= nRem {
 		return 0, nil, nil, nil, false
 	}
-	key = rem[1 : 1+nul]
-	vStart := 2 + nul
+	key = rem[1:pos]
+	vStart := pos + 1
 	var vLen int
 	switch bson.Type(elemType) {
 	case bson.TypeDouble, bson.TypeDateTime, bson.TypeTimestamp, bson.TypeInt64:
@@ -339,7 +359,7 @@ func readBSONElementFast(rem []byte) (elemType byte, key, val, next []byte, ok b
 			return 0, nil, nil, nil, false
 		}
 		v := elem.Value()
-		return byte(v.Type), elem[1 : 1+nul], v.Data, rest, true
+		return byte(v.Type), elem[1:pos], v.Data, rest, true
 	}
 	vEnd := vStart + vLen
 	if vEnd > len(rem) || vEnd < vStart {
