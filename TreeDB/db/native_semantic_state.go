@@ -201,6 +201,7 @@ type NativePreparedPublication struct {
 	Custody                     NativeSemanticCustody
 	AdmittedBytes, CleanupBytes uint64
 	Effects                     []txnhistory.Effect
+	PrebuiltEffects             *txnhistory.PrebuiltEffects
 	Dependencies                []txnhistory.Dependency
 	// ValidateWriteEffects, when non-nil, validates exact write-effect conflicts
 	// against journal on the concurrent (!currentSequence) path so callers that

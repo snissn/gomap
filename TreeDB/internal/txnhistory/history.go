@@ -9,6 +9,7 @@ import (
 	"hash/maphash"
 	"slices"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -93,15 +94,319 @@ func (p Prepared) Cancel() {
 }
 
 type preparation struct {
-	effects []effect
-	bytes   uint64
-	lease   Lease
-	token   uint64
-	inline  bool
+	effects  []effect
+	bytes    uint64
+	lease    Lease
+	token    uint64
+	inline   bool
+	borrowed bool
 	// One private singleton staging buffer preserves accepted slot/index bytes
 	// until Install. It belongs to the already admitted History allocation.
 	inlineKey [32]byte
 }
+
+// PrebuiltEffects holds an immutable, sorted, deduplicated native effect set
+// whose key arena was allocated and populated off-lock before acquiring writer
+// exclusion. It is safe to reuse across conflict retries.
+const (
+	prebuiltEffectsPoolMinCap = 64
+	prebuiltEffectsPoolMaxCap = 65536
+	prebuiltEffectsPoolCount  = 11 // 64, 128, 256, ..., 65536
+)
+
+var prebuiltEffectsSlicePools [prebuiltEffectsPoolCount]sync.Pool
+
+func prebuiltEffectsPoolBucket(n int) (bucket int, capSize int, ok bool) {
+	if n <= 0 || n > prebuiltEffectsPoolMaxCap {
+		return -1, n, false
+	}
+	capSize = prebuiltEffectsPoolMinCap
+	for bucket = 0; bucket < prebuiltEffectsPoolCount; bucket++ {
+		if n <= capSize {
+			return bucket, capSize, true
+		}
+		capSize <<= 1
+	}
+	return -1, n, false
+}
+
+type PrebuiltEffects struct {
+	effects    []effect
+	pooled     *[]effect
+	poolBucket int
+	namespaces []Namespace
+	rawCount   int
+	keyBytes   uint64
+	charge     uint64
+	rawCharge  uint64
+}
+
+// Release returns the temporary []effect slice backing to its size-classed pool
+// after the caller has finished committing or canceling. Key strings copied
+// into History records reference the separately allocated immutable arena and
+// remain valid.
+func (p *PrebuiltEffects) Release() {
+	if p == nil || p.pooled == nil {
+		return
+	}
+	sp := p.pooled
+	bucket := p.poolBucket
+	p.pooled = nil
+	p.effects = nil
+	s := *sp
+	if bucket >= 0 && bucket < len(prebuiltEffectsSlicePools) && cap(s) == (prebuiltEffectsPoolMinCap<<bucket) {
+		clear(s)
+		*sp = s[:0]
+		prebuiltEffectsSlicePools[bucket].Put(sp)
+	}
+}
+
+// MeasurePrebuiltEffects returns the per-allocation backing sizes required to
+// build a PrebuiltEffects for native (key arena, full-capacity effect slice,
+// namespace slice, pooled slice wrapper, and PrebuiltEffects header) so callers
+// can round and admit each allocation separately.
+func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
+	if len(native) == 0 {
+		return [5]uint64{}, false
+	}
+	var keyBytes uint64
+	var uniqueNS [8]Namespace
+	nsCount := 0
+	var extraNS []Namespace
+	for _, e := range native {
+		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
+			return [5]uint64{}, false
+		}
+		seen := false
+		for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+			if uniqueNS[i] == e.Namespace {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			for _, ns := range extraNS {
+				if ns == e.Namespace {
+					seen = true
+					break
+				}
+			}
+		}
+		if !seen {
+			if nsCount < len(uniqueNS) {
+				uniqueNS[nsCount] = e.Namespace
+			} else {
+				extraNS = append(extraNS, e.Namespace)
+			}
+			nsCount++
+		}
+		if e.Kind != BarrierEffect && e.Kind != CapacityBarrierEffect {
+			kl := uint64(len(e.Key))
+			if kl > ^uint64(0)-keyBytes {
+				return [5]uint64{}, false
+			}
+			keyBytes += kl
+			if e.Kind == RangeEffect {
+				el := uint64(len(e.End))
+				if el > ^uint64(0)-keyBytes {
+					return [5]uint64{}, false
+				}
+				keyBytes += el
+			}
+		}
+	}
+	_, allocCap, usePool := prebuiltEffectsPoolBucket(len(native))
+	effSize := uint64(unsafe.Sizeof(effect{}))
+	if uint64(allocCap) > ^uint64(0)/effSize {
+		return [5]uint64{}, false
+	}
+	effBytes := uint64(allocCap) * effSize
+	nsSize := uint64(unsafe.Sizeof(Namespace{}))
+	if uint64(nsCount) > ^uint64(0)/nsSize {
+		return [5]uint64{}, false
+	}
+	nsBytes := uint64(nsCount) * nsSize
+	var wrapBytes uint64
+	if usePool {
+		wrapBytes = uint64(unsafe.Sizeof([]effect{}))
+	}
+	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
+	return [5]uint64{keyBytes, effBytes, nsBytes, wrapBytes, hdrBytes}, true
+}
+
+// BuildPrebuiltEffects validates, copies into a single contiguous key arena,
+// and canonically orders/deduplicates native effects off-lock.
+func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
+	if len(native) == 0 {
+		return nil, nil
+	}
+	var keyBytes uint64
+	// Collect unique namespaces into a stack scratch first, then copy once to an
+	// exact-capacity slice matching MeasurePrebuiltEffects's nsBytes charge.
+	var uniqueNS [8]Namespace
+	nsCount := 0
+	var extraNS []Namespace
+	addNS := func(ns Namespace) {
+		for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+			if uniqueNS[i] == ns {
+				return
+			}
+		}
+		for _, existing := range extraNS {
+			if existing == ns {
+				return
+			}
+		}
+		if nsCount < len(uniqueNS) {
+			uniqueNS[nsCount] = ns
+		} else {
+			extraNS = append(extraNS, ns)
+		}
+		nsCount++
+	}
+	for _, e := range native {
+		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
+			return nil, ErrInvalidEffect
+		}
+		addNS(e.Namespace)
+		if e.Kind != BarrierEffect && e.Kind != CapacityBarrierEffect {
+			kl := uint64(len(e.Key))
+			if kl > ^uint64(0)-keyBytes {
+				return nil, ErrEffectCapacity
+			}
+			keyBytes += kl
+			if e.Kind == RangeEffect {
+				el := uint64(len(e.End))
+				if el > ^uint64(0)-keyBytes {
+					return nil, ErrEffectCapacity
+				}
+				keyBytes += el
+			}
+		}
+	}
+	namespaces := make([]Namespace, 0, nsCount)
+	for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+		namespaces = append(namespaces, uniqueNS[i])
+	}
+	namespaces = append(namespaces, extraNS...)
+	rawCount := len(native)
+	effSize := uint64(unsafe.Sizeof(effect{}))
+	if uint64(rawCount) > (^uint64(0)-256)/effSize {
+		return nil, ErrEffectCapacity
+	}
+	rawEffBytes := uint64(rawCount) * effSize
+	if keyBytes > ^uint64(0)-rawEffBytes-256 {
+		return nil, ErrEffectCapacity
+	}
+	rawCharge := rawEffBytes + keyBytes + 256
+
+	var arena []byte
+	if keyBytes > 0 {
+		arena = make([]byte, keyBytes)
+	}
+	off := 0
+	own := func(key []byte) string {
+		if len(key) == 0 {
+			return ""
+		}
+		copy(arena[off:], key)
+		part := arena[off : off+len(key)]
+		off += len(key)
+		return unsafe.String(unsafe.SliceData(part), len(part))
+	}
+	var pooled *[]effect
+	var effects []effect
+	bucket, capSize, usePool := prebuiltEffectsPoolBucket(rawCount)
+	if usePool {
+		if v := prebuiltEffectsSlicePools[bucket].Get(); v != nil {
+			pooled = v.(*[]effect)
+			if cap(*pooled) == capSize {
+				effects = (*pooled)[:0]
+			} else {
+				effects = make([]effect, 0, capSize)
+				*pooled = effects
+			}
+		} else {
+			effects = make([]effect, 0, capSize)
+			pooled = &effects
+		}
+	} else {
+		effects = make([]effect, 0, rawCount)
+	}
+	for _, e := range native {
+		switch e.Kind {
+		case PointEffect:
+			effects = append(effects, effect{namespace: e.Namespace, key: own(e.Key)})
+		case RangeEffect:
+			if !batch.IsDeleteRangeNoop(e.Key, e.End) {
+				effects = append(effects, effect{namespace: e.Namespace, key: own(e.Key), end: own(e.End), rangeEffect: true, endBounded: e.End != nil})
+			}
+		case BarrierEffect:
+			effects = append(effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierLogicalReplacement})
+		case CapacityBarrierEffect:
+			effects = append(effects, effect{namespace: e.Namespace, barrier: true, barrierReason: barrierEffectCapacity})
+		}
+	}
+	strictSortedPoints := true
+	for i, e := range effects {
+		if e.rangeEffect || e.barrier {
+			strictSortedPoints = false
+			break
+		}
+		if i > 0 {
+			prev := effects[i-1]
+			c := compareNamespace(prev.namespace, e.namespace)
+			if c > 0 || (c == 0 && prev.key >= e.key) {
+				strictSortedPoints = false
+				break
+			}
+		}
+	}
+	if !strictSortedPoints {
+		slices.SortFunc(effects, func(a, b effect) int {
+			ap, bp := !a.rangeEffect && !a.barrier, !b.rangeEffect && !b.barrier
+			if ap != bp {
+				if ap {
+					return -1
+				}
+				return 1
+			}
+			if c := compareNamespace(a.namespace, b.namespace); c != 0 {
+				return c
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		out := effects[:0]
+		for _, e := range effects {
+			if e.rangeEffect || e.barrier || len(out) == 0 || out[len(out)-1].namespace != e.namespace || out[len(out)-1].key != e.key {
+				out = append(out, e)
+			}
+		}
+		clear(effects[len(out):])
+		effects = out
+	}
+	if len(effects) == 0 {
+		if pooled != nil && usePool {
+			*pooled = effects[:0]
+			prebuiltEffectsSlicePools[bucket].Put(pooled)
+		}
+		return nil, nil
+	}
+	if pooled != nil {
+		*pooled = effects
+	}
+	return &PrebuiltEffects{
+		effects:    effects,
+		pooled:     pooled,
+		poolBucket: bucket,
+		namespaces: namespaces,
+		rawCount:   rawCount,
+		keyBytes:   keyBytes,
+		charge:     rawCharge,
+		rawCharge:  rawCharge,
+	}, nil
+}
+
 type History struct {
 	records                                      []mutation
 	index                                        []latest
@@ -147,7 +452,9 @@ func New(n int, maxBytes uint64, admit Admit) (*History, error) {
 	return &History{records: make([]mutation, n), index: make([]latest, 2*n), staging: make([]effect, n), bulkChunks: bulkChunks, seed: maphash.MakeSeed(), lease: lease, admit: admit, maxBytes: maxBytes}, nil
 }
 func (j *History) clearPending(closeLease bool) {
-	clear(j.pending.effects)
+	if !j.pending.borrowed {
+		clear(j.pending.effects)
+	}
 	lease := j.pending.lease
 	j.pending = preparation{}
 	if closeLease && lease != nil {
@@ -348,6 +655,72 @@ func PreparationAllocationSizes(capacity int, maxBytes uint64, entries []batch.E
 		return [5]uint64{}
 	}
 	return [5]uint64{0, 0, keyBytes, 0, 0}
+}
+
+// PreparePrebuiltEffects reserves a pre-sorted, pre-copied native effect set
+// built off-lock via BuildPrebuiltEffects without allocating arenas, copying
+// keys, or sorting under writer exclusion. Overflow collapses to identical
+// per-namespace barriers as PrepareEffects.
+func (j *History) PreparePrebuiltEffects(prebuilt *PrebuiltEffects) (Prepared, error) {
+	if j == nil || len(j.records) == 0 {
+		return Prepared{}, errors.New("treedb: transaction history closed")
+	}
+	if j.pending.token != 0 {
+		return Prepared{}, errors.New("treedb: transaction history preparation already pending")
+	}
+	if j.nextToken == ^uint64(0) {
+		return Prepared{}, errors.New("treedb: transaction history preparation identity exhausted")
+	}
+	if prebuilt == nil || len(prebuilt.effects) == 0 {
+		return Prepared{}, nil
+	}
+	collapse := false
+	var reason barrierReason
+	if prebuilt.rawCount > len(j.records) {
+		collapse = true
+		reason = barrierEffectCapacity
+	} else if prebuilt.keyBytes > j.maxBytes/2 || prebuilt.rawCharge > j.maxBytes {
+		collapse = true
+		reason = barrierByteCapacity
+	}
+	if collapse {
+		if len(prebuilt.namespaces) > len(j.records) {
+			return Prepared{}, ErrEffectCapacity
+		}
+		effects := j.staging[:0]
+		for _, ns := range prebuilt.namespaces {
+			effects = append(effects, effect{namespace: ns, barrier: true, barrierReason: reason})
+		}
+		charge := uint64(len(effects))*uint64(unsafe.Sizeof(effect{})) + 256
+		if charge > j.maxBytes {
+			clear(effects)
+			return Prepared{}, ErrEffectCapacity
+		}
+		slices.SortFunc(effects, func(a, b effect) int {
+			return compareNamespace(a.namespace, b.namespace)
+		})
+		j.pending = preparation{effects: effects, bytes: charge}
+		j.nextToken++
+		j.pending.token = j.nextToken
+		return Prepared{history: j, token: j.nextToken}, nil
+	}
+	var lease Lease
+	var err error
+	if j.admit != nil && prebuilt.keyBytes != 0 {
+		lease, err = j.admit(0, 0, prebuilt.keyBytes, 0, 0)
+		if err != nil {
+			return Prepared{}, err
+		}
+	}
+	j.pending = preparation{
+		effects:  prebuilt.effects,
+		bytes:    prebuilt.charge,
+		lease:    lease,
+		borrowed: true,
+	}
+	j.nextToken++
+	j.pending.token = j.nextToken
+	return Prepared{history: j, token: j.nextToken}, nil
 }
 
 // Prepare preserves the raw-key API. Semantic participants use PrepareEffects
