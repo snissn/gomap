@@ -32913,7 +32913,9 @@ func (db *DB) getManyFromPublishedRootPointShards(view *memtableView, keys [][]b
 		arenaCap = rootDomainGetManyMaxArenaBytes
 	}
 	arena := make([]byte, 0, arenaCap)
-	refs := make([]getManyProbeRef, len(keys))
+	scratch := acquireGetManyProbeScratch(len(keys))
+	defer releaseGetManyProbeScratch(scratch, len(keys))
+	refs := scratch.refs[:len(keys)]
 	for i, key := range keys {
 		shard := 0
 		var keyHash uint64
@@ -32923,15 +32925,10 @@ func (db *DB) getManyFromPublishedRootPointShards(view *memtableView, keys [][]b
 		}
 		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard, keyHash: keyHash, hasKeyHash: hasKeyHash}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].shard != refs[j].shard {
-			return refs[i].shard < refs[j].shard
-		}
-		return bytes.Compare(refs[i].key, refs[j].key) < 0
-	})
+	sortGetManyProbeRefs(refs, scratch.tmp[:len(keys)], len(view.rootPointShards))
 
-	unique := make([]getManyProbeRef, 0, len(refs))
-	groupStarts := make([]int, 0, len(refs))
+	unique := scratch.unique[:0]
+	groupStarts := scratch.groupStarts[:0]
 	for i, ref := range refs {
 		if len(unique) == 0 || ref.shard != unique[len(unique)-1].shard || !bytes.Equal(ref.key, unique[len(unique)-1].key) {
 			unique = append(unique, ref)
@@ -32940,7 +32937,8 @@ func (db *DB) getManyFromPublishedRootPointShards(view *memtableView, keys [][]b
 	}
 	db.noteRootDomainGetManyNative(len(keys), len(unique))
 
-	results := make([]rootDomainProbeResult, len(unique))
+	results := scratch.results[:len(unique)]
+	clear(results)
 	start := 0
 	for start < len(unique) {
 		end := start + 1
@@ -32956,8 +32954,8 @@ func (db *DB) getManyFromPublishedRootPointShards(view *memtableView, keys [][]b
 		start = end
 	}
 
-	backendIdx := make([]int, 0, len(unique))
-	backendKeys := make([][]byte, 0, len(unique))
+	backendIdx := scratch.backendIdx[:0]
+	backendKeys := scratch.backendKeys[:0]
 	for i, res := range results {
 		groupEnd := len(refs)
 		if i+1 < len(groupStarts) {
@@ -33017,7 +33015,9 @@ func (db *DB) getManyViewFromPublishedRootPointShards(view *memtableView, keys [
 		}
 		return nil
 	}
-	refs := make([]getManyProbeRef, len(keys))
+	scratch := acquireGetManyProbeScratch(len(keys))
+	defer releaseGetManyProbeScratch(scratch, len(keys))
+	refs := scratch.refs[:len(keys)]
 	for i, key := range keys {
 		shard := 0
 		var keyHash uint64
@@ -33027,15 +33027,10 @@ func (db *DB) getManyViewFromPublishedRootPointShards(view *memtableView, keys [
 		}
 		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard, keyHash: keyHash, hasKeyHash: hasKeyHash}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].shard != refs[j].shard {
-			return refs[i].shard < refs[j].shard
-		}
-		return bytes.Compare(refs[i].key, refs[j].key) < 0
-	})
+	sortGetManyProbeRefs(refs, scratch.tmp[:len(keys)], len(view.rootPointShards))
 
-	unique := make([]getManyProbeRef, 0, len(refs))
-	groupStarts := make([]int, 0, len(refs))
+	unique := scratch.unique[:0]
+	groupStarts := scratch.groupStarts[:0]
 	for i, ref := range refs {
 		if len(unique) == 0 || ref.shard != unique[len(unique)-1].shard || !bytes.Equal(ref.key, unique[len(unique)-1].key) {
 			unique = append(unique, ref)
@@ -33044,7 +33039,8 @@ func (db *DB) getManyViewFromPublishedRootPointShards(view *memtableView, keys [
 	}
 	db.noteRootDomainGetManyNative(len(keys), len(unique))
 
-	results := make([]rootDomainProbeResult, len(unique))
+	results := scratch.results[:len(unique)]
+	clear(results)
 	start := 0
 	for start < len(unique) {
 		end := start + 1
@@ -33060,8 +33056,8 @@ func (db *DB) getManyViewFromPublishedRootPointShards(view *memtableView, keys [
 		start = end
 	}
 
-	backendIdx := make([]int, 0, len(unique))
-	backendKeys := make([][]byte, 0, len(unique))
+	backendIdx := scratch.backendIdx[:0]
+	backendKeys := scratch.backendKeys[:0]
 	var vlogScratch []byte
 	for i, res := range results {
 		groupEnd := len(refs)
