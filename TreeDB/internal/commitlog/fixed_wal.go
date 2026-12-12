@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
@@ -1078,7 +1079,132 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 	}()
 	capacity := state.capacity
 	var expected [fixedWALWitnessSize]byte
-	for pos := int64(fixedWALHeaderSize); pos < capacity; {
+	startPos := int64(fixedWALHeaderSize)
+
+	// Parallel fast path for intact multi-extent fixed WAL containers: walk
+	// extent witnesses sequentially (O(extents)), validate frame CRCs and
+	// payloads across up to 8 workers, and fall back to the exact sequential
+	// loop at the first non-intact, uncommitted, or mismatched extent so all
+	// recovery/corruption semantics remain byte-for-byte identical.
+	if procs := runtime.GOMAXPROCS(0); procs > 1 {
+		type mappedExtentCandidate struct {
+			pos           int64
+			start         int64
+			length        int64
+			end           int64
+			wantExtentCRC uint32
+			wantFirst     uint64
+			wantLast      uint64
+		}
+		var cands []mappedExtentCandidate
+		scanPos := startPos
+		scanLogical := int64(0)
+		for scanPos < capacity {
+			count := min(int64(fixedWALWitnessSize), capacity-scanPos)
+			probe := mapped[scanPos : scanPos+count]
+			if allZeroBytes(probe) {
+				break
+			}
+			if state.relaxedFrontier > 0 && scanPos == state.relaxedFrontier {
+				break
+			}
+			if !validFixedWALWitness(probe, fixedWALExtentMagic, state.identity, scanPos) {
+				break
+			}
+			start := int64(binary.LittleEndian.Uint64(probe[32:40]))
+			length := int64(binary.LittleEndian.Uint64(probe[40:48]))
+			end := int64(binary.LittleEndian.Uint64(probe[48:56]))
+			remaining := capacity - scanPos
+			if remaining < 2*fixedWALWitnessSize || length <= 0 || length > remaining-2*fixedWALWitnessSize || uint64(length) > uint64(^uint(0)>>1) {
+				break
+			}
+			footerOffset := fixedWALAlign(scanPos + fixedWALWitnessSize + length)
+			if footerOffset > capacity-fixedWALWitnessSize {
+				break
+			}
+			if start != scanLogical || end != footerOffset+fixedWALWitnessSize || end > capacity || end < scanPos {
+				break
+			}
+			if state.relaxedFrontier > 0 && scanPos < state.relaxedFrontier && end > state.relaxedFrontier {
+				break
+			}
+			padding := mapped[scanPos+fixedWALWitnessSize+length : footerOffset]
+			if !allZeroBytes(padding) {
+				break
+			}
+			footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
+			copy(expected[:], probe)
+			copy(expected[:], fixedWALEndMagic[:])
+			binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
+			if !bytes.Equal(footer, expected[:]) {
+				break
+			}
+			cands = append(cands, mappedExtentCandidate{
+				pos:           scanPos,
+				start:         start,
+				length:        length,
+				end:           end,
+				wantExtentCRC: binary.LittleEndian.Uint32(probe[72:76]),
+				wantFirst:     binary.LittleEndian.Uint64(probe[56:64]),
+				wantLast:      binary.LittleEndian.Uint64(probe[64:72]),
+			})
+			scanLogical += length
+			scanPos = end
+		}
+		if len(cands) >= 4 {
+			type extentResult struct {
+				first     uint64
+				last      uint64
+				extentCRC uint32
+				frames    []fixedWALValidatedFrame
+				err       error
+			}
+			results := make([]extentResult, len(cands))
+			workers := min(len(cands), min(procs, 8))
+			var wg sync.WaitGroup
+			var cursor atomic.Int64
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						i := int(cursor.Add(1) - 1)
+						if i >= len(cands) {
+							return
+						}
+						c := cands[i]
+						payload := mapped[c.pos+fixedWALWitnessSize : c.pos+fixedWALWitnessSize+c.length]
+						f, l, crcSum, frms, err := validateFixedWALFramesWithSummary(payload, c.start, nil)
+						results[i] = extentResult{first: f, last: l, extentCRC: crcSum, frames: frms, err: err}
+					}
+				}()
+			}
+			wg.Wait()
+
+			est := max(len(cands), 64)
+			if est > fixedWALReaderSlicePoolMaxCap {
+				est = fixedWALReaderSlicePoolMaxCap
+			}
+			state.acquireReaderSlices(est)
+			for i, c := range cands {
+				res := &results[i]
+				if res.err != nil || res.extentCRC != c.wantExtentCRC || res.first != c.wantFirst || res.last != c.wantLast {
+					break
+				}
+				if state.lastLSN != 0 && res.first <= state.lastLSN {
+					return nil, nil, ErrCommandWALDuplicateLSN
+				}
+				state.extents = append(state.extents, fixedWALExtent{c.pos, c.start, c.length, c.end})
+				state.validatedFrames = append(state.validatedFrames, res.frames...)
+				state.logical += c.length
+				state.physical = c.end
+				state.lastLSN = res.last
+				startPos = c.end
+			}
+		}
+	}
+
+	for pos := startPos; pos < capacity; {
 		count := min(int64(fixedWALWitnessSize), capacity-pos)
 		probe := mapped[pos : pos+count]
 		if allZeroBytes(probe) {
