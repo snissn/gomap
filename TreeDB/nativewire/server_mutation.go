@@ -905,7 +905,7 @@ func (s *Server) admitMutationAck(requested iwire.AckPolicy) error {
 
 func validateBSONDocuments(docs [][]byte) error {
 	for i, doc := range docs {
-		if err := bson.Raw(doc).Validate(); err != nil {
+		if err := collections.ValidateBSONDocument(doc); err != nil {
 			return protocolError(iwire.ErrInvalidCommand, "invalid BSON document at index %d: %v", i, err)
 		}
 	}
