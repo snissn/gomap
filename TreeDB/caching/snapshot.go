@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -1439,7 +1439,9 @@ func (s *Snapshot) HasMany(keys [][]byte) ([]bool, error) {
 	}
 
 	s.ensureCOWDomains()
-	refs := make([]getManyProbeRef, len(keys))
+	scratch := acquireGetManyProbeScratch(len(keys))
+	defer releaseGetManyProbeScratch(scratch, len(keys))
+	refs := scratch.refs[:len(keys)]
 	shardCount := len(s.rootPointShards)
 	for i, key := range keys {
 		shard := 0
@@ -1450,15 +1452,10 @@ func (s *Snapshot) HasMany(keys [][]byte) ([]bool, error) {
 		}
 		refs[i] = getManyProbeRef{key: key, idx: i, shard: shard, keyHash: keyHash, hasKeyHash: hasKeyHash}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		if refs[i].shard != refs[j].shard {
-			return refs[i].shard < refs[j].shard
-		}
-		return bytes.Compare(refs[i].key, refs[j].key) < 0
-	})
+	sortGetManyProbeRefs(refs, scratch.tmp[:len(keys)], shardCount)
 
-	unique := make([]getManyProbeRef, 0, len(refs))
-	groupStarts := make([]int, 0, len(refs))
+	unique := scratch.unique[:0]
+	groupStarts := scratch.groupStarts[:0]
 	for i, ref := range refs {
 		if len(unique) == 0 || ref.shard != unique[len(unique)-1].shard || !bytes.Equal(ref.key, unique[len(unique)-1].key) {
 			unique = append(unique, ref)
@@ -1469,7 +1466,8 @@ func (s *Snapshot) HasMany(keys [][]byte) ([]bool, error) {
 		s.db.noteRootDomainSnapshotHasManyNative(len(keys), len(unique))
 	}
 
-	results := make([]rootDomainProbeResult, len(unique))
+	results := scratch.results[:len(unique)]
+	clear(results)
 	if len(s.rootPointShards) > 0 {
 		start := 0
 		for start < len(unique) {
@@ -1487,7 +1485,7 @@ func (s *Snapshot) HasMany(keys [][]byte) ([]bool, error) {
 		}
 	}
 
-	backendIdx := make([]int, 0, len(unique))
+	backendIdx := scratch.backendIdx[:0]
 	for i, res := range results {
 		groupEnd := len(refs)
 		if i+1 < len(groupStarts) {
@@ -1590,8 +1588,8 @@ func (s *Snapshot) HasPrefixes(prefixes [][]byte) ([]bool, error) {
 	for i, prefix := range prefixes {
 		refs[i] = prefixProbeRef{prefix: prefix, idx: i}
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return bytes.Compare(refs[i].prefix, refs[j].prefix) < 0
+	slices.SortFunc(refs, func(a, b prefixProbeRef) int {
+		return bytes.Compare(a.prefix, b.prefix)
 	})
 
 	unique := make([][]byte, 0, len(refs))
