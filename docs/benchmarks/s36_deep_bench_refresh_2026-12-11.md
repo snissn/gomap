@@ -6,9 +6,9 @@ This refresh validates **all 63/63 (100%) recorded commands (`21/21` per tier, `
 
 Persistent self-contained HTML reports for this run:
 
-- [Relaxed WAL Deep Report (`command_wal_relaxed`)](deep_report_relaxed.html)
-- [Fast No-WAL Deep Report (`no_wal_fast`)](deep_report_fast.html)
-- [Durable WAL Deep Report (`command_wal_durable`)](deep_report_durable.html)
+- [Relaxed WAL Deep Report (`command_wal_relaxed`)](https://github.com/snissn/gomap/blob/7ff64ec04d88b8b98fff139831c12a6267900801/docs/benchmarks/deep_report_relaxed.html)
+- [Fast No-WAL Deep Report (`no_wal_fast`)](https://github.com/snissn/gomap/blob/7ff64ec04d88b8b98fff139831c12a6267900801/docs/benchmarks/deep_report_fast.html)
+- [Durable WAL Deep Report (`command_wal_durable`)](https://github.com/snissn/gomap/blob/7ff64ec04d88b8b98fff139831c12a6267900801/docs/benchmarks/deep_report_durable.html)
 
 ### Exact Invocation & Wall-Clock Runtime
 
