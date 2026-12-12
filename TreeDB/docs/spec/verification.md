@@ -2496,6 +2496,7 @@ PR 1: typed commit-log frames and feature gate:
 - `TestCommandWALFormatGoldenV1EmptySegment`;
 - `TestCommandWALFormatGoldenV1RawKVBatch`;
 - `TestCommandWALFormatGoldenV1CollectionInsertBatchByID`;
+- `TestCollectionBatchBSONColumnarV6RoundTripAndExactBytes`, `TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON`, and `TestCollectionBatchBSONColumnarV6RejectsCorruptionFailClosed` (Command WAL payload version 6 lossless BSON-columnar Zstd round-trip, v4 fallback, and fail-closed corruption rejection);
 - `TestCommandWALFormatGoldenV1CatalogCreateCollection`;
 - `TestCommandWALFormatRejectsUnsupportedRequiredVersion`;
 - `TestCommandWALFormatRejectsUnknownRequiredKind`;

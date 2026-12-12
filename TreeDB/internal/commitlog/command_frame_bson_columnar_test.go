@@ -1,0 +1,175 @@
+package commitlog
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func makeBSONColumnarTestDocs(t *testing.T, n int) []CollectionDocument {
+	t.Helper()
+	cities := []string{"austin", "boston", "chicago", "denver", "miami", "seattle", "newyork", "atlanta"}
+	docs := make([]CollectionDocument, n)
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("doc-%08d", i)
+		oid := bson.ObjectID{byte(i), byte(i >> 8), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+		dec, _ := bson.ParseDecimal128(fmt.Sprintf("%d.%02d", i, i%100))
+		d := bson.D{
+			{Key: "_id", Value: id},
+			{Key: "email", Value: fmt.Sprintf("user-%08d@example.com", i)},
+			{Key: "city", Value: cities[i%len(cities)]},
+			{Key: "age", Value: int64(18 + (i % 70))},
+			{Key: "rank", Value: int32(i)},
+			{Key: "active", Value: i%2 == 0},
+			{Key: "score", Value: float64(i%1000) / 10.0},
+			{Key: "oid", Value: oid},
+			{Key: "bin", Value: bson.Binary{Subtype: 0x04, Data: []byte(fmt.Sprintf("b%04d", i%1024))}},
+			{Key: "dt", Value: bson.DateTime(1700000000000 + int64(i)*1000)},
+			{Key: "ts", Value: bson.Timestamp{T: uint32(1700000000 + i), I: 1}},
+			{Key: "nilv", Value: nil},
+			{Key: "dec", Value: dec},
+			{Key: "tags", Value: bson.A{cities[i%len(cities)], fmt.Sprintf("bucket-%02d", i%32)}},
+			{Key: "profile", Value: bson.D{{Key: "rank", Value: int32(i % 1000)}, {Key: "bio", Value: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}},
+			{Key: "payload", Value: fmt.Sprintf("record-%08d-%s-payload-padding-0123456789", i, cities[i%len(cities)])},
+		}
+		for k := 3; k < 20; k++ {
+			d = append(d, bson.E{
+				Key:   fmt.Sprintf("idx_f%02d", k),
+				Value: fmt.Sprintf("v%02d-%08d", k, (i*31+k*17)%100000),
+			})
+		}
+		raw, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatalf("bson.Marshal(%d): %v", i, err)
+		}
+		docs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+	}
+	return docs
+}
+
+func TestCollectionBatchBSONColumnarV6RoundTripAndExactBytes(t *testing.T) {
+	docs := makeBSONColumnarTestDocs(t, 256)
+	rawV1, err := EncodeCollectionInsertBatchByIDPayload("orders", docs)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayload: %v", err)
+	}
+	v4 := encodeCollectionInsertBatchZstdTo(nil, rawV1, len(rawV1))
+
+	dst := make([]byte, 0, len(rawV1)+64)
+	comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst, "orders", docs)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressedTo: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
+		t.Fatalf("payload version=%d want %d (v6 BSON-columnar Zstd)", got, collectionBatchPayloadVersionBSONColumnarZstd)
+	}
+	if len(comp) >= len(v4) {
+		t.Fatalf("expected v6 BSON-columnar (%d B) to be smaller than v4 Zstd (%d B)", len(comp), len(v4))
+	}
+
+	if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
+		t.Fatalf("validateCollectionInsertBatchByIDPayload(v6): %v", err)
+	}
+	decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
+	if err != nil {
+		t.Fatalf("DecodeCollectionInsertBatchByIDPayload(v6): %v", err)
+	}
+	if decoded.Collection != "orders" || len(decoded.Documents) != len(docs) {
+		t.Fatalf("decoded collection=%q len=%d want orders/%d", decoded.Collection, len(decoded.Documents), len(docs))
+	}
+	for i := range docs {
+		if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) {
+			t.Fatalf("doc[%d] ID mismatch: got %q want %q", i, decoded.Documents[i].ID, docs[i].ID)
+		}
+		if !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
+			t.Fatalf("doc[%d] BSON byte mismatch (got len=%d want len=%d)", i, len(decoded.Documents[i].Document), len(docs[i].Document))
+		}
+	}
+}
+
+func TestCollectionBatchBSONColumnarV6FallbackOnHeterogeneousOrNestedOrJSON(t *testing.T) {
+	// 1. Heterogeneous BSON (different field in last doc) -> falls back to v4 Zstd.
+	docs := makeBSONColumnarTestDocs(t, 128)
+	extraDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "doc-99999999"}, {Key: "other", Value: "x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs[len(docs)-1] = CollectionDocument{ID: []byte("doc-99999999"), Document: extraDoc}
+	comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+	if err != nil {
+		t.Fatalf("heterogeneous encode: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("heterogeneous version=%d want %d (v4 fallback)", got, collectionBatchPayloadVersionZstd)
+	}
+	decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
+	if err != nil || len(decoded.Documents) != len(docs) || !bytes.Equal(decoded.Documents[len(docs)-1].Document, extraDoc) {
+		t.Fatalf("heterogeneous decode failed: err=%v len=%d", err, len(decoded.Documents))
+	}
+
+	// 2. Unsupported BSON type (Regex 0x0B) -> falls back cleanly to v4 Zstd.
+	regexDocs := make([]CollectionDocument, 256)
+	for i := range regexDocs {
+		id := fmt.Sprintf("r-%06d", i)
+		raw, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: id},
+			{Key: "pattern", Value: bson.Regex{Pattern: "^foo.*", Options: "i"}},
+			{Key: "body", Value: fmt.Sprintf("regex-payload-padding-0123456789-%06d", i)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		regexDocs[i] = CollectionDocument{ID: []byte(id), Document: raw}
+	}
+	compRegex, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "regex", regexDocs)
+	if err != nil {
+		t.Fatalf("regex encode: %v", err)
+	}
+	if got := binary.LittleEndian.Uint16(compRegex[:2]); got != collectionBatchPayloadVersionZstd {
+		t.Fatalf("regex version=%d want %d (v4 fallback)", got, collectionBatchPayloadVersionZstd)
+	}
+}
+
+func TestCollectionBatchBSONColumnarV6RejectsCorruptionFailClosed(t *testing.T) {
+	docs := makeBSONColumnarTestDocs(t, 64)
+	comp, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, "orders", docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint16(comp[:2]); got != collectionBatchPayloadVersionBSONColumnarZstd {
+		t.Fatalf("version=%d want 6", got)
+	}
+
+	// Truncated header
+	if _, err := DecodeCollectionInsertBatchByIDPayload(comp[:4]); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("truncated header err=%v want ErrCorrupt", err)
+	}
+	// Too-small UncompressedLen (< 12)
+	tooSmall := append([]byte(nil), comp...)
+	binary.LittleEndian.PutUint32(tooSmall[2:6], 11)
+	if _, err := DecodeCollectionInsertBatchByIDPayload(tooSmall); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("small uncompressedLen err=%v want ErrCorrupt", err)
+	}
+	// Oversized UncompressedLen (> 128 MiB) -> ErrRecordTooLarge
+	tooBig := append([]byte(nil), comp...)
+	binary.LittleEndian.PutUint32(tooBig[2:6], uint32(collectionBatchS2MaxDecodedBytes+1))
+	if _, err := DecodeCollectionInsertBatchByIDPayload(tooBig); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("oversized uncompressedLen err=%v want ErrRecordTooLarge", err)
+	}
+	// Corrupted Zstd body
+	badBody := append([]byte(nil), comp...)
+	badBody[len(badBody)-1] ^= 0xff
+	if _, err := DecodeCollectionInsertBatchByIDPayload(badBody); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("corrupted zstd body err=%v want ErrCorrupt", err)
+	}
+	// Corrupted inner version
+	badInner := make([]byte, 32)
+	binary.LittleEndian.PutUint16(badInner[0:2], 99)
+	if _, _, err := decodeCollectionInsertBatchBSONColumnarToRaw(badInner); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("bad inner version err=%v want ErrCorrupt", err)
+	}
+}
