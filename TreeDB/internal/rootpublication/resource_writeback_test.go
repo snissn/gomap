@@ -252,6 +252,18 @@ func TestStableResourceSetWaitWritebackThroughAndTwoPhaseSync(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Parallel FlushThrough across multiple unique tokens must succeed with
+	// zero durability credit.
+	if err := set.FlushThrough(); err != nil {
+		set.Release()
+		t.Fatalf("FlushThrough: %v", err)
+	}
+	for i, tok := range tokens {
+		if tok.hasSyncedFrontier || tok.metrics.physicalFileSyncs.Load() != 0 {
+			set.Release()
+			t.Fatalf("token %d earned durability credit during FlushThrough", i)
+		}
+	}
 	// WaitWritebackThrough must not grant durability credit or skip full SyncFile.
 	if err := set.WaitWritebackThrough(); err != nil {
 		set.Release()

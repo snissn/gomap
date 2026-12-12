@@ -4382,6 +4382,8 @@ func (set *StableResourceSet) FlushThrough() error {
 	if ResourceOwnerState(set.owner.Load()) == ResourceOwnerReleased {
 		return ErrResourceOwnership
 	}
+	var inlineItems [8]stableResourceSyncItem
+	items := inlineItems[:0]
 	var errs []error
 	set.rangeEntriesLocked(func(entry *stableResourceEntry) bool {
 		token := activeEntryToken(*entry)
@@ -4389,11 +4391,47 @@ func (set *StableResourceSet) FlushThrough() error {
 			errs = append(errs, ErrResourceOwnership)
 			return true
 		}
-		if err := token.flushThrough(entry.frontier); err != nil {
-			errs = append(errs, fmt.Errorf("flush stable resource %+v: %w", token.logicalKey(), err))
-		}
+		items = append(items, stableResourceSyncItem{token: token, frontier: entry.frontier})
 		return true
 	})
+	canParallel := len(items) > 1 && !durabilitycut.Enabled()
+	if canParallel {
+		for i := 0; i < len(items) && canParallel; i++ {
+			ti := items[i].token
+			for j := 0; j < i; j++ {
+				tj := items[j].token
+				if ti == tj || ti.identity == tj.identity || (ti.importedSource != nil && ti.importedSource == tj.importedSource) {
+					canParallel = false
+					break
+				}
+			}
+		}
+	}
+	if canParallel {
+		itemErrs := make([]error, len(items))
+		var wg sync.WaitGroup
+		wg.Add(len(items))
+		for i, item := range items {
+			go func(idx int, it stableResourceSyncItem) {
+				defer wg.Done()
+				if err := it.token.flushThrough(it.frontier); err != nil {
+					itemErrs[idx] = fmt.Errorf("flush stable resource %+v: %w", it.token.logicalKey(), err)
+				}
+			}(i, item)
+		}
+		wg.Wait()
+		for _, err := range itemErrs {
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+	for _, item := range items {
+		if err := item.token.flushThrough(item.frontier); err != nil {
+			errs = append(errs, fmt.Errorf("flush stable resource %+v: %w", item.token.logicalKey(), err))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -4436,17 +4474,7 @@ func waitStableResourceWritebackItems(items []stableResourceSyncItem) error {
 		return nil
 	}
 	var errs []error
-	// Phase 1a: kick async writeback for all dirty tails so every file enters
-	// the storage queue simultaneously before any blocking wait.
-	for _, target := range targets {
-		if err := stableio.BeginWriteback(target.file, target.bytes); err != nil {
-			errs = append(errs, fmt.Errorf("begin writeback stable resource %+v: %w", target.token.logicalKey(), err))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	// Phase 1b: wait for dirty page writeback and delayed-allocation extent
+	// Wait for dirty page writeback and delayed-allocation extent
 	// conversion to complete across all files (without issuing disk flush
 	// barriers) so subsequent parallel SyncFile calls coalesce into one ext4
 	// JBD2 commit instead of serializing across staggered transactions.
