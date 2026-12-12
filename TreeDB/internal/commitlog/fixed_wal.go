@@ -30,7 +30,7 @@ const (
 	fixedWALDefaultPhysicalBudget   = 64 << 20
 	fixedWALBulkStreamMinIncoming   = 32 << 10
 	fixedWALBulkSteppingMinIncoming = 72 << 10
-	fixedWALBulkSteppingFastMin     = 512 << 10
+	fixedWALBulkSteppingFastMin     = 96 << 10
 	fixedWALBulkSteppingMinFrames   = 8
 	fixedWALReadBufferSize          = 64 << 10
 	fixedWALPendingRetainMaxCap     = 16 << 20
@@ -572,7 +572,8 @@ func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRota
 			// with concurrent group-commit fdatasync.
 			// - For >=72 KiB frames on the initial 4 MiB container, skip 8 MiB
 			//   straight to 16 MiB (4 -> 16 -> 32 -> 64 MiB).
-			// - For >=512 KiB frames, step by 4x on each pressure rotation
+			// - For >=96 KiB frames (including compressed v7 BSON-columnar
+			//   MinLZ bulk frames), step by 4x on each pressure rotation
 			//   (4 -> 16 -> 64 MiB), quantized to exact powers of two so
 			//   ahead-reserve and synchronous rotation plans match even when
 			//   tiny barrier frames interleave with bulk frames.
