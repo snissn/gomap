@@ -233,3 +233,156 @@ func TestCommandWALClosedSegmentPreScan_MultiLanePoolReusesAndFallsBack(t *testi
 		t.Fatalf("expected commitlog.ErrCorrupt on post-prescan corruption, got %v", err)
 	}
 }
+
+// TestCommandWALClosedSegmentPreScan_SingleLaneMixedFixedAndStream verifies
+// that a single-lane journal whose closed prefix contains a stream segment
+// alongside a fixed active segment (the exact command_wal_relaxed
+// bulk_pressure_stream layout) succeeds in StartCommandWALClosedSegmentPreScan,
+// reuses pre-scanned entries in finishCommandWALCleanupPreScan, and fails
+// closed if the stream segment is modified after pre-scan.
+func TestCommandWALClosedSegmentPreScan_SingleLaneMixedFixedAndStream(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		ResolvedProfile:        ProfileCommandWALRelaxed,
+		CommandWAL:             true,
+		Durability:             DurabilityWALOnRelaxed,
+		JournalLanes:           1,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if database.commandJournal == nil || database.commandJournalPool != nil {
+		t.Fatalf("expected single-lane commandJournal")
+	}
+
+	// Write a record into segment 1, rotate to segment 2, then replace closed
+	// segment 1 on disk with a valid stream WAL segment carrying the same LSN
+	// if segment 1 is fixed (or vice versa) so the closed prefix strictly mixes
+	// container formats against the active segment.
+	if err := database.Set([]byte("mixed-k1"), []byte("mixed-v1")); err != nil {
+		t.Fatalf("Set(1): %v", err)
+	}
+	if err := database.commandJournal.RotateActiveSegment(true); err != nil {
+		t.Fatalf("RotateActiveSegment(1): %v", err)
+	}
+	if err := database.SetSync([]byte("mixed-k2"), []byte("mixed-v2")); err != nil {
+		t.Fatalf("SetSync(2): %v", err)
+	}
+	if err := database.commandJournal.RotateActiveSegment(true); err != nil {
+		t.Fatalf("RotateActiveSegment(2): %v", err)
+	}
+	if err := database.SetSync([]byte("mixed-k3"), []byte("mixed-v3")); err != nil {
+		t.Fatalf("SetSync(3): %v", err)
+	}
+	if err := database.RefreshCommandWALCheckpointFallback(); err != nil {
+		t.Fatalf("RefreshCommandWALCheckpointFallback: %v", err)
+	}
+
+	// Ensure segment 2 is a stream container while segment 3 (active) is fixed
+	// (on platforms supporting fixed WAL). Replace closed segment 2 with a
+	// valid stream WAL segment containing its original frames.
+	walDir := resolveStorageLayout(dir).walDir
+	snap, err := database.commandJournal.CaptureCleanupSnapshot()
+	if err != nil {
+		t.Fatalf("CaptureCleanupSnapshot: %v", err)
+	}
+	if !snap.FixedContainer {
+		t.Skip("fixed WAL container unsupported on this platform/filesystem")
+	}
+	seg2Path := filepath.Join(walDir, commitlog.CommandSegmentName(0, 2))
+	frames, err := commitlog.ScanCommandFrames(seg2Path, commitlog.Options{})
+	if err != nil || len(frames) == 0 {
+		t.Fatalf("ScanCommandFrames(seg2): frames=%d err=%v", len(frames), err)
+	}
+	tmpStreamPath := seg2Path + ".stream.tmp"
+	sw, err := commitlog.NewWriterWithOptions(tmpStreamPath, commitlog.Options{})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions(stream): %v", err)
+	}
+	for _, fr := range frames {
+		if err := sw.AppendCommandV2(fr); err != nil {
+			_ = sw.Close()
+			t.Fatalf("AppendCommandV2: %v", err)
+		}
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatalf("Close stream writer: %v", err)
+	}
+	if err := os.Rename(tmpStreamPath, seg2Path); err != nil {
+		t.Fatalf("Rename stream over seg2: %v", err)
+	}
+
+	preScan := database.StartCommandWALClosedSegmentPreScan()
+	if preScan == nil {
+		t.Fatalf("expected non-nil StartCommandWALClosedSegmentPreScan")
+	}
+	defer preScan.Close()
+	<-preScan.done
+	if !preScan.usable || len(preScan.entries) != 2 {
+		t.Fatalf("expected usable mixed fixed+stream pre-scan with 2 entries, got usable=%v entries=%d", preScan.usable, len(preScan.entries))
+	}
+	if !preScan.entries[0].fixed || preScan.entries[1].fixed {
+		t.Fatalf("expected entries[0].fixed=true entries[1].fixed=false, got %v / %v", preScan.entries[0].fixed, preScan.entries[1].fixed)
+	}
+
+	// Mutating the closed stream segment size/mtime after pre-scan must fail
+	// closed during finishCommandWALCleanupPreScan and fall back cleanly.
+	proof, err := database.captureDurableWALCleanupProofV1()
+	if err != nil {
+		t.Fatalf("captureDurableWALCleanupProofV1: %v", err)
+	}
+	decisions, used, err := database.finishCommandWALCleanupPreScan(proof, preScan)
+	if err != nil || !used || len(decisions) < 2 {
+		t.Fatalf("finishCommandWALCleanupPreScan: used=%v decisions=%d err=%v", used, len(decisions), err)
+	}
+	_ = closeCommandWALCleanupDecisions(decisions)
+
+	// Verify post-prescan stream size/mtime mutation fails closed during
+	// finishCommandWALCleanupPreScan (does not adopt stale stream entry).
+	preScanTamper := database.StartCommandWALClosedSegmentPreScan()
+	if preScanTamper == nil {
+		t.Fatalf("expected non-nil tamper pre-scan")
+	}
+	defer preScanTamper.Close()
+	<-preScanTamper.done
+	if !preScanTamper.usable {
+		t.Fatalf("expected usable tamper pre-scan")
+	}
+	origBytes, err := os.ReadFile(seg2Path)
+	if err != nil {
+		t.Fatalf("ReadFile(seg2): %v", err)
+	}
+	if err := os.WriteFile(seg2Path, append(append([]byte(nil), origBytes...), 0xFF), 0o600); err != nil {
+		t.Fatalf("WriteFile(tamper seg2): %v", err)
+	}
+	_, usedTamper, err := database.finishCommandWALCleanupPreScan(proof, preScanTamper)
+	if err != nil {
+		t.Fatalf("finishCommandWALCleanupPreScan(tampered): %v", err)
+	}
+	if usedTamper {
+		t.Fatalf("expected finishCommandWALCleanupPreScan to reject mutated closed stream segment")
+	}
+	// Restore exact original stream bytes and verify actual checkpoint cleanup
+	// adopts the pre-scan and removes both closed segments.
+	if err := os.WriteFile(seg2Path, origBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(restore seg2): %v", err)
+	}
+	preScan2 := database.StartCommandWALClosedSegmentPreScan()
+	if preScan2 == nil {
+		t.Fatalf("expected non-nil second pre-scan")
+	}
+	defer preScan2.Close()
+	<-preScan2.done
+	if !preScan2.usable {
+		t.Fatalf("expected usable second pre-scan")
+	}
+	if err := database.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan2); err != nil {
+		t.Fatalf("CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan: %v", err)
+	}
+	if _, err := os.Stat(seg2Path); !os.IsNotExist(err) {
+		t.Fatalf("expected covered stream segment %s to be removed, stat err=%v", seg2Path, err)
+	}
+}
