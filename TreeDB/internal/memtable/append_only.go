@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1565,6 +1564,25 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 		m.indexBuf = m.indexBuf[:0]
 	}
 	active := m.entries[:m.count]
+	// Fast path: all keys are 8-byte big-endian uint64s in m.latest64.
+	// Sort directly on the pointer-free (key uint64, idx int) pairs using
+	// byte-skipping LSD radix sort without dereferencing active[idx].
+	if m.latest.len() == 0 && len(m.latest64) > 0 {
+		itemsPtr, items := getAppendOnlySortItems64(need)
+		for k64, idx := range m.latest64 {
+			if idx >= 0 && idx < len(active) {
+				items = append(items, appendOnlySortItem64{key: k64, idx: idx})
+			}
+		}
+		sortAppendOnlySortItems64(items)
+		indices := m.indexBuf[:len(items)]
+		for i, item := range items {
+			indices[i] = item.idx
+		}
+		putAppendOnlySortItems64(itemsPtr, items)
+		return indices
+	}
+
 	itemsPtr, items := getAppendOnlySortItems(need)
 	for _, slot := range m.latest.slots {
 		if slot.entryPlus1 != 0 {
@@ -1585,9 +1603,7 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 			})
 		}
 	}
-	slices.SortFunc(items, func(a, b appendOnlySortItem) int {
-		return bytes.Compare(a.key, b.key)
-	})
+	sortAppendOnlySortItems(items)
 	indices := m.indexBuf[:len(items)]
 	for i, item := range items {
 		indices[i] = item.idx
