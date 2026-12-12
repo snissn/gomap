@@ -1351,10 +1351,28 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
-	if len(effects) >= 64 && !hasCapacityBarrierEffects(effects) && (m.db.DurabilityMode() == backenddb.DurabilityDurable || len(effects) >= 8192) {
-		if pbBytes, ok := txnhistory.MeasurePrebuiltEffects(effects); ok {
-			pbCharge := memtable.COWAllocationCharge(pbBytes)
-			admitErr := p.admit(pbCharge)
+	if len(effects) >= 64 && len(effects) <= txnhistory.MaxJournalCapacity && !hasCapacityBarrierEffects(effects) && (m.db.DurabilityMode() == backenddb.DurabilityDurable || len(effects) >= 8192) {
+		if pbSizes, ok := txnhistory.MeasurePrebuiltEffects(effects); ok {
+			var pbCharge uint64
+			chargeOK := true
+			for _, sz := range pbSizes {
+				if sz == 0 {
+					continue
+				}
+				c := memtable.COWAllocationCharge(sz)
+				if c > ^uint64(0)-pbCharge {
+					chargeOK = false
+					break
+				}
+				pbCharge += c
+			}
+			if !chargeOK {
+				pbCharge = 0
+			}
+			admitErr := memtable.ErrCOWCapacity
+			if chargeOK {
+				admitErr = p.admit(pbCharge)
+			}
 			if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
 				if err = joinAsyncWAL(); err != nil {
 					return nil, err

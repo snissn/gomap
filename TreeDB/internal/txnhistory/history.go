@@ -161,44 +161,77 @@ func (p *PrebuiltEffects) Release() {
 	}
 }
 
-// MeasurePrebuiltEffects returns the exact backing byte count required to build
-// a PrebuiltEffects for native (excluding the caller's existing native slice),
-// accounting for the full capacity of any size-classed pooled effect slice.
-func MeasurePrebuiltEffects(native []Effect) (uint64, bool) {
+// MeasurePrebuiltEffects returns the per-allocation backing sizes required to
+// build a PrebuiltEffects for native (key arena, full-capacity effect slice,
+// namespace slice, pooled slice wrapper, and PrebuiltEffects header) so callers
+// can round and admit each allocation separately.
+func MeasurePrebuiltEffects(native []Effect) ([5]uint64, bool) {
 	if len(native) == 0 {
-		return 0, false
+		return [5]uint64{}, false
 	}
 	var keyBytes uint64
+	var uniqueNS [8]Namespace
+	nsCount := 0
+	var extraNS []Namespace
 	for _, e := range native {
 		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
-			return 0, false
+			return [5]uint64{}, false
+		}
+		seen := false
+		for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+			if uniqueNS[i] == e.Namespace {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			for _, ns := range extraNS {
+				if ns == e.Namespace {
+					seen = true
+					break
+				}
+			}
+		}
+		if !seen {
+			if nsCount < len(uniqueNS) {
+				uniqueNS[nsCount] = e.Namespace
+			} else {
+				extraNS = append(extraNS, e.Namespace)
+			}
+			nsCount++
 		}
 		if e.Kind != BarrierEffect && e.Kind != CapacityBarrierEffect {
 			kl := uint64(len(e.Key))
 			if kl > ^uint64(0)-keyBytes {
-				return 0, false
+				return [5]uint64{}, false
 			}
 			keyBytes += kl
 			if e.Kind == RangeEffect {
 				el := uint64(len(e.End))
 				if el > ^uint64(0)-keyBytes {
-					return 0, false
+					return [5]uint64{}, false
 				}
 				keyBytes += el
 			}
 		}
 	}
-	_, allocCap, _ := prebuiltEffectsPoolBucket(len(native))
+	_, allocCap, usePool := prebuiltEffectsPoolBucket(len(native))
 	effSize := uint64(unsafe.Sizeof(effect{}))
 	if uint64(allocCap) > ^uint64(0)/effSize {
-		return 0, false
+		return [5]uint64{}, false
 	}
 	effBytes := uint64(allocCap) * effSize
-	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
-	if effBytes > ^uint64(0)-keyBytes || hdrBytes > ^uint64(0)-keyBytes-effBytes {
-		return 0, false
+	nsSize := uint64(unsafe.Sizeof(Namespace{}))
+	if uint64(nsCount) > ^uint64(0)/nsSize {
+		return [5]uint64{}, false
 	}
-	return keyBytes + effBytes + hdrBytes, true
+	nsBytes := uint64(nsCount) * nsSize
+	var wrapBytes uint64
+	if usePool {
+		wrapBytes = uint64(unsafe.Sizeof([]effect{}))
+	}
+	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
+	return [5]uint64{keyBytes, effBytes, nsBytes, wrapBytes, hdrBytes}, true
 }
 
 // BuildPrebuiltEffects validates, copies into a single contiguous key arena,
@@ -208,14 +241,28 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 		return nil, nil
 	}
 	var keyBytes uint64
-	var namespaces []Namespace
+	// Collect unique namespaces into a stack scratch first, then copy once to an
+	// exact-capacity slice matching MeasurePrebuiltEffects's nsBytes charge.
+	var uniqueNS [8]Namespace
+	nsCount := 0
+	var extraNS []Namespace
 	addNS := func(ns Namespace) {
-		for _, existing := range namespaces {
+		for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+			if uniqueNS[i] == ns {
+				return
+			}
+		}
+		for _, existing := range extraNS {
 			if existing == ns {
 				return
 			}
 		}
-		namespaces = append(namespaces, ns)
+		if nsCount < len(uniqueNS) {
+			uniqueNS[nsCount] = ns
+		} else {
+			extraNS = append(extraNS, ns)
+		}
+		nsCount++
 	}
 	for _, e := range native {
 		if e.Kind < PointEffect || e.Kind > CapacityBarrierEffect {
@@ -237,6 +284,11 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 			}
 		}
 	}
+	namespaces := make([]Namespace, 0, nsCount)
+	for i := 0; i < nsCount && i < len(uniqueNS); i++ {
+		namespaces = append(namespaces, uniqueNS[i])
+	}
+	namespaces = append(namespaces, extraNS...)
 	rawCount := len(native)
 	effSize := uint64(unsafe.Sizeof(effect{}))
 	if uint64(rawCount) > (^uint64(0)-256)/effSize {

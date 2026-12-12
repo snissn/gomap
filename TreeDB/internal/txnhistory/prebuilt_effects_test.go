@@ -27,8 +27,8 @@ func TestPreparePrebuiltEffectsParityAndRetryReuse(t *testing.T) {
 	}
 	effects = append(effects, Effect{Namespace: ns2, Kind: PointEffect, Key: []byte("s-0050")})
 
-	if bytes, ok := MeasurePrebuiltEffects(effects); !ok || bytes == 0 {
-		t.Fatalf("MeasurePrebuiltEffects=(%d,%v) want >0,true", bytes, ok)
+	if sizes, ok := MeasurePrebuiltEffects(effects); !ok || sizes[0] == 0 || sizes[1] == 0 {
+		t.Fatalf("MeasurePrebuiltEffects=(%v,%v) want non-zero sizes", sizes, ok)
 	}
 	prebuilt, err := BuildPrebuiltEffects(effects)
 	if err != nil || prebuilt == nil {
@@ -64,8 +64,8 @@ func TestPreparePrebuiltEffectsParityAndRetryReuse(t *testing.T) {
 	if !h1.Install(p1, 1) || !h2.Install(p2, 1) {
 		t.Fatalf("Install failed")
 	}
-	// Verify Release() after Install preserves installed keys in h2.
-	defer prebuilt.Release()
+	// Release() BEFORE lookups so the test proves installed keys survive Release().
+	prebuilt.Release()
 
 	for _, ns := range []Namespace{ns1, ns2} {
 		for _, k := range []string{"p-0000", "p-0099", "s-0000", "s-0050", "s-0099", "missing"} {
@@ -78,6 +78,11 @@ func TestPreparePrebuiltEffectsParityAndRetryReuse(t *testing.T) {
 	}
 
 	// Capacity-collapse parity on a tiny ring.
+	smallPrebuilt, err := BuildPrebuiltEffects(effects)
+	if err != nil || smallPrebuilt == nil {
+		t.Fatalf("BuildPrebuiltEffects(small): %v", err)
+	}
+	defer smallPrebuilt.Release()
 	small1, err := New(16, 4096, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +97,7 @@ func TestPreparePrebuiltEffectsParityAndRetryReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("small PrepareEffects: %v", err)
 	}
-	sp2, err := small2.PreparePrebuiltEffects(prebuilt)
+	sp2, err := small2.PreparePrebuiltEffects(smallPrebuilt)
 	if err != nil {
 		t.Fatalf("small PreparePrebuiltEffects: %v", err)
 	}
