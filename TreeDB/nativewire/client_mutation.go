@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"net"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
@@ -35,12 +36,17 @@ func (c *Client) insertBatch(ctx context.Context, collection string, handle Coll
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	body, err := appendInsertBatchRequestBodyRefFlags(c.requestBody[:0], collection, handle, useHandle, format, ids, docs, ack, 0, guard)
-	if err != nil {
-		return nil, err
+	var response []byte
+	if c.local == nil && c.conn != nil && c.activeCompression == CompressionNone && c.peerAdmission == nil && len(docs) >= 64 {
+		_, response, err = c.roundTripInsertBatchVectoredLocked(ctx, collection, handle, useHandle, format, ids, docs, ack, 0, guard, false)
+	} else {
+		body, encErr := appendInsertBatchRequestBodyRefFlags(c.requestBody[:0], collection, handle, useHandle, format, ids, docs, ack, 0, guard)
+		if encErr != nil {
+			return nil, encErr
+		}
+		_, response, err = c.roundTripLocked(ctx, iwire.FrameRequest, body, iwire.FrameResponse)
+		c.requestBody = body[:0]
 	}
-	_, response, err := c.roundTripLocked(ctx, iwire.FrameRequest, body, iwire.FrameResponse)
-	c.requestBody = body[:0]
 	if err != nil {
 		c.clearCatalogVersionOnMismatch(err)
 		return nil, err
@@ -71,17 +77,226 @@ func (c *Client) insertBatchNoResult(ctx context.Context, collection string, han
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	body, err := appendInsertBatchRequestBodyRefFlags(c.requestBody[:0], collection, handle, useHandle, format, ids, docs, ack, iwire.CommandFlagOmitResultIDs|iwire.CommandFlagOmitResponseMeta, guard)
-	if err != nil {
-		return err
+	if c.local == nil && c.conn != nil && c.activeCompression == CompressionNone && c.peerAdmission == nil && len(docs) >= 64 {
+		_, _, err = c.roundTripInsertBatchVectoredLocked(ctx, collection, handle, useHandle, format, ids, docs, ack, iwire.CommandFlagOmitResultIDs|iwire.CommandFlagOmitResponseMeta, guard, true)
+	} else {
+		body, encErr := appendInsertBatchRequestBodyRefFlags(c.requestBody[:0], collection, handle, useHandle, format, ids, docs, ack, iwire.CommandFlagOmitResultIDs|iwire.CommandFlagOmitResponseMeta, guard)
+		if encErr != nil {
+			return encErr
+		}
+		err = c.roundTripLockedDiscardResponse(ctx, iwire.FrameRequest, body, iwire.FrameResponse)
+		c.requestBody = body[:0]
 	}
-	err = c.roundTripLockedDiscardResponse(ctx, iwire.FrameRequest, body, iwire.FrameResponse)
-	c.requestBody = body[:0]
 	if err != nil {
 		c.clearCatalogVersionOnMismatch(err)
 		return err
 	}
 	return nil
+}
+
+// roundTripInsertBatchVectoredLocked streams an uncompressed insert_batch frame
+// directly from the caller's docs slices via net.Buffers (writev), avoiding
+// copying multi-MiB document payloads into c.requestBody.
+func (c *Client) roundTripInsertBatchVectoredLocked(
+	ctx context.Context,
+	collection string,
+	handle CollectionHandle,
+	useHandle bool,
+	format collections.DocumentFormat,
+	ids, docs [][]byte,
+	ack AckPolicy,
+	commandFlags uint64,
+	guard []iwire.Section,
+	discardResponse bool,
+) (iwire.Header, []byte, error) {
+	c.clearBorrowedResponseViews()
+	c.readBody = retainSmallPayloadScratch(c.readBody)
+	if ctx != nil && ctx.Err() != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{ctx.Err()}
+	}
+
+	var commandHeader [16]byte
+	commandPayload := iwire.AppendCommandHeader(commandHeader[:0], iwire.CommandHeader{ID: iwire.CommandInsertBatch, Version: 1, Flags: commandFlags})
+	var refBuf [1 + binary.MaxVarintLen64]byte
+	var refPayload []byte
+	refLen := collectionNameRefPayloadLen(collection)
+	if useHandle {
+		refPayload = appendCollectionHandleRefPayload(refBuf[:0], handle)
+		refLen = len(refPayload)
+	}
+	var formatBuf [binary.MaxVarintLen64]byte
+	formatPayload := binary.AppendUvarint(formatBuf[:0], uint64(encodeDocumentFormat(format)))
+	var ackBuf [binary.MaxVarintLen64]byte
+	var ackPayload []byte
+	if ack != 0 {
+		ackPayload = binary.AppendUvarint(ackBuf[:0], uint64(ack))
+	}
+	idsLen := iwire.ByteVectorEncodedLen(ids)
+	docsLen := iwire.ByteVectorEncodedLen(docs)
+
+	total := iwire.SectionHeaderEncodedLen(iwire.SectionCommandHeader, 0, len(commandPayload)) + len(commandPayload)
+	for _, section := range guard {
+		var err error
+		total, err = addRequestBodyLen(total, iwire.SectionEncodedLen(section))
+		if err != nil {
+			return iwire.Header{}, nil, err
+		}
+	}
+	var err error
+	total, err = addRequestBodyLen(total, iwire.SectionHeaderEncodedLen(iwire.SectionCollectionRef, 0, refLen)+refLen)
+	if err != nil {
+		return iwire.Header{}, nil, err
+	}
+	total, err = addRequestBodyLen(total, iwire.SectionHeaderEncodedLen(iwire.SectionDocumentFormat, 0, len(formatPayload))+len(formatPayload))
+	if err != nil {
+		return iwire.Header{}, nil, err
+	}
+	total, err = addRequestBodyLen(total, iwire.SectionHeaderEncodedLen(iwire.SectionDocumentIDs, 0, idsLen)+idsLen)
+	if err != nil {
+		return iwire.Header{}, nil, err
+	}
+	docsHdrLen := iwire.SectionHeaderEncodedLen(iwire.SectionDocuments, 0, docsLen)
+	total, err = addRequestBodyLen(total, docsHdrLen+docsLen)
+	if err != nil {
+		return iwire.Header{}, nil, err
+	}
+	var suffixBuf [32]byte
+	var suffix []byte
+	if ack != 0 {
+		ackSecLen := iwire.SectionHeaderEncodedLen(iwire.SectionAckPolicy, 0, len(ackPayload)) + len(ackPayload)
+		total, err = addRequestBodyLen(total, ackSecLen)
+		if err != nil {
+			return iwire.Header{}, nil, err
+		}
+		suffix, err = appendRawSection(suffixBuf[:0], iwire.SectionAckPolicy, ackPayload)
+		if err != nil {
+			return iwire.Header{}, nil, err
+		}
+	}
+
+	// Build FrameHeader + small prefix sections + SectionDocuments header + count into c.requestBody.
+	requestID := c.nextReq.Add(1)
+	if err := c.prepareWireContextLocked(ctx); err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	prefix := c.requestBody[:0]
+	prefix, err = iwire.AppendHeader(prefix, iwire.Header{
+		Version:   iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1},
+		Type:      iwire.FrameRequest,
+		RequestID: requestID,
+		BodyLen:   uint64(total),
+	})
+	if err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	prefix, err = appendRawSection(prefix, iwire.SectionCommandHeader, commandPayload)
+	if err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	for _, section := range guard {
+		prefix, err = iwire.AppendSection(prefix, section)
+		if err != nil {
+			return iwire.Header{}, nil, &requestNotSubmittedError{err}
+		}
+	}
+	if useHandle {
+		prefix, err = appendRawSection(prefix, iwire.SectionCollectionRef, refPayload)
+	} else {
+		prefix, err = appendCollectionNameRefSection(prefix, collection)
+	}
+	if err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	prefix, err = appendRawSection(prefix, iwire.SectionDocumentFormat, formatPayload)
+	if err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	prefix, err = iwire.AppendSectionHeader(prefix, iwire.SectionDocumentIDs, 0, idsLen)
+	if err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	prefix = iwire.AppendByteVectorWithEncodedLen(prefix, idsLen, ids...)
+	prefix, err = iwire.AppendSectionHeader(prefix, iwire.SectionDocuments, 0, docsLen)
+	if err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
+	}
+	prefix = binary.AppendUvarint(prefix, uint64(len(docs)))
+	for _, doc := range docs {
+		prefix = binary.AppendUvarint(prefix, uint64(len(doc)))
+	}
+	c.requestBody = prefix[:0]
+
+	needBufs := 1 + len(docs) + 1
+	if cap(c.writevBufs) < needBufs {
+		c.writevBufs = make(net.Buffers, 0, needBufs)
+	}
+	iov := c.writevBufs[:0]
+	iov = append(iov, prefix)
+	for _, doc := range docs {
+		if len(doc) > 0 {
+			iov = append(iov, doc)
+		}
+	}
+	if len(suffix) > 0 {
+		iov = append(iov, suffix)
+	}
+	iovCount := len(iov)
+	c.writevBufs = iov
+
+	onWire := true
+	bufs := iov
+	for len(bufs) > 0 {
+		n, werr := bufs.WriteTo(c.conn)
+		if werr != nil {
+			clear(c.writevBufs[:iovCount])
+			c.writevBufs = c.writevBufs[:0]
+			return iwire.Header{}, nil, c.closeOnProtocolError(c.errorOrCanceledOnWire(ctx, onWire, werr))
+		}
+		if n == 0 && len(bufs) > 0 {
+			clear(c.writevBufs[:iovCount])
+			c.writevBufs = c.writevBufs[:0]
+			return iwire.Header{}, nil, c.closeOnProtocolError(c.errorOrCanceledOnWire(ctx, onWire, io.ErrShortWrite))
+		}
+	}
+	clear(c.writevBufs[:iovCount])
+	c.writevBufs = c.writevBufs[:0]
+
+	var r io.Reader = c.conn
+	if c.reader != nil {
+		r = c.reader
+	}
+	header, response, err := readFrameIntoAdmissionWithHeaderV1(r, c.limits, c.readBody, &c.headerBuf, nil)
+	if err != nil {
+		return iwire.Header{}, nil, c.closeOnProtocolError(c.errorOrCanceledOnWire(ctx, onWire, err))
+	}
+	c.readBody = response[:0]
+	if err := iwire.ValidateHeaderVersion(header, iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1}); err != nil {
+		return header, response, c.closeOnProtocolError(err)
+	}
+	if header.RequestID != requestID {
+		return header, response, c.closeOnProtocolError(protocolError(iwire.ErrMalformedFrame, "response request_id %d want %d", header.RequestID, requestID))
+	}
+	if header.Flags&iwire.FrameFlagCompressed != 0 {
+		if c.activeCompression == CompressionNone {
+			return header, nil, c.closeOnProtocolError(protocolError(iwire.ErrUnsupportedFeature, "unnegotiated compressed response frame"))
+		}
+		var decErr error
+		response, decErr = decompressFrameBody(response, c.limits, c.decompressScratch)
+		if decErr != nil {
+			return header, nil, c.closeOnProtocolError(decErr)
+		}
+		c.decompressScratch = response[:0]
+	}
+	if header.Type == iwire.FrameError {
+		return header, response, c.closeOnProtocolError(decodeWireErrorVersion(response, c.limits, 0))
+	}
+	if header.Type != iwire.FrameResponse {
+		return header, response, c.closeOnProtocolError(protocolError(iwire.ErrMalformedFrame, "response frame type %d want %d", header.Type, iwire.FrameResponse))
+	}
+	if discardResponse {
+		return header, nil, nil
+	}
+	return header, response, nil
 }
 
 func appendInsertBatchRequestBody(dst []byte, collection string, format collections.DocumentFormat, ids, docs [][]byte, ack AckPolicy) ([]byte, error) {
