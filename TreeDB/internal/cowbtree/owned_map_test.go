@@ -459,3 +459,92 @@ func finishAtomicOwned(slot **OwnedMap[int, *atomic.Int64]) error {
 	completion.Complete()
 	return err
 }
+
+func TestOwnedMapSetSingleCoAllocatedSlabAllocsAndRefund(t *testing.T) {
+	var closed atomic.Int64
+	lease := atomicOwnedLease{closed: &closed}
+	admit := func(uint64) (OwnedMapLease, error) { return lease, nil }
+	b, err := NewOwnedMapBuilder[string, *atomic.Int64](nil, 1, atomicOwnedLifetime{}, admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := new(atomic.Int64)
+	v2 := new(atomic.Int64)
+	if err := b.Set("primary", v1); err != nil {
+		t.Fatal(err)
+	}
+	base := b.Seal()
+	defer func() {
+		base.Release()
+		if err := finishStringAtomicOwned(&base); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	// Verify single-slab allocation (1 alloc for slab; admit returns preboxed interface).
+	allocs := testing.AllocsPerRun(100, func() {
+		next, err := base.SetSingle("primary", v2, atomicOwnedLifetime{}, admit)
+		if err != nil {
+			panic(err)
+		}
+		got, ok := next.Get("primary")
+		if !ok || got != v2 {
+			panic("missing updated value")
+		}
+		next.Release()
+		completion, err := next.Finish()
+		completion.Complete()
+		if err != nil {
+			panic(err)
+		}
+	})
+	if allocs > 2 {
+		t.Fatalf("SetSingle single-leaf slab allocs=%g, want <= 2", allocs)
+	}
+	if v2.Load() != 0 {
+		t.Fatalf("v2 leaked refcount=%d", v2.Load())
+	}
+
+	// Also exercise growth beyond ownedMapSingleLeafInlineCap (1..8 keys).
+	cur := base
+	base.Retain()
+	vals := make([]*atomic.Int64, 8)
+	for i := 0; i < 8; i++ {
+		vals[i] = new(atomic.Int64)
+		key := string(rune('a' + i))
+		next, err := cur.SetSingle(key, vals[i], atomicOwnedLifetime{}, admit)
+		if err != nil {
+			t.Fatalf("SetSingle(%s): %v", key, err)
+		}
+		cur.Release()
+		if cur != base {
+			if err := finishStringAtomicOwned(&cur); err != nil {
+				t.Fatalf("finish(%s): %v", key, err)
+			}
+		}
+		cur = next
+	}
+	for i := 0; i < 8; i++ {
+		key := string(rune('a' + i))
+		got, ok := cur.Get(key)
+		if !ok || got != vals[i] {
+			t.Fatalf("missing key %s after SetSingle growth", key)
+		}
+	}
+	cur.Release()
+	if err := finishStringAtomicOwned(&cur); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		if vals[i].Load() != 0 {
+			t.Fatalf("val[%d] leaked refcount=%d", i, vals[i].Load())
+		}
+	}
+}
+
+func finishStringAtomicOwned(slot **OwnedMap[string, *atomic.Int64]) error {
+	completion, err := (*slot).Finish()
+	*slot = nil
+	completion.Complete()
+	return err
+}

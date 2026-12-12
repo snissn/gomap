@@ -244,13 +244,23 @@ func ownedMapBuilderCharge[K ordered, V any](maxItems, degreeMax, mutations int)
 	return baseBytes + nodes*nodeBytes, nil
 }
 
+const ownedMapSingleLeafInlineCap = 4
+
+type ownedMapSingleLeafSlab[K ordered, V any] struct {
+	alloc  ownedMapAllocation
+	out    OwnedMap[K, V]
+	owned  mapOwnedLeafNode[K, V]
+	inline [ownedMapSingleLeafInlineCap]mapPair[K, V]
+}
+
 func ownedMapSingleLeafCharge[K ordered, V any](newLen int) (uint64, error) {
 	if newLen < 0 {
 		return 0, ErrOwnedMap
 	}
-	baseBytes := uint64(unsafe.Sizeof(OwnedMap[K, V]{})) +
-		uint64(unsafe.Sizeof(ownedMapAllocation{})) +
-		uint64(unsafe.Sizeof(mapOwnedLeafNode[K, V]{})) + 256
+	baseBytes := uint64(unsafe.Sizeof(ownedMapSingleLeafSlab[K, V]{})) + 256
+	if newLen <= ownedMapSingleLeafInlineCap {
+		return baseBytes, nil
+	}
 	pairBytes := uint64(unsafe.Sizeof(mapPair[K, V]{}))
 	if pairBytes != 0 && uint64(newLen) > (^uint64(0)-baseBytes)/pairBytes {
 		return 0, ErrOwnedMap
@@ -286,17 +296,28 @@ func (m *OwnedMap[K, V]) SetSingle(key K, value V, lifetime OwnedValueLifetime[V
 			if err != nil {
 				return nil, err
 			}
-			alloc := &ownedMapAllocation{}
+			// Co-allocate allocation header, OwnedMap, single leaf node, and
+			// small inline pair array into one slab because all share the exact
+			// same single-leaf lifetime.
+			slab := &ownedMapSingleLeafSlab[K, V]{}
+			alloc := &slab.alloc
 			alloc.refund.Init(lease)
 			alloc.refs.Store(2) // 1 for OwnedMap header + 1 for the single mapOwnedLeafNode
-			out := &OwnedMap[K, V]{allocation: alloc, lifetime: lifetime}
+			out := &slab.out
+			out.allocation = alloc
+			out.lifetime = lifetime
 			out.refs.Store(1)
-			owned := &mapOwnedLeafNode[K, V]{}
+			owned := &slab.owned
 			owned.ownership.refs.Store(1)
 			owned.ownership.allocation = alloc
 			owned.ownership.lifetime = lifetime
 
-			items := make([]mapPair[K, V], newLen)
+			var items []mapPair[K, V]
+			if newLen <= ownedMapSingleLeafInlineCap {
+				items = slab.inline[:newLen:newLen]
+			} else {
+				items = make([]mapPair[K, V], newLen)
+			}
 			if found {
 				if newLen > 1 {
 					copy(items, src)
