@@ -178,14 +178,25 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 		mutationOff += n
 		if preCollapse {
 			for i, row := range rows {
-				entries[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
+				em := &entries[i]
+				em.Key = row.key
+				em.Value = row.value
+				em.Ptr = row.ptr
+				em.Flags = row.flags
 			}
 			appendCapacityBarrier(ns)
 		} else {
 			dst := effects[effectOff : effectOff+n]
 			for i, row := range rows {
-				entries[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
-				dst[i] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.PointEffect, Key: row.key}
+				em := &entries[i]
+				em.Key = row.key
+				em.Value = row.value
+				em.Ptr = row.ptr
+				em.Flags = row.flags
+				ef := &dst[i]
+				ef.Namespace = ns
+				ef.Kind = txnhistory.PointEffect
+				ef.Key = row.key
 			}
 			effectOff += n
 		}
