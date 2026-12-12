@@ -366,9 +366,80 @@ type findTier2Spec struct {
 type findElemMatchSpec struct {
 	isScalar       bool
 	scalarPreds    []findPredicate
+	strRangeFast   bool
+	strRangeEmpty  bool
+	strRangeHasLo  bool
+	strRangeLoInc  bool
+	strRangeLo     []byte
+	strRangeHasHi  bool
+	strRangeHiInc  bool
+	strRangeHi     []byte
 	docPlan        findPlan
 	docSinglePass  bool
 	docAllPredMask uint64
+}
+
+func initElemMatchStringRangeFast(spec *findElemMatchSpec) {
+	if spec == nil || !spec.isScalar || len(spec.scalarPreds) == 0 {
+		return
+	}
+	var lo, hi []byte
+	var hasLo, loInc, hasHi, hiInc bool
+	for i := range spec.scalarPreds {
+		p := &spec.scalarPreds[i]
+		if p.negate || len(p.values) != 1 || p.values[0].Type != bson.TypeString {
+			return
+		}
+		s, ok := rawValueStringBytes(p.values[0])
+		if !ok {
+			return
+		}
+		sCopy := bytes.Clone(s)
+		switch p.op {
+		case findPredicateEq:
+			if !hasLo || bytes.Compare(sCopy, lo) > 0 {
+				lo, loInc, hasLo = sCopy, true, true
+			}
+			if !hasHi || bytes.Compare(sCopy, hi) < 0 {
+				hi, hiInc, hasHi = sCopy, true, true
+			}
+		case findPredicateGT:
+			if !hasLo {
+				lo, loInc, hasLo = sCopy, false, true
+			} else if cmp := bytes.Compare(sCopy, lo); cmp > 0 || (cmp == 0 && loInc) {
+				lo, loInc = sCopy, false
+			}
+		case findPredicateGTE:
+			if !hasLo || bytes.Compare(sCopy, lo) > 0 {
+				lo, loInc, hasLo = sCopy, true, true
+			}
+		case findPredicateLT:
+			if !hasHi {
+				hi, hiInc, hasHi = sCopy, false, true
+			} else if cmp := bytes.Compare(sCopy, hi); cmp < 0 || (cmp == 0 && hiInc) {
+				hi, hiInc = sCopy, false
+			}
+		case findPredicateLTE:
+			if !hasHi || bytes.Compare(sCopy, hi) < 0 {
+				hi, hiInc, hasHi = sCopy, true, true
+			}
+		default:
+			return
+		}
+	}
+	spec.strRangeFast = true
+	spec.strRangeHasLo = hasLo
+	spec.strRangeLoInc = loInc
+	spec.strRangeLo = lo
+	spec.strRangeHasHi = hasHi
+	spec.strRangeHiInc = hiInc
+	spec.strRangeHi = hi
+	if hasLo && hasHi {
+		cmp := bytes.Compare(lo, hi)
+		if cmp > 0 || (cmp == 0 && (!loInc || !hiInc)) {
+			spec.strRangeEmpty = true
+		}
+	}
 }
 
 type findAllItemKind uint8
@@ -444,6 +515,14 @@ func cloneFindElemMatchSpec(in *findElemMatchSpec) *findElemMatchSpec {
 	}
 	out := &findElemMatchSpec{
 		isScalar:       in.isScalar,
+		strRangeFast:   in.strRangeFast,
+		strRangeEmpty:  in.strRangeEmpty,
+		strRangeHasLo:  in.strRangeHasLo,
+		strRangeLoInc:  in.strRangeLoInc,
+		strRangeLo:     bytes.Clone(in.strRangeLo),
+		strRangeHasHi:  in.strRangeHasHi,
+		strRangeHiInc:  in.strRangeHiInc,
+		strRangeHi:     bytes.Clone(in.strRangeHi),
 		docSinglePass:  in.docSinglePass,
 		docAllPredMask: in.docAllPredMask,
 	}
@@ -490,6 +569,7 @@ func findElemMatchSpecRetainedBytes(spec *findElemMatchSpec, addString func(stri
 		return 0
 	}
 	total := int(unsafe.Sizeof(findElemMatchSpec{}))
+	total += len(spec.strRangeLo) + len(spec.strRangeHi)
 	if spec.isScalar {
 		total += findPredicatesRetainedBytes(spec.scalarPreds, addString)
 	} else {
@@ -786,10 +866,12 @@ func parseElemMatchSpec(value bson.RawValue, budget *findPredicateParseBudget, d
 		if err := budget.consume(len(preds)); err != nil {
 			return nil, err
 		}
-		return &findElemMatchSpec{
+		spec := &findElemMatchSpec{
 			isScalar:    true,
 			scalarPreds: preds,
-		}, nil
+		}
+		initElemMatchStringRangeFast(spec)
+		return spec, nil
 	}
 	preds, orBranches, norBranches, err := parseFindFilterWithBudget(wire.Document(doc), budget, depth)
 	if err != nil {
@@ -1411,6 +1493,50 @@ func valueMatchesElemMatch(value bson.RawValue, spec *findElemMatchSpec, remaini
 	contents, ok := rawBSONContainerContents(value)
 	if !ok {
 		return false, errors.New("Mongo gateway invalid BSON array")
+	}
+	if spec.strRangeFast {
+		for len(contents) != 0 {
+			t := bson.Type(contents[0])
+			rem := contents[1:]
+			nul := -1
+			for i := 0; i < len(rem) && i < 8; i++ {
+				if rem[i] == 0 {
+					nul = i
+					break
+				}
+			}
+			if nul < 0 {
+				nul = bytes.IndexByte(rem, 0)
+				if nul < 0 {
+					return false, errors.New("Mongo gateway invalid BSON array")
+				}
+			}
+			rem = rem[nul+1:]
+			vlen, ok := rawBSONValueLenFast(t, rem)
+			if !ok {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+			if !spec.strRangeEmpty && t == bson.TypeString {
+				s := rem[4 : vlen-1]
+				okLo := !spec.strRangeHasLo
+				if !okLo {
+					cmp := bytes.Compare(s, spec.strRangeLo)
+					okLo = cmp > 0 || (cmp == 0 && spec.strRangeLoInc)
+				}
+				if okLo {
+					okHi := !spec.strRangeHasHi
+					if !okHi {
+						cmp := bytes.Compare(s, spec.strRangeHi)
+						okHi = cmp < 0 || (cmp == 0 && spec.strRangeHiInc)
+					}
+					if okHi {
+						return true, nil
+					}
+				}
+			}
+			contents = rem[vlen:]
+		}
+		return false, nil
 	}
 	for len(contents) != 0 {
 		t, _, valData, next, ok := readRawBSONElement(contents)

@@ -59,6 +59,9 @@ type findPredicate struct {
 	// tier2 holds pre-parsed state for Tier 2 operators ($regex, $elemMatch,
 	// $size, $type, $all, $mod). Nil for all Tier 1 predicates.
 	tier2 *findTier2Spec
+	// fieldKind caches whether field is a non-empty top-level name (no '.').
+	// 0 = unknown, 1 = simple top-level, 2 = dotted or empty.
+	fieldKind uint8
 }
 
 type findSort struct {
@@ -920,9 +923,10 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 	format := meta.Options.DocumentFormat
 	initCap := 0
 	if plan.limit > 0 {
-		initCap = min(int(plan.limit), 64)
+		initCap = min(int(plan.limit), 256)
 	}
 	docs := make([]wire.Document, 0, initCap)
+	var docArena []byte
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
 	activeDecoder := decoder
 	var refreshedDecoder *findDocumentDecoder
@@ -933,6 +937,7 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 	}()
 	for attempt := 0; ; attempt++ {
 		docs = docs[:0]
+		docArena = docArena[:0]
 		matched := 0
 		examined := 0
 		hasCtx := plan.ctx != nil && plan.ctx.Done() != nil
@@ -982,7 +987,20 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 				}
 			}
 			if format == collections.DocumentFormatBSON {
-				doc = wire.Document(bytes.Clone(doc))
+				if docArena == nil && plan.limit > 0 {
+					const maxInitialDocArenaBytes = 256 << 10
+					perDoc := len(doc) + 16
+					count := min(int(plan.limit), 256)
+					initBytes := min(count*perDoc, maxInitialDocArenaBytes)
+					if initBytes < len(doc) {
+						initBytes = len(doc)
+					}
+					docArena = make([]byte, 0, initBytes)
+				}
+				start := len(docArena)
+				docArena = append(docArena, doc...)
+				end := len(docArena)
+				doc = wire.Document(docArena[start:end:end])
 			}
 			docs = append(docs, doc)
 			matched++
@@ -3009,21 +3027,30 @@ func documentMatchesPredicates(doc wire.Document, predicates []findPredicate) (b
 	return documentMatchesPredicatesWithBudget(doc, predicates, &remainingDecimal128Normalizations)
 }
 
+func classifyPredicateField(field string) uint8 {
+	if field != "" && strings.IndexByte(field, '.') < 0 {
+		return 1
+	}
+	return 2
+}
+
 func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
 	rawDoc := bson.Raw(doc)
-	for _, pred := range predicates {
-		if pred.field != "" && strings.IndexByte(pred.field, '.') < 0 {
+	for i := range predicates {
+		pred := &predicates[i]
+		isSimple := pred.fieldKind == 1 || (pred.fieldKind == 0 && pred.field != "" && strings.IndexByte(pred.field, '.') < 0)
+		if isSimple {
 			val, ok := lookupTopLevelRawValue(rawDoc, pred.field)
 			if !ok {
-				if missingValueMatchesPredicate(pred) != pred.negate {
+				if missingValueMatchesPredicate(*pred) != pred.negate {
 					continue
 				}
 				return false, nil
 			}
-			if val.Type == bson.TypeArray && predicateRejectsArrayTraversal(pred) {
-				return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(pred), pred.field)
+			if val.Type == bson.TypeArray && predicateRejectsArrayTraversal(*pred) {
+				return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(*pred), pred.field)
 			}
-			matched, err := topLevelValueMatchesPredicateWithBudget(val, pred, remainingDecimal128Normalizations)
+			matched, err := topLevelValueMatchesPredicateWithBudget(val, *pred, remainingDecimal128Normalizations)
 			if err != nil {
 				return false, err
 			}
@@ -3032,7 +3059,7 @@ func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPre
 			}
 			continue
 		}
-		matched, err := documentMatchesDottedPredicateWithBudget(doc, pred, remainingDecimal128Normalizations)
+		matched, err := documentMatchesDottedPredicateWithBudget(doc, *pred, remainingDecimal128Normalizations)
 		if err != nil {
 			return false, err
 		}
@@ -3259,6 +3286,73 @@ func documentPathContainsArray(doc wire.Document, field string) bool {
 	}
 }
 
+// rawBSONValueLenFast returns the encoded byte length of a BSON value starting
+// at rem for common types without calling bsoncore.ReadValue.
+func rawBSONValueLenFast(t bson.Type, rem []byte) (int, bool) {
+	switch t {
+	case bson.TypeString, bson.TypeSymbol, bson.TypeJavaScript:
+		if len(rem) < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n <= 0 || 4+n > len(rem) || rem[4+n-1] != 0 {
+			return 0, false
+		}
+		return 4 + n, true
+	case bson.TypeEmbeddedDocument, bson.TypeArray:
+		if len(rem) < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 5 || n > len(rem) || rem[n-1] != 0 {
+			return 0, false
+		}
+		return n, true
+	case bson.TypeInt32:
+		if len(rem) < 4 {
+			return 0, false
+		}
+		return 4, true
+	case bson.TypeDouble, bson.TypeInt64, bson.TypeDateTime, bson.TypeTimestamp:
+		if len(rem) < 8 {
+			return 0, false
+		}
+		return 8, true
+	case bson.TypeBoolean:
+		if len(rem) < 1 || rem[0] > 1 {
+			return 0, false
+		}
+		return 1, true
+	case bson.TypeObjectID:
+		if len(rem) < 12 {
+			return 0, false
+		}
+		return 12, true
+	case bson.TypeDecimal128:
+		if len(rem) < 16 {
+			return 0, false
+		}
+		return 16, true
+	case bson.TypeNull, bson.TypeUndefined, bson.TypeMinKey, bson.TypeMaxKey:
+		return 0, true
+	case bson.TypeBinary:
+		if len(rem) < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 0 || 5+n > len(rem) {
+			return 0, false
+		}
+		return 5 + n, true
+	default:
+		val, _, ok := bsoncore.ReadValue(rem, bsoncore.Type(t))
+		if !ok {
+			return 0, false
+		}
+		return len(val.Data), true
+	}
+}
+
 // lookupTopLevelRawValue scans a top-level BSON document for field without allocating.
 func lookupTopLevelRawValue(doc bson.Raw, field string) (bson.RawValue, bool) {
 	if len(doc) < 5 {
@@ -3269,23 +3363,42 @@ func lookupTopLevelRawValue(doc bson.Raw, field string) (bson.RawValue, bool) {
 		return bson.RawValue{}, false
 	}
 	rem := doc[4 : size-1]
+	fieldLen := len(field)
 	for len(rem) > 0 {
-		t := rem[0]
+		t := bson.Type(rem[0])
 		rem = rem[1:]
-		nul := bytes.IndexByte(rem, 0)
-		if nul < 0 {
-			return bson.RawValue{}, false
+		if fieldLen < len(rem) && rem[fieldLen] == 0 && string(rem[:fieldLen]) == field {
+			rem = rem[fieldLen+1:]
+			vlen, ok := rawBSONValueLenFast(t, rem)
+			if !ok {
+				return bson.RawValue{}, false
+			}
+			return bson.RawValue{Type: t, Value: rem[:vlen]}, true
 		}
-		keyBytes := rem[:nul]
+		nul := -1
+		limit := len(rem)
+		if limit > 16 {
+			limit = 16
+		}
+		for i := 0; i < limit; i++ {
+			if rem[i] == 0 {
+				nul = i
+				break
+			}
+		}
+		if nul < 0 {
+			if idx := bytes.IndexByte(rem[limit:], 0); idx >= 0 {
+				nul = limit + idx
+			} else {
+				return bson.RawValue{}, false
+			}
+		}
 		rem = rem[nul+1:]
-		val, next, ok := bsoncore.ReadValue(rem, bsoncore.Type(t))
+		vlen, ok := rawBSONValueLenFast(t, rem)
 		if !ok {
 			return bson.RawValue{}, false
 		}
-		if len(keyBytes) == len(field) && string(keyBytes) == field {
-			return bson.RawValue{Type: bson.Type(t), Value: val.Data}, true
-		}
-		rem = next
+		rem = rem[vlen:]
 	}
 	return bson.RawValue{}, false
 }

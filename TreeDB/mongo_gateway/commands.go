@@ -6797,7 +6797,14 @@ func (s *Server) openCursorWithTxn(ns string, docs []wire.Document, projection c
 	if consumed >= len(docs) {
 		return 0, firstBatch, nil
 	}
-	retainedDocs := append([]wire.Document(nil), docs[consumed:]...)
+	remaining := docs[consumed:]
+	if retainedBytes := documentsBytes(remaining); retainedBytes > s.maxCursorRetainedBytes() {
+		return 0, nil, fmt.Errorf("mongo gateway cursor retained bytes exceeds limit: retainedBytes=%d maxBytes=%d", retainedBytes, s.maxCursorRetainedBytes())
+	}
+	retainedDocs := make([]wire.Document, len(remaining))
+	for i, d := range remaining {
+		retainedDocs[i] = wire.Document(bytes.Clone(d))
+	}
 	cursorID, err := s.openRetainedCursorWithTxn(ns, retainedDocs, projection, owner, txnBound, txnKey)
 	if err != nil {
 		return 0, nil, err
