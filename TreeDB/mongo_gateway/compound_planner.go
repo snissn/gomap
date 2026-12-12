@@ -323,6 +323,9 @@ func canonicalCompoundPrefixValues(values []bson.RawValue) []bson.RawValue {
 // supported without multiplying work by the number of usable indexes.
 func cacheCompoundCanonicalValues(predicates []findPredicate) {
 	for i := range predicates {
+		if predicates[i].fieldKind == 0 {
+			predicates[i].fieldKind = classifyPredicateField(predicates[i].field)
+		}
 		if predicates[i].compoundCanonicalized {
 			continue
 		}
