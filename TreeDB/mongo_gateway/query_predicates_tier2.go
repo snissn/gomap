@@ -569,6 +569,7 @@ func findElemMatchSpecRetainedBytes(spec *findElemMatchSpec, addString func(stri
 		return 0
 	}
 	total := int(unsafe.Sizeof(findElemMatchSpec{}))
+	total += len(spec.strRangeLo) + len(spec.strRangeHi)
 	if spec.isScalar {
 		total += findPredicatesRetainedBytes(spec.scalarPreds, addString)
 	} else {

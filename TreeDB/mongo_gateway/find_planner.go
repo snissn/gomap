@@ -988,7 +988,14 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 			}
 			if format == collections.DocumentFormatBSON {
 				if docArena == nil && plan.limit > 0 {
-					docArena = make([]byte, 0, min(int(plan.limit), 256)*(len(doc)+16))
+					const maxInitialDocArenaBytes = 256 << 10
+					perDoc := len(doc) + 16
+					count := min(int(plan.limit), 256)
+					initBytes := min(count*perDoc, maxInitialDocArenaBytes)
+					if initBytes < len(doc) {
+						initBytes = len(doc)
+					}
+					docArena = make([]byte, 0, initBytes)
 				}
 				start := len(docArena)
 				docArena = append(docArena, doc...)
