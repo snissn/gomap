@@ -192,6 +192,7 @@ type connState struct {
 	reader            *bufio.Reader
 	headerBuf         [iwire.FrameHeaderLenV1]byte
 	readBody          []byte
+	allowOwnedBody    bool
 	bodyConsumed      bool
 	writeBody         []byte
 	responseBody      []byte
@@ -656,8 +657,10 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 		if work.ctx != nil {
 			requestCtx = work.ctx
 		}
+		state.allowOwnedBody = true
 		state.bodyConsumed = false
 		err = s.handleFrame(requestCtx, conn, state, header, body)
+		state.allowOwnedBody = false
 		work.release()
 		if err != nil {
 			if state.bodyConsumed {
@@ -918,7 +921,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 				s.counters.incCommandError(iwire.CommandInsertBatch, "insert_batch")
 				return s.writeError(w, header, err)
 			}
-			allowOwned := s.peerTransport == nil && header.Flags&iwire.FrameFlagCompressed == 0
+			allowOwned := state != nil && state.allowOwnedBody && s.peerTransport == nil && header.Flags&iwire.FrameFlagCompressed == 0
 			var ownedCap uint64
 			if allowOwned {
 				ownedCap = uint64(cap(body))
