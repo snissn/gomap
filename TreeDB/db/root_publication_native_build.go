@@ -536,6 +536,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 			}()
 
 			var emitErr error
+			var appendFailure error
 			stopClosed := false
 			stopProducer := func() {
 				if !stopClosed {
@@ -546,6 +547,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 			for batch := range orderedCh {
 				if batch.done != nil {
 					<-batch.done
+				}
+				if batch.appendErr != nil && emitErr != nil && appendFailure == nil {
+					appendFailure = batch.appendErr
 				}
 				if emitErr == nil {
 					if batch.appendErr != nil {
@@ -594,6 +598,9 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 				freeCh <- batch
 			}
 			<-producerDone
+			if appendFailure != nil {
+				return errors.Join(emitErr, appendFailure)
+			}
 			if emitErr != nil {
 				return emitErr
 			}
