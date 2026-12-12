@@ -78,10 +78,13 @@ func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactiono
 	}
 	defer db.writeMu.RUnlock()
 	c := db.cow
-	c.writerMu.Lock()
-	defer c.writerMu.Unlock()
-	if err := c.ensureTxnJournal(); err != nil {
-		return err
+	if !c.journalReady.Load() {
+		c.writerMu.Lock()
+		err := c.ensureTxnJournal()
+		c.writerMu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowTxnState{})))
 	if extraCharge > ^uint64(0)-charge {
