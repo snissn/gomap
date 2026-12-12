@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -1552,12 +1553,66 @@ type getManyLeafNodeLease struct {
 	lease   LeafLogPageViewLease
 }
 
+type getManyGroupSlot struct {
+	epoch    uint32
+	groupIdx int32
+	ref      page.ChildRef
+}
+
 type getManyScratch struct {
-	probes        []getManyLeafProbe
-	groups        []getManyLeafGroup
-	present       []bool
-	groupByRef    map[page.ChildRef]int
-	groupByRefCap int
+	probes     []getManyLeafProbe
+	groups     []getManyLeafGroup
+	present    []bool
+	groupSlots []getManyGroupSlot
+	groupMask  uint64
+	groupEpoch uint32
+}
+
+func childRefEqual(a, b page.ChildRef) bool {
+	return a.Kind == b.Kind && a.Page == b.Page &&
+		a.Log.Offset == b.Log.Offset &&
+		a.Log.FileID == b.Log.FileID &&
+		a.Log.RecordLengthHint == b.Log.RecordLengthHint &&
+		a.Log.SubIndex == b.Log.SubIndex
+}
+
+func childRefHash(ref page.ChildRef) uint64 {
+	h := ref.Page ^ ref.Log.Offset ^ (uint64(ref.Log.FileID) << 32) ^ (uint64(ref.Log.RecordLengthHint) << 16) ^ uint64(ref.Log.SubIndex) ^ (uint64(ref.Kind) << 56)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return h
+}
+
+func getManyGroupTableSize(keyCount int) int {
+	// Keep load factor <= 50% (at least 2*keyCount slots, power of two, min 32).
+	need := keyCount * 2
+	if need < 32 {
+		return 32
+	}
+	return 1 << uint(bits.Len(uint(need-1)))
+}
+
+func (s *getManyScratch) getOrAddGroup(ref page.ChildRef) int {
+	slots := s.groupSlots
+	mask := s.groupMask
+	epoch := s.groupEpoch
+	idx := childRefHash(ref) & mask
+	for {
+		slot := &slots[idx]
+		if slot.epoch != epoch {
+			groupIdx := len(s.groups)
+			slot.epoch = epoch
+			slot.groupIdx = int32(groupIdx)
+			slot.ref = ref
+			s.groups = append(s.groups, getManyLeafGroup{ref: ref, first: -1})
+			return groupIdx
+		}
+		if childRefEqual(slot.ref, ref) {
+			return int(slot.groupIdx)
+		}
+		idx = (idx + 1) & mask
+	}
 }
 
 const getManyScratchMaxReuseKeys = 8192
@@ -1594,11 +1649,18 @@ func getGetManyScratch(keyCount int) *getManyScratch {
 		scratch.present = scratch.present[:keyCount]
 		clear(scratch.present)
 	}
-	if scratch.groupByRef == nil || keyCount > getManyScratchMaxReuseKeys || scratch.groupByRefCap < keyCount {
-		scratch.groupByRef = make(map[page.ChildRef]int, keyCount)
-		scratch.groupByRefCap = keyCount
+	tableSize := getManyGroupTableSize(keyCount)
+	maxReuseSlots := getManyGroupTableSize(getManyScratchMaxReuseKeys)
+	if len(scratch.groupSlots) < tableSize || len(scratch.groupSlots) > maxReuseSlots {
+		scratch.groupSlots = make([]getManyGroupSlot, tableSize)
+		scratch.groupMask = uint64(tableSize - 1)
+		scratch.groupEpoch = 1
 	} else {
-		clear(scratch.groupByRef)
+		scratch.groupEpoch++
+		if scratch.groupEpoch == 0 {
+			clear(scratch.groupSlots)
+			scratch.groupEpoch = 1
+		}
 	}
 	return scratch
 }
@@ -1610,16 +1672,7 @@ func putGetManyScratch(scratch *getManyScratch) {
 	if len(scratch.probes) > 0 {
 		clear(scratch.probes)
 	}
-	if len(scratch.groups) > 0 {
-		clear(scratch.groups)
-	}
-	if len(scratch.present) > 0 {
-		clear(scratch.present)
-	}
-	if scratch.groupByRef != nil {
-		clear(scratch.groupByRef)
-	}
-	if cap(scratch.probes) > getManyScratchMaxReuseKeys || cap(scratch.groups) > getManyScratchMaxReuseKeys || cap(scratch.present) > getManyScratchMaxReuseKeys {
+	if cap(scratch.probes) > getManyScratchMaxReuseKeys || cap(scratch.groups) > getManyScratchMaxReuseKeys || cap(scratch.present) > getManyScratchMaxReuseKeys || len(scratch.groupSlots) > getManyGroupTableSize(getManyScratchMaxReuseKeys) {
 		return
 	}
 	scratch.probes = scratch.probes[:0]
@@ -1669,12 +1722,7 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 			return t.getManyAppendFallback(keys, out, arena)
 		}
 
-		groupIdx, ok := scratch.groupByRef[ref]
-		if !ok {
-			groupIdx = len(scratch.groups)
-			scratch.groupByRef[ref] = groupIdx
-			scratch.groups = append(scratch.groups, getManyLeafGroup{ref: ref, first: -1})
-		}
+		groupIdx := scratch.getOrAddGroup(ref)
 		probeIdx := len(scratch.probes)
 		scratch.probes = append(scratch.probes, getManyLeafProbe{
 			key:      key,
@@ -1759,12 +1807,7 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 			return t.getManyViewFallback(keys, fn)
 		}
 
-		groupIdx, ok := scratch.groupByRef[ref]
-		if !ok {
-			groupIdx = len(scratch.groups)
-			scratch.groupByRef[ref] = groupIdx
-			scratch.groups = append(scratch.groups, getManyLeafGroup{ref: ref, first: -1})
-		}
+		groupIdx := scratch.getOrAddGroup(ref)
 		probeIdx := len(scratch.probes)
 		scratch.probes = append(scratch.probes, getManyLeafProbe{
 			key:      key,
