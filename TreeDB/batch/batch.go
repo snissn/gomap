@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/mvccadmission"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/snissn/gomap/TreeDB/page"
@@ -588,7 +588,7 @@ func (b *Batch) AppendViewTrustedSortedUniqueWithRevision(key, value []byte, rev
 		Value:    value,
 		Revision: revision,
 	})
-	b.observeMVCCInput(b.entries[len(b.entries)-1])
+	b.mvccSummary.Refuse()
 	b.byteSize += len(key) + len(value)
 	if b.sorted {
 		b.lastKey = key
@@ -671,7 +671,7 @@ func (b *Batch) DeleteViewWithRevision(key []byte, revision page.EntryRevision) 
 		Key:      key,
 		Revision: revision,
 	})
-	b.observeMVCCInput(b.entries[len(b.entries)-1])
+	b.mvccSummary.Refuse()
 	b.byteSize += len(key)
 	b.compacted = false
 	b.noteKeyOrder(key)
@@ -696,7 +696,7 @@ func (b *Batch) AppendDeleteViewTrustedSortedUniqueWithRevision(key []byte, revi
 		Key:      key,
 		Revision: revision,
 	})
-	b.observeMVCCInput(b.entries[len(b.entries)-1])
+	b.mvccSummary.Refuse()
 	b.byteSize += len(key)
 	if b.sorted {
 		b.lastKey = key
@@ -787,7 +787,7 @@ func (b *Batch) AppendPointerViewTrustedSortedUniqueWithRevision(key []byte, ptr
 		IsPtr:    true,
 		Revision: revision,
 	})
-	b.observeMVCCInput(b.entries[len(b.entries)-1])
+	b.mvccSummary.Refuse()
 	b.hasValueLogPointers = true
 	b.noteTouchedValueLog(ptr)
 	if b.sorted {
@@ -815,7 +815,7 @@ func (b *Batch) AppendPointerViewNoTouchTrustedSortedWithRevision(key []byte, pt
 		IsPtr:    true,
 		Revision: revision,
 	})
-	b.observeMVCCInput(b.entries[len(b.entries)-1])
+	b.mvccSummary.Refuse()
 	b.hasValueLogPointers = true
 	b.compacted = false
 	if b.sorted {
@@ -1051,18 +1051,14 @@ func (b *Batch) SortedEntries() []Entry {
 		return b.entries
 	}
 	if !b.sorted {
-		sort.SliceStable(b.entries, func(i, j int) bool {
-			return bytes.Compare(b.entries[i].Key, b.entries[j].Key) < 0
-		})
+		b.entries = sortAndCompactBatchEntriesStable(b.entries)
 		b.sorted = true
-	}
-
-	// Compact in place: keep only the last entry for each key
-	if !b.compacted {
+		b.compacted = true
+	} else if !b.compacted {
+		// Already sorted; compact duplicates in place (last write wins).
 		oldLen := len(b.entries)
 		out := b.entries[:0]
 		for i := 0; i < len(b.entries); i++ {
-			// If next is same key, skip this one (it's overwritten by next)
 			if i+1 < len(b.entries) && bytes.Equal(b.entries[i].Key, b.entries[i+1].Key) {
 				continue
 			}
@@ -1197,17 +1193,7 @@ func BuildApplyPlanFromEntries(entries []Entry, hasDeleteRanges bool) ([]Entry, 
 	}
 	if !hasDeleteRanges {
 		points := append([]Entry(nil), entries...)
-		sort.SliceStable(points, func(i, j int) bool {
-			return bytes.Compare(points[i].Key, points[j].Key) < 0
-		})
-		out := points[:0]
-		for i := 0; i < len(points); i++ {
-			if i+1 < len(points) && bytes.Equal(points[i].Key, points[i+1].Key) {
-				continue
-			}
-			out = append(out, points[i])
-		}
-		return out, nil
+		return sortAndCompactBatchEntriesStable(points), nil
 	}
 	type pointCandidate struct {
 		entry Entry
@@ -1243,9 +1229,7 @@ func BuildApplyPlanFromEntries(entries []Entry, hasDeleteRanges bool) ([]Entry, 
 			points = append(points, point.entry)
 		}
 	}
-	sort.Slice(points, func(i, j int) bool {
-		return bytes.Compare(points[i].Key, points[j].Key) < 0
-	})
+	slices.SortFunc(points, compareEntryKeys)
 	merged := make([]DeleteRange, 0, len(ranges))
 	for _, r := range ranges {
 		merged = append(merged, r.rangeOp)
@@ -1271,7 +1255,7 @@ func (b *Batch) TouchedValueLogSegments() []uint32 {
 	if len(b.touchedValueLog) == 0 {
 		out := b.touchedValueLogSmall[:b.touchedValueLogSmallLen]
 		if len(out) > 1 {
-			sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+			slices.Sort(out)
 		}
 		return out[:len(out):len(out)]
 	}
@@ -1280,7 +1264,7 @@ func (b *Batch) TouchedValueLogSegments() []uint32 {
 	for id := range b.touchedValueLog {
 		out = append(out, id)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.Sort(out)
 	return out
 }
 
@@ -1366,8 +1350,8 @@ func MergeDeleteRanges(ranges []DeleteRange) []DeleteRange {
 	if len(out) <= 1 {
 		return out
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return compareRangeStarts(out[i].Start, out[j].Start) < 0
+	slices.SortFunc(out, func(a, b DeleteRange) int {
+		return compareRangeStarts(a.Start, b.Start)
 	})
 	merged := out[:0]
 	cur := out[0]
