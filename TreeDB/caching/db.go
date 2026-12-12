@@ -3639,10 +3639,19 @@ func (db *DB) leafLogAppendLaneForWorkerIndex(workerIndex int) *lane {
 			vlogCompressionSelector: db.leafLogAppendCompressionSelector(),
 			vlogSeq:                 int(db.leafLogAppendSeq.Load()),
 		}
-		// Leaf-log worker lanes are already invoked concurrently from span-native
-		// apply workers and always append directly (never via vlogCh/vlogPrepCh).
-		// Skipping startVlogWriter avoids ~1 MiB of unused channel buffers and
-		// idle goroutines per worker lane.
+		// Leaf-log worker lanes append directly (never via vlogCh), so skip
+		// startVlogWriter, but configure lazy vlogPrepMaxWorkers (matching
+		// &db.leafLog) so large outer-leaf batches compress in parallel off
+		// l.vlogMu instead of serializing Zstd under lock.
+		prepMax := min(4, runtime.GOMAXPROCS(0))
+		if workerIndex == 1 {
+			prepMax = min(8, runtime.GOMAXPROCS(0))
+		}
+		select {
+		case <-db.closeCh:
+		default:
+			db.startVlogDictPreparerWithMaxWorkers(l, prepMax)
+		}
 		db.leafLogAppendLanes[workerIndex] = l
 		db.publishLeafLogAppendLanesLocked()
 	}
@@ -18746,9 +18755,10 @@ func (db *DB) prepareAppendFrames(
 	if !dictCompression && !blockCompression {
 		return nil, 0, nil
 	}
-	if blockCompression && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
-		// The direct writer owns small/unprepared block batches; avoid scanning
-		// their byte boundaries once here and again during append.
+	leafLogOffLockBlock := blockCompression && db.isLeafLogAppendLane(l) && len(records) >= 2
+	if blockCompression && !leafLogOffLockBlock && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
+		// The direct writer owns small/unprepared value-log block batches; avoid
+		// scanning their byte boundaries once here and again during append.
 		return nil, 0, nil
 	}
 	if k <= 0 {
@@ -18765,9 +18775,10 @@ func (db *DB) prepareAppendFrames(
 		return nil, 0, nil
 	}
 	useWorkers := db.shouldUseVlogDictPrepWorkers(l, frameCount, rawPayloadBytes)
-	if blockCompression && !useWorkers {
-		// The writer owns persistent block-compression backoff. Keep small batches
-		// there rather than resetting pooled-preparer hints between calls.
+	if blockCompression && !useWorkers && !leafLogOffLockBlock {
+		// The writer owns persistent block-compression backoff for value lanes.
+		// Keep small value-lane batches there rather than resetting pooled hints.
+		// Outer-leaf lanes always prepare off-lock to keep Zstd off l.vlogMu.
 		return nil, 0, nil
 	}
 	prepStart := time.Now()
@@ -28515,6 +28526,11 @@ func (db *DB) Close() error {
 		closeLaneWorkers(l)
 	}
 	closeLaneWorkers(&db.leafLog)
+	for _, l := range db.leafLogAppendLanesSnapshot() {
+		if l != &db.leafLog {
+			closeLaneWorkers(l)
+		}
+	}
 	if writeMuHeld {
 		db.writeMu.Unlock()
 	}

@@ -826,3 +826,73 @@ func TestCachingValueLogAppenderSyncsAllPendingLanes(t *testing.T) {
 		}
 	}
 }
+
+func TestLeafLogAppendAuxLaneConfiguresPrepWorkersAndClosesCleanly(t *testing.T) {
+	db := &DB{
+		closeCh:                    make(chan struct{}),
+		indexOuterLeavesInValueLog: true,
+		leafLog:                    lane{id: leafLogLaneID},
+	}
+	l1 := db.leafLogAppendLaneForWorkerIndex(1)
+	if l1 == nil || l1 == &db.leafLog {
+		t.Fatalf("expected dedicated auxiliary leaf-log lane for worker 1")
+	}
+	l1.vlogPrepMu.Lock()
+	max1 := l1.vlogPrepMaxWorkers
+	l1.vlogPrepMu.Unlock()
+	if runtime.GOMAXPROCS(0) > 1 && max1 < 2 {
+		t.Fatalf("aux leaf-log lane 1 vlogPrepMaxWorkers=%d, want >= 2", max1)
+	}
+
+	l2 := db.leafLogAppendLaneForWorkerIndex(2)
+	if l2 == nil || l2 == l1 {
+		t.Fatalf("expected dedicated auxiliary leaf-log lane for worker 2")
+	}
+	l2.vlogPrepMu.Lock()
+	max2 := l2.vlogPrepMaxWorkers
+	l2.vlogPrepMu.Unlock()
+	if runtime.GOMAXPROCS(0) > 1 && max2 < 2 {
+		t.Fatalf("aux leaf-log lane 2 vlogPrepMaxWorkers=%d, want >= 2", max2)
+	}
+
+	// Verify off-lock block preparation works for outer-leaf lanes even below
+	// the parallel worker threshold (2 small 4 KiB records).
+	records := []valuelog.Record{
+		{RID: 1, Value: bytes.Repeat([]byte("leaf-page-payload-"), 220)},
+		{RID: 2, Value: bytes.Repeat([]byte("leaf-page-payload-"), 220)},
+	}
+	rawBytes := len(records[0].Value) + len(records[1].Value)
+	prepared, _, err := db.prepareAppendFrames(
+		l1,
+		0,
+		nil,
+		records,
+		2,
+		0,
+		rawBytes,
+		vlogWriteBlock,
+		false,
+		valuelog.BlockCodecZSTD,
+		0,
+		0,
+		0,
+		time.Time{},
+	)
+	if err != nil {
+		t.Fatalf("prepareAppendFrames(leafLog, block): %v", err)
+	}
+	if len(prepared) == 0 {
+		t.Fatalf("expected outer-leaf block batch to prepare off-lock, got 0 prepared frames")
+	}
+	releasePreparedDictFrames(prepared)
+	putVlogPreparedFrames(prepared)
+
+	// Shut down cleanly via the same close path as DB.Close.
+	close(db.closeCh)
+	for _, l := range db.leafLogAppendLanesSnapshot() {
+		l.vlogPrepMu.Lock()
+		l.vlogPrepClosed = true
+		l.vlogPrepMu.Unlock()
+	}
+	db.wg.Wait()
+}
