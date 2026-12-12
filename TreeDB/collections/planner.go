@@ -141,10 +141,19 @@ type insertBatchPlanScratch struct {
 	groupedEntryItems []int
 	groupedOrder      []int
 
-	secondaryKeyArenas [][]byte
-	nextSecondaryArena int
-	secondaryKeys      [][]byte
-	secondaryRadixTmp  [][]byte
+	secondaryKeyArenas     [][]byte
+	nextSecondaryArena     int
+	secondaryKeys          [][]byte
+	secondaryRadixTmp      [][]byte
+	secondaryWorkerScratch []secondaryRunWorkerScratch
+}
+
+type secondaryRunWorkerScratch struct {
+	groupedItemBucket []uint16
+	groupedEntryItems []int
+	groupedOrder      []int
+	secondaryKeys     [][]byte
+	secondaryRadixTmp [][]byte
 }
 
 var insertBatchPlanScratchPool sync.Pool
@@ -312,6 +321,36 @@ func releaseInsertBatchPlanScratch(s *insertBatchPlanScratch) {
 	} else if s.secondaryRadixTmp != nil {
 		clear(s.secondaryRadixTmp[:cap(s.secondaryRadixTmp)])
 		s.secondaryRadixTmp = s.secondaryRadixTmp[:0]
+	}
+	for i := range s.secondaryWorkerScratch {
+		ws := &s.secondaryWorkerScratch[i]
+		if cap(ws.groupedItemBucket) > insertBatchPlanScratchMaxValueRefs {
+			ws.groupedItemBucket = nil
+		} else {
+			ws.groupedItemBucket = ws.groupedItemBucket[:0]
+		}
+		if cap(ws.groupedEntryItems) > insertBatchPlanScratchMaxValueRefs {
+			ws.groupedEntryItems = nil
+		} else {
+			ws.groupedEntryItems = ws.groupedEntryItems[:0]
+		}
+		if cap(ws.groupedOrder) > insertBatchPlanScratchMaxValueRefs {
+			ws.groupedOrder = nil
+		} else {
+			ws.groupedOrder = ws.groupedOrder[:0]
+		}
+		if cap(ws.secondaryKeys) > insertBatchPlanScratchMaxValueRefs {
+			ws.secondaryKeys = nil
+		} else if ws.secondaryKeys != nil {
+			clear(ws.secondaryKeys[:cap(ws.secondaryKeys)])
+			ws.secondaryKeys = ws.secondaryKeys[:0]
+		}
+		if cap(ws.secondaryRadixTmp) > insertBatchPlanScratchMaxValueRefs {
+			ws.secondaryRadixTmp = nil
+		} else if ws.secondaryRadixTmp != nil {
+			clear(ws.secondaryRadixTmp[:cap(ws.secondaryRadixTmp)])
+			ws.secondaryRadixTmp = ws.secondaryRadixTmp[:0]
+		}
 	}
 	insertBatchPlanScratchPool.Put(s)
 }
@@ -1604,36 +1643,78 @@ func (p insertBatchPlanner) buildDirectBufferedInsertPlan(plan *insertBatchPlan,
 	plan.stats.PrimaryRunBuild = time.Since(phaseStart)
 
 	if len(runtimes) > 0 {
-		if persistIndexState {
+		if persistIndexState && len(items) >= 2048 && runtime.GOMAXPROCS(0) > 1 {
+			type indexStateResult struct {
+				entries []directBufferedRootEntry
+				elapsed time.Duration
+				err     error
+			}
+			idxDone := make(chan indexStateResult, 1)
+			go func() {
+				start := time.Now()
+				entries, buildErr := p.directBufferedIndexStateRootEntriesWithOrder(items, primaryOrder, runtimes)
+				idxDone <- indexStateResult{entries: entries, elapsed: time.Since(start), err: buildErr}
+			}()
+			secStart := time.Now()
+			secondaryPlans, secondaryBytes, secErr := p.directBufferedSecondaryRootPlans(items, runtimes, &plan.stats.CollectionInsertStats)
+			secElapsed := time.Since(secStart)
+			idxRes := <-idxDone
+			plan.stats.IndexStateRunBuild = idxRes.elapsed
+			if idxRes.err != nil {
+				return idxRes.err
+			}
+			if secErr != nil {
+				return secErr
+			}
+			direct.indexStateEntries = idxRes.entries
+			direct.addRoot(p.indexStateRoot, p.options.indexStateStoragePolicy)
+			direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, directBufferedRootEntriesSize(idxRes.entries))
+			direct.secondaryRootPlans = secondaryPlans
+			direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, secondaryBytes)
+			for _, secondaryPlan := range secondaryPlans {
+				runtimeIdx := secondaryPlan.runtimeIdx
+				if runtimeIdx < 0 || runtimeIdx >= len(runtimes) {
+					return fmt.Errorf("collections: invalid direct buffered secondary runtime index %d", runtimeIdx)
+				}
+				direct.addRoot(secondaryPlan.rootName, runtimes[runtimeIdx].def.storagePolicy)
+			}
+			direct.uniqueValueRootPlans = directBufferedUniqueValueRootPlans(plan.allUniqueProbeRuns, runtimes)
+			for _, uniquePlan := range direct.uniqueValueRootPlans {
+				direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, int64(uniquePlan.keyBytes))
+			}
+			plan.stats.SecondaryRunBuild = secElapsed
+		} else {
+			if persistIndexState {
+				phaseStart = time.Now()
+				entries, err := p.directBufferedIndexStateRootEntriesWithOrder(items, primaryOrder, runtimes)
+				if err != nil {
+					return err
+				}
+				direct.indexStateEntries = entries
+				direct.addRoot(p.indexStateRoot, p.options.indexStateStoragePolicy)
+				direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, directBufferedRootEntriesSize(entries))
+				plan.stats.IndexStateRunBuild = time.Since(phaseStart)
+			}
 			phaseStart = time.Now()
-			entries, err := p.directBufferedIndexStateRootEntries(items, runtimes)
+			secondaryPlans, secondaryBytes, err := p.directBufferedSecondaryRootPlans(items, runtimes, &plan.stats.CollectionInsertStats)
 			if err != nil {
 				return err
 			}
-			direct.indexStateEntries = entries
-			direct.addRoot(p.indexStateRoot, p.options.indexStateStoragePolicy)
-			direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, directBufferedRootEntriesSize(entries))
-			plan.stats.IndexStateRunBuild = time.Since(phaseStart)
-		}
-		phaseStart = time.Now()
-		secondaryPlans, secondaryBytes, err := p.directBufferedSecondaryRootPlans(items, runtimes, &plan.stats.CollectionInsertStats)
-		if err != nil {
-			return err
-		}
-		direct.secondaryRootPlans = secondaryPlans
-		direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, secondaryBytes)
-		for _, secondaryPlan := range secondaryPlans {
-			runtimeIdx := secondaryPlan.runtimeIdx
-			if runtimeIdx < 0 || runtimeIdx >= len(runtimes) {
-				return fmt.Errorf("collections: invalid direct buffered secondary runtime index %d", runtimeIdx)
+			direct.secondaryRootPlans = secondaryPlans
+			direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, secondaryBytes)
+			for _, secondaryPlan := range secondaryPlans {
+				runtimeIdx := secondaryPlan.runtimeIdx
+				if runtimeIdx < 0 || runtimeIdx >= len(runtimes) {
+					return fmt.Errorf("collections: invalid direct buffered secondary runtime index %d", runtimeIdx)
+				}
+				direct.addRoot(secondaryPlan.rootName, runtimes[runtimeIdx].def.storagePolicy)
 			}
-			direct.addRoot(secondaryPlan.rootName, runtimes[runtimeIdx].def.storagePolicy)
+			direct.uniqueValueRootPlans = directBufferedUniqueValueRootPlans(plan.allUniqueProbeRuns, runtimes)
+			for _, uniquePlan := range direct.uniqueValueRootPlans {
+				direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, int64(uniquePlan.keyBytes))
+			}
+			plan.stats.SecondaryRunBuild = time.Since(phaseStart)
 		}
-		direct.uniqueValueRootPlans = directBufferedUniqueValueRootPlans(plan.allUniqueProbeRuns, runtimes)
-		for _, uniquePlan := range direct.uniqueValueRootPlans {
-			direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, int64(uniquePlan.keyBytes))
-		}
-		plan.stats.SecondaryRunBuild = time.Since(phaseStart)
 	}
 	plan.directBufferedInsert = direct
 	return nil
@@ -1794,6 +1875,13 @@ func (p insertBatchPlanner) directBufferedIndexStateRootEntries(items []insertBa
 		return nil, nil
 	}
 	order := sortedItemOrderByKey(items, func(item *insertBatchItem) []byte { return item.id })
+	return p.directBufferedIndexStateRootEntriesWithOrder(items, order, runtimes)
+}
+
+func (p insertBatchPlanner) directBufferedIndexStateRootEntriesWithOrder(items []insertBatchItem, order []int, runtimes []indexRuntime) ([]directBufferedRootEntry, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
 	counts := make([]int, len(items))
 	valueBytes := 0
 	for i := range items {
@@ -1837,68 +1925,124 @@ func (p insertBatchPlanner) singleDirectBufferedIndexStateRootEntry(item *insert
 	}, len(item.id) + len(value), nil
 }
 
+func (p insertBatchPlanner) buildDirectBufferedSecondaryRootPlan(items []insertBatchItem, runtimeIdx int, rt indexRuntime) (directBufferedSecondaryRootPlan, CollectionSecondaryRunStats, bool, error) {
+	runStart := time.Now()
+	entryCount, keyBytes, alreadySorted, err := secondaryEntryOrderStats(items, runtimeIdx, nil)
+	if err != nil {
+		return directBufferedSecondaryRootPlan{}, CollectionSecondaryRunStats{}, false, err
+	}
+	runStats := CollectionSecondaryRunStats{
+		IndexName:     rt.def.name,
+		Entries:       entryCount,
+		KeyBytes:      keyBytes,
+		AlreadySorted: alreadySorted,
+	}
+	if entryCount == 0 {
+		runStats.Build = time.Since(runStart)
+		return directBufferedSecondaryRootPlan{}, runStats, false, nil
+	}
+	rootName := rt.secondaryRootName
+	if rootName == "" {
+		rootName = collectionSecondaryRootName(p.collection, rt.def.name)
+	}
+	secondaryPlan := directBufferedSecondaryRootPlan{
+		rootName:   rootName,
+		entries:    make([]directBufferedSecondaryRootEntry, 0, entryCount),
+		arena:      make([]byte, 0, keyBytes),
+		indexName:  rt.def.name,
+		valueType:  rt.def.valueType,
+		unique:     rt.def.unique,
+		sets:       entryCount,
+		keyBytes:   keyBytes,
+		runtimeIdx: runtimeIdx,
+	}
+	for i := range items {
+		for _, encoded := range items[i].state.valuesAt(runtimeIdx) {
+			var key []byte
+			secondaryPlan.arena, key, err = appendIndexEntryKeyForValueType(secondaryPlan.arena, rt.def.valueType, encoded, items[i].id)
+			if err != nil {
+				return directBufferedSecondaryRootPlan{}, CollectionSecondaryRunStats{}, false, err
+			}
+			secondaryPlan.entries = append(secondaryPlan.entries, directBufferedSecondaryRootEntry{key: key})
+		}
+	}
+	runStats.Build = time.Since(runStart)
+	return secondaryPlan, runStats, true, nil
+}
+
 func (p insertBatchPlanner) directBufferedSecondaryRootPlans(items []insertBatchItem, runtimes []indexRuntime, stats *CollectionInsertStats) ([]directBufferedSecondaryRootPlan, int64, error) {
 	if len(items) == 0 || len(runtimes) == 0 {
 		return nil, 0, nil
 	}
+	if len(runtimes) >= 2 && len(items) >= 2048 && runtime.GOMAXPROCS(0) > 1 {
+		type secPlanResult struct {
+			plan     directBufferedSecondaryRootPlan
+			runStats CollectionSecondaryRunStats
+			hasPlan  bool
+			err      error
+		}
+		results := make([]secPlanResult, len(runtimes))
+		var wg sync.WaitGroup
+		for runtimeIdx := 1; runtimeIdx < len(runtimes); runtimeIdx++ {
+			wg.Add(1)
+			go func(idx int, rt indexRuntime) {
+				defer wg.Done()
+				plan, runStats, hasPlan, err := p.buildDirectBufferedSecondaryRootPlan(items, idx, rt)
+				results[idx] = secPlanResult{plan: plan, runStats: runStats, hasPlan: hasPlan, err: err}
+			}(runtimeIdx, runtimes[runtimeIdx])
+		}
+		plan0, runStats0, hasPlan0, err0 := p.buildDirectBufferedSecondaryRootPlan(items, 0, runtimes[0])
+		results[0] = secPlanResult{plan: plan0, runStats: runStats0, hasPlan: hasPlan0, err: err0}
+		wg.Wait()
+		plans := make([]directBufferedSecondaryRootPlan, 0, len(runtimes))
+		var stagedBytes int64
+		for i := range results {
+			if results[i].err != nil {
+				return nil, 0, results[i].err
+			}
+			if stats != nil {
+				stats.SecondaryRuns = append(stats.SecondaryRuns, results[i].runStats)
+			}
+			if !results[i].hasPlan {
+				continue
+			}
+			if stats != nil {
+				stats.SecondaryEntries += results[i].runStats.Entries
+				stats.SecondaryKeyBytes += results[i].runStats.KeyBytes
+				if results[i].runStats.AlreadySorted {
+					stats.SecondarySortedRuns++
+				} else {
+					stats.SecondaryUnsortedRuns++
+				}
+			}
+			stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(results[i].runStats.KeyBytes))
+			plans = append(plans, results[i].plan)
+		}
+		return plans, stagedBytes, nil
+	}
 	plans := make([]directBufferedSecondaryRootPlan, 0, len(runtimes))
 	var stagedBytes int64
-	for runtimeIdx, runtime := range runtimes {
-		runStart := time.Now()
-		entryCount, keyBytes, alreadySorted, err := secondaryEntryOrderStats(items, runtimeIdx, nil)
+	for runtimeIdx, rt := range runtimes {
+		secondaryPlan, runStats, hasPlan, err := p.buildDirectBufferedSecondaryRootPlan(items, runtimeIdx, rt)
 		if err != nil {
 			return nil, 0, err
 		}
-		runStats := CollectionSecondaryRunStats{
-			IndexName:     runtime.def.name,
-			Entries:       entryCount,
-			KeyBytes:      keyBytes,
-			AlreadySorted: alreadySorted,
-		}
-		if entryCount == 0 {
-			runStats.Build = time.Since(runStart)
-			if stats != nil {
-				stats.SecondaryRuns = append(stats.SecondaryRuns, runStats)
-			}
-			continue
-		}
-		rootName := runtime.secondaryRootName
-		if rootName == "" {
-			rootName = collectionSecondaryRootName(p.collection, runtime.def.name)
-		}
-		secondaryPlan := directBufferedSecondaryRootPlan{
-			rootName:   rootName,
-			entries:    make([]directBufferedSecondaryRootEntry, 0, entryCount),
-			arena:      make([]byte, 0, keyBytes),
-			indexName:  runtime.def.name,
-			valueType:  runtime.def.valueType,
-			unique:     runtime.def.unique,
-			sets:       entryCount,
-			keyBytes:   keyBytes,
-			runtimeIdx: runtimeIdx,
-		}
-		for i := range items {
-			for _, encoded := range items[i].state.valuesAt(runtimeIdx) {
-				var key []byte
-				secondaryPlan.arena, key, err = appendIndexEntryKeyForValueType(secondaryPlan.arena, runtime.def.valueType, encoded, items[i].id)
-				if err != nil {
-					return nil, 0, err
-				}
-				secondaryPlan.entries = append(secondaryPlan.entries, directBufferedSecondaryRootEntry{key: key})
-			}
-		}
-		runStats.Build = time.Since(runStart)
 		if stats != nil {
 			stats.SecondaryRuns = append(stats.SecondaryRuns, runStats)
-			stats.SecondaryEntries += entryCount
-			stats.SecondaryKeyBytes += keyBytes
-			if alreadySorted {
+		}
+		if !hasPlan {
+			continue
+		}
+		if stats != nil {
+			stats.SecondaryEntries += runStats.Entries
+			stats.SecondaryKeyBytes += runStats.KeyBytes
+			if runStats.AlreadySorted {
 				stats.SecondarySortedRuns++
 			} else {
 				stats.SecondaryUnsortedRuns++
 			}
 		}
-		stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(keyBytes))
+		stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, int64(runStats.KeyBytes))
 		plans = append(plans, secondaryPlan)
 	}
 	return plans, stagedBytes, nil
@@ -2132,191 +2276,299 @@ func (p insertBatchPlanner) buildIndexStateRun(items []insertBatchItem, order []
 	}, nil
 }
 
-func (p insertBatchPlanner) emitSecondaryRuns(plan *insertBatchPlan, items []insertBatchItem, runtimes []indexRuntime, documentIDOrder []int) error {
-	for runtimeIdx, runtime := range runtimes {
-		runStart := time.Now()
-		entryCount, keyBytes, alreadySorted, err := secondaryEntryOrderStats(items, runtimeIdx, nil)
+func (p insertBatchPlanner) buildSingleSecondaryRun(scratch *insertBatchPlanScratch, items []insertBatchItem, runtimeIdx int, rt indexRuntime, documentIDOrder []int) (collectionRootRun, CollectionSecondaryRunStats, bool, error) {
+	runStart := time.Now()
+	entryCount, keyBytes, alreadySorted, err := secondaryEntryOrderStats(items, runtimeIdx, nil)
+	if err != nil {
+		return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+	}
+	emitOrder := []int(nil)
+	if !alreadySorted && documentIDOrder != nil {
+		entryCount, keyBytes, alreadySorted, err = secondaryEntryOrderStats(items, runtimeIdx, documentIDOrder)
 		if err != nil {
-			return err
+			return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
 		}
-		emitOrder := []int(nil)
-		if !alreadySorted && documentIDOrder != nil {
-			entryCount, keyBytes, alreadySorted, err = secondaryEntryOrderStats(items, runtimeIdx, documentIDOrder)
-			if err != nil {
-				return err
-			}
-			emitOrder = documentIDOrder
-		}
-		runStats := CollectionSecondaryRunStats{
-			IndexName:     runtime.def.name,
-			Entries:       entryCount,
-			KeyBytes:      keyBytes,
-			AlreadySorted: alreadySorted,
-		}
-		if entryCount == 0 {
-			runStats.Build = time.Since(runStart)
-			plan.stats.SecondaryRuns = append(plan.stats.SecondaryRuns, runStats)
-			continue
-		}
-		if alreadySorted {
-			table := newCollectionRunTable(entryCount)
-			arenaIdx := -1
-			if plan.scratch != nil {
-				arenaIdx = plan.scratch.nextSecondaryArena
-			}
-			keyArena := plan.scratch.allocSecondaryKeyArena(keyBytes)
-			itemPos := 0
-			valuePos := 0
-			if err := applyCollectionRunEntries(table, entryCount, func(_ int) (key, value []byte, err error) {
-				for itemPos < len(items) {
-					idx := orderedItemIndex(emitOrder, itemPos)
-					values := items[idx].state.valuesAt(runtimeIdx)
-					if valuePos < len(values) {
-						encoded := values[valuePos]
-						valuePos++
-						keyArena, key, err = appendIndexEntryKeyForValueType(keyArena, runtime.def.valueType, encoded, items[idx].id)
-						return key, nil, err
-					}
-					itemPos++
-					valuePos = 0
-				}
-				return nil, nil, errors.New("collections: secondary index entry count mismatch")
-			}); err != nil {
-				plan.scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
-				return err
-			}
-			plan.scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
-			table.Freeze()
-			run := collectionRootRun{
-				name:            p.collection + "/index/" + runtime.def.name,
-				kind:            collectionRootSecondary,
-				indexName:       runtime.def.name,
-				indexValueType:  runtime.def.valueType,
-				table:           table,
-				storagePolicy:   runtime.def.storagePolicy,
-				emptyValuesOnly: true,
-			}
-			if err := p.maybePrebuildUniqueValueRun(&run, runtime.def.unique); err != nil {
-				resetCollectionRunTable(table)
-				resetCollectionRunTables(plan.runs)
-				return err
-			}
-			plan.runs = append(plan.runs, run)
-			runStats.Build = time.Since(runStart)
-			plan.stats.SecondaryRuns = append(plan.stats.SecondaryRuns, runStats)
-			plan.stats.SecondaryEntries += entryCount
-			plan.stats.SecondaryKeyBytes += keyBytes
-			plan.stats.SecondarySortedRuns++
-			continue
-		}
-
-		if table, ok, err := p.emitGroupedSecondaryRunTableWithScratch(plan.scratch, items, runtimeIdx, runtime.def.name, runtime.def.valueType, documentIDOrder, entryCount, keyBytes); err != nil {
-			resetCollectionRunTables(plan.runs)
-			return err
-		} else if ok {
-			run := collectionRootRun{
-				name:            p.collection + "/index/" + runtime.def.name,
-				kind:            collectionRootSecondary,
-				indexName:       runtime.def.name,
-				indexValueType:  runtime.def.valueType,
-				table:           table,
-				storagePolicy:   runtime.def.storagePolicy,
-				emptyValuesOnly: true,
-			}
-			if err := p.maybePrebuildUniqueValueRun(&run, runtime.def.unique); err != nil {
-				resetCollectionRunTable(table)
-				resetCollectionRunTables(plan.runs)
-				return err
-			}
-			plan.runs = append(plan.runs, run)
-			runStats.Build = time.Since(runStart)
-			plan.stats.SecondaryRuns = append(plan.stats.SecondaryRuns, runStats)
-			plan.stats.SecondaryEntries += entryCount
-			plan.stats.SecondaryKeyBytes += keyBytes
-			plan.stats.SecondaryUnsortedRuns++
-			continue
-		}
-
-		var keys [][]byte
-		if plan.scratch != nil && cap(plan.scratch.secondaryKeys) >= entryCount {
-			keys = plan.scratch.secondaryKeys[:0]
-		} else {
-			keys = make([][]byte, 0, entryCount)
-		}
+		emitOrder = documentIDOrder
+	}
+	runStats := CollectionSecondaryRunStats{
+		IndexName:     rt.def.name,
+		Entries:       entryCount,
+		KeyBytes:      keyBytes,
+		AlreadySorted: alreadySorted,
+	}
+	if entryCount == 0 {
+		runStats.Build = time.Since(runStart)
+		return collectionRootRun{}, runStats, false, nil
+	}
+	if alreadySorted {
+		table := newCollectionRunTable(entryCount)
 		arenaIdx := -1
-		if plan.scratch != nil {
-			arenaIdx = plan.scratch.nextSecondaryArena
+		if scratch != nil {
+			arenaIdx = scratch.nextSecondaryArena
 		}
-		keyArena := plan.scratch.allocSecondaryKeyArena(keyBytes)
-		for i := range items {
-			idx := orderedItemIndex(documentIDOrder, i)
-			for _, encoded := range items[idx].state.valuesAt(runtimeIdx) {
-				var key []byte
-				keyArena, key, err = appendIndexEntryKeyForValueType(keyArena, runtime.def.valueType, encoded, items[idx].id)
-				if err != nil {
-					plan.scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
-					if plan.scratch != nil {
-						clear(keys)
-						plan.scratch.secondaryKeys = keys[:0]
-					}
-					resetCollectionRunTables(plan.runs)
-					return err
+		keyArena := scratch.allocSecondaryKeyArena(keyBytes)
+		itemPos := 0
+		valuePos := 0
+		if err := applyCollectionRunEntries(table, entryCount, func(_ int) (key, value []byte, err error) {
+			for itemPos < len(items) {
+				idx := orderedItemIndex(emitOrder, itemPos)
+				values := items[idx].state.valuesAt(runtimeIdx)
+				if valuePos < len(values) {
+					encoded := values[valuePos]
+					valuePos++
+					keyArena, key, err = appendIndexEntryKeyForValueType(keyArena, rt.def.valueType, encoded, items[idx].id)
+					return key, nil, err
 				}
-				keys = append(keys, key)
+				itemPos++
+				valuePos = 0
 			}
-		}
-		plan.scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
-		if len(keys) == 0 {
-			if plan.scratch != nil {
-				plan.scratch.secondaryKeys = keys[:0]
-			}
-			continue
-		}
-		var radixTmp [][]byte
-		if plan.scratch != nil {
-			radixTmp = plan.scratch.secondaryRadixTmp
-		}
-		radixTmp = sortSecondaryByteKeysRadix(keys, radixTmp)
-		if plan.scratch != nil {
-			plan.scratch.secondaryRadixTmp = radixTmp[:0]
-		}
-		table := newCollectionRunTable(len(keys))
-		if err := applyCollectionRunEntries(table, len(keys), func(i int) (key, value []byte, err error) {
-			return keys[i], nil, nil
+			return nil, nil, errors.New("collections: secondary index entry count mismatch")
 		}); err != nil {
-			if plan.scratch != nil {
-				clear(keys)
-				plan.scratch.secondaryKeys = keys[:0]
-			}
+			scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
 			resetCollectionRunTable(table)
-			resetCollectionRunTables(plan.runs)
-			return err
+			return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
 		}
-		if plan.scratch != nil {
-			clear(keys)
-			plan.scratch.secondaryKeys = keys[:0]
-		}
+		scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
 		table.Freeze()
 		run := collectionRootRun{
-			name:            p.collection + "/index/" + runtime.def.name,
+			name:            p.collection + "/index/" + rt.def.name,
 			kind:            collectionRootSecondary,
-			indexName:       runtime.def.name,
-			indexValueType:  runtime.def.valueType,
+			indexName:       rt.def.name,
+			indexValueType:  rt.def.valueType,
 			table:           table,
-			storagePolicy:   runtime.def.storagePolicy,
+			storagePolicy:   rt.def.storagePolicy,
 			emptyValuesOnly: true,
 		}
-		if err := p.maybePrebuildUniqueValueRun(&run, runtime.def.unique); err != nil {
+		if err := p.maybePrebuildUniqueValueRun(&run, rt.def.unique); err != nil {
 			resetCollectionRunTable(table)
+			return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+		}
+		runStats.Build = time.Since(runStart)
+		return run, runStats, true, nil
+	}
+	if table, ok, err := p.emitGroupedSecondaryRunTableWithScratch(scratch, items, runtimeIdx, rt.def.name, rt.def.valueType, documentIDOrder, entryCount, keyBytes); err != nil {
+		return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+	} else if ok {
+		run := collectionRootRun{
+			name:            p.collection + "/index/" + rt.def.name,
+			kind:            collectionRootSecondary,
+			indexName:       rt.def.name,
+			indexValueType:  rt.def.valueType,
+			table:           table,
+			storagePolicy:   rt.def.storagePolicy,
+			emptyValuesOnly: true,
+		}
+		if err := p.maybePrebuildUniqueValueRun(&run, rt.def.unique); err != nil {
+			resetCollectionRunTable(table)
+			return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+		}
+		runStats.Build = time.Since(runStart)
+		return run, runStats, true, nil
+	}
+	var keys [][]byte
+	if scratch != nil && cap(scratch.secondaryKeys) >= entryCount {
+		keys = scratch.secondaryKeys[:0]
+	} else {
+		keys = make([][]byte, 0, entryCount)
+	}
+	arenaIdx := -1
+	if scratch != nil {
+		arenaIdx = scratch.nextSecondaryArena
+	}
+	keyArena := scratch.allocSecondaryKeyArena(keyBytes)
+	for i := range items {
+		idx := orderedItemIndex(documentIDOrder, i)
+		for _, encoded := range items[idx].state.valuesAt(runtimeIdx) {
+			var key []byte
+			keyArena, key, err = appendIndexEntryKeyForValueType(keyArena, rt.def.valueType, encoded, items[idx].id)
+			if err != nil {
+				scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
+				if scratch != nil {
+					clear(keys)
+					scratch.secondaryKeys = keys[:0]
+				}
+				return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+			}
+			keys = append(keys, key)
+		}
+	}
+	scratch.saveSecondaryKeyArena(arenaIdx, keyArena)
+	if len(keys) == 0 {
+		if scratch != nil {
+			scratch.secondaryKeys = keys[:0]
+		}
+		runStats.Build = time.Since(runStart)
+		return collectionRootRun{}, runStats, false, nil
+	}
+	var radixTmp [][]byte
+	if scratch != nil {
+		radixTmp = scratch.secondaryRadixTmp
+	}
+	radixTmp = sortSecondaryByteKeysRadix(keys, radixTmp)
+	if scratch != nil {
+		scratch.secondaryRadixTmp = radixTmp[:0]
+	}
+	table := newCollectionRunTable(len(keys))
+	if err := applyCollectionRunEntries(table, len(keys), func(i int) (key, value []byte, err error) {
+		return keys[i], nil, nil
+	}); err != nil {
+		if scratch != nil {
+			clear(keys)
+			scratch.secondaryKeys = keys[:0]
+		}
+		resetCollectionRunTable(table)
+		return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+	}
+	if scratch != nil {
+		clear(keys)
+		scratch.secondaryKeys = keys[:0]
+	}
+	table.Freeze()
+	run := collectionRootRun{
+		name:            p.collection + "/index/" + rt.def.name,
+		kind:            collectionRootSecondary,
+		indexName:       rt.def.name,
+		indexValueType:  rt.def.valueType,
+		table:           table,
+		storagePolicy:   rt.def.storagePolicy,
+		emptyValuesOnly: true,
+	}
+	if err := p.maybePrebuildUniqueValueRun(&run, rt.def.unique); err != nil {
+		resetCollectionRunTable(table)
+		return collectionRootRun{}, CollectionSecondaryRunStats{}, false, err
+	}
+	runStats.Build = time.Since(runStart)
+	return run, runStats, true, nil
+}
+
+func (p insertBatchPlanner) emitSecondaryRuns(plan *insertBatchPlan, items []insertBatchItem, runtimes []indexRuntime, documentIDOrder []int) error {
+	if len(runtimes) >= 2 && len(items) >= 2048 && runtime.GOMAXPROCS(0) > 1 {
+		type secRunResult struct {
+			run      collectionRootRun
+			runStats CollectionSecondaryRunStats
+			hasRun   bool
+			err      error
+			scratch  insertBatchPlanScratch
+		}
+		results := make([]secRunResult, len(runtimes))
+		baseArenaIdx := 0
+		if plan.scratch != nil {
+			baseArenaIdx = plan.scratch.nextSecondaryArena
+			needArenas := baseArenaIdx + len(runtimes)
+			if len(plan.scratch.secondaryKeyArenas) < needArenas {
+				grown := make([][]byte, needArenas)
+				copy(grown, plan.scratch.secondaryKeyArenas)
+				plan.scratch.secondaryKeyArenas = grown
+			}
+			plan.scratch.nextSecondaryArena = needArenas
+			if len(plan.scratch.secondaryWorkerScratch) < len(runtimes) {
+				grown := make([]secondaryRunWorkerScratch, len(runtimes))
+				copy(grown, plan.scratch.secondaryWorkerScratch)
+				plan.scratch.secondaryWorkerScratch = grown
+			}
+			for i := range runtimes {
+				ws := &plan.scratch.secondaryWorkerScratch[i]
+				results[i].scratch = insertBatchPlanScratch{
+					groupedItemBucket:  ws.groupedItemBucket,
+					groupedEntryItems:  ws.groupedEntryItems,
+					groupedOrder:       ws.groupedOrder,
+					secondaryKeyArenas: plan.scratch.secondaryKeyArenas[baseArenaIdx+i : baseArenaIdx+i+1 : baseArenaIdx+i+1],
+					secondaryKeys:      ws.secondaryKeys,
+					secondaryRadixTmp:  ws.secondaryRadixTmp,
+				}
+			}
+		}
+		var wg sync.WaitGroup
+		for runtimeIdx := 1; runtimeIdx < len(runtimes); runtimeIdx++ {
+			wg.Add(1)
+			go func(idx int, rt indexRuntime) {
+				defer wg.Done()
+				var ws *insertBatchPlanScratch
+				if plan.scratch != nil {
+					ws = &results[idx].scratch
+				}
+				run, runStats, hasRun, err := p.buildSingleSecondaryRun(ws, items, idx, rt, documentIDOrder)
+				results[idx].run = run
+				results[idx].runStats = runStats
+				results[idx].hasRun = hasRun
+				results[idx].err = err
+			}(runtimeIdx, runtimes[runtimeIdx])
+		}
+		var ws0 *insertBatchPlanScratch
+		if plan.scratch != nil {
+			ws0 = &results[0].scratch
+		}
+		run0, runStats0, hasRun0, err0 := p.buildSingleSecondaryRun(ws0, items, 0, runtimes[0], documentIDOrder)
+		results[0].run = run0
+		results[0].runStats = runStats0
+		results[0].hasRun = hasRun0
+		results[0].err = err0
+		wg.Wait()
+		if plan.scratch != nil {
+			for i := range results {
+				s := &results[i].scratch
+				ws := &plan.scratch.secondaryWorkerScratch[i]
+				ws.groupedItemBucket = s.groupedItemBucket
+				ws.groupedEntryItems = s.groupedEntryItems
+				ws.groupedOrder = s.groupedOrder
+				ws.secondaryKeys = s.secondaryKeys
+				ws.secondaryRadixTmp = s.secondaryRadixTmp
+				if len(s.secondaryKeyArenas) > 0 {
+					plan.scratch.secondaryKeyArenas[baseArenaIdx+i] = s.secondaryKeyArenas[0]
+				}
+			}
+		}
+		var firstErr error
+		for i := range results {
+			if results[i].err != nil {
+				firstErr = results[i].err
+				break
+			}
+		}
+		if firstErr != nil {
+			for i := range results {
+				if results[i].hasRun {
+					resetCollectionRunTable(results[i].run.table)
+					resetCollectionRunTable(results[i].run.uniqueValueTable)
+				}
+			}
+			resetCollectionRunTables(plan.runs)
+			return firstErr
+		}
+		for i := range results {
+			plan.stats.SecondaryRuns = append(plan.stats.SecondaryRuns, results[i].runStats)
+			if !results[i].hasRun {
+				continue
+			}
+			plan.runs = append(plan.runs, results[i].run)
+			plan.stats.SecondaryEntries += results[i].runStats.Entries
+			plan.stats.SecondaryKeyBytes += results[i].runStats.KeyBytes
+			if results[i].runStats.AlreadySorted {
+				plan.stats.SecondarySortedRuns++
+			} else {
+				plan.stats.SecondaryUnsortedRuns++
+			}
+		}
+		return nil
+	}
+	for runtimeIdx, rt := range runtimes {
+		run, runStats, hasRun, err := p.buildSingleSecondaryRun(plan.scratch, items, runtimeIdx, rt, documentIDOrder)
+		if err != nil {
 			resetCollectionRunTables(plan.runs)
 			return err
 		}
-		plan.runs = append(plan.runs, run)
-		runStats.Build = time.Since(runStart)
 		plan.stats.SecondaryRuns = append(plan.stats.SecondaryRuns, runStats)
-		plan.stats.SecondaryEntries += entryCount
-		plan.stats.SecondaryKeyBytes += keyBytes
-		plan.stats.SecondaryUnsortedRuns++
+		if !hasRun {
+			continue
+		}
+		plan.runs = append(plan.runs, run)
+		plan.stats.SecondaryEntries += runStats.Entries
+		plan.stats.SecondaryKeyBytes += runStats.KeyBytes
+		if runStats.AlreadySorted {
+			plan.stats.SecondarySortedRuns++
+		} else {
+			plan.stats.SecondaryUnsortedRuns++
+		}
 	}
 	return nil
 }
