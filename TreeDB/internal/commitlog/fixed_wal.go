@@ -29,7 +29,7 @@ const (
 	fixedWALDefaultCapacity         = 4_199_424
 	fixedWALDefaultPhysicalBudget   = 64 << 20
 	fixedWALBulkStreamMinIncoming   = 32 << 10
-	fixedWALBulkSteppingMinIncoming = 128 << 10
+	fixedWALBulkSteppingMinIncoming = 72 << 10
 	fixedWALBulkSteppingFastMin     = 512 << 10
 	fixedWALBulkSteppingMinFrames   = 8
 	fixedWALReadBufferSize          = 64 << 10
@@ -566,11 +566,11 @@ func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRota
 			if err != nil {
 				return fixedWALSizePlan{}, err
 			}
-			// Compressed bulk frames (>=128 KiB, e.g. 130-650 KiB batches) and
+			// Compressed bulk frames (>=72 KiB, e.g. 80-650 KiB v4/v6 batches) and
 			// multi-MiB frames quickly churn through small containers, adding
 			// extra zero-fill + fsync + directory sync barriers that contend
 			// with concurrent group-commit fdatasync.
-			// - For >=128 KiB frames on the initial 4 MiB container, skip 8 MiB
+			// - For >=72 KiB frames on the initial 4 MiB container, skip 8 MiB
 			//   straight to 16 MiB (4 -> 16 -> 32 -> 64 MiB).
 			// - For >=512 KiB frames, step by 4x on each pressure rotation
 			//   (4 -> 16 -> 64 MiB), quantized to exact powers of two so

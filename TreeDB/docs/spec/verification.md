@@ -5280,7 +5280,7 @@ headroom is exhausted. These controls do not activate unconverted collections.
   prefixes and checks the LSN after Close and reopen.
   `TestFixedWALPressureCapPreservesAtomicFrame` checks a frame larger than the
   ceiling and a later return to the normal bound.
-- `TestFixedWALBulkStreamPolicy`, `TestProductionHybridFixedToStreamRotationAndReopen`, and `TestProductionDurableBulkStaysFixedWithAheadAdoption` verify the durability-split bulk rotation policy: relaxed bulk rotations switch to `bulk_pressure_stream` without fixed ahead reserves, durable bulk writes within the 64 MiB physical budget remain on pre-initialized fixed containers with `dataOnlySync` and early ahead-reserve adoption, and oversized atomic durable frames above the physical budget fall back to stream.
+- `TestFixedWALBulkStreamPolicy`, `TestFixedWALBulkPressureSteppingAndAheadAdoption` (72 KiB bulk stepping `4 -> 16 -> 32 -> 64 MiB`), `TestProductionHybridFixedToStreamRotationAndReopen`, and `TestProductionDurableBulkStaysFixedWithAheadAdoption` verify the durability-split bulk rotation policy: relaxed bulk rotations switch to `bulk_pressure_stream` without fixed ahead reserves, durable bulk writes within the 64 MiB physical budget remain on pre-initialized fixed containers with `dataOnlySync` and early ahead-reserve adoption, and oversized atomic durable frames above the physical budget fall back to stream.
 - `TestFixedWALReopenLargerTargetRotatesAtPhysicalCapacity` and
   `TestFixedWALReopenPhysicalCapacityIncludesBufferedFrames` preserve occupied
   header capacity and include accepted, buffered frames in the fit decision.

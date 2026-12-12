@@ -158,11 +158,11 @@ func TestFixedWALBulkPressureSteppingAndAheadAdoption(t *testing.T) {
 			t.Fatalf("sub-threshold incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, 2*fixedWALDefaultCapacity, err)
 		}
 	}
-	// Compressed bulk frames (>=128 KiB) skip 8 MiB on the initial 4 MiB container
+	// Compressed bulk frames (>=72 KiB) skip 8 MiB on the initial 4 MiB container
 	// (4 -> 16 -> 32 -> 64 MiB), >=512 KiB frames step 4x (4 -> 16 -> 64 MiB),
 	// and tiny interleaved barrier frames inherit the same plan via maxIncoming.
 	wantStep1 := int64(4 * fixedWALDefaultCapacity)
-	for _, incoming := range []int64{133 << 10, 256 << 10, 646 << 10} {
+	for _, incoming := range []int64{80 << 10, 133 << 10, 256 << 10, 646 << 10} {
 		plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming)
 		if err != nil || plan.capacity != wantStep1 {
 			t.Fatalf("compressed bulk incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, wantStep1, err)
