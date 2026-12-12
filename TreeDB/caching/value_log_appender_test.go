@@ -855,19 +855,21 @@ func TestLeafLogAppendAuxLaneConfiguresPrepWorkersAndClosesCleanly(t *testing.T)
 		t.Fatalf("aux leaf-log lane 2 vlogPrepMaxWorkers=%d, want >= 2", max2)
 	}
 
-	// Verify off-lock block preparation works for outer-leaf lanes even below
-	// the parallel worker threshold (2 small 4 KiB records).
-	records := []valuelog.Record{
-		{RID: 1, Value: bytes.Repeat([]byte("leaf-page-payload-"), 220)},
-		{RID: 2, Value: bytes.Repeat([]byte("leaf-page-payload-"), 220)},
+	// Verify parallel off-lock block preparation activates on auxiliary
+	// outer-leaf lanes for >=128 KiB multi-frame batches (matching &db.leafLog).
+	records := make([]valuelog.Record, 40)
+	rawBytes := 0
+	for i := range records {
+		v := bytes.Repeat([]byte("leaf-page-payload-"), 220)
+		records[i] = valuelog.Record{RID: uint64(i + 1), Value: v}
+		rawBytes += len(v)
 	}
-	rawBytes := len(records[0].Value) + len(records[1].Value)
 	prepared, _, err := db.prepareAppendFrames(
 		l1,
 		0,
 		nil,
 		records,
-		2,
+		8,
 		0,
 		rawBytes,
 		vlogWriteBlock,

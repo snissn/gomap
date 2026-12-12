@@ -18755,10 +18755,9 @@ func (db *DB) prepareAppendFrames(
 	if !dictCompression && !blockCompression {
 		return nil, 0, nil
 	}
-	leafLogOffLockBlock := blockCompression && db.isLeafLogAppendLane(l) && len(records) >= 2
-	if blockCompression && !leafLogOffLockBlock && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
-		// The direct writer owns small/unprepared value-log block batches; avoid
-		// scanning their byte boundaries once here and again during append.
+	if blockCompression && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
+		// The direct writer owns small/unprepared block batches; avoid scanning
+		// their byte boundaries once here and again during append.
 		return nil, 0, nil
 	}
 	if k <= 0 {
@@ -18775,10 +18774,9 @@ func (db *DB) prepareAppendFrames(
 		return nil, 0, nil
 	}
 	useWorkers := db.shouldUseVlogDictPrepWorkers(l, frameCount, rawPayloadBytes)
-	if blockCompression && !useWorkers && !leafLogOffLockBlock {
-		// The writer owns persistent block-compression backoff for value lanes.
-		// Keep small value-lane batches there rather than resetting pooled hints.
-		// Outer-leaf lanes always prepare off-lock to keep Zstd off l.vlogMu.
+	if blockCompression && !useWorkers {
+		// The writer owns persistent block-compression backoff. Keep small batches
+		// there rather than resetting pooled-preparer hints between calls.
 		return nil, 0, nil
 	}
 	prepStart := time.Now()
