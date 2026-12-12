@@ -433,8 +433,39 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		return nil, err
 	}
 	tempCharge := tempRowCharge
+	var (
+		asyncPrimaryDone     chan struct{}
+		asyncPrebuiltPrimary *memtable.COWPrebuiltBulk
+		asyncPrimaryJoined   bool
+		asyncPrimaryAdmitted uint64
+	)
+	releaseOptionalAsyncPrimary := func() bool {
+		if asyncPrimaryAdmitted == 0 {
+			return false
+		}
+		if asyncPrimaryDone != nil && !asyncPrimaryJoined {
+			<-asyncPrimaryDone
+			asyncPrimaryJoined = true
+		}
+		asyncPrebuiltPrimary = nil
+		if asyncPrimaryAdmitted <= p.charge {
+			nextCharge := p.charge - asyncPrimaryAdmitted
+			if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
+				p.charge = nextCharge
+			}
+		}
+		asyncPrimaryAdmitted = 0
+		return true
+	}
+	admitMandatory := func(bytes uint64) error {
+		err := p.admit(bytes)
+		if err != nil && errors.Is(err, memtable.ErrCOWCapacity) && releaseOptionalAsyncPrimary() {
+			err = p.admit(bytes)
+		}
+		return err
+	}
 	admitTemp := func(bytes uint64) error {
-		if err := p.admit(bytes); err != nil {
+		if err := admitMandatory(bytes); err != nil {
 			return err
 		}
 		tempCharge += bytes
@@ -626,17 +657,14 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	}()
 
 	var (
-		direct               *directBufferedInsertPlan
-		primary              []memtable.COWMutation
-		asyncPrimaryDone     chan struct{}
-		asyncPrebuiltPrimary *memtable.COWPrebuiltBulk
-		asyncPrimaryJoined   bool
-		additional           []nativeJSONDomainChange
-		effects              []txnhistory.Effect
-		dependencies         []txnhistory.Dependency
-		uniqueChecks         []nativeBulkUniqueCheck
-		primaryPolicy        backenddb.OrderedRootStoragePolicy
-		changed              []preparedBatchUpdate
+		direct        *directBufferedInsertPlan
+		primary       []memtable.COWMutation
+		additional    []nativeJSONDomainChange
+		effects       []txnhistory.Effect
+		dependencies  []txnhistory.Dependency
+		uniqueChecks  []nativeBulkUniqueCheck
+		primaryPolicy backenddb.OrderedRootStoragePolicy
+		changed       []preparedBatchUpdate
 	)
 	primaryNS := txnhistory.Namespace{
 		Kind:           txnhistory.CollectionNamespace,
@@ -725,6 +753,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
 				extraCharge := payloadCharge + sliceCharge
 				if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
+					asyncPrimaryAdmitted = extraCharge
 					asyncPrimaryDone = make(chan struct{})
 					go func(entries []memtable.COWMutation, charge uint64) {
 						defer close(asyncPrimaryDone)
@@ -835,14 +864,14 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 					}
 					for _, index := range meta.Indexes {
 						if !scalar && (index.MultiKey || meta.Options.AllowArrayValuesInIndex) {
-							if err = admitNativeInsertArray(len(doc), uint64(unsafe.Sizeof([]byte{})), p.admit); err != nil {
+							if err = admitNativeInsertArray(len(doc), uint64(unsafe.Sizeof([]byte{})), admitMandatory); err != nil {
 								return nil, err
 							}
 						}
 					}
 				}
 			}
-			if err = p.admit(parserScratchCharge); err != nil {
+			if err = admitMandatory(parserScratchCharge); err != nil {
 				if simpleBSON && errors.Is(err, memtable.ErrCOWCapacity) {
 					// Conservative O(1) upper bound exceeded available capacity; fall
 					// back to the standard per-document prepareValidation path so
@@ -930,7 +959,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		if err != nil {
 			return nil, err
 		}
-		if err = p.admit(planCharge); err != nil {
+		if err = admitMandatory(planCharge); err != nil {
 			return nil, err
 		}
 		direct, err = buildNativeCRUDFinalPlanWithRootNames(name, planner.primaryRoot, planner.indexStateRoot, plannerOpts, runtimes, changed, stateEntries, roots)
@@ -1018,15 +1047,15 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 		}
 
-		if asyncPrimaryDone != nil {
+		if asyncPrimaryDone != nil && !asyncPrimaryJoined {
 			<-asyncPrimaryDone
 			asyncPrimaryJoined = true
 		}
 		if len(primary) != len(direct.primaryEntries) {
+			releaseOptionalAsyncPrimary()
 			primary = make([]memtable.COWMutation, len(direct.primaryEntries))
-			asyncPrebuiltPrimary = nil
 		}
-		additional, effects, err = extractNativeInsertEffects(name, incarnation, direct, primary, p.admit, meta)
+		additional, effects, err = extractNativeInsertEffects(name, incarnation, direct, primary, admitMandatory, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -1036,16 +1065,16 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			tplDepCount = len(tplResolver.depKeys)
 		}
 		if uniqueDepCount+tplDepCount > 0 {
-			if err = admitNativeInsertArray(uniqueDepCount+tplDepCount, uint64(unsafe.Sizeof(txnhistory.Dependency{})), p.admit); err != nil {
+			if err = admitNativeInsertArray(uniqueDepCount+tplDepCount, uint64(unsafe.Sizeof(txnhistory.Dependency{})), admitMandatory); err != nil {
 				return nil, err
 			}
 		}
 		if uniqueDepCount > 0 {
-			if err = admitNativeInsertArray(uniqueRuns, uint64(unsafe.Sizeof(nativeBulkUniqueCheck{})), p.admit); err != nil {
+			if err = admitNativeInsertArray(uniqueRuns, uint64(unsafe.Sizeof(nativeBulkUniqueCheck{})), admitMandatory); err != nil {
 				return nil, err
 			}
 			if uniqueEndBytes > 0 {
-				if err = p.admit(memtable.COWAllocationCharge(uniqueEndBytes)); err != nil {
+				if err = admitMandatory(memtable.COWAllocationCharge(uniqueEndBytes)); err != nil {
 					return nil, err
 				}
 			}
@@ -1203,7 +1232,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 		}
 		if !useCompressed {
-			if err = p.admit(payloadCharge); err != nil {
+			if err = admitMandatory(payloadCharge); err != nil {
 				return nil, err
 			}
 			if payloadSize <= nativeBulkWALPayloadPoolMaxCap {
