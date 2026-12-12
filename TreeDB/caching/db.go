@@ -2827,11 +2827,11 @@ func (db *DB) syncDeferredRotatedValueLogMuHeld(l *lane, syncPath valueLogSyncPa
 	return nil
 }
 
-func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) error {
+func (db *DB) flushPendingValueLogLanes(syncLanes bool, syncPath valueLogSyncPath) error {
 	if db == nil {
 		return nil
 	}
-	actualSync := sync && !db.relaxedSync
+	actualSync := syncLanes && !db.relaxedSync
 	flushLane := func(l *lane) error {
 		if !l.vlogDirty.Load() && !(actualSync && (l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load())) {
 			return nil
@@ -2865,17 +2865,41 @@ func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) er
 		l.vlogMu.Unlock()
 		return err
 	}
+	var pendingInline [16]*lane
+	pending := pendingInline[:0]
 	for i := range db.lanes {
-		if err := flushLane(&db.lanes[i]); err != nil {
-			return err
+		l := &db.lanes[i]
+		if l.vlogDirty.Load() || (actualSync && (l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load())) {
+			pending = append(pending, l)
 		}
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if err := flushLane(l); err != nil {
-			return err
+		if l != nil && (l.vlogDirty.Load() || (actualSync && (l.vlogSyncPending.Load() || l.vlogDeferredRotationSyncPending.Load()))) {
+			pending = append(pending, l)
 		}
 	}
-	return nil
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(pending) == 1 || durabilitycut.Enabled() {
+		for _, l := range pending {
+			if err := flushLane(l); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	errs := make([]error, len(pending))
+	var wg sync.WaitGroup
+	wg.Add(len(pending))
+	for i, l := range pending {
+		go func(idx int, ln *lane) {
+			defer wg.Done()
+			errs[idx] = flushLane(ln)
+		}(i, l)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (db *DB) checkpointFlushValueLogLanes() error {

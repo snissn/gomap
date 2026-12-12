@@ -983,3 +983,54 @@ func TestCachingValueLogAppenderCoalescesDeferredWritesAndPreservesReadBeforeFlu
 		}
 	}
 }
+
+func TestFlushPendingValueLogLanesParallelMultiLaneFlushAndSync(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             4,
+		ValueLogPointerThreshold: 1,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("cache Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	values := make([][]byte, 64)
+	for i := range values {
+		values[i] = bytes.Repeat([]byte(fmt.Sprintf("parallel-flush-lane-%02d-", i)), 32)
+	}
+	ptrs, err := backend.AppendValueLogValues(values)
+	if err != nil {
+		t.Fatalf("AppendValueLogValues: %v", err)
+	}
+	// Exercise parallel flush (sync=false) followed by parallel sync (sync=true).
+	if err := db.flushPendingValueLogLanes(false, valueLogSyncPathPendingBarrier); err != nil {
+		t.Fatalf("flushPendingValueLogLanes(false): %v", err)
+	}
+	if err := db.flushPendingValueLogLanes(true, valueLogSyncPathCheckpoint); err != nil {
+		t.Fatalf("flushPendingValueLogLanes(true): %v", err)
+	}
+	for i := range db.lanes {
+		if db.lanes[i].vlogDirty.Load() || db.lanes[i].vlogSyncPending.Load() {
+			t.Fatalf("lane %d still dirty/syncPending after parallel flush+sync", i)
+		}
+	}
+	for i, ptr := range ptrs {
+		got, err := db.ReadValueLogRecord(ptr)
+		if err != nil {
+			t.Fatalf("ReadValueLogRecord(%d): %v", i, err)
+		}
+		if !bytes.Equal(got, values[i]) {
+			t.Fatalf("ReadValueLogRecord(%d) mismatch", i)
+		}
+	}
+}
