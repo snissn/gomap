@@ -1172,11 +1172,18 @@ func (w *Writer) PendingBytes() int {
 }
 
 func (w *Writer) Flush() error {
+	if w == nil {
+		return nil
+	}
 	if err := w.stableRotationFailStopError(); err != nil {
 		return err
 	}
 	if err := w.flushNoTrim(); err != nil {
 		return err
+	}
+	if !durabilitycut.Enabled() && w.syncFn == nil && w.f != nil && w.writtenFileBytes > w.writebackBytes {
+		w.writebackBytes = w.writtenFileBytes
+		_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
 	}
 	w.trimTransientScratchBuffers()
 	return nil
