@@ -746,16 +746,14 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			for i := 0; i < n; i++ {
 				origIdx := orderedItemIndex(order, i)
 				item := items[origIdx]
-				changed[i] = preparedBatchUpdate{
-					itemIndex:  i,
-					documentID: item.id,
-					document:   item.document,
-				}
-				primary[i] = memtable.COWMutation{
-					Key:   item.id,
-					Value: item.document,
-					Flags: node.FlagInline,
-				}
+				c := &changed[i]
+				c.itemIndex = i
+				c.documentID = item.id
+				c.document = item.document
+				pm := &primary[i]
+				pm.Key = item.id
+				pm.Value = item.document
+				pm.Flags = node.FlagInline
 			}
 			if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
 				extraCharge := payloadCharge + sliceCharge
@@ -772,11 +770,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			for i := 0; i < n; i++ {
 				origIdx := orderedItemIndex(order, i)
 				item := items[origIdx]
-				changed[i] = preparedBatchUpdate{
-					itemIndex:  i,
-					documentID: item.id,
-					document:   item.document,
-				}
+				c := &changed[i]
+				c.itemIndex = i
+				c.documentID = item.id
+				c.document = item.document
 			}
 		}
 		defer func() {
@@ -1094,11 +1091,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			Key:       []byte(name),
 		}
 		for i := range primary {
-			dependencies[1+i] = txnhistory.Dependency{
-				Namespace: primaryNS,
-				Kind:      txnhistory.PointEffect,
-				Key:       primary[i].Key,
-			}
+			dep := &dependencies[1+i]
+			dep.Namespace = primaryNS
+			dep.Kind = txnhistory.PointEffect
+			dep.Key = primary[i].Key
 		}
 		depOff := 1 + len(primary)
 		if uniqueDepCount > 0 {

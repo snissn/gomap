@@ -145,15 +145,26 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 	primaryNS := namespace(1)
 	if preCollapse {
 		for i, row := range plan.primaryEntries {
-			primary[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
+			pm := &primary[i]
+			pm.Key = row.key
+			pm.Value = row.value
+			pm.Ptr = row.ptr
+			pm.Flags = row.flags
 		}
 		if len(plan.primaryEntries) > 0 {
 			appendCapacityBarrier(primaryNS)
 		}
 	} else {
 		for i, row := range plan.primaryEntries {
-			primary[i] = memtable.COWMutation{Key: row.key, Value: row.value, Ptr: row.ptr, Flags: row.flags}
-			effects[i] = txnhistory.Effect{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: row.key}
+			pm := &primary[i]
+			pm.Key = row.key
+			pm.Value = row.value
+			pm.Ptr = row.ptr
+			pm.Flags = row.flags
+			ef := &effects[i]
+			ef.Namespace = primaryNS
+			ef.Kind = txnhistory.PointEffect
+			ef.Key = row.key
 		}
 	}
 	effectOff := len(primary)
@@ -203,7 +214,9 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 				if row.tombstone {
 					flags = node.FlagTombstone
 				}
-				entries[i] = memtable.COWMutation{Key: row.key, Flags: flags}
+				em := &entries[i]
+				em.Key = row.key
+				em.Flags = flags
 			}
 			appendCapacityBarrier(ns)
 		} else {
@@ -213,8 +226,13 @@ func extractNativeInsertEffectsAndTextPtr(name string, incarnation uint64, plan 
 				if row.tombstone {
 					flags = node.FlagTombstone
 				}
-				entries[i] = memtable.COWMutation{Key: row.key, Flags: flags}
-				dst[i] = txnhistory.Effect{Namespace: ns, Kind: txnhistory.PointEffect, Key: row.key}
+				em := &entries[i]
+				em.Key = row.key
+				em.Flags = flags
+				ef := &dst[i]
+				ef.Namespace = ns
+				ef.Kind = txnhistory.PointEffect
+				ef.Key = row.key
 			}
 			effectOff += n
 		}
