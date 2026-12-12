@@ -1438,6 +1438,9 @@ func (d *cowDeltaTraversal) Current() (COWRecord, bool) {
 	if !d.Ready() {
 		return COWRecord{}, false
 	}
+	if d.winSources&deltaWinBulk != 0 && d.bulk != nil && d.bulk.winRun >= 0 && d.winSources&(deltaWinL0|deltaWinL1) == 0 {
+		return d.bulk.currentRecord(), true
+	}
 	e, ok := d.currentEntry()
 	if !ok {
 		return COWRecord{}, false

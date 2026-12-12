@@ -35,19 +35,29 @@ func cowLogicalSize(keyBytes, payloadBytes int, flags byte) (int64, bool) {
 }
 
 func (d *cowLogicalDelta) replace(keyBytes int, added, removed cowValue) {
-	// Every nonempty cowValue comes from the admitted metadata encoder, which
-	// always contributes at least cowValueMetadataBytes, even for empty values.
+	d.replaceWithRaw(keyBytes, added, false, added != "", removed, false, removed != "")
+}
+
+func (d *cowLogicalDelta) replaceWithRaw(keyBytes int, added cowValue, addedRaw, hasAdded bool, removed cowValue, removedRaw, hasRemoved bool) {
 	var next, previous int64
 	var ok bool
-	if added != "" {
-		next, ok = cowLogicalSize(keyBytes, len(added)-cowValueMetadataBytes, added[24])
+	if hasAdded {
+		if addedRaw {
+			next, ok = cowLogicalSize(keyBytes, len(added), node.FlagInline)
+		} else {
+			next, ok = cowLogicalSize(keyBytes, len(added)-cowValueMetadataBytes, added[24])
+		}
 		if !ok {
 			d.overflow = true
 			return
 		}
 	}
-	if removed != "" {
-		previous, ok = cowLogicalSize(keyBytes, len(removed)-cowValueMetadataBytes, removed[24])
+	if hasRemoved {
+		if removedRaw {
+			previous, ok = cowLogicalSize(keyBytes, len(removed), node.FlagInline)
+		} else {
+			previous, ok = cowLogicalSize(keyBytes, len(removed)-cowValueMetadataBytes, removed[24])
+		}
 		if !ok {
 			d.overflow = true
 			return

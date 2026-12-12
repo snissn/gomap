@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	btree "github.com/snissn/gomap/TreeDB/internal/cowbtree"
+	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 // Bounded tiered sorted-run front buffer for raw (non-ordered) COWWriter /
@@ -32,10 +34,11 @@ const (
 )
 
 type cowBulkRun struct {
-	minKey  string
-	maxKey  string
-	entries []cowDeltaEntry
-	tier    uint8
+	minKey    string
+	maxKey    string
+	entries   []cowDeltaEntry
+	tier      uint8
+	rawInline bool // when true, entries[i].value stores raw FlagInline payload bytes with Ptr=={}, Revision==0
 }
 
 // COWPrebuiltBulk holds an off-gate pre-encoded sorted non-delete bulk run
@@ -49,6 +52,13 @@ type COWPrebuiltBulk struct {
 	sliceCharge   uint64
 	logicalDelta  cowLogicalDelta
 	consumed      atomic.Bool
+	rawInline     bool
+}
+
+// RawInline reports whether the prebuilt bulk run borrows caller-owned inline
+// payload slices without a separate valArena copy.
+func (b *COWPrebuiltBulk) RawInline() bool {
+	return b != nil && b.rawInline
 }
 
 // MeasureCOWPrebuiltBulk validates that entries is eligible for bulk-run
@@ -192,6 +202,124 @@ func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebu
 	}
 }
 
+// BuildCOWPrebuiltBulkOwnedValues builds a zero-copy rawInline COWPrebuiltBulk
+// when the caller transfers immutable ownership of every entry's Value backing
+// buffer (such as a detached wire request body) and every entry is a plain
+// inline value (FlagInline, zero ValuePtr, zero Revision). It avoids allocating
+// and copying valArena while retaining the exact payloadCharge budget bound.
+// Falls back to BuildCOWPrebuiltBulk when any entry requires metadata or zero-copy
+// string aliasing is disabled.
+// ownedBackingBytes, when > 0, is the full capacity of the shared backing
+// buffer (e.g., wire request body) that rawInline aliases would keep alive.
+// Zero-copy adoption proceeds only when cowAllocation(ownedBackingBytes) fits
+// within the value portion of payloadCharge; oversized/reused buffers fall back
+// to BuildCOWPrebuiltBulk so retained memory never exceeds COW budget admission.
+func BuildCOWPrebuiltBulkOwnedValues(entries []COWMutation, payloadCharge, ownedBackingBytes uint64) *COWPrebuiltBulk {
+	if len(entries) == 0 {
+		return nil
+	}
+	if !bytesToStringZeroCopy {
+		return BuildCOWPrebuiltBulk(entries, payloadCharge)
+	}
+	var totalKeyBytes, perKeyAdmitted uint64
+	for i := range entries {
+		e := entries[i]
+		if e.Flags != node.FlagInline || e.Ptr != (page.ValuePtr{}) || e.Revision != 0 {
+			return BuildCOWPrebuiltBulk(entries, payloadCharge)
+		}
+		kLen := uint64(len(e.Key))
+		totalKeyBytes += kLen
+		perKeyAdmitted += cowAllocation(kLen)
+	}
+	keySide := perKeyAdmitted
+	useKeyArena := false
+	if totalKeyBytes > 0 {
+		keyCharge := cowAllocation(totalKeyBytes)
+		if keyCharge <= perKeyAdmitted && keyCharge <= payloadCharge {
+			keySide = keyCharge
+			useKeyArena = true
+		}
+	}
+	if ownedBackingBytes > 0 {
+		backingCharge := cowAllocation(ownedBackingBytes)
+		if keySide > payloadCharge || backingCharge > payloadCharge-keySide {
+			return BuildCOWPrebuiltBulk(entries, payloadCharge)
+		}
+	}
+	var keyArena []byte
+	if useKeyArena {
+		keyArena = make([]byte, totalKeyBytes)
+	}
+	runEntries := make([]cowDeltaEntry, len(entries))
+	keyOff := 0
+	var logicalDelta cowLogicalDelta
+	for i := range entries {
+		e := entries[i]
+		var ownedKey string
+		if keyArena != nil && len(e.Key) > 0 {
+			dst := keyArena[keyOff : keyOff+len(e.Key)]
+			copy(dst, e.Key)
+			keyOff += len(e.Key)
+			ownedKey = bytesToStringNoCopy(dst)
+		} else {
+			ownedKey = string(e.Key)
+		}
+		var rawVal cowValue
+		if len(e.Value) > 0 {
+			rawVal = cowValue(bytesToStringNoCopy(e.Value))
+		}
+		runEntries[i] = cowDeltaEntry{key: ownedKey, value: rawVal}
+		logicalDelta.replaceWithRaw(len(e.Key), rawVal, true, true, "", false, false)
+	}
+	return &COWPrebuiltBulk{
+		entries:       runEntries,
+		minKey:        runEntries[0].key,
+		maxKey:        runEntries[len(runEntries)-1].key,
+		payloadCharge: payloadCharge,
+		sliceCharge:   cowDeltaCharge(len(entries)),
+		logicalDelta:  logicalDelta,
+		rawInline:     true,
+	}
+}
+
+func cowBulkEntriesRawInlineNormalizeCharge(entries []cowDeltaEntry) (uint64, bool) {
+	var total uint64
+	for _, de := range entries {
+		if len(de.value) == 0 {
+			continue
+		}
+		vSize, ok := cowValueSize(len(de.value))
+		if !ok {
+			return 0, false
+		}
+		next, ok := cowAdd(total, cowAllocation(uint64(vSize)))
+		if !ok {
+			return 0, false
+		}
+		total = next
+	}
+	return total, true
+}
+
+func cowBulkRunsRawInlineNormalizeCharge(runs []cowBulkRun) (uint64, bool) {
+	var total uint64
+	for i := range runs {
+		if !runs[i].rawInline {
+			continue
+		}
+		runCharge, ok := cowBulkEntriesRawInlineNormalizeCharge(runs[i].entries)
+		if !ok {
+			return 0, false
+		}
+		next, ok := cowAdd(total, runCharge)
+		if !ok {
+			return 0, false
+		}
+		total = next
+	}
+	return total, true
+}
+
 type cowBulkRuns struct {
 	runs   []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
 	count  int          // sum of len(run.entries) across all runs
@@ -220,12 +348,12 @@ func (b *cowBulkRuns) len() int {
 	return b.count
 }
 
-func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool) {
+func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool, bool) {
 	if b == nil || len(b.runs) == 0 {
-		return cowDeltaEntry{}, false
+		return cowDeltaEntry{}, false, false
 	}
 	if cowKeyCompare(b.maxKey, key) < 0 || cowKeyCompare(b.minKey, key) > 0 {
-		return cowDeltaEntry{}, false
+		return cowDeltaEntry{}, false, false
 	}
 	for i := len(b.runs) - 1; i >= 0; i-- {
 		run := &b.runs[i]
@@ -233,14 +361,25 @@ func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool) {
 			continue
 		}
 		if idx, ok := cowDeltaFind(run.entries, key); ok {
-			return run.entries[idx], true
+			return run.entries[idx], run.rawInline, true
 		}
 	}
-	return cowDeltaEntry{}, false
+	return cowDeltaEntry{}, false, false
+}
+
+func (b *cowBulkRuns) getRecord(key []byte) (COWRecord, bool) {
+	e, rawInline, ok := b.get(key)
+	if !ok {
+		return COWRecord{}, false
+	}
+	if rawInline {
+		return cowRawInlineRecord(e.key, e.value), true
+	}
+	return e.value.record(e.key), true
 }
 
 func (b *cowBulkRuns) hasKey(key []byte) bool {
-	_, ok := b.get(key)
+	_, _, ok := b.get(key)
 	return ok
 }
 
@@ -431,9 +570,9 @@ func cowBulkBuildAppend(
 	checkPrivate := !disjointStrictlyGreater && private.Len() > 0 &&
 		(!hasPrivateMax || cowKeyCompare(privateMaxKey, firstKey) >= 0)
 
-	lookupOlderPrev := func(key []byte) cowValue {
+	lookupOlderPrev := func(key []byte) (cowValue, bool, bool) {
 		if disjointStrictlyGreater {
-			return ""
+			return "", false, false
 		}
 		for r := probeLimit - 1; r >= 0; r-- {
 			if !probeActive[r] {
@@ -442,15 +581,15 @@ func cowBulkBuildAppend(
 			nextPos, found := cowBulkAdvanceFind(oldRuns[r].entries, probePos[r], key)
 			probePos[r] = nextPos
 			if found {
-				return oldRuns[r].entries[nextPos].value
+				return oldRuns[r].entries[nextPos].value, oldRuns[r].rawInline, true
 			}
 		}
 		if checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, key) >= 0) {
 			if _, tv, found := btree.GetEntryBytes(private, key); found {
-				return tv
+				return tv, false, true
 			}
 		}
-		return ""
+		return "", false, false
 	}
 
 	var added int
@@ -465,29 +604,30 @@ func cowBulkBuildAppend(
 			} else {
 				for i, e := range entries {
 					de := prebuilt.entries[i]
-					prev := lookupOlderPrev(e.Key)
-					if prev == "" {
+					prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
+					if !hasPrev {
 						added++
 					}
-					logicalDelta.replace(len(e.Key), de.value, prev)
+					logicalDelta.replaceWithRaw(len(e.Key), de.value, prebuilt.rawInline, true, prev, prevRaw, hasPrev)
 				}
 			}
 			builtRun = cowBulkRun{
-				minKey:  prebuilt.minKey,
-				maxKey:  prebuilt.maxKey,
-				entries: prebuilt.entries,
-				tier:    plan.outTier,
+				minKey:    prebuilt.minKey,
+				maxKey:    prebuilt.maxKey,
+				entries:   prebuilt.entries,
+				tier:      plan.outTier,
+				rawInline: prebuilt.rawInline,
 			}
 		} else {
 			runEntries := make([]cowDeltaEntry, len(entries))
 			for i, e := range entries {
 				de := encodeEntry(e)
 				runEntries[i] = de
-				prev := lookupOlderPrev(e.Key)
-				if prev == "" {
+				prev, prevRaw, hasPrev := lookupOlderPrev(e.Key)
+				if !hasPrev {
 					added++
 				}
-				logicalDelta.replace(len(e.Key), de.value, prev)
+				logicalDelta.replaceWithRaw(len(e.Key), de.value, false, true, prev, prevRaw, hasPrev)
 			}
 			builtRun = cowBulkRun{
 				minKey:  runEntries[0].key,
@@ -498,14 +638,49 @@ func cowBulkBuildAppend(
 		}
 	} else if prebuilt != nil && disjointStrictlyGreater {
 		tailRuns := oldRuns[plan.mergeStart:]
-		merged := cowBulkMergePrebuiltDisjoint(tailRuns, prebuilt, plan.mergeMaxLen)
+		allRawInline := prebuilt.rawInline
+		anyRawInline := prebuilt.rawInline
+		for i := range tailRuns {
+			if tailRuns[i].rawInline {
+				anyRawInline = true
+			} else {
+				allRawInline = false
+			}
+		}
+		mergeTail := tailRuns
+		mergePB := prebuilt
+		if anyRawInline && !allRawInline {
+			// Normalize any rawInline runs into standard metadata-prefixed cowValues
+			// when compacting mixed rawInline and metadata runs together.
+			mergeTail = make([]cowBulkRun, len(tailRuns))
+			for i := range tailRuns {
+				if !tailRuns[i].rawInline {
+					mergeTail[i] = tailRuns[i]
+					continue
+				}
+				norm := make([]cowDeltaEntry, len(tailRuns[i].entries))
+				for j, de := range tailRuns[i].entries {
+					norm[j] = cowDeltaEntry{key: de.key, value: cowEncodeRawInlineValue(de.value)}
+				}
+				mergeTail[i] = cowBulkRun{minKey: tailRuns[i].minKey, maxKey: tailRuns[i].maxKey, entries: norm, tier: tailRuns[i].tier}
+			}
+			if prebuilt.rawInline {
+				norm := make([]cowDeltaEntry, len(prebuilt.entries))
+				for j, de := range prebuilt.entries {
+					norm[j] = cowDeltaEntry{key: de.key, value: cowEncodeRawInlineValue(de.value)}
+				}
+				mergePB = &COWPrebuiltBulk{entries: norm, minKey: prebuilt.minKey, maxKey: prebuilt.maxKey}
+			}
+		}
+		merged := cowBulkMergePrebuiltDisjoint(mergeTail, mergePB, plan.mergeMaxLen)
 		added = len(prebuilt.entries)
 		logicalDelta = prebuilt.logicalDelta
 		builtRun = cowBulkRun{
-			minKey:  merged[0].key,
-			maxKey:  merged[len(merged)-1].key,
-			entries: merged,
-			tier:    plan.outTier,
+			minKey:    merged[0].key,
+			maxKey:    merged[len(merged)-1].key,
+			entries:   merged,
+			tier:      plan.outTier,
+			rawInline: allRawInline,
 		}
 	} else {
 		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
@@ -522,6 +697,7 @@ func cowBulkBuildAppend(
 			var tieMask uint32
 			var bestKey string
 			var bestVal cowValue
+			var bestRaw bool
 			hasBest := false
 
 			// Evaluate tailRuns in ascending priority order (oldest -> newest).
@@ -534,15 +710,18 @@ func cowBulkBuildAppend(
 					hasBest = true
 					bestKey = e.key
 					bestVal = e.value
+					bestRaw = tailRuns[r].rawInline
 					bestRun = r
 					tieMask = uint32(1) << uint(r)
 				} else if e.key < bestKey {
 					bestKey = e.key
 					bestVal = e.value
+					bestRaw = tailRuns[r].rawInline
 					bestRun = r
 					tieMask = uint32(1) << uint(r)
 				} else if e.key == bestKey {
 					bestVal = e.value
+					bestRaw = tailRuns[r].rawInline
 					bestRun = r
 					tieMask |= uint32(1) << uint(r)
 				}
@@ -576,23 +755,31 @@ func cowBulkBuildAppend(
 				var de cowDeltaEntry
 				if prebuilt != nil {
 					de = prebuilt.entries[newIdx]
+					if prebuilt.rawInline {
+						de.value = cowEncodeRawInlineValue(de.value)
+					}
 				} else {
 					de = encodeEntry(raw)
 				}
 				var prev cowValue
+				var prevRaw, hasPrev bool
 				if bestRun >= 0 {
-					prev = bestVal
+					prev, prevRaw, hasPrev = bestVal, bestRaw, true
 				} else {
-					prev = lookupOlderPrev(raw.Key)
+					prev, prevRaw, hasPrev = lookupOlderPrev(raw.Key)
 				}
-				if prev == "" {
+				if !hasPrev {
 					added++
 				}
-				logicalDelta.replace(len(raw.Key), de.value, prev)
+				logicalDelta.replaceWithRaw(len(raw.Key), de.value, false, true, prev, prevRaw, hasPrev)
 				merged = append(merged, de)
 				newIdx++
 			} else {
-				merged = append(merged, cowDeltaEntry{key: bestKey, value: bestVal})
+				outVal := bestVal
+				if bestRaw {
+					outVal = cowEncodeRawInlineValue(bestVal)
+				}
+				merged = append(merged, cowDeltaEntry{key: bestKey, value: outVal})
 			}
 
 			for m := tieMask; m != 0; {
@@ -1030,6 +1217,7 @@ func cowDeltaScanMergedWithBulk(
 			}
 			var bestKey string
 			var bestVal cowValue
+			bestRaw := false
 			found := false
 			var bulkStepMask uint32
 			useL1, useL0 := false, false
@@ -1040,33 +1228,33 @@ func cowDeltaScanMergedWithBulk(
 				m &^= uint32(1) << uint(r)
 				e := bulk.runs[r].entries[bulkIdx[r]]
 				if !found || e.key < bestKey {
-					bestKey, bestVal, found = e.key, e.value, true
+					bestKey, bestVal, bestRaw, found = e.key, e.value, bulk.runs[r].rawInline, true
 					bulkStepMask = uint32(1) << uint(r)
 				} else if e.key == bestKey {
-					bestVal = e.value
+					bestVal, bestRaw = e.value, bulk.runs[r].rawInline
 					bulkStepMask |= uint32(1) << uint(r)
 				}
 			}
 			if l1Valid {
 				e1 := l1.chunks[ci].entries[ei]
 				if !found || e1.key < bestKey {
-					bestKey, bestVal, found = e1.key, e1.value, true
+					bestKey, bestVal, bestRaw, found = e1.key, e1.value, false, true
 					bulkStepMask = 0
 					useL1 = true
 				} else if e1.key == bestKey {
-					bestVal = e1.value
+					bestVal, bestRaw = e1.value, false
 					useL1 = true
 				}
 			}
 			if l0Ok {
 				e0 := l0[di]
 				if !found || e0.key < bestKey {
-					bestKey, bestVal, found = e0.key, e0.value, true
+					bestKey, bestVal, bestRaw, found = e0.key, e0.value, false, true
 					bulkStepMask = 0
 					useL1 = false
 					useL0 = true
 				} else if e0.key == bestKey {
-					bestVal = e0.value
+					bestVal, bestRaw = e0.value, false
 					useL0 = true
 				}
 			}
@@ -1074,7 +1262,13 @@ func cowDeltaScanMergedWithBulk(
 			if hasLimit && bestKey > limit {
 				return false
 			}
-			if !iter(bestVal.record(bestKey)) {
+			var rec COWRecord
+			if bestRaw {
+				rec = cowRawInlineRecord(bestKey, bestVal)
+			} else {
+				rec = bestVal.record(bestKey)
+			}
+			if !iter(rec) {
 				stopped = true
 				return false
 			}
@@ -1146,6 +1340,16 @@ func (bt *cowBulkTraversal) allMask() uint32 {
 func (bt *cowBulkTraversal) currentEntry() cowDeltaEntry {
 	r := bt.winRun
 	return bt.runs.runs[r].entries[bt.idx[r]]
+}
+
+func (bt *cowBulkTraversal) currentRecord() COWRecord {
+	r := bt.winRun
+	run := &bt.runs.runs[r]
+	e := run.entries[bt.idx[r]]
+	if run.rawInline {
+		return cowRawInlineRecord(e.key, e.value)
+	}
+	return e.value.record(e.key)
 }
 
 func (bt *cowBulkTraversal) positionFirst() {

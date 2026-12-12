@@ -960,7 +960,17 @@ func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Hea
 		return response, retainRequestBody, nil
 	}
 
-	response, err = s.commandResponse(ctx, name, msg.Body, msg.Sequences, cursorOwner)
+	var bodyConsumed bool
+	var consumedPtr *bool
+	var ownedCap uint64
+	if name == "insert" && retainRequestBody {
+		consumedPtr = &bodyConsumed
+		ownedCap = uint64(cap(body))
+	}
+	response, err = s.commandResponseOwned(ctx, name, msg.Body, msg.Sequences, cursorOwner, ownedCap, consumedPtr)
+	if bodyConsumed {
+		retainRequestBody = false
+	}
 	diagnosticFailed = err != nil || !commandResponseOK(response)
 	if err != nil {
 		return nil, retainRequestBody, err
@@ -1016,6 +1026,10 @@ func commandRejectsReadOPMsgFeatures(name string) bool {
 }
 
 func (s *Server) commandResponse(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (response wire.Document, err error) {
+	return s.commandResponseOwned(ctx, name, command, sequences, cursorOwner, 0, nil)
+}
+
+func (s *Server) commandResponseOwned(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64, ownedBackingBytes uint64, consumedBody *bool) (response wire.Document, err error) {
 	if s.authenticationRequired() && !s.authenticated(cursorOwner) && !authUnauthenticatedCommand(name) {
 		return commandError(13, "Unauthorized", "Authentication required")
 	}
@@ -1072,7 +1086,10 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 		}
 	}
 	if standaloneWriteCommand(name) && !s.clusterSubmitterConfigured() {
-		response, retryLogicalReply, err = s.standaloneWriteCommandResponseWithLogical(ctx, name, command, sequences, cursorOwner)
+		response, retryLogicalReply, err = s.standaloneWriteCommandResponseWithLogicalOwned(ctx, name, command, sequences, cursorOwner, ownedBackingBytes, consumedBody)
+	} else if name == "insert" && consumedBody != nil {
+		response, err = s.insertResponseWithJournalOwned(ctx, command, sequences, nil, ownedBackingBytes, consumedBody)
+		retryLogicalReply = response
 	} else {
 		response, err = s.dispatchCommandResponse(ctx, name, command, sequences, cursorOwner)
 		retryLogicalReply = response

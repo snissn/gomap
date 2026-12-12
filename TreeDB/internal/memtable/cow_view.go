@@ -383,6 +383,7 @@ func (c *COWCursor) selectRecord() {
 
 		var bestKey string
 		var bestVal cowValue
+		bestRaw := false
 		found := false
 
 		// Evaluate in ascending priority order (tree, bulk[0..len-1], L1, L0)
@@ -399,13 +400,13 @@ func (c *COWCursor) selectRecord() {
 			m &^= bit
 			e := c.bulk.runs[r].entries[c.bulkIdx[r]]
 			if !found {
-				bestKey, bestVal, found = e.key, e.value, true
+				bestKey, bestVal, bestRaw, found = e.key, e.value, c.bulk.runs[r].rawInline, true
 				c.bulkStepMask = bit
 			} else if e.key == bestKey {
-				bestVal = e.value
+				bestVal, bestRaw = e.value, c.bulk.runs[r].rawInline
 				c.bulkStepMask |= bit
 			} else if (!c.reverse && e.key < bestKey) || (c.reverse && e.key > bestKey) {
-				bestKey, bestVal = e.key, e.value
+				bestKey, bestVal, bestRaw = e.key, e.value, c.bulk.runs[r].rawInline
 				c.stepTree = false
 				c.bulkStepMask = bit
 			}
@@ -413,13 +414,13 @@ func (c *COWCursor) selectRecord() {
 		if c.l1Valid {
 			e := c.l1.chunks[c.l1Chunk].entries[c.l1Entry]
 			if !found {
-				bestKey, bestVal, found = e.key, e.value, true
+				bestKey, bestVal, bestRaw, found = e.key, e.value, false, true
 				c.stepL1 = true
 			} else if e.key == bestKey {
-				bestVal = e.value
+				bestVal, bestRaw = e.value, false
 				c.stepL1 = true
 			} else if (!c.reverse && e.key < bestKey) || (c.reverse && e.key > bestKey) {
-				bestKey, bestVal = e.key, e.value
+				bestKey, bestVal, bestRaw = e.key, e.value, false
 				c.stepTree = false
 				c.bulkStepMask = 0
 				c.stepL1 = true
@@ -428,13 +429,13 @@ func (c *COWCursor) selectRecord() {
 		if c.deltaValid {
 			e := c.delta[c.deltaIdx]
 			if !found {
-				bestKey, bestVal, found = e.key, e.value, true
+				bestKey, bestVal, bestRaw, found = e.key, e.value, false, true
 				c.stepL0 = true
 			} else if e.key == bestKey {
-				bestVal = e.value
+				bestVal, bestRaw = e.value, false
 				c.stepL0 = true
 			} else if (!c.reverse && e.key < bestKey) || (c.reverse && e.key > bestKey) {
-				bestKey, bestVal = e.key, e.value
+				bestKey, bestVal, bestRaw = e.key, e.value, false
 				c.stepTree = false
 				c.bulkStepMask = 0
 				c.stepL1 = false
@@ -443,7 +444,11 @@ func (c *COWCursor) selectRecord() {
 		}
 		c.valid = found
 		if found {
-			c.record = bestVal.record(bestKey)
+			if bestRaw {
+				c.record = cowRawInlineRecord(bestKey, bestVal)
+			} else {
+				c.record = bestVal.record(bestKey)
+			}
 			if !c.reverse && !c.stepTree && !c.stepL1 && !c.stepL0 && bits.OnesCount32(c.bulkStepMask) == 1 {
 				r := uint8(bits.TrailingZeros32(c.bulkStepMask))
 				hasBound := c.bounded
@@ -522,13 +527,18 @@ func (c *COWCursor) Seek(key []byte) error {
 func (c *COWCursor) advanceLocked() {
 	if c.stickyActive {
 		r := c.stickyRun
-		entries := c.bulk.runs[r].entries
+		run := &c.bulk.runs[r]
+		entries := run.entries
 		idx := c.bulkIdx[r] + 1
 		if idx < len(entries) {
 			e := entries[idx]
 			if !c.stickyHasBound || e.key < c.stickyBound {
 				c.bulkIdx[r] = idx
-				c.record = e.value.record(e.key)
+				if run.rawInline {
+					c.record = cowRawInlineRecord(e.key, e.value)
+				} else {
+					c.record = e.value.record(e.key)
+				}
 				return
 			}
 		}
@@ -677,14 +687,22 @@ func (c *COWCursor) ForEach(fn func(COWRecord) error) error {
 				if err := fn(c.record); err != nil {
 					return err
 				}
-				entries := c.bulk.runs[r].entries
+				run := &c.bulk.runs[r]
+				entries := run.entries
+				rawInline := run.rawInline
 				idx := c.bulkIdx[r] + 1
 				for idx < len(entries) {
 					e := entries[idx]
 					if hasBound && e.key >= bound {
 						break
 					}
-					if err := fn(e.value.record(e.key)); err != nil {
+					var rec COWRecord
+					if rawInline {
+						rec = cowRawInlineRecord(e.key, e.value)
+					} else {
+						rec = e.value.record(e.key)
+					}
+					if err := fn(rec); err != nil {
 						c.bulkIdx[r] = idx
 						c.selectRecord()
 						c.checkEnd()

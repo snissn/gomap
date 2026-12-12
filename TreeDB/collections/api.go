@@ -13386,6 +13386,22 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 // already validated. It is intended for wire-protocol gateways that validate
 // BSON while parsing the request and need to avoid a duplicate full-document
 // validation pass on the insert hot path.
+// InsertBatchValidatedBSONOwned is like InsertBatchValidatedBSON, except the
+// caller transfers immutable ownership of documents' backing buffer whenever
+// consumedOwned returns true.
+func (c *Collection) InsertBatchValidatedBSONOwned(ids, documents [][]byte, ownedBackingBytes uint64) ([][]byte, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
+	if c != nil && c.nativeJSON != nil {
+		var consumed bool
+		res, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, true, false, true, nil, &consumed, ownedBackingBytes)
+		return res, consumed, err
+	}
+	res, err := c.InsertBatchValidatedBSON(ids, documents)
+	return res, false, err
+}
+
 func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte, error) {
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
@@ -13441,6 +13457,32 @@ func (c *Collection) InsertBatchValidatedBSONWithJournalReceipt(ids, documents [
 // sibling of InsertBatchValidatedBSONWithJournalReceipt for wire-protocol
 // gateways that discard returned document IDs while participating in shared
 // standalone durable journal completion.
+// InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt is like
+// InsertBatchValidatedBSONNoResultIDsWithJournalReceipt, except it returns
+// consumedOwned=true if documents' backing buffer was adopted zero-copy.
+func (c *Collection) InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt(ids, documents [][]byte, ownedBackingBytes uint64) (completion backenddb.NativeJournalCompletion, consumedOwned bool, err error) {
+	if c.RLSEnabled() {
+		return completion, false, ErrRLSMissingPrincipal
+	}
+	if c == nil {
+		return completion, false, errCollectionNil
+	}
+	if c.nativeJSON == nil || c.manager == nil || !c.manager.CanShareStandaloneJournalBoundary() || len(ids) == 0 {
+		consumedOwned, err = c.InsertBatchValidatedBSONOwnedNoResultIDs(ids, documents, ownedBackingBytes)
+		return
+	}
+	journal := nativeOperationJournal{requested: true}
+	_, err = c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, true, true, &journal, &consumedOwned, ownedBackingBytes)
+	completion = journal.completion
+	if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
+		completion = backenddb.NativeJournalCompletion{}
+	}
+	if err != nil {
+		completion = completion.WithoutSuccess()
+	}
+	return
+}
+
 func (c *Collection) InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, documents [][]byte) (completion backenddb.NativeJournalCompletion, err error) {
 	if c.RLSEnabled() {
 		return completion, ErrRLSMissingPrincipal
@@ -13641,6 +13683,23 @@ func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, err
 // response-owned result IDs. It exists for the nativewire gateway omit-result
 // fast path; public callers that need returned IDs should keep using
 // InsertBatch or InsertBatchValidatedBSON.
+// NativewireInsertBatchOwnedNoResultIDs is like NativewireInsertBatchNoResultIDs,
+// returning consumedOwned=true if documents' backing buffer was adopted zero-copy.
+func (c *Collection) NativewireInsertBatchOwnedNoResultIDs(ids, documents [][]byte, trustedValidBSON bool, ownedBackingBytes uint64) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	if c != nil && c.nativeJSON != nil && trustedValidBSON {
+		if normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat) != DocumentFormatBSON {
+			return false, errors.New("collections: trusted BSON insert requires BSON document format")
+		}
+		var consumed bool
+		_, err := c.nativeInsertBatchWithJournalTrustedOwned(ids, documents, nil, nil, false, false, true, nil, &consumed, ownedBackingBytes)
+		return consumed, err
+	}
+	return false, c.NativewireInsertBatchNoResultIDs(ids, documents, trustedValidBSON)
+}
+
 func (c *Collection) NativewireInsertBatchNoResultIDs(ids, documents [][]byte, trustedValidBSON bool) error {
 	if c.RLSEnabled() {
 		return ErrRLSMissingPrincipal

@@ -63,6 +63,10 @@ type standaloneOperationJournalOutcome struct {
 }
 
 func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome) (wire.Document, error) {
+	return s.insertResponseWithJournalOwned(ctx, command, sequences, journal, 0, nil)
+}
+
+func (s *Server) insertResponseWithJournalOwned(ctx context.Context, command wire.Document, sequences []wire.DocumentSequence, journal *standaloneOperationJournalOutcome, ownedBackingBytes uint64, consumedBody *bool) (wire.Document, error) {
 	if provider, ok := s.clusterRoutedCRUDProvider(); ok {
 		return s.clusterRoutedInsertResponse(ctx, provider, command, sequences)
 	}
@@ -114,9 +118,13 @@ func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Doc
 	} else if !errors.Is(err, collections.ErrCollectionNotFound) {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	ids, stored, err := prepareInsertDocuments(documents, format)
+	ids, stored, allFromBody, err := prepareInsertDocumentsWithAliasing(documents, format)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if !allFromBody {
+		ownedBackingBytes = 0
+		consumedBody = nil
 	}
 	// A BSON multi-document insert takes the native atomic batch granule.  Its
 	// whole target reservation is knowable after parse, before a first-write
@@ -145,14 +153,18 @@ func (s *Server) insertResponseWithJournal(ctx context.Context, command wire.Doc
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		if actualFormat := col.MetaView().Options.DocumentFormat; actualFormat != format {
-			ids, stored, err = prepareInsertDocuments(documents, actualFormat)
+			ids, stored, allFromBody, err = prepareInsertDocumentsWithAliasing(documents, actualFormat)
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if !allFromBody {
+				ownedBackingBytes = 0
+				consumedBody = nil
 			}
 			format = actualFormat
 		}
 	}
-	return s.runMongoInsertCommandWithJournal(name, col, format, ids, stored, ordered, budget, journal)
+	return s.runMongoInsertCommandWithJournalOwned(name, col, format, ids, stored, ordered, budget, journal, ownedBackingBytes, consumedBody)
 }
 
 // runMongoInsertCommand applies a fully parsed insert command.  A native
@@ -165,6 +177,10 @@ func (s *Server) runMongoInsertCommand(name string, col *collections.Collection,
 }
 
 func (s *Server) runMongoInsertCommandWithJournal(name string, col *collections.Collection, format collections.DocumentFormat, ids, stored [][]byte, ordered bool, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome) (wire.Document, error) {
+	return s.runMongoInsertCommandWithJournalOwned(name, col, format, ids, stored, ordered, budget, journal, 0, nil)
+}
+
+func (s *Server) runMongoInsertCommandWithJournalOwned(name string, col *collections.Collection, format collections.DocumentFormat, ids, stored [][]byte, ordered bool, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome, ownedBackingBytes uint64, consumedBody *bool) (wire.Document, error) {
 	// Preserve the native batch fast path for the normal success case.  Its
 	// planner rejects duplicate conflicts before publishing, so a duplicate can
 	// safely fall back to the per-item path that supplies Mongo's indexed
@@ -183,7 +199,7 @@ func (s *Server) runMongoInsertCommandWithJournal(name string, col *collections.
 			}
 			return marshalInsertResponseWithWriteErrors(0, []mongoWriteError{{index: 0, err: err}})
 		}
-		if batchErr := runMongoInsertBatchValidatedBSONWithJournal(col, ids, stored, budget, journal); batchErr == nil {
+		if batchErr := runMongoInsertBatchValidatedBSONWithJournalOwned(col, ids, stored, budget, journal, ownedBackingBytes, consumedBody); batchErr == nil {
 			return marshalInsertResponseWithWriteErrors(int32(len(ids)), nil)
 		} else if (journal != nil && journal.completion.Selected()) || errors.Is(batchErr, collections.ErrCommitAmbiguous) || backenddb.CommitPublicationAccepted(batchErr) {
 			return mongoInsertCommandError(batchErr)
@@ -265,10 +281,36 @@ func runMongoInsertBatchValidatedBSON(col *collections.Collection, ids, stored [
 }
 
 func runMongoInsertBatchValidatedBSONWithJournal(col *collections.Collection, ids, stored [][]byte, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome) error {
-	if journal == nil || (budget != nil && budget.insertBatchValidatedBSONHook != nil) {
-		return runMongoInsertBatchValidatedBSON(col, ids, stored, budget)
+	return runMongoInsertBatchValidatedBSONWithJournalOwned(col, ids, stored, budget, journal, 0, nil)
+}
+
+func runMongoInsertBatchValidatedBSONWithJournalOwned(col *collections.Collection, ids, stored [][]byte, budget *mongoWriteBudget, journal *standaloneOperationJournalOutcome, ownedBackingBytes uint64, consumedBody *bool) error {
+	if budget != nil && budget.insertBatchValidatedBSONHook != nil {
+		return budget.insertBatchValidatedBSONHook(ids, stored)
 	}
-	completion, err := col.InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, stored)
+	if journal == nil {
+		if consumedBody != nil && len(stored) >= 256 {
+			consumed, err := col.InsertBatchValidatedBSONOwnedNoResultIDs(ids, stored, ownedBackingBytes)
+			if consumed {
+				*consumedBody = true
+			}
+			return err
+		}
+		return col.InsertBatchValidatedBSONNoResultIDs(ids, stored)
+	}
+	var (
+		completion backenddb.NativeJournalCompletion
+		consumed   bool
+		err        error
+	)
+	if consumedBody != nil && len(stored) >= 256 {
+		completion, consumed, err = col.InsertBatchValidatedBSONOwnedNoResultIDsWithJournalReceipt(ids, stored, ownedBackingBytes)
+		if consumed {
+			*consumedBody = true
+		}
+	} else {
+		completion, err = col.InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, stored)
+	}
 	if completion.Selected() && (err == nil || completion.Installed() || completion.Attempted() || completion.AssignedLSN() != 0) {
 		journal.completion, journal.err = completion, err
 		if completion.Installed() {
@@ -441,36 +483,47 @@ func mongoCommitAmbiguousCommandError(err error) (wire.Document, error) {
 }
 
 func prepareInsertDocuments(documents []wire.Document, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
+	ids, stored, _, err := prepareInsertDocumentsWithAliasing(documents, format)
+	return ids, stored, err
+}
+
+// prepareInsertDocumentsWithAliasing returns allFromBody == true only when
+// every returned stored[i] slice directly aliases documents[i] (i.e., BSON
+// batch with no generated _id re-marshaling), so callers can safely decide
+// whether the shared request body can be adopted zero-copy under COW budget.
+func prepareInsertDocumentsWithAliasing(documents []wire.Document, format collections.DocumentFormat) ([][]byte, [][]byte, bool, error) {
 	ids := make([][]byte, len(documents))
 	stored := make([][]byte, len(documents))
 	if format == collections.DocumentFormatBSON && len(documents) > 1 {
 		// Pack all primary keys into a single contiguous arena (1 allocation
 		// instead of N) and fast-path first-element _id lookup.
 		var keyArena []byte
+		allFromBody := true
 		for i, doc := range documents {
 			raw := bson.Raw(doc)
 			id := lookupDocumentIDFast(raw)
 			if id.IsZero() {
 				var decoded bson.D
 				if err := bson.Unmarshal(raw, &decoded); err != nil {
-					return nil, nil, err
+					return nil, nil, false, err
 				}
 				decoded = append(bson.D{{Key: "_id", Value: bson.NewObjectID()}}, decoded...)
 				encoded, err := bson.Marshal(decoded)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, false, err
 				}
 				raw = bson.Raw(encoded)
 				id = lookupDocumentIDFast(raw)
+				allFromBody = false
 			}
 			if id.IsZero() {
-				return nil, nil, errors.New("Mongo document _id is required")
+				return nil, nil, false, errors.New("Mongo document _id is required")
 			}
 			if id.Type == bson.TypeArray {
-				return nil, nil, errors.New("Mongo document _id cannot be an array")
+				return nil, nil, false, errors.New("Mongo document _id cannot be an array")
 			}
 			if err := id.Validate(); err != nil {
-				return nil, nil, err
+				return nil, nil, false, err
 			}
 			if keyArena == nil {
 				estPerKey := len(id.Value) + 2
@@ -485,17 +538,17 @@ func prepareInsertDocuments(documents []wire.Document, format collections.Docume
 			ids[i] = keyArena[start:len(keyArena):len(keyArena)]
 			stored[i] = raw
 		}
-		return ids, stored, nil
+		return ids, stored, allFromBody, nil
 	}
 	for i, doc := range documents {
 		key, encoded, err := prepareInsertDocument(doc, format)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		ids[i] = key
 		stored[i] = encoded
 	}
-	return ids, stored, nil
+	return ids, stored, false, nil
 }
 
 // lookupDocumentIDFast checks whether the first element of raw is "_id" in O(1)

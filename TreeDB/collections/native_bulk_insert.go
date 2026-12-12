@@ -65,6 +65,7 @@ type nativeBulkInsertPreimage struct {
 	hasPayloadCRC   bool
 	direct          *directBufferedInsertPlan
 	uniqueChecks    []nativeBulkUniqueCheck
+	consumedOwned   bool
 }
 
 func (p *nativeBulkInsertPreimage) Close() {
@@ -312,7 +313,11 @@ func isSimpleScalarTemplateV1Meta(meta CollectionMeta) bool {
 // bulk insert plan outside coord.nativeBulkInsertMu. Returns (nil, nil) when
 // the collection is ineligible or requires fallback to the standard transaction
 // path inside the gate.
-func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, documents [][]byte, wantStats, trustedBSON bool) (pre *nativeBulkInsertPreimage, resultErr error) {
+func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, documents [][]byte, wantStats, trustedBSON bool) (*nativeBulkInsertPreimage, error) {
+	return prepareNativeBulkInsertPreimageOwned(m, name, ids, documents, wantStats, trustedBSON, false, 0)
+}
+
+func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids, documents [][]byte, wantStats, trustedBSON, ownedValues bool, ownedBackingBytes uint64) (pre *nativeBulkInsertPreimage, resultErr error) {
 	if m == nil || m.db == nil || len(ids) <= 1 || len(ids) != len(documents) {
 		return nil, nil
 	}
@@ -741,7 +746,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		primaryPolicy = planner.options.dataStoragePolicy
 	} else {
 		changed = make([]preparedBatchUpdate, n)
-		if !isTemplateV1 && n >= 256 && runtime.GOMAXPROCS(0) > 1 {
+		if !isTemplateV1 && n >= 256 && (ownedValues || runtime.GOMAXPROCS(0) > 1) {
 			primary = make([]memtable.COWMutation, n)
 			for i := 0; i < n; i++ {
 				origIdx := orderedItemIndex(order, i)
@@ -759,11 +764,19 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				extraCharge := payloadCharge + sliceCharge
 				if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
 					asyncPrimaryAdmitted = extraCharge
-					asyncPrimaryDone = make(chan struct{})
-					go func(entries []memtable.COWMutation, charge uint64) {
-						defer close(asyncPrimaryDone)
-						asyncPrebuiltPrimary = memtable.BuildCOWPrebuiltBulk(entries, charge)
-					}(primary, payloadCharge)
+					if ownedValues {
+						// Zero-copy rawInline bulk run takes ~30us inline when
+						// ownedBackingBytes fits within payloadCharge; oversized
+						// backing buffers fall back to right-sized valArena copy.
+						asyncPrebuiltPrimary = memtable.BuildCOWPrebuiltBulkOwnedValues(primary, payloadCharge, ownedBackingBytes)
+						asyncPrimaryJoined = true
+					} else {
+						asyncPrimaryDone = make(chan struct{})
+						go func(entries []memtable.COWMutation, charge uint64) {
+							defer close(asyncPrimaryDone)
+							asyncPrebuiltPrimary = memtable.BuildCOWPrebuiltBulk(entries, charge)
+						}(primary, payloadCharge)
+					}
 				}
 			}
 		} else {
@@ -1389,6 +1402,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	p.primaryPolicy = primaryPolicy
 	p.primary = primary
 	p.prebuiltPrimary = prebuiltPrimary
+	p.consumedOwned = ownedValues && prebuiltPrimary.RawInline()
 	p.additional = additional
 	p.effects = effects
 	p.prebuiltEffects = prebuiltEffects

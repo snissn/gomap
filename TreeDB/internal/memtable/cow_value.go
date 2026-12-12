@@ -27,6 +27,27 @@ func cowEncodeEmptyFlagValue(flags byte) cowValue {
 	return cowValue(metadata[:])
 }
 
+// cowEncodeRawInlineValue converts a raw zero-copy inline payload string
+// (FlagInline, zero ValuePtr, zero Revision) into a standard metadata-prefixed
+// cowValue when a rawInline bulk run must be normalized into a B-tree or mixed
+// compacted run.
+func cowEncodeRawInlineValue(raw cowValue) cowValue {
+	if len(raw) == 0 {
+		return cowEmptyInlineValue
+	}
+	var metadata [cowValueMetadataBytes]byte
+	metadata[24] = node.FlagInline
+	var value strings.Builder
+	value.Grow(cowValueMetadataBytes + len(raw))
+	value.Write(metadata[:])
+	value.WriteString(string(raw))
+	return cowValue(value.String())
+}
+
+func cowRawInlineRecord(key string, raw cowValue) COWRecord {
+	return COWRecord{Key: key, Value: string(raw), Flags: node.FlagInline}
+}
+
 func cowValueSize(payloadBytes int) (int, bool) {
 	if payloadBytes < 0 || payloadBytes > int(^uint(0)>>1)-cowValueMetadataBytes {
 		return 0, false
