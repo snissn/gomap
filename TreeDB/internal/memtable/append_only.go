@@ -36,6 +36,12 @@ const (
 	appendOnlyIteratorPtrPoolMaxCap  = 1 << 20
 	appendOnlyReusableKeyMaxCap      = 1 << 10
 	appendOnlyKeyArenaDefaultChunk   = 2 << 10
+	appendOnlyKeyArenaMaxChunk       = 64 << 10
+	appendOnlyKeyArenaPoolMinShift   = 12 // 4 KiB
+	appendOnlyKeyArenaPoolMaxShift   = 16 // 64 KiB
+	appendOnlyKeyArenaPoolClassCount = appendOnlyKeyArenaPoolMaxShift - appendOnlyKeyArenaPoolMinShift + 1
+	appendOnlyKeyArenaRetainChunks   = 32
+	appendOnlyKeyArenaRetainMaxCap   = 1 << 20
 	appendOnlyValueArenaMinShift     = 12
 	appendOnlyValueArenaMaxShift     = 20
 	appendOnlyValueArenaClassCount   = appendOnlyValueArenaMaxShift - appendOnlyValueArenaMinShift + 1
@@ -160,9 +166,46 @@ type appendOnlySortedRunCursor struct {
 }
 
 type appendOnlyKeyArena struct {
-	chunks [][]byte
-	cur    []byte
-	curPos int
+	chunks       [][]byte
+	retained     [][]byte
+	retainedB    int
+	cur          []byte
+	curPos       int
+	nextChunkCap int
+}
+
+var appendOnlyKeyArenaPools [appendOnlyKeyArenaPoolClassCount]sync.Pool
+
+func appendOnlyKeyArenaPoolClass(capacity int) (int, bool) {
+	if capacity < (1<<appendOnlyKeyArenaPoolMinShift) || capacity > (1<<appendOnlyKeyArenaPoolMaxShift) {
+		return 0, false
+	}
+	if capacity&(capacity-1) != 0 {
+		return 0, false
+	}
+	return bits.TrailingZeros(uint(capacity)) - appendOnlyKeyArenaPoolMinShift, true
+}
+
+func getAppendOnlyKeyArenaChunk(capacity int) []byte {
+	if idx, ok := appendOnlyKeyArenaPoolClass(capacity); ok {
+		if v := appendOnlyKeyArenaPools[idx].Get(); v != nil {
+			if bp, ok := v.(*[]byte); ok && bp != nil && cap(*bp) >= capacity {
+				b := *bp
+				return b[:cap(b)]
+			}
+		}
+	}
+	return make([]byte, capacity)
+}
+
+func putAppendOnlyKeyArenaChunk(chunk []byte) {
+	if chunk == nil {
+		return
+	}
+	if idx, ok := appendOnlyKeyArenaPoolClass(cap(chunk)); ok {
+		b := chunk[:0]
+		appendOnlyKeyArenaPools[idx].Put(&b)
+	}
 }
 
 type AppendOnly struct {
@@ -1047,16 +1090,62 @@ func (a *appendOnlyValueArena) dropRetained() {
 	a.retainedB = 0
 }
 
+func (a *appendOnlyKeyArena) popRetained(minLen int) []byte {
+	for i := len(a.retained) - 1; i >= 0; i-- {
+		chunk := a.retained[i]
+		if cap(chunk) < minLen {
+			continue
+		}
+		last := len(a.retained) - 1
+		a.retained[i] = a.retained[last]
+		a.retained[last] = nil
+		a.retained = a.retained[:last]
+		a.retainedB -= cap(chunk)
+		if a.retainedB < 0 {
+			a.retainedB = 0
+		}
+		return chunk[:cap(chunk)]
+	}
+	return nil
+}
+
+func (a *appendOnlyKeyArena) retainChunk(chunk []byte) bool {
+	if chunk == nil || cap(chunk) == 0 {
+		return false
+	}
+	if len(a.retained) >= appendOnlyKeyArenaRetainChunks {
+		return false
+	}
+	next := a.retainedB + cap(chunk)
+	if next > appendOnlyKeyArenaRetainMaxCap {
+		return false
+	}
+	a.retained = append(a.retained, chunk[:0])
+	a.retainedB = next
+	return true
+}
+
 func (a *appendOnlyKeyArena) alloc(length int) []byte {
 	if length <= 0 {
 		return nil
 	}
 	if a.cur == nil || cap(a.cur)-a.curPos < length {
-		chunkCap := appendOnlyKeyArenaDefaultChunk
+		chunkCap := a.nextChunkCap
+		if chunkCap < appendOnlyKeyArenaDefaultChunk {
+			chunkCap = appendOnlyKeyArenaDefaultChunk
+		}
 		if length > chunkCap {
 			chunkCap = 1 << uint(bits.Len(uint(length-1)))
 		}
-		chunk := make([]byte, chunkCap)
+		chunk := a.popRetained(chunkCap)
+		if chunk == nil {
+			chunk = getAppendOnlyKeyArenaChunk(chunkCap)
+		}
+		if next := chunkCap * 2; next <= appendOnlyKeyArenaMaxChunk {
+			a.nextChunkCap = next
+		} else {
+			a.nextChunkCap = appendOnlyKeyArenaMaxChunk
+		}
 		a.chunks = append(a.chunks, chunk)
 		a.cur = chunk
 		a.curPos = 0
@@ -1068,11 +1157,26 @@ func (a *appendOnlyKeyArena) alloc(length int) []byte {
 
 func (a *appendOnlyKeyArena) reset() {
 	for i := range a.chunks {
+		if !a.retainChunk(a.chunks[i]) {
+			putAppendOnlyKeyArenaChunk(a.chunks[i])
+		}
 		a.chunks[i] = nil
 	}
 	a.chunks = a.chunks[:0]
 	a.cur = nil
 	a.curPos = 0
+	a.nextChunkCap = 0
+}
+
+func (a *appendOnlyKeyArena) dropRetained() {
+	for i := range a.retained {
+		if a.retained[i] != nil {
+			putAppendOnlyKeyArenaChunk(a.retained[i])
+			a.retained[i] = nil
+		}
+	}
+	a.retained = nil
+	a.retainedB = 0
 }
 
 func appendOnlyNextCapacity(current int) int {
@@ -2666,6 +2770,7 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.snapshot = nil
 	m.indexBuf = nil
 	m.keyArena.reset()
+	m.keyArena.dropRetained()
 	m.valueArena.reset()
 	m.valueArena.dropRetained()
 	m.count = 0
@@ -2775,6 +2880,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	m.keyArena.reset()
 	m.valueArena.reset()
 	if !retainObserved {
+		m.keyArena.dropRetained()
 		m.valueArena.dropRetained()
 	}
 	// Clear small hash tables in-place; drop large ones so they don't pin hash
