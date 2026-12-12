@@ -1461,9 +1461,19 @@ are rejected. EINTR retries; ENOSYS/EOPNOTSUPP leave the optional hint unavailab
 other errors remain flush errors. Other platforms use a no-op hint. WRITE-only
 initiation can itself block under congestion.
 
-This hint provides no content, namespace, release, retirement or ACK durability
-credit. Every original full dependency sync, physical-sync observer, namespace
-barrier, index/materialization and authority/meta ordering remains in force.
+Before launching parallel full dependency `stableio.SyncFile` calls in
+`StableResourceSet.SyncThrough()` (or before overlapping dependency sync with
+staged leaf-generation manifest sync), when `durabilitycut` is disabled,
+eligible unsynced append-file tokens also execute a coordinated Linux
+`SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER` writeback-completion
+phase (`stableio.WaitWriteback` / `StableResourceSet.WaitWritebackThrough()`)
+so delayed-allocation extent conversion finishes across all files before any
+`fsync` enters ext4 JBD2.
+
+This hint and writeback-wait phase provide no content, namespace, release,
+retirement or ACK durability credit. Every original full dependency sync,
+physical-sync observer, namespace barrier, index/materialization and
+authority/meta ordering remains in force.
 PRIMARY still performs its fresh full post-staging sync. A flush error prevents
 index/materialization and meta publication through the existing error authority.
 No additional asynchronous owner or disk-format change is introduced.

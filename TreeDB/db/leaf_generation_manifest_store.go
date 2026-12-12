@@ -109,8 +109,9 @@ func (db *DB) initializeLeafGenerationManifestStore(leafDir string, registry *ro
 }
 
 type leafGenerationManifestReplaceOptions struct {
-	syncDeps        func() error
-	deferParentSync bool
+	waitDepsWriteback func() error
+	syncDeps          func() error
+	deferParentSync   bool
 }
 
 func (s *leafGenerationManifestStore) Replace(manifest *leafGenerationManifest) (*rootpublication.StableResourceToken, error) {
@@ -551,10 +552,22 @@ func (s *leafGenerationManifestStore) replaceStable(manifest *leafGenerationMani
 		}
 		if opts.syncDeps != nil && attempt == 0 {
 			if !durabilitycut.Enabled() {
-				// Complete delayed-allocation extent writeback for the staged
-				// manifest file before launching both fsyncs so ext4 JBD2
-				// coalesces manifest + dependency file syncs into one commit.
-				hintStableFileWriteback(revisionFile)
+				// Complete delayed-allocation extent writeback for BOTH the
+				// staged manifest file and all unsynced dependency files before
+				// launching parallel fsyncs so ext4 JBD2 coalesces the entire
+				// manifest + value_vlog + leaf_vlog wave into one commit.
+				if opts.waitDepsWriteback != nil {
+					wbErrCh := make(chan error, 1)
+					go func() {
+						wbErrCh <- opts.waitDepsWriteback()
+					}()
+					hintStableFileWriteback(revisionFile)
+					if wbErr := <-wbErrCh; wbErr != nil {
+						return nil, wbErr
+					}
+				} else {
+					hintStableFileWriteback(revisionFile)
+				}
 				depErrCh := make(chan error, 1)
 				go func() {
 					depErrCh <- opts.syncDeps()

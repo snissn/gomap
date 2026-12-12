@@ -889,11 +889,20 @@ func (db *DB) replaceLeafGenerationManifest(manifest *leafGenerationManifest) er
 }
 
 func (db *DB) replaceLeafGenerationManifestOperationalWithOptions(manifest *leafGenerationManifest, syncDeps func() error, deferParentSync bool) error {
+	return db.replaceLeafGenerationManifestOperationalWithWritebackOptions(manifest, nil, syncDeps, deferParentSync)
+}
+
+func (db *DB) replaceLeafGenerationManifestOperationalWithWritebackOptions(manifest *leafGenerationManifest, waitDepsWriteback func() error, syncDeps func() error, deferParentSync bool) error {
 	if db == nil {
 		return ErrClosed
 	}
 	leafDirSeq := db.leafLogDirUnsyncedSeq.Load()
 	if db.leafGenerationManifestStore == nil {
+		if waitDepsWriteback != nil {
+			if err := waitDepsWriteback(); err != nil {
+				return err
+			}
+		}
 		if syncDeps != nil {
 			if err := syncDeps(); err != nil {
 				return err
@@ -906,8 +915,9 @@ func (db *DB) replaceLeafGenerationManifestOperationalWithOptions(manifest *leaf
 		return nil
 	}
 	token, err := db.leafGenerationManifestStore.replaceWithOptions(manifest, nil, leafGenerationManifestReplaceOptions{
-		syncDeps:        syncDeps,
-		deferParentSync: deferParentSync,
+		waitDepsWriteback: waitDepsWriteback,
+		syncDeps:          syncDeps,
+		deferParentSync:   deferParentSync,
 	})
 	if token != nil {
 		// #3679 will transfer this token into the root candidate. Until that

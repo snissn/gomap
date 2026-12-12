@@ -239,19 +239,26 @@ func (db *DB) bindPublicationLeafManifest(resources *rootpublication.StableResou
 	// operational manifest fixed while the staged successor does its file and
 	// directory syncs. No code may reacquire build locks under that gate.
 	opts.releaseRootConstruction()
+	var waitDepsWriteback func() error
 	var syncDeps func() error
 	if !durabilitycut.Enabled() && resources != nil {
 		// Flush external dependency buffers (e.g. value-l255-*.log) to the OS
-		// page cache BEFORE entering parallel manifest/dependency fsync so both
-		// fsync calls reach the kernel simultaneously and coalesce into one
-		// JBD2 commit instead of staggering across two commits.
+		// page cache BEFORE entering parallel manifest/dependency writeback and
+		// fsync so all delayed-allocation extents finish converting before any
+		// fsync runs, coalescing all files into one ext4 JBD2 commit.
 		if flushErr := resources.FlushThrough(); flushErr != nil {
 			return result, update, fmt.Errorf("flush durable-root external dependencies: %w", flushErr)
 		}
 		if db.leafGenerationManifestStore != nil && db.leafGenerationManifestStore.mode == leafGenerationManifestStable &&
 			db.leafGenerationManifestStore.hooks.BeforeTempCreate == nil && db.leafGenerationManifestStore.hooks.BeforeRename == nil {
+			waitDepsWriteback = func() error {
+				if wbErr := resources.WaitWritebackThrough(); wbErr != nil {
+					return fmt.Errorf("wait writeback durable-root external dependencies: %w", wbErr)
+				}
+				return nil
+			}
 			syncDeps = func() error {
-				if syncErr := resources.SyncThrough(); syncErr != nil {
+				if syncErr := resources.SyncThroughAfterWriteback(); syncErr != nil {
 					return fmt.Errorf("sync durable-root external dependencies: %w", syncErr)
 				}
 				return nil
@@ -267,7 +274,7 @@ func (db *DB) bindPublicationLeafManifest(resources *rootpublication.StableResou
 	// stable manifest replacement syncs maindb/leaf_vlog. Any segment created
 	// before this load is provably durable in leaf_vlog once replacement returns.
 	leafDirSeq := db.leafLogDirUnsyncedSeq.Load()
-	update.prepared, update.staged.manifest, err = db.prepareLeafGenerationManifestStableCandidateWithDeps(update.staged.manifest, syncDeps)
+	update.prepared, update.staged.manifest, err = db.prepareLeafGenerationManifestStableCandidateWithDeps(update.staged.manifest, waitDepsWriteback, syncDeps)
 	if err != nil {
 		return result, update, err
 	}
@@ -326,6 +333,7 @@ func (db *DB) prepareSyncOperationalLeafManifest(
 		return nil, nil, false, nil
 	}
 	opts.releaseRootConstruction()
+	var waitDepsWriteback func() error
 	var syncDeps func() error
 	overlapManifestIO := !durabilitycut.Enabled() &&
 		db.leafGenerationManifestStore != nil &&
@@ -335,15 +343,21 @@ func (db *DB) prepareSyncOperationalLeafManifest(
 		db.leafGenerationManifestStore.hooks.BeforeParentSync == nil
 	if !durabilitycut.Enabled() && resources != nil {
 		// Flush external dependency buffers (e.g. value-l255-*.log) to the OS
-		// page cache BEFORE entering parallel manifest/dependency fsync so both
-		// fsync calls reach the kernel simultaneously and coalesce into one
-		// JBD2 commit instead of staggering across two commits.
+		// page cache BEFORE entering parallel manifest/dependency writeback and
+		// fsync so all delayed-allocation extents finish converting before any
+		// fsync runs, coalescing all files into one ext4 JBD2 commit.
 		if flushErr := resources.FlushThrough(); flushErr != nil {
 			return nil, nil, false, fmt.Errorf("flush durable-root external dependencies: %w", flushErr)
 		}
 		if overlapManifestIO {
+			waitDepsWriteback = func() error {
+				if wbErr := resources.WaitWritebackThrough(); wbErr != nil {
+					return fmt.Errorf("wait writeback durable-root external dependencies: %w", wbErr)
+				}
+				return nil
+			}
 			syncDeps = func() error {
-				if syncErr := resources.SyncThrough(); syncErr != nil {
+				if syncErr := resources.SyncThroughAfterWriteback(); syncErr != nil {
 					return fmt.Errorf("sync durable-root external dependencies: %w", syncErr)
 				}
 				return nil
@@ -355,7 +369,7 @@ func (db *DB) prepareSyncOperationalLeafManifest(
 		}
 		dependenciesPreSynced = true
 	}
-	if err := db.replaceLeafGenerationManifestOperationalWithOptions(toPersist, syncDeps, overlapManifestIO); err != nil {
+	if err := db.replaceLeafGenerationManifestOperationalWithWritebackOptions(toPersist, waitDepsWriteback, syncDeps, overlapManifestIO); err != nil {
 		return nil, nil, false, err
 	}
 	db.leafGenerationManifestDirty.Store(false)

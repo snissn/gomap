@@ -344,7 +344,7 @@ func (token *StableResourceToken) cloneOwnedPinnedDirectory(lane, id, path strin
 		kind: ResourceKind(strings.Clone(string(token.kind))), logicalLane: strings.Clone(lane), resourceID: strings.Clone(id), diagnosticPath: strings.Clone(path),
 		generation: token.generation, identity: token.identity, frontier: cloneDurableFrontier(frontier), digest: token.digest, reachability: ReachabilityField(strings.Clone(string(field))), logicalObligations: obligations.values,
 		directory: directory, stability: token.stability, namespace: token.namespace, pinned: token.pinned, pinnedRefs: token.pinnedRefs, flush: token.flush, sync: token.sync,
-		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier, identityPin: identityPin}
+		syncedFrontier: cloneDurableFrontier(token.syncedFrontier), hasSyncedFrontier: token.hasSyncedFrontier, writebackEligible: token.writebackEligible, identityPin: identityPin}
 	cloned.identity.Platform = strings.Clone(token.identity.Platform)
 	cloned.owner.Store(uint32(ResourceOwnerToken))
 	cloned.metrics.registeredNanos = token.metrics.registeredNanos

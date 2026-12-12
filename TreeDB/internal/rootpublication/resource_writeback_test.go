@@ -2,6 +2,7 @@ package rootpublication
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"runtime"
@@ -206,5 +207,85 @@ func TestStableResourceWritebackCoalescedImportClonePinnedFrontier(t *testing.T)
 	clone.Release()
 	if producer.Bytes() != 0 || consumer.Bytes() != 0 {
 		t.Fatalf("metadata retained=%d/%d", producer.Bytes(), consumer.Bytes())
+	}
+}
+
+func TestStableResourceSetWaitWritebackThroughAndTwoPhaseSync(t *testing.T) {
+	dir := t.TempDir()
+	registry := NewIdentityPinRegistry()
+	defer registry.Close()
+	var owner retainedalloc.Owner
+	owner.Initialize(0)
+	var tokens []*StableResourceToken
+	var builder StableResourceSetBuilder
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("seg-%d.vlog", i)
+		f := writeStableResourceFixture(t, dir, name, "hello-world-writeback")
+		identity, err := StableIdentityFromFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.Observe(identity); err != nil {
+			t.Fatal(err)
+		}
+		defer registry.Unobserve(identity)
+		tok, err := NewStableResourceToken(StableResourceSpec{
+			Kind: ResourceValueLog, LogicalLane: "main", ResourceID: name, Generation: uint64(i + 1),
+			DiagnosticPath: "value_vlog/" + name, File: f, Frontier: DurableFrontier{Bytes: 21},
+			Reachability: ReachabilityValueLogPointer, PinRegistry: registry,
+			MetadataOwner: &owner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tok.writebackEligible {
+			t.Fatalf("token %d expected writebackEligible=true", i)
+		}
+		if err := builder.Add(tok); err != nil {
+			tok.Release()
+			t.Fatal(err)
+		}
+		tokens = append(tokens, tok)
+	}
+	set, err := builder.Freeze()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// WaitWritebackThrough must not grant durability credit or skip full SyncFile.
+	if err := set.WaitWritebackThrough(); err != nil {
+		set.Release()
+		t.Fatalf("WaitWritebackThrough: %v", err)
+	}
+	for i, tok := range tokens {
+		if tok.hasSyncedFrontier || tok.metrics.physicalFileSyncs.Load() != 0 {
+			set.Release()
+			t.Fatalf("token %d earned durability credit during WaitWritebackThrough", i)
+		}
+	}
+	if err := set.SyncThroughAfterWriteback(); err != nil {
+		set.Release()
+		t.Fatalf("SyncThroughAfterWriteback: %v", err)
+	}
+	for i, tok := range tokens {
+		if got := tok.metrics.physicalFileSyncs.Load(); got != 1 {
+			set.Release()
+			t.Fatalf("token %d physicalFileSyncs=%d want 1", i, got)
+		}
+	}
+	// Standard 2-phase SyncThrough must also complete cleanly and execute full SyncFile.
+	if err := set.SyncThrough(); err != nil {
+		set.Release()
+		t.Fatalf("SyncThrough: %v", err)
+	}
+	for i, tok := range tokens {
+		if got := tok.metrics.physicalFileSyncs.Load(); got != 2 {
+			set.Release()
+			t.Fatalf("token %d physicalFileSyncs=%d want 2", i, got)
+		}
+	}
+	set.Release()
+	if owner.Bytes() != 0 {
+		t.Fatalf("metadata retained=%d want 0", owner.Bytes())
 	}
 }

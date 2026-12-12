@@ -51,6 +51,15 @@ func TestBeginWritebackRangeAndErrors(t *testing.T) {
 	if err := BeginWriteback(nil, 1); !errors.Is(err, os.ErrInvalid) {
 		t.Fatalf("nil file=%v", err)
 	}
+	if err := WaitWriteback(nil, 1); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("WaitWriteback nil file=%v", err)
+	}
+	if err := WaitWriteback(file, 0); err != nil {
+		t.Fatalf("WaitWriteback zero=%v", err)
+	}
+	if err := WaitWriteback(file, 1<<63); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("WaitWriteback overflow=%v", err)
+	}
 	if n := testing.AllocsPerRun(100, func() {
 		if err := beginWriteback(file, 1, func(*os.File, int64) error { return nil }); err != nil {
 			panic(err)
