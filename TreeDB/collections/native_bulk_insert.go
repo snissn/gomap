@@ -57,6 +57,7 @@ type nativeBulkInsertPreimage struct {
 	prebuiltPrimary *memtable.COWPrebuiltBulk
 	additional      []nativeJSONDomainChange
 	effects         []txnhistory.Effect
+	prebuiltEffects *txnhistory.PrebuiltEffects
 	dependencies    []txnhistory.Dependency
 	payload         []byte
 	payloadPooled   *[]byte
@@ -72,7 +73,11 @@ func (p *nativeBulkInsertPreimage) Close() {
 	}
 	lease := p.lease
 	pooled := p.payloadPooled
+	prebuiltEffects := p.prebuiltEffects
 	*p = nativeBulkInsertPreimage{}
+	if prebuiltEffects != nil {
+		prebuiltEffects.Release()
+	}
 	if lease != nil {
 		lease.Close()
 	}
@@ -1345,6 +1350,24 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 		}
 	}
+	var prebuiltEffects *txnhistory.PrebuiltEffects
+	if len(effects) >= 64 && !hasCapacityBarrierEffects(effects) && (m.db.DurabilityMode() == backenddb.DurabilityDurable || len(effects) >= 8192) {
+		if pbBytes, ok := txnhistory.MeasurePrebuiltEffects(effects); ok {
+			pbCharge := memtable.COWAllocationCharge(pbBytes)
+			admitErr := p.admit(pbCharge)
+			if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
+				if err = joinAsyncWAL(); err != nil {
+					return nil, err
+				}
+				admitErr = p.admit(pbCharge)
+			}
+			if admitErr == nil {
+				if pb, pbErr := txnhistory.BuildPrebuiltEffects(effects); pbErr == nil {
+					prebuiltEffects = pb
+				}
+			}
+		}
+	}
 	if err = joinAsyncWAL(); err != nil {
 		return nil, err
 	}
@@ -1354,6 +1377,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	p.prebuiltPrimary = prebuiltPrimary
 	p.additional = additional
 	p.effects = effects
+	p.prebuiltEffects = prebuiltEffects
 	p.dependencies = dependencies[:len(dependencies):len(dependencies)]
 	p.payload = payload
 	p.payloadCRC = payloadCRC
@@ -1542,6 +1566,7 @@ func (t *NativeJSONTxn) attachNativeBulkInsertPreimage(pre *nativeBulkInsertPrei
 	}
 	g.docCountDelta = int64(len(pre.primary))
 	g.effects = pre.effects
+	g.prebuiltEffects = pre.prebuiltEffects
 	if err := t.appendNativeMember(g, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, pre.payload); err != nil {
 		return true, err
 	}

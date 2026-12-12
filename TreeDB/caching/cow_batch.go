@@ -166,7 +166,11 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 			if plan.Basis != c.cut.semanticRootSet {
 				return backenddb.ErrRootPublicationBasisMismatch
 			}
-			mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
+			if plan.PrebuiltEffects != nil && len(b.entries) == 0 {
+				mutation, err = c.journal.PreparePrebuiltEffects(plan.PrebuiltEffects)
+			} else {
+				mutation, err = c.journal.PrepareEffects(b.entries, nil, false, plan.Effects)
+			}
 		} else {
 			mutation, err = c.journal.Prepare(b.entries, nil, false)
 		}

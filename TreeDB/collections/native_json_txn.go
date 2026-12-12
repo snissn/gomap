@@ -36,6 +36,7 @@ type nativeJSONTxnBinding struct {
 	typedUpdateImages  map[string]nativeTypedUpdateImage
 	projection         *trustedFloat32Projection
 	effects            []txnhistory.Effect
+	prebuiltEffects    *txnhistory.PrebuiltEffects
 	rows               nativeJSONRows
 	stageCharge        uint64
 	validation         indexEncodeArena
@@ -894,7 +895,11 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		}
 		validateWriteEffects = t.validatePreCollapsedWriteEffects
 	}
-	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
+	var prebuiltEffects *txnhistory.PrebuiltEffects
+	if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
+		prebuiltEffects = t.bindings[0].prebuiltEffects
+	}
+	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
 	native := &t.preparedPub
 	if retry != nil && len(t.dependencies) >= 2 {
 		// The singleton's original catalog dependency precedes the point read
