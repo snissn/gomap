@@ -1238,7 +1238,7 @@ func TestColumnarLateTopN_ComputedSecondaryOrderKeyPreservesErrors(t *testing.T)
 		},
 		OrderBy: []query.OrderBySpec{
 			{Field: "ts", Desc: false},
-			{Expr: query.Func("MOD", query.Lit(int64(1)), query.Field("d")), Desc: false},
+			{Expr: query.Call("MOD", query.Lit(query.Int64Value(1)), query.Field("d")), Desc: false},
 		},
 		Limit: 1,
 	}
