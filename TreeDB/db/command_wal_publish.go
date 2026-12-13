@@ -1371,6 +1371,74 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			return decisions, err
 		}
 	}
+	if len(leases) > 1 && !durabilitycut.Enabled() {
+		type unlinkResult struct {
+			err     error
+			removed bool
+		}
+		results := make([]unlinkResult, len(leases))
+		wCount := min(len(leases), 4)
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(wCount)
+		for w := 0; w < wCount; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					leaseIndex := int(nextIdx.Add(1) - 1)
+					if leaseIndex >= len(leases) {
+						return
+					}
+					decision := &decisions[leases[leaseIndex].decision]
+					current, openErr := os.Open(decision.Path)
+					if openErr != nil {
+						results[leaseIndex].err = errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
+						continue
+					}
+					currentIdentity, identityErr := rootpublication.StableIdentityFromFile(current)
+					closeErr := current.Close()
+					if identityErr != nil || closeErr != nil || !rootpublication.SamePhysicalIdentity(decision.identity, currentIdentity) {
+						revalidateErr := errors.Join(identityErr, closeErr)
+						if revalidateErr == nil {
+							revalidateErr = fmt.Errorf("command WAL cleanup target identity changed: %s", filepath.Base(decision.Path))
+						}
+						results[leaseIndex].err = errors.Join(ErrRecoveryRequired, revalidateErr)
+						continue
+					}
+					removeErr := removeCommandWALSegmentWithRetry(decision.Path)
+					if removeErr != nil && !os.IsNotExist(removeErr) {
+						results[leaseIndex].err = removeErr
+						continue
+					}
+					results[leaseIndex].removed = true
+				}
+			}()
+		}
+		wg.Wait()
+		var firstErr error
+		for leaseIndex := range leases {
+			entry := &leases[leaseIndex]
+			decision := &decisions[entry.decision]
+			res := results[leaseIndex]
+			if res.err != nil {
+				decision.Error = res.err.Error()
+				abortEntry(*entry)
+				entry.leases = nil
+				if firstErr == nil {
+					firstErr = res.err
+				}
+				continue
+			}
+			for _, l := range entry.leases {
+				if l != nil {
+					l.CommitDeleted()
+				}
+			}
+			entry.leases = nil
+			decision.Removed = res.removed
+		}
+		return decisions, firstErr
+	}
 	for leaseIndex := range leases {
 		entry := &leases[leaseIndex]
 		decision := &decisions[entry.decision]
