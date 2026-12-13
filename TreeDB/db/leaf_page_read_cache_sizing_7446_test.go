@@ -35,14 +35,19 @@ func TestLeafPageReadCache7446_DefaultSizingAndMetadataOverhead(t *testing.T) {
 	t.Logf("defaultEntries=%d slotSize=%dB bucketSize=%dB keySize=%dB eagerMetaBytes=%d (%.2f MiB)",
 		got, slotSize, bucketSize, keySize, metaBytes, float64(metaBytes)/(1<<20))
 
-	if got != 65536 {
-		t.Fatalf("configuredLeafPageReadCacheEntries(0)=%d, want 65536", got)
+	if got != 8192 {
+		t.Fatalf("configuredLeafPageReadCacheEntries(0)=%d, want 8192", got)
 	}
 	if slotSize > 144 {
 		t.Fatalf("leafPageReadCacheSlot size=%dB (>144B); expected lazy cowCert slab + compact layout", slotSize)
 	}
-	if metaBytes > 10<<20 {
-		t.Fatalf("default eager metadata=%d bytes (%.2f MiB), want <= 10 MiB", metaBytes, float64(metaBytes)/(1<<20))
+	if metaBytes > 2<<20 {
+		t.Fatalf("default eager metadata=%d bytes (%.2f MiB), want <= 2 MiB", metaBytes, float64(metaBytes)/(1<<20))
+	}
+	const semanticEntries = 65536
+	semanticMetaBytes := uint64(semanticEntries)*uint64(slotSize) + uint64((semanticEntries+leafPageReadCacheWays-1)/leafPageReadCacheWays)*uint64(bucketSize)
+	if semanticMetaBytes > 10<<20 {
+		t.Fatalf("semantic(65536) eager metadata=%d bytes (%.2f MiB), want <= 10 MiB", semanticMetaBytes, float64(semanticMetaBytes)/(1<<20))
 	}
 
 	// Small DB must lazily allocate only the backing slabs it actually populates.
@@ -121,21 +126,22 @@ func TestLeafPageReadCache7446_WorkingSet48kMissRate(t *testing.T) {
 		return float64(steadyMisses) / float64(steadyHits+steadyMisses), cache.stats()
 	}
 
+	const semanticEntries = 65536
 	miss8k, st8k := runWorkload(8192)
-	missDefault, stDefault := runWorkload(defaultLeafPageReadCacheEntries)
+	missSemantic, stSemantic := runWorkload(semanticEntries)
 	t.Logf("8192 on 48k working set:         steadyMissRate=%.2f%% evictions=%d backingMiB=%.1f",
 		miss8k*100, st8k.Evictions, float64(st8k.BackingBytes)/(1<<20))
-	t.Logf("default(%d) on 48k working set: steadyMissRate=%.2f%% evictions=%d backingMiB=%.1f",
-		defaultLeafPageReadCacheEntries, missDefault*100, stDefault.Evictions, float64(stDefault.BackingBytes)/(1<<20))
+	t.Logf("semantic(%d) on 48k working set: steadyMissRate=%.2f%% evictions=%d backingMiB=%.1f",
+		semanticEntries, missSemantic*100, stSemantic.Evictions, float64(stSemantic.BackingBytes)/(1<<20))
 
 	if miss8k <= 0.80 {
 		t.Fatalf("8192 steady miss rate=%.2f%% on 48k working set, expected >80%%", miss8k*100)
 	}
-	if missDefault >= 0.20 {
-		t.Fatalf("default(%d) steady miss rate=%.2f%% on 48k working set, want <20%% (4-way Poisson bound at 73%% load)", defaultLeafPageReadCacheEntries, missDefault*100)
+	if missSemantic >= 0.20 {
+		t.Fatalf("semantic(%d) steady miss rate=%.2f%% on 48k working set, want <20%% (4-way Poisson bound at 73%% load)", semanticEntries, missSemantic*100)
 	}
-	if missDefault*4 >= miss8k {
-		t.Fatalf("expected >4x miss-rate reduction: 8192=%.2f%% default(%d)=%.2f%%", miss8k*100, defaultLeafPageReadCacheEntries, missDefault*100)
+	if missSemantic*4 >= miss8k {
+		t.Fatalf("expected >4x miss-rate reduction: 8192=%.2f%% semantic(%d)=%.2f%%", miss8k*100, semanticEntries, missSemantic*100)
 	}
 }
 

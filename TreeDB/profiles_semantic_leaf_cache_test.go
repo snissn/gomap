@@ -16,8 +16,8 @@ func TestOptionsForSemanticDefaultLeafPageReadCacheEntries(t *testing.T) {
 			if opts.LeafPageReadCacheEntries != defaultSemanticLeafPageReadCacheEntries {
 				t.Fatalf("OptionsForSemantic(%s).LeafPageReadCacheEntries=%d, want %d", profile, opts.LeafPageReadCacheEntries, defaultSemanticLeafPageReadCacheEntries)
 			}
-			if opts.LeafPageReadCacheEntries != 32768 {
-				t.Fatalf("OptionsForSemantic(%s).LeafPageReadCacheEntries=%d, want 32768", profile, opts.LeafPageReadCacheEntries)
+			if opts.LeafPageReadCacheEntries != 65536 {
+				t.Fatalf("OptionsForSemantic(%s).LeafPageReadCacheEntries=%d, want 65536", profile, opts.LeafPageReadCacheEntries)
 			}
 
 			baseOpts := OptionsFor(profile, t.TempDir())
@@ -34,7 +34,7 @@ func TestOptionsForSemanticDefaultLeafPageReadCacheEntries(t *testing.T) {
 		t.Fatalf("whitespace env LeafPageReadCacheEntries=%d, want %d", opts.LeafPageReadCacheEntries, defaultSemanticLeafPageReadCacheEntries)
 	}
 
-	// Opening a small semantic DB wires the 32768-slot cache lazily without preallocating 128 MiB.
+	// Opening a small semantic DB wires the 65536-slot cache lazily without preallocating 256 MiB.
 	database, err := Open(opts)
 	if err != nil {
 		t.Fatalf("Open(OptionsForSemantic): %v", err)
@@ -45,8 +45,8 @@ func TestOptionsForSemanticDefaultLeafPageReadCacheEntries(t *testing.T) {
 		}
 	}()
 	stats := database.Stats()
-	if got := stats["treedb.process.read_path.outer_leaf.cache.capacity"]; got != "32768" {
-		t.Fatalf("outer_leaf.cache.capacity=%q, want 32768", got)
+	if got := stats["treedb.process.read_path.outer_leaf.cache.capacity"]; got != "65536" {
+		t.Fatalf("outer_leaf.cache.capacity=%q, want 65536", got)
 	}
 	if rawBacking, ok := stats["treedb.process.read_path.outer_leaf.cache.backing_bytes"]; ok {
 		backing, err := strconv.ParseUint(rawBacking, 10, 64)

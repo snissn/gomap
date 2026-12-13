@@ -1363,11 +1363,11 @@ func TestConfiguredLeafPageReadCacheEntriesDefaultCapsRetainedBytes(t *testing.T
 	t.Setenv(LeafPageReadCacheEntriesEnvKey, "")
 
 	got := configuredLeafPageReadCacheEntries(0)
-	if got != 65536 {
-		t.Fatalf("configuredLeafPageReadCacheEntries()=%d, want 65536", got)
+	if got != 8192 {
+		t.Fatalf("configuredLeafPageReadCacheEntries()=%d, want 8192", got)
 	}
-	if got*page.PageSize != 256<<20 {
-		t.Fatalf("default leaf-page read cache data bytes=%d, want 256MiB", got*page.PageSize)
+	if got*page.PageSize != 32<<20 {
+		t.Fatalf("default leaf-page read cache data bytes=%d, want 32MiB", got*page.PageSize)
 	}
 }
 
