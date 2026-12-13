@@ -933,6 +933,12 @@ func TestCachingLeafPageLogLanes_FlushSyncCloseTouchAllLanes(t *testing.T) {
 
 func TestCachingLeafPageLogSmallBlockBatchPreparesOffLock(t *testing.T) {
 	db, captured, dir := openCachingLeafPageLogLaneTestDB(t)
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
 
 	db.valueLogCompressionMode = uint8(vlogCompressionBlock)
 	db.valueLogBlockCodec = valuelog.BlockCodecZSTD
@@ -1005,11 +1011,34 @@ func TestCachingLeafPageLogSmallBlockBatchPreparesOffLock(t *testing.T) {
 		t.Fatalf("expected LeafPageBatchLog on lane3, got %T", lane3)
 	}
 
+	if !db.leafLogAppendConcurrentOffLockPrep() {
+		t.Fatalf("expected leafLogAppendConcurrentOffLockPrep()=true for multi-lane outer-leaf log with flushApplyConcurrency=%d", db.flushApplyConcurrency)
+	}
+
 	p0 := testLeafPageBytes("offlock-single-0")
 	p1 := testLeafPageBytes("offlock-batch-1")
 	p2 := testLeafPageBytes("offlock-batch-2")
 
-	beforeEncodeNs := db.flushApplyLeafLogEncodeCompressNs.Load()
+	preparedOne, _, err := db.prepareAppendFrameOne(
+		99,
+		p0,
+		vlogWriteBlock,
+		valuelog.BlockCodecZSTD,
+		0,
+		0,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("prepareAppendFrameOne(leaf, block): %v", err)
+	}
+	if preparedOne.bodyBuf == nil || preparedOne.stats.Records != 1 {
+		releasePreparedDictFrame(&preparedOne)
+		t.Fatalf("expected 1 off-lock prepared single-page frame, got bodyBuf=%v records=%d", preparedOne.bodyBuf != nil, preparedOne.stats.Records)
+	}
+	releasePreparedDictFrame(&preparedOne)
+
+	beforeFrames := db.flushApplyLeafLogAppendFrames.Load()
+	beforeRecords := db.flushApplyLeafLogAppendRecords.Load()
 	ptr0, err := lane3.AppendLeafPage(p0)
 	if err != nil {
 		t.Fatalf("AppendLeafPage: %v", err)
@@ -1021,13 +1050,16 @@ func TestCachingLeafPageLogSmallBlockBatchPreparesOffLock(t *testing.T) {
 	if len(ptrs) != 2 {
 		t.Fatalf("AppendLeafPages returned %d ptrs, want 2", len(ptrs))
 	}
-	afterEncodeNs := db.flushApplyLeafLogEncodeCompressNs.Load()
-	if afterEncodeNs <= beforeEncodeNs {
-		t.Fatalf("expected off-lock encode/compress ns to advance: before=%d after=%d", beforeEncodeNs, afterEncodeNs)
+	if gotFrames := db.flushApplyLeafLogAppendFrames.Load() - beforeFrames; gotFrames != 2 {
+		t.Fatalf("expected 2 appended leaf-log frames (1 single + 1 2-page batch), got %d", gotFrames)
+	}
+	if gotRecords := db.flushApplyLeafLogAppendRecords.Load() - beforeRecords; gotRecords != 3 {
+		t.Fatalf("expected 3 appended leaf-log records, got %d", gotRecords)
 	}
 	if err := captured.leafLog.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
+	dbClosed = true
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close cached db: %v", err)
 	}
