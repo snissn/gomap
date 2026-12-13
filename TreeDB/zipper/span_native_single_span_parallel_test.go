@@ -107,7 +107,6 @@ func verifyTreeStructureAndFences(t *testing.T, z *Zipper, rootID uint64) {
 func TestSpanNativeSingleSpanParallelMatchesSerial(t *testing.T) {
 	configs := []struct {
 		name               string
-		outerLeavesInVLog  bool
 		prefixCompression  bool
 		columnarLeaves     bool
 		shortestSeparators bool
@@ -115,29 +114,20 @@ func TestSpanNativeSingleSpanParallelMatchesSerial(t *testing.T) {
 		useWorkerPool      bool
 		overlapOps         int
 	}{
-		{name: "pager_prefix_col_shortsep_pool", outerLeavesInVLog: false, prefixCompression: true, columnarLeaves: true, shortestSeparators: true, useWorkerPool: true},
-		{name: "pager_prefix_col_fullsep_pool", outerLeavesInVLog: false, prefixCompression: true, columnarLeaves: true, shortestSeparators: false, useWorkerPool: true},
-		{name: "pager_noprefix_shortsep_nopool", outerLeavesInVLog: false, prefixCompression: false, columnarLeaves: false, shortestSeparators: true, useWorkerPool: false},
-		{name: "pager_adaptive_shortsep_overlap", outerLeavesInVLog: false, prefixCompression: true, columnarLeaves: true, shortestSeparators: true, adaptiveLeaf: true, useWorkerPool: true, overlapOps: 24},
-		{name: "leaflog_prefix_col_shortsep_pool", outerLeavesInVLog: true, prefixCompression: true, columnarLeaves: true, shortestSeparators: true, useWorkerPool: true},
-		{name: "leaflog_adaptive_shortsep_overlap", outerLeavesInVLog: true, prefixCompression: true, columnarLeaves: true, shortestSeparators: true, adaptiveLeaf: true, useWorkerPool: true, overlapOps: 24},
+		{name: "pager_prefix_col_shortsep_pool", prefixCompression: true, columnarLeaves: true, shortestSeparators: true, useWorkerPool: true},
+		{name: "pager_prefix_col_fullsep_pool", prefixCompression: true, columnarLeaves: true, shortestSeparators: false, useWorkerPool: true},
+		{name: "pager_noprefix_shortsep_nopool", prefixCompression: false, columnarLeaves: false, shortestSeparators: true, useWorkerPool: false},
+		{name: "pager_adaptive_shortsep_overlap", prefixCompression: true, columnarLeaves: true, shortestSeparators: true, adaptiveLeaf: true, useWorkerPool: true, overlapOps: 24},
 	}
 
 	for _, tc := range configs {
 		t.Run(tc.name, func(t *testing.T) {
-			setup := func() (*pager.Pager, *Zipper, uint64, *batchMemoryLeafPageStore) {
+			setup := func() (*pager.Pager, *Zipper, uint64) {
 				p, z := newReadOnlyPrepareZipper(t)
 				z.SetLeafPrefixCompression(tc.prefixCompression)
 				z.SetIndexColumnarLeaves(tc.columnarLeaves)
 				z.SetIndexShortestSeparators(tc.shortestSeparators)
 				z.SetAdaptiveLeafEncoding(tc.adaptiveLeaf)
-				var store *batchMemoryLeafPageStore
-				if tc.outerLeavesInVLog {
-					z.SetOuterLeavesInValueLog(true)
-					store = newBatchMemoryLeafPageStore()
-					z.SetLeafPageLog(store)
-					z.SetLeafPageReader(store)
-				}
 				// Seed a single leaf root with 40 variable-length keys.
 				b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
 				defer func() { _ = b0.Close() }()
@@ -153,11 +143,11 @@ func TestSpanNativeSingleSpanParallelMatchesSerial(t *testing.T) {
 				if err != nil {
 					t.Fatalf("seed Apply: %v", err)
 				}
-				return p, z, rootID, store
+				return p, z, rootID
 			}
 
-			_, serial, serialRoot, _ := setup()
-			nativePager, native, nativeRoot, _ := setup()
+			_, serial, serialRoot := setup()
+			nativePager, native, nativeRoot := setup()
 
 			// Build a large single-span varlen append batch (with optional overwrites
 			// into the seeded range) that forces parallel chunking of the single leaf.
@@ -230,24 +220,22 @@ func TestSpanNativeSingleSpanParallelMatchesSerial(t *testing.T) {
 
 			verifyTreeStructureAndFences(t, native, nativeRes.RootID)
 
-			// Spot-check lookups via tree.Tree in pager mode.
-			if !tc.outerLeavesInVLog {
-				tr := tree.New(nativePager, nil, nativeRes.RootID)
-				for _, idx := range []int{0, 1, 500, 1125, 2250, 3375, tailOps - 1} {
-					var k []byte
-					if idx%5 == 0 {
-						k = []byte(fmt.Sprintf("zeta/very-long-variable-length-prefix/tenant-0001/partition-0002/record-%08d/extra-suffix", idx))
-					} else {
-						k = []byte(fmt.Sprintf("zeta/k/%08d", idx))
-					}
-					wantV := bytes.Repeat([]byte{byte('0' + idx%10)}, 96+(idx%33))
-					gotV, err := tr.Get(k)
-					if err != nil {
-						t.Fatalf("tree.Get(%q): %v", k, err)
-					}
-					if !bytes.Equal(gotV, wantV) {
-						t.Fatalf("tree.Get(%q) mismatch", k)
-					}
+			// Spot-check lookups via tree.Tree.
+			tr := tree.New(nativePager, nil, nativeRes.RootID)
+			for _, idx := range []int{0, 1, 500, 1125, 2250, 3375, tailOps - 1} {
+				var k []byte
+				if idx%5 == 0 {
+					k = []byte(fmt.Sprintf("zeta/very-long-variable-length-prefix/tenant-0001/partition-0002/record-%08d/extra-suffix", idx))
+				} else {
+					k = []byte(fmt.Sprintf("zeta/k/%08d", idx))
+				}
+				wantV := bytes.Repeat([]byte{byte('0' + idx%10)}, 96+(idx%33))
+				gotV, err := tr.Get(k)
+				if err != nil {
+					t.Fatalf("tree.Get(%q): %v", k, err)
+				}
+				if !bytes.Equal(gotV, wantV) {
+					t.Fatalf("tree.Get(%q) mismatch", k)
 				}
 			}
 		})
@@ -303,6 +291,57 @@ func TestSpanNativeSingleSpanParallelFailClosedCases(t *testing.T) {
 		}
 		if !bytes.Equal(collectRootLeafPairs(t, serial, serialNew), collectRootLeafPairs(t, native, res.RootID)) {
 			t.Fatalf("output mismatch on non-append fallback")
+		}
+	})
+
+	t.Run("outer_leaves_in_vlog_falls_back_serial", func(t *testing.T) {
+		setup := func() (*Zipper, uint64) {
+			p, z := newReadOnlyPrepareZipper(t)
+			z.SetOuterLeavesInValueLog(true)
+			store := newBatchMemoryLeafPageStore()
+			z.SetLeafPageLog(store)
+			z.SetLeafPageReader(store)
+			b0 := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
+			defer func() { _ = b0.Close() }()
+			if err := b0.Set([]byte("alpha/0"), []byte("v")); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+			root, _, _, err := z.Apply(allocEmptyLeafRoot(t, p), b0)
+			if err != nil {
+				t.Fatalf("seed Apply: %v", err)
+			}
+			return z, root
+		}
+		serial, serialRoot := setup()
+		native, nativeRoot := setup()
+
+		delta := batch.New(panicValueReader{}, page.DefaultInlineThreshold)
+		defer func() { _ = delta.Close() }()
+		for i := 0; i < 3000; i++ {
+			if err := delta.Set([]byte(fmt.Sprintf("zeta/%08d", i)), []byte("val")); err != nil {
+				t.Fatalf("Set %d: %v", i, err)
+			}
+		}
+
+		serialNew, _, _, err := serial.Apply(serialRoot, delta)
+		if err != nil {
+			t.Fatalf("serial Apply: %v", err)
+		}
+		pool := NewApplyWorkerPool(4)
+		defer pool.Close()
+		res, err := native.ApplyWithOptions(nativeRoot, delta, ApplyOptions{
+			SpanNativeApply:          true,
+			ParallelApplyConcurrency: 4,
+			ParallelApplyWorkerPool:  pool,
+		})
+		if err != nil {
+			t.Fatalf("native ApplyWithOptions: %v", err)
+		}
+		if !res.SpanNativeUsed || res.SpanNativeWorkers != 1 {
+			t.Fatalf("expected fail-closed serial single-span for outerLeavesInValueLog (used=true, workers=1), got used=%v workers=%d", res.SpanNativeUsed, res.SpanNativeWorkers)
+		}
+		if !bytes.Equal(collectRootLeafPairs(t, serial, serialNew), collectRootLeafPairs(t, native, res.RootID)) {
+			t.Fatalf("output mismatch on outerLeavesInValueLog fallback")
 		}
 	})
 
