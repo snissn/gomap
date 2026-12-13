@@ -6,18 +6,68 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
 	mongoFilterWriteMaxAttempts    = 4
-	mongoFilterUpdateManyChunkSize = 2048
+	mongoFilterUpdateManyChunkSize = 16384
 )
+
+// mongoFilterUpdateManyChunkHook is an optional test-only observer/injector
+// invoked before each batch chunk attempt in runMongoFilterUpdateMany.
+// Returning a non-nil error short-circuits the batch call with that error
+// (used to deterministically test ErrCOWCapacity chunk-halving fallback).
+var mongoFilterUpdateManyChunkHook func(chunkLen int, bsonSetBatch bool) error
+
+type mongoFilterUpdateManyBatchScratch struct {
+	state      mongoFilterUpdateManyState
+	chunkItems []collections.UpdateBatchItem
+}
+
+var mongoFilterUpdateManyScratchPool = sync.Pool{
+	New: func() any {
+		return &mongoFilterUpdateManyBatchScratch{}
+	},
+}
+
+func (sc *mongoFilterUpdateManyBatchScratch) ensureCap(n int) {
+	if len(sc.state.predicateMatched) < n {
+		sc.state.predicateMatched = make([]bool, n)
+	}
+	oldLen := len(sc.chunkItems)
+	if oldLen < n {
+		next := make([]collections.UpdateBatchItem, n)
+		copy(next, sc.chunkItems)
+		for i := oldLen; i < n; i++ {
+			idx := i
+			next[idx].Update = func(stored []byte) ([]byte, bool, error) {
+				return sc.state.updateDoc(sc.state.chunk[idx], stored, &sc.state.predicateMatched[idx])
+			}
+		}
+		sc.chunkItems = next
+	}
+}
+
+func (sc *mongoFilterUpdateManyBatchScratch) resetForPool(used int) {
+	sc.state.col = nil
+	sc.state.materializer = nil
+	sc.state.update = mongoUpdateItem{}
+	sc.state.fastPlan = rawBSONSetIncPlan{}
+	sc.state.hasFastPlan = false
+	sc.state.chunk = nil
+	for i := 0; i < used && i < len(sc.chunkItems); i++ {
+		sc.chunkItems[i].DocumentID = nil
+	}
+}
 
 func resetMongoFilterWriteAttempt(predicateMatched *bool) {
 	*predicateMatched = false
@@ -1075,6 +1125,13 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	if len(keys) == 0 {
 		return 0, 0, false, nil
 	}
+	// Sort selected primary keys in ascending byte order before chunking so
+	// grouped-frame value-log reads and B-tree leaf lookups execute sequentially
+	// instead of scattering across primary-key space (common after secondary
+	// index range/$in scans).
+	if len(keys) > 1 && !slices.IsSortedFunc(keys, bytes.Compare) {
+		slices.SortFunc(keys, bytes.Compare)
+	}
 	if s.filterWriteSelectedHook != nil {
 		s.filterWriteSelectedHook()
 	}
@@ -1091,15 +1148,21 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	if format == collections.DocumentFormatBSON {
 		fastPlan, hasFastPlan = buildRawBSONSetIncPlan(update)
 	}
-	state := &mongoFilterUpdateManyState{
-		col:           col,
-		format:        format,
-		materializer:  materializer,
-		update:        update,
-		unconditional: isUnconditionalFindPlan(update.plan),
-		fastPlan:      fastPlan,
-		hasFastPlan:   hasFastPlan,
-	}
+	chunkCap := min(len(keys), mongoFilterUpdateManyChunkSize)
+	scratch := mongoFilterUpdateManyScratchPool.Get().(*mongoFilterUpdateManyBatchScratch)
+	usedChunkItems := 0
+	defer func() {
+		scratch.resetForPool(usedChunkItems)
+		mongoFilterUpdateManyScratchPool.Put(scratch)
+	}()
+	state := &scratch.state
+	state.col = col
+	state.format = format
+	state.materializer = materializer
+	state.update = update
+	state.unconditional = isUnconditionalFindPlan(update.plan)
+	state.fastPlan = fastPlan
+	state.hasFastPlan = hasFastPlan
 
 	var matched, modified int32
 	runSequentialChunk := func(chunk [][]byte) error {
@@ -1125,35 +1188,59 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 		return nil
 	}
 
-	chunkCap := min(len(keys), mongoFilterUpdateManyChunkSize)
+	chunkSize := chunkCap
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+
 	if mongoFilterUpdateManyCanUseBSONSetBatch(format, update) {
 		bsonSetItems := make([]collections.BSONSetUpdateBatchItem, chunkCap)
-		for offset := 0; offset < len(keys); offset += mongoFilterUpdateManyChunkSize {
+		for offset := 0; offset < len(keys); {
 			if err := update.budget.checkDeadline(); err != nil {
 				return matched, modified, false, err
 			}
-			end := min(offset+mongoFilterUpdateManyChunkSize, len(keys))
-			chunk := keys[offset:end]
-			n := len(chunk)
+			n := min(chunkSize, len(keys)-offset)
+			chunk := keys[offset : offset+n]
 			for i, key := range chunk {
 				bsonSetItems[i] = collections.BSONSetUpdateBatchItem{
 					DocumentID: key,
 					Fields:     update.bsonSetFields,
 				}
 			}
-			results, batched, batchErr := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(bsonSetItems[:n])
+			var (
+				results  []collections.UpdateBatchResult
+				batched  bool
+				batchErr error
+			)
+			if mongoFilterUpdateManyChunkHook != nil {
+				batchErr = mongoFilterUpdateManyChunkHook(n, true)
+			}
+			if batchErr == nil {
+				results, batched, batchErr = col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(bsonSetItems[:n])
+			}
 			if !batched && batchErr == nil {
 				if seqErr := runSequentialChunk(chunk); seqErr != nil {
 					return matched, modified, false, seqErr
 				}
+				offset += n
 				continue
 			}
 			if batchErr != nil {
 				journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
-				if n > 1 && !journalCompleted && !errors.Is(batchErr, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(batchErr) {
+				preCommit := !journalCompleted && !errors.Is(batchErr, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(batchErr)
+				if n > 1 && preCommit && errors.Is(batchErr, memtable.ErrCOWCapacity) {
+					// COW memory budget rejected this chunk size pre-commit.
+					// Halve the active chunk size and retry from the same
+					// offset so large batches adapt cleanly without dropping
+					// straight to 1-doc-per-fsync sequential fallback.
+					chunkSize = max(n/2, 1)
+					continue
+				}
+				if n > 1 && preCommit {
 					if seqErr := runSequentialChunk(chunk); seqErr != nil {
 						return matched, modified, false, seqErr
 					}
+					offset += n
 					continue
 				}
 				return matched, modified, false, batchErr
@@ -1166,32 +1253,40 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 					modified++
 				}
 			}
+			offset += n
 		}
 		return matched, modified, false, nil
 	}
 
-	state.predicateMatched = make([]bool, chunkCap)
-	chunkItems := make([]collections.UpdateBatchItem, chunkCap)
-	for i := 0; i < chunkCap; i++ {
-		idx := i
-		chunkItems[idx].Update = func(stored []byte) ([]byte, bool, error) {
-			return state.updateDoc(state.chunk[idx], stored, &state.predicateMatched[idx])
-		}
-	}
-	for offset := 0; offset < len(keys); offset += mongoFilterUpdateManyChunkSize {
+	scratch.ensureCap(chunkCap)
+	chunkItems := scratch.chunkItems
+	for offset := 0; offset < len(keys); {
 		if err := update.budget.checkDeadline(); err != nil {
 			return matched, modified, false, err
 		}
-		end := min(offset+mongoFilterUpdateManyChunkSize, len(keys))
-		chunk := keys[offset:end]
-		n := len(chunk)
+		n := min(chunkSize, len(keys)-offset)
+		chunk := keys[offset : offset+n]
+		if n > usedChunkItems {
+			usedChunkItems = n
+		}
 		state.chunk = chunk
 		clear(state.predicateMatched[:n])
 		for i, key := range chunk {
 			chunkItems[i].DocumentID = key
 		}
 
-		results, batched, err := col.UpdateBatchIfNoSecondaryUniqueIndexChanges(chunkItems[:n])
+		var (
+			results []collections.UpdateBatchResult
+			batched bool
+		)
+		if mongoFilterUpdateManyChunkHook != nil {
+			err = mongoFilterUpdateManyChunkHook(n, false)
+		} else {
+			err = nil
+		}
+		if err == nil {
+			results, batched, err = col.UpdateBatchIfNoSecondaryUniqueIndexChanges(chunkItems[:n])
+		}
 		if !batched && err == nil {
 			// Secondary unique index values changed in this chunk. Use
 			// sequential conditional updates rather than UpdateBatch so a
@@ -1200,19 +1295,29 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 			if seqErr := runSequentialChunk(chunk); seqErr != nil {
 				return matched, modified, false, seqErr
 			}
+			offset += n
 			continue
 		}
 		if err != nil {
 			// The batch API aborts the entire chunk pre-commit on a callback or
 			// constraint error. When the error is known to be pre-commit and
-			// the chunk has multiple keys, fall back to sequential conditional
-			// updates so earlier matching documents in the chunk still apply
-			// and matched/modified counts match sequential semantics.
+			// the chunk has multiple keys:
+			//  - On memtable.ErrCOWCapacity, halve chunkSize and retry from the
+			//    same offset so tight COW budgets degrade gracefully.
+			//  - On other pre-commit errors, fall back to sequential conditional
+			//    updates so earlier matching documents in the chunk still apply
+			//    and matched/modified counts match sequential semantics.
 			journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
-			if n > 1 && !journalCompleted && !errors.Is(err, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(err) {
+			preCommit := !journalCompleted && !errors.Is(err, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(err)
+			if n > 1 && preCommit && errors.Is(err, memtable.ErrCOWCapacity) {
+				chunkSize = max(n/2, 1)
+				continue
+			}
+			if n > 1 && preCommit {
 				if seqErr := runSequentialChunk(chunk); seqErr != nil {
 					return matched, modified, false, seqErr
 				}
+				offset += n
 				continue
 			}
 			return matched, modified, false, err
@@ -1226,6 +1331,7 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 				modified++
 			}
 		}
+		offset += n
 	}
 	return matched, modified, false, nil
 }
