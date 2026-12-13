@@ -327,8 +327,8 @@ func TestApplyProfile_WALOnFastKeepsWALOn(t *testing.T) {
 	if opts.ValueLog.ForcePointers {
 		t.Fatalf("expected ValueLog.ForcePointers=false for wal_on_fast profile")
 	}
-	if opts.ValueLog.CurrentWritableMmap {
-		t.Fatalf("expected ValueLog.CurrentWritableMmap=false for command_wal_relaxed")
+	if !opts.ValueLog.CurrentWritableMmap {
+		t.Fatalf("expected ValueLog.CurrentWritableMmap=true for command_wal_relaxed")
 	}
 	if !opts.LeafPrefixCompression {
 		t.Fatalf("expected LeafPrefixCompression=true for wal_on_fast profile")
@@ -470,8 +470,8 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 	if !opts.IndexOuterLeavesInValueLog || !opts.LeafPrefixCompression || !opts.IndexColumnarLeaves || !opts.IndexPackedValuePtr {
 		t.Fatalf("expected command_wal_durable to keep the fast collection/index layout bundle: %+v", opts)
 	}
-	if opts.ValueLog.CurrentWritableMmap {
-		t.Fatalf("expected command_wal_durable to disable current writable mmap for production memory bounds")
+	if !opts.ValueLog.CurrentWritableMmap {
+		t.Fatalf("expected command_wal_durable to enable current writable mmap")
 	}
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for command_wal_durable profile")
@@ -519,8 +519,8 @@ func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing
 	if !opts.IndexOuterLeavesInValueLog || !opts.LeafPrefixCompression || !opts.IndexColumnarLeaves || !opts.IndexPackedValuePtr {
 		t.Fatalf("expected command_wal_relaxed to keep the fast collection/index layout bundle: %+v", opts)
 	}
-	if opts.ValueLog.CurrentWritableMmap {
-		t.Fatalf("expected command_wal_relaxed to disable current writable mmap for production memory bounds")
+	if !opts.ValueLog.CurrentWritableMmap {
+		t.Fatalf("expected command_wal_relaxed to enable current writable mmap")
 	}
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for command_wal_relaxed profile")
@@ -661,8 +661,8 @@ func TestApplyProfile_DurableAliasUsesCanonicalCommandWALBundle(t *testing.T) {
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for durable profile")
 	}
-	if opts.ValueLog.CurrentWritableMmap {
-		t.Fatalf("expected ValueLog.CurrentWritableMmap=false for durable profile")
+	if !opts.ValueLog.CurrentWritableMmap {
+		t.Fatalf("expected ValueLog.CurrentWritableMmap=true for durable profile")
 	}
 	if opts.ValueLog.AllowOuterLeafZSTD {
 		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for durable alias")

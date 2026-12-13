@@ -98,8 +98,12 @@ func TestMmapAdmission_RechecksBeforePublication(t *testing.T) {
 					t.Fatal("pre-publication admission unexpectedly denied")
 				}
 				a.remapToFileSize()
-				b.remapToFileSize()
+				// Exhaust a's dead-mapping cap so budget-full admission cannot evict a,
+				// preserving deterministic denial + memoized fallback for b.
 				mappedA, _ := a.mmapData.Load().([]byte)
+				a.deadMappingsCount.Store(uint64(effectiveMaxDeadMappings(len(mappedA))))
+				b.remapToFileSize()
+				mappedA, _ = a.mmapData.Load().([]byte)
 				mappedB, _ := b.mmapData.Load().([]byte)
 				if int64(len(mappedA)) != info.Size() || len(mappedB) != 0 {
 					t.Fatalf("admission overshot budget: mapped A=%d B=%d file=%d", len(mappedA), len(mappedB), info.Size())

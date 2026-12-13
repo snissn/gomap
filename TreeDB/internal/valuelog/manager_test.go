@@ -995,8 +995,8 @@ func TestManagerPromoteCurrentWritable_KeepsLeafCurrentMmapWhenSealedBudgetAllow
 		t.Fatalf("expected no extra remap for recently sealed leaf segment, before=%d after=%d", beforeRemaps, remaps)
 	}
 	currentSegs, currentBytes, sealedSegs, sealedBytes, deadMappings, deadBytes := mgr.MmapResidencyStats()
-	if currentSegs != 0 || currentBytes != 0 {
-		t.Fatalf("expected no mapped current segment before reading the new current file, currentSegs=%d currentBytes=%d", currentSegs, currentBytes)
+	if currentSegs != 1 || currentBytes == 0 {
+		t.Fatalf("expected newly promoted current segment to reserve upfront over-EOF mmap, currentSegs=%d currentBytes=%d", currentSegs, currentBytes)
 	}
 	if sealedSegs != 1 || sealedBytes == 0 {
 		t.Fatalf("expected one mapped sealed segment after promotion, sealedSegs=%d sealedBytes=%d", sealedSegs, sealedBytes)
@@ -1154,8 +1154,8 @@ func TestManagerPromoteCurrentWritable_RetiresDemotedLeafWhenSealedBudgetAlready
 		t.Fatalf("expected demoted second segment to move prior current mmap into deadMappings")
 	}
 	currentSegs, _, sealedSegs, _, deadMappings, _ := mgr.MmapResidencyStats()
-	if currentSegs != 0 {
-		t.Fatalf("expected new current segment to remain unmapped before any read, currentSegs=%d", currentSegs)
+	if currentSegs != 1 {
+		t.Fatalf("expected newly promoted current segment to reserve upfront over-EOF mmap, currentSegs=%d", currentSegs)
 	}
 	if sealedSegs != 1 {
 		t.Fatalf("expected sealed mmap count to stay capped at one, sealedSegs=%d", sealedSegs)
@@ -1611,6 +1611,10 @@ func TestReadUnsafe_SealedLazyMmapBudgetFallsBackToReadAt(t *testing.T) {
 		t.Fatalf("expected first sealed segment to consume the lazy mmap budget")
 	}
 
+	// Exhaust f1's dead-mapping cap so coldest-sealed eviction cannot retire f1,
+	// exercising the memoized count-cap denial + ReadAt fallback path.
+	f1.deadMappingsCount.Store(uint64(effectiveMaxDeadMappings(len(func() []byte { d, _ := f1.mmapData.Load().([]byte); return d }()))))
+
 	got2, err := set.ReadUnsafe(ptr2)
 	if err != nil {
 		t.Fatalf("ReadUnsafe(ptr2): %v", err)
@@ -1687,9 +1691,10 @@ func TestReadUnsafe_SealedLazyMmapByteBudgetFallsBackToReadAt(t *testing.T) {
 	if len(mapped1) == 0 {
 		t.Fatalf("expected first sealed segment to be mapped")
 	}
-	// Constrain sealed mmap bytes to exactly the current mapped bytes so the
-	// next sealed segment must use ReadAt.
+	// Constrain sealed mmap bytes to exactly the current mapped bytes and prevent
+	// f1 eviction so the next sealed segment must fall back to ReadAt.
 	MaxMappedSealedBytes = int64(len(mapped1))
+	f1.deadMappingsCount.Store(uint64(effectiveMaxDeadMappings(len(mapped1))))
 
 	got2, err := set.ReadUnsafe(ptr2)
 	if err != nil {

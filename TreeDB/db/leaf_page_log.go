@@ -1218,6 +1218,16 @@ func (db *DB) RegisterValueLogSegmentReplacing(path string, fileID, previousFile
 	return nil
 }
 
+// NoteValueLogFlushedFileSize records the monotonic kernel-written byte
+// frontier for an active value-log or leaf-log segment on the backend read
+// manager so active-segment mmap reads avoid Stat() syscalls.
+func (db *DB) NoteValueLogFlushedFileSize(fileID uint32, size int64) {
+	if db == nil || db.valueLogManager == nil || fileID == 0 || size <= 0 {
+		return
+	}
+	db.valueLogManager.NoteFlushedFileSize(fileID, size)
+}
+
 // ensureLeafPageLogSegmentRegistered tries to keep the leaf-page log's current
 // writable segment visible in the value-log manager without a full directory
 // scan. Returns (true, nil) when registration is confirmed on the no-refresh

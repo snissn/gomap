@@ -291,12 +291,12 @@ func applyResolvedDurabilityContract(opts *Options, resolved Profile) {
 		opts.CommandWAL = true
 		opts.Durability = DurabilityDurable
 		opts.ValueLog.ReadIntegrity = IntegrityVerify
-		opts.ValueLog.CurrentWritableMmap = false
+		opts.ValueLog.CurrentWritableMmap = true
 	case ProfileCommandWALRelaxed:
 		opts.CommandWAL = true
 		opts.Durability = DurabilityWALOnRelaxed
 		opts.ValueLog.ReadIntegrity = IntegrityVerify
-		opts.ValueLog.CurrentWritableMmap = false
+		opts.ValueLog.CurrentWritableMmap = true
 	case ProfileNoWALFast:
 		opts.CommandWAL = false
 		opts.Durability = DurabilityWALOffRelaxed
@@ -565,7 +565,7 @@ func applyCommandWALDurableProfile(opts *Options) {
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityDurable
-	opts.ValueLog.CurrentWritableMmap = false
+	opts.ValueLog.CurrentWritableMmap = true
 	applyCommandWALProfileSegmentDefaults(opts)
 }
 
@@ -575,7 +575,7 @@ func applyCommandWALRelaxedProfile(opts *Options) {
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityWALOnRelaxed
-	opts.ValueLog.CurrentWritableMmap = false
+	opts.ValueLog.CurrentWritableMmap = true
 	applyCommandWALProfileSegmentDefaults(opts)
 }
 

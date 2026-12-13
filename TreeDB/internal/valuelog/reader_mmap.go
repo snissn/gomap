@@ -69,6 +69,8 @@ const (
 	enableAdaptiveCapEnvKey         = "TREEDB_VLOG_ADAPTIVE_DEAD_MAPPINGS"
 	enableCurrentWritableEnvKey     = "TREEDB_VLOG_ENABLE_CURRENT_WRITABLE_MMAP"
 	enableCurrentLeafWritableEnvKey = "TREEDB_VLOG_ENABLE_CURRENT_LEAF_WRITABLE_MMAP"
+	currentWritableEnvKey           = "TREEDB_VLOG_CURRENT_WRITABLE_MMAP"
+	currentLeafWritableEnvKey       = "TREEDB_VLOG_CURRENT_LEAF_WRITABLE_MMAP"
 	currentWritableMapTargetEnvKey  = "TREEDB_VLOG_CURRENT_WRITABLE_MMAP_TARGET_BYTES"
 	maxMappedSealedEnvKey           = "TREEDB_VLOG_MAX_MAPPED_SEALED_SEGMENTS"
 	maxMappedSealedBytesEnvKey      = "TREEDB_VLOG_MAX_MAPPED_SEALED_BYTES"
@@ -83,20 +85,24 @@ const (
 	// process RSS. Keep a bounded 1.5GiB sealed-leaf window by default and let
 	// older generations fall back to ReadAt; operators can raise the env cap for
 	// throughput-biased experiments.
-	defaultMaxMappedLeafSealedBytes = 1536 << 20
-	defaultCurrentWritableMapTarget = 32 << 20
+	defaultMaxMappedLeafSealedBytes      = 1536 << 20
+	defaultCurrentWritableMapTarget      = 32 << 20
+	defaultLeafWritableMmapReserveBytes  = 64 << 20  // 32 MiB leaf segment target + 32 MiB headroom
+	defaultValueWritableMmapReserveBytes = 288 << 20 // 256 MiB value segment target + 32 MiB headroom
 )
 
 var (
-	maxDeadMappingsExplicit        bool
-	adaptiveDeadMappings                 = defaultAdaptiveCapEnabled
-	enableCurrentWritableMmap            = false
-	enableCurrentLeafWritableMmap        = false
-	CurrentWritableMmapTargetBytes       = int64(defaultCurrentWritableMapTarget)
-	MaxMappedSealedSegments              = defaultMaxMappedSealed
-	MaxMappedSealedBytes           int64 = defaultMaxMappedSealedBytes
-	MaxMappedLeafSealedSegments          = defaultMaxMappedLeafSealed
-	MaxMappedLeafSealedBytes       int64 = defaultMaxMappedLeafSealedBytes
+	maxDeadMappingsExplicit             bool
+	adaptiveDeadMappings                      = defaultAdaptiveCapEnabled
+	enableCurrentWritableMmap                 = false
+	enableCurrentLeafWritableMmap             = false
+	disableCurrentWritableMmapByEnv           = false
+	disableCurrentLeafWritableMmapByEnv       = false
+	CurrentWritableMmapTargetBytes            = int64(defaultCurrentWritableMapTarget)
+	MaxMappedSealedSegments                   = defaultMaxMappedSealed
+	MaxMappedSealedBytes                int64 = defaultMaxMappedSealedBytes
+	MaxMappedLeafSealedSegments               = defaultMaxMappedLeafSealed
+	MaxMappedLeafSealedBytes            int64 = defaultMaxMappedLeafSealedBytes
 )
 
 func init() {
@@ -114,21 +120,26 @@ func init() {
 			adaptiveDeadMappings = true
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv(enableCurrentWritableEnvKey)); raw != "" {
-		switch strings.ToLower(raw) {
-		case "0", "false", "off", "no":
-			enableCurrentWritableMmap = false
-		case "1", "true", "on", "yes":
-			enableCurrentWritableMmap = true
+	parseEnvBool := func(keys ...string) (val bool, set bool) {
+		for _, k := range keys {
+			if raw := strings.TrimSpace(os.Getenv(k)); raw != "" {
+				switch strings.ToLower(raw) {
+				case "0", "false", "off", "no":
+					return false, true
+				case "1", "true", "on", "yes":
+					return true, true
+				}
+			}
 		}
+		return false, false
 	}
-	if raw := strings.TrimSpace(os.Getenv(enableCurrentLeafWritableEnvKey)); raw != "" {
-		switch strings.ToLower(raw) {
-		case "0", "false", "off", "no":
-			enableCurrentLeafWritableMmap = false
-		case "1", "true", "on", "yes":
-			enableCurrentLeafWritableMmap = true
-		}
+	if v, ok := parseEnvBool(currentWritableEnvKey, enableCurrentWritableEnvKey); ok {
+		enableCurrentWritableMmap = v
+		disableCurrentWritableMmapByEnv = !v
+	}
+	if v, ok := parseEnvBool(currentLeafWritableEnvKey, enableCurrentLeafWritableEnvKey); ok {
+		enableCurrentLeafWritableMmap = v
+		disableCurrentLeafWritableMmapByEnv = !v
 	}
 	if raw := strings.TrimSpace(os.Getenv(currentWritableMapTargetEnvKey)); raw != "" {
 		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
@@ -173,13 +184,23 @@ func (f *File) currentWritablePersistentMmapEnabled() bool {
 	if f == nil || !f.currentWritable.Load() {
 		return false
 	}
+	isLeaf := isLeafLogFileID(f.ID)
+	if isLeaf && disableCurrentLeafWritableMmapByEnv {
+		return false
+	}
+	if !isLeaf && disableCurrentWritableMmapByEnv {
+		return false
+	}
+	if isLeaf && disableCurrentWritableMmapByEnv && !enableCurrentLeafWritableMmap {
+		return false
+	}
 	if f.manager != nil && f.manager.currentWritableMmap.Load() {
 		return true
 	}
 	if enableCurrentWritableMmap {
 		return true
 	}
-	return enableCurrentLeafWritableMmap && isLeafLogFileID(f.ID)
+	return enableCurrentLeafWritableMmap && isLeaf
 }
 
 func effectiveMaxDeadMappings(mappedLen int) int {
@@ -276,6 +297,115 @@ func currentWritableMmapTargetSize(currentSize int64) int64 {
 	return currentSize + add
 }
 
+func (f *File) currentWritableUpfrontReserveBytes() int64 {
+	const is64Bit = ^uintptr(0)>>63 == 1
+	var reserve int64
+	if f != nil && isLeafLogFileID(f.ID) {
+		reserve = defaultLeafWritableMmapReserveBytes
+		if f.manager != nil {
+			if custom := f.manager.currentWritableLeafReserveBytes.Load(); custom > 0 {
+				reserve = custom
+			}
+		}
+	} else {
+		reserve = defaultValueWritableMmapReserveBytes
+		if f != nil && f.manager != nil {
+			if custom := f.manager.currentWritableValueReserveBytes.Load(); custom > 0 {
+				reserve = custom
+			}
+		}
+	}
+	if !is64Bit {
+		// Avoid exhausting 32-bit virtual address space with large per-segment reservations.
+		if CurrentWritableMmapTargetBytes > 0 && CurrentWritableMmapTargetBytes < reserve {
+			reserve = CurrentWritableMmapTargetBytes
+		}
+	} else if CurrentWritableMmapTargetBytes > reserve {
+		reserve = CurrentWritableMmapTargetBytes
+	}
+	if runtime.GOARCH == "386" && reserve > int64(^uint32(0)) {
+		reserve = int64(^uint32(0))
+	}
+	return reserve
+}
+
+func (f *File) currentWritableMmapGrowthSize(currentSize, currentMappedLen int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	reserve := f.currentWritableUpfrontReserveBytes()
+	if currentSize <= 0 {
+		return reserve
+	}
+	target := currentWritableMmapTargetSize(currentSize)
+	if reserve > target {
+		target = reserve
+	}
+	if currentMappedLen > 0 && currentSize >= currentMappedLen {
+		// Grow geometrically (2x) when an oversized jumbo record exceeds the
+		// upfront virtual reservation.
+		grown := currentMappedLen
+		for grown <= currentSize {
+			if grown > maxInt64/2 {
+				grown = currentSize
+				break
+			}
+			grown *= 2
+		}
+		if grown > target {
+			target = grown
+		}
+	}
+	return target
+}
+
+// reserveCurrentWritableMmapLocked creates a single upfront over-EOF
+// PROT_READ, MAP_SHARED virtual reservation for an active segment. Callers
+// must hold m.mu.Lock() (when f.manager != nil).
+func (f *File) reserveCurrentWritableMmapLocked() {
+	if f == nil || f.closed.Load() || f.File == nil || !f.currentWritablePersistentMmapEnabled() {
+		return
+	}
+	f.remapMu.Lock()
+	defer f.remapMu.Unlock()
+	if f.closed.Load() || f.File == nil || !f.currentWritablePersistentMmapEnabled() {
+		return
+	}
+	data, _ := f.mmapData.Load().([]byte)
+	reserveBytes := f.currentWritableMmapGrowthSize(f.fileSize.Load(), int64(len(data)))
+	if reserveBytes <= 0 || reserveBytes > int64(int(reserveBytes)) {
+		return
+	}
+	if runtime.GOARCH == "386" && reserveBytes > int64(^uint32(0)) {
+		return
+	}
+	if len(data) > 0 && int64(len(data)) >= reserveBytes {
+		return
+	}
+	if data != nil && deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+		return
+	}
+	mapping, err := mapOwnedReadOnlyV6(f.File, int(reserveBytes))
+	if err != nil {
+		// Graceful fallback to ReadAt on unsupported platforms or ENOMEM.
+		return
+	}
+	if data != nil {
+		eff := effectiveMappedFileBytes(f, data)
+		if eff > 0 && eff <= uint64(len(data)) {
+			madviseReleaseFilePages(data[:eff])
+		}
+		owner := f.detachMmapOwnerV6Locked(data)
+		if !owner.constructor {
+			f.legacyMappingV6 = true
+		}
+		f.deadMappings = append(f.deadMappings, owner)
+		f.deadMappingsCount.Add(1)
+		f.deadMappedBytes.Add(uint64(len(data)))
+	}
+	f.currentMappingV6 = mapping
+	f.mmapData.Store(mapping.data)
+	f.remapCount.Add(1)
+}
+
 func (f *File) retirePersistentMmapToDead() {
 	if f == nil {
 		return
@@ -298,6 +428,10 @@ func (f *File) retirePersistentMmapToDeadLocked() bool {
 		// budget is exhausted. That preserves reader safety without allowing the
 		// dead-mapping list to grow without bound.
 		return false
+	}
+	eff := effectiveMappedFileBytes(f, data)
+	if eff > 0 && eff <= uint64(len(data)) {
+		madviseReleaseFilePages(data[:eff])
 	}
 	owner := f.detachMmapOwnerV6Locked(data)
 	if !owner.constructor {
@@ -352,7 +486,7 @@ func (f *File) tryRefreshMmapRange(start, end int64) ([]byte, bool) {
 	// safe read paths, which do not re-enter tryEnableSealedLazyMmap.
 	f.remapToFileSize()
 	data, _ := f.mmapData.Load().([]byte)
-	if data == nil || end > int64(len(data)) {
+	if data == nil || end > int64(len(data)) || f.verifiedFileSize.Load() < end {
 		return nil, false
 	}
 	return data, true
@@ -365,10 +499,15 @@ func (f *File) ensureMmapRangeReadable(data []byte, start, end int64) ([]byte, b
 	if data == nil || end > int64(len(data)) {
 		return f.tryRefreshMmapRange(start, end)
 	}
-	if known := f.fileSize.Load(); known >= end {
-		if known <= int64(len(data)) || f.verifiedFileSize.Load() >= end {
+	if f.verifiedFileSize.Load() >= end {
+		return data, true
+	}
+	if f.File == nil {
+		// Synthetic in-memory test File without an underlying *os.File.
+		if !f.currentWritable.Load() && f.fileSize.Load() >= end {
 			return data, true
 		}
+		return nil, false
 	}
 	info, err := f.File.Stat()
 	if err != nil {
@@ -470,7 +609,7 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 	}
 	mapSize := currentSize
 	if f.currentWritablePersistentMmapEnabled() {
-		mapSize = currentWritableMmapTargetSize(currentSize)
+		mapSize = f.currentWritableMmapGrowthSize(currentSize, int64(len(data)))
 	}
 	if mapSize <= 0 || mapSize > int64(int(mapSize)) {
 		return false
@@ -506,6 +645,10 @@ func (f *File) remapToFileSizeWithAliases(requirePersistent bool, m *Manager, fi
 	}
 	// Keep the old live mapping and unsafe views unchanged on mmap failure.
 	if data != nil {
+		eff := effectiveMappedFileBytes(f, data)
+		if eff > 0 && eff <= uint64(len(data)) {
+			madviseReleaseFilePages(data[:eff])
+		}
 		owner := f.detachMmapOwnerV6Locked(data)
 		if !owner.constructor {
 			f.legacyMappingV6 = true
