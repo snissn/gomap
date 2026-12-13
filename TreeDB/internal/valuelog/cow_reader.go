@@ -296,6 +296,73 @@ func (f *File) InspectCOWRecord(ptr page.ValuePtr, limits COWReadLimits) (COWRec
 	return f.inspectCOWRecord(ptr, limits, false)
 }
 
+// InspectCOWRecordInto inspects a value-log record and returns the verified
+// mapped slice when memory-mapped, or — when unmapped and readScratch is large
+// enough to hold the hinted record length — reads the entire record in one
+// positional ReadAt into readScratch so ReadCOWRecordFromInputAndCache /
+// AppendCOWRecordFromInputAndCache can verify and decode it without a second
+// ReadAt syscall. The returned fromMmap flag distinguishes a mapped slice from
+// a readScratch slice.
+func (f *File) InspectCOWRecordInto(ptr page.ValuePtr, limits COWReadLimits, readScratch []byte) (COWRecordShape, []byte, bool, error) {
+	if f == nil || f.ID != ptr.FileID {
+		return COWRecordShape{}, nil, false, ErrCOWReadUnsupported
+	}
+	if err := f.cowCheckReadSource(ptr, limits, false); err != nil {
+		return COWRecordShape{}, nil, false, err
+	}
+	data, verifiedSize := f.cowLoadMappedData()
+	recordLen := page.ValuePtrRecordLength(ptr)
+	recordBytes := uint64(recordLen) + 4
+	if recordLen == 0 {
+		recordBytes = HeaderSize
+		if header := f.cowMappedSliceFromData(data, verifiedSize, ptr, limits, recordBytes); header != nil {
+			n, err := cowCheckReadHeader(ptr, header, limits)
+			if err != nil {
+				f.recordPinnedMmapReadHit(ptr.Offset)
+				return COWRecordShape{}, nil, false, err
+			}
+			recordBytes += uint64(n)
+		} else {
+			recordBytes = 0
+		}
+	}
+	if input := f.cowMappedSliceFromData(data, verifiedSize, ptr, limits, recordBytes); input != nil {
+		f.recordPinnedMmapReadHit(ptr.Offset)
+		shape, err := inspectCOWMetadataCore(f.File, ptr, limits, input, false, false)
+		if err != nil {
+			return COWRecordShape{}, nil, false, err
+		}
+		return shape, input, true, nil
+	}
+	f.mmapReadFallbackReadAt.Add(1)
+	if len(readScratch) >= HeaderSize+cowMaxPrefix && recordLen > 0 && recordBytes >= HeaderSize && recordBytes <= limits.MaxRecordBytes && recordBytes <= uint64(len(readScratch)) {
+		available, readErr := f.readAt(readScratch[:int(recordBytes)], int64(ptr.Offset-4))
+		if readErr != nil && readErr != io.EOF {
+			return COWRecordShape{}, nil, false, readErr
+		}
+		var shape COWRecordShape
+		var err error
+		if f.File == nil && f.remote != nil {
+			shape, err = inspectCOWMetadataCoreRemote(f.remote, ptr, limits, readScratch[:available], false, false)
+		} else {
+			shape, err = inspectCOWMetadataCore(f.File, ptr, limits, readScratch[:available], false, false)
+		}
+		if err != nil {
+			return COWRecordShape{}, nil, false, err
+		}
+		if uint64(available) >= shape.RecordBytes && shape.RecordBytes == recordBytes {
+			return shape, readScratch[:int(shape.RecordBytes)], false, nil
+		}
+		return shape, nil, false, nil
+	}
+	if f.File == nil && f.remote != nil {
+		shape, err := inspectCOWRecordRemote(f.remote, ptr, limits, false)
+		return shape, nil, false, err
+	}
+	shape, err := inspectCOWRecord(f.File, ptr, limits, false)
+	return shape, nil, false, err
+}
+
 // InspectCOWLeafRecord also enforces the canonical external-leaf source and
 // the bounded external-leaf size limits.
 func (f *File) InspectCOWLeafRecord(ptr page.ValuePtr, limits COWReadLimits) (COWRecordShape, error) {
@@ -635,37 +702,15 @@ func inspectCOWMetadataCore(f *os.File, ptr page.ValuePtr, limits COWReadLimits,
 }
 
 func inspectCOWRecord(f *os.File, ptr page.ValuePtr, limits COWReadLimits, leaf bool) (COWRecordShape, error) {
-	var header [HeaderSize]byte
-	n, err := cowReadHeader(f, ptr, header[:], limits, leaf)
-	if err != nil {
+	if err := cowCheckReadSource(f, ptr, limits, leaf); err != nil {
 		return COWRecordShape{}, err
 	}
-	var prefix [cowMaxPrefix]byte
-	p := 0
-	if header[5]&recordFlagGrouped != 0 {
-		if n < FrameHeaderSize {
-			return COWRecordShape{}, ErrCorrupt
-		}
-		if _, err := f.ReadAt(prefix[:FrameHeaderSize], int64(ptr.Offset-4)+HeaderSize); err != nil {
-			return COWRecordShape{}, err
-		}
-		k := int(prefix[2])
-		if k == 0 {
-			return COWRecordShape{}, ErrCorrupt
-		}
-		p = FrameHeaderSize + k*8 + (k+1)*4
-		if uint64(p) > uint64(n) {
-			return COWRecordShape{}, ErrCorrupt
-		}
-		if _, err := f.ReadAt(prefix[FrameHeaderSize:p], int64(ptr.Offset-4)+HeaderSize+FrameHeaderSize); err != nil {
-			return COWRecordShape{}, err
-		}
+	var metadata [HeaderSize + cowMaxPrefix]byte
+	available, readErr := f.ReadAt(metadata[:], int64(ptr.Offset-4))
+	if readErr != nil && readErr != io.EOF {
+		return COWRecordShape{}, readErr
 	}
-	s, err := cowShape(header[:], prefix[:p], nil, n, ptr, limits)
-	if err != nil {
-		return COWRecordShape{}, err
-	}
-	return inspectCOWValuePrefix(f, ptr, s, leaf, nil)
+	return inspectCOWMetadata(f, ptr, limits, metadata[:available], leaf)
 }
 
 func inspectCOWValuePrefix(f *os.File, ptr page.ValuePtr, s COWRecordShape, leaf bool, metadata []byte) (COWRecordShape, error) {
@@ -859,6 +904,27 @@ func (f *File) AppendCOWRecord(ptr page.ValuePtr, shape COWRecordShape, payloadS
 	return append(dst, value...), nil
 }
 
+// ReadCOWRecordFromInputAndCache verifies and decodes a value directly from
+// the mapped or single-ReadAt buffered slice returned by InspectCOWRecordInto,
+// and caches decoded grouped compressed frames identically to
+// ReadCOWRecordAndCache. When recordInput is nil, it delegates to
+// ReadCOWRecordAndCache.
+func (f *File) ReadCOWRecordFromInputAndCache(ptr page.ValuePtr, shape COWRecordShape, recordInput []byte, fromMmap bool, payloadScratch, rawScratch, outputScratch []byte, decode COWDecodeFunc) ([]byte, error) {
+	if recordInput == nil {
+		return f.ReadCOWRecordAndCache(ptr, shape, payloadScratch, rawScratch, outputScratch, decode)
+	}
+	if uint64(cap(outputScratch)) < shape.ValueBytes {
+		return nil, ErrCOWReadCapacity
+	}
+	value, err := f.readCOWRecordValueFromInputAndCache(ptr, shape, recordInput, fromMmap, payloadScratch, rawScratch, decode)
+	if err != nil {
+		return nil, err
+	}
+	out := outputScratch[:int(shape.ValueBytes):int(shape.ValueBytes)]
+	copy(out, value)
+	return out, nil
+}
+
 // AppendCOWRecordAndCache is like AppendCOWRecord, and on a verified grouped
 // compressed value record admits a cache-owned copy of the decoded raw frame
 // into this segment's bounded grouped-frame cache with a COW certificate.
@@ -868,6 +934,67 @@ func (f *File) AppendCOWRecordAndCache(ptr page.ValuePtr, shape COWRecordShape, 
 		return dst, err
 	}
 	return append(dst, value...), nil
+}
+
+// AppendCOWRecordFromInputAndCache is the append sibling of
+// ReadCOWRecordFromInputAndCache.
+func (f *File) AppendCOWRecordFromInputAndCache(ptr page.ValuePtr, shape COWRecordShape, recordInput []byte, fromMmap bool, payloadScratch, rawScratch, dst []byte, decode COWDecodeFunc) ([]byte, error) {
+	if recordInput == nil {
+		return f.AppendCOWRecordAndCache(ptr, shape, payloadScratch, rawScratch, dst, decode)
+	}
+	value, err := f.readCOWRecordValueFromInputAndCache(ptr, shape, recordInput, fromMmap, payloadScratch, rawScratch, decode)
+	if err != nil {
+		return dst, err
+	}
+	return append(dst, value...), nil
+}
+
+func (f *File) cacheDecodedCOWGroupedFrame(ptr page.ValuePtr, shape COWRecordShape, verifiedInput, rawScratch []byte) {
+	if shape.Compressed && page.ValuePtrIsGrouped(ptr) && shape.frame.K > 0 && f.groupedFrameCacheAllowsRaw(int(shape.RawBytes)) {
+		k := int(shape.frame.K)
+		offStart := HeaderSize + FrameHeaderSize + k*8
+		offEnd := offStart + (k+1)*4
+		if len(verifiedInput) >= offEnd && uint64(cap(rawScratch)) >= shape.RawBytes {
+			var offsets [MaxFrameK + 1]uint32
+			for i := 0; i <= k; i++ {
+				offsets[i] = binary.LittleEndian.Uint32(verifiedInput[offStart+i*4:])
+			}
+			rawLen := int(shape.RawBytes)
+			rawCopy := f.takeDecodeScratch(rawLen)
+			rawCopy = rawCopy[:rawLen]
+			copy(rawCopy, rawScratch[:rawLen])
+			if !f.groupedFrameCacheStoreCOWVerified(int64(ptr.Offset-4), shape, offsets, rawCopy, true) {
+				f.releaseDecodeScratch(rawCopy)
+			}
+		}
+	}
+}
+
+func (f *File) readCOWRecordValueFromInputAndCache(ptr page.ValuePtr, shape COWRecordShape, recordInput []byte, fromMmap bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
+	if !cowRecordScratchFits(ptr, shape, payloadScratch, rawScratch, false) {
+		return nil, ErrCOWReadCapacity
+	}
+	if f == nil || f.ID != ptr.FileID {
+		return nil, ErrCOWReadUnsupported
+	}
+	if err := f.cowCheckReadSource(ptr, shape.limits, false); err != nil {
+		return nil, err
+	}
+	if uint64(len(recordInput)) != shape.RecordBytes {
+		return nil, ErrCorrupt
+	}
+	var decoderInput []byte
+	if fromMmap {
+		f.recordPinnedMmapReadHit(ptr.Offset)
+		decoderInput = payloadScratch
+	}
+	skipDigest := shape.metadata == (cowMetadataDigest{})
+	value, err := decodeCOWRecordInput(ptr, shape, true, false, skipDigest, recordInput, nil, decoderInput, rawScratch, decode, f.cipher)
+	if err != nil {
+		return nil, err
+	}
+	f.cacheDecodedCOWGroupedFrame(ptr, shape, recordInput, rawScratch)
+	return value, nil
 }
 
 func (f *File) readCOWRecordValueAndCache(ptr page.ValuePtr, shape COWRecordShape, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
@@ -897,24 +1024,7 @@ func (f *File) readCOWRecordValueAndCache(ptr page.ValuePtr, shape COWRecordShap
 	if err != nil {
 		return nil, err
 	}
-	if shape.Compressed && page.ValuePtrIsGrouped(ptr) && shape.frame.K > 0 && f.groupedFrameCacheAllowsRaw(int(shape.RawBytes)) {
-		k := int(shape.frame.K)
-		offStart := HeaderSize + FrameHeaderSize + k*8
-		offEnd := offStart + (k+1)*4
-		if len(verifiedInput) >= offEnd && uint64(cap(rawScratch)) >= shape.RawBytes {
-			var offsets [MaxFrameK + 1]uint32
-			for i := 0; i <= k; i++ {
-				offsets[i] = binary.LittleEndian.Uint32(verifiedInput[offStart+i*4:])
-			}
-			rawLen := int(shape.RawBytes)
-			rawCopy := f.takeDecodeScratch(rawLen)
-			rawCopy = rawCopy[:rawLen]
-			copy(rawCopy, rawScratch[:rawLen])
-			if !f.groupedFrameCacheStoreCOWVerified(int64(ptr.Offset-4), shape, offsets, rawCopy, true) {
-				f.releaseDecodeScratch(rawCopy)
-			}
-		}
-	}
+	f.cacheDecodedCOWGroupedFrame(ptr, shape, verifiedInput, rawScratch)
 	return value, nil
 }
 

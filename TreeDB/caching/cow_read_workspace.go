@@ -767,7 +767,7 @@ func (w *cowReadWorkspace) readInspected(f *valuelog.File, ptr page.ValuePtr, sh
 	return f.ReadCOWRecord(ptr, shape, input, raw, w.output, decode)
 }
 
-func (w *cowReadWorkspace) readInspectedAndCache(f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, independent *cowCacheDictionaryRead) ([]byte, error) {
+func (w *cowReadWorkspace) readInspectedAndCache(f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, recordInput []byte, fromMmap bool, independent *cowCacheDictionaryRead) ([]byte, error) {
 	input, raw, codec, err := w.prepareRead(shape, shape.ValueBytes, independent)
 	if err != nil {
 		return nil, err
@@ -776,7 +776,7 @@ func (w *cowReadWorkspace) readInspectedAndCache(f *valuelog.File, ptr page.Valu
 	if codec != nil {
 		decode = codec.decoder.Decode
 	}
-	return f.ReadCOWRecordAndCache(ptr, shape, input, raw, w.output, decode)
+	return f.ReadCOWRecordFromInputAndCache(ptr, shape, recordInput, fromMmap, input, raw, w.output, decode)
 }
 
 func (w *cowReadWorkspace) readPinnedLeaf(record *backenddb.PinnedCOWLeafRead, dst []byte, independent *cowCacheDictionaryRead) ([]byte, error) {
@@ -921,7 +921,7 @@ func (w *cowReadWorkspace) appendInspected(f *valuelog.File, ptr page.ValuePtr, 
 	return f.AppendCOWRecord(ptr, shape, input, raw, dst, decode)
 }
 
-func (w *cowReadWorkspace) appendInspectedAndCache(f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, dst []byte, independent *cowCacheDictionaryRead) ([]byte, error) {
+func (w *cowReadWorkspace) appendInspectedAndCache(f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, recordInput []byte, fromMmap bool, dst []byte, independent *cowCacheDictionaryRead) ([]byte, error) {
 	input, raw, codec, err := w.prepareRead(shape, 0, independent)
 	if err != nil {
 		return dst, err
@@ -930,7 +930,7 @@ func (w *cowReadWorkspace) appendInspectedAndCache(f *valuelog.File, ptr page.Va
 	if codec != nil {
 		decode = codec.decoder.Decode
 	}
-	return f.AppendCOWRecordAndCache(ptr, shape, input, raw, dst, decode)
+	return f.AppendCOWRecordFromInputAndCache(ptr, shape, recordInput, fromMmap, input, raw, dst, decode)
 }
 
 func (w *cowReadWorkspace) readLeaf(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
