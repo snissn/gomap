@@ -139,7 +139,7 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 	// duplicate-key checks stay off the serialized combiner core with zero
 	// extra goroutine wakeups.
 	var item *mutateCombineItem
-	if inFlightHint := s.inFlight.Load(); (!nonDurableVisible && inFlightHint > 1) || (nonDurableVisible && inFlightHint > 4) {
+	if inFlightHint := s.inFlight.Load(); (!nonDurableVisible && inFlightHint > 1) || (nonDurableVisible && inFlightHint > 2) {
 		item = acquireMutateCombineItem(req)
 		if req.collection.MetaView().Options.DocumentFormat == collections.DocumentFormatBSON {
 			item.prepareBSONSet()
@@ -151,15 +151,16 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 	recent, hasRecent := c.recent[key]
 	// Fast bypass:
 	// - In non-durable visible-ack mode (relaxed / fast), low-concurrency
-	//   workloads (w <= 4) run faster directly in parallel on caller goroutines
-	//   without combiner queueing/goroutine handoff, while higher concurrency
-	//   (w > 4) benefits from tight 64-item batch coalescing.
+	//   workloads (w <= 2) run faster directly in parallel on caller goroutines
+	//   without combiner queueing/goroutine handoff, while w >= 3 enters tight
+	//   batch coalescing to eliminate the w=4 contention dip and scale smoothly
+	//   through w=32.
 	// - In durable / flushed mode, bypass only when w == 1 and there is no
 	//   fresh sustained durable slow-wave multi-writer history.
 	if lane == nil {
 		inFlight := s.inFlight.Load()
 		if nonDurableVisible {
-			if inFlight <= 1 || (inFlight <= 4 && (!hasRecent || recent.recentMaxBatch <= 4 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL)) {
+			if inFlight <= 1 || (inFlight <= 2 && (!hasRecent || recent.recentMaxBatch <= 2 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL)) {
 				c.mu.Unlock()
 				if item != nil {
 					releaseMutateCombineItem(item)
@@ -296,7 +297,7 @@ func (c *nativewireMutateCombiner) drainNonDurableOneAndHandoff(s *Server, key m
 	defer func() {
 		clear(batch)
 		c.mu.Lock()
-		if inFlight > 4 {
+		if inFlight > 2 {
 			c.recordWaveLocked(key, inFlight, 0, time.Now())
 		}
 		if len(lane.queue) == 0 {
