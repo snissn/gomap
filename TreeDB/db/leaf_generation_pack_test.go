@@ -1602,3 +1602,90 @@ func TestSelectLeafGenerationPackCandidates_BoundedStandaloneConsolidation(t *te
 		t.Fatalf("expected error for max=1 standalone consolidation, got %v", sel1.GenerationIDs)
 	}
 }
+
+func TestSelectLeafGenerationPackCandidates_BoundedMixedConsolidation(t *testing.T) {
+	cands := []LeafGenerationPlanGeneration{
+		{
+			GenerationID: 1,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   8 << 20,
+			BytesLive:    4 << 20,
+			BytesDead:    4 << 20,
+			BytesToCopy:  4 << 20,
+			LivePages:    1024,
+			Eligible:     true,
+		},
+		{
+			GenerationID: 2,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   2 << 20,
+			BytesLive:    2 << 20,
+			BytesDead:    0,
+			BytesToCopy:  2 << 20,
+			LivePages:    512,
+			Eligible:     true,
+		},
+		{
+			GenerationID: 3,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   2 << 20,
+			BytesLive:    2 << 20,
+			BytesDead:    0,
+			BytesToCopy:  2 << 20,
+			LivePages:    512,
+			Eligible:     true,
+		},
+	}
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		Generations:             cands,
+		Candidates:              cands,
+		CandidateGenerationIDs:  []uint64{1, 2, 3},
+		CandidateBytesTotal:     12 << 20,
+		CandidateBytesLive:      8 << 20,
+		CandidateBytesDead:      4 << 20,
+		CandidateBytesToCopy:    8 << 20,
+		ExpectedReclaimBytes:    4 << 20,
+		ConsolidationCandidates: 2,
+	}
+
+	// All 3 fit within MaxGenerations=8 and satisfy reclaim/copy >= 0.25 (4/8=0.50).
+	selAll, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		MinReclaimPerByteCopiedPPM: 250000,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(mixed all): %v", err)
+	}
+	if len(selAll.GenerationIDs) != 3 {
+		t.Fatalf("selected %d generations (%v), want 3", len(selAll.GenerationIDs), selAll.GenerationIDs)
+	}
+
+	// MaxBytesToCopy=6 MiB fits reclaimable (4 MiB) + one small generation (2 MiB).
+	selCap, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		MaxBytesToCopy:             6 << 20,
+		MinReclaimPerByteCopiedPPM: 250000,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(mixed copy cap): %v", err)
+	}
+	if len(selCap.GenerationIDs) != 2 {
+		t.Fatalf("selected %d generations (%v), want 2", len(selCap.GenerationIDs), selCap.GenerationIDs)
+	}
+
+	// Strict reclaim/copy threshold (0.80) keeps only reclaimable gen (4/4=1.0 >= 0.80; 4/6=0.67 < 0.80).
+	selStrict, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		MinReclaimPerByteCopiedPPM: 800000,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(mixed strict): %v", err)
+	}
+	if len(selStrict.GenerationIDs) != 1 || selStrict.GenerationIDs[0] != 1 {
+		t.Fatalf("selected %v, want [1]", selStrict.GenerationIDs)
+	}
+}

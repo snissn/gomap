@@ -175,8 +175,36 @@ func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGen
 	if !haveBest {
 		return finalizeLeafGenerationPackSelection(LeafGenerationPackSelection{}, opts, rejectedOversizeActionable, rejected)
 	}
+	chosen := append([]int(nil), bestState.indices...)
+	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates > 0 && len(chosen) < maxGenerations {
+		inChosen := make([]bool, len(plan.Candidates))
+		for _, idx := range chosen {
+			inChosen[idx] = true
+		}
+		curDead := bestState.bytesDead
+		curCopy := bestState.bytesToCopy
+		for idx, gen := range plan.Candidates {
+			if len(chosen) >= maxGenerations {
+				break
+			}
+			if inChosen[idx] || gen.BytesDead > 0 {
+				continue
+			}
+			tentativeCopy := curCopy + gen.BytesToCopy
+			if opts.MaxBytesToCopy > 0 && tentativeCopy > opts.MaxBytesToCopy {
+				continue
+			}
+			if ok, _ := leafGenerationPackSelectionThresholdsOK(curDead, tentativeCopy, opts); !ok {
+				continue
+			}
+			chosen = append(chosen, idx)
+			inChosen[idx] = true
+			curCopy = tentativeCopy
+		}
+		sort.Ints(chosen)
+	}
 	var out LeafGenerationPackSelection
-	for _, idx := range bestState.indices {
+	for _, idx := range chosen {
 		appendLeafGenerationPackSelection(&out, plan.Candidates[idx])
 	}
 	return finalizeLeafGenerationPackSelection(out, opts, rejectedOversizeActionable, rejected)
