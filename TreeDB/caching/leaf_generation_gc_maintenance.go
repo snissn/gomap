@@ -8,13 +8,14 @@ import (
 )
 
 type backendLeafGenerationGCCandidateReader interface {
-	LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64)
+	LeafGenerationHasGCCandidates() (hasSegmentCandidates bool, hasRevisionCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64)
 }
 
 // shouldRunAutomaticPeriodicLeafGC performs an O(1) manifest precheck for
 // automatic periodic leaf-generation GC so clean/single-generation DBs or
 // unchanged CommitSeq states skip full-tree reachability scans while still
-// permitting independent obsolete manifest-revision reclamation.
+// keeping obsolete manifest-revision cleanup independently eligible across
+// stable-resource identity-pin releases.
 func (db *DB) shouldRunAutomaticPeriodicLeafGC() bool {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false
@@ -26,8 +27,11 @@ func (db *DB) shouldRunAutomaticPeriodicLeafGC() bool {
 	if !ok {
 		return true
 	}
-	hasCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount := reader.LeafGenerationHasGCCandidates()
-	if !hasCandidates {
+	hasSegmentCandidates, hasRevisionCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount := reader.LeafGenerationHasGCCandidates()
+	if hasRevisionCandidates {
+		return true
+	}
+	if !hasSegmentCandidates {
 		return false
 	}
 	if db.vlogGenerationLeafGCLastCleanValid.Load() &&
@@ -48,7 +52,7 @@ func (db *DB) leafGenerationGCStateVersion() uint64 {
 	if !ok {
 		return 0
 	}
-	_, _, stateVersion, _, _ := reader.LeafGenerationHasGCCandidates()
+	_, _, _, stateVersion, _, _ := reader.LeafGenerationHasGCCandidates()
 	return stateVersion
 }
 
@@ -64,7 +68,7 @@ func (db *DB) recordAutomaticPeriodicLeafGCOutcome(preStateVersion uint64, leafP
 	if !ok {
 		return
 	}
-	_, commitSeq, stateVersion, manifestRevision, pinnedCount := reader.LeafGenerationHasGCCandidates()
+	_, _, commitSeq, stateVersion, manifestRevision, pinnedCount := reader.LeafGenerationHasGCCandidates()
 	if stateVersion != preStateVersion {
 		// Manifest state transitioned (e.g. Sealed -> Retiring); allow the
 		// follow-up pass to complete retirement/deletion.

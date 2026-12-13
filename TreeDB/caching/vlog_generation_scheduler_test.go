@@ -13227,5 +13227,58 @@ func TestVlogGenerationPeriodicGC_RespectsQuietWindowAndEmptyPrecheck(t *testing
 		if leafCallsAfter != leafCalls {
 			t.Fatalf("expected O(1) precheck to skip after obsolete revisions reclaimed: before=%d after=%d", leafCalls, leafCallsAfter)
 		}
+
+		// Pin an obsolete manifest revision via stable-resource identity pin, run
+		// a no-progress periodic pass while pinned, then release ONLY the identity
+		// pin (without changing CommitSeq, StateVersion, ManifestRevision, or
+		// leafGenerationPins) and verify the next periodic pass reclaims it.
+		held, herr := backend.PrepareLeafGenerationManifestStableClosure()
+		if herr != nil {
+			t.Fatalf("prepare held manifest revision: %v", herr)
+		}
+		releasedHeld := false
+		defer func() {
+			if !releasedHeld {
+				held.Release()
+			}
+		}()
+		newer, nerr := backend.PrepareLeafGenerationManifestStableClosure()
+		if nerr != nil {
+			t.Fatalf("prepare newer manifest revision: %v", nerr)
+		}
+		newer.Release()
+
+		// Drain any unpinned obsolete revisions while held remains pinned, then
+		// execute a guaranteed no-progress periodic pass while held is still pinned.
+		for range 2 {
+			db.vlogGenerationLastGCUnixNano.Store(0)
+			db.vlogGenerationLastGCNoopUnixNano.Store(0)
+			forceVlogMaintenanceIdle(db)
+			db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		}
+		deletedWhilePinned := db.vlogGenerationLeafGCDeletedManifestRevisions.Load()
+
+		// Release only the identity pin and verify the next periodic tick reclaims
+		// the previously pinned obsolete revision.
+		held.Release()
+		releasedHeld = true
+
+		db.vlogGenerationLastGCUnixNano.Store(0)
+		db.vlogGenerationLastGCNoopUnixNano.Store(0)
+		forceVlogMaintenanceIdle(db)
+		db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		if got := db.vlogGenerationLeafGCDeletedManifestRevisions.Load(); got <= deletedWhilePinned {
+			t.Fatalf("expected obsolete manifest revision to be reclaimed after identity pin release: before=%d after=%d", deletedWhilePinned, got)
+		}
+
+		// Once drained again, subsequent quiet periodic ticks return to O(1) skip.
+		_, leafCallsDrained := tracker.counts()
+		db.vlogGenerationLastGCUnixNano.Store(0)
+		db.vlogGenerationLastGCNoopUnixNano.Store(0)
+		forceVlogMaintenanceIdle(db)
+		db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		if _, leafCallsFinal := tracker.counts(); leafCallsFinal != leafCallsDrained {
+			t.Fatalf("expected O(1) precheck to skip after identity-pinned revision drained: before=%d after=%d", leafCallsDrained, leafCallsFinal)
+		}
 	})
 }

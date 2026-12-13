@@ -123,13 +123,15 @@ func (db *DB) collectLeafGenerationMetrics(set *valuelog.Set, excludePinIDs []ui
 
 // LeafGenerationHasGCCandidates reports in O(generations) (without scanning the
 // index tree, cloning the manifest, or acquiring maintenanceMu) whether any
-// unpinned sealed, retiring, or deleted leaf-log generation OR obsolete
-// immutable manifest revision currently exists, along with the current
-// CommitSeq, LeafGenerationStateVersion, manifest revision, and total pin
-// count so callers can skip redundant periodic full-tree reachability scans.
-func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64) {
+// unpinned sealed, retiring, or deleted leaf-log generation (segment candidates)
+// or obsolete immutable manifest revision (revision candidates) currently
+// exists, along with the current CommitSeq, LeafGenerationStateVersion,
+// manifest revision, and total leaf-generation pin count so callers can skip
+// redundant periodic full-tree reachability scans while keeping revision
+// cleanup independently eligible across identity-pin releases.
+func (db *DB) LeafGenerationHasGCCandidates() (hasSegmentCandidates bool, hasRevisionCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64) {
 	if db == nil || !db.indexOuterLeavesInValueLog {
-		return false, 0, 0, 0, 0
+		return false, false, 0, 0, 0, 0
 	}
 	db.writeMu.RLock()
 	db.mu.RLock()
@@ -151,23 +153,19 @@ func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uin
 				continue
 			case leafGenerationStateSealed:
 				if pins == 0 {
-					hasCandidates = true
+					hasSegmentCandidates = true
 				}
 			case leafGenerationStateRetiring, leafGenerationStateDeleted:
-				hasCandidates = true
+				hasSegmentCandidates = true
 			}
 		}
 	}
 	db.mu.RUnlock()
 	db.writeMu.RUnlock()
 	if store != nil {
-		revCandidates, lastRev := store.revisionGCCandidateInfo()
-		manifestRevision = lastRev
-		if revCandidates {
-			hasCandidates = true
-		}
+		hasRevisionCandidates, manifestRevision = store.revisionGCCandidateInfo()
 	}
-	return hasCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount
+	return hasSegmentCandidates, hasRevisionCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount
 }
 
 func leafGenerationRawFileSizeBestEffort(rootDir string, set *valuelog.Set, rawFileID uint32) int64 {
