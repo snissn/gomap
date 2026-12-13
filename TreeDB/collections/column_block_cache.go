@@ -870,9 +870,11 @@ type columnBlockCache struct {
 	shardMask uint64
 	maxBytes  int64
 
-	roots      columnBlockStringInterner
-	namespaces columnBlockStringInterner
-	cols       columnBlockStringInterner
+	roots       columnBlockStringInterner
+	namespaces  columnBlockStringInterner
+	cols        columnBlockStringInterner
+	pruneMu     sync.RWMutex
+	pruneNeeded atomic.Bool
 
 	usedBytes        atomic.Int64
 	evictHand        atomic.Uint64
@@ -1129,7 +1131,11 @@ func (c *columnBlockCache) putDict(part columnBlockPartKey, colName string, mode
 	if !c.enabled() || dict == nil || mode == 0 {
 		return false
 	}
-	return c.putDictCompact(c.internPartKey(part), c.internCol(colName), mode, dict)
+	c.pruneMu.RLock()
+	ok := c.putDictCompact(c.internPartKey(part), c.internCol(colName), mode, dict)
+	c.pruneMu.RUnlock()
+	c.maybePruneUnusedInterners()
+	return ok
 }
 
 func (c *columnBlockCache) putDictCompact(compactPart columnBlockCompactPartKey, colID uint32, mode uint8, dict *columnBlockCachedDict) bool {
@@ -1172,13 +1178,17 @@ func (c *columnBlockCache) putGranule(part columnBlockPartKey, colName string, g
 	if !c.enabled() || granule == nil || granuleIdx < 0 {
 		return false
 	}
+	c.pruneMu.RLock()
 	key := columnBlockCompactKey{
 		part:       c.internPartKey(part),
 		colID:      c.internCol(colName),
 		kind:       columnBlockCacheKindGranule,
 		granuleIdx: granuleIdx,
 	}
-	return c.putGranuleCompact(key, granule)
+	ok := c.putGranuleCompact(key, granule)
+	c.pruneMu.RUnlock()
+	c.maybePruneUnusedInterners()
+	return ok
 }
 
 func (c *columnBlockCache) putGranuleCompact(key columnBlockCompactKey, granule *columnBlockCachedGranule) bool {
@@ -1328,9 +1338,24 @@ func (c *columnBlockCache) evictBytes(targetBytes int64, preferredShard int) int
 	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
 		c.namespaces.count.Load() > columnBlockCacheInternPruneThresh ||
 		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
-		c.pruneUnusedInterners()
+		c.pruneNeeded.Store(true)
 	}
 	return totalFreed
+}
+
+// maybePruneUnusedInterners opportunistically prunes unreferenced interned
+// metadata strings once no goroutine holds in-flight interned IDs for a
+// pending insertion.
+func (c *columnBlockCache) maybePruneUnusedInterners() {
+	if c == nil || !c.pruneNeeded.Load() {
+		return
+	}
+	if !c.pruneMu.TryLock() {
+		return
+	}
+	c.pruneNeeded.Store(false)
+	c.pruneUnusedInterners()
+	c.pruneMu.Unlock()
 }
 
 // pruneUnusedInterners removes interned metadata strings that are no longer

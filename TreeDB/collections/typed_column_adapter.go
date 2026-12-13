@@ -10653,6 +10653,11 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 
 	columns := parsed.part.Columns
 	part := parsed.part.Part
+	cache.pruneMu.RLock()
+	defer func() {
+		cache.pruneMu.RUnlock()
+		cache.maybePruneUnusedInterners()
+	}()
 	compactPart := cache.internPartKey(partKey)
 	var (
 		missModes   map[string]typedcolumn.DictionaryDecodeMode
@@ -11979,6 +11984,11 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 	}
 
 	scratch.ensureCols(len(names))
+	cache.pruneMu.RLock()
+	defer func() {
+		cache.pruneMu.RUnlock()
+		cache.maybePruneUnusedInterners()
+	}()
 	compactPart := cache.internPartKey(partKey)
 	rowCount := batch.Rows
 	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScan(part, names, fields, keepBlock)

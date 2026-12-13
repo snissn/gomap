@@ -1286,6 +1286,28 @@ func TestColumnBlockCache_InternerReclamation(t *testing.T) {
 	if cache.roots.len() != 0 || cache.namespaces.len() != 0 || cache.cols.len() != 0 {
 		t.Fatalf("expected Clear to reclaim all interners, got roots=%d ns=%d cols=%d", cache.roots.len(), cache.namespaces.len(), cache.cols.len())
 	}
+
+	// Regression test: inserting a new column when > columnBlockCacheInternPruneThresh
+	// distinct column names have been interned and eviction occurs must preserve the
+	// newly admitted entry's interned ID so an immediate getGranule hits.
+	const tightBudget int64 = 64 << 10
+	tight := newColumnBlockCache(tightBudget)
+	pkTight := i5BlockCachePartKey("/tmp/reclaim_evict", "ns", 1, 0)
+	for i := 0; i < int(columnBlockCacheInternPruneThresh)+64; i++ {
+		colName := fmt.Sprintf("col_%05d", i)
+		vals := make([]int64, 64)
+		vals[0] = int64(i)
+		if !tight.putGranule(pkTight, colName, 0, newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("putGranule(%s) failed", colName)
+		}
+		got, ok := tight.getGranule(pkTight, colName, 0)
+		if !ok || got.int64s[0] != int64(i) {
+			t.Fatalf("immediate getGranule(%s) missed after eviction/prune: ok=%v", colName, ok)
+		}
+	}
+	if tight.cols.len() >= int(columnBlockCacheInternPruneThresh) {
+		t.Fatalf("expected evicted column names to be pruned, cols.len()=%d", tight.cols.len())
+	}
 }
 
 func BenchmarkColumnBlockCache_GCScanLargeCache(b *testing.B) {
