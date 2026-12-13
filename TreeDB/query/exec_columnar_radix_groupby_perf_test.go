@@ -1044,3 +1044,606 @@ func BenchmarkRadixPartTable_HighCardPartition(b *testing.B) {
 		}
 	})
 }
+
+func TestColumnarRadixGroupBy_FilteredSameColDictPushdown(t *testing.T) {
+	const totalRows = 6000
+	rows := make([]map[string]any, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		var phrase any
+		switch {
+		case i%17 == 0:
+			phrase = nil
+		case i%5 == 0:
+			phrase = ""
+		case i%3 == 0:
+			phrase = fmt.Sprintf("hot-%d", i%19)
+		default:
+			phrase = fmt.Sprintf("q-%d", i%211)
+		}
+		var score any = float64((i%25)-12) * 0.75
+		if i%13 == 0 {
+			score = nil
+		}
+		var rw any = int64(640 + (i%7)*160)
+		if i%11 == 0 {
+			rw = nil
+		}
+		rows = append(rows, map[string]any{
+			"WatchID":         int64(i),
+			"UserID":          int64(i % 100),
+			"ClientIP":        int64(i % 50),
+			"SearchEngineID":  int64(i % 7),
+			"IsRefresh":       int64(i & 1),
+			"ResolutionWidth": rw,
+			"BigVal":          int64(i * 5),
+			"Score":           score,
+			"EventTime":       fmt.Sprintf("2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60),
+			"SearchPhrase":    phrase,
+			"URL":             fmt.Sprintf("https://example.org/%d", i%150),
+			"PlainTag":        fmt.Sprintf("p-%d", i%40),
+		})
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	cases := []struct {
+		name    string
+		plan    QueryPlan
+		opts    QueryOptions
+		ordered bool
+	}{
+		{
+			name: "neq_empty_count_star_sql",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 15,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "neq_empty_count_star_mongo",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 15,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsMongo, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "compound_same_col_multi_agg",
+			plan: QueryPlan{
+				Filter: And(
+					Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+					Like(Field("SearchPhrase"), "q-%"),
+				),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggCount, Expr: Field("ResolutionWidth"), Name: "cnt_rw"},
+						{Op: AggSum, Expr: Field("ResolutionWidth"), Name: "sum_rw"},
+						{Op: AggAvg, Expr: Field("Score"), Name: "avg_sc"},
+						{Op: AggMin, Expr: Field("Score"), Name: "min_sc"},
+						{Op: AggMax, Expr: Field("Score"), Name: "max_sc"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("sum_rw"), Desc: true, NullsLast: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 20,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "same_col_zero_agg_distinct",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+				},
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: false,
+		},
+		{
+			name: "same_col_impossible_filter",
+			plan: QueryPlan{
+				Filter: Bin(OpEq, Field("SearchPhrase"), Lit(StringValue("definitely-not-present"))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+				},
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, tc.opts, false)
+			want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, tc.opts, true)
+			assertRowsExactMatch(t, tc.name, got, want, tc.ordered)
+		})
+	}
+}
+
+func TestColumnarRadixGroupBy_AdaptiveTwoLevelPreAgg(t *testing.T) {
+	// 12,000 rows spanning multiple parts:
+	// - ClientIP: low cardinality (64 groups -> stays resident in local pre-agg across all parts)
+	// - UserID: skewed (70% hit 50 hot keys, 30% hit 2000 tail keys -> local pre-agg wins)
+	// - WatchID: high cardinality (12,000 unique keys -> triggers adaptive early bypass)
+	// - SearchPhrase: dict-encoded with NULLs and empty strings
+	const totalRows = 12000
+	rows := make([]map[string]any, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		var userID any
+		switch {
+		case i%41 == 0:
+			userID = nil
+		case i%10 < 7:
+			userID = int64(i % 50)
+		default:
+			userID = int64(1000 + (i % 2000))
+		}
+		var clientIP any = int64(i % 64)
+		if i%37 == 0 {
+			clientIP = nil
+		}
+		var phrase any
+		switch {
+		case i%29 == 0:
+			phrase = nil
+		case i%10 < 6:
+			phrase = fmt.Sprintf("hot-p-%d", i%32)
+		default:
+			phrase = fmt.Sprintf("tail-p-%d", i%1500)
+		}
+		var rw any = int64(640 + (i%9)*120)
+		if i%19 == 0 {
+			rw = nil
+		}
+		var score any = float64((i%31)-15) * 0.5
+		if i%23 == 0 {
+			score = nil
+		}
+		rows = append(rows, map[string]any{
+			"WatchID":         int64(i),
+			"UserID":          userID,
+			"ClientIP":        clientIP,
+			"SearchEngineID":  int64(i % 7),
+			"IsRefresh":       int64(i & 1),
+			"ResolutionWidth": rw,
+			"BigVal":          int64(i * 3),
+			"Score":           score,
+			"EventTime":       fmt.Sprintf("2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60),
+			"SearchPhrase":    phrase,
+			"URL":             fmt.Sprintf("https://example.org/k/%d", i%400),
+			"PlainTag":        fmt.Sprintf("pt-%d", i%80),
+		})
+	}
+
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	cases := []struct {
+		name    string
+		plan    QueryPlan
+		opts    QueryOptions
+		ordered bool
+	}{
+		{
+			name: "int64_low_card_all_aggs_sql",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "ClientIP", Expr: Field("ClientIP")}},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggCount, Expr: Field("ResolutionWidth"), Name: "cnt_rw"},
+						{Op: AggSum, Expr: Field("ResolutionWidth"), Name: "sum_rw"},
+						{Op: AggAvg, Expr: Field("ResolutionWidth"), Name: "avg_rw"},
+						{Op: AggMin, Expr: Field("ResolutionWidth"), Name: "min_rw"},
+						{Op: AggMax, Expr: Field("ResolutionWidth"), Name: "max_rw"},
+						{Op: AggSum, Expr: Field("Score"), Name: "sum_sc"},
+						{Op: AggAvg, Expr: Field("Score"), Name: "avg_sc"},
+						{Op: AggMin, Expr: Field("Score"), Name: "min_sc"},
+						{Op: AggMax, Expr: Field("Score"), Name: "max_sc"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("ClientIP"), NullsLast: true},
+				},
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "int64_high_card_adaptive_bypass",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "WatchID", Expr: Field("WatchID")}},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggSum, Expr: Field("IsRefresh"), Name: "sum_ref"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("WatchID")},
+				},
+				Limit: 30,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "int64_filtered_zero_agg_distinct",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchEngineID"), Lit(Int64Value(0))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "ClientIP", Expr: Field("ClientIP")}},
+				},
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: false,
+		},
+		{
+			name: "pair_skewed_multi_agg",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggSum, Expr: Field("IsRefresh"), Name: "sum_ref"},
+						{Op: AggAvg, Expr: Field("ResolutionWidth"), Name: "avg_rw"},
+						{Op: AggMin, Expr: Field("Score"), Name: "min_sc"},
+						{Op: AggMax, Expr: Field("Score"), Name: "max_sc"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("UserID"), NullsLast: true},
+					{Expr: Field("ClientIP"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "pair_high_card_bypass_with_tight_mem_repartition",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+					},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggSum, Expr: Field("IsRefresh"), Name: "sum_ref"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("WatchID")},
+					{Expr: Field("ClientIP"), NullsLast: true},
+				},
+				Limit: 20,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 2, MaxMemoryBytes: 96 * 1024},
+			ordered: true,
+		},
+		{
+			name: "int64_dict_str_skewed_count_star",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("UserID"), NullsLast: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 25,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "int64_dict_str_filtered_multi_agg",
+			plan: QueryPlan{
+				Filter: Bin(OpNeq, Field("SearchEngineID"), Lit(Int64Value(0))),
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "ClientIP", Expr: Field("ClientIP")},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggSum, Expr: Field("ResolutionWidth"), Name: "sum_rw"},
+						{Op: AggAvg, Expr: Field("Score"), Name: "avg_sc"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("ClientIP"), NullsLast: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 20,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "int64_dict_str_high_card_bypass",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "WatchID", Expr: Field("WatchID")},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("WatchID")},
+				},
+				Limit: 20,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+		{
+			name: "int64_extract_dict_str_skewed_multi_agg",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{
+						{Name: "UserID", Expr: Field("UserID")},
+						{Name: "m", Expr: Call("EXTRACT", Lit(StringValue("minute")), Field("EventTime"))},
+						{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+					},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggSum, Expr: Field("IsRefresh"), Name: "sum_ref"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("UserID"), NullsLast: true},
+					{Expr: Field("m"), NullsLast: true},
+					{Expr: Field("SearchPhrase"), NullsLast: true},
+				},
+				Limit: 20,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4},
+			ordered: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, tel := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, tc.opts, false)
+			if tel.partitions == 0 {
+				t.Fatalf("%s: expected radix path to execute, got telemetry=%+v", tc.name, tel)
+			}
+			wantOpts := tc.opts
+			wantOpts.MaxMemoryBytes = 0
+			want, _, _ := runPlanWithRadixToggle(t, fx.colCol, fx.mgr, tc.plan, wantOpts, true)
+			assertRowsExactMatch(t, tc.name, got, want, tc.ordered)
+		})
+	}
+}
+
+func TestRadixSpillStore_PooledChunksReuseAndIntegrity(t *testing.T) {
+	// Run multiple rounds of append + read + release + close (both in-memory
+	// and disk-spilled) to verify 64 KiB pooled chunk reuse has zero corruption.
+	for round := 0; round < 6; round++ {
+		var maxMem int64
+		if round%2 == 1 {
+			maxMem = 256 * 1024
+		}
+		store := newRadixSpillStore(8, maxMem, "")
+		payload := make([]byte, 4096)
+		for i := range payload {
+			payload[i] = byte((round*31 + i) & 0xFF)
+		}
+		for p := 0; p < 8; p++ {
+			for k := 0; k < 20; k++ {
+				if err := store.AppendChunk(p, payload, 1); err != nil {
+					store.Close()
+					t.Fatalf("round %d part %d chunk %d: %v", round, p, k, err)
+				}
+			}
+		}
+		if err := store.SealForRead(); err != nil {
+			store.Close()
+			t.Fatalf("round %d SealForRead: %v", round, err)
+		}
+		var scratch []byte
+		for p := 0; p < 8; p++ {
+			total := 0
+			err := store.ForEachChunk(p, &scratch, func(ch []byte) error {
+				for off := 0; off < len(ch); off += len(payload) {
+					for i := 0; i < len(payload); i++ {
+						if ch[off+i] != payload[i] {
+							return fmt.Errorf("byte mismatch at off=%d i=%d", off, i)
+						}
+					}
+					total += len(payload)
+				}
+				return nil
+			})
+			if err != nil {
+				store.Close()
+				t.Fatalf("round %d part %d verify: %v", round, p, err)
+			}
+			if total != 20*len(payload) {
+				store.Close()
+				t.Fatalf("round %d part %d total=%d want=%d", round, p, total, 20*len(payload))
+			}
+			store.ReleasePartition(p)
+		}
+		store.Close()
+	}
+}
+
+func BenchmarkRadixGroupBy_FilteredDictString_CountStar(b *testing.B) {
+	fx := makeRadixBenchFixture(b, 40000)
+	defer fx.close()
+
+	plan := QueryPlan{
+		Filter: Bin(OpNeq, Field("SearchPhrase"), Lit(StringValue(""))),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "SearchPhrase", Expr: Field("SearchPhrase")}},
+			Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("cnt"), Desc: true},
+			{Expr: Field("SearchPhrase"), NullsLast: true},
+		},
+		Limit: 10,
+	}
+	cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})
+	if err != nil {
+		b.Fatalf("Compile: %v", err)
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			b.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 10 {
+			b.Fatalf("rows=%d want=10", len(res.Rows))
+		}
+	}
+}
+
+func BenchmarkRadixGroupBy_SkewedInt64Pair_MultiAgg(b *testing.B) {
+	const nRows = 40000
+	rows := make([]map[string]any, 0, nRows)
+	for i := 0; i < nRows; i++ {
+		var u, ip int64
+		if i%10 < 8 {
+			u = int64(i % 64)
+			ip = int64(i % 16)
+		} else {
+			u = int64(1000 + (i % 1500))
+			ip = int64(100 + (i % 64))
+		}
+		rows = append(rows, map[string]any{
+			"WatchID":         int64(i),
+			"UserID":          u,
+			"ClientIP":        ip,
+			"SearchEngineID":  int64(i % 7),
+			"IsRefresh":       int64(i & 1),
+			"ResolutionWidth": int64(800 + (i%5)*160),
+			"BigVal":          int64(i * 3),
+			"Score":           float64(i%100) * 0.5,
+			"EventTime":       fmt.Sprintf("2013-07-15 %02d:%02d:%02d", (i/3600)%24, (i/60)%60, i%60),
+			"SearchPhrase":    fmt.Sprintf("sp-%04d", i%500),
+			"URL":             fmt.Sprintf("https://example.org/%04d", i%500),
+			"PlainTag":        fmt.Sprintf("pt-%04d", i%500),
+		})
+	}
+	fx := openCB4TestFixture(b, rows)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "UserID", Expr: Field("UserID")},
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+			},
+			Aggs: []AggSpec{
+				{Op: AggCountStar, Name: "cnt"},
+				{Op: AggSum, Expr: Field("IsRefresh"), Name: "sum_ref"},
+				{Op: AggAvg, Expr: Field("ResolutionWidth"), Name: "avg_rw"},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("cnt"), Desc: true},
+			{Expr: Field("UserID")},
+		},
+		Limit: 10,
+	}
+	cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})
+	if err != nil {
+		b.Fatalf("Compile: %v", err)
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			b.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 10 {
+			b.Fatalf("rows=%d want=10", len(res.Rows))
+		}
+	}
+}
+
+func BenchmarkRadixGroupBy_Int64DictString_CountStar(b *testing.B) {
+	fx := makeRadixBenchFixture(b, 40000)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{
+				{Name: "ClientIP", Expr: Field("ClientIP")},
+				{Name: "SearchPhrase", Expr: Field("SearchPhrase")},
+			},
+			Aggs: []AggSpec{{Op: AggCountStar, Name: "cnt"}},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("cnt"), Desc: true},
+			{Expr: Field("ClientIP")},
+		},
+		Limit: 10,
+	}
+	cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 4})
+	if err != nil {
+		b.Fatalf("Compile: %v", err)
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			b.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 10 {
+			b.Fatalf("rows=%d want=10", len(res.Rows))
+		}
+	}
+}

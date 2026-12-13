@@ -44,6 +44,29 @@ type radixExecTelemetry struct {
 
 var radixTestHooks atomic.Pointer[radixSpillTestHooks]
 
+var radixSpillChunk64KPool sync.Pool
+
+func acquireRadixSpillChunk(slabCap int) []byte {
+	if slabCap == radixMemSlabBytes {
+		if v := radixSpillChunk64KPool.Get(); v != nil {
+			arr := v.(*[radixMemSlabBytes]byte)
+			return arr[:0:radixMemSlabBytes]
+		}
+		return new([radixMemSlabBytes]byte)[:0:radixMemSlabBytes]
+	}
+	return make([]byte, 0, slabCap)
+}
+
+func releaseRadixSpillChunks(chunks [][]byte) {
+	for i, ch := range chunks {
+		if cap(ch) == radixMemSlabBytes {
+			arr := (*[radixMemSlabBytes]byte)(ch[:radixMemSlabBytes])
+			radixSpillChunk64KPool.Put(arr)
+		}
+		chunks[i] = nil
+	}
+}
+
 type radixPartition struct {
 	mu             sync.Mutex
 	chunks         [][]byte
@@ -261,7 +284,7 @@ func (s *radixSpillStore) AppendChunk(partIdx int, data []byte, rows int64) erro
 		if len(data) > slabCap {
 			slabCap = len(data)
 		}
-		chunk := make([]byte, len(data), slabCap)
+		chunk := acquireRadixSpillChunk(slabCap)[:len(data)]
 		copy(chunk, data)
 		p.chunks = append(p.chunks, chunk)
 		addedMem = int64(cap(chunk))
@@ -341,9 +364,11 @@ func (s *radixSpillStore) spillPartitionLocked(partIdx int, dir string) error {
 	}
 	freed := p.memBytes
 	p.diskBytes += written
+	chunks := p.chunks
 	p.chunks = nil
 	p.memBytes = 0
 	p.memBytesAtomic.Store(0)
+	releaseRadixSpillChunks(chunks)
 	s.liveMemBytes.Add(-freed)
 	s.spilledBytes.Add(written)
 	s.spillCount.Add(1)
@@ -486,6 +511,7 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		p.memBytes = 0
 		p.memBytesAtomic.Store(0)
 	}
+	chunks := p.chunks
 	p.chunks = nil
 	spillPath := p.spillPath
 	p.spillPath = ""
@@ -499,6 +525,7 @@ func (s *radixSpillStore) ReleasePartition(partIdx int) {
 		p.spillBuf = nil
 	}
 	p.mu.Unlock()
+	releaseRadixSpillChunks(chunks)
 	if spillPath != "" {
 		_ = os.Remove(spillPath)
 	}
@@ -528,9 +555,11 @@ func (s *radixSpillStore) Close() {
 			p.memBytes = 0
 			p.memBytesAtomic.Store(0)
 		}
+		chunks := p.chunks
 		p.chunks = nil
 		p.spillPath = ""
 		p.mu.Unlock()
+		releaseRadixSpillChunks(chunks)
 	}
 	s.spillMu.Lock()
 	dir := s.spillDir
