@@ -2950,7 +2950,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return writeValSource, writeValSourceErr
 		}
 		writeValSourceInit = true
-		writeValSource, writeValSourceErr = newWriteValueSource(cfg.SeedUsed, cfg.ValuePattern, cfg.ValueSize, cfg.ValuePoolSize, cfg.ValueUnique)
+		var prewarmed [][]byte
+		if !cfg.ValueUnique {
+			var err error
+			prewarmed, err = getWriteValuePool()
+			if err != nil {
+				writeValSourceErr = err
+				return nil, err
+			}
+		}
+		writeValSource, writeValSourceErr = newWriteValueSourceFromPool(cfg.SeedUsed, cfg.ValuePattern, cfg.ValueSize, cfg.ValuePoolSize, prewarmed, cfg.ValueUnique)
 		return writeValSource, writeValSourceErr
 	}
 	var (
@@ -2961,6 +2970,28 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	prefixScanBase := 0
 	expectedFullScanCount := -1
 	checkPrefixCounts := false
+	prefixScanBounds := func(db kvstore.DB) (base int, span int) {
+		dbOracle := oracleFor(db)
+		dbOracle.ensurePrepared()
+		if len(dbOracle.intervals) > 0 {
+			for _, iv := range dbOracle.intervals {
+				if int(iv.lo) == prefixScanBase && iv.hi > iv.lo {
+					return int(iv.lo), int(iv.hi - iv.lo)
+				}
+			}
+			iv := dbOracle.intervals[0]
+			if iv.hi > iv.lo {
+				return int(iv.lo), int(iv.hi - iv.lo)
+			}
+		}
+		if len(dbOracle.sparseDomains) > 0 {
+			d := dbOracle.sparseDomains[len(dbOracle.sparseDomains)-1]
+			if d.span > 0 {
+				return int(d.base), int(d.span)
+			}
+		}
+		return prefixScanBase, cfg.Keys
+	}
 	encodeKey := func(dst []byte, key uint64) []byte {
 		return keyShape.appendEncode(dst, key)
 	}
@@ -5037,14 +5068,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var debugStatsCount int
 			totalItems := 0
 			queriesRun := 0
-			maxKey := prefixScanBase + cfg.Keys
+			scanBase, scanSpan := prefixScanBounds(db)
+			if scanSpan <= 0 {
+				scanSpan = cfg.Keys
+			}
+			maxKey := scanBase + scanSpan
 			for i := 0; i < minQueries || (minDuration > 0 && time.Since(start) < minDuration); i++ {
 				if i&1023 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				startIdx := prefixScanBase + rng.Intn(cfg.Keys)
+				startIdx := scanBase + rng.Intn(scanSpan)
 				endIdx := startIdx + cfg.RangeSpan
 				if endIdx > maxKey {
 					endIdx = maxKey
@@ -5135,14 +5170,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			minQueries, minDuration := effectivePrefixScanFloor(cfg)
 			start := time.Now()
 			totalItems := 0
-			maxKey := prefixScanBase + cfg.Keys
+			scanBase, scanSpan := prefixScanBounds(db)
+			if scanSpan <= 0 {
+				scanSpan = cfg.Keys
+			}
+			maxKey := scanBase + scanSpan
 			for i := 0; i < minQueries || (minDuration > 0 && time.Since(start) < minDuration); i++ {
 				if i&1023 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				startIdx := prefixScanBase + rng.Intn(cfg.Keys)
+				startIdx := scanBase + rng.Intn(scanSpan)
 				endIdx := startIdx + cfg.RangeSpan
 				if endIdx > maxKey {
 					endIdx = maxKey
@@ -5195,14 +5234,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			start := time.Now()
 			totalItems := 0
-			maxKey := prefixScanBase + cfg.Keys
+			scanBase, scanSpan := prefixScanBounds(db)
+			if scanSpan <= 0 {
+				scanSpan = cfg.Keys
+			}
+			maxKey := scanBase + scanSpan
 			for i := 0; i < cfg.RangeQueries; i++ {
 				if i&1023 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				startIdx := prefixScanBase + rng.Intn(cfg.Keys)
+				startIdx := scanBase + rng.Intn(scanSpan)
 				endIdx := startIdx + cfg.RangeSpan
 				if endIdx > maxKey {
 					endIdx = maxKey
@@ -5387,7 +5430,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	}
 
 	if containsAny(finalTestOrder, "batch_write", "batch_write_steady") && !contains(finalTestOrder, "sequential_write") && !contains(finalTestOrder, "random_write") && !contains(finalTestOrder, "dataset_write_random") && !contains(finalTestOrder, "dataset_write_sorted") {
-		prefixScanBase = cfg.Keys
+		prefixScanBase = int(keyspacePlan.BatchWriteBase)
+	} else if contains(finalTestOrder, "batch_random") && !containsAny(finalTestOrder, "sequential_write", "batch_small_seq", "batch_write", "batch_write_steady", "random_write", "dataset_write_random", "dataset_write_sorted") {
+		prefixScanBase = int(keyspacePlan.BatchRandomBase)
 	}
 
 	// Materialize reusable dataset fixtures before profiling starts. The
@@ -5597,7 +5642,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 
 		if testUsesWriteValuePool(testName) {
-			if _, err := getWriteValuePool(); err != nil {
+			if _, err := getWriteValueSource(); err != nil {
 				return BenchRun{}, fmt.Errorf("%s values: %w", testName, err)
 			}
 		}

@@ -62,14 +62,21 @@ type writeValueSource struct {
 }
 
 func newWriteValueSource(seed int64, pattern string, size int, poolSize int, unique bool) (*writeValueSource, error) {
+	return newWriteValueSourceFromPool(seed, pattern, size, poolSize, nil, unique)
+}
+
+func newWriteValueSourceFromPool(seed int64, pattern string, size int, poolSize int, prewarmedPool [][]byte, unique bool) (*writeValueSource, error) {
 	mode, err := normalizeWriteValuePattern(pattern)
 	if err != nil {
 		return nil, err
 	}
 	if !unique || mode == "zero" || mode == "highly_compressible_notail" {
-		pool, err := makeWriteValuePool(seed, mode, size, poolSize)
-		if err != nil {
-			return nil, err
+		pool := prewarmedPool
+		if len(pool) == 0 {
+			pool, err = makeWriteValuePool(seed, mode, size, poolSize)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return &writeValueSource{
 			seed:   uint64(seed),

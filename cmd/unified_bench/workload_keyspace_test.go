@@ -759,3 +759,66 @@ func TestResolveReadHitRate_ExplicitMinusOneSentinel(t *testing.T) {
 		t.Fatalf("expected error for -read-hit-rate=1.5")
 	}
 }
+
+func TestPrefixScan_RetargetsRelocatedBatchRandom(t *testing.T) {
+	const dbVal = "mock_batch_random_prefix_val"
+	mockVal := registerMockDBForTest(t, dbVal)
+	runVal, err := runBenchmark(BenchConfig{
+		Keys:         500,
+		ValueSize:    32,
+		BatchSize:    100,
+		RangeQueries: 50,
+		RangeSpan:    100,
+		DBsArg:       dbVal,
+		TestsArg:     "batch_random,prefix_scan",
+		SeedUsed:     13,
+	})
+	if err != nil {
+		t.Fatalf("batch_random,prefix_scan: %v", err)
+	}
+	if ops := runVal.Results["prefix_scan"][dbVal]; math.IsNaN(ops) || ops <= 0 {
+		t.Fatalf("expected prefix_scan ops/s > 0 after batch_random, got %v", ops)
+	}
+	if mockVal.iterKeyCalls.Load() == 0 || mockVal.iterValCalls.Load() != mockVal.iterKeyCalls.Load() {
+		t.Fatalf("batch_random,prefix_scan: keyCalls=%d valCalls=%d, expected equal and > 0",
+			mockVal.iterKeyCalls.Load(), mockVal.iterValCalls.Load())
+	}
+
+	const dbKeysOnly = "mock_batch_random_prefix_keys_only"
+	mockKeysOnly := registerMockDBForTest(t, dbKeysOnly)
+	runKeysOnly, err := runBenchmark(BenchConfig{
+		Keys:         500,
+		ValueSize:    32,
+		BatchSize:    100,
+		RangeQueries: 50,
+		RangeSpan:    100,
+		DBsArg:       dbKeysOnly,
+		TestsArg:     "batch_random,prefix_scan_keys_only",
+		SeedUsed:     13,
+	})
+	if err != nil {
+		t.Fatalf("batch_random,prefix_scan_keys_only: %v", err)
+	}
+	if ops := runKeysOnly.Results["prefix_scan_keys_only"][dbKeysOnly]; math.IsNaN(ops) || ops <= 0 {
+		t.Fatalf("expected prefix_scan_keys_only ops/s > 0 after batch_random, got %v", ops)
+	}
+	if mockKeysOnly.iterKeyCalls.Load() == 0 || mockKeysOnly.iterValCalls.Load() != 0 {
+		t.Fatalf("batch_random,prefix_scan_keys_only: keyCalls=%d valCalls=%d, expected keyCalls>0 and valCalls=0",
+			mockKeysOnly.iterKeyCalls.Load(), mockKeysOnly.iterValCalls.Load())
+	}
+}
+
+func TestWriteValueSource_ReusesPrewarmedPool(t *testing.T) {
+	pool, err := makeWriteValuePool(7, "repeat_tail64", 128, 16)
+	if err != nil {
+		t.Fatalf("makeWriteValuePool: %v", err)
+	}
+	src, err := newWriteValueSourceFromPool(7, "repeat_tail64", 128, 16, pool, false)
+	if err != nil {
+		t.Fatalf("newWriteValueSourceFromPool: %v", err)
+	}
+	got := src.valueFor(0, nil)
+	if len(got) != 128 || &got[0] != &pool[0][0] {
+		t.Fatalf("expected writeValueSource to reuse prewarmed pool backing slice without duplicate allocation")
+	}
+}
