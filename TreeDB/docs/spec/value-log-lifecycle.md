@@ -1041,14 +1041,18 @@ no-work check, `TREEDB_DISABLE_VLOG_GENERATION_*` / maintenance-phase opt-outs,
 and `cowHasNoUnflushedWritesLocked()` under the COW maintenance writer fence).
 When a caller explicitly requests
 `LeafGenerationGCOptions{ConvergeFallback: true}` on a destructive writable
-non-native-semantic `LeafGenerationGC` call (serialized under `maintenanceMu`),
+`LeafGenerationGC` call that is either non-native-semantic or authenticated
+with `db.privateCOWOwner` via
+`SettleCompactStorageAfterReadBasisRefreshForPrivateCOW` under the COW
+maintenance writer fence (serialized under `maintenanceMu`),
 GC performs this same durable fallback convergence when pass 1 leaves unpinned
-dead generations in `retiring` solely because of an older recoverable root, and
+dead generations in `retiring` solely because of an older recoverable root,
 refreshes conservative outer-leaf durable slot pins when deleted records remain
-unpruned before a final settle pass. Dry-run `LeafGenerationGC`, read-only
-handles, active native-semantic backend `LeafGenerationGC` calls, and held
-snapshot pins (`leafGenerationPins`) are excluded and never mutate durable slots
-or drop pinned generations.
+unpruned, and awaits bounded in-flight unpinned zombie unlinks via
+`RemoveUnpinnedZombies` before a final settle/prune pass. Dry-run
+`LeafGenerationGC`, read-only handles, unauthenticated native-semantic backend
+`LeafGenerationGC` calls, and held snapshot pins (`leafGenerationPins`) are
+excluded and never mutate durable slots or drop pinned generations.
 Transient stale/mutation races are `deferred`, Windows is `unsupported`, and
 permanent errors fail compaction. Deferred or unsupported required work keeps
 all completion flags false. `PolicyFullyCompacted` means selected planner debt
