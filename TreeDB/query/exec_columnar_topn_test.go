@@ -751,3 +751,417 @@ func TestColumnarLateTopN_Wide105ColumnsAndRace(t *testing.T) {
 		t.Fatalf("concurrent wide_col execution failed: %v", err)
 	}
 }
+
+func TestColumnarLateTopN_DynamicZonePruneAndSemantics(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := i3ColTopNOpenDB(t)
+	defer cleanup()
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "event_time", Path: "event_time", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "tie_key", Path: "tie_key", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "ts_nullable", Path: "ts_nullable", ValueType: collections.ColumnStoreValueInt64, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "payload", Path: "payload", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "zone_row"}); err != nil {
+		t.Fatalf("CreateCollection zone_row: %v", err)
+	}
+	rowCol, err := mgr.OpenCollection("zone_row")
+	if err != nil {
+		t.Fatalf("OpenCollection zone_row: %v", err)
+	}
+
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:      collections.DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "zone_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection zone_col: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("zone_col")
+	if err != nil {
+		t.Fatalf("OpenCollection zone_col: %v", err)
+	}
+
+	// Build 24 disjoint-range parts ingested in shuffled order (100 rows/part).
+	// Part 0 and Part 1 share a boundary tie value (event_time=100) so multi-column
+	// tie-breaking on the K-th value spans parts.
+	// Part 22 has partial NULLs in ts_nullable; Part 23 is all-NULL in ts_nullable.
+	const numParts = 24
+	const rowsPerPart = 100
+	order := make([]int, numParts)
+	for i := range order {
+		order[i] = i
+	}
+	for i := range order {
+		j := (i*7 + 5) % numParts
+		order[i], order[j] = order[j], order[i]
+	}
+
+	rowSeq := 0
+	for _, p := range order {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			ids[i] = []byte(fmt.Sprintf("z-%06d", rowSeq))
+			rowSeq++
+
+			var eventTime int64
+			switch {
+			case p == 0 && i < 15:
+				// Create 15 tied rows at event_time=100 in part 0.
+				eventTime = 100
+			case p == 1 && i < 15:
+				// And 15 more tied rows at event_time=100 in part 1 (higher tie_key).
+				eventTime = 100
+			case p == 23 && i >= rowsPerPart-15:
+				// Create ties at the top end for DESC multi-column tie-breaker tests.
+				eventTime = 240000
+			case p == 22 && i >= rowsPerPart-15:
+				eventTime = 240000
+			default:
+				eventTime = int64(p*10000 + i*10 + 200)
+			}
+			tieKey := int64(p*1000 + i)
+
+			var tsNullJSON string
+			switch {
+			case p == 23:
+				tsNullJSON = "null"
+			case p == 22 && i%20 == 0:
+				tsNullJSON = "null"
+			default:
+				tsNullJSON = fmt.Sprintf("%d", int64(p*10000+i*10+1))
+			}
+
+			url := fmt.Sprintf("https://other%d.example/%d", p, i)
+			if i%4 == 0 {
+				url = fmt.Sprintf("https://www.google.com/search?q=%d_%d", p, i)
+			}
+			docs[i] = []byte(fmt.Sprintf(
+				`{"event_time":%d,"tie_key":%d,"ts_nullable":%s,"url":%q,"payload":"p-%02d-%03d"}`,
+				eventTime, tieKey, tsNullJSON, url, p, i,
+			))
+		}
+		if _, err := rowCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch zone_row p=%d: %v", p, err)
+		}
+		if _, err := colCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch zone_col p=%d: %v", p, err)
+		}
+	}
+
+	postProj := []query.NamedExpr{
+		{Name: "event_time", Expr: query.Field("event_time")},
+		{Name: "tie_key", Expr: query.Field("tie_key")},
+		{Name: "ts_nullable", Expr: query.Field("ts_nullable")},
+		{Name: "url", Expr: query.Field("url")},
+		{Name: "payload", Expr: query.Field("payload")},
+	}
+	opts := query.QueryOptions{
+		NullSemantics: query.NullSemanticsSQL,
+		Workers:       8,
+		OmitRowID:     false,
+	}
+
+	cases := []struct {
+		name           string
+		plan           query.QueryPlan
+		minPartsPruned int64
+	}{
+		{
+			name: "ASC_LIMIT_10_over_90pct_pruned",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "event_time", Desc: false}},
+				Limit:       10,
+			},
+			// Parts 0 and 1 both have min=100 (ties on K-th value), so parts 2..23 (22/24 = 91.7%) prune!
+			minPartsPruned: 22,
+		},
+		{
+			name: "DESC_LIMIT_10_over_90pct_pruned",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "event_time", Desc: true}},
+				Limit:       10,
+			},
+			// Parts 22 and 23 both have max=240000, so parts 0..21 (22/24 = 91.7%) prune!
+			minPartsPruned: 22,
+		},
+		{
+			name: "ASC_OFFSET_15_LIMIT_10",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "event_time", Desc: false}},
+				Offset:      15,
+				Limit:       10,
+			},
+			minPartsPruned: 22,
+		},
+		{
+			name: "MultiCol_ASC_tie_breaker_DESC",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy: []query.OrderBySpec{
+					{Field: "event_time", Desc: false},
+					{Field: "tie_key", Desc: true},
+				},
+				Limit: 10,
+			},
+			// Part 0 has event_time=100 (tie_key 0..14), Part 1 has event_time=100 (tie_key 1000..1014).
+			// Strict min > cutoff MUST keep Part 1 so tie_key DESC picks Part 1's rows!
+			minPartsPruned: 22,
+		},
+		{
+			name: "MultiCol_DESC_tie_breaker_ASC",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy: []query.OrderBySpec{
+					{Field: "event_time", Desc: true},
+					{Field: "tie_key", Desc: false},
+				},
+				Limit: 10,
+			},
+			minPartsPruned: 22,
+		},
+		{
+			name: "Nullable_ASC_NULLS_FIRST",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "ts_nullable", Desc: false, NullsLast: false}},
+				Limit:       10,
+			},
+			// Parts 22 and 23 contain >10 NULLs total; exact NULLS FIRST parity must hold.
+			minPartsPruned: 0,
+		},
+		{
+			name: "Nullable_ASC_NULLS_FIRST_LIMIT_120_mixes_nulls_and_non_nulls",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "ts_nullable", Desc: false, NullsLast: false}},
+				Limit:       120,
+			},
+			// 105 NULLs (100 from p=23 + 5 from p=22) + 15 smallest non-nulls from p=0.
+			// With Limit=120 > rowsPerPart=100 and Workers=8, multiple parts are in flight
+			// before any worker fills 120 rows, then subsequent non-null parts prune.
+			minPartsPruned: 5,
+		},
+		{
+			name: "Nullable_ASC_NULLS_LAST",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "ts_nullable", Desc: false, NullsLast: true}},
+				Limit:       10,
+			},
+			// All-NULL part 23 + parts 1..22 (23/24 = 95.8%) pruned!
+			minPartsPruned: 23,
+		},
+		{
+			name: "Nullable_DESC_NULLS_FIRST_LIMIT_120",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "ts_nullable", Desc: true, NullsLast: false}},
+				Limit:       120,
+			},
+			// 105 NULLs + 15 largest non-nulls from p=22; with Limit=120 > rowsPerPart=100
+			// and Workers=8, subsequent non-null parts prune once a worker fills 120 rows.
+			minPartsPruned: 5,
+		},
+		{
+			name: "Nullable_DESC_NULLS_LAST",
+			plan: query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "ts_nullable", Desc: true, NullsLast: true}},
+				Limit:       10,
+			},
+			// Part 22 has largest non-nulls; all-NULL part 23 + parts 0..21 (23/24 = 95.8%) pruned!
+			minPartsPruned: 22,
+		},
+		{
+			name: "Filtered_LIKE_ASC_LIMIT_10",
+			plan: query.QueryPlan{
+				Filter:      query.Like(query.Field("url"), "%google%"),
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "event_time", Desc: false}},
+				Limit:       10,
+			},
+			minPartsPruned: 20,
+		},
+		{
+			name: "Filtered_LIKE_DESC_LIMIT_10",
+			plan: query.QueryPlan{
+				Filter:      query.Like(query.Field("url"), "%google%"),
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "event_time", Desc: true}},
+				Limit:       10,
+			},
+			minPartsPruned: 20,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rowCP, err := query.Compile(rowCol, mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("compile row: %v", err)
+			}
+			want, err := rowCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec row: %v", err)
+			}
+
+			colCP, err := query.Compile(colCol, mgr, tc.plan, opts)
+			if err != nil {
+				t.Fatalf("compile col: %v", err)
+			}
+			if colCP.Explain().Route != query.RouteColumnarScan {
+				t.Fatalf("route=%s want %s", colCP.Explain().Route, query.RouteColumnarScan)
+			}
+			got, err := colCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec col: %v", err)
+			}
+			i3ColTopNAssertRowsEqual(t, tc.name, got.Rows, want.Rows, true)
+			if got.Stats.PartsPruned < tc.minPartsPruned {
+				t.Fatalf("%s: PartsPruned=%d want >= %d (RowsExamined=%d)", tc.name, got.Stats.PartsPruned, tc.minPartsPruned, got.Stats.RowsExamined)
+			}
+		})
+	}
+
+	// Concurrent -race check across 4 goroutines running ASC + DESC simultaneously.
+	ascCP, err := query.Compile(colCol, mgr, cases[0].plan, opts)
+	if err != nil {
+		t.Fatalf("compile concurrent ASC: %v", err)
+	}
+	descCP, err := query.Compile(colCol, mgr, cases[1].plan, opts)
+	if err != nil {
+		t.Fatalf("compile concurrent DESC: %v", err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for g := 0; g < 4; g++ {
+		cpRun := ascCP
+		if g%2 == 1 {
+			cpRun = descCP
+		}
+		wg.Add(1)
+		go func(cp *query.CompiledPlan) {
+			defer wg.Done()
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if len(res.Rows) != 10 {
+				errCh <- fmt.Errorf("got %d rows, want 10", len(res.Rows))
+			}
+		}(cpRun)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent zone-pruned Top-N failed: %v", err)
+	}
+}
+
+func BenchmarkColumnarLateTopN_DynamicZonePrune(b *testing.B) {
+	ctx := context.Background()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: b.TempDir()})
+	if err != nil {
+		b.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	b.Cleanup(func() {
+		_ = d.Close()
+		cleanup()
+	})
+	mgr := collections.NewCollectionManager(d)
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "event_time", Path: "event_time", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "payload", Path: "payload", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:      collections.DocumentFormatJSON,
+		Columns:             cols,
+		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		b.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "bench_topn_zone", Options: colOpts}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bench_topn_zone")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+
+	const numParts = 24
+	const rowsPerPart = 500
+	for p := numParts - 1; p >= 0; p-- {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			idx := p*rowsPerPart + i
+			ids[i] = []byte(fmt.Sprintf("b-%08d", idx))
+			docs[i] = []byte(fmt.Sprintf(`{"event_time":%d,"url":"https://www.google.com/p/%d/%d","payload":"pay-%d"}`, idx*10, p, i, idx))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch p=%d: %v", p, err)
+		}
+	}
+
+	postProj := []query.NamedExpr{
+		{Name: "event_time", Expr: query.Field("event_time")},
+		{Name: "url", Expr: query.Field("url")},
+		{Name: "payload", Expr: query.Field("payload")},
+	}
+	qOpts := query.QueryOptions{
+		NullSemantics:            query.NullSemanticsSQL,
+		Workers:                  4,
+		OmitRowID:                true,
+		SkipOrderByDocIDTieBreak: true,
+	}
+
+	for _, desc := range []bool{false, true} {
+		name := "ASC"
+		if desc {
+			name = "DESC"
+		}
+		plan := query.QueryPlan{
+			Filter:      query.Like(query.Field("url"), "%google%"),
+			PostProject: postProj,
+			OrderBy:     []query.OrderBySpec{{Field: "event_time", Desc: desc}},
+			Limit:       10,
+		}
+		cp, err := query.Compile(col, mgr, plan, qOpts)
+		if err != nil {
+			b.Fatalf("compile %s: %v", name, err)
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res, err := cp.Execute(ctx)
+				if err != nil {
+					b.Fatalf("exec %s: %v", name, err)
+				}
+				if len(res.Rows) != 10 {
+					b.Fatalf("rows=%d want 10", len(res.Rows))
+				}
+			}
+		})
+	}
+}

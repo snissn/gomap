@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"testing"
 
@@ -551,5 +552,376 @@ func TestScanProjectedColumnsParallel_StringProjectionAndPredicateParity(t *test
 	}
 	if gotEmptyRows != wantEmptyRows {
 		t.Fatalf("empty region rows=%d want %d", gotEmptyRows, wantEmptyRows)
+	}
+}
+
+func openZoneOrderTestCollection(tb testing.TB, name string, numParts, rowsPerPart int, shuffled bool, includeNullParts bool) *Collection {
+	tb.Helper()
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: tb.TempDir()})
+	if err != nil {
+		tb.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	tb.Cleanup(func() {
+		_ = d.Close()
+		cleanup()
+	})
+	mgr := NewCollectionManager(d)
+
+	colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
+		DocumentFormat: DocumentFormatJSON,
+		Columns: []ColumnStoreColumn{
+			{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+			{Name: "nts", Path: "nts", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+			{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		},
+		RetainedPayload:     ColumnRetainedPayloadNonColumn,
+		ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
+		OmitPrimaryKeyIndex: true,
+	})
+	if err != nil {
+		tb.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
+		tb.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		tb.Fatalf("OpenCollection: %v", err)
+	}
+
+	order := make([]int, numParts)
+	for i := range order {
+		order[i] = i
+	}
+	if shuffled {
+		// Deterministic permutation so parts are ingested out of min/max order.
+		for i := range order {
+			j := (i*7 + 3) % numParts
+			order[i], order[j] = order[j], order[i]
+		}
+	}
+
+	rowSeq := 0
+	for _, p := range order {
+		ids := make([][]byte, rowsPerPart)
+		docs := make([][]byte, rowsPerPart)
+		base := int64(p * rowsPerPart * 10)
+		for i := 0; i < rowsPerPart; i++ {
+			ts := base + int64(i*10)
+			ids[i] = []byte(fmt.Sprintf("r-%08d", rowSeq))
+			rowSeq++
+			docs[i] = []byte(fmt.Sprintf(`{"ts":%d,"nts":%d,"url":"https://site%d.example/%d"}`, ts, ts, p, i))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			tb.Fatalf("InsertBatch part %d: %v", p, err)
+		}
+	}
+
+	if includeNullParts {
+		// One all-NULL nts part and one partial-NULL nts part with high non-null values.
+		allNullIDs := make([][]byte, rowsPerPart)
+		allNullDocs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			allNullIDs[i] = []byte(fmt.Sprintf("r-%08d", rowSeq))
+			rowSeq++
+			allNullDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"nts":null,"url":"https://null-all.example/%d"}`, int64(9000000+i), i))
+		}
+		if _, err := col.InsertBatch(allNullIDs, allNullDocs); err != nil {
+			tb.Fatalf("InsertBatch all-null: %v", err)
+		}
+
+		partNullIDs := make([][]byte, rowsPerPart)
+		partNullDocs := make([][]byte, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			partNullIDs[i] = []byte(fmt.Sprintf("r-%08d", rowSeq))
+			rowSeq++
+			if i%10 == 0 {
+				partNullDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"nts":null,"url":"https://null-part.example/%d"}`, int64(9500000+i), i))
+			} else {
+				partNullDocs[i] = []byte(fmt.Sprintf(`{"ts":%d,"nts":%d,"url":"https://null-part.example/%d"}`, int64(9500000+i), int64(9500000+i), i))
+			}
+		}
+		if _, err := col.InsertBatch(partNullIDs, partNullDocs); err != nil {
+			tb.Fatalf("InsertBatch partial-null: %v", err)
+		}
+	}
+
+	return col
+}
+
+func TestScanProjectedColumnsParallel_OrderByZoneMinMaxOrderingAndNulls(t *testing.T) {
+	col := openZoneOrderTestCollection(t, "zone_order_nulls", 12, 50, true, true)
+
+	// 1. ASC ordering on non-nullable `ts` with Workers=1 must visit parts in
+	//    non-decreasing Min order.
+	var ascMins []int64
+	stats, err := col.ScanProjectedColumnsParallel(
+		context.Background(),
+		[]string{"ts"},
+		ColumnarBatchScanOptions{
+			Workers:           1,
+			OrderByZoneColumn: "ts",
+			OrderByZoneDesc:   false,
+		},
+		func(_ int, batch *ProjectedColumnBatch) error {
+			minV := batch.Columns[0].Int64s[0]
+			for _, v := range batch.Columns[0].Int64s[1:] {
+				if v < minV {
+					minV = v
+				}
+			}
+			ascMins = append(ascMins, minV)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel(ASC): %v", err)
+	}
+	if stats.PartsScanned != 14 {
+		t.Fatalf("ASC PartsScanned=%d want 14", stats.PartsScanned)
+	}
+	for i := 1; i < len(ascMins); i++ {
+		if ascMins[i] < ascMins[i-1] {
+			t.Fatalf("ASC part mins out of order at %d: %v", i, ascMins)
+		}
+	}
+
+	// 2. DESC ordering on `ts` with Workers=1 must visit parts in non-increasing Max order.
+	var descMaxs []int64
+	_, err = col.ScanProjectedColumnsParallel(
+		context.Background(),
+		[]string{"ts"},
+		ColumnarBatchScanOptions{
+			Workers:           1,
+			OrderByZoneColumn: "ts",
+			OrderByZoneDesc:   true,
+		},
+		func(_ int, batch *ProjectedColumnBatch) error {
+			maxV := batch.Columns[0].Int64s[0]
+			for _, v := range batch.Columns[0].Int64s[1:] {
+				if v > maxV {
+					maxV = v
+				}
+			}
+			descMaxs = append(descMaxs, maxV)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel(DESC): %v", err)
+	}
+	for i := 1; i < len(descMaxs); i++ {
+		if descMaxs[i] > descMaxs[i-1] {
+			t.Fatalf("DESC part maxs out of order at %d: %v", i, descMaxs)
+		}
+	}
+
+	// 3. NULLS FIRST on nullable `nts`: both NULL-containing parts must arrive
+	//    FIRST and must NEVER be pruned even when TopKBound is active.
+	topKFirst := &ColumnTopKBound{Column: "nts", Desc: false}
+	topKFirst.Update(100) // only part 0 ([0..490]) + the 2 NULL-containing parts can match
+	var nullPartsSeen int
+	stats, err = col.ScanProjectedColumnsParallel(
+		context.Background(),
+		[]string{"nts"},
+		ColumnarBatchScanOptions{
+			Workers:              1,
+			TopKBound:            topKFirst,
+			OrderByZoneColumn:    "nts",
+			OrderByZoneDesc:      false,
+			OrderByZoneNullsLast: false,
+		},
+		func(_ int, batch *ProjectedColumnBatch) error {
+			hasNull := false
+			if batch.Columns[0].Valid != nil {
+				for _, v := range batch.Columns[0].Valid {
+					if !v {
+						hasNull = true
+						break
+					}
+				}
+			}
+			if hasNull {
+				nullPartsSeen++
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel(NULLS FIRST): %v", err)
+	}
+	if nullPartsSeen != 2 {
+		t.Fatalf("NULLS FIRST saw %d null-containing parts, want 2", nullPartsSeen)
+	}
+	if stats.PartsScanned != 3 || stats.PartsPruned != 11 {
+		t.Fatalf("NULLS FIRST stats=%+v want PartsScanned=3 PartsPruned=11", stats)
+	}
+
+	// 4. NULLS LAST on nullable `nts`: active TopKBound prunes the all-NULL part
+	//    AND the high-valued partial-NULL part!
+	topKLast := &ColumnTopKBound{Column: "nts", Desc: false}
+	topKLast.Update(100)
+	stats, err = col.ScanProjectedColumnsParallel(
+		context.Background(),
+		[]string{"nts"},
+		ColumnarBatchScanOptions{
+			Workers:              4,
+			TopKBound:            topKLast,
+			OrderByZoneColumn:    "nts",
+			OrderByZoneDesc:      false,
+			OrderByZoneNullsLast: true,
+		},
+		func(_ int, _ *ProjectedColumnBatch) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel(NULLS LAST): %v", err)
+	}
+	if stats.PartsScanned != 1 || stats.PartsPruned != 13 {
+		t.Fatalf("NULLS LAST stats=%+v want PartsScanned=1 PartsPruned=13", stats)
+	}
+}
+
+func TestScanProjectedColumnsParallel_DynamicTopKPrunesOver90PctOrderedParts(t *testing.T) {
+	const numParts = 24
+	const rowsPerPart = 100
+	const k = 10
+	col := openZoneOrderTestCollection(t, "dynamic_topk_90pct", numParts, rowsPerPart, true, false)
+
+	for _, desc := range []bool{false, true} {
+		dirName := "ASC"
+		if desc {
+			dirName = "DESC"
+		}
+		t.Run(dirName, func(t *testing.T) {
+			// Run twice: first cold header cache, second warm header cache.
+			for pass := 0; pass < 2; pass++ {
+				if pass == 0 {
+					globalColumnPartHeaderCache.clear()
+				}
+				topK := &ColumnTopKBound{Column: "ts", Desc: desc}
+				var mu sync.Mutex
+				var top []int64
+				var stats ColumnarBatchScanStats
+				var scanErr error
+
+				dictDecodes := i1DictPruneDeltaDictDecodes(func() {
+					stats, scanErr = col.ScanProjectedColumnsParallel(
+						context.Background(),
+						[]string{"ts", "url"},
+						ColumnarBatchScanOptions{
+							Workers:                       8,
+							TopKBound:                     topK,
+							OrderByZoneColumn:             "ts",
+							OrderByZoneDesc:               desc,
+							SkipStringDictMaterialization: true,
+							SkipDictBytesMaterialization:  true,
+						},
+						func(_ int, batch *ProjectedColumnBatch) error {
+							vals := batch.Columns[0].Int64s
+							mu.Lock()
+							top = append(top, vals...)
+							if desc {
+								sort.Slice(top, func(i, j int) bool { return top[i] > top[j] })
+							} else {
+								sort.Slice(top, func(i, j int) bool { return top[i] < top[j] })
+							}
+							if len(top) > k {
+								top = top[:k]
+							}
+							if len(top) == k {
+								topK.Update(top[k-1])
+							}
+							mu.Unlock()
+							return nil
+						},
+					)
+				})
+				if scanErr != nil {
+					t.Fatalf("pass=%d ScanProjectedColumnsParallel(%s): %v", pass, dirName, scanErr)
+				}
+				if stats.PartsTotal != numParts {
+					t.Fatalf("pass=%d PartsTotal=%d want %d", pass, stats.PartsTotal, numParts)
+				}
+				// Must prune >90% of parts (23 of 24 = 95.8% pruned, 1 scanned).
+				if stats.PartsPruned < 22 || stats.PartsScanned > 2 {
+					t.Fatalf("pass=%d %s stats=%+v want PartsPruned>=22 PartsScanned<=2", pass, dirName, stats)
+				}
+				if dictDecodes > stats.PartsScanned {
+					t.Fatalf("pass=%d %s dictDecodes=%d > PartsScanned=%d (pruned parts must not decode dicts)", pass, dirName, dictDecodes, stats.PartsScanned)
+				}
+				if len(top) != k {
+					t.Fatalf("pass=%d %s got %d top values, want %d", pass, dirName, len(top), k)
+				}
+				for i := 0; i < k; i++ {
+					var want int64
+					if desc {
+						want = int64((numParts*rowsPerPart - 1 - i) * 10)
+					} else {
+						want = int64(i * 10)
+					}
+					if top[i] != want {
+						t.Fatalf("pass=%d %s top[%d]=%d want %d", pass, dirName, i, top[i], want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkScanProjectedColumnsParallel_TopKZonePrune(b *testing.B) {
+	const numParts = 32
+	const rowsPerPart = 500
+	const k = 10
+	col := openZoneOrderTestCollection(b, "bench_topk_zone_prune", numParts, rowsPerPart, true, false)
+
+	for _, desc := range []bool{false, true} {
+		name := "ASC"
+		if desc {
+			name = "DESC"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				topK := &ColumnTopKBound{Column: "ts", Desc: desc}
+				var mu sync.Mutex
+				top := make([]int64, 0, k*2)
+				stats, err := col.ScanProjectedColumnsParallel(
+					context.Background(),
+					[]string{"ts", "url"},
+					ColumnarBatchScanOptions{
+						Workers:                       4,
+						TopKBound:                     topK,
+						OrderByZoneColumn:             "ts",
+						OrderByZoneDesc:               desc,
+						SkipStringDictMaterialization: true,
+						SkipDictBytesMaterialization:  true,
+					},
+					func(_ int, batch *ProjectedColumnBatch) error {
+						mu.Lock()
+						top = append(top, batch.Columns[0].Int64s...)
+						if desc {
+							sort.Slice(top, func(a, c int) bool { return top[a] > top[c] })
+						} else {
+							sort.Slice(top, func(a, c int) bool { return top[a] < top[c] })
+						}
+						if len(top) > k {
+							top = top[:k]
+						}
+						if len(top) == k {
+							topK.Update(top[k-1])
+						}
+						mu.Unlock()
+						return nil
+					},
+				)
+				if err != nil {
+					b.Fatalf("scan: %v", err)
+				}
+				if stats.PartsPruned < 30 {
+					b.Fatalf("expected >=30 parts pruned, got %+v", stats)
+				}
+			}
+		})
 	}
 }

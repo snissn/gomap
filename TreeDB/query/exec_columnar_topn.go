@@ -38,10 +38,11 @@ type columnarLateTopNSpec struct {
 	phase2FullSlots []int
 
 	// Optional shared int64 Top-K bound for part-level zone pruning in Phase 1.
-	topKBoundCol  string
-	topKBoundSlot int
-	topKBoundDesc bool
-	topKBoundSafe bool
+	topKBoundCol       string
+	topKBoundSlot      int
+	topKBoundDesc      bool
+	topKBoundNullsLast bool
+	topKBoundSafe      bool
 }
 
 func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta) bool {
@@ -226,11 +227,14 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		topKBoundSlot:       -1,
 	}
 
-	// Enable shared int64 Top-K part-level zone pruning when ordering by a
-	// single direct field and NULLS FIRST cannot be violated by a nullable column.
-	if len(phase1OrderBy) == 1 {
+	// Enable shared int64 Top-K part-level zone pruning and min/max-first part
+	// ordering whenever the primary ORDER BY key is a direct integer field.
+	// Secondary ORDER BY keys and DocID tie-breakers are preserved because
+	// pruning is strictly beyond the K-th bound (min > cutoff / max < cutoff,
+	// never >= / <=), and NULLS FIRST/LAST semantics are enforced per part.
+	if len(phase1OrderBy) >= 1 {
 		if p1Slot := directFieldSlot(phase1OrderBy[0].expr); p1Slot >= 0 && p1Slot < len(phase1Cols) {
-			nullable := true
+			isIntZoneCol := false
 			if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled {
 				fullSlot := phase1FullSlots[p1Slot]
 				fieldPath := cp.projectedFields[fullSlot]
@@ -240,15 +244,25 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 						key = f.Name
 					}
 					if key == fieldPath || f.Name == phase1Cols[p1Slot] {
-						nullable = f.Nullable
+						switch f.ValueType {
+						case collections.ColumnStoreValueInt64,
+							collections.ColumnStoreValueInt32,
+							collections.ColumnStoreValueInt16,
+							collections.ColumnStoreValueInt8,
+							collections.ColumnStoreValueUint32,
+							collections.ColumnStoreValueUint16,
+							collections.ColumnStoreValueUint8:
+							isIntZoneCol = true
+						}
 						break
 					}
 				}
 			}
-			if !nullable || phase1OrderBy[0].nullsLast {
+			if isIntZoneCol {
 				spec.topKBoundCol = phase1Cols[p1Slot]
 				spec.topKBoundSlot = p1Slot
 				spec.topKBoundDesc = phase1OrderBy[0].desc
+				spec.topKBoundNullsLast = phase1OrderBy[0].nullsLast
 				spec.topKBoundSafe = true
 			}
 		}
@@ -453,12 +467,20 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	numPhase1 := len(spec.phase1Cols)
 	includeDocIDs := !cp.opts.OmitRowID || !cp.opts.SkipOrderByDocIDTieBreak
 
-	var topKBound *collections.ColumnTopKBound
+	var (
+		topKBound            *collections.ColumnTopKBound
+		orderByZoneCol       string
+		orderByZoneDesc      bool
+		orderByZoneNullsLast bool
+	)
 	if spec.topKBoundSafe && spec.topKBoundSlot >= 0 {
 		topKBound = &collections.ColumnTopKBound{
 			Column: spec.topKBoundCol,
 			Desc:   spec.topKBoundDesc,
 		}
+		orderByZoneCol = spec.topKBoundCol
+		orderByZoneDesc = spec.topKBoundDesc
+		orderByZoneNullsLast = spec.topKBoundNullsLast
 	}
 
 	var (
@@ -498,6 +520,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 includeDocIDs,
 		TopKBound:                     topKBound,
+		OrderByZoneColumn:             orderByZoneCol,
+		OrderByZoneDesc:               orderByZoneDesc,
+		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -532,7 +557,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 		considerRow := func(r int) error {
 			// Fast pre-check against shared int64 Top-K bound before evaluating all keys.
-			if topKBound != nil && spec.topKBoundSlot >= 0 && len(localHeap.entries) >= topKCap {
+			if topKBound != nil && spec.topKBoundSlot >= 0 {
 				cand := scratch.Tuple[spec.topKBoundSlot]
 				if cand.Kind == KindInt64 {
 					if bVal, active := topKBound.Current(); active {
