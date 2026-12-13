@@ -232,7 +232,7 @@ func (t *NativeJSONTxn) prepareNativeBSONSetItems(name string, input []BSONSetUp
 		return nil, err
 	}
 	for _, item := range input {
-		n, err := nativeTypedCheckedMul(uint64(len(item.Fields)), uint64(unsafe.Sizeof(BSONSetField{}))+preparedSemanticStreamMapEntryReserveBytes+2)
+		n, err := nativeTypedCheckedMul(uint64(item.fieldCount()), uint64(unsafe.Sizeof(BSONSetField{}))+preparedSemanticStreamMapEntryReserveBytes+2)
 		if err != nil {
 			return nil, err
 		}

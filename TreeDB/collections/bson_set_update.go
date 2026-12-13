@@ -90,14 +90,15 @@ func (item *BSONSetUpdateBatchItem) Prepare() error {
 	return nil
 }
 
+func (item BSONSetUpdateBatchItem) effectiveFields() []BSONSetField {
+	if item.Fields == nil && item.Spec.prepared {
+		return item.Spec.fields
+	}
+	return item.Fields
+}
+
 func (item BSONSetUpdateBatchItem) fieldCount() int {
-	if len(item.Fields) > 0 {
-		return len(item.Fields)
-	}
-	if item.Spec.prepared {
-		return len(item.Spec.fields)
-	}
-	return 0
+	return len(item.effectiveFields())
 }
 
 func resolveBSONSetUpdate(item BSONSetUpdateBatchItem) (bsonSetUpdate, error) {

@@ -516,3 +516,191 @@ func BenchmarkBSONSetSpecPrepBatch16(b *testing.B) {
 		}
 	}
 }
+
+func TestBSONSetUpdateSpecOnlyNativeSecondaryAndUniqueIndexes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	opts := treedb.OptionsForBenchmark(treedb.ProfileCommandWALRelaxed, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("native semantic backend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "spec_only_idx.docs",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("spec_only_idx.docs")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+	if col.nativeJSON == nil {
+		t.Fatal("expected native JSON backend for BSON collection")
+	}
+
+	if _, err := col.CreateIndex(IndexDefinition{
+		Name:      "city_idx",
+		Field:     "city",
+		ValueType: IndexValueString,
+		Unique:    false,
+	}); err != nil {
+		t.Fatalf("create city_idx: %v", err)
+	}
+	if _, err := col.CreateIndex(IndexDefinition{
+		Name:      "email_idx",
+		Field:     "email",
+		ValueType: IndexValueString,
+		Unique:    true,
+	}); err != nil {
+		t.Fatalf("create email_idx: %v", err)
+	}
+
+	doc1, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "d1"},
+		{Key: "city", Value: "NYC"},
+		{Key: "email", Value: "a@example.com"},
+		{Key: "note", Value: "n1"},
+	})
+	if err != nil {
+		t.Fatalf("marshal d1: %v", err)
+	}
+	doc2, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "d2"},
+		{Key: "city", Value: "LA"},
+		{Key: "email", Value: "b@example.com"},
+		{Key: "note", Value: "n2"},
+	})
+	if err != nil {
+		t.Fatalf("marshal d2: %v", err)
+	}
+	if _, err := col.InsertBatchValidatedBSON([][]byte{[]byte("d1"), []byte("d2")}, [][]byte{doc1, doc2}); err != nil {
+		t.Fatalf("insert docs: %v", err)
+	}
+
+	// Verify dependency predicates directly for spec-only items (Fields == nil).
+	specCity, err := PrepareBSONSetUpdateSpec([]BSONSetField{
+		{Key: "city", Value: bsonSetSpecPrepRawString("SF")},
+	})
+	if err != nil {
+		t.Fatalf("prepare specCity: %v", err)
+	}
+	specDupEmail, err := PrepareBSONSetUpdateSpec([]BSONSetField{
+		{Key: "email", Value: bsonSetSpecPrepRawString("b@example.com")},
+	})
+	if err != nil {
+		t.Fatalf("prepare specDupEmail: %v", err)
+	}
+	specNote, err := PrepareBSONSetUpdateSpec([]BSONSetField{
+		{Key: "note", Value: bsonSetSpecPrepRawString("updated")},
+	})
+	if err != nil {
+		t.Fatalf("prepare specNote: %v", err)
+	}
+
+	cityOnlyItems := []BSONSetUpdateBatchItem{{DocumentID: []byte("d1"), Spec: specCity}}
+	emailOnlyItems := []BSONSetUpdateBatchItem{{DocumentID: []byte("d1"), Spec: specDupEmail}}
+	noteOnlyItems := []BSONSetUpdateBatchItem{{DocumentID: []byte("d1"), Spec: specNote}}
+
+	col.WithMetaView(func(meta *CollectionMeta) {
+		if len(meta.Indexes) != 2 {
+			t.Fatalf("WithMetaView indexes=%d, want 2", len(meta.Indexes))
+		}
+		if !bsonSetFieldsMayTouchAnyIndexPtr(meta, cityOnlyItems) {
+			t.Fatal("bsonSetFieldsMayTouchAnyIndexPtr(specCity) = false, want true")
+		}
+		if bsonSetFieldsMayTouchSecondaryUniqueIndex(*meta, cityOnlyItems) {
+			t.Fatal("bsonSetFieldsMayTouchSecondaryUniqueIndex(specCity) = true, want false")
+		}
+		if !bsonSetFieldsMayTouchAnyIndexPtr(meta, emailOnlyItems) {
+			t.Fatal("bsonSetFieldsMayTouchAnyIndexPtr(specDupEmail) = false, want true")
+		}
+		if !bsonSetFieldsMayTouchSecondaryUniqueIndex(*meta, emailOnlyItems) {
+			t.Fatal("bsonSetFieldsMayTouchSecondaryUniqueIndex(specDupEmail) = false, want true")
+		}
+		if bsonSetFieldsMayTouchAnyIndexPtr(meta, noteOnlyItems) {
+			t.Fatal("bsonSetFieldsMayTouchAnyIndexPtr(specNote) = true, want false")
+		}
+		if bsonSetFieldsMayTouchSecondaryUniqueIndex(*meta, noteOnlyItems) {
+			t.Fatal("bsonSetFieldsMayTouchSecondaryUniqueIndex(specNote) = true, want false")
+		}
+	})
+
+	// 1. Spec-only update touching a non-unique secondary index must maintain the index.
+	res, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(cityOnlyItems)
+	if err != nil || !batched || len(res) != 1 || !res[0].Matched || !res[0].Modified {
+		t.Fatalf("specCity update: res=%+v batched=%v err=%v", res, batched, err)
+	}
+	ids, err := col.FindByIndex("city_idx", "NYC")
+	if err != nil || len(ids) != 0 {
+		t.Fatalf("FindByIndex(city_idx, NYC) after spec-only update = (%v, %v), want empty", ids, err)
+	}
+	ids, err = col.FindByIndex("city_idx", "SF")
+	if err != nil || len(ids) != 1 || string(ids[0]) != "d1" {
+		t.Fatalf("FindByIndex(city_idx, SF) after spec-only update = (%v, %v), want [d1]", ids, err)
+	}
+
+	// 2. Spec-only update touching a unique secondary index must return batched=false
+	//    on UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges and leave state unchanged.
+	res, batched, err = col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(emailOnlyItems)
+	if err != nil || batched {
+		t.Fatalf("specDupEmail IfNoSecondaryUniqueIndexChanges: res=%+v batched=%v err=%v, want batched=false err=nil", res, batched, err)
+	}
+	// Mixed batch: one item with Fields touching city_idx (forces non-primary-only)
+	// plus a spec-only item touching email_idx must still return batched=false.
+	mixedItems := []BSONSetUpdateBatchItem{
+		{DocumentID: []byte("d2"), Fields: []BSONSetField{{Key: "city", Value: bsonSetSpecPrepRawString("BOS")}}},
+		{DocumentID: []byte("d1"), Spec: specDupEmail},
+	}
+	res, batched, err = col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(mixedItems)
+	if err != nil || batched {
+		t.Fatalf("mixed specDupEmail IfNoSecondaryUniqueIndexChanges: res=%+v batched=%v err=%v, want batched=false err=nil", res, batched, err)
+	}
+
+	// Direct unguarded native batch mode with spec-only duplicate unique value must reject with ErrUniqueIndexConflict.
+	_, _, dupErr := col.nativeUpdateBatchMode(nil, updateBatchModeAny, emailOnlyItems)
+	if !errors.Is(dupErr, ErrUniqueIndexConflict) {
+		t.Fatalf("nativeUpdateBatchMode(specDupEmail) err=%v, want ErrUniqueIndexConflict", dupErr)
+	}
+
+	// Verify unique index entries and d1 email were not corrupted.
+	ids, err = col.FindByIndex("email_idx", "a@example.com")
+	if err != nil || len(ids) != 1 || string(ids[0]) != "d1" {
+		t.Fatalf("FindByIndex(email_idx, a@example.com) = (%v, %v), want [d1]", ids, err)
+	}
+	ids, err = col.FindByIndex("email_idx", "b@example.com")
+	if err != nil || len(ids) != 1 || string(ids[0]) != "d2" {
+		t.Fatalf("FindByIndex(email_idx, b@example.com) = (%v, %v), want [d2]", ids, err)
+	}
+
+	// 3. Spec-only update touching only a non-indexed field succeeds on the primary-only path.
+	res, batched, err = col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(noteOnlyItems)
+	if err != nil || !batched || len(res) != 1 || !res[0].Matched || !res[0].Modified {
+		t.Fatalf("specNote update: res=%+v batched=%v err=%v", res, batched, err)
+	}
+	gotRaw, err := col.Get([]byte("d1"))
+	if err != nil {
+		t.Fatalf("Get(d1): %v", err)
+	}
+	var got struct {
+		City  string `bson:"city"`
+		Email string `bson:"email"`
+		Note  string `bson:"note"`
+	}
+	if err := bson.Unmarshal(gotRaw, &got); err != nil {
+		t.Fatalf("unmarshal d1: %v", err)
+	}
+	if got.City != "SF" || got.Email != "a@example.com" || got.Note != "updated" {
+		t.Fatalf("got %+v, want {City:SF Email:a@example.com Note:updated}", got)
+	}
+}
