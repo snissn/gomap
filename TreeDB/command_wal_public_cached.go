@@ -582,9 +582,11 @@ const commandWALPublicBatchEstimatedKeyValueBytes = 192
 // large-batch peak while preserving the compact fast path for ordinary batches.
 const commandWALPublicBatchPayloadSoftCapBytes = 128 << 20
 
-// Pool only ordinary payload buffers. Reusing the public batch wrapper itself is
-// unsafe because callers may still hold a closed batch value.
-const commandWALPublicBatchPayloadPoolRetainMaxBytes = 1 << 20
+// Pool ordinary payload buffers up to 4 MiB (matching command_buffer.retain_limit_bytes)
+// so standard 8k x 256B batches (~2.5 MiB) reuse pooled buffers across NewBatch/Close.
+// Reusing the public batch wrapper itself is unsafe because callers may still hold a
+// closed batch value.
+const commandWALPublicBatchPayloadPoolRetainMaxBytes = 4 << 20
 
 const commandWALRawKVBatchHeaderSize = 2 + 4
 
@@ -1339,7 +1341,8 @@ func (b *commandWALPublicBatch) Close() error {
 		payload = b.payload
 		if b.payloadLeasedToMemtable {
 			payload.DetachRetainedValueByteBuffers(b.payloadLeasedBufferMask)
-		} else if !b.isCOW() {
+		}
+		if !b.isCOW() {
 			keepPayload = payload.PrepareForReuse(commandWALPublicBatchPayloadPoolRetainMaxBytes)
 		}
 		b.payload = commitlog.RawKVBatchPayloadBuilder{}

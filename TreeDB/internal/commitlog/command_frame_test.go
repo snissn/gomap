@@ -2874,3 +2874,108 @@ func TestCommandWALCatalogRenameCollectionPayloadAndFrame(t *testing.T) {
 		t.Fatalf("trailing byte err=%v want ErrCorrupt", err)
 	}
 }
+
+func TestRawKVBatchPayloadBuilderDetachRetainedValueByteBuffersThenPrepareForReuse(t *testing.T) {
+	t.Run("payload_mask_detaches_payload_keeps_revision_offsets", func(t *testing.T) {
+		var b RawKVBatchPayloadBuilder
+		if err := b.ResetWithHint(64, 64*256); err != nil {
+			t.Fatalf("ResetWithHint: %v", err)
+		}
+		if err := b.EnableEntryRevisions(); err != nil {
+			t.Fatalf("EnableEntryRevisions: %v", err)
+		}
+		const entries = 64
+		leasedViews := make([][]byte, entries)
+		wantVals := make([][]byte, entries)
+		for i := 0; i < entries; i++ {
+			k := []byte{byte(i), byte(i >> 8), 'k'}
+			v := bytes.Repeat([]byte{byte(0x41 + (i % 26))}, 128)
+			_, vv, err := b.AppendSet(k, v)
+			if err != nil {
+				t.Fatalf("AppendSet %d: %v", i, err)
+			}
+			leasedViews[i] = vv
+			wantVals[i] = bytes.Clone(v)
+		}
+		chunks, mask := b.RetainedValueByteBuffers()
+		if len(chunks) == 0 || mask&RawKVBatchPayloadBufferPayload == 0 {
+			t.Fatalf("RetainedValueByteBuffers len=%d mask=%d, want payload mask", len(chunks), mask)
+		}
+
+		b.DetachRetainedValueByteBuffers(mask)
+		if b.RetainedCap() != 0 {
+			t.Fatalf("RetainedCap after detach=%d, want 0", b.RetainedCap())
+		}
+		if b.payloadValueViews {
+			t.Fatal("payloadValueViews still true after detaching payload buffer")
+		}
+		if kept := b.PrepareForReuse(4 << 20); !kept {
+			t.Fatal("PrepareForReuse returned false, expected heap revisionOffsets to be retained")
+		}
+		if b.RetainedCap() != 0 {
+			t.Fatalf("RetainedCap after PrepareForReuse=%d, want 0", b.RetainedCap())
+		}
+
+		// Reuse the builder with different bytes and verify leased views are untouched.
+		if err := b.ResetWithHint(64, 64*256); err != nil {
+			t.Fatalf("second ResetWithHint: %v", err)
+		}
+		if err := b.EnableEntryRevisions(); err != nil {
+			t.Fatalf("second EnableEntryRevisions: %v", err)
+		}
+		for i := 0; i < entries; i++ {
+			k := []byte{byte(i), 'r'}
+			v := bytes.Repeat([]byte{0xFF}, 128)
+			if _, _, err := b.AppendSet(k, v); err != nil {
+				t.Fatalf("second AppendSet %d: %v", i, err)
+			}
+		}
+		for i := 0; i < entries; i++ {
+			if !bytes.Equal(leasedViews[i], wantVals[i]) {
+				t.Fatalf("leased value view %d mutated after detach+reuse", i)
+			}
+		}
+	})
+
+	t.Run("zero_value_mask_detaches_zero_view_keeps_zero_payload", func(t *testing.T) {
+		var b RawKVBatchPayloadBuilder
+		if err := b.ResetWithHint(8, 8*64); err != nil {
+			t.Fatalf("ResetWithHint: %v", err)
+		}
+		const largeZeroLen = 72 << 10
+		zeroVal := make([]byte, largeZeroLen)
+		_, vv, err := b.AppendSet([]byte("zero-k"), zeroVal)
+		if err != nil {
+			t.Fatalf("AppendSet: %v", err)
+		}
+		chunks, mask := b.RetainedValueByteBuffers()
+		if len(chunks) == 0 || mask&RawKVBatchPayloadBufferZeroValue == 0 {
+			t.Fatalf("RetainedValueByteBuffers len=%d mask=%d, want zero-value mask", len(chunks), mask)
+		}
+		if mask&RawKVBatchPayloadBufferPayload != 0 {
+			t.Fatalf("unexpected payload mask=%d for compact-zero batch", mask)
+		}
+
+		b.DetachRetainedValueByteBuffers(mask)
+		if b.zeroSetValueView != nil {
+			t.Fatal("zeroSetValueView not nil after detach")
+		}
+		if kept := b.PrepareForReuse(4 << 20); !kept {
+			t.Fatal("PrepareForReuse returned false, expected zeroPayload/payload to be retained")
+		}
+		if b.zeroSetValueView != nil {
+			t.Fatal("zeroSetValueView restored by PrepareForReuse after detach")
+		}
+
+		if err := b.ResetWithHint(8, 8*64); err != nil {
+			t.Fatalf("second ResetWithHint: %v", err)
+		}
+		_, vv2, err := b.AppendSet([]byte("zero-k2"), zeroVal)
+		if err != nil {
+			t.Fatalf("second AppendSet: %v", err)
+		}
+		if len(vv) > 0 && len(vv2) > 0 && &vv[0] == &vv2[0] {
+			t.Fatal("new zeroSetValueView aliased detached leased zeroSetValueView")
+		}
+	})
+}

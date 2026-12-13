@@ -3,11 +3,13 @@ package treedb
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -6227,20 +6229,24 @@ func TestPublicCommandWALBatchPayloadPoolDropsOversizeBuffer(t *testing.T) {
 		Durability:          DurabilityWALOnRelaxed,
 		CommandWAL:          true,
 		CommandWALStatsScan: true,
+		MemtableMode:        "btree",
 	})
 	if err != nil {
 		t.Fatalf("Open command WAL: %v", err)
 	}
 	defer func() { _ = db.Close() }()
 
-	oversizeHint := commandWALPublicBatchPayloadPoolRetainMaxBytes/commandWALPublicBatchEstimatedKeyValueBytes + 128
-	large, ok := db.NewBatchWithSize(oversizeHint).(*commandWALPublicBatch)
+	large, ok := db.NewBatchWithSize(1024).(*commandWALPublicBatch)
 	if !ok {
 		t.Fatalf("NewBatchWithSize type=%T, want *commandWALPublicBatch", large)
 	}
-	if err := large.Set([]byte("large"), bytes.Repeat([]byte{9}, 128)); err != nil {
-		_ = large.Close()
-		t.Fatalf("large Set: %v", err)
+	val := bytes.Repeat([]byte{9}, 256)
+	const oversizeEntries = 20000 // ~5.6 MiB > 4 MiB pool retain cap
+	for i := 0; i < oversizeEntries; i++ {
+		if err := large.Set([]byte(fmt.Sprintf("large-%06d", i)), val); err != nil {
+			_ = large.Close()
+			t.Fatalf("large Set %d: %v", i, err)
+		}
 	}
 	if got := large.payload.RetainedCap(); got <= commandWALPublicBatchPayloadPoolRetainMaxBytes {
 		_ = large.Close()
@@ -6250,6 +6256,8 @@ func TestPublicCommandWALBatchPayloadPoolDropsOversizeBuffer(t *testing.T) {
 		_ = large.Close()
 		t.Fatalf("large WriteSync: %v", err)
 	}
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
 	if err := large.Close(); err != nil {
 		t.Fatalf("large Close: %v", err)
 	}
@@ -6261,5 +6269,416 @@ func TestPublicCommandWALBatchPayloadPoolDropsOversizeBuffer(t *testing.T) {
 	defer func() { _ = small.Close() }()
 	if got := small.payload.RetainedCap(); got > commandWALPublicBatchPayloadPoolRetainMaxBytes {
 		t.Fatalf("small payload retained cap=%d, oversized buffer leaked through pool", got)
+	}
+}
+
+func TestPublicCommandWALBatchPayloadPoolRetainsStandardBatch(t *testing.T) {
+	db, err := Open(Options{
+		Dir:                 t.TempDir(),
+		Durability:          DurabilityWALOnRelaxed,
+		CommandWAL:          true,
+		CommandWALStatsScan: true,
+		MemtableMode:        "btree",
+	})
+	if err != nil {
+		t.Fatalf("Open command WAL: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const entries = 8000
+	val := bytes.Repeat([]byte("abcd1234"), 256/8)
+	keys := make([][]byte, entries)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("k%07d", i))
+	}
+
+	// Prevent GC from evicting sync.Pool between Close and NewBatch (especially under -race).
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	var firstRetainedCap int
+	reuseHits := 0
+	const maxRounds = 20
+	for round := 0; round < maxRounds && reuseHits < 2; round++ {
+		b, ok := db.NewBatch().(*commandWALPublicBatch)
+		if !ok {
+			t.Fatalf("round %d: NewBatch type=%T, want *commandWALPublicBatch", round, b)
+		}
+		capBefore := b.payload.RetainedCap()
+		reused := false
+		if round > 0 {
+			if capBefore > commandWALPublicBatchPayloadPoolRetainMaxBytes {
+				_ = b.Close()
+				t.Fatalf("round %d: pooled payload retained cap=%d exceeds max %d", round, capBefore, commandWALPublicBatchPayloadPoolRetainMaxBytes)
+			}
+			// Under -race, Go's sync.Pool.Put randomly drops ~25% of entries
+			// independently of GC; tolerate individual misses and assert reuse
+			// across bounded rounds.
+			if capBefore >= firstRetainedCap {
+				reused = true
+				reuseHits++
+			}
+		}
+		for i := 0; i < entries; i++ {
+			if err := b.Set(keys[i], val); err != nil {
+				_ = b.Close()
+				t.Fatalf("round %d Set %d: %v", round, i, err)
+			}
+		}
+		capAfter := b.payload.RetainedCap()
+		if round == 0 {
+			firstRetainedCap = capAfter
+			if firstRetainedCap <= 1<<20 {
+				_ = b.Close()
+				t.Fatalf("round 0 payload retained cap=%d, expected > 1 MiB for 8000x256B batch", firstRetainedCap)
+			}
+			if firstRetainedCap > commandWALPublicBatchPayloadPoolRetainMaxBytes {
+				_ = b.Close()
+				t.Fatalf("round 0 payload retained cap=%d exceeds max %d", firstRetainedCap, commandWALPublicBatchPayloadPoolRetainMaxBytes)
+			}
+		} else if reused && capAfter != capBefore {
+			_ = b.Close()
+			t.Fatalf("round %d: pooled payload regrew from %d to %d", round, capBefore, capAfter)
+		}
+		if err := b.Write(); err != nil {
+			_ = b.Close()
+			t.Fatalf("round %d Write: %v", round, err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("round %d Close: %v", round, err)
+		}
+	}
+	if reuseHits == 0 {
+		t.Fatalf("observed 0 pooled payload reuses across %d rounds (firstRetainedCap=%d)", maxRounds, firstRetainedCap)
+	}
+}
+
+func TestPublicCommandWALBatchPayloadPoolDetachesLeasedBuffersBeforeReuse(t *testing.T) {
+	t.Run("payload_lease", func(t *testing.T) {
+		db, err := Open(Options{
+			Dir:                 t.TempDir(),
+			Durability:          DurabilityWALOnRelaxed,
+			CommandWAL:          true,
+			CommandWALStatsScan: true,
+			MemtableMode:        "append_only",
+			MemtableShards:      1,
+			FlushThreshold:      1 << 30,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		const entries = 64
+		const maxPoolAttempts = 16
+		var wantKeys [][]byte
+		var wantVals [][]byte
+		var b2 *commandWALPublicBatch
+
+		// Prevent GC from evicting sync.Pool between b1.Close and b2 acquisition,
+		// and retry across bounded attempts because Go's -race runtime randomly
+		// drops ~25% of sync.Pool.Put calls independently of GC.
+		prevGC := debug.SetGCPercent(-1)
+		for attempt := 0; attempt < maxPoolAttempts; attempt++ {
+			attemptKeys := make([][]byte, entries)
+			attemptVals := make([][]byte, entries)
+			b1, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
+			if !ok {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: NewBatchWithSize type=%T, want *commandWALPublicBatch", attempt, b1)
+			}
+			for i := 0; i < entries; i++ {
+				k := []byte(fmt.Sprintf("lease-k-%02d-%03d", attempt, i))
+				v := bytes.Repeat([]byte{byte(0x30 + (i % 16))}, 256)
+				kv, vv, err := b1.SetViewWithReplayBytes(k, v)
+				if err != nil {
+					_ = b1.Close()
+					debug.SetGCPercent(prevGC)
+					t.Fatalf("attempt %d: b1 SetViewWithReplayBytes %d: %v", attempt, i, err)
+				}
+				attemptKeys[i] = bytes.Clone(kv)
+				attemptVals[i] = bytes.Clone(vv)
+			}
+			if err := b1.Write(); err != nil {
+				_ = b1.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 Write: %v", attempt, err)
+			}
+			if !b1.payloadLeasedToMemtable {
+				_ = b1.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 payload was not marked leased to append-only memtable", attempt)
+			}
+			if b1.payloadLeasedBufferMask&commitlog.RawKVBatchPayloadBufferPayload == 0 {
+				_ = b1.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 payloadLeasedBufferMask=%d, want RawKVBatchPayloadBufferPayload set", attempt, b1.payloadLeasedBufferMask)
+			}
+			if err := b1.Close(); err != nil {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 Close: %v", attempt, err)
+			}
+
+			// Re-acquiring from the pool must never reuse the leased payload buffer,
+			// while non-leased heap revision offsets may be reused safely.
+			cand, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
+			if !ok {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b2 NewBatchWithSize type=%T, want *commandWALPublicBatch", attempt, cand)
+			}
+			if got := cand.payload.RetainedCap(); got > commandWALRawKVBatchHeaderSize {
+				_ = cand.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b2 inherited leased payload buffer with cap=%d", attempt, got)
+			}
+			if cand.payload.RetainedBytes() > commandWALRawKVBatchHeaderSize {
+				wantKeys = attemptKeys
+				wantVals = attemptVals
+				b2 = cand
+				break
+			}
+			if err := cand.Close(); err != nil {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: cand Close: %v", attempt, err)
+			}
+		}
+		debug.SetGCPercent(prevGC)
+		if b2 == nil {
+			t.Fatalf("did not observe reused detached builder non-leased buffers across %d attempts", maxPoolAttempts)
+		}
+
+		// Concurrent readers verify memtable-held values while subsequent batches
+		// reuse pooled builders and overwrite fresh payload buffers.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 1)
+		stop := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for i := 0; i < entries; i++ {
+					got, err := db.Get(wantKeys[i])
+					if err != nil {
+						select {
+						case errCh <- fmt.Errorf("concurrent Get(%q): %w", wantKeys[i], err):
+						default:
+						}
+						return
+					}
+					if !bytes.Equal(got, wantVals[i]) {
+						select {
+						case errCh <- fmt.Errorf("concurrent Get(%q) mutated: got[0]=%#x want[0]=%#x", wantKeys[i], got[0], wantVals[i][0]):
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+
+		for i := 0; i < entries; i++ {
+			k := []byte(fmt.Sprintf("next-b2-%03d", i))
+			v := bytes.Repeat([]byte{0xCC}, 256)
+			if err := b2.Set(k, v); err != nil {
+				close(stop)
+				wg.Wait()
+				_ = b2.Close()
+				t.Fatalf("b2 Set %d: %v", i, err)
+			}
+		}
+		if err := b2.Write(); err != nil {
+			close(stop)
+			wg.Wait()
+			_ = b2.Close()
+			t.Fatalf("b2 Write: %v", err)
+		}
+		if err := b2.Close(); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("b2 Close: %v", err)
+		}
+
+		b3, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
+		if !ok {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("b3 NewBatchWithSize type=%T, want *commandWALPublicBatch", b3)
+		}
+		for i := 0; i < entries; i++ {
+			k := []byte(fmt.Sprintf("next-b3-%03d", i))
+			v := bytes.Repeat([]byte{0xEE}, 256)
+			if err := b3.Set(k, v); err != nil {
+				close(stop)
+				wg.Wait()
+				_ = b3.Close()
+				t.Fatalf("b3 Set %d: %v", i, err)
+			}
+		}
+		if err := b3.Write(); err != nil {
+			close(stop)
+			wg.Wait()
+			_ = b3.Close()
+			t.Fatalf("b3 Write: %v", err)
+		}
+		if err := b3.Close(); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("b3 Close: %v", err)
+		}
+
+		close(stop)
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		default:
+		}
+
+		for i := 0; i < entries; i++ {
+			got, err := db.Get(wantKeys[i])
+			if err != nil {
+				t.Fatalf("Get(%q): %v", wantKeys[i], err)
+			}
+			if !bytes.Equal(got, wantVals[i]) {
+				t.Fatalf("Get(%q) after pooled reuse mutated: got[0]=%#x want[0]=%#x", wantKeys[i], got[0], wantVals[i][0])
+			}
+		}
+	})
+
+	t.Run("zero_value_lease", func(t *testing.T) {
+		db, err := Open(Options{
+			Dir:                 t.TempDir(),
+			Durability:          DurabilityWALOnRelaxed,
+			CommandWAL:          true,
+			CommandWALStatsScan: true,
+			MemtableMode:        "append_only",
+			MemtableShards:      1,
+			FlushThreshold:      1 << 30,
+			ValueLog: ValueLogOptions{
+				PointerThreshold: 128 << 10,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+
+		const largeZeroLen = 72 << 10
+		zeroVal := make([]byte, largeZeroLen)
+		b1, ok := db.NewBatchWithSize(1).(*commandWALPublicBatch)
+		if !ok {
+			t.Fatalf("NewBatchWithSize type=%T, want *commandWALPublicBatch", b1)
+		}
+		if _, _, err := b1.SetViewWithReplayBytes([]byte("zero-large"), zeroVal); err != nil {
+			_ = b1.Close()
+			t.Fatalf("b1 SetViewWithReplayBytes: %v", err)
+		}
+		if err := b1.Write(); err != nil {
+			_ = b1.Close()
+			t.Fatalf("b1 Write: %v", err)
+		}
+		if !b1.payloadLeasedToMemtable || b1.payloadLeasedBufferMask&commitlog.RawKVBatchPayloadBufferZeroValue == 0 {
+			_ = b1.Close()
+			t.Fatalf("b1 leased=%v mask=%d, want zero-value lease", b1.payloadLeasedToMemtable, b1.payloadLeasedBufferMask)
+		}
+		if err := b1.Close(); err != nil {
+			t.Fatalf("b1 Close: %v", err)
+		}
+
+		b2 := db.NewBatchWithSize(1)
+		if err := b2.Set([]byte("other"), bytes.Repeat([]byte{0xAB}, 256)); err != nil {
+			_ = b2.Close()
+			t.Fatalf("b2 Set: %v", err)
+		}
+		if err := b2.Write(); err != nil {
+			_ = b2.Close()
+			t.Fatalf("b2 Write: %v", err)
+		}
+		if err := b2.Close(); err != nil {
+			t.Fatalf("b2 Close: %v", err)
+		}
+
+		got, err := db.Get([]byte("zero-large"))
+		if err != nil {
+			t.Fatalf("Get(zero-large): %v", err)
+		}
+		if len(got) != largeZeroLen {
+			t.Fatalf("Get(zero-large) len=%d want %d", len(got), largeZeroLen)
+		}
+		for i, v := range got {
+			if v != 0 {
+				t.Fatalf("Get(zero-large)[%d]=%#x, want 0", i, v)
+			}
+		}
+	})
+}
+
+func BenchmarkPublicCommandWALBatchRandomPayloadPool(b *testing.B) {
+	for _, mode := range []string{"btree", "default"} {
+		b.Run(mode, func(b *testing.B) {
+			opts := Options{
+				Dir:                 b.TempDir(),
+				Durability:          DurabilityWALOnRelaxed,
+				CommandWAL:          true,
+				CommandWALStatsScan: true,
+			}
+			if mode != "default" {
+				opts.MemtableMode = mode
+			}
+			db, err := Open(opts)
+			if err != nil {
+				b.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			const batchEntries = 8000
+			keys := make([][]byte, batchEntries)
+			for i := range keys {
+				k := make([]byte, 8)
+				binary.BigEndian.PutUint64(k, uint64(i))
+				keys[i] = k
+			}
+			val := bytes.Repeat([]byte("0123456789abcdef"), 256/16)
+
+			// Warm up one batch so steady-state pool behavior is measured.
+			warm := db.NewBatch()
+			for i := 0; i < batchEntries; i++ {
+				if err := warm.Set(keys[i], val); err != nil {
+					_ = warm.Close()
+					b.Fatalf("warm Set: %v", err)
+				}
+			}
+			if err := warm.Write(); err != nil {
+				_ = warm.Close()
+				b.Fatalf("warm Write: %v", err)
+			}
+			if err := warm.Close(); err != nil {
+				b.Fatalf("warm Close: %v", err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for iter := 0; iter < b.N; iter++ {
+				batch := db.NewBatch()
+				for i := 0; i < batchEntries; i++ {
+					if err := batch.Set(keys[i], val); err != nil {
+						_ = batch.Close()
+						b.Fatalf("Set: %v", err)
+					}
+				}
+				if err := batch.Write(); err != nil {
+					_ = batch.Close()
+					b.Fatalf("Write: %v", err)
+				}
+				if err := batch.Close(); err != nil {
+					b.Fatalf("Close: %v", err)
+				}
+			}
+		})
 	}
 }
