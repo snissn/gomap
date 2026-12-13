@@ -1866,7 +1866,9 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 	binary.LittleEndian.PutUint64(header[48:56], uint64(end))
 	binary.LittleEndian.PutUint64(header[56:64], lsn)
 	binary.LittleEndian.PutUint64(header[64:72], lsn)
-	clear(header[72:96])
+	if !state.tailZeroed {
+		clear(header[72:96])
+	}
 
 	seg := image[fixedWALWitnessSize : fixedWALWitnessSize+int(total)]
 	frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(seg[segmentHeaderSize:segmentHeaderSize], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
@@ -1875,17 +1877,23 @@ func (w *Writer) tryAppendFixedRawKVPointCommandV2DirectMmap(class CommandDurabi
 	extentCRC := crc.Checksum(seg)
 
 	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
-	binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
+	headerCRC := crc.Checksum(header[:92])
+	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 
 	padStart := fixedWALWitnessSize + int(total)
 	footerStart := len(image) - fixedWALWitnessSize
-	if padStart < footerStart {
+	if !state.tailZeroed && padStart < footerStart {
 		clear(image[padStart:footerStart])
 	}
 	footer := image[footerStart:]
-	copy(footer, header)
-	copy(footer, fixedWALEndMagic[:])
-	binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
+	if state.tailZeroed {
+		copy(footer[:8], fixedWALEndMagic[:])
+		copy(footer[8:76], header[8:76])
+	} else {
+		copy(footer, header)
+		copy(footer, fixedWALEndMagic[:])
+	}
+	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
 
 	storeFixedWALRelaxedFrontier(state.mmap, end)
 	state.relaxedFrontier = end

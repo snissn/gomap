@@ -44,6 +44,13 @@ var fixedWALZeroBlock [1 << 20]byte
 
 var crc32IEEECombineMats [32][32]uint32
 
+// fixedWALExtentToEndMagicCRCDiff is the constant GF(2) XOR delta between
+// CRC32(header[:92]) (starting with fixedWALExtentMagic) and CRC32(footer[:92])
+// (identical bytes [8:92], starting with fixedWALEndMagic). Because CRC32-IEEE
+// is affine over GF(2), CRC32(footer[:92]) == CRC32(header[:92]) ^ diff for
+// every canonical 96-byte fixed-WAL extent witness pair.
+var fixedWALExtentToEndMagicCRCDiff uint32
+
 func init() {
 	var odd, even [32]uint32
 	odd[0] = crc.IEEE
@@ -59,6 +66,10 @@ func init() {
 	for i := 1; i < len(crc32IEEECombineMats); i++ {
 		gf2MatrixSquare(&crc32IEEECombineMats[i], &crc32IEEECombineMats[i-1])
 	}
+	var hdrZero, endZero [fixedWALWitnessSize - 4]byte
+	copy(hdrZero[:8], fixedWALExtentMagic[:])
+	copy(endZero[:8], fixedWALEndMagic[:])
+	fixedWALExtentToEndMagicCRCDiff = crc.Checksum(hdrZero[:]) ^ crc.Checksum(endZero[:])
 }
 
 func gf2MatrixTimes(mat *[32]uint32, vec uint32) uint32 {
@@ -260,6 +271,7 @@ type fixedWAL struct {
 	capacity, physical, logical int64
 	relaxedFrontier             int64
 	dirtyRelaxedTail            bool
+	tailZeroed                  bool
 	mmapDirty                   bool
 	mmap                        []byte
 	pending                     []byte
@@ -503,6 +515,7 @@ func (state *fixedWAL) clearDirtyRelaxedTail(file *os.File) error {
 		}
 	}
 	state.dirtyRelaxedTail = false
+	state.tailZeroed = true
 	return nil
 }
 
@@ -864,6 +877,7 @@ func writeInitializedFixedWALCancelable(file *os.File, capacity int64, cancelled
 	if err := durabilitycut.EmitStablePath(durabilitycut.AfterDependencyFileSync, durabilitycut.ResourceCommandWAL, root, file.Name(), file); err != nil {
 		return nil, err
 	}
+	state.tailZeroed = true
 	return state, nil
 }
 func writeFixedAt(file io.WriterAt, p []byte, offset int64) error {
@@ -952,7 +966,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 	}()
 	// io.Reader and the checksum implementation may retain these addresses in
 	// compiler escape analysis. Own them once per scan, not once per extent.
-	var probe, footer, expected [fixedWALWitnessSize]byte
+	var probe, footer [fixedWALWitnessSize]byte
 	var padding [fixedWALAlignment - 1]byte
 	for pos := int64(fixedWALHeaderSize); pos < capacity; {
 		// Read a bounded reserve window, rather than allocating physical capacity.
@@ -1059,9 +1073,6 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 				return nil, nil, err
 			}
 		}
-		expected = probe
-		copy(expected[:], fixedWALEndMagic[:])
-		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
 		if len(state.extents) == 0 && state.extentsPoolPtr == nil {
 			est := 64
@@ -1079,7 +1090,7 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		if frameErr == nil && extentCRC == wantExtentCRC {
 			// Narrow C reconstructs redundant framing only after the entire
 			// unchanged V2 frame, CRC, identity, and order have validated.
-			if !bytes.Equal(footer[:], expected[:]) {
+			if !validFixedWALFooterForHeader(probe[:], footer[:]) {
 				if uncommittedTail {
 					state.dirtyRelaxedTail = true
 					break
@@ -1149,6 +1160,9 @@ func loadFixedWAL(file *os.File) (*fixedWAL, []byte, error) {
 		state.lastLSN = last
 		pos = end
 	}
+	if !state.dirtyRelaxedTail {
+		state.tailZeroed = true
+	}
 	return state, nil, nil
 }
 
@@ -1159,7 +1173,6 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		}
 	}()
 	capacity := state.capacity
-	var expected [fixedWALWitnessSize]byte
 	startPos := int64(fixedWALHeaderSize)
 
 	// Parallel fast path for intact multi-extent fixed WAL containers: walk
@@ -1240,7 +1253,6 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					var localExpected [fixedWALWitnessSize]byte
 					for {
 						lo := int(cursor.Add(chunkSize) - chunkSize)
 						if lo >= len(cands) {
@@ -1257,10 +1269,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 								continue
 							}
 							footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
-							copy(localExpected[:], probe)
-							copy(localExpected[:], fixedWALEndMagic[:])
-							binary.LittleEndian.PutUint32(localExpected[92:96], crc.Checksum(localExpected[:92]))
-							if !bytes.Equal(footer, localExpected[:]) {
+							if !validFixedWALFooterForHeader(probe, footer) {
 								results[i] = fixedWALMappedExtentResult{footerMismatch: true}
 								continue
 							}
@@ -1349,9 +1358,6 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		payload := mapped[pos+fixedWALWitnessSize : pos+fixedWALWitnessSize+length]
 		padding := mapped[pos+fixedWALWitnessSize+length : footerOffset]
 		footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
-		copy(expected[:], probe)
-		copy(expected[:], fixedWALEndMagic[:])
-		binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
 		wantExtentCRC := binary.LittleEndian.Uint32(probe[72:76])
 		if len(state.extents) == 0 && state.extentsPoolPtr == nil {
 			est := 64
@@ -1367,7 +1373,7 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		}
 		first, last, extentCRC, frames, frameErr := validateFixedWALFramesWithSummary(payload, start, state.validatedFrames)
 		if frameErr == nil && extentCRC == wantExtentCRC {
-			if !bytes.Equal(footer, expected[:]) {
+			if !validFixedWALFooterForHeader(probe, footer) {
 				if uncommittedTail {
 					state.dirtyRelaxedTail = true
 					break
@@ -1434,6 +1440,9 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		state.lastLSN = last
 		pos = end
 	}
+	if !state.dirtyRelaxedTail {
+		state.tailZeroed = true
+	}
 	return state, nil, nil
 }
 func validFixedWALWitnessPrefix(p []byte, magic [8]byte, identity [16]byte, physical int64) bool {
@@ -1444,6 +1453,19 @@ func validFixedWALWitnessBodyCRC(p []byte) bool {
 }
 func validFixedWALWitness(p []byte, magic [8]byte, identity [16]byte, physical int64) bool {
 	return validFixedWALWitnessPrefix(p, magic, identity, physical) && validFixedWALWitnessBodyCRC(p)
+}
+
+// validFixedWALFooterForHeader reports whether footer is the exact canonical
+// footer witness matching an already-validated header witness (probe).
+// Caller must already have verified probe[:8] == fixedWALExtentMagic and
+// probe[92:96] == crc.Checksum(probe[:92]).
+func validFixedWALFooterForHeader(probe, footer []byte) bool {
+	if len(probe) != fixedWALWitnessSize || len(footer) != fixedWALWitnessSize {
+		return false
+	}
+	return bytes.Equal(footer[:8], fixedWALEndMagic[:]) &&
+		bytes.Equal(footer[8:92], probe[8:92]) &&
+		binary.LittleEndian.Uint32(footer[92:96]) == binary.LittleEndian.Uint32(probe[92:96])^fixedWALExtentToEndMagicCRCDiff
 }
 func validateFixedWALFrames(data []byte) (first, last uint64, err error) {
 	first, last, _, _, err = validateFixedWALFramesWithSummary(data, -1, nil)
@@ -1626,18 +1648,26 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		binary.LittleEndian.PutUint64(header[56:64], lsn)
 		binary.LittleEndian.PutUint64(header[64:72], lsn)
 		binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-		clear(header[76:92]) // Reserved witness bytes stay canonical.
-		binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
+		if !state.tailZeroed {
+			clear(header[76:92]) // Reserved witness bytes stay canonical.
+		}
+		headerCRC := crc.Checksum(header[:92])
+		binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 		copy(image[fixedWALWitnessSize:], frame)
 		padStart := fixedWALWitnessSize + len(frame)
 		footerStart := len(image) - fixedWALWitnessSize
-		if padStart < footerStart {
+		if !state.tailZeroed && padStart < footerStart {
 			clear(image[padStart:footerStart]) // Alignment padding stays canonical zero.
 		}
 		footer := image[footerStart:]
-		copy(footer, header)
-		copy(footer, fixedWALEndMagic[:])
-		binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
+		if state.tailZeroed {
+			copy(footer[:8], fixedWALEndMagic[:])
+			copy(footer[8:76], header[8:76])
+		} else {
+			copy(footer, header)
+			copy(footer, fixedWALEndMagic[:])
+		}
+		binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
 		storeFixedWALRelaxedFrontier(state.mmap, end)
 		state.relaxedFrontier = end
 		state.mmapDirty = true
@@ -1658,13 +1688,14 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		binary.LittleEndian.PutUint64(header[56:64], lsn)
 		binary.LittleEndian.PutUint64(header[64:72], lsn)
 		binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-		binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
+		headerCRC := crc.Checksum(header[:92])
+		binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 		padLen := imageSize - 2*fixedWALWitnessSize - len(frame)
 		var tail [fixedWALAlignment - 1 + fixedWALWitnessSize]byte
 		footer := tail[padLen : padLen+fixedWALWitnessSize]
 		copy(footer, header[:])
 		copy(footer, fixedWALEndMagic[:])
-		binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
+		binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
 		started := time.Now()
 		syscalls, err := writeFixedAtParts(w.f, state.physical, header[:], frame, tail[:padLen+fixedWALWitnessSize])
 		if syscalls == 0 {
@@ -1672,6 +1703,7 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 		}
 		w.observeWriteSyscalls(syscalls, uint64(imageSize), time.Since(started), err)
 		if err != nil {
+			state.tailZeroed = false
 			return err
 		}
 		if state.relaxedFrontier != 0 && len(state.mmap) >= fixedWALHeaderSize {
@@ -1713,7 +1745,8 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	binary.LittleEndian.PutUint64(header[56:64], lsn)
 	binary.LittleEndian.PutUint64(header[64:72], lsn)
 	binary.LittleEndian.PutUint32(header[72:76], frameCRC)
-	binary.LittleEndian.PutUint32(header[92:96], crc.Checksum(header[:92]))
+	headerCRC := crc.Checksum(header[:92])
+	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
 	copy(image[fixedWALWitnessSize:], frame)
 	padStart := fixedWALWitnessSize + len(frame)
 	footerStart := len(image) - fixedWALWitnessSize
@@ -1723,11 +1756,12 @@ func (state *fixedWAL) flushExtent(w *Writer, frame []byte, lsn uint64) error {
 	footer := image[footerStart:]
 	copy(footer, header)
 	copy(footer, fixedWALEndMagic[:])
-	binary.LittleEndian.PutUint32(footer[92:96], crc.Checksum(footer[:92]))
+	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
 	started := time.Now()
 	err := writeFixedAt(w.f, image, state.physical)
 	w.observeWriteSyscalls(1, uint64(len(image)), time.Since(started), err)
 	if err != nil {
+		state.tailZeroed = false
 		return err
 	}
 	if state.relaxedFrontier != 0 && len(state.mmap) >= fixedWALHeaderSize {
